@@ -152,6 +152,8 @@ Each row column travels to PostgreSQL as one array, so a row cell must be a plai
 - a binary value (`Buffer`, `Uint8Array`, …) in a column that is not `bytea`;
 - `null` or `undefined` in a match column: a `NULL` key matches no row, so update that row with `where()` and `set()`.
 
+Two rows with the same match key (equal strings, numbers, booleans, bigints, dates or binary values) are refused too: PostgreSQL would update that row from one of them in no defined order. Merge them, or split the batch.
+
 A row or match column of type `box`, `geometry` or `geography` is refused (its array form cannot travel in a column array); a column that appears only in `.set()` keeps its scalar assignment.
 
 ### Update All Rows (Intentional Full-Table)

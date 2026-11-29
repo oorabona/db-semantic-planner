@@ -243,6 +243,62 @@ describe('SC-06: mixed scalar + array SET', () => {
 	});
 });
 
+describe('batchSet refuses repeated match keys (#1136)', () => {
+	const adapter = createBatchAdapter();
+	const compile = (
+		matchColumns: string[],
+		updates: Record<string, unknown>[],
+	) =>
+		adapter.compileBatchUpdate({
+			type: 'batchUpdate',
+			table: 'org_memberships',
+			matchColumns,
+			updates,
+		});
+
+	it('refuses two rows with the same single or composite key', () => {
+		expect(() =>
+			compile(
+				['org_id'],
+				[
+					{ org_id: 1, role: 'a' },
+					{ org_id: 2, role: 'b' },
+					{ org_id: 1, role: 'c' },
+				],
+			),
+		).toThrow(
+			'Invalid update: batchSet rows 0 and 2 have the same match key (org_id); the UPDATE would apply one of them in no defined order: merge them, or split the batch',
+		);
+		expect(() =>
+			compile(
+				['org_id', 'user_id'],
+				[
+					{ org_id: 1, user_id: 7, role: 'a' },
+					{ org_id: 1, user_id: 7, role: 'b' },
+				],
+			),
+		).toThrow(
+			'Invalid update: batchSet rows 0 and 1 have the same match key (org_id, user_id); the UPDATE would apply one of them in no defined order: merge them, or split the batch',
+		);
+	});
+
+	it('keeps distinct composite keys that share a component', () => {
+		expect(
+			compile(
+				['org_id', 'user_id'],
+				[
+					{ org_id: 1, user_id: 7, role: 'a' },
+					{ org_id: 1, user_id: 8, role: 'b' },
+				],
+			).parameters,
+		).toEqual([
+			[1, 1],
+			[7, 8],
+			['a', 'b'],
+		]);
+	});
+});
+
 // ---------------------------------------------------------------------------
 // SC-07: Batch update with RETURNING
 // ---------------------------------------------------------------------------
