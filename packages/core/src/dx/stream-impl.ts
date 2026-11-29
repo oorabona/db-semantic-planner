@@ -119,7 +119,10 @@ export function stream<TResult>(
 	let capturedDump: Dump | null = null;
 	let adapterIterator: AsyncIterableIterator<TResult> | null = null;
 	let onStartCalled = false;
-	let hooksFired = false;
+	// The initialisation (beforeQuery hooks, planning, compilation) runs once:
+	// every next() awaits it, so a second next() neither skips nor repeats it,
+	// and its rejection is replayed by every next().
+	let initialization: Promise<void> | null = null;
 
 	const lazyIterator: AsyncIterableIterator<TResult> = {
 		[Symbol.asyncIterator]() {
@@ -146,9 +149,7 @@ export function stream<TResult>(
 
 			// E17b: Fire beforeQuery on first iteration (lazy), then compile with
 			// the hook-modified intent.
-			if (!hooksFired) {
-				hooksFired = true;
-
+			initialization ??= (async () => {
 				if (hookStore && hasHooks(hookStore)) {
 					// Build raw intent (without defaultFilters) — hooks see raw intent
 					const rawIntent = builder.buildIntent(false);
@@ -240,14 +241,15 @@ export function stream<TResult>(
 						};
 					}
 				}
-			}
+			})();
+			await initialization;
 
 			// Initialize adapter iterator lazily (compiledQuery is now set)
 			if (!adapterIterator) {
-				// compiledQuery is guaranteed non-null: hooksFired is true at this
-				// point, meaning the block above has completed and set compiledQuery.
+				// compiledQuery is guaranteed non-null: the initialisation awaited
+				// above has completed and set it.
 				adapterIterator = adapter.stream<TResult>(
-					// biome-ignore lint/style/noNonNullAssertion: invariant — hooksFired=true means the block above set compiledQuery before reaching this branch
+					// biome-ignore lint/style/noNonNullAssertion: invariant — the awaited initialisation set compiledQuery before reaching this branch
 					compiledQuery!,
 					adapterOptions,
 				);
@@ -276,6 +278,16 @@ export function stream<TResult>(
 				hasHooks(hookStore)
 			) {
 				const rawIntent = builder.buildIntent(false);
+				// Close a started adapter iterator before the hooks run, so its
+				// connection is released before user code. When the close fails
+				// too, both errors are thrown together (as the transition applier
+				// reports a failed rollback).
+				let closeFailure: { error: unknown } | null = null;
+				try {
+					await adapterIterator?.return?.();
+				} catch (closeError) {
+					closeFailure = { error: closeError };
+				}
 				const finalError = await withReentrancyGuard(hookStore, (s) =>
 					runOnErrorHooks(s.onError, {
 						table,
@@ -285,6 +297,17 @@ export function stream<TResult>(
 						phase: 'afterQuery',
 					}),
 				);
+				if (closeFailure) {
+					const failure = new AggregateError(
+						[finalError, closeFailure.error],
+						'stream failed and closing its adapter iterator also failed',
+					);
+					Object.defineProperties(failure, {
+						originalError: { value: finalError, configurable: true },
+						cleanupError: { value: closeFailure.error, configurable: true },
+					});
+					throw failure;
+				}
 				throw finalError;
 			}
 			if (adapterIterator?.throw) {
