@@ -302,6 +302,7 @@ describe('FEAT-134 named parameters — compiler resolution', () => {
 			ids: direct,
 		});
 		expect(directResult.success).toBe(false);
+		expect(directResult.errors[0]?.code).toBe(NqlErrorCodes.SEM_INVALID_SYNTAX);
 		expect(directResult.errors[0]?.message).toBe(
 			'Named parameter :ids[0] contains a cycle',
 		);
@@ -313,6 +314,7 @@ describe('FEAT-134 named parameters — compiler resolution', () => {
 			ids: outer,
 		});
 		expect(nestedResult.success).toBe(false);
+		expect(nestedResult.errors[0]?.code).toBe(NqlErrorCodes.SEM_INVALID_SYNTAX);
 		expect(nestedResult.errors[0]?.message).toBe(
 			'Named parameter :ids[0][1] contains a cycle',
 		);

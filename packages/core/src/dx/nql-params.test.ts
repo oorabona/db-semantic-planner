@@ -241,8 +241,14 @@ describe('FEAT-134 NQL tag params', () => {
 		const cyclic: unknown[] = [];
 		cyclic.push(cyclic);
 
+		const refusal = new Error(
+			'NQL compilation failed: Named parameter :__p0[0] contains a cycle If an interpolation was intended as NQL structure, wrap a trusted fragment with nqlRaw().',
+		);
 		expect(() => nql`users | where id = ANY(${cyclic})`.dump()).toThrow(
-			'contains a cycle',
+			refusal,
+		);
+		expect(() => nql`insert into users set name = ${cyclic}`.dump()).toThrow(
+			refusal,
 		);
 	});
 
