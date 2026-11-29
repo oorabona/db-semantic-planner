@@ -391,6 +391,22 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 		).toEqual([{ title: 'a', h: '61' }]);
 	});
 
+	it('nql: insert-from a binding inserts only the columns it projects', async () => {
+		await query(
+			`INSERT INTO ${SCHEMA}.src3 VALUES (1, 'a', 1), (2, 'b', 2), (3, 'c', 3)`,
+		);
+		await orm.nql`src3 | where score > 1 | select id, title | bind picked
+insert into archive3 from picked`.run();
+		expect(
+			await query(
+				`SELECT id, title, score FROM ${SCHEMA}.archive3 ORDER BY id`,
+			),
+		).toEqual([
+			{ id: 2, title: 'b', score: null },
+			{ id: 3, title: 'c', score: null },
+		]);
+	});
+
 	it('nql: insert-from where id in (binding) inserts the bound rows', async () => {
 		await query(
 			`INSERT INTO ${SCHEMA}.src3 VALUES (1, 'a', 1), (2, 'b', 2), (3, 'c', 3)`,

@@ -913,6 +913,52 @@ export function compileInsert(
  * INSERT INTO target (cols) SELECT cols FROM source WHERE ... LIMIT ... RETURNING ...
  * Extracted body of PgAdapter.compileInsertFrom().
  */
+/**
+ * The columns an insert-from or upsert-from inserts when its source is a
+ * binding whose output columns are known and no column list is given
+ * (#1139): the binding's columns, each of which the target must have.
+ * Undefined when the source is a table or the binding's columns are unknown.
+ */
+function bindingInsertColumns(
+	intent: InsertFromIntent | UpsertFromIntent,
+	deps: AdapterCompilerDeps,
+	operation: 'insert' | 'upsert',
+): string[] | undefined {
+	if (intent.columns !== undefined || intent.sourceQuery === undefined)
+		return undefined;
+	const select = intent.sourceQuery.select;
+	let names: string[] | undefined;
+	if (select && 'fields' in select && Array.isArray(select.fields))
+		names = [...select.fields];
+	else if (select?.type === 'expressions') {
+		names = [];
+		for (const column of select.columns) {
+			const named = column as {
+				alias?: unknown;
+				as?: unknown;
+				defaultRelationColumnLabel?: unknown;
+			};
+			if (named.defaultRelationColumnLabel === true) return undefined;
+			if (typeof named.alias === 'string') names.push(named.alias);
+			else if (typeof named.as === 'string') names.push(named.as);
+			else if (column.kind === 'column') names.push(column.column);
+			else return undefined;
+		}
+	}
+	if (names === undefined || names.length === 0) return undefined;
+	const target = deps.model.getTable(intent.table);
+	if (target) {
+		const known = new Set(target.columns.map((c) => c.name));
+		const missing = names.filter((name) => !known.has(name));
+		if (missing.length > 0)
+			throw new InvalidOperationError(
+				operation,
+				`${operation}-from source '${intent.source}' projects ${missing.map((m) => `'${m}'`).join(', ')}, which table '${intent.table}' does not have`,
+			);
+	}
+	return names;
+}
+
 export function compileInsertFrom(
 	intent: InsertFromIntent,
 	options: CompileOptions | undefined,
@@ -945,12 +991,14 @@ export function compileInsertFrom(
 		{ ...deps, ...(bindingNames !== undefined && { bindingNames }) },
 		intent.source,
 	);
+	const insertColumns =
+		intent.columns ?? bindingInsertColumns(intent, deps, 'insert');
 	const config: InsertFromConfig = {
 		targetTable: declaredMutationTable(deps, intent.table),
 		targetTableMetadata: declaredMutationTableMetadata(deps, intent.table),
 		source: sourceBinding,
-		...(intent.columns && {
-			columns: intent.columns.map((column) => ({
+		...(insertColumns && {
+			columns: insertColumns.map((column) => ({
 				target: declaredMutationColumn(deps, intent.table, column),
 				source: mutationSourceColumn(
 					deps,
@@ -1552,10 +1600,14 @@ export function compileUpsertFrom(
 			'upsert-from columns must name at least one column; omit columns to insert every column of the target',
 		);
 	// Derive columns from model if not explicitly specified (needed for ON CONFLICT SET)
-	let columns: string[] | undefined;
+	let columns: string[] | undefined = bindingInsertColumns(
+		intent,
+		deps,
+		'upsert',
+	);
 	if (intent.columns) {
 		columns = [...intent.columns];
-	} else {
+	} else if (columns === undefined) {
 		const targetTable = deps.model.getTable(intent.table);
 		if (targetTable) {
 			columns = targetTable.columns.map((c) => c.name);

@@ -1086,3 +1086,107 @@ describe('batch INSERT/UPSERT strategy for cells unnest cannot carry (#1096)', (
 		);
 	});
 });
+
+// ============================================================================
+// #1139: insert/upsert from a binding inserts the binding's columns
+// ============================================================================
+
+describe('insert-from and upsert-from a binding (#1139)', () => {
+	const adapter = createPgCompileOnlyAdapter({
+		model: schemaFn({
+			users: { id: 'integer', name: 'text', email: 'text' },
+			archived_users: { id: 'integer', name: 'text', email: 'text' },
+			posts: { id: 'integer', title: 'text' },
+		}).model,
+	});
+	const bound = (fields: string[]) => ({
+		type: 'select' as const,
+		from: 'users',
+		select: { type: 'fields' as const, fields },
+	});
+
+	it('inserts only the columns the binding projects', () => {
+		expect(
+			adapter.compileInsertFrom({
+				type: 'insert_from',
+				table: 'archived_users',
+				source: 'ids',
+				sourceQuery: bound(['id']),
+			}).sql,
+		).toBe(
+			'WITH ids AS (SELECT users.id FROM users) INSERT INTO archived_users (id) SELECT ids.id AS id FROM ids',
+		);
+		expect(
+			adapter.compileUpsertFrom({
+				type: 'upsert_from',
+				table: 'archived_users',
+				source: 'ids',
+				sourceQuery: bound(['id', 'name']),
+				conflictColumns: ['id'],
+			}).sql,
+		).toBe(
+			'WITH ids AS (SELECT users.id, users.name FROM users) INSERT INTO archived_users (id, name) SELECT ids.id AS id, ids.name AS name FROM ids ON CONFLICT (id) DO UPDATE SET name = excluded.name',
+		);
+	});
+
+	it('names an aliased expression column of the binding', () => {
+		const sql = adapter.compileInsertFrom({
+			type: 'insert_from',
+			table: 'archived_users',
+			source: 'ids',
+			sourceQuery: {
+				type: 'select',
+				from: 'users',
+				select: {
+					type: 'expressions',
+					columns: [
+						{ kind: 'column', column: 'id' },
+						{
+							kind: 'function',
+							name: 'lower',
+							args: [{ kind: 'column', column: 'name' }],
+							as: 'name',
+						},
+					],
+				},
+			},
+		}).sql;
+		expect(sql.slice(sql.indexOf('INSERT'))).toBe(
+			'INSERT INTO archived_users (id, name) SELECT ids.id AS id, ids.name AS name FROM ids',
+		);
+	});
+
+	it('refuses a binding column the target does not have', () => {
+		expect(() =>
+			adapter.compileInsertFrom({
+				type: 'insert_from',
+				table: 'posts',
+				source: 'ids',
+				sourceQuery: bound(['id', 'email']),
+			}),
+		).toThrow(
+			"Invalid insert: insert-from source 'ids' projects 'email', which table 'posts' does not have",
+		);
+		expect(() =>
+			adapter.compileUpsertFrom({
+				type: 'upsert_from',
+				table: 'posts',
+				source: 'ids',
+				sourceQuery: bound(['id', 'email']),
+				conflictColumns: ['id'],
+			}),
+		).toThrow(
+			"Invalid upsert: upsert-from source 'ids' projects 'email', which table 'posts' does not have",
+		);
+	});
+
+	it('keeps a table source inserting every column', () => {
+		expect(
+			adapter.compileInsertFrom({
+				type: 'insert_from',
+				table: 'archived_users',
+				source: 'users',
+			}).sql,
+		).toBe('INSERT INTO archived_users SELECT * FROM users');
+	});
+});

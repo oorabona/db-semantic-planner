@@ -1706,6 +1706,8 @@ console.log(archivedDrafts.sql);
 console.log(archivedDrafts.parameters);
 ```
 
+`insert into … from <binding>` and `upsert into … on … from <binding>` insert the columns the binding projects, by name; the target's other columns take their defaults, and a projected column the target table does not have is refused by name before SQL runs.
+
 A tag program can also contain ordered mutations. A non-final mutation may end with `| bind <name>` when it includes a `| select ...` returning projection. During execution, each mutation runs in source order inside one adapter transaction; each mutation fires its own `beforeMutation` and `afterMutation` hooks. Rows returned by a bound mutation feed later statements as a standard SQL CTE, for example `WITH created_user(id) AS (SELECT NULL::uuid AS id WHERE false UNION ALL VALUES (...))`. Each column is cast to its type from the model schema, so the CTE stays correctly typed even when zero rows come back. This is not a PostgreSQL writable CTE; NQL executes the mutation first, then materializes its returned rows for subsequent statements.
 
 Use `.dump()` to inspect the compile-only statement sequence. Its `sequence` holds each statement apart, with its own SQL and its own `$1…` parameters; the top-level `sql` and parameters are those of the last statement, the one whose result the program returns. Since `.dump()` does not execute the bound mutation, each empty runtime binding is emitted as a typed empty relation such as `WITH created_user(id) AS (SELECT NULL::uuid AS id WHERE false)`:

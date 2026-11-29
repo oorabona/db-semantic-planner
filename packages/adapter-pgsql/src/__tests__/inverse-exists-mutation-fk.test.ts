@@ -908,7 +908,7 @@ describe('#891 slice 5a: batchSet guards and insert/upsert-from WHERE resolve th
 			orm.nql`blogPosts | where published = false | select id, title | bind subset
 insert into archivedPosts from subset where title = 'x'`.dump(),
 		).toMatchObject({
-			sql: `${cte} INSERT INTO "archivedPosts" SELECT * FROM subset WHERE subset.title = $2`,
+			sql: `${cte} INSERT INTO "archivedPosts" (id, title) SELECT subset.id AS id, subset.title AS title FROM subset WHERE subset.title = $2`,
 			parameters: [false, 'x'],
 		});
 		expect(
