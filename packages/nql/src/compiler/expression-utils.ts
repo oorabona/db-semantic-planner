@@ -59,7 +59,11 @@ function assertParamNameAllowed(
 	}
 }
 
-function assertParamValueAllowed(name: string, value: unknown): void {
+function assertParamValueAllowed(
+	name: string,
+	value: unknown,
+	enclosing: readonly unknown[][] = [],
+): void {
 	if (value === undefined) {
 		throw new NqlSemanticException(
 			NqlErrorCodes.SEM_INVALID_SYNTAX,
@@ -73,8 +77,15 @@ function assertParamValueAllowed(name: string, value: unknown): void {
 		);
 	}
 	if (Array.isArray(value)) {
+		if (enclosing.includes(value)) {
+			throw new NqlSemanticException(
+				NqlErrorCodes.SEM_INVALID_SYNTAX,
+				`Named parameter :${name} contains a cycle`,
+			);
+		}
+		const path = [...enclosing, value];
 		for (let i = 0; i < value.length; i++) {
-			assertParamValueAllowed(`${name}[${i}]`, value[i]);
+			assertParamValueAllowed(`${name}[${i}]`, value[i], path);
 		}
 	}
 }

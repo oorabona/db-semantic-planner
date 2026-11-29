@@ -295,6 +295,32 @@ describe('FEAT-134 named parameters — compiler resolution', () => {
 		expect(anyResult.errors[0]?.message).toMatch(/finite/i);
 	});
 
+	it('refuses a self-containing array param by name (#1170)', () => {
+		const direct: unknown[] = [];
+		direct.push(direct);
+		const directResult = compileFail('users | where id = ANY(:ids)', {
+			ids: direct,
+		});
+		expect(directResult.success).toBe(false);
+		expect(directResult.errors[0]?.message).toBe(
+			'Named parameter :ids[0] contains a cycle',
+		);
+
+		const inner: unknown[] = [1];
+		const outer: unknown[] = [inner];
+		inner.push(outer);
+		const nestedResult = compileFail('users | where id = ANY(:ids)', {
+			ids: outer,
+		});
+		expect(nestedResult.success).toBe(false);
+		expect(nestedResult.errors[0]?.message).toBe(
+			'Named parameter :ids[0][1] contains a cycle',
+		);
+
+		const shared = [1, 2];
+		compileOk('users | where id = ANY(:ids)', { ids: [shared, shared] });
+	});
+
 	it('accepts BigInt, Date, and Object.create(null) param maps', () => {
 		const at = new Date('2026-06-11T00:00:00.000Z');
 		const params = Object.create(null) as Record<string, unknown>;
