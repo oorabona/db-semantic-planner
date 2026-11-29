@@ -1036,6 +1036,14 @@ describe('a table whose physical name a CTE captures (#1184)', () => {
 				sql: `${CTE} SELECT posts.*, profile.id AS "profile.id", profile.active AS "profile.active", profile.id AS __dbsp_presence_profile FROM probe.posts LEFT JOIN probe.user_profiles AS profile ON posts.profile_id = profile.id${and(filterOn('profile'), ' AND ')}`,
 				params,
 			});
+			expect(dumped(probe.jsonAggInclude())).toEqual({
+				sql: `${CTE} SELECT posts.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'active', __t__.active) ORDER BY __t__.id ASC NULLS LAST) FROM probe.user_profiles AS __t__ WHERE __t__.id = posts.profile_id${and(filterOn('__t__'), ' AND ')}), '[]'::json) AS profile_json FROM probe.posts`,
+				params,
+			});
+			expect(dumped(probe.scalarComparison())).toEqual({
+				sql: `${CTE} SELECT posts.* FROM probe.posts WHERE posts.id = (SELECT max("userProfiles_subq_0".id) FROM probe.user_profiles AS "userProfiles_subq_0"${and(filterOn('"userProfiles_subq_0"'), ' WHERE ')})`,
+				params,
+			});
 		});
 		it('keeps the refusal of a root and of a scalar projection, with and without a schema', () => {
 			for (const o of [base, base.withSchema('probe')]) {
