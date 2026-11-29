@@ -265,9 +265,9 @@ describe('dbsp migrate CLI convergence', { concurrent: false }, () => {
 			'--format',
 			'json',
 		]);
-		expect(refused.status).toBe(74);
+		expect(refused.status).toBe(75);
 		expect(JSON.parse(refused.stdout)).toMatchObject({
-			outcome: 'unsupported-change',
+			outcome: 'unmanaged-object',
 		});
 		const accepted = execute(directory, [
 			'migrate',

@@ -17,6 +17,7 @@
  */
 
 import type {
+	IndexIR,
 	SequenceIR,
 	TableIR,
 	TableReaddressDeclaration,
@@ -81,6 +82,14 @@ export type ManagedStepLifecycle =
 	| {
 			readonly kind: 'sequence-adoption';
 			readonly shape: SequenceIR;
+	  }
+	| {
+			/**
+			 * Converge records an already-live index at its own ledger address.
+			 * The shape is the index entry whose definition the adoption proved.
+			 */
+			readonly kind: 'index-adoption';
+			readonly shape: IndexIR;
 	  }
 	| {
 			readonly kind: 'adoption-refused';

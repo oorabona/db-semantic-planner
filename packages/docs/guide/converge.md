@@ -5,7 +5,8 @@ title: Startup Convergence
 # How to converge a schema at application start
 
 `convergePg` applies the additions your declared model needs to a PostgreSQL schema, from inside
-your application, at every start, with no plan to review. It compares the tables, sequences and
+your application, at every start, with no plan to review. It also records the indexes it manages
+and drops one of them once the model stops declaring it. It compares the tables, sequences and
 enums the model declares. Changes it does not apply unattended are refused while
 planning; plan those with
 `dbsp plan` and `dbsp apply`. The decision and its limits are recorded in
@@ -102,8 +103,11 @@ runs still executing, and the execution ids no dbsp command resolves, whose owne
 - **Adoption** of existing tables and standalone sequences you mark `adopt: true`, or of every
   existing declared one under `initialize: 'adopt-existing'` (see
   [Adopting an existing install](#adopting-an-existing-install)).
+- **Index records**: each declared index of a table it manages gets its own ledger record, holding
+  the index's identity (see [Index records and removals](#index-records-and-removals)).
+- **Removal of an index it manages** once the model stops declaring it.
 
-It does not drop, rename or change existing definitions, it does not add indexes, CHECK constraints
+Apart from removing an index it manages, it does not drop, rename or change existing definitions, it does not add indexes, CHECK constraints
 or foreign keys to a table that already exists, and it refuses `replace` and `readdress`, except that
 an assert may change an [owned CHECK, index or column type](#owned-surfaces). Owned CHECKs and indexes
 on an existing table are left to that assert. It does not create enums or extensions: those the model
@@ -125,12 +129,81 @@ The tables a call creates and every change on them commit in one transaction: if
 none of them remains and the next call starts again from absent tables. A sequence created by the
 same call commits on its own and can remain after a failure.
 
+### Index records and removals
+
+Converge drops only an index it can prove it manages: one with its own ledger record whose recorded
+identity is the live index's OID.
+
+- **Records.** An index converge creates is recorded when it is created. When converge adopts a table,
+  it records each of the table's declared indexes in the same call. For a table that is already
+  managed, each declared index with no record of its own is recorded once, on the next call (a
+  backfill). An index is recorded only when it is valid and a definition proof matches it: PostgreSQL
+  builds a scratch copy of the declared index on a temporary copy of the table, and the two must agree
+  on structure, predicate, collations, operator classes and their parameters. An index owned by an
+  assert's `owns` is never recorded by converge.
+- **Removals.** An index the model no longer declares is dropped when its record matches the live
+  index. An index adopted before index records existed, and still named in its table's recorded
+  adoption declaration, is recorded and then dropped in the same call when its live definition still
+  matches that recorded entry. Each record and each removal runs in its own transaction, under a
+  five-second `lock_timeout`, holding the parent table's lock (`ACCESS SHARE` to record,
+  `ACCESS EXCLUSIVE` to drop). A failure or a lock timeout rolls the whole transaction back and leaves
+  no ledger record or reservation; the next call retries.
+- **Upgrading.** The first check after you upgrade reports the backfill as `adopt_index` steps
+  (`would-apply`). If your application refuses to start on `would-apply`, run your `convergePg` apply
+  once after upgrading (for astix, `astix migrate`).
+- **Identity bound.** A backfill proves an index by its name and its definition, not by an OID the
+  ledger already held: the model's definition for a declared index, or its table's recorded adoption
+  entry for an index being removed. An index that someone dropped and recreated with the same name
+  and definition before its backfill is therefore recorded, and a later removal drops it. Dropping an
+  index loses no data.
+- **Rename bound.** A record names the index as converge observed it. A concurrent
+  `ALTER INDEX … RENAME` or `DROP INDEX CONCURRENTLY` is not prevented. One that lands while the
+  record's transaction runs makes that record refuse and roll back. One that lands after the record
+  commits leaves it under the old name: a later removal of the renamed index finds no record at its new
+  name and refuses, and after a concurrent drop the next call treats a declared index as dropped by
+  hand and an undeclared one as gone. Converge drops nothing in either case.
+- **Privileges.** The definition proof creates a temporary table, so the role needs the database
+  `TEMP` privilege, which PostgreSQL grants to `PUBLIC` by default.
+
+A removal refused while converge plans writes nothing. One refused while it runs rolls back its own
+transaction; what the call committed before it stays (a ledger `initialize` created, an index record or
+a table adoption). A removal refuses with:
+
+- `unmanaged-object` when converge cannot prove it manages the index or its table. The detail names
+  the index and the table and, when one applies, the reason: its ledger record was released; it has no
+  record of its own and is not valid; it is not named in the declaration recorded when the table was adopted; that declaration
+  holds an unnamed index entry; its recorded definition no longer applies to the table; or its
+  definition differs from the one recorded.
+- `unsupported-change` when the index is one converge does not drop: a constraint depends on it (a
+  primary key, unique or exclusion constraint that owns it, or a foreign key that references it); it
+  is the table's replica identity; it is a partitioned index or attached to one; the model still
+  declares its name; or a declared index with the same definition has no live index of its own name
+  matching it.
+
+Some indexes keep today's rules: no record is made while they are declared, and their removal is
+refused with the reason above.
+
+- A declared index satisfied by a live index of another name (a rename to an equivalent definition
+  stays `no-drift`). When the model drops the declaration, the live index is handled like any other
+  removal: dropped if its table's recorded adoption declaration names it and its definition matches.
+- An invalid live index with no record of its own. An index converge already manages is dropped even
+  when it is invalid, because its record proves it.
+- An index released with `dbsp release`.
+- Two indexes whose definitions were swapped.
+- A declared index whose live index differs only in a column's collation or an operator class's
+  parameters (such as `siglen`). The comparison does not see that difference yet, so the call reports
+  `no-drift`; the definition proof does, so the index is never recorded or dropped.
+  [#1148](https://github.com/oorabona/db-semantic-planner/issues/1148) removes this exception.
+
+Converge never plans the removal of an index the comparison accepts: an index the model implies as a
+foreign key's automatic index, or an index that became a constraint's index.
+
 ## Results
 
 | `result.kind` | Meaning |
 |---|---|
 | `no-drift` | Nothing to apply for the declared tables, sequences and enums, every `once` [application step](#application-steps) recorded, and every `assert` healthy. |
-| `applied` | Every planned step committed; `applied` lists their change kinds (`adopt_table` and `adopt_sequence` for adoptions), followed by `application-step:<id>` for each application step that recorded a run. |
+| `applied` | Every planned step committed; `applied` lists their change kinds (`adopt_table`, `adopt_sequence` and `adopt_index` for adoptions, `drop_index` for a removal), followed by `application-step:<id>` for each application step that recorded a run. |
 | `partially-applied` | The steps in `completedStepKeys` committed; those in `notStartedStepKeys` did not commit (a step whose transaction rolled back is listed there too). `detail` says why. Both lists cover generated and adoption steps only: `before-generated-ddl` application steps that already ran stay committed and are not listed. |
 | `transport-ambiguous` | The connection was lost while a COMMIT was in flight. The next call observes whichever state PostgreSQL holds. |
 
@@ -142,7 +215,7 @@ planning refusals an apply runs before it starts executing, and returns without 
 | `result.kind` | Meaning |
 |---|---|
 | `no-drift` | An apply would find nothing to do. |
-| `would-apply` | `steps` lists, in execution order, the steps an apply would run. A generated or adoption step has `stepKey`, `kind` (a change kind, `adopt_table` or `adopt_sequence`), `address`, and the `table`, `column` and `details` of its change. An [application step](#application-steps) has only `kind: 'application-step'`, its `id`, `step` (`'once'` or `'assert'`) and, for an assert, `inspected`. `planDigest` identifies that plan. |
+| `would-apply` | `steps` lists, in execution order, the steps an apply would run. A generated or adoption step has `stepKey`, `kind` (a change kind, `adopt_table`, `adopt_sequence` or `adopt_index`), `address`, and the `table`, `column` and `details` of its change; an `adopt_index` step has `table`, `details` (`Adopt index <name>`) and `dependencyOrder`. An [application step](#application-steps) has only `kind: 'application-step'`, its `id`, `step` (`'once'` or `'assert'`) and, for an assert, `inspected`. `planDigest` identifies that plan. |
 
 Before executing, a check refuses as an apply would (`busy`, `ledger-absent`, `database-read-only`,
 `unsupported-change`, …), except that it never creates a ledger: with no ledger it refuses
@@ -302,7 +375,9 @@ it changes the check-mode `planDigest`.
 An equivalent live index with a different name remains an unowned live index and is refused as
 drift. `dbsp plan` and `dbsp apply` do not read `owns`, so they still report such drift. To stop
 ownership, remove its entry: the next converge compares it again and refuses a difference as it
-would without `owns`.
+would without `owns`. Removing an index's declaration together with its `owns` entry hands the index
+back to converge's removal rules: it is dropped when they admit it. To keep it, name it in
+[`externalIndexes`](#external-indexes).
 
 ## Refusals
 
@@ -334,11 +409,11 @@ refusal, or a `partially-applied` or `transport-ambiguous` result.
 | `database-read-only` | The target refuses writes (a standby, or a session whose transactions are read-only); converge checks this before comparing and writes nothing, even when the model already matches. A target that becomes read-only after that check and before converge's first write is reported `execution-refused`, with the reason in `detail`; after earlier steps committed, the result is `partially-applied`. |
 | `busy` | Another converge call or transition writer holds the schema's ledger lock, or every open claim belongs to a run still executing. Retry after a delay. |
 | `recovery-required` | Earlier runs left open claims. Reconcile each run in `runIds` with `reconcilePgTransitionRun(pool, runId)` (the pool must allow two connections) or `dbsp reconcile --db <database> <run-id>`; `busyRunIds` lists runs still executing. `executionIds` lists claims no readable journal run explains; no public operation resolves a claim by execution id, so they need the ledger owner. Call converge again once no claim is open. |
-| `unsupported-change` | The model asks for a change converge does not apply. Plan it with `dbsp plan` and `dbsp apply`, or change the model. |
-| `unmanaged-object` | A live object at an address converge would manage is not managed by dbsp: an existing table or sequence, or an object created while converge was running. |
+| `unsupported-change` | The model asks for a change converge does not apply, including the removal of an index converge does not drop (see [Index records and removals](#index-records-and-removals)). Plan it with `dbsp plan` and `dbsp apply`, or change the model. |
+| `unmanaged-object` | A live object at an address converge would manage is not managed by dbsp: an existing table or sequence, an object created while converge was running, or an index whose removal converge cannot prove it manages. `dbsp migrate` exits 75 for it. |
 | `unmanaged-parent` | A change targets a table dbsp does not manage. |
 | `concurrent-drift` | A declared object disappeared while converge was planning. |
-| `adoption-refused` | A table or sequence marked `adopt: true`, or treated as marked under `initialize: 'adopt-existing'`, could not be adopted. With an unknown ledger state, it is absent or differs from its declaration; a sequence is also refused when it is owned by a column (`OWNED BY`, serial or identity), is not `bigint` with cache 1, or is declared in another schema. An object already managed under the same catalogue identity is skipped, and its drift follows the ordinary rules (for example `unsupported-change`). Any other ledger state is refused, which includes a managed object that was dropped and recreated; converge offers no way to take it over. |
+| `adoption-refused` | An index record whose proof failed in its own transaction, or a table or sequence marked `adopt: true`, or treated as marked under `initialize: 'adopt-existing'`, could not be adopted. With an unknown ledger state, it is absent or differs from its declaration; a sequence is also refused when it is owned by a column (`OWNED BY`, serial or identity), is not `bigint` with cache 1, or is declared in another schema. An object already managed under the same catalogue identity is skipped, and its drift follows the ordinary rules (for example `unsupported-change`). Any other ledger state is refused, which includes a managed object that was dropped and recreated; converge offers no way to take it over. |
 | `execution-refused` | The executor refused or failed a step; `detail` says why. |
 
 ## Adopting an existing install
@@ -363,6 +438,8 @@ them as `unmanaged-object`. Two ways take them into management:
   refused, and tables adopted earlier in the same call stay adopted; the next call skips them.
 - A table that is already managed is never adopted again, with `adopt: true` or
   `adopt-existing`: its model changes converge like those of any managed table.
+- Adopting a table also records each of its declared indexes, in the same call (see
+  [Index records and removals](#index-records-and-removals)).
 - Without `adopt-existing`, `adopt: true` on a table that does not exist is refused, so do not set it
   on a fresh install.
 - An install that lags the model, for example a missing column, must be brought to the model before
@@ -442,7 +519,9 @@ unless it is an automatic foreign-key index or column-UNIQUE index that comparis
 `externalIndexes` to keep one. Converge never drops a live index
 named here and does not report it as drift. This is unlike `owns`: an external index is not
 declared in the model and only filters a live-side `drop_index`; an owned index remains declared,
-is removed from both comparison sides, and is maintained by an assert.
+is removed from both comparison sides, and is maintained by an assert. An index converge would
+otherwise drop, such as one whose declaration and `owns` entry you removed, is kept when you name
+it here.
 
 ## Running alongside `dbsp apply`
 
