@@ -3541,7 +3541,7 @@ describe('toWhereIntent scalar bodies project one column (#1093)', () => {
 				},
 				limit: 1,
 			},
-			'non-string field element {"a":1}',
+			'non-string field element (object)',
 		],
 		[
 			'empty field name',
@@ -3659,6 +3659,56 @@ describe('toWhereIntent scalar bodies project one column (#1093)', () => {
 				.dump(),
 		).toThrow(
 			'existsWrap in a scalar subquery body is not supported yet (#1087).',
+		);
+		// existsWrap only suppresses the semantic reasons; the not-yet order holds.
+		expect(() =>
+			o
+				.select('users')
+				.where(
+					compare({
+						type: 'select',
+						from: 'posts',
+						select: { type: 'fields', fields: [] },
+						groupBy: ['id'],
+						existsWrap: true,
+					}),
+				)
+				.dump(),
+		).toThrow(
+			'GROUP BY in a scalar subquery body is not supported yet (#1087).',
+		);
+	});
+	it('refuses an empty aggregate operand', () => {
+		const emptyOperand =
+			'scalar subquery with an empty aggregate operand (name a column, or call count() with no argument to count rows) is not supported.';
+		expect(() =>
+			o
+				.select('users')
+				.where(subquery('posts').count('').toWhereIntent('id', 'eq'))
+				.dump(),
+		).toThrow(emptyOperand);
+		expect(() =>
+			o
+				.select('users')
+				.where(
+					compare({
+						type: 'select',
+						from: 'posts',
+						select: {
+							type: 'aggregate',
+							aggregates: [{ function: 'max', field: '' }],
+						},
+					}),
+				)
+				.dump(),
+		).toThrow(emptyOperand);
+		expect(
+			o
+				.select('users')
+				.where(subquery('posts').count().toWhereIntent('id', 'eq'))
+				.dump().sql,
+		).toBe(
+			'SELECT users.* FROM users WHERE users.id = (SELECT count(*) FROM posts AS posts_subq_0)',
 		);
 	});
 	it('keeps one-field and one-aggregate toWhereIntent bodies', () => {

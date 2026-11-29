@@ -1045,6 +1045,24 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 					.dump(),
 		])
 			expect(run).toThrow(UNISSUED);
+		// An issued builder's own policy covers the bodies it holds.
+		expect(
+			out(
+				rc()
+					.columns([
+						'id',
+						orm
+							.select('categories')
+							.where(rawExists(subquery('users').select('id')))
+							.count()
+							.asExpr('n'),
+					])
+					.dump(),
+			),
+		).toEqual([
+			`${HEAD}SELECT chain.id, (SELECT count(*) FROM categories WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE users_sq.id = $3)) AS n FROM chain`,
+			[1, 3, 7],
+		]);
 		// The refusal does not depend on the filters in force.
 		expect(() =>
 			rc(off).columns(['id', subquery('categories').count().asExpr('n')]),

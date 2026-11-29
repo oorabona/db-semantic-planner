@@ -1394,7 +1394,15 @@ describe('recursive emit is refused, not ignored (#1009)', () => {
 		).toThrow(refusal('where'));
 	});
 	it.each([
-		['where', { where: eq('id', 999) }],
+		// An inherited accessor, as at the planner (EM-REFUSE inherited-getter).
+		[
+			'where',
+			new (class {
+				get where(): WhereIntent {
+					return eq('id', 999);
+				}
+			})(),
+		],
 		['select', { select: ['id'] }],
 		['orderBy', { orderBy: order }],
 		['joinWith', { joinWith: join }],

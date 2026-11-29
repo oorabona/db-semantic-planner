@@ -471,7 +471,29 @@ describe('the left operand of @@@ (#1084)', () => {
 					.join('users', {
 						as: 'v',
 						on: eq('posts.editorId', exprRef('v.id')),
-					});
+						// A range's exact name wins over the candidate count (a self-join root).
+			const self = schema({
+				users: {
+					id: { type: 'integer', primaryKey: true },
+					bossId: { type: 'integer', nullable: true },
+				},
+			});
+			const so = createOrm({
+				schema: self,
+				adapter: createPgCompileOnlyAdapter({ model: self.model }),
+				suppressDxWarnings: true,
+			});
+			expect(
+				so
+					.select('users')
+					.join('users', { as: 'u', on: eq('users.bossId', exprRef('u.id')) })
+					.join('users', { as: 'v', on: eq('u.bossId', exprRef('v.id')) })
+					.columns(['id', op('@@@', exprRef('users.*'), param('x')).as('m')])
+					.dump().sql,
+			).toBe(
+				'SELECT users.id, users.* @@@ $1 AS m FROM users JOIN users AS u ON users."bossId" = u.id JOIN users AS v ON u."bossId" = v.id',
+			);
+		});
 			for (const name of ['users.*', 'users'])
 				expect(() =>
 					twice()
@@ -560,6 +582,18 @@ describe('the left operand of @@@ (#1084)', () => {
 						tableAlias: 'title',
 					}).as('m'),
 				])
+				.dump(),
+		).toThrow(refusal);
+		// A visible CTE that no range reads is not a range either.
+		expect(() =>
+			o
+				.withCte('title')
+				.fromUnnest({ id: [1] })
+				.query(
+					o
+						.select('posts')
+						.columns(['id', op('@@@', exprRef('title.*'), param('x')).as('m')]),
+				)
 				.dump(),
 		).toThrow(refusal);
 	});

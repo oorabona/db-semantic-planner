@@ -183,7 +183,7 @@ export function assertNoUnsupportedSubqueryModifiers(
 				field === undefined
 					? 'empty fields list'
 					: typeof field !== 'string'
-						? `non-string field element ${JSON.stringify(field)}`
+						? `non-string field element (${typeof field})`
 						: field === ''
 							? 'an empty field name'
 							: field === '*' || field.endsWith('.*')
@@ -203,6 +203,16 @@ export function assertNoUnsupportedSubqueryModifiers(
 			// The lowering projects the aggregate and drops the fields beside it.
 			semantic.push(
 				`aggregate projection beside fields [${select.fields.join(', ')}] ${SCALAR_ONE_COLUMN}`,
+			);
+		} else if (
+			select?.type === 'aggregate' &&
+			(select.aggregates as readonly { field?: unknown }[] | undefined)?.some(
+				(aggregate) => aggregate.field === '',
+			)
+		) {
+			// An empty operand would be lowered as `*`, another column set.
+			semantic.push(
+				'an empty aggregate operand (name a column, or call count() with no argument to count rows)',
 			);
 		} else if (
 			select?.type === 'aggregate' &&
