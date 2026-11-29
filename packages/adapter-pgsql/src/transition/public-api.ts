@@ -23,6 +23,12 @@ export interface ConvergePgCheckOptions extends ConvergePgBaseOptions {
 	readonly mode: 'check';
 }
 
+/**
+ * Converges a database to a physical model. A declared index with no ledger
+ * record whose live definition differs from its declaration only in a key
+ * collation, an operator class of the same name, or operator-class parameters
+ * is refused `unsupported-change`, in check and apply mode.
+ */
 export function convergePg(
 	pool: Pool,
 	physical: PgPhysicalModel,
