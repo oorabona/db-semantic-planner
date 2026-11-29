@@ -2028,10 +2028,10 @@ posts | where profile in (touched) | select profile`.all();
 			status: 'mutated',
 			details: { archived: true },
 		});
+		// The snapshot is rebound as the JSON text of the values returned (#1171).
 		expect(execute.mock.calls[1]?.[0].parameters).toEqual([
-			{ status: 'original', details: { archived: false } },
+			'{"status":"original","details":{"archived":false}}',
 		]);
-		expect(execute.mock.calls[1]?.[0].parameters[0]).not.toBe(returnedProfile);
 	});
 
 	it('isolates plain mutation RETURNING snapshots while preserving custom scalar instances', async () => {
@@ -2100,11 +2100,9 @@ touched | select profile, embedding, embedding2`.all();
 			details: { archived: true },
 		});
 		const parameters = execute.mock.calls[1]?.[0].parameters ?? [];
-		expect(parameters[0]).toEqual({
-			status: 'original',
-			details: { archived: false },
-		});
-		expect(parameters[0]).not.toBe(returnedProfile);
+		expect(parameters[0]).toBe(
+			'{"status":"original","details":{"archived":false}}',
+		);
 		expect(parameters[1]).toBe(returnedEmbedding);
 		expect(parameters[1]).toBeInstanceOf(CustomVectorScalar);
 		expect((parameters[1] as CustomVectorScalar).toPostgres()).toBe(
@@ -2155,20 +2153,10 @@ touched | select profile`.all();
 			(returnedProfile.__proto__ as Record<string, unknown>).polluted,
 		).toBe('mutated');
 
-		const snapshotProfile = execute.mock.calls[1]?.[0].parameters[0] as Record<
-			string,
-			unknown
-		>;
-		expect(Object.hasOwn(snapshotProfile, '__proto__')).toBe(true);
-		expect(Object.getPrototypeOf(snapshotProfile)).toBe(
-			Object.getPrototypeOf(returnedProfile),
+		// The snapshot is rebound as JSON text that keeps the own __proto__ key (#1171).
+		expect(execute.mock.calls[1]?.[0].parameters[0]).toBe(
+			'{"__proto__":{"polluted":true},"status":"original","details":{"archived":false}}',
 		);
-		expect(snapshotProfile.status).toBe('original');
-		expect((snapshotProfile.details as Record<string, unknown>).archived).toBe(
-			false,
-		);
-		// biome-ignore lint/suspicious/noProto: testing __proto__ prototype-pollution handling — snapshot must preserve the own __proto__ key's value
-		expect(snapshotProfile.__proto__).toEqual({ polluted: true });
 		expect(({} as Record<string, unknown>).polluted).toBeUndefined();
 	});
 

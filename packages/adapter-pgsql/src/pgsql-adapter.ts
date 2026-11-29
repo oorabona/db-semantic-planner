@@ -2028,7 +2028,9 @@ function runtimeBindingCteNode(
 				const value = row[column];
 				// The driver decoded a returned json/jsonb cell into its JSON value
 				// (an array, a string, …); bind it back as JSON text, or the driver
-				// would send an array as a PostgreSQL array (#1171).
+				// would send an array as a PostgreSQL array (#1171). This reads the
+				// value pg's default json/jsonb parsers return; an array type such as
+				// jsonb[] keeps its PostgreSQL array.
 				parameters.push(
 					pgType !== undefined &&
 						isCatalogJsonTypeName(pgType) &&

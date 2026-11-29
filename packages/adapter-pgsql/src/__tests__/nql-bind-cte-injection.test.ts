@@ -1659,6 +1659,7 @@ describe('NQL bind CTE identifier injection defense', () => {
 			'timestamp with time zone',
 		],
 		['integer[]', [1, 2, 3], 'integer[]'],
+		['jsonb[]', [{ a: 1 }], 'jsonb[]'],
 	])(
 		'accepts legitimate runtime binding cast type "%s"',
 		(typeName, value, castType) => {
