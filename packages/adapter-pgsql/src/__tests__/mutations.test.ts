@@ -2,7 +2,14 @@
  * Mutation Compiler Tests
  */
 
-import { exists, notExists, param, ref, schema as schemaFn } from '@dbsp/core';
+import {
+	createOrm,
+	exists,
+	notExists,
+	param,
+	ref,
+	schema as schemaFn,
+} from '@dbsp/core';
 import type { Node } from '@pgsql/types';
 import { describe, expect, it } from 'vitest';
 import { createDeclaredNameResolver } from '../declared-name-resolver.js';
@@ -1188,5 +1195,91 @@ describe('insert-from and upsert-from a binding (#1139)', () => {
 				source: 'users',
 			}).sql,
 		).toBe('INSERT INTO archived_users SELECT * FROM users');
+	});
+
+	it('names every missing binding column in the refusal', () => {
+		expect(() =>
+			adapter.compileInsertFrom({
+				type: 'insert_from',
+				table: 'posts',
+				source: 'ids',
+				sourceQuery: bound(['id', 'email', 'name']),
+			}),
+		).toThrow(
+			"Invalid insert: insert-from source 'ids' projects 'email', 'name', which table 'posts' does not have",
+		);
+	});
+
+	describe('through orm.nql', () => {
+		const nqlSchema = schemaFn({
+			users: { id: 'integer', name: 'text' },
+			src: {
+				id: 'integer',
+				createdAt: 'text',
+				authorId: ref('users', { as: 'author' }),
+			},
+			dst: { id: 'integer', createdAt: 'text', authorId: 'integer' },
+			narrow: { id: 'integer', createdAt: 'text' },
+		});
+		const nqlOrm = (dbCasing: 'preserve' | 'snake_case') =>
+			createOrm({
+				model: nqlSchema.model,
+				adapter: createPgCompileOnlyAdapter({
+					model: nqlSchema.model,
+					dbCasing,
+				}),
+			});
+		const insertTail = (sql: string) => sql.slice(sql.indexOf('INSERT'));
+
+		it('reads each binding column by the label its CTE emits', () => {
+			const sql = nqlOrm('snake_case').nql`src | select id, createdAt | bind b
+insert into narrow from b`.dump().sql;
+			expect(sql).toBe(
+				'WITH b AS (SELECT src.id, src.created_at FROM src) INSERT INTO narrow (id, created_at) SELECT b.id AS id, b.created_at AS created_at FROM b',
+			);
+		});
+
+		it('inserts a repeated binding column once', () => {
+			const sql = nqlOrm('preserve').nql`src | select id, id | bind b
+insert into narrow from b`.dump().sql;
+			expect(insertTail(sql)).toBe(
+				'INSERT INTO narrow (id) SELECT b.id AS id FROM b',
+			);
+		});
+
+		it('inserts the columns of a binding without a projection', () => {
+			const sql = nqlOrm('preserve').nql`src | where id > 0 | bind b
+insert into dst from b`.dump().sql;
+			expect(insertTail(sql)).toBe(
+				'INSERT INTO dst (id, "createdAt", "authorId") SELECT b.id AS id, b."createdAt" AS "createdAt", b."authorId" AS "authorId" FROM b',
+			);
+			expect(
+				() =>
+					nqlOrm('preserve').nql`src | bind b
+upsert into narrow on id from b`.dump().sql,
+			).toThrow(
+				"Invalid upsert: upsert-from source 'b' projects 'authorId', which table 'narrow' does not have",
+			);
+		});
+
+		it('refuses a relation column projected with its default label', () => {
+			expect(
+				() =>
+					nqlOrm('preserve').nql`src | select id, author.name | flat | bind b
+upsert into dst on id from b`.dump().sql,
+			).toThrow(
+				"Invalid upsert: upsert-from source 'b' projects 'author.name', which table 'dst' does not have",
+			);
+		});
+
+		it('refuses an upsert-from whose binding projects only the conflict column', () => {
+			expect(
+				() =>
+					nqlOrm('preserve').nql`src | select id | bind b
+upsert into narrow on id from b`.dump().sql,
+			).toThrow(
+				'Invalid upsert: upsert-from has nothing to update: every column this statement inserts is a conflict column; for rows without conflicts use insert-from with a source projecting the target columns, or the fluent builder with doNothing()',
+			);
+		});
 	});
 });
