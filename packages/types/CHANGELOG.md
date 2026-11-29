@@ -1,5 +1,19 @@
 # Changelog
 
+## [8.1.0](https://github.com/oorabona/db-semantic-planner/compare/types-v8.0.0...types-v8.1.0) (2026-11-29)
+
+
+### Features
+
+* **adapter-pgsql,cli,core,types:** Converge records and drops the indexes it manages ([5a27f80](https://github.com/oorabona/db-semantic-planner/commit/5a27f804b438b626d1cdcd578a5fb8fb2f1a7f5d)), closes [#1128](https://github.com/oorabona/db-semantic-planner/issues/1128)
+
+
+### Bug Fixes
+
+* **adapter-pgsql,core,nql:** Batch cells store what set() stores; no empty DO UPDATE SET ([#1155](https://github.com/oorabona/db-semantic-planner/issues/1155)) ([a24afdc](https://github.com/oorabona/db-semantic-planner/commit/a24afdcad5e6a7db7d0720bfb620f0169933ba9a)), closes [#1089](https://github.com/oorabona/db-semantic-planner/issues/1089) [#1096](https://github.com/oorabona/db-semantic-planner/issues/1096) [#1101](https://github.com/oorabona/db-semantic-planner/issues/1101) [#1042](https://github.com/oorabona/db-semantic-planner/issues/1042) [#1025](https://github.com/oorabona/db-semantic-planner/issues/1025)
+* **core,adapter-pgsql:** Refuse or compile six silent-loss paths ([#1164](https://github.com/oorabona/db-semantic-planner/issues/1164)) ([2878adf](https://github.com/oorabona/db-semantic-planner/commit/2878adf525bd78d1c4bec2885fda85acd57d770e)), closes [#1093](https://github.com/oorabona/db-semantic-planner/issues/1093) [#1084](https://github.com/oorabona/db-semantic-planner/issues/1084) [#1075](https://github.com/oorabona/db-semantic-planner/issues/1075) [#1095](https://github.com/oorabona/db-semantic-planner/issues/1095) [#1009](https://github.com/oorabona/db-semantic-planner/issues/1009) [#1044](https://github.com/oorabona/db-semantic-planner/issues/1044) [#1145](https://github.com/oorabona/db-semantic-planner/issues/1145) [#1166](https://github.com/oorabona/db-semantic-planner/issues/1166)
+* **core:** Refuse DeleteBuilder.cascade(), which deleted no related rows ([#1161](https://github.com/oorabona/db-semantic-planner/issues/1161)) ([1a63195](https://github.com/oorabona/db-semantic-planner/commit/1a63195d4d543a5287c9af62054b0cc1d3a03dc9)), closes [#1129](https://github.com/oorabona/db-semantic-planner/issues/1129)
+
 ## [8.0.0](https://github.com/oorabona/db-semantic-planner/compare/types-v7.0.0...types-v8.0.0) (2026-11-28)
 
 

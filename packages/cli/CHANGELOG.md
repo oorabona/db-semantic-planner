@@ -1,5 +1,22 @@
 # Changelog
 
+## [5.1.0](https://github.com/oorabona/db-semantic-planner/compare/cli-v5.0.10...cli-v5.1.0) (2026-11-29)
+
+
+### Features
+
+* **adapter-pgsql,cli,core,types:** Converge records and drops the indexes it manages ([5a27f80](https://github.com/oorabona/db-semantic-planner/commit/5a27f804b438b626d1cdcd578a5fb8fb2f1a7f5d)), closes [#1128](https://github.com/oorabona/db-semantic-planner/issues/1128)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/adapter-pgsql bumped to 10.1.0
+    * @dbsp/core bumped to 9.1.0
+    * @dbsp/nql bumped to 3.0.2
+    * @dbsp/types bumped to 8.1.0
+
 ## [5.0.10](https://github.com/oorabona/db-semantic-planner/compare/cli-v5.0.9...cli-v5.0.10) (2026-11-28)
 
 

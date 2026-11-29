@@ -1,5 +1,20 @@
 # Changelog
 
+## [3.0.2](https://github.com/oorabona/db-semantic-planner/compare/nql-v3.0.1...nql-v3.0.2) (2026-11-29)
+
+
+### Bug Fixes
+
+* **adapter-pgsql,core,nql:** Batch cells store what set() stores; no empty DO UPDATE SET ([#1155](https://github.com/oorabona/db-semantic-planner/issues/1155)) ([a24afdc](https://github.com/oorabona/db-semantic-planner/commit/a24afdcad5e6a7db7d0720bfb620f0169933ba9a)), closes [#1089](https://github.com/oorabona/db-semantic-planner/issues/1089) [#1096](https://github.com/oorabona/db-semantic-planner/issues/1096) [#1101](https://github.com/oorabona/db-semantic-planner/issues/1101) [#1042](https://github.com/oorabona/db-semantic-planner/issues/1042) [#1025](https://github.com/oorabona/db-semantic-planner/issues/1025)
+* **nql:** Resolve where x in (binding) for an aliased single-column binding ([#1168](https://github.com/oorabona/db-semantic-planner/issues/1168)) ([4e64ce5](https://github.com/oorabona/db-semantic-planner/commit/4e64ce52881350eb3cde0aa3fe01b09d919af31d)), closes [#1138](https://github.com/oorabona/db-semantic-planner/issues/1138)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/types bumped to 8.1.0
+
 ## [3.0.1](https://github.com/oorabona/db-semantic-planner/compare/nql-v3.0.0...nql-v3.0.1) (2026-11-28)
 
 
