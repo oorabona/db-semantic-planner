@@ -425,6 +425,21 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 		]);
 	});
 
+	it('nql: a bound mutation returns its JSON values to the next statement (#1171)', async () => {
+		for (const [text, value] of [
+			['[]', []],
+			['[1,2]', [1, 2]],
+			['"a"', 'a'],
+			['{"a":[1]}', { a: [1] }],
+		] as const) {
+			await query(`TRUNCATE ${SCHEMA}.posts`);
+			expect(
+				await orm.nql`insert into posts set id = ${1}, meta = ${text} | select meta | bind ins
+ins | select meta`.all(),
+			).toEqual([{ meta: value }]);
+		}
+	});
+
 	it('json arrays: batchValues returns one row per cell', async () => {
 		expect(
 			await orm
