@@ -8,7 +8,19 @@
  *   [RETURNING ...]
  */
 
-import { createOrm, InvalidOperationError, schema } from '@dbsp/core';
+import {
+	caseWhen,
+	createOrm,
+	eq,
+	InvalidOperationError,
+	literal,
+	outerRef,
+	param,
+	ref,
+	schema,
+	sql,
+	subquery,
+} from '@dbsp/core';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 import { stringMutationOrm } from '../test-compat/issue-441.js';
@@ -87,22 +99,43 @@ describe('SC-05: basic batch update', () => {
 		expect(result.parameters[1]).toEqual([100, 200, 300]);
 	});
 
-	it('keeps wrapper-shaped row values opaque in unnest column arrays', () => {
+	it('refuses a param-shaped record and carries other plain objects', () => {
 		const adapter = createBatchAdapter();
-		const paramShaped = { kind: 'param', value: 7 };
 		const literalShaped = { kind: 'literal', value: 'x' };
-		const result = adapter.compileBatchUpdate({
+		const carried = adapter.compileBatchUpdate({
 			type: 'batchUpdate',
 			table: 'calls',
 			matchColumns: ['id'],
 			updates: [
-				{ id: 1, callee_id: paramShaped },
-				{ id: 2, callee_id: literalShaped },
+				{ id: 1, callee_id: literalShaped },
+				{ id: 2, callee_id: 5 },
 			],
 		});
+		expect(carried.parameters).toEqual([
+			[1, 2],
+			[literalShaped, 5],
+		]);
 
-		expect(result.parameters[1]).toEqual([paramShaped, literalShaped]);
-		expect(result.parameters[1]).not.toEqual([7, 'x']);
+		const message =
+			"Invalid update: batchSet row 0 column 'callee_id' is an object shaped like a param() intent; pass JSON.stringify(document) if it is JSON data for a json column, or use set() per row";
+		expect(() =>
+			adapter.compileBatchUpdate({
+				type: 'batchUpdate',
+				table: 'calls',
+				matchColumns: ['id'],
+				updates: [{ id: 1, callee_id: { kind: 'param', value: 7 } }],
+			}),
+		).toThrow(message);
+		expect(() =>
+			batchOn('jsonb').compileBatchUpdate({
+				type: 'batchUpdate',
+				table: 't',
+				matchColumns: ['k'],
+				updates: [{ k: 1, v: { kind: 'param', value: 7 } }],
+			}),
+		).toThrow(
+			"Invalid update: batchSet row 0 column 'v' is an object shaped like a param() intent; pass JSON.stringify(document) if it is JSON data for a json column, or use set() per row",
+		);
 	});
 });
 
@@ -215,7 +248,7 @@ describe('SC-06: mixed scalar + array SET', () => {
 // ---------------------------------------------------------------------------
 describe('batchSet keeps its array casts (ADR 0011 delivery 4)', () => {
 	it('batchSet keeps its array casts', () => {
-		// The INSERT/UPSERT cast corrections do not reach batch row cells (class D).
+		// The INSERT element types apply to batch columns, match columns included.
 		const typed = schema({
 			c: {
 				id: { type: 'integer', primaryKey: true },
@@ -240,7 +273,240 @@ describe('batchSet keeps its array casts (ADR 0011 delivery 4)', () => {
 				])
 				.dump().sql,
 		).toBe(
-			'UPDATE c SET ts = t.ts,j = t.j,n = t.n,f = t.f,g = t.g FROM unnest(CAST($1 AS int4[]), CAST($2 AS timestamptz[]), CAST($3 AS jsonb[]), CAST($4 AS float8[]), CAST($5 AS float8[]), CAST($6 AS float8[])) AS t(id, ts, j, n, f, g) WHERE c.id = t.id',
+			'UPDATE c SET ts = t.ts,j = t.j,n = t.n,f = t.f,g = t.g FROM unnest(CAST($1 AS int4[]), CAST($2 AS timestamp[]), CAST($3 AS json[]), CAST($4 AS int4[]), CAST($5 AS float4[]), CAST($6 AS float8[])) AS t(id, ts, j, n, f, g) WHERE c.id = t.id',
+		);
+		const at = new Date('2024-01-01T12:00:00Z');
+		expect(
+			orm
+				.update('c')
+				.batchSet('ts', [{ ts: at, n: 1 }])
+				.dump().sql,
+		).toBe(
+			'UPDATE c SET n = t.n FROM unnest(CAST($1 AS timestamp[]), CAST($2 AS int4[])) AS t(ts, n) WHERE c.ts = t.ts',
+		);
+	});
+});
+
+/** A compile-only adapter over `t(k integer, v <type>, w text)`. */
+function batchOn(type: string) {
+	const model = schema({
+		t: {
+			k: { type: 'integer', primaryKey: true, nullable: true },
+			k2: { type: 'integer', nullable: true },
+			v: { type: 'text', dbType: type, nullable: true },
+			w: { type: 'text', nullable: true },
+		},
+	}).model;
+	return createPgCompileOnlyAdapter({ model });
+}
+
+describe('batchSet cells are plain values a column array carries (#1089)', () => {
+	const compile = (
+		updates: Record<string, unknown>[],
+		matchColumns: string[] = ['k'],
+		type = 'text',
+		scalarSet?: Record<string, unknown>,
+	) =>
+		batchOn(type).compileBatchUpdate({
+			type: 'batchUpdate',
+			table: 't',
+			matchColumns,
+			updates,
+			...(scalarSet && { scalarSet }),
+		});
+	const refusal = (fn: () => unknown) => {
+		try {
+			fn();
+		} catch (error) {
+			expect(error).toBeInstanceOf(InvalidOperationError);
+			return (error as Error).message;
+		}
+		throw new Error('expected a refusal');
+	};
+
+	it('carries a NULL assignment cell', () => {
+		const result = compile(
+			[
+				{ k: 1, w: null },
+				{ k: 2, w: 'x' },
+			],
+			['k'],
+		);
+		expect(result.parameters).toEqual([
+			[1, 2],
+			[null, 'x'],
+		]);
+	});
+
+	it('carries JSON text cells in a json column', () => {
+		const result = compile(
+			[
+				{ k: 1, v: JSON.stringify([10, 11]) },
+				{ k: 2, v: JSON.stringify([20, 21]) },
+			],
+			['k'],
+			'json',
+		);
+		expect(result.sql).toBe(
+			'UPDATE t SET v = t1.v FROM unnest(CAST($1 AS int4[]), CAST($2 AS json[])) AS t1(k, v) WHERE t.k = t1.k',
+		);
+		expect(result.parameters).toEqual([
+			[1, 2],
+			['[10,11]', '[20,21]'],
+		]);
+	});
+
+	it('refuses an array cell in a batchSet row', () => {
+		expect(
+			refusal(() =>
+				compile(
+					[
+						{ k: 1, v: [10, 11] },
+						{ k: 2, v: [20, 21] },
+					],
+					['k'],
+					'jsonb',
+				),
+			),
+		).toBe(
+			"Invalid update: batchSet row 0 column 'v' is an array; pass JSON text (JSON.stringify) for a json column",
+		);
+	});
+
+	it('refuses expression and param() cells in a batchSet row', () => {
+		const orm = createOrm({
+			schema: batchSchema,
+			adapter: createBatchAdapter(),
+		});
+		const cases: [unknown, string][] = [
+			[literal(7), 'an expression'],
+			[ref('k'), 'ref()'],
+			[param(6), 'an expression'],
+			[outerRef('k'), 'outerRef()'],
+			[orm.tables.calls.id, 'a ColumnRef'],
+			[subquery('calls').select('id').build(), 'a SubqueryExpression'],
+			[subquery('calls'), 'a query builder'],
+			[caseWhen(eq('k', 1), literal('x')), 'an unfinished caseWhen()'],
+			[orm.select('calls'), 'a query builder'],
+			[{ kind: 'ref', outer: true }, 'outerRef()'],
+		];
+		for (const [cell, word] of cases) {
+			expect(refusal(() => compile([{ k: 1, w: cell }]))).toBe(
+				`Invalid update: batchSet row 0 column 'w' is ${word}; batch cells are plain values; use set() per row`,
+			);
+		}
+	});
+
+	it('refuses accessor and class-instance cells', () => {
+		class Point {
+			toPostgres() {
+				return '(1,1)';
+			}
+		}
+		expect(
+			refusal(() =>
+				compile([
+					{
+						k: 1,
+						w: {
+							get v() {
+								return 1;
+							},
+						},
+					},
+				]),
+			),
+		).toBe(
+			"Invalid update: batchSet row 0 column 'w' is an object with an accessor property; pass a string",
+		);
+		expect(refusal(() => compile([{ k: 1, w: new Point() }]))).toBe(
+			"Invalid update: batchSet row 0 column 'w' is a class instance; pass a string",
+		);
+	});
+
+	it('classifies and transposes the same extracted cell', () => {
+		let reads = 0;
+		const row = { k: 1 } as Record<string, unknown>;
+		Object.defineProperty(row, 'w', {
+			enumerable: true,
+			get: () => (reads++ === 0 ? 'valid' : ['uncarried']),
+		});
+		const result = compile([row]);
+		expect(reads).toBe(1);
+		expect(result.parameters).toEqual([[1], ['valid']]);
+	});
+
+	it('refuses a sql() cell in a batchSet row', () => {
+		expect(refusal(() => compile([{ k: 1, w: sql('3') }]))).toBe(
+			"Invalid update: batchSet row 0 column 'w' is a sql() marker; batch cells are plain values; use set() per row",
+		);
+	});
+
+	it('refuses a batchSet on a box column', () => {
+		const message =
+			"Invalid update: batchSet column 'v' has type box, whose array form an unnest column cannot carry; update those rows with set()";
+		expect(
+			refusal(() => compile([{ k: 1, v: '(1,1),(0,0)' }], ['k'], 'box')),
+		).toBe(message);
+		expect(
+			refusal(() =>
+				compile([{ v: '(1,1),(0,0)', w: 'a' }], ['v'], 'box', {
+					v: '(2,2),(0,0)',
+				}),
+			),
+		).toBe(message);
+		const setOnly = compile([{ k: 1, w: 'a' }], ['k'], 'box', {
+			v: '(1,1),(0,0)',
+		});
+		expect(setOnly.sql).toBe(
+			'UPDATE t SET w = t1.w,v = $3 FROM unnest(CAST($1 AS int4[]), CAST($2 AS text[])) AS t1(k, w) WHERE t.k = t1.k',
+		);
+		expect(setOnly.parameters).toEqual([[1], ['a'], '(1,1),(0,0)']);
+	});
+
+	it('refuses a binary cell outside a bytea column', () => {
+		for (const cell of [Buffer.from('a'), new Uint8Array([97])]) {
+			expect(refusal(() => compile([{ k: 1, w: cell }]))).toBe(
+				"Invalid update: batchSet row 0 column 'w' is a binary value; a binary cell needs a bytea column; pass a string",
+			);
+		}
+		const bytes = compile([{ k: 1, v: Buffer.from('a') }], ['k'], 'bytea');
+		expect(bytes.sql).toBe(
+			'UPDATE t SET v = t1.v FROM unnest(CAST($1 AS int4[]), CAST($2 AS bytea[])) AS t1(k, v) WHERE t.k = t1.k',
+		);
+		expect(
+			refusal(() => compile([{ k: 1, w: { toPostgres: () => null } }])),
+		).toBe(
+			"Invalid update: batchSet row 0 column 'w' is an object with a function property; pass a string",
+		);
+	});
+
+	it('refuses a NULL match key', () => {
+		expect(
+			refusal(() =>
+				compile(
+					[
+						{ k: 1, k2: 1, w: 'a' },
+						{ k: 2, k2: null, w: 'b' },
+					],
+					['k', 'k2'],
+				),
+			),
+		).toBe(
+			"Invalid update: batchSet row 1 column 'k2' is null; a NULL match key matches no row; update that row with where() and set()",
+		);
+		expect(
+			refusal(() =>
+				compile(
+					[
+						{ k: 1, k2: 1, w: 'a' },
+						{ k: 2, k2: undefined, w: 'b' },
+					],
+					['k', 'k2'],
+				),
+			),
+		).toBe(
+			"Invalid update: batchSet row 1 column 'k2' is undefined; a NULL match key matches no row; update that row with where() and set()",
 		);
 	});
 });

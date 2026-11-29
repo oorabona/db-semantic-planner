@@ -9,6 +9,7 @@
  * - WHERE clause for conflict resolution
  */
 
+import { InvalidOperationError } from '@dbsp/core';
 import type { MutationReturningItem, WhereIntent } from '@dbsp/types';
 import type { InferClause, Node, OnConflictClause } from '@pgsql/types';
 import { funcCall, sqlColumnRef } from '../ast-helpers.js';
@@ -172,6 +173,11 @@ export function buildOnConflictClause(
 		config.updateColumnAddresses?.map((address) => address.physicalName) ??
 		config.updateColumns ??
 		config.columns;
+	if (updateColumns.length === 0)
+		throw new InvalidOperationError(
+			'upsert',
+			'ON CONFLICT DO UPDATE has nothing to assign: the explicit set is empty, or every column this statement inserts is a conflict column; use doNothing() or name a column to update',
+		);
 	const useExcluded = config.useExcluded ?? true;
 
 	const targetList: Node[] = updateColumns.map((col) => {

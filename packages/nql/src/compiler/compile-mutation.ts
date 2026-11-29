@@ -186,7 +186,10 @@ function compileInsertFrom(
 		/* v8 ignore next — NQL grammar does not produce explicit column lists for INSERT FROM -- @preserve */
 		...(insertFrom.columns !== undefined && { columns: insertFrom.columns }),
 		...(insertFrom.where !== undefined && {
-			where: fns.compileExpression(insertFrom.where, ctx, fns),
+			where: resolveBindingsInWhere(
+				fns.compileExpression(insertFrom.where, ctx, fns),
+				bindings,
+			),
 		}),
 		...(insertFrom.limit !== undefined && {
 			limit: resolveIntegerCount(insertFrom.limit, ctx, 'insert-from limit'),
@@ -333,7 +336,10 @@ function compileUpsertFrom(
 		}),
 		/* v8 ignore stop -- @preserve */
 		...(upsertFrom.where !== undefined && {
-			where: fns.compileExpression(upsertFrom.where, ctx, fns),
+			where: resolveBindingsInWhere(
+				fns.compileExpression(upsertFrom.where, ctx, fns),
+				bindings,
+			),
 		}),
 		...(upsertFrom.limit !== undefined && {
 			limit: resolveIntegerCount(upsertFrom.limit, ctx, 'upsert-from limit'),

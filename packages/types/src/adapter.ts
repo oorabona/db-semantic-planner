@@ -169,7 +169,10 @@ export interface CompileOptionsBase {
 	/**
 	 * Row count threshold for switching INSERT compilation from VALUES to unnest strategy.
 	 * Rows <= threshold use VALUES ($1,$2),... Rows > threshold use SELECT unnest($1::type[]),...
-	 * Set to 0 to force unnest for all batch sizes.
+	 * Set to 0 to make every non-empty batch eligible for unnest. A batch with an
+	 * array-typed, `box`, `geometry` or `geography` column, a binary cell outside
+	 * a `bytea` column, or cells unnest cannot carry uses VALUES at any size,
+	 * within the parameter limit.
 	 * @default 50
 	 */
 	readonly batchThreshold?: number;

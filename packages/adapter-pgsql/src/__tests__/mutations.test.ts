@@ -2,7 +2,7 @@
  * Mutation Compiler Tests
  */
 
-import { exists, notExists, ref, schema as schemaFn } from '@dbsp/core';
+import { exists, notExists, param, ref, schema as schemaFn } from '@dbsp/core';
 import type { Node } from '@pgsql/types';
 import { describe, expect, it } from 'vitest';
 import { createDeclaredNameResolver } from '../declared-name-resolver.js';
@@ -621,6 +621,31 @@ describe('Alias-aware mutation RETURNING intent emission (#217)', () => {
 		expectReturningAlias(sql, 'users', 'email', 'contact');
 	});
 
+	it('refuses an upsert-from projection with nothing to update', () => {
+		expect(() =>
+			adapter.compileUpsertFrom({
+				type: 'upsert_from',
+				table: queryLocal('users'),
+				source: 'import_users',
+				conflictColumns: ['id'],
+				columns: ['id'].map(queryLocal),
+			}),
+		).toThrow(
+			'Invalid upsert: upsert-from has nothing to update: every column this statement inserts is a conflict column; for rows without conflicts use insert-from with a source projecting the target columns, or the fluent builder with doNothing()',
+		);
+		expect(() =>
+			adapter.compileUpsertFrom({
+				type: 'upsert_from',
+				table: queryLocal('users'),
+				source: 'import_users',
+				conflictColumns: ['id'],
+				columns: [],
+			}),
+		).toThrow(
+			'Invalid upsert: upsert-from columns must name at least one column; omit columns to insert every column of the target',
+		);
+	});
+
 	it('quotes hostile forged output aliases instead of concatenating raw SQL', () => {
 		const output = 'bad"; DROP TABLE users; --';
 		const { sql } = adapter.compileInsert({
@@ -758,5 +783,219 @@ describe('DELETE-NOTEXISTS-ALIAS: notExists() resolves relation to real table na
 		const { sql } = adapterWithModel.compileDelete(intent);
 		expect(sql).toMatch(/NOT.*EXISTS/i);
 		expect(sql).toMatch(/symbols/i);
+	});
+});
+
+// ============================================================================
+// #1096: non-comma-delimiter types and binary cells route to VALUES
+// ============================================================================
+
+describe('batch INSERT/UPSERT strategy for cells unnest cannot carry (#1096)', () => {
+	const adapterFor = (columns: Record<string, unknown>) =>
+		createPgCompileOnlyAdapter({
+			model: schemaFn({
+				t: { id: { type: 'integer', primaryKey: true }, ...columns },
+			} as never).model,
+		});
+	const rows = (n: number, cells: () => Record<string, unknown>) =>
+		Array.from({ length: n }, (_, i) => ({ id: i + 1, ...cells() }));
+	/** `($1, $2), ($3, $4), …` for `n` rows of `width` cells. */
+	const valuesList = (n: number, width: number) =>
+		Array.from(
+			{ length: n },
+			(_, row) =>
+				`(${Array.from({ length: width }, (_, cell) => `$${row * width + cell + 1}`).join(', ')})`,
+		).join(', ');
+
+	it('inserts a box column through VALUES above the threshold', () => {
+		const adapter = adapterFor({ b: { type: 'text', dbType: 'box' } });
+		const box = () => ({ b: '(1,1),(0,0)' });
+		expect(
+			adapter.compileInsert({
+				type: 'insert',
+				table: 't',
+				values: rows(51, box),
+			}).sql,
+		).toBe(`INSERT INTO t (id, b) VALUES ${valuesList(51, 2)}`);
+		expect(
+			adapter.compileInsert(
+				{ type: 'insert', table: 't', values: rows(2, box) },
+				{ batchThreshold: 0 },
+			).sql,
+		).toBe('INSERT INTO t (id, b) VALUES ($1, $2), ($3, $4)');
+	});
+
+	it('upserts non-comma-delimiter columns through VALUES above the threshold', () => {
+		const upsert = (dbType: string) =>
+			adapterFor({ b: { type: 'text', dbType } }).compileUpsert({
+				type: 'upsert',
+				table: 't',
+				values: rows(51, () => ({ b: 'x' })),
+				onConflict: { columns: ['id'] },
+				action: { type: 'doUpdate' },
+			}).sql;
+		const tail = ' ON CONFLICT (id) DO UPDATE SET b = excluded.b';
+		for (const dbType of [
+			'geometry',
+			'public.geometry(Point,4326)',
+			'Geometry',
+			'"public"."geography"',
+			'pg_catalog.box',
+			'spatial.geometry(Point,4326)',
+		]) {
+			expect(upsert(dbType)).toBe(
+				`INSERT INTO t (id, b) VALUES ${valuesList(51, 2)}${tail}`,
+			);
+		}
+		expect(upsert('"Box"')).toBe(
+			`INSERT INTO t (id, b) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS "Box"[])) AS b${tail}`,
+		);
+		expect(upsert('app.box')).toBe(
+			`INSERT INTO t (id, b) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS app.box[])) AS b${tail}`,
+		);
+		const doUpdateOnly = adapterFor({
+			b: { type: 'text', dbType: 'box' },
+			w: 'text',
+		}).compileUpsert({
+			type: 'upsert',
+			table: 't',
+			values: rows(51, () => ({ w: 'x' })),
+			onConflict: { columns: ['id'] },
+			action: { type: 'doUpdate', set: { b: '(1,1),(0,0)' } },
+		});
+		expect(doUpdateOnly.sql).toBe(
+			'INSERT INTO t (id, w) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS text[])) AS w ON CONFLICT (id) DO UPDATE SET b = $3',
+		);
+	});
+
+	it('keeps unnest for comma-delimited types above the threshold', () => {
+		const adapter = adapterFor({ w: 'text', n: 'integer' });
+		expect(
+			adapter.compileInsert({
+				type: 'insert',
+				table: 't',
+				values: rows(51, () => ({ w: 'x', n: 1 })),
+			}).sql,
+		).toBe(
+			'INSERT INTO t (id, w, n) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS text[])) AS w, unnest(CAST($3 AS int4[])) AS n',
+		);
+	});
+
+	it('inserts binary cells outside a bytea column through VALUES', () => {
+		const adapter = adapterFor({
+			w: 'text',
+			v: { type: 'text', dbType: 'bytea' },
+		});
+		for (const cell of [
+			Buffer.from('a'),
+			new Uint8Array([97]),
+			param(Buffer.from('a')),
+		]) {
+			for (const [count, options] of [
+				[51, undefined],
+				[2, { batchThreshold: 0 }],
+			] as const) {
+				const text = rows(count, () => ({ w: cell }));
+				const bytes = rows(count, () => ({ v: cell }));
+				expect(
+					adapter.compileInsert(
+						{ type: 'insert', table: 't', values: text },
+						options,
+					).sql,
+				).toBe(`INSERT INTO t (id, w) VALUES ${valuesList(count, 2)}`);
+				expect(
+					adapter.compileUpsert(
+						{
+							type: 'upsert',
+							table: 't',
+							values: text,
+							onConflict: { columns: ['id'] },
+							action: { type: 'doNothing' },
+						},
+						options,
+					).sql,
+				).toBe(
+					`INSERT INTO t (id, w) VALUES ${valuesList(count, 2)} ON CONFLICT (id) DO NOTHING`,
+				);
+				expect(
+					adapter.compileInsert(
+						{ type: 'insert', table: 't', values: bytes },
+						options,
+					).sql,
+				).toBe(
+					'INSERT INTO t (id, v) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS bytea[])) AS v',
+				);
+			}
+		}
+	});
+
+	it('refuses an upsert whose DO UPDATE has no assignment', () => {
+		const adapter = createPgCompileOnlyAdapter({
+			model: schemaFn({
+				posts: {
+					id: { type: 'integer', primaryKey: true },
+					title: 'text',
+					score: 'integer',
+				},
+			}).model,
+		});
+		const message =
+			'Invalid upsert: ON CONFLICT DO UPDATE has nothing to assign: the explicit set is empty, or every column this statement inserts is a conflict column; use doNothing() or name a column to update';
+		for (const options of [undefined, { batchThreshold: 0 }]) {
+			expect(() =>
+				adapter.compileUpsert(
+					{
+						type: 'upsert',
+						table: 'posts',
+						values: [{ id: 1 }, { id: 2 }],
+						onConflict: { columns: ['id'] },
+						action: { type: 'doUpdate' },
+					},
+					options,
+				),
+			).toThrow(message);
+			expect(() =>
+				adapter.compileUpsert(
+					{
+						type: 'upsert',
+						table: 'posts',
+						values: [
+							{ id: 1, score: 1 },
+							{ id: 2, score: 2 },
+						],
+						onConflict: { columns: ['id'] },
+						action: { type: 'doUpdate', set: {} },
+					},
+					options,
+				),
+			).toThrow(message);
+		}
+		expect(
+			adapter.compileUpsert({
+				type: 'upsert',
+				table: 'posts',
+				values: [{ id: 1 }],
+				onConflict: { constraint: 'pk_posts' },
+				action: { type: 'doUpdate' },
+			}).sql,
+		).toBe(
+			'INSERT INTO posts (id) VALUES ($1) ON CONFLICT ON CONSTRAINT pk_posts DO UPDATE SET id = excluded.id',
+		);
+	});
+
+	it('refuses a VALUES-routed box batch above the parameter limit', () => {
+		const adapter = adapterFor({
+			b: { type: 'text', dbType: 'box' },
+			w: 'text',
+		});
+		expect(() =>
+			adapter.compileInsert({
+				type: 'insert',
+				table: 't',
+				values: rows(21_846, () => ({ b: '(1,1),(0,0)', w: 'x' })),
+			}),
+		).toThrow(
+			'Invalid insert: insert: batch requires 65538 parameters, exceeding PostgreSQL limit 65535',
+		);
 	});
 });

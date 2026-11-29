@@ -15,6 +15,7 @@ import {
 import {
 	coerceValue,
 	inspectMutationRows,
+	leafKind,
 	resolveSelectWhere,
 	resolveValueExpression,
 } from '@dbsp/core/internal';
@@ -49,6 +50,7 @@ import {
 } from './binding-registry.js';
 import { buildCustomFnFilter, renumberParamRefsInAst } from './compiler.js';
 import {
+	inferPgArrayType,
 	parseRawExpression,
 	transposeToColumnArrays,
 	validateBatchCardinality,
@@ -56,6 +58,8 @@ import {
 import {
 	dbTypeCastTarget,
 	renderColumnDbType,
+	splitDbType,
+	splitQualifiedIdentifier,
 	validateDbType,
 } from './db-type.js';
 import { deparseQuoted } from './deparse.js';
@@ -398,10 +402,7 @@ function getColumnTypes(
 			// Mutation compiler columns are physical identifiers. Keep the cast map
 			// in that same SQL namespace after looking up the logical model column.
 			const physicalName = declaredMutationColumn(deps, tableName, col);
-			const arrayBase =
-				operation === 'update'
-					? undefined
-					: insertArrayBase(authored, castTarget, columnIR.type);
+			const arrayBase = insertArrayBase(authored, castTarget, columnIR.type);
 			result[physicalName] = {
 				logicalTable: tableName,
 				logicalColumn: col,
@@ -415,7 +416,7 @@ function getColumnTypes(
 }
 
 /**
- * The element type an INSERT/UPSERT `unnest` array cast must name when the
+ * The element type a batch `unnest` array cast must name when the
  * base mapping would store other values than VALUES does: a physical
  * `timestamp` or `json`, the logical `number` (DDL `INTEGER`) and
  * `float(1..24)` (`real`).
@@ -601,6 +602,154 @@ function hasArrayTypedColumn(
 	);
 }
 
+/**
+ * The name of a type whose array literal does not use a comma delimiter
+ * (`box`, PostGIS `geometry`/`geography`), which an `unnest` column array
+ * cannot carry, or undefined. `geometry` and `geography` match in any schema;
+ * `box` unqualified or in `pg_catalog`. An unquoted name is compared
+ * lower-cased, a quoted one exactly.
+ */
+function nonCommaDelimiterType(databaseType: string): string | undefined {
+	const base = splitDbType(databaseType).base;
+	const qualified = splitQualifiedIdentifier(base);
+	const name = identifierText(qualified ? qualified.name : base);
+	const schema = qualified ? identifierText(qualified.schema) : undefined;
+	if (name === 'geometry' || name === 'geography') return name;
+	if (name === 'box' && (schema === undefined || schema === 'pg_catalog'))
+		return name;
+	return undefined;
+}
+
+function identifierText(part: string): string {
+	const trimmed = part.trim();
+	return trimmed.startsWith('"') && trimmed.endsWith('"')
+		? trimmed.slice(1, -1).replace(/""/g, '"')
+		: trimmed.toLowerCase();
+}
+
+/** The element type of the array a batch column is cast to. */
+function unnestElementType(
+	physicalColumn: string,
+	columnTypes: Record<string, MutationColumnMetadata> | undefined,
+	sample?: unknown,
+): string {
+	return inferPgArrayType(physicalColumn, columnTypes, sample)
+		.slice(0, -2)
+		.trim()
+		.toLowerCase();
+}
+
+/**
+ * Whether an `unnest` batch would store other values than VALUES for these
+ * columns: a non-comma-delimiter column type, or a binary cell (the value a
+ * `param(v)` transports included) in a column whose array element is not
+ * `bytea`.
+ */
+function needsValuesStrategy(
+	table: string,
+	columns: readonly string[],
+	values: readonly (readonly unknown[])[],
+	columnTypes: Record<string, MutationColumnMetadata> | undefined,
+	deps: AdapterCompilerDeps,
+): boolean {
+	if (
+		Object.values(columnTypes ?? {}).some(
+			(metadata) => nonCommaDelimiterType(metadata.databaseType) !== undefined,
+		)
+	)
+		return true;
+	return columns.some((column, index) => {
+		const binary = values.some((row) =>
+			ArrayBuffer.isView(unwrapParamIntent(row[index])),
+		);
+		return (
+			binary &&
+			unnestElementType(
+				declaredMutationColumn(deps, table, column),
+				columnTypes,
+			) !== 'bytea'
+		);
+	});
+}
+
+/** Leaf kinds an expression resolver would read (ADR 0011); a batch cell is never one. */
+const DX_LEAF_KINDS = new Set([
+	'an expression',
+	'a ColumnRef',
+	'a SubqueryExpression',
+	'ref()',
+	'outerRef()',
+	'a query builder',
+	'a sql() marker',
+	'an unfinished caseWhen()',
+]);
+
+/** The word for a cell `carriedByUnnest` refuses. */
+function uncarriedKind(cell: unknown): string {
+	if (typeof cell !== 'object' || cell === null) return leafKind(cell);
+	if (Array.isArray(cell)) return 'an array';
+	const prototype = Object.getPrototypeOf(cell);
+	if (prototype !== Object.prototype && prototype !== null)
+		return 'a class instance';
+	const descriptors = Object.getOwnPropertyDescriptors(cell);
+	const values = Reflect.ownKeys(descriptors).map(
+		(key) => descriptors[key as keyof typeof descriptors] as PropertyDescriptor,
+	);
+	if (values.some((d) => d.get !== undefined || d.set !== undefined))
+		return 'an object with an accessor property';
+	if (values.some((d) => typeof d.value === 'function'))
+		return 'an object with a function property';
+	if (isParamIntent(cell)) return 'an object shaped like a param() intent';
+	return leafKind(cell);
+}
+
+function uncarriedRemedy(kind: string): string {
+	if (kind === 'an array')
+		return 'pass JSON text (JSON.stringify) for a json column';
+	if (kind === 'an object shaped like a param() intent')
+		return 'pass JSON.stringify(document) if it is JSON data for a json column, or use set() per row';
+	if (DX_LEAF_KINDS.has(kind))
+		return 'batch cells are plain values; use set() per row';
+	return 'pass a string';
+}
+
+/**
+ * Checks one `batchSet` cell, read once by the caller, before it is
+ * transposed (#1089): no expression or marker, only what a column array
+ * carries as `set()` would store it, binary cells only in `bytea`, and no
+ * `NULL` match key.
+ */
+function assertBatchCell(
+	cell: unknown,
+	column: string,
+	row: number,
+	isMatchColumn: boolean,
+	elementType: () => string,
+): void {
+	const refuse = (kind: string, remedy: string): never => {
+		throw new InvalidOperationError(
+			'update',
+			`batchSet row ${row} column '${column}' is ${kind}; ${remedy}`,
+		);
+	};
+	const kind = leafKind(cell);
+	if (DX_LEAF_KINDS.has(kind)) refuse(kind, uncarriedRemedy(kind));
+	if (!carriedByUnnest(cell)) {
+		const uncarried = uncarriedKind(cell);
+		refuse(uncarried, uncarriedRemedy(uncarried));
+	}
+	if (ArrayBuffer.isView(cell) && elementType() !== 'bytea')
+		refuse(
+			'a binary value',
+			'a binary cell needs a bytea column; pass a string',
+		);
+	if (isMatchColumn && (cell === null || cell === undefined))
+		refuse(
+			kind,
+			'a NULL match key matches no row; update that row with where() and set()',
+		);
+}
+
 // ============================================================================
 // compileInsert
 // ============================================================================
@@ -610,7 +759,11 @@ function hasArrayTypedColumn(
  *
  * Strategy switch (per CompileOptions):
  * - rows <= batchThreshold (default 50): VALUES ($1,$2),($3,$4),...
- * - rows > batchThreshold OR batchThreshold === 0: SELECT unnest($1::type[]),...
+ * - rows > batchThreshold, or batchThreshold === 0 for a non-empty batch:
+ *   SELECT unnest($1::type[]),... when the rows are homogeneous, no column is
+ *   array-typed or of a non-comma-delimiter type (box, geometry, geography),
+ *   and every cell travels in a column array as VALUES would store it
+ *   (binary cells only in bytea); VALUES otherwise.
  *
  * Extracted body of PgAdapter.compileInsert().
  */
@@ -650,12 +803,14 @@ export function compileInsert(
 	const batchThreshold = options?.batchThreshold ?? 50;
 	// unnest only when every cell is carried as is and no column is array-typed;
 	// otherwise VALUES stores the same rows (ADR 0011 delivery 4).
+	const candidateTypes = getColumnTypes(intent.table, columns, deps);
 	const useUnnest =
 		!heterogeneous &&
 		values.length > 0 &&
 		(batchThreshold === 0 || values.length > batchThreshold) &&
-		!hasArrayTypedColumn(getColumnTypes(intent.table, columns, deps)) &&
-		values.every((row) => row.every(carriedByUnnest));
+		!hasArrayTypedColumn(candidateTypes) &&
+		values.every((row) => row.every(carriedByUnnest)) &&
+		!needsValuesStrategy(intent.table, columns, values, candidateTypes, deps);
 	const columnTypes = getColumnTypes(
 		intent.table,
 		columns,
@@ -921,18 +1076,8 @@ export function compileBatchUpdate(
 			);
 	}
 
-	// Build row-major values matrix and validate cardinality
-	const values = intent.updates.map((row, index) =>
-		allColumns.map((col) =>
-			rowKeys[index]?.has(col) ? (row[col] ?? null) : null,
-		),
-	);
-	validateBatchCardinality(allColumns, values);
-
-	// Transpose to column-major arrays
-	const columnArrays = transposeToColumnArrays(allColumns, values);
-
-	// Get column types for type inference
+	// Column checks first: the array-typed refusal, then the transposed
+	// columns' array delimiter (#1089).
 	const columnTypes = getColumnTypes(
 		intent.table,
 		[...allColumns, ...Object.keys(intent.scalarSet ?? {})],
@@ -940,6 +1085,41 @@ export function compileBatchUpdate(
 		new Set(allColumns),
 		'update',
 	);
+	for (const column of allColumns) {
+		const databaseType =
+			columnTypes?.[declaredMutationColumn(deps, intent.table, column)]
+				?.databaseType;
+		const delimiterType =
+			databaseType === undefined
+				? undefined
+				: nonCommaDelimiterType(databaseType);
+		if (delimiterType !== undefined)
+			throw new InvalidOperationError(
+				'update',
+				`batchSet column '${column}' has type ${databaseType}, whose array form an unnest column cannot carry; update those rows with set()`,
+			);
+	}
+
+	// Build the row-major values matrix: each cell is read once, checked, and
+	// that same value is transposed.
+	const values = intent.updates.map((row, index) =>
+		allColumns.map((col) => {
+			if (!rowKeys[index]?.has(col)) return null;
+			const cell = row[col];
+			assertBatchCell(cell, col, index, matchColumns.includes(col), () =>
+				unnestElementType(
+					declaredMutationColumn(deps, intent.table, col),
+					columnTypes,
+					cell,
+				),
+			);
+			return cell ?? null;
+		}),
+	);
+	validateBatchCardinality(allColumns, values);
+
+	// Transpose to column-major arrays
+	const columnArrays = transposeToColumnArrays(allColumns, values);
 
 	// Build scalar SET entries from scalarSet
 	const prepare = mutationValuePreparer(deps, intent.table, 'update');
@@ -1097,13 +1277,19 @@ export function compileUpsert(
 	const batchThreshold = options?.batchThreshold ?? 50;
 	// unnest only when every cell is carried as is and no column is array-typed;
 	// otherwise VALUES stores the same rows (ADR 0011 delivery 4).
+	const candidateTypes = getColumnTypes(
+		intent.table,
+		columns,
+		deps,
+		undefined,
+		'upsert',
+	);
 	const useUnnest =
 		values.length > 0 &&
 		(batchThreshold === 0 || values.length > batchThreshold) &&
-		!hasArrayTypedColumn(
-			getColumnTypes(intent.table, columns, deps, undefined, 'upsert'),
-		) &&
-		values.every((row) => row.every(carriedByUnnest));
+		!hasArrayTypedColumn(candidateTypes) &&
+		values.every((row) => row.every(carriedByUnnest)) &&
+		!needsValuesStrategy(intent.table, columns, values, candidateTypes, deps);
 
 	// Build conflict target
 	const conflictTarget: {
@@ -1302,6 +1488,11 @@ export function compileUpsertFrom(
 		...(bindingNames !== undefined && { bindingNames }),
 	});
 
+	if (intent.columns !== undefined && intent.columns.length === 0)
+		throw new InvalidOperationError(
+			'upsert',
+			'upsert-from columns must name at least one column; omit columns to insert every column of the target',
+		);
 	// Derive columns from model if not explicitly specified (needed for ON CONFLICT SET)
 	let columns: string[] | undefined;
 	if (intent.columns) {
