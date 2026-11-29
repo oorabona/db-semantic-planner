@@ -476,6 +476,32 @@ describe('compile-mutation: resolveBindingsInWhere', () => {
 		expect(where.subquery!.from).toBe('inactive');
 	});
 
+	it('resolves an aliased single-column binding to its output column (#1138)', () => {
+		const result = compileNql(
+			'posts | select id as key | bind ids\nupdate posts set score = 0 where id in (ids)',
+		);
+		expect((result.mutation as UpdateIntent).where).toEqual({
+			kind: 'in',
+			field: 'id',
+			subquery: {
+				type: 'select',
+				from: 'ids',
+				select: { type: 'fields', fields: ['key'] },
+			},
+		});
+	});
+
+	it('refuses a binding that exposes several columns in WHERE IN (#1138)', () => {
+		const result = compile(
+			'posts | select id, title | bind ids\nupdate posts set score = 0 where id in (ids)',
+			null,
+		);
+		expect(result.success).toBe(false);
+		expect(result.errors[0]?.message).toBe(
+			"where id in (ids) needs a binding that exposes exactly one column; 'ids' exposes 2 (id, title)",
+		);
+	});
+
 	it('resolves binding ref in delete WHERE IN', () => {
 		const result = compileNql(
 			"logs | where level = 'debug' | select id | bind debugLogs\ndelete from logs where id in (debugLogs)",

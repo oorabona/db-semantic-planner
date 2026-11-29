@@ -412,6 +412,28 @@ function extractReturningItems(
  */
 
 /**
+ * The output column names of a bound query, or undefined when one of them has
+ * no name (#1138): `select id` exposes `id`, `select id as key` exposes `key`.
+ */
+function bindingOutputColumns(
+	query: QueryIntent,
+): readonly string[] | undefined {
+	const select = query.select;
+	if (select && 'fields' in select)
+		return (select as SelectFieldsIntent).fields;
+	if (select?.type !== 'expressions') return undefined;
+	const names: string[] = [];
+	for (const column of select.columns) {
+		if (column.kind === 'columnAlias') names.push(column.alias);
+		else if (column.kind === 'column') names.push(column.as ?? column.column);
+		else if ('alias' in column && typeof column.alias === 'string')
+			names.push(column.alias);
+		else return undefined;
+	}
+	return names;
+}
+
+/**
  * Walk a WhereIntent tree and resolve any IN clause whose values contain
  * a branded binding reference matching a bound CTE name -> convert to subquery.
  */
@@ -433,12 +455,12 @@ export function resolveBindingsInWhere(
 				const ref = getNqlBindingRefName(val);
 				if (bindings.has(ref)) {
 					const boundQuery = bindings.get(ref)!;
-					const boundSelect = boundQuery.select;
-					/* v8 ignore next — defensive: bound queries from NQL always have select.fields -- @preserve */
-					const selectFields: readonly string[] | undefined =
-						boundSelect && 'fields' in boundSelect
-							? (boundSelect as SelectFieldsIntent).fields
-							: undefined;
+					const selectFields = bindingOutputColumns(boundQuery);
+					if (selectFields !== undefined && selectFields.length !== 1)
+						throw new NqlSemanticException(
+							NqlErrorCodes.SEM_INVALID_SYNTAX,
+							`where ${inWhere.field} in (${ref}) needs a binding that exposes exactly one column; '${ref}' exposes ${selectFields.length} (${selectFields.join(', ')})`,
+						);
 					const cteRef: QueryIntent = {
 						type: 'select',
 						from: ref,
