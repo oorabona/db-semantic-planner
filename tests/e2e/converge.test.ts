@@ -11,12 +11,14 @@ import {
 	type PgApplicationStepTx,
 	readPgLedgerAddressChain,
 	reconcilePgTransitionRun,
+	releasePgManagedAddress,
 } from '@dbsp/adapter-pgsql';
 import {
 	appendPgLedgerClaim,
 	comparePgDatabaseSchema,
 	convergePg,
 	PgConvergeRefusalError,
+	provePgIndexDefinition,
 } from '@dbsp/adapter-pgsql/internal';
 import { resetLogger, setLogger } from '@dbsp/core';
 import {
@@ -268,6 +270,270 @@ function address(
 	};
 }
 
+// --- Index records and removals (#1128) ---------------------------------
+
+const indexSchemas: string[] = [];
+
+/** A fresh schema for one index scenario; dropped with the suite. */
+async function indexSchema(): Promise<string> {
+	const name = `cidx_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+	await createSchema(name);
+	indexSchemas.push(name);
+	return name;
+}
+
+const synthetic = {
+	name: 'idx_symbols_synthetic_xfile',
+	columns: ['file_id'],
+	where: "body_hash LIKE 'synthetic-xfile-%'",
+} satisfies TableIR['indexes'][number];
+const bodyHash = {
+	name: 'idx_symbols_body_hash',
+	columns: ['body_hash'],
+} satisfies TableIR['indexes'][number];
+
+function symbolsTable(
+	indexes: TableIR['indexes'],
+	overrides: Partial<TableIR> = {},
+): TableIR {
+	return {
+		name: 'symbols',
+		columns: [
+			{ name: 'id', type: 'integer', nullable: false },
+			{ name: 'file_id', type: 'integer', nullable: false },
+			{
+				name: 'body_hash',
+				type: 'string',
+				nullable: true,
+				originalDbType: 'text',
+			},
+			{ name: 'title', type: 'string', nullable: true, originalDbType: 'text' },
+		],
+		primaryKey: 'id',
+		foreignKeys: [],
+		indexes,
+		...overrides,
+	};
+}
+
+const createSymbolsSql = (target: string) =>
+	`CREATE TABLE "${target}".symbols (id integer NOT NULL PRIMARY KEY, file_id integer NOT NULL, body_hash text, title text)`;
+const createSyntheticSql = (target: string) =>
+	`CREATE INDEX idx_symbols_synthetic_xfile ON "${target}".symbols (file_id) WHERE body_hash LIKE 'synthetic-xfile-%'`;
+const createBodyHashSql = (target: string) =>
+	`CREATE INDEX idx_symbols_body_hash ON "${target}".symbols (body_hash)`;
+
+interface IndexEvent {
+	readonly event_kind: string;
+	readonly at: string;
+	readonly catalogue_identity: {
+		readonly value: { readonly oid: string };
+	} | null;
+	readonly declared: { readonly name?: string } | null;
+	readonly observed: unknown;
+}
+
+async function indexEvents(
+	target: string,
+	name: string,
+): Promise<readonly IndexEvent[]> {
+	const pool = await getTestPool();
+	return (
+		await pool.query<IndexEvent>(
+			`SELECT event_kind, recorded_at::text AS at, catalogue_identity, declared, observed FROM "${target}".dbsp_ledger_event WHERE address_kind = 'index' AND address_name = $1 ORDER BY recorded_at, CASE WHEN event_kind IN ('intent', 'adopt-intent', 'retire-intent') THEN 0 WHEN event_kind = 'executing' THEN 1 ELSE 2 END`,
+			[name],
+		)
+	).rows;
+}
+
+async function eventCount(target: string): Promise<number> {
+	const pool = await getTestPool();
+	return Number(
+		(
+			await pool.query<{ readonly count: string }>(
+				`SELECT count(*)::text AS count FROM "${target}".dbsp_ledger_event`,
+			)
+		).rows[0]?.count,
+	);
+}
+
+async function reservationCount(target: string): Promise<number> {
+	const pool = await getTestPool();
+	return Number(
+		(
+			await pool.query<{ readonly count: string }>(
+				`SELECT count(*)::text AS count FROM "${target}".dbsp_ledger_reservation`,
+			)
+		).rows[0]?.count,
+	);
+}
+
+async function liveIndexOid(
+	target: string,
+	name: string,
+): Promise<string | null> {
+	const pool = await getTestPool();
+	return (
+		await pool.query<{ readonly oid: string | null }>(
+			'SELECT pg_catalog.to_regclass(format($1, $2::text, $3::text))::oid::text AS oid',
+			['%I.%I', target, name],
+		)
+	).rows[0]!.oid;
+}
+
+/** Remove an index address's chain, as at a ledger written before index records existed. */
+async function deleteIndexChain(target: string, name: string): Promise<void> {
+	const pool = await getTestPool();
+	const event = `"${target}".dbsp_ledger_event`;
+	await pool.query(
+		`ALTER TABLE ${event} DISABLE TRIGGER dbsp_ledger_event_immutable`,
+	);
+	try {
+		await pool.query(
+			`DELETE FROM ${event} WHERE address_kind = 'index' AND address_name = $1`,
+			[name],
+		);
+	} finally {
+		await pool.query(
+			`ALTER TABLE ${event} ENABLE TRIGGER dbsp_ledger_event_immutable`,
+		);
+	}
+}
+
+/** Rewrite one event's payload, as a ledger from another history would hold it. */
+async function rewriteLedger(
+	target: string,
+	sql: string,
+	params: unknown[] = [],
+) {
+	const pool = await getTestPool();
+	const event = `"${target}".dbsp_ledger_event`;
+	await pool.query(
+		`ALTER TABLE ${event} DISABLE TRIGGER dbsp_ledger_event_immutable`,
+	);
+	try {
+		await pool.query(sql.replaceAll('$EVENT', event), params);
+	} finally {
+		await pool.query(
+			`ALTER TABLE ${event} ENABLE TRIGGER dbsp_ledger_event_immutable`,
+		);
+	}
+}
+
+/**
+ * The astix pre-port install: `symbols` created by hand with the synthetic and
+ * body-hash indexes, adopted, then the named index chains removed so the table
+ * chain is the only record, as a ledger written at 77f3e393 holds it.
+ */
+async function prePortSymbols(
+	unrecorded: readonly string[] = [synthetic.name],
+): Promise<string> {
+	const target = await indexSchema();
+	const pool = await getTestPool();
+	await pool.query(createSymbolsSql(target));
+	await pool.query(createSyntheticSql(target));
+	await pool.query(createBodyHashSql(target));
+	await expect(
+		convergePg(pool, model([symbolsTable([synthetic, bodyHash])]), {
+			schema: target,
+			initialize: 'adopt-existing',
+		}),
+	).resolves.toEqual({
+		kind: 'applied',
+		applied: ['adopt_table', 'adopt_index', 'adopt_index'],
+	});
+	for (const name of unrecorded) await deleteIndexChain(target, name);
+	return target;
+}
+
+/** A converge-created `symbols` with the synthetic and body-hash indexes. */
+async function createdSymbols(
+	indexes: TableIR['indexes'] = [synthetic, bodyHash],
+): Promise<string> {
+	const target = await indexSchema();
+	const pool = await getTestPool();
+	await expect(
+		convergePg(pool, model([symbolsTable(indexes)]), {
+			schema: target,
+			initialize: 'pristine',
+		}),
+	).resolves.toMatchObject({ kind: 'applied' });
+	return target;
+}
+
+/** A reader holding ACCESS SHARE on `symbols` in an open transaction. */
+async function holdSymbols(target: string): Promise<pg.Client> {
+	const holder = new pg.Client({ connectionString: process.env.DATABASE_URL });
+	await holder.connect();
+	await holder.query('BEGIN');
+	await holder.query(`SELECT 1 FROM "${target}".symbols LIMIT 1`);
+	return holder;
+}
+
+/** A before-generated-ddl once step running each statement, for a change between planning and execution. */
+function beforeDdl(id: string, ...statements: string[]) {
+	return {
+		kind: 'once' as const,
+		id,
+		digest: 'v1',
+		phase: 'before-generated-ddl' as const,
+		apply: async (tx: PgApplicationStepTx) => {
+			for (const statement of statements) await tx.query(statement);
+		},
+	};
+}
+
+/**
+ * A pool whose checked-out clients pass each statement through `intercept`,
+ * which may run SQL of its own on the same session or throw.
+ */
+function interceptingPool(
+	intercept: (
+		sql: string,
+		run: (text: string, params?: unknown[]) => Promise<pg.QueryResult>,
+		params: unknown[] | undefined,
+	) => Promise<pg.QueryResult | undefined>,
+	log: string[] = [],
+	released: unknown[] = [],
+): pg.Pool {
+	const base = new pg.Pool({
+		connectionString: process.env.DATABASE_URL,
+		max: 4,
+	});
+	return new Proxy(base, {
+		get(target, property, receiver) {
+			if (property === 'connect')
+				return async () => {
+					const client = await target.connect();
+					const run = (text: string, params?: unknown[]) =>
+						client.query(text, params as never);
+					return new Proxy(client, {
+						get(inner, key, innerReceiver) {
+							if (key === 'query')
+								return async (text: unknown, params?: unknown[]) => {
+									if (typeof text !== 'string')
+										return (inner.query as (...args: unknown[]) => unknown)(
+											text,
+											params,
+										);
+									log.push(text);
+									const replaced = await intercept(text, run, params);
+									return replaced ?? run(text, params);
+								};
+							if (key === 'release')
+								return (error?: unknown) => {
+									released.push(error);
+									return inner.release(error as never);
+								};
+							return Reflect.get(inner, key, innerReceiver);
+						},
+					});
+				};
+			return Reflect.get(target, property, receiver);
+		},
+	});
+}
+
 describe('convergePg', () => {
 	beforeAll(async () => {
 		await createSchema(schema);
@@ -281,6 +547,7 @@ describe('convergePg', () => {
 
 	afterAll(async () => {
 		try {
+			for (const indexed of indexSchemas) await dropSchema(indexed);
 			await dropSchema(schema);
 		} finally {
 			try {
@@ -375,6 +642,7 @@ describe('convergePg', () => {
 		if (checked.kind !== 'would-apply') return;
 		expect(checked.steps.map(({ kind }) => kind)).toEqual([
 			'adopt_table',
+			'adopt_index',
 			'create_table',
 			'create_index',
 		]);
@@ -2595,7 +2863,7 @@ describe('convergePg', () => {
 		);
 
 		await expect(convergePg(pool, desired, { schema })).rejects.toMatchObject({
-			refusal: 'unsupported-change',
+			refusal: 'unmanaged-object',
 		});
 		const externalOptions = {
 			schema,
@@ -2637,7 +2905,7 @@ describe('convergePg', () => {
 		await expect(
 			convergePg(pool, desired, { schema, mode: 'check' }),
 		).rejects.toMatchObject({
-			refusal: 'unsupported-change',
+			refusal: 'unmanaged-object',
 			changes: [
 				expect.objectContaining({
 					kind: 'drop_index',
@@ -2677,7 +2945,7 @@ describe('convergePg', () => {
 		await expect(
 			convergePg(pool, desired, manualExternal),
 		).rejects.toMatchObject({
-			refusal: 'unsupported-change',
+			refusal: 'unmanaged-object',
 			changes: [
 				expect.objectContaining({
 					kind: 'drop_index',
@@ -2806,7 +3074,7 @@ describe('convergePg', () => {
 		await expect(
 			convergePg(pool, desired, externalOptions),
 		).rejects.toMatchObject({
-			refusal: 'unsupported-change',
+			refusal: 'unmanaged-object',
 			changes: [expect.objectContaining({ kind: 'drop_index' })],
 		});
 		for (const index of [external, remaining]) {
@@ -3196,7 +3464,7 @@ describe('convergePg', () => {
 				}),
 			).resolves.toEqual({
 				kind: 'applied',
-				applied: ['adopt_table', 'adopt_sequence'],
+				applied: ['adopt_table', 'adopt_sequence', 'adopt_index'],
 			});
 			await expect(
 				pool.query(
@@ -3219,7 +3487,10 @@ describe('convergePg', () => {
 					schema: initializedSchema,
 					initialize: 'adopt-existing',
 				}),
-			).resolves.toEqual({ kind: 'applied', applied: ['adopt_table'] });
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['adopt_table', 'adopt_index'],
+			});
 		} finally {
 			await dropSchema(initializedSchema);
 		}
@@ -3298,7 +3569,10 @@ describe('convergePg', () => {
 					schema: initializedSchema,
 					initialize: 'adopt-existing',
 				}),
-			).resolves.toEqual({ kind: 'applied', applied: ['adopt_table'] });
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['adopt_table', 'adopt_index'],
+			});
 			await expect(
 				convergePg(pool, adoptedModel, {
 					schema: initializedSchema,
@@ -3859,7 +4133,7 @@ describe('convergePg', () => {
 		await expect(
 			convergePg(pool, desired, { schema, steps: [step] }),
 		).rejects.toMatchObject({
-			refusal: 'unsupported-change',
+			refusal: 'unmanaged-object',
 			changes: expect.arrayContaining([
 				expect.objectContaining({ kind: 'drop_index', table: name }),
 			]),
@@ -4803,5 +5077,1896 @@ describe('convergePg', () => {
 				await lockPool.end();
 			}
 		}
+	});
+
+	describe('index records and removals', () => {
+		const withoutSynthetic = () => model([symbolsTable([bodyHash])]);
+		const withBoth = () => model([symbolsTable([synthetic, bodyHash])]);
+
+		it('drops a managed partial index the model no longer declares, then reports no drift', async () => {
+			const target = await createdSymbols();
+			const pool = await getTestPool();
+			const before = await eventCount(target);
+			const oid = await liveIndexOid(target, synthetic.name);
+			const checked = await convergePg(pool, withoutSynthetic(), {
+				schema: target,
+				mode: 'check',
+			});
+			expect(checked).toMatchObject({
+				kind: 'would-apply',
+				steps: [
+					{
+						kind: 'drop_index',
+						table: 'symbols',
+						address: { kind: 'index', name: synthetic.name },
+					},
+				],
+			});
+			if (checked.kind === 'would-apply') expect(checked.steps).toHaveLength(1);
+			expect(await eventCount(target)).toBe(before);
+			expect(await liveIndexOid(target, synthetic.name)).toBe(oid);
+
+			await expect(
+				convergePg(pool, withoutSynthetic(), { schema: target }),
+			).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
+			expect(await liveIndexOid(target, synthetic.name)).toBeNull();
+			expect(await liveIndexOid(target, bodyHash.name)).not.toBeNull();
+			const events = await indexEvents(target, synthetic.name);
+			expect(events.map((event) => event.event_kind).sort()).toEqual(
+				['absent', 'intent', 'observed', 'retire-intent'].sort(),
+			);
+			const retire = events.find(
+				(event) => event.event_kind === 'retire-intent',
+			);
+			const absent = events.find((event) => event.event_kind === 'absent');
+			expect(retire?.at).toBe(absent?.at);
+
+			await expect(
+				convergePg(pool, withoutSynthetic(), { schema: target, mode: 'check' }),
+			).resolves.toEqual({ kind: 'no-drift' });
+			await expect(
+				convergePg(pool, withoutSynthetic(), { schema: target }),
+			).resolves.toEqual({ kind: 'no-drift', applied: [] });
+		});
+
+		it('drops a managed index the same way under adopt-existing', async () => {
+			const target = await createdSymbols();
+			const pool = await getTestPool();
+			await expect(
+				convergePg(pool, withoutSynthetic(), {
+					schema: target,
+					initialize: 'adopt-existing',
+				}),
+			).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
+			expect(await liveIndexOid(target, synthetic.name)).toBeNull();
+		});
+
+		it('bounds an index removal by lock_timeout and leaves no claim behind', async () => {
+			const target = await createdSymbols();
+			const pool = await getTestPool();
+			const before = await indexEvents(target, synthetic.name);
+			const holder = await holdSymbols(target);
+			try {
+				const started = Date.now();
+				await expect(
+					convergePg(pool, withoutSynthetic(), { schema: target }),
+				).rejects.toMatchObject({ refusal: 'execution-refused' });
+				const elapsed = Date.now() - started;
+				expect(elapsed).toBeGreaterThanOrEqual(4500);
+				expect(elapsed).toBeLessThanOrEqual(15000);
+			} finally {
+				await holder.query('ROLLBACK');
+				await holder.end();
+			}
+			expect(await liveIndexOid(target, synthetic.name)).not.toBeNull();
+			expect(await indexEvents(target, synthetic.name)).toEqual(before);
+			expect(await reservationCount(target)).toBe(0);
+			await expect(
+				convergePg(pool, withoutSynthetic(), { schema: target }),
+			).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
+		}, 60_000);
+
+		it('keeps a committed index record when the removal after it times out', async () => {
+			const target = await prePortSymbols();
+			const pool = await getTestPool();
+			const checked = await convergePg(pool, withoutSynthetic(), {
+				schema: target,
+				mode: 'check',
+			});
+			if (checked.kind !== 'would-apply') throw new Error(checked.kind);
+			const [adopt, drop] = checked.steps as readonly {
+				readonly stepKey: string;
+			}[];
+			const holder = await holdSymbols(target);
+			let result: unknown;
+			try {
+				result = await convergePg(pool, withoutSynthetic(), { schema: target });
+			} finally {
+				await holder.query('ROLLBACK');
+				await holder.end();
+			}
+			expect(result).toMatchObject({
+				kind: 'partially-applied',
+				completedStepKeys: [adopt!.stepKey],
+				notStartedStepKeys: [drop!.stepKey],
+			});
+			expect(
+				(await indexEvents(target, synthetic.name)).map(
+					(event) => event.event_kind,
+				),
+			).toEqual(['adopt-intent', 'adopt']);
+			expect(await reservationCount(target)).toBe(0);
+			await expect(
+				convergePg(pool, withoutSynthetic(), { schema: target }),
+			).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
+		}, 60_000);
+
+		it('records every declared index of a table it adopts under adopt-existing', async () => {
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			await pool.query(createSymbolsSql(target));
+			await pool.query(createSyntheticSql(target));
+			await pool.query(createBodyHashSql(target));
+			await expect(
+				convergePg(pool, withBoth(), {
+					schema: target,
+					initialize: 'adopt-existing',
+				}),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['adopt_table', 'adopt_index', 'adopt_index'],
+			});
+			for (const index of [synthetic, bodyHash]) {
+				const events = await indexEvents(target, index.name);
+				expect(events.map((event) => event.event_kind)).toEqual([
+					'adopt-intent',
+					'adopt',
+				]);
+				expect(events[0]!.declared).toMatchObject({ name: index.name });
+				expect(events[1]!.catalogue_identity?.value.oid).toBe(
+					await liveIndexOid(target, index.name),
+				);
+				expect(events[1]!.observed).not.toBeNull();
+				expect(events[0]!.at).toBe(events[1]!.at);
+				const chain = await readPgLedgerAddressChain(
+					pool,
+					{ scope: 'schema', schema: target },
+					{
+						scope: 'schema',
+						engine: 'postgresql',
+						database: await database(),
+						schema: target,
+						kind: 'index',
+						name: index.name,
+						parent: {
+							engine: 'postgresql',
+							database: await database(),
+							schema: target,
+							kind: 'table',
+							name: 'symbols',
+						},
+					} as LedgerAddress,
+				);
+				expect(projectLedgerChain(chain)).toMatchObject({
+					kind: 'projected-ledger-chain',
+					stableState: 'managed',
+				});
+			}
+			await expect(
+				convergePg(pool, withBoth(), {
+					schema: target,
+					initialize: 'adopt-existing',
+				}),
+			).resolves.toEqual({ kind: 'no-drift', applied: [] });
+		});
+
+		it('records the declared indexes of a table marked adopt: true', async () => {
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			await pool.query(createSymbolsSql(target));
+			await pool.query(createSyntheticSql(target));
+			await pool.query(createBodyHashSql(target));
+			await runPreflight([target], { writeAdoptionFile: async () => {} });
+			await expect(
+				convergePg(
+					pool,
+					model([symbolsTable([synthetic, bodyHash], { adopt: true })]),
+					{ schema: target },
+				),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['adopt_table', 'adopt_index', 'adopt_index'],
+			});
+		});
+
+		it('backfills a declared index of an install adopted before index records', async () => {
+			const target = await prePortSymbols();
+			const pool = await getTestPool();
+			const before = await eventCount(target);
+			const checked = await convergePg(pool, withBoth(), {
+				schema: target,
+				mode: 'check',
+			});
+			expect(checked).toMatchObject({
+				kind: 'would-apply',
+				steps: [
+					{
+						kind: 'adopt_index',
+						table: 'symbols',
+						details: `Adopt index ${synthetic.name}`,
+						address: { kind: 'index', name: synthetic.name },
+						dependencyOrder: [],
+					},
+				],
+			});
+			if (checked.kind === 'would-apply') expect(checked.steps).toHaveLength(1);
+			expect(await eventCount(target)).toBe(before);
+			await expect(
+				convergePg(pool, withBoth(), { schema: target }),
+			).resolves.toEqual({ kind: 'applied', applied: ['adopt_index'] });
+			const events = await indexEvents(target, synthetic.name);
+			expect(events.map((event) => event.event_kind)).toEqual([
+				'adopt-intent',
+				'adopt',
+			]);
+			expect(events[1]!.catalogue_identity?.value.oid).toBe(
+				await liveIndexOid(target, synthetic.name),
+			);
+			await expect(
+				convergePg(pool, withBoth(), { schema: target }),
+			).resolves.toEqual({ kind: 'no-drift', applied: [] });
+		});
+
+		it('backfills then drops an undeclared index of an install adopted before index records, in one call', async () => {
+			const target = await prePortSymbols();
+			const pool = await getTestPool();
+			const checked = await convergePg(pool, withoutSynthetic(), {
+				schema: target,
+				mode: 'check',
+			});
+			expect(checked.kind).toBe('would-apply');
+			if (checked.kind !== 'would-apply') return;
+			expect(checked.steps.map((step) => step.kind)).toEqual([
+				'adopt_index',
+				'drop_index',
+			]);
+			const [adopt, drop] = checked.steps as readonly {
+				readonly stepKey: string;
+				readonly dependencyOrder: readonly string[];
+			}[];
+			expect(drop!.dependencyOrder).toContain(adopt!.stepKey);
+			await expect(
+				convergePg(pool, withoutSynthetic(), { schema: target }),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['adopt_index', 'drop_index'],
+			});
+			expect(await liveIndexOid(target, synthetic.name)).toBeNull();
+			await expect(
+				convergePg(pool, withoutSynthetic(), { schema: target }),
+			).resolves.toEqual({ kind: 'no-drift', applied: [] });
+		});
+
+		it('orders table adoptions, index adoptions, removals and additions in one call', async () => {
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			const quiet = { name: 'idx_symbols_quiet', columns: ['title'] };
+			await pool.query(createSymbolsSql(target));
+			await pool.query(createSyntheticSql(target));
+			await pool.query(createBodyHashSql(target));
+			await pool.query(
+				`CREATE INDEX idx_symbols_quiet ON "${target}".symbols (title)`,
+			);
+			await expect(
+				convergePg(pool, model([symbolsTable([synthetic, bodyHash, quiet])]), {
+					schema: target,
+					initialize: 'adopt-existing',
+				}),
+			).resolves.toMatchObject({ kind: 'applied' });
+			await deleteIndexChain(target, synthetic.name);
+			await pool.query(
+				`CREATE TABLE "${target}".a_new (id integer NOT NULL PRIMARY KEY, code integer NOT NULL); CREATE INDEX idx_a_new_code ON "${target}".a_new (code)`,
+			);
+			const aNew = {
+				name: 'a_new',
+				columns: [
+					{ name: 'id', type: 'integer', nullable: false },
+					{ name: 'code', type: 'integer', nullable: false },
+				],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [{ name: 'idx_a_new_code', columns: ['code'] }],
+			} satisfies TableIR;
+			const desired = model([
+				aNew,
+				symbolsTable([synthetic, bodyHash], {
+					columns: [
+						...symbolsTable([]).columns,
+						{
+							name: 'extra',
+							type: 'string',
+							nullable: true,
+							originalDbType: 'text',
+						},
+					],
+				}),
+			]);
+			const checked = await convergePg(pool, desired, {
+				schema: target,
+				initialize: 'adopt-existing',
+				mode: 'check',
+			});
+			expect(checked.kind).toBe('would-apply');
+			if (checked.kind !== 'would-apply') return;
+			const steps = checked.steps as readonly {
+				readonly kind: string;
+				readonly stepKey: string;
+				readonly dependencyOrder: readonly string[];
+				readonly address: { readonly name: string };
+			}[];
+			expect(steps.map((step) => [step.kind, step.address.name])).toEqual([
+				['adopt_table', 'a_new'],
+				['adopt_index', 'idx_a_new_code'],
+				['adopt_index', synthetic.name],
+				['drop_index', 'idx_symbols_quiet'],
+				['add_column', 'extra'],
+			]);
+			expect(steps[1]!.dependencyOrder).toContain(steps[0]!.stepKey);
+			await expect(
+				convergePg(pool, desired, {
+					schema: target,
+					initialize: 'adopt-existing',
+				}),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: [
+					'adopt_table',
+					'adopt_index',
+					'adopt_index',
+					'drop_index',
+					'add_column',
+				],
+			});
+		});
+
+		it('rolls back an index adoption whose index vanished after planning, writing nothing', async () => {
+			const target = await prePortSymbols();
+			const pool = await getTestPool();
+			await expect(
+				convergePg(pool, withBoth(), {
+					schema: target,
+					steps: [
+						beforeDdl(
+							'drop-synthetic',
+							`DROP INDEX "${target}".${synthetic.name}`,
+						),
+					],
+				}),
+			).rejects.toMatchObject({
+				refusal: 'adoption-refused',
+				detail: expect.stringContaining('no live index has its name any more'),
+			});
+			expect(await indexEvents(target, synthetic.name)).toEqual([]);
+			expect(await reservationCount(target)).toBe(0);
+		});
+
+		it('records an adopted index recreated identically before its backfill, then drops it on removal', async () => {
+			const target = await prePortSymbols();
+			const pool = await getTestPool();
+			const original = await liveIndexOid(target, synthetic.name);
+			await pool.query(`DROP INDEX "${target}".${synthetic.name}`);
+			await pool.query(createSyntheticSql(target));
+			const recreated = await liveIndexOid(target, synthetic.name);
+			expect(recreated).not.toBe(original);
+			await expect(
+				convergePg(pool, withBoth(), { schema: target }),
+			).resolves.toEqual({ kind: 'applied', applied: ['adopt_index'] });
+			expect(
+				(await indexEvents(target, synthetic.name))[1]!.catalogue_identity
+					?.value.oid,
+			).toBe(recreated);
+			await expect(
+				convergePg(pool, withoutSynthetic(), { schema: target }),
+			).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
+		});
+
+		it('drops a managed index even when it is invalid', async () => {
+			const target = await createdSymbols();
+			const pool = await getTestPool();
+			await pool.query(
+				`UPDATE pg_catalog.pg_index SET indisvalid = false WHERE indexrelid = '"${target}".${synthetic.name}'::regclass`,
+			);
+			await expect(
+				convergePg(pool, withoutSynthetic(), { schema: target }),
+			).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
+		});
+
+		it('backfills a declared index with no record on a converge-created table', async () => {
+			const target = await createdSymbols();
+			const pool = await getTestPool();
+			await deleteIndexChain(target, bodyHash.name);
+			await expect(
+				convergePg(pool, withBoth(), { schema: target }),
+			).resolves.toEqual({ kind: 'applied', applied: ['adopt_index'] });
+		});
+
+		it('refuses a removal whose index was recreated by an application step after planning', async () => {
+			const target = await createdSymbols();
+			const pool = await getTestPool();
+			const before = await indexEvents(target, synthetic.name);
+			const original = await liveIndexOid(target, synthetic.name);
+			await expect(
+				convergePg(pool, withoutSynthetic(), {
+					schema: target,
+					steps: [
+						beforeDdl(
+							'recreate-synthetic',
+							`DROP INDEX "${target}".${synthetic.name}`,
+							createSyntheticSql(target),
+						),
+					],
+				}),
+			).rejects.toMatchObject({ refusal: 'execution-refused' });
+			const recreated = await liveIndexOid(target, synthetic.name);
+			expect(recreated).not.toBeNull();
+			expect(recreated).not.toBe(original);
+			expect(await indexEvents(target, synthetic.name)).toEqual(before);
+			expect(await reservationCount(target)).toBe(0);
+		});
+
+		it('refuses a removal whose index definition an application step changed after planning', async () => {
+			const target = await createdSymbols();
+			const pool = await getTestPool();
+			const before = await indexEvents(target, synthetic.name);
+			const original = await liveIndexOid(target, synthetic.name);
+			await expect(
+				convergePg(pool, withoutSynthetic(), {
+					schema: target,
+					steps: [
+						beforeDdl(
+							'refill-synthetic',
+							`ALTER INDEX "${target}".${synthetic.name} SET (fillfactor = 50)`,
+						),
+					],
+				}),
+			).rejects.toMatchObject({
+				refusal: 'execution-refused',
+				detail: expect.stringContaining(
+					`index removal for ${synthetic.name} refuses: its definition changed after planning`,
+				),
+			});
+			expect(await liveIndexOid(target, synthetic.name)).toBe(original);
+			expect(await indexEvents(target, synthetic.name)).toEqual(before);
+			expect(await reservationCount(target)).toBe(0);
+		});
+
+		it('escapes the name of a foreign key created after planning in the removal detail', async () => {
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			const parentOnly = (indexes: TableIR['indexes']) =>
+				model([
+					{
+						name: 'parent',
+						columns: [
+							{ name: 'id', type: 'integer', nullable: false },
+							{ name: 'code', type: 'integer', nullable: false },
+						],
+						primaryKey: 'id',
+						foreignKeys: [],
+						indexes,
+					},
+				]);
+			await convergePg(pool, parentOnly([parentCode]), {
+				schema: target,
+				initialize: 'pristine',
+			});
+			const refusal = await convergePg(pool, parentOnly([]), {
+				schema: target,
+				steps: [
+					beforeDdl(
+						'outsider-fk',
+						`CREATE TABLE "${target}".outsider (id integer PRIMARY KEY, parent_code integer, CONSTRAINT "fk_line\nbreak" FOREIGN KEY (parent_code) REFERENCES "${target}".parent (code))`,
+					),
+				],
+			}).then(
+				() => undefined,
+				(error: unknown) => error as { refusal?: string; detail?: string },
+			);
+			expect(refusal?.refusal).toBe('execution-refused');
+			expect(refusal?.detail).toContain('fk_line\\nbreak');
+			expect(refusal?.detail).not.toContain('\n');
+		});
+
+		it('rolls back a removal whose DROP fails inside its statement', async () => {
+			const target = await createdSymbols();
+			const pool = await getTestPool();
+			const before = await indexEvents(target, synthetic.name);
+			const trigger = `block_${target}`;
+			await pool.query(
+				`CREATE FUNCTION "${target}".block_drop() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger_dropped_objects() WHERE object_identity = '${target}.${synthetic.name}') THEN RAISE EXCEPTION 'drop blocked'; END IF; END $$`,
+			);
+			await pool.query(
+				`CREATE EVENT TRIGGER "${trigger}" ON sql_drop EXECUTE FUNCTION "${target}".block_drop()`,
+			);
+			try {
+				await expect(
+					convergePg(pool, withoutSynthetic(), { schema: target }),
+				).rejects.toMatchObject({ refusal: 'execution-refused' });
+			} finally {
+				await pool.query(`DROP EVENT TRIGGER "${trigger}"`);
+			}
+			expect(await liveIndexOid(target, synthetic.name)).not.toBeNull();
+			expect(await indexEvents(target, synthetic.name)).toEqual(before);
+			expect(await reservationCount(target)).toBe(0);
+		});
+
+		it('drops a managed unique index no constraint depends on', async () => {
+			const unique = {
+				name: 'idx_symbols_title',
+				columns: ['title'],
+				unique: true,
+			};
+			const target = await createdSymbols([bodyHash, unique]);
+			const pool = await getTestPool();
+			await expect(
+				convergePg(pool, model([symbolsTable([bodyHash])]), { schema: target }),
+			).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
+			expect(await liveIndexOid(target, unique.name)).toBeNull();
+		});
+
+		it('drops a unique index while a foreign key keeps using another one on the same column', async () => {
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			const parent = (indexes: TableIR['indexes']): TableIR => ({
+				name: 'parent',
+				columns: [
+					{ name: 'id', type: 'integer', nullable: false },
+					{ name: 'code', type: 'integer', nullable: false },
+				],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes,
+			});
+			const child: TableIR = {
+				name: 'child',
+				columns: [
+					{ name: 'id', type: 'integer', nullable: false },
+					{ name: 'parent_code', type: 'integer', nullable: true },
+				],
+				primaryKey: 'id',
+				indexes: [{ name: 'idx_child_parent_code', columns: ['parent_code'] }],
+				foreignKeys: [
+					{
+						name: 'fk_child_parent_code',
+						columns: ['parent_code'],
+						references: { table: 'parent', columns: ['code'] },
+					},
+				],
+			};
+			const first = { name: 'a_parent_code', columns: ['code'], unique: true };
+			const second = { name: 'z_parent_code', columns: ['code'], unique: true };
+			await expect(
+				convergePg(pool, model([parent([first, second]), child]), {
+					schema: target,
+					initialize: 'pristine',
+				}),
+			).resolves.toMatchObject({ kind: 'applied' });
+			const referenced = (
+				await pool.query<{ readonly index: string }>(
+					`SELECT constraint_item.conindid::regclass::text AS index FROM pg_catalog.pg_constraint constraint_item WHERE constraint_item.conname = 'fk_child_parent_code' AND constraint_item.connamespace = $1::regnamespace`,
+					[target],
+				)
+			).rows[0]!.index;
+			expect(referenced).toContain(first.name);
+			await expect(
+				convergePg(pool, model([parent([first]), child]), { schema: target }),
+			).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
+			expect(await liveIndexOid(target, second.name)).toBeNull();
+			expect(await liveIndexOid(target, first.name)).not.toBeNull();
+		});
+
+		it('records only the still-declared index when an index named at adoption was dropped by hand', async () => {
+			const target = await prePortSymbols([synthetic.name, bodyHash.name]);
+			const pool = await getTestPool();
+			await pool.query(`DROP INDEX "${target}".${bodyHash.name}`);
+			const declaredOnly = model([symbolsTable([synthetic])]);
+			await expect(
+				convergePg(pool, declaredOnly, { schema: target }),
+			).resolves.toEqual({ kind: 'applied', applied: ['adopt_index'] });
+			expect(await indexEvents(target, bodyHash.name)).toEqual([]);
+			await expect(
+				convergePg(pool, declaredOnly, { schema: target }),
+			).resolves.toEqual({ kind: 'no-drift', applied: [] });
+		});
+
+		it('keeps refusing a declared index dropped by hand, as today', async () => {
+			const target = await createdSymbols([bodyHash]);
+			const pool = await getTestPool();
+			await pool.query(`DROP INDEX "${target}".${bodyHash.name}`);
+			await expect(
+				convergePg(pool, model([symbolsTable([bodyHash])]), { schema: target }),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: 'converge refuses change create_index',
+			});
+		});
+
+		it('defers an assert when a backfill is the only work', async () => {
+			const target = await prePortSymbols();
+			const pool = await getTestPool();
+			const assert = {
+				kind: 'assert' as const,
+				id: 'healthy-assert',
+				digest: 'v1',
+				phase: 'after-generated-ddl' as const,
+				inspect: async () => 'healthy' as const,
+				apply: async () => undefined,
+			};
+			await expect(
+				convergePg(pool, withBoth(), {
+					schema: target,
+					mode: 'check',
+					steps: [assert],
+				}),
+			).resolves.toMatchObject({
+				kind: 'would-apply',
+				steps: [
+					expect.objectContaining({ kind: 'adopt_index' }),
+					expect.objectContaining({
+						kind: 'application-step',
+						id: 'healthy-assert',
+						inspected: false,
+					}),
+				],
+			});
+		});
+
+		it('keeps the first index adoption when a later one fails', async () => {
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			const first = { name: 'idx_symbols_a_first', columns: ['file_id'] };
+			const second = { name: 'idx_symbols_z_second', columns: ['body_hash'] };
+			await pool.query(createSymbolsSql(target));
+			await pool.query(
+				`CREATE INDEX ${first.name} ON "${target}".symbols (file_id); CREATE INDEX ${second.name} ON "${target}".symbols (body_hash)`,
+			);
+			const desired = model([symbolsTable([second, first])]);
+			await convergePg(pool, desired, {
+				schema: target,
+				initialize: 'adopt-existing',
+			});
+			await deleteIndexChain(target, first.name);
+			await deleteIndexChain(target, second.name);
+			const result = await convergePg(pool, desired, {
+				schema: target,
+				steps: [
+					beforeDdl('drop-second', `DROP INDEX "${target}".${second.name}`),
+				],
+			});
+			expect(result).toMatchObject({
+				kind: 'partially-applied',
+				completedStepKeys: [expect.stringMatching(/index-adoption$/)],
+			});
+			expect(
+				(await indexEvents(target, first.name)).map(
+					(event) => event.event_kind,
+				),
+			).toEqual(['adopt-intent', 'adopt']);
+			expect(await indexEvents(target, second.name)).toEqual([]);
+		});
+
+		it('refuses to drop a hand-made index on a converge-created table', async () => {
+			const target = await createdSymbols([bodyHash]);
+			const pool = await getTestPool();
+			await pool.query(`CREATE INDEX hand_made ON "${target}".symbols (title)`);
+			for (const mode of ['check', 'apply'] as const)
+				await expect(
+					convergePg(pool, model([symbolsTable([bodyHash])]), {
+						schema: target,
+						mode: mode as never,
+					}),
+				).rejects.toMatchObject({
+					refusal: 'unmanaged-object',
+					detail:
+						'converge refuses drop_index hand_made on symbols: dbsp does not manage it',
+				});
+			expect(await liveIndexOid(target, 'hand_made')).not.toBeNull();
+			expect(await indexEvents(target, 'hand_made')).toEqual([]);
+		});
+
+		it('handles an adopted index whose definition changed by hand', async () => {
+			const otherSynthetic = {
+				...synthetic,
+				where: "body_hash LIKE 'other-%'",
+			};
+			const pool = await getTestPool();
+			const changed = async () => {
+				const target = await prePortSymbols();
+				await pool.query(`DROP INDEX "${target}".${synthetic.name}`);
+				await pool.query(
+					`CREATE INDEX ${synthetic.name} ON "${target}".symbols (file_id) WHERE body_hash LIKE 'other-%'`,
+				);
+				return target;
+			};
+			const matched = await changed();
+			await expect(
+				convergePg(pool, model([symbolsTable([otherSynthetic, bodyHash])]), {
+					schema: matched,
+				}),
+			).resolves.toEqual({ kind: 'applied', applied: ['adopt_index'] });
+
+			const drifted = await changed();
+			await expect(
+				convergePg(pool, withBoth(), { schema: drifted }),
+			).rejects.toMatchObject({ refusal: 'unsupported-change' });
+			expect(await indexEvents(drifted, synthetic.name)).toEqual([]);
+
+			const removed = await changed();
+			for (const mode of ['check', 'apply'] as const)
+				await expect(
+					convergePg(pool, withoutSynthetic(), {
+						schema: removed,
+						mode: mode as never,
+					}),
+				).rejects.toMatchObject({
+					refusal: 'unmanaged-object',
+					detail: `converge refuses drop_index ${synthetic.name} on symbols: dbsp does not manage it: its definition differs from the one recorded when the table was adopted`,
+				});
+			expect(await liveIndexOid(removed, synthetic.name)).not.toBeNull();
+			expect(await indexEvents(removed, synthetic.name)).toEqual([]);
+		});
+
+		it('refuses to drop an adopted index recreated with another collation', async () => {
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			const titled = { name: 'idx_symbols_title', columns: ['title'] };
+			await pool.query(createSymbolsSql(target));
+			await pool.query(
+				`CREATE INDEX ${titled.name} ON "${target}".symbols (title)`,
+			);
+			await convergePg(pool, model([symbolsTable([titled])]), {
+				schema: target,
+				initialize: 'adopt-existing',
+			});
+			await deleteIndexChain(target, titled.name);
+			await pool.query(`DROP INDEX "${target}".${titled.name}`);
+			await pool.query(
+				`CREATE INDEX ${titled.name} ON "${target}".symbols (title COLLATE "C")`,
+			);
+			await expect(
+				convergePg(pool, model([symbolsTable([])]), { schema: target }),
+			).rejects.toMatchObject({
+				refusal: 'unmanaged-object',
+				detail: expect.stringContaining('its definition differs'),
+			});
+			expect(await liveIndexOid(target, titled.name)).not.toBeNull();
+			expect(await indexEvents(target, titled.name)).toEqual([]);
+		});
+
+		it('refuses to drop an adopted trigram index recreated with other operator-class parameters', async () => {
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			await pool.query('CREATE EXTENSION IF NOT EXISTS pg_trgm');
+			const trigram = {
+				name: 'idx_symbols_title_trgm',
+				columns: ['title'],
+				method: 'gist',
+				opclass: { title: 'gist_trgm_ops' },
+			};
+			await pool.query(createSymbolsSql(target));
+			await pool.query(
+				`CREATE INDEX ${trigram.name} ON "${target}".symbols USING gist (title gist_trgm_ops)`,
+			);
+			await convergePg(pool, model([symbolsTable([trigram])]), {
+				schema: target,
+				initialize: 'adopt-existing',
+			});
+			await deleteIndexChain(target, trigram.name);
+			await pool.query(`DROP INDEX "${target}".${trigram.name}`);
+			await pool.query(
+				`CREATE INDEX ${trigram.name} ON "${target}".symbols USING gist (title gist_trgm_ops(siglen=32))`,
+			);
+			await expect(
+				convergePg(pool, model([symbolsTable([])]), { schema: target }),
+			).rejects.toMatchObject({
+				refusal: 'unmanaged-object',
+				detail: expect.stringContaining('its definition differs'),
+			});
+		});
+
+		it('does not record or drop two adopted indexes whose definitions were swapped', async () => {
+			const pool = await getTestPool();
+			const first = { name: 'a_ix', columns: ['file_id'] };
+			const second = { name: 'z_ix', columns: ['body_hash'] };
+			const swapped = async () => {
+				const target = await indexSchema();
+				await pool.query(createSymbolsSql(target));
+				await pool.query(
+					`CREATE INDEX a_ix ON "${target}".symbols (file_id); CREATE INDEX z_ix ON "${target}".symbols (body_hash)`,
+				);
+				await convergePg(pool, model([symbolsTable([first, second])]), {
+					schema: target,
+					initialize: 'adopt-existing',
+				});
+				await deleteIndexChain(target, 'a_ix');
+				await deleteIndexChain(target, 'z_ix');
+				await pool.query(
+					`DROP INDEX "${target}".a_ix; DROP INDEX "${target}".z_ix; CREATE INDEX a_ix ON "${target}".symbols (body_hash); CREATE INDEX z_ix ON "${target}".symbols (file_id)`,
+				);
+				return target;
+			};
+			const declared = await swapped();
+			await expect(
+				convergePg(pool, model([symbolsTable([first, second])]), {
+					schema: declared,
+				}),
+			).resolves.toEqual({ kind: 'no-drift', applied: [] });
+			expect(await indexEvents(declared, 'a_ix')).toEqual([]);
+
+			const removed = await swapped();
+			await expect(
+				convergePg(pool, model([symbolsTable([])]), { schema: removed }),
+			).rejects.toMatchObject({
+				refusal: 'unmanaged-object',
+				detail:
+					'converge refuses drop_index a_ix on symbols: dbsp does not manage it: its definition differs from the one recorded when the table was adopted',
+			});
+			expect(await liveIndexOid(removed, 'a_ix')).not.toBeNull();
+			expect(await liveIndexOid(removed, 'z_ix')).not.toBeNull();
+			expect(await indexEvents(removed, 'a_ix')).toEqual([]);
+			expect(await indexEvents(removed, 'z_ix')).toEqual([]);
+		});
+
+		it('does not record or drop an invalid adopted index', async () => {
+			const pool = await getTestPool();
+			const unique = {
+				name: 'idx_symbols_title_unique',
+				columns: ['title'],
+				unique: true,
+			};
+			const invalid = async () => {
+				const target = await indexSchema();
+				await pool.query(createSymbolsSql(target));
+				await pool.query(
+					`CREATE UNIQUE INDEX ${unique.name} ON "${target}".symbols (title)`,
+				);
+				await convergePg(pool, model([symbolsTable([unique])]), {
+					schema: target,
+					initialize: 'adopt-existing',
+				});
+				await deleteIndexChain(target, unique.name);
+				await pool.query(`DROP INDEX "${target}".${unique.name}`);
+				await pool.query(
+					`INSERT INTO "${target}".symbols VALUES (1, 1, NULL, 'same'), (2, 2, NULL, 'same')`,
+				);
+				await pool
+					.query(
+						`CREATE UNIQUE INDEX CONCURRENTLY ${unique.name} ON "${target}".symbols (title)`,
+					)
+					.catch(() => undefined);
+				return target;
+			};
+			const declared = await invalid();
+			await expect(
+				convergePg(pool, model([symbolsTable([unique])]), { schema: declared }),
+			).resolves.toEqual({ kind: 'no-drift', applied: [] });
+			expect(await indexEvents(declared, unique.name)).toEqual([]);
+
+			const removed = await invalid();
+			await expect(
+				convergePg(pool, model([symbolsTable([])]), { schema: removed }),
+			).rejects.toMatchObject({
+				refusal: 'unmanaged-object',
+				detail: expect.stringContaining(
+					'it is not valid (indisvalid, indisready or indislive is false)',
+				),
+			});
+		});
+
+		it('refuses to drop an index created by hand after its table was adopted', async () => {
+			const target = await prePortSymbols([]);
+			const pool = await getTestPool();
+			await pool.query(`CREATE INDEX hand_made ON "${target}".symbols (title)`);
+			await expect(
+				convergePg(pool, withBoth(), { schema: target }),
+			).rejects.toMatchObject({
+				refusal: 'unmanaged-object',
+				detail: expect.stringContaining(
+					'it is not named in the declaration recorded when the table was adopted',
+				),
+			});
+			expect(await indexEvents(target, 'hand_made')).toEqual([]);
+		});
+
+		it('refuses a removal when the recorded adoption declaration holds an unnamed index entry', async () => {
+			const target = await prePortSymbols([]);
+			const pool = await getTestPool();
+			await rewriteLedger(
+				target,
+				`UPDATE $EVENT SET declared = jsonb_set(declared, '{shape,indexes,1}', (declared #> '{shape,indexes,1}') - 'name') WHERE address_kind = 'table' AND event_kind = 'adopt-intent'`,
+			);
+			await pool.query(`CREATE INDEX hand_made ON "${target}".symbols (title)`);
+			await expect(
+				convergePg(pool, withBoth(), { schema: target }),
+			).rejects.toMatchObject({
+				refusal: 'unmanaged-object',
+				detail: expect.stringContaining('holds an unnamed index entry'),
+			});
+		});
+
+		it('refuses to drop a recorded index recreated by hand under a new OID', async () => {
+			const target = await createdSymbols();
+			const pool = await getTestPool();
+			await pool.query(`DROP INDEX "${target}".${synthetic.name}`);
+			await pool.query(createSyntheticSql(target));
+			await expect(
+				convergePg(pool, withoutSynthetic(), { schema: target, mode: 'check' }),
+			).rejects.toMatchObject({
+				refusal: 'unmanaged-object',
+				detail: `converge refuses drop_index ${synthetic.name} on symbols: dbsp does not manage it`,
+			});
+		});
+
+		it('neither records nor drops an index released with dbsp release', async () => {
+			const pool = await getTestPool();
+			const released = async () => {
+				const target = await prePortSymbols();
+				await convergePg(pool, withBoth(), { schema: target });
+				const databaseId = await database();
+				await expect(
+					releasePgManagedAddress({
+						executor: pool,
+						home: { scope: 'schema', schema: target },
+						address: {
+							scope: 'schema',
+							engine: 'postgresql',
+							database: databaseId,
+							schema: target,
+							kind: 'index',
+							name: synthetic.name,
+							parent: {
+								engine: 'postgresql',
+								database: databaseId,
+								schema: target,
+								kind: 'table',
+								name: 'symbols',
+							},
+						} as LedgerAddress,
+					}),
+				).resolves.toMatchObject({ outcome: 'released' });
+				return target;
+			};
+			const removed = await released();
+			await expect(
+				convergePg(pool, withoutSynthetic(), { schema: removed }),
+			).rejects.toMatchObject({
+				refusal: 'unmanaged-object',
+				detail: expect.stringContaining('its ledger record was released'),
+			});
+			expect(await liveIndexOid(removed, synthetic.name)).not.toBeNull();
+
+			const declared = await released();
+			await expect(
+				convergePg(pool, withBoth(), { schema: declared }),
+			).resolves.toEqual({ kind: 'no-drift', applied: [] });
+		});
+
+		const fkModel = (parentIndexes: TableIR['indexes']) =>
+			model([
+				{
+					name: 'parent',
+					columns: [
+						{ name: 'id', type: 'integer', nullable: false },
+						{ name: 'code', type: 'integer', nullable: false },
+					],
+					primaryKey: 'id',
+					foreignKeys: [],
+					indexes: parentIndexes,
+				},
+				{
+					name: 'child',
+					columns: [
+						{ name: 'id', type: 'integer', nullable: false },
+						{ name: 'parent_code', type: 'integer', nullable: true },
+					],
+					primaryKey: 'id',
+					indexes: [
+						{ name: 'idx_child_parent_code', columns: ['parent_code'] },
+					],
+					foreignKeys: [
+						{
+							name: 'fk_child_parent_code',
+							columns: ['parent_code'],
+							references: { table: 'parent', columns: ['code'] },
+						},
+					],
+				},
+			]);
+		const parentCode = {
+			name: 'uq_parent_code',
+			columns: ['code'],
+			unique: true,
+		};
+
+		it('refuses to drop a unique index a declared foreign key references', async () => {
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			await convergePg(pool, fkModel([parentCode]), {
+				schema: target,
+				initialize: 'pristine',
+			});
+			for (const mode of ['check', 'apply'] as const)
+				await expect(
+					convergePg(pool, fkModel([]), {
+						schema: target,
+						mode: mode as never,
+					}),
+				).rejects.toMatchObject({
+					refusal: 'unsupported-change',
+					detail: `converge refuses drop_index ${parentCode.name}: constraint fk_child_parent_code on child depends on it`,
+				});
+		});
+
+		const adoptedFkTables = async () => {
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			await pool.query(
+				`CREATE TABLE "${target}".parent (id integer NOT NULL PRIMARY KEY, code integer NOT NULL); CREATE UNIQUE INDEX ${parentCode.name} ON "${target}".parent (code); CREATE TABLE "${target}".child (id integer NOT NULL PRIMARY KEY, parent_code integer, CONSTRAINT fk_child_parent_code FOREIGN KEY (parent_code) REFERENCES "${target}".parent (code)); CREATE INDEX idx_child_parent_code ON "${target}".child (parent_code)`,
+			);
+			await expect(
+				convergePg(pool, fkModel([parentCode]), {
+					schema: target,
+					initialize: 'adopt-existing',
+				}),
+			).resolves.toMatchObject({ kind: 'applied' });
+			await deleteIndexChain(target, parentCode.name);
+			return target;
+		};
+
+		it('gives the foreign key reason for an unrecorded referenced index whose definition differs', async () => {
+			const target = await adoptedFkTables();
+			const pool = await getTestPool();
+			await pool.query(
+				`ALTER INDEX "${target}".${parentCode.name} SET (fillfactor = 70)`,
+			);
+			await expect(
+				convergePg(pool, fkModel([]), { schema: target }),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: expect.stringContaining(
+					'constraint fk_child_parent_code on child depends on it',
+				),
+			});
+		});
+
+		it('records a declared unique index that a declared foreign key references', async () => {
+			const target = await adoptedFkTables();
+			const pool = await getTestPool();
+			await expect(
+				convergePg(pool, fkModel([parentCode]), { schema: target }),
+			).resolves.toEqual({ kind: 'applied', applied: ['adopt_index'] });
+		});
+
+		it('refuses to drop a unique index a hand-made foreign key references', async () => {
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			const parentOnly = (indexes: TableIR['indexes']) =>
+				model([
+					{
+						name: 'parent',
+						columns: [
+							{ name: 'id', type: 'integer', nullable: false },
+							{ name: 'code', type: 'integer', nullable: false },
+						],
+						primaryKey: 'id',
+						foreignKeys: [],
+						indexes,
+					},
+				]);
+			await convergePg(pool, parentOnly([parentCode]), {
+				schema: target,
+				initialize: 'pristine',
+			});
+			await pool.query(
+				`CREATE TABLE "${target}".outsider (id integer PRIMARY KEY, parent_code integer REFERENCES "${target}".parent (code))`,
+			);
+			for (const mode of ['check', 'apply'] as const)
+				await expect(
+					convergePg(pool, parentOnly([]), {
+						schema: target,
+						mode: mode as never,
+					}),
+				).rejects.toMatchObject({
+					refusal: 'unsupported-change',
+					detail: expect.stringContaining('on outsider depends on it'),
+				});
+		});
+
+		it('refuses a removal that targets a kept declaration through a structural twin', async () => {
+			const first = { name: 'a_ix', columns: ['file_id'] };
+			const second = { name: 'z_ix', columns: ['file_id'] };
+			const target = await createdSymbols([first, second]);
+			const pool = await getTestPool();
+			await expect(
+				convergePg(pool, model([symbolsTable([second])]), { schema: target }),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses drop_index z_ix on symbols: the model declares z_ix',
+			});
+			expect(await liveIndexOid(target, 'a_ix')).not.toBeNull();
+			expect(await liveIndexOid(target, 'z_ix')).not.toBeNull();
+		});
+
+		it('keeps an unnamed declared index under its truncated name while dropping its twin', async () => {
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			const column = `c_${'x'.repeat(58)}`;
+			const longTable = (indexes: TableIR['indexes']): TableIR => ({
+				name: 'long_names',
+				columns: [
+					{ name: 'id', type: 'integer', nullable: false },
+					{ name: column, type: 'integer', nullable: false },
+				],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes,
+			});
+			const unnamed = { columns: [column] };
+			const twin = { name: 'zz_twin', columns: [column] };
+			await convergePg(pool, model([longTable([unnamed, twin])]), {
+				schema: target,
+				initialize: 'pristine',
+			});
+			const truncated = (
+				await pool.query<{ readonly name: string }>(
+					`SELECT relname AS name FROM pg_catalog.pg_class WHERE relnamespace = $1::regnamespace AND relname LIKE 'idx_long_names_%'`,
+					[target],
+				)
+			).rows[0]!.name;
+			expect(Buffer.byteLength(truncated)).toBe(63);
+			await expect(
+				convergePg(pool, model([longTable([unnamed])]), { schema: target }),
+			).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
+			expect(await liveIndexOid(target, truncated)).not.toBeNull();
+			expect(await liveIndexOid(target, 'zz_twin')).toBeNull();
+		});
+
+		it('drops an index whose table has an unrelated renamed declaration', async () => {
+			const original = { name: 'a_ix', columns: ['file_id'] };
+			const other = { name: 'q_ix', columns: ['body_hash'] };
+			const target = await createdSymbols([original, other]);
+			const pool = await getTestPool();
+			await expect(
+				convergePg(
+					pool,
+					model([symbolsTable([{ name: 'z_ix', columns: ['file_id'] }])]),
+					{
+						schema: target,
+					},
+				),
+			).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
+			expect(await liveIndexOid(target, 'q_ix')).toBeNull();
+		});
+
+		it('refuses a removal whose kept twin vanished after planning', async () => {
+			const first = { name: 'a_ix', columns: ['file_id'] };
+			const second = { name: 'z_ix', columns: ['file_id'] };
+			const target = await createdSymbols([first, second]);
+			const pool = await getTestPool();
+			await expect(
+				convergePg(pool, model([symbolsTable([first])]), {
+					schema: target,
+					steps: [beforeDdl('drop-kept', `DROP INDEX "${target}".a_ix`)],
+				}),
+			).rejects.toMatchObject({ refusal: 'execution-refused' });
+			expect(await liveIndexOid(target, 'z_ix')).not.toBeNull();
+		});
+
+		it('leaves owned and external indexes out of index records and removals', async () => {
+			const pool = await getTestPool();
+			const owned = await prePortSymbols();
+			await expect(
+				convergePg(pool, withBoth(), {
+					schema: owned,
+					steps: [
+						{
+							kind: 'assert' as const,
+							id: 'synthetic-owner',
+							digest: 'v1',
+							phase: 'after-generated-ddl' as const,
+							owns: { indexes: [{ table: 'symbols', name: synthetic.name }] },
+							inspect: async () => 'healthy' as const,
+							apply: async () => undefined,
+						},
+					],
+				}),
+			).resolves.toEqual({ kind: 'no-drift', applied: [] });
+			expect(await indexEvents(owned, synthetic.name)).toEqual([]);
+
+			const external = await prePortSymbols();
+			await expect(
+				convergePg(pool, withoutSynthetic(), {
+					schema: external,
+					externalIndexes: [{ table: 'symbols', name: synthetic.name }],
+				}),
+			).resolves.toEqual({ kind: 'no-drift', applied: [] });
+			expect(await liveIndexOid(external, synthetic.name)).not.toBeNull();
+		});
+
+		it('refuses a changed definition of a managed index with the comparison refusal first', async () => {
+			const target = await createdSymbols();
+			const pool = await getTestPool();
+			const before = await indexEvents(target, synthetic.name);
+			await pool.query(`DROP INDEX "${target}".${synthetic.name}`);
+			await pool.query(
+				`CREATE INDEX ${synthetic.name} ON "${target}".symbols (file_id) WHERE body_hash LIKE 'x-%'`,
+			);
+			const oid = await liveIndexOid(target, synthetic.name);
+			await expect(
+				convergePg(
+					pool,
+					model([
+						symbolsTable([
+							{ ...synthetic, where: "body_hash LIKE 'y-%'" },
+							bodyHash,
+						]),
+					]),
+					{ schema: target },
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: 'converge refuses change create_index',
+			});
+			expect(await liveIndexOid(target, synthetic.name)).toBe(oid);
+			expect(await indexEvents(target, synthetic.name)).toEqual(before);
+		});
+
+		it('refuses a removal on a table dbsp does not manage with the removal detail', async () => {
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			await runPreflight([target], { writeAdoptionFile: async () => {} });
+			await pool.query(createSymbolsSql(target));
+			await pool.query(createBodyHashSql(target));
+			await expect(
+				convergePg(pool, model([symbolsTable([])]), { schema: target }),
+			).rejects.toMatchObject({
+				refusal: 'unmanaged-object',
+				detail: `converge refuses drop_index ${bodyHash.name} on symbols: dbsp does not manage table symbols`,
+			});
+		});
+
+		it('handles a declaration satisfied by a live index of another name', async () => {
+			const pool = await getTestPool();
+			const live = { name: 'a_ix', columns: ['file_id'] };
+			const renamed = { name: 'z_ix', columns: ['file_id'] };
+			const recorded = await indexSchema();
+			await pool.query(createSymbolsSql(recorded));
+			await pool.query(`CREATE INDEX a_ix ON "${recorded}".symbols (file_id)`);
+			await convergePg(pool, model([symbolsTable([live])]), {
+				schema: recorded,
+				initialize: 'adopt-existing',
+			});
+			await deleteIndexChain(recorded, 'a_ix');
+			await expect(
+				convergePg(pool, model([symbolsTable([renamed])]), {
+					schema: recorded,
+				}),
+			).resolves.toEqual({ kind: 'no-drift', applied: [] });
+			expect(await indexEvents(recorded, 'a_ix')).toEqual([]);
+			await expect(
+				convergePg(pool, model([symbolsTable([])]), { schema: recorded }),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['adopt_index', 'drop_index'],
+			});
+
+			const handMade = await indexSchema();
+			await pool.query(createSymbolsSql(handMade));
+			await convergePg(pool, model([symbolsTable([])]), {
+				schema: handMade,
+				initialize: 'adopt-existing',
+			});
+			await pool.query(`CREATE INDEX a_ix ON "${handMade}".symbols (file_id)`);
+			await expect(
+				convergePg(pool, model([symbolsTable([renamed])]), {
+					schema: handMade,
+				}),
+			).resolves.toEqual({ kind: 'no-drift', applied: [] });
+			await expect(
+				convergePg(pool, model([symbolsTable([])]), { schema: handMade }),
+			).rejects.toMatchObject({
+				refusal: 'unmanaged-object',
+				detail: expect.stringContaining('it is not named in the declaration'),
+			});
+		});
+
+		it('refuses adoption on a new ledger when a live index is not declared, as today', async () => {
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			await pool.query(createSymbolsSql(target));
+			await pool.query(createSyntheticSql(target));
+			await expect(
+				convergePg(pool, model([symbolsTable([])]), {
+					schema: target,
+					initialize: 'adopt-existing',
+				}),
+			).rejects.toMatchObject({ refusal: 'adoption-refused' });
+			const rows = await pool.query(
+				`SELECT count(*)::int AS count FROM "${target}".dbsp_ledger_event WHERE address_name IN ('symbols', $1)`,
+				[synthetic.name],
+			);
+			expect(rows.rows[0]?.count).toBe(0);
+		});
+
+		it('refuses to drop a partitioned index or an index attached to one', async () => {
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			await pool.query(
+				`CREATE TABLE "${target}".events (id integer NOT NULL, k integer NOT NULL) PARTITION BY RANGE (k); CREATE INDEX idx_events_k ON "${target}".events (k); CREATE TABLE "${target}".events_low PARTITION OF "${target}".events FOR VALUES FROM (0) TO (100)`,
+			);
+			const columns = [
+				{ name: 'id', type: 'integer', nullable: false },
+				{ name: 'k', type: 'integer', nullable: false },
+			] satisfies TableIR['columns'];
+			const parent = (indexes: TableIR['indexes']): TableIR =>
+				({
+					name: 'events',
+					columns,
+					foreignKeys: [],
+					indexes,
+					partition: { strategy: 'RANGE', columns: ['k'] },
+				}) as TableIR;
+			const leaf = (indexes: TableIR['indexes']): TableIR => ({
+				name: 'events_low',
+				columns,
+				foreignKeys: [],
+				indexes,
+			});
+			const kIndex = { name: 'idx_events_k', columns: ['k'] };
+			const leafIndex = { name: 'events_low_k_idx', columns: ['k'] };
+			await convergePg(pool, model([parent([kIndex]), leaf([leafIndex])]), {
+				schema: target,
+				initialize: 'adopt-existing',
+			});
+			await expect(
+				convergePg(pool, model([parent([]), leaf([leafIndex])]), {
+					schema: target,
+				}),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses drop_index idx_events_k on events: it is a partitioned index',
+			});
+			for (const mode of ['check', 'apply'] as const)
+				await expect(
+					convergePg(pool, model([parent([kIndex]), leaf([])]), {
+						schema: target,
+						mode: mode as never,
+					}),
+				).rejects.toMatchObject({
+					refusal: 'unsupported-change',
+					detail:
+						'converge refuses drop_index events_low_k_idx on events_low: it is attached to partitioned index idx_events_k',
+				});
+		});
+
+		it("refuses to drop the table's replica identity index, also when set after planning", async () => {
+			const identity = {
+				name: 'idx_symbols_file_unique',
+				columns: ['file_id'],
+				unique: true,
+			};
+			const pool = await getTestPool();
+			const planned = await createdSymbols([bodyHash, identity]);
+			await pool.query(
+				`ALTER TABLE "${planned}".symbols REPLICA IDENTITY USING INDEX ${identity.name}`,
+			);
+			await expect(
+				convergePg(pool, model([symbolsTable([bodyHash])]), {
+					schema: planned,
+				}),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: `converge refuses drop_index ${identity.name} on symbols: it is the table's replica identity`,
+			});
+			expect(await liveIndexOid(planned, identity.name)).not.toBeNull();
+
+			const late = await createdSymbols([bodyHash, identity]);
+			await expect(
+				convergePg(pool, model([symbolsTable([bodyHash])]), {
+					schema: late,
+					steps: [
+						beforeDdl(
+							'replica-identity',
+							`ALTER TABLE "${late}".symbols REPLICA IDENTITY USING INDEX ${identity.name}`,
+						),
+					],
+				}),
+			).rejects.toMatchObject({ refusal: 'execution-refused' });
+			expect(await liveIndexOid(late, identity.name)).not.toBeNull();
+		});
+
+		it('refuses to drop the valid twin of an invalid declared index, but not for an unrelated invalid sibling', async () => {
+			const pool = await getTestPool();
+			const first = { name: 'a_ix', columns: ['file_id'], unique: true };
+			const second = { name: 'z_ix', columns: ['file_id'], unique: true };
+			const twins = await createdSymbols([first, second]);
+			await pool.query(
+				`UPDATE pg_catalog.pg_index SET indisvalid = false WHERE indexrelid = '"${twins}".a_ix'::regclass`,
+			);
+			await expect(
+				convergePg(pool, model([symbolsTable([first])]), { schema: twins }),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: expect.stringContaining(
+					'declared index a_ix has no live index of its own name matching its definition',
+				),
+			});
+			expect(await liveIndexOid(twins, 'z_ix')).not.toBeNull();
+
+			const quiet = { name: 'w_ix', columns: ['title'] };
+			const siblings = await createdSymbols([synthetic, bodyHash, quiet]);
+			await pool.query(
+				`UPDATE pg_catalog.pg_index SET indisvalid = false WHERE indexrelid = '"${siblings}".w_ix'::regclass`,
+			);
+			await expect(
+				convergePg(pool, model([symbolsTable([synthetic, quiet])]), {
+					schema: siblings,
+				}),
+			).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
+
+			const owned = await createdSymbols([synthetic, bodyHash, quiet]);
+			await pool.query(
+				`UPDATE pg_catalog.pg_index SET indisvalid = false WHERE indexrelid = '"${owned}".w_ix'::regclass`,
+			);
+			await expect(
+				convergePg(pool, model([symbolsTable([synthetic, quiet])]), {
+					schema: owned,
+					steps: [
+						{
+							kind: 'assert' as const,
+							id: 'quiet-owner',
+							digest: 'v1',
+							phase: 'after-generated-ddl' as const,
+							owns: { indexes: [{ table: 'symbols', name: 'w_ix' }] },
+							inspect: async () => 'healthy' as const,
+							apply: async () => undefined,
+						},
+					],
+				}),
+			).resolves.toMatchObject({ kind: 'applied', applied: ['drop_index'] });
+		});
+
+		it('refuses a removal whose recorded definition no longer builds on the table', async () => {
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			const flagged = {
+				name: 'idx_symbols_flagged',
+				columns: ['file_id'],
+				where: 'old_flag',
+			};
+			const withFlag = (indexes: TableIR['indexes']) =>
+				symbolsTable(indexes, {
+					columns: [
+						...symbolsTable([]).columns,
+						{ name: 'old_flag', type: 'boolean', nullable: true },
+					],
+				});
+			await pool.query(createSymbolsSql(target));
+			await pool.query(
+				`ALTER TABLE "${target}".symbols ADD COLUMN old_flag boolean`,
+			);
+			await pool.query(
+				`CREATE INDEX ${flagged.name} ON "${target}".symbols (file_id) WHERE old_flag`,
+			);
+			await convergePg(pool, model([withFlag([flagged])]), {
+				schema: target,
+				initialize: 'adopt-existing',
+			});
+			await deleteIndexChain(target, flagged.name);
+			await pool.query(`DROP INDEX "${target}".${flagged.name}`);
+			await pool.query(`ALTER TABLE "${target}".symbols DROP COLUMN old_flag`);
+			await pool.query(
+				`CREATE INDEX ${flagged.name} ON "${target}".symbols (file_id) WHERE body_hash IS NULL`,
+			);
+			await expect(
+				convergePg(pool, model([symbolsTable([])]), { schema: target }),
+			).rejects.toMatchObject({
+				refusal: 'unmanaged-object',
+				detail: expect.stringContaining(
+					'its recorded definition no longer applies to the table',
+				),
+			});
+			expect(await liveIndexOid(target, flagged.name)).not.toBeNull();
+		});
+
+		it('gives the released reason for a released index on a converge-created table', async () => {
+			const target = await createdSymbols();
+			const pool = await getTestPool();
+			const databaseId = await database();
+			await expect(
+				releasePgManagedAddress({
+					executor: pool,
+					home: { scope: 'schema', schema: target },
+					address: {
+						scope: 'schema',
+						engine: 'postgresql',
+						database: databaseId,
+						schema: target,
+						kind: 'index',
+						name: synthetic.name,
+						parent: {
+							engine: 'postgresql',
+							database: databaseId,
+							schema: target,
+							kind: 'table',
+							name: 'symbols',
+						},
+					} as LedgerAddress,
+				}),
+			).resolves.toMatchObject({ outcome: 'released' });
+			await expect(
+				convergePg(pool, withoutSynthetic(), { schema: target }),
+			).rejects.toMatchObject({
+				refusal: 'unmanaged-object',
+				detail: expect.stringContaining('its ledger record was released'),
+			});
+		});
+
+		it('drops an index whose declaration and owns are removed together, unless it is external', async () => {
+			const pool = await getTestPool();
+			const owner = (_target: string) => ({
+				kind: 'assert' as const,
+				id: 'synthetic-owner',
+				digest: 'v1',
+				phase: 'after-generated-ddl' as const,
+				owns: { indexes: [{ table: 'symbols', name: synthetic.name }] },
+				inspect: async () => 'healthy' as const,
+				apply: async () => undefined,
+			});
+			const dropped = await prePortSymbols();
+			await convergePg(pool, withBoth(), {
+				schema: dropped,
+				steps: [owner(dropped)],
+			});
+			await expect(
+				convergePg(pool, withoutSynthetic(), { schema: dropped }),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['adopt_index', 'drop_index'],
+			});
+
+			const kept = await prePortSymbols();
+			await convergePg(pool, withBoth(), {
+				schema: kept,
+				steps: [owner(kept)],
+			});
+			await expect(
+				convergePg(pool, withoutSynthetic(), {
+					schema: kept,
+					externalIndexes: [{ table: 'symbols', name: synthetic.name }],
+				}),
+			).resolves.toEqual({ kind: 'no-drift', applied: [] });
+			expect(await liveIndexOid(kept, synthetic.name)).not.toBeNull();
+		});
+
+		it('reads only the adoption declaration the terminal adopt resolved', async () => {
+			const target = await prePortSymbols([]);
+			const pool = await getTestPool();
+			// Rebuild the table chain as `adopt-intent` (declaring the synthetic index),
+			// `refused`, then an `adopt-intent` declaring only the body-hash index, `adopt`.
+			await rewriteLedger(
+				target,
+				`CREATE TEMP TABLE chain_original AS SELECT * FROM $EVENT WHERE address_kind = 'table' AND address_name = 'symbols'; DELETE FROM $EVENT WHERE address_kind = 'table' AND address_name = 'symbols'; WITH intent AS (SELECT * FROM chain_original WHERE event_kind = 'adopt-intent'), adopt AS (SELECT * FROM chain_original WHERE event_kind = 'adopt') INSERT INTO $EVENT (event_id, address_engine, address_database, address_schema, address_parent, address_kind, address_name, execution_id, planned_claim_key, claim_group_id, root_claim_id, catalogue_identity, event_kind, predecessor, declared, declared_digest, observed, observed_digest, refusal_code, refusal_cause, refusal_state, refusal_withheld_authority, refusal_resolving_command) SELECT 'first-intent', address_engine, address_database, address_schema, address_parent, address_kind, address_name, 'first', 'first:root', 'first-claim', 'first-claim', NULL::jsonb, 'adopt-intent', NULL::text, declared, declared_digest, NULL::jsonb, NULL::text, NULL::text, NULL::text, NULL::text, NULL::text, NULL::text FROM intent UNION ALL SELECT 'first-refused', address_engine, address_database, address_schema, address_parent, address_kind, address_name, 'first', 'first:root', 'first-claim', 'first-claim', NULL::jsonb, 'refused', 'first-intent', NULL::jsonb, NULL::text, NULL::jsonb, NULL::text, 'ERR-05', 'test', 'unknown', 'shape', 'retry' FROM intent UNION ALL SELECT 'second-intent', address_engine, address_database, address_schema, address_parent, address_kind, address_name, execution_id, planned_claim_key, claim_group_id, root_claim_id, NULL::jsonb, 'adopt-intent', 'first-refused', jsonb_set(declared, '{shape,indexes}', jsonb_path_query_array(declared, '$.shape.indexes[*] ? (@.name == "${bodyHash.name}")')), declared_digest, NULL::jsonb, NULL::text, NULL::text, NULL::text, NULL::text, NULL::text, NULL::text FROM intent UNION ALL SELECT 'second-adopt', address_engine, address_database, address_schema, address_parent, address_kind, address_name, execution_id, planned_claim_key, claim_group_id, root_claim_id, catalogue_identity, 'adopt', 'second-intent', NULL::jsonb, NULL::text, observed, observed_digest, NULL::text, NULL::text, NULL::text, NULL::text, NULL::text FROM adopt; DROP TABLE chain_original`,
+			);
+			await deleteIndexChain(target, synthetic.name);
+			await expect(
+				convergePg(pool, withoutSynthetic(), { schema: target }),
+			).rejects.toMatchObject({
+				refusal: 'unmanaged-object',
+				detail: expect.stringContaining('it is not named in the declaration'),
+			});
+		});
+
+		it('keeps an index differing only in collation unrecorded and refuses its removal', async () => {
+			const pool = await getTestPool();
+			const titled = { name: 'idx_symbols_title', columns: ['title'] };
+			const collated = async () => {
+				const target = await indexSchema();
+				await pool.query(createSymbolsSql(target));
+				await pool.query(
+					`CREATE INDEX ${titled.name} ON "${target}".symbols (title)`,
+				);
+				await convergePg(pool, model([symbolsTable([titled])]), {
+					schema: target,
+					initialize: 'adopt-existing',
+				});
+				await deleteIndexChain(target, titled.name);
+				await pool.query(`DROP INDEX "${target}".${titled.name}`);
+				await pool.query(
+					`CREATE INDEX ${titled.name} ON "${target}".symbols (title COLLATE "C")`,
+				);
+				return target;
+			};
+			const declared = await collated();
+			await expect(
+				convergePg(pool, model([symbolsTable([titled])]), { schema: declared }),
+			).resolves.toEqual({ kind: 'no-drift', applied: [] });
+			expect(await indexEvents(declared, titled.name)).toEqual([]);
+
+			const removed = await collated();
+			await expect(
+				convergePg(pool, model([symbolsTable([])]), { schema: removed }),
+			).rejects.toMatchObject({
+				refusal: 'unmanaged-object',
+				detail: expect.stringContaining('its definition differs'),
+			});
+		});
+
+		it('keeps a trigram index differing only in siglen unrecorded', async () => {
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			await pool.query('CREATE EXTENSION IF NOT EXISTS pg_trgm');
+			const trigram = {
+				name: 'idx_symbols_title_trgm',
+				columns: ['title'],
+				method: 'gist',
+				opclass: { title: 'gist_trgm_ops' },
+			};
+			await pool.query(createSymbolsSql(target));
+			await pool.query(
+				`CREATE INDEX ${trigram.name} ON "${target}".symbols USING gist (title gist_trgm_ops)`,
+			);
+			await convergePg(pool, model([symbolsTable([trigram])]), {
+				schema: target,
+				initialize: 'adopt-existing',
+			});
+			await deleteIndexChain(target, trigram.name);
+			await pool.query(`DROP INDEX "${target}".${trigram.name}`);
+			await pool.query(
+				`CREATE INDEX ${trigram.name} ON "${target}".symbols USING gist (title gist_trgm_ops(siglen=32))`,
+			);
+			await expect(
+				convergePg(pool, model([symbolsTable([trigram])]), { schema: target }),
+			).resolves.toEqual({ kind: 'no-drift', applied: [] });
+			expect(await indexEvents(target, trigram.name)).toEqual([]);
+		});
+
+		it('does not take over an index recreated over an absent record', async () => {
+			const target = await createdSymbols();
+			const pool = await getTestPool();
+			await convergePg(pool, withoutSynthetic(), { schema: target });
+			await pool.query(createSyntheticSql(target));
+			await expect(
+				convergePg(pool, withBoth(), { schema: target }),
+			).resolves.toEqual({ kind: 'no-drift', applied: [] });
+			await expect(
+				convergePg(pool, withoutSynthetic(), { schema: target }),
+			).rejects.toMatchObject({ refusal: 'unmanaged-object' });
+		});
+
+		it('returns transport-ambiguous and destroys the session when a removal COMMIT is not acknowledged', async () => {
+			const target = await createdSymbols();
+			let dropped = false;
+			const released: unknown[] = [];
+			const pool = interceptingPool(
+				async (sql, run) => {
+					if (sql.startsWith('DROP INDEX')) dropped = true;
+					if (dropped && sql === 'COMMIT') {
+						dropped = false;
+						await run('COMMIT');
+						throw new Error('Connection terminated unexpectedly');
+					}
+					return undefined;
+				},
+				[],
+				released,
+			);
+			try {
+				await expect(
+					convergePg(pool, withoutSynthetic(), { schema: target }),
+				).resolves.toMatchObject({ kind: 'transport-ambiguous' });
+				expect(released.some((error) => error instanceof Error)).toBe(true);
+			} finally {
+				await pool.end();
+			}
+		});
+
+		it('returns transport-ambiguous and destroys the session when an index adoption COMMIT is not acknowledged', async () => {
+			const target = await prePortSymbols();
+			let adopting = false;
+			const released: unknown[] = [];
+			const pool = interceptingPool(
+				async (sql, run) => {
+					if (sql.startsWith('BEGIN ISOLATION LEVEL READ COMMITTED'))
+						adopting = true;
+					if (adopting && sql === 'COMMIT') {
+						adopting = false;
+						await run('COMMIT');
+						throw new Error('Connection terminated unexpectedly');
+					}
+					return undefined;
+				},
+				[],
+				released,
+			);
+			try {
+				await expect(
+					convergePg(pool, withBoth(), { schema: target }),
+				).resolves.toMatchObject({ kind: 'transport-ambiguous' });
+				expect(released.some((error) => error instanceof Error)).toBe(true);
+			} finally {
+				await pool.end();
+			}
+		});
+
+		it('writes no absent terminal when the admitted index survives its DROP', async () => {
+			const target = await createdSymbols();
+			const before = await indexEvents(target, synthetic.name);
+			// The DROP is replaced by a rename: the name is free, the admitted OID survives.
+			const pool = interceptingPool(async (sql, run) =>
+				sql.startsWith('DROP INDEX')
+					? run(
+							`ALTER INDEX "${target}".${synthetic.name} RENAME TO idx_symbols_renamed`,
+						)
+					: undefined,
+			);
+			try {
+				await expect(
+					convergePg(pool, withoutSynthetic(), { schema: target }),
+				).rejects.toMatchObject({
+					refusal: 'execution-refused',
+					detail: expect.stringContaining('survived its DROP'),
+				});
+			} finally {
+				await pool.end();
+			}
+			expect(await liveIndexOid(target, synthetic.name)).not.toBeNull();
+			expect(await liveIndexOid(target, 'idx_symbols_renamed')).toBeNull();
+			expect(await indexEvents(target, synthetic.name)).toEqual(before);
+			expect(await reservationCount(target)).toBe(0);
+		});
+
+		it('writes no absent terminal when another relation takes the name after the DROP', async () => {
+			const target = await createdSymbols();
+			const before = await indexEvents(target, synthetic.name);
+			const original = await liveIndexOid(target, synthetic.name);
+			const pool = interceptingPool(async (sql, run) => {
+				if (!sql.startsWith('DROP INDEX')) return undefined;
+				const result = await run(sql);
+				await run(createSyntheticSql(target));
+				return result;
+			});
+			try {
+				await expect(
+					convergePg(pool, withoutSynthetic(), { schema: target }),
+				).rejects.toMatchObject({
+					refusal: 'execution-refused',
+					detail: expect.stringContaining('another relation holds its name'),
+				});
+			} finally {
+				await pool.end();
+			}
+			expect(await liveIndexOid(target, synthetic.name)).toBe(original);
+			expect(await indexEvents(target, synthetic.name)).toEqual(before);
+		});
+
+		it('decides a removal from catalogue reads taken after its locks', async () => {
+			const target = await createdSymbols();
+			const original = await liveIndexOid(target, synthetic.name);
+			const pool = interceptingPool(async (sql, run) => {
+				if (!/^LOCK TABLE ONLY .* IN ACCESS EXCLUSIVE MODE$/.test(sql))
+					return undefined;
+				const result = await run(sql);
+				await run(`DROP INDEX "${target}".${synthetic.name}`);
+				await run(createSyntheticSql(target));
+				return result;
+			});
+			try {
+				await expect(
+					convergePg(pool, withoutSynthetic(), { schema: target }),
+				).rejects.toMatchObject({ refusal: 'execution-refused' });
+			} finally {
+				await pool.end();
+			}
+			expect(await liveIndexOid(target, synthetic.name)).toBe(original);
+		});
+
+		it('rolls back both adoption events when the transaction fails after adopt-intent', async () => {
+			const target = await prePortSymbols();
+			let intentWritten = false;
+			const pool = interceptingPool(async (sql, _run, params) => {
+				if (
+					/INSERT INTO .*dbsp_ledger_event/.test(sql) &&
+					params?.includes('adopt-intent')
+				)
+					intentWritten = true;
+				else if (
+					intentWritten &&
+					/INSERT INTO .*dbsp_ledger_event/.test(sql) &&
+					params?.includes('adopt')
+				)
+					throw new Error('injected fault after adopt-intent');
+				return undefined;
+			});
+			try {
+				await expect(
+					convergePg(pool, withBoth(), { schema: target }),
+				).rejects.toBeInstanceOf(PgConvergeRefusalError);
+			} finally {
+				await pool.end();
+			}
+			expect(intentWritten).toBe(true);
+			expect(await indexEvents(target, synthetic.name)).toEqual([]);
+			expect(await reservationCount(target)).toBe(0);
+		});
+
+		it('proves an index adoption only inside its transaction, after its locks', async () => {
+			const target = await prePortSymbols();
+			const log: string[] = [];
+			const pool = interceptingPool(async () => undefined, log);
+			try {
+				await expect(
+					convergePg(pool, withBoth(), { schema: target }),
+				).resolves.toEqual({ kind: 'applied', applied: ['adopt_index'] });
+			} finally {
+				await pool.end();
+			}
+			const proofs = log
+				.map((sql, position) => ({ sql, position }))
+				.filter(({ sql }) =>
+					sql.startsWith('CREATE TEMP TABLE "dbsp_index_proof_table_'),
+				);
+			expect(proofs).toHaveLength(2);
+			const begin = log.findIndex((sql) =>
+				sql.startsWith('BEGIN ISOLATION LEVEL READ COMMITTED'),
+			);
+			const lock = log.findIndex(
+				(sql, position) =>
+					position > begin &&
+					/^LOCK TABLE ONLY .* IN ACCESS SHARE MODE$/.test(sql),
+			);
+			expect(begin).toBeGreaterThan(proofs[0]!.position);
+			expect(lock).toBeGreaterThan(begin);
+			expect(proofs[1]!.position).toBeGreaterThan(lock);
+		});
+
+		it('fails the definition proof for another operator class of the same name', async () => {
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			await pool.query(createSymbolsSql(target));
+			await pool.query(
+				`CREATE OPERATOR CLASS "${target}".text_ops FOR TYPE text USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 bttextcmp(text, text)`,
+			);
+			await pool.query(
+				`CREATE INDEX idx_other_ops ON "${target}".symbols (title "${target}".text_ops); CREATE INDEX idx_default_ops ON "${target}".symbols (title)`,
+			);
+			const client = await pool.connect();
+			try {
+				await expect(
+					provePgIndexDefinition(client, {
+						schema: target,
+						table: 'symbols',
+						name: 'idx_other_ops',
+						expected: {
+							name: 'idx_other_ops',
+							columns: ['title'],
+							opclass: { title: 'text_ops' },
+						},
+					}),
+				).resolves.toMatchObject({ kind: 'differs' });
+				await expect(
+					provePgIndexDefinition(client, {
+						schema: target,
+						table: 'symbols',
+						name: 'idx_default_ops',
+						expected: { name: 'idx_default_ops', columns: ['title'] },
+					}),
+				).resolves.toMatchObject({ kind: 'match' });
+			} finally {
+				client.release();
+			}
+		});
 	});
 });

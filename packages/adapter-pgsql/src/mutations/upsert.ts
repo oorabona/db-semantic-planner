@@ -168,6 +168,13 @@ export function buildOnConflictClause(
 		};
 	}
 
+	// DO UPDATE needs an arbiter: PostgreSQL rejects it without one (#1137).
+	if (infer === undefined)
+		throw new InvalidOperationError(
+			'upsert',
+			'ON CONFLICT DO UPDATE needs a conflict target: name the conflict columns or a constraint, or use doNothing()',
+		);
+
 	// DO UPDATE SET case
 	const updateColumns =
 		config.updateColumnAddresses?.map((address) => address.physicalName) ??

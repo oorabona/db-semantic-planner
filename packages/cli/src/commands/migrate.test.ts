@@ -119,6 +119,29 @@ describe('dbsp migrate outcomes', () => {
 		},
 	);
 
+	it('exits 75 for an index removal converge cannot prove it manages, keeping the raw index name', async () => {
+		const index = 'idx_accounts\nlegacy';
+		const error = new PgConvergeRefusalError(
+			'unmanaged-object',
+			[
+				{
+					kind: 'drop_index',
+					table: 'accounts',
+					index,
+					details: 'Drop index idx_accounts\\nlegacy',
+				},
+			],
+			'converge refuses drop_index idx_accounts\\nlegacy on accounts: dbsp does not manage it',
+		);
+		const { value } = await migrate(
+			{ kind: 'no-drift', applied: [] },
+			{ converge: vi.fn().mockRejectedValue(error) },
+		);
+		expect(value.outcome).toBe('unmanaged-object');
+		expect(value.exitCode).toBe(75);
+		expect(value.changes).toEqual([expect.objectContaining({ index })]);
+	});
+
 	it('maps a non-refusal throw to migrate-failed and escapes its human text', async () => {
 		const { value } = await migrate(
 			{ kind: 'no-drift', applied: [] },

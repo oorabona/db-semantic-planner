@@ -1266,3 +1266,47 @@ export function createPgDeclaredSequenceAdoptionStep(input: {
 		replayPolicy: 'recorded',
 	};
 }
+
+/** Persisted declaration for an index adoption: the index entry its proof matched. */
+export function pgIndexAdoptionDeclaration(
+	index: import('@dbsp/types').IndexIR,
+): LedgerPayload {
+	const value = JSON.parse(
+		canonicalJson({ kind: 'index', name: index.name, shape: index }),
+	) as LedgerPayload['value'];
+	return { value, digest: canonicalJsonDigest(value) };
+}
+
+/**
+ * The adopt-intent step that records an already-live index at its own ledger
+ * address. Its catalogue identity is read by the transaction that records it,
+ * from the same observation as its definition proof, so none is persisted here.
+ */
+export function createPgIndexAdoptionStep(input: {
+	readonly address: Address;
+	readonly index: import('@dbsp/types').IndexIR;
+	readonly stepKey: string;
+	readonly order: number;
+	readonly dependencyOrder?: readonly string[];
+}): NormalizedManagedStep {
+	if (input.address.kind !== 'index' || input.index.name !== input.address.name)
+		throw new Error(
+			`index adoption step ${input.stepKey} needs an index address named after its index`,
+		);
+	return {
+		stepKey: input.stepKey,
+		order: input.order,
+		segmentId: `generator-segment-${input.order}`,
+		dependencyOrder: input.dependencyOrder ?? [],
+		address: input.address,
+		claimKind: 'adopt-intent',
+		plannedClaimKeys: [`${input.stepKey}:root`],
+		statementBundle: { statements: [] },
+		classification: 'non-destructive',
+		requiresVacancy: false,
+		selection: { kind: 'adoption', selector: `index:${input.address.name}` },
+		expectedDeclaration: pgIndexAdoptionDeclaration(input.index),
+		lifecycle: { kind: 'index-adoption', shape: input.index },
+		replayPolicy: 'recorded',
+	};
+}

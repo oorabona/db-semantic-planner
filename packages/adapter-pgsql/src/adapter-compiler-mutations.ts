@@ -676,6 +676,52 @@ function needsValuesStrategy(
 	});
 }
 
+/**
+ * The comparable text of a match-key cell, or undefined when JavaScript
+ * equality cannot decide it (an object other than a `Date` or binary value).
+ */
+function matchKeyText(cell: unknown): string | undefined {
+	if (cell instanceof Date)
+		return Number.isNaN(cell.getTime()) ? undefined : `date:${cell.getTime()}`;
+	if (ArrayBuffer.isView(cell))
+		return `bytes:${Buffer.from(cell.buffer, cell.byteOffset, cell.byteLength).toString('hex')}`;
+	switch (typeof cell) {
+		case 'string':
+		case 'number':
+		case 'bigint':
+		case 'boolean':
+			return `${typeof cell}:${String(cell)}`;
+		default:
+			return undefined;
+	}
+}
+
+/**
+ * Refuses a `batchSet` whose rows repeat a match key (#1136): UPDATE … FROM
+ * updates the target row once, from one of the matching source rows, in no
+ * defined order.
+ */
+function assertDistinctMatchKeys(
+	allColumns: readonly string[],
+	matchColumns: readonly string[],
+	values: readonly (readonly unknown[])[],
+): void {
+	const indexes = matchColumns.map((column) => allColumns.indexOf(column));
+	const seen = new Map<string, number>();
+	values.forEach((row, rowIndex) => {
+		const parts = indexes.map((index) => matchKeyText(row[index]));
+		if (parts.some((part) => part === undefined)) return;
+		const key = parts.join('\u0000');
+		const first = seen.get(key);
+		if (first !== undefined)
+			throw new InvalidOperationError(
+				'update',
+				`batchSet rows ${first} and ${rowIndex} have the same match key (${matchColumns.join(', ')}); the UPDATE would apply one of them in no defined order: merge them, or split the batch`,
+			);
+		seen.set(key, rowIndex);
+	});
+}
+
 /** Leaf kinds an expression resolver would read (ADR 0011); a batch cell is never one. */
 const DX_LEAF_KINDS = new Set([
 	'an expression',
@@ -1130,6 +1176,7 @@ export function compileBatchUpdate(
 		}),
 	);
 	validateBatchCardinality(allColumns, values);
+	assertDistinctMatchKeys(allColumns, matchColumns, values);
 
 	// Transpose to column-major arrays
 	const columnArrays = transposeToColumnArrays(allColumns, values);

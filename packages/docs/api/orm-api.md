@@ -1080,11 +1080,8 @@ orm.delete('users')
 // Delete all rows (explicit intent)
 orm.deleteAll('users').dump();
 
-// With cascade
-orm.delete('users')
-  .where(eq('id', 1))
-  .cascade()           // cascade to all relations
-  .dump();
+// Related rows: declare ON DELETE CASCADE on the foreign key.
+// cascade() is not implemented and throws InvalidOperationError.
 
 // With RETURNING
 const deleted = await orm.delete('posts')

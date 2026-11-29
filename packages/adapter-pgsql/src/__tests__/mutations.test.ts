@@ -962,6 +962,60 @@ describe('batch INSERT/UPSERT strategy for cells unnest cannot carry (#1096)', (
 		}
 	});
 
+	it('refuses DO UPDATE without a conflict target (#1137)', () => {
+		const adapter = createPgCompileOnlyAdapter({
+			model: schemaFn({
+				posts: {
+					id: { type: 'integer', primaryKey: true },
+					title: 'text',
+					score: 'integer',
+				},
+			}).model,
+		});
+		const upsert = (
+			action:
+				| { type: 'doNothing' }
+				| { type: 'doUpdate'; set?: Record<string, unknown> },
+			options?: { batchThreshold: number },
+		) =>
+			adapter.compileUpsert(
+				{
+					type: 'upsert',
+					table: 'posts',
+					values: [
+						{ id: 1, title: 'x', score: 1 },
+						{ id: 2, title: 'y', score: 2 },
+					],
+					onConflict: { columns: [] },
+					action,
+				},
+				options,
+			);
+		for (const options of [undefined, { batchThreshold: 0 }]) {
+			for (const action of [
+				{ type: 'doUpdate' as const, set: { score: 3 } },
+				{ type: 'doUpdate' as const },
+			])
+				expect(() => upsert(action, options)).toThrow(
+					'Invalid upsert: ON CONFLICT DO UPDATE needs a conflict target: name the conflict columns or a constraint, or use doNothing()',
+				);
+		}
+		expect(upsert({ type: 'doNothing' }).sql).toBe(
+			'INSERT INTO posts (id, title, score) VALUES ($1, $2, $3), ($4, $5, $6) ON CONFLICT DO NOTHING',
+		);
+		expect(() =>
+			adapter.compileUpsertFrom({
+				type: 'upsert_from',
+				table: 'posts',
+				source: 'posts',
+				conflictColumns: [],
+				columns: ['id', 'title'],
+			}),
+		).toThrow(
+			'Invalid upsert: upsert-from needs at least one conflict column: ON CONFLICT DO UPDATE requires a conflict target',
+		);
+	});
+
 	it('refuses an upsert whose DO UPDATE has no assignment', () => {
 		const adapter = createPgCompileOnlyAdapter({
 			model: schemaFn({

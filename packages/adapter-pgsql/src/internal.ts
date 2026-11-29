@@ -10,6 +10,7 @@ export {
 	type GenerateDDLOptions,
 	generateDDL,
 } from './ddl/ddl-generator.js';
+export { provePgIndexDefinition } from './ddl/index-definition-proof.js';
 export {
 	type ComparePgDatabaseSchemaOptions,
 	type ComparePgDeclaredAdoptionSchemaInput,
