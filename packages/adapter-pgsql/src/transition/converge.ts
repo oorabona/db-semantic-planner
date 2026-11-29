@@ -41,6 +41,7 @@ import {
 	addressForChange,
 	createPgDeclaredAdoptionStep,
 	createPgDeclaredSequenceAdoptionStep,
+	createPgIndexAdoptionStep,
 } from '../ddl/managed-step-manifest.js';
 import { generateMigrationSQL, getPhase } from '../ddl/migration-sql.js';
 import { mapColumnType } from '../ddl/type-mapping.js';
@@ -61,6 +62,12 @@ import {
 } from './application-step.js';
 import { readPgCatalogueIdentity } from './catalogue-identity.js';
 import { readPgLedgerAddressChain } from './chain-reader.js';
+import {
+	convergeIndexOperations,
+	planConvergeIndexWork,
+	planDeclaredIndexAdoptions,
+	removalKey,
+} from './converge-index-plan.js';
 import { classifyPgDatabaseWritability } from './database-writability.js';
 import { executeGeneratorPlan } from './generator-execution.js';
 import { readTransitionRunIdsForExecutionIds } from './journal.js';
@@ -295,6 +302,15 @@ export type PgConvergePlannedStep =
 			readonly dependencyOrder: readonly string[];
 			readonly address: NonNullable<NormalizedManagedStep['address']>;
 			readonly kind: 'adopt_table' | 'adopt_sequence';
+	  }
+	| {
+			readonly stepKey: string;
+			readonly order: number;
+			readonly dependencyOrder: readonly string[];
+			readonly address: NonNullable<NormalizedManagedStep['address']>;
+			readonly kind: 'adopt_index';
+			readonly table: string;
+			readonly details: string;
 	  }
 	| {
 			readonly kind: 'application-step';
@@ -1032,6 +1048,8 @@ function additiveChange(
 	if (change.kind === 'create_table') return true;
 	if (change.kind === 'add_column') return startupSafeAddColumn(change);
 	if (change.kind === 'create_sequence') return true;
+	// Index removals are decided by converge's own index planning (D1).
+	if (change.kind === 'drop_index') return true;
 	if (
 		change.kind !== 'create_index' &&
 		change.kind !== 'add_check_constraint' &&
@@ -1517,6 +1535,16 @@ function projectCheckedPlan(
 			return { ...common, kind: 'adopt_table' };
 		if (step.lifecycle?.kind === 'sequence-adoption')
 			return { ...common, kind: 'adopt_sequence' };
+		if (
+			step.lifecycle?.kind === 'index-adoption' &&
+			step.address.parent?.kind === 'table'
+		)
+			return {
+				...common,
+				kind: 'adopt_index',
+				table: step.address.parent.name,
+				details: `Adopt index ${escapeDiagnosticText(step.address.name)}`,
+			};
 		throw new Error(
 			`converge checked manifest step ${step.stepKey} has no paired change or adoption lifecycle`,
 		);
@@ -2196,6 +2224,25 @@ export async function convergePgPhysical(
 				rejected,
 				`converge refuses change ${rejected.map((change) => change.kind).join(', ')}`,
 			);
+		const removalPlan = await planConvergeIndexWork({
+			client,
+			database,
+			schema,
+			model,
+			diff,
+			ownedIndexKeys: ownershipMask?.indexes ?? new Set(),
+			adoptedTables: new Set(
+				adoptionSteps
+					.filter((step) => step.address?.kind === 'table')
+					.map((step) => step.address!.name),
+			),
+			createdTables: new Set(
+				diff.changes
+					.filter((change) => change.kind === 'create_table')
+					.map((change) => change.table),
+			),
+			refuse: (kind, changes, detail) => refusal(kind, changes, detail),
+		});
 		await assertDefaultedColumnsUseBuiltInBaseTypesOrEnums(
 			client,
 			diff.changes,
@@ -2235,6 +2282,27 @@ export async function convergePgPhysical(
 					.filter((name): name is string => name !== undefined),
 			),
 		);
+		const indexPlan = {
+			removals: removalPlan.removals,
+			adoptions: await planDeclaredIndexAdoptions({
+				client,
+				database,
+				schema,
+				model,
+				ownedIndexKeys: ownershipMask?.indexes ?? new Set(),
+				adoptedTables: new Set(
+					adoptionSteps
+						.filter((step) => step.address?.kind === 'table')
+						.map((step) => step.address!.name),
+				),
+				createdTables: new Set(
+					diff.changes
+						.filter((change) => change.kind === 'create_table')
+						.map((change) => change.table),
+				),
+				dropAdoptions: removalPlan.adoptions,
+			}),
+		};
 		let plannedApplicationSteps: Awaited<
 			ReturnType<typeof planPgApplicationSteps>
 		>;
@@ -2246,7 +2314,9 @@ export async function convergePgPhysical(
 				steps: applicationSteps,
 				ownedChecks: applicationOwnedChecks,
 				hasPendingGeneratedWork:
-					diff.changes.length > 0 || adoptionSteps.length > 0,
+					diff.changes.length > 0 ||
+					adoptionSteps.length > 0 ||
+					indexPlan.adoptions.length > 0,
 				check,
 				onApplicationStepCallback: () => {
 					applicationStepCallbackRan = true;
@@ -2264,6 +2334,7 @@ export async function convergePgPhysical(
 		if (
 			diff.changes.length === 0 &&
 			adoptionSteps.length === 0 &&
+			indexPlan.adoptions.length === 0 &&
 			plannedApplicationSteps.length === 0
 		)
 			return check ? { kind: 'no-drift' } : { kind: 'no-drift', applied: [] };
@@ -2299,10 +2370,36 @@ export async function convergePgPhysical(
 							.slice(firstCreationTable)
 							.filter((change) => !atomicCreationChanges.has(change)),
 					];
+		const tableAdoptionStepKeys = new Map(
+			adoptionSteps
+				.filter((step) => step.address?.kind === 'table')
+				.map((step) => [step.address!.name, step.stepKey] as const),
+		);
+		const indexAdoptionSteps: NormalizedManagedStep[] = [];
+		const indexAdoptionStepKeys = new Map<string, string>();
+		for (const [position, adoption] of indexPlan.adoptions.entries()) {
+			const order = adoptionSteps.length + position;
+			const stepKey = `converge:${order}:index-adoption`;
+			const tableStep = tableAdoptionStepKeys.get(adoption.table);
+			indexAdoptionSteps.push(
+				createPgIndexAdoptionStep({
+					address: adoption.address as never,
+					index: adoption.index,
+					stepKey,
+					order,
+					dependencyOrder: tableStep === undefined ? [] : [tableStep],
+				}),
+			);
+			indexAdoptionStepKeys.set(
+				removalKey(adoption.table, adoption.address.name),
+				stepKey,
+			);
+		}
+		const generatedOffset = adoptionSteps.length + indexAdoptionSteps.length;
 		const createTableStepKeys = new Map<string, string>();
 		const createIndexStepKeys = new Map<SchemaChange, string>();
 		for (const [order, change] of orderedChanges.entries()) {
-			const stepOrder = adoptionSteps.length + order;
+			const stepOrder = generatedOffset + order;
 			if (change.kind === 'create_table') {
 				const address = generatedAddress(change, database, schema);
 				createTableStepKeys.set(
@@ -2318,7 +2415,7 @@ export async function convergePgPhysical(
 			readonly step: NormalizedManagedStep;
 		}[] = [];
 		for (const [order, change] of orderedChanges.entries()) {
-			const stepOrder = adoptionSteps.length + order;
+			const stepOrder = generatedOffset + order;
 			const address = generatedAddress(change, database, schema);
 			const parent = parentAddress(address);
 			const dependencies = new Set<string>();
@@ -2356,10 +2453,31 @@ export async function convergePgPhysical(
 					dependencies.add(indexDependency);
 				}
 			}
+			const removal = indexPlan.removals.get(change);
+			if (removal?.adoption !== undefined) {
+				const adoptionKey = indexAdoptionStepKeys.get(
+					removalKey(removal.table, removal.name),
+				);
+				if (!adoptionKey)
+					throw new Error(
+						`converge planned drop_index ${removal.name} without its index adoption step`,
+					);
+				dependencies.add(adoptionKey);
+			}
+			// D1/D3 decided this removal by OID, so the comparison's conservative
+			// referenced-key annotation is not carried into its SQL.
+			const renderedChange =
+				change.kind === 'drop_index'
+					? (() => {
+							const { referencedBy: _referencedBy, ...meta } =
+								change.meta ?? {};
+							return { ...change, meta };
+						})()
+					: change;
 			const statements = generateMigrationSQL(
-				{ ...diff, changes: [change] },
+				{ ...diff, changes: [renderedChange] },
 				{
-					includeDestructive: false,
+					includeDestructive: change.kind === 'drop_index',
 					schemaName: schema,
 					fkAutoIndex: physical.fkAutoIndex,
 					fkAutoIndexCoverage: model,
@@ -2378,6 +2496,7 @@ export async function convergePgPhysical(
 		}
 		const manifest = validateNormalizedManagedStepManifest([
 			...adoptionSteps,
+			...indexAdoptionSteps,
 			...assembled.map(({ step }) => step),
 		]);
 		if (!manifest.ok)
@@ -2386,7 +2505,11 @@ export async function convergePgPhysical(
 			.filter(({ change }) => atomicCreationChanges.has(change))
 			.map(({ step }) => step.stepKey);
 		const atomicCreationGroupKeys = new Set(atomicCreationGroup);
-		for (const step of [...adoptionSteps, ...assembled.map(({ step }) => step)])
+		for (const step of [
+			...adoptionSteps,
+			...indexAdoptionSteps,
+			...assembled.map(({ step }) => step),
+		])
 			if (
 				!atomicCreationGroupKeys.has(step.stepKey) &&
 				step.dependencyOrder.some((key) => atomicCreationGroupKeys.has(key))
@@ -2399,6 +2522,9 @@ export async function convergePgPhysical(
 		for (const { change, step } of assembled) {
 			if (change.kind === 'create_table' && step.address)
 				laterCreatedAddresses.delete(canonicalJsonDigest(step.address));
+			// D1.3 replaces the own-address test for a removal: a planned index
+			// adoption at the same address counts as managed for planning.
+			if (change.kind === 'drop_index') continue;
 			await assertOwnedChange(
 				client,
 				change,
@@ -2500,6 +2626,23 @@ export async function convergePgPhysical(
 			run: mintPgConvergeLockedRun(client, run),
 			runId: run.runId,
 			recordAttempt: async () => undefined,
+			// D4: a plan holding index removals accepts its own destructive steps.
+			...(indexPlan.removals.size === 0
+				? {}
+				: {
+						approval: {
+							approvals: [{ class: `destructive-plan-accepted:${planDigest}` }],
+						},
+					}),
+			indexOperations: convergeIndexOperations({
+				schema,
+				removals: new Map(
+					[...indexPlan.removals.values()].map((removal) => [
+						removalKey(removal.table, removal.name),
+						removal,
+					]),
+				),
+			}),
 			verifyDeclaredAdoptionShape: async (executor, step) => {
 				if (executor !== client)
 					throw new Error(
@@ -2573,6 +2716,7 @@ export async function convergePgPhysical(
 							? 'adopt_sequence'
 							: 'adopt_table',
 					),
+					...indexAdoptionSteps.map(() => 'adopt_index'),
 					...orderedChanges.map((change) => change.kind),
 					...appliedApplicationSteps,
 				],

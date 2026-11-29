@@ -46,6 +46,7 @@ import {
 import { readPgCatalogueIdentity } from './catalogue-identity.js';
 import { readPgLedgerAddressChain } from './chain-reader.js';
 import type { TransitionJournalQueryable } from './journal.js';
+import { acquirePgLedgerLocks } from './ledger.js';
 import {
 	beginPgOutcome,
 	commitPgOutcome,
@@ -61,6 +62,37 @@ import { readPgLedgerScopeCurrency } from './reinitialize-preflight.js';
 import { readPgRemovalEffectsClosure } from './removal-containment.js';
 
 type GeneratorExecutionExecutor = Pool | Pick<PoolClient, 'query' | 'release'>;
+
+/** Converge-owned checks the transactional index operations run under their locks. */
+export interface PgGeneratorIndexOperations {
+	/**
+	 * Prove an index adoption on the transaction session, after the ledger and
+	 * parent table locks. `oid` and `observed` come from one catalogue read.
+	 */
+	readonly proveAdoption: (
+		executor: TransitionJournalQueryable,
+		step: NormalizedManagedStep,
+		parentRelationOid: string,
+	) => Promise<
+		| {
+				readonly kind: 'match';
+				readonly oid: string;
+				readonly observed: LedgerPayload;
+		  }
+		| { readonly kind: 'refused'; readonly reason: string }
+	>;
+	/** Re-check converge's removal rules under the locks; a reason refuses. */
+	readonly recheckRemoval: (
+		executor: TransitionJournalQueryable,
+		step: NormalizedManagedStep,
+	) => Promise<string | undefined>;
+}
+
+type IndexOperationOutcome =
+	| { readonly kind: 'completed' }
+	| { readonly kind: 'refused'; readonly detail: string }
+	| { readonly kind: 'failed'; readonly detail: string }
+	| { readonly kind: 'ambiguous'; readonly detail: string };
 
 function managedSteps(manifest: ValidatedManagedStepManifest) {
 	return manifest.steps;
@@ -475,6 +507,12 @@ export async function executeGeneratorPlan(input: {
 		executor: TransitionJournalQueryable,
 		step: NormalizedManagedStep,
 	) => Promise<boolean>;
+	/**
+	 * Converge's transactional index operations. When present, an index
+	 * adoption step and an index removal step each run as one transaction:
+	 * claim, checks, DDL, read-back and terminal commit or roll back together.
+	 */
+	readonly indexOperations?: PgGeneratorIndexOperations;
 	/** @deprecated Compatibility shim for old direct fixtures. */
 	readonly accepts?: readonly string[];
 	readonly replaces?: readonly string[];
@@ -642,6 +680,386 @@ export async function executeGeneratorPlan(input: {
 						? error.message
 						: 'atomic creation group execution failed',
 				);
+			}
+		});
+	const parentTableAddress = (address: LedgerAddress): LedgerAddress => {
+		const parent = address.parent;
+		if (parent?.kind !== 'table')
+			throw new Error(`index address ${address.name} has no parent table`);
+		return {
+			scope: address.scope,
+			engine: parent.engine,
+			database: parent.database,
+			...(parent.schema === undefined ? {} : { schema: parent.schema }),
+			kind: 'table',
+			name: parent.name,
+		};
+	};
+	/** The parent table's recorded identity, when its chain is managed under the live one. */
+	const managedParentOid = async (
+		executor: TransitionJournalQueryable,
+		table: LedgerAddress,
+	): Promise<string | undefined> => {
+		const live = await readPgCatalogueIdentity(executor, table);
+		if (!live?.catalogueIdentity) return undefined;
+		const chain = await readPgLedgerAddressChain(executor, home(table), table);
+		const projection = projectLedgerChain(chain);
+		const recorded = chain.terminalMember?.catalogueIdentity;
+		if (
+			projection.kind !== 'projected-ledger-chain' ||
+			projection.stableState !== 'managed' ||
+			recorded === undefined ||
+			!isDeepStrictEqual(recorded, live.catalogueIdentity)
+		)
+			return undefined;
+		const oid = (recorded.value as { readonly oid?: unknown }).oid;
+		return typeof oid === 'string' ? oid : undefined;
+	};
+	const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
+	/**
+	 * Begin a READ COMMITTED transaction with the transition lock bound, then
+	 * take the ledger home's advisory lock and the parent table lock, in that
+	 * order. Every deciding read of the operation follows these locks.
+	 */
+	const beginIndexOperation = async (
+		session: TransitionJournalQueryable,
+		address: LedgerAddress,
+		mode: 'ACCESS SHARE' | 'ACCESS EXCLUSIVE',
+	): Promise<{ readonly parentOid: string } | { readonly refused: string }> => {
+		await beginPgOutcome(
+			session,
+			undefined,
+			'BEGIN ISOLATION LEVEL READ COMMITTED',
+		);
+		const lock = await acquirePgLedgerLocks(session, [home(address)]);
+		if (lock.kind !== 'acquired')
+			return { refused: 'ledger advisory lock is busy' };
+		const table = parentTableAddress(address);
+		const recordedOid = await (async () => {
+			const chain = await readPgLedgerAddressChain(session, home(table), table);
+			const oid = (
+				chain.terminalMember?.catalogueIdentity?.value as
+					| { readonly oid?: unknown }
+					| undefined
+			)?.oid;
+			return typeof oid === 'string' ? oid : undefined;
+		})();
+		if (recordedOid === undefined)
+			return { refused: `dbsp does not manage table ${table.name}` };
+		// Locate the table by its recorded OID, lock it, then confirm the name
+		// still resolves to that OID under the lock.
+		const located = (
+			await session.query(
+				'SELECT namespace.nspname AS schema_name, relation.relname AS table_name FROM pg_catalog.pg_class relation JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace WHERE relation.oid = $1::oid',
+				[recordedOid],
+			)
+		).rows[0];
+		if (
+			!located ||
+			located.schema_name !== table.schema ||
+			located.table_name !== table.name
+		)
+			return {
+				refused: `managed table ${table.name} is not at its recorded identity`,
+			};
+		await session.query(
+			`LOCK TABLE ONLY ${quote(String(located.schema_name))}.${quote(String(located.table_name))} IN ${mode} MODE`,
+		);
+		const parentOid = await managedParentOid(session, table);
+		if (parentOid !== recordedOid)
+			return {
+				refused: `dbsp does not manage table ${table.name} under its live identity`,
+			};
+		return { parentOid };
+	};
+	const executeIndexAdoption = async (
+		step: NormalizedManagedStep,
+		executionId: string,
+	): Promise<IndexOperationOutcome> =>
+		withPgOutcomeSession(input.pool, async (session) => {
+			const address = step.address;
+			const plannedClaimKey = step.plannedClaimKeys[0];
+			const declared = step.expectedDeclaration;
+			if (!address || !plannedClaimKey || !declared || !input.indexOperations)
+				return {
+					kind: 'failed' as const,
+					detail: `index adoption step ${step.stepKey} has incomplete material`,
+				};
+			let open = false;
+			const refuse = async (detail: string) => {
+				if (open) await rollbackPgOutcomeGroup(session);
+				return { kind: 'refused' as const, detail };
+			};
+			try {
+				const begun = await beginIndexOperation(
+					session,
+					address,
+					'ACCESS SHARE',
+				);
+				open = true;
+				if ('refused' in begun)
+					return refuse(
+						`index adoption for ${address.name} refuses: ${begun.refused}`,
+					);
+				const chain = await readPgLedgerAddressChain(
+					session,
+					home(address),
+					address,
+				);
+				if (chain.terminalMember !== undefined)
+					return refuse(
+						`index adoption for ${address.name} refuses: its address already has a ledger record`,
+					);
+				const proof = await input.indexOperations.proveAdoption(
+					session,
+					step,
+					begun.parentOid,
+				);
+				if (proof.kind !== 'match')
+					return refuse(
+						`index adoption for ${address.name} refuses: ${proof.reason}`,
+					);
+				const claimId = outcomeClaimId(executionId, plannedClaimKey, address);
+				const result = await executePgAdmittedOperation(session, {
+					run: input.run,
+					approval,
+					manifest,
+					recomputedPlanDigest: input.planDigest,
+					operation: {
+						kind: 'single-outcome',
+						request: {
+							plan: {
+								claimId,
+								claimSpecies: 'adoption',
+								executionId,
+								plannedClaimKey,
+								claimGroupId: claimId,
+								rootClaimId: claimId,
+								address: address as never,
+								claimKind: 'adopt-intent',
+								statementBundle: { statements: [] },
+								requiresVacancy: false,
+								declared,
+							},
+							reservations: [
+								{
+									address,
+									claimKind: 'adopt-intent',
+									executionId,
+									rootClaimId: claimId,
+									homeLedger: home(address),
+								},
+							],
+							resolution: {
+								eventId: outcomeClaimEventId(claimId, 'adopt'),
+								eventKind: 'adopt',
+							},
+							transactionOpen: true,
+							// The terminal records the identity read again here; it must
+							// be the OID the proof observed, or the transaction rolls back.
+							readBack: async (executor) => {
+								const live = await readPgCatalogueIdentity(executor, address);
+								const oid = (
+									live?.catalogueIdentity?.value as
+										| { readonly oid?: unknown }
+										| undefined
+								)?.oid;
+								if (oid !== proof.oid)
+									throw new Error(
+										`index adoption for ${address.name} refuses: its identity changed after its proof`,
+									);
+								return proof.observed;
+							},
+							recordCatalogueIdentity: true,
+							...(input.observer === undefined
+								? {}
+								: { observer: input.observer }),
+						},
+					},
+				});
+				if (result.kind === 'outcome-transport-ambiguous')
+					return { kind: 'ambiguous' as const, detail: result.reason };
+				if (result.kind !== 'executed-outcome-claim') {
+					if (open) await rollbackPgOutcomeGroup(session);
+					open = false;
+					const reason = 'reason' in result ? result.reason : result.kind;
+					return reason.includes('index adoption for ')
+						? { kind: 'refused' as const, detail: reason }
+						: { kind: 'failed' as const, detail: reason };
+				}
+				try {
+					await commitPgOutcome(session, input.observer);
+					open = false;
+					return { kind: 'completed' as const };
+				} catch (error) {
+					open = false;
+					if (error instanceof PgCommitAcknowledgementAmbiguousError)
+						return { kind: 'ambiguous' as const, detail: error.message };
+					throw error;
+				}
+			} catch (error) {
+				if (open) await rollbackPgOutcomeGroup(session);
+				return {
+					kind: 'failed' as const,
+					detail: error instanceof Error ? error.message : String(error),
+				};
+			}
+		});
+	const executeTransactionalIndexRemoval = async (
+		step: NormalizedManagedStep,
+		address: LedgerAddress,
+		plannedClaimKey: string,
+		executionId: string,
+	): Promise<IndexOperationOutcome> =>
+		withPgOutcomeSession(input.pool, async (session) => {
+			let open = false;
+			const refuse = async (detail: string) => {
+				if (open) await rollbackPgOutcomeGroup(session);
+				open = false;
+				return { kind: 'refused' as const, detail };
+			};
+			try {
+				const begun = await beginIndexOperation(
+					session,
+					address,
+					'ACCESS EXCLUSIVE',
+				);
+				open = true;
+				if ('refused' in begun)
+					return refuse(
+						`index removal for ${address.name} refuses: ${begun.refused}`,
+					);
+				const live = await readPgCatalogueIdentity(session, address);
+				const admittedOid = (
+					live?.catalogueIdentity?.value as
+						| { readonly oid?: unknown }
+						| undefined
+				)?.oid;
+				if (typeof admittedOid !== 'string')
+					return refuse(
+						`index removal for ${address.name} refuses: the index is absent`,
+					);
+				const recheck = await input.indexOperations!.recheckRemoval(
+					session,
+					step,
+				);
+				if (recheck !== undefined)
+					return refuse(
+						`index removal for ${address.name} refuses: ${recheck}`,
+					);
+				const claimId = outcomeClaimId(executionId, plannedClaimKey, address);
+				const result = await executePgAdmittedOperation(session, {
+					run: input.run,
+					approval,
+					manifest,
+					recomputedPlanDigest: input.planDigest,
+					operation: {
+						kind: 'single-outcome',
+						request: {
+							plan: {
+								claimId,
+								claimSpecies: 'sql-bearing',
+								executionId,
+								plannedClaimKey,
+								claimGroupId: claimId,
+								rootClaimId: claimId,
+								address: address as never,
+								claimKind: 'retire-intent',
+								statementBundle: step.statementBundle,
+								requiresVacancy: false,
+							},
+							reservations: [
+								{
+									address,
+									claimKind: 'retire-intent',
+									executionId,
+									rootClaimId: claimId,
+									homeLedger: home(address),
+								},
+							],
+							destructiveDecision: async (executor) => {
+								const authority = await destructiveEvidence({
+									executor,
+									address,
+									classification: 'removal',
+									selection: step.selection,
+									planDigest: input.planDigest,
+									approval,
+								});
+								const containment = authority.containment;
+								// An index removal carries no closure members: a contained
+								// managed effect that is not internal refuses.
+								const members =
+									containment?.kind === 'all-contained-or-managed'
+										? containment.effects.filter(
+												(effect) =>
+													!effect.internalOwned &&
+													containedBy(address, effect.address),
+											)
+										: [];
+								return decideDestructiveDecision(
+									{
+										kind: 'removal',
+										address,
+										...(containment?.kind === 'all-contained-or-managed'
+											? { closureDigest: containment.closureDigest }
+											: {}),
+									},
+									members.length === 0
+										? authority.evidence
+										: { ...authority.evidence, containment: 'undecidable' },
+								);
+							},
+							resolution: {
+								eventId: outcomeClaimEventId(claimId, 'absent'),
+								eventKind: 'absent',
+							},
+							transactionOpen: true,
+							verifyAfterStatements: async (executor) => {
+								const surviving = (
+									await executor.query(
+										'SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class WHERE oid = $1::oid) AS oid_present, EXISTS (SELECT 1 FROM pg_catalog.pg_class relation JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace WHERE namespace.nspname = $2 AND relation.relname = $3) AS name_present',
+										[admittedOid, address.schema, address.name],
+									)
+								).rows[0];
+								if (surviving?.oid_present === true)
+									return {
+										kind: 'outcome-protocol-refused',
+										reason: `index removal for ${address.name} refuses: the admitted index survived its DROP`,
+									};
+								if (surviving?.name_present === true)
+									return {
+										kind: 'outcome-protocol-refused',
+										reason: `index removal for ${address.name} refuses: another relation holds its name after the DROP`,
+									};
+								return undefined;
+							},
+							...(input.observer === undefined
+								? {}
+								: { observer: input.observer }),
+						},
+					},
+				});
+				if (result.kind === 'outcome-transport-ambiguous')
+					return { kind: 'ambiguous' as const, detail: result.reason };
+				if (result.kind !== 'executed-outcome-claim')
+					return refuse('reason' in result ? result.reason : result.kind);
+				try {
+					await commitPgOutcome(session, input.observer);
+					open = false;
+					return { kind: 'completed' as const };
+				} catch (error) {
+					open = false;
+					if (error instanceof PgCommitAcknowledgementAmbiguousError)
+						return { kind: 'ambiguous' as const, detail: error.message };
+					throw error;
+				}
+			} catch (error) {
+				if (open) await rollbackPgOutcomeGroup(session);
+				return {
+					kind: 'failed' as const,
+					detail: error instanceof Error ? error.message : String(error),
+				};
 			}
 		});
 	try {
@@ -840,6 +1258,23 @@ export async function executeGeneratorPlan(input: {
 				if (adopted.outcome === 'transport-ambiguous') return adopted;
 				return { outcome: 'execution-failed', detail: adopted.detail };
 			}
+			if (step.lifecycle?.kind === 'index-adoption') {
+				if (!input.indexOperations)
+					return {
+						outcome: 'execution-failed',
+						detail: `index adoption step ${step.stepKey} requires converge's index operations`,
+					};
+				const adopted = await executeIndexAdoption(step, executionId);
+				if (adopted.kind === 'completed') {
+					completedStepKeys.push(step.stepKey);
+					continue;
+				}
+				if (adopted.kind === 'ambiguous')
+					return { outcome: 'transport-ambiguous', detail: adopted.detail };
+				if (adopted.kind === 'refused' && completedStepKeys.length === 0)
+					return { outcome: 'adoption-refused', detail: adopted.detail };
+				return partial(adopted.detail);
+			}
 			if (step.lifecycle?.kind === 'readdress') {
 				const result = await executePgPersistedTableReaddress({
 					executor: input.pool,
@@ -916,6 +1351,25 @@ export async function executeGeneratorPlan(input: {
 				if ('reason' in result) return partial(result.reason);
 				completedStepKeys.push(step.stepKey);
 				continue;
+			}
+			if (
+				step.classification === 'removal' &&
+				input.indexOperations &&
+				address.kind === 'index'
+			) {
+				const removed = await executeTransactionalIndexRemoval(
+					step,
+					address,
+					plannedClaimKey,
+					executionId,
+				);
+				if (removed.kind === 'completed') {
+					completedStepKeys.push(step.stepKey);
+					continue;
+				}
+				if (removed.kind === 'ambiguous')
+					return { outcome: 'transport-ambiguous', detail: removed.detail };
+				return partial(removed.detail);
 			}
 			const claimKind: LedgerClaimKind = step.claimKind;
 			const rootClaimId = outcomeClaimId(executionId, plannedClaimKey, address);

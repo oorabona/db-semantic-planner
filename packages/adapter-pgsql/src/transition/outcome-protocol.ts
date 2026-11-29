@@ -1035,6 +1035,13 @@ export interface PgOutcomeTransactionalRequest extends PgOutcomeClaimRequest {
 	) => Promise<OutcomeProtocolRefusal | undefined>;
 	/** Record the post-DDL catalogue identity on a present terminal member. */
 	readonly recordCatalogueIdentity?: boolean;
+	/**
+	 * Re-check operation-specific live facts after the bundle ran and before the
+	 * terminal is appended. A refusal throws, so the transaction rolls back.
+	 */
+	readonly verifyAfterStatements?: (
+		executor: TransitionJournalQueryable,
+	) => Promise<OutcomeProtocolRefusal | undefined>;
 }
 
 export interface PgOutcomeNonTransactionalRequest
@@ -2473,6 +2480,10 @@ async function runPgTransactionalOutcomeOnSession(
 					});
 		if (sent) throw new Error(sent.reason);
 		await checkpoint(request.observer, 'ddl-completed-before-read-back');
+		const afterStatements = request.verifyAfterStatements
+			? await request.verifyAfterStatements(executor)
+			: undefined;
+		if (afterStatements) throw new Error(afterStatements.reason);
 		const predecessor = await currentTerminalPredecessor(
 			executor,
 			target,

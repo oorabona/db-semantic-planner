@@ -173,6 +173,18 @@ export function pgsqlSurfaceKey(table: string, name: string): string {
 	return JSON.stringify([table, name]);
 }
 
+/**
+ * The declared model a comparison actually compared, after PostgreSQL
+ * canonicalised its expressions. Converge reads index keys from it so a
+ * declared index and a live index are keyed from the same canonical inputs.
+ */
+const canonicalDesiredModels = new WeakMap<object, ModelIR>();
+
+/** The canonicalised declared model behind a comparison result, when known. */
+export function canonicalDesiredModelOf(diff: SchemaDiff): ModelIR | undefined {
+	return canonicalDesiredModels.get(diff);
+}
+
 /** Resolve a declared index to the exact name PostgreSQL will receive. */
 export function resolvePgsqlDeclaredIndexName(
 	table: TableIR,
@@ -420,7 +432,7 @@ export async function comparePgDeclaredAdoptionSchema(
 			declaredSequenceNames,
 		},
 	);
-	return {
+	const masked: SchemaDiff = {
 		...compared,
 		changes: compared.changes.filter((change) => {
 			const indexName = indexNameForChange(change);
@@ -430,6 +442,9 @@ export async function comparePgDeclaredAdoptionSchema(
 			);
 		}),
 	};
+	const canonical = canonicalDesiredModels.get(compared);
+	if (canonical !== undefined) canonicalDesiredModels.set(masked, canonical);
+	return masked;
 }
 
 export type NonConvergentSchemaDiffSurface =
@@ -740,6 +755,8 @@ export async function comparePgDatabaseSchema(
 			rawIndexPredicateFallbackCause,
 		);
 	}
+
+	canonicalDesiredModels.set(diff, desiredForCompare);
 
 	if (options?.previouslyAppliedDiff !== undefined) {
 		if (!useCanonicalizer) {
