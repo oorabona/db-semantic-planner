@@ -119,7 +119,10 @@ export function stream<TResult>(
 	let capturedDump: Dump | null = null;
 	let adapterIterator: AsyncIterableIterator<TResult> | null = null;
 	let onStartCalled = false;
-	let hooksFired = false;
+	// The one initialisation (beforeQuery hooks, planning, compilation) of this
+	// iterator. Every next() awaits it, so a second next() neither skips nor
+	// repeats it, and its rejection is terminal for the iterator.
+	let initialization: Promise<void> | null = null;
 
 	const lazyIterator: AsyncIterableIterator<TResult> = {
 		[Symbol.asyncIterator]() {
@@ -146,9 +149,7 @@ export function stream<TResult>(
 
 			// E17b: Fire beforeQuery on first iteration (lazy), then compile with
 			// the hook-modified intent.
-			if (!hooksFired) {
-				hooksFired = true;
-
+			initialization ??= (async () => {
 				if (hookStore && hasHooks(hookStore)) {
 					// Build raw intent (without defaultFilters) — hooks see raw intent
 					const rawIntent = builder.buildIntent(false);
@@ -240,14 +241,15 @@ export function stream<TResult>(
 						};
 					}
 				}
-			}
+			})();
+			await initialization;
 
 			// Initialize adapter iterator lazily (compiledQuery is now set)
 			if (!adapterIterator) {
-				// compiledQuery is guaranteed non-null: hooksFired is true at this
-				// point, meaning the block above has completed and set compiledQuery.
+				// compiledQuery is guaranteed non-null: the initialisation awaited
+				// above has completed and set it.
 				adapterIterator = adapter.stream<TResult>(
-					// biome-ignore lint/style/noNonNullAssertion: invariant — hooksFired=true means the block above set compiledQuery before reaching this branch
+					// biome-ignore lint/style/noNonNullAssertion: invariant — the awaited initialisation set compiledQuery before reaching this branch
 					compiledQuery!,
 					adapterOptions,
 				);
@@ -276,15 +278,24 @@ export function stream<TResult>(
 				hasHooks(hookStore)
 			) {
 				const rawIntent = builder.buildIntent(false);
-				const finalError = await withReentrancyGuard(hookStore, (s) =>
-					runOnErrorHooks(s.onError, {
-						table,
-						operation: 'select',
-						error,
-						intent: rawIntent,
-						phase: 'afterQuery',
-					}),
-				);
+				let finalError: unknown;
+				try {
+					finalError = await withReentrancyGuard(hookStore, (s) =>
+						runOnErrorHooks(s.onError, {
+							table,
+							operation: 'select',
+							error,
+							intent: rawIntent,
+							phase: 'afterQuery',
+						}),
+					);
+				} finally {
+					// Close a started adapter iterator, as the branch without
+					// onError does through adapterIterator.throw(). A failure of
+					// the close replaces the pending error, as a throwing finally
+					// does.
+					await adapterIterator?.return?.();
+				}
 				throw finalError;
 			}
 			if (adapterIterator?.throw) {
