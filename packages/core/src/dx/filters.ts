@@ -519,7 +519,9 @@ export function and(
 	// Handle both variadic and array forms
 	const flatConditions =
 		conditions.length === 1 && Array.isArray(conditions[0])
-			? (conditions[0] as readonly WhereIntent[])
+			? // Copy the caller's array: a later push into it must not change a
+				// condition (or a builder) already holding it.
+				[...(conditions[0] as readonly WhereIntent[])]
 			: (conditions as WhereIntent[]);
 
 	return { kind: 'and', conditions: flatConditions };
@@ -539,7 +541,9 @@ export function or(
 	// Handle both variadic and array forms
 	const flatConditions =
 		conditions.length === 1 && Array.isArray(conditions[0])
-			? (conditions[0] as readonly WhereIntent[])
+			? // Copy the caller's array: a later push into it must not change a
+				// condition (or a builder) already holding it.
+				[...(conditions[0] as readonly WhereIntent[])]
 			: (conditions as WhereIntent[]);
 
 	return { kind: 'or', conditions: flatConditions };

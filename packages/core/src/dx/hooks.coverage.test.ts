@@ -11,7 +11,6 @@ import {
 	type BeforeMutationHook,
 	type BeforeQueryHook,
 	createHookManager,
-	enterHookExecution,
 	getHookStore,
 	hasHooks,
 	type MutationHookContext,
@@ -21,6 +20,7 @@ import {
 	runBeforeMutationHooks,
 	runBeforeQueryHooks,
 	runOnErrorHooks,
+	withReentrancyGuard,
 } from './hooks.js';
 
 // ============================================================================
@@ -255,16 +255,15 @@ describe('Re-entrancy guard', () => {
 		expect(hasHooks(store)).toBe(true);
 	});
 
-	it('should block re-entrant access via enterHookExecution', () => {
+	it('should block re-entrant access via withReentrancyGuard', async () => {
 		// Arrange
 		const manager = createHookManager().beforeQuery((ctx) => ctx);
 		const store = getHookStore(manager);
 
 		// Act
 		expect(hasHooks(store)).toBe(true);
-		const exit = enterHookExecution(store);
-		expect(hasHooks(store)).toBe(false);
-		exit();
+		const inside = await withReentrancyGuard(store, async (s) => hasHooks(s));
+		expect(inside).toBe(false);
 		expect(hasHooks(store)).toBe(true);
 	});
 });

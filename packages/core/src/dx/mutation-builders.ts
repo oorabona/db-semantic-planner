@@ -4,6 +4,7 @@
  * Part of DX-010: Mutations.
  */
 
+import { isParamIntent } from '@dbsp/types';
 import {
 	type Adapter,
 	type CompiledQuery,
@@ -27,7 +28,7 @@ import type {
 import type { ModelIR } from '../model-ir.js';
 import { inspectMutationRows } from '../mutation-rows.js';
 import { andWhere } from './builder-utils.js';
-import { coerceValue } from './coerce.js';
+import { coerceValue, leafKind } from './coerce.js';
 import {
 	ExecutionError,
 	InvalidOperationError,
@@ -49,7 +50,9 @@ import type {
 	ObserverErrorHandler,
 } from './hooks.js';
 import {
+	extractMutationIntentData,
 	hasHooks,
+	type MutationHookAcceptance,
 	normalizeHookError,
 	runAfterMutationHooks,
 	runAfterMutationObservers,
@@ -147,8 +150,8 @@ type MutationWhereCondition = WhereIntent | PredicateRef;
  * `ColumnRef`, a `SubqueryExpression`, a select query builder or a
  * `subquery(table)` builder becomes an `ExpressionRef` (a builder keeps its
  * filter policy), any other builder and an unfinished `caseWhen()` are
- * refused, a `sql()` marker is kept, and plain values are returned unchanged. The payload is returned as is when
- * nothing changes.
+ * refused, a `sql()` marker is kept, and plain values are returned unchanged. The
+ * result is always a new object holding the given keys.
  */
 function coerceMutationValues<T extends object>(
 	data: T,
@@ -157,16 +160,15 @@ function coerceMutationValues<T extends object>(
 ): T {
 	const row = data as Record<string, unknown>;
 	const entries: [string, unknown][] = [];
-	let changed = false;
 	for (const key of keys) {
 		const value = row[key];
 		const leaf = isSqlRaw(value)
 			? value
 			: coerceValue(value, helper, 'mutation value');
-		if (leaf !== value) changed = true;
 		entries.push([key, leaf]);
 	}
-	return (changed ? Object.fromEntries(entries) : data) as T;
+	// Always a new object: the builder never holds the caller's row (#648).
+	return Object.fromEntries(entries) as T;
 }
 
 function toWhereIntent(condition: MutationWhereCondition): WhereIntent {
@@ -335,6 +337,10 @@ export type RunMutationWithHooksOptions<
 	readonly onObserverError?: ObserverErrorHandler | undefined;
 	readonly schemaName?: string | undefined;
 	readonly inTransaction?: boolean | undefined;
+	/** The ORM's model, used to check the written values a hook returns. */
+	readonly model: ModelIR;
+	/** True for an NQL tag mutation (its cells follow the NQL rules, D2.3). */
+	readonly nql?: boolean | undefined;
 	readonly prepare: (intent: TIntent) => PreparedMutationExecution<T>;
 };
 
@@ -372,31 +378,29 @@ async function runMutationWithHooksInner<
 	const { intent } = opts;
 	const operation = intent.type as MutationOperation;
 	const startTime = Date.now();
-	const { cardinality, data } = extractMutationIntentData(intent);
-
-	let ctx: MutationHookContext = Object.freeze({
+	const acceptance = createMutationHookAcceptance(intent, {
 		table: opts.table,
-		operation,
-		intent,
-		cardinality,
-		data,
-		...(opts.schemaName !== undefined ? { schemaName: opts.schemaName } : {}),
-		...(opts.inTransaction ? { inTransaction: true } : {}),
+		model: opts.model,
+		nql: opts.nql === true,
+		...(opts.schemaName !== undefined && { schemaName: opts.schemaName }),
+		...(opts.inTransaction && { inTransaction: true }),
 	});
+	let executedIntent: TIntent | undefined;
 
 	try {
 		if (store.beforeMutation.length > 0) {
-			ctx = await runBeforeMutationHooks(
+			await runBeforeMutationHooks(
 				store.beforeMutation,
-				ctx,
+				acceptance.candidate(),
 				opts.onHookError,
+				acceptance,
 			);
 		}
 
-		const executedIntent = intent;
+		executedIntent = acceptance.executedIntent() as TIntent;
 		const prepared = opts.prepare(executedIntent);
-		const duration = Date.now() - startTime;
 		const execution = await prepared.execute();
+		const duration = Date.now() - startTime;
 		let result = execution.result;
 
 		if (
@@ -405,6 +409,7 @@ async function runMutationWithHooksInner<
 		) {
 			const { cardinality: executedCardinality, data: executedData } =
 				extractMutationIntentData(executedIntent);
+			const correlationId = acceptance.correlationId();
 			const afterCtx: MutationHookContext = Object.freeze({
 				table: executedIntent.table,
 				operation: executedIntent.type as MutationOperation,
@@ -417,9 +422,7 @@ async function runMutationWithHooksInner<
 				...(opts.inTransaction !== undefined
 					? { inTransaction: opts.inTransaction }
 					: {}),
-				...(ctx.correlationId !== undefined
-					? { correlationId: ctx.correlationId }
-					: {}),
+				...(correlationId !== undefined ? { correlationId } : {}),
 				sql: prepared.sql,
 				parameters: prepared.parameters,
 				duration,
@@ -461,7 +464,9 @@ async function runMutationWithHooksInner<
 				table: opts.table,
 				operation,
 				error: normalizeHookError(error),
-				intent,
+				// The last accepted values: the executed intent after the hooks, or
+				// the intent of the values accepted before a failing hook's copy.
+				intent: executedIntent ?? acceptance.executedIntent(),
 				phase: 'beforeMutation' as const,
 				...(opts.schemaName !== undefined
 					? { schemaName: opts.schemaName }
@@ -474,33 +479,487 @@ async function runMutationWithHooksInner<
 	}
 }
 
-function extractMutationIntentData(intent: MutationIntent): {
-	cardinality: 'single' | 'bulk';
-	data: unknown;
+// ============================================================================
+// beforeMutation acceptance (#637: a hook changes only the written values)
+// ============================================================================
+
+type AcceptanceContext = {
+	readonly table: string;
+	readonly model: ModelIR;
+	readonly nql: boolean;
+	readonly schemaName?: string;
+	readonly inTransaction?: true;
+};
+
+type WrittenValues =
+	| Record<string, unknown>
+	| readonly Record<string, unknown>[];
+
+/** Context keys a beforeMutation hook may change. */
+const HOOK_WRITABLE_KEYS = new Set(['data', 'correlationId', 'cardinality']);
+
+function hasWrittenValues(intent: MutationIntent): boolean {
+	return (
+		intent.type === 'insert' ||
+		intent.type === 'upsert' ||
+		intent.type === 'update' ||
+		intent.type === 'batchUpdate'
+	);
+}
+
+function writtenValuesOf(intent: MutationIntent): WrittenValues | undefined {
+	switch (intent.type) {
+		case 'insert':
+		case 'upsert':
+			return intent.values as readonly Record<string, unknown>[];
+		case 'update':
+			return intent.set as Record<string, unknown>;
+		case 'batchUpdate':
+			return intent.updates as readonly Record<string, unknown>[];
+		default:
+			return undefined;
+	}
+}
+
+/** A copy of one value cell: plain `{ kind: 'param', value }` cells are new objects. */
+function copyCell(cell: unknown): unknown {
+	return isPlainParamCell(cell) ? { ...(cell as object) } : cell;
+}
+
+/** A `{ kind: 'param', value }` document (an NQL cell), not a branded DX expression. */
+function isPlainParamCell(cell: unknown): boolean {
+	return (
+		isParamIntent(cell) &&
+		[Object.prototype, null].includes(Object.getPrototypeOf(cell))
+	);
+}
+
+function copyRow(row: Record<string, unknown>): Record<string, unknown> {
+	// Own data properties, so a column named `__proto__` stays a column.
+	return Object.fromEntries(
+		Object.keys(row).map((key) => [key, copyCell(row[key])]),
+	);
+}
+
+function copyWrittenValues(values: WrittenValues): WrittenValues {
+	return Array.isArray(values)
+		? (values as readonly Record<string, unknown>[]).map(copyRow)
+		: copyRow(values as Record<string, unknown>);
+}
+
+/** The intent with its written-values member replaced (an NQL upsert keeps one row object for both branches). */
+function withWrittenValues(
+	intent: MutationIntent,
+	values: WrittenValues,
+	nql: boolean,
+): MutationIntent {
+	switch (intent.type) {
+		case 'insert':
+			return Object.freeze({
+				...intent,
+				values: values as readonly Record<string, unknown>[],
+			});
+		case 'upsert': {
+			const rows = values as readonly Record<string, unknown>[];
+			if (nql && intent.action.type === 'doUpdate' && rows.length === 1) {
+				const row = rows[0] as Record<string, unknown>;
+				return Object.freeze({
+					...intent,
+					values: [row],
+					action: { ...intent.action, set: row },
+				});
+			}
+			return Object.freeze({ ...intent, values: rows });
+		}
+		case 'update':
+			return Object.freeze({
+				...intent,
+				set: values as Record<string, unknown>,
+			});
+		case 'batchUpdate':
+			return Object.freeze({
+				...intent,
+				updates: values as readonly Record<string, unknown>[],
+			});
+		default:
+			return intent;
+	}
+}
+
+function sameCell(a: unknown, b: unknown): boolean {
+	if (Object.is(a, b)) return true;
+	return (
+		isParamIntent(a) &&
+		isParamIntent(b) &&
+		Object.is((a as { value: unknown }).value, (b as { value: unknown }).value)
+	);
+}
+
+/** The NQL named-parameter rule (`@dbsp/nql` `assertParamValueAllowed`), for a cell a hook changed. */
+function assertNqlCellValue(
+	operation: string,
+	column: string,
+	value: unknown,
+): void {
+	if (value === undefined) {
+		throw new InvalidOperationError(
+			operation,
+			`beforeMutation value for column '${column}' must not be undefined; use null to bind SQL NULL`,
+		);
+	}
+	if (typeof value === 'number' && !Number.isFinite(value)) {
+		throw new InvalidOperationError(
+			operation,
+			`beforeMutation value for column '${column}' must be a finite number`,
+		);
+	}
+	if (Array.isArray(value)) {
+		for (let i = 0; i < value.length; i++)
+			assertNqlCellValue(operation, `${column}[${i}]`, value[i]);
+	}
+}
+
+/** `leafKind` words for a plain value an NQL hook may write. */
+const NQL_PLAIN_KINDS = new Set([
+	'null',
+	'a string',
+	'a number',
+	'a boolean',
+	'a bigint',
+	'an array',
+	'a Date',
+	'a plain object',
+]);
+
+function assertNqlCells(
+	operation: string,
+	rows: readonly Record<string, unknown>[],
+	previous: readonly Record<string, unknown>[] | undefined,
+): void {
+	rows.forEach((row, index) => {
+		const before = previous?.[index];
+		for (const column of Object.keys(row)) {
+			const cell = row[column];
+			if (before && column in before && sameCell(cell, before[column]))
+				continue;
+			const kind = leafKind(cell);
+			if (
+				!isParamIntent(cell) &&
+				!NQL_PLAIN_KINDS.has(kind) &&
+				kind !== 'undefined'
+			)
+				throw new InvalidOperationError(
+					operation,
+					`beforeMutation value for column '${column}' is ${kind}; an NQL mutation's hook data must be a plain value or a param cell`,
+				);
+			assertNqlCellValue(
+				operation,
+				column,
+				isParamIntent(cell) ? (cell as { value: unknown }).value : cell,
+			);
+		}
+	});
+}
+
+/**
+ * The acceptance of `beforeMutation` returns for one execution (#637, D2):
+ * a hook may change only `data` (the written values) and `correlationId`;
+ * every other changed key is refused by name, and the returned values pass
+ * the checks of the method that writes them.
+ */
+function createMutationHookAcceptance(
+	intent: MutationIntent,
+	ctx: AcceptanceContext,
+): MutationHookAcceptance & {
+	executedIntent(): MutationIntent;
+	correlationId(): string | undefined;
 } {
-	if (intent.type === 'insert' || intent.type === 'upsert') {
-		const values = (intent as InsertIntent | UpsertIntent).values;
+	const operation = intent.type as MutationOperation;
+	// Without written values the execution intent is the hook's view: frozen at
+	// the top level, so an in-place `where`, `table` or `allowAll` edit throws.
+	const fixedIntent = Object.freeze({ ...intent }) as MutationIntent;
+	const nqlUpsert = ctx.nql && intent.type === 'upsert';
+	let accepted: WrittenValues | undefined = (() => {
+		const values = writtenValuesOf(intent);
+		return values === undefined ? undefined : copyWrittenValues(values);
+	})();
+	let correlationId: string | undefined;
+
+	const intentOf = (): MutationIntent =>
+		accepted === undefined
+			? fixedIntent
+			: withWrittenValues(intent, accepted, ctx.nql);
+
+	const candidate = (): MutationHookContext => {
+		const view =
+			accepted === undefined
+				? fixedIntent
+				: withWrittenValues(intent, copyWrittenValues(accepted), ctx.nql);
+		const { cardinality, data } = extractMutationIntentData(view);
 		return {
-			cardinality: values.length > 1 ? 'bulk' : 'single',
-			data: values.length > 1 ? values : values[0],
+			table: ctx.table,
+			operation,
+			intent: view,
+			cardinality,
+			...(data !== undefined && { data }),
+			...(ctx.schemaName !== undefined && { schemaName: ctx.schemaName }),
+			...(ctx.inTransaction && { inTransaction: true }),
+			...(correlationId !== undefined && { correlationId }),
 		};
+	};
+
+	const refuseKey = (key: string): never => {
+		throw new InvalidOperationError(
+			intent.type,
+			`beforeMutation hook changed '${key}'; a beforeMutation hook may change only data and correlationId`,
+		);
+	};
+
+	const checkValues = (data: unknown): WrittenValues => {
+		switch (intent.type) {
+			case 'insert':
+			case 'upsert': {
+				const op = intent.type;
+				let rows: readonly unknown[] = Array.isArray(data) ? data : [data];
+				if (rows.length === 0)
+					throw new InvalidOperationError(op, `No values provided for ${op}`);
+				if (nqlUpsert && rows.length > 1) refuseKey('data');
+				const { columns, rowKeys } = assertNonEmptyMutationRows(op, rows);
+				assertMutationPayloadColumns(op, ctx.model, ctx.table, columns);
+				const coerced = (rows as readonly Record<string, unknown>[]).map(
+					// NQL cells are copied before they are checked, so the checked
+					// values are the executed ones.
+					(row, index) =>
+						ctx.nql
+							? copyRow(row)
+							: coerceMutationValues(row, op, rowKeys[index]),
+				);
+				if (ctx.nql)
+					assertNqlCells(
+						op,
+						coerced,
+						accepted as readonly Record<string, unknown>[] | undefined,
+					);
+				rows = coerced;
+				return copyWrittenValues(rows as readonly Record<string, unknown>[]);
+			}
+			case 'update': {
+				assertMutationObjectPayload('update', data);
+				if (Object.keys(data).length === 0)
+					throw new InvalidOperationError('update', 'No fields to update');
+				assertMutationPayloadColumns(
+					'update',
+					ctx.model,
+					ctx.table,
+					Object.keys(data),
+				);
+				const coerced = ctx.nql
+					? copyRow(data)
+					: coerceMutationValues(data, 'update');
+				if (ctx.nql)
+					assertNqlCells(
+						'update',
+						[coerced],
+						accepted === undefined
+							? undefined
+							: [accepted as Record<string, unknown>],
+					);
+				return copyWrittenValues(coerced);
+			}
+			case 'batchUpdate': {
+				if (!Array.isArray(data) || data.length === 0)
+					throw new InvalidOperationError(
+						'update',
+						'batchSet requires at least one row',
+					);
+				for (const row of data) assertMutationObjectPayload('update', row);
+				const { columns } = inspectMutationRows(
+					data as readonly Record<string, unknown>[],
+					{
+						operation: 'update',
+						homogeneous: true,
+						requiredKeys: intent.matchColumns,
+					},
+				);
+				assertMutationPayloadColumns('update', ctx.model, ctx.table, columns);
+				const batchRows = (data as readonly Record<string, unknown>[]).map(
+					copyRow,
+				);
+				if (ctx.nql)
+					assertNqlCells(
+						'update',
+						batchRows,
+						accepted as readonly Record<string, unknown>[] | undefined,
+					);
+				return batchRows;
+			}
+			default:
+				return refuseKey('data');
+		}
+	};
+
+	return {
+		candidate,
+		executedIntent: intentOf,
+		correlationId: () => correlationId,
+		accept(returned, received) {
+			// Every own enumerable key, symbols included.
+			const ownEnumerable = (o: object) =>
+				Reflect.ownKeys(o).filter((k) =>
+					Object.prototype.propertyIsEnumerable.call(o, k),
+				);
+			const keys = new Set([
+				...ownEnumerable(returned),
+				...ownEnumerable(received),
+			]);
+			for (const key of keys) {
+				if (typeof key === 'string' && HOOK_WRITABLE_KEYS.has(key)) continue;
+				if (
+					!Object.is(
+						(returned as Record<PropertyKey, unknown>)[key],
+						(received as Record<PropertyKey, unknown>)[key],
+					)
+				)
+					refuseKey(String(key));
+			}
+			let next = accepted;
+			if (!hasWrittenValues(intent)) {
+				if (returned.data !== undefined) refuseKey('data');
+			} else {
+				next = checkValues(returned.data);
+			}
+			const derived = extractMutationIntentData(
+				next === undefined ? intent : withWrittenValues(intent, next, ctx.nql),
+			).cardinality;
+			if (
+				returned.cardinality !== received.cardinality &&
+				returned.cardinality !== derived
+			)
+				refuseKey('cardinality');
+			// Read everything first: a failing read leaves the accepted state as is.
+			const nextCorrelationId = returned.correlationId;
+			accepted = next;
+			correlationId = nextCorrelationId;
+			return candidate();
+		},
+	};
+}
+
+// ============================================================================
+// Execution-local intent copies (#648)
+// ============================================================================
+
+function copyReturning<
+	T extends {
+		returning?: readonly string[];
+		returningItems?: readonly { source: string; output: string }[];
+	},
+>(intent: T): Partial<Pick<T, 'returning' | 'returningItems'>> {
+	return {
+		...(intent.returning !== undefined && { returning: [...intent.returning] }),
+		...(intent.returningItems !== undefined && {
+			returningItems: intent.returningItems.map((item) => ({ ...item })),
+		}),
+	} as Partial<Pick<T, 'returning' | 'returningItems'>>;
+}
+
+function copyLimit(limit: unknown): unknown {
+	return isPlainParamCell(limit) ? { ...(limit as object) } : limit;
+}
+
+function copyRows(
+	rows: readonly Record<string, unknown>[] | undefined,
+): Record<string, unknown>[] | undefined {
+	return rows?.map((row) => ({ ...row }));
+}
+
+/**
+ * A copy of a mutation intent with new value containers (rows, `set`, batch
+ * rows, an upsert's `action` and `action.set`, `scalarSet`), new `param`
+ * cells, and new copies of its other arrays and target objects. WHERE trees
+ * and nested query intents are shared. An upsert whose single row is its
+ * conflict `set` keeps that sharing in the copy.
+ */
+export function copyMutationIntent<TIntent extends MutationIntent>(
+	intent: TIntent,
+): TIntent {
+	const base = intent as MutationIntent;
+	switch (base.type) {
+		case 'insert':
+			return {
+				...base,
+				values: base.values.map(copyRow),
+				...copyReturning(base),
+			} as unknown as TIntent;
+		case 'upsert': {
+			const values = base.values.map(copyRow);
+			const sharedRow =
+				base.action.type === 'doUpdate' &&
+				base.values.length === 1 &&
+				base.action.set === base.values[0];
+			const action =
+				base.action.type === 'doUpdate'
+					? {
+							...base.action,
+							...(base.action.set !== undefined && {
+								set: sharedRow
+									? (values[0] as Record<string, unknown>)
+									: copyRow(base.action.set),
+							}),
+						}
+					: { ...base.action };
+			const onConflict =
+				'columns' in base.onConflict
+					? { columns: [...base.onConflict.columns] }
+					: { ...base.onConflict };
+			return {
+				...base,
+				values,
+				onConflict,
+				action,
+				...copyReturning(base),
+			} as unknown as TIntent;
+		}
+		case 'update':
+			return {
+				...base,
+				set: copyRow(base.set),
+				...copyReturning(base),
+			} as unknown as TIntent;
+		case 'batchUpdate':
+			return {
+				...base,
+				matchColumns: [...base.matchColumns],
+				updates: base.updates.map(copyRow),
+				...(base.scalarSet !== undefined && {
+					scalarSet: copyRow(base.scalarSet),
+				}),
+				...copyReturning(base),
+			} as unknown as TIntent;
+		case 'delete':
+			return {
+				...base,
+				...(Array.isArray(base.cascade) && { cascade: [...base.cascade] }),
+				...copyReturning(base),
+			} as unknown as TIntent;
+		case 'insert_from':
+			return {
+				...base,
+				...(base.columns !== undefined && { columns: [...base.columns] }),
+				...(base.limit !== undefined && { limit: copyLimit(base.limit) }),
+				...copyReturning(base),
+			} as unknown as TIntent;
+		case 'upsert_from':
+			return {
+				...base,
+				conflictColumns: [...base.conflictColumns],
+				...(base.columns !== undefined && { columns: [...base.columns] }),
+				...(base.limit !== undefined && { limit: copyLimit(base.limit) }),
+				...copyReturning(base),
+			} as unknown as TIntent;
+		default:
+			return intent;
 	}
-	if (intent.type === 'update') {
-		return {
-			cardinality: 'single',
-			data: (intent as UpdateIntent).set,
-		};
-	}
-	if (intent.type === 'batchUpdate') {
-		return {
-			cardinality: 'bulk',
-			data: (intent as BatchUpdateIntent).updates,
-		};
-	}
-	if (intent.type === 'insert_from' || intent.type === 'upsert_from') {
-		return { cardinality: 'bulk', data: undefined };
-	}
-	return { cardinality: 'single', data: undefined };
 }
 
 // ============================================================================
@@ -544,7 +1003,7 @@ abstract class MutationBuilderBase<
 		this.model = opts.model;
 		this.adapter = opts.adapter;
 		this.schemaName = opts.schemaName;
-		this.returningColumns = opts.returning;
+		this.returningColumns = opts.returning && [...opts.returning];
 		this.hookStore = opts.hookStore;
 		this.onHookError = opts.onHookError;
 		this.onObserverError = opts.onObserverError;
@@ -556,6 +1015,11 @@ abstract class MutationBuilderBase<
 
 	/** Construct the mutation-specific intent AST node. */
 	protected abstract buildIntent(): TIntent;
+
+	/** The intent of one execution or dump: new containers on every call (#648). */
+	protected executionIntent(): TIntent {
+		return copyMutationIntent(this.buildIntent());
+	}
 
 	/** Delegate to the adapter's mutation-specific compile method. */
 	protected abstract compileIntent(
@@ -591,7 +1055,7 @@ abstract class MutationBuilderBase<
 
 	dump(extraOptions?: CompileOptions): MutationDump {
 		const adapter = this.requireAdapter('dump');
-		const intent = this.buildIntent();
+		const intent = this.executionIntent();
 		const compileOptions: CompileOptions = {
 			model: this.model,
 			...(this.schemaName !== undefined && { schemaName: this.schemaName }),
@@ -624,7 +1088,7 @@ abstract class MutationBuilderBase<
 
 	async execute(): Promise<T> {
 		const adapter = this.requireAdapter(this.operationName);
-		const intent = this.buildIntent();
+		const intent = this.executionIntent();
 
 		return runMutationWithHooks({
 			table: this.table,
@@ -634,6 +1098,7 @@ abstract class MutationBuilderBase<
 			onObserverError: this.onObserverError,
 			schemaName: this.schemaName,
 			inTransaction: this.inTransaction,
+			model: this.model,
 			prepare: (preparedIntent) =>
 				this.prepareMutationExecution(adapter, preparedIntent),
 		});
@@ -641,7 +1106,7 @@ abstract class MutationBuilderBase<
 
 	async affectedRows(): Promise<number> {
 		const adapter = this.requireAdapter(this.operationName);
-		const intent = this.buildIntent();
+		const intent = this.executionIntent();
 		const operation = `${this.operationName}.affectedRows()`;
 		if (typeof adapter.executeWithMeta !== 'function') {
 			throw new ExecutionError({
@@ -659,6 +1124,7 @@ abstract class MutationBuilderBase<
 			onObserverError: this.onObserverError,
 			schemaName: this.schemaName,
 			inTransaction: this.inTransaction,
+			model: this.model,
 			prepare: (preparedIntent) =>
 				this.prepareMutationExecution(adapter, preparedIntent, operation),
 		});
@@ -762,7 +1228,7 @@ export class InsertBuilder<
 		},
 	) {
 		super(opts);
-		this.valuesData = opts.values ?? [];
+		this.valuesData = copyRows(opts.values) ?? [];
 	}
 
 	/**
@@ -878,11 +1344,13 @@ export class UpdateBuilder<
 		},
 	) {
 		super(opts);
-		this.setData = opts.set ?? {};
+		this.setData = { ...(opts.set ?? {}) };
 		this.whereIntent = opts.where;
 		this.allowAllFlag = opts.allowAll ?? false;
-		this.batchMatchColumns = opts.batchMatchColumns;
-		this.batchData = opts.batchData;
+		this.batchMatchColumns = opts.batchMatchColumns && [
+			...opts.batchMatchColumns,
+		];
+		this.batchData = copyRows(opts.batchData);
 	}
 
 	/**
@@ -1105,7 +1573,9 @@ export class DeleteBuilder<
 		super(opts);
 		this.whereIntent = opts.where;
 		this.allowAllFlag = opts.allowAll ?? false;
-		this.cascadeRelations = opts.cascade;
+		this.cascadeRelations = Array.isArray(opts.cascade)
+			? [...opts.cascade]
+			: opts.cascade;
 	}
 
 	/**
@@ -1250,9 +1720,17 @@ export class UpsertBuilder<
 		},
 	) {
 		super(opts);
-		this.valuesData = opts.values ?? [];
-		this.conflictTarget = opts.onConflict;
-		this.conflictAction = opts.action;
+		this.valuesData = copyRows(opts.values) ?? [];
+		this.conflictTarget =
+			opts.onConflict === undefined
+				? undefined
+				: 'columns' in opts.onConflict
+					? { columns: [...opts.onConflict.columns] }
+					: { ...opts.onConflict };
+		this.conflictAction =
+			opts.action?.type === 'doUpdate' && opts.action.set !== undefined
+				? { ...opts.action, set: { ...opts.action.set } }
+				: opts.action && { ...opts.action };
 	}
 
 	/**

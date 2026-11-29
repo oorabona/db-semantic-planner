@@ -79,6 +79,7 @@ import type {
 	ObserverErrorHandler,
 } from './hooks.js';
 import {
+	copyMutationIntent,
 	type MutationDump,
 	runMutationWithHooks,
 } from './mutation-builders.js';
@@ -1908,15 +1909,18 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		const hasReturning = (intent.returning?.length ?? 0) > 0;
 		return runMutationWithHooks<NqlMutationStatementExecution, MutationIntent>({
 			table: intent.table,
-			intent,
+			// The compiled intent is cached: each run works on its own copy (#648).
+			intent: copyMutationIntent(intent),
 			hookStore: this.hookStore,
 			onHookError: this.onHookError,
 			onObserverError: this.onObserverError,
 			schemaName: this._schemaName,
 			inTransaction,
-			prepare: () => {
+			model: this.model,
+			nql: true,
+			prepare: (executedIntent) => {
 				const compiled = adapter.compile<unknown[]>(
-					bundle,
+					{ ...bundle, mutation: executedIntent },
 					this.mutationCompileOptions(),
 				);
 				return {
@@ -2237,7 +2241,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		return {
 			sql: lastStatement.sql,
 			parameters: lastStatement.params,
-			intent: finalStep.intent,
+			intent: copyMutationIntent(finalStep.intent),
 			meta: dumpMeta,
 			sequence,
 		};
@@ -2263,7 +2267,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		return {
 			sql: compiled.sql,
 			parameters: compiled.parameters,
-			intent,
+			intent: copyMutationIntent(intent),
 			meta: dumpMeta,
 		};
 	}
