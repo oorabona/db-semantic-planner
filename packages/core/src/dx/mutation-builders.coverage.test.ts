@@ -5,6 +5,7 @@
  */
 
 import { describe, expect, it, vi } from 'vitest';
+import { InvalidOperationError } from './errors.js';
 import { createOrm } from './orm.js';
 import { ref, schema } from './schema.js';
 import { createMockAdapter } from './test-utils.js';
@@ -528,44 +529,19 @@ describe('Execute-only mutation adapter compatibility', () => {
 // ============================================================================
 
 describe('DeleteBuilder coverage', () => {
-	it('should build intent with cascade = true (all relations)', () => {
-		// Arrange
+	it('refuses cascade() at the call (#1129)', () => {
 		const adapter = createMockAdapter();
-		adapter.compileDelete = vi.fn(() => ({
-			sql: 'DELETE FROM users WHERE id = $1',
-			parameters: [1],
-		}));
+		adapter.compileDelete = vi.fn();
 		const orm = createOrm({ schema: testSchema, adapter });
-
-		// Act
 		const builder = orm
 			.delete('users')
-			.where({ kind: 'comparison', field: 'id', operator: 'eq', value: 1 })
-			.cascade();
-		const dump = builder.dump();
+			.where({ kind: 'comparison', field: 'id', operator: 'eq', value: 1 });
 
-		// Assert
-		expect(dump.intent.cascade).toBe(true);
-	});
-
-	it('should build intent with cascade = array of relation names', () => {
-		// Arrange
-		const adapter = createMockAdapter();
-		adapter.compileDelete = vi.fn(() => ({
-			sql: 'DELETE FROM users WHERE id = $1',
-			parameters: [1],
-		}));
-		const orm = createOrm({ schema: testSchema, adapter });
-
-		// Act
-		const builder = orm
-			.delete('users')
-			.where({ kind: 'comparison', field: 'id', operator: 'eq', value: 1 })
-			.cascade(['posts']);
-		const dump = builder.dump();
-
-		// Assert
-		expect(dump.intent.cascade).toEqual(['posts']);
+		expect(() => builder.cascade()).toThrow(InvalidOperationError);
+		expect(() => builder.cascade(['posts'])).toThrow(
+			'Invalid delete: cascade() is not implemented: the DELETE would not remove related rows; declare ON DELETE CASCADE on the foreign key',
+		);
+		expect(adapter.compileDelete).not.toHaveBeenCalled();
 	});
 
 	it('should build intent without cascade when not specified', () => {
@@ -976,8 +952,12 @@ describe('dump() metadata', () => {
 // ============================================================================
 
 import { and, eq, or } from './filters.js';
-import { createHookManager as createHooks } from './hooks.js';
-import { InsertBuilder, UpdateBuilder } from './mutation-builders.js';
+import { createHookManager as createHooks, getHookStore } from './hooks.js';
+import {
+	DeleteBuilder,
+	InsertBuilder,
+	UpdateBuilder,
+} from './mutation-builders.js';
 
 /** Compile spies snapshot the intent they receive; the executor records parameters. */
 function makeRecordingAdapter(rows = [{ id: 1 }]) {
@@ -1057,16 +1037,17 @@ describe('builder argument copies', () => {
 		expect(executed).toEqual([[1, 'original'], ['original']]);
 
 		const seen = [];
-		const hooked = createOrm({
-			schema: testSchema,
-			adapter,
-			hooks: createHooks().beforeMutation((ctx) => {
-				seen.push(ctx.intent.cascade);
-				return ctx;
-			}),
+		const hooks = createHooks().beforeMutation((ctx) => {
+			seen.push(ctx.intent.cascade);
+			return ctx;
 		});
 		const rels = ['posts'];
-		const del = hooked.delete('users').where(eq('id', 1)).cascade(rels);
+		const del = new DeleteBuilder({
+			...opts,
+			hookStore: getHookStore(hooks),
+			where: eq('id', 1),
+			cascade: rels,
+		});
 		rels.length = 0;
 		expect(del.dump().intent.cascade).toEqual(['posts']);
 		await del.execute();
