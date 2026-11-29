@@ -171,13 +171,17 @@ export function stream<TResult>(
 						hookIntent = afterHookCtx.intent;
 					} catch (error) {
 						if (hookStore.onError.length > 0) {
-							throw await runOnErrorHooks(hookStore.onError, {
-								table,
-								operation: 'select',
-								error: normalizeHookError(error),
-								intent: rawIntent,
-								phase: 'beforeQuery',
-							});
+							// The onError callbacks run guarded too: a query they issue on
+							// the same ORM must not re-enter this stream's hooks.
+							throw await withReentrancyGuard(hookStore, (s) =>
+								runOnErrorHooks(s.onError, {
+									table,
+									operation: 'select',
+									error: normalizeHookError(error),
+									intent: rawIntent,
+									phase: 'beforeQuery',
+								}),
+							);
 						}
 						throw error;
 					}
@@ -265,15 +269,22 @@ export function stream<TResult>(
 		},
 		async throw(error?: unknown) {
 			// E17b: Fire onError for stream errors
-			if (hookStore && hookStore.onError.length > 0 && error instanceof Error) {
+			if (
+				hookStore &&
+				hookStore.onError.length > 0 &&
+				error instanceof Error &&
+				hasHooks(hookStore)
+			) {
 				const rawIntent = builder.buildIntent(false);
-				const finalError = await runOnErrorHooks(hookStore.onError, {
-					table,
-					operation: 'select',
-					error,
-					intent: rawIntent,
-					phase: 'afterQuery',
-				});
+				const finalError = await withReentrancyGuard(hookStore, (s) =>
+					runOnErrorHooks(s.onError, {
+						table,
+						operation: 'select',
+						error,
+						intent: rawIntent,
+						phase: 'afterQuery',
+					}),
+				);
 				throw finalError;
 			}
 			if (adapterIterator?.throw) {

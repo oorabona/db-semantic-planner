@@ -1962,6 +1962,41 @@ update users set active = ${true} where id in (new_user) | select id`.all();
 		expect(execute.mock.calls[1]?.[0].parameters).toEqual([15, true]);
 	});
 
+	it('gives each run of an NQL program its own values', async () => {
+		const hooks = getHookStore(
+			createHookManager().beforeMutation(((ctx: {
+				data: Record<string, { value: unknown }>;
+			}) => {
+				ctx.data.name!.value = `${ctx.data.name!.value}+h`;
+				return undefined;
+			}) as never),
+		);
+		const execute = vi.fn().mockResolvedValue([{ id: 15 }]);
+		const { nql } = createMutationBindingTag(execute, undefined, hooks);
+		const program = nql<{
+			id: number;
+		}>`insert into users set name = ${'first'} | select id | bind b
+update users set name = ${'second'} where id in (b) | select id`;
+
+		await program.all();
+		const dumped = program.dump() as MutationDump;
+		(dumped.intent as unknown as { set: Record<string, { value: unknown }> })
+			.set.name!.value = 'modified';
+		await program.all();
+
+		const sent = execute.mock.calls.map(([query]) => query.parameters);
+		expect(sent).toEqual([
+			['first+h'],
+			[15, 'second+h'],
+			['first+h'],
+			[15, 'second+h'],
+		]);
+		const update =
+			'WITH b(id) AS (SELECT NULL::integer AS id WHERE false UNION ALL VALUES (CAST($1 AS integer))) UPDATE users SET name = $2 WHERE users.id = ANY (SELECT b_subq_0.id FROM b AS b_subq_0) RETURNING users.id AS id';
+		expect(execute.mock.calls[1]?.[0].sql).toBe(update);
+		expect(execute.mock.calls[3]?.[0].sql).toBe(update);
+	});
+
 	it('keeps nested mutation RETURNING snapshots isolated from afterMutation hooks', async () => {
 		const returnedProfile = {
 			status: 'original',

@@ -211,6 +211,16 @@ export default withMermaid(
 					// and the bare form is what actually reaches the bundler.
 					'node:crypto': path.resolve(__dirname, 'theme/node-crypto-stub.ts'),
 					crypto: path.resolve(__dirname, 'theme/node-crypto-stub.ts'),
+					// The hook re-entrancy guard's AsyncLocalStorage; the playground
+					// registers no hooks.
+					'node:async_hooks': path.resolve(
+						__dirname,
+						'theme/node-async-hooks-stub.ts',
+					),
+					async_hooks: path.resolve(
+						__dirname,
+						'theme/node-async-hooks-stub.ts',
+					),
 					'node:util/types': path.resolve(
 						__dirname,
 						'theme/node-util-types-stub.ts',

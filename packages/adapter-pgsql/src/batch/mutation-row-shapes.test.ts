@@ -501,13 +501,15 @@ describe('mutation enumerable own keys contract', () => {
 					: orm.upsert('t').values([row]).onConflict(['id']).doNothing();
 			expect(scans).toBe(1);
 			const expected = `INSERT INTO t (id, a) VALUES ($1, $2)${operation === 'upsert' ? ' ON CONFLICT (id) DO NOTHING' : ''}`;
-			for (const run of [
-				() => (operation === 'insert' ? insert([row]) : upsert([row])),
-				() => built.dump(),
-			]) {
+			// A direct compilation reads the caller's row once; the builder holds
+			// its own copy, so its dump() does not read the caller's row again.
+			for (const [run, reads] of [
+				[() => (operation === 'insert' ? insert([row]) : upsert([row])), 1],
+				[() => built.dump(), 0],
+			] as const) {
 				scans = 0;
 				expect(run().sql).toBe(expected);
-				expect(scans).toBe(1);
+				expect(scans).toBe(reads);
 			}
 		});
 	}
