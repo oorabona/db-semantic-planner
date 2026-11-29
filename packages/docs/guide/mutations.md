@@ -252,7 +252,7 @@ if (
 
 Insert a row, or update it on conflict. Batch upsert rows must have identical enumerable own keys (key order may differ); explicit `undefined` or `null` uses SQL NULL.
 
-`doUpdate({})` is refused: name a column to update, or use `doNothing()`. A `doUpdate()` without arguments updates the inserted columns (with a column target, those that are not conflict columns); when that leaves none, the upsert is refused rather than compiled with an empty `DO UPDATE SET`.
+`doUpdate({})` is refused: name a column to update, or use `doNothing()`. A `doUpdate()` without arguments updates the inserted columns (with a column target, those that are not conflict columns); when that leaves none, the upsert is refused rather than compiled with an empty `DO UPDATE SET`. `doUpdate()` also needs a conflict target: `onConflict([])` with `doUpdate()` is refused, while `onConflict([])` with `doNothing()` compiles `ON CONFLICT DO NOTHING`.
 
 ```typescript
 // Auto-update all non-conflict columns
