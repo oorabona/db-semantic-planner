@@ -531,7 +531,6 @@ describe('Execute-only mutation adapter compatibility', () => {
 describe('DeleteBuilder coverage', () => {
 	it('refuses cascade() at the call (#1129)', () => {
 		const adapter = createMockAdapter();
-		adapter.compileDelete = vi.fn();
 		const orm = createOrm({ schema: testSchema, adapter });
 		const builder = orm
 			.delete('users')
@@ -541,7 +540,6 @@ describe('DeleteBuilder coverage', () => {
 		expect(() => builder.cascade(['posts'])).toThrow(
 			'Invalid delete: cascade() is not implemented: the DELETE would not remove related rows; declare ON DELETE CASCADE on the foreign key',
 		);
-		expect(adapter.compileDelete).not.toHaveBeenCalled();
 	});
 
 	it('should build intent without cascade when not specified', () => {

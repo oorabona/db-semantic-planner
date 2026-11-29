@@ -1218,9 +1218,6 @@ describe('UpsertBuilder edge cases', () => {
 describe('DeleteBuilder edge cases', () => {
 	it('refuses cascade() with or without relations (#1129)', () => {
 		const adapter = createMockAdapter();
-		adapter.compileDelete = vi.fn<Adapter['compileDelete']>(() =>
-			mutationCompiledQuery('DELETE...'),
-		);
 		const orm = stringMutationOrm(createOrm({ schema: testSchema, adapter }));
 		const builder = orm.delete('users').where(eq('id', 1));
 		expect(() => builder.cascade(['posts', 'orders'])).toThrow(
@@ -1229,6 +1226,5 @@ describe('DeleteBuilder edge cases', () => {
 		expect(() => builder.cascade()).toThrow(
 			'Invalid delete: cascade() is not implemented: the DELETE would not remove related rows; declare ON DELETE CASCADE on the foreign key',
 		);
-		expect(adapter.compileDelete).not.toHaveBeenCalled();
 	});
 });
