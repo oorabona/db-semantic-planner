@@ -900,6 +900,11 @@ export function compileUpsertFrom(
 	const conflictColumns =
 		config.conflictColumnAddresses?.map((address) => address.physicalName) ??
 		config.conflictColumns;
+	if (conflictColumns.length === 0)
+		throw new InvalidOperationError(
+			'upsert',
+			'upsert-from needs at least one conflict column: ON CONFLICT DO UPDATE requires a conflict target',
+		);
 	const conflictInfer = {
 		indexElems: conflictColumns.map((col) => ({
 			IndexElem: {

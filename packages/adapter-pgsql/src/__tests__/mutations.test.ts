@@ -1003,6 +1003,17 @@ describe('batch INSERT/UPSERT strategy for cells unnest cannot carry (#1096)', (
 		expect(upsert({ type: 'doNothing' }).sql).toBe(
 			'INSERT INTO posts (id, title, score) VALUES ($1, $2, $3), ($4, $5, $6) ON CONFLICT DO NOTHING',
 		);
+		expect(() =>
+			adapter.compileUpsertFrom({
+				type: 'upsert_from',
+				table: 'posts',
+				source: 'posts',
+				conflictColumns: [],
+				columns: ['id', 'title'],
+			}),
+		).toThrow(
+			'Invalid upsert: upsert-from needs at least one conflict column: ON CONFLICT DO UPDATE requires a conflict target',
+		);
 	});
 
 	it('refuses an upsert whose DO UPDATE has no assignment', () => {
