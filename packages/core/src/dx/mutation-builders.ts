@@ -600,6 +600,7 @@ function assertNqlCellValue(
 	operation: string,
 	column: string,
 	value: unknown,
+	enclosing: readonly unknown[][] = [],
 ): void {
 	if (value === undefined) {
 		throw new InvalidOperationError(
@@ -614,8 +615,15 @@ function assertNqlCellValue(
 		);
 	}
 	if (Array.isArray(value)) {
+		if (enclosing.includes(value)) {
+			throw new InvalidOperationError(
+				operation,
+				`beforeMutation value for column '${column}' contains a cycle`,
+			);
+		}
+		const path = [...enclosing, value];
 		for (let i = 0; i < value.length; i++)
-			assertNqlCellValue(operation, `${column}[${i}]`, value[i]);
+			assertNqlCellValue(operation, `${column}[${i}]`, value[i], path);
 	}
 }
 
