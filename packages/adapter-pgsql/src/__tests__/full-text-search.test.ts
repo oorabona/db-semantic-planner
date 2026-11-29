@@ -597,6 +597,75 @@ describe('the left operand of @@@ (#1084)', () => {
 				.dump(),
 		).toThrow(refusal);
 	});
+	it('names an enclosing range as qualifier.* inside a correlated body (#1166)', () => {
+		const nested = schema({
+			users: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+			posts: {
+				id: { type: 'integer', primaryKey: true },
+				users: 'text',
+				authorId: ref('users', { as: 'author', inverse: 'posts' }),
+			},
+		});
+		const n = createOrm({
+			schema: nested,
+			adapter: createPgCompileOnlyAdapter({ model: nested.model }),
+			suppressDxWarnings: true,
+		});
+		const correlated = (operand: string) =>
+			n
+				.select('users')
+				.columns([
+					'id',
+					n
+						.select('posts')
+						.where(eq('authorId', outerRef('id')))
+						.columns([op('@@@', exprRef(operand), param('x')).as('m')])
+						.limit(1)
+						.asExpr('m'),
+				])
+				.dump().sql;
+		for (const operand of ['users', 'users.*'])
+			expect(correlated(operand)).toBe(
+				'SELECT users.id, (SELECT users.* @@@ $1 AS m FROM posts WHERE posts."authorId" = users.id LIMIT 1) AS m FROM users',
+			);
+		expect(
+			n
+				.select('users')
+				.columns([
+					'id',
+					n
+						.select('posts')
+						.columns([
+							fullTextSearch({
+								query: 'x',
+								fields: [{ name: 'name', boost: 1 }],
+								tableAlias: 'users',
+							}).as('m'),
+						])
+						.limit(1)
+						.asExpr('z'),
+				])
+				.dump().sql,
+		).toBe(
+			"SELECT users.id, (SELECT users.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(1, paradedb.parse(field => 'name', query_string => $1))]) AS m FROM posts LIMIT 1) AS z FROM users",
+		);
+		expect(
+			n
+				.select('users')
+				.columns([
+					'id',
+					n
+						.select('posts')
+						.columns(['id'])
+						.orderBy(op('@@@', exprRef('users'), param('x')))
+						.limit(1)
+						.asExpr('z'),
+				])
+				.dump().sql,
+		).toBe(
+			'SELECT users.id, (SELECT posts.id FROM posts ORDER BY users.* @@@ $1 ASC LIMIT 1) AS z FROM users',
+		);
+	});
 	it('compiles a column on the left of @@@ in an upsert update value', () => {
 		expect(
 			out(

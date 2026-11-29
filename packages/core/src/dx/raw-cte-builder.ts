@@ -82,20 +82,29 @@ export interface RecursiveDump {
 }
 
 /**
- * Fluent builder for constructing and executing a WITH RECURSIVE query.
- *
- * Obtain via `orm.recursive(name, options)`.
- */
-
-/**
  * Whether an outer `columns()` or `orderBy()` leaf holds a subquery that carries
  * no issued read policy. Those positions refuse it until the default-filter
  * check reads the resolved query (#1153): the scan misses some reads there.
  */
-function holdsUnissuedSubquery(node: unknown): boolean {
-	if (Array.isArray(node)) return node.some(holdsUnissuedSubquery);
-	if (typeof node !== 'object' || node === null) return false;
-	if (isSubqueryExpression(node)) return holdsUnissuedSubquery(node.intent);
+function holdsUnissuedSubquery(
+	node: unknown,
+	onPath: Set<object> = new Set(),
+): boolean {
+	if (typeof node !== 'object' || node === null || onPath.has(node))
+		return false;
+	onPath.add(node);
+	try {
+		return holdsUnissuedNode(node, onPath);
+	} finally {
+		onPath.delete(node);
+	}
+}
+
+function holdsUnissuedNode(node: object, onPath: Set<object>): boolean {
+	if (Array.isArray(node))
+		return node.some((item) => holdsUnissuedSubquery(item, onPath));
+	if (isSubqueryExpression(node))
+		return holdsUnissuedSubquery(node.intent, onPath);
 	const candidate = node as {
 		readonly kind?: unknown;
 		readonly type?: unknown;
@@ -107,9 +116,15 @@ function holdsUnissuedSubquery(node: unknown): boolean {
 	const record = node as Readonly<Record<string, unknown>>;
 	return Object.entries(record).some(
 		([key, child]) =>
-			!isBoundPayload(record, key, child) && holdsUnissuedSubquery(child),
+			!isBoundPayload(record, key, child) &&
+			holdsUnissuedSubquery(child, onPath),
 	);
 }
+/**
+ * Fluent builder for constructing and executing a WITH RECURSIVE query.
+ *
+ * Obtain via `orm.recursive(name, options)`.
+ */
 export class RawCteQueryBuilder<TResult = unknown> {
 	private readonly cteName: string;
 	private readonly rawCteIntent: RawCteIntent;

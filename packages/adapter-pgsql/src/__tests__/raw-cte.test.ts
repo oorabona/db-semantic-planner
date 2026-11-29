@@ -25,7 +25,7 @@ import {
 	star,
 	subquery,
 } from '@dbsp/core';
-import type { Dump } from '@dbsp/types';
+import type { Dump, WhereIntent } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import {
 	createPgAdapter,
@@ -1075,6 +1075,33 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 		expect(() => rc(off).orderBy(subquery('categories').count())).toThrow(
 			UNISSUED_ORDERING,
 		);
+	});
+	it('checks an outer condition whose metadata points back at it', () => {
+		const cond = {
+			kind: 'comparison',
+			field: 'id',
+			operator: 'eq',
+			value: 1,
+		} as Record<string, unknown>;
+		cond.meta = { cond };
+		expect(
+			out(
+				rc()
+					.where(cond as unknown as WhereIntent)
+					.dump(),
+			),
+		).toEqual([
+			`${HEAD}SELECT chain.* FROM chain WHERE chain.id = $3`,
+			[1, 3, 1],
+		]);
+		expect(() =>
+			rc().columns([
+				'id',
+				caseWhen(cond as unknown as WhereIntent, literal(1))
+					.else(literal(0))
+					.as('f'),
+			]),
+		).not.toThrow();
 	});
 	it('treats a FROM naming the CTE as the local source', () => {
 		expect(

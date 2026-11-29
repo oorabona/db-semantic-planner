@@ -433,6 +433,20 @@ export function expressionWholeRowRef(
 		)
 			? undefined
 			: resolved;
+	// A range of an enclosing query, read by a correlated body, is a range too.
+	const enclosing =
+		binding === undefined
+			? (ctx.enclosingRanges ?? [])
+					.flat()
+					.find(
+						(range) =>
+							identifierText(range.qualifier) ===
+								identifierText(queryLocal(qualifier)) ||
+							(range.kind === 'declared-table' &&
+								range.logicalTable === qualifier),
+					)
+			: undefined;
+	if (enclosing !== undefined) return sqlColumnRefStar(enclosing.qualifier);
 	if (binding === undefined && explicitStar)
 		throw new Error(`Qualifier '${qualifier}' is not visible in this query.`);
 	return binding === undefined

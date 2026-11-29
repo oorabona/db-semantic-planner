@@ -137,8 +137,10 @@ export type PseudoColumnTraversal = string;
  * emits it for `parent.name` or `ascendant.title`.
  *
  * No compiler emits it: a pseudo-column element in a projection is refused at
- * planning, naming its output name. Read the related rows with an include or a
- * recursive traversal instead.
+ * planning, naming its output name. A scalar comparison body
+ * (`toWhereIntent()`) refuses an expressions projection before its elements are
+ * read, with its own not-yet refusal. Read the related rows with an include or
+ * a recursive traversal instead.
  *
  * @example { kind: 'pseudoColumn', traversal: 'parent', targetColumn: 'name', as: 'parent.name' }
  */
@@ -156,7 +158,8 @@ export interface PseudoColumnExpressionIntent {
 	readonly role?: string;
 	/**
 	 * Chained traversals for multi-hop navigation (e.g., parent.parent.name → ['parent', 'parent']).
-	 * When present, overrides single `traversal` field. Each element generates a successive self-join.
+	 * When present, overrides single `traversal` field. Like every pseudo-column element, it is
+	 * refused at planning, not compiled.
 	 */
 	readonly traversals?: readonly PseudoColumnTraversal[];
 }

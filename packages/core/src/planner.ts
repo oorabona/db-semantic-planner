@@ -561,10 +561,6 @@ export function planInScope(
  */
 
 /**
- * Create a plan for a recursive CTE intent.
- * Per RFC-001: validates shape, generates decisions for traversal strategy.
- */
-/**
  * `RecursiveIntent.emit` is not compiled: refuse any of its options that reads
  * as a value (ordinary property access, inherited accessors included), so a
  * walk never returns rows its emit options would have filtered or reshaped.
@@ -585,6 +581,10 @@ export function assertRecursiveEmitNotSet(intent: RecursiveIntent): void {
 			);
 }
 
+/**
+ * Create a plan for a recursive CTE intent.
+ * Per RFC-001: validates shape, generates decisions for traversal strategy.
+ */
 export function planRecursive(
 	intent: RecursiveIntent,
 	model: ModelIR,

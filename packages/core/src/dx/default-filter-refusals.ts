@@ -21,8 +21,19 @@ export function findDefaultFilterScan(
 		if (getDefaultFilter(filters, table) && !found)
 			found = { table, path: location };
 	};
+	// Objects on the current path: metadata may point back at its own node.
+	const onPath = new Set<object>();
 	const visit = (value: unknown, source: string, location: string): void => {
 		if (!value || typeof value !== 'object' || isParamIntent(value)) return;
+		if (onPath.has(value)) return;
+		onPath.add(value);
+		try {
+			visitNode(value, source, location);
+		} finally {
+			onPath.delete(value);
+		}
+	};
+	const visitNode = (value: object, source: string, location: string): void => {
 		if (Array.isArray(value)) {
 			value.forEach((v, i) => {
 				visit(v, source, `${location}[${i}]`);

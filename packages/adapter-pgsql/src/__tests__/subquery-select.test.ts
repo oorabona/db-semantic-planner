@@ -3544,6 +3544,19 @@ describe('toWhereIntent scalar bodies project one column (#1093)', () => {
 			'non-string field element (object)',
 		],
 		[
+			'undefined field',
+			{
+				type: 'select',
+				from: 'posts',
+				select: {
+					type: 'fields',
+					fields: [undefined] as unknown as string[],
+				},
+				limit: 1,
+			},
+			'non-string field element (undefined)',
+		],
+		[
 			'empty field name',
 			{
 				type: 'select',

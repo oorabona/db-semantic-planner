@@ -180,7 +180,7 @@ export function assertNoUnsupportedSubqueryModifiers(
 			// One named column, or the lowering projects `"*"` in its place.
 			const field = select.fields?.[0];
 			const reason =
-				field === undefined
+				(select.fields?.length ?? 0) === 0
 					? 'empty fields list'
 					: typeof field !== 'string'
 						? `non-string field element (${typeof field})`
@@ -207,7 +207,7 @@ export function assertNoUnsupportedSubqueryModifiers(
 		} else if (
 			select?.type === 'aggregate' &&
 			(select.aggregates as readonly { field?: unknown }[] | undefined)?.some(
-				(aggregate) => aggregate.field === '',
+				(aggregate) => aggregate?.field === '',
 			)
 		) {
 			// An empty operand would be lowered as `*`, another column set.
