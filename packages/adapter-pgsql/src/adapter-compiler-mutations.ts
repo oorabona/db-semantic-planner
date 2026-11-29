@@ -74,13 +74,14 @@ import {
 	refuseJsonArray,
 	serialiseJsonArray,
 } from './json-array-cells.js';
+import { wrapWithDuplicateMatchCheck } from './mutations/duplicate-match-check.js';
 import {
 	type BatchUpdateConfig,
 	compileDelete as compileDeleteMutation,
 	compileInsertFrom as compileInsertFromMutation,
 	compileInsert as compileInsertMutation,
 	compileUnnestInsert as compileUnnestInsertMutation,
-	compileUnnestUpdate as compileUnnestUpdateMutation,
+	compileUnnestUpdateParts as compileUnnestUpdateMutation,
 	compileUnnestUpsert as compileUnnestUpsertMutation,
 	compileUpdate as compileUpdateMutation,
 	compileUpsertFrom as compileUpsertFromMutation,
@@ -1247,6 +1248,9 @@ export function compileUpdate(
  *   WHERE "table"."match_col" = t."match_col"
  *   [RETURNING ...]
  *
+ * With `duplicateMatchCheck: true` on the intent the statement carries the
+ * duplicate match check and the comparison of keys as given is skipped.
+ *
  * Extracted body of PgAdapter.compileBatchUpdate().
  */
 export function compileBatchUpdate(
@@ -1336,7 +1340,9 @@ export function compileBatchUpdate(
 		}),
 	);
 	validateBatchCardinality(allColumns, values);
-	assertDistinctMatchKeys(allColumns, matchColumns, values);
+	// The check PostgreSQL runs replaces the comparison of keys as given.
+	if (intent.duplicateMatchCheck !== true)
+		assertDistinctMatchKeys(allColumns, matchColumns, values);
 
 	// Transpose to column-major arrays
 	const columnArrays = transposeToColumnArrays(allColumns, values);
@@ -1395,8 +1401,42 @@ export function compileBatchUpdate(
 		...(whereGuard !== undefined && { whereGuard }),
 	};
 
-	const ast = compileUnnestUpdateMutation(config, ctx, state);
-	return compileMutationQuery(ast, intent.table, state, options, deps);
+	const { statement, check } = compileUnnestUpdateMutation(config, ctx, state);
+	if (intent.duplicateMatchCheck !== true)
+		return compileMutationQuery(statement, intent.table, state, options, deps);
+	// The projection is the UPDATE's own; the executed statement wraps it.
+	const update = compileMutationEnvelope(
+		statement,
+		intent.table,
+		state,
+		options,
+		deps,
+	);
+	const checked = wrapWithDuplicateMatchCheck(statement, {
+		...check,
+		logicalTable: intent.table,
+	});
+	const compiled = finalizeEnvelope(
+		preserveOneToOne(update, {
+			sql: deparseQuoted(checked),
+			parameters: update.parameters,
+			ast: checked,
+		}),
+	);
+	if (!intent.returning || intent.returning.length === 0)
+		checkedBatchUpdatesWithoutReturning.add(compiled);
+	return compiled;
+}
+
+/**
+ * The checked batch updates compiled without a RETURNING: their outer query
+ * selects an empty list, one row per updated row.
+ */
+const checkedBatchUpdatesWithoutReturning = new WeakSet<CompiledQuery>();
+
+/** Whether `query` is a checked batch update whose result rows carry no data. */
+export function returnsRowsWithoutData(query: CompiledQuery): boolean {
+	return checkedBatchUpdatesWithoutReturning.has(query);
 }
 
 // ============================================================================

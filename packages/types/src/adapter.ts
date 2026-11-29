@@ -82,6 +82,13 @@ export interface AdapterCapabilities {
 	 * withPinnedConnection().
 	 */
 	readonly supportsPinnedConnections?: boolean;
+	/**
+	 * When true, compileBatchUpdate() honours `duplicateMatchCheck: true` on a
+	 * batch update intent. When absent/false, core refuses the option for the
+	 * mutation builders; a direct caller of compileBatchUpdate() checks this
+	 * flag itself.
+	 */
+	readonly supportsBatchDuplicateMatchCheck?: boolean;
 	readonly supportsRecursiveCTE: boolean;
 	readonly supportsWindowFunctions: boolean;
 	readonly supportsArrayType: boolean;
@@ -501,7 +508,12 @@ export interface CompilingAdapter extends BaseAdapter {
 	/** Compile an update intent to executable SQL. */
 	compileUpdate(intent: UpdateIntent, options?: CompileOptions): CompiledQuery;
 
-	/** Compile a batch update intent to executable SQL (BATCH-001). */
+	/**
+	 * Compile a batch update intent to executable SQL (BATCH-001). An intent
+	 * carrying `duplicateMatchCheck: true` is honoured only by an adapter whose
+	 * capabilities declare `supportsBatchDuplicateMatchCheck`; a direct caller
+	 * checks that flag before passing the option.
+	 */
 	compileBatchUpdate(
 		intent: BatchUpdateIntent,
 		options?: CompileOptions,
