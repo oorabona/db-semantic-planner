@@ -1066,7 +1066,7 @@ describe('PgAdapter - Coverage Tests', () => {
 			);
 
 			expect(result.sql).toBe(
-				'WITH src AS (SELECT items.* FROM items WHERE items.name = $1) INSERT INTO archive SELECT * FROM src WHERE src."cost$1" = $2 AND concat(\'Price: $1\', src.name) = $3',
+				'WITH src AS (SELECT items.* FROM items WHERE items.name = $1) INSERT INTO archive (id, name, "cost$1") SELECT src.id AS id, src.name AS name, src."cost$1" AS "cost$1" FROM src WHERE src."cost$1" = $2 AND concat(\'Price: $1\', src.name) = $3',
 			);
 			expect(result.parameters).toEqual(['x', 'y', 'Price: $1x']);
 		});

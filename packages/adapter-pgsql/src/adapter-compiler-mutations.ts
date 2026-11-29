@@ -177,6 +177,8 @@ function compileSourceQueryCte(
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
 ): SourceCteFragment {
+	// The CTE name is refused before anything is derived from the source.
+	validateIdentifier(emittedBindName(queryLocal(sourceName)), 'alias');
 	const model = deps.model;
 	const sourcePlan = planFn(sourceQuery, model, {
 		dialectCapabilities: deps.dialectCapabilities ?? POSTGRESQL_CAPABILITIES,
