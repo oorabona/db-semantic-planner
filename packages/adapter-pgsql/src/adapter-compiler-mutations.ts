@@ -457,11 +457,15 @@ function jsonArrayRefusal(
 		if (!Array.isArray(unwrapParamIntent(value))) return;
 		const columnIR = columns.get(column);
 		if (columnIR === undefined) return;
-		const authored = columnIR.originalDbType?.trim();
-		const type = (
-			authored !== undefined && authored !== '' ? authored : columnIR.type
-		).toLowerCase();
-		if (type !== 'json' && type !== 'jsonb') return;
+		const authored = columnIR.originalDbType?.trim().toLowerCase() ?? '';
+		const logical = columnIR.type.toLowerCase();
+		const isJson = (t: string) => t === 'json' || t === 'jsonb';
+		// The authored type decides, except that a domain over json (whose
+		// introspected logical type is json) is refused too; an array of json
+		// (`jsonb[]`) takes JavaScript arrays.
+		if (authored.endsWith('[]')) return;
+		const type = isJson(authored) ? authored : logical;
+		if (!isJson(type)) return;
 		throw new InvalidOperationError(
 			operation,
 			`column '${column}' is a ${type} column and the value is a JavaScript array, which is sent as a PostgreSQL array; pass JSON text (JSON.stringify(value))`,

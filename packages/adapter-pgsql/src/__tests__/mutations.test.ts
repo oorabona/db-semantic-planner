@@ -1045,6 +1045,9 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 				meta: { type: 'json', nullable: true },
 				body: { type: 'text', dbType: 'jsonb', nullable: true },
 				tags: { type: 'text', dbType: 'integer[]', nullable: true },
+				loud: { type: 'text', dbType: 'JSONB', nullable: true },
+				docs_arr: { type: 'json', dbType: 'jsonb[]', nullable: true },
+				dom: { type: 'jsonb', dbType: 'app_doc', nullable: true },
 			},
 		}).model,
 	});
@@ -1087,6 +1090,39 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 				}),
 			).toThrow(refusal('upsert', 'body', 'jsonb'));
 		}
+	});
+
+	it('reads the authored type, in any case, and the batch scalar SET', () => {
+		expect(() =>
+			adapter.compileInsert({
+				type: 'insert',
+				table: 'docs',
+				values: [{ k: 1, loud: [] }],
+			}),
+		).toThrow(refusal('insert', 'loud', 'jsonb'));
+		expect(() =>
+			adapter.compileInsert({
+				type: 'insert',
+				table: 'docs',
+				values: [{ k: 1, dom: [] }],
+			}),
+		).toThrow(refusal('insert', 'dom', 'jsonb'));
+		expect(
+			adapter.compileInsert({
+				type: 'insert',
+				table: 'docs',
+				values: [{ k: 1, docs_arr: ['{}'] }],
+			}).parameters,
+		).toEqual([1, ['{}']]);
+		expect(() =>
+			adapter.compileBatchUpdate({
+				type: 'batchUpdate',
+				table: 'docs',
+				matchColumns: ['k'],
+				updates: [{ k: 1, body: '{}' }],
+				scalarSet: { meta: [] },
+			}),
+		).toThrow(refusal('update', 'meta', 'json'));
 	});
 
 	it('keeps JSON text in a json column and arrays in an array column', () => {
