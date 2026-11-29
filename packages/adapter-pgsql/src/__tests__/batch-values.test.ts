@@ -783,8 +783,8 @@ describe('batchValues() binds array cells of a json column as JSON text (#1130)'
 				'[10,11]',
 				'[]',
 			]);
-		expect(ws(fromBatch(['integer', 'json'], [[1], []]).sql)).toContain(
-			'CAST($2 AS json[])',
+		expect(ws(fromBatch(['integer', 'json'], [[1], []]).sql)).toBe(
+			'SELECT batch.* FROM unnest(CAST($1 AS integer[]), CAST($2 AS json[])) AS batch(k, meta)',
 		);
 		expect(
 			fromBatch(['integer', 'app.jsonb'], [[10, 11], []]).params[1],
@@ -793,6 +793,10 @@ describe('batchValues() binds array cells of a json column as JSON text (#1130)'
 		expect(
 			fromBatch(['integer', 'jsonb'], [paramShaped, null]).params[1],
 		).toEqual([paramShaped, null]);
+		expect(fromBatch(['integer', 'jsonb'], ['[1,2]', [3]]).params[1]).toEqual([
+			'[1,2]',
+			'[3]',
+		]);
 		const joined = (orm as any)
 			.select('calls')
 			.join(batchValues([[1], [[1, 2]]], ['id', 'meta'], ['integer', 'json']), {
@@ -800,8 +804,8 @@ describe('batchValues() binds array cells of a json column as JSON text (#1130)'
 				type: 'inner',
 			})
 			.dump();
-		expect(ws(joined.sql)).toContain(
-			'JOIN unnest(CAST($1 AS integer[]), CAST($2 AS json[])) AS batch(id, meta)',
+		expect(ws(joined.sql)).toBe(
+			'SELECT calls.* FROM calls JOIN unnest(CAST($1 AS integer[]), CAST($2 AS json[])) AS batch(id, meta) ON calls.id = batch.id',
 		);
 		expect(joined.params[1]).toEqual(['[1,2]']);
 	});

@@ -255,9 +255,10 @@ This avoids the PostgreSQL IN-list limit and keeps parameters as a single typed 
   optionally schema-qualified (`app.my_type`), with an optional `(N)` or `(N,M)` modifier and at most one trailing
   `[]` (`'int4[]'` and `'int4'` compile the same cast); a few multi-word built-ins such as `'character varying'`
   are accepted as written. Any other punctuation throws.
-- **JSON array cells** — in a column declared `json` or `jsonb` (any case, optionally in `pg_catalog`), a JavaScript
-  array cell is one JSON value: it is bound as its `JSON.stringify` text, so the batch yields one row per cell. In any
-  other column an array cell is passed as given.
+- **JSON array cells** — in a column declared `json` or `jsonb` (unquoted, any case, optionally in `pg_catalog`), a
+  JavaScript array cell is one JSON value: it is bound as its `JSON.stringify` text, one element of that column's
+  array. In any other column an array cell is passed as given, and `unnest` flattens it, so a row per cell holds only
+  when every column contributes one element per cell.
 - **`on` is required for `.join(batchRef, ...)`** — unlike relation joins, a BatchValues join has no schema
   relationship to infer an ON clause from. Omitting `on` throws an error at build time.
 - **Compiled SQL uses `CAST($N AS type[])` form** — the pgsql deparser normalizes PostgreSQL's

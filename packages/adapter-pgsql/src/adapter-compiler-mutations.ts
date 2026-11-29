@@ -69,6 +69,7 @@ import {
 	createCompilerState,
 } from './handlers/index.js';
 import {
+	type JsonArrayDisposition,
 	jsonArrayDisposition,
 	refuseJsonArray,
 	serialiseJsonArray,
@@ -461,12 +462,19 @@ function jsonArrayWriter(
 	const columns = new Map(
 		(deps.model.getTable(table)?.columns ?? []).map((c) => [c.name, c]),
 	);
+	const dispositions = new Map<string, JsonArrayDisposition>();
 	return (column, value) => {
-		const array = unwrapParamIntent(value);
+		// A bare array is the value itself, whatever own properties it has;
+		// only a non-array is unwrapped as a param() intent.
+		const array = Array.isArray(value) ? value : unwrapParamIntent(value);
 		if (!Array.isArray(array)) return undefined;
 		const columnIR = columns.get(column);
 		if (columnIR === undefined) return undefined;
-		const disposition = jsonArrayDisposition(columnIR);
+		let disposition = dispositions.get(column);
+		if (disposition === undefined) {
+			disposition = jsonArrayDisposition(columnIR);
+			dispositions.set(column, disposition);
+		}
 		if (disposition.kind === 'keep') return undefined;
 		if (disposition.kind === 'refuse')
 			return refuseJsonArray(column, disposition.declared, operation);
@@ -936,8 +944,8 @@ export function compileInsert(
 	const useUnnest =
 		eligible &&
 		!hasArrayTypedColumn(candidateTypes) &&
-		values.every((row) => row.every(carriedByUnnest)) &&
 		!prepare.jsonArrayInValues() &&
+		values.every((row) => row.every(carriedByUnnest)) &&
 		!needsValuesStrategy(intent.table, columns, values, candidateTypes, deps);
 	const columnTypes = getColumnTypes(
 		intent.table,
@@ -1428,8 +1436,8 @@ export function compileUpsert(
 	const useUnnest =
 		eligible &&
 		!hasArrayTypedColumn(candidateTypes) &&
-		values.every((row) => row.every(carriedByUnnest)) &&
 		!prepare.jsonArrayInValues() &&
+		values.every((row) => row.every(carriedByUnnest)) &&
 		!needsValuesStrategy(intent.table, columns, values, candidateTypes, deps);
 
 	// Build conflict target

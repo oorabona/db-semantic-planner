@@ -112,13 +112,14 @@ is read as an `outerRef()` (refused as a value). Wrap such a document in `param(
 ### JSON arrays
 
 A JavaScript array written to a json column is bound as the text `JSON.stringify(value)` returns, bare or in
-`param()`, on every builder path: `values()`, `set()`, `doUpdate()`, batch inserts and upserts, `batchSet()` cells
-and its `.set()`, and NQL tag mutations. A json column here is one whose logical type is `json` or `jsonb` and whose
-declared type is the catalog type: no `dbType`, or `json`/`jsonb` (any case, optionally in `pg_catalog`). So `[]` is
-stored as `[]` and `[1, 2]` as `[1, 2]`; `undefined`, `NaN` and `Infinity` elements become `null` and a `Date` its ISO
-string, as `JSON.stringify` does. A string is bound as given (jsonb stores its normal form), so a serialiser of your
-own keeps working. An array that JSON cannot serialise (a `BigInt` element, a cycle) is refused by name before any
-SQL runs.
+`param()`, in `values()`, `set()`, `doUpdate()`, batch inserts and upserts, `batchSet().set()` and NQL tag mutations;
+a `batchSet()` row cell takes a bare array only (a `param()` cell is refused, as every expression cell is). A json column here is one whose logical type is `json` or `jsonb` and whose
+declared type is the catalog type: no `dbType`, or `json`/`jsonb` (unquoted, any case, optionally in `pg_catalog`). So
+`[]` is stored as `[]` and `[1, 2]` as `[1, 2]`. Through the builders, `undefined`, `NaN` and `Infinity` elements become
+`null` and a `Date` its ISO string, as `JSON.stringify` does; an NQL interpolation keeps NQL's parameter checks, which
+refuse `undefined` and non-finite numbers at the top level and inside nested arrays. A string is bound as given (jsonb
+stores its normal form), so a serialiser of your own keeps working. A builder array that JSON cannot serialise (a
+`BigInt` element, a cycle) is refused by name before any SQL runs.
 
 A column of another logical type keeps taking a JavaScript array as a PostgreSQL array (`integer[]`, `jsonb[]`), and
 so does a declared array type. A column whose logical type is `json`/`jsonb` but whose declared type is something

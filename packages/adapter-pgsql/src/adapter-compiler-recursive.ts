@@ -952,11 +952,12 @@ function buildUnnestCte(
 		// they are, so a second compile infers the same type (#1130).
 		state.parameters.push(
 			pgBaseType === 'jsonb'
-				? colArray.map((cell) =>
-						Array.isArray(cell)
+				? Array.from({ length: colArray.length }, (_, index) => {
+						const cell = colArray[index];
+						return Array.isArray(cell)
 							? serialiseJsonArray(cell, col, 'fromUnnest')
-							: cell,
-					)
+							: cell;
+					})
 				: colArray,
 		);
 		state.paramIndex++;

@@ -399,6 +399,14 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				{ id: 2, j: [] },
 			] as never)
 			.execute();
+		expect(
+			await query(
+				`SELECT id, meta::text AS meta FROM ${SCHEMA}.posts ORDER BY id`,
+			),
+		).toEqual([
+			{ id: 1, meta: '[10, 11]' },
+			{ id: 2, meta: '[]' },
+		]);
 		await orm
 			.update('posts')
 			.batchSet('id', [

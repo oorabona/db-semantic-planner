@@ -1167,6 +1167,14 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 				} as never)
 				.dump().parameters,
 		).toEqual([1, '[null,null,null,"1970-01-01T00:00:00.000Z"]']);
+		// A bare array is the value, whatever own properties it carries.
+		const shaped = Object.assign([7], { kind: 'param', value: [9] });
+		expect(
+			orm
+				.insert('d')
+				.values({ k: 1, jb: shaped } as never)
+				.dump().parameters,
+		).toEqual([1, '[7]']);
 	});
 
 	it('binds an interpolated array of an NQL mutation as JSON text', () => {
@@ -1217,9 +1225,9 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 		});
 		const many = Array.from({ length: 51 }, (_, i) => ({ k: i, jb: [i] }));
 		const { sql, parameters } = orm.insert('d').values(many).dump();
-		expect(
-			sql.startsWith('INSERT INTO d (k, jb) VALUES ($1, $2), ($3, $4)'),
-		).toBe(true);
+		expect(sql).toBe(
+			`INSERT INTO d (k, jb) VALUES ${many.map((_, i) => `($${2 * i + 1}, $${2 * i + 2})`).join(', ')}`,
+		);
 		expect(parameters).toEqual(many.flatMap((row) => [row.k, `[${row.k}]`]));
 		expect(
 			orm
@@ -1235,7 +1243,42 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 	});
 
 	it('keeps strings and objects in a json column', () => {
+		const adapter = createPgCompileOnlyAdapter({ model: jsonSchema.model });
 		for (const value of ['[1,2]', { a: [1] }]) {
+			const cell = { j: value } as never;
+			expect(
+				orm
+					.upsert('d')
+					.values({ k: 1, j: value } as never)
+					.onConflict(['k'])
+					.doNothing()
+					.dump().parameters,
+			).toEqual([1, value]);
+			expect(
+				orm.upsert('d').values({ k: 1 }).onConflict(['k']).doUpdate(cell).dump()
+					.parameters,
+			).toEqual([1, value]);
+			expect(
+				orm
+					.insert('d')
+					.values([
+						{ k: 1, j: value },
+						{ k: 2, j: value },
+					] as never)
+					.dump({ batchThreshold: 0 }).parameters,
+			).toEqual([
+				[1, 2],
+				[value, value],
+			]);
+			expect(
+				adapter.compileBatchUpdate({
+					type: 'batchUpdate',
+					table: 'd',
+					matchColumns: ['k'],
+					updates: [{ k: 1, jb: value }],
+					scalarSet: { j: value },
+				}).parameters,
+			).toEqual([[1], [value], value]);
 			expect(
 				orm
 					.insert('d')
@@ -1260,6 +1303,21 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 			orm
 				.insert('d')
 				.values({ k: 1, j: param(paramShaped) } as never)
+				.dump().parameters,
+		).toEqual([1, paramShaped]);
+		expect(
+			orm
+				.update('d')
+				.set({ j: param(paramShaped) } as never)
+				.where(eq('k', 1))
+				.dump().parameters,
+		).toEqual([paramShaped, 1]);
+		expect(
+			orm
+				.upsert('d')
+				.values({ k: 1, j: param(paramShaped) } as never)
+				.onConflict(['k'])
+				.doNothing()
 				.dump().parameters,
 		).toEqual([1, paramShaped]);
 		expect(
@@ -1381,6 +1439,16 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 		expect(refused(throwsString)).toThrow(
 			"Invalid insert: column 'jb': the array cannot be serialised as JSON (no JSON here); pass JSON text",
 		);
+		const symbolMessage = new Error('hidden');
+		Object.defineProperty(symbolMessage, 'message', { value: Symbol('m') });
+		const throwsSymbol = Object.assign([1], {
+			toJSON: () => {
+				throw symbolMessage;
+			},
+		});
+		expect(refused(throwsSymbol)).toThrow(
+			"Invalid insert: column 'jb': the array cannot be serialised as JSON (Symbol(m)); pass JSON text",
+		);
 		for (const value of [throwsBare, throwsUnreadable])
 			expect(refused(value)).toThrow(
 				"Invalid insert: column 'jb': the array cannot be serialised as JSON (a value that cannot be shown); pass JSON text",
@@ -1488,6 +1556,14 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 				[{ type: 'jsonb', originalDbType: 'app.jsonb' }, 'app.jsonb'],
 				[{ type: 'jsonb', originalDbType: '"JsonB"' }, '"JsonB"'],
 				[{ type: 'json', originalDbType: 'text' }, 'text'],
+				[
+					{
+						type: 'jsonb',
+						originalDbType: 'jsonb',
+						originalDbTypeSchema: ' pg_catalog ',
+					},
+					' pg_catalog .jsonb',
+				],
 			];
 			for (const [column, declared] of refused)
 				expect(() => insertParams(column), JSON.stringify(column)).toThrow(

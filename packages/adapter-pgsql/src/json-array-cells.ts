@@ -68,7 +68,7 @@ export function isCatalogJsonTypeName(declared: string): boolean {
 export function jsonArrayDisposition(column: ColumnIR): JsonArrayDisposition {
 	if (column.type !== 'json' && column.type !== 'jsonb') return KEEP;
 	const declared = column.originalDbType?.trim() ?? '';
-	const structural = column.originalDbTypeSchema?.trim() || undefined;
+	const structural = column.originalDbTypeSchema || undefined;
 	if (declared.endsWith('[]')) return KEEP;
 	const identity = declared === '' ? undefined : typeIdentity(declared);
 	if (identity?.name.startsWith('_')) return KEEP;
@@ -92,7 +92,7 @@ export function jsonArrayDisposition(column: ColumnIR): JsonArrayDisposition {
 /** The reason a serialiser threw, readable whatever was thrown. */
 function thrownReason(thrown: unknown): string {
 	try {
-		return thrown instanceof Error ? thrown.message : String(thrown);
+		return thrown instanceof Error ? String(thrown.message) : String(thrown);
 	} catch {
 		return 'a value that cannot be shown';
 	}
