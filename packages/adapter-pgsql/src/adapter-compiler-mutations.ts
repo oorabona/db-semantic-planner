@@ -99,10 +99,12 @@ import { unwrapParamIntent } from './param-intent.js';
 import {
 	finalizeEnvelope,
 	fromAstProjection,
+	type OutputProjection,
 	type ProjectionEnvelope,
 	preserveOneToOne,
 } from './projection-envelope.js';
 import { MAX_DEPTH_LIMIT } from './recursive/cte-compiler.js';
+import { resolveRelationTarget } from './relation-target-projection.js';
 import {
 	compileResolvedCondition,
 	compileResolvedExpression,
@@ -165,6 +167,8 @@ function assertParameterLimit(
 type SourceCteFragment = {
 	readonly ast: Node;
 	readonly parameters: readonly unknown[];
+	/** The CTE's output columns, when its projection is known. */
+	readonly outputs?: ReadonlyMap<string, OutputProjection>;
 };
 
 function compileSourceQueryCte(
@@ -173,6 +177,8 @@ function compileSourceQueryCte(
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
 ): SourceCteFragment {
+	// The CTE name is refused before anything is derived from the source.
+	validateIdentifier(emittedBindName(queryLocal(sourceName)), 'alias');
 	const model = deps.model;
 	const sourcePlan = planFn(sourceQuery, model, {
 		dialectCapabilities: deps.dialectCapabilities ?? POSTGRESQL_CAPABILITIES,
@@ -181,6 +187,9 @@ function compileSourceQueryCte(
 	return {
 		ast: requireStatementAst(source, `the source query '${sourceName}'`),
 		parameters: source.parameters,
+		...(source.projection.kind === 'known' && {
+			outputs: source.projection.outputs,
+		}),
 	};
 }
 
@@ -908,6 +917,65 @@ export function compileInsert(
 // compileInsertFrom
 // ============================================================================
 
+type BindingInsertColumn = {
+	/** The target column, and the binding column's logical name. */
+	readonly name: string;
+	/** The binding CTE's output column the value is read from. */
+	readonly source: SqlIdentifier;
+};
+
+/**
+ * The columns an insert-from or upsert-from inserts when its source is a
+ * read binding and no column list is given (#1139): the binding CTE's
+ * output columns, as its projection records them, each inserted into the
+ * target column of the same logical name and read from the label the CTE
+ * emits: the source CTE compiled here, or the binding already materialized
+ * by an NQL program. A projected column the target table does not have is
+ * refused by name. Undefined when the source is a table or a runtime binding,
+ * or when the binding's outputs are unknown.
+ */
+function bindingInsertColumns(
+	intent: InsertFromIntent | UpsertFromIntent,
+	deps: AdapterCompilerDeps,
+	operation: 'insert' | 'upsert',
+	sourceCte: SourceCteFragment | undefined,
+): BindingInsertColumn[] | undefined {
+	if (intent.columns !== undefined || intent.sourceQuery === undefined)
+		return undefined;
+	const outputs =
+		sourceCte !== undefined
+			? [...(sourceCte.outputs?.values() ?? [])].map((output) => ({
+					logicalKey: output.logicalKey,
+					outputKey: queryLocal(output.outputKey),
+					source: output.source,
+				}))
+			: [
+					...(resolveRelationTarget(
+						queryLocal(intent.source),
+						deps,
+					).outputs?.values() ?? []),
+				];
+	if (outputs.length === 0) return undefined;
+	const columns: BindingInsertColumn[] = [];
+	for (const output of outputs) {
+		if (output.source.kind === 'ambiguous') return undefined;
+		columns.push({ name: output.logicalKey, source: output.outputKey });
+	}
+	const target = deps.model.getTable(intent.table);
+	if (target) {
+		const known = new Set(target.columns.map((c) => c.name));
+		const missing = columns
+			.map((column) => column.name)
+			.filter((name) => !known.has(name));
+		if (missing.length > 0)
+			throw new InvalidOperationError(
+				operation,
+				`${operation}-from source '${intent.source}' projects ${missing.map((m) => `'${m}'`).join(', ')}, which table '${intent.table}' does not have`,
+			);
+	}
+	return columns;
+}
+
 /**
  * Compile an insert-from intent to executable SQL (NQL-ALIGN).
  * INSERT INTO target (cols) SELECT cols FROM source WHERE ... LIMIT ... RETURNING ...
@@ -945,19 +1013,27 @@ export function compileInsertFrom(
 		{ ...deps, ...(bindingNames !== undefined && { bindingNames }) },
 		intent.source,
 	);
+	const bindingColumns = bindingInsertColumns(
+		intent,
+		deps,
+		'insert',
+		sourceCte,
+	);
+	const bindingSources = new Map(
+		bindingColumns?.map((column) => [column.name, column.source]),
+	);
+	const insertColumns =
+		intent.columns ?? bindingColumns?.map((column) => column.name);
 	const config: InsertFromConfig = {
 		targetTable: declaredMutationTable(deps, intent.table),
 		targetTableMetadata: declaredMutationTableMetadata(deps, intent.table),
 		source: sourceBinding,
-		...(intent.columns && {
-			columns: intent.columns.map((column) => ({
+		...(insertColumns && {
+			columns: insertColumns.map((column) => ({
 				target: declaredMutationColumn(deps, intent.table, column),
-				source: mutationSourceColumn(
-					deps,
-					sourceBinding,
-					intent.source,
-					column,
-				),
+				source:
+					bindingSources.get(column) ??
+					mutationSourceColumn(deps, sourceBinding, intent.source, column),
 				targetAddress: declaredMutationColumnAddress(
 					deps,
 					intent.table,
@@ -1552,10 +1628,21 @@ export function compileUpsertFrom(
 			'upsert-from columns must name at least one column; omit columns to insert every column of the target',
 		);
 	// Derive columns from model if not explicitly specified (needed for ON CONFLICT SET)
-	let columns: string[] | undefined;
+	const bindingColumns = bindingInsertColumns(
+		intent,
+		deps,
+		'upsert',
+		sourceCte,
+	);
+	const bindingSources = new Map(
+		bindingColumns?.map((column) => [column.name, column.source]),
+	);
+	let columns: string[] | undefined = bindingColumns?.map(
+		(column) => column.name,
+	);
 	if (intent.columns) {
 		columns = [...intent.columns];
-	} else {
+	} else if (columns === undefined) {
 		const targetTable = deps.model.getTable(intent.table);
 		if (targetTable) {
 			columns = targetTable.columns.map((c) => c.name);
@@ -1579,12 +1666,9 @@ export function compileUpsertFrom(
 		...(columns && {
 			columns: columns.map((column) => ({
 				target: declaredMutationColumn(deps, intent.table, column),
-				source: mutationSourceColumn(
-					deps,
-					sourceBinding,
-					intent.source,
-					column,
-				),
+				source:
+					bindingSources.get(column) ??
+					mutationSourceColumn(deps, sourceBinding, intent.source, column),
 				targetAddress: declaredMutationColumnAddress(
 					deps,
 					intent.table,

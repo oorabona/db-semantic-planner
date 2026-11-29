@@ -1479,7 +1479,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 				options,
 			);
 			expect({ sql: compiled.sql, params: compiled.parameters }).toEqual({
-				sql: 'WITH ids AS (SELECT users.id FROM users) INSERT INTO singles SELECT * FROM ids WHERE abs((SELECT count(*) FROM ids AS ids_1)) > $1',
+				sql: 'WITH ids AS (SELECT users.id FROM users) INSERT INTO singles (id) SELECT ids.id AS id FROM ids WHERE abs((SELECT count(*) FROM ids AS ids_1)) > $1',
 				params: [0],
 			});
 		});
@@ -2926,7 +2926,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					{ model: db.model },
 				),
 			{
-				sql: 'WITH ids AS (SELECT users.id FROM users) INSERT INTO singles SELECT * FROM ids WHERE (SELECT ids_1.* FROM ids AS ids_1 LIMIT 1) > $1',
+				sql: 'WITH ids AS (SELECT users.id FROM users) INSERT INTO singles (id) SELECT ids.id AS id FROM ids WHERE (SELECT ids_1.* FROM ids AS ids_1 LIMIT 1) > $1',
 				params: [0],
 			},
 		],
@@ -2944,7 +2944,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					{ model: db.model },
 				),
 			{
-				sql: 'WITH ids AS (SELECT users.id FROM users) INSERT INTO singles SELECT * FROM ids WHERE (SELECT ids_1.* FROM ids AS ids_1) > $1',
+				sql: 'WITH ids AS (SELECT users.id FROM users) INSERT INTO singles (id) SELECT ids.id AS id FROM ids WHERE (SELECT ids_1.* FROM ids AS ids_1) > $1',
 				params: [0],
 			},
 		],
@@ -3344,7 +3344,7 @@ users | select id, (posts | select count(*)) as n`.dump() as {
 					{ model: db.model },
 				),
 			{
-				sql: 'WITH ids AS (SELECT users.id FROM users) INSERT INTO singles SELECT * FROM ids WHERE (SELECT ids_1.id FROM ids AS ids_1 ORDER BY ids_1.id DESC LIMIT 1) > $1',
+				sql: 'WITH ids AS (SELECT users.id FROM users) INSERT INTO singles (id) SELECT ids.id AS id FROM ids WHERE (SELECT ids_1.id FROM ids AS ids_1 ORDER BY ids_1.id DESC LIMIT 1) > $1',
 				params: [0],
 			},
 		],
@@ -3400,7 +3400,7 @@ users | select id, (posts | select count(*)) as n`.dump() as {
 					{ model: db.model },
 				),
 			{
-				sql: 'WITH ids AS (SELECT users.id FROM users) INSERT INTO singles SELECT * FROM ids WHERE (SELECT ids_1.id FROM ids AS ids_1 GROUP BY ids_1.id LIMIT 1) > $1',
+				sql: 'WITH ids AS (SELECT users.id FROM users) INSERT INTO singles (id) SELECT ids.id AS id FROM ids WHERE (SELECT ids_1.id FROM ids AS ids_1 GROUP BY ids_1.id LIMIT 1) > $1',
 				params: [0],
 			},
 		],
@@ -3456,7 +3456,7 @@ users | select id, (posts | select count(*)) as n`.dump() as {
 					{ model: db.model },
 				),
 			{
-				sql: 'WITH ids AS (SELECT users.id FROM users) INSERT INTO singles SELECT * FROM ids WHERE (SELECT DISTINCT ON (id) ids_1.id FROM ids AS ids_1 LIMIT 1) > $1',
+				sql: 'WITH ids AS (SELECT users.id FROM users) INSERT INTO singles (id) SELECT ids.id AS id FROM ids WHERE (SELECT DISTINCT ON (id) ids_1.id FROM ids AS ids_1 LIMIT 1) > $1',
 				params: [0],
 			},
 		],

@@ -2,7 +2,14 @@
  * Mutation Compiler Tests
  */
 
-import { exists, notExists, param, ref, schema as schemaFn } from '@dbsp/core';
+import {
+	createOrm,
+	exists,
+	notExists,
+	param,
+	ref,
+	schema as schemaFn,
+} from '@dbsp/core';
 import type { Node } from '@pgsql/types';
 import { describe, expect, it } from 'vitest';
 import { createDeclaredNameResolver } from '../declared-name-resolver.js';
@@ -1084,5 +1091,195 @@ describe('batch INSERT/UPSERT strategy for cells unnest cannot carry (#1096)', (
 		).toThrow(
 			'Invalid insert: insert: batch requires 65538 parameters, exceeding PostgreSQL limit 65535',
 		);
+	});
+});
+
+// ============================================================================
+// #1139: insert/upsert from a binding inserts the binding's columns
+// ============================================================================
+
+describe('insert-from and upsert-from a binding (#1139)', () => {
+	const adapter = createPgCompileOnlyAdapter({
+		model: schemaFn({
+			users: { id: 'integer', name: 'text', email: 'text' },
+			archived_users: { id: 'integer', name: 'text', email: 'text' },
+			posts: { id: 'integer', title: 'text' },
+		}).model,
+	});
+	const bound = (fields: string[]) => ({
+		type: 'select' as const,
+		from: 'users',
+		select: { type: 'fields' as const, fields },
+	});
+
+	it('inserts only the columns the binding projects', () => {
+		expect(
+			adapter.compileInsertFrom({
+				type: 'insert_from',
+				table: 'archived_users',
+				source: 'ids',
+				sourceQuery: bound(['id']),
+			}).sql,
+		).toBe(
+			'WITH ids AS (SELECT users.id FROM users) INSERT INTO archived_users (id) SELECT ids.id AS id FROM ids',
+		);
+		expect(
+			adapter.compileUpsertFrom({
+				type: 'upsert_from',
+				table: 'archived_users',
+				source: 'ids',
+				sourceQuery: bound(['id', 'name']),
+				conflictColumns: ['id'],
+			}).sql,
+		).toBe(
+			'WITH ids AS (SELECT users.id, users.name FROM users) INSERT INTO archived_users (id, name) SELECT ids.id AS id, ids.name AS name FROM ids ON CONFLICT (id) DO UPDATE SET name = excluded.name',
+		);
+	});
+
+	it('names an aliased expression column of the binding', () => {
+		const sql = adapter.compileInsertFrom({
+			type: 'insert_from',
+			table: 'archived_users',
+			source: 'ids',
+			sourceQuery: {
+				type: 'select',
+				from: 'users',
+				select: {
+					type: 'expressions',
+					columns: [
+						{ kind: 'column', column: 'id' },
+						{
+							kind: 'function',
+							name: 'lower',
+							args: [{ kind: 'column', column: 'name' }],
+							as: 'name',
+						},
+					],
+				},
+			},
+		}).sql;
+		expect(sql.slice(sql.indexOf('INSERT'))).toBe(
+			'INSERT INTO archived_users (id, name) SELECT ids.id AS id, ids.name AS name FROM ids',
+		);
+	});
+
+	it('refuses a binding column the target does not have', () => {
+		expect(() =>
+			adapter.compileInsertFrom({
+				type: 'insert_from',
+				table: 'posts',
+				source: 'ids',
+				sourceQuery: bound(['id', 'email']),
+			}),
+		).toThrow(
+			"Invalid insert: insert-from source 'ids' projects 'email', which table 'posts' does not have",
+		);
+		expect(() =>
+			adapter.compileUpsertFrom({
+				type: 'upsert_from',
+				table: 'posts',
+				source: 'ids',
+				sourceQuery: bound(['id', 'email']),
+				conflictColumns: ['id'],
+			}),
+		).toThrow(
+			"Invalid upsert: upsert-from source 'ids' projects 'email', which table 'posts' does not have",
+		);
+	});
+
+	it('keeps a table source inserting every column', () => {
+		expect(
+			adapter.compileInsertFrom({
+				type: 'insert_from',
+				table: 'archived_users',
+				source: 'users',
+			}).sql,
+		).toBe('INSERT INTO archived_users SELECT * FROM users');
+	});
+
+	it('names every missing binding column in the refusal', () => {
+		expect(() =>
+			adapter.compileInsertFrom({
+				type: 'insert_from',
+				table: 'posts',
+				source: 'ids',
+				sourceQuery: bound(['id', 'email', 'name']),
+			}),
+		).toThrow(
+			"Invalid insert: insert-from source 'ids' projects 'email', 'name', which table 'posts' does not have",
+		);
+	});
+
+	describe('through orm.nql', () => {
+		const nqlSchema = schemaFn({
+			users: { id: 'integer', name: 'text' },
+			src: {
+				id: 'integer',
+				createdAt: 'text',
+				authorId: ref('users', { as: 'author' }),
+			},
+			dst: { id: 'integer', createdAt: 'text', authorId: 'integer' },
+			narrow: { id: 'integer', createdAt: 'text' },
+		});
+		const nqlOrm = (dbCasing: 'preserve' | 'snake_case') =>
+			createOrm({
+				model: nqlSchema.model,
+				adapter: createPgCompileOnlyAdapter({
+					model: nqlSchema.model,
+					dbCasing,
+				}),
+			});
+		const insertTail = (sql: string) => sql.slice(sql.indexOf('INSERT'));
+
+		it('reads each binding column by the label its CTE emits', () => {
+			const sql = nqlOrm('snake_case').nql`src | select id, createdAt | bind b
+insert into narrow from b`.dump().sql;
+			expect(sql).toBe(
+				'WITH b AS (SELECT src.id, src.created_at FROM src) INSERT INTO narrow (id, created_at) SELECT b.id AS id, b.created_at AS created_at FROM b',
+			);
+		});
+
+		it('inserts a repeated binding column once', () => {
+			const sql = nqlOrm('preserve').nql`src | select id, id | bind b
+insert into narrow from b`.dump().sql;
+			expect(insertTail(sql)).toBe(
+				'INSERT INTO narrow (id) SELECT b.id AS id FROM b',
+			);
+		});
+
+		it('inserts the columns of a binding without a projection', () => {
+			const sql = nqlOrm('preserve').nql`src | where id > 0 | bind b
+insert into dst from b`.dump().sql;
+			expect(insertTail(sql)).toBe(
+				'INSERT INTO dst (id, "createdAt", "authorId") SELECT b.id AS id, b."createdAt" AS "createdAt", b."authorId" AS "authorId" FROM b',
+			);
+			expect(
+				() =>
+					nqlOrm('preserve').nql`src | bind b
+upsert into narrow on id from b`.dump().sql,
+			).toThrow(
+				"Invalid upsert: upsert-from source 'b' projects 'authorId', which table 'narrow' does not have",
+			);
+		});
+
+		it('refuses a relation column projected with its default label', () => {
+			expect(
+				() =>
+					nqlOrm('preserve').nql`src | select id, author.name | flat | bind b
+upsert into dst on id from b`.dump().sql,
+			).toThrow(
+				"Invalid upsert: upsert-from source 'b' projects 'author.name', which table 'dst' does not have",
+			);
+		});
+
+		it('refuses an upsert-from whose binding projects only the conflict column', () => {
+			expect(
+				() =>
+					nqlOrm('preserve').nql`src | select id | bind b
+upsert into narrow on id from b`.dump().sql,
+			).toThrow(
+				'Invalid upsert: upsert-from has nothing to update: every column this statement inserts is a conflict column; for rows without conflicts use insert-from with a source projecting the target columns, or the fluent builder with doNothing()',
+			);
+		});
 	});
 });
