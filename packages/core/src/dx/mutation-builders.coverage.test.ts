@@ -1157,3 +1157,27 @@ describe('builder argument copies', () => {
 		]);
 	});
 });
+
+describe('row copies keep every column', () => {
+	it('keeps a column named __proto__ as a column', async () => {
+		const protoSchema = schema({
+			t: JSON.parse('{"id":"integer","__proto__":"string"}'),
+		});
+		const { adapter, compiled } = makeRecordingAdapter();
+		const orm = createOrm({ schema: protoSchema, adapter });
+		const row = JSON.parse('{"id":1,"__proto__":"x"}');
+
+		await orm.insert('t').values(row).execute();
+
+		expect(Object.keys(compiled.at(-1).intent.values[0])).toEqual([
+			'id',
+			'__proto__',
+		]);
+		expect(
+			Object.getOwnPropertyDescriptor(
+				compiled.at(-1).intent.values[0],
+				'__proto__',
+			)?.value,
+		).toBe('x');
+	});
+});

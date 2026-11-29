@@ -319,14 +319,14 @@ Aggregate methods, including `count()`, modify the builder. They are materialize
 | `batchUpdate` | The rows array of `batchSet()`, match keys included (always `'bulk'`) |
 | `delete`, `insert_from`, `upsert_from` | None |
 
-An NQL tag mutation's cells are `{ kind: 'param', value }` objects.
+In an NQL tag mutation, an interpolated value (`${value}`) is a `{ kind: 'param', value }` cell; a literal written in the statement is the plain value (or the form the NQL compiler gives it).
 
 ### Changing written values in `beforeMutation`
 
-A `beforeMutation` hook may change only `data` — by returning a context with new `data` or by editing `data` in place — and may set `correlationId`. The statement executes the values the hooks leave, and `afterMutation`, `observeAfterMutation` and `onError` receive the executed intent.
+A `beforeMutation` hook may change only `data` — by returning a context with new `data` or by editing `data` in place — and may set `correlationId`. The statement executes the values the hooks leave, and `afterMutation` and `observeAfterMutation` receive the executed intent. `onError` receives the intent of the last accepted values: the one that was compiled when the failure came after compilation, and the one the statement would have executed when a `beforeMutation` hook failed.
 
-- Returned values pass the checks of the method that writes them: `values()` for insert and upsert (non-empty rows, declared columns, the same keys on every upsert row, value coercion), `set()` plus the at-least-one-field rule for an update, and `batchSet()` for a batch (every row carries the match keys, every row has the same keys). A one-element rows array is normalised to its row.
-- Any other changed key — `intent`, `schemaName`, `cardinality` that does not match the returned `data`, an extra key such as `returning`, an after-mutation field such as `sql` — is refused by name with an `InvalidOperationError`. A hook therefore cannot add or drop a WHERE predicate: scoping an UPDATE or DELETE stays the caller's `where()`.
+- Returned values pass the checks of the method that writes them: `values()` for insert and upsert (non-empty rows, declared columns, the same keys on every upsert row, value coercion), `set()` plus the at-least-one-field rule for an update, and `batchSet()` for a batch (every row carries the match keys, every row has the same keys). For insert and upsert, a one-element rows array is normalised to its row; a batch keeps its rows array.
+- Any other changed key — `intent`, `schemaName`, `cardinality` that does not match the returned `data`, an extra key such as `returning`, an after-mutation field such as `sql` — is refused by name with an `InvalidOperationError`, so a returned context cannot add or drop a WHERE predicate: scoping an UPDATE or DELETE stays the caller's `where()`. The intent a hook receives is frozen at the top level; editing the objects inside it (the WHERE tree, conflict targets, match columns) is unsupported.
 - A fluent upsert's `doUpdate(set)` keeps its own assignments; `doUpdate()` without arguments derives them from the accepted row. An NQL upsert has a single row, which feeds both its insert and its conflict branch.
 - In an NQL tag mutation, a changed cell must be a plain value or a `{ kind: 'param', value }` cell whose value is a valid interpolation (`undefined`, `NaN` and `Infinity` are refused, `null` binds SQL `NULL`); an expression value is refused.
 - A refused return or a throwing hook goes to `onHookError`. With `'continue'`, the next hook and the statement receive the last accepted values, and the hook's edits to its `data` containers (rows, `set`, NQL `param` cells) are discarded; edits inside other cell objects (a JSON value, a `Date`) are not rolled back. In-place changes to any other object a hook receives are unsupported.
@@ -361,7 +361,7 @@ void __stampHooks;
 
 ### Concurrency and re-entrancy
 
-Each operation runs its own hooks, including operations running concurrently on the same ORM. A query or mutation issued from inside a hook — awaited, or scheduled from it with a timer — skips the hooks of the same store, so a hook cannot recurse into itself. Two ORMs created from one manager frozen with `.freeze()` share a store; two ORMs created from the same unfrozen manager each get their own.
+Each fluent query terminal, `stream()`, fluent mutation and NQL tag mutation runs its own hooks, including when operations run concurrently on the same ORM. A query or mutation issued from inside a hook — awaited, or scheduled from it with a timer — skips the hooks of the same store, so a hook cannot recurse into itself. Two ORMs created from one manager frozen with `.freeze()` share a store; two ORMs created from the same unfrozen manager each get their own.
 
 ### NQL tag mutations
 

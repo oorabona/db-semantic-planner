@@ -529,14 +529,16 @@ function copyCell(cell: unknown): unknown {
 /** A `{ kind: 'param', value }` document (an NQL cell), not a branded DX expression. */
 function isPlainParamCell(cell: unknown): boolean {
 	return (
-		isParamIntent(cell) && Object.getPrototypeOf(cell) === Object.prototype
+		isParamIntent(cell) &&
+		[Object.prototype, null].includes(Object.getPrototypeOf(cell))
 	);
 }
 
 function copyRow(row: Record<string, unknown>): Record<string, unknown> {
-	const copy: Record<string, unknown> = {};
-	for (const key of Object.keys(row)) copy[key] = copyCell(row[key]);
-	return copy;
+	// Own data properties, so a column named `__proto__` stays a column.
+	return Object.fromEntries(
+		Object.keys(row).map((key) => [key, copyCell(row[key])]),
+	);
 }
 
 function copyWrittenValues(values: WrittenValues): WrittenValues {
@@ -725,8 +727,12 @@ function createMutationHookAcceptance(
 				const { columns, rowKeys } = assertNonEmptyMutationRows(op, rows);
 				assertMutationPayloadColumns(op, ctx.model, ctx.table, columns);
 				const coerced = (rows as readonly Record<string, unknown>[]).map(
+					// NQL cells are copied before they are checked, so the checked
+					// values are the executed ones.
 					(row, index) =>
-						ctx.nql ? row : coerceMutationValues(row, op, rowKeys[index]),
+						ctx.nql
+							? copyRow(row)
+							: coerceMutationValues(row, op, rowKeys[index]),
 				);
 				if (ctx.nql)
 					assertNqlCells(
@@ -747,7 +753,9 @@ function createMutationHookAcceptance(
 					ctx.table,
 					Object.keys(data),
 				);
-				const coerced = ctx.nql ? data : coerceMutationValues(data, 'update');
+				const coerced = ctx.nql
+					? copyRow(data)
+					: coerceMutationValues(data, 'update');
 				if (ctx.nql)
 					assertNqlCells(
 						'update',
@@ -774,13 +782,16 @@ function createMutationHookAcceptance(
 					},
 				);
 				assertMutationPayloadColumns('update', ctx.model, ctx.table, columns);
+				const batchRows = (data as readonly Record<string, unknown>[]).map(
+					copyRow,
+				);
 				if (ctx.nql)
 					assertNqlCells(
 						'update',
-						data as readonly Record<string, unknown>[],
+						batchRows,
 						accepted as readonly Record<string, unknown>[] | undefined,
 					);
-				return copyWrittenValues(data as readonly Record<string, unknown>[]);
+				return batchRows;
 			}
 			default:
 				return refuseKey('data');
@@ -792,19 +803,24 @@ function createMutationHookAcceptance(
 		executedIntent: intentOf,
 		correlationId: () => correlationId,
 		accept(returned, received) {
+			// Every own enumerable key, symbols included.
+			const ownEnumerable = (o: object) =>
+				Reflect.ownKeys(o).filter((k) =>
+					Object.prototype.propertyIsEnumerable.call(o, k),
+				);
 			const keys = new Set([
-				...Object.keys(returned),
-				...Object.keys(received),
+				...ownEnumerable(returned),
+				...ownEnumerable(received),
 			]);
 			for (const key of keys) {
-				if (HOOK_WRITABLE_KEYS.has(key)) continue;
+				if (typeof key === 'string' && HOOK_WRITABLE_KEYS.has(key)) continue;
 				if (
 					!Object.is(
-						(returned as Record<string, unknown>)[key],
-						(received as Record<string, unknown>)[key],
+						(returned as Record<PropertyKey, unknown>)[key],
+						(received as Record<PropertyKey, unknown>)[key],
 					)
 				)
-					refuseKey(key);
+					refuseKey(String(key));
 			}
 			let next = accepted;
 			if (!hasWrittenValues(intent)) {
@@ -820,8 +836,10 @@ function createMutationHookAcceptance(
 				returned.cardinality !== derived
 			)
 				refuseKey('cardinality');
+			// Read everything first: a failing read leaves the accepted state as is.
+			const nextCorrelationId = returned.correlationId;
 			accepted = next;
-			correlationId = returned.correlationId;
+			correlationId = nextCorrelationId;
 			return candidate();
 		},
 	};

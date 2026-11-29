@@ -925,6 +925,48 @@ describe('NQL beforeMutation written values', () => {
 		expect(nulled.statements[0]!.parameters).toEqual([null]);
 	});
 
+	it('executes the NQL cell values it checked', async () => {
+		let reads = 0;
+		const { orm, statements } = recordingNqlOrm(
+			before((ctx) => {
+				const data = { ...(ctx.data as Record<string, unknown>) };
+				Object.defineProperty(data, 'name', {
+					enumerable: true,
+					get: () => (reads++ === 0 ? 'checked' : Number.NaN),
+				});
+				return { ...ctx, data };
+			}),
+		);
+
+		await orm.nql<unknown>`insert into users set name = ${'caller'}`.run();
+
+		expect(statements[0]!.parameters).toEqual(['checked']);
+	});
+
+	it('discards a failed hook edit of a null-prototype param cell under continue', async () => {
+		const { orm, statements } = recordingNqlOrm(
+			createHookManager()
+				.beforeMutation(((
+					ctx: MutationHookContext<Record<string, unknown>>,
+				) => {
+					const cell = Object.assign(Object.create(null), {
+						kind: 'param',
+						value: 'first',
+					});
+					return { ...ctx, data: { name: cell } };
+				}) as never)
+				.beforeMutation(((ctx: MutationHookContext<Record<string, Cell>>) => {
+					(ctx.data as Record<string, Cell>).name!.value = 'failed';
+					throw new Error('hook failed');
+				}) as never),
+			() => 'continue',
+		);
+
+		await orm.nql<unknown>`insert into users set name = ${'caller'}`.run();
+
+		expect(statements[0]!.parameters).toEqual(['first']);
+	});
+
 	it('refuses an expression value in NQL beforeMutation data', async () => {
 		const { orm, statements, compile } = recordingNqlOrm(
 			before((ctx) => ({

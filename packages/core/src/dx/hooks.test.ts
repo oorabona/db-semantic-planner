@@ -2955,6 +2955,41 @@ describe('beforeMutation refusals', () => {
 		expectNothingCompiled(rec);
 	});
 
+	it('refuses a changed symbol key in a beforeMutation return', async () => {
+		const meta = Symbol('meta');
+		await refused(
+			(ctx) => ({ ...ctx, [meta]: 1 }),
+			insertU1,
+			keyMessage('Symbol(meta)'),
+		);
+	});
+
+	it('keeps the accepted values when reading a return fails under continue', async () => {
+		const rec = createRecordingMutationAdapter();
+		const onHookError = vi.fn(() => 'continue' as const);
+		const hooks = createHookManager().beforeMutation(((ctx: MutCtx) => {
+			const returned = {
+				...ctx,
+				data: { ...(ctx.data as Row), email: 'failed' },
+			};
+			Object.defineProperty(returned, 'correlationId', {
+				enumerable: true,
+				get() {
+					throw new Error('unreadable');
+				},
+			});
+			return returned;
+		}) as never);
+
+		await mutationOrm(rec.adapter, hooks, { onHookError })
+			.insert('users')
+			.values({ id: 'u1', name: 'a', email: 'caller' })
+			.execute();
+
+		expect(onHookError).toHaveBeenCalledOnce();
+		expect(rec.statements[0]!.parameters).toEqual(['u1', 'a', 'caller']);
+	});
+
 	it('refuses a beforeMutation schemaName change', async () => {
 		await refused(
 			(ctx) => ({ ...ctx, schemaName: 'other' }),

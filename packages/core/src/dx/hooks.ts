@@ -89,8 +89,9 @@ export type MutationOperation =
  * `data` holds the written values: for `insert` and `upsert` the row, or the
  * rows array when there are several; for `update` the `set` object; for
  * `batchUpdate` the rows array (match keys included); `delete`,
- * `insert_from` and `upsert_from` have no `data`. An NQL tag mutation's cells
- * are `{ kind: 'param', value }` objects. A `beforeMutation` hook may change
+ * `insert_from` and `upsert_from` have no `data`. In an NQL tag mutation an
+ * interpolated value is a `{ kind: 'param', value }` cell and a literal is the
+ * plain value. A `beforeMutation` hook may change
  * only `data` and `correlationId` (see {@link BeforeMutationHook}).
  */
 export type MutationHookContext<T = unknown> = {
@@ -159,8 +160,10 @@ export type AfterQueryHook = <R>(
  * edited in place) and `correlationId`. The returned values pass the checks of
  * the method that writes them (`values()`, `set()`, `batchSet()`), and the
  * statement executes them. Any other changed key (`intent`, `schemaName`, an
- * extra key …) is refused by name, so a hook cannot add a WHERE predicate.
- * A hook that fails has its edits to its `data` containers discarded.
+ * extra key …) is refused by name, so a returned context cannot add a WHERE
+ * predicate. The intent is frozen at the top level; editing objects inside it
+ * is unsupported. A hook that fails has its edits to its `data` containers
+ * discarded.
  */
 export type BeforeMutationHook = <T>(
 	ctx: MutationHookContext<T>,
