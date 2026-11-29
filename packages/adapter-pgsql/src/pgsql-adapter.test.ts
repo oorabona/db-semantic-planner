@@ -1742,8 +1742,11 @@ describe('PgAdapter', () => {
 			const replayBytes = vi.mocked(client.query).mock
 				.calls[2]?.[1] as unknown as unknown[];
 			expect(Buffer.isBuffer(replayBytes[0])).toBe(true);
-			expect(replayBytes[0]).not.toBe(bytes);
-			expect(replayBytes[0]).toEqual(bytes);
+			// Identity and bytes are compared directly: toEqual(), and not.toBe()
+			// when it prepares its message, walk the 262,144 elements one by one,
+			// which took almost all of this test's time (#1019).
+			expect(replayBytes[0] === bytes).toBe(false);
+			expect((replayBytes[0] as Buffer).equals(bytes)).toBe(true);
 		});
 
 		it.each([
