@@ -854,6 +854,20 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 			'SELECT posts.id, 3 AS low, 4 AS high FROM posts UNION (SELECT posts.id, 1, 2 FROM posts UNION SELECT posts.id, 5 AS low, 6 AS high FROM posts)',
 		);
 	});
+	it('checks the final query of an NQL program with a binding', () => {
+		expect(() =>
+			nql(
+				'posts | select id | bind sel\nposts | where id in (sel) | select id, 1, 2',
+			).dump(),
+		).toThrow(refusal('?column?'));
+		expect(
+			nql(
+				'posts | select id | bind sel\nposts | where id in (sel) | select id, 1 as a, 2 as b',
+			).dump().sql,
+		).toBe(
+			'WITH sel AS (SELECT posts.id FROM posts) SELECT posts.id, 1 AS a, 2 AS b FROM posts WHERE posts.id = ANY (SELECT sel_subq_0.id FROM sel AS sel_subq_0)',
+		);
+	});
 	it('keeps a CTE body and a mutation source out of the check', () => {
 		expect(
 			nql('with x as (posts | select id, 1, 2) x | select id').dump().sql,

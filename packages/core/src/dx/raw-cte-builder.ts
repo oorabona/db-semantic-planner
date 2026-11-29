@@ -16,20 +16,22 @@
  * ```
  */
 
-import type {
-	Adapter,
-	CompiledQuery,
-	CteQueryIntent,
-	ExpressionIntent,
-	ModelIR,
-	OrderByIntent,
-	QueryIntent,
-	RawCteIntent,
-	SelectWithExpressionsIntent,
-	SortDirection,
-	WhereIntent,
+import {
+	type Adapter,
+	type CompiledQuery,
+	type CteQueryIntent,
+	type ExpressionIntent,
+	type ModelIR,
+	NotYetSupportedError,
+	type OrderByIntent,
+	type QueryIntent,
+	type RawCteIntent,
+	type SelectWithExpressionsIntent,
+	type SortDirection,
+	type WhereIntent,
 } from '@dbsp/types';
 import { executeCompiledQuery } from '../adapter.js';
+import { isBoundPayload } from '../intent-payload.js';
 import { getRelationalReadPolicy } from '../relational-read-plans.js';
 import {
 	andWhere,
@@ -45,15 +47,10 @@ import {
 } from './query-builder.js';
 import type { QueryBuilder } from './query-builder-types.js';
 import type { DefaultFilters, RefDefinition } from './schema.js';
+import { isSubqueryExpression } from './subquery-builder.js';
 import { NON_SUBQUERY_BUILDER_BRAND } from './symbols.js';
 import { type ColumnRef, isColumnRef } from './table-ref.js';
 import type { ColumnSpec } from './types.js';
-
-/**
- * Whether an outer entry reads another query at any depth: a scalar subquery,
- * an EXISTS or IN body, or any other node carrying a query body. Bound and
- * literal payloads are data and are not entered (#1095).
- */
 
 /**
  * Options for `orm.recursive()`.
@@ -89,6 +86,30 @@ export interface RecursiveDump {
  *
  * Obtain via `orm.recursive(name, options)`.
  */
+
+/**
+ * Whether an outer `columns()` or `orderBy()` leaf holds a subquery that carries
+ * no issued read policy. Those positions refuse it until the default-filter
+ * check reads the resolved query (#1153): the scan misses some reads there.
+ */
+function holdsUnissuedSubquery(node: unknown): boolean {
+	if (Array.isArray(node)) return node.some(holdsUnissuedSubquery);
+	if (typeof node !== 'object' || node === null) return false;
+	if (isSubqueryExpression(node)) return holdsUnissuedSubquery(node.intent);
+	const candidate = node as {
+		readonly kind?: unknown;
+		readonly type?: unknown;
+		readonly from?: unknown;
+	};
+	if (candidate.kind === 'param' || candidate.kind === 'literal') return false;
+	if (candidate.type === 'select' && typeof candidate.from === 'string')
+		return getRelationalReadPolicy(node as QueryIntent) === undefined;
+	const record = node as Readonly<Record<string, unknown>>;
+	return Object.entries(record).some(
+		([key, child]) =>
+			!isBoundPayload(record, key, child) && holdsUnissuedSubquery(child),
+	);
+}
 export class RawCteQueryBuilder<TResult = unknown> {
 	private readonly cteName: string;
 	private readonly rawCteIntent: RawCteIntent;
@@ -146,7 +167,14 @@ export class RawCteQueryBuilder<TResult = unknown> {
 	 */
 	private outerColumn(column: unknown): ExpressionIntent {
 		this.refuseColumnRef(column, 'columns');
-		return columnEntry(column, this.cteName);
+		const intent = columnEntry(column, this.cteName);
+		if (holdsUnissuedSubquery(intent))
+			throw new NotYetSupportedError(
+				'an unissued subquery',
+				'raw CTE column',
+				1153,
+			);
+		return intent;
 	}
 
 	private refuseColumnRef(leaf: unknown, helper: string): void {
@@ -173,6 +201,12 @@ export class RawCteQueryBuilder<TResult = unknown> {
 	orderBy(column: OrderByLeaf, direction: SortDirection = 'asc'): this {
 		this.refuseColumnRef(column, 'orderBy');
 		const clause: OrderByIntent = orderingOf(column, direction, undefined);
+		if ('expression' in clause && holdsUnissuedSubquery(clause.expression))
+			throw new NotYetSupportedError(
+				'an unissued subquery',
+				'raw CTE ordering',
+				1153,
+			);
 		this.outerOrderBy = [...(this.outerOrderBy ?? []), clause];
 		return this;
 	}
@@ -199,6 +233,9 @@ export class RawCteQueryBuilder<TResult = unknown> {
 	 * issued read policy is refused, as a step reading the CTE is: the outer
 	 * query is planned over a query-local source, where an unissued body has no
 	 * filter policy of its own. A builder issued by an ORM keeps its own policy.
+	 * The check is the default-filter scan, with that scan's bound: some reads it
+	 * does not mirror from the resolver compile unfiltered and some valid reads are
+	 * refused, until #1153 checks the resolved query instead.
 	 */
 	buildIntent(): CteQueryIntent {
 		const outerIntent: QueryIntent = {
@@ -286,7 +323,9 @@ export class RawCteQueryBuilder<TResult = unknown> {
 }
 
 /**
- * Create a RawCteQueryBuilder from named builder instances.
+ * Create a RawCteQueryBuilder from named builder instances. Without
+ * `defaultFilters` the outer query is checked against no filter, as after
+ * `withoutDefaultFilters()`; `orm.recursive()` passes the ORM's filters.
  */
 export function createRawCteBuilder<TResult = unknown>(
 	cteName: string,

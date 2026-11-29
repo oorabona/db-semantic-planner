@@ -1727,7 +1727,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 		// The count reads the target list the body emits, not the intent.
 		const single = (o: Orm) =>
 			o.select('singles' as never) as unknown as ReturnType<Orm['select']>;
-		/** A pseudoColumn no include covers is refused at planning (#1044). */
+		/** A pseudoColumn is refused at planning, whatever the includes (#1044). */
 		const pseudo = {
 			kind: 'pseudoColumn',
 			traversal: 'parent',
@@ -3531,6 +3531,19 @@ describe('toWhereIntent scalar bodies project one column (#1093)', () => {
 			'empty fields list',
 		],
 		[
+			'non-string field',
+			{
+				type: 'select',
+				from: 'posts',
+				select: {
+					type: 'fields',
+					fields: [{ a: 1 }] as unknown as string[],
+				},
+				limit: 1,
+			},
+			'non-string field element {"a":1}',
+		],
+		[
 			'empty field name',
 			{
 				type: 'select',
@@ -3589,7 +3602,9 @@ describe('toWhereIntent scalar bodies project one column (#1093)', () => {
 		},
 	);
 	it('refuses the same body in a mutation WHERE', () => {
-		const body = refusals[5]![1];
+		const body = refusals.find(
+			([name]) => name === 'aggregate beside fields',
+		)![1];
 		expect(() => o.delete('posts').where(compare(body)).dump()).toThrow(
 			reason('aggregate projection beside fields [id]'),
 		);
@@ -3622,7 +3637,9 @@ describe('toWhereIntent scalar bodies project one column (#1093)', () => {
 					.dump(),
 		],
 	] as const)('refuses the same body in a mutation value: %s', (_name, run) => {
-		const body = refusals[5]![1];
+		const body = refusals.find(
+			([name]) => name === 'aggregate beside fields',
+		)![1];
 		expect(() => run(body)).toThrow(
 			reason('aggregate projection beside fields [id]'),
 		);

@@ -534,6 +534,35 @@ describe('the left operand of @@@ (#1084)', () => {
 			expect(out(run())).toEqual(expected);
 		},
 	);
+	it('refuses an explicit qualifier.* that names no range the query reads', () => {
+		const refusal = "Qualifier 'title' is not visible in this query.";
+		expect(() =>
+			o
+				.select('posts')
+				.columns(['id', op('@@@', exprRef('title.*'), param('x')).as('m')])
+				.dump(),
+		).toThrow(refusal);
+		expect(() =>
+			o
+				.select('posts')
+				.columns(['id'])
+				.orderBy(op('@@@', exprRef('title.*'), param('x')))
+				.dump(),
+		).toThrow(refusal);
+		expect(() =>
+			o
+				.select('posts')
+				.columns([
+					'id',
+					fullTextSearch({
+						query: 'x',
+						fields: [{ name: 'title', boost: 1 }],
+						tableAlias: 'title',
+					}).as('m'),
+				])
+				.dump(),
+		).toThrow(refusal);
+	});
 	it('compiles a column on the left of @@@ in an upsert update value', () => {
 		expect(
 			out(
@@ -591,8 +620,10 @@ describe('the left operand of @@@ (#1084)', () => {
 					.asExpr('m'),
 			})
 			.dump();
-		expect(d.sql).toContain('posts_1.title @@@ $2');
-		expect(d.sql).not.toContain('"posts.title"');
+		expect(out(d)).toEqual([
+			'INSERT INTO posts (id, matched) VALUES ($1, (SELECT posts_1.title @@@ $2 AS m FROM posts AS posts_1 LIMIT 1))',
+			[1, 'x'],
+		]);
 	});
 	it.each([
 		[

@@ -284,7 +284,11 @@ export function expressionRelationBinding(
 	);
 }
 
-/** The relation binding a qualifier names, or `undefined` when it names no range. */
+/**
+ * The scope binding a qualifier names, or `undefined` when it names none. A
+ * binding may be a visible source the query does not read (an unread CTE);
+ * callers that need a read range check `queryRanges`.
+ */
 function resolvedExpressionRelationBinding(
 	qualifier: string,
 	ctx: ExpressionCompilerContext,
@@ -411,6 +415,8 @@ function assertQualifierNotAmbiguous(
 export function expressionWholeRowRef(
 	qualifier: string,
 	ctx: ExpressionCompilerContext,
+	/** Written `qualifier.*`: it must name a range the query reads. */
+	explicitStar = false,
 ): Node {
 	// A range is addressed as `qualifier.*`, never by its bare name, which
 	// PostgreSQL would bind to a same-named column first (#1145). A name that
@@ -427,6 +433,8 @@ export function expressionWholeRowRef(
 		)
 			? undefined
 			: resolved;
+	if (binding === undefined && explicitStar)
+		throw new Error(`Qualifier '${qualifier}' is not visible in this query.`);
 	return binding === undefined
 		? sqlColumnRef(queryLocal(qualifier))
 		: sqlColumnRefStar(binding.qualifier);

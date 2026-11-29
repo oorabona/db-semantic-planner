@@ -13,6 +13,7 @@ import {
 } from '@dbsp/types/internal';
 import type { WindowOver } from './handlers/types.js';
 import type { PlanDecision } from './plan-decision.js';
+import { escapeDiagnosticText } from './validate.js';
 
 // ============================================================================
 // Handler Type
@@ -365,7 +366,7 @@ export const EXPRESSION_HANDLERS: Record<string, SelectExpressionHandler> = {
 	pseudoColumn: (expr) => {
 		// The planner refuses pseudo-column projections; never drop one here.
 		throw new Error(
-			`Pseudo-column projection '${String(expr.as ?? expr.targetColumn)}' is not compiled; read the related rows with include() or a recursive traversal instead.`,
+			`Pseudo-column projection '${escapeDiagnosticText(String(expr.as ?? expr.targetColumn))}' is not compiled; read the related rows with include() or a recursive traversal instead.`,
 		);
 	},
 	arithmetic: (expr, rootTable, decisions) =>

@@ -835,6 +835,8 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 		'WITH RECURSIVE chain AS (SELECT categories.* FROM categories WHERE categories.parent_id = $1 UNION ALL SELECT chain.* FROM chain WHERE depth < $2) ';
 	const REFUSED =
 		"Default filter for table 'users' is not supported at raw CTE outer query";
+	const UNISSUED =
+		/^an unissued subquery in a raw CTE (column|ordering) is not supported yet \(#1153\)\.$/;
 	const out = (d: { sql: string; params: readonly unknown[] }) => [
 		d.sql,
 		d.params,
@@ -964,12 +966,12 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 			[1, 3],
 		]);
 	});
-	it('accepts outer column and ordering subqueries under the filter rule', () => {
+	it('refuses unissued subqueries in outer columns and orderBy until #1153', () => {
 		const exist = (table: 'categories' | 'users') =>
 			caseWhen(rawExists(subquery(table).select('id')), literal(1)).else(
 				literal(0),
 			);
-		const accepted: readonly [() => Dump, string][] = [
+		const refusedUnfiltered: readonly [() => Dump, string][] = [
 			[
 				() =>
 					rc()
@@ -1029,8 +1031,8 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 				`${HEAD}SELECT chain.* FROM chain ORDER BY CASE WHEN EXISTS (SELECT categories_sq.id FROM categories AS categories_sq) THEN 1 ELSE 0 END ASC`,
 			],
 		];
-		for (const [run, sql] of accepted)
-			expect(out(run())).toEqual([sql, [1, 3]]);
+		// The SQL each row would compile once #1153 lifts the refusal.
+		for (const [run] of refusedUnfiltered) expect(run).toThrow(UNISSUED);
 		for (const run of [
 			() =>
 				rc()
@@ -1042,7 +1044,7 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 					.columns(['id', exist('users').as('f')])
 					.dump(),
 		])
-			expect(run).toThrow(REFUSED);
+			expect(run).toThrow(UNISSUED);
 	});
 	it('treats a FROM naming the CTE as the local source', () => {
 		expect(
@@ -1062,6 +1064,29 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 		]);
 	});
 	it('keeps base and step policies', () => {
+		// The opted-out base reads a table the schema filters.
+		const filteredDb = schema(tables, undefined, {
+			defaultFilters: { users: eq('id', 7), categories: eq('parent_id', 9) },
+		});
+		const filtered = createOrm({
+			schema: filteredDb,
+			adapter: createPgCompileOnlyAdapter({ model: filteredDb.model }),
+			suppressDxWarnings: true,
+		});
+		expect(
+			out(
+				filtered
+					.recursive('chain', {
+						base: filtered.withoutDefaultFilters().select('categories'),
+						step: filtered.select('chain'),
+						maxDepth: 3,
+					})
+					.dump(),
+			),
+		).toEqual([
+			'WITH RECURSIVE chain AS (SELECT categories.* FROM categories UNION ALL SELECT chain.* FROM chain WHERE depth < $1) SELECT chain.* FROM chain',
+			[3],
+		]);
 		expect(
 			out(
 				orm

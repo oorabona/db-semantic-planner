@@ -182,11 +182,13 @@ export function assertNoUnsupportedSubqueryModifiers(
 			const reason =
 				field === undefined
 					? 'empty fields list'
-					: field === ''
-						? 'an empty field name'
-						: field === '*' || field.endsWith('.*')
-							? "a '*' field"
-							: undefined;
+					: typeof field !== 'string'
+						? `non-string field element ${JSON.stringify(field)}`
+						: field === ''
+							? 'an empty field name'
+							: field === '*' || field.endsWith('.*')
+								? "a '*' field"
+								: undefined;
 			if (reason !== undefined) semantic.push(`${reason} ${SCALAR_ONE_COLUMN}`);
 		} else if (
 			select?.type === 'aggregate' &&
