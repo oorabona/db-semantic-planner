@@ -119,9 +119,9 @@ export function stream<TResult>(
 	let capturedDump: Dump | null = null;
 	let adapterIterator: AsyncIterableIterator<TResult> | null = null;
 	let onStartCalled = false;
-	// The one initialisation (beforeQuery hooks, planning, compilation) of this
-	// iterator. Every next() awaits it, so a second next() neither skips nor
-	// repeats it, and its rejection is terminal for the iterator.
+	// The initialisation (beforeQuery hooks, planning, compilation) runs once:
+	// every next() awaits it, so a second next() neither skips nor repeats it,
+	// and its rejection is replayed by every next().
 	let initialization: Promise<void> | null = null;
 
 	const lazyIterator: AsyncIterableIterator<TResult> = {
@@ -278,24 +278,25 @@ export function stream<TResult>(
 				hasHooks(hookStore)
 			) {
 				const rawIntent = builder.buildIntent(false);
-				let finalError: unknown;
+				// Close a started adapter iterator before the hooks run, so its
+				// connection is released before user code. A failure of the close
+				// replaces the transformed error, as a throwing finally would.
+				let closeFailure: { error: unknown } | null = null;
 				try {
-					finalError = await withReentrancyGuard(hookStore, (s) =>
-						runOnErrorHooks(s.onError, {
-							table,
-							operation: 'select',
-							error,
-							intent: rawIntent,
-							phase: 'afterQuery',
-						}),
-					);
-				} finally {
-					// Close a started adapter iterator, as the branch without
-					// onError does through adapterIterator.throw(). A failure of
-					// the close replaces the pending error, as a throwing finally
-					// does.
 					await adapterIterator?.return?.();
+				} catch (closeError) {
+					closeFailure = { error: closeError };
 				}
+				const finalError = await withReentrancyGuard(hookStore, (s) =>
+					runOnErrorHooks(s.onError, {
+						table,
+						operation: 'select',
+						error,
+						intent: rawIntent,
+						phase: 'afterQuery',
+					}),
+				);
+				if (closeFailure) throw closeFailure.error;
 				throw finalError;
 			}
 			if (adapterIterator?.throw) {
