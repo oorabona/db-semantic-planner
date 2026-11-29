@@ -378,7 +378,7 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 			),
 		).toEqual({
 			sql: 'INSERT INTO posts (id, meta) VALUES ($1, $2), ($3, $4)',
-			params: [1, [1, 2], 2, [3]],
+			params: [1, '[1,2]', 2, '[3]'],
 		});
 		expect(
 			insert(
@@ -390,7 +390,7 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 			),
 		).toEqual({
 			sql: 'INSERT INTO posts (id, meta) VALUES ($1, $2), ($3, $4)',
-			params: [1, [1], 2, [2]],
+			params: [1, '[1]', 2, '[2]'],
 		});
 		expect(
 			dumped(

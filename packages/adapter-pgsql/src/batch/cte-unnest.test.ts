@@ -1120,3 +1120,61 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 		expect(result(build, want.params !== undefined)).toEqual(want);
 	});
 });
+
+describe('fromUnnest() binds array cells of an inferred jsonb column as JSON text (#1130)', () => {
+	const unnest = (meta: unknown[]) => {
+		const orm = makeOrm();
+		return orm
+			.withCte('lookups')
+			.fromUnnest({ k: Array.from(meta, (_, i) => i + 1), meta })
+			.query(orm.select('symbols'));
+	};
+
+	it('serialises array cells of an inferred jsonb column', () => {
+		const meta = [[1, 2], []];
+		const builder = unnest(meta);
+		const first = builder.dump();
+		expect(first.sql).toBe(
+			'WITH lookups AS (SELECT t.k AS k, t.meta AS meta FROM unnest(CAST($1 AS int4[]), CAST($2 AS jsonb[])) AS t(k, meta)) SELECT symbols.* FROM symbols',
+		);
+		expect(first.params[1]).toEqual(['[1,2]', '[]']);
+		const second = builder.dump();
+		expect(second.sql).toBe(first.sql);
+		expect(second.params[1]).toEqual(['[1,2]', '[]']);
+		expect(meta).toEqual([[1, 2], []]);
+		expect(unnest([null, { a: 1 }, [1, 2]]).dump().params[1]).toEqual([
+			null,
+			{ a: 1 },
+			'[1,2]',
+		]);
+		const text = unnest(['a', [1, 2]]).dump();
+		expect(text.sql).toBe(first.sql.replace('jsonb[]', 'text[]'));
+		expect(text.params[1]).toEqual(['a', [1, 2]]);
+		const paramShaped = { kind: 'param', value: [1, 2] };
+		expect(unnest([paramShaped, [3]]).dump().params[1]).toEqual([
+			paramShaped,
+			'[3]',
+		]);
+		expect(unnest([{ a: 1 }, '[1,2]', [3]]).dump().params[1]).toEqual([
+			{ a: 1 },
+			'[1,2]',
+			'[3]',
+		]);
+	});
+
+	it('copies the cells by index, whatever the column array overrides', () => {
+		const meta = Object.assign([[1, 2], []], {
+			map: () => {
+				throw new Error('map called');
+			},
+		});
+		expect(unnest(meta).dump().params[1]).toEqual(['[1,2]', '[]']);
+		expect([...meta]).toEqual([[1, 2], []]);
+	});
+
+	it('refuses an array JSON cannot serialise', () => {
+		expect(() => unnest([[1n]]).dump()).toThrow(
+			"Invalid fromUnnest: column 'meta': the array cannot be serialised as JSON (Do not know how to serialize a BigInt); pass JSON text",
+		);
+	});
+});

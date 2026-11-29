@@ -59,6 +59,10 @@ import {
 	jsonAggContainerShape,
 	resolveJsonAggColumnReadHandling,
 } from './json-agg-read-handling.js';
+import {
+	isCatalogJsonTypeName,
+	serialiseJsonArray,
+} from './json-array-cells.js';
 import { createTypeCastParamRef } from './param-ref.js';
 import {
 	finalizeEnvelope,
@@ -289,7 +293,20 @@ function buildBatchValuesRangeFn(
 			pgBaseType = stripArraySuffix(pgArrayType);
 		}
 
-		params.push(colArray);
+		// A JavaScript array cell of a declared json/jsonb column is one JSON
+		// value: bind its JSON text in a new array, the caller's arrays are
+		// frozen (#1130).
+		params.push(
+			bv.types[i] !== undefined &&
+				bv.types[i] !== '' &&
+				isCatalogJsonTypeName(pgBaseType)
+				? colArray.map((cell) =>
+						Array.isArray(cell)
+							? serialiseJsonArray(cell, col, 'batchValues')
+							: cell,
+					)
+				: colArray,
+		);
 		paramIdx++;
 		return createTypeCastParamRef(paramIdx, pgBaseType, true);
 	});

@@ -69,6 +69,12 @@ import {
 	createCompilerState,
 } from './handlers/index.js';
 import {
+	type JsonArrayDisposition,
+	jsonArrayDisposition,
+	refuseJsonArray,
+	serialiseJsonArray,
+} from './json-array-cells.js';
+import {
 	type BatchUpdateConfig,
 	compileDelete as compileDeleteMutation,
 	compileInsertFrom as compileInsertFromMutation,
@@ -448,6 +454,57 @@ function insertArrayBase(
 
 type MutationValuePosition = 'SET' | 'DO UPDATE SET' | 'VALUES';
 
+/**
+ * The JSON text to bind for a JavaScript array written to a json/jsonb column
+ * of one statement's table (#1135): a bare array, a public `param(array)` or
+ * the structural `{ kind: 'param', value: array }`, unwrapped once. Undefined
+ * when the value is no array, the column is unknown, or the column keeps a
+ * JavaScript array; a column the json predicate refuses throws.
+ */
+type JsonArrayWriter = (column: string, value: unknown) => string | undefined;
+
+function jsonArrayWriter(
+	deps: AdapterCompilerDeps,
+	table: string,
+	operation: 'insert' | 'update' | 'upsert',
+): JsonArrayWriter {
+	const columns = new Map(
+		(deps.model.getTable(table)?.columns ?? []).map((c) => [c.name, c]),
+	);
+	const dispositions = new Map<string, JsonArrayDisposition>();
+	return (column, value) => {
+		// A bare array is the value itself, whatever own properties it has;
+		// only a non-array is unwrapped as a param() intent.
+		const array = Array.isArray(value) ? value : unwrapParamIntent(value);
+		if (!Array.isArray(array)) return undefined;
+		const columnIR = columns.get(column);
+		if (columnIR === undefined) return undefined;
+		let disposition = dispositions.get(column);
+		if (disposition === undefined) {
+			disposition = jsonArrayDisposition(columnIR);
+			dispositions.set(column, disposition);
+		}
+		if (disposition.kind === 'keep') return undefined;
+		if (disposition.kind === 'refuse')
+			return refuseJsonArray(column, disposition.declared, operation);
+		return serialiseJsonArray(array, column, operation);
+	};
+}
+
+/**
+ * Prepares one value of a mutation statement for `column`; also tells
+ * whether a JavaScript array was serialised in a VALUES row, which keeps the
+ * batch on VALUES as the unserialised array cell would (#1135, D2).
+ */
+type MutationValuePreparer = ((
+	value: unknown,
+	position: MutationValuePosition,
+	column: string,
+) => unknown) & {
+	readonly jsonArrayInValues: () => boolean;
+	readonly writeJsonArray: JsonArrayWriter;
+};
+
 /** The expression intent of an expression value (ADR 0011), if it is one. */
 function valueExpressionIntent(leaf: unknown): ExpressionIntent | undefined {
 	if (typeof leaf !== 'object' || leaf === null) return undefined;
@@ -484,7 +541,9 @@ function mutationValuePreparer(
 	deps: AdapterCompilerDeps,
 	table: string,
 	operation: 'insert' | 'update' | 'upsert',
-): (value: unknown, position: MutationValuePosition) => unknown {
+): MutationValuePreparer {
+	const writeJsonArray = jsonArrayWriter(deps, table, operation);
+	let jsonArrayInValues = false;
 	const valueScope = () => {
 		const allocator = new RangeAllocator();
 		const root = allocator.bind(table, table);
@@ -508,7 +567,16 @@ function mutationValuePreparer(
 			`values() cannot read ${read}; an INSERT row has no columns in scope. Use a value, param(), literal() or an uncorrelated subquery`,
 		);
 	};
-	return (value, position) => {
+	const prepare = (
+		value: unknown,
+		position: MutationValuePosition,
+		column: string,
+	): unknown => {
+		const json = writeJsonArray(column, value);
+		if (json !== undefined) {
+			if (position === 'VALUES') jsonArrayInValues = true;
+			return json;
+		}
 		if (isSqlRaw(value)) {
 			if (position !== 'VALUES') return value;
 			const sql = value.sql;
@@ -541,6 +609,10 @@ function mutationValuePreparer(
 			compile: (state) => compileResolvedExpression(resolved, ctx, state),
 		} satisfies CompiledMutationValue;
 	};
+	return Object.assign(prepare, {
+		jsonArrayInValues: () => jsonArrayInValues,
+		writeJsonArray,
+	});
 }
 
 /**
@@ -767,8 +839,6 @@ function uncarriedRemedy(kind: string): string {
 		return 'outerRef() reads an enclosing query, which a batch row does not have; pass the value, or JSON.stringify(document) for JSON data';
 	if (kind === 'an unfinished caseWhen()')
 		return 'batch cells are plain values; complete it with .else(value) and use set() per row';
-	if (kind === 'an array')
-		return 'pass JSON text (JSON.stringify) for a json column';
 	if (kind === 'an object shaped like a param() intent')
 		return 'pass JSON.stringify(document) if it is JSON data for a json column, or use set() per row';
 	if (DX_LEAF_KINDS.has(kind))
@@ -797,6 +867,13 @@ function assertBatchCell(
 	};
 	const kind = leafKind(cell);
 	if (DX_LEAF_KINDS.has(kind)) refuse(kind, uncarriedRemedy(kind));
+	if (Array.isArray(cell))
+		refuse(
+			'an array',
+			isMatchColumn
+				? 'a JavaScript array is not a match key; match on a scalar column'
+				: 'pass a value the column type accepts',
+		);
 	if (!carriedByUnnest(cell)) {
 		const uncarried = uncarriedKind(cell);
 		refuse(uncarried, uncarriedRemedy(uncarried));
@@ -859,7 +936,7 @@ export function compileInsert(
 	const values = rows.map((row, index) =>
 		columns.map((col) =>
 			rowKeys[index]?.has(col)
-				? prepare(row[col] ?? null, 'VALUES')
+				? prepare(row[col] ?? null, 'VALUES', col)
 				: DEFAULT_INSERT_CELL,
 		),
 	);
@@ -876,6 +953,7 @@ export function compileInsert(
 	const useUnnest =
 		eligible &&
 		!hasArrayTypedColumn(candidateTypes) &&
+		!prepare.jsonArrayInValues() &&
 		values.every((row) => row.every(carriedByUnnest)) &&
 		!needsValuesStrategy(intent.table, columns, values, candidateTypes, deps);
 	const columnTypes = getColumnTypes(
@@ -1136,7 +1214,7 @@ export function compileUpdate(
 		tableMetadata: declaredMutationTableMetadata(deps, intent.table),
 		set: Object.entries(intent.set ?? {}).map(([column, value]) => ({
 			column: declaredMutationColumn(deps, intent.table, column),
-			value: prepare(value, 'SET'),
+			value: prepare(value, 'SET', column),
 		})),
 		...(whereCompiler && { whereCompiler }),
 		...(intent.returning && { returning: [...intent.returning] }),
@@ -1235,12 +1313,18 @@ export function compileBatchUpdate(
 	}
 
 	const matchColumnSet = new Set(matchColumns);
+	const prepare = mutationValuePreparer(deps, intent.table, 'update');
 	// Build the row-major values matrix: each cell is read once, checked, and
-	// that same value is transposed.
+	// that same value is transposed. A bare array in a json assignment column
+	// is transposed as its JSON text (#1135, D3).
 	const values = intent.updates.map((row, index) =>
 		allColumns.map((col) => {
 			if (!rowKeys[index]?.has(col)) return null;
-			const cell = row[col];
+			const read = row[col];
+			const cell =
+				Array.isArray(read) && !matchColumnSet.has(col)
+					? (prepare.writeJsonArray(col, read) ?? read)
+					: read;
 			assertBatchCell(cell, col, index, matchColumnSet.has(col), () =>
 				unnestElementType(
 					declaredMutationColumn(deps, intent.table, col),
@@ -1258,11 +1342,10 @@ export function compileBatchUpdate(
 	const columnArrays = transposeToColumnArrays(allColumns, values);
 
 	// Build scalar SET entries from scalarSet
-	const prepare = mutationValuePreparer(deps, intent.table, 'update');
 	const scalarSet = intent.scalarSet
 		? Object.entries(intent.scalarSet).map(([column, value]) => ({
 				column,
-				value: prepare(value, 'SET'),
+				value: prepare(value, 'SET', column),
 			}))
 		: undefined;
 
@@ -1390,23 +1473,30 @@ export function compileUpsert(
 	const prepare = mutationValuePreparer(deps, intent.table, 'upsert');
 	const values = rows.map((row, index) =>
 		columns.map((col) =>
-			prepare(rowKeys[index]?.has(col) ? (row[col] ?? null) : null, 'VALUES'),
+			prepare(
+				rowKeys[index]?.has(col) ? (row[col] ?? null) : null,
+				'VALUES',
+				col,
+			),
 		),
 	);
 	if (intent.action.type === 'doUpdate' && intent.action.set) {
 		for (const [key, val] of Object.entries(intent.action.set)) {
 			if (isSqlRaw(val)) rawExprs[key] = val.sql;
 			else {
+				const json = prepare.writeJsonArray(key, val);
 				// The public param() factory wraps its ParamIntent in an expression ref.
 				scalarSet[key] =
-					val &&
-					typeof val === 'object' &&
-					EXPRESSION_BRAND in val &&
-					val[EXPRESSION_BRAND] === true &&
-					'intent' in val &&
-					isParamIntent(val.intent)
-						? val.intent
-						: prepare(val, 'DO UPDATE SET');
+					json !== undefined
+						? json
+						: val &&
+								typeof val === 'object' &&
+								EXPRESSION_BRAND in val &&
+								val[EXPRESSION_BRAND] === true &&
+								'intent' in val &&
+								isParamIntent(val.intent)
+							? val.intent
+							: prepare(val, 'DO UPDATE SET', key);
 			}
 		}
 	}
@@ -1422,6 +1512,7 @@ export function compileUpsert(
 	const useUnnest =
 		eligible &&
 		!hasArrayTypedColumn(candidateTypes) &&
+		!prepare.jsonArrayInValues() &&
 		values.every((row) => row.every(carriedByUnnest)) &&
 		!needsValuesStrategy(intent.table, columns, values, candidateTypes, deps);
 

@@ -251,15 +251,20 @@ This avoids the PostgreSQL IN-list limit and keeps parameters as a single typed 
 
 - **Column-major, not row-major** — `data` is an array of column arrays, not an array of row objects.
   `[[ids...], [names...]]` not `[{id, name}, ...]`. The length of each column array must match the others.
-- **Type names are restricted to `[a-zA-Z0-9_]`** — type names like `'character varying'` (with a space) or
-  any name containing punctuation will throw at construction time. Use the short aliases instead:
-  `'text'`, `'int4'`, `'float8'`, `'bool'`, `'timestamptz'`, `'jsonb'`.
+- **Type names are validated at construction time** — a type name is an identifier (`[a-zA-Z0-9_]`),
+  optionally schema-qualified (`app.my_type`), with an optional `(N)` or `(N,M)` modifier and at most one trailing
+  `[]` (`'int4[]'` and `'int4'` compile the same cast); a few multi-word built-ins such as `'character varying'`
+  are accepted as written. Any other punctuation throws.
+- **JSON array cells** — in a column declared `json` or `jsonb` (unquoted, any case, optionally in `pg_catalog`), a
+  JavaScript array cell is one JSON value: it is bound as its `JSON.stringify` text, one element of that column's
+  array. In any other column an array cell is passed as given, and `unnest` flattens it, so a row per cell holds only
+  when every column contributes one element per cell.
 - **`on` is required for `.join(batchRef, ...)`** — unlike relation joins, a BatchValues join has no schema
   relationship to infer an ON clause from. Omitting `on` throws an error at build time.
 - **Compiled SQL uses `CAST($N AS type[])` form** — the pgsql deparser normalizes PostgreSQL's
   `$N::type[]` shorthand to `CAST($N AS type[])`. Both are equivalent but tests must match this form.
-- **`integer` columns compile as `int4`** — the PostgreSQL wire type for `integer` is `int4`. If you
-  write assertions against generated SQL, match `int4[]` not `integer[]`.
+- **An explicit type is kept as written** — `'integer'` compiles as `CAST($N AS integer[])`, `'int4'` as
+  `int4[]`; assertions against generated SQL must match the spelling passed in `types`.
 - **`orm.from(batchRef)` returns `QueryBuilder<Record<string, unknown>>`** — columns are not
   statically typed. Downstream code must cast or validate results at runtime.
 - **No schema validation** — column names and types are not cross-checked against any ModelIR table.

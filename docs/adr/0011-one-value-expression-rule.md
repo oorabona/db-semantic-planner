@@ -115,7 +115,8 @@ Every argument belongs to one of four classes, recorded per argument in the appe
      - CASE results normalise `null` to a SQL `NULL` before coercion, as `toResultIntent` does today
        (`case-when-builder.ts:14`).
    - **Value position:**
-     - strings, numbers, booleans, `bigint`, arrays, plain objects and `Date` are bound parameters;
+     - strings, numbers, booleans, `bigint`, arrays, plain objects and `Date` are bound parameters; an array assigned
+       directly to a json/jsonb column is bound as its JSON text (#1135);
      - `undefined` keeps each helper's current contract:
        - a filter operand refuses it, as `eq`/`neq` do today (`literal-null.ts:12`);
        - an INSERT or UPSERT value turns it into SQL `NULL`, the documented contract (`mutation-builders.ts:706`,
@@ -135,7 +136,8 @@ Every argument belongs to one of four classes, recorded per argument in the appe
    in a cell never produced valid data (PostgreSQL rejected it, or its internal JSON was stored), and a plain document
    of one of those shapes, which a batch could store, is read as a marker by the single-row path (`set()` unwraps a
    param-shaped record), so it is refused to remove that divergence; pass `JSON.stringify(document)` for JSON data.
-   - `param(v)` always binds v;
+   - `param(v)` always binds v, except that an array `v` assigned directly to a json/jsonb column binds its JSON text
+     (#1135); a parameter inside an expression binds v unchanged;
    - `literal(v)` always inlines v, a string `literal()` in a CASE result included;
    - `exprRef('c')` always references a column.
 4. **`sql()` raw markers keep a limited role.** They are valid in `set`, `doUpdate`, batch `scalarSet` and, from

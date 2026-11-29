@@ -453,6 +453,8 @@ describe('batchSet cells are plain values a column array carries (#1089)', () =>
 		]);
 	});
 
+	// `batchOn('jsonb')` declares logical type text over jsonb: the json
+	// predicate keeps the array, so the cell is refused (#1135, D1).
 	it('refuses an array cell in a batchSet row', () => {
 		expect(
 			refusal(() =>
@@ -466,7 +468,7 @@ describe('batchSet cells are plain values a column array carries (#1089)', () =>
 				),
 			),
 		).toBe(
-			"Invalid update: batchSet row 0 column 'v' is an array; pass JSON text (JSON.stringify) for a json column",
+			"Invalid update: batchSet row 0 column 'v' is an array; pass a value the column type accepts",
 		);
 	});
 
@@ -736,6 +738,98 @@ describe('error cases', () => {
 
 		expect(() => orm.update('calls').batchSet('id', []).dump()).toThrow(
 			InvalidOperationError,
+		);
+	});
+});
+
+describe('batchSet binds JavaScript arrays in json columns as JSON text (#1135)', () => {
+	const model = schema({
+		d: {
+			k: { type: 'integer', primaryKey: true },
+			kj: { type: 'jsonb', nullable: true },
+			j: { type: 'json', dbType: 'json', nullable: true },
+			jb: { type: 'jsonb', nullable: true },
+			doc: { type: 'jsonb', dbType: 'app_doc', nullable: true },
+			t: { type: 'text', nullable: true },
+		},
+	}).model;
+	const adapter = createPgCompileOnlyAdapter({ model });
+	const compile = (
+		updates: Record<string, unknown>[],
+		matchColumns: string[] = ['k'],
+		scalarSet?: Record<string, unknown>,
+	) => {
+		const { sql, parameters } = adapter.compileBatchUpdate({
+			type: 'batchUpdate',
+			table: 'd',
+			matchColumns,
+			updates,
+			...(scalarSet && { scalarSet }),
+		});
+		return { sql, parameters };
+	};
+
+	it('serialises an array cell in a json column', () => {
+		expect(
+			compile([
+				{ k: 1, jb: [1, 2] },
+				{ k: 2, jb: [] },
+			]),
+		).toEqual({
+			sql: 'UPDATE d SET jb = t.jb FROM unnest(CAST($1 AS int4[]), CAST($2 AS jsonb[])) AS t(k, jb) WHERE d.k = t.k',
+			parameters: [
+				[1, 2],
+				['[1,2]', '[]'],
+			],
+		});
+		expect(
+			compile([
+				{ k: 1, j: [1, 2] },
+				{ k: 2, j: [] },
+			]),
+		).toEqual({
+			sql: 'UPDATE d SET j = t.j FROM unnest(CAST($1 AS int4[]), CAST($2 AS json[])) AS t(k, j) WHERE d.k = t.k',
+			parameters: [
+				[1, 2],
+				['[1,2]', '[]'],
+			],
+		});
+		expect(compile([{ k: 1, t: 'a' }], ['k'], { jb: [] }).parameters).toEqual([
+			[1],
+			['a'],
+			'[]',
+		]);
+		expect(
+			compile([{ k: 1, t: 'a' }], ['k'], { jb: param([1, 2]) }).parameters,
+		).toEqual([[1], ['a'], '[1,2]']);
+	});
+
+	it('keeps refusing arrays outside json assignment columns', () => {
+		expect(() => compile([{ k: 1, t: [1] }])).toThrow(
+			"Invalid update: batchSet row 0 column 't' is an array; pass a value the column type accepts",
+		);
+		expect(() => compile([{ kj: [1], t: 'a' }], ['kj'])).toThrow(
+			"Invalid update: batchSet row 0 column 'kj' is an array; a JavaScript array is not a match key; match on a scalar column",
+		);
+		expect(() => compile([{ k: 1, jb: param([1]) }])).toThrow(
+			"Invalid update: batchSet row 0 column 'jb' is an expression; batch cells are plain values; use set() per row",
+		);
+		expect(() =>
+			compile([{ k: 1, jb: param({ kind: 'param', value: [1, 2] }) }]),
+		).toThrow(
+			"Invalid update: batchSet row 0 column 'jb' is an expression; batch cells are plain values; use set() per row",
+		);
+		expect(() => compile([{ k: 1, doc: [1] }])).toThrow(
+			"Invalid update: column 'doc': a JavaScript array is bound as JSON only in a column of type json or jsonb, and this column's declared type is 'app_doc'; pass JSON text",
+		);
+	});
+
+	it('refuses an array JSON cannot serialise', () => {
+		const message =
+			"Invalid update: column 'jb': the array cannot be serialised as JSON (Do not know how to serialize a BigInt); pass JSON text";
+		expect(() => compile([{ k: 1, jb: [1n] }])).toThrow(message);
+		expect(() => compile([{ k: 1, t: 'a' }], ['k'], { jb: [1n] })).toThrow(
+			message,
 		);
 	});
 });
