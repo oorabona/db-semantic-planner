@@ -1,5 +1,31 @@
 # Changelog
 
+## [10.1.0](https://github.com/oorabona/db-semantic-planner/compare/adapter-pgsql-v10.0.0...adapter-pgsql-v10.1.0) (2026-11-29)
+
+
+### Features
+
+* **adapter-pgsql,cli,core,types:** Converge records and drops the indexes it manages ([5a27f80](https://github.com/oorabona/db-semantic-planner/commit/5a27f804b438b626d1cdcd578a5fb8fb2f1a7f5d)), closes [#1128](https://github.com/oorabona/db-semantic-planner/issues/1128)
+
+
+### Bug Fixes
+
+* **adapter-pgsql,core,nql:** Batch cells store what set() stores; no empty DO UPDATE SET ([#1155](https://github.com/oorabona/db-semantic-planner/issues/1155)) ([a24afdc](https://github.com/oorabona/db-semantic-planner/commit/a24afdcad5e6a7db7d0720bfb620f0169933ba9a)), closes [#1089](https://github.com/oorabona/db-semantic-planner/issues/1089) [#1096](https://github.com/oorabona/db-semantic-planner/issues/1096) [#1101](https://github.com/oorabona/db-semantic-planner/issues/1101) [#1042](https://github.com/oorabona/db-semantic-planner/issues/1042) [#1025](https://github.com/oorabona/db-semantic-planner/issues/1025)
+* **adapter-pgsql:** Bind a JavaScript array in a json column as its JSON text ([#1175](https://github.com/oorabona/db-semantic-planner/issues/1175)) ([944e0b6](https://github.com/oorabona/db-semantic-planner/commit/944e0b6269032069cf156e5617c2c6f094ae401d)), closes [#1135](https://github.com/oorabona/db-semantic-planner/issues/1135) [#1130](https://github.com/oorabona/db-semantic-planner/issues/1130)
+* **adapter-pgsql:** Insert from a binding inserts the binding's columns ([#1169](https://github.com/oorabona/db-semantic-planner/issues/1169)) ([fbca02c](https://github.com/oorabona/db-semantic-planner/commit/fbca02cd2c2506ba3b89a43ed97902d8b1e9af5d)), closes [#1139](https://github.com/oorabona/db-semantic-planner/issues/1139)
+* **adapter-pgsql:** Refuse a batchSet whose rows repeat a match key ([#1165](https://github.com/oorabona/db-semantic-planner/issues/1165)) ([60aee44](https://github.com/oorabona/db-semantic-planner/commit/60aee44b57673f5af2d6010cbbca1494f40b2128)), closes [#1136](https://github.com/oorabona/db-semantic-planner/issues/1136)
+* **adapter-pgsql:** Refuse ON CONFLICT DO UPDATE without a conflict target ([#1167](https://github.com/oorabona/db-semantic-planner/issues/1167)) ([bc041ed](https://github.com/oorabona/db-semantic-planner/commit/bc041edb2159f83be4b5c663311d4effcbeb5317)), closes [#1137](https://github.com/oorabona/db-semantic-planner/issues/1137)
+* **core,adapter-pgsql:** Refuse or compile six silent-loss paths ([#1164](https://github.com/oorabona/db-semantic-planner/issues/1164)) ([2878adf](https://github.com/oorabona/db-semantic-planner/commit/2878adf525bd78d1c4bec2885fda85acd57d770e)), closes [#1093](https://github.com/oorabona/db-semantic-planner/issues/1093) [#1084](https://github.com/oorabona/db-semantic-planner/issues/1084) [#1075](https://github.com/oorabona/db-semantic-planner/issues/1075) [#1095](https://github.com/oorabona/db-semantic-planner/issues/1095) [#1009](https://github.com/oorabona/db-semantic-planner/issues/1009) [#1044](https://github.com/oorabona/db-semantic-planner/issues/1044) [#1145](https://github.com/oorabona/db-semantic-planner/issues/1145) [#1166](https://github.com/oorabona/db-semantic-planner/issues/1166)
+* **core:** Execute beforeMutation data and guard hooks per async chain ([#1149](https://github.com/oorabona/db-semantic-planner/issues/1149)) ([0e6f8b2](https://github.com/oorabona/db-semantic-planner/commit/0e6f8b2d5c8dd9bd4cc8a29d9ec82c2277773510)), closes [#636](https://github.com/oorabona/db-semantic-planner/issues/636) [#637](https://github.com/oorabona/db-semantic-planner/issues/637) [#648](https://github.com/oorabona/db-semantic-planner/issues/648)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/core bumped to 9.1.0
+    * @dbsp/types bumped to 8.1.0
+
 ## [10.0.0](https://github.com/oorabona/db-semantic-planner/compare/adapter-pgsql-v9.0.0...adapter-pgsql-v10.0.0) (2026-11-28)
 
 
