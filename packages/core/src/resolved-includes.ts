@@ -782,6 +782,19 @@ export function resolveReportIncludes(
 								'local',
 							)
 						: targetRange);
+			// These two strategies read the declared table, while a target the
+			// scope classifies as local takes no filter: refuse the pair (#1196).
+			if (
+				!recursion &&
+				(strategy === 'cte' || strategy === 'lateral') &&
+				targetRange.source === 'local' &&
+				getDefaultFilter(options.defaultFilters, targetTable)
+			)
+				throw new NotYetSupportedError(
+					'a default-filtered include of a CTE-shadowed target with the cte or lateral strategy',
+					'include',
+					1196,
+				);
 			if (!recursion)
 				rangesByPath.set(relationPath, {
 					target: targetRange,

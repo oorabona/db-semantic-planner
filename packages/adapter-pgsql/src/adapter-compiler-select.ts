@@ -30,6 +30,7 @@ import type { Node } from '@pgsql/types';
 import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
 import { andExpr, funcCall, sqlRangeVar } from './ast-helpers.js';
 import {
+	assertDeclaredTableNameable,
 	declaredRelationBindingFor,
 	queryScope,
 	relationBinding,
@@ -537,16 +538,28 @@ function compileJoinIntents(
 				deps.scope,
 				queryLocal(resolved.range.table),
 			);
-			const joinedRangeVar = sqlRangeVar(
-				joinedSource?.qualifier ??
-					resolveDeclaredIdentifier(
-						deps.declaredNames,
-						deps.dbCasing ?? 'preserve',
-						{ kind: 'table', table: resolved.range.table },
-					),
-				queryLocal(tableAlias),
+			const joinedIsLocal =
 				joinedSource?.kind === 'cte-bind' ||
-					joinedSource?.kind === 'batch-values'
+				joinedSource?.kind === 'batch-values';
+			const joinedName =
+				joinedSource?.qualifier ??
+				resolveDeclaredIdentifier(
+					deps.declaredNames,
+					deps.dbCasing ?? 'preserve',
+					{ kind: 'table', table: resolved.range.table },
+				);
+			if (!joinedIsLocal)
+				assertDeclaredTableNameable(
+					resolved.range.table,
+					joinedName,
+					deps.scope,
+					deps.bindingNames,
+					schemaName !== undefined,
+				);
+			const joinedRangeVar = sqlRangeVar(
+				joinedName,
+				queryLocal(tableAlias),
+				joinedIsLocal
 					? undefined
 					: schemaName === undefined
 						? undefined

@@ -28,7 +28,10 @@ import {
 	stringConstNode,
 	typeCast,
 } from './ast-helpers.js';
-import { sourceBindingFor } from './binding-registry.js';
+import {
+	assertDeclaredTableNameable,
+	sourceBindingFor,
+} from './binding-registry.js';
 import { mapModelIRTypeToPgBase } from './compiler-utils.js';
 import {
 	dbTypeCastTarget,
@@ -62,7 +65,11 @@ import {
 } from './handlers/where/utils.js';
 import { createParamRef, createTypeCastParamRef } from './param-ref.js';
 import { renumberParamRefsInAst } from './param-renumber.js';
-import { queryLocal, resolveDeclaredIdentifier } from './sql-identifier.js';
+import {
+	queryLocal,
+	resolveDeclaredIdentifier,
+	type SqlIdentifier,
+} from './sql-identifier.js';
 import { validateIdentifier } from './validate.js';
 
 const operators: Record<string, string> = {
@@ -403,12 +410,24 @@ function comparison(
 }
 function from(range: ResolvedRange, ctx: CompilerContext): Node {
 	const local = sourceBindingFor(ctx.scope, queryLocal(range.table));
+	const declared =
+		local === undefined
+			? resolveDeclaredIdentifier(
+					ctx.declaredNames,
+					ctx.dbCasing ?? 'preserve',
+					{ kind: 'table', table: range.table },
+				)
+			: undefined;
+	if (declared !== undefined)
+		assertDeclaredTableNameable(
+			range.table,
+			declared,
+			ctx.scope,
+			ctx.bindingNames,
+			ctx.schema !== undefined,
+		);
 	return sqlRangeVar(
-		local?.qualifier ??
-			resolveDeclaredIdentifier(ctx.declaredNames, ctx.dbCasing ?? 'preserve', {
-				kind: 'table',
-				table: range.table,
-			}),
+		(local?.qualifier ?? declared) as SqlIdentifier,
 		queryLocal(range.alias),
 		local !== undefined || ctx.schema === undefined
 			? undefined

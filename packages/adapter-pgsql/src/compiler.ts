@@ -59,6 +59,7 @@ import {
 	queryScope,
 	type RelationBinding,
 	relationBinding,
+	shadowedTableMessage,
 	sourceClassifier,
 	tableBindingFor,
 } from './binding-registry.js';
@@ -1147,7 +1148,15 @@ export class PlanCompiler {
 	}
 
 	/** Classify a FROM target before it reaches the typed AST façade. */
-	private tableIdentifier(table: string): SqlIdentifier {
+	private tableIdentifier(
+		table: string,
+		/**
+		 * A join target emitted schema-qualified can be named past a CTE of
+		 * its name. A root or scalar FROM keeps the refusal: its columns are
+		 * addressed through the qualifier the CTE holds (#1173).
+		 */
+		qualifiedJoinTarget = false,
+	): SqlIdentifier {
 		const scoped =
 			tableBindingFor(this.scope, queryLocal(table)) ??
 			declaredRelationBindingFor(this.scope, table);
@@ -1161,15 +1170,12 @@ export class PlanCompiler {
 			{ kind: 'table', table },
 		);
 		const emittedName = identifierText(identifier);
-		const shadowingLocal = [...(this.scope?.bindings.values() ?? [])].find(
-			(binding) =>
-				binding.kind === 'cte-bind' &&
-				identifierText(binding.qualifier) === emittedName,
-		);
-		if (shadowingLocal !== undefined || this.bindingNames?.has(emittedName)) {
-			throw new Error(
-				`Declared table '${table}' emits as '${emittedName}', which is shadowed by bind or CTE '${emittedName}' in scope.`,
-			);
+		if (
+			!qualifiedJoinTarget &&
+			(this.scope?.sources.has(emittedName) ||
+				this.bindingNames?.has(emittedName))
+		) {
+			throw new Error(shadowedTableMessage(table, emittedName));
 		}
 		return identifier;
 	}
@@ -2954,12 +2960,17 @@ export class PlanCompiler {
 				undefined,
 				this.schemaIdentifier(this.schemaForRangeVar(plan, plan.rootTable)),
 			);
+		const targetSchema = this.schemaForRangeVar(
+			plan,
+			decision.targetTable ?? '',
+		);
 		const targetTable = sqlRangeVar(
-			this.tableIdentifier(decision.targetTable ?? ''),
-			decision.alias === undefined ? undefined : queryLocal(decision.alias),
-			this.schemaIdentifier(
-				this.schemaForRangeVar(plan, decision.targetTable ?? ''),
+			this.tableIdentifier(
+				decision.targetTable ?? '',
+				targetSchema !== undefined,
 			),
+			decision.alias === undefined ? undefined : queryLocal(decision.alias),
+			this.schemaIdentifier(targetSchema),
 		);
 
 		const sourceColumn = toColumnList(decision.sourceColumn);

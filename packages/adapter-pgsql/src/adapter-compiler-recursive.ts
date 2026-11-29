@@ -47,6 +47,7 @@ import {
 import {
 	emittedBindName,
 	hasBindingName,
+	shadowedTableMessage,
 	sourceClassifier,
 	withBindingName,
 } from './binding-registry.js';
@@ -73,7 +74,11 @@ import {
 	type RecursiveCteConfig,
 } from './recursive/index.js';
 import { queryScopeForBindingProjections } from './relation-target-projection.js';
-import { queryLocal, resolveDeclaredIdentifier } from './sql-identifier.js';
+import {
+	identifierText,
+	queryLocal,
+	resolveDeclaredIdentifier,
+} from './sql-identifier.js';
 import {
 	commonTableExpression,
 	requireStatementAst,
@@ -1060,6 +1065,34 @@ function buildUnnestCte(
  *
  * The CTE's parameters are numbered from $1; compileCteQuery() shifts them.
  */
+/**
+ * In the non-recursive term, an unqualified FROM spelled like the CTE is a
+ * self-reference PostgreSQL rejects. The base's table stays the declared
+ * table: it is emitted qualified when a schema is known, refused otherwise.
+ */
+function assertBaseDoesNotReadItsOwnName(
+	cteName: string,
+	base: QueryIntent,
+	deps: AdapterCompilerDeps,
+	options: CompileOptions | undefined,
+): void {
+	if (base.batchValuesSource || (options?.schemaName ?? deps.schemaName))
+		return;
+	if (
+		deps.model.getTable(base.from) === undefined ||
+		sourceClassifier(deps.bindingNames, deps.scope)(base.from) === 'local'
+	)
+		return;
+	const emitted = identifierText(
+		resolveDeclaredIdentifier(deps.declaredNames, deps.dbCasing ?? 'preserve', {
+			kind: 'table',
+			table: base.from,
+		}),
+	);
+	if (emitted === cteName)
+		throw new Error(shadowedTableMessage(base.from, emitted));
+}
+
 function buildRawCte(
 	cte: RawCteIntent,
 	anchorDeps: AdapterCompilerDeps,
@@ -1074,6 +1107,7 @@ function buildRawCte(
 } {
 	// Compile base (anchor) query
 	const baseQuery = cte.base as QueryIntent;
+	assertBaseDoesNotReadItsOwnName(cte.name, baseQuery, anchorDeps, options);
 	const baseCompiled = compileQueryEnvelope(
 		baseQuery,
 		options,

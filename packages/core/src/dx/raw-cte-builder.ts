@@ -16,18 +16,18 @@
  * ```
  */
 
-import {
-	type Adapter,
-	type CompiledQuery,
-	type CteQueryIntent,
-	type ExpressionIntent,
-	type ModelIR,
-	type OrderByIntent,
-	type QueryIntent,
-	type RawCteIntent,
-	type SelectWithExpressionsIntent,
-	type SortDirection,
-	type WhereIntent,
+import type {
+	Adapter,
+	CompiledQuery,
+	CteQueryIntent,
+	ExpressionIntent,
+	ModelIR,
+	OrderByIntent,
+	QueryIntent,
+	RawCteIntent,
+	SelectWithExpressionsIntent,
+	SortDirection,
+	WhereIntent,
 } from '@dbsp/types';
 import { executeCompiledQuery } from '../adapter.js';
 import { registerRelationalReadPolicy } from '../relational-read-plans.js';
