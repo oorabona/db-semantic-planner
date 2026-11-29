@@ -148,11 +148,11 @@ identity is the live index's OID.
   table converge manages or is adopting in the same call, and differs from its declaration only in
   those properties. The way out is to recreate the index as declared. An assert's `owns` (an API
   option, with the admission rules of [Owned surfaces](#owned-surfaces)) excludes an index from this
-  check. Two cases are not covered. An index that also differs in something else the comparison does
-  not see, such as a key's sort order, stays `no-drift`
-  ([#1172](https://github.com/oorabona/db-semantic-planner/issues/1172)). An index recreated under a
-  name that already has a record, by hand or by `REINDEX … CONCURRENTLY`, is not checked this way, and
-  converge does not drop it
+  check. Two cases are outside this refusal, and the rest of the call proceeds as if the index matched.
+  One is an index that also differs in something else the comparison does not see, such as a key's
+  sort order ([#1172](https://github.com/oorabona/db-semantic-planner/issues/1172)). The other is an
+  index recreated under a name that already has a record, by hand or by `REINDEX … CONCURRENTLY`;
+  converge does not drop it either
   ([#1187](https://github.com/oorabona/db-semantic-planner/issues/1187)).
 - **Removals.** An index the model no longer declares is dropped when its record matches the live
   index. An index adopted before index records existed, and still named in its table's recorded
@@ -442,10 +442,10 @@ them as `unmanaged-object`. Two ways take them into management:
   exactly, columns, types, defaults, keys and indexes included (after [External indexes](#external-indexes)
   masking and [Owned surfaces](#owned-surfaces) masking: owned CHECKs, owned indexes and owned column
   types are masked). A mismatch found while planning refuses
-  `adoption-refused` before anything is written. A table that passes these checks is still refused
+  `adoption-refused` before any adoption step runs. A table that passes these checks is still refused
   `unsupported-change` when one of its declared indexes has a hidden definition difference (see
-  [Index records and removals](#index-records-and-removals)); `initialize: 'adopt-existing'` may
-  already have created the ledger by then.
+  [Index records and removals](#index-records-and-removals)). In both refusals,
+  `initialize: 'adopt-existing'` may already have created the ledger.
 - Each table is adopted in its own transaction. A table that changes while its adoption runs is
   refused, and tables adopted earlier in the same call stay adopted; the next call skips them.
 - A table that is already managed is never adopted again, with `adopt: true` or

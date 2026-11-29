@@ -6989,6 +6989,7 @@ describe('convergePg', () => {
 			} finally {
 				await watched.end();
 			}
+			expect(log.length).toBeGreaterThan(0);
 			expect(log.some((sql) => /CREATE TEMP TABLE/u.test(sql))).toBe(false);
 		});
 
