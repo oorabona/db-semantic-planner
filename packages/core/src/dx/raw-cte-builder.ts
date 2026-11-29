@@ -144,8 +144,9 @@ export class RawCteQueryBuilder<TResult = unknown> {
 	/**
 	 * Select columns from the CTE result (ADR 0011 reference leaves): a column
 	 * name, an expression named with `.as(alias)`, or a schema `ref()`. A
-	 * `ColumnRef` and `null` are refused; a subquery follows `buildIntent()`'s
-	 * default-filter rule.
+	 * `ColumnRef` and `null` are refused. A subquery built by an ORM keeps its own
+	 * filter policy; any other subquery is refused until #1153, whatever the
+	 * filters in force.
 	 */
 	columns(
 		cols: readonly (
@@ -195,8 +196,9 @@ export class RawCteQueryBuilder<TResult = unknown> {
 
 	/**
 	 * Order the outer query result by a column name, an expression or an
-	 * output-column position. A `ColumnRef` and `null` are refused; a subquery
-	 * follows `buildIntent()`'s default-filter rule.
+	 * output-column position. A `ColumnRef` and `null` are refused. A subquery
+	 * built by an ORM keeps its own filter policy; any other subquery is refused
+	 * until #1153, whatever the filters in force.
 	 */
 	orderBy(column: OrderByLeaf, direction: SortDirection = 'asc'): this {
 		this.refuseColumnRef(column, 'orderBy');

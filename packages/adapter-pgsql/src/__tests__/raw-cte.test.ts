@@ -1045,6 +1045,13 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 					.dump(),
 		])
 			expect(run).toThrow(UNISSUED);
+		// The refusal does not depend on the filters in force.
+		expect(() =>
+			rc(off).columns(['id', subquery('categories').count().asExpr('n')]),
+		).toThrow(UNISSUED);
+		expect(() => rc(off).orderBy(subquery('categories').count())).toThrow(
+			UNISSUED,
+		);
 	});
 	it('treats a FROM naming the CTE as the local source', () => {
 		expect(
