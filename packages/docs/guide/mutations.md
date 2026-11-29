@@ -172,6 +172,43 @@ Each row column travels to PostgreSQL as one array, so a row cell must be a plai
 
 Two rows with the same match key (equal strings, numbers, booleans, bigints, dates or binary values) are refused too: PostgreSQL would update that row from one of them in no defined order. Merge them, or split the batch.
 
+That comparison reads the keys as given, before any SQL. Keys that differ as JavaScript values but are equal for the column are not seen, and PostgreSQL then picks one of the two rows: `'1.0'` and `'1'` in a `numeric` column, two spellings of one timestamp, `'[1]'` and `'[ 1 ]'` in a `jsonb` column, `'a'` and `'A'` under a case-insensitive collation, a number `1` beside a string `'1'`.
+
+#### Duplicate match check
+
+When a batch can carry such keys, ask PostgreSQL to check them:
+
+```typescript
+orm.update('users')
+  .batchSet(
+    'id',
+    [
+      { id: 1, name: 'Alice Smith' },
+      { id: 2, name: 'Bob Jones' },
+    ],
+    { duplicateMatchCheck: true },
+  )
+  .dump();
+```
+
+The statement then fails, changing no row, when a row it updates was matched by a batch row whose key equals another batch row's key for the match columns, compared after the column's cast and under its collation. The error is PostgreSQL's, with SQLSTATE `22P02` (also the code of invalid input in a cell) and a message that contains `"batchSet on <table>: <n> updated rows match more than one batch row"`; no bound value appears in it. Repeated keys that update no row (no row has that key, or `where()` excludes it) are accepted, and the comparison of keys as given is skipped: `.dump()` does not refuse them.
+
+The option changes the statement: the UPDATE runs inside a `WITH` whose outer `SELECT` holds the check, so `executeWithMeta()` reports the command `SELECT`. Returned rows, their conversion and the affected-row count are those of the plain statement. Measured on PostgreSQL 18.6 (medians of 7 runs, the plain statement = 1.00):
+
+| Batch | Plain | With the check |
+|---|---|---|
+| 1,000 keys, 1,000 rows, indexed match column | 11.4 ms | 14.7 ms (×1.29) |
+| 50,000 keys, 50,000 rows, indexed | 374.4 ms | 533.0 ms (×1.42) |
+| 1,000 keys, 1,000,000 rows, indexed | 21.1 ms | 20.7 ms (×0.98) |
+| 50,000 keys, 200,000 rows, not indexed | 478.1 ms | 543.6 ms (×1.14) |
+
+Bounds:
+
+- The check is exact when the `=` PostgreSQL resolves between the column and the cast batch key is an equivalence. The geometric types compare with a tolerance (`circle` by area): with them a batch can be refused although one batch row matched, or accepted although two did.
+- The batch key is cast to the type the model declares for the column (`dbType`, normalised: `varchar(25)` travels as `text[]`). When that is not the column's physical type, batch keys are compared under the cast's type.
+- A target whose rewrite rules forbid a data-modifying `WITH` or `UPDATE … RETURNING` (a `DO ALSO` rule, a conditional or multi-statement `DO INSTEAD` rule) cannot take the option: PostgreSQL refuses the statement with `0A000`.
+- An adapter declares the check with `capabilities.supportsBatchDuplicateMatchCheck`; the builders refuse the option for an adapter that does not. Code calling `adapter.compileBatchUpdate()` directly checks that flag itself.
+
 A row or match column of type `box`, `geometry` or `geography` is refused (its array form cannot travel in a column array); a column that appears only in `.set()` keeps its scalar assignment.
 
 ### Update All Rows (Intentional Full-Table)

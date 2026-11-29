@@ -3774,6 +3774,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 *   FROM unnest(CAST($1 AS type[]), CAST($2 AS type[])) AS t("match_col", "update_col")
 	 *   WHERE "table"."match_col" = t."match_col"
 	 *   [RETURNING ...]
+	 *
+	 * With `duplicateMatchCheck: true` on the intent the statement carries the
+	 * duplicate match check (`capabilities.supportsBatchDuplicateMatchCheck`).
 	 */
 	compileBatchUpdate(
 		intent: BatchUpdateIntent,

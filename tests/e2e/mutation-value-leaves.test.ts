@@ -9,6 +9,7 @@ import {
 	eq,
 	exprRef,
 	fn,
+	inArray,
 	op,
 	param,
 	sql as rawSql,
@@ -590,5 +591,692 @@ upsert into archive3 on id from src3 where id in (ids)`.run();
 			{ id: 3, title: 'c', score: 3 },
 			{ id: 9, title: 'keep', score: 0 },
 		]);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// #1178: batchSet's duplicate match check, run by PostgreSQL
+// ---------------------------------------------------------------------------
+
+const DM_SCHEMA = 'batchset_duplicate_match_e2e';
+const DM_ROLE = 'batchset_duplicate_match_e2e_role';
+
+const dmKeyed = (dbType: string) => ({
+	id: { type: 'integer', primaryKey: true },
+	k: { type: 'text', dbType },
+	v: { type: 'integer' },
+});
+const dmDb = schema({
+	dm_num: { ...dmKeyed('numeric'), note: { type: 'text', nullable: true } },
+	dm_tstz: dmKeyed('timestamptz'),
+	dm_ts: dmKeyed('timestamp'),
+	dm_json: dmKeyed('jsonb'),
+	dm_ci: dmKeyed('text'),
+	dm_comp: {
+		id: { type: 'integer', primaryKey: true },
+		org_id: { type: 'integer' },
+		user_id: { type: 'text', dbType: 'numeric' },
+		v: { type: 'integer' },
+	},
+	dm_vw: {
+		k: { type: 'text', dbType: 'numeric' },
+		v: { type: 'integer' },
+	},
+	dm_cp: dmKeyed('numeric'),
+	dm_rls: dmKeyed('numeric'),
+	dm_part: {
+		k: { type: 'text', dbType: 'numeric' },
+		v: { type: 'integer' },
+	},
+	dm_skip: dmKeyed('numeric'),
+	dm_rw: dmKeyed('numeric'),
+	dm_seq: {
+		...dmKeyed('numeric'),
+		seq: { type: 'bigint', js: 'number' },
+	},
+} as const);
+const dmCasedDb = schema(
+	{
+		dmCased: dmKeyed('numeric'),
+	} as const,
+	undefined,
+	{ dbCasing: 'snake_case' },
+);
+
+describe('batchSet duplicate match check on PostgreSQL (#1178)', () => {
+	const ON = { duplicateMatchCheck: true } as const;
+	const REFUSAL =
+		/"batchSet on (\w+): (\d+) updated rows match more than one batch row"/;
+	let pool: Awaited<ReturnType<typeof getTestPool>>;
+	let rolePool: Pool;
+	let orm: ReturnType<typeof dmOrm>;
+	let roleOrm: ReturnType<typeof dmOrm>;
+	let hasNondeterministicCollations = false;
+	const dmOrm = (p: Pool | Awaited<ReturnType<typeof getTestPool>>) =>
+		createOrm({
+			schema: dmDb,
+			adapter: createPgAdapter(p, { model: dmDb.model, schemaName: DM_SCHEMA }),
+			suppressDxWarnings: true,
+		});
+	const q = async (text: string) => (await pool.query(text)).rows;
+	const table = (name: string) =>
+		q(`SELECT k::text AS k, v FROM ${DM_SCHEMA}.${name} ORDER BY 1`);
+	const refusal = async (run: () => Promise<unknown>) => {
+		const error = (await run().then(
+			() => undefined,
+			(e: unknown) => e,
+		)) as { code?: string; message: string } | undefined;
+		if (error === undefined) throw new Error('the batch was not refused');
+		return {
+			code: error.code,
+			match: REFUSAL.exec(error.message)?.slice(1),
+			message: error.message,
+		};
+	};
+	type Keyed = 'dm_num' | 'dm_tstz' | 'dm_ts' | 'dm_json' | 'dm_ci';
+	const batch = (
+		target: ReturnType<typeof dmOrm>,
+		name:
+			| Keyed
+			| 'dm_vw'
+			| 'dm_cp'
+			| 'dm_rls'
+			| 'dm_part'
+			| 'dm_skip'
+			| 'dm_rw',
+		rows: { k: string; v: number }[],
+		options?: { duplicateMatchCheck: boolean },
+	) => target.update(name).batchSet('k', rows as never, options);
+
+	beforeAll(async () => {
+		pool = await getTestPool();
+		await dropSchema(DM_SCHEMA);
+		await pool.query(`DROP ROLE IF EXISTS ${DM_ROLE}`);
+		await createSchema(DM_SCHEMA);
+		const s = DM_SCHEMA;
+		const version = Number(
+			(await q('SHOW server_version_num'))[0]?.server_version_num,
+		);
+		hasNondeterministicCollations = version >= 120000;
+		const keyed = (name: string, type: string, extra = '') =>
+			pool.query(
+				`CREATE TABLE ${s}.${name} (id serial PRIMARY KEY, k ${type}, v int4${extra})`,
+			);
+		await keyed('dm_num', 'numeric', ', note text');
+		await keyed('dm_tstz', 'timestamptz');
+		await keyed('dm_ts', 'timestamp');
+		await keyed('dm_json', 'jsonb');
+		if (hasNondeterministicCollations) {
+			await pool.query(
+				`CREATE COLLATION ${s}.ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)`,
+			);
+			await keyed('dm_ci', `text COLLATE ${s}.ci`);
+		}
+		await pool.query(
+			`CREATE TABLE ${s}.dm_comp (id serial PRIMARY KEY, org_id int4, user_id numeric, v int4)`,
+		);
+		await keyed('dm_cased', 'numeric');
+		await pool.query(`CREATE VIEW ${s}.dm_vw AS SELECT k, v FROM ${s}.dm_num`);
+		await keyed('dm_cp', 'numeric');
+		await keyed('dm_rls', 'numeric');
+		await pool.query(
+			`CREATE TABLE ${s}.dm_part (k numeric, v int4) PARTITION BY RANGE (k)`,
+		);
+		await pool.query(
+			`CREATE TABLE ${s}.dm_part_1 PARTITION OF ${s}.dm_part FOR VALUES FROM (0) TO (10)`,
+		);
+		await pool.query(
+			`CREATE TABLE ${s}.dm_part_2 PARTITION OF ${s}.dm_part FOR VALUES FROM (10) TO (20)`,
+		);
+		await keyed('dm_skip', 'numeric');
+		await keyed('dm_rw', 'numeric');
+		await keyed('dm_seq', 'numeric', ', seq bigint');
+		// EXECUTE PROCEDURE: the spelling PostgreSQL 10 accepts.
+		await pool.query(
+			`CREATE FUNCTION ${s}.dm_skip_row() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'`,
+		);
+		await pool.query(
+			`CREATE TRIGGER dm_skip_row BEFORE UPDATE ON ${s}.dm_skip FOR EACH ROW EXECUTE PROCEDURE ${s}.dm_skip_row()`,
+		);
+		await pool.query(
+			`CREATE FUNCTION ${s}.dm_bump_key() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.k := NEW.k + 100; RETURN NEW; END'`,
+		);
+		await pool.query(
+			`CREATE TRIGGER dm_bump_key BEFORE UPDATE ON ${s}.dm_rw FOR EACH ROW EXECUTE PROCEDURE ${s}.dm_bump_key()`,
+		);
+		await pool.query(`CREATE ROLE ${DM_ROLE}`);
+		await pool.query(`GRANT USAGE ON SCHEMA ${s} TO ${DM_ROLE}`);
+		await pool.query(
+			`GRANT SELECT (k), UPDATE (v) ON ${s}.dm_cp TO ${DM_ROLE}`,
+		);
+		await pool.query(`GRANT SELECT, UPDATE ON ${s}.dm_rls TO ${DM_ROLE}`);
+		await pool.query(`ALTER TABLE ${s}.dm_rls ENABLE ROW LEVEL SECURITY`);
+		await pool.query(
+			`CREATE POLICY dm_read ON ${s}.dm_rls FOR SELECT USING (true)`,
+		);
+		await pool.query(
+			`CREATE POLICY dm_write ON ${s}.dm_rls FOR UPDATE USING (k < 10) WITH CHECK (v < 100)`,
+		);
+		rolePool = new Pool({
+			connectionString: process.env.DATABASE_URL as string,
+			options: `-c role=${DM_ROLE}`,
+			max: 2,
+		});
+		orm = dmOrm(pool);
+		roleOrm = dmOrm(rolePool);
+	});
+
+	beforeEach(async () => {
+		const s = DM_SCHEMA;
+		await pool.query(
+			`TRUNCATE ${s}.dm_num, ${s}.dm_tstz, ${s}.dm_ts, ${s}.dm_json, ${s}.dm_comp, ${s}.dm_cased, ${s}.dm_cp, ${s}.dm_rls, ${s}.dm_part, ${s}.dm_skip, ${s}.dm_rw, ${s}.dm_seq RESTART IDENTITY`,
+		);
+		if (hasNondeterministicCollations)
+			await pool.query(`TRUNCATE ${s}.dm_ci RESTART IDENTITY`);
+	});
+
+	afterAll(async () => {
+		await rolePool.end();
+		await dropSchema(DM_SCHEMA);
+		await pool.query(`DROP ROLE IF EXISTS ${DM_ROLE}`);
+		await closeTestDb();
+	});
+
+	it('batchSet: two batch rows updating one row are refused by PostgreSQL', async () => {
+		const s = DM_SCHEMA;
+		const typed: [Keyed, string, [string, string]][] = [
+			['dm_num', "'1'", ['1.0', '1']],
+			[
+				'dm_tstz',
+				"'2024-01-01 00:00:00+00'",
+				['2024-01-01 00:00:00+00', '2024-01-01 02:00:00+02'],
+			],
+			['dm_ts', "'2024-01-01'", ['2024-01-01', '2024-01-01T00:00:00']],
+			['dm_json', `'[1]'`, ['[1]', '[ 1 ]']],
+		];
+		if (hasNondeterministicCollations) typed.push(['dm_ci', "'a'", ['a', 'A']]);
+		for (const [name, stored, [first, second]] of typed) {
+			await pool.query(`INSERT INTO ${s}.${name} (k, v) VALUES (${stored}, 0)`);
+			const refused = await refusal(() =>
+				batch(
+					orm,
+					name,
+					[
+						{ k: first, v: 7771 },
+						{ k: second, v: 7772 },
+					],
+					ON,
+				).execute(),
+			);
+			expect([name, refused.code, refused.match]).toEqual([
+				name,
+				'22P02',
+				[name, '1'],
+			]);
+			// No bound value in the text.
+			expect(refused.message).not.toMatch(/777/);
+			expect(
+				await q(`SELECT v FROM ${s}.${name}`),
+				`${name} is unchanged`,
+			).toEqual([{ v: 0 }]);
+		}
+
+		// Composite keys equal after the cast.
+		await pool.query(
+			`INSERT INTO ${s}.dm_comp (org_id, user_id, v) VALUES (1, 1, 0)`,
+		);
+		const composite = await refusal(() =>
+			orm
+				.update('dm_comp')
+				.batchSet(
+					['org_id', 'user_id'],
+					[
+						{ org_id: 1, user_id: '1.0', v: 7 },
+						{ org_id: 1, user_id: '1', v: 8 },
+					],
+					ON,
+				)
+				.execute(),
+		);
+		expect([composite.code, composite.match]).toEqual([
+			'22P02',
+			['dm_comp', '1'],
+		]);
+		expect(await q(`SELECT v FROM ${s}.dm_comp`)).toEqual([{ v: 0 }]);
+
+		// The message names the logical table, not the physical one.
+		await pool.query(`INSERT INTO ${s}.dm_cased (k, v) VALUES (1, 0)`);
+		const cased = createOrm({
+			schema: dmCasedDb,
+			adapter: createPgAdapter(pool, {
+				model: dmCasedDb.model,
+				schemaName: DM_SCHEMA,
+				dbCasing: 'snake_case',
+			}),
+			suppressDxWarnings: true,
+		});
+		const casedRefusal = await refusal(() =>
+			cased
+				.update('dmCased')
+				.batchSet(
+					'k',
+					[
+						{ k: '1.0', v: 7 },
+						{ k: '1', v: 8 },
+					],
+					ON,
+				)
+				.execute(),
+		);
+		expect([casedRefusal.code, casedRefusal.match]).toEqual([
+			'22P02',
+			['dmCased', '1'],
+		]);
+
+		// One row matched three times, one twice, a third once: two rows counted,
+		// and the statement changes none of the three.
+		await pool.query(`TRUNCATE ${s}.dm_num RESTART IDENTITY`);
+		await pool.query(
+			`INSERT INTO ${s}.dm_num (k, v) VALUES (1, 0), (2, 0), (3, 0)`,
+		);
+		const counted = await refusal(() =>
+			batch(
+				orm,
+				'dm_num',
+				[
+					{ k: '1', v: 1 },
+					{ k: '1.0', v: 2 },
+					{ k: '1.00', v: 3 },
+					{ k: '2', v: 4 },
+					{ k: '2.0', v: 5 },
+					{ k: '3', v: 6 },
+				],
+				ON,
+			).execute(),
+		);
+		expect([counted.code, counted.match]).toEqual(['22P02', ['dm_num', '2']]);
+		expect(await table('dm_num')).toEqual([
+			{ k: '1', v: 0 },
+			{ k: '2', v: 0 },
+			{ k: '3', v: 0 },
+		]);
+
+		// A simple updatable view, and column grants.
+		const viewed = await refusal(() =>
+			batch(
+				orm,
+				'dm_vw',
+				[
+					{ k: '3.0', v: 7 },
+					{ k: '3', v: 8 },
+				],
+				ON,
+			).execute(),
+		);
+		expect([viewed.code, viewed.match]).toEqual(['22P02', ['dm_vw', '1']]);
+		await pool.query(`INSERT INTO ${s}.dm_cp (k, v) VALUES (1, 0)`);
+		const granted = await refusal(() =>
+			batch(
+				roleOrm,
+				'dm_cp',
+				[
+					{ k: '1.0', v: 7 },
+					{ k: '1', v: 8 },
+				],
+				ON,
+			).execute(),
+		);
+		expect([granted.code, granted.match]).toEqual(['22P02', ['dm_cp', '1']]);
+
+		// PostgreSQL's own WITH CHECK refusal comes first.
+		await pool.query(`INSERT INTO ${s}.dm_rls (k, v) VALUES (1, 0)`);
+		const policy = await refusal(() =>
+			batch(
+				roleOrm,
+				'dm_rls',
+				[
+					{ k: '1.0', v: 500 },
+					{ k: '1', v: 600 },
+				],
+				ON,
+			).execute(),
+		);
+		expect(policy.code).toBe('42501');
+		expect(policy.message).toMatch(/row-level security policy/);
+	});
+
+	it('batchSet: a batch whose updated rows match one batch row each is updated', async () => {
+		const s = DM_SCHEMA;
+		const typed: [Keyed, string, string, string][] = [
+			['dm_num', "'1'", '1.0', '2'],
+			[
+				'dm_tstz',
+				"'2024-01-01 00:00:00+00'",
+				'2024-01-01 02:00:00+02',
+				'2024-01-02 00:00:00+00',
+			],
+			['dm_ts', "'2024-01-01'", '2024-01-01T00:00:00', '2024-01-02'],
+			['dm_json', `'[1]'`, '[ 1 ]', '[2]'],
+		];
+		if (hasNondeterministicCollations) typed.push(['dm_ci', "'a'", 'A', 'b']);
+		for (const [name, stored, matching, other] of typed) {
+			await pool.query(`INSERT INTO ${s}.${name} (k, v) VALUES (${stored}, 0)`);
+			const result = await batch(
+				orm,
+				name,
+				[
+					{ k: matching, v: 7 },
+					{ k: other, v: 8 },
+				],
+				ON,
+			).affectedRows();
+			expect([name, result]).toEqual([name, 1]);
+			expect(await q(`SELECT v FROM ${s}.${name}`)).toEqual([{ v: 7 }]);
+		}
+
+		// The view (dm_num holds key 1 from the loop) and the column grants.
+		expect(
+			await batch(orm, 'dm_vw', [{ k: '1.00', v: 9 }], ON).affectedRows(),
+		).toBe(1);
+		expect(await table('dm_num')).toEqual([{ k: '1', v: 9 }]);
+		await pool.query(`INSERT INTO ${s}.dm_cp (k, v) VALUES (1, 0), (2, 0)`);
+		expect(
+			await batch(
+				roleOrm,
+				'dm_cp',
+				[
+					{ k: '1.0', v: 7 },
+					{ k: '2', v: 8 },
+				],
+				ON,
+			).affectedRows(),
+		).toBe(2);
+		expect(await table('dm_cp')).toEqual([
+			{ k: '1', v: 7 },
+			{ k: '2', v: 8 },
+		]);
+
+		// RETURNING a listed column.
+		const returned = await orm
+			.update('dm_num')
+			.batchSet('k', [{ k: '1', v: 3 }], ON)
+			.returning(['id'])
+			.execute();
+		expect(returned).toEqual([{ id: 1 }]);
+
+		// Two partitions.
+		await pool.query(`INSERT INTO ${s}.dm_part VALUES (1, 0), (11, 0)`);
+		expect(
+			await batch(
+				orm,
+				'dm_part',
+				[
+					{ k: '1', v: 7 },
+					{ k: '11', v: 8 },
+				],
+				ON,
+			).affectedRows(),
+		).toBe(2);
+		expect(await table('dm_part')).toEqual([
+			{ k: '1', v: 7 },
+			{ k: '11', v: 8 },
+		]);
+
+		// Composite keys sharing a component.
+		await pool.query(
+			`INSERT INTO ${s}.dm_comp (org_id, user_id, v) VALUES (1, 1, 0), (1, 2, 0)`,
+		);
+		expect(
+			await orm
+				.update('dm_comp')
+				.batchSet(
+					['org_id', 'user_id'],
+					[
+						{ org_id: 1, user_id: '1', v: 7 },
+						{ org_id: 1, user_id: '2', v: 8 },
+					],
+					ON,
+				)
+				.affectedRows(),
+		).toBe(2);
+
+		// Repeated keys matching no row, beside a key that matches one.
+		await pool.query(`TRUNCATE ${s}.dm_num RESTART IDENTITY`);
+		await pool.query(
+			`INSERT INTO ${s}.dm_num (k, v, note) VALUES (5, 0, 'kept'), (6, 0, 'other')`,
+		);
+		expect(
+			await batch(
+				orm,
+				'dm_num',
+				[
+					{ k: '9', v: 1 },
+					{ k: '9.0', v: 2 },
+					{ k: '5', v: 3 },
+				],
+				ON,
+			).affectedRows(),
+		).toBe(1);
+
+		// A duplicate on a row the filter excludes.
+		expect(
+			await batch(
+				orm,
+				'dm_num',
+				[
+					{ k: '6', v: 1 },
+					{ k: '6.0', v: 2 },
+					{ k: '5', v: 4 },
+				],
+				ON,
+			)
+				.where(eq('note', 'kept'))
+				.affectedRows(),
+		).toBe(1);
+		expect(await table('dm_num')).toEqual([
+			{ k: '5', v: 4 },
+			{ k: '6', v: 0 },
+		]);
+
+		// A duplicate on a row the UPDATE policy's USING hides.
+		await pool.query(`INSERT INTO ${s}.dm_rls (k, v) VALUES (1, 0), (20, 0)`);
+		expect(
+			await batch(
+				roleOrm,
+				'dm_rls',
+				[
+					{ k: '20', v: 5 },
+					{ k: '20.0', v: 6 },
+					{ k: '1', v: 7 },
+				],
+				ON,
+			).affectedRows(),
+		).toBe(1);
+		expect(await table('dm_rls')).toEqual([
+			{ k: '1', v: 7 },
+			{ k: '20', v: 0 },
+		]);
+
+		// A filter that selects no row.
+		expect(
+			await batch(
+				orm,
+				'dm_num',
+				[
+					{ k: '5', v: 1 },
+					{ k: '5.0', v: 2 },
+				],
+				ON,
+			)
+				.where(inArray('id', []))
+				.affectedRows(),
+		).toBe(0);
+
+		// Two target rows sharing a key, matched by one batch row.
+		await pool.query(`INSERT INTO ${s}.dm_num (k, v) VALUES (7, 0), (7, 0)`);
+		expect(
+			await batch(orm, 'dm_num', [{ k: '7', v: 9 }], ON).affectedRows(),
+		).toBe(2);
+
+		// A BEFORE UPDATE trigger that skips every row.
+		await pool.query(`INSERT INTO ${s}.dm_skip (k, v) VALUES (1, 0)`);
+		expect(
+			await batch(
+				orm,
+				'dm_skip',
+				[
+					{ k: '1', v: 1 },
+					{ k: '1.0', v: 2 },
+				],
+				ON,
+			).affectedRows(),
+		).toBe(0);
+
+		// The UPDATE's projection is kept: a bigint declared js: 'number'.
+		await pool.query(`INSERT INTO ${s}.dm_seq (k, v, seq) VALUES (1, 0, 42)`);
+		expect(
+			await orm
+				.update('dm_seq')
+				.batchSet('k', [{ k: '1', v: 1 }], ON)
+				.returning(['seq'])
+				.execute(),
+		).toEqual([{ seq: 42 }]);
+
+		// Without RETURNING the adapter reports no rows, the row count, and the
+		// outer statement's command.
+		await pool.query(`INSERT INTO ${s}.dm_cp (k, v) VALUES (3, 0)`);
+		const adapter = createPgAdapter(pool, {
+			model: dmDb.model,
+			schemaName: DM_SCHEMA,
+		});
+		expect(
+			await adapter.executeWithMeta(
+				adapter.compileBatchUpdate({
+					type: 'batchUpdate',
+					table: 'dm_cp',
+					matchColumns: ['k'],
+					updates: [
+						{ k: '1', v: 1 },
+						{ k: '3', v: 2 },
+					],
+					duplicateMatchCheck: true,
+				}),
+			),
+		).toEqual({ rows: [], rowCount: 2, command: 'SELECT' });
+	});
+
+	it('batchSet: without the duplicate match check PostgreSQL picks one row', async () => {
+		await pool.query(`INSERT INTO ${DM_SCHEMA}.dm_num (k, v) VALUES (1, 0)`);
+		const result = await batch(orm, 'dm_num', [
+			{ k: '1.0', v: 7 },
+			{ k: '1', v: 8 },
+		]).affectedRows();
+
+		expect(result).toBe(1);
+		const [row] = await table('dm_num');
+		expect([7, 8]).toContain(row?.v);
+	});
+
+	it('batchSet: the duplicate match check reads the matched batch keys', async () => {
+		const s = DM_SCHEMA;
+		const seed = () =>
+			pool.query(
+				`TRUNCATE ${s}.dm_num RESTART IDENTITY; INSERT INTO ${s}.dm_num (k, v, note) VALUES (1, 0, 'x'), (2, 0, 'y')`,
+			);
+		const rewritten = (
+			rows: { k: string; v: number }[],
+			options?: { duplicateMatchCheck: boolean },
+		) => batch(orm, 'dm_num', rows, options).set({ k: '9' });
+
+		// A scalar SET of the match column does not hide a duplicate…
+		await seed();
+		const refused = await refusal(() =>
+			rewritten(
+				[
+					{ k: '1.0', v: 7 },
+					{ k: '1', v: 8 },
+				],
+				ON,
+			).execute(),
+		);
+		expect([refused.code, refused.match]).toEqual(['22P02', ['dm_num', '1']]);
+		// …and repeated keys equal to the written value refuse nothing.
+		expect(
+			await rewritten(
+				[
+					{ k: '1', v: 1 },
+					{ k: '9', v: 2 },
+					{ k: '9.0', v: 3 },
+				],
+				ON,
+			).affectedRows(),
+		).toBe(1);
+		expect(await table('dm_num')).toEqual([
+			{ k: '2', v: 0 },
+			{ k: '9', v: 1 },
+		]);
+
+		// A trigger that rewrites the match column.
+		await pool.query(`INSERT INTO ${s}.dm_rw (k, v) VALUES (1, 0)`);
+		const triggered = await refusal(() =>
+			batch(
+				orm,
+				'dm_rw',
+				[
+					{ k: '1.0', v: 5 },
+					{ k: '1', v: 6 },
+				],
+				ON,
+			).execute(),
+		);
+		expect([triggered.code, triggered.match]).toEqual([
+			'22P02',
+			['dm_rw', '1'],
+		]);
+		expect(
+			await batch(orm, 'dm_rw', [{ k: '1', v: 5 }], ON).affectedRows(),
+		).toBe(1);
+		expect(await table('dm_rw')).toEqual([{ k: '101', v: 5 }]);
+
+		// RETURNING *: the objects of today's statement, also when the key is rewritten.
+		const byId = (rows: unknown) =>
+			Object.fromEntries(
+				(rows as { id: number }[]).map((row) => [row.id, row]),
+			);
+		const star = async (
+			build: (options?: {
+				duplicateMatchCheck: boolean;
+			}) => ReturnType<typeof batch>,
+			options?: { duplicateMatchCheck: boolean },
+		) => {
+			await seed();
+			return byId(
+				await build(options)
+					.returning(['*'] as never)
+					.execute(),
+			);
+		};
+		const plainRows = [
+			{ k: '1', v: 7 },
+			{ k: '2', v: 8 },
+		];
+		const expected = {
+			1: { id: 1, k: '1', v: 7, note: 'x' },
+			2: { id: 2, k: '2', v: 8, note: 'y' },
+		};
+		expect(await star((o) => batch(orm, 'dm_num', plainRows, o))).toEqual(
+			expected,
+		);
+		expect(await star((o) => batch(orm, 'dm_num', plainRows, o), ON)).toEqual(
+			expected,
+		);
+		// The batch key, not the written 9.
+		const rewrittenRow = { 1: { id: 1, k: '1', v: 7, note: 'x' } };
+		expect(await star((o) => rewritten([{ k: '1', v: 7 }], o))).toEqual(
+			rewrittenRow,
+		);
+		expect(await star((o) => rewritten([{ k: '1', v: 7 }], o), ON)).toEqual(
+			rewrittenRow,
+		);
 	});
 });

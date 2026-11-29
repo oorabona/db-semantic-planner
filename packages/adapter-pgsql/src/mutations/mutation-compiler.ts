@@ -569,6 +569,9 @@ export interface BatchUpdateConfig {
  *   FROM unnest(CAST($1 AS type[]), CAST($2 AS type[])) AS t("match_col", "update_col")
  *   WHERE "table"."match_col" = t."match_col"
  *   [RETURNING ...]
+ *
+ * `duplicateMatchCheck: true` on the intent wraps this statement in its check
+ * (see `duplicate-match-check.ts`).
  */
 export function compileUnnestUpdate(
 	config: BatchUpdateConfig,

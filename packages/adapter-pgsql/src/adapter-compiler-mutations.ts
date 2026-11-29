@@ -1248,6 +1248,9 @@ export function compileUpdate(
  *   WHERE "table"."match_col" = t."match_col"
  *   [RETURNING ...]
  *
+ * With `duplicateMatchCheck: true` on the intent the statement carries the
+ * duplicate match check and the comparison of keys as given is skipped.
+ *
  * Extracted body of PgAdapter.compileBatchUpdate().
  */
 export function compileBatchUpdate(
