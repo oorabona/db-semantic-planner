@@ -12,6 +12,7 @@ export function findDefaultFilterScan(
 	path: string,
 	skipRoot = false,
 	derivedRanges: ReadonlySet<string> = new Set(),
+	skipNode?: (node: object) => boolean,
 ): { table: string; path: string } | undefined {
 	if (!filters || !Object.keys(filters).length) return;
 	const root = intent as QueryIntent;
@@ -28,6 +29,7 @@ export function findDefaultFilterScan(
 			});
 			return;
 		}
+		if (skipNode?.(value)) return;
 		const node = value as Record<string, unknown>;
 		if (
 			node.kind === 'param' ||
@@ -99,6 +101,7 @@ export function assertUnplannedDefaultFilters(
 	path: string,
 	skipRoot = false,
 	derivedRanges: ReadonlySet<string> = new Set(),
+	skipNode?: (node: object) => boolean,
 ): void {
 	const scan = findDefaultFilterScan(
 		intent,
@@ -107,6 +110,7 @@ export function assertUnplannedDefaultFilters(
 		path,
 		skipRoot,
 		derivedRanges,
+		skipNode,
 	);
 	if (scan)
 		throw new Error(

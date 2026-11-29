@@ -16,27 +16,27 @@
  * ```
  */
 
-import {
-	type Adapter,
-	type CompiledQuery,
-	type CteQueryIntent,
-	type ExpressionIntent,
-	type ModelIR,
-	NotYetSupportedError,
-	type OrderByIntent,
-	type QueryIntent,
-	type RawCteIntent,
-	type SelectWithExpressionsIntent,
-	type SortDirection,
-	type WhereIntent,
+import type {
+	Adapter,
+	CompiledQuery,
+	CteQueryIntent,
+	ExpressionIntent,
+	ModelIR,
+	OrderByIntent,
+	QueryIntent,
+	RawCteIntent,
+	SelectWithExpressionsIntent,
+	SortDirection,
+	WhereIntent,
 } from '@dbsp/types';
 import { executeCompiledQuery } from '../adapter.js';
-import { isBoundPayload } from '../intent-payload.js';
+import { getRelationalReadPolicy } from '../relational-read-plans.js';
 import {
 	andWhere,
 	requireAdapter as requireAdapterUtil,
 } from './builder-utils.js';
 import type { OrderByLeaf } from './coerce.js';
+import { assertUnplannedDefaultFilters } from './default-filter-refusals.js';
 import { InvalidOperationError } from './errors.js';
 import {
 	columnEntry,
@@ -44,8 +44,7 @@ import {
 	type QueryBuilderImpl,
 } from './query-builder.js';
 import type { QueryBuilder } from './query-builder-types.js';
-import type { RefDefinition } from './schema.js';
-import { isSubqueryExpression } from './subquery-builder.js';
+import type { DefaultFilters, RefDefinition } from './schema.js';
 import { NON_SUBQUERY_BUILDER_BRAND } from './symbols.js';
 import { type ColumnRef, isColumnRef } from './table-ref.js';
 import type { ColumnSpec } from './types.js';
@@ -55,25 +54,6 @@ import type { ColumnSpec } from './types.js';
  * an EXISTS or IN body, or any other node carrying a query body. Bound and
  * literal payloads are data and are not entered (#1095).
  */
-function holdsSubquery(node: unknown): boolean {
-	if (Array.isArray(node)) return node.some(holdsSubquery);
-	if (typeof node !== 'object' || node === null) return false;
-	if (isSubqueryExpression(node)) return true;
-	const candidate = node as {
-		readonly kind?: unknown;
-		readonly type?: unknown;
-		readonly from?: unknown;
-	};
-	if (candidate.kind === 'param' || candidate.kind === 'literal') return false;
-	if (candidate.type === 'select' && typeof candidate.from === 'string')
-		return true;
-	const record = node as Readonly<Record<string, unknown>>;
-	return Object.entries(record).some(
-		([key, child]) =>
-			isSubqueryExpression(child) ||
-			(!isBoundPayload(record, key, child) && holdsSubquery(child)),
-	);
-}
 
 /**
  * Options for `orm.recursive()`.
@@ -115,6 +95,8 @@ export class RawCteQueryBuilder<TResult = unknown> {
 	private readonly adapter: Adapter | undefined;
 	private readonly schemaName: string | undefined;
 	private readonly model: ModelIR | undefined;
+	/** The issuing ORM's filters in force; undefined after `withoutDefaultFilters()`. */
+	private readonly defaultFilters: DefaultFilters | undefined;
 
 	private outerSelect: SelectWithExpressionsIntent | undefined;
 	private outerWhere: WhereIntent | undefined;
@@ -128,18 +110,21 @@ export class RawCteQueryBuilder<TResult = unknown> {
 		adapter?: Adapter,
 		schemaName?: string,
 		model?: ModelIR,
+		defaultFilters?: DefaultFilters,
 	) {
 		this.cteName = cteName;
 		this.rawCteIntent = rawCteIntent;
 		this.adapter = adapter;
 		this.schemaName = schemaName;
 		this.model = model;
+		this.defaultFilters = defaultFilters;
 	}
 
 	/**
 	 * Select columns from the CTE result (ADR 0011 reference leaves): a column
 	 * name, an expression named with `.as(alias)`, or a schema `ref()`. A
-	 * `ColumnRef`, `null` and a subquery (#1095) are refused.
+	 * `ColumnRef` and `null` are refused; a subquery follows `buildIntent()`'s
+	 * default-filter rule.
 	 */
 	columns(
 		cols: readonly (
@@ -157,15 +142,11 @@ export class RawCteQueryBuilder<TResult = unknown> {
 
 	/**
 	 * One outer `columns()` entry, under `QueryBuilder.columns`'s leaf rule
-	 * (ADR 0011). A `ColumnRef` names a model table, never the CTE, and a
-	 * subquery would read without the ORM's default filters (#1095).
+	 * (ADR 0011). A `ColumnRef` names a model table, never the CTE.
 	 */
 	private outerColumn(column: unknown): ExpressionIntent {
 		this.refuseColumnRef(column, 'columns');
-		const intent = columnEntry(column, this.cteName);
-		if (holdsSubquery(intent))
-			throw new NotYetSupportedError('a subquery', 'raw CTE column', 1095);
-		return intent;
+		return columnEntry(column, this.cteName);
 	}
 
 	private refuseColumnRef(leaf: unknown, helper: string): void {
@@ -186,14 +167,12 @@ export class RawCteQueryBuilder<TResult = unknown> {
 
 	/**
 	 * Order the outer query result by a column name, an expression or an
-	 * output-column position. A `ColumnRef`, `null` and a subquery (#1095) are
-	 * refused.
+	 * output-column position. A `ColumnRef` and `null` are refused; a subquery
+	 * follows `buildIntent()`'s default-filter rule.
 	 */
 	orderBy(column: OrderByLeaf, direction: SortDirection = 'asc'): this {
 		this.refuseColumnRef(column, 'orderBy');
 		const clause: OrderByIntent = orderingOf(column, direction, undefined);
-		if ('expression' in clause && holdsSubquery(clause.expression))
-			throw new NotYetSupportedError('a subquery', 'raw CTE ordering', 1095);
 		this.outerOrderBy = [...(this.outerOrderBy ?? []), clause];
 		return this;
 	}
@@ -215,7 +194,11 @@ export class RawCteQueryBuilder<TResult = unknown> {
 	}
 
 	/**
-	 * Build the CteQueryIntent AST.
+	 * Build the CteQueryIntent AST. With the ORM's default filters in force, a
+	 * subquery of the outer query that scans a filtered table and carries no
+	 * issued read policy is refused, as a step reading the CTE is: the outer
+	 * query is planned over a query-local source, where an unissued body has no
+	 * filter policy of its own. A builder issued by an ORM keeps its own policy.
 	 */
 	buildIntent(): CteQueryIntent {
 		const outerIntent: QueryIntent = {
@@ -227,6 +210,16 @@ export class RawCteQueryBuilder<TResult = unknown> {
 			...(this.outerLimit !== undefined && { limit: this.outerLimit }),
 			...(this.outerOffset !== undefined && { offset: this.outerOffset }),
 		};
+		if (this.model !== undefined)
+			assertUnplannedDefaultFilters(
+				outerIntent,
+				this.model,
+				this.defaultFilters,
+				'raw CTE outer query',
+				true,
+				new Set([this.cteName]),
+				(node) => getRelationalReadPolicy(node as QueryIntent) !== undefined,
+			);
 
 		return {
 			kind: 'cteQuery',
@@ -301,6 +294,7 @@ export function createRawCteBuilder<TResult = unknown>(
 	adapter?: Adapter,
 	schemaName?: string,
 	model?: ModelIR,
+	defaultFilters?: DefaultFilters,
 ): RawCteQueryBuilder<TResult> {
 	const baseIntent = (
 		options.base as unknown as QueryBuilderImpl<unknown>
@@ -327,6 +321,7 @@ export function createRawCteBuilder<TResult = unknown>(
 		adapter,
 		schemaName,
 		model,
+		defaultFilters,
 	);
 }
 

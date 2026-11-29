@@ -3,6 +3,8 @@ import type { QueryIntent } from './intent-ast.js';
 
 /** Open issue of every not-yet condition-body construct (ADR 0010). */
 const CONDITION_BODY_ISSUE = 1087;
+const SCALAR_ONE_COLUMN =
+	'(scalar subquery must project exactly one column — select one field or one aggregate)';
 /** A scalar body names the issue the expression scalar body names for the same construct. */
 const SCALAR_BODY_ISSUES: Readonly<Record<string, number>> = {
 	joins: 1039,
@@ -173,6 +175,32 @@ export function assertNoUnsupportedSubqueryModifiers(
 			// (the scalar comparison uses only the first column).
 			semantic.push(
 				`multi-field projection [${select.fields.join(', ')}] (scalar subquery must project exactly one column — use a single field)`,
+			);
+		} else if (select?.type === 'fields') {
+			// One named column, or the lowering projects `"*"` in its place.
+			const field = select.fields?.[0];
+			const reason =
+				field === undefined
+					? 'empty fields list'
+					: field === ''
+						? 'an empty field name'
+						: field === '*' || field.endsWith('.*')
+							? "a '*' field"
+							: undefined;
+			if (reason !== undefined) semantic.push(`${reason} ${SCALAR_ONE_COLUMN}`);
+		} else if (
+			select?.type === 'aggregate' &&
+			(select.aggregates?.length ?? 0) === 0
+		) {
+			semantic.push(`empty aggregate list ${SCALAR_ONE_COLUMN}`);
+		} else if (
+			select?.type === 'aggregate' &&
+			select.fields != null &&
+			select.fields.length > 0
+		) {
+			// The lowering projects the aggregate and drops the fields beside it.
+			semantic.push(
+				`aggregate projection beside fields [${select.fields.join(', ')}] ${SCALAR_ONE_COLUMN}`,
 			);
 		} else if (
 			select?.type === 'aggregate' &&

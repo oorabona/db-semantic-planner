@@ -1,4 +1,5 @@
 import {
+	assertRecursiveEmitNotSet,
 	getRelationalReadPlan,
 	planInScope,
 	resolveReportIncludes,
@@ -403,6 +404,8 @@ export function compileRecursive<T = unknown>(
 	const schemaName = deps.schemaName;
 	const state = createCompilerState();
 	const intent = report.intent;
+	// A report built without planRecursive reaches here too.
+	assertRecursiveEmitNotSet(intent);
 	const traversal = intent.traversal;
 
 	const trackPath = intent.track?.path !== undefined;
@@ -897,6 +900,8 @@ function compileCteQueryEnvelope<T = unknown>(
 			...visibleCteDeps,
 			relationTargetProjections: cteProjectionByName,
 		},
+		undefined,
+		true,
 	);
 
 	// 3. Shift the outer query's parameters after the CTEs' and attach the CTEs

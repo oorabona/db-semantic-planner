@@ -133,13 +133,14 @@ export interface AggregateExpressionIntent {
 export type PseudoColumnTraversal = string;
 
 /**
- * Pseudo-column expression intent for self-referential traversal.
- * Enables access to columns on related rows in hierarchical structures.
+ * Pseudo-column expression intent for self-referential traversal, as NQL
+ * emits it for `parent.name` or `ascendant.title`.
+ *
+ * No compiler emits it: a pseudo-column element in a projection is refused at
+ * planning, naming its output name. Read the related rows with an include or a
+ * recursive traversal instead.
  *
  * @example { kind: 'pseudoColumn', traversal: 'parent', targetColumn: 'name', as: 'parent.name' }
- *          → SELECT parent_row.name AS "parent.name" via CTE join
- * @example { kind: 'pseudoColumn', traversal: 'ascendant', targetColumn: 'title', as: 'ancestor_title' }
- *          → Recursive CTE to find all ancestors, return their title column
  */
 export interface PseudoColumnExpressionIntent {
 	readonly kind: 'pseudoColumn';

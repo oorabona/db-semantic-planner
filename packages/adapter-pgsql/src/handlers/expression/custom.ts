@@ -157,13 +157,18 @@ export function compileExpressionIntent(
 			const operator = i.operator;
 			assertSafeOperator(operator);
 			// ParadeDB's `relation @@@ query` takes a whole-row relation reference
-			// on its left.  fullTextSearch() encodes that relation
-			// as a ref intent, so resolve its QueryScope binding rather than trying
-			// to address a same-named declared column.
-			const leftNode =
+			// on its left: a bare range name (fullTextSearch() encodes its relation
+			// so) or `qualifier.*`. A qualified column stays a column.
+			const leftColumn =
 				operator === '@@@' && i.left.kind === 'ref'
-					? expressionWholeRowRef((i.left as RefExpressionIntent).column, ctx)
-					: compileExpressionIntent(i.left, ctx, state);
+					? (i.left as RefExpressionIntent).column
+					: undefined;
+			const leftNode =
+				leftColumn !== undefined && !leftColumn.includes('.')
+					? expressionWholeRowRef(leftColumn, ctx)
+					: leftColumn?.endsWith('.*')
+						? expressionWholeRowRef(leftColumn.slice(0, -2), ctx)
+						: compileExpressionIntent(i.left, ctx, state);
 			const rightNode = compileExpressionIntent(i.right, ctx, state);
 			return {
 				A_Expr: {

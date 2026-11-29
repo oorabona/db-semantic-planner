@@ -455,27 +455,14 @@
   },
   {
     "case": "nql/json_agg/1/via-alias/flat/single/projection",
-    "sql": "SELECT roots.id FROM roots LEFT JOIN children AS children ON roots.id = children.\"rootId\"",
+    "sql": null,
     "params": [],
-    "error": null,
-    "payloads": [
-      {
-        "path": "children",
-        "publicKey": "children",
-        "strategy": "join",
-        "outputMode": "flat",
-        "table": "children",
-        "isToOne": true,
-        "outputLabel": "children_json",
-        "columns": [],
-        "children": []
-      }
-    ],
-    "rows": [
-      {
-        "id": 1
-      }
-    ]
+    "error": {
+      "class": "Error",
+      "message": "Pseudo-column projection 'children.name' is not compiled; read the related rows with include() or a recursive traversal instead."
+    },
+    "payloads": [],
+    "rows": []
   },
   {
     "case": "orm/json_agg/1/via-alias/flat/single/ordered-limit",

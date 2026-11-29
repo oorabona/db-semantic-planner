@@ -1168,6 +1168,7 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 				adapter,
 				schemaName,
 				model,
+				defaultFilters,
 			);
 		},
 

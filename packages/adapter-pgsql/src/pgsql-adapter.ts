@@ -3913,7 +3913,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		bindingProjections?: NqlBindingProjectionRegistry,
 	): CompiledQuery<T> {
 		validateRecursiveSetOperation(intent, model, this.dialectCapabilities);
-		const compileFn: SetOperationLeafCompiler = (query) => {
+		const compileFn: SetOperationLeafCompiler = (query, exposesNames) => {
 			const leafOptions: CompileOptions & { model: ModelIR } = {
 				...options,
 				model,
@@ -3948,7 +3948,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							},
 							{ isLocalSource },
 						));
-			const compiled = compileSelectEnvelope(planReport, leafOptions, deps);
+			const compiled = compileSelectEnvelope(
+				planReport,
+				leafOptions,
+				deps,
+				undefined,
+				exposesNames,
+			);
 			const registeredSource = getNqlBindingProjection(
 				bindingProjections,
 				query.from,

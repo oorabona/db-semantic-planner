@@ -438,6 +438,36 @@ export function resolveProjectionOutputLabel(
 	return undefined;
 }
 
+/**
+ * The name PostgreSQL gives a lowered target `resolveProjectionOutputLabel`
+ * reads as nameless: a constant, a parameter or an operator expression is
+ * `?column?` at the top of a target, `ARRAY[...]` is `array`, and a cast
+ * passes `array` up while its weak arguments pass nothing (PostgreSQL then
+ * names the cast by its type, which the adapter does not model).
+ */
+/** Constant (`A_Const` and the bare value nodes), parameter and operator nodes. */
+const WEAK_TARGET_NODES = [
+	'A_Const',
+	'Integer',
+	'Float',
+	'Boolean',
+	'String',
+	'BitString',
+	'ParamRef',
+	'A_Expr',
+] as const;
+
+function postgresTargetName(value: unknown, top = true): string | undefined {
+	if (!value || typeof value !== 'object') return undefined;
+	const node = value as Record<string, unknown>;
+	if (node.A_ArrayExpr) return 'array';
+	const cast = node.TypeCast as { arg?: unknown } | undefined;
+	if (cast) return postgresTargetName(cast.arg, false);
+	if (top && WEAK_TARGET_NODES.some((kind) => node[kind] !== undefined))
+		return '?column?';
+	return undefined;
+}
+
 /** Aggregate equality ignores alias syntax but retains the final output key. */
 export function aggregateProjectionIdentity(aggregate: {
 	readonly as?: string;
@@ -513,6 +543,7 @@ function addTargetCandidates(
 	ctx: AliasContext,
 	model: ModelIR,
 	declaredNames: DeclaredNameResolver | undefined,
+	nameUnnamedTargets: boolean,
 ): void {
 	const resTarget = (
 		target as { ResTarget?: { val?: unknown; name?: unknown } }
@@ -522,7 +553,10 @@ function addTargetCandidates(
 		typeof resTarget?.name === 'string' ? resTarget.name : undefined;
 	const fields = columnRefFields(value);
 	if (!fields) {
-		const label = outputAlias ?? resolveProjectionOutputLabel(value);
+		const label =
+			outputAlias ??
+			resolveProjectionOutputLabel(value) ??
+			(nameUnnamedTargets ? postgresTargetName(value) : undefined);
 		if (label) {
 			addCandidate(candidates, label, {
 				kind: 'expression',
@@ -648,6 +682,7 @@ function compiledProjectionCandidates(
 	rootTable: string,
 	model: ModelIR | undefined,
 	declaredNames?: DeclaredNameResolver,
+	nameUnnamedTargets = false,
 ): Map<string, ProjectionCandidate[]> {
 	const candidates = new Map<string, ProjectionCandidate[]>();
 	if (!model || !hasTableMap(model)) return candidates;
@@ -655,7 +690,14 @@ function compiledProjectionCandidates(
 	if (!targets) return candidates;
 	const ctx = buildAliasContext(ast, rootTable, model, declaredNames);
 	for (const target of targets) {
-		addTargetCandidates(target, candidates, ctx, model, declaredNames);
+		addTargetCandidates(
+			target,
+			candidates,
+			ctx,
+			model,
+			declaredNames,
+			nameUnnamedTargets,
+		);
 	}
 	return candidates;
 }
@@ -678,14 +720,27 @@ export function compiledProjectionLabels(
 	);
 }
 
+/**
+ * `nameUnnamedTargets` adds PostgreSQL's names for constant, parameter,
+ * operator and ARRAY targets. A caller leaves it off when the query reads a
+ * query-local source: `expandStar` expands such a star against the model
+ * table of the same name (#1147), so the extra names would collide falsely.
+ */
 export function buildCompiledColumnProjections(
 	ast: Node,
 	rootTable: string,
 	model: ModelIR | undefined,
 	declaredNames?: DeclaredNameResolver,
+	nameUnnamedTargets = false,
 ): ReadonlyMap<string, ColumnMetadataProjection> | undefined {
 	return finalizeProjections(
-		compiledProjectionCandidates(ast, rootTable, model, declaredNames),
+		compiledProjectionCandidates(
+			ast,
+			rootTable,
+			model,
+			declaredNames,
+			nameUnnamedTargets,
+		),
 	);
 }
 

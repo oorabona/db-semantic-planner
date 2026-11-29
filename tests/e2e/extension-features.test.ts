@@ -349,6 +349,30 @@ describe('extension feature real-DB e2e', () => {
 			expect(await titles(literal('turbo'))).toEqual(bound);
 		});
 
+		it('a qualified column on the left of @@@ searches that field only (#1084)', async () => {
+			requirePgSearch(capabilities);
+			const adapter = await getTestAdapter();
+			const orm = createOrm({ model: extensionFeaturesModel, adapter });
+			const titles = async (column: string) =>
+				(
+					(await orm
+						.withSchema(SCHEMA)
+						.select('documents')
+						.columns(['title'])
+						.where(
+							asWhereExpression(op('@@@', exprRef(column), param('planner'))),
+						)
+						.orderBy('title', 'asc')
+						.all()) as DocumentRow[]
+				).map((row) => row.title);
+
+			expect(await titles('documents.title')).toEqual(['Planner Body Match']);
+			expect(await titles('documents.body')).toEqual([
+				'Planner Body Match',
+				'Turbo Intro',
+			]);
+		});
+
 		it('AC-BE / score: a ColumnRef key orders as the column name (#1082)', async () => {
 			requirePgSearch(capabilities);
 			const adapter = await getTestAdapter();

@@ -343,7 +343,7 @@ function handleCustomExpressionSelect(
 
 /**
  * Maps each expression kind to its handler.
- * pseudoColumn is an intentional no-op — planner hints, not SQL.
+ * pseudoColumn throws: no compiler emits a pseudo-column traversal.
  */
 export const EXPRESSION_HANDLERS: Record<string, SelectExpressionHandler> = {
 	column: (expr, rootTable, decisions) =>
@@ -362,8 +362,11 @@ export const EXPRESSION_HANDLERS: Record<string, SelectExpressionHandler> = {
 		handleWindowExpression(expr, rootTable, decisions),
 	relationColumn: (expr, rootTable, decisions) =>
 		handleRelationColumnExpression(expr, rootTable, decisions),
-	pseudoColumn: () => {
-		// Planner hint, not SQL.
+	pseudoColumn: (expr) => {
+		// The planner refuses pseudo-column projections; never drop one here.
+		throw new Error(
+			`Pseudo-column projection '${String(expr.as ?? expr.targetColumn)}' is not compiled; read the related rows with include() or a recursive traversal instead.`,
+		);
 	},
 	arithmetic: (expr, rootTable, decisions) =>
 		handleArithmeticExpression(expr, rootTable, decisions),

@@ -64,7 +64,7 @@ export type FullTextSearchOptions = {
 	 *
 	 * @example
 	 * fullTextSearch({ query, fields, tableAlias: 'symbols' })
-	 * // → "symbols" @@@ paradedb.boolean(...)
+	 * // → symbols.* @@@ paradedb.boolean(...)
 	 */
 	readonly tableAlias: string;
 };
@@ -78,7 +78,7 @@ export type FullTextSearchOptions = {
  *
  * Produces:
  * ```sql
- * "tableAlias" @@@ paradedb.boolean(
+ * tableAlias.* @@@ paradedb.boolean(
  *   should => ARRAY[
  *     paradedb.boost(weight1, paradedb.parse(field => 'field1', query_string => $N)),
  *     paradedb.boost(weight2, paradedb.parse(field => 'field2', query_string => $N)),
@@ -139,7 +139,8 @@ export function fullTextSearch({
 		'paradedb.boolean',
 		namedArg('should', array(...boostExprs)),
 	);
-	return op('@@@', ref(tableAlias), booleanExpr);
+	// `tableAlias.*` names the range, never a same-named HAVING alias.
+	return op('@@@', ref(`${tableAlias}.*`), booleanExpr);
 }
 
 // ============================================================================

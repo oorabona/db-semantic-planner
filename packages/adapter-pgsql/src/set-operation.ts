@@ -32,6 +32,7 @@ export type SetOperationResult<T = unknown> = CompiledQuery<T>;
 /** Compiles one leaf of a set operation to an envelope carrying its tree. */
 export type SetOperationLeafCompiler = (
 	query: QueryIntent,
+	exposesNames: boolean,
 ) => ProjectionEnvelope;
 
 /**
@@ -40,17 +41,19 @@ export type SetOperationLeafCompiler = (
  * The left operand is compiled and checked before the right one is compiled.
  * The final set operation drops positional projection provenance through the
  * envelope so `finalizeEnvelope` owns the set-operation `js` fail-loud
- * behavior.
+ * behavior. Only the leftmost leaf's output names become the result's keys, so
+ * only that leaf is compiled with `exposesNames`.
  */
 export function compileSetOperationEnvelope(
 	intent: SetOperationIntent,
 	compileLeaf: SetOperationLeafCompiler,
+	exposesNames = true,
 ): ProjectionEnvelope {
-	const left = compileLeafOrBranch(intent.left, compileLeaf);
+	const left = compileLeafOrBranch(intent.left, compileLeaf, exposesNames);
 
 	assertRelationalOutput(left.hydrationPlan, 'Set operations');
 
-	const right = compileLeafOrBranch(intent.right, compileLeaf);
+	const right = compileLeafOrBranch(intent.right, compileLeaf, false);
 
 	assertRelationalOutput(right.hydrationPlan, 'Set operations');
 
@@ -80,12 +83,14 @@ export function compileSetOperationEnvelope(
 function compileLeafOrBranch(
 	intent: QueryIntent | SetOperationIntent,
 	compileLeaf: SetOperationLeafCompiler,
+	exposesNames: boolean,
 ): ProjectionEnvelope {
 	if ('kind' in intent && intent.kind === 'setOperation') {
 		return compileSetOperationEnvelope(
 			intent as SetOperationIntent,
 			compileLeaf,
+			exposesNames,
 		);
 	}
-	return compileLeaf(intent as QueryIntent);
+	return compileLeaf(intent as QueryIntent, exposesNames);
 }

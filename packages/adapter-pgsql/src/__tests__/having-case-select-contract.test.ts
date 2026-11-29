@@ -9,6 +9,7 @@ import {
 	exists,
 	exprRef,
 	fn,
+	fullTextSearch,
 	gt,
 	inArray,
 	inSubquery,
@@ -2251,5 +2252,93 @@ b | select case when score = 1 then 1 else 0 end as c`.dump(),
 		expect(spy.mock.calls.length).toBeGreaterThanOrEqual(2);
 		for (const [input] of spy.mock.calls)
 			expect(input).toMatchObject({ rootsResolved: true });
+	});
+});
+
+describe('@@@ in HAVING (#1084)', () => {
+	const db = schema({
+		posts: {
+			id: { type: 'integer', primaryKey: true },
+			title: 'text',
+			body: 'text',
+		},
+	});
+	const o = createOrm({
+		schema: db,
+		adapter: createPgCompileOnlyAdapter({ model: db.model }),
+		suppressDxWarnings: true,
+	});
+	it('@@@ follows the HAVING aggregate-alias precedence', () => {
+		const having = (operator: string) =>
+			o
+				.select('posts')
+				.groupBy(['title'])
+				.min('body', 'posts.title')
+				.having(eq(op(operator, exprRef('posts.title'), param('x')), true))
+				.dump();
+		expect(having('@@@')).toMatchObject({
+			sql: 'SELECT posts.title, min(posts.body) AS "posts.title" FROM posts GROUP BY posts.title HAVING (min(posts.body) @@@ $1) = $2',
+			params: ['x', true],
+		});
+		const bare = (operator: string) =>
+			o
+				.select('posts')
+				.groupBy(['title'])
+				.min('body', 'n')
+				.having(eq(op(operator, exprRef('n'), param('x')), true))
+				.dump().sql;
+		expect(bare('@@@')).toBe(
+			'SELECT posts.title, min(posts.body) AS n FROM posts GROUP BY posts.title HAVING (min(posts.body) @@@ $1) = $2',
+		);
+		expect(bare('=')).toBe(
+			'SELECT posts.title, min(posts.body) AS n FROM posts GROUP BY posts.title HAVING (min(posts.body) = $1) = $2',
+		);
+		expect(having('=')).toMatchObject({
+			sql: 'SELECT posts.title, min(posts.body) AS "posts.title" FROM posts GROUP BY posts.title HAVING (min(posts.body) = $1) = $2',
+			params: ['x', true],
+		});
+	});
+	it('an explicit qualifier.* and fullTextSearch() name the range, never a HAVING alias', () => {
+		expect(
+			o
+				.select('posts')
+				.groupBy(['title'])
+				.min('body', 'posts.*')
+				.having(eq(op('@@@', exprRef('posts.*'), param('x')), true))
+				.dump(),
+		).toMatchObject({
+			sql: 'SELECT posts.title, min(posts.body) AS "posts.*" FROM posts GROUP BY posts.title HAVING (posts.* @@@ $1) = $2',
+			params: ['x', true],
+		});
+		expect(
+			o
+				.select('posts')
+				.groupBy(['title'])
+				.min('body', 'posts.*')
+				.having(eq(op('=', exprRef('posts.*'), param('x')), true))
+				.dump().sql,
+		).toBe(
+			'SELECT posts.title, min(posts.body) AS "posts.*" FROM posts GROUP BY posts.title HAVING (min(posts.body) = $1) = $2',
+		);
+		expect(
+			o
+				.select('posts')
+				.groupBy(['title'])
+				.min('body', 'posts')
+				.having(
+					eq(
+						fullTextSearch({
+							query: 'x',
+							fields: [{ name: 'title', boost: 1 }],
+							tableAlias: 'posts',
+						}),
+						true,
+					),
+				)
+				.dump(),
+		).toMatchObject({
+			sql: "SELECT posts.title, min(posts.body) AS posts FROM posts GROUP BY posts.title HAVING (posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(1, paradedb.parse(field => 'title', query_string => $1))])) = $2",
+			params: ['x', true],
+		});
 	});
 });

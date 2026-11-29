@@ -40,6 +40,7 @@ import {
 	type UnreadableRange,
 } from './resolved-conditions.js';
 import { nextSelectBody } from './scalar-body.js';
+import { escapeDiagnosticText } from './transition/diagnostic-text.js';
 
 /** An outerRef() operand: a SubqueryRefIntent or an outer FieldRef. */
 function isOuterRef(value: unknown): boolean {
@@ -1067,13 +1068,17 @@ export function resolveReportIncludes(
 		}
 		const node = value as Record<string, unknown>;
 		if (node.kind === 'literal' || node.kind === 'param') return;
-		if (
-			node.kind === 'pseudoColumn' &&
-			getDefaultFilter(options.defaultFilters, rootRange.table)
-		)
+		if (node.kind === 'pseudoColumn') {
+			if (getDefaultFilter(options.defaultFilters, rootRange.table))
+				throw new Error(
+					`Default filter for table '${rootRange.table}' is not supported at expression.pseudoColumn.`,
+				);
+			// No compiler emits a pseudo-column traversal: refuse it rather than
+			// drop it from the projection.
 			throw new Error(
-				`Default filter for table '${rootRange.table}' is not supported at expression.pseudoColumn.`,
+				`Pseudo-column projection '${escapeDiagnosticText(String(node.as ?? node.targetColumn))}' is not compiled; read the related rows with include() or a recursive traversal instead.`,
 			);
+		}
 		// With a model, every body is a nested select, on a model table or on a
 		// visible query-local source.
 		if (node.kind === 'subquery' && node.query) {

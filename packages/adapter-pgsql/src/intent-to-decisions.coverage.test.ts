@@ -300,18 +300,25 @@ describe('intentToDecisions - coverage', () => {
 			});
 		});
 
-		it('skips pseudoColumn (handled by planner)', () => {
+		it('refuses a pseudoColumn rather than dropping it (#1044)', () => {
 			const intent = {
 				type: 'select' as const,
 				from: 'users',
 				select: {
 					type: 'expressions' as const,
-					columns: [{ kind: 'pseudoColumn', path: ['manager', 'name'] }],
+					columns: [
+						{
+							kind: 'pseudoColumn' as const,
+							traversal: 'manager',
+							targetColumn: 'name',
+							as: 'manager.name',
+						},
+					],
 				},
 			};
-			const decisions = intentToDecisions(intent, 'users');
-			// Pseudo columns don't produce select decisions — planner handles via includes
-			expect(decisions.filter((d) => d.type === 'select')).toHaveLength(0);
+			expect(() => intentToDecisions(intent, 'users')).toThrow(
+				"Pseudo-column projection 'manager.name' is not compiled; read the related rows with include() or a recursive traversal instead.",
+			);
 		});
 
 		it('converts arithmetic expression', () => {
