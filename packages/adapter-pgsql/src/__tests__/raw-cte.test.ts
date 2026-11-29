@@ -19,6 +19,7 @@ import {
 	NotYetSupportedError,
 	op,
 	param,
+	rangeOverlaps,
 	rawExists,
 	ref,
 	schema,
@@ -833,23 +834,21 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 		});
 	const HEAD =
 		'WITH RECURSIVE chain AS (SELECT categories.* FROM categories WHERE categories.parent_id = $1 UNION ALL SELECT chain.* FROM chain WHERE depth < $2) ';
-	const REFUSED =
-		"Default filter for table 'users' is not supported at raw CTE outer query";
-	const UNISSUED_COLUMN =
-		'an unissued subquery in a raw CTE column is not supported yet (#1153).';
-	const UNISSUED_ORDERING =
-		'an unissued subquery in a raw CTE ordering is not supported yet (#1153).';
 	const out = (d: { sql: string; params: readonly unknown[] }) => [
 		d.sql,
 		d.params,
 	];
 
-	it('refuses an unissued filtered subquery in the outer query', async () => {
+	it('filters an unissued subquery in the outer where through dump, buildIntent and all', async () => {
 		const query = (o: Orm) =>
 			rc(o).where(eq('id', subquery('users').max('id')));
-		expect(() => query(orm).dump()).toThrow(REFUSED);
-		expect(() => query(orm).buildIntent()).toThrow(REFUSED);
-		const calls: unknown[] = [];
+		const sql = `${HEAD}SELECT chain.* FROM chain WHERE chain.id = (SELECT max(users.id) FROM users WHERE users.id = $3)`;
+		expect(out(query(orm).dump())).toEqual([sql, [1, 3, 7]]);
+		const compiled = createPgCompileOnlyAdapter({
+			model: db.model,
+		}).compileCteQuery(query(orm).buildIntent(), { model: db.model });
+		expect([compiled.sql, compiled.parameters]).toEqual([sql, [1, 3, 7]]);
+		const calls: unknown[][] = [];
 		const pool = {
 			query: async (...args: unknown[]) => {
 				calls.push(args);
@@ -865,10 +864,9 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 			adapter: createPgAdapter(pool as never),
 			suppressDxWarnings: true,
 		});
-		await expect(query(connected as unknown as Orm).all()).rejects.toThrow(
-			REFUSED,
-		);
-		expect(calls).toEqual([]);
+		await query(connected as unknown as Orm).all();
+		expect(calls).toHaveLength(1);
+		expect(calls[0]).toEqual([sql, [1, 3, 7]]);
 	});
 	it('keeps issued builders in the outer query', () => {
 		expect(
@@ -968,113 +966,166 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 			[1, 3],
 		]);
 	});
-	it('refuses unissued subqueries in outer columns and orderBy until #1153', () => {
-		const exist = (table: 'categories' | 'users') =>
-			caseWhen(rawExists(subquery(table).select('id')), literal(1)).else(
+	describe('unissued subqueries in outer columns and orderBy', () => {
+		const exist = () =>
+			caseWhen(rawExists(subquery('users').select('id')), literal(1)).else(
 				literal(0),
 			);
-		const refusedUnfiltered: readonly [() => Dump, string][] = [
+		// Each form reads the filtered table `users`: [build, SQL with `<f>` where
+		// the filter predicate goes].
+		const forms: readonly [
+			string,
+			(o: Orm) => { dump(): Dump },
+			(filter: (qualifier: string, glue: string) => string) => string,
+		][] = [
 			[
-				() =>
-					rc()
-						.columns(['id', subquery('categories').count().asExpr('n')])
-						.dump(),
-				UNISSUED_COLUMN,
+				'a column',
+				(o) => rc(o).columns(['id', subquery('users').count().asExpr('n')]),
+				(f) =>
+					`SELECT chain.id, (SELECT count(*) FROM users${f('users', ' WHERE ')}) AS n FROM chain`,
 			],
 			[
-				() => rc().orderBy(subquery('categories').count()).dump(),
-				UNISSUED_ORDERING,
+				'an ordering',
+				(o) => rc(o).orderBy(subquery('users').count()),
+				(f) =>
+					`SELECT chain.* FROM chain ORDER BY (SELECT count(*) FROM users${f('users', ' WHERE ')}) ASC`,
 			],
 			[
-				() =>
-					rc()
-						.columns([
-							'id',
-							op('+', exprRef('id'), subquery('categories').count()).as('m'),
-						])
-						.dump(),
-				UNISSUED_COLUMN,
+				'an operator operand',
+				(o) =>
+					rc(o).columns([
+						'id',
+						op('+', exprRef('id'), subquery('users').count()).as('m'),
+					]),
+				(f) =>
+					`SELECT chain.id, id + (SELECT count(*) FROM users${f('users', ' WHERE ')}) AS m FROM chain`,
 			],
 			[
-				() =>
-					rc()
-						.columns(['id', exist('categories').as('f')])
-						.dump(),
-				UNISSUED_COLUMN,
+				'a CASE condition',
+				(o) => rc(o).columns(['id', exist().as('f')]),
+				(f) =>
+					`SELECT chain.id, CASE WHEN EXISTS (SELECT users_sq.id FROM users AS users_sq${f('users_sq', ' WHERE ')}) THEN 1 ELSE 0 END AS f FROM chain`,
 			],
 			[
-				() =>
-					rc()
-						.columns([
-							'id',
-							caseWhen(
-								inSubquery('id', subquery('categories').select('id')),
-								literal(1),
-							)
-								.else(literal(0))
-								.as('f'),
-						])
-						.dump(),
-				UNISSUED_COLUMN,
+				'an IN body',
+				(o) =>
+					rc(o).columns([
+						'id',
+						caseWhen(
+							inSubquery('id', subquery('users').select('id')),
+							literal(1),
+						)
+							.else(literal(0))
+							.as('f'),
+					]),
+				(f) =>
+					`SELECT chain.id, CASE WHEN chain.id = ANY (SELECT users_subq_0.id FROM users AS users_subq_0${f('users_subq_0', ' WHERE ')}) THEN 1 ELSE 0 END AS f FROM chain`,
 			],
 			[
-				() =>
-					rc()
-						.columns([
-							fn('count', star())
-								.filter(rawExists(subquery('categories').select('id')))
-								.as('n'),
-						])
-						.dump(),
-				UNISSUED_COLUMN,
+				'an aggregate FILTER',
+				(o) =>
+					rc(o).columns([
+						fn('count', star())
+							.filter(rawExists(subquery('users').select('id')))
+							.as('n'),
+					]),
+				(f) =>
+					`SELECT count(*) FILTER (WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq${f('users_sq', ' WHERE ')})) AS n FROM chain`,
 			],
-			[() => rc().orderBy(exist('categories')).dump(), UNISSUED_ORDERING],
+			[
+				'a CASE ordering',
+				(o) => rc(o).orderBy(exist()),
+				(f) =>
+					`SELECT chain.* FROM chain ORDER BY CASE WHEN EXISTS (SELECT users_sq.id FROM users AS users_sq${f('users_sq', ' WHERE ')}) THEN 1 ELSE 0 END ASC`,
+			],
 		];
-		for (const [run, message] of refusedUnfiltered)
-			expect(run).toThrow(message);
-		for (const [run, message] of [
-			[
-				() =>
+		const plainDb = schema(tables);
+		const plain = createOrm({
+			schema: plainDb,
+			adapter: createPgCompileOnlyAdapter({ model: plainDb.model }),
+			suppressDxWarnings: true,
+		}) as unknown as Orm;
+		it.each(forms)('filters %s under the filtered ORM', (_name, build, sql) => {
+			expect(out(build(orm).dump())).toEqual([
+				`${HEAD}${sql((qualifier, glue) => `${glue}${qualifier}.id = $3`)}`,
+				[1, 3, 7],
+			]);
+		});
+		it.each(forms)(
+			'leaves %s unfiltered without a filter and after an opt-out',
+			(_name, build, sql) => {
+				for (const o of [plain, off])
+					expect(out(build(o).dump())).toEqual([
+						`${HEAD}${sql(() => '')}`,
+						[1, 3],
+					]);
+			},
+		);
+		it('keeps the policy of an issued builder for the bodies it holds', () => {
+			expect(
+				out(
 					rc()
-						.columns(['id', subquery('users').count().asExpr('n')])
+						.columns([
+							'id',
+							orm
+								.select('categories')
+								.where(rawExists(subquery('users').select('id')))
+								.count()
+								.asExpr('n'),
+						])
 						.dump(),
-				UNISSUED_COLUMN,
-			],
-			[() => rc().orderBy(subquery('users').count()).dump(), UNISSUED_ORDERING],
-			[
-				() =>
-					rc()
-						.columns(['id', exist('users').as('f')])
-						.dump(),
-				UNISSUED_COLUMN,
-			],
-		] as const)
-			expect(run).toThrow(message);
-		// An issued builder's own policy covers the bodies it holds.
+				),
+			).toEqual([
+				`${HEAD}SELECT chain.id, (SELECT count(*) FROM categories WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE users_sq.id = $3)) AS n FROM chain`,
+				[1, 3, 7],
+			]);
+		});
+	});
+	it('filters a subquery used as a range bound in a step body', () => {
+		const ranged = schema(
+			{
+				users: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+				posts: {
+					id: { type: 'integer', primaryKey: true },
+					score: 'integer',
+					span: { type: 'int4range' },
+				},
+			},
+			undefined,
+			{ defaultFilters: { users: eq('id', 7) } },
+		);
+		const form = createOrm({
+			schema: ranged,
+			adapter: createPgCompileOnlyAdapter({ model: ranged.model }),
+			suppressDxWarnings: true,
+		});
 		expect(
 			out(
-				rc()
-					.columns([
-						'id',
-						orm
-							.select('categories')
-							.where(rawExists(subquery('users').select('id')))
-							.count()
-							.asExpr('n'),
-					])
+				form
+					.recursive('tree', {
+						base: form.select('posts').columns(['id', 'score', 'span']),
+						step: form
+							.select('tree' as never)
+							.columns(['id', 'score', 'span'])
+							.where(
+								rawExists(
+									subquery('posts')
+										.select('id')
+										.where(
+											rangeOverlaps('span', {
+												lower: subquery('users').max('id'),
+												upper: 6,
+											}),
+										),
+								),
+							),
+					})
 					.dump(),
 			),
 		).toEqual([
-			`${HEAD}SELECT chain.id, (SELECT count(*) FROM categories WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE users_sq.id = $3)) AS n FROM chain`,
-			[1, 3, 7],
+			"WITH RECURSIVE tree AS (SELECT posts.id, posts.score, posts.span FROM posts UNION ALL SELECT tree.id, tree.score, tree.span FROM tree WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.span && int4range((SELECT max(users.id) FROM users WHERE users.id = $1), $2, '[)'))) SELECT tree.* FROM tree",
+			[7, 6],
 		]);
-		// The refusal does not depend on the filters in force.
-		expect(() =>
-			rc(off).columns(['id', subquery('categories').count().asExpr('n')]),
-		).toThrow(UNISSUED_COLUMN);
-		expect(() => rc(off).orderBy(subquery('categories').count())).toThrow(
-			UNISSUED_ORDERING,
-		);
 	});
 	it('checks an outer condition whose metadata points back at it', () => {
 		const cond = {
@@ -1174,19 +1225,22 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 			'WITH RECURSIVE chain AS (SELECT categories.* FROM categories WHERE categories.parent_id = $1 UNION ALL SELECT chain.* FROM chain WHERE chain.id = (SELECT max(users.id) FROM users) AND depth < $2) SELECT chain.* FROM chain',
 			[1, 3],
 		]);
-		// A filtered step keeps refusing its unissued filtered scan.
-		expect(() =>
-			orm
-				.recursive('chain', {
-					base: orm.select('categories').where(eq('parent_id', 1)),
-					step: orm
-						.select('chain')
-						.where(eq('id', subquery('users').max('id'))),
-					maxDepth: 3,
-				})
-				.dump(),
-		).toThrow(
-			"Default filter for table 'users' is not supported at CTE binding.where.",
-		);
+		// A filtered step filters its unissued scan.
+		expect(
+			out(
+				orm
+					.recursive('chain', {
+						base: orm.select('categories').where(eq('parent_id', 1)),
+						step: orm
+							.select('chain')
+							.where(eq('id', subquery('users').max('id'))),
+						maxDepth: 3,
+					})
+					.dump(),
+			),
+		).toEqual([
+			'WITH RECURSIVE chain AS (SELECT categories.* FROM categories WHERE categories.parent_id = $1 UNION ALL SELECT chain.* FROM chain WHERE chain.id = (SELECT max(users.id) FROM users WHERE users.id = $2) AND depth < $3) SELECT chain.* FROM chain',
+			[1, 7, 3],
+		]);
 	});
 });

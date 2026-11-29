@@ -1,7 +1,9 @@
 import {
+	and,
 	batchValues,
 	createOrm,
 	eq,
+	every,
 	exists,
 	exprRef,
 	inSubquery,
@@ -10,6 +12,7 @@ import {
 	rawExists,
 	ref,
 	schema,
+	some,
 	subquery,
 } from '@dbsp/core';
 import type { RecursiveIntent } from '@dbsp/types';
@@ -555,5 +558,514 @@ describe('a recursive branch named like a model table', () => {
 			sql: 'WITH RECURSIVE nodes AS (SELECT seeds.* FROM seeds UNION SELECT nodes.* FROM nodes) SELECT nodes.* FROM nodes',
 			params: [],
 		});
+	});
+});
+
+describe('default filters planned for reads under a CTE (#1153)', () => {
+	// users <- groups.owner, users <- entries.owner, groups <- entries.group.
+	const tables = schema(
+		{
+			users: { id: { type: 'integer', primaryKey: true } },
+			groups: {
+				id: { type: 'integer', primaryKey: true },
+				ownerId: ref('users', { as: 'owner' }),
+			},
+			entries: {
+				id: { type: 'integer', primaryKey: true },
+				groupId: ref('groups', { as: 'group' }),
+				userId: ref('users', { as: 'owner' }),
+			},
+			staging: { id: { type: 'integer', primaryKey: true } },
+			chain: { id: { type: 'integer', primaryKey: true } },
+		},
+		undefined,
+		{ defaultFilters: { users: eq('id', 7) } },
+	);
+	const filtered = createOrm({ schema: tables, adapter });
+	const off = filtered.withoutDefaultFilters();
+	const W =
+		'WITH w AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id))';
+	const pathBody = () =>
+		rawExists(
+			subquery('entries').select('id').where(eq('entries.group.owner.id', 1)),
+		);
+	const underCte = (
+		where: Parameters<ReturnType<typeof filtered.select>['where']>[0],
+		name = 'w',
+	) =>
+		filtered
+			.withCte(name)
+			.fromUnnest({ id: [1] })
+			.query(
+				filtered
+					.select(name as never)
+					.columns(['id'])
+					.where(where),
+			);
+	const walk = (
+		o: typeof filtered,
+		name: string,
+		stepWhere?: Parameters<ReturnType<typeof filtered.select>['where']>[0],
+	) =>
+		o.recursive(name, {
+			base: o.select('entries').columns(['id']),
+			step: stepWhere
+				? o
+						.select(name as never)
+						.columns(['id'])
+						.where(stepWhere)
+				: o.select(name as never).columns(['id']),
+			maxDepth: 2,
+		});
+	const PATH_EXISTS = (qualifier: string) =>
+		`EXISTS (SELECT entries_sq.id FROM entries AS entries_sq WHERE EXISTS (SELECT 1 FROM groups AS groups_exists_0 WHERE entries_sq."groupId" = groups_exists_0.id AND EXISTS (SELECT 1 FROM users AS users_exists_1 WHERE groups_exists_0."ownerId" = users_exists_1.id AND users_exists_1.id = ${qualifier})))`;
+
+	it('filters a relation path that starts with the body range', () => {
+		expect(dumped(underCte(pathBody()))).toEqual({
+			sql: `${W} SELECT w.id FROM w WHERE ${PATH_EXISTS('$3 AND users_exists_1.id = $2')}`,
+			params: [[1], 1, 7],
+		});
+	});
+
+	it('filters the join of an exists() include-map key', () => {
+		expect(
+			dumped(
+				underCte(
+					rawExists(
+						subquery('entries')
+							.select('id')
+							.where(
+								exists('group', { include: { owner: { join: 'inner' } } }),
+							),
+					),
+				),
+			),
+		).toEqual({
+			sql: `${W} SELECT w.id FROM w WHERE EXISTS (SELECT entries_sq.id FROM entries AS entries_sq WHERE EXISTS (SELECT 1 FROM groups AS groups_exists_0 JOIN users AS owner ON groups_exists_0."ownerId" = owner.id AND owner.id = $2 WHERE entries_sq."groupId" = groups_exists_0.id))`,
+			params: [[1], 7],
+		});
+	});
+
+	it('filters a relation named by its target table', () => {
+		expect(
+			dumped(
+				underCte(
+					rawExists(subquery('entries').select('id').where(exists('users'))),
+				),
+			),
+		).toEqual({
+			sql: `${W} SELECT w.id FROM w WHERE EXISTS (SELECT entries_sq.id FROM entries AS entries_sq WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE entries_sq."userId" = users_exists_0.id AND users_exists_0.id = $2))`,
+			params: [[1], 7],
+		});
+	});
+
+	it('filters under a CTE named like an unrelated model table', () => {
+		expect(dumped(underCte(pathBody(), 'staging'))).toEqual({
+			sql: `WITH staging AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT staging.id FROM staging WHERE ${PATH_EXISTS('$3 AND users_exists_1.id = $2')}`,
+			params: [[1], 1, 7],
+		});
+	});
+
+	it('filters a typed quantifier whose origin is an enclosing range, and compiles a vacuous one', () => {
+		const typed = createOrm({
+			schema: schema(
+				{
+					users: { id: { type: 'integer', primaryKey: true } },
+					posts: {
+						id: { type: 'integer', primaryKey: true },
+						authorId: ref('users', { as: 'author', inverse: 'posts' }),
+					},
+					categories: { id: { type: 'integer', primaryKey: true } },
+				},
+				undefined,
+				{ defaultFilters: { posts: eq('id', 7) } },
+			),
+			adapter,
+		});
+		const users = typed.tables.users;
+		const under = (
+			where: Parameters<ReturnType<typeof typed.select>['where']>[0],
+		) =>
+			typed
+				.withCte('w')
+				.fromUnnest({ id: [1] })
+				.query(
+					typed
+						.select('w' as never)
+						.columns(['id'])
+						.where(where),
+				);
+		expect(
+			dumped(
+				under(
+					rawExists(
+						subquery('users')
+							.select('id')
+							.where(
+								rawExists(
+									subquery('categories')
+										.where(some(users.posts, (p) => eq(p.id!, 1)))
+										.select('id'),
+								),
+							),
+					),
+				),
+			),
+		).toEqual({
+			sql: `${W} SELECT w.id FROM w WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE EXISTS (SELECT categories_sq.id FROM categories AS categories_sq WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users_sq.id = posts_exists_0."authorId" AND posts_exists_0.id = $3 AND posts_exists_0.id = $2)))`,
+			params: [[1], 1, 7],
+		});
+		expect(
+			dumped(
+				under(
+					rawExists(
+						subquery('users')
+							.select('id')
+							.where(every(users.posts, () => and())),
+					),
+				),
+			),
+		).toEqual({
+			sql: `${W} SELECT w.id FROM w WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE true)`,
+			params: [[1]],
+		});
+	});
+
+	it('filters the outer where of a raw recursive CTE', () => {
+		const R =
+			'WITH RECURSIVE w AS (SELECT entries.id FROM entries UNION ALL SELECT w.id FROM w WHERE depth < $1) SELECT w.* FROM w WHERE';
+		expect(dumped(walk(filtered, 'w').where(pathBody()))).toEqual({
+			sql: `${R} ${PATH_EXISTS('$3 AND users_exists_1.id = $2')}`,
+			params: [2, 1, 7],
+		});
+		expect(
+			dumped(
+				walk(filtered, 'w').where(
+					rawExists(subquery('entries').select('id').where(exists('users'))),
+				),
+			),
+		).toEqual({
+			sql: `${R} EXISTS (SELECT entries_sq.id FROM entries AS entries_sq WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE entries_sq."userId" = users_exists_0.id AND users_exists_0.id = $2))`,
+			params: [2, 7],
+		});
+	});
+
+	it.each(['w', 'chain'])(
+		'filters a body in the step of a raw recursive CTE named %s',
+		(name) => {
+			expect(dumped(walk(filtered, name, pathBody()))).toEqual({
+				sql: `WITH RECURSIVE ${name} AS (SELECT entries.id FROM entries UNION ALL SELECT ${name}.id FROM ${name} WHERE ${PATH_EXISTS('$2 AND users_exists_1.id = $1')} AND depth < $3) SELECT ${name}.* FROM ${name}`,
+				params: [1, 7, 2],
+			});
+		},
+	);
+
+	it('filters an unissued subquery in the columns and ordering of a withCte query', () => {
+		const from = () => filtered.select('w' as never);
+		const under = (body: ReturnType<typeof from>) =>
+			filtered
+				.withCte('w')
+				.fromUnnest({ id: [1] })
+				.query(body);
+		expect(
+			dumped(
+				under(from().columns(['id', subquery('users').count().asExpr('n')])),
+			),
+		).toEqual({
+			sql: `${W} SELECT w.id, (SELECT count(*) FROM users WHERE users.id = $2) AS n FROM w`,
+			params: [[1], 7],
+		});
+		expect(dumped(under(from().orderBy(subquery('users').count())))).toEqual({
+			sql: `${W} SELECT w.* FROM w ORDER BY (SELECT count(*) FROM users WHERE users.id = $2) ASC`,
+			params: [[1], 7],
+		});
+	});
+
+	it('reads the CTE, unfiltered, in the columns and ordering of a query over a CTE named like the table', () => {
+		expect(
+			dumped(
+				filtered
+					.withCte('users')
+					.fromUnnest({ id: [1] })
+					.query(
+						filtered
+							.select('users')
+							.columns(['id', subquery('users').count().asExpr('n')])
+							.orderBy(subquery('users').count()),
+					),
+			),
+		).toEqual({
+			sql: 'WITH users AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT users.id, (SELECT count(*) FROM users AS users_1) AS n FROM users ORDER BY (SELECT count(*) FROM users AS users_2) ASC',
+			params: [[1]],
+		});
+	});
+
+	describe('the issuer policy wins over compile options', () => {
+		const competing = {
+			model: tables.model,
+			defaultFilters: tables.defaultFilters,
+		};
+		it('keeps an opted-out step unfiltered', () => {
+			const compiled = adapter.compileCteQuery(
+				walk(off, 'w', rawExists(subquery('users').select('id'))).buildIntent(),
+				competing,
+			);
+			expect([compiled.sql, compiled.parameters]).toEqual([
+				'WITH RECURSIVE w AS (SELECT entries.id FROM entries UNION ALL SELECT w.id FROM w WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq) AND depth < $1) SELECT w.* FROM w',
+				[2],
+			]);
+		});
+		it('keeps an opted-out outer query unfiltered', () => {
+			const compiled = adapter.compileCteQuery(
+				walk(off, 'w')
+					.columns(['id', subquery('users').count().asExpr('n')])
+					.buildIntent(),
+				competing,
+			);
+			expect([compiled.sql, compiled.parameters]).toEqual([
+				'WITH RECURSIVE w AS (SELECT entries.id FROM entries UNION ALL SELECT w.id FROM w WHERE depth < $1) SELECT w.id, (SELECT count(*) FROM users) AS n FROM w',
+				[2],
+			]);
+		});
+		it('filters an intent that carries no policy with the compile options', () => {
+			const issued = off
+				.withCte('w')
+				.fromUnnest({ id: [1] })
+				.query(off.select('w' as never))
+				.buildIntent();
+			// A copy has no issuer: only the compile options can filter it.
+			const compiled = adapter.compileCteQuery(
+				{
+					...issued,
+					query: {
+						type: 'select',
+						from: 'w',
+						where: rawExists(subquery('users').select('id')),
+					},
+				},
+				competing,
+			);
+			expect([compiled.sql, compiled.parameters]).toEqual([
+				`${W} SELECT w.* FROM w WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE users_sq.id = $2)`,
+				[[1], 7],
+			]);
+		});
+		it('keeps a nested body issued by an opted-out builder unfiltered beside an unissued sibling', () => {
+			expect(
+				dumped(
+					walk(filtered, 'w').where(
+						and(
+							rawExists(off.select('users').columns(['id'])),
+							rawExists(subquery('users').select('id')),
+						),
+					),
+				),
+			).toEqual({
+				sql: 'WITH RECURSIVE w AS (SELECT entries.id FROM entries UNION ALL SELECT w.id FROM w WHERE depth < $1) SELECT w.* FROM w WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq) AND EXISTS (SELECT users_sq_1.id FROM users AS users_sq_1 WHERE users_sq_1.id = $2)',
+				params: [2, 7],
+			});
+		});
+		it('keeps each set-operation leaf under its own policy', () => {
+			const leaf = (o: typeof filtered, id: number) =>
+				o
+					.from(batchValues([[id]], ['id'], ['int4'], { alias: 'b' }))
+					.where(rawExists(subquery('users').select('id')));
+			const union = leaf(filtered, 1).unionAll(leaf(off, 2));
+			const expected = [
+				'SELECT b.* FROM unnest(CAST($1 AS int4[])) AS b(id) WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE users_sq.id = $2) UNION ALL SELECT b.* FROM unnest(CAST($3 AS int4[])) AS b(id) WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq)',
+				[[1], 7, [2]],
+			];
+			const dump = union.dump();
+			expect([dump.sql, dump.params]).toEqual(expected);
+			const compiled = adapter.compileSetOperation(union.intent, tables.model, {
+				defaultFilters: { users: eq('id', 99) },
+			});
+			expect([compiled.sql, compiled.parameters]).toEqual(expected);
+		});
+	});
+
+	describe('an issued query compiled in another CTE scope', () => {
+		const joined = () =>
+			filtered
+				.withCte('users')
+				.fromUnnest({ id: [1] })
+				.query(
+					filtered.select('entries').join('users', {
+						as: 'u',
+						on: eq('userId', exprRef('u.id')),
+					}),
+				)
+				.buildIntent();
+		it('filters a join that was planned against a CTE and now reads the table', () => {
+			const issued = joined();
+			const renamed = adapter.compileCteQuery(
+				{ ...issued, ctes: [{ ...issued.ctes[0]!, name: 'ids' }] },
+				{ model: tables.model },
+			);
+			expect([renamed.sql, renamed.parameters]).toEqual([
+				'WITH ids AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT entries.* FROM entries JOIN users AS u ON entries."userId" = u.id AND u.id = $2',
+				[[1], 7],
+			]);
+			const bare = adapter.compileCteQuery(
+				{ ...issued, ctes: [] },
+				{ model: tables.model },
+			);
+			expect([bare.sql, bare.parameters]).toEqual([
+				'SELECT entries.* FROM entries JOIN users AS u ON entries."userId" = u.id AND u.id = $1',
+				[7],
+			]);
+		});
+		it('drops the root filter when the root becomes a CTE', () => {
+			const issued = filtered
+				.withCte('ids')
+				.fromUnnest({ id: [1] })
+				.query(filtered.select('users'))
+				.buildIntent();
+			const compiled = adapter.compileCteQuery(
+				{ ...issued, ctes: [{ ...issued.ctes[0]!, name: 'users' }] },
+				{ model: tables.model },
+			);
+			expect([compiled.sql, compiled.parameters]).toEqual([
+				'WITH users AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT users.* FROM users',
+				[[1]],
+			]);
+		});
+	});
+});
+
+describe('a table whose physical name a CTE captures (#1184)', () => {
+	const tables = (withFilter: boolean) =>
+		schema(
+			{
+				userProfiles: {
+					id: { type: 'integer', primaryKey: true },
+					active: 'boolean',
+				},
+				posts: {
+					id: { type: 'integer', primaryKey: true },
+					profileId: ref('userProfiles', { as: 'profile' }),
+				},
+			},
+			undefined,
+			withFilter
+				? { defaultFilters: { userProfiles: eq('active', true) } }
+				: undefined,
+		);
+	const snake = createPgCompileOnlyAdapter({ dbCasing: 'snake_case' });
+	const refusal = new Error(
+		"Declared table 'userProfiles' emits as 'user_profiles', which is shadowed by bind or CTE 'user_profiles' in scope.",
+	);
+	const CTE =
+		'WITH user_profiles AS (SELECT t.id AS id, t.active AS active FROM unnest(CAST($1 AS int4[]), CAST($2 AS bool[])) AS t(id, active))';
+	describe.each([false, true])('with a default filter: %s', (withFilter) => {
+		const base = createOrm({ schema: tables(withFilter), adapter: snake });
+		const forms = (o: typeof base) => {
+			const under = (body: ReturnType<typeof o.select>) =>
+				o
+					.withCte('user_profiles')
+					.fromUnnest({ id: [1], active: [false] })
+					.query(body);
+			return {
+				body: () =>
+					under(
+						o
+							.select('posts')
+							.where(rawExists(subquery('userProfiles').select('id'))),
+					),
+				explicitJoin: () =>
+					under(
+						o.select('posts').join('userProfiles', {
+							as: 'u',
+							on: eq('profileId', exprRef('u.id')),
+						}),
+					),
+				relationJoin: () => under(o.select('posts').join('profile')),
+				joinInclude: () =>
+					under(o.select('posts').include('profile', { join: 'left' })),
+				jsonAggInclude: () =>
+					under(
+						o
+							.select('posts')
+							.include('profile')
+							.withPlanOptions({ defaultIncludeStrategy: 'json_agg' }),
+					),
+				scalarComparison: () =>
+					under(
+						o
+							.select('posts')
+							.where(
+								subquery('userProfiles')
+									.max('id').toWhereIntent('id', 'eq'),
+							),
+					),
+			};
+		};
+		it.each([
+			'body',
+			'explicitJoin',
+			'relationJoin',
+			'joinInclude',
+			'jsonAggInclude',
+			'scalarComparison',
+		] as const)('refuses %s without a schema', (form) => {
+			expect(() => forms(base)[form]().dump()).toThrowError(refusal);
+		});
+		const filterOn = (qualifier: string) =>
+			withFilter ? `${qualifier}.active = $3` : undefined;
+		const params = withFilter ? [[1], [false], true] : [[1], [false]];
+		it('qualifies every form with a schema', () => {
+			const probe = forms(base.withSchema('probe'));
+			const and = (text: string | undefined, glue: string) =>
+				text ? `${glue}${text}` : '';
+			expect(dumped(probe.body())).toEqual({
+				sql: `${CTE} SELECT posts.* FROM probe.posts WHERE EXISTS (SELECT "userProfiles_sq".id FROM probe.user_profiles AS "userProfiles_sq"${and(filterOn('"userProfiles_sq"'), ' WHERE ')})`,
+				params,
+			});
+			expect(dumped(probe.explicitJoin())).toEqual({
+				sql: `${CTE} SELECT posts.* FROM probe.posts JOIN probe.user_profiles AS u ON posts.profile_id = u.id${and(filterOn('u'), ' AND ')}`,
+				params,
+			});
+			expect(dumped(probe.relationJoin())).toEqual({
+				sql: `${CTE} SELECT posts.* FROM probe.posts JOIN probe.user_profiles AS profile ON posts.profile_id = profile.id${and(filterOn('profile'), ' AND ')}`,
+				params,
+			});
+			expect(dumped(probe.joinInclude())).toEqual({
+				sql: `${CTE} SELECT posts.*, profile.id AS "profile.id", profile.active AS "profile.active", profile.id AS __dbsp_presence_profile FROM probe.posts LEFT JOIN probe.user_profiles AS profile ON posts.profile_id = profile.id${and(filterOn('profile'), ' AND ')}`,
+				params,
+			});
+		});
+		it('keeps the refusal of a root and of a scalar projection, with and without a schema', () => {
+			for (const o of [base, base.withSchema('probe')]) {
+				const under = (body: ReturnType<typeof o.select>) =>
+					o
+						.withCte('user_profiles')
+						.fromUnnest({ id: [1], active: [false] })
+						.query(body);
+				expect(() => under(o.select('userProfiles')).dump()).toThrowError(
+					refusal,
+				);
+				expect(() =>
+					under(
+						o
+							.select('posts')
+							.columns(['id', subquery('userProfiles').count().asExpr('n')]),
+					).dump(),
+				).toThrowError(refusal);
+			}
+		});
+	});
+	it('compiles a recursive CTE whose logical name differs from its base table physical name', () => {
+		const base = createOrm({ schema: tables(false), adapter: snake });
+		expect(
+			dumped(
+				base.recursive('userProfiles', {
+					base: base.select('userProfiles').columns(['id']),
+					step: base.select('userProfiles' as never).columns(['id']),
+					unionAll: false,
+				}),
+			).sql,
+		).toBe(
+			'WITH RECURSIVE "userProfiles" AS (SELECT user_profiles.id FROM user_profiles UNION SELECT "userProfiles".id FROM "userProfiles") SELECT "userProfiles".* FROM "userProfiles"',
+		);
 	});
 });

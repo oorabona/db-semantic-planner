@@ -1473,8 +1473,18 @@ it.each(['hasMany', 'belongsTo'])(
 	async (relationType) => {
 		const engine = createEngine();
 		const events = collectEvents(engine);
-		const sourceRange = { id: 'r0', table: 'users', alias: 'users' };
-		const targetRange = { id: 'r1', table: 'posts', alias: 'posts' };
+		const sourceRange = {
+			id: 'r0',
+			table: 'users',
+			alias: 'users',
+			source: 'declared',
+		};
+		const targetRange = {
+			id: 'r1',
+			table: 'posts',
+			alias: 'posts',
+			source: 'declared',
+		};
 		const node = {
 			nodeId: 'include[0].include[0]',
 			intentPath: 'include[0].include[0]',
