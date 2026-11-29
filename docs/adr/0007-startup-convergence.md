@@ -54,8 +54,18 @@ a check mode to `convergePg` that plans without executing; `dbsp migrate` does n
   PostgreSQL built-in base type or an enum.
 - Indexes the caller manages itself, named in `externalIndexes`, are never dropped and are not
   reported as drift.
+- Index records and the removal of an index converge manages (#1128). Each declared index of a managed
+  table gets its own ledger record, holding its OID: when converge creates it, when converge adopts its
+  table, or once, by a backfill, for a table adopted before index records existed. An index the model
+  no longer declares is dropped when its record's identity is the live index's; an index still named in
+  its table's recorded adoption declaration and matching that entry is recorded and then dropped in the
+  same call. A backfill proves an index by its name and a definition PostgreSQL builds and compares,
+  not by a recorded OID; an index dropped and recreated identically before its backfill passes that
+  proof, which is the stated bound. A removal is refused when a constraint depends on the index, when
+  it is the replica identity or a partitioned index, or when a declared index with the same definition
+  lacks its own matching index.
 
-Everything else — removals, changes to existing definitions, indexes, CHECK constraints or foreign
+Everything else — other removals, changes to existing definitions, indexes, CHECK constraints or foreign
 keys on an existing table, `replace`, `readdress` — is refused while planning, before converge writes
 anything.
 
@@ -69,7 +79,10 @@ rejected: a table's catalogue identity is its OID, which proves neither emptines
 
 ### Its runs are not journaled, and it never starts over another writer's open claim
 
-Every step converge emits is transactional, so an interrupted call leaves no open claim; recording
+Every step converge emits is transactional, so an interrupted call leaves no open claim. An index
+record or an index removal runs as one transaction too, holding the parent table's lock under the
+transition `lock_timeout`, with its claim, its DDL, its read-back and its terminal; the reviewed
+`dbsp apply` removal path, which sends its DDL after committing an `executing` event, is not used. Recording
 its run would keep evidence no recovery reads. Before comparing, converge refuses while the target
 schema's ledger has a live reservation: `busy` when every reservation belongs to a run that still
 holds its lock, `recovery-required` otherwise, carrying the run ids to reconcile

@@ -6723,8 +6723,13 @@ describe('convergePg', () => {
 		it('writes no absent terminal when the admitted index survives its DROP', async () => {
 			const target = await createdSymbols();
 			const before = await indexEvents(target, synthetic.name);
+			// The DROP is replaced by a rename: the name is free, the admitted OID survives.
 			const pool = interceptingPool(async (sql, run) =>
-				sql.startsWith('DROP INDEX') ? run('SELECT 1') : undefined,
+				sql.startsWith('DROP INDEX')
+					? run(
+							`ALTER INDEX "${target}".${synthetic.name} RENAME TO idx_symbols_renamed`,
+						)
+					: undefined,
 			);
 			try {
 				await expect(
@@ -6737,6 +6742,7 @@ describe('convergePg', () => {
 				await pool.end();
 			}
 			expect(await liveIndexOid(target, synthetic.name)).not.toBeNull();
+			expect(await liveIndexOid(target, 'idx_symbols_renamed')).toBeNull();
 			expect(await indexEvents(target, synthetic.name)).toEqual(before);
 			expect(await reservationCount(target)).toBe(0);
 		});

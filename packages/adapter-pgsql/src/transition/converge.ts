@@ -1806,6 +1806,26 @@ export function physicalConvergeOptions(
  * created by this same run (for foreign keys, both tables).
  * Other defaulted original database types are refused.
  *
+ * Converge records each declared index of a table it manages at the index's
+ * own ledger address (`adopt_index`): when it adopts the table, and once as a
+ * backfill for a table adopted before index records existed. It records an
+ * index only when the live index matches its declaration (method, keys,
+ * collations, operator classes and their parameters, predicate, validity);
+ * the recorded identity is the index OID at that moment, so an index dropped
+ * and recreated identically before its backfill is recorded under its new OID.
+ * A concurrent rename after that observation is not prevented: the record
+ * keeps the old name, and a later removal at the new name refuses.
+ * It drops an index it manages once the model stops declaring it
+ * (`drop_index`), in one transaction holding the ledger locks and ACCESS
+ * EXCLUSIVE on the table, under the same lock_timeout. An index named in its
+ * table's recorded adoption declaration and still matching it is recorded,
+ * then dropped, in the same call. A removal of an index converge cannot prove
+ * it manages refuses `unmanaged-object`; a removal blocked by a constraint
+ * dependent, the replica identity, a partitioned or attached index, or a
+ * declared structural twin without a matching index of its own refuses
+ * `unsupported-change`. Run converge once after
+ * upgrading so tables adopted earlier get their index records.
+ *
  * Adding a column still takes an ACCESS EXCLUSIVE lock on its table, bounded by
  * the executor's five-second lock_timeout and held through read-back and the
  * ledger terminal. A no-rewrite default is therefore not non-blocking.
@@ -1886,7 +1906,11 @@ export async function convergePg(
 	);
 }
 
-/** Executes converge from an already-created physical-name snapshot. */
+/**
+ * Executes converge from an already-created physical-name snapshot, with the
+ * contract of {@link convergePg}, including its index records and removals.
+ * A declared index's physical name is its `name` in the snapshot.
+ */
 export function convergePgPhysical(
 	pool: Pool,
 	physical: PgPhysicalModel,

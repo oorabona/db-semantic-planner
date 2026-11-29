@@ -1,4 +1,4 @@
-/** Execute the deliberately narrow, additive PostgreSQL convergence entry point. */
+/** Execute the deliberately narrow PostgreSQL convergence entry point: additions, adoptions and managed index removals. */
 
 import type { PgPhysicalModel } from '@dbsp/adapter-pgsql';
 import {
@@ -28,7 +28,11 @@ export interface MigrateOptions {
 
 export const MIGRATE_OUTCOME_CONTRACT = [
 	['no-drift', 0, 'database matches declaration'],
-	['applied', 0, 'admitted additions or adoptions applied'],
+	[
+		'applied',
+		0,
+		'admitted additions, adoptions, index records or managed index removals applied',
+	],
 	['partially-applied', 11, 'some target effects may be durable'],
 	['busy', 21, 'ledger lock or claims are busy; retry later'],
 	['database-read-only', 34, 'target cannot accept managed writes'],
@@ -432,7 +436,7 @@ export function formatMigrateHuman(result: MigrateResult, db: string): string {
 
 export const migrateCommand = new Command('migrate')
 	.description(
-		'Converge without confirmation: applies only additions and declared adoptions admitted by convergePg; refused changes send no DDL, but execution can still be refused or partially applied. Use dbsp plan plus dbsp apply for reviewed changes.',
+		'Converge without confirmation: applies only the additions, declared adoptions, index records and removals of managed indexes the schema file no longer declares that convergePg admits; refused changes send no DDL, but execution can still be refused or partially applied. Use dbsp plan plus dbsp apply for reviewed changes.',
 	)
 	.argument('<schema-file>', 'Schema DSL file')
 	.requiredOption('-d, --db <url>', 'Database connection URL (required)')
