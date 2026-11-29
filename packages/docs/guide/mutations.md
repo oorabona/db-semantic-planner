@@ -109,6 +109,8 @@ two reserved shapes. `{ kind: 'param', value }` is unwrapped to its `value`, and
 is read as an `outerRef()` (refused as a value). Wrap such a document in `param()` to bind it whole:
 `set({ meta: param({ kind: 'param', value: 5 }) })`.
 
+A JavaScript array written to a `json` or `jsonb` column is refused by name, on every insert, update and upsert path: the driver would send it as a PostgreSQL array (an empty one would be stored as the JSON object `{}`). Pass JSON text instead, `JSON.stringify(value)`. Array-typed columns (`integer[]`, `text[]`, …) take JavaScript arrays as usual.
+
 ### Large batches
 
 Above `batchThreshold` (default 50 rows), an INSERT or UPSERT binds each column as one array and expands it with

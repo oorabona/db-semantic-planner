@@ -371,25 +371,25 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 		expect(
 			insert(
 				[
-					{ id: 1, meta: [1, 2] },
-					{ id: 2, meta: [3] },
+					{ id: 1, title: [1, 2] },
+					{ id: 2, title: [3] },
 				],
 				UNNEST,
 			),
 		).toEqual({
-			sql: 'INSERT INTO posts (id, meta) VALUES ($1, $2), ($3, $4)',
+			sql: 'INSERT INTO posts (id, title) VALUES ($1, $2), ($3, $4)',
 			params: [1, [1, 2], 2, [3]],
 		});
 		expect(
 			insert(
 				[
-					{ id: 1, meta: param([1]) },
-					{ id: 2, meta: param([2]) },
+					{ id: 1, title: param([1]) },
+					{ id: 2, title: param([2]) },
 				],
 				UNNEST,
 			),
 		).toEqual({
-			sql: 'INSERT INTO posts (id, meta) VALUES ($1, $2), ($3, $4)',
+			sql: 'INSERT INTO posts (id, title) VALUES ($1, $2), ($3, $4)',
 			params: [1, [1], 2, [2]],
 		});
 		expect(

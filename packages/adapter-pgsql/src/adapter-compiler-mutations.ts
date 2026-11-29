@@ -439,6 +439,36 @@ function insertArrayBase(
 
 type MutationValuePosition = 'SET' | 'DO UPDATE SET' | 'VALUES';
 
+/**
+ * Refuses a JavaScript array (bare or in `param()`) written to a json or
+ * jsonb column (#1135): the driver sends it as a PostgreSQL array literal,
+ * which PostgreSQL rejects as JSON, except the empty one, `{}`, stored as an
+ * empty JSON object.
+ */
+function jsonArrayRefusal(
+	deps: AdapterCompilerDeps,
+	table: string,
+	operation: 'insert' | 'update' | 'upsert',
+): (column: string, value: unknown) => void {
+	const columns = new Map(
+		(deps.model.getTable(table)?.columns ?? []).map((c) => [c.name, c]),
+	);
+	return (column, value) => {
+		if (!Array.isArray(unwrapParamIntent(value))) return;
+		const columnIR = columns.get(column);
+		if (columnIR === undefined) return;
+		const authored = columnIR.originalDbType?.trim();
+		const type = (
+			authored !== undefined && authored !== '' ? authored : columnIR.type
+		).toLowerCase();
+		if (type !== 'json' && type !== 'jsonb') return;
+		throw new InvalidOperationError(
+			operation,
+			`column '${column}' is a ${type} column and the value is a JavaScript array, which is sent as a PostgreSQL array; pass JSON text (JSON.stringify(value))`,
+		);
+	};
+}
+
 /** The expression intent of an expression value (ADR 0011), if it is one. */
 function valueExpressionIntent(leaf: unknown): ExpressionIntent | undefined {
 	if (typeof leaf !== 'object' || leaf === null) return undefined;
@@ -475,7 +505,12 @@ function mutationValuePreparer(
 	deps: AdapterCompilerDeps,
 	table: string,
 	operation: 'insert' | 'update' | 'upsert',
-): (value: unknown, position: MutationValuePosition) => unknown {
+): (
+	value: unknown,
+	position: MutationValuePosition,
+	column: string,
+) => unknown {
+	const refuseJsonArray = jsonArrayRefusal(deps, table, operation);
 	const valueScope = () => {
 		const allocator = new RangeAllocator();
 		const root = allocator.bind(table, table);
@@ -499,7 +534,8 @@ function mutationValuePreparer(
 			`values() cannot read ${read}; an INSERT row has no columns in scope. Use a value, param(), literal() or an uncorrelated subquery`,
 		);
 	};
-	return (value, position) => {
+	return (value, position, column) => {
+		refuseJsonArray(column, value);
 		if (isSqlRaw(value)) {
 			if (position !== 'VALUES') return value;
 			const sql = value.sql;
@@ -804,7 +840,7 @@ export function compileInsert(
 	const values = rows.map((row, index) =>
 		columns.map((col) =>
 			rowKeys[index]?.has(col)
-				? prepare(row[col] ?? null, 'VALUES')
+				? prepare(row[col] ?? null, 'VALUES', col)
 				: DEFAULT_INSERT_CELL,
 		),
 	);
@@ -1014,7 +1050,7 @@ export function compileUpdate(
 		tableMetadata: declaredMutationTableMetadata(deps, intent.table),
 		set: Object.entries(intent.set ?? {}).map(([column, value]) => ({
 			column: declaredMutationColumn(deps, intent.table, column),
-			value: prepare(value, 'SET'),
+			value: prepare(value, 'SET', column),
 		})),
 		...(whereCompiler && { whereCompiler }),
 		...(intent.returning && { returning: [...intent.returning] }),
@@ -1139,7 +1175,7 @@ export function compileBatchUpdate(
 	const scalarSet = intent.scalarSet
 		? Object.entries(intent.scalarSet).map(([column, value]) => ({
 				column,
-				value: prepare(value, 'SET'),
+				value: prepare(value, 'SET', column),
 			}))
 		: undefined;
 
@@ -1265,15 +1301,21 @@ export function compileUpsert(
 	const rawExprs = Object.create(null) as Record<string, string>;
 	const scalarSet = Object.create(null) as Record<string, unknown>;
 	const prepare = mutationValuePreparer(deps, intent.table, 'upsert');
+	const refuseJsonArray = jsonArrayRefusal(deps, intent.table, 'upsert');
 	const values = rows.map((row, index) =>
 		columns.map((col) =>
-			prepare(rowKeys[index]?.has(col) ? (row[col] ?? null) : null, 'VALUES'),
+			prepare(
+				rowKeys[index]?.has(col) ? (row[col] ?? null) : null,
+				'VALUES',
+				col,
+			),
 		),
 	);
 	if (intent.action.type === 'doUpdate' && intent.action.set) {
 		for (const [key, val] of Object.entries(intent.action.set)) {
 			if (isSqlRaw(val)) rawExprs[key] = val.sql;
 			else {
+				refuseJsonArray(key, val);
 				// The public param() factory wraps its ParamIntent in an expression ref.
 				scalarSet[key] =
 					val &&
@@ -1283,7 +1325,7 @@ export function compileUpsert(
 					'intent' in val &&
 					isParamIntent(val.intent)
 						? val.intent
-						: prepare(val, 'DO UPDATE SET');
+						: prepare(val, 'DO UPDATE SET', key);
 			}
 		}
 	}

@@ -163,13 +163,16 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 	});
 
 	it('jsonb-array: array cells in a jsonb column are refused on both strategies', async () => {
-		for (const n of [2, 51])
-			await expect(
-				insert(
-					'posts',
-					rows(n, (id) => ({ meta: [id, 1] })),
-				),
-			).rejects.toThrow('invalid input syntax for type json');
+		for (const n of [1, 2, 51])
+			for (const cell of [(id: number) => [id, 1], () => []])
+				await expect(
+					insert(
+						'posts',
+						rows(n, (id) => ({ meta: cell(id) })),
+					),
+				).rejects.toThrow(
+					"Invalid insert: column 'meta' is a jsonb column and the value is a JavaScript array, which is sent as a PostgreSQL array; pass JSON text (JSON.stringify(value))",
+				);
 		expect(
 			await query(`SELECT count(*)::int AS n FROM ${SCHEMA}.posts`),
 		).toEqual([{ n: 0 }]);

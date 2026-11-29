@@ -1032,3 +1032,70 @@ describe('batch INSERT/UPSERT strategy for cells unnest cannot carry (#1096)', (
 		);
 	});
 });
+
+// ============================================================================
+// #1135: a JavaScript array in a json column is refused by name
+// ============================================================================
+
+describe('JavaScript arrays in json columns (#1135)', () => {
+	const adapter = createPgCompileOnlyAdapter({
+		model: schemaFn({
+			docs: {
+				k: { type: 'integer', primaryKey: true },
+				meta: { type: 'json', nullable: true },
+				body: { type: 'text', dbType: 'jsonb', nullable: true },
+				tags: { type: 'text', dbType: 'integer[]', nullable: true },
+			},
+		}).model,
+	});
+	const refusal = (operation: string, column: string, type: string) =>
+		`Invalid ${operation}: column '${column}' is a ${type} column and the value is a JavaScript array, which is sent as a PostgreSQL array; pass JSON text (JSON.stringify(value))`;
+
+	it('refuses an empty or non-empty array in a json column on every single-row path', () => {
+		for (const cell of [[], [1, 2], param([])]) {
+			expect(() =>
+				adapter.compileInsert({
+					type: 'insert',
+					table: 'docs',
+					values: [{ k: 1, meta: cell }],
+				}),
+			).toThrow(refusal('insert', 'meta', 'json'));
+			expect(() =>
+				adapter.compileUpdate({
+					type: 'update',
+					table: 'docs',
+					set: { body: cell },
+					allowAll: true,
+				}),
+			).toThrow(refusal('update', 'body', 'jsonb'));
+			expect(() =>
+				adapter.compileUpsert({
+					type: 'upsert',
+					table: 'docs',
+					values: [{ k: 1, meta: cell }],
+					onConflict: { columns: ['k'] },
+					action: { type: 'doNothing' },
+				}),
+			).toThrow(refusal('upsert', 'meta', 'json'));
+			expect(() =>
+				adapter.compileUpsert({
+					type: 'upsert',
+					table: 'docs',
+					values: [{ k: 1 }],
+					onConflict: { columns: ['k'] },
+					action: { type: 'doUpdate', set: { body: cell } },
+				}),
+			).toThrow(refusal('upsert', 'body', 'jsonb'));
+		}
+	});
+
+	it('keeps JSON text in a json column and arrays in an array column', () => {
+		expect(
+			adapter.compileInsert({
+				type: 'insert',
+				table: 'docs',
+				values: [{ k: 1, meta: '[]', tags: [1, 2] }],
+			}).parameters,
+		).toEqual([1, '[]', [1, 2]]);
+	});
+});
