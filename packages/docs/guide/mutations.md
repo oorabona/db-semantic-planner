@@ -144,7 +144,8 @@ Successive `.where()` calls on `update()`, `modify()` and `delete()` combine wit
 
 Each row column travels to PostgreSQL as one array, so a row cell must be a plain value that array carries as `set()` would store it. These cells are refused by name, with the row index and column, before any SQL runs:
 
-- an expression, `param()`, `sql()`, `outerRef()`, a column reference or a query builder: batch cells are plain values, use `set()` per row;
+- an expression, `param()`, `sql()`, a column reference or a query builder: batch cells are plain values, use `set()` per row (complete an unfinished `caseWhen()` with `.else(value)` first);
+- `outerRef()` or a plain document of that shape: a batch row has no enclosing query, so pass the value, or `JSON.stringify(document)` for JSON data;
 - a JavaScript array: for a json column pass JSON text (`JSON.stringify(value)`);
 - a plain object shaped like a `param()` intent (`{ kind: 'param', value }`): pass `JSON.stringify(document)` for JSON data;
 - a class instance, or an object with an accessor or a function property: pass a string;

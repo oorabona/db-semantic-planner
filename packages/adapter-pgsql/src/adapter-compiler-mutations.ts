@@ -376,7 +376,8 @@ function getColumnTypes(
 	for (const col of columns) {
 		const columnIR = columnsByName.get(col);
 		if (columnIR) {
-			result ??= {};
+			// No prototype: a column named `__proto__` is an own entry.
+			result ??= Object.create(null) as Record<string, MutationColumnMetadata>;
 			// Prefer originalDbType over ColumnType, resolved to a safe cast target.
 			// Validate the FULL originalDbType before deriving the cast target:
 			// dbTypeCastTarget strips the modifier for bounded built-ins, so a
@@ -627,16 +628,19 @@ function identifierText(part: string): string {
 		: trimmed.toLowerCase();
 }
 
-/** The element type of the array a batch column is cast to. */
+/** The element type of the array a batch column is cast to (`pg_catalog.` dropped). */
 function unnestElementType(
 	physicalColumn: string,
 	columnTypes: Record<string, MutationColumnMetadata> | undefined,
 	sample?: unknown,
 ): string {
-	return inferPgArrayType(physicalColumn, columnTypes, sample)
+	const base = inferPgArrayType(physicalColumn, columnTypes, sample)
 		.slice(0, -2)
-		.trim()
-		.toLowerCase();
+		.trim();
+	const qualified = splitQualifiedIdentifier(base);
+	return qualified && identifierText(qualified.schema) === 'pg_catalog'
+		? identifierText(qualified.name)
+		: identifierText(base);
 }
 
 /**
@@ -704,6 +708,10 @@ function uncarriedKind(cell: unknown): string {
 }
 
 function uncarriedRemedy(kind: string): string {
+	if (kind === 'outerRef()')
+		return 'outerRef() reads an enclosing query, which a batch row does not have; pass the value, or JSON.stringify(document) for JSON data';
+	if (kind === 'an unfinished caseWhen()')
+		return 'batch cells are plain values; complete it with .else(value) and use set() per row';
 	if (kind === 'an array')
 		return 'pass JSON text (JSON.stringify) for a json column';
 	if (kind === 'an object shaped like a param() intent')
@@ -803,11 +811,15 @@ export function compileInsert(
 	const batchThreshold = options?.batchThreshold ?? 50;
 	// unnest only when every cell is carried as is and no column is array-typed;
 	// otherwise VALUES stores the same rows (ADR 0011 delivery 4).
-	const candidateTypes = getColumnTypes(intent.table, columns, deps);
-	const useUnnest =
+	const eligible =
 		!heterogeneous &&
 		values.length > 0 &&
-		(batchThreshold === 0 || values.length > batchThreshold) &&
+		(batchThreshold === 0 || values.length > batchThreshold);
+	const candidateTypes = eligible
+		? getColumnTypes(intent.table, columns, deps)
+		: undefined;
+	const useUnnest =
+		eligible &&
 		!hasArrayTypedColumn(candidateTypes) &&
 		values.every((row) => row.every(carriedByUnnest)) &&
 		!needsValuesStrategy(intent.table, columns, values, candidateTypes, deps);
@@ -1100,13 +1112,14 @@ export function compileBatchUpdate(
 			);
 	}
 
+	const matchColumnSet = new Set(matchColumns);
 	// Build the row-major values matrix: each cell is read once, checked, and
 	// that same value is transposed.
 	const values = intent.updates.map((row, index) =>
 		allColumns.map((col) => {
 			if (!rowKeys[index]?.has(col)) return null;
 			const cell = row[col];
-			assertBatchCell(cell, col, index, matchColumns.includes(col), () =>
+			assertBatchCell(cell, col, index, matchColumnSet.has(col), () =>
 				unnestElementType(
 					declaredMutationColumn(deps, intent.table, col),
 					columnTypes,
@@ -1249,8 +1262,8 @@ export function compileUpsert(
 	const columns = [...inspectedColumns];
 
 	// Explicit SET values apply only on conflict; INSERT rows retain their values().
-	const rawExprs: Record<string, string> = {};
-	const scalarSet: Record<string, unknown> = {};
+	const rawExprs = Object.create(null) as Record<string, string>;
+	const scalarSet = Object.create(null) as Record<string, unknown>;
 	const prepare = mutationValuePreparer(deps, intent.table, 'upsert');
 	const values = rows.map((row, index) =>
 		columns.map((col) =>
@@ -1277,16 +1290,14 @@ export function compileUpsert(
 	const batchThreshold = options?.batchThreshold ?? 50;
 	// unnest only when every cell is carried as is and no column is array-typed;
 	// otherwise VALUES stores the same rows (ADR 0011 delivery 4).
-	const candidateTypes = getColumnTypes(
-		intent.table,
-		columns,
-		deps,
-		undefined,
-		'upsert',
-	);
-	const useUnnest =
+	const eligible =
 		values.length > 0 &&
-		(batchThreshold === 0 || values.length > batchThreshold) &&
+		(batchThreshold === 0 || values.length > batchThreshold);
+	const candidateTypes = eligible
+		? getColumnTypes(intent.table, columns, deps, undefined, 'upsert')
+		: undefined;
+	const useUnnest =
+		eligible &&
 		!hasArrayTypedColumn(candidateTypes) &&
 		values.every((row) => row.every(carriedByUnnest)) &&
 		!needsValuesStrategy(intent.table, columns, values, candidateTypes, deps);

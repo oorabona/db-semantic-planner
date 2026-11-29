@@ -868,6 +868,25 @@ describe('batch INSERT/UPSERT strategy for cells unnest cannot carry (#1096)', (
 		);
 	});
 
+	it('routes a box column named __proto__ through VALUES', () => {
+		const adapter = createPgCompileOnlyAdapter({
+			model: schemaFn({
+				t: JSON.parse(
+					'{"id":{"type":"integer","primaryKey":true},"__proto__":{"type":"text","dbType":"box"}}',
+				),
+			}).model,
+		});
+		const values = [1, 2].map((id) =>
+			JSON.parse(`{"id":${id},"__proto__":"(1,1),(0,0)"}`),
+		);
+		expect(
+			adapter.compileInsert(
+				{ type: 'insert', table: 't', values },
+				{ batchThreshold: 0 },
+			).sql,
+		).toBe('INSERT INTO t (id, __proto__) VALUES ($1, $2), ($3, $4)');
+	});
+
 	it('keeps unnest for comma-delimited types above the threshold', () => {
 		const adapter = adapterFor({ w: 'text', n: 'integer' });
 		expect(
@@ -924,6 +943,20 @@ describe('batch INSERT/UPSERT strategy for cells unnest cannot carry (#1096)', (
 					).sql,
 				).toBe(
 					'INSERT INTO t (id, v) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS bytea[])) AS v',
+				);
+				expect(
+					adapter.compileUpsert(
+						{
+							type: 'upsert',
+							table: 't',
+							values: bytes,
+							onConflict: { columns: ['id'] },
+							action: { type: 'doNothing' },
+						},
+						options,
+					).sql,
+				).toBe(
+					'INSERT INTO t (id, v) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS bytea[])) AS v ON CONFLICT (id) DO NOTHING',
 				);
 			}
 		}

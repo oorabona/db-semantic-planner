@@ -390,9 +390,15 @@ describe('batchSet cells are plain values a column array carries (#1089)', () =>
 			[orm.select('calls'), 'a query builder'],
 			[{ kind: 'ref', outer: true }, 'outerRef()'],
 		];
+		const remedy = (word: string) =>
+			word === 'outerRef()'
+				? 'outerRef() reads an enclosing query, which a batch row does not have; pass the value, or JSON.stringify(document) for JSON data'
+				: word === 'an unfinished caseWhen()'
+					? 'batch cells are plain values; complete it with .else(value) and use set() per row'
+					: 'batch cells are plain values; use set() per row';
 		for (const [cell, word] of cases) {
 			expect(refusal(() => compile([{ k: 1, w: cell }]))).toBe(
-				`Invalid update: batchSet row 0 column 'w' is ${word}; batch cells are plain values; use set() per row`,
+				`Invalid update: batchSet row 0 column 'w' is ${word}; ${remedy(word)}`,
 			);
 		}
 	});
@@ -470,6 +476,12 @@ describe('batchSet cells are plain values a column array carries (#1089)', () =>
 				"Invalid update: batchSet row 0 column 'w' is a binary value; a binary cell needs a bytea column; pass a string",
 			);
 		}
+		const qualified = compile(
+			[{ k: 1, v: Buffer.from('a') }],
+			['k'],
+			'pg_catalog.bytea',
+		);
+		expect(qualified.parameters).toEqual([[1], [Buffer.from('a')]]);
 		const bytes = compile([{ k: 1, v: Buffer.from('a') }], ['k'], 'bytea');
 		expect(bytes.sql).toBe(
 			'UPDATE t SET v = t1.v FROM unnest(CAST($1 AS int4[]), CAST($2 AS bytea[])) AS t1(k, v) WHERE t.k = t1.k',
