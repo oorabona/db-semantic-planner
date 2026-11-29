@@ -1592,18 +1592,17 @@ export class DeleteBuilder<
 	}
 
 	/**
-	 * Enable cascade delete.
-	 * Without arguments: deletes ALL related records.
-	 * With array: deletes only specified relations.
+	 * Not implemented: the compiled DELETE never removes related rows, so this
+	 * method refuses rather than let a caller believe it did (#1129).
+	 * Declare `ON DELETE CASCADE` on the foreign key instead.
+	 *
+	 * @throws InvalidOperationError always
 	 */
-	cascade(relations?: readonly string[]): DeleteBuilder<TRow, TResult> {
-		return new DeleteBuilder<TRow, TResult>({
-			...this.baseOpts,
-			where: this.whereIntent,
-			allowAll: this.allowAllFlag,
-			cascade: relations ?? true,
-			returning: this.returningColumns,
-		});
+	cascade(_relations?: readonly string[]): DeleteBuilder<TRow, TResult> {
+		throw new InvalidOperationError(
+			'delete',
+			'cascade() is not implemented: the DELETE would not remove related rows; declare ON DELETE CASCADE on the foreign key',
+		);
 	}
 
 	/**

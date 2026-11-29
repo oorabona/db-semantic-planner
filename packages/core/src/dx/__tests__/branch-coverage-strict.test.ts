@@ -1216,31 +1216,15 @@ describe('UpsertBuilder edge cases', () => {
 // ============================================================================
 
 describe('DeleteBuilder edge cases', () => {
-	it('cascade with relations array → intent has cascade=array', () => {
+	it('refuses cascade() with or without relations (#1129)', () => {
 		const adapter = createMockAdapter();
-		adapter.compileDelete = vi.fn<Adapter['compileDelete']>(() =>
-			mutationCompiledQuery('DELETE...'),
-		);
 		const orm = stringMutationOrm(createOrm({ schema: testSchema, adapter }));
-		const builder = orm
-			.delete('users')
-			.where(eq('id', 1))
-			.cascade(['posts', 'orders']);
-		const dump = builder.dump();
-		expect((dump.intent as { cascade?: unknown }).cascade).toEqual([
-			'posts',
-			'orders',
-		]);
-	});
-
-	it('cascade without args → intent has cascade=true', () => {
-		const adapter = createMockAdapter();
-		adapter.compileDelete = vi.fn<Adapter['compileDelete']>(() =>
-			mutationCompiledQuery('DELETE...'),
+		const builder = orm.delete('users').where(eq('id', 1));
+		expect(() => builder.cascade(['posts', 'orders'])).toThrow(
+			'Invalid delete: cascade() is not implemented: the DELETE would not remove related rows; declare ON DELETE CASCADE on the foreign key',
 		);
-		const orm = stringMutationOrm(createOrm({ schema: testSchema, adapter }));
-		const builder = orm.delete('users').where(eq('id', 1)).cascade();
-		const dump = builder.dump();
-		expect((dump.intent as { cascade?: unknown }).cascade).toBe(true);
+		expect(() => builder.cascade()).toThrow(
+			'Invalid delete: cascade() is not implemented: the DELETE would not remove related rows; declare ON DELETE CASCADE on the foreign key',
+		);
 	});
 });

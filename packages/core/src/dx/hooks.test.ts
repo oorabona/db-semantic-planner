@@ -2362,6 +2362,7 @@ import { caseWhen } from './case-when-builder.js';
 import { InvalidOperationError } from './errors.js';
 import { ExpressionRef } from './expressions.js';
 import { eq } from './filters.js';
+import { DeleteBuilder } from './mutation-builders.js';
 
 type Row = Record<string, unknown>;
 
@@ -2833,10 +2834,13 @@ describe('beforeMutation written values', () => {
 		await update.execute();
 		expect(plain.statements.at(-1)!.parameters).toEqual(['n']);
 
-		const cascade = pdb
-			.delete('users')
-			.where(eq('id', 'u1'))
-			.cascade(['posts']);
+		const cascade = new DeleteBuilder({
+			table: 'users',
+			model: testSchema.model,
+			adapter: plain.adapter,
+			where: eq('id', 'u1'),
+			cascade: ['posts'],
+		});
 		(cascade.dump().intent as unknown as { cascade: string[] }).cascade.length =
 			0;
 		expect((cascade.dump().intent as DeleteIntent).cascade).toEqual(['posts']);

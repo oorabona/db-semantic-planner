@@ -165,10 +165,9 @@ export interface DeleteIntent {
 	readonly allowAll?: boolean;
 
 	/**
-	 * Relations to cascade delete.
-	 * - undefined: no cascade
-	 * - true: cascade all relations
-	 * - string[]: cascade specific relations
+	 * Not compiled: no adapter reads this field, so it deletes no related rows,
+	 * and `DeleteBuilder.cascade()` refuses to set it. Declare
+	 * `ON DELETE CASCADE` on the foreign key instead.
 	 */
 	readonly cascade?: boolean | readonly string[];
 
