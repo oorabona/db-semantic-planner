@@ -55,6 +55,8 @@ const internalAdditions = [
 	'createBindingFinalPlan',
 	'getRelationalReadPlan',
 	'planInScope',
+	// The recursive emit refusal shared by planRecursive and compileRecursive (#1009).
+	'assertRecursiveEmitNotSet',
 ];
 // The scope a query is planned in: local sources and a body's enclosing query (#891 slice 5b).
 const internalTypeAdditions = ['PlanScope'];

@@ -553,7 +553,9 @@ describe('NQL bind CTE identifier injection defense', () => {
 
 		expect(error).toBeUndefined();
 		expect(sql).toContain('WITH items AS');
-		expect(sql).toContain('INSERT INTO "archivedItems" SELECT * FROM items');
+		expect(sql).toBe(
+			'WITH items AS (SELECT items.id, items.name FROM items) INSERT INTO "archivedItems" (id, name) SELECT items.id AS id, items.name AS name FROM items',
+		);
 	});
 
 	it('allows an insert-from binding to shadow a snake_case table name', () => {
@@ -567,7 +569,9 @@ describe('NQL bind CTE identifier injection defense', () => {
 
 		expect(error).toBeUndefined();
 		expect(sql).toContain('WITH archived_items AS');
-		expect(sql).toContain('INSERT INTO items SELECT * FROM archived_items');
+		expect(sql).toBe(
+			'WITH archived_items AS (SELECT items.id, items.name FROM items) INSERT INTO items (id, name) SELECT archived_items.id AS id, archived_items.name AS name FROM archived_items',
+		);
 	});
 
 	it('allows an upsert-from binding to shadow a physical table name', () => {
@@ -579,8 +583,8 @@ describe('NQL bind CTE identifier injection defense', () => {
 
 		expect(error).toBeUndefined();
 		expect(sql).toContain('WITH items AS');
-		expect(sql).toContain(
-			'INSERT INTO "archivedItems" (id, name) SELECT items.id AS id, items.name AS name FROM items',
+		expect(sql).toBe(
+			'WITH items AS (SELECT items.id, items.name FROM items) INSERT INTO "archivedItems" (id, name) SELECT items.id AS id, items.name AS name FROM items ON CONFLICT (id) DO UPDATE SET name = excluded.name',
 		);
 	});
 
@@ -595,8 +599,8 @@ describe('NQL bind CTE identifier injection defense', () => {
 
 		expect(error).toBeUndefined();
 		expect(sql).toContain('WITH archived_items AS');
-		expect(sql).toContain(
-			'INSERT INTO items (id, name) SELECT archived_items.id AS id, archived_items.name AS name FROM archived_items',
+		expect(sql).toBe(
+			'WITH archived_items AS (SELECT items.id, items.name FROM items) INSERT INTO items (id, name) SELECT archived_items.id AS id, archived_items.name AS name FROM archived_items ON CONFLICT (id) DO UPDATE SET name = excluded.name',
 		);
 	});
 

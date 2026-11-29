@@ -1309,3 +1309,128 @@ describe('hand-built recursive reports (#1027)', () => {
 		);
 	});
 });
+
+describe('recursive emit is refused, not ignored (#1009)', () => {
+	const refusal = (key: string) =>
+		`RecursiveIntent.emit (${key}) is not compiled; remove it or filter the result with a query over the recursive CTE`;
+	const withEmit = (emit: unknown): RecursiveIntent =>
+		({ ...intent(eq('id', 1), true), emit }) as RecursiveIntent;
+	const join = [{ table: 'posts', on: { left: 'id', right: 'authorId' } }];
+	const order = [{ field: 'id', direction: 'desc' as const }];
+	it.each([
+		['where', { where: eq('score', 1) }, 'where'],
+		['select', { select: ['id'] }, 'select'],
+		['empty select', { select: [] }, 'select'],
+		['empty orderBy', { orderBy: [] }, 'orderBy'],
+		['empty joinWith', { joinWith: [] }, 'joinWith'],
+		['distinct', { distinct: true }, 'distinct'],
+		['distinct false', { distinct: false }, 'distinct'],
+		['orderBy', { orderBy: order }, 'orderBy'],
+		['joinWith', { joinWith: join }, 'joinWith'],
+		[
+			'priority select',
+			{
+				distinct: true,
+				joinWith: join,
+				orderBy: order,
+				where: eq('id', 1),
+				select: ['id'],
+			},
+			'select',
+		],
+		[
+			'priority where',
+			{ distinct: true, joinWith: join, orderBy: order, where: eq('id', 1) },
+			'where',
+		],
+		[
+			'priority orderBy',
+			{ distinct: true, joinWith: join, orderBy: order },
+			'orderBy',
+		],
+		['priority joinWith', { distinct: true, joinWith: join }, 'joinWith'],
+	] as const)('refuses a non-empty recursive emit: %s', (_name, emit, key) => {
+		expect(() => planRecursive(withEmit(emit), db.model)).toThrow(refusal(key));
+	});
+	it('refuses a non-empty recursive emit: inherited getter', () => {
+		class Emit {
+			get where(): WhereIntent {
+				return eq('id', 1);
+			}
+		}
+		expect(() => planRecursive(withEmit(new Emit()), db.model)).toThrow(
+			refusal('where'),
+		);
+	});
+	it('refuses a non-empty recursive emit: before the edge-table filter check', () => {
+		const filtered = schema(
+			{
+				users: columns,
+				edges: {
+					id: { type: 'integer', primaryKey: true },
+					from_id: { type: 'integer' },
+					to_id: { type: 'integer' },
+				},
+			},
+			undefined,
+			{ defaultFilters: { edges: eq('id', 1) } },
+		);
+		const edgeIntent = intent(eq('id', 1));
+		expect(() =>
+			planRecursive(edgeIntent, filtered.model, {
+				defaultFilters: filtered.defaultFilters,
+			}),
+		).toThrow(
+			"Default filter for table 'edges' is not supported at recursive.traversal.edgeTable.",
+		);
+		expect(() =>
+			planRecursive(
+				{ ...edgeIntent, emit: { where: eq('id', 1) } },
+				filtered.model,
+				{
+					defaultFilters: filtered.defaultFilters,
+				},
+			),
+		).toThrow(refusal('where'));
+	});
+	it.each([
+		// An inherited accessor, as at the planner (EM-REFUSE inherited-getter).
+		[
+			'where',
+			new (class {
+				get where(): WhereIntent {
+					return eq('id', 999);
+				}
+			})(),
+		],
+		['select', { select: ['id'] }],
+		['orderBy', { orderBy: order }],
+		['joinWith', { joinWith: join }],
+		['distinct', { distinct: false }],
+	] as const)('refuses emit on a report compiled directly: %s', (key, emit) => {
+		const report = planRecursive(intent(eq('id', 1), true), db.model);
+		expect(() =>
+			adapter.compileRecursive(
+				{ ...report, intent: { ...report.intent, emit } as RecursiveIntent },
+				db.model,
+			),
+		).toThrow(refusal(key));
+	});
+	it('plans an absent or empty emit', () => {
+		const sql = (emit: unknown) =>
+			adapter.compileRecursive(
+				planRecursive(
+					emit === 'absent' ? intent(eq('id', 1), true) : withEmit(emit),
+					db.model,
+				),
+				db.model,
+			).sql;
+		const today = sql('absent');
+		expect(today).toBe(
+			'WITH RECURSIVE tree AS (SELECT __n.id AS id, 1 AS __depth, ARRAY[__n.id] AS __visited FROM users AS __n WHERE __n.id = $1 UNION ALL SELECT __n.id AS id, tree.__depth + 1 AS __depth, tree.__visited || __n.id AS __visited FROM tree JOIN users AS __n ON __n.score = tree.id WHERE tree.__depth < 2 AND __n.id <> ALL (tree.__visited)) SELECT tree.id AS id FROM tree',
+		);
+		expect(sql({})).toBe(today);
+		// A JavaScript boundary case: exactOptionalPropertyTypes refuses it as a typed literal.
+		expect(sql({ select: undefined } as unknown)).toBe(today);
+	});
+});

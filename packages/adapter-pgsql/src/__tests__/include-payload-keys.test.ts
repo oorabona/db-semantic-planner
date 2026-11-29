@@ -1,8 +1,14 @@
 import {
+	array,
+	batchValues,
+	cast,
 	col,
 	createOrm,
+	eq,
+	exprRef,
 	fn,
 	literal,
+	op,
 	POSTGRESQL_CAPABILITIES,
 	param,
 	plan,
@@ -12,6 +18,7 @@ import {
 	rowNumber,
 	schema,
 	star,
+	unary,
 } from '@dbsp/core';
 import type { IncludeIntent, IncludePayloadShape } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
@@ -562,4 +569,361 @@ it('907k normalizes aggregate source and output key', () => {
 			`Include payload '$' has conflicting public key '${fn}' (aggregate:${fn} and aggregate:${fn}).`,
 		);
 	}
+});
+
+describe('returned-name collisions of nameless projections (#1075)', () => {
+	const db = schema({
+		posts: {
+			id: { type: 'integer', primaryKey: true },
+			name: 'text',
+			title: 'text',
+			score: 'integer',
+			meta: 'jsonb',
+		},
+	});
+	const o = createOrm({
+		schema: db,
+		adapter: createPgCompileOnlyAdapter({ model: db.model }),
+		suppressDxWarnings: true,
+	});
+	const refusal = (name: string) =>
+		`Projection output label '${name}' is produced by multiple candidates and cannot be returned losslessly.`;
+	const nql = (source: string) =>
+		o.nql(
+			Object.assign([source], {
+				raw: [source],
+			}) as unknown as TemplateStringsArray,
+		);
+
+	it('refuses two unaliased literals', () => {
+		expect(() =>
+			o
+				.select('posts')
+				.columns(['id', literal(1), literal(2)])
+				.dump(),
+		).toThrow(refusal('?column?'));
+	});
+	it('refuses an unaliased literal beside an alias it would collide with', () => {
+		expect(() =>
+			o
+				.select('posts')
+				.columns(['id', literal(1), literal('a').as('?column?')])
+				.dump(),
+		).toThrow(refusal('?column?'));
+	});
+	it.each([
+		[
+			'nql arithmetic',
+			() => nql('posts | select id, score + 1, score * 2').dump(),
+			'?column?',
+		],
+		[
+			'nql jsonExtract',
+			() => nql("posts | select id, meta->'a', meta->'b'").dump(),
+			'?column?',
+		],
+		[
+			'nql jsonPathExtract',
+			() =>
+				nql(
+					"posts | select id, json_path(meta, 'a'), json_path_text(meta, 'b')",
+				).dump(),
+			'?column?',
+		],
+		['nql literals', () => nql('posts | select id, 1, 2').dump(), '?column?'],
+		[
+			'params',
+			() =>
+				o
+					.select('posts')
+					.columns(['id', param(1), param(2)])
+					.dump(),
+			'?column?',
+		],
+		[
+			'op and unary',
+			() =>
+				o
+					.select('posts')
+					.columns([
+						'id',
+						op('+', exprRef('score'), literal(1)),
+						unary('-', exprRef('score')),
+					])
+					.dump(),
+			'?column?',
+		],
+		[
+			'unary NOT and a boolean literal',
+			() =>
+				o
+					.select('posts')
+					.columns([
+						'id',
+						unary('NOT', op('=', exprRef('score'), literal(1))),
+						literal(true),
+					])
+					.dump(),
+			'?column?',
+		],
+		[
+			'arrays',
+			() =>
+				o
+					.select('posts')
+					.columns(['id', array(literal(1)), array(literal(2))])
+					.dump(),
+			'array',
+		],
+	] as const)(
+		'refuses nameless projections PostgreSQL names alike: %s',
+		(_name, run, name) => {
+			expect(run).toThrow(refusal(name));
+		},
+	);
+	it('compares returned names after physical naming', () => {
+		const cased = schema({
+			posts: { id: { type: 'integer', primaryKey: true }, Array: 'text' },
+		});
+		const c = createOrm({
+			schema: cased,
+			adapter: createPgCompileOnlyAdapter({
+				model: cased.model,
+				dbCasing: 'snake_case',
+			}),
+			suppressDxWarnings: true,
+		});
+		expect(() =>
+			c
+				.select('posts')
+				.columns(['Array', array(literal(1))])
+				.dump(),
+		).toThrow(refusal('array'));
+	});
+	it("names a cast by its argument's strong name", () => {
+		expect(() =>
+			o
+				.select('posts')
+				.columns([cast(array(literal(1)), 'integer[]'), array(literal(2))])
+				.dump(),
+		).toThrow(refusal('array'));
+		const cased = schema({
+			posts: {
+				id: { type: 'integer', primaryKey: true },
+				Lower: 'text',
+				title: 'text',
+			},
+		});
+		const c = createOrm({
+			schema: cased,
+			adapter: createPgCompileOnlyAdapter({
+				model: cased.model,
+				dbCasing: 'snake_case',
+			}),
+			suppressDxWarnings: true,
+		});
+		expect(() =>
+			c
+				.select('posts')
+				.columns(['Lower', cast(fn('lower', exprRef('title')), 'text')])
+				.dump(),
+		).toThrow(refusal('lower'));
+	});
+	it("keeps today's check over a query-local source", () => {
+		const local = schema({
+			categories: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+			walk: { id: { type: 'integer', primaryKey: true }, array: 'text' },
+		});
+		const l = createOrm({
+			schema: local,
+			adapter: createPgCompileOnlyAdapter({ model: local.model }),
+			suppressDxWarnings: true,
+		});
+		expect(
+			l
+				.recursive('walk', {
+					base: l.select('categories'),
+					step: l.select('walk'),
+					unionAll: false,
+				})
+				.columns(['*', array(literal(2))])
+				.dump().sql,
+		).toBe(
+			'WITH RECURSIVE walk AS (SELECT categories.* FROM categories UNION SELECT walk.* FROM walk) SELECT walk.*, ARRAY[2] FROM walk',
+		);
+	});
+	it('keeps a join to a query-local CTE on the carve-out', () => {
+		expect(
+			o
+				.withCte('walk')
+				.fromUnnest({ id: [1] })
+				.query(
+					o
+						.select('posts')
+						.join('walk', {
+							as: 'w',
+							on: eq('posts.id', exprRef('w.id')),
+						})
+						.columns(['id', literal(1), literal(2)]),
+				)
+				.dump().sql,
+		).toBe(
+			'WITH walk AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT posts.id, 1, 2 FROM posts JOIN walk AS w ON posts.id = w.id',
+		);
+	});
+	it('keeps a batchValues source, at the root or joined, on the carve-out', () => {
+		const batch = () =>
+			batchValues([[1], ['x']], ['id', 'array'], ['int4', 'text']);
+		const unnest =
+			'unnest(CAST($1 AS int4[]), CAST($2 AS text[])) AS batch(id, "array")';
+		expect(
+			o
+				.from(batch())
+				.columns(['*', array(literal(2))])
+				.dump().sql,
+		).toBe(`SELECT batch.*, ARRAY[2] FROM ${unnest}`);
+		expect(
+			o
+				.from(batch())
+				.columns(['id', literal(1), literal(2)])
+				.dump().sql,
+		).toBe(`SELECT batch.id, 1, 2 FROM ${unnest}`);
+		expect(
+			o
+				.select('posts')
+				.join(batch(), { on: eq('posts.id', exprRef('batch.id')) })
+				.columns(['id', literal(1), literal(2)])
+				.dump().sql,
+		).toBe(
+			`SELECT posts.id, 1, 2 FROM posts JOIN ${unnest} ON posts.id = batch.id`,
+		);
+	});
+	it('checks only the names that become row keys: the leftmost set-operation leaf, not the right one or a recursive anchor', () => {
+		const named = o
+			.select('posts')
+			.columns(['id', literal(3).as('low'), literal(4).as('high')]);
+		const nameless = () =>
+			o.select('posts').columns(['id', literal(1), literal(2)]);
+		expect(named.unionAll(nameless()).dump().sql).toBe(
+			'SELECT posts.id, 3 AS low, 4 AS high FROM posts UNION ALL SELECT posts.id, 1, 2 FROM posts',
+		);
+		expect(() => nameless().unionAll(named).dump()).toThrow(
+			refusal('?column?'),
+		);
+		expect(() =>
+			nameless()
+				.union(named)
+				.union(
+					o
+						.select('posts')
+						.columns(['id', literal(5).as('low'), literal(6).as('high')]),
+				)
+				.dump(),
+		).toThrow(refusal('?column?'));
+		expect(
+			o
+				.recursive('walk', {
+					base: nameless(),
+					step: o
+						.select('posts')
+						.columns(['id', literal(3).as('a'), literal(4).as('b')]),
+					unionAll: false,
+				})
+				.columns(['id'])
+				.dump().sql,
+		).toBe(
+			'WITH RECURSIVE walk AS (SELECT posts.id, 1, 2 FROM posts UNION SELECT posts.id, 3 AS a, 4 AS b FROM posts) SELECT walk.id FROM walk',
+		);
+		expect(
+			o
+				.recursive('walk', {
+					base: named,
+					step: nameless(),
+					unionAll: false,
+				})
+				.columns(['id'])
+				.dump().sql,
+		).toBe(
+			'WITH RECURSIVE walk AS (SELECT posts.id, 3 AS low, 4 AS high FROM posts UNION SELECT posts.id, 1, 2 FROM posts) SELECT walk.id FROM walk',
+		);
+		expect(
+			nql(
+				'posts | select id, 3 as low, 4 as high | union (posts | select id, 1, 2 | union (posts | select id, 5 as low, 6 as high))',
+			).dump().sql,
+		).toBe(
+			'SELECT posts.id, 3 AS low, 4 AS high FROM posts UNION (SELECT posts.id, 1, 2 FROM posts UNION SELECT posts.id, 5 AS low, 6 AS high FROM posts)',
+		);
+	});
+	it('checks the final query of an NQL program with a binding', () => {
+		expect(() =>
+			nql(
+				'posts | select id | bind sel\nposts | where id in (sel) | select id, 1, 2',
+			).dump(),
+		).toThrow(refusal('?column?'));
+		expect(
+			nql(
+				'posts | select id | bind sel\nposts | where id in (sel) | select id, 1 as a, 2 as b',
+			).dump().sql,
+		).toBe(
+			'WITH sel AS (SELECT posts.id FROM posts) SELECT posts.id, 1 AS a, 2 AS b FROM posts WHERE posts.id = ANY (SELECT sel_subq_0.id FROM sel AS sel_subq_0)',
+		);
+	});
+	it('keeps a CTE body and a mutation source out of the check', () => {
+		expect(
+			nql('with x as (posts | select id, 1, 2) x | select id').dump().sql,
+		).toBe('WITH x AS (SELECT posts.id, 1, 2 FROM posts) SELECT x.id FROM x');
+		const withThings = schema({
+			posts: { id: { type: 'integer', primaryKey: true }, title: 'text' },
+			things: { id: { type: 'integer', primaryKey: true } },
+		});
+		expect(
+			createPgCompileOnlyAdapter({ model: withThings.model }).compileInsertFrom(
+				{
+					type: 'insert_from',
+					table: 'things',
+					source: 'ids',
+					sourceQuery: {
+						type: 'select',
+						from: 'posts',
+						select: {
+							type: 'expressions',
+							columns: [
+								{ kind: 'column', column: 'id' },
+								{ kind: 'literal', value: 1 },
+								{ kind: 'literal', value: 2 },
+							],
+						},
+					},
+					columns: ['id'],
+				},
+			).sql,
+		).toBe(
+			'WITH ids AS (SELECT posts.id, 1, 2 FROM posts) INSERT INTO things (id) SELECT ids.id AS id FROM ids',
+		);
+	});
+	it('names nameless projections when a visible CTE is not read', () => {
+		expect(() =>
+			o
+				.withCte('unused')
+				.fromUnnest({ id: [1] })
+				.query(o.select('posts').columns(['id', literal(1), literal(2)]))
+				.dump(),
+		).toThrow(refusal('?column?'));
+	});
+	it('keeps one nameless projection, a cast of a constant beside it and identical expressions', () => {
+		const sql = (
+			cols: Parameters<typeof o.select>[0] extends never ? never : unknown[],
+		) =>
+			o
+				.select('posts')
+				.columns(cols as never)
+				.dump().sql;
+		expect(sql(['id', literal(1)])).toBe('SELECT posts.id, 1 FROM posts');
+		expect(sql(['id', cast(literal(1), 'integer'), literal(2)])).toBe(
+			'SELECT posts.id, CAST(1 AS integer), 2 FROM posts',
+		);
+		expect(sql(['id', literal(1), literal(1)])).toBe(
+			'SELECT posts.id, 1 FROM posts',
+		);
+	});
 });

@@ -3194,6 +3194,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		model: ModelIR,
 		bindingNames?: BindingNameRegistry,
 		bindingProjections?: NqlBindingProjectionRegistry,
+		/** The program's final query, whose output names become the row keys. */
+		exposesNames = false,
 	): ProjectionEnvelope<T> {
 		if (bundle.query !== undefined) {
 			const deps = this.buildCompileDeps(
@@ -3231,7 +3233,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							},
 							{ isLocalSource },
 						));
-			const compiled = compileSelectEnvelope<T>(planReport, options, deps);
+			const compiled = compileSelectEnvelope<T>(
+				planReport,
+				options,
+				deps,
+				undefined,
+				exposesNames,
+			);
 			const registeredSource = getNqlBindingProjection(
 				bindingProjections,
 				bundle.query.from,
@@ -3451,6 +3459,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			model,
 			bindingNames,
 			bindingProjections,
+			true,
 		);
 		if (ctes.length === 0) {
 			return guardCompiledQuery(
@@ -3917,7 +3926,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		bindingProjections?: NqlBindingProjectionRegistry,
 	): CompiledQuery<T> {
 		validateRecursiveSetOperation(intent, model, this.dialectCapabilities);
-		const compileFn: SetOperationLeafCompiler = (query) => {
+		const compileFn: SetOperationLeafCompiler = (query, exposesNames) => {
 			const leafOptions: CompileOptions & { model: ModelIR } = {
 				...options,
 				model,
@@ -3952,7 +3961,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							},
 							{ isLocalSource },
 						));
-			const compiled = compileSelectEnvelope(planReport, leafOptions, deps);
+			const compiled = compileSelectEnvelope(
+				planReport,
+				leafOptions,
+				deps,
+				undefined,
+				exposesNames,
+			);
 			const registeredSource = getNqlBindingProjection(
 				bindingProjections,
 				query.from,

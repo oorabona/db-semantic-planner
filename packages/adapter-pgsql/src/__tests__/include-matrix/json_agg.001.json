@@ -209,51 +209,14 @@
   },
   {
     "case": "nql/json_agg/1/direct/nested/single/projection",
-    "sql": "SELECT roots.id, COALESCE((SELECT json_agg(jsonb_build_object('name', __t__.name, 'amount', CAST(__t__.amount AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM children AS __t__ WHERE __t__.\"rootId\" = roots.id), '[]'::json) AS children_json FROM roots",
+    "sql": null,
     "params": [],
-    "error": null,
-    "payloads": [
-      {
-        "path": "children",
-        "publicKey": "children",
-        "strategy": "json_agg",
-        "outputMode": "nested",
-        "table": "children",
-        "isToOne": true,
-        "outputLabel": "children_json",
-        "columns": [
-          {
-            "logicalName": "name",
-            "physicalName": "name",
-            "publicKey": "name",
-            "outputLabel": "name"
-          },
-          {
-            "logicalName": "amount",
-            "physicalName": "amount",
-            "publicKey": "amount",
-            "outputLabel": "amount",
-            "readHandling": {
-              "kind": "nestedTransform",
-              "table": "children",
-              "column": "amount",
-              "js": "number",
-              "outputKey": "amount"
-            }
-          }
-        ],
-        "children": []
-      }
-    ],
-    "rows": [
-      {
-        "id": 1,
-        "children": {
-          "name": "child",
-          "amount": 42
-        }
-      }
-    ]
+    "error": {
+      "class": "Error",
+      "message": "Pseudo-column projection 'children.name' is not compiled; read the related rows with include() or a recursive traversal instead."
+    },
+    "payloads": [],
+    "rows": []
   },
   {
     "case": "orm/json_agg/1/direct/nested/single/ordered-limit",

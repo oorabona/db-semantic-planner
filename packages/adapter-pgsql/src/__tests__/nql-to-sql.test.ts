@@ -2685,7 +2685,7 @@ describe('NQL → SQL bind + CTE E2E', () => {
 			mutationSchema.model,
 		);
 		expect(sql).toEqual(
-			'with subset as (select posts.id from posts where posts.published = $1) insert into "archivedposts" select * from subset',
+			'with subset as (select posts.id from posts where posts.published = $1) insert into "archivedposts" (id) select subset.id as id from subset',
 		);
 	});
 
@@ -3214,14 +3214,14 @@ describe('NQL → SQL upsert-from E2E', () => {
 
 	it('E3: multi-statement bind + upsert from produces CTE-wrapped SQL', () => {
 		const { sql } = bindToSQL(
-			'posts | where published = true | select userId | bind active\nupsert into authors on id from active',
+			'posts | where published = true | select userId as id, title as name | bind active\nupsert into authors on id from active',
 			mutationSchema.model,
 		);
 		expect(sql).toEqual(
-			'with active as (select posts."userid" from posts where posts.published = $1)' +
-				' insert into authors (id, name, email, active)' +
-				' select active.id as id, active.name as name, active.email as email, active.active as active from active' +
-				' on conflict (id) do update set name = excluded.name, email = excluded.email, active = excluded.active',
+			'with active as (select posts."userid" as id, posts.title as name from posts where posts.published = $1)' +
+				' insert into authors (id, name)' +
+				' select active.id as id, active.name as name from active' +
+				' on conflict (id) do update set name = excluded.name',
 		);
 	});
 });

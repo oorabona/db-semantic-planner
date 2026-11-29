@@ -187,6 +187,11 @@ export interface EmitJoinClause {
 
 /**
  * Emit options for recursive CTE final projection.
+ *
+ * Not compiled: `planRecursive` and the adapter's `compileRecursive` refuse an
+ * intent in which any of these options reads as a value other than
+ * `undefined` (an empty list included). Filter or reshape the result with a
+ * query over the recursive CTE instead.
  */
 export interface RecursiveEmitOptions {
 	/** Fields to select from CTE */
@@ -309,7 +314,7 @@ export interface RecursiveIntent {
 	// EMIT (final projection)
 	// ─────────────────────────────────────────────────────────────────────────
 
-	/** Final projection options */
+	/** Final projection options; not compiled, a set option is refused (see `RecursiveEmitOptions`). */
 	readonly emit?: RecursiveEmitOptions;
 
 	// ─────────────────────────────────────────────────────────────────────────

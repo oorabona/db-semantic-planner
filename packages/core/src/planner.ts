@@ -561,6 +561,27 @@ export function planInScope(
  */
 
 /**
+ * `RecursiveIntent.emit` is not compiled: refuse any of its options that reads
+ * as a value (ordinary property access, inherited accessors included), so a
+ * walk never returns rows its emit options would have filtered or reshaped.
+ */
+export function assertRecursiveEmitNotSet(intent: RecursiveIntent): void {
+	const emit = intent.emit;
+	if (emit === undefined || emit === null) return;
+	for (const key of [
+		'select',
+		'where',
+		'orderBy',
+		'joinWith',
+		'distinct',
+	] as const)
+		if (emit[key] !== undefined)
+			throw new Error(
+				`RecursiveIntent.emit (${key}) is not compiled; remove it or filter the result with a query over the recursive CTE`,
+			);
+}
+
+/**
  * Create a plan for a recursive CTE intent.
  * Per RFC-001: validates shape, generates decisions for traversal strategy.
  */
@@ -569,6 +590,7 @@ export function planRecursive(
 	model: ModelIR,
 	options: RecursivePlanOptions = {},
 ): RecursivePlanReport {
+	assertRecursiveEmitNotSet(intent);
 	const nodeTable =
 		intent.traversal.kind === 'custom'
 			? intent.start.from
@@ -592,18 +614,6 @@ export function planRecursive(
 		model,
 		options.defaultFilters,
 		'recursive.start',
-		true,
-	);
-	assertUnplannedDefaultFilters(
-		{
-			type: 'select',
-			from: startFrom,
-			where: intent.emit?.where,
-			joins: intent.emit?.joinWith,
-		},
-		model,
-		options.defaultFilters,
-		'recursive.emit',
 		true,
 	);
 	const allocator = new RangeAllocator();

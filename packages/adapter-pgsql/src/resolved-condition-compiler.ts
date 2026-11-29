@@ -519,6 +519,8 @@ function compileResolvedExpressionUnchecked(
 		compileResolvedExpressionUnchecked(e, ctx, state);
 	switch (expr.kind) {
 		case 'wholeRow':
+			// `qualifier.*`: PostgreSQL reads a bare name as a same-named column
+			// first, so the whole row is spelled with its star (#1145).
 			return {
 				ColumnRef: {
 					fields: [
@@ -530,6 +532,7 @@ function compileResolvedExpressionUnchecked(
 								).binding.qualifier,
 							},
 						},
+						{ A_Star: {} },
 					],
 				},
 			};

@@ -271,8 +271,15 @@ console.log(params); // [7, 20]
 ## Gotchas
 
 - **The outer query reads only the CTE.** `.columns()` and `.orderBy()` refuse a `ColumnRef` (it names a model
-  table, never the CTE) and `null`. A subquery there is refused as not yet supported (#1095): the outer query is
-  compiled without the ORM's default filters.
+  table, never the CTE) and `null`. They also refuse a subquery the ORM did not build (`subquery(table)`), whatever
+  the filters in force, until #1153. A subquery in the outer `where` that scans a table with a default filter is
+  refused when the query is built, as in the step: `subquery(table)` has no filter policy of its
+  own there. Pass a builder issued by the ORM instead (`orm.select('users').max('id')`), which carries its ORM's
+  filters, or build the recursive query from `orm.withoutDefaultFilters()`. The check walks the subquery with its own
+  rules, so a few reads escape it until #1153 replaces it with a check on the resolved query: a relation path that
+  starts with the body's table (`eq('posts.owner.id', 1)`), the keys of an `exists()` include map, a relation named by
+  its target table (`exists('users')`), and a typed quantifier over an enclosing range compile without the filter. A
+  few valid queries are refused instead: a relation that the CTE's name shadows, and `every(rel, () => and())`.
 
 - **The step query must select from the CTE name, not the original table.** `step: orm.select('parent_chain')` — not `orm.select('employees')`. Selecting from the wrong table produces a plain self-join, not recursion.
 - **`maxDepth` requires a depth-tracking column in your data.** The guard `WHERE depth < $N` only works if your base and step queries actually carry and increment a `depth` column. The ORM injects the WHERE clause but does not add the column for you. Without a real depth column the guard references a non-existent column and PostgreSQL will error.

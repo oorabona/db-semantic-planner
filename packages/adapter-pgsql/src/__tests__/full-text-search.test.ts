@@ -17,6 +17,7 @@ import {
 	InvalidOperationError,
 	literal,
 	NotYetSupportedError,
+	op,
 	outerRef,
 	param,
 	ref,
@@ -108,7 +109,7 @@ describe('fullTextSearch', () => {
 		};
 		expect(op.kind).toBe('customOp');
 		expect(op.left.kind).toBe('ref');
-		expect(op.left.column).toBe('symbols');
+		expect(op.left.column).toBe('symbols.*');
 	});
 
 	it('resolves tableAlias as a whole-row binding, never a same-named column', () => {
@@ -139,7 +140,7 @@ describe('fullTextSearch', () => {
 
 		// Before the whole-row path this attempted declaredColumn(documents,
 		// documents), which is absent from this physical model and throws.
-		expect(normalizeSQL(query.sql)).toContain('documents @@@');
+		expect(normalizeSQL(query.sql)).toContain('documents.* @@@');
 	});
 });
 
@@ -166,7 +167,7 @@ describe('fullTextSearch + textScore combined', () => {
 			{ name: 'doc', boost: 1.0 },
 		]).dump();
 		expect({ sql, params }).toEqual({
-			sql: "SELECT *, paradedb.score(id) AS score FROM symbols WHERE symbols @@@ paradedb.boolean(should => ARRAY[paradedb.boost(3, paradedb.parse(field => 'name', query_string => $1)), paradedb.boost(1, paradedb.parse(field => 'doc', query_string => $2))]) ORDER BY paradedb.score(id) DESC",
+			sql: "SELECT *, paradedb.score(id) AS score FROM symbols WHERE symbols.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(3, paradedb.parse(field => 'name', query_string => $1)), paradedb.boost(1, paradedb.parse(field => 'doc', query_string => $2))]) ORDER BY paradedb.score(id) DESC",
 			params: ['typescript', 'typescript'],
 		});
 	});
@@ -182,7 +183,7 @@ describe('fullTextSearch + textScore combined', () => {
 			.limit(50)
 			.dump();
 		expect({ sql, params }).toEqual({
-			sql: "SELECT *, paradedb.score(id) AS score FROM symbols WHERE symbols @@@ paradedb.boolean(should => ARRAY[paradedb.boost(3, paradedb.parse(field => 'name_searchable', query_string => $1)), paradedb.boost(1, paradedb.parse(field => 'name', query_string => $2)), paradedb.boost(1.5, paradedb.parse(field => 'signature', query_string => $3)), paradedb.boost(1, paradedb.parse(field => 'doc_searchable', query_string => $4)), paradedb.boost(2, paradedb.parse(field => 'llm_description', query_string => $5))]) ORDER BY paradedb.score(id) DESC LIMIT 50",
+			sql: "SELECT *, paradedb.score(id) AS score FROM symbols WHERE symbols.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(3, paradedb.parse(field => 'name_searchable', query_string => $1)), paradedb.boost(1, paradedb.parse(field => 'name', query_string => $2)), paradedb.boost(1.5, paradedb.parse(field => 'signature', query_string => $3)), paradedb.boost(1, paradedb.parse(field => 'doc_searchable', query_string => $4)), paradedb.boost(2, paradedb.parse(field => 'llm_description', query_string => $5))]) ORDER BY paradedb.score(id) DESC LIMIT 50",
 			params: ['hello', 'hello', 'hello', 'hello', 'hello'],
 		});
 	});
@@ -223,7 +224,7 @@ describe('fullTextSearch and textScore leaves (ADR 0011 delivery 6)', () => {
 	const parse = (field: string, q: string) =>
 		`paradedb.parse(field => '${field}', query_string => ${q})`;
 	const sqlOne = (q: string) =>
-		`SELECT posts.id FROM posts WHERE posts @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, ${parse('title', q)})])`;
+		`SELECT posts.id FROM posts WHERE posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, ${parse('title', q)})])`;
 
 	it('AC1 fts expression query: compiled as every field query_string, never bound', () => {
 		const ref1 = search(exprRef('status'));
@@ -237,7 +238,7 @@ describe('fullTextSearch and textScore leaves (ADR 0011 delivery 6)', () => {
 		]);
 		const both = search(exprRef('status'), two);
 		expect([both.sql, both.params]).toEqual([
-			`SELECT posts.id FROM posts WHERE posts @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, ${parse('title', 'posts.status')}), paradedb.boost(1.5, ${parse('status', 'posts.status')})])`,
+			`SELECT posts.id FROM posts WHERE posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, ${parse('title', 'posts.status')}), paradedb.boost(1.5, ${parse('status', 'posts.status')})])`,
 			[],
 		]);
 	});
@@ -247,7 +248,7 @@ describe('fullTextSearch and textScore leaves (ADR 0011 delivery 6)', () => {
 		expect([p.sql, p.params]).toEqual([sqlOne('$1'), ['x']]);
 		const plain = search('x', two);
 		expect([plain.sql, plain.params]).toEqual([
-			`SELECT posts.id FROM posts WHERE posts @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, ${parse('title', '$1')}), paradedb.boost(1.5, ${parse('status', '$2')})])`,
+			`SELECT posts.id FROM posts WHERE posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, ${parse('title', '$1')}), paradedb.boost(1.5, ${parse('status', '$2')})])`,
 			['x', 'x'],
 		]);
 		expect(search(null).params).toEqual([null]);
@@ -339,7 +340,7 @@ describe('fullTextSearch and textScore leaves (ADR 0011 delivery 6)', () => {
 				.dump();
 		const one_col = where(orm.select('posts').columns(['title']).limit(1));
 		expect([one_col.sql, one_col.params]).toEqual([
-			"SELECT posts.id FROM posts WHERE posts @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'title', query_string => (SELECT posts_1.title FROM posts AS posts_1 LIMIT 1)))])",
+			"SELECT posts.id FROM posts WHERE posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'title', query_string => (SELECT posts_1.title FROM posts AS posts_1 LIMIT 1)))])",
 			[],
 		]);
 		expect(() => where(orm.select('posts'))).toThrow(
@@ -366,4 +367,427 @@ describe('fullTextSearch and textScore leaves (ADR 0011 delivery 6)', () => {
 			1052,
 		]);
 	});
+});
+
+describe('the left operand of @@@ (#1084)', () => {
+	const db = schema({
+		posts: {
+			id: { type: 'integer', primaryKey: true },
+			title: 'text',
+			matched: { type: 'boolean', nullable: true },
+		},
+	});
+	const o = createOrm({
+		schema: db,
+		adapter: createPgCompileOnlyAdapter({ model: db.model }),
+		suppressDxWarnings: true,
+	});
+	const P = o.tables.posts;
+	const out = (
+		d:
+			| { sql: string; params: readonly unknown[] }
+			| { sql: string; parameters: readonly unknown[] },
+	) => [d.sql, 'params' in d ? d.params : d.parameters];
+
+	it.each([
+		['ColumnRef', () => P.title],
+		['qualified exprRef', () => exprRef('posts.title')],
+	] as const)(
+		'compiles a qualified column on the left of @@@ as the column: %s',
+		(_name, left) => {
+			expect(
+				out(
+					o
+						.select('posts')
+						.where(op('@@@', left(), param('x')))
+						.dump(),
+				),
+			).toEqual(['SELECT posts.* FROM posts WHERE posts.title @@@ $1', ['x']]);
+		},
+	);
+	it('compiles a column on the left of @@@ in a projection', () => {
+		expect(
+			out(
+				o
+					.select('posts')
+					.columns(['id', op('@@@', P.title, param('x')).as('m')])
+					.dump(),
+			),
+		).toEqual(['SELECT posts.id, posts.title @@@ $1 AS m FROM posts', ['x']]);
+	});
+	describe('across a join', () => {
+		const joined = schema({
+			users: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+			posts: {
+				id: { type: 'integer', primaryKey: true },
+				title: 'text',
+				authorId: ref('users', { as: 'author', inverse: 'posts' }),
+				editorId: ref('users', { as: 'editor', inverse: 'edited' }),
+			},
+		});
+		const j = createOrm({
+			schema: joined,
+			adapter: createPgCompileOnlyAdapter({ model: joined.model }),
+			suppressDxWarnings: true,
+		});
+		const fromJoin = () =>
+			j.select('users').join('posts', {
+				as: 'p',
+				on: eq('users.id', exprRef('p.authorId')),
+			});
+		it('gives a bare range name `.*` in a projection and leaves a name that is no range bare', () => {
+			expect(
+				o
+					.select('posts')
+					.columns(['id', op('@@@', exprRef('posts'), param('x')).as('m')])
+					.dump().sql,
+			).toBe('SELECT posts.id, posts.* @@@ $1 AS m FROM posts');
+			expect(
+				o
+					.withCte('title')
+					.fromUnnest({ id: [1] })
+					.query(
+						o
+							.select('posts')
+							.columns(['id', op('@@@', exprRef('title'), param('x')).as('m')]),
+					)
+					.dump().sql,
+			).toBe(
+				'WITH title AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT posts.id, title @@@ $2 AS m FROM posts',
+			);
+			expect(
+				fromJoin()
+					.columns(['id', op('@@@', exprRef('title'), param('x')).as('m')])
+					.dump().sql,
+			).toBe(
+				'SELECT users.id, title @@@ $1 AS m FROM users JOIN posts AS p ON users.id = p."authorId"',
+			);
+		});
+		it('refuses a table name that two joined ranges bind, as WHERE does', () => {
+			const twice = () =>
+				j
+					.select('posts')
+					.join('users', { as: 'u', on: eq('posts.authorId', exprRef('u.id')) })
+					.join('users', {
+						as: 'v',
+						on: eq('posts.editorId', exprRef('v.id')),
+					});
+			for (const name of ['users.*', 'users'])
+				expect(() =>
+					twice()
+						.columns(['id', op('@@@', exprRef(name), param('x')).as('m')])
+						.dump(),
+				).toThrow("Qualifier 'users' is ambiguous between 'u', 'v'.");
+			expect(
+				twice()
+					.columns(['id', op('@@@', exprRef('u.*'), param('x')).as('m')])
+					.dump().sql,
+			).toBe(
+				'SELECT posts.id, u.* @@@ $1 AS m FROM posts JOIN users AS u ON posts."authorId" = u.id JOIN users AS v ON posts."editorId" = v.id',
+			);
+			// A range's exact name wins over the candidate count (a self-join root).
+			const self = schema({
+				users: {
+					id: { type: 'integer', primaryKey: true },
+					bossId: { type: 'integer', nullable: true },
+				},
+			});
+			const so = createOrm({
+				schema: self,
+				adapter: createPgCompileOnlyAdapter({ model: self.model }),
+				suppressDxWarnings: true,
+			});
+			expect(
+				so
+					.select('users')
+					.join('users', { as: 'u', on: eq('users.bossId', exprRef('u.id')) })
+					.join('users', { as: 'v', on: eq('u.bossId', exprRef('v.id')) })
+					.columns(['id', op('@@@', exprRef('users.*'), param('x')).as('m')])
+					.dump().sql,
+			).toBe(
+				'SELECT users.id, users.* @@@ $1 AS m FROM users JOIN users AS u ON users."bossId" = u.id JOIN users AS v ON u."bossId" = v.id',
+			);
+		});
+		it('compiles a joined column on the left of @@@ in ORDER BY', () => {
+			expect(
+				out(
+					fromJoin()
+						.columns(['id'])
+						.orderBy(op('@@@', exprRef('p.title'), param('x')))
+						.dump(),
+				),
+			).toEqual([
+				'SELECT users.id FROM users JOIN posts AS p ON users.id = p."authorId" ORDER BY p.title @@@ $1 ASC',
+				['x'],
+			]);
+		});
+	});
+	it.each([
+		[
+			'upsert-do-update-where',
+			() =>
+				o
+					.upsert('posts')
+					.values({ id: 1, title: 't' })
+					.onConflict(['id'])
+					.doUpdate({ matched: true }, op('@@@', P.title, param('x')))
+					.dump(),
+			[
+				'INSERT INTO posts (id, title) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET matched = $3 WHERE posts.title @@@ $4',
+				[1, 't', true, 'x'],
+			],
+		],
+		[
+			'batch-set-value',
+			() =>
+				o
+					.update('posts')
+					.batchSet('id', [{ id: 1, title: 'a' }])
+					.set({ matched: op('@@@', P.title, param('x')) })
+					.dump(),
+			[
+				'UPDATE posts SET title = t.title,matched = posts.title @@@ $3 FROM unnest(CAST($1 AS int4[]), CAST($2 AS text[])) AS t(id, title) WHERE posts.id = t.id',
+				[[1], ['a'], 'x'],
+			],
+		],
+	] as const)(
+		'compiles a column on the left of @@@ in a mutation position: %s',
+		(_name, run, expected) => {
+			expect(out(run())).toEqual(expected);
+		},
+	);
+	it('refuses an explicit qualifier.* that names no range the query reads', () => {
+		const refusal = "Qualifier 'title' is not visible in this query.";
+		expect(() =>
+			o
+				.select('posts')
+				.columns(['id', op('@@@', exprRef('title.*'), param('x')).as('m')])
+				.dump(),
+		).toThrow(refusal);
+		expect(() =>
+			o
+				.select('posts')
+				.columns(['id'])
+				.orderBy(op('@@@', exprRef('title.*'), param('x')))
+				.dump(),
+		).toThrow(refusal);
+		expect(() =>
+			o
+				.select('posts')
+				.columns([
+					'id',
+					fullTextSearch({
+						query: 'x',
+						fields: [{ name: 'title', boost: 1 }],
+						tableAlias: 'title',
+					}).as('m'),
+				])
+				.dump(),
+		).toThrow(refusal);
+		// A visible CTE that no range reads is not a range either.
+		expect(() =>
+			o
+				.withCte('title')
+				.fromUnnest({ id: [1] })
+				.query(
+					o
+						.select('posts')
+						.columns(['id', op('@@@', exprRef('title.*'), param('x')).as('m')]),
+				)
+				.dump(),
+		).toThrow(refusal);
+	});
+	it('names an enclosing range as qualifier.* inside a correlated body (#1166)', () => {
+		const nested = schema({
+			users: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+			posts: {
+				id: { type: 'integer', primaryKey: true },
+				users: 'text',
+				authorId: ref('users', { as: 'author', inverse: 'posts' }),
+			},
+		});
+		const n = createOrm({
+			schema: nested,
+			adapter: createPgCompileOnlyAdapter({ model: nested.model }),
+			suppressDxWarnings: true,
+		});
+		const correlated = (operand: string) =>
+			n
+				.select('users')
+				.columns([
+					'id',
+					n
+						.select('posts')
+						.where(eq('authorId', outerRef('id')))
+						.columns([op('@@@', exprRef(operand), param('x')).as('m')])
+						.limit(1)
+						.asExpr('m'),
+				])
+				.dump().sql;
+		for (const operand of ['users', 'users.*'])
+			expect(correlated(operand)).toBe(
+				'SELECT users.id, (SELECT users.* @@@ $1 AS m FROM posts WHERE posts."authorId" = users.id LIMIT 1) AS m FROM users',
+			);
+		expect(
+			n
+				.select('users')
+				.columns([
+					'id',
+					n
+						.select('posts')
+						.columns([
+							fullTextSearch({
+								query: 'x',
+								fields: [{ name: 'name', boost: 1 }],
+								tableAlias: 'users',
+							}).as('m'),
+						])
+						.limit(1)
+						.asExpr('z'),
+				])
+				.dump().sql,
+		).toBe(
+			"SELECT users.id, (SELECT users.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(1, paradedb.parse(field => 'name', query_string => $1))]) AS m FROM posts LIMIT 1) AS z FROM users",
+		);
+		expect(
+			n
+				.select('users')
+				.columns([
+					'id',
+					n
+						.select('posts')
+						.columns(['id'])
+						.orderBy(op('@@@', exprRef('users'), param('x')))
+						.limit(1)
+						.asExpr('z'),
+				])
+				.dump().sql,
+		).toBe(
+			'SELECT users.id, (SELECT posts.id FROM posts ORDER BY users.* @@@ $1 ASC LIMIT 1) AS z FROM users',
+		);
+	});
+	it('compiles a column on the left of @@@ in an upsert update value', () => {
+		expect(
+			out(
+				o
+					.upsert('posts')
+					.values({ id: 1, title: 't' })
+					.onConflict(['id'])
+					.doUpdate({ matched: op('@@@', P.title, param('x')) })
+					.dump(),
+			),
+		).toEqual([
+			'INSERT INTO posts (id, title) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET matched = posts.title @@@ $3',
+			[1, 't', 'x'],
+		]);
+	});
+	it('compiles a column on the left of @@@ in a mutation WHERE', () => {
+		expect(
+			out(
+				o
+					.delete('posts')
+					.where(op('@@@', P.title, param('x')))
+					.dump(),
+			),
+		).toEqual(['DELETE FROM posts WHERE posts.title @@@ $1', ['x']]);
+	});
+	it('compiles a column on the left of @@@ in a mutation value', () => {
+		expect(
+			out(
+				o
+					.update('posts')
+					.set({ matched: op('@@@', P.title, param('x')) })
+					.where(eq('id', 1))
+					.dump(),
+			),
+		).toEqual([
+			'UPDATE posts SET matched = posts.title @@@ $1 WHERE posts.id = $2',
+			['x', 1],
+		]);
+	});
+	it('keeps the INSERT target refusal and fixes subquery values', () => {
+		expect(() =>
+			o
+				.insert('posts')
+				.values({ id: 1, matched: op('@@@', P.title, param('x')) })
+				.dump(),
+		).toThrow('an INSERT row has no columns in scope');
+		const d = o
+			.insert('posts')
+			.values({
+				id: 1,
+				matched: o
+					.select('posts')
+					.columns([op('@@@', P.title, param('x')).as('m')])
+					.limit(1)
+					.asExpr('m'),
+			})
+			.dump();
+		expect(out(d)).toEqual([
+			'INSERT INTO posts (id, matched) VALUES ($1, (SELECT posts_1.title @@@ $2 AS m FROM posts AS posts_1 LIMIT 1))',
+			[1, 'x'],
+		]);
+	});
+	it.each([
+		[
+			'where',
+			() =>
+				o
+					.select('posts')
+					.where(op('@@@', exprRef('posts.*'), param('x')))
+					.dump(),
+			'SELECT posts.* FROM posts WHERE posts.* @@@ $1',
+		],
+		[
+			'projection',
+			() =>
+				o
+					.select('posts')
+					.columns(['id', op('@@@', exprRef('posts.*'), param('x')).as('m')])
+					.dump(),
+			'SELECT posts.id, posts.* @@@ $1 AS m FROM posts',
+		],
+	] as const)('reads qualifier.* as the whole row: %s', (_name, run, sql) => {
+		expect(out(run())).toEqual([sql, ['x']]);
+	});
+	it.each([
+		[
+			'fullTextSearch',
+			() =>
+				o
+					.select('posts')
+					.where(
+						fullTextSearch({
+							query: 'x',
+							fields: [{ name: 'title', boost: 1 }],
+							tableAlias: 'posts',
+						}),
+					)
+					.dump().sql,
+			"SELECT posts.* FROM posts WHERE posts.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(1, paradedb.parse(field => 'title', query_string => $1))])",
+		],
+		[
+			'bare exprRef in WHERE',
+			() =>
+				o
+					.select('posts')
+					.where(op('@@@', exprRef('posts'), param('x')))
+					.dump().sql,
+			'SELECT posts.* FROM posts WHERE posts.* @@@ $1',
+		],
+		[
+			'bare exprRef in a projection',
+			() =>
+				o
+					.select('posts')
+					.columns(['id', op('@@@', exprRef('posts'), param('x')).as('m')])
+					.dump().sql,
+			'SELECT posts.id, posts.* @@@ $1 AS m FROM posts',
+		],
+	] as const)(
+		'keeps the whole-row reference for a bare table name: %s',
+		(_name, run, sql) => {
+			expect(run()).toBe(sql);
+		},
+	);
 });

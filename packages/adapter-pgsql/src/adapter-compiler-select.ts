@@ -1082,6 +1082,8 @@ export function compileSelectEnvelope<T = unknown>(
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
 	nested?: NestedSelectScope,
+	/** The output names become the consumer's row keys (root, leftmost set-operation leaf, recursive outer query). */
+	exposesNames = false,
 ): ProjectionEnvelope<T> {
 	// Every route (direct compile, an NQL bundle's plan, internal callers)
 	// compiles only a report this loaded copy planned, and only from its intent.
@@ -1193,8 +1195,6 @@ export function compileSelectEnvelope<T = unknown>(
 		// Include handlers (json_agg, lateral, CTE, join) already compile the
 		// relation's columns — emitting both would produce duplicate columns.
 		// Standalone relation expressions (no matching include) are kept.
-		// Note: selectPseudoColumn (recursive traversals like manager.name)
-		// are never covered by includes — they always compile independently.
 		const includedRelations = includedRelationPaths(enrichedUnifiedDecisions);
 
 		if (includedRelations.size > 0) {
@@ -1369,12 +1369,22 @@ export function compileSelectEnvelope<T = unknown>(
 				: (resolvedModelForCompiler?.getTable(plan.rootTable)?.columns.length ??
 						1),
 		);
+	const isLocalSource = localSourcePredicate(deps.bindingNames, deps.scope);
+	// A CTE, a binding or a BatchValues source, at the root or in a join (#1147
+	// lifts this carve-out).
+	const readsLocalSource =
+		plan.intent?.batchValuesSource !== undefined ||
+		isLocalSource(plan.rootTable) ||
+		(plan.execution?.joins ?? []).some(
+			(join) => join.kind === 'values' || isLocalSource(join.range.table),
+		);
 	const baseEnv = fromAstProjection<T>({
 		sql: result.sql,
 		parameters: result.parameters,
 		ast: result.ast,
 		rootTable: plan.rootTable,
 		model: resolvedModelForCompiler,
+		nameUnnamedTargets: exposesNames && !readsLocalSource,
 		...(deps.declaredNames !== undefined && {
 			declaredNames: deps.declaredNames,
 		}),
@@ -1405,7 +1415,9 @@ export function compileSelect<T = unknown>(
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
 ): CompiledQuery<T> {
-	return finalizeEnvelope(compileSelectEnvelope(plan, options, deps));
+	return finalizeEnvelope(
+		compileSelectEnvelope(plan, options, deps, undefined, true),
+	);
 }
 
 function payloadsByNodeId(
