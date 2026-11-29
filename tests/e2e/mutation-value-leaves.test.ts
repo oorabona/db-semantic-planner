@@ -340,6 +340,30 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 		]);
 	});
 
+	it('batchSet: repeated match keys are refused before SQL', async () => {
+		await insert('posts', [
+			{ id: 1, score: 0 },
+			{ id: 2, score: 0 },
+		]);
+		await expect(
+			orm
+				.update('posts')
+				.batchSet('id', [
+					{ id: 1, score: 1 },
+					{ id: 1, score: 2 },
+				])
+				.execute(),
+		).rejects.toThrow(
+			'Invalid update: batchSet rows 0 and 1 have the same match key (id); the UPDATE would apply one of them in no defined order: merge them, or split the batch',
+		);
+		expect(
+			await query(`SELECT id, score FROM ${SCHEMA}.posts ORDER BY id`),
+		).toEqual([
+			{ id: 1, score: 0 },
+			{ id: 2, score: 0 },
+		]);
+	});
+
 	it('box: a 51-row insert stores what VALUES stores', async () => {
 		await insert(
 			'bx',
