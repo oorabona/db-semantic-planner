@@ -162,17 +162,80 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 		).toEqual([{ n: 51, filled: 51 }]);
 	});
 
-	it('jsonb-array: array cells in a jsonb column are refused on both strategies', async () => {
-		for (const n of [2, 51])
-			await expect(
-				insert(
-					'posts',
-					rows(n, (id) => ({ meta: [id, 1] })),
+	it('jsonb-array: array cells in json columns store the JSON arrays on 2- and 51-row batches', async () => {
+		for (const n of [2, 51]) {
+			await query(`TRUNCATE ${SCHEMA}.posts, ${SCHEMA}.ev2`);
+			await insert(
+				'posts',
+				rows(n, (id) => ({ meta: [id, 1] })),
+			);
+			await orm
+				.upsert('ev2')
+				.values(rows(n, (id) => ({ j: [id, []] })) as never)
+				.onConflict(['id'])
+				.doNothing()
+				.execute();
+			expect(
+				await query(
+					`SELECT count(*)::int AS n FROM ${SCHEMA}.posts WHERE meta::text = '[' || id || ', 1]'`,
 				),
-			).rejects.toThrow('invalid input syntax for type json');
-		expect(
-			await query(`SELECT count(*)::int AS n FROM ${SCHEMA}.posts`),
-		).toEqual([{ n: 0 }]);
+			).toEqual([{ n }]);
+			expect(
+				await query(
+					`SELECT count(*)::int AS n FROM ${SCHEMA}.ev2 WHERE j::text = '[' || id || ',[]]'`,
+				),
+			).toEqual([{ n }]);
+		}
+	});
+
+	it('json arrays: every single-row path stores the JSON array', async () => {
+		const read = async () =>
+			await query(
+				`SELECT p.id, p.meta::text AS meta, e.j::text AS j FROM ${SCHEMA}.posts p JOIN ${SCHEMA}.ev2 e USING (id) ORDER BY p.id`,
+			);
+		await insert('posts', [{ id: 1, meta: [] }]);
+		await insert('ev2', [{ id: 1, j: param([{ a: 1 }]) }]);
+		expect(await read()).toEqual([{ id: 1, meta: '[]', j: '[{"a":1}]' }]);
+		await orm
+			.update('posts')
+			.set({ meta: [[1], [2]] } as never)
+			.where(eq('id', 1))
+			.execute();
+		await orm
+			.update('ev2')
+			.set({ j: [1, 2] } as never)
+			.where(eq('id', 1))
+			.execute();
+		expect(await read()).toEqual([{ id: 1, meta: '[[1], [2]]', j: '[1,2]' }]);
+		await orm
+			.upsert('posts')
+			.values({ id: 2, meta: [{ a: 1 }] } as never)
+			.onConflict(['id'])
+			.doNothing()
+			.execute();
+		await orm
+			.upsert('ev2')
+			.values({ id: 2, j: [] } as never)
+			.onConflict(['id'])
+			.doNothing()
+			.execute();
+		// The conflict branch writes: the seeded row holds another value first.
+		await orm
+			.upsert('posts')
+			.values({ id: 1, meta: [0] } as never)
+			.onConflict(['id'])
+			.doUpdate({ meta: param([1, 2]) } as never)
+			.execute();
+		await orm
+			.upsert('ev2')
+			.values({ id: 1 })
+			.onConflict(['id'])
+			.doUpdate({ j: [] } as never)
+			.execute();
+		expect(await read()).toEqual([
+			{ id: 1, meta: '[1, 2]', j: '[]' },
+			{ id: 2, meta: '[{"a": 1}]', j: '[]' },
+		]);
 	});
 
 	it('binary: Buffer cells store the same bytes on both strategies', async () => {
@@ -319,24 +382,71 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 		expect(await query(`SELECT n FROM ${SCHEMA}.nt`)).toEqual([{ n: 1 }]);
 	});
 
-	it('batchSet: array cells in a jsonb column are refused before SQL', async () => {
+	it('batchSet: array cells in json columns store the JSON arrays', async () => {
 		await insert('posts', [{ id: 1 }, { id: 2 }]);
-		await expect(
-			orm
-				.update('posts')
-				.batchSet('id', [
-					{ id: 1, meta: [10, 11] },
-					{ id: 2, meta: [20, 21] },
-				] as never)
-				.execute(),
-		).rejects.toThrow(
-			"Invalid update: batchSet row 0 column 'meta' is an array; pass JSON text (JSON.stringify) for a json column",
-		);
+		await insert('ev2', [{ id: 1 }, { id: 2 }]);
+		await orm
+			.update('posts')
+			.batchSet('id', [
+				{ id: 1, meta: [10, 11] },
+				{ id: 2, meta: [] },
+			] as never)
+			.execute();
+		await orm
+			.update('ev2')
+			.batchSet('id', [
+				{ id: 1, j: [1, 2] },
+				{ id: 2, j: [] },
+			] as never)
+			.execute();
+		await orm
+			.update('posts')
+			.batchSet('id', [
+				{ id: 1, title: 'a' },
+				{ id: 2, title: 'b' },
+			] as never)
+			.set({ meta: [] } as never)
+			.execute();
 		expect(
-			await query(`SELECT id, meta FROM ${SCHEMA}.posts ORDER BY id`),
+			await query(
+				`SELECT p.id, p.meta::text AS meta, e.j::text AS j FROM ${SCHEMA}.posts p JOIN ${SCHEMA}.ev2 e USING (id) ORDER BY p.id`,
+			),
 		).toEqual([
-			{ id: 1, meta: null },
-			{ id: 2, meta: null },
+			{ id: 1, meta: '[]', j: '[1,2]' },
+			{ id: 2, meta: '[]', j: '[]' },
+		]);
+	});
+
+	it('json arrays: batchValues returns one row per cell', async () => {
+		expect(
+			await orm
+				.from(
+					orm.batchValues(
+						[
+							[1, 2],
+							[[10, 11], []],
+						],
+						['k', 'meta'],
+						['integer', 'jsonb'],
+					),
+				)
+				.all(),
+		).toEqual([
+			{ k: 1, meta: [10, 11] },
+			{ k: 2, meta: [] },
+		]);
+	});
+
+	it('json arrays: fromUnnest yields one row per cell', async () => {
+		expect(
+			await orm
+				.withCte('u')
+				.fromUnnest({ k: [1, 2], meta: [[1, 2], []] })
+				.query(orm.select('u' as 'posts').columns(['k', 'meta'] as never))
+				.all(),
+		).toEqual([
+			{ k: 1, meta: [1, 2] },
+			{ k: 2, meta: [] },
 		]);
 	});
 

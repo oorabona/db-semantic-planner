@@ -2,7 +2,18 @@
  * Mutation Compiler Tests
  */
 
-import { exists, notExists, param, ref, schema as schemaFn } from '@dbsp/core';
+import {
+	cast,
+	createOrm,
+	eq,
+	exists,
+	fn,
+	notExists,
+	param,
+	ref,
+	schema as schemaFn,
+} from '@dbsp/core';
+import type { ModelIR, TableIR } from '@dbsp/types';
 import type { Node } from '@pgsql/types';
 import { describe, expect, it } from 'vitest';
 import { createDeclaredNameResolver } from '../declared-name-resolver.js';
@@ -1084,5 +1095,428 @@ describe('batch INSERT/UPSERT strategy for cells unnest cannot carry (#1096)', (
 		).toThrow(
 			'Invalid insert: insert: batch requires 65538 parameters, exceeding PostgreSQL limit 65535',
 		);
+	});
+});
+
+// ============================================================================
+// #1135, #1130: a JavaScript array in a json/jsonb column binds JSON text
+// ============================================================================
+
+describe('JavaScript arrays in json columns (#1135)', () => {
+	const jsonSchema = schemaFn({
+		d: {
+			k: { type: 'integer', primaryKey: true },
+			j: { type: 'json', nullable: true },
+			jb: { type: 'jsonb', nullable: true },
+		},
+	});
+	const orm = createOrm({
+		model: jsonSchema.model,
+		adapter: createPgCompileOnlyAdapter({ model: jsonSchema.model }),
+	});
+	const arrays: readonly (readonly [unknown, string])[] = [
+		[[], '[]'],
+		[[1, 2], '[1,2]'],
+		[[{ a: 1 }], '[{"a":1}]'],
+		[[[1], [2]], '[[1],[2]]'],
+		[param([1, 2]), '[1,2]'],
+	];
+
+	it('binds a JavaScript array in a json column as JSON text', () => {
+		for (const column of ['j', 'jb']) {
+			for (const [value, text] of arrays) {
+				const cell = { [column]: value } as never;
+				expect(
+					orm
+						.insert('d')
+						.values({ k: 1, ...(cell as object) } as never)
+						.dump().parameters,
+				).toEqual([1, text]);
+				expect(
+					orm.update('d').set(cell).where(eq('k', 1)).dump().parameters,
+				).toEqual([text, 1]);
+				expect(
+					orm
+						.upsert('d')
+						.values({ k: 1, ...(cell as object) } as never)
+						.onConflict(['k'])
+						.doNothing()
+						.dump().parameters,
+				).toEqual([1, text]);
+				expect(
+					orm
+						.upsert('d')
+						.values({ k: 1 })
+						.onConflict(['k'])
+						.doUpdate(cell)
+						.dump().parameters,
+				).toEqual([1, text]);
+			}
+		}
+		expect(
+			orm
+				.insert('d')
+				.values({
+					k: 1,
+					jb: param([
+						undefined,
+						Number.NaN,
+						Number.POSITIVE_INFINITY,
+						new Date(0),
+					]),
+				} as never)
+				.dump().parameters,
+		).toEqual([1, '[null,null,null,"1970-01-01T00:00:00.000Z"]']);
+	});
+
+	it('binds an interpolated array of an NQL mutation as JSON text', () => {
+		expect(
+			orm.nql`insert into d set k = ${1}, jb = ${[1, 2]}`.dump(),
+		).toMatchObject({
+			sql: 'INSERT INTO d (k, jb) VALUES ($1, $2)',
+			parameters: [1, '[1,2]'],
+		});
+		expect(
+			orm.nql`upsert into d on k set k = ${1}, jb = ${[1, 2]}`.dump(),
+		).toMatchObject({
+			sql: 'INSERT INTO d (k, jb) VALUES ($1, $2) ON CONFLICT (k) DO UPDATE SET k = $3, jb = $4',
+			parameters: [1, '[1,2]', 1, '[1,2]'],
+		});
+		expect(
+			orm.nql`update d set jb = ${[1, 2]} where k = ${1}`.dump(),
+		).toMatchObject({
+			sql: 'UPDATE d SET jb = $1 WHERE d.k = $2',
+			parameters: ['[1,2]', 1],
+		});
+		expect(
+			orm.nql`insert into d set k = ${1}, jb = ${[{ x: Number.NaN, y: undefined }]}`.dump(),
+		).toMatchObject({ parameters: [1, '[{"x":null}]'] });
+	});
+
+	it('binds json array cells of a batch as JSON text', () => {
+		const two = [
+			{ k: 1, j: [1, 2], jb: [] },
+			{ k: 2, j: param([3]), jb: [4] },
+		];
+		expect(
+			orm.insert('d').values(two).dump({ batchThreshold: 0 }),
+		).toMatchObject({
+			sql: 'INSERT INTO d (k, j, jb) VALUES ($1, $2, $3), ($4, $5, $6)',
+			parameters: [1, '[1,2]', '[]', 2, '[3]', '[4]'],
+		});
+		expect(
+			orm
+				.upsert('d')
+				.values(two)
+				.onConflict(['k'])
+				.doNothing()
+				.dump({ batchThreshold: 0 }),
+		).toMatchObject({
+			sql: 'INSERT INTO d (k, j, jb) VALUES ($1, $2, $3), ($4, $5, $6) ON CONFLICT (k) DO NOTHING',
+			parameters: [1, '[1,2]', '[]', 2, '[3]', '[4]'],
+		});
+		const many = Array.from({ length: 51 }, (_, i) => ({ k: i, jb: [i] }));
+		const { sql, parameters } = orm.insert('d').values(many).dump();
+		expect(
+			sql.startsWith('INSERT INTO d (k, jb) VALUES ($1, $2), ($3, $4)'),
+		).toBe(true);
+		expect(parameters).toEqual(many.flatMap((row) => [row.k, `[${row.k}]`]));
+		expect(
+			orm
+				.upsert('d')
+				.values([{ k: 1 }, { k: 2 }])
+				.onConflict(['k'])
+				.doUpdate({ jb: param([1, 2]) })
+				.dump({ batchThreshold: 0 }),
+		).toMatchObject({
+			sql: 'INSERT INTO d (k) SELECT unnest(CAST($1 AS int4[])) AS k ON CONFLICT (k) DO UPDATE SET jb = $2',
+			parameters: [[1, 2], '[1,2]'],
+		});
+	});
+
+	it('keeps strings and objects in a json column', () => {
+		for (const value of ['[1,2]', { a: [1] }]) {
+			expect(
+				orm
+					.insert('d')
+					.values({ k: 1, j: value } as never)
+					.dump().parameters,
+			).toEqual([1, value]);
+			expect(
+				orm
+					.update('d')
+					.set({ j: value } as never)
+					.where(eq('k', 1))
+					.dump().parameters,
+			).toEqual([value, 1]);
+		}
+		// null compiles to a NULL literal, as before.
+		expect(orm.insert('d').values({ k: 1, j: null }).dump()).toMatchObject({
+			sql: 'INSERT INTO d (k, j) VALUES ($1, NULL)',
+			parameters: [1],
+		});
+		const paramShaped = { kind: 'param', value: [1, 2] };
+		expect(
+			orm
+				.insert('d')
+				.values({ k: 1, j: param(paramShaped) } as never)
+				.dump().parameters,
+		).toEqual([1, paramShaped]);
+		expect(
+			orm
+				.upsert('d')
+				.values({ k: 1 })
+				.onConflict(['k'])
+				.doUpdate({ j: param(paramShaped) } as never)
+				.dump().parameters,
+		).toEqual([1, paramShaped]);
+		const toJsonText = Object.assign([1], { toJSON: () => '[1]' });
+		expect(
+			orm
+				.insert('d')
+				.values({ k: 1, j: toJsonText } as never)
+				.dump().parameters,
+		).toEqual([1, '"[1]"']);
+		expect(
+			orm
+				.update('d')
+				.set({ jb: fn('to_jsonb', cast(param([1, 2]), 'int4[]')) } as never)
+				.where(eq('k', 1))
+				.dump(),
+		).toMatchObject({
+			sql: 'UPDATE d SET jb = to_jsonb(CAST($1 AS int4[])) WHERE d.k = $2',
+			parameters: [[1, 2], 1],
+		});
+	});
+
+	it('refuses an array JSON cannot serialise', () => {
+		const bigint =
+			"column 'jb': the array cannot be serialised as JSON (Do not know how to serialize a BigInt); pass JSON text";
+		const cases: [string, () => unknown][] = [
+			[
+				'insert',
+				() =>
+					orm
+						.insert('d')
+						.values({ k: 1, jb: param([1n]) } as never)
+						.dump(),
+			],
+			[
+				'update',
+				() =>
+					orm
+						.update('d')
+						.set({ jb: param([1n]) } as never)
+						.where(eq('k', 1))
+						.dump(),
+			],
+			[
+				'upsert',
+				() =>
+					orm
+						.upsert('d')
+						.values({ k: 1, jb: param([1n]) } as never)
+						.onConflict(['k'])
+						.doNothing()
+						.dump(),
+			],
+			[
+				'upsert',
+				() =>
+					orm
+						.upsert('d')
+						.values({ k: 1 })
+						.onConflict(['k'])
+						.doUpdate({ jb: [1n] } as never)
+						.dump(),
+			],
+			[
+				'upsert',
+				() =>
+					orm
+						.upsert('d')
+						.values({ k: 1 })
+						.onConflict(['k'])
+						.doUpdate({ jb: param([1n]) } as never)
+						.dump(),
+			],
+		];
+		for (const [operation, compile] of cases)
+			expect(compile).toThrow(`Invalid ${operation}: ${bigint}`);
+		const cyclic: unknown[] = [];
+		cyclic.push(cyclic);
+		const undefinedJson = Object.assign([1], { toJSON: () => undefined });
+		const throwsString = Object.assign([1], {
+			toJSON: () => {
+				throw 'no JSON here';
+			},
+		});
+		const throwsBare = Object.assign([1], {
+			toJSON: () => {
+				throw Object.create(null);
+			},
+		});
+		const unreadable = new Error('hidden');
+		Object.defineProperty(unreadable, 'message', {
+			get: () => {
+				throw new Error('unavailable');
+			},
+		});
+		const throwsUnreadable = Object.assign([1], {
+			toJSON: () => {
+				throw unreadable;
+			},
+		});
+		const refused = (value: unknown) => () =>
+			orm
+				.insert('d')
+				.values({ k: 1, jb: value } as never)
+				.dump();
+		expect(refused(cyclic)).toThrow(
+			/^Invalid insert: column 'jb': the array cannot be serialised as JSON \(Converting circular structure to JSON[^)]*\); pass JSON text$/s,
+		);
+		expect(refused(undefinedJson)).toThrow(
+			"Invalid insert: column 'jb': the array cannot be serialised as JSON (JSON.stringify did not return text); pass JSON text",
+		);
+		expect(refused(throwsString)).toThrow(
+			"Invalid insert: column 'jb': the array cannot be serialised as JSON (no JSON here); pass JSON text",
+		);
+		for (const value of [throwsBare, throwsUnreadable])
+			expect(refused(value)).toThrow(
+				"Invalid insert: column 'jb': the array cannot be serialised as JSON (a value that cannot be shown); pass JSON text",
+			);
+	});
+
+	describe('json column predicate', () => {
+		type Column = {
+			readonly type: string;
+			readonly originalDbType?: string;
+			readonly originalDbTypeSchema?: string;
+		};
+		const modelWith = (column: Column): ModelIR => {
+			const table = {
+				name: 'd',
+				columns: [
+					{ name: 'k', type: 'integer', nullable: false },
+					{ name: 'v', nullable: true, ...column },
+				],
+				relations: [],
+				primaryKey: 'k',
+				foreignKeys: [],
+				indexes: [],
+				rlsEnabled: false,
+				policies: [],
+			} as unknown as TableIR;
+			const tables = new Map([['d', table]]);
+			return {
+				tables,
+				relations: new Map(),
+				getTable: (name: string) => tables.get(name),
+				getRelation: () => undefined,
+				getRelationsFrom: () => [],
+				getRelationsTo: () => [],
+				isAmbiguous: () => ({ ambiguous: false }),
+			} as unknown as ModelIR;
+		};
+		const insertParams = (column: Column) => {
+			const model = modelWith(column);
+			return createOrm({
+				model,
+				adapter: createPgCompileOnlyAdapter({ model }),
+			})
+				.insert('d' as never)
+				.values({ k: 1, v: [1, 2] } as never)
+				.dump().parameters;
+		};
+
+		it('serialises by the json column predicate', () => {
+			const serialised: Column[] = [
+				{ type: 'json' },
+				{ type: 'jsonb', originalDbType: 'JSONB' },
+				{ type: 'json', originalDbType: 'pg_catalog.json' },
+				{ type: 'jsonb', originalDbType: 'pg_catalog."jsonb"' },
+				{
+					type: 'jsonb',
+					originalDbType: 'jsonb',
+					originalDbTypeSchema: 'pg_catalog',
+				},
+				{ type: 'jsonb', originalDbType: '' },
+				{ type: 'jsonb', originalDbType: 'jsonb', originalDbTypeSchema: '' },
+			];
+			for (const column of serialised)
+				expect(insertParams(column), JSON.stringify(column)).toEqual([
+					1,
+					'[1,2]',
+				]);
+			const unchanged: Column[] = [
+				{ type: 'json', originalDbType: 'jsonb[]' },
+				{ type: 'text', originalDbType: 'jsonb' },
+				{ type: 'text', originalDbType: '"text"' },
+				{
+					type: 'text',
+					originalDbType: 'jsonb',
+					originalDbTypeSchema: 'public',
+				},
+				{ type: 'jsonb', originalDbType: '_int4' },
+				{ type: 'jsonb', originalDbType: '"_doc.v2"' },
+				{ type: 'jsonb', originalDbType: 'app."_doc.v2"' },
+				{ type: 'integer', originalDbType: 'integer[]' },
+			];
+			for (const column of unchanged)
+				expect(insertParams(column), JSON.stringify(column)).toEqual([
+					1,
+					[1, 2],
+				]);
+			const refused: [Column, string][] = [
+				[{ type: 'jsonb', originalDbType: 'app_doc' }, 'app_doc'],
+				[
+					{
+						type: 'jsonb',
+						originalDbType: 'text',
+						originalDbTypeSchema: 'app',
+					},
+					'app.text',
+				],
+				[
+					{
+						type: 'jsonb',
+						originalDbType: 'jsonb',
+						originalDbTypeSchema: 'app',
+					},
+					'app.jsonb',
+				],
+				[{ type: 'jsonb', originalDbType: 'app.jsonb' }, 'app.jsonb'],
+				[{ type: 'jsonb', originalDbType: '"JsonB"' }, '"JsonB"'],
+				[{ type: 'json', originalDbType: 'text' }, 'text'],
+			];
+			for (const [column, declared] of refused)
+				expect(() => insertParams(column), JSON.stringify(column)).toThrow(
+					`Invalid insert: column 'v': a JavaScript array is bound as JSON only in a column of type json or jsonb, and this column's declared type is '${declared}'; pass JSON text`,
+				);
+		});
+
+		it('resolves the column by its logical name', () => {
+			const casing = schemaFn({
+				events: {
+					id: { type: 'integer', primaryKey: true },
+					eventData: { type: 'jsonb', nullable: true },
+				},
+			});
+			expect(
+				createOrm({
+					model: casing.model,
+					adapter: createPgCompileOnlyAdapter({
+						model: casing.model,
+						dbCasing: 'snake_case',
+					}),
+				})
+					.insert('events')
+					.values({ id: 1, eventData: [1, 2] } as never)
+					.dump(),
+			).toMatchObject({
+				sql: 'INSERT INTO events (id, event_data) VALUES ($1, $2)',
+				parameters: [1, '[1,2]'],
+			});
+		});
 	});
 });

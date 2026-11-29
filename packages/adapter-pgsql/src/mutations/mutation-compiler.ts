@@ -337,6 +337,11 @@ export interface UpsertFromConfig {
 
 /**
  * Compile an INSERT statement from configuration.
+ *
+ * This low-level compiler does not apply the ModelIR-driven JSON conversion
+ * of arrays (#1135): a JavaScript array cell is compiled by the cell rules
+ * below. The ORM builders and the adapter's `compileInsert` method convert an
+ * array written to a json/jsonb column before reaching it.
  */
 export function compileInsert(
 	config: InsertConfig,

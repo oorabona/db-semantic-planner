@@ -763,3 +763,59 @@ describe('batchValues() explicit type faithfulness (type-faithfulness fix)', () 
 		expect(sql).not.toContain('float8[]');
 	});
 });
+
+describe('batchValues() binds array cells of a json column as JSON text (#1130)', () => {
+	const orm = buildOrm();
+	const fromBatch = (types: string[], meta: unknown[]) =>
+		(orm as any).from(batchValues([[1, 2], meta], ['k', 'meta'], types)).dump();
+
+	it('serialises array cells of a json column', () => {
+		const dump = fromBatch(['integer', 'jsonb'], [[10, 11], []]);
+		expect(ws(dump.sql)).toBe(
+			'SELECT batch.* FROM unnest(CAST($1 AS integer[]), CAST($2 AS jsonb[])) AS batch(k, meta)',
+		);
+		expect(dump.params).toEqual([
+			[1, 2],
+			['[10,11]', '[]'],
+		]);
+		for (const type of ['jsonb[]', 'pg_catalog.jsonb', 'JSONB', 'json'])
+			expect(fromBatch(['integer', type], [[10, 11], []]).params[1]).toEqual([
+				'[10,11]',
+				'[]',
+			]);
+		expect(ws(fromBatch(['integer', 'json'], [[1], []]).sql)).toContain(
+			'CAST($2 AS json[])',
+		);
+		expect(
+			fromBatch(['integer', 'app.jsonb'], [[10, 11], []]).params[1],
+		).toEqual([[10, 11], []]);
+		const paramShaped = { kind: 'param', value: [1, 2] };
+		expect(
+			fromBatch(['integer', 'jsonb'], [paramShaped, null]).params[1],
+		).toEqual([paramShaped, null]);
+		const joined = (orm as any)
+			.select('calls')
+			.join(batchValues([[1], [[1, 2]]], ['id', 'meta'], ['integer', 'json']), {
+				on: eq('calls.id', ref('batch.id')),
+				type: 'inner',
+			})
+			.dump();
+		expect(ws(joined.sql)).toContain(
+			'JOIN unnest(CAST($1 AS integer[]), CAST($2 AS json[])) AS batch(id, meta)',
+		);
+		expect(joined.params[1]).toEqual(['[1,2]']);
+	});
+
+	it('passes an array cell of a non-json column unchanged', () => {
+		expect(fromBatch(['integer', 'integer'], [[1, 2], [3]]).params[1]).toEqual([
+			[1, 2],
+			[3],
+		]);
+	});
+
+	it('refuses an array JSON cannot serialise', () => {
+		expect(() => fromBatch(['integer', 'jsonb'], [[1n], []])).toThrow(
+			"Invalid batchValues: column 'meta': the array cannot be serialised as JSON (Do not know how to serialize a BigInt); pass JSON text",
+		);
+	});
+});

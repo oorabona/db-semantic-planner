@@ -53,6 +53,7 @@ import { inferPgArrayType, stripArraySuffix } from './compiler-utils.js';
 import { deparseQuoted } from './deparse.js';
 import type { CompilerContext } from './handlers/index.js';
 import { createCompilerState } from './handlers/index.js';
+import { serialiseJsonArray } from './json-array-cells.js';
 import { createParamRef, createTypeCastParamRef } from './param-ref.js';
 import {
 	dropPositionalUnion,
@@ -946,7 +947,18 @@ function buildUnnestCte(
 		const pgArrayType = inferPgArrayType(col, undefined, sampleValue);
 		const pgBaseType = stripArraySuffix(pgArrayType);
 
-		state.parameters.push(colArray);
+		// A column inferred jsonb binds each JavaScript array cell as its JSON
+		// text, in a new array: the intent and the caller's arrays stay as
+		// they are, so a second compile infers the same type (#1130).
+		state.parameters.push(
+			pgBaseType === 'jsonb'
+				? colArray.map((cell) =>
+						Array.isArray(cell)
+							? serialiseJsonArray(cell, col, 'fromUnnest')
+							: cell,
+					)
+				: colArray,
+		);
 		state.paramIndex++;
 		return createTypeCastParamRef(state.paramIndex, pgBaseType, true);
 	});

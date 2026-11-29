@@ -1120,3 +1120,46 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 		expect(result(build, want.params !== undefined)).toEqual(want);
 	});
 });
+
+describe('fromUnnest() binds array cells of an inferred jsonb column as JSON text (#1130)', () => {
+	const unnest = (meta: unknown[]) => {
+		const orm = makeOrm();
+		return orm
+			.withCte('lookups')
+			.fromUnnest({ k: meta.map((_, i) => i + 1), meta })
+			.query(orm.select('symbols'));
+	};
+
+	it('serialises array cells of an inferred jsonb column', () => {
+		const meta = [[1, 2], []];
+		const builder = unnest(meta);
+		const first = builder.dump();
+		expect(first.sql).toContain(
+			'unnest(CAST($1 AS int4[]), CAST($2 AS jsonb[]))',
+		);
+		expect(first.params[1]).toEqual(['[1,2]', '[]']);
+		const second = builder.dump();
+		expect(second.sql).toContain('CAST($2 AS jsonb[])');
+		expect(second.params[1]).toEqual(['[1,2]', '[]']);
+		expect(meta).toEqual([[1, 2], []]);
+		expect(unnest([null, { a: 1 }, [1, 2]]).dump().params[1]).toEqual([
+			null,
+			{ a: 1 },
+			'[1,2]',
+		]);
+		const text = unnest(['a', [1, 2]]).dump();
+		expect(text.sql).toContain('CAST($2 AS text[])');
+		expect(text.params[1]).toEqual(['a', [1, 2]]);
+		const paramShaped = { kind: 'param', value: [1, 2] };
+		expect(unnest([paramShaped, [3]]).dump().params[1]).toEqual([
+			paramShaped,
+			'[3]',
+		]);
+	});
+
+	it('refuses an array JSON cannot serialise', () => {
+		expect(() => unnest([[1n]]).dump()).toThrow(
+			"Invalid fromUnnest: column 'meta': the array cannot be serialised as JSON (Do not know how to serialize a BigInt); pass JSON text",
+		);
+	});
+});

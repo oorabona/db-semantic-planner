@@ -55,8 +55,8 @@ The values of `set()`, `values()`, `doUpdate()` and `batchSet().set()` follow on
 
 | Value | Becomes |
 |-------|---------|
-| string, number, boolean, `bigint`, `Date`, array, plain object | a bound parameter `$N`; `null` and `undefined` keep their handling (two plain-object shapes are reserved, see below) |
-| `param(v)` | a bound parameter carrying `v`, as given |
+| string, number, boolean, `bigint`, `Date`, array, plain object | a bound parameter `$N`; an array in a json column is bound as its JSON text (see [JSON arrays](#json-arrays)); `null` and `undefined` keep their handling (two plain-object shapes are reserved, see below) |
+| `param(v)` | a bound parameter carrying `v`, as given; an array `v` assigned to a json column is bound as its JSON text |
 | an expression: `op()`, `fn()`, a finished `caseWhen()`, `literal()`, `exprRef()`, a subquery, a table `ColumnRef`, a schema `ref()` | compiled SQL |
 | `sql('…')` | the parsed raw fragment |
 | a query builder (`orm.select(...)`, `subquery('t').select('col')`) | a scalar subquery that keeps the builder's filter policy, as in [Subqueries](./subqueries#scalar-subqueries-used-as-expressions); any other builder (a set operation, `withCte()`, `orm.recursive()`, `orm.nql`, a mutation builder) is refused |
@@ -104,10 +104,26 @@ accepted. The text of a `sql()` marker is not analysed.
 `excluded` (the row proposed by an upsert) is not visible to expressions: write `sql('excluded.price')`, or call
 `doUpdate()` without arguments to set every non-conflict column from it.
 
-The content of an array or a plain object is bound as given: a `jsonb` document with a `kind` key stays data, except
+The content of an array or a plain object is bound as given (an array in a json column becomes its JSON text, see [JSON arrays](#json-arrays)): a `jsonb` document with a `kind` key stays data, except
 two reserved shapes. `{ kind: 'param', value }` is unwrapped to its `value`, and `{ kind: 'ref', column, outer: true }`
 is read as an `outerRef()` (refused as a value). Wrap such a document in `param()` to bind it whole:
 `set({ meta: param({ kind: 'param', value: 5 }) })`.
+
+### JSON arrays
+
+A JavaScript array written to a json column is bound as the text `JSON.stringify(value)` returns, bare or in
+`param()`, on every builder path: `values()`, `set()`, `doUpdate()`, batch inserts and upserts, `batchSet()` cells
+and its `.set()`, and NQL tag mutations. A json column here is one whose logical type is `json` or `jsonb` and whose
+declared type is the catalog type: no `dbType`, or `json`/`jsonb` (any case, optionally in `pg_catalog`). So `[]` is
+stored as `[]` and `[1, 2]` as `[1, 2]`; `undefined`, `NaN` and `Infinity` elements become `null` and a `Date` its ISO
+string, as `JSON.stringify` does. A string is bound as given (jsonb stores its normal form), so a serialiser of your
+own keeps working. An array that JSON cannot serialise (a `BigInt` element, a cycle) is refused by name before any
+SQL runs.
+
+A column of another logical type keeps taking a JavaScript array as a PostgreSQL array (`integer[]`, `jsonb[]`), and
+so does a declared array type. A column whose logical type is `json`/`jsonb` but whose declared type is something
+else (a domain, a type in another schema) refuses an array, since the model does not say whether that type stores
+JSON: pass JSON text. An array inside an expression (`cast(param([1]), 'int4[]')`) is bound as the expression says.
 
 ### Large batches
 
@@ -146,7 +162,7 @@ Each row column travels to PostgreSQL as one array, so a row cell must be a plai
 
 - an expression, `param()`, `sql()`, a column reference or a query builder: batch cells are plain values, use `set()` per row (complete an unfinished `caseWhen()` with `.else(value)` first);
 - `outerRef()` or a plain document of that shape: a batch row has no enclosing query, so pass the value, or `JSON.stringify(document)` for JSON data;
-- a JavaScript array: for a json column pass JSON text (`JSON.stringify(value)`);
+- a JavaScript array in a match column (a JavaScript array is not a match key; match on a scalar column), or in an assignment column that is not a json column (pass a value the column type accepts); in a json assignment column it is bound as its JSON text (see [JSON arrays](#json-arrays));
 - a plain object shaped like a `param()` intent (`{ kind: 'param', value }`): pass `JSON.stringify(document)` for JSON data;
 - a class instance, or an object with an accessor or a function property: pass a string;
 - a binary value (`Buffer`, `Uint8Array`, …) in a column that is not `bytea`;
