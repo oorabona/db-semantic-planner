@@ -37,6 +37,7 @@ const DDL_TRIPWIRE_ALLOWLIST: Readonly<Record<string, string>> = {
 	'transition/generator-execution.ts': 'token-gated managed DDL',
 	'../../cli/src/ddl-executor.ts': 'explicitly unmanaged test fixture API',
 	'ddl/generated-postcondition-verifier.ts': 'rollback-only managed DDL proof',
+	'ddl/index-definition-proof.ts': 'rollback-only managed DDL proof',
 	'pgsql-adapter.ts': 'explicitly unmanaged API',
 	'transition/ledger.ts': 'ledger bootstrap and explicitly managed storage API',
 	'transition/observation-issuer.ts': 'token-gated managed DDL',

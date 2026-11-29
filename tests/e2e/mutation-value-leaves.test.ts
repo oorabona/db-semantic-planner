@@ -407,6 +407,23 @@ insert into archive3 from picked`.run();
 		]);
 	});
 
+	it('nql: update where id in (aliased binding) updates the bound rows', async () => {
+		await insert('posts', [
+			{ id: 1, score: 1 },
+			{ id: 2, score: 2 },
+			{ id: 3, score: 3 },
+		]);
+		await orm.nql`posts | where score > 1 | select id as key | bind ids
+update posts set score = 0 where id in (ids)`.run();
+		expect(
+			await query(`SELECT id, score FROM ${SCHEMA}.posts ORDER BY id`),
+		).toEqual([
+			{ id: 1, score: 1 },
+			{ id: 2, score: 0 },
+			{ id: 3, score: 0 },
+		]);
+	});
+
 	it('nql: insert-from where id in (binding) inserts the bound rows', async () => {
 		await query(
 			`INSERT INTO ${SCHEMA}.src3 VALUES (1, 'a', 1), (2, 'b', 2), (3, 'c', 3)`,

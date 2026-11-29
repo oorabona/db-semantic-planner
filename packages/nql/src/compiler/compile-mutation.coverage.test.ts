@@ -476,6 +476,76 @@ describe('compile-mutation: resolveBindingsInWhere', () => {
 		expect(where.subquery!.from).toBe('inactive');
 	});
 
+	it('resolves an aliased single-column binding to its output column (#1138)', () => {
+		const result = compileNql(
+			'posts | select id as key | bind ids\nupdate posts set score = 0 where id in (ids)',
+		);
+		expect((result.mutation as UpdateIntent).where).toEqual({
+			kind: 'in',
+			field: 'id',
+			subquery: {
+				type: 'select',
+				from: 'ids',
+				select: { type: 'fields', fields: ['key'] },
+			},
+		});
+	});
+
+	it('refuses a binding that exposes several columns in WHERE IN (#1138)', () => {
+		const result = compile(
+			'posts | select id, title | bind ids\nupdate posts set score = 0 where id in (ids)',
+			null,
+		);
+		expect(result.success).toBe(false);
+		expect(result.errors[0]?.message).toBe(
+			"where id in (ids) needs a binding that exposes exactly one column; 'ids' exposes 2 (id, title)",
+		);
+	});
+
+	it('names every single-column binding form and refuses the rest (#1138)', () => {
+		const where = (
+			binding: string,
+			statement = 'update posts set score = 0 where id in (ids)',
+		) => {
+			const result = compile(
+				`posts | ${binding} | bind ids\n${statement}`,
+				null,
+			);
+			if (!result.success) return result.errors[0]?.message;
+			return (
+				(result.ast?.mutation ?? result.ast?.query) as
+					| { where?: unknown }
+					| undefined
+			)?.where;
+		};
+		const projecting = (name: string) => ({
+			kind: 'in',
+			field: 'id',
+			subquery: {
+				type: 'select',
+				from: 'ids',
+				select: { type: 'fields', fields: [name] },
+			},
+		});
+		expect(where('select lower(title) as t')).toEqual(projecting('t'));
+		expect(where('select count(*) as n')).toEqual(projecting('n'));
+		expect(where('select id as key', 'users | where id in (ids)')).toEqual(
+			projecting('key'),
+		);
+		expect(where('select id as key, title')).toBe(
+			"where id in (ids) needs a binding that exposes exactly one column; 'ids' exposes 2 (key, title)",
+		);
+		expect(where('select id, lower(title)')).toBe(
+			"Cannot compute output schema for NQL binding 'ids': selected expression must use an alias.",
+		);
+		expect(where('select id, title', 'users | where id in (ids)')).toBe(
+			"where id in (ids) needs a binding that exposes exactly one column; 'ids' exposes 2 (id, title)",
+		);
+		expect(where('select posts.id')).toBe(
+			"where id in (ids) needs the binding's column to have a name; alias it in the binding (select … as name)",
+		);
+	});
+
 	it('resolves binding ref in delete WHERE IN', () => {
 		const result = compileNql(
 			"logs | where level = 'debug' | select id | bind debugLogs\ndelete from logs where id in (debugLogs)",

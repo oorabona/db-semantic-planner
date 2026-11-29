@@ -8,7 +8,8 @@ title: CLI Usage
 plan a change, then apply it: a no-argument `apply` creates, persists, and
 presents a fresh managed run, and an `apply <run-id>` executes exactly that
 replayable recorded run. `dbsp migrate` converges a schema file without review
-and admits only additions and declared adoptions. There is no migration-file
+and admits only additions, declared adoptions, index records and the removal of
+indexes dbsp manages that the schema file no longer declares. There is no migration-file
 `apply` or `rollback` workflow.
 
 ## Managed workflow
@@ -47,8 +48,9 @@ dbsp migrate ./schema.ts --db "$DATABASE_URL" --schema "$DBSP_SCHEMA" --format j
 ```
 
 `dbsp migrate` runs [`convergePg`](./converge.md) once: it creates what the
-schema file adds, adopts the tables and sequences it marks `adopt: true`, and
-refuses any other change before sending DDL. `dbsp plan` and `dbsp apply`
+schema file adds, adopts the tables and sequences it marks `adopt: true`, records
+the indexes of the tables it manages, drops an index it manages once the schema
+file stops declaring it, and refuses any other change before sending DDL. `dbsp plan` and `dbsp apply`
 adopt tables only; they refuse a sequence marked `adopt: true`. It asks for no confirmation and has no dry
 run; review a change with `dbsp plan` instead. The schema needs its ledger
 first, from `dbsp preflight --reinitialize`. Name each index you manage

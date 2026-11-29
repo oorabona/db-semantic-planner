@@ -239,7 +239,11 @@ An address is `(database, schema, parent, kind, name)`, and each kind has a stat
 A name alone would let dbsp keep managing an object dropped and recreated by someone else, then
 remove it as its own. Every read-back records the identity it saw, and admission to change or
 destroy requires it to match. PostgreSQL offers no permanent intrinsic identity; detection fails
-exactly where an identifier was reused, and the bound is stated rather than hidden.
+exactly where an identifier was reused, and the bound is stated rather than hidden. An index with no
+record of its own on a managed table is recorded once at its own address by converge; its identity
+proof is its physical name plus a definition — the model's when it is declared, or, when its removal
+is planned, the entry of its table's recorded adoption declaration — and its OID is read in that
+proof. That is the stated bound for indexes recorded this way.
 
 **A claim covers the address and everything it contains.** Children by parent hierarchy — a
 table's columns, indexes, constraints — and, for an adopted extension, its member objects. One

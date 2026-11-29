@@ -540,6 +540,45 @@ function client(type?: {
 	} as unknown as PoolClient;
 }
 
+/** A client whose live index facts list these indexes on `users`, all usable. */
+function clientWithIndexFacts(names: readonly string[]): PoolClient {
+	const base = client();
+	const query = base.query as unknown as (sql: string) => Promise<unknown>;
+	return {
+		...base,
+		query: vi.fn(async (sql: string) =>
+			sql.includes('indisreplident') && sql.includes('pg_inherits')
+				? {
+						rows: names.map((name, position) => ({
+							name,
+							oid: String(100 + position),
+							usable: true,
+							partitioned: false,
+							attached_to: null,
+							replica_identity: false,
+							dependents: [],
+						})),
+					}
+				: sql.includes('index_relation.relname = $3')
+					? // The removal planning's read of the target's definition.
+						{
+							rows: [
+								{
+									object_oid: '100',
+									relation_oid: '10',
+									method_name: 'btree',
+									is_valid: true,
+									is_ready: true,
+									is_live: true,
+									key_columns: ['email'],
+								},
+							],
+						}
+					: query(sql),
+		),
+	} as unknown as PoolClient;
+}
+
 function poolFor(value = client()): Pool {
 	return { connect: vi.fn(async () => value) } as unknown as Pool;
 }
@@ -3239,24 +3278,74 @@ describe('convergePg refusal boundary', () => {
 		);
 	});
 
-	it('continues to refuse index removal', async () => {
-		await expectRefusal(
-			change('drop_index', {
-				index: { name: 'idx_users_email', columns: ['email'] },
-			}),
-			'unsupported-change',
+	it('passes its own destructive acceptance only to a plan holding drop_index', async () => {
+		const desired = modelWithTable('users');
+		mocks.compare.mockResolvedValue({
+			changes: [
+				change('drop_index', {
+					index: { name: 'idx_users_email', columns: ['email'] },
+				}),
+			],
+		});
+		mocks.createStep.mockImplementation(
+			({ change: input }: { change: Record<string, unknown> }) =>
+				stepFor(input),
 		);
+		mockManagedObjects();
+
+		await expect(
+			convergePg(poolFor(clientWithIndexFacts(['idx_users_email'])), desired),
+		).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
+		const removal = mocks.execute.mock.calls[0]![0];
+		expect(removal.approval).toEqual({
+			approvals: [{ class: `destructive-plan-accepted:${removal.planDigest}` }],
+		});
+		expect(removal.indexOperations).toBeDefined();
+
+		mocks.execute.mockClear();
+		mocks.compare.mockResolvedValue({
+			changes: [
+				change('add_column', {
+					column: { name: 'nickname', type: 'string', nullable: true },
+				}),
+			],
+		});
+		await expect(
+			convergePg(poolFor(clientWithIndexFacts([])), desired),
+		).resolves.toEqual({ kind: 'applied', applied: ['add_column'] });
+		expect(mocks.execute.mock.calls[0]![0].approval).toBeUndefined();
 	});
 
-	it('refuses a named index removal in check mode', async () => {
-		await expectRefusal(
-			change('drop_index', {
-				index: { name: 'idx_users_email', columns: ['email'] },
-			}),
-			'unsupported-change',
-			client(),
-			{ mode: 'check' },
+	it('reports a managed index removal as a planned drop_index step in check mode', async () => {
+		const desired = modelWithTable('users');
+		mocks.compare.mockResolvedValue({
+			changes: [
+				change('drop_index', {
+					index: { name: 'idx_users_email', columns: ['email'] },
+				}),
+			],
+		});
+		mocks.createStep.mockImplementation(
+			({ change: input }: { change: Record<string, unknown> }) =>
+				stepFor(input),
 		);
+		mockManagedObjects();
+
+		await expect(
+			convergePg(poolFor(clientWithIndexFacts(['idx_users_email'])), desired, {
+				mode: 'check',
+			}),
+		).resolves.toMatchObject({
+			kind: 'would-apply',
+			steps: [
+				expect.objectContaining({
+					kind: 'drop_index',
+					table: 'users',
+					details: 'drop_index',
+				}),
+			],
+		});
+		expect(mocks.execute).not.toHaveBeenCalled();
 	});
 
 	it('keeps a raw index name in refusal metadata while details stay escaped', async () => {
@@ -3271,14 +3360,22 @@ describe('convergePg refusal boundary', () => {
 				},
 			],
 		});
-		await expect(convergePg(poolFor(), emptyModel())).rejects.toMatchObject({
-			refusal: 'unsupported-change',
+		const refused = convergePg(poolFor(), emptyModel());
+		await expect(refused).rejects.toMatchObject({
+			refusal: 'unmanaged-object',
 			changes: [
 				expect.objectContaining({
 					index,
 					details: 'Drop index idx_users\\nmanual',
 				}),
 			],
+		});
+		// The new refusal detail escapes the raw name too.
+		await expect(refused).rejects.toMatchObject({
+			detail: expect.stringContaining('idx_users\\nmanual'),
+		});
+		await expect(refused).rejects.not.toMatchObject({
+			detail: expect.stringContaining('idx_users\nmanual'),
 		});
 	});
 
@@ -3290,7 +3387,7 @@ describe('convergePg refusal boundary', () => {
 		mocks.compare.mockResolvedValue({ changes: [externalDrop] });
 
 		await expect(convergePg(poolFor(), desired)).rejects.toMatchObject({
-			refusal: 'unsupported-change',
+			refusal: 'unmanaged-object',
 		});
 
 		mockManagedObjects();
@@ -3351,7 +3448,7 @@ describe('convergePg refusal boundary', () => {
 				externalIndexes: [{ table: 'users', name: 'idx_users_external' }],
 			}),
 		).rejects.toMatchObject({
-			refusal: 'unsupported-change',
+			refusal: 'unmanaged-object',
 			changes: [expect.objectContaining({ details: 'drop_index' })],
 		});
 	});

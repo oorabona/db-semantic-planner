@@ -3,6 +3,7 @@ import type {
 	CatalogueIdentity,
 	DeclarableResourceAddress,
 	GuardedPlanStep,
+	IndexIR,
 	JsonObject,
 	JsonValue,
 	LedgerPayload,
@@ -247,6 +248,11 @@ function lifecycle(value: unknown, detail: string): ManagedStepLifecycle {
 			kind: 'sequence-adoption',
 			shape: sequenceShape(source.shape, detail),
 		};
+	if (source.kind === 'index-adoption')
+		return {
+			kind: 'index-adoption',
+			shape: canonicalJson(source.shape, detail) as unknown as IndexIR,
+		};
 	if (source.kind === 'adoption-refused') return { kind: 'adoption-refused' };
 	if (source.kind === 'readdress') {
 		const declaration = record(source.declaration, detail);
@@ -458,7 +464,10 @@ function validateLifecycleCoupling(
 			(step.address?.kind === 'table' && lifecycle.kind !== 'adoption') ||
 			(step.address?.kind === 'sequence' &&
 				lifecycle.kind !== 'sequence-adoption') ||
-			(step.address?.kind !== 'table' && step.address?.kind !== 'sequence'))
+			(step.address?.kind === 'index' && lifecycle.kind !== 'index-adoption') ||
+			(step.address?.kind !== 'table' &&
+				step.address?.kind !== 'sequence' &&
+				step.address?.kind !== 'index'))
 	)
 		return `adoption step ${step.stepKey} has invalid lifecycle coupling`;
 	if (step.selection?.kind === 'replacement') {
@@ -520,6 +529,22 @@ function validateLifecycleCoupling(
 			step.statementBundle.statements.length !== 0
 		)
 			return `sequence adoption step ${step.stepKey} has invalid lifecycle coupling`;
+		return undefined;
+	}
+	if (lifecycle.kind === 'index-adoption') {
+		if (
+			step.claimKind !== 'adopt-intent' ||
+			step.classification !== 'non-destructive' ||
+			step.requiresVacancy ||
+			step.selection?.kind !== 'adoption' ||
+			!step.address ||
+			step.address.kind !== 'index' ||
+			step.selection.selector !== `index:${step.address.name}` ||
+			lifecycle.shape.name !== step.address.name ||
+			!step.expectedDeclaration ||
+			step.statementBundle.statements.length !== 0
+		)
+			return `index adoption step ${step.stepKey} has invalid lifecycle coupling`;
 		return undefined;
 	}
 	if (lifecycle.kind === 'readdress') {
