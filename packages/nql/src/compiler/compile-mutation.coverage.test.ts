@@ -489,6 +489,34 @@ describe('compile-mutation: resolveBindingsInWhere', () => {
 	});
 });
 
+describe('compile-mutation: binding references in insert-from and upsert-from WHERE (#1025)', () => {
+	const boundIds = {
+		kind: 'in',
+		field: 'id',
+		subquery: {
+			type: 'select',
+			from: 'ids',
+			select: { type: 'fields', fields: ['id'] },
+		},
+	};
+
+	it('resolves a binding reference in an insert-from WHERE', () => {
+		const result = compileNql(
+			'src3 | where score > 1 | select id | bind ids\ninsert into archive3 from src3 where id in (ids)',
+		);
+		expect(result.mutation?.type).toBe('insert_from');
+		expect((result.mutation as { where?: unknown }).where).toEqual(boundIds);
+	});
+
+	it('resolves a binding reference in an upsert-from WHERE', () => {
+		const result = compileNql(
+			'src3 | where score > 2 | select id | bind ids\nupsert into archive3 on id from src3 where id in (ids)',
+		);
+		expect(result.mutation?.type).toBe('upsert_from');
+		expect((result.mutation as { where?: unknown }).where).toEqual(boundIds);
+	});
+});
+
 // ===========================================================================
 // extractBindName for mutationPipeline
 // ===========================================================================

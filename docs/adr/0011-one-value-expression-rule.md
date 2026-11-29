@@ -129,14 +129,18 @@ Every argument belongs to one of four classes, recorded per argument in the appe
        - `gt`, `gte`, `lt`, `lte`, `like` and `ilike` refuse a raw `null` ("cannot compare with literal null");
        - `update.set` inlines `NULL` and `doUpdate` binds it, with the same result;
        - only `param(null)` and the positions that bind a null today bind it.
-3. **Explicit markers override the position in every A and B leaf.** Class D surfaces keep their own contracts: batch
-   cells stay opaque, and NQL is out of scope.
+3. **Explicit markers override the position in every A and B leaf.** Class D surfaces keep their own contracts:
+   `batchSet` row cells are plain values, and NQL is out of scope. An expression, `param()`, `sql()` or `outerRef()`
+   cell, and a plain document shaped like a `param()` or `outerRef()` intent, is refused by name (#1089): a DX object
+   in a cell never produced valid data (PostgreSQL rejected it, or its internal JSON was stored), and a plain document
+   of one of those shapes, which a batch could store, is read as a marker by the single-row path (`set()` unwraps a
+   param-shaped record), so it is refused to remove that divergence; pass `JSON.stringify(document)` for JSON data.
    - `param(v)` always binds v;
    - `literal(v)` always inlines v, a string `literal()` in a CASE result included;
    - `exprRef('c')` always references a column.
 4. **`sql()` raw markers keep a limited role.** They are valid in `set`, `doUpdate`, batch `scalarSet` and, from
    delivery 4, INSERT and UPSERT `values()` cells, and are refused by name in any other leaf instead of being bound
-   as an object (F14). Batch row cells stay opaque.
+   as an object (F14). A `sql()` marker in a `batchSet` row cell is refused by name (#1089).
 
 ### Composite helpers coerce the user's leaf first
 
@@ -180,7 +184,8 @@ until it can. It never binds the leaf as data.
   #1032, #1033, #1034, #1038, #956, the CASE `literal()` binding, X2 (#1048) and X18. X18 covers a `ColumnRef`
   passed directly to a leaf. It does not cover `param(ColumnRef)`, which binds its content by design (rule 3). A family closes only once
   its public SQL and parameters are verified. Whether an INSERT takes the VALUES or the unnest strategy depends on
-  the configurable `batchThreshold` (default 50; 0 forces unnest) and on the rows being homogeneous. The mutation
+  the configurable `batchThreshold` (default 50; 0 makes a non-empty batch eligible for unnest, subject to the
+  shape, type and transport conditions) and on the rows being homogeneous. The mutation
   family is verified on both strategies (#1048).
 - **Breaking changes**, listed once in the release notes (the only consumer is astix):
   - a number or boolean argument of `fn`, `op`, `unary`, `namedArg` or `array` is inlined instead of bound:

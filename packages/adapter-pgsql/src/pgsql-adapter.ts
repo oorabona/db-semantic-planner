@@ -3636,7 +3636,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 *
 	 * Strategy switch (per CompileOptions):
 	 * - rows <= batchThreshold (default 50): VALUES ($1,$2),($3,$4),...
-	 * - rows > batchThreshold OR batchThreshold === 0: SELECT unnest($1::type[]),...
+	 * - rows > batchThreshold, or batchThreshold === 0 for a non-empty batch:
+	 *   SELECT unnest($1::type[]),... when the rows are homogeneous, no column is
+	 *   array-typed or of a non-comma-delimiter type (box, geometry, geography),
+	 *   and every cell travels in a column array as VALUES would store it
+	 *   (binary cells only in bytea); VALUES otherwise.
 	 */
 	compileInsert(intent: InsertIntent, options?: CompileOptions): CompiledQuery {
 		const model = this.requireCompileModel(options);
