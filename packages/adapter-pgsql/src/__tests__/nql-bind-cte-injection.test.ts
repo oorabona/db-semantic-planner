@@ -13,6 +13,7 @@ import type {
 	OutputDescriptor,
 	QueryIntent,
 	UpdateIntent,
+	UpsertIntent,
 } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import {
@@ -771,6 +772,54 @@ describe('NQL bind CTE identifier injection defense', () => {
 		});
 		expect(atLimit.error).toBeUndefined();
 		expect(atLimit.params).toHaveLength(65_535);
+	});
+
+	it('refuses a final upsert or query whose bindings push it past the parameter limit (#1156)', () => {
+		const program = compileNqlBundle(
+			"items | where id > 1 and id < 9 | select id | bind ids\nupsert into archivedItems on id set id = 1, name = 'x'",
+		);
+		// Two binding parameters plus 32,767 rows of two param intents: 65,536.
+		const upsert = tryCompileNqlBundle({
+			...program,
+			mutation: {
+				...(program.mutation as UpsertIntent),
+				values: Array.from({ length: 32_767 }, (_, id) => ({
+					id: { kind: 'param', value: id },
+					name: { kind: 'param', value: 'x' },
+				})),
+				action: { type: 'doNothing' },
+			},
+		});
+		expect(upsert.error).toBeInstanceOf(InvalidOperationError);
+		expect((upsert.error as Error).message).toBe(
+			'Invalid upsert: upsert: the NQL statement requires 65536 parameters (2 from its bindings), exceeding PostgreSQL limit 65535',
+		);
+		// A binding with 65,535 parameters, then a final query with one: 65,536.
+		const query = compileNqlBundle(
+			'items | where id > 1 | select id | bind ids\nids | where id > 2',
+		);
+		const wideBinding: QueryIntent = {
+			type: 'select',
+			from: 'items',
+			select: { type: 'fields', fields: ['id'] },
+			where: {
+				kind: 'or',
+				conditions: Array.from({ length: 65_535 }, (_, value) => ({
+					kind: 'comparison' as const,
+					field: 'id',
+					operator: 'eq' as const,
+					value,
+				})),
+			},
+		};
+		const select = tryCompileNqlBundle({
+			...query,
+			bindings: new Map([['ids', wideBinding]]),
+		});
+		expect(select.error).toBeInstanceOf(InvalidOperationError);
+		expect((select.error as Error).message).toBe(
+			'Invalid select: select: the NQL statement requires 65536 parameters (65535 from its bindings), exceeding PostgreSQL limit 65535',
+		);
 	});
 
 	it('binds the json cells of a runtime binding as JSON text (#1171)', () => {
