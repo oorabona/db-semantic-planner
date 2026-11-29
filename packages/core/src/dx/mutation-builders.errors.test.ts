@@ -336,6 +336,23 @@ describe('DeleteBuilder — error paths', () => {
 // ============================================================================
 
 describe('UpsertBuilder — error paths', () => {
+	it('refuses doUpdate with an empty object', () => {
+		const builder = orm
+			.upsert('users')
+			.values({ id: 1, name: 'Alice' })
+			.onConflict(['id']);
+		let error: unknown;
+		try {
+			builder.doUpdate({});
+		} catch (caught) {
+			error = caught;
+		}
+		expect(error).toBeInstanceOf(InvalidOperationError);
+		expect((error as Error).message).toBe(
+			'Invalid upsert: doUpdate() requires at least one assignment: name a column to update, or use doNothing()',
+		);
+	});
+
 	it('should throw InvalidOperationError when no values provided', () => {
 		expect(() =>
 			orm.upsert('users').onConflict(['id']).doNothing().dump(),

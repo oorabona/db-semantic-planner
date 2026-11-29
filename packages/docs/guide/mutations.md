@@ -114,8 +114,9 @@ is read as an `outerRef()` (refused as a value). Wrap such a document in `param(
 Above `batchThreshold` (default 50 rows), an INSERT or UPSERT binds each column as one array and expands it with
 `unnest`. A batch that has a cell such an array cannot carry as one element (an expression, a `sql()` marker, an
 array, an object other than a plain object, `Date` or binary value, or a plain object holding a function or an
-accessor) or a column declared with an array type takes
-VALUES instead, so it stores the same rows. Such a batch compiles every cell in place, so it uses one parameter per
+accessor), a binary value in a column that is not `bytea`, or a column declared with an array type or with `box`,
+`geometry` or `geography` (types whose array form an `unnest` column cannot carry) takes
+VALUES instead, so it stores the same rows. This holds above the threshold and with `batchThreshold: 0`. Such a batch compiles every cell in place, so it uses one parameter per
 bound value (an expression may emit none, one or several), and it is refused above 65,535 parameters: split the rows.
 
 ---
@@ -140,6 +141,18 @@ Successive `.where()` calls on `update()`, `modify()` and `delete()` combine wit
 ### Batch Update
 
 `batchSet(matchKeys, rows)` requires identical enumerable own keys and every match key in every row; a mismatch refuses with the zero-based row index and key. Scalar `.set()` assignments apply to every row, including evaluated `sql` raw expressions.
+
+Each row column travels to PostgreSQL as one array, so a row cell must be a plain value that array carries as `set()` would store it. These cells are refused by name, with the row index and column, before any SQL runs:
+
+- an expression, `param()`, `sql()`, a column reference or a query builder: batch cells are plain values, use `set()` per row (complete an unfinished `caseWhen()` with `.else(value)` first);
+- `outerRef()` or a plain document of that shape: a batch row has no enclosing query, so pass the value, or `JSON.stringify(document)` for JSON data;
+- a JavaScript array: for a json column pass JSON text (`JSON.stringify(value)`);
+- a plain object shaped like a `param()` intent (`{ kind: 'param', value }`): pass `JSON.stringify(document)` for JSON data;
+- a class instance, or an object with an accessor or a function property: pass a string;
+- a binary value (`Buffer`, `Uint8Array`, …) in a column that is not `bytea`;
+- `null` or `undefined` in a match column: a `NULL` key matches no row, so update that row with `where()` and `set()`.
+
+A row or match column of type `box`, `geometry` or `geography` is refused (its array form cannot travel in a column array); a column that appears only in `.set()` keeps its scalar assignment.
 
 ### Update All Rows (Intentional Full-Table)
 
@@ -236,6 +249,8 @@ if (
 ## Upsert
 
 Insert a row, or update it on conflict. Batch upsert rows must have identical enumerable own keys (key order may differ); explicit `undefined` or `null` uses SQL NULL.
+
+`doUpdate({})` is refused: name a column to update, or use `doNothing()`. A `doUpdate()` without arguments updates the inserted columns (with a column target, those that are not conflict columns); when that leaves none, the upsert is refused rather than compiled with an empty `DO UPDATE SET`.
 
 ```typescript
 // Auto-update all non-conflict columns

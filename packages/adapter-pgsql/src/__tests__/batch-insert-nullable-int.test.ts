@@ -372,7 +372,8 @@ describe('BATCH-INSERT-NULLABLE-INT: schema-driven int4[] for nullable integer c
 			model: buildSingleTableModel(table),
 		});
 
-		const result = adapter.compileInsert(
+		// A geometry column cannot travel in an unnest array (#1096): VALUES.
+		const withGeometry = adapter.compileInsert(
 			{
 				type: 'insert',
 				table: 'places',
@@ -391,12 +392,26 @@ describe('BATCH-INSERT-NULLABLE-INT: schema-driven int4[] for nullable integer c
 			},
 			UNNEST_OPTIONS,
 		);
+		expect(withGeometry.sql).toBe(
+			'INSERT INTO places (shape, label, duration) VALUES ($1, $2, $3), ($4, $5, $6)',
+		);
+
+		const result = adapter.compileInsert(
+			{
+				type: 'insert',
+				table: 'places',
+				values: [
+					{ label: 'home', duration: '1 day 02:03:04' },
+					{ label: 'work', duration: '2 days 03:04:05' },
+				],
+			},
+			UNNEST_OPTIONS,
+		);
 
 		expect(result.sql).toBe(
-			'INSERT INTO places (shape, label, duration) SELECT unnest(CAST($1 AS geometry(Point,4326)[])) AS shape, unnest(CAST($2 AS "LabelType"[])) AS label, unnest(CAST($3 AS interval day to second[])) AS duration',
+			'INSERT INTO places (label, duration) SELECT unnest(CAST($1 AS "LabelType"[])) AS label, unnest(CAST($2 AS interval day to second[])) AS duration',
 		);
 		expect(result.parameters).toEqual([
-			['POINT(1 2)', 'POINT(3 4)'],
 			['home', 'work'],
 			['1 day 02:03:04', '2 days 03:04:05'],
 		]);

@@ -22,6 +22,7 @@
  * ```
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type {
 	BatchUpdateIntent,
 	DeleteIntent,
@@ -83,7 +84,15 @@ export type MutationOperation =
 
 /**
  * Context passed to mutation hooks (beforeMutation/afterMutation).
- * Frozen via Object.freeze — hooks must return new objects to modify.
+ * Frozen via Object.freeze (shallow).
+ *
+ * `data` holds the written values: for `insert` and `upsert` the row, or the
+ * rows array when there are several; for `update` the `set` object; for
+ * `batchUpdate` the rows array (match keys included); `delete`,
+ * `insert_from` and `upsert_from` have no `data`. In an NQL tag mutation an
+ * interpolated value is a `{ kind: 'param', value }` cell and a literal is the
+ * plain value. A `beforeMutation` hook may change
+ * only `data` and `correlationId` (see {@link BeforeMutationHook}).
  */
 export type MutationHookContext<T = unknown> = {
 	readonly table: string;
@@ -98,6 +107,7 @@ export type MutationHookContext<T = unknown> = {
 	readonly sql?: string;
 	/** Query parameters. May contain PII — redact before logging. */
 	readonly parameters?: readonly unknown[];
+	/** Milliseconds from the start of the hooks to the end of the database execution. */
 	readonly duration?: number;
 	readonly affectedRows?: number;
 };
@@ -143,7 +153,18 @@ export type AfterQueryHook = <R>(
 	result: R,
 ) => R | Promise<R> | undefined;
 
-/** Hook invoked before mutation execution. Can modify context via return. */
+/**
+ * Hook invoked before mutation execution.
+ *
+ * It may change only the written values (`data`, returned in a new context or
+ * edited in place) and `correlationId`. The returned values pass the checks of
+ * the method that writes them (`values()`, `set()`, `batchSet()`), and the
+ * statement executes them. Any other changed key (`intent`, `schemaName`, an
+ * extra key …) is refused by name, so a returned context cannot add a WHERE
+ * predicate. The intent is frozen at the top level; editing objects inside it
+ * is unsupported. A hook that fails has its edits to its `data` containers
+ * discarded.
+ */
 export type BeforeMutationHook = <T>(
 	ctx: MutationHookContext<T>,
 ) => MutationHookContext<T> | Promise<MutationHookContext<T>> | undefined;
@@ -402,37 +423,27 @@ export function getHookStore(manager: HookManager): HookStore {
 
 /**
  * @internal
- * Tracks hook stores that are currently executing hooks.
- * Prevents infinite loops when hooks issue queries/mutations.
+ * The hook stores whose operation is in a guarded span, per async call chain.
+ * A nested operation issued from that chain (directly, or through work it
+ * awaits or schedules) skips the store's hooks; a concurrent operation started
+ * elsewhere does not inherit the set and runs its hooks.
  */
-const activeHookStores = new WeakSet<HookStore>();
-
-/**
- * @internal
- * Marks a hook store as actively executing hooks.
- * Returns a cleanup function to call when done.
- */
-export function enterHookExecution(store: HookStore): () => void {
-	activeHookStores.add(store);
-	return () => activeHookStores.delete(store);
-}
+const activeHookStores = new AsyncLocalStorage<ReadonlySet<HookStore>>();
 
 /**
  * @internal
  * Executes `fn` within a re-entrancy guard.
- * While `fn` runs, `hasHooks(store)` returns false — preventing infinite loops
- * when hooks issue queries/mutations themselves.
+ * While `fn` runs — and in every async continuation it creates — `hasHooks(store)`
+ * returns false, preventing infinite loops when hooks issue queries/mutations.
  */
 export async function withReentrancyGuard<R>(
 	store: HookStore,
 	fn: (store: HookStore) => Promise<R>,
 ): Promise<R> {
-	const exit = enterHookExecution(store);
-	try {
-		return await fn(store);
-	} finally {
-		exit();
-	}
+	const active = activeHookStores.getStore();
+	const next = new Set(active);
+	next.add(store);
+	return activeHookStores.run(next, () => fn(store));
 }
 
 /**
@@ -440,11 +451,12 @@ export async function withReentrancyGuard<R>(
  * Checks whether a hook manager has any hooks registered
  * AND is not currently in a re-entrant execution.
  * Used for zero-cost optimization: skip hook execution when no hooks exist
- * or when called from within a hook (preventing infinite loops).
+ * or when called from within a guarded operation of the same store.
  */
 export function hasHooks(store: HookStore): boolean {
-	// Re-entrancy guard: if this store is already executing hooks, skip
-	if (activeHookStores.has(store)) return false;
+	// Re-entrancy guard: skip when this async chain is inside a guarded
+	// operation of the same store.
+	if (activeHookStores.getStore()?.has(store)) return false;
 
 	return (
 		store.beforeQuery.length > 0 ||
@@ -613,19 +625,49 @@ export async function runAfterQueryHooks<R>(
 
 /**
  * @internal
+ * The production checks of `beforeMutation` returns (written values only,
+ * #637). `candidate()` gives the context the next hook receives — a fresh copy
+ * of the last accepted values — and `accept()` checks a hook's return against
+ * the context it received, throwing a named refusal or returning the next
+ * hook's candidate.
+ */
+export type MutationHookAcceptance = {
+	candidate(): MutationHookContext;
+	accept(
+		returned: MutationHookContext,
+		received: MutationHookContext,
+	): MutationHookContext;
+};
+
+/**
+ * @internal
  * Runs beforeMutation hooks in registration order (FIFO).
+ *
+ * Without `accept` (direct calls), a hook's non-null return becomes the next
+ * context unchecked. With `accept`, each hook receives `accept.candidate()`
+ * and its return (or the received context, edited in place, when it returns
+ * nothing) is checked inside the hook's `try`, so a refusal reaches
+ * `onHookError` like a thrown error; `'continue'` keeps the last accepted
+ * values.
  */
 export async function runBeforeMutationHooks<T>(
 	hooks: readonly BeforeMutationHook[],
 	ctx: MutationHookContext<T>,
 	onHookError?: HookErrorHandler,
+	accept?: MutationHookAcceptance,
 ): Promise<MutationHookContext<T>> {
+	// With `accept`, the caller passes `accept.candidate()` as `ctx`.
 	let current = ctx;
 	for (const hook of hooks) {
 		const frozen = Object.freeze({ ...current });
 		try {
 			const result = await hook(frozen);
-			if (result !== undefined && result !== null) {
+			if (accept) {
+				current = accept.accept(
+					(result ?? frozen) as MutationHookContext,
+					frozen as MutationHookContext,
+				) as MutationHookContext<T>;
+			} else if (result !== undefined && result !== null) {
 				current = result as MutationHookContext<T>;
 			}
 		} catch (error) {
@@ -636,12 +678,49 @@ export async function runBeforeMutationHooks<T>(
 					frozen,
 					'beforeMutation',
 				);
-				if (action === 'continue') continue;
+				if (action === 'continue') {
+					if (accept) current = accept.candidate() as MutationHookContext<T>;
+					continue;
+				}
 			}
 			throw error;
 		}
 	}
 	return current;
+}
+
+/**
+ * @internal
+ * The written values (`data`) and cardinality of a mutation intent, in the
+ * form `beforeMutation` hooks see them: insert and upsert give the row of a
+ * one-row list (`single`) or the rows (`bulk`); update gives its `set`
+ * (`single`); batchUpdate gives its rows (`bulk`); delete, insert_from and
+ * upsert_from have no written values.
+ */
+export function extractMutationIntentData(intent: MutationIntent): {
+	cardinality: 'single' | 'bulk';
+	data: unknown;
+} {
+	if (intent.type === 'insert' || intent.type === 'upsert') {
+		const values = (intent as InsertIntent | UpsertIntent).values;
+		return {
+			cardinality: values.length > 1 ? 'bulk' : 'single',
+			data: values.length > 1 ? values : values[0],
+		};
+	}
+	if (intent.type === 'update') {
+		return { cardinality: 'single', data: (intent as UpdateIntent).set };
+	}
+	if (intent.type === 'batchUpdate') {
+		return {
+			cardinality: 'bulk',
+			data: (intent as BatchUpdateIntent).updates,
+		};
+	}
+	if (intent.type === 'insert_from' || intent.type === 'upsert_from') {
+		return { cardinality: 'bulk', data: undefined };
+	}
+	return { cardinality: 'single', data: undefined };
 }
 
 /**

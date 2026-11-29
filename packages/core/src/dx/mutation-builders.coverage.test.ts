@@ -970,3 +970,214 @@ describe('dump() metadata', () => {
 		expect(dump.meta?.compiledAt).toBeInstanceOf(Date);
 	});
 });
+
+// ============================================================================
+// Execution-local copies of builder arguments (#648)
+// ============================================================================
+
+import { and, eq, or } from './filters.js';
+import { createHookManager as createHooks } from './hooks.js';
+import { InsertBuilder, UpdateBuilder } from './mutation-builders.js';
+
+/** Compile spies snapshot the intent they receive; the executor records parameters. */
+function makeRecordingAdapter(rows = [{ id: 1 }]) {
+	const adapter = createMockAdapter();
+	const compiled = [];
+	const executed = [];
+	const record = (kind) =>
+		vi.fn((intent) => {
+			compiled.push({ kind, intent: structuredClone(intent) });
+			const written =
+				intent.values ?? intent.updates ?? (intent.set ? [intent.set] : []);
+			return {
+				sql: kind,
+				parameters: written.flatMap((row) => Object.values(row)),
+			};
+		});
+	adapter.compileInsert = record('insert');
+	adapter.compileUpdate = record('update');
+	adapter.compileBatchUpdate = record('batch');
+	adapter.compileDelete = record('delete');
+	adapter.compileUpsert = record('upsert');
+	adapter.executeWithMeta = vi.fn(async (query) => {
+		executed.push([...query.parameters]);
+		return { rows, rowCount: rows.length };
+	});
+	return { adapter, compiled, executed };
+}
+
+/** The scalar values of a WHERE tree, in order. */
+function whereValues(where) {
+	if (where === undefined || where === null) return [];
+	if (Array.isArray(where.conditions))
+		return where.conditions.flatMap(whereValues);
+	if (where.condition) return whereValues(where.condition);
+	return 'value' in where ? [where.value] : [];
+}
+
+describe('builder argument copies', () => {
+	it('keeps values rows as given at values()', async () => {
+		const { adapter, executed } = makeRecordingAdapter();
+		const orm = createOrm({ schema: testSchema, adapter });
+
+		const row = { id: 1, name: 'a', email: 'e' };
+		const insert = orm.insert('users').values(row);
+		row.email = 'changed';
+		await insert.execute();
+
+		const upsertRow = { id: 1, name: 'a', email: 'e' };
+		const upsert = orm
+			.upsert('users')
+			.values(upsertRow)
+			.onConflict(['id'])
+			.doNothing();
+		upsertRow.email = 'changed';
+		await upsert.execute();
+
+		expect(executed).toEqual([
+			[1, 'a', 'e'],
+			[1, 'a', 'e'],
+		]);
+	});
+
+	it('keeps constructor arguments and cascade relations as given', async () => {
+		const { adapter, compiled, executed } = makeRecordingAdapter();
+		const opts = { table: 'users', model: testSchema.model, adapter };
+
+		const row = { id: 1, name: 'original' };
+		const insert = new InsertBuilder({ ...opts, values: [row] });
+		row.name = 'modified';
+		await insert.execute();
+
+		const set = { name: 'original' };
+		const update = new UpdateBuilder({ ...opts, set, where: eq('id', 1) });
+		set.name = 'modified';
+		await update.execute();
+
+		expect(executed).toEqual([[1, 'original'], ['original']]);
+
+		const seen = [];
+		const hooked = createOrm({
+			schema: testSchema,
+			adapter,
+			hooks: createHooks().beforeMutation((ctx) => {
+				seen.push(ctx.intent.cascade);
+				return ctx;
+			}),
+		});
+		const rels = ['posts'];
+		const del = hooked.delete('users').where(eq('id', 1)).cascade(rels);
+		rels.length = 0;
+		expect(del.dump().intent.cascade).toEqual(['posts']);
+		await del.execute();
+		expect(seen).toEqual([['posts']]);
+		expect(compiled.at(-1).intent.cascade).toEqual(['posts']);
+	});
+
+	it('keeps returning, batchSet and conflict arguments as given', async () => {
+		const { adapter, compiled } = makeRecordingAdapter([{ id: 7 }]);
+		const orm = createOrm({ schema: testSchema, adapter });
+		const withReturning = (build) => {
+			const cols = ['id'];
+			const builder = build().returning(cols);
+			cols.length = 0;
+			return builder;
+		};
+
+		const builders = [
+			withReturning(() => orm.insert('users').values({ name: 'a' })),
+			withReturning(() =>
+				orm.update('users').set({ name: 'a' }).where(eq('id', 1)),
+			),
+			withReturning(() => orm.delete('users').where(eq('id', 1))),
+			withReturning(() =>
+				orm
+					.upsert('users')
+					.values({ id: 1, name: 'a' })
+					.onConflict(['id'])
+					.doNothing(),
+			),
+		];
+		for (const builder of builders) {
+			await expect(builder.execute()).resolves.toEqual([{ id: 7 }]);
+			expect(compiled.at(-1).intent.returning).toEqual(['id']);
+		}
+
+		const match = ['id'];
+		const rows = [
+			{ id: 1, name: 'a' },
+			{ id: 2, name: 'b' },
+		];
+		const batch = orm.update('users').batchSet(match, rows);
+		rows[0].name = 'changed';
+		rows.push({ id: 3, name: 'c' });
+		match.push('name');
+		await batch.execute();
+		expect(compiled.at(-1).intent.matchColumns).toEqual(['id']);
+		expect(compiled.at(-1).intent.updates).toEqual([
+			{ id: 1, name: 'a' },
+			{ id: 2, name: 'b' },
+		]);
+
+		const cols = ['id'];
+		const doUpdateSet = { name: 'x' };
+		const upsert = orm
+			.upsert('users')
+			.values({ id: 1, name: 'a' })
+			.onConflict(cols)
+			.doUpdate(doUpdateSet);
+		cols.push('name');
+		doUpdateSet.email = 'added';
+		await upsert.execute();
+		expect(compiled.at(-1).intent.onConflict).toEqual({ columns: ['id'] });
+		expect(compiled.at(-1).intent.action.set).toEqual({ name: 'x' });
+	});
+
+	it('keeps the conditions of and() and or() arrays as given', async () => {
+		const { adapter, compiled } = makeRecordingAdapter();
+		const orm = createOrm({ schema: testSchema, adapter });
+
+		const orConds = [eq('id', 1)];
+		const update = orm.update('users').set({ name: 'n' }).where(or(orConds));
+		await update.execute();
+		orConds.push(eq('id', 2));
+		await update.execute();
+
+		const andConds = [eq('id', 1)];
+		const del = orm.delete('users').where(and(andConds));
+		await del.execute();
+		andConds.push(eq('id', 2));
+		await del.execute();
+
+		expect(compiled.map((c) => whereValues(c.intent.where))).toEqual([
+			[1],
+			[1],
+			[1],
+			[1],
+		]);
+	});
+});
+
+describe('row copies keep every column', () => {
+	it('keeps a column named __proto__ as a column', async () => {
+		const protoSchema = schema({
+			t: JSON.parse('{"id":"integer","__proto__":"string"}'),
+		});
+		const { adapter, compiled } = makeRecordingAdapter();
+		const orm = createOrm({ schema: protoSchema, adapter });
+		const row = JSON.parse('{"id":1,"__proto__":"x"}');
+
+		await orm.insert('t').values(row).execute();
+
+		expect(Object.keys(compiled.at(-1).intent.values[0])).toEqual([
+			'id',
+			'__proto__',
+		]);
+		expect(
+			Object.getOwnPropertyDescriptor(
+				compiled.at(-1).intent.values[0],
+				'__proto__',
+			)?.value,
+		).toBe('x');
+	});
+});

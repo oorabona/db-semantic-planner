@@ -10,7 +10,7 @@
  * - RETURNING clause for all mutations
  */
 
-import { isSqlRaw } from '@dbsp/core';
+import { InvalidOperationError, isSqlRaw } from '@dbsp/core';
 import {
 	isParamIntent,
 	type MutationReturningItem,
@@ -914,6 +914,11 @@ export function compileUpsertFrom(
 				.map(sourceColumnPair)
 				.filter(({ target }) => !conflictColumns.includes(target))
 		: [];
+	if (updateColumns.length === 0)
+		throw new InvalidOperationError(
+			'upsert',
+			'upsert-from has nothing to update: every column this statement inserts is a conflict column; for rows without conflicts use insert-from with a source projecting the target columns, or the fluent builder with doNothing()',
+		);
 
 	const onConflictTargetList: Node[] = updateColumns.map(
 		({ target: dbCol }) => {
