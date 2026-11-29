@@ -733,6 +733,52 @@ describe('NQL bind CTE identifier injection defense', () => {
 		expect(params).toEqual([1, 2]);
 	});
 
+	it('binds the json cells of a runtime binding as JSON text (#1171)', () => {
+		const docs = schema({
+			docs: {
+				id: { type: 'integer', primaryKey: true },
+				jb: { type: 'jsonb', nullable: true },
+				j: { type: 'json', dbType: 'json', nullable: true },
+			},
+		}).model;
+		const compiled = compile(
+			"insert into docs set id = 1, jb = '[]', j = '[]' | select jb, j | bind ins\nins | select jb, j",
+			docs,
+		);
+		if (!compiled.success || !compiled.ast)
+			throw new Error('NQL compilation failed');
+		const bundle: CompiledNqlQuery = {
+			...compiled.ast,
+			runtimeBindings: new Map([
+				[
+					'ins',
+					{
+						columns: ['jb', 'j'],
+						rows: [
+							{ jb: [], j: [1, 2] },
+							{ jb: 'a', j: { a: [1] } },
+							{ jb: 5, j: null },
+						],
+					},
+				],
+			]),
+		};
+		const result = createPgCompileOnlyAdapter().compile(bundle, {
+			model: docs,
+		});
+		expect(result.sql).toBe(
+			'WITH ins(jb, j) AS (SELECT NULL::jsonb AS jb, NULL::json AS j WHERE false UNION ALL VALUES (CAST($1 AS jsonb), CAST($2 AS json)), (CAST($3 AS jsonb), CAST($4 AS json)), (CAST($5 AS jsonb), CAST($6 AS json))) SELECT ins.jb, ins.j FROM ins',
+		);
+		expect(result.parameters).toEqual([
+			'[]',
+			'[1,2]',
+			'"a"',
+			'{"a":[1]}',
+			'5',
+			null,
+		]);
+	});
+
 	it('anchors read snapshot runtime bindings on the binding query source table', () => {
 		const bundle: CompiledNqlQuery = {
 			query: {
@@ -1613,6 +1659,7 @@ describe('NQL bind CTE identifier injection defense', () => {
 			'timestamp with time zone',
 		],
 		['integer[]', [1, 2, 3], 'integer[]'],
+		['jsonb[]', [{ a: 1 }], 'jsonb[]'],
 	])(
 		'accepts legitimate runtime binding cast type "%s"',
 		(typeName, value, castType) => {

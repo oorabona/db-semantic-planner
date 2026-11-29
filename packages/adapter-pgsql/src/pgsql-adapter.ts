@@ -140,6 +140,7 @@ import {
 	type IntrospectionOptions,
 	introspectWithExecutor as introspectDb,
 } from './introspection.js';
+import { isCatalogJsonTypeName } from './json-array-cells.js';
 import { createParamRef } from './param-ref.js';
 import type { PgPhysicalModel } from './physical-model/index.js';
 import { getPostgresqlCapabilitiesTargetVersion } from './postgresql-capabilities.js';
@@ -2023,9 +2024,22 @@ function runtimeBindingCteNode(
 	const valuesLists: Node[] = binding.rows.map((row) => ({
 		List: {
 			items: binding.columns.map((column, columnIndex) => {
-				parameters.push(row[column]);
-				const paramRef = createParamRef(nextParam++);
 				const pgType = rowTypes[columnIndex];
+				const value = row[column];
+				// The driver decoded a returned json/jsonb cell into its JSON value
+				// (an array, a string, …); bind it back as JSON text, or the driver
+				// would send an array as a PostgreSQL array (#1171). This reads the
+				// value pg's default json/jsonb parsers return; an array type such as
+				// jsonb[] keeps its PostgreSQL array.
+				parameters.push(
+					pgType !== undefined &&
+						isCatalogJsonTypeName(pgType) &&
+						value !== null &&
+						value !== undefined
+						? JSON.stringify(value)
+						: value,
+				);
+				const paramRef = createParamRef(nextParam++);
 				return pgType === undefined
 					? paramRef
 					: runtimeBindingCast(paramRef, pgType);
