@@ -439,9 +439,37 @@ export async function planConvergeIndexWork(input: {
 }
 
 /**
+ * The definition fields the schema comparison cannot see. A declared index
+ * whose proof differs in these fields only would otherwise stay unrecorded and
+ * unreported.
+ */
+const HIDDEN_DEFINITION_FIELDS = [
+	['collationOids', 'a key collation'],
+	['opclassOids', 'an operator class'],
+	['opclassOptions', 'operator-class parameters'],
+] as const;
+
+function hiddenDefinitionDifference(
+	proof: PgIndexDefinitionProof,
+): string | undefined {
+	if (proof.kind !== 'differs' || proof.differingFields.length === 0)
+		return undefined;
+	const hidden = new Map<string, string>(HIDDEN_DEFINITION_FIELDS);
+	if (!proof.differingFields.every((field) => hidden.has(field)))
+		return undefined;
+	return HIDDEN_DEFINITION_FIELDS.filter(([field]) =>
+		proof.differingFields.includes(field),
+	)
+		.map(([, label]) => label)
+		.join(', ');
+}
+
+/**
  * D2a: declared, unowned, valid indexes on managed tables with no ledger event
  * of their own whose definition proof matches the model. Runs after the
- * existing table guards, so an absent or unmanaged table refuses first.
+ * existing table guards, so an absent or unmanaged table refuses first. The
+ * first such index whose proof differs only in fields the comparison cannot
+ * see refuses the call.
  */
 export async function planDeclaredIndexAdoptions(input: {
 	readonly client: Queryable;
@@ -453,6 +481,7 @@ export async function planDeclaredIndexAdoptions(input: {
 	readonly createdTables: ReadonlySet<string>;
 	/** Adoptions the removal planning already chose; returned merged and sorted. */
 	readonly dropAdoptions: readonly PlannedIndexAdoption[];
+	readonly refuse: ConvergeIndexRefusal;
 }): Promise<readonly PlannedIndexAdoption[]> {
 	const { client, database, schema, model } = input;
 	const declaredAdoptions: PlannedIndexAdoption[] = [];
@@ -491,6 +520,13 @@ export async function planDeclaredIndexAdoptions(input: {
 				name,
 				expected: index,
 			});
+			const hidden = hiddenDefinitionDifference(proof);
+			if (hidden !== undefined)
+				throw input.refuse(
+					'unsupported-change',
+					[],
+					`converge refuses index ${text(name)} on ${text(table.name)}: its live definition differs from its declaration in ${hidden}; recreate it as declared`,
+				);
 			if (proof.kind !== 'match') continue;
 			declaredAdoptions.push({ table: table.name, index, address });
 		}

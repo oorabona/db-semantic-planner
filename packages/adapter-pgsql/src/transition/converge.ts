@@ -2322,6 +2322,7 @@ export async function convergePgPhysical(
 						.map((change) => change.table),
 				),
 				dropAdoptions: removalPlan.adoptions,
+				refuse: (kind, changes, detail) => refusal(kind, changes, detail),
 			}),
 		};
 		let plannedApplicationSteps: Awaited<

@@ -446,6 +446,50 @@ async function prePortSymbols(
 	return target;
 }
 
+/**
+ * An adopted `symbols` whose listed indexes have no ledger record and were
+ * recreated by `recreate` (`$SCHEMA` stands for the schema). `original` builds
+ * the index the adoption sees when its declared form is not a plain column list.
+ */
+async function adoptedSymbolsWith(
+	indexes: readonly { readonly name: string; readonly columns: string[] }[],
+	recreate: readonly string[],
+	original?: string,
+): Promise<string> {
+	const target = await indexSchema();
+	const pool = await getTestPool();
+	await pool.query(createSymbolsSql(target));
+	if (original !== undefined)
+		await pool.query(original.replaceAll('$SCHEMA', target));
+	else
+		for (const index of indexes)
+			await pool.query(
+				`CREATE INDEX ${index.name} ON "${target}".symbols (${index.columns.join(', ')})`,
+			);
+	await convergePg(pool, model([symbolsTable([...indexes])]), {
+		schema: target,
+		initialize: 'adopt-existing',
+	});
+	for (const index of indexes) {
+		await deleteIndexChain(target, index.name);
+		await pool.query(`DROP INDEX "${target}".${index.name}`);
+	}
+	for (const statement of recreate)
+		await pool.query(statement.replaceAll('$SCHEMA', target));
+	return target;
+}
+
+/** A second `text_ops` operator class, in the target schema, and an index built on it. */
+async function createOtherTextOps(target: string): Promise<void> {
+	const pool = await getTestPool();
+	await pool.query(
+		`CREATE OPERATOR CLASS "${target}".text_ops FOR TYPE text USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 bttextcmp(text, text)`,
+	);
+	await pool.query(
+		`CREATE INDEX idx_other_ops ON "${target}".symbols (title "${target}".text_ops)`,
+	);
+}
+
 /** A converge-created `symbols` with the synthetic and body-hash indexes. */
 async function createdSymbols(
 	indexes: TableIR['indexes'] = [synthetic, bodyHash],
@@ -6669,43 +6713,122 @@ describe('convergePg', () => {
 			});
 		});
 
-		it('keeps an index differing only in collation unrecorded and refuses its removal', async () => {
+		it('refuses a declared index whose live key collation differs', async () => {
 			const pool = await getTestPool();
 			const titled = { name: 'idx_symbols_title', columns: ['title'] };
-			const collated = async () => {
-				const target = await indexSchema();
-				await pool.query(createSymbolsSql(target));
-				await pool.query(
-					`CREATE INDEX ${titled.name} ON "${target}".symbols (title)`,
-				);
-				await convergePg(pool, model([symbolsTable([titled])]), {
-					schema: target,
-					initialize: 'adopt-existing',
-				});
-				await deleteIndexChain(target, titled.name);
-				await pool.query(`DROP INDEX "${target}".${titled.name}`);
-				await pool.query(
-					`CREATE INDEX ${titled.name} ON "${target}".symbols (title COLLATE "C")`,
-				);
-				return target;
-			};
-			const declared = await collated();
-			await expect(
-				convergePg(pool, model([symbolsTable([titled])]), { schema: declared }),
-			).resolves.toEqual({ kind: 'no-drift', applied: [] });
-			expect(await indexEvents(declared, titled.name)).toEqual([]);
-
-			const removed = await collated();
-			await expect(
-				convergePg(pool, model([symbolsTable([])]), { schema: removed }),
-			).rejects.toMatchObject({
-				refusal: 'unmanaged-object',
-				detail: expect.stringContaining('its definition differs'),
+			const refusalFor = (name: string, what: string) => ({
+				refusal: 'unsupported-change',
+				changes: [],
+				detail: `converge refuses index ${name} on symbols: its live definition differs from its declaration in ${what}; recreate it as declared`,
 			});
+			const target = await adoptedSymbolsWith(
+				[titled],
+				[
+					`CREATE INDEX ${titled.name} ON "$SCHEMA".symbols (title COLLATE "C")`,
+				],
+			);
+			const oid = await liveIndexOid(target, titled.name);
+			for (const mode of ['check', 'apply'] as const) {
+				const refused = await convergePg(
+					pool,
+					model([symbolsTable([titled])]),
+					{ schema: target, mode: mode as never },
+				).then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+				expect(refused).toBeInstanceOf(PgConvergeRefusalError);
+				expect(refused).toMatchObject(
+					refusalFor(titled.name, 'a key collation'),
+				);
+			}
+			expect(await liveIndexOid(target, titled.name)).toBe(oid);
+			expect(await indexEvents(target, titled.name)).toEqual([]);
+
+			// The first index in declaration order that differs is the one named.
+			const late = { name: 'z_ix', columns: ['title'] };
+			const early = { name: 'a_ix', columns: ['body_hash'] };
+			const ordered = await adoptedSymbolsWith(
+				[late, early],
+				[
+					`CREATE INDEX z_ix ON "$SCHEMA".symbols (title COLLATE "C")`,
+					`CREATE INDEX a_ix ON "$SCHEMA".symbols (body_hash COLLATE "C")`,
+				],
+			);
+			await expect(
+				convergePg(pool, model([symbolsTable([late, early])]), {
+					schema: ordered,
+					mode: 'check',
+				}),
+			).rejects.toMatchObject(refusalFor('z_ix', 'a key collation'));
+
+			// Two hidden fields on one index, with an addition pending.
+			await pool.query('CREATE EXTENSION IF NOT EXISTS pg_trgm');
+			const trigram = {
+				name: 'idx_symbols_title_trgm',
+				columns: ['title'],
+				method: 'gist',
+				opclass: { title: 'gist_trgm_ops' },
+			};
+			const combined = await adoptedSymbolsWith(
+				[trigram],
+				[
+					`CREATE INDEX ${trigram.name} ON "$SCHEMA".symbols USING gist (title COLLATE "C" gist_trgm_ops(siglen=32))`,
+				],
+				`CREATE INDEX ${trigram.name} ON "$SCHEMA".symbols USING gist (title gist_trgm_ops)`,
+			);
+			const withNote = symbolsTable([trigram]);
+			const events = await eventCount(combined);
+			const log: string[] = [];
+			const watched = interceptingPool(async () => undefined, log);
+			try {
+				await expect(
+					convergePg(
+						watched,
+						model([
+							{
+								...withNote,
+								columns: [
+									...withNote.columns,
+									{
+										name: 'note',
+										type: 'string',
+										nullable: true,
+										originalDbType: 'text',
+									},
+								],
+							},
+						]),
+						{ schema: combined },
+					),
+				).rejects.toMatchObject(
+					refusalFor(
+						trigram.name,
+						'a key collation, operator-class parameters',
+					),
+				);
+			} finally {
+				await watched.end();
+			}
+			expect(
+				(
+					await pool.query(
+						`SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'symbols' AND column_name = 'note'`,
+						[combined],
+					)
+				).rowCount,
+			).toBe(0);
+			expect(await eventCount(combined)).toBe(events);
+			expect(await reservationCount(combined)).toBe(0);
+			expect(log.some((sql) => /CREATE TEMP TABLE/u.test(sql))).toBe(true);
+			expect(
+				log.filter((sql) =>
+					/INSERT INTO[^;]*dbsp_ledger_(event|reservation)/iu.test(sql),
+				),
+			).toEqual([]);
 		});
 
-		it('keeps a trigram index differing only in siglen unrecorded', async () => {
-			const target = await indexSchema();
+		it('refuses a declared index whose operator-class parameters differ', async () => {
 			const pool = await getTestPool();
 			await pool.query('CREATE EXTENSION IF NOT EXISTS pg_trgm');
 			const trigram = {
@@ -6714,23 +6837,215 @@ describe('convergePg', () => {
 				method: 'gist',
 				opclass: { title: 'gist_trgm_ops' },
 			};
+			const target = await adoptedSymbolsWith(
+				[trigram],
+				[
+					`CREATE INDEX ${trigram.name} ON "$SCHEMA".symbols USING gist (title gist_trgm_ops(siglen=32))`,
+				],
+				`CREATE INDEX ${trigram.name} ON "$SCHEMA".symbols USING gist (title gist_trgm_ops)`,
+			);
+			for (const mode of ['check', 'apply'] as const)
+				await expect(
+					convergePg(pool, model([symbolsTable([trigram])]), {
+						schema: target,
+						mode: mode as never,
+					}),
+				).rejects.toMatchObject({
+					refusal: 'unsupported-change',
+					detail: `converge refuses index ${trigram.name} on symbols: its live definition differs from its declaration in operator-class parameters; recreate it as declared`,
+				});
+			expect(await indexEvents(target, trigram.name)).toEqual([]);
+		});
+
+		it('refuses a declared index built on another operator class of the same name', async () => {
+			const pool = await getTestPool();
+			const target = await createdSymbols([]);
+			await createOtherTextOps(target);
+			const declared = {
+				name: 'idx_other_ops',
+				columns: ['title'],
+				opclass: { title: 'text_ops' },
+			};
+			for (const mode of ['check', 'apply'] as const)
+				await expect(
+					convergePg(pool, model([symbolsTable([declared])]), {
+						schema: target,
+						mode: mode as never,
+					}),
+				).rejects.toMatchObject({
+					refusal: 'unsupported-change',
+					detail:
+						'converge refuses index idx_other_ops on symbols: its live definition differs from its declaration in an operator class; recreate it as declared',
+				});
+			expect(await indexEvents(target, 'idx_other_ops')).toEqual([]);
+		});
+
+		it('refuses the adoption of a table whose declared index differs in a key collation', async () => {
+			const pool = await getTestPool();
+			const titled = { name: 'idx_symbols_title', columns: ['title'] };
+			const refusal = {
+				refusal: 'unsupported-change',
+				detail: `converge refuses index ${titled.name} on symbols: its live definition differs from its declaration in a key collation; recreate it as declared`,
+			};
+			const target = await indexSchema();
 			await pool.query(createSymbolsSql(target));
 			await pool.query(
-				`CREATE INDEX ${trigram.name} ON "${target}".symbols USING gist (title gist_trgm_ops)`,
+				`CREATE INDEX ${titled.name} ON "${target}".symbols (title COLLATE "C")`,
 			);
-			await convergePg(pool, model([symbolsTable([trigram])]), {
-				schema: target,
-				initialize: 'adopt-existing',
-			});
-			await deleteIndexChain(target, trigram.name);
-			await pool.query(`DROP INDEX "${target}".${trigram.name}`);
+			const desired = model([symbolsTable([titled])]);
+			for (let attempt = 0; attempt < 2; attempt++)
+				await expect(
+					convergePg(pool, desired, {
+						schema: target,
+						initialize: 'adopt-existing',
+					}),
+				).rejects.toMatchObject(refusal);
+			await expect(
+				convergePg(pool, desired, {
+					schema: target,
+					initialize: 'adopt-existing',
+					mode: 'check',
+				}),
+			).rejects.toMatchObject(refusal);
+			await expect(
+				convergePg(pool, model([symbolsTable([titled], { adopt: true })]), {
+					schema: target,
+				}),
+			).rejects.toMatchObject(refusal);
+			expect(await eventCount(target)).toBe(0);
+			expect(await reservationCount(target)).toBe(0);
+
+			// A difference that also touches the sort order is outside the rule.
+			const mixed = await indexSchema();
+			await pool.query(createSymbolsSql(mixed));
 			await pool.query(
-				`CREATE INDEX ${trigram.name} ON "${target}".symbols USING gist (title gist_trgm_ops(siglen=32))`,
+				`CREATE INDEX ${titled.name} ON "${mixed}".symbols (title COLLATE "C" DESC)`,
 			);
 			await expect(
-				convergePg(pool, model([symbolsTable([trigram])]), { schema: target }),
-			).resolves.toEqual({ kind: 'no-drift', applied: [] });
-			expect(await indexEvents(target, trigram.name)).toEqual([]);
+				convergePg(pool, desired, {
+					schema: mixed,
+					initialize: 'adopt-existing',
+				}),
+			).resolves.toEqual({ kind: 'applied', applied: ['adopt_table'] });
+			expect(await indexEvents(mixed, titled.name)).toEqual([]);
+			await expect(
+				convergePg(pool, desired, { schema: mixed, mode: 'check' }),
+			).resolves.toEqual({ kind: 'no-drift' });
+		});
+
+		it('leaves an index recreated under a recorded name unproved', async () => {
+			const pool = await getTestPool();
+			const titled = { name: 'idx_symbols_title', columns: ['title'] };
+			const target = await createdSymbols([titled]);
+			const before = await indexEvents(target, titled.name);
+			await pool.query(
+				`DROP INDEX "${target}".${titled.name}; CREATE INDEX ${titled.name} ON "${target}".symbols (title COLLATE "C")`,
+			);
+			const log: string[] = [];
+			const watched = interceptingPool(async () => undefined, log);
+			try {
+				await expect(
+					convergePg(watched, model([symbolsTable([titled])]), {
+						schema: target,
+						mode: 'check',
+					}),
+				).resolves.toEqual({ kind: 'no-drift' });
+			} finally {
+				await watched.end();
+			}
+			expect(log.length).toBeGreaterThan(0);
+			expect(log.some((sql) => /CREATE TEMP TABLE/u.test(sql))).toBe(false);
+			expect(await indexEvents(target, titled.name)).toEqual(before);
+		});
+
+		it('leaves an owned index out of the definition refusal', async () => {
+			const titled = { name: 'idx_symbols_title', columns: ['title'] };
+			const target = await adoptedSymbolsWith(
+				[titled],
+				[
+					`CREATE INDEX ${titled.name} ON "$SCHEMA".symbols (title COLLATE "C")`,
+				],
+			);
+			const log: string[] = [];
+			const watched = interceptingPool(async () => undefined, log);
+			try {
+				await expect(
+					convergePg(watched, model([symbolsTable([titled])]), {
+						schema: target,
+						mode: 'check',
+						steps: [
+							{
+								kind: 'assert' as const,
+								id: 'title-owner',
+								digest: 'v1',
+								phase: 'after-generated-ddl' as const,
+								owns: { indexes: [{ table: 'symbols', name: titled.name }] },
+								inspect: async () => 'healthy' as const,
+								apply: async () => undefined,
+							},
+						],
+					}),
+				).resolves.toEqual({ kind: 'no-drift' });
+			} finally {
+				await watched.end();
+			}
+			expect(log.length).toBeGreaterThan(0);
+			expect(log.some((sql) => /CREATE TEMP TABLE/u.test(sql))).toBe(false);
+		});
+
+		it('escapes the index name in the definition refusal', async () => {
+			const pool = await getTestPool();
+			const target = await createdSymbols([]);
+			const name = 'idx_title\ncontinued';
+			await pool.query(
+				`CREATE INDEX "${name}" ON "${target}".symbols (title COLLATE "C")`,
+			);
+			const logical = createPgPhysicalModel({
+				mode: 'logical',
+				model: model([symbolsTable([])]),
+				schema: target,
+			});
+			const physical = createPgPhysicalModel({
+				mode: 'physical',
+				model: model([
+					{
+						...logical.model.getTable('symbols')!,
+						indexes: [{ name, columns: ['title'] }],
+					},
+				]),
+				schema: target,
+			});
+			const refused = await convergePhysicalPg(pool, physical, {
+				mode: 'check',
+			}).then(
+				() => undefined,
+				(error: unknown) => error as { refusal?: string; detail?: string },
+			);
+			expect(refused?.refusal).toBe('unsupported-change');
+			expect(refused?.detail).toBe(
+				'converge refuses index idx_title\\ncontinued on symbols: its live definition differs from its declaration in a key collation; recreate it as declared',
+			);
+		});
+
+		it('records a declared index that is its table replica identity', async () => {
+			const pool = await getTestPool();
+			const identity = {
+				name: 'idx_symbols_file_unique',
+				columns: ['file_id'],
+				unique: true,
+			};
+			const target = await createdSymbols([]);
+			await pool.query(
+				`CREATE UNIQUE INDEX ${identity.name} ON "${target}".symbols (file_id); ALTER TABLE "${target}".symbols REPLICA IDENTITY USING INDEX ${identity.name}`,
+			);
+			const checked = await convergePg(
+				pool,
+				model([symbolsTable([identity])]),
+				{ schema: target, mode: 'check' },
+			);
+			expect(checked.kind).toBe('would-apply');
+			if (checked.kind !== 'would-apply') return;
+			expect(checked.steps.map((step) => step.kind)).toEqual(['adopt_index']);
 		});
 
 		it('does not take over an index recreated over an absent record', async () => {
@@ -6936,11 +7251,9 @@ describe('convergePg', () => {
 			const target = await indexSchema();
 			const pool = await getTestPool();
 			await pool.query(createSymbolsSql(target));
+			await createOtherTextOps(target);
 			await pool.query(
-				`CREATE OPERATOR CLASS "${target}".text_ops FOR TYPE text USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 bttextcmp(text, text)`,
-			);
-			await pool.query(
-				`CREATE INDEX idx_other_ops ON "${target}".symbols (title "${target}".text_ops); CREATE INDEX idx_default_ops ON "${target}".symbols (title)`,
+				`CREATE INDEX idx_default_ops ON "${target}".symbols (title); ALTER TABLE "${target}".symbols ALTER COLUMN title SET NOT NULL; CREATE UNIQUE INDEX idx_identity_c ON "${target}".symbols (title COLLATE "C"); ALTER TABLE "${target}".symbols REPLICA IDENTITY USING INDEX idx_identity_c`,
 			);
 			const client = await pool.connect();
 			try {
@@ -6955,7 +7268,10 @@ describe('convergePg', () => {
 							opclass: { title: 'text_ops' },
 						},
 					}),
-				).resolves.toMatchObject({ kind: 'differs' });
+				).resolves.toMatchObject({
+					kind: 'differs',
+					differingFields: ['opclassOids'],
+				});
 				await expect(
 					provePgIndexDefinition(client, {
 						schema: target,
@@ -6964,6 +7280,32 @@ describe('convergePg', () => {
 						expected: { name: 'idx_default_ops', columns: ['title'] },
 					}),
 				).resolves.toMatchObject({ kind: 'match' });
+				// The replica-identity flag is a table setting, not a definition field.
+				await expect(
+					provePgIndexDefinition(client, {
+						schema: target,
+						table: 'symbols',
+						name: 'idx_identity_c',
+						expected: {
+							name: 'idx_identity_c',
+							columns: ['title'],
+							unique: true,
+						},
+					}),
+				).resolves.toMatchObject({
+					kind: 'differs',
+					differingFields: ['collationOids'],
+				});
+				// An index on another table than the expected one lists no field.
+				await expect(
+					provePgIndexDefinition(client, {
+						schema: target,
+						table: 'symbols',
+						name: 'idx_default_ops',
+						expected: { name: 'idx_default_ops', columns: ['title'] },
+						relationOid: '1',
+					}),
+				).resolves.toMatchObject({ kind: 'differs', differingFields: [] });
 			} finally {
 				client.release();
 			}
