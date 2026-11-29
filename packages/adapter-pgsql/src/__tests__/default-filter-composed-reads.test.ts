@@ -6,17 +6,21 @@ import {
 	every,
 	exists,
 	exprRef,
+	fn,
+	gt,
 	inSubquery,
 	isNull,
 	planRecursive,
+	RawCteQueryBuilder,
 	rawExists,
 	ref,
 	schema,
 	some,
 	subquery,
 } from '@dbsp/core';
+import { getRelationalReadPolicy } from '@dbsp/core/internal';
 import type { RecursiveIntent } from '@dbsp/types';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
 const db = schema(
@@ -994,8 +998,7 @@ describe('a table whose physical name a CTE captures (#1184)', () => {
 						o
 							.select('posts')
 							.where(
-								subquery('userProfiles')
-									.max('id').toWhereIntent('id', 'eq'),
+								subquery('userProfiles').max('id').toWhereIntent('id', 'eq'),
 							),
 					),
 			};
@@ -1067,5 +1070,257 @@ describe('a table whose physical name a CTE captures (#1184)', () => {
 		).toBe(
 			'WITH RECURSIVE "userProfiles" AS (SELECT user_profiles.id FROM user_profiles UNION SELECT "userProfiles".id FROM "userProfiles") SELECT "userProfiles".* FROM "userProfiles"',
 		);
+	});
+});
+
+describe('an issued query keeps what its builder decided (#1153)', () => {
+	const tables = schema(
+		{
+			users: {
+				id: { type: 'integer', primaryKey: true },
+				active: 'boolean',
+			},
+			nodes: {
+				id: { type: 'integer', primaryKey: true },
+				parentId: ref('nodes', {
+					nullable: true,
+					roles: { parent: 'parent', children: 'children' },
+				}),
+			},
+			posts: {
+				id: { type: 'integer', primaryKey: true },
+				title: 'text',
+				authorId: ref('users', { as: 'author' }),
+				editorId: ref('users', { as: 'editor' }),
+			},
+		},
+		undefined,
+		{ defaultFilters: { users: eq('active', true) } },
+	);
+	const local = createOrm({ schema: tables, adapter });
+	const IDS = 'AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id))';
+
+	it('plans an include on a CTE root with the strategy the planner decides', () => {
+		expect(
+			dumped(
+				local
+					.withCte('nodes')
+					.fromUnnest({ id: [1], parentId: [1] })
+					.query(local.select('nodes').include('parent')),
+			),
+		).toEqual({
+			sql: 'WITH nodes AS (SELECT t.id AS id, t."parentId" AS "parentId" FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS t(id, "parentId")) SELECT nodes.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', __t__.id, \'parentId\', __t__."parentId") ORDER BY __t__.id ASC NULLS LAST) FROM nodes AS __t__ WHERE __t__.id = nodes."parentId"), \'[]\'::json) AS parent_json FROM nodes',
+			params: [[1], [1]],
+		});
+	});
+
+	it('keeps the include strategy of its plan options when compiled under another CTE', () => {
+		const issued = local
+			.withCte('ids')
+			.fromUnnest({ id: [1] })
+			.query(
+				local
+					.select('posts')
+					.include('author')
+					.withPlanOptions({ defaultIncludeStrategy: 'join' }),
+			)
+			.buildIntent();
+		const compiled = adapter.compileCteQuery(
+			{ ...issued, ctes: [{ ...issued.ctes[0]!, name: 'keys' }] },
+			{ model: tables.model },
+		);
+		expect([compiled.sql, compiled.parameters]).toEqual([
+			`WITH keys ${IDS} SELECT posts.*, author.id AS "author.id", author.active AS "author.active", author.id AS __dbsp_presence_author FROM posts JOIN users AS author ON posts."authorId" = author.id AND author.active = $2`,
+			[[1], true],
+		]);
+	});
+
+	it('keeps its relation hint on a VALUES root under a CTE', () => {
+		expect(
+			dumped(
+				local
+					.withCte('ids')
+					.fromUnnest({ id: [1] })
+					.query(
+						local
+							.from(
+								batchValues(
+									[[1], [2], [3]],
+									['id', 'authorId', 'editorId'],
+									['int4', 'int4', 'int4'],
+									{ alias: 'posts' },
+								),
+							)
+							.withRelationHint('users', 'author')
+							.include('users', { join: 'left' }),
+					),
+			),
+		).toEqual({
+			sql: `WITH ids ${IDS} SELECT posts.*, author.id AS "author.id", author.active AS "author.active", author.id AS __dbsp_presence_author FROM unnest(CAST($2 AS int4[]), CAST($3 AS int4[]), CAST($4 AS int4[])) AS posts(id, "authorId", "editorId") LEFT JOIN users AS author ON posts."authorId" = author.id AND author.active = $2`,
+			params: [[1], true, [1], [2], [3]],
+		});
+	});
+
+	it('keeps a condition written with the same object as the default filter', () => {
+		const filter = gt('score', fn('random'));
+		const scored = createOrm({
+			schema: schema(
+				{
+					users: {
+						id: { type: 'integer', primaryKey: true },
+						score: 'integer',
+					},
+				},
+				undefined,
+				{ defaultFilters: { users: filter } },
+			),
+			adapter,
+		});
+		expect(
+			dumped(
+				scored
+					.withCte('ids')
+					.fromUnnest({ id: [1] })
+					.query(scored.select('users').where(filter)),
+			),
+		).toEqual({
+			sql: `WITH ids ${IDS} SELECT users.* FROM users WHERE users.score > random() AND users.score > random()`,
+			params: [[1]],
+		});
+	});
+
+	it('reuses the stored plan outside any CTE scope and plans through the issuer inside one', () => {
+		const leaf = () => local.select('posts').where(eq('id', 1));
+		const calls = (intent: Parameters<typeof getRelationalReadPolicy>[0]) => {
+			const entry = getRelationalReadPolicy(intent);
+			if (!entry?.planIn) throw new Error('the intent carries no planIn');
+			return vi.spyOn(
+				entry as { planIn: NonNullable<typeof entry.planIn> },
+				'planIn',
+			);
+		};
+		const union = leaf().union(leaf());
+		const left = calls(union.intent.left as never);
+		union.dump();
+		expect(left).not.toHaveBeenCalled();
+
+		const issued = local
+			.withCte('ids')
+			.fromUnnest({ id: [1] })
+			.query(leaf())
+			.buildIntent();
+		const inScope = calls(issued.query);
+		adapter.compileCteQuery(issued, { model: tables.model });
+		expect(inScope).toHaveBeenCalledTimes(1);
+	});
+
+	it('registers no policy for a raw CTE builder without a model: the compile options filter it', () => {
+		const branches = local
+			.recursive('w', {
+				base: local.select('posts').columns(['id']),
+				step: local.select('w' as never).columns(['id']),
+				maxDepth: 2,
+			})
+			.buildIntent().ctes[0]!;
+		const intent = new RawCteQueryBuilder('w', branches as never, adapter)
+			.where(rawExists(subquery('users').select('id')))
+			.buildIntent();
+		expect(getRelationalReadPolicy(intent.query)).toBeUndefined();
+		const compiled = adapter.compileCteQuery(intent, {
+			model: tables.model,
+			defaultFilters: tables.defaultFilters,
+		});
+		expect([compiled.sql, compiled.parameters]).toEqual([
+			'WITH RECURSIVE w AS (SELECT posts.id FROM posts UNION ALL SELECT w.id FROM w WHERE depth < $1) SELECT w.* FROM w WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE users_sq.active = $2)',
+			[2, true],
+		]);
+	});
+
+	describe('read bodies nested in an NQL mutation', () => {
+		it('reads a binding named in the WHERE', () => {
+			const dump = local.nql`posts | select id | bind p
+update posts set title = 'x' where id in (p)`.dump();
+			expect(dump.sql).toBe(
+				'WITH p AS (SELECT posts.id FROM posts) UPDATE posts SET title = $1 WHERE posts.id = ANY (SELECT p_subq_0.id FROM p AS p_subq_0)',
+			);
+		});
+		const snake = createPgCompileOnlyAdapter({ dbCasing: 'snake_case' });
+		const profiles = createOrm({
+			schema: schema({
+				userProfiles: { id: { type: 'integer', primaryKey: true } },
+				posts: { id: { type: 'integer', primaryKey: true }, title: 'text' },
+			}),
+			adapter: snake,
+		});
+		const update = (o: typeof profiles) =>
+			o.nql`posts | select id | bind user_profiles
+update posts set title = 'x' where id in (userProfiles | select id)`;
+		it('refuses a table whose physical name the binding captures, without a schema', () => {
+			expect(() => update(profiles).dump()).toThrowError(
+				new Error(
+					"Declared table 'userProfiles' emits as 'user_profiles', which is shadowed by bind or CTE 'user_profiles' in scope.",
+				),
+			);
+		});
+		it('reads the qualified table with a schema', () => {
+			const dump = update(profiles.withSchema('probe')).dump();
+			expect(dump.sql).toBe(
+				'WITH user_profiles AS (SELECT posts.id FROM probe.posts) UPDATE probe.posts SET title = $1 WHERE posts.id = ANY (SELECT "userProfiles_subq_0".id FROM probe.user_profiles AS "userProfiles_subq_0")',
+			);
+		});
+	});
+});
+
+describe('a qualifier that names a CTE shadowing a filtered table (#1153)', () => {
+	const local = createOrm({
+		schema: schema(
+			{
+				seeds: {
+					id: { type: 'integer', primaryKey: true },
+					parentId: { type: 'integer', nullable: true },
+				},
+				categories: {
+					id: { type: 'integer', primaryKey: true },
+					parentId: ref('categories', {
+						nullable: true,
+						roles: { parent: 'parent', children: 'categories' },
+					}),
+				},
+			},
+			undefined,
+			{ defaultFilters: { categories: eq('id', 9) } },
+		),
+		adapter,
+	});
+	const qualified = () =>
+		eq('id', subquery('categories').where(eq('categories.id', 2)).max('id'));
+	it('compiles in the outer query of a raw recursive CTE, with no filter on the CTE', () => {
+		expect(
+			dumped(
+				local
+					.recursive('categories', {
+						base: local.select('seeds'),
+						step: local.select('categories'),
+						unionAll: false,
+					})
+					.where(qualified()),
+			),
+		).toEqual({
+			sql: 'WITH RECURSIVE categories AS (SELECT seeds.* FROM seeds UNION SELECT categories.* FROM categories) SELECT categories.* FROM categories WHERE categories.id = (SELECT max(categories_1.id) FROM categories AS categories_1 WHERE categories_1.id = $1)',
+			params: [2],
+		});
+	});
+	it('compiles under a withCte of that name, with no filter on the CTE', () => {
+		expect(
+			dumped(
+				local
+					.withCte('categories')
+					.fromUnnest({ id: [1] })
+					.query(local.select('categories').columns(['id']).where(qualified())),
+			),
+		).toEqual({
+			sql: 'WITH categories AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT categories.id FROM categories WHERE categories.id = (SELECT max(categories_1.id) FROM categories AS categories_1 WHERE categories_1.id = $2)',
+			params: [[1], 2],
+		});
 	});
 });

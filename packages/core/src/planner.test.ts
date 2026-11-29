@@ -1686,3 +1686,33 @@ describe('Semantic Planner', () => {
 		});
 	});
 });
+
+describe('recursive traversal refusals under a default filter (#1153)', () => {
+	it('refuses a custom traversal whose start table has a default filter', () => {
+		const filtered = schema(
+			{ nodes: { id: { type: 'integer', primaryKey: true } } },
+			undefined,
+			{
+				defaultFilters: {
+					nodes: { kind: 'comparison', field: 'id', operator: 'eq', value: 1 },
+				},
+			},
+		);
+		const intent = {
+			type: 'recursive',
+			cteName: 'walk',
+			start: { from: 'nodes', nodeIdExpr: { kind: 'column', name: 'id' } },
+			traversal: { kind: 'custom' },
+			maxDepth: 2,
+		} as RecursiveIntent;
+		expect(() =>
+			planRecursive(intent, filtered.model, {
+				defaultFilters: filtered.defaultFilters,
+			}),
+		).toThrowError(
+			new Error(
+				"Default filter for table 'nodes' is not supported at recursive.traversal.custom.",
+			),
+		);
+	});
+});
