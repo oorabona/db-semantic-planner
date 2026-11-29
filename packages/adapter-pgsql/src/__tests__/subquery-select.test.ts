@@ -1727,7 +1727,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 		// The count reads the target list the body emits, not the intent.
 		const single = (o: Orm) =>
 			o.select('singles' as never) as unknown as ReturnType<Orm['select']>;
-		/** A pseudoColumn emits no target of its own in a body. */
+		/** A pseudoColumn is refused at planning, whatever the includes (#1044). */
 		const pseudo = {
 			kind: 'pseudoColumn',
 			traversal: 'parent',
@@ -1750,16 +1750,22 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 		it.each(configs)('R1 empty-columns-two-column-table (%s)', (_name, o) => {
 			expect(() => projected(o, body(tag(o).columns([])))).toThrow(refusal(2));
 		});
+		const pseudoRefusal =
+			"Pseudo-column projection 'p' is not compiled; read the related rows with include() or a recursive traversal instead.";
+		// plan() alone: the planner refuses before the adapter, whose handler
+		// throws the same message.
+		const planned = (o: Orm, b: SubqueryExpression) =>
+			o
+				.select('users')
+				.columns(['id', b.asExpr('v')])
+				.plan();
 		it.each(configs)('R1 pseudo-column-and-field (%s)', (_name, o) => {
-			expect(
-				projected(o, tagsOf([pseudo, { kind: 'column', column: 'id' }])),
-			).toEqual({
-				sql: 'SELECT users.id, (SELECT tags.id FROM tags LIMIT 1) AS v FROM users',
-				params: [],
-			});
+			expect(() =>
+				planned(o, tagsOf([pseudo, { kind: 'column', column: 'id' }])),
+			).toThrow(pseudoRefusal);
 		});
 		it.each(configs)('R1 pseudo-column-alone (%s)', (_name, o) => {
-			expect(() => projected(o, tagsOf([pseudo]))).toThrow(refusal(2));
+			expect(() => planned(o, tagsOf([pseudo]))).toThrow(pseudoRefusal);
 		});
 	});
 
@@ -3492,5 +3498,271 @@ users | select id, (posts | select count(*)) as n`.dump() as {
 	];
 	it.each(cases)('%s', (_name, run, want) => {
 		expect(result(run, want)).toEqual(want);
+	});
+});
+
+describe('toWhereIntent scalar bodies project one column (#1093)', () => {
+	const db = schema({
+		users: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+		posts: {
+			id: { type: 'integer', primaryKey: true },
+			title: 'text',
+			authorId: ref('users', { as: 'author', inverse: 'posts' }),
+		},
+	});
+	const o = createOrm({
+		schema: db,
+		adapter: createPgCompileOnlyAdapter({ model: db.model }),
+		suppressDxWarnings: true,
+	});
+	const reason = (why: string) =>
+		`scalar subquery with ${why} (scalar subquery must project exactly one column — select one field or one aggregate) is not supported.`;
+	const compare = (body: QueryIntent) =>
+		new SubqueryExpression(body).toWhereIntent('id', 'eq');
+	const refusals: readonly [string, QueryIntent, string][] = [
+		[
+			'empty fields list',
+			{
+				type: 'select',
+				from: 'posts',
+				select: { type: 'fields', fields: [] },
+				limit: 1,
+			},
+			'empty fields list',
+		],
+		[
+			'non-string field',
+			{
+				type: 'select',
+				from: 'posts',
+				select: {
+					type: 'fields',
+					fields: [{ a: 1 }] as unknown as string[],
+				},
+				limit: 1,
+			},
+			'non-string field element (object)',
+		],
+		[
+			'undefined field',
+			{
+				type: 'select',
+				from: 'posts',
+				select: {
+					type: 'fields',
+					fields: [undefined] as unknown as string[],
+				},
+				limit: 1,
+			},
+			'non-string field element (undefined)',
+		],
+		[
+			'empty field name',
+			{
+				type: 'select',
+				from: 'posts',
+				select: { type: 'fields', fields: [''] },
+			},
+			'an empty field name',
+		],
+		[
+			'star field',
+			{
+				type: 'select',
+				from: 'posts',
+				select: { type: 'fields', fields: ['*'] },
+			},
+			"a '*' field",
+		],
+		[
+			'qualified star field',
+			{
+				type: 'select',
+				from: 'posts',
+				select: { type: 'fields', fields: ['posts.*'] },
+			},
+			"a '*' field",
+		],
+		[
+			'empty aggregate list',
+			{
+				type: 'select',
+				from: 'posts',
+				select: { type: 'aggregate', aggregates: [] },
+			},
+			'empty aggregate list',
+		],
+		[
+			'aggregate beside fields',
+			{
+				type: 'select',
+				from: 'posts',
+				select: {
+					type: 'aggregate',
+					fields: ['id'],
+					aggregates: [{ function: 'count' }],
+				},
+			},
+			'aggregate projection beside fields [id]',
+		],
+	];
+	it.each(refusals)(
+		'refuses a toWhereIntent scalar body that does not project one column: %s',
+		(_name, body, why) => {
+			expect(() => o.select('users').where(compare(body)).dump()).toThrow(
+				reason(why),
+			);
+		},
+	);
+	it('refuses the same body in a mutation WHERE', () => {
+		const body = refusals.find(
+			([name]) => name === 'aggregate beside fields',
+		)![1];
+		expect(() => o.delete('posts').where(compare(body)).dump()).toThrow(
+			reason('aggregate projection beside fields [id]'),
+		);
+	});
+	it.each([
+		[
+			'update-set-case',
+			(body: QueryIntent) =>
+				o
+					.update('posts')
+					.set({
+						title: caseWhen(compare(body), literal('a')).else(literal('b')),
+					})
+					.where(eq('id', 1))
+					.dump(),
+		],
+		[
+			'insert-value-subquery',
+			(body: QueryIntent) =>
+				o
+					.insert('posts')
+					.values({
+						id: 1,
+						title: o
+							.select('posts')
+							.where(compare(body))
+							.max('title')
+							.asExpr('m'),
+					})
+					.dump(),
+		],
+	] as const)('refuses the same body in a mutation value: %s', (_name, run) => {
+		const body = refusals.find(
+			([name]) => name === 'aggregate beside fields',
+		)![1];
+		expect(() => run(body)).toThrow(
+			reason('aggregate projection beside fields [id]'),
+		);
+	});
+	it('keeps the existsWrap refusal ahead of the new reasons', () => {
+		expect(() =>
+			o
+				.select('users')
+				.where(
+					compare({
+						type: 'select',
+						from: 'posts',
+						select: { type: 'fields', fields: [] },
+						existsWrap: true,
+					}),
+				)
+				.dump(),
+		).toThrow(
+			'existsWrap in a scalar subquery body is not supported yet (#1087).',
+		);
+		// existsWrap only suppresses the semantic reasons; the not-yet order holds.
+		expect(() =>
+			o
+				.select('users')
+				.where(
+					compare({
+						type: 'select',
+						from: 'posts',
+						select: { type: 'fields', fields: [] },
+						groupBy: ['id'],
+						existsWrap: true,
+					}),
+				)
+				.dump(),
+		).toThrow(
+			'GROUP BY in a scalar subquery body is not supported yet (#1087).',
+		);
+	});
+	it('refuses an empty aggregate operand', () => {
+		const emptyOperand =
+			'scalar subquery with an empty aggregate operand (name a column, or call count() with no argument to count rows) is not supported.';
+		expect(() =>
+			o
+				.select('users')
+				.where(subquery('posts').count('').toWhereIntent('id', 'eq'))
+				.dump(),
+		).toThrow(emptyOperand);
+		expect(() =>
+			o
+				.select('users')
+				.where(
+					compare({
+						type: 'select',
+						from: 'posts',
+						select: {
+							type: 'aggregate',
+							aggregates: [{ function: 'max', field: '' }],
+						},
+					}),
+				)
+				.dump(),
+		).toThrow(emptyOperand);
+		expect(
+			o
+				.select('users')
+				.where(subquery('posts').count().toWhereIntent('id', 'eq'))
+				.dump().sql,
+		).toBe(
+			'SELECT users.* FROM users WHERE users.id = (SELECT count(*) FROM posts AS posts_subq_0)',
+		);
+	});
+	it('keeps one-field and one-aggregate toWhereIntent bodies', () => {
+		const sql = (body: QueryIntent) => {
+			const d = o.select('users').where(compare(body)).dump();
+			return [d.sql, d.params];
+		};
+		expect(
+			sql({
+				type: 'select',
+				from: 'posts',
+				select: { type: 'fields', fields: ['authorId'] },
+				limit: 1,
+			}),
+		).toEqual([
+			'SELECT users.* FROM users WHERE users.id = (SELECT posts_subq_0."authorId" FROM posts AS posts_subq_0 LIMIT 1)',
+			[],
+		]);
+		expect(
+			sql({
+				type: 'select',
+				from: 'posts',
+				select: { type: 'aggregate', aggregates: [{ function: 'count' }] },
+			}),
+		).toEqual([
+			'SELECT users.* FROM users WHERE users.id = (SELECT count(*) FROM posts AS posts_subq_0)',
+			[],
+		]);
+		expect(
+			sql({
+				type: 'select',
+				from: 'posts',
+				select: {
+					type: 'aggregate',
+					fields: [],
+					aggregates: [{ function: 'count' }],
+				},
+			}),
+		).toEqual([
+			'SELECT users.* FROM users WHERE users.id = (SELECT count(*) FROM posts AS posts_subq_0)',
+			[],
+		]);
 	});
 });

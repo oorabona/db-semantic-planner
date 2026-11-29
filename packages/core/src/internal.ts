@@ -96,6 +96,7 @@ export type {
 } from './model-ir.js';
 export { inspectMutationRows } from './mutation-rows.js';
 export {
+	assertRecursiveEmitNotSet,
 	normalizeRecursiveIncludeOptions,
 	type PlanScope,
 	planInScope,

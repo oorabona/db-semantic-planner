@@ -22,61 +22,27 @@ success: true
 # ─────────────────────────────────────────
 # Query 5: employees | select name, title, manager.name
 # Single-hop parent traversal using custom role "manager"
-# NOTE: manager.name not yet compiled to SQL — only direct columns returned
+# A pseudo-column projection is not compiled: it is refused, never dropped
 # ─────────────────────────────────────────
 --- query: 5
-success: true
-sql.equals: SELECT employees.name, employees.title FROM hierarchy.employees
-db.output:
-| name | title |
-| --- | --- |
-| Alice | CEO |
-| Bob | VP Engineering |
-| Carol | VP Product |
-| Dave | Engineering Director |
-| Eve | Product Director |
-| Frank | Senior Engineer |
-| Grace | Engineer |
-| Heidi | Designer |
+success: false
+error.contains: Pseudo-column projection 'manager.name' is not compiled
 
 # ─────────────────────────────────────────
 # Query 6: employees | select name, manager.name, manager.manager.name
-# Chained traversal — multiple LEFT JOINs for grandparent access
-# NOTE: traversal columns not yet compiled — only employees.name returned
+# Chained traversal (grandparent): refused at its first pseudo-column
 # ─────────────────────────────────────────
 --- query: 6
-success: true
-sql.equals: SELECT employees.name FROM hierarchy.employees
-db.output:
-| name |
-| --- |
-| Alice |
-| Bob |
-| Carol |
-| Dave |
-| Eve |
-| Frank |
-| Grace |
-| Heidi |
+success: false
+error.contains: Pseudo-column projection 'manager.name' is not compiled
 
 # ─────────────────────────────────────────
 # Query 7: employees | select name, salary, manager.name, manager.title
-# Mix regular columns with multiple traversal fields
+# Mix regular columns with traversal fields: refused at its first pseudo-column
 # ─────────────────────────────────────────
 --- query: 7
-success: true
-sql.equals: SELECT employees.name, employees.salary FROM hierarchy.employees
-db.output:
-| name | salary |
-| --- | --- |
-| Alice | 250000.00 |
-| Bob | 200000.00 |
-| Carol | 190000.00 |
-| Dave | 170000.00 |
-| Eve | 160000.00 |
-| Frank | 140000.00 |
-| Grace | 120000.00 |
-| Heidi | 110000.00 |
+success: false
+error.contains: Pseudo-column projection 'manager.name' is not compiled
 
 # ─────────────────────────────────────────
 # Query 8: employees | where managerId = null | select name, title

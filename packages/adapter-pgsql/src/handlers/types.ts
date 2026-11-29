@@ -274,6 +274,25 @@ export function expressionRelationBinding(
 	qualifier: string,
 	ctx: ExpressionCompilerContext,
 ): RelationBinding {
+	return (
+		resolvedExpressionRelationBinding(qualifier, ctx) ??
+		relationBinding({
+			qualifier: queryLocal(qualifier),
+			kind: 'declared-table',
+			logicalTable: qualifier,
+		})
+	);
+}
+
+/**
+ * The scope binding a qualifier names, or `undefined` when it names none. A
+ * binding may be a visible source the query does not read (an unread CTE);
+ * callers that need a read range check `queryRanges`.
+ */
+function resolvedExpressionRelationBinding(
+	qualifier: string,
+	ctx: ExpressionCompilerContext,
+): RelationBinding | undefined {
 	const identifier = queryLocal(qualifier);
 	// A body emitted under an alias: its table's name names the body's own range.
 	if (
@@ -328,11 +347,7 @@ export function expressionRelationBinding(
 			});
 		}
 	}
-	return relationBinding({
-		qualifier: identifier,
-		kind: 'declared-table',
-		logicalTable: qualifier,
-	});
+	return undefined;
 }
 
 /** Build a qualified expression reference after resolving its relation binding. */
@@ -357,25 +372,36 @@ export function expressionUserQualifiedColumnRef(
 	qualifier: string,
 	ctx: ExpressionCompilerContext,
 ): Node {
-	if (
-		relationBindingFor(ctx.scope, queryLocal(qualifier)) === undefined &&
-		qualifier !== ctx.rootTable
-	) {
-		const sameTable = [...(ctx.scope?.bindings.values() ?? [])].filter(
-			(binding) =>
-				binding.kind === 'declared-table' && binding.logicalTable === qualifier,
-		);
-		if (sameTable.length > 1) {
-			const aliases = sameTable
-				.map((binding) => `'${identifierText(binding.qualifier)}'`)
-				.sort()
-				.join(', ');
-			throw new Error(
-				`Qualifier '${qualifier}' is ambiguous between ${aliases}.`,
-			);
-		}
-	}
+	assertQualifierNotAmbiguous(qualifier, ctx);
 	return expressionQualifiedColumnRef(column, qualifier, ctx);
+}
+
+/**
+ * Refuse a table name bound by more than one range of the scope, unless it is
+ * itself a range's name or the root's logical table.
+ */
+function assertQualifierNotAmbiguous(
+	qualifier: string,
+	ctx: ExpressionCompilerContext,
+): void {
+	if (
+		relationBindingFor(ctx.scope, queryLocal(qualifier)) !== undefined ||
+		qualifier === ctx.rootTable
+	)
+		return;
+	const sameTable = [...(ctx.scope?.bindings.values() ?? [])].filter(
+		(binding) =>
+			binding.kind === 'declared-table' && binding.logicalTable === qualifier,
+	);
+	if (sameTable.length > 1) {
+		const aliases = sameTable
+			.map((binding) => `'${identifierText(binding.qualifier)}'`)
+			.sort()
+			.join(', ');
+		throw new Error(
+			`Qualifier '${qualifier}' is ambiguous between ${aliases}.`,
+		);
+	}
 }
 
 /**
@@ -389,8 +415,43 @@ export function expressionUserQualifiedColumnRef(
 export function expressionWholeRowRef(
 	qualifier: string,
 	ctx: ExpressionCompilerContext,
+	/** Written `qualifier.*`: it must name a range the query reads. */
+	explicitStar = false,
 ): Node {
-	return sqlColumnRef(expressionRelationBinding(qualifier, ctx).qualifier);
+	// A range is addressed as `qualifier.*`, never by its bare name, which
+	// PostgreSQL would bind to a same-named column first (#1145). A name that
+	// is no range stays the bare reference the caller wrote.
+	assertQualifierNotAmbiguous(qualifier, ctx);
+	const resolved = resolvedExpressionRelationBinding(qualifier, ctx);
+	// A visible source the query does not read (an unread CTE) is no range.
+	const binding =
+		resolved !== undefined &&
+		ctx.queryRanges !== undefined &&
+		!ctx.queryRanges.some(
+			(range) =>
+				identifierText(range.qualifier) === identifierText(resolved.qualifier),
+		)
+			? undefined
+			: resolved;
+	// A range of an enclosing query, read by a correlated body, is a range too.
+	const enclosing =
+		binding === undefined
+			? (ctx.enclosingRanges ?? [])
+					.flat()
+					.find(
+						(range) =>
+							identifierText(range.qualifier) ===
+								identifierText(queryLocal(qualifier)) ||
+							(range.kind === 'declared-table' &&
+								range.logicalTable === qualifier),
+					)
+			: undefined;
+	if (enclosing !== undefined) return sqlColumnRefStar(enclosing.qualifier);
+	if (binding === undefined && explicitStar)
+		throw new Error(`Qualifier '${qualifier}' is not visible in this query.`);
+	return binding === undefined
+		? sqlColumnRef(queryLocal(qualifier))
+		: sqlColumnRefStar(binding.qualifier);
 }
 
 /** Build a qualified expression star from the current relation binding. */

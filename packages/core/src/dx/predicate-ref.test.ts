@@ -98,7 +98,7 @@ describe('predicate-branded expression primitives', () => {
 				}),
 			)
 			.dump();
-		expect(search.sql).toContain('documents @@@');
+		expect(search.sql).toContain('documents.* @@@');
 	});
 
 	it('composes predicates under AND and NOT', () => {

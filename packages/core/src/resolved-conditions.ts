@@ -1240,17 +1240,30 @@ export function resolveConditionContext(
 					syntax: 'custom',
 					operator: input.operator,
 					operands: [
-						input.operator === '@@@' && input.left.kind === 'ref'
-							? {
-									kind: 'wholeRow',
-									range: column(
-										input.left.column + '.*',
-										current,
-										ranges,
-										enclosing,
-									).range,
-								}
-							: expr(input.left),
+						// ParadeDB's `relation @@@ query` reads a whole row on its left: a
+						// bare range name or `qualifier.*`. A qualified column stays a column.
+						// `qualifier.*` always names the range; a bare name that is a
+						// HAVING aggregate alias names its aggregate first, as for every
+						// other operator. The alias is resolved once.
+						((): ResolvedExpression => {
+							if (input.operator !== '@@@' || input.left.kind !== 'ref')
+								return expr(input.left);
+							const name = input.left.column;
+							if (!name.endsWith('.*')) {
+								if (name.includes('.')) return expr(input.left);
+								const aliased = aliasExpression(name, ranges, enclosing);
+								if (aliased) return aliased;
+							}
+							return {
+								kind: 'wholeRow',
+								range: column(
+									name.endsWith('.*') ? name : `${name}.*`,
+									current,
+									ranges,
+									enclosing,
+								).range,
+							};
+						})(),
 						expr(input.right),
 					],
 				};

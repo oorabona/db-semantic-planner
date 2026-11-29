@@ -5,6 +5,8 @@ import {
 	isNull,
 	manyToMany,
 	nqlRaw,
+	plan,
+	type QueryIntent,
 	ref,
 	type SchemaDefinition,
 	schema,
@@ -253,8 +255,8 @@ const cases = [
 				"Default filter for table 'nodes' is not supported at NQL.query.select.columns[1].pseudoColumn.",
 		},
 		unfiltered: {
-			sql: 'SELECT nodes.id FROM nodes',
-			params: [],
+			error:
+				"Pseudo-column projection 'parent.name' is not compiled; read the related rows with include() or a recursive traversal instead.",
 		},
 	},
 	{
@@ -265,8 +267,8 @@ const cases = [
 				"Default filter for table 'nodes' is not supported at NQL.query.select.columns[1].pseudoColumn.",
 		},
 		unfiltered: {
-			sql: 'SELECT nodes.id FROM nodes',
-			params: [],
+			error:
+				"Pseudo-column projection 'children.name' is not compiled; read the related rows with include() or a recursive traversal instead.",
 		},
 	},
 	{
@@ -277,8 +279,8 @@ const cases = [
 				"Default filter for table 'nodes' is not supported at NQL.query.select.columns[1].pseudoColumn.",
 		},
 		unfiltered: {
-			sql: 'SELECT nodes.id FROM nodes',
-			params: [],
+			error:
+				"Pseudo-column projection 'ascendant.name' is not compiled; read the related rows with include() or a recursive traversal instead.",
 		},
 	},
 	{
@@ -289,8 +291,8 @@ const cases = [
 				"Default filter for table 'nodes' is not supported at NQL.query.select.columns[1].pseudoColumn.",
 		},
 		unfiltered: {
-			sql: 'SELECT nodes.id FROM nodes',
-			params: [],
+			error:
+				"Pseudo-column projection 'descendant.name' is not compiled; read the related rows with include() or a recursive traversal instead.",
 		},
 	},
 	{
@@ -524,6 +526,44 @@ describe('default filters on NQL read scans', () => {
 			}
 		});
 	}
+	it("orders the planner's pseudo-column refusals", () => {
+		const nodes = schema(tables);
+		const intent: QueryIntent = {
+			type: 'select',
+			from: 'nodes',
+			select: {
+				type: 'expressions',
+				columns: [
+					{
+						kind: 'pseudoColumn',
+						traversal: 'parent',
+						targetColumn: 'name',
+						as: 'parent.name',
+					},
+				],
+			},
+		};
+		expect(() =>
+			plan(intent, nodes.model, {
+				defaultFilters: { nodes: isNull('deletedAt') },
+			}),
+		).toThrow(
+			"Default filter for table 'nodes' is not supported at expression.pseudoColumn.",
+		);
+		expect(() => plan(intent, nodes.model)).toThrow(
+			"Pseudo-column projection 'parent.name' is not compiled; read the related rows with include() or a recursive traversal instead.",
+		);
+	});
+	it('refuses an unfiltered pseudo-column projection', () => {
+		const view = make().withoutDefaultFilters();
+		for (const [query, name] of [
+			['nodes | select parent.name', 'parent.name'],
+			['nodes | where id = 1 | select id, parent.name as pn', 'pn'],
+		] as const)
+			expect(() => view.nql`${nqlRaw(query)}`.dump()).toThrow(
+				`Pseudo-column projection '${name}' is not compiled; read the related rows with include() or a recursive traversal instead.`,
+			);
+	});
 	it('keeps source filters while allowing unfiltered binding relation targets', () => {
 		const orm = make({ posts: isNull('deletedAt') });
 		const dump = orm.nql`posts | select id, authorId | bind p

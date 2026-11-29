@@ -225,7 +225,7 @@
     "params": [],
     "error": {
       "class": "Error",
-      "message": "Include payload '$' has conflicting public key 'children.name' (pseudoColumn:children.name and generated:children:name)."
+      "message": "Pseudo-column projection 'children.name' is not compiled; read the related rows with include() or a recursive traversal instead."
     },
     "payloads": [],
     "rows": []

@@ -58,7 +58,7 @@ type FullTextSearchField = {
 **Generated SQL:**
 
 ```sql
-tableAlias @@@ paradedb.boolean(
+tableAlias.* @@@ paradedb.boolean(
   should => ARRAY[
     paradedb.boost(3, paradedb.parse(field => 'name', query_string => $1)),
     paradedb.boost(1, paradedb.parse(field => 'doc', query_string => $2)),
@@ -134,7 +134,7 @@ const results = await __ftsArticlesOrm
   }))
   .dump();
 
-// SQL: SELECT articles.* FROM articles WHERE articles @@@ paradedb.boolean(should => ARRAY[paradedb.boost(1, paradedb.parse(field => 'title', query_string => $1)), paradedb.boost(1, paradedb.parse(field => 'body', query_string => $2))])
+// SQL: SELECT articles.* FROM articles WHERE articles.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(1, paradedb.parse(field => 'title', query_string => $1)), paradedb.boost(1, paradedb.parse(field => 'body', query_string => $2))])
 // params: [searchTerm, searchTerm]
 ```
 
@@ -173,7 +173,7 @@ const results = await __ftsSymbolsOrm
   }))
   .dump();
 
-// SQL: SELECT symbols.* FROM symbols WHERE symbols @@@ paradedb.boolean(should => ARRAY[paradedb.boost(3, paradedb.parse(field => 'name', query_string => $1)), paradedb.boost(1.5, paradedb.parse(field => 'signature', query_string => $2)), paradedb.boost(1, paradedb.parse(field => 'doc_comment', query_string => $3))])
+// SQL: SELECT symbols.* FROM symbols WHERE symbols.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(3, paradedb.parse(field => 'name', query_string => $1)), paradedb.boost(1.5, paradedb.parse(field => 'signature', query_string => $2)), paradedb.boost(1, paradedb.parse(field => 'doc_comment', query_string => $3))])
 // params: [searchTerm, searchTerm, searchTerm]
 ```
 
@@ -212,7 +212,7 @@ const results = await __ftsSymbolsScoreOrm
   .limit(20)
   .dump();
 
-// SQL: SELECT symbols.*, paradedb.score(id) AS score FROM symbols WHERE symbols @@@ paradedb.boolean(should => ARRAY[paradedb.boost(3, paradedb.parse(field => 'name', query_string => $1)), paradedb.boost(1, paradedb.parse(field => 'doc_comment', query_string => $2))]) ORDER BY paradedb.score(id) DESC LIMIT 20
+// SQL: SELECT symbols.*, paradedb.score(id) AS score FROM symbols WHERE symbols.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(3, paradedb.parse(field => 'name', query_string => $1)), paradedb.boost(1, paradedb.parse(field => 'doc_comment', query_string => $2))]) ORDER BY paradedb.score(id) DESC LIMIT 20
 // params: [searchTerm, searchTerm]
 ```
 
@@ -251,7 +251,7 @@ const results = await __ftsArticlesWhereOrm
   }))
   .dump();
 
-// SQL: SELECT articles.* FROM articles WHERE articles.status = $1 AND articles @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'title', query_string => $2)), paradedb.boost(1, paradedb.parse(field => 'body', query_string => $3))])
+// SQL: SELECT articles.* FROM articles WHERE articles.status = $1 AND articles.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(2, paradedb.parse(field => 'title', query_string => $2)), paradedb.boost(1, paradedb.parse(field => 'body', query_string => $3))])
 // params: ['published', searchTerm, searchTerm]
 ```
 

@@ -62,6 +62,8 @@ export type FromAstProjectionOptions = {
 	readonly model: ModelIR | undefined;
 	readonly declaredNames?: DeclaredNameResolver;
 	readonly hydrationPlan?: PlanReport;
+	/** Name constant, parameter, operator and ARRAY targets as PostgreSQL does. */
+	readonly nameUnnamedTargets?: boolean;
 };
 
 export type FromModelColumnsOptions = {
@@ -349,6 +351,7 @@ export function fromAstProjection<T = unknown>(
 			options.rootTable,
 			options.model,
 			options.declaredNames,
+			options.nameUnnamedTargets === true,
 		),
 	);
 	return makeEnvelope<T>({

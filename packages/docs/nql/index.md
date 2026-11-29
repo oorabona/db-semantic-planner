@@ -1331,50 +1331,23 @@ pseudo-columns for traversal: `manager` (parent), `managementChain` (ancestors),
 
 ### Single-Level Traversal
 
-Navigate one level up the hierarchy with the `manager` pseudo-column.
+A single-level pseudo-column traversal such as `manager.name` is not compiled to SQL: the query is refused at
+planning with `Pseudo-column projection 'manager.name' is not compiled; read the related rows with include() or a
+recursive traversal instead.`, rather than returning the direct columns alone. Read the parent row with an include:
 
-> **Known limitation:** Pseudo-column traversal (`manager.name`) is not yet compiled to SQL by NQL — only direct columns are returned. The auto-emitted LEFT JOIN self-join is planned.
->
-> **Workaround (today):** use the ORM with `.include('manager')` to hydrate the parent row, or write the self-join explicitly via the raw SQL escape hatch:
->
-> ```typescript
-> // doctest: skip — illustrative ORM workaround for pseudo-column traversal
-> const employees = await orm.select('employees')
->   .columns(['name', 'title'])
->   .include('manager', { columns: ['name'] })  // hydrates row.manager.name
->   .all();
-> ```
+```typescript
+// doctest: skip — illustrative ORM form for a single-level traversal
+const employees = await orm.select('employees')
+  .columns(['name', 'title'])
+  .include('manager', { columns: ['name'] })  // hydrates row.manager.name
+  .all();
+```
 
 ```nql
 employees | select name, title, manager.name
 ```
 
-<details><summary>SQL (current — traversal columns omitted)</summary>
-
-```sql
-SELECT employees.name, employees.title
-FROM hierarchy.employees
-```
-</details>
-
-| name  | title                |
-| ---   | ---                  |
-| Alice | CEO                  |
-| Bob   | VP Engineering       |
-| Carol | VP Product           |
-| Dave  | Engineering Director |
-| Eve   | Product Director     |
-| Frank | Senior Engineer      |
-| Grace | Engineer             |
-| Heidi | Designer             |
-
-### Multi-Level Traversal (Skip-Level)
-
-Chain the pseudo-column to jump multiple levels: `manager.manager` goes two levels up. The planner generates two sequential self-JOINs.
-
-```nql
-employees | select name, manager.name, manager.manager.name
-```
+The same refusal applies to a chained traversal such as `manager.manager.name`.
 
 ### Recursive Ancestors (CTE)
 

@@ -165,7 +165,7 @@ const results = orm
 // SQL:
 //   SELECT paradedb.score(id) AS score
 //   FROM symbols
-//   WHERE symbols @@@ paradedb.boolean(should => ARRAY[
+//   WHERE symbols.* @@@ paradedb.boolean(should => ARRAY[
 //     paradedb.boost(3, paradedb.parse(field => 'name', query_string => $1)),
 //     paradedb.boost(1.5, paradedb.parse(field => 'signature', query_string => $2)),
 //     paradedb.boost(1, paradedb.parse(field => 'doc_comment', query_string => $3))
