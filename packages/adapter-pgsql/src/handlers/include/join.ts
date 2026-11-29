@@ -36,11 +36,7 @@ import {
 	requireRelationTargetColumns,
 	resolveRelationTarget,
 } from '../../relation-target-projection.js';
-import {
-	queryLocal,
-	resolveDeclaredIdentifier,
-	type SqlIdentifier,
-} from '../../sql-identifier.js';
+import { queryLocal, resolveDeclaredIdentifier } from '../../sql-identifier.js';
 import type {
 	CompilerContext,
 	CompilerState,
@@ -76,18 +72,16 @@ function buildJoin(
 		queryLocal(targetTable),
 		ctx,
 	).cteName;
-	const declaredTarget =
-		localTarget === undefined
-			? resolveDeclaredIdentifier(
-					ctx.declaredNames,
-					ctx.dbCasing ?? 'preserve',
-					{ kind: 'table', table: targetTable },
-				)
-			: undefined;
-	if (declaredTarget !== undefined)
+	const targetName =
+		localTarget ??
+		resolveDeclaredIdentifier(ctx.declaredNames, ctx.dbCasing ?? 'preserve', {
+			kind: 'table',
+			table: targetTable,
+		});
+	if (localTarget === undefined)
 		assertDeclaredTableNameable(
 			targetTable,
-			declaredTarget,
+			targetName,
 			ctx.scope,
 			ctx.bindingNames,
 			ctx.schema !== undefined,
@@ -95,7 +89,7 @@ function buildJoin(
 	const joinExpr: JoinExpr = {
 		jointype: joinType === 'inner' ? 'JOIN_INNER' : 'JOIN_LEFT',
 		rarg: sqlRangeVar(
-			(localTarget ?? declaredTarget) as SqlIdentifier,
+			targetName,
 			queryLocal(targetAlias),
 			localTarget === undefined && ctx.schema !== undefined
 				? queryLocal(ctx.schema)

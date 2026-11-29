@@ -149,6 +149,19 @@ export function tableBindingFor(
 		: undefined;
 }
 
+/**
+ * The relation a range's table name reads: the query-local source of that
+ * name, else the declared table. A VALUES occurrence is never read by name:
+ * a range over a table spelled like its alias reads the declared table.
+ */
+export function rangeTableBindingFor(
+	scope: QueryScope | undefined,
+	name: SqlIdentifier,
+): RelationBinding | undefined {
+	const bound = tableBindingFor(scope, name);
+	return bound?.kind === 'batch-values' ? undefined : bound;
+}
+
 /** Look up the binding addressed by an emitted relation qualifier. */
 export function relationBindingFor(
 	scope: QueryScope | undefined,
