@@ -277,9 +277,9 @@ export class RawCteQueryBuilder<TResult = unknown> {
 }
 
 /**
- * Create a RawCteQueryBuilder from named builder instances. Without
- * `defaultFilters` the outer query is checked against no filter, as after
- * `withoutDefaultFilters()`; `orm.recursive()` passes the ORM's filters.
+ * Create a RawCteQueryBuilder from named builder instances. The outer query
+ * reads under `defaultFilters`; without them it reads unfiltered, as after
+ * `withoutDefaultFilters()`. `orm.recursive()` passes the ORM's filters.
  */
 export function createRawCteBuilder<TResult = unknown>(
 	cteName: string,

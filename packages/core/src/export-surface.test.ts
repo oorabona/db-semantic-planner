@@ -54,7 +54,7 @@ const internalAdditions = [
 	'compileNqlRead',
 	'createBindingFinalPlan',
 	'getRelationalReadPlan',
-	// The issued read policy and its planIn, read by the adapter (#1153).
+	// The issued read policy and its planIn, read by the adapter.
 	'getRelationalReadPolicy',
 	'planInScope',
 	// The recursive emit refusal shared by planRecursive and compileRecursive (#1009).

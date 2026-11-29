@@ -1687,7 +1687,7 @@ describe('Semantic Planner', () => {
 	});
 });
 
-describe('recursive traversal refusals under a default filter (#1153)', () => {
+describe('recursive traversal refusals under a default filter', () => {
 	it('refuses a custom traversal whose start table has a default filter', () => {
 		const filtered = schema(
 			{ nodes: { id: { type: 'integer', primaryKey: true } } },

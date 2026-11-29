@@ -461,6 +461,22 @@ if (
 
 Compilation follows [Authored intent and execution authority](./observability.md#authored-intent-and-execution-authority).
 
+## Names under a CTE or binding
+
+A name reads the visible CTE or binding of that name, whether you wrote it (`subquery('users')`,
+`orm.select('users')`, `.join('users', …)`) or the planner reached it through a relation (`include('author')`,
+`exists('author')`, a path such as `author.name`), with or without a schema. A read of the CTE takes no model-table
+default filter, and its columns are the CTE's: a column the CTE does not project is refused.
+
+- A join alias is not a source. `JOIN lookup AS users` does not change what `subquery('users')` reads.
+- A recursive include (`recursive: true`) of such a target is refused.
+- The `cte` and `lateral` include strategies do not follow the rule yet: under a schema they read the declared table.
+  When that table has a default filter in force, the include is refused (#1196).
+- A table whose physical name equals a visible CTE or binding name (for example `userProfiles` under
+  `dbCasing: 'snake_case'` and a CTE `user_profiles`) can be read only with a schema, in a subquery `FROM`, a join or
+  an include: the table is then emitted as `<schema>.<table>`. Without a schema the query is refused, because no SQL
+  can name the table there. As the root of a query or of a scalar projection it is refused with or without a schema.
+
 ## WHERE qualifiers and planning
 
 In a SELECT's WHERE, a qualified field starts at a visible range when its first segment names the root table or alias, or a manual join alias. Middle segments traverse declared relations and the last segment names the column. Otherwise the whole dotted path starts at the root as a relation path. For example, `.join('caller').where(eq('caller.name', 'Ada'))` filters the joined `caller` range directly; `caller.posts.title` traverses `posts` from that range. Unqualified fields inside a relation predicate bind to its target.

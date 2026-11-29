@@ -1,22 +1,31 @@
 import {
+	and,
 	caseWhen,
 	createOrm,
 	eq,
+	every,
 	exists,
 	exprRef,
 	fn,
 	gt,
+	inSubquery,
 	isNull,
 	literal,
+	lt,
+	op,
 	outerRef,
 	plan,
+	planRecursive,
 	type QueryIntent,
+	type RecursiveIntent,
 	rawExists,
 	ref,
 	SubqueryExpression,
 	schema,
+	some,
 	star,
 	subquery,
+	type WhereIntent,
 } from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -369,5 +378,358 @@ describe('HAVING, CASE WHEN and FILTER roots select the rows a hand-written quer
 			await (await getTestPool()).query(compiled.sql, [...compiled.parameters])
 		).rows;
 		expect(rows).toEqual([{ n: '1' }]);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Default filters under CTE scopes (#1153): rows on PostgreSQL.
+//
+// entries 1 and 2 differ only in their owner: user 1 is kept by the filter,
+// user 2 is soft-deleted. A body that reaches the owner returns entry 1 under
+// the filter and both entries after an opt-out.
+// ---------------------------------------------------------------------------
+describe('default filters under a CTE scope select the filtered rows (#1153)', () => {
+	const SCOPED = 'default_filter_cte_scopes_e2e';
+	const scopedTables = {
+		users: {
+			id: { type: 'integer', primaryKey: true },
+			parentId: ref('users', {
+				nullable: true,
+				roles: { parent: 'parent', children: 'children' },
+			}),
+			deletedAt: { type: 'timestamp', nullable: true },
+		},
+		groups: {
+			id: { type: 'integer', primaryKey: true },
+			ownerId: ref('users', { as: 'owner' }),
+		},
+		entries: {
+			id: { type: 'integer', primaryKey: true },
+			parentId: ref('entries', {
+				nullable: true,
+				roles: { parent: 'parent', children: 'children' },
+			}),
+			groupId: ref('groups', { as: 'group' }),
+			userId: ref('users', { as: 'owner' }),
+		},
+		posts: {
+			id: { type: 'integer', primaryKey: true },
+			authorId: ref('users', { as: 'author', inverse: 'posts' }),
+			deletedAt: { type: 'timestamp', nullable: true },
+		},
+		categories: { id: { type: 'integer', primaryKey: true } },
+		staging: { id: { type: 'integer', primaryKey: true } },
+		chain: { id: { type: 'integer', primaryKey: true } },
+		userProfiles: { id: { type: 'integer', primaryKey: true } },
+	} as const;
+	const scoped = schema(scopedTables, undefined, {
+		defaultFilters: { users: isNull('deletedAt') },
+	});
+	// S1 and S3 filter `posts` only: their bodies scan `users` unfiltered.
+	const postsFiltered = schema(scopedTables, undefined, {
+		defaultFilters: { posts: isNull('deletedAt') },
+	});
+
+	beforeAll(async () => {
+		await dropSchema(SCOPED);
+		await createSchema(SCOPED);
+		await execInSchema(
+			SCOPED,
+			`CREATE TABLE users (id integer PRIMARY KEY, parent_id integer, deleted_at timestamp);
+ CREATE TABLE groups (id integer PRIMARY KEY, owner_id integer REFERENCES users(id));
+ CREATE TABLE entries (id integer PRIMARY KEY, parent_id integer, group_id integer REFERENCES groups(id), user_id integer REFERENCES users(id));
+ CREATE TABLE posts (id integer PRIMARY KEY, author_id integer REFERENCES users(id), deleted_at timestamp);
+ CREATE TABLE categories (id integer PRIMARY KEY);
+ CREATE TABLE staging (id integer PRIMARY KEY);
+ CREATE TABLE chain (id integer PRIMARY KEY);
+ CREATE TABLE user_profiles (id integer PRIMARY KEY);
+ INSERT INTO users (id, deleted_at) VALUES (1,NULL),(2,'2026-01-01');
+ INSERT INTO groups VALUES (1,1),(2,2);
+ INSERT INTO entries (id, group_id, user_id) VALUES (1,1,1),(2,2,2);
+ INSERT INTO posts VALUES (10,1,NULL),(11,2,'2026-01-01');
+ INSERT INTO categories VALUES (1);
+ INSERT INTO staging VALUES (2);
+ INSERT INTO user_profiles VALUES (1);`,
+		);
+	});
+	afterAll(async () => {
+		await dropSchema(SCOPED);
+	});
+
+	type Orm = Awaited<ReturnType<typeof scopedOrm>>;
+	async function scopedOrm(model = scoped) {
+		return createOrm({
+			schema: model,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCOPED);
+	}
+	const ids = (rows: readonly unknown[]) =>
+		rows.map((row) => (row as { id: number }).id).sort((a, b) => a - b);
+
+	// The four missed-read shapes, as a condition over an `entries` (or, for
+	// S1, a `users`) body. Each is true for the row whose owner (or author) the
+	// filter keeps, and for both rows without the filter.
+	type Shape = {
+		readonly name: string;
+		readonly model: typeof scoped;
+		/** The ids the outer rows are drawn from. */
+		readonly bodyTable: 'entries' | 'users';
+		readonly condition: (o: Orm) => WhereIntent;
+	};
+	const shapes: readonly Shape[] = [
+		{
+			name: 'B1 range-qualified path',
+			model: scoped,
+			bodyTable: 'entries',
+			condition: () => gt('entries.group.owner.id', 0),
+		},
+		{
+			name: 'B2 exists() include-map key',
+			model: scoped,
+			bodyTable: 'entries',
+			condition: () =>
+				exists('group', { include: { owner: { join: 'inner' } } }),
+		},
+		{
+			name: 'C1 target-table synonym',
+			model: scoped,
+			bodyTable: 'entries',
+			condition: () => exists('users'),
+		},
+		{
+			name: 'S1 some() over an enclosing range',
+			model: postsFiltered,
+			bodyTable: 'users',
+			condition: (o) =>
+				rawExists(
+					subquery('categories')
+						.where(some(o.tables.users.posts, (p) => gt(p.id!, 0)))
+						.select('id'),
+				),
+		},
+	];
+	const body = (shape: Shape, o: Orm) =>
+		subquery(shape.bodyTable).select('id').where(shape.condition(o));
+
+	// One entry form per site of #1153: how the body is placed under a CTE.
+	type Form = {
+		readonly name: string;
+		readonly run: (o: Orm, shape: Shape) => Promise<readonly unknown[]>;
+		/** What the kept and the excluded witness become in the result. */
+		readonly ids: (id: number) => number;
+	};
+	const underCte = (cte: string) => (o: Orm, shape: Shape) =>
+		o
+			.withCte(cte)
+			.fromUnnest({ id: [1, 2] })
+			.query(
+				o
+					.select(cte as never)
+					.columns(['id'])
+					.where(inSubquery('id', body(shape, o))),
+			)
+			.all();
+	// The step emits `id + 10` for the rows of the anchor that the body keeps:
+	// its rows are apart from the anchor's, and `id < 10` ends the recursion.
+	const inStep = (cte: string) => async (o: Orm, shape: Shape) =>
+		(
+			await o
+				.recursive(cte, {
+					base: o
+						.select(shape.bodyTable)
+						.columns(['id'])
+						.withoutDefaultFilters(),
+					step: o
+						.select(cte as never)
+						.columns([op('+', exprRef('id'), literal(10)).as('id')])
+						.where(and(lt('id', 10), inSubquery('id', body(shape, o)))),
+				})
+				.all()
+		).filter((row) => (row as { id: number }).id >= 10);
+	const forms: readonly Form[] = [
+		{ name: 'W1 withCte over a new name', run: underCte('w'), ids: (id) => id },
+		{
+			name: 'W2 withCte named like a model table',
+			run: underCte('staging'),
+			ids: (id) => id,
+		},
+		{
+			name: 'R raw CTE outer query',
+			run: (o, shape) =>
+				o
+					.recursive('w', {
+						base: o
+							.select(shape.bodyTable)
+							.columns(['id'])
+							.withoutDefaultFilters(),
+						step: o
+							.select('w' as never)
+							.columns(['id'])
+							.where(lt('id', 0)),
+					})
+					.where(inSubquery('id', body(shape, o)))
+					.all(),
+			ids: (id) => id,
+		},
+		{
+			name: 'P1 raw CTE step over a new name',
+			run: inStep('w'),
+			ids: (id) => id + 10,
+		},
+		{
+			name: 'P2 raw CTE step named like a model table',
+			run: inStep('chain'),
+			ids: (id) => id + 10,
+		},
+	];
+
+	describe.each(forms)('$name', (form) => {
+		it.each(shapes)(
+			'$name: the excluded row is absent, and present after an opt-out',
+			async (shape) => {
+				const filtered = await scopedOrm(shape.model);
+				expect(ids(await form.run(filtered, shape))).toEqual([form.ids(1)]);
+				const off = filtered.withoutDefaultFilters() as Orm;
+				expect(ids(await form.run(off, shape))).toEqual([
+					form.ids(1),
+					form.ids(2),
+				]);
+			},
+		);
+		it('S3 a vacuous every(): the same rows with the filter and after an opt-out', async () => {
+			const vacuous: Shape = {
+				name: 'S3',
+				model: postsFiltered,
+				bodyTable: 'users',
+				condition: (o) => every(o.tables.users.posts, () => and()),
+			};
+			const filtered = await scopedOrm(postsFiltered);
+			const expected = [form.ids(1), form.ids(2)];
+			expect(ids(await form.run(filtered, vacuous))).toEqual(expected);
+			expect(
+				ids(await form.run(filtered.withoutDefaultFilters() as Orm, vacuous)),
+			).toEqual(expected);
+		});
+	});
+
+	describe('ST recursive start.where (already planned: protects it)', () => {
+		const walk = async (shape: Shape, filtered: boolean) => {
+			const adapter = await getTestAdapter();
+			const o = await scopedOrm(shape.model);
+			const intent: RecursiveIntent = {
+				type: 'recursive',
+				cteName: 'walk',
+				start: {
+					from: shape.bodyTable,
+					nodeIdExpr: { kind: 'column', name: 'id' },
+					where: shape.condition(o),
+				},
+				traversal: {
+					kind: 'adjacency',
+					nodeTable: shape.bodyTable,
+					nodeId: 'id',
+					parentId: 'parentId',
+					direction: 'descendants',
+				},
+				maxDepth: 2,
+			};
+			const compiled = adapter.compileRecursive<{ id: number }>(
+				planRecursive(
+					intent,
+					shape.model.model,
+					filtered ? { defaultFilters: shape.model.defaultFilters } : {},
+				),
+				shape.model.model,
+				{ schemaName: SCOPED },
+			);
+			return ids(await adapter.execute(compiled));
+		};
+		it.each(shapes)('$name', async (shape) => {
+			expect(await walk(shape, true)).toEqual([1]);
+			expect(await walk(shape, false)).toEqual([1, 2]);
+		});
+	});
+
+	describe('a CTE that shadows a filtered table is read as the CTE', () => {
+		// The CTE provides user 2, which the model filter on `users` excludes.
+		const shadow = (o: Orm, bodyOf: (o: Orm) => ReturnType<Orm['select']>) =>
+			o
+				.withCte('users')
+				.fromUnnest({ id: [2] })
+				.query(bodyOf(o))
+				.all();
+		it('K1 a qualifier naming the CTE, under withCte and in a raw CTE outer query', async () => {
+			const o = await scopedOrm();
+			const qualified = eq(
+				'id',
+				subquery('users').where(eq('users.id', 2)).max('id'),
+			);
+			expect(
+				ids(
+					await shadow(o, (x) =>
+						x.select('users').columns(['id']).where(qualified),
+					),
+				),
+			).toEqual([2]);
+			expect(
+				ids(
+					await o
+						.recursive('users', {
+							base: o.select('staging').columns(['id']),
+							step: o.select('users').columns(['id']).where(lt('id', 0)),
+						})
+						.where(qualified)
+						.all(),
+				),
+			).toEqual([2]);
+		});
+		it('S2 a relation hop whose target the CTE shadows', async () => {
+			const o = await scopedOrm();
+			// Post 11's author is user 2: read from the CTE, it is found.
+			expect(
+				ids(
+					await shadow(o, (x) =>
+						x
+							.select('users')
+							.columns(['id'])
+							.where(
+								rawExists(
+									subquery('posts').select('id').where(eq('author.id', 2)),
+								),
+							),
+					),
+				),
+			).toEqual([2]);
+		});
+		it('an ORM-issued body in an include filter reads the CTE (#1182)', async () => {
+			const o = await scopedOrm();
+			const rows = await o
+				.withCte('users')
+				.fromUnnest({ id: [2] })
+				.query(
+					o
+						.select('entries')
+						.columns(['id'])
+						.where(inSubquery('userId', o.select('users').columns(['id']))),
+				)
+				.all();
+			expect(ids(rows)).toEqual([2]);
+		});
+	});
+
+	it('reads the schema-qualified table past a CTE named like its physical name (#1184)', async () => {
+		const o = await scopedOrm();
+		// The CTE `user_profiles` holds id 7; the table holds id 1.
+		const rows = await o
+			.withCte('user_profiles')
+			.fromUnnest({ id: [7] })
+			.query(
+				o
+					.select('entries')
+					.columns(['id'])
+					.where(inSubquery('id', subquery('userProfiles').select('id'))),
+			)
+			.all();
+		expect(ids(rows)).toEqual([1]);
 	});
 });

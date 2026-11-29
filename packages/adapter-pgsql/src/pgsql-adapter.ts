@@ -111,7 +111,7 @@ import {
 	emittedBindName,
 	hasBindingName,
 	type QueryScope,
-	relationBindingFor,
+	sourceBindingFor,
 	sourceClassifier,
 } from './binding-registry.js';
 import {
@@ -2143,7 +2143,7 @@ function compileNqlRuntimeBindingCte(
 	const sourceBinding =
 		sourceTable === undefined
 			? undefined
-			: relationBindingFor(deps.scope, queryLocal(sourceTable));
+			: sourceBindingFor(deps.scope, queryLocal(sourceTable));
 	// #217: an aliased mutation RETURNING projects OUTPUT names that are not
 	// physical columns of the source table. The CTE header (columnSql) names
 	// the outputs positionally, so the source-table anchor and the type walk

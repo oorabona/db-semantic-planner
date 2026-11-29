@@ -239,14 +239,6 @@ export function sourceClassifier(
 	};
 }
 
-export function schemaForFromName(
-	schemaName: SqlIdentifier | undefined,
-	fromName: string,
-	scope: QueryScope | BindingNameRegistry | undefined,
-): SqlIdentifier | undefined {
-	return hasBindingName(scope, fromName) ? undefined : schemaName;
-}
-
 /** Boundary spelling for a CTE name; it remains verbatim. */
 export function emittedBindName(name: SqlIdentifier): SqlIdentifier {
 	return name;

@@ -164,7 +164,7 @@ describe('include predicate report construction', () => {
 	});
 });
 
-describe('the source recorded on each range (#1153)', () => {
+describe('the source recorded on each range', () => {
 	const nodes = schema({
 		nodes: {
 			id: { type: 'integer', primaryKey: true },

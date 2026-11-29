@@ -60,6 +60,7 @@ import {
 	type RelationBinding,
 	relationBinding,
 	shadowedTableMessage,
+	sourceBindingFor,
 	sourceClassifier,
 	tableBindingFor,
 } from './binding-registry.js';
@@ -593,6 +594,7 @@ export class PlanCompiler {
 			this.isQueryLocalSource(this.currentRootTable)
 				? localAliasBinding(
 						bindings,
+						parentScope,
 						this.currentRootTable,
 						this.currentRootAlias,
 					)
@@ -990,7 +992,12 @@ export class PlanCompiler {
 			plan.rootAlias !== undefined &&
 			!boundQualifiers.has(declaredRoot) &&
 			this.isQueryLocalSource(plan.rootTable)
-				? localAliasBinding(bindings, plan.rootTable, plan.rootAlias)
+				? localAliasBinding(
+						bindings,
+						parentScope,
+						plan.rootTable,
+						plan.rootAlias,
+					)
 				: undefined;
 		if (localRoot) {
 			bindings.push(localRoot);
@@ -3032,14 +3039,13 @@ export function compilePlan(
  */
 function localAliasBinding(
 	bindings: readonly RelationBinding[],
+	scope: QueryScope | undefined,
 	source: string,
 	alias: string,
 ): RelationBinding | undefined {
 	if (bindings.some((binding) => identifierText(binding.qualifier) === alias))
 		return undefined;
-	const local = bindings.find(
-		(binding) => identifierText(binding.qualifier) === source,
-	);
+	const local = sourceBindingFor(scope, queryLocal(source));
 	if (local === undefined) return undefined;
 	return relationBinding({
 		qualifier: queryLocal(alias),
