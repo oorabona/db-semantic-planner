@@ -384,7 +384,7 @@ export function resolveReportIncludes(
 		defaultPk?: string;
 		deriveFk?: (table: string, pk: string) => string;
 		/** Whether a FROM name is a visible query-local source (an NQL binding or a CTE). */
-		isLocalSource?: ((name: string) => boolean) | undefined;
+		classifySource?: ((name: string) => ResolvedRange['source']) | undefined;
 		/** A scalar subquery body: the enclosing query's allocator and ranges. */
 		nested?: {
 			readonly allocator: RangeAllocator;
@@ -406,7 +406,8 @@ export function resolveReportIncludes(
 		),
 	);
 	const nested = options.nested;
-	const allocator = nested?.allocator ?? new RangeAllocator();
+	const allocator =
+		nested?.allocator ?? new RangeAllocator([], options.classifySource);
 	// A body's range is generated in its own SQL scope, after every enclosing
 	// alias and every earlier body alias was reserved.
 	const body =
@@ -416,11 +417,13 @@ export function resolveReportIncludes(
 			intent.from,
 			(name) =>
 				model?.getTable(name) !== undefined ||
-				options.isLocalSource?.(name) === true,
+				options.classifySource?.(name) === 'local',
 		);
+	// A VALUES root is one occurrence, classified by its payload, not its alias.
+	const rootSource = intent.batchValuesSource ? 'local' : undefined;
 	const rootRange = body
-		? allocator.allocate(intent.from, body.alias, body.scope)
-		: allocator.bind(intent.from, intent.from);
+		? allocator.allocate(intent.from, body.alias, body.scope, rootSource)
+		: allocator.bind(intent.from, intent.from, 'query', rootSource);
 	allocator.reserve(rootRange.alias);
 	const enclosing = nested?.enclosing ?? [];
 	// Every resolution in a body reads the enclosing scopes core bound it in,
@@ -434,17 +437,12 @@ export function resolveReportIncludes(
 		...(nested?.unreadableRange && {
 			unreadableRange: nested.unreadableRange,
 		}),
-		...(options.isLocalSource && { isLocalSource: options.isLocalSource }),
+		...(options.classifySource && { classifySource: options.classifySource }),
 	};
 	const rootDefaultFilter =
 		options.skipRootDefaultFilter || intent.batchValuesSource
 			? undefined
-			: resolveScanDefaultFilter(
-					options.defaultFilters,
-					rootRange,
-					model,
-					options.isLocalSource,
-				);
+			: resolveScanDefaultFilter(options.defaultFilters, rootRange, model);
 	// After the root default filter, which the planned WHERE also holds: its
 	// refusal keeps that filter's envelope.
 	refuseTypedFunctionObjects(intent, true);
@@ -539,17 +537,17 @@ export function resolveReportIncludes(
 						})();
 			let sourceRange = rootRange;
 			return hops.map((hop) => {
-				const range = allocator.bind(hop.table, hop.alias);
+				const range = allocator.bind(
+					hop.table,
+					hop.alias,
+					'query',
+					join.batchValues ? 'local' : undefined,
+				);
 				allocator.reserve(range.alias);
 				visibleJoinRanges.push(range);
 				const defaultFilter = join.batchValues
 					? undefined
-					: resolveScanDefaultFilter(
-							options.defaultFilters,
-							range,
-							model,
-							options.isLocalSource,
-						);
+					: resolveScanDefaultFilter(options.defaultFilters, range, model);
 				const on = resolveConditionContext(
 					join.on,
 					rootRange,
@@ -768,10 +766,21 @@ export function resolveReportIncludes(
 				);
 			const outputRange =
 				rangesByPath.get(relationPath)?.output ??
+				// A generated output names no input source: it is local by construction.
 				(strategy === 'lateral'
-					? allocator.allocate(targetTable, `${targetTable}_lat_${aliasIndex}`)
+					? allocator.allocate(
+							targetTable,
+							`${targetTable}_lat_${aliasIndex}`,
+							'query',
+							'local',
+						)
 					: strategy === 'cte' && !recursion
-						? allocator.allocate(targetTable, `${name}_ref_${aliasIndex}`)
+						? allocator.allocate(
+								targetTable,
+								`${name}_ref_${aliasIndex}`,
+								'query',
+								'local',
+							)
 						: targetRange);
 			if (!recursion)
 				rangesByPath.set(relationPath, {
@@ -797,7 +806,12 @@ export function resolveReportIncludes(
 				outputRange,
 				...(strategy === 'cte' &&
 					!recursion && {
-						cteRange: allocator.allocate(targetTable, `${name}_cte`),
+						cteRange: allocator.allocate(
+							targetTable,
+							`${name}_cte`,
+							'query',
+							'local',
+						),
 					}),
 				relationType,
 				cardinality:
@@ -819,7 +833,12 @@ export function resolveReportIncludes(
 				...(recursion && {
 					recursion,
 					recursiveRanges: {
-						walk: allocator.allocate(targetTable, `${name}_walk`, intentPath),
+						walk: allocator.allocate(
+							targetTable,
+							`${name}_walk`,
+							intentPath,
+							'local',
+						),
 						next: allocator.allocate(
 							targetTable,
 							targetRange.alias,
@@ -872,7 +891,6 @@ export function resolveReportIncludes(
 					options.defaultFilters,
 					node.targetRange,
 					model,
-					options.isLocalSource,
 				);
 			const stepDefaultFilter =
 				recursiveRanges &&
@@ -880,7 +898,6 @@ export function resolveReportIncludes(
 					options.defaultFilters,
 					recursiveRanges.next,
 					model,
-					options.isLocalSource,
 				);
 			return {
 				...node,
@@ -898,7 +915,6 @@ export function resolveReportIncludes(
 							options.defaultFilters,
 							node.targetRange,
 							model,
-							options.isLocalSource,
 						);
 					return defaultFilter ? { defaultFilter } : {};
 				})(),

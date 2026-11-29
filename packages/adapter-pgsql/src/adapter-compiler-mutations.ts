@@ -43,9 +43,9 @@ import {
 import {
 	emittedBindName,
 	hasBindingName,
-	localSourcePredicate,
 	queryScope,
 	relationBinding,
+	sourceClassifier,
 	withBindingName,
 } from './binding-registry.js';
 import { buildCustomFnFilter, renumberParamRefsInAst } from './compiler.js';
@@ -545,8 +545,12 @@ function mutationValuePreparer(
 	const writeJsonArray = jsonArrayWriter(deps, table, operation);
 	let jsonArrayInValues = false;
 	const valueScope = () => {
-		const allocator = new RangeAllocator();
-		const root = allocator.bind(table, table);
+		const allocator = new RangeAllocator(
+			[],
+			sourceClassifier(deps.bindingNames, deps.scope),
+		);
+		// The mutation target is the declared table, whatever is bound in scope.
+		const root = allocator.bind(table, table, 'query', 'declared');
 		for (const name of [
 			...(deps.bindingNames ?? []),
 			...(deps.scope?.bindings.keys() ?? []),
@@ -596,7 +600,7 @@ function mutationValuePreparer(
 			deps.model,
 			{
 				label: position,
-				isLocalSource: localSourcePredicate(deps.bindingNames, deps.scope),
+				classifySource: sourceClassifier(deps.bindingNames, deps.scope),
 				...(position === 'VALUES' && { unreadableRoot: refuseRead }),
 			},
 		);
@@ -1160,8 +1164,12 @@ function resolvedMutationWhere(
 	deps: AdapterCompilerDeps,
 ): ((ctx: CompilerContext, state: CompilerState) => Node) | undefined {
 	if (!where) return undefined;
-	const allocator = new RangeAllocator();
-	const root = allocator.bind(table, table);
+	const allocator = new RangeAllocator(
+		[],
+		sourceClassifier(deps.bindingNames, deps.scope),
+	);
+	// The mutation target is the declared table, whatever is bound in scope.
+	const root = allocator.bind(table, table, 'query', 'declared');
 	// Generated subquery aliases must not capture a NQL binding in scope.
 	for (const name of [
 		...(deps.bindingNames ?? []),
@@ -1177,7 +1185,7 @@ function resolvedMutationWhere(
 		deps.model,
 		0,
 		[],
-		localSourcePredicate(deps.bindingNames, deps.scope),
+		sourceClassifier(deps.bindingNames, deps.scope),
 	);
 	if (!resolved) {
 		throw new Error(

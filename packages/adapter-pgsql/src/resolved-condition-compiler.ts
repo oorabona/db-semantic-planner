@@ -28,7 +28,7 @@ import {
 	stringConstNode,
 	typeCast,
 } from './ast-helpers.js';
-import { relationBindingFor } from './binding-registry.js';
+import { sourceBindingFor } from './binding-registry.js';
 import { mapModelIRTypeToPgBase } from './compiler-utils.js';
 import {
 	dbTypeCastTarget,
@@ -402,11 +402,7 @@ function comparison(
 	return compileComparison(op(operator), left, rhs(right, ctx, state, operand));
 }
 function from(range: ResolvedRange, ctx: CompilerContext): Node {
-	const binding = relationBindingFor(ctx.scope, queryLocal(range.table));
-	const local =
-		binding?.kind === 'cte-bind' || binding?.kind === 'batch-values'
-			? binding
-			: undefined;
+	const local = sourceBindingFor(ctx.scope, queryLocal(range.table));
 	return sqlRangeVar(
 		local?.qualifier ??
 			resolveDeclaredIdentifier(ctx.declaredNames, ctx.dbCasing ?? 'preserve', {
@@ -414,7 +410,7 @@ function from(range: ResolvedRange, ctx: CompilerContext): Node {
 				table: range.table,
 			}),
 		queryLocal(range.alias),
-		(local && local.kind !== 'declared-table') || ctx.schema === undefined
+		local !== undefined || ctx.schema === undefined
 			? undefined
 			: queryLocal(ctx.schema),
 	);

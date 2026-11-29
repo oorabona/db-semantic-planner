@@ -25,6 +25,7 @@ import {
 import {
 	registerRelationalReadPlan,
 	registerRelationalReadPolicy,
+	type SourceClassifier,
 } from '../relational-read-plans.js';
 import type { BatchValuesRef } from './batch-values.js';
 import { isBatchValuesRef } from './batch-values.js';
@@ -37,7 +38,6 @@ import {
 	toSubqueryExpression,
 } from './coerce.js';
 import { isRelationPathColumn } from './column-utils.js';
-import { assertUnplannedDefaultFilters } from './default-filter-refusals.js';
 import {
 	AmbiguousRelationError,
 	ExecutionError,
@@ -780,7 +780,25 @@ export class QueryBuilderImpl<TResult = unknown>
 	}
 
 	plan(localSources: readonly string[] = []): PlanReport {
-		const intent = this.buildIntent();
+		return this.planWith(
+			localSources.length
+				? (name) => (localSources.includes(name) ? 'local' : 'declared')
+				: undefined,
+		);
+	}
+
+	/**
+	 * Plan this builder's query in the scope `classifySource` describes, with
+	 * its own plan options, relation hints and default filters. A root that is
+	 * query-local there carries no root default filter: the resolver plans a
+	 * filter per declared scan, and a local root has none.
+	 */
+	private planWith(classifySource: SourceClassifier | undefined): PlanReport {
+		const localRoot =
+			classifySource !== undefined &&
+			(this.batchValuesSource !== undefined ||
+				classifySource(this.from) === 'local');
+		const intent = this.buildIntent(!localRoot);
 
 		// E15: Warn when lock is used outside a transaction context
 		if (intent.lock && !this.ctx.inTransaction) {
@@ -804,9 +822,9 @@ export class QueryBuilderImpl<TResult = unknown>
 		});
 
 		try {
-			return localSources.length
+			return classifySource
 				? planInScope(intentWithHints, this.ctx.model, planOptions, {
-						isLocalSource: (name) => localSources.includes(name),
+						classifySource,
 					})
 				: plan(intentWithHints, this.ctx.model, planOptions);
 		} catch (error) {
@@ -1818,60 +1836,41 @@ export class QueryBuilderImpl<TResult = unknown>
 	// Set operations (UNION / INTERSECT / EXCEPT)
 	// --------------------------------------------------------------------------
 
-	/** @internal — keep each relational body bound to its issuing policy. */
+	/**
+	 * @internal — issue this builder's query as a relational body: the intent,
+	 * bound to its read policy and to the way to plan it in the scope it is
+	 * finally compiled in (a CTE query, a CTE branch, a set-operation leaf).
+	 * `bindings` are the query-local names the issuer already knows.
+	 */
 	buildRelationalReadIntent(
-		path: string,
+		_path: string,
 		bindings: readonly string[] = [],
 		localSources: readonly string[] = bindings,
 	): QueryIntent {
+		const filters = this.skipDefaultFilters
+			? undefined
+			: this.ctx.defaultFilters;
+		const planIn = (classifySource: SourceClassifier) =>
+			this.planWith(classifySource);
+		// A root that names no model table, or a VALUES occurrence, has no plan of
+		// its own here: the compile scope that declares it plans it.
 		if (
-			bindings.length &&
-			!this.skipDefaultFilters &&
-			this.ctx.defaultFilters
-		) {
-			// Validate relation reads before removing predicates for derived ranges.
-			// The cloned issuer retains every other physical scan's policy.
-			const derived = new Set(bindings);
-			const shadowed = copyDefaultFilters(this.ctx.defaultFilters, (table) =>
-				derived.has(table),
-			);
-			assertUnplannedDefaultFilters(
+			!this.ctx.model.getTable(this.from) ||
+			(this.batchValuesSource !== undefined && localSources.length > 0)
+		)
+			return registerRelationalReadPolicy(
 				this.buildIntent(false),
 				this.ctx.model,
-				shadowed,
-				path,
-				true,
-				derived,
+				filters,
+				planIn,
 			);
-			return this.cloneWithCtxOverride({
-				defaultFilters: copyDefaultFilters(
-					this.ctx.defaultFilters,
-					(table) => !derived.has(table),
-				),
-			}).buildRelationalReadIntent(path, [], localSources);
-		}
-		// Query-local CTE sources have no declared model range. Keep the refusal
-		// census for scans the existing compiler cannot plan on that path.
-		if (!this.ctx.model.getTable(this.from))
-			return this.buildUnplannedReadIntent(path);
 		return registerRelationalReadPlan(
 			this.plan(localSources),
 			this.ctx.model,
-			this.withDefaultFilterPlanOptions({}).defaultFilters,
+			filters,
+			localSources,
+			planIn,
 		);
-	}
-
-	/** @internal — remaining legacy read issuers keep refusing filtered scans. */
-	buildUnplannedReadIntent(path: string): QueryIntent {
-		const intent = this.buildIntent();
-		assertUnplannedDefaultFilters(
-			intent,
-			this.ctx.model,
-			this.skipDefaultFilters ? undefined : this.ctx.defaultFilters,
-			path,
-			true,
-		);
-		return intent;
 	}
 
 	union(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {

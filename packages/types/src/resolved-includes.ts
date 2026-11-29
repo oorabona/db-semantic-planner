@@ -11,7 +11,16 @@ export interface ResolvedRange {
 	readonly id: RangeId;
 	readonly table: string;
 	readonly alias: string;
+	/**
+	 * What the range reads, decided once when it is allocated: a query-local
+	 * source (a CTE, a binding, a VALUES occurrence, a generated output) or a
+	 * declared model table. The default-filter decision reads it.
+	 */
+	readonly source: RangeSource;
 }
+export type RangeSource = 'local' | 'declared';
+/** Classify the table name a range is allocated for. */
+export type RangeSourceClassifier = (table: string) => RangeSource;
 /**
  * One allocator for root, explicit joins, includes and recursive ranges.
  * Reserved names and range ids are unique across the query. Aliases are unique
@@ -54,7 +63,11 @@ export class RangeAllocator {
 		);
 	}
 	private readonly scopedNames = new Map<string, Set<string>>();
-	constructor(reserved: readonly string[] = []) {
+	constructor(
+		reserved: readonly string[] = [],
+		/** Absent: every range reads a declared table. */
+		private readonly classify?: RangeSourceClassifier,
+	) {
 		this.names = new Set(reserved);
 		this.nameWork += reserved.length;
 	}
@@ -73,20 +86,39 @@ export class RangeAllocator {
 		}
 	}
 	/** Bind caller vocabulary verbatim; only the SQL scope can reject duplicates. */
-	bind(table: string, alias: string, scope = 'query'): ResolvedRange {
+	bind(
+		table: string,
+		alias: string,
+		scope = 'query',
+		/** Overrides the classifier: a VALUES occurrence or a generated output. */
+		source?: RangeSource,
+	): ResolvedRange {
 		const names = this.scopedNames.get(scope) ?? new Set<string>();
 		if (names.has(alias))
 			throw new Error(`Query scope already binds qualifier '${alias}'.`);
 		this.scopedNames.set(scope, names);
 		names.add(alias);
 		this.reserveTable(table);
-		return { id: `r${this.nextId++}` as RangeId, table, alias };
+		return this.range(table, alias, source);
+	}
+	private range(
+		table: string,
+		alias: string,
+		source: RangeSource | undefined,
+	): ResolvedRange {
+		return {
+			id: `r${this.nextId++}` as RangeId,
+			table,
+			alias,
+			source: source ?? this.classify?.(table) ?? 'declared',
+		};
 	}
 	/** Allocate generated vocabulary, avoiding bound names and table spellings. */
 	allocate(
 		table: string,
 		preferredAlias: string,
 		scope = 'query',
+		source?: RangeSource,
 	): ResolvedRange {
 		const names = this.scopedNames.get(scope) ?? new Set<string>();
 		this.scopedNames.set(scope, names);
@@ -100,7 +132,7 @@ export class RangeAllocator {
 			alias = RangeAllocator.generatedAlias(preferredAlias, `_${suffix}`);
 		names.add(alias);
 		this.reserveTable(table);
-		return { id: `r${this.nextId++}` as RangeId, table, alias };
+		return this.range(table, alias, source);
 	}
 }
 export interface ResolvedIncludeNode {

@@ -151,18 +151,26 @@ export const joinIncludeHandler: IncludeHandler = {
 		});
 		const scopedCtx: CompilerContext = {
 			...ctx,
-			scope: queryScope([
-				...((
-					ctx.scope ??
+			scope: queryScope(
+				[
+					...((
+						ctx.scope ??
+						queryScopeForBindingProjections(
+							ctx.bindingNames,
+							ctx.relationTargetProjections,
+						)
+					)?.bindings.values() ?? []),
+					...(relationBindingFor(ctx.scope, targetBinding.qualifier) ===
+					undefined
+						? [targetBinding]
+						: []),
+				],
+				ctx.scope ??
 					queryScopeForBindingProjections(
 						ctx.bindingNames,
 						ctx.relationTargetProjections,
-					)
-				)?.bindings.values() ?? []),
-				...(relationBindingFor(ctx.scope, targetBinding.qualifier) === undefined
-					? [targetBinding]
-					: []),
-			]),
+					),
+			),
 		};
 		const join = buildJoin(
 			targetTable,

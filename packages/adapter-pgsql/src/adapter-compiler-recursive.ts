@@ -1,6 +1,7 @@
 import {
 	assertRecursiveEmitNotSet,
 	getRelationalReadPlan,
+	getRelationalReadPolicy,
 	planInScope,
 	resolveReportIncludes,
 } from '@dbsp/core/internal';
@@ -46,7 +47,7 @@ import {
 import {
 	emittedBindName,
 	hasBindingName,
-	localSourcePredicate,
+	sourceClassifier,
 	withBindingName,
 } from './binding-registry.js';
 import { buildCustomFnFilter } from './compiler.js';
@@ -110,12 +111,12 @@ export function createPlanReportForQuery(
 	query: QueryIntent,
 	model: ModelIR | undefined,
 	defaultFilters?: CompileOptions['defaultFilters'],
-	isLocalSource?: (name: string) => boolean,
+	classifySource?: (name: string) => 'local' | 'declared',
 ): PlanReport {
 	const resolution = resolveReportIncludes(query, [], model, {
 		...(defaultFilters && { defaultFilters }),
 		skipRootDefaultFilter: true,
-		isLocalSource,
+		classifySource,
 	});
 	return markPlannedReport({
 		rootTable: query.from,
@@ -135,6 +136,39 @@ export function createPlanReportForQuery(
 	});
 }
 
+/**
+ * How an issued intent is planned in the scope it is compiled in.
+ *
+ * - The plan made when it was issued is reused only when it was planned with
+ *   no query-local name and this scope has none either.
+ * - Otherwise its issuer plans it here (`planIn`), with the issuer's own plan
+ *   options, relation hints and default filters.
+ * - An intent with a policy and no issuer plan (a raw CTE's outer query) is
+ *   planned with that policy's filters; one with no policy, with the compile
+ *   options' filters.
+ */
+export function issuedReadPlan(
+	query: QueryIntent,
+	bindingNames: AdapterCompilerDeps['bindingNames'],
+	scope: AdapterCompilerDeps['scope'],
+	fallbackFilters: CompileOptions['defaultFilters'],
+	hasRegisteredSource = false,
+):
+	| { readonly report: PlanReport }
+	| { readonly filters: CompileOptions['defaultFilters'] } {
+	const entry = getRelationalReadPolicy(query);
+	if (entry === undefined) return { filters: fallbackFilters };
+	const scopeHasLocalNames =
+		hasRegisteredSource ||
+		(bindingNames?.size ?? 0) > 0 ||
+		(scope?.sources.size ?? 0) > 0;
+	const issued = scopeHasLocalNames ? undefined : getRelationalReadPlan(query);
+	if (issued) return { report: issued };
+	if (entry.planIn)
+		return { report: entry.planIn(sourceClassifier(bindingNames, scope)) };
+	return { filters: entry.filters };
+}
+
 function createPlanReportForCteQuery(
 	query: QueryIntent,
 	deps: AdapterCompilerDeps,
@@ -142,35 +176,33 @@ function createPlanReportForCteQuery(
 ): PlanReport {
 	const queryLocalSource =
 		hasRegisteredSource || hasBindingName(deps.bindingNames, query.from);
-	const isLocalSource = localSourcePredicate(deps.bindingNames, deps.scope);
-	const issued = getRelationalReadPlan(query, queryLocalSource);
-	if (issued) return issued;
-	if (queryLocalSource) {
+	const classifySource = sourceClassifier(deps.bindingNames, deps.scope);
+	const issued = issuedReadPlan(
+		query,
+		deps.bindingNames,
+		deps.scope,
+		deps.defaultFilters,
+		hasRegisteredSource,
+	);
+	if ('report' in issued) return issued.report;
+	if (queryLocalSource || deps.model.getTable(query.from) === undefined) {
 		return createPlanReportForQuery(
 			query,
 			deps.model,
-			deps.defaultFilters,
-			isLocalSource,
-		);
-	}
-	if (deps.model.getTable(query.from) === undefined) {
-		return createPlanReportForQuery(
-			query,
-			deps.model,
-			deps.defaultFilters,
-			isLocalSource,
+			issued.filters,
+			classifySource,
 		);
 	}
 	return planInScope(
 		query,
 		deps.model,
 		{
-			...(deps.defaultFilters && { defaultFilters: deps.defaultFilters }),
+			...(issued.filters && { defaultFilters: issued.filters }),
 			...(deps.dialectCapabilities !== undefined && {
 				dialectCapabilities: deps.dialectCapabilities,
 			}),
 		},
-		{ isLocalSource },
+		{ classifySource },
 	);
 }
 

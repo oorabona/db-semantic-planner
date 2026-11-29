@@ -11,6 +11,7 @@ import {
 	type RelationBinding,
 	relationBinding,
 	relationBindingFor,
+	tableBindingFor,
 } from '../../binding-registry.js';
 import { normalizeParamIntent, unwrapParamIntent } from '../../param-intent.js';
 import { createParamRef, createTypeCastParamRef } from '../../param-ref.js';
@@ -135,7 +136,7 @@ export function resolveAddressedColumn(
 	correlationRelation?: string,
 ) {
 	const range = operand.range;
-	const source = relationBindingFor(ctx.scope, queryLocal(range.table));
+	const source = tableBindingFor(ctx.scope, queryLocal(range.table));
 	const binding =
 		relationBindingFor(ctx.scope, queryLocal(range.alias)) ??
 		(source && source.kind !== 'declared-table'

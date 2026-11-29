@@ -279,20 +279,27 @@ function compileJsonAggRecursive(
 			queryLocal(innerAlias),
 			resolveRelationTarget(queryLocal(targetTable), ctx),
 		),
-		scope: queryScope([
-			...((
-				ctx.scope ??
+		scope: queryScope(
+			[
+				...((
+					ctx.scope ??
+					queryScopeForBindingProjections(
+						ctx.bindingNames,
+						ctx.relationTargetProjections,
+					)
+				)?.bindings.values() ?? []),
+				relationBinding({
+					qualifier: queryLocal(innerAlias),
+					kind: 'declared-table',
+					logicalTable: targetTable,
+				}),
+			],
+			ctx.scope ??
 				queryScopeForBindingProjections(
 					ctx.bindingNames,
 					ctx.relationTargetProjections,
-				)
-			)?.bindings.values() ?? []),
-			relationBinding({
-				qualifier: queryLocal(innerAlias),
-				kind: 'declared-table',
-				logicalTable: targetTable,
-			}),
-		]),
+				),
+		),
 	};
 	let whereExpr: Node = buildKeyCorrelation(
 		innerAlias,

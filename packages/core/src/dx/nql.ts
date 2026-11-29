@@ -745,7 +745,7 @@ export function createBindingFinalPlan(
 			defaultFilters: queryLocalDefaultFilters(bundle, defaultFilters),
 		}),
 		skipRootDefaultFilter: true,
-		isLocalSource: localSources(bundle),
+		classifySource: localSources(bundle),
 	});
 	return markPlannedReport({
 		rootTable: intent.from,
@@ -821,8 +821,10 @@ function createNqlStatementBundle(
 }
 
 /** A binding of the bundle wins over a model table of the same name. */
-function localSources(bundle: CompiledNqlQuery): (name: string) => boolean {
-	return (name) => bundle.bindings?.has(name) ?? false;
+function localSources(
+	bundle: CompiledNqlQuery,
+): (name: string) => 'local' | 'declared' {
+	return (name) => (bundle.bindings?.has(name) ? 'local' : 'declared');
 }
 
 /** Binding bodies retain physical filters; their consumers see derived ranges. */
@@ -861,7 +863,7 @@ export function compileNqlRead<T = unknown>(
 					}),
 					...(adapter && { dialectCapabilities: adapter.dialectCapabilities }),
 				},
-				{ isLocalSource: localSources(bundle) },
+				{ classifySource: localSources(bundle) },
 			);
 	const finalStep = createNqlProgramSteps({
 		kind: 'query',
@@ -1722,7 +1724,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 					dialectCapabilities: this.adapter.dialectCapabilities,
 				}),
 			},
-			{ isLocalSource: localSources(compiled.bundle) },
+			{ classifySource: localSources(compiled.bundle) },
 		);
 	}
 

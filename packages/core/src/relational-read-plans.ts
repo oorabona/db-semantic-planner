@@ -3,43 +3,58 @@ import type {
 	PlanOptions,
 	PlanReport,
 	QueryIntent,
+	ResolvedRange,
 } from '@dbsp/types';
-import { assertUnplannedDefaultFilters } from './dx/default-filter-refusals.js';
+
+/** Classify the name a FROM writes in the scope a query is compiled in. */
+export type SourceClassifier = (name: string) => ResolvedRange['source'];
+
+/**
+ * What a builder registers on an intent it issues: its read policy, and how
+ * to plan that intent in the scope it is finally compiled in.
+ */
+export interface RelationalReadEntry {
+	/** The plan made when the intent was issued. */
+	readonly report?: PlanReport;
+	/** The query-local names `report` was planned with. */
+	readonly localNames?: readonly string[];
+	readonly model: ModelIR;
+	/** The issuer's complete default filters; `undefined` after an opt-out. */
+	readonly filters: PlanOptions['defaultFilters'];
+	/**
+	 * Plan the issuer's query in a compile scope, with the issuer's own plan
+	 * options, relation hints and filters.
+	 */
+	readonly planIn?: (classifySource: SourceClassifier) => PlanReport;
+}
 
 // Retain the plan issued with each builder's policy, including opted-out leaves.
 // These bodies are in-process intents; policy is not public intent syntax.
-const plans = new WeakMap<
-	QueryIntent,
-	{
-		report?: PlanReport;
-		model: ModelIR;
-		filters: PlanOptions['defaultFilters'];
-	}
->();
+const plans = new WeakMap<QueryIntent, RelationalReadEntry>();
+
 export function registerRelationalReadPlan(
 	report: PlanReport,
 	model: ModelIR,
 	filters: PlanOptions['defaultFilters'],
+	localNames: readonly string[] = [],
+	planIn?: RelationalReadEntry['planIn'],
 ): QueryIntent {
-	plans.set(report.intent, { report, model, filters });
+	plans.set(report.intent, {
+		report,
+		localNames,
+		model,
+		filters,
+		...(planIn && { planIn }),
+	});
 	return report.intent;
 }
+
+/** The plan issued for an intent, when it was planned with no query-local name. */
 export function getRelationalReadPlan(
 	intent: QueryIntent,
-	queryLocalSource = false,
 ): PlanReport | undefined {
 	const issued = plans.get(intent);
-	if (!issued) return undefined;
-	if (queryLocalSource) {
-		assertUnplannedDefaultFilters(
-			intent,
-			issued.model,
-			issued.filters,
-			'CTE binding',
-		);
-		return undefined;
-	}
-	return issued.report;
+	return issued?.localNames?.length ? undefined : issued?.report;
 }
 
 /** Associate a raw nested body with its issuer, including an explicit opt-out. */
@@ -47,10 +62,13 @@ export function registerRelationalReadPolicy(
 	intent: QueryIntent,
 	model: ModelIR,
 	filters: PlanOptions['defaultFilters'],
+	planIn?: RelationalReadEntry['planIn'],
 ): QueryIntent {
-	plans.set(intent, { model, filters });
+	plans.set(intent, { model, filters, ...(planIn && { planIn }) });
 	return intent;
 }
-export function getRelationalReadPolicy(intent: QueryIntent) {
+export function getRelationalReadPolicy(
+	intent: QueryIntent,
+): RelationalReadEntry | undefined {
 	return plans.get(intent);
 }
