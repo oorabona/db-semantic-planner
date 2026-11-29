@@ -543,7 +543,7 @@ describe('F16: Mutation bind with RETURNING', () => {
 
 	it('F16c: delete with RETURNING + bind populates bindings', () => {
 		const result = compileNql(
-			'delete from users where active = false | select id, email | bind removed\nusers | where id in (removed)',
+			'delete from users where active = false | select id, email | bind removed\nremoved | select id',
 		);
 
 		// bindings should contain synthetic QueryIntent with both columns

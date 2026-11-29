@@ -412,6 +412,33 @@ function extractReturningItems(
  */
 
 /**
+ * The output columns of a bound query (#1138), each named or `undefined` when
+ * unnamed: `select id` exposes `id`, `select id as key` and
+ * `select lower(title) as t` expose `key` and `t`. Undefined when the select
+ * form does not list its columns.
+ */
+function bindingOutputColumns(
+	query: QueryIntent,
+): readonly (string | undefined)[] | undefined {
+	const select = query.select;
+	if (select && 'fields' in select)
+		return (select as SelectFieldsIntent).fields;
+	if (select?.type !== 'expressions') return undefined;
+	return select.columns.map((column) => {
+		const named = column as {
+			alias?: unknown;
+			as?: unknown;
+			defaultRelationColumnLabel?: unknown;
+		};
+		// A relation column's default label (`posts.id`) reads as a relation path.
+		if (named.defaultRelationColumnLabel === true) return undefined;
+		if (typeof named.alias === 'string') return named.alias;
+		if (typeof named.as === 'string') return named.as;
+		return column.kind === 'column' ? column.column : undefined;
+	});
+}
+
+/**
  * Walk a WhereIntent tree and resolve any IN clause whose values contain
  * a branded binding reference matching a bound CTE name -> convert to subquery.
  */
@@ -433,12 +460,19 @@ export function resolveBindingsInWhere(
 				const ref = getNqlBindingRefName(val);
 				if (bindings.has(ref)) {
 					const boundQuery = bindings.get(ref)!;
-					const boundSelect = boundQuery.select;
-					/* v8 ignore next — defensive: bound queries from NQL always have select.fields -- @preserve */
-					const selectFields: readonly string[] | undefined =
-						boundSelect && 'fields' in boundSelect
-							? (boundSelect as SelectFieldsIntent).fields
-							: undefined;
+					const outputColumns = bindingOutputColumns(boundQuery);
+					if (outputColumns !== undefined && outputColumns.length !== 1)
+						throw new NqlSemanticException(
+							NqlErrorCodes.SEM_INVALID_SYNTAX,
+							`where ${inWhere.field} in (${ref}) needs a binding that exposes exactly one column; '${ref}' exposes ${outputColumns.length} (${outputColumns.map((name) => name ?? 'an unnamed expression').join(', ')})`,
+						);
+					const onlyName = outputColumns?.[0];
+					if (outputColumns !== undefined && onlyName === undefined)
+						throw new NqlSemanticException(
+							NqlErrorCodes.SEM_INVALID_SYNTAX,
+							`where ${inWhere.field} in (${ref}) needs the binding's column to have a name; alias it in the binding (select … as name)`,
+						);
+					const selectFields = onlyName === undefined ? undefined : [onlyName];
 					const cteRef: QueryIntent = {
 						type: 'select',
 						from: ref,
