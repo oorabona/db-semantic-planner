@@ -135,6 +135,7 @@ accessor), a binary value in a column that is not `bytea`, or a column declared 
 `geometry` or `geography` (types whose array form an `unnest` column cannot carry) takes
 VALUES instead, so it stores the same rows. This holds above the threshold and with `batchThreshold: 0`. Such a batch compiles every cell in place, so it uses one parameter per
 bound value (an expression may emit none, one or several), and it is refused above 65,535 parameters: split the rows.
+As the final statement of an NQL program, the count includes the parameters of the program's bindings.
 
 ---
 

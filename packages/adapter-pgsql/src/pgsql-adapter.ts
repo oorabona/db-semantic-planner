@@ -26,7 +26,7 @@ import type {
 	TruncateOptions,
 	VacuumOptions,
 } from '@dbsp/core';
-import { POSTGRESQL_CAPABILITIES } from '@dbsp/core';
+import { InvalidOperationError, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
 import { inspectMutationRows } from '@dbsp/core/internal';
 import type {
 	Adapter,
@@ -87,6 +87,7 @@ import {
 	compileUpdate as compileUpdateImpl,
 	compileUpsertFrom as compileUpsertFromImpl,
 	compileUpsert as compileUpsertImpl,
+	POSTGRESQL_PARAMETER_LIMIT,
 	validateMutationRowCount,
 } from './adapter-compiler-mutations.js';
 import {
@@ -3479,6 +3480,17 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			return guardCompiledQuery(
 				finalizeEnvelope<T>(compiledEnvelope),
 				'NQL bundle',
+			);
+		}
+
+		// The binding CTEs' parameters precede the final statement's: the composed
+		// statement is the one the driver numbers on 16 bits (#1156).
+		const total = parameters.length + compiledEnvelope.parameters.length;
+		if (total > POSTGRESQL_PARAMETER_LIMIT) {
+			const operation = bundle.mutation?.type ?? 'select';
+			throw new InvalidOperationError(
+				operation,
+				`${operation}: the NQL statement requires ${total} parameters (${parameters.length} from its bindings), exceeding PostgreSQL limit ${POSTGRESQL_PARAMETER_LIMIT}`,
 			);
 		}
 
