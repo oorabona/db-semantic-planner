@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import {
 	canonicalJsonDigest,
 	decideDestructiveDecision,
+	escapeDiagnosticText,
 	outcomeClaimEventId,
 	outcomeClaimId,
 	projectLedgerChain,
@@ -685,7 +686,9 @@ export async function executeGeneratorPlan(input: {
 	const parentTableAddress = (address: LedgerAddress): LedgerAddress => {
 		const parent = address.parent;
 		if (parent?.kind !== 'table')
-			throw new Error(`index address ${address.name} has no parent table`);
+			throw new Error(
+				`index address ${escapeDiagnosticText(address.name)} has no parent table`,
+			);
 		return {
 			scope: address.scope,
 			engine: parent.engine,
@@ -745,7 +748,9 @@ export async function executeGeneratorPlan(input: {
 			return typeof oid === 'string' ? oid : undefined;
 		})();
 		if (recordedOid === undefined)
-			return { refused: `dbsp does not manage table ${table.name}` };
+			return {
+				refused: `dbsp does not manage table ${escapeDiagnosticText(table.name)}`,
+			};
 		// Locate the table by its recorded OID, lock it, then confirm the name
 		// still resolves to that OID under the lock.
 		const located = (
@@ -760,7 +765,7 @@ export async function executeGeneratorPlan(input: {
 			located.table_name !== table.name
 		)
 			return {
-				refused: `managed table ${table.name} is not at its recorded identity`,
+				refused: `managed table ${escapeDiagnosticText(table.name)} is not at its recorded identity`,
 			};
 		await session.query(
 			`LOCK TABLE ONLY ${quote(String(located.schema_name))}.${quote(String(located.table_name))} IN ${mode} MODE`,
@@ -768,7 +773,7 @@ export async function executeGeneratorPlan(input: {
 		const parentOid = await managedParentOid(session, table);
 		if (parentOid !== recordedOid)
 			return {
-				refused: `dbsp does not manage table ${table.name} under its live identity`,
+				refused: `dbsp does not manage table ${escapeDiagnosticText(table.name)} under its live identity`,
 			};
 		return { parentOid };
 	};
@@ -791,15 +796,16 @@ export async function executeGeneratorPlan(input: {
 				return { kind: 'refused' as const, detail };
 			};
 			try {
+				// Set before BEGIN: every exit after it must roll back.
+				open = true;
 				const begun = await beginIndexOperation(
 					session,
 					address,
 					'ACCESS SHARE',
 				);
-				open = true;
 				if ('refused' in begun)
 					return refuse(
-						`index adoption for ${address.name} refuses: ${begun.refused}`,
+						`index adoption for ${escapeDiagnosticText(address.name)} refuses: ${begun.refused}`,
 					);
 				const chain = await readPgLedgerAddressChain(
 					session,
@@ -808,7 +814,7 @@ export async function executeGeneratorPlan(input: {
 				);
 				if (chain.terminalMember !== undefined)
 					return refuse(
-						`index adoption for ${address.name} refuses: its address already has a ledger record`,
+						`index adoption for ${escapeDiagnosticText(address.name)} refuses: its address already has a ledger record`,
 					);
 				const proof = await input.indexOperations.proveAdoption(
 					session,
@@ -817,7 +823,7 @@ export async function executeGeneratorPlan(input: {
 				);
 				if (proof.kind !== 'match')
 					return refuse(
-						`index adoption for ${address.name} refuses: ${proof.reason}`,
+						`index adoption for ${escapeDiagnosticText(address.name)} refuses: ${proof.reason}`,
 					);
 				const claimId = outcomeClaimId(executionId, plannedClaimKey, address);
 				const result = await executePgAdmittedOperation(session, {
@@ -866,7 +872,7 @@ export async function executeGeneratorPlan(input: {
 								)?.oid;
 								if (oid !== proof.oid)
 									throw new Error(
-										`index adoption for ${address.name} refuses: its identity changed after its proof`,
+										`index adoption for ${escapeDiagnosticText(address.name)} refuses: its identity changed after its proof`,
 									);
 								return proof.observed;
 							},
@@ -919,15 +925,16 @@ export async function executeGeneratorPlan(input: {
 				return { kind: 'refused' as const, detail };
 			};
 			try {
+				// Set before BEGIN: every exit after it must roll back.
+				open = true;
 				const begun = await beginIndexOperation(
 					session,
 					address,
 					'ACCESS EXCLUSIVE',
 				);
-				open = true;
 				if ('refused' in begun)
 					return refuse(
-						`index removal for ${address.name} refuses: ${begun.refused}`,
+						`index removal for ${escapeDiagnosticText(address.name)} refuses: ${begun.refused}`,
 					);
 				const live = await readPgCatalogueIdentity(session, address);
 				const admittedOid = (
@@ -937,7 +944,7 @@ export async function executeGeneratorPlan(input: {
 				)?.oid;
 				if (typeof admittedOid !== 'string')
 					return refuse(
-						`index removal for ${address.name} refuses: the index is absent`,
+						`index removal for ${escapeDiagnosticText(address.name)} refuses: the index is absent`,
 					);
 				const recheck = await input.indexOperations!.recheckRemoval(
 					session,
@@ -945,7 +952,7 @@ export async function executeGeneratorPlan(input: {
 				);
 				if (recheck !== undefined)
 					return refuse(
-						`index removal for ${address.name} refuses: ${recheck}`,
+						`index removal for ${escapeDiagnosticText(address.name)} refuses: ${recheck}`,
 					);
 				const claimId = outcomeClaimId(executionId, plannedClaimKey, address);
 				const result = await executePgAdmittedOperation(session, {
@@ -1025,12 +1032,12 @@ export async function executeGeneratorPlan(input: {
 								if (surviving?.oid_present === true)
 									return {
 										kind: 'outcome-protocol-refused',
-										reason: `index removal for ${address.name} refuses: the admitted index survived its DROP`,
+										reason: `index removal for ${escapeDiagnosticText(address.name)} refuses: the admitted index survived its DROP`,
 									};
 								if (surviving?.name_present === true)
 									return {
 										kind: 'outcome-protocol-refused',
-										reason: `index removal for ${address.name} refuses: another relation holds its name after the DROP`,
+										reason: `index removal for ${escapeDiagnosticText(address.name)} refuses: another relation holds its name after the DROP`,
 									};
 								return undefined;
 							},

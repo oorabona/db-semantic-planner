@@ -1808,13 +1808,15 @@ export function physicalConvergeOptions(
  *
  * Converge records each declared index of a table it manages at the index's
  * own ledger address (`adopt_index`): when it adopts the table, and once as a
- * backfill for a table adopted before index records existed. It records an
+ * backfill for an index with no ledger event of its own (a table adopted
+ * before index records existed, for example). It records an
  * index only when the live index matches its declaration (method, keys,
  * collations, operator classes and their parameters, predicate, validity);
  * the recorded identity is the index OID at that moment, so an index dropped
  * and recreated identically before its backfill is recorded under its new OID.
- * A concurrent rename after that observation is not prevented: the record
- * keeps the old name, and a later removal at the new name refuses.
+ * A concurrent rename is not prevented: during the record's transaction it
+ * makes the record refuse and roll back; after it, the record keeps the old
+ * name, and a later removal at the new name refuses.
  * It drops an index it manages once the model stops declaring it
  * (`drop_index`), in one transaction holding the ledger locks and ACCESS
  * EXCLUSIVE on the table, under the same lock_timeout. An index named in its
@@ -2259,11 +2261,6 @@ export async function convergePgPhysical(
 				adoptionSteps
 					.filter((step) => step.address?.kind === 'table')
 					.map((step) => step.address!.name),
-			),
-			createdTables: new Set(
-				diff.changes
-					.filter((change) => change.kind === 'create_table')
-					.map((change) => change.table),
 			),
 			refuse: (kind, changes, detail) => refusal(kind, changes, detail),
 		});

@@ -559,7 +559,22 @@ function clientWithIndexFacts(names: readonly string[]): PoolClient {
 							dependents: [],
 						})),
 					}
-				: query(sql),
+				: sql.includes('index_relation.relname = $3')
+					? // The removal planning's read of the target's definition.
+						{
+							rows: [
+								{
+									object_oid: '100',
+									relation_oid: '10',
+									method_name: 'btree',
+									is_valid: true,
+									is_ready: true,
+									is_live: true,
+									key_columns: ['email'],
+								},
+							],
+						}
+					: query(sql),
 		),
 	} as unknown as PoolClient;
 }

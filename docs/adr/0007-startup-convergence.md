@@ -54,9 +54,11 @@ a check mode to `convergePg` that plans without executing; `dbsp migrate` does n
   PostgreSQL built-in base type or an enum.
 - Indexes the caller manages itself, named in `externalIndexes`, are never dropped and are not
   reported as drift.
-- Index records and the removal of an index converge manages (#1128). Each declared index of a managed
-  table gets its own ledger record, holding its OID: when converge creates it, when converge adopts its
-  table, or once, by a backfill, for a table adopted before index records existed. An index the model
+- Index records and the removal of an index converge manages (#1128). A declared index of a managed
+  table whose live index matches its declaration gets its own ledger record, holding its OID: when
+  converge creates it, when converge adopts its table, or once, by a backfill, when it has no ledger
+  event of its own (a table adopted before index records existed, for example). The guide lists the
+  declared indexes that stay unrecorded. An index the model
   no longer declares is dropped when its record's identity is the live index's; an index still named in
   its table's recorded adoption declaration and matching that entry is recorded and then dropped in the
   same call. A backfill proves an index by its name and a definition PostgreSQL builds and compares,

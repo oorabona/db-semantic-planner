@@ -15,6 +15,7 @@
  */
 import type { IndexIR } from '@dbsp/types';
 import { generateCreateIndex } from './ddl-generator.js';
+import { DEFAULT_DDL_LOCK_TIMEOUT_MS } from './lock-timeout.js';
 import { quoteIdent } from './phases/utils.js';
 
 type Queryable = {
@@ -68,7 +69,7 @@ const NO_LONGER_APPLIES = new Set(['42703', '42704', '42883', '42601']);
 const KEY_COUNT =
 	"CASE WHEN index_meta_json.value ? 'indnkeyatts' THEN (index_meta_json.value ->> 'indnkeyatts')::integer ELSE index_meta.indnatts END";
 
-const PROJECTION_SELECT = `SELECT relation.oid::text AS relation_oid, index_relation.oid::text AS object_oid, index_relation.relkind AS relation_kind, access_method.amname AS method_name, index_meta.indisunique AS is_unique, index_meta.indisvalid AS is_valid, index_meta.indisready AS is_ready, index_meta.indislive AS is_live, index_meta.indisprimary AS is_primary, index_meta.indisexclusion AS is_exclusion, index_meta.indimmediate AS is_immediate, index_meta.indisreplident AS is_replica_identity, EXISTS (SELECT 1 FROM pg_catalog.pg_constraint owner WHERE owner.conindid = index_meta.indexrelid AND owner.contype IN ('p', 'u', 'x')) AS is_constraint_owned, CASE WHEN index_meta_json.value ? 'indnullsnotdistinct' THEN (index_meta_json.value ->> 'indnullsnotdistinct')::boolean ELSE false END AS nulls_not_distinct, ARRAY(SELECT attribute.attname::text FROM unnest(index_meta.indkey) WITH ORDINALITY AS key_column(attnum, position) LEFT JOIN pg_catalog.pg_attribute attribute ON attribute.attrelid = index_meta.indrelid AND attribute.attnum = key_column.attnum WHERE key_column.position <= ${KEY_COUNT} ORDER BY key_column.position) AS key_columns, ARRAY(SELECT pg_catalog.pg_get_indexdef(index_meta.indexrelid, key_position, false) FROM pg_catalog.generate_series(1, ${KEY_COUNT}) AS key_position ORDER BY key_position) AS key_definitions, ARRAY(SELECT attribute.attname::text FROM unnest(index_meta.indkey) WITH ORDINALITY AS include_column(attnum, position) JOIN pg_catalog.pg_attribute attribute ON attribute.attrelid = index_meta.indrelid AND attribute.attnum = include_column.attnum WHERE include_column.position > ${KEY_COUNT} ORDER BY include_column.position) AS include_columns, ARRAY(SELECT opclass.opcname::text FROM unnest(index_meta.indclass) WITH ORDINALITY AS index_opclass(opclass_oid, position) JOIN pg_catalog.pg_opclass opclass ON opclass.oid = index_opclass.opclass_oid WHERE index_opclass.position <= ${KEY_COUNT} ORDER BY index_opclass.position) AS opclasses, ARRAY(SELECT index_opclass.opclass_oid::text FROM unnest(index_meta.indclass) WITH ORDINALITY AS index_opclass(opclass_oid, position) WHERE index_opclass.position <= ${KEY_COUNT} ORDER BY index_opclass.position) AS opclass_oids, ARRAY(SELECT index_collation.collation_oid::text FROM unnest(index_meta.indcollation) WITH ORDINALITY AS index_collation(collation_oid, position) WHERE index_collation.position <= ${KEY_COUNT} ORDER BY index_collation.position) AS collation_oids, ARRAY(SELECT index_attribute.attoptions::text FROM pg_catalog.pg_attribute index_attribute WHERE index_attribute.attrelid = index_meta.indexrelid AND index_attribute.attnum > 0 AND index_attribute.attnum <= ${KEY_COUNT} ORDER BY index_attribute.attnum) AS opclass_options, ARRAY(SELECT index_option.option::text FROM unnest(index_meta.indoption) WITH ORDINALITY AS index_option(option, position) WHERE index_option.position <= ${KEY_COUNT} ORDER BY index_option.position) AS key_options, COALESCE(index_relation.reloptions, ARRAY[]::text[]) AS reloptions, pg_catalog.pg_get_expr(index_meta.indpred, index_meta.indrelid, false) AS predicate_expression FROM pg_catalog.pg_index index_meta CROSS JOIN LATERAL (SELECT pg_catalog.to_jsonb(index_meta) AS value) index_meta_json JOIN pg_catalog.pg_class relation ON relation.oid = index_meta.indrelid JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace JOIN pg_catalog.pg_class index_relation ON index_relation.oid = index_meta.indexrelid JOIN pg_catalog.pg_am access_method ON access_method.oid = index_relation.relam`;
+const PROJECTION_SELECT = `SELECT relation.oid::text AS relation_oid, index_relation.oid::text AS object_oid, index_relation.relkind AS relation_kind, access_method.amname AS method_name, index_meta.indisunique AS is_unique, index_meta.indisvalid AS is_valid, index_meta.indisready AS is_ready, index_meta.indislive AS is_live, index_meta.indisprimary AS is_primary, index_meta.indisexclusion AS is_exclusion, index_meta.indimmediate AS is_immediate, index_meta.indisreplident AS is_replica_identity, EXISTS (SELECT 1 FROM pg_catalog.pg_constraint owner WHERE owner.conindid = index_meta.indexrelid AND owner.contype IN ('p', 'u', 'x')) AS is_constraint_owned, CASE WHEN index_meta_json.value ? 'indnullsnotdistinct' THEN (index_meta_json.value ->> 'indnullsnotdistinct')::boolean ELSE false END AS nulls_not_distinct, ARRAY(SELECT attribute.attname::text FROM pg_catalog.unnest(index_meta.indkey) WITH ORDINALITY AS key_column(attnum, position) LEFT JOIN pg_catalog.pg_attribute attribute ON attribute.attrelid = index_meta.indrelid AND attribute.attnum = key_column.attnum WHERE key_column.position <= ${KEY_COUNT} ORDER BY key_column.position) AS key_columns, ARRAY(SELECT pg_catalog.pg_get_indexdef(index_meta.indexrelid, key_position, false) FROM pg_catalog.generate_series(1, ${KEY_COUNT}) AS key_position ORDER BY key_position) AS key_definitions, ARRAY(SELECT attribute.attname::text FROM pg_catalog.unnest(index_meta.indkey) WITH ORDINALITY AS include_column(attnum, position) JOIN pg_catalog.pg_attribute attribute ON attribute.attrelid = index_meta.indrelid AND attribute.attnum = include_column.attnum WHERE include_column.position > ${KEY_COUNT} ORDER BY include_column.position) AS include_columns, ARRAY(SELECT opclass.opcname::text FROM pg_catalog.unnest(index_meta.indclass) WITH ORDINALITY AS index_opclass(opclass_oid, position) JOIN pg_catalog.pg_opclass opclass ON opclass.oid = index_opclass.opclass_oid WHERE index_opclass.position <= ${KEY_COUNT} ORDER BY index_opclass.position) AS opclasses, ARRAY(SELECT index_opclass.opclass_oid::text FROM pg_catalog.unnest(index_meta.indclass) WITH ORDINALITY AS index_opclass(opclass_oid, position) WHERE index_opclass.position <= ${KEY_COUNT} ORDER BY index_opclass.position) AS opclass_oids, ARRAY(SELECT index_collation.collation_oid::text FROM pg_catalog.unnest(index_meta.indcollation) WITH ORDINALITY AS index_collation(collation_oid, position) WHERE index_collation.position <= ${KEY_COUNT} ORDER BY index_collation.position) AS collation_oids, ARRAY(SELECT index_attribute.attoptions::text FROM pg_catalog.pg_attribute index_attribute WHERE index_attribute.attrelid = index_meta.indexrelid AND index_attribute.attnum > 0 AND index_attribute.attnum <= ${KEY_COUNT} ORDER BY index_attribute.attnum) AS opclass_options, ARRAY(SELECT index_option.option::text FROM pg_catalog.unnest(index_meta.indoption) WITH ORDINALITY AS index_option(option, position) WHERE index_option.position <= ${KEY_COUNT} ORDER BY index_option.position) AS key_options, COALESCE(index_relation.reloptions, ARRAY[]::text[]) AS reloptions, pg_catalog.pg_get_expr(index_meta.indpred, index_meta.indrelid, false) AS predicate_expression FROM pg_catalog.pg_index index_meta CROSS JOIN LATERAL (SELECT pg_catalog.to_jsonb(index_meta) AS value) index_meta_json JOIN pg_catalog.pg_class relation ON relation.oid = index_meta.indrelid JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace JOIN pg_catalog.pg_class index_relation ON index_relation.oid = index_meta.indexrelid JOIN pg_catalog.pg_am access_method ON access_method.oid = index_relation.relam`;
 
 function strings(value: unknown): readonly string[] {
 	return Array.isArray(value) ? value.map((item) => String(item)) : [];
@@ -115,13 +116,22 @@ function observation(row: Record<string, unknown>): PgIndexObservation {
 }
 
 /** Every structural field except the replica-identity flag, which a scratch index never has. */
+/**
+ * The definition part of a projection, as one comparable string: every field
+ * but `replicaIdentity`, which is a table setting, not part of the definition.
+ */
+export function pgIndexDefinitionText(
+	projection: PgIndexDefinitionProjection,
+): string {
+	const { replicaIdentity: _replicaIdentity, ...definition } = projection;
+	return JSON.stringify(definition);
+}
+
 function sameDefinition(
 	live: PgIndexDefinitionProjection,
 	scratch: PgIndexDefinitionProjection,
 ): boolean {
-	const { replicaIdentity: _left, ...left } = live;
-	const { replicaIdentity: _right, ...right } = scratch;
-	return JSON.stringify(left) === JSON.stringify(right);
+	return pgIndexDefinitionText(live) === pgIndexDefinitionText(scratch);
 }
 
 /** Read one live index of a table by its physical name, in one statement. */
@@ -191,6 +201,10 @@ export async function provePgIndexDefinition(
 		if (errorCode(error) !== '25P01') throw error;
 		await executor.query('BEGIN');
 		transactionStarted = true;
+		// A proof outside a caller's transaction bounds its own lock wait.
+		await executor.query(
+			`SET LOCAL lock_timeout = '${DEFAULT_DDL_LOCK_TIMEOUT_MS}ms'`,
+		);
 		await executor.query(`SAVEPOINT ${quoteIdent(savepoint, 'alias')}`);
 	}
 	let outcome: PgIndexDefinitionProof | undefined;

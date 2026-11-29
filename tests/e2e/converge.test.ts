@@ -5169,6 +5169,14 @@ describe('convergePg', () => {
 		it('keeps a committed index record when the removal after it times out', async () => {
 			const target = await prePortSymbols();
 			const pool = await getTestPool();
+			const checked = await convergePg(pool, withoutSynthetic(), {
+				schema: target,
+				mode: 'check',
+			});
+			if (checked.kind !== 'would-apply') throw new Error(checked.kind);
+			const [adopt, drop] = checked.steps as readonly {
+				readonly stepKey: string;
+			}[];
 			const holder = await holdSymbols(target);
 			let result: unknown;
 			try {
@@ -5179,8 +5187,8 @@ describe('convergePg', () => {
 			}
 			expect(result).toMatchObject({
 				kind: 'partially-applied',
-				completedStepKeys: [expect.stringMatching(/index-adoption$/)],
-				notStartedStepKeys: [expect.any(String)],
+				completedStepKeys: [adopt!.stepKey],
+				notStartedStepKeys: [drop!.stepKey],
 			});
 			expect(
 				(await indexEvents(target, synthetic.name)).map(
@@ -5434,7 +5442,10 @@ describe('convergePg', () => {
 						),
 					],
 				}),
-			).rejects.toMatchObject({ refusal: 'adoption-refused' });
+			).rejects.toMatchObject({
+				refusal: 'adoption-refused',
+				detail: expect.stringContaining('no live index has its name any more'),
+			});
 			expect(await indexEvents(target, synthetic.name)).toEqual([]);
 			expect(await reservationCount(target)).toBe(0);
 		});
@@ -5501,6 +5512,69 @@ describe('convergePg', () => {
 			expect(recreated).not.toBe(original);
 			expect(await indexEvents(target, synthetic.name)).toEqual(before);
 			expect(await reservationCount(target)).toBe(0);
+		});
+
+		it('refuses a removal whose index definition an application step changed after planning', async () => {
+			const target = await createdSymbols();
+			const pool = await getTestPool();
+			const before = await indexEvents(target, synthetic.name);
+			const original = await liveIndexOid(target, synthetic.name);
+			await expect(
+				convergePg(pool, withoutSynthetic(), {
+					schema: target,
+					steps: [
+						beforeDdl(
+							'refill-synthetic',
+							`ALTER INDEX "${target}".${synthetic.name} SET (fillfactor = 50)`,
+						),
+					],
+				}),
+			).rejects.toMatchObject({
+				refusal: 'execution-refused',
+				detail: expect.stringContaining(
+					`index removal for ${synthetic.name} refuses: its definition changed after planning`,
+				),
+			});
+			expect(await liveIndexOid(target, synthetic.name)).toBe(original);
+			expect(await indexEvents(target, synthetic.name)).toEqual(before);
+			expect(await reservationCount(target)).toBe(0);
+		});
+
+		it('escapes the name of a foreign key created after planning in the removal detail', async () => {
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			const parentOnly = (indexes: TableIR['indexes']) =>
+				model([
+					{
+						name: 'parent',
+						columns: [
+							{ name: 'id', type: 'integer', nullable: false },
+							{ name: 'code', type: 'integer', nullable: false },
+						],
+						primaryKey: 'id',
+						foreignKeys: [],
+						indexes,
+					},
+				]);
+			await convergePg(pool, parentOnly([parentCode]), {
+				schema: target,
+				initialize: 'pristine',
+			});
+			const refusal = await convergePg(pool, parentOnly([]), {
+				schema: target,
+				steps: [
+					beforeDdl(
+						'outsider-fk',
+						`CREATE TABLE "${target}".outsider (id integer PRIMARY KEY, parent_code integer, CONSTRAINT "fk_line\nbreak" FOREIGN KEY (parent_code) REFERENCES "${target}".parent (code))`,
+					),
+				],
+			}).then(
+				() => undefined,
+				(error: unknown) => error as { refusal?: string; detail?: string },
+			);
+			expect(refusal?.refusal).toBe('execution-refused');
+			expect(refusal?.detail).toContain('fk_line\\nbreak');
+			expect(refusal?.detail).not.toContain('\n');
 		});
 
 		it('rolls back a removal whose DROP fails inside its statement', async () => {
@@ -5834,7 +5908,8 @@ describe('convergePg', () => {
 				convergePg(pool, model([symbolsTable([])]), { schema: removed }),
 			).rejects.toMatchObject({
 				refusal: 'unmanaged-object',
-				detail: expect.stringContaining('its definition differs'),
+				detail:
+					'converge refuses drop_index a_ix on symbols: dbsp does not manage it: its definition differs from the one recorded when the table was adopted',
 			});
 			expect(await liveIndexOid(removed, 'a_ix')).not.toBeNull();
 			expect(await liveIndexOid(removed, 'z_ix')).not.toBeNull();
@@ -6698,23 +6773,29 @@ describe('convergePg', () => {
 			}
 		});
 
-		it('returns transport-ambiguous when an index adoption COMMIT is not acknowledged', async () => {
+		it('returns transport-ambiguous and destroys the session when an index adoption COMMIT is not acknowledged', async () => {
 			const target = await prePortSymbols();
 			let adopting = false;
-			const pool = interceptingPool(async (sql, run) => {
-				if (sql.startsWith('BEGIN ISOLATION LEVEL READ COMMITTED'))
-					adopting = true;
-				if (adopting && sql === 'COMMIT') {
-					adopting = false;
-					await run('COMMIT');
-					throw new Error('Connection terminated unexpectedly');
-				}
-				return undefined;
-			});
+			const released: unknown[] = [];
+			const pool = interceptingPool(
+				async (sql, run) => {
+					if (sql.startsWith('BEGIN ISOLATION LEVEL READ COMMITTED'))
+						adopting = true;
+					if (adopting && sql === 'COMMIT') {
+						adopting = false;
+						await run('COMMIT');
+						throw new Error('Connection terminated unexpectedly');
+					}
+					return undefined;
+				},
+				[],
+				released,
+			);
 			try {
 				await expect(
 					convergePg(pool, withBoth(), { schema: target }),
 				).resolves.toMatchObject({ kind: 'transport-ambiguous' });
+				expect(released.some((error) => error instanceof Error)).toBe(true);
 			} finally {
 				await pool.end();
 			}

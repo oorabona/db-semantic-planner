@@ -29,7 +29,9 @@ import type {
 } from '@dbsp/types';
 import { canonicalResourceParent } from '@dbsp/types';
 import {
+	observePgIndex,
 	type PgIndexDefinitionProof,
+	pgIndexDefinitionText,
 	provePgIndexDefinition,
 } from '../ddl/index-definition-proof.js';
 import { canonicalDesiredModelOf, pgsqlSurfaceKey } from '../ddl/live-diff.js';
@@ -69,6 +71,13 @@ export interface PlannedIndexRemoval {
 	/** Set when the removal is admitted through a recorded adoption entry. */
 	readonly adoption?: PlannedIndexAdoption;
 	readonly twins: readonly TwinDeclaration[];
+	/**
+	 * The target's definition read at planning. D5.4 requires it unchanged under
+	 * the locks: the declarations are fixed for the call, so an unchanged target
+	 * keeps the planned twin set, and a changed one refuses instead of
+	 * recomputing it.
+	 */
+	readonly definition: string;
 }
 
 export interface ConvergeIndexPlan {
@@ -85,6 +94,7 @@ const REASON = {
 	unnamed:
 		'the declaration recorded when the table was adopted holds an unnamed index entry, so it cannot prove which live index it adopted',
 	noLongerApplies: 'its recorded definition no longer applies to the table',
+	absent: 'no live index has its name any more',
 	differs:
 		'its definition differs from the one recorded when the table was adopted',
 } as const;
@@ -168,7 +178,7 @@ async function liveIndexFacts(
 ): Promise<ReadonlyMap<string, LiveIndexFacts>> {
 	const rows = (
 		await executor.query(
-			`SELECT index_relation.relname AS name, index_relation.oid::text AS oid, (index_meta.indisvalid AND index_meta.indisready AND index_meta.indislive) AS usable, index_relation.relkind = 'I' AS partitioned, (SELECT parent.relname FROM pg_catalog.pg_inherits inheritance JOIN pg_catalog.pg_class parent ON parent.oid = inheritance.inhparent WHERE inheritance.inhrelid = index_relation.oid LIMIT 1) AS attached_to, index_meta.indisreplident AS replica_identity, ARRAY(SELECT format('constraint %s on %s', dependent.conname, dependent_table.relname) FROM pg_catalog.pg_constraint dependent JOIN pg_catalog.pg_class dependent_table ON dependent_table.oid = dependent.conrelid WHERE dependent.conindid = index_relation.oid ORDER BY dependent.conname) AS dependents FROM pg_catalog.pg_index index_meta JOIN pg_catalog.pg_class index_relation ON index_relation.oid = index_meta.indexrelid JOIN pg_catalog.pg_class relation ON relation.oid = index_meta.indrelid JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace WHERE namespace.nspname = $1 AND relation.relname = $2`,
+			`SELECT index_relation.relname AS name, index_relation.oid::text AS oid, (index_meta.indisvalid AND index_meta.indisready AND index_meta.indislive) AS usable, index_relation.relkind = 'I' AS partitioned, (SELECT parent.relname FROM pg_catalog.pg_inherits inheritance JOIN pg_catalog.pg_class parent ON parent.oid = inheritance.inhparent WHERE inheritance.inhrelid = index_relation.oid LIMIT 1) AS attached_to, index_meta.indisreplident AS replica_identity, ARRAY(SELECT pg_catalog.format('constraint %s on %s', dependent.conname, dependent_table.relname) FROM pg_catalog.pg_constraint dependent JOIN pg_catalog.pg_class dependent_table ON dependent_table.oid = dependent.conrelid WHERE dependent.conindid = index_relation.oid ORDER BY dependent.conname) AS dependents FROM pg_catalog.pg_index index_meta JOIN pg_catalog.pg_class index_relation ON index_relation.oid = index_meta.indexrelid JOIN pg_catalog.pg_class relation ON relation.oid = index_meta.indrelid JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace WHERE namespace.nspname = $1 AND relation.relname = $2`,
 			[schema, table],
 		)
 	).rows;
@@ -226,6 +236,7 @@ function proofReason(proof: PgIndexDefinitionProof): string | undefined {
 		case 'no-longer-applies':
 			return REASON.noLongerApplies;
 		case 'absent':
+			return REASON.absent;
 		case 'differs':
 			return REASON.differs;
 	}
@@ -248,8 +259,6 @@ export async function planConvergeIndexWork(input: {
 	readonly ownedIndexKeys: ReadonlySet<string>;
 	/** Tables an adoption step of this call adopts. */
 	readonly adoptedTables: ReadonlySet<string>;
-	/** Tables a create_table step of this call creates. */
-	readonly createdTables: ReadonlySet<string>;
 	readonly refuse: ConvergeIndexRefusal;
 }): Promise<ConvergeIndexPlan> {
 	const { client, database, schema, model } = input;
@@ -409,12 +418,20 @@ export async function planConvergeIndexWork(input: {
 				[change],
 				`${prefix}: declared index ${text(twinFailure.name)} has no live index of its own name matching its definition (${twinFailure.reason}); converge drops no index on ${text(table)} until each declaration has its own matching index`,
 			);
+		const observed = await observePgIndex(client, { schema, table, name });
+		if (observed === undefined)
+			throw input.refuse(
+				'unmanaged-object',
+				[change],
+				`${prefix}: dbsp does not manage it: ${REASON.absent}`,
+			);
 		removals.set(change, {
 			change,
 			table,
 			name,
 			...(adoption === undefined ? {} : { adoption }),
 			twins,
+			definition: pgIndexDefinitionText(observed.projection),
 		});
 	}
 
@@ -441,6 +458,13 @@ export async function planDeclaredIndexAdoptions(input: {
 	const declaredAdoptions: PlannedIndexAdoption[] = [];
 	for (const table of model.tables.values()) {
 		if (input.createdTables.has(table.name)) continue;
+		const candidates = table.indexes.filter(
+			(index) =>
+				typeof index.name === 'string' &&
+				index.name.length > 0 &&
+				!input.ownedIndexKeys.has(ownedKey(table.name, index.name)),
+		);
+		if (candidates.length === 0) continue;
 		const managed =
 			input.adoptedTables.has(table.name) ||
 			(await managedUnderLiveIdentity(
@@ -450,10 +474,8 @@ export async function planDeclaredIndexAdoptions(input: {
 			));
 		if (!managed) continue;
 		const facts = await liveIndexFacts(client, schema, table.name);
-		for (const index of table.indexes) {
-			const name = index.name;
-			if (typeof name !== 'string' || name.length === 0) continue;
-			if (input.ownedIndexKeys.has(ownedKey(table.name, name))) continue;
+		for (const index of candidates) {
+			const name = index.name as string;
 			const live = facts.get(name);
 			if (!live?.usable) continue;
 			const address = pgIndexAddress(database, schema, table.name, name);
@@ -578,9 +600,19 @@ export function convergeIndexOperations(input: {
 			if (!facts) return 'the index is absent';
 			if (facts.replicaIdentity) return "it is the table's replica identity";
 			if (facts.dependents.length > 0)
-				return `${facts.dependents.join(', ')} depends on it`;
-			// The declarations and the target's identity are fixed for this call, so
-			// the twin set planned for this removal is the one to re-prove here.
+				return `${facts.dependents.map(text).join(', ')} depends on it`;
+			// The declarations are fixed for this call. The target's definition is
+			// required unchanged, so the planned twin set is the one to re-prove.
+			const observed = await observePgIndex(executor, {
+				schema: input.schema,
+				table: parent.name,
+				name: address.name,
+			});
+			if (
+				observed === undefined ||
+				pgIndexDefinitionText(observed.projection) !== removal.definition
+			)
+				return 'its definition changed after planning';
 			const twin = await firstTwinFailure(
 				executor,
 				input.schema,
@@ -589,7 +621,7 @@ export function convergeIndexOperations(input: {
 			);
 			return twin === undefined
 				? undefined
-				: `declared index ${twin.name} has no live index of its own name matching its definition (${twin.reason})`;
+				: `declared index ${text(twin.name)} has no live index of its own name matching its definition (${twin.reason})`;
 		},
 	};
 }

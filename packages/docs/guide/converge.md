@@ -157,18 +157,21 @@ identity is the live index's OID.
   and definition before its backfill is therefore recorded, and a later removal drops it. Dropping an
   index loses no data.
 - **Rename bound.** A record names the index as converge observed it. A concurrent
-  `ALTER INDEX … RENAME` or `DROP INDEX CONCURRENTLY` after that observation is not prevented. After a
-  rename, the record keeps the old name; a later removal of the renamed index finds no record at its
-  new name and refuses. After a concurrent drop, the next call treats a declared index as dropped by
+  `ALTER INDEX … RENAME` or `DROP INDEX CONCURRENTLY` is not prevented. One that lands while the
+  record's transaction runs makes that record refuse and roll back. One that lands after the record
+  commits leaves it under the old name: a later removal of the renamed index finds no record at its new
+  name and refuses, and after a concurrent drop the next call treats a declared index as dropped by
   hand and an undeclared one as gone. Converge drops nothing in either case.
 - **Privileges.** The definition proof creates a temporary table, so the role needs the database
   `TEMP` privilege, which PostgreSQL grants to `PUBLIC` by default.
 
-A removal is refused before anything is written:
+A removal refused while converge plans writes nothing. One refused while it runs rolls back its own
+transaction; what the call committed before it stays (a ledger `initialize` created, an index record or
+a table adoption). A removal refuses with:
 
 - `unmanaged-object` when converge cannot prove it manages the index or its table. The detail names
-  the index and the table and, when one applies, the reason: its ledger record was released; it is not
-  valid; it is not named in the declaration recorded when the table was adopted; that declaration
+  the index and the table and, when one applies, the reason: its ledger record was released; it has no
+  record of its own and is not valid; it is not named in the declaration recorded when the table was adopted; that declaration
   holds an unnamed index entry; its recorded definition no longer applies to the table; or its
   definition differs from the one recorded.
 - `unsupported-change` when the index is one converge does not drop: a constraint depends on it (a
@@ -183,7 +186,8 @@ refused with the reason above.
 - A declared index satisfied by a live index of another name (a rename to an equivalent definition
   stays `no-drift`). When the model drops the declaration, the live index is handled like any other
   removal: dropped if its table's recorded adoption declaration names it and its definition matches.
-- An invalid live index.
+- An invalid live index with no record of its own. An index converge already manages is dropped even
+  when it is invalid, because its record proves it.
 - An index released with `dbsp release`.
 - Two indexes whose definitions were swapped.
 - A declared index whose live index differs only in a column's collation or an operator class's
