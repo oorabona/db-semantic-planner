@@ -673,7 +673,9 @@ function createMutationHookAcceptance(
 	correlationId(): string | undefined;
 } {
 	const operation = intent.type as MutationOperation;
-	const refuseAs = intent.type === 'batchUpdate' ? 'update' : intent.type;
+	// Without written values the execution intent is the hook's view: frozen at
+	// the top level, so an in-place `where`, `table` or `allowAll` edit throws.
+	const fixedIntent = Object.freeze({ ...intent }) as MutationIntent;
 	const nqlUpsert = ctx.nql && intent.type === 'upsert';
 	let accepted: WrittenValues | undefined = (() => {
 		const values = writtenValuesOf(intent);
@@ -683,13 +685,13 @@ function createMutationHookAcceptance(
 
 	const intentOf = (): MutationIntent =>
 		accepted === undefined
-			? intent
+			? fixedIntent
 			: withWrittenValues(intent, accepted, ctx.nql);
 
 	const candidate = (): MutationHookContext => {
 		const view =
 			accepted === undefined
-				? intent
+				? fixedIntent
 				: withWrittenValues(intent, copyWrittenValues(accepted), ctx.nql);
 		const { cardinality, data } = extractMutationIntentData(view);
 		return {
@@ -706,7 +708,7 @@ function createMutationHookAcceptance(
 
 	const refuseKey = (key: string): never => {
 		throw new InvalidOperationError(
-			refuseAs,
+			intent.type,
 			`beforeMutation hook changed '${key}'; a beforeMutation hook may change only data and correlationId`,
 		);
 	};
@@ -719,9 +721,9 @@ function createMutationHookAcceptance(
 				let rows: readonly unknown[] = Array.isArray(data) ? data : [data];
 				if (rows.length === 0)
 					throw new InvalidOperationError(op, `No values provided for ${op}`);
+				if (nqlUpsert && rows.length > 1) refuseKey('data');
 				const { columns, rowKeys } = assertNonEmptyMutationRows(op, rows);
 				assertMutationPayloadColumns(op, ctx.model, ctx.table, columns);
-				if (nqlUpsert && rows.length > 1) refuseKey('data');
 				const coerced = (rows as readonly Record<string, unknown>[]).map(
 					(row, index) =>
 						ctx.nql ? row : coerceMutationValues(row, op, rowKeys[index]),

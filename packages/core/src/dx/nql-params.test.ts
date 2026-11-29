@@ -15,6 +15,7 @@ import type {
 } from '../adapter.js';
 import type { MutationIntent, QueryIntent } from '../intent-ast.js';
 import type { PlanReport } from '../planner.js';
+import { InvalidOperationError } from './errors.js';
 import { createHookManager, type MutationHookContext } from './hooks.js';
 import type { MutationDump } from './mutation-builders.js';
 import { createNqlTag, nqlRaw } from './nql.js';
@@ -841,12 +842,29 @@ describe('NQL beforeMutation written values', () => {
 			})),
 		).toEqual([1, 'one', 1, 'one']);
 
-		await expect(run((ctx) => ({ ...ctx, data: [] }))).rejects.toThrow(
-			'No values provided for upsert',
-		);
-		await expect(
-			run((ctx) => ({ ...ctx, data: [ctx.data, ctx.data] })),
-		).rejects.toThrow("beforeMutation hook changed 'data'");
+		for (const [hook, message] of [
+			[(ctx: Ctx) => ({ ...ctx, data: [] }), 'No values provided for upsert'],
+			[
+				(ctx: Ctx) => ({ ...ctx, data: [ctx.data, { id: 2 }] }),
+				"beforeMutation hook changed 'data'; a beforeMutation hook may change only data and correlationId",
+			],
+			[
+				(ctx: Ctx) => ({ ...ctx, data: [ctx.data, ctx.data] }),
+				"beforeMutation hook changed 'data'; a beforeMutation hook may change only data and correlationId",
+			],
+		] as const) {
+			const onHookError = vi.fn(() => 'abort' as const);
+			const refused = recordingNqlOrm(before(hook), onHookError);
+			const error = await refused.orm
+				.nql<unknown>`upsert into users on id set id = ${1}, name = ${'caller'}`
+				.run()
+				.catch((e: unknown) => e);
+			expect(error).toBeInstanceOf(InvalidOperationError);
+			expect((error as Error).message).toContain(message);
+			expect(onHookError).toHaveBeenCalledOnce();
+			expect(refused.compile).not.toHaveBeenCalled();
+			expect(refused.statements).toEqual([]);
+		}
 
 		expect(await run(() => undefined)).toEqual(
 			hookless.statements[0]!.parameters,
@@ -886,9 +904,12 @@ describe('NQL beforeMutation written values', () => {
 				}),
 				onHookError,
 			);
-			await expect(
-				orm.nql<unknown>`insert into users set name = ${'caller'}`.run(),
-			).rejects.toThrow(message);
+			const error =
+				await orm.nql<unknown>`insert into users set name = ${'caller'}`
+					.run()
+					.catch((e: unknown) => e);
+			expect(error).toBeInstanceOf(InvalidOperationError);
+			expect((error as Error).message).toContain(message);
 			expect(onHookError).toHaveBeenCalledOnce();
 			expect(statements).toEqual([]);
 		}
@@ -915,9 +936,12 @@ describe('NQL beforeMutation written values', () => {
 			})),
 		);
 
-		await expect(
-			orm.nql<unknown>`insert into users set name = ${'caller'}`.run(),
-		).rejects.toThrow(
+		const error =
+			await orm.nql<unknown>`insert into users set name = ${'caller'}`
+				.run()
+				.catch((e: unknown) => e);
+		expect(error).toBeInstanceOf(InvalidOperationError);
+		expect((error as Error).message).toContain(
 			"beforeMutation value for column 'name' is a query builder; an NQL mutation's hook data must be a plain value or a param cell",
 		);
 		expect(compile).not.toHaveBeenCalled();

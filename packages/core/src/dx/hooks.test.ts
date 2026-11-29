@@ -2914,6 +2914,47 @@ describe('beforeMutation refusals', () => {
 		);
 	});
 
+	it('keeps the intent of a mutation without written values frozen', async () => {
+		for (const edit of [
+			(intent: Row) => {
+				delete intent.where;
+			},
+			(intent: Row) => {
+				intent.allowAll = true;
+			},
+		]) {
+			const rec = createRecordingMutationAdapter();
+			const db = mutationOrm(
+				rec.adapter,
+				createHookManager().beforeMutation(((ctx: MutCtx) => {
+					edit(ctx.intent as unknown as Row);
+					return undefined;
+				}) as never),
+			);
+			await expect(deleteU1(db).execute()).rejects.toBeInstanceOf(TypeError);
+			expectNothingCompiled(rec);
+		}
+	});
+
+	it('names the batch operation in a refused batchSet return', async () => {
+		const rec = createRecordingMutationAdapter();
+		const db = mutationOrm(
+			rec.adapter,
+			createHookManager().beforeMutation(((ctx: MutCtx) => ({
+				...ctx,
+				schemaName: 'x',
+			})) as never),
+		);
+		const error = await db
+			.update('users')
+			.batchSet('id', [{ id: 'u1', name: 'a' }])
+			.execute()
+			.catch((e: unknown) => e);
+		expect(error).toBeInstanceOf(InvalidOperationError);
+		expect((error as InvalidOperationError).operation).toBe('batchUpdate');
+		expectNothingCompiled(rec);
+	});
+
 	it('refuses a beforeMutation schemaName change', async () => {
 		await refused(
 			(ctx) => ({ ...ctx, schemaName: 'other' }),
@@ -2987,12 +3028,13 @@ describe('beforeMutation refusals', () => {
 				})) as never),
 				{ onHookError },
 			);
-			await expect(
-				db
-					.update('users')
-					.batchSet('id', [{ id: 'u1', name: 'a' }])
-					.execute(),
-			).rejects.toThrow(message);
+			const error = await db
+				.update('users')
+				.batchSet('id', [{ id: 'u1', name: 'a' }])
+				.execute()
+				.catch((e: unknown) => e);
+			expect(error).toBeInstanceOf(InvalidOperationError);
+			expect((error as Error).message).toContain(message);
 			expect(onHookError).toHaveBeenCalledOnce();
 			expectNothingCompiled(rec);
 		}
@@ -3045,7 +3087,11 @@ describe('beforeMutation refusals', () => {
 			})) as never),
 			{ onHookError },
 		);
-		await expect(insertU1(db).execute()).rejects.toThrow(
+		const emptyError = await insertU1(db)
+			.execute()
+			.catch((e: unknown) => e);
+		expect(emptyError).toBeInstanceOf(InvalidOperationError);
+		expect((emptyError as Error).message).toContain(
 			'No values provided for insert',
 		);
 		expect(onHookError).toHaveBeenCalledOnce();

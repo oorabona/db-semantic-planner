@@ -653,7 +653,8 @@ export async function runBeforeMutationHooks<T>(
 	onHookError?: HookErrorHandler,
 	accept?: MutationHookAcceptance,
 ): Promise<MutationHookContext<T>> {
-	let current = accept ? (accept.candidate() as MutationHookContext<T>) : ctx;
+	// With `accept`, the caller passes `accept.candidate()` as `ctx`.
+	let current = ctx;
 	for (const hook of hooks) {
 		const frozen = Object.freeze({ ...current });
 		try {
