@@ -471,7 +471,21 @@ describe('the left operand of @@@ (#1084)', () => {
 					.join('users', {
 						as: 'v',
 						on: eq('posts.editorId', exprRef('v.id')),
-						// A range's exact name wins over the candidate count (a self-join root).
+					});
+			for (const name of ['users.*', 'users'])
+				expect(() =>
+					twice()
+						.columns(['id', op('@@@', exprRef(name), param('x')).as('m')])
+						.dump(),
+				).toThrow("Qualifier 'users' is ambiguous between 'u', 'v'.");
+			expect(
+				twice()
+					.columns(['id', op('@@@', exprRef('u.*'), param('x')).as('m')])
+					.dump().sql,
+			).toBe(
+				'SELECT posts.id, u.* @@@ $1 AS m FROM posts JOIN users AS u ON posts."authorId" = u.id JOIN users AS v ON posts."editorId" = v.id',
+			);
+			// A range's exact name wins over the candidate count (a self-join root).
 			const self = schema({
 				users: {
 					id: { type: 'integer', primaryKey: true },
@@ -492,20 +506,6 @@ describe('the left operand of @@@ (#1084)', () => {
 					.dump().sql,
 			).toBe(
 				'SELECT users.id, users.* @@@ $1 AS m FROM users JOIN users AS u ON users."bossId" = u.id JOIN users AS v ON u."bossId" = v.id',
-			);
-		});
-			for (const name of ['users.*', 'users'])
-				expect(() =>
-					twice()
-						.columns(['id', op('@@@', exprRef(name), param('x')).as('m')])
-						.dump(),
-				).toThrow("Qualifier 'users' is ambiguous between 'u', 'v'.");
-			expect(
-				twice()
-					.columns(['id', op('@@@', exprRef('u.*'), param('x')).as('m')])
-					.dump().sql,
-			).toBe(
-				'SELECT posts.id, u.* @@@ $1 AS m FROM posts JOIN users AS u ON posts."authorId" = u.id JOIN users AS v ON posts."editorId" = v.id',
 			);
 		});
 		it('compiles a joined column on the left of @@@ in ORDER BY', () => {
