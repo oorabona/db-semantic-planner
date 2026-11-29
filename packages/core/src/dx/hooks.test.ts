@@ -1162,28 +1162,21 @@ describe('Mutation Hook Integration (SC-07 to SC-09)', () => {
 	});
 
 	describe('SC-08: beforeMutation can modify data', () => {
-		it('should allow hooks to see and modify mutation context', async () => {
-			// Arrange
-			const adapter = createSpyAdapterForMutations();
-			const hooks = createHookManager().beforeMutation(((ctx: MutCtx) => ({
-				...ctx,
-				data: {
-					...(ctx.data as Record<string, unknown>),
-					createdAt: '2026-01-01',
-				},
-			})) as never);
-			const orm = createOrm({ schema: testSchema, adapter, hooks });
+		it('executes the data a beforeMutation hook returns', async () => {
+			const rec = createRecordingMutationAdapter();
+			const db = mutationOrm(
+				rec.adapter,
+				createHookManager().beforeMutation(injectEmail),
+			);
 
-			// Act
-			await (orm as unknown as OrmInstanceInternal)
+			await db
 				.insert('users')
-				.values({ name: 'Alice' })
+				.values({ id: 'u1', name: 'a', email: 'caller' })
 				.execute();
 
-			// Assert — hook was called and context was modified
-			// The compile step uses the original intent (not the hook-modified ctx.data),
-			// but the hook ran successfully proving the pipeline works.
-			expect(adapter._spies.compileInsert).toHaveBeenCalledOnce();
+			expect(rec.statements).toEqual([
+				{ sql: 'INSERT', parameters: ['u1', 'a', 'injected'] },
+			]);
 		});
 	});
 
@@ -1607,7 +1600,7 @@ describe('Security & Integration (SC-13 to SC-15)', () => {
 // Edge Cases (SC-16 to SC-22)
 // ============================================================================
 
-import { enterHookExecution } from './hooks.js';
+import { withReentrancyGuard } from './hooks.js';
 
 describe('Edge Cases (SC-16 to SC-22)', () => {
 	describe('SC-17: batch insert fires hook once', () => {
@@ -1661,15 +1654,17 @@ describe('Edge Cases (SC-16 to SC-22)', () => {
 			expect(outerCallCount).toBe(1);
 		});
 
-		it('should use hasHooks re-entrancy guard correctly', () => {
+		it('should use hasHooks re-entrancy guard correctly', async () => {
 			// Arrange
 			const store = getHookStore(createHookManager().beforeQuery((ctx) => ctx));
 
-			// Act — simulate entering hook execution
+			// Act — inside the guarded async chain, then after it
 			expect(hasHooks(store)).toBe(true);
-			const exit = enterHookExecution(store);
-			expect(hasHooks(store)).toBe(false); // Re-entrancy guard active
-			exit();
+			const inside = await withReentrancyGuard(store, async (s) => {
+				await Promise.resolve();
+				return hasHooks(s);
+			});
+			expect(inside).toBe(false); // Re-entrancy guard active
 			expect(hasHooks(store)).toBe(true); // Guard released
 		});
 	});
@@ -2057,5 +2052,1089 @@ describe('SC-23: stream beforeQuery wrapped in re-entrancy guard', () => {
 
 		// Assert — outer hook fires once; inner all() does not recurse
 		expect(outerCallCount).toBe(1);
+	});
+});
+
+// ============================================================================
+// Re-entrancy guard per async chain (#636)
+// ============================================================================
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+function addStreamSupport(adapter: Adapter) {
+	const iterators: {
+		throwSpy: ReturnType<typeof vi.fn>;
+		finallyRan: boolean;
+	}[] = [];
+	(adapter as unknown as Record<string, unknown>).stream = vi.fn(() => {
+		const record = { throwSpy: vi.fn(), finallyRan: false };
+		iterators.push(record);
+		async function* rows() {
+			try {
+				yield { id: 1 };
+				yield { id: 2 };
+			} finally {
+				record.finallyRan = true;
+			}
+		}
+		const gen = rows();
+		record.throwSpy.mockImplementation((e: unknown) => gen.throw(e));
+		return {
+			[Symbol.asyncIterator]() {
+				return this;
+			},
+			next: () => gen.next(),
+			return: (v?: unknown) => gen.return(v as void),
+			throw: record.throwSpy,
+		};
+	});
+	return iterators;
+}
+
+describe('re-entrancy guard per async chain', () => {
+	it('runs beforeQuery for each concurrent query on one ORM', async () => {
+		const adapter = createSpyAdapterForHooks([{ id: 1 }]);
+		let runs = 0;
+		const hooks = createHookManager().beforeQuery(async (ctx) => {
+			runs++;
+			await sleep(20);
+			return ctx;
+		});
+		const orm = createOrm({ schema: testSchema, adapter, hooks });
+
+		await Promise.all([orm.select('users').all(), orm.select('users').all()]);
+
+		expect(runs).toBe(2);
+	});
+
+	it('runs beforeMutation for each concurrent mutation on one ORM', async () => {
+		const adapter = createSpyAdapterForMutations();
+		let runs = 0;
+		const hooks = createHookManager().beforeMutation(async (ctx) => {
+			runs++;
+			await sleep(20);
+			return ctx;
+		});
+		const db = createOrm({
+			schema: testSchema,
+			adapter,
+			hooks,
+		}) as unknown as OrmInstanceInternal;
+
+		await Promise.all([
+			db.insert('users').values({ name: 'a' }).execute(),
+			db.insert('users').values({ name: 'b' }).execute(),
+		]);
+
+		expect(runs).toBe(2);
+		expect(adapter._spies.executeWithMeta).toHaveBeenCalledTimes(2);
+	});
+
+	it('skips hooks for a query issued from inside a hook', async () => {
+		const adapter = createSpyAdapterForHooks([{ id: 1 }]);
+		let runs = 0;
+		let orm: ReturnType<typeof createOrm>;
+		const hooks = createHookManager().beforeQuery(async (ctx) => {
+			runs++;
+			await sleep(5);
+			if (runs < 3) await orm.select('users').all();
+			return ctx;
+		});
+		orm = createOrm({ schema: testSchema, adapter, hooks });
+
+		await orm.select('users').all();
+
+		expect(runs).toBe(1);
+		expect(adapter._spies.execute).toHaveBeenCalledTimes(2);
+	});
+
+	it('runs hooks again after an awaited operation returns', async () => {
+		const adapter = createSpyAdapterForHooks([{ id: 1 }]);
+		let runs = 0;
+		const hooks = createHookManager().beforeQuery((ctx) => {
+			runs++;
+			return ctx;
+		});
+		const orm = createOrm({ schema: testSchema, adapter, hooks });
+
+		await orm.select('users').all();
+		await orm.select('users').all();
+
+		expect(runs).toBe(2);
+	});
+
+	it('skips hooks for a query a hook schedules', async () => {
+		const adapter = createSpyAdapterForHooks([{ id: 1 }]);
+		let runs = 0;
+		let resolveRendezvous!: (v: unknown) => void;
+		let rejectRendezvous!: (e: unknown) => void;
+		const rendezvous = new Promise((resolve, reject) => {
+			resolveRendezvous = resolve;
+			rejectRendezvous = reject;
+		});
+		let orm: ReturnType<typeof createOrm>;
+		const hooks = createHookManager().beforeQuery((ctx) => {
+			runs++;
+			if (runs === 1) {
+				setTimeout(() => {
+					orm.select('users').all().then(resolveRendezvous, rejectRendezvous);
+				}, 0);
+			}
+			return ctx;
+		});
+		orm = createOrm({ schema: testSchema, adapter, hooks });
+
+		await orm.select('users').all();
+		await rendezvous;
+
+		expect(runs).toBe(1);
+		expect(adapter._spies.execute).toHaveBeenCalledTimes(2);
+	});
+
+	it('skips hooks for a query issued from a stream onError hook', async () => {
+		const adapter = createSpyAdapterForHooks([{ id: 1 }]);
+		addStreamSupport(adapter);
+		let beforeRuns = 0;
+		let errorRuns = 0;
+		let orm: ReturnType<typeof createOrm>;
+		const hooks = createHookManager()
+			.beforeQuery((ctx) => {
+				beforeRuns++;
+				if (beforeRuns === 1) throw new Error('before failed');
+				return ctx;
+			})
+			.onError(async () => {
+				errorRuns++;
+				await orm.select('users').all();
+				return undefined;
+			});
+		orm = createOrm({ schema: testSchema, adapter, hooks });
+
+		await expect(orm.select('users').stream().next()).rejects.toThrow(
+			'before failed',
+		);
+
+		expect(beforeRuns).toBe(1);
+		expect(errorRuns).toBe(1);
+	});
+
+	it('skips onError for a stream throw() issued from an onError hook', async () => {
+		const adapter = createSpyAdapterForHooks([{ id: 1 }]);
+		const iterators = addStreamSupport(adapter);
+		let errorRuns = 0;
+		const error = new Error('first');
+		const error2 = new Error('second');
+		let second: AsyncIterableIterator<unknown>;
+		const hooks = createHookManager()
+			.beforeQuery((ctx) => ctx)
+			.onError(async () => {
+				errorRuns++;
+				if (errorRuns === 1) await second.throw!(error2).catch(() => undefined);
+				return undefined;
+			});
+		const orm = createOrm({ schema: testSchema, adapter, hooks });
+		const first = orm.select('users').stream();
+		second = orm.select('users').stream();
+		await first.next();
+		await second.next();
+
+		await expect(first.throw!(error)).rejects.toBe(error);
+
+		expect(errorRuns).toBe(1);
+		expect(iterators[1]!.throwSpy).toHaveBeenCalledWith(error2);
+		expect(iterators[1]!.finallyRan).toBe(true);
+	});
+
+	it('delegates a stream throw() to the adapter when no onError hook is registered', async () => {
+		const adapter = createSpyAdapterForHooks([{ id: 1 }]);
+		const iterators = addStreamSupport(adapter);
+		const hooks = createHookManager().beforeQuery((ctx) => ctx);
+		const orm = createOrm({ schema: testSchema, adapter, hooks });
+		const iterator = orm.select('users').stream();
+		await iterator.next();
+
+		await expect(iterator.throw!(new Error('x'))).rejects.toThrow('x');
+
+		expect(iterators[0]!.finallyRan).toBe(true);
+	});
+
+	it('shares the guard between ORMs built from one frozen manager', async () => {
+		const run = async (freeze: boolean) => {
+			let runs = 0;
+			let other: ReturnType<typeof createOrm>;
+			let manager = createHookManager().beforeQuery(async (ctx) => {
+				runs++;
+				if (runs === 1) await other.select('users').all();
+				return ctx;
+			});
+			if (freeze) manager = manager.freeze();
+			const first = createOrm({
+				schema: testSchema,
+				adapter: createSpyAdapterForHooks([]),
+				hooks: manager,
+			});
+			other = createOrm({
+				schema: testSchema,
+				adapter: createSpyAdapterForHooks([]),
+				hooks: manager,
+			});
+			await first.select('users').all();
+			return runs;
+		};
+
+		expect(await run(true)).toBe(1);
+		expect(await run(false)).toBe(2);
+	});
+
+	it('keeps the stores of the enclosing chain while another store runs', async () => {
+		let runsA = 0;
+		let runsB = 0;
+		let ormA: ReturnType<typeof createOrm>;
+		let ormB: ReturnType<typeof createOrm>;
+		const hooksA = createHookManager().beforeQuery(async (ctx) => {
+			runsA++;
+			if (runsA === 1) await ormB.select('users').all();
+			return ctx;
+		});
+		const hooksB = createHookManager().beforeQuery(async (ctx) => {
+			runsB++;
+			if (runsB === 1) await ormA.select('users').all();
+			return ctx;
+		});
+		ormA = createOrm({
+			schema: testSchema,
+			adapter: createSpyAdapterForHooks([]),
+			hooks: hooksA,
+		});
+		ormB = createOrm({
+			schema: testSchema,
+			adapter: createSpyAdapterForHooks([]),
+			hooks: hooksB,
+		});
+
+		await ormA.select('users').all();
+
+		expect(runsA).toBe(1);
+		expect(runsB).toBe(1);
+	});
+
+	it('runs hooks for a query chained on a promise created inside a hook', async () => {
+		const adapter = createSpyAdapterForHooks([{ id: 1 }]);
+		let runs = 0;
+		let shared: Promise<void> | undefined;
+		let created!: () => void;
+		const createdSignal = new Promise<void>((r) => {
+			created = r;
+		});
+		const hooks = createHookManager().beforeQuery(async (ctx) => {
+			runs++;
+			if (shared === undefined) {
+				shared = sleep(10);
+				created();
+				await shared;
+			}
+			return ctx;
+		});
+		const orm = createOrm({ schema: testSchema, adapter, hooks });
+
+		const first = orm.select('users').all();
+		await createdSignal;
+		const second = shared!.then(() => orm.select('users').all());
+		await Promise.all([first, second]);
+
+		expect(runs).toBe(2);
+	});
+});
+
+// ============================================================================
+// beforeMutation written values (#637), duration (#638), copies (#648)
+// ============================================================================
+
+import type {
+	BatchUpdateIntent,
+	DeleteIntent,
+	InsertIntent,
+	UpdateIntent,
+	UpsertIntent,
+} from '@dbsp/types';
+import type { BeforeMutationHook as PublicBeforeMutationHook } from '../index.js';
+import { caseWhen } from './case-when-builder.js';
+import { InvalidOperationError } from './errors.js';
+import { ExpressionRef } from './expressions.js';
+import { eq } from './filters.js';
+
+type Row = Record<string, unknown>;
+
+/** Compile spies whose parameters are the intent's written values, in order. */
+function createRecordingMutationAdapter(executeResult: unknown[] = []) {
+	const base = createMockAdapter();
+	const statements: { sql: string; parameters: unknown[] }[] = [];
+	const cells = (row: Readonly<Row>) => Object.values(row);
+	const compileInsert = vi.fn((intent: InsertIntent, _o?: unknown) => ({
+		sql: 'INSERT',
+		parameters: intent.values.flatMap(cells),
+	}));
+	const compileUpsert = vi.fn((intent: UpsertIntent, _o?: unknown) => {
+		const target =
+			'columns' in intent.onConflict ? intent.onConflict.columns : [];
+		const set: Row =
+			intent.action.type !== 'doUpdate'
+				? {}
+				: (intent.action.set ??
+					Object.fromEntries(
+						Object.keys(intent.values[0] ?? {})
+							.filter((key) => !target.includes(key))
+							.map((key) => [key, `excluded.${key}`]),
+					));
+		return {
+			sql: `UPSERT ON CONFLICT (${target.join(', ')}) SET ${Object.keys(set).join(', ')}`,
+			parameters: [...intent.values.flatMap(cells), ...cells(set)],
+		};
+	});
+	const compileUpdate = vi.fn((intent: UpdateIntent, _o?: unknown) => ({
+		sql: 'UPDATE',
+		parameters: cells(intent.set),
+	}));
+	const compileBatchUpdate = vi.fn(
+		(intent: BatchUpdateIntent, _o?: unknown) => {
+			const keys = Object.keys(intent.updates[0] ?? {});
+			return {
+				sql: 'BATCH',
+				parameters: [
+					...keys.map((key) => intent.updates.map((row) => row[key])),
+					...cells(intent.scalarSet ?? {}),
+				],
+			};
+		},
+	);
+	const compileDelete = vi.fn((_intent: DeleteIntent, _o?: unknown) => ({
+		sql: 'DELETE',
+		parameters: [] as unknown[],
+	}));
+	const executeWithMeta = vi.fn(
+		async (query: { sql: string; parameters: readonly unknown[] }) => {
+			statements.push({ sql: query.sql, parameters: [...query.parameters] });
+			return { rows: executeResult, rowCount: executeResult.length };
+		},
+	);
+	const adapter = {
+		...base,
+		compileInsert,
+		compileUpsert,
+		compileUpdate,
+		compileBatchUpdate,
+		compileDelete,
+		executeWithMeta,
+		withSchema: () => adapter,
+	} as unknown as Adapter;
+	return {
+		adapter,
+		statements,
+		spies: {
+			compileInsert,
+			compileUpsert,
+			compileUpdate,
+			compileBatchUpdate,
+			compileDelete,
+			executeWithMeta,
+		},
+	};
+}
+
+function mutationOrm(
+	adapter: Adapter,
+	hooks: ReturnType<typeof createHookManager>,
+	options: Partial<Parameters<typeof createOrm>[0]> = {},
+): OrmInstanceInternal {
+	return createOrm({
+		schema: testSchema,
+		adapter,
+		hooks,
+		...options,
+	} as Parameters<typeof createOrm>[0]) as unknown as OrmInstanceInternal;
+}
+
+const injectEmail = ((ctx: MutCtx) => ({
+	...ctx,
+	data: { ...(ctx.data as Row), email: 'injected' },
+})) as never;
+
+function expectNothingCompiled(
+	rec: ReturnType<typeof createRecordingMutationAdapter>,
+) {
+	for (const spy of Object.values(rec.spies))
+		expect(spy).not.toHaveBeenCalled();
+}
+
+describe('beforeMutation written values', () => {
+	it('executes the set a beforeMutation hook returns', async () => {
+		const rec = createRecordingMutationAdapter();
+		const db = mutationOrm(
+			rec.adapter,
+			createHookManager().beforeMutation(injectEmail),
+		);
+
+		await db.update('users').set({ name: 'n' }).where(eq('id', 'u1')).execute();
+
+		expect(rec.statements[0]!.parameters).toEqual(['n', 'injected']);
+		expect(rec.spies.compileUpdate.mock.calls[0]![0].where).toEqual(
+			eq('id', 'u1'),
+		);
+	});
+
+	it('executes hook data through affectedRows()', async () => {
+		const rec = createRecordingMutationAdapter();
+		const db = mutationOrm(
+			rec.adapter,
+			createHookManager().beforeMutation(injectEmail),
+		);
+
+		await db
+			.update('users')
+			.set({ name: 'n' })
+			.where(eq('id', 'u1'))
+			.affectedRows();
+
+		expect(rec.statements[0]!.parameters).toEqual(['n', 'injected']);
+	});
+
+	it('executes the batch rows a beforeMutation hook returns', async () => {
+		const rec = createRecordingMutationAdapter();
+		const seen: { data: unknown; cardinality: string }[] = [];
+		const hooks = createHookManager()
+			.beforeMutation(((ctx: MutCtx) => ({
+				...ctx,
+				data: [{ id: 'u2', name: 'injected' }],
+			})) as never)
+			.beforeMutation(((ctx: MutCtx) => {
+				seen.push({ data: ctx.data, cardinality: ctx.cardinality });
+				return ctx;
+			}) as never);
+		const db = mutationOrm(rec.adapter, hooks);
+
+		await db
+			.update('users')
+			.batchSet('id', [{ id: 'u1', name: 'a' }])
+			.set({ email: 's' })
+			.execute();
+
+		expect(rec.statements[0]!.parameters).toEqual([['u2'], ['injected'], 's']);
+		expect(rec.spies.compileBatchUpdate.mock.calls[0]![0].scalarSet).toEqual({
+			email: 's',
+		});
+		expect(seen).toEqual([
+			{ data: [{ id: 'u2', name: 'injected' }], cardinality: 'bulk' },
+		]);
+	});
+
+	it('checks upsert data as values() does', async () => {
+		const rec = createRecordingMutationAdapter();
+		const db = mutationOrm(
+			rec.adapter,
+			createHookManager().beforeMutation(injectEmail),
+		);
+
+		await db
+			.upsert('users')
+			.values([{ id: 'u1', name: 'a' }])
+			.onConflict(['id'])
+			.doUpdate({ name: 'conflict' })
+			.execute();
+
+		expect(rec.statements[0]!.parameters).toEqual([
+			'u1',
+			'a',
+			'injected',
+			'conflict',
+		]);
+		expect(rec.spies.compileUpsert.mock.calls[0]![0].action).toEqual({
+			type: 'doUpdate',
+			set: { name: 'conflict' },
+		});
+
+		const derived = createRecordingMutationAdapter();
+		await mutationOrm(
+			derived.adapter,
+			createHookManager().beforeMutation(injectEmail),
+		)
+			.upsert('users')
+			.values([{ id: 'u1', name: 'a' }])
+			.onConflict(['id'])
+			.doUpdate()
+			.execute();
+		expect(derived.statements[0]!.sql).toBe(
+			'UPSERT ON CONFLICT (id) SET name, email',
+		);
+
+		const mixed = createRecordingMutationAdapter();
+		await expect(
+			mutationOrm(
+				mixed.adapter,
+				createHookManager().beforeMutation(((ctx: MutCtx) => ({
+					...ctx,
+					data: [{ id: 'u1', name: 'a' }, { id: 'u2' }],
+				})) as never),
+			)
+				.upsert('users')
+				.values([{ id: 'u1', name: 'a' }])
+				.onConflict(['id'])
+				.doNothing()
+				.execute(),
+		).rejects.toThrow("upsert: row 1 lacks key 'name' present in row 0");
+		expectNothingCompiled(mixed);
+	});
+
+	it('derives data, intent and cardinality for the next beforeMutation hook', async () => {
+		const a = { id: 'u1', name: 'a', email: 'e' };
+		const b = { id: 'u2', name: 'b', email: 'f' };
+		const run = async (first: (ctx: MutCtx) => MutCtx) => {
+			const rec = createRecordingMutationAdapter();
+			const seen: Row[] = [];
+			const hooks = createHookManager()
+				.beforeMutation(first as never)
+				.beforeMutation(((ctx: MutCtx) => {
+					seen.push({
+						cardinality: ctx.cardinality,
+						data: ctx.data,
+						values: (ctx.intent as InsertIntent).values,
+						correlationId: ctx.correlationId,
+					});
+					return ctx;
+				}) as never);
+			await mutationOrm(rec.adapter, hooks).insert('users').values(a).execute();
+			return { seen: seen[0], parameters: rec.statements[0]!.parameters };
+		};
+
+		const explicit = await run((ctx) => ({
+			...ctx,
+			data: [a, b],
+			cardinality: 'bulk',
+			correlationId: 'c1',
+		}));
+		expect(explicit.seen).toEqual({
+			cardinality: 'bulk',
+			data: [a, b],
+			values: [a, b],
+			correlationId: 'c1',
+		});
+		expect(explicit.parameters).toEqual(['u1', 'a', 'e', 'u2', 'b', 'f']);
+
+		const spread = await run((ctx) => ({ ...ctx, data: [a, b] }));
+		expect(spread.seen!.cardinality).toBe('bulk');
+		expect(spread.parameters).toEqual(['u1', 'a', 'e', 'u2', 'b', 'f']);
+
+		const oneElement = await run((ctx) => ({ ...ctx, data: [b] }));
+		expect(oneElement.seen!.cardinality).toBe('single');
+		expect(oneElement.seen!.data).toEqual(b);
+	});
+
+	it('gives afterMutation and onError the executed intent', async () => {
+		const injectWithId = ((ctx: MutCtx) => ({
+			...ctx,
+			data: { ...(ctx.data as Row), email: 'injected' },
+			correlationId: 'c1',
+		})) as never;
+		const record = (ctx: MutCtx) => ({
+			email: (ctx.intent as InsertIntent).values[0]!.email,
+			data: ctx.data,
+			correlationId: ctx.correlationId,
+		});
+		const rec = createRecordingMutationAdapter();
+		const seen: unknown[] = [];
+		const hooks = createHookManager()
+			.beforeMutation(injectWithId)
+			.afterMutation(((ctx: MutCtx, rows: unknown[]) => {
+				seen.push(record(ctx));
+				return rows;
+			}) as never)
+			.observeAfterMutation(((ctx: MutCtx) => {
+				seen.push(record(ctx));
+			}) as never);
+		await mutationOrm(rec.adapter, hooks)
+			.insert('users')
+			.values({ id: 'u1', name: 'a', email: 'caller' })
+			.execute();
+		const expected = {
+			email: 'injected',
+			data: { id: 'u1', name: 'a', email: 'injected' },
+			correlationId: 'c1',
+		};
+		expect(seen).toEqual([expected, expected]);
+
+		const failing = createRecordingMutationAdapter();
+		failing.spies.executeWithMeta.mockRejectedValueOnce(new Error('db down'));
+		const errors: unknown[] = [];
+		await expect(
+			mutationOrm(
+				failing.adapter,
+				createHookManager()
+					.beforeMutation(injectWithId)
+					.onError((ctx) => {
+						errors.push((ctx.intent as InsertIntent).values[0]!.email);
+						return undefined;
+					}),
+			)
+				.insert('users')
+				.values({ id: 'u1', name: 'a', email: 'caller' })
+				.execute(),
+		).rejects.toThrow('db down');
+		expect(errors).toEqual(['injected']);
+
+		const later = createRecordingMutationAdapter();
+		const laterErrors: unknown[] = [];
+		await expect(
+			mutationOrm(
+				later.adapter,
+				createHookManager()
+					.beforeMutation(injectWithId)
+					.beforeMutation(((ctx: MutCtx) => {
+						(ctx.data as Row).email = 'rejected';
+						throw new Error('hook 2 failed');
+					}) as never)
+					.onError((ctx) => {
+						laterErrors.push((ctx.intent as InsertIntent).values[0]!.email);
+						return undefined;
+					}),
+			)
+				.insert('users')
+				.values({ id: 'u1', name: 'a', email: 'caller' })
+				.execute(),
+		).rejects.toThrow('hook 2 failed');
+		expect(laterErrors).toEqual(['injected']);
+	});
+
+	it('executes an in-place data edit', async () => {
+		const rec = createRecordingMutationAdapter();
+		const hooks = createHookManager().beforeMutation(((ctx: MutCtx) => {
+			(ctx.data as Row).email = 'inplace';
+			return undefined;
+		}) as never);
+
+		await mutationOrm(rec.adapter, hooks)
+			.insert('users')
+			.values({ id: 'u1', name: 'a', email: 'caller' })
+			.execute();
+
+		expect(rec.statements[0]!.parameters).toEqual(['u1', 'a', 'inplace']);
+	});
+
+	it('includes database execution in the mutation duration', async () => {
+		let clock = 1_000;
+		const now = vi.spyOn(Date, 'now').mockImplementation(() => clock);
+		try {
+			const rec = createRecordingMutationAdapter();
+			let resolveExecution!: (v: { rows: unknown[]; rowCount: number }) => void;
+			let executionStarted!: () => void;
+			const started = new Promise<void>((r) => {
+				executionStarted = r;
+			});
+			rec.spies.executeWithMeta.mockImplementationOnce(
+				() =>
+					new Promise((resolve) => {
+						resolveExecution = resolve;
+						executionStarted();
+					}),
+			);
+			const durations: unknown[] = [];
+			const hooks = createHookManager()
+				.beforeMutation(((ctx: MutCtx) => {
+					clock += 7;
+					return ctx;
+				}) as never)
+				.afterMutation(((ctx: MutCtx, rows: unknown[]) => {
+					durations.push(ctx.duration);
+					return rows;
+				}) as never)
+				.observeAfterMutation(((ctx: MutCtx) => {
+					durations.push(ctx.duration);
+				}) as never);
+
+			const pending = mutationOrm(rec.adapter, hooks)
+				.insert('users')
+				.values({ name: 'a' })
+				.execute();
+			await started;
+			clock += 100;
+			resolveExecution({ rows: [], rowCount: 1 });
+			await pending;
+
+			expect(durations).toEqual([107, 107]);
+		} finally {
+			now.mockRestore();
+		}
+	});
+
+	it('gives each execution and dump of a builder its own values', async () => {
+		const appendH = ((ctx: MutCtx) => {
+			(ctx.data as Row).email = `${(ctx.data as Row).email}+h`;
+			return undefined;
+		}) as never;
+		const rec = createRecordingMutationAdapter([{ id: 'u1' }]);
+		const db = mutationOrm(
+			rec.adapter,
+			createHookManager().beforeMutation(appendH),
+		);
+		const builder = db
+			.insert('users')
+			.values({ id: 'u1', name: 'a', email: 'caller' });
+		await builder.execute();
+		await builder.execute();
+		(builder.dump().intent as unknown as InsertIntent).values[0]!.email = 'x';
+		await builder.execute();
+		expect(rec.statements.map((s) => s.parameters[2])).toEqual([
+			'caller+h',
+			'caller+h',
+			'caller+h',
+		]);
+
+		const plain = createRecordingMutationAdapter([{ id: 'u1' }]);
+		const pdb = mutationOrm(plain.adapter, createHookManager());
+		const upsert = pdb
+			.upsert('users')
+			.values([{ id: 'u1', name: 'a' }])
+			.onConflict(['id'])
+			.doUpdate({ name: 'caller' });
+		const upsertDump = upsert.dump().intent as unknown as UpsertIntent;
+		(upsertDump.action as { set: Row }).set.name = 'changed';
+		(upsertDump.onConflict as { columns: string[] }).columns.push('name');
+		await upsert.execute();
+		expect(plain.statements[0]).toEqual({
+			sql: 'UPSERT ON CONFLICT (id) SET name',
+			parameters: ['u1', 'a', 'caller'],
+		});
+
+		const batch = pdb
+			.update('users')
+			.batchSet('id', [{ id: 'u1', name: 'a' }])
+			.set({ email: 's' });
+		const batchDump = batch.dump().intent as unknown as BatchUpdateIntent;
+		(batchDump.scalarSet as Row).email = 'x';
+		(batchDump.matchColumns as string[]).push('name');
+		await batch.execute();
+		expect(plain.statements[1]!.parameters).toEqual([['u1'], ['a'], 's']);
+		expect(
+			plain.spies.compileBatchUpdate.mock.calls.at(-1)![0].matchColumns,
+		).toEqual(['id']);
+
+		const returning = pdb
+			.insert('users')
+			.values({ id: 'u1', name: 'a' })
+			.returning(['id']);
+		(
+			returning.dump().intent as unknown as { returning: string[] }
+		).returning.length = 0;
+		await expect(returning.execute()).resolves.toEqual([{ id: 'u1' }]);
+		expect(plain.spies.compileInsert.mock.calls.at(-1)![0].returning).toEqual([
+			'id',
+		]);
+
+		const update = pdb.update('users').set({ name: 'n' }).where(eq('id', 'u1'));
+		(update.dump().intent as unknown as UpdateIntent).set.name = 'x';
+		await update.execute();
+		expect(plain.statements.at(-1)!.parameters).toEqual(['n']);
+
+		const cascade = pdb
+			.delete('users')
+			.where(eq('id', 'u1'))
+			.cascade(['posts']);
+		(cascade.dump().intent as unknown as { cascade: string[] }).cascade.length =
+			0;
+		expect((cascade.dump().intent as DeleteIntent).cascade).toEqual(['posts']);
+	});
+
+	it('the documented beforeMutation examples type-check and run', async () => {
+		const addEmail: PublicBeforeMutationHook = (ctx) => {
+			if (ctx.operation !== 'insert') return ctx;
+			const rows = Array.isArray(ctx.data) ? ctx.data : [ctx.data];
+			const data = rows.map((row) => ({
+				...(row as Record<string, unknown>),
+				email: 'injected',
+			}));
+			return { ...ctx, data } as typeof ctx;
+		};
+		const inPlace: PublicBeforeMutationHook = async (ctx) => {
+			if (ctx.operation === 'insert' && !Array.isArray(ctx.data)) {
+				(ctx.data as Record<string, unknown>).email = 'async';
+			}
+			return ctx;
+		};
+		void inPlace;
+
+		const rec = createRecordingMutationAdapter();
+		const db = mutationOrm(
+			rec.adapter,
+			createHookManager().beforeMutation(addEmail),
+		);
+		await db.insert('users').values({ id: 'u1', name: 'a' }).execute();
+		await db
+			.insert('users')
+			.values([
+				{ id: 'u1', name: 'a' },
+				{ id: 'u2', name: 'b' },
+			])
+			.execute();
+
+		expect(rec.statements.map((s) => s.parameters)).toEqual([
+			['u1', 'a', 'injected'],
+			['u1', 'a', 'injected', 'u2', 'b', 'injected'],
+		]);
+	});
+});
+
+describe('beforeMutation refusals', () => {
+	const refused = async (
+		hook: (ctx: MutCtx) => unknown,
+		build: (db: OrmInstanceInternal) => { execute(): Promise<unknown> },
+		message: string | RegExp,
+	) => {
+		const rec = createRecordingMutationAdapter();
+		const db = mutationOrm(
+			rec.adapter,
+			createHookManager().beforeMutation(hook as never),
+		);
+		const error = await build(db)
+			.execute()
+			.catch((e: unknown) => e);
+		expect(error).toBeInstanceOf(InvalidOperationError);
+		expect((error as Error).message).toMatch(message);
+		expectNothingCompiled(rec);
+	};
+	const insertU1 = (db: OrmInstanceInternal) =>
+		db.insert('users').values({ id: 'u1', name: 'a', email: 'caller' });
+	const deleteU1 = (db: OrmInstanceInternal) =>
+		db.delete('users').where(eq('id', 'u1'));
+	const keyMessage = (key: string) =>
+		`beforeMutation hook changed '${key}'; a beforeMutation hook may change only data and correlationId`;
+
+	it('refuses a beforeMutation intent change', async () => {
+		await refused(
+			(ctx) => ({ ...ctx, intent: { ...ctx.intent, where: undefined } }),
+			deleteU1,
+			keyMessage('intent'),
+		);
+	});
+
+	it('refuses a beforeMutation schemaName change', async () => {
+		await refused(
+			(ctx) => ({ ...ctx, schemaName: 'other' }),
+			insertU1,
+			keyMessage('schemaName'),
+		);
+	});
+
+	it('refuses an extra key in a beforeMutation return', async () => {
+		await refused(
+			(ctx) => ({ ...ctx, returning: ['name'] }),
+			insertU1,
+			keyMessage('returning'),
+		);
+	});
+
+	it('refuses a beforeMutation that sets an after-mutation field', async () => {
+		await refused((ctx) => ({ ...ctx, sql: 'x' }), insertU1, keyMessage('sql'));
+	});
+
+	it('refuses a cardinality that does not match the returned data', async () => {
+		await refused(
+			(ctx) => ({ ...ctx, cardinality: 'bulk' }),
+			insertU1,
+			keyMessage('cardinality'),
+		);
+	});
+
+	it('refuses beforeMutation data on a delete', async () => {
+		await refused(
+			(ctx) => ({ ...ctx, data: { id: 'u2' } }),
+			deleteU1,
+			keyMessage('data'),
+		);
+	});
+
+	it('refuses beforeMutation data naming an undeclared column', async () => {
+		await refused(
+			(ctx) => ({ ...ctx, data: { ...(ctx.data as Row), nope: 1 } }),
+			insertU1,
+			"insert payload contains columns not present in model for table 'users': nope",
+		);
+	});
+
+	it('refuses an empty beforeMutation update set', async () => {
+		await refused(
+			(ctx) => ({ ...ctx, data: {} }),
+			(db) => db.update('users').set({ name: 'n' }).where(eq('id', 'u1')),
+			'No fields to update',
+		);
+	});
+
+	it('refuses beforeMutation batch rows without the match key or with mixed keys', async () => {
+		for (const [rows, message] of [
+			[[{ name: 'a' }], "update: row 0 lacks required match key 'id'"],
+			[
+				[
+					{ id: 'u1', name: 'a' },
+					{ id: 'u2', email: 'b' },
+				],
+				"update: row 1 lacks key 'name' present in row 0",
+			],
+		] as const) {
+			const rec = createRecordingMutationAdapter();
+			const onHookError = vi.fn(() => 'abort' as const);
+			const db = mutationOrm(
+				rec.adapter,
+				createHookManager().beforeMutation(((ctx: MutCtx) => ({
+					...ctx,
+					data: rows,
+				})) as never),
+				{ onHookError },
+			);
+			await expect(
+				db
+					.update('users')
+					.batchSet('id', [{ id: 'u1', name: 'a' }])
+					.execute(),
+			).rejects.toThrow(message);
+			expect(onHookError).toHaveBeenCalledOnce();
+			expectNothingCompiled(rec);
+		}
+	});
+
+	it('lets onHookError continue past a refused beforeMutation return', async () => {
+		const rec = createRecordingMutationAdapter();
+		const onHookError = vi.fn(() => 'continue' as const);
+		const onError = vi.fn(() => undefined);
+		let r1: Row | undefined;
+		const seen: unknown[] = [];
+		const hooks = createHookManager()
+			.beforeMutation(((ctx: MutCtx) => {
+				r1 = { ...(ctx.data as Row), email: 'first' };
+				return { ...ctx, data: r1 };
+			}) as never)
+			.beforeMutation(((ctx: MutCtx) => {
+				r1!.email = 'mutated';
+				return { ...ctx, schemaName: 'x' };
+			}) as never)
+			.beforeMutation(((ctx: MutCtx) => {
+				seen.push(ctx.schemaName, (ctx.data as Row).email);
+				return ctx;
+			}) as never)
+			.onError(onError);
+
+		await mutationOrm(rec.adapter, hooks, { onHookError })
+			.insert('users')
+			.values({ id: 'u1', name: 'a', email: 'caller' })
+			.execute();
+
+		expect(seen).toEqual([undefined, 'first']);
+		expect(rec.statements[0]!.parameters).toEqual(['u1', 'a', 'first']);
+		expect(onHookError).toHaveBeenCalledOnce();
+		expect((onHookError.mock.calls[0] as unknown[])[0]).toBeInstanceOf(
+			InvalidOperationError,
+		);
+		expect(onError).not.toHaveBeenCalled();
+	});
+
+	it('refuses an empty beforeMutation row list', async () => {
+		const rec = createRecordingMutationAdapter();
+		const onHookError = vi.fn(() => 'abort' as const);
+		const db = mutationOrm(
+			rec.adapter,
+			createHookManager().beforeMutation(((ctx: MutCtx) => ({
+				...ctx,
+				data: [],
+				cardinality: 'bulk',
+			})) as never),
+			{ onHookError },
+		);
+		await expect(insertU1(db).execute()).rejects.toThrow(
+			'No values provided for insert',
+		);
+		expect(onHookError).toHaveBeenCalledOnce();
+		expectNothingCompiled(rec);
+
+		await refused(
+			(ctx) => ({ ...ctx, data: {} }),
+			insertU1,
+			'insert values() requires every row to contain at least one column',
+		);
+		await refused(
+			(ctx) => ({ ...ctx, data: [] }),
+			(d) => d.update('users').batchSet('id', [{ id: 'u1', name: 'a' }]),
+			'batchSet requires at least one row',
+		);
+
+		const failing = createRecordingMutationAdapter();
+		failing.spies.compileBatchUpdate.mockImplementationOnce(() => {
+			throw new Error('compile failed');
+		});
+		const hookError = vi.fn(() => 'abort' as const);
+		const onError = vi.fn(() => undefined);
+		await expect(
+			mutationOrm(
+				failing.adapter,
+				createHookManager()
+					.beforeMutation(((ctx: MutCtx) => ({
+						...ctx,
+						data: [{ id: 'u1' }],
+					})) as never)
+					.onError(onError),
+				{ onHookError: hookError },
+			)
+				.update('users')
+				.batchSet('id', [{ id: 'u1', name: 'a' }])
+				.execute(),
+		).rejects.toThrow('compile failed');
+		expect(onError).toHaveBeenCalledOnce();
+		expect(hookError).not.toHaveBeenCalled();
+		expect(failing.spies.executeWithMeta).not.toHaveBeenCalled();
+	});
+
+	it('coerces beforeMutation data as values() does', async () => {
+		await refused(
+			(ctx) => ({
+				...ctx,
+				data: {
+					...(ctx.data as Row),
+					email: caseWhen(eq('name', 'a'), 'name'),
+				},
+			}),
+			insertU1,
+			'caseWhen() is unfinished; complete it with .else(value) before using it as a value',
+		);
+
+		const rec = createRecordingMutationAdapter();
+		const db = createOrm({
+			schema: testSchema,
+			adapter: rec.adapter,
+			hooks: createHookManager().beforeMutation(((ctx: MutCtx) => ({
+				...ctx,
+				data: { ...(ctx.data as Row), email: dbTables.users.name },
+			})) as never),
+		});
+		const dbTables = db.tables;
+		await (db as unknown as OrmInstanceInternal)
+			.insert('users')
+			.values({ id: 'u1', name: 'a', email: 'caller' })
+			.execute();
+		expect(
+			rec.spies.compileInsert.mock.calls[0]![0].values[0]!.email,
+		).toBeInstanceOf(ExpressionRef);
+	});
+
+	it('discards in-place data edits of a hook that fails under continue', async () => {
+		const rec = createRecordingMutationAdapter();
+		const hooks = createHookManager().beforeMutation(((ctx: MutCtx) => {
+			(ctx.data as Row).nope = 1;
+			throw new Error('late failure');
+		}) as never);
+
+		await mutationOrm(rec.adapter, hooks, { onHookError: () => 'continue' })
+			.insert('users')
+			.values({ id: 'u1', name: 'a', email: 'caller' })
+			.execute();
+
+		expect(rec.statements[0]!.parameters).toEqual(['u1', 'a', 'caller']);
+		expect(rec.spies.compileInsert.mock.calls[0]![0].values).toEqual([
+			{ id: 'u1', name: 'a', email: 'caller' },
+		]);
 	});
 });

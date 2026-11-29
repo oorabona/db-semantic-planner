@@ -15,11 +15,12 @@ import type {
 } from '../adapter.js';
 import type { MutationIntent, QueryIntent } from '../intent-ast.js';
 import type { PlanReport } from '../planner.js';
-import { createHookManager } from './hooks.js';
+import { createHookManager, type MutationHookContext } from './hooks.js';
 import type { MutationDump } from './mutation-builders.js';
 import { createNqlTag, nqlRaw } from './nql.js';
 import { createOrm } from './orm.js';
 import { schema } from './schema.js';
+import { subquery } from './subquery-builder.js';
 
 function createParamTestTag() {
 	const db = schema({
@@ -668,6 +669,259 @@ describe('NQL mutation hook lifecycle', () => {
 		).rejects.toThrow('transformed NQL mutation error');
 		expect(errorTable).toBe('users');
 		expect(errorOperation).toBe('insert');
+	});
+});
+
+describe('NQL beforeMutation written values', () => {
+	/** The real compile-only adapter; the executor records what it receives. */
+	function recordingNqlOrm(
+		hooks: ReturnType<typeof createHookManager>,
+		onHookError?: () => 'continue' | 'abort',
+	) {
+		const db = createMutationPipelineTestSchema();
+		const base = createPgCompileOnlyAdapter() as unknown as Adapter;
+		const statements: { sql: string; parameters: unknown[] }[] = [];
+		const compile = vi.fn(
+			<T = unknown>(
+				plan: PlanReport | CompiledNqlQuery,
+				options?: CompileOptions,
+			) => base.compile<T>(plan, options),
+		);
+		const adapter: Adapter = {
+			...base,
+			compile: compile as unknown as Adapter['compile'],
+			executeWithMeta: async (query: CompiledQuery) => {
+				statements.push({ sql: query.sql, parameters: [...query.parameters] });
+				return { rows: [{ id: 1 }], rowCount: 1 };
+			},
+		};
+		const orm = createOrm({
+			schema: db,
+			adapter,
+			hooks,
+			...(onHookError && { onHookError }),
+		});
+		return { orm, statements, compile };
+	}
+	type Cell = { kind: 'param'; value: unknown };
+	const before = (
+		hook: (ctx: MutationHookContext<Record<string, unknown>>) => unknown,
+	) => createHookManager().beforeMutation(hook as never);
+	type Ctx = { data?: unknown; intent: unknown };
+
+	it('executes the data a beforeMutation hook returns for an NQL insert', async () => {
+		const { orm, statements } = recordingNqlOrm(
+			before((ctx) => ({
+				...ctx,
+				data: { ...(ctx.data as Record<string, unknown>), name: 'injected' },
+			})),
+		);
+
+		await orm.nql<unknown>`insert into users set name = ${'caller'}`.run();
+
+		expect(statements).toEqual([
+			{ sql: 'INSERT INTO users (name) VALUES ($1)', parameters: ['injected'] },
+		]);
+	});
+
+	it('gives each run of an NQL tag its own values', async () => {
+		const appendH = before((ctx) => {
+			const data = ctx.data as Record<string, Cell>;
+			if (data.name) data.name.value = `${data.name.value}+h`;
+			return undefined;
+		});
+		const { orm, statements } = recordingNqlOrm(appendH);
+		const tag = orm.nql<unknown>`insert into users set name = ${'caller'}`;
+		await tag.run();
+		await tag.run();
+		const dumped = tag.dump() as MutationDump;
+		(dumped.intent as unknown as { values: Record<string, Cell>[] }).values[0]!
+			.name!.value = 'changed-by-dump';
+		await tag.run();
+		expect(statements.map((s) => s.parameters)).toEqual([
+			['caller+h'],
+			['caller+h'],
+			['caller+h'],
+		]);
+
+		const plain = recordingNqlOrm(createHookManager());
+		const upsert = plain.orm
+			.nql<unknown>`upsert into users on id set id = ${1}, name = ${'a'} | select id`;
+		const upsertDump = upsert.dump() as MutationDump;
+		const upsertIntent = upsertDump.intent as unknown as {
+			onConflict: { columns: string[] };
+			returning: string[];
+		};
+		upsertIntent.onConflict.columns.push('name');
+		upsertIntent.returning.length = 0;
+		await upsert.run();
+		expect(plain.statements.at(-1)!.sql).toBe(upsertDump.sql);
+
+		const projected = plain.orm
+			.nql<unknown>`insert into users set name = ${'a'} | select id as refId`;
+		const projectedDump = projected.dump() as MutationDump;
+		(
+			projectedDump.intent as unknown as {
+				returningItems: { source: string }[];
+			}
+		).returningItems[0]!.source = 'name';
+		await projected.run();
+		expect(plain.statements.at(-1)!.sql).toBe(projectedDump.sql);
+
+		const upsertFrom = plain.orm
+			.nql<unknown>`upsert into archivedUsers on id from users where active = true limit ${2}`;
+		const upsertFromDump = upsertFrom.dump() as MutationDump;
+		const fromIntent = upsertFromDump.intent as unknown as {
+			conflictColumns: string[];
+			limit: Cell;
+		};
+		fromIntent.conflictColumns.push('name');
+		fromIntent.limit.value = 99;
+		await upsertFrom.run();
+		expect(plain.statements.at(-1)).toEqual({
+			sql: upsertFromDump.sql,
+			parameters: [...upsertFromDump.parameters],
+		});
+		expect(upsertFromDump.parameters).toContain(2);
+
+		const insertFrom = plain.orm
+			.nql<unknown>`insert into archivedUsers from users where active = true limit ${3}`;
+		const insertFromDump = insertFrom.dump() as MutationDump;
+		(insertFromDump.intent as unknown as { limit: Cell }).limit.value = 99;
+		await insertFrom.run();
+		expect(plain.statements.at(-1)).toEqual({
+			sql: insertFromDump.sql,
+			parameters: [...insertFromDump.parameters],
+		});
+		expect(insertFromDump.parameters).toContain(3);
+	});
+
+	it('feeds both branches of an NQL upsert from its accepted row', async () => {
+		const run = async (hook: (ctx: Ctx) => unknown) => {
+			const { orm, statements } = recordingNqlOrm(before(hook));
+			await orm.nql<unknown>`upsert into users on id set id = ${1}, name = ${'caller'}`.run();
+			return statements[0]!.parameters;
+		};
+		const hookless = recordingNqlOrm(createHookManager());
+		await hookless.orm
+			.nql<unknown>`upsert into users on id set id = ${1}, name = ${'caller'}`.run();
+		expect(hookless.statements[0]!.parameters).toEqual([
+			1,
+			'caller',
+			1,
+			'caller',
+		]);
+
+		expect(
+			await run((ctx) => ({
+				...ctx,
+				data: { ...(ctx.data as Record<string, unknown>), name: 'injected' },
+			})),
+		).toEqual([1, 'injected', 1, 'injected']);
+
+		let shared: boolean | undefined;
+		expect(
+			await run((ctx) => {
+				const intent = ctx.intent as {
+					values: unknown[];
+					action: { set: unknown };
+				};
+				shared =
+					ctx.data === intent.values[0] && ctx.data === intent.action.set;
+				(ctx.data as Record<string, Cell>).name!.value = 'edited';
+				return undefined;
+			}),
+		).toEqual([1, 'edited', 1, 'edited']);
+		expect(shared).toBe(true);
+
+		expect(
+			await run((ctx) => ({
+				...ctx,
+				data: [{ ...(ctx.data as Record<string, unknown>), name: 'one' }],
+			})),
+		).toEqual([1, 'one', 1, 'one']);
+
+		await expect(run((ctx) => ({ ...ctx, data: [] }))).rejects.toThrow(
+			'No values provided for upsert',
+		);
+		await expect(
+			run((ctx) => ({ ...ctx, data: [ctx.data, ctx.data] })),
+		).rejects.toThrow("beforeMutation hook changed 'data'");
+
+		expect(await run(() => undefined)).toEqual(
+			hookless.statements[0]!.parameters,
+		);
+	});
+
+	it("discards a failed hook's param cell edit under continue", async () => {
+		const { orm, statements } = recordingNqlOrm(
+			before((ctx) => {
+				(ctx.data as Record<string, Cell>).name!.value = 'x';
+				throw new Error('hook failed');
+			}),
+			() => 'continue',
+		);
+
+		await orm.nql<unknown>`insert into users set name = ${'caller'}`.run();
+
+		expect(statements[0]!.parameters).toEqual(['caller']);
+	});
+
+	it('checks NQL beforeMutation cells as interpolations', async () => {
+		for (const [value, message] of [
+			[
+				undefined,
+				"beforeMutation value for column 'name' must not be undefined; use null to bind SQL NULL",
+			],
+			[
+				Number.NaN,
+				"beforeMutation value for column 'name' must be a finite number",
+			],
+		] as const) {
+			const onHookError = vi.fn(() => 'abort' as const);
+			const { orm, statements } = recordingNqlOrm(
+				before((ctx) => {
+					(ctx.data as Record<string, Cell>).name!.value = value;
+					return undefined;
+				}),
+				onHookError,
+			);
+			await expect(
+				orm.nql<unknown>`insert into users set name = ${'caller'}`.run(),
+			).rejects.toThrow(message);
+			expect(onHookError).toHaveBeenCalledOnce();
+			expect(statements).toEqual([]);
+		}
+
+		const nulled = recordingNqlOrm(
+			before((ctx) => {
+				(ctx.data as Record<string, Cell>).name!.value = null;
+				return undefined;
+			}),
+		);
+		await nulled.orm
+			.nql<unknown>`insert into users set name = ${'caller'}`.run();
+		expect(nulled.statements[0]!.parameters).toEqual([null]);
+	});
+
+	it('refuses an expression value in NQL beforeMutation data', async () => {
+		const { orm, statements, compile } = recordingNqlOrm(
+			before((ctx) => ({
+				...ctx,
+				data: {
+					...(ctx.data as Record<string, unknown>),
+					name: subquery('users').select('name'),
+				},
+			})),
+		);
+
+		await expect(
+			orm.nql<unknown>`insert into users set name = ${'caller'}`.run(),
+		).rejects.toThrow(
+			"beforeMutation value for column 'name' is a query builder; an NQL mutation's hook data must be a plain value or a param cell",
+		);
+		expect(compile).not.toHaveBeenCalled();
+		expect(statements).toEqual([]);
 	});
 });
 
