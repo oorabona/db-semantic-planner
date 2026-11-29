@@ -236,6 +236,22 @@ describe('FEAT-134 NQL tag params', () => {
 		expect(dump.sql).toMatch(/\$1\b/);
 	});
 
+	it('refuses a self-containing interpolated array by name (#1170)', () => {
+		const nql = createParamTestTag();
+		const cyclic: unknown[] = [];
+		cyclic.push(cyclic);
+
+		const refusal = new Error(
+			'NQL compilation failed: Named parameter :__p0[0] contains a cycle If an interpolation was intended as NQL structure, wrap a trusted fragment with nqlRaw().',
+		);
+		expect(() => nql`users | where id = ANY(${cyclic})`.dump()).toThrow(
+			refusal,
+		);
+		expect(() => nql`insert into users set name = ${cyclic}`.dump()).toThrow(
+			refusal,
+		);
+	});
+
 	it('keeps limit interpolation working through params', () => {
 		const nql = createParamTestTag();
 
@@ -886,6 +902,8 @@ describe('NQL beforeMutation written values', () => {
 	});
 
 	it('checks NQL beforeMutation cells as interpolations', async () => {
+		const selfContaining: unknown[] = [];
+		selfContaining.push(selfContaining);
 		for (const [value, message] of [
 			[
 				undefined,
@@ -894,6 +912,10 @@ describe('NQL beforeMutation written values', () => {
 			[
 				Number.NaN,
 				"beforeMutation value for column 'name' must be a finite number",
+			],
+			[
+				selfContaining,
+				"beforeMutation value for column 'name[0]' contains a cycle",
 			],
 		] as const) {
 			const onHookError = vi.fn(() => 'abort' as const);

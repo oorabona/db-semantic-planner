@@ -1676,6 +1676,184 @@ describe('stream() iterator protocol coverage', () => {
 		);
 	});
 
+	it('closes a started adapter iterator when throw() goes through onError (#1144)', async () => {
+		const adapter = createSpyAdapter([]);
+		let closed = 0;
+		(adapter.stream as ReturnType<typeof vi.fn>).mockImplementation(
+			async function* () {
+				try {
+					yield { id: 1 };
+					yield { id: 2 };
+				} finally {
+					closed += 1;
+				}
+			},
+		);
+		const hooks = createHookManager().onError(
+			(ctx) => new Error(`Wrapped: ${ctx.error.message}`),
+		);
+		const orm = createOrm({ adapter, schema: testSchema, hooks });
+		const stream = orm.select('users').stream();
+
+		expect(await stream.next()).toEqual({ done: false, value: { id: 1 } });
+		await expect(stream.throw(new Error('stream fail'))).rejects.toThrow(
+			'Wrapped: stream fail',
+		);
+
+		expect(closed).toBe(1);
+		expect(await stream.next()).toEqual({ done: true, value: undefined });
+	});
+
+	it('rejects throw() with both errors when closing the adapter iterator fails too (#1144)', async () => {
+		const adapter = createSpyAdapter([]);
+		(adapter.stream as ReturnType<typeof vi.fn>).mockImplementation(
+			async function* () {
+				try {
+					yield { id: 1 };
+				} finally {
+					// biome-ignore lint/correctness/noUnsafeFinally: the test needs a close that fails
+					throw new Error('close failed');
+				}
+			},
+		);
+		const hooks = createHookManager().onError(
+			(ctx) => new Error(`Wrapped: ${ctx.error.message}`),
+		);
+		const orm = createOrm({ adapter, schema: testSchema, hooks });
+		const stream = orm.select('users').stream();
+
+		await stream.next();
+		const failure = (await stream
+			.throw(new Error('stream fail'))
+			.catch((e: unknown) => e)) as AggregateError & {
+			originalError: Error;
+			cleanupError: Error;
+		};
+
+		expect(failure).toBeInstanceOf(AggregateError);
+		expect(failure.message).toBe(
+			'stream failed and closing its adapter iterator also failed',
+		);
+		expect(failure.errors.map((e: Error) => e.message)).toEqual([
+			'Wrapped: stream fail',
+			'close failed',
+		]);
+		expect(failure.originalError.message).toBe('Wrapped: stream fail');
+		expect(failure.cleanupError.message).toBe('close failed');
+	});
+
+	it('closes a started adapter iterator when the onError hook itself throws (#1144)', async () => {
+		const adapter = createSpyAdapter([]);
+		let closed = 0;
+		(adapter.stream as ReturnType<typeof vi.fn>).mockImplementation(
+			async function* () {
+				try {
+					yield { id: 1 };
+				} finally {
+					closed += 1;
+				}
+			},
+		);
+		const hooks = createHookManager().onError(() => {
+			throw new Error('hook failed');
+		});
+		const orm = createOrm({ adapter, schema: testSchema, hooks });
+		const stream = orm.select('users').stream();
+
+		await stream.next();
+		// A throwing onError hook is skipped by the hook runner: the error
+		// passed to throw() is the outcome.
+		await expect(stream.throw(new Error('stream fail'))).rejects.toThrow(
+			'stream fail',
+		);
+
+		expect(closed).toBe(1);
+	});
+
+	it('rejects both next() calls when a pending beforeQuery fails (#1152)', async () => {
+		const adapter = createSpyAdapter([{ id: 1 }]);
+		let release: () => void = () => {};
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let calls = 0;
+		const hooks = createHookManager().beforeQuery(async () => {
+			calls += 1;
+			await gate;
+			throw new Error('hook refused late');
+		});
+		const orm = createOrm({ adapter, schema: testSchema, hooks });
+		const stream = orm.select('users').stream();
+
+		const first = stream.next();
+		const second = stream.next();
+		release();
+
+		await expect(first).rejects.toThrow('hook refused late');
+		await expect(second).rejects.toThrow('hook refused late');
+		expect(calls).toBe(1);
+		expect(adapter.stream).not.toHaveBeenCalled();
+	});
+
+	it('stays failed after compilation throws on the first next() (#1152)', async () => {
+		const adapter = createSpyAdapter([{ id: 1 }]);
+		(adapter.compile as ReturnType<typeof vi.fn>).mockImplementation(() => {
+			throw new Error('compile refused');
+		});
+		const orm = createOrm({ adapter, schema: testSchema });
+		const stream = orm.select('users').stream();
+
+		await expect(stream.next()).rejects.toThrow('compile refused');
+		await expect(stream.next()).rejects.toThrow('compile refused');
+
+		expect(adapter.compile).toHaveBeenCalledTimes(1);
+		expect(adapter.stream).not.toHaveBeenCalled();
+	});
+
+	it('stays failed after beforeQuery throws on the first next() (#1152)', async () => {
+		const adapter = createSpyAdapter([{ id: 1 }]);
+		let calls = 0;
+		const hooks = createHookManager().beforeQuery(() => {
+			calls += 1;
+			throw new Error('hook refused');
+		});
+		const orm = createOrm({ adapter, schema: testSchema, hooks });
+		const stream = orm.select('users').stream();
+
+		await expect(stream.next()).rejects.toThrow('hook refused');
+		await expect(stream.next()).rejects.toThrow('hook refused');
+
+		expect(calls).toBe(1);
+		expect(adapter.stream).not.toHaveBeenCalled();
+	});
+
+	it('makes a second next() wait for a pending beforeQuery (#1152)', async () => {
+		const adapter = createSpyAdapter([{ id: 1 }, { id: 2 }]);
+		let release: () => void = () => {};
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let calls = 0;
+		const hooks = createHookManager().beforeQuery(async () => {
+			calls += 1;
+			await gate;
+		});
+		const orm = createOrm({ adapter, schema: testSchema, hooks });
+		const stream = orm.select('users').stream();
+
+		const first = stream.next();
+		const second = stream.next();
+		release();
+
+		expect(await first).toEqual({ done: false, value: { id: 1 } });
+		expect(await second).toEqual({ done: false, value: { id: 2 } });
+		expect(calls).toBe(1);
+		expect(adapter.stream).toHaveBeenCalledTimes(1);
+		expect(
+			(adapter.stream as ReturnType<typeof vi.fn>).mock.calls[0]?.[0],
+		).not.toBeNull();
+	});
+
 	it('should handle throw() with non-Error value (no hookStore path)', async () => {
 		const adapter = createSpyAdapter([]);
 		const orm = createOrm({ adapter, schema: testSchema });
