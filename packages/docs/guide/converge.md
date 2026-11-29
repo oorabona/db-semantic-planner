@@ -141,6 +141,19 @@ identity is the live index's OID.
   builds a scratch copy of the declared index on a temporary copy of the table, and the two must agree
   on structure, predicate, collations, operator classes and their parameters. An index owned by an
   assert's `owns` is never recorded by converge.
+- **Hidden definition differences.** The schema comparison does not see a key's collation, which of
+  two operator classes of the same name an index uses, or an operator class's parameters (such as
+  `siglen`). The definition proof does. Converge refuses `unsupported-change` when the live index of a
+  declared name is valid, has no ledger record at its address, is not owned by an assert, sits on a
+  table converge manages or is adopting in the same call, and differs from its declaration only in
+  those properties. The way out is to recreate the index as declared. An assert's `owns` (an API
+  option, with the admission rules of [Owned surfaces](#owned-surfaces)) excludes an index from this
+  check. Two cases are outside this refusal, and the rest of the call proceeds as if the index matched.
+  One is an index that also differs in something else the comparison does not see, such as a key's
+  sort order ([#1172](https://github.com/oorabona/db-semantic-planner/issues/1172)). The other is an
+  index recreated under a name that already has a record, by hand or by `REINDEX … CONCURRENTLY`;
+  converge does not drop it either
+  ([#1187](https://github.com/oorabona/db-semantic-planner/issues/1187)).
 - **Removals.** An index the model no longer declares is dropped when its record matches the live
   index. An index adopted before index records existed, and still named in its table's recorded
   adoption declaration, is recorded and then dropped in the same call when its live definition still
@@ -190,10 +203,6 @@ refused with the reason above.
   when it is invalid, because its record proves it.
 - An index released with `dbsp release`.
 - Two indexes whose definitions were swapped.
-- A declared index whose live index differs only in a column's collation or an operator class's
-  parameters (such as `siglen`). The comparison does not see that difference yet, so the call reports
-  `no-drift`; the definition proof does, so the index is never recorded or dropped.
-  [#1148](https://github.com/oorabona/db-semantic-planner/issues/1148) removes this exception.
 
 Converge never plans the removal of an index the comparison accepts: an index the model implies as a
 foreign key's automatic index, or an index that became a constraint's index.
@@ -409,7 +418,7 @@ refusal, or a `partially-applied` or `transport-ambiguous` result.
 | `database-read-only` | The target refuses writes (a standby, or a session whose transactions are read-only); converge checks this before comparing and writes nothing, even when the model already matches. A target that becomes read-only after that check and before converge's first write is reported `execution-refused`, with the reason in `detail`; after earlier steps committed, the result is `partially-applied`. |
 | `busy` | Another converge call or transition writer holds the schema's ledger lock, or every open claim belongs to a run still executing. Retry after a delay. |
 | `recovery-required` | Earlier runs left open claims. Reconcile each run in `runIds` with `reconcilePgTransitionRun(pool, runId)` (the pool must allow two connections) or `dbsp reconcile --db <database> <run-id>`; `busyRunIds` lists runs still executing. `executionIds` lists claims no readable journal run explains; no public operation resolves a claim by execution id, so they need the ledger owner. Call converge again once no claim is open. |
-| `unsupported-change` | The model asks for a change converge does not apply, including the removal of an index converge does not drop (see [Index records and removals](#index-records-and-removals)). Plan it with `dbsp plan` and `dbsp apply`, or change the model. |
+| `unsupported-change` | The model asks for a change converge does not apply, including the removal of an index converge does not drop (see [Index records and removals](#index-records-and-removals)). For a declared index refused for a hidden definition difference, recreate the index as declared. Otherwise plan it with `dbsp plan` and `dbsp apply`, or change the model. |
 | `unmanaged-object` | A live object at an address converge would manage is not managed by dbsp: an existing table or sequence, an object created while converge was running, or an index whose removal converge cannot prove it manages. `dbsp migrate` exits 75 for it. |
 | `unmanaged-parent` | A change targets a table dbsp does not manage. |
 | `concurrent-drift` | A declared object disappeared while converge was planning. |
@@ -433,7 +442,10 @@ them as `unmanaged-object`. Two ways take them into management:
   exactly, columns, types, defaults, keys and indexes included (after [External indexes](#external-indexes)
   masking and [Owned surfaces](#owned-surfaces) masking: owned CHECKs, owned indexes and owned column
   types are masked). A mismatch found while planning refuses
-  `adoption-refused` before anything is written.
+  `adoption-refused` before any adoption step runs. A table that passes these checks is still refused
+  `unsupported-change` when one of its declared indexes has a hidden definition difference (see
+  [Index records and removals](#index-records-and-removals)). In both refusals,
+  `initialize: 'adopt-existing'` may already have created the ledger.
 - Each table is adopted in its own transaction. A table that changes while its adoption runs is
   refused, and tables adopted earlier in the same call stay adopted; the next call skips them.
 - A table that is already managed is never adopted again, with `adopt: true` or

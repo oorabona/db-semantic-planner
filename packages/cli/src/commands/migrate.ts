@@ -436,7 +436,7 @@ export function formatMigrateHuman(result: MigrateResult, db: string): string {
 
 export const migrateCommand = new Command('migrate')
 	.description(
-		'Converge without confirmation: applies only the additions, declared adoptions, index records and removals of managed indexes the schema file no longer declares that convergePg admits; refused changes send no DDL, but execution can still be refused or partially applied. Use dbsp plan plus dbsp apply for reviewed changes.',
+		'Converge without confirmation: applies only the additions, declared adoptions, index records and removals of managed indexes the schema file no longer declares that convergePg admits; refused changes send no DDL that persists, but execution can still be refused or partially applied. Use dbsp plan plus dbsp apply for reviewed changes.',
 	)
 	.argument('<schema-file>', 'Schema DSL file')
 	.requiredOption('-d, --db <url>', 'Database connection URL (required)')

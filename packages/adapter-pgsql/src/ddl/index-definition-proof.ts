@@ -50,6 +50,11 @@ export interface PgIndexDefinitionProjection {
 	readonly predicate: string | null;
 }
 
+export type PgIndexDefinitionField = Exclude<
+	keyof PgIndexDefinitionProjection,
+	'replicaIdentity'
+>;
+
 export interface PgIndexObservation {
 	readonly oid: string;
 	readonly relationOid: string;
@@ -60,7 +65,15 @@ export type PgIndexDefinitionProof =
 	| ({ readonly kind: 'match' } & PgIndexObservation)
 	| { readonly kind: 'absent' }
 	| ({ readonly kind: 'invalid' } & PgIndexObservation)
-	| ({ readonly kind: 'differs' } & PgIndexObservation)
+	| ({
+			readonly kind: 'differs';
+			/**
+			 * The projection fields whose values differ between the live index and
+			 * the scratch one, `replicaIdentity` left out. Empty when the live index
+			 * sits on another table than the expected one.
+			 */
+			readonly differingFields: readonly PgIndexDefinitionField[];
+	  } & PgIndexObservation)
 	| ({ readonly kind: 'no-longer-applies' } & PgIndexObservation);
 
 /** SQLSTATEs that mean the expected definition no longer builds on the table. */
@@ -127,11 +140,15 @@ export function pgIndexDefinitionText(
 	return JSON.stringify(definition);
 }
 
-function sameDefinition(
+function differingDefinitionFields(
 	live: PgIndexDefinitionProjection,
 	scratch: PgIndexDefinitionProjection,
-): boolean {
-	return pgIndexDefinitionText(live) === pgIndexDefinitionText(scratch);
+): readonly PgIndexDefinitionField[] {
+	return (Object.keys(live) as (keyof PgIndexDefinitionProjection)[]).filter(
+		(field): field is PgIndexDefinitionField =>
+			field !== 'replicaIdentity' &&
+			JSON.stringify(live[field]) !== JSON.stringify(scratch[field]),
+	);
 }
 
 /** Read one live index of a table by its physical name, in one statement. */
@@ -181,7 +198,7 @@ export async function provePgIndexDefinition(
 	const live = await observePgIndex(executor, input);
 	if (!live) return { kind: 'absent' };
 	if (input.relationOid !== undefined && live.relationOid !== input.relationOid)
-		return { kind: 'differs', ...live };
+		return { kind: 'differs', differingFields: [], ...live };
 	if (!live.projection.valid || !live.projection.ready || !live.projection.live)
 		return { kind: 'invalid', ...live };
 	scratchSequence += 1;
@@ -241,9 +258,14 @@ export async function provePgIndexDefinition(
 				throw new Error(
 					'converge index definition proof lost its scratch index',
 				);
-			outcome = sameDefinition(live.projection, observation(row).projection)
-				? { kind: 'match', ...live }
-				: { kind: 'differs', ...live };
+			const differingFields = differingDefinitionFields(
+				live.projection,
+				observation(row).projection,
+			);
+			outcome =
+				differingFields.length === 0
+					? { kind: 'match', ...live }
+					: { kind: 'differs', differingFields, ...live };
 		}
 	} catch (error) {
 		failure = error;
