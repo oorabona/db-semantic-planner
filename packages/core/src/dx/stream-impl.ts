@@ -279,8 +279,9 @@ export function stream<TResult>(
 			) {
 				const rawIntent = builder.buildIntent(false);
 				// Close a started adapter iterator before the hooks run, so its
-				// connection is released before user code. A failure of the close
-				// replaces the transformed error, as a throwing finally would.
+				// connection is released before user code. When the close fails
+				// too, both errors are thrown together (as the transition applier
+				// reports a failed rollback).
 				let closeFailure: { error: unknown } | null = null;
 				try {
 					await adapterIterator?.return?.();
@@ -296,7 +297,17 @@ export function stream<TResult>(
 						phase: 'afterQuery',
 					}),
 				);
-				if (closeFailure) throw closeFailure.error;
+				if (closeFailure) {
+					const failure = new AggregateError(
+						[finalError, closeFailure.error],
+						'stream failed and closing its adapter iterator also failed',
+					);
+					Object.defineProperties(failure, {
+						originalError: { value: finalError, configurable: true },
+						cleanupError: { value: closeFailure.error, configurable: true },
+					});
+					throw failure;
+				}
 				throw finalError;
 			}
 			if (adapterIterator?.throw) {

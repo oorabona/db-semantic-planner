@@ -1704,7 +1704,7 @@ describe('stream() iterator protocol coverage', () => {
 		expect(await stream.next()).toEqual({ done: true, value: undefined });
 	});
 
-	it('rejects throw() with the close failure when closing the adapter iterator fails (#1144)', async () => {
+	it('rejects throw() with both errors when closing the adapter iterator fails too (#1144)', async () => {
 		const adapter = createSpyAdapter([]);
 		(adapter.stream as ReturnType<typeof vi.fn>).mockImplementation(
 			async function* () {
@@ -1723,9 +1723,23 @@ describe('stream() iterator protocol coverage', () => {
 		const stream = orm.select('users').stream();
 
 		await stream.next();
-		await expect(stream.throw(new Error('stream fail'))).rejects.toThrow(
-			'close failed',
+		const failure = (await stream
+			.throw(new Error('stream fail'))
+			.catch((e: unknown) => e)) as AggregateError & {
+			originalError: Error;
+			cleanupError: Error;
+		};
+
+		expect(failure).toBeInstanceOf(AggregateError);
+		expect(failure.message).toBe(
+			'stream failed and closing its adapter iterator also failed',
 		);
+		expect(failure.errors.map((e: Error) => e.message)).toEqual([
+			'Wrapped: stream fail',
+			'close failed',
+		]);
+		expect(failure.originalError.message).toBe('Wrapped: stream fail');
+		expect(failure.cleanupError.message).toBe('close failed');
 	});
 
 	it('closes a started adapter iterator when the onError hook itself throws (#1144)', async () => {
