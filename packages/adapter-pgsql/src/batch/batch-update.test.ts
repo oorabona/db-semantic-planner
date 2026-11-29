@@ -282,6 +282,47 @@ describe('batchSet refuses repeated match keys (#1136)', () => {
 		);
 	});
 
+	it('compares string, bigint, boolean, date and binary keys by value', () => {
+		const cases: [string, unknown, unknown][] = [
+			['text', 'k1', 'k1'],
+			['int8', 10n, 10n],
+			['boolean', true, true],
+			['timestamptz', new Date(0), new Date(0)],
+			['bytea', Buffer.from([1, 2]), Uint8Array.of(1, 2)],
+		];
+		for (const [type, first, second] of cases) {
+			expect(() =>
+				batchOn(type).compileBatchUpdate({
+					type: 'batchUpdate',
+					table: 't',
+					matchColumns: ['v'],
+					updates: [
+						{ v: first, w: 'a' },
+						{ v: second, w: 'b' },
+					],
+				}),
+			).toThrow(
+				'Invalid update: batchSet rows 0 and 1 have the same match key (v); the UPDATE would apply one of them in no defined order: merge them, or split the batch',
+			);
+		}
+		const ab = Buffer.from('ab');
+		const cd = Buffer.from('cd');
+		expect(
+			batchOn('bytea').compileBatchUpdate({
+				type: 'batchUpdate',
+				table: 't',
+				matchColumns: ['v'],
+				updates: [
+					{ v: ab, w: 'a' },
+					{ v: cd, w: 'b' },
+				],
+			}).parameters,
+		).toEqual([
+			[ab, cd],
+			['a', 'b'],
+		]);
+	});
+
 	it('keeps distinct composite keys that share a component', () => {
 		expect(
 			compile(

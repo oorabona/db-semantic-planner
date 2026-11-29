@@ -681,7 +681,8 @@ function needsValuesStrategy(
  * equality cannot decide it (an object other than a `Date` or binary value).
  */
 function matchKeyText(cell: unknown): string | undefined {
-	if (cell instanceof Date) return `date:${cell.getTime()}`;
+	if (cell instanceof Date)
+		return Number.isNaN(cell.getTime()) ? undefined : `date:${cell.getTime()}`;
 	if (ArrayBuffer.isView(cell))
 		return `bytes:${Buffer.from(cell.buffer, cell.byteOffset, cell.byteLength).toString('hex')}`;
 	switch (typeof cell) {
