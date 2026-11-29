@@ -16,13 +16,15 @@
 # ============================================================
 # 1. Single-hop traversal: who is each employee's manager?
 # ============================================================
-# Uses custom role "manager" (parentRole from schema config)
+# Uses custom role "manager" (parentRole from schema config).
+# A pseudo-column projection is refused, not compiled; read the related rows
+# with a recursive traversal (sections below) instead.
 employees | select name, title, manager.name
 
 # ============================================================
 # 2. Chained traversal: skip-level manager (grandparent)
 # ============================================================
-# manager.manager chains two LEFT JOINs
+# Refused like the single hop
 employees | select name, manager.name, manager.manager.name
 
 # ============================================================

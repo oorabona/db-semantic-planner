@@ -394,7 +394,9 @@ function assertQualifierNotAmbiguous(
 			.map((binding) => `'${identifierText(binding.qualifier)}'`)
 			.sort()
 			.join(', ');
-		throw new Error(`Qualifier '${qualifier}' is ambiguous between ${aliases}.`);
+		throw new Error(
+			`Qualifier '${qualifier}' is ambiguous between ${aliases}.`,
+		);
 	}
 }
 
