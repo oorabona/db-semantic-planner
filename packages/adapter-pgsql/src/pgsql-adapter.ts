@@ -3022,6 +3022,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			supportsTransactions: supportsManagedTransactions,
 			supportsTransactionOptions: supportsManagedTransactions,
 			supportsPinnedConnections: supportsManagedTransactions,
+			supportsBatchDuplicateMatchCheck: true,
 			supportsRecursiveCTE: true,
 			supportsWindowFunctions: true,
 			supportsArrayType: true,
@@ -4057,7 +4058,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			Record<string, unknown>
 		>(guardedQuery.sql, guardedQuery.parameters, { prepareEligible: true });
 		const metadata = queryResultMetadata(result);
-		const rows = this.transformResultRows(result.rows, guardedQuery);
+		// A result without columns (the checked batch update without RETURNING
+		// selects an empty list) carries no row data: one empty object per row
+		// would only repeat rowCount.
+		const rows =
+			result.fields?.length === 0
+				? []
+				: this.transformResultRows(result.rows, guardedQuery);
 		return {
 			rows,
 			rowCount: metadata.rowCount ?? 0,

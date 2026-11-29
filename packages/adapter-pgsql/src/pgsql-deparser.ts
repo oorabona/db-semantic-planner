@@ -176,6 +176,14 @@ export function deparse(node: Node): string {
 		}
 		case 'RangeSubselect':
 			return deparseRangeSubselect(inner as Record<string, unknown>);
+		case 'A_Indirection': {
+			// (<composite value>).* or (<composite value>).<field>
+			const indirection = inner as { arg: Node; indirection?: Node[] };
+			const path = (indirection.indirection ?? []).map((step) =>
+				'A_Star' in (step as object) ? '*' : nodeToStr(step),
+			);
+			return `(${deparse(indirection.arg)}).${path.join('.')}`;
+		}
 		default:
 			throw new Error(`deparse: unsupported AST node type: ${key}`);
 	}

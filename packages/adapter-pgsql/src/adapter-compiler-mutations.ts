@@ -74,13 +74,14 @@ import {
 	refuseJsonArray,
 	serialiseJsonArray,
 } from './json-array-cells.js';
+import { wrapWithDuplicateMatchCheck } from './mutations/duplicate-match-check.js';
 import {
 	type BatchUpdateConfig,
 	compileDelete as compileDeleteMutation,
 	compileInsertFrom as compileInsertFromMutation,
 	compileInsert as compileInsertMutation,
 	compileUnnestInsert as compileUnnestInsertMutation,
-	compileUnnestUpdate as compileUnnestUpdateMutation,
+	compileUnnestUpdateParts as compileUnnestUpdateMutation,
 	compileUnnestUpsert as compileUnnestUpsertMutation,
 	compileUpdate as compileUpdateMutation,
 	compileUpsertFrom as compileUpsertFromMutation,
@@ -1336,7 +1337,9 @@ export function compileBatchUpdate(
 		}),
 	);
 	validateBatchCardinality(allColumns, values);
-	assertDistinctMatchKeys(allColumns, matchColumns, values);
+	// The check PostgreSQL runs replaces the comparison of keys as given.
+	if (intent.duplicateMatchCheck !== true)
+		assertDistinctMatchKeys(allColumns, matchColumns, values);
 
 	// Transpose to column-major arrays
 	const columnArrays = transposeToColumnArrays(allColumns, values);
@@ -1395,8 +1398,28 @@ export function compileBatchUpdate(
 		...(whereGuard !== undefined && { whereGuard }),
 	};
 
-	const ast = compileUnnestUpdateMutation(config, ctx, state);
-	return compileMutationQuery(ast, intent.table, state, options, deps);
+	const { statement, check } = compileUnnestUpdateMutation(config, ctx, state);
+	if (intent.duplicateMatchCheck !== true)
+		return compileMutationQuery(statement, intent.table, state, options, deps);
+	// The projection is the UPDATE's own; the executed statement wraps it.
+	const update = compileMutationEnvelope(
+		statement,
+		intent.table,
+		state,
+		options,
+		deps,
+	);
+	const checked = wrapWithDuplicateMatchCheck(statement, {
+		...check,
+		logicalTable: intent.table,
+	});
+	return finalizeEnvelope(
+		preserveOneToOne(update, {
+			sql: deparseQuoted(checked),
+			parameters: update.parameters,
+			ast: checked,
+		}),
+	);
 }
 
 // ============================================================================

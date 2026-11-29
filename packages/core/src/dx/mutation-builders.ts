@@ -283,6 +283,14 @@ export function compileMutationIntent(
 		case 'update':
 			return adapter.compileUpdate(intent, options);
 		case 'batchUpdate':
+			if (
+				intent.duplicateMatchCheck === true &&
+				adapter.capabilities.supportsBatchDuplicateMatchCheck !== true
+			)
+				throw new InvalidOperationError(
+					'update',
+					'batchSet duplicateMatchCheck is not supported by this adapter; it does not declare supportsBatchDuplicateMatchCheck',
+				);
 			return adapter.compileBatchUpdate(intent, options);
 		case 'delete':
 			return adapter.compileDelete(intent, options);
@@ -1338,6 +1346,7 @@ export class UpdateBuilder<
 	private readonly allowAllFlag: boolean;
 	private readonly batchMatchColumns: readonly string[] | undefined;
 	private readonly batchData: readonly Record<string, unknown>[] | undefined;
+	private readonly batchDuplicateMatchCheck: boolean;
 
 	protected readonly operationName = 'update';
 
@@ -1349,6 +1358,7 @@ export class UpdateBuilder<
 			returning?: readonly string[] | undefined;
 			batchMatchColumns?: readonly string[] | undefined;
 			batchData?: readonly Record<string, unknown>[] | undefined;
+			batchDuplicateMatchCheck?: boolean | undefined;
 		},
 	) {
 		super(opts);
@@ -1359,6 +1369,7 @@ export class UpdateBuilder<
 			...opts.batchMatchColumns,
 		];
 		this.batchData = copyRows(opts.batchData);
+		this.batchDuplicateMatchCheck = opts.batchDuplicateMatchCheck === true;
 	}
 
 	/**
@@ -1384,6 +1395,7 @@ export class UpdateBuilder<
 			returning: this.returningColumns,
 			batchMatchColumns: this.batchMatchColumns,
 			batchData: this.batchData,
+			batchDuplicateMatchCheck: this.batchDuplicateMatchCheck,
 		});
 	}
 
@@ -1399,6 +1411,7 @@ export class UpdateBuilder<
 			returning: this.returningColumns,
 			batchMatchColumns: this.batchMatchColumns,
 			batchData: this.batchData,
+			batchDuplicateMatchCheck: this.batchDuplicateMatchCheck,
 		});
 	}
 
@@ -1426,6 +1439,7 @@ export class UpdateBuilder<
 			returning: columns,
 			batchMatchColumns: this.batchMatchColumns,
 			batchData: this.batchData,
+			batchDuplicateMatchCheck: this.batchDuplicateMatchCheck,
 		});
 	}
 
@@ -1449,10 +1463,17 @@ export class UpdateBuilder<
 	 *   .execute();
 	 * ```
 	 * Rows must share enumerable own keys and each carry every match key.
+	 *
+	 * Two rows whose match keys are equal as given are refused before SQL. With
+	 * `{ duplicateMatchCheck: true }` the statement carries a check run by the
+	 * database instead: it fails, changing no row, when an updated row was
+	 * matched by a batch row whose key equals another batch row's key for the
+	 * match columns (after the column's cast, under its collation).
 	 */
 	batchSet<TInput extends BatchUpdateable<TRow>>(
 		matchColumn: MutationKey<TRow> | MutationKey<TRow>[],
 		data: readonly ExactMutationPayload<TInput, BatchUpdateable<TRow>>[],
+		options?: { readonly duplicateMatchCheck?: boolean },
 	): UpdateBuilder<TRow, TResult> {
 		const matchColumns = Array.isArray(matchColumn)
 			? matchColumn
@@ -1479,6 +1500,7 @@ export class UpdateBuilder<
 			returning: this.returningColumns,
 			batchMatchColumns: matchColumns as string[],
 			batchData: data as readonly Record<string, unknown>[],
+			batchDuplicateMatchCheck: options?.duplicateMatchCheck === true,
 		});
 	}
 
@@ -1507,6 +1529,9 @@ export class UpdateBuilder<
 			}
 			if (this.returningColumns && this.returningColumns.length > 0) {
 				Object.assign(intent, { returning: this.returningColumns });
+			}
+			if (this.batchDuplicateMatchCheck) {
+				Object.assign(intent, { duplicateMatchCheck: true });
 			}
 
 			return intent;
