@@ -11,7 +11,7 @@
  */
 
 import { NotYetSupportedError } from '@dbsp/types';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { caseWhen } from './case-when-builder.js';
 import {
 	ExecutionError,
@@ -543,5 +543,75 @@ describe('Mutation hook error chains', () => {
 			.values({ name: 'Alice', email: 'alice@test.com', active: true });
 
 		await expect(builder.execute()).rejects.toThrow('hook failed');
+	});
+});
+
+describe('batchSet duplicateMatchCheck (#1178)', () => {
+	const compiled = { sql: 'UPDATE', parameters: [] } as never;
+	const spyOrm = (supported: boolean) => {
+		const mock = createMockAdapter();
+		const compileBatchUpdate = vi.fn(() => compiled);
+		const adapter = {
+			...mock,
+			capabilities: {
+				...mock.capabilities,
+				...(supported && { supportsBatchDuplicateMatchCheck: true }),
+			},
+			compileBatchUpdate,
+		};
+		return {
+			compileBatchUpdate,
+			orm: createOrm({
+				adapter,
+				schema: testSchema,
+			}) as unknown as OrmInstanceInternal,
+		};
+	};
+	const rows = [{ id: 1, name: 'a' }];
+
+	it('refuses duplicateMatchCheck for an adapter without the capability', () => {
+		const { orm: unsupported, compileBatchUpdate } = spyOrm(false);
+
+		expect(() =>
+			unsupported
+				.update('users')
+				.batchSet('id', rows, { duplicateMatchCheck: true })
+				.dump(),
+		).toThrow(
+			new InvalidOperationError(
+				'update',
+				'batchSet duplicateMatchCheck is not supported by this adapter; it does not declare supportsBatchDuplicateMatchCheck',
+			),
+		);
+		expect(compileBatchUpdate).not.toHaveBeenCalled();
+
+		unsupported.update('users').batchSet('id', rows).dump();
+		expect(compileBatchUpdate).toHaveBeenCalledTimes(1);
+	});
+
+	it('carries duplicateMatchCheck in the intent only when it is true', () => {
+		const { orm: supported, compileBatchUpdate } = spyOrm(true);
+		const intentOf = (options?: { duplicateMatchCheck: boolean }) => {
+			compileBatchUpdate.mockClear();
+			supported
+				.update('users')
+				.batchSet('id', rows, options)
+				.set({ email: 'x' })
+				.where(eq('active', true))
+				.returning(['id'])
+				.dump();
+			return (compileBatchUpdate.mock.calls[0] as unknown[])[0] as Record<
+				string,
+				unknown
+			>;
+		};
+
+		expect(intentOf({ duplicateMatchCheck: true }).duplicateMatchCheck).toBe(
+			true,
+		);
+		expect(
+			'duplicateMatchCheck' in intentOf({ duplicateMatchCheck: false }),
+		).toBe(false);
+		expect('duplicateMatchCheck' in intentOf()).toBe(false);
 	});
 });

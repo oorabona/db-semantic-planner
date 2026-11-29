@@ -87,6 +87,7 @@ import {
 	compileUpsertFrom as compileUpsertFromImpl,
 	compileUpsert as compileUpsertImpl,
 	POSTGRESQL_PARAMETER_LIMIT,
+	returnsRowsWithoutData,
 	validateMutationRowCount,
 } from './adapter-compiler-mutations.js';
 import {
@@ -3022,6 +3023,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			supportsTransactions: supportsManagedTransactions,
 			supportsTransactionOptions: supportsManagedTransactions,
 			supportsPinnedConnections: supportsManagedTransactions,
+			supportsBatchDuplicateMatchCheck: true,
 			supportsRecursiveCTE: true,
 			supportsWindowFunctions: true,
 			supportsArrayType: true,
@@ -3773,6 +3775,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 *   FROM unnest(CAST($1 AS type[]), CAST($2 AS type[])) AS t("match_col", "update_col")
 	 *   WHERE "table"."match_col" = t."match_col"
 	 *   [RETURNING ...]
+	 *
+	 * With `duplicateMatchCheck: true` on the intent the statement carries the
+	 * duplicate match check (`capabilities.supportsBatchDuplicateMatchCheck`).
 	 */
 	compileBatchUpdate(
 		intent: BatchUpdateIntent,
@@ -4063,7 +4068,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			Record<string, unknown>
 		>(guardedQuery.sql, guardedQuery.parameters, { prepareEligible: true });
 		const metadata = queryResultMetadata(result);
-		const rows = this.transformResultRows(result.rows, guardedQuery);
+		// A checked batch update without RETURNING selects an empty list, one
+		// row per updated row: those rows carry no data, only the count.
+		const rows = returnsRowsWithoutData(guardedQuery)
+			? []
+			: this.transformResultRows(result.rows, guardedQuery);
 		return {
 			rows,
 			rowCount: metadata.rowCount ?? 0,

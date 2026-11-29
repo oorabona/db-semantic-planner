@@ -11,6 +11,7 @@ export {
 	compileInsertFrom,
 	compileUnnestInsert,
 	compileUnnestUpdate,
+	compileUnnestUpdateParts,
 	compileUpdate,
 	compileUpsertFrom,
 	type DeleteConfig,

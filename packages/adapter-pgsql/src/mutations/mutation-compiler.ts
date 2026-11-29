@@ -46,6 +46,7 @@ import type {
 import { normalizeParamIntent, unwrapParamIntent } from '../param-intent.js';
 import { createTypeCastParamRef } from '../param-ref.js';
 import { queryLocal, type SqlIdentifier } from '../sql-identifier.js';
+import type { DuplicateMatchCheckParts } from './duplicate-match-check.js';
 
 // ============================================================================
 // Shared Helpers
@@ -568,12 +569,30 @@ export interface BatchUpdateConfig {
  *   FROM unnest(CAST($1 AS type[]), CAST($2 AS type[])) AS t("match_col", "update_col")
  *   WHERE "table"."match_col" = t."match_col"
  *   [RETURNING ...]
+ *
+ * `duplicateMatchCheck: true` on the intent wraps this statement in its check
+ * (see `duplicate-match-check.ts`).
  */
 export function compileUnnestUpdate(
 	config: BatchUpdateConfig,
 	ctx: CompilerContext,
 	state: CompilerState,
 ): Node {
+	return compileUnnestUpdateParts(config, ctx, state).statement;
+}
+
+/**
+ * The batch UPDATE of {@link compileUnnestUpdate}, with what its duplicate
+ * match check reads from it.
+ */
+export function compileUnnestUpdateParts(
+	config: BatchUpdateConfig,
+	ctx: CompilerContext,
+	state: CompilerState,
+): {
+	statement: Node;
+	check: Omit<DuplicateMatchCheckParts, 'logicalTable'>;
+} {
 	const { table, matchColumns, allColumns, columnArrays, columnTypes } = config;
 	const dbTable = table;
 	let sourceAlias = 't';
@@ -678,7 +697,18 @@ export function compileUnnestUpdate(
 	if (ctx.schema) options.schema = queryLocal(ctx.schema);
 	if (returningExprs) options.returning = returningExprs;
 
-	return sqlUpdateStmt(options);
+	return {
+		statement: sqlUpdateStmt(options),
+		check: {
+			target: dbTable,
+			sourceAlias: queryLocal(sourceAlias),
+			sourceColumns: dbAllColumns,
+			matchKeys: dbMatchColumns.map((column) => ({
+				column,
+				parameter: unnestArgs[dbAllColumns.indexOf(column)] as Node,
+			})),
+		},
+	};
 }
 
 export function compileDelete(
