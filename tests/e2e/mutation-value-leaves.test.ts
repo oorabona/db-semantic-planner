@@ -14,6 +14,7 @@ import {
 	sql as rawSql,
 	schema,
 } from '@dbsp/core';
+import { Pool } from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createPgAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
 import {
@@ -45,6 +46,20 @@ const db = schema({
 		id: { type: 'integer', primaryKey: true },
 		n: { type: 'number', nullable: true },
 	},
+	bx: {
+		id: { type: 'integer', primaryKey: true },
+		b: { type: 'text', dbType: 'box', nullable: true },
+	},
+	src3: {
+		id: { type: 'integer', primaryKey: true },
+		title: { type: 'text', nullable: true },
+		score: { type: 'integer', nullable: true },
+	},
+	archive3: {
+		id: { type: 'integer', primaryKey: true },
+		title: { type: 'text', nullable: true },
+		score: { type: 'integer', nullable: true },
+	},
 });
 
 type Rows = Record<string, unknown>[];
@@ -62,7 +77,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 	let orm: ReturnType<typeof makeOrm>;
 	const query = async (text: string) =>
 		(await (await getTestPool()).query(text)).rows;
-	const insert = (table: 'posts' | 'ev2' | 'nt', values: Rows) =>
+	const insert = (table: 'posts' | 'ev2' | 'nt' | 'bx', values: Rows) =>
 		orm
 			.insert(table)
 			.values(values as never)
@@ -85,11 +100,20 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 		await sql`CREATE TABLE ${s}.nt (id int4 PRIMARY KEY, n integer)`.execute(
 			pool,
 		);
+		await sql`CREATE TABLE ${s}.bx (id int4 PRIMARY KEY, b box)`.execute(pool);
+		await sql`CREATE TABLE ${s}.src3 (id int4 PRIMARY KEY, title text, score int4)`.execute(
+			pool,
+		);
+		await sql`CREATE TABLE ${s}.archive3 (id int4 PRIMARY KEY, title text, score int4)`.execute(
+			pool,
+		);
 		orm = makeOrm(pool);
 	});
 
 	beforeEach(async () => {
-		await query(`TRUNCATE ${SCHEMA}.posts, ${SCHEMA}.ev2, ${SCHEMA}.nt`);
+		await query(
+			`TRUNCATE ${SCHEMA}.posts, ${SCHEMA}.ev2, ${SCHEMA}.nt, ${SCHEMA}.bx, ${SCHEMA}.src3, ${SCHEMA}.archive3`,
+		);
 	});
 
 	afterAll(async () => {
@@ -238,6 +262,143 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			.execute();
 		expect(await query(`SELECT score FROM ${SCHEMA}.posts`)).toEqual([
 			{ score: 4 },
+		]);
+	});
+
+	it('batchSet: timestamp and json columns store what set() stores', async () => {
+		const previous = process.env.TZ;
+		process.env.TZ = 'Asia/Karachi';
+		const kolkata = new Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+			options: '-c TimeZone=Asia/Kolkata',
+		});
+		try {
+			const tzOrm = createOrm({
+				schema: db,
+				adapter: createPgAdapter(kolkata, {
+					model: db.model,
+					schemaName: SCHEMA,
+				}),
+				suppressDxWarnings: true,
+			});
+			await insert('ev2', [{ id: 1 }, { id: 2 }]);
+			const ts = new Date('2024-01-01T12:00:00Z');
+			const j = { b: 2, a: 1 };
+			await tzOrm
+				.update('ev2')
+				.batchSet('id', [{ id: 1, ts, j }])
+				.execute();
+			await tzOrm.update('ev2').set({ ts, j }).where(eq('id', 2)).execute();
+			expect(
+				await query(
+					`SELECT id, ts::text AS ts, j::text AS j FROM ${SCHEMA}.ev2 ORDER BY id`,
+				),
+			).toEqual([
+				{ id: 1, ts: '2024-01-01 17:00:00', j: '{"b":2,"a":1}' },
+				{ id: 2, ts: '2024-01-01 17:00:00', j: '{"b":2,"a":1}' },
+			]);
+		} finally {
+			await kolkata.end();
+			if (previous === undefined) delete process.env.TZ;
+			else process.env.TZ = previous;
+		}
+	});
+
+	it('batchSet: 2.5 into a number column is refused like set()', async () => {
+		await insert('nt', [{ id: 1, n: 1 }]);
+		await expect(
+			orm.update('nt').set({ n: 2.5 }).where(eq('id', 1)).execute(),
+		).rejects.toThrow('invalid input syntax for type integer: "2.5"');
+		await expect(
+			orm
+				.update('nt')
+				.batchSet('id', [{ id: 1, n: 2.5 }])
+				.execute(),
+		).rejects.toThrow('invalid input syntax for type integer: "2.5"');
+		expect(await query(`SELECT n FROM ${SCHEMA}.nt`)).toEqual([{ n: 1 }]);
+	});
+
+	it('batchSet: array cells in a jsonb column are refused before SQL', async () => {
+		await insert('posts', [{ id: 1 }, { id: 2 }]);
+		await expect(
+			orm
+				.update('posts')
+				.batchSet('id', [
+					{ id: 1, meta: [10, 11] },
+					{ id: 2, meta: [20, 21] },
+				] as never)
+				.execute(),
+		).rejects.toThrow(
+			"Invalid update: batchSet row 0 column 'meta' is an array; pass JSON text (JSON.stringify) for a json column",
+		);
+		expect(
+			await query(`SELECT id, meta FROM ${SCHEMA}.posts ORDER BY id`),
+		).toEqual([
+			{ id: 1, meta: null },
+			{ id: 2, meta: null },
+		]);
+	});
+
+	it('box: a 51-row insert stores what VALUES stores', async () => {
+		await insert(
+			'bx',
+			rows(51, () => ({ b: '(1,1),(0,0)' })),
+		);
+		expect(
+			await query(
+				`SELECT b::text AS b, count(*)::int AS n FROM ${SCHEMA}.bx GROUP BY 1`,
+			),
+		).toEqual([{ b: '(1,1),(0,0)', n: 51 }]);
+	});
+
+	it('binary: a Buffer cell in a text column of a 51-row insert stores its text', async () => {
+		await insert(
+			'posts',
+			rows(51, (id) => ({
+				title: id === 40 ? Buffer.from('a') : `t${id}`,
+				data: Buffer.from('a'),
+			})),
+		);
+		expect(
+			await query(
+				`SELECT title, encode(data, 'hex') AS h FROM ${SCHEMA}.posts WHERE id = 40`,
+			),
+		).toEqual([{ title: 'a', h: '61' }]);
+	});
+
+	it('nql: insert-from where id in (binding) inserts the bound rows', async () => {
+		await query(
+			`INSERT INTO ${SCHEMA}.src3 VALUES (1, 'a', 1), (2, 'b', 2), (3, 'c', 3)`,
+		);
+		await orm.nql`src3 | where score > 1 | select id | bind ids
+insert into archive3 from src3 where id in (ids)`.run();
+		expect(
+			await query(
+				`SELECT id, title, score FROM ${SCHEMA}.archive3 ORDER BY id`,
+			),
+		).toEqual([
+			{ id: 2, title: 'b', score: 2 },
+			{ id: 3, title: 'c', score: 3 },
+		]);
+	});
+
+	it('nql: upsert-from where id in (binding) upserts the bound rows', async () => {
+		await query(
+			`INSERT INTO ${SCHEMA}.src3 VALUES (1, 'a', 1), (2, 'b', 2), (3, 'c', 3)`,
+		);
+		await query(
+			`INSERT INTO ${SCHEMA}.archive3 VALUES (3, 'old', 0), (9, 'keep', 0)`,
+		);
+		await orm.nql`src3 | where score > 2 | select id | bind ids
+upsert into archive3 on id from src3 where id in (ids)`.run();
+		expect(
+			await query(
+				`SELECT id, title, score FROM ${SCHEMA}.archive3 ORDER BY id`,
+			),
+		).toEqual([
+			{ id: 3, title: 'c', score: 3 },
+			{ id: 9, title: 'keep', score: 0 },
 		]);
 	});
 });

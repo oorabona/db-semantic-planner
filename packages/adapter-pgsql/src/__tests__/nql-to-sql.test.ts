@@ -2318,6 +2318,26 @@ function mutationToSQLWithNamedParams(
 }
 
 describe('NQL → SQL mutation E2E', () => {
+	it('refuses an upsert-from whose columns are all conflict columns', () => {
+		const idsSchema = schema({
+			ids: { id: { type: 'integer', primaryKey: true } },
+			src: { id: { type: 'integer', primaryKey: true } },
+		});
+		const compiled = compile('upsert into ids on id from src', idsSchema.model);
+		if (!compiled.success || compiled.ast?.mutation?.type !== 'upsert_from')
+			throw new Error('expected an upsert-from');
+		expect(() =>
+			createPgCompileOnlyAdapter().compileUpsertFrom(
+				compiled.ast!.mutation as Parameters<
+					ReturnType<typeof createPgCompileOnlyAdapter>['compileUpsertFrom']
+				>[0],
+				{ model: idsSchema.model },
+			),
+		).toThrow(
+			'Invalid upsert: upsert-from has nothing to update: every column this statement inserts is a conflict column; for rows without conflicts use insert-from with a source projecting the target columns, or the fluent builder with doNothing()',
+		);
+	});
+
 	it('#762: resolves declared camelCase mutation names while keeping RETURNING labels local', () => {
 		const compileSnakeMutation = (nql: string): string => {
 			const compiled = compile(nql, mutationSchema.model);

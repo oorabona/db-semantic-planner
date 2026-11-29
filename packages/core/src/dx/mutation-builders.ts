@@ -1809,6 +1809,11 @@ export class UpsertBuilder<
 	): UpsertBuilder<TRow, TResult> {
 		if (set !== undefined) {
 			assertMutationObjectPayload('upsert', set);
+			if (Object.keys(set).length === 0)
+				throw new InvalidOperationError(
+					'upsert',
+					'doUpdate() requires at least one assignment: name a column to update, or use doNothing()',
+				);
 			assertMutationPayloadColumns(
 				'upsert',
 				this.model,
