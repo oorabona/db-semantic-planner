@@ -1416,13 +1416,27 @@ export function compileBatchUpdate(
 		...check,
 		logicalTable: intent.table,
 	});
-	return finalizeEnvelope(
+	const compiled = finalizeEnvelope(
 		preserveOneToOne(update, {
 			sql: deparseQuoted(checked),
 			parameters: update.parameters,
 			ast: checked,
 		}),
 	);
+	if (!intent.returning || intent.returning.length === 0)
+		checkedBatchUpdatesWithoutReturning.add(compiled);
+	return compiled;
+}
+
+/**
+ * The checked batch updates compiled without a RETURNING: their outer query
+ * selects an empty list, one row per updated row.
+ */
+const checkedBatchUpdatesWithoutReturning = new WeakSet<CompiledQuery>();
+
+/** Whether `query` is a checked batch update whose result rows carry no data. */
+export function returnsRowsWithoutData(query: CompiledQuery): boolean {
+	return checkedBatchUpdatesWithoutReturning.has(query);
 }
 
 // ============================================================================

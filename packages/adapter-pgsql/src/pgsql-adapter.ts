@@ -88,6 +88,7 @@ import {
 	compileUpsertFrom as compileUpsertFromImpl,
 	compileUpsert as compileUpsertImpl,
 	POSTGRESQL_PARAMETER_LIMIT,
+	returnsRowsWithoutData,
 	validateMutationRowCount,
 } from './adapter-compiler-mutations.js';
 import {
@@ -4061,13 +4062,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			Record<string, unknown>
 		>(guardedQuery.sql, guardedQuery.parameters, { prepareEligible: true });
 		const metadata = queryResultMetadata(result);
-		// A result without columns (the checked batch update without RETURNING
-		// selects an empty list) carries no row data: one empty object per row
-		// would only repeat rowCount.
-		const rows =
-			result.fields?.length === 0
-				? []
-				: this.transformResultRows(result.rows, guardedQuery);
+		// A checked batch update without RETURNING selects an empty list, one
+		// row per updated row: those rows carry no data, only the count.
+		const rows = returnsRowsWithoutData(guardedQuery)
+			? []
+			: this.transformResultRows(result.rows, guardedQuery);
 		return {
 			rows,
 			rowCount: metadata.rowCount ?? 0,

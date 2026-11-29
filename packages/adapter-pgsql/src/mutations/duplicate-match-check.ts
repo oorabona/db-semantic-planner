@@ -100,11 +100,13 @@ export function wrapWithDuplicateMatchCheck(
 	).UpdateStmt;
 	const cte = cteName(parts);
 	// A repeated match column is compared once.
-	const keys = parts.matchKeys.filter(
-		(key, index) =>
-			parts.matchKeys.findIndex((other) => other.column === key.column) ===
-			index,
-	);
+	const keys = parts.matchKeys
+		.filter(
+			(key, index) =>
+				parts.matchKeys.findIndex((other) => other.column === key.column) ===
+				index,
+		)
+		.map((key, index) => ({ ...key, name: queryLocal(`dbsp_k${index}`) }));
 
 	const inner: Node[] = [];
 	const outer: Node[] = [];
@@ -159,22 +161,21 @@ export function wrapWithDuplicateMatchCheck(
 		);
 	});
 
-	const keyNames = keys.map((_, index) => queryLocal(`dbsp_k${index}`));
-	keys.forEach((key, index) => {
+	for (const key of keys) {
 		inner.push(
 			sqlResTarget(
 				coalesceExpr([
 					sqlColumnRef(key.column, parts.sourceAlias),
 					sqlColumnRef(key.column, parts.target),
 				]),
-				keyNames[index],
+				key.name,
 			),
 		);
-	});
+	}
 
 	const numberedRows = selectStmt({
 		targetList: [
-			...keyNames.map((name) => sqlResTarget(sqlColumnRef(name))),
+			...keys.map((key) => sqlResTarget(sqlColumnRef(key.name))),
 			sqlResTarget(
 				{
 					FuncCall: {
@@ -207,9 +208,9 @@ export function wrapWithDuplicateMatchCheck(
 			},
 		},
 	} as unknown as Node;
-	const keyMatches = keys.map((key, index) =>
+	const keyMatches = keys.map((key) =>
 		eqExpr(
-			sqlColumnRef(keyNames[index] as SqlIdentifier, CHECK_ROWS),
+			sqlColumnRef(key.name, CHECK_ROWS),
 			sqlColumnRef(key.column, CHECK_BATCH),
 		),
 	);

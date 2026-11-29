@@ -601,11 +601,12 @@ upsert into archive3 on id from src3 where id in (ids)`.run();
 const DM_SCHEMA = 'batchset_duplicate_match_e2e';
 const DM_ROLE = 'batchset_duplicate_match_e2e_role';
 
-const dmKeyed = (dbType: string) => ({
-	id: { type: 'integer', primaryKey: true },
-	k: { type: 'text', dbType },
-	v: { type: 'integer' },
-});
+const dmKeyed = <T extends string>(dbType: T) =>
+	({
+		id: { type: 'integer', primaryKey: true },
+		k: { type: 'text', dbType },
+		v: { type: 'integer' },
+	}) as const;
 const dmDb = schema({
 	dm_num: { ...dmKeyed('numeric'), note: { type: 'text', nullable: true } },
 	dm_tstz: dmKeyed('timestamptz'),
@@ -630,18 +631,15 @@ const dmDb = schema({
 	},
 	dm_skip: dmKeyed('numeric'),
 	dm_rw: dmKeyed('numeric'),
+	dm_empty: {},
 	dm_seq: {
 		...dmKeyed('numeric'),
 		seq: { type: 'bigint', js: 'number' },
 	},
 } as const);
-const dmCasedDb = schema(
-	{
-		dmCased: dmKeyed('numeric'),
-	} as const,
-	undefined,
-	{ dbCasing: 'snake_case' },
-);
+const dmCasedDb = schema({
+	dmCased: dmKeyed('numeric'),
+} as const);
 
 describe('batchSet duplicate match check on PostgreSQL (#1178)', () => {
 	const ON = { duplicateMatchCheck: true } as const;
@@ -731,6 +729,9 @@ describe('batchSet duplicate match check on PostgreSQL (#1178)', () => {
 		await keyed('dm_skip', 'numeric');
 		await keyed('dm_rw', 'numeric');
 		await keyed('dm_seq', 'numeric', ', seq bigint');
+		await pool.query(`CREATE TABLE ${s}.dm_empty ()`);
+		await pool.query(`INSERT INTO ${s}.dm_empty DEFAULT VALUES`);
+		await pool.query(`INSERT INTO ${s}.dm_empty DEFAULT VALUES`);
 		// EXECUTE PROCEDURE: the spelling PostgreSQL 10 accepts.
 		await pool.query(
 			`CREATE FUNCTION ${s}.dm_skip_row() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'`,
@@ -1163,6 +1164,8 @@ describe('batchSet duplicate match check on PostgreSQL (#1178)', () => {
 				}),
 			),
 		).toEqual({ rows: [], rowCount: 2, command: 'SELECT' });
+		// Only that statement: a read without columns keeps one object per row.
+		expect(await orm.select('dm_empty').all()).toEqual([{}, {}]);
 	});
 
 	it('batchSet: without the duplicate match check PostgreSQL picks one row', async () => {

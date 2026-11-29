@@ -1346,7 +1346,9 @@ export class UpdateBuilder<
 	private readonly allowAllFlag: boolean;
 	private readonly batchMatchColumns: readonly string[] | undefined;
 	private readonly batchData: readonly Record<string, unknown>[] | undefined;
-	private readonly batchDuplicateMatchCheck: boolean;
+	// Set by batchSet() and carried by this builder's own copies; not a
+	// constructor option, so only batchSet() can request the check.
+	private batchDuplicateMatchCheck = false;
 
 	protected readonly operationName = 'update';
 
@@ -1358,7 +1360,6 @@ export class UpdateBuilder<
 			returning?: readonly string[] | undefined;
 			batchMatchColumns?: readonly string[] | undefined;
 			batchData?: readonly Record<string, unknown>[] | undefined;
-			batchDuplicateMatchCheck?: boolean | undefined;
 		},
 	) {
 		super(opts);
@@ -1369,7 +1370,6 @@ export class UpdateBuilder<
 			...opts.batchMatchColumns,
 		];
 		this.batchData = copyRows(opts.batchData);
-		this.batchDuplicateMatchCheck = opts.batchDuplicateMatchCheck === true;
 	}
 
 	/**
@@ -1387,32 +1387,34 @@ export class UpdateBuilder<
 			this.table,
 			Object.keys(data),
 		);
-		return new UpdateBuilder<TRow, TResult>({
-			...this.baseOpts,
-			set: coerceMutationValues({ ...this.setData, ...data }, 'update'),
-			where: this.whereIntent,
-			allowAll: this.allowAllFlag,
-			returning: this.returningColumns,
-			batchMatchColumns: this.batchMatchColumns,
-			batchData: this.batchData,
-			batchDuplicateMatchCheck: this.batchDuplicateMatchCheck,
-		});
+		return this.keepingDuplicateMatchCheck(
+			new UpdateBuilder<TRow, TResult>({
+				...this.baseOpts,
+				set: coerceMutationValues({ ...this.setData, ...data }, 'update'),
+				where: this.whereIntent,
+				allowAll: this.allowAllFlag,
+				returning: this.returningColumns,
+				batchMatchColumns: this.batchMatchColumns,
+				batchData: this.batchData,
+			}),
+		);
 	}
 
 	/**
 	 * Add a WHERE condition. Successive calls are combined with AND.
 	 */
 	where(condition: MutationWhereCondition): UpdateBuilder<TRow, TResult> {
-		return new UpdateBuilder<TRow, TResult>({
-			...this.baseOpts,
-			set: this.setData,
-			where: andWhere(this.whereIntent, toWhereIntent(condition)),
-			allowAll: this.allowAllFlag,
-			returning: this.returningColumns,
-			batchMatchColumns: this.batchMatchColumns,
-			batchData: this.batchData,
-			batchDuplicateMatchCheck: this.batchDuplicateMatchCheck,
-		});
+		return this.keepingDuplicateMatchCheck(
+			new UpdateBuilder<TRow, TResult>({
+				...this.baseOpts,
+				set: this.setData,
+				where: andWhere(this.whereIntent, toWhereIntent(condition)),
+				allowAll: this.allowAllFlag,
+				returning: this.returningColumns,
+				batchMatchColumns: this.batchMatchColumns,
+				batchData: this.batchData,
+			}),
+		);
 	}
 
 	/**
@@ -1431,16 +1433,17 @@ export class UpdateBuilder<
 	returning<K extends MutationKey<TRow>>(
 		columns: readonly K[],
 	): UpdateBuilder<TRow, MutationReturningRow<TRow, K>[]> {
-		return new UpdateBuilder<TRow, MutationReturningRow<TRow, K>[]>({
-			...this.baseOpts,
-			set: this.setData,
-			where: this.whereIntent,
-			allowAll: this.allowAllFlag,
-			returning: columns,
-			batchMatchColumns: this.batchMatchColumns,
-			batchData: this.batchData,
-			batchDuplicateMatchCheck: this.batchDuplicateMatchCheck,
-		});
+		return this.keepingDuplicateMatchCheck(
+			new UpdateBuilder<TRow, MutationReturningRow<TRow, K>[]>({
+				...this.baseOpts,
+				set: this.setData,
+				where: this.whereIntent,
+				allowAll: this.allowAllFlag,
+				returning: columns,
+				batchMatchColumns: this.batchMatchColumns,
+				batchData: this.batchData,
+			}),
+		);
 	}
 
 	/**
@@ -1492,7 +1495,7 @@ export class UpdateBuilder<
 			requiredKeys: matchColumns,
 		});
 		assertMutationPayloadColumns('update', this.model, this.table, columns);
-		return new UpdateBuilder<TRow, TResult>({
+		const next = new UpdateBuilder<TRow, TResult>({
 			...this.baseOpts,
 			set: this.setData,
 			where: this.whereIntent,
@@ -1500,8 +1503,17 @@ export class UpdateBuilder<
 			returning: this.returningColumns,
 			batchMatchColumns: matchColumns as string[],
 			batchData: data as readonly Record<string, unknown>[],
-			batchDuplicateMatchCheck: options?.duplicateMatchCheck === true,
 		});
+		next.batchDuplicateMatchCheck = options?.duplicateMatchCheck === true;
+		return next;
+	}
+
+	/** Carry this builder's batchSet() option to a copy of it. */
+	private keepingDuplicateMatchCheck<TNextResult>(
+		next: UpdateBuilder<TRow, TNextResult>,
+	): UpdateBuilder<TRow, TNextResult> {
+		next.batchDuplicateMatchCheck = this.batchDuplicateMatchCheck;
+		return next;
 	}
 
 	protected buildIntent(): UpdateIntent | BatchUpdateIntent {

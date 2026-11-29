@@ -205,6 +205,7 @@ The option changes the statement: the UPDATE runs inside a `WITH` whose outer `S
 Bounds:
 
 - The check is exact when the `=` PostgreSQL resolves between the column and the cast batch key is an equivalence. The geometric types compare with a tolerance (`circle` by area): with them a batch can be refused although one batch row matched, or accepted although two did.
+- The cost table holds for keys PostgreSQL can hash or sort to join the updated rows with the batch. Under a nondeterministic collation, or with a type that has neither a hash nor a btree operator class, that join is a nested loop: its cost grows with the number of updated rows times the number of batch rows.
 - The batch key is cast to the type the model declares for the column (`dbType`, normalised: `varchar(25)` travels as `text[]`). When that is not the column's physical type, batch keys are compared under the cast's type.
 - A target whose rewrite rules forbid a data-modifying `WITH` or `UPDATE … RETURNING` (a `DO ALSO` rule, a conditional or multi-statement `DO INSTEAD` rule) cannot take the option: PostgreSQL refuses the statement with `0A000`.
 - An adapter declares the check with `capabilities.supportsBatchDuplicateMatchCheck`; the builders refuse the option for an adapter that does not. Code calling `adapter.compileBatchUpdate()` directly checks that flag itself.
