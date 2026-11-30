@@ -14,7 +14,7 @@ When a change must be validated against a **real PostgreSQL** — verifying the 
 
 ## Catalogue PostgreSQL version matrix
 
-The `Catalogue PostgreSQL matrix` workflow (`.github/workflows/catalogue-matrix.yml`) runs `tests/matrix/catalogue-matrix.test.ts` against PostgreSQL 10, 11, 14, and 18. It is intentionally separate from `pnpm test:unit` and the Testcontainers E2E suite: the test proves real `pg_catalog` shapes that a mock cannot represent.
+The `Catalogue PostgreSQL matrix` workflow (`.github/workflows/catalogue-matrix.yml`) runs `tests/matrix/catalogue-matrix.test.ts` against PostgreSQL 15, 16, 17 and 18, the supported majors (see the production guide). It is intentionally separate from `pnpm test:unit` and the Testcontainers E2E suite: the test proves real `pg_catalog` shapes that a mock cannot represent.
 
 Build the matrix dependency closure, then run it only against a disposable PostgreSQL database whose role can create and drop schemas:
 

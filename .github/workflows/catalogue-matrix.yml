@@ -43,14 +43,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - postgres: '10'
-            image: postgres:10@sha256:7a484b11fcabd39596b1bf08780cdb61fa9b0d8bfad0844dbdce3a6922df95d1 # PostgreSQL 10
-          - postgres: '11'
-            image: postgres:11@sha256:fdfb434d69d7884d6366840279dc3e721d1bd67cc1d02d51aeea7497f323fc5e # PostgreSQL 11
-          - postgres: '14'
-            image: postgres:14@sha256:62ed509a3761e09bc2d0552ec7374b795aec759ed928881a9df1d7d53951337b # PostgreSQL 14
+          - postgres: '15'
+            image: postgres:15@sha256:2663a9f0fde52de94f5dad3603a1942359f49472f1017c1a6d64f66bfedacb40 # PostgreSQL 15.20
+          - postgres: '16'
+            image: postgres:16@sha256:dd2bf3ce2dc83a81674cf7f217fcfd8a5009a4b325dda5b843bfee82a06cff6f # PostgreSQL 16.16
+          - postgres: '17'
+            image: postgres:17@sha256:0d938e975177bef9f1f61f3f9dbcf2e0aa0a139568f66d3415ed8892eb97f6ac # PostgreSQL 17.12
           - postgres: '18'
-            image: postgres:18@sha256:cd78ca58eb75f929698e117a589488ccb2bd45107247fe02400b50ff6c418324 # PostgreSQL 18
+            image: postgres:18@sha256:2ea8630df176ad090ec92136dee850397c5af8781e4bcf2e4162593691c61bbc # PostgreSQL 18.7
     services:
       postgres:
         image: ${{ matrix.image }}
