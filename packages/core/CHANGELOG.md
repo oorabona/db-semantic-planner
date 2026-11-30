@@ -1,5 +1,30 @@
 # Changelog
 
+## [9.2.0](https://github.com/oorabona/db-semantic-planner/compare/core-v9.1.0...core-v9.2.0) (2026-11-30)
+
+
+### Features
+
+* **adapter-pgsql:** Add an opt-in duplicate match check to batchSet ([#1198](https://github.com/oorabona/db-semantic-planner/issues/1198)) ([4bc0cae](https://github.com/oorabona/db-semantic-planner/commit/4bc0caed707e785a1a81ad2ad5c7cde5ece85863)), closes [#1178](https://github.com/oorabona/db-semantic-planner/issues/1178)
+
+
+### Bug Fixes
+
+* **adapter-pgsql:** Rebind returned json values of a runtime binding as JSON text ([#1183](https://github.com/oorabona/db-semantic-planner/issues/1183)) ([5f979a7](https://github.com/oorabona/db-semantic-planner/commit/5f979a794cea61d071d047e2ad21ebba6a998746)), closes [#1171](https://github.com/oorabona/db-semantic-planner/issues/1171)
+* **adapter-pgsql:** Rebind the columns the driver decoded from JSON ([#1207](https://github.com/oorabona/db-semantic-planner/issues/1207)) ([6e0e77c](https://github.com/oorabona/db-semantic-planner/commit/6e0e77c45481bb5fb52c4c67d33484b6d8dd171e)), closes [#1181](https://github.com/oorabona/db-semantic-planner/issues/1181)
+* **core,adapter-pgsql:** Plan default filters from one source classification ([#1199](https://github.com/oorabona/db-semantic-planner/issues/1199)) ([70ac66f](https://github.com/oorabona/db-semantic-planner/commit/70ac66f46b2c3dad76c906f0e4e1a6d554d6f79f))
+* **core:** Keep stream() initialisation and close the adapter on throw() ([#1195](https://github.com/oorabona/db-semantic-planner/issues/1195)) ([0959e31](https://github.com/oorabona/db-semantic-planner/commit/0959e3183f40a2ea56d14999ac61ed752788aa84)), closes [#1144](https://github.com/oorabona/db-semantic-planner/issues/1144) [#1152](https://github.com/oorabona/db-semantic-planner/issues/1152)
+* **core:** Plan an NQL final statement over the bindings it emits ([#1208](https://github.com/oorabona/db-semantic-planner/issues/1208)) ([a42f790](https://github.com/oorabona/db-semantic-planner/commit/a42f7905ca6f486ea10ba4ec56fd27762dfdc9c7))
+* **nql:** Refuse a self-containing array parameter by name ([#1193](https://github.com/oorabona/db-semantic-planner/issues/1193)) ([b0da6a2](https://github.com/oorabona/db-semantic-planner/commit/b0da6a2f5d28ff6faddb5d80439f7a5e5240257f)), closes [#1170](https://github.com/oorabona/db-semantic-planner/issues/1170)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/nql bumped to 3.0.3
+    * @dbsp/types bumped to 8.2.0
+
 ## [9.1.0](https://github.com/oorabona/db-semantic-planner/compare/core-v9.0.0...core-v9.1.0) (2026-11-29)
 
 
