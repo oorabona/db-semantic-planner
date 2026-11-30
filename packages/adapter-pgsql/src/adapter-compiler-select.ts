@@ -50,7 +50,7 @@ import {
 	type SimplifiedPlanReport,
 } from './compiler.js';
 import { inferPgArrayType, stripArraySuffix } from './compiler-utils.js';
-import { validateDbType } from './db-type.js';
+import { batchTransportType, validateDbType } from './db-type.js';
 import { declaredColumnName } from './declared-name-resolver.js';
 import { type CompilerContext, createCompilerState } from './handlers/types.js';
 import { resolveIncludePayloadShapes } from './include-payload-shape.js';
@@ -264,6 +264,8 @@ function buildBatchValuesRangeFn(
 	bv: import('@dbsp/types').BatchValuesJoinPayload,
 	startParamIndex: number,
 	aliasOverride?: string,
+	/** Cast to the declared types without their modifiers (an insert's source). */
+	transportTypes = false,
 ): BatchValuesRangeFnResult {
 	const params: unknown[] = [];
 	let paramIdx = startParamIndex - 1;
@@ -283,11 +285,14 @@ function buildBatchValuesRangeFn(
 		if (bv.types[i]) {
 			// Explicit type provided by caller: preserve faithfully — do NOT route
 			// through mapToPgBaseType() which normalises numeric→float8, varchar→text,
-			// etc.  Only strip a single trailing "[]" the user may have written (the
+			// etc.  Strip a single trailing "[]" the user may have written (the
 			// cast layer appends exactly one "[]" via createTypeCastParamRef isArray=true),
 			// so "int4[]" → base "int4" → emits CAST($N AS int4[]) not int4[][].
+			// A batch that feeds an insert also drops the length of a length-bounded
+			// type (batchTransportType); a batch read keeps the declared type.
 			const rawType = bv.types[i] as string;
-			pgBaseType = rawType.endsWith('[]') ? rawType.slice(0, -2) : rawType;
+			const declared = rawType.endsWith('[]') ? rawType.slice(0, -2) : rawType;
+			pgBaseType = transportTypes ? batchTransportType(declared) : declared;
 		} else {
 			// No explicit type: infer from the schema or sample value (existing behavior).
 			const sampleValue = colArray.find((v) => v !== null && v !== undefined);
@@ -1048,6 +1053,7 @@ function buildSimplifiedPlanReport(
 	plan: PlanReport,
 	allDecisions: PlanDecision[],
 	schemaName: string | undefined,
+	batchTransportTypes = false,
 ): SimplifiedPlanReport {
 	// BatchValues FROM source: the FROM clause is the batch subquery range.
 	// Build the range and record params separately so compiler.ts can
@@ -1058,6 +1064,8 @@ function buildSimplifiedPlanReport(
 				const { rangeFunction, params } = buildBatchValuesRangeFn(
 					bvFromSource,
 					1,
+					undefined,
+					batchTransportTypes,
 				);
 				return {
 					batchValuesFromNode: rangeFunction,
@@ -1351,6 +1359,7 @@ export function compileSelectEnvelope<T = unknown>(
 			planForCompilation,
 			allDecisions,
 			schemaName,
+			deps.batchTransportTypes === true,
 		);
 		simplifiedPlan = {
 			...simplifiedPlan,

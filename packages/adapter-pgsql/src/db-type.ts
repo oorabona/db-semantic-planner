@@ -273,6 +273,61 @@ function canonicalizeDbType(type: string): string {
 }
 
 /**
+ * The type a batch column is cast to when the batch feeds an INSERT or UPSERT
+ * (#1280). A length-bounded string or bit type travels as the same type
+ * without its length, so the target column's assignment refuses a value too
+ * long instead of an explicit cast shortening it; `bpchar` keeps the
+ * blank-padded comparison a `where()` on the batch sees. Every other type keeps
+ * its declared cast: a numeric or temporal precision rounds on assignment as
+ * it does on a cast. A bare `char` or `bit` means a length of 1, so it travels
+ * without length too. A quoted name is the type's own name (`"char"` is the
+ * single-byte type), as is a `pg_catalog`-qualified one.
+ */
+const TRANSPORT_BY_TYPE_NAME = new Map<string, string>([
+	['varchar', 'varchar'],
+	['bpchar', 'bpchar'],
+	['bit', 'bit'],
+	['varbit', 'varbit'],
+]);
+const TRANSPORT_BY_GRAMMAR_NAME = new Map<string, string>([
+	['varchar', 'varchar'],
+	['character varying', 'varchar'],
+	['char', 'bpchar'],
+	['character', 'bpchar'],
+	['bpchar', 'bpchar'],
+	['bit', 'bit'],
+	['bit varying', 'varbit'],
+	['varbit', 'varbit'],
+]);
+
+export function batchTransportType(declared: string): string {
+	const split = splitDbType(declared);
+	const arraySuffix = split.isArray ? '[]' : '';
+	const qualified = splitQualifiedIdentifier(split.base);
+	let literal: string | undefined;
+	let grammar: string | undefined;
+	if (qualified !== null) {
+		// A quoted schema keeps its case ("PG_CATALOG" is another schema); an
+		// unquoted name folds to lower case, as PostgreSQL reads it.
+		if (normalizeIdentifierForComparison(qualified.schema) !== 'pg_catalog')
+			return declared;
+		literal = normalizeIdentifierForComparison(qualified.name);
+	} else if (split.base.startsWith('"')) {
+		literal = unquoteIdentifier(split.base);
+	} else {
+		grammar = split.base.toLowerCase();
+	}
+	const family =
+		literal !== undefined
+			? TRANSPORT_BY_TYPE_NAME.get(literal)
+			: TRANSPORT_BY_GRAMMAR_NAME.get(grammar ?? '');
+	if (family === undefined) return declared;
+	// Qualified: `bit` unqualified is the keyword, which means bit(1), and a
+	// qualified name cannot be shadowed by a type on the search path.
+	return `pg_catalog.${family}${arraySuffix}`;
+}
+
+/**
  * Return a truncation-safe PostgreSQL CAST target for a database type string.
  */
 export function dbTypeCastTarget(originalDbType: string): string {

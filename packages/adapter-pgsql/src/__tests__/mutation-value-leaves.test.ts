@@ -1936,3 +1936,98 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		};
 	}
 });
+
+describe('a batch feeding an insert travels without type lengths (#1280)', () => {
+	const typmod = schema({
+		t: {
+			id: { type: 'integer', primaryKey: true, autoIncrement: true },
+			k: { type: 'integer', unique: true },
+			vc: { type: 'string', dbType: 'varchar(3)', nullable: true },
+			ch: { type: 'string', dbType: 'char(2)', nullable: true },
+			bt: { type: 'string', dbType: 'bit(3)', nullable: true },
+			vb: { type: 'string', dbType: 'varbit(3)', nullable: true },
+			nm: { type: 'decimal', dbType: 'numeric(5,2)', nullable: true },
+			ts: { type: 'timestamp', dbType: 'timestamp(0)', nullable: true },
+		},
+	});
+	const o = createOrm({
+		schema: typmod,
+		adapter: createPgCompileOnlyAdapter({ model: typmod.model }),
+	});
+	const batch = () =>
+		o.batchValues(
+			[
+				[1],
+				['abc'],
+				['ab'],
+				['101'],
+				['101'],
+				['1.25'],
+				['2024-01-01 10:00:00'],
+			],
+			['k', 'vc', 'ch', 'bt', 'vb', 'nm', 'ts'],
+			[
+				'int4',
+				'varchar(3)',
+				'char(2)',
+				'bit(3)',
+				'varbit(3)',
+				'numeric(5,2)',
+				'timestamp(0)',
+			],
+		);
+
+	it('casts a length-bounded column without its length when the batch feeds an insert or upsert', () => {
+		const insert =
+			'INSERT INTO t (k, vc, ch, bt, vb, nm, ts) SELECT batch.k, batch.vc, batch.ch, batch.bt, batch.vb, batch.nm, batch.ts FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS k, pg_catalog.unnest(CAST($2 AS pg_catalog.varchar[])) AS vc, pg_catalog.unnest(CAST($3 AS pg_catalog.bpchar[])) AS ch, pg_catalog.unnest(CAST($4 AS pg_catalog.bit[])) AS bt, pg_catalog.unnest(CAST($5 AS pg_catalog.varbit[])) AS vb, pg_catalog.unnest(CAST($6 AS numeric(5,2)[])) AS nm, pg_catalog.unnest(CAST($7 AS timestamp(0)[])) AS ts) AS batch';
+		expect(o.insert('t').from(batch()).dump().sql).toBe(insert);
+		expect(
+			o.upsert('t').from(batch()).onConflict(['k']).doNothing().dump().sql,
+		).toBe(`${insert} ON CONFLICT (k) DO NOTHING`);
+	});
+
+	it('keeps the declared casts on a batch read', () => {
+		expect(o.from(batch()).dump().sql).toBe(
+			'SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS k, pg_catalog.unnest(CAST($2 AS varchar(3)[])) AS vc, pg_catalog.unnest(CAST($3 AS char(2)[])) AS ch, pg_catalog.unnest(CAST($4 AS bit(3)[])) AS bt, pg_catalog.unnest(CAST($5 AS varbit(3)[])) AS vb, pg_catalog.unnest(CAST($6 AS numeric(5,2)[])) AS nm, pg_catalog.unnest(CAST($7 AS timestamp(0)[])) AS ts) AS batch',
+		);
+	});
+});
+
+describe('batchTransportType reads identifiers as PostgreSQL does (#1280)', () => {
+	it('drops the length only for the catalog types, whatever their spelling', async () => {
+		const { batchTransportType } = await import('../db-type.js');
+		expect(
+			[
+				'varchar(3)',
+				'character varying(3)',
+				'char',
+				'character(5)',
+				'bit',
+				'bit varying(3)',
+				'pg_catalog.varchar(3)',
+				'PG_CATALOG.VARCHAR(3)',
+				'pg_catalog."varchar"(3)',
+				'"PG_CATALOG".varchar(3)',
+				'"VARCHAR"(3)',
+				'app.varchar(3)',
+				'numeric(5,2)',
+				'vector(3)',
+			].map(batchTransportType),
+		).toEqual([
+			'pg_catalog.varchar',
+			'pg_catalog.varchar',
+			'pg_catalog.bpchar',
+			'pg_catalog.bpchar',
+			'pg_catalog.bit',
+			'pg_catalog.varbit',
+			'pg_catalog.varchar',
+			'pg_catalog.varchar',
+			'pg_catalog.varchar',
+			'"PG_CATALOG".varchar(3)',
+			'"VARCHAR"(3)',
+			'app.varchar(3)',
+			'numeric(5,2)',
+			'vector(3)',
+		]);
+	});
+});

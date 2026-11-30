@@ -32,4 +32,12 @@ export interface AdapterCompilerDeps {
 	readonly scope?: QueryScope;
 	readonly bindingNames?: BindingNameRegistry;
 	readonly relationTargetProjections?: RelationTargetProjectionRegistry;
+	/**
+	 * Set when the root batch read feeds an INSERT or UPSERT: a length-bounded
+	 * string or bit column travels as the same type without its length
+	 * (`batchTransportType`), so the target column's assignment refuses a value
+	 * too long, as a single-row insert does. Other types, and a batch read,
+	 * keep the declared cast.
+	 */
+	readonly batchTransportTypes?: boolean;
 }

@@ -2392,9 +2392,15 @@ function compileSelectMutation(
 	const operation = intent.type === 'insert_select' ? 'insert' : 'upsert';
 	// A chain's WITH stays in the source SELECT, out of the conflict clause's
 	// scope: INSERT INTO t (…) WITH … SELECT … (#1212).
+	// The batch arrays travel without type modifiers, so the INSERT's
+	// assignment refuses a value the column cannot hold instead of a cast
+	// shortening it (#1280).
 	const source =
 		prepared.cteSource ??
-		compileSelectEnvelope(prepared.report as PlanReport, options, deps);
+		compileSelectEnvelope(prepared.report as PlanReport, options, {
+			...deps,
+			batchTransportTypes: true,
+		});
 	const selectAst =
 		prepared.cteSource?.ast ??
 		requireStatementAst(

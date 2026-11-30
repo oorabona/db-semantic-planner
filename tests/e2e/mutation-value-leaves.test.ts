@@ -1907,3 +1907,200 @@ describe('characterisation: from(): a source query with an unaliased expression 
 		).toEqual([{ id: 1, lower: 'ada' }]);
 	});
 });
+
+describe('from(): a batch value the column cannot hold (#1280)', () => {
+	const TYPMOD_SCHEMA = 'insert_from_batch_typmod_e2e';
+	const typmodDb = schema({
+		t: {
+			id: { type: 'integer', primaryKey: true, autoIncrement: true },
+			k: { type: 'integer', unique: true },
+			vc: { type: 'string', dbType: 'varchar(3)', nullable: true },
+			ch: { type: 'string', dbType: 'char(2)', nullable: true },
+			bt: { type: 'string', dbType: 'bit(3)', nullable: true },
+			nm: { type: 'decimal', dbType: 'numeric(5,2)', nullable: true },
+			ts: { type: 'timestamp', dbType: 'timestamp(0)', nullable: true },
+		},
+	});
+	const types = {
+		vc: 'varchar(3)',
+		ch: 'char(2)',
+		bt: 'bit(3)',
+		nm: 'numeric(5,2)',
+		ts: 'timestamp(0)',
+	} as const;
+	type Column = keyof typeof types;
+	let orm: any;
+	const stored = async () => {
+		const pool = await getTestPool();
+		const { rows } = await pool.query(
+			`SELECT k, vc, ch, bt::text AS bt, nm::text AS nm, ts::text AS ts FROM ${TYPMOD_SCHEMA}.t ORDER BY k`,
+		);
+		await pool.query(`TRUNCATE ${TYPMOD_SCHEMA}.t`);
+		return rows;
+	};
+	const batch = (column: Column, value: string) =>
+		orm.batchValues([[1], [value]], ['k', column], ['int4', types[column]]);
+	const writes = {
+		insert: (column: Column, value: string) =>
+			orm.insert('t').from(batch(column, value)).execute(),
+		upsert: (column: Column, value: string) =>
+			orm
+				.upsert('t')
+				.from(batch(column, value))
+				.onConflict(['k'])
+				.doNothing()
+				.execute(),
+	};
+
+	beforeAll(async () => {
+		await dropSchema(TYPMOD_SCHEMA);
+		await createSchema(TYPMOD_SCHEMA);
+		const pool = await getTestPool();
+		await sql`
+			CREATE TABLE ${sql.ref(TYPMOD_SCHEMA)}.t (
+				id serial PRIMARY KEY, k int4 UNIQUE, vc varchar(3), ch char(2),
+				bt bit(3), nm numeric(5,2), ts timestamp(0)
+			)
+		`.execute(pool);
+		orm = createOrm({
+			schema: typmodDb,
+			adapter: createPgAdapter(pool, {
+				model: typmodDb.model,
+				schemaName: TYPMOD_SCHEMA,
+			}),
+			suppressDxWarnings: true,
+		});
+	});
+
+	beforeEach(async () => {
+		const pool = await getTestPool();
+		await pool.query(`TRUNCATE ${TYPMOD_SCHEMA}.t`);
+	});
+
+	afterAll(async () => {
+		await dropSchema(TYPMOD_SCHEMA);
+		await closeTestDb();
+	});
+
+	it('refuses a value too long for varchar(n), char(n) or bit(n), as values() does', async () => {
+		for (const write of ['insert', 'upsert'] as const) {
+			for (const [column, value, message] of [
+				['vc', 'abcdef', 'value too long for type character varying(3)'],
+				['ch', 'abc', 'value too long for type character(2)'],
+				['bt', '1011', 'bit string length 4 does not match type bit(3)'],
+				// A short bit string is refused too, not padded.
+				['bt', '10', 'bit string length 2 does not match type bit(3)'],
+			] as const) {
+				await expect(writes[write](column, value)).rejects.toThrow(message);
+				// values() refuses the same row with the same message.
+				await expect(
+					orm
+						.insert('t')
+						.values({ k: 1, [column]: value })
+						.execute(),
+				).rejects.toThrow(message);
+				expect(await stored()).toEqual([]);
+			}
+		}
+	});
+
+	it('stores values the column holds, and rounds numeric(p,s) and timestamp(p), as a single-row insert does', async () => {
+		for (const write of ['insert', 'upsert'] as const) {
+			for (const [column, value, expected] of [
+				// Full-width values: no transport type narrows them (char or bit
+				// without a modifier would mean a width of 1).
+				['vc', 'abc', 'abc'],
+				['ch', 'ab', 'ab'],
+				['bt', '101', '101'],
+				['nm', '123.456', '123.46'],
+				['ts', '2024-01-01 10:00:00.789', '2024-01-01 10:00:01'],
+			] as const) {
+				await writes[write](column, value);
+				const fromBatch = (await stored())[0]?.[column];
+				await orm
+					.insert('t')
+					.values({ k: 1, [column]: value })
+					.execute();
+				const fromValues = (await stored())[0]?.[column];
+				expect([fromBatch, fromValues]).toEqual([expected, expected]);
+			}
+		}
+	});
+
+	it('keeps the declared semantics for a where() on the batch', async () => {
+		// char(2) keeps blank-padded equality; numeric(5,2) is compared rounded.
+		for (const [column, value, condition, expected] of [
+			['ch', 'a ', 'a', 'a '],
+			['nm', '123.456', '123.46', '123.46'],
+		] as const) {
+			await orm
+				.insert('t')
+				.from(batch(column, value))
+				.where(eq(column, condition))
+				.execute();
+			expect(
+				(await stored()).map((row: Record<string, unknown>) => row[column]),
+			).toEqual([expected]);
+		}
+	});
+
+	it('refuses a too-long value for a pg_catalog-qualified length type', async () => {
+		const qualified = () =>
+			orm.batchValues(
+				[[1], ['abcdef']],
+				['k', 'vc'],
+				['int4', 'pg_catalog.varchar(3)'],
+			);
+		await expect(orm.insert('t').from(qualified()).execute()).rejects.toThrow(
+			'value too long for type character varying(3)',
+		);
+		await expect(
+			orm.upsert('t').from(qualified()).onConflict(['k']).doNothing().execute(),
+		).rejects.toThrow('value too long for type character varying(3)');
+		expect(await stored()).toEqual([]);
+	});
+
+	it('refuses a too-long value on an upsert that updates a conflicting row', async () => {
+		const pool = await getTestPool();
+		await pool.query(
+			`INSERT INTO ${TYPMOD_SCHEMA}.t (k, vc) VALUES (1, 'old')`,
+		);
+		await expect(
+			orm
+				.upsert('t')
+				.from(batch('vc', 'abcdef'))
+				.onConflict(['k'])
+				.doUpdate()
+				.execute(),
+		).rejects.toThrow('value too long for type character varying(3)');
+		expect(
+			(await stored()).map((row: Record<string, unknown>) => [row.k, row.vc]),
+		).toEqual([[1, 'old']]);
+	});
+
+	it('keeps the declared cast on a batch read', async () => {
+		const rows = await orm
+			.from(
+				orm.batchValues(
+					[['abcdef'], ['abc'], ['1011']],
+					['vc', 'ch', 'bt'],
+					['varchar(3)', 'char(2)', 'bit(3)'],
+				),
+			)
+			.all();
+		// The declared casts apply as written on a read.
+		expect(rows).toEqual([{ vc: 'abc', ch: 'ab', bt: '101' }]);
+		const timed = await orm
+			.from(
+				orm.batchValues(
+					[['2024-01-01 10:00:00.789']],
+					['ts'],
+					['timestamp(0)'],
+				),
+			)
+			.all();
+		// timestamp(0) rounds .789 up to the next second.
+		const ts = timed[0]?.ts as Date;
+		expect([ts.getSeconds(), ts.getMilliseconds()]).toEqual([1, 0]);
+	});
+});
