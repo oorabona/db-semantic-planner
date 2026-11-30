@@ -88,10 +88,6 @@ export interface PgGeneratorIndexOperations {
 	 */
 	readonly reRecords?: ReadonlyMap<string, { readonly recordedOid: string }>;
 	/**
-	 * A re-record's read-back: re-read the index on the transaction session and
-	 * refuse unless its OID and whole projection equal the proof's.
-	 */
-	/**
 	 * The rich read-back an index creation records: the whole definition
 	 * projection, read on the transaction session.
 	 */
@@ -101,6 +97,10 @@ export interface PgGeneratorIndexOperations {
 	) => Promise<
 		{ readonly oid: string; readonly observed: LedgerPayload } | undefined
 	>;
+	/**
+	 * A re-record's read-back: re-read the index on the transaction session and
+	 * refuse unless its OID and whole projection equal the proof's.
+	 */
 	readonly confirmReRecord?: (
 		executor: TransitionJournalQueryable,
 		step: NormalizedManagedStep,
@@ -867,6 +867,10 @@ export async function executeGeneratorPlan(input: {
 							`index adoption for ${escapeDiagnosticText(address.name)} refuses: its address already has a ledger record`,
 						);
 				} else {
+					if (input.indexOperations.confirmReRecord === undefined)
+						return refuse(
+							`index adoption for ${escapeDiagnosticText(address.name)} refuses: its re-record has no read-back`,
+						);
 					const projected = projectLedgerChain(chain);
 					const recordedOid = (
 						chain.terminalMember?.catalogueIdentity?.value as

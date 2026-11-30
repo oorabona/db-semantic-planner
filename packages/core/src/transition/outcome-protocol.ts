@@ -287,7 +287,8 @@ export function admitOutcomeClaim(
 			projection.stableState,
 			plan.address.kind,
 		) ||
-		(takeOver && plan.requiresVacancy === true)
+		(takeOver &&
+			(plan.requiresVacancy === true || plan.claimSpecies !== 'adoption'))
 	)
 		return refusal(
 			`${plan.claimKind} cannot open from stable state ${projection.stableState}`,
@@ -336,9 +337,13 @@ export function admitOutcomeClaim(
 		if (takeOver) {
 			// The take-over replaces a record whose identity is no longer live:
 			// both identities must be present and differ.
-			if (recorded.catalogueIdentity === undefined)
+			if (terminal.catalogueIdentity === undefined)
 				return refusal(
 					`recorded address ${recorded.kind} ${recorded.name} has no catalogue identity`,
+				);
+			if (!sameLedgerAddress(plan.address, input.liveAddress))
+				return refusal(
+					`claim ${plan.claimId} live identity was read for another address`,
 				);
 			if (input.liveAddress.catalogueIdentity === undefined)
 				return refusal(

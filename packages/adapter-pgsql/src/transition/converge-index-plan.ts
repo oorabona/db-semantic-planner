@@ -28,6 +28,7 @@ import type {
 	NormalizedManagedStep,
 } from '@dbsp/types';
 import { canonicalResourceParent } from '@dbsp/types';
+import { ledgerAddressParentJson } from '@dbsp/types/internal';
 import {
 	observePgIndex,
 	type PgIndexDefinitionProjection,
@@ -164,8 +165,16 @@ export async function readStaleIndexCandidates(
 	const events = pgLedgerEventTable(home(schema));
 	const rows = (
 		await executor.query(
-			`SELECT event.address_parent ->> 'name' AS table_name, event.address_name AS index_name, event.catalogue_identity -> 'value' ->> 'oid' AS recorded_oid FROM ${events} event JOIN pg_catalog.pg_namespace namespace ON namespace.nspname = event.address_schema JOIN pg_catalog.pg_class relation ON relation.relnamespace = namespace.oid AND relation.relname = event.address_parent ->> 'name' AND relation.relkind IN ('r', 'p') JOIN pg_catalog.pg_index index_meta ON index_meta.indrelid = relation.oid JOIN pg_catalog.pg_class live ON live.oid = index_meta.indexrelid AND live.relname = event.address_name WHERE event.address_engine = 'postgresql' AND event.address_database = $1 AND event.address_schema = $2 AND event.address_kind = 'index' AND event.address_parent ->> 'kind' = 'table' AND event.address_parent ->> 'name' = ANY($3::text[]) AND event.catalogue_identity -> 'value' ->> 'oid' IS NOT NULL AND event.catalogue_identity -> 'value' ->> 'oid' <> live.oid::text AND NOT EXISTS (SELECT 1 FROM ${events} successor WHERE successor.address_engine = event.address_engine AND successor.address_database = event.address_database AND successor.address_schema = event.address_schema AND successor.address_parent = event.address_parent AND successor.address_kind = event.address_kind AND successor.address_name = event.address_name AND successor.predecessor = event.event_id)`,
-			[database, schema, [...tables]],
+			`SELECT event.address_parent ->> 'name' AS table_name, event.address_name AS index_name, event.catalogue_identity -> 'value' ->> 'oid' AS recorded_oid FROM ${events} event JOIN pg_catalog.pg_namespace namespace ON namespace.nspname = event.address_schema JOIN pg_catalog.pg_class relation ON relation.relnamespace = namespace.oid AND relation.relname = event.address_parent ->> 'name' AND relation.relkind IN ('r', 'p') JOIN pg_catalog.pg_index index_meta ON index_meta.indrelid = relation.oid JOIN pg_catalog.pg_class live ON live.oid = index_meta.indexrelid AND live.relname = event.address_name WHERE event.address_engine = 'postgresql' AND event.address_database = $1 AND event.address_schema = $2 AND event.address_kind = 'index' AND event.address_parent = ANY($3::jsonb[]) AND event.catalogue_identity -> 'value' ->> 'oid' IS NOT NULL AND event.catalogue_identity -> 'value' ->> 'oid' <> live.oid::text AND NOT EXISTS (SELECT 1 FROM ${events} successor WHERE successor.address_engine = event.address_engine AND successor.address_database = event.address_database AND successor.address_schema = event.address_schema AND successor.address_parent = event.address_parent AND successor.address_kind = event.address_kind AND successor.address_name = event.address_name AND successor.predecessor = event.event_id)`,
+			[
+				database,
+				schema,
+				tables.map((table) =>
+					ledgerAddressParentJson(
+						pgIndexAddress(database, schema, table, 'parent-of'),
+					),
+				),
+			],
 		)
 	).rows;
 	return rows

@@ -265,6 +265,46 @@ describe('outcome claim admission (SC-30, SC-42)', () => {
 			kind: 'outcome-protocol-refused',
 			reason: 'adopt-intent cannot open from stable state managed',
 		});
+		expect(
+			admitAt(
+				{ ...plan('take-over', 'adopt-intent'), address: index },
+				index,
+				'41',
+				'42',
+			),
+		).toMatchObject({
+			kind: 'outcome-protocol-refused',
+			reason: 'adopt-intent cannot open from stable state managed',
+		});
+		const identified = {
+			...index,
+			catalogueIdentity: identity('40'),
+		} as LedgerAddress;
+		expect(admitAt(takeOver(identified), index, undefined, '42')).toMatchObject(
+			{
+				kind: 'outcome-protocol-refused',
+				reason: 'recorded address index ix has no catalogue identity',
+			},
+		);
+		expect(
+			admitOutcomeClaim({
+				plan: takeOver(index),
+				projection: projectLedgerChain({
+					ledger,
+					address: index,
+					events: chainAt(index, '41'),
+				}),
+				currentController: { name: 'deployment', oid: '10' },
+				liveAddress: {
+					...index,
+					name: 'other',
+					catalogueIdentity: identity('42'),
+				},
+			}),
+		).toMatchObject({
+			kind: 'outcome-protocol-refused',
+			reason: 'claim take-over live identity was read for another address',
+		});
 		expect(admitAt(takeOver(index), index, undefined, '42')).toMatchObject({
 			kind: 'outcome-protocol-refused',
 			reason: 'recorded address index ix has no catalogue identity',

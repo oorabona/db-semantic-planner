@@ -63,6 +63,7 @@ import {
 import { readPgCatalogueIdentity } from './catalogue-identity.js';
 import { readPgLedgerAddressChain } from './chain-reader.js';
 import {
+	compareIndexEntries,
 	convergeIndexOperations,
 	planConvergeIndexWork,
 	planDeclaredIndexAdoptions,
@@ -1894,8 +1895,8 @@ export function physicalConvergeOptions(
  * session advisory locks are not part of a step and can affect the rest of the
  * call. Steps should use `SET LOCAL`.
  * A declared table with `adopt: true` is taken into management when it exists,
- * the ledger projects its address as unknown (the only state an adoption claim
- * opens from), and it matches the declaration exactly after `externalIndexes`
+ * the ledger projects its address as unknown (the only state a table adoption
+ * claim opens from), and it matches the declaration exactly after `externalIndexes`
  * and application ownership masking. A mismatch found while planning refuses
  * `adoption-refused` before anything is written. A table that changes while
  * its adoption runs is refused under its claim and the ledger records that
@@ -1920,8 +1921,9 @@ export function physicalConvergeOptions(
  * is ledger upkeep, not a plan step: apply re-records a declared one after
  * proving it and reports it in `ledgerMaintenance`, check lists it in
  * `ledgerMaintenance.staleIndexRecords`, and neither appears in `applied`, the
- * plan's steps or its digest. The removal of a stale undeclared index refuses
- * `unmanaged-object`.
+ * plan's steps or its digest. A re-record needs a table already managed under
+ * its live identity and not adopted by the call. The removal of a stale
+ * undeclared index refuses `unmanaged-object` once the removal guards pass.
  */
 export function convergePg(
 	pool: Pool,
@@ -2712,8 +2714,26 @@ export async function convergePgPhysical(
 				? manifest
 				: validateNormalizedManagedStepManifest([
 						...adoptionSteps,
-						...indexAdoptionSteps,
-						...reRecordSteps,
+						// One comparator orders backfills, drop-case adoptions and
+						// re-records together, by table then index name.
+						...[
+							...indexPlan.adoptions.map((adoption, position) => ({
+								table: adoption.table,
+								name: adoption.address.name,
+								step: indexAdoptionSteps[position]!,
+							})),
+							...indexPlan.reRecords.map((reRecord, position) => ({
+								table: reRecord.table,
+								name: reRecord.address.name,
+								step: reRecordSteps[position]!,
+							})),
+						]
+							.sort(compareIndexEntries)
+							.map(({ step }, position) => ({
+								...step,
+								order: adoptionSteps.length + position,
+								segmentId: `generator-segment-${adoptionSteps.length + position}`,
+							})),
 						...assembled.map(({ step }) => ({
 							...step,
 							order: step.order + reRecordCount,
@@ -2872,7 +2892,7 @@ export async function convergePgPhysical(
 			];
 			const maintenance = maintenanceOf(rerecordedBy(reRecordKeys));
 			// A call whose only work was re-records changed no schema.
-			return applied.length === 0
+			return applied.length === 0 && reRecordCount > 0
 				? { kind: 'no-drift', applied, ...maintenance }
 				: { kind: 'applied', applied, ...maintenance };
 		}

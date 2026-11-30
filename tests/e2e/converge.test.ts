@@ -22,6 +22,7 @@ import {
 	lockPgJournalRun,
 	PgConvergeRefusalError,
 	provePgIndexDefinition,
+	readStaleIndexCandidates,
 } from '@dbsp/adapter-pgsql/internal';
 import { resetLogger, setLogger } from '@dbsp/core';
 import {
@@ -7584,6 +7585,22 @@ describe('convergePg', () => {
 				},
 			);
 
+			it('re-records a reindexed index whose record is thin', async () => {
+				const target = await thinSymbols([titled]);
+				const pool = await getTestPool();
+				await reindex(target, titled.name);
+				await expect(
+					convergePg(pool, model([symbolsTable([titled])]), { schema: target }),
+				).resolves.toEqual({
+					kind: 'no-drift',
+					applied: [],
+					ledgerMaintenance: rerecorded(titled.name),
+				});
+				expect((await lastAdopt(target, titled.name))?.observed).toMatchObject({
+					projection: { collationOids: ['100'] },
+				});
+			});
+
 			it('records the whole definition of an index converge creates', async () => {
 				const target = await createdSymbols([titled]);
 				expect(
@@ -7670,6 +7687,35 @@ describe('convergePg', () => {
 				});
 			});
 
+			it('orders backfills and re-records together, by table then index name', async () => {
+				const pool = await getTestPool();
+				const target = await indexSchema();
+				const archive = symbolsTable([archiveTitle], { name: 'archive' });
+				const desired = model([symbolsTable([titled]), archive]);
+				await convergePg(pool, desired, {
+					schema: target,
+					initialize: 'pristine',
+				});
+				await deleteIndexChain(target, titled.name);
+				await reindex(target, archiveTitle.name);
+				await expect(
+					convergePg(pool, desired, { schema: target }),
+				).resolves.toEqual({
+					kind: 'applied',
+					applied: ['adopt_index'],
+					ledgerMaintenance: {
+						rerecordedIndexes: [entry(archiveTitle.name, 'archive')],
+						unprovedIndexes: [],
+					},
+				});
+				const order = (
+					await pool.query<{ readonly address_name: string }>(
+						`SELECT address_name FROM "${target}".dbsp_ledger_event WHERE address_kind = 'index' AND event_kind = 'adopt' ORDER BY recorded_at`,
+					)
+				).rows.map((row) => row.address_name);
+				expect(order).toEqual([archiveTitle.name, titled.name]);
+			});
+
 			it('leaves the stale indexes of a table the call adopts for the next call', async () => {
 				const target = await createdSymbols([titled]);
 				const pool = await getTestPool();
@@ -7702,6 +7748,11 @@ describe('convergePg', () => {
 				const withoutTitled = model([symbolsTable([bodyHash])]);
 				const absentBefore = await indexEvents(absent, titled.name);
 				await pool.query(`DROP INDEX "${absent}".${titled.name}`);
+				// No output of convergePg can show an undeclared absent candidate,
+				// so the candidate query itself must not return it.
+				await expect(
+					readStaleIndexCandidates(pool, await database(), absent, ['symbols']),
+				).resolves.toEqual([]);
 				await expect(
 					convergePg(pool, withoutTitled, { schema: absent, mode: 'check' }),
 				).resolves.toEqual({ kind: 'no-drift' });
