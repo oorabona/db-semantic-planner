@@ -29,15 +29,11 @@ export interface ConvergePgCheckOptions extends ConvergePgBaseOptions {
  * owned by an assert, sits on a table that is managed or being adopted by the
  * call, and differs from its declaration only in a key collation, an operator
  * class of the same name, or operator-class parameters: in check and apply mode
- * for an index with no ledger event at its address, in apply mode only for an
- * index whose managed record names a stale OID on a table already managed
- * under its live identity (an adopting call leaves such an index for the next
- * call).
+ * for an index with no ledger event at its address, and in apply mode only for
+ * a stale record (see the converge guide, "Concurrent reindex").
  *
- * Apply re-records a declared index whose recorded OID is no longer live (after
- * `REINDEX … CONCURRENTLY`) and reports it in `ledgerMaintenance`; a check lists
- * such indexes in `ledgerMaintenance.staleIndexRecords`. Neither appears in the
- * plan's steps or in `applied`.
+ * Index records that went stale after `REINDEX … CONCURRENTLY` are reported in
+ * `ledgerMaintenance`; the rule is in the converge guide, "Concurrent reindex".
  */
 export function convergePg(
 	pool: Pool,

@@ -1917,13 +1917,8 @@ export function physicalConvergeOptions(
  * connection's entries, so `current_schema()` is the target. Lookup goes through
  * `pg_catalog` first unless those entries name it explicitly, then the target,
  * `pg_temp` and those entries.
- * An index record whose OID is no longer live (after `REINDEX … CONCURRENTLY`)
- * is ledger upkeep, not a plan step: apply re-records a declared one after
- * proving it and reports it in `ledgerMaintenance`, check lists it in
- * `ledgerMaintenance.staleIndexRecords`, and neither appears in `applied`, the
- * plan's steps or its digest. A re-record needs a table already managed under
- * its live identity and not adopted by the call. The removal of a stale
- * undeclared index refuses `unmanaged-object` once the removal guards pass.
+ * Index records that went stale after `REINDEX … CONCURRENTLY` are reported in
+ * `ledgerMaintenance`; the rule is in the converge guide, "Concurrent reindex".
  */
 export function convergePg(
 	pool: Pool,
@@ -2694,9 +2689,10 @@ export async function convergePgPhysical(
 				...checkMaintenance,
 			};
 		}
-		// Re-records run after the other index adoptions and before the generated
-		// steps. They are ledger upkeep, not plan steps: their keys are their own,
-		// every other key and the digest stay those of the plan without them.
+		// Re-records share the index-record order below and run before the
+		// generated steps. They are ledger upkeep, not plan steps: their keys are
+		// their own, every other key and the digest stay those of the plan without
+		// them.
 		const reRecordCount = indexPlan.reRecords.length;
 		const reRecordOffset = adoptionSteps.length + indexAdoptionSteps.length;
 		const reRecordSteps = indexPlan.reRecords.map((reRecord, position) =>

@@ -27,12 +27,10 @@ every fingerprint and records every step run in its ledger under its lock.
 ### `check` plans without committing
 
 `mode: 'check'` runs the path `apply` runs before executing (the ledger lock, the version and ledger checks,
-`database-read-only` before the comparison, every planning refusal except the hidden-definition refusal of a
-stale declared index, which needs a definition proof only `apply` runs, manifest validation) and returns
-`{ kind: 'no-drift' }` or `{ kind: 'would-apply', planDigest, steps }` instead of executing. Index
-records that went stale (after `REINDEX … CONCURRENTLY`) are ledger upkeep, not plan steps: a check
-lists them in `ledgerMaintenance.staleIndexRecords` without proving them, outside `steps` and the
-digest, and an apply reports them in `ledgerMaintenance`. It writes
+`database-read-only` before the comparison, every planning refusal, manifest validation) and returns
+`{ kind: 'no-drift' }` or `{ kind: 'would-apply', planDigest, steps }` instead of executing. Index records that went stale after `REINDEX … CONCURRENTLY` are ledger upkeep
+reported in `ledgerMaintenance`, outside the steps and the digest; check skips their definition proofs
+(the converge guide, "Concurrent reindex", holds the rule). It writes
 nothing durable: the comparison's expression canonicalisation runs in a transaction that is always
 rolled back. A check is a point-in-time answer. Another session can change the database before a later
 apply, and the checks the executor makes at execution time (ledger physical shape, adoption
