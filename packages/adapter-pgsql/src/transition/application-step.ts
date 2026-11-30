@@ -18,6 +18,7 @@ import {
 	acquirePgLedgerLocks,
 	appendPgLedgerClaim,
 	appendPgLedgerResolution,
+	pgLedgerLockFailureDetail,
 } from './ledger.js';
 import {
 	beginPgOutcomeTransaction,
@@ -962,6 +963,13 @@ export async function runPgApplicationSteps(input: {
 			const lock = await acquirePgLedgerLocks(input.client, [
 				home(input.schema),
 			]);
+			if (lock.kind === 'refused')
+				throw new PgApplicationStepError(
+					'application-step-failed',
+					step.id,
+					`application step ${pgLedgerLockFailureDetail(lock)}`,
+					{ cause: lock.error },
+				);
 			if (lock.kind !== 'acquired')
 				throw new Error('application step ledger lock is unavailable');
 			const state = await admission(

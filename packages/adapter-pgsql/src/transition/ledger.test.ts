@@ -17,6 +17,7 @@ import {
 	PG_LEDGER_MIN_SERVER_VERSION_NUM,
 	PgLedgerPhysicalShapeValidationError,
 	PgLedgerStorageUnsupportedError,
+	pgLedgerLockFailureDetail,
 	readPgLedgerReservationsForHome,
 	readPgLedgerReservationsForPair,
 	renderCreateLedgerEventTableSql,
@@ -1278,6 +1279,46 @@ describe('managed ledger storage', () => {
 			ledger: { scope: 'database' },
 			error: failing,
 		});
+	});
+
+	it('describes a ledger lock that was not acquired', () => {
+		const schemaHome = { scope: 'schema', schema: 'tenant_a' } as const;
+		expect(
+			pgLedgerLockFailureDetail({ kind: 'busy', ledger: schemaHome }),
+		).toBe('ledger advisory lock is busy');
+		expect(
+			pgLedgerLockFailureDetail({
+				kind: 'refused',
+				ledger: schemaHome,
+				error: Object.assign(
+					new Error('canceling statement due to statement timeout'),
+					{ code: '57014' },
+				),
+			}),
+		).toBe(
+			'ledger advisory lock error for tenant_a: canceling statement due to statement timeout (SQLSTATE 57014)',
+		);
+		expect(
+			pgLedgerLockFailureDetail({
+				kind: 'refused',
+				ledger: { scope: 'database' },
+				error: new Error('connection lost'),
+			}),
+		).toBe('ledger advisory lock error for dbsp_meta: connection lost');
+		expect(
+			pgLedgerLockFailureDetail({
+				kind: 'refused',
+				ledger: schemaHome,
+				error: 'not an error object',
+			}),
+		).toBe('ledger advisory lock error for tenant_a: not an error object');
+		expect(
+			pgLedgerLockFailureDetail({
+				kind: 'refused',
+				ledger: schemaHome,
+				error: Object.assign(new Error('odd code'), { code: 57014 }),
+			}),
+		).toBe('ledger advisory lock error for tenant_a: odd code');
 	});
 
 	it('turns a held façade ledger lock into an immediate busy result', async () => {

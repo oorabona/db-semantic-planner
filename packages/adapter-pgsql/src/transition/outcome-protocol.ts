@@ -56,6 +56,7 @@ import {
 	PgLedgerPhysicalShapeValidationError,
 	type PgLedgerShapeAllowance,
 	type PgLedgerTarget,
+	pgLedgerLockFailureDetail,
 	readPgLedgerReservationsForPairInHomes,
 	readPgLedgerReservationsForPairInTransaction,
 	validatePgLedgerPhysicalShape,
@@ -807,7 +808,7 @@ async function runPgDestructiveOutcome(
 			);
 			if (executingLock.kind !== 'acquired') {
 				await rollback(session);
-				return refusal('ledger advisory lock is busy');
+				return refusal(pgLedgerLockFailureDetail(executingLock));
 			}
 			const executingPostLockEvidence = await createPostLockAdmissionEvidence(
 				session,
@@ -958,7 +959,7 @@ export async function resolvePgDestructiveOutcome(
 			if (lock.kind !== 'acquired') {
 				await rollback(session);
 				begun = false;
-				return refusal('ledger advisory lock is busy');
+				return refusal(pgLedgerLockFailureDetail(lock));
 			}
 			const postLockEvidence = await createPostLockAdmissionEvidence(
 				session,
@@ -1209,7 +1210,7 @@ async function recoverPgAdmittedReaddressPairOnSession(
 		if (lock.kind !== 'acquired') {
 			await executor.query('ROLLBACK');
 			begun = false;
-			return { kind: 'pending', reason: 'ledger advisory lock is busy' };
+			return { kind: 'pending', reason: pgLedgerLockFailureDetail(lock) };
 		}
 		assertPgTransactionId(
 			transactionId,
@@ -2007,7 +2008,7 @@ async function openPgOutcomeClaimOnSession(
 			return refusal(
 				lock.kind === 'busy'
 					? `ledger advisory lock is busy for ${lock.ledger.scope}${lock.ledger.schema ? ` ${lock.ledger.schema}` : ''}`
-					: detail(lock.error),
+					: pgLedgerLockFailureDetail(lock),
 			);
 		}
 		await checkpoint(request.observer, 'post-lock-integrity-before-append');
@@ -2069,7 +2070,7 @@ export async function openPgOutcomeClaimGroup(
 			if (lock.kind !== 'acquired') {
 				await session.query('ROLLBACK');
 				begun = false;
-				return { root: refusal('ledger advisory lock is busy'), members: [] };
+				return { root: refusal(pgLedgerLockFailureDetail(lock)), members: [] };
 			}
 			const postLockEvidence = await createPostLockAdmissionEvidence(
 				session,
@@ -2173,7 +2174,7 @@ export async function resolvePgOutcomeClaimGroup(
 			if (lock.kind !== 'acquired') {
 				await session.query('ROLLBACK');
 				begun = false;
-				return refusal('ledger advisory lock is busy');
+				return refusal(pgLedgerLockFailureDetail(lock));
 			}
 			const postLockEvidence = await createPostLockAdmissionEvidence(
 				session,
@@ -2398,7 +2399,7 @@ async function runPgTransactionalOutcomeOnSession(
 		if (lock.kind !== 'acquired') {
 			if (ownsTransaction) await executor.query('ROLLBACK');
 			begun = false;
-			return refusal('ledger advisory lock is busy');
+			return refusal(pgLedgerLockFailureDetail(lock));
 		}
 		await checkpoint(request.observer, 'post-lock-integrity-before-append');
 		const postLockEvidence = await createPostLockAdmissionEvidence(
@@ -2574,7 +2575,7 @@ async function runPgPairedReaddressOperation(
 		if (lock.kind !== 'acquired') {
 			await executor.query('ROLLBACK');
 			begun = false;
-			return refusal('ledger advisory lock is busy');
+			return refusal(pgLedgerLockFailureDetail(lock));
 		}
 		const liveAdmission = await checkLiveAdmission(
 			await createPostLockAdmissionEvidence(executor, lock.proof),
@@ -3083,7 +3084,7 @@ async function runPgNonTransactionalOutcomeOnSession(
 		);
 		if (executingLock.kind !== 'acquired') {
 			await rollback(executor);
-			return refusal('ledger advisory lock is busy');
+			return refusal(pgLedgerLockFailureDetail(executingLock));
 		}
 		await checkpoint(request.observer, 'post-lock-integrity-before-append');
 		const executingPostLockEvidence = await createPostLockAdmissionEvidence(
@@ -3122,7 +3123,7 @@ async function runPgNonTransactionalOutcomeOnSession(
 			);
 			if (terminalLock.kind !== 'acquired') {
 				await rollback(executor);
-				return refusal('ledger advisory lock is busy');
+				return refusal(pgLedgerLockFailureDetail(terminalLock));
 			}
 			await checkpoint(request.observer, 'post-lock-integrity-before-append');
 			await createPostLockAdmissionEvidence(executor, terminalLock.proof);
@@ -3184,7 +3185,7 @@ async function runPgNonTransactionalOutcomeOnSession(
 		);
 		if (terminalLock.kind !== 'acquired') {
 			await rollback(executor);
-			return recoveryRequired('ledger advisory lock is busy');
+			return recoveryRequired(pgLedgerLockFailureDetail(terminalLock));
 		}
 		await checkpoint(request.observer, 'post-lock-integrity-before-append');
 		await createPostLockAdmissionEvidence(executor, terminalLock.proof);
@@ -3280,7 +3281,7 @@ async function recoverPgOutcomeClaimOnSession(
 			return refusal(
 				lock.kind === 'busy'
 					? 'ledger advisory lock is busy'
-					: detail(lock.error),
+					: pgLedgerLockFailureDetail(lock),
 			);
 		}
 		let postLockEvidence: PostLockAdmissionEvidence;

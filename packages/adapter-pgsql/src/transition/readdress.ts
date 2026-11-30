@@ -31,7 +31,7 @@ import { validateIdentifier } from '../validate.js';
 import { readPgCatalogueIdentity } from './catalogue-identity.js';
 import { readPgLedgerAddressChain } from './chain-reader.js';
 import type { TransitionJournalQueryable } from './journal.js';
-import { acquirePgLedgerLocks } from './ledger.js';
+import { acquirePgLedgerLocks, pgLedgerLockFailureDetail } from './ledger.js';
 import { renderPgLockIdentifier } from './lock-identifier.js';
 import { lockPgRelation, pgLockRelationForAddress } from './lock-relation.js';
 import {
@@ -547,7 +547,10 @@ async function verifyPgTargetOnlyReaddressNoOp(
 				if (lock.kind !== 'acquired')
 					return {
 						outcome: 'readdress-refused',
-						detail: `re-address ledger home is unavailable for ${target.name}`,
+						detail:
+							lock.kind === 'busy'
+								? `re-address ledger home is unavailable for ${target.name}`
+								: `re-address ${pgLedgerLockFailureDetail(lock)}`,
 					};
 				const sourceChain = await readPgLedgerAddressChain(
 					session,
