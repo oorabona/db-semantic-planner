@@ -435,6 +435,44 @@ orm.upsert('userRoles')
 
 ---
 
+## Insert or upsert from a batch
+
+`orm.insert(table).from(batch)` and `orm.upsert(table).from(batch)` write the rows of an `orm.batchValues(...)` reference in one statement: the batch becomes the INSERT's own `SELECT`, read exactly as `orm.from(batch)` reads it.
+
+```typescript
+import { eq, outerRef, rawExists, subquery } from '@dbsp/core';
+
+const batch = orm.batchValues(
+  [
+    ['00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000002'],
+    ['Alice', 'Bob'],
+    ['alice@example.com', 'bob@example.com'],
+  ],
+  ['id', 'name', 'email'],
+  ['uuid', 'varchar', 'varchar'],
+);
+
+// INSERT INTO users (id, name, email) SELECT batch.id, batch.name, batch.email
+//   FROM unnest(CAST($1 AS uuid[]), CAST($2 AS varchar[]), CAST($3 AS varchar[])) AS batch(id, name, email)
+//   WHERE EXISTS (SELECT profiles_sq.id FROM profiles AS profiles_sq WHERE profiles_sq."userId" = batch.id)
+//   ON CONFLICT (id) DO UPDATE SET name = excluded.name, email = excluded.email
+//   RETURNING users.id AS id
+const { sql } = orm.upsert('users')
+  .from(batch)
+  .where(rawExists(subquery('profiles').select('id').where(eq('userId', outerRef('batch.id')))))
+  .onConflict(['id'])
+  .doUpdate()
+  .returning(['id'])
+  .dump();
+```
+
+- **The source is a batch.** A table name, a table ref or a query passed to `.from()` is refused: a table or a query is not an insert source. `.values()` and `.from()` cannot both be given.
+- **Columns.** The inserted columns are the batch's columns (plus `ord` with `{ ordinality: true }`), or the `columns` option of `.from(batch, { columns })`, in the order the INSERT lists them. A batch holds only the inserted columns, and each batch column's declared type matches its target column's type: aliases are equal (`integer`, `int4`, `pg_catalog.int4`), and a modifier, when the batch gives one, must be the target's (`vector` and `vector(3)` fit a `vector(3)` column, `vector(4)` does not). A target column of an array type is refused.
+- **The read.** `.where()` keeps the batch rows it matches; successive calls combine with AND. The batch is read as the same `orm.from(batch)` read would be: a subquery in `.where()` keeps its table's default filter. Query hooks (`beforeQuery`) do not run for this embedded read.
+- **Conflicts.** `.onConflict()`, `.onConflictConstraint()`, `.doUpdate(set?, where?)` and `.doNothing()` work as with `.values()`, and the conflict action follows the mutation contract (no ambient default filter). `doUpdate()` without a set assigns, from `excluded`, the inserted columns that are not conflict columns, or every inserted column under a constraint target, the primary key included.
+- **Limits.** `maxBatchSize` refuses a batch with more rows than the limit, as it refuses more `.values()` rows. A batch with no rows, arrays of unequal length, an array cell outside a json/jsonb column (an array cell gives one JSON value only there), a `box`/`geometry`/`geography` column, a binary cell outside a `bytea` column, or a cell that customises its serialisation is refused; use `.values()` for those. A batch aliased like a model table is refused: give it another alias. A composite-typed target column is not supported (#1225).
+- **Hooks.** `beforeMutation` hooks see `operation: 'insert_select'` or `'upsert_select'` with no rewritable `data`, under the hook contract of every mutation.
+
 ## Safety Rules
 
 | Builder | Safety rule |

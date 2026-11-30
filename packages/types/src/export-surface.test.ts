@@ -69,6 +69,9 @@ const rootNames = [
 	'RangeAllocator',
 	// The returned columns an adapter decoded from JSON (#1181).
 	'DecodedJsonColumns',
+	// The batch-sourced insert and upsert intents (#1189).
+	'InsertSelectIntent',
+	'UpsertSelectIntent',
 ];
 const rootRuntime = [
 	'RangeAllocator',

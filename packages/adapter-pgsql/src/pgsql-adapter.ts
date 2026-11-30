@@ -47,6 +47,7 @@ import type {
 	ExpressionIntent,
 	InsertFromIntent,
 	InsertIntent,
+	InsertSelectIntent,
 	ModelIR,
 	MutationReturningItem,
 	NqlBindingColumnTypeInfo,
@@ -64,6 +65,7 @@ import type {
 	UpdateIntent,
 	UpsertFromIntent,
 	UpsertIntent,
+	UpsertSelectIntent,
 } from '@dbsp/types';
 import { convertBigintJsReadValue } from '@dbsp/types';
 import {
@@ -84,10 +86,13 @@ import {
 	compileDelete as compileDeleteImpl,
 	compileInsertFrom as compileInsertFromImpl,
 	compileInsert as compileInsertImpl,
+	compileInsertSelect as compileInsertSelectImpl,
 	compileUpdate as compileUpdateImpl,
 	compileUpsertFrom as compileUpsertFromImpl,
 	compileUpsert as compileUpsertImpl,
+	compileUpsertSelect as compileUpsertSelectImpl,
 	POSTGRESQL_PARAMETER_LIMIT,
+	prepareBatchSelect,
 	returnsRowsWithoutData,
 	validateMutationRowCount,
 } from './adapter-compiler-mutations.js';
@@ -3878,6 +3883,67 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				this.buildCompileDeps(options, model),
 			),
 			'upsert from',
+		);
+	}
+
+	/**
+	 * Compile an insert-select intent (#1189): INSERT INTO target (columns)
+	 * SELECT ... FROM unnest(...) AS batch(...) [WHERE ...] [RETURNING ...].
+	 * The batch read is checked on its compiled plan before the references.
+	 */
+	compileInsertSelect(
+		intent: InsertSelectIntent,
+		options?: CompileOptions,
+	): CompiledQuery {
+		const model = this.requireCompileModel(options);
+		const deps = this.buildCompileDeps(options, model);
+		const prepared = prepareBatchSelect('insert', intent, options, deps);
+		this.assertDeclaredMutationReferences(
+			intent.table,
+			[
+				...intent.columns,
+				...(intent.returningItems?.map((item) => item.source) ??
+					intent.returning ??
+					[]),
+			],
+			options,
+			model,
+		);
+		return guardCompiledQuery(
+			compileInsertSelectImpl(intent, prepared, options, deps),
+			'insert select',
+		);
+	}
+
+	/**
+	 * Compile an upsert-select intent (#1189): the insert-select statement with
+	 * the ON CONFLICT clause `.values()` upserts compile.
+	 */
+	compileUpsertSelect(
+		intent: UpsertSelectIntent,
+		options?: CompileOptions,
+	): CompiledQuery {
+		const model = this.requireCompileModel(options);
+		const deps = this.buildCompileDeps(options, model);
+		const prepared = prepareBatchSelect('upsert', intent, options, deps);
+		this.assertDeclaredMutationReferences(
+			intent.table,
+			[
+				...intent.columns,
+				...('columns' in intent.onConflict ? intent.onConflict.columns : []),
+				...(intent.action.type === 'doUpdate'
+					? Object.keys(intent.action.set ?? {})
+					: []),
+				...(intent.returningItems?.map((item) => item.source) ??
+					intent.returning ??
+					[]),
+			],
+			options,
+			model,
+		);
+		return guardCompiledQuery(
+			compileUpsertSelectImpl(intent, prepared, options, deps),
+			'upsert select',
 		);
 	}
 

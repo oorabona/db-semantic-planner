@@ -18,15 +18,19 @@ import type {
 	BatchUpdateIntent,
 	DeleteIntent,
 	InsertIntent,
+	InsertSelectIntent,
 	MutationIntent,
+	QueryIntent,
 	UpdateIntent,
 	UpsertConflictAction,
 	UpsertConflictTarget,
 	UpsertIntent,
+	UpsertSelectIntent,
 	WhereIntent,
 } from '../intent-ast.js';
 import type { ModelIR } from '../model-ir.js';
 import { inspectMutationRows } from '../mutation-rows.js';
+import { type BatchValuesRef, isBatchValuesRef } from './batch-values.js';
 import { andWhere } from './builder-utils.js';
 import { coerceValue, leafKind } from './coerce.js';
 import {
@@ -60,6 +64,8 @@ import {
 	runOnErrorHooks,
 	withReentrancyGuard,
 } from './hooks.js';
+import type { WhereFilter } from './object-filter.js';
+import { readCondition } from './read-condition.js';
 import type { RefDefinition } from './schema.js';
 import type { SubqueryExpression } from './subquery-builder.js';
 import { NON_SUBQUERY_BUILDER_BRAND } from './symbols.js';
@@ -298,6 +304,20 @@ export function compileMutationIntent(
 			return adapter.compileUpsert(intent, options);
 		case 'upsert_from':
 			return adapter.compileUpsertFrom(intent, options);
+		case 'insert_select':
+			if (typeof adapter.compileInsertSelect !== 'function')
+				throw new InvalidOperationError(
+					'insert',
+					'from() is not supported by this adapter; it has no compileInsertSelect',
+				);
+			return adapter.compileInsertSelect(intent, options);
+		case 'upsert_select':
+			if (typeof adapter.compileUpsertSelect !== 'function')
+				throw new InvalidOperationError(
+					'upsert',
+					'from() is not supported by this adapter; it has no compileUpsertSelect',
+				);
+			return adapter.compileUpsertSelect(intent, options);
 	}
 	const _exhaustive: never = intent;
 	throw new Error(
@@ -315,7 +335,121 @@ type MutationBaseOpts = {
 	onHookError?: HookErrorHandler | undefined;
 	onObserverError?: ObserverErrorHandler | undefined;
 	inTransaction?: boolean | undefined;
+	/**
+	 * Issues the read of a batch source (#1189): `from(batch)` on the read
+	 * builder of the ORM that created this builder, with the recorded
+	 * conditions and the inserted columns, issued with its read policy.
+	 * Absent on a builder constructed without an ORM.
+	 */
+	issueBatchRead?: BatchReadIssuer | undefined;
 };
+
+/**
+ * Issues the read whose rows a batch-sourced insert or upsert writes (#1189).
+ */
+export type BatchReadIssuer = (
+	batch: BatchValuesRef,
+	conditions: readonly WhereIntent[],
+	columns: readonly string[],
+) => QueryIntent;
+
+/** `from()` options of the batch-sourced insert and upsert (#1189). */
+export type BatchSourceOptions = {
+	/** Target columns to insert, in order (default: the batch's columns). */
+	readonly columns?: readonly string[];
+};
+
+/** A recorded batch source: the batch, its copied columns, its conditions. */
+type BatchSource = {
+	readonly batch: BatchValuesRef;
+	readonly columns: readonly string[] | undefined;
+	readonly conditions: readonly WhereIntent[];
+};
+
+function recordBatchSource(
+	operation: 'insert' | 'upsert',
+	batch: unknown,
+	options: BatchSourceOptions | undefined,
+	valuesGiven: boolean,
+	existing: BatchSource | undefined,
+): BatchSource {
+	if (valuesGiven)
+		throw new InvalidOperationError(
+			operation,
+			'values() and from() cannot both be given',
+		);
+	if (existing !== undefined)
+		throw new InvalidOperationError(operation, 'from() is already given');
+	if (!isBatchValuesRef(batch))
+		throw new InvalidOperationError(
+			operation,
+			'from() takes orm.batchValues(...); a table or a query is not an insert source',
+		);
+	const columns = options?.columns && [...options.columns];
+	if (columns !== undefined) {
+		if (columns.length === 0)
+			throw new InvalidOperationError(
+				operation,
+				'from() columns must name at least one column',
+			);
+		const outputs = new Set([
+			...batch.columns,
+			...(batch.ordinality ? ['ord'] : []),
+		]);
+		const seen = new Set<string>();
+		for (const column of columns) {
+			if (seen.has(column))
+				throw new InvalidOperationError(
+					operation,
+					`from() columns name '${column}' twice`,
+				);
+			seen.add(column);
+			if (!outputs.has(column))
+				throw new InvalidOperationError(
+					operation,
+					`column '${column}' is not a column of the batch '${batch.alias}'`,
+				);
+		}
+	}
+	return { batch, columns, conditions: [] };
+}
+
+function withBatchCondition(
+	operation: 'insert' | 'upsert',
+	source: BatchSource | undefined,
+	condition: WhereIntent | PredicateRef | WhereFilter<Record<string, unknown>>,
+): BatchSource {
+	if (source === undefined)
+		throw new InvalidOperationError(
+			operation,
+			'where() filters the batch rows of from(); call from() first',
+		);
+	return {
+		...source,
+		conditions: [...source.conditions, readCondition(condition)],
+	};
+}
+
+/** The read and inserted columns of a recorded batch source, issued anew. */
+function issueBatchSource(
+	operation: 'insert' | 'upsert',
+	source: BatchSource,
+	issue: BatchReadIssuer | undefined,
+): { readonly select: QueryIntent; readonly columns: readonly string[] } {
+	if (issue === undefined)
+		throw new InvalidOperationError(
+			operation,
+			'from() needs a builder created by an ORM',
+		);
+	const columns = source.columns ?? [
+		...source.batch.columns,
+		...(source.batch.ordinality ? ['ord'] : []),
+	];
+	return {
+		select: issue(source.batch, source.conditions, columns),
+		columns: [...columns],
+	};
+}
 
 export type PreparedMutationExecution<T> = {
 	readonly sql: string;
@@ -973,6 +1107,33 @@ export function copyMutationIntent<TIntent extends MutationIntent>(
 				...(base.limit !== undefined && { limit: copyLimit(base.limit) }),
 				...copyReturning(base),
 			} as unknown as TIntent;
+		// The issued `select` keeps its identity: the adapter recovers its
+		// read plan by it (#1189).
+		case 'insert_select':
+			return {
+				...base,
+				columns: [...base.columns],
+				...copyReturning(base),
+			} as unknown as TIntent;
+		case 'upsert_select':
+			return {
+				...base,
+				columns: [...base.columns],
+				onConflict:
+					'columns' in base.onConflict
+						? { columns: [...base.onConflict.columns] }
+						: { ...base.onConflict },
+				action:
+					base.action.type === 'doUpdate'
+						? {
+								...base.action,
+								...(base.action.set !== undefined && {
+									set: copyRow(base.action.set),
+								}),
+							}
+						: { ...base.action },
+				...copyReturning(base),
+			} as unknown as TIntent;
 		default:
 			return intent;
 	}
@@ -998,7 +1159,9 @@ abstract class MutationBuilderBase<
 		| UpdateIntent
 		| BatchUpdateIntent
 		| DeleteIntent
-		| UpsertIntent,
+		| UpsertIntent
+		| InsertSelectIntent
+		| UpsertSelectIntent,
 > {
 	protected readonly table: string;
 	protected readonly model: ModelIR;
@@ -1009,6 +1172,7 @@ abstract class MutationBuilderBase<
 	protected readonly onHookError: HookErrorHandler | undefined;
 	protected readonly onObserverError: ObserverErrorHandler | undefined;
 	protected readonly inTransaction: boolean | undefined;
+	protected readonly issueBatchRead: BatchReadIssuer | undefined;
 
 	protected constructor(
 		opts: MutationBaseOpts & {
@@ -1024,6 +1188,7 @@ abstract class MutationBuilderBase<
 		this.onHookError = opts.onHookError;
 		this.onObserverError = opts.onObserverError;
 		this.inTransaction = opts.inTransaction;
+		this.issueBatchRead = opts.issueBatchRead;
 	}
 
 	/** Label used in ExecutionError messages (e.g. 'insert', 'update'). */
@@ -1054,6 +1219,7 @@ abstract class MutationBuilderBase<
 			onHookError: this.onHookError,
 			onObserverError: this.onObserverError,
 			inTransaction: this.inTransaction,
+			issueBatchRead: this.issueBatchRead,
 		};
 	}
 
@@ -1232,8 +1398,10 @@ abstract class MutationBuilderBase<
 export class InsertBuilder<
 	TRow = unknown,
 	TResult = void,
-> extends MutationBuilderBase<TResult, InsertIntent> {
+> extends MutationBuilderBase<TResult, InsertIntent | InsertSelectIntent> {
 	private readonly valuesData: readonly Record<string, unknown>[];
+	private readonly valuesGiven: boolean;
+	private readonly batchSource: BatchSource | undefined;
 
 	protected readonly operationName = 'insert';
 
@@ -1241,10 +1409,54 @@ export class InsertBuilder<
 		opts: MutationBaseOpts & {
 			values?: readonly Record<string, unknown>[] | undefined;
 			returning?: readonly string[] | undefined;
+			valuesGiven?: boolean | undefined;
+			batchSource?: BatchSource | undefined;
 		},
 	) {
 		super(opts);
 		this.valuesData = copyRows(opts.values) ?? [];
+		this.valuesGiven = opts.valuesGiven ?? opts.values !== undefined;
+		this.batchSource = opts.batchSource;
+	}
+
+	/**
+	 * Insert the rows of a batch (#1189): `orm.batchValues(...)`, read as
+	 * `orm.from(batch)` reads it. `columns` lists the target columns to insert
+	 * (default: the batch's columns, plus `ord` with ordinality). Exclusive
+	 * with `values()`.
+	 */
+	from(
+		batch: BatchValuesRef,
+		options?: BatchSourceOptions,
+	): InsertBuilder<TRow, TResult> {
+		return new InsertBuilder<TRow, TResult>({
+			...this.baseOpts,
+			returning: this.returningColumns,
+			batchSource: recordBatchSource(
+				'insert',
+				batch,
+				options,
+				this.valuesGiven,
+				this.batchSource,
+			),
+		});
+	}
+
+	/**
+	 * Keep only the batch rows matching `condition` (#1189). Accepted after
+	 * `from()`; successive calls combine with AND.
+	 */
+	where(
+		condition:
+			| WhereIntent
+			| PredicateRef
+			| WhereFilter<Record<string, unknown>>,
+	): InsertBuilder<TRow, TResult> {
+		return new InsertBuilder<TRow, TResult>({
+			...this.baseOpts,
+			returning: this.returningColumns,
+			batchSource: withBatchCondition('insert', this.batchSource, condition),
+		});
 	}
 
 	/**
@@ -1261,6 +1473,11 @@ export class InsertBuilder<
 	values(
 		data: Insertable<TRow> | readonly Insertable<TRow>[],
 	): InsertBuilder<TRow, TResult> {
+		if (this.batchSource !== undefined)
+			throw new InvalidOperationError(
+				'insert',
+				'values() and from() cannot both be given',
+			);
 		const valueArray = Array.isArray(data) ? data : [data];
 		const { columns, rowKeys } = assertNonEmptyMutationRows(
 			'insert',
@@ -1295,11 +1512,30 @@ export class InsertBuilder<
 		return new InsertBuilder<TRow, MutationReturningRow<TRow, K>[]>({
 			...this.baseOpts,
 			values: this.valuesData,
+			valuesGiven: this.valuesGiven,
+			batchSource: this.batchSource,
 			returning: columns,
 		});
 	}
 
-	protected buildIntent(): InsertIntent {
+	protected buildIntent(): InsertIntent | InsertSelectIntent {
+		if (this.batchSource !== undefined) {
+			const { select, columns } = issueBatchSource(
+				'insert',
+				this.batchSource,
+				this.issueBatchRead,
+			);
+			return {
+				type: 'insert_select',
+				table: this.table,
+				select,
+				columns,
+				...(this.returningColumns &&
+					this.returningColumns.length > 0 && {
+						returning: this.returningColumns,
+					}),
+			};
+		}
 		if (this.valuesData.length === 0) {
 			throw new InvalidOperationError(
 				'insert',
@@ -1322,7 +1558,7 @@ export class InsertBuilder<
 
 	protected compileIntent(
 		adapter: Adapter,
-		intent: InsertIntent,
+		intent: InsertIntent | InsertSelectIntent,
 		options?: CompileOptions,
 	): CompiledQuery {
 		return compileMutationIntent(adapter, intent, options);
@@ -1748,8 +1984,10 @@ export class DeleteBuilder<
 export class UpsertBuilder<
 	TRow = unknown,
 	TResult = void,
-> extends MutationBuilderBase<TResult, UpsertIntent> {
+> extends MutationBuilderBase<TResult, UpsertIntent | UpsertSelectIntent> {
 	private readonly valuesData: readonly Record<string, unknown>[];
+	private readonly valuesGiven: boolean;
+	private readonly batchSource: BatchSource | undefined;
 	private readonly conflictTarget: UpsertConflictTarget | undefined;
 	private readonly conflictAction: UpsertConflictAction | undefined;
 
@@ -1761,10 +1999,14 @@ export class UpsertBuilder<
 			onConflict?: UpsertConflictTarget | undefined;
 			action?: UpsertConflictAction | undefined;
 			returning?: readonly string[] | undefined;
+			valuesGiven?: boolean | undefined;
+			batchSource?: BatchSource | undefined;
 		},
 	) {
 		super(opts);
 		this.valuesData = copyRows(opts.values) ?? [];
+		this.valuesGiven = opts.valuesGiven ?? opts.values !== undefined;
+		this.batchSource = opts.batchSource;
 		this.conflictTarget =
 			opts.onConflict === undefined
 				? undefined
@@ -1775,6 +2017,59 @@ export class UpsertBuilder<
 			opts.action?.type === 'doUpdate' && opts.action.set !== undefined
 				? { ...opts.action, set: { ...opts.action.set } }
 				: opts.action && { ...opts.action };
+	}
+
+	/** The row or batch source a derived builder keeps. */
+	private get sourceState() {
+		return {
+			values: this.valuesData,
+			valuesGiven: this.valuesGiven,
+			batchSource: this.batchSource,
+		};
+	}
+
+	/**
+	 * Upsert the rows of a batch (#1189): `orm.batchValues(...)`, read as
+	 * `orm.from(batch)` reads it. `columns` lists the target columns to insert
+	 * (default: the batch's columns, plus `ord` with ordinality). Exclusive
+	 * with `values()`.
+	 */
+	from(
+		batch: BatchValuesRef,
+		options?: BatchSourceOptions,
+	): UpsertBuilder<TRow, TResult> {
+		return new UpsertBuilder<TRow, TResult>({
+			...this.baseOpts,
+			onConflict: this.conflictTarget,
+			action: this.conflictAction,
+			returning: this.returningColumns,
+			batchSource: recordBatchSource(
+				'upsert',
+				batch,
+				options,
+				this.valuesGiven,
+				this.batchSource,
+			),
+		});
+	}
+
+	/**
+	 * Keep only the batch rows matching `condition` (#1189). Accepted after
+	 * `from()`; successive calls combine with AND.
+	 */
+	where(
+		condition:
+			| WhereIntent
+			| PredicateRef
+			| WhereFilter<Record<string, unknown>>,
+	): UpsertBuilder<TRow, TResult> {
+		return new UpsertBuilder<TRow, TResult>({
+			...this.baseOpts,
+			onConflict: this.conflictTarget,
+			action: this.conflictAction,
+			returning: this.returningColumns,
+			batchSource: withBatchCondition('upsert', this.batchSource, condition),
+		});
 	}
 
 	/**
@@ -1791,6 +2086,11 @@ export class UpsertBuilder<
 	values(
 		data: Insertable<TRow> | readonly Insertable<TRow>[],
 	): UpsertBuilder<TRow, TResult> {
+		if (this.batchSource !== undefined)
+			throw new InvalidOperationError(
+				'upsert',
+				'values() and from() cannot both be given',
+			);
 		const valueArray = Array.isArray(data) ? data : [data];
 		const { columns, rowKeys } = assertNonEmptyMutationRows(
 			'upsert',
@@ -1817,7 +2117,7 @@ export class UpsertBuilder<
 	): UpsertBuilder<TRow, TResult> {
 		return new UpsertBuilder<TRow, TResult>({
 			...this.baseOpts,
-			values: this.valuesData,
+			...this.sourceState,
 			onConflict: { columns: columns as readonly string[] },
 			action: this.conflictAction,
 			returning: this.returningColumns,
@@ -1833,7 +2133,7 @@ export class UpsertBuilder<
 	onConflictConstraint(constraintName: string): UpsertBuilder<TRow, TResult> {
 		return new UpsertBuilder<TRow, TResult>({
 			...this.baseOpts,
-			values: this.valuesData,
+			...this.sourceState,
 			onConflict: { constraint: constraintName },
 			action: this.conflictAction,
 			returning: this.returningColumns,
@@ -1874,7 +2174,7 @@ export class UpsertBuilder<
 		};
 		return new UpsertBuilder<TRow, TResult>({
 			...this.baseOpts,
-			values: this.valuesData,
+			...this.sourceState,
 			onConflict: this.conflictTarget,
 			action,
 			returning: this.returningColumns,
@@ -1887,7 +2187,7 @@ export class UpsertBuilder<
 	doNothing(): UpsertBuilder<TRow, TResult> {
 		return new UpsertBuilder<TRow, TResult>({
 			...this.baseOpts,
-			values: this.valuesData,
+			...this.sourceState,
 			onConflict: this.conflictTarget,
 			action: { type: 'doNothing' },
 			returning: this.returningColumns,
@@ -1903,15 +2203,15 @@ export class UpsertBuilder<
 	): UpsertBuilder<TRow, MutationReturningRow<TRow, K>[]> {
 		return new UpsertBuilder<TRow, MutationReturningRow<TRow, K>[]>({
 			...this.baseOpts,
-			values: this.valuesData,
+			...this.sourceState,
 			onConflict: this.conflictTarget,
 			action: this.conflictAction,
 			returning: columns,
 		});
 	}
 
-	protected buildIntent(): UpsertIntent {
-		if (this.valuesData.length === 0) {
+	protected buildIntent(): UpsertIntent | UpsertSelectIntent {
+		if (this.batchSource === undefined && this.valuesData.length === 0) {
 			throw new InvalidOperationError(
 				'upsert',
 				'No values provided for upsert',
@@ -1932,6 +2232,26 @@ export class UpsertBuilder<
 			);
 		}
 
+		if (this.batchSource !== undefined) {
+			const { select, columns } = issueBatchSource(
+				'upsert',
+				this.batchSource,
+				this.issueBatchRead,
+			);
+			return {
+				type: 'upsert_select',
+				table: this.table,
+				select,
+				columns,
+				onConflict: this.conflictTarget,
+				action: this.conflictAction,
+				...(this.returningColumns &&
+					this.returningColumns.length > 0 && {
+						returning: this.returningColumns,
+					}),
+			};
+		}
+
 		const intent: UpsertIntent = {
 			type: 'upsert',
 			table: this.table,
@@ -1949,7 +2269,7 @@ export class UpsertBuilder<
 
 	protected compileIntent(
 		adapter: Adapter,
-		intent: UpsertIntent,
+		intent: UpsertIntent | UpsertSelectIntent,
 		options?: CompileOptions,
 	): CompiledQuery {
 		return compileMutationIntent(adapter, intent, options);

@@ -15,12 +15,14 @@ import type {
 	ExpressionIntent,
 	InsertFromIntent,
 	InsertIntent,
+	InsertSelectIntent,
 	MutationIntent,
 	QueryIntent,
 	SetOperationIntent,
 	UpdateIntent,
 	UpsertFromIntent,
 	UpsertIntent,
+	UpsertSelectIntent,
 } from './intent-ast.js';
 import type {
 	CheckConstraintIR,
@@ -544,6 +546,24 @@ export interface CompilingAdapter extends BaseAdapter {
 	/** Compile an upsert-from intent to executable SQL (NQL-BIND). */
 	compileUpsertFrom(
 		intent: UpsertFromIntent,
+		options?: CompileOptions,
+	): CompiledQuery;
+
+	/**
+	 * Compile an insert-select intent (the rows of a batch read) to executable
+	 * SQL (#1189). Optional: core refuses the intent for an adapter without it.
+	 */
+	compileInsertSelect?(
+		intent: InsertSelectIntent,
+		options?: CompileOptions,
+	): CompiledQuery;
+
+	/**
+	 * Compile an upsert-select intent (the rows of a batch read) to executable
+	 * SQL (#1189). Optional: core refuses the intent for an adapter without it.
+	 */
+	compileUpsertSelect?(
+		intent: UpsertSelectIntent,
 		options?: CompileOptions,
 	): CompiledQuery;
 

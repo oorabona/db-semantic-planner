@@ -27,15 +27,25 @@ import type {
 	ExpressionIntent,
 	InsertFromIntent,
 	InsertIntent,
+	InsertSelectIntent,
+	MutationReturningItem,
+	PlanReport,
 	QueryIntent,
 	UpdateIntent,
+	UpsertConflictAction,
+	UpsertConflictTarget,
 	UpsertFromIntent,
 	UpsertIntent,
+	UpsertSelectIntent,
 	WhereIntent,
 } from '@dbsp/types';
 import { isParamIntent, RangeAllocator } from '@dbsp/types';
-import type { Node } from '@pgsql/types';
+import type { Node, OnConflictClause } from '@pgsql/types';
 import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
+import {
+	createPlanReportForQuery,
+	issuedReadPlan,
+} from './adapter-compiler-recursive.js';
 import {
 	compileSelectEnvelope,
 	nestedSelectCompiler,
@@ -56,6 +66,7 @@ import {
 	validateBatchCardinality,
 } from './compiler-utils.js';
 import {
+	canonicalDbTypeParts,
 	dbTypeCastTarget,
 	renderColumnDbType,
 	splitDbType,
@@ -69,6 +80,7 @@ import {
 	createCompilerState,
 } from './handlers/index.js';
 import {
+	isCatalogJsonTypeName,
 	type JsonArrayDisposition,
 	jsonArrayDisposition,
 	refuseJsonArray,
@@ -77,6 +89,7 @@ import {
 import { wrapWithDuplicateMatchCheck } from './mutations/duplicate-match-check.js';
 import {
 	type BatchUpdateConfig,
+	buildOnConflictClause,
 	compileDelete as compileDeleteMutation,
 	compileInsertFrom as compileInsertFromMutation,
 	compileInsert as compileInsertMutation,
@@ -97,6 +110,7 @@ import {
 	type UpsertFromConfig,
 } from './mutations/index.js';
 import {
+	buildReturningExprs,
 	COMPILED_MUTATION_VALUE,
 	type CompiledMutationValue,
 	DEFAULT_INSERT_CELL,
@@ -1483,45 +1497,24 @@ export function compileDelete(
 // compileUpsert
 // ============================================================================
 
+/** The conflict SET of an upsert: raw expressions and prepared scalar values. */
+type ConflictSet = {
+	readonly rawExprs: Record<string, string>;
+	readonly scalarSet: Record<string, unknown>;
+};
+
 /**
- * Compile an upsert intent to executable SQL (DX-026).
- * Extracted body of PgAdapter.compileUpsert().
+ * Prepare an upsert's explicit conflict SET, shared by `.values()` upserts and
+ * batch-sourced upserts (#1189).
  */
-export function compileUpsert(
-	intent: UpsertIntent,
-	options: CompileOptions | undefined,
-	deps: AdapterCompilerDeps,
-	rowShape?: ReturnType<typeof inspectMutationRows>,
-): CompiledQuery {
-	const ctx = mutationContext(deps, intent.table, MAX_DEPTH_LIMIT);
-	const state = createCompilerState();
-
-	const rows = intent.values ?? [];
-	const { columns: inspectedColumns, rowKeys } =
-		rowShape ??
-		inspectMutationRows(rows, {
-			operation: 'upsert',
-			homogeneous: true,
-		});
-
-	validateMutationRowCount('upsert', rows, options);
-	const columns = [...inspectedColumns];
-
-	// Explicit SET values apply only on conflict; INSERT rows retain their values().
+function prepareConflictSet(
+	action: UpsertConflictAction,
+	prepare: ReturnType<typeof mutationValuePreparer>,
+): ConflictSet {
 	const rawExprs = Object.create(null) as Record<string, string>;
 	const scalarSet = Object.create(null) as Record<string, unknown>;
-	const prepare = mutationValuePreparer(deps, intent.table, 'upsert');
-	const values = rows.map((row, index) =>
-		columns.map((col) =>
-			prepare(
-				rowKeys[index]?.has(col) ? (row[col] ?? null) : null,
-				'VALUES',
-				col,
-			),
-		),
-	);
-	if (intent.action.type === 'doUpdate' && intent.action.set) {
-		for (const [key, val] of Object.entries(intent.action.set)) {
+	if (action.type === 'doUpdate' && action.set) {
+		for (const [key, val] of Object.entries(action.set)) {
 			if (isSqlRaw(val)) rawExprs[key] = val.sql;
 			else {
 				const json = prepare.writeJsonArray(key, val);
@@ -1540,22 +1533,29 @@ export function compileUpsert(
 			}
 		}
 	}
-	const batchThreshold = options?.batchThreshold ?? 50;
-	// unnest only when every cell is carried as is and no column is array-typed;
-	// otherwise VALUES stores the same rows (ADR 0011 delivery 4).
-	const eligible =
-		values.length > 0 &&
-		(batchThreshold === 0 || values.length > batchThreshold);
-	const candidateTypes = eligible
-		? getColumnTypes(intent.table, columns, deps, undefined, 'upsert')
-		: undefined;
-	const useUnnest =
-		eligible &&
-		!hasArrayTypedColumn(candidateTypes) &&
-		!prepare.jsonArrayInValues() &&
-		values.every((row) => row.every(carriedByUnnest)) &&
-		!needsValuesStrategy(intent.table, columns, values, candidateTypes, deps);
+	return { rawExprs, scalarSet };
+}
 
+/**
+ * The ON CONFLICT part of an upsert's configuration, resolved in the target's
+ * scope: the target, the action, the update columns (an explicit SET, or the
+ * inserted columns outside a column target), the column types and the action
+ * condition in its own parameter space. Shared by `.values()` upserts and
+ * batch-sourced upserts (#1189).
+ */
+function conflictClauseConfig(
+	intent: {
+		readonly table: string;
+		readonly onConflict: UpsertConflictTarget;
+		readonly action: UpsertConflictAction;
+		readonly returning?: readonly string[];
+		readonly returningItems?: readonly MutationReturningItem[];
+	},
+	columns: readonly string[],
+	deps: AdapterCompilerDeps,
+	{ rawExprs, scalarSet }: ConflictSet,
+	unnestedColumns: ReadonlySet<string> | undefined,
+): Omit<UpsertConfig, 'table' | 'tableMetadata' | 'columns' | 'values'> {
 	// Build conflict target
 	const conflictTarget: {
 		columns?: SqlIdentifier[];
@@ -1626,7 +1626,7 @@ export function compileUpsert(
 		intent.table,
 		[...new Set([...columns, ...Object.keys(scalarSet)])],
 		deps,
-		useUnnest ? new Set(columns) : undefined,
+		unnestedColumns,
 		'upsert',
 	);
 	const hasRawExprs = Object.keys(rawExprs).length > 0;
@@ -1640,13 +1640,7 @@ export function compileUpsert(
 		deps,
 	);
 
-	const config: UpsertConfig = {
-		table: declaredMutationTable(deps, intent.table),
-		tableMetadata: declaredMutationTableMetadata(deps, intent.table),
-		columns: columns.map((column) =>
-			declaredMutationColumn(deps, intent.table, column),
-		),
-		values: useUnnest ? unnestCells(values) : values,
+	return {
 		...(intent.action.type === 'doUpdate' &&
 			intent.action.set && {
 				updateValues: new Map(
@@ -1706,6 +1700,75 @@ export function compileUpsert(
 					return shifted;
 				},
 			}),
+	};
+}
+
+/**
+ * Compile an upsert intent to executable SQL (DX-026).
+ * Extracted body of PgAdapter.compileUpsert().
+ */
+export function compileUpsert(
+	intent: UpsertIntent,
+	options: CompileOptions | undefined,
+	deps: AdapterCompilerDeps,
+	rowShape?: ReturnType<typeof inspectMutationRows>,
+): CompiledQuery {
+	const ctx = mutationContext(deps, intent.table, MAX_DEPTH_LIMIT);
+	const state = createCompilerState();
+
+	const rows = intent.values ?? [];
+	const { columns: inspectedColumns, rowKeys } =
+		rowShape ??
+		inspectMutationRows(rows, {
+			operation: 'upsert',
+			homogeneous: true,
+		});
+
+	validateMutationRowCount('upsert', rows, options);
+	const columns = [...inspectedColumns];
+
+	// Explicit SET values apply only on conflict; INSERT rows retain their values().
+	const prepare = mutationValuePreparer(deps, intent.table, 'upsert');
+	const values = rows.map((row, index) =>
+		columns.map((col) =>
+			prepare(
+				rowKeys[index]?.has(col) ? (row[col] ?? null) : null,
+				'VALUES',
+				col,
+			),
+		),
+	);
+	const { rawExprs, scalarSet } = prepareConflictSet(intent.action, prepare);
+	const batchThreshold = options?.batchThreshold ?? 50;
+	// unnest only when every cell is carried as is and no column is array-typed;
+	// otherwise VALUES stores the same rows (ADR 0011 delivery 4).
+	const eligible =
+		values.length > 0 &&
+		(batchThreshold === 0 || values.length > batchThreshold);
+	const candidateTypes = eligible
+		? getColumnTypes(intent.table, columns, deps, undefined, 'upsert')
+		: undefined;
+	const useUnnest =
+		eligible &&
+		!hasArrayTypedColumn(candidateTypes) &&
+		!prepare.jsonArrayInValues() &&
+		values.every((row) => row.every(carriedByUnnest)) &&
+		!needsValuesStrategy(intent.table, columns, values, candidateTypes, deps);
+
+	const config: UpsertConfig = {
+		table: declaredMutationTable(deps, intent.table),
+		tableMetadata: declaredMutationTableMetadata(deps, intent.table),
+		columns: columns.map((column) =>
+			declaredMutationColumn(deps, intent.table, column),
+		),
+		values: useUnnest ? unnestCells(values) : values,
+		...conflictClauseConfig(
+			intent,
+			columns,
+			deps,
+			{ rawExprs, scalarSet },
+			useUnnest ? new Set(columns) : undefined,
+		),
 	};
 
 	// Strategy switch: unnest for large batches, VALUES for small (INV-03)
@@ -1835,4 +1898,339 @@ export function compileUpsertFrom(
 		intent.source,
 		sourceCte,
 	);
+}
+
+// ============================================================================
+// compileInsertSelect / compileUpsertSelect (#1189)
+// ============================================================================
+
+type SelectMutationIntent = InsertSelectIntent | UpsertSelectIntent;
+
+/** The checked batch read of a select-form insert or upsert. */
+export type PreparedBatchSelect = {
+	/** The plan that is compiled as the statement's body. */
+	readonly report: PlanReport;
+	/** The batch rows (the arrays' common length). */
+	readonly rows: number;
+};
+
+/** Read properties a batch read may carry besides its root and projection. */
+const BATCH_SELECT_PROPERTIES = new Set([
+	'type',
+	'from',
+	'select',
+	'where',
+	'batchValuesSource',
+]);
+
+function presentProperty(value: unknown): boolean {
+	return !(
+		value === undefined ||
+		value === false ||
+		(Array.isArray(value) && value.length === 0)
+	);
+}
+
+/** Whether a cell is an expression leaf (`param(v)` or a branded expression). */
+function isExpressionLeaf(cell: unknown): boolean {
+	return (
+		isParamIntent(cell) ||
+		isCompiledMutationValue(cell) ||
+		isSqlRaw(cell) ||
+		(typeof cell === 'object' &&
+			cell !== null &&
+			EXPRESSION_BRAND in cell &&
+			(cell as { [EXPRESSION_BRAND]: unknown })[EXPRESSION_BRAND] === true)
+	);
+}
+
+function isPlainArray(cell: unknown): boolean {
+	return (
+		Array.isArray(cell) &&
+		Object.getPrototypeOf(cell) === Array.prototype &&
+		!Object.hasOwn(cell, 'toJSON')
+	);
+}
+
+/**
+ * Plan a select-form intent's batch read and check it (#1189): the read that
+ * is compiled is the issuer's plan, or the plan of `select` under the compile
+ * options' filters when the issuer did not register it. The checks run on
+ * that plan's executable intent, the one compiled.
+ */
+export function prepareBatchSelect(
+	operation: 'insert' | 'upsert',
+	intent: SelectMutationIntent,
+	options: CompileOptions | undefined,
+	deps: AdapterCompilerDeps,
+): PreparedBatchSelect {
+	const label = intent.type;
+	const fail = (text: string) => new InvalidOperationError(operation, text);
+	const issued = issuedReadPlan(
+		intent.select,
+		deps.bindingNames,
+		deps.scope,
+		deps.defaultFilters,
+	);
+	const report =
+		'report' in issued
+			? issued.report
+			: createPlanReportForQuery(intent.select, deps.model, issued.filters);
+	const read = report.executableIntent ?? report.intent;
+	const bv = read?.batchValuesSource;
+	if (read === undefined || bv === undefined)
+		throw fail(`${label} reads only a batch, with a where`);
+	if (read.from !== bv.alias)
+		throw fail(
+			`${label} select reads '${read.from}' but its batch is '${bv.alias}'`,
+		);
+	for (const [key, value] of Object.entries(read))
+		if (!BATCH_SELECT_PROPERTIES.has(key) && presentProperty(value))
+			throw fail(`${label} reads only a batch, with a where`);
+	if (deps.model.getTable(bv.alias) !== undefined)
+		throw fail(
+			`the batch alias '${bv.alias}' names a model table; give the batch another alias`,
+		);
+	if (
+		bv.data.length !== bv.columns.length ||
+		bv.types.length !== bv.columns.length
+	)
+		throw fail(
+			`${label} batch '${bv.alias}' has ${bv.columns.length} columns, ${bv.data.length} arrays and ${bv.types.length} types`,
+		);
+	bv.columns.forEach((column, index) => {
+		if ((bv.types[index] ?? '').trim() === '')
+			throw fail(`${label} batch '${bv.alias}' column '${column}' has no type`);
+	});
+	const names = [...bv.columns, ...(bv.ordinality ? ['ord'] : [])];
+	const seenNames = new Set<string>();
+	for (const name of names) {
+		if (seenNames.has(name))
+			throw fail(`the batch '${bv.alias}' has two columns named '${name}'`);
+		seenNames.add(name);
+	}
+
+	// The projection: the inserted columns, in order, nothing else.
+	const projection = read.select;
+	if (
+		projection?.type !== 'fields' ||
+		projection.fields.length === 0 ||
+		intent.columns.length === 0
+	)
+		throw fail(`${label} needs the select to list the inserted columns`);
+	const seenColumns = new Set<string>();
+	for (const column of intent.columns) {
+		if (seenColumns.has(column))
+			throw fail(`${label} columns name '${column}' twice`);
+		seenColumns.add(column);
+		if (!seenNames.has(column))
+			throw fail(
+				`column '${column}' is not a column of the batch '${bv.alias}'`,
+			);
+	}
+	if (projection.fields.length !== intent.columns.length)
+		throw fail(
+			`${label} select lists ${projection.fields.length} fields for ${intent.columns.length} inserted columns`,
+		);
+	projection.fields.forEach((field, index) => {
+		if (field !== intent.columns[index])
+			throw fail(
+				`${label} select field '${field}' is not the inserted column '${intent.columns[index]}' at position ${index + 1}`,
+			);
+	});
+
+	// Inserted columns only, typed as their target columns (no composite can
+	// shift a batch column; a composite target column is a stated bound, #1225).
+	const table = deps.model.getTable(intent.table);
+	const targetColumns = new Map(
+		(table?.columns ?? []).map((column) => [column.name, column]),
+	);
+	for (const name of names) {
+		const target = targetColumns.get(name);
+		const isOrd = bv.ordinality && name === 'ord';
+		if (isOrd && !seenColumns.has(name)) continue;
+		if (target === undefined)
+			throw fail(
+				`batch column '${name}' is not a column of '${intent.table}'; build the batch with the inserted columns only`,
+			);
+		if (!seenColumns.has(name))
+			throw fail(
+				`the batch column '${name}' is not inserted; an insert batch holds only the inserted columns`,
+			);
+		if (isOrd) continue;
+		const declared = validateDbType(
+			renderColumnDbType(target, deps.schemaName),
+		);
+		const targetType = canonicalDbTypeParts(declared);
+		if (targetType.isArray)
+			throw fail(
+				`the target column '${name}' is an array type; a batch cannot insert into it`,
+			);
+		const batchDeclared = bv.types[bv.columns.indexOf(name)] as string;
+		const batchType = canonicalDbTypeParts(batchDeclared);
+		if (
+			batchType.base !== targetType.base ||
+			batchType.isArray ||
+			(batchType.modifier !== undefined &&
+				batchType.modifier !== targetType.modifier)
+		)
+			throw fail(
+				`the batch column '${name}' has type ${batchDeclared}, but ${intent.table}.${name} is ${targetType.base}${targetType.modifier === undefined ? '' : `(${targetType.modifier})`}`,
+			);
+	}
+
+	// Geometry and transport: one row per index, every cell carried as is.
+	const rows = bv.data[0]?.length ?? 0;
+	if (rows === 0) throw fail(`the batch '${bv.alias}' has no rows`);
+	if (bv.data.some((column) => (column?.length ?? 0) !== rows))
+		throw fail(
+			`the batch '${bv.alias}' has arrays of unequal length (${bv.data
+				.map((column) => column?.length ?? 0)
+				.join(', ')})`,
+		);
+	bv.columns.forEach((column, index) => {
+		const declared = bv.types[index] as string;
+		const delimiter = nonCommaDelimiterType(declared);
+		if (delimiter !== undefined)
+			throw fail(
+				`the batch column '${column}' has type ${delimiter}, whose array literal unnest cannot carry`,
+			);
+		const json = isCatalogJsonTypeName(
+			declared.endsWith('[]') ? declared.slice(0, -2) : declared,
+		);
+		const bytea = canonicalDbTypeParts(declared).base === 'bytea';
+		for (const cell of bv.data[index] as readonly unknown[]) {
+			if (isExpressionLeaf(cell))
+				throw fail(
+					`the batch column '${column}' holds a cell an array cannot carry; use values() for it`,
+				);
+			if (Array.isArray(cell)) {
+				if (json && isPlainArray(cell)) continue;
+				if (json)
+					throw fail(
+						`the batch column '${column}' holds a cell an array cannot carry; use values() for it`,
+					);
+				throw fail(
+					`the batch column '${column}' holds an array cell; unnest would flatten it, give one value per row`,
+				);
+			}
+			if (ArrayBuffer.isView(cell)) {
+				if (bytea) continue;
+				throw fail(
+					`the batch column '${column}' holds a binary cell outside a bytea column`,
+				);
+			}
+			if (!carriedByUnnest(cell))
+				throw fail(
+					`the batch column '${column}' holds a cell an array cannot carry; use values() for it`,
+				);
+		}
+	});
+	if (options?.maxBatchSize !== undefined && rows > options.maxBatchSize)
+		throw fail(
+			`Batch size ${rows} exceeds maxBatchSize ${options.maxBatchSize}`,
+		);
+	return { report, rows };
+}
+
+/**
+ * The INSERT of a select-form intent: `INSERT INTO table (columns) <select>`,
+ * with an ON CONFLICT clause for an upsert and RETURNING when asked. The
+ * clauses after the select number their parameters after it; the bind limit
+ * is checked on the assembled statement.
+ */
+function compileSelectMutation(
+	intent: SelectMutationIntent,
+	prepared: PreparedBatchSelect,
+	options: CompileOptions | undefined,
+	deps: AdapterCompilerDeps,
+): CompiledQuery {
+	const operation = intent.type === 'insert_select' ? 'insert' : 'upsert';
+	const source = compileSelectEnvelope(prepared.report, options, deps);
+	const selectAst = requireStatementAst(
+		source,
+		`the batch read of ${intent.type}`,
+	);
+	const ctx = mutationContext(deps, intent.table, MAX_DEPTH_LIMIT);
+	const state = createCompilerState();
+	const table = declaredMutationTable(deps, intent.table);
+	const tableMetadata = declaredMutationTableMetadata(deps, intent.table);
+	const columns = intent.columns.map((column) =>
+		declaredMutationColumn(deps, intent.table, column),
+	);
+	let onConflictClause: OnConflictClause | undefined;
+	if (intent.type === 'upsert_select') {
+		const prepare = mutationValuePreparer(deps, intent.table, 'upsert');
+		const conflictSet = prepareConflictSet(intent.action, prepare);
+		const config: UpsertConfig = {
+			table,
+			tableMetadata,
+			columns,
+			values: [],
+			...conflictClauseConfig(
+				intent,
+				intent.columns,
+				deps,
+				conflictSet,
+				undefined,
+			),
+		};
+		onConflictClause = buildOnConflictClause(config, state);
+	}
+	const dbTable = tableMetadata?.physicalName ?? table;
+	const returningExprs = buildReturningExprs(
+		intent.returning,
+		dbTable,
+		intent.returning &&
+			mutationReturningSources(
+				deps,
+				intent.table,
+				intent.returning,
+				intent.returningItems,
+			),
+		intent.returningItems,
+	);
+	const clauses: Node = {
+		InsertStmt: {
+			relation: {
+				relname: dbTable,
+				...(ctx.schema && { schemaname: ctx.schema }),
+				inh: true,
+				relpersistence: 'p',
+			},
+			cols: columns.map((column) => ({ ResTarget: { name: column } })),
+			...(onConflictClause && { onConflictClause }),
+			...(returningExprs && { returningClause: { exprs: returningExprs } }),
+			override: 'OVERRIDING_NOT_SET',
+		},
+	};
+	const shifted = shiftParameters(clauses, source.parameters.length) as {
+		InsertStmt: Record<string, unknown>;
+	};
+	const ast: Node = {
+		InsertStmt: { ...shifted.InsertStmt, selectStmt: selectAst },
+	} as Node;
+	state.parameters.splice(0, 0, ...source.parameters);
+	assertParameterLimit(operation, state.parameters.length);
+	return compileMutationQuery(ast, intent.table, state, options, deps);
+}
+
+/** Compile an insert-select intent (Extracted body of PgAdapter.compileInsertSelect()). */
+export function compileInsertSelect(
+	intent: InsertSelectIntent,
+	prepared: PreparedBatchSelect,
+	options: CompileOptions | undefined,
+	deps: AdapterCompilerDeps,
+): CompiledQuery {
+	return compileSelectMutation(intent, prepared, options, deps);
+}
+
+/** Compile an upsert-select intent (Extracted body of PgAdapter.compileUpsertSelect()). */
+export function compileUpsertSelect(
+	intent: UpsertSelectIntent,
+	prepared: PreparedBatchSelect,
+	options: CompileOptions | undefined,
+	deps: AdapterCompilerDeps,
+): CompiledQuery {
+	return compileSelectMutation(intent, prepared, options, deps);
 }

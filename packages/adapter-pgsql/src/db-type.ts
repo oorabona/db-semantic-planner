@@ -342,6 +342,34 @@ export function dbTypeCastTarget(originalDbType: string): string {
 	return originalDbType;
 }
 
+/**
+ * A type's canonical base, modifier and array flag, the parts `dbTypesEqual`
+ * compares: aliases folded (`int4` → `integer`, `decimal` → `numeric`), a
+ * `pg_catalog.` qualifier dropped, an unquoted name lower-cased, spaces around
+ * a modifier's commas removed.
+ */
+export function canonicalDbTypeParts(type: string): {
+	readonly base: string;
+	readonly modifier: string | undefined;
+	readonly isArray: boolean;
+} {
+	const split = splitDbType(type);
+	const qualified = splitQualifiedIdentifier(split.base);
+	const unqualified =
+		qualified !== null &&
+		normalizeIdentifierForComparison(qualified.schema) === 'pg_catalog'
+			? qualified.name
+			: split.base;
+	const base = normalizeBase(unqualified);
+	return {
+		base: base.includes('"')
+			? base
+			: (TYPE_ALIASES.get(base.toLowerCase()) ?? base.toLowerCase()),
+		modifier: split.modifier?.replace(/\s*,\s*/g, ',').trim(),
+		isArray: split.isArray,
+	};
+}
+
 export function dbTypesEqual(a: string, b: string): boolean {
 	return canonicalizeDbType(a) === canonicalizeDbType(b);
 }
