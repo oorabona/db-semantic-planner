@@ -1,5 +1,23 @@
 # Changelog
 
+## [5.1.1](https://github.com/oorabona/db-semantic-planner/compare/cli-v5.1.0...cli-v5.1.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **adapter-pgsql,cli:** Refuse a declared index with a hidden definition difference ([8279dde](https://github.com/oorabona/db-semantic-planner/commit/8279dde4cdea78ea95e2d91e25412bec250516b7)), closes [#1148](https://github.com/oorabona/db-semantic-planner/issues/1148)
+* **core,adapter-pgsql:** Plan default filters from one source classification ([#1199](https://github.com/oorabona/db-semantic-planner/issues/1199)) ([70ac66f](https://github.com/oorabona/db-semantic-planner/commit/70ac66f46b2c3dad76c906f0e4e1a6d554d6f79f))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/adapter-pgsql bumped to 10.2.0
+    * @dbsp/core bumped to 9.2.0
+    * @dbsp/nql bumped to 3.0.3
+    * @dbsp/types bumped to 8.2.0
+
 ## [5.1.0](https://github.com/oorabona/db-semantic-planner/compare/cli-v5.0.10...cli-v5.1.0) (2026-11-29)
 
 

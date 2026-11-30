@@ -1,5 +1,19 @@
 # Changelog
 
+## [3.0.3](https://github.com/oorabona/db-semantic-planner/compare/nql-v3.0.2...nql-v3.0.3) (2026-11-30)
+
+
+### Bug Fixes
+
+* **nql:** Refuse a self-containing array parameter by name ([#1193](https://github.com/oorabona/db-semantic-planner/issues/1193)) ([b0da6a2](https://github.com/oorabona/db-semantic-planner/commit/b0da6a2f5d28ff6faddb5d80439f7a5e5240257f)), closes [#1170](https://github.com/oorabona/db-semantic-planner/issues/1170)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/types bumped to 8.2.0
+
 ## [3.0.2](https://github.com/oorabona/db-semantic-planner/compare/nql-v3.0.1...nql-v3.0.2) (2026-11-29)
 
 

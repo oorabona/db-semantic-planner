@@ -1,5 +1,18 @@
 # Changelog
 
+## [8.2.0](https://github.com/oorabona/db-semantic-planner/compare/types-v8.1.0...types-v8.2.0) (2026-11-30)
+
+
+### Features
+
+* **adapter-pgsql:** Add an opt-in duplicate match check to batchSet ([#1198](https://github.com/oorabona/db-semantic-planner/issues/1198)) ([4bc0cae](https://github.com/oorabona/db-semantic-planner/commit/4bc0caed707e785a1a81ad2ad5c7cde5ece85863)), closes [#1178](https://github.com/oorabona/db-semantic-planner/issues/1178)
+
+
+### Bug Fixes
+
+* **adapter-pgsql:** Rebind the columns the driver decoded from JSON ([#1207](https://github.com/oorabona/db-semantic-planner/issues/1207)) ([6e0e77c](https://github.com/oorabona/db-semantic-planner/commit/6e0e77c45481bb5fb52c4c67d33484b6d8dd171e)), closes [#1181](https://github.com/oorabona/db-semantic-planner/issues/1181)
+* **core,adapter-pgsql:** Plan default filters from one source classification ([#1199](https://github.com/oorabona/db-semantic-planner/issues/1199)) ([70ac66f](https://github.com/oorabona/db-semantic-planner/commit/70ac66f46b2c3dad76c906f0e4e1a6d554d6f79f))
+
 ## [8.1.0](https://github.com/oorabona/db-semantic-planner/compare/types-v8.0.0...types-v8.1.0) (2026-11-29)
 
 
