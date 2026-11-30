@@ -105,6 +105,34 @@ async function makeOrm() {
 }
 
 describe('default filters on physical read scans', () => {
+	it('filters a relation read whose target table names a binding the final statement does not emit (#1194)', async () => {
+		const orm = await makeOrm();
+		// User 4 is already visible: the update changes nothing. Its result is bound as `users` and the
+		// final statement does not read it, so `author` reads the table.
+		const program = (o: typeof orm) =>
+			o.nql`update users set deletedAt = null where id = 4 | select id | bind users
+posts | select id, authorId | bind p
+p | select *, author.*`.all();
+		const authors = (rows: readonly unknown[]) =>
+			rows
+				.map((row) => {
+					const entry = row as { id: number; author: { id: number } | null };
+					return [entry.id, entry.author?.id ?? null];
+				})
+				.sort();
+		expect(authors(await program(orm))).toEqual([
+			[11, 1],
+			[12, null],
+		]);
+		expect(
+			authors(await program(orm.withoutDefaultFilters() as typeof orm)),
+		).toEqual([
+			[10, 1],
+			[11, 1],
+			[12, 2],
+			[13, 3],
+		]);
+	});
 	it('counts only visible rows in a selectExpression body (#891)', async () => {
 		const orm = await makeOrm();
 		const count = subquery('posts').count().asExpr('n');

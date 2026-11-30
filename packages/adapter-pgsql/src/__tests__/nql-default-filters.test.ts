@@ -423,6 +423,20 @@ const cases = [
 		},
 	},
 	{
+		behavior:
+			'filters a relation read whose target table names a binding the final statement does not emit',
+		query:
+			"update users set name = 'x' where id = 1 | select id, name | bind users\nposts | select id, authorId | bind p\np | select *, author.*",
+		filtered: {
+			sql: 'WITH p AS (SELECT posts.id, posts."authorId" FROM posts WHERE posts."deletedAt" IS NULL) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', __t__.id, \'name\', __t__.name, \'deletedAt\', __t__."deletedAt") ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p."authorId" AND __t__."deletedAt" IS NULL), \'[]\'::json) AS author_json FROM p',
+			params: [],
+		},
+		unfiltered: {
+			sql: "WITH p AS (SELECT posts.id, posts.\"authorId\" FROM posts) SELECT p.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'name', __t__.name, 'deletedAt', __t__.\"deletedAt\") ORDER BY __t__.id ASC NULLS LAST) FROM users AS __t__ WHERE __t__.id = p.\"authorId\"), '[]'::json) AS author_json FROM p",
+			params: [],
+		},
+	},
+	{
 		behavior: 'refuses filtered junction includes',
 		query: 'posts | select id, tags.name',
 		filtered: {

@@ -699,11 +699,14 @@ function createBindingTailIncludeDecisions(
 
 export function createBindingFinalPlan(
 	intent: QueryIntent,
-	bundle: CompiledNqlQuery,
+	programBundle: CompiledNqlQuery,
 	model: ModelIR,
 	dialectCapabilities?: DialectCapabilities,
 	defaultFilters?: import('./schema.js').DefaultFilters,
+	/** The bindings the statement depends on; the plan sees what it emits. */
+	bindingDependencies?: readonly string[],
 ): PlanReport {
+	const bundle = statementVisibleBundle(programBundle, bindingDependencies);
 	assertBindingFinalQueryCanUseSyntheticPlan(intent, bundle);
 	const provenIncludes = getProvenBindingIncludes(intent, bundle);
 	const decisions = (intent.include ?? []).flatMap((include, index) => {
@@ -820,6 +823,26 @@ function createNqlStatementBundle(
 	};
 }
 
+/**
+ * The program bundle as one statement sees it: a binding materialized by an
+ * earlier statement is visible only when the statement depends on it, which
+ * is the rule `createNqlStatementBundle` emits by.
+ */
+function statementVisibleBundle(
+	bundle: CompiledNqlQuery,
+	bindingDependencies: readonly string[] | undefined,
+): CompiledNqlQuery {
+	if (bundle.bindings === undefined) return bundle;
+	const visible = filterMapByRuntimeBindingDependencies(
+		bundle.bindings,
+		runtimeSourceBindingNames(bundle),
+		bindingDependencies,
+	);
+	return visible.size === bundle.bindings.size
+		? bundle
+		: { ...bundle, bindings: visible };
+}
+
 /** A binding of the bundle wins over a model table of the same name. */
 function localSources(
 	bundle: CompiledNqlQuery,
@@ -843,6 +866,11 @@ export function compileNqlRead<T = unknown>(
 	options?: CompileOptions,
 ): { planReport: PlanReport; compiled: CompiledQuery<T> | undefined } {
 	const bindingFinalQuery = isBindingFinalQuery(bundle);
+	const finalStep = createNqlProgramSteps({
+		kind: 'query',
+		bundle,
+		intent: bundle.query,
+	}).at(-1);
 	const planReport = bindingFinalQuery
 		? createBindingFinalPlan(
 				bundle.query,
@@ -850,6 +878,7 @@ export function compileNqlRead<T = unknown>(
 				model,
 				adapter?.dialectCapabilities,
 				options?.defaultFilters,
+				finalStep?.bindingDependencies,
 			)
 		: planInScope(
 				bundle.query,
@@ -865,11 +894,6 @@ export function compileNqlRead<T = unknown>(
 				},
 				{ classifySource: localSources(bundle) },
 			);
-	const finalStep = createNqlProgramSteps({
-		kind: 'query',
-		bundle,
-		intent: bundle.query,
-	}).at(-1);
 	const finalBundle = createNqlStatementBundle(
 		{ query: bundle.query },
 		bundle.bindings ?? new Map(),
@@ -1745,6 +1769,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 					this.model,
 					this.adapter?.dialectCapabilities,
 					this.defaultFilters,
+					createNqlProgramSteps(compiled).at(-1)?.bindingDependencies,
 				)
 			: this.planInternal();
 	}
@@ -2058,6 +2083,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 									this.model,
 									txAdapter.dialectCapabilities,
 									this.defaultFilters,
+									step.bindingDependencies,
 								)
 							: undefined;
 					const statementBundle = createNqlStatementBundle(
@@ -2158,6 +2184,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 								this.model,
 								adapter.dialectCapabilities,
 								this.defaultFilters,
+								step.bindingDependencies,
 							)
 						: undefined;
 				const statementBundle = createNqlStatementBundle(
@@ -2205,6 +2232,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 						this.model,
 						this.adapter?.dialectCapabilities,
 						this.defaultFilters,
+						finalStep.bindingDependencies,
 					)
 				: this.planInternal();
 			const dumpMeta: DumpMeta = {
@@ -2333,6 +2361,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 				this.model,
 				adapter.dialectCapabilities,
 				this.defaultFilters,
+				createNqlProgramSteps(compiledIntent).at(-1)?.bindingDependencies,
 			);
 			const compiled = adapter.compile<T>(
 				this.createFinalNqlStatementBundle(
