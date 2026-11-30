@@ -1947,6 +1947,7 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 			nm: { type: 'decimal', dbType: 'numeric(5,2)', nullable: true },
 			ts: { type: 'timestamp', dbType: 'timestamp(0)', nullable: true },
 			vb: { type: 'string', dbType: 'varbit(3)', nullable: true },
+			nc: { type: 'string', dbType: 'nchar(2)', nullable: true },
 		},
 	});
 	// Batch columns are declared without a length; other modifiers as the column.
@@ -1957,13 +1958,14 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 		nm: 'numeric(5,2)',
 		ts: 'timestamp(0)',
 		vb: 'varbit',
+		nc: 'pg_catalog.bpchar',
 	} as const;
 	type Column = keyof typeof types;
 	let orm: any;
 	const stored = async () => {
 		const pool = await getTestPool();
 		const { rows } = await pool.query(
-			`SELECT k, vc, ch, bt::text AS bt, nm::text AS nm, ts::text AS ts, vb::text AS vb FROM ${TYPMOD_SCHEMA}.t ORDER BY k`,
+			`SELECT k, vc, ch, bt::text AS bt, nm::text AS nm, ts::text AS ts, vb::text AS vb, nc FROM ${TYPMOD_SCHEMA}.t ORDER BY k`,
 		);
 		await pool.query(`TRUNCATE ${TYPMOD_SCHEMA}.t`);
 		return rows;
@@ -1990,7 +1992,7 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 			CREATE TABLE ${sql.ref(TYPMOD_SCHEMA)}.t (
 				id serial PRIMARY KEY, k int4 UNIQUE, vc varchar(3), ch char(2),
 				bt bit(3), nm numeric(5,2), ts timestamp(0),
-				vb varbit(3)
+				vb varbit(3), nc nchar(2)
 			)
 		`.execute(pool);
 		orm = createOrm({
@@ -2022,6 +2024,7 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 				// A short bit string is refused too, not padded.
 				['bt', '10', 'bit string length 2 does not match type bit(3)'],
 				['vb', '1011', 'bit string too long for type bit varying(3)'],
+				['nc', 'abc', 'value too long for type character(2)'],
 			] as const) {
 				await expect(writes[write](column, value)).rejects.toThrow(message);
 				// values() refuses the same row with the same message.
@@ -2043,6 +2046,8 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 				['vc', 'abc', 'abc'],
 				['ch', 'ab', 'ab'],
 				['ch', 'a', 'a '],
+				['nc', 'ab', 'ab'],
+				['nc', 'a', 'a '],
 				['bt', '101', '101'],
 				// A shorter varbit is stored as given; excess trailing spaces are
 				// dropped by the assignment.

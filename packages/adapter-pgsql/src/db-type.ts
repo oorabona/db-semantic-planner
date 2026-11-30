@@ -467,6 +467,12 @@ const DECLARATION_PSEUDO_TYPES = new Set([
  * `pg_catalog.integer` or `pg_catalog.char` keeps its qualified spelling. In a
  * `cast` context the declaration pseudo-types (`serial`, …) are not folded.
  */
+const NCHAR_SPELLINGS = new Set([
+	'nchar',
+	'national character',
+	'national char',
+]);
+
 export function canonicalDbTypeParts(
 	type: string,
 	context: 'cast' | 'declaration' = 'declaration',
@@ -500,13 +506,17 @@ export function canonicalDbTypeParts(
 			isArray: split.isArray,
 		};
 	}
+	// `nchar` and `national char(acter)` are PostgreSQL's spellings of `char`.
+	const charKeyword = NCHAR_SPELLINGS.has(keyword) ? 'char' : keyword;
 	const folded =
-		context === 'cast' && DECLARATION_PSEUDO_TYPES.has(keyword)
-			? keyword
-			: (TYPE_ALIASES.get(keyword) ?? keyword);
+		context === 'cast' && DECLARATION_PSEUDO_TYPES.has(charKeyword)
+			? charKeyword
+			: (TYPE_ALIASES.get(charKeyword) ?? charKeyword);
 	const implicitWidth =
 		modifier === undefined &&
-		(keyword === 'char' || keyword === 'character' || keyword === 'bit');
+		(charKeyword === 'char' ||
+			charKeyword === 'character' ||
+			charKeyword === 'bit');
 	return {
 		base: folded,
 		modifier: implicitWidth ? '1' : modifier,
