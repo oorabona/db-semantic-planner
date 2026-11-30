@@ -16,6 +16,7 @@ import {
 	buildCompiledColumnProjections,
 	buildModelColumnProjections,
 	type ColumnMetadataProjection,
+	truncateIdentifier,
 } from './column-metadata.js';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
 
@@ -626,11 +627,32 @@ function positionalOutputs(
 	const targets = select?.targetList;
 	if (Array.isArray(targets)) {
 		if (targets.length !== outputs.length) return undefined;
-		if (JSON.stringify(targets).includes('"A_Star"')) return undefined;
+		// Output i must be the column target i returns; a `*` target, an
+		// unnamed expression or an output list in another order does not align.
+		for (const [index, target] of targets.entries()) {
+			const label = targetLabel(target);
+			if (
+				label === undefined ||
+				truncateIdentifier(label, 63) !== outputs[index]?.outputKey
+			)
+				return undefined;
+		}
 	} else if (select?.op === undefined || select.op === 'SETOP_NONE') {
 		return undefined;
 	}
 	return outputs;
+}
+
+/** The name a target returns: its alias, else the column a column reference reads. */
+function targetLabel(target: unknown): string | undefined {
+	const res = (target as { ResTarget?: { name?: unknown; val?: unknown } })
+		.ResTarget;
+	if (typeof res?.name === 'string') return res.name;
+	const fields = (
+		res?.val as { ColumnRef?: { fields?: unknown[] } } | undefined
+	)?.ColumnRef?.fields;
+	const last = fields?.at(-1) as { String?: { sval?: unknown } } | undefined;
+	return typeof last?.String?.sval === 'string' ? last.String.sval : undefined;
 }
 
 /**

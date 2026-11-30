@@ -760,7 +760,7 @@ describe('bigint js column metadata provenance', () => {
 		expect(compiled.columnMetadata?.size ?? 0).toBe(0);
 	});
 
-	it('converts through the fluent raw recursive builder when anchor and step agree (#352)', () => {
+	it('compiles the fluent raw recursive builder when anchor and step agree (#352)', () => {
 		const adapter = createPgCompileOnlyAdapter({ model: testSchema.model });
 		const orm = createOrm({ model: testSchema.model, adapter });
 
@@ -1002,22 +1002,151 @@ e | select sequence + 1 as nextSequence`);
 		},
 	);
 
-	it('keeps the refusal when the branch positions cannot be aligned (#352)', () => {
-		const adapter = createPgCompileOnlyAdapter();
+	it('keeps the refusal when a branch lists its outputs in another order than its targets (#352)', () => {
+		// The binding leaf records `sequence` before the expression `a`, while its
+		// SQL returns `a` first: positions cannot be trusted, so nothing converts.
+		expect(
+			() =>
+				compileNqlToPg(`events | select sequence, legacySequence | bind e
+events | select sequence, legacySequence | union (e | select legacySequence * 2 as a, sequence)`)
+					.compiled,
+		).toThrow(new NotYetSupportedError('`js` read type', 'set operation', 352));
+	});
 
-		expect(() =>
+	it('pairs branch outputs by position, not by key (#352)', () => {
+		const adapter = createPgCompileOnlyAdapter();
+		const union = (left: string[], right: string[]) =>
 			adapter.compileSetOperation(
 				{
 					kind: 'setOperation',
 					op: 'union',
 					all: false,
-					left: { type: 'select', from: 'events', select: { type: 'all' } },
-					right: { type: 'select', from: 'events', select: { type: 'all' } },
+					left: {
+						type: 'select',
+						from: 'events',
+						select: { type: 'fields', fields: left },
+					},
+					right: {
+						type: 'select',
+						from: 'events',
+						select: { type: 'fields', fields: right },
+					},
 				},
 				testSchema.model,
-			),
-		).toThrow(new NotYetSupportedError('`js` read type', 'set operation', 352));
+			);
+
+		const swapped = union(
+			['sequence', 'safeSequence'],
+			['safeSequence', 'sequence'],
+		);
+		expect(swapped.sql).toBe(
+			'SELECT events.sequence, events."safeSequence" FROM events UNION SELECT events."safeSequence", events.sequence FROM events',
+		);
+		expect(swapped.columnMetadata?.size ?? 0).toBe(0);
+		expect([
+			...(union(['sequence', 'legacySequence'], ['sequence', 'legacySequence'])
+				.columnMetadata ?? []),
+		]).toEqual([
+			['sequence', { table: 'events', column: 'sequence', js: 'bigint' }],
+		]);
 	});
+
+	it.each([
+		[
+			'the left branch',
+			{ type: 'all' },
+			{
+				type: 'fields',
+				fields: [
+					'id',
+					'userId',
+					'sequence',
+					'safeSequence',
+					'stringSequence',
+					'legacySequence',
+				],
+			},
+		],
+		[
+			'the right branch',
+			{
+				type: 'fields',
+				fields: [
+					'id',
+					'userId',
+					'sequence',
+					'safeSequence',
+					'stringSequence',
+					'legacySequence',
+				],
+			},
+			{ type: 'all' },
+		],
+		['both branches', { type: 'all' }, { type: 'all' }],
+	] as const)(
+		'keeps the refusal when %s has a * target (#352)',
+		(_label, left, right) => {
+			const adapter = createPgCompileOnlyAdapter();
+
+			expect(() =>
+				adapter.compileSetOperation(
+					{
+						kind: 'setOperation',
+						op: 'union',
+						all: false,
+						left: { type: 'select', from: 'events', select: left as never },
+						right: { type: 'select', from: 'events', select: right as never },
+					},
+					testSchema.model,
+				),
+			).toThrow(
+				new NotYetSupportedError('`js` read type', 'set operation', 352),
+			);
+		},
+	);
+
+	it.each([
+		['reads the CTE', 'event_chain', 'sequence'],
+		['reads another relation', 'users', 'name'],
+	])(
+		'keeps the refusal for a raw recursive CTE whose base has a * target when the outer query %s (#352)',
+		(_label, from, field) => {
+			const adapter = createPgCompileOnlyAdapter();
+
+			expect(() =>
+				adapter.compileCteQuery(
+					{
+						kind: 'cteQuery',
+						ctes: [
+							{
+								kind: 'rawCte',
+								name: 'event_chain',
+								base: {
+									type: 'select',
+									from: 'events',
+									select: { type: 'all' },
+								},
+								step: {
+									type: 'select',
+									from: 'event_chain',
+									select: { type: 'all' },
+								},
+								unionAll: true,
+							},
+						],
+						query: {
+							type: 'select',
+							from,
+							select: { type: 'fields', fields: [field] },
+						},
+					},
+					{ model: testSchema.model },
+				),
+			).toThrow(
+				new NotYetSupportedError('`js` read type', 'raw recursive CTE', 352),
+			);
+		},
+	);
 
 	it('converts through a set operation over an NQL binding when its branches agree (#352)', () => {
 		const adapter = createPgCompileOnlyAdapter();
