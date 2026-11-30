@@ -20,6 +20,8 @@ import type {
 	SortDirection,
 } from './types.js';
 
+const BIGINT_CURSOR_FORMAT = 'bigint-v1';
+
 // ---------------------------------------------------------------------------
 // Internal cursor key resolver
 // ---------------------------------------------------------------------------
@@ -179,7 +181,73 @@ export function buildCursor<TResult>(
 		}
 	}
 
-	return Buffer.from(JSON.stringify(cursorData), 'utf-8').toString('base64');
+	const bigintFields: string[] = [];
+	for (const [field, value] of Object.entries(cursorData)) {
+		if (typeof value === 'bigint') {
+			cursorData[field] = value.toString();
+			bigintFields.push(field);
+		}
+	}
+	// Legacy cursors contain a JSON object. Use a tagged array so a column name
+	// or value in a legacy cursor cannot be mistaken for bigint metadata.
+	const payload = bigintFields.length
+		? [BIGINT_CURSOR_FORMAT, cursorData, bigintFields]
+		: cursorData;
+	return Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64');
+}
+
+function isCursorRecord(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function decodeCursor(cursor: string): Record<string, unknown> {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(Buffer.from(cursor, 'base64').toString('utf-8'));
+	} catch {
+		throw new InvalidOperationError(
+			'cursorPaginate',
+			'Invalid cursor format. Use a cursor returned from a previous cursorPaginate() call',
+		);
+	}
+
+	const values: Record<string, unknown> = Object.create(null);
+	if (isCursorRecord(parsed)) return Object.assign(values, parsed);
+	if (!Array.isArray(parsed) || parsed[0] !== BIGINT_CURSOR_FORMAT) {
+		throw new InvalidOperationError(
+			'cursorPaginate',
+			'Invalid cursor: must decode to an object',
+		);
+	}
+
+	const [, encodedValues, fields]: unknown[] = parsed;
+	if (
+		parsed.length !== 3 ||
+		!isCursorRecord(encodedValues) ||
+		!Array.isArray(fields) ||
+		fields.length === 0
+	) {
+		throw new InvalidOperationError(
+			'cursorPaginate',
+			'Invalid cursor: malformed bigint cursor',
+		);
+	}
+	Object.assign(values, encodedValues);
+	for (const field of fields as unknown[]) {
+		const decimal = typeof field === 'string' ? values[field] : undefined;
+		if (
+			typeof field !== 'string' ||
+			typeof decimal !== 'string' ||
+			!/^-?\d+$/.test(decimal)
+		) {
+			throw new InvalidOperationError(
+				'cursorPaginate',
+				'Invalid cursor: invalid bigint field or value',
+			);
+		}
+		values[field] = BigInt(decimal);
+	}
+	return values;
 }
 
 // ---------------------------------------------------------------------------
@@ -341,42 +409,8 @@ export async function cursorPaginate<TResult>(
 		);
 	}
 
-	// Decode cursor if provided
-	let cursorValues: Record<string, unknown> | null = null;
-	if (cursor) {
-		let parsed: unknown;
-		try {
-			parsed = JSON.parse(Buffer.from(cursor, 'base64').toString('utf-8'));
-		} catch {
-			throw new InvalidOperationError(
-				'cursorPaginate',
-				'Invalid cursor format. Use a cursor returned from a previous cursorPaginate() call',
-			);
-		}
-		// FIND-004: Validate cursor decodes to a plain object (not array/primitive)
-		if (
-			typeof parsed !== 'object' ||
-			parsed === null ||
-			Array.isArray(parsed)
-		) {
-			throw new InvalidOperationError(
-				'cursorPaginate',
-				'Invalid cursor: must decode to an object',
-			);
-		}
-		// Use Object.create(null)-safe iteration to avoid prototype pollution
-		const safeValues: Record<string, unknown> = Object.create(null);
-		for (const key of Object.keys(parsed)) {
-			if (Object.hasOwn(parsed as Record<string, unknown>, key)) {
-				(safeValues as Record<string, unknown>)[key] = (
-					parsed as Record<string, unknown>
-				)[key];
-			}
-		}
-		cursorValues = safeValues;
-	}
-
 	// Build cursor conditions based on orderBy fields
+	const cursorValues = cursor ? decodeCursor(cursor) : null;
 	const paginatedBuilder = builder.clone();
 	if (cursorValues) {
 		const cursorConditions = buildCursorConditions(

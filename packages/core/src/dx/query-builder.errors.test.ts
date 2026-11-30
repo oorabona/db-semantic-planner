@@ -298,6 +298,28 @@ describe('cursorPaginate — error paths', () => {
 			orm.select('users').orderBy('id').cursorPaginate({ cursor: badCursor }),
 		).rejects.toThrow(InvalidOperationError);
 	});
+
+	it.each([
+		{ payload: ['bigint-v1', { id: '1' }] },
+		{ payload: ['bigint-v1', [], ['id']] },
+		{ payload: ['bigint-v1', { id: '1' }, []] },
+		{ payload: ['bigint-v1', { id: '1' }, [0]] },
+		{ payload: ['bigint-v1', { id: '1' }, ['id', 'id']] },
+		{ payload: ['bigint-v1', {}, ['toString']] },
+		{ payload: ['bigint-v1', { id: 1 }, ['id']] },
+		{ payload: ['bigint-v1', { id: '0x10' }, ['id']] },
+	])(
+		'rejects malformed bigint cursor $payload before querying',
+		async ({ payload }) => {
+			const cursor = Buffer.from(JSON.stringify(payload)).toString('base64');
+			const adapter = createSpyAdapter([]);
+			const orm = createOrm({ adapter, schema: testSchema });
+			await expect(
+				orm.select('users').orderBy('id').cursorPaginate({ cursor }),
+			).rejects.toThrow(InvalidOperationError);
+			expect(adapter.execute).not.toHaveBeenCalled();
+		},
+	);
 });
 
 // ============================================================================
