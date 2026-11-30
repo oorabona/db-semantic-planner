@@ -367,7 +367,11 @@ function compileJoinIntents(
 
 	// One local scope grows in execution order; each ON sees itself and prior joins.
 	const joinBindings = new Map(initialScope.bindings);
-	const joinScope = { bindings: joinBindings, sources: initialScope.sources };
+	const joinScope = {
+		bindings: joinBindings,
+		sources: initialScope.sources,
+		...(initialScope.captures && { captures: initialScope.captures }),
+	};
 	for (const join of execution.joins) {
 		const range = join.range;
 		if (join.kind === 'values') {

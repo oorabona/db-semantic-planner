@@ -47,6 +47,7 @@ import {
 import {
 	emittedBindName,
 	hasBindingName,
+	queryScope,
 	shadowedTableMessage,
 	sourceClassifier,
 	withBindingName,
@@ -1108,10 +1109,20 @@ function buildRawCte(
 	// Compile base (anchor) query
 	const baseQuery = cte.base as QueryIntent;
 	assertBaseDoesNotReadItsOwnName(cte.name, baseQuery, anchorDeps, options);
+	// Inside the anchor the CTE's own name is not readable, yet PostgreSQL
+	// resolves an unqualified table of that name to it: the scope records the
+	// name so every declared scan of the anchor is checked against it.
+	const anchorScope = anchorDeps.scope ?? queryScope();
 	const baseCompiled = compileQueryEnvelope(
 		baseQuery,
 		options,
-		anchorDeps,
+		{
+			...anchorDeps,
+			scope: {
+				...anchorScope,
+				captures: new Set([...(anchorScope.captures ?? []), cte.name]),
+			},
+		},
 		registry,
 	);
 	// The recursive name enters the step query with the anchor's projected

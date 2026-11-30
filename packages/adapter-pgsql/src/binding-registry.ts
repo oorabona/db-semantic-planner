@@ -46,6 +46,11 @@ export type QueryScope = {
 	 * cannot replace it.
 	 */
 	readonly sources: ReadonlyMap<string, RelationBinding>;
+	/**
+	 * Names that capture an unqualified table here without being a source a
+	 * FROM may read: a recursive CTE's own name inside its anchor.
+	 */
+	readonly captures?: ReadonlySet<string>;
 };
 
 /**
@@ -115,6 +120,7 @@ export function queryScope(
 			...(parent?.sources ?? []),
 			...[...indexed].filter(([, binding]) => binding.kind === 'cte-bind'),
 		]),
+		...(parent?.captures && { captures: parent.captures }),
 	};
 }
 
@@ -205,7 +211,11 @@ export function assertDeclaredTableNameable(
 ): void {
 	if (schemaKnown) return;
 	const name = identifierText(emitted);
-	if (scope?.sources.has(name) || bindingNames?.has(name))
+	if (
+		scope?.sources.has(name) ||
+		scope?.captures?.has(name) ||
+		bindingNames?.has(name)
+	)
 		throw new Error(shadowedTableMessage(table, name));
 }
 
@@ -214,17 +224,16 @@ export function shadowedTableMessage(table: string, emitted: string): string {
 }
 
 export function hasBindingName(
-	scope: QueryScope | BindingNameRegistry | undefined,
+	bindingNames: BindingNameRegistry | undefined,
 	name: string,
 ): boolean {
-	if (scope !== undefined && 'has' in scope) return scope.has(name);
-	return (scope as QueryScope | undefined)?.sources.has(name) === true;
+	return bindingNames?.has(name) === true;
 }
 
 /**
  * What a FROM name reads here: a query-local source (an NQL binding or a
  * CTE of the scope) or a declared table. Core records the answer on each
- * range it allocates; the adapter's body route reads the same classifier.
+ * range it allocates; the adapter prints each FROM from `sourceBindingFor`.
  */
 export function sourceClassifier(
 	bindingNames: BindingNameRegistry | undefined,

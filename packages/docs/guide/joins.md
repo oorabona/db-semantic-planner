@@ -473,9 +473,12 @@ default filter, and its columns are the CTE's: a column the CTE does not project
 - The `cte` and `lateral` include strategies do not follow the rule yet: under a schema they read the declared table.
   When that table has a default filter in force, the include is refused (#1196).
 - A table whose physical name equals a visible CTE or binding name (for example `userProfiles` under
-  `dbCasing: 'snake_case'` and a CTE `user_profiles`) can be read only with a schema, in a subquery `FROM`, a join or
-  an include: the table is then emitted as `<schema>.<table>`. Without a schema the query is refused, because no SQL
-  can name the table there. As the root of a query or of a scalar projection it is refused with or without a schema.
+  `dbCasing: 'snake_case'` and a CTE `user_profiles`) can be read only with a schema, in a subquery `FROM`, a join, or
+  a `join` or `json_agg` include: the table is then emitted as `<schema>.<table>`. Without a schema the query is
+  refused, because no SQL can name the table there. The same holds, inside the base of a `recursive()` CTE, for a
+  table whose physical name is that CTE's name. The `cte` and `lateral` include strategies, and a recursive include from a
+  `batchValues` root, do not make this check yet and read the CTE (#1196).
+  As the root of a query or of a scalar projection it is refused with or without a schema.
 
 ## WHERE qualifiers and planning
 

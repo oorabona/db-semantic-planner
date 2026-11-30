@@ -784,6 +784,7 @@ export class QueryBuilderImpl<TResult = unknown>
 			localSources.length
 				? (name) => (localSources.includes(name) ? 'local' : 'declared')
 				: undefined,
+			true,
 		);
 	}
 
@@ -793,7 +794,10 @@ export class QueryBuilderImpl<TResult = unknown>
 	 * query-local there carries no root default filter: the resolver plans a
 	 * filter per declared scan, and a local root has none.
 	 */
-	private planWith(classifySource: SourceClassifier | undefined): PlanReport {
+	private planWith(
+		classifySource: SourceClassifier | undefined,
+		warnOnLock = false,
+	): PlanReport {
 		const localRoot =
 			classifySource !== undefined &&
 			(this.batchValuesSource !== undefined ||
@@ -801,7 +805,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		const intent = this.buildIntent(!localRoot);
 
 		// E15: Warn when lock is used outside a transaction context
-		if (intent.lock && !this.ctx.inTransaction) {
+		if (warnOnLock && intent.lock && !this.ctx.inTransaction) {
 			emitWarning(
 				'[dbsp] Row-level lock (FOR UPDATE/SHARE) used outside a transaction. ' +
 					'Locks are only effective within a transaction.',
@@ -1847,9 +1851,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		bindings: readonly string[] = [],
 		localSources: readonly string[] = bindings,
 	): QueryIntent {
-		const filters = this.skipDefaultFilters
-			? undefined
-			: this.ctx.defaultFilters;
+		const filters = this.withDefaultFilterPlanOptions({}).defaultFilters;
 		const planIn = (classifySource: SourceClassifier) =>
 			this.planWith(classifySource);
 		// A root that names no model table, or a VALUES occurrence, has no plan of

@@ -230,6 +230,41 @@ describe('default filters in composed reads', () => {
 			params: [],
 		});
 	});
+	it('refuses a table named like the recursive CTE anywhere in its base without a schema, and qualifies it with one', () => {
+		const inBody = (o: typeof orm) =>
+			o.recursive('nodes', {
+				base: o
+					.select('edges')
+					.columns(['id'])
+					.where(rawExists(subquery('nodes').select('id'))),
+				step: o.select('nodes').columns(['id']),
+			});
+		const inJoin = (o: typeof orm) =>
+			o.recursive('nodes', {
+				base: o
+					.select('edges')
+					.columns(['id'])
+					.join('nodes', { as: 'n', on: eq('edges.id', exprRef('n.id')) }),
+				step: o.select('nodes').columns(['id']),
+			});
+		const refusal = new Error(
+			"Declared table 'nodes' emits as 'nodes', which is shadowed by bind or CTE 'nodes' in scope.",
+		);
+		for (const build of [inBody, inJoin]) {
+			expect(() => build(orm).dump()).toThrowError(refusal);
+			expect(() => build(orm.withoutDefaultFilters()).dump()).toThrowError(
+				refusal,
+			);
+		}
+		expect(dumped(inBody(orm.withSchema('probe')))).toEqual({
+			sql: 'WITH RECURSIVE nodes AS (SELECT edges.id FROM probe.edges WHERE EXISTS (SELECT nodes_sq.id FROM probe.nodes AS nodes_sq WHERE nodes_sq.hidden IS NULL) UNION ALL SELECT nodes.id FROM nodes) SELECT nodes.* FROM nodes',
+			params: [],
+		});
+		expect(dumped(inJoin(orm.withSchema('probe')))).toEqual({
+			sql: 'WITH RECURSIVE nodes AS (SELECT edges.id FROM probe.edges JOIN probe.nodes AS n ON edges.id = n.id AND n.hidden IS NULL UNION ALL SELECT nodes.id FROM nodes) SELECT nodes.* FROM nodes',
+			params: [],
+		});
+	});
 });
 
 function shadowedCte() {
@@ -1220,6 +1255,24 @@ describe('an issued query keeps what its builder decided (#1153)', () => {
 		const inScope = calls(issued.query);
 		adapter.compileCteQuery(issued, { model: tables.model });
 		expect(inScope).toHaveBeenCalledTimes(1);
+	});
+
+	it('warns once about a lock outside a transaction when the query is planned again under a CTE', () => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			local
+				.withCte('ids')
+				.fromUnnest({ id: [1] })
+				.query(local.select('posts').forUpdate())
+				.dump();
+			expect(warn.mock.calls).toEqual([
+				[
+					'[dbsp] Row-level lock (FOR UPDATE/SHARE) used outside a transaction. Locks are only effective within a transaction.',
+				],
+			]);
+		} finally {
+			warn.mockRestore();
+		}
 	});
 
 	it('registers no policy for a raw CTE builder without a model: the compile options filter it', () => {

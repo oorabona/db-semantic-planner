@@ -1137,21 +1137,18 @@ export class PlanCompiler {
 		plan: SimplifiedPlanReport,
 		table: string,
 	): string | undefined {
-		return hasBindingName(this.scope ?? this.bindingNames, queryLocal(table))
+		return this.isQueryLocalSource(table)
 			? undefined
 			: (plan.schema ?? this.schema);
 	}
 
-	/** A FROM name bound in this query to a local source (an NQL binding, a CTE or a BatchValues range). */
+	/** A FROM name bound in this query to a local source (an NQL binding or a CTE). */
 	private isQueryLocalSource(name: string): boolean {
 		return sourceClassifier(this.bindingNames, this.scope)(name) === 'local';
 	}
 
 	private isNqlBindingRoot(plan: SimplifiedPlanReport): boolean {
-		return hasBindingName(
-			this.scope ?? this.bindingNames,
-			queryLocal(plan.rootTable),
-		);
+		return this.isQueryLocalSource(plan.rootTable);
 	}
 
 	/** Classify a FROM target before it reaches the typed AST façade. */
