@@ -84,7 +84,7 @@ export function resolveSelectWhere(
 	model: ModelIR | undefined,
 	initialAliasCount = 0,
 	additionalOuterRanges: readonly ResolvedRange[] = [],
-	isLocalSource?: (name: string) => boolean,
+	classifySource?: (name: string) => ResolvedRange['source'],
 ): ResolvedCondition | undefined {
 	return resolveConditionContext(
 		where,
@@ -95,7 +95,7 @@ export function resolveSelectWhere(
 		model,
 		initialAliasCount,
 		additionalOuterRanges,
-		isLocalSource ? { isLocalSource } : undefined,
+		classifySource ? { classifySource } : undefined,
 	);
 }
 
@@ -122,7 +122,9 @@ export function resolveValueExpression(
 	model: ModelIR | undefined,
 	options: {
 		readonly label: string;
-		readonly isLocalSource?: ((name: string) => boolean) | undefined;
+		readonly classifySource?:
+			| ((name: string) => ResolvedRange['source'])
+			| undefined;
 		readonly unreadableRoot?:
 			| ((
 					reference:
@@ -144,7 +146,7 @@ export function resolveValueExpression(
 		[],
 		{
 			label: options.label,
-			...(options.isLocalSource && { isLocalSource: options.isLocalSource }),
+			...(options.classifySource && { classifySource: options.classifySource }),
 			...(options.unreadableRoot && {
 				unreadableRange: { id: root.id, refuse: options.unreadableRoot },
 			}),
@@ -348,7 +350,7 @@ export function resolveConditionContext(
 		/** The enclosing scope count of the outermost resolution; a nested body keeps its parent's. */
 		readonly entryDepth?: number;
 		/** Whether a FROM name is a visible query-local source (an NQL binding or a CTE). */
-		readonly isLocalSource?: (name: string) => boolean;
+		readonly classifySource?: (name: string) => ResolvedRange['source'];
 		/** The caller already reserved every range of the root scope, names and tables. */
 		readonly rootScopeReserved?: boolean;
 		/**
@@ -734,7 +736,7 @@ export function resolveConditionContext(
 			model,
 			issued ? issued.filters : activeFilters,
 			{
-				isLocalSource: mode?.isLocalSource,
+				classifySource: mode?.classifySource,
 				nested: {
 					allocator,
 					enclosing: scopes,
@@ -890,12 +892,7 @@ export function resolveConditionContext(
 		activeNames.delete(range.alias);
 		if (isExpressionBody) expressionNext.set(query.from, expressionPrior);
 		frame = previousFrame;
-		const defaultFilter = resolveScanDefaultFilter(
-			activeFilters,
-			range,
-			model,
-			mode?.isLocalSource,
-		);
+		const defaultFilter = resolveScanDefaultFilter(activeFilters, range, model);
 		const result: ResolvedSubqueryBody =
 			use === 'exists'
 				? {
@@ -1005,12 +1002,7 @@ export function resolveConditionContext(
 				alias = generated(hop.toTable, `_exists_${aliasCount++}`);
 			const to = allocator.allocate(hop.toTable, alias, subqueryScope);
 			allocator.reserve(to.alias);
-			const defaultFilter = resolveScanDefaultFilter(
-				activeFilters,
-				to,
-				model,
-				mode?.isLocalSource,
-			);
+			const defaultFilter = resolveScanDefaultFilter(activeFilters, to, model);
 			const result = { from, to, ...(defaultFilter && { defaultFilter }) };
 			from = to;
 			return result;
@@ -1047,7 +1039,6 @@ export function resolveConditionContext(
 							activeFilters,
 							range,
 							model,
-							mode?.isLocalSource,
 						);
 						return defaultFilter ? { defaultFilter } : {};
 					})(),
@@ -1855,9 +1846,8 @@ export function resolveScanDefaultFilter(
 	filters: Readonly<Record<string, WhereIntent>> | undefined,
 	range: ResolvedRange,
 	model: ModelIR | undefined,
-	isLocalSource: ((name: string) => boolean) | undefined,
 ): ResolvedCondition | undefined {
-	if (isLocalSource?.(range.table)) return undefined;
+	if (range.source === 'local') return undefined;
 	const filter = getDefaultFilter(filters, range.table);
 	if (!filter) return undefined;
 	const refusal = `Default filter for table '${range.table}' must reference only its own scan.`;

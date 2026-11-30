@@ -38,7 +38,19 @@ export type RelationBinding = {
 };
 
 export type QueryScope = {
+	/** Relations by the qualifier that addresses them: sources and range aliases. */
 	readonly bindings: ReadonlyMap<string, RelationBinding>;
+	/**
+	 * The query-local sources a FROM can name (CTEs and bindings), by name. A
+	 * range alias never enters this map, so an alias spelled like a source
+	 * cannot replace it.
+	 */
+	readonly sources: ReadonlyMap<string, RelationBinding>;
+	/**
+	 * Names that capture an unqualified table here without being a source a
+	 * FROM may read: a recursive CTE's own name inside its anchor.
+	 */
+	readonly captures?: ReadonlySet<string>;
 };
 
 /**
@@ -91,6 +103,8 @@ export function relationBinding(binding: {
 /** Construct a scope from already-authoritative relation bindings. */
 export function queryScope(
 	bindings: readonly RelationBinding[] = [],
+	/** The scope these bindings extend: its sources stay visible. */
+	parent?: QueryScope,
 ): QueryScope {
 	const indexed = new Map<string, RelationBinding>();
 	for (const binding of bindings) {
@@ -100,7 +114,58 @@ export function queryScope(
 		}
 		indexed.set(key, binding);
 	}
-	return { bindings: indexed };
+	return {
+		bindings: indexed,
+		sources: new Map([
+			...(parent?.sources ?? []),
+			...[...indexed].filter(([, binding]) => binding.kind === 'cte-bind'),
+		]),
+		...(parent?.captures && { captures: parent.captures }),
+	};
+}
+
+/**
+ * The one lookup of a query-local source by the name a FROM would write.
+ * Range aliases are looked up with `relationBindingFor`.
+ */
+export function sourceBindingFor(
+	scope: QueryScope | undefined,
+	name: SqlIdentifier,
+): RelationBinding | undefined {
+	return scope?.sources.get(identifierText(name));
+}
+
+/**
+ * The relation a table name reads: the query-local source of that name when
+ * one is visible, else the declared-table or VALUES binding registered under
+ * it. A range alias of another relation that happens to be spelled like the
+ * name is never returned.
+ */
+export function tableBindingFor(
+	scope: QueryScope | undefined,
+	name: SqlIdentifier,
+): RelationBinding | undefined {
+	const source = sourceBindingFor(scope, name);
+	if (source !== undefined) return source;
+	const bound = scope?.bindings.get(identifierText(name));
+	// A VALUES occurrence is registered under its own alias: that is the
+	// occurrence itself, never another relation's alias.
+	return bound?.kind === 'declared-table' || bound?.kind === 'batch-values'
+		? bound
+		: undefined;
+}
+
+/**
+ * The relation a range's table name reads: the query-local source of that
+ * name, else the declared table. A VALUES occurrence is never read by name:
+ * a range over a table spelled like its alias reads the declared table.
+ */
+export function rangeTableBindingFor(
+	scope: QueryScope | undefined,
+	name: SqlIdentifier,
+): RelationBinding | undefined {
+	const bound = tableBindingFor(scope, name);
+	return bound?.kind === 'batch-values' ? undefined : bound;
 }
 
 /** Look up the binding addressed by an emitted relation qualifier. */
@@ -132,41 +197,55 @@ export function declaredRelationBindingFor(
 	return undefined;
 }
 
+/**
+ * Refuse a declared table that no SQL can name here: its unqualified
+ * emitted name is the name of a visible query-local source, which would
+ * capture the read. With a schema known the table is emitted qualified.
+ */
+export function assertDeclaredTableNameable(
+	table: string,
+	emitted: SqlIdentifier,
+	scope: QueryScope | undefined,
+	bindingNames: BindingNameRegistry | undefined,
+	schemaKnown: boolean,
+): void {
+	if (schemaKnown) return;
+	const name = identifierText(emitted);
+	if (
+		scope?.sources.has(name) ||
+		scope?.captures?.has(name) ||
+		bindingNames?.has(name)
+	)
+		throw new Error(shadowedTableMessage(table, name));
+}
+
+export function shadowedTableMessage(table: string, emitted: string): string {
+	return `Declared table '${table}' emits as '${emitted}', which is shadowed by bind or CTE '${emitted}' in scope.`;
+}
+
 export function hasBindingName(
-	scope: QueryScope | BindingNameRegistry | undefined,
+	bindingNames: BindingNameRegistry | undefined,
 	name: string,
 ): boolean {
-	if (scope !== undefined && 'has' in scope) return scope.has(name);
-	const binding = (scope as QueryScope | undefined)?.bindings.get(name);
-	return binding?.kind === 'cte-bind';
+	return bindingNames?.has(name) === true;
 }
 
 /**
- * Whether a FROM name is a query-local source here: an NQL binding or CTE
- * name, or a CTE or BatchValues range of the scope. Core's body
- * classification and the adapter's body route read this one predicate.
+ * What a FROM name reads here: a query-local source (an NQL binding or a
+ * CTE of the scope) or a declared table. Core records the answer on each
+ * range it allocates; the adapter prints each FROM from `sourceBindingFor`.
  */
-export function localSourcePredicate(
+export function sourceClassifier(
 	bindingNames: BindingNameRegistry | undefined,
 	scope: QueryScope | undefined,
-): (name: string) => boolean {
+): (name: string) => 'local' | 'declared' {
 	return (name) => {
 		const local = queryLocal(name);
-		const binding = relationBindingFor(scope, local);
-		return (
-			hasBindingName(bindingNames, local) ||
-			binding?.kind === 'cte-bind' ||
-			binding?.kind === 'batch-values'
-		);
+		return hasBindingName(bindingNames, local) ||
+			sourceBindingFor(scope, local) !== undefined
+			? 'local'
+			: 'declared';
 	};
-}
-
-export function schemaForFromName(
-	schemaName: SqlIdentifier | undefined,
-	fromName: string,
-	scope: QueryScope | BindingNameRegistry | undefined,
-): SqlIdentifier | undefined {
-	return hasBindingName(scope, fromName) ? undefined : schemaName;
 }
 
 /** Boundary spelling for a CTE name; it remains verbatim. */

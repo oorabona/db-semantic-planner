@@ -271,15 +271,16 @@ console.log(params); // [7, 20]
 ## Gotchas
 
 - **The outer query reads only the CTE.** `.columns()` and `.orderBy()` refuse a `ColumnRef` (it names a model
-  table, never the CTE) and `null`. They also refuse a subquery the ORM did not build (`subquery(table)`), whatever
-  the filters in force, until #1153. A subquery in the outer `where` that scans a table with a default filter is
-  refused when the query is built, as in the step: `subquery(table)` has no filter policy of its
-  own there. Pass a builder issued by the ORM instead (`orm.select('users').max('id')`), which carries its ORM's
-  filters, or build the recursive query from `orm.withoutDefaultFilters()`. The check walks the subquery with its own
-  rules, so a few reads escape it until #1153 replaces it with a check on the resolved query: a relation path that
-  starts with the body's table (`eq('posts.owner.id', 1)`), the keys of an `exists()` include map, a relation named by
-  its target table (`exists('users')`), and a typed quantifier over an enclosing range compile without the filter. A
-  few valid queries are refused instead: a relation that the CTE's name shadows, and `every(rel, () => and())`.
+  table, never the CTE) and `null`.
+- **Default filters follow each body's issuer.** A subquery of the outer query, of the base or of the step that
+  scans a table with a default filter gets that filter, in `where`, `columns()` and `orderBy()` alike. A body built by
+  an ORM (`orm.select('users').max('id')`) keeps that ORM's policy; `subquery(table)` reads under the policy of the
+  recursive query it sits in. Build the query from `orm.withoutDefaultFilters()` to read unfiltered. The CTE itself is
+  never filtered: a name reads the CTE when a CTE of that name is in scope (see
+  [Joins](./joins.md#names-under-a-cte-or-binding)).
+- **A CTE named like its base table needs a schema.** `recursive('nodes', { base: orm.select('nodes'), … })` is
+  refused without one, because an unqualified `FROM nodes` in the base would read the CTE itself. With
+  `orm.withSchema(…)` the base reads `<schema>.nodes`.
 
 - **The step query must select from the CTE name, not the original table.** `step: orm.select('parent_chain')` — not `orm.select('employees')`. Selecting from the wrong table produces a plain self-join, not recursion.
 - **`maxDepth` requires a depth-tracking column in your data.** The guard `WHERE depth < $N` only works if your base and step queries actually carry and increment a `depth` column. The ORM injects the WHERE clause but does not add the column for you. Without a real depth column the guard references a non-existent column and PostgreSQL will error.

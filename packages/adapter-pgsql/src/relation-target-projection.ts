@@ -6,7 +6,7 @@ import {
 	queryScope,
 	type RelationBindingOutput,
 	relationBinding,
-	relationBindingFor,
+	tableBindingFor,
 } from './binding-registry.js';
 import type { ProjectionEnvelope } from './projection-envelope.js';
 import {
@@ -130,7 +130,7 @@ export function resolveRelationTarget(
 	target: SqlIdentifier,
 	ctx: RelationTargetProjectionContext,
 ): ResolvedRelationTarget {
-	const binding = relationBindingFor(legacyScope(ctx), target);
+	const binding = tableBindingFor(legacyScope(ctx), target);
 	if (binding === undefined) return { target };
 	return {
 		target,

@@ -17,7 +17,11 @@ import {
 	sqlJsonAggSubquery,
 	typeCast,
 } from '../../ast-helpers.js';
-import { queryScope, relationBinding } from '../../binding-registry.js';
+import {
+	assertDeclaredTableNameable,
+	queryScope,
+	relationBinding,
+} from '../../binding-registry.js';
 import {
 	jsonAggContainerShape,
 	resolveJsonAggColumnReadHandling,
@@ -279,20 +283,27 @@ function compileJsonAggRecursive(
 			queryLocal(innerAlias),
 			resolveRelationTarget(queryLocal(targetTable), ctx),
 		),
-		scope: queryScope([
-			...((
-				ctx.scope ??
+		scope: queryScope(
+			[
+				...((
+					ctx.scope ??
+					queryScopeForBindingProjections(
+						ctx.bindingNames,
+						ctx.relationTargetProjections,
+					)
+				)?.bindings.values() ?? []),
+				relationBinding({
+					qualifier: queryLocal(innerAlias),
+					kind: 'declared-table',
+					logicalTable: targetTable,
+				}),
+			],
+			ctx.scope ??
 				queryScopeForBindingProjections(
 					ctx.bindingNames,
 					ctx.relationTargetProjections,
-				)
-			)?.bindings.values() ?? []),
-			relationBinding({
-				qualifier: queryLocal(innerAlias),
-				kind: 'declared-table',
-				logicalTable: targetTable,
-			}),
-		]),
+				),
+		),
 	};
 	let whereExpr: Node = buildKeyCorrelation(
 		innerAlias,
@@ -398,12 +409,21 @@ function compileJsonAggRecursive(
 		columnValueOverrides = values;
 	}
 
+	const declaredTarget = resolveDeclaredIdentifier(
+		ctx.declaredNames,
+		ctx.dbCasing ?? 'preserve',
+		{ kind: 'table', table: targetTable },
+	);
+	if (resolvedTarget.cteName === undefined)
+		assertDeclaredTableNameable(
+			targetTable,
+			declaredTarget,
+			ctx.scope,
+			ctx.bindingNames,
+			ctx.schema !== undefined,
+		);
 	return sqlJsonAggSubquery(
-		resolvedTarget.cteName ??
-			resolveDeclaredIdentifier(ctx.declaredNames, ctx.dbCasing ?? 'preserve', {
-				kind: 'table',
-				table: targetTable,
-			}),
+		resolvedTarget.cteName ?? declaredTarget,
 		whereExpr,
 		queryLocal(decision.payloadShape?.outputLabel ?? `${relation}_json`),
 		resolvedTarget.cteName === undefined && ctx.schema !== undefined
