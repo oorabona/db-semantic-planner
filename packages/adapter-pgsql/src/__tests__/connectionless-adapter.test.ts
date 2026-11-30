@@ -127,6 +127,28 @@ describe('connectionless execution refusal', () => {
 		);
 	});
 
+	it('NQL: refuses before any query hook', async () => {
+		const calls: string[] = [];
+		const adapter = createPgCompileOnlyAdapter({ model: db.model });
+		const orm = createOrm({
+			schema: db,
+			adapter,
+			hooks: createHookManager()
+				.beforeQuery((ctx) => {
+					calls.push('beforeQuery');
+					return ctx;
+				})
+				.onError((ctx) => {
+					calls.push('onError');
+					return ctx.error;
+				}),
+		});
+		await expect(orm.nql`users | select id`.all()).rejects.toThrow(
+			ormConnectionlessMessage('nql().all()'),
+		);
+		expect(calls).toEqual([]);
+	});
+
 	it('exists(): refuses uniformly through the execution funnel', async () => {
 		const { orm } = createConnectionlessOrm();
 		await expect(orm.select('users').exists()).rejects.toThrow(

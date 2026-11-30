@@ -37,12 +37,14 @@ import {
 } from './builder-utils.js';
 import type { OrderByLeaf } from './coerce.js';
 import { InvalidOperationError } from './errors.js';
+import { hasHooks, withReentrancyGuard } from './hooks.js';
 import {
 	columnEntry,
 	orderingOf,
 	type QueryBuilderImpl,
 } from './query-builder.js';
 import type { QueryBuilder } from './query-builder-types.js';
+import { type ReadHookRuntime, runReadWithHooks } from './read-with-hooks.js';
 import type { DefaultFilters, RefDefinition } from './schema.js';
 import { NON_SUBQUERY_BUILDER_BRAND } from './symbols.js';
 import { type ColumnRef, isColumnRef } from './table-ref.js';
@@ -90,6 +92,7 @@ export class RawCteQueryBuilder<TResult = unknown> {
 	private readonly model: ModelIR | undefined;
 	/** The issuing ORM's filters in force; undefined after `withoutDefaultFilters()`. */
 	private readonly defaultFilters: DefaultFilters | undefined;
+	private readonly hooks: ReadHookRuntime | undefined;
 
 	private outerSelect: SelectWithExpressionsIntent | undefined;
 	private outerWhere: WhereIntent | undefined;
@@ -104,6 +107,7 @@ export class RawCteQueryBuilder<TResult = unknown> {
 		schemaName?: string,
 		model?: ModelIR,
 		defaultFilters?: DefaultFilters,
+		hooks?: ReadHookRuntime,
 	) {
 		this.cteName = cteName;
 		this.rawCteIntent = rawCteIntent;
@@ -111,6 +115,7 @@ export class RawCteQueryBuilder<TResult = unknown> {
 		this.schemaName = schemaName;
 		this.model = model;
 		this.defaultFilters = defaultFilters;
+		this.hooks = hooks;
 	}
 
 	/**
@@ -265,7 +270,29 @@ export class RawCteQueryBuilder<TResult = unknown> {
 					}
 				: undefined;
 		const compiled = adapter.compileCteQuery<TResult>(intent, compileOptions);
-		return executeCompiledQuery(adapter, compiled, 'recursive().all()');
+		const execute = () =>
+			executeCompiledQuery(adapter, compiled, 'recursive().all()');
+		const store = this.hooks?.hookStore;
+		if (store === undefined || !hasHooks(store)) return execute();
+		return withReentrancyGuard(store, (s) =>
+			runReadWithHooks<TResult[], TResult>({
+				store: s,
+				table: intent.query.from,
+				rawIntent: intent.query,
+				fixed: { statement: intent },
+				resultType: 'all',
+				schemaName: this.schemaName,
+				inTransaction: this.hooks?.inTransaction,
+				onHookError: this.hooks?.onHookError,
+				onObserverError: this.hooks?.onObserverError,
+				prepare: () => ({
+					intent: intent.query,
+					sql: compiled.sql,
+					parameters: compiled.parameters,
+					execute,
+				}),
+			}),
+		);
 	}
 
 	/**
@@ -288,6 +315,7 @@ export function createRawCteBuilder<TResult = unknown>(
 	schemaName?: string,
 	model?: ModelIR,
 	defaultFilters?: DefaultFilters,
+	hooks?: ReadHookRuntime,
 ): RawCteQueryBuilder<TResult> {
 	const baseIntent = (
 		options.base as unknown as QueryBuilderImpl<unknown>
@@ -315,6 +343,7 @@ export function createRawCteBuilder<TResult = unknown>(
 		schemaName,
 		model,
 		defaultFilters,
+		hooks,
 	);
 }
 

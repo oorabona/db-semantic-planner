@@ -1,6 +1,7 @@
 import {
 	and,
 	caseWhen,
+	createHookManager,
 	createOrm,
 	eq,
 	every,
@@ -765,6 +766,33 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 				)
 				.all();
 			expect(ids(rows)).toEqual([2]);
+		});
+		it('returns the same CTE rows with a neutral query hook', async () => {
+			const read = (o: Orm) =>
+				o
+					.withCte('users')
+					.fromUnnest({ id: [2] })
+					.query(
+						o
+							.select('entries')
+							.columns(['id'])
+							.include('group', { join: 'left' }),
+					)
+					.all();
+			const hooked = createOrm({
+				schema: scoped,
+				adapter: await getTestAdapter(),
+				hooks: createHookManager()
+					.beforeQuery((ctx) => ctx)
+					.afterQuery((_ctx, rows) => rows),
+			}).withSchema(SCOPED);
+			const rows = await read(hooked);
+			expect(rows).toEqual(await read(await scopedOrm()));
+			// The adapter's rows, include transport fields kept, as without hooks.
+			expect(rows).toEqual([
+				{ id: 1, 'group.id': 1, 'group.ownerId': 1, __dbsp_presence_group: 1 },
+				{ id: 2, 'group.id': 2, 'group.ownerId': 2, __dbsp_presence_group: 2 },
+			]);
 		});
 	});
 

@@ -81,6 +81,7 @@ import * as paginationImpl from './pagination-impl.js';
 import type { QueryBuilderContext } from './query-builder-context.js';
 import type { DumpMetaInput } from './query-builder-types.js';
 import { readCondition } from './read-condition.js';
+import { runReadWithHooks } from './read-with-hooks.js';
 import { relationJoinHops } from './relation-join-path.js';
 import { ResultHydrator } from './result-hydrator.js';
 import {
@@ -1481,166 +1482,64 @@ export class QueryBuilderImpl<TResult = unknown>
 		resultType: QueryResultType,
 		store: HookStore,
 	): Promise<R> {
-		const startTime = Date.now();
-
-		// 1. Build intent WITHOUT defaultFilters — hooks see raw intent
-		const rawIntent = this.buildIntent(false);
-
-		// 2. Build beforeQuery context
-		const beforeCtx: QueryHookContext = {
+		// Hooks see the raw intent; default filters apply after them (INV-01).
+		return runReadWithHooks<R, TResult>({
+			store,
 			table: this.from,
-			operation: 'select',
-			intent: rawIntent,
+			rawIntent: this.buildIntent(false),
 			resultType,
-			...(this.ctx.schemaName !== undefined && {
-				schemaName: this.ctx.schemaName,
-			}),
-			...(this.ctx.inTransaction && { inTransaction: true }),
-		};
-
-		// 3. Run beforeQuery hooks (FIFO) — may modify intent
-		let intent: QueryIntent;
-		let afterHookCtx: QueryHookContext;
-		try {
-			afterHookCtx = await runBeforeQueryHooks(
-				store.beforeQuery,
-				beforeCtx,
-				this.ctx.onHookError,
-			);
-			intent = afterHookCtx.intent;
-		} catch (error) {
-			// Run onError hooks for beforeQuery failures
-			if (store.onError.length > 0) {
-				const finalError = await runOnErrorHooks(store.onError, {
-					table: this.from,
-					operation: 'select',
-					error: normalizeHookError(error),
-					intent: rawIntent,
-					phase: 'beforeQuery',
-				});
-				throw finalError;
-			}
-			throw error;
-		}
-
-		// 4. Apply defaultFilters AFTER hooks (INV-01: cannot be bypassed)
-		intent = this.applyDefaultFiltersToIntent(intent);
-
-		// 5. Apply relation hints and plan
-		const intentWithHints = this.applyRelationHints(intent);
-		const planOptions: PlanOptions = {
-			...(this.ctx.dialectCapabilities && {
-				dialectCapabilities: this.ctx.dialectCapabilities,
-			}),
-			...this.ctx.planOptionsOverride,
-		};
-
-		const planReport = this.planWithAmbiguityHandling(
-			intentWithHints,
-			planOptions,
-		);
-
-		// 6. Compile and execute
-		const compileOptions: { schemaName?: string; model: ModelIR } = {
-			model: this.ctx.model,
-		};
-		if (this.ctx.schemaName !== undefined) {
-			compileOptions.schemaName = this.ctx.schemaName;
-		}
-
-		const compiled = adapter.compile(planReport, compileOptions);
-
-		let mainResults: TResult[];
-		try {
-			mainResults = (await executeCompiledQuery(
-				adapter,
-				compiled,
-				'all()',
-			)) as TResult[];
-		} catch (error) {
-			if (store.onError.length > 0) {
-				const finalError = await runOnErrorHooks(store.onError, {
-					table: this.from,
-					operation: 'select',
-					error: normalizeHookError(error),
+			schemaName: this.ctx.schemaName,
+			inTransaction: this.ctx.inTransaction,
+			onHookError: this.ctx.onHookError,
+			onObserverError: this.ctx.onObserverError,
+			prepare: (hookedIntent) => {
+				const intent = this.applyDefaultFiltersToIntent(hookedIntent);
+				const planOptions: PlanOptions = {
+					...(this.ctx.dialectCapabilities && {
+						dialectCapabilities: this.ctx.dialectCapabilities,
+					}),
+					...this.ctx.planOptionsOverride,
+				};
+				const planReport = this.planWithAmbiguityHandling(
+					this.applyRelationHints(intent),
+					planOptions,
+				);
+				const compileOptions: { schemaName?: string; model: ModelIR } = {
+					model: this.ctx.model,
+				};
+				if (this.ctx.schemaName !== undefined) {
+					compileOptions.schemaName = this.ctx.schemaName;
+				}
+				const compiled = adapter.compile(planReport, compileOptions);
+				return {
 					intent,
-					phase: 'afterQuery',
 					sql: compiled.sql,
-				});
-				throw finalError;
-			}
-			throw error;
-		}
-
-		// 7. Hydrate
-		const hydrator = new ResultHydrator<TResult>(
-			this.ctx.model,
-			this.from,
-			this.ctx.schemaName,
-			this.withDefaultFilterPlanOptions({}),
-		);
-		hydrator.hydrateIncludes(mainResults, planReport, compiled);
-		if (this.recursiveIncludes.length > 0) {
-			await hydrator.processRecursiveIncludes(
-				mainResults,
-				this.recursiveIncludes,
-				adapter,
-			);
-		}
-
-		// 8. Build afterQuery context with timing + SQL info
-		const duration = Date.now() - startTime;
-		const afterCtx: QueryHookContext = {
-			table: intent.from,
-			operation: 'select',
-			intent,
-			resultType,
-			sql: compiled.sql,
-			parameters: compiled.parameters,
-			duration,
-			...(this.ctx.schemaName !== undefined && {
-				schemaName: this.ctx.schemaName,
-			}),
-			...(this.ctx.inTransaction !== undefined && {
-				inTransaction: this.ctx.inTransaction,
-			}),
-			...(afterHookCtx.correlationId !== undefined && {
-				correlationId: afterHookCtx.correlationId,
-			}),
-		};
-
-		// 9. Run afterQuery hooks (LIFO) — may transform results
-		try {
-			await runAfterQueryObservers(
-				store.afterQueryObservers,
-				afterCtx,
-				mainResults,
-				this.ctx.onObserverError,
-			);
-			// SAFETY: R defaults to TResult[] from callers; afterQuery hooks may
-			// transform the shape, hence the generic.  The double cast bridges
-			// the gap between the concrete TResult[] and the generic R.
-			const finalResults = await runAfterQueryHooks(
-				store.afterQuery,
-				afterCtx,
-				mainResults as unknown as R,
-				this.ctx.onHookError,
-			);
-			return finalResults;
-		} catch (error) {
-			if (store.onError.length > 0) {
-				const finalError = await runOnErrorHooks(store.onError, {
-					table: this.from,
-					operation: 'select',
-					error: normalizeHookError(error),
-					intent,
-					phase: 'afterQuery',
-					sql: compiled.sql,
-				});
-				throw finalError;
-			}
-			throw error;
-		}
+					parameters: compiled.parameters,
+					execute: async () =>
+						(await executeCompiledQuery(
+							adapter,
+							compiled,
+							'all()',
+						)) as TResult[],
+					finish: async (rows) => {
+						const hydrator = new ResultHydrator<TResult>(
+							this.ctx.model,
+							this.from,
+							this.ctx.schemaName,
+							this.withDefaultFilterPlanOptions({}),
+						);
+						hydrator.hydrateIncludes(rows, planReport, compiled);
+						if (this.recursiveIncludes.length > 0) {
+							await hydrator.processRecursiveIncludes(
+								rows,
+								this.recursiveIncludes,
+								adapter,
+							);
+						}
+					},
+				};
+			},
+		});
 	}
 
 	/**
@@ -1870,6 +1769,7 @@ export class QueryBuilderImpl<TResult = unknown>
 			this.ctx.model,
 			this.ctx.adapter,
 			this.ctx.schemaName,
+			this.ctx,
 		);
 	}
 
@@ -1884,6 +1784,7 @@ export class QueryBuilderImpl<TResult = unknown>
 			this.ctx.model,
 			this.ctx.adapter,
 			this.ctx.schemaName,
+			this.ctx,
 		);
 	}
 
@@ -1898,6 +1799,7 @@ export class QueryBuilderImpl<TResult = unknown>
 			this.ctx.model,
 			this.ctx.adapter,
 			this.ctx.schemaName,
+			this.ctx,
 		);
 	}
 
@@ -1912,6 +1814,7 @@ export class QueryBuilderImpl<TResult = unknown>
 			this.ctx.model,
 			this.ctx.adapter,
 			this.ctx.schemaName,
+			this.ctx,
 		);
 	}
 
@@ -1926,6 +1829,7 @@ export class QueryBuilderImpl<TResult = unknown>
 			this.ctx.model,
 			this.ctx.adapter,
 			this.ctx.schemaName,
+			this.ctx,
 		);
 	}
 
@@ -1940,6 +1844,7 @@ export class QueryBuilderImpl<TResult = unknown>
 			this.ctx.model,
 			this.ctx.adapter,
 			this.ctx.schemaName,
+			this.ctx,
 		);
 	}
 

@@ -21,6 +21,16 @@ import type {
 } from '../intent-ast.js';
 import type { ModelIR } from '../model-ir.js';
 import { ExecutionError } from './errors.js';
+import {
+	hasHooks,
+	type QueryResultType,
+	withReentrancyGuard,
+} from './hooks.js';
+import {
+	leftmostOperand,
+	type ReadHookRuntime,
+	runReadWithHooks,
+} from './read-with-hooks.js';
 import { NON_SUBQUERY_BUILDER_BRAND } from './symbols.js';
 import type { QueryBuilder } from './types.js';
 
@@ -102,17 +112,20 @@ export class SetOperationBuilderImpl<TResult = unknown>
 	private readonly model: ModelIR;
 	private readonly adapter: Adapter | undefined;
 	private readonly schemaName: string | undefined;
+	private readonly hooks: ReadHookRuntime | undefined;
 
 	constructor(
 		intent: SetOperationIntent,
 		model: ModelIR,
 		adapter?: Adapter,
 		schemaName?: string,
+		hooks?: ReadHookRuntime,
 	) {
 		this.intent = intent;
 		this.model = model;
 		this.adapter = adapter;
 		this.schemaName = schemaName;
+		this.hooks = hooks;
 	}
 
 	union(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
@@ -157,6 +170,7 @@ export class SetOperationBuilderImpl<TResult = unknown>
 			this.model,
 			this.adapter,
 			this.schemaName,
+			this.hooks,
 		);
 	}
 
@@ -178,17 +192,44 @@ export class SetOperationBuilderImpl<TResult = unknown>
 	}
 
 	async all(): Promise<TResult[]> {
+		return this.read('all');
+	}
+
+	async first(): Promise<TResult | undefined> {
+		const rows = await this.read('first');
+		return rows[0];
+	}
+
+	private async read(resultType: QueryResultType): Promise<TResult[]> {
 		const adapter = this.requireAdapter();
 		const compiled = adapter.compileSetOperation<TResult>(
 			this.intent,
 			this.model,
 		);
-		return executeCompiledQuery(adapter, compiled, 'set operation all()');
-	}
-
-	async first(): Promise<TResult | undefined> {
-		const rows = await this.all();
-		return rows[0];
+		const execute = () =>
+			executeCompiledQuery(adapter, compiled, 'set operation all()');
+		const store = this.hooks?.hookStore;
+		if (store === undefined || !hasHooks(store)) return execute();
+		const operand = leftmostOperand(this.intent);
+		return withReentrancyGuard(store, (s) =>
+			runReadWithHooks<TResult[], TResult>({
+				store: s,
+				table: operand.from,
+				rawIntent: operand,
+				fixed: { statement: this.intent },
+				resultType,
+				schemaName: this.schemaName,
+				inTransaction: this.hooks?.inTransaction,
+				onHookError: this.hooks?.onHookError,
+				onObserverError: this.hooks?.onObserverError,
+				prepare: () => ({
+					intent: operand,
+					sql: compiled.sql,
+					parameters: compiled.parameters,
+					execute,
+				}),
+			}),
+		);
 	}
 
 	private requireAdapter(): Adapter {

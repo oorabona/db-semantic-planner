@@ -190,7 +190,33 @@ const orm = createOrm({ schema: db, adapter: createPgAdapter(pool), hooks });
 | `beforeQuery` | `BeforeQueryHook` | Before the query executes |
 | `observeAfterQuery` | `AfterQueryObserver` | After successful query execution only; cannot replace results |
 | `afterQuery` | `AfterQueryHook` | After successful query execution only |
-| `onError` | `OnErrorHook` | When the query throws (errors bypass `afterQuery`) |
+| `onError` | `OnErrorHook` | When a `beforeQuery` hook throws (phase `beforeQuery`), when the statement's execution fails or when an `afterQuery` hook throws (phase `afterQuery`, with the statement's `sql`); planning, compilation and hydration errors are not routed to it |
+
+Hooks are for cross-cutting observation and adjustment of a statement: logging, metrics, slow-query detection, correlation, and narrowing a read the hook may change. They are not an isolation boundary. A rule that must hold on every read — a tenant, a soft-delete — belongs in [default filters](#pattern-soft-delete-default-where-filter), which apply to every table scan of a read, within their documented scope, opt-outs and refusals.
+
+The context, the statement and the rows a hook receives are read-only. A hook adjusts a read by what it returns; what it writes in place into the objects it receives is not part of the contract, and no protection against such writes is promised.
+
+### Reads that run the query hooks
+
+Each read statement issued from an ORM instance (`orm`, a transaction's `tx`, `withSchema()`) runs the query hooks once:
+
+- fluent `select(...).all()`, `first()` and `exists()`, and `stream()` (`beforeQuery` only);
+- fluent `union`, `unionAll`, `intersect`, `intersectAll`, `except`, `exceptAll` reads (`all()`, `first()`), `withCte(...).query(...).all()` and `recursive(...).all()`, and their `execute()` aliases;
+- NQL `all()`, `first()` and `run()`, for every read shape: a plain read, a read with bindings, a CTE read, a set operation;
+- in an NQL program, each read that executes as its own statement — a binding kept across a later mutation, and the final read — in statement order, inside the program's transaction (`inTransaction: true`); a binding inlined into a later statement does not run them on its own.
+
+`paginate()` runs one sequence for its data read and a second for its count, or only the first when it counts a grouped or joined read through raw SQL. Raw SQL (`orm.raw()`), `selectExpression(...).execute()` and a builder created by `createRawCteBuilder` without an ORM run no query hook.
+
+A `beforeQuery` hook may change the intent of a read compiled from that intent alone: a fluent single-table read, or an NQL read without bindings (not its source: an NQL read is compiled from its text for the source written in it, while a fluent read is planned from its intent on each call). It cannot change the other reads, which carry `ctx.fixed`:
+
+| Read | `ctx.fixed` | Why a hook cannot change it |
+|---|---|---|
+| CTE read (`withCte()`, `recursive()`, NQL `with`) | `true`, with `ctx.statement` | It is compiled from its source into several parts, and a hook can change only one of them. |
+| set operation (fluent or NQL) | `true`, with `ctx.statement` | Same. |
+| NQL read with bindings | `true` | Same. |
+| NQL program read step | `true` | The program has already set its intent and its dependencies. |
+
+What a `beforeQuery` hook returns is ignored when it changes the query of a CTE, set-operation, binding or program-step read, or the source (`from`, `batchValuesSource`) of an NQL read: the change has no effect, no error is raised, and the read executes as compiled. The next hook receives the context the ignored hook received, with only a returned `correlationId` carried. A hook that adjusts reads tests `ctx.fixed` (or `ctx.statement`) first — `if (ctx.fixed) return ctx;` holds for synchronous and `async` hooks alike — and a rule that must hold on every read belongs in default filters. A later major release will turn the ignored change into an error (#1272).
 
 `PgAdapterOptions` (the second argument to `createPgAdapter`) does not accept query callbacks — use ORM-level hooks via `createHookManager()` instead.
 
@@ -242,7 +268,7 @@ const db = schema({ users: { id: 'integer', name: 'string', deletedAt: 'timestam
 const hooks = createHookManager()
   .beforeQuery((ctx) => {
     console.log(`[${ctx.table}] ${ctx.operation} starting`);
-    return ctx; // return ctx (or undefined) to continue; the returned value becomes the new ctx
+    return ctx; // return ctx (or undefined) to continue; the returned value becomes the new ctx (on a read with ctx.fixed, only its correlationId)
   })
   .observeAfterQuery((ctx, results) => {
     console.log(`[${ctx.table}] returned ${Array.isArray(results) ? results.length : 1} row(s) in ${ctx.duration}ms`);
@@ -259,7 +285,7 @@ Observers receive an `unknown` result and cannot replace it; their return values
 
 | Hook | Type | Context | Can transform |
 |------|------|---------|---------------|
-| `beforeQuery` | `BeforeQueryHook` | `QueryHookContext` | Yes — return modified ctx |
+| `beforeQuery` | `BeforeQueryHook` | `QueryHookContext` | Yes — return modified ctx, except on a read with `ctx.fixed` |
 | `observeAfterQuery` | `AfterQueryObserver` | `QueryHookContext` | No |
 | `afterQuery` | `AfterQueryHook` | `QueryHookContext` | Yes — preserve result shape |
 | `beforeMutation` | `BeforeMutationHook` | `MutationHookContext<T>` | Yes — return or edit `data` |
@@ -277,11 +303,13 @@ Shared-memory buffers are outside this observer snapshot contract because `struc
 
 | Field | Available in | Description |
 |-------|-------------|-------------|
-| `table` | both | Root table name |
+| `table` | both | The read's source: its root table, or for a CTE read or a set operation the `from` of `intent`, which can be a CTE or binding name |
 | `operation` | both | Always `'select'` |
-| `intent` | both | Full `QueryIntent` AST |
+| `intent` | both | The read's `QueryIntent`; for a CTE read its outer query, for a set operation its left-most operand |
+| `statement` | both | CTE reads and set operations only: the composed statement (its CTEs, or its operator and operands, with their query-local names); its leaves already carry their default-filter policy |
+| `fixed` | both | `true` on a read a `beforeQuery` hook cannot change |
 | `schemaName` | both | Schema if `withSchema()` was used |
-| `inTransaction` | both | Whether inside `orm.transaction()` |
+| `inTransaction` | both | Whether inside `orm.transaction()` or an NQL program's transaction |
 | `correlationId` | both | Optional value returned by a `beforeQuery` hook |
 | `resultType` | both | `'all'`, `'first'`, or `'exists'` |
 | `sql` | afterQuery only | Compiled SQL string |
@@ -292,9 +320,12 @@ Shared-memory buffers are outside this observer snapshot contract because `struc
 
 | Terminal execution | `resultType` |
 |---|---|
-| `all()` — including a builder modified by `count()` or another aggregate method | `'all'` |
-| `first()` | `'first'` |
+| `all()` — including a builder modified by `count()` or another aggregate method — and NQL `run()` | `'all'` |
+| `first()` (fluent, set operation, NQL) | `'first'` |
 | `exists()` | `'exists'` |
+| a read step of an NQL program other than the final read | `'all'` |
+
+NQL `run()` discards its result: its `afterQuery` hooks receive the rows as read, with an include's transport field (for example `author_posts_json`) in place of the hydrated relation.
 
 Aggregate methods, including `count()`, modify the builder. They are materialized by a terminal such as `all()`; they are not separate terminal result types. This is a breaking type-surface change shipped in the same major version.
 
@@ -361,7 +392,11 @@ void __stampHooks;
 
 ### Concurrency and re-entrancy
 
-Each fluent query terminal, `stream()`, fluent mutation and NQL tag mutation runs its own hooks, including when operations run concurrently on the same ORM. A query or mutation issued from inside a hook — awaited, or scheduled from it with a timer — skips the hooks of the same store, so a hook cannot recurse into itself. Two ORMs created from one manager frozen with `.freeze()` share a store; two ORMs created from the same unfrozen manager each get their own.
+Each fluent query terminal, `stream()`, fluent mutation, NQL read and NQL tag mutation runs its own hooks, including when operations run concurrently on the same ORM. A query or mutation issued from inside a hook — awaited, or scheduled from it with a timer — skips the hooks of the same store, so a hook cannot recurse into itself. Two ORMs created from one manager frozen with `.freeze()` share a store; two ORMs created from the same unfrozen manager each get their own.
+
+A statement that combines builders of two ORM instances runs the hooks of the instance that executes it: the chain's ORM for `withCte()` and `recursive()`, the left-most operand's ORM for a set operation.
+
+Inside a transaction — `orm.transaction()`, or the transaction an NQL program opens — a hook that awaits a read issued through the root ORM, or any ORM on the same pool, needs another pool connection while the transaction holds one. On a pool of one connection it waits forever without `connectionTimeoutMillis`, or fails when that timeout expires (measured with `max: 1`: the transaction never settles; with `max: 2` it does). A read through a `tx` that owns the active transaction scope runs on that transaction's connection; an NQL program does not hand its own transaction adapter to the hook, and inside `orm.transaction()` the parent `tx` does not own the savepoint a `tx.nql` program opens. A query hook that throws on a read inside a transaction — an `afterQuery` included, and a read step of an NQL program — fails that statement, and the transaction rolls back its earlier writes. Code that must never fail a statement belongs in `observeAfterQuery`, whose failures go to `onObserverError` and never reach the statement.
 
 ### NQL tag mutations
 
@@ -426,7 +461,7 @@ if (
 
 ### Lifecycle order
 
-For materializing SELECT terminals (`all()`, `first()`, and `exists()`), hooks fire in this order. Aggregate methods, including `count()`, are builder modifiers materialized by one of those terminals:
+For materializing SELECT terminals (`all()`, `first()`, `exists()`, NQL `run()`), hooks fire in this order, once per read statement. Aggregate methods, including `count()`, are builder modifiers materialized by one of those terminals:
 
 1. ORM `beforeQuery` hooks (in registration order — FIFO)
 2. PostgreSQL executes the query
@@ -437,13 +472,15 @@ For mutations, replace `beforeQuery`/`afterQuery` with `beforeMutation`/`afterMu
 
 `stream()` does not materialize a result and never runs observers or transformers.
 
+When a statement stops, what has run depends on where: a `beforeQuery` that throws stops the hooks after it and nothing executes; a failed execution runs no observer and no `afterQuery`; an `afterQuery` that throws runs after the observers and skips the later `afterQuery` hooks.
+
 ### Pattern: soft-delete default WHERE filter
 
-Use `beforeQuery` to inject a `deletedAt IS NULL` filter on every SELECT without requiring every call site to remember it:
+A soft-delete rule must hold on every read: declare it as a default filter (below). A `beforeQuery` hook can narrow only the reads it may change, so it suits an adjustment that may be skipped on the others. This hook adds `deletedAt IS NULL` to the reads of `posts` it may change, keeping the caller's own condition:
 
 ```typescript
 // doctest: skip — requires real PostgreSQL connection
-import { createHookManager, createOrm, schema } from '@dbsp/core';
+import { and, createHookManager, createOrm, isNull, schema } from '@dbsp/core';
 import { createPgAdapter } from '@dbsp/adapter-pgsql';
 
 const db = schema({
@@ -452,18 +489,19 @@ const db = schema({
 
 const hooks = createHookManager()
   .beforeQuery((ctx) => {
-    // Inject soft-delete filter for posts table
-    if (ctx.table === 'posts') {
-      return {
-        ...ctx,
-        intent: {
-          ...ctx.intent,
-          // WhereIntent is a discriminated union — use the 'null' variant
-          where: { kind: 'null', field: 'deletedAt', operator: 'isNull' },
-        },
-      };
-    }
-    return ctx;
+    // A CTE read, a set operation, an NQL read with bindings or an NQL
+    // program step cannot be changed: leave it as it is.
+    if (ctx.fixed) return ctx;
+    if (ctx.table !== 'posts') return ctx;
+    const received = ctx.intent.where;
+    const notDeleted = isNull('deletedAt');
+    return {
+      ...ctx,
+      intent: {
+        ...ctx.intent,
+        where: received === undefined ? notDeleted : and(received, notDeleted),
+      },
+    };
   });
 
 const orm = createOrm({ schema: db, adapter: createPgAdapter(pool), hooks });
@@ -518,7 +556,7 @@ const hooks = createHookManager()
 // afterQuery hooks fire in reverse: hookC → hookB → hookA
 ```
 
-If a hook returns `undefined`, the previous ctx/results are forwarded unchanged, except that a `beforeMutation` hook's in-place edits of `data` are kept. Each ORM uses a frozen copy of the manager's hooks: a hook registered on the unfrozen manager after `createOrm()` lands in a new manager that the ORM does not use. Attempting to add hooks to a manager frozen with `.freeze()` throws:
+If a hook returns `undefined`, the previous ctx/results are forwarded unchanged, except that a `beforeMutation` hook's in-place edits of `data` are kept. On a read with `ctx.fixed`, the next `beforeQuery` hook receives the read's own context with only the returned `correlationId`. Each ORM uses a frozen copy of the manager's hooks: a hook registered on the unfrozen manager after `createOrm()` lands in a new manager that the ORM does not use. Attempting to add hooks to a manager frozen with `.freeze()` throws:
 `HookManager is frozen — hooks cannot be added after ORM creation.`
 
 ## Authored intent and execution authority

@@ -30,6 +30,7 @@ import { executeCompiledQuery } from '../adapter.js';
 import { isBoundPayload } from '../intent-payload.js';
 import { requireAdapter as requireAdapterUtil } from './builder-utils.js';
 import { InvalidOperationError } from './errors.js';
+import { hasHooks, withReentrancyGuard } from './hooks.js';
 import {
 	type CteChainSource,
 	InsertBuilder,
@@ -37,6 +38,7 @@ import {
 } from './mutation-builders.js';
 import { QueryBuilderImpl } from './query-builder.js';
 import type { QueryBuilder } from './query-builder-types.js';
+import { type ReadHookRuntime, runReadWithHooks } from './read-with-hooks.js';
 import { NON_SUBQUERY_BUILDER_BRAND } from './symbols.js';
 
 // ============================================================================
@@ -169,6 +171,8 @@ type CteChainContext = {
 	readonly model: ModelIR | undefined;
 	readonly select: CteSelectFactory | undefined;
 	readonly mutate: CteMutationFactory | undefined;
+	/** The hooks of the ORM instance whose adapter executes the chain. */
+	readonly hooks: ReadHookRuntime | undefined;
 };
 
 const CLOSING_MUTATION_REASON =
@@ -223,9 +227,10 @@ export class CteBuilder<
 		select?: CteSelectFactory,
 		previous: readonly CteDeclaration[] = [],
 		mutate?: CteMutationFactory,
+		hooks?: ReadHookRuntime,
 	) {
 		this.cteName = name;
-		this.context = { adapter, schemaName, model, select, mutate };
+		this.context = { adapter, schemaName, model, select, mutate, hooks };
 		this.previous = previous;
 	}
 
@@ -327,6 +332,7 @@ export class CteBuilder<
 			this.context.select,
 			declarations,
 			this.context.mutate,
+			this.context.hooks,
 		);
 	}
 
@@ -379,6 +385,7 @@ export class CteBuilder<
 			this.context.adapter,
 			this.context.schemaName,
 			this.context.model,
+			this.context.hooks,
 		);
 	}
 
@@ -485,6 +492,7 @@ export class CteQueryBuilder<TResult = unknown> {
 	private readonly adapter: Adapter | undefined;
 	private readonly schemaName: string | undefined;
 	private readonly model: ModelIR | undefined;
+	private readonly hooks: ReadHookRuntime | undefined;
 
 	constructor(
 		declarations: readonly CteDeclaration[],
@@ -492,12 +500,14 @@ export class CteQueryBuilder<TResult = unknown> {
 		adapter?: Adapter,
 		schemaName?: string,
 		model?: ModelIR,
+		hooks?: ReadHookRuntime,
 	) {
 		this.declarations = declarations;
 		this.outerBuilder = outerBuilder;
 		this.adapter = adapter;
 		this.schemaName = schemaName;
 		this.model = model;
+		this.hooks = hooks;
 	}
 
 	/**
@@ -558,8 +568,31 @@ export class CteQueryBuilder<TResult = unknown> {
 		const compileOptions = this.compileOptions();
 
 		const compiled = adapter.compileCteQuery<TResult>(intent, compileOptions);
-
-		return executeCompiledQuery(adapter, compiled, 'withCte().all()');
+		const execute = () =>
+			executeCompiledQuery(adapter, compiled, 'withCte().all()');
+		// The hooks of the instance whose adapter executes the chain.
+		const hooks = this.hooks;
+		const store = hooks?.hookStore;
+		if (store === undefined || !hasHooks(store)) return execute();
+		return withReentrancyGuard(store, (s) =>
+			runReadWithHooks<TResult[], TResult>({
+				store: s,
+				table: intent.query.from,
+				rawIntent: intent.query,
+				fixed: { statement: intent },
+				resultType: 'all',
+				schemaName: this.schemaName,
+				inTransaction: hooks?.inTransaction,
+				onHookError: hooks?.onHookError,
+				onObserverError: hooks?.onObserverError,
+				prepare: () => ({
+					intent: intent.query,
+					sql: compiled.sql,
+					parameters: compiled.parameters,
+					execute,
+				}),
+			}),
+		);
 	}
 
 	/**

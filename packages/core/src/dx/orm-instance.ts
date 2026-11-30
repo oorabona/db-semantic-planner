@@ -1213,6 +1213,7 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 						return new UpsertBuilder({ table, ...mutationOpts, cteChain });
 					},
 				},
+				queryCtx,
 			);
 		},
 
@@ -1227,6 +1228,7 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 				schemaName,
 				model,
 				defaultFilters,
+				queryCtx,
 			);
 		},
 

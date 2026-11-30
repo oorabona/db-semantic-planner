@@ -387,6 +387,26 @@ projected_authors
 		]);
 	});
 
+	it('gives run() hooks the include transport field and all() hooks the relation', async () => {
+		const adapter = await getTestAdapter();
+		const keys: string[][] = [];
+		const hooks = createHookManager().afterQuery((_ctx, rows) => {
+			keys.push(
+				Object.keys((rows as Record<string, unknown>[])[0] ?? {}).sort(),
+			);
+			return rows;
+		});
+		const orm = createOrm({ schema: blogSchema, adapter, hooks }).withSchema(
+			SCHEMA,
+		);
+		await orm.nql`authors | where id = ${1} | select id, author_posts.*`.all();
+		await orm.nql`authors | where id = ${1} | select id, author_posts.*`.run();
+		expect(keys).toEqual([
+			['author_posts', 'id'],
+			['author_posts_json', 'id'],
+		]);
+	});
+
 	it('executes binding-final hasMany includes as nested arrays', async () => {
 		const pool = await getTestPool();
 		const adapter = await getTestAdapter();
