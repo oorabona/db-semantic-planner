@@ -20,10 +20,12 @@ import {
 	generateMigrationSQL,
 	ReferencedKeyRemovalError,
 	readPgCatalogueIdentity,
+	readPgLedgerAddressChain,
 	renderPgTableReaddressStatements,
 	type SchemaDiff,
 } from '@dbsp/adapter-pgsql';
 import {
+	addressForChange,
 	collectReferencedKeyRemovalConflicts,
 	comparePgDeclaredAdoptionSchema,
 	createPgDeclaredAdoptionStep,
@@ -35,6 +37,7 @@ import type { InProcessProvenPlan } from '@dbsp/core/internal';
 import {
 	acquireTransitionLease,
 	canonicalJsonDigest,
+	projectLedgerChain,
 	transitionPlanDigest,
 	validateNormalizedManagedStepManifest,
 } from '@dbsp/core/internal';
@@ -382,6 +385,9 @@ function getGeneratorPhase(
 			return 15;
 		case 'validate_constraint':
 			return 16;
+		case 'foreign_key_not_enforced':
+		case 'foreign_key_name_mismatch':
+			return 16;
 		case 'enable_rls':
 		case 'disable_rls':
 			return 17;
@@ -594,6 +600,34 @@ export async function runGeneratorPlan(input: {
 					),
 			),
 		};
+		// A blocking foreign-key state refuses the plan with its repair. Changes of a table under a reviewed
+		// replacement were removed above: the replacement wins (it drops the table with the constraint).
+		const blocking = executableDiff.changes.find(
+			(change) =>
+				change.kind === 'foreign_key_not_enforced' ||
+				change.kind === 'foreign_key_name_mismatch',
+		);
+		if (blocking)
+			throw new Error(`generator planning refuses ${blocking.details}`);
+		// A validation acts on an existing constraint: only one the ledger manages.
+		for (const change of executableDiff.changes) {
+			if (change.kind !== 'validate_constraint') continue;
+			const address = addressForChange({ change, database, schema });
+			const projection = projectLedgerChain(
+				await readPgLedgerAddressChain(
+					pool,
+					{ scope: 'schema', schema },
+					address,
+				),
+			);
+			if (
+				projection.kind !== 'projected-ledger-chain' ||
+				projection.stableState !== 'managed'
+			)
+				throw new Error(
+					`generator planning refuses validate_constraint for foreign key ${address.name} on ${change.table}: dbsp does not manage it`,
+				);
+		}
 		const phaseOrderedChanges = [...executableDiff.changes].sort(
 			(left, right) =>
 				getGeneratorPhase(left.kind) - getGeneratorPhase(right.kind),

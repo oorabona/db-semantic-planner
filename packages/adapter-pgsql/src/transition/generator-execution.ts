@@ -36,10 +36,11 @@ import {
 	type GeneratedPostconditionSession,
 	withGeneratedPostconditionSession,
 } from '../ddl/generated-postcondition-verifier.js';
-import { modelForDeclaredAdoption } from '../ddl/live-diff.js';
+import {
+	comparePgDeclaredAdoptionSchema,
+	modelForDeclaredAdoption,
+} from '../ddl/live-diff.js';
 import { pgDeclaredSequenceAdoptionDeclaration } from '../ddl/managed-step-manifest.js';
-import { compareSchemata } from '../ddl/schema-diff.js';
-import { createPgAdapter } from '../pgsql-adapter.js';
 import {
 	executePgDeclaredAdoption,
 	preflightPgDeclaredAdoption,
@@ -199,14 +200,22 @@ function validateAtomicCreationGroup(
 	return undefined;
 }
 
-/** Adoption uses the established schema differ; it has no bespoke comparator. */
+/**
+ * Adoption uses the declared-adoption comparison of the other adoption paths, on
+ * the executor the admission hands over, so it reads the live foreign-key facts.
+ */
 async function adoptionShapeMatches(
-	pool: Pool,
+	executor: TransitionJournalQueryable,
 	schema: string,
 	shape: TableIR,
 ): Promise<boolean> {
-	const live = await createPgAdapter(pool).introspect({ schema });
-	const diff = compareSchemata(modelForDeclaredAdoption(shape), live);
+	const diff = await comparePgDeclaredAdoptionSchema({
+		executor: executor as Pool | PoolClient,
+		model: modelForDeclaredAdoption(shape),
+		schema,
+		// The recorded shape is physical; the adapter's default casing keeps it as is.
+		dbCasing: 'preserve',
+	});
 	return !diff.changes.some((change) => change.table === shape.name);
 }
 
@@ -1211,11 +1220,7 @@ export async function executeGeneratorPlan(input: {
 					input.verifyDeclaredAdoptionShape
 						? input.verifyDeclaredAdoptionShape(executor, step)
 						: lifecycle.kind === 'adoption'
-							? adoptionShapeMatches(
-									adoptionPool!,
-									input.schema,
-									lifecycle.shape,
-								)
+							? adoptionShapeMatches(executor, input.schema, lifecycle.shape)
 							: Promise.resolve(false),
 			});
 			if (preflight.outcome !== 'ready' && preflight.outcome !== 'no-op')
@@ -1325,11 +1330,7 @@ export async function executeGeneratorPlan(input: {
 						input.verifyDeclaredAdoptionShape
 							? input.verifyDeclaredAdoptionShape(executor, step)
 							: lifecycle.kind === 'adoption'
-								? adoptionShapeMatches(
-										adoptionPool!,
-										input.schema,
-										lifecycle.shape,
-									)
+								? adoptionShapeMatches(executor, input.schema, lifecycle.shape)
 								: Promise.resolve(false),
 					...(input.observer === undefined ? {} : { observer: input.observer }),
 				});

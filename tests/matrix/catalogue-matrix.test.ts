@@ -1,4 +1,5 @@
 import {
+	createPgAdapter,
 	generatedPostconditionForChange,
 	type SchemaChange,
 	verifyGeneratedCheckPostcondition,
@@ -532,6 +533,33 @@ matrixDescribe(matrixSuiteName, () => {
 				),
 			).rejects.toThrow('could not read a complete projection');
 			fault.assertFiredOnce();
+		},
+	);
+	matrixProof(
+		'introspects foreign-key facts beside an unchanged IR',
+		async () => {
+			await withMatrixClient(undefined, async (client) => {
+				await client.query(
+					`CREATE TABLE ${schema}.fk_facts_parent (id integer PRIMARY KEY); CREATE TABLE ${schema}.fk_facts_child (id integer PRIMARY KEY, parent_id integer); ALTER TABLE ${schema}.fk_facts_child ADD CONSTRAINT fk_facts_not_valid FOREIGN KEY (parent_id) REFERENCES ${schema}.fk_facts_parent (id) NOT VALID`,
+				);
+			});
+			const model = await createPgAdapter(livePool()).introspect({ schema });
+			expect(model.getTable('fk_facts_child')?.foreignKeys).toEqual([
+				{
+					columns: ['parent_id'],
+					references: { table: 'fk_facts_parent', columns: ['id'] },
+				},
+			]);
+			expect(model.foreignKeyFacts).toEqual([
+				{
+					table: 'fk_facts_child',
+					name: 'fk_facts_not_valid',
+					columns: ['parent_id'],
+					references: { table: 'fk_facts_parent', columns: ['id'] },
+					notValid: true,
+					notEnforced: false,
+				},
+			]);
 		},
 	);
 });

@@ -581,6 +581,77 @@ describe('assertNoRepeatedExpressionSurfaceDrift', () => {
 });
 
 describe('comparePgDatabaseSchema', () => {
+	it('refuses a live comparison whose examined foreign keys lack catalogue facts', async () => {
+		const parent = makeTable({ name: 'parent' });
+		const kept = {
+			columns: ['parent_id'],
+			references: { table: 'parent', columns: ['id'] },
+		};
+		const dropped = {
+			columns: ['other_id'],
+			references: { table: 'parent', columns: ['id'] },
+		};
+		const child = (foreignKeys: TableIR['foreignKeys']) =>
+			makeTable({
+				name: 'child',
+				columns: [makeCol('id'), makeCol('parent_id'), makeCol('other_id')],
+				foreignKeys,
+			});
+		const live = (foreignKeyFacts?: readonly Record<string, unknown>[]) => {
+			const model = makeModel([parent, child([kept, dropped])]);
+			const scratch = {
+				executeRaw: vi.fn(async () => [{ schemas: ['public'] }]),
+				transaction: vi.fn(
+					async (fn: (scope: PgsqlCanonicalizationScope) => Promise<unknown>) =>
+						fn(scratch as unknown as PgsqlCanonicalizationScope),
+				),
+			};
+			return {
+				introspect: vi.fn(async () =>
+					foreignKeyFacts === undefined
+						? model
+						: Object.assign(model, { foreignKeyFacts }),
+				),
+				withScratchScope: vi.fn(
+					async (fn: (scope: PgsqlCanonicalizationScope) => Promise<unknown>) =>
+						fn(scratch as unknown as PgsqlCanonicalizationScope),
+				),
+			} as unknown as PgAdapter;
+		};
+		const desired = makeModel([parent, child([kept])]);
+		const fact = (name: string, columns: readonly string[]) => ({
+			table: 'child',
+			name,
+			columns,
+			references: { table: 'parent', columns: ['id'] },
+			notValid: false,
+			notEnforced: false,
+		});
+
+		await expect(comparePgDatabaseSchema(live(), desired)).rejects.toThrow(
+			'live schema comparison has no catalogue facts for foreign key parent_id on child',
+		);
+		await expect(
+			comparePgDatabaseSchema(
+				live([fact('fk_child_parent_id', ['parent_id'])]),
+				desired,
+			),
+		).rejects.toThrow(
+			'live schema comparison has no catalogue facts for foreign key other_id on child',
+		);
+		await expect(
+			comparePgDatabaseSchema(
+				live([
+					fact('fk_child_parent_id', ['parent_id']),
+					fact('fk_child_other_id', ['other_id']),
+				]),
+				desired,
+			),
+		).resolves.toMatchObject({
+			changes: [expect.objectContaining({ kind: 'drop_foreign_key' })],
+		});
+	});
+
 	it('uses a supplied physical adoption snapshot without recreating it', async () => {
 		const physical = createPgPhysicalModel({
 			mode: 'physical',
@@ -1090,6 +1161,66 @@ describe('comparePgDatabaseSchema', () => {
 			]),
 		});
 		expect(compared.changes).toEqual([]);
+	});
+
+	it('keeps a declared index paired with the external index it consumed', async () => {
+		const compared = await comparePgDeclaredAdoptionSchema({
+			executor: new FakeLiveDiffPool(
+				new FakeLiveDiffClient(
+					'',
+					false,
+					[
+						{
+							table_name: 'legacy_orders',
+							column_name: 'id',
+							data_type: 'integer',
+							udt_name: 'int4',
+							is_nullable: 'NO',
+							column_default: null,
+							collation_name: null,
+							is_identity: 'NO',
+							identity_generation: null,
+						},
+					],
+					[],
+					[
+						{
+							index_name: 'idx_legacy_orders_id',
+							table_name: 'legacy_orders',
+							columns: ['id'],
+							include_columns: null,
+							expressions_text: null,
+							opclass_names: null,
+							opclass_cols: null,
+							is_unique: false,
+							is_valid: true,
+							is_ready: true,
+							method: 'btree',
+							predicate: null,
+							reloptions: null,
+						},
+					],
+				),
+			),
+			model: makeModel([
+				makeTable({
+					name: 'legacy_orders',
+					indexes: [{ name: 'declared_id_index', columns: ['id'] }],
+				}),
+			]),
+			schema: 'public',
+			dbCasing: 'preserve',
+			externalIndexMask: new Set([
+				JSON.stringify(['legacy_orders', 'idx_legacy_orders_id']),
+			]),
+		});
+		expect(compared.matches?.indexes).toEqual([
+			{
+				table: 'legacy_orders',
+				declared: expect.objectContaining({ name: 'declared_id_index' }),
+				live: expect.objectContaining({ name: 'idx_legacy_orders_id' }),
+			},
+		]);
 	});
 
 	it('refuses an executor that is neither a pool nor a checked-out client', async () => {

@@ -451,6 +451,87 @@ describe('handleSchemaDiff', () => {
 		).rejects.toThrow('Not connected');
 	});
 
+	it('lists the foreign-key diagnostics without SQL and renders a validation with the real renderers', async () => {
+		const actual = await vi.importActual<typeof import('@dbsp/adapter-pgsql')>(
+			'@dbsp/adapter-pgsql',
+		);
+		vi.mocked(generateMigrationSQL).mockImplementation(
+			actual.generateMigrationSQL,
+		);
+		vi.mocked(generateDownSQL).mockImplementation(actual.generateDownSQL);
+		givenLoadedSchema();
+		vi.mocked(getConnectionInfo).mockReturnValue({
+			database: 'app',
+			host: 'localhost',
+			port: 5432,
+			user: 'app',
+			schema: 'tenant_1',
+			transport: 'tls',
+		});
+		const fk = {
+			name: 'fk_users_parent_id',
+			columns: ['parent_id'],
+			references: { table: 'parents', columns: ['id'] },
+		};
+		const diagnostic = (
+			kind: 'foreign_key_not_enforced' | 'foreign_key_name_mismatch',
+		) =>
+			({
+				kind,
+				table: 'users',
+				destructive: false,
+				details: `foreign key live_fk on users: ${kind}`,
+				meta: {
+					fk,
+					liveName: 'live_fk',
+					declaredName: 'fk_users_parent_id',
+					repair:
+						'ALTER TABLE "tenant_1"."users" RENAME CONSTRAINT "live_fk" TO "fk_users_parent_id"',
+				},
+			}) as const;
+		const diffOf = (changes: SchemaDiff['changes']) => ({
+			...emptyDiff,
+			changes,
+			summary: {
+				...emptyDiff.summary,
+				constraints: { added: 0, dropped: 0, altered: changes.length },
+			},
+		});
+
+		for (const kind of [
+			'foreign_key_not_enforced',
+			'foreign_key_name_mismatch',
+		] as const) {
+			const change = diagnostic(kind);
+			const result = await handleSchemaDiff(
+				{ connectionId: 'test-conn', schemaPath: '/project' },
+				comparisonReturning(diffOf([change]), 'tenant_1'),
+			);
+			expect(result.changes).toEqual([change]);
+			expect(result.upSQL).toEqual([]);
+			expect(result.downSQL).toEqual([]);
+		}
+
+		const validation = await handleSchemaDiff(
+			{ connectionId: 'test-conn', schemaPath: '/project' },
+			comparisonReturning(
+				diffOf([
+					{
+						kind: 'validate_constraint',
+						table: 'users',
+						destructive: false,
+						details: 'Validate FK constraint fk_users_parent_id',
+						meta: { fk },
+					},
+				]),
+				'tenant_1',
+			),
+		);
+		expect(validation.upSQL).toEqual([
+			'ALTER TABLE "tenant_1"."users" VALIDATE CONSTRAINT "fk_users_parent_id";',
+		]);
+	});
+
 	it('does not generate SQL for an empty diff', async () => {
 		givenLoadedSchema();
 

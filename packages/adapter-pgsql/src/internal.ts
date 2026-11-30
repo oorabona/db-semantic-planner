@@ -20,6 +20,7 @@ export {
 	type PgAdoptionComparisonExecutor,
 } from './ddl/live-diff.js';
 export {
+	addressForChange,
 	createPgDeclaredAdoptionStep,
 	createPgDeclaredSequenceAdoptionStep,
 	pgDeclaredAdoptionDeclaration,

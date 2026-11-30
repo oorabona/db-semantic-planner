@@ -1,39 +1,19 @@
-import { spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { runPgReinitializePreflight } from '@dbsp/adapter-pgsql';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createSchema, dropSchema, getTestPool } from './testkit/index.js';
+import {
+	CliFixtures,
+	executeCli as execute,
+	quoteIdent,
+} from './testkit/cli.js';
+import { createSchema, getTestPool } from './testkit/index.js';
 
-const schemas: string[] = [];
-const directories: string[] = [];
-const repositoryRoot = fileURLToPath(new URL('../../', import.meta.url));
-
-function testSchema(): string {
-	return `cli_migrate_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
-}
-
-function quoteIdent(value: string): string {
-	return `"${value.replaceAll('"', '""')}"`;
-}
+const fixtures = new CliFixtures('cli_migrate');
 
 function readOnlyDatabaseUrl(databaseUrl: string): string {
 	const url = new URL(databaseUrl);
 	url.searchParams.set('options', '-c default_transaction_read_only=on');
 	return url.toString();
-}
-
-function execute(directory: string, args: readonly string[]) {
-	const cliPath = fileURLToPath(
-		new URL('../../packages/cli/src/index.ts', import.meta.url),
-	);
-	return spawnSync(process.execPath, ['--import', 'tsx', cliPath, ...args], {
-		cwd: directory,
-		encoding: 'utf8',
-		env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: undefined },
-	});
 }
 
 function schemaSource(includeExtraIndex = false): string {
@@ -62,37 +42,11 @@ export default { ...base, model: new ModelIRImpl(new Map([['declared_table', { n
 `;
 }
 
-async function prepared() {
-	const databaseUrl = process.env.DATABASE_URL;
-	if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
-	const schema = testSchema();
-	const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-migrate-'));
-	const pool = await getTestPool();
-	schemas.push(schema);
-	directories.push(directory);
-	await createSchema(schema);
-	await runPgReinitializePreflight({
-		pool,
-		schemas: [schema],
-		declarations: {
-			version: 1,
-			digest: `cli-migrate-${schema}`,
-			declarations: [],
-		},
-		writeAdoptionFile: async () => {},
-	});
-	const schemaFile = join(directory, 'schema.ts');
-	await writeFile(schemaFile, schemaSource(), 'utf8');
-	return { databaseUrl, directory, pool, schema, schemaFile };
+function prepared() {
+	return fixtures.prepared(schemaSource());
 }
 
-afterEach(async () => {
-	const pool = await getTestPool();
-	for (const schema of schemas.splice(0)) await dropSchema(schema);
-	for (const directory of directories.splice(0))
-		await rm(directory, { recursive: true, force: true });
-	await pool.query('RESET search_path');
-});
+afterEach(() => fixtures.cleanup());
 
 describe('dbsp migrate CLI convergence', { concurrent: false }, () => {
 	it('creates related tables, the declared index and foreign key, then reports no drift', async () => {
@@ -143,11 +97,9 @@ describe('dbsp migrate CLI convergence', { concurrent: false }, () => {
 	it('refuses an uninitialized ledger before creating declared tables', async () => {
 		const databaseUrl = process.env.DATABASE_URL;
 		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
-		const schema = testSchema();
-		const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-migrate-'));
+		const schema = fixtures.schemaName();
+		const directory = await fixtures.directory();
 		const pool = await getTestPool();
-		schemas.push(schema);
-		directories.push(directory);
 		await createSchema(schema);
 		await writeFile(join(directory, 'schema.ts'), schemaSource(), 'utf8');
 		const completed = execute(directory, [

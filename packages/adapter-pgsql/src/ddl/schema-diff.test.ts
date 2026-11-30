@@ -26,6 +26,7 @@ import {
 	compareSchemata,
 	ExpressionCanonicalizationUnavailableError,
 	indexComparisonKey,
+	type LiveForeignKeyFact,
 	type SchemaChange,
 } from './schema-diff.js';
 
@@ -5559,5 +5560,398 @@ describe('compareSchemata with Capabilities (CAPS-003)', () => {
 		const diff = compareSchemata(schema, db, { dialectCapabilities: caps });
 		const commentChanges = diff.changes.filter((c) => c.kind === 'add_comment');
 		expect(commentChanges).toHaveLength(0);
+	});
+});
+
+// ============================================================================
+// Live foreign-key facts and matches
+// ============================================================================
+
+describe('live foreign-key facts and matches', () => {
+	const parent = makeTable({
+		name: 'parent',
+		columns: [makeCol({ name: 'id', type: 'integer' })],
+	});
+	const childColumns = [
+		makeCol({ name: 'id', type: 'integer' }),
+		makeCol({ name: 'parent_id', type: 'integer' }),
+	];
+	const toParent = (overrides: Partial<ForeignKeyIR> = {}): ForeignKeyIR => ({
+		columns: ['parent_id'],
+		references: { table: 'parent', columns: ['id'] },
+		...overrides,
+	});
+	const fact = (
+		table: string,
+		name: string,
+		state: { notValid?: boolean; notEnforced?: boolean } = {},
+	): LiveForeignKeyFact => ({
+		table,
+		name,
+		columns: ['parent_id'],
+		references: { table: 'parent', columns: ['id'] },
+		notValid: state.notValid ?? false,
+		notEnforced: state.notEnforced ?? false,
+	});
+
+	it('binds each table its own fact for one key, so only the NOT VALID one plans a validation', () => {
+		const declared = makeModel([
+			parent,
+			makeTable({
+				name: 'a',
+				columns: childColumns,
+				foreignKeys: [toParent({ name: 'a_fk' })],
+			}),
+			makeTable({
+				name: 'b',
+				columns: childColumns,
+				foreignKeys: [toParent({ name: 'b_fk' })],
+			}),
+		]);
+		const diff = compareSchemata(declared, declared, {
+			schema: 'app',
+			liveForeignKeyFacts: [
+				fact('a', 'a_fk', { notValid: true }),
+				fact('b', 'b_fk'),
+			],
+		});
+		expect(diff.changes.map((change) => [change.kind, change.table])).toEqual([
+			['validate_constraint', 'a'],
+		]);
+	});
+
+	it('attaches the retained occurrence fact when two live foreign keys share one key', () => {
+		const declared = makeModel([
+			parent,
+			makeTable({
+				name: 'child',
+				columns: childColumns,
+				foreignKeys: [toParent({ name: 'z_fk' })],
+			}),
+		]);
+		const live = makeModel([
+			parent,
+			makeTable({
+				name: 'child',
+				columns: childColumns,
+				foreignKeys: [toParent({ name: 'a_fk' }), toParent({ name: 'z_fk' })],
+			}),
+		]);
+		const diff = compareSchemata(declared, live, {
+			schema: 'app',
+			liveForeignKeyFacts: [
+				fact('child', 'a_fk'),
+				fact('child', 'z_fk', { notValid: true }),
+			],
+		});
+		expect(diff.matches?.foreignKeys.map((pair) => pair.liveFacts)).toEqual([
+			fact('child', 'z_fk', { notValid: true }),
+		]);
+		expect(diff.changes.map((change) => change.kind)).toEqual([
+			'validate_constraint',
+		]);
+		expect(() =>
+			compareSchemata(declared, live, {
+				schema: 'app',
+				liveForeignKeyFacts: [fact('child', 'a_fk')],
+			}),
+		).toThrow(
+			'live schema comparison has no catalogue facts for foreign key parent_id on child',
+		);
+	});
+
+	it('does not match a composite declaration with a single column whose name holds the separators', () => {
+		const columns = ['a', 'b', 'a,b'].map((name) =>
+			makeCol({ name, type: 'integer' }),
+		);
+		const target = makeTable({
+			name: 'parent',
+			columns: ['x', 'y', 'x,y'].map((name) =>
+				makeCol({ name, type: 'integer' }),
+			),
+		});
+		const diff = compareSchemata(
+			makeModel([
+				target,
+				makeTable({
+					name: 'child',
+					columns,
+					foreignKeys: [
+						{
+							columns: ['a', 'b'],
+							references: { table: 'parent', columns: ['x', 'y'] },
+						},
+					],
+				}),
+			]),
+			makeModel([
+				target,
+				makeTable({
+					name: 'child',
+					columns,
+					foreignKeys: [
+						{
+							columns: ['a,b'],
+							references: { table: 'parent', columns: ['x,y'] },
+						},
+					],
+				}),
+			]),
+		);
+		expect(changeKinds(diff.changes)).toEqual([
+			'add_foreign_key',
+			'drop_foreign_key',
+		]);
+	});
+
+	it('records each declared foreign key and index with the live one it consumed, in declared order', () => {
+		const columns = [
+			makeCol({ name: 'id', type: 'integer' }),
+			makeCol({ name: 'p', type: 'integer' }),
+			makeCol({ name: 'q', type: 'integer' }),
+			makeCol({ name: 'r', type: 'integer' }),
+			makeCol({ name: 'c', type: 'integer' }),
+		];
+		const fkP: ForeignKeyIR = {
+			name: 'fk_p',
+			columns: ['p'],
+			references: { table: 'parent', columns: ['id'] },
+		};
+		const fkQ: ForeignKeyIR = {
+			name: 'fk_q',
+			columns: ['q'],
+			references: { table: 'parent', columns: ['id'] },
+		};
+		const fkR: ForeignKeyIR = {
+			name: 'fk_r',
+			columns: ['r'],
+			references: { table: 'parent', columns: ['id'] },
+		};
+		const first: IndexIR = { name: 'declared_first', columns: ['c'] };
+		const second: IndexIR = { name: 'declared_second', columns: ['c'] };
+		const liveOne: IndexIR = { name: 'live_one', columns: ['c'] };
+		const liveTwo: IndexIR = { name: 'live_two', columns: ['c'] };
+		const autoP: IndexIR = { name: 'live_auto_p', columns: ['p'] };
+		const diff = compareSchemata(
+			makeModel([
+				parent,
+				makeTable({
+					name: 'child',
+					columns,
+					foreignKeys: [fkQ, fkP, fkR],
+					indexes: [first, second],
+				}),
+			]),
+			makeModel([
+				parent,
+				makeTable({
+					name: 'child',
+					columns,
+					foreignKeys: [fkP, fkQ],
+					indexes: [autoP, liveOne, liveTwo],
+				}),
+			]),
+		);
+		expect(diff.matches).toEqual({
+			foreignKeys: [
+				{ table: 'child', declared: fkQ, live: fkQ },
+				{ table: 'child', declared: fkP, live: fkP },
+			],
+			indexes: [
+				{ table: 'child', declared: first, live: liveOne },
+				{ table: 'child', declared: second, live: liveTwo },
+			],
+		});
+		expect(changeKinds(diff.changes)).toEqual(['add_foreign_key']);
+	});
+
+	it('pairs a declared index with the auto-unique live index it consumes', () => {
+		const columns = [
+			makeCol({ name: 'id', type: 'integer' }),
+			makeCol({ name: 'email', unique: true }),
+		];
+		const declared: IndexIR = {
+			name: 'users_email_unique',
+			columns: ['email'],
+			unique: true,
+		};
+		const live: IndexIR = {
+			name: 'users_email_key',
+			columns: ['email'],
+			unique: true,
+		};
+		const diff = compareSchemata(
+			makeModel([makeTable({ name: 'users', columns, indexes: [declared] })]),
+			makeModel([makeTable({ name: 'users', columns, indexes: [live] })]),
+		);
+		expect(diff.matches?.indexes).toEqual([{ table: 'users', declared, live }]);
+	});
+
+	for (const { label, schema, declaredSchema, expected } of [
+		{
+			label: 'keys a reference to the compared schema as local',
+			schema: 'app' as string | undefined,
+			declaredSchema: 'app',
+			expected: [] as string[],
+		},
+		{
+			label: 'keeps a reference to another schema qualified',
+			schema: 'app' as string | undefined,
+			declaredSchema: 'other',
+			expected: ['add_foreign_key', 'drop_foreign_key'],
+		},
+		{
+			label: 'keys a reference to public as local with no compared schema',
+			schema: undefined,
+			declaredSchema: 'public',
+			expected: [] as string[],
+		},
+	])
+		it(label, () => {
+			const table = (references: ForeignKeyIR['references']) =>
+				makeTable({
+					name: 'child',
+					columns: childColumns,
+					foreignKeys: [{ columns: ['parent_id'], references }],
+				});
+			const diff = compareSchemata(
+				makeModel([
+					parent,
+					table({ schema: declaredSchema, table: 'parent', columns: ['id'] }),
+				]),
+				makeModel([parent, table({ table: 'parent', columns: ['id'] })]),
+				schema === undefined ? {} : { schema },
+			);
+			expect(changeKinds(diff.changes)).toEqual(expected);
+		});
+
+	it('emits only the alter when a NOT VALID foreign key also changes its actions, live and model-to-model', () => {
+		const declared = makeModel([
+			parent,
+			makeTable({
+				name: 'child',
+				columns: childColumns,
+				foreignKeys: [toParent({ name: 'child_fk', onDelete: 'CASCADE' })],
+			}),
+		]);
+		const live = makeModel([
+			parent,
+			makeTable({
+				name: 'child',
+				columns: childColumns,
+				foreignKeys: [toParent({ name: 'child_fk', notValid: true })],
+			}),
+		]);
+		expect(changeKinds(compareSchemata(declared, live).changes)).toEqual([
+			'alter_foreign_key',
+		]);
+		expect(
+			changeKinds(
+				compareSchemata(declared, live, {
+					schema: 'app',
+					liveForeignKeyFacts: [fact('child', 'child_fk', { notValid: true })],
+				}).changes,
+			),
+		).toEqual(['alter_foreign_key']);
+	});
+
+	it('emits only the NOT ENFORCED diagnostic when the actions also differ', () => {
+		const declared = makeModel([
+			parent,
+			makeTable({
+				name: 'child',
+				columns: childColumns,
+				foreignKeys: [toParent({ name: 'child_fk', onDelete: 'CASCADE' })],
+			}),
+		]);
+		const live = makeModel([
+			parent,
+			makeTable({
+				name: 'child',
+				columns: childColumns,
+				foreignKeys: [toParent({ name: 'child_fk', notValid: true })],
+			}),
+		]);
+		const diff = compareSchemata(declared, live, {
+			schema: 'app',
+			liveForeignKeyFacts: [
+				fact('child', 'child_fk', { notValid: true, notEnforced: true }),
+			],
+		});
+		expect(diff.changes).toEqual([
+			{
+				kind: 'foreign_key_not_enforced',
+				table: 'child',
+				destructive: false,
+				details:
+					'foreign key child_fk on child: it is NOT ENFORCED; remove the rows that break it, then run ALTER TABLE "app"."child" ALTER CONSTRAINT "child_fk" ENFORCED',
+				meta: {
+					fk: toParent({ name: 'child_fk', onDelete: 'CASCADE' }),
+					liveName: 'child_fk',
+					declaredName: 'child_fk',
+					repair:
+						'ALTER TABLE "app"."child" ALTER CONSTRAINT "child_fk" ENFORCED',
+				},
+			},
+		]);
+	});
+
+	it('reports a renamed NOT VALID foreign key instead of validating it', () => {
+		const declared = makeModel([
+			parent,
+			makeTable({
+				name: 'child',
+				columns: childColumns,
+				foreignKeys: [toParent()],
+			}),
+		]);
+		const diff = compareSchemata(declared, declared, {
+			schema: 'app',
+			liveForeignKeyFacts: [fact('child', 'renamed "fk', { notValid: true })],
+		});
+		expect(diff.changes).toEqual([
+			{
+				kind: 'foreign_key_name_mismatch',
+				table: 'child',
+				destructive: false,
+				details:
+					'foreign key renamed "fk on child: it is named renamed "fk, not fk_child_parent_id; rename it with ALTER TABLE "app"."child" RENAME CONSTRAINT "renamed ""fk" TO "fk_child_parent_id"',
+				meta: {
+					fk: toParent(),
+					liveName: 'renamed "fk',
+					declaredName: 'fk_child_parent_id',
+					repair:
+						'ALTER TABLE "app"."child" RENAME CONSTRAINT "renamed ""fk" TO "fk_child_parent_id"',
+				},
+			},
+		]);
+	});
+
+	it('refuses two declarations of one key, model-to-model and live', () => {
+		const declared = makeModel([
+			parent,
+			makeTable({
+				name: 'child',
+				columns: childColumns,
+				foreignKeys: [
+					toParent({ name: 'fk_one' }),
+					toParent({
+						name: 'fk_two',
+						references: { schema: 'app', table: 'parent', columns: ['id'] },
+					}),
+				],
+			}),
+		]);
+		const message =
+			'schema comparison refuses table child: foreign keys fk_one and fk_two declare the same columns and reference';
+		expect(() =>
+			compareSchemata(declared, declared, { schema: 'app' }),
+		).toThrow(message);
+		expect(() =>
+			compareSchemata(declared, declared, {
+				schema: 'app',
+				liveForeignKeyFacts: [],
+			}),
+		).toThrow(message);
 	});
 });

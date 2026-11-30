@@ -80,6 +80,12 @@ export interface IntrospectedModelIR extends ModelIR {
 	readonly hierarchies: readonly DetectedHierarchy[];
 	readonly introspectedAt: Date;
 	readonly warnings: readonly string[];
+	/**
+	 * The live foreign keys' catalogue facts (name, validity, enforcement), read by the same statement as the IR and
+	 * kept beside it; one entry per root constraint of the schema, in catalogue order, before table filters. Always
+	 * filled by this introspection; a live comparison refuses a model without it.
+	 */
+	readonly foreignKeyFacts?: readonly PgLiveForeignKeyFact[];
 }
 
 // ============================================================================
@@ -136,6 +142,81 @@ interface RawForeignKey {
 	update_rule: string;
 	is_deferrable: string;
 	initially_deferred: string;
+	not_valid: boolean;
+	enforced: boolean;
+}
+
+/** Catalogue facts of a live foreign key, kept off the IR (`notEnforced` is read where the server has `conenforced`). */
+export interface PgLiveForeignKeyFact {
+	readonly table: string;
+	readonly name: string;
+	readonly columns: readonly string[];
+	readonly references: {
+		readonly schema?: string;
+		readonly table: string;
+		readonly columns: readonly string[];
+	};
+	readonly notValid: boolean;
+	readonly notEnforced: boolean;
+}
+
+/** The foreign-key facts the catalogue read that produced this model returned, if any. */
+export function pgLiveForeignKeyFacts(
+	model: object,
+): readonly PgLiveForeignKeyFact[] | undefined {
+	return (
+		model as { readonly foreignKeyFacts?: readonly PgLiveForeignKeyFact[] }
+	).foreignKeyFacts;
+}
+
+function liveForeignKeyFacts(
+	rows: readonly RawForeignKey[],
+	schema: string,
+): readonly PgLiveForeignKeyFact[] {
+	const byConstraint = new Map<
+		string,
+		{
+			table: string;
+			name: string;
+			columns: string[];
+			targetSchema: string;
+			target: string;
+			refs: string[];
+			notValid: boolean;
+			notEnforced: boolean;
+		}
+	>();
+	for (const row of rows) {
+		const key = JSON.stringify([row.source_table, row.constraint_name]);
+		const entry = byConstraint.get(key);
+		if (entry) {
+			entry.columns.push(row.source_column);
+			entry.refs.push(row.target_column);
+			continue;
+		}
+		byConstraint.set(key, {
+			table: row.source_table,
+			name: row.constraint_name,
+			columns: [row.source_column],
+			targetSchema: row.target_schema,
+			target: row.target_table,
+			refs: [row.target_column],
+			notValid: row.not_valid === true,
+			notEnforced: row.enforced === false,
+		});
+	}
+	return [...byConstraint.values()].map((entry) => ({
+		table: entry.table,
+		name: entry.name,
+		columns: entry.columns,
+		references: {
+			...(entry.targetSchema === schema ? {} : { schema: entry.targetSchema }),
+			table: entry.target,
+			columns: entry.refs,
+		},
+		notValid: entry.notValid,
+		notEnforced: entry.notEnforced,
+	}));
 }
 
 interface RawIndex {
@@ -382,7 +463,9 @@ async function queryAllCatalogs(
 			     ELSE 'NO ACTION'
 			   END AS update_rule,
 			   CASE WHEN c.condeferrable THEN 'YES' ELSE 'NO' END AS is_deferrable,
-			   CASE WHEN c.condeferred THEN 'YES' ELSE 'NO' END AS initially_deferred
+			   CASE WHEN c.condeferred THEN 'YES' ELSE 'NO' END AS initially_deferred,
+			   NOT c.convalidated AS not_valid,
+			   COALESCE((to_jsonb(c) ->> 'conenforced')::boolean, true) AS enforced
 			 FROM pg_constraint c
 			 JOIN pg_class source_rel ON source_rel.oid = c.conrelid
 			 JOIN pg_namespace source_ns ON source_ns.oid = source_rel.relnamespace
@@ -1495,6 +1578,8 @@ export async function introspectWithExecutor(
 	);
 
 	return Object.assign(modelIR, {
+		// Beside the IR, as an own enumerable field, so a spread of the result keeps it.
+		foreignKeyFacts: liveForeignKeyFacts(raw.fks, schema),
 		hierarchies,
 		introspectedAt: new Date(),
 		warnings,

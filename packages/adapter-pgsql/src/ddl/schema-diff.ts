@@ -35,7 +35,10 @@ import {
 	stripDbTypeSchema,
 } from '../db-type.js';
 import { identityNaming, type NamingPlugin } from '../naming-plugin.js';
-import { createPgPhysicalModel } from '../physical-model/index.js';
+import {
+	createPgPhysicalModel,
+	pgForeignKeyName,
+} from '../physical-model/index.js';
 import {
 	LegacySequenceNameError,
 	physicalizeDeclaredSequences,
@@ -77,6 +80,9 @@ export type ChangeKind =
 	| 'drop_foreign_key'
 	| 'alter_foreign_key'
 	| 'validate_constraint'
+	// Diagnostic-only foreign-key states: they render no SQL and refuse to plan
+	| 'foreign_key_not_enforced'
+	| 'foreign_key_name_mismatch'
 	// Indexes
 	| 'create_index'
 	| 'drop_index'
@@ -135,15 +141,53 @@ export interface SchemaDiff {
 	readonly changes: readonly SchemaChange[];
 	readonly hasDestructive: boolean;
 	readonly summary: DiffSummary;
+	/**
+	 * What a live comparison consumed: the live foreign key and index each declaration matched, with the live foreign
+	 * key's catalogue facts. Absent on a hand-built diff; no decision depends on reading it.
+	 */
+	readonly matches?: SchemaDiffMatches;
+}
+
+export interface SchemaDiffMatches {
+	readonly foreignKeys: readonly {
+		readonly table: string;
+		readonly declared: ForeignKeyIR;
+		readonly live: ForeignKeyIR;
+		readonly liveFacts?: LiveForeignKeyFact;
+	}[];
+	readonly indexes: readonly {
+		readonly table: string;
+		readonly declared: IndexIR;
+		readonly live: IndexIR;
+	}[];
 }
 
 // ============================================================================
 // Options
 // ============================================================================
 
+/** Catalogue facts of a live foreign key, read beside the introspected IR. */
+export interface LiveForeignKeyFact {
+	readonly table: string;
+	readonly name: string;
+	readonly columns: readonly string[];
+	readonly references: {
+		readonly schema?: string;
+		readonly table: string;
+		readonly columns: readonly string[];
+	};
+	readonly notValid: boolean;
+	readonly notEnforced: boolean;
+}
+
 export interface CompareSchemataOptions {
 	/** Internal compatibility metadata; public physical-model comparison owns schema. */
 	readonly schema?: string;
+	/**
+	 * Facts of the live foreign keys, from the introspection's catalogue read. Present makes the comparison live:
+	 * every live foreign key it examines must then have its fact.
+	 */
+	readonly liveForeignKeyFacts?: readonly LiveForeignKeyFact[];
 	/** Internal callers must already pass physical names; this value is ignored. */
 	dbCasing?: DbCasing;
 	/** Authored standalone-sequence names retained by the physical-model boundary. */
@@ -258,6 +302,14 @@ export function compareSchemata(
 	 */
 	const sup = (flag: boolean | undefined) => !caps || flag === true;
 	const supportsCheckConstraints = sup(caps?.supportsDDLCheckConstraints);
+	const fkMatches: {
+		table: string;
+		declared: ForeignKeyIR;
+		live: ForeignKeyIR;
+		liveFacts?: LiveForeignKeyFact;
+	}[] = [];
+	const indexMatches: { table: string; declared: IndexIR; live: IndexIR }[] =
+		[];
 
 	if (options?.requireExpressionCanonicalization) {
 		assertNoExpressionSurfaces(schema, db, {
@@ -484,8 +536,15 @@ export function compareSchemata(
 		const dbTable = dbTables.get(name)!;
 		compareColumns(schemaTable, dbTable, changes);
 		comparePrimaryKeys(schemaTable, dbTable, changes);
-		compareForeignKeys(schemaTable, dbTable, changes);
-		compareIndexes(schemaTable, dbTable, changes);
+		compareForeignKeys(
+			schemaTable,
+			dbTable,
+			changes,
+			options?.schema,
+			fkMatches,
+			options?.liveForeignKeyFacts,
+		);
+		compareIndexes(schemaTable, dbTable, changes, indexMatches);
 		if (supportsCheckConstraints) {
 			compareCheckConstraints(schemaTable, dbTable, changes);
 		}
@@ -530,6 +589,7 @@ export function compareSchemata(
 		changes: annotatedChanges,
 		hasDestructive: annotatedChanges.some((c) => c.destructive),
 		summary: buildSummary(annotatedChanges),
+		matches: { foreignKeys: fkMatches, indexes: indexMatches },
 	};
 }
 
@@ -547,8 +607,7 @@ function annotateReferencedKeyRemovals(
 			for (const foreignKey of referencingTable.foreignKeys) {
 				if (
 					foreignKey.references.table !== removal.table ||
-					(foreignKey.references.schema !== undefined &&
-						foreignKey.references.schema !== comparedSchema) ||
+					!isLocalReference(foreignKey.references, comparedSchema) ||
 					!sameColumnSet(foreignKey.references.columns, removal.keyColumns)
 				)
 					continue;
@@ -1122,13 +1181,55 @@ function compareForeignKeys(
 	schema: TableIR,
 	db: TableIR,
 	changes: SchemaChange[],
+	comparedSchema: string | undefined,
+	fkMatches: {
+		table: string;
+		declared: ForeignKeyIR;
+		live: ForeignKeyIR;
+		liveFacts?: LiveForeignKeyFact;
+	}[],
+	liveFacts: readonly LiveForeignKeyFact[] | undefined,
 ): void {
 	const schemaFKs = schema.foreignKeys;
 	const dbFKs = db.foreignKeys;
 
-	// Build a key for each FK: "localCols→targetTable(targetCols)"
-	const schemaFKMap = new Map(schemaFKs.map((fk) => [fkKey(fk), fk]));
-	const dbFKMap = new Map(dbFKs.map((fk) => [fkKey(fk), fk]));
+	const schemaFKMap = new Map<string, ForeignKeyIR>();
+	for (const fk of schemaFKs) {
+		const key = fkKey(fk, comparedSchema);
+		const earlier = schemaFKMap.get(key);
+		// One key per declaration: a second one would silently hide the first.
+		if (earlier !== undefined)
+			throw new Error(
+				`schema comparison refuses table ${schema.name}: foreign keys ${earlier.name ?? `(${earlier.columns.join(', ')})`} and ${fk.name ?? `(${fk.columns.join(', ')})`} declare the same columns and reference`,
+			);
+		schemaFKMap.set(key, fk);
+	}
+	// Facts bind to live occurrences before the map keeps one occurrence per key: both follow the catalogue order.
+	const tableFacts = (liveFacts ?? []).filter((fact) => fact.table === db.name);
+	const usedFacts = new Set<LiveForeignKeyFact>();
+	const dbFKMap = new Map<
+		string,
+		{ readonly fk: ForeignKeyIR; readonly facts?: LiveForeignKeyFact }
+	>();
+	for (const fk of dbFKs) {
+		const key = fkKey(fk, comparedSchema);
+		const facts = tableFacts.find(
+			(fact) =>
+				!usedFacts.has(fact) &&
+				fkKey(
+					{ columns: fact.columns, references: fact.references },
+					comparedSchema,
+				) === key,
+		);
+		if (facts !== undefined) usedFacts.add(facts);
+		dbFKMap.set(key, facts === undefined ? { fk } : { fk, facts });
+	}
+	if (liveFacts !== undefined)
+		for (const { fk, facts } of dbFKMap.values())
+			if (facts === undefined)
+				throw new Error(
+					`live schema comparison has no catalogue facts for foreign key ${fk.columns.join(', ')} on ${db.name}`,
+				);
 
 	// FKs in schema but not in DB → add
 	for (const [key, fk] of schemaFKMap) {
@@ -1142,18 +1243,61 @@ function compareForeignKeys(
 			});
 		} else {
 			// FK exists in both — check onDelete, onUpdate, deferred, and notValid
-			const dbFK = dbFKMap.get(key)!;
+			const { fk: dbFK, facts } = dbFKMap.get(key)!;
+			fkMatches.push({
+				table: schema.name,
+				declared: fk,
+				live: dbFK,
+				...(facts === undefined ? {} : { liveFacts: facts }),
+			});
 			const schemaOnDelete = fk.onDelete ?? 'NO ACTION';
 			const dbOnDelete = dbFK.onDelete ?? 'NO ACTION';
 			const schemaOnUpdate = fk.onUpdate ?? 'NO ACTION';
 			const dbOnUpdate = dbFK.onUpdate ?? 'NO ACTION';
 			const schemaDeferred = fk.deferred ?? false;
 			const dbDeferred = dbFK.deferred ?? false;
-			if (
+			const alterNeeded =
 				schemaOnDelete !== dbOnDelete ||
 				schemaOnUpdate !== dbOnUpdate ||
-				schemaDeferred !== dbDeferred
+				schemaDeferred !== dbDeferred;
+			const dbNotValid = facts?.notValid ?? dbFK.notValid ?? false;
+			const schemaNotValid = fk.notValid ?? false;
+			const validationNeeded = dbNotValid && !schemaNotValid && !alterNeeded;
+			const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
+			const qualified = `${quote(comparedSchema ?? 'public')}.${quote(schema.name)}`;
+			const declaredName = fk.name ?? pgForeignKeyName(schema.name, fk.columns);
+			// A blocking state is a diagnostic change that renders no SQL and replaces any DDL for the pair.
+			if (facts?.notEnforced === true) {
+				changes.push({
+					kind: 'foreign_key_not_enforced',
+					table: schema.name,
+					destructive: false,
+					details: `foreign key ${facts.name} on ${schema.name}: it is NOT ENFORCED; remove the rows that break it, then run ALTER TABLE ${qualified} ALTER CONSTRAINT ${quote(facts.name)} ENFORCED`,
+					meta: {
+						fk,
+						liveName: facts.name,
+						declaredName,
+						repair: `ALTER TABLE ${qualified} ALTER CONSTRAINT ${quote(facts.name)} ENFORCED`,
+					},
+				});
+			} else if (
+				facts !== undefined &&
+				facts.name !== declaredName &&
+				(alterNeeded || validationNeeded)
 			) {
+				changes.push({
+					kind: 'foreign_key_name_mismatch',
+					table: schema.name,
+					destructive: false,
+					details: `foreign key ${facts.name} on ${schema.name}: it is named ${facts.name}, not ${declaredName}; rename it with ALTER TABLE ${qualified} RENAME CONSTRAINT ${quote(facts.name)} TO ${quote(declaredName)}`,
+					meta: {
+						fk,
+						liveName: facts.name,
+						declaredName,
+						repair: `ALTER TABLE ${qualified} RENAME CONSTRAINT ${quote(facts.name)} TO ${quote(declaredName)}`,
+					},
+				});
+			} else if (alterNeeded) {
 				changes.push({
 					kind: 'alter_foreign_key',
 					table: schema.name,
@@ -1161,11 +1305,7 @@ function compareForeignKeys(
 					details: `Alter FK (${fk.columns.join(', ')}) — onDelete/onUpdate/deferred changed`,
 					meta: { fk, previousOnDelete: dbOnDelete, oldFk: dbFK },
 				});
-			}
-			// notValid: true in DB but false/undefined in schema → emit validate_constraint
-			const dbNotValid = dbFK.notValid ?? false;
-			const schemaNotValid = fk.notValid ?? false;
-			if (dbNotValid && !schemaNotValid) {
+			} else if (validationNeeded) {
 				changes.push({
 					kind: 'validate_constraint',
 					table: schema.name,
@@ -1178,7 +1318,7 @@ function compareForeignKeys(
 	}
 
 	// FKs in DB but not in schema → drop
-	for (const [key, fk] of dbFKMap) {
+	for (const [key, { fk }] of dbFKMap) {
 		if (!schemaFKMap.has(key)) {
 			changes.push({
 				kind: 'drop_foreign_key',
@@ -1191,8 +1331,30 @@ function compareForeignKeys(
 	}
 }
 
-function fkKey(fk: ForeignKeyIR): string {
-	return `${fk.columns.join(',')}→${fk.references.schema ?? ''}.${fk.references.table}(${fk.references.columns.join(',')})`;
+/** Whether a foreign-key reference targets the compared schema: no schema, or that schema (default `public`). */
+export function isLocalReference(
+	references: { readonly schema?: string | undefined },
+	comparedSchema: string | undefined,
+): boolean {
+	return (
+		references.schema === undefined ||
+		references.schema === (comparedSchema ?? 'public')
+	);
+}
+
+function fkKey(
+	fk: Pick<ForeignKeyIR, 'columns' | 'references'>,
+	comparedSchema: string | undefined,
+): string {
+	// A structured key: column names containing separators cannot collide.
+	return JSON.stringify([
+		isLocalReference(fk.references, comparedSchema)
+			? null
+			: fk.references.schema,
+		fk.columns,
+		fk.references.table,
+		fk.references.columns,
+	]);
 }
 
 // ============================================================================
@@ -1203,6 +1365,7 @@ function compareIndexes(
 	schema: TableIR,
 	db: TableIR,
 	changes: SchemaChange[],
+	indexMatches: { table: string; declared: IndexIR; live: IndexIR }[],
 ): void {
 	// Build the set of FK auto-index keys using the pre-#830 emission rule.
 	// These indexes are managed automatically — they should never trigger index
@@ -1295,6 +1458,11 @@ function compareIndexes(
 			});
 		} else {
 			dbIndex.matched = true;
+			indexMatches.push({
+				table: schema.name,
+				declared: idx,
+				live: dbIndex.index,
+			});
 		}
 	}
 
