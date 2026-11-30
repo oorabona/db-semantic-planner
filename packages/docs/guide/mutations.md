@@ -477,12 +477,46 @@ if (
 }
 ```
 
-- **The source is a batch.** A table name, a table ref or a query passed to `.from()` is refused: a table or a query is not an insert source. `.values()` and `.from()` cannot both be given.
+- **The source is a batch, or inside a `withCte` chain a CTE name of the chain, with `{ columns }`.** A table name, a table ref or a query passed to `.from()` is refused: a table or a query is not an insert source; name a query with `withCte(name).as(query)`. `.values()` and `.from()` cannot both be given.
 - **Columns.** The inserted columns are the batch's columns (plus `ord` with `{ ordinality: true }`), or the `columns` option of `.from(batch, { columns })`, in the order the INSERT lists them. A batch holds only the inserted columns, and each batch column's declared type matches its target column's type: aliases are equal (`integer`, `int4`, `pg_catalog.int4`), and a modifier, when the batch gives one, must be the target's (`vector` and `vector(3)` fit a `vector(3)` column, `vector(4)` does not). A bare `char` or `bit` means width 1, so it does not fit a `char(5)` or `bit(4)` column; write the width. A custom type is declared as the model renders it (schema-qualified when the model qualifies it). The batch's declared type is the read's explicit cast, so a value longer than a declared `varchar(10)` or `char(5)` is truncated by PostgreSQL before the insert. A target column of an array type is refused.
-- **The read.** `.where()` keeps the batch rows it matches; successive calls combine with AND. The batch is read as the same `orm.from(batch)` read would be: a subquery in `.where()` keeps its table's default filter. Query hooks (`beforeQuery`) do not run for this embedded read.
+- **A CTE source.** In the callback of `orm.withCte(…).query()`, `db.insert(table)` and `db.upsert(table)` read a CTE of the chain with `.from(name, { columns })` ([Named queries with `withCte`](./subqueries#named-queries-with-withcte)). `columns` is required: the INSERT lists them, and the CTE is read as `db.select(name).columns(columns)` reads it, so under `snake_case` a camelCase name is read at its physical label. Until the outputs of a CTE are taken from its compiled SQL (#1237), two bounds apply. A joined column or an expression with no alias in the body cannot be listed: give it an alias (`exprRef('n.postId').as('postId')`). A body over a CTE that selects the same field twice is refused: drop the duplicate or alias the outputs apart. Likewise, `columns([])` in a body over a CTE does not keep that CTE's `snake_case` labels: omit `.columns([])` there.
+
+  ```typescript
+  import { createOrm, eq, schema } from '@dbsp/core';
+  import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+  const library = schema({
+    posts: { id: { type: 'integer', primaryKey: true }, score: 'integer', title: 'text' },
+    archive: { id: { type: 'integer', primaryKey: true }, score: 'integer', title: 'text' },
+  });
+  const orm = createOrm({ schema: library, adapter: createPgCompileOnlyAdapter() });
+
+  // Copy the posts scored 0 into archive, keeping an archived row on conflict.
+  const { sql: chainSql, parameters } = orm
+    .withCte('fresh')
+    .as(orm.select('posts').columns(['id', 'score', 'title']).where(eq('score', 0)))
+    .query((db) =>
+      db
+        .upsert('archive')
+        .from('fresh', { columns: ['id', 'score', 'title'] })
+        .onConflict(['id'])
+        .doNothing(),
+    )
+    .dump();
+
+  if (
+    chainSql !==
+      'INSERT INTO archive (id, score, title) WITH fresh AS (SELECT posts.id, posts.score, posts.title FROM posts WHERE posts.score = $1) SELECT fresh.id, fresh.score, fresh.title FROM fresh ON CONFLICT (id) DO NOTHING' ||
+    JSON.stringify(parameters) !== '[0]'
+  ) {
+    throw new Error('the chain upsert did not compile as documented');
+  }
+  ```
+
+- **The read.** `.where()` keeps the source rows it matches; successive calls combine with AND. The batch is read as the same `orm.from(batch)` read would be: a subquery in `.where()` keeps its table's default filter. Query hooks (`beforeQuery`) do not run for this embedded read.
 - **Conflicts.** `.onConflict()`, `.onConflictConstraint()`, `.doUpdate(set?, where?)` and `.doNothing()` work as with `.values()`, and the conflict action follows the mutation contract (no ambient default filter). `doUpdate()` without a set assigns, from `excluded`, the inserted columns that are not conflict columns, or every inserted column under a constraint target, the primary key included.
-- **Limits.** `maxBatchSize` refuses a batch with more rows than the limit, as it refuses more `.values()` rows. A batch with no rows, arrays of unequal length, an array cell outside a json/jsonb column (an array cell gives one JSON value only there), a `box`/`geometry`/`geography` column, a binary cell outside a `bytea` column, or a cell that customises its serialisation is refused; use `.values()` for those. A batch aliased like a model table is refused: give it another alias. A composite-typed target column is not supported (#1225).
-- **Hooks.** `beforeMutation` hooks see `operation: 'insert_select'` or `'upsert_select'` with no rewritable `data`, under the hook contract of every mutation.
+- **Limits.** `maxBatchSize` refuses a batch with more rows than the limit, as it refuses more `.values()` rows, and is refused with a CTE source, whose rows are not known when it compiles. An unnest CTE's column type is inferred from its first non-null value (an integer gives `int4`, another number `float8`, a bigint `int8`, a string `text`, a boolean `bool`, an object `jsonb`, an empty or all-null column `text`), and PostgreSQL then assigns it to the target column: it refuses a value with no assignment conversion (`text` into `integer`) and applies one that exists (`float8` into `integer` rounds); give the CTE a typed body instead. A batch with no rows, arrays of unequal length, an array cell outside a json/jsonb column (an array cell gives one JSON value only there), a `box`/`geometry`/`geography` column, a binary cell outside a `bytea` column, or a cell that customises its serialisation is refused; use `.values()` for those. A batch aliased like a model table is refused: give it another alias. A composite-typed target column is not supported (#1225).
+- **Hooks.** `beforeMutation` hooks see `operation: 'insert_select'` or `'upsert_select'` with no rewritable `data`, under the hook contract of every mutation. With a CTE source, the intent's `ctes` list, each CTE and each unnest CTE's arrays are frozen copies taken when the statement is issued; the cells themselves (a JSON object) are not copied.
 
 ## Safety Rules
 

@@ -1202,6 +1202,17 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 				schemaName,
 				model,
 				(from) => new QueryBuilderImpl(queryCtx, from, relationHints),
+				[],
+				{
+					insert: (table, cteChain) => {
+						validateIdentifier(table, 'table');
+						return new InsertBuilder({ table, ...mutationOpts, cteChain });
+					},
+					upsert: (table, cteChain) => {
+						validateIdentifier(table, 'table');
+						return new UpsertBuilder({ table, ...mutationOpts, cteChain });
+					},
+				},
 			);
 		},
 

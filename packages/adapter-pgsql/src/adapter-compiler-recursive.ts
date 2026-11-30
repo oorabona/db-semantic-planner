@@ -92,6 +92,13 @@ import { validateIdentifier } from './validate.js';
 
 type CteProjectionRegistry = ReadonlyMap<string, ProjectionEnvelope>;
 
+/** Observes a CTE query's plans before they are compiled. */
+export type CtePlanCheck = (
+	report: PlanReport,
+	/** The simple body's CTE name; undefined for the outer query. */
+	cteName: string | undefined,
+) => void;
+
 function withBindingProjectionScope(
 	deps: AdapterCompilerDeps,
 	bindingNames: AdapterCompilerDeps['bindingNames'],
@@ -176,7 +183,7 @@ export function issuedReadPlan(
 	return { filters: entry.filters };
 }
 
-function createPlanReportForCteQuery(
+export function createPlanReportForCteQuery(
 	query: QueryIntent,
 	deps: AdapterCompilerDeps,
 	hasRegisteredSource = false,
@@ -438,13 +445,17 @@ function compileQueryEnvelope(
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
 	registry: CteProjectionRegistry,
+	checkPlan?: CtePlanCheck,
+	cteName?: string,
 ): ProjectionEnvelope {
 	const registeredSource = getRegisteredProjection(registry, query.from);
-	const compiled = compileSelectEnvelope(
-		createPlanReportForCteQuery(query, deps, registeredSource !== undefined),
-		options,
+	const report = createPlanReportForCteQuery(
+		query,
 		deps,
+		registeredSource !== undefined,
 	);
+	checkPlan?.(report, cteName);
+	const compiled = compileSelectEnvelope(report, options, deps);
 	if (registeredSource) {
 		return projectCteQueryEnvelope(
 			registeredSource,
@@ -863,11 +874,16 @@ export function compileCteQuery<T = unknown>(
 	);
 }
 
-function compileCteQueryEnvelope<T = unknown>(
+export function compileCteQueryEnvelope<T = unknown>(
 	intent: CteQueryIntent,
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
 	initialProjectionByName?: CteProjectionRegistry,
+	/**
+	 * Sees the plan of each simple body (with its CTE's name) and of the outer
+	 * query (with none) before it is compiled.
+	 */
+	checkPlan?: CtePlanCheck,
 ): ProjectionEnvelope<T> {
 	// schemaName precedence (options > adapter ctor) is resolved in PgAdapter.buildCompileDeps; deps.schemaName is authoritative here
 	const state = createCompilerState();
@@ -941,6 +957,8 @@ function compileCteQueryEnvelope<T = unknown>(
 				options,
 				visibleCteDeps,
 				cteProjectionByName,
+				checkPlan,
+				cte.name,
 			);
 			assertRelationalOutput(innerCompiled.hydrationPlan, 'Relational bodies');
 			cteNodes.push(
@@ -980,12 +998,14 @@ function compileCteQueryEnvelope<T = unknown>(
 		cteProjectionByName,
 		intent.query.from,
 	);
+	const outerPlan = createPlanReportForCteQuery(
+		intent.query,
+		visibleCteDeps,
+		outerRegisteredSource !== undefined,
+	);
+	checkPlan?.(outerPlan, undefined);
 	const outerCompiled = compileSelectEnvelope(
-		createPlanReportForCteQuery(
-			intent.query,
-			visibleCteDeps,
-			outerRegisteredSource !== undefined,
-		),
+		outerPlan,
 		options,
 		{
 			...visibleCteDeps,

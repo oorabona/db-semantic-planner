@@ -43,6 +43,7 @@ import { isParamIntent, RangeAllocator } from '@dbsp/types';
 import type { Node, OnConflictClause } from '@pgsql/types';
 import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
 import {
+	compileCteQueryEnvelope,
 	createPlanReportForQuery,
 	issuedReadPlan,
 } from './adapter-compiler-recursive.js';
@@ -1908,10 +1909,17 @@ type SelectMutationIntent = InsertSelectIntent | UpsertSelectIntent;
 
 /** The checked batch read of a select-form insert or upsert. */
 export type PreparedBatchSelect = {
-	/** The plan that is compiled as the statement's body. */
-	readonly report: PlanReport;
-	/** The batch rows (the arrays' common length). */
+	/** The plan that is compiled as the statement's body (a batch source). */
+	readonly report: PlanReport | undefined;
+	/** The batch rows (the arrays' common length); 0 for a CTE source. */
 	readonly rows: number;
+	/** The inserted columns, in the order the body's SELECT lists them. */
+	readonly columns: readonly string[];
+	/** The compiled `WITH … SELECT` of a CTE source and its parameters (#1212). */
+	readonly cteSource?: {
+		readonly ast: Node;
+		readonly parameters: readonly unknown[];
+	};
 };
 
 /** Read properties a batch read may carry besides its root and projection. */
@@ -2010,6 +2018,8 @@ export function prepareBatchSelect(
 ): PreparedBatchSelect {
 	const label = intent.type;
 	const fail = (text: string) => new InvalidOperationError(operation, text);
+	if (intent.ctes !== undefined)
+		return prepareCteSelect(operation, intent, options, deps);
 	const issued = issuedReadPlan(
 		intent.select,
 		deps.bindingNames,
@@ -2066,14 +2076,15 @@ export function prepareBatchSelect(
 
 	// The projection: the inserted columns, in order, nothing else.
 	const projection = read.select;
+	const insertedColumns = intent.columns;
 	if (
 		projection?.type !== 'fields' ||
 		projection.fields.length === 0 ||
-		intent.columns.length === 0
+		insertedColumns.length === 0
 	)
 		throw fail(`${label} needs the select to list the inserted columns`);
 	const seenColumns = new Set<string>();
-	for (const column of intent.columns) {
+	for (const column of insertedColumns) {
 		if (seenColumns.has(column))
 			throw fail(`${label} columns name '${column}' twice`);
 		seenColumns.add(column);
@@ -2082,14 +2093,14 @@ export function prepareBatchSelect(
 				`column '${column}' is not a column of the batch '${bv.alias}'`,
 			);
 	}
-	if (projection.fields.length !== intent.columns.length)
+	if (projection.fields.length !== insertedColumns.length)
 		throw fail(
-			`${label} select lists ${projection.fields.length} fields for ${intent.columns.length} inserted columns`,
+			`${label} select lists ${projection.fields.length} fields for ${insertedColumns.length} inserted columns`,
 		);
 	projection.fields.forEach((field, index) => {
-		if (field !== intent.columns[index])
+		if (field !== insertedColumns[index])
 			throw fail(
-				`${label} select field '${field}' is not the inserted column '${intent.columns[index]}' at position ${index + 1}`,
+				`${label} select field '${field}' is not the inserted column '${insertedColumns[index]}' at position ${index + 1}`,
 			);
 	});
 
@@ -2199,7 +2210,171 @@ export function prepareBatchSelect(
 				);
 		}
 	});
-	return { report, rows };
+	return { report, rows, columns: insertedColumns };
+}
+
+/**
+ * Check and compile a select-form intent that ends a `withCte` chain (#1212).
+ * Its read is rooted at one of the chain's CTEs, lists exactly `columns`, in
+ * order, and carries nothing else but a where; the checks run on the plan
+ * that is compiled. The chain and the read are compiled as `WITH … SELECT`,
+ * the INSERT's body.
+ */
+function prepareCteSelect(
+	operation: 'insert' | 'upsert',
+	intent: SelectMutationIntent,
+	options: CompileOptions | undefined,
+	deps: AdapterCompilerDeps,
+): PreparedBatchSelect {
+	const label = intent.type;
+	const fail = (text: string) => new InvalidOperationError(operation, text);
+	const ctes = intent.ctes ?? [];
+	const names = new Set<string>();
+	for (const cte of ctes) {
+		if (names.has(cte.name))
+			throw fail(`${label} declares the CTE '${cte.name}' twice`);
+		names.add(cte.name);
+		const kind = (cte as { kind: string }).kind;
+		if (kind !== 'unnestCte' && kind !== 'simpleCte')
+			throw fail(
+				`${label} CTE '${cte.name}' is a '${kind}'; a chain insert takes unnestCte and simpleCte`,
+			);
+		if (cte.kind === 'unnestCte') {
+			const values = Object.values(cte.columns);
+			if (values.length === 0)
+				throw fail(`${label} CTE '${cte.name}' has no columns`);
+			if (!values.every((column) => Array.isArray(column)))
+				throw fail(
+					`${label} CTE '${cte.name}' has a column that is not an array`,
+				);
+			const lengths = values.map((column) => column.length);
+			if (lengths.some((length) => length !== lengths[0]))
+				throw fail(
+					`${label} CTE '${cte.name}' has columns of unequal length (${lengths.join(', ')})`,
+				);
+		}
+	}
+	if (options?.maxBatchSize !== undefined)
+		throw fail(
+			'maxBatchSize applies to values() rows or a batch source; a CTE source has no row count when compiled',
+		);
+	const checkRead = (read: QueryIntent | undefined): QueryIntent => {
+		const columns = intent.columns;
+		if (
+			read === undefined ||
+			read.type !== 'select' ||
+			read.batchValuesSource !== undefined ||
+			!names.has(read.from)
+		)
+			throw fail(`${label} reads one CTE of its chain, with a where`);
+		for (const key of Reflect.ownKeys(read))
+			if (
+				typeof key === 'string' &&
+				!BATCH_SELECT_PROPERTIES.has(key) &&
+				presentProperty(Reflect.get(read, key))
+			)
+				throw fail(`${label} reads one CTE of its chain, with a where`);
+		const fields = read.select?.type === 'fields' ? read.select.fields : [];
+		if (fields.length !== columns.length)
+			throw fail(
+				`${label} select lists ${fields.length} fields for ${columns.length} inserted columns`,
+			);
+		fields.forEach((field, index) => {
+			if (field !== columns[index])
+				throw fail(
+					`${label} select field '${typeof field === 'string' ? field : 'expression'}' is not the inserted column '${columns[index]}' at position ${index + 1}`,
+				);
+		});
+		return read;
+	};
+	const columns = intent.columns;
+	if (columns.length === 0)
+		throw fail(`${label} columns must name at least one column`);
+	const seen = new Set<string>();
+	for (const column of columns) {
+		if (seen.has(column)) throw fail(`${label} columns name '${column}' twice`);
+		seen.add(column);
+	}
+	checkRead(intent.select);
+	let planned = false;
+	const compiled = compileCteQueryEnvelope(
+		{ kind: 'cteQuery', ctes, query: intent.select },
+		options,
+		deps,
+		undefined,
+		(report, cteName) => {
+			// The checks run on the plans that are compiled.
+			const read = report.executableIntent ?? report.intent;
+			if (cteName !== undefined) {
+				if (read?.batchValuesSource !== undefined)
+					throw fail(
+						`${label} CTE '${cteName}' reads a batch; insert a batch with from(batch)`,
+					);
+				return;
+			}
+			checkRead(read);
+			planned = true;
+		},
+	);
+	if (!planned) throw fail(`${label} read was not planned`);
+	const ast = requireStatementAst(compiled, `the read of ${label}`);
+	refuseLockOnCte(operation, ast, [...names]);
+	const cteSource = { ast, parameters: compiled.parameters };
+	return { report: undefined, rows: 0, columns: intent.columns, cteSource };
+}
+
+/**
+ * Refuse a lock on a SELECT, nested ones included, whose FROM names a CTE
+ * visible there: each body sees the CTEs declared before it, the outer read
+ * every CTE. PostgreSQL does not lock a CTE's source rows (`subqueries.md`).
+ */
+function refuseLockOnCte(
+	operation: 'insert' | 'upsert',
+	ast: Node,
+	names: readonly string[],
+): void {
+	const select = (ast as { SelectStmt?: Record<string, unknown> }).SelectStmt;
+	const withCtes = ((select?.withClause as { ctes?: unknown[] } | undefined)
+		?.ctes ?? []) as { CommonTableExpr?: { ctequery?: unknown } }[];
+	const visit = (node: unknown, visible: ReadonlySet<string>): void => {
+		if (node === null || typeof node !== 'object') return;
+		if (Array.isArray(node)) {
+			for (const item of node) visit(item, visible);
+			return;
+		}
+		const stmt = (node as { SelectStmt?: Record<string, unknown> }).SelectStmt;
+		if (stmt !== undefined) {
+			const locked = Array.isArray(stmt.lockingClause)
+				? stmt.lockingClause.length > 0
+				: false;
+			// The FROM's root: its first item, through the left side of joins.
+			let root = (stmt.fromClause as unknown[] | undefined)?.[0] as
+				| {
+						RangeVar?: { relname?: string; schemaname?: string };
+						JoinExpr?: { larg?: unknown };
+				  }
+				| undefined;
+			while (root?.JoinExpr !== undefined)
+				root = root.JoinExpr.larg as typeof root;
+			const range = root?.RangeVar;
+			const reads =
+				range !== undefined &&
+				range.schemaname === undefined &&
+				range.relname !== undefined &&
+				visible.has(range.relname);
+			if (locked && reads)
+				throw new InvalidOperationError(
+					operation,
+					'a lock on a CTE read does not lock its source rows; put the lock in the body that reads the table',
+				);
+		}
+		for (const [key, value] of Object.entries(node))
+			if (key !== 'withClause') visit(value, visible);
+	};
+	withCtes.forEach((cte, index) => {
+		visit(cte.CommonTableExpr?.ctequery, new Set(names.slice(0, index)));
+	});
+	visit(ast, new Set(names));
 }
 
 /**
@@ -2215,16 +2390,22 @@ function compileSelectMutation(
 	deps: AdapterCompilerDeps,
 ): CompiledQuery {
 	const operation = intent.type === 'insert_select' ? 'insert' : 'upsert';
-	const source = compileSelectEnvelope(prepared.report, options, deps);
-	const selectAst = requireStatementAst(
-		source,
-		`the batch read of ${intent.type}`,
-	);
+	// A chain's WITH stays in the source SELECT, out of the conflict clause's
+	// scope: INSERT INTO t (…) WITH … SELECT … (#1212).
+	const source =
+		prepared.cteSource ??
+		compileSelectEnvelope(prepared.report as PlanReport, options, deps);
+	const selectAst =
+		prepared.cteSource?.ast ??
+		requireStatementAst(
+			source as ProjectionEnvelope,
+			`the batch read of ${intent.type}`,
+		);
 	const ctx = mutationContext(deps, intent.table, MAX_DEPTH_LIMIT);
 	const state = createCompilerState();
 	const table = declaredMutationTable(deps, intent.table);
 	const tableMetadata = declaredMutationTableMetadata(deps, intent.table);
-	const columns = intent.columns.map((column) =>
+	const columns = prepared.columns.map((column) =>
 		declaredMutationColumn(deps, intent.table, column),
 	);
 	let onConflictClause: OnConflictClause | undefined;
@@ -2238,7 +2419,7 @@ function compileSelectMutation(
 			values: [],
 			...conflictClauseConfig(
 				intent,
-				intent.columns,
+				prepared.columns,
 				deps,
 				conflictSet,
 				undefined,
@@ -2277,7 +2458,10 @@ function compileSelectMutation(
 		InsertStmt: Record<string, unknown>;
 	};
 	const ast: Node = {
-		InsertStmt: { ...shifted.InsertStmt, selectStmt: selectAst },
+		InsertStmt: {
+			...shifted.InsertStmt,
+			selectStmt: selectAst,
+		},
 	} as Node;
 	state.parameters.splice(0, 0, ...source.parameters);
 	assertParameterLimit(operation, state.parameters.length);

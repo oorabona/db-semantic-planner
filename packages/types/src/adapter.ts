@@ -189,7 +189,9 @@ export interface CompileOptionsBase {
 	/**
 	 * Maximum allowed batch size for INSERT operations.
 	 * If set and the number of rows exceeds this limit, an InvalidOperationError is thrown.
-	 * Useful to prevent accidental unbounded inserts.
+	 * Useful to prevent accidental unbounded inserts. An insert or upsert
+	 * whose source is a CTE of a `withCte` chain is refused when it is set:
+	 * its rows are not known when it compiles (#1212).
 	 * @default undefined (no limit)
 	 */
 	readonly maxBatchSize?: number;
@@ -550,8 +552,9 @@ export interface CompilingAdapter extends BaseAdapter {
 	): CompiledQuery;
 
 	/**
-	 * Compile an insert-select intent (the rows of a batch read) to executable
-	 * SQL (#1189). Optional: core refuses the intent for an adapter without it.
+	 * Compile an insert-select intent (the rows of a batch read, or of a CTE of
+	 * a `withCte` chain) to executable SQL (#1189, #1212). Optional: core
+	 * refuses the intent for an adapter without it.
 	 */
 	compileInsertSelect?(
 		intent: InsertSelectIntent,
@@ -559,8 +562,9 @@ export interface CompilingAdapter extends BaseAdapter {
 	): CompiledQuery;
 
 	/**
-	 * Compile an upsert-select intent (the rows of a batch read) to executable
-	 * SQL (#1189). Optional: core refuses the intent for an adapter without it.
+	 * Compile an upsert-select intent (the rows of a batch read, or of a CTE of
+	 * a `withCte` chain) to executable SQL (#1189, #1212). Optional: core
+	 * refuses the intent for an adapter without it.
 	 */
 	compileUpsertSelect?(
 		intent: UpsertSelectIntent,

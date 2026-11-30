@@ -1481,3 +1481,134 @@ describe('from(): a vector batch (#1189)', () => {
 		).toBe(2);
 	});
 });
+
+describe('from(): a CTE source (#1212)', () => {
+	const CTE_SCHEMA = 'insert_from_cte_e2e';
+	const tables = {
+		posts: {
+			id: { type: 'integer', primaryKey: true },
+			score: { type: 'integer', nullable: true },
+			title: { type: 'text', nullable: true },
+		},
+		archive: {
+			id: { type: 'integer', primaryKey: true },
+			score: { type: 'integer', nullable: true },
+			title: { type: 'text', nullable: true },
+		},
+	} as const;
+	const filteredDb = schema(tables, undefined, {
+		defaultFilters: { posts: eq('score', 0) },
+	});
+	const plainDb = schema(tables);
+	const columns = ['id', 'score', 'title'];
+	const stored = async () =>
+		(
+			await (
+				await getTestPool()
+			).query(`SELECT id, score, title FROM ${CTE_SCHEMA}.archive ORDER BY id`)
+		).rows;
+
+	beforeAll(async () => {
+		await dropSchema(CTE_SCHEMA);
+		await createSchema(CTE_SCHEMA);
+		const pool = await getTestPool();
+		const s = sql.ref(CTE_SCHEMA);
+		await sql`CREATE TABLE ${s}.posts (id int4 PRIMARY KEY, score int4, title text)`.execute(
+			pool,
+		);
+		await sql`CREATE TABLE ${s}.archive (id int4 PRIMARY KEY, score int4, title text)`.execute(
+			pool,
+		);
+	});
+
+	beforeEach(async () => {
+		const pool = await getTestPool();
+		await pool.query(`TRUNCATE ${CTE_SCHEMA}.posts, ${CTE_SCHEMA}.archive`);
+	});
+
+	afterAll(async () => {
+		await dropSchema(CTE_SCHEMA);
+		await closeTestDb();
+	});
+
+	it('from(): a CTE source (#1212)', async () => {
+		const pool = await getTestPool();
+		const orm = createOrm({
+			schema: filteredDb,
+			adapter: createPgAdapter(pool, {
+				model: filteredDb.model,
+				schemaName: CTE_SCHEMA,
+			}),
+			suppressDxWarnings: true,
+		}) as any;
+		await pool.query(
+			`INSERT INTO ${CTE_SCHEMA}.posts VALUES (1, 0, 't'), (2, 1, 't'), (3, 0, 'u')`,
+		);
+		const chain = () =>
+			orm.withCte('recent').as(orm.select('posts').columns(columns));
+		await chain()
+			.query((db: any) => db.insert('archive').from('recent', { columns }))
+			.execute();
+		expect(await stored()).toEqual([
+			{ id: 1, score: 0, title: 't' },
+			{ id: 3, score: 0, title: 'u' },
+		]);
+
+		await pool.query(`TRUNCATE ${CTE_SCHEMA}.archive`);
+		await pool.query(`INSERT INTO ${CTE_SCHEMA}.archive VALUES (1, 5, 'old')`);
+		await chain()
+			.query((db: any) =>
+				db
+					.upsert('archive')
+					.from('recent', { columns })
+					.onConflict(['id'])
+					.doUpdate({ score: 9 }),
+			)
+			.execute();
+		expect(await stored()).toEqual([
+			{ id: 1, score: 9, title: 'old' },
+			{ id: 3, score: 0, title: 'u' },
+		]);
+	});
+
+	it('from(): a CTE source (#1212) > keeps the CTE out of the conflict clause', async () => {
+		const pool = await getTestPool();
+		await pool.query(`INSERT INTO ${CTE_SCHEMA}.archive VALUES (1, 5, 'old')`);
+		// Unqualified names, so that a CTE named like a table could shadow it:
+		// the adapter has no schemaName and the session's search_path is the
+		// test schema.
+		const client = await pool.connect();
+		try {
+			await client.query(`SET search_path TO ${CTE_SCHEMA}`);
+			const orm = createOrm({
+				schema: plainDb,
+				adapter: createPgAdapter(client as never, {
+					model: plainDb.model,
+					borrowedClient: true,
+				}),
+				suppressDxWarnings: true,
+			}) as any;
+			const upsert = orm
+				.withCte('posts')
+				.fromUnnest({ id: [1, 2], score: [2, 3], title: ['a', 'b'] })
+				.query((db: any) =>
+					db
+						.upsert('archive')
+						.from('posts', { columns })
+						.onConflict(['id'])
+						.doUpdate({ score: 9 }, rawExists(subquery('posts').select('id'))),
+				);
+			expect(upsert.dump().sql).toBe(
+				'INSERT INTO archive (id, score, title) WITH posts AS (SELECT t.id AS id, t.score AS score, t.title AS title FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[]), CAST($3 AS text[])) AS t(id, score, title)) SELECT posts.id, posts.score, posts.title FROM posts ON CONFLICT (id) DO UPDATE SET score = $4 WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq)',
+			);
+			await upsert.execute();
+		} finally {
+			await client.query('RESET search_path');
+			client.release();
+		}
+		expect(await stored()).toEqual([
+			{ id: 1, score: 5, title: 'old' },
+			{ id: 2, score: 3, title: 'b' },
+		]);
+	});
+});
