@@ -1839,3 +1839,71 @@ describe('a composite batch column (#1225)', () => {
 		}
 	});
 });
+
+describe('characterisation: from(): a source query with an unaliased expression (#1237)', () => {
+	const SOURCE_SCHEMA = 'insert_from_source_query_e2e';
+	const sourceDb = schema({
+		users: {
+			id: { type: 'integer', primaryKey: true },
+			name: { type: 'text', nullable: true },
+		},
+		sink: {
+			id: { type: 'integer', primaryKey: true },
+			lower: { type: 'text', nullable: true },
+		},
+	});
+
+	beforeAll(async () => {
+		await dropSchema(SOURCE_SCHEMA);
+		await createSchema(SOURCE_SCHEMA);
+		const pool = await getTestPool();
+		const s = sql.ref(SOURCE_SCHEMA);
+		await sql`CREATE TABLE ${s}.users (id int4 PRIMARY KEY, name text)`.execute(
+			pool,
+		);
+		await sql`CREATE TABLE ${s}.sink (id int4 PRIMARY KEY, lower text DEFAULT 'DEFAULT')`.execute(
+			pool,
+		);
+		await pool.query(`INSERT INTO ${SOURCE_SCHEMA}.users VALUES (1, 'ADA')`);
+	});
+
+	afterAll(async () => {
+		await dropSchema(SOURCE_SCHEMA);
+		await closeTestDb();
+	});
+
+	it('stores the column the database names the expression', async () => {
+		const pool = await getTestPool();
+		const adapter = createPgAdapter(pool, {
+			model: sourceDb.model,
+			schemaName: SOURCE_SCHEMA,
+		});
+		const compiled = adapter.compileInsertFrom(
+			{
+				type: 'insert_from',
+				table: 'sink',
+				source: 'b',
+				sourceQuery: {
+					type: 'select',
+					from: 'users',
+					select: {
+						type: 'expressions',
+						columns: [
+							{ kind: 'column', column: 'id' },
+							{
+								kind: 'function',
+								name: 'lower',
+								args: [{ kind: 'column', column: 'name' }],
+							},
+						],
+					},
+				},
+			} as never,
+			{ model: sourceDb.model, schemaName: SOURCE_SCHEMA },
+		);
+		await adapter.execute(compiled);
+		expect(
+			(await pool.query(`SELECT id, lower FROM ${SOURCE_SCHEMA}.sink`)).rows,
+		).toEqual([{ id: 1, lower: 'ada' }]);
+	});
+});

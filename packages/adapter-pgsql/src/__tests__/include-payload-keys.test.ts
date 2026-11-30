@@ -927,3 +927,43 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 		);
 	});
 });
+
+describe('characterisation: include payloads over a CTE named like their target (#1237)', () => {
+	const db = schema({
+		authors: {
+			id: { type: 'integer', primaryKey: true },
+			name: 'text',
+			lower: { type: 'bigint', js: 'bigint' },
+		},
+		articles: {
+			id: { type: 'integer', primaryKey: true },
+			title: 'text',
+			authorId: ref('authors', { as: 'author' }),
+		},
+	});
+	const orm = createOrm({
+		schema: db,
+		adapter: createPgCompileOnlyAdapter(),
+		suppressDxWarnings: true,
+	});
+	const BODY =
+		'WITH authors AS (SELECT authors.id, lower(authors.name) FROM authors)';
+
+	it("keeps a body's unaliased expression in a star payload", () => {
+		expect(
+			orm.nql`with authors as (authors | select id, lower(name))
+articles | select title, author.*`.dump().sql,
+		).toBe(
+			`${BODY} SELECT articles.title, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'lower', __t__.lower) ORDER BY __t__.id ASC NULLS LAST) FROM authors AS __t__ WHERE __t__.id = articles."authorId"), '[]'::json) AS author_json FROM articles`,
+		);
+	});
+
+	it("reads a body's unaliased expression in a payload without the shadowed column's read type", () => {
+		expect(
+			orm.nql`with authors as (authors | select id, lower(name))
+articles | select title, author.lower`.dump().sql,
+		).toBe(
+			`${BODY} SELECT articles.title, COALESCE((SELECT json_agg(jsonb_build_object('lower', __t__.lower) ORDER BY __t__.id ASC NULLS LAST) FROM authors AS __t__ WHERE __t__.id = articles."authorId"), '[]'::json) AS author_json FROM articles`,
+		);
+	});
+});
