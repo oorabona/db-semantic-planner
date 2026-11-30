@@ -4,6 +4,7 @@ import type {
 	LedgerClaimKind,
 	LedgerEventKind,
 	LedgerStableState,
+	UnprojectableLedgerChain,
 } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import {
@@ -229,7 +230,13 @@ describe('ledger lifecycle interpreter', () => {
 			expect(result.ledger, name).toEqual(ledger);
 			expect(result.address, name).toEqual(address);
 			expect(result.events, name).toEqual(events);
-			expect(result.codeVersion, name).toBe(1);
+			expect(result.codeVersion, name).toBe(2);
+			// An older interpreter's projection still satisfies the type.
+			const older = {
+				...result,
+				codeVersion: 1,
+			} satisfies UnprojectableLedgerChain;
+			expect(older.codeVersion, name).toBe(1);
 		}
 	});
 
@@ -320,6 +327,70 @@ describe('ledger lifecycle interpreter', () => {
 					`${claimKind} -> ${kind}`,
 				).toBe(legal);
 			}
+		}
+	});
+
+	it('opens adopt-intent from managed on an index address only', () => {
+		const index: LedgerAddress = { ...address, kind: 'index', name: 'ix' };
+		const onIndex = (
+			eventId: string,
+			eventKind: LedgerEventKind,
+			predecessor?: string,
+			oid?: string,
+		): LedgerChainMember => ({
+			...event(eventId, eventKind, predecessor),
+			address: index,
+			...(eventKind === 'adopt' ? { observed } : {}),
+			...(oid === undefined
+				? {}
+				: {
+						catalogueIdentity: {
+							engine: 'postgresql',
+							format: 1,
+							value: { oid },
+						},
+					}),
+		});
+		const twice = [
+			onIndex('first-intent', 'adopt-intent'),
+			onIndex('first-adopt', 'adopt', 'first-intent', '41'),
+			onIndex('second-intent', 'adopt-intent', 'first-adopt'),
+			{
+				...onIndex('second-adopt', 'adopt', 'second-intent', '42'),
+				observed: { value: { name: 'ix' }, digest: 'second' },
+			},
+		];
+		const projected = projectLedgerChain({
+			ledger,
+			address: index,
+			events: twice,
+		});
+		expect(projected).toMatchObject({
+			kind: 'projected-ledger-chain',
+			stableState: 'managed',
+			observation: { value: { name: 'ix' }, digest: 'second' },
+		});
+		const onTable = twice.map((member) => ({ ...member, address }));
+		expect(project(onTable)).toMatchObject({
+			kind: 'unprojectable-ledger-chain',
+			reason: {
+				code: 'invalid-lifecycle-edge',
+				detail: 'adopt-intent cannot open from stable state managed',
+			},
+		});
+		for (const oid of ['43', undefined]) {
+			const refused = projectLedgerChain({
+				ledger,
+				address: index,
+				events: [
+					...twice.slice(0, 3),
+					onIndex('second-refused', 'refused', 'second-intent', oid),
+				],
+			});
+			expect(refused, `refused with oid ${oid}`).toMatchObject({
+				kind: 'projected-ledger-chain',
+				stableState: 'managed',
+			});
 		}
 	});
 });

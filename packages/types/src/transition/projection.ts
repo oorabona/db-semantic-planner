@@ -88,7 +88,8 @@ export interface UnprojectableLedgerChain {
 	readonly address: LedgerAddress;
 	readonly events: readonly LedgerChainMember[];
 	readonly reason: UnprojectableChainReason;
-	readonly codeVersion: 1;
+	/** The interpreter version that refused the chain; no reader branches on it. */
+	readonly codeVersion: 1 | 2;
 }
 
 export type LedgerChainProjection =
