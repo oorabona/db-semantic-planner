@@ -24,6 +24,7 @@ export type {
 	DDLFeature,
 	DDLFeatureElementMap,
 	DDLFeatureVersionRange,
+	DecodedJsonColumns,
 	DiffSummary,
 	DropIndexOptions,
 	Dump,

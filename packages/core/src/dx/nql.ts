@@ -54,6 +54,7 @@ import {
 	type CompiledQuery,
 	type CompileOnlyAdapter,
 	type CompileOptions,
+	type DecodedJsonColumns,
 	type Dump,
 	type DumpMeta,
 	type DumpSequenceStep,
@@ -1110,6 +1111,7 @@ function createRuntimeBinding(
 	bundle: CompiledNqlQuery,
 	bindName: string,
 	rows: readonly unknown[],
+	decodedJsonColumns: DecodedJsonColumns | undefined,
 ): NqlRuntimeBinding {
 	const columns = requireMutationBindingColumns(bundle, bindName);
 	const outputSchema = bundle.bindingOutputSchemas?.get(bindName);
@@ -1120,6 +1122,8 @@ function createRuntimeBinding(
 		rows: rows.map((row) => toRuntimeBindingRow(bindName, row, columns)),
 		...(declaredOutputs !== undefined && { declaredOutputs }),
 		...(columnTypes !== undefined && { columnTypes }),
+		// The adapter's answer about the rows it returned, carried as given.
+		...(decodedJsonColumns !== undefined && { decodedJsonColumns }),
 	};
 }
 
@@ -1143,6 +1147,7 @@ type NqlProgramStep =
 type NqlMutationStatementResult = {
 	readonly rawRows: unknown[];
 	readonly transformedRows: unknown[];
+	readonly decodedJsonColumns?: DecodedJsonColumns;
 };
 
 type NqlMutationStatementExecution = NqlMutationStatementResult & {
@@ -1940,6 +1945,9 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 									rawRows,
 									hookRows,
 									transformedRows: hookRows,
+									...(metadata.decodedJsonColumns !== undefined && {
+										decodedJsonColumns: metadata.decodedJsonColumns,
+									}),
 								},
 								affectedRows: metadata.rowCount,
 							};
@@ -1964,6 +1972,9 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 						rawRows: result.rawRows,
 						hookRows: result.hookRows,
 						transformedRows: [...transformedRows],
+						...(result.decodedJsonColumns !== undefined && {
+							decodedJsonColumns: result.decodedJsonColumns,
+						}),
 					}),
 					returnAfterMutationResult: hasReturning,
 				};
@@ -2019,7 +2030,12 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 					if (step.bindName) {
 						runtimeBindings.set(
 							step.bindName,
-							createRuntimeBinding(sourceBundle, step.bindName, rows.rawRows),
+							createRuntimeBinding(
+								sourceBundle,
+								step.bindName,
+								rows.rawRows,
+								rows.decodedJsonColumns,
+							),
 						);
 					}
 					if (step.final) {
@@ -2037,13 +2053,21 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 						statementBundle,
 						this.nqlBundleCompileOptions(),
 					);
-					const rows = await txAdapter.execute(compiled);
+					// executeWithMeta() also reports which columns were decoded from
+					// JSON; an adapter without it leaves the binding without that answer.
+					const snapshot =
+						typeof txAdapter.executeWithMeta === 'function'
+							? await txAdapter.executeWithMeta(compiled)
+							: { rows: await txAdapter.execute(compiled) };
 					runtimeBindings.set(
 						step.bindName,
 						createRuntimeBinding(
 							sourceBundle,
 							step.bindName,
-							snapshotMutationRows(rows),
+							snapshotMutationRows(snapshot.rows),
+							'decodedJsonColumns' in snapshot
+								? snapshot.decodedJsonColumns
+								: undefined,
 						),
 					);
 				} else if (step.final) {

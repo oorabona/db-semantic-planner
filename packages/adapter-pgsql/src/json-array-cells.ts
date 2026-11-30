@@ -138,37 +138,60 @@ export function refuseJsonArray(
 
 const ARRAY_SUFFIX = /\[\s*\]\s*$/;
 
+/** PostgreSQL's type OIDs for json, jsonb and their arrays. */
+const JSON_TYPE_OIDS = new Set([114, 3802]);
+const JSON_ARRAY_TYPE_OIDS = new Set([199, 3807]);
+
+/**
+ * How the driver decoded a returned field, from the type OID PostgreSQL
+ * reported for it: a json/jsonb value (a domain over one reports its base
+ * type), an array of them, or neither.
+ */
+export function decodedJsonKind(
+	dataTypeID: number,
+): 'json' | 'jsonArray' | undefined {
+	if (JSON_TYPE_OIDS.has(dataTypeID)) return 'json';
+	if (JSON_ARRAY_TYPE_OIDS.has(dataTypeID)) return 'jsonArray';
+	return undefined;
+}
+
+const jsonTexts = (value: unknown): unknown =>
+	Array.isArray(value) && Object.getPrototypeOf(value) === Array.prototype
+		? value.map((item) =>
+				item === null || item === undefined ? null : JSON.stringify(item),
+			)
+		: value;
+
 /**
  * The parameter a runtime binding sends for a cell a statement returned
- * (#1171, #1181), decided on the cast type alone. The driver decodes a
- * json/jsonb cell into its JSON value and a json[]/jsonb[] cell into an array
- * of JSON values; sent back unchanged, a JavaScript array would travel as a
- * PostgreSQL array literal. So:
+ * (#1171, #1181). The driver decodes a json/jsonb cell into its JSON value and
+ * a json[]/jsonb[] cell into an array of JSON values; sent back unchanged, a
+ * JavaScript array would travel as a PostgreSQL array literal. So a cell the
+ * driver decoded from JSON goes back as its JSON text, and each element of a
+ * decoded array of JSON values goes back as its JSON text. A JSON `null`
+ * element and an SQL NULL element are the same `null` once decoded: both go
+ * back as NULL. This reads the values pg's default json parsers return.
  *
- * - under the catalog json/jsonb type, the value goes back as its JSON text;
- * - under `json[]`/`jsonb[]`, each element of a returned plain array goes back
- *   as its JSON text. A JSON `null` element and an SQL NULL element are the
- *   same `null` once decoded: both go back as NULL.
- *
- * Any other declared type (a domain, a custom type) keeps the value the
- * driver returned: the cast type does not say whether that type stores JSON,
- * and a custom parser's value (an object with `toPostgres`) serialises itself.
+ * `decoded` is what the adapter recorded for the statement that returned the
+ * cell: it decides alone, whatever the cast type. Without it (an adapter that
+ * reports no result metadata) the cast type decides, and it cannot tell a
+ * domain over json from another type: there a returned array of such a domain
+ * still travels as a PostgreSQL array.
  */
 export function rebindReturnedCell(
+	decoded: 'json' | 'jsonArray' | undefined | 'unreported',
 	pgType: string | undefined,
 	value: unknown,
 ): unknown {
-	if (pgType === undefined || value === null || value === undefined)
-		return value;
+	if (value === null || value === undefined) return value;
+	if (decoded !== 'unreported') {
+		if (decoded === 'json') return JSON.stringify(value);
+		return decoded === 'jsonArray' ? jsonTexts(value) : value;
+	}
+	if (pgType === undefined) return value;
 	if (isCatalogJsonTypeName(pgType)) return JSON.stringify(value);
-	if (
-		!ARRAY_SUFFIX.test(pgType) ||
-		!isCatalogJsonTypeName(pgType.replace(ARRAY_SUFFIX, '')) ||
-		!Array.isArray(value) ||
-		Object.getPrototypeOf(value) !== Array.prototype
-	)
-		return value;
-	return value.map((item) =>
-		item === null || item === undefined ? null : JSON.stringify(item),
-	);
+	return ARRAY_SUFFIX.test(pgType) &&
+		isCatalogJsonTypeName(pgType.replace(ARRAY_SUFFIX, ''))
+		? jsonTexts(value)
+		: value;
 }

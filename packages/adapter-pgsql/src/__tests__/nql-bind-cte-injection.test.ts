@@ -848,6 +848,7 @@ describe('NQL bind CTE identifier injection defense', () => {
 							{ jb: 'a', j: { a: [1] } },
 							{ jb: 5, j: null },
 						],
+						decodedJsonColumns: { jb: 'json', j: 'json' },
 					},
 				],
 			]),
@@ -868,70 +869,105 @@ describe('NQL bind CTE identifier injection defense', () => {
 		]);
 	});
 
-	it('rebinds each element of a returned json array column as JSON text (#1181)', () => {
+	describe('returned JSON of a runtime binding (#1181)', () => {
 		class Tagged extends Array<unknown> {
 			toPostgres(): string {
 				return '{}';
 			}
 		}
-		const tagged = new Tagged();
 		const docs = schema({
 			docs: {
 				id: { type: 'integer', primaryKey: true },
 				jb: { type: 'text', dbType: 'jsonb[]', nullable: true },
 				j: { type: 'text', dbType: 'json[]', nullable: true },
 				dom: { type: 'jsonb', dbType: 'app.payload', nullable: true },
-				ints: { type: 'text', dbType: 'integer[]', nullable: true },
+				vec: { type: 'jsonb', dbType: 'vector', nullable: true },
 			},
 		}).model;
-		const compiled = compile(
-			'insert into docs set id = 1 | select jb, j, dom, ints | bind ins\nins | select jb, j, dom, ints',
-			docs,
-		);
-		if (!compiled.success || !compiled.ast)
-			throw new Error('NQL compilation failed');
-		const result = createPgCompileOnlyAdapter().compile(
-			{
-				...compiled.ast,
-				runtimeBindings: new Map([
-					[
-						'ins',
-						{
-							columns: ['jb', 'j', 'dom', 'ints'],
-							rows: [
-								{
-									jb: [[1], 'a', null, { b: 2 }],
-									j: [5, 'x'],
-									dom: [1, 2],
-									ints: [1, 2],
-								},
-								{ jb: [], j: null, dom: 'a', ints: null },
-								{ jb: tagged, j: [], dom: null, ints: [] },
-							],
-						},
-					],
-				]),
-			} as CompiledNqlQuery,
-			{ model: docs },
-		);
+		const parametersOf = (
+			rows: readonly Record<string, unknown>[],
+			decodedJsonColumns?: Record<string, 'json' | 'jsonArray'>,
+		) => {
+			const compiled = compile(
+				'insert into docs set id = 1 | select jb, j, dom, vec | bind ins\nins | select jb, j, dom, vec',
+				docs,
+			);
+			if (!compiled.success || !compiled.ast)
+				throw new Error('NQL compilation failed');
+			return createPgCompileOnlyAdapter().compile(
+				{
+					...compiled.ast,
+					runtimeBindings: new Map([
+						[
+							'ins',
+							{
+								columns: ['jb', 'j', 'dom', 'vec'],
+								rows,
+								...(decodedJsonColumns && { decodedJsonColumns }),
+							},
+						],
+					]),
+				} as CompiledNqlQuery,
+				{ model: docs },
+			).parameters;
+		};
 
-		expect(result.parameters).toEqual([
-			['[1]', '"a"', null, '{"b":2}'],
-			['5', '"x"'],
-			// A type the cast does not name as JSON keeps what the driver returned.
-			[1, 2],
-			[1, 2],
-			[],
-			null,
-			'a',
-			null,
-			tagged,
-			[],
-			null,
-			[],
-		]);
-		// A custom parser's value is passed as the same instance.
-		expect(result.parameters[8]).toBe(tagged);
+		it('rebinds as JSON text the columns the driver decoded from JSON', () => {
+			const tagged = new Tagged();
+			const parameters = parametersOf(
+				[
+					{ jb: [[1], 'a', null, { b: 2 }], j: [5, 'x'], dom: [], vec: tagged },
+					{ jb: [], j: null, dom: [1, 2], vec: [0.5] },
+					{ jb: null, j: [], dom: 'a', vec: null },
+					{ jb: [true], j: [null], dom: { a: [1] }, vec: 'raw' },
+					{ jb: tagged, j: null, dom: null, vec: null },
+				],
+				// A domain over jsonb is decoded as JSON; the vector column is not.
+				{ jb: 'jsonArray', j: 'jsonArray', dom: 'json' },
+			);
+
+			expect(parameters).toEqual([
+				['[1]', '"a"', null, '{"b":2}'],
+				['5', '"x"'],
+				'[]',
+				tagged,
+				[],
+				null,
+				'[1,2]',
+				[0.5],
+				null,
+				[],
+				'"a"',
+				null,
+				['true'],
+				[null],
+				'{"a":[1]}',
+				'raw',
+				// A custom parser's array serialises itself.
+				tagged,
+				null,
+				null,
+				null,
+			]);
+			expect(parameters[16]).toBe(tagged);
+			// A value the driver did not decode from JSON is the same instance.
+			expect(parameters[3]).toBe(tagged);
+		});
+
+		it('follows the reported columns, not the cast type', () => {
+			// Reported, and nothing was decoded from JSON: every value is kept.
+			expect(
+				parametersOf([{ jb: [[1]], j: ['x'], dom: [1], vec: [2] }], {}),
+			).toEqual([[[1]], ['x'], [1], [2]]);
+		});
+
+		it('falls back to the cast type without result metadata', () => {
+			// An adapter that reports nothing: json[]/jsonb[] are read on the
+			// cast type, and a domain over json cannot be told from another type.
+			expect(
+				parametersOf([{ jb: [[1], 'a'], j: [5], dom: [1, 2], vec: [0.5] }]),
+			).toEqual([['[1]', '"a"'], ['5'], [1, 2], [0.5]]);
+		});
 	});
 
 	it('anchors read snapshot runtime bindings on the binding query source table', () => {
@@ -1851,7 +1887,7 @@ describe('NQL bind CTE identifier injection defense', () => {
 		},
 	);
 
-	it('rebinds each element of a jsonb[] runtime binding cell as JSON text (#1181)', () => {
+	it('rebinds each element of a jsonb[] cell on its cast type without result metadata (#1181)', () => {
 		const bundle: CompiledNqlQuery = {
 			query: {
 				type: 'select',

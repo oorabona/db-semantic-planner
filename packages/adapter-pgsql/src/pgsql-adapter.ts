@@ -40,6 +40,7 @@ import type {
 	CompileOptions,
 	CteQueryIntent,
 	DbCasing,
+	DecodedJsonColumns,
 	DeleteIntent,
 	DialectCapabilities,
 	Dump,
@@ -142,7 +143,7 @@ import {
 	type IntrospectionOptions,
 	introspectWithExecutor as introspectDb,
 } from './introspection.js';
-import { rebindReturnedCell } from './json-array-cells.js';
+import { decodedJsonKind, rebindReturnedCell } from './json-array-cells.js';
 import { createParamRef } from './param-ref.js';
 import type { PgPhysicalModel } from './physical-model/index.js';
 import { getPostgresqlCapabilitiesTargetVersion } from './postgresql-capabilities.js';
@@ -2032,7 +2033,15 @@ function runtimeBindingCteNode(
 				// goes back as JSON text, or the driver would send an array as a
 				// PostgreSQL array (#1171, #1181). This reads the values pg's default
 				// json/jsonb parsers return.
-				parameters.push(rebindReturnedCell(pgType, value));
+				parameters.push(
+					rebindReturnedCell(
+						binding.decodedJsonColumns === undefined
+							? 'unreported'
+							: binding.decodedJsonColumns[column],
+						pgType,
+						value,
+					),
+				);
 				const paramRef = createParamRef(nextParam++);
 				return pgType === undefined
 					? paramRef
@@ -4047,6 +4056,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		readonly rows: readonly unknown[];
 		readonly rowCount: number;
 		readonly command?: string;
+		readonly decodedJsonColumns: DecodedJsonColumns;
 	}> {
 		this.requireConnection('execute');
 		const guardedQuery = guardCompiledQuery(query, 'execute');
@@ -4059,10 +4069,21 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const rows = returnsRowsWithoutData(guardedQuery)
 			? []
 			: this.transformResultRows(result.rows, guardedQuery);
+		// Which returned columns the driver decoded from JSON, by the key each
+		// has in `rows`: a runtime binding sends those back as JSON text.
+		const decodedJsonColumns: Record<string, 'json' | 'jsonArray'> = {};
+		for (const field of result.fields ?? []) {
+			const kind = decodedJsonKind(field.dataTypeID);
+			if (kind !== undefined)
+				decodedJsonColumns[
+					outputKeyMapFor(guardedQuery)?.get(field.name) ?? field.name
+				] = kind;
+		}
 		return {
 			rows,
 			rowCount: metadata.rowCount ?? 0,
 			...(metadata.command !== undefined ? { command: metadata.command } : {}),
+			decodedJsonColumns,
 		};
 	}
 
