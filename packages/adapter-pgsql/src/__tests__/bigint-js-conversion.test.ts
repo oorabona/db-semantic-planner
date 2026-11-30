@@ -230,6 +230,55 @@ describe('bigint js read conversion rules', () => {
 	});
 });
 
+describe('PgAdapter bigint cursor pagination', () => {
+	it('preserves large signed bigint keys and ordinary string keys across pages', async () => {
+		const low = -9007199254740993n;
+		const high = 9007199254740993n;
+		const label = '9007199254740993';
+		const rows = [
+			{ sequence: low.toString(), label },
+			{ sequence: high.toString(), label },
+		];
+		const query = vi
+			.fn()
+			.mockResolvedValueOnce({ rows })
+			.mockResolvedValueOnce({ rows: rows.slice(1) })
+			.mockResolvedValueOnce({ rows: rows.slice(0, 1) });
+		const pool = makePool([]);
+		pool.query = query;
+		const orm = createOrm({
+			adapter: createPgAdapter(pool),
+			schema: conversionSchema,
+		});
+		const page = () =>
+			orm
+				.select('events')
+				.columns(['sequence', 'label'])
+				.orderBy('sequence')
+				.orderBy('label');
+
+		const first = await page().cursorPaginate({ limit: 1 });
+		expect(first.data).toEqual([{ sequence: low, label }]);
+		expect(first.nextCursor).not.toBeNull();
+
+		const second = await page().cursorPaginate({
+			cursor: first.nextCursor,
+			limit: 1,
+		});
+		expect(second.data).toEqual([{ sequence: high, label }]);
+		expect(query.mock.calls[1]?.[1]).toEqual([low, low, label]);
+		expect(second.prevCursor).not.toBeNull();
+
+		const previous = await page().cursorPaginate({
+			cursor: second.prevCursor,
+			direction: 'backward',
+			limit: 1,
+		});
+		expect(previous.data).toEqual([{ sequence: low, label }]);
+		expect(query.mock.calls[2]?.[1]).toEqual([high, high, label]);
+	});
+});
+
 describe('PgAdapter bigint js result conversion', () => {
 	it('converts only keys present in compiled column metadata', async () => {
 		const adapter = createPgAdapter(
