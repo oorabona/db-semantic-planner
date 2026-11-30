@@ -192,6 +192,20 @@ describe('Compiler — lock clause beside a batch (#1225)', () => {
 		});
 	});
 
+	it('names the table when a filter parameter precedes the batch', () => {
+		expect(
+			snake
+				.select('jobs')
+				.where(eq('jobs.id', 5))
+				.join(ids(), { on: onBatch })
+				.forUpdate()
+				.dump(),
+		).toMatchObject({
+			sql: 'SELECT jobs.* FROM jobs JOIN (SELECT pg_catalog.unnest(CAST($2 AS integer[])) AS id) AS b ON jobs.id = b.id WHERE jobs.id = $1 FOR UPDATE OF jobs',
+			params: [5, [1, 2]],
+		});
+	});
+
 	it('names it unqualified under withSchema', () => {
 		expect(
 			snake

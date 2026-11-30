@@ -89,19 +89,47 @@ export function unnestRange(
 			),
 		);
 	}
-	const range = {
+	return {
 		RangeSubselect: {
 			subquery: selectStmt({ targetList: targets }),
 			alias: { aliasname: alias },
 		},
 	} as Node;
-	unnestRanges.add(range);
-	return range;
 }
 
-const unnestRanges = new WeakSet<object>();
-
-/** Whether a FROM item is a range built by `unnestRange`. */
+/**
+ * Whether a FROM item is a range built by `unnestRange`: a subquery with no
+ * FROM whose every target unnests through `pg_catalog.unnest`. Decided by
+ * shape, since parameter renumbering rebuilds the node.
+ */
 export function isUnnestRange(node: Node): boolean {
-	return unnestRanges.has(node);
+	const subquery = (
+		node as {
+			RangeSubselect?: {
+				subquery?: {
+					SelectStmt?: { fromClause?: unknown; targetList?: Node[] };
+				};
+			};
+		}
+	).RangeSubselect?.subquery?.SelectStmt;
+	if (subquery === undefined || subquery.fromClause !== undefined) return false;
+	const targets = subquery.targetList ?? [];
+	return (
+		targets.length > 0 &&
+		targets.every((target) => {
+			const call = (
+				target as {
+					ResTarget?: {
+						val?: {
+							FuncCall?: { funcname?: { String?: { sval?: string } }[] };
+						};
+					};
+				}
+			).ResTarget?.val?.FuncCall;
+			const name = (call?.funcname ?? []).map((part) => part.String?.sval);
+			return (
+				name.length === 2 && name[0] === 'pg_catalog' && name[1] === 'unnest'
+			);
+		})
+	);
 }
