@@ -21,6 +21,8 @@ import type {
 	InsertSelectIntent,
 	MutationIntent,
 	QueryIntent,
+	SimpleCteIntent,
+	UnnestCteIntent,
 	UpdateIntent,
 	UpsertConflictAction,
 	UpsertConflictTarget,
@@ -342,6 +344,25 @@ type MutationBaseOpts = {
 	 * Absent on a builder constructed without an ORM.
 	 */
 	issueBatchRead?: BatchReadIssuer | undefined;
+	/**
+	 * The `withCte` chain whose final statement this builder is (#1212):
+	 * `from(name)` then reads a CTE of the chain. Set by the chain's scope.
+	 */
+	cteChain?: CteChainSource | undefined;
+};
+
+/** What a mutation ending a `withCte` chain needs from the chain (#1212). */
+export type CteChainSource = {
+	/** The names of the chain's CTEs, in declaration order. */
+	readonly names: readonly string[];
+	/** The chain's CTE intents, issued anew. */
+	issueCtes(): readonly (UnnestCteIntent | SimpleCteIntent)[];
+	/** The read of a CTE's columns with its conditions, issued in the chain's scope. */
+	issueRead(
+		name: string,
+		conditions: readonly WhereIntent[],
+		columns: readonly string[],
+	): QueryIntent;
 };
 
 /**
@@ -359,9 +380,18 @@ export type BatchSourceOptions = {
 	readonly columns?: readonly string[];
 };
 
-/** A recorded batch source: the batch, its copied columns, its conditions. */
+/** The options of `from(cte)` (#1212): the columns to insert are required. */
+export type CteSourceOptions = BatchSourceOptions & {
+	readonly columns: readonly string[];
+};
+
+/**
+ * A recorded source: a batch, or a CTE of the builder's `withCte` chain
+ * (#1212); its copied columns and its conditions.
+ */
 type BatchSource = {
-	readonly batch: BatchValuesRef;
+	readonly batch: BatchValuesRef | undefined;
+	readonly cte: string | undefined;
 	readonly columns: readonly string[] | undefined;
 	readonly conditions: readonly WhereIntent[];
 };
@@ -372,6 +402,7 @@ function recordBatchSource(
 	options: BatchSourceOptions | undefined,
 	valuesGiven: boolean,
 	existing: BatchSource | undefined,
+	chain: CteChainSource | undefined,
 ): BatchSource {
 	if (valuesGiven)
 		throw new InvalidOperationError(
@@ -380,22 +411,35 @@ function recordBatchSource(
 		);
 	if (existing !== undefined)
 		throw new InvalidOperationError(operation, 'from() is already given');
-	if (!isBatchValuesRef(batch))
+	const cte =
+		typeof batch === 'string' && chain?.names.includes(batch)
+			? batch
+			: undefined;
+	if (cte === undefined && !isBatchValuesRef(batch))
 		throw new InvalidOperationError(
 			operation,
-			'from() takes orm.batchValues(...); a table or a query is not an insert source',
+			'from() takes orm.batchValues(...) or a CTE name of its withCte() chain; a table or a query is not an insert source: name a query with withCte(name).as(query)',
 		);
 	const columns = options?.columns && [...options.columns];
+	if (cte !== undefined && columns === undefined)
+		throw new InvalidOperationError(
+			operation,
+			`from('${cte}') reads a CTE: list the columns to insert with from('${cte}', { columns })`,
+		);
 	if (columns !== undefined) {
 		if (columns.length === 0)
 			throw new InvalidOperationError(
 				operation,
 				'from() columns must name at least one column',
 			);
-		const outputs = new Set([
-			...batch.columns,
-			...(batch.ordinality ? ['ord'] : []),
-		]);
+		const known =
+			cte !== undefined
+				? undefined
+				: [
+						...(batch as BatchValuesRef).columns,
+						...((batch as BatchValuesRef).ordinality ? ['ord'] : []),
+					];
+		const outputs = known === undefined ? undefined : new Set(known);
 		const seen = new Set<string>();
 		for (const column of columns) {
 			if (seen.has(column))
@@ -404,14 +448,21 @@ function recordBatchSource(
 					`from() columns name '${column}' twice`,
 				);
 			seen.add(column);
-			if (!outputs.has(column))
+			if (outputs !== undefined && !outputs.has(column))
 				throw new InvalidOperationError(
 					operation,
-					`column '${column}' is not a column of the batch '${batch.alias}'`,
+					`column '${column}' is not a column of the batch '${(batch as BatchValuesRef).alias}'`,
 				);
 		}
 	}
-	return { batch, columns, conditions: [] };
+	return cte !== undefined
+		? { batch: undefined, cte, columns, conditions: [] }
+		: {
+				batch: batch as BatchValuesRef,
+				cte: undefined,
+				columns,
+				conditions: [],
+			};
 }
 
 function withBatchCondition(
@@ -430,13 +481,28 @@ function withBatchCondition(
 	};
 }
 
-/** The read and inserted columns of a recorded batch source, issued anew. */
+/** The read and inserted columns of a recorded source, issued anew. */
 function issueBatchSource(
 	operation: 'insert' | 'upsert',
 	source: BatchSource,
 	issue: BatchReadIssuer | undefined,
-): { readonly select: QueryIntent; readonly columns: readonly string[] } {
-	if (issue === undefined)
+	chain: CteChainSource | undefined,
+): {
+	readonly select: QueryIntent;
+	readonly columns: readonly string[];
+	readonly ctes?: readonly (UnnestCteIntent | SimpleCteIntent)[];
+} {
+	if (source.cte !== undefined && chain !== undefined) {
+		// A CTE source lists its columns (recordBatchSource); the read itself
+		// resolves them.
+		const columns = [...(source.columns ?? [])];
+		return {
+			select: chain.issueRead(source.cte, source.conditions, columns),
+			columns,
+			ctes: chain.issueCtes(),
+		};
+	}
+	if (issue === undefined || source.batch === undefined)
 		throw new InvalidOperationError(
 			operation,
 			'from() needs a builder created by an ORM',
@@ -812,6 +878,19 @@ function assertNqlCells(
 }
 
 /**
+ * The hook view of a chain's CTE intents (#1212): the list and each CTE are
+ * frozen copies, so a hook cannot replace a CTE, a body or a column. An
+ * unnest CTE's columns record and arrays were copied and frozen when issued
+ * and are kept; a body keeps its identity, by which the adapter recovers its
+ * read plan. A cell, and a body's own contents, are not copied (#1221).
+ */
+function copyCtes(
+	ctes: readonly (UnnestCteIntent | SimpleCteIntent)[],
+): readonly (UnnestCteIntent | SimpleCteIntent)[] {
+	return Object.freeze(ctes.map((cte) => Object.freeze({ ...cte })));
+}
+
+/**
  * The acceptance of `beforeMutation` returns for one execution (#637, D2):
  * a hook may change only `data` (the written values) and `correlationId`;
  * every other changed key is refused by name, and the returned values pass
@@ -1113,12 +1192,14 @@ export function copyMutationIntent<TIntent extends MutationIntent>(
 			return {
 				...base,
 				columns: [...base.columns],
+				...(base.ctes !== undefined && { ctes: copyCtes(base.ctes) }),
 				...copyReturning(base),
 			} as unknown as TIntent;
 		case 'upsert_select':
 			return {
 				...base,
 				columns: [...base.columns],
+				...(base.ctes !== undefined && { ctes: copyCtes(base.ctes) }),
 				onConflict:
 					'columns' in base.onConflict
 						? { columns: [...base.onConflict.columns] }
@@ -1173,6 +1254,7 @@ abstract class MutationBuilderBase<
 	protected readonly onObserverError: ObserverErrorHandler | undefined;
 	protected readonly inTransaction: boolean | undefined;
 	protected readonly issueBatchRead: BatchReadIssuer | undefined;
+	protected readonly cteChain: CteChainSource | undefined;
 
 	protected constructor(
 		opts: MutationBaseOpts & {
@@ -1189,6 +1271,7 @@ abstract class MutationBuilderBase<
 		this.onObserverError = opts.onObserverError;
 		this.inTransaction = opts.inTransaction;
 		this.issueBatchRead = opts.issueBatchRead;
+		this.cteChain = opts.cteChain;
 	}
 
 	/** Label used in ExecutionError messages (e.g. 'insert', 'update'). */
@@ -1220,6 +1303,7 @@ abstract class MutationBuilderBase<
 			onObserverError: this.onObserverError,
 			inTransaction: this.inTransaction,
 			issueBatchRead: this.issueBatchRead,
+			cteChain: this.cteChain,
 		};
 	}
 
@@ -1398,6 +1482,7 @@ abstract class MutationBuilderBase<
 export class InsertBuilder<
 	TRow = unknown,
 	TResult = void,
+	TSources extends string = never,
 > extends MutationBuilderBase<TResult, InsertIntent | InsertSelectIntent> {
 	private readonly valuesData: readonly Record<string, unknown>[];
 	private readonly valuesGiven: boolean;
@@ -1420,16 +1505,43 @@ export class InsertBuilder<
 	}
 
 	/**
+	 * @internal Whether this builder ends `chain`: created by the chain's
+	 * scope and reading one of its CTEs with `from(name)` (#1212).
+	 */
+	endsCteChain(chain: CteChainSource): boolean {
+		return this.cteChain === chain && this.batchSource?.cte !== undefined;
+	}
+
+	/** @internal Whether a `withCte` chain's scope created this builder (#1212). */
+	belongsToCteChain(): boolean {
+		return this.cteChain !== undefined;
+	}
+
+	/**
 	 * Insert the rows of a batch (#1189): `orm.batchValues(...)`, read as
 	 * `orm.from(batch)` reads it. `columns` lists the target columns to insert
 	 * (default: the batch's columns, plus `ord` with ordinality). Exclusive
-	 * with `values()`.
+	 * with `values()`. Inside a `withCte` chain's `query()` callback, the
+	 * source may instead be a CTE of the chain, with `columns` required (#1212).
 	 */
 	from(
 		batch: BatchValuesRef,
 		options?: BatchSourceOptions,
-	): InsertBuilder<TRow, TResult> {
-		return new InsertBuilder<TRow, TResult>({
+	): InsertBuilder<TRow, TResult, TSources>;
+	/**
+	 * Read the rows of a CTE of the `withCte` chain whose `query()` scope
+	 * created this builder (#1212); `columns` is required and is resolved as
+	 * `db.select(name).columns(columns)` resolves it.
+	 */
+	from(
+		cte: TSources,
+		options: CteSourceOptions,
+	): InsertBuilder<TRow, TResult, TSources>;
+	from(
+		batch: BatchValuesRef | string,
+		options?: BatchSourceOptions,
+	): InsertBuilder<TRow, TResult, TSources> {
+		return new InsertBuilder<TRow, TResult, TSources>({
 			...this.baseOpts,
 			returning: this.returningColumns,
 			batchSource: recordBatchSource(
@@ -1438,21 +1550,22 @@ export class InsertBuilder<
 				options,
 				this.valuesGiven,
 				this.batchSource,
+				this.cteChain,
 			),
 		});
 	}
 
 	/**
-	 * Keep only the batch rows matching `condition` (#1189). Accepted after
-	 * `from()`; successive calls combine with AND.
+	 * Keep only the source rows matching `condition`, from a batch (#1189) or
+	 * a CTE (#1212). Accepted after `from()`; successive calls combine with AND.
 	 */
 	where(
 		condition:
 			| WhereIntent
 			| PredicateRef
 			| WhereFilter<Record<string, unknown>>,
-	): InsertBuilder<TRow, TResult> {
-		return new InsertBuilder<TRow, TResult>({
+	): InsertBuilder<TRow, TResult, TSources> {
+		return new InsertBuilder<TRow, TResult, TSources>({
 			...this.baseOpts,
 			returning: this.returningColumns,
 			batchSource: withBatchCondition('insert', this.batchSource, condition),
@@ -1469,10 +1582,10 @@ export class InsertBuilder<
 			(TInput extends readonly Insertable<TRow>[]
 				? ExactMutationRows<TInput, Insertable<TRow>>
 				: ExactMutationPayload<TInput, Insertable<TRow>>),
-	): InsertBuilder<TRow, TResult>;
+	): InsertBuilder<TRow, TResult, TSources>;
 	values(
 		data: Insertable<TRow> | readonly Insertable<TRow>[],
-	): InsertBuilder<TRow, TResult> {
+	): InsertBuilder<TRow, TResult, TSources> {
 		if (this.batchSource !== undefined)
 			throw new InvalidOperationError(
 				'insert',
@@ -1484,7 +1597,7 @@ export class InsertBuilder<
 			valueArray,
 		);
 		assertMutationPayloadColumns('insert', this.model, this.table, columns);
-		return new InsertBuilder<TRow, TResult>({
+		return new InsertBuilder<TRow, TResult, TSources>({
 			...this.baseOpts,
 			values: (valueArray as readonly Record<string, unknown>[]).map(
 				(row, index) => coerceMutationValues(row, 'insert', rowKeys[index]),
@@ -1508,8 +1621,8 @@ export class InsertBuilder<
 	 */
 	returning<K extends MutationKey<TRow>>(
 		columns: readonly K[],
-	): InsertBuilder<TRow, MutationReturningRow<TRow, K>[]> {
-		return new InsertBuilder<TRow, MutationReturningRow<TRow, K>[]>({
+	): InsertBuilder<TRow, MutationReturningRow<TRow, K>[], TSources> {
+		return new InsertBuilder<TRow, MutationReturningRow<TRow, K>[], TSources>({
 			...this.baseOpts,
 			values: this.valuesData,
 			valuesGiven: this.valuesGiven,
@@ -1520,16 +1633,18 @@ export class InsertBuilder<
 
 	protected buildIntent(): InsertIntent | InsertSelectIntent {
 		if (this.batchSource !== undefined) {
-			const { select, columns } = issueBatchSource(
+			const { select, columns, ctes } = issueBatchSource(
 				'insert',
 				this.batchSource,
 				this.issueBatchRead,
+				this.cteChain,
 			);
 			return {
 				type: 'insert_select',
 				table: this.table,
 				select,
 				columns,
+				...(ctes !== undefined && { ctes }),
 				...(this.returningColumns &&
 					this.returningColumns.length > 0 && {
 						returning: this.returningColumns,
@@ -1984,6 +2099,7 @@ export class DeleteBuilder<
 export class UpsertBuilder<
 	TRow = unknown,
 	TResult = void,
+	TSources extends string = never,
 > extends MutationBuilderBase<TResult, UpsertIntent | UpsertSelectIntent> {
 	private readonly valuesData: readonly Record<string, unknown>[];
 	private readonly valuesGiven: boolean;
@@ -2029,16 +2145,43 @@ export class UpsertBuilder<
 	}
 
 	/**
+	 * @internal Whether this builder ends `chain`: created by the chain's
+	 * scope and reading one of its CTEs with `from(name)` (#1212).
+	 */
+	endsCteChain(chain: CteChainSource): boolean {
+		return this.cteChain === chain && this.batchSource?.cte !== undefined;
+	}
+
+	/** @internal Whether a `withCte` chain's scope created this builder (#1212). */
+	belongsToCteChain(): boolean {
+		return this.cteChain !== undefined;
+	}
+
+	/**
 	 * Upsert the rows of a batch (#1189): `orm.batchValues(...)`, read as
 	 * `orm.from(batch)` reads it. `columns` lists the target columns to insert
 	 * (default: the batch's columns, plus `ord` with ordinality). Exclusive
-	 * with `values()`.
+	 * with `values()`. Inside a `withCte` chain's `query()` callback, the
+	 * source may instead be a CTE of the chain, with `columns` required (#1212).
 	 */
 	from(
 		batch: BatchValuesRef,
 		options?: BatchSourceOptions,
-	): UpsertBuilder<TRow, TResult> {
-		return new UpsertBuilder<TRow, TResult>({
+	): UpsertBuilder<TRow, TResult, TSources>;
+	/**
+	 * Read the rows of a CTE of the `withCte` chain whose `query()` scope
+	 * created this builder (#1212); `columns` is required and is resolved as
+	 * `db.select(name).columns(columns)` resolves it.
+	 */
+	from(
+		cte: TSources,
+		options: CteSourceOptions,
+	): UpsertBuilder<TRow, TResult, TSources>;
+	from(
+		batch: BatchValuesRef | string,
+		options?: BatchSourceOptions,
+	): UpsertBuilder<TRow, TResult, TSources> {
+		return new UpsertBuilder<TRow, TResult, TSources>({
 			...this.baseOpts,
 			onConflict: this.conflictTarget,
 			action: this.conflictAction,
@@ -2049,21 +2192,22 @@ export class UpsertBuilder<
 				options,
 				this.valuesGiven,
 				this.batchSource,
+				this.cteChain,
 			),
 		});
 	}
 
 	/**
-	 * Keep only the batch rows matching `condition` (#1189). Accepted after
-	 * `from()`; successive calls combine with AND.
+	 * Keep only the source rows matching `condition`, from a batch (#1189) or
+	 * a CTE (#1212). Accepted after `from()`; successive calls combine with AND.
 	 */
 	where(
 		condition:
 			| WhereIntent
 			| PredicateRef
 			| WhereFilter<Record<string, unknown>>,
-	): UpsertBuilder<TRow, TResult> {
-		return new UpsertBuilder<TRow, TResult>({
+	): UpsertBuilder<TRow, TResult, TSources> {
+		return new UpsertBuilder<TRow, TResult, TSources>({
 			...this.baseOpts,
 			onConflict: this.conflictTarget,
 			action: this.conflictAction,
@@ -2082,10 +2226,10 @@ export class UpsertBuilder<
 			(TInput extends readonly Insertable<TRow>[]
 				? ExactMutationRows<TInput, Insertable<TRow>>
 				: ExactMutationPayload<TInput, Insertable<TRow>>),
-	): UpsertBuilder<TRow, TResult>;
+	): UpsertBuilder<TRow, TResult, TSources>;
 	values(
 		data: Insertable<TRow> | readonly Insertable<TRow>[],
-	): UpsertBuilder<TRow, TResult> {
+	): UpsertBuilder<TRow, TResult, TSources> {
 		if (this.batchSource !== undefined)
 			throw new InvalidOperationError(
 				'upsert',
@@ -2097,7 +2241,7 @@ export class UpsertBuilder<
 			valueArray,
 		);
 		assertMutationPayloadColumns('upsert', this.model, this.table, columns);
-		return new UpsertBuilder<TRow, TResult>({
+		return new UpsertBuilder<TRow, TResult, TSources>({
 			...this.baseOpts,
 			values: (valueArray as readonly Record<string, unknown>[]).map(
 				(row, index) => coerceMutationValues(row, 'upsert', rowKeys[index]),
@@ -2114,8 +2258,8 @@ export class UpsertBuilder<
 	 */
 	onConflict(
 		columns: readonly MutationKey<TRow>[],
-	): UpsertBuilder<TRow, TResult> {
-		return new UpsertBuilder<TRow, TResult>({
+	): UpsertBuilder<TRow, TResult, TSources> {
+		return new UpsertBuilder<TRow, TResult, TSources>({
 			...this.baseOpts,
 			...this.sourceState,
 			onConflict: { columns: columns as readonly string[] },
@@ -2130,8 +2274,10 @@ export class UpsertBuilder<
 	 * declared on this table; it is resolved to its physical database name, and
 	 * an undeclared name is rejected at compilation.
 	 */
-	onConflictConstraint(constraintName: string): UpsertBuilder<TRow, TResult> {
-		return new UpsertBuilder<TRow, TResult>({
+	onConflictConstraint(
+		constraintName: string,
+	): UpsertBuilder<TRow, TResult, TSources> {
+		return new UpsertBuilder<TRow, TResult, TSources>({
 			...this.baseOpts,
 			...this.sourceState,
 			onConflict: { constraint: constraintName },
@@ -2150,7 +2296,7 @@ export class UpsertBuilder<
 	doUpdate<TInput extends Updateable<TRow>>(
 		set?: ExactMutationPayload<TInput, Updateable<TRow>>,
 		where?: MutationWhereCondition,
-	): UpsertBuilder<TRow, TResult> {
+	): UpsertBuilder<TRow, TResult, TSources> {
 		if (set !== undefined) {
 			assertMutationObjectPayload('upsert', set);
 			if (Object.keys(set).length === 0)
@@ -2172,7 +2318,7 @@ export class UpsertBuilder<
 			}),
 			...(where && { where: toWhereIntent(where) }),
 		};
-		return new UpsertBuilder<TRow, TResult>({
+		return new UpsertBuilder<TRow, TResult, TSources>({
 			...this.baseOpts,
 			...this.sourceState,
 			onConflict: this.conflictTarget,
@@ -2184,8 +2330,8 @@ export class UpsertBuilder<
 	/**
 	 * On conflict, do nothing (skip the insert).
 	 */
-	doNothing(): UpsertBuilder<TRow, TResult> {
-		return new UpsertBuilder<TRow, TResult>({
+	doNothing(): UpsertBuilder<TRow, TResult, TSources> {
+		return new UpsertBuilder<TRow, TResult, TSources>({
 			...this.baseOpts,
 			...this.sourceState,
 			onConflict: this.conflictTarget,
@@ -2200,8 +2346,8 @@ export class UpsertBuilder<
 	 */
 	returning<K extends MutationKey<TRow>>(
 		columns: readonly K[],
-	): UpsertBuilder<TRow, MutationReturningRow<TRow, K>[]> {
-		return new UpsertBuilder<TRow, MutationReturningRow<TRow, K>[]>({
+	): UpsertBuilder<TRow, MutationReturningRow<TRow, K>[], TSources> {
+		return new UpsertBuilder<TRow, MutationReturningRow<TRow, K>[], TSources>({
 			...this.baseOpts,
 			...this.sourceState,
 			onConflict: this.conflictTarget,
@@ -2233,16 +2379,18 @@ export class UpsertBuilder<
 		}
 
 		if (this.batchSource !== undefined) {
-			const { select, columns } = issueBatchSource(
+			const { select, columns, ctes } = issueBatchSource(
 				'upsert',
 				this.batchSource,
 				this.issueBatchRead,
+				this.cteChain,
 			);
 			return {
 				type: 'upsert_select',
 				table: this.table,
 				select,
 				columns,
+				...(ctes !== undefined && { ctes }),
 				onConflict: this.conflictTarget,
 				action: this.conflictAction,
 				...(this.returningColumns &&

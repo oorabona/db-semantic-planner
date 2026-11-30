@@ -3888,8 +3888,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 
 	/**
 	 * Compile an insert-select intent (#1189): INSERT INTO target (columns)
-	 * SELECT ... FROM unnest(...) AS batch(...) [WHERE ...] [RETURNING ...].
-	 * The batch read is checked on its compiled plan before the references.
+	 * SELECT ... FROM unnest(...) AS batch(...) [WHERE ...] [RETURNING ...];
+	 * with `ctes` (#1212), INSERT INTO target (columns) WITH ... SELECT ...
+	 * FROM cte [WHERE ...]. The read is checked on its compiled plan before
+	 * the references.
 	 */
 	compileInsertSelect(
 		intent: InsertSelectIntent,

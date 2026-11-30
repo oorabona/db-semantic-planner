@@ -157,8 +157,9 @@ Query WHERE scalar comparisons and `inSubquery()` compile the body with its own 
 
 A common table expression (CTE) names a query so the rest of the statement can read it, as often as it needs.
 `orm.withCte(name)` declares one; `.as(query)` gives it a query body, `.withCte(next)` declares the next, and
-`.query(outer)` closes the chain with the statement's final query. A CTE is the one way to name an intermediate
-result: `orm.from()` and `.join()` refuse a query builder and point to `withCte`.
+`.query(outer)` closes the chain with the statement's final query: a read, or an insert or upsert that writes the
+rows of one of its CTEs (below). A CTE is the one way to name an intermediate result: `orm.from()` and `.join()`
+refuse a query builder and point to `withCte`.
 
 ```typescript
 import { schema, createOrm, eq, ref, subquery } from '@dbsp/core';
@@ -218,6 +219,23 @@ orm
   `.fromUnnest()` replaces the first, as before); a CTE with no source; a body that is a subquery builder, a set
   operation, another chain, `orm.recursive()`, `orm.nql`, a mutation or a `batchValues` source; `withIndex()` on a
   query body; a query body CTE named like a declared table (an unnest CTE of that name is accepted).
+- **Closing with an insert or upsert.** In the `query()` callback, `db.insert(table)` and `db.upsert(table)` read a
+  CTE of the chain with `.from(name, { columns })`; `.where()`, the conflict methods and `.returning()` work as with
+  a batch source ([Mutations](./mutations#insert-or-upsert-from-a-batch)). The statement is
+  `INSERT INTO table (columns) WITH … SELECT … FROM name …`: the WITH belongs to the source SELECT, so the conflict
+  clause and RETURNING never see a CTE name, and a table name there reads the table even when a CTE has that name.
+  The callback must return that builder: a builder from `orm.insert()`, or a scope builder with `.values()` or a
+  batch source, is refused.
+
+  ```typescript
+  orm
+    .withCte('recent')
+    .as(orm.select('posts').columns(['id', 'authorId']).where(eq('authorId', 7)))
+    .query((db) => db.insert('posts').from('recent', { columns: ['id', 'authorId'] }))
+    .dump();
+  // SQL: INSERT INTO posts (id, "authorId") WITH recent AS (SELECT posts.id, posts."authorId" FROM posts
+  //        WHERE posts.score = $1 AND posts."authorId" = $2) SELECT recent.id, recent."authorId" FROM recent
+  ```
 - **PostgreSQL 10 and 11** treat a CTE as an optimisation fence: the outer query's conditions do not reach its body.
   PostgreSQL 12 and later can inline a CTE read once.
 

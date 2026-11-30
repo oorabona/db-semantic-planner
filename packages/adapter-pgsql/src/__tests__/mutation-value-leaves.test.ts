@@ -1364,6 +1364,9 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 					...(intent.type === 'insert_select' && {
 						select: intent.select.from,
 					}),
+					...((intent.type === 'insert_select' ||
+						intent.type === 'upsert_select') &&
+						intent.ctes !== undefined && { ctes: intent.ctes.length }),
 				});
 				return ctx;
 			});
@@ -1394,6 +1397,104 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			},
 		]);
 		expect(sent).toHaveLength(2);
+
+		// A CTE source (#1212), from a builder captured in a callback that
+		// returns a read: the hook sees the chain; the builder executes.
+		seen.length = 0;
+		sent.length = 0;
+		let captured: { execute(): Promise<unknown> } | undefined;
+		recorded
+			.withCte('c')
+			.fromUnnest({ id: [1], score: [2] })
+			.query((db: any) => {
+				captured = db.insert('archive').from('c', { columns: ['id', 'score'] });
+				return db.select('c');
+			});
+		await captured?.execute();
+		expect(seen).toEqual([
+			{
+				operation: 'insert_select',
+				cardinality: 'bulk',
+				data: undefined,
+				frozen: true,
+				select: 'c',
+				ctes: 1,
+			},
+		]);
+		expect(sent).toEqual([
+			{
+				sql: 'INSERT INTO archive (id, score) WITH c AS (SELECT t.id AS id, t.score AS score FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS t(id, score)) SELECT c.id, c.score FROM c',
+				params: [[1], [2]],
+			},
+		]);
+
+		// A change to the caller's arrays while a hook awaits does not reach the
+		// statement, and a hook cannot replace what is compiled.
+		const ids = [1];
+		const waiting = recordingOrm(
+			createHookManager().beforeMutation(async (ctx) => {
+				ids[0] = 99;
+				await Promise.resolve();
+				return ctx;
+			}),
+		);
+		await waiting.orm
+			.withCte('c')
+			.fromUnnest({ id: ids, score: [2] })
+			.query((db: any) =>
+				db.insert('archive').from('c', { columns: ['id', 'score'] }),
+			)
+			.execute();
+		expect(waiting.sent.map((statement) => statement.params)).toEqual([
+			[[1], [2]],
+		]);
+		const edits: ((intent: any) => void)[] = [
+			(intent) => {
+				intent.ctes[0] = {
+					kind: 'unnestCte',
+					name: 'c',
+					columns: { id: [9], score: [9] },
+				};
+			},
+			(intent) => {
+				intent.ctes[0].columns.id = [9];
+			},
+			(intent) => {
+				intent.ctes[0].columns.id[0] = 9;
+			},
+		];
+		for (const edit of edits) {
+			const editing = recordingOrm(
+				createHookManager().beforeMutation((ctx) => {
+					edit(ctx.intent);
+					return ctx;
+				}),
+			);
+			await expect(
+				editing.orm
+					.withCte('c')
+					.fromUnnest({ id: [1], score: [2] })
+					.query((db: any) =>
+						db.insert('archive').from('c', { columns: ['id', 'score'] }),
+					)
+					.execute(),
+			).rejects.toThrow(TypeError);
+			expect(editing.sent).toEqual([]);
+		}
+		const bodyEditing = recordingOrm(
+			createHookManager().beforeMutation((ctx) => {
+				(ctx.intent as any).ctes[0].query = undefined;
+				return ctx;
+			}),
+		);
+		await expect(
+			bodyEditing.orm
+				.withCte('r')
+				.as(bodyEditing.orm.select('posts').columns(['id']))
+				.query((db: any) => db.insert('archive').from('r', { columns: ['id'] }))
+				.execute(),
+		).rejects.toThrow(TypeError);
+		expect(bodyEditing.sent).toEqual([]);
 		const tampering = recordingOrm(
 			createHookManager().beforeMutation((ctx) => {
 				const intent = ctx.intent as unknown as {
@@ -1539,7 +1640,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			])
 				refuses(
 					() => start().from(source),
-					'from() takes orm.batchValues(...); a table or a query is not an insert source',
+					'from() takes orm.batchValues(...) or a CTE name of its withCte() chain; a table or a query is not an insert source: name a query with withCte(name).as(query)',
 				);
 			const builder =
 				op === 'insert'

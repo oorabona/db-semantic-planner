@@ -29,7 +29,7 @@ import {
 	subquery,
 	type WhereIntent,
 } from '@dbsp/core';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, expectTypeOf, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 import { stringMutationOrm } from '../test-compat/issue-441.js';
 
@@ -2060,5 +2060,637 @@ describe('a query body CTE (#1190)', () => {
 			sql: 'WITH a AS (SELECT users.id FROM users WHERE users.score = $1 FOR UPDATE), users AS (SELECT t.id AS id FROM unnest(CAST($2 AS int4[])) AS t(id)) SELECT a.* FROM a',
 			params: [1, [9]],
 		});
+	});
+});
+
+describe('a chain ending with an insert (#1212)', () => {
+	const tables = {
+		posts: {
+			id: { type: 'integer', primaryKey: true },
+			score: 'integer',
+			title: 'text',
+			authorId: 'integer',
+		},
+		notes: {
+			id: { type: 'integer', primaryKey: true },
+			postId: 'integer',
+			title: 'text',
+			body: 'text',
+		},
+		archive: {
+			id: { type: 'integer', primaryKey: true },
+			score: 'integer',
+			title: 'text',
+			authorId: 'integer',
+			postId: 'integer',
+		},
+	} as const;
+	const plain = schema(tables);
+	const filtered = schema(tables, undefined, {
+		defaultFilters: { posts: eq('score', 0) },
+	});
+	const ormOf = (model: typeof plain, dbCasing?: 'snake_case') =>
+		createOrm({
+			schema: model,
+			adapter: createPgCompileOnlyAdapter({
+				model: model.model,
+				...(dbCasing !== undefined && { dbCasing }),
+			}),
+			suppressDxWarnings: true,
+		});
+	const orm = ormOf(plain);
+	const fOrm = ormOf(filtered);
+	const C = ['id', 'score', 'title'];
+	const sqlOf = (builder: {
+		dump(): { sql: string; parameters: readonly unknown[] };
+	}) => {
+		const { sql, parameters } = builder.dump();
+		return { sql, parameters };
+	};
+	const refusal = (operation: string, reason: string) =>
+		expect.objectContaining({
+			name: 'InvalidOperationError',
+			operation,
+			reason,
+		});
+	const thrown = (run: () => unknown): unknown => {
+		try {
+			run();
+		} catch (error) {
+			return error;
+		}
+		throw new Error('expected a refusal');
+	};
+	const recent = (o: typeof orm) =>
+		o
+			.withCte('recent')
+			.as(
+				o.select('posts').columns(['id', 'score', 'title']).where(gt('id', 5)),
+			);
+
+	it('inserts the rows of a CTE', () => {
+		expect(
+			sqlOf(
+				recent(orm).query((db) =>
+					db.insert('archive').from('recent', { columns: C }),
+				),
+			),
+		).toEqual({
+			sql: 'INSERT INTO archive (id, score, title) WITH recent AS (SELECT posts.id, posts.score, posts.title FROM posts WHERE posts.id > $1) SELECT recent.id, recent.score, recent.title FROM recent',
+			parameters: [5],
+		});
+		expect(
+			sqlOf(
+				recent(fOrm).query((db) =>
+					db.insert('archive').from('recent', { columns: C }),
+				),
+			),
+		).toEqual({
+			sql: 'INSERT INTO archive (id, score, title) WITH recent AS (SELECT posts.id, posts.score, posts.title FROM posts WHERE posts.score = $1 AND posts.id > $2) SELECT recent.id, recent.score, recent.title FROM recent',
+			parameters: [0, 5],
+		});
+		// A subquery in a body keeps its table's default filter, as the read does.
+		expect(
+			sqlOf(
+				fOrm
+					.withCte('r')
+					.as(
+						fOrm
+							.select('notes')
+							.columns(['id', 'title'])
+							.where(rawExists(subquery('posts').select('id'))),
+					)
+					.query((db) =>
+						db.insert('archive').from('r', { columns: ['id', 'title'] }),
+					),
+			),
+		).toEqual({
+			sql: 'INSERT INTO archive (id, title) WITH r AS (SELECT notes.id, notes.title FROM notes WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1)) SELECT r.id, r.title FROM r',
+			parameters: [0],
+		});
+		// Two CTEs: the second body's parameters follow the first's.
+		expect(
+			sqlOf(
+				recent(orm)
+					.withCte('b')
+					.as((db) => db.select('recent').where(gt('id', 1)))
+					.query((db) => db.insert('archive').from('b', { columns: C })),
+			),
+		).toEqual({
+			sql: 'INSERT INTO archive (id, score, title) WITH recent AS (SELECT posts.id, posts.score, posts.title FROM posts WHERE posts.id > $1), b AS (SELECT recent.* FROM recent WHERE recent.id > $2) SELECT b.id, b.score, b.title FROM b',
+			parameters: [5, 1],
+		});
+	});
+
+	it('upserts the rows of a CTE', () => {
+		const all = (o: typeof orm) =>
+			o
+				.withCte('recent')
+				.as(o.select('posts').columns(['id', 'score', 'title']));
+		expect(
+			sqlOf(
+				all(orm).query((db) =>
+					db
+						.upsert('archive')
+						.from('recent', { columns: C })
+						.where(eq('title', 't'))
+						.onConflict(['id'])
+						.doUpdate({ score: 9 })
+						.returning(['id']),
+				),
+			),
+		).toEqual({
+			sql: 'INSERT INTO archive (id, score, title) WITH recent AS (SELECT posts.id, posts.score, posts.title FROM posts) SELECT recent.id, recent.score, recent.title FROM recent WHERE recent.title = $1 ON CONFLICT (id) DO UPDATE SET score = $2 RETURNING archive.id AS id',
+			parameters: ['t', 9],
+		});
+		expect(
+			sqlOf(
+				recent(fOrm).query((db) =>
+					db
+						.upsert('archive')
+						.from('recent', { columns: C })
+						.where(eq('title', 't'))
+						.onConflict(['id'])
+						.doUpdate({ score: 9 }),
+				),
+			),
+		).toEqual({
+			sql: 'INSERT INTO archive (id, score, title) WITH recent AS (SELECT posts.id, posts.score, posts.title FROM posts WHERE posts.score = $1 AND posts.id > $2) SELECT recent.id, recent.score, recent.title FROM recent WHERE recent.title = $3 ON CONFLICT (id) DO UPDATE SET score = $4',
+			parameters: [0, 5, 't', 9],
+		});
+		const prefix =
+			'INSERT INTO archive (id, score, title) WITH recent AS (SELECT posts.id, posts.score, posts.title FROM posts) SELECT recent.id, recent.score, recent.title FROM recent ';
+		const ending = (
+			close: (
+				builder: ReturnType<typeof orm.upsert<'archive'>>,
+			) => ReturnType<typeof orm.upsert<'archive'>>,
+		) =>
+			all(orm)
+				.query((db) =>
+					close(db.upsert('archive') as never).from(
+						'recent' as never,
+						{ columns: C } as never,
+					),
+				)
+				.dump().sql;
+		expect(ending((b) => b.onConflict(['id']).doNothing())).toBe(
+			`${prefix}ON CONFLICT (id) DO NOTHING`,
+		);
+		expect(
+			ending((b) =>
+				b.onConflictConstraint('pk_archive').doUpdate({ score: 9 }),
+			),
+		).toBe(
+			`${prefix}ON CONFLICT ON CONSTRAINT pk_archive DO UPDATE SET score = $1`,
+		);
+		expect(ending((b) => b.onConflict(['id']).doUpdate())).toBe(
+			`${prefix}ON CONFLICT (id) DO UPDATE SET score = excluded.score, title = excluded.title`,
+		);
+	});
+
+	it('checks the bind limit on the whole upsert', () => {
+		// Each comparison of the body binds 1 parameter, the conflict set 1.
+		const where = (comparisons: number) => ({
+			kind: 'or' as const,
+			conditions: Array.from({ length: comparisons }, () => ({
+				kind: 'comparison' as const,
+				field: 'id',
+				operator: 'eq' as const,
+				value: 7,
+			})),
+		});
+		const upsert = (comparisons: number) =>
+			orm
+				.withCte('recent')
+				.as(orm.select('posts').columns(['id']).where(where(comparisons)))
+				.query((db) =>
+					db
+						.upsert('archive')
+						.from('recent', { columns: ['id'] })
+						.onConflict(['id'])
+						.doUpdate({ score: 9 }),
+				)
+				.dump();
+		const fits = upsert(65534);
+		expect(fits.parameters).toHaveLength(65535);
+		expect(
+			fits.sql.endsWith('ON CONFLICT (id) DO UPDATE SET score = $65535'),
+		).toBe(true);
+		expect(thrown(() => upsert(65535))).toEqual(
+			refusal(
+				'upsert',
+				'upsert: batch requires 65536 parameters, exceeding PostgreSQL limit 65535',
+			),
+		);
+	});
+
+	it('reads the listed columns of a CTE', () => {
+		expect(
+			recent(orm)
+				.query((db) =>
+					db.insert('archive').from('recent', { columns: ['score', 'id'] }),
+				)
+				.dump().sql,
+		).toBe(
+			'INSERT INTO archive (score, id) WITH recent AS (SELECT posts.id, posts.score, posts.title FROM posts WHERE posts.id > $1) SELECT recent.score, recent.id FROM recent',
+		);
+		expect(
+			sqlOf(
+				orm
+					.withCte('a')
+					.fromUnnest({ id: [1], authorId: [8] })
+					.query((db) =>
+						db.insert('archive').from('a', { columns: ['id', 'authorId'] }),
+					),
+			),
+		).toEqual({
+			sql: 'INSERT INTO archive (id, "authorId") WITH a AS (SELECT t.id AS id, t."authorId" AS "authorId" FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS t(id, "authorId")) SELECT a.id, a."authorId" FROM a',
+			parameters: [[1], [8]],
+		});
+		expect(
+			orm
+				.withCte('c')
+				.as(orm.select('posts'))
+				.query((db) =>
+					db.insert('archive').from('c', { columns: ['id', 'title'] }),
+				)
+				.dump().sql,
+		).toBe(
+			'INSERT INTO archive (id, title) WITH c AS (SELECT posts.* FROM posts) SELECT c.id, c.title FROM c',
+		);
+		expect(
+			orm
+				.withCte('a')
+				.fromUnnest({ id: [1], title: ['x'] })
+				.withCte('c')
+				.as((db) =>
+					db
+						.select('a')
+						.join('notes', { as: 'n', on: eq('a.id', exprRef('n.postId')) })
+						.columns(['id', exprRef('n.postId').as('postId')]),
+				)
+				.query((db) =>
+					db.insert('archive').from('c', { columns: ['id', 'postId'] }),
+				)
+				.dump().sql,
+		).toBe(
+			'INSERT INTO archive (id, "postId") WITH a AS (SELECT t.id AS id, t.title AS title FROM unnest(CAST($1 AS int4[]), CAST($2 AS text[])) AS t(id, title)), c AS (SELECT a.id, n."postId" AS "postId" FROM a JOIN notes AS n ON a.id = n."postId") SELECT c.id, c."postId" FROM c',
+		);
+	});
+
+	it('reads physical labels under snake_case', () => {
+		const snake = ormOf(plain, 'snake_case');
+		expect(
+			snake
+				.withCte('a')
+				.fromUnnest({ id: [1], authorId: [8] })
+				.query((db) =>
+					db.insert('archive').from('a', { columns: ['id', 'authorId'] }),
+				)
+				.dump().sql,
+		).toBe(
+			'INSERT INTO archive (id, author_id) WITH a AS (SELECT t.id AS id, t."authorId" AS "authorId" FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS t(id, "authorId")) SELECT a.id, a."authorId" FROM a',
+		);
+		expect(
+			snake
+				.withCte('c')
+				.as(snake.select('posts'))
+				.query((db) =>
+					db.insert('archive').from('c', { columns: ['id', 'authorId'] }),
+				)
+				.dump().sql,
+		).toBe(
+			'INSERT INTO archive (id, author_id) WITH c AS (SELECT posts.* FROM posts) SELECT c.id, c.author_id FROM c',
+		);
+	});
+
+	it('exposes the chain in the intent', () => {
+		const built = recent(orm).query((db) =>
+			db.insert('archive').from('recent', { columns: C }),
+		);
+		const intent = built.dump().intent as unknown as {
+			type: string;
+			columns: string[];
+			ctes: { kind: string; name: string }[];
+			select: { from: string; select: unknown };
+		};
+		expect(intent.type).toBe('insert_select');
+		expect(intent.columns).toEqual(C);
+		expect(intent.ctes.map((cte) => [cte.kind, cte.name])).toEqual([
+			['simpleCte', 'recent'],
+		]);
+		expect(intent.select.from).toBe('recent');
+		expect(intent.select.select).toEqual({ type: 'fields', fields: C });
+
+		// Each terminal issues the chain anew; the callback runs once.
+		const ids = [1, 2];
+		let calls = 0;
+		const mixed = orm
+			.withCte('seed')
+			.fromUnnest({ id: ids, score: [5, 6] })
+			.withCte('recent')
+			.as((db) => db.select('posts').columns(['id']))
+			.query((db) => {
+				calls += 1;
+				return db.insert('archive').from('recent', { columns: ['id'] });
+			});
+		type Cte = {
+			name: string;
+			query?: unknown;
+			columns?: Record<string, readonly unknown[]>;
+		};
+		const named = (dump: { intent: unknown }, name: string) =>
+			(dump.intent as { ctes: Cte[] }).ctes.find(
+				(cte) => cte.name === name,
+			) as Cte;
+		const first = mixed.dump();
+		ids[0] = 9;
+		const second = mixed.dump();
+		expect(calls).toBe(1);
+		expect(named(first, 'recent').query).not.toBe(
+			named(second, 'recent').query,
+		);
+		const firstIds = named(first, 'seed').columns?.id;
+		expect(firstIds).not.toBe(ids);
+		expect(firstIds).not.toBe(named(second, 'seed').columns?.id);
+		expect(Object.isFrozen(firstIds)).toBe(true);
+		expect(first.parameters[0]).toEqual([1, 2]);
+		expect(second.parameters[0]).toEqual([9, 2]);
+		ids.push(3);
+		expect(thrown(() => mixed.dump())).toEqual(
+			refusal(
+				'insert',
+				"insert_select CTE 'seed' has columns of unequal length (3, 2)",
+			),
+		);
+
+		// A builder captured in a call that returns a read compiles on its own.
+		let captured: unknown;
+		recent(orm).query((db) => {
+			captured = db.insert('archive').from('recent', { columns: ['id'] });
+			return db.select('recent');
+		});
+		expect((captured as { dump(): { sql: string } }).dump().sql).toBe(
+			'INSERT INTO archive (id) WITH recent AS (SELECT posts.id, posts.score, posts.title FROM posts WHERE posts.id > $1) SELECT recent.id FROM recent',
+		);
+	});
+
+	it('types the closing builder', () => {
+		// Type-level only: these lines are checked by `pnpm typecheck`, not run.
+		if (false as boolean) {
+			const r = recent(orm).query((db) =>
+				db.insert('archive').from('recent', { columns: ['id'] }),
+			);
+			expectTypeOf(r.dump().parameters).toEqualTypeOf<readonly unknown[]>();
+			// @ts-expect-error a mutation builder has no all()
+			r.all;
+			// The same result type as the builder outside a chain.
+			const outside = orm
+				.insert('archive')
+				.values({ id: 1 })
+				.returning(['id'])
+				.execute();
+			expectTypeOf(r.returning(['id']).execute()).toEqualTypeOf(outside);
+			const u = recent(orm).query((db) =>
+				db
+					.upsert('archive')
+					.onConflict(['id'])
+					.doNothing()
+					.returning(['id'])
+					.from('recent', { columns: ['id'] }),
+			);
+			expectTypeOf(u.execute()).toEqualTypeOf(outside);
+			const name = 'dyn' as string;
+			orm
+				.withCte(name)
+				.as(orm.select('posts'))
+				.query((db) => db.insert('archive').from(name, { columns: ['id'] }));
+			recent(orm).as((db) => {
+				// @ts-expect-error a body scope has no insert
+				db.insert('archive');
+				return db.select('posts');
+			});
+			recent(orm).query((db) => {
+				// @ts-expect-error not a CTE of the chain
+				db.insert('archive').from('missing', { columns: ['id'] });
+				// @ts-expect-error a CTE source lists its columns
+				db.insert('archive').from('recent');
+				// @ts-expect-error not a table of the model
+				db.insert('unknown');
+				db.insert('archive').from('recent', { columns: ['id'] });
+				return db.select('recent');
+			});
+			// @ts-expect-error outside a chain, a CTE name is not a source
+			orm.insert('archive').from('recent', { columns: ['id'] });
+		}
+	});
+
+	it('refuses a source that is not a CTE of the chain', () => {
+		const message =
+			'from() takes orm.batchValues(...) or a CTE name of its withCte() chain; a table or a query is not an insert source: name a query with withCte(name).as(query)';
+		expect(
+			thrown(() =>
+				recent(orm).query((db) =>
+					db.insert('archive').from('posts' as never, { columns: ['id'] }),
+				),
+			),
+		).toEqual(refusal('insert', message));
+		expect(
+			thrown(() =>
+				orm
+					.insert('archive')
+					.from('recent' as never, { columns: ['id'] } as never),
+			),
+		).toEqual(refusal('insert', message));
+		expect(
+			thrown(() =>
+				recent(orm).query((db) => db.upsert('archive').from('recent' as never)),
+			),
+		).toEqual(
+			refusal(
+				'upsert',
+				"from('recent') reads a CTE: list the columns to insert with from('recent', { columns })",
+			),
+		);
+		expect(
+			thrown(() =>
+				recent(orm).query((db) =>
+					db.insert('archive').from('recent', { columns: [] }),
+				),
+			),
+		).toEqual(
+			refusal('insert', 'from() columns must name at least one column'),
+		);
+		expect(
+			thrown(() =>
+				recent(orm).query((db) =>
+					db.insert('archive').from('recent', { columns: ['id', 'id'] }),
+				),
+			),
+		).toEqual(refusal('insert', "from() columns name 'id' twice"));
+	});
+
+	it('refuses a callback result that does not end the chain', () => {
+		const closing = refusal(
+			'withCte',
+			'withCte().query() callback must return a query builder, or db.insert()/db.upsert() reading a CTE of the chain with from(name)',
+		);
+		expect(
+			thrown(() =>
+				recent(orm).query(
+					(db) => db.insert('archive').values({ id: 1 }) as never,
+				),
+			),
+		).toEqual(closing);
+		expect(
+			thrown(() =>
+				recent(orm).query(
+					(db) =>
+						db
+							.insert('archive')
+							.from(orm.batchValues([[1]], ['id'], ['integer'])) as never,
+				),
+			),
+		).toEqual(closing);
+		let other: unknown;
+		orm
+			.withCte('recent')
+			.as(orm.select('posts').columns(['id']))
+			.query((db) => {
+				other = db.insert('archive').from('recent', { columns: ['id'] });
+				return db.select('recent');
+			});
+		expect(thrown(() => recent(orm).query(() => other as never))).toEqual(
+			closing,
+		);
+		const link = recent(orm);
+		let first: unknown;
+		link.query((db) => {
+			first = db.insert('archive').from('recent', { columns: ['id'] });
+			return db.select('recent');
+		});
+		expect(thrown(() => link.query(() => first as never))).toEqual(closing);
+	});
+
+	it('refuses a listed column the read refuses', () => {
+		expect(() =>
+			recent(orm)
+				.query((db) =>
+					db.insert('archive').from('recent', { columns: ['id', 'authorId'] }),
+				)
+				.dump(),
+		).toThrow(
+			"Local relation 'recent' does not project expression column 'authorId'.",
+		);
+		const a = orm.withCte('a').fromUnnest({ id: [1], title: ['x'] });
+		expect(() =>
+			a
+				.withCte('c')
+				.as((db) =>
+					db
+						.select('a')
+						.join('notes', { as: 'n', on: eq('a.id', exprRef('n.postId')) })
+						.columns(['id', exprRef('n.postId')]),
+				)
+				.query((db) =>
+					db.insert('archive').from('c', { columns: ['id', 'postId'] }),
+				)
+				.dump(),
+		).toThrow(
+			"Local relation 'c' does not project expression column 'postId'.",
+		);
+		expect(() =>
+			a
+				.withCte('c')
+				.as((db) =>
+					db.select('a').columns(['id', fn('lower', exprRef('a.title'))]),
+				)
+				.query((db) =>
+					db.insert('archive').from('c', { columns: ['id', 'lower' as 'id'] }),
+				)
+				.dump(),
+		).toThrow("Local relation 'c' does not project expression column 'lower'.");
+		expect(() =>
+			a
+				.withCte('c')
+				.as((db) => db.select('a').columns(['id', 'title', 'title']))
+				.query((db) => db.insert('archive').from('c', { columns: ['id'] }))
+				.dump(),
+		).toThrow("Duplicate projected output 'title'");
+		expect(() =>
+			orm
+				.withCte('c')
+				.as(orm.select('notes'))
+				.query((db) =>
+					db.insert('archive').from('c', { columns: ['id', 'body'] }),
+				)
+				.dump(),
+		).toThrow(
+			"Declared column 'archive.body' is missing from the physical inventory.",
+		);
+	});
+
+	it('refuses a lock on a CTE read', () => {
+		expect(
+			thrown(() =>
+				orm
+					.withCte('c')
+					.as(orm.select('posts').columns(['id']))
+					.query((db) =>
+						db
+							.insert('archive')
+							.from('c', { columns: ['id'] })
+							.where(
+								eq('id', db.select('c').columns(['id']).limit(1).forUpdate()),
+							),
+					)
+					.dump(),
+			),
+		).toEqual(
+			refusal(
+				'withCte',
+				'a lock on a CTE read does not lock its source rows; put the lock in the body that reads the table',
+			),
+		);
+		expect(
+			orm
+				.withCte('a')
+				.as(orm.select('posts').columns(['id']).forUpdate())
+				.withCte('posts')
+				.fromUnnest({ id: [9] })
+				.query((db) => db.insert('archive').from('a', { columns: ['id'] }))
+				.dump().sql,
+		).toBe(
+			'INSERT INTO archive (id) WITH a AS (SELECT posts.id FROM posts FOR UPDATE), posts AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT a.id FROM a',
+		);
+	});
+
+	it('keeps the chain out of the conflict clause', () => {
+		expect(() =>
+			recent(orm)
+				.query((db) =>
+					db
+						.upsert('archive')
+						.from('recent', { columns: C })
+						.onConflict(['id'])
+						.doUpdate({ score: 9 }, rawExists(subquery('recent').select('id'))),
+				)
+				.dump(),
+		).toThrow();
+		expect(
+			orm
+				.withCte('posts')
+				.fromUnnest({ id: [1], score: [2], title: ['a'] })
+				.query((db) =>
+					db
+						.upsert('archive')
+						.from('posts', { columns: C })
+						.onConflict(['id'])
+						.doUpdate({ score: 9 }, rawExists(subquery('posts').select('id'))),
+				)
+				.dump().sql,
+		).toBe(
+			'INSERT INTO archive (id, score, title) WITH posts AS (SELECT t.id AS id, t.score AS score, t.title AS title FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[]), CAST($3 AS text[])) AS t(id, score, title)) SELECT posts.id, posts.score, posts.title FROM posts ON CONFLICT (id) DO UPDATE SET score = $4 WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq)',
+		);
 	});
 });
