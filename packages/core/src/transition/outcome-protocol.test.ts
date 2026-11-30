@@ -15,6 +15,11 @@ import {
 	outcomeClaimId,
 } from './outcome-protocol.js';
 
+type AdoptionOutcomeClaimPlan = Extract<
+	OutcomeClaimPlan,
+	{ readonly claimSpecies: 'adoption' }
+>;
+
 const address: LedgerAddress = {
 	scope: 'schema',
 	engine: 'postgresql',
@@ -181,6 +186,132 @@ describe('outcome claim admission (SC-30, SC-42)', () => {
 		expect(admit(plan('adopt', 'adopt-intent'), managed)).toMatchObject({
 			kind: 'outcome-protocol-refused',
 			reason: 'adopt-intent cannot open from stable state managed',
+		});
+	});
+
+	it('admits a take-over adopt-intent from managed only for an index whose recorded identity is not live', () => {
+		const identity = (oid: string) => ({
+			engine: 'postgresql',
+			format: 1,
+			value: { oid },
+		});
+		const chainAt = (target: LedgerAddress, oid: string | undefined) => [
+			{ ...event('adopt-intent', 'adopt-intent'), address: target },
+			{
+				...event('adopt', 'adopt', 'adopt-intent'),
+				address: target,
+				...(oid === undefined ? {} : { catalogueIdentity: identity(oid) }),
+				observed: { value: { name: target.name }, digest: 'observed' },
+			},
+		];
+		const takeOver = (
+			target: LedgerAddress,
+			extra: Partial<AdoptionOutcomeClaimPlan> = {},
+		): AdoptionOutcomeClaimPlan => ({
+			claimId: 'take-over',
+			claimSpecies: 'adoption',
+			address: target,
+			claimKind: 'adopt-intent',
+			statementBundle: { statements: [] },
+			requiresVacancy: false,
+			...extra,
+		});
+		const admitAt = (
+			value: OutcomeClaimPlan,
+			target: LedgerAddress,
+			recordedOid: string | undefined,
+			liveOid: string | undefined,
+			controller = { name: 'deployment', oid: '10' },
+		) =>
+			admitOutcomeClaim({
+				plan: value,
+				projection: projectLedgerChain({
+					ledger,
+					address: target,
+					events: chainAt(target, recordedOid),
+				}),
+				currentController: controller,
+				liveAddress: {
+					...target,
+					...(liveOid === undefined
+						? {}
+						: { catalogueIdentity: identity(liveOid) }),
+				},
+			});
+		const index: LedgerAddress = { ...address, kind: 'index', name: 'ix' };
+		expect(admitAt(takeOver(index), index, '41', '42').kind).toBe(
+			'admitted-outcome-claim',
+		);
+		expect(admitAt(takeOver(index), index, '42', '42')).toMatchObject({
+			kind: 'outcome-protocol-refused',
+			reason: 'adopt-intent for index ix refuses: its record is current',
+		});
+		expect(
+			admitAt(takeOver(index), index, '41', '42', {
+				name: 'other',
+				oid: '11',
+			}),
+		).toMatchObject({
+			kind: 'outcome-protocol-refused',
+			reason: 'claim take-over refuses managed-by-other controller deployment',
+		});
+		expect(
+			admitAt(takeOver(index, { requiresVacancy: true }), index, '41', '42'),
+		).toMatchObject({
+			kind: 'outcome-protocol-refused',
+			reason: 'adopt-intent cannot open from stable state managed',
+		});
+		expect(admitAt(takeOver(address), address, '41', '42')).toMatchObject({
+			kind: 'outcome-protocol-refused',
+			reason: 'adopt-intent cannot open from stable state managed',
+		});
+		expect(
+			admitAt(
+				{ ...plan('take-over', 'adopt-intent'), address: index },
+				index,
+				'41',
+				'42',
+			),
+		).toMatchObject({
+			kind: 'outcome-protocol-refused',
+			reason: 'adopt-intent cannot open from stable state managed',
+		});
+		const identified = {
+			...index,
+			catalogueIdentity: identity('40'),
+		} as LedgerAddress;
+		expect(admitAt(takeOver(identified), index, undefined, '42')).toMatchObject(
+			{
+				kind: 'outcome-protocol-refused',
+				reason: 'recorded address index ix has no catalogue identity',
+			},
+		);
+		expect(
+			admitOutcomeClaim({
+				plan: takeOver(index),
+				projection: projectLedgerChain({
+					ledger,
+					address: index,
+					events: chainAt(index, '41'),
+				}),
+				currentController: { name: 'deployment', oid: '10' },
+				liveAddress: {
+					...index,
+					name: 'other',
+					catalogueIdentity: identity('42'),
+				},
+			}),
+		).toMatchObject({
+			kind: 'outcome-protocol-refused',
+			reason: 'claim take-over live identity was read for another address',
+		});
+		expect(admitAt(takeOver(index), index, undefined, '42')).toMatchObject({
+			kind: 'outcome-protocol-refused',
+			reason: 'recorded address index ix has no catalogue identity',
+		});
+		expect(admitAt(takeOver(index), index, '41', undefined)).toMatchObject({
+			kind: 'outcome-protocol-refused',
+			reason: 'live address index ix has no catalogue identity',
 		});
 	});
 

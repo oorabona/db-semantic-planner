@@ -144,16 +144,15 @@ identity is the live index's OID.
 - **Hidden definition differences.** The schema comparison does not see a key's collation, which of
   two operator classes of the same name an index uses, or an operator class's parameters (such as
   `siglen`). The definition proof does. Converge refuses `unsupported-change` when the live index of a
-  declared name is valid, has no ledger record at its address, is not owned by an assert, sits on a
-  table converge manages or is adopting in the same call, and differs from its declaration only in
-  those properties. The way out is to recreate the index as declared. An assert's `owns` (an API
-  option, with the admission rules of [Owned surfaces](#owned-surfaces)) excludes an index from this
-  check. Two cases are outside this refusal, and the rest of the call proceeds as if the index matched.
-  One is an index that also differs in something else the comparison does not see, such as a key's
-  sort order ([#1172](https://github.com/oorabona/db-semantic-planner/issues/1172)). The other is an
-  index recreated under a name that already has a record, by hand or by `REINDEX … CONCURRENTLY`;
-  converge does not drop it either
-  ([#1187](https://github.com/oorabona/db-semantic-planner/issues/1187)).
+  declared name is valid, is not owned by an assert, sits on a table converge manages or is adopting
+  in the same call, and differs from its declaration only in those properties. This covers an index
+  with no ledger record at its address and, in apply only, a stale record (see
+  [Concurrent reindex](#concurrent-reindex)). The way out is to recreate the
+  index as declared. An assert's `owns` (an API option, with the admission rules of
+  [Owned surfaces](#owned-surfaces)) excludes an index from this check. An index that also differs in
+  something else the comparison does not see, such as a key's sort order
+  ([#1172](https://github.com/oorabona/db-semantic-planner/issues/1172)), is outside this refusal: an
+  index without a record proceeds as if it matched.
 - **Removals.** An index the model no longer declares is dropped when its record matches the live
   index. An index adopted before index records existed, and still named in its table's recorded
   adoption declaration, is recorded and then dropped in the same call when its live definition still
@@ -178,12 +177,88 @@ identity is the live index's OID.
 - **Privileges.** The definition proof creates a temporary table, so the role needs the database
   `TEMP` privilege, which PostgreSQL grants to `PUBLIC` by default.
 
+### Concurrent reindex
+
+This section is the complete rule; the API reference and the decision records point here.
+
+`REINDEX … CONCURRENTLY` builds a new index and swaps it in, so the index gets a new OID while its
+ledger record still names the old one. Plain `REINDEX` keeps the OID. An index record is **stale**
+when its chain projects `managed`, its last event records an OID, and a live index of that name on
+that table has another OID. A record with no OID, or a name with no live index, is never stale.
+
+- **Candidates.** Every call reads, in one statement, the stale records of the model's tables. A
+  stale record is a candidate when the model declares the index, no assert's `owns` names it, and its
+  table is managed under its live identity and is not adopted in the same call (an adopting call
+  leaves it for the next call).
+- **Check** lists each candidate in `ledgerMaintenance.staleIndexRecords` without proving it: it runs
+  neither definition proof, so it creates no temporary table for it and raises no refusal for it.
+- **Apply** proves each candidate, in model table order then declaration order:
+  1. against its declaration, with the scratch definition proof. An absent index is skipped. A
+     difference only in a key collation, an operator class or operator-class parameters refuses the
+     call `unsupported-change` before any step runs. Any other difference, a definition that no
+     longer builds, or an invalid index lists it as not re-recorded.
+  2. against the projection its chain recorded, on the same read. A difference, or a recorded
+     projection that is incomplete (as after a table re-address), lists it as not re-recorded.
+  3. its declaration is built as the version 3 generated postcondition that converge's own index
+     creations write, so a later table re-address through `dbsp apply` reads it. If that fails, the
+     index is listed as not re-recorded. No measured index shape reaches this case: proof 1 or
+     converge's create refusal comes first.
+
+  Each candidate that passes is re-recorded. Under its table's `ACCESS SHARE` lock, in its own
+  transaction, the chain must still record the planned OID. Both proofs run again, then
+  `adopt-intent` and `adopt` are appended with the live OID and the whole definition. The read-back
+  must see the same OID and the same whole definition as the proof.
+- **Order.** Index records run after table and sequence adoptions and before the generated changes.
+  Backfills, records made before a removal, and re-records share one order, by table name, then
+  index name, compared by code unit.
+- **Reporting.** A re-record is ledger upkeep, not a plan step. It is not in `applied`, a check's
+  `steps`, the key lists of `partially-applied`, or the plan digest. An apply reports
+  `ledgerMaintenance: { rerecordedIndexes: [{ table, index }], unprovedIndexes: [{ table, index,
+  reason }] }` on `no-drift`, `applied` and `partially-applied`, sorted by table then index name.
+  `ledgerMaintenance` is present only when a list is not empty. An apply whose only work was
+  re-records returns `no-drift`.
+- **Failure.** A re-record that fails is not listed. It stops the executor at that step, so later
+  index records and generated changes do not start. Application steps of the `before-generated-ddl`
+  phase stay committed. The re-record's transaction rolls back and leaves nothing open; the next
+  call plans again. The result follows the executor:
+  - a refusal of the re-record itself (its proof, its recorded OID, its read-back) is
+    `adoption-refused`;
+  - any other failure, such as a lock timeout, an admission refusal, or the index renamed or
+    dropped before the protocol reads its identity, is `execution-refused`;
+  - either one becomes `partially-applied` when an earlier step of the executor's manifest
+    committed; a committed application step alone does not count;
+  - an unacknowledged COMMIT is `transport-ambiguous`.
+
+  In `partially-applied`, re-record keys are left out of both key lists. A visible step that did not
+  start stays in `notStartedStepKeys`. A committed re-record is in
+  `ledgerMaintenance.rerecordedIndexes`.
+- **Check and apply differ in two places.** A check skips the definition proofs that an apply runs
+  for a candidate: an apply can refuse a hidden difference, or fail for a reason of the proof itself
+  (such as a missing `TEMP` privilege), where the check only lists the candidate. A step can fail
+  only while an apply executes.
+- **Removal.** A stale index the model no longer declares is not re-recorded. Its removal runs the
+  removal guards first, so a constraint dependent, the replica identity or a partitioned index still
+  refuses `unsupported-change`. Otherwise it refuses `unmanaged-object` with the reason that its
+  recorded identity is stale. To drop it, declare the index again and converge. Once an apply lists
+  it as re-recorded, remove the declaration and converge again
+  ([#1224](https://github.com/oorabona/db-semantic-planner/issues/1224)).
+- **Deparse bound.** The recorded `keyDefinitions` and `predicate` are PostgreSQL's deparse under the
+  session's `search_path`. A record written under one path and read under another can differ in
+  text; the index is then listed as differing from the one recorded.
+- **Rollback bound.** A binary older than this change reads a re-recorded chain as an
+  `invalid-lifecycle-edge` for that index. It neither manages nor drops the index until it is
+  upgraded.
+- **Record formats.** Converge records an index it creates or re-records with its whole definition,
+  as its index adoptions already did. An index created by `dbsp apply`, or by converge before this
+  change, keeps the shorter generated projection until it is re-recorded.
+
 A removal refused while converge plans writes nothing. One refused while it runs rolls back its own
 transaction; what the call committed before it stays (a ledger `initialize` created, an index record or
 a table adoption). A removal refuses with:
 
 - `unmanaged-object` when converge cannot prove it manages the index or its table. The detail names
-  the index and the table and, when one applies, the reason: its ledger record was released; it has no
+  the index and the table and, when one applies, the reason: its ledger record was released; its
+  recorded identity is stale (the index was reindexed), with the way to drop it; it has no
   record of its own and is not valid; it is not named in the declaration recorded when the table was adopted; that declaration
   holds an unnamed index entry; its recorded definition no longer applies to the table; or its
   definition differs from the one recorded.
@@ -211,23 +286,28 @@ foreign key's automatic index, or an index that became a constraint's index.
 
 | `result.kind` | Meaning |
 |---|---|
-| `no-drift` | Nothing to apply for the declared tables, sequences and enums, every `once` [application step](#application-steps) recorded, and every `assert` healthy. |
-| `applied` | Every planned step committed; `applied` lists their change kinds (`adopt_table`, `adopt_sequence` and `adopt_index` for adoptions, `drop_index` for a removal), followed by `application-step:<id>` for each application step that recorded a run. |
-| `partially-applied` | The steps in `completedStepKeys` committed; those in `notStartedStepKeys` did not commit (a step whose transaction rolled back is listed there too). `detail` says why. Both lists cover generated and adoption steps only: `before-generated-ddl` application steps that already ran stay committed and are not listed. |
+| `no-drift` | Nothing to apply for the declared tables, sequences and enums, every `once` [application step](#application-steps) recorded, and every `assert` healthy. It describes the plan: index re-records, if any, are reported separately in `ledgerMaintenance`. |
+| `applied` | Every planned step committed; `applied` lists their change kinds (`adopt_table`, `adopt_sequence` and `adopt_index` for adoptions, `drop_index` for a removal), followed by `application-step:<id>` for each application step that recorded a run. It names no re-record. |
+| `partially-applied` | The steps in `completedStepKeys` committed; those in `notStartedStepKeys` did not commit (a step whose transaction rolled back is listed there too). `detail` says why. Both lists cover generated and adoption steps only, not re-records: `before-generated-ddl` application steps that already ran stay committed and are not listed. |
 | `transport-ambiguous` | The connection was lost while a COMMIT was in flight. The next call observes whichever state PostgreSQL holds. |
+
+`no-drift`, `applied` and `partially-applied` can carry `ledgerMaintenance`, described under
+[Concurrent reindex](#concurrent-reindex).
 
 ## Checking without applying
 
 `convergePg(pool, physical, { mode: 'check' })` takes the ledger lock, runs the checks and
-planning refusals an apply runs before it starts executing, and returns without executing:
+planning refusals an apply runs before it starts executing (except the definition proof of a stale
+declared index, see [Concurrent reindex](#concurrent-reindex)), and returns without executing:
 
 | `result.kind` | Meaning |
 |---|---|
-| `no-drift` | An apply would find nothing to do. |
-| `would-apply` | `steps` lists, in execution order, the steps an apply would run. A generated or adoption step has `stepKey`, `kind` (a change kind, `adopt_table`, `adopt_sequence` or `adopt_index`), `address`, and the `table`, `column` and `details` of its change; an `adopt_index` step has `table`, `details` (`Adopt index <name>`) and `dependencyOrder`. An [application step](#application-steps) has only `kind: 'application-step'`, its `id`, `step` (`'once'` or `'assert'`) and, for an assert, `inspected`. `planDigest` identifies that plan. |
+| `no-drift` | An apply would find nothing to do in the plan. Re-record candidates are listed in `ledgerMaintenance.staleIndexRecords` (see [Concurrent reindex](#concurrent-reindex)). |
+| `would-apply` | `steps` lists, in execution order, the steps an apply would run, re-records left out. A generated or adoption step has `stepKey`, `kind` (a change kind, `adopt_table`, `adopt_sequence` or `adopt_index`), `address`, and the `table`, `column` and `details` of its change; an `adopt_index` step has `table`, `details` (`Adopt index <name>`) and `dependencyOrder`. An [application step](#application-steps) has only `kind: 'application-step'`, its `id`, `step` (`'once'` or `'assert'`) and, for an assert, `inspected`. `planDigest` identifies that plan. |
 
 Before executing, a check refuses as an apply would (`busy`, `ledger-absent`, `database-read-only`,
-`unsupported-change`, …), except that it never creates a ledger: with no ledger it refuses
+`unsupported-change`, …), with the two differences described under
+[Concurrent reindex](#concurrent-reindex). It never creates a ledger: with no ledger it refuses
 `ledger-absent` whatever `initialize` says. With a ledger, `initialize: 'adopt-existing'` lists the
 adoptions an apply would run. It commits nothing: the comparison's scratch DDL runs in a transaction that
 is rolled back, which is why a read-only target is refused, and the ledger is unchanged. Its answer
@@ -422,7 +502,7 @@ refusal, or a `partially-applied` or `transport-ambiguous` result.
 | `unmanaged-object` | A live object at an address converge would manage is not managed by dbsp: an existing table or sequence, an object created while converge was running, or an index whose removal converge cannot prove it manages. `dbsp migrate` exits 75 for it. |
 | `unmanaged-parent` | A change targets a table dbsp does not manage. |
 | `concurrent-drift` | A declared object disappeared while converge was planning. |
-| `adoption-refused` | An index record whose proof failed in its own transaction, or a table or sequence marked `adopt: true`, or treated as marked under `initialize: 'adopt-existing'`, could not be adopted. With an unknown ledger state, it is absent or differs from its declaration; a sequence is also refused when it is owned by a column (`OWNED BY`, serial or identity), is not `bigint` with cache 1, or is declared in another schema. An object already managed under the same catalogue identity is skipped, and its drift follows the ordinary rules (for example `unsupported-change`). Any other ledger state is refused, which includes a managed object that was dropped and recreated; converge offers no way to take it over. |
+| `adoption-refused` | An index record or re-record that refused in its own transaction (its proof, recorded OID or read-back; see [Concurrent reindex](#concurrent-reindex) for re-records, whose other failures are `execution-refused`), or a table or sequence marked `adopt: true`, or treated as marked under `initialize: 'adopt-existing'`, could not be adopted. With an unknown ledger state, it is absent or differs from its declaration; a sequence is also refused when it is owned by a column (`OWNED BY`, serial or identity), is not `bigint` with cache 1, or is declared in another schema. An object already managed under the same catalogue identity is skipped, and its drift follows the ordinary rules (for example `unsupported-change`). Any other ledger state is refused, which includes a managed object that was dropped and recreated; converge offers no way to take over a table or sequence; a declared index taken over after a concurrent reindex is described under [Concurrent reindex](#concurrent-reindex). |
 | `execution-refused` | The executor refused or failed a step; `detail` says why. |
 
 ## Adopting an existing install

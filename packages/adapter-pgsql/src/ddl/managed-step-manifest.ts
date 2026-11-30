@@ -1288,6 +1288,8 @@ export function createPgIndexAdoptionStep(input: {
 	readonly stepKey: string;
 	readonly order: number;
 	readonly dependencyOrder?: readonly string[];
+	/** A re-record's v3 declaration; an adoption records its shape unversioned. */
+	readonly expectedDeclaration?: import('@dbsp/types').LedgerPayload;
 }): NormalizedManagedStep {
 	if (input.address.kind !== 'index' || input.index.name !== input.address.name)
 		throw new Error(
@@ -1305,7 +1307,8 @@ export function createPgIndexAdoptionStep(input: {
 		classification: 'non-destructive',
 		requiresVacancy: false,
 		selection: { kind: 'adoption', selector: `index:${input.address.name}` },
-		expectedDeclaration: pgIndexAdoptionDeclaration(input.index),
+		expectedDeclaration:
+			input.expectedDeclaration ?? pgIndexAdoptionDeclaration(input.index),
 		lifecycle: { kind: 'index-adoption', shape: input.index },
 		replayPolicy: 'recorded',
 	};

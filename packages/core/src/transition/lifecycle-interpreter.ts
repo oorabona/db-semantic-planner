@@ -17,14 +17,26 @@ import {
 } from '@dbsp/types';
 
 /** Bump whenever the malformed-chain vocabulary or interpretation changes. */
-export const LEDGER_PROJECTION_CODE_VERSION = 1 as const;
+export const LEDGER_PROJECTION_CODE_VERSION = 2 as const;
+
+/**
+ * A grammar column that may also open from a stable state for some address
+ * kinds only: an index whose recorded identity went stale is taken over again
+ * from `managed`, a table never is.
+ */
+export interface LedgerLifecycleGrammarCell
+	extends LedgerLifecycleGrammarColumn {
+	readonly opensFromOnKinds?: Readonly<
+		Partial<Record<LedgerStableState, readonly string[]>>
+	>;
+}
 
 /**
  * The one closed grammar matrix. Later claim and token producers consume this
  * interpreter; they do not reconstruct lifecycle state from ledger spellings.
  */
 export const LEDGER_LIFECYCLE_GRAMMAR: Readonly<
-	Record<LedgerClaimKind, LedgerLifecycleGrammarColumn>
+	Record<LedgerClaimKind, LedgerLifecycleGrammarCell>
 > = {
 	intent: {
 		claimKind: 'intent',
@@ -61,9 +73,27 @@ export const LEDGER_LIFECYCLE_GRAMMAR: Readonly<
 	'adopt-intent': {
 		claimKind: 'adopt-intent',
 		opensFrom: ['unknown'],
+		opensFromOnKinds: { managed: ['index'] },
 		resolvesThrough: ['refused', 'adopt'],
 	},
 };
+
+/**
+ * Whether a claim of this kind may open from this stable state on an address
+ * of this kind. The interpreter and the outcome protocol's admission both ask
+ * here, so the legal opening states are spelled once.
+ */
+export function claimOpensFrom(
+	claimKind: LedgerClaimKind,
+	stableState: LedgerStableState,
+	addressKind: string,
+): boolean {
+	const cell = LEDGER_LIFECYCLE_GRAMMAR[claimKind];
+	return (
+		cell.opensFrom.includes(stableState) ||
+		(cell.opensFromOnKinds?.[stableState]?.includes(addressKind) ?? false)
+	);
+}
 
 const CLAIM_KINDS = new Set<LedgerClaimKind>([
 	'adopt-intent',
@@ -111,8 +141,7 @@ function opensClaim(
 		return invalid(`event ${event.eventKind} cannot open a claim`);
 	}
 	const claimKind = event.eventKind as LedgerClaimKind;
-	const column = LEDGER_LIFECYCLE_GRAMMAR[claimKind];
-	if (!column.opensFrom.includes(stableState)) {
+	if (!claimOpensFrom(claimKind, stableState, event.address.kind)) {
 		return invalid(`${claimKind} cannot open from stable state ${stableState}`);
 	}
 	if (claimKind === 'readdress-intent' && !event.pairId) {

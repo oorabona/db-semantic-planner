@@ -4,6 +4,7 @@ import {
 	appendIntentJournal,
 	convergePg as convergePhysicalPg,
 	createPgAdapter,
+	createPgGeneratedManagedStep,
 	createPgPhysicalModel,
 	createPgTransitionRunPersister,
 	DBSP_LEDGER_MARKER_TABLE,
@@ -17,11 +18,15 @@ import {
 	appendPgLedgerClaim,
 	comparePgDatabaseSchema,
 	convergePg,
+	executeGeneratorPlan,
+	lockPgJournalRun,
 	PgConvergeRefusalError,
 	provePgIndexDefinition,
+	readStaleIndexCandidates,
 } from '@dbsp/adapter-pgsql/internal';
 import { resetLogger, setLogger } from '@dbsp/core';
 import {
+	mintDurablyLoadedRun,
 	projectLedgerChain,
 	semanticArtifactId,
 	transitionPlanDigest,
@@ -480,13 +485,16 @@ async function adoptedSymbolsWith(
 }
 
 /** A second `text_ops` operator class, in the target schema, and an index built on it. */
-async function createOtherTextOps(target: string): Promise<void> {
+async function createOtherTextOps(
+	target: string,
+	name = 'idx_other_ops',
+): Promise<void> {
 	const pool = await getTestPool();
 	await pool.query(
 		`CREATE OPERATOR CLASS "${target}".text_ops FOR TYPE text USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 bttextcmp(text, text)`,
 	);
 	await pool.query(
-		`CREATE INDEX idx_other_ops ON "${target}".symbols (title "${target}".text_ops)`,
+		`CREATE INDEX ${name} ON "${target}".symbols (title "${target}".text_ops)`,
 	);
 }
 
@@ -6038,19 +6046,6 @@ describe('convergePg', () => {
 			});
 		});
 
-		it('refuses to drop a recorded index recreated by hand under a new OID', async () => {
-			const target = await createdSymbols();
-			const pool = await getTestPool();
-			await pool.query(`DROP INDEX "${target}".${synthetic.name}`);
-			await pool.query(createSyntheticSql(target));
-			await expect(
-				convergePg(pool, withoutSynthetic(), { schema: target, mode: 'check' }),
-			).rejects.toMatchObject({
-				refusal: 'unmanaged-object',
-				detail: `converge refuses drop_index ${synthetic.name} on symbols: dbsp does not manage it`,
-			});
-		});
-
 		it('neither records nor drops an index released with dbsp release', async () => {
 			const pool = await getTestPool();
 			const released = async () => {
@@ -6933,31 +6928,6 @@ describe('convergePg', () => {
 			).resolves.toEqual({ kind: 'no-drift' });
 		});
 
-		it('leaves an index recreated under a recorded name unproved', async () => {
-			const pool = await getTestPool();
-			const titled = { name: 'idx_symbols_title', columns: ['title'] };
-			const target = await createdSymbols([titled]);
-			const before = await indexEvents(target, titled.name);
-			await pool.query(
-				`DROP INDEX "${target}".${titled.name}; CREATE INDEX ${titled.name} ON "${target}".symbols (title COLLATE "C")`,
-			);
-			const log: string[] = [];
-			const watched = interceptingPool(async () => undefined, log);
-			try {
-				await expect(
-					convergePg(watched, model([symbolsTable([titled])]), {
-						schema: target,
-						mode: 'check',
-					}),
-				).resolves.toEqual({ kind: 'no-drift' });
-			} finally {
-				await watched.end();
-			}
-			expect(log.length).toBeGreaterThan(0);
-			expect(log.some((sql) => /CREATE TEMP TABLE/u.test(sql))).toBe(false);
-			expect(await indexEvents(target, titled.name)).toEqual(before);
-		});
-
 		it('leaves an owned index out of the definition refusal', async () => {
 			const titled = { name: 'idx_symbols_title', columns: ['title'] };
 			const target = await adoptedSymbolsWith(
@@ -7439,6 +7409,1055 @@ describe('convergePg', () => {
 			} finally {
 				client.release();
 			}
+		});
+
+		describe('concurrent reindex (#1187)', () => {
+			const titled = { name: 'idx_symbols_title', columns: ['title'] };
+			const archiveTitle = { name: 'idx_archive_title', columns: ['title'] };
+			const entry = (index: string, table = 'symbols') => ({ table, index });
+			const reindex = async (target: string, name: string) =>
+				(await getTestPool()).query(
+					`REINDEX INDEX CONCURRENTLY "${target}".${name}`,
+				);
+			const kinds = async (target: string, name: string) =>
+				(await indexEvents(target, name)).map((event) => event.event_kind);
+			const lastAdopt = async (target: string, name: string) =>
+				(await indexEvents(target, name))
+					.filter((event) => event.event_kind === 'adopt')
+					.at(-1);
+			/** A pool whose statements are logged, for checks that must not prove or write. */
+			const watching = async <T>(
+				run: (pool: pg.Pool) => Promise<T>,
+			): Promise<{ readonly result: T; readonly log: readonly string[] }> => {
+				const log: string[] = [];
+				const watched = interceptingPool(async () => undefined, log);
+				try {
+					return { result: await run(watched), log };
+				} finally {
+					await watched.end();
+				}
+			};
+			const proves = (log: readonly string[]) =>
+				log.some((sql) => /CREATE TEMP TABLE/u.test(sql));
+			const writesLedger = (log: readonly string[]) =>
+				log.some((sql) => /INSERT INTO\s+\S*dbsp_ledger_event/u.test(sql));
+			const rerecorded = (...indexes: string[]) => ({
+				rerecordedIndexes: indexes.map((index) => entry(index)),
+				unprovedIndexes: [],
+			});
+			/**
+			 * `symbols` whose indexes are recorded through `executeGeneratorPlan`
+			 * with no index operations, as `dbsp apply` records them: the thin
+			 * generated postcondition projection.
+			 */
+			const thinSymbols = async (indexes: TableIR['indexes']) => {
+				const target = await createdSymbols([]);
+				const pool = await getTestPool();
+				const databaseId = await database();
+				for (const index of indexes) {
+					const step = createPgGeneratedManagedStep({
+						change: {
+							kind: 'create_index',
+							table: 'symbols',
+							destructive: false,
+							details: `create ${index.name}`,
+							meta: { index },
+						},
+						database: databaseId,
+						schema: target,
+						stepKey: 'generator:0',
+						order: 0,
+						statements: [
+							`CREATE INDEX ${index.name} ON "${target}".symbols (${index.columns.join(', ')})`,
+						],
+					});
+					const plan = {
+						observations: [],
+						claims: [],
+						assumptions: [],
+						preconditions: [],
+						segments: [],
+						steps: [step],
+						postconditions: [],
+					} as unknown as ProvenPlanShape;
+					const planDigest = transitionPlanDigest(plan);
+					const runId = `thin-symbols:${randomUUID()}`;
+					await expect(
+						executeGeneratorPlan({
+							pool,
+							plan: plan as never,
+							planDigest,
+							schema: target,
+							run: lockPgJournalRun(
+								mintDurablyLoadedRun({
+									runId,
+									planDigest,
+									targetContextDigest: `thin-symbols:${target}`,
+									databaseId,
+									coreVersion: 'thin-symbols-e2e',
+									startedAt: new Date().toISOString(),
+									replayability: 'replayable',
+								}),
+							),
+							runId,
+							recordAttempt: async () => undefined,
+						}),
+					).resolves.toMatchObject({ outcome: 'completed' });
+					const observed = (await indexEvents(target, index.name as string)).at(
+						-1,
+					)?.observed as { readonly projection?: object } | undefined;
+					expect(observed?.projection).toBeDefined();
+					expect(observed?.projection).not.toHaveProperty('collationOids');
+					expect(observed?.projection).not.toHaveProperty('opclassOids');
+					expect(observed?.projection).not.toHaveProperty('opclassOptions');
+				}
+				return target;
+			};
+
+			it.each([
+				['REINDEX INDEX CONCURRENTLY', [titled], [titled.name]],
+				[
+					'REINDEX TABLE CONCURRENTLY',
+					[titled, bodyHash],
+					[bodyHash.name, titled.name],
+				],
+			] as const)(
+				're-records declared indexes after %s, consumer path',
+				async (statement, indexes, names) => {
+					const target = await createdSymbols([...indexes]);
+					const pool = await getTestPool();
+					const desired = model([symbolsTable([...indexes])]);
+					await pool.query(
+						statement === 'REINDEX INDEX CONCURRENTLY'
+							? `REINDEX INDEX CONCURRENTLY "${target}".${titled.name}`
+							: `REINDEX TABLE CONCURRENTLY "${target}".symbols`,
+					);
+					const before = await Promise.all(
+						names.map((name) => indexEvents(target, name)),
+					);
+					const checked = await watching((watched) =>
+						convergePg(watched, desired, { schema: target, mode: 'check' }),
+					);
+					expect(checked.result).toEqual({
+						kind: 'no-drift',
+						ledgerMaintenance: {
+							staleIndexRecords: names.map((name) => entry(name)),
+						},
+					});
+					expect(proves(checked.log)).toBe(false);
+					expect(writesLedger(checked.log)).toBe(false);
+					expect(
+						await Promise.all(names.map((name) => indexEvents(target, name))),
+					).toEqual(before);
+					await expect(
+						convergePg(pool, desired, { schema: target }),
+					).resolves.toEqual({
+						kind: 'no-drift',
+						applied: [],
+						ledgerMaintenance: rerecorded(...names),
+					});
+					for (const name of names) {
+						expect((await kinds(target, name)).slice(-2)).toEqual([
+							'adopt-intent',
+							'adopt',
+						]);
+						const adopt = await lastAdopt(target, name);
+						expect(adopt?.catalogue_identity?.value.oid).toBe(
+							await liveIndexOid(target, name),
+						);
+						expect(adopt?.observed).toMatchObject({
+							kind: 'index',
+							name,
+							projection: {
+								collationOids: ['100'],
+								opclassOids: ['3126'],
+								opclassOptions: [null],
+							},
+						});
+					}
+					expect(await indexEvents(target, 'symbols_pkey')).toEqual([]);
+					await expect(
+						convergePg(pool, desired, { schema: target, mode: 'check' }),
+					).resolves.toEqual({ kind: 'no-drift' });
+					await expect(
+						convergePg(pool, desired, { schema: target }),
+					).resolves.toEqual({ kind: 'no-drift', applied: [] });
+				},
+			);
+
+			it('re-records a reindexed index whose record is thin', async () => {
+				const target = await thinSymbols([titled]);
+				const pool = await getTestPool();
+				await reindex(target, titled.name);
+				await expect(
+					convergePg(pool, model([symbolsTable([titled])]), { schema: target }),
+				).resolves.toEqual({
+					kind: 'no-drift',
+					applied: [],
+					ledgerMaintenance: rerecorded(titled.name),
+				});
+				expect((await lastAdopt(target, titled.name))?.observed).toMatchObject({
+					projection: { collationOids: ['100'] },
+				});
+			});
+
+			it('records the whole definition of an index converge creates', async () => {
+				const target = await createdSymbols([titled]);
+				expect(
+					(await indexEvents(target, titled.name)).at(-1)?.observed,
+				).toEqual({
+					kind: 'index',
+					name: titled.name,
+					projection: expect.objectContaining({
+						collationOids: ['100'],
+						opclassOids: ['3126'],
+						opclassOptions: [null],
+						keyColumns: ['title'],
+					}),
+				});
+			});
+
+			it('lists and re-records stale indexes by table, then name, by code unit', async () => {
+				const pool = await getTestPool();
+				const target = await indexSchema();
+				const archive = symbolsTable([archiveTitle], { name: 'archive' });
+				const desired = model([symbolsTable([titled]), archive]);
+				await convergePg(pool, desired, {
+					schema: target,
+					initialize: 'pristine',
+				});
+				await reindex(target, titled.name);
+				await reindex(target, archiveTitle.name);
+				await expect(
+					convergePg(pool, desired, { schema: target, mode: 'check' }),
+				).resolves.toEqual({
+					kind: 'no-drift',
+					ledgerMaintenance: {
+						staleIndexRecords: [
+							entry(archiveTitle.name, 'archive'),
+							entry(titled.name),
+						],
+					},
+				});
+				await expect(
+					convergePg(pool, desired, { schema: target }),
+				).resolves.toEqual({
+					kind: 'no-drift',
+					applied: [],
+					ledgerMaintenance: {
+						rerecordedIndexes: [
+							entry(archiveTitle.name, 'archive'),
+							entry(titled.name),
+						],
+						unprovedIndexes: [],
+					},
+				});
+				const order = (
+					await pool.query<{ readonly address_name: string }>(
+						`SELECT address_name FROM "${target}".dbsp_ledger_event WHERE address_kind = 'index' AND event_kind = 'adopt' ORDER BY recorded_at`,
+					)
+				).rows.map((row) => row.address_name);
+				expect(order).toEqual([archiveTitle.name, titled.name]);
+
+				const cased = [
+					{ name: 'idx_symbols_aaa', columns: ['title'] },
+					{ name: 'idx_symbols_Zed', columns: ['body_hash'] },
+				];
+				const casedTarget = await createdSymbols(cased);
+				const casedModel = model([symbolsTable(cased)]);
+				await reindex(casedTarget, '"idx_symbols_Zed"');
+				await reindex(casedTarget, 'idx_symbols_aaa');
+				await expect(
+					convergePg(pool, casedModel, { schema: casedTarget, mode: 'check' }),
+				).resolves.toEqual({
+					kind: 'no-drift',
+					ledgerMaintenance: {
+						staleIndexRecords: [
+							entry('idx_symbols_Zed'),
+							entry('idx_symbols_aaa'),
+						],
+					},
+				});
+				await expect(
+					convergePg(pool, casedModel, { schema: casedTarget }),
+				).resolves.toEqual({
+					kind: 'no-drift',
+					applied: [],
+					ledgerMaintenance: rerecorded('idx_symbols_Zed', 'idx_symbols_aaa'),
+				});
+			});
+
+			it('orders backfills and re-records together, by table then index name', async () => {
+				const pool = await getTestPool();
+				const target = await indexSchema();
+				const archive = symbolsTable([archiveTitle], { name: 'archive' });
+				const desired = model([symbolsTable([titled]), archive]);
+				await convergePg(pool, desired, {
+					schema: target,
+					initialize: 'pristine',
+				});
+				await deleteIndexChain(target, titled.name);
+				await reindex(target, archiveTitle.name);
+				await expect(
+					convergePg(pool, desired, { schema: target }),
+				).resolves.toEqual({
+					kind: 'applied',
+					applied: ['adopt_index'],
+					ledgerMaintenance: {
+						rerecordedIndexes: [entry(archiveTitle.name, 'archive')],
+						unprovedIndexes: [],
+					},
+				});
+				const order = (
+					await pool.query<{ readonly address_name: string }>(
+						`SELECT address_name FROM "${target}".dbsp_ledger_event WHERE address_kind = 'index' AND event_kind = 'adopt' ORDER BY recorded_at`,
+					)
+				).rows.map((row) => row.address_name);
+				expect(order).toEqual([archiveTitle.name, titled.name]);
+			});
+
+			it('leaves the stale indexes of a table the call adopts for the next call', async () => {
+				const target = await createdSymbols([titled]);
+				const pool = await getTestPool();
+				const desired = model([symbolsTable([titled])]);
+				await reindex(target, titled.name);
+				await rewriteLedger(
+					target,
+					`DELETE FROM $EVENT WHERE address_kind = 'table' AND address_name = 'symbols'`,
+				);
+				const before = await indexEvents(target, titled.name);
+				await expect(
+					convergePg(pool, desired, {
+						schema: target,
+						initialize: 'adopt-existing',
+					}),
+				).resolves.toEqual({ kind: 'applied', applied: ['adopt_table'] });
+				expect(await indexEvents(target, titled.name)).toEqual(before);
+				await expect(
+					convergePg(pool, desired, { schema: target }),
+				).resolves.toEqual({
+					kind: 'no-drift',
+					applied: [],
+					ledgerMaintenance: rerecorded(titled.name),
+				});
+			});
+
+			it('counts neither an absent live index nor a terminal without an OID as stale', async () => {
+				const pool = await getTestPool();
+				const absent = await createdSymbols([titled, bodyHash]);
+				const withoutTitled = model([symbolsTable([bodyHash])]);
+				const absentBefore = await indexEvents(absent, titled.name);
+				await pool.query(`DROP INDEX "${absent}".${titled.name}`);
+				// No output of convergePg can show an undeclared absent candidate,
+				// so the candidate query itself must not return it.
+				await expect(
+					readStaleIndexCandidates(pool, await database(), absent, ['symbols']),
+				).resolves.toEqual([]);
+				await expect(
+					convergePg(pool, withoutTitled, { schema: absent, mode: 'check' }),
+				).resolves.toEqual({ kind: 'no-drift' });
+				await expect(
+					convergePg(pool, withoutTitled, { schema: absent }),
+				).resolves.toEqual({ kind: 'no-drift', applied: [] });
+				expect(await indexEvents(absent, titled.name)).toEqual(absentBefore);
+
+				const noOid = await createdSymbols([titled]);
+				const desired = model([symbolsTable([titled])]);
+				await rewriteLedger(
+					noOid,
+					`UPDATE $EVENT SET catalogue_identity = NULL WHERE address_kind = 'index' AND address_name = $1 AND event_kind = 'observed'`,
+					[titled.name],
+				);
+				await reindex(noOid, titled.name);
+				const noOidBefore = await indexEvents(noOid, titled.name);
+				await expect(
+					convergePg(pool, desired, { schema: noOid, mode: 'check' }),
+				).resolves.toEqual({ kind: 'no-drift' });
+				await expect(
+					convergePg(pool, desired, { schema: noOid }),
+				).resolves.toEqual({ kind: 'no-drift', applied: [] });
+				expect(await indexEvents(noOid, titled.name)).toEqual(noOidBefore);
+			});
+
+			it('re-records an index again after a second reindex, and one first recorded by a backfill', async () => {
+				const target = await createdSymbols([titled]);
+				const pool = await getTestPool();
+				const desired = model([symbolsTable([titled])]);
+				await reindex(target, titled.name);
+				await convergePg(pool, desired, { schema: target });
+				await reindex(target, titled.name);
+				await expect(
+					convergePg(pool, desired, { schema: target }),
+				).resolves.toEqual({
+					kind: 'no-drift',
+					applied: [],
+					ledgerMaintenance: rerecorded(titled.name),
+				});
+				expect((await kinds(target, titled.name)).slice(-4)).toEqual([
+					'adopt-intent',
+					'adopt',
+					'adopt-intent',
+					'adopt',
+				]);
+				const adopt = await lastAdopt(target, titled.name);
+				expect(adopt?.catalogue_identity?.value.oid).toBe(
+					await liveIndexOid(target, titled.name),
+				);
+				expect(adopt?.observed).toMatchObject({
+					projection: { collationOids: ['100'] },
+				});
+
+				const backfilled = await prePortSymbols();
+				await expect(
+					convergePg(pool, withBoth(), { schema: backfilled }),
+				).resolves.toEqual({ kind: 'applied', applied: ['adopt_index'] });
+				await reindex(backfilled, synthetic.name);
+				await expect(
+					convergePg(pool, withBoth(), { schema: backfilled }),
+				).resolves.toEqual({
+					kind: 'no-drift',
+					applied: [],
+					ledgerMaintenance: rerecorded(synthetic.name),
+				});
+				expect((await kinds(backfilled, synthetic.name)).slice(-4)).toEqual([
+					'adopt-intent',
+					'adopt',
+					'adopt-intent',
+					'adopt',
+				]);
+			});
+
+			it('does not defer an assert for a stale index', async () => {
+				const target = await createdSymbols([titled]);
+				const pool = await getTestPool();
+				await reindex(target, titled.name);
+				const inspect = vi.fn(async () => 'healthy' as const);
+				await expect(
+					convergePg(pool, model([symbolsTable([titled])]), {
+						schema: target,
+						mode: 'check',
+						steps: [
+							{
+								kind: 'assert' as const,
+								id: 'healthy-assert',
+								digest: 'v1',
+								phase: 'after-generated-ddl' as const,
+								inspect,
+								apply: async () => undefined,
+							},
+						],
+					}),
+				).resolves.toEqual({
+					kind: 'no-drift',
+					ledgerMaintenance: { staleIndexRecords: [entry(titled.name)] },
+				});
+				expect(inspect).toHaveBeenCalledTimes(1);
+			});
+
+			it('leaves the plan and its digest unchanged when an index goes stale', async () => {
+				const pool = await getTestPool();
+				const plain = await createdSymbols([titled, bodyHash]);
+				const desired = model([
+					symbolsTable([titled, bodyHash]),
+					symbolsTable([archiveTitle], { name: 'archive' }),
+				]);
+				await convergePg(pool, desired, { schema: plain });
+				const oid = await liveIndexOid(plain, titled.name);
+				await pool.query(`REINDEX INDEX "${plain}".${titled.name}`);
+				expect(await liveIndexOid(plain, titled.name)).toBe(oid);
+				const checked = await watching((watched) =>
+					convergePg(watched, desired, { schema: plain, mode: 'check' }),
+				);
+				expect(checked.result).toEqual({ kind: 'no-drift' });
+				expect(
+					checked.log.filter((sql) => /AS recorded_oid FROM/u.test(sql)),
+				).toHaveLength(1);
+				await expect(
+					convergePg(pool, desired, { schema: plain }),
+				).resolves.toEqual({ kind: 'no-drift', applied: [] });
+
+				const target = await createdSymbols([titled]);
+				const noted = model([
+					symbolsTable([titled], {
+						columns: [
+							...symbolsTable([]).columns,
+							{
+								name: 'note',
+								type: 'string',
+								nullable: true,
+								originalDbType: 'text',
+							},
+						],
+					}),
+				]);
+				const first = await convergePg(pool, noted, {
+					schema: target,
+					mode: 'check',
+				});
+				await reindex(target, titled.name);
+				const second = await convergePg(pool, noted, {
+					schema: target,
+					mode: 'check',
+				});
+				expect(second).toMatchObject({
+					kind: 'would-apply',
+					steps: [{ kind: 'add_column', stepKey: 'converge:0' }],
+					ledgerMaintenance: { staleIndexRecords: [entry(titled.name)] },
+				});
+				expect(second.kind === 'would-apply' && second.steps).toHaveLength(1);
+				expect(first.kind === 'would-apply' && first.planDigest).toBe(
+					second.kind === 'would-apply' && second.planDigest,
+				);
+				await expect(
+					convergePg(pool, noted, { schema: target }),
+				).resolves.toEqual({
+					kind: 'applied',
+					applied: ['add_column'],
+					ledgerMaintenance: rerecorded(titled.name),
+				});
+			});
+
+			it.each([
+				[
+					'a key collation',
+					async (target: string) => {
+						const pool = await getTestPool();
+						await pool.query(
+							`DROP INDEX "${target}".${titled.name}; CREATE INDEX ${titled.name} ON "${target}".symbols (title COLLATE "C")`,
+						);
+						return titled;
+					},
+				],
+				[
+					'an operator class',
+					async (target: string) => {
+						const pool = await getTestPool();
+						await pool.query(`DROP INDEX "${target}".${titled.name}`);
+						await createOtherTextOps(target, titled.name);
+						return { ...titled, opclass: { title: 'text_ops' } };
+					},
+				],
+				[
+					'operator-class parameters',
+					async (target: string) => {
+						const pool = await getTestPool();
+						await pool.query(
+							`DROP INDEX "${target}".idx_symbols_title_trgm; CREATE INDEX idx_symbols_title_trgm ON "${target}".symbols USING gist (title gist_trgm_ops(siglen=32))`,
+						);
+						return {
+							name: 'idx_symbols_title_trgm',
+							columns: ['title'],
+							method: 'gist',
+							opclass: { title: 'gist_trgm_ops' },
+						};
+					},
+				],
+			] as const)(
+				'refuses a recorded declared index recreated with a different %s, in apply only',
+				async (what, recreate) => {
+					const pool = await getTestPool();
+					let target: string;
+					if (what === 'operator-class parameters') {
+						target = await indexSchema();
+						await pool.query('CREATE EXTENSION IF NOT EXISTS pg_trgm');
+						await pool.query(createSymbolsSql(target));
+						await pool.query(
+							`CREATE INDEX idx_symbols_title_trgm ON "${target}".symbols USING gist (title gist_trgm_ops)`,
+						);
+						await convergePg(
+							pool,
+							model([
+								symbolsTable([
+									{
+										name: 'idx_symbols_title_trgm',
+										columns: ['title'],
+										method: 'gist',
+										opclass: { title: 'gist_trgm_ops' },
+									},
+								]),
+							]),
+							{ schema: target, initialize: 'adopt-existing' },
+						);
+					} else
+						target = await createdSymbols([
+							what === 'an operator class'
+								? { ...titled, opclass: { title: 'text_ops' } }
+								: titled,
+						]);
+					const declared = await recreate(target);
+					const desired = model([symbolsTable([declared])]);
+					const before = await indexEvents(target, declared.name);
+					expect(await liveIndexOid(target, declared.name)).not.toBe(
+						before.at(-1)?.catalogue_identity?.value.oid,
+					);
+					const checked = await watching((watched) =>
+						convergePg(watched, desired, { schema: target, mode: 'check' }),
+					);
+					expect(checked.result).toEqual({
+						kind: 'no-drift',
+						ledgerMaintenance: { staleIndexRecords: [entry(declared.name)] },
+					});
+					expect(proves(checked.log)).toBe(false);
+					const applied = convergePg(pool, desired, { schema: target });
+					await expect(applied).rejects.toBeInstanceOf(PgConvergeRefusalError);
+					await expect(applied).rejects.toMatchObject({
+						refusal: 'unsupported-change',
+						detail: `converge refuses index ${declared.name} on symbols: its live definition differs from its declaration in ${what}; recreate it as declared`,
+					});
+					expect(await indexEvents(target, declared.name)).toEqual(before);
+					expect(await reservationCount(target)).toBe(0);
+				},
+			);
+
+			it('refuses at planning on the first declared index, before any re-record', async () => {
+				const zeta = { name: 'idx_symbols_zeta', columns: ['title'] };
+				const target = await createdSymbols([zeta, bodyHash, titled]);
+				const pool = await getTestPool();
+				await reindex(target, bodyHash.name);
+				await pool.query(
+					`DROP INDEX "${target}".${zeta.name}; CREATE INDEX ${zeta.name} ON "${target}".symbols (title COLLATE "C"); DROP INDEX "${target}".${titled.name}; CREATE INDEX ${titled.name} ON "${target}".symbols (title COLLATE "C")`,
+				);
+				const names = [zeta.name, bodyHash.name, titled.name];
+				const before = await Promise.all(
+					names.map((name) => indexEvents(target, name)),
+				);
+				await expect(
+					convergePg(pool, model([symbolsTable([zeta, bodyHash, titled])]), {
+						schema: target,
+					}),
+				).rejects.toMatchObject({
+					refusal: 'unsupported-change',
+					detail: `converge refuses index ${zeta.name} on symbols: its live definition differs from its declaration in a key collation; recreate it as declared`,
+				});
+				expect(
+					await Promise.all(names.map((name) => indexEvents(target, name))),
+				).toEqual(before);
+				expect(await reservationCount(target)).toBe(0);
+			});
+
+			it('refuses a thin record recreated with a different collation', async () => {
+				const target = await thinSymbols([titled]);
+				const pool = await getTestPool();
+				await pool.query(
+					`DROP INDEX "${target}".${titled.name}; CREATE INDEX ${titled.name} ON "${target}".symbols (title COLLATE "C")`,
+				);
+				const before = await indexEvents(target, titled.name);
+				await expect(
+					convergePg(pool, model([symbolsTable([titled])]), { schema: target }),
+				).rejects.toMatchObject({
+					refusal: 'unsupported-change',
+					detail: `converge refuses index ${titled.name} on symbols: its live definition differs from its declaration in a key collation; recreate it as declared`,
+				});
+				expect(await indexEvents(target, titled.name)).toEqual(before);
+			});
+
+			it.each([
+				['reindexed concurrently', 'reindex'],
+				['recreated by hand under the same name', 'recreate'],
+			] as const)(
+				'refuses to drop a recorded index %s, naming its stale identity',
+				async (_label, how) => {
+					const target = await createdSymbols();
+					const pool = await getTestPool();
+					if (how === 'reindex') await reindex(target, synthetic.name);
+					else
+						await pool.query(
+							`DROP INDEX "${target}".${synthetic.name}; CREATE INDEX ${synthetic.name} ON "${target}".symbols (title)`,
+						);
+					const before = await indexEvents(target, synthetic.name);
+					const events = await eventCount(target);
+					for (const mode of ['check', 'apply'] as const) {
+						const run = await watching(async (watched) => {
+							try {
+								if (mode === 'check')
+									await convergePg(watched, withoutSynthetic(), {
+										schema: target,
+										mode,
+									});
+								else
+									await convergePg(watched, withoutSynthetic(), {
+										schema: target,
+									});
+								return undefined;
+							} catch (error) {
+								return error;
+							}
+						});
+						expect(run.result, mode).toBeInstanceOf(PgConvergeRefusalError);
+						expect(run.result, mode).toMatchObject({
+							refusal: 'unmanaged-object',
+							detail: `converge refuses drop_index ${synthetic.name} on symbols: dbsp does not manage it: its recorded identity is stale (the index was reindexed); declare the index again, converge, then remove the declaration`,
+						});
+						expect(proves(run.log), mode).toBe(false);
+					}
+					expect(await liveIndexOid(target, synthetic.name)).not.toBeNull();
+					expect(await indexEvents(target, synthetic.name)).toEqual(before);
+					expect(await eventCount(target)).toBe(events);
+				},
+			);
+
+			it.each([
+				[
+					'its definition differs from its declaration',
+					titled,
+					`DROP INDEX "$SCHEMA".${titled.name}; CREATE INDEX ${titled.name} ON "$SCHEMA".symbols (title COLLATE "C" DESC)`,
+					undefined,
+				],
+				[
+					'its definition differs from the one recorded',
+					{ name: titled.name, columns: ['body_hash'] },
+					`DROP INDEX "$SCHEMA".${titled.name}; CREATE INDEX ${titled.name} ON "$SCHEMA".symbols (body_hash)`,
+					undefined,
+				],
+				[
+					'it is not valid (indisvalid, indisready or indislive is false)',
+					titled,
+					`REINDEX INDEX CONCURRENTLY "$SCHEMA".${titled.name}; UPDATE pg_catalog.pg_index SET indisvalid = false WHERE indexrelid = '"$SCHEMA".${titled.name}'::regclass`,
+					undefined,
+				],
+				[
+					'its recorded projection is incomplete',
+					titled,
+					`REINDEX INDEX CONCURRENTLY "$SCHEMA".${titled.name}`,
+					`UPDATE $EVENT SET observed = jsonb_build_object('kind', 'index', 'name', address_name) WHERE address_kind = 'index' AND address_name = '${titled.name}' AND event_kind = 'observed'`,
+				],
+			] as [string, TableIR['indexes'][number], string, string | undefined][])(
+				'lists a stale declared index it cannot prove: %s',
+				async (reason, declared, statements, ledgerRewrite) => {
+					const target = await createdSymbols([titled]);
+					const pool = await getTestPool();
+					for (const statement of statements
+						.replaceAll('$SCHEMA', target)
+						.split('; '))
+						await pool.query(statement);
+					if (ledgerRewrite !== undefined)
+						await rewriteLedger(target, ledgerRewrite);
+					const before = await indexEvents(target, titled.name);
+					await expect(
+						convergePg(pool, model([symbolsTable([declared])]), {
+							schema: target,
+						}),
+					).resolves.toEqual({
+						kind: 'no-drift',
+						applied: [],
+						ledgerMaintenance: {
+							rerecordedIndexes: [],
+							unprovedIndexes: [{ ...entry(titled.name), reason }],
+						},
+					});
+					expect(await indexEvents(target, titled.name)).toEqual(before);
+				},
+			);
+
+			it('lists a reindexed index whose declaration cannot be built as unproved', async () => {
+				const target = await createdSymbols([titled]);
+				const pool = await getTestPool();
+				const duplicated = 'idx_symbols_duplicated';
+				await pool.query(
+					`CREATE INDEX ${duplicated} ON "${target}".symbols (lower(title), lower(title))`,
+				);
+				// No real path records this shape: append its chain from titled's rows.
+				await rewriteLedger(
+					target,
+					`INSERT INTO $EVENT (event_id, address_engine, address_database, address_schema, address_parent, address_kind, address_name, execution_id, planned_claim_key, claim_group_id, root_claim_id, catalogue_identity, event_kind, predecessor, declared, declared_digest, observed, observed_digest, refusal_code, refusal_cause, refusal_state, refusal_withheld_authority, refusal_resolving_command) SELECT 'dup-' || event_id, address_engine, address_database, address_schema, address_parent, address_kind, $1, execution_id, planned_claim_key, claim_group_id, root_claim_id, CASE WHEN catalogue_identity IS NULL THEN NULL ELSE jsonb_set(catalogue_identity, '{value,oid}', to_jsonb($2::text)) END, event_kind, CASE WHEN predecessor IS NULL THEN NULL ELSE 'dup-' || predecessor END, declared, declared_digest, observed, observed_digest, refusal_code, refusal_cause, refusal_state, refusal_withheld_authority, refusal_resolving_command FROM $EVENT WHERE address_kind = 'index' AND address_name = $3`,
+					[duplicated, await liveIndexOid(target, duplicated), titled.name],
+				);
+				const databaseId = await database();
+				const chain = await readPgLedgerAddressChain(
+					pool,
+					{ scope: 'schema', schema: target },
+					{
+						scope: 'schema',
+						engine: 'postgresql',
+						database: databaseId,
+						schema: target,
+						kind: 'index',
+						name: duplicated,
+						parent: {
+							engine: 'postgresql',
+							database: databaseId,
+							schema: target,
+							kind: 'table',
+							name: 'symbols',
+						},
+					} as LedgerAddress,
+				);
+				expect(projectLedgerChain(chain)).toMatchObject({
+					kind: 'projected-ledger-chain',
+					stableState: 'managed',
+				});
+				await reindex(target, duplicated);
+				const declared = (
+					await comparePgDatabaseSchema(
+						createPgAdapter(pool),
+						model([symbolsTable([titled])]),
+						{ schema: target },
+					)
+				).changes.find(
+					(change) =>
+						change.kind === 'drop_index' &&
+						(change.meta?.index as { name?: string } | undefined)?.name ===
+							duplicated,
+				)?.meta?.index as TableIR['indexes'][number];
+				expect(declared).toBeDefined();
+				const desired = model([symbolsTable([titled, declared])]);
+				const before = await indexEvents(target, duplicated);
+				await expect(
+					convergePg(pool, desired, { schema: target, mode: 'check' }),
+				).resolves.toEqual({
+					kind: 'no-drift',
+					ledgerMaintenance: { staleIndexRecords: [entry(duplicated)] },
+				});
+				await expect(
+					convergePg(pool, desired, { schema: target }),
+				).resolves.toEqual({
+					kind: 'no-drift',
+					applied: [],
+					ledgerMaintenance: {
+						rerecordedIndexes: [],
+						unprovedIndexes: [
+							{
+								...entry(duplicated),
+								reason: 'its definition no longer builds on the table',
+							},
+						],
+					},
+				});
+				expect(await indexEvents(target, duplicated)).toEqual(before);
+			});
+
+			it('stops at a re-record that cannot take its table lock, then completes on the next call', async () => {
+				const pool = await getTestPool();
+				const target = await indexSchema();
+				const archive = symbolsTable([archiveTitle], { name: 'archive' });
+				await convergePg(pool, model([symbolsTable([titled]), archive]), {
+					schema: target,
+					initialize: 'pristine',
+				});
+				await reindex(target, titled.name);
+				const noted = model([
+					symbolsTable([titled]),
+					symbolsTable([archiveTitle], {
+						name: 'archive',
+						columns: [
+							...archive.columns,
+							{
+								name: 'note',
+								type: 'string',
+								nullable: true,
+								originalDbType: 'text',
+							},
+						],
+					}),
+				]);
+				const before = await indexEvents(target, titled.name);
+				const events = await eventCount(target);
+				let holder: pg.Client | undefined;
+				const locking = interceptingPool(async (sql) => {
+					if (
+						holder === undefined &&
+						/^LOCK TABLE ONLY .*symbols.* IN ACCESS SHARE MODE/u.test(sql)
+					) {
+						holder = new pg.Client({
+							connectionString: process.env.DATABASE_URL,
+						});
+						await holder.connect();
+						await holder.query('BEGIN');
+						await holder.query(
+							`LOCK TABLE "${target}".symbols IN ACCESS EXCLUSIVE MODE`,
+						);
+					}
+					return undefined;
+				});
+				try {
+					const started = Date.now();
+					await expect(
+						convergePg(locking, noted, { schema: target }),
+					).rejects.toMatchObject({
+						refusal: 'execution-refused',
+						detail: expect.stringContaining('lock timeout'),
+					});
+					const elapsed = Date.now() - started;
+					expect(elapsed).toBeGreaterThanOrEqual(4500);
+					expect(elapsed).toBeLessThanOrEqual(15000);
+					expect(await eventCount(target)).toBe(events);
+					expect(await reservationCount(target)).toBe(0);
+					expect(await indexEvents(target, titled.name)).toEqual(before);
+					const note = await pool.query(
+						`SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'archive' AND column_name = 'note'`,
+						[target],
+					);
+					expect(note.rowCount).toBe(0);
+				} finally {
+					await holder?.query('ROLLBACK');
+					await holder?.end();
+					await locking.end();
+				}
+				await expect(
+					convergePg(pool, noted, { schema: target, mode: 'check' }),
+				).resolves.toMatchObject({
+					ledgerMaintenance: { staleIndexRecords: [entry(titled.name)] },
+				});
+				await expect(
+					convergePg(pool, noted, { schema: target }),
+				).resolves.toEqual({
+					kind: 'applied',
+					applied: ['add_column'],
+					ledgerMaintenance: rerecorded(titled.name),
+				});
+				expect((await kinds(target, titled.name)).slice(-2)).toEqual([
+					'adopt-intent',
+					'adopt',
+				]);
+			});
+
+			it('reports the completed re-records of a call stopped at a later one', async () => {
+				const pool = await getTestPool();
+				const target = await indexSchema();
+				const archive = symbolsTable([archiveTitle], { name: 'archive' });
+				const desired = model([symbolsTable([titled, bodyHash]), archive]);
+				await convergePg(pool, desired, {
+					schema: target,
+					initialize: 'pristine',
+				});
+				await reindex(target, archiveTitle.name);
+				await reindex(target, titled.name);
+				await pool.query(
+					`DROP INDEX "${target}".${bodyHash.name}; CREATE INDEX ${bodyHash.name} ON "${target}".symbols (body_hash DESC)`,
+				);
+				const titledBefore = await indexEvents(target, titled.name);
+				let holder: pg.Client | undefined;
+				const locking = interceptingPool(async (sql) => {
+					if (
+						holder === undefined &&
+						/^LOCK TABLE ONLY .*symbols.* IN ACCESS SHARE MODE/u.test(sql)
+					) {
+						holder = new pg.Client({
+							connectionString: process.env.DATABASE_URL,
+						});
+						await holder.connect();
+						await holder.query('BEGIN');
+						await holder.query(
+							`LOCK TABLE "${target}".symbols IN ACCESS EXCLUSIVE MODE`,
+						);
+					}
+					return undefined;
+				});
+				try {
+					await expect(
+						convergePg(locking, desired, { schema: target }),
+					).resolves.toEqual({
+						kind: 'partially-applied',
+						completedStepKeys: [],
+						notStartedStepKeys: [],
+						detail: expect.stringContaining('lock timeout'),
+						ledgerMaintenance: {
+							rerecordedIndexes: [entry(archiveTitle.name, 'archive')],
+							unprovedIndexes: [
+								{
+									...entry(bodyHash.name),
+									reason: 'its definition differs from its declaration',
+								},
+							],
+						},
+					});
+				} finally {
+					await holder?.query('ROLLBACK');
+					await holder?.end();
+					await locking.end();
+				}
+				expect((await kinds(target, archiveTitle.name)).slice(-2)).toEqual([
+					'adopt-intent',
+					'adopt',
+				]);
+				expect(await indexEvents(target, titled.name)).toEqual(titledBefore);
+			});
+
+			it('neither lists nor re-records a stale index owned by an assert or named external', async () => {
+				const pool = await getTestPool();
+				const owned = await createdSymbols([titled]);
+				await reindex(owned, titled.name);
+				const ownedBefore = await indexEvents(owned, titled.name);
+				const owner = {
+					kind: 'assert' as const,
+					id: 'title-owner',
+					digest: 'v1',
+					phase: 'after-generated-ddl' as const,
+					owns: { indexes: [{ table: 'symbols', name: titled.name }] },
+					inspect: async () => 'healthy' as const,
+					apply: async () => undefined,
+				};
+				await expect(
+					convergePg(pool, model([symbolsTable([titled])]), {
+						schema: owned,
+						mode: 'check',
+						steps: [owner],
+					}),
+				).resolves.not.toHaveProperty('ledgerMaintenance');
+				await expect(
+					convergePg(pool, model([symbolsTable([titled])]), {
+						schema: owned,
+						steps: [owner],
+					}),
+				).resolves.not.toHaveProperty('ledgerMaintenance');
+				expect(await indexEvents(owned, titled.name)).toEqual(ownedBefore);
+
+				const external = await createdSymbols([titled, bodyHash]);
+				await reindex(external, titled.name);
+				const externalBefore = await indexEvents(external, titled.name);
+				const externalIndexes = [{ table: 'symbols', name: titled.name }];
+				await expect(
+					convergePg(pool, model([symbolsTable([bodyHash])]), {
+						schema: external,
+						mode: 'check',
+						externalIndexes,
+					}),
+				).resolves.not.toHaveProperty('ledgerMaintenance');
+				await expect(
+					convergePg(pool, model([symbolsTable([bodyHash])]), {
+						schema: external,
+						externalIndexes,
+					}),
+				).resolves.not.toHaveProperty('ledgerMaintenance');
+				expect(await indexEvents(external, titled.name)).toEqual(
+					externalBefore,
+				);
+			});
+
+			it('refuses a re-record whose index changed after its proof', async () => {
+				const target = await createdSymbols([titled]);
+				await reindex(target, titled.name);
+				const before = await indexEvents(target, titled.name);
+				const events = await eventCount(target);
+				let altered = false;
+				const altering = interceptingPool(async (sql, run) => {
+					if (!altered && /INSERT INTO\s+\S*dbsp_ledger_event/u.test(sql)) {
+						altered = true;
+						await run(
+							`ALTER INDEX "${target}".${titled.name} SET (fillfactor = 50)`,
+						);
+					}
+					return undefined;
+				});
+				try {
+					await expect(
+						convergePg(altering, model([symbolsTable([titled])]), {
+							schema: target,
+						}),
+					).rejects.toMatchObject({
+						refusal: 'adoption-refused',
+						detail: expect.stringContaining(
+							`index adoption for ${titled.name} refuses: its identity changed after its proof`,
+						),
+					});
+				} finally {
+					await altering.end();
+				}
+				expect(altered).toBe(true);
+				expect(await indexEvents(target, titled.name)).toEqual(before);
+				expect(await eventCount(target)).toBe(events);
+				expect(await reservationCount(target)).toBe(0);
+			});
 		});
 	});
 });

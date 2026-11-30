@@ -234,8 +234,10 @@ export type {
 } from './transition/application-step.js';
 // Startup convergence
 export {
+	type PgConvergeCheckLedgerMaintenance,
 	type PgConvergeCheckResult,
 	type PgConvergeInitializationFailure,
+	type PgConvergeLedgerMaintenance,
 	type PgConvergePlannedStep,
 	type PgConvergeRefusal,
 	type PgConvergeRefusalChange,

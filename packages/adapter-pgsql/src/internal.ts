@@ -53,6 +53,7 @@ export {
 	PgConvergeRefusalError,
 	type PgConvergeResult,
 } from './transition/converge.js';
+export { readStaleIndexCandidates } from './transition/converge-index-plan.js';
 export {
 	executeGeneratorPlan,
 	type GeneratorExecutionResult,

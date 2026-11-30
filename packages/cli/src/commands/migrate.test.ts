@@ -53,6 +53,24 @@ afterEach(() => vi.restoreAllMocks());
 describe('dbsp migrate outcomes', () => {
 	it.each([
 		['no-drift', { kind: 'no-drift', applied: [] }, 0],
+		[
+			'no-drift',
+			{
+				kind: 'no-drift',
+				applied: [],
+				ledgerMaintenance: {
+					rerecordedIndexes: [{ table: 'accounts', index: 'idx_accounts_a' }],
+					unprovedIndexes: [
+						{
+							table: 'accounts',
+							index: 'idx_accounts_b',
+							reason: 'its definition differs from its declaration',
+						},
+					],
+				},
+			},
+			0,
+		],
 		['applied', { kind: 'applied', applied: ['create-table'] }, 0],
 		[
 			'partially-applied',
@@ -80,6 +98,16 @@ describe('dbsp migrate outcomes', () => {
 				exitCode,
 				schema: 'public',
 			});
+			if ('ledgerMaintenance' in result) {
+				expect(formatMigrateJson(value, db)).toMatchObject({
+					ledgerMaintenance: result.ledgerMaintenance,
+				});
+				expect(formatMigrateHuman(value, db).split('\n')).toEqual([
+					'no-drift: public',
+					're-recorded index idx_accounts_a on accounts',
+					'not re-recorded index idx_accounts_b on accounts: its definition differs from its declaration',
+				]);
+			}
 		},
 	);
 
@@ -705,5 +733,142 @@ describe('dbsp migrate outcomes', () => {
 				([outcome]) => outcome,
 			),
 		).toEqual(['no-drift', 'applied']);
+	});
+});
+
+describe('dbsp migrate ledger maintenance', () => {
+	const maintenance = {
+		rerecordedIndexes: [{ table: 'accounts', index: 'idx_a\nb' }],
+		unprovedIndexes: [
+			{
+				table: 'accounts',
+				index: 'idx_c',
+				reason: 'its definition differs\nfrom its declaration',
+			},
+		],
+	};
+	const lines = [
+		're-recorded index idx_a\\nb on accounts',
+		'not re-recorded index idx_c on accounts: its definition differs\\nfrom its declaration',
+	];
+
+	it('describes the no-drift outcome as a plan result beside the maintenance lists', () => {
+		expect(
+			MIGRATE_OUTCOME_CONTRACT.find(([outcome]) => outcome === 'no-drift'),
+		).toEqual([
+			'no-drift',
+			0,
+			'no schema change to apply; see ledgerMaintenance',
+		]);
+	});
+
+	it('prints both lists after the applied lines, escaped, and keeps them in JSON', async () => {
+		const { value } = await migrate({
+			kind: 'applied',
+			applied: ['add_column'],
+			ledgerMaintenance: maintenance,
+		});
+		expect(value.exitCode).toBe(0);
+		expect(formatMigrateHuman(value, db).split('\n')).toEqual([
+			'applied: public',
+			'add_column',
+			...lines,
+		]);
+		expect(formatMigrateJson(value, db)).toMatchObject({
+			ledgerMaintenance: maintenance,
+		});
+	});
+
+	it('prints the lists after the partial keys and after the cleanup convergence line', async () => {
+		const { value } = await migrate({
+			kind: 'partially-applied',
+			completedStepKeys: ['converge:0'],
+			notStartedStepKeys: ['converge:1'],
+			detail: 'step failed',
+			ledgerMaintenance: maintenance,
+		});
+		expect(formatMigrateHuman(value, db).split('\n')).toEqual([
+			'partially-applied: public',
+			'completed: converge:0',
+			'not started: converge:1',
+			...lines,
+			'step failed',
+		]);
+		expect(formatMigrateJson(value, db)).toMatchObject({
+			ledgerMaintenance: maintenance,
+		});
+
+		const pool = new pg.Pool();
+		vi.spyOn(pool, 'end').mockRejectedValue(new Error('close failed'));
+		const cleanup = await runMigrate(
+			'schema.ts',
+			{ db },
+			dependencies({
+				createDbConnection: vi.fn().mockResolvedValue({ pool }),
+				converge: vi.fn().mockResolvedValue({
+					kind: 'no-drift',
+					applied: [],
+					ledgerMaintenance: maintenance,
+				}),
+			}),
+		);
+		expect(cleanup.outcome).toBe('cleanup-failed');
+		expect(formatMigrateHuman(cleanup, db).split('\n')).toEqual([
+			'cleanup-failed: public',
+			'convergence: no-drift',
+			...lines,
+			'Connection cleanup failed: close failed',
+		]);
+		expect(formatMigrateJson(cleanup, db)).toMatchObject({
+			result: { ledgerMaintenance: maintenance },
+		});
+	});
+
+	it('masks the connection URL and password in a reason, at top level and nested', async () => {
+		const leaking = {
+			rerecordedIndexes: [],
+			unprovedIndexes: [
+				{
+					table: 'accounts',
+					index: 'idx_c',
+					reason: `reached ${db} with top-secret`,
+				},
+			],
+		};
+		const { value } = await migrate({
+			kind: 'no-drift',
+			applied: [],
+			ledgerMaintenance: leaking,
+		});
+		const masked = 'reached <redacted> with <redacted>';
+		expect(formatMigrateHuman(value, db)).toContain(
+			`not re-recorded index idx_c on accounts: ${masked}`,
+		);
+		expect(formatMigrateHuman(value, db)).not.toContain('top-secret');
+		expect(formatMigrateJson(value, db)).toMatchObject({
+			ledgerMaintenance: { unprovedIndexes: [{ reason: masked }] },
+		});
+
+		const pool = new pg.Pool();
+		vi.spyOn(pool, 'end').mockRejectedValue(new Error('close failed'));
+		const cleanup = await runMigrate(
+			'schema.ts',
+			{ db },
+			dependencies({
+				createDbConnection: vi.fn().mockResolvedValue({ pool }),
+				converge: vi.fn().mockResolvedValue({
+					kind: 'no-drift',
+					applied: [],
+					ledgerMaintenance: leaking,
+				}),
+			}),
+		);
+		expect(JSON.stringify(formatMigrateJson(cleanup, db))).not.toContain(
+			'top-secret',
+		);
+		expect(formatMigrateJson(cleanup, db)).toMatchObject({
+			result: { ledgerMaintenance: { unprovedIndexes: [{ reason: masked }] } },
+		});
+		expect(formatMigrateHuman(cleanup, db)).not.toContain('top-secret');
 	});
 });

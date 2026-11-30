@@ -64,7 +64,8 @@ function ledgerSchema(ledger: LedgerHome): string {
 	return ledger.schema;
 }
 
-function eventTable(ledger: LedgerHome): string {
+/** The quoted ledger event table of a ledger home. */
+export function pgLedgerEventTable(ledger: LedgerHome): string {
 	return `${quoteIdent(ledgerSchema(ledger), 'schema')}.${quoteIdent(DBSP_LEDGER_EVENT_TABLE, 'table')}`;
 }
 
@@ -253,7 +254,7 @@ export async function readPgLedgerAddressChain(
 			`ledger schema ${String(ledger.schema)} does not match address schema ${String(address.schema)} for ${address.name}`,
 		);
 	const result = await executor.query(
-		`SELECT ${EVENT_COLUMNS} FROM ${eventTable(ledger)} WHERE address_engine = $1 AND address_database = $2 AND address_schema = $3 AND address_parent = $4::jsonb AND address_kind = $5 AND address_name = $6`,
+		`SELECT ${EVENT_COLUMNS} FROM ${pgLedgerEventTable(ledger)} WHERE address_engine = $1 AND address_database = $2 AND address_schema = $3 AND address_parent = $4::jsonb AND address_kind = $5 AND address_name = $6`,
 		addressParameters(address),
 	);
 	const events = result.rows.map((row) =>
@@ -276,7 +277,7 @@ export async function readPgLedgerControllerOid(
 	eventId: string,
 ): Promise<string> {
 	const result = await executor.query(
-		`SELECT controller_oid::text AS controller_oid FROM ${eventTable(ledger)} WHERE event_id = $1 AND address_engine = $2 AND address_database = $3 AND address_schema = $4 AND address_parent = $5::jsonb AND address_kind = $6 AND address_name = $7`,
+		`SELECT controller_oid::text AS controller_oid FROM ${pgLedgerEventTable(ledger)} WHERE event_id = $1 AND address_engine = $2 AND address_database = $3 AND address_schema = $4 AND address_parent = $5::jsonb AND address_kind = $6 AND address_name = $7`,
 		[eventId, ...addressParameters(address)],
 	);
 	const value = result.rows[0]?.controller_oid;

@@ -16,12 +16,14 @@ import {
 } from '@dbsp/adapter-pgsql';
 import {
 	appendPgLedgerResolution,
+	convergePg,
 	recoverPgAdmittedReaddressPair,
 } from '@dbsp/adapter-pgsql/internal';
 import { projectLedgerChain, transitionPlanDigest } from '@dbsp/core/internal';
 import type {
 	LedgerAddress,
 	LedgerClaimKind,
+	ModelIR,
 	TableIR,
 	TableReaddressDeclaration,
 } from '@dbsp/types';
@@ -511,6 +513,61 @@ describe('unit 12 re-address recovery (SC-53…58)', {
 		expect(source.terminalMember?.eventKind).toBe('readdressed-to');
 		expect(target.terminalMember?.eventKind).toBe('readdressed-from');
 		expect(projectLedgerChain(target).kind).toBe('projected-ledger-chain');
+	});
+
+	it('re-records a reindexed index in the form a table re-address reads', async () => {
+		const { schema, database: databaseId } = await fixture();
+		const pool = await getTestPool();
+		const index = { name: 'idx_source_payload', columns: ['payload'] };
+		const table = { ...readdressTable('source'), indexes: [index] };
+		const tables = new Map([[table.name, table]]);
+		const desired: ModelIR = {
+			tables,
+			sequences: new Map(),
+			relations: new Map(),
+			getTable: (name) => tables.get(name),
+			getRelation: () => undefined,
+			getRelationsFrom: () => [],
+			getRelationsTo: () => [],
+			isAmbiguous: () => ({ ambiguous: false, options: [] }),
+		};
+		await expect(convergePg(pool, desired, { schema })).resolves.toMatchObject({
+			kind: 'applied',
+		});
+		await pool.query(
+			`REINDEX INDEX CONCURRENTLY ${quote(schema)}.${quote(index.name)}`,
+		);
+		await expect(convergePg(pool, desired, { schema })).resolves.toEqual({
+			kind: 'no-drift',
+			applied: [],
+			ledgerMaintenance: {
+				rerecordedIndexes: [{ table: 'source', index: index.name }],
+				unprovedIndexes: [],
+			},
+		});
+		const chain = await readPgLedgerAddressChain(
+			pool,
+			{ scope: 'schema', schema },
+			address(
+				schema,
+				databaseId,
+				index.name,
+				'index',
+				address(schema, databaseId, 'source'),
+			),
+		);
+		const intent = chain.events.filter(
+			(event) => event.eventKind === 'adopt-intent',
+		);
+		expect(intent.at(-1)?.declared?.value).toMatchObject({
+			postconditionVersion: 3,
+		});
+		const result = await applyPersistedReaddress({
+			database: databaseId,
+			targetSchema: schema,
+			declaration: { from: { name: 'source' }, to: { name: 'renamed' } },
+		});
+		requireCompleted(result);
 	});
 
 	it('SC-54: cross-schema move carries the table, index, owned sequence, and one pair id', async () => {
