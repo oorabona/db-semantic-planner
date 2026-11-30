@@ -9,6 +9,12 @@ title: Production Deployment
 
 This guide covers best practices for deploying db-semantic-planner in production environments.
 
+## Supported PostgreSQL versions
+
+dbsp supports PostgreSQL 15 and later; its catalogue tests run on 15, 16, 17 and 18. The minimum follows the oldest major
+version that PostgreSQL itself still supports ([versioning policy](https://www.postgresql.org/support/versioning/)):
+when upstream ends a major's support, the next dbsp minor release raises the minimum.
+
 ---
 
 ## Table of Contents
