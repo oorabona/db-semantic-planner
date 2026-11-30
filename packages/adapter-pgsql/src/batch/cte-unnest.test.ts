@@ -1822,12 +1822,10 @@ describe('a query body CTE (#1190)', () => {
 			o.withCte('post_items').as(o.select('users').columns(['id']));
 		const joined = (o: typeof snake) =>
 			named(o).query((db) =>
-				db
-					.select('users')
-					.join('postItems', {
-						as: 'p',
-						on: eq('users.id', exprRef('p.userId')),
-					}),
+				db.select('users').join('postItems', {
+					as: 'p',
+					on: eq('users.id', exprRef('p.userId')),
+				}),
 			);
 		for (const o of [snake, snake.withSchema('probe')])
 			expect(() =>
