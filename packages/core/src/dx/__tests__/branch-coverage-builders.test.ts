@@ -1091,7 +1091,9 @@ describe('CteBuilder — error branches', () => {
 		const orm = createOrm({ schema: testSchema, adapter });
 		const select = orm.select('users');
 		expect(() => builder.query(select)).toThrow(InvalidOperationError);
-		expect(() => builder.query(select)).toThrow('CTE requires a data source');
+		expect(() => builder.query(select)).toThrow(
+			"CTE 'my_cte' requires a source — call .fromUnnest() or .as() first",
+		);
 	});
 
 	it('should throw InvalidOperationError when fromUnnest receives arrays of unequal length', () => {

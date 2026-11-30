@@ -1,16 +1,19 @@
 /**
- * CTE builder with unnest() support (BATCH-001 Block 5).
+ * `withCte()`: a `WITH` built from fluent sources (#1190, BATCH-001 Block 5).
  *
- * Provides a fluent API for building CTE queries backed by unnest() arrays,
- * optionally with WITH ORDINALITY for 0-based indexing.
+ * Each CTE of a chain takes one source: an unnest of value arrays
+ * (`fromUnnest`), or a query body (`as`). A body is a query builder from
+ * `orm.select()` / `orm.from(<table>)`, or a callback `(db) => builder` whose
+ * `db.select` also accepts the names of the CTEs declared before it.
+ * `.query()` closes the chain with the outer query.
  *
  * @example
  * ```typescript
- * const result = orm.withCte('lookups')
- *   .fromUnnest({ parent_file_id: [1, 2, 3], parent_name: ['Foo', 'Bar', 'Baz'] })
- *   .withIndex('idx')
- *   .query(orm.select('symbols'))
- *   .dump();
+ * const rows = await orm
+ *   .withCte('raw').as(orm.select('posts').columns(['id', 'authorId']).limit(5))
+ *   .withCte('deduped').as((db) => db.select('raw').columns(['authorId']).distinctOn('authorId'))
+ *   .query((db) => db.select('deduped'))
+ *   .all();
  * ```
  */
 
@@ -19,30 +22,140 @@ import type {
 	CompiledQuery,
 	CteQueryIntent,
 	ModelIR,
+	QueryIntent,
+	SimpleCteIntent,
 	UnnestCteIntent,
 } from '@dbsp/types';
 import { executeCompiledQuery } from '../adapter.js';
 import { requireAdapter as requireAdapterUtil } from './builder-utils.js';
 import { InvalidOperationError } from './errors.js';
-import type { QueryBuilderImpl } from './query-builder.js';
+import { QueryBuilderImpl } from './query-builder.js';
 import type { QueryBuilder } from './query-builder-types.js';
 import { NON_SUBQUERY_BUILDER_BRAND } from './symbols.js';
+
+// ============================================================================
+// Types
+// ============================================================================
+
+/** True when `T` is a union of two or more members. */
+type IsUnion<T, U = T> = T extends unknown
+	? [U] extends [T]
+		? false
+		: true
+	: never;
+
+/**
+ * True when `Name` is exactly one string literal: not `string`, not a
+ * template type such as `` `cte_${string}` ``, not a union of literals.
+ */
+export type IsSingleLiteral<Name extends string> =
+	{} extends Record<Name, 1>
+		? false
+		: IsUnion<Name> extends false
+			? true
+			: false;
+
+/**
+ * The rows `db.select` reads in a callback: the model's tables, a CTE of the
+ * chain as `unknown` (a CTE takes precedence over a table of its name), and
+ * once the chain declares a non-literal name, `unknown` for every name, since
+ * any table could be shadowed.
+ */
+export type CteScopeRows<
+	DB,
+	Names extends string,
+	Dynamic extends boolean,
+> = Dynamic extends true
+	? Record<string, unknown>
+	: Omit<DB, Names> & Record<Names, unknown>;
+
+/**
+ * The view a callback body or outer query receives. `select` accepts the
+ * model's tables and the CTEs declared so far, with the row type of
+ * `CteScopeRows`.
+ */
+export interface CteScope<
+	DB,
+	Names extends string = never,
+	Dynamic extends boolean = false,
+> {
+	select<
+		K extends keyof CteScopeRows<DB, Names, Dynamic> & string,
+		TResult = CteScopeRows<DB, Names, Dynamic>[K],
+	>(name: K): QueryBuilder<TResult>;
+}
+
+/** A body or outer query given as a callback over the chain's scope. */
+export type CteBodyCallback<
+	DB,
+	Names extends string,
+	Dynamic extends boolean,
+> = (db: CteScope<DB, Names, Dynamic>) => QueryBuilder<unknown>;
+
+/** Creates a select builder on the chain's ORM. */
+export type CteSelectFactory = (name: string) => QueryBuilder<unknown>;
+
+type UnnestSource = {
+	readonly kind: 'unnest';
+	readonly columns: Record<string, readonly unknown[]>;
+};
+type QuerySource = {
+	readonly kind: 'query';
+	readonly body: QueryBuilderImpl<unknown>;
+};
+
+/** One CTE of a chain: its name, its source and an unnest index column. */
+type CteDeclaration = {
+	readonly name: string;
+	readonly source: UnnestSource | QuerySource;
+	readonly indexColumn?: string;
+};
+
+type CteChainContext = {
+	readonly adapter: Adapter | undefined;
+	readonly schemaName: string | undefined;
+	readonly model: ModelIR | undefined;
+	readonly select: CteSelectFactory | undefined;
+};
+
+const BODY_KIND_REASON =
+	'withCte().as() takes a query builder from orm.select() or orm.from(<table>)';
+const QUERY_CALLBACK_REASON =
+	'withCte().query() callback must return a query builder from orm.select() or orm.from(<table>)';
+const FOREIGN_MODEL_REASON =
+	"withCte() takes builders from an ORM on the chain's schema() model";
+const LOCK_REASON =
+	'a lock on a CTE read does not lock its source rows; put the lock in the body that reads the table';
+
+function refuse(reason: string): never {
+	throw new InvalidOperationError('withCte', reason);
+}
 
 // ============================================================================
 // CteBuilder
 // ============================================================================
 
 /**
- * Fluent builder for constructing a CTE definition backed by unnest() arrays.
+ * One link of a `withCte` chain: the CTEs declared before it and the CTE it
+ * declares. Obtain via `orm.withCte(name)`.
  *
- * Obtain via `orm.withCte(name)`.
+ * `fromUnnest`, `withIndex` and `as` set this link's source and return it;
+ * `withCte(next)` returns a new link holding a copy of the declarations, so
+ * every handle keeps the declarations its type describes.
  */
-export class CteBuilder {
+export class CteBuilder<
+	DB = Record<string, unknown>,
+	/** The CTEs declared before this link. */
+	Names extends string = never,
+	/** Whether one of `Names` is not a single string literal. */
+	Dynamic extends boolean = false,
+	/** The CTE this link declares. */
+	Current extends string = never,
+> {
 	private readonly cteName: string;
-	private readonly adapter: Adapter | undefined;
-	private readonly schemaName: string | undefined;
-	private readonly model: ModelIR | undefined;
-	private unnestColumns: Record<string, readonly unknown[]> | undefined;
+	private readonly context: CteChainContext;
+	private readonly previous: readonly CteDeclaration[];
+	private source: UnnestSource | QuerySource | undefined;
 	private indexColumnName: string | undefined;
 
 	constructor(
@@ -50,20 +163,23 @@ export class CteBuilder {
 		adapter?: Adapter,
 		schemaName?: string,
 		model?: ModelIR,
+		select?: CteSelectFactory,
+		previous: readonly CteDeclaration[] = [],
 	) {
 		this.cteName = name;
-		this.adapter = adapter;
-		this.schemaName = schemaName;
-		this.model = model;
+		this.context = { adapter, schemaName, model, select };
+		this.previous = previous;
 	}
 
 	/**
-	 * Provide the column arrays for the unnest() CTE.
-	 * All arrays must have the same length.
+	 * Provide the column arrays for an unnest() CTE. All arrays must have the
+	 * same length. A second call replaces the first.
 	 *
 	 * @param columns - A record of column name → array of values.
 	 */
 	fromUnnest(columns: Record<string, readonly unknown[]>): this {
+		if (this.source?.kind === 'query')
+			refuse(`CTE '${this.cteName}' already has a source`);
 		const lengths = Object.values(columns).map((arr) => arr.length);
 		if (lengths.length > 1 && !lengths.every((l) => l === lengths[0])) {
 			throw new InvalidOperationError(
@@ -71,51 +187,164 @@ export class CteBuilder {
 				`Array length mismatch in CTE unnest columns: lengths are [${lengths.join(', ')}]`,
 			);
 		}
-		this.unnestColumns = columns;
+		this.source = { kind: 'unnest', columns };
 		return this;
 	}
 
 	/**
-	 * Add a 0-based ordinality index column (uses WITH ORDINALITY).
+	 * Add a 0-based ordinality index column (uses WITH ORDINALITY). Applies
+	 * only to a CTE from `fromUnnest()`.
 	 *
 	 * @param columnName - The name of the index column in the CTE.
 	 */
 	withIndex(columnName: string): this {
+		if (this.source?.kind === 'query')
+			refuse('withIndex() applies only to a CTE from fromUnnest()');
 		this.indexColumnName = columnName;
 		return this;
 	}
 
 	/**
-	 * Attach an outer query and produce a CteQueryBuilder for execution.
-	 *
-	 * @param selectBuilder - A QueryBuilder (from orm.select(...))
+	 * Name a query as this CTE. The body is a query builder from
+	 * `orm.select()` / `orm.from(<table>)` on a model table, or a callback
+	 * `(db) => builder` whose `db.select` also reads the CTEs declared
+	 * before this one. The body keeps its own default-filter policy.
 	 */
-	query<TResult = unknown>(
-		selectBuilder: QueryBuilder<TResult>,
-	): CteQueryBuilder<TResult> {
-		if (!this.unnestColumns) {
-			throw new InvalidOperationError(
-				'withCte',
-				'CTE requires a data source — call .fromUnnest() first',
+	as(body: QueryBuilder<unknown> | CteBodyCallback<DB, Names, Dynamic>): this {
+		if (this.source !== undefined)
+			refuse(`CTE '${this.cteName}' already has a source`);
+		if (this.indexColumnName !== undefined)
+			refuse('withIndex() applies only to a CTE from fromUnnest()');
+		if (this.context.model?.getTable(this.cteName) !== undefined)
+			refuse(
+				`CTE '${this.cteName}' has the name of a declared table; name a query body CTE differently`,
 			);
-		}
+		const builder =
+			typeof body === 'function'
+				? this.checkedBuilder(body(this.scope()), BODY_KIND_REASON)
+				: this.checkedBuilder(body, BODY_KIND_REASON);
+		if (
+			typeof body !== 'function' &&
+			this.context.model?.getTable(builder.from) === undefined
+		)
+			refuse(
+				'a plain body must read a model table; read a CTE through the callback (db) => db.select(name)',
+			);
+		this.source = { kind: 'query', body: builder };
+		return this;
+	}
 
-		const cteIntent: UnnestCteIntent = {
-			kind: 'unnestCte',
-			name: this.cteName,
-			columns: this.unnestColumns,
-			...(this.indexColumnName !== undefined && {
-				indexColumn: this.indexColumnName,
-			}),
-		};
-
-		return new CteQueryBuilder<TResult>(
-			cteIntent,
-			selectBuilder as QueryBuilderImpl<TResult>,
-			this.adapter,
-			this.schemaName,
-			this.model,
+	/**
+	 * Declare the next CTE of the chain. Returns a new link; this one is left
+	 * unchanged.
+	 */
+	withCte<Next extends string>(
+		name: Next,
+	): CteBuilder<
+		DB,
+		Names | Current,
+		Dynamic extends true
+			? true
+			: [Current] extends [never]
+				? false
+				: IsSingleLiteral<Current> extends true
+					? false
+					: true,
+		Next
+	> {
+		const declarations = this.declarations();
+		if (declarations.some((declaration) => declaration.name === name))
+			refuse(`CTE '${name}' is already defined in this WITH`);
+		return new CteBuilder(
+			name,
+			this.context.adapter,
+			this.context.schemaName,
+			this.context.model,
+			this.context.select,
+			declarations,
 		);
+	}
+
+	/**
+	 * Close the chain with its outer query: a select builder, whose result
+	 * type it keeps, or a callback `(db) => builder` with the result type
+	 * given explicitly.
+	 */
+	query<TResult>(
+		selectBuilder: QueryBuilder<TResult>,
+	): CteQueryBuilder<TResult>;
+	query<TResult = unknown>(
+		callback: CteBodyCallback<
+			DB,
+			Names | Current,
+			Dynamic extends true
+				? true
+				: IsSingleLiteral<Current> extends true
+					? false
+					: true
+		>,
+	): CteQueryBuilder<TResult>;
+	query<TResult = unknown>(
+		outer: QueryBuilder<TResult> | ((db: never) => QueryBuilder<unknown>),
+	): CteQueryBuilder<TResult> {
+		const declarations = this.declarations();
+		const builder =
+			typeof outer === 'function'
+				? this.checkedBuilder(
+						(outer as (db: unknown) => unknown)(this.scope()),
+						QUERY_CALLBACK_REASON,
+					)
+				: (outer as QueryBuilderImpl<TResult>);
+		return new CteQueryBuilder<TResult>(
+			declarations,
+			builder as QueryBuilderImpl<TResult>,
+			this.context.adapter,
+			this.context.schemaName,
+			this.context.model,
+		);
+	}
+
+	/** The declarations before this link plus its own, which needs a source. */
+	private declarations(): readonly CteDeclaration[] {
+		if (this.source === undefined)
+			refuse(
+				`CTE '${this.cteName}' requires a source — call .fromUnnest() or .as() first`,
+			);
+		return [
+			...this.previous,
+			{
+				name: this.cteName,
+				source: this.source,
+				...(this.indexColumnName !== undefined && {
+					indexColumn: this.indexColumnName,
+				}),
+			},
+		];
+	}
+
+	private scope(): CteScope<DB, Names, Dynamic> {
+		const select = this.context.select;
+		if (select === undefined)
+			refuse('a callback body requires a CTE chain created by orm.withCte()');
+		return { select: (name) => select(name) } as CteScope<DB, Names, Dynamic>;
+	}
+
+	/** A select builder of the chain's model, or a refusal. */
+	private checkedBuilder(
+		value: unknown,
+		reason: string,
+	): QueryBuilderImpl<unknown> {
+		if (
+			!(value instanceof QueryBuilderImpl) ||
+			value.batchValuesSource !== undefined
+		)
+			refuse(reason);
+		if (
+			this.context.model !== undefined &&
+			value.ctx.model !== this.context.model
+		)
+			refuse(FOREIGN_MODEL_REASON);
+		return value as QueryBuilderImpl<unknown>;
 	}
 }
 
@@ -135,23 +364,24 @@ export interface CteDump {
 /**
  * Fluent builder for executing a WITH ... SELECT query.
  *
- * Produced by `CteBuilder.query()`.
+ * Produced by `CteBuilder.query()`. It holds the declarations made before
+ * `query()` was called; every builder is issued when the intent is built.
  */
 export class CteQueryBuilder<TResult = unknown> {
-	private readonly cteIntent: UnnestCteIntent;
+	private readonly declarations: readonly CteDeclaration[];
 	private readonly outerBuilder: QueryBuilderImpl<TResult>;
 	private readonly adapter: Adapter | undefined;
 	private readonly schemaName: string | undefined;
 	private readonly model: ModelIR | undefined;
 
 	constructor(
-		cteIntent: UnnestCteIntent,
+		declarations: readonly CteDeclaration[],
 		outerBuilder: QueryBuilderImpl<TResult>,
 		adapter?: Adapter,
 		schemaName?: string,
 		model?: ModelIR,
 	) {
-		this.cteIntent = cteIntent;
+		this.declarations = declarations;
 		this.outerBuilder = outerBuilder;
 		this.adapter = adapter;
 		this.schemaName = schemaName;
@@ -159,18 +389,38 @@ export class CteQueryBuilder<TResult = unknown> {
 	}
 
 	/**
-	 * Build the CteQueryIntent AST.
+	 * Build the CteQueryIntent AST. Each body is issued with the names of the
+	 * CTEs declared before it, the outer query with every name of the chain.
 	 */
 	buildIntent(): CteQueryIntent {
-		const queryIntent =
-			this.outerBuilder.buildRelationalReadIntent?.('CTE query', [
-				this.cteIntent.name,
-			]) ?? this.outerBuilder.buildIntent();
-		return {
-			kind: 'cteQuery',
-			ctes: [this.cteIntent],
-			query: queryIntent,
-		};
+		const ctes: (UnnestCteIntent | SimpleCteIntent)[] = [];
+		const visible: string[] = [];
+		for (const declaration of this.declarations) {
+			if (declaration.source.kind === 'unnest') {
+				ctes.push({
+					kind: 'unnestCte',
+					name: declaration.name,
+					columns: declaration.source.columns,
+					...(declaration.indexColumn !== undefined && {
+						indexColumn: declaration.indexColumn,
+					}),
+				});
+			} else {
+				const query = declaration.source.body.buildRelationalReadIntent(
+					'CTE',
+					[...visible],
+					[...visible],
+				);
+				refuseLockOnCteRead(query, visible);
+				ctes.push({ kind: 'simpleCte', name: declaration.name, query });
+			}
+			visible.push(declaration.name);
+		}
+		const query =
+			this.outerBuilder.buildRelationalReadIntent?.('CTE query', visible) ??
+			this.outerBuilder.buildIntent();
+		refuseLockOnCteRead(query, visible);
+		return { kind: 'cteQuery', ctes, query };
 	}
 
 	private requireAdapter(): Adapter {
@@ -228,6 +478,38 @@ export class CteQueryBuilder<TResult = unknown> {
 	execute(): Promise<TResult[]> {
 		return this.all();
 	}
+}
+
+/**
+ * Refuse a lock on a SELECT, nested ones included, whose FROM is a CTE
+ * visible at that point: PostgreSQL does not apply it to the CTE's source
+ * rows.
+ */
+function refuseLockOnCteRead(
+	intent: QueryIntent,
+	visible: readonly string[],
+): void {
+	if (visible.length === 0) return;
+	const names = new Set(visible);
+	const seen = new Set<object>();
+	const visit = (value: unknown): void => {
+		if (typeof value !== 'object' || value === null || seen.has(value)) return;
+		seen.add(value);
+		if (Array.isArray(value)) {
+			for (const item of value) visit(item);
+			return;
+		}
+		const node = value as Record<string, unknown>;
+		if (
+			node.lock !== undefined &&
+			typeof node.from === 'string' &&
+			names.has(node.from) &&
+			node.batchValuesSource === undefined
+		)
+			refuse(LOCK_REASON);
+		for (const child of Object.values(node)) visit(child);
+	};
+	visit(intent);
 }
 
 // ADR 0011: refused by name as a scalar leaf or a subquery, never planned as a

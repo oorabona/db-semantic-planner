@@ -1292,3 +1292,696 @@ describe('fromUnnest() binds array cells of an inferred jsonb column as JSON tex
 		);
 	});
 });
+
+// ---------------------------------------------------------------------------
+// A query body CTE (#1190): withCte(name).as(query), chained CTEs
+// ---------------------------------------------------------------------------
+
+describe('a query body CTE (#1190)', () => {
+	const tables = {
+		users: { id: { type: 'integer', primaryKey: true }, score: 'integer' },
+		posts: {
+			id: { type: 'integer', primaryKey: true },
+			score: 'integer',
+			authorId: ref('users', { as: 'author' }),
+		},
+	} as const;
+	const postsOnly = schema(tables, undefined, {
+		defaultFilters: { posts: eq('score', 0) },
+	});
+	const both = schema(tables, undefined, {
+		defaultFilters: { posts: eq('score', 0), users: eq('score', 1) },
+	});
+	const ormOf = (model: typeof postsOnly, dbCasing?: 'snake_case') =>
+		createOrm({
+			schema: model,
+			adapter: createPgCompileOnlyAdapter({
+				model: model.model,
+				...(dbCasing !== undefined && { dbCasing }),
+			}),
+			suppressDxWarnings: true,
+		});
+	const orm = ormOf(postsOnly);
+	const orm2 = ormOf(both);
+	const refusal = (operation: string, reason: string) =>
+		expect.objectContaining({
+			name: 'InvalidOperationError',
+			operation,
+			reason,
+		});
+	const thrown = (run: () => unknown): unknown => {
+		try {
+			run();
+		} catch (error) {
+			return error;
+		}
+		throw new Error('expected a refusal');
+	};
+	const dumped = (builder: {
+		dump(): { sql: string; params: readonly unknown[] };
+	}) => {
+		const { sql, params } = builder.dump();
+		return { sql, params };
+	};
+	const chain = (o: typeof orm) =>
+		o
+			.withCte('raw')
+			.as(o.select('posts').columns(['id', 'authorId']).orderBy('id').limit(5))
+			.withCte('deduped')
+			.as((db) =>
+				db.select('raw').columns(['authorId']).distinctOn('authorId'),
+			);
+
+	it('chains bodies that read earlier CTEs and counts one in a scalar', () => {
+		const outer = (o: typeof orm) =>
+			chain(o).query((db) =>
+				db
+					.select('deduped')
+					.columns(['authorId', subquery('raw').count().asExpr('n')]),
+			);
+		expect(dumped(outer(orm))).toEqual({
+			sql: 'WITH raw AS (SELECT posts.id, posts."authorId" FROM posts WHERE posts.score = $1 ORDER BY posts.id ASC LIMIT 5), deduped AS (SELECT DISTINCT ON ("authorId") raw."authorId" FROM raw) SELECT deduped."authorId", (SELECT count(*) FROM raw) AS n FROM deduped',
+			params: [0],
+		});
+		expect(dumped(outer(ormOf(postsOnly, 'snake_case')))).toEqual({
+			sql: 'WITH raw AS (SELECT posts.id, posts.author_id FROM posts WHERE posts.score = $1 ORDER BY posts.id ASC LIMIT 5), deduped AS (SELECT DISTINCT ON (author_id) raw.author_id FROM raw) SELECT deduped.author_id, (SELECT count(*) FROM raw) AS n FROM deduped',
+			params: [0],
+		});
+	});
+
+	it('counts an earlier CTE in a body', () => {
+		const built = orm2
+			.withCte('raw')
+			.as(orm2.select('posts').columns(['id']))
+			.withCte('d')
+			.as((db) =>
+				db.select('users').columns(['id', subquery('raw').count().asExpr('n')]),
+			)
+			.query((db) => db.select('d'));
+		expect(dumped(built)).toEqual({
+			sql: 'WITH raw AS (SELECT posts.id FROM posts WHERE posts.score = $1), d AS (SELECT users.id, (SELECT count(*) FROM raw) AS n FROM users WHERE users.score = $2) SELECT d.* FROM d',
+			params: [0, 1],
+		});
+	});
+
+	it('joins a CTE in the outer query', () => {
+		const built = chain(orm).query((db) =>
+			db
+				.select('deduped')
+				.join('raw', {
+					as: 'r',
+					on: eq('deduped.authorId', exprRef('r.authorId')),
+				}),
+		);
+		expect(dumped(built)).toEqual({
+			sql: 'WITH raw AS (SELECT posts.id, posts."authorId" FROM posts WHERE posts.score = $1 ORDER BY posts.id ASC LIMIT 5), deduped AS (SELECT DISTINCT ON ("authorId") raw."authorId" FROM raw) SELECT deduped.* FROM deduped JOIN raw AS r ON deduped."authorId" = r."authorId"',
+			params: [0],
+		});
+	});
+
+	it('mixes an unnest CTE and a query body', () => {
+		const built = orm
+			.withCte('ids')
+			.fromUnnest({ id: [1, 2] })
+			.withCte('picked')
+			.as(
+				orm
+					.select('posts')
+					.columns(['id'])
+					.join('ids', { as: 'i', on: eq('posts.id', exprRef('i.id')) }),
+			)
+			.query((db) => db.select('picked'));
+		expect(dumped(built)).toEqual({
+			sql: 'WITH ids AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)), picked AS (SELECT posts.id FROM posts JOIN ids AS i ON posts.id = i.id WHERE posts.score = $2) SELECT picked.* FROM picked',
+			params: [[1, 2], 0],
+		});
+	});
+
+	it('takes a body from orm.from(tableRef)', () => {
+		const built = orm
+			.withCte('raw')
+			.as(orm.from(orm.tables.posts).columns(['id']))
+			.query((db) => db.select('raw'));
+		expect(dumped(built)).toEqual({
+			sql: 'WITH raw AS (SELECT posts.id FROM posts WHERE posts.score = $1) SELECT raw.* FROM raw',
+			params: [0],
+		});
+	});
+
+	it("keeps each body's filter policy", () => {
+		const bodies = orm
+			.withCte('a')
+			.as(orm.withoutDefaultFilters().select('posts').columns(['id']))
+			.withCte('b')
+			.as(
+				orm
+					.select('posts')
+					.columns(['id', subquery('posts').count().asExpr('n')]),
+			)
+			.query((db) => db.select('b'));
+		expect(dumped(bodies)).toEqual({
+			sql: 'WITH a AS (SELECT posts.id FROM posts), b AS (SELECT posts.id, (SELECT count(*) FROM posts AS posts_1 WHERE posts_1.score = $1) AS n FROM posts WHERE posts.score = $2) SELECT b.* FROM b',
+			params: [0, 0],
+		});
+		const outer = orm2
+			.withCte('raw')
+			.as(orm2.select('posts').columns(['id']))
+			.query(
+				orm2
+					.withoutDefaultFilters()
+					.select('raw' as never)
+					.columns(['id', subquery('users').count().asExpr('n')]),
+			);
+		expect(dumped(outer)).toEqual({
+			sql: 'WITH raw AS (SELECT posts.id FROM posts WHERE posts.score = $1) SELECT raw.id, (SELECT count(*) FROM users) AS n FROM raw',
+			params: [0],
+		});
+	});
+
+	it("compiles every body under the chain's schema scope", () => {
+		expect(
+			dumped(
+				orm
+					.withCte('a')
+					.as(orm.withSchema('tenant_1').select('posts').columns(['id']))
+					.query((db) => db.select('a')),
+			),
+		).toEqual({
+			sql: 'WITH a AS (SELECT posts.id FROM posts WHERE posts.score = $1) SELECT a.* FROM a',
+			params: [0],
+		});
+		expect(
+			dumped(
+				orm
+					.withSchema('tenant_1')
+					.withCte('a')
+					.as(orm.select('posts').columns(['id']))
+					.query((db) => db.select('a')),
+			),
+		).toEqual({
+			sql: 'WITH a AS (SELECT posts.id FROM tenant_1.posts WHERE posts.score = $1) SELECT a.* FROM a',
+			params: [0],
+		});
+	});
+
+	it("reads a later CTE's name in an earlier body as the table", () => {
+		const built = orm2
+			.withCte('a')
+			.as(orm2.select('users').columns(['id']))
+			.withCte('users')
+			.fromUnnest({ id: [9] })
+			.query((db) => db.select('users'));
+		expect(dumped(built)).toEqual({
+			sql: 'WITH a AS (SELECT users.id FROM users WHERE users.score = $1), users AS (SELECT t.id AS id FROM unnest(CAST($2 AS int4[])) AS t(id)) SELECT users.* FROM users',
+			params: [1, [9]],
+		});
+	});
+
+	it('exposes the CTEs in call order in the intent', () => {
+		const { intent } = orm
+			.withCte('ids')
+			.fromUnnest({ id: [1] })
+			.withCte('picked')
+			.as(orm.select('posts').columns(['id']))
+			.query((db) => db.select('picked'))
+			.dump();
+		expect(intent.ctes.map((cte) => [cte.kind, cte.name])).toEqual([
+			['unnestCte', 'ids'],
+			['simpleCte', 'picked'],
+		]);
+	});
+
+	it('returns the intent it compiles', () => {
+		const adapter = createPgCompileOnlyAdapter({ model: postsOnly.model });
+		const compiledIntents: unknown[] = [];
+		const compile = adapter.compileCteQuery.bind(adapter);
+		adapter.compileCteQuery = ((intent, options) => {
+			compiledIntents.push(intent);
+			return compile(intent, options);
+		}) as typeof adapter.compileCteQuery;
+		const o = createOrm({
+			schema: postsOnly,
+			adapter,
+			suppressDxWarnings: true,
+		});
+		const query = o
+			.withCte('raw')
+			.as(o.select('posts').columns(['id']))
+			.query((db) => db.select('raw'));
+		let builds = 0;
+		const build = query.buildIntent.bind(query);
+		query.buildIntent = () => {
+			builds++;
+			return build();
+		};
+		const { intent } = query.dump();
+		expect(compiledIntents).toEqual([intent]);
+		expect(compiledIntents[0]).toBe(intent);
+		expect(builds).toBe(1);
+	});
+
+	it("keeps each handle's declarations", () => {
+		const base = orm.withCte('a').as(orm.select('posts').columns(['id']));
+		const first = base.query((db) => db.select('a'));
+		const next = base.withCte('b').as(orm.select('users').columns(['id']));
+		const names = (query: {
+			dump(): { intent: { ctes: readonly { name: string }[] } };
+		}) => query.dump().intent.ctes.map((cte) => cte.name);
+		expect(names(first)).toEqual(['a']);
+		expect(names(base.query((db) => db.select('a')))).toEqual(['a']);
+		expect(names(next.query((db) => db.select('b')))).toEqual(['a', 'b']);
+
+		const u = orm.withCte('u').fromUnnest({ id: [1] });
+		const q1 = u.query((db) => db.select('u'));
+		u.fromUnnest({ id: [2] });
+		const q2 = u.query((db) => db.select('u'));
+		expect(q1.dump().params).toEqual([[1]]);
+		expect(q2.dump().params).toEqual([[2]]);
+
+		const p = orm.withCte('p').fromUnnest({ id: [1] });
+		const n = p.withCte('n').as(orm.select('posts').columns(['id']));
+		p.fromUnnest({ id: [2] });
+		expect(n.query((db) => db.select('n')).dump().params).toEqual([[1], 0]);
+	});
+
+	it('runs callbacks once and plans at dump', () => {
+		let bodyCalls = 0;
+		let outerCalls = 0;
+		const query = orm
+			.withCte('a')
+			.as((db) => {
+				bodyCalls++;
+				return db.select('posts').columns(['id']);
+			})
+			.query((db) => {
+				outerCalls++;
+				return db.select('a');
+			});
+		expect([bodyCalls, outerCalls]).toEqual([1, 1]);
+		query.dump();
+		query.dump();
+		expect([bodyCalls, outerCalls]).toEqual([1, 1]);
+		const planned = orm
+			.withCte('g')
+			.as(orm.select('posts').groupBy(['id']).forUpdate())
+			.query((db) => db.select('g'));
+		expect(() => planned.dump()).toThrow(
+			'FOR UPDATE/SHARE is incompatible with GROUP BY',
+		);
+	});
+
+	it('filters a scalar body under a root on the CTE (#1121), plain and callback forms', () => {
+		const expected = {
+			sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT recent.id, (SELECT count(*) FROM posts WHERE posts.score = $2 AND posts.score > $3) AS n FROM recent',
+			params: [[1, 2], 0, -1],
+		};
+		const scalar = subquery('posts').where(gt('score', -1)).count().asExpr('n');
+		expect(
+			dumped(
+				orm
+					.withCte('recent')
+					.fromUnnest({ id: [1, 2] })
+					.query(orm.select('recent' as never).columns(['id', scalar])),
+			),
+		).toEqual(expected);
+		expect(
+			dumped(
+				orm
+					.withCte('recent')
+					.fromUnnest({ id: [1, 2] })
+					.query((db) => db.select('recent').columns(['id', scalar])),
+			),
+		).toEqual(expected);
+	});
+
+	it('refuses a duplicate CTE name', () => {
+		expect(
+			thrown(() => orm.withCte('raw').as(orm.select('posts')).withCte('raw')),
+		).toEqual(refusal('withCte', "CTE 'raw' is already defined in this WITH"));
+		expect(
+			thrown(() =>
+				orm
+					.withCte('ids')
+					.fromUnnest({ id: [1] })
+					.withCte('ids'),
+			),
+		).toEqual(refusal('withCte', "CTE 'ids' is already defined in this WITH"));
+	});
+
+	it('refuses a second source on one CTE', () => {
+		const second = refusal('withCte', "CTE 'x' already has a source");
+		expect(
+			thrown(() =>
+				orm
+					.withCte('x')
+					.fromUnnest({ id: [1] })
+					.as(orm.select('posts')),
+			),
+		).toEqual(second);
+		expect(
+			thrown(() =>
+				orm
+					.withCte('x')
+					.as(orm.select('posts'))
+					.fromUnnest({ id: [1] }),
+			),
+		).toEqual(second);
+		expect(
+			thrown(() =>
+				orm.withCte('x').as(orm.select('posts')).as(orm.select('users')),
+			),
+		).toEqual(second);
+		expect(
+			dumped(
+				orm
+					.withCte('a')
+					.fromUnnest({ id: [1] })
+					.fromUnnest({ id: [2] })
+					.query((db) => db.select('a')),
+			),
+		).toEqual({
+			sql: 'WITH a AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT a.* FROM a',
+			params: [[2]],
+		});
+	});
+
+	it('refuses a CTE with no source', () => {
+		const none = refusal(
+			'withCte',
+			"CTE 'b' requires a source — call .fromUnnest() or .as() first",
+		);
+		expect(thrown(() => orm.withCte('b').withCte('c'))).toEqual(none);
+		expect(thrown(() => orm.withCte('b').query(orm.select('posts')))).toEqual(
+			none,
+		);
+	});
+
+	it('refuses a body that is not a select builder', () => {
+		const kinds: [string, () => unknown][] = [
+			['subquery', () => subquery('posts')],
+			['set operation', () => orm.select('posts').union(orm.select('posts'))],
+			[
+				'withCte chain',
+				() =>
+					orm
+						.withCte('z')
+						.fromUnnest({ id: [1] })
+						.query(orm.select('posts')),
+			],
+			[
+				'recursive',
+				() =>
+					orm.recursive('r', {
+						base: orm.select('posts').columns(['id']),
+						step: orm.select('r' as never).columns(['id']),
+					}),
+			],
+			['nql', () => orm.nql`posts`],
+			['mutation', () => orm.insert('posts')],
+			['batchValues', () => orm.from(orm.batchValues([[1]], ['id'], ['int4']))],
+		];
+		const reason = refusal(
+			'withCte',
+			'withCte().as() takes a query builder from orm.select() or orm.from(<table>)',
+		);
+		for (const [, make] of kinds) {
+			expect(thrown(() => orm.withCte('x').as(make() as never))).toEqual(
+				reason,
+			);
+			expect(thrown(() => orm.withCte('x').as(() => make() as never))).toEqual(
+				reason,
+			);
+		}
+	});
+
+	it('refuses an index on a query body CTE', () => {
+		const reason = refusal(
+			'withCte',
+			'withIndex() applies only to a CTE from fromUnnest()',
+		);
+		const indexed = orm.withCte('x').withIndex('i');
+		expect(thrown(() => indexed.as(orm.select('posts')))).toEqual(reason);
+		expect(
+			thrown(() => orm.withCte('x').as(orm.select('posts')).withIndex('i')),
+		).toEqual(reason);
+		expect(
+			dumped(
+				orm
+					.withCte('a')
+					.withIndex('i')
+					.fromUnnest({ v: [5] })
+					.query((db) => db.select('a')),
+			),
+		).toEqual({
+			sql: 'WITH a AS (SELECT t.v AS v, t.ordinality - 1 AS i FROM unnest(CAST($1 AS int4[])) WITH ORDINALITY AS t(v, ordinality)) SELECT a.* FROM a',
+			params: [[5]],
+		});
+	});
+
+	it('refuses a body with nested relation output', () => {
+		expect(() =>
+			orm
+				.withCte('a')
+				.as(orm.select('posts').include('author'))
+				.query((db) => db.select('a'))
+				.dump(),
+		).toThrow(
+			new Error(
+				"Relational bodies with nested relation output are not supported; use | flat in every branch. A relation with includeStrategy hint 'json_agg' or 'cte' cannot be flattened; change that hint or select from the joined table.",
+			),
+		);
+	});
+
+	it('refuses a query builder as a FROM source', () => {
+		const reason = refusal(
+			'from',
+			'from() takes a table or a batchValues reference; to read a query as a source, name it with withCte(name).as(orm.select(…))',
+		);
+		expect(thrown(() => orm.from(orm.select('posts') as never))).toEqual(
+			reason,
+		);
+		expect(thrown(() => orm.from(subquery('posts') as never))).toEqual(reason);
+	});
+
+	it('refuses a query builder as a join source', () => {
+		const reason = refusal(
+			'join',
+			'join() takes a relation, a table, a CTE name or a batchValues reference; to join a query, name it with withCte(name).as(orm.select(…)) and join it by name with an on condition',
+		);
+		const on = eq('users.id', exprRef('p.authorId'));
+		for (const source of [orm.select('posts'), subquery('posts')]) {
+			expect(
+				thrown(() =>
+					orm.select('users').join(source as never, { as: 'p', on }),
+				),
+			).toEqual(reason);
+			expect(thrown(() => orm.select('users').join(source as never))).toEqual(
+				reason,
+			);
+		}
+	});
+
+	it('refuses a query body CTE named like a declared table', () => {
+		expect(thrown(() => orm.withCte('posts').as(orm.select('users')))).toEqual(
+			refusal(
+				'withCte',
+				"CTE 'posts' has the name of a declared table; name a query body CTE differently",
+			),
+		);
+		expect(
+			dumped(
+				orm
+					.withCte('posts')
+					.fromUnnest({ id: [1] })
+					.query((db) => db.select('posts')),
+			),
+		).toEqual({
+			sql: 'WITH posts AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT posts.* FROM posts',
+			params: [[1]],
+		});
+	});
+
+	it('refuses a plain body rooted on a CTE name', () => {
+		expect(
+			thrown(() =>
+				orm
+					.withCte('raw')
+					.as(orm.select('posts'))
+					.withCte('x')
+					.as(orm.select('raw' as never)),
+			),
+		).toEqual(
+			refusal(
+				'withCte',
+				'a plain body must read a model table; read a CTE through the callback (db) => db.select(name)',
+			),
+		);
+	});
+
+	it('refuses a body from another ORM', () => {
+		const foreignSchema = schema(
+			{
+				posts: { id: { type: 'integer', primaryKey: true }, score: 'integer' },
+				things: { id: { type: 'integer', primaryKey: true } },
+			},
+			undefined,
+			{ defaultFilters: { posts: eq('score', 99) } },
+		);
+		const foreign = createOrm({
+			schema: foreignSchema,
+			adapter: createPgCompileOnlyAdapter({ model: foreignSchema.model }),
+			suppressDxWarnings: true,
+		});
+		const reason = refusal(
+			'withCte',
+			"withCte() takes builders from an ORM on the chain's schema() model",
+		);
+		expect(thrown(() => orm.withCte('a').as(foreign.select('posts')))).toEqual(
+			reason,
+		);
+		expect(
+			thrown(() => orm.withCte('a').as(() => foreign.select('posts') as never)),
+		).toEqual(reason);
+		expect(
+			thrown(() =>
+				orm
+					.withCte('a')
+					.as(orm.select('posts'))
+					.query(() => foreign.select('posts') as never),
+			),
+		).toEqual(reason);
+		const sameModel = createOrm({
+			schema: postsOnly,
+			adapter: createPgCompileOnlyAdapter({ model: postsOnly.model }),
+			suppressDxWarnings: true,
+		});
+		expect(
+			dumped(
+				orm
+					.withCte('a')
+					.as(sameModel.select('posts').columns(['id']))
+					.query((db) => db.select('a')),
+			),
+		).toEqual({
+			sql: 'WITH a AS (SELECT posts.id FROM posts WHERE posts.score = $1) SELECT a.* FROM a',
+			params: [0],
+		});
+		expect(
+			orm
+				.withCte('u')
+				.fromUnnest({ id: [1] })
+				.query(foreign.select('posts') as never)
+				.dump().params,
+		).toEqual([[1], 99]);
+	});
+
+	it('refuses a query callback that returns another builder kind', () => {
+		const reason = refusal(
+			'withCte',
+			'withCte().query() callback must return a query builder from orm.select() or orm.from(<table>)',
+		);
+		const kinds: (() => unknown)[] = [
+			() => subquery('posts'),
+			() => orm.select('posts').union(orm.select('posts')),
+			() =>
+				orm
+					.withCte('z')
+					.fromUnnest({ id: [1] })
+					.query(orm.select('posts')),
+			() =>
+				orm.recursive('r', {
+					base: orm.select('posts').columns(['id']),
+					step: orm.select('r' as never).columns(['id']),
+				}),
+			() => orm.nql`posts`,
+			() => orm.insert('posts'),
+			() => orm.from(orm.batchValues([[1]], ['id'], ['int4'])),
+		];
+		for (const make of kinds)
+			expect(
+				thrown(() =>
+					orm
+						.withCte('a')
+						.as(orm.select('posts'))
+						.query(() => make() as never),
+				),
+			).toEqual(reason);
+		expect(
+			orm
+				.withCte('u')
+				.fromUnnest({ id: [1] })
+				.query(orm.from(orm.batchValues([[7]], ['id'], ['int4'])) as never)
+				.dump().params,
+		).toEqual([[1], [7]]);
+	});
+
+	it('refuses a lock on a SELECT that reads a CTE', () => {
+		const reason = refusal(
+			'withCte',
+			'a lock on a CTE read does not lock its source rows; put the lock in the body that reads the table',
+		);
+		const work = () =>
+			orm.withCte('work').as(orm.select('posts').columns(['id']));
+		const scalar = () =>
+			orm
+				.select('work' as never)
+				.columns(['id'])
+				.limit(1)
+				.forUpdate();
+		const historic = orm
+			.withCte('x')
+			.fromUnnest({ id: [1] })
+			.query(orm.select('x' as never).forUpdate());
+		for (const run of [
+			() =>
+				work()
+					.query((db) => db.select('work').forUpdate())
+					.dump(),
+			() =>
+				work()
+					.withCte('b')
+					.as((db) => db.select('work').forUpdate())
+					.query((db) => db.select('b'))
+					.dump(),
+			() => historic.dump(),
+			() => historic.buildIntent(),
+			() =>
+				work()
+					.query(orm.select('users').columns(['id', scalar().asExpr('job')]))
+					.dump(),
+			() =>
+				work()
+					.query(orm.select('users').where(eq('id', scalar())))
+					.dump(),
+			() =>
+				work()
+					.query(orm.select('users').orderBy(scalar() as never))
+					.dump(),
+		])
+			expect(thrown(run)).toEqual(reason);
+		expect(
+			dumped(
+				orm
+					.withCte('w')
+					.as(orm.select('posts').columns(['id']).forUpdate())
+					.query((db) => db.select('w')),
+			),
+		).toEqual({
+			sql: 'WITH w AS (SELECT posts.id FROM posts WHERE posts.score = $1 FOR UPDATE) SELECT w.* FROM w',
+			params: [0],
+		});
+		expect(
+			dumped(
+				orm2
+					.withCte('a')
+					.as(orm2.select('users').columns(['id']).forUpdate())
+					.withCte('users')
+					.fromUnnest({ id: [9] })
+					.query((db) => db.select('a')),
+			),
+		).toEqual({
+			sql: 'WITH a AS (SELECT users.id FROM users WHERE users.score = $1 FOR UPDATE), users AS (SELECT t.id AS id FROM unnest(CAST($2 AS int4[])) AS t(id)) SELECT a.* FROM a',
+			params: [1, [9]],
+		});
+	});
+});

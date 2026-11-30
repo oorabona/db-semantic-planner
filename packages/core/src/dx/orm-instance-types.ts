@@ -662,12 +662,16 @@ export interface OrmInstance<DB = Record<string, unknown>> {
 	): Promise<T[]>;
 
 	/**
-	 * Create a CTE (Common Table Expression) backed by unnest() arrays.
+	 * Start a `WITH` chain with a CTE named `name`. Give it a source with
+	 * `.fromUnnest(columns)` (value arrays) or `.as(query)` (a query builder,
+	 * or a callback `(db) => builder` whose `db.select` reads the CTEs
+	 * declared before it); declare the next CTE with `.withCte(next)`; close
+	 * the chain with `.query(outer)`.
 	 *
 	 * @param name - The CTE name
-	 * @returns A CteBuilder for constructing the CTE
+	 * @returns The chain's first link
 	 */
-	withCte(name: string): CteBuilder;
+	withCte<Name extends string>(name: Name): CteBuilder<DB, never, false, Name>;
 
 	/**
 	 * Build a WITH RECURSIVE CTE from explicit base and step query builders (FR-8).

@@ -42,7 +42,7 @@ import type {
 	RawReadOptions,
 	SelectExpressionResult,
 } from './orm-instance-types.js';
-import { QueryBuilderImpl } from './query-builder.js';
+import { isQueryBuilderSource, QueryBuilderImpl } from './query-builder.js';
 import type { QueryBuilderContext } from './query-builder-context.js';
 import {
 	createRawCteBuilder,
@@ -637,6 +637,11 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 				};
 				return builder;
 			}
+			if (isQueryBuilderSource(table))
+				throw new InvalidOperationError(
+					'from',
+					'from() takes a table or a batchValues reference; to read a query as a source, name it with withCte(name).as(orm.select(…))',
+				);
 			const tableRef = table as TTable;
 			const tableName = tableRef[TABLE_META];
 			if (tableName === undefined) {
@@ -1154,8 +1159,14 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 			};
 		},
 
-		withCte(name: string): CteBuilder {
-			return new CteBuilder(name, adapter, schemaName, model);
+		withCte(name: string): CteBuilder<DB> {
+			return new CteBuilder<DB>(
+				name,
+				adapter,
+				schemaName,
+				model,
+				(from) => new QueryBuilderImpl(queryCtx, from, relationHints),
+			);
 		},
 
 		recursive<TResult = unknown>(
