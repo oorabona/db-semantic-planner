@@ -2333,8 +2333,7 @@ const COMPILE_MODEL_REQUIRED =
 /**
  * A binding projection has two namespaces. Its input may be a declared model
  * column, but every output alias is SQL-local and is therefore emitted exactly
- * as authored. When reading from a prior binding, its emitted output wins
- * before a model-column lookup is even considered.
+ * as authored. The input label comes from `sourceOutputKey`.
  */
 function nqlBindingLocalOutputKey(name: string): string {
 	return name;
