@@ -958,7 +958,7 @@ articles | select title, author.*`.dump().sql,
 		);
 	});
 
-	it("reads a body's unaliased expression in a payload without the shadowed column's read type", () => {
+	it("compiles a body's unaliased expression in a single-key payload", () => {
 		expect(
 			orm.nql`with authors as (authors | select id, lower(name))
 articles | select title, author.lower`.dump().sql,

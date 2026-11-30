@@ -10,6 +10,7 @@
  */
 
 import {
+	and,
 	caseWhen,
 	cast,
 	createOrm,
@@ -2898,7 +2899,7 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 		);
 	});
 
-	it('reads an unaliased expression of a CTE joined under an alias, in ON and in the targets', () => {
+	it('reads an unaliased expression of a CTE joined under an alias, in ON, WHERE and the targets', () => {
 		expect(
 			orm
 				.withCte('b')
@@ -2908,14 +2909,17 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 						.select('posts')
 						.join('b', {
 							as: 'x',
-							on: eq('posts.authorId', exprRef('x.id')),
+							on: and(
+								eq('posts.authorId', exprRef('x.id')),
+								eq('x.lower', 'ada'),
+							),
 						})
-						.where(eq('x.lower', 'ada'))
+						.where(eq('x.lower', 'bob'))
 						.columns(['id', exprRef('x.lower')]),
 				)
 				.dump().sql,
 		).toBe(
-			'WITH b AS (SELECT users.id, lower(users.name) FROM users) SELECT posts.id, x.lower FROM posts JOIN b AS x ON posts."authorId" = x.id WHERE x.lower = $1',
+			'WITH b AS (SELECT users.id, lower(users.name) FROM users) SELECT posts.id, x.lower FROM posts JOIN b AS x ON posts."authorId" = x.id AND x.lower = $2 WHERE x.lower = $1',
 		);
 	});
 

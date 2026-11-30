@@ -371,8 +371,10 @@ b | select author.amount as seen`.all(),
 	it('returns a relation column read through a binding root as a string (#1237)', async () => {
 		const { orm } = await local();
 		expect(
-			await orm.nql`posts | select id, authorId | bind b
-b | select id, author.amount`.all(),
+			(
+				await orm.nql`posts | select id, authorId | bind b
+b | select id, author.amount`.all()
+			).sort((l: { id: number }, r: { id: number }) => l.id - r.id),
 		).toEqual([
 			{ id: 10, 'author.amount': '9007199254740993' },
 			{ id: 11, 'author.amount': '9007199254740993' },
@@ -485,35 +487,19 @@ b | select id, author.amount`.all(),
 		]);
 	});
 
-	it("returns a joined body's bigint beside a declared table's star as a string (#1237)", async () => {
-		const { adapter } = await local();
+	it("returns a typed body's bigint beside a declared table's star as a string (#1237)", async () => {
+		const { adapter, orm } = await local();
 		const compiled = adapter.compileCteQuery(
 			{
 				kind: 'cteQuery',
 				ctes: [
-					{ kind: 'unnestCte', name: 'b', columns: { id: [10, 11] } },
 					{
 						kind: 'simpleCte',
 						name: 'x',
-						query: {
-							type: 'select',
-							from: 'b',
-							select: {
-								type: 'expressions',
-								columns: [
-									{ kind: 'ref', column: 'b.id', as: 'pid' },
-									{ kind: 'ref', column: 'u.amount', as: 'total' },
-								],
-							},
-							joins: [
-								{
-									table: 'users',
-									alias: 'u',
-									type: 'inner',
-									on: eq('u.id', 1),
-								},
-							],
-						},
+						query: orm
+							.select('users')
+							.columns(['id', exprRef('users.amount').as('total')])
+							.buildIntent(),
 					},
 					{
 						kind: 'rawCte',
@@ -534,7 +520,7 @@ b | select id, author.amount`.all(),
 									table: 'x',
 									alias: 'read',
 									type: 'inner',
-									on: eq('articles.id', exprRef('read.pid')),
+									on: eq('articles.authorId', exprRef('read.id')),
 								},
 							],
 						},

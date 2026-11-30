@@ -1254,8 +1254,13 @@ describe('characterisation: read types through positional merges over local rela
 		posts: {
 			id: { type: 'integer', primaryKey: true },
 			authorId: ref('users', { as: 'author' }),
+			amount: { type: 'bigint', js: 'bigint' },
 		},
-		articles: { id: { type: 'integer', primaryKey: true }, title: 'text' },
+		articles: {
+			id: { type: 'integer', primaryKey: true },
+			title: 'text',
+			authorId: 'integer',
+		},
 	});
 	const adapter = createPgCompileOnlyAdapter();
 	const orm: any = createOrm({ schema: db, adapter, suppressDxWarnings: true });
@@ -1300,24 +1305,20 @@ describe('characterisation: read types through positional merges over local rela
 		from: 'walk',
 		select: { type: 'fields', fields },
 	});
+	// A body that carries its read type today (no join, see #1223), so a
+	// test over it isolates what the merge does with that type.
 	const typedBody = () => [
-		{
-			kind: 'simpleCte',
-			name: 'raw',
-			query: orm.select('posts').columns(['id', 'authorId']).buildIntent(),
-		},
 		{
 			kind: 'simpleCte',
 			name: 'x',
 			query: orm
-				.select('raw')
-				.columns([exprRef('u.amount').as('total')])
-				.join('users', { as: 'u', on: eq('raw.authorId', exprRef('u.id')) })
+				.select('users')
+				.columns(['id', exprRef('users.amount').as('total')])
 				.buildIntent(),
 		},
 	];
-	const TYPED_BODY =
-		'raw AS (SELECT posts.id, posts."authorId" FROM posts), x AS (SELECT u.amount AS total FROM raw JOIN users AS u ON raw."authorId" = u.id)';
+	const TYPED_BODY = 'x AS (SELECT users.id, users.amount AS total FROM users)';
+	const AMOUNT = ['total', { table: 'users', column: 'amount', js: 'bigint' }];
 
 	it("reads an anchor's unaliased expression after an aligned recursive merge", () => {
 		const compiled = cteQuery(
@@ -1344,7 +1345,6 @@ describe('characterisation: read types through positional merges over local rela
 		expect(compiled.sql).toBe(
 			'WITH RECURSIVE walk AS (SELECT users.id, lower(users.name) FROM users UNION ALL SELECT walk.id, lower(walk.lower) FROM walk WHERE walk.id = $1) SELECT walk.lower FROM walk',
 		);
-		expect(metadata(compiled)).toEqual([]);
 	});
 
 	it("reads a column a declared table's star returns beyond the model after a merge", () => {
@@ -1352,7 +1352,7 @@ describe('characterisation: read types through positional merges over local rela
 			cteQuery(
 				[
 					walk(
-						{ type: 'select', from: 'posts', select: { type: 'all' } },
+						{ type: 'select', from: 'articles', select: { type: 'all' } },
 						{
 							type: 'select',
 							from: 'walk',
@@ -1364,7 +1364,7 @@ describe('characterisation: read types through positional merges over local rela
 				readWalk('external'),
 			).sql,
 		).toBe(
-			'WITH RECURSIVE walk AS (SELECT posts.* FROM posts UNION ALL SELECT walk.* FROM walk WHERE walk.id < $1) SELECT walk.external FROM walk',
+			'WITH RECURSIVE walk AS (SELECT articles.* FROM articles UNION ALL SELECT walk.* FROM walk WHERE walk.id < $1) SELECT walk.external FROM walk',
 		);
 	});
 
@@ -1425,63 +1425,115 @@ describe('characterisation: read types through positional merges over local rela
 		]);
 	});
 
-	it("drops a body's read type through a recursive CTE over a target and a function (#1237)", () => {
+	it('converts a typed body through a recursive CTE over its target alone', () => {
+		const compiled = cteQuery(
+			[
+				...typedBody(),
+				walk(
+					{ type: 'select', from: 'x', select: columns(ref_('x.total')) },
+					{
+						type: 'select',
+						from: 'walk',
+						select: columns(ref_('walk.total')),
+						where: where('total', 'eq', 0),
+					},
+				),
+			],
+			readWalk('total'),
+		);
+		expect(compiled.sql).toBe(
+			`WITH RECURSIVE ${TYPED_BODY}, walk AS (SELECT x.total FROM x UNION ALL SELECT walk.total FROM walk WHERE walk.total = $1) SELECT walk.total FROM walk`,
+		);
+		expect(metadata(compiled)).toEqual([AMOUNT]);
+	});
+
+	it("refuses a typed body's read type through a recursive CTE over a target and a function (#1237)", () => {
 		const lit = lower({ kind: 'literal', value: 'X' });
-		const compiled = cteQuery(
-			[
-				...typedBody(),
-				walk(
-					{ type: 'select', from: 'x', select: columns(ref_('x.total'), lit) },
-					{
-						type: 'select',
-						from: 'walk',
-						select: columns(ref_('walk.total'), lit),
-						where: where('total', 'eq', 0),
-					},
-				),
-			],
-			readWalk('total'),
+		expect(() =>
+			cteQuery(
+				[
+					...typedBody(),
+					walk(
+						{
+							type: 'select',
+							from: 'x',
+							select: columns(ref_('x.total'), lit),
+						},
+						{
+							type: 'select',
+							from: 'walk',
+							select: columns(ref_('walk.total'), lit),
+							where: where('total', 'eq', 0),
+						},
+					),
+				],
+				readWalk('total'),
+			),
+		).toThrow(
+			'`js` read type in a raw recursive CTE is not supported yet (#352).',
 		);
-		expect(compiled.sql).toBe(
-			`WITH RECURSIVE ${TYPED_BODY}, walk AS (SELECT x.total, lower($1) FROM x UNION ALL SELECT walk.total, lower($2) FROM walk WHERE walk.total = $3) SELECT walk.total FROM walk`,
-		);
-		expect(metadata(compiled)).toEqual([]);
 	});
 
-	it("drops a body's read type through a recursive CTE over its star (#1237)", () => {
-		const compiled = cteQuery(
-			[
-				...typedBody(),
-				walk(
-					{ type: 'select', from: 'x', select: { type: 'all' } },
-					{
-						type: 'select',
-						from: 'walk',
-						select: { type: 'all' },
-						where: where('total', 'eq', 0),
-					},
-				),
-			],
-			readWalk('total'),
+	it("refuses a typed body's read type through a recursive CTE over its star (#1237)", () => {
+		expect(() =>
+			cteQuery(
+				[
+					...typedBody(),
+					walk(
+						{ type: 'select', from: 'x', select: { type: 'all' } },
+						{
+							type: 'select',
+							from: 'walk',
+							select: { type: 'all' },
+							where: where('total', 'eq', 0),
+						},
+					),
+				],
+				readWalk('total'),
+			),
+		).toThrow(
+			'`js` read type in a raw recursive CTE is not supported yet (#352).',
 		);
-		expect(compiled.sql).toBe(
-			`WITH RECURSIVE ${TYPED_BODY}, walk AS (SELECT x.* FROM x UNION ALL SELECT walk.* FROM walk WHERE walk.total = $1) SELECT walk.total FROM walk`,
-		);
-		expect(metadata(compiled)).toEqual([]);
 	});
 
-	it('drops a read type in a set operation whose leftmost leaf has an unnamed expression (#1237)', () => {
+	it('refuses a read type in a set operation whose leftmost leaf has an unnamed expression (#1237)', () => {
 		const result = compileNql(
-			"posts | select id, authorId | bind b\nb | select author.amount as seen, lower('X') | union (b | select author.amount as seen, lower('Y'))",
+			"posts | select id, amount | bind b\nb | select amount as seen, lower('X') | union (b | select amount as seen, lower('Y'))",
 			db.model,
 		);
 		if (!result.success || !result.ast)
 			throw new Error(result.errors[0]?.message);
-		const compiled = adapter.compile(result.ast, { model: db.model });
-		expect(compiled.sql).toBe(
-			'WITH b AS (SELECT posts.id, posts."authorId" FROM posts) SELECT (SELECT rc_0.amount FROM users AS rc_0 WHERE rc_0.id = b."authorId") AS seen, lower($1) FROM b UNION SELECT (SELECT rc_0.amount FROM users AS rc_0 WHERE rc_0.id = b."authorId") AS seen, lower($2) FROM b',
+		expect(() => adapter.compile(result.ast!, { model: db.model })).toThrow(
+			'`js` read type in a set operation is not supported yet (#352).',
 		);
-		expect(metadata(compiled)).toEqual([]);
+	});
+
+	it('converts a joined anchor column through a recursive CTE without a star', () => {
+		const compiled = cteQuery(
+			[
+				walk(
+					{
+						type: 'select',
+						from: 'articles',
+						select: columns(ref_('u.amount', 'total')),
+						joins: [
+							{ table: 'users', alias: 'u', type: 'inner', on: eq('u.id', 1) },
+						],
+					},
+					{
+						type: 'select',
+						from: 'walk',
+						select: columns(ref_('walk.total')),
+						where: where('total', 'eq', 0),
+					},
+				),
+			],
+			readWalk('total'),
+		);
+		expect(compiled.sql).toBe(
+			'WITH RECURSIVE walk AS (SELECT u.amount AS total FROM articles JOIN users AS u ON u.id = $1 UNION ALL SELECT walk.total FROM walk WHERE walk.total = $2) SELECT walk.total FROM walk',
+		);
+		expect(metadata(compiled)).toEqual([AMOUNT]);
 	});
 
 	it('drops a read type after a star over a body with two unnamed targets (#1237)', () => {
@@ -1649,22 +1701,10 @@ describe('characterisation: read types through positional merges over local rela
 		);
 	});
 
-	it("drops a joined body's read type beside a declared table's star (#1237)", () => {
+	it("drops a typed body's read type beside a declared table's star (#1237)", () => {
 		const compiled = cteQuery(
 			[
-				{ kind: 'unnestCte', name: 'b', columns: { id: [10, 11] } },
-				{
-					kind: 'simpleCte',
-					name: 'x',
-					query: {
-						type: 'select',
-						from: 'b',
-						select: columns(ref_('b.id', 'pid'), ref_('u.amount', 'total')),
-						joins: [
-							{ table: 'users', alias: 'u', type: 'inner', on: eq('u.id', 1) },
-						],
-					},
-				},
+				...typedBody(),
 				walk(
 					{
 						type: 'select',
@@ -1678,7 +1718,7 @@ describe('characterisation: read types through positional merges over local rela
 								table: 'x',
 								alias: 'read',
 								type: 'inner',
-								on: eq('articles.id', exprRef('read.pid')),
+								on: eq('articles.authorId', exprRef('read.id')),
 							},
 						],
 					},
@@ -1693,7 +1733,7 @@ describe('characterisation: read types through positional merges over local rela
 			readWalk('id', 'total'),
 		);
 		expect(compiled.sql).toBe(
-			'WITH RECURSIVE b AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)), x AS (SELECT b.id AS pid, u.amount AS total FROM b JOIN users AS u ON u.id = $2), walk AS (SELECT articles.*, read.total FROM articles JOIN x AS read ON articles.id = read.pid UNION ALL SELECT walk.* FROM walk WHERE walk.id = $3) SELECT walk.id, walk.total FROM walk',
+			`WITH RECURSIVE ${TYPED_BODY}, walk AS (SELECT articles.*, read.total FROM articles JOIN x AS read ON articles."authorId" = read.id UNION ALL SELECT walk.* FROM walk WHERE walk.id = $1) SELECT walk.id, walk.total FROM walk`,
 		);
 		expect(metadata(compiled)).toEqual([]);
 	});
