@@ -163,6 +163,12 @@ orm.select('users').columns(['id', 'name'])
 
 Set operation results have no `plan` in their `Dump` (it is `undefined`). Guard with `dump.plan?.decisions` when writing generic observability code that reads plan decisions — see [Observability](./observability):55.
 
+### `js` read types across branches
+
+A column declared with a `js` read type (`{ type: 'bigint', js: 'bigint' }`) is converted in the result only when every branch returns, at that position, a column with the same `js` read type. Two `observedAt` branches of `UNION` come back as `bigint`. When the branches disagree — another `js` read type, or a column with none — the result carries the driver's value unconverted: for a PostgreSQL `bigint`, a string such as `'9007199254740993'`.
+
+A branch whose result columns cannot be matched one to one with its SELECT targets — a `*` target, an unaliased computed column, or a branch over an NQL binding that lists a computed column before a plain one — still refuses a `js` read type with a `NotYetSupportedError` naming #352.
+
 ### Locking clauses and set operations
 
 `FOR UPDATE` / `FOR SHARE` lock modifiers cannot be applied to a query that is part of a set operation. Apply locking in a wrapping CTE or in separate queries inside a transaction.

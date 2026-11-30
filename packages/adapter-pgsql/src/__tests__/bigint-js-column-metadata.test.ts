@@ -630,93 +630,137 @@ describe('bigint js column metadata provenance', () => {
 		expect(compiled.columnMetadata?.has('sequence') ?? false).toBe(false);
 	});
 
-	it('throws when a raw recursive CTE would carry bigint js metadata', () => {
+	it('converts through a raw recursive CTE when anchor and step agree (#352)', () => {
 		const adapter = createPgCompileOnlyAdapter();
 
-		expect(() =>
-			adapter.compileCteQuery(
-				{
-					kind: 'cteQuery',
-					ctes: [
-						{
-							kind: 'rawCte',
-							name: 'event_chain',
-							base: {
-								type: 'select',
-								from: 'events',
-								select: { type: 'fields', fields: ['sequence'] },
-							},
-							step: {
-								type: 'select',
-								from: 'event_chain',
-								select: { type: 'fields', fields: ['sequence'] },
-							},
-							unionAll: true,
+		const compiled = adapter.compileCteQuery(
+			{
+				kind: 'cteQuery',
+				ctes: [
+					{
+						kind: 'rawCte',
+						name: 'event_chain',
+						base: {
+							type: 'select',
+							from: 'events',
+							select: { type: 'fields', fields: ['sequence'] },
 						},
-					],
-					query: {
-						type: 'select',
-						from: 'event_chain',
-						select: { type: 'fields', fields: ['sequence'] },
+						step: {
+							type: 'select',
+							from: 'event_chain',
+							select: { type: 'fields', fields: ['sequence'] },
+						},
+						unionAll: true,
 					},
+				],
+				query: {
+					type: 'select',
+					from: 'event_chain',
+					select: { type: 'fields', fields: ['sequence'] },
 				},
-				{ model: testSchema.model },
-			),
-		).toThrow(
-			new NotYetSupportedError('`js` read type', 'raw recursive CTE', 352),
+			},
+			{ model: testSchema.model },
 		);
+
+		expect(compiled.sql).toBe(
+			'WITH RECURSIVE event_chain AS (SELECT events.sequence FROM events UNION ALL SELECT event_chain.sequence FROM event_chain) SELECT event_chain.sequence FROM event_chain',
+		);
+		expect([...(compiled.columnMetadata ?? [])]).toEqual([
+			['sequence', { table: 'events', column: 'sequence', js: 'bigint' }],
+		]);
 	});
 
-	it('throws for raw recursive positional merge instead of applying base metadata', () => {
+	it('converts a raw recursive CTE read under an outer alias (#352)', () => {
 		const adapter = createPgCompileOnlyAdapter();
 
-		expect(() =>
-			adapter.compileCteQuery(
-				{
-					kind: 'cteQuery',
-					ctes: [
-						{
-							kind: 'rawCte',
-							name: 'event_chain',
-							base: {
-								type: 'select',
-								from: 'events',
-								select: { type: 'fields', fields: ['sequence'] },
-							},
-							step: {
-								type: 'select',
-								from: 'event_chain',
-								select: {
-									type: 'expressions',
-									columns: [{ kind: 'column', column: 'sequence' }],
-								},
-							},
-							unionAll: false,
+		const compiled = adapter.compileCteQuery(
+			{
+				kind: 'cteQuery',
+				ctes: [
+					{
+						kind: 'rawCte',
+						name: 'event_chain',
+						base: {
+							type: 'select',
+							from: 'events',
+							select: { type: 'fields', fields: ['sequence'] },
 						},
-					],
-					query: {
-						type: 'select',
-						from: 'event_chain',
-						select: {
-							type: 'expressions',
-							columns: [
-								{
-									kind: 'columnAlias',
-									column: 'sequence',
-									alias: 'seq',
-								},
-							],
+						step: {
+							type: 'select',
+							from: 'event_chain',
+							select: {
+								type: 'expressions',
+								columns: [{ kind: 'column', column: 'sequence' }],
+							},
 						},
+						unionAll: false,
+					},
+				],
+				query: {
+					type: 'select',
+					from: 'event_chain',
+					select: {
+						type: 'expressions',
+						columns: [
+							{
+								kind: 'columnAlias',
+								column: 'sequence',
+								alias: 'seq',
+							},
+						],
 					},
 				},
-				{ model: testSchema.model },
-			),
-		).toThrow(
-			new NotYetSupportedError('`js` read type', 'raw recursive CTE', 352),
+			},
+			{ model: testSchema.model },
 		);
+
+		expect(compiled.sql).toBe(
+			'WITH RECURSIVE event_chain AS (SELECT events.sequence FROM events UNION SELECT event_chain.sequence FROM event_chain) SELECT event_chain.sequence AS seq FROM event_chain',
+		);
+		expect([...(compiled.columnMetadata ?? [])]).toEqual([
+			['seq', { table: 'events', column: 'sequence', js: 'bigint' }],
+		]);
 	});
 
-	it('throws through the fluent raw recursive builder when base output has bigint js metadata', () => {
+	it('abstains through a raw recursive CTE when anchor and step disagree (#352)', () => {
+		const adapter = createPgCompileOnlyAdapter();
+
+		const compiled = adapter.compileCteQuery(
+			{
+				kind: 'cteQuery',
+				ctes: [
+					{
+						kind: 'rawCte',
+						name: 'event_chain',
+						base: {
+							type: 'select',
+							from: 'events',
+							select: { type: 'fields', fields: ['sequence'] },
+						},
+						step: {
+							type: 'select',
+							from: 'events',
+							select: { type: 'fields', fields: ['safeSequence'] },
+						},
+						unionAll: true,
+					},
+				],
+				query: {
+					type: 'select',
+					from: 'event_chain',
+					select: { type: 'fields', fields: ['sequence'] },
+				},
+			},
+			{ model: testSchema.model },
+		);
+
+		expect(compiled.sql).toBe(
+			'WITH RECURSIVE event_chain AS (SELECT events.sequence FROM events UNION ALL SELECT events."safeSequence" FROM events) SELECT event_chain.sequence FROM event_chain',
+		);
+		expect(compiled.columnMetadata?.size ?? 0).toBe(0);
+	});
+
+	it('compiles the fluent raw recursive builder when anchor and step agree (#352)', () => {
 		const adapter = createPgCompileOnlyAdapter({ model: testSchema.model });
 		const orm = createOrm({ model: testSchema.model, adapter });
 
@@ -725,8 +769,8 @@ describe('bigint js column metadata provenance', () => {
 			step: orm.select('event_chain').columns(['sequence']),
 		});
 
-		expect(() => builder.dump()).toThrow(
-			new NotYetSupportedError('`js` read type', 'raw recursive CTE', 352),
+		expect(builder.dump().sql).toBe(
+			'WITH RECURSIVE event_chain AS (SELECT events.sequence FROM events UNION ALL SELECT event_chain.sequence FROM event_chain) SELECT event_chain.* FROM event_chain',
 		);
 	});
 
@@ -897,11 +941,42 @@ e | select sequence + 1 as nextSequence`);
 		expect(compiled.columnMetadata?.size).toBe(0);
 	});
 
-	it('throws when set operations would carry bigint js metadata', () => {
+	it('converts through a set operation when its branches agree (#352)', () => {
 		const adapter = createPgCompileOnlyAdapter();
 
-		expect(() =>
-			adapter.compileSetOperation(
+		const compiled = adapter.compileSetOperation(
+			{
+				kind: 'setOperation',
+				op: 'union',
+				all: false,
+				left: {
+					type: 'select',
+					from: 'events',
+					select: { type: 'fields', fields: ['sequence'] },
+				},
+				right: {
+					type: 'select',
+					from: 'events',
+					select: { type: 'fields', fields: ['sequence'] },
+				},
+			},
+			testSchema.model,
+		);
+
+		expect([...(compiled.columnMetadata ?? [])]).toEqual([
+			['sequence', { table: 'events', column: 'sequence', js: 'bigint' }],
+		]);
+	});
+
+	it.each([
+		['another js read type', 'safeSequence'],
+		['no js read type', 'legacySequence'],
+	])(
+		'abstains through a set operation when a branch has %s (#352)',
+		(_label, column) => {
+			const adapter = createPgCompileOnlyAdapter();
+
+			const compiled = adapter.compileSetOperation(
 				{
 					kind: 'setOperation',
 					op: 'union',
@@ -914,15 +989,166 @@ e | select sequence + 1 as nextSequence`);
 					right: {
 						type: 'select',
 						from: 'events',
-						select: { type: 'fields', fields: ['sequence'] },
+						select: { type: 'fields', fields: [column] },
 					},
 				},
 				testSchema.model,
-			),
+			);
+
+			expect(compiled.sql).toBe(
+				`SELECT events.sequence FROM events UNION SELECT events."${column}" FROM events`,
+			);
+			expect(compiled.columnMetadata?.size ?? 0).toBe(0);
+		},
+	);
+
+	it('keeps the refusal when a branch lists its outputs in another order than its targets (#352)', () => {
+		// The binding leaf records `sequence` before the expression `a`, while its
+		// SQL returns `a` first: positions cannot be trusted, so nothing converts.
+		expect(
+			() =>
+				compileNqlToPg(`events | select sequence, legacySequence | bind e
+events | select sequence, legacySequence | union (e | select legacySequence * 2 as a, sequence)`)
+					.compiled,
 		).toThrow(new NotYetSupportedError('`js` read type', 'set operation', 352));
 	});
 
-	it('throws when set operations over an NQL binding would carry bigint js metadata', () => {
+	it('pairs branch outputs by position, not by key (#352)', () => {
+		const adapter = createPgCompileOnlyAdapter();
+		const union = (left: string[], right: string[]) =>
+			adapter.compileSetOperation(
+				{
+					kind: 'setOperation',
+					op: 'union',
+					all: false,
+					left: {
+						type: 'select',
+						from: 'events',
+						select: { type: 'fields', fields: left },
+					},
+					right: {
+						type: 'select',
+						from: 'events',
+						select: { type: 'fields', fields: right },
+					},
+				},
+				testSchema.model,
+			);
+
+		const swapped = union(
+			['sequence', 'safeSequence'],
+			['safeSequence', 'sequence'],
+		);
+		expect(swapped.sql).toBe(
+			'SELECT events.sequence, events."safeSequence" FROM events UNION SELECT events."safeSequence", events.sequence FROM events',
+		);
+		expect(swapped.columnMetadata?.size ?? 0).toBe(0);
+		expect([
+			...(union(['sequence', 'legacySequence'], ['sequence', 'legacySequence'])
+				.columnMetadata ?? []),
+		]).toEqual([
+			['sequence', { table: 'events', column: 'sequence', js: 'bigint' }],
+		]);
+	});
+
+	it.each([
+		[
+			'the left branch',
+			{ type: 'all' },
+			{
+				type: 'fields',
+				fields: [
+					'id',
+					'userId',
+					'sequence',
+					'safeSequence',
+					'stringSequence',
+					'legacySequence',
+				],
+			},
+		],
+		[
+			'the right branch',
+			{
+				type: 'fields',
+				fields: [
+					'id',
+					'userId',
+					'sequence',
+					'safeSequence',
+					'stringSequence',
+					'legacySequence',
+				],
+			},
+			{ type: 'all' },
+		],
+		['both branches', { type: 'all' }, { type: 'all' }],
+	] as const)(
+		'keeps the refusal when %s has a * target (#352)',
+		(_label, left, right) => {
+			const adapter = createPgCompileOnlyAdapter();
+
+			expect(() =>
+				adapter.compileSetOperation(
+					{
+						kind: 'setOperation',
+						op: 'union',
+						all: false,
+						left: { type: 'select', from: 'events', select: left as never },
+						right: { type: 'select', from: 'events', select: right as never },
+					},
+					testSchema.model,
+				),
+			).toThrow(
+				new NotYetSupportedError('`js` read type', 'set operation', 352),
+			);
+		},
+	);
+
+	it.each([
+		['reads the CTE', 'event_chain', 'sequence'],
+		['reads another relation', 'users', 'name'],
+	])(
+		'keeps the refusal for a raw recursive CTE whose base has a * target when the outer query %s (#352)',
+		(_label, from, field) => {
+			const adapter = createPgCompileOnlyAdapter();
+
+			expect(() =>
+				adapter.compileCteQuery(
+					{
+						kind: 'cteQuery',
+						ctes: [
+							{
+								kind: 'rawCte',
+								name: 'event_chain',
+								base: {
+									type: 'select',
+									from: 'events',
+									select: { type: 'all' },
+								},
+								step: {
+									type: 'select',
+									from: 'event_chain',
+									select: { type: 'all' },
+								},
+								unionAll: true,
+							},
+						],
+						query: {
+							type: 'select',
+							from,
+							select: { type: 'fields', fields: [field] },
+						},
+					},
+					{ model: testSchema.model },
+				),
+			).toThrow(
+				new NotYetSupportedError('`js` read type', 'raw recursive CTE', 352),
+			);
+		},
+	);
+
+	it('converts through a set operation over an NQL binding when its branches agree (#352)', () => {
 		const adapter = createPgCompileOnlyAdapter();
 		const bundle: CompiledNqlQuery = {
 			bindings: new Map([
@@ -952,12 +1178,15 @@ e | select sequence + 1 as nextSequence`);
 			},
 		};
 
-		expect(() => adapter.compile(bundle, { model: testSchema.model })).toThrow(
-			new NotYetSupportedError('`js` read type', 'set operation', 352),
-		);
+		expect([
+			...(adapter.compile(bundle, { model: testSchema.model }).columnMetadata ??
+				[]),
+		]).toEqual([
+			['sequence', { table: 'events', column: 'sequence', js: 'bigint' }],
+		]);
 	});
 
-	it('throws when set operations over a runtime NQL binding would carry bigint js metadata', () => {
+	it('converts through a set operation over a runtime NQL binding when its branches agree (#352)', () => {
 		const adapter = createPgCompileOnlyAdapter();
 		const bundle: CompiledNqlQuery = {
 			runtimeBindings: new Map([
@@ -1001,8 +1230,11 @@ e | select sequence + 1 as nextSequence`);
 			},
 		};
 
-		expect(() => adapter.compile(bundle, { model: testSchema.model })).toThrow(
-			new NotYetSupportedError('`js` read type', 'set operation', 352),
-		);
+		expect([
+			...(adapter.compile(bundle, { model: testSchema.model }).columnMetadata ??
+				[]),
+		]).toEqual([
+			['sequence', { table: 'events', column: 'sequence', js: 'bigint' }],
+		]);
 	});
 });

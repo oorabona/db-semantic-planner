@@ -16,6 +16,7 @@ import {
 	buildCompiledColumnProjections,
 	buildModelColumnProjections,
 	type ColumnMetadataProjection,
+	truncateIdentifier,
 } from './column-metadata.js';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
 
@@ -609,6 +610,103 @@ export function preserveOneToOne<T = unknown>(
 		...(options.ast !== undefined ? { ast: options.ast } : {}),
 		projection: source.projection,
 		...(hydrationPlan !== undefined ? { hydrationPlan } : {}),
+	});
+}
+
+/** The branch's outputs in target order, when they align with its targets one to one. */
+function positionalOutputs(
+	branch: ProjectionEnvelope<unknown>,
+): readonly OutputProjection[] | undefined {
+	if (branch.projection.kind !== 'known') return undefined;
+	const outputs = [...branch.projection.outputs.values()];
+	const select = (
+		branch.ast as
+			| { SelectStmt?: { targetList?: unknown[]; op?: string } }
+			| undefined
+	)?.SelectStmt;
+	const targets = select?.targetList;
+	if (Array.isArray(targets)) {
+		if (targets.length !== outputs.length) return undefined;
+		// Output i must be the column target i returns; a `*` target, an
+		// unnamed expression or an output list in another order does not align.
+		for (const [index, target] of targets.entries()) {
+			const label = targetLabel(target);
+			if (
+				label === undefined ||
+				truncateIdentifier(label, 63) !== outputs[index]?.outputKey
+			)
+				return undefined;
+		}
+	} else if (select?.op === undefined || select.op === 'SETOP_NONE') {
+		return undefined;
+	}
+	return outputs;
+}
+
+/** The name a target returns: its alias, else the column a column reference reads. */
+function targetLabel(target: unknown): string | undefined {
+	const res = (target as { ResTarget?: { name?: unknown; val?: unknown } })
+		.ResTarget;
+	if (typeof res?.name === 'string') return res.name;
+	const fields = (
+		res?.val as { ColumnRef?: { fields?: unknown[] } } | undefined
+	)?.ColumnRef?.fields;
+	const last = fields?.at(-1) as { String?: { sval?: unknown } } | undefined;
+	return typeof last?.String?.sval === 'string' ? last.String.sval : undefined;
+}
+
+/**
+ * The outputs of a positional merge (#352): position i keeps the leftmost
+ * branch's key, and its read type when every branch reads the same `js`
+ * read type there; otherwise it is an expression.
+ */
+export function foldPositionalUnion<T = unknown>(
+	branches: readonly ProjectionEnvelope<unknown>[],
+	options: DropPositionalUnionOptions,
+): ProjectionEnvelope<T> {
+	const lists = branches.map(positionalOutputs);
+	const first = lists[0];
+	if (
+		first === undefined ||
+		lists.some((list) => list === undefined || list.length !== first.length)
+	)
+		return dropPositionalUnion<T>(branches, options);
+	const outputs = new Map<string, OutputProjection>();
+	first.forEach((left, index) => {
+		const handlings = lists.map((list) =>
+			resolveOutputReadHandling(
+				(list as readonly OutputProjection[])[index] as OutputProjection,
+			),
+		);
+		const agree =
+			handlings[0]?.kind === 'scalarConvert' &&
+			handlings.every(
+				(h) =>
+					h.kind === 'scalarConvert' &&
+					h.js === (handlings[0] as { js: unknown }).js,
+			);
+		const allNone = handlings.every((h) => h.kind === 'none');
+		outputs.set(
+			left.outputKey,
+			agree || allNone
+				? left
+				: descriptor(
+						left.outputKey,
+						{
+							kind: 'expression',
+							reason:
+								'branches of a positional merge disagree on the read type',
+						},
+						unknownShape('positional merge'),
+						left.logicalKey,
+					),
+		);
+	});
+	return makeEnvelope<T>({
+		sql: options.sql,
+		parameters: options.parameters,
+		...(options.ast !== undefined ? { ast: options.ast } : {}),
+		projection: { kind: 'known', outputs },
 	});
 }
 

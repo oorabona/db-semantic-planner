@@ -194,6 +194,66 @@ describe('#310 bigint js read type e2e', () => {
 		]);
 	});
 
+	it('converts through UNION when every branch has the same js read type, and returns the driver value when they differ (#352)', async () => {
+		const adapter = await getTestAdapter();
+		const orm = createOrm({ schema: bigintReadSchema, adapter }).withSchema(
+			SCHEMA,
+		);
+		const agree = orm
+			.select('readings')
+			.columns(['observedAt'])
+			.where(eq('id', 1))
+			.union(orm.select('readings').columns(['observedAt']).where(eq('id', 2)));
+		expect(agree.dump().sql).toBe(
+			`SELECT readings.observed_at FROM ${SCHEMA}.readings WHERE readings.id = $1 UNION SELECT readings.observed_at FROM ${SCHEMA}.readings WHERE readings.id = $2`,
+		);
+		expect(await agree.all()).toEqual([{ observedAt: WRITTEN_BIGINT }]);
+
+		const disagree = orm
+			.select('readings')
+			.columns(['observedAt'])
+			.where(eq('id', 1))
+			.unionAll(
+				// The branches select different columns on purpose.
+				orm
+					.select('readings')
+					.columns(['safeMetric'])
+					.where(eq('id', 1)) as never,
+			);
+		expect(disagree.dump().sql).toBe(
+			`SELECT readings.observed_at FROM ${SCHEMA}.readings WHERE readings.id = $1 UNION ALL SELECT readings.safe_metric FROM ${SCHEMA}.readings WHERE readings.id = $2`,
+		);
+		const rows = (await disagree.all()) as { observedAt: unknown }[];
+		expect(rows.map((row) => row.observedAt).sort()).toEqual([
+			'42',
+			WRITTEN_BIGINT.toString(),
+		]);
+	});
+
+	it('converts through WITH RECURSIVE when anchor and step agree on the js read type (#352)', async () => {
+		const adapter = await getTestAdapter();
+		// The step reads the CTE, which the schema does not declare.
+		const orm = createOrm({ schema: bigintReadSchema, adapter }).withSchema(
+			SCHEMA,
+		) as any;
+		const chain = orm
+			.recursive('chain', {
+				base: orm
+					.select('readings')
+					.columns(['id', 'observedAt'])
+					.where(eq('id', 1)),
+				step: orm
+					.select('chain')
+					.columns(['id', 'observedAt'])
+					.where(eq('id', 0)),
+			})
+			.columns(['observedAt']);
+		expect(chain.dump().sql).toBe(
+			`WITH RECURSIVE chain AS (SELECT readings.id, readings.observed_at FROM ${SCHEMA}.readings WHERE readings.id = $1 UNION ALL SELECT chain.id, chain.observed_at FROM chain WHERE chain.id = $2) SELECT chain.observed_at FROM chain`,
+		);
+		expect(await chain.all()).toEqual([{ observedAt: WRITTEN_BIGINT }]);
+	});
+
 	it('throws when js:number would lose bigint precision', async () => {
 		const adapter = await getTestAdapter();
 		const orm = createOrm({ schema: bigintReadSchema, adapter }).withSchema(
