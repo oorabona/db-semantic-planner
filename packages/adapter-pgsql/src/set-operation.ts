@@ -114,9 +114,9 @@ function rowCount(value: unknown, option: 'limit' | 'offset'): number {
 /**
  * The set operation with its ORDER BY, LIMIT and OFFSET. PostgreSQL orders a
  * set operation by the output names of its first query. A key is accepted
- * only when that query states its name: an output it aliases, a column it
- * selects, or a declared column a `*` returns. A name the database would
- * choose for an unaliased expression is refused by name.
+ * only when that query writes its name: an output it aliases or a column
+ * it references. A column reached only through `*`, or a name the database
+ * would choose for an unaliased expression, is refused by name.
  */
 function orderedStatement(
 	intent: SetOperationIntent,

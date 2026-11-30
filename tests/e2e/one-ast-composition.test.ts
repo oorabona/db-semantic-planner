@@ -301,7 +301,7 @@ describe('ordering, limiting and offsetting a set operation on PostgreSQL (#271)
 				exprRef('setop_calls.id').as('int4'),
 				cast(param(7), 'integer'),
 			])
-			.unionAll(orm.select('setop_calls').columns(['id', 'line']))
+			.unionAll(orm.select('setop_calls').columns(['id', 'line'] as never))
 			.orderBy('int4');
 		expect(query.dump().sql.endsWith('ORDER BY int4 ASC')).toBe(true);
 		await expect(query.all()).rejects.toThrow('ORDER BY "int4" is ambiguous');
