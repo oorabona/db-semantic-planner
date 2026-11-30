@@ -236,8 +236,8 @@ orm
   // SQL: INSERT INTO posts (id, "authorId") WITH recent AS (SELECT posts.id, posts."authorId" FROM posts
   //        WHERE posts.score = $1 AND posts."authorId" = $2) SELECT recent.id, recent."authorId" FROM recent
   ```
-- **PostgreSQL 10 and 11** treat a CTE as an optimisation fence: the outer query's conditions do not reach its body.
-  PostgreSQL 12 and later can inline a CTE read once.
+- PostgreSQL inlines a CTE that is read once and has no side effects, so the outer query's conditions can reach
+  its body; a CTE read more than once stays an optimisation fence.
 
 ## Common pitfalls
 
