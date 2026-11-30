@@ -103,6 +103,70 @@ describe('#310 bigint js read type e2e', () => {
 		).toContain(WRITTEN_BIGINT);
 	});
 
+	it('keeps the bigint read type of a column referenced through chained CTEs', async () => {
+		const adapter = await getTestAdapter();
+		const raw = {
+			kind: 'simpleCte' as const,
+			name: 'raw',
+			query: {
+				type: 'select' as const,
+				from: 'readings',
+				select: { type: 'fields' as const, fields: ['id', 'observedAt'] },
+				where: eq('id', 1),
+			},
+		};
+		const read = async (
+			columns: readonly Record<string, unknown>[],
+			outer: string,
+		) => {
+			const compiled = adapter.compileCteQuery(
+				{
+					kind: 'cteQuery',
+					ctes: [
+						raw,
+						{
+							kind: 'simpleCte',
+							name: 'x',
+							query: {
+								type: 'select',
+								from: 'raw',
+								select: { type: 'expressions', columns },
+							} as never,
+						},
+					],
+					query: {
+						type: 'select',
+						from: 'x',
+						select: { type: 'fields', fields: [outer] },
+					},
+				},
+				{ model: bigintReadSchema.model, schemaName: SCHEMA },
+			);
+			return { sql: compiled.sql, rows: await adapter.execute(compiled) };
+		};
+
+		const aliased = await read(
+			[{ kind: 'ref', column: 'raw.observedAt', as: 'value' }],
+			'value',
+		);
+		expect(aliased.sql).toBe(
+			`WITH raw AS (SELECT readings.id, readings.observed_at FROM ${SCHEMA}.readings WHERE readings.id = $1), x AS (SELECT raw.observed_at AS value FROM raw) SELECT x.value FROM x`,
+		);
+		expect(aliased.rows).toEqual([{ value: WRITTEN_BIGINT }]);
+
+		const unaliased = await read(
+			[
+				{ kind: 'column', column: 'id' },
+				{ kind: 'ref', column: 'raw.observedAt' },
+			],
+			'observedAt',
+		);
+		expect(unaliased.sql).toBe(
+			`WITH raw AS (SELECT readings.id, readings.observed_at FROM ${SCHEMA}.readings WHERE readings.id = $1), x AS (SELECT raw.id, raw.observed_at FROM raw) SELECT x.observed_at FROM x`,
+		);
+		expect(unaliased.rows).toEqual([{ observedAt: WRITTEN_BIGINT }]);
+	});
+
 	it('throws when js:number would lose bigint precision', async () => {
 		const adapter = await getTestAdapter();
 		const orm = createOrm({ schema: bigintReadSchema, adapter }).withSchema(

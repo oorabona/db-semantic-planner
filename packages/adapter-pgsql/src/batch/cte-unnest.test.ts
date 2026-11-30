@@ -229,6 +229,65 @@ describe('SC-14d: a column read through chained simple CTEs under snake_case (#1
 	});
 });
 
+describe('SC-14e: an exprRef in a body over a CTE', () => {
+	const refs = schema({
+		users: { id: { type: 'integer', primaryKey: true }, score: 'integer' },
+		posts: {
+			id: { type: 'integer', primaryKey: true },
+			authorId: ref('users', { as: 'author' }),
+		},
+	});
+	const adapter = createPgCompileOnlyAdapter();
+	const orm = createOrm({ schema: refs, adapter }) as any;
+	const compile = (columns: unknown[], outer: string[]) =>
+		adapter.compileCteQuery(
+			{
+				kind: 'cteQuery',
+				ctes: [
+					{
+						kind: 'simpleCte',
+						name: 'raw',
+						query: orm
+							.select('posts')
+							.columns(['id', 'authorId'])
+							.buildIntent(),
+					},
+					{
+						kind: 'simpleCte',
+						name: 'x',
+						query: orm
+							.select('raw')
+							.columns(columns)
+							.join('users', {
+								as: 'u',
+								on: eq('raw.authorId', exprRef('u.id')),
+							})
+							.buildIntent(),
+					},
+				],
+				query: orm.select('x').columns(outer).buildIntent(),
+			},
+			{ model: refs.model },
+		);
+
+	it('reads a ref to a source column like the column, with or without an alias', () => {
+		expect(compile(['id', exprRef('raw.authorId')], ['authorId']).sql).toBe(
+			'WITH raw AS (SELECT posts.id, posts."authorId" FROM posts), x AS (SELECT raw.id, raw."authorId" FROM raw JOIN users AS u ON raw."authorId" = u.id) SELECT x."authorId" FROM x',
+		);
+		expect(compile([exprRef('authorId').as('author')], ['author']).sql).toBe(
+			'WITH raw AS (SELECT posts.id, posts."authorId" FROM posts), x AS (SELECT "authorId" AS author FROM raw JOIN users AS u ON raw."authorId" = u.id) SELECT x.author FROM x',
+		);
+	});
+
+	it('keeps a ref to another range an expression', () => {
+		expect(() => compile(['id', exprRef('u.score')], ['score'])).toThrow(
+			new Error(
+				"Local relation 'x' does not project expression column 'score'.",
+			),
+		);
+	});
+});
+
 // ---------------------------------------------------------------------------
 // SC-14b: a scalar body on a CTE is a nested select (#1040)
 // ---------------------------------------------------------------------------

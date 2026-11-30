@@ -258,6 +258,8 @@ function expressionOutputKey(expr: ExpressionIntent): string | undefined {
 function buildCteProjectionShape(
 	source: ProjectionEnvelope,
 	select: SelectIntent | undefined,
+	/** The name the body's FROM gives the source; a qualified ref may use it. */
+	sourceName: string,
 ): {
 	selections: ProjectNamedFieldsSelection[];
 	expressions: ProjectNamedFieldsExpression[];
@@ -345,6 +347,28 @@ function buildCteProjectionShape(
 				);
 				break;
 			}
+			case 'ref': {
+				// `exprRef('raw.amount')` or `exprRef('amount')` reading the
+				// source is a column of it; a ref to any other range stays an
+				// expression.
+				const column = sourceRefColumn(record.column, sourceName);
+				const inputKey =
+					column === undefined ? undefined : sourceProjectsKey(source, column);
+				if (inputKey === undefined) {
+					addExpression(
+						expressions,
+						expressionOutputKey(expr),
+						'expression projection has no raw column provenance',
+					);
+					break;
+				}
+				addSelection(
+					selections,
+					inputKey,
+					aliasOutputKey(record.as) ?? inputKey,
+				);
+				break;
+			}
 			default:
 				addExpression(
 					expressions,
@@ -358,6 +382,28 @@ function buildCteProjectionShape(
 	return { selections, expressions, preserveOneToOne: false };
 }
 
+/** The column a ref names on the source, when it names the source at all. */
+function sourceRefColumn(ref: unknown, sourceName: string): string | undefined {
+	if (typeof ref !== 'string') return undefined;
+	const dot = ref.indexOf('.');
+	if (dot === -1) return ref;
+	if (ref.slice(0, dot) !== sourceName) return undefined;
+	const column = ref.slice(dot + 1);
+	return column.includes('.') ? undefined : column;
+}
+
+/** The source label of `column`, when the source projects it. */
+function sourceProjectsKey(
+	source: ProjectionEnvelope,
+	column: string,
+): string | undefined {
+	const key = sourceOutputKey(source, dbOutputKey(column));
+	return source.projection.kind === 'known' &&
+		source.projection.outputs.has(key)
+		? key
+		: undefined;
+}
+
 function projectCteQueryEnvelope<T = unknown>(
 	source: ProjectionEnvelope<T>,
 	query: QueryIntent,
@@ -366,7 +412,7 @@ function projectCteQueryEnvelope<T = unknown>(
 	hydrationPlan: PlanReport | undefined,
 	ast: Node | undefined,
 ): ProjectionEnvelope<T> {
-	const shape = buildCteProjectionShape(source, query.select);
+	const shape = buildCteProjectionShape(source, query.select, query.from);
 	if (shape.preserveOneToOne) {
 		return preserveOneToOne<T>(source, {
 			sql,
