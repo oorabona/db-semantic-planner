@@ -46,13 +46,7 @@ import {
 	validateIdentifier,
 } from './errors.js';
 import { buildExistsIntent } from './exists-intent.js';
-import {
-	ExpressionRef,
-	hasPredicateRefDiscriminator,
-	isPredicateRef,
-	type PredicateRef,
-	predicateWhereIntent,
-} from './expressions.js';
+import type { PredicateRef } from './expressions.js';
 import {
 	and,
 	type DistinctField,
@@ -82,14 +76,11 @@ import {
 } from './include-intent.js';
 import { validateLimit } from './limit-validation.js';
 import { emitWarning } from './logger.js';
-import {
-	isWhereIntent,
-	objectToWhereIntent,
-	type WhereFilter,
-} from './object-filter.js';
+import type { WhereFilter } from './object-filter.js';
 import * as paginationImpl from './pagination-impl.js';
 import type { QueryBuilderContext } from './query-builder-context.js';
 import type { DumpMetaInput } from './query-builder-types.js';
+import { readCondition } from './read-condition.js';
 import { relationJoinHops } from './relation-join-path.js';
 import { ResultHydrator } from './result-hydrator.js';
 import {
@@ -650,30 +641,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		condition: WhereIntent | PredicateRef | WhereFilter<TResult>,
 	): QueryBuilder<TResult> {
 		const builder = this.clone();
-		if (isPredicateRef(condition)) {
-			builder.whereIntents.push(predicateWhereIntent(condition));
-			return builder;
-		}
-		if (hasPredicateRefDiscriminator(condition)) {
-			throw new InvalidOperationError(
-				'where',
-				"predicate belongs to another @dbsp/core copy; reconstruct it with this copy's predicate factories",
-			);
-		}
-		if (
-			condition instanceof ExpressionRef ||
-			isExpressionSpec(condition as ColumnSpec)
-		) {
-			throw new InvalidOperationError(
-				'where',
-				'expected a PredicateRef; use unsafeAsPredicate() to assert a deliberate boolean expression',
-			);
-		}
-		// Convert object filter to WhereIntent if needed
-		const intent = isWhereIntent(condition)
-			? condition
-			: objectToWhereIntent(condition as WhereFilter<Record<string, unknown>>);
-		builder.whereIntents.push(intent);
+		builder.whereIntents.push(readCondition(condition));
 		return builder;
 	}
 

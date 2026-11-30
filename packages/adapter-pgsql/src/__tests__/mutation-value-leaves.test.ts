@@ -5,24 +5,33 @@
  * array cannot carry takes VALUES.
  */
 import {
+	type Adapter,
 	caseWhen,
 	cast,
+	createHookManager,
 	createOrm,
 	eq,
 	exprRef,
 	fn,
+	gt,
 	isNull,
 	literal,
+	lt,
 	op,
 	outerRef,
 	param,
+	rawExists,
 	ref,
 	schema,
 	sql,
 	subquery,
 } from '@dbsp/core';
-import { describe, expect, it } from 'vitest';
-import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
+import type { Pool } from 'pg';
+import { describe, expect, it, vi } from 'vitest';
+import {
+	createPgAdapter,
+	createPgCompileOnlyAdapter,
+} from '../pgsql-adapter.js';
 
 const tables = {
 	users: {
@@ -844,4 +853,985 @@ describe('builder values keep their filter policy (ADR 0011 delivery 5)', () => 
 			params: [1, 0],
 		});
 	});
+});
+
+describe('from(): insert and upsert from a batch (#1189)', () => {
+	const fromTables = {
+		symbols: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+		embeddings: {
+			symbol_id: { type: 'integer', primaryKey: true },
+			model: { type: 'text', primaryKey: true },
+			chunk_index: { type: 'integer', primaryKey: true },
+			vector: { type: 'text', dbType: 'vector' },
+		},
+		posts: {
+			id: { type: 'integer', primaryKey: true },
+			score: 'integer',
+			title: 'text',
+		},
+		archive: {
+			id: { type: 'integer', primaryKey: true },
+			score: 'integer',
+			title: 'text',
+			period: { type: 'daterange', nullable: true },
+		},
+		numbered: {
+			id: { type: 'integer', primaryKey: true },
+			ord: { type: 'bigint', nullable: true },
+		},
+		docs: {
+			id: { type: 'integer', primaryKey: true },
+			doc: { type: 'jsonb', nullable: true },
+		},
+		vecs: {
+			id: { type: 'integer', primaryKey: true },
+			v: { type: 'text', dbType: 'vector(3)', nullable: true },
+			amount: { type: 'text', dbType: 'numeric(12,4)', nullable: true },
+			tags: { type: 'text', dbType: 'integer[]', nullable: true },
+			shape: { type: 'text', dbType: 'box', nullable: true },
+			label: { type: 'text', nullable: true },
+		},
+		misc: {
+			id: { type: 'integer', primaryKey: true },
+			code: { type: 'text', dbType: 'character(5)', nullable: true },
+			bits: { type: 'text', dbType: 'bit(4)', nullable: true },
+			f: { type: 'text', dbType: 'float(24)', nullable: true },
+			bin: { type: 'text', dbType: 'bytea', nullable: true },
+			doc: { type: 'jsonb', nullable: true },
+		},
+		ordarr: {
+			id: { type: 'integer', primaryKey: true },
+			ord: { type: 'text', dbType: 'integer[]', nullable: true },
+		},
+	} as const;
+	const fromDb = schema(fromTables, undefined, {
+		defaultFilters: { posts: eq('score', 0) },
+	});
+	const fromOrm = createOrm({
+		schema: fromDb,
+		adapter: createPgCompileOnlyAdapter(),
+		suppressDxWarnings: true,
+	});
+	// The runtime contract of `.from()`, exercised without row typing.
+	const o = fromOrm as any;
+	const batch = o.batchValues(
+		[
+			[1, 2],
+			['m', 'm'],
+			[0, 0],
+			['[1,2]', '[3,4]'],
+		],
+		['symbol_id', 'model', 'chunk_index', 'vector'],
+		['integer', 'text', 'integer', 'vector'],
+	);
+	const batchParams = [
+		[1, 2],
+		['m', 'm'],
+		[0, 0],
+		['[1,2]', '[3,4]'],
+	];
+	const ab = o.batchValues(
+		[
+			[1, 2],
+			[5, 6],
+			['a', 'b'],
+		],
+		['id', 'score', 'title'],
+		['integer', 'integer', 'text'],
+	);
+	const P = [
+		[1, 2],
+		[5, 6],
+		['a', 'b'],
+	];
+	const B =
+		'unnest(CAST($1 AS integer[]), CAST($2 AS integer[]), CAST($3 AS text[])) AS batch(id, score, title)';
+	const BODY = `SELECT batch.id, batch.score, batch.title FROM ${B}`;
+	const symbolExists = () =>
+		rawExists(
+			subquery('symbols')
+				.select('id')
+				.where(eq('id', outerRef('batch.symbol_id'))),
+		);
+	const EMBEDDINGS_BODY =
+		'INSERT INTO embeddings (symbol_id, model, chunk_index, vector) SELECT batch.symbol_id, batch.model, batch.chunk_index, batch.vector FROM unnest(CAST($1 AS integer[]), CAST($2 AS text[]), CAST($3 AS integer[]), CAST($4 AS vector[])) AS batch(symbol_id, model, chunk_index, vector)';
+
+	it('from(): upserts from a batch with a source-row condition (#1189)', () => {
+		const d = o
+			.upsert('embeddings')
+			.from(batch)
+			.where(symbolExists())
+			.onConflict(['symbol_id', 'model', 'chunk_index'])
+			.doUpdate()
+			.returning(['symbol_id'])
+			.dump();
+		expect(d.sql).toBe(
+			`${EMBEDDINGS_BODY} WHERE EXISTS (SELECT symbols_sq.id FROM symbols AS symbols_sq WHERE symbols_sq.id = batch.symbol_id) ON CONFLICT (symbol_id, model, chunk_index) DO UPDATE SET vector = excluded.vector RETURNING embeddings.symbol_id AS symbol_id`,
+		);
+		expect(d.parameters).toEqual(batchParams);
+	});
+
+	it('from(): inserts from a batch', () => {
+		const d = o
+			.insert('embeddings')
+			.from(batch)
+			.returning(['symbol_id'])
+			.dump();
+		expect(d.sql).toBe(
+			`${EMBEDDINGS_BODY} RETURNING embeddings.symbol_id AS symbol_id`,
+		);
+		expect(d.parameters).toEqual(batchParams);
+	});
+
+	it('from(): issues the batch read through every entry', async () => {
+		const insertSql = `INSERT INTO archive (id, score, title) ${BODY}`;
+		const into = o.into(o.tables.archive).from(ab).dump();
+		expect([into.sql, into.parameters]).toEqual([insertSql, P]);
+		const upsertInto = o
+			.upsertInto(o.tables.archive)
+			.from(ab)
+			.onConflict(['id'])
+			.doNothing()
+			.dump();
+		expect([upsertInto.sql, upsertInto.parameters]).toEqual([
+			`${insertSql} ON CONFLICT (id) DO NOTHING`,
+			P,
+		]);
+		const unfiltered = o
+			.withoutDefaultFilters()
+			.insert('archive')
+			.from(ab)
+			.dump();
+		expect([unfiltered.sql, unfiltered.parameters]).toEqual([insertSql, P]);
+		const scoped = o.withSchema('s1').insert('archive').from(ab).dump();
+		expect([scoped.sql, scoped.parameters]).toEqual([
+			`INSERT INTO s1.archive (id, score, title) ${BODY}`,
+			P,
+		]);
+		const { orm: recorded, sent } = recordingOrm();
+		await recorded.transaction(async (tx: typeof o) => {
+			await tx.into(tx.tables.archive).from(ab).execute();
+		});
+		expect(sent.filter((q) => q.sql.startsWith('INSERT'))).toEqual([
+			{ sql: insertSql, params: P },
+		]);
+	});
+
+	it('from(): combines where() calls with AND', () => {
+		const d = o
+			.insert('archive')
+			.from(ab)
+			.where(gt('score', 1))
+			.where(lt('id', 9))
+			.dump();
+		expect([d.sql, d.parameters]).toEqual([
+			`INSERT INTO archive (id, score, title) ${BODY} WHERE batch.score > $4 AND batch.id < $5`,
+			[...P, 1, 9],
+		]);
+		const filter: Record<string, unknown> = { title: 'a' };
+		const objectForm = o.insert('archive').from(ab).where(filter);
+		filter.title = 'b';
+		const od = objectForm.dump();
+		expect([od.sql, od.parameters]).toEqual([
+			`INSERT INTO archive (id, score, title) ${BODY} WHERE batch.title = $4`,
+			[...P, 'a'],
+		]);
+		const base = o.insert('archive').from(ab);
+		expect(base.where(eq('title', 'a')).dump().parameters).toEqual([...P, 'a']);
+		expect(base.where(eq('title', 'b')).dump().parameters).toEqual([...P, 'b']);
+		expect(base.dump().sql).toBe(
+			`INSERT INTO archive (id, score, title) ${BODY}`,
+		);
+		const b0 = o.insert('archive');
+		const ab2 = o.batchValues(
+			[[3], [7], ['c']],
+			['id', 'score', 'title'],
+			['integer', 'integer', 'text'],
+		);
+		expect(b0.from(ab).dump().parameters).toEqual(P);
+		expect(b0.from(ab2).dump().parameters).toEqual([[3], [7], ['c']]);
+	});
+
+	it('from(): reads a condition subquery under its default filter', () => {
+		const ib = o.batchValues([[1, 2]], ['id'], ['integer']);
+		const condition = () =>
+			rawExists(subquery('posts').select('id').where(eq('score', 1)));
+		const sqlText =
+			'INSERT INTO archive (id) SELECT batch.id FROM unnest(CAST($1 AS integer[])) AS batch(id) WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $2';
+		const filtered = o.insert('archive').from(ib).where(condition()).dump();
+		expect([filtered.sql, filtered.parameters]).toEqual([
+			`${sqlText} AND posts_sq.score = $3)`,
+			[[1, 2], 1, 0],
+		]);
+		const optOut = o
+			.withoutDefaultFilters()
+			.insert('archive')
+			.from(ib)
+			.where(condition())
+			.dump();
+		expect([optOut.sql, optOut.parameters]).toEqual([
+			`${sqlText})`,
+			[[1, 2], 1],
+		]);
+	});
+
+	it('from(): keeps conflict and returning given before from()', () => {
+		const before = o
+			.upsert('archive')
+			.onConflict(['id'])
+			.doNothing()
+			.returning(['id'])
+			.from(ab)
+			.dump();
+		const after = o
+			.upsert('archive')
+			.from(ab)
+			.onConflict(['id'])
+			.doNothing()
+			.returning(['id'])
+			.dump();
+		expect(before.sql).toBe(after.sql);
+		expect(before.sql).toBe(
+			`INSERT INTO archive (id, score, title) ${BODY} ON CONFLICT (id) DO NOTHING RETURNING archive.id AS id`,
+		);
+	});
+
+	it('from(): inserts the listed columns of a batch by name', () => {
+		const sb = o.batchValues(
+			[
+				[5, 6],
+				[1, 2],
+			],
+			['score', 'id'],
+			['integer', 'integer'],
+			{
+				ordinality: true,
+			},
+		);
+		const columns = ['id', 'score'];
+		const builder = o.insert('archive').from(sb, { columns });
+		columns.reverse();
+		const d = builder.dump();
+		expect([d.sql, d.parameters]).toEqual([
+			'INSERT INTO archive (id, score) SELECT batch.id, batch.score FROM unnest(CAST($1 AS integer[]), CAST($2 AS integer[])) WITH ORDINALITY AS batch(score, id, ord)',
+			[
+				[5, 6],
+				[1, 2],
+			],
+		]);
+	});
+
+	it('from(): names batch columns logically and target columns physically', () => {
+		const snakeDb = schema({
+			archive_rows: {
+				id: { type: 'integer', primaryKey: true },
+				someValue: 'integer',
+			},
+		});
+		const snake = createOrm({
+			schema: snakeDb,
+			adapter: createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }),
+			suppressDxWarnings: true,
+		}) as typeof o;
+		const sb = snake.batchValues(
+			[[1], [7]],
+			['id', 'someValue'],
+			['integer', 'integer'],
+		);
+		expect(snake.insert('archive_rows').from(sb).dump().sql).toBe(
+			'INSERT INTO archive_rows (id, some_value) SELECT batch.id, batch."someValue" FROM unnest(CAST($1 AS integer[]), CAST($2 AS integer[])) AS batch(id, "someValue")',
+		);
+	});
+
+	it('from(): inserts ord from an ordinality batch', () => {
+		const nb = o.batchValues([[1, 2]], ['id'], ['integer'], {
+			ordinality: true,
+		});
+		expect(o.insert('numbered').from(nb).dump().sql).toBe(
+			'INSERT INTO numbered (id, ord) SELECT batch.id, batch.ord FROM unnest(CAST($1 AS integer[])) WITH ORDINALITY AS batch(id, ord)',
+		);
+	});
+
+	it('from(): accepts an array cell in a json column', () => {
+		const jb = o.batchValues(
+			[[1], [[1, 2]]],
+			['id', 'doc'],
+			['integer', 'pg_catalog.jsonb'],
+		);
+		expect(o.insert('docs').from(jb).dump().parameters).toEqual([
+			[1],
+			['[1,2]'],
+		]);
+	});
+
+	it('from(): compiles each conflict action as values() does', () => {
+		const base = () => o.upsert('archive').from(ab).where(eq('title', 't'));
+		const head = `INSERT INTO archive (id, score, title) ${BODY} WHERE batch.title = $4`;
+		const cases: [unknown, string, unknown[]][] = [
+			[
+				base().onConflict(['id']).doNothing().returning(['id']),
+				' ON CONFLICT (id) DO NOTHING RETURNING archive.id AS id',
+				[...P, 't'],
+			],
+			[
+				base().onConflict(['id']).doUpdate({ score: 9 }, eq('title', 'x')),
+				' ON CONFLICT (id) DO UPDATE SET score = $5 WHERE archive.title = $6',
+				[...P, 't', 9, 'x'],
+			],
+			[
+				base().onConflict(['id']).doUpdate(),
+				' ON CONFLICT (id) DO UPDATE SET score = excluded.score, title = excluded.title',
+				[...P, 't'],
+			],
+			[
+				base().onConflict(['id']).doUpdate(undefined, eq('title', 'x')),
+				' ON CONFLICT (id) DO UPDATE SET score = excluded.score, title = excluded.title WHERE archive.title = $5',
+				[...P, 't', 'x'],
+			],
+			[
+				base()
+					.onConflict(['id'])
+					.doUpdate({ score: op('+', ref('score'), param(1)) }),
+				' ON CONFLICT (id) DO UPDATE SET score = archive.score + $5',
+				[...P, 't', 1],
+			],
+			[
+				base()
+					.onConflict(['id'])
+					.doUpdate({ score: sql('excluded.score + 1') }),
+				' ON CONFLICT (id) DO UPDATE SET score = excluded.score + 1',
+				[...P, 't'],
+			],
+			[
+				base()
+					.onConflict(['id'])
+					.doUpdate({ period: '[2024-01-01,2024-02-01)' }),
+				' ON CONFLICT (id) DO UPDATE SET period = CAST($5 AS daterange)',
+				[...P, 't', '[2024-01-01,2024-02-01)'],
+			],
+			[
+				base().onConflictConstraint('pk_archive').doUpdate({ score: 1 }),
+				' ON CONFLICT ON CONSTRAINT pk_archive DO UPDATE SET score = $5',
+				[...P, 't', 1],
+			],
+			[
+				base().onConflictConstraint('pk_archive').doUpdate(),
+				' ON CONFLICT ON CONSTRAINT pk_archive DO UPDATE SET id = excluded.id, score = excluded.score, title = excluded.title',
+				[...P, 't'],
+			],
+			[
+				base().onConflict([]).doNothing(),
+				' ON CONFLICT DO NOTHING',
+				[...P, 't'],
+			],
+		];
+		for (const [builder, tail, params] of cases) {
+			const d = (
+				builder as { dump(): { sql: string; parameters: unknown[] } }
+			).dump();
+			expect([d.sql, d.parameters]).toEqual([head + tail, params]);
+		}
+		const idOnly = o.batchValues([[1, 2]], ['id'], ['integer']);
+		expect(
+			o.upsert('archive').from(idOnly).onConflict(['id']).doNothing().dump()
+				.sql,
+		).toBe(
+			'INSERT INTO archive (id) SELECT batch.id FROM unnest(CAST($1 AS integer[])) AS batch(id) ON CONFLICT (id) DO NOTHING',
+		);
+	});
+
+	it('from(): refuses conflict clauses as values() does', () => {
+		const base = () => o.upsert('archive').from(ab);
+		expect(() => base().doNothing().dump()).toThrow(
+			'Invalid upsert: No conflict target specified. Use onConflict() or onConflictConstraint().',
+		);
+		expect(() => base().onConflict(['id']).dump()).toThrow(
+			'Invalid upsert: No conflict action specified. Use doUpdate() or doNothing().',
+		);
+		expect(() => base().onConflict([]).doUpdate({ score: 1 }).dump()).toThrow(
+			'Invalid upsert: ON CONFLICT DO UPDATE needs a conflict target: name the conflict columns or a constraint, or use doNothing()',
+		);
+		expect(() =>
+			base().onConflictConstraint('missing_pkey').doUpdate({ score: 1 }).dump(),
+		).toThrow(
+			"Declared constraint 'archive.missing_pkey' is absent from the physical model.",
+		);
+		const idOnly = o.batchValues([[1, 2]], ['id'], ['integer']);
+		expect(() =>
+			o.upsert('archive').from(idOnly).onConflict(['id']).doUpdate().dump(),
+		).toThrow(
+			'Invalid upsert: ON CONFLICT DO UPDATE has nothing to assign: the explicit set is empty, or every column this statement inserts is a conflict column; use doNothing() or name a column to update',
+		);
+		expect(() => base().onConflict(['nope']).doNothing().dump()).toThrow(
+			"Declared column 'archive.nope' is missing from the physical inventory.",
+		);
+	});
+
+	it('from(): keeps the conflict action on the mutation contract', () => {
+		const head = `INSERT INTO archive (id, score, title) ${BODY} ON CONFLICT (id) DO UPDATE SET score = $4 WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $5`;
+		const plain = o
+			.upsert('archive')
+			.from(ab)
+			.onConflict(['id'])
+			.doUpdate(
+				{ score: 9 },
+				rawExists(subquery('posts').select('id').where(eq('score', 1))),
+			)
+			.dump();
+		expect([plain.sql, plain.parameters]).toEqual([`${head})`, [...P, 9, 1]]);
+		const issued = o
+			.upsert('archive')
+			.from(ab)
+			.onConflict(['id'])
+			.doUpdate(
+				{ score: 9 },
+				rawExists(o.select('posts').columns(['id']).where(eq('score', 1))),
+			)
+			.dump();
+		expect([issued.sql, issued.parameters]).toEqual([
+			`${head} AND posts_sq.score = $6)`,
+			[...P, 9, 1, 0],
+		]);
+	});
+
+	it('from(): exposes the select intent', () => {
+		const builder = o
+			.upsert('embeddings')
+			.from(batch)
+			.where(symbolExists())
+			.onConflict(['symbol_id', 'model', 'chunk_index'])
+			.doUpdate()
+			.returning(['symbol_id']);
+		const first = builder.dump();
+		const second = builder.dump();
+		expect(first.intent).toMatchObject({
+			type: 'upsert_select',
+			table: 'embeddings',
+			select: { from: 'batch' },
+			columns: ['symbol_id', 'model', 'chunk_index', 'vector'],
+			onConflict: { columns: ['symbol_id', 'model', 'chunk_index'] },
+			action: { type: 'doUpdate' },
+		});
+		expect('source' in first.intent).toBe(false);
+		expect(first.intent.select).not.toBe(second.intent.select);
+		const updating = o
+			.upsert('archive')
+			.from(ab)
+			.where(eq('title', 't'))
+			.onConflict(['id'])
+			.doUpdate({ score: 1 })
+			.returning(['id']);
+		const run = updating.dump();
+		run.intent.action.set.score = 2;
+		run.intent.returning.push('score');
+		const again = updating.dump();
+		expect([again.sql, again.parameters]).toEqual([
+			`INSERT INTO archive (id, score, title) ${BODY} WHERE batch.title = $4 ON CONFLICT (id) DO UPDATE SET score = $5 RETURNING archive.id AS id`,
+			[...P, 't', 1],
+		]);
+		const { orm: recorded, compiled } = recordingOrm();
+		const dumpedIntent = recorded.insert('archive').from(ab).dump().intent;
+		expect(compiled.at(-1)).toBe(dumpedIntent);
+	});
+
+	it('from(): runs the mutation hooks', async () => {
+		const seen: {
+			operation: string;
+			cardinality: string;
+			data: unknown;
+			frozen: boolean;
+			set?: unknown;
+			select?: unknown;
+		}[] = [];
+		let queries = 0;
+		const hooks = createHookManager()
+			.beforeQuery((ctx) => {
+				queries += 1;
+				return ctx;
+			})
+			.beforeMutation((ctx) => {
+				const intent = ctx.intent;
+				seen.push({
+					operation: ctx.operation,
+					cardinality: ctx.cardinality,
+					data: ctx.data,
+					frozen: Object.isFrozen(intent),
+					...(intent.type === 'upsert_select' && {
+						set:
+							intent.action.type === 'doUpdate' ? intent.action.set : undefined,
+						select: intent.select.from,
+					}),
+					...(intent.type === 'insert_select' && {
+						select: intent.select.from,
+					}),
+				});
+				return ctx;
+			});
+		const { orm: recorded, sent } = recordingOrm(hooks);
+		await recorded
+			.upsert('archive')
+			.from(ab)
+			.onConflict(['id'])
+			.doUpdate({ score: 1 })
+			.execute();
+		await recorded.insert('archive').from(ab).execute();
+		expect(queries).toBe(0);
+		expect(seen).toEqual([
+			{
+				operation: 'upsert_select',
+				cardinality: 'bulk',
+				data: undefined,
+				frozen: true,
+				set: { score: 1 },
+				select: 'batch',
+			},
+			{
+				operation: 'insert_select',
+				cardinality: 'bulk',
+				data: undefined,
+				frozen: true,
+				select: 'batch',
+			},
+		]);
+		expect(sent).toHaveLength(2);
+		const tampering = recordingOrm(
+			createHookManager().beforeMutation((ctx) => {
+				const intent = ctx.intent as unknown as {
+					select: { batchValuesSource: { columns: string[] } };
+				};
+				intent.select.batchValuesSource.columns = ['score', 'id', 'title'];
+				return ctx;
+			}),
+		);
+		await expect(
+			tampering.orm.insert('archive').from(ab).execute(),
+		).rejects.toThrow(TypeError);
+		expect(tampering.sent).toHaveLength(0);
+		const refusing = (change: Record<string, unknown>) =>
+			recordingOrm(
+				createHookManager().beforeMutation((ctx) => ({ ...ctx, ...change })),
+			);
+		const runs = [
+			[
+				'insert_select',
+				(r: { orm: typeof o }) => r.orm.insert('archive').from(ab).execute(),
+			],
+			[
+				'upsert_select',
+				(r: { orm: typeof o }) =>
+					r.orm
+						.upsert('archive')
+						.from(ab)
+						.onConflict(['id'])
+						.doNothing()
+						.execute(),
+			],
+		] as const;
+		for (const [op, run] of runs)
+			for (const [key, change] of [
+				['table', { table: 'posts' }],
+				['data', { data: [{ id: 1 }] }],
+			] as const) {
+				const r = refusing(change);
+				await expect(run(r)).rejects.toThrow(
+					`Invalid ${op}: beforeMutation hook changed '${key}'; a beforeMutation hook may change only data and correlationId`,
+				);
+				expect(r.sent).toHaveLength(0);
+			}
+		const { isMutationIntent } = await import('@dbsp/types');
+		expect(isMutationIntent(o.insert('archive').from(ab).dump().intent)).toBe(
+			true,
+		);
+		expect(
+			isMutationIntent(
+				o.upsert('archive').from(ab).onConflict(['id']).doNothing().dump()
+					.intent,
+			),
+		).toBe(true);
+	});
+
+	it('from(): needs an adapter with the select methods', () => {
+		const base = createPgCompileOnlyAdapter();
+		const bare = Object.create(base) as Adapter;
+		Object.defineProperty(bare, 'compileInsertSelect', { value: undefined });
+		Object.defineProperty(bare, 'compileUpsertSelect', { value: undefined });
+		const plain = createOrm({
+			schema: fromDb,
+			adapter: bare,
+			suppressDxWarnings: true,
+		}) as any;
+		expect(() => plain.insert('archive').from(ab).dump()).toThrow(
+			'Invalid insert: from() is not supported by this adapter; it has no compileInsertSelect',
+		);
+		expect(() =>
+			plain.upsert('archive').from(ab).onConflict(['id']).doNothing().dump(),
+		).toThrow(
+			'Invalid upsert: from() is not supported by this adapter; it has no compileUpsertSelect',
+		);
+		expect(typeof base.compileInsertSelect).toBe('function');
+		expect(typeof base.compileUpsertSelect).toBe('function');
+	});
+
+	it('from(): applies maxBatchSize as values() does', () => {
+		expect(() =>
+			o.insert('archive').from(ab).dump({ maxBatchSize: 1 }),
+		).toThrow('Invalid insert: Batch size 2 exceeds maxBatchSize 1');
+		expect(() =>
+			o
+				.upsert('archive')
+				.from(ab)
+				.onConflict(['id'])
+				.doNothing()
+				.dump({ maxBatchSize: 1 }),
+		).toThrow('Invalid upsert: Batch size 2 exceeds maxBatchSize 1');
+		expect(
+			o.insert('archive').from(ab).dump({ maxBatchSize: 2 }).parameters,
+		).toEqual(P);
+	});
+
+	it('from(): refuses an invalid source statement', () => {
+		for (const op of ['insert', 'upsert'] as const) {
+			const prefix = op === 'insert' ? 'Invalid insert: ' : 'Invalid upsert: ';
+			const start = () =>
+				op === 'insert'
+					? o.insert('archive')
+					: o.upsert('archive').onConflict(['id']).doNothing();
+			const refuses = (f: () => unknown, text: string) =>
+				expect(f).toThrow(prefix + text);
+			// RF-1
+			refuses(
+				() =>
+					start()
+						.values([{ id: 1, score: 1, title: 'a' }])
+						.from(ab),
+				'values() and from() cannot both be given',
+			);
+			refuses(
+				() =>
+					start()
+						.from(ab)
+						.values([{ id: 1, score: 1, title: 'a' }]),
+				'values() and from() cannot both be given',
+			);
+			refuses(
+				() => start().values([]).from(ab),
+				'values() and from() cannot both be given',
+			);
+			refuses(
+				() => start().from(ab).values([]),
+				'values() and from() cannot both be given',
+			);
+			refuses(() => start().from(ab).from(ab), 'from() is already given');
+			// RF-2
+			refuses(
+				() => start().where(eq('title', 'a')),
+				'where() filters the batch rows of from(); call from() first',
+			);
+			// RF-3
+			for (const source of [
+				'posts',
+				o.tables.posts,
+				o.tables.posts.id,
+				o.select('posts'),
+				subquery('posts'),
+				o.nql`posts`,
+				o.insert('posts'),
+			])
+				refuses(
+					() => start().from(source),
+					'from() takes orm.batchValues(...); a table or a query is not an insert source',
+				);
+			const builder =
+				op === 'insert'
+					? new (o.insert('archive').constructor)({
+							table: 'archive',
+							model: fromDb.model,
+							adapter: createPgCompileOnlyAdapter(),
+						})
+					: new (o.upsert('archive').constructor)({
+							table: 'archive',
+							model: fromDb.model,
+							adapter: createPgCompileOnlyAdapter(),
+						})
+							.onConflict(['id'])
+							.doNothing();
+			refuses(
+				() => builder.from(ab).dump(),
+				'from() needs a builder created by an ORM',
+			);
+			// RF-4
+			const nope = o.batchValues(
+				[[1], [2]],
+				['id', 'nope'],
+				['integer', 'integer'],
+			);
+			refuses(
+				() => start().from(nope).dump(),
+				"batch column 'nope' is not a column of 'archive'; build the batch with the inserted columns only",
+			);
+			// RF-5 / columns
+			refuses(
+				() => start().from(ab, { columns: ['nope'] }),
+				"column 'nope' is not a column of the batch 'batch'",
+			);
+			refuses(
+				() => start().from(ab, { columns: [] }),
+				'from() columns must name at least one column',
+			);
+			refuses(
+				() => start().from(ab, { columns: ['id', 'id'] }),
+				"from() columns name 'id' twice",
+			);
+			refuses(
+				() =>
+					start()
+						.from(
+							o.batchValues([[1], [2]], ['id', 'ord'], ['integer', 'integer'], {
+								ordinality: true,
+							}),
+						)
+						.dump(),
+				"the batch 'batch' has two columns named 'ord'",
+			);
+			refuses(
+				() =>
+					start()
+						.from(
+							o.batchValues(
+								[[1], [2], [3]],
+								['id', 'score', 'score'],
+								['integer', 'integer', 'integer'],
+							),
+						)
+						.dump(),
+				"the batch 'batch' has two columns named 'score'",
+			);
+			refuses(
+				() =>
+					start()
+						.from(ab, { columns: ['id', 'score'] })
+						.dump(),
+				"the batch column 'title' is not inserted; an insert batch holds only the inserted columns",
+			);
+			const bigScore = o.batchValues(
+				[[1], [2]],
+				['id', 'score'],
+				['integer', 'bigint'],
+			);
+			refuses(
+				() => start().from(bigScore).dump(),
+				"the batch column 'score' has type bigint, but archive.score is integer",
+			);
+			for (const accepted of ['integer', 'int4', 'pg_catalog.int4'])
+				expect(() =>
+					start()
+						.from(
+							o.batchValues([[1], [2]], ['id', 'score'], ['integer', accepted]),
+						)
+						.dump(),
+				).not.toThrow();
+			// RF-5 / batch-geometry
+			const bad = (data: unknown[][], types = ['integer', 'integer', 'text']) =>
+				o.batchValues(data, ['id', 'score', 'title'], types);
+			refuses(
+				() =>
+					start()
+						.from(bad([[], [], []]))
+						.dump(),
+				"the batch 'batch' has no rows",
+			);
+			refuses(
+				() =>
+					start()
+						.from(bad([[1, 2], [3], ['a', 'b']]))
+						.dump(),
+				"the batch 'batch' has arrays of unequal length (2, 1, 2)",
+			);
+			refuses(
+				() =>
+					start()
+						.from(
+							bad([
+								[
+									[1, 2],
+									[3, 4],
+								],
+								[5, 6],
+								['a', 'b'],
+							]),
+						)
+						.dump(),
+				"the batch column 'id' holds an array cell; unnest would flatten it, give one value per row",
+			);
+			// RF-6
+			for (const alias of ['posts', 'archive'])
+				refuses(
+					() =>
+						start()
+							.from(
+								o.batchValues(
+									[[1], [2], ['a']],
+									['id', 'score', 'title'],
+									['integer', 'integer', 'text'],
+									{ alias },
+								),
+							)
+							.dump(),
+					`the batch alias '${alias}' names a model table; give the batch another alias`,
+				);
+		}
+		// Implicit widths, float precision, catalog names and pseudo-types.
+		const misc = (column: string, type: string, cells: unknown[]) =>
+			o
+				.insert('misc')
+				.from(o.batchValues([[1], cells], ['id', column], ['integer', type]));
+		const refusedType = (
+			column: string,
+			type: string,
+			target: string,
+			cells: unknown[],
+		) =>
+			expect(() => misc(column, type, cells).dump()).toThrow(
+				`Invalid insert: the batch column '${column}' has type ${type}, but misc.${column} is ${target}`,
+			);
+		refusedType('code', 'char', 'char(5)', ['ABCDE']);
+		refusedType('code', 'pg_catalog.char', 'char(5)', ['ABCDE']);
+		refusedType('bits', 'bit', 'bit(4)', ['1010']);
+		refusedType('f', 'float8', 'real', [1.5]);
+		expect(() => misc('code', 'character(5)', ['ABCDE']).dump()).not.toThrow();
+		expect(() => misc('f', 'real', [1.5]).dump()).not.toThrow();
+		expect(() =>
+			o
+				.insert('misc')
+				.from(o.batchValues([[1]], ['id'], ['pg_catalog.integer']))
+				.dump(),
+		).toThrow(
+			"Invalid insert: the batch column 'id' has type pg_catalog.integer, but misc.id is integer",
+		);
+		expect(() =>
+			o
+				.insert('misc')
+				.from(o.batchValues([[1]], ['id'], ['serial']))
+				.dump(),
+		).toThrow(
+			"Invalid insert: the batch column 'id' has type serial, but misc.id is integer",
+		);
+		expect(() =>
+			o
+				.insert('misc')
+				.from(o.batchValues([[1]], ['id'], ['int4[]']))
+				.dump(),
+		).not.toThrow();
+		expect(() =>
+			o
+				.insert('ordarr')
+				.from(o.batchValues([[1]], ['id'], ['integer'], { ordinality: true }))
+				.dump(),
+		).toThrow(
+			"Invalid insert: the target column 'ord' is an array type; a batch cannot insert into it",
+		);
+		const cannotCarry = (column: string) =>
+			`Invalid insert: the batch column '${column}' holds a cell an array cannot carry; use values() for it`;
+		const accessorArray = [1, 2];
+		Object.defineProperty(accessorArray, 0, { get: () => 9, enumerable: true });
+		const tamperedBuffer = Object.assign(Buffer.from([0x16]), {
+			toString: () => 'ff',
+		});
+		for (const [column, type, cell] of [
+			['doc', 'jsonb', accessorArray],
+			['doc', 'jsonb', [{ toJSON: () => 9 }]],
+			['doc', 'jsonb', { nested: { toJSON: () => 9 } }],
+			['doc', 'jsonb', outerRef('t.id')],
+			['doc', 'jsonb', ref('symbols')],
+			['bin', 'bytea', tamperedBuffer],
+		] as const)
+			expect(() => misc(column, type, [cell]).dump()).toThrow(
+				cannotCarry(column),
+			);
+		expect(() => misc('bin', 'bytea', [Buffer.from('a')]).dump()).not.toThrow();
+		expect(() =>
+			misc('doc', 'jsonb', [{ a: [1, { b: 2 }] }]).dump(),
+		).not.toThrow();
+
+		// RF-5 / declared-type, array target, transport (vecs)
+		const vec = (column: string, type: string, cells: unknown[]) =>
+			o
+				.insert('vecs')
+				.from(o.batchValues([[1], cells], ['id', column], ['integer', type]));
+		expect(() => vec('v', 'vector', ['[1,2,3]']).dump()).not.toThrow();
+		expect(() => vec('v', 'vector(3)', ['[1,2,3]']).dump()).not.toThrow();
+		expect(() => vec('v', 'vector(4)', ['[1,2,3]']).dump()).toThrow(
+			"Invalid insert: the batch column 'v' has type vector(4), but vecs.v is vector(3)",
+		);
+		expect(() => vec('amount', 'numeric(12,2)', ['1.5']).dump()).toThrow(
+			"Invalid insert: the batch column 'amount' has type numeric(12,2), but vecs.amount is numeric(12,4)",
+		);
+		expect(() => vec('tags', 'integer', [1]).dump()).toThrow(
+			"Invalid insert: the target column 'tags' is an array type; a batch cannot insert into it",
+		);
+		expect(() => vec('shape', 'box', ['(1,1),(2,2)']).dump()).toThrow(
+			"Invalid insert: the batch column 'shape' has type box, whose array literal unnest cannot carry",
+		);
+		expect(() => vec('label', 'text', [Buffer.from('a')]).dump()).toThrow(
+			"Invalid insert: the batch column 'label' holds a binary cell outside a bytea column",
+		);
+		for (const cell of [{ toPostgres: () => null }, param(5)])
+			expect(() => vec('label', 'text', [cell]).dump()).toThrow(
+				"Invalid insert: the batch column 'label' holds a cell an array cannot carry; use values() for it",
+			);
+		expect(() =>
+			o
+				.insert('docs')
+				.from(
+					o.batchValues(
+						[[1], [Object.assign([1, 2], { toJSON: () => [9] })]],
+						['id', 'doc'],
+						['integer', 'jsonb'],
+					),
+				)
+				.dump(),
+		).toThrow(
+			"Invalid insert: the batch column 'doc' holds a cell an array cannot carry; use values() for it",
+		);
+	});
+
+	/** An ORM over a PostgreSQL adapter whose pool records each statement. */
+	function recordingOrm(hooks?: ReturnType<typeof createHookManager>) {
+		const sent: { sql: string; params: readonly unknown[] }[] = [];
+		const query = vi.fn(async (input: unknown, values?: readonly unknown[]) => {
+			const text =
+				typeof input === 'string' ? input : (input as { text: string }).text;
+			const params =
+				values ?? (input as { values?: readonly unknown[] }).values ?? [];
+			if (!/^(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)/.test(text))
+				sent.push({ sql: text, params });
+			return { rows: [], rowCount: 0, command: text.split(' ')[0], fields: [] };
+		});
+		const client = { query, release: vi.fn() };
+		const pool = { query, connect: vi.fn(async () => client), end: vi.fn() };
+		const adapter = createPgAdapter(pool as unknown as Pool);
+		const compiled: unknown[] = [];
+		for (const method of [
+			'compileInsertSelect',
+			'compileUpsertSelect',
+		] as const) {
+			const original = adapter[method].bind(adapter);
+			Object.defineProperty(adapter, method, {
+				value: (intent: never, options?: never) => {
+					compiled.push(intent);
+					return original(intent, options);
+				},
+			});
+		}
+		return {
+			orm: createOrm({
+				schema: fromDb,
+				adapter,
+				suppressDxWarnings: true,
+				...(hooks && { hooks }),
+			}) as any,
+			sent,
+			compiled,
+		};
+	}
 });

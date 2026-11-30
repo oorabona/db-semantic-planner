@@ -11,9 +11,12 @@ import {
 	fn,
 	inArray,
 	op,
+	outerRef,
 	param,
+	rawExists,
 	sql as rawSql,
 	schema,
+	subquery,
 } from '@dbsp/core';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -1361,5 +1364,120 @@ describe('batchSet duplicate match check on PostgreSQL (#1178)', () => {
 		expect(await star((o) => rewritten([{ k: '1', v: 7 }], o), ON)).toEqual(
 			rewrittenRow,
 		);
+	});
+});
+
+describe('from(): a vector batch (#1189)', () => {
+	const BATCH_SCHEMA = 'insert_from_batch_e2e';
+	const vectorDb = schema({
+		symbols: { id: { type: 'integer', primaryKey: true } },
+		embeddings: {
+			symbol_id: { type: 'integer', primaryKey: true },
+			model: { type: 'text', primaryKey: true },
+			chunk_index: { type: 'integer', primaryKey: true },
+			vector: { type: 'text', dbType: 'vector' },
+		},
+	});
+	let vectorError: string | undefined;
+	let orm: any;
+
+	beforeAll(async () => {
+		await dropSchema(BATCH_SCHEMA);
+		await createSchema(BATCH_SCHEMA);
+		const pool = await getTestPool();
+		try {
+			await pool.query('CREATE EXTENSION IF NOT EXISTS vector');
+		} catch (error) {
+			vectorError = error instanceof Error ? error.message : String(error);
+			return;
+		}
+		const s = sql.ref(BATCH_SCHEMA);
+		await sql`CREATE TABLE ${s}.symbols (id int4 PRIMARY KEY)`.execute(pool);
+		await sql`
+			CREATE TABLE ${s}.embeddings (
+				symbol_id int4, model text, chunk_index int4, vector vector(2),
+				PRIMARY KEY (symbol_id, model, chunk_index)
+			)
+		`.execute(pool);
+		orm = createOrm({
+			schema: vectorDb,
+			adapter: createPgAdapter(pool, {
+				model: vectorDb.model,
+				schemaName: BATCH_SCHEMA,
+			}),
+			suppressDxWarnings: true,
+		});
+	});
+
+	afterAll(async () => {
+		await dropSchema(BATCH_SCHEMA);
+		await closeTestDb();
+	});
+
+	it('from(): inserts and upserts from a source (#1189)', async () => {
+		if (vectorError !== undefined)
+			throw new Error(`pgvector extension is not available: ${vectorError}`);
+		const pool = await getTestPool();
+		const stored = async () =>
+			(
+				await pool.query(
+					`SELECT symbol_id, model, chunk_index, vector::text AS vector FROM ${BATCH_SCHEMA}.embeddings ORDER BY symbol_id, model`,
+				)
+			).rows;
+		await pool.query(`INSERT INTO ${BATCH_SCHEMA}.symbols VALUES (1)`);
+		const batchOf = (ids: number[], model: string, vectors: string[]) =>
+			orm.batchValues(
+				[ids, ids.map(() => model), ids.map(() => 0), vectors],
+				['symbol_id', 'model', 'chunk_index', 'vector'],
+				['integer', 'text', 'integer', 'vector'],
+			);
+		const upsert = (batch: unknown) =>
+			orm
+				.upsert('embeddings')
+				.from(batch)
+				.where(
+					rawExists(
+						subquery('symbols')
+							.select('id')
+							.where(eq('id', outerRef('batch.symbol_id'))),
+					),
+				)
+				.onConflict(['symbol_id', 'model', 'chunk_index']);
+		const one = { symbol_id: 1, model: 'm', chunk_index: 0 };
+
+		expect(
+			await upsert(batchOf([1, 2], 'm', ['[1,2]', '[3,4]']))
+				.doUpdate()
+				.returning(['symbol_id'])
+				.execute(),
+		).toEqual([{ symbol_id: 1 }]);
+		expect(await stored()).toEqual([{ ...one, vector: '[1,2]' }]);
+
+		await upsert(batchOf([1], 'm', ['[9,9]']))
+			.doUpdate()
+			.execute();
+		expect(await stored()).toEqual([{ ...one, vector: '[9,9]' }]);
+
+		await upsert(batchOf([1], 'm', ['[7,7]']))
+			.doNothing()
+			.execute();
+		expect(await stored()).toEqual([{ ...one, vector: '[9,9]' }]);
+
+		await upsert(batchOf([1], 'm', ['[1,1]']))
+			.doUpdate({ vector: '[5,5]' }, eq('model', 'other'))
+			.execute();
+		expect(await stored()).toEqual([{ ...one, vector: '[9,9]' }]);
+		await upsert(batchOf([1], 'm', ['[1,1]']))
+			.doUpdate({ vector: '[5,5]' }, eq('model', 'm'))
+			.execute();
+		expect(await stored()).toEqual([{ ...one, vector: '[5,5]' }]);
+
+		await pool.query(`INSERT INTO ${BATCH_SCHEMA}.symbols VALUES (2)`);
+		expect(
+			await orm
+				.insert('embeddings')
+				.from(batchOf([1, 2], 'n', ['[1,0]', '[0,1]']))
+				.affectedRows(),
+		).toBe(2);
 	});
 });

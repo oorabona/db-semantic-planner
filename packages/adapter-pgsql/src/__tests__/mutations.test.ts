@@ -8,10 +8,13 @@ import {
 	eq,
 	exists,
 	fn,
+	literal,
 	notExists,
 	param,
+	rawExists,
 	ref,
 	schema as schemaFn,
+	subquery,
 } from '@dbsp/core';
 
 import type { ModelIR, TableIR } from '@dbsp/types';
@@ -1786,5 +1789,303 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 				parameters: [1, '[1,2]'],
 			});
 		});
+	});
+});
+
+describe('insert_select and upsert_select at the adapter (#1189)', () => {
+	const selectDb = schemaFn({
+		posts: {
+			id: { type: 'integer', primaryKey: true },
+			score: 'integer',
+			title: 'text',
+		},
+		archive: {
+			id: { type: 'integer', primaryKey: true },
+			score: 'integer',
+			title: 'text',
+		},
+		embeddings: {
+			symbol_id: { type: 'integer', primaryKey: true },
+			model: { type: 'text', primaryKey: true },
+		},
+		shapes: {
+			id: { type: 'integer', primaryKey: true },
+			score: { type: 'text', dbType: 'box' },
+		},
+	});
+	const model = selectDb.model;
+	const adapter = createPgCompileOnlyAdapter({ model });
+	const orm = createOrm({
+		schema: selectDb,
+		adapter,
+		suppressDxWarnings: true,
+	}) as any;
+	const bb = orm.batchValues(
+		[
+			[1, 2],
+			[5, 6],
+		],
+		['id', 'score'],
+		['integer', 'integer'],
+	);
+	const columns = ['id', 'score'];
+	// `buildRelationalReadIntent` is internal to QueryBuilderImpl; the fixture
+	// reaches the registered read through it.
+	const issue = (builder: unknown) =>
+		(
+			builder as { buildRelationalReadIntent(path: string): never }
+		).buildRelationalReadIntent('x');
+	const issued = (cols: readonly string[], batch = bb) =>
+		issue(orm.from(batch).columns([...cols]));
+	const literalRead = (overrides: Record<string, unknown> = {}) => ({
+		type: 'select',
+		from: 'batch',
+		select: { type: 'fields', fields: ['id', 'score'] },
+		batchValuesSource: {
+			data: [
+				[1, 2],
+				[5, 6],
+			],
+			columns: ['id', 'score'],
+			types: ['integer', 'integer'],
+			alias: 'batch',
+			ordinality: false,
+		},
+		...overrides,
+	});
+	const forms = [
+		{
+			prefix: 'Invalid insert: ',
+			label: 'insert_select',
+			compile: (select: unknown, cols = columns, table = 'archive') =>
+				adapter.compileInsertSelect(
+					{
+						type: 'insert_select',
+						table,
+						select: select as never,
+						columns: cols,
+					},
+					{ model },
+				),
+		},
+		{
+			prefix: 'Invalid upsert: ',
+			label: 'upsert_select',
+			compile: (select: unknown, cols = columns, table = 'archive') =>
+				adapter.compileUpsertSelect(
+					{
+						type: 'upsert_select',
+						table,
+						select: select as never,
+						columns: cols,
+						onConflict: { columns: ['id'] },
+						action: { type: 'doNothing' },
+					},
+					{ model },
+				),
+		},
+	];
+
+	it('refuses a malformed insert_select or upsert_select', () => {
+		for (const { prefix, label, compile } of forms) {
+			const refuses = (select: unknown, text: string, cols = columns) =>
+				expect(() => compile(select, cols)).toThrow(prefix + text);
+			const needsList = `${label} needs the select to list the inserted columns`;
+			refuses(issue(orm.from(bb)), needsList);
+			refuses(
+				issued(['score', 'id']),
+				`${label} select field 'score' is not the inserted column 'id' at position 1`,
+			);
+			refuses(
+				issue(
+					orm
+						.from(bb)
+						.columns([
+							fn('generate_series', literal(1), literal(3)).as('id'),
+							'score',
+						]),
+				),
+				needsList,
+			);
+			const onlyBatch = `${label} reads only a batch, with a where`;
+			refuses(issue(orm.from(bb).columns(columns).limit(1)), onlyBatch);
+			refuses(issue(orm.from(bb).columns(columns).distinct()), onlyBatch);
+			refuses(issue(orm.select('posts').columns(columns)), onlyBatch);
+			const replaced = issued(['score', 'id']) as { select: unknown };
+			replaced.select = { type: 'fields', fields: ['id', 'score'] };
+			refuses(
+				replaced,
+				`${label} select field 'score' is not the inserted column 'id' at position 1`,
+			);
+			refuses(
+				issued(['id']),
+				`${label} select lists 1 fields for 2 inserted columns`,
+			);
+			refuses(
+				issued(
+					['id', 'score'],
+					orm.batchValues([[1], [2]], ['id', 'score'], ['integer', 'integer'], {
+						alias: 'posts',
+					}),
+				),
+				"the batch alias 'posts' names a model table; give the batch another alias",
+			);
+			refuses(
+				literalRead({ from: 'other' }),
+				`${label} select reads 'other' but its batch is 'batch'`,
+			);
+			refuses(
+				literalRead({
+					batchValuesSource: {
+						data: [[1, 2]],
+						columns: ['id', 'score'],
+						types: ['integer', 'integer'],
+						alias: 'batch',
+						ordinality: false,
+					},
+				}),
+				`${label} batch 'batch' has 2 columns, 1 arrays and 2 types`,
+			);
+			refuses(
+				literalRead({
+					batchValuesSource: {
+						data: [[1], [2]],
+						columns: ['id', 'score'],
+						types: ['integer', ''],
+						alias: 'batch',
+						ordinality: false,
+					},
+				}),
+				`${label} batch 'batch' column 'score' has no type`,
+			);
+			refuses(
+				literalRead({ select: { type: 'fields', fields: [] } }),
+				needsList,
+			);
+			refuses(
+				literalRead({
+					batchValuesSource: {
+						data: [[1, 2], 'ab'],
+						columns: ['id', 'score'],
+						types: ['integer', 'integer'],
+						alias: 'batch',
+						ordinality: false,
+					},
+				}),
+				`${label} batch 'batch' has 2 columns, 1 arrays and 2 types`,
+			);
+			refuses(
+				Object.defineProperty(literalRead(), 'lock', {
+					value: { strength: 'update' },
+					enumerable: false,
+				}),
+				`${label} reads only a batch, with a where`,
+			);
+			refuses(
+				literalRead({
+					select: { type: 'fields', fields: ['id', 'score', 'id'] },
+				}),
+				`${label} select lists 3 fields for 2 inserted columns`,
+			);
+			const geometry = (data: unknown[][], types = ['integer', 'integer']) =>
+				literalRead({
+					batchValuesSource: {
+						data,
+						columns: ['id', 'score'],
+						types,
+						alias: 'batch',
+						ordinality: false,
+					},
+				});
+			refuses(geometry([[], []]), "the batch 'batch' has no rows");
+			refuses(
+				geometry([[1, 2], [3]]),
+				"the batch 'batch' has arrays of unequal length (2, 1)",
+			);
+			refuses(
+				geometry([[[1, 2]], [3]]),
+				"the batch column 'id' holds an array cell; unnest would flatten it, give one value per row",
+			);
+			refuses(
+				geometry([[1], [Buffer.from('a')]]),
+				"the batch column 'score' holds a binary cell outside a bytea column",
+			);
+			refuses(
+				geometry([[1], [{ toPostgres: () => null }]]),
+				"the batch column 'score' holds a cell an array cannot carry; use values() for it",
+			);
+			expect(() =>
+				compile(
+					geometry([[1], ['(1,1),(2,2)']], ['integer', 'box']),
+					columns,
+					'shapes',
+				),
+			).toThrow(
+				`${prefix}the batch column 'score' has type box, whose array literal unnest cannot carry`,
+			);
+			refuses(
+				literalRead({
+					select: { type: 'fields', fields: ['id'] },
+					batchValuesSource: {
+						data: [[1], [5]],
+						columns: ['id', 'score'],
+						types: ['integer', 'integer'],
+						alias: 'batch',
+						ordinality: false,
+					},
+				}),
+				"the batch column 'score' is not inserted; an insert batch holds only the inserted columns",
+				['id'],
+			);
+			refuses(
+				geometry([[1], [5]], ['integer', 'bigint']),
+				"the batch column 'score' has type bigint, but archive.score is integer",
+			);
+		}
+	});
+
+	it('takes the compile options default filters for an unregistered read', () => {
+		const read = orm
+			.from(bb)
+			.columns(columns)
+			.where(rawExists(subquery('posts').select('id').where(eq('score', 1))))
+			.buildIntent(false);
+		const compiled = adapter.compileUpsertSelect(
+			{
+				type: 'upsert_select',
+				table: 'archive',
+				select: read,
+				columns,
+				onConflict: { columns: ['id'] },
+				action: { type: 'doNothing' },
+			},
+			{ model, defaultFilters: { posts: eq('score', 0) } },
+		);
+		expect([compiled.sql, compiled.parameters]).toEqual([
+			'INSERT INTO archive (id, score) SELECT batch.id, batch.score FROM unnest(CAST($1 AS integer[]), CAST($2 AS integer[])) AS batch(id, score) WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $3 AND posts_sq.score = $4) ON CONFLICT (id) DO NOTHING',
+			[[1, 2], [5, 6], 1, 0],
+		]);
+	});
+
+	it('compiles returningItems on insert_select', () => {
+		const eb = orm.batchValues(
+			[[1], ['m']],
+			['symbol_id', 'model'],
+			['integer', 'text'],
+		);
+		const compiled = adapter.compileInsertSelect(
+			{
+				type: 'insert_select',
+				table: 'embeddings',
+				select: issued(['symbol_id', 'model'], eb),
+				columns: ['symbol_id', 'model'],
+				returning: ['sid'],
+				returningItems: [{ source: 'symbol_id', output: 'sid' }],
+			},
+			{ model },
+		);
+		expect(compiled.sql).toBe(
+			'INSERT INTO embeddings (symbol_id, model) SELECT batch.symbol_id, batch.model FROM unnest(CAST($1 AS integer[]), CAST($2 AS text[])) AS batch(symbol_id, model) RETURNING embeddings.symbol_id AS sid',
+		);
 	});
 });

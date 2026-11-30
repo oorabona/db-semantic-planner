@@ -400,6 +400,8 @@ export function isMutationIntent(
 		intent.type === 'update' ||
 		intent.type === 'batchUpdate' ||
 		intent.type === 'delete' ||
-		intent.type === 'upsert'
+		intent.type === 'upsert' ||
+		intent.type === 'insert_select' ||
+		intent.type === 'upsert_select'
 	);
 }

@@ -16,7 +16,7 @@ import type {
 import * as transitionTypes from '@dbsp/types';
 import { refusalFor, sameLedgerAddress } from '@dbsp/types';
 import { admitRecordedIdentity } from './declaration.js';
-import { LEDGER_LIFECYCLE_GRAMMAR } from './lifecycle-interpreter.js';
+import { claimOpensFrom } from './lifecycle-interpreter.js';
 import { stableJson } from './stable-json.js';
 
 interface ClaimTokenRecord {
@@ -277,8 +277,19 @@ export function admitOutcomeClaim(
 			token: mintClaimToken(plan),
 		};
 	}
-	const column = LEDGER_LIFECYCLE_GRAMMAR[plan.claimKind];
-	if (!column.opensFrom.includes(projection.stableState))
+	// A take-over from `managed` (an index whose recorded identity went stale)
+	// never claims a vacancy; one that does gets the opening-state refusal.
+	const takeOver =
+		plan.claimKind === 'adopt-intent' && projection.stableState === 'managed';
+	if (
+		!claimOpensFrom(
+			plan.claimKind,
+			projection.stableState,
+			plan.address.kind,
+		) ||
+		(takeOver &&
+			(plan.requiresVacancy === true || plan.claimSpecies !== 'adoption'))
+	)
 		return refusal(
 			`${plan.claimKind} cannot open from stable state ${projection.stableState}`,
 		);
@@ -323,8 +334,29 @@ export function admitOutcomeClaim(
 		const recorded = terminal.catalogueIdentity
 			? { ...plan.address, catalogueIdentity: terminal.catalogueIdentity }
 			: plan.address;
-		const identity = admitRecordedIdentity(recorded, input.liveAddress);
-		if (!identity.ok) return refusal(identity.detail);
+		if (takeOver) {
+			// The take-over replaces a record whose identity is no longer live:
+			// both identities must be present and differ.
+			if (terminal.catalogueIdentity === undefined)
+				return refusal(
+					`recorded address ${recorded.kind} ${recorded.name} has no catalogue identity`,
+				);
+			if (!sameLedgerAddress(plan.address, input.liveAddress))
+				return refusal(
+					`claim ${plan.claimId} live identity was read for another address`,
+				);
+			if (input.liveAddress.catalogueIdentity === undefined)
+				return refusal(
+					`live address ${input.liveAddress.kind} ${input.liveAddress.name} has no catalogue identity`,
+				);
+			if (admitRecordedIdentity(recorded, input.liveAddress).ok)
+				return refusal(
+					`adopt-intent for ${recorded.kind} ${recorded.name} refuses: its record is current`,
+				);
+		} else {
+			const identity = admitRecordedIdentity(recorded, input.liveAddress);
+			if (!identity.ok) return refusal(identity.detail);
+		}
 	}
 	return {
 		kind: 'admitted-outcome-claim',

@@ -25,12 +25,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type {
 	BatchUpdateIntent,
-	DeleteIntent,
-	InsertFromIntent,
+	MutationIntent as CanonicalMutationIntent,
 	InsertIntent,
 	QueryIntent,
 	UpdateIntent,
-	UpsertFromIntent,
 	UpsertIntent,
 } from '../intent-ast.js';
 
@@ -61,16 +59,8 @@ export type QueryHookContext = {
 	readonly duration?: number;
 };
 
-/** Union of all mutation intent types */
-/** Union of all mutation intent types */
-export type MutationIntent =
-	| InsertIntent
-	| InsertFromIntent
-	| UpdateIntent
-	| BatchUpdateIntent
-	| DeleteIntent
-	| UpsertIntent
-	| UpsertFromIntent;
+/** Union of all mutation intent types: the canonical union of `@dbsp/types`. */
+export type MutationIntent = CanonicalMutationIntent;
 
 /** Mutation operation types */
 export type MutationOperation =
@@ -80,7 +70,9 @@ export type MutationOperation =
 	| 'batchUpdate'
 	| 'delete'
 	| 'upsert'
-	| 'upsert_from';
+	| 'upsert_from'
+	| 'insert_select'
+	| 'upsert_select';
 
 /**
  * Context passed to mutation hooks (beforeMutation/afterMutation).
@@ -89,7 +81,8 @@ export type MutationOperation =
  * `data` holds the written values: for `insert` and `upsert` the row, or the
  * rows array when there are several; for `update` the `set` object; for
  * `batchUpdate` the rows array (match keys included); `delete`,
- * `insert_from` and `upsert_from` have no `data`. In an NQL tag mutation an
+ * `insert_from`, `upsert_from`, `insert_select` and `upsert_select` have no
+ * `data`. In an NQL tag mutation an
  * interpolated value is a `{ kind: 'param', value }` cell and a literal is the
  * plain value. A `beforeMutation` hook may change
  * only `data` and `correlationId` (see {@link BeforeMutationHook}).
@@ -694,8 +687,8 @@ export async function runBeforeMutationHooks<T>(
  * The written values (`data`) and cardinality of a mutation intent, in the
  * form `beforeMutation` hooks see them: insert and upsert give the row of a
  * one-row list (`single`) or the rows (`bulk`); update gives its `set`
- * (`single`); batchUpdate gives its rows (`bulk`); delete, insert_from and
- * upsert_from have no written values.
+ * (`single`); batchUpdate gives its rows (`bulk`); delete, insert_from,
+ * upsert_from, insert_select and upsert_select have no written values.
  */
 export function extractMutationIntentData(intent: MutationIntent): {
 	cardinality: 'single' | 'bulk';
@@ -717,7 +710,12 @@ export function extractMutationIntentData(intent: MutationIntent): {
 			data: (intent as BatchUpdateIntent).updates,
 		};
 	}
-	if (intent.type === 'insert_from' || intent.type === 'upsert_from') {
+	if (
+		intent.type === 'insert_from' ||
+		intent.type === 'upsert_from' ||
+		intent.type === 'insert_select' ||
+		intent.type === 'upsert_select'
+	) {
 		return { cardinality: 'bulk', data: undefined };
 	}
 	return { cardinality: 'single', data: undefined };

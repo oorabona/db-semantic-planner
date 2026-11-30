@@ -1,6 +1,8 @@
 import {
 	convertBigintJsReadValue,
 	type PinnedConnectionOptions,
+	type QueryIntent,
+	type WhereIntent,
 } from '@dbsp/types';
 import {
 	type Adapter,
@@ -545,7 +547,39 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 		onHookError,
 		onObserverError,
 		inTransaction,
+		issueBatchRead,
 	} as const;
+
+	/**
+	 * The read a batch-sourced insert or upsert writes (#1189): `from(batch)`
+	 * on this instance's read builder, with the recorded conditions and the
+	 * inserted columns, issued with this instance's read policy.
+	 */
+	function issueBatchRead(
+		batch: BatchValuesRef,
+		conditions: readonly WhereIntent[],
+		columns: readonly string[],
+	): QueryIntent {
+		const root = new QueryBuilderImpl<Record<string, unknown>>(
+			queryCtx,
+			batch.alias,
+			relationHints,
+		);
+		// Frozen: a beforeMutation hook sees it through the issued read.
+		root.batchValuesSource = Object.freeze({
+			data: batch.data,
+			columns: batch.columns,
+			types: batch.types,
+			alias: batch.alias,
+			ordinality: batch.ordinality,
+		});
+		let read = root.columns([...columns]) as QueryBuilderImpl<
+			Record<string, unknown>
+		>;
+		for (const condition of conditions)
+			read = read.where(condition) as QueryBuilderImpl<Record<string, unknown>>;
+		return read.buildRelationalReadIntent('insert source');
+	}
 
 	// Context bag for QueryBuilderImpl — eliminates the 12-param positional constructor
 	const queryCtx: QueryBuilderContext = {

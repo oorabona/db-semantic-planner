@@ -609,6 +609,37 @@ describe('mutation enumerable own keys contract', () => {
 			message,
 		);
 	});
+	it('checks the final bind limit of an upsert from a batch', () => {
+		// The batch binds 2 parameters, each comparison 1, the conflict set 1.
+		const where = (comparisons: number) => ({
+			kind: 'and' as const,
+			conditions: Array.from({ length: comparisons }, () => ({
+				kind: 'comparison' as const,
+				field: 'id',
+				operator: 'eq' as const,
+				value: 7,
+			})),
+		});
+		const o = orm as any;
+		const batch = o.batchValues(
+			[[1], [2]],
+			['id', 'a'],
+			['integer', 'integer'],
+		);
+		const upsertFrom = (comparisons: number) =>
+			o
+				.upsert('t')
+				.from(batch)
+				.where(where(comparisons))
+				.onConflict(['id'])
+				.doUpdate({ a: 42 })
+				.dump();
+		expect(upsertFrom(65532).parameters).toHaveLength(65535);
+		exactRefusal(
+			() => upsertFrom(65533),
+			'Invalid upsert: upsert: batch requires 65536 parameters, exceeding PostgreSQL limit 65535',
+		);
+	});
 	it('discovers only enumerable own keys', () => {
 		const row = Object.defineProperty({ a: 1 }, 'b', {
 			value: 2,

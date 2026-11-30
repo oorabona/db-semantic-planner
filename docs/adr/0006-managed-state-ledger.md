@@ -123,7 +123,7 @@ and resolves only through its own column:
 | `intent` (modify) | `managed` | `refused` | `executing` → `observed` \| `indeterminate` |
 | `retire-intent` | `managed` | `refused` | `executing` → `absent` \| `indeterminate` |
 | `readdress-intent` (paired, per closure member) | source `managed`; target `unknown` \| `absent` | `refused` on both | pair events, or `refused` on both — no `executing`, see below |
-| `adopt-intent` | `unknown` | `refused` | `adopt` (read-back, one transaction, no DDL) |
+| `adopt-intent` | `unknown`; `managed` for an index at a stale identity | `refused` | `adopt` (read-back, one transaction, no DDL) |
 
 A replacement is not a kind: it is a `retire-intent` then an `intent` (create), two claims, two
 tokens. Adoption goes through its reservation. Release is the one deliberate direct terminal:
@@ -244,6 +244,13 @@ record of its own on a managed table is recorded once at its own address by conv
 proof is its physical name plus a definition — the model's when it is declared, or, when its removal
 is planned, the entry of its table's recorded adoption declaration — and its OID is read in that
 proof. That is the stated bound for indexes recorded this way.
+
+`REINDEX … CONCURRENTLY` gives an index a new OID, so its record goes stale. Converge takes the
+index over again from `managed` with a second `adopt-intent` and `adopt`: only for an index
+address, only for the controller that recorded it, and only while the recorded and live
+identities are both present and differ. The take-over is limited to the index's name, the
+projection the chain recorded and the declaration it proves against; a table never opens a claim
+from `managed` this way, and a stale index the model no longer declares is not taken over.
 
 **A claim covers the address and everything it contains.** Children by parent hierarchy — a
 table's columns, indexes, constraints — and, for an adopted extension, its member objects. One
