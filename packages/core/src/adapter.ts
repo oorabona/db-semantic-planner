@@ -20,6 +20,7 @@ export type {
 	CompilingAdapter,
 	CreateIndexOptions,
 	DbCasing,
+	DecodedJsonColumns,
 	DropIndexOptions,
 	Dump,
 	DumpMeta,
@@ -50,6 +51,7 @@ import type {
 	AdapterCapabilities,
 	BaseAdapter,
 	CompiledQuery,
+	DecodedJsonColumns,
 	ExecutingAdapter,
 	IntrospectingAdapter,
 	RawSqlAdapter,
@@ -136,6 +138,7 @@ export function executeCompiledQueryWithMeta(
 	readonly rows: readonly unknown[];
 	readonly rowCount: number;
 	readonly command?: string;
+	readonly decodedJsonColumns?: DecodedJsonColumns;
 }> {
 	assertConnectionAvailable(adapter, operation);
 	if (typeof adapter.executeWithMeta !== 'function') {

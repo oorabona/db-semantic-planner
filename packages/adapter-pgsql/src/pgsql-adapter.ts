@@ -39,6 +39,7 @@ import type {
 	CompileOptions,
 	CteQueryIntent,
 	DbCasing,
+	DecodedJsonColumns,
 	DeleteIntent,
 	DialectCapabilities,
 	Dump,
@@ -142,7 +143,7 @@ import {
 	type IntrospectionOptions,
 	introspectWithExecutor as introspectDb,
 } from './introspection.js';
-import { isCatalogJsonTypeName } from './json-array-cells.js';
+import { decodedJsonKind, rebindReturnedCell } from './json-array-cells.js';
 import { createParamRef } from './param-ref.js';
 import type { PgPhysicalModel } from './physical-model/index.js';
 import { getPostgresqlCapabilitiesTargetVersion } from './postgresql-capabilities.js';
@@ -2028,18 +2029,20 @@ function runtimeBindingCteNode(
 			items: binding.columns.map((column, columnIndex) => {
 				const pgType = rowTypes[columnIndex];
 				const value = row[column];
-				// The driver decoded a returned json/jsonb cell into its JSON value
-				// (an array, a string, …); bind it back as JSON text, or the driver
-				// would send an array as a PostgreSQL array (#1171). This reads the
-				// value pg's default json/jsonb parsers return; an array type such as
-				// jsonb[] keeps its PostgreSQL array.
+				// The driver decoded a returned JSON cell into its JSON value; it
+				// goes back as JSON text, or the driver would send an array as a
+				// PostgreSQL array (#1171, #1181). This reads the values pg's default
+				// json/jsonb parsers return.
 				parameters.push(
-					pgType !== undefined &&
-						isCatalogJsonTypeName(pgType) &&
-						value !== null &&
-						value !== undefined
-						? JSON.stringify(value)
-						: value,
+					rebindReturnedCell(
+						binding.decodedJsonColumns === undefined
+							? 'unreported'
+							: Object.hasOwn(binding.decodedJsonColumns, column)
+								? binding.decodedJsonColumns[column]
+								: undefined,
+						pgType,
+						value,
+					),
 				);
 				const paramRef = createParamRef(nextParam++);
 				return pgType === undefined
@@ -4061,6 +4064,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		readonly rows: readonly unknown[];
 		readonly rowCount: number;
 		readonly command?: string;
+		readonly decodedJsonColumns?: DecodedJsonColumns;
 	}> {
 		this.requireConnection('execute');
 		const guardedQuery = guardCompiledQuery(query, 'execute');
@@ -4073,10 +4077,26 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const rows = returnsRowsWithoutData(guardedQuery)
 			? []
 			: this.transformResultRows(result.rows, guardedQuery);
+		// Which returned columns the driver decoded from JSON, by the key each
+		// has in `rows`: a runtime binding sends those back as JSON text.
+		// A label can be `__proto__`: the record has no prototype and takes data
+		// properties. A result without field metadata reports nothing.
+		const decodedJsonColumns: Record<string, 'json' | 'jsonArray'> =
+			Object.create(null);
+		for (const field of result.fields ?? []) {
+			const kind = decodedJsonKind(field.dataTypeID);
+			if (kind !== undefined)
+				Object.defineProperty(
+					decodedJsonColumns,
+					outputKeyMapFor(guardedQuery)?.get(field.name) ?? field.name,
+					{ value: kind, enumerable: true, writable: true, configurable: true },
+				);
+		}
 		return {
 			rows,
 			rowCount: metadata.rowCount ?? 0,
 			...(metadata.command !== undefined ? { command: metadata.command } : {}),
+			...(Array.isArray(result.fields) && { decodedJsonColumns }),
 		};
 	}
 

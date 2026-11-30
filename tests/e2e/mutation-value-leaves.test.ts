@@ -38,6 +38,16 @@ const db = schema({
 		data: { type: 'text', dbType: 'bytea', nullable: true },
 		tags: { type: 'text', dbType: 'integer[]', nullable: true },
 	},
+	jd: {
+		id: { type: 'integer', primaryKey: true },
+		dom: {
+			type: 'jsonb',
+			dbType: 'mutation_value_leaves_e2e.jd_payload',
+			nullable: true,
+		},
+		arr: { type: 'text', dbType: 'jsonb[]', nullable: true },
+		arr2: { type: 'text', dbType: 'json[]', nullable: true },
+	},
 	ev2: {
 		id: { type: 'integer', primaryKey: true },
 		ts: { type: 'timestamp', dbType: 'timestamp', nullable: true },
@@ -96,6 +106,10 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			)
 		`.execute(pool);
 		await sql`CREATE TABLE ${s}.ev2 (id int4 PRIMARY KEY, ts timestamp, j json)`.execute(
+			pool,
+		);
+		await sql`CREATE DOMAIN ${s}.jd_payload AS jsonb`.execute(pool);
+		await sql`CREATE TABLE ${s}.jd (id int4 PRIMARY KEY, dom ${s}.jd_payload, arr jsonb[], arr2 json[])`.execute(
 			pool,
 		);
 		await sql`CREATE TABLE ${s}.nt (id int4 PRIMARY KEY, n integer)`.execute(
@@ -439,6 +453,67 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 ins | select meta`.all(),
 			).toEqual([{ meta: value }]);
 		}
+	});
+
+	it('nql: a bound mutation returns the JSON of a domain and of json array columns (#1181)', async () => {
+		// A domain over jsonb: what was written is read back through the binding.
+		for (const [text, value] of [
+			['[]', []],
+			['[1,2]', [1, 2]],
+			['"a"', 'a'],
+			['"123"', '123'],
+			['{"a":[1]}', { a: [1] }],
+		] as const) {
+			await query(`TRUNCATE ${SCHEMA}.jd`);
+			expect(
+				await orm.nql`insert into jd set id = ${1}, dom = ${text} | select dom | bind ins
+ins | select dom`.all(),
+			).toEqual([{ dom: value }]);
+		}
+		for (const [column, literal, value] of [
+			['arr', '{"[1]","\\"a\\"","{\\"b\\":2}"}', [[1], 'a', { b: 2 }]],
+			['arr', '{}', []],
+			['arr', '{1,2}', [1, 2]],
+			['arr2', '{"[1]","\\"a\\""}', [[1], 'a']],
+		] as const) {
+			await query(`TRUNCATE ${SCHEMA}.jd`);
+			const rows =
+				column === 'arr'
+					? await orm.nql`insert into jd set id = ${1}, arr = ${literal} | select arr | bind ins
+ins | select arr`.all()
+					: await orm.nql`insert into jd set id = ${1}, arr2 = ${literal} | select arr2 | bind ins
+ins | select arr2`.all();
+			expect(rows).toEqual([{ [column]: value }]);
+		}
+		// A renamed output is followed by its output name; a computed output is
+		// refused by name before any statement runs.
+		await query(`TRUNCATE ${SCHEMA}.jd`);
+		expect(
+			await orm.nql`insert into jd set id = ${1}, dom = ${'[1,"a"]'} | select dom as renamed | bind ins
+ins | select renamed`.all(),
+		).toEqual([{ renamed: [1, 'a'] }]);
+		// A read binding kept across a mutation carries the same answer.
+		for (const [text, value] of [
+			['[1,2]', [1, 2]],
+			['"a"', 'a'],
+		] as const) {
+			await query(`TRUNCATE ${SCHEMA}.jd`);
+			await query(`INSERT INTO ${SCHEMA}.jd (id, dom) VALUES (1, '${text}')`);
+			expect(
+				await orm.nql`jd | select id, dom | bind src
+update jd set arr = ${'{}'} where id in (src | select id) | select id | bind upd
+src | select dom`.all(),
+			).toEqual([{ dom: value }]);
+		}
+		await query(`UPDATE ${SCHEMA}.jd SET arr = NULL`);
+		await expect(
+			orm.nql`jd | select id, json_extract(dom, ${'a'}) as inner | bind src
+update jd set arr = ${'{}'} where id in (src | select id) | select id | bind upd
+src | select inner`.all(),
+		).rejects.toThrow('unsupported snapshot shape (#186)');
+		expect(await query(`SELECT arr FROM ${SCHEMA}.jd`)).toEqual([
+			{ arr: null },
+		]);
 	});
 
 	it('json arrays: batchValues returns one row per cell', async () => {
@@ -1163,7 +1238,12 @@ describe('batchSet duplicate match check on PostgreSQL (#1178)', () => {
 					duplicateMatchCheck: true,
 				}),
 			),
-		).toEqual({ rows: [], rowCount: 2, command: 'SELECT' });
+		).toEqual({
+			rows: [],
+			rowCount: 2,
+			command: 'SELECT',
+			decodedJsonColumns: {},
+		});
 		// Only that statement: a read without columns keeps one object per row.
 		expect(await orm.select('dm_empty').all()).toEqual([{}, {}]);
 	});
