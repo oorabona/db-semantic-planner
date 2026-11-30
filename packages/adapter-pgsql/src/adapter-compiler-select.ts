@@ -50,7 +50,7 @@ import {
 	type SimplifiedPlanReport,
 } from './compiler.js';
 import { inferPgArrayType, stripArraySuffix } from './compiler-utils.js';
-import { batchTransportType, validateDbType } from './db-type.js';
+import { validateDbType } from './db-type.js';
 import { declaredColumnName } from './declared-name-resolver.js';
 import { type CompilerContext, createCompilerState } from './handlers/types.js';
 import { resolveIncludePayloadShapes } from './include-payload-shape.js';
@@ -260,41 +260,10 @@ type BatchValuesRangeFnResult = {
  * @param startParamIndex - The 1-based index for the first ParamRef ($N).
  *   FROM and JOIN callers start at `$1`; compileJoinDecision offsets join placeholders.
  */
-/**
- * The columns of a batch that feeds an INSERT or UPSERT whose transport type
- * differs from the declared one (`batchTransportType`, #1280), each with the
- * private range column that carries it uncut to the insert: `dbsp_insert_<i>`,
- * suffixed until no batch column, ordinality column or other private column
- * has the name. The public column keeps its declared cast, so a `where()` on
- * the batch sees what a batch read sees.
- */
-export function batchTransportColumns(
-	columns: readonly string[],
-	types: readonly string[],
-	ordinality: boolean | undefined,
-): ReadonlyMap<string, { readonly name: string; readonly type: string }> {
-	const taken = new Set<string>([...columns, ...(ordinality ? ['ord'] : [])]);
-	const result = new Map<string, { name: string; type: string }>();
-	columns.forEach((column, index) => {
-		const rawType = types[index];
-		if (!rawType) return;
-		const declared = rawType.endsWith('[]') ? rawType.slice(0, -2) : rawType;
-		const transport = batchTransportType(declared);
-		if (transport === declared) return;
-		let name = `dbsp_insert_${index}`;
-		for (let n = 1; taken.has(name); n++) name = `dbsp_insert_${index}_${n}`;
-		taken.add(name);
-		result.set(column, { name, type: transport });
-	});
-	return result;
-}
-
 function buildBatchValuesRangeFn(
 	bv: import('@dbsp/types').BatchValuesJoinPayload,
 	startParamIndex: number,
 	aliasOverride?: string,
-	/** Add the private uncut columns of an insert's source (batchTransportColumns). */
-	transportTypes = false,
 ): BatchValuesRangeFnResult {
 	const params: unknown[] = [];
 	let paramIdx = startParamIndex - 1;
@@ -314,7 +283,7 @@ function buildBatchValuesRangeFn(
 		if (bv.types[i]) {
 			// Explicit type provided by caller: preserve faithfully — do NOT route
 			// through mapToPgBaseType() which normalises numeric→float8, varchar→text,
-			// etc.  Strip a single trailing "[]" the user may have written (the
+			// etc.  Only strip a single trailing "[]" the user may have written (the
 			// cast layer appends exactly one "[]" via createTypeCastParamRef isArray=true),
 			// so "int4[]" → base "int4" → emits CAST($N AS int4[]) not int4[][].
 			const rawType = bv.types[i] as string;
@@ -344,35 +313,12 @@ function buildBatchValuesRangeFn(
 		return createTypeCastParamRef(paramIdx, pgBaseType, true);
 	});
 
-	// A batch that feeds an insert also carries each length-bounded column
-	// uncut, from the same parameter, under a private name the insert reads.
-	const transportColumns = transportTypes
-		? batchTransportColumns(bv.columns, bv.types, bv.ordinality)
-		: new Map<string, { name: string; type: string }>();
-	const firstParam = startParamIndex;
 	const rangeFunction = unnestRange(
 		effectiveAlias,
-		[
-			...bv.columns.map((name, index) => ({
-				name,
-				array: unnestArgs[index] as Node,
-			})),
-			...bv.columns.flatMap((column, index) => {
-				const transport = transportColumns.get(column);
-				return transport === undefined
-					? []
-					: [
-							{
-								name: transport.name,
-								array: createTypeCastParamRef(
-									firstParam + index,
-									transport.type,
-									true,
-								),
-							},
-						];
-			}),
-		],
+		bv.columns.map((name, index) => ({
+			name,
+			array: unnestArgs[index] as Node,
+		})),
 		bv.ordinality ? 'ord' : undefined,
 	);
 
@@ -1102,7 +1048,6 @@ function buildSimplifiedPlanReport(
 	plan: PlanReport,
 	allDecisions: PlanDecision[],
 	schemaName: string | undefined,
-	batchTransportTypes = false,
 ): SimplifiedPlanReport {
 	// BatchValues FROM source: the FROM clause is the batch subquery range.
 	// Build the range and record params separately so compiler.ts can
@@ -1113,8 +1058,6 @@ function buildSimplifiedPlanReport(
 				const { rangeFunction, params } = buildBatchValuesRangeFn(
 					bvFromSource,
 					1,
-					undefined,
-					batchTransportTypes,
 				);
 				return {
 					batchValuesFromNode: rangeFunction,
@@ -1408,7 +1351,6 @@ export function compileSelectEnvelope<T = unknown>(
 			planForCompilation,
 			allDecisions,
 			schemaName,
-			deps.batchTransportTypes === true,
 		);
 		simplifiedPlan = {
 			...simplifiedPlan,

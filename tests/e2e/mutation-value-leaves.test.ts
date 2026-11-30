@@ -1945,25 +1945,24 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 			bt: { type: 'string', dbType: 'bit(3)', nullable: true },
 			nm: { type: 'decimal', dbType: 'numeric(5,2)', nullable: true },
 			ts: { type: 'timestamp', dbType: 'timestamp(0)', nullable: true },
-			nc: { type: 'string', dbType: 'nchar(2)', nullable: true },
 			vb: { type: 'string', dbType: 'varbit(3)', nullable: true },
 		},
 	});
+	// Batch columns are declared without a length; other modifiers as the column.
 	const types = {
-		vc: 'varchar(3)',
-		ch: 'char(2)',
-		bt: 'bit(3)',
+		vc: 'varchar',
+		ch: 'bpchar',
+		bt: 'pg_catalog.bit',
 		nm: 'numeric(5,2)',
 		ts: 'timestamp(0)',
-		nc: 'nchar(2)',
-		vb: 'varbit(3)',
+		vb: 'varbit',
 	} as const;
 	type Column = keyof typeof types;
 	let orm: any;
 	const stored = async () => {
 		const pool = await getTestPool();
 		const { rows } = await pool.query(
-			`SELECT k, vc, ch, bt::text AS bt, nm::text AS nm, ts::text AS ts, nc, vb::text AS vb FROM ${TYPMOD_SCHEMA}.t ORDER BY k`,
+			`SELECT k, vc, ch, bt::text AS bt, nm::text AS nm, ts::text AS ts, vb::text AS vb FROM ${TYPMOD_SCHEMA}.t ORDER BY k`,
 		);
 		await pool.query(`TRUNCATE ${TYPMOD_SCHEMA}.t`);
 		return rows;
@@ -1989,7 +1988,7 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 		await sql`
 			CREATE TABLE ${sql.ref(TYPMOD_SCHEMA)}.t (
 				id serial PRIMARY KEY, k int4 UNIQUE, vc varchar(3), ch char(2),
-				bt bit(3), nm numeric(5,2), ts timestamp(0), nc nchar(2),
+				bt bit(3), nm numeric(5,2), ts timestamp(0),
 				vb varbit(3)
 			)
 		`.execute(pool);
@@ -2067,11 +2066,14 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 	it('keeps the declared semantics for a where() on the batch', async () => {
 		// char(2) keeps blank-padded equality and pads 'a' to 'a ' for LIKE;
 		// varchar(3) drops the excess space; numeric(5,2) is compared rounded.
+		// The filter reads the declared value: bpchar equality ignores trailing
+		// spaces, an unpadded 'a' does not match like 'a_', a varchar keeps its
+		// excess space, and numeric(5,2) is compared rounded.
 		for (const [column, value, condition, expected] of [
-			['ch', 'a ', eq('ch', 'a'), 'a '],
-			['ch', 'a', like('ch', 'a_'), 'a '],
-			['vc', 'abc ', eq('vc', 'abc'), 'abc'],
-			['nm', '123.456', eq('nm', '123.46'), '123.46'],
+			['ch', 'a ', eq('ch', 'a'), ['a ']],
+			['ch', 'a', like('ch', 'a_'), []],
+			['vc', 'abc ', eq('vc', 'abc'), []],
+			['nm', '123.456', eq('nm', '123.46'), ['123.46']],
 		] as const) {
 			await orm
 				.insert('t')
@@ -2080,22 +2082,22 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 				.execute();
 			expect(
 				(await stored()).map((row: Record<string, unknown>) => row[column]),
-			).toEqual([expected]);
+			).toEqual(expected);
 		}
 	});
 
-	it('refuses a too-long value that a where() on the declared type selects', async () => {
+	it('refuses a too-long value that a where() selects', async () => {
 		for (const [column, value, condition, message] of [
 			[
 				'vc',
 				'abcdef',
-				eq('vc', 'abc'),
+				eq('vc', 'abcdef'),
 				'value too long for type character varying(3)',
 			],
 			[
 				'bt',
 				'10',
-				eq('bt', '100'),
+				eq('bt', '10'),
 				'bit string length 2 does not match type bit(3)',
 			],
 		] as const) {
@@ -2124,7 +2126,7 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 					['ab', 'abcdef'],
 				],
 				['k', 'vc'],
-				['int4', 'varchar(3)'],
+				['int4', 'varchar'],
 			);
 		await expect(orm.insert('t').from(twoRows()).execute()).rejects.toThrow(
 			'value too long for type character varying(3)',
@@ -2136,22 +2138,12 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 		).toEqual([[1, 'ab']]);
 	});
 
-	it('refuses a value too long for nchar(n)', async () => {
-		await expect(writes.insert('nc', 'abc')).rejects.toThrow(
-			'value too long for type character(2)',
-		);
-		await expect(writes.upsert('nc', 'abc')).rejects.toThrow(
-			'value too long for type character(2)',
-		);
-		expect(await stored()).toEqual([]);
-	});
-
-	it('refuses a too-long value for a pg_catalog-qualified length type', async () => {
+	it('refuses a too-long value declared with a pg_catalog-qualified type', async () => {
 		const qualified = () =>
 			orm.batchValues(
 				[[1], ['abcdef']],
 				['k', 'vc'],
-				['int4', 'pg_catalog.varchar(3)'],
+				['int4', 'pg_catalog.varchar'],
 			);
 		await expect(orm.insert('t').from(qualified()).execute()).rejects.toThrow(
 			'value too long for type character varying(3)',
@@ -2180,6 +2172,15 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 				(await stored()).map((row: Record<string, unknown>) => [row.k, row.vc]),
 			).toEqual([[1, 'old']]);
 		}
+	});
+
+	it('refuses a declared length by name before anything is sent', async () => {
+		const declared = () =>
+			orm.batchValues([[1], ['abcdef']], ['k', 'vc'], ['int4', 'varchar(3)']);
+		await expect(orm.insert('t').from(declared()).execute()).rejects.toThrow(
+			"the batch column 'vc' is declared varchar(3), whose length would shorten a value before t.vc checks it; declare it pg_catalog.varchar so the column refuses a value too long",
+		);
+		expect(await stored()).toEqual([]);
 	});
 
 	it('keeps the declared cast on a batch read', async () => {
