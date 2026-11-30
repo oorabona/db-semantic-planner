@@ -140,36 +140,35 @@ const ARRAY_SUFFIX = /\[\s*\]\s*$/;
 
 /**
  * The parameter a runtime binding sends for a cell a statement returned
- * (#1171, #1181). The driver decodes a json/jsonb cell into its JSON value and
- * a json[]/jsonb[] cell into an array of JSON values; sent back unchanged, a
- * JavaScript array would travel as a PostgreSQL array literal. So:
+ * (#1171, #1181), decided on the cast type alone. The driver decodes a
+ * json/jsonb cell into its JSON value and a json[]/jsonb[] cell into an array
+ * of JSON values; sent back unchanged, a JavaScript array would travel as a
+ * PostgreSQL array literal. So:
  *
  * - under the catalog json/jsonb type, the value goes back as its JSON text;
- * - under `json[]`/`jsonb[]`, each element of the returned array goes back as
- *   its JSON text;
- * - under another declared type of a column whose logical type is json/jsonb
- *   (a domain), a returned JavaScript array goes back as its JSON text. Other
- *   values keep the form the driver gave them: the model does not say whether
- *   that type decodes a JSON string.
+ * - under `json[]`/`jsonb[]`, each element of a returned plain array goes back
+ *   as its JSON text. A JSON `null` element and an SQL NULL element are the
+ *   same `null` once decoded: both go back as NULL.
+ *
+ * Any other declared type (a domain, a custom type) keeps the value the
+ * driver returned: the cast type does not say whether that type stores JSON,
+ * and a custom parser's value (an object with `toPostgres`) serialises itself.
  */
 export function rebindReturnedCell(
 	pgType: string | undefined,
-	logicalType: string | undefined,
 	value: unknown,
 ): unknown {
 	if (pgType === undefined || value === null || value === undefined)
 		return value;
 	if (isCatalogJsonTypeName(pgType)) return JSON.stringify(value);
-	if (ARRAY_SUFFIX.test(pgType)) {
-		if (!isCatalogJsonTypeName(pgType.replace(ARRAY_SUFFIX, ''))) return value;
-		return Array.isArray(value)
-			? value.map((item) =>
-					item === null || item === undefined ? null : JSON.stringify(item),
-				)
-			: value;
-	}
-	return (logicalType === 'json' || logicalType === 'jsonb') &&
-		Array.isArray(value)
-		? JSON.stringify(value)
-		: value;
+	if (
+		!ARRAY_SUFFIX.test(pgType) ||
+		!isCatalogJsonTypeName(pgType.replace(ARRAY_SUFFIX, '')) ||
+		!Array.isArray(value) ||
+		Object.getPrototypeOf(value) !== Array.prototype
+	)
+		return value;
+	return value.map((item) =>
+		item === null || item === undefined ? null : JSON.stringify(item),
+	);
 }

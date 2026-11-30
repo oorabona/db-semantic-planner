@@ -868,57 +868,70 @@ describe('NQL bind CTE identifier injection defense', () => {
 		]);
 	});
 
-	it('rebinds returned JSON of a domain and of a json array column (#1181)', () => {
+	it('rebinds each element of a returned json array column as JSON text (#1181)', () => {
+		class Tagged extends Array<unknown> {
+			toPostgres(): string {
+				return '{}';
+			}
+		}
+		const tagged = new Tagged();
 		const docs = schema({
 			docs: {
 				id: { type: 'integer', primaryKey: true },
+				jb: { type: 'text', dbType: 'jsonb[]', nullable: true },
+				j: { type: 'text', dbType: 'json[]', nullable: true },
 				dom: { type: 'jsonb', dbType: 'app.payload', nullable: true },
-				arr: { type: 'text', dbType: 'jsonb[]', nullable: true },
-				txt: { type: 'json', dbType: 'text', nullable: true },
+				ints: { type: 'text', dbType: 'integer[]', nullable: true },
 			},
 		}).model;
 		const compiled = compile(
-			'insert into docs set id = 1 | select dom, arr, txt | bind ins\nins | select dom, arr, txt',
+			'insert into docs set id = 1 | select jb, j, dom, ints | bind ins\nins | select jb, j, dom, ints',
 			docs,
 		);
 		if (!compiled.success || !compiled.ast)
 			throw new Error('NQL compilation failed');
-		const bundle = (
-			rows: readonly Record<string, unknown>[],
-		): CompiledNqlQuery => ({
-			...(compiled.ast as CompiledNqlQuery),
-			runtimeBindings: new Map([
-				['ins', { columns: ['dom', 'arr', 'txt'], rows }],
-			]),
-		});
 		const result = createPgCompileOnlyAdapter().compile(
-			bundle([
-				{ dom: [], arr: [[1], 'a', null, { b: 2 }], txt: '[1,2]' },
-				{ dom: [1, 2], arr: [], txt: 'a' },
-				{ dom: { a: [1] }, arr: null, txt: null },
-				{ dom: 'a', arr: [5], txt: null },
-			]),
+			{
+				...compiled.ast,
+				runtimeBindings: new Map([
+					[
+						'ins',
+						{
+							columns: ['jb', 'j', 'dom', 'ints'],
+							rows: [
+								{
+									jb: [[1], 'a', null, { b: 2 }],
+									j: [5, 'x'],
+									dom: [1, 2],
+									ints: [1, 2],
+								},
+								{ jb: [], j: null, dom: 'a', ints: null },
+								{ jb: tagged, j: [], dom: null, ints: [] },
+							],
+						},
+					],
+				]),
+			} as CompiledNqlQuery,
 			{ model: docs },
 		);
 
 		expect(result.parameters).toEqual([
-			// A returned JavaScript array of a json domain goes back as JSON text.
-			'[]',
-			// Each element of a jsonb[] goes back as its JSON text.
 			['[1]', '"a"', null, '{"b":2}'],
-			// A text column declared json keeps the string it returned.
-			'[1,2]',
-			'[1,2]',
+			['5', '"x"'],
+			// A type the cast does not name as JSON keeps what the driver returned.
+			[1, 2],
+			[1, 2],
 			[],
-			'a',
-			// Other values of the domain keep the form the driver gave them.
-			{ a: [1] },
-			null,
 			null,
 			'a',
-			['5'],
 			null,
+			tagged,
+			[],
+			null,
+			[],
 		]);
+		// A custom parser's value is passed as the same instance.
+		expect(result.parameters[8]).toBe(tagged);
 	});
 
 	it('anchors read snapshot runtime bindings on the binding query source table', () => {

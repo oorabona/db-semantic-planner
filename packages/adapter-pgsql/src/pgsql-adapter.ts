@@ -2012,7 +2012,6 @@ function runtimeBindingCteNode(
 	cteColumns: readonly string[],
 	anchor: SelectStmt,
 	rowTypes: readonly (string | undefined)[],
-	modelTypes?: readonly (string | undefined)[],
 ): RuntimeBindingCte {
 	const header = { columns: cteColumns };
 	if (binding.rows.length === 0) {
@@ -2033,14 +2032,7 @@ function runtimeBindingCteNode(
 				// goes back as JSON text, or the driver would send an array as a
 				// PostgreSQL array (#1171, #1181). This reads the values pg's default
 				// json/jsonb parsers return.
-				const info = binding.columnTypes?.[column];
-				parameters.push(
-					rebindReturnedCell(
-						pgType,
-						info?.kind === 'column' ? info.type : modelTypes?.[columnIndex],
-						value,
-					),
-				);
+				parameters.push(rebindReturnedCell(pgType, value));
 				const paramRef = createParamRef(nextParam++);
 				return pgType === undefined
 					? paramRef
@@ -2102,7 +2094,6 @@ function compileNqlRuntimeBindingCteWithPgTypes(
 	cteName: string,
 	cteColumns: readonly string[],
 	pgTypes: readonly (string | undefined)[],
-	modelTypes?: readonly (string | undefined)[],
 ): RuntimeBindingCte {
 	const nullConstant: Node = { A_Const: { isnull: true } };
 	const anchor: SelectStmt = {
@@ -2129,7 +2120,6 @@ function compileNqlRuntimeBindingCteWithPgTypes(
 		cteColumns,
 		anchor,
 		pgTypes,
-		modelTypes,
 	);
 }
 
@@ -2217,17 +2207,6 @@ function compileNqlRuntimeBindingCte(
 			schemaName,
 		);
 	}
-	// The logical type of each column, for the rebinding of returned JSON.
-	const modelTable =
-		model === undefined || sourceTable === undefined
-			? undefined
-			: findRuntimeBindingSourceTable(model, sourceTable);
-	const modelTypes = binding.columns.map(
-		(column) =>
-			modelTable?.columns.find(
-				(candidate) => candidate.name === sourceColumnFor(column),
-			)?.type,
-	);
 	const declaredOutputPgTypes = resolveRuntimeBindingDeclaredOutputColumnTypes(
 		name,
 		binding,
@@ -2242,7 +2221,6 @@ function compileNqlRuntimeBindingCte(
 			cteName,
 			emittedColumnNames,
 			declaredOutputPgTypes,
-			modelTypes,
 		);
 	}
 
@@ -2303,7 +2281,6 @@ function compileNqlRuntimeBindingCte(
 		emittedColumnNames,
 		anchor,
 		columnTypes,
-		modelTypes,
 	);
 }
 
