@@ -6,6 +6,7 @@ import {
 	convergePg,
 	createPgPhysicalModel,
 	escapeDiagnosticText,
+	type PgConvergeLedgerMaintenance,
 	type PgConvergeRefusal,
 	PgConvergeRefusalError,
 	type PgConvergeResult,
@@ -27,7 +28,7 @@ export interface MigrateOptions {
 }
 
 export const MIGRATE_OUTCOME_CONTRACT = [
-	['no-drift', 0, 'database matches declaration'],
+	['no-drift', 0, 'no schema change to apply; see ledgerMaintenance'],
 	[
 		'applied',
 		0,
@@ -120,6 +121,8 @@ export interface MigrateResult {
 	readonly schema: string;
 	readonly schemaFile: string;
 	readonly applied?: readonly string[];
+	/** Index records re-recorded or left unproved beside the plan (apply only). */
+	readonly ledgerMaintenance?: PgConvergeLedgerMaintenance;
 	readonly completedStepKeys?: readonly string[];
 	readonly notStartedStepKeys?: readonly string[];
 	readonly detail?: string;
@@ -176,6 +179,9 @@ function resultForConverge(
 				schema,
 				schemaFile,
 				applied: result.applied,
+				...(result.ledgerMaintenance === undefined
+					? {}
+					: { ledgerMaintenance: result.ledgerMaintenance }),
 			};
 		case 'partially-applied':
 			return {
@@ -186,6 +192,9 @@ function resultForConverge(
 				completedStepKeys: result.completedStepKeys,
 				notStartedStepKeys: result.notStartedStepKeys,
 				detail: result.detail,
+				...(result.ledgerMaintenance === undefined
+					? {}
+					: { ledgerMaintenance: result.ledgerMaintenance }),
 			};
 		case 'transport-ambiguous':
 			return {
@@ -347,14 +356,52 @@ function redactDiagnostic(value: string, db: string): string {
 		.reduce((text, entry) => text.replaceAll(entry, '<redacted>'), value);
 }
 
+function redactedMaintenance(
+	maintenance: PgConvergeLedgerMaintenance,
+	db: string,
+): PgConvergeLedgerMaintenance {
+	return {
+		...maintenance,
+		unprovedIndexes: maintenance.unprovedIndexes.map((entry) => ({
+			...entry,
+			reason: redactDiagnostic(entry.reason, db),
+		})),
+	};
+}
+
 function redactedConvergeResult(
 	result: PgConvergeResult,
 	db: string,
 ): PgConvergeResult {
-	return result.kind === 'partially-applied' ||
-		result.kind === 'transport-ambiguous'
-		? { ...result, detail: redactDiagnostic(result.detail, db) }
-		: result;
+	const detailed =
+		result.kind === 'partially-applied' || result.kind === 'transport-ambiguous'
+			? { ...result, detail: redactDiagnostic(result.detail, db) }
+			: result;
+	return 'ledgerMaintenance' in detailed &&
+		detailed.ledgerMaintenance !== undefined
+		? {
+				...detailed,
+				ledgerMaintenance: redactedMaintenance(detailed.ledgerMaintenance, db),
+			}
+		: detailed;
+}
+
+/** The text lines of the index records an apply re-recorded or left unproved. */
+function maintenanceLines(
+	maintenance: PgConvergeLedgerMaintenance | undefined,
+	diagnostic: (value: string) => string,
+): readonly string[] {
+	if (maintenance === undefined) return [];
+	return [
+		...maintenance.rerecordedIndexes.map(
+			(entry) =>
+				`re-recorded index ${diagnostic(entry.index)} on ${diagnostic(entry.table)}`,
+		),
+		...maintenance.unprovedIndexes.map(
+			(entry) =>
+				`not re-recorded index ${diagnostic(entry.index)} on ${diagnostic(entry.table)}: ${diagnostic(entry.reason)}`,
+		),
+	];
 }
 
 function redactedResult(result: MigrateResult, db: string): MigrateResult {
@@ -372,6 +419,11 @@ function redactedResult(result: MigrateResult, db: string): MigrateResult {
 		...(result.result === undefined
 			? {}
 			: { result: redactedConvergeResult(result.result, db) }),
+		...(result.ledgerMaintenance === undefined
+			? {}
+			: {
+					ledgerMaintenance: redactedMaintenance(result.ledgerMaintenance, db),
+				}),
 	};
 }
 
@@ -393,6 +445,7 @@ export function formatMigrateHuman(result: MigrateResult, db: string): string {
 		lines.push(`completed: ${stepKeys(safe.completedStepKeys)}`);
 		lines.push(`not started: ${stepKeys(safe.notStartedStepKeys)}`);
 	}
+	lines.push(...maintenanceLines(safe.ledgerMaintenance, diagnostic));
 	if (safe.detail !== undefined) lines.push(diagnostic(safe.detail));
 	if (safe.changes?.length)
 		for (const change of safe.changes)
@@ -427,6 +480,10 @@ export function formatMigrateHuman(result: MigrateResult, db: string): string {
 		if ('applied' in safe.result && safe.result.applied.length)
 			for (const applied of safe.result.applied)
 				lines.push(diagnostic(applied));
+		if ('ledgerMaintenance' in safe.result)
+			lines.push(
+				...maintenanceLines(safe.result.ledgerMaintenance, diagnostic),
+			);
 	}
 	if (safe.error !== undefined) lines.push(diagnostic(safe.error));
 	if (safe.cleanupError !== undefined)

@@ -30,18 +30,23 @@ import type {
 import { canonicalResourceParent } from '@dbsp/types';
 import {
 	observePgIndex,
+	type PgIndexDefinitionProjection,
 	type PgIndexDefinitionProof,
 	pgIndexDefinitionText,
 	provePgIndexDefinition,
 } from '../ddl/index-definition-proof.js';
 import { canonicalDesiredModelOf, pgsqlSurfaceKey } from '../ddl/live-diff.js';
+import { generatedPostconditionForChange } from '../ddl/managed-step-manifest.js';
 import {
 	indexComparisonKey,
 	type SchemaChange,
 	type SchemaDiff,
 } from '../ddl/schema-diff.js';
 import { readPgCatalogueIdentity } from './catalogue-identity.js';
-import { readPgLedgerAddressChain } from './chain-reader.js';
+import {
+	pgLedgerEventTable,
+	readPgLedgerAddressChain,
+} from './chain-reader.js';
 import type { TransitionJournalQueryable } from './journal.js';
 
 type Queryable = TransitionJournalQueryable;
@@ -80,6 +85,30 @@ export interface PlannedIndexRemoval {
 	readonly definition: string;
 }
 
+/** A declared index whose managed record names an OID that is no longer live. */
+export interface StaleIndexCandidate {
+	readonly table: string;
+	readonly name: string;
+	readonly recordedOid: string;
+}
+
+/** A re-record of a declared index whose recorded identity went stale. */
+export interface PlannedIndexReRecord extends PlannedIndexAdoption {
+	readonly declaration: LedgerPayload;
+	readonly recordedOid: string;
+	/** The chain's last observed payload, compared again under the locks. */
+	readonly recordedObservation: LedgerPayload | undefined;
+}
+
+export interface ConvergeIndexListEntry {
+	readonly table: string;
+	readonly index: string;
+}
+
+export interface ConvergeUnprovedIndex extends ConvergeIndexListEntry {
+	readonly reason: string;
+}
+
 export interface ConvergeIndexPlan {
 	/** Drop-case adoptions chosen by the removal planning. */
 	readonly adoptions: readonly PlannedIndexAdoption[];
@@ -97,7 +126,146 @@ const REASON = {
 	absent: 'no live index has its name any more',
 	differs:
 		'its definition differs from the one recorded when the table was adopted',
+	stale:
+		'its recorded identity is stale (the index was reindexed); declare the index again, converge, then remove the declaration',
 } as const;
+
+/** Why a stale declared index is not re-recorded. */
+const UNPROVED = {
+	differsFromDeclaration: 'its definition differs from its declaration',
+	noLongerBuilds: 'its definition no longer builds on the table',
+	invalid: REASON.invalid,
+	differsFromRecord: 'its definition differs from the one recorded',
+	incomplete: 'its recorded projection is incomplete',
+} as const;
+
+/** Orders index work and lists by table, then index name, by code unit. */
+export function compareIndexEntries(
+	left: { readonly table: string; readonly name: string },
+	right: { readonly table: string; readonly name: string },
+): number {
+	if (left.table !== right.table) return left.table < right.table ? -1 : 1;
+	if (left.name === right.name) return 0;
+	return left.name < right.name ? -1 : 1;
+}
+
+/**
+ * Index addresses of the given tables whose ledger terminal records an OID
+ * other than the live index of that name on that table. One statement; an
+ * absent live index or a terminal without an OID is never stale.
+ */
+export async function readStaleIndexCandidates(
+	executor: Queryable,
+	database: string,
+	schema: string,
+	tables: readonly string[],
+): Promise<readonly StaleIndexCandidate[]> {
+	if (tables.length === 0) return [];
+	const events = pgLedgerEventTable(home(schema));
+	const rows = (
+		await executor.query(
+			`SELECT event.address_parent ->> 'name' AS table_name, event.address_name AS index_name, event.catalogue_identity -> 'value' ->> 'oid' AS recorded_oid FROM ${events} event JOIN pg_catalog.pg_namespace namespace ON namespace.nspname = event.address_schema JOIN pg_catalog.pg_class relation ON relation.relnamespace = namespace.oid AND relation.relname = event.address_parent ->> 'name' AND relation.relkind IN ('r', 'p') JOIN pg_catalog.pg_index index_meta ON index_meta.indrelid = relation.oid JOIN pg_catalog.pg_class live ON live.oid = index_meta.indexrelid AND live.relname = event.address_name WHERE event.address_engine = 'postgresql' AND event.address_database = $1 AND event.address_schema = $2 AND event.address_kind = 'index' AND event.address_parent ->> 'kind' = 'table' AND event.address_parent ->> 'name' = ANY($3::text[]) AND event.catalogue_identity -> 'value' ->> 'oid' IS NOT NULL AND event.catalogue_identity -> 'value' ->> 'oid' <> live.oid::text AND NOT EXISTS (SELECT 1 FROM ${events} successor WHERE successor.address_engine = event.address_engine AND successor.address_database = event.address_database AND successor.address_schema = event.address_schema AND successor.address_parent = event.address_parent AND successor.address_kind = event.address_kind AND successor.address_name = event.address_name AND successor.predecessor = event.event_id)`,
+			[database, schema, [...tables]],
+		)
+	).rows;
+	return rows
+		.map((row) => ({
+			table: String(row.table_name),
+			name: String(row.index_name),
+			recordedOid: String(row.recorded_oid),
+		}))
+		.sort(compareIndexEntries);
+}
+
+/** The keys both record formats hold, `constraintOwned` aside. */
+const COMMON_RECORDED_FIELDS = [
+	'live',
+	'ready',
+	'valid',
+	'method',
+	'unique',
+	'primary',
+	'exclusion',
+	'immediate',
+	'opclasses',
+	'predicate',
+	'keyColumns',
+	'keyOptions',
+	'reloptions',
+	'includeColumns',
+	'keyDefinitions',
+	'nullsNotDistinct',
+] as const;
+const RICH_ONLY_FIELDS = [
+	'collationOids',
+	'opclassOids',
+	'opclassOptions',
+] as const;
+
+/**
+ * Compare a recorded index observation with a live projection on the fields
+ * the record holds. A thin record (written by the generated postcondition
+ * reader) holds no rich-only field and its `constraintOwned` counts any
+ * constraint kind, so it is not compared; a rich record holds all three.
+ * Address coordinates and `replicaIdentity` are never compared.
+ */
+export function compareRecordedIndexProjection(
+	recorded: LedgerPayload | undefined,
+	live: PgIndexDefinitionProjection,
+): 'agrees' | 'disagrees' | 'incomplete' {
+	const value = recorded?.value as
+		| { readonly projection?: unknown }
+		| undefined;
+	const projection = value?.projection;
+	if (
+		projection === null ||
+		typeof projection !== 'object' ||
+		Array.isArray(projection)
+	)
+		return 'incomplete';
+	const fields = projection as Record<string, unknown>;
+	const rich = RICH_ONLY_FIELDS.filter((field) => field in fields).length;
+	const compared: readonly (keyof PgIndexDefinitionProjection)[] =
+		rich === 0
+			? COMMON_RECORDED_FIELDS
+			: [...COMMON_RECORDED_FIELDS, 'constraintOwned', ...RICH_ONLY_FIELDS];
+	const required =
+		rich === 0 ? [...compared, 'constraintOwned' as const] : compared;
+	if (!required.every((field) => field in fields)) return 'incomplete';
+	const canonical = (field: string, item: unknown) =>
+		canonicalJson(
+			(field === 'reloptions' && Array.isArray(item)
+				? [...item].map(String).sort()
+				: item) as never,
+		);
+	return compared.every(
+		(field) =>
+			canonical(field, fields[field]) === canonical(field, live[field]),
+	)
+		? 'agrees'
+		: 'disagrees';
+}
+
+/** The v3 declaration a re-record writes: converge's create_index postcondition. */
+function reRecordDeclaration(
+	schema: string,
+	table: string,
+	index: IndexIR,
+): LedgerPayload {
+	const declaration = generatedPostconditionForChange({
+		change: {
+			kind: 'create_index',
+			table,
+			destructive: false,
+			details: `Re-record index ${index.name}`,
+			meta: { index },
+		},
+		schema,
+	});
+	if (declaration === undefined)
+		throw new Error(`no generated postcondition for index ${index.name}`);
+	return declaration;
+}
 
 function tableAddress(
 	database: string,
@@ -259,6 +427,8 @@ export async function planConvergeIndexWork(input: {
 	readonly ownedIndexKeys: ReadonlySet<string>;
 	/** Tables an adoption step of this call adopts. */
 	readonly adoptedTables: ReadonlySet<string>;
+	/** `removalKey`s of the stale candidates this call read. */
+	readonly staleIndexes: ReadonlySet<string>;
 	readonly refuse: ConvergeIndexRefusal;
 }): Promise<ConvergeIndexPlan> {
 	const { client, database, schema, model } = input;
@@ -359,7 +529,16 @@ export async function planConvergeIndexWork(input: {
 				);
 			if (chain.terminalMember?.eventKind === 'released')
 				throw unmanaged(REASON.released);
-			if (chain.events.length !== 0) throw unmanaged();
+			if (chain.events.length !== 0) {
+				const projected = projectLedgerChain(chain);
+				throw unmanaged(
+					input.staleIndexes.has(removalKey(table, name)) &&
+						projected.kind === 'projected-ledger-chain' &&
+						projected.stableState === 'managed'
+						? REASON.stale
+						: undefined,
+				);
+			}
 			const recorded = await recordedAdoptionIndexes(
 				client,
 				schema,
@@ -464,12 +643,31 @@ function hiddenDefinitionDifference(
 		.join(', ');
 }
 
+/** What the declared walk plans and reports. */
+export interface DeclaredIndexWork {
+	/** Backfill and drop-case adoptions, sorted. */
+	readonly adoptions: readonly PlannedIndexAdoption[];
+	/** Apply: re-records of stale declared indexes, sorted. */
+	readonly reRecords: readonly PlannedIndexReRecord[];
+	/** Check: stale declared indexes it would re-record, sorted. */
+	readonly stale: readonly ConvergeIndexListEntry[];
+	/** Apply: stale declared indexes it does not re-record, sorted. */
+	readonly unproved: readonly ConvergeUnprovedIndex[];
+}
+
 /**
  * D2a: declared, unowned, valid indexes on managed tables with no ledger event
  * of their own whose definition proof matches the model. Runs after the
  * existing table guards, so an absent or unmanaged table refuses first. The
  * first such index whose proof differs only in fields the comparison cannot
  * see refuses the call.
+ *
+ * The same walk plans the re-record of a declared index whose managed record
+ * names a stale OID, on a table managed under its live identity and not adopted
+ * by this call. Check lists it on its stale OID alone. Apply proves it against
+ * its declaration, then against its recorded projection, then builds its
+ * declaration; an index that fails one of these is listed with the reason, and
+ * one that differs from its declaration only in a hidden field refuses.
  */
 export async function planDeclaredIndexAdoptions(input: {
 	readonly client: Queryable;
@@ -481,10 +679,22 @@ export async function planDeclaredIndexAdoptions(input: {
 	readonly createdTables: ReadonlySet<string>;
 	/** Adoptions the removal planning already chose; returned merged and sorted. */
 	readonly dropAdoptions: readonly PlannedIndexAdoption[];
+	/** The stale candidates this call read, by `removalKey`. */
+	readonly staleIndexes: ReadonlyMap<string, StaleIndexCandidate>;
+	readonly check: boolean;
 	readonly refuse: ConvergeIndexRefusal;
-}): Promise<readonly PlannedIndexAdoption[]> {
+}): Promise<DeclaredIndexWork> {
 	const { client, database, schema, model } = input;
 	const declaredAdoptions: PlannedIndexAdoption[] = [];
+	const reRecords: PlannedIndexReRecord[] = [];
+	const stale: ConvergeIndexListEntry[] = [];
+	const unproved: ConvergeUnprovedIndex[] = [];
+	const hiddenRefusal = (name: string, table: string, hidden: string) =>
+		input.refuse(
+			'unsupported-change',
+			[],
+			`converge refuses index ${text(name)} on ${text(table)}: its live definition differs from its declaration in ${hidden}; recreate it as declared`,
+		);
 	for (const table of model.tables.values()) {
 		if (input.createdTables.has(table.name)) continue;
 		const candidates = table.indexes.filter(
@@ -494,8 +704,9 @@ export async function planDeclaredIndexAdoptions(input: {
 				!input.ownedIndexKeys.has(ownedKey(table.name, index.name)),
 		);
 		if (candidates.length === 0) continue;
+		const adoptedHere = input.adoptedTables.has(table.name);
 		const managed =
-			input.adoptedTables.has(table.name) ||
+			adoptedHere ||
 			(await managedUnderLiveIdentity(
 				client,
 				schema,
@@ -505,9 +716,82 @@ export async function planDeclaredIndexAdoptions(input: {
 		const facts = await liveIndexFacts(client, schema, table.name);
 		for (const index of candidates) {
 			const name = index.name as string;
+			const address = pgIndexAddress(database, schema, table.name, name);
+			const candidate = adoptedHere
+				? undefined
+				: input.staleIndexes.get(removalKey(table.name, name));
+			if (candidate !== undefined) {
+				const chain = await readPgLedgerAddressChain(
+					client,
+					home(schema),
+					address,
+				);
+				const projected = projectLedgerChain(chain);
+				if (
+					projected.kind === 'projected-ledger-chain' &&
+					projected.stableState === 'managed'
+				) {
+					const entry = { table: table.name, index: name };
+					if (input.check) {
+						stale.push(entry);
+						continue;
+					}
+					const unprove = (reason: string) =>
+						unproved.push({ ...entry, reason });
+					const proof = await provePgIndexDefinition(client, {
+						schema,
+						table: table.name,
+						name,
+						expected: index,
+					});
+					if (proof.kind === 'absent') continue;
+					const hidden = hiddenDefinitionDifference(proof);
+					if (hidden !== undefined)
+						throw hiddenRefusal(name, table.name, hidden);
+					if (proof.kind === 'invalid') {
+						unprove(UNPROVED.invalid);
+						continue;
+					}
+					if (proof.kind === 'no-longer-applies') {
+						unprove(UNPROVED.noLongerBuilds);
+						continue;
+					}
+					if (proof.kind !== 'match') {
+						unprove(UNPROVED.differsFromDeclaration);
+						continue;
+					}
+					const recorded = compareRecordedIndexProjection(
+						projected.observation,
+						proof.projection,
+					);
+					if (recorded !== 'agrees') {
+						unprove(
+							recorded === 'incomplete'
+								? UNPROVED.incomplete
+								: UNPROVED.differsFromRecord,
+						);
+						continue;
+					}
+					let declaration: LedgerPayload;
+					try {
+						declaration = reRecordDeclaration(schema, table.name, index);
+					} catch (error) {
+						unprove(error instanceof Error ? error.message : String(error));
+						continue;
+					}
+					reRecords.push({
+						table: table.name,
+						index,
+						address,
+						declaration,
+						recordedOid: candidate.recordedOid,
+						recordedObservation: projected.observation,
+					});
+					continue;
+				}
+			}
 			const live = facts.get(name);
 			if (!live?.usable) continue;
-			const address = pgIndexAddress(database, schema, table.name, name);
 			const chain = await readPgLedgerAddressChain(
 				client,
 				home(schema),
@@ -521,25 +805,30 @@ export async function planDeclaredIndexAdoptions(input: {
 				expected: index,
 			});
 			const hidden = hiddenDefinitionDifference(proof);
-			if (hidden !== undefined)
-				throw input.refuse(
-					'unsupported-change',
-					[],
-					`converge refuses index ${text(name)} on ${text(table.name)}: its live definition differs from its declaration in ${hidden}; recreate it as declared`,
-				);
+			if (hidden !== undefined) throw hiddenRefusal(name, table.name, hidden);
 			if (proof.kind !== 'match') continue;
 			declaredAdoptions.push({ table: table.name, index, address });
 		}
 	}
-	return [...declaredAdoptions, ...input.dropAdoptions].sort((left, right) =>
-		left.table === right.table
-			? left.address.name < right.address.name
-				? -1
-				: 1
-			: left.table < right.table
-				? -1
-				: 1,
-	);
+	const byAddress = (left: PlannedIndexAdoption, right: PlannedIndexAdoption) =>
+		compareIndexEntries(
+			{ table: left.table, name: left.address.name },
+			{ table: right.table, name: right.address.name },
+		);
+	const byEntry = (
+		left: ConvergeIndexListEntry,
+		right: ConvergeIndexListEntry,
+	) =>
+		compareIndexEntries(
+			{ table: left.table, name: left.index },
+			{ table: right.table, name: right.index },
+		);
+	return {
+		adoptions: [...declaredAdoptions, ...input.dropAdoptions].sort(byAddress),
+		reRecords: reRecords.sort(byAddress),
+		stale: stale.sort(byEntry),
+		unproved: unproved.sort(byEntry),
+	};
 }
 
 async function firstTwinFailure(
@@ -583,8 +872,50 @@ function observedIndexPayload(name: string, projection: object): LedgerPayload {
 export function convergeIndexOperations(input: {
 	readonly schema: string;
 	readonly removals: ReadonlyMap<string, PlannedIndexRemoval>;
+	/** Re-records, by step key. */
+	readonly reRecords?: ReadonlyMap<string, PlannedIndexReRecord>;
 }) {
+	const reRecords = input.reRecords ?? new Map<string, PlannedIndexReRecord>();
+	/** The whole projection each re-record's proof observed, by step key. */
+	const provedDefinitions = new Map<string, string>();
 	return {
+		reRecords,
+		observeIndex: async (executor: Queryable, address: LedgerAddress) => {
+			const parent = address.parent;
+			if (parent?.kind !== 'table') return undefined;
+			const observed = await observePgIndex(executor, {
+				schema: input.schema,
+				table: parent.name,
+				name: address.name,
+			});
+			return observed === undefined
+				? undefined
+				: {
+						oid: observed.oid,
+						observed: observedIndexPayload(address.name, observed.projection),
+					};
+		},
+		confirmReRecord: async (
+			executor: Queryable,
+			step: NormalizedManagedStep,
+			proof: { readonly oid: string },
+		): Promise<string | undefined> => {
+			const address = step.address;
+			const parent = address?.parent;
+			if (!address || parent?.kind !== 'table')
+				return 'the step carries no index address';
+			const observed = await observePgIndex(executor, {
+				schema: input.schema,
+				table: parent.name,
+				name: address.name,
+			});
+			return observed !== undefined &&
+				observed.oid === proof.oid &&
+				JSON.stringify(observed.projection) ===
+					provedDefinitions.get(step.stepKey)
+				? undefined
+				: 'its identity changed after its proof';
+		},
 		proveAdoption: async (
 			executor: Queryable,
 			step: NormalizedManagedStep,
@@ -609,6 +940,35 @@ export function convergeIndexOperations(input: {
 				expected: lifecycle.shape,
 				relationOid: parentRelationOid,
 			});
+			const reRecord = reRecords.get(step.stepKey);
+			if (reRecord !== undefined) {
+				// (b) against the declaration, then (a) on the same observation.
+				if (proof.kind !== 'match')
+					return {
+						kind: 'refused' as const,
+						reason:
+							proof.kind === 'invalid'
+								? UNPROVED.invalid
+								: proof.kind === 'no-longer-applies'
+									? UNPROVED.noLongerBuilds
+									: proof.kind === 'absent'
+										? REASON.absent
+										: UNPROVED.differsFromDeclaration,
+					};
+				const recorded = compareRecordedIndexProjection(
+					reRecord.recordedObservation,
+					proof.projection,
+				);
+				if (recorded !== 'agrees')
+					return {
+						kind: 'refused' as const,
+						reason:
+							recorded === 'incomplete'
+								? UNPROVED.incomplete
+								: UNPROVED.differsFromRecord,
+					};
+				provedDefinitions.set(step.stepKey, JSON.stringify(proof.projection));
+			}
 			if (proof.kind !== 'match')
 				return {
 					kind: 'refused' as const,

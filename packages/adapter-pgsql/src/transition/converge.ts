@@ -66,6 +66,7 @@ import {
 	convergeIndexOperations,
 	planConvergeIndexWork,
 	planDeclaredIndexAdoptions,
+	readStaleIndexCandidates,
 	removalKey,
 } from './converge-index-plan.js';
 import { classifyPgDatabaseWritability } from './database-writability.js';
@@ -274,14 +275,48 @@ async function refuseForLiveReservations(
 	);
 }
 
+/**
+ * Ledger upkeep an apply did beside its plan: indexes whose recorded identity
+ * went stale (after `REINDEX … CONCURRENTLY`) and were re-recorded, and those
+ * it did not re-record, with the reason. Present only when a list is non-empty.
+ */
+export interface PgConvergeLedgerMaintenance {
+	readonly rerecordedIndexes: readonly {
+		readonly table: string;
+		readonly index: string;
+	}[];
+	readonly unprovedIndexes: readonly {
+		readonly table: string;
+		readonly index: string;
+		readonly reason: string;
+	}[];
+}
+
+/** The stale index records a check found; apply would try to re-record them. */
+export interface PgConvergeCheckLedgerMaintenance {
+	readonly staleIndexRecords: readonly {
+		readonly table: string;
+		readonly index: string;
+	}[];
+}
+
 export type PgConvergeResult =
-	| { readonly kind: 'no-drift'; readonly applied: readonly string[] }
-	| { readonly kind: 'applied'; readonly applied: readonly string[] }
+	| {
+			readonly kind: 'no-drift';
+			readonly applied: readonly string[];
+			readonly ledgerMaintenance?: PgConvergeLedgerMaintenance;
+	  }
+	| {
+			readonly kind: 'applied';
+			readonly applied: readonly string[];
+			readonly ledgerMaintenance?: PgConvergeLedgerMaintenance;
+	  }
 	| {
 			readonly kind: 'partially-applied';
 			readonly completedStepKeys: readonly string[];
 			readonly notStartedStepKeys: readonly string[];
 			readonly detail: string;
+			readonly ledgerMaintenance?: PgConvergeLedgerMaintenance;
 	  }
 	| { readonly kind: 'transport-ambiguous'; readonly detail: string };
 
@@ -334,11 +369,15 @@ export type PgConvergePlannedStep =
 	  };
 
 export type PgConvergeCheckResult =
-	| { readonly kind: 'no-drift' }
+	| {
+			readonly kind: 'no-drift';
+			readonly ledgerMaintenance?: PgConvergeCheckLedgerMaintenance;
+	  }
 	| {
 			readonly kind: 'would-apply';
 			readonly planDigest: string;
 			readonly steps: readonly PgConvergePlannedStep[];
+			readonly ledgerMaintenance?: PgConvergeCheckLedgerMaintenance;
 	  };
 
 export interface ConvergePgBaseOptions {
@@ -2250,12 +2289,27 @@ export async function convergePgPhysical(
 				rejected,
 				`converge refuses change ${rejected.map((change) => change.kind).join(', ')}`,
 			);
+		// A10: the stale index records of the model's tables, in one statement.
+		const staleIndexes = new Map(
+			(
+				await readStaleIndexCandidates(
+					client,
+					database,
+					schema,
+					[...model.tables.values()].map((table) => table.name),
+				)
+			).map((candidate) => [
+				removalKey(candidate.table, candidate.name),
+				candidate,
+			]),
+		);
 		const removalPlan = await planConvergeIndexWork({
 			client,
 			database,
 			schema,
 			model,
 			diff,
+			staleIndexes: new Set(staleIndexes.keys()),
 			ownedIndexKeys: ownershipMask?.indexes ?? new Set(),
 			adoptedTables: new Set(
 				adoptionSteps
@@ -2303,28 +2357,51 @@ export async function convergePgPhysical(
 					.filter((name): name is string => name !== undefined),
 			),
 		);
+		const declaredIndexWork = await planDeclaredIndexAdoptions({
+			client,
+			database,
+			schema,
+			model,
+			ownedIndexKeys: ownershipMask?.indexes ?? new Set(),
+			adoptedTables: new Set(
+				adoptionSteps
+					.filter((step) => step.address?.kind === 'table')
+					.map((step) => step.address!.name),
+			),
+			createdTables: new Set(
+				diff.changes
+					.filter((change) => change.kind === 'create_table')
+					.map((change) => change.table),
+			),
+			dropAdoptions: removalPlan.adoptions,
+			staleIndexes,
+			check,
+			refuse: (kind, changes, detail) => refusal(kind, changes, detail),
+		});
 		const indexPlan = {
 			removals: removalPlan.removals,
-			adoptions: await planDeclaredIndexAdoptions({
-				client,
-				database,
-				schema,
-				model,
-				ownedIndexKeys: ownershipMask?.indexes ?? new Set(),
-				adoptedTables: new Set(
-					adoptionSteps
-						.filter((step) => step.address?.kind === 'table')
-						.map((step) => step.address!.name),
-				),
-				createdTables: new Set(
-					diff.changes
-						.filter((change) => change.kind === 'create_table')
-						.map((change) => change.table),
-				),
-				dropAdoptions: removalPlan.adoptions,
-				refuse: (kind, changes, detail) => refusal(kind, changes, detail),
-			}),
+			adoptions: declaredIndexWork.adoptions,
+			reRecords: declaredIndexWork.reRecords,
 		};
+		const checkMaintenance =
+			declaredIndexWork.stale.length === 0
+				? {}
+				: {
+						ledgerMaintenance: {
+							staleIndexRecords: declaredIndexWork.stale,
+						},
+					};
+		const maintenanceOf = (
+			rerecorded: readonly { readonly table: string; readonly index: string }[],
+		) =>
+			rerecorded.length === 0 && declaredIndexWork.unproved.length === 0
+				? {}
+				: {
+						ledgerMaintenance: {
+							rerecordedIndexes: rerecorded,
+							unprovedIndexes: declaredIndexWork.unproved,
+						},
+					};
 		let plannedApplicationSteps: Awaited<
 			ReturnType<typeof planPgApplicationSteps>
 		>;
@@ -2357,9 +2434,12 @@ export async function convergePgPhysical(
 			diff.changes.length === 0 &&
 			adoptionSteps.length === 0 &&
 			indexPlan.adoptions.length === 0 &&
-			plannedApplicationSteps.length === 0
+			plannedApplicationSteps.length === 0 &&
+			(check || indexPlan.reRecords.length === 0)
 		)
-			return check ? { kind: 'no-drift' } : { kind: 'no-drift', applied: [] };
+			return check
+				? { kind: 'no-drift', ...checkMaintenance }
+				: { kind: 'no-drift', applied: [], ...maintenanceOf([]) };
 		const phaseOrderedChanges = [...diff.changes].sort(
 			(left, right) => getPhase(left.kind) - getPhase(right.kind),
 		);
@@ -2603,8 +2683,46 @@ export async function convergePgPhysical(
 							phaseByApplicationStepId.get(step.id) === 'after-generated-ddl',
 					),
 				],
+				...checkMaintenance,
 			};
 		}
+		// Re-records run after the other index adoptions and before the generated
+		// steps. They are ledger upkeep, not plan steps: their keys are their own,
+		// every other key and the digest stay those of the plan without them.
+		const reRecordCount = indexPlan.reRecords.length;
+		const reRecordOffset = adoptionSteps.length + indexAdoptionSteps.length;
+		const reRecordSteps = indexPlan.reRecords.map((reRecord, position) =>
+			createPgIndexAdoptionStep({
+				address: reRecord.address as never,
+				index: reRecord.index,
+				stepKey: `converge:rerecord:${position}`,
+				order: reRecordOffset + position,
+				expectedDeclaration: reRecord.declaration,
+			}),
+		);
+		const reRecordKeys = new Set(reRecordSteps.map((step) => step.stepKey));
+		const executable =
+			reRecordCount === 0
+				? manifest
+				: validateNormalizedManagedStepManifest([
+						...adoptionSteps,
+						...indexAdoptionSteps,
+						...reRecordSteps,
+						...assembled.map(({ step }) => ({
+							...step,
+							order: step.order + reRecordCount,
+							segmentId: `generator-segment-${step.order + reRecordCount}`,
+						})),
+					]);
+		if (!executable.ok)
+			throw new Error(`converge manifest is invalid: ${executable.detail}`);
+		const rerecordedBy = (completed: ReadonlySet<string>) =>
+			indexPlan.reRecords
+				.filter((_, position) => completed.has(`converge:rerecord:${position}`))
+				.map((reRecord) => ({
+					table: reRecord.table,
+					index: reRecord.address.name,
+				}));
 		let appliedApplicationSteps: readonly string[];
 		try {
 			appliedApplicationSteps = await runPgApplicationSteps({
@@ -2642,7 +2760,7 @@ export async function convergePgPhysical(
 		};
 		const outcome = await executeGeneratorPlan({
 			pool: client,
-			manifest: manifest.manifest,
+			manifest: executable.manifest,
 			planDigest,
 			schema,
 			run: mintPgConvergeLockedRun(client, run),
@@ -2662,6 +2780,12 @@ export async function convergePgPhysical(
 					[...indexPlan.removals.values()].map((removal) => [
 						removalKey(removal.table, removal.name),
 						removal,
+					]),
+				),
+				reRecords: new Map(
+					indexPlan.reRecords.map((reRecord, position) => [
+						`converge:rerecord:${position}`,
+						reRecord,
 					]),
 				),
 			}),
@@ -2729,26 +2853,34 @@ export async function convergePgPhysical(
 				}
 				throw error;
 			}
-		if (outcome.outcome === 'completed')
-			return {
-				kind: 'applied',
-				applied: [
-					...adoptionSteps.map((step) =>
-						step.lifecycle?.kind === 'sequence-adoption'
-							? 'adopt_sequence'
-							: 'adopt_table',
-					),
-					...indexAdoptionSteps.map(() => 'adopt_index'),
-					...orderedChanges.map((change) => change.kind),
-					...appliedApplicationSteps,
-				],
-			};
+		if (outcome.outcome === 'completed') {
+			const applied = [
+				...adoptionSteps.map((step) =>
+					step.lifecycle?.kind === 'sequence-adoption'
+						? 'adopt_sequence'
+						: 'adopt_table',
+				),
+				...indexAdoptionSteps.map(() => 'adopt_index'),
+				...orderedChanges.map((change) => change.kind),
+				...appliedApplicationSteps,
+			];
+			const maintenance = maintenanceOf(rerecordedBy(reRecordKeys));
+			// A call whose only work was re-records changed no schema.
+			return applied.length === 0
+				? { kind: 'no-drift', applied, ...maintenance }
+				: { kind: 'applied', applied, ...maintenance };
+		}
 		if (outcome.outcome === 'partially-applied')
 			return {
 				kind: 'partially-applied',
-				completedStepKeys: outcome.completedStepKeys,
-				notStartedStepKeys: outcome.notStartedStepKeys,
+				completedStepKeys: outcome.completedStepKeys.filter(
+					(key) => !reRecordKeys.has(key),
+				),
+				notStartedStepKeys: outcome.notStartedStepKeys.filter(
+					(key) => !reRecordKeys.has(key),
+				),
 				detail: outcome.detail,
+				...maintenanceOf(rerecordedBy(new Set(outcome.completedStepKeys))),
 			};
 		if (outcome.outcome === 'transport-ambiguous') {
 			destroyReason = 'converge received a transport-ambiguous outcome';

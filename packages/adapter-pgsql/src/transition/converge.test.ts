@@ -212,6 +212,7 @@ vi.mock('./catalogue-identity.js', () => ({
 		forward(mocks.identity, args),
 }));
 vi.mock('./chain-reader.js', () => ({
+	pgLedgerEventTable: () => '"ledger"."dbsp_ledger_event"',
 	readPgLedgerAddressChain: (...args: unknown[]) => forward(mocks.chain, args),
 }));
 vi.mock('./database-writability.js', () => ({
@@ -4856,5 +4857,96 @@ describe('convergePg refusal boundary', () => {
 		expect(testClient.release).toHaveBeenCalledWith(
 			expect.objectContaining({ message: 'rollback rejected' }),
 		);
+	});
+});
+
+describe('recorded index projection comparison', () => {
+	const live = {
+		method: 'btree',
+		unique: false,
+		valid: true,
+		ready: true,
+		live: true,
+		nullsNotDistinct: false,
+		primary: false,
+		exclusion: false,
+		immediate: true,
+		constraintOwned: false,
+		replicaIdentity: false,
+		keyColumns: ['title'],
+		keyDefinitions: ['title'],
+		includeColumns: [],
+		opclasses: ['text_ops'],
+		opclassOids: ['3126'],
+		collationOids: ['100'],
+		opclassOptions: [null],
+		keyOptions: ['0'],
+		reloptions: ['deduplicate_items=off', 'fillfactor=70'],
+		predicate: '(title IS NOT NULL)',
+	};
+	const thin = {
+		live: true,
+		name: 'idx_child_title',
+		ready: true,
+		table: 'child',
+		valid: true,
+		method: 'btree',
+		schema: 'm1187_b_1',
+		unique: false,
+		primary: false,
+		exclusion: false,
+		immediate: true,
+		opclasses: ['text_ops'],
+		predicate: '(title IS NOT NULL)',
+		keyColumns: ['title'],
+		keyOptions: ['0'],
+		reloptions: ['fillfactor=70', 'deduplicate_items=off'],
+		includeColumns: [],
+		keyDefinitions: ['title'],
+		constraintOwned: false,
+		nullsNotDistinct: false,
+	};
+	const { replicaIdentity: _replicaIdentity, ...richFields } = live;
+	const payload = (projection: unknown) => ({
+		value: { kind: 'index', projection } as never,
+		digest: 'recorded',
+	});
+
+	it('compares a recorded index projection on the fields it holds', async () => {
+		const { compareRecordedIndexProjection } = await import(
+			'./converge-index-plan.js'
+		);
+		const compare = (projection: unknown, against = live) =>
+			compareRecordedIndexProjection(
+				projection === undefined
+					? { value: { kind: 'index', name: 'x' } as never, digest: 'x' }
+					: payload(projection),
+				against,
+			);
+		// A thin record agrees on the fields it holds, `reloptions` in any order.
+		expect(compare(thin)).toBe('agrees');
+		expect(compare({ ...thin, keyColumns: ['body'] })).toBe('disagrees');
+		// A thin record's constraintOwned counts any constraint kind.
+		expect(compare({ ...thin, constraintOwned: true })).toBe('agrees');
+		// Incomplete records.
+		expect(compare(undefined)).toBe('incomplete');
+		const { keyOptions: _keyOptions, ...thinWithoutKeyOptions } = thin;
+		expect(compare(thinWithoutKeyOptions)).toBe('incomplete');
+		expect(compare({ ...thin, opclassOids: ['3126'] })).toBe('incomplete');
+		// A rich record compares the three rich fields and constraintOwned.
+		const rich = { ...richFields, replicaIdentity: true };
+		expect(compare(rich)).toBe('agrees');
+		for (const [field, value] of [
+			['collationOids', ['950']],
+			['opclassOids', ['10043']],
+			['opclassOptions', ['{siglen=32}']],
+			['constraintOwned', true],
+		] as const) {
+			expect(compare({ ...rich, [field]: value }), field).toBe('disagrees');
+			expect(
+				compare({ ...rich, [field]: value }, { ...live, [field]: value }),
+				field,
+			).toBe('agrees');
+		}
 	});
 });

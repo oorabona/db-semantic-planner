@@ -25,11 +25,17 @@ export interface ConvergePgCheckOptions extends ConvergePgBaseOptions {
 
 /**
  * Converges a database to a physical model. The call is refused
- * `unsupported-change`, in check and apply mode, when the live index of a
- * declared name is valid, has no ledger event at its address, is not owned by
- * an assert, sits on a table that is managed or being adopted by the call, and
- * differs from its declaration only in a key collation, an operator class of
- * the same name, or operator-class parameters.
+ * `unsupported-change` when the live index of a declared name is valid, is not
+ * owned by an assert, sits on a table that is managed or being adopted by the
+ * call, and differs from its declaration only in a key collation, an operator
+ * class of the same name, or operator-class parameters: in check and apply mode
+ * for an index with no ledger event at its address, in apply mode only for an
+ * index whose record names a stale OID.
+ *
+ * Apply re-records a declared index whose recorded OID is no longer live (after
+ * `REINDEX … CONCURRENTLY`) and reports it in `ledgerMaintenance`; a check lists
+ * such indexes in `ledgerMaintenance.staleIndexRecords`. Neither appears in the
+ * plan's steps or in `applied`.
  */
 export function convergePg(
 	pool: Pool,

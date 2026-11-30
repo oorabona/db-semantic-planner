@@ -82,6 +82,30 @@ export interface PgGeneratorIndexOperations {
 		  }
 		| { readonly kind: 'refused'; readonly reason: string }
 	>;
+	/**
+	 * Re-records of an index whose managed record names a stale OID, by step
+	 * key: the chain must still record that OID under the locks.
+	 */
+	readonly reRecords?: ReadonlyMap<string, { readonly recordedOid: string }>;
+	/**
+	 * A re-record's read-back: re-read the index on the transaction session and
+	 * refuse unless its OID and whole projection equal the proof's.
+	 */
+	/**
+	 * The rich read-back an index creation records: the whole definition
+	 * projection, read on the transaction session.
+	 */
+	readonly observeIndex?: (
+		executor: TransitionJournalQueryable,
+		address: LedgerAddress,
+	) => Promise<
+		{ readonly oid: string; readonly observed: LedgerPayload } | undefined
+	>;
+	readonly confirmReRecord?: (
+		executor: TransitionJournalQueryable,
+		step: NormalizedManagedStep,
+		proof: { readonly oid: string; readonly observed: LedgerPayload },
+	) => Promise<string | undefined>;
 	/** Re-check converge's removal rules under the locks; a reason refuses. */
 	readonly recheckRemoval: (
 		executor: TransitionJournalQueryable,
@@ -588,8 +612,29 @@ export async function executeGeneratorPlan(input: {
 					eventId: outcomeClaimEventId(claim.claimId, 'observed'),
 					eventKind: 'observed' as const,
 				},
-				readBack: async (executor: GeneratedPostconditionSession) =>
-					readGeneratedPostcondition(executor, step, address),
+				readBack: async (executor: GeneratedPostconditionSession) => {
+					const observeIndex = input.indexOperations?.observeIndex;
+					if (observeIndex === undefined || address.kind !== 'index')
+						return readGeneratedPostcondition(executor, step, address);
+					// The generated read-back still proves the declaration; the record
+					// keeps the whole projection of the same index.
+					const generated = await readGeneratedPostconditionReadBack(
+						executor,
+						step,
+						address,
+					);
+					const rich = await observeIndex(executor, address);
+					const oid = (
+						generated.catalogueIdentity?.value as
+							| { readonly oid?: unknown }
+							| undefined
+					)?.oid;
+					if (rich === undefined || rich.oid !== oid)
+						throw new Error(
+							`index creation for ${escapeDiagnosticText(address.name)} refuses: its identity changed during its read-back`,
+						);
+					return rich.observed;
+				},
 				recordCatalogueIdentity: true,
 				...(transactionOpen ? { transactionOpen: true } : {}),
 				...(input.observer === undefined ? {} : { observer: input.observer }),
@@ -815,10 +860,28 @@ export async function executeGeneratorPlan(input: {
 					home(address),
 					address,
 				);
-				if (chain.terminalMember !== undefined)
-					return refuse(
-						`index adoption for ${escapeDiagnosticText(address.name)} refuses: its address already has a ledger record`,
-					);
+				const reRecord = input.indexOperations.reRecords?.get(step.stepKey);
+				if (reRecord === undefined) {
+					if (chain.terminalMember !== undefined)
+						return refuse(
+							`index adoption for ${escapeDiagnosticText(address.name)} refuses: its address already has a ledger record`,
+						);
+				} else {
+					const projected = projectLedgerChain(chain);
+					const recordedOid = (
+						chain.terminalMember?.catalogueIdentity?.value as
+							| { readonly oid?: unknown }
+							| undefined
+					)?.oid;
+					if (
+						projected.kind !== 'projected-ledger-chain' ||
+						projected.stableState !== 'managed' ||
+						recordedOid !== reRecord.recordedOid
+					)
+						return refuse(
+							`index adoption for ${escapeDiagnosticText(address.name)} refuses: its record changed since planning`,
+						);
+				}
 				const proof = await input.indexOperations.proveAdoption(
 					session,
 					step,
@@ -873,7 +936,15 @@ export async function executeGeneratorPlan(input: {
 										| { readonly oid?: unknown }
 										| undefined
 								)?.oid;
-								if (oid !== proof.oid)
+								const changed =
+									oid !== proof.oid ||
+									(reRecord !== undefined &&
+										(await input.indexOperations?.confirmReRecord?.(
+											executor,
+											step,
+											proof,
+										)) !== undefined);
+								if (changed)
 									throw new Error(
 										`index adoption for ${escapeDiagnosticText(address.name)} refuses: its identity changed after its proof`,
 									);
