@@ -253,7 +253,7 @@ export interface UpsertIntent {
 
 /**
  * Insert-select intent - insert the rows of a read (#1189, #1212).
- * Produces: INSERT INTO table (columns) SELECT ... FROM unnest(...) AS alias(...) [WHERE ...]
+ * Produces: INSERT INTO table (columns) SELECT ... FROM (SELECT pg_catalog.unnest(...) AS col, ...) AS alias [WHERE ...]
  * for a batch, or INSERT INTO table (columns) WITH ... SELECT ... FROM cte [WHERE ...]
  * for a CTE of a `withCte` chain (`ctes`).
  *
@@ -333,7 +333,7 @@ export interface UpsertSelectIntent {
 
 /**
  * Batch update intent - update multiple rows using unnest FROM strategy.
- * Generates: UPDATE "table" SET "col" = t."col" FROM unnest($1::type[], ...) AS t("match", "col") WHERE "table"."match" = t."match"
+ * Generates: UPDATE "table" SET "col" = t."col" FROM (SELECT pg_catalog.unnest($1::type[]) AS "match", ...) AS t WHERE "table"."match" = t."match"
  *
  * @example { type: 'batchUpdate', table: 'calls', matchColumns: ['id'], updates: [{id: 1, callee_id: 42}] }
  */

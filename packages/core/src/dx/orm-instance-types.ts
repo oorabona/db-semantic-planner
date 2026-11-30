@@ -350,7 +350,7 @@ export interface OrmInstance<DB = Record<string, unknown>> {
 	 *   [paths, names],
 	 *   ['path', 'name'],
 	 *   ['text', 'text'],
-	 *   { ordinality: true },
+	 *   { alias: 'requested', ordinality: true },
 	 * );
 	 * const rows = await orm.from(requested).orderBy('requested.ord').all();
 	 * ```
@@ -703,12 +703,14 @@ export interface OrmInstance<DB = Record<string, unknown>> {
 	): RawCteQueryBuilder<TResult>;
 
 	/**
-	 * Create a virtual batch data source backed by `unnest($1::type[], $2::type[], ...)`.
+	 * Create a virtual batch data source: one array parameter per column,
+	 * unnested in a subquery's select list.
 	 *
 	 * Returns a BatchValuesRef that can be passed to:
 	 * - `.from(batchRef)` — use as the primary FROM source
 	 * - `.join(batchRef, { on: ... })` — join to an existing table
-	 * - `orm.modify(table).join(batchRef, { on: ... })` — batch UPDATE FROM
+	 *
+	 * A batch UPDATE takes rows instead: `orm.update(table).batchSet(key, rows)`.
 	 *
 	 * @param data    Column-major arrays: `[idsArray, namesArray, ...]`
 	 * @param columns Column names: `['id', 'name', ...]`
@@ -722,10 +724,10 @@ export interface OrmInstance<DB = Record<string, unknown>> {
 	 *   ['id', 'callee_id'],
 	 *   ['integer', 'integer'],
 	 * );
-	 * await orm.modify('calls')
+	 * await orm
+	 *   .select('calls')
 	 *   .join(batch, { on: eq('calls.id', ref('batch.id')) })
-	 *   .set({ callee_id: ref('batch.callee_id') })
-	 *   .execute();
+	 *   .all();
 	 * ```
 	 */
 	batchValues(

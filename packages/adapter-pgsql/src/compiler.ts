@@ -28,7 +28,7 @@ import {
 	NQL_SELECT_SCALAR_FUNCTION_ALLOWLIST,
 	NQL_SELECT_WINDOW_FUNCTION_ALLOWLIST,
 } from '@dbsp/types/internal';
-import type { Node } from '@pgsql/types';
+import type { Node, RangeVar } from '@pgsql/types';
 import {
 	DEFAULT_PK_COLUMN,
 	defaultFkDerivation,
@@ -123,6 +123,7 @@ import {
 	resolveDeclaredIdentifier,
 	type SqlIdentifier,
 } from './sql-identifier.js';
+import { isUnnestRange } from './unnest-range.js';
 import { validateIdentifier } from './validate.js';
 
 export class UnhandledNqlSelectExpressionKindError extends Error {
@@ -207,7 +208,7 @@ export interface JoinDecision extends PlanDecision {
  * Used by both table-mode and BatchValues-mode joins when the ON condition
  * has been compiled ahead of time in adapter-compiler-select.ts.
  *
- * The `joinRarg` is the right-hand RangeVar/RangeFunction; `joinOnNode` is
+ * The `joinRarg` is the right-hand RangeVar or batch subquery range; `joinOnNode` is
  * the A_Expr tree for the ON clause.
  */
 export interface PrecompiledJoinDecision extends JoinDecision {
@@ -424,8 +425,8 @@ export interface SimplifiedPlanReport {
 	/** Row-level lock (FOR UPDATE/SHARE/etc.) */
 	readonly lock?: import('@dbsp/types').LockIntent;
 	/**
-	 * When present, the FROM clause is replaced by a pre-compiled RangeFunction node
-	 * (e.g. unnest() AS alias) instead of the root table rangeVar.
+	 * When present, the FROM clause is replaced by a pre-compiled batch range
+	 * (`(SELECT pg_catalog.unnest(...) AS col, ...) AS alias`) instead of the root table rangeVar.
 	 * `batchValuesFromParams` holds the parameter arrays to splice into state first.
 	 */
 	readonly batchValuesFromNode?: unknown;
@@ -2358,7 +2359,7 @@ export class PlanCompiler {
 
 	/**
 	 * Build the initial FROM clause array and register batch-values parameters.
-	 * For batch-values queries, the unnest RangeFunction replaces the root rangeVar.
+	 * For batch-values queries, the batch subquery range replaces the root rangeVar.
 	 */
 	private compileFromClause(plan: SimplifiedPlanReport): Node[] {
 		if (plan.batchValuesFromNode && plan.batchValuesFromParams) {
@@ -2654,28 +2655,56 @@ export class PlanCompiler {
 				);
 			}
 			const mapped = mapLockToAst(plan.lock);
-			// INV-E15-05: When query has JOINs (includes), scope lock to root table
-			// to prevent lock amplification on joined tables.
-			const hasJoins = this.rawJoins.length > 0;
+			const lockedRels = this.lockTargets(from, plan);
 			options.lockingClause = {
 				...mapped,
-				...(hasJoins
-					? {
-							lockedRels: [
-								sqlRangeVar(
-									this.tableIdentifier(plan.rootTable),
-									undefined,
-									this.schemaIdentifier(
-										this.schemaForRangeVar(plan, plan.rootTable),
-									),
-								),
-							],
-						}
-					: {}),
+				...(lockedRels !== undefined ? { lockedRels } : {}),
 			};
 		}
 
 		return selectStmt(options);
+	}
+
+	/**
+	 * The relations a lock clause names, or `undefined` for today's bare
+	 * clause. A clause without `OF` reaches every range of FROM, and PostgreSQL
+	 * refuses it on a batch range, whose select list holds set-returning
+	 * functions. `OF` names must be unqualified.
+	 *
+	 * 1. With include joins, the root alone (INV-E15-05), when it is a table.
+	 * 2. Beside a batch range, every table of FROM; a query-local source (an
+	 *    unqualified range whose name is a CTE or a binding) is not one.
+	 * 3. A batch with no table to lock is refused.
+	 */
+	private lockTargets(
+		from: readonly Node[],
+		plan: SimplifiedPlanReport,
+	): Node[] | undefined {
+		const ranges = fromRanges(from);
+		const hasBatch = ranges.some(isUnnestRange);
+		if (this.rawJoins.length > 0) {
+			if (plan.batchValuesFromNode) refuseBatchLock();
+			return [sqlRangeVar(this.tableIdentifier(plan.rootTable))];
+		}
+		if (!hasBatch) return undefined;
+		const targets: Node[] = [];
+		for (const range of ranges) {
+			const rangeVar = (range as { RangeVar?: RangeVar }).RangeVar;
+			if (rangeVar === undefined) continue;
+			const name = rangeVar.relname ?? '';
+			if (rangeVar.schemaname === undefined && this.isQueryLocalSource(name)) {
+				continue;
+			}
+			targets.push({
+				RangeVar: {
+					relname: rangeVar.alias?.aliasname ?? name,
+					inh: true,
+					relpersistence: 'p',
+				},
+			});
+		}
+		if (targets.length === 0) refuseBatchLock();
+		return targets;
 	}
 
 	private compilePositionCondition(
@@ -3049,4 +3078,27 @@ function localAliasBinding(
 		kind: 'join-alias',
 		...(local.outputs !== undefined && { outputs: local.outputs }),
 	});
+}
+
+/** The leaf ranges of a FROM clause, left to right. */
+function fromRanges(from: readonly Node[]): Node[] {
+	const leaves: Node[] = [];
+	const visit = (node: Node): void => {
+		const join = (node as { JoinExpr?: { larg?: Node; rarg?: Node } }).JoinExpr;
+		if (join === undefined) {
+			leaves.push(node);
+			return;
+		}
+		if (join.larg !== undefined) visit(join.larg);
+		if (join.rarg !== undefined) visit(join.rarg);
+	};
+	for (const node of from) visit(node);
+	return leaves;
+}
+
+function refuseBatchLock(): never {
+	throw new InvalidOperationError(
+		'lock',
+		'a lock on a batch read locks no row; lock a table the batch is joined to',
+	);
 }

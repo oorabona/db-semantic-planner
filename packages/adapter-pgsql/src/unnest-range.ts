@@ -1,0 +1,107 @@
+/**
+ * The FROM range of parallel arrays: a batch, a batchSet's rows and the keys
+ * of its duplicate match check.
+ */
+
+import type { Node } from '@pgsql/types';
+import {
+	funcCall,
+	integerNode,
+	selectStmt,
+	sortBy,
+	sqlColumnRef,
+	sqlResTarget,
+	typeCast,
+} from './ast-helpers.js';
+import { queryLocal } from './sql-identifier.js';
+
+/** One column of the range: its name and the array expression it unnests. */
+export type UnnestRangeColumn = {
+	readonly name: string;
+	readonly array: Node;
+};
+
+/** A catalog function: a visible overload on the search path is not called. */
+function catalogCall(name: string, args: Node[]): Node {
+	return funcCall(['pg_catalog', name], args);
+}
+
+const ORDINAL = queryLocal('g');
+
+/**
+ * `(SELECT pg_catalog.unnest(a1) AS c1, pg_catalog.unnest(a2) AS c2
+ * [, pg_catalog.unnest(ARRAY(SELECT g FROM pg_catalog.generate_series(1::bigint,
+ * GREATEST(pg_catalog.cardinality(a1), …)) AS g ORDER BY g)) AS ord]) AS alias`.
+ *
+ * The arrays are unnested in the select list, where the set-returning
+ * functions run in lockstep: a shorter array is padded with NULL, and the
+ * ordinality column numbers the rows of the longest array from 1, as a bigint
+ * like `WITH ORDINALITY`. A composite element stays one column, whereas
+ * `FROM unnest(a1, a2) AS alias(c1, c2)` expands it into its attributes and
+ * shifts the names of the columns after it. The ordinal is itself an unnested
+ * array, so a generic plan estimates it as it estimates the other columns.
+ */
+export function unnestRange(
+	alias: string,
+	columns: readonly UnnestRangeColumn[],
+	ordinalityColumn?: string,
+): Node {
+	const targets: Node[] = columns.map((column) =>
+		sqlResTarget(
+			catalogCall('unnest', [column.array]),
+			queryLocal(column.name),
+		),
+	);
+	if (ordinalityColumn !== undefined) {
+		const cardinalities = columns.map((column) =>
+			catalogCall('cardinality', [structuredClone(column.array)]),
+		);
+		const series = {
+			RangeFunction: {
+				functions: [
+					{
+						List: {
+							items: [
+								catalogCall('generate_series', [
+									typeCast(integerNode(1), 'bigint'),
+									{
+										MinMaxExpr: { op: 'IS_GREATEST', args: cardinalities },
+									} as Node,
+								]),
+							],
+						},
+					},
+				],
+				alias: { aliasname: 'g' },
+			},
+		} as Node;
+		const ordinals = selectStmt({
+			targetList: [sqlResTarget(sqlColumnRef(ORDINAL))],
+			from: [series],
+			orderBy: [sortBy(sqlColumnRef(ORDINAL))],
+		});
+		targets.push(
+			sqlResTarget(
+				catalogCall('unnest', [
+					{ SubLink: { subLinkType: 'ARRAY_SUBLINK', subselect: ordinals } },
+				]),
+				queryLocal(ordinalityColumn),
+			),
+		);
+	}
+	const range = {
+		RangeSubselect: {
+			subquery: selectStmt({ targetList: targets }),
+			alias: { aliasname: alias },
+		},
+	} as Node;
+	unnestRanges.add(range);
+	return range;
+}
+
+const unnestRanges = new WeakSet<object>();
+
+/** Whether a FROM item is a range built by `unnestRange`. */
+export function isUnnestRange(node: Node): boolean {
+	return unnestRanges.has(node);
+}

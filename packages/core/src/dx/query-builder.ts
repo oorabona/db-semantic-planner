@@ -674,7 +674,7 @@ export class QueryBuilderImpl<TResult = unknown>
 				);
 			}
 			// Validate all identifiers that reach SQL as quoted names in the
-			// unnest() RangeFunction: source alias, column aliases, and the
+			// batch range: source alias, column aliases, and the
 			// explicit join alias override (opts.as).
 			validateIdentifier(bv.alias, 'alias');
 			for (const col of bv.columns) {

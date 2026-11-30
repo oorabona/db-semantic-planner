@@ -55,7 +55,7 @@ describe('FR-3: batchValues()', () => {
 		const dump = (orm as any).from(batch).dump();
 		const sql = ws(dump.sql);
 		expect(sql).toContain(
-			'FROM unnest(CAST($1 AS text[]), CAST($2 AS text[])) AS requested(path, name)',
+			'FROM (SELECT pg_catalog.unnest(CAST($1 AS text[])) AS path, pg_catalog.unnest(CAST($2 AS text[])) AS name) AS requested',
 		);
 		expect(dump.params[0]).toEqual(['/a', '/b']);
 		expect(dump.params[1]).toEqual(['a.ts', 'b.ts']);
@@ -74,7 +74,9 @@ describe('FR-3: batchValues()', () => {
 		);
 		const dump = (orm as any).from(batch).dump();
 		const sql = ws(dump.sql);
-		expect(sql).toContain('WITH ORDINALITY AS requested(path, name, ord)');
+		expect(sql).toBe(
+			'SELECT requested.* FROM (SELECT pg_catalog.unnest(CAST($1 AS text[])) AS path, pg_catalog.unnest(CAST($2 AS text[])) AS name, pg_catalog.unnest(ARRAY(SELECT g FROM pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS text[])), pg_catalog.cardinality(CAST($2 AS text[])))) AS g ORDER BY g)) AS ord) AS requested',
+		);
 		expect(dump.params).toEqual([
 			['/a', '/b'],
 			['a.ts', 'b.ts'],
@@ -106,7 +108,7 @@ describe('FR-3: batchValues()', () => {
 		// Type-faithfulness fix: explicit 'integer' is preserved as-is (not normalized
 		// to 'int4' by mapToPgBaseType). PostgreSQL accepts both 'integer[]' and 'int4[]'.
 		expect(sql).toContain(
-			'JOIN unnest(CAST($1 AS integer[]), CAST($2 AS integer[])) AS batch(id, callee_id)',
+			'JOIN (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS integer[])) AS callee_id) AS batch',
 		);
 		expect(sql).toContain('calls.id = batch.id');
 		expect(dump.params[0]).toEqual([1, 2, 3]);
@@ -130,8 +132,9 @@ describe('FR-3: batchValues()', () => {
 		const fromSql = ws(
 			(orm as any).from(activeItems).columns(['id']).dump().sql,
 		);
-		expect(fromSql).toContain('AS "activeItems"(id)');
-		expect(fromSql).toContain('"activeItems".id');
+		expect(fromSql).toBe(
+			'SELECT "activeItems".id FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id) AS "activeItems"',
+		);
 
 		const joinSql = ws(
 			orm
@@ -142,9 +145,9 @@ describe('FR-3: batchValues()', () => {
 				})
 				.dump().sql,
 		);
-		expect(joinSql).toContain('AS "activeItems"(id)');
-		expect(joinSql).toContain('users.id = "activeItems".id');
-		expect(joinSql).not.toContain('active_items');
+		expect(joinSql).toBe(
+			'SELECT users.* FROM users JOIN (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id) AS "activeItems" ON users.id = "activeItems".id',
+		);
 	});
 
 	it('T4: batchValues() returns correct BatchValuesRef shape', () => {
@@ -772,7 +775,7 @@ describe('batchValues() binds array cells of a json column as JSON text (#1130)'
 	it('serialises array cells of a json column', () => {
 		const dump = fromBatch(['integer', 'jsonb'], [[10, 11], []]);
 		expect(ws(dump.sql)).toBe(
-			'SELECT batch.* FROM unnest(CAST($1 AS integer[]), CAST($2 AS jsonb[])) AS batch(k, meta)',
+			'SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS k, pg_catalog.unnest(CAST($2 AS jsonb[])) AS meta) AS batch',
 		);
 		expect(dump.params).toEqual([
 			[1, 2],
@@ -784,7 +787,7 @@ describe('batchValues() binds array cells of a json column as JSON text (#1130)'
 				'[]',
 			]);
 		expect(ws(fromBatch(['integer', 'json'], [[1], []]).sql)).toBe(
-			'SELECT batch.* FROM unnest(CAST($1 AS integer[]), CAST($2 AS json[])) AS batch(k, meta)',
+			'SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS k, pg_catalog.unnest(CAST($2 AS json[])) AS meta) AS batch',
 		);
 		expect(
 			fromBatch(['integer', 'app.jsonb'], [[10, 11], []]).params[1],
@@ -805,7 +808,7 @@ describe('batchValues() binds array cells of a json column as JSON text (#1130)'
 			})
 			.dump();
 		expect(ws(joined.sql)).toBe(
-			'SELECT calls.* FROM calls JOIN unnest(CAST($1 AS integer[]), CAST($2 AS json[])) AS batch(id, meta) ON calls.id = batch.id',
+			'SELECT calls.* FROM calls JOIN (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS json[])) AS meta) AS batch ON calls.id = batch.id',
 		);
 		expect(joined.params[1]).toEqual(['[1,2]']);
 	});

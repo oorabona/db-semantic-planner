@@ -775,7 +775,7 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 		const batch = () =>
 			batchValues([[1], ['x']], ['id', 'array'], ['int4', 'text']);
 		const unnest =
-			'unnest(CAST($1 AS int4[]), CAST($2 AS text[])) AS batch(id, "array")';
+			'(SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS "array") AS batch';
 		expect(
 			o
 				.from(batch())

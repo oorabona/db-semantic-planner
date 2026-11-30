@@ -2763,7 +2763,7 @@ describe('compile without a model', () => {
 						.batchSet('id', [{ id: 1, name: 'x' }])
 						.where(gt('score', 0))
 						.dump(),
-				'UPDATE users SET name = t.name FROM unnest(CAST($2 AS int4[]), CAST($3 AS text[])) AS t(id, name) WHERE users.id = t.id AND users.score > $1',
+				'UPDATE users SET name = t.name FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id, pg_catalog.unnest(CAST($3 AS text[])) AS name) AS t WHERE users.id = t.id AND users.score > $1',
 			],
 			[
 				'upsert',

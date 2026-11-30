@@ -20,13 +20,13 @@ import type { WhereIntent } from './where-intent.js';
 export type BatchValuesJoinPayload = {
 	/** Column-major data arrays: one array per column */
 	readonly data: readonly unknown[][];
-	/** Column names for the unnest alias clause */
+	/** Column names of the range, one per unnested array */
 	readonly columns: readonly string[];
 	/** PostgreSQL type names for CAST ($1::type[]) */
 	readonly types: readonly string[];
 	/** SQL alias (carries over from BatchValuesRef.alias) */
 	readonly alias: string;
-	/** WITH ORDINALITY flag */
+	/** Append an 'ord' column numbering the rows from 1 (bigint) */
 	readonly ordinality: boolean;
 };
 
@@ -76,7 +76,7 @@ export type JoinIntent =
 			readonly type: 'inner' | 'left';
 	  }
 	| {
-			/** BatchValues join — unnest($N::type[],...) AS alias(...) with explicit ON */
+			/** BatchValues join — (SELECT pg_catalog.unnest($N::type[]) AS col, ...) AS alias with explicit ON */
 			readonly batchValues: BatchValuesJoinPayload;
 			readonly relation?: never;
 			readonly table?: never;

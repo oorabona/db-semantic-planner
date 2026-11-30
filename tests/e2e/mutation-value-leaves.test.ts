@@ -5,6 +5,7 @@
  */
 
 import {
+	batchValues,
 	createOrm,
 	eq,
 	exprRef,
@@ -13,6 +14,7 @@ import {
 	op,
 	outerRef,
 	param,
+	raw,
 	rawExists,
 	sql as rawSql,
 	schema,
@@ -1610,5 +1612,230 @@ describe('from(): a CTE source (#1212)', () => {
 			{ id: 1, score: 5, title: 'old' },
 			{ id: 2, score: 3, title: 'b' },
 		]);
+	});
+});
+
+describe('a composite batch column (#1225)', () => {
+	const R = 'r1225';
+	const PAIR = `${R}.int_pair`;
+	const rDb = schema({
+		t: {
+			id: { type: 'integer', primaryKey: true },
+			pair: { type: 'text', dbType: PAIR, nullable: true },
+			n: { type: 'integer', nullable: true },
+		},
+		archive: {
+			id: { type: 'integer', primaryKey: true },
+			pair: { type: 'text', dbType: PAIR, nullable: true },
+		},
+	});
+	let pool: Awaited<ReturnType<typeof getTestPool>>;
+	let orm: any;
+	const q = async (text: string) => (await pool.query(text)).rows;
+	const pairs = (ordinality?: boolean) =>
+		batchValues(
+			[
+				['(7,8)', '(9,9)'],
+				[1, 2],
+			],
+			['pair', 'id'],
+			[PAIR, 'integer'],
+			ordinality ? { ordinality: true } : undefined,
+		);
+
+	beforeAll(async () => {
+		pool = await getTestPool();
+		await dropSchema(R);
+		await createSchema(R);
+		await pool.query(`CREATE TYPE ${PAIR} AS (a int, b int)`);
+		await pool.query(
+			`CREATE TABLE ${R}.t (id int4 PRIMARY KEY, pair ${PAIR}, n int4)`,
+		);
+		await pool.query(
+			`CREATE TABLE ${R}.archive (id int4 PRIMARY KEY, pair ${PAIR})`,
+		);
+		orm = createOrm({
+			schema: rDb,
+			adapter: createPgAdapter(pool, { model: rDb.model, schemaName: R }),
+			suppressDxWarnings: true,
+		});
+	});
+
+	beforeEach(async () => {
+		await pool.query(`TRUNCATE ${R}.t, ${R}.archive`);
+	});
+
+	afterAll(async () => {
+		await dropSchema(R);
+		await closeTestDb();
+	});
+
+	it('reads each cell under its column, with and without ordinality', async () => {
+		expect(await orm.from(pairs()).orderBy('batch.id').all()).toEqual([
+			{ pair: '(7,8)', id: 1 },
+			{ pair: '(9,9)', id: 2 },
+		]);
+		expect(await orm.from(pairs(true)).orderBy('batch.ord').all()).toEqual([
+			{ pair: '(7,8)', id: 1, ord: '1' },
+			{ pair: '(9,9)', id: 2, ord: '2' },
+		]);
+	});
+
+	it('joins a table on the batch and projects the composite', async () => {
+		await pool.query(`INSERT INTO ${R}.t (id, n) VALUES (1, 0), (2, 0)`);
+		const joined = await orm
+			.select('t')
+			.join(
+				batchValues(
+					[
+						['(7,8)', '(9,9)'],
+						[1, 2],
+					],
+					['pair', 'id'],
+					[PAIR, 'integer'],
+					{ alias: 'b' },
+				),
+				{ on: eq('t.id', exprRef('b.id')) },
+			)
+			.columns(['id', exprRef('b.pair')])
+			.orderBy('t.id')
+			.all();
+		expect(
+			joined.map((row: Record<string, unknown>) => Object.values(row)),
+		).toEqual([
+			[1, '(7,8)'],
+			[2, '(9,9)'],
+		]);
+	});
+
+	it('inserts the rows of a composite batch', async () => {
+		await orm
+			.insert('archive')
+			.from(pairs(), { columns: ['id', 'pair'] })
+			.execute();
+		expect(
+			await q(`SELECT id, pair::text FROM ${R}.archive ORDER BY id`),
+		).toEqual([
+			{ id: 1, pair: '(7,8)' },
+			{ id: 2, pair: '(9,9)' },
+		]);
+	});
+
+	it('updates rows from a batch that carries a composite', async () => {
+		await pool.query(
+			`INSERT INTO ${R}.t VALUES (1, '(1,1)', 0), (2, '(2,2)', 0)`,
+		);
+		await orm
+			.update('t')
+			.batchSet('id', [
+				{ id: 1, pair: '(5,5)', n: 3 },
+				{ id: 2, pair: '(6,6)', n: 4 },
+			])
+			.execute();
+		expect(await q(`SELECT id, pair::text, n FROM ${R}.t ORDER BY id`)).toEqual(
+			[
+				{ id: 1, pair: '(5,5)', n: 3 },
+				{ id: 2, pair: '(6,6)', n: 4 },
+			],
+		);
+	});
+
+	it('matches a composite key in the duplicate match check', async () => {
+		await pool.query(`INSERT INTO ${R}.t VALUES (1, '(5,5)', 0)`);
+		await orm
+			.update('t')
+			.batchSet('pair', [{ pair: '(5,5)', n: 7 }], {
+				duplicateMatchCheck: true,
+			})
+			.execute();
+		expect(await q(`SELECT id, pair::text, n FROM ${R}.t ORDER BY id`)).toEqual(
+			[{ id: 1, pair: '(5,5)', n: 7 }],
+		);
+	});
+
+	it('refuses two batch rows that write one composite key differently', async () => {
+		await pool.query(`INSERT INTO ${R}.t VALUES (1, '(5,5)', 0)`);
+		const error = (await orm
+			.update('t')
+			.batchSet(
+				'pair',
+				[
+					{ pair: '(5,5)', n: 1 },
+					{ pair: '( 5, 5)', n: 2 },
+				],
+				{ duplicateMatchCheck: true },
+			)
+			.execute()
+			.then(
+				() => undefined,
+				(e: unknown) => e,
+			)) as { code?: string; message: string } | undefined;
+		expect([error?.code, error?.message]).toEqual([
+			'22P02',
+			expect.stringContaining(
+				'batchSet on t: 1 updated rows match more than one batch row',
+			),
+		]);
+		expect(await q(`SELECT id, pair::text, n FROM ${R}.t ORDER BY id`)).toEqual(
+			[{ id: 1, pair: '(5,5)', n: 0 }],
+		);
+	});
+
+	it("keeps today's rows without a composite", async () => {
+		const batch = batchValues(
+			[[1], [10, 20, 30]],
+			['id', 'v'],
+			['integer', 'integer'],
+			{ ordinality: true },
+		);
+		expect(await orm.from(batch).orderBy('batch.ord').all()).toEqual([
+			{ id: 1, v: 10, ord: '1' },
+			{ id: null, v: 20, ord: '2' },
+			{ id: null, v: 30, ord: '3' },
+		]);
+	});
+
+	it('reads a one-column batch as a record', async () => {
+		const batch = batchValues([[1]], ['id'], ['integer']);
+		expect(
+			await orm
+				.from(batch)
+				.columns([
+					raw('to_jsonb(batch)', 'payload'),
+					raw('to_jsonb(batch.id)', 'scalar'),
+				])
+				.all(),
+		).toEqual([{ payload: { id: 1 }, scalar: 1 }]);
+	});
+
+	it('reads the catalog unnest under an overload', async () => {
+		const OV = 'r1225_overload';
+		await dropSchema(OV);
+		await createSchema(OV);
+		await pool.query(
+			`CREATE FUNCTION ${OV}.unnest(integer[]) RETURNS SETOF integer LANGUAGE sql AS 'SELECT 999'`,
+		);
+		const client = await pool.connect();
+		try {
+			await client.query(`SET search_path TO ${OV}, public`);
+			const pinned = createOrm({
+				schema: rDb,
+				adapter: createPgAdapter(client as never, {
+					model: rDb.model,
+					borrowedClient: true,
+				}),
+				suppressDxWarnings: true,
+			}) as any;
+			expect(
+				await pinned
+					.from(batchValues([[1, 2]], ['id'], ['integer']))
+					.orderBy('batch.id')
+					.all(),
+			).toEqual([{ id: 1 }, { id: 2 }]);
+		} finally {
+			await client.query('RESET search_path');
+			client.release();
+			await dropSchema(OV);
+		}
 	});
 });

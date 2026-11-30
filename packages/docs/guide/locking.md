@@ -174,9 +174,20 @@ Two transactions can deadlock if they each hold a lock the other wants. Rules to
 2. Keep transactions short — acquire locks as late as possible, release as early as possible.
 3. Prefer `SKIP LOCKED` over blocking when the order of processing does not matter.
 
-### Do not FOR UPDATE on JOIN targets
+### Which tables a lock reaches
 
-Applying `FOR UPDATE` to a query that joins another table locks rows in *both* tables. `LockIntent` only carries `strength` and `waitPolicy` — there is no `OF table` parameter in the builder, so you cannot target a single table in a join using the built-in lock helpers. To lock only specific rows in a join context, restructure the query: issue a separate locking `SELECT` on the target table first, then join the already-locked IDs.
+`LockIntent` carries only `strength` and `waitPolicy`; there is no `OF table` parameter in the builder. The
+adapter decides the scope from the query's FROM:
+
+- **With an include join** (`include(rel, { join: 'left' })` or `'inner'`), the lock names the root table alone
+  (`FOR UPDATE OF jobs`), so the joined rows are not locked. The name is unqualified, also under `withSchema()`.
+- **Beside a batch** (`.join(batchValues(...))`), the lock names every table of FROM (`FOR UPDATE OF jobs, u`)
+  and leaves the batch and any CTE out. A batch read with no table to lock is refused: `a lock on a batch
+  read locks no row; lock a table the batch is joined to`.
+- **Otherwise** the clause has no `OF`, and a manual `.join()` of another table locks rows in *both* tables.
+
+To lock only some of the tables in that last case, restructure the query: issue a separate locking `SELECT`
+on the target table first, then join the already-locked IDs.
 
 ### Locks and set operations
 

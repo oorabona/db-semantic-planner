@@ -13,11 +13,12 @@ without inserting them into the database first. Typical use cases:
 
 - **Bulk UPDATE FROM** — update multiple rows in one SQL round-trip using a lookup table
 - **Filtered SELECT** — join an existing table against an in-memory set to return only matching rows
-- **Ordered lookup** — fetch rows in a caller-defined order using `WITH ORDINALITY`
+- **Ordered lookup** — fetch rows in a caller-defined order using an `ord` column numbering the batch rows from 1 (bigint)
 - **In-memory filtering** — use a set of ids/values as a dynamic IN-list alternative that scales
 
-`batchValues()` compiles to PostgreSQL's `unnest($1::type[], $2::type[], ...) AS alias(col1, col2, ...)`
-which is a single parameterized rangefunction — zero extra round-trips, no temp tables.
+`batchValues()` compiles to a subquery that unnests one array parameter per column in its select list,
+`(SELECT pg_catalog.unnest(CAST($1 AS type[])) AS col1, pg_catalog.unnest(CAST($2 AS type[])) AS col2, ...) AS alias` —
+zero extra round-trips, no temp tables. A composite-typed cell stays one column.
 
 ## API
 
@@ -59,7 +60,8 @@ A `BatchValuesRef` is a lightweight descriptor — not a QueryBuilder. Pass it t
 |--------|---------|
 | `orm.from(batchRef)` | Use batch as the primary FROM source |
 | `.join(batchRef, { on: ... })` | Join batch to a table in a SELECT query |
-| `orm.modify('table').join(batchRef, { on: ... })` | Batch UPDATE FROM |
+
+A batch UPDATE takes rows, not a `BatchValuesRef`: use `orm.update('table').batchSet(...)` (see example 3).
 
 **Note:** `orm.from(batchRef)` returns a `QueryBuilder<Record<string, unknown>>` — columns are
 not statically typed because the schema is runtime-defined.
@@ -87,8 +89,9 @@ const results = await orm.from(batch).all()
 Generated SQL:
 
 ```sql
-SELECT *
-FROM unnest(CAST($1 AS text[]), CAST($2 AS text[])) AS requested(path, name)
+SELECT requested.*
+FROM (SELECT pg_catalog.unnest(CAST($1 AS text[])) AS path,
+             pg_catalog.unnest(CAST($2 AS text[])) AS name) AS requested
 ```
 
 Parameters: `[['/src/a.ts', '/src/b.ts'], ['a.ts', 'b.ts']]`
@@ -129,9 +132,10 @@ const rows = await __batchCallsOrm.select('calls')
 Generated SQL:
 
 ```sql
-SELECT "calls".*
-FROM "calls"
-INNER JOIN unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS batch(id, callee_id)
+SELECT calls.*
+FROM calls
+JOIN (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id,
+             pg_catalog.unnest(CAST($2 AS integer[])) AS callee_id) AS batch
   ON calls.id = batch.id
 ```
 
@@ -141,74 +145,84 @@ Parameters: `[[1, 2, 3], [10, 20, 30]]`
 
 ### 3. Batch UPDATE FROM
 
-Update multiple rows in one query using the batch as the source of new values.
+Update multiple rows in one query. `batchSet()` takes the rows and builds the batch itself; a
+`BatchValuesRef` is a read source, and `orm.modify()` has no `join()`.
 
 ```typescript
-// doctest: skip — Invalid TableRef: missing TABLE_META symbol
-import { batchValues, eq, ref } from '@dbsp/core'
+import { schema, createOrm } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 
-const ids = [101, 102, 103]
-const newCalleeIds = [201, 202, 203]
+const __batchUpdateDb = schema({
+  calls: {
+    id: 'integer',
+    callee_id: 'integer',
+  },
+} as const);
+const __batchUpdateOrm = createOrm({ schema: __batchUpdateDb, adapter: createPgCompileOnlyAdapter() });
 
-const batch = orm.batchValues(
-  [ids, newCalleeIds],
-  ['id', 'callee_id'],
-  ['integer', 'integer'],
-)
-
-await orm.modify('calls')
-  .join(batch, { on: eq('calls.id', ref('batch.id')) })
-  .set({ callee_id: ref('batch.callee_id') })
-  .execute()
+const update = __batchUpdateOrm.update('calls')
+  .batchSet('id', [
+    { id: 101, callee_id: 201 },
+    { id: 102, callee_id: 202 },
+    { id: 103, callee_id: 203 },
+  ])
+  .dump();
 ```
 
 Generated SQL:
 
 ```sql
-UPDATE "calls"
-SET "callee_id" = batch.callee_id
-FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS batch(id, callee_id)
-WHERE calls.id = batch.id
+UPDATE calls
+SET callee_id = t.callee_id
+FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id,
+             pg_catalog.unnest(CAST($2 AS int4[])) AS callee_id) AS t
+WHERE calls.id = t.id
 ```
 
 Parameters: `[[101, 102, 103], [201, 202, 203]]`
 
 ---
 
-### 4. WITH ORDINALITY — row index column
+### 4. Ordinality — row number column
 
-Use `ordinality: true` to get a zero-indexed row number (`ord` column). Useful for
+Use `ordinality: true` to get an `ord` column numbering the batch rows from 1 (bigint). Useful for
 preserving caller-defined ordering in a JOIN or SELECT.
 
 ```typescript
-// doctest: skip — exec-only operation; uses files table not in default preamble schema
-import { batchValues } from '@dbsp/core'
+import { schema, createOrm, batchValues } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const __batchOrdDb = schema({ files: { path: 'text' } } as const);
+const __batchOrdOrm = createOrm({ schema: __batchOrdDb, adapter: createPgCompileOnlyAdapter() });
 
 const requestedPaths = ['/src/c.ts', '/src/a.ts', '/src/b.ts']
 
-const batch = batchValues(
+const requested = batchValues(
   [requestedPaths],
   ['path'],
   ['text'],
   { alias: 'requested', ordinality: true },
 )
 
-const results = await orm.from(batch)
-  .join('files', { on: eq('files.path', ref('requested.path')) })
-  .orderBy([{ column: 'requested.ord' }])
-  .all()
+const ordered = __batchOrdOrm.from(requested)
+  .orderBy('requested.ord')
+  .dump()
 ```
 
 Generated SQL:
 
 ```sql
-SELECT *
-FROM unnest(CAST($1 AS text[])) WITH ORDINALITY AS requested(path, ord)
-INNER JOIN "files" ON files.path = requested.path
+SELECT requested.*
+FROM (SELECT pg_catalog.unnest(CAST($1 AS text[])) AS path,
+             pg_catalog.unnest(ARRAY(SELECT g
+                                     FROM pg_catalog.generate_series(CAST(1 AS bigint),
+                                          GREATEST(pg_catalog.cardinality(CAST($1 AS text[])))) AS g
+                                     ORDER BY g)) AS ord) AS requested
 ORDER BY requested.ord ASC
 ```
 
-The `ord` column is automatically appended after all named columns when `ordinality: true`.
+The `ord` column is automatically appended after all named columns when `ordinality: true`. It numbers
+the rows of the longest array.
 
 ---
 
@@ -250,7 +264,8 @@ This avoids the PostgreSQL IN-list limit and keeps parameters as a single typed 
 ## Gotchas
 
 - **Column-major, not row-major** — `data` is an array of column arrays, not an array of row objects.
-  `[[ids...], [names...]]` not `[{id, name}, ...]`. The length of each column array must match the others.
+  `[[ids...], [names...]]` not `[{id, name}, ...]`. A read pads the shorter arrays with NULL; an insert or
+  upsert from a batch refuses arrays of unequal length.
 - **Type names are validated at construction time** — a type name is an identifier (`[a-zA-Z0-9_]`),
   optionally schema-qualified (`app.my_type`), with an optional `(N)` or `(N,M)` modifier and at most one trailing
   `[]` (`'int4[]'` and `'int4'` compile the same cast); a few multi-word built-ins such as `'character varying'`
