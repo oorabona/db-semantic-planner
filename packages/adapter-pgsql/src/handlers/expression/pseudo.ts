@@ -20,7 +20,7 @@ import {
 	sortBy,
 	sqlColumnRefStar,
 } from '../../ast-helpers.js';
-import { schemaForFromName } from '../../binding-registry.js';
+import { sourceBindingFor } from '../../binding-registry.js';
 import {
 	requireRelationTargetColumns,
 	resolveRelationTarget,
@@ -157,11 +157,11 @@ export function buildRecursiveScalarSubquery(config: RecursiveCteConfig): Node {
 		outerAlias,
 		outerSeedColumn ?? (isAncestors ? fkColumn : pkColumn),
 	);
-	const schemaName = schemaForFromName(
-		ctx.schema === undefined ? undefined : queryLocal(ctx.schema),
-		table,
-		ctx.scope,
-	);
+	const schemaName =
+		ctx.schema === undefined ||
+		sourceBindingFor(ctx.scope, queryLocal(table)) !== undefined
+			? undefined
+			: queryLocal(ctx.schema);
 
 	// Inner alias for CTE iterations
 	const innerAlias = '__n';
@@ -607,11 +607,11 @@ export const singleHopPseudoHandler: ExpressionHandler = {
 			ctx.dbCasing ?? 'preserve',
 			{ kind: 'column', table, column: pkColumn },
 		);
-		const schemaName = schemaForFromName(
-			ctx.schema === undefined ? undefined : queryLocal(ctx.schema),
-			table,
-			ctx.scope,
-		);
+		const schemaName =
+			ctx.schema === undefined ||
+			sourceBindingFor(ctx.scope, queryLocal(table)) !== undefined
+				? undefined
+				: queryLocal(ctx.schema);
 		const dbCol = resolveDeclaredIdentifier(
 			ctx.declaredNames,
 			ctx.dbCasing ?? 'preserve',
@@ -762,11 +762,11 @@ export const chainedPseudoHandler: ExpressionHandler = {
 			ctx.dbCasing ?? 'preserve',
 			{ kind: 'column', table, column: fkColumn },
 		);
-		const schemaName = schemaForFromName(
-			ctx.schema === undefined ? undefined : queryLocal(ctx.schema),
-			table,
-			ctx.scope,
-		);
+		const schemaName =
+			ctx.schema === undefined ||
+			sourceBindingFor(ctx.scope, queryLocal(table)) !== undefined
+				? undefined
+				: queryLocal(ctx.schema);
 
 		// Build from innermost to outermost
 		// Start with the final column selection

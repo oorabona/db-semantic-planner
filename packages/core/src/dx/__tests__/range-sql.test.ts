@@ -975,7 +975,10 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 		);
 	});
 
-	it('RF14 unplanned read with a subquery bound: the default-filter walker refuses it', () => {
+	// The default filter of a subquery bound is asserted in the adapter's
+	// raw-cte tests: this harness loads a second copy of core with the adapter,
+	// so a read policy registered here is not the one the adapter reads.
+	it('RF14 unplanned read with a parameter bound compiles in a recursive step', () => {
 		const tables = {
 			users: { id: { type: 'integer', primaryKey: true }, name: 'text' },
 			posts: {
@@ -1004,9 +1007,6 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 							.where(rangeOverlaps('span', { lower: bound, upper: 6 })),
 					),
 				);
-		expect(() =>
-			form.recursive('tree', { base, step: step(subquery('users').max('id')) }),
-		).toThrow("Default filter for table 'users' is not supported at raw CTE.");
 		expect(
 			form.recursive('tree', { base, step: step(param(5)) }).dump().params,
 		).toEqual([5, 6]);

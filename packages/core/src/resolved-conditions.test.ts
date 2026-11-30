@@ -36,7 +36,12 @@ describe('typed WHERE resolution', () => {
 						kind: 'comparison',
 						left: {
 							kind: 'column',
-							range: { id: 'r0', table: 'users', alias: 'users' },
+							range: {
+								id: 'r0',
+								table: 'users',
+								alias: 'users',
+								source: 'declared',
+							},
 							column: 'id',
 						},
 						operator: 'eq',
@@ -51,7 +56,12 @@ describe('typed WHERE resolution', () => {
 						kind: 'null',
 						left: {
 							kind: 'column',
-							range: { id: 'r0', table: 'users', alias: 'users' },
+							range: {
+								id: 'r0',
+								table: 'users',
+								alias: 'users',
+								source: 'declared',
+							},
 							column: 'name',
 						},
 						operator: 'isNull',

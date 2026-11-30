@@ -9,6 +9,7 @@ import { nullConstNode } from '../../ast-helpers.js';
 import {
 	declaredRelationBindingFor,
 	type RelationBinding,
+	rangeTableBindingFor,
 	relationBinding,
 	relationBindingFor,
 } from '../../binding-registry.js';
@@ -135,7 +136,7 @@ export function resolveAddressedColumn(
 	correlationRelation?: string,
 ) {
 	const range = operand.range;
-	const source = relationBindingFor(ctx.scope, queryLocal(range.table));
+	const source = rangeTableBindingFor(ctx.scope, queryLocal(range.table));
 	const binding =
 		relationBindingFor(ctx.scope, queryLocal(range.alias)) ??
 		(source && source.kind !== 'declared-table'

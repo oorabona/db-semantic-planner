@@ -43,9 +43,9 @@ import {
 import {
 	emittedBindName,
 	hasBindingName,
-	localSourcePredicate,
 	queryScope,
 	relationBinding,
+	sourceClassifier,
 	withBindingName,
 } from './binding-registry.js';
 import { buildCustomFnFilter, renumberParamRefsInAst } from './compiler.js';
@@ -597,7 +597,7 @@ function mutationValuePreparer(
 			deps.model,
 			{
 				label: position,
-				isLocalSource: localSourcePredicate(deps.bindingNames, deps.scope),
+				classifySource: sourceClassifier(deps.bindingNames, deps.scope),
 				...(position === 'VALUES' && { unreadableRoot: refuseRead }),
 			},
 		);
@@ -1178,7 +1178,7 @@ function resolvedMutationWhere(
 		deps.model,
 		0,
 		[],
-		localSourcePredicate(deps.bindingNames, deps.scope),
+		sourceClassifier(deps.bindingNames, deps.scope),
 	);
 	if (!resolved) {
 		throw new Error(

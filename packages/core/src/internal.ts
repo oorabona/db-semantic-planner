@@ -109,7 +109,10 @@ export {
 	validateRecursiveSetOperation,
 	validateResolvedIncludeStrategy,
 } from './planner.js';
-export { getRelationalReadPlan } from './relational-read-plans.js';
+export {
+	getRelationalReadPlan,
+	getRelationalReadPolicy,
+} from './relational-read-plans.js';
 export {
 	resolveFromlessExpression,
 	resolveSelectWhere,

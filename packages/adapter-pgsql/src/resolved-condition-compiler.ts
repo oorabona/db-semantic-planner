@@ -28,7 +28,10 @@ import {
 	stringConstNode,
 	typeCast,
 } from './ast-helpers.js';
-import { relationBindingFor } from './binding-registry.js';
+import {
+	assertDeclaredTableNameable,
+	sourceBindingFor,
+} from './binding-registry.js';
 import { mapModelIRTypeToPgBase } from './compiler-utils.js';
 import {
 	dbTypeCastTarget,
@@ -402,19 +405,25 @@ function comparison(
 	return compileComparison(op(operator), left, rhs(right, ctx, state, operand));
 }
 function from(range: ResolvedRange, ctx: CompilerContext): Node {
-	const binding = relationBindingFor(ctx.scope, queryLocal(range.table));
-	const local =
-		binding?.kind === 'cte-bind' || binding?.kind === 'batch-values'
-			? binding
-			: undefined;
-	return sqlRangeVar(
+	const local = sourceBindingFor(ctx.scope, queryLocal(range.table));
+	const name =
 		local?.qualifier ??
-			resolveDeclaredIdentifier(ctx.declaredNames, ctx.dbCasing ?? 'preserve', {
-				kind: 'table',
-				table: range.table,
-			}),
+		resolveDeclaredIdentifier(ctx.declaredNames, ctx.dbCasing ?? 'preserve', {
+			kind: 'table',
+			table: range.table,
+		});
+	if (local === undefined)
+		assertDeclaredTableNameable(
+			range.table,
+			name,
+			ctx.scope,
+			ctx.bindingNames,
+			ctx.schema !== undefined,
+		);
+	return sqlRangeVar(
+		name,
 		queryLocal(range.alias),
-		(local && local.kind !== 'declared-table') || ctx.schema === undefined
+		local !== undefined || ctx.schema === undefined
 			? undefined
 			: queryLocal(ctx.schema),
 	);

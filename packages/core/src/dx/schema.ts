@@ -326,9 +326,11 @@ export interface SchemaOptions {
 	 * information and is left to PostgreSQL. Context-only expression leaves are refused.
 	 * Filters apply to every table scan of a read. Opt out with a builder's
 	 * `withoutDefaultFilters()` or `orm.withoutDefaultFilters()`.
-	 * Mutations and raw SQL are unfiltered. Many-to-many junction tables (#787),
-	 * NQL pseudo-column projections, binding relation-column projections and relation
-	 * reads from projected CTEs refuse applicable filters by table and query path.
+	 * Mutations and raw SQL are unfiltered. Many-to-many junction tables (#787)
+	 * and, in NQL, pseudo-column projections, binding relation-column projections
+	 * and relation reads from projected CTEs refuse applicable filters by table and
+	 * query path. Fluent reads under a CTE plan each declared table's filter and
+	 * leave the CTE unfiltered.
 	 */
 	defaultFilters?: Record<string, WhereIntent>;
 	/**

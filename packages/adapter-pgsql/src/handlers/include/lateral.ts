@@ -237,25 +237,32 @@ function compileLateralCascade(
 	const scopedCtx: CompilerContext = {
 		...ctx,
 		aliasColumnAuthorities,
-		scope: queryScope([
-			...((
-				ctx.scope ??
+		scope: queryScope(
+			[
+				...((
+					ctx.scope ??
+					queryScopeForBindingProjections(
+						ctx.bindingNames,
+						ctx.relationTargetProjections,
+					)
+				)?.bindings.values() ?? []),
+				relationBinding({
+					qualifier: queryLocal(innerAlias),
+					kind: 'declared-table',
+					logicalTable: targetTable,
+				}),
+				relationBinding({
+					qualifier: queryLocal(lateralAlias),
+					kind: 'declared-table',
+					logicalTable: targetTable,
+				}),
+			],
+			ctx.scope ??
 				queryScopeForBindingProjections(
 					ctx.bindingNames,
 					ctx.relationTargetProjections,
-				)
-			)?.bindings.values() ?? []),
-			relationBinding({
-				qualifier: queryLocal(innerAlias),
-				kind: 'declared-table',
-				logicalTable: targetTable,
-			}),
-			relationBinding({
-				qualifier: queryLocal(lateralAlias),
-				kind: 'declared-table',
-				logicalTable: targetTable,
-			}),
-		]),
+				),
+		),
 	};
 
 	// Build the LATERAL subquery

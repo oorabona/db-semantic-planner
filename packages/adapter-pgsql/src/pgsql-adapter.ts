@@ -1,6 +1,5 @@
 import {
 	copyDefaultFilters,
-	getRelationalReadPlan,
 	planInScope,
 	resolveFromlessExpression,
 	resolveReportIncludes,
@@ -95,6 +94,7 @@ import {
 import {
 	compileCteQuery as compileCteQueryImpl,
 	compileRecursive as compileRecursiveImpl,
+	issuedReadPlan,
 } from './adapter-compiler-recursive.js';
 import {
 	assertPlannedReportAuthority,
@@ -112,9 +112,9 @@ import {
 	type BindingNameRegistry,
 	emittedBindName,
 	hasBindingName,
-	localSourcePredicate,
 	type QueryScope,
-	relationBindingFor,
+	sourceBindingFor,
+	sourceClassifier,
 } from './binding-registry.js';
 import {
 	dbTypeCastTarget,
@@ -2147,7 +2147,7 @@ function compileNqlRuntimeBindingCte(
 	const sourceBinding =
 		sourceTable === undefined
 			? undefined
-			: relationBindingFor(deps.scope, queryLocal(sourceTable));
+			: sourceBindingFor(deps.scope, queryLocal(sourceTable));
 	// #217: an aliased mutation RETURNING projects OUTPUT names that are not
 	// physical columns of the source table. The CTE header (columnSql) names
 	// the outputs positionally, so the source-table anchor and the type walk
@@ -2299,12 +2299,12 @@ export function createNqlBindingSelectPlan(
 	query: QueryIntent,
 	model: ModelIR | undefined,
 	defaultFilters?: CompileOptions['defaultFilters'],
-	isLocalSource?: (name: string) => boolean,
+	classifySource?: (name: string) => 'local' | 'declared',
 ): PlanReport {
 	const resolution = resolveReportIncludes(query, [], model, {
 		...(defaultFilters && { defaultFilters }),
 		skipRootDefaultFilter: true,
-		isLocalSource,
+		classifySource,
 	});
 	return markPlannedReport({
 		rootTable: query.from,
@@ -3225,7 +3225,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				bindingProjections,
 			);
 			const queryFromBinding = hasBindingName(bindingNames, bundle.query.from);
-			const isLocalSource = localSourcePredicate(bindingNames, deps.scope);
+			const classifySource = sourceClassifier(bindingNames, deps.scope);
 			const scanFilters = options?.defaultFilters
 				? copyDefaultFilters(
 						options.defaultFilters,
@@ -3239,7 +3239,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							bundle.query as QueryIntent,
 							deps.model,
 							scanFilters,
-							isLocalSource,
+							classifySource,
 						)
 					: planInScope(
 							bundle.query,
@@ -3251,7 +3251,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								dialectCapabilities:
 									options?.dialectCapabilities ?? this.dialectCapabilities,
 							},
-							{ isLocalSource },
+							{ classifySource },
 						));
 			const compiled = compileSelectEnvelope<T>(
 				planReport,
@@ -3972,29 +3972,35 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				bindingProjections,
 			);
 			const queryFromBinding = hasBindingName(bindingNames, query.from);
-			const isLocalSource = localSourcePredicate(bindingNames, deps.scope);
-			const issuedPlan = getRelationalReadPlan(query, queryFromBinding);
+			const classifySource = sourceClassifier(bindingNames, deps.scope);
+			const issued = issuedReadPlan(
+				query,
+				bindingNames,
+				deps.scope,
+				options?.defaultFilters,
+			);
 			const planReport =
-				issuedPlan ??
-				(queryFromBinding
-					? createNqlBindingSelectPlan(
-							query,
-							model,
-							options?.defaultFilters,
-							isLocalSource,
-						)
-					: planInScope(
-							query,
-							model,
-							{
-								...(options?.defaultFilters && {
-									defaultFilters: options.defaultFilters,
-								}),
-								dialectCapabilities:
-									options?.dialectCapabilities ?? this.dialectCapabilities,
-							},
-							{ isLocalSource },
-						));
+				'report' in issued
+					? issued.report
+					: queryFromBinding
+						? createNqlBindingSelectPlan(
+								query,
+								model,
+								issued.filters,
+								classifySource,
+							)
+						: planInScope(
+								query,
+								model,
+								{
+									...(issued.filters && {
+										defaultFilters: issued.filters,
+									}),
+									dialectCapabilities:
+										options?.dialectCapabilities ?? this.dialectCapabilities,
+								},
+								{ classifySource },
+							);
 			const compiled = compileSelectEnvelope(
 				planReport,
 				leafOptions,

@@ -55,12 +55,14 @@ import {
 	type BindingNameRegistry,
 	declaredRelationBindingFor,
 	hasBindingName,
-	localSourcePredicate,
 	type QueryScope,
 	queryScope,
 	type RelationBinding,
 	relationBinding,
-	relationBindingFor,
+	shadowedTableMessage,
+	sourceBindingFor,
+	sourceClassifier,
+	tableBindingFor,
 } from './binding-registry.js';
 import { compileCondition } from './condition-compiler.js';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
@@ -580,20 +582,19 @@ export class PlanCompiler {
 
 	/** Build immutable context for handler-based WHERE compilation */
 	private handlerCtx(): HandlerCompilerContext {
-		const bindings = [
-			...((
-				this.scope ??
-				queryScopeForBindingProjections(
-					this.bindingNames,
-					this.relationTargetProjections,
-				)
-			)?.bindings.values() ?? []),
-		];
+		const parentScope =
+			this.scope ??
+			queryScopeForBindingProjections(
+				this.bindingNames,
+				this.relationTargetProjections,
+			);
+		const bindings = [...(parentScope?.bindings.values() ?? [])];
 		const localRootAlias =
 			this.currentRootAlias !== undefined &&
 			this.isQueryLocalSource(this.currentRootTable)
 				? localAliasBinding(
 						bindings,
+						parentScope,
 						this.currentRootTable,
 						this.currentRootAlias,
 					)
@@ -605,7 +606,7 @@ export class PlanCompiler {
 				: this.tableIdentifier(this.currentRootTable);
 		if (
 			this.currentRootTable.length > 0 &&
-			relationBindingFor(this.scope, queryLocal(this.currentRootTable)) ===
+			tableBindingFor(this.scope, queryLocal(this.currentRootTable)) ===
 				undefined &&
 			declaredRelationBindingFor(this.scope, this.currentRootTable) ===
 				undefined &&
@@ -624,7 +625,8 @@ export class PlanCompiler {
 				}),
 			);
 		}
-		const scope = bindings.length > 0 ? queryScope(bindings) : undefined;
+		const scope =
+			bindings.length > 0 ? queryScope(bindings, parentScope) : undefined;
 		return {
 			dbCasing: this.dbCasing,
 			...(this.declaredNames !== undefined && {
@@ -971,15 +973,13 @@ export class PlanCompiler {
 				currentAlias === this.tableIdentifier(plan.rootTable))
 				? plan.rootAlias
 				: (currentAlias ?? plan.rootTable);
-		const bindings = [
-			...((
-				this.scope ??
-				queryScopeForBindingProjections(
-					this.bindingNames,
-					this.relationTargetProjections,
-				)
-			)?.bindings.values() ?? []),
-		];
+		const parentScope =
+			this.scope ??
+			queryScopeForBindingProjections(
+				this.bindingNames,
+				this.relationTargetProjections,
+			);
+		const bindings = [...(parentScope?.bindings.values() ?? [])];
 		const boundQualifiers = new Set(
 			bindings.map((binding) => identifierText(binding.qualifier)),
 		);
@@ -992,7 +992,12 @@ export class PlanCompiler {
 			plan.rootAlias !== undefined &&
 			!boundQualifiers.has(declaredRoot) &&
 			this.isQueryLocalSource(plan.rootTable)
-				? localAliasBinding(bindings, plan.rootTable, plan.rootAlias)
+				? localAliasBinding(
+						bindings,
+						parentScope,
+						plan.rootTable,
+						plan.rootAlias,
+					)
 				: undefined;
 		if (localRoot) {
 			bindings.push(localRoot);
@@ -1038,7 +1043,8 @@ export class PlanCompiler {
 			);
 			boundQualifiers.add(emittedAlias);
 		}
-		const scope = bindings.length > 0 ? queryScope(bindings) : undefined;
+		const scope =
+			bindings.length > 0 ? queryScope(bindings, parentScope) : undefined;
 		return {
 			...(this.declaredNames !== undefined && {
 				declaredNames: this.declaredNames,
@@ -1131,27 +1137,32 @@ export class PlanCompiler {
 		plan: SimplifiedPlanReport,
 		table: string,
 	): string | undefined {
-		return hasBindingName(this.scope ?? this.bindingNames, queryLocal(table))
+		return this.isQueryLocalSource(table)
 			? undefined
 			: (plan.schema ?? this.schema);
 	}
 
-	/** A FROM name bound in this query to a local source (an NQL binding, a CTE or a BatchValues range). */
+	/** A FROM name bound in this query to a local source (an NQL binding or a CTE). */
 	private isQueryLocalSource(name: string): boolean {
-		return localSourcePredicate(this.bindingNames, this.scope)(name);
+		return sourceClassifier(this.bindingNames, this.scope)(name) === 'local';
 	}
 
 	private isNqlBindingRoot(plan: SimplifiedPlanReport): boolean {
-		return hasBindingName(
-			this.scope ?? this.bindingNames,
-			queryLocal(plan.rootTable),
-		);
+		return this.isQueryLocalSource(plan.rootTable);
 	}
 
 	/** Classify a FROM target before it reaches the typed AST façade. */
-	private tableIdentifier(table: string): SqlIdentifier {
+	private tableIdentifier(
+		table: string,
+		/**
+		 * A join target emitted schema-qualified can be named past a CTE of
+		 * its name. A root or scalar FROM keeps the refusal: its columns are
+		 * addressed through the qualifier the CTE holds (#1173).
+		 */
+		qualifiedJoinTarget = false,
+	): SqlIdentifier {
 		const scoped =
-			relationBindingFor(this.scope, queryLocal(table)) ??
+			tableBindingFor(this.scope, queryLocal(table)) ??
 			declaredRelationBindingFor(this.scope, table);
 		if (scoped !== undefined) return scoped.qualifier;
 		if (hasBindingName(this.bindingNames, queryLocal(table))) {
@@ -1163,15 +1174,12 @@ export class PlanCompiler {
 			{ kind: 'table', table },
 		);
 		const emittedName = identifierText(identifier);
-		const shadowingLocal = [...(this.scope?.bindings.values() ?? [])].find(
-			(binding) =>
-				binding.kind === 'cte-bind' &&
-				identifierText(binding.qualifier) === emittedName,
-		);
-		if (shadowingLocal !== undefined || this.bindingNames?.has(emittedName)) {
-			throw new Error(
-				`Declared table '${table}' emits as '${emittedName}', which is shadowed by bind or CTE '${emittedName}' in scope.`,
-			);
+		if (
+			!qualifiedJoinTarget &&
+			(this.scope?.sources.has(emittedName) ||
+				this.bindingNames?.has(emittedName))
+		) {
+			throw new Error(shadowedTableMessage(table, emittedName));
 		}
 		return identifier;
 	}
@@ -1518,19 +1526,22 @@ export class PlanCompiler {
 				hasCompleteManyToManyProof
 					? {
 							...handlerContext,
-							scope: queryScope([
-								...(handlerContext.scope?.bindings.values() ?? []),
-								relationBinding({
-									qualifier: queryLocal(relatedAlias),
-									kind: 'declared-table',
-									logicalTable: fields.targetTable,
-								}),
-								relationBinding({
-									qualifier: queryLocal(junctionAlias!),
-									kind: 'declared-table',
-									logicalTable: fields.through!,
-								}),
-							]),
+							scope: queryScope(
+								[
+									...(handlerContext.scope?.bindings.values() ?? []),
+									relationBinding({
+										qualifier: queryLocal(relatedAlias),
+										kind: 'declared-table',
+										logicalTable: fields.targetTable,
+									}),
+									relationBinding({
+										qualifier: queryLocal(junctionAlias!),
+										kind: 'declared-table',
+										logicalTable: fields.through!,
+									}),
+								],
+								handlerContext.scope,
+							),
 						}
 					: handlerContext;
 			const relatedColumn = expressionQualifiedColumnRef(
@@ -2953,12 +2964,17 @@ export class PlanCompiler {
 				undefined,
 				this.schemaIdentifier(this.schemaForRangeVar(plan, plan.rootTable)),
 			);
+		const targetSchema = this.schemaForRangeVar(
+			plan,
+			decision.targetTable ?? '',
+		);
 		const targetTable = sqlRangeVar(
-			this.tableIdentifier(decision.targetTable ?? ''),
-			decision.alias === undefined ? undefined : queryLocal(decision.alias),
-			this.schemaIdentifier(
-				this.schemaForRangeVar(plan, decision.targetTable ?? ''),
+			this.tableIdentifier(
+				decision.targetTable ?? '',
+				targetSchema !== undefined,
 			),
+			decision.alias === undefined ? undefined : queryLocal(decision.alias),
+			this.schemaIdentifier(targetSchema),
 		);
 
 		const sourceColumn = toColumnList(decision.sourceColumn);
@@ -3020,14 +3036,13 @@ export function compilePlan(
  */
 function localAliasBinding(
 	bindings: readonly RelationBinding[],
+	scope: QueryScope | undefined,
 	source: string,
 	alias: string,
 ): RelationBinding | undefined {
 	if (bindings.some((binding) => identifierText(binding.qualifier) === alias))
 		return undefined;
-	const local = bindings.find(
-		(binding) => identifierText(binding.qualifier) === source,
-	);
+	const local = sourceBindingFor(scope, queryLocal(source));
 	if (local === undefined) return undefined;
 	return relationBinding({
 		qualifier: queryLocal(alias),

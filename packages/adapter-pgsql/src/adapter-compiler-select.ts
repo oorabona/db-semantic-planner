@@ -30,11 +30,12 @@ import type { Node } from '@pgsql/types';
 import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
 import { andExpr, funcCall, sqlRangeVar } from './ast-helpers.js';
 import {
+	assertDeclaredTableNameable,
 	declaredRelationBindingFor,
-	localSourcePredicate,
 	queryScope,
 	relationBinding,
-	relationBindingFor,
+	sourceClassifier,
+	tableBindingFor,
 } from './binding-registry.js';
 import {
 	aggregateProjectionIdentity,
@@ -178,7 +179,7 @@ function sourceBinding(
 	deps: AdapterCompilerDeps,
 ): ReturnType<typeof relationBinding> {
 	const existing =
-		relationBindingFor(deps.scope, queryLocal(rootTable)) ??
+		tableBindingFor(deps.scope, queryLocal(rootTable)) ??
 		declaredRelationBindingFor(deps.scope, rootTable);
 	if (existing !== undefined) return existing;
 	return relationBinding({
@@ -197,7 +198,7 @@ function hasSourceBinding(
 	deps: AdapterCompilerDeps,
 ): boolean {
 	return (
-		relationBindingFor(deps.scope, queryLocal(rootTable)) !== undefined ||
+		tableBindingFor(deps.scope, queryLocal(rootTable)) !== undefined ||
 		declaredRelationBindingFor(deps.scope, rootTable) !== undefined
 	);
 }
@@ -356,14 +357,21 @@ function compileJoinIntents(
 	const rootBinding = sourceBinding(rootTable, deps);
 
 	const results: PlanDecision[] = [];
-	const initialScope = queryScope([
-		...(deps.scope?.bindings.values() ?? []),
-		...(!hasSourceBinding(rootTable, deps) ? [rootBinding] : []),
-	]);
+	const initialScope = queryScope(
+		[
+			...(deps.scope?.bindings.values() ?? []),
+			...(!hasSourceBinding(rootTable, deps) ? [rootBinding] : []),
+		],
+		deps.scope,
+	);
 
 	// One local scope grows in execution order; each ON sees itself and prior joins.
 	const joinBindings = new Map(initialScope.bindings);
-	const joinScope = { bindings: joinBindings };
+	const joinScope = {
+		bindings: joinBindings,
+		sources: initialScope.sources,
+		...(initialScope.captures && { captures: initialScope.captures }),
+	};
 	for (const join of execution.joins) {
 		const range = join.range;
 		if (join.kind === 'values') {
@@ -377,7 +385,7 @@ function compileJoinIntents(
 				]),
 			);
 		} else {
-			const source = relationBindingFor(deps.scope, queryLocal(range.table));
+			const source = tableBindingFor(deps.scope, queryLocal(range.table));
 			joinBindings.set(
 				range.alias,
 				relationBinding({
@@ -530,20 +538,32 @@ function compileJoinIntents(
 
 			// Store rarg + onNode separately — the 'join' case in compiler.ts wraps
 			// from[0] as larg so multiple .join() calls chain correctly.
-			const joinedSource = relationBindingFor(
+			const joinedSource = tableBindingFor(
 				deps.scope,
 				queryLocal(resolved.range.table),
 			);
-			const joinedRangeVar = sqlRangeVar(
-				joinedSource?.qualifier ??
-					resolveDeclaredIdentifier(
-						deps.declaredNames,
-						deps.dbCasing ?? 'preserve',
-						{ kind: 'table', table: resolved.range.table },
-					),
-				queryLocal(tableAlias),
+			const joinedIsLocal =
 				joinedSource?.kind === 'cte-bind' ||
-					joinedSource?.kind === 'batch-values'
+				joinedSource?.kind === 'batch-values';
+			const joinedName =
+				joinedSource?.qualifier ??
+				resolveDeclaredIdentifier(
+					deps.declaredNames,
+					deps.dbCasing ?? 'preserve',
+					{ kind: 'table', table: resolved.range.table },
+				);
+			if (!joinedIsLocal)
+				assertDeclaredTableNameable(
+					resolved.range.table,
+					joinedName,
+					deps.scope,
+					deps.bindingNames,
+					schemaName !== undefined,
+				);
+			const joinedRangeVar = sqlRangeVar(
+				joinedName,
+				queryLocal(tableAlias),
+				joinedIsLocal
 					? undefined
 					: schemaName === undefined
 						? undefined
@@ -1114,13 +1134,16 @@ export function compileSelectEnvelope<T = unknown>(
 	const compilerScope =
 		batchValuesSource === undefined
 			? deps.scope
-			: queryScope([
-					...(deps.scope?.bindings.values() ?? []),
-					batchValuesBinding(batchValuesSource.alias, [
-						...batchValuesSource.columns,
-						...(batchValuesSource.ordinality ? ['ord'] : []),
-					]),
-				]);
+			: queryScope(
+					[
+						...(deps.scope?.bindings.values() ?? []),
+						batchValuesBinding(batchValuesSource.alias, [
+							...batchValuesSource.columns,
+							...(batchValuesSource.ordinality ? ['ord'] : []),
+						]),
+					],
+					deps.scope,
+				);
 	const compilerOptions: CompilerOptions = {
 		dbCasing: deps.dbCasing ?? 'preserve',
 		...(deps.declaredNames !== undefined && {
@@ -1364,19 +1387,21 @@ export function compileSelectEnvelope<T = unknown>(
 	if (nested)
 		assertScalarBodyArity(
 			result.ast,
-			localSourcePredicate(deps.bindingNames, deps.scope)(plan.rootTable)
+			sourceClassifier(deps.bindingNames, deps.scope)(plan.rootTable) ===
+				'local'
 				? undefined
 				: (resolvedModelForCompiler?.getTable(plan.rootTable)?.columns.length ??
 						1),
 		);
-	const isLocalSource = localSourcePredicate(deps.bindingNames, deps.scope);
+	const classifySource = sourceClassifier(deps.bindingNames, deps.scope);
 	// A CTE, a binding or a BatchValues source, at the root or in a join (#1147
 	// lifts this carve-out).
 	const readsLocalSource =
 		plan.intent?.batchValuesSource !== undefined ||
-		isLocalSource(plan.rootTable) ||
+		classifySource(plan.rootTable) === 'local' ||
 		(plan.execution?.joins ?? []).some(
-			(join) => join.kind === 'values' || isLocalSource(join.range.table),
+			(join) =>
+				join.kind === 'values' || classifySource(join.range.table) === 'local',
 		);
 	const baseEnv = fromAstProjection<T>({
 		sql: result.sql,
@@ -1492,7 +1517,7 @@ export function nestedSelectCompiler(
 		enclosingQualifiers.set(
 			range.alias,
 			range.alias !== range.table ||
-				localSourcePredicate(deps.bindingNames, deps.scope)(range.table)
+				sourceClassifier(deps.bindingNames, deps.scope)(range.table) === 'local'
 				? range.alias
 				: identifierText(
 						resolveDeclaredIdentifier(

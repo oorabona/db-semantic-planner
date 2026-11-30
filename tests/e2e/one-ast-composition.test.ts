@@ -2,7 +2,15 @@
  * Composed statements on a real database (ADR 0012): a set operation keeps
  * its grouping, and an orm.recursive depth guard cuts the walk where it says.
  */
-import { createOrm, eq, exprRef, literal, op, schema } from '@dbsp/core';
+import {
+	createOrm,
+	eq,
+	exprRef,
+	isNull,
+	literal,
+	op,
+	schema,
+} from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
 	closeTestDb,
@@ -35,9 +43,10 @@ beforeAll(async () => {
 		 INSERT INTO a_values (id, v) VALUES (1, 1);
 		 INSERT INTO b_values (id, v) VALUES (1, 1);
 		 INSERT INTO c_values (id, v) VALUES (1, 2);
-		 CREATE TABLE nodes (id integer PRIMARY KEY, parent_id integer);
+		 CREATE TABLE nodes (id integer PRIMARY KEY, parent_id integer, hidden timestamp);
 		 INSERT INTO nodes (id, parent_id) VALUES
-		   (1, NULL), (2, 1), (3, 2), (4, 3), (5, 4), (6, 5);`,
+		   (1, NULL), (2, 1), (3, 2), (4, 3), (5, 4), (6, 5);
+		 CREATE TABLE chain (id integer PRIMARY KEY, hidden timestamp);`,
 	);
 });
 
@@ -93,5 +102,56 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			{ id: 2, depth: 2 },
 			{ id: 3, depth: 3 },
 		]);
+	});
+
+	it('a step that joins its own CTE filters the table it scans, not the CTE named like a filtered table', async () => {
+		const adapter = await getTestAdapter();
+		const hidden = { type: 'timestamp', nullable: true } as const;
+		const filtered = schema(
+			{
+				nodes: {
+					id: { type: 'integer', primaryKey: true },
+					parentId: { type: 'integer', nullable: true },
+					hidden,
+				},
+				chain: { id: { type: 'integer', primaryKey: true }, hidden },
+			},
+			undefined,
+			{ defaultFilters: { nodes: isNull('hidden'), chain: isNull('hidden') } },
+		);
+		const orm = createOrm({ schema: filtered, adapter }).withSchema(SCHEMA);
+		const walk = (o: typeof orm) =>
+			o
+				.recursive('chain', {
+					base: o.select('nodes').columns(['id']).where(eq('id', 1)),
+					step: o
+						.select('nodes')
+						.join('chain', {
+							on: eq('nodes.parentId', exprRef('chain.id')),
+							as: 'chain',
+						})
+						.columns(['id']),
+					unionAll: false,
+				})
+				.orderBy('id');
+		expect(walk(orm).dump().sql).toBe(
+			`WITH RECURSIVE chain AS (SELECT nodes.id FROM ${SCHEMA}.nodes WHERE nodes.hidden IS NULL AND nodes.id = $1 UNION SELECT nodes.id FROM ${SCHEMA}.nodes JOIN chain AS chain ON nodes.parent_id = chain.id WHERE nodes.hidden IS NULL) SELECT chain.* FROM chain ORDER BY chain.id ASC`,
+		);
+		await execInSchema(
+			SCHEMA,
+			"UPDATE nodes SET hidden = '2026-01-01' WHERE id = 3",
+		);
+		try {
+			expect(
+				(await walk(orm).all()).map((row) => (row as { id: number }).id),
+			).toEqual([1, 2]);
+			expect(
+				(await walk(orm.withoutDefaultFilters() as typeof orm).all()).map(
+					(row) => (row as { id: number }).id,
+				),
+			).toEqual([1, 2, 3, 4, 5, 6]);
+		} finally {
+			await execInSchema(SCHEMA, 'UPDATE nodes SET hidden = NULL WHERE id = 3');
+		}
 	});
 });

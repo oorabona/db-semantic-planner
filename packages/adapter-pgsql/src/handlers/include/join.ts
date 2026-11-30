@@ -26,6 +26,7 @@ import {
 	sqlResTarget,
 } from '../../ast-helpers.js';
 import {
+	assertDeclaredTableNameable,
 	queryScope,
 	relationBinding,
 	relationBindingFor,
@@ -67,21 +68,30 @@ function buildJoin(
 		ctx,
 	);
 
+	const localTarget = resolveRelationTarget(
+		queryLocal(targetTable),
+		ctx,
+	).cteName;
+	const targetName =
+		localTarget ??
+		resolveDeclaredIdentifier(ctx.declaredNames, ctx.dbCasing ?? 'preserve', {
+			kind: 'table',
+			table: targetTable,
+		});
+	if (localTarget === undefined)
+		assertDeclaredTableNameable(
+			targetTable,
+			targetName,
+			ctx.scope,
+			ctx.bindingNames,
+			ctx.schema !== undefined,
+		);
 	const joinExpr: JoinExpr = {
 		jointype: joinType === 'inner' ? 'JOIN_INNER' : 'JOIN_LEFT',
 		rarg: sqlRangeVar(
-			resolveRelationTarget(queryLocal(targetTable), ctx).cteName ??
-				resolveDeclaredIdentifier(
-					ctx.declaredNames,
-					ctx.dbCasing ?? 'preserve',
-					{
-						kind: 'table',
-						table: targetTable,
-					},
-				),
+			targetName,
 			queryLocal(targetAlias),
-			resolveRelationTarget(queryLocal(targetTable), ctx).cteName ===
-				undefined && ctx.schema !== undefined
+			localTarget === undefined && ctx.schema !== undefined
 				? queryLocal(ctx.schema)
 				: undefined,
 		),
@@ -151,18 +161,26 @@ export const joinIncludeHandler: IncludeHandler = {
 		});
 		const scopedCtx: CompilerContext = {
 			...ctx,
-			scope: queryScope([
-				...((
-					ctx.scope ??
+			scope: queryScope(
+				[
+					...((
+						ctx.scope ??
+						queryScopeForBindingProjections(
+							ctx.bindingNames,
+							ctx.relationTargetProjections,
+						)
+					)?.bindings.values() ?? []),
+					...(relationBindingFor(ctx.scope, targetBinding.qualifier) ===
+					undefined
+						? [targetBinding]
+						: []),
+				],
+				ctx.scope ??
 					queryScopeForBindingProjections(
 						ctx.bindingNames,
 						ctx.relationTargetProjections,
-					)
-				)?.bindings.values() ?? []),
-				...(relationBindingFor(ctx.scope, targetBinding.qualifier) === undefined
-					? [targetBinding]
-					: []),
-			]),
+					),
+			),
 		};
 		const join = buildJoin(
 			targetTable,
