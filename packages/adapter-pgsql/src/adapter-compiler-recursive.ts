@@ -60,8 +60,8 @@ import { createCompilerState } from './handlers/index.js';
 import { serialiseJsonArray } from './json-array-cells.js';
 import { createParamRef, createTypeCastParamRef } from './param-ref.js';
 import {
-	dropPositionalUnion,
 	finalizeEnvelope,
+	foldPositionalUnion,
 	fromModelColumns,
 	fromOutputDescriptors,
 	type ProjectionEnvelope,
@@ -1255,17 +1255,18 @@ function buildRawCte(
 	);
 	const cteSql = deparseQuoted(ast);
 
+	const merged = foldPositionalUnion([baseCompiled, stepCompiled], {
+		sql: cteSql,
+		parameters: allParams,
+		reason: 'raw-recursive-cte-positional-merge',
+	});
 	return {
 		ast,
 		params: allParams,
-		projection: dropPositionalUnion([baseCompiled, stepCompiled], {
-			sql: cteSql,
-			parameters: allParams,
-			reason: 'raw-recursive-cte-positional-merge',
-		}),
-		// Recursive UNION output labels come from the anchor SELECT. Preserve them
-		// for the CTE relation binding while keeping result metadata conservative.
-		bindingProjection: preserveOneToOne(baseCompiled, {
+		projection: merged,
+		// The CTE relation binding takes the merged outputs: the anchor's labels,
+		// with a `js` read type only where anchor and step agree.
+		bindingProjection: preserveOneToOne(merged, {
 			sql: cteSql,
 			parameters: allParams,
 			preserveHydrationPlan: false,

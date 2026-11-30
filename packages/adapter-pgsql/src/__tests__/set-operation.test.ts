@@ -9,7 +9,6 @@ import {
 	exprRef,
 	fn,
 	literal,
-	NotYetSupportedError,
 	nqlRaw,
 	type QueryIntent,
 	ref,
@@ -366,7 +365,7 @@ departments | select name | union (employee_names | select name | except (depart
 			expect(result.columnMetadata?.size).toBe(0);
 		});
 
-		it('fails loud through envelope finalization when a branch carries js metadata', () => {
+		it('converts through nested set operations when every branch agrees on a js read type (#352)', () => {
 			const jsSchema = schema({
 				events: {
 					id: { type: 'integer', primaryKey: true },
@@ -390,22 +389,37 @@ departments | select name | union (employee_names | select name | except (depart
 				},
 			};
 
-			const refusal = new NotYetSupportedError(
-				'`js` read type',
-				'set operation',
-				352,
+			const metadata = [
+				['sequence', { table: 'events', column: 'sequence', js: 'bigint' }],
+			];
+			expect([
+				...(adapter.compileSetOperation(setOp, jsSchema.model).columnMetadata ??
+					[]),
+			]).toEqual(metadata);
+			const nested: SetOperationIntent = {
+				kind: 'setOperation',
+				op: 'except',
+				all: false,
+				left: setOp,
+				right: setOp.right,
+			};
+			expect(adapter.compileSetOperation(nested, jsSchema.model).sql).toBe(
+				'(SELECT events.sequence FROM events UNION SELECT events.sequence FROM events) EXCEPT SELECT events.sequence FROM events',
 			);
-			expect(() => adapter.compileSetOperation(setOp, jsSchema.model)).toThrow(
-				refusal,
-			);
+			expect([
+				...(adapter.compileSetOperation(nested, jsSchema.model)
+					.columnMetadata ?? []),
+			]).toEqual(metadata);
 			const jsOrm = createOrm({ schema: jsSchema, adapter });
-			expect(() =>
+			expect(
 				jsOrm
 					.select('events')
 					.columns(['sequence'])
 					.union(jsOrm.select('events').columns(['sequence']))
-					.dump(),
-			).toThrow(refusal);
+					.dump().sql,
+			).toBe(
+				'SELECT events.sequence FROM events UNION SELECT events.sequence FROM events',
+			);
 		});
 
 		it('works with nested set operations built manually', () => {

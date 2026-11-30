@@ -14,7 +14,7 @@ import type {
 } from '@dbsp/types';
 import { deparseQuoted } from './deparse.js';
 import {
-	dropPositionalUnion,
+	foldPositionalUnion,
 	type ProjectionEnvelope,
 } from './projection-envelope.js';
 import { assertRelationalOutput } from './relational-output.js';
@@ -39,10 +39,10 @@ export type SetOperationLeafCompiler = (
  * Compile a SetOperationIntent to one tree with merged parameters.
  *
  * The left operand is compiled and checked before the right one is compiled.
- * The final set operation drops positional projection provenance through the
- * envelope so `finalizeEnvelope` owns the set-operation `js` fail-loud
- * behavior. Only the leftmost leaf's output names become the result's keys, so
- * only that leaf is compiled with `exposesNames`.
+ * The outputs are folded by position (`foldPositionalUnion`): a `js` read
+ * type is kept where every branch agrees on it. Only the leftmost leaf's
+ * output names become the result's keys, so only that leaf is compiled with
+ * `exposesNames`.
  */
 export function compileSetOperationEnvelope(
 	intent: SetOperationIntent,
@@ -69,7 +69,7 @@ export function compileSetOperationEnvelope(
 	);
 	const parameters = [...left.parameters, ...right.parameters];
 
-	return dropPositionalUnion([left, right], {
+	return foldPositionalUnion([left, right], {
 		sql: deparseQuoted(ast),
 		parameters,
 		ast,

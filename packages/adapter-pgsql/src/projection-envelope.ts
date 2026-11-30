@@ -612,6 +612,82 @@ export function preserveOneToOne<T = unknown>(
 	});
 }
 
+/** The branch's outputs in target order, when they align with its targets one to one. */
+function positionalOutputs(
+	branch: ProjectionEnvelope<unknown>,
+): readonly OutputProjection[] | undefined {
+	if (branch.projection.kind !== 'known') return undefined;
+	const outputs = [...branch.projection.outputs.values()];
+	const select = (
+		branch.ast as
+			| { SelectStmt?: { targetList?: unknown[]; op?: string } }
+			| undefined
+	)?.SelectStmt;
+	const targets = select?.targetList;
+	if (Array.isArray(targets)) {
+		if (targets.length !== outputs.length) return undefined;
+		if (JSON.stringify(targets).includes('"A_Star"')) return undefined;
+	} else if (select?.op === undefined || select.op === 'SETOP_NONE') {
+		return undefined;
+	}
+	return outputs;
+}
+
+/**
+ * The outputs of a positional merge (#352): position i keeps the leftmost
+ * branch's key, and its read type when every branch reads the same `js`
+ * read type there; otherwise it is an expression.
+ */
+export function foldPositionalUnion<T = unknown>(
+	branches: readonly ProjectionEnvelope<unknown>[],
+	options: DropPositionalUnionOptions,
+): ProjectionEnvelope<T> {
+	const lists = branches.map(positionalOutputs);
+	const first = lists[0];
+	if (
+		first === undefined ||
+		lists.some((list) => list === undefined || list.length !== first.length)
+	)
+		return dropPositionalUnion<T>(branches, options);
+	const outputs = new Map<string, OutputProjection>();
+	first.forEach((left, index) => {
+		const handlings = lists.map((list) =>
+			resolveOutputReadHandling(
+				(list as readonly OutputProjection[])[index] as OutputProjection,
+			),
+		);
+		const agree =
+			handlings[0]?.kind === 'scalarConvert' &&
+			handlings.every(
+				(h) =>
+					h.kind === 'scalarConvert' &&
+					h.js === (handlings[0] as { js: unknown }).js,
+			);
+		const allNone = handlings.every((h) => h.kind === 'none');
+		outputs.set(
+			left.outputKey,
+			agree || allNone
+				? left
+				: descriptor(
+						left.outputKey,
+						{
+							kind: 'expression',
+							reason:
+								'branches of a positional merge disagree on the read type',
+						},
+						unknownShape('positional merge'),
+						left.logicalKey,
+					),
+		);
+	});
+	return makeEnvelope<T>({
+		sql: options.sql,
+		parameters: options.parameters,
+		...(options.ast !== undefined ? { ast: options.ast } : {}),
+		projection: { kind: 'known', outputs },
+	});
+}
+
 export function dropPositionalUnion<T = unknown>(
 	branches: readonly ProjectionEnvelope<unknown>[],
 	options: DropPositionalUnionOptions,
