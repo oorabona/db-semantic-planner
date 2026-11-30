@@ -182,6 +182,10 @@ The adapter compiles `PlanReport` into parameterized SQL strings using an intern
 | Identifier quoting | All table/column/schema names double-quoted |
 | No raw SQL in compiler | The compiler builds SQL strings from the plan AST |
 
+### Database Decisions
+
+**Never model a decision the database makes.** An adapter does not predict, with rules of its own, a fact its database decides, and does not write SQL to force it: the name of an unaliased output column, the physical order of the columns behind `*`, which function a bare name resolves to. Do without the fact (a target nobody named is an untyped position; merges align by position) or read it from what the database returns with the rows. How an adapter obtains such a fact is its own business and never reaches the port: core only relies on rows under their public keys with declared read types applied. A list is legitimate only for dbsp's own vocabulary (the NQL function allowlist).
+
 ### Compile-Only Mode
 
 For CLI/tooling that needs SQL compilation without a database connection:
