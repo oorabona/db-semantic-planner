@@ -218,7 +218,8 @@ async function adoptionShapeMatches(
 		// The recorded shape is the declared (logical) table: the plan's casing names it physically.
 		dbCasing,
 	});
-	return !diff.changes.some((change) => change.table === shape.name);
+	// The comparison is scoped to this one declared table: any change is a mismatch, whatever its physical name.
+	return diff.changes.length === 0;
 }
 
 const SYSTEM_LEDGER_SCHEMAS = new Set([

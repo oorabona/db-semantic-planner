@@ -867,18 +867,22 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			return result.rows[0]?.count;
 		}
 
-		async function switchToNotEnforced(schema: string) {
+		async function switchToNotEnforced(
+			schema: string,
+			table = 'orders',
+			foreignKey = FOREIGN_KEY,
+		) {
 			const client = new pg.Client({
 				connectionString: process.env.DATABASE_URL,
 			});
 			await client.connect();
 			try {
 				await client.query(
-					`ALTER TABLE ${quote(schema)}.orders ALTER CONSTRAINT ${FOREIGN_KEY} NOT ENFORCED`,
+					`ALTER TABLE ${quote(schema)}.${quote(table)} ALTER CONSTRAINT ${quote(foreignKey)} NOT ENFORCED`,
 				);
 				const committed = await client.query(
 					`SELECT (pg_catalog.to_jsonb(c) ->> 'conenforced')::boolean AS enforced FROM pg_catalog.pg_constraint c WHERE c.conrelid = $1::regclass AND c.conname = $2`,
-					[`${schema}.orders`, FOREIGN_KEY],
+					[`${schema}.${table}`, foreignKey],
 				);
 				expect(committed.rows).toEqual([{ enforced: false }]);
 			} finally {
@@ -1027,7 +1031,7 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 				control,
 			);
 			const schema = names[0]!;
-			// A camelCase declaration under snake_case: the fallback names the recorded shape with the plan's casing.
+			// camelCase tables and column under snake_case: the fallback names the recorded shape with the plan's casing.
 			const schemaFile = `${process.cwd()}/.unit13-${unique('fallback-casing')}.mjs`;
 			await writeFile(
 				schemaFile,
@@ -1036,10 +1040,10 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 					"export const dbCasing = 'snake_case';",
 					'export default schema(',
 					'  {',
-					"    customers: { id: { type: 'integer', primaryKey: true } },",
-					"    orders: { id: { type: 'integer', primaryKey: true }, customerId: ref('customers', { nullable: true }) },",
+					"    customerAccounts: { id: { type: 'integer', primaryKey: true } },",
+					"    customerOrders: { id: { type: 'integer', primaryKey: true }, customerId: ref('customerAccounts', { nullable: true }) },",
 					'  },',
-					'  { customers: { adopt: true }, orders: { adopt: true } },',
+					'  { customerAccounts: { adopt: true }, customerOrders: { adopt: true } },',
 					');',
 					'',
 				].join('\n'),
@@ -1048,7 +1052,9 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			schemaFiles.push(schemaFile);
 			/** Runs the reviewed plan with no verifier on a one-connection pool; `switchAt` names the claim to switch at. */
 			const fallbackRun = async (target: string, switchAt: boolean) => {
-				await foreignKeyTables(target, 'valid');
+				await (await getTestPool()).query(
+					`CREATE TABLE ${quote(target)}.customer_accounts (id integer PRIMARY KEY); CREATE TABLE ${quote(target)}.customer_orders (id integer PRIMARY KEY, customer_id integer); ALTER TABLE ${quote(target)}.customer_orders ADD CONSTRAINT fk_customer_orders_customer_id FOREIGN KEY (customer_id) REFERENCES ${quote(target)}.customer_accounts(id)`,
+				);
 				const planned = await runGeneratorPlan({
 					db: process.env.DATABASE_URL!,
 					schema: target,
@@ -1060,7 +1066,7 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 					reviewed.plan.steps.findIndex(
 						(step) =>
 							(step as { address?: { name?: string } }).address?.name ===
-							'orders',
+							'customer_orders',
 					) + 1;
 				expect(ordersClaim).toBeGreaterThan(0);
 				const runPool = new pg.Pool({
@@ -1092,7 +1098,11 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 							if (point !== 'post-lock-integrity-before-append') return;
 							reached += 1;
 							if (switchAt && reached === ordersClaim)
-								await switchToNotEnforced(target);
+								await switchToNotEnforced(
+									target,
+									'customer_orders',
+									'fk_customer_orders_customer_id',
+								);
 						},
 					});
 					expect(reached).toBeGreaterThanOrEqual(ordersClaim);
@@ -1105,11 +1115,11 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			await expect(fallbackRun(control, false)).resolves.toMatchObject({
 				outcome: 'completed',
 			});
-			await expect(adoptEvents(control, 'orders')).resolves.toBe(1);
+			await expect(adoptEvents(control, 'customer_orders')).resolves.toBe(1);
 			await expect(fallbackRun(schema, true)).resolves.toMatchObject({
 				outcome: 'adoption-refused',
 			});
-			await expect(adoptEvents(schema, 'orders')).resolves.toBe(0);
+			await expect(adoptEvents(schema, 'customer_orders')).resolves.toBe(0);
 		});
 	});
 
