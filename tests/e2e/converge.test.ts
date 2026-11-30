@@ -7061,6 +7061,72 @@ describe('convergePg', () => {
 			).rejects.toMatchObject({ refusal: 'unmanaged-object' });
 		});
 
+		it('keeps the PostgreSQL error when a ledger lock query fails', async () => {
+			const timeout = () =>
+				Object.assign(
+					new Error('canceling statement due to statement timeout'),
+					{ code: '57014' },
+				);
+			const expected = (target: string) =>
+				`ledger advisory lock error for ${target}: canceling statement due to statement timeout (SQLSTATE 57014)`;
+
+			// The lock of an application step's own transaction: the only
+			// transaction-scoped ledger lock this call takes.
+			const stepped = await createdSymbols();
+			let thrown = false;
+			const stepPool = interceptingPool(async (sql) => {
+				if (!thrown && sql.includes('pg_try_advisory_xact_lock')) {
+					thrown = true;
+					throw timeout();
+				}
+				return undefined;
+			});
+			try {
+				const refused = await convergePg(
+					stepPool,
+					model([symbolsTable([synthetic, bodyHash])]),
+					{ schema: stepped, steps: [beforeDdl('noop', 'SELECT 1')] },
+				).then(
+					() => undefined,
+					(error: unknown) => error as { refusal?: string; detail?: string },
+				);
+				expect(thrown).toBe(true);
+				expect(refused?.refusal).toBe('application-step-failed');
+				expect(refused?.detail).toBe(
+					'application step noop: 57014 canceling statement due to statement timeout',
+				);
+			} finally {
+				await stepPool.end();
+			}
+
+			// The lock of an index record's transaction.
+			const backfill = await prePortSymbols();
+			let inIndexOperation = false;
+			const indexPool = interceptingPool(async (sql) => {
+				if (sql.startsWith('BEGIN ISOLATION LEVEL READ COMMITTED'))
+					inIndexOperation = true;
+				if (inIndexOperation && sql.includes('pg_try_advisory_xact_lock')) {
+					inIndexOperation = false;
+					throw timeout();
+				}
+				return undefined;
+			});
+			try {
+				await expect(
+					convergePg(indexPool, model([symbolsTable([synthetic, bodyHash])]), {
+						schema: backfill,
+					}),
+				).rejects.toMatchObject({
+					refusal: 'execution-refused',
+					detail: expect.stringContaining(expected(backfill)),
+				});
+			} finally {
+				await indexPool.end();
+			}
+			expect(await indexEvents(backfill, synthetic.name)).toEqual([]);
+			expect(await reservationCount(backfill)).toBe(0);
+		});
+
 		it('returns transport-ambiguous and destroys the session when a removal COMMIT is not acknowledged', async () => {
 			const target = await createdSymbols();
 			let dropped = false;
