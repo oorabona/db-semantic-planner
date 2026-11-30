@@ -190,7 +190,9 @@ describe('CteBuilder.query() without fromUnnest()', () => {
 			new CteBuilder('nope').query({
 				buildIntent: () => ({ type: 'select', from: 'users' }),
 			} as never),
-		).toThrow(/CTE requires a data source/);
+		).toThrow(
+			"CTE 'nope' requires a source — call .fromUnnest() or .as() first",
+		);
 	});
 });
 

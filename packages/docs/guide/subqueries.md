@@ -153,6 +153,74 @@ Query WHERE scalar comparisons and `inSubquery()` compile the body with its own 
 
 ---
 
+## Named queries with `withCte`
+
+A common table expression (CTE) names a query so the rest of the statement can read it, as often as it needs.
+`orm.withCte(name)` declares one; `.as(query)` gives it a query body, `.withCte(next)` declares the next, and
+`.query(outer)` closes the chain with the statement's final query. A CTE is the one way to name an intermediate
+result: `orm.from()` and `.join()` refuse a query builder and point to `withCte`.
+
+```typescript
+import { schema, createOrm, eq, ref, subquery } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const db = schema(
+  {
+    users: { id: { type: 'integer', primaryKey: true } },
+    posts: {
+      id: { type: 'integer', primaryKey: true },
+      score: 'integer',
+      authorId: ref('users', { as: 'author' }),
+    },
+  } as const,
+  undefined,
+  { defaultFilters: { posts: eq('score', 0) } },
+);
+const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
+
+orm
+  .withCte('raw')
+  .as(orm.select('posts').columns(['id', 'authorId']).orderBy('id').limit(5))
+  .withCte('deduped')
+  .as((db) => db.select('raw').columns(['authorId']).distinctOn('authorId'))
+  .query((db) =>
+    db.select('deduped').columns(['authorId', subquery('raw').count().asExpr('n')]),
+  )
+  .dump();
+// SQL: WITH raw AS (SELECT posts.id, posts."authorId" FROM posts WHERE posts.score = $1
+//        ORDER BY posts.id ASC LIMIT 5),
+//      deduped AS (SELECT DISTINCT ON ("authorId") raw."authorId" FROM raw)
+//      SELECT deduped."authorId", (SELECT count(*) FROM raw) AS n FROM deduped
+```
+
+- **A body** is a query builder from `orm.select()` or `orm.from(<table>)` on a model table, or a callback
+  `(db) => builder`. In the callback, `db.select(name)` accepts the model's tables and the CTEs declared before this
+  one; a CTE read is typed `unknown`, and `query<T>((db) => …)` gives the final result its type. A plain builder
+  must be rooted on a model table (a name that is not one is refused): read a CTE through the callback. A plain
+  builder on a table that an earlier unnest CTE of the same name shadows reads that CTE. A CTE may also take an unnest source,
+  `.fromUnnest({ col: [...] })`, and the two kinds mix in one chain.
+- **Reading a CTE.** A body reads the CTEs declared before it, by name: in `db.select`, in a join with an `on`
+  condition (`.join('raw', { as: 'r', on: … })`) and in a scalar subquery (`subquery('raw').count()`). A body does
+  not see its own name or a later CTE's name: such a name reads the declared table of that name, and is refused when
+  there is none. A relation join or include whose target table shares a visible CTE's name reads that CTE, as
+  [Joins](./joins#names-under-a-cte-or-binding) states for every CTE, except the `cte` and `lateral` include
+  strategies described there.
+- **Default filters.** Each body keeps the filter policy of the builder it comes from: `orm.select(...)` carries its
+  ORM's default filters, `orm.withoutDefaultFilters().select(...)` carries none. A read of a CTE takes no table's
+  default filter, even when the CTE is named like a table; the tables a body reads keep theirs.
+- **Schema.** Every body is compiled under the schema scope of the ORM that created the chain, whatever ORM or
+  `withSchema()` context issued it. A body from an ORM on another `schema()` model is refused.
+- **Locks.** A lock on a SELECT whose FROM is a CTE locks no row of the CTE's source table, so it is refused, in a
+  body, in the final query and in a nested subquery. Put the lock in the body that reads the table:
+  `.as(orm.select('jobs').columns(['id']).forUpdate())`. A query rooted on a table that joins a CTE locks that
+  table's rows and is accepted.
+- **Refused** with an `InvalidOperationError`: a duplicate CTE name; a second source on one CTE (a second
+  `.fromUnnest()` replaces the first, as before); a CTE with no source; a body that is a subquery builder, a set
+  operation, another chain, `orm.recursive()`, `orm.nql`, a mutation or a `batchValues` source; `withIndex()` on a
+  query body; a query body CTE named like a declared table (an unnest CTE of that name is accepted).
+- **PostgreSQL 10 and 11** treat a CTE as an optimisation fence: the outer query's conditions do not reach its body.
+  PostgreSQL 12 and later can inline a CTE read once.
+
 ## Common pitfalls
 
 ### Nested aliases and correlation

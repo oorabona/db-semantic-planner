@@ -101,6 +101,7 @@ import {
 import * as streamImpl from './stream-impl.js';
 import {
 	isSubqueryExpression,
+	SubqueryBuilder,
 	type SubqueryExpression,
 } from './subquery-builder.js';
 import {
@@ -129,8 +130,18 @@ import {
 	type StreamOptions,
 } from './types.js';
 /**
+ * True for a query builder, where a table is expected: `from()` and `join()`
+ * refuse it and point to `withCte(name).as(query)`, the one way to name an
+ * intermediate result.
+ */
+export function isQueryBuilderSource(value: unknown): boolean {
+	return value instanceof QueryBuilderImpl || value instanceof SubqueryBuilder;
+}
+
+/**
  * Internal query builder implementation.
  */
+
 export class QueryBuilderImpl<TResult = unknown>
 	implements QueryBuilder<TResult>
 {
@@ -674,6 +685,11 @@ export class QueryBuilderImpl<TResult = unknown>
 			as?: string | readonly string[];
 		},
 	): QueryBuilder<TResult> {
+		if (isQueryBuilderSource(relationOrTableOrBatch))
+			throw new InvalidOperationError(
+				'join',
+				'join() takes a relation, a table, a CTE name or a batchValues reference; to join a query, name it with withCte(name).as(orm.select(…)) and join it by name with an on condition',
+			);
 		const builder = this.clone();
 		const type = opts?.type ?? 'inner';
 		const alias = opts?.as;

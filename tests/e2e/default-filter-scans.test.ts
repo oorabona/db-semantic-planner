@@ -784,3 +784,77 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 		expect(ids(rows)).toEqual([1]);
 	});
 });
+
+describe('a query body CTE (#1190) returns the filtered rows', () => {
+	const CTE_SCHEMA = 'query_body_cte_e2e';
+	const model = schema(
+		{
+			users: { id: { type: 'integer', primaryKey: true } },
+			posts: {
+				id: { type: 'integer', primaryKey: true },
+				score: 'integer',
+				authorId: ref('users', { as: 'author' }),
+			},
+		},
+		undefined,
+		{ defaultFilters: { posts: eq('score', 0) } },
+	);
+
+	beforeAll(async () => {
+		await dropSchema(CTE_SCHEMA);
+		await createSchema(CTE_SCHEMA);
+		await execInSchema(
+			CTE_SCHEMA,
+			`CREATE TABLE users (id integer PRIMARY KEY);
+ CREATE TABLE posts (id integer PRIMARY KEY, score integer, author_id integer REFERENCES users(id));
+ INSERT INTO users VALUES (1),(2),(3);
+ INSERT INTO posts VALUES (1,0,1),(2,0,1),(3,9,3),(4,0,2),(5,0,1),(6,0,2),(7,0,3);`,
+		);
+	});
+	afterAll(async () => {
+		await dropSchema(CTE_SCHEMA);
+	});
+
+	it('deduplicates the first five visible posts and counts them', async () => {
+		const filtered = createOrm({
+			schema: model,
+			adapter: await getTestAdapter(),
+		}).withSchema(CTE_SCHEMA);
+		const statement = (o: typeof filtered) =>
+			o
+				.withCte('raw')
+				.as(
+					o.select('posts').columns(['id', 'authorId']).orderBy('id').limit(5),
+				)
+				.withCte('deduped')
+				.as((db) =>
+					db.select('raw').columns(['authorId']).distinctOn('authorId'),
+				)
+				.query((db) =>
+					db
+						.select('deduped')
+						.columns(['authorId', subquery('raw').count().asExpr('n')]),
+				)
+				.all();
+		const sorted = (rows: readonly unknown[]) =>
+			[...(rows as { authorId: number; n: string }[])].sort(
+				(a, b) => a.authorId - b.authorId,
+			);
+		// Visible posts by id: 1, 2, 4, 5, 6 (post 3 is filtered, post 7 is past
+		// the limit), written by users 1 and 2.
+		expect(sorted(await statement(filtered))).toEqual([
+			{ authorId: 1, n: '5' },
+			{ authorId: 2, n: '5' },
+		]);
+		// Unfiltered, the first five posts are 1 to 5, written by users 1, 2, 3.
+		expect(
+			sorted(
+				await statement(filtered.withoutDefaultFilters() as typeof filtered),
+			),
+		).toEqual([
+			{ authorId: 1, n: '5' },
+			{ authorId: 2, n: '5' },
+			{ authorId: 3, n: '5' },
+		]);
+	});
+});

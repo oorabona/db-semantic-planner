@@ -26,6 +26,7 @@ import {
 } from '../expressions.js';
 import { distinct, eq, gt, rowNumber, sql, wSum } from '../filters.js';
 import { createOrm } from '../orm.js';
+import type { QueryBuilder } from '../query-builder-types.js';
 import { ref, schema } from '../schema.js';
 import { outerRef, subquery } from '../subquery-builder.js';
 
@@ -554,5 +555,98 @@ describe('DX-040-SURFACE: Type-level safety', () => {
 			orm.select('posts').columns([subquery('posts').count()]);
 			rowNumber().orderBy(orm.tables.posts.id);
 		}
+	});
+});
+
+describe('withCte().as(): the typed scope of a callback (#1190)', () => {
+	it('reads earlier CTE names and model tables, and rejects unknown and later names', () => {
+		const chain = orm
+			.withCte('raw')
+			.as(orm.select('posts').columns(['id', 'authorId']))
+			.withCte('deduped')
+			.as((db) => {
+				expectTypeOf(db.select('raw')).toEqualTypeOf<QueryBuilder<unknown>>();
+				if (skipRuntimeTypeCanaries()) {
+					// @ts-expect-error -- 'deduped' is declared after this body
+					db.select('deduped');
+					// @ts-expect-error -- neither a table nor a CTE of the chain
+					db.select('nope');
+				}
+				return db.select('raw').columns(['authorId']);
+			});
+		const typed = chain.query<{ authorId: number }>((db) =>
+			db.select('deduped'),
+		);
+		expectTypeOf(typed.all).returns.toEqualTypeOf<
+			Promise<{ authorId: number }[]>
+		>();
+		expect(typed.dump().sql).toBe(
+			'WITH raw AS (SELECT posts.id, posts."authorId" FROM posts), deduped AS (SELECT raw."authorId" FROM raw) SELECT deduped.* FROM deduped',
+		);
+	});
+
+	it('gives a table its row type, a CTE unknown, and a shadowed or dynamic name unknown', () => {
+		orm
+			.withCte('raw')
+			.as(orm.select('posts').columns(['id']))
+			.query((db) => {
+				expectTypeOf(db.select('raw')).toEqualTypeOf<QueryBuilder<unknown>>();
+				return db.select('raw');
+			});
+		const usersRow = orm.select('users');
+		orm
+			.withCte('raw')
+			.as(orm.select('posts').columns(['id']))
+			.query((db) => {
+				expectTypeOf(db.select('users')).toEqualTypeOf<typeof usersRow>();
+				return db.select('users');
+			});
+		orm
+			.withCte('users')
+			.fromUnnest({ id: [1] })
+			.query((db) => {
+				expectTypeOf(db.select('users')).toEqualTypeOf<QueryBuilder<unknown>>();
+				return db.select('users');
+			});
+		orm
+			.withCte('work')
+			.fromUnnest({ id: [1] })
+			.query((db) => {
+				const name: string = 'work';
+				expectTypeOf(db.select(name)).toEqualTypeOf<QueryBuilder<unknown>>();
+				if (skipRuntimeTypeCanaries()) {
+					// @ts-expect-error -- a CTE's row type is not chosen by the caller
+					db.select<'work', { id: number }>('work');
+				}
+				return db.select('work');
+			});
+		const dynamic: string = 'x';
+		orm
+			.withCte(dynamic)
+			.fromUnnest({ id: [1] })
+			.query((db) => {
+				expectTypeOf(db.select('users')).toEqualTypeOf<QueryBuilder<unknown>>();
+				return db.select('users');
+			});
+		const either = 'a' as 'a' | 'b';
+		orm
+			.withCte(either)
+			.fromUnnest({ id: [1] })
+			.query((db) => {
+				expectTypeOf(db.select('users')).toEqualTypeOf<QueryBuilder<unknown>>();
+				return db.select('users');
+			});
+		const fromCallback = orm
+			.withCte('raw')
+			.as(orm.select('posts'))
+			.query((db) => db.select('raw'));
+		expectTypeOf(fromCallback.all).returns.toEqualTypeOf<Promise<unknown[]>>();
+		const fromBuilder = orm
+			.withCte('raw')
+			.as(orm.select('posts'))
+			.query(usersRow);
+		expectTypeOf(fromBuilder.all).returns.toEqualTypeOf<
+			ReturnType<typeof usersRow.all>
+		>();
 	});
 });
