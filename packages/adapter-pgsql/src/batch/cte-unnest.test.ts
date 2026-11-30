@@ -274,6 +274,9 @@ describe('SC-14e: an exprRef in a body over a CTE', () => {
 		expect(compile(['id', exprRef('raw.authorId')], ['authorId']).sql).toBe(
 			'WITH raw AS (SELECT posts.id, posts."authorId" FROM posts), x AS (SELECT raw.id, raw."authorId" FROM raw JOIN users AS u ON raw."authorId" = u.id) SELECT x."authorId" FROM x',
 		);
+		expect(compile(['id', exprRef('authorId')], ['authorId']).sql).toBe(
+			'WITH raw AS (SELECT posts.id, posts."authorId" FROM posts), x AS (SELECT raw.id, "authorId" FROM raw JOIN users AS u ON raw."authorId" = u.id) SELECT x."authorId" FROM x',
+		);
 		expect(compile([exprRef('authorId').as('author')], ['author']).sql).toBe(
 			'WITH raw AS (SELECT posts.id, posts."authorId" FROM posts), x AS (SELECT "authorId" AS author FROM raw JOIN users AS u ON raw."authorId" = u.id) SELECT x.author FROM x',
 		);
@@ -284,6 +287,10 @@ describe('SC-14e: an exprRef in a body over a CTE', () => {
 			new Error(
 				"Local relation 'x' does not project expression column 'score'.",
 			),
+		);
+		// `raw` projects an `id` too: `u.id` must not be read as `raw.id`.
+		expect(() => compile(['authorId', exprRef('u.id')], ['id'])).toThrow(
+			new Error("Local relation 'x' does not project expression column 'id'."),
 		);
 	});
 });
