@@ -3223,3 +3223,532 @@ describe('beforeMutation refusals', () => {
 		]);
 	});
 });
+
+describe('Statement read hooks', () => {
+	type Row = Record<string, unknown>;
+	const statementSchema = schema({
+		users: { id: 'integer', name: 'string', active: 'boolean' },
+	});
+	const intentOf = (builder: unknown) =>
+		(builder as { buildIntent(): QueryIntent }).buildIntent();
+	/** A mock adapter that compiles any read to a named SQL and records executions. */
+	const statementAdapter = (
+		name: string,
+		log: string[],
+		rows: () => Row[] = () => [{ id: 1, name: 'Ada' }],
+	) => {
+		const base = createMockAdapter();
+		const compiled = (kind: string) => () => ({
+			sql: `${name}:${kind}`,
+			parameters: [] as readonly unknown[],
+		});
+		const adapter = {
+			...base,
+			compile: compiled('select'),
+			compileCteQuery: compiled('cte'),
+			compileSetOperation: compiled('setop'),
+			execute: vi.fn(async (query: { sql: string }) => {
+				log.push(`execute:${query.sql}`);
+				return rows();
+			}),
+		} as unknown as Adapter;
+		return adapter;
+	};
+	const recording = (log: string[], name = '') =>
+		createHookManager()
+			.beforeQuery((ctx) => {
+				log.push(
+					`${name}before:${ctx.table}:${ctx.resultType}${ctx.fixed ? ':fixed' : ''}${ctx.statement ? `:${ctx.statement.kind}` : ''}`,
+				);
+				return ctx;
+			})
+			.observeAfterQuery((ctx) => {
+				log.push(`${name}observe:${ctx.table}`);
+			})
+			.afterQuery((ctx, rows) => {
+				log.push(`${name}after:${ctx.table}:${ctx.resultType}`);
+				return rows;
+			});
+	const ormOf = (
+		adapter: Adapter,
+		hooks: ReturnType<typeof createHookManager>,
+	) => createOrm({ schema: statementSchema, adapter, hooks });
+
+	it('withCte', async () => {
+		const log: string[] = [];
+		const transport = [{ id: 1, user_posts_json: '[{"id":7}]' }];
+		const adapter = statementAdapter('A', log, () => transport);
+		const compileCteQuery = vi.spyOn(adapter, 'compileCteQuery');
+		const statements: unknown[] = [];
+		const orm = ormOf(
+			adapter,
+			recording(log).beforeQuery((ctx) => {
+				statements.push(ctx.statement);
+			}),
+		);
+		const rows = await orm
+			.withCte('a')
+			.as(orm.select('users').columns(['id']))
+			.query((q) => q.select('a'))
+			.all();
+		expect(log).toEqual([
+			'before:a:all:fixed:cteQuery',
+			'execute:A:cte',
+			'observe:a',
+			'after:a:all',
+		]);
+		expect(rows).toEqual([{ id: 1, user_posts_json: '[{"id":7}]' }]);
+		// The hook sees the whole statement the adapter compiles.
+		expect(statements[0]).toBe(compileCteQuery.mock.calls[0]?.[0]);
+		expect(
+			(statements[0] as { ctes: { name: string }[] }).ctes.map((c) => c.name),
+		).toEqual(['a']);
+	});
+
+	it('recursive', async () => {
+		const log: string[] = [];
+		const adapter = statementAdapter('A', log);
+		const compileCteQuery = vi.spyOn(adapter, 'compileCteQuery');
+		const statements: unknown[] = [];
+		const orm = ormOf(
+			adapter,
+			recording(log).beforeQuery((ctx) => {
+				statements.push(ctx.statement);
+			}),
+		);
+		await orm
+			.recursive('t', {
+				base: orm.select('users').columns(['id']).where(eq('id', 1)),
+				step: orm.select('users').columns(['id']).where(eq('id', 2)),
+			})
+			.all();
+		expect(log).toEqual([
+			'before:t:all:fixed:cteQuery',
+			'execute:A:cte',
+			'observe:t',
+			'after:t:all',
+		]);
+		expect(statements[0]).toBe(compileCteQuery.mock.calls[0]?.[0]);
+	});
+
+	it.each([
+		'union',
+		'unionAll',
+		'intersect',
+		'intersectAll',
+		'except',
+		'exceptAll',
+	] as const)('each set-operation entry: %s', async (entry) => {
+		const log: string[] = [];
+		const orm = ormOf(statementAdapter('A', log), recording(log));
+		await orm
+			.select('users')
+			.columns(['id'])
+			[entry](orm.select('users').columns(['id']))
+			.all();
+		expect(log).toEqual([
+			'before:users:all:fixed:setOperation',
+			'execute:A:setop',
+			'observe:users',
+			'after:users:all',
+		]);
+	});
+
+	it('chained set operation', async () => {
+		const log: string[] = [];
+		const statements: unknown[] = [];
+		const intents: unknown[] = [];
+		const hooks = recording(log)
+			.beforeQuery((ctx) => {
+				statements.push(ctx.statement);
+				intents.push(ctx.intent);
+				return ctx;
+			})
+			.afterQuery(() => [{ id: 42 }, { id: 43 }] as never);
+		const orm = ormOf(
+			statementAdapter('A', log, () => [{ id: 1 }, { id: 2 }]),
+			hooks,
+		);
+		const a = orm.select('users').columns(['id']).where(eq('id', 1));
+		const b = orm.select('users').columns(['id']).where(eq('id', 2));
+		const c = orm.select('users').columns(['id']).where(eq('id', 3));
+		expect(await a.union(b).except(c).first()).toEqual({ id: 42 });
+		expect(await a.union(b).except(c).all()).toEqual([{ id: 42 }, { id: 43 }]);
+		expect(log).toEqual([
+			'before:users:first:fixed:setOperation',
+			'execute:A:setop',
+			'observe:users',
+			'after:users:first',
+			'before:users:all:fixed:setOperation',
+			'execute:A:setop',
+			'observe:users',
+			'after:users:all',
+		]);
+		const statement = statements[0] as {
+			op: string;
+			left: { op: string; left: unknown; right: unknown };
+			right: unknown;
+		};
+		expect(statement.op).toBe('except');
+		expect(statement.left.op).toBe('union');
+		expect(statement.left.left).toEqual(intentOf(a));
+		expect(statement.left.right).toEqual(intentOf(b));
+		expect(statement.right).toEqual(intentOf(c));
+		expect(intents[0]).toBe(statement.left.left);
+		// all() reports the same whole statement and left-most operand.
+		expect(statements[1]).toEqual(statements[0]);
+		expect(intents[1]).toEqual(intents[0]);
+		expect(log[0]).toBe('before:users:first:fixed:setOperation');
+	});
+
+	it('keeps a correlation id', async () => {
+		const log: string[] = [];
+		const seen: unknown[] = [];
+		const hooks = createHookManager()
+			.beforeQuery((ctx) => ({ ...ctx, correlationId: 'req-1' }))
+			.observeAfterQuery((ctx) => {
+				seen.push(ctx.correlationId);
+			})
+			.afterQuery((ctx, rows) => {
+				seen.push(ctx.correlationId);
+				return rows;
+			});
+		const orm = ormOf(statementAdapter('A', log), hooks);
+		await orm
+			.withCte('a')
+			.as(orm.select('users').columns(['id']))
+			.query((q) => q.select('a'))
+			.all();
+		expect(seen).toEqual(['req-1', 'req-1']);
+	});
+
+	it('runs the hooks of the instance that executes', async () => {
+		const log: string[] = [];
+		const adapterA = statementAdapter('A', log);
+		const compileA = vi.spyOn(adapterA, 'compileCteQuery');
+		const A = ormOf(adapterA, recording(log, 'A:'));
+		const B = ormOf(statementAdapter('B', log), recording(log, 'B:'));
+		await A.withCte('c')
+			.as(A.select('users').columns(['id']))
+			.withCte('d')
+			.as(B.select('users').columns(['id']))
+			.query(B.select('users'))
+			.all();
+		await A.recursive('t', {
+			base: B.select('users').columns(['id']).where(eq('id', 1)),
+			step: B.select('users').columns(['id']).where(eq('id', 2)),
+		}).all();
+		await A.select('users')
+			.columns(['id'])
+			.union(B.select('users').columns(['id']))
+			.all();
+		await A.select('users')
+			.columns(['id'])
+			.union(B.select('users').columns(['id']))
+			.except(B.select('users').columns(['id']))
+			.all();
+		// A's compiler received both declarations of the two-link chain.
+		const chain = compileA.mock.calls[0]?.[0] as unknown as
+			| { ctes: { name: string }[] }
+			| undefined;
+		expect(chain?.ctes.map((cte) => cte.name)).toEqual(['c', 'd']);
+		// Each form runs A's hooks around one execution on A's adapter.
+		const triple = (kind: string, adapterSql: string) => [
+			`A:before:users:all:fixed:${kind}`,
+			`execute:A:${adapterSql}`,
+			'A:observe:users',
+			'A:after:users:all',
+		];
+		expect(log).toEqual([
+			...triple('cteQuery', 'cte'),
+			...triple('cteQuery', 'cte').map((entry) =>
+				entry.replace(':users', ':t'),
+			),
+			...triple('setOperation', 'setop'),
+			...triple('setOperation', 'setop'),
+		]);
+	});
+
+	it('compiles the statement after beforeQuery', async () => {
+		const order: string[] = [];
+		const adapter = statementAdapter('A', []);
+		for (const method of ['compileCteQuery', 'compileSetOperation'] as const) {
+			const original = adapter[method] as (...args: unknown[]) => unknown;
+			(adapter as unknown as Record<string, unknown>)[method] = (
+				...args: unknown[]
+			) => {
+				order.push('compile');
+				return original(...args);
+			};
+		}
+		const orm = ormOf(
+			adapter,
+			createHookManager().beforeQuery((ctx) => {
+				order.push('before');
+				return ctx;
+			}),
+		);
+		await orm
+			.withCte('a')
+			.as(orm.select('users').columns(['id']))
+			.query((q) => q.select('a'))
+			.all();
+		await orm
+			.recursive('t', {
+				base: orm.select('users').columns(['id']).where(eq('id', 1)),
+				step: orm.select('users').columns(['id']).where(eq('id', 2)),
+			})
+			.all();
+		await orm
+			.select('users')
+			.columns(['id'])
+			.union(orm.select('users').columns(['id']))
+			.all();
+		expect(order).toEqual([
+			'before',
+			'compile',
+			'before',
+			'compile',
+			'before',
+			'compile',
+		]);
+	});
+
+	it('ignores a changed intent or statement', async () => {
+		const onHookError = vi.fn(() => 'continue' as const);
+		const onError = vi.fn((ctx: { error: Error }) => ctx.error);
+		for (const change of ['intent', 'from', 'statement'] as const) {
+			const log: string[] = [];
+			const adapter = statementAdapter('A', log);
+			const compileCteQuery = vi.spyOn(adapter, 'compileCteQuery');
+			const compileSetOperation = vi.spyOn(adapter, 'compileSetOperation');
+			const received: QueryHookContext[] = [];
+			// Deep copies taken before the hook returns its change.
+			const copies: { intent: unknown; statement: unknown }[] = [];
+			const seen: string[] = [];
+			const after: { intent: unknown; statement: unknown }[] = [];
+			const orm = createOrm({
+				schema: statementSchema,
+				adapter,
+				onHookError,
+				hooks: createHookManager()
+					.beforeQuery((ctx) => {
+						received.push(ctx);
+						copies.push({
+							intent: structuredClone(ctx.intent),
+							statement: structuredClone(ctx.statement),
+						});
+						if (change === 'from')
+							return { ...ctx, intent: { ...ctx.intent, from: 'posts' } };
+						if (change === 'intent')
+							return { ...ctx, intent: { ...ctx.intent, limit: 1 } };
+						// A statement that would compile to other SQL.
+						const statement = ctx.statement;
+						return {
+							...ctx,
+							...(statement?.kind === 'cteQuery' && {
+								statement: {
+									...statement,
+									query: { ...statement.query, limit: 1 },
+								},
+							}),
+							...(statement?.kind === 'setOperation' && {
+								statement: { ...statement, all: !statement.all },
+							}),
+						};
+					})
+					.afterQuery((ctx, rows) => {
+						const before = received.at(-1);
+						seen.push(
+							`${ctx.intent === before?.intent}:${ctx.statement === before?.statement}`,
+						);
+						after.push({
+							intent: structuredClone(ctx.intent),
+							statement: structuredClone(ctx.statement),
+						});
+						return rows;
+					})
+					.onError(onError),
+			});
+			expect(
+				await orm
+					.withCte('a')
+					.as(orm.select('users').columns(['id']))
+					.query((q) => q.select('a'))
+					.all(),
+			).toEqual([{ id: 1, name: 'Ada' }]);
+			expect(compileCteQuery.mock.calls[0]?.[0]).toBe(received[0]?.statement);
+			expect(
+				await orm
+					.select('users')
+					.columns(['id'])
+					.union(orm.select('users').columns(['id']))
+					.all(),
+			).toEqual([{ id: 1, name: 'Ada' }]);
+			expect(compileSetOperation.mock.calls[0]?.[0]).toBe(
+				received[1]?.statement,
+			);
+			expect(seen).toEqual(['true:true', 'true:true']);
+			// The compiler and afterQuery received the read's own content, not
+			// the change merged into it.
+			expect(compileCteQuery.mock.calls[0]?.[0]).toEqual(copies[0]?.statement);
+			expect(compileSetOperation.mock.calls[0]?.[0]).toEqual(
+				copies[1]?.statement,
+			);
+			expect(after).toEqual(copies);
+			expect(log).toEqual(['execute:A:cte', 'execute:A:setop']);
+		}
+		expect(onHookError).not.toHaveBeenCalled();
+		expect(onError).not.toHaveBeenCalled();
+	});
+
+	it('lets a guarded hook returning nothing run a fixed read', async () => {
+		const log: string[] = [];
+		const branches: string[] = [];
+		const orm = ormOf(
+			statementAdapter('A', log),
+			createHookManager().beforeQuery((ctx) => {
+				branches.push(ctx.fixed ? 'fixed' : 'plain');
+				if (ctx.fixed) return undefined;
+				return ctx;
+			}),
+		);
+		await orm
+			.select('users')
+			.columns(['id'])
+			.union(orm.select('users').columns(['id']))
+			.all();
+		await orm
+			.withCte('a')
+			.as(orm.select('users').columns(['id']))
+			.query((q) => q.select('a'))
+			.all();
+		expect(branches).toEqual(['fixed', 'fixed']);
+		expect(log).toEqual(['execute:A:setop', 'execute:A:cte']);
+	});
+
+	it("gives the next hook the read's own context", async () => {
+		const log: string[] = [];
+		let original: QueryIntent | undefined;
+		const second: boolean[] = [];
+		const hooks = createHookManager()
+			.beforeQuery((ctx) => {
+				original = ctx.intent;
+				return { ...ctx, intent: { ...ctx.intent, limit: 1 } };
+			})
+			.beforeQuery((ctx) => {
+				second.push(ctx.intent === original);
+				return ctx;
+			});
+		const orm = ormOf(statementAdapter('A', log), hooks);
+		await orm
+			.select('users')
+			.columns(['id'])
+			.union(orm.select('users').columns(['id']))
+			.all();
+		expect(second).toEqual([true]);
+		expect(log).toEqual(['execute:A:setop']);
+	});
+
+	it('routes failures to onError by phase', async () => {
+		const seen: string[] = [];
+		const calls: string[] = [];
+		const onError = (ctx: { phase: string; sql?: string; error: Error }) => {
+			seen.push(
+				`${ctx.phase}:${String(JSON.stringify(ctx.sql))}:${ctx.error.message}`,
+			);
+			return ctx.error;
+		};
+		// Hooks and the driver write to one log, in call order.
+		const run = (hooks: ReturnType<typeof createHookManager>, fail = false) => {
+			const adapter = statementAdapter('A', calls);
+			if (fail)
+				(adapter as unknown as { execute: unknown }).execute = vi.fn(
+					async () => {
+						calls.push('execute-failed');
+						throw new Error('connection lost');
+					},
+				);
+			const orm = ormOf(adapter, hooks);
+			return orm
+				.select('users')
+				.columns(['id'])
+				.union(orm.select('users').columns(['id']))
+				.all();
+		};
+		await expect(
+			run(
+				createHookManager()
+					.beforeQuery(() => {
+						calls.push('before-1');
+						throw new Error('before failed');
+					})
+					.beforeQuery((ctx) => {
+						calls.push('before-2');
+						return ctx;
+					})
+					.observeAfterQuery(() => {
+						calls.push('observe-after-before-failure');
+					})
+					.afterQuery((_ctx, rows) => {
+						calls.push('after-after-before-failure');
+						return rows;
+					})
+					.onError(onError),
+			),
+		).rejects.toThrow('before failed');
+		await expect(
+			run(
+				createHookManager()
+					.beforeQuery((ctx) => {
+						calls.push('before-exec');
+						return ctx;
+					})
+					.observeAfterQuery(() => {
+						calls.push('observe');
+					})
+					.afterQuery((_ctx, rows) => {
+						calls.push('after');
+						return rows;
+					})
+					.onError(onError),
+				true,
+			),
+		).rejects.toThrow('connection lost');
+		await expect(
+			run(
+				createHookManager()
+					.beforeQuery((ctx) => {
+						calls.push('before-ok');
+						return ctx;
+					})
+					.observeAfterQuery(() => {
+						calls.push('observe-ok');
+					})
+					.afterQuery((_ctx, rows) => {
+						calls.push('after-later');
+						return rows;
+					})
+					.afterQuery(() => {
+						calls.push('after-first');
+						throw new Error('after failed');
+					})
+					.onError(onError),
+			),
+		).rejects.toThrow('after failed');
+		expect(calls).toEqual([
+			'before-1',
+			'before-exec',
+			'execute-failed',
+			'before-ok',
+			'execute:A:setop',
+			'observe-ok',
+			'after-first',
+		]);
+		expect(seen).toEqual([
+			'beforeQuery:undefined:before failed',
+			'afterQuery:"A:setop":connection lost',
+			'afterQuery:"A:setop":after failed',
+		]);
+	});
+});

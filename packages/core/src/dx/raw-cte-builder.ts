@@ -43,6 +43,7 @@ import {
 	type QueryBuilderImpl,
 } from './query-builder.js';
 import type { QueryBuilder } from './query-builder-types.js';
+import { readHooksOf, runStatementRead } from './read-with-hooks.js';
 import type { DefaultFilters, RefDefinition } from './schema.js';
 import { NON_SUBQUERY_BUILDER_BRAND } from './symbols.js';
 import { type ColumnRef, isColumnRef } from './table-ref.js';
@@ -264,8 +265,20 @@ export class RawCteQueryBuilder<TResult = unknown> {
 						...(this.model !== undefined && { model: this.model }),
 					}
 				: undefined;
-		const compiled = adapter.compileCteQuery<TResult>(intent, compileOptions);
-		return executeCompiledQuery(adapter, compiled, 'recursive().all()');
+		return runStatementRead<TResult>({
+			hooks: readHooksOf(this),
+			statement: intent,
+			rawIntent: intent.query,
+			resultType: 'all',
+			schemaName: this.schemaName,
+			compile: () => adapter.compileCteQuery<TResult>(intent, compileOptions),
+			execute: (compiled) =>
+				executeCompiledQuery(
+					adapter,
+					compiled as CompiledQuery<TResult>,
+					'recursive().all()',
+				),
+		});
 	}
 
 	/**

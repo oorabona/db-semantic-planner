@@ -10,6 +10,7 @@
 
 import {
 	type Adapter,
+	type CompiledQuery,
 	type Dump,
 	type DumpMeta,
 	executeCompiledQuery,
@@ -21,6 +22,12 @@ import type {
 } from '../intent-ast.js';
 import type { ModelIR } from '../model-ir.js';
 import { ExecutionError } from './errors.js';
+import type { QueryResultType } from './hooks.js';
+import {
+	leftmostOperand,
+	type ReadHookRuntime,
+	runStatementRead,
+} from './read-with-hooks.js';
 import { NON_SUBQUERY_BUILDER_BRAND } from './symbols.js';
 import type { QueryBuilder } from './types.js';
 
@@ -102,17 +109,20 @@ export class SetOperationBuilderImpl<TResult = unknown>
 	private readonly model: ModelIR;
 	private readonly adapter: Adapter | undefined;
 	private readonly schemaName: string | undefined;
+	private readonly hooks: ReadHookRuntime | undefined;
 
 	constructor(
 		intent: SetOperationIntent,
 		model: ModelIR,
 		adapter?: Adapter,
 		schemaName?: string,
+		hooks?: ReadHookRuntime,
 	) {
 		this.intent = intent;
 		this.model = model;
 		this.adapter = adapter;
 		this.schemaName = schemaName;
+		this.hooks = hooks;
 	}
 
 	union(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
@@ -157,6 +167,7 @@ export class SetOperationBuilderImpl<TResult = unknown>
 			this.model,
 			this.adapter,
 			this.schemaName,
+			this.hooks,
 		);
 	}
 
@@ -178,17 +189,31 @@ export class SetOperationBuilderImpl<TResult = unknown>
 	}
 
 	async all(): Promise<TResult[]> {
-		const adapter = this.requireAdapter();
-		const compiled = adapter.compileSetOperation<TResult>(
-			this.intent,
-			this.model,
-		);
-		return executeCompiledQuery(adapter, compiled, 'set operation all()');
+		return this.read('all');
 	}
 
 	async first(): Promise<TResult | undefined> {
-		const rows = await this.all();
+		const rows = await this.read('first');
 		return rows[0];
+	}
+
+	private async read(resultType: QueryResultType): Promise<TResult[]> {
+		const adapter = this.requireAdapter();
+		return runStatementRead<TResult>({
+			hooks: this.hooks,
+			statement: this.intent,
+			rawIntent: leftmostOperand(this.intent),
+			resultType,
+			schemaName: this.schemaName,
+			compile: () =>
+				adapter.compileSetOperation<TResult>(this.intent, this.model),
+			execute: (compiled) =>
+				executeCompiledQuery(
+					adapter,
+					compiled as CompiledQuery<TResult>,
+					'set operation all()',
+				),
+		});
 	}
 
 	private requireAdapter(): Adapter {

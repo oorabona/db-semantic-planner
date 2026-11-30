@@ -65,19 +65,25 @@ import {
 } from '../adapter.js';
 import type { DialectCapabilities } from '../dialects/index.js';
 import type {
+	CteQueryIntent,
 	IncludeIntent,
 	MutationIntent,
 	QueryIntent,
+	SetOperationIntent,
 	WhereIntent,
 } from '../intent-ast.js';
 import type { ModelIR, RelationIR } from '../model-ir.js';
 import type { PlanDecision, PlanReport } from '../planner.js';
 import { plan as executePlan, planInScope } from '../planner.js';
 import { ExecutionError } from './errors.js';
-import type {
-	HookErrorHandler,
-	HookStore,
-	ObserverErrorHandler,
+import { and } from './filters.js';
+import {
+	type HookErrorHandler,
+	type HookStore,
+	hasHooks,
+	type ObserverErrorHandler,
+	type QueryResultType,
+	withReentrancyGuard,
 } from './hooks.js';
 import {
 	copyMutationIntent,
@@ -85,6 +91,11 @@ import {
 	runMutationWithHooks,
 } from './mutation-builders.js';
 import type { DumpMetaInput } from './query-builder-types.js';
+import {
+	leftmostOperand,
+	type PreparedRead,
+	runReadWithHooks,
+} from './read-with-hooks.js';
 import { ResultHydrator } from './result-hydrator.js';
 
 // ============================================================================
@@ -1729,8 +1740,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		return compiled.intent;
 	}
 
-	private planInternal(): PlanReport {
-		const compiled = this.compile();
+	private planInternal(compiled = this.compile()): PlanReport {
 		if (compiled.kind === 'mutation') {
 			throw new Error(
 				'NQL mutations do not have execution plans; use dump() for SQL and parameters.',
@@ -2013,6 +2023,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		compiledIntent: CompiledNqlIntent,
 		adapter: Adapter<unknown>,
 		hydrateRows: boolean,
+		resultType: QueryResultType,
 	): Promise<T[]> {
 		if (compiledIntent.kind === 'unplannedRead') {
 			throw new Error(UNPLANNED_NQL_READ_PROGRAM_ERROR);
@@ -2069,69 +2080,108 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 						finalRows = rows.transformedRows;
 					}
 				} else if (step.snapshot === true && step.bindName !== undefined) {
-					const statementBundle = createNqlStatementBundle(
-						{ query: step.intent },
-						priorBindings,
-						runtimeBindings,
-						sourceBundle,
-						step.bindingDependencies,
+					// The binding takes a copy of the rows the statement read, made
+					// before any afterQuery hook sees them; an afterQuery result is
+					// not fed to later statements.
+					let bindingRows: unknown[] = [];
+					let decodedJsonColumns: DecodedJsonColumns | undefined;
+					await this.runNqlRead(
+						step.intent,
+						'all',
+						true,
+						(intent) => {
+							const compiled = txAdapter.compile<unknown[]>(
+								createNqlStatementBundle(
+									{ query: intent },
+									priorBindings,
+									runtimeBindings,
+									sourceBundle,
+									step.bindingDependencies,
+								),
+								this.nqlBundleCompileOptions(),
+							);
+							return {
+								intent,
+								sql: compiled.sql,
+								parameters: compiled.parameters,
+								execute: async () => {
+									// executeWithMeta() also reports which columns were decoded
+									// from JSON; an adapter without it leaves the binding
+									// without that answer.
+									const snapshot: {
+										readonly rows: readonly unknown[];
+										readonly decodedJsonColumns?: DecodedJsonColumns;
+									} =
+										typeof txAdapter.executeWithMeta === 'function'
+											? await txAdapter.executeWithMeta(compiled)
+											: { rows: await txAdapter.execute(compiled) };
+									bindingRows = snapshotMutationRows(snapshot.rows);
+									decodedJsonColumns = snapshot.decodedJsonColumns;
+									return snapshot.rows as unknown[];
+								},
+							};
+						},
+						{},
 					);
-					const compiled = txAdapter.compile<unknown[]>(
-						statementBundle,
-						this.nqlBundleCompileOptions(),
-					);
-					// executeWithMeta() also reports which columns were decoded from
-					// JSON; an adapter without it leaves the binding without that answer.
-					const snapshot =
-						typeof txAdapter.executeWithMeta === 'function'
-							? await txAdapter.executeWithMeta(compiled)
-							: { rows: await txAdapter.execute(compiled) };
 					runtimeBindings.set(
 						step.bindName,
 						createRuntimeBinding(
 							sourceBundle,
 							step.bindName,
-							snapshotMutationRows(snapshot.rows),
-							'decodedJsonColumns' in snapshot
-								? snapshot.decodedJsonColumns
-								: undefined,
+							bindingRows,
+							decodedJsonColumns,
 						),
 					);
 				} else if (step.final) {
-					const planReport =
-						isBindingFinalQuery(compiledIntent.bundle) &&
-						compiledIntent.kind === 'query'
-							? createBindingFinalPlan(
-									step.intent,
+					finalRows = await this.runNqlRead<T>(
+						step.intent,
+						resultType,
+						true,
+						(intent) => {
+							const planReport =
+								isBindingFinalQuery(compiledIntent.bundle) &&
+								compiledIntent.kind === 'query'
+									? createBindingFinalPlan(
+											intent,
+											sourceBundle,
+											this.model,
+											txAdapter.dialectCapabilities,
+											this.defaultFilters,
+											step.bindingDependencies,
+										)
+									: undefined;
+							const compiled = txAdapter.compile<T>(
+								createNqlStatementBundle(
+									{ query: intent },
+									priorBindings,
+									runtimeBindings,
 									sourceBundle,
-									this.model,
-									txAdapter.dialectCapabilities,
-									this.defaultFilters,
 									step.bindingDependencies,
-								)
-							: undefined;
-					const statementBundle = createNqlStatementBundle(
-						{ query: step.intent },
-						priorBindings,
-						runtimeBindings,
-						sourceBundle,
-						step.bindingDependencies,
-						planReport !== undefined && bindingFinalPlanHasIncludes(planReport)
-							? planReport
-							: undefined,
+									planReport !== undefined &&
+										bindingFinalPlanHasIncludes(planReport)
+										? planReport
+										: undefined,
+								),
+								this.nqlBundleCompileOptions(),
+							);
+							return {
+								intent,
+								sql: compiled.sql,
+								parameters: compiled.parameters,
+								execute: () => txAdapter.execute(compiled),
+								finish: (rows) => {
+									if (hydrateRows && compiled.hydrationPlan !== undefined) {
+										this.hydrateReadRows(
+											rows,
+											compiled.hydrationPlan,
+											compiled,
+										);
+									}
+								},
+							};
+						},
+						{},
 					);
-					const compiled = txAdapter.compile<T>(
-						statementBundle,
-						this.nqlBundleCompileOptions(),
-					);
-					finalRows = await txAdapter.execute(compiled);
-					if (hydrateRows && compiled.hydrationPlan !== undefined) {
-						this.hydrateReadRows(
-							finalRows as T[],
-							compiled.hydrationPlan,
-							compiled,
-						);
-					}
 				}
 
 				if (step.bindName) {
@@ -2327,12 +2377,15 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 	}
 
 	async all(): Promise<T[]> {
-		return this.executeRead(true);
+		return this.executeRead(true, 'all');
 	}
 
-	private async executeRead(hydrateRows: boolean): Promise<T[]> {
-		const adapter = this.adapter;
+	private async executeRead(
+		hydrateRows: boolean,
+		resultType: QueryResultType,
+	): Promise<T[]> {
 		const compiledIntent = this.compile();
+		const adapter = this.adapter;
 		if (!adapter) {
 			throw new Error(
 				'Cannot execute query: no adapter configured. ' +
@@ -2353,19 +2406,40 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 				compiledIntent,
 				adapter,
 				hydrateRows,
+				resultType,
 			);
 		}
 		assertConnectionAvailable(adapter, 'nql().all()');
 		if (compiledIntent.kind === 'unplannedRead') {
-			const compiled = adapter.compile<T>(
-				compiledIntent.bundle,
-				this.nqlBundleCompileOptions(),
-			);
-			const rows = await executeCompiledQuery(adapter, compiled, 'nql().all()');
-			if (hydrateRows && compiled.hydrationPlan !== undefined) {
-				this.hydrateReadRows(rows, compiled.hydrationPlan, compiled);
-			}
-			return rows;
+			const statement = compiledIntent.intent;
+			const outer =
+				statement.kind === 'cteQuery'
+					? statement.query
+					: leftmostOperand(statement);
+			return (await this.runNqlRead(
+				outer,
+				resultType,
+				this.inTransaction,
+				() => {
+					const compiled = adapter.compile<T>(
+						compiledIntent.bundle,
+						this.nqlBundleCompileOptions(),
+					);
+					return {
+						intent: outer,
+						sql: compiled.sql,
+						parameters: compiled.parameters,
+						execute: () =>
+							executeCompiledQuery(adapter, compiled, 'nql().all()'),
+						finish: (rows) => {
+							if (hydrateRows && compiled.hydrationPlan !== undefined) {
+								this.hydrateReadRows(rows, compiled.hydrationPlan, compiled);
+							}
+						},
+					};
+				},
+				{ statement },
+			)) as T[];
 		}
 		if (compiledIntent.kind === 'mutation') {
 			return (
@@ -2378,42 +2452,120 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 			).transformedRows as T[];
 		}
 
-		if (isBindingFinalQuery(compiledIntent.bundle)) {
-			const planReport = createBindingFinalPlan(
-				compiledIntent.intent,
-				compiledIntent.bundle,
-				this.model,
-				adapter.dialectCapabilities,
-				this.defaultFilters,
-				createNqlProgramSteps(compiledIntent).at(-1)?.bindingDependencies,
-			);
-			const compiled = adapter.compile<T>(
-				this.createFinalNqlStatementBundle(
-					compiledIntent,
-					bindingFinalPlanHasIncludes(planReport) ? planReport : undefined,
+		// A read with bindings is compiled from its source into several parts;
+		// only a read compiled from its intent alone takes a hook's change.
+		const withBindings = (compiledIntent.bundle.bindings?.size ?? 0) > 0;
+		return (await this.runNqlRead(
+			compiledIntent.intent,
+			resultType,
+			this.inTransaction,
+			(intent) =>
+				this.prepareQueryRead(
+					intent === compiledIntent.intent
+						? compiledIntent
+						: {
+								kind: 'query',
+								intent,
+								bundle: { ...compiledIntent.bundle, query: intent },
+							},
+					adapter,
+					hydrateRows,
 				),
-				this.nqlBundleCompileOptions(),
-			);
-			const rows = await executeCompiledQuery(adapter, compiled, 'nql().all()');
-			if (hydrateRows) {
-				this.hydrateReadRows(rows, planReport, compiled);
-			}
+			withBindings ? {} : undefined,
+		)) as T[];
+	}
+
+	/**
+	 * Execute one read statement, through the query hooks when the ORM has
+	 * any (the same sequence as a fluent read).
+	 */
+	private async runNqlRead<TRow>(
+		rawIntent: QueryIntent,
+		resultType: QueryResultType,
+		inTransaction: boolean | undefined,
+		prepare: (intent: QueryIntent) => PreparedRead<TRow>,
+		fixed?: {
+			readonly statement?: CteQueryIntent | SetOperationIntent;
+		},
+	): Promise<TRow[]> {
+		const store = this.hookStore;
+		if (store === undefined || !hasHooks(store)) {
+			const prepared = prepare(rawIntent);
+			const rows = await prepared.execute();
+			await prepared.finish?.(rows);
 			return rows;
 		}
+		return withReentrancyGuard(store, (s) =>
+			runReadWithHooks<TRow[], TRow>({
+				store: s,
+				table: rawIntent.from,
+				rawIntent,
+				...(fixed !== undefined ? { fixed } : { keepSource: true }),
+				resultType,
+				schemaName: this._schemaName,
+				inTransaction,
+				onHookError: this.onHookError,
+				onObserverError: this.onObserverError,
+				prepare,
+			}),
+		);
+	}
 
-		const planReport = this.planInternal();
+	private prepareQueryRead(
+		compiledIntent: Extract<CompiledNqlIntent, { kind: 'query' }>,
+		adapter: Adapter<unknown>,
+		hydrateRows: boolean,
+	): PreparedRead<T> {
+		const planReport = isBindingFinalQuery(compiledIntent.bundle)
+			? createBindingFinalPlan(
+					compiledIntent.intent,
+					compiledIntent.bundle,
+					this.model,
+					adapter.dialectCapabilities,
+					this.defaultFilters,
+					createNqlProgramSteps(compiledIntent).at(-1)?.bindingDependencies,
+				)
+			: this.planInternal(compiledIntent);
 		const finalBundle = this.createFinalNqlStatementBundle(
 			compiledIntent,
 			bindingFinalPlanHasIncludes(planReport) ? planReport : undefined,
 		);
-		const compiled = hasNqlBindings(finalBundle)
-			? adapter.compile<T>(finalBundle, this.nqlBundleCompileOptions())
-			: adapter.compile<T>(planReport, this.nqlBundleCompileOptions());
-		const rows = await executeCompiledQuery(adapter, compiled, 'nql().all()');
-		if (hydrateRows) {
-			this.hydrateReadRows(rows, planReport, compiled);
-		}
-		return rows;
+		const compiled =
+			isBindingFinalQuery(compiledIntent.bundle) || hasNqlBindings(finalBundle)
+				? adapter.compile<T>(finalBundle, this.nqlBundleCompileOptions())
+				: adapter.compile<T>(planReport, this.nqlBundleCompileOptions());
+		return {
+			intent: this.filteredRootIntent(compiledIntent),
+			sql: compiled.sql,
+			parameters: compiled.parameters,
+			execute: () => executeCompiledQuery(adapter, compiled, 'nql().all()'),
+			finish: (rows) => {
+				if (hydrateRows) this.hydrateReadRows(rows, planReport, compiled);
+			},
+		};
+	}
+
+	/**
+	 * The intent a hook observes after the read: the root table's default
+	 * filter joined to its WHERE, as a fluent read reports it. A root that is
+	 * a binding has no filter of its own.
+	 */
+	private filteredRootIntent(
+		compiledIntent: Extract<CompiledNqlIntent, { kind: 'query' }>,
+	): QueryIntent {
+		const intent = compiledIntent.intent;
+		// A root that is a binding has no default filter of its own.
+		if (
+			!this.defaultFilters ||
+			compiledIntent.bundle.bindings?.has(intent.from)
+		)
+			return intent;
+		const filter = getDefaultFilter(this.defaultFilters, intent.from);
+		if (!filter) return intent;
+		return {
+			...intent,
+			where: intent.where ? and(filter, intent.where) : filter,
+		};
 	}
 
 	private hydrateReadRows(
@@ -2427,11 +2579,11 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 	}
 
 	async run(): Promise<void> {
-		await this.executeRead(false);
+		await this.executeRead(false, 'all');
 	}
 
 	async first(): Promise<T | null> {
-		const rows = await this.all();
+		const rows = await this.executeRead(true, 'first');
 		return rows[0] ?? null;
 	}
 }

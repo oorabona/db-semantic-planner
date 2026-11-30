@@ -37,6 +37,11 @@ import {
 } from './mutation-builders.js';
 import { QueryBuilderImpl } from './query-builder.js';
 import type { QueryBuilder } from './query-builder-types.js';
+import {
+	readHooksOf,
+	runStatementRead,
+	setReadHooks,
+} from './read-with-hooks.js';
 import { NON_SUBQUERY_BUILDER_BRAND } from './symbols.js';
 
 // ============================================================================
@@ -319,14 +324,17 @@ export class CteBuilder<
 		const declarations = this.declarations();
 		if (declarations.some((declaration) => declaration.name === name))
 			refuse(`CTE '${name}' is already defined in this WITH`);
-		return new CteBuilder(
-			name,
-			this.context.adapter,
-			this.context.schemaName,
-			this.context.model,
-			this.context.select,
-			declarations,
-			this.context.mutate,
+		return setReadHooks(
+			new CteBuilder(
+				name,
+				this.context.adapter,
+				this.context.schemaName,
+				this.context.model,
+				this.context.select,
+				declarations,
+				this.context.mutate,
+			),
+			readHooksOf(this),
 		);
 	}
 
@@ -373,12 +381,15 @@ export class CteBuilder<
 			}
 			builder = this.checkedBuilder(result, QUERY_CALLBACK_REASON);
 		} else builder = outer as QueryBuilderImpl<unknown>;
-		return new CteQueryBuilder<TResult>(
-			declarations,
-			builder as QueryBuilderImpl<TResult>,
-			this.context.adapter,
-			this.context.schemaName,
-			this.context.model,
+		return setReadHooks(
+			new CteQueryBuilder<TResult>(
+				declarations,
+				builder as QueryBuilderImpl<TResult>,
+				this.context.adapter,
+				this.context.schemaName,
+				this.context.model,
+			),
+			readHooksOf(this),
 		);
 	}
 
@@ -556,10 +567,21 @@ export class CteQueryBuilder<TResult = unknown> {
 		const adapter = this.requireAdapter();
 		const intent = this.buildIntent();
 		const compileOptions = this.compileOptions();
-
-		const compiled = adapter.compileCteQuery<TResult>(intent, compileOptions);
-
-		return executeCompiledQuery(adapter, compiled, 'withCte().all()');
+		// The hooks of the instance whose adapter executes the chain.
+		return runStatementRead<TResult>({
+			hooks: readHooksOf(this),
+			statement: intent,
+			rawIntent: intent.query,
+			resultType: 'all',
+			schemaName: this.schemaName,
+			compile: () => adapter.compileCteQuery<TResult>(intent, compileOptions),
+			execute: (compiled) =>
+				executeCompiledQuery(
+					adapter,
+					compiled as CompiledQuery<TResult>,
+					'withCte().all()',
+				),
+		});
 	}
 
 	/**

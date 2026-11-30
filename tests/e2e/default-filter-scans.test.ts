@@ -1,6 +1,7 @@
 import {
 	and,
 	caseWhen,
+	createHookManager,
 	createOrm,
 	eq,
 	every,
@@ -765,6 +766,47 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 				)
 				.all();
 			expect(ids(rows)).toEqual([2]);
+		});
+		it('returns the same CTE rows with a neutral query hook', async () => {
+			const read = (o: Orm) =>
+				o
+					.withCte('users')
+					.fromUnnest({ id: [2] })
+					.query(
+						o
+							.select('entries')
+							.columns(['id'])
+							.include('group', { join: 'left' }),
+					)
+					.all();
+			const calls: string[] = [];
+			const hooked = createOrm({
+				schema: scoped,
+				adapter: await getTestAdapter(),
+				hooks: createHookManager()
+					.beforeQuery((ctx) => {
+						calls.push('before');
+						return ctx;
+					})
+					.afterQuery((_ctx, rows) => {
+						calls.push('after');
+						return rows;
+					}),
+			}).withSchema(SCOPED);
+			// The read has no ORDER BY: compare the rows by id.
+			const byId = (rows: readonly unknown[]) =>
+				[...rows].sort(
+					(a, b) => (a as { id: number }).id - (b as { id: number }).id,
+				);
+			const rows = byId(await read(hooked));
+			// The neutral hooks ran around the read.
+			expect(calls).toEqual(['before', 'after']);
+			expect(rows).toEqual(byId(await read(await scopedOrm())));
+			// The adapter's rows, include transport fields kept, as without hooks.
+			expect(rows).toEqual([
+				{ id: 1, 'group.id': 1, 'group.ownerId': 1, __dbsp_presence_group: 1 },
+				{ id: 2, 'group.id': 2, 'group.ownerId': 2, __dbsp_presence_group: 2 },
+			]);
 		});
 	});
 
