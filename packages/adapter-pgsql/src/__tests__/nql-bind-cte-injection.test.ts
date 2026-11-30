@@ -1170,6 +1170,38 @@ describe('NQL bind CTE identifier injection defense', () => {
 		expect(params).toEqual(['ok', 3]);
 	});
 
+	it('rebinds a reported JSON column that has no cast type (#1181)', () => {
+		const bundle: CompiledNqlQuery = {
+			query: {
+				type: 'select',
+				from: 'rollups',
+				select: { type: 'fields', fields: ['label', 'total'] },
+			},
+			runtimeBindings: new Map([
+				[
+					'rollups',
+					{
+						columns: ['label', 'total'],
+						rows: [{ label: 'ok', total: [1, 2] }],
+						declaredOutputs: [
+							scalarModelOutput('label', 'items', 'name'),
+							aggregateOutput('total'),
+						],
+						decodedJsonColumns: { total: 'json' },
+					},
+				],
+			]),
+		};
+
+		const { error, params, sql } = tryCompileNqlBundle(bundle);
+
+		expect(error).toBeUndefined();
+		expect(sql).toContain(
+			'WITH rollups(label, total) AS (SELECT NULL::text AS label, NULL AS total WHERE false UNION ALL VALUES (CAST($1 AS text), $2))',
+		);
+		expect(params).toEqual(['ok', '[1,2]']);
+	});
+
 	it('maps a count-aggregate columnType to bigint', () => {
 		const bundle: CompiledNqlQuery = {
 			query: {

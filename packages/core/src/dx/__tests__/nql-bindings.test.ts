@@ -1962,6 +1962,79 @@ update users set active = ${true} where id in (new_user) | select id`.all();
 		expect(execute.mock.calls[1]?.[0].parameters).toEqual([15, true]);
 	});
 
+	describe('carries the decoded JSON columns an adapter reports (#1181)', () => {
+		// `embedding` is cast to vector: only the adapter's report makes it JSON text.
+		const reporting = (
+			adapter: Adapter,
+			execute: TestExecute,
+			report: Readonly<Record<string, 'json' | 'jsonArray'>>,
+		) => {
+			adapter.executeWithMeta = async <T>(query: CompiledQuery<T>) => {
+				const rows = [...(await execute(query))] as T[];
+				return { rows, rowCount: rows.length, decodedJsonColumns: report };
+			};
+		};
+
+		it('through a mutation binding whose mutation runs hooks', async () => {
+			const afterMutation = vi.fn((_ctx, rows: unknown[]) => rows);
+			const hooks = getHookStore(
+				createHookManager().afterMutation(afterMutation as never),
+			);
+			const execute = vi
+				.fn()
+				.mockResolvedValueOnce([{ embedding: [1, 2] }])
+				.mockResolvedValueOnce([]);
+			const { adapter, nql } = createMutationBindingTag(
+				execute,
+				undefined,
+				hooks,
+			);
+			reporting(adapter, execute, { embedding: 'json' });
+
+			await nql`update posts set title = ${'t'} where id = ${1} | select embedding | bind upd
+upd | select embedding`.all();
+
+			expect(afterMutation).toHaveBeenCalledOnce();
+			expect(execute.mock.calls[1]?.[0].parameters).toEqual(['[1,2]']);
+		});
+
+		it('through a read binding kept across a mutation', async () => {
+			const execute = vi
+				.fn()
+				.mockResolvedValueOnce([{ id: 1, embedding: [1, 2] }])
+				.mockResolvedValueOnce([{ id: 1 }])
+				.mockResolvedValueOnce([]);
+			const { adapter, nql } = createMutationBindingTag(execute);
+			reporting(adapter, execute, { embedding: 'json' });
+
+			await nql`posts | select id, embedding | bind src
+update posts set title = ${'t'} where id in (src | select id) | select id | bind upd
+src | select embedding`.all();
+
+			expect(execute.mock.calls.at(-1)?.[0].parameters).toContain('[1,2]');
+		});
+
+		it('leaves a read binding without a report on an adapter without executeWithMeta', async () => {
+			const execute = vi
+				.fn()
+				.mockResolvedValueOnce([{ id: 1, profile: [1, 2] }])
+				.mockResolvedValueOnce([{ id: 1 }])
+				.mockResolvedValueOnce([]);
+			const { adapter, nql } = createMutationBindingTag(execute);
+			// Shadow the adapter's method: this adapter reports no result metadata.
+			Object.defineProperty(adapter, 'executeWithMeta', { value: undefined });
+
+			await nql`posts | select id, profile | bind src
+update posts set title = ${'t'} where id in (src | select id) | select id | bind upd
+src | select profile`.all();
+
+			// No report: the cast type (jsonb) decides, so the array goes back as
+			// JSON text; an empty report would have kept it as an array.
+			const parameters = execute.mock.calls.at(-1)?.[0].parameters ?? [];
+			expect(parameters).toContain('[1,2]');
+		});
+	});
+
 	it('gives each run of an NQL program its own values', async () => {
 		const hooks = getHookStore(
 			createHookManager().beforeMutation(((ctx: {

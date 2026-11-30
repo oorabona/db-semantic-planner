@@ -505,11 +505,15 @@ update jd set arr = ${'{}'} where id in (src | select id) | select id | bind upd
 src | select dom`.all(),
 			).toEqual([{ dom: value }]);
 		}
+		await query(`UPDATE ${SCHEMA}.jd SET arr = NULL`);
 		await expect(
 			orm.nql`jd | select id, json_extract(dom, ${'a'}) as inner | bind src
 update jd set arr = ${'{}'} where id in (src | select id) | select id | bind upd
 src | select inner`.all(),
 		).rejects.toThrow('unsupported snapshot shape (#186)');
+		expect(await query(`SELECT arr FROM ${SCHEMA}.jd`)).toEqual([
+			{ arr: null },
+		]);
 	});
 
 	it('json arrays: batchValues returns one row per cell', async () => {

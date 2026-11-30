@@ -168,9 +168,12 @@ const jsonTexts = (value: unknown): unknown =>
  * a json[]/jsonb[] cell into an array of JSON values; sent back unchanged, a
  * JavaScript array would travel as a PostgreSQL array literal. So a cell the
  * driver decoded from JSON goes back as its JSON text, and each element of a
- * decoded array of JSON values goes back as its JSON text. A JSON `null`
- * element and an SQL NULL element are the same `null` once decoded: both go
- * back as NULL. This reads the values pg's default json parsers return.
+ * decoded array of JSON values goes back as its JSON text. This reads the
+ * values pg's default json parsers return, and two things are lost once they
+ * have decoded a json[]/jsonb[] cell: a JSON `null` element and an SQL NULL
+ * element are the same `null` (both go back as NULL), and a two-dimensional
+ * array is the same nested JavaScript array as a one-dimensional array of
+ * JSON arrays (it goes back as the latter).
  *
  * `decoded` is what the adapter recorded for the statement that returned the
  * cell: it decides alone, whatever the cast type. Without it (an adapter that

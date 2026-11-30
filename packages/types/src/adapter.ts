@@ -311,6 +311,9 @@ export interface NqlBindingOutputSchema {
  * The returned columns an adapter's driver decoded from JSON, by output key:
  * `json` for a JSON value, `jsonArray` for an array of JSON values. It is the
  * adapter's own answer about a result; core carries it without reading it.
+ * The PostgreSQL adapter reports the columns pg's default json/jsonb parsers
+ * decode; a runtime binding sends those back as `JSON.stringify` of the value,
+ * which assumes those default parsers.
  */
 export type DecodedJsonColumns = Readonly<Record<string, 'json' | 'jsonArray'>>;
 

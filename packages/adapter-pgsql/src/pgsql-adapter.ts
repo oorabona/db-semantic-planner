@@ -2037,7 +2037,9 @@ function runtimeBindingCteNode(
 					rebindReturnedCell(
 						binding.decodedJsonColumns === undefined
 							? 'unreported'
-							: binding.decodedJsonColumns[column],
+							: Object.hasOwn(binding.decodedJsonColumns, column)
+								? binding.decodedJsonColumns[column]
+								: undefined,
 						pgType,
 						value,
 					),
@@ -4056,7 +4058,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		readonly rows: readonly unknown[];
 		readonly rowCount: number;
 		readonly command?: string;
-		readonly decodedJsonColumns: DecodedJsonColumns;
+		readonly decodedJsonColumns?: DecodedJsonColumns;
 	}> {
 		this.requireConnection('execute');
 		const guardedQuery = guardCompiledQuery(query, 'execute');
@@ -4071,19 +4073,24 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			: this.transformResultRows(result.rows, guardedQuery);
 		// Which returned columns the driver decoded from JSON, by the key each
 		// has in `rows`: a runtime binding sends those back as JSON text.
-		const decodedJsonColumns: Record<string, 'json' | 'jsonArray'> = {};
+		// A label can be `__proto__`: the record has no prototype and takes data
+		// properties. A result without field metadata reports nothing.
+		const decodedJsonColumns: Record<string, 'json' | 'jsonArray'> =
+			Object.create(null);
 		for (const field of result.fields ?? []) {
 			const kind = decodedJsonKind(field.dataTypeID);
 			if (kind !== undefined)
-				decodedJsonColumns[
-					outputKeyMapFor(guardedQuery)?.get(field.name) ?? field.name
-				] = kind;
+				Object.defineProperty(
+					decodedJsonColumns,
+					outputKeyMapFor(guardedQuery)?.get(field.name) ?? field.name,
+					{ value: kind, enumerable: true, writable: true, configurable: true },
+				);
 		}
 		return {
 			rows,
 			rowCount: metadata.rowCount ?? 0,
 			...(metadata.command !== undefined ? { command: metadata.command } : {}),
-			decodedJsonColumns,
+			...(Array.isArray(result.fields) && { decodedJsonColumns }),
 		};
 	}
 
