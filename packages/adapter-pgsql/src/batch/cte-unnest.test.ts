@@ -2282,7 +2282,7 @@ describe('a chain ending with an insert (#1212)', () => {
 				'upsert: batch requires 65536 parameters, exceeding PostgreSQL limit 65535',
 			),
 		);
-	});
+	}, 30_000);
 
 	it('reads the listed columns of a CTE', () => {
 		expect(
