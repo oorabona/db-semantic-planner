@@ -80,10 +80,13 @@ export interface CteScope<
 	Names extends string = never,
 	Dynamic extends boolean = false,
 > {
-	select<
-		K extends keyof CteScopeRows<DB, Names, Dynamic> & string,
-		TResult = CteScopeRows<DB, Names, Dynamic>[K],
-	>(name: K): QueryBuilder<TResult>;
+	select<K extends keyof CteScopeRows<DB, Names, Dynamic> & string>(
+		name: K,
+	): QueryBuilder<CteScopeRows<DB, Names, Dynamic>[K]>;
+	/** A name typed `string` type-checks; the compiler checks it. */
+	select<K extends string>(
+		name: string extends K ? K : never,
+	): QueryBuilder<unknown>;
 }
 
 /** A body or outer query given as a callback over the chain's scope. */
@@ -140,7 +143,8 @@ function refuse(reason: string): never {
  * One link of a `withCte` chain: the CTEs declared before it and the CTE it
  * declares. Obtain via `orm.withCte(name)`.
  *
- * `fromUnnest`, `withIndex` and `as` set this link's source and return it;
+ * `fromUnnest` and `as` set this link's source, `withIndex` its unnest index
+ * column, and each returns the link;
  * `withCte(next)` returns a new link holding a copy of the declarations, so
  * every handle keeps the declarations its type describes.
  */
@@ -231,6 +235,12 @@ export class CteBuilder<
 			refuse(
 				'a plain body must read a model table; read a CTE through the callback (db) => db.select(name)',
 			);
+		// A callback that set this link's source or index meanwhile does not
+		// get to keep both.
+		if (this.source !== undefined)
+			refuse(`CTE '${this.cteName}' already has a source`);
+		if (this.indexColumnName !== undefined)
+			refuse('withIndex() applies only to a CTE from fromUnnest()');
 		this.source = { kind: 'query', body: builder };
 		return this;
 	}
@@ -327,7 +337,11 @@ export class CteBuilder<
 		const select = this.context.select;
 		if (select === undefined)
 			refuse('a callback body requires a CTE chain created by orm.withCte()');
-		return { select: (name) => select(name) } as CteScope<DB, Names, Dynamic>;
+		return { select: (name: string) => select(name) } as CteScope<
+			DB,
+			Names,
+			Dynamic
+		>;
 	}
 
 	/** A select builder of the chain's model, or a refusal. */

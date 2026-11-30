@@ -1712,6 +1712,29 @@ describe('a query body CTE (#1190)', () => {
 		}
 	});
 
+	it('refuses a callback that sets its own link meanwhile', () => {
+		const link = orm.withCte('work');
+		expect(
+			thrown(() =>
+				link.as((db) => {
+					link.fromUnnest({ id: [1] });
+					return db.select('posts');
+				}),
+			),
+		).toEqual(refusal('withCte', "CTE 'work' already has a source"));
+		const other = orm.withCte('work');
+		expect(
+			thrown(() =>
+				other.as((db) => {
+					other.withIndex('idx');
+					return db.select('posts');
+				}),
+			),
+		).toEqual(
+			refusal('withCte', 'withIndex() applies only to a CTE from fromUnnest()'),
+		);
+	});
+
 	it('refuses an index on a query body CTE', () => {
 		const reason = refusal(
 			'withCte',

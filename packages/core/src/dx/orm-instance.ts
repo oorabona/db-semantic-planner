@@ -1159,8 +1159,10 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 			};
 		},
 
-		withCte(name: string): CteBuilder<DB> {
-			return new CteBuilder<DB>(
+		withCte<Name extends string>(
+			name: Name,
+		): CteBuilder<DB, never, false, Name> {
+			return new CteBuilder<DB, never, false, Name>(
 				name,
 				adapter,
 				schemaName,

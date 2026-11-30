@@ -608,6 +608,18 @@ describe('withCte().as(): the typed scope of a callback (#1190)', () => {
 				expectTypeOf(db.select('users')).toEqualTypeOf<QueryBuilder<unknown>>();
 				return db.select('users');
 			});
+		orm
+			.withCte('work')
+			.fromUnnest({ id: [1] })
+			.query((db) => {
+				const name: string = 'work';
+				expectTypeOf(db.select(name)).toEqualTypeOf<QueryBuilder<unknown>>();
+				if (skipRuntimeTypeCanaries()) {
+					// @ts-expect-error -- a CTE's row type is not chosen by the caller
+					db.select<'work', { id: number }>('work');
+				}
+				return db.select('work');
+			});
 		const dynamic: string = 'x';
 		orm
 			.withCte(dynamic)
