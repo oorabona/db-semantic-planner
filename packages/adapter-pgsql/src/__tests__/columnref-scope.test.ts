@@ -466,7 +466,7 @@ describe('A relation-path ref at the top level or as data keeps its #991 reading
 			)
 			.dump();
 		expect(batch.sql).toBe(
-			'SELECT batch.* FROM unnest(CAST($1 AS jsonb[])) AS batch(data)',
+			'SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS jsonb[])) AS data) AS batch',
 		);
 		expect(batch.params).toEqual([[exists('parent', { where: leaf })]]);
 		const lagBody = new SubqueryExpression({
@@ -1629,7 +1629,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 					.where(
 						exists('writings', { where: eq(users.writings.published, true) }),
 					),
-			'UPDATE users SET email = t.email FROM unnest(CAST($2 AS int4[]), CAST($3 AS text[])) AS t(id, email) WHERE users.id = t.id AND EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND posts_exists_0.published = $1)',
+			'UPDATE users SET email = t.email FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id, pg_catalog.unnest(CAST($3 AS text[])) AS email) AS t WHERE users.id = t.id AND EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND posts_exists_0.published = $1)',
 			[true, [1], ['a']],
 		);
 	});

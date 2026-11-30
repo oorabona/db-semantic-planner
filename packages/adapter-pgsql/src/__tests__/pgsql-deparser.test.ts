@@ -544,6 +544,20 @@ describe('SubLink', () => {
 		});
 	});
 
+	it('ARRAY_SUBLINK', () => {
+		const node: Node = {
+			SubLink: {
+				subLinkType: 'ARRAY_SUBLINK',
+				subselect: selectStmt({
+					targetList: [resTarget(columnRef('id'))],
+					from: [rangeVar('active_users')],
+				}),
+			},
+		};
+		expect(deparse(node)).toBe('ARRAY(SELECT id FROM active_users)');
+		compare(node);
+	});
+
 	it('ANY_SUBLINK', () => {
 		const subquery = selectStmt({
 			targetList: [resTarget(columnRef('id'))],

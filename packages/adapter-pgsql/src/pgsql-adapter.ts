@@ -3766,7 +3766,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 *
 	 * Generates:
 	 *   UPDATE "table" SET "update_col" = t."update_col" [, "scalar_col" = $N]
-	 *   FROM unnest(CAST($1 AS type[]), CAST($2 AS type[])) AS t("match_col", "update_col")
+	 *   FROM (SELECT pg_catalog.unnest(CAST($1 AS type[])) AS "match_col",
+	 *                pg_catalog.unnest(CAST($2 AS type[])) AS "update_col") AS t
 	 *   WHERE "table"."match_col" = t."match_col"
 	 *   [RETURNING ...]
 	 *
@@ -3888,7 +3889,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 
 	/**
 	 * Compile an insert-select intent (#1189): INSERT INTO target (columns)
-	 * SELECT ... FROM unnest(...) AS batch(...) [WHERE ...] [RETURNING ...];
+	 * SELECT ... FROM (SELECT pg_catalog.unnest(...) AS col, ...) AS batch [WHERE ...] [RETURNING ...];
 	 * with `ctes` (#1212), INSERT INTO target (columns) WITH ... SELECT ...
 	 * FROM cte [WHERE ...]. The read is checked on its compiled plan before
 	 * the references.

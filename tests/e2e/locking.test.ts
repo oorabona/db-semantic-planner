@@ -8,10 +8,11 @@
  */
 
 import {
+	createPgAdapter,
 	PgTransactionAbortSignalError,
 	PgTransactionTimeoutError,
 } from '@dbsp/adapter-pgsql';
-import { createOrm, eq, schema } from '@dbsp/core';
+import { batchValues, createOrm, eq, exprRef, schema } from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createSchema, dropSchema } from './testkit/db.js';
 import {
@@ -329,6 +330,52 @@ describe('E15 — Row-level locking', () => {
 		} finally {
 			client1.release();
 			client2.release();
+		}
+	});
+
+	it('locks the table rows a batch is joined to (#1225)', async () => {
+		const pool = await getTestPool();
+		for (const scoped of [true, false]) {
+			const reader = await pool.connect();
+			const other = await pool.connect();
+			try {
+				if (!scoped) await reader.query(`SET search_path TO ${SCHEMA}`);
+				const base = createOrm({
+					schema: jobSchema,
+					adapter: createPgAdapter(reader as never, {
+						model: jobSchema.model,
+						borrowedClient: true,
+					}),
+					suppressDxWarnings: true,
+				});
+				const orm = scoped ? base.withSchema(SCHEMA) : base;
+				await reader.query('BEGIN');
+				const locked = await orm
+					.select('jobs')
+					.join(batchValues([[1]], ['id'], ['integer'], { alias: 'b' }), {
+						on: eq('jobs.id', exprRef('b.id')),
+					})
+					.columns(['id'])
+					.forUpdate()
+					.all();
+				expect(locked, `withSchema: ${scoped}`).toEqual([{ id: 1 }]);
+
+				await other.query('BEGIN');
+				await other.query(
+					`SELECT id FROM "${SCHEMA}".jobs WHERE id = 2 FOR UPDATE NOWAIT`,
+				);
+				await expect(
+					other.query(
+						`SELECT id FROM "${SCHEMA}".jobs WHERE id = 1 FOR UPDATE NOWAIT`,
+					),
+				).rejects.toThrow(/could not obtain lock/);
+			} finally {
+				await other.query('ROLLBACK').catch(() => undefined);
+				await reader.query('ROLLBACK').catch(() => undefined);
+				if (!scoped) await reader.query('RESET search_path');
+				reader.release();
+				other.release();
+			}
 		}
 	});
 

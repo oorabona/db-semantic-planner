@@ -7,7 +7,8 @@
  *   SELECT <outer list> FROM <cte>
  *   WHERE (SELECT CAST('batchSet on <table>: ' || count(*) || ' updated rows …' AS int4)
  *          FROM (SELECT 1 FROM (SELECT <keys>, row_number() OVER () AS <rn> FROM <cte>) AS r
- *                JOIN unnest(<match parameters>) AS s(<match columns>) ON r.<key> = s.<column> …
+ *                JOIN (SELECT pg_catalog.unnest(<match parameter>) AS <match column>, …) AS s
+ *                  ON r.<key> = s.<column> …
  *                GROUP BY r.<rn> HAVING count(*) > 1) AS d
  *          HAVING count(*) > 0) IS NULL
  *
@@ -26,7 +27,6 @@ import {
 	coalesceExpr,
 	countStar,
 	eqExpr,
-	funcCall,
 	gtExpr,
 	integerNode,
 	joinExpr,
@@ -40,6 +40,7 @@ import {
 } from '../ast-helpers.js';
 import { queryLocal, type SqlIdentifier } from '../sql-identifier.js';
 import { commonTableExpression } from '../statement-ast.js';
+import { unnestRange } from '../unnest-range.js';
 
 /** What the wrapper reads from the batch UPDATE it wraps. */
 export interface DuplicateMatchCheckParts {
@@ -188,26 +189,13 @@ export function wrapWithDuplicateMatchCheck(
 		],
 		from: [sqlRangeVar(cte)],
 	});
-	const batchKeys: Node = {
-		RangeFunction: {
-			functions: [
-				{
-					List: {
-						items: [
-							funcCall(
-								'unnest',
-								keys.map((key) => structuredClone(key.parameter)),
-							),
-						],
-					},
-				},
-			],
-			alias: {
-				aliasname: CHECK_BATCH,
-				colnames: keys.map((key) => ({ String: { sval: key.column } })),
-			},
-		},
-	} as unknown as Node;
+	const batchKeys = unnestRange(
+		CHECK_BATCH,
+		keys.map((key) => ({
+			name: key.column,
+			array: structuredClone(key.parameter),
+		})),
+	);
 	const keyMatches = keys.map((key) =>
 		eqExpr(
 			sqlColumnRef(key.name, CHECK_ROWS),

@@ -80,11 +80,34 @@ describe('join ON root qualifiers', () => {
 						.join(values, { on: eq(field, exprRef('v.id')) })
 						.dump().sql,
 				).toBe(
-					`SELECT ${physical}.* FROM ${physical} JOIN unnest(CAST($1 AS integer[])) AS v(id) ON ${physical}.id = v.id`,
+					`SELECT ${physical}.* FROM ${physical} JOIN (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id) AS v ON ${physical}.id = v.id`,
 				);
 			});
 		}
 	}
+});
+
+describe('a batch join with ordinality (#1225)', () => {
+	it('shifts the unnest and cardinality parameters alike behind a filter', () => {
+		const orm = createOrm({
+			schema: db,
+			adapter: createPgCompileOnlyAdapter({ model: db.model }),
+		});
+		const batch = batchValues([[1], [2]], ['id', 'v'], ['integer', 'integer'], {
+			alias: 'b',
+			ordinality: true,
+		});
+		const { sql, params } = orm
+			.select('users')
+			.where(eq('users.id', 10))
+			.join(batch, { on: eq('users.id', exprRef('b.id')) })
+			.columns(['id', exprRef('b.ord')])
+			.dump();
+		expect({ sql, params }).toEqual({
+			sql: 'SELECT users.id, b.ord FROM users JOIN (SELECT pg_catalog.unnest(CAST($2 AS integer[])) AS id, pg_catalog.unnest(CAST($3 AS integer[])) AS v, pg_catalog.unnest(ARRAY(SELECT g FROM pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($2 AS integer[])), pg_catalog.cardinality(CAST($3 AS integer[])))) AS g ORDER BY g)) AS ord) AS b ON users.id = b.id WHERE users.id = $1',
+			params: [10, [1], [2]],
+		});
+	});
 });
 
 describe('join ON operand visibility', () => {
@@ -160,7 +183,7 @@ describe('join ON qualified outer reference visibility', () => {
 				for (const qualifier of nested ? ['u', 'otherThings'] : ['u']) {
 					it(`compiles the visible ${qualifier} qualifier in a ${shape}`, () => {
 						const join = values
-							? 'unnest(CAST($1 AS integer[])) AS u(id)'
+							? '(SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id) AS u'
 							: 'users AS u';
 						const predicate = nested
 							? `u.id = ANY (SELECT users_subq_0.id FROM users AS users_subq_0 WHERE users_subq_0.id = ${qualifier === 'otherThings' ? '"otherThings"' : qualifier}.id)`

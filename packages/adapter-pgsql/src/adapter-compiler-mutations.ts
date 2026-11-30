@@ -1259,7 +1259,8 @@ export function compileUpdate(
  *
  * Generates:
  *   UPDATE "table" SET "update_col" = t."update_col" [, "scalar_col" = $N]
- *   FROM unnest(CAST($1 AS type[]), CAST($2 AS type[])) AS t("match_col", "update_col")
+ *   FROM (SELECT pg_catalog.unnest(CAST($1 AS type[])) AS "match_col",
+ *                pg_catalog.unnest(CAST($2 AS type[])) AS "update_col") AS t
  *   WHERE "table"."match_col" = t."match_col"
  *   [RETURNING ...]
  *
@@ -2104,8 +2105,7 @@ export function prepareBatchSelect(
 			);
 	});
 
-	// Inserted columns only, typed as their target columns (no composite can
-	// shift a batch column; a composite target column is a stated bound, #1225).
+	// Inserted columns only, typed as their target columns.
 	const table = deps.model.getTable(intent.table);
 	const targetColumns = new Map(
 		(table?.columns ?? []).map((column) => [column.name, column]),

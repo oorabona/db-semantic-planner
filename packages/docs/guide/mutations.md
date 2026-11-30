@@ -89,7 +89,8 @@ orm.insert('posts')
   .dump();
 
 // UPDATE products SET active = t.active,price = products.price * 1.1
-//   FROM unnest(CAST($1 AS text[]), CAST($2 AS bool[])) AS t(sku, active) WHERE products.sku = t.sku
+//   FROM (SELECT pg_catalog.unnest(CAST($1 AS text[])) AS sku, pg_catalog.unnest(CAST($2 AS bool[])) AS active) AS t
+//   WHERE products.sku = t.sku
 orm.update('products')
   .batchSet('sku', [{ sku: 'A-1', active: true }, { sku: 'B-2', active: false }])
   .set({ price: op('*', exprRef('price'), 1.1) })
@@ -471,7 +472,7 @@ const { sql } = vectors.upsert('embeddings')
 
 if (
   sql !==
-  'INSERT INTO embeddings (symbol_id, model, chunk_index, vector) SELECT batch.symbol_id, batch.model, batch.chunk_index, batch.vector FROM unnest(CAST($1 AS integer[]), CAST($2 AS text[]), CAST($3 AS integer[]), CAST($4 AS vector[])) AS batch(symbol_id, model, chunk_index, vector) WHERE EXISTS (SELECT symbols_sq.id FROM symbols AS symbols_sq WHERE symbols_sq.id = batch.symbol_id) ON CONFLICT (symbol_id, model, chunk_index) DO UPDATE SET vector = excluded.vector RETURNING embeddings.symbol_id AS symbol_id'
+  'INSERT INTO embeddings (symbol_id, model, chunk_index, vector) SELECT batch.symbol_id, batch.model, batch.chunk_index, batch.vector FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS symbol_id, pg_catalog.unnest(CAST($2 AS text[])) AS model, pg_catalog.unnest(CAST($3 AS integer[])) AS chunk_index, pg_catalog.unnest(CAST($4 AS vector[])) AS vector) AS batch WHERE EXISTS (SELECT symbols_sq.id FROM symbols AS symbols_sq WHERE symbols_sq.id = batch.symbol_id) ON CONFLICT (symbol_id, model, chunk_index) DO UPDATE SET vector = excluded.vector RETURNING embeddings.symbol_id AS symbol_id'
 ) {
   throw new Error('the batch upsert did not compile as documented');
 }
@@ -515,7 +516,7 @@ if (
 
 - **The read.** `.where()` keeps the source rows it matches; successive calls combine with AND. The batch is read as the same `orm.from(batch)` read would be: a subquery in `.where()` keeps its table's default filter. Query hooks (`beforeQuery`) do not run for this embedded read.
 - **Conflicts.** `.onConflict()`, `.onConflictConstraint()`, `.doUpdate(set?, where?)` and `.doNothing()` work as with `.values()`, and the conflict action follows the mutation contract (no ambient default filter). `doUpdate()` without a set assigns, from `excluded`, the inserted columns that are not conflict columns, or every inserted column under a constraint target, the primary key included.
-- **Limits.** `maxBatchSize` refuses a batch with more rows than the limit, as it refuses more `.values()` rows, and is refused with a CTE source, whose rows are not known when it compiles. An unnest CTE's column type is inferred from its first non-null value (an integer gives `int4`, another number `float8`, a bigint `int8`, a string `text`, a boolean `bool`, an object `jsonb`, an empty or all-null column `text`), and PostgreSQL then assigns it to the target column: it refuses a value with no assignment conversion (`text` into `integer`) and applies one that exists (`float8` into `integer` rounds); give the CTE a typed body instead. A batch with no rows, arrays of unequal length, an array cell outside a json/jsonb column (an array cell gives one JSON value only there), a `box`/`geometry`/`geography` column, a binary cell outside a `bytea` column, or a cell that customises its serialisation is refused; use `.values()` for those. A batch aliased like a model table is refused: give it another alias. A composite-typed target column is not supported (#1225).
+- **Limits.** `maxBatchSize` refuses a batch with more rows than the limit, as it refuses more `.values()` rows, and is refused with a CTE source, whose rows are not known when it compiles. An unnest CTE's column type is inferred from its first non-null value (an integer gives `int4`, another number `float8`, a bigint `int8`, a string `text`, a boolean `bool`, an object `jsonb`, an empty or all-null column `text`), and PostgreSQL then assigns it to the target column: it refuses a value with no assignment conversion (`text` into `integer`) and applies one that exists (`float8` into `integer` rounds); give the CTE a typed body instead. A batch with no rows, arrays of unequal length, an array cell outside a json/jsonb column (an array cell gives one JSON value only there), a `box`/`geometry`/`geography` column, a binary cell outside a `bytea` column, or a cell that customises its serialisation is refused; use `.values()` for those. A batch aliased like a model table is refused: give it another alias.
 - **Hooks.** `beforeMutation` hooks see `operation: 'insert_select'` or `'upsert_select'` with no rewritable `data`, under the hook contract of every mutation. With a CTE source, the intent's `ctes` list, each CTE and each unnest CTE's arrays are frozen copies taken when the statement is issued; the cells themselves (a JSON object) are not copied.
 
 ## Safety Rules
