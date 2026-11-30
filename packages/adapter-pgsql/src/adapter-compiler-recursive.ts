@@ -69,6 +69,7 @@ import {
 	type ProjectNamedFieldsSelection,
 	preserveOneToOne,
 	projectNamedFields,
+	sourceOutputKey,
 } from './projection-envelope.js';
 import {
 	buildRecursiveCte,
@@ -280,7 +281,7 @@ function buildCteProjectionShape(
 				addStarSelections(source, selections);
 				continue;
 			}
-			const outputKey = dbOutputKey(field);
+			const outputKey = sourceOutputKey(source, dbOutputKey(field));
 			addSelection(selections, outputKey, outputKey);
 		}
 		return { selections, expressions, preserveOneToOne: false };
@@ -288,7 +289,7 @@ function buildCteProjectionShape(
 
 	if (select.type === 'aggregate') {
 		for (const field of select.fields ?? []) {
-			const outputKey = dbOutputKey(field);
+			const outputKey = sourceOutputKey(source, dbOutputKey(field));
 			addSelection(selections, outputKey, outputKey);
 		}
 		for (const aggregate of select.aggregates) {
@@ -318,10 +319,11 @@ function buildCteProjectionShape(
 					);
 					break;
 				}
+				const inputKey = sourceOutputKey(source, dbOutputKey(column));
 				addSelection(
 					selections,
-					dbOutputKey(column),
-					aliasOutputKey(record.as) ?? dbOutputKey(column),
+					inputKey,
+					aliasOutputKey(record.as) ?? inputKey,
 				);
 				break;
 			}
@@ -336,7 +338,11 @@ function buildCteProjectionShape(
 					);
 					break;
 				}
-				addSelection(selections, dbOutputKey(column), dbOutputKey(alias));
+				addSelection(
+					selections,
+					sourceOutputKey(source, dbOutputKey(column)),
+					dbOutputKey(alias),
+				);
 				break;
 			}
 			default:

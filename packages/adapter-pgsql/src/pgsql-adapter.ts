@@ -162,6 +162,7 @@ import {
 	type ProjectNamedFieldsSelection,
 	preserveOneToOne,
 	projectNamedFields,
+	sourceOutputKey,
 } from './projection-envelope.js';
 import { MAX_DEPTH_LIMIT } from './recursive/cte-compiler.js';
 import { queryScopeForBindingProjections } from './relation-target-projection.js';
@@ -2332,23 +2333,8 @@ const COMPILE_MODEL_REQUIRED =
 /**
  * A binding projection has two namespaces. Its input may be a declared model
  * column, but every output alias is SQL-local and is therefore emitted exactly
- * as authored. When reading from a prior binding, its emitted output wins
- * before a model-column lookup is even considered.
+ * as authored. The input label comes from `sourceOutputKey`.
  */
-function nqlBindingSourceOutputKey(
-	source: ProjectionEnvelope,
-	name: string,
-): string {
-	if (source.projection.kind === 'known') {
-		const exact = source.projection.outputs.get(name);
-		if (exact !== undefined) return exact.outputKey;
-		for (const output of source.projection.outputs.values()) {
-			if (output.logicalKey === name) return output.outputKey;
-		}
-	}
-	return name;
-}
-
 function nqlBindingLocalOutputKey(name: string): string {
 	return name;
 }
@@ -2419,7 +2405,7 @@ function buildNqlBindingProjectionShape(
 				addNqlBindingStarSelections(source, selections);
 				continue;
 			}
-			const outputKey = nqlBindingSourceOutputKey(source, field);
+			const outputKey = sourceOutputKey(source, field);
 			addNqlBindingSelection(selections, outputKey, outputKey);
 		}
 		return { selections, expressions, preserveOneToOne: false };
@@ -2427,7 +2413,7 @@ function buildNqlBindingProjectionShape(
 
 	if (select.type === 'aggregate') {
 		for (const field of select.fields ?? []) {
-			const outputKey = nqlBindingSourceOutputKey(source, field);
+			const outputKey = sourceOutputKey(source, field);
 			addNqlBindingSelection(selections, outputKey, outputKey);
 		}
 		for (const aggregate of select.aggregates) {
@@ -2459,9 +2445,9 @@ function buildNqlBindingProjectionShape(
 				}
 				addNqlBindingSelection(
 					selections,
-					nqlBindingSourceOutputKey(source, column),
+					sourceOutputKey(source, column),
 					nqlBindingAliasOutputKey(record.as) ??
-						nqlBindingSourceOutputKey(source, column),
+						sourceOutputKey(source, column),
 				);
 				break;
 			}
@@ -2478,7 +2464,7 @@ function buildNqlBindingProjectionShape(
 				}
 				addNqlBindingSelection(
 					selections,
-					nqlBindingSourceOutputKey(source, column),
+					sourceOutputKey(source, column),
 					nqlBindingLocalOutputKey(alias),
 				);
 				break;

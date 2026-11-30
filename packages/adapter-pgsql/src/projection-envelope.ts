@@ -511,6 +511,26 @@ export function supplementOutputDescriptors<T = unknown>(
 	});
 }
 
+/**
+ * The label under which `source` emits the field a query names `name`: the
+ * output of that label, else the output whose logical name it is. A body
+ * that selects `authorId` from a CTE projecting `author_id` emits
+ * `author_id`.
+ */
+export function sourceOutputKey(
+	source: ProjectionEnvelope,
+	name: string,
+): string {
+	if (source.projection.kind === 'known') {
+		const exact = source.projection.outputs.get(name);
+		if (exact !== undefined) return exact.outputKey;
+		for (const output of source.projection.outputs.values()) {
+			if (output.logicalKey === name) return output.outputKey;
+		}
+	}
+	return name;
+}
+
 export function projectNamedFields<T = unknown>(
 	source: ProjectionEnvelope,
 	options: ProjectNamedFieldsOptions,

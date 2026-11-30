@@ -181,6 +181,54 @@ describe('SC-14c: an unnest CTE after a parameterised CTE (ADR 0012)', () => {
 	});
 });
 
+describe('SC-14d: a column read through chained simple CTEs under snake_case (#1210)', () => {
+	it('reads each hop at the label the previous CTE projects', () => {
+		const chain = schema({
+			users: { id: { type: 'integer', primaryKey: true } },
+			posts: {
+				id: { type: 'integer', primaryKey: true },
+				authorId: ref('users', { as: 'author' }),
+			},
+		});
+		const adapter = createPgCompileOnlyAdapter({ dbCasing: 'snake_case' });
+		const orm = createOrm({ schema: chain, adapter }) as any;
+		const compiled = adapter.compileCteQuery(
+			{
+				kind: 'cteQuery',
+				ctes: [
+					{
+						kind: 'simpleCte',
+						name: 'raw',
+						query: orm
+							.select('posts')
+							.columns(['id', 'authorId'])
+							.buildIntent(),
+					},
+					{
+						kind: 'simpleCte',
+						name: 'deduped',
+						query: orm
+							.select('raw')
+							.columns(['authorId'])
+							.distinctOn('authorId')
+							.buildIntent(),
+					},
+					{
+						kind: 'simpleCte',
+						name: 'picked',
+						query: orm.select('deduped').columns(['authorId']).buildIntent(),
+					},
+				],
+				query: orm.select('picked').columns(['authorId']).buildIntent(),
+			},
+			{ model: chain.model },
+		);
+		expect(compiled.sql).toBe(
+			'WITH raw AS (SELECT posts.id, posts.author_id FROM posts), deduped AS (SELECT DISTINCT ON (author_id) raw.author_id FROM raw), picked AS (SELECT deduped.author_id FROM deduped) SELECT picked.author_id FROM picked',
+		);
+	});
+});
+
 // ---------------------------------------------------------------------------
 // SC-14b: a scalar body on a CTE is a nested select (#1040)
 // ---------------------------------------------------------------------------
