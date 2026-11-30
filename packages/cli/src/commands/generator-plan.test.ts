@@ -864,6 +864,51 @@ describe('generated managed-step dependencies', () => {
 		expect(generator.createDbConnection).not.toHaveBeenCalled();
 	});
 
+	it('refuses a replacement that would lose what the declared table carries beyond CREATE TABLE', async () => {
+		generator.createDbConnection.mockClear();
+		generator.loadSchema.mockResolvedValue({
+			model: {
+				tables: new Map([
+					[
+						'orders',
+						{
+							name: 'orders',
+							replace: true,
+							comment: 'orders',
+							columns: [
+								{ name: 'id', type: 'integer', nullable: false },
+								{ name: 'qty', type: 'integer', nullable: false },
+							],
+							primaryKey: 'id',
+							foreignKeys: [],
+							indexes: [{ name: 'orders_qty_index', columns: ['qty'] }],
+							checkConstraints: [
+								{ name: 'orders_qty_non_negative', expression: 'qty >= 0' },
+							],
+							rlsEnabled: true,
+							policies: [
+								{ name: 'orders_read_all', command: 'SELECT', using: 'true' },
+							],
+						},
+					],
+				]),
+			},
+		});
+
+		await expect(
+			runGeneratorPlan({
+				db: 'postgres://unused',
+				schemaFile: 'schema.ts',
+				dryRun: true,
+			}),
+		).rejects.toThrow(
+			new Error(
+				'generator planning refuses replacement orders: the replacement drops the table and re-creates its columns, NOT NULL, UNIQUE, defaults and primary key only, so it would lose create_index (Create index on (qty)); add_check_constraint (Add CHECK constraint "orders_qty_non_negative" qty >= 0); enable_rls (Enable RLS on table "orders"); create_policy (Create policy "orders_read_all" on "orders"); add_comment (Set comment on table "orders"); drop the table and let the plan create it, or remove replace: true',
+			),
+		);
+		expect(generator.createDbConnection).not.toHaveBeenCalled();
+	});
+
 	it('decodes omitted casing as preserve and refuses an invalid value', () => {
 		expect(
 			decodeGeneratorPlanMaterial({ kind: 'schema-differ-generator' }).dbCasing,

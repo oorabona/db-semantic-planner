@@ -36,6 +36,17 @@ digest printed by `plan` or `apply`: a recorded `apply <run-id>` is available
 only for replayable runs. A declined removal is not replayable; re-plan it when
 you are ready to proceed. `--yes` accepts the presentation step.
 
+A table declared `replace: true` is replaced by a reviewed `DROP TABLE` then
+`CREATE TABLE` from its declaration: run no-argument `apply` with
+`--replace <table>` and `--accept destructive-plan-accepted:<digest>` from the
+presented plan. The replacement keeps nothing the declaration does not hold,
+such as grants or objects dbsp does not declare, and its `CREATE TABLE` renders
+only the columns, `NOT NULL`, `UNIQUE`, defaults and primary key. Planning
+refuses a replacement whose declared table also carries foreign keys, indexes,
+CHECK constraints, comments, row-level security or policies, naming each one it
+would lose: drop the table and let the plan create it, or remove
+`replace: true`.
+
 For `plan`, no-argument `apply`, and `preflight --reinitialize`, dbsp creates
 one PostgreSQL physical model from the loaded schema file, its `dbCasing`, and
 the target schema. The resulting physical names are used for declarations and

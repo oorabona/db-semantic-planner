@@ -468,7 +468,7 @@ describe('live foreign-key facts through the CLI', {
 		});
 	});
 
-	it('lets a reviewed replacement of a table with a NOT ENFORCED foreign key proceed', async () => {
+	it('refuses a replacement of a table with a NOT ENFORCED foreign key, naming what it would lose', async () => {
 		const dsl = (replace: boolean) => `import { ref, schema } from '@dbsp/core';
 export default schema(
   {
@@ -487,34 +487,17 @@ export default schema(
 		);
 		await writeFile(prepared.schemaFile, dsl(true), 'utf8');
 
-		const withheld = apply(prepared);
-		expect(withheld.status, withheld.output).toBe(59);
-		const reviewed = json(withheld);
-		expect(reviewed).toMatchObject({
-			outcome: 'destructive-authority-refused',
-			plan: {
-				plan: {
-					steps: [
-						expect.objectContaining({
-							stepKey: 'generator:0:replacement-retire',
-							classification: 'removal',
-						}),
-						expect.objectContaining({
-							stepKey: 'generator:0:replacement-create',
-							classification: 'non-destructive',
-						}),
-					],
-				},
-			},
+		// The replacement would re-create the table without its foreign key: refused before any plan exists.
+		const refused = apply(prepared);
+		expect(refused.status, refused.output).toBe(29);
+		expect(json(refused)).toEqual({
+			outcome: 'apply-failed',
+			error:
+				'generator planning refuses replacement fk_child: the replacement drops the table and re-creates its columns, NOT NULL, UNIQUE, defaults and primary key only, so it would lose add_foreign_key (Add FK (parent_id) → fk_parent(id)); drop the table and let the plan create it, or remove replace: true',
 		});
-		const replaced = apply(prepared, [
-			'--replace',
-			'fk_child',
-			'--accept',
-			`destructive-plan-accepted:${reviewed.plan.planDigest}`,
+		expect(await foreignKeys(prepared)).toEqual([
+			expect.objectContaining({ name: created!.name, enforced: false }),
 		]);
-		expect(replaced.status, replaced.output).toBe(0);
-		expect(json(replaced)).toMatchObject({ outcome: 'completed' });
 	});
 
 	it('refuses to validate a foreign key in a schema that has no ledger', async () => {

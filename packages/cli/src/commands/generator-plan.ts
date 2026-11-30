@@ -11,6 +11,7 @@ import {
 	assertDeclarableChangeKind,
 	classifyGeneratedMutation,
 	comparePgDatabaseSchema,
+	compareSchemata,
 	createPgAdapter,
 	createPgGeneratedManagedStep,
 	createPgPhysicalModel,
@@ -497,6 +498,29 @@ export async function runGeneratorPlan(input: {
 			throw new Error(
 				`generator planning refuses replacement ${table.name}: dbCasing addresses physical table ${physicalName}; replacement requires preserve casing`,
 			);
+		// The replacement re-creates the table with CREATE TABLE alone. Anything else creating the declared table
+		// would need is what the comparison emits beside that create_table: a replacement would lose it.
+		const tables = new Map(
+			[...physical.model.tables].filter(([name]) => name !== table.name),
+		);
+		const lost = compareSchemata(
+			physical,
+			createPgPhysicalModel({
+				mode: 'physical',
+				model: {
+					...physical.model,
+					tables,
+					getTable: (name: string) => tables.get(name),
+				},
+				schema,
+			}),
+		).changes.filter(
+			(change) => change.table === table.name && change.kind !== 'create_table',
+		);
+		if (lost.length > 0)
+			throw new Error(
+				`generator planning refuses replacement ${table.name}: the replacement drops the table and re-creates its columns, NOT NULL, UNIQUE, defaults and primary key only, so it would lose ${lost.map((change) => `${change.kind} (${change.details})`).join('; ')}; drop the table and let the plan create it, or remove replace: true`,
+			);
 	}
 	const { pool } = await createDbConnection(input.db);
 	try {
@@ -722,7 +746,7 @@ export async function runGeneratorPlan(input: {
 						kind: 'replace_table',
 						table: table.name,
 						classification: 'removal' as const,
-						details: `Replace table "${table.name}" by reviewed retirement then creation`,
+						details: `Replace table "${table.name}" by reviewed retirement then creation: DROP TABLE then CREATE TABLE from the declaration, keeping nothing the declaration does not hold (grants, undeclared objects)`,
 						statements: [],
 						replacement: replacementStatements(table, schema),
 					})),
