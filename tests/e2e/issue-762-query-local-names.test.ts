@@ -111,6 +111,12 @@ describe('Issue #762 — query-local names', () => {
 		expect(await chained.all()).toEqual([{ displayName: 'seed' }]);
 		const single = orm.nql`with raw as (camelWidgets | select id, displayName) raw | select displayName`;
 		expect(await single.all()).toEqual([{ displayName: 'seed' }]);
+		// An explicit alias keeps the label it writes, at every hop.
+		const aliased = orm.nql`with raw as (camelWidgets | select id, displayName), named as (raw | select displayName as displayName), last as (named | select displayName) last | select displayName`;
+		expect(aliased.dump().sql).toBe(
+			`WITH raw AS (SELECT camel_widgets.id, camel_widgets.display_name FROM ${SCHEMA}.camel_widgets), named AS (SELECT raw.display_name AS "displayName" FROM raw), last AS (SELECT named."displayName" FROM named) SELECT last."displayName" FROM last`,
+		);
+		expect(await aliased.all()).toEqual([{ displayName: 'seed' }]);
 	});
 
 	it('round-trips camelCase declared columns and a camelCase RETURNING label', async () => {
