@@ -20,6 +20,7 @@ import {
 	acquirePgLedgerLocks,
 	appendPgLedgerRelease,
 	type PgLedgerTarget,
+	pgLedgerLockFailureDetail,
 } from './ledger.js';
 import {
 	formatPgTransitionUnknownError,
@@ -170,6 +171,11 @@ export async function releasePgManagedAddress(input: {
 			async (executor) => {
 				await setPgTransitionLockTimeout(executor);
 				const lock = await acquirePgLedgerLocks(executor, [input.home]);
+				if (lock.kind === 'refused')
+					return {
+						...releaseRefusal(input.address, 'ERR-08', 'unknown'),
+						detail: pgLedgerLockFailureDetail(lock),
+					};
 				if (lock.kind !== 'acquired') {
 					return releaseRefusal(input.address, 'ERR-08', 'unknown');
 				}

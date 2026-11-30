@@ -7061,6 +7061,136 @@ describe('convergePg', () => {
 			).rejects.toMatchObject({ refusal: 'unmanaged-object' });
 		});
 
+		it('keeps the PostgreSQL error when a ledger lock query fails', async () => {
+			const timeout = () =>
+				Object.assign(
+					new Error('canceling statement due to statement timeout'),
+					{ code: '57014' },
+				);
+			const expected = (target: string) =>
+				`ledger advisory lock error for ${target}: canceling statement due to statement timeout (SQLSTATE 57014)`;
+
+			// The lock of an application step's own transaction: the only
+			// transaction-scoped ledger lock this call takes.
+			const stepped = await createdSymbols();
+			let thrown = false;
+			const stepPool = interceptingPool(async (sql) => {
+				if (!thrown && sql.includes('pg_try_advisory_xact_lock')) {
+					thrown = true;
+					throw timeout();
+				}
+				return undefined;
+			});
+			try {
+				const refused = await convergePg(
+					stepPool,
+					model([symbolsTable([synthetic, bodyHash])]),
+					{ schema: stepped, steps: [beforeDdl('noop', 'SELECT 1')] },
+				).then(
+					() => undefined,
+					(error: unknown) => error as { refusal?: string; detail?: string },
+				);
+				expect(thrown).toBe(true);
+				expect(refused?.refusal).toBe('application-step-failed');
+				expect(refused?.detail).toBe(
+					'application step noop: 57014 canceling statement due to statement timeout',
+				);
+			} finally {
+				await stepPool.end();
+			}
+
+			// The lock of an index record's transaction.
+			const backfill = await prePortSymbols();
+			let inIndexOperation = false;
+			const indexPool = interceptingPool(async (sql) => {
+				if (sql.startsWith('BEGIN ISOLATION LEVEL READ COMMITTED'))
+					inIndexOperation = true;
+				if (inIndexOperation && sql.includes('pg_try_advisory_xact_lock')) {
+					inIndexOperation = false;
+					throw timeout();
+				}
+				return undefined;
+			});
+			try {
+				await expect(
+					convergePg(indexPool, model([symbolsTable([synthetic, bodyHash])]), {
+						schema: backfill,
+					}),
+				).rejects.toMatchObject({
+					refusal: 'execution-refused',
+					detail: expected(backfill),
+				});
+			} finally {
+				await indexPool.end();
+			}
+			expect(await indexEvents(backfill, synthetic.name)).toEqual([]);
+			expect(await reservationCount(backfill)).toBe(0);
+
+			// The lock of an index removal's transaction.
+			const removed = await createdSymbols();
+			const beforeRemoval = await indexEvents(removed, synthetic.name);
+			let inRemoval = false;
+			const removalPool = interceptingPool(async (sql) => {
+				if (sql.startsWith('BEGIN ISOLATION LEVEL READ COMMITTED'))
+					inRemoval = true;
+				if (inRemoval && sql.includes('pg_try_advisory_xact_lock')) {
+					inRemoval = false;
+					throw timeout();
+				}
+				return undefined;
+			});
+			try {
+				await expect(
+					convergePg(removalPool, withoutSynthetic(), { schema: removed }),
+				).rejects.toMatchObject({
+					refusal: 'execution-refused',
+					detail: expected(removed),
+				});
+			} finally {
+				await removalPool.end();
+			}
+			expect(await liveIndexOid(removed, synthetic.name)).not.toBeNull();
+			expect(await indexEvents(removed, synthetic.name)).toEqual(beforeRemoval);
+
+			// The lock of a release.
+			const databaseId = await database();
+			const releasePool = interceptingPool(async (sql) => {
+				if (sql.includes('pg_try_advisory_xact_lock')) throw timeout();
+				return undefined;
+			});
+			const releaseClient = await releasePool.connect();
+			try {
+				await expect(
+					releasePgManagedAddress({
+						executor: releaseClient,
+						home: { scope: 'schema', schema: removed },
+						address: {
+							scope: 'schema',
+							engine: 'postgresql',
+							database: databaseId,
+							schema: removed,
+							kind: 'index',
+							name: synthetic.name,
+							parent: {
+								engine: 'postgresql',
+								database: databaseId,
+								schema: removed,
+								kind: 'table',
+								name: 'symbols',
+							},
+						},
+					}),
+				).resolves.toMatchObject({
+					outcome: 'release-refused',
+					detail: expected(removed),
+				});
+			} finally {
+				releaseClient.release();
+				await releasePool.end();
+			}
+			expect(await indexEvents(removed, synthetic.name)).toEqual(beforeRemoval);
+		});
+
 		it('returns transport-ambiguous and destroys the session when a removal COMMIT is not acknowledged', async () => {
 			const target = await createdSymbols();
 			let dropped = false;

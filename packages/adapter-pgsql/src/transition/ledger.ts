@@ -764,6 +764,30 @@ export type PgLedgerLockResult =
 			readonly error: unknown;
 	  };
 
+/**
+ * The text of a ledger lock that was not acquired. A held lock is "busy"; a
+ * lock query that threw keeps PostgreSQL's message and SQLSTATE, so a caller
+ * can tell a statement timeout from a lock another session holds.
+ */
+export function pgLedgerLockFailureDetail(
+	lock: Exclude<PgLedgerLockResult, { readonly kind: 'acquired' }>,
+): string {
+	if (lock.kind === 'busy') return 'ledger advisory lock is busy';
+	const schema =
+		lock.ledger.scope === 'database'
+			? DBSP_META_SCHEMA
+			: (lock.ledger.schema ?? 'an unnamed schema');
+	const error = lock.error;
+	const message = error instanceof Error ? error.message : String(error);
+	const code =
+		error !== null &&
+		typeof error === 'object' &&
+		typeof (error as { code?: unknown }).code === 'string'
+			? ` (SQLSTATE ${(error as { code: string }).code})`
+			: '';
+	return `ledger advisory lock error for ${schema}: ${message}${code}`;
+}
+
 export type PgLedgerTarget = LedgerHome;
 
 function reservationFromRow(

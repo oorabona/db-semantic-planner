@@ -47,7 +47,7 @@ import {
 import { readPgCatalogueIdentity } from './catalogue-identity.js';
 import { readPgLedgerAddressChain } from './chain-reader.js';
 import type { TransitionJournalQueryable } from './journal.js';
-import { acquirePgLedgerLocks } from './ledger.js';
+import { acquirePgLedgerLocks, pgLedgerLockFailureDetail } from './ledger.js';
 import {
 	beginPgOutcome,
 	commitPgOutcome,
@@ -735,8 +735,11 @@ export async function executeGeneratorPlan(input: {
 			'BEGIN ISOLATION LEVEL READ COMMITTED',
 		);
 		const lock = await acquirePgLedgerLocks(session, [home(address)]);
+		// A lock query that threw is an execution failure, not a busy ledger.
+		if (lock.kind === 'refused')
+			throw new Error(pgLedgerLockFailureDetail(lock), { cause: lock.error });
 		if (lock.kind !== 'acquired')
-			return { refused: 'ledger advisory lock is busy' };
+			return { refused: pgLedgerLockFailureDetail(lock) };
 		const table = parentTableAddress(address);
 		const recordedOid = await (async () => {
 			const chain = await readPgLedgerAddressChain(session, home(table), table);
