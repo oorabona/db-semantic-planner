@@ -864,6 +864,160 @@ describe('generated managed-step dependencies', () => {
 		expect(generator.createDbConnection).not.toHaveBeenCalled();
 	});
 
+	it('refuses a replacement that would lose what the declared table carries beyond CREATE TABLE', async () => {
+		generator.createDbConnection.mockClear();
+		generator.loadSchema.mockResolvedValue({
+			model: {
+				tables: new Map([
+					[
+						'orders',
+						{
+							name: 'orders',
+							replace: true,
+							comment: 'orders',
+							columns: [
+								{ name: 'id', type: 'integer', nullable: false },
+								{ name: 'qty', type: 'integer', nullable: false },
+							],
+							primaryKey: 'id',
+							foreignKeys: [],
+							indexes: [
+								{ name: 'orders_qty_index', columns: ['qty'] },
+								{
+									name: 'orders_positive_qty_index',
+									columns: ['qty'],
+									where: 'qty > 0',
+								},
+							],
+							checkConstraints: [
+								{ name: 'orders_qty_non_negative', expression: 'qty >= 0' },
+							],
+							rlsEnabled: true,
+							policies: [
+								{ name: 'orders_read_all', command: 'SELECT', using: 'true' },
+							],
+						},
+					],
+				]),
+			},
+		});
+
+		await expect(
+			runGeneratorPlan({
+				db: 'postgres://unused',
+				schemaFile: 'schema.ts',
+				dryRun: true,
+			}),
+		).rejects.toThrow(
+			new Error(
+				'generator planning refuses replacement orders: the replacement drops the table and re-creates it with CREATE TABLE alone, so it would lose create_index orders_qty_index; create_index orders_positive_qty_index; add_check_constraint orders_qty_non_negative; enable_rls; create_policy orders_read_all; add_comment on table; remove replace: true and let the plan change the table (to re-create it, drop the table first)',
+			),
+		);
+		expect(generator.createDbConnection).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{
+			label: 'a column dbCasing renames',
+			dbCasing: 'snake_case' as const,
+			tables: [
+				{
+					name: 'orders',
+					replace: true,
+					columns: [{ name: 'orderCode', type: 'integer', nullable: false }],
+					foreignKeys: [],
+					indexes: [],
+				},
+			],
+			message:
+				'generator planning refuses replacement orders: dbCasing renames column orderCode; replacement requires preserve casing',
+		},
+		{
+			label: 'a foreign key from another declared table',
+			dbCasing: undefined,
+			tables: [
+				{
+					name: 'orders',
+					replace: true,
+					columns: [{ name: 'id', type: 'integer', nullable: false }],
+					primaryKey: 'id',
+					foreignKeys: [],
+					indexes: [],
+				},
+				{
+					name: 'lines',
+					columns: [
+						{ name: 'id', type: 'integer', nullable: false },
+						{ name: 'order_id', type: 'integer', nullable: true },
+					],
+					primaryKey: 'id',
+					foreignKeys: [
+						{
+							columns: ['order_id'],
+							references: { table: 'orders', columns: ['id'] },
+						},
+					],
+					indexes: [],
+				},
+			],
+			message:
+				'generator planning refuses replacement orders: table lines declares a foreign key to it, which DROP TABLE would break',
+		},
+	])(
+		'refuses a replacement of a table with $label',
+		async ({ dbCasing, tables, message }) => {
+			generator.createDbConnection.mockClear();
+			generator.loadSchema.mockResolvedValue({
+				model: { tables: new Map(tables.map((table) => [table.name, table])) },
+				...(dbCasing === undefined ? {} : { dbCasing }),
+			});
+
+			await expect(
+				runGeneratorPlan({
+					db: 'postgres://unused',
+					schemaFile: 'schema.ts',
+					dryRun: true,
+				}),
+			).rejects.toThrow(new Error(message));
+			expect(generator.createDbConnection).not.toHaveBeenCalled();
+		},
+	);
+
+	it('refuses conflicting lifecycle directives before what a replacement would lose', async () => {
+		generator.createDbConnection.mockClear();
+		generator.loadSchema.mockResolvedValue({
+			model: {
+				tables: new Map([
+					[
+						'orders',
+						{
+							name: 'orders',
+							replace: true,
+							adopt: true,
+							columns: [{ name: 'id', type: 'integer', nullable: false }],
+							primaryKey: 'id',
+							foreignKeys: [],
+							indexes: [{ name: 'orders_id_index', columns: ['id'] }],
+						},
+					],
+				]),
+			},
+		});
+
+		await expect(
+			runGeneratorPlan({
+				db: 'postgres://unused',
+				schemaFile: 'schema.ts',
+				dryRun: true,
+			}),
+		).rejects.toThrow(
+			new Error(
+				'declared lifecycle for orders cannot set adopt and replace together',
+			),
+		);
+		expect(generator.createDbConnection).not.toHaveBeenCalled();
+	});
+
 	it('decodes omitted casing as preserve and refuses an invalid value', () => {
 		expect(
 			decodeGeneratorPlanMaterial({ kind: 'schema-differ-generator' }).dbCasing,

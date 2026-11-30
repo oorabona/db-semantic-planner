@@ -11,6 +11,7 @@ import {
 	assertDeclarableChangeKind,
 	classifyGeneratedMutation,
 	comparePgDatabaseSchema,
+	compareSchemata,
 	createPgAdapter,
 	createPgGeneratedManagedStep,
 	createPgPhysicalModel,
@@ -292,6 +293,24 @@ export function persistedLifecycleDirectiveError(
 	return undefined;
 }
 
+/** A change a replacement would lose, named by the object it creates. */
+function lostObject(change: SchemaDiff['changes'][number]): string {
+	const meta = change.meta as
+		| Readonly<Record<string, { readonly name?: unknown } | undefined>>
+		| undefined;
+	const name =
+		meta?.index?.name ??
+		meta?.fk?.name ??
+		meta?.check?.name ??
+		meta?.policy?.name ??
+		(change.column !== undefined
+			? `on column ${change.column}`
+			: change.kind === 'add_comment'
+				? 'on table'
+				: undefined);
+	return typeof name === 'string' ? `${change.kind} ${name}` : change.kind;
+}
+
 function declaredLifecycleDirectiveError(table: TableIR): string | undefined {
 	const directives = [
 		table.adopt === true ? 'adopt' : undefined,
@@ -492,10 +511,61 @@ export async function runGeneratorPlan(input: {
 		physical.inventory.get({ kind: 'table', schema, name });
 	for (const table of loaded.model.tables.values()) {
 		if (table.replace !== true) continue;
+		// Conflicting lifecycle directives are refused for themselves, before what a replacement would lose.
+		const lifecycleError = declaredLifecycleDirectiveError(table);
+		if (lifecycleError) throw new Error(lifecycleError);
 		const physicalName = physicalTable(table.name);
 		if (physicalName !== table.name)
 			throw new Error(
 				`generator planning refuses replacement ${table.name}: dbCasing addresses physical table ${physicalName}; replacement requires preserve casing`,
+			);
+		// The replacement renders the declared table as written: every column must keep its name physically.
+		const renamed = table.columns.find(
+			(column) =>
+				!physical.model.tables
+					.get(table.name)
+					?.columns.some(
+						(physicalColumn) => physicalColumn.name === column.name,
+					),
+		);
+		if (renamed !== undefined)
+			throw new Error(
+				`generator planning refuses replacement ${table.name}: dbCasing renames column ${renamed.name}; replacement requires preserve casing`,
+			);
+		// DROP TABLE without CASCADE fails on a foreign key from another table, live or created by this plan.
+		const referencing = [...loaded.model.tables.values()].find(
+			(other) =>
+				other.name !== table.name &&
+				other.foreignKeys.some((fk) => fk.references.table === table.name),
+		);
+		if (referencing !== undefined)
+			throw new Error(
+				`generator planning refuses replacement ${table.name}: table ${referencing.name} declares a foreign key to it, which DROP TABLE would break`,
+			);
+		// The replacement re-creates the table with CREATE TABLE alone. Anything else creating the declared table
+		// would need is what the comparison emits beside that create_table: a replacement would lose it.
+		const tables = new Map(
+			[...physical.model.tables].filter(([name]) => name !== table.name),
+		);
+		const lost = compareSchemata(
+			physical,
+			createPgPhysicalModel({
+				mode: 'physical',
+				model: {
+					...physical.model,
+					tables,
+					getTable: (name: string) => tables.get(name),
+				},
+				schema,
+			}),
+		).changes.filter(
+			(change) =>
+				changeTargetsDeclaredTable(change, table.name) &&
+				change.kind !== 'create_table',
+		);
+		if (lost.length > 0)
+			throw new Error(
+				`generator planning refuses replacement ${table.name}: the replacement drops the table and re-creates it with CREATE TABLE alone, so it would lose ${lost.map(lostObject).join('; ')}; remove replace: true and let the plan change the table (to re-create it, drop the table first)`,
 			);
 	}
 	const { pool } = await createDbConnection(input.db);
@@ -600,8 +670,8 @@ export async function runGeneratorPlan(input: {
 					),
 			),
 		};
-		// A blocking foreign-key state refuses the plan with its repair. Changes of a table under a reviewed
-		// replacement were removed above: the replacement wins (it drops the table with the constraint).
+		// A blocking foreign-key state refuses the plan with its repair. A table under a reviewed replacement never
+		// carries one here: a diagnosed foreign key is declared, and its replacement was refused at planning.
 		const blocking = executableDiff.changes.find(
 			(change) =>
 				change.kind === 'foreign_key_not_enforced' ||
@@ -722,7 +792,7 @@ export async function runGeneratorPlan(input: {
 						kind: 'replace_table',
 						table: table.name,
 						classification: 'removal' as const,
-						details: `Replace table "${table.name}" by reviewed retirement then creation`,
+						details: `Replace table "${table.name}" by reviewed retirement then creation: DROP TABLE then CREATE TABLE from the declaration, keeping nothing the declaration does not hold (grants, undeclared objects)`,
 						statements: [],
 						replacement: replacementStatements(table, schema),
 					})),
