@@ -214,7 +214,11 @@ describe('#310 bigint js read type e2e', () => {
 			.columns(['observedAt'])
 			.where(eq('id', 1))
 			.unionAll(
-				orm.select('readings').columns(['safeMetric']).where(eq('id', 1)),
+				// The branches select different columns on purpose.
+				orm
+					.select('readings')
+					.columns(['safeMetric'])
+					.where(eq('id', 1)) as never,
 			);
 		expect(disagree.dump().sql).toBe(
 			`SELECT readings.observed_at FROM ${SCHEMA}.readings WHERE readings.id = $1 UNION ALL SELECT readings.safe_metric FROM ${SCHEMA}.readings WHERE readings.id = $2`,
@@ -228,9 +232,10 @@ describe('#310 bigint js read type e2e', () => {
 
 	it('converts through WITH RECURSIVE when anchor and step agree on the js read type (#352)', async () => {
 		const adapter = await getTestAdapter();
+		// The step reads the CTE, which the schema does not declare.
 		const orm = createOrm({ schema: bigintReadSchema, adapter }).withSchema(
 			SCHEMA,
-		);
+		) as any;
 		const chain = orm
 			.recursive('chain', {
 				base: orm
