@@ -61,7 +61,7 @@ describe('FR-3: batchValues()', () => {
 		expect(dump.params[1]).toEqual(['a.ts', 'b.ts']);
 	});
 
-	it('T2: WITH ORDINALITY adds ord column', () => {
+	it('T2: ordinality adds an ord column', () => {
 		const orm = buildOrm();
 		const batch = batchValues(
 			[
