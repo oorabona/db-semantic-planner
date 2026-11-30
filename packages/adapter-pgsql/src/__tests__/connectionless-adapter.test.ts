@@ -9,7 +9,7 @@ import { createHookManager, createOrm, eq, schema } from '@dbsp/core';
 import { supportsExecution } from '@dbsp/core/internal';
 import { projectionlessCompiledQuery } from '@dbsp/types/adapter-sdk';
 import type { CompileOnlyAdapter } from '@dbsp/types/internal';
-import { describe, expect, expectTypeOf, it } from 'vitest';
+import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import {
 	createPgCompileOnlyAdapter,
 	type PgAdapter,
@@ -130,6 +130,7 @@ describe('connectionless execution refusal', () => {
 	it('NQL: refuses before any query hook', async () => {
 		const calls: string[] = [];
 		const adapter = createPgCompileOnlyAdapter({ model: db.model });
+		const execute = vi.spyOn(adapter, 'execute');
 		const orm = createOrm({
 			schema: db,
 			adapter,
@@ -147,6 +148,7 @@ describe('connectionless execution refusal', () => {
 			ormConnectionlessMessage('nql().all()'),
 		);
 		expect(calls).toEqual([]);
+		expect(execute).not.toHaveBeenCalled();
 	});
 
 	it('exists(): refuses uniformly through the execution funnel', async () => {

@@ -390,10 +390,11 @@ projected_authors
 	it('gives run() hooks the include transport field and all() hooks the relation', async () => {
 		const adapter = await getTestAdapter();
 		const keys: string[][] = [];
+		const seen: unknown[] = [];
 		const hooks = createHookManager().afterQuery((_ctx, rows) => {
-			keys.push(
-				Object.keys((rows as Record<string, unknown>[])[0] ?? {}).sort(),
-			);
+			const first = (rows as Record<string, unknown>[])[0] ?? {};
+			keys.push(Object.keys(first).sort());
+			seen.push(first);
 			return rows;
 		});
 		const orm = createOrm({ schema: blogSchema, adapter, hooks }).withSchema(
@@ -404,6 +405,37 @@ projected_authors
 		expect(keys).toEqual([
 			['author_posts', 'id'],
 			['author_posts_json', 'id'],
+		]);
+		// The same rows: hydrated for all(), raw transport for run().
+		const posts = [
+			{
+				id: 1,
+				title: 'Getting Started with TypeScript',
+				content: 'TypeScript is awesome...',
+				authorId: 1,
+				createdAt: '2024-01-15T10:00:00',
+				published: true,
+			},
+			{
+				id: 2,
+				title: 'Advanced TypeScript Patterns',
+				content: 'Let us explore advanced patterns...',
+				authorId: 1,
+				createdAt: '2024-02-20T14:30:00',
+				published: true,
+			},
+			{
+				id: 4,
+				title: 'Draft: React Best Practices',
+				content: 'Work in progress...',
+				authorId: 1,
+				createdAt: '2024-04-01T11:00:00',
+				published: false,
+			},
+		];
+		expect(seen).toEqual([
+			{ id: 1, author_posts: posts },
+			{ id: 1, author_posts_json: posts },
 		]);
 	});
 

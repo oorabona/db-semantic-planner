@@ -30,7 +30,6 @@ import { executeCompiledQuery } from '../adapter.js';
 import { isBoundPayload } from '../intent-payload.js';
 import { requireAdapter as requireAdapterUtil } from './builder-utils.js';
 import { InvalidOperationError } from './errors.js';
-import { hasHooks, withReentrancyGuard } from './hooks.js';
 import {
 	type CteChainSource,
 	InsertBuilder,
@@ -38,7 +37,11 @@ import {
 } from './mutation-builders.js';
 import { QueryBuilderImpl } from './query-builder.js';
 import type { QueryBuilder } from './query-builder-types.js';
-import { type ReadHookRuntime, runReadWithHooks } from './read-with-hooks.js';
+import {
+	readHooksOf,
+	runStatementRead,
+	setReadHooks,
+} from './read-with-hooks.js';
 import { NON_SUBQUERY_BUILDER_BRAND } from './symbols.js';
 
 // ============================================================================
@@ -171,8 +174,6 @@ type CteChainContext = {
 	readonly model: ModelIR | undefined;
 	readonly select: CteSelectFactory | undefined;
 	readonly mutate: CteMutationFactory | undefined;
-	/** The hooks of the ORM instance whose adapter executes the chain. */
-	readonly hooks: ReadHookRuntime | undefined;
 };
 
 const CLOSING_MUTATION_REASON =
@@ -227,10 +228,9 @@ export class CteBuilder<
 		select?: CteSelectFactory,
 		previous: readonly CteDeclaration[] = [],
 		mutate?: CteMutationFactory,
-		hooks?: ReadHookRuntime,
 	) {
 		this.cteName = name;
-		this.context = { adapter, schemaName, model, select, mutate, hooks };
+		this.context = { adapter, schemaName, model, select, mutate };
 		this.previous = previous;
 	}
 
@@ -324,15 +324,17 @@ export class CteBuilder<
 		const declarations = this.declarations();
 		if (declarations.some((declaration) => declaration.name === name))
 			refuse(`CTE '${name}' is already defined in this WITH`);
-		return new CteBuilder(
-			name,
-			this.context.adapter,
-			this.context.schemaName,
-			this.context.model,
-			this.context.select,
-			declarations,
-			this.context.mutate,
-			this.context.hooks,
+		return setReadHooks(
+			new CteBuilder(
+				name,
+				this.context.adapter,
+				this.context.schemaName,
+				this.context.model,
+				this.context.select,
+				declarations,
+				this.context.mutate,
+			),
+			readHooksOf(this),
 		);
 	}
 
@@ -379,13 +381,15 @@ export class CteBuilder<
 			}
 			builder = this.checkedBuilder(result, QUERY_CALLBACK_REASON);
 		} else builder = outer as QueryBuilderImpl<unknown>;
-		return new CteQueryBuilder<TResult>(
-			declarations,
-			builder as QueryBuilderImpl<TResult>,
-			this.context.adapter,
-			this.context.schemaName,
-			this.context.model,
-			this.context.hooks,
+		return setReadHooks(
+			new CteQueryBuilder<TResult>(
+				declarations,
+				builder as QueryBuilderImpl<TResult>,
+				this.context.adapter,
+				this.context.schemaName,
+				this.context.model,
+			),
+			readHooksOf(this),
 		);
 	}
 
@@ -492,7 +496,6 @@ export class CteQueryBuilder<TResult = unknown> {
 	private readonly adapter: Adapter | undefined;
 	private readonly schemaName: string | undefined;
 	private readonly model: ModelIR | undefined;
-	private readonly hooks: ReadHookRuntime | undefined;
 
 	constructor(
 		declarations: readonly CteDeclaration[],
@@ -500,14 +503,12 @@ export class CteQueryBuilder<TResult = unknown> {
 		adapter?: Adapter,
 		schemaName?: string,
 		model?: ModelIR,
-		hooks?: ReadHookRuntime,
 	) {
 		this.declarations = declarations;
 		this.outerBuilder = outerBuilder;
 		this.adapter = adapter;
 		this.schemaName = schemaName;
 		this.model = model;
-		this.hooks = hooks;
 	}
 
 	/**
@@ -566,33 +567,21 @@ export class CteQueryBuilder<TResult = unknown> {
 		const adapter = this.requireAdapter();
 		const intent = this.buildIntent();
 		const compileOptions = this.compileOptions();
-
-		const compiled = adapter.compileCteQuery<TResult>(intent, compileOptions);
-		const execute = () =>
-			executeCompiledQuery(adapter, compiled, 'withCte().all()');
 		// The hooks of the instance whose adapter executes the chain.
-		const hooks = this.hooks;
-		const store = hooks?.hookStore;
-		if (store === undefined || !hasHooks(store)) return execute();
-		return withReentrancyGuard(store, (s) =>
-			runReadWithHooks<TResult[], TResult>({
-				store: s,
-				table: intent.query.from,
-				rawIntent: intent.query,
-				fixed: { statement: intent },
-				resultType: 'all',
-				schemaName: this.schemaName,
-				inTransaction: hooks?.inTransaction,
-				onHookError: hooks?.onHookError,
-				onObserverError: hooks?.onObserverError,
-				prepare: () => ({
-					intent: intent.query,
-					sql: compiled.sql,
-					parameters: compiled.parameters,
-					execute,
-				}),
-			}),
-		);
+		return runStatementRead<TResult>({
+			hooks: readHooksOf(this),
+			statement: intent,
+			rawIntent: intent.query,
+			resultType: 'all',
+			schemaName: this.schemaName,
+			compile: () => adapter.compileCteQuery<TResult>(intent, compileOptions),
+			execute: (compiled) =>
+				executeCompiledQuery(
+					adapter,
+					compiled as CompiledQuery<TResult>,
+					'withCte().all()',
+				),
+		});
 	}
 
 	/**

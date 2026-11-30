@@ -2416,25 +2416,28 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 				statement.kind === 'cteQuery'
 					? statement.query
 					: leftmostOperand(statement);
-			const compiled = adapter.compile<T>(
-				compiledIntent.bundle,
-				this.nqlBundleCompileOptions(),
-			);
 			return (await this.runNqlRead(
 				outer,
 				resultType,
 				this.inTransaction,
-				() => ({
-					intent: outer,
-					sql: compiled.sql,
-					parameters: compiled.parameters,
-					execute: () => executeCompiledQuery(adapter, compiled, 'nql().all()'),
-					finish: (rows) => {
-						if (hydrateRows && compiled.hydrationPlan !== undefined) {
-							this.hydrateReadRows(rows, compiled.hydrationPlan, compiled);
-						}
-					},
-				}),
+				() => {
+					const compiled = adapter.compile<T>(
+						compiledIntent.bundle,
+						this.nqlBundleCompileOptions(),
+					);
+					return {
+						intent: outer,
+						sql: compiled.sql,
+						parameters: compiled.parameters,
+						execute: () =>
+							executeCompiledQuery(adapter, compiled, 'nql().all()'),
+						finish: (rows) => {
+							if (hydrateRows && compiled.hydrationPlan !== undefined) {
+								this.hydrateReadRows(rows, compiled.hydrationPlan, compiled);
+							}
+						},
+					};
+				},
 				{ statement },
 			)) as T[];
 		}
@@ -2551,11 +2554,13 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		compiledIntent: Extract<CompiledNqlIntent, { kind: 'query' }>,
 	): QueryIntent {
 		const intent = compiledIntent.intent;
-		if (!this.defaultFilters) return intent;
-		const filter = getDefaultFilter(
-			queryLocalDefaultFilters(compiledIntent.bundle, this.defaultFilters),
-			intent.from,
-		);
+		// A root that is a binding has no default filter of its own.
+		if (
+			!this.defaultFilters ||
+			compiledIntent.bundle.bindings?.has(intent.from)
+		)
+			return intent;
+		const filter = getDefaultFilter(this.defaultFilters, intent.from);
 		if (!filter) return intent;
 		return {
 			...intent,

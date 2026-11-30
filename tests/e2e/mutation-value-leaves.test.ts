@@ -513,13 +513,17 @@ src | select dom`.all(),
 		}
 		// The same snapshot with a read hook registered: the binding keeps the
 		// driver's decoded-JSON answer, whatever the hook returns.
+		const hookedReads: string[] = [];
 		const hooked = createOrm({
 			schema: db,
 			adapter: createPgAdapter(await getTestPool(), {
 				model: db.model,
 				schemaName: SCHEMA,
 			}),
-			hooks: createHookManager().afterQuery((_ctx, rows) => rows),
+			hooks: createHookManager().afterQuery((ctx, rows) => {
+				hookedReads.push(ctx.table);
+				return rows;
+			}),
 			suppressDxWarnings: true,
 		});
 		await query(`TRUNCATE ${SCHEMA}.jd`);
@@ -529,6 +533,8 @@ src | select dom`.all(),
 update jd set arr = ${'{}'} where id in (src | select id) | select id | bind upd
 src | select dom`.all(),
 		).toEqual([{ dom: [1, 2] }]);
+		// The hook ran on the snapshot step and on the final read.
+		expect(hookedReads).toEqual(['jd', 'src']);
 		await query(`UPDATE ${SCHEMA}.jd SET arr = NULL`);
 		await expect(
 			orm.nql`jd | select id, json_extract(dom, ${'a'}) as inner | bind src

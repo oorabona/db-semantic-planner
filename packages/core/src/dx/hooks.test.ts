@@ -3364,7 +3364,7 @@ describe('Statement read hooks', () => {
 				intents.push(ctx.intent);
 				return ctx;
 			})
-			.afterQuery(() => [{ id: 42 }] as never);
+			.afterQuery(() => [{ id: 42 }, { id: 43 }] as never);
 		const orm = ormOf(
 			statementAdapter('A', log, () => [{ id: 1 }, { id: 2 }]),
 			hooks,
@@ -3373,6 +3373,17 @@ describe('Statement read hooks', () => {
 		const b = orm.select('users').columns(['id']).where(eq('id', 2));
 		const c = orm.select('users').columns(['id']).where(eq('id', 3));
 		expect(await a.union(b).except(c).first()).toEqual({ id: 42 });
+		expect(await a.union(b).except(c).all()).toEqual([{ id: 42 }, { id: 43 }]);
+		expect(log).toEqual([
+			'before:users:first:fixed:setOperation',
+			'execute:A:setop',
+			'observe:users',
+			'after:users:first',
+			'before:users:all:fixed:setOperation',
+			'execute:A:setop',
+			'observe:users',
+			'after:users:all',
+		]);
 		const statement = statements[0] as {
 			op: string;
 			left: { op: string; left: unknown; right: unknown };
@@ -3415,7 +3426,7 @@ describe('Statement read hooks', () => {
 		await A.withCte('c')
 			.as(A.select('users').columns(['id']))
 			.withCte('d')
-			.as(A.select('users').columns(['id']))
+			.as(B.select('users').columns(['id']))
 			.query(B.select('users'))
 			.all();
 		await A.recursive('t', {
@@ -3431,15 +3442,72 @@ describe('Statement read hooks', () => {
 			.union(B.select('users').columns(['id']))
 			.except(B.select('users').columns(['id']))
 			.all();
-		expect(log.filter((entry) => entry.startsWith('B:'))).toEqual([]);
-		expect(log.filter((entry) => entry.startsWith('execute:B'))).toEqual([]);
-		expect(log.filter((entry) => entry.startsWith('A:before'))).toHaveLength(4);
+		// Each form runs A's hooks around one execution on A's adapter.
+		const triple = (kind: string, adapterSql: string) => [
+			`A:before:users:all:fixed:${kind}`,
+			`execute:A:${adapterSql}`,
+			'A:observe:users',
+			'A:after:users:all',
+		];
+		expect(log).toEqual([
+			...triple('cteQuery', 'cte'),
+			...triple('cteQuery', 'cte').map((entry) =>
+				entry.replace(':users', ':t'),
+			),
+			...triple('setOperation', 'setop'),
+			...triple('setOperation', 'setop'),
+		]);
+	});
+
+	it('compiles the statement after beforeQuery', async () => {
+		const order: string[] = [];
+		const adapter = statementAdapter('A', []);
+		for (const method of ['compileCteQuery', 'compileSetOperation'] as const) {
+			const original = adapter[method] as (...args: unknown[]) => unknown;
+			(adapter as unknown as Record<string, unknown>)[method] = (
+				...args: unknown[]
+			) => {
+				order.push('compile');
+				return original(...args);
+			};
+		}
+		const orm = ormOf(
+			adapter,
+			createHookManager().beforeQuery((ctx) => {
+				order.push('before');
+				return ctx;
+			}),
+		);
+		await orm
+			.withCte('a')
+			.as(orm.select('users').columns(['id']))
+			.query((q) => q.select('a'))
+			.all();
+		await orm
+			.recursive('t', {
+				base: orm.select('users').columns(['id']).where(eq('id', 1)),
+				step: orm.select('users').columns(['id']).where(eq('id', 2)),
+			})
+			.all();
+		await orm
+			.select('users')
+			.columns(['id'])
+			.union(orm.select('users').columns(['id']))
+			.all();
+		expect(order).toEqual([
+			'before',
+			'compile',
+			'before',
+			'compile',
+			'before',
+			'compile',
+		]);
 	});
 
 	it('ignores a changed intent or statement', async () => {
 		const onHookError = vi.fn(() => 'continue' as const);
 		const onError = vi.fn((ctx: { error: Error }) => ctx.error);
-		for (const change of ['intent', 'statement'] as const) {
+		for (const change of ['intent', 'from', 'statement'] as const) {
 			const log: string[] = [];
 			const adapter = statementAdapter('A', log);
 			const compileCteQuery = vi.spyOn(adapter, 'compileCteQuery');
@@ -3453,6 +3521,8 @@ describe('Statement read hooks', () => {
 				hooks: createHookManager()
 					.beforeQuery((ctx) => {
 						received.push(ctx);
+						if (change === 'from')
+							return { ...ctx, intent: { ...ctx.intent, from: 'posts' } };
 						return change === 'intent'
 							? { ...ctx, intent: { ...ctx.intent, limit: 1 } }
 							: {
@@ -3524,12 +3594,13 @@ describe('Statement read hooks', () => {
 			seen.push(`${ctx.phase}:${ctx.sql ?? 'no sql'}:${ctx.error.message}`);
 			return ctx.error;
 		};
+		// Hooks and the driver write to one log, in call order.
 		const run = (hooks: ReturnType<typeof createHookManager>, fail = false) => {
-			const log: string[] = [];
-			const adapter = statementAdapter('A', log);
+			const adapter = statementAdapter('A', calls);
 			if (fail)
 				(adapter as unknown as { execute: unknown }).execute = vi.fn(
 					async () => {
+						calls.push('execute-failed');
 						throw new Error('connection lost');
 					},
 				);
@@ -3557,8 +3628,16 @@ describe('Statement read hooks', () => {
 		await expect(
 			run(
 				createHookManager()
+					.beforeQuery((ctx) => {
+						calls.push('before-exec');
+						return ctx;
+					})
 					.observeAfterQuery(() => {
 						calls.push('observe');
+					})
+					.afterQuery((_ctx, rows) => {
+						calls.push('after');
+						return rows;
 					})
 					.onError(onError),
 				true,
@@ -3567,6 +3646,10 @@ describe('Statement read hooks', () => {
 		await expect(
 			run(
 				createHookManager()
+					.beforeQuery((ctx) => {
+						calls.push('before-ok');
+						return ctx;
+					})
 					.observeAfterQuery(() => {
 						calls.push('observe-ok');
 					})
@@ -3581,7 +3664,15 @@ describe('Statement read hooks', () => {
 					.onError(onError),
 			),
 		).rejects.toThrow('after failed');
-		expect(calls).toEqual(['before-1', 'observe-ok', 'after-first']);
+		expect(calls).toEqual([
+			'before-1',
+			'before-exec',
+			'execute-failed',
+			'before-ok',
+			'execute:A:setop',
+			'observe-ok',
+			'after-first',
+		]);
 		expect(seen).toEqual([
 			'beforeQuery:no sql:before failed',
 			'afterQuery:A:setop:connection lost',

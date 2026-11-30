@@ -22,6 +22,7 @@ import type {
 import {
 	type HookErrorHandler,
 	type HookStore,
+	hasHooks,
 	normalizeHookError,
 	type ObserverErrorHandler,
 	type QueryHookContext,
@@ -30,6 +31,7 @@ import {
 	runAfterQueryObservers,
 	runBeforeQueryHooks,
 	runOnErrorHooks,
+	withReentrancyGuard,
 } from './hooks.js';
 
 /** A read compiled from the intent the hooks returned, ready to execute. */
@@ -223,6 +225,71 @@ export type ReadHookRuntime = {
 	readonly onObserverError?: ObserverErrorHandler | undefined;
 	readonly inTransaction?: boolean | undefined;
 };
+
+const builderHooks = new WeakMap<object, ReadHookRuntime>();
+
+/**
+ * Give a builder the hooks of the ORM instance whose adapter executes it.
+ * Internal: the public constructors and factories take no hooks, so a builder
+ * made without an ORM runs none.
+ */
+export function setReadHooks<B extends object>(
+	builder: B,
+	hooks: ReadHookRuntime | undefined,
+): B {
+	if (hooks !== undefined) builderHooks.set(builder, hooks);
+	return builder;
+}
+
+/** The hooks a builder was given by its ORM instance, if any. */
+export function readHooksOf(builder: object): ReadHookRuntime | undefined {
+	return builderHooks.get(builder);
+}
+
+/**
+ * Run a read the hooks cannot change (a fluent CTE, recursive or
+ * set-operation read): compiled after beforeQuery, executed as compiled.
+ */
+export function runStatementRead<TRow>(options: {
+	readonly hooks: ReadHookRuntime | undefined;
+	readonly statement: CteQueryIntent | SetOperationIntent;
+	/** The outer query, or the left-most operand. */
+	readonly rawIntent: QueryIntent;
+	readonly resultType: QueryResultType;
+	readonly schemaName: string | undefined;
+	readonly compile: () => { sql: string; parameters: readonly unknown[] };
+	readonly execute: (compiled: {
+		sql: string;
+		parameters: readonly unknown[];
+	}) => Promise<TRow[]>;
+}): Promise<TRow[]> {
+	const { hooks, rawIntent } = options;
+	const store = hooks?.hookStore;
+	if (store === undefined || !hasHooks(store))
+		return options.execute(options.compile());
+	return withReentrancyGuard(store, (s) =>
+		runReadWithHooks<TRow[], TRow>({
+			store: s,
+			table: rawIntent.from,
+			rawIntent,
+			fixed: { statement: options.statement },
+			resultType: options.resultType,
+			schemaName: options.schemaName,
+			inTransaction: hooks?.inTransaction,
+			onHookError: hooks?.onHookError,
+			onObserverError: hooks?.onObserverError,
+			prepare: () => {
+				const compiled = options.compile();
+				return {
+					intent: rawIntent,
+					sql: compiled.sql,
+					parameters: compiled.parameters,
+					execute: () => options.execute(compiled),
+				};
+			},
+		}),
+	);
+}
 
 /** The left-most query of a set operation: its first operand. */
 export function leftmostOperand(intent: SetOperationIntent): QueryIntent {

@@ -786,8 +786,13 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 					.beforeQuery((ctx) => ctx)
 					.afterQuery((_ctx, rows) => rows),
 			}).withSchema(SCOPED);
-			const rows = await read(hooked);
-			expect(rows).toEqual(await read(await scopedOrm()));
+			// The read has no ORDER BY: compare the rows by id.
+			const byId = (rows: readonly unknown[]) =>
+				[...rows].sort(
+					(a, b) => (a as { id: number }).id - (b as { id: number }).id,
+				);
+			const rows = byId(await read(hooked));
+			expect(rows).toEqual(byId(await read(await scopedOrm())));
 			// The adapter's rows, include transport fields kept, as without hooks.
 			expect(rows).toEqual([
 				{ id: 1, 'group.id': 1, 'group.ownerId': 1, __dbsp_presence_group: 1 },

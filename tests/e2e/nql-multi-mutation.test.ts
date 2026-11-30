@@ -586,10 +586,14 @@ b | select published, n`.all();
 				return ctx;
 			})
 			.observeAfterQuery((ctx) => {
-				events.push(`observeAfterQuery:${ctx.table}`);
+				events.push(
+					`observeAfterQuery:${ctx.table}:${ctx.resultType}:${ctx.inTransaction === true}:${ctx.fixed === true}`,
+				);
 			})
 			.afterQuery((ctx, rows) => {
-				events.push(`afterQuery:${ctx.table}`);
+				events.push(
+					`afterQuery:${ctx.table}:${ctx.resultType}:${ctx.inTransaction === true}:${ctx.fixed === true}`,
+				);
 				return rows;
 			})
 			.beforeMutation((ctx) => {
@@ -615,8 +619,8 @@ b | select title`;
 			expect(await fourSteps(98500).all()).toEqual([{ title: 'hooks first' }]);
 			const triple = (table: string, resultType: string) => [
 				`beforeQuery:${table}:${resultType}:true:true`,
-				`observeAfterQuery:${table}`,
-				`afterQuery:${table}`,
+				`observeAfterQuery:${table}:${resultType}:true:true`,
+				`afterQuery:${table}:${resultType}:true:true`,
 			];
 			const mutation = ['beforeMutation:posts', 'afterMutation:posts'];
 			expect(events).toEqual([
@@ -659,9 +663,10 @@ update posts set published = ${true} where id in (src | select id) | select id`.
 				return undefined;
 			},
 		].entries()) {
+			// The second transform replaces a row and returns nothing.
 			const hooks = createHookManager().afterQuery((ctx, rows) =>
 				ctx.table === 'm'
-					? ((transform(rows as unknown[]) ?? rows) as typeof rows)
+					? (transform(rows as unknown[]) as unknown as typeof rows)
 					: rows,
 			);
 			const { orm, pool } = recordedOrm(hooks);
@@ -682,9 +687,10 @@ b | select title`.all(),
 	});
 
 	it('rolls a program back when its read step afterQuery throws', async () => {
-		const { orm, pool } = recordedOrm(
+		const failure = new Error('after failed');
+		const { orm, pool, statements } = recordedOrm(
 			createHookManager().afterQuery((ctx, rows) => {
-				if (ctx.intent.from === 'b') throw new Error('after failed');
+				if (ctx.intent.from === 'b') throw failure;
 				return rows;
 			}),
 		);
@@ -694,7 +700,9 @@ b | select title`.all(),
 m | select title | bind b
 update posts set title = ${'updated'} where id = ${98530} | select id | bind changed
 b | select title`.all(),
-			).rejects.toThrow('after failed');
+			).rejects.toBe(failure);
+			// The INSERT reached the database before the rollback.
+			expect(statements.some((text) => /^\s*INSERT/i.test(text))).toBe(true);
 			const persisted = await sql<{ n: number }>`
 				SELECT count(*)::int AS n FROM ${sql.ref(SCHEMA)}.posts WHERE id = ${98530}
 			`.execute(await getTestPool());
@@ -719,10 +727,20 @@ b | select title`.all();
 			})),
 		);
 		const unhooked = recordedOrm(createHookManager());
+		// A guarded hook returning nothing on a fixed read lets every step run.
+		const guarded = recordedOrm(
+			createHookManager().beforeQuery((ctx) =>
+				ctx.fixed
+					? undefined
+					: { ...ctx, intent: { ...ctx.intent, where: eq('title', 'other') } },
+			),
+		);
 		try {
 			expect(await program(narrowed.orm, 98520)).toEqual([{ title: 'kept' }]);
 			expect(await program(unhooked.orm, 98521)).toEqual([{ title: 'kept' }]);
+			expect(await program(guarded.orm, 98522)).toEqual([{ title: 'kept' }]);
 			expect(narrowed.statements).toEqual(unhooked.statements);
+			expect(guarded.statements).toEqual(unhooked.statements);
 			const persisted = await sql<{ id: number; title: string }>`
 				SELECT id, title FROM ${sql.ref(SCHEMA)}.posts WHERE id IN (98520, 98521) ORDER BY id
 			`.execute(await getTestPool());
@@ -733,6 +751,7 @@ b | select title`.all();
 		} finally {
 			await narrowed.pool.end();
 			await unhooked.pool.end();
+			await guarded.pool.end();
 		}
 	});
 });

@@ -10,6 +10,7 @@
 
 import {
 	type Adapter,
+	type CompiledQuery,
 	type Dump,
 	type DumpMeta,
 	executeCompiledQuery,
@@ -21,15 +22,11 @@ import type {
 } from '../intent-ast.js';
 import type { ModelIR } from '../model-ir.js';
 import { ExecutionError } from './errors.js';
-import {
-	hasHooks,
-	type QueryResultType,
-	withReentrancyGuard,
-} from './hooks.js';
+import type { QueryResultType } from './hooks.js';
 import {
 	leftmostOperand,
 	type ReadHookRuntime,
-	runReadWithHooks,
+	runStatementRead,
 } from './read-with-hooks.js';
 import { NON_SUBQUERY_BUILDER_BRAND } from './symbols.js';
 import type { QueryBuilder } from './types.js';
@@ -202,34 +199,21 @@ export class SetOperationBuilderImpl<TResult = unknown>
 
 	private async read(resultType: QueryResultType): Promise<TResult[]> {
 		const adapter = this.requireAdapter();
-		const compiled = adapter.compileSetOperation<TResult>(
-			this.intent,
-			this.model,
-		);
-		const execute = () =>
-			executeCompiledQuery(adapter, compiled, 'set operation all()');
-		const store = this.hooks?.hookStore;
-		if (store === undefined || !hasHooks(store)) return execute();
-		const operand = leftmostOperand(this.intent);
-		return withReentrancyGuard(store, (s) =>
-			runReadWithHooks<TResult[], TResult>({
-				store: s,
-				table: operand.from,
-				rawIntent: operand,
-				fixed: { statement: this.intent },
-				resultType,
-				schemaName: this.schemaName,
-				inTransaction: this.hooks?.inTransaction,
-				onHookError: this.hooks?.onHookError,
-				onObserverError: this.hooks?.onObserverError,
-				prepare: () => ({
-					intent: operand,
-					sql: compiled.sql,
-					parameters: compiled.parameters,
-					execute,
-				}),
-			}),
-		);
+		return runStatementRead<TResult>({
+			hooks: this.hooks,
+			statement: this.intent,
+			rawIntent: leftmostOperand(this.intent),
+			resultType,
+			schemaName: this.schemaName,
+			compile: () =>
+				adapter.compileSetOperation<TResult>(this.intent, this.model),
+			execute: (compiled) =>
+				executeCompiledQuery(
+					adapter,
+					compiled as CompiledQuery<TResult>,
+					'set operation all()',
+				),
+		});
 	}
 
 	private requireAdapter(): Adapter {

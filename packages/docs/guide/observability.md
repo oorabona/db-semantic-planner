@@ -190,7 +190,7 @@ const orm = createOrm({ schema: db, adapter: createPgAdapter(pool), hooks });
 | `beforeQuery` | `BeforeQueryHook` | Before the query executes |
 | `observeAfterQuery` | `AfterQueryObserver` | After successful query execution only; cannot replace results |
 | `afterQuery` | `AfterQueryHook` | After successful query execution only |
-| `onError` | `OnErrorHook` | When a `beforeQuery` hook throws (phase `beforeQuery`), when the statement's execution fails or when an `afterQuery` hook throws (phase `afterQuery`, with the statement's `sql`); planning, compilation and hydration errors are not routed to it |
+| `onError` | `OnErrorHook` | When a `beforeQuery` hook throws (phase `beforeQuery`), when the statement's execution fails or when an `afterQuery` hook throws (phase `afterQuery`, with the statement's `sql`), for the reads listed under [the reads that run the query hooks](#reads-that-run-the-query-hooks); planning, compilation and hydration errors are not routed to it. `exists()` and `stream()` keep their own routes: a failed execution of `exists()` or of `stream().next()` reaches the caller without `onError`, and `stream().throw(error)` calls `onError` in phase `afterQuery` without `sql` |
 
 Hooks are for cross-cutting observation and adjustment of a statement: logging, metrics, slow-query detection, correlation, and narrowing a read the hook may change. They are not an isolation boundary. A rule that must hold on every read — a tenant, a soft-delete — belongs in [default filters](#pattern-soft-delete-default-where-filter), which apply to every table scan of a read, within their documented scope, opt-outs and refusals.
 
@@ -201,11 +201,11 @@ The context, the statement and the rows a hook receives are read-only. A hook ad
 Each read statement issued from an ORM instance (`orm`, a transaction's `tx`, `withSchema()`) runs the query hooks once:
 
 - fluent `select(...).all()`, `first()` and `exists()`, and `stream()` (`beforeQuery` only);
-- fluent `union`, `unionAll`, `intersect`, `intersectAll`, `except`, `exceptAll` reads (`all()`, `first()`), `withCte(...).query(...).all()` and `recursive(...).all()`, and their `execute()` aliases;
+- fluent `union`, `unionAll`, `intersect`, `intersectAll`, `except`, `exceptAll` reads (`all()`, `first()`), and `withCte(...).query(...)` and `recursive(...)` reads (`all()` and its `execute()` alias);
 - NQL `all()`, `first()` and `run()`, for every read shape: a plain read, a read with bindings, a CTE read, a set operation;
 - in an NQL program, each read that executes as its own statement — a binding kept across a later mutation, and the final read — in statement order, inside the program's transaction (`inTransaction: true`); a binding inlined into a later statement does not run them on its own.
 
-`paginate()` runs one sequence for its data read and a second for its count, or only the first when it counts a grouped or joined read through raw SQL. Raw SQL (`orm.raw()`), `selectExpression(...).execute()` and a builder created by `createRawCteBuilder` without an ORM run no query hook.
+A terminal that delegates to `all()` or `first()` (`firstOrThrow()`, `byId()`, `byIds()`, `cursorPaginate()`) runs what its delegate runs. `paginate()` runs one sequence for its data read and a second for its count; only the first with `withCount: false`, or when it counts a grouped or joined read through raw SQL. Raw SQL (`orm.raw()`), `selectExpression(...).execute()` and a builder created by `createRawCteBuilder` without an ORM run no query hook.
 
 A `beforeQuery` hook may change the intent of a read compiled from that intent alone: a fluent single-table read, or an NQL read without bindings (not its source: an NQL read is compiled from its text for the source written in it, while a fluent read is planned from its intent on each call). It cannot change the other reads, which carry `ctx.fixed`:
 
@@ -216,7 +216,7 @@ A `beforeQuery` hook may change the intent of a read compiled from that intent a
 | NQL read with bindings | `true` | Same. |
 | NQL program read step | `true` | The program has already set its intent and its dependencies. |
 
-What a `beforeQuery` hook returns is ignored when it changes the query of a CTE, set-operation, binding or program-step read, or the source (`from`, `batchValuesSource`) of an NQL read: the change has no effect, no error is raised, and the read executes as compiled. The next hook receives the context the ignored hook received, with only a returned `correlationId` carried. A hook that adjusts reads tests `ctx.fixed` (or `ctx.statement`) first — `if (ctx.fixed) return ctx;` holds for synchronous and `async` hooks alike — and a rule that must hold on every read belongs in default filters. A later major release will turn the ignored change into an error (#1272).
+What a `beforeQuery` hook returns is ignored when it changes the query of a CTE, set-operation, binding or program-step read, or the source (`from`, `batchValuesSource`) of an NQL read: the change has no effect, no error is raised, and the read executes as compiled. The next hook receives the context the ignored hook received, with only a returned `correlationId` carried. A hook that adjusts reads tests `ctx.fixed` first — `if (ctx.fixed) return ctx;` holds for synchronous and `async` hooks alike; `ctx.statement` is set on CTE and set-operation reads only, so it identifies those reads but does not guard a read with bindings or a program step — and a rule that must hold on every read belongs in default filters. A later major release will turn the ignored change into an error (#1272).
 
 `PgAdapterOptions` (the second argument to `createPgAdapter`) does not accept query callbacks — use ORM-level hooks via `createHookManager()` instead.
 
@@ -306,7 +306,7 @@ Shared-memory buffers are outside this observer snapshot contract because `struc
 | `table` | both | The read's source: its root table, or for a CTE read or a set operation the `from` of `intent`, which can be a CTE or binding name |
 | `operation` | both | Always `'select'` |
 | `intent` | both | The read's `QueryIntent`; for a CTE read its outer query, for a set operation its left-most operand |
-| `statement` | both | CTE reads and set operations only: the composed statement (its CTEs, or its operator and operands, with their query-local names); its leaves already carry their default-filter policy |
+| `statement` | both | CTE reads and set operations only: the composed statement the adapter compiles (its CTEs, or its operator and operands, with their query-local names); a fluent set-operation operand planned when it was composed already shows its default filter, while the other leaves get theirs when the statement is compiled |
 | `fixed` | both | `true` on a read a `beforeQuery` hook cannot change |
 | `schemaName` | both | Schema if `withSchema()` was used |
 | `inTransaction` | both | Whether inside `orm.transaction()` or an NQL program's transaction |
@@ -396,7 +396,7 @@ Each fluent query terminal, `stream()`, fluent mutation, NQL read and NQL tag mu
 
 A statement that combines builders of two ORM instances runs the hooks of the instance that executes it: the chain's ORM for `withCte()` and `recursive()`, the left-most operand's ORM for a set operation.
 
-Inside a transaction — `orm.transaction()`, or the transaction an NQL program opens — a hook that awaits a read issued through the root ORM, or any ORM on the same pool, needs another pool connection while the transaction holds one. On a pool of one connection it waits forever without `connectionTimeoutMillis`, or fails when that timeout expires (measured with `max: 1`: the transaction never settles; with `max: 2` it does). A read through a `tx` that owns the active transaction scope runs on that transaction's connection; an NQL program does not hand its own transaction adapter to the hook, and inside `orm.transaction()` the parent `tx` does not own the savepoint a `tx.nql` program opens. A query hook that throws on a read inside a transaction — an `afterQuery` included, and a read step of an NQL program — fails that statement, and the transaction rolls back its earlier writes. Code that must never fail a statement belongs in `observeAfterQuery`, whose failures go to `onObserverError` and never reach the statement.
+Inside a transaction — `orm.transaction()`, or the transaction an NQL program opens — a hook that awaits a read issued through the root ORM, or any ORM on the same pool, needs another pool connection while the transaction holds one. On a pool of one connection it waits forever without `connectionTimeoutMillis`, or fails when that timeout expires (measured with `max: 1`: the transaction never settles; with `max: 2` it does). A read through a `tx` that owns the active transaction scope runs on that transaction's connection; an NQL program does not hand its own transaction adapter to the hook, and inside `orm.transaction()` the parent `tx` does not own the savepoint a `tx.nql` program opens, so a read through it from the hook is refused by the savepoint ownership check. A query hook that throws on a read inside a transaction — an `afterQuery` included — fails that statement; the transaction rolls back its earlier writes when the error leaves its callback, which is always the case for a read step of an NQL program, and the case in `orm.transaction(async (tx) => …)` unless the callback catches it. Code that must never fail a statement belongs in `observeAfterQuery`, whose failures go to `onObserverError` and never reach the statement.
 
 ### NQL tag mutations
 
@@ -472,7 +472,7 @@ For mutations, replace `beforeQuery`/`afterQuery` with `beforeMutation`/`afterMu
 
 `stream()` does not materialize a result and never runs observers or transformers.
 
-When a statement stops, what has run depends on where: a `beforeQuery` that throws stops the hooks after it and nothing executes; a failed execution runs no observer and no `afterQuery`; an `afterQuery` that throws runs after the observers and skips the later `afterQuery` hooks.
+When a statement stops, what has run depends on where: a `beforeQuery` whose exception propagates stops the hooks after it and nothing executes; a failed execution runs no observer and no `afterQuery`; an `afterQuery` whose exception propagates runs after the observers and skips the later `afterQuery` hooks. When `onHookError` returns `'continue'` for a hook's exception, the next hook runs and, after the `beforeQuery` hooks, the statement executes.
 
 ### Pattern: soft-delete default WHERE filter
 
