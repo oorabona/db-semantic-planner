@@ -594,7 +594,11 @@ function issueDeclarations(
 					? Object.freeze(
 							Object.fromEntries(
 								Object.entries(declaration.source.columns).map(
-									([column, values]) => [column, Object.freeze([...values])],
+									// A non-array reaches the adapter, which refuses it by name.
+									([column, values]) => [
+										column,
+										Array.isArray(values) ? Object.freeze([...values]) : values,
+									],
 								),
 							),
 						)

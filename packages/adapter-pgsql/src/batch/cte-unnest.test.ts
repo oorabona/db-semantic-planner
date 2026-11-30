@@ -2444,13 +2444,9 @@ describe('a chain ending with an insert (#1212)', () => {
 			expectTypeOf(r.dump().parameters).toEqualTypeOf<readonly unknown[]>();
 			// @ts-expect-error a mutation builder has no all()
 			r.all;
-			// The same result type as the builder outside a chain.
-			const outside = orm
-				.insert('archive')
-				.values({ id: 1 })
-				.returning(['id'])
-				.execute();
-			expectTypeOf(r.returning(['id']).execute()).toEqualTypeOf(outside);
+			expectTypeOf(r.returning(['id']).execute).returns.toEqualTypeOf<
+				Promise<{ readonly id: number }[]>
+			>();
 			const u = recent(orm).query((db) =>
 				db
 					.upsert('archive')
@@ -2459,7 +2455,9 @@ describe('a chain ending with an insert (#1212)', () => {
 					.returning(['id'])
 					.from('recent', { columns: ['id'] }),
 			);
-			expectTypeOf(u.execute()).toEqualTypeOf(outside);
+			expectTypeOf(u.execute).returns.toEqualTypeOf<
+				Promise<{ readonly id: number }[]>
+			>();
 			const name = 'dyn' as string;
 			orm
 				.withCte(name)
@@ -2528,6 +2526,22 @@ describe('a chain ending with an insert (#1212)', () => {
 				),
 			),
 		).toEqual(refusal('insert', "from() columns name 'id' twice"));
+		// An untyped caller's non-array column is refused, not spread into rows.
+		for (const id of [5, 'abc'])
+			expect(
+				thrown(() =>
+					orm
+						.withCte('a')
+						.fromUnnest({ id } as never)
+						.query((db) => db.insert('archive').from('a', { columns: ['id'] }))
+						.dump(),
+				),
+			).toEqual(
+				refusal(
+					'insert',
+					"insert_select CTE 'a' has a column that is not an array",
+				),
+			);
 	});
 
 	it('refuses a callback result that does not end the chain', () => {
@@ -2676,7 +2690,7 @@ describe('a chain ending with an insert (#1212)', () => {
 						.doUpdate({ score: 9 }, rawExists(subquery('recent').select('id'))),
 				)
 				.dump(),
-		).toThrow();
+		).toThrow("Declared column 'recent.id' is absent from the physical model.");
 		expect(
 			orm
 				.withCte('posts')

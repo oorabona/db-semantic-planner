@@ -1493,7 +1493,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 				.as(bodyEditing.orm.select('posts').columns(['id']))
 				.query((db: any) => db.insert('archive').from('r', { columns: ['id'] }))
 				.execute(),
-		).rejects.toThrow(TypeError);
+		).rejects.toThrow("Cannot assign to read only property 'query'");
 		expect(bodyEditing.sent).toEqual([]);
 		const tampering = recordingOrm(
 			createHookManager().beforeMutation((ctx) => {
