@@ -493,7 +493,7 @@ export default schema(
 		expect(json(refused)).toEqual({
 			outcome: 'apply-failed',
 			error:
-				'generator planning refuses replacement fk_child: the replacement drops the table and re-creates its columns, NOT NULL, UNIQUE, defaults and primary key only, so it would lose add_foreign_key (Add FK (parent_id) → fk_parent(id)); drop the table and let the plan create it, or remove replace: true',
+				'generator planning refuses replacement fk_child: the replacement drops the table and re-creates it with CREATE TABLE alone, so it would lose add_foreign_key fk_fk_child_parent_id; remove replace: true and let the plan change the table (to re-create it, drop the table first)',
 		});
 		expect(await foreignKeys(prepared)).toEqual([
 			expect.objectContaining({ name: created!.name, enforced: false }),

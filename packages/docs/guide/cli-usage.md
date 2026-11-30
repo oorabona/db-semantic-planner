@@ -40,12 +40,15 @@ A table declared `replace: true` is replaced by a reviewed `DROP TABLE` then
 `CREATE TABLE` from its declaration: run no-argument `apply` with
 `--replace <table>` and `--accept destructive-plan-accepted:<digest>` from the
 presented plan. The replacement keeps nothing the declaration does not hold,
-such as grants or objects dbsp does not declare, and its `CREATE TABLE` renders
-only the columns, `NOT NULL`, `UNIQUE`, defaults and primary key. Planning
-refuses a replacement whose declared table also carries foreign keys, indexes,
-CHECK constraints, comments, row-level security or policies, naming each one it
-would lose: drop the table and let the plan create it, or remove
-`replace: true`.
+such as grants or objects dbsp does not declare. When `apply` plans a
+replacement, it refuses it if the declared table also carries foreign keys,
+indexes, CHECK constraints, comments, row-level security or policies, which
+that `CREATE TABLE` does not create, and names each one: remove
+`replace: true` and let the plan change the table (to re-create it, drop the
+table first). It also refuses a replacement whose columns `dbCasing` renames,
+and one of a table another declared table has a foreign key to, since
+`DROP TABLE` would break it. `apply` does not create comments, row-level
+security or policies on any table.
 
 For `plan`, no-argument `apply`, and `preflight --reinitialize`, dbsp creates
 one PostgreSQL physical model from the loaded schema file, its `dbCasing`, and

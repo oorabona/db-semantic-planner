@@ -1366,6 +1366,14 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			state: 'replace',
 		});
 		const reviewed = generatorPlan(plan);
+		expect(reviewed.plan.generator.changes).toContainEqual(
+			expect.objectContaining({
+				kind: 'replace_table',
+				table: 'replace_me',
+				details:
+					'Replace table "replace_me" by reviewed retirement then creation: DROP TABLE then CREATE TABLE from the declaration, keeping nothing the declaration does not hold (grants, undeclared objects)',
+			}),
+		);
 		await expect(applyReviewedReplacement(reviewed, schema)).resolves.toEqual({
 			outcome: 'destructive-authority-refused',
 			detail:
