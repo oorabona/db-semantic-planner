@@ -1962,6 +1962,31 @@ describe('insert_select and upsert_select at the adapter (#1189)', () => {
 				literalRead({ select: { type: 'fields', fields: [] } }),
 				needsList,
 			);
+			refuses(
+				literalRead({
+					batchValuesSource: {
+						data: [[1, 2], 'ab'],
+						columns: ['id', 'score'],
+						types: ['integer', 'integer'],
+						alias: 'batch',
+						ordinality: false,
+					},
+				}),
+				`${label} batch 'batch' has 2 columns, 1 arrays and 2 types`,
+			);
+			refuses(
+				Object.defineProperty(literalRead(), 'lock', {
+					value: { strength: 'update' },
+					enumerable: false,
+				}),
+				`${label} reads only a batch, with a where`,
+			);
+			refuses(
+				literalRead({
+					select: { type: 'fields', fields: ['id', 'score', 'id'] },
+				}),
+				`${label} select lists 3 fields for 2 inserted columns`,
+			);
 			const geometry = (data: unknown[][], types = ['integer', 'integer']) =>
 				literalRead({
 					batchValuesSource: {

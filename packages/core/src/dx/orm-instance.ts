@@ -565,13 +565,14 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 			batch.alias,
 			relationHints,
 		);
-		root.batchValuesSource = {
+		// Frozen: a beforeMutation hook sees it through the issued read.
+		root.batchValuesSource = Object.freeze({
 			data: batch.data,
 			columns: batch.columns,
 			types: batch.types,
 			alias: batch.alias,
 			ordinality: batch.ordinality,
-		};
+		});
 		let read = root.columns([...columns]) as QueryBuilderImpl<
 			Record<string, unknown>
 		>;

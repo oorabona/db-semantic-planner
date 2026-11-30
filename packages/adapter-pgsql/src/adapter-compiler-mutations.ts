@@ -1931,24 +1931,68 @@ function presentProperty(value: unknown): boolean {
 	);
 }
 
-/** Whether a cell is an expression leaf (`param(v)` or a branded expression). */
+/** The leaf kinds a batch cell may be; any other kind is an expression. */
+const DATA_LEAF_KINDS = new Set(['an array', 'a Date', 'a plain object']);
+
+/**
+ * Whether a cell is an expression leaf (`param(v)`, a branded expression,
+ * `ref()`, `outerRef()`, a ColumnRef, a subquery…), by the leaf kinds the
+ * value normalisation names (`leafKind`).
+ */
 function isExpressionLeaf(cell: unknown): boolean {
-	return (
-		isParamIntent(cell) ||
-		isCompiledMutationValue(cell) ||
-		isSqlRaw(cell) ||
-		(typeof cell === 'object' &&
-			cell !== null &&
-			EXPRESSION_BRAND in cell &&
-			(cell as { [EXPRESSION_BRAND]: unknown })[EXPRESSION_BRAND] === true)
-	);
+	if (isParamIntent(cell) || isCompiledMutationValue(cell)) return true;
+	if (typeof cell !== 'object' || cell === null) return false;
+	return !DATA_LEAF_KINDS.has(leafKind(cell));
 }
 
-function isPlainArray(cell: unknown): boolean {
+/**
+ * Whether a value serialises as written: primitives, and arrays and plain
+ * objects whose own properties are data properties (no accessor, no
+ * `toJSON`), all the way down.
+ */
+function isPlainJsonValue(value: unknown): boolean {
+	if (value === null) return true;
+	if (typeof value !== 'object')
+		return (
+			typeof value === 'string' ||
+			typeof value === 'number' ||
+			typeof value === 'boolean'
+		);
+	const array = Array.isArray(value);
+	const prototype = Object.getPrototypeOf(value);
+	if (
+		array
+			? prototype !== Array.prototype
+			: prototype !== Object.prototype && prototype !== null
+	)
+		return false;
+	for (const key of Reflect.ownKeys(value)) {
+		if (typeof key === 'symbol') continue;
+		if (key === 'toJSON') return false;
+		const descriptor = Object.getOwnPropertyDescriptor(value, key);
+		if (descriptor === undefined) continue;
+		if (descriptor.get !== undefined || descriptor.set !== undefined)
+			return false;
+		if (array && key === 'length') continue;
+		if (!isPlainJsonValue(descriptor.value)) return false;
+	}
+	return true;
+}
+
+const BINARY_PROTOTYPES: readonly object[] = [
+	Buffer.prototype,
+	Uint8Array.prototype,
+	Int8Array.prototype,
+	Uint8ClampedArray.prototype,
+];
+
+/** Whether a binary cell is a standard byte view with no own overrides. */
+function isPlainBinary(cell: ArrayBufferView): boolean {
 	return (
-		Array.isArray(cell) &&
-		Object.getPrototypeOf(cell) === Array.prototype &&
-		!Object.hasOwn(cell, 'toJSON')
+		BINARY_PROTOTYPES.includes(Object.getPrototypeOf(cell)) &&
+		Reflect.ownKeys(cell).every(
+			(key) => typeof key === 'string' && /^\d+$/.test(key),
+		)
 	);
 }
 
@@ -1978,25 +2022,35 @@ export function prepareBatchSelect(
 			: createPlanReportForQuery(intent.select, deps.model, issued.filters);
 	const read = report.executableIntent ?? report.intent;
 	const bv = read?.batchValuesSource;
-	if (read === undefined || bv === undefined)
+	if (read === undefined || read.type !== 'select' || bv === undefined)
 		throw fail(`${label} reads only a batch, with a where`);
 	if (read.from !== bv.alias)
 		throw fail(
 			`${label} select reads '${read.from}' but its batch is '${bv.alias}'`,
 		);
-	for (const [key, value] of Object.entries(read))
-		if (!BATCH_SELECT_PROPERTIES.has(key) && presentProperty(value))
+	for (const key of Reflect.ownKeys(read))
+		if (
+			typeof key === 'string' &&
+			!BATCH_SELECT_PROPERTIES.has(key) &&
+			presentProperty(Reflect.get(read, key))
+		)
 			throw fail(`${label} reads only a batch, with a where`);
 	if (deps.model.getTable(bv.alias) !== undefined)
 		throw fail(
 			`the batch alias '${bv.alias}' names a model table; give the batch another alias`,
 		);
+	const arrays = Array.isArray(bv.data)
+		? bv.data.filter((column) => Array.isArray(column)).length
+		: 0;
 	if (
+		!Array.isArray(bv.columns) ||
+		!Array.isArray(bv.types) ||
+		arrays !== bv.columns.length ||
 		bv.data.length !== bv.columns.length ||
 		bv.types.length !== bv.columns.length
 	)
 		throw fail(
-			`${label} batch '${bv.alias}' has ${bv.columns.length} columns, ${bv.data.length} arrays and ${bv.types.length} types`,
+			`${label} batch '${bv.alias}' has ${bv.columns?.length} columns, ${arrays} arrays and ${bv.types?.length} types`,
 		);
 	bv.columns.forEach((column, index) => {
 		if ((bv.types[index] ?? '').trim() === '')
@@ -2045,10 +2099,10 @@ export function prepareBatchSelect(
 	const targetColumns = new Map(
 		(table?.columns ?? []).map((column) => [column.name, column]),
 	);
-	for (const name of names) {
+	names.forEach((name, index) => {
 		const target = targetColumns.get(name);
-		const isOrd = bv.ordinality && name === 'ord';
-		if (isOrd && !seenColumns.has(name)) continue;
+		const isOrd = index >= bv.columns.length;
+		if (isOrd && !seenColumns.has(name)) return;
 		if (target === undefined)
 			throw fail(
 				`batch column '${name}' is not a column of '${intent.table}'; build the batch with the inserted columns only`,
@@ -2057,17 +2111,22 @@ export function prepareBatchSelect(
 			throw fail(
 				`the batch column '${name}' is not inserted; an insert batch holds only the inserted columns`,
 			);
-		if (isOrd) continue;
-		const declared = validateDbType(
-			renderColumnDbType(target, deps.schemaName),
+		const targetType = canonicalDbTypeParts(
+			validateDbType(renderColumnDbType(target, deps.schemaName)),
 		);
-		const targetType = canonicalDbTypeParts(declared);
 		if (targetType.isArray)
 			throw fail(
 				`the target column '${name}' is an array type; a batch cannot insert into it`,
 			);
-		const batchDeclared = bv.types[bv.columns.indexOf(name)] as string;
-		const batchType = canonicalDbTypeParts(batchDeclared);
+		if (isOrd) return;
+		// The read casts the declared type with one trailing `[]` stripped.
+		const batchDeclared = bv.types[index] as string;
+		const batchType = canonicalDbTypeParts(
+			batchDeclared.trim().endsWith('[]')
+				? batchDeclared.trim().slice(0, -2)
+				: batchDeclared,
+			'cast',
+		);
 		if (
 			batchType.base !== targetType.base ||
 			batchType.isArray ||
@@ -2077,7 +2136,7 @@ export function prepareBatchSelect(
 			throw fail(
 				`the batch column '${name}' has type ${batchDeclared}, but ${intent.table}.${name} is ${targetType.base}${targetType.modifier === undefined ? '' : `(${targetType.modifier})`}`,
 			);
-	}
+	});
 
 	// Geometry and transport: one row per index, every cell carried as is.
 	const rows = bv.data[0]?.length ?? 0;
@@ -2087,6 +2146,10 @@ export function prepareBatchSelect(
 			`the batch '${bv.alias}' has arrays of unequal length (${bv.data
 				.map((column) => column?.length ?? 0)
 				.join(', ')})`,
+		);
+	if (options?.maxBatchSize !== undefined && rows > options.maxBatchSize)
+		throw fail(
+			`Batch size ${rows} exceeds maxBatchSize ${options.maxBatchSize}`,
 		);
 	bv.columns.forEach((column, index) => {
 		const declared = bv.types[index] as string;
@@ -2105,7 +2168,7 @@ export function prepareBatchSelect(
 					`the batch column '${column}' holds a cell an array cannot carry; use values() for it`,
 				);
 			if (Array.isArray(cell)) {
-				if (json && isPlainArray(cell)) continue;
+				if (json && isPlainJsonValue(cell)) continue;
 				if (json)
 					throw fail(
 						`the batch column '${column}' holds a cell an array cannot carry; use values() for it`,
@@ -2115,21 +2178,27 @@ export function prepareBatchSelect(
 				);
 			}
 			if (ArrayBuffer.isView(cell)) {
-				if (bytea) continue;
+				if (bytea && isPlainBinary(cell)) continue;
+				if (bytea)
+					throw fail(
+						`the batch column '${column}' holds a cell an array cannot carry; use values() for it`,
+					);
 				throw fail(
 					`the batch column '${column}' holds a binary cell outside a bytea column`,
 				);
 			}
-			if (!carriedByUnnest(cell))
+			if (
+				!carriedByUnnest(cell) ||
+				(typeof cell === 'object' &&
+					cell !== null &&
+					!(cell instanceof Date) &&
+					!isPlainJsonValue(cell))
+			)
 				throw fail(
 					`the batch column '${column}' holds a cell an array cannot carry; use values() for it`,
 				);
 		}
 	});
-	if (options?.maxBatchSize !== undefined && rows > options.maxBatchSize)
-		throw fail(
-			`Batch size ${rows} exceeds maxBatchSize ${options.maxBatchSize}`,
-		);
 	return { report, rows };
 }
 

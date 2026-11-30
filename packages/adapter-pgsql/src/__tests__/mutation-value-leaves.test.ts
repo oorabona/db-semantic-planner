@@ -891,6 +891,18 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			shape: { type: 'text', dbType: 'box', nullable: true },
 			label: { type: 'text', nullable: true },
 		},
+		misc: {
+			id: { type: 'integer', primaryKey: true },
+			code: { type: 'text', dbType: 'character(5)', nullable: true },
+			bits: { type: 'text', dbType: 'bit(4)', nullable: true },
+			f: { type: 'text', dbType: 'float(24)', nullable: true },
+			bin: { type: 'text', dbType: 'bytea', nullable: true },
+			doc: { type: 'jsonb', nullable: true },
+		},
+		ordarr: {
+			id: { type: 'integer', primaryKey: true },
+			ord: { type: 'text', dbType: 'integer[]', nullable: true },
+		},
 	} as const;
 	const fromDb = schema(fromTables, undefined, {
 		defaultFilters: { posts: eq('score', 0) },
@@ -1382,17 +1394,50 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			},
 		]);
 		expect(sent).toHaveLength(2);
+		const tampering = recordingOrm(
+			createHookManager().beforeMutation((ctx) => {
+				const intent = ctx.intent as unknown as {
+					select: { batchValuesSource: { columns: string[] } };
+				};
+				intent.select.batchValuesSource.columns = ['score', 'id', 'title'];
+				return ctx;
+			}),
+		);
+		await expect(
+			tampering.orm.insert('archive').from(ab).execute(),
+		).rejects.toThrow(TypeError);
+		expect(tampering.sent).toHaveLength(0);
 		const refusing = (change: Record<string, unknown>) =>
 			recordingOrm(
 				createHookManager().beforeMutation((ctx) => ({ ...ctx, ...change })),
 			);
-		for (const change of [{ table: 'posts' }, { data: [{ id: 1 }] }]) {
-			const r = refusing(change);
-			await expect(
-				r.orm.insert('archive').from(ab).execute(),
-			).rejects.toThrow();
-			expect(r.sent).toHaveLength(0);
-		}
+		const runs = [
+			[
+				'insert_select',
+				(r: { orm: typeof o }) => r.orm.insert('archive').from(ab).execute(),
+			],
+			[
+				'upsert_select',
+				(r: { orm: typeof o }) =>
+					r.orm
+						.upsert('archive')
+						.from(ab)
+						.onConflict(['id'])
+						.doNothing()
+						.execute(),
+			],
+		] as const;
+		for (const [op, run] of runs)
+			for (const [key, change] of [
+				['table', { table: 'posts' }],
+				['data', { data: [{ id: 1 }] }],
+			] as const) {
+				const r = refusing(change);
+				await expect(run(r)).rejects.toThrow(
+					`Invalid ${op}: beforeMutation hook changed '${key}'; a beforeMutation hook may change only data and correlationId`,
+				);
+				expect(r.sent).toHaveLength(0);
+			}
 		const { isMutationIntent } = await import('@dbsp/types');
 		expect(isMutationIntent(o.insert('archive').from(ab).dump().intent)).toBe(
 			true,
@@ -1537,19 +1582,30 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 				() => start().from(ab, { columns: ['id', 'id'] }),
 				"from() columns name 'id' twice",
 			);
-			for (const dup of [
-				o.batchValues([[1], [2]], ['id', 'ord'], ['integer', 'integer'], {
-					ordinality: true,
-				}),
-				o.batchValues(
-					[[1], [2], [3]],
-					['id', 'score', 'score'],
-					['integer', 'integer', 'integer'],
-				),
-			])
-				expect(() => start().from(dup).dump()).toThrow(
-					/has two columns named '(ord|score)'$/,
-				);
+			refuses(
+				() =>
+					start()
+						.from(
+							o.batchValues([[1], [2]], ['id', 'ord'], ['integer', 'integer'], {
+								ordinality: true,
+							}),
+						)
+						.dump(),
+				"the batch 'batch' has two columns named 'ord'",
+			);
+			refuses(
+				() =>
+					start()
+						.from(
+							o.batchValues(
+								[[1], [2], [3]],
+								['id', 'score', 'score'],
+								['integer', 'integer', 'integer'],
+							),
+						)
+						.dump(),
+				"the batch 'batch' has two columns named 'score'",
+			);
 			refuses(
 				() =>
 					start()
@@ -1624,6 +1680,79 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 					`the batch alias '${alias}' names a model table; give the batch another alias`,
 				);
 		}
+		// Implicit widths, float precision, catalog names and pseudo-types.
+		const misc = (column: string, type: string, cells: unknown[]) =>
+			o
+				.insert('misc')
+				.from(o.batchValues([[1], cells], ['id', column], ['integer', type]));
+		const refusedType = (
+			column: string,
+			type: string,
+			target: string,
+			cells: unknown[],
+		) =>
+			expect(() => misc(column, type, cells).dump()).toThrow(
+				`Invalid insert: the batch column '${column}' has type ${type}, but misc.${column} is ${target}`,
+			);
+		refusedType('code', 'char', 'char(5)', ['ABCDE']);
+		refusedType('code', 'pg_catalog.char', 'char(5)', ['ABCDE']);
+		refusedType('bits', 'bit', 'bit(4)', ['1010']);
+		refusedType('f', 'float8', 'real', [1.5]);
+		expect(() => misc('code', 'character(5)', ['ABCDE']).dump()).not.toThrow();
+		expect(() => misc('f', 'real', [1.5]).dump()).not.toThrow();
+		expect(() =>
+			o
+				.insert('misc')
+				.from(o.batchValues([[1]], ['id'], ['pg_catalog.integer']))
+				.dump(),
+		).toThrow(
+			"Invalid insert: the batch column 'id' has type pg_catalog.integer, but misc.id is integer",
+		);
+		expect(() =>
+			o
+				.insert('misc')
+				.from(o.batchValues([[1]], ['id'], ['serial']))
+				.dump(),
+		).toThrow(
+			"Invalid insert: the batch column 'id' has type serial, but misc.id is integer",
+		);
+		expect(() =>
+			o
+				.insert('misc')
+				.from(o.batchValues([[1]], ['id'], ['int4[]']))
+				.dump(),
+		).not.toThrow();
+		expect(() =>
+			o
+				.insert('ordarr')
+				.from(o.batchValues([[1]], ['id'], ['integer'], { ordinality: true }))
+				.dump(),
+		).toThrow(
+			"Invalid insert: the target column 'ord' is an array type; a batch cannot insert into it",
+		);
+		const cannotCarry = (column: string) =>
+			`Invalid insert: the batch column '${column}' holds a cell an array cannot carry; use values() for it`;
+		const accessorArray = [1, 2];
+		Object.defineProperty(accessorArray, 0, { get: () => 9, enumerable: true });
+		const tamperedBuffer = Object.assign(Buffer.from([0x16]), {
+			toString: () => 'ff',
+		});
+		for (const [column, type, cell] of [
+			['doc', 'jsonb', accessorArray],
+			['doc', 'jsonb', [{ toJSON: () => 9 }]],
+			['doc', 'jsonb', { nested: { toJSON: () => 9 } }],
+			['doc', 'jsonb', outerRef('t.id')],
+			['doc', 'jsonb', ref('symbols')],
+			['bin', 'bytea', tamperedBuffer],
+		] as const)
+			expect(() => misc(column, type, [cell]).dump()).toThrow(
+				cannotCarry(column),
+			);
+		expect(() => misc('bin', 'bytea', [Buffer.from('a')]).dump()).not.toThrow();
+		expect(() =>
+			misc('doc', 'jsonb', [{ a: [1, { b: 2 }] }]).dump(),
+		).not.toThrow();
+
 		// RF-5 / declared-type, array target, transport (vecs)
 		const vec = (column: string, type: string, cells: unknown[]) =>
 			o

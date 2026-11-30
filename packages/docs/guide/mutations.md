@@ -440,34 +440,45 @@ orm.upsert('userRoles')
 `orm.insert(table).from(batch)` and `orm.upsert(table).from(batch)` write the rows of an `orm.batchValues(...)` reference in one statement: the batch becomes the INSERT's own `SELECT`, read exactly as `orm.from(batch)` reads it.
 
 ```typescript
-import { eq, outerRef, rawExists, subquery } from '@dbsp/core';
+import { createOrm, eq, outerRef, rawExists, schema, subquery } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 
-const batch = orm.batchValues(
-  [
-    ['00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000002'],
-    ['Alice', 'Bob'],
-    ['alice@example.com', 'bob@example.com'],
-  ],
-  ['id', 'name', 'email'],
-  ['uuid', 'varchar', 'varchar'],
+const db = schema({
+  symbols: { id: { type: 'integer', primaryKey: true } },
+  embeddings: {
+    symbol_id: { type: 'integer', primaryKey: true },
+    model: { type: 'text', primaryKey: true },
+    chunk_index: { type: 'integer', primaryKey: true },
+    vector: { type: 'text', dbType: 'vector' },
+  },
+});
+const vectors = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
+
+const batch = vectors.batchValues(
+  [[1, 2], ['m', 'm'], [0, 0], ['[1,2]', '[3,4]']],
+  ['symbol_id', 'model', 'chunk_index', 'vector'],
+  ['integer', 'text', 'integer', 'vector'],
 );
 
-// INSERT INTO users (id, name, email) SELECT batch.id, batch.name, batch.email
-//   FROM unnest(CAST($1 AS uuid[]), CAST($2 AS varchar[]), CAST($3 AS varchar[])) AS batch(id, name, email)
-//   WHERE EXISTS (SELECT profiles_sq.id FROM profiles AS profiles_sq WHERE profiles_sq."userId" = batch.id)
-//   ON CONFLICT (id) DO UPDATE SET name = excluded.name, email = excluded.email
-//   RETURNING users.id AS id
-const { sql } = orm.upsert('users')
+// Upsert the batch rows whose symbol exists, on the composite key, returning the keys.
+const { sql } = vectors.upsert('embeddings')
   .from(batch)
-  .where(rawExists(subquery('profiles').select('id').where(eq('userId', outerRef('batch.id')))))
-  .onConflict(['id'])
+  .where(rawExists(subquery('symbols').select('id').where(eq('id', outerRef('batch.symbol_id')))))
+  .onConflict(['symbol_id', 'model', 'chunk_index'])
   .doUpdate()
-  .returning(['id'])
+  .returning(['symbol_id'])
   .dump();
+
+if (
+  sql !==
+  'INSERT INTO embeddings (symbol_id, model, chunk_index, vector) SELECT batch.symbol_id, batch.model, batch.chunk_index, batch.vector FROM unnest(CAST($1 AS integer[]), CAST($2 AS text[]), CAST($3 AS integer[]), CAST($4 AS vector[])) AS batch(symbol_id, model, chunk_index, vector) WHERE EXISTS (SELECT symbols_sq.id FROM symbols AS symbols_sq WHERE symbols_sq.id = batch.symbol_id) ON CONFLICT (symbol_id, model, chunk_index) DO UPDATE SET vector = excluded.vector RETURNING embeddings.symbol_id AS symbol_id'
+) {
+  throw new Error('the batch upsert did not compile as documented');
+}
 ```
 
 - **The source is a batch.** A table name, a table ref or a query passed to `.from()` is refused: a table or a query is not an insert source. `.values()` and `.from()` cannot both be given.
-- **Columns.** The inserted columns are the batch's columns (plus `ord` with `{ ordinality: true }`), or the `columns` option of `.from(batch, { columns })`, in the order the INSERT lists them. A batch holds only the inserted columns, and each batch column's declared type matches its target column's type: aliases are equal (`integer`, `int4`, `pg_catalog.int4`), and a modifier, when the batch gives one, must be the target's (`vector` and `vector(3)` fit a `vector(3)` column, `vector(4)` does not). A target column of an array type is refused.
+- **Columns.** The inserted columns are the batch's columns (plus `ord` with `{ ordinality: true }`), or the `columns` option of `.from(batch, { columns })`, in the order the INSERT lists them. A batch holds only the inserted columns, and each batch column's declared type matches its target column's type: aliases are equal (`integer`, `int4`, `pg_catalog.int4`), and a modifier, when the batch gives one, must be the target's (`vector` and `vector(3)` fit a `vector(3)` column, `vector(4)` does not). A bare `char` or `bit` means width 1, so it does not fit a `char(5)` or `bit(4)` column; write the width. A custom type is declared as the model renders it (schema-qualified when the model qualifies it). The batch's declared type is the read's explicit cast, so a value longer than a declared `varchar(10)` or `char(5)` is truncated by PostgreSQL before the insert. A target column of an array type is refused.
 - **The read.** `.where()` keeps the batch rows it matches; successive calls combine with AND. The batch is read as the same `orm.from(batch)` read would be: a subquery in `.where()` keeps its table's default filter. Query hooks (`beforeQuery`) do not run for this embedded read.
 - **Conflicts.** `.onConflict()`, `.onConflictConstraint()`, `.doUpdate(set?, where?)` and `.doNothing()` work as with `.values()`, and the conflict action follows the mutation contract (no ambient default filter). `doUpdate()` without a set assigns, from `excluded`, the inserted columns that are not conflict columns, or every inserted column under a constraint target, the primary key included.
 - **Limits.** `maxBatchSize` refuses a batch with more rows than the limit, as it refuses more `.values()` rows. A batch with no rows, arrays of unequal length, an array cell outside a json/jsonb column (an array cell gives one JSON value only there), a `box`/`geometry`/`geography` column, a binary cell outside a `bytea` column, or a cell that customises its serialisation is refused; use `.values()` for those. A batch aliased like a model table is refused: give it another alias. A composite-typed target column is not supported (#1225).
