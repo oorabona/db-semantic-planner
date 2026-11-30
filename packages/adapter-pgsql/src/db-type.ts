@@ -276,12 +276,13 @@ function canonicalizeDbType(type: string): string {
  * The type a batch column is cast to when the batch feeds an INSERT or UPSERT
  * (#1280). A length-bounded string or bit type travels as the same type
  * without its length, so the target column's assignment refuses a value too
- * long instead of an explicit cast shortening it; `bpchar` keeps the
- * blank-padded comparison a `where()` on the batch sees. Every other type keeps
- * its declared cast: a numeric or temporal precision rounds on assignment as
- * it does on a cast. A bare `char` or `bit` means a length of 1, so it travels
- * without length too. A quoted name is the type's own name (`"char"` is the
- * single-byte type), as is a `pg_catalog`-qualified one.
+ * long instead of an explicit cast shortening it. Every other type keeps its
+ * declared cast: a numeric or temporal precision rounds on assignment as it
+ * does on a cast. A bare `char`, `nchar` or `bit` means a length of 1, so it
+ * travels without length too; any other spelling with no length has nothing
+ * to drop and keeps its declared cast, an unqualified one resolved by
+ * PostgreSQL as declared. A quoted name is the type's own name (`"char"` is
+ * the single-byte type), as is a `pg_catalog`-qualified one.
  */
 const TRANSPORT_BY_TYPE_NAME = new Map<string, string>([
 	['varchar', 'varchar'],
@@ -292,12 +293,28 @@ const TRANSPORT_BY_TYPE_NAME = new Map<string, string>([
 const TRANSPORT_BY_GRAMMAR_NAME = new Map<string, string>([
 	['varchar', 'varchar'],
 	['character varying', 'varchar'],
+	['char varying', 'varchar'],
+	['national character varying', 'varchar'],
+	['national char varying', 'varchar'],
+	['nchar varying', 'varchar'],
 	['char', 'bpchar'],
 	['character', 'bpchar'],
+	['nchar', 'bpchar'],
+	['national character', 'bpchar'],
+	['national char', 'bpchar'],
 	['bpchar', 'bpchar'],
 	['bit', 'bit'],
 	['bit varying', 'varbit'],
 	['varbit', 'varbit'],
+]);
+/** Grammar spellings that mean a length of 1 when written without one. */
+const WIDTH_ONE_WITHOUT_LENGTH = new Set([
+	'char',
+	'character',
+	'nchar',
+	'national character',
+	'national char',
+	'bit',
 ]);
 
 export function batchTransportType(declared: string): string {
@@ -322,6 +339,11 @@ export function batchTransportType(declared: string): string {
 			? TRANSPORT_BY_TYPE_NAME.get(literal)
 			: TRANSPORT_BY_GRAMMAR_NAME.get(grammar ?? '');
 	if (family === undefined) return declared;
+	if (
+		split.modifier === undefined &&
+		(grammar === undefined || !WIDTH_ONE_WITHOUT_LENGTH.has(grammar))
+	)
+		return declared;
 	// Qualified: `bit` unqualified is the keyword, which means bit(1), and a
 	// qualified name cannot be shadowed by a type on the search path.
 	return `pg_catalog.${family}${arraySuffix}`;

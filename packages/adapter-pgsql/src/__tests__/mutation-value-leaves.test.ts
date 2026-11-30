@@ -1979,11 +1979,101 @@ describe('a batch feeding an insert travels without type lengths (#1280)', () =>
 
 	it('casts a length-bounded column without its length when the batch feeds an insert or upsert', () => {
 		const insert =
-			'INSERT INTO t (k, vc, ch, bt, vb, nm, ts) SELECT batch.k, batch.vc, batch.ch, batch.bt, batch.vb, batch.nm, batch.ts FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS k, pg_catalog.unnest(CAST($2 AS pg_catalog.varchar[])) AS vc, pg_catalog.unnest(CAST($3 AS pg_catalog.bpchar[])) AS ch, pg_catalog.unnest(CAST($4 AS pg_catalog.bit[])) AS bt, pg_catalog.unnest(CAST($5 AS pg_catalog.varbit[])) AS vb, pg_catalog.unnest(CAST($6 AS numeric(5,2)[])) AS nm, pg_catalog.unnest(CAST($7 AS timestamp(0)[])) AS ts) AS batch';
+			'INSERT INTO t (k, vc, ch, bt, vb, nm, ts) SELECT batch.k, batch.dbsp_insert_1, batch.dbsp_insert_2, batch.dbsp_insert_3, batch.dbsp_insert_4, batch.nm, batch.ts FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS k, pg_catalog.unnest(CAST($2 AS varchar(3)[])) AS vc, pg_catalog.unnest(CAST($3 AS char(2)[])) AS ch, pg_catalog.unnest(CAST($4 AS bit(3)[])) AS bt, pg_catalog.unnest(CAST($5 AS varbit(3)[])) AS vb, pg_catalog.unnest(CAST($6 AS numeric(5,2)[])) AS nm, pg_catalog.unnest(CAST($7 AS timestamp(0)[])) AS ts, pg_catalog.unnest(CAST($2 AS pg_catalog.varchar[])) AS dbsp_insert_1, pg_catalog.unnest(CAST($3 AS pg_catalog.bpchar[])) AS dbsp_insert_2, pg_catalog.unnest(CAST($4 AS pg_catalog.bit[])) AS dbsp_insert_3, pg_catalog.unnest(CAST($5 AS pg_catalog.varbit[])) AS dbsp_insert_4) AS batch';
 		expect(o.insert('t').from(batch()).dump().sql).toBe(insert);
 		expect(
 			o.upsert('t').from(batch()).onConflict(['k']).doNothing().dump().sql,
 		).toBe(`${insert} ON CONFLICT (k) DO NOTHING`);
+	});
+
+	it('keeps the declared casts for the where() of a batch that feeds an insert', () => {
+		expect(
+			o
+				.insert('t')
+				.from(batch())
+				.where(eq('ch', 'ab'))
+				.dump()
+				.sql.endsWith(
+					'pg_catalog.unnest(CAST($5 AS pg_catalog.varbit[])) AS dbsp_insert_4) AS batch WHERE batch.ch = $8',
+				),
+		).toBe(true);
+	});
+
+	it.each([
+		['character(2)', 'character(2)', 'pg_catalog.bpchar'],
+		['bpchar(2)', 'bpchar(2)', 'pg_catalog.bpchar'],
+		['pg_catalog.bpchar(2)', 'pg_catalog.bpchar(2)', 'pg_catalog.bpchar'],
+		['character varying(3)', 'character varying(3)', 'pg_catalog.varchar'],
+		['bit varying(3)', 'bit varying(3)', 'pg_catalog.varbit'],
+		['varchar(3)', 'PG_CATALOG.VARCHAR(3)', 'pg_catalog.varchar'],
+		['pg_catalog.bit(3)', 'pg_catalog.bit(3)', 'pg_catalog.bit'],
+		['pg_catalog.varbit(3)', 'pg_catalog.varbit(3)', 'pg_catalog.varbit'],
+		['char', 'char', 'pg_catalog.bpchar'],
+		['bit', 'bit', 'pg_catalog.bit'],
+		['nchar(2)', 'nchar(2)', 'pg_catalog.bpchar'],
+	])(
+		'an insert from a %s column declared %s reads it uncut as %s',
+		(target, declared, transport) => {
+			const one = schema({
+				c: {
+					id: { type: 'integer', primaryKey: true, autoIncrement: true },
+					x: { type: 'string', dbType: target },
+				},
+			});
+			const oc = createOrm({
+				schema: one,
+				adapter: createPgCompileOnlyAdapter({ model: one.model }),
+			});
+			expect(
+				oc
+					.insert('c')
+					.from(oc.batchValues([['a']], ['x'], [declared]))
+					.dump().sql,
+			).toBe(
+				`INSERT INTO c (x) SELECT batch.dbsp_insert_0 FROM (SELECT pg_catalog.unnest(CAST($1 AS ${declared}[])) AS x, pg_catalog.unnest(CAST($1 AS ${transport}[])) AS dbsp_insert_0) AS batch`,
+			);
+		},
+	);
+
+	it('keeps an extension type modifier on an insert and on a read', () => {
+		const vec = schema({
+			c: {
+				id: { type: 'integer', primaryKey: true, autoIncrement: true },
+				x: { type: 'string', dbType: 'vector(3)' },
+			},
+		});
+		const oc = createOrm({
+			schema: vec,
+			adapter: createPgCompileOnlyAdapter({ model: vec.model }),
+		});
+		const b = () => oc.batchValues([['[1,2,3]']], ['x'], ['vector(3)']);
+		expect(oc.insert('c').from(b()).dump().sql).toBe(
+			'INSERT INTO c (x) SELECT batch.x FROM (SELECT pg_catalog.unnest(CAST($1 AS vector(3)[])) AS x) AS batch',
+		);
+		expect(oc.from(b()).dump().sql).toBe(
+			'SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS vector(3)[])) AS x) AS batch',
+		);
+	});
+
+	it('numbers a private column past a batch column of the same name', () => {
+		const clash = schema({
+			c: {
+				id: { type: 'integer', primaryKey: true, autoIncrement: true },
+				dbsp_insert_0: { type: 'string', dbType: 'varchar(3)' },
+			},
+		});
+		const oc = createOrm({
+			schema: clash,
+			adapter: createPgCompileOnlyAdapter({ model: clash.model }),
+		});
+		expect(
+			oc
+				.insert('c')
+				.from(oc.batchValues([['abc']], ['dbsp_insert_0'], ['varchar(3)']))
+				.dump().sql,
+		).toBe(
+			'INSERT INTO c (dbsp_insert_0) SELECT batch.dbsp_insert_0_1 FROM (SELECT pg_catalog.unnest(CAST($1 AS varchar(3)[])) AS dbsp_insert_0, pg_catalog.unnest(CAST($1 AS pg_catalog.varchar[])) AS dbsp_insert_0_1) AS batch',
+		);
 	});
 
 	it('keeps the declared casts on a batch read', () => {
@@ -2012,6 +2102,12 @@ describe('batchTransportType reads identifiers as PostgreSQL does (#1280)', () =
 				'app.varchar(3)',
 				'numeric(5,2)',
 				'vector(3)',
+				'nchar(2)',
+				'nchar',
+				'varchar',
+				'bpchar',
+				'varbit',
+				'pg_catalog.varbit',
 			].map(batchTransportType),
 		).toEqual([
 			'pg_catalog.varchar',
@@ -2028,6 +2124,12 @@ describe('batchTransportType reads identifiers as PostgreSQL does (#1280)', () =
 			'app.varchar(3)',
 			'numeric(5,2)',
 			'vector(3)',
+			'pg_catalog.bpchar',
+			'pg_catalog.bpchar',
+			'varchar',
+			'bpchar',
+			'varbit',
+			'pg_catalog.varbit',
 		]);
 	});
 });

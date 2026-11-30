@@ -48,6 +48,7 @@ import {
 	issuedReadPlan,
 } from './adapter-compiler-recursive.js';
 import {
+	batchTransportColumns,
 	compileSelectEnvelope,
 	nestedSelectCompiler,
 } from './adapter-compiler-select.js';
@@ -1916,6 +1917,14 @@ export type PreparedBatchSelect = {
 	readonly rows: number;
 	/** The inserted columns, in the order the body's SELECT lists them. */
 	readonly columns: readonly string[];
+	/**
+	 * The batch columns the insert reads uncut from a private range column
+	 * (`batchTransportColumns`, #1280), by public name.
+	 */
+	readonly transportColumns?: ReadonlyMap<
+		string,
+		{ readonly name: string; readonly type: string }
+	>;
 	/** The compiled `WITH … SELECT` of a CTE source and its parameters (#1212). */
 	readonly cteSource?: {
 		readonly ast: Node;
@@ -2210,7 +2219,16 @@ export function prepareBatchSelect(
 				);
 		}
 	});
-	return { report, rows, columns: insertedColumns };
+	return {
+		report,
+		rows,
+		columns: insertedColumns,
+		transportColumns: batchTransportColumns(
+			bv.columns,
+			bv.types,
+			bv.ordinality,
+		),
+	};
 }
 
 /**
@@ -2378,6 +2396,53 @@ function refuseLockOnCte(
 }
 
 /**
+ * The batch read with each projected column that has a private uncut column
+ * read from it instead. The projection lists the inserted batch columns only
+ * (prepareBatchSelect), as `alias.column` references.
+ */
+function readUncutTransportColumns(
+	selectAst: Node,
+	transportColumns: PreparedBatchSelect['transportColumns'],
+): Node {
+	if (transportColumns === undefined || transportColumns.size === 0)
+		return selectAst;
+	const select = (selectAst as { SelectStmt?: { targetList?: Node[] } })
+		.SelectStmt;
+	if (select?.targetList === undefined)
+		throw new Error('the batch read of an insert has no select list');
+	const targetList = select.targetList.map((target) => {
+		const fields = (
+			target as {
+				ResTarget?: { val?: { ColumnRef?: { fields?: Node[] } } };
+			}
+		).ResTarget?.val?.ColumnRef?.fields;
+		const last = fields?.[fields.length - 1] as
+			| { String?: { sval?: string } }
+			| undefined;
+		const column = last?.String?.sval;
+		const transport =
+			column === undefined ? undefined : transportColumns.get(column);
+		if (fields === undefined || transport === undefined) return target;
+		const resTarget = (target as { ResTarget: Record<string, unknown> })
+			.ResTarget;
+		return {
+			ResTarget: {
+				...resTarget,
+				val: {
+					ColumnRef: {
+						fields: [
+							...fields.slice(0, -1),
+							{ String: { sval: transport.name } },
+						],
+					},
+				},
+			},
+		} as Node;
+	});
+	return { SelectStmt: { ...select, targetList } } as Node;
+}
+
+/**
  * The INSERT of a select-form intent: `INSERT INTO table (columns) <select>`,
  * with an ON CONFLICT clause for an upsert and RETURNING when asked. The
  * clauses after the select number their parameters after it; the bind limit
@@ -2392,9 +2457,10 @@ function compileSelectMutation(
 	const operation = intent.type === 'insert_select' ? 'insert' : 'upsert';
 	// A chain's WITH stays in the source SELECT, out of the conflict clause's
 	// scope: INSERT INTO t (…) WITH … SELECT … (#1212).
-	// The batch arrays travel without type modifiers, so the INSERT's
-	// assignment refuses a value the column cannot hold instead of a cast
-	// shortening it (#1280).
+	// A length-bounded batch column also travels without its length, in a
+	// private range column the INSERT reads, so the assignment refuses a value
+	// the column cannot hold instead of a cast shortening it; the where() keeps
+	// reading the declared cast (#1280).
 	const source =
 		prepared.cteSource ??
 		compileSelectEnvelope(prepared.report as PlanReport, options, {
@@ -2403,9 +2469,12 @@ function compileSelectMutation(
 		});
 	const selectAst =
 		prepared.cteSource?.ast ??
-		requireStatementAst(
-			source as ProjectionEnvelope,
-			`the batch read of ${intent.type}`,
+		readUncutTransportColumns(
+			requireStatementAst(
+				source as ProjectionEnvelope,
+				`the batch read of ${intent.type}`,
+			),
+			prepared.transportColumns,
 		);
 	const ctx = mutationContext(deps, intent.table, MAX_DEPTH_LIMIT);
 	const state = createCompilerState();
