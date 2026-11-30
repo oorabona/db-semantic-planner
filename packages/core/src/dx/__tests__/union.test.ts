@@ -11,7 +11,7 @@
 
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 import { describe, expect, it } from 'vitest';
-import { ExecutionError } from '../errors.js';
+import { ExecutionError, InvalidOperationError } from '../errors.js';
 import { createOrm } from '../orm.js';
 import { QueryBuilderImpl } from '../query-builder.js';
 import { ref, schema, schemaToModelIR } from '../schema.js';
@@ -325,36 +325,76 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 		);
 	});
 
+	// The class, the method it names and the reason of an InvalidOperationError.
+	const refusal = (call: () => unknown) => {
+		try {
+			call();
+		} catch (error) {
+			expect(error).toBeInstanceOf(InvalidOperationError);
+			const { operation, reason } = error as InvalidOperationError;
+			return { operation, reason };
+		}
+		throw new Error('expected a refusal');
+	};
+
 	it('refuses the three methods when the adapter lacks supportsSetOperationTail (AC-18)', () => {
-		const s = () =>
-			orm
-				.select('employees')
-				.columns(['id'])
-				.unionAll(orm.select('employees').columns(['id']));
-		const message =
+		const reason =
 			'ordering, limiting or offsetting a set operation is not supported by this adapter; it does not declare supportsSetOperationTail';
-		expect(() => s().orderBy('id')).toThrow(message);
-		expect(() => s().limit(1)).toThrow(message);
-		expect(() => s().offset(1)).toThrow(message);
+		const base = createMockAdapter();
+		for (const adapter of [
+			base,
+			{
+				...base,
+				capabilities: { ...base.capabilities, supportsSetOperationTail: false },
+			},
+		]) {
+			const o = createOrm({ schema: testSchema, adapter });
+			const s = () =>
+				o
+					.select('employees')
+					.columns(['id'])
+					.unionAll(o.select('employees').columns(['id']));
+			expect(refusal(() => s().orderBy('id'))).toEqual({
+				operation: 'orderBy',
+				reason,
+			});
+			expect(refusal(() => s().limit(1))).toEqual({
+				operation: 'limit',
+				reason,
+			});
+			expect(refusal(() => s().offset(1))).toEqual({
+				operation: 'offset',
+				reason,
+			});
+		}
 	});
 
 	it('refuses invalid builder input (RF-3)', () => {
 		const s = () => arm().unionAll(arm());
-		const cases: [() => unknown, string][] = [
+		const cases: [() => unknown, string, string][] = [
+			[
+				() => s().orderBy(Array(1)),
+				'orderBy',
+				'a set operation is ordered by the name of an output column of its first query',
+			],
 			[
 				() => s().orderBy([]),
+				'orderBy',
 				'a set operation is ordered by an output column name, or a non-empty list',
 			],
 			[
 				() => s().orderBy(''),
+				'orderBy',
 				'a set operation is ordered by the name of an output column of its first query',
 			],
 			[
 				() => s().orderBy([{ column: 1 as never }]),
+				'orderBy',
 				'a set operation is ordered by the name of an output column of its first query',
 			],
 			[
 				() => s().orderBy(compilableOrm.tables.employees.id as never, 'desc'),
+				'orderBy',
 				'column refs and expressions are not accepted',
 			],
 			[
@@ -363,6 +403,7 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 						[{ column: 'id' }],
 						'desc',
 					),
+				'orderBy',
 				'a list of keys carries its direction and nulls in each entry',
 			],
 			[
@@ -372,11 +413,24 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 						undefined,
 						{ nulls: 'first' },
 					),
+				'orderBy',
 				'a list of keys carries its direction and nulls in each entry',
 			],
-			[() => s().limit(-1), 'Invalid limit'],
-			[() => s().offset(1.5), 'offset must be a non-negative safe integer'],
+			[
+				() => s().limit(-1),
+				'limit',
+				'limit must be a non-negative safe integer',
+			],
+			[
+				() => s().offset(1.5),
+				'offset',
+				'offset must be a non-negative safe integer',
+			],
 		];
-		for (const [call, message] of cases) expect(call).toThrow(message);
+		for (const [call, operation, reason] of cases) {
+			const refused = refusal(call);
+			expect(refused.operation).toBe(operation);
+			expect(refused.reason).toContain(reason);
+		}
 	});
 });

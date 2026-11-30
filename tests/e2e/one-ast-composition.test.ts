@@ -233,7 +233,10 @@ describe('ordering, limiting and offsetting a set operation on PostgreSQL (#271)
 			.orderBy('line', 'desc')
 			.first();
 		expect(highest).toEqual({ id: 6, path: 'p2', line: 9 });
+		expect(sqls).toHaveLength(2);
 		expect(sqls[1]?.endsWith('ORDER BY line DESC')).toBe(true);
+		// first() reads the ordered rows as asked: no LIMIT in either arm.
+		for (const sql of sqls) expect(sql).not.toContain('LIMIT');
 	});
 
 	it("passes the ordered set operation's SQL to afterQuery (#271)", async () => {
@@ -250,6 +253,16 @@ describe('ordering, limiting and offsetting a set operation on PostgreSQL (#271)
 			.all();
 		expect(sqls).toHaveLength(1);
 		expect(sqls[0]?.endsWith('ORDER BY line DESC LIMIT 2')).toBe(true);
+		const paged = arm(orm, true)
+			.unionAll(arm(orm, false))
+			.orderBy('line', 'desc')
+			.limit(2)
+			.offset(1);
+		expect((await paged.all()).map((row) => row.line)).toEqual([5, 2]);
+		expect((await paged.first())?.line).toBe(5);
+		expect(sqls).toHaveLength(3);
+		for (const sql of sqls.slice(1))
+			expect(sql.endsWith('ORDER BY line DESC LIMIT 2 OFFSET 1')).toBe(true);
 	});
 
 	it('orders by an aliased expression of the first arm, whatever the second arm calls that column (#271)', async () => {

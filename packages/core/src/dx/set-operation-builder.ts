@@ -216,7 +216,8 @@ export class SetOperationBuilderImpl<TResult = unknown>
 				'orderBy',
 				'a set operation is ordered by an output column name, or a non-empty list of { column, direction?, nulls? }',
 			);
-		const keys = specs.map((spec) => {
+		// Array.from visits the holes of a sparse list, so they are refused too.
+		const keys = Array.from(specs, (spec) => {
 			if (typeof spec?.column !== 'string' || spec.column === '')
 				throw new InvalidOperationError(
 					'orderBy',

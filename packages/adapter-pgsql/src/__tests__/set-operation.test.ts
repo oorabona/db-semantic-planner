@@ -926,6 +926,12 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 		expect(a().exceptAll(a()).orderBy('id').offset(1).dump().sql).toBe(
 			'SELECT marks.id FROM marks EXCEPT ALL SELECT marks.id FROM marks ORDER BY id ASC OFFSET 1',
 		);
+		expect(a().intersect(a()).orderBy('id').limit(2).offset(1).dump().sql).toBe(
+			'SELECT marks.id FROM marks INTERSECT SELECT marks.id FROM marks ORDER BY id ASC LIMIT 2 OFFSET 1',
+		);
+		expect(a().exceptAll(a()).orderBy('id').limit(2).offset(1).dump().sql).toBe(
+			'SELECT marks.id FROM marks EXCEPT ALL SELECT marks.id FROM marks ORDER BY id ASC LIMIT 2 OFFSET 1',
+		);
 		expect(
 			adapter.compileSetOperation(
 				{
@@ -958,6 +964,14 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 				.dump().sql,
 		).toBe(
 			'SELECT marks.id, lower(marks.path) AS lname FROM marks UNION ALL SELECT marks.id, marks.path FROM marks ORDER BY lname ASC',
+		);
+		expect(
+			marks(['id', cast(exprRef('marks.path'), 'text')])
+				.unionAll(marks(['id', 'path']))
+				.orderBy('path')
+				.dump().sql,
+		).toBe(
+			'SELECT marks.id, CAST(marks.path AS text) AS path FROM marks UNION ALL SELECT marks.id, marks.path FROM marks ORDER BY path ASC',
 		);
 	});
 
@@ -1010,6 +1024,15 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 			.orderBy('filePath');
 		expect(snake.compileSetOperation(folded.intent, db.model).sql).toBe(
 			'SELECT marks.file_path, lower(marks.path) FROM marks UNION ALL SELECT marks.file_path, marks.path FROM marks ORDER BY file_path ASC',
+		);
+		const nested = snakeOrm
+			.select('marks')
+			.columns(['filePath', fn('lower', exprRef('marks.path'))])
+			.unionAll(snakeOrm.select('marks').columns(['filePath', 'path']))
+			.unionAll(snakeOrm.select('marks').columns(['filePath', 'path']))
+			.orderBy('filePath');
+		expect(snake.compileSetOperation(nested.intent, db.model).sql).toBe(
+			'(SELECT marks.file_path, lower(marks.path) FROM marks UNION ALL SELECT marks.file_path, marks.path FROM marks) UNION ALL SELECT marks.file_path, marks.path FROM marks ORDER BY file_path ASC',
 		);
 	});
 
@@ -1069,6 +1092,28 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 		const expected = `SELECT marks.id, marks.path AS "${long}" FROM marks UNION ALL SELECT marks.id, marks.path AS "${long}" FROM marks ORDER BY "${returned}" ASC`;
 		expect(m.unionAll(m).orderBy(long).dump().sql).toBe(expected);
 		expect(m.unionAll(m).orderBy(returned).dump().sql).toBe(expected);
+		const alias = `report_${'x'.repeat(60)}`;
+		const result = compile(
+			`marks | select id | bind v\nv | select id as ${alias} | union (marks | select id)`,
+			db.model,
+		);
+		if (!result.success || !result.ast)
+			throw new Error(result.errors[0]?.message);
+		const ast = result.ast as CompiledNqlQuery;
+		expect(
+			adapter.compile(
+				{
+					...ast,
+					setOperation: {
+						...(ast.setOperation as SetOperationIntent),
+						orderBy: [{ field: alias, direction: 'asc' }],
+					},
+				},
+				{ model: db.model },
+			).sql,
+		).toBe(
+			`WITH v AS (SELECT marks.id FROM marks) SELECT v.id AS ${alias} FROM v UNION SELECT marks.id FROM marks ORDER BY report_${'x'.repeat(56)} ASC`,
+		);
 	});
 
 	it('puts the WITH of an NQL binding first and the tail last (AC-16)', () => {
@@ -1213,6 +1258,17 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 				'Invalid set operation orderBy: a key is an output column name, not an expression.',
 			],
 		];
+		const opaque = { toString: null } as never;
+		cases.push(
+			[
+				{ orderBy: [{ field: 'id', direction: opaque }] },
+				"Invalid set operation orderBy: 'id' has direction of type object; use 'asc' or 'desc'.",
+			],
+			[
+				{ orderBy: [{ field: 'id', direction: 'asc', nulls: opaque }] },
+				"Invalid set operation orderBy: 'id' has nulls of type object; use 'first' or 'last'.",
+			],
+		);
 		for (const [fields, message] of cases)
 			expect(() => direct(fields)).toThrow(message);
 		expect(() =>

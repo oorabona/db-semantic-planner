@@ -19,7 +19,6 @@ import { deparseQuoted } from './deparse.js';
 import {
 	foldPositionalUnion,
 	type ProjectionEnvelope,
-	preserveOneToOne,
 } from './projection-envelope.js';
 import { assertRelationalOutput } from './relational-output.js';
 import {
@@ -72,29 +71,22 @@ export function compileSetOperationEnvelope(
 		),
 	);
 	const parameters = [...left.parameters, ...right.parameters];
-
-	const merged = foldPositionalUnion([left, right], {
-		sql: deparseQuoted(ast),
-		parameters,
-		ast,
-		reason: 'set-operation-positional-merge',
-	});
 	// The first query's own outputs: positional folding may drop the merged
 	// projection, never the names and provenance of the first query.
 	const first = firstQueryOf.get(left) ?? left;
-	const result =
+	const statement =
 		intent.orderBy === undefined &&
 		intent.limit === undefined &&
 		intent.offset === undefined
-			? merged
-			: (() => {
-					const ordered = orderedStatement(intent, first, ast);
-					return preserveOneToOne(merged, {
-						sql: deparseQuoted(ordered),
-						parameters,
-						ast: ordered,
-					});
-				})();
+			? ast
+			: orderedStatement(intent, first, ast);
+
+	const result = foldPositionalUnion([left, right], {
+		sql: deparseQuoted(statement),
+		parameters,
+		ast: statement,
+		reason: 'set-operation-positional-merge',
+	});
 	firstQueryOf.set(result, first);
 	return result;
 }
@@ -141,7 +133,7 @@ function orderedStatement(
 			);
 		if (key.direction !== 'asc' && key.direction !== 'desc')
 			throw new Error(
-				`Invalid set operation orderBy: '${key.field}' has direction '${String(key.direction)}'; use 'asc' or 'desc'.`,
+				`Invalid set operation orderBy: '${key.field}' has direction ${shown(key.direction)}; use 'asc' or 'desc'.`,
 			);
 		if (
 			key.nulls !== undefined &&
@@ -149,16 +141,17 @@ function orderedStatement(
 			key.nulls !== 'last'
 		)
 			throw new Error(
-				`Invalid set operation orderBy: '${key.field}' has nulls '${String(key.nulls)}'; use 'first' or 'last'.`,
+				`Invalid set operation orderBy: '${key.field}' has nulls ${shown(key.nulls)}; use 'first' or 'last'.`,
 			);
 	}
 	const statement = (ast as { SelectStmt: Record<string, unknown> }).SelectStmt;
-	const targets = firstQueryTargets(ast);
+	const written =
+		intent.orderBy === undefined ? new Set<string>() : writtenNames(ast);
 	const sortClause = (intent.orderBy ?? []).map((key) =>
 		sortBy(
 			{
 				ColumnRef: {
-					fields: [{ String: { sval: orderKey(key.field, first, targets) } }],
+					fields: [{ String: { sval: orderKey(key.field, first, written) } }],
 				},
 			},
 			key.direction === 'desc' ? 'DESC' : 'ASC',
@@ -184,28 +177,23 @@ function orderedStatement(
 	} as Node;
 }
 
-/** The target list of the first query a set operation reads. */
-function firstQueryTargets(ast: Node): readonly Record<string, unknown>[] {
-	let statement = (ast as { SelectStmt?: Record<string, unknown> }).SelectStmt;
-	while (statement?.op !== undefined && statement.op !== 'SETOP_NONE')
-		statement = statement.larg as Record<string, unknown> | undefined;
-	const targets = statement?.targetList;
-	return Array.isArray(targets) ? targets : [];
+/** A value in an error message, without converting an object to a string. */
+function shown(value: unknown): string {
+	return typeof value === 'string' ? `'${value}'` : `of type ${typeof value}`;
 }
 
 /**
- * The name the combined result returns for `field`: a name the first query
- * writes in its SQL targets, an alias or a column reference. Nothing is read
- * through `*`, and no name the database would choose is predicted. A public
- * key maps to a written name through the compiled projection. A name written
- * twice, or also returned by a target nobody named, is left to PostgreSQL,
- * which refuses the statement as ambiguous.
+ * The names the first query of a set operation writes in its SQL targets, at
+ * their returned length: an alias, or the last field of a column reference.
+ * A `*` and an unaliased expression write no name.
  */
-function orderKey(
-	field: string,
-	first: ProjectionEnvelope,
-	targets: readonly Record<string, unknown>[],
-): string {
+function writtenNames(ast: Node): ReadonlySet<string> {
+	let statement = (ast as { SelectStmt?: Record<string, unknown> }).SelectStmt;
+	while (statement?.op !== undefined && statement.op !== 'SETOP_NONE')
+		statement = statement.larg as Record<string, unknown> | undefined;
+	const targets = Array.isArray(statement?.targetList)
+		? (statement.targetList as readonly Record<string, unknown>[])
+		: [];
 	const written = new Set<string>();
 	for (const target of targets) {
 		const resTarget = target.ResTarget as
@@ -220,16 +208,34 @@ function orderKey(
 			| undefined;
 		if (typeof last?.String?.sval === 'string') written.add(last.String.sval);
 	}
+	return written;
+}
+
+/**
+ * The name the combined result returns for `field`: a name the first query
+ * writes in its SQL targets, an alias or a column reference. Nothing is read
+ * through `*`, and no name the database would choose is predicted. A public
+ * key maps to a written name through the compiled projection. A name written
+ * twice, or also returned by a target nobody named, is left to PostgreSQL,
+ * which refuses the statement as ambiguous.
+ */
+function orderKey(
+	field: string,
+	first: ProjectionEnvelope,
+	written: ReadonlySet<string>,
+): string {
 	if (written.has(field)) return field;
 	const projection = first.projection;
 	const mapped =
 		projection.kind === 'known'
-			? [...projection.outputs]
-					.filter(
-						([name, output]) =>
-							output.logicalKey === field && written.has(name),
-					)
-					.map(([name]) => name)
+			? [
+					...new Set(
+						[...projection.outputs]
+							.filter(([, output]) => output.logicalKey === field)
+							.map(([name]) => truncateIdentifier(name, 63))
+							.filter((name) => written.has(name)),
+					),
+				]
 			: [];
 	if (mapped.length === 1 && mapped[0] !== undefined) return mapped[0];
 	throw new Error(

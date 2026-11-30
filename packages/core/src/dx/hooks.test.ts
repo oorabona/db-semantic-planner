@@ -3405,13 +3405,17 @@ describe('Statement read hooks', () => {
 		const log: string[] = [];
 		const statements: unknown[] = [];
 		const sqls: unknown[] = [];
+		const after: unknown[] = [];
 		const hooks = recording(log)
 			.beforeQuery((ctx) => {
 				statements.push(ctx.statement);
 				sqls.push(ctx.sql);
 				return ctx;
 			})
-			.afterQuery(() => [{ id: 42 }, { id: 43 }] as never);
+			.afterQuery((ctx) => {
+				after.push({ resultType: ctx.resultType, statement: ctx.statement });
+				return [{ id: 42 }, { id: 43 }] as never;
+			});
 		const base = statementAdapter('A', log, () => [{ id: 1 }, { id: 2 }]);
 		const adapter = {
 			...base,
@@ -3446,6 +3450,18 @@ describe('Statement read hooks', () => {
 			});
 		// beforeQuery runs before compilation: no SQL yet.
 		expect(sqls).toEqual([undefined, undefined]);
+		// The transforming afterQuery runs once per read and sees the tail.
+		const statement = {
+			kind: 'setOperation',
+			orderBy: [{ field: 'id', direction: 'desc' }],
+			limit: 2,
+			offset: 1,
+		};
+		expect(after).toMatchObject([
+			{ resultType: 'first', statement },
+			{ resultType: 'all', statement },
+		]);
+		expect(after).toHaveLength(2);
 	});
 
 	it('keeps a correlation id', async () => {
