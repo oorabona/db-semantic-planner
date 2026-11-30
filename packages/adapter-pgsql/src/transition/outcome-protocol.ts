@@ -2008,7 +2008,7 @@ async function openPgOutcomeClaimOnSession(
 			return refusal(
 				lock.kind === 'busy'
 					? `ledger advisory lock is busy for ${lock.ledger.scope}${lock.ledger.schema ? ` ${lock.ledger.schema}` : ''}`
-					: detail(lock.error),
+					: pgLedgerLockFailureDetail(lock),
 			);
 		}
 		await checkpoint(request.observer, 'post-lock-integrity-before-append');
@@ -3281,7 +3281,7 @@ async function recoverPgOutcomeClaimOnSession(
 			return refusal(
 				lock.kind === 'busy'
 					? 'ledger advisory lock is busy'
-					: detail(lock.error),
+					: pgLedgerLockFailureDetail(lock),
 			);
 		}
 		let postLockEvidence: PostLockAdmissionEvidence;
