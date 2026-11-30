@@ -546,12 +546,8 @@ function mutationValuePreparer(
 	const writeJsonArray = jsonArrayWriter(deps, table, operation);
 	let jsonArrayInValues = false;
 	const valueScope = () => {
-		const allocator = new RangeAllocator(
-			[],
-			sourceClassifier(deps.bindingNames, deps.scope),
-		);
-		// The mutation target is the declared table, whatever is bound in scope.
-		const root = allocator.bind(table, table, 'query', 'declared');
+		const allocator = new RangeAllocator();
+		const root = allocator.bind(table, table);
 		for (const name of [
 			...(deps.bindingNames ?? []),
 			...(deps.scope?.bindings.keys() ?? []),
@@ -1165,12 +1161,8 @@ function resolvedMutationWhere(
 	deps: AdapterCompilerDeps,
 ): ((ctx: CompilerContext, state: CompilerState) => Node) | undefined {
 	if (!where) return undefined;
-	const allocator = new RangeAllocator(
-		[],
-		sourceClassifier(deps.bindingNames, deps.scope),
-	);
-	// The mutation target is the declared table, whatever is bound in scope.
-	const root = allocator.bind(table, table, 'query', 'declared');
+	const allocator = new RangeAllocator();
+	const root = allocator.bind(table, table);
 	// Generated subquery aliases must not capture a NQL binding in scope.
 	for (const name of [
 		...(deps.bindingNames ?? []),
