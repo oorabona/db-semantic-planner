@@ -609,19 +609,28 @@ export async function runGeneratorPlan(input: {
 		);
 		if (blocking)
 			throw new Error(`generator planning refuses ${blocking.details}`);
-		// A validation acts on an existing constraint: only one the ledger manages.
+		// A foreign-key validation acts on an existing constraint: only one the ledger manages.
 		for (const change of executableDiff.changes) {
-			if (change.kind !== 'validate_constraint') continue;
-			const address = addressForChange({ change, database, schema });
-			const projection = projectLedgerChain(
-				await readPgLedgerAddressChain(
-					pool,
-					{ scope: 'schema', schema },
-					address,
-				),
-			);
 			if (
-				projection.kind !== 'projected-ledger-chain' ||
+				change.kind !== 'validate_constraint' ||
+				change.meta?.fk === undefined
+			)
+				continue;
+			const address = addressForChange({ change, database, schema });
+			const chain = await readPgLedgerAddressChain(
+				pool,
+				{ scope: 'schema', schema },
+				address,
+			).catch((error: unknown) => {
+				// A schema without a ledger (undefined table) manages nothing.
+				if ((error as { readonly code?: unknown }).code === '42P01')
+					return undefined;
+				throw error;
+			});
+			const projection =
+				chain === undefined ? undefined : projectLedgerChain(chain);
+			if (
+				projection?.kind !== 'projected-ledger-chain' ||
 				projection.stableState !== 'managed'
 			)
 				throw new Error(

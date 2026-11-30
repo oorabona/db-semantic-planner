@@ -5953,5 +5953,12 @@ describe('live foreign-key facts and matches', () => {
 				liveForeignKeyFacts: [],
 			}),
 		).toThrow(message);
+		// The table does not exist yet: the declaration refuses all the same.
+		expect(() =>
+			compareSchemata(declared, makeModel([parent]), {
+				schema: 'app',
+				liveForeignKeyFacts: [],
+			}),
+		).toThrow(message);
 	});
 });

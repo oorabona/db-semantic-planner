@@ -1006,69 +1006,109 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 
 			await foreignKeyTables(schema, 'valid');
 			let seen = 0;
-			await expect(
-				converge(schema, async () => {
-					seen += 1;
-					if (seen === reads) await switchToNotEnforced(schema);
-				}),
-			).rejects.toMatchObject({ refusal: 'adoption-refused' });
+			const refused = await converge(schema, async () => {
+				seen += 1;
+				if (seen === reads) await switchToNotEnforced(schema);
+			}).catch((error: unknown) => error);
+			expect(refused).toMatchObject({ refusal: 'adoption-refused' });
+			// Planning would refuse with the diagnostic among its changes; the claimed check refuses with the plan's.
+			expect(
+				(refused as { changes: readonly { kind: string }[] }).changes.map(
+					(change) => change.kind,
+				),
+			).not.toContain('foreign_key_not_enforced');
 			await expect(adoptEvents(schema, 'orders')).resolves.toBe(0);
 		});
 
-		it('refuses through the fallback adoption check on the claimed session of a one-connection pool', async () => {
-			const { database: databaseId, schemas: names } = await fixture();
+		it('adopts, then refuses after a switch, through the fallback adoption check on the claimed session of a one-connection pool', async () => {
+			const control = unique('unit13');
+			const { database: databaseId, schemas: names } = await fixture(
+				unique('unit13'),
+				control,
+			);
 			const schema = names[0]!;
-			await foreignKeyTables(schema, 'valid');
-			const schemaFile = await adoptionForeignKeySchemaFile({
-				childHasForeignKey: true,
-			});
-			const planned = await runGeneratorPlan({
-				db: process.env.DATABASE_URL!,
-				schema,
+			// A camelCase declaration under snake_case: the fallback names the recorded shape with the plan's casing.
+			const schemaFile = `${process.cwd()}/.unit13-${unique('fallback-casing')}.mjs`;
+			await writeFile(
 				schemaFile,
-			});
-			generatorSchemaFiles.set(planned, schemaFile);
-			const reviewed = generatorPlan(planned);
-			const ordersClaim =
-				reviewed.plan.steps.findIndex(
-					(step) =>
-						(step as { address?: { name?: string } }).address?.name ===
-						'orders',
-				) + 1;
-			const runPool = new pg.Pool({
-				connectionString: process.env.DATABASE_URL,
-				max: 1,
-			});
-			let reached = 0;
-			try {
-				const result = await executeGeneratorPlan({
-					pool: runPool,
-					plan: reviewed.plan,
-					planDigest: reviewed.planDigest,
-					schema,
-					run: lockPgJournalRun(
-						mintDurablyLoadedRun({
-							runId: reviewed.runId,
-							planDigest: reviewed.planDigest,
-							targetContextDigest: `fallback:${schema}`,
-							databaseId,
-							coreVersion: 'fallback-e2e',
-							startedAt: '2026-11-30T00:00:00.000Z',
-							replayability: 'replayable',
-						}),
-					),
-					runId: reviewed.runId,
-					recordAttempt: async () => undefined,
-					observer: async (point) => {
-						if (point !== 'post-lock-integrity-before-append') return;
-						reached += 1;
-						if (reached === ordersClaim) await switchToNotEnforced(schema);
-					},
+				[
+					"import { ref, schema } from '@dbsp/core';",
+					"export const dbCasing = 'snake_case';",
+					'export default schema(',
+					'  {',
+					"    customers: { id: { type: 'integer', primaryKey: true } },",
+					"    orders: { id: { type: 'integer', primaryKey: true }, customerId: ref('customers', { nullable: true }) },",
+					'  },',
+					'  { customers: { adopt: true }, orders: { adopt: true } },',
+					');',
+					'',
+				].join('\n'),
+				'utf8',
+			);
+			schemaFiles.push(schemaFile);
+			/** Runs the reviewed plan with no verifier on a one-connection pool; `switchAt` names the claim to switch at. */
+			const fallbackRun = async (target: string, switchAt: boolean) => {
+				await foreignKeyTables(target, 'valid');
+				const planned = await runGeneratorPlan({
+					db: process.env.DATABASE_URL!,
+					schema: target,
+					schemaFile,
 				});
-				expect(result).toMatchObject({ outcome: 'adoption-refused' });
-			} finally {
-				await runPool.end();
-			}
+				generatorSchemaFiles.set(planned, schemaFile);
+				const reviewed = generatorPlan(planned);
+				const ordersClaim =
+					reviewed.plan.steps.findIndex(
+						(step) =>
+							(step as { address?: { name?: string } }).address?.name ===
+							'orders',
+					) + 1;
+				expect(ordersClaim).toBeGreaterThan(0);
+				const runPool = new pg.Pool({
+					connectionString: process.env.DATABASE_URL,
+					max: 1,
+				});
+				let reached = 0;
+				try {
+					const result = await executeGeneratorPlan({
+						pool: runPool,
+						plan: reviewed.plan,
+						planDigest: reviewed.planDigest,
+						schema: target,
+						dbCasing: 'snake_case',
+						run: lockPgJournalRun(
+							mintDurablyLoadedRun({
+								runId: reviewed.runId,
+								planDigest: reviewed.planDigest,
+								targetContextDigest: `fallback:${target}`,
+								databaseId,
+								coreVersion: 'fallback-e2e',
+								startedAt: '2026-11-30T00:00:00.000Z',
+								replayability: 'replayable',
+							}),
+						),
+						runId: reviewed.runId,
+						recordAttempt: async () => undefined,
+						observer: async (point) => {
+							if (point !== 'post-lock-integrity-before-append') return;
+							reached += 1;
+							if (switchAt && reached === ordersClaim)
+								await switchToNotEnforced(target);
+						},
+					});
+					expect(reached).toBeGreaterThanOrEqual(ordersClaim);
+					return result;
+				} finally {
+					await runPool.end();
+				}
+			};
+
+			await expect(fallbackRun(control, false)).resolves.toMatchObject({
+				outcome: 'completed',
+			});
+			await expect(adoptEvents(control, 'orders')).resolves.toBe(1);
+			await expect(fallbackRun(schema, true)).resolves.toMatchObject({
+				outcome: 'adoption-refused',
+			});
 			await expect(adoptEvents(schema, 'orders')).resolves.toBe(0);
 		});
 	});

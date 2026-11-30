@@ -85,10 +85,12 @@ export {
 	type ChangeKind,
 	type DiffSummary,
 	ExpressionCanonicalizationUnavailableError,
+	type LiveForeignKeyFact,
 	type ReferencedKeyKind,
 	type ReferencedKeyRemovalConflict,
 	ReferencedKeyRemovalError,
 	type SchemaChange,
 	type SchemaDiff,
+	type SchemaDiffMatches,
 } from './schema-diff.js';
 export { mapColumnType, mapOnDeleteAction } from './type-mapping.js';

@@ -5,7 +5,6 @@
  */
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { escapeDiagnosticText } from '@dbsp/adapter-pgsql';
 import { convergePg } from '@dbsp/adapter-pgsql/internal';
 import { ModelIRImpl } from '@dbsp/core';
 import type { ForeignKeyIR, TableIR } from '@dbsp/types';
@@ -395,7 +394,11 @@ describe('live foreign-key facts through the CLI', {
 		});
 		const text = verify(prepared, false);
 		expect(text.status, text.output).toBe(1);
-		expect(text.stdout).toContain(escapeDiagnosticText(details));
+		// Text output escapes the backslash; the JSON message above is exact.
+		const escaped = 'renamed "fk\\\\';
+		expect(text.stdout).toContain(
+			`foreign key ${escaped} on fk_child: it is named ${escaped}, not ${DECLARED}; rename it with ALTER TABLE ${child(prepared)} RENAME CONSTRAINT "renamed ""fk\\\\" TO ${quoteIdent(DECLARED)}`,
+		);
 		expect(text.stdout).not.toContain(details);
 
 		const refused = apply(prepared);
@@ -512,6 +515,45 @@ export default schema(
 		]);
 		expect(replaced.status, replaced.output).toBe(0);
 		expect(json(replaced)).toMatchObject({ outcome: 'completed' });
+	});
+
+	it('refuses to validate a foreign key in a schema that has no ledger', async () => {
+		const prepared = await fixtures.prepared('');
+		await sql(
+			prepared,
+			`DROP SCHEMA ${quoteIdent(prepared.schema)} CASCADE; CREATE SCHEMA ${quoteIdent(prepared.schema)}; CREATE TABLE ${quoteIdent(prepared.schema)}.fk_parent (id integer PRIMARY KEY); CREATE TABLE ${child(prepared)} (id integer PRIMARY KEY, parent_id integer, other_id integer); CREATE INDEX fk_child_parent_id_index ON ${child(prepared)} (parent_id); CREATE INDEX fk_child_other_id_index ON ${child(prepared)} (other_id); ALTER TABLE ${child(prepared)} ADD CONSTRAINT ${quoteIdent(DECLARED)} FOREIGN KEY (parent_id) REFERENCES ${quoteIdent(prepared.schema)}.fk_parent (id) NOT VALID`,
+		);
+		await declare(prepared, [parentTable, childTable([toParent('parent_id')])]);
+		const applied = apply(prepared);
+		expect(applied.status, applied.output).toBe(29);
+		expect(json(applied)).toEqual({
+			outcome: 'apply-failed',
+			error: `generator planning refuses validate_constraint for foreign key ${DECLARED} on fk_child: dbsp does not manage it`,
+		});
+	});
+
+	it('validates a NOT VALID CHECK as before, without the foreign-key ledger gate', async () => {
+		const prepared = await fixtures.prepared('');
+		await declare(prepared, [parentTable, childTable([])]);
+		migrate(prepared);
+		await sql(
+			prepared,
+			`ALTER TABLE ${child(prepared)} ADD CONSTRAINT child_id_positive CHECK (id > 0) NOT VALID`,
+		);
+		await declare(prepared, [
+			parentTable,
+			childTable([], {
+				checkConstraints: [{ name: 'child_id_positive', expression: 'id > 0' }],
+			}),
+		]);
+		const applied = apply(prepared);
+		expect(applied.status, applied.output).toBe(0);
+		expect(json(applied)).toMatchObject({ outcome: 'completed' });
+		const check = await prepared.pool.query(
+			`SELECT convalidated FROM pg_catalog.pg_constraint WHERE conrelid = $1::regclass AND conname = 'child_id_positive'`,
+			[`${prepared.schema}.fk_child`],
+		);
+		expect(check.rows).toEqual([{ convalidated: true }]);
 	});
 
 	describe('NOT ENFORCED', () => {

@@ -83,7 +83,7 @@ export interface IntrospectedModelIR extends ModelIR {
 	/**
 	 * The live foreign keys' catalogue facts (name, validity, enforcement), read by the same statement as the IR and
 	 * kept beside it; one entry per root constraint of the schema, in catalogue order, before table filters. Always
-	 * filled by this introspection; a live comparison refuses a model without it.
+	 * filled by this introspection; a live comparison refuses any live foreign key it examines without its fact.
 	 */
 	readonly foreignKeyFacts?: readonly PgLiveForeignKeyFact[];
 }
@@ -465,7 +465,7 @@ async function queryAllCatalogs(
 			   CASE WHEN c.condeferrable THEN 'YES' ELSE 'NO' END AS is_deferrable,
 			   CASE WHEN c.condeferred THEN 'YES' ELSE 'NO' END AS initially_deferred,
 			   NOT c.convalidated AS not_valid,
-			   COALESCE((to_jsonb(c) ->> 'conenforced')::boolean, true) AS enforced
+			   COALESCE((pg_catalog.to_jsonb(c) ->> 'conenforced')::boolean, true) AS enforced
 			 FROM pg_constraint c
 			 JOIN pg_class source_rel ON source_rel.oid = c.conrelid
 			 JOIN pg_namespace source_ns ON source_ns.oid = source_rel.relnamespace

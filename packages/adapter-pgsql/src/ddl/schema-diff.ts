@@ -142,8 +142,9 @@ export interface SchemaDiff {
 	readonly hasDestructive: boolean;
 	readonly summary: DiffSummary;
 	/**
-	 * What a live comparison consumed: the live foreign key and index each declaration matched, with the live foreign
-	 * key's catalogue facts. Absent on a hand-built diff; no decision depends on reading it.
+	 * What the comparison consumed: the live foreign key and index each declaration matched. A pair carries the live
+	 * foreign key's catalogue facts (`liveFacts`) only in a live comparison. Absent on a hand-built diff; no decision
+	 * depends on reading it.
 	 */
 	readonly matches?: SchemaDiffMatches;
 }
@@ -378,6 +379,15 @@ export function compareSchemata(
 		);
 	}
 
+	// One key per declared foreign key, whether its table is created or compared.
+	for (const schemaTable of schemaTables.values())
+		declaredForeignKeysByKey(schemaTable, options?.schema);
+	// Each table reads its own facts, grouped once.
+	const liveFactsByTable =
+		options?.liveForeignKeyFacts === undefined
+			? undefined
+			: groupFacts(options.liveForeignKeyFacts, (fact) => fact.table);
+
 	// 1. Tables that exist in schema but not in DB → create_table
 	for (const [name, schemaTable] of schemaTables) {
 		const readdress = declaredReaddresses.get(name);
@@ -542,7 +552,9 @@ export function compareSchemata(
 			changes,
 			options?.schema,
 			fkMatches,
-			options?.liveForeignKeyFacts,
+			liveFactsByTable === undefined
+				? undefined
+				: (liveFactsByTable.get(name) ?? []),
 		);
 		compareIndexes(schemaTable, dbTable, changes, indexMatches);
 		if (supportsCheckConstraints) {
@@ -1190,38 +1202,23 @@ function compareForeignKeys(
 	}[],
 	liveFacts: readonly LiveForeignKeyFact[] | undefined,
 ): void {
-	const schemaFKs = schema.foreignKeys;
 	const dbFKs = db.foreignKeys;
 
-	const schemaFKMap = new Map<string, ForeignKeyIR>();
-	for (const fk of schemaFKs) {
-		const key = fkKey(fk, comparedSchema);
-		const earlier = schemaFKMap.get(key);
-		// One key per declaration: a second one would silently hide the first.
-		if (earlier !== undefined)
-			throw new Error(
-				`schema comparison refuses table ${schema.name}: foreign keys ${earlier.name ?? `(${earlier.columns.join(', ')})`} and ${fk.name ?? `(${fk.columns.join(', ')})`} declare the same columns and reference`,
-			);
-		schemaFKMap.set(key, fk);
-	}
+	const schemaFKMap = declaredForeignKeysByKey(schema, comparedSchema);
 	// Facts bind to live occurrences before the map keeps one occurrence per key: both follow the catalogue order.
-	const tableFacts = (liveFacts ?? []).filter((fact) => fact.table === db.name);
-	const usedFacts = new Set<LiveForeignKeyFact>();
+	const unusedFacts = groupFacts(liveFacts ?? [], (fact) =>
+		fkKey(
+			{ columns: fact.columns, references: fact.references },
+			comparedSchema,
+		),
+	);
 	const dbFKMap = new Map<
 		string,
 		{ readonly fk: ForeignKeyIR; readonly facts?: LiveForeignKeyFact }
 	>();
 	for (const fk of dbFKs) {
 		const key = fkKey(fk, comparedSchema);
-		const facts = tableFacts.find(
-			(fact) =>
-				!usedFacts.has(fact) &&
-				fkKey(
-					{ columns: fact.columns, references: fact.references },
-					comparedSchema,
-				) === key,
-		);
-		if (facts !== undefined) usedFacts.add(facts);
+		const facts = unusedFacts.get(key)?.shift();
 		dbFKMap.set(key, facts === undefined ? { fk } : { fk, facts });
 	}
 	if (liveFacts !== undefined)
@@ -1329,6 +1326,38 @@ function compareForeignKeys(
 			});
 		}
 	}
+}
+
+/** Facts grouped by `key`, each group in catalogue order. */
+function groupFacts(
+	facts: readonly LiveForeignKeyFact[],
+	key: (fact: LiveForeignKeyFact) => string,
+): Map<string, LiveForeignKeyFact[]> {
+	const groups = new Map<string, LiveForeignKeyFact[]>();
+	for (const fact of facts) {
+		const group = groups.get(key(fact));
+		if (group === undefined) groups.set(key(fact), [fact]);
+		else group.push(fact);
+	}
+	return groups;
+}
+
+/** The table's declared foreign keys by key; two declarations of one key refuse, since one would hide the other. */
+function declaredForeignKeysByKey(
+	table: TableIR,
+	comparedSchema: string | undefined,
+): Map<string, ForeignKeyIR> {
+	const byKey = new Map<string, ForeignKeyIR>();
+	for (const fk of table.foreignKeys) {
+		const key = fkKey(fk, comparedSchema);
+		const earlier = byKey.get(key);
+		if (earlier !== undefined)
+			throw new Error(
+				`schema comparison refuses table ${table.name}: foreign keys ${earlier.name ?? `(${earlier.columns.join(', ')})`} and ${fk.name ?? `(${fk.columns.join(', ')})`} declare the same columns and reference`,
+			);
+		byKey.set(key, fk);
+	}
+	return byKey;
 }
 
 /** Whether a foreign-key reference targets the compared schema: no schema, or that schema (default `public`). */
