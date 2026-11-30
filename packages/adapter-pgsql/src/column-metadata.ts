@@ -121,12 +121,12 @@ function collectAliasesFromRange(
 		if (relname && cteNames.has(relname)) return;
 		const table = relname ? tableLookup.get(relname) : undefined;
 		if (!table || !relname) return;
-		addVisibleTable(aliases, visibleTables, relname, table);
 		const aliasName =
 			typeof rangeVar.alias?.aliasname === 'string'
 				? rangeVar.alias.aliasname
 				: undefined;
-		if (aliasName) addVisibleTable(aliases, visibleTables, aliasName, table);
+		// An alias hides the table name: `users AS roles` is reachable only as `roles`.
+		addVisibleTable(aliases, visibleTables, aliasName ?? relname, table);
 		return;
 	}
 

@@ -1,4 +1,4 @@
-import { createOrm, eq, ref, schema } from '@dbsp/core';
+import { createOrm, eq, exprRef, ref, schema } from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
 	closeTestDb,
@@ -165,6 +165,33 @@ describe('#310 bigint js read type e2e', () => {
 			`WITH raw AS (SELECT readings.id, readings.observed_at FROM ${SCHEMA}.readings WHERE readings.id = $1), x AS (SELECT raw.id, raw.observed_at FROM raw) SELECT x.observed_at FROM x`,
 		);
 		expect(unaliased.rows).toEqual([{ observedAt: WRITTEN_BIGINT }]);
+	});
+
+	it('reads a column through a join alias with the read type of the aliased table (#1233)', async () => {
+		const adapter = await getTestAdapter();
+		const orm = createOrm({ schema: bigintReadSchema, adapter }).withSchema(
+			SCHEMA,
+		);
+		// `accounts` is the alias of the readings table here; the accounts table
+		// itself is joined as `a`.
+		const query = orm
+			.select('readings')
+			.columns(['id', exprRef('accounts.observedAt').as('observed')])
+			.join('readings', {
+				as: 'accounts',
+				on: eq('readings.id', exprRef('accounts.id')),
+			})
+			.join('accounts', {
+				as: 'a',
+				on: eq('readings.accountId', exprRef('a.id')),
+			})
+			.where(eq('readings.id', 1));
+		expect(query.dump().sql).toBe(
+			`SELECT readings.id, accounts.observed_at AS observed FROM ${SCHEMA}.readings JOIN ${SCHEMA}.readings AS accounts ON readings.id = accounts.id JOIN ${SCHEMA}.accounts AS a ON readings.account_id = a.id WHERE readings.id = $1`,
+		);
+		expect(await query.execute()).toEqual([
+			{ id: 1, observed: WRITTEN_BIGINT },
+		]);
 	});
 
 	it('throws when js:number would lose bigint precision', async () => {
