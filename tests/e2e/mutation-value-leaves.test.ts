@@ -38,6 +38,15 @@ const db = schema({
 		data: { type: 'text', dbType: 'bytea', nullable: true },
 		tags: { type: 'text', dbType: 'integer[]', nullable: true },
 	},
+	jd: {
+		id: { type: 'integer', primaryKey: true },
+		dom: {
+			type: 'jsonb',
+			dbType: 'mutation_value_leaves_e2e.jd_payload',
+			nullable: true,
+		},
+		arr: { type: 'text', dbType: 'jsonb[]', nullable: true },
+	},
 	ev2: {
 		id: { type: 'integer', primaryKey: true },
 		ts: { type: 'timestamp', dbType: 'timestamp', nullable: true },
@@ -96,6 +105,10 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			)
 		`.execute(pool);
 		await sql`CREATE TABLE ${s}.ev2 (id int4 PRIMARY KEY, ts timestamp, j json)`.execute(
+			pool,
+		);
+		await sql`CREATE DOMAIN ${s}.jd_payload AS jsonb`.execute(pool);
+		await sql`CREATE TABLE ${s}.jd (id int4 PRIMARY KEY, dom ${s}.jd_payload, arr jsonb[])`.execute(
 			pool,
 		);
 		await sql`CREATE TABLE ${s}.nt (id int4 PRIMARY KEY, n integer)`.execute(
@@ -438,6 +451,31 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				await orm.nql`insert into posts set id = ${1}, meta = ${text} | select meta | bind ins
 ins | select meta`.all(),
 			).toEqual([{ meta: value }]);
+		}
+	});
+
+	it('nql: a bound mutation returns the JSON of a domain and of a jsonb[] column (#1181)', async () => {
+		for (const [text, value] of [
+			['[]', []],
+			['[1,2]', [1, 2]],
+			['{"a":[1]}', { a: [1] }],
+		] as const) {
+			await query(`TRUNCATE ${SCHEMA}.jd`);
+			expect(
+				await orm.nql`insert into jd set id = ${1}, dom = ${text} | select dom | bind ins
+ins | select dom`.all(),
+			).toEqual([{ dom: value }]);
+		}
+		for (const [literal, value] of [
+			['{"[1]","\\"a\\"","{\\"b\\":2}"}', [[1], 'a', { b: 2 }]],
+			['{}', []],
+			['{1,2}', [1, 2]],
+		] as const) {
+			await query(`TRUNCATE ${SCHEMA}.jd`);
+			expect(
+				await orm.nql`insert into jd set id = ${1}, arr = ${literal} | select arr | bind ins
+ins | select arr`.all(),
+			).toEqual([{ arr: value }]);
 		}
 	});
 

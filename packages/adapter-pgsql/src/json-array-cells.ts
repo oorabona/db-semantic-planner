@@ -135,3 +135,41 @@ export function refuseJsonArray(
 		`column '${column}': a JavaScript array is bound as JSON only in a column of type json or jsonb, and this column's declared type is '${declared}'; pass JSON text`,
 	);
 }
+
+const ARRAY_SUFFIX = /\[\s*\]\s*$/;
+
+/**
+ * The parameter a runtime binding sends for a cell a statement returned
+ * (#1171, #1181). The driver decodes a json/jsonb cell into its JSON value and
+ * a json[]/jsonb[] cell into an array of JSON values; sent back unchanged, a
+ * JavaScript array would travel as a PostgreSQL array literal. So:
+ *
+ * - under the catalog json/jsonb type, the value goes back as its JSON text;
+ * - under `json[]`/`jsonb[]`, each element of the returned array goes back as
+ *   its JSON text;
+ * - under another declared type of a column whose logical type is json/jsonb
+ *   (a domain), a returned JavaScript array goes back as its JSON text. Other
+ *   values keep the form the driver gave them: the model does not say whether
+ *   that type decodes a JSON string.
+ */
+export function rebindReturnedCell(
+	pgType: string | undefined,
+	logicalType: string | undefined,
+	value: unknown,
+): unknown {
+	if (pgType === undefined || value === null || value === undefined)
+		return value;
+	if (isCatalogJsonTypeName(pgType)) return JSON.stringify(value);
+	if (ARRAY_SUFFIX.test(pgType)) {
+		if (!isCatalogJsonTypeName(pgType.replace(ARRAY_SUFFIX, ''))) return value;
+		return Array.isArray(value)
+			? value.map((item) =>
+					item === null || item === undefined ? null : JSON.stringify(item),
+				)
+			: value;
+	}
+	return (logicalType === 'json' || logicalType === 'jsonb') &&
+		Array.isArray(value)
+		? JSON.stringify(value)
+		: value;
+}

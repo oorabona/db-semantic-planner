@@ -142,7 +142,7 @@ import {
 	type IntrospectionOptions,
 	introspectWithExecutor as introspectDb,
 } from './introspection.js';
-import { isCatalogJsonTypeName } from './json-array-cells.js';
+import { rebindReturnedCell } from './json-array-cells.js';
 import { createParamRef } from './param-ref.js';
 import type { PgPhysicalModel } from './physical-model/index.js';
 import { getPostgresqlCapabilitiesTargetVersion } from './postgresql-capabilities.js';
@@ -2012,6 +2012,7 @@ function runtimeBindingCteNode(
 	cteColumns: readonly string[],
 	anchor: SelectStmt,
 	rowTypes: readonly (string | undefined)[],
+	modelTypes?: readonly (string | undefined)[],
 ): RuntimeBindingCte {
 	const header = { columns: cteColumns };
 	if (binding.rows.length === 0) {
@@ -2028,18 +2029,17 @@ function runtimeBindingCteNode(
 			items: binding.columns.map((column, columnIndex) => {
 				const pgType = rowTypes[columnIndex];
 				const value = row[column];
-				// The driver decoded a returned json/jsonb cell into its JSON value
-				// (an array, a string, …); bind it back as JSON text, or the driver
-				// would send an array as a PostgreSQL array (#1171). This reads the
-				// value pg's default json/jsonb parsers return; an array type such as
-				// jsonb[] keeps its PostgreSQL array.
+				// The driver decoded a returned JSON cell into its JSON value; it
+				// goes back as JSON text, or the driver would send an array as a
+				// PostgreSQL array (#1171, #1181). This reads the values pg's default
+				// json/jsonb parsers return.
+				const info = binding.columnTypes?.[column];
 				parameters.push(
-					pgType !== undefined &&
-						isCatalogJsonTypeName(pgType) &&
-						value !== null &&
-						value !== undefined
-						? JSON.stringify(value)
-						: value,
+					rebindReturnedCell(
+						pgType,
+						info?.kind === 'column' ? info.type : modelTypes?.[columnIndex],
+						value,
+					),
 				);
 				const paramRef = createParamRef(nextParam++);
 				return pgType === undefined
@@ -2102,6 +2102,7 @@ function compileNqlRuntimeBindingCteWithPgTypes(
 	cteName: string,
 	cteColumns: readonly string[],
 	pgTypes: readonly (string | undefined)[],
+	modelTypes?: readonly (string | undefined)[],
 ): RuntimeBindingCte {
 	const nullConstant: Node = { A_Const: { isnull: true } };
 	const anchor: SelectStmt = {
@@ -2128,6 +2129,7 @@ function compileNqlRuntimeBindingCteWithPgTypes(
 		cteColumns,
 		anchor,
 		pgTypes,
+		modelTypes,
 	);
 }
 
@@ -2215,6 +2217,17 @@ function compileNqlRuntimeBindingCte(
 			schemaName,
 		);
 	}
+	// The logical type of each column, for the rebinding of returned JSON.
+	const modelTable =
+		model === undefined || sourceTable === undefined
+			? undefined
+			: findRuntimeBindingSourceTable(model, sourceTable);
+	const modelTypes = binding.columns.map(
+		(column) =>
+			modelTable?.columns.find(
+				(candidate) => candidate.name === sourceColumnFor(column),
+			)?.type,
+	);
 	const declaredOutputPgTypes = resolveRuntimeBindingDeclaredOutputColumnTypes(
 		name,
 		binding,
@@ -2229,6 +2242,7 @@ function compileNqlRuntimeBindingCte(
 			cteName,
 			emittedColumnNames,
 			declaredOutputPgTypes,
+			modelTypes,
 		);
 	}
 
@@ -2289,6 +2303,7 @@ function compileNqlRuntimeBindingCte(
 		emittedColumnNames,
 		anchor,
 		columnTypes,
+		modelTypes,
 	);
 }
 

@@ -868,6 +868,59 @@ describe('NQL bind CTE identifier injection defense', () => {
 		]);
 	});
 
+	it('rebinds returned JSON of a domain and of a json array column (#1181)', () => {
+		const docs = schema({
+			docs: {
+				id: { type: 'integer', primaryKey: true },
+				dom: { type: 'jsonb', dbType: 'app.payload', nullable: true },
+				arr: { type: 'text', dbType: 'jsonb[]', nullable: true },
+				txt: { type: 'json', dbType: 'text', nullable: true },
+			},
+		}).model;
+		const compiled = compile(
+			'insert into docs set id = 1 | select dom, arr, txt | bind ins\nins | select dom, arr, txt',
+			docs,
+		);
+		if (!compiled.success || !compiled.ast)
+			throw new Error('NQL compilation failed');
+		const bundle = (
+			rows: readonly Record<string, unknown>[],
+		): CompiledNqlQuery => ({
+			...(compiled.ast as CompiledNqlQuery),
+			runtimeBindings: new Map([
+				['ins', { columns: ['dom', 'arr', 'txt'], rows }],
+			]),
+		});
+		const result = createPgCompileOnlyAdapter().compile(
+			bundle([
+				{ dom: [], arr: [[1], 'a', null, { b: 2 }], txt: '[1,2]' },
+				{ dom: [1, 2], arr: [], txt: 'a' },
+				{ dom: { a: [1] }, arr: null, txt: null },
+				{ dom: 'a', arr: [5], txt: null },
+			]),
+			{ model: docs },
+		);
+
+		expect(result.parameters).toEqual([
+			// A returned JavaScript array of a json domain goes back as JSON text.
+			'[]',
+			// Each element of a jsonb[] goes back as its JSON text.
+			['[1]', '"a"', null, '{"b":2}'],
+			// A text column declared json keeps the string it returned.
+			'[1,2]',
+			'[1,2]',
+			[],
+			'a',
+			// Other values of the domain keep the form the driver gave them.
+			{ a: [1] },
+			null,
+			null,
+			'a',
+			['5'],
+			null,
+		]);
+	});
+
 	it('anchors read snapshot runtime bindings on the binding query source table', () => {
 		const bundle: CompiledNqlQuery = {
 			query: {
@@ -1748,7 +1801,6 @@ describe('NQL bind CTE identifier injection defense', () => {
 			'timestamp with time zone',
 		],
 		['integer[]', [1, 2, 3], 'integer[]'],
-		['jsonb[]', [{ a: 1 }], 'jsonb[]'],
 	])(
 		'accepts legitimate runtime binding cast type "%s"',
 		(typeName, value, castType) => {
@@ -1785,6 +1837,34 @@ describe('NQL bind CTE identifier injection defense', () => {
 			expect(params).toEqual([value]);
 		},
 	);
+
+	it('rebinds each element of a jsonb[] runtime binding cell as JSON text (#1181)', () => {
+		const bundle: CompiledNqlQuery = {
+			query: {
+				type: 'select',
+				from: 'ids',
+				select: { type: 'fields', fields: ['id'] },
+			},
+			runtimeBindings: new Map([
+				[
+					'ids',
+					{ columns: ['id'], rows: [{ id: [{ a: 1 }, [2], 'x', null] }] },
+				],
+			]),
+			mutationBindings: new Map([['ids', idsMutation]]),
+		};
+
+		const { error, params, sql } = withOriginalDbType(
+			'items',
+			'id',
+			'jsonb[]',
+			() => tryCompileNqlBundle(bundle),
+		);
+
+		expect(error).toBeUndefined();
+		expect(sql).toContain('CAST($1 AS jsonb[])');
+		expect(params).toEqual([['{"a":1}', '[2]', '"x"', null]]);
+	});
 
 	it('fails loud before emitting over-cap runtime binding VALUES parameters', () => {
 		const rows = Array.from({ length: 32_001 }, (_, id) => ({ id }));
