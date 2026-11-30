@@ -577,7 +577,9 @@ describe('withCte().as(): the typed scope of a callback (#1190)', () => {
 		const typed = chain.query<{ authorId: number }>((db) =>
 			db.select('deduped'),
 		);
-		expectTypeOf(typed.all()).toEqualTypeOf<Promise<{ authorId: number }[]>>();
+		expectTypeOf(typed.all).returns.toEqualTypeOf<
+			Promise<{ authorId: number }[]>
+		>();
 		expect(typed.dump().sql).toBe(
 			'WITH raw AS (SELECT posts.id, posts."authorId" FROM posts), deduped AS (SELECT raw."authorId" FROM raw) SELECT deduped.* FROM deduped',
 		);
@@ -622,15 +624,17 @@ describe('withCte().as(): the typed scope of a callback (#1190)', () => {
 				expectTypeOf(db.select('users')).toEqualTypeOf<QueryBuilder<unknown>>();
 				return db.select('users');
 			});
-		expectTypeOf(
-			orm
-				.withCte('raw')
-				.as(orm.select('posts'))
-				.query((db) => db.select('raw'))
-				.all(),
-		).toEqualTypeOf<Promise<unknown[]>>();
-		expectTypeOf(
-			orm.withCte('raw').as(orm.select('posts')).query(usersRow).all(),
-		).toEqualTypeOf<ReturnType<typeof usersRow.all>>();
+		const fromCallback = orm
+			.withCte('raw')
+			.as(orm.select('posts'))
+			.query((db) => db.select('raw'));
+		expectTypeOf(fromCallback.all).returns.toEqualTypeOf<Promise<unknown[]>>();
+		const fromBuilder = orm
+			.withCte('raw')
+			.as(orm.select('posts'))
+			.query(usersRow);
+		expectTypeOf(fromBuilder.all).returns.toEqualTypeOf<
+			ReturnType<typeof usersRow.all>
+		>();
 	});
 });

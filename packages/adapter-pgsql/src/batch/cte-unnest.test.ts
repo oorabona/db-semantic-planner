@@ -1386,12 +1386,10 @@ describe('a query body CTE (#1190)', () => {
 
 	it('joins a CTE in the outer query', () => {
 		const built = chain(orm).query((db) =>
-			db
-				.select('deduped')
-				.join('raw', {
-					as: 'r',
-					on: eq('deduped.authorId', exprRef('r.authorId')),
-				}),
+			db.select('deduped').join('raw', {
+				as: 'r',
+				on: eq('deduped.authorId', exprRef('r.authorId')),
+			}),
 		);
 		expect(dumped(built)).toEqual({
 			sql: 'WITH raw AS (SELECT posts.id, posts."authorId" FROM posts WHERE posts.score = $1 ORDER BY posts.id ASC LIMIT 5), deduped AS (SELECT DISTINCT ON ("authorId") raw."authorId" FROM raw) SELECT deduped.* FROM deduped JOIN raw AS r ON deduped."authorId" = r."authorId"',
@@ -1799,6 +1797,48 @@ describe('a query body CTE (#1190)', () => {
 			sql: 'WITH posts AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT posts.* FROM posts',
 			params: [[1]],
 		});
+	});
+
+	it('refuses a root read of a table whose emitted name a query body CTE takes', () => {
+		const items = schema({
+			users: { id: { type: 'integer', primaryKey: true } },
+			postItems: {
+				id: { type: 'integer', primaryKey: true },
+				userId: 'integer',
+			},
+		});
+		const snake = createOrm({
+			schema: items,
+			adapter: createPgCompileOnlyAdapter({
+				model: items.model,
+				dbCasing: 'snake_case',
+			}),
+			suppressDxWarnings: true,
+		});
+		const capture = new Error(
+			"Declared table 'postItems' emits as 'post_items', which is shadowed by bind or CTE 'post_items' in scope.",
+		);
+		const named = (o: typeof snake) =>
+			o.withCte('post_items').as(o.select('users').columns(['id']));
+		const joined = (o: typeof snake) =>
+			named(o).query((db) =>
+				db
+					.select('users')
+					.join('postItems', {
+						as: 'p',
+						on: eq('users.id', exprRef('p.userId')),
+					}),
+			);
+		for (const o of [snake, snake.withSchema('probe')])
+			expect(() =>
+				named(o)
+					.query((db) => db.select('postItems'))
+					.dump(),
+			).toThrow(capture);
+		expect(() => joined(snake).dump()).toThrow(capture);
+		expect(joined(snake.withSchema('probe')).dump().sql).toBe(
+			'WITH post_items AS (SELECT users.id FROM probe.users) SELECT users.* FROM probe.users JOIN probe.post_items AS p ON users.id = p.user_id',
+		);
 	});
 
 	it('refuses a plain body rooted on a CTE name', () => {
