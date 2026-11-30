@@ -1,5 +1,14 @@
-import { createOrm, eq, exprRef, ref, schema } from '@dbsp/core';
+import {
+	caseWhen,
+	createOrm,
+	eq,
+	exprRef,
+	literal,
+	ref,
+	schema,
+} from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createPgAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
 import {
 	closeTestDb,
 	createSchema,
@@ -267,5 +276,290 @@ describe('#310 bigint js read type e2e', () => {
 				.columns(['safeMetric'])
 				.execute(),
 		).rejects.toThrow(RangeError);
+	});
+});
+
+// Characterisation: the rows a query over a local relation returns today
+// (#1237). A name with an issue number pins a defect that issue fixes.
+describe('characterisation: values read through local relations (#1237)', () => {
+	const LOCAL = 'local_relation_reads_e2e';
+	const localSchema = schema({
+		users: {
+			id: { type: 'integer', primaryKey: true },
+			name: 'text',
+			amount: { type: 'bigint', js: 'bigint' },
+			observedAt: { type: 'bigint', js: 'bigint' },
+		},
+		authors: {
+			id: { type: 'integer', primaryKey: true },
+			name: 'text',
+			lower: { type: 'bigint', js: 'bigint' },
+		},
+		articles: {
+			id: { type: 'integer', primaryKey: true },
+			title: 'text',
+			authorId: ref('authors', { as: 'author' }),
+		},
+		posts: {
+			id: { type: 'integer', primaryKey: true },
+			authorId: ref('users', { as: 'author', inverse: 'authored' }),
+			amount: { type: 'bigint', js: 'bigint' },
+		},
+	});
+	const local = async () => {
+		const adapter = createPgAdapter(await getTestPool(), {
+			model: localSchema.model,
+			schemaName: LOCAL,
+		});
+		return {
+			adapter,
+			orm: createOrm({
+				schema: localSchema,
+				adapter,
+				suppressDxWarnings: true,
+			}) as any,
+		};
+	};
+
+	beforeAll(async () => {
+		await dropSchema(LOCAL);
+		await createSchema(LOCAL);
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE ${LOCAL}.users (id int PRIMARY KEY, name text, amount bigint, "observedAt" bigint);
+			INSERT INTO ${LOCAL}.users VALUES (1, 'ADA', ${WRITTEN_BIGINT}, ${WRITTEN_BIGINT});
+			CREATE TABLE ${LOCAL}.authors (id int PRIMARY KEY, name text, lower bigint);
+			INSERT INTO ${LOCAL}.authors VALUES (1, 'ADA', 7);
+			CREATE TABLE ${LOCAL}.articles (id int PRIMARY KEY, title text, "authorId" int);
+			INSERT INTO ${LOCAL}.articles VALUES (10, 't', 1);
+			CREATE TABLE ${LOCAL}.posts (id int PRIMARY KEY, "authorId" int, amount bigint);
+			INSERT INTO ${LOCAL}.posts VALUES (10, 1, 39), (11, 1, 42);
+		`);
+	});
+
+	afterAll(async () => {
+		await dropSchema(LOCAL);
+		await closeTestDb();
+	});
+
+	it("returns a body's unaliased expression in a star include payload", async () => {
+		const { orm } = await local();
+		expect(
+			await orm.nql`with authors as (authors | select id, lower(name))
+articles | select title, author.*`.all(),
+		).toEqual([{ title: 't', author: { id: 1, lower: 'ada' } }]);
+	});
+
+	it("returns a body's unaliased expression in an include payload as text", async () => {
+		const { orm } = await local();
+		expect(
+			await orm.nql`with authors as (authors | select id, lower(name))
+articles | select title, author.lower`.all(),
+		).toEqual([{ title: 't', author: { lower: 'ada' } }]);
+	});
+
+	it('returns a relayed json_agg cell read as a relation column as an array', async () => {
+		const { orm } = await local();
+		expect(
+			await orm.nql`users | select id | bind u
+u | select id, authored.amount as amount | bind users
+posts | select id, authorId | bind b
+b | select author.amount as seen`.all(),
+		).toEqual([{ seen: [39, 42] }, { seen: [39, 42] }]);
+	});
+
+	it('returns a relation column read through a binding root as a string (#1237)', async () => {
+		const { orm } = await local();
+		expect(
+			(
+				await orm.nql`posts | select id, authorId | bind b
+b | select id, author.amount`.all()
+			).sort((l: { id: number }, r: { id: number }) => l.id - r.id),
+		).toEqual([
+			{ id: 10, 'author.amount': '9007199254740993' },
+			{ id: 11, 'author.amount': '9007199254740993' },
+		]);
+	});
+
+	it('returns an aliased joined bigint read through a CTE body as a string (#1223)', async () => {
+		const { orm } = await local();
+		expect(
+			await orm
+				.withCte('raw')
+				.as(orm.select('posts').columns(['id', 'authorId']))
+				.withCte('x')
+				.as((q: typeof orm) =>
+					q
+						.select('raw')
+						.columns(['id', exprRef('u.amount').as('total')])
+						.join('users', {
+							as: 'u',
+							on: eq('raw.authorId', exprRef('u.id')),
+						}),
+				)
+				.query((q: typeof orm) => q.select('x').columns(['total']))
+				.execute(),
+		).toEqual([{ total: '9007199254740993' }, { total: '9007199254740993' }]);
+	});
+
+	it("returns a recursive CTE's typed column after a star over unnamed targets as a string (#1237)", async () => {
+		const { adapter } = await local();
+		const compiled = adapter.compileCteQuery(
+			{
+				kind: 'cteQuery',
+				ctes: [
+					{
+						kind: 'simpleCte',
+						name: 'c',
+						query: {
+							type: 'select',
+							from: 'users',
+							select: {
+								type: 'expressions',
+								columns: [
+									{
+										kind: 'function',
+										name: 'lower',
+										args: [{ kind: 'column', column: 'name' }],
+									},
+									{
+										kind: 'function',
+										name: 'upper',
+										args: [{ kind: 'column', column: 'name' }],
+									},
+								],
+							},
+						},
+					},
+					{
+						kind: 'rawCte',
+						name: 'walk',
+						unionAll: true,
+						base: {
+							type: 'select',
+							from: 'c',
+							select: {
+								type: 'expressions',
+								columns: [
+									{ kind: 'column', column: '*' },
+									{ kind: 'ref', column: 'u.amount', as: 'total' },
+								],
+							},
+							joins: [
+								{
+									table: 'users',
+									alias: 'u',
+									type: 'inner',
+									on: eq('u.id', 1),
+								},
+							],
+						},
+						step: {
+							type: 'select',
+							from: 'walk',
+							select: {
+								type: 'expressions',
+								columns: [
+									{ kind: 'ref', column: 'walk.lower' },
+									{ kind: 'ref', column: 'walk.upper' },
+									{ kind: 'ref', column: 'walk.total' },
+								],
+							},
+							where: {
+								kind: 'comparison',
+								field: 'total',
+								operator: 'eq',
+								value: 0,
+							},
+						},
+					},
+				],
+				query: {
+					type: 'select',
+					from: 'walk',
+					select: { type: 'fields', fields: ['total'] },
+				},
+			} as never,
+			{ model: localSchema.model, schemaName: LOCAL },
+		);
+		expect(await adapter.execute(compiled)).toEqual([
+			{ total: '9007199254740993' },
+		]);
+	});
+
+	it("returns a typed body's bigint beside a declared table's star as a string (#1237)", async () => {
+		const { adapter, orm } = await local();
+		const compiled = adapter.compileCteQuery(
+			{
+				kind: 'cteQuery',
+				ctes: [
+					{
+						kind: 'simpleCte',
+						name: 'x',
+						query: orm
+							.select('users')
+							.columns(['id', exprRef('users.amount').as('total')])
+							.buildIntent(),
+					},
+					{
+						kind: 'rawCte',
+						name: 'walk',
+						unionAll: true,
+						base: {
+							type: 'select',
+							from: 'articles',
+							select: {
+								type: 'expressions',
+								columns: [
+									{ kind: 'column', column: '*' },
+									{ kind: 'ref', column: 'read.total' },
+								],
+							},
+							joins: [
+								{
+									table: 'x',
+									alias: 'read',
+									type: 'inner',
+									on: eq('articles.authorId', exprRef('read.id')),
+								},
+							],
+						},
+						step: {
+							type: 'select',
+							from: 'walk',
+							select: { type: 'all' },
+							where: {
+								kind: 'comparison',
+								field: 'id',
+								operator: 'eq',
+								value: 0,
+							},
+						},
+					},
+				],
+				query: {
+					type: 'select',
+					from: 'walk',
+					select: { type: 'fields', fields: ['id', 'total'] },
+				},
+			} as never,
+			{ model: localSchema.model, schemaName: LOCAL },
+		);
+		expect(await adapter.execute(compiled)).toEqual([
+			{ id: 10, total: '9007199254740993' },
+		]);
+	});
+
+	it('returns a top-level CASE whose name repeats a typed column under that key (#1261)', async () => {
+		const { orm } = await local();
+		expect(
+			await orm
+				.select('users')
+				.columns([
+					'observedAt',
+					caseWhen(eq('id', 1), literal(0)).else('observedAt'),
+				])
+				.execute(),
+		).toEqual([{ observedAt: 0n }]);
 	});
 });

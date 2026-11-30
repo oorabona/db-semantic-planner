@@ -10,6 +10,9 @@
  */
 
 import {
+	and,
+	caseWhen,
+	cast,
 	createOrm,
 	eq,
 	exists,
@@ -21,6 +24,7 @@ import {
 	isNull,
 	literal,
 	NotYetSupportedError,
+	param,
 	type QueryIntent,
 	rawExists,
 	ref,
@@ -2705,6 +2709,316 @@ describe('a chain ending with an insert (#1212)', () => {
 				.dump().sql,
 		).toBe(
 			'INSERT INTO archive (id, score, title) WITH posts AS (SELECT t.id AS id, t.score AS score, t.title AS title FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[]), CAST($3 AS text[])) AS t(id, score, title)) SELECT posts.id, posts.score, posts.title FROM posts ON CONFLICT (id) DO UPDATE SET score = $4 WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq)',
+		);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Characterisation: what a query over a CTE returns today (#1237). Each test
+// pins the current output; a name with an issue number pins a defect that
+// issue fixes, so the fix flips it deliberately.
+// ---------------------------------------------------------------------------
+describe('characterisation: reads of a CTE body (#1237)', () => {
+	const db = schema({
+		users: {
+			id: { type: 'integer', primaryKey: true },
+			name: 'text',
+			amount: { type: 'bigint', js: 'bigint' },
+		},
+		posts: { id: { type: 'integer', primaryKey: true }, authorId: 'integer' },
+		notes: {
+			id: { type: 'integer', primaryKey: true },
+			postId: 'integer',
+			title: 'text',
+		},
+		readings: { id: { type: 'integer', primaryKey: true }, userId: 'integer' },
+		seed: { id: { type: 'integer', primaryKey: true }, title: 'text' },
+		sink: { id: { type: 'integer', primaryKey: true }, lower: 'text' },
+		categories: {
+			id: { type: 'integer', primaryKey: true },
+			name: 'text',
+			parentId: { type: 'integer', nullable: true },
+			depth: 'integer',
+		},
+	});
+	const adapter = createPgCompileOnlyAdapter();
+	const orm = createOrm({ schema: db, adapter, suppressDxWarnings: true });
+	const unnestA = () => orm.withCte('a').fromUnnest({ id: [1], title: ['x'] });
+	const lowerName = () => fn('lower', exprRef('users.name'));
+	const lowerBody = (q: typeof orm) =>
+		q.select('users').columns(['id', lowerName()]);
+
+	it('refuses an unaliased ref to a joined range read by its name (#1239)', () => {
+		expect(() =>
+			unnestA()
+				.withCte('c')
+				.as((q) =>
+					q
+						.select('a')
+						.join('notes', { as: 'n', on: eq('a.id', exprRef('n.postId')) })
+						.columns(['id', exprRef('n.postId')]),
+				)
+				.query((q) => q.select('c').columns(['id', 'postId']))
+				.dump(),
+		).toThrow(
+			"Local relation 'c' does not project expression column 'postId'.",
+		);
+	});
+
+	it('refuses an unaliased expression over a CTE read by its name (#1239)', () => {
+		expect(() =>
+			unnestA()
+				.withCte('c')
+				.as((q) =>
+					q.select('a').columns(['id', fn('lower', exprRef('a.title'))]),
+				)
+				.query((q) => q.select('c').columns(['id', 'lower']))
+				.dump(),
+		).toThrow("Local relation 'c' does not project expression column 'lower'.");
+	});
+
+	it('refuses a duplicated field over a CTE (#1239)', () => {
+		expect(() =>
+			unnestA()
+				.withCte('c')
+				.as((q) => q.select('a').columns(['id', 'id']))
+				.query((q) => q.select('c'))
+				.dump(),
+		).toThrow(
+			"Duplicate projected output 'id': 'id' and 'id' both return that label.",
+		);
+	});
+
+	it('refuses an unaliased joined declared column read by its name (#1223)', () => {
+		expect(() =>
+			orm
+				.withCte('raw')
+				.as(orm.select('readings').columns(['id', 'userId']))
+				.withCte('x')
+				.as((q) =>
+					q
+						.select('raw')
+						.columns(['id', exprRef('u.amount')])
+						.join('users', { as: 'u', on: eq('raw.userId', exprRef('u.id')) }),
+				)
+				.query((q) => q.select('x').columns(['amount']))
+				.dump(),
+		).toThrow(
+			"Local relation 'x' does not project expression column 'amount'.",
+		);
+	});
+
+	it('reads an aliased joined declared column without its read type (#1223)', () => {
+		const compiled = adapter.compileCteQuery(
+			orm
+				.withCte('raw')
+				.as(orm.select('readings').columns(['id', 'userId']))
+				.withCte('x')
+				.as((q) =>
+					q
+						.select('raw')
+						.columns(['id', exprRef('u.amount').as('total')])
+						.join('users', { as: 'u', on: eq('raw.userId', exprRef('u.id')) }),
+				)
+				.query((q) => q.select('x').columns(['total']))
+				.buildIntent(),
+			{ model: db.model },
+		);
+		expect(compiled.sql).toBe(
+			'WITH raw AS (SELECT readings.id, readings."userId" FROM readings), x AS (SELECT raw.id, u.amount AS total FROM raw JOIN users AS u ON raw."userId" = u.id) SELECT x.total FROM x',
+		);
+		expect([...(compiled.columnMetadata ?? [])]).toEqual([]);
+	});
+
+	it('refuses an unnamed cast read by the name the database gives it (#1237)', () => {
+		expect(() =>
+			orm
+				.withCte('body')
+				.as(
+					orm
+						.select('seed')
+						.columns([
+							fn('lower', exprRef('seed.title')),
+							cast(param(1), 'integer'),
+						]),
+				)
+				.query((q) => q.select('body').columns(['int4']))
+				.dump(),
+		).toThrow(
+			"Local relation 'body' does not project expression column 'int4'.",
+		);
+	});
+
+	it('refuses a CASE over a table read by its ELSE column (#1237)', () => {
+		expect(() =>
+			orm
+				.withCte('c')
+				.as(
+					orm
+						.select('seed')
+						.columns([
+							caseWhen(eq('seed.title', 'x'), literal('Y')).else('title'),
+						]),
+				)
+				.query((q) => q.select('c').columns(['title']))
+				.dump(),
+		).toThrow("Local relation 'c' does not project expression column 'title'.");
+	});
+
+	it('reads a CASE over a CTE by its ELSE column', () => {
+		expect(
+			orm
+				.withCte('raw')
+				.as(orm.select('seed').columns(['id', 'title']))
+				.withCte('c')
+				.as((q) =>
+					q
+						.select('raw')
+						.columns([
+							caseWhen(eq('raw.title', 'x'), literal('Y')).else('title'),
+						]),
+				)
+				.query((q) => q.select('c').columns(['title']))
+				.dump().sql,
+		).toBe(
+			"WITH raw AS (SELECT seed.id, seed.title FROM seed), c AS (SELECT CASE WHEN raw.title = $1 THEN 'Y' ELSE title END FROM raw) SELECT c.title FROM c",
+		);
+	});
+
+	it('reads an unaliased expression through a star relay', () => {
+		expect(
+			orm
+				.withCte('b')
+				.as(lowerBody(orm))
+				.withCte('relay')
+				.as((q) => q.select('b'))
+				.query((q) => q.select('relay').columns(['lower']))
+				.dump().sql,
+		).toBe(
+			'WITH b AS (SELECT users.id, lower(users.name) FROM users), relay AS (SELECT b.* FROM b) SELECT relay.lower FROM relay',
+		);
+	});
+
+	it('reads an unaliased expression of a CTE joined under an alias, in ON, WHERE and the targets', () => {
+		expect(
+			orm
+				.withCte('b')
+				.as(lowerBody(orm))
+				.query((q) =>
+					q
+						.select('posts')
+						.join('b', {
+							as: 'x',
+							on: and(
+								eq('posts.authorId', exprRef('x.id')),
+								eq('x.lower', 'ada'),
+							),
+						})
+						.where(eq('x.lower', 'bob'))
+						.columns(['id', exprRef('x.lower')]),
+				)
+				.dump().sql,
+		).toBe(
+			'WITH b AS (SELECT users.id, lower(users.name) FROM users) SELECT posts.id, x.lower FROM posts JOIN b AS x ON posts."authorId" = x.id AND x.lower = $2 WHERE x.lower = $1',
+		);
+	});
+
+	it('reads a body with no named target by star and by name', () => {
+		const body = () =>
+			orm.withCte('c').as(orm.select('users').columns([lowerName()]));
+		expect(
+			body()
+				.query((q) => q.select('c'))
+				.dump().sql,
+		).toBe('WITH c AS (SELECT lower(users.name) FROM users) SELECT c.* FROM c');
+		expect(
+			body()
+				.query((q) => q.select('c').columns(['lower']))
+				.dump().sql,
+		).toBe(
+			'WITH c AS (SELECT lower(users.name) FROM users) SELECT c.lower FROM c',
+		);
+	});
+
+	it('names a column a recursive CTE over a declared star does not return, in a following body (#1237)', () => {
+		expect(
+			createPgCompileOnlyAdapter({ dbCasing: 'snake_case' }).compileCteQuery(
+				{
+					kind: 'cteQuery',
+					ctes: [
+						{
+							kind: 'rawCte',
+							name: 'tree',
+							base: {
+								type: 'select',
+								from: 'categories',
+								select: { type: 'all' },
+								where: {
+									kind: 'comparison',
+									field: 'parentId',
+									operator: 'eq',
+									value: 1,
+								},
+							},
+							step: {
+								type: 'select',
+								from: 'tree',
+								select: { type: 'all' },
+								where: {
+									kind: 'comparison',
+									field: 'id',
+									operator: 'lt',
+									value: 0,
+								},
+							},
+							unionAll: true,
+						},
+						{
+							kind: 'simpleCte',
+							name: 'relay',
+							query: {
+								type: 'select',
+								from: 'tree',
+								select: { type: 'fields', fields: ['id', 'parentId'] },
+							},
+						},
+					],
+					query: { type: 'select', from: 'relay', select: { type: 'all' } },
+				} as never,
+				{ model: db.model },
+			).sql,
+		).toBe(
+			'WITH RECURSIVE tree AS (SELECT categories.* FROM categories WHERE categories.parent_id = $1 UNION ALL SELECT tree.* FROM tree WHERE tree.id < $2), relay AS (SELECT tree.id, tree."parentId" FROM tree) SELECT relay.* FROM relay',
+		);
+	});
+
+	it('inserts an insert source column under the name the database gives it', () => {
+		expect(
+			adapter.compileInsertFrom(
+				{
+					type: 'insert_from',
+					table: 'sink',
+					source: 'b',
+					sourceQuery: {
+						type: 'select',
+						from: 'users',
+						select: {
+							type: 'expressions',
+							columns: [
+								{ kind: 'column', column: 'id' },
+								{
+									kind: 'function',
+									name: 'lower',
+									args: [{ kind: 'column', column: 'name' }],
+								},
+							],
+						},
+					},
+				} as never,
+				{ model: db.model },
+			).sql,
+		).toBe(
+			'WITH b AS (SELECT users.id, lower(users.name) FROM users) INSERT INTO sink (id, lower) SELECT b.id AS id, b.lower AS lower FROM b',
 		);
 	});
 });

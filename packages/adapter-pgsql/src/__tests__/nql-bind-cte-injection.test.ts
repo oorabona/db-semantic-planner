@@ -2131,3 +2131,64 @@ posts | select (b | select *) as v`,
 		});
 	});
 });
+
+describe('characterisation: relation columns and bindings over local relations (#1237)', () => {
+	const db = schema({
+		users: {
+			id: { type: 'integer', primaryKey: true },
+			observedAt: { type: 'bigint', js: 'bigint' },
+			amount: { type: 'bigint', js: 'bigint' },
+		},
+		posts: {
+			id: { type: 'integer', primaryKey: true },
+			authorId: ref('users', { as: 'author', inverse: 'authored' }),
+			amount: { type: 'bigint', js: 'bigint' },
+		},
+	});
+	const compiled = (nql: string) => {
+		const result = compile(nql, db.model);
+		if (!result.success || !result.ast)
+			throw new Error(result.errors[0]?.message);
+		return createPgCompileOnlyAdapter().compile(result.ast, {
+			model: db.model,
+		});
+	};
+	const metadata = (nql: string) => [...(compiled(nql).columnMetadata ?? [])];
+
+	it('reads a relation column through a binding root without its read type (#1237)', () => {
+		const nql =
+			'posts | select id, authorId | bind b\nb | select id, author.amount';
+		expect(compiled(nql).sql).toBe(
+			'WITH b AS (SELECT posts.id, posts."authorId" FROM posts) SELECT b.id, (SELECT rc_0.amount FROM users AS rc_0 WHERE rc_0.id = b."authorId") AS "author.amount" FROM b',
+		);
+		expect(metadata(nql)).toEqual([]);
+	});
+
+	it('refuses a binding that selects one column twice (#1237)', () => {
+		expect(() =>
+			compiled(
+				'users | select id, amount | bind a\na | select amount, amount | bind b\nb | select amount',
+			),
+		).toThrow(
+			"Duplicate projected output 'amount': 'users.amount' and 'users.amount' both return that label.",
+		);
+	});
+
+	it('reads a relation column over a binding named like its table without a read type (#1237)', () => {
+		const nql =
+			'users | select id, observedAt as amount | bind users\nposts | select id, authorId | bind b\nb | select author.amount as seen';
+		expect(compiled(nql).sql).toBe(
+			'WITH users AS (SELECT users.id, users."observedAt" AS amount FROM users), b AS (SELECT posts.id, posts."authorId" FROM posts) SELECT (SELECT rc_0.amount FROM users AS rc_0 WHERE rc_0.id = b."authorId") AS seen FROM b',
+		);
+		expect(metadata(nql)).toEqual([]);
+	});
+
+	it('reads a relayed json_agg cell as a relation column without a scalar read type', () => {
+		const nql =
+			'users | select id | bind u\nu | select id, authored.amount as amount | bind users\nposts | select id, authorId | bind b\nb | select author.amount as seen';
+		expect(compiled(nql).sql).toBe(
+			`WITH u AS (SELECT users.id FROM users), users AS (SELECT u.id, (SELECT COALESCE(json_agg(rc_0.amount ORDER BY CAST(rc_0.amount AS text) NULLS LAST), '[]'::json) FROM posts AS rc_0 WHERE rc_0."authorId" = u.id) AS amount FROM u), b AS (SELECT posts.id, posts."authorId" FROM posts) SELECT (SELECT rc_0.amount FROM users AS rc_0 WHERE rc_0.id = b."authorId") AS seen FROM b`,
+		);
+		expect(metadata(nql)).toEqual([]);
+	});
+});
