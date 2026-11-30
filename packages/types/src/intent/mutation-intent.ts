@@ -251,6 +251,63 @@ export interface UpsertIntent {
 }
 
 /**
+ * Insert-select intent - insert the rows of a batch read (#1189).
+ * Produces: INSERT INTO table (columns) SELECT ... FROM unnest(...) AS alias(...) [WHERE ...]
+ *
+ * `select` is a read issued by the read side for `orm.from(batch)`, rooted at
+ * the batch and listing exactly `columns`, in order: the INSERT pairs them by
+ * position. Compiled by `adapter.compileInsertSelect`.
+ */
+export interface InsertSelectIntent {
+	readonly type: 'insert_select';
+
+	/** Target table name */
+	readonly table: string;
+
+	/** The batch read whose rows are inserted (its `from` is the batch alias) */
+	readonly select: QueryIntent;
+
+	/** Target columns, in the order the read lists them */
+	readonly columns: readonly string[];
+
+	/** Columns to return from inserted rows */
+	readonly returning?: readonly string[];
+
+	/** Alias-aware RETURNING projection items, present only when aliases are needed. */
+	readonly returningItems?: readonly MutationReturningItem[];
+}
+
+/**
+ * Upsert-select intent - upsert the rows of a batch read (#1189).
+ * Produces: INSERT INTO table (columns) SELECT ... ON CONFLICT ... DO UPDATE/NOTHING
+ * Compiled by `adapter.compileUpsertSelect`.
+ */
+export interface UpsertSelectIntent {
+	readonly type: 'upsert_select';
+
+	/** Target table name */
+	readonly table: string;
+
+	/** The batch read whose rows are upserted (its `from` is the batch alias) */
+	readonly select: QueryIntent;
+
+	/** Target columns, in the order the read lists them */
+	readonly columns: readonly string[];
+
+	/** Conflict target - columns or constraint name */
+	readonly onConflict: UpsertConflictTarget;
+
+	/** Action to take on conflict */
+	readonly action: UpsertConflictAction;
+
+	/** Columns to return from affected rows */
+	readonly returning?: readonly string[];
+
+	/** Alias-aware RETURNING projection items, present only when aliases are needed. */
+	readonly returningItems?: readonly MutationReturningItem[];
+}
+
+/**
  * Union of all mutation intents.
  */
 
@@ -302,4 +359,6 @@ export type MutationIntent =
 	| UpdateIntent
 	| BatchUpdateIntent
 	| DeleteIntent
-	| UpsertIntent;
+	| UpsertIntent
+	| InsertSelectIntent
+	| UpsertSelectIntent;

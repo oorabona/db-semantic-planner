@@ -613,6 +613,8 @@ describe('isMutationIntent', () => {
 		'batchUpdate',
 		'delete',
 		'upsert',
+		'insert_select',
+		'upsert_select',
 	] as const;
 
 	for (const type of mutationTypes) {

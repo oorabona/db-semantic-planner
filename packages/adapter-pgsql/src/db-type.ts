@@ -342,6 +342,100 @@ export function dbTypeCastTarget(originalDbType: string): string {
 	return originalDbType;
 }
 
+/** SQL keyword type names that are not pg_catalog type names. */
+const KEYWORD_TYPE_NAMES = new Set([
+	'integer',
+	'int',
+	'smallint',
+	'bigint',
+	'real',
+	'double precision',
+	'float',
+	'boolean',
+	'decimal',
+	'char',
+	'character',
+	'character varying',
+	'bit varying',
+	'timestamp with time zone',
+	'timestamp without time zone',
+	'time with time zone',
+	'time without time zone',
+	'serial',
+	'serial2',
+	'serial4',
+	'serial8',
+	'smallserial',
+	'bigserial',
+]);
+
+/** Column-declaration pseudo-types, which name no type in a cast. */
+const DECLARATION_PSEUDO_TYPES = new Set([
+	'serial',
+	'serial2',
+	'serial4',
+	'serial8',
+	'smallserial',
+	'bigserial',
+]);
+
+/**
+ * A type's canonical base, modifier and array flag, as PostgreSQL resolves
+ * it: an unquoted keyword is folded to its canonical name (`int4` and
+ * `integer` → `integer`, `decimal` → `numeric`); `char`, `character` and
+ * `bit` without a modifier take their implicit width 1; `float(p)` resolves to
+ * `real` (p ≤ 24) or `double precision`. A `pg_catalog.` name is a catalog
+ * name: `pg_catalog.int4` is `integer`, while a qualified keyword such as
+ * `pg_catalog.integer` or `pg_catalog.char` keeps its qualified spelling. In a
+ * `cast` context the declaration pseudo-types (`serial`, …) are not folded.
+ */
+export function canonicalDbTypeParts(
+	type: string,
+	context: 'cast' | 'declaration' = 'declaration',
+): {
+	readonly base: string;
+	readonly modifier: string | undefined;
+	readonly isArray: boolean;
+} {
+	const split = splitDbType(type);
+	const modifier = split.modifier?.replace(/\s*,\s*/g, ',').trim();
+	const qualified = splitQualifiedIdentifier(split.base);
+	if (qualified !== null) {
+		const schema = normalizeIdentifierForComparison(qualified.schema);
+		const name = normalizeIdentifierForComparison(qualified.name);
+		const base =
+			schema !== 'pg_catalog'
+				? `${schema}.${name}`
+				: KEYWORD_TYPE_NAMES.has(name)
+					? `pg_catalog.${name}`
+					: (TYPE_ALIASES.get(name) ?? name);
+		return { base, modifier, isArray: split.isArray };
+	}
+	const base = normalizeBase(split.base);
+	if (base.includes('"')) return { base, modifier, isArray: split.isArray };
+	const keyword = base.toLowerCase();
+	if (keyword === 'float' && modifier !== undefined) {
+		const precision = Number(modifier);
+		return {
+			base: precision <= 24 ? 'real' : 'double precision',
+			modifier: undefined,
+			isArray: split.isArray,
+		};
+	}
+	const folded =
+		context === 'cast' && DECLARATION_PSEUDO_TYPES.has(keyword)
+			? keyword
+			: (TYPE_ALIASES.get(keyword) ?? keyword);
+	const implicitWidth =
+		modifier === undefined &&
+		(keyword === 'char' || keyword === 'character' || keyword === 'bit');
+	return {
+		base: folded,
+		modifier: implicitWidth ? '1' : modifier,
+		isArray: split.isArray,
+	};
+}
+
 export function dbTypesEqual(a: string, b: string): boolean {
 	return canonicalizeDbType(a) === canonicalizeDbType(b);
 }
