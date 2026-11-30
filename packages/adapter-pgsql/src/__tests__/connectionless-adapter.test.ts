@@ -9,7 +9,7 @@ import { createHookManager, createOrm, eq, schema } from '@dbsp/core';
 import { supportsExecution } from '@dbsp/core/internal';
 import { projectionlessCompiledQuery } from '@dbsp/types/adapter-sdk';
 import type { CompileOnlyAdapter } from '@dbsp/types/internal';
-import { describe, expect, expectTypeOf, it } from 'vitest';
+import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import {
 	createPgCompileOnlyAdapter,
 	type PgAdapter,
@@ -125,6 +125,37 @@ describe('connectionless execution refusal', () => {
 		await expect(orm.nql`users | select id`.all()).rejects.toThrow(
 			ormConnectionlessMessage('nql().all()'),
 		);
+	});
+
+	it('NQL: refuses before any query hook', async () => {
+		const calls: string[] = [];
+		const adapter = createPgCompileOnlyAdapter({ model: db.model });
+		const execute = vi.spyOn(adapter, 'execute');
+		const orm = createOrm({
+			schema: db,
+			adapter,
+			hooks: createHookManager()
+				.beforeQuery((ctx) => {
+					calls.push('beforeQuery');
+					return ctx;
+				})
+				.observeAfterQuery(() => {
+					calls.push('observeAfterQuery');
+				})
+				.afterQuery((_ctx, rows) => {
+					calls.push('afterQuery');
+					return rows;
+				})
+				.onError((ctx) => {
+					calls.push('onError');
+					return ctx.error;
+				}),
+		});
+		await expect(orm.nql`users | select id`.all()).rejects.toThrow(
+			ormConnectionlessMessage('nql().all()'),
+		);
+		expect(calls).toEqual([]);
+		expect(execute).not.toHaveBeenCalled();
 	});
 
 	it('exists(): refuses uniformly through the execution funnel', async () => {

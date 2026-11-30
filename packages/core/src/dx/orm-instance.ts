@@ -51,6 +51,7 @@ import {
 	type RawCteQueryBuilder,
 	type RecursiveOptions,
 } from './raw-cte-builder.js';
+import { setReadHooks } from './read-with-hooks.js';
 import type { DefaultFilters } from './schema.js';
 import { TABLE_META } from './symbols.js';
 import type {
@@ -1196,23 +1197,26 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 		withCte<Name extends string>(
 			name: Name,
 		): CteBuilder<DB, never, false, Name> {
-			return new CteBuilder<DB, never, false, Name>(
-				name,
-				adapter,
-				schemaName,
-				model,
-				(from) => new QueryBuilderImpl(queryCtx, from, relationHints),
-				[],
-				{
-					insert: (table, cteChain) => {
-						validateIdentifier(table, 'table');
-						return new InsertBuilder({ table, ...mutationOpts, cteChain });
+			return setReadHooks(
+				new CteBuilder<DB, never, false, Name>(
+					name,
+					adapter,
+					schemaName,
+					model,
+					(from) => new QueryBuilderImpl(queryCtx, from, relationHints),
+					[],
+					{
+						insert: (table, cteChain) => {
+							validateIdentifier(table, 'table');
+							return new InsertBuilder({ table, ...mutationOpts, cteChain });
+						},
+						upsert: (table, cteChain) => {
+							validateIdentifier(table, 'table');
+							return new UpsertBuilder({ table, ...mutationOpts, cteChain });
+						},
 					},
-					upsert: (table, cteChain) => {
-						validateIdentifier(table, 'table');
-						return new UpsertBuilder({ table, ...mutationOpts, cteChain });
-					},
-				},
+				),
+				queryCtx,
 			);
 		},
 
@@ -1220,13 +1224,16 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 			name: string,
 			options: RecursiveOptions,
 		): RawCteQueryBuilder<TResult> {
-			return createRawCteBuilder<TResult>(
-				name,
-				options,
-				adapter,
-				schemaName,
-				model,
-				defaultFilters,
+			return setReadHooks(
+				createRawCteBuilder<TResult>(
+					name,
+					options,
+					adapter,
+					schemaName,
+					model,
+					defaultFilters,
+				),
+				queryCtx,
 			);
 		},
 

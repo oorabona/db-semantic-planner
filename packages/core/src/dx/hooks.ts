@@ -26,8 +26,10 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type {
 	BatchUpdateIntent,
 	MutationIntent as CanonicalMutationIntent,
+	CteQueryIntent,
 	InsertIntent,
 	QueryIntent,
+	SetOperationIntent,
 	UpdateIntent,
 	UpsertIntent,
 } from '../intent-ast.js';
@@ -52,6 +54,23 @@ export type QueryHookContext = {
 	readonly correlationId?: string;
 	readonly resultType: QueryResultType;
 	readonly isStreaming?: boolean;
+	/**
+	 * Set on a read a beforeQuery hook cannot change: a CTE or set-operation
+	 * read, an NQL read with bindings and each read step of an NQL program.
+	 * Such a read is compiled from its source into several parts, and a hook
+	 * can change only one of them: a changed intent or statement a hook
+	 * returns is ignored, and the read executes as compiled; only a returned
+	 * `correlationId` is kept. A later major release makes that change an
+	 * error (#1272). The context and the rows a hook receives are read-only.
+	 */
+	readonly fixed?: true;
+	/**
+	 * The outer statement of a CTE or set-operation read, as written: its
+	 * CTEs, or its operator and operands, with their query-local names.
+	 * `intent` is then its outer query or left-most operand, and `table` that
+	 * query's source, which can be a CTE or binding name.
+	 */
+	readonly statement?: CteQueryIntent | SetOperationIntent;
 	// Available in afterQuery only:
 	readonly sql?: string;
 	/** Query parameters. May contain PII — redact before logging. */
@@ -538,15 +557,21 @@ export async function runBeforeQueryHooks(
 	hooks: readonly BeforeQueryHook[],
 	ctx: QueryHookContext,
 	onHookError?: HookErrorHandler,
+	/**
+	 * Checks each context a hook returns against the one the hook received,
+	 * before the next hook runs, and gives the context the next hook receives.
+	 */
+	accept?: (
+		returned: QueryHookContext,
+		received: QueryHookContext,
+	) => QueryHookContext,
 ): Promise<QueryHookContext> {
 	let current = ctx;
 	for (const hook of hooks) {
 		const frozen = Object.freeze({ ...current });
+		let result: QueryHookContext | undefined;
 		try {
-			const result = await hook(frozen);
-			if (result !== undefined && result !== null) {
-				current = result;
-			}
+			result = (await hook(frozen)) ?? undefined;
 		} catch (error) {
 			if (onHookError) {
 				const action = onHookError(
@@ -558,6 +583,9 @@ export async function runBeforeQueryHooks(
 				if (action === 'continue') continue;
 			}
 			throw error;
+		}
+		if (result !== undefined && result !== null) {
+			current = accept ? accept(result, frozen) : result;
 		}
 	}
 	return current;
