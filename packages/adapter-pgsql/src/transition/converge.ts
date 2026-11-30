@@ -422,9 +422,10 @@ export interface ConvergePgBaseOptions {
 	 */
 	readonly steps?: readonly PgConvergeApplicationStep[];
 	/**
-	 * How a declared index on a table that already exists is handled. `refuse`
-	 * (the default) refuses it `unsupported-change`. `build-in-transaction`
-	 * builds it with a plain `CREATE INDEX` in its own step, which holds `SHARE`
+	 * Whether converge builds a declared index that is missing on a table that
+	 * already exists. `refuse` (the default) refuses its `create_index`
+	 * `unsupported-change`; an index already present is unaffected.
+	 * `build-in-transaction` builds it with a plain `CREATE INDEX` in its own step, which holds `SHARE`
 	 * on the table until the step commits: writes to that table wait for the
 	 * whole build. An index on a partitioned table, an index on an expression,
 	 * and an index the same call would build while it drops another index of
@@ -1483,6 +1484,13 @@ function assertFreshForeignKeysReferenceUniqueKeys(
 		const key = referencedUniqueKey(parent, index.columns);
 		if (key !== undefined) qualifyingIndexesByReferencedKey.set(key, change);
 	}
+	const builtIndexes = new Set(
+		changes.flatMap((change) =>
+			change.kind === 'create_index'
+				? [`${change.table}\u0000${indexForChange(change)?.name ?? ''}`]
+				: [],
+		),
+	);
 	const qualifyingIndexes = new Map<SchemaChange, SchemaChange>();
 	for (const change of changes) {
 		if (change.kind !== 'add_foreign_key') continue;
@@ -1504,6 +1512,16 @@ function assertFreshForeignKeysReferenceUniqueKeys(
 			);
 		if (tableHasInlineUniqueKey(referencedShape, foreignKey.references.columns))
 			continue;
+		// An existing declared qualifying key needs no index step (K3).
+		if (
+			!referencedTable &&
+			referencedShape.indexes.some(
+				(index) =>
+					!builtIndexes.has(`${referenced.name}\u0000${index.name ?? ''}`) &&
+					isQualifyingUniqueIndex(index, foreignKey.references.columns),
+			)
+		)
+			continue;
 		const referencedKey = referencedUniqueKey(
 			referenced,
 			foreignKey.references.columns,
@@ -1522,14 +1540,6 @@ function assertFreshForeignKeysReferenceUniqueKeys(
 			qualifyingIndexes.set(change, indexChange);
 			continue;
 		}
-		if (
-			!indexChange &&
-			!referencedTable &&
-			referencedShape.indexes.some((index) =>
-				isQualifyingUniqueIndex(index, foreignKey.references.columns),
-			)
-		)
-			continue;
 		const fkName =
 			foreignKey.name ?? generatedAddress(change, database, schema).name;
 		throw refusal(
@@ -1543,29 +1553,38 @@ function assertFreshForeignKeysReferenceUniqueKeys(
 
 type RelationFacts = Readonly<{ relkind: string; relispartition: boolean }>;
 
+function relationKey(schema: string, name: string): string {
+	return `${schema}\u0000${name}`;
+}
+
+/** The kind and partition state of each named relation, keyed by relationKey. */
 async function readRelationFacts(
 	client: Queryable,
-	schema: string,
-	names: readonly string[],
+	relations: readonly { readonly schema: string; readonly name: string }[],
 ): Promise<ReadonlyMap<string, RelationFacts>> {
-	if (names.length === 0) return new Map();
+	if (relations.length === 0) return new Map();
 	const rows = (
 		await client.query<{
+			nspname: string;
 			relname: string;
 			relkind: string;
 			relispartition: boolean;
 		}>(
-			`SELECT c.relname, c.relkind::text AS relkind, c.relispartition
+			`SELECT n.nspname, c.relname, c.relkind::text AS relkind, c.relispartition
 			   FROM pg_catalog.pg_class c
 			   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-			  WHERE n.nspname = $1 AND c.relname = ANY($2::text[])
-			    AND c.relkind IN ('r', 'p')`,
-			[schema, [...new Set(names)]],
+			   JOIN unnest($1::text[], $2::text[]) AS wanted(schema_name, relation_name)
+			     ON wanted.schema_name = n.nspname AND wanted.relation_name = c.relname
+			  WHERE c.relkind IN ('r', 'p')`,
+			[
+				relations.map((relation) => relation.schema),
+				relations.map((relation) => relation.name),
+			],
 		)
 	).rows;
 	return new Map(
 		rows.map((row) => [
-			row.relname,
+			relationKey(row.nspname, row.relname),
 			{ relkind: row.relkind, relispartition: row.relispartition },
 		]),
 	);
@@ -1590,6 +1609,7 @@ async function assertPairedIndexesValid(input: {
 			!adoptedTables.has(match.table),
 	);
 	const refused: { table: string; index: string }[] = [];
+	const managedTables = new Map<string, boolean>();
 	for (const match of candidates) {
 		const name = match.live.name;
 		if (name === undefined) continue;
@@ -1601,7 +1621,13 @@ async function assertPairedIndexesValid(input: {
 			kind: 'table',
 			name: match.table,
 		};
-		if ((await isManagedCurrent(client, tableAddress)) !== 'managed') continue;
+		let tableManaged = managedTables.get(match.table);
+		if (tableManaged === undefined) {
+			tableManaged =
+				(await isManagedCurrent(client, tableAddress)) === 'managed';
+			managedTables.set(match.table, tableManaged);
+		}
+		if (!tableManaged) continue;
 		refused.push({ table: match.table, index: name });
 	}
 	if (refused.length === 0) return;
@@ -1616,17 +1642,20 @@ async function assertPairedIndexesValid(input: {
 				relname: string;
 				relkind: string;
 				schema: string;
+				table_name: string;
 				valid: boolean;
 				ready: boolean;
 				parent: string | null;
 				parent_schema: string | null;
 			}>(
 				`SELECT c.relname, c.relkind::text AS relkind, n.nspname AS schema,
+				        t.relname AS table_name,
 				        x.indisvalid AS valid, x.indisready AS ready,
 				        pc.relname AS parent, pn.nspname AS parent_schema
 				   FROM pg_catalog.pg_class c
 				   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 				   JOIN pg_catalog.pg_index x ON x.indexrelid = c.oid
+				   JOIN pg_catalog.pg_class t ON t.oid = x.indrelid
 				   LEFT JOIN pg_catalog.pg_inherits i ON i.inhrelid = c.oid
 				   LEFT JOIN pg_catalog.pg_class pc ON pc.oid = i.inhparent
 				   LEFT JOIN pg_catalog.pg_namespace pn ON pn.oid = pc.relnamespace
@@ -1638,7 +1667,7 @@ async function assertPairedIndexesValid(input: {
 	const entries = refused.map(({ table, index }) => {
 		const head = `converge refuses invalid index ${quoted(index)} on ${quoted(table)}: `;
 		const fact = facts.get(index);
-		if (!fact || (fact.valid && fact.ready))
+		if (!fact || fact.table_name !== table || (fact.valid && fact.ready))
 			return `${head}it was not valid when compared and is gone or replaced now; run converge again before any repair`;
 		const self = `${quoted(fact.schema)}.${quoted(index)}`;
 		if (fact.relkind === 'I')
@@ -1682,23 +1711,38 @@ async function assertExistingTableAdmissions(input: {
 	);
 	const facts = await readRelationFacts(
 		client,
-		schema,
 		changes.flatMap((change) => {
 			const referenced = referencedTableAddress(change, database, schema);
-			return [change.table, ...(referenced ? [referenced.name] : [])];
+			return [
+				{ schema, name: change.table },
+				...(referenced
+					? [{ schema: referenced.schema ?? schema, name: referenced.name }]
+					: []),
+			];
 		}),
 	);
-	const partitioned = (name: string) => {
-		if (isCreated(name))
-			return createdShapes.get(name)?.partition !== undefined;
-		const fact = facts.get(name);
-		return fact !== undefined && (fact.relkind === 'p' || fact.relispartition);
-	};
+	const declaredTables = new Set(
+		[...model.tables.values()].map((table) => table.name),
+	);
+	const droppedIndexes = new Map(
+		changes.flatMap((change) =>
+			change.kind === 'drop_index' ? [[change.table, change] as const] : [],
+		),
+	);
+	// A partitioned table, read from the model when the call creates it.
+	const partitioned = (name: string, relationSchema = schema) =>
+		relationSchema === schema && isCreated(name)
+			? createdShapes.get(name)?.partition !== undefined
+			: facts.get(relationKey(relationSchema, name))?.relkind === 'p';
+	// A partition of a partitioned table; only a source may not be one.
+	const partition = (name: string) =>
+		!isCreated(name) &&
+		facts.get(relationKey(schema, name))?.relispartition === true;
 	for (const change of changes) {
 		if (change.kind === 'create_index' && !isCreated(change.table)) {
 			const index = indexForChange(change);
 			const name = index?.name ?? '';
-			if (facts.get(change.table)?.relkind === 'p')
+			if (facts.get(relationKey(schema, change.table))?.relkind === 'p')
 				throw refusal(
 					'unsupported-change',
 					[change],
@@ -1710,10 +1754,7 @@ async function assertExistingTableAdmissions(input: {
 					[change],
 					`converge refuses create_index ${name} on ${change.table}: an index on an expression cannot be added to an existing table`,
 				);
-			const dropped = changes.find(
-				(candidate) =>
-					candidate.kind === 'drop_index' && candidate.table === change.table,
-			);
+			const dropped = droppedIndexes.get(change.table);
 			if (dropped)
 				throw refusal(
 					'unsupported-change',
@@ -1725,7 +1766,11 @@ async function assertExistingTableAdmissions(input: {
 			const fk = foreignKeyForChange(change);
 			const referenced = referencedTableAddress(change, database, schema);
 			if (!fk || !referenced) continue;
-			if (isCreated(change.table) && isCreated(referenced.name)) continue;
+			if (
+				isCreated(change.table) &&
+				createdTableAddresses.has(canonicalJsonDigest(referenced))
+			)
+				continue;
 			const name = fk.name ?? generatedAddress(change, database, schema).name;
 			const head = `converge refuses add_foreign_key ${name} on ${change.table}`;
 			if (referenced.schema !== schema)
@@ -1734,10 +1779,7 @@ async function assertExistingTableAdmissions(input: {
 					[change],
 					`${head}: it references a table in another schema`,
 				);
-			const declared = [...model.tables.values()].some(
-				(table) => table.name === referenced.name,
-			);
-			if (!declared)
+			if (!declaredTables.has(referenced.name))
 				throw refusal(
 					'unsupported-change',
 					[change],
@@ -1749,7 +1791,11 @@ async function assertExistingTableAdmissions(input: {
 					[change],
 					`${head}: it references ${referenced.name}, which this call adopts`,
 				);
-			if (partitioned(change.table) || partitioned(referenced.name))
+			if (
+				partitioned(change.table) ||
+				partition(change.table) ||
+				partitioned(referenced.name)
+			)
 				throw refusal(
 					'unsupported-change',
 					[change],
@@ -1763,7 +1809,9 @@ async function assertExistingTableAdmissions(input: {
 			const name = fk.name ?? generatedAddress(change, database, schema).name;
 			if (
 				partitioned(change.table) ||
-				(referenced !== undefined && partitioned(referenced.name))
+				partition(change.table) ||
+				(referenced !== undefined &&
+					partitioned(referenced.name, referenced.schema ?? schema))
 			)
 				throw refusal(
 					'unsupported-change',
@@ -1789,12 +1837,17 @@ function uncoveredExistingFkColumns(
 	changes: readonly SchemaChange[],
 	model: ModelIR,
 	isCreated: (table: string) => boolean,
-): readonly { readonly table: string; readonly column: string }[] {
+): readonly {
+	readonly change: SchemaChange;
+	readonly table: string;
+	readonly column: string;
+}[] {
+	const tables = new Map(
+		[...model.tables.values()].map((table) => [table.name, table]),
+	);
 	return changes.flatMap((change) => {
 		if (change.kind !== 'add_foreign_key' || isCreated(change.table)) return [];
-		const table = [...model.tables.values()].find(
-			(candidate) => candidate.name === change.table,
-		);
+		const table = tables.get(change.table);
 		const fk = foreignKeyForChange(change);
 		const column = fk?.columns[0];
 		return table !== undefined &&
@@ -1802,7 +1855,7 @@ function uncoveredExistingFkColumns(
 			fk.columns.length === 1 &&
 			column !== undefined &&
 			!hasDeclaredFkIndexAdmission(table, column)
-			? [{ table: change.table, column }]
+			? [{ change, table: change.table, column }]
 			: [];
 	});
 }
@@ -2142,10 +2195,12 @@ export function physicalConvergeOptions(
  * an index on a created table, and on an existing managed table only under
  * `existingTableIndexes: 'build-in-transaction'`. It adds a foreign key on a
  * created table, and on an existing managed table as a `NOT VALID` addition
- * followed by its validation, when the referenced table is declared, in the
+ * followed by its validation (the addition alone for a foreign key declared
+ * `notValid: true`), when the referenced table is declared, in the
  * target schema, created or managed, and not adopted by the call, and no
- * partitioned table or partition is involved; it validates a `NOT VALID`
- * foreign key it manages. A declared index whose live index is not valid, on
+ * partitioned table or partition is involved (a foreign key between two
+ * tables the call creates keeps its rule, partitioned or not); it validates a `NOT VALID`
+ * foreign key it manages once the model declares it valid. A declared index whose live index is not valid, on
  * a managed table, refuses the call with its repair. See the converge guide.
  * Other defaulted original database types are refused.
  *
@@ -2709,13 +2764,9 @@ export async function convergePgPhysical(
 			(table) => createdTableNames.has(table),
 		);
 		if (uncoveredExisting.length > 0) {
-			const tables = new Set(uncoveredExisting.map(({ table }) => table));
 			throw refusal(
 				'unsupported-change',
-				diff.changes.filter(
-					(change) =>
-						change.kind === 'add_foreign_key' && tables.has(change.table),
-				),
+				uncoveredExisting.map(({ change }) => change),
 				`converge refuses fresh foreign keys without a declared foreign key index: ${uncoveredExisting.map(({ table, column }) => `${table}.${column}`).join(', ')}; declare a single-column index on each listed column, or a primary key or btree index (non-partial, without expressions) whose first column is that column`,
 			);
 		}

@@ -12,7 +12,8 @@ tables the same call creates ("It admits only startup-safe additions", the parag
 "The tables a call creates commit atomically" on admission by ledger provenance, and the
 consequence on a new index, CHECK constraint or foreign key on an existing managed table). Converge
 now builds a declared index on an existing managed table when the caller opts in, and adds a foreign
-key on an existing managed table as a `NOT VALID` addition followed by its validation; the converge
+key on an existing managed table as a `NOT VALID` addition followed by its validation (the addition
+alone when declared `notValid: true`); the converge
 guide carries the rule. Still in force: every step is transactional, converge runs are not
 journaled, and CHECK constraints on existing tables stay refused.
 

@@ -107,8 +107,9 @@ runs still executing, and the execution ids no dbsp command resolves, whose owne
   the index's identity (see [Index records and removals](#index-records-and-removals)).
 - **Removal of an index it manages** once the model stops declaring it.
 - **Indexes on tables it manages**, only when you pass `existingTableIndexes: 'build-in-transaction'`,
-  and **foreign keys on tables it manages**, added then validated, with the validation of a
-  `NOT VALID` foreign key it manages (see
+  and **foreign keys on tables it manages**, added then validated (added only when declared
+  `notValid: true`), with the validation of a `NOT VALID` foreign key it manages once the model
+  declares it valid (see
   [Indexes and foreign keys on existing tables](#indexes-and-foreign-keys-on-existing-tables)).
 
 Apart from removing an index it manages, it does not drop, rename or change existing definitions, it does not add CHECK constraints
@@ -167,16 +168,17 @@ not managed by dbsp follows its own rules above.
   commits. A unique index the call builds on the existing table for its key runs just before that
   transaction, with the column additions it needs.
 - **Admission.** The referenced table must be in the converge schema, declared, created by the call
-  or managed, and not adopted by the same call (its foreign keys wait for the next call). The
+  or managed, and not adopted by the same call (adopt it first with a model without the foreign key, then add the foreign key). The
   referenced columns must be a primary key, a unique column or a declared unique index that is
   neither partial nor on an expression. A single-column referencing key on an existing table needs a
   declared index on that column (a primary key or unique column on it, a declared btree index with it
   as first column, without predicate or expression, or any declared single-column index on it): this
   is a declared-index rule, not a promise of an index usable before the addition. On a created table
   the automatic foreign-key index also counts.
-- **Partitioned tables.** An index on an existing partitioned table, a foreign key on a partitioned
-  table, on a partition or to a partitioned table that involves an existing table, and the validation
-  of such a foreign key are refused `unsupported-change`. A foreign key between two tables the same
+- **Partitioned tables.** An index on an existing partitioned table, a foreign key that involves an
+  existing table and is on a partitioned table or a partition or references a partitioned table, and
+  the validation of such a foreign key are refused `unsupported-change`. A partition can be
+  referenced. A foreign key between two tables the same
   call creates keeps its rule, partitioned or not.
 - **Validation of a foreign key you made `NOT VALID`.** When the model declares a foreign key valid
   and its live constraint is `NOT VALID`, converge validates it if dbsp manages a constraint of that
@@ -594,7 +596,8 @@ them as `unmanaged-object`. Two ways take them into management:
   [Index records and removals](#index-records-and-removals)).
 - A declared index that is not valid on a table the call adopts does not stop the adoption; the next
   call, which reads the table as managed, refuses it with its repair (see [Refusals](#refusals)).
-- A foreign key to a table adopted in the same call is refused; the next call adds it.
+- A foreign key to a table adopted in the same call is refused: adopt the table first with a model
+  without that foreign key, then add the foreign key in a later call.
 - Without `adopt-existing`, `adopt: true` on a table that does not exist is refused, so do not set it
   on a fresh install.
 - An install that lags the model, for example a missing column, must be brought to the model before

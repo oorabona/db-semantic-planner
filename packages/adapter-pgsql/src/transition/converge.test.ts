@@ -2113,6 +2113,61 @@ describe('convergePg refusal boundary', () => {
 		);
 	});
 
+	it('reads the partitioning of a validation target in its own schema', async () => {
+		const users: TableIR = {
+			name: 'users',
+			columns: [{ name: 'parent_id', type: 'integer', nullable: true }],
+			foreignKeys: [
+				{
+					name: 'fk_users_parent_id',
+					columns: ['parent_id'],
+					references: { schema: 'other', table: 'parent', columns: ['id'] },
+				},
+			],
+			indexes: [{ name: 'users_parent_id_index', columns: ['parent_id'] }],
+		};
+		mocks.compare.mockResolvedValue({
+			changes: [
+				{
+					...change('validate_constraint', { fk: users.foreignKeys[0] }),
+					table: 'users',
+				},
+			],
+		});
+		mockManagedObjects();
+		const base = client();
+		const query = base.query as unknown as (
+			sql: string,
+			params?: unknown[],
+		) => Promise<unknown>;
+		const partitionedOther = {
+			...base,
+			query: vi.fn(async (sql: string, params?: unknown[]) =>
+				sql.includes('wanted(schema_name, relation_name)')
+					? {
+							rows: [
+								{
+									nspname: 'other',
+									relname: 'parent',
+									relkind: 'p',
+									relispartition: false,
+								},
+							],
+						}
+					: query(sql, params),
+			),
+		} as unknown as PoolClient;
+
+		await expect(
+			convergePg(poolFor(partitionedOther), modelWithTables([users])),
+		).rejects.toMatchObject({
+			refusal: 'unsupported-change',
+			detail:
+				'converge refuses validate_constraint fk_users_parent_id on users: a partitioned table or a partition is involved',
+		});
+		expect(mocks.execute).not.toHaveBeenCalled();
+	});
+
 	it('digests a split foreign key manifest with its addition and its validation', async () => {
 		const parent: TableIR = {
 			name: 'parent',
