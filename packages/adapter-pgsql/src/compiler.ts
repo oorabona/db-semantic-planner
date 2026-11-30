@@ -2684,7 +2684,13 @@ export class PlanCompiler {
 		const hasBatch = ranges.some(isUnnestRange);
 		if (this.rawJoins.length > 0) {
 			if (plan.batchValuesFromNode) refuseBatchLock();
-			return [sqlRangeVar(this.tableIdentifier(plan.rootTable))];
+			return [
+				sqlRangeVar(
+					plan.rootAlias !== undefined
+						? queryLocal(plan.rootAlias)
+						: this.tableIdentifier(plan.rootTable),
+				),
+			];
 		}
 		if (!hasBatch) return undefined;
 		const targets: Node[] = [];

@@ -372,6 +372,22 @@ describe('batchSet keeps its array casts (ADR 0011 delivery 4)', () => {
 		).toBe(
 			'UPDATE c SET ts = t.ts,j = t.j,n = t.n,f = t.f,g = t.g FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS timestamp[])) AS ts, pg_catalog.unnest(CAST($3 AS json[])) AS j, pg_catalog.unnest(CAST($4 AS int4[])) AS n, pg_catalog.unnest(CAST($5 AS float4[])) AS f, pg_catalog.unnest(CAST($6 AS float8[])) AS g) AS t WHERE c.id = t.id',
 		);
+		expect(
+			orm
+				.update('c')
+				.batchSet('id', [
+					{ id: 1, ...row },
+					{ id: 2, ...row },
+				])
+				.dump().parameters,
+		).toEqual([
+			[1, 2],
+			[null, null],
+			[null, null],
+			[null, null],
+			[null, null],
+			[null, null],
+		]);
 		const at = new Date('2024-01-01T12:00:00Z');
 		expect(
 			orm
@@ -381,6 +397,12 @@ describe('batchSet keeps its array casts (ADR 0011 delivery 4)', () => {
 		).toBe(
 			'UPDATE c SET n = t.n FROM (SELECT pg_catalog.unnest(CAST($1 AS timestamp[])) AS ts, pg_catalog.unnest(CAST($2 AS int4[])) AS n) AS t WHERE c.ts = t.ts',
 		);
+		expect(
+			orm
+				.update('c')
+				.batchSet('ts', [{ ts: at, n: 1 }])
+				.dump().parameters,
+		).toEqual([[at], [1]]);
 	});
 });
 
@@ -888,12 +910,26 @@ describe('batchSet duplicate match check (#1178)', () => {
 			`WITH dbsp_batch AS (UPDATE calls SET callee_id = t.callee_id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS callee_id) AS t WHERE calls.id = t.id RETURNING calls.id AS dbsp_i0, COALESCE(t.id, calls.id) AS dbsp_k0) SELECT dbsp_batch.dbsp_i0 AS id FROM dbsp_batch WHERE (SELECT CAST(('batchSet on calls: ' || count(*)) || ' updated rows match more than one batch row' AS int4) FROM (SELECT 1 FROM (SELECT dbsp_k0, row_number() OVER () AS dbsp_rn FROM dbsp_batch) AS r JOIN (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS s ON r.dbsp_k0 = s.id GROUP BY r.dbsp_rn HAVING count(*) > 1) AS d HAVING count(*) > 0) IS NULL`,
 		);
 
+		expect(
+			adapter().compileBatchUpdate({ ...base, returning: ['id'] }).parameters,
+		).toEqual([
+			[10, 20],
+			[42, 43],
+		]);
+
 		// The star is the target's row then the batch source's columns.
 		expect(
 			adapter().compileBatchUpdate({ ...base, returning: ['*'] }).sql,
 		).toBe(
 			`WITH dbsp_batch AS (UPDATE calls SET callee_id = t.callee_id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS callee_id) AS t WHERE calls.id = t.id RETURNING CASE WHEN true THEN calls.* END AS dbsp_row0, t.id AS dbsp_s0_0, t.callee_id AS dbsp_s0_1, COALESCE(t.id, calls.id) AS dbsp_k0) SELECT (dbsp_batch.dbsp_row0).*, dbsp_batch.dbsp_s0_0 AS id, dbsp_batch.dbsp_s0_1 AS callee_id FROM dbsp_batch WHERE (SELECT CAST(('batchSet on calls: ' || count(*)) || ' updated rows match more than one batch row' AS int4) FROM (SELECT 1 FROM (SELECT dbsp_k0, row_number() OVER () AS dbsp_rn FROM dbsp_batch) AS r JOIN (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS s ON r.dbsp_k0 = s.id GROUP BY r.dbsp_rn HAVING count(*) > 1) AS d HAVING count(*) > 0) IS NULL`,
 		);
+
+		expect(
+			adapter().compileBatchUpdate({ ...base, returning: ['*'] }).parameters,
+		).toEqual([
+			[10, 20],
+			[42, 43],
+		]);
 
 		// A filter takes $1: the UPDATE's casts and the check read $2.
 		const filtered = orm()
@@ -926,6 +962,14 @@ describe('batchSet duplicate match check (#1178)', () => {
 			`WITH dbsp_batch AS (UPDATE calls SET callee_id = t.callee_id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS callee_id) AS t WHERE calls.id = t.id AND calls.id = t.id RETURNING COALESCE(t.id, calls.id) AS dbsp_k0) SELECT FROM dbsp_batch WHERE (SELECT CAST(('batchSet on calls: ' || count(*)) || ' updated rows match more than one batch row' AS int4) FROM (SELECT 1 FROM (SELECT dbsp_k0, row_number() OVER () AS dbsp_rn FROM dbsp_batch) AS r JOIN (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS s ON r.dbsp_k0 = s.id GROUP BY r.dbsp_rn HAVING count(*) > 1) AS d HAVING count(*) > 0) IS NULL`,
 		);
 
+		expect(
+			adapter().compileBatchUpdate({ ...base, matchColumns: ['id', 'id'] })
+				.parameters,
+		).toEqual([
+			[10, 20],
+			[42, 43],
+		]);
+
 		// The CTE never takes the target's name.
 		expect(
 			adapter().compileBatchUpdate({
@@ -940,6 +984,16 @@ describe('batchSet duplicate match check (#1178)', () => {
 		);
 
 		expect(
+			adapter().compileBatchUpdate({
+				type: 'batchUpdate',
+				table: 'dbsp_batch',
+				matchColumns: ['id'],
+				updates: [{ id: 1, v: 2 }],
+				duplicateMatchCheck: true,
+			}).parameters,
+		).toEqual([[1], [2]]);
+
+		expect(
 			orm()
 				.withSchema('s')
 				.update('calls')
@@ -948,6 +1002,16 @@ describe('batchSet duplicate match check (#1178)', () => {
 		).toBe(
 			`WITH dbsp_batch AS (UPDATE s.calls SET callee_id = t.callee_id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS callee_id) AS t WHERE calls.id = t.id RETURNING COALESCE(t.id, calls.id) AS dbsp_k0) SELECT FROM dbsp_batch WHERE (SELECT CAST(('batchSet on calls: ' || count(*)) || ' updated rows match more than one batch row' AS int4) FROM (SELECT 1 FROM (SELECT dbsp_k0, row_number() OVER () AS dbsp_rn FROM dbsp_batch) AS r JOIN (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS s ON r.dbsp_k0 = s.id GROUP BY r.dbsp_rn HAVING count(*) > 1) AS d HAVING count(*) > 0) IS NULL`,
 		);
+		expect(
+			orm()
+				.withSchema('s')
+				.update('calls')
+				.batchSet('id', rows, { duplicateMatchCheck: true })
+				.dump().parameters,
+		).toEqual([
+			[10, 20],
+			[42, 43],
+		]);
 	});
 
 	it('names the logical table in the raised text and the physical one in the UPDATE', () => {
@@ -972,6 +1036,7 @@ describe('batchSet duplicate match check (#1178)', () => {
 		expect(compiled.sql).toBe(
 			`WITH dbsp_batch AS (UPDATE aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa SET v = t.v FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS v) AS t WHERE aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.id = t.id RETURNING COALESCE(t.id, aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.id) AS dbsp_k0) SELECT FROM dbsp_batch WHERE (SELECT CAST(('batchSet on aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: ' || count(*)) || ' updated rows match more than one batch row' AS int4) FROM (SELECT 1 FROM (SELECT dbsp_k0, row_number() OVER () AS dbsp_rn FROM dbsp_batch) AS r JOIN (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS s ON r.dbsp_k0 = s.id GROUP BY r.dbsp_rn HAVING count(*) > 1) AS d HAVING count(*) > 0) IS NULL`,
 		);
+		expect(compiled.parameters).toEqual([[1], [2]]);
 	});
 
 	it('keeps the projection refusals of a batch RETURNING', () => {

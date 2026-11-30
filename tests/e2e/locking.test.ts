@@ -369,9 +369,9 @@ describe('E15 — Row-level locking', () => {
 						`SELECT id FROM "${SCHEMA}".jobs WHERE id = 1 FOR UPDATE NOWAIT`,
 					),
 				).rejects.toThrow(/could not obtain lock/);
-				await other.query('ROLLBACK');
-				await reader.query('ROLLBACK');
 			} finally {
+				await other.query('ROLLBACK').catch(() => undefined);
+				await reader.query('ROLLBACK').catch(() => undefined);
 				if (!scoped) await reader.query('RESET search_path');
 				reader.release();
 				other.release();

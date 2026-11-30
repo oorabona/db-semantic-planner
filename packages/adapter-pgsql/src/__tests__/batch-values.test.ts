@@ -360,8 +360,9 @@ describe('batchValues() SQL injection prevention (DEFECT-1)', () => {
 		const dump = (orm as any).from(batch).dump();
 		const sql = ws(dump.sql);
 		// Deparser quoteIdent wraps mixed-case names in double-quotes
-		expect(sql).toContain('"MyBatch"');
-		expect(sql).toContain('"UserId"');
+		expect(sql).toBe(
+			'SELECT "MyBatch".* FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS "UserId") AS "MyBatch"',
+		);
 	});
 
 	it('T-SEC-7: deparser quotes column names in JOIN unnest (defense-in-depth)', () => {
@@ -381,9 +382,10 @@ describe('batchValues() SQL injection prevention (DEFECT-1)', () => {
 			.join(batch, { on: eq('users.id', ref('FilterSet.MyId')), type: 'inner' })
 			.dump();
 		const sql = ws(dump.sql);
-		// Both alias and column must be double-quoted in the AS clause
-		expect(sql).toContain('"FilterSet"');
-		expect(sql).toContain('"MyId"');
+		// Both alias and column must be double-quoted inside the range
+		expect(sql).toBe(
+			'SELECT users.* FROM users JOIN (SELECT pg_catalog.unnest(CAST($1 AS uuid[])) AS "MyId") AS "FilterSet" ON users.id = "FilterSet"."MyId"',
+		);
 	});
 
 	// -----------------------------------------------------------------------
