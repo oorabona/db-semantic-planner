@@ -27,6 +27,7 @@ import type {
 	UnnestCteIntent,
 } from '@dbsp/types';
 import { executeCompiledQuery } from '../adapter.js';
+import { isBoundPayload } from '../intent-payload.js';
 import { requireAdapter as requireAdapterUtil } from './builder-utils.js';
 import { InvalidOperationError } from './errors.js';
 import { QueryBuilderImpl } from './query-builder.js';
@@ -493,7 +494,14 @@ function refuseLockOnCteRead(
 	const names = new Set(visible);
 	const seen = new Set<object>();
 	const visit = (value: unknown): void => {
-		if (typeof value !== 'object' || value === null || seen.has(value)) return;
+		if (
+			typeof value !== 'object' ||
+			value === null ||
+			seen.has(value) ||
+			ArrayBuffer.isView(value) ||
+			value instanceof Date
+		)
+			return;
 		seen.add(value);
 		if (Array.isArray(value)) {
 			for (const item of value) visit(item);
@@ -501,13 +509,20 @@ function refuseLockOnCteRead(
 		}
 		const node = value as Record<string, unknown>;
 		if (
-			node.lock !== undefined &&
+			node.type === 'select' &&
+			typeof node.lock === 'object' &&
+			node.lock !== null &&
 			typeof node.from === 'string' &&
 			names.has(node.from) &&
 			node.batchValuesSource === undefined
 		)
 			refuse(LOCK_REASON);
-		for (const child of Object.values(node)) visit(child);
+		for (const [key, child] of Object.entries(node)) {
+			// A bound value is data, never a query: a JSON literal shaped like a
+			// locked SELECT is not one.
+			if (isBoundPayload(node, key, child)) continue;
+			visit(child);
+		}
 	};
 	visit(intent);
 }

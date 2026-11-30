@@ -1953,6 +1953,22 @@ describe('a query body CTE (#1190)', () => {
 		).toEqual([[1], [7]]);
 	});
 
+	it('does not read a bound value shaped like a locked query as a lock', () => {
+		const built = orm
+			.withCte('raw')
+			.as(orm.select('posts').columns(['id']))
+			.query(
+				orm.select('raw' as never).where(
+					eq('id', {
+						type: 'select',
+						from: 'raw',
+						lock: { strength: 'update' },
+					} as never),
+				),
+			);
+		expect(() => built.buildIntent()).not.toThrow();
+	});
+
 	it('refuses a lock on a SELECT that reads a CTE', () => {
 		const reason = refusal(
 			'withCte',

@@ -130,9 +130,6 @@ import {
 	type StreamOptions,
 } from './types.js';
 /**
- * Internal query builder implementation.
- */
-/**
  * True for a query builder, where a table is expected: `from()` and `join()`
  * refuse it and point to `withCte(name).as(query)`, the one way to name an
  * intermediate result.
@@ -140,6 +137,10 @@ import {
 export function isQueryBuilderSource(value: unknown): boolean {
 	return value instanceof QueryBuilderImpl || value instanceof SubqueryBuilder;
 }
+
+/**
+ * Internal query builder implementation.
+ */
 
 export class QueryBuilderImpl<TResult = unknown>
 	implements QueryBuilder<TResult>
