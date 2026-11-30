@@ -301,3 +301,82 @@ describe('QueryBuilder set operations — no adapter errors', () => {
 		await expect(setOpBuilder.all()).rejects.toThrow(ExecutionError);
 	});
 });
+
+// ---------------------------------------------------------------------------
+// orderBy / limit / offset on the set-operation builder (#271)
+// ---------------------------------------------------------------------------
+describe('ordering, limiting and offsetting a set operation (#271)', () => {
+	const arm = () => compilableOrm.select('employees').columns(['id', 'name']);
+	const ARMS =
+		'SELECT employees.id, employees.name FROM employees UNION ALL SELECT employees.id, employees.name FROM employees';
+
+	it('derives a new builder each time and leaves the original unchanged (AC-15)', () => {
+		const s = arm().unionAll(arm());
+		const o = s.orderBy('id');
+		expect(s.dump().sql).toBe(ARMS);
+		o.limit(1);
+		o.offset(1);
+		expect(o.dump().sql).toBe(`${ARMS} ORDER BY id ASC`);
+		expect(o.orderBy('name').dump().sql).toBe(
+			`${ARMS} ORDER BY id ASC, name ASC`,
+		);
+		expect(o.orderBy('id', 'desc').dump().sql).toBe(
+			`${ARMS} ORDER BY id ASC, id DESC`,
+		);
+	});
+
+	it('refuses the three methods when the adapter lacks supportsSetOperationTail (AC-18)', () => {
+		const s = () =>
+			orm
+				.select('employees')
+				.columns(['id'])
+				.unionAll(orm.select('employees').columns(['id']));
+		const message =
+			'ordering, limiting or offsetting a set operation is not supported by this adapter; it does not declare supportsSetOperationTail';
+		expect(() => s().orderBy('id')).toThrow(message);
+		expect(() => s().limit(1)).toThrow(message);
+		expect(() => s().offset(1)).toThrow(message);
+	});
+
+	it('refuses invalid builder input (RF-3)', () => {
+		const s = () => arm().unionAll(arm());
+		const cases: [() => unknown, string][] = [
+			[
+				() => s().orderBy([]),
+				'a set operation is ordered by an output column name, or a non-empty list',
+			],
+			[
+				() => s().orderBy(''),
+				'a set operation is ordered by the name of an output column of its first query',
+			],
+			[
+				() => s().orderBy([{ column: 1 as never }]),
+				'a set operation is ordered by the name of an output column of its first query',
+			],
+			[
+				() => s().orderBy(compilableOrm.tables.employees.id as never, 'desc'),
+				'column refs and expressions are not accepted',
+			],
+			[
+				() =>
+					(s().orderBy as (...args: unknown[]) => unknown)(
+						[{ column: 'id' }],
+						'desc',
+					),
+				'a list of keys carries its direction and nulls in each entry',
+			],
+			[
+				() =>
+					(s().orderBy as (...args: unknown[]) => unknown)(
+						[{ column: 'id' }],
+						undefined,
+						{ nulls: 'first' },
+					),
+				'a list of keys carries its direction and nulls in each entry',
+			],
+			[() => s().limit(-1), 'Invalid limit'],
+			[() => s().offset(1.5), 'offset must be a non-negative safe integer'],
+		];
+		for (const [call, message] of cases) expect(call).toThrow(message);
+	});
+});

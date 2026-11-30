@@ -1018,7 +1018,13 @@ function deparseSelectStmt(node: SelectStmt): string {
 				setOp = op;
 		}
 		const setWith = rec.withClause as WithClause | undefined;
-		const body = `${left} ${setOp} ${right}`;
+		const tail: string[] = [];
+		const setSort = node.sortClause ?? [];
+		if (setSort.length > 0)
+			tail.push(`ORDER BY ${setSort.map(nodeToStr).join(', ')}`);
+		if (node.limitCount) tail.push(`LIMIT ${deparse(node.limitCount)}`);
+		if (node.limitOffset) tail.push(`OFFSET ${deparse(node.limitOffset)}`);
+		const body = [`${left} ${setOp} ${right}`, ...tail].join(' ');
 		return setWith ? `${deparseWithClause(setWith)} ${body}` : body;
 	}
 

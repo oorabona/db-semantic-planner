@@ -277,6 +277,23 @@ describe('#310 bigint js read type e2e', () => {
 				.execute(),
 		).rejects.toThrow(RangeError);
 	});
+	it('keeps a bigint read type on an ordered, capped set operation (#271)', async () => {
+		const adapter = await getTestAdapter();
+		const orm = createOrm({ schema: bigintReadSchema, adapter }).withSchema(
+			SCHEMA,
+		);
+		const arm = (id: number) =>
+			orm.select('readings').where(eq('id', id)).columns(['id', 'observedAt']);
+		const rows = (await arm(1)
+			.unionAll(arm(2))
+			.orderBy('id', 'desc')
+			.limit(2)
+			.all()) as Array<{ id: number; observedAt: bigint }>;
+		expect(rows).toEqual([
+			{ id: 2, observedAt: WRITTEN_BIGINT },
+			{ id: 1, observedAt: WRITTEN_BIGINT },
+		]);
+	});
 });
 
 // Characterisation: the rows a query over a local relation returns today

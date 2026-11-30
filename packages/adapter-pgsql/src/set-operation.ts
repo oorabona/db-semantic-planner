@@ -12,10 +12,14 @@ import type {
 	QueryIntent,
 	SetOperationIntent,
 } from '@dbsp/types';
+import type { Node } from '@pgsql/types';
+import { integerNode, sortBy } from './ast-helpers.js';
+import { truncateIdentifier } from './column-metadata.js';
 import { deparseQuoted } from './deparse.js';
 import {
 	foldPositionalUnion,
 	type ProjectionEnvelope,
+	preserveOneToOne,
 } from './projection-envelope.js';
 import { assertRelationalOutput } from './relational-output.js';
 import {
@@ -69,12 +73,168 @@ export function compileSetOperationEnvelope(
 	);
 	const parameters = [...left.parameters, ...right.parameters];
 
-	return foldPositionalUnion([left, right], {
+	const merged = foldPositionalUnion([left, right], {
 		sql: deparseQuoted(ast),
 		parameters,
 		ast,
 		reason: 'set-operation-positional-merge',
 	});
+	// The first query's own outputs: positional folding may drop the merged
+	// projection, never the names and provenance of the first query.
+	const first = firstQueryOf.get(left) ?? left;
+	const result =
+		intent.orderBy === undefined &&
+		intent.limit === undefined &&
+		intent.offset === undefined
+			? merged
+			: (() => {
+					const ordered = orderedStatement(intent, first, ast);
+					return preserveOneToOne(merged, {
+						sql: deparseQuoted(ordered),
+						parameters,
+						ast: ordered,
+					});
+				})();
+	firstQueryOf.set(result, first);
+	return result;
+}
+
+/** The envelope of the first query a compiled set operation reads. */
+const firstQueryOf = new WeakMap<ProjectionEnvelope, ProjectionEnvelope>();
+
+/** A count of rows: a non-negative safe integer, whatever built the intent. */
+function rowCount(value: unknown, option: 'limit' | 'offset'): number {
+	if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0)
+		throw new Error(
+			`Invalid set operation ${option}: it must be a non-negative safe integer.`,
+		);
+	return value;
+}
+
+/**
+ * The set operation with its ORDER BY, LIMIT and OFFSET. PostgreSQL orders a
+ * set operation by the output names of its first query. A key is accepted
+ * only when that query states its name: an output it aliases, a column it
+ * selects, or a declared column a `*` returns. A name the database would
+ * choose for an unaliased expression is refused by name.
+ */
+function orderedStatement(
+	intent: SetOperationIntent,
+	first: ProjectionEnvelope,
+	ast: Node,
+): Node {
+	if (
+		intent.orderBy !== undefined &&
+		(!Array.isArray(intent.orderBy) || intent.orderBy.length === 0)
+	)
+		throw new Error(
+			'Invalid set operation orderBy: it must list at least one key.',
+		);
+	for (const key of intent.orderBy ?? []) {
+		if ((key as { expression?: unknown })?.expression !== undefined)
+			throw new Error(
+				'Invalid set operation orderBy: a key is an output column name, not an expression.',
+			);
+		if (typeof key?.field !== 'string' || key.field === '')
+			throw new Error(
+				'Invalid set operation orderBy: a key is the name of an output column of the first query.',
+			);
+		if (key.direction !== 'asc' && key.direction !== 'desc')
+			throw new Error(
+				`Invalid set operation orderBy: '${key.field}' has direction '${String(key.direction)}'; use 'asc' or 'desc'.`,
+			);
+		if (
+			key.nulls !== undefined &&
+			key.nulls !== 'first' &&
+			key.nulls !== 'last'
+		)
+			throw new Error(
+				`Invalid set operation orderBy: '${key.field}' has nulls '${String(key.nulls)}'; use 'first' or 'last'.`,
+			);
+	}
+	const statement = (ast as { SelectStmt: Record<string, unknown> }).SelectStmt;
+	const targets = firstQueryTargets(ast);
+	const sortClause = (intent.orderBy ?? []).map((key) =>
+		sortBy(
+			{
+				ColumnRef: {
+					fields: [{ String: { sval: orderKey(key.field, first, targets) } }],
+				},
+			},
+			key.direction === 'desc' ? 'DESC' : 'ASC',
+			key.nulls === 'first'
+				? 'FIRST'
+				: key.nulls === 'last'
+					? 'LAST'
+					: 'DEFAULT',
+		),
+	);
+	return {
+		SelectStmt: {
+			...statement,
+			...(sortClause.length > 0 && { sortClause }),
+			...(intent.limit !== undefined && {
+				limitCount: integerNode(rowCount(intent.limit, 'limit')),
+				limitOption: 'LIMIT_OPTION_COUNT',
+			}),
+			...(intent.offset !== undefined && {
+				limitOffset: integerNode(rowCount(intent.offset, 'offset')),
+			}),
+		},
+	} as Node;
+}
+
+/** The target list of the first query a set operation reads. */
+function firstQueryTargets(ast: Node): readonly Record<string, unknown>[] {
+	let statement = (ast as { SelectStmt?: Record<string, unknown> }).SelectStmt;
+	while (statement?.op !== undefined && statement.op !== 'SETOP_NONE')
+		statement = statement.larg as Record<string, unknown> | undefined;
+	const targets = statement?.targetList;
+	return Array.isArray(targets) ? targets : [];
+}
+
+/**
+ * The name the combined result returns for `field`: a name the first query
+ * writes in its SQL targets, an alias or a column reference. Nothing is read
+ * through `*`, and no name the database would choose is predicted. A public
+ * key maps to a written name through the compiled projection. A name written
+ * twice, or also returned by a target nobody named, is left to PostgreSQL,
+ * which refuses the statement as ambiguous.
+ */
+function orderKey(
+	field: string,
+	first: ProjectionEnvelope,
+	targets: readonly Record<string, unknown>[],
+): string {
+	const written = new Set<string>();
+	for (const target of targets) {
+		const resTarget = target.ResTarget as
+			| { name?: unknown; val?: { ColumnRef?: { fields?: unknown[] } } }
+			| undefined;
+		if (typeof resTarget?.name === 'string') {
+			written.add(truncateIdentifier(resTarget.name, 63));
+			continue;
+		}
+		const last = resTarget?.val?.ColumnRef?.fields?.at(-1) as
+			| { String?: { sval?: unknown } }
+			| undefined;
+		if (typeof last?.String?.sval === 'string') written.add(last.String.sval);
+	}
+	if (written.has(field)) return field;
+	const projection = first.projection;
+	const mapped =
+		projection.kind === 'known'
+			? [...projection.outputs]
+					.filter(
+						([name, output]) =>
+							output.logicalKey === field && written.has(name),
+					)
+					.map(([name]) => name)
+			: [];
+	if (mapped.length === 1 && mapped[0] !== undefined) return mapped[0];
+	throw new Error(
+		`Cannot order a set operation by '${field}': select it there by name or give it an alias.`,
+	);
 }
 
 /**

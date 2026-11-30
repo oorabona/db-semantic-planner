@@ -91,6 +91,13 @@ export interface AdapterCapabilities {
 	 * flag itself.
 	 */
 	readonly supportsBatchDuplicateMatchCheck?: boolean;
+	/**
+	 * When true, compileSetOperation() honours `orderBy`, `limit` and
+	 * `offset` on a set-operation intent. When absent/false, core refuses
+	 * those methods on the set-operation builder; a direct caller of
+	 * compileSetOperation() checks this flag itself.
+	 */
+	readonly supportsSetOperationTail?: boolean;
 	readonly supportsRecursiveCTE: boolean;
 	readonly supportsWindowFunctions: boolean;
 	readonly supportsArrayType: boolean;

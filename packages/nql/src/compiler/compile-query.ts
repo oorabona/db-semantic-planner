@@ -1899,16 +1899,15 @@ function compileSetOperation(
 	const setClause = query.clauses[setClauseIndex] as NqlSetClause;
 
 	// Detect clauses following the set operation clause and throw rather than silently drop them.
-	// Modeling outer ORDER BY / LIMIT on a set operation result requires wrapping the set op in a
-	// subquery, which is a larger structural change. Fail-loud is safer than silent data loss.
+	// NQL syntax has no clause that applies to a set operation's result; the fluent
+	// SetOperationBuilder orders, caps and offsets it. Fail-loud is safer than silent data loss.
 	if (setClauseIndex < query.clauses.length - 1) {
 		const trailingTypes = query.clauses
 			.slice(setClauseIndex + 1)
 			.map((c) => c.type)
 			.join(', ');
 		throw new Error(
-			`Clauses after a set operation are not supported (found: ${trailingTypes}). ` +
-				'Wrap the set operation in a subquery or move the clause before the set operation.',
+			`Clauses after a set operation are not supported (found: ${trailingTypes}).`,
 		);
 	}
 

@@ -26,7 +26,7 @@ All six operators are defined in `packages/core/src/dx/set-operation-builder.ts`
 | `.except(q)` | `EXCEPT` | removed | Rows in left but not in right |
 | `.exceptAll(q)` | `EXCEPT ALL` | kept | Rows in left but not right, with duplicates |
 
-All six return a `SetOperationBuilder<TResult>` which supports `.all()`, `.first()`, and `.dump()`. You can chain further set operations on the result (e.g. `q1.union(q2).intersect(q3)`).
+All six return a `SetOperationBuilder<TResult>` which supports `.orderBy()`, `.limit()`, `.offset()`, `.all()`, `.first()`, and `.dump()`. You can chain further set operations on the result (e.g. `q1.union(q2).intersect(q3)`).
 
 ---
 
@@ -130,6 +130,41 @@ const combined = q1.union(q2).union(q3);
 ```
 
 Chaining is left-associative: `(q1 UNION q2) UNION q3`. If you need a different grouping, structure the builders accordingly.
+
+---
+
+## Ordering, limiting and offsetting the combined rows
+
+`.orderBy()`, `.limit()` and `.offset()` on a `SetOperationBuilder` apply to the combined rows, not to one arm:
+
+```typescript
+import { schema, createOrm, eq } from '@dbsp/core';
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+
+const db = schema({
+  calls: { id: 'integer', path: 'string', line: 'integer', verified: 'boolean' },
+} as const);
+const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
+
+const arm = (verified: boolean) =>
+  orm.select('calls').where(eq('verified', verified)).columns(['id', 'path', 'line']);
+
+arm(true)
+  .unionAll(arm(false))
+  .orderBy([{ column: 'path' }, { column: 'line', direction: 'desc', nulls: 'last' }])
+  .limit(20)
+  .dump();
+// SQL: SELECT calls.id, calls.path, calls.line FROM calls WHERE calls.verified = $1
+// UNION ALL SELECT calls.id, calls.path, calls.line FROM calls WHERE calls.verified = $2
+// ORDER BY path ASC, line DESC NULLS LAST LIMIT 20
+```
+
+- **Keys.** A key names an output of the **first** query, as PostgreSQL resolves it. It must be a name that query writes: an alias (`.as('rank')`), or a column it selects. A column reached only through `*`, an expression without an alias, or a name only a later arm uses is refused with `Cannot order a set operation by '<key>': select it there by name or give it an alias.` The later arms line up by position: their own aliases do not matter.
+- **Ambiguity.** If the written name is also returned by an expression without an alias, or by a physical column a `*` returns, PostgreSQL refuses the statement itself with `ORDER BY "<name>" is ambiguous`.
+- **Calls.** `orderBy` appends keys on each call; a second `limit` or `offset` replaces the first. Each call returns a new builder.
+- **Chaining.** Combining an ordered or capped set operation again keeps its tail inside it: `(a UNION ALL b ORDER BY id LIMIT 2) UNION ALL c`.
+- **Adapters.** The three methods need an adapter whose capabilities declare `supportsSetOperationTail`; the PostgreSQL adapter does. With another adapter they throw instead of losing the tail.
+- **NQL.** NQL has no clause for a set operation's result: `| order by` after a union is refused. Use the builder.
 
 ---
 

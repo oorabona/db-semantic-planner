@@ -42,6 +42,7 @@ const rootTypeAdditions = [
 	'ManyToManyOptions',
 	'ManyToManyDefinition',
 	'ReferenceLeaf',
+	'SetOperationOrderBySpec',
 ];
 const internalAdditions = [
 	// The mutation value rule's leaf and resolver (ADR 0011 delivery 4).

@@ -4,15 +4,19 @@
  */
 
 import {
+	batchValues,
+	cast,
 	createOrm,
 	eq,
 	exprRef,
 	fn,
 	literal,
 	nqlRaw,
+	param,
 	type QueryIntent,
 	ref,
 	schema,
+	star as starExpr,
 } from '@dbsp/core';
 import { compile } from '@dbsp/nql';
 import type {
@@ -780,5 +784,457 @@ describe('one tree per set operation (ADR 0012)', () => {
 		};
 		expect(parsedShape(result.sql)).toEqual(expected);
 		expect(builtShape(result as CompiledQuery)).toEqual(expected);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// ORDER BY / LIMIT / OFFSET over a set operation (#271)
+// ---------------------------------------------------------------------------
+describe('ordering, limiting and offsetting a set operation (#271)', () => {
+	const db = schema({
+		calls: {
+			id: { type: 'integer', primaryKey: true },
+			name: { type: 'text', nullable: true },
+			path: 'text',
+			line: 'integer',
+			verified: 'boolean',
+			weight: { type: 'bigint', js: 'bigint' },
+		},
+		marks: {
+			id: { type: 'integer', primaryKey: true },
+			path: 'text',
+			filePath: 'text',
+			line: 'integer',
+			verified: 'boolean',
+		},
+		tags: { id: { type: 'integer', primaryKey: true }, label: 'text' },
+	});
+	const adapter = createPgCompileOnlyAdapter();
+	const orm: any = createOrm({ schema: db, adapter, suppressDxWarnings: true });
+	const snake = createPgCompileOnlyAdapter({ dbCasing: 'snake_case' });
+	const snakeOrm: any = createOrm({
+		schema: db,
+		adapter: snake,
+		suppressDxWarnings: true,
+	});
+	const calls = (
+		v: boolean,
+		cols: unknown[] = ['id', 'name', 'path', 'line'],
+	) => orm.select('calls').where(eq('verified', v)).columns(cols);
+	const marks = (cols: unknown[]) => orm.select('marks').columns(cols);
+	const ARMS =
+		'SELECT calls.id, calls.name, calls.path, calls.line FROM calls WHERE calls.verified = $1 UNION ALL SELECT calls.id, calls.name, calls.path, calls.line FROM calls WHERE calls.verified = $2';
+	const ID_ARMS =
+		'SELECT marks.id FROM marks UNION ALL SELECT marks.id FROM marks';
+	const refusal = (key: string) =>
+		`Cannot order a set operation by '${key}': select it there by name or give it an alias.`;
+	const leaf = (cols: unknown[]) => marks(cols).buildIntent() as QueryIntent;
+	const direct = (fields: Partial<SetOperationIntent>) =>
+		adapter.compileSetOperation(
+			{
+				kind: 'setOperation',
+				op: 'union',
+				all: true,
+				left: leaf(['id']),
+				right: leaf(['id']),
+				...fields,
+			} as SetOperationIntent,
+			db.model,
+		);
+
+	it('appends two keys with direction and nulls and a limit, parameters unchanged (AC-1)', () => {
+		const dump = calls(true)
+			.unionAll(calls(false))
+			.orderBy([
+				{ column: 'path' },
+				{ column: 'name', direction: 'desc', nulls: 'last' },
+			])
+			.limit(20)
+			.dump();
+		expect(dump.sql).toBe(
+			`${ARMS} ORDER BY path ASC, name DESC NULLS LAST LIMIT 20`,
+		);
+		expect(dump.params).toEqual([true, false]);
+	});
+
+	it('appends the keys of a second orderBy call (AC-2)', () => {
+		expect(
+			calls(true)
+				.unionAll(calls(false))
+				.orderBy('path')
+				.orderBy('line', 'desc', { nulls: 'first' })
+				.dump().sql,
+		).toBe(`${ARMS} ORDER BY path ASC, line DESC NULLS FIRST`);
+	});
+
+	it('emits limit and offset as asked (AC-3)', () => {
+		const s = () => marks(['id']).unionAll(marks(['id']));
+		expect(s().orderBy('id').limit(2).offset(1).dump().sql).toBe(
+			`${ID_ARMS} ORDER BY id ASC LIMIT 2 OFFSET 1`,
+		);
+		expect(s().limit(1).limit(2).dump().sql).toBe(`${ID_ARMS} LIMIT 2`);
+		expect(s().offset(1).offset(3).dump().sql).toBe(`${ID_ARMS} OFFSET 3`);
+		expect(s().offset(2).dump().sql).toBe(`${ID_ARMS} OFFSET 2`);
+		expect(s().limit(1).dump().sql).toBe(`${ID_ARMS} LIMIT 1`);
+		expect(s().limit(0).offset(0).dump().sql).toBe(
+			`${ID_ARMS} LIMIT 0 OFFSET 0`,
+		);
+		expect(
+			s()
+				.orderBy('id')
+				.offset(2 ** 40)
+				.limit(2 ** 33)
+				.dump().sql,
+		).toBe(`${ID_ARMS} ORDER BY id ASC LIMIT 8589934592 OFFSET 1099511627776`);
+	});
+
+	it('keeps chained and nested tails where they belong (AC-4)', () => {
+		const a = () => marks(['id']);
+		expect(a().union(a()).unionAll(a()).orderBy('id', 'desc').dump().sql).toBe(
+			'(SELECT marks.id FROM marks UNION SELECT marks.id FROM marks) UNION ALL SELECT marks.id FROM marks ORDER BY id DESC',
+		);
+		expect(
+			a()
+				.unionAll(a())
+				.orderBy('id')
+				.limit(2)
+				.unionAll(a())
+				.orderBy('id', 'desc')
+				.dump().sql,
+		).toBe(
+			'(SELECT marks.id FROM marks UNION ALL SELECT marks.id FROM marks ORDER BY id ASC LIMIT 2) UNION ALL SELECT marks.id FROM marks ORDER BY id DESC',
+		);
+		const own = (v: boolean) =>
+			orm
+				.select('marks')
+				.where(eq('verified', v))
+				.columns(['id', 'line'])
+				.orderBy('line')
+				.limit(3);
+		const dump = own(true)
+			.unionAll(own(false))
+			.orderBy('id', 'desc')
+			.limit(5)
+			.dump();
+		expect(dump.sql).toBe(
+			'(SELECT marks.id, marks.line FROM marks WHERE marks.verified = $1 ORDER BY marks.line ASC LIMIT 3) UNION ALL (SELECT marks.id, marks.line FROM marks WHERE marks.verified = $2 ORDER BY marks.line ASC LIMIT 3) ORDER BY id DESC LIMIT 5',
+		);
+		expect(dump.params).toEqual([true, false]);
+		expect(a().intersect(a()).orderBy('id').limit(1).dump().sql).toBe(
+			'SELECT marks.id FROM marks INTERSECT SELECT marks.id FROM marks ORDER BY id ASC LIMIT 1',
+		);
+		expect(a().exceptAll(a()).orderBy('id').offset(1).dump().sql).toBe(
+			'SELECT marks.id FROM marks EXCEPT ALL SELECT marks.id FROM marks ORDER BY id ASC OFFSET 1',
+		);
+		expect(
+			adapter.compileSetOperation(
+				{
+					kind: 'setOperation',
+					op: 'union',
+					all: true,
+					left: leaf(['id']),
+					right: {
+						kind: 'setOperation',
+						op: 'union',
+						all: true,
+						left: leaf([exprRef('marks.id').as('rid')]),
+						right: leaf(['id']),
+						orderBy: [{ field: 'rid', direction: 'desc' }],
+						limit: 1,
+					},
+				} as SetOperationIntent,
+				db.model,
+			).sql,
+		).toBe(
+			'SELECT marks.id FROM marks UNION ALL (SELECT marks.id AS rid FROM marks UNION ALL SELECT marks.id FROM marks ORDER BY rid DESC LIMIT 1)',
+		);
+	});
+
+	it('orders by an alias of the first arm (AC-5)', () => {
+		expect(
+			marks(['id', fn('lower', exprRef('marks.path')).as('lname')])
+				.unionAll(marks(['id', 'path']))
+				.orderBy('lname')
+				.dump().sql,
+		).toBe(
+			'SELECT marks.id, lower(marks.path) AS lname FROM marks UNION ALL SELECT marks.id, marks.path FROM marks ORDER BY lname ASC',
+		);
+	});
+
+	it('orders by the written name of a public key under snake_case (AC-6)', () => {
+		const s = () => snakeOrm.select('marks').columns(['id', 'filePath']);
+		for (const key of ['filePath', 'file_path']) {
+			const compiled = snake.compileSetOperation(
+				s().unionAll(s()).orderBy(key).intent,
+				db.model,
+			);
+			expect(compiled.sql).toBe(
+				'SELECT marks.id, marks.file_path FROM marks UNION ALL SELECT marks.id, marks.file_path FROM marks ORDER BY file_path ASC',
+			);
+			expect([...(compiled.outputKeyMap ?? [])]).toEqual([
+				['id', 'id'],
+				['file_path', 'filePath'],
+			]);
+		}
+		const both = {
+			type: 'select',
+			from: 'marks',
+			select: {
+				type: 'expressions',
+				columns: [
+					{ kind: 'column', column: 'file_path' },
+					{ kind: 'ref', column: 'marks.id', as: 'filePath' },
+				],
+			},
+		} as unknown as QueryIntent;
+		const BOTH =
+			'SELECT marks.file_path, marks.id AS "filePath" FROM marks UNION ALL SELECT marks.file_path, marks.id AS "filePath" FROM marks';
+		const order = (key: string) =>
+			snake.compileSetOperation(
+				{
+					kind: 'setOperation',
+					op: 'union',
+					all: true,
+					left: both,
+					right: both,
+					orderBy: [{ field: key, direction: 'asc' }],
+				},
+				db.model,
+			).sql;
+		expect(order('filePath')).toBe(`${BOTH} ORDER BY "filePath" ASC`);
+		expect(order('file_path')).toBe(`${BOTH} ORDER BY file_path ASC`);
+		const folded = snakeOrm
+			.select('marks')
+			.columns(['filePath', fn('lower', exprRef('marks.path'))])
+			.unionAll(snakeOrm.select('marks').columns(['filePath', 'path']))
+			.orderBy('filePath');
+		expect(snake.compileSetOperation(folded.intent, db.model).sql).toBe(
+			'SELECT marks.file_path, lower(marks.path) FROM marks UNION ALL SELECT marks.file_path, marks.path FROM marks ORDER BY file_path ASC',
+		);
+	});
+
+	it('orders a binding by a referenced column, in either spelling (AC-7)', () => {
+		const result = compile(
+			'marks | select id | bind v\nv | select id | union (marks | select id)',
+			db.model,
+		);
+		if (!result.success || !result.ast)
+			throw new Error(result.errors[0]?.message);
+		const ast = result.ast as CompiledNqlQuery;
+		const setOperation = ast.setOperation as SetOperationIntent;
+		for (const [column, keys] of [
+			[{ kind: 'column', column: 'id' }, [['id', 'id']]],
+			[{ kind: 'ref', column: 'v.id' }, []],
+		] as const) {
+			const compiled = adapter.compile(
+				{
+					...ast,
+					setOperation: {
+						...setOperation,
+						left: {
+							...(setOperation.left as QueryIntent),
+							select: { type: 'expressions', columns: [column] },
+						} as QueryIntent,
+						orderBy: [{ field: 'id', direction: 'asc' }],
+					},
+				},
+				{ model: db.model },
+			);
+			expect(compiled.sql).toBe(
+				'WITH v AS (SELECT marks.id FROM marks) SELECT v.id FROM v UNION SELECT marks.id FROM marks ORDER BY id ASC',
+			);
+			expect([...(compiled.outputKeyMap ?? [])]).toEqual(keys);
+		}
+	});
+
+	it('keeps the read type of an ordered, capped set operation (AC-9)', () => {
+		const arm = (v: boolean) => calls(v, ['id', 'weight']);
+		const compiled = adapter.compileSetOperation(
+			arm(true).unionAll(arm(false)).orderBy('weight', 'desc').limit(2).intent,
+			db.model,
+		);
+		expect([...(compiled.columnMetadata ?? [])]).toEqual([
+			['weight', { table: 'calls', column: 'weight', js: 'bigint' }],
+		]);
+	});
+
+	it('quotes a mixed-case or multibyte alias key at its returned name (AC-14)', () => {
+		const lName = marks(['id', fn('lower', exprRef('marks.path')).as('lName')]);
+		expect(lName.unionAll(lName).orderBy('lName').dump().sql).toBe(
+			'SELECT marks.id, lower(marks.path) AS "lName" FROM marks UNION ALL SELECT marks.id, lower(marks.path) AS "lName" FROM marks ORDER BY "lName" ASC',
+		);
+		const long = `${'é'.repeat(32)}x`;
+		const returned = 'é'.repeat(31);
+		const m = marks(['id', exprRef('marks.path').as(long)]);
+		const expected = `SELECT marks.id, marks.path AS "${long}" FROM marks UNION ALL SELECT marks.id, marks.path AS "${long}" FROM marks ORDER BY "${returned}" ASC`;
+		expect(m.unionAll(m).orderBy(long).dump().sql).toBe(expected);
+		expect(m.unionAll(m).orderBy(returned).dump().sql).toBe(expected);
+	});
+
+	it('puts the WITH of an NQL binding first and the tail last (AC-16)', () => {
+		const result = compile(
+			'marks | where verified = true | select id | bind v\nv | where id > 1 | select id | union (marks | where id < 5 | select id)',
+			db.model,
+		);
+		if (!result.success || !result.ast)
+			throw new Error(result.errors[0]?.message);
+		const ast = result.ast as CompiledNqlQuery;
+		const compiled = adapter.compile(
+			{
+				...ast,
+				setOperation: {
+					...(ast.setOperation as SetOperationIntent),
+					orderBy: [{ field: 'id', direction: 'desc' }],
+					limit: 1,
+				},
+			},
+			{ model: db.model },
+		);
+		expect(compiled.sql).toBe(
+			'WITH v AS (SELECT marks.id FROM marks WHERE marks.verified = $1) SELECT v.id FROM v WHERE v.id > $2 UNION SELECT marks.id FROM marks WHERE marks.id < $3 ORDER BY id DESC LIMIT 1',
+		);
+		expect(compiled.parameters).toEqual([true, 1, 5]);
+	});
+
+	it('orders explicit columns over batch values (AC-17)', () => {
+		const batch = () =>
+			orm
+				.from(
+					batchValues([[1, 2]], ['id'], ['integer'], { alias: 'requested' }),
+				)
+				.columns(['id']);
+		expect(batch().unionAll(batch()).orderBy('id').dump().sql).toBe(
+			'SELECT requested.id FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id) AS requested UNION ALL SELECT requested.id FROM (SELECT pg_catalog.unnest(CAST($2 AS integer[])) AS id) AS requested ORDER BY id ASC',
+		);
+	});
+
+	it('declares supportsSetOperationTail on the PostgreSQL adapter (AC-18)', () => {
+		expect(adapter.capabilities.supportsSetOperationTail).toBe(true);
+	});
+
+	it('refuses a key the first query does not write (RF-1)', () => {
+		const star = () => orm.select('marks');
+		const joined = (cols?: unknown[]) => {
+			const q = orm
+				.select('marks')
+				.join('tags', { on: eq('marks.id', exprRef('tags.id')) });
+			return cols ? q.columns(cols) : q;
+		};
+		const batch = () =>
+			orm.from(
+				batchValues([[1, 2]], ['id'], ['integer'], { alias: 'requested' }),
+			);
+		const cases: [string, () => { dump(): unknown }][] = [
+			[
+				'lower',
+				() =>
+					marks(['id', fn('lower', exprRef('marks.path'))])
+						.unionAll(marks(['id', 'path']))
+						.orderBy('lower'),
+			],
+			[
+				'n',
+				() =>
+					marks(['id'])
+						.unionAll(marks([exprRef('marks.line').as('n')]))
+						.orderBy('n'),
+			],
+			['line', () => star().unionAll(star()).orderBy('line')],
+			[
+				'label',
+				() =>
+					joined([starExpr()])
+						.unionAll(joined([starExpr()]))
+						.orderBy('label'),
+			],
+			['label', () => joined().unionAll(joined()).orderBy('label')],
+			['extra', () => star().unionAll(star()).orderBy('extra')],
+			['id', () => batch().unionAll(batch()).orderBy('id')],
+			[
+				'int4',
+				() =>
+					marks(['id', cast(param(4), 'integer')])
+						.unionAll(marks(['id', 'line']))
+						.orderBy('int4'),
+			],
+		];
+		for (const [key, build] of cases)
+			expect(() => build().dump()).toThrow(refusal(key));
+	});
+
+	it('refuses an intent outside the domain at any node (RF-4)', () => {
+		const cases: [Partial<SetOperationIntent>, string][] = [
+			[
+				{ limit: 1.5 },
+				'Invalid set operation limit: it must be a non-negative safe integer.',
+			],
+			[
+				{ limit: 2 ** 53 },
+				'Invalid set operation limit: it must be a non-negative safe integer.',
+			],
+			[
+				{ offset: -1 },
+				'Invalid set operation offset: it must be a non-negative safe integer.',
+			],
+			[
+				{ offset: 2 ** 53 },
+				'Invalid set operation offset: it must be a non-negative safe integer.',
+			],
+			[
+				{ orderBy: [] },
+				'Invalid set operation orderBy: it must list at least one key.',
+			],
+			[
+				{ orderBy: [{ field: 'id', direction: 'up' as never }] },
+				"Invalid set operation orderBy: 'id' has direction 'up'; use 'asc' or 'desc'.",
+			],
+			[
+				{
+					orderBy: [
+						{ field: 'id', direction: 'asc', nulls: 'middle' as never },
+					],
+				},
+				"Invalid set operation orderBy: 'id' has nulls 'middle'; use 'first' or 'last'.",
+			],
+			[
+				{ orderBy: [{ field: '', direction: 'asc' }] },
+				'Invalid set operation orderBy: a key is the name of an output column of the first query.',
+			],
+			[
+				{
+					orderBy: [
+						{
+							field: 'id',
+							direction: 'asc',
+							expression: { kind: 'literal', value: 1 },
+						} as never,
+					],
+				},
+				'Invalid set operation orderBy: a key is an output column name, not an expression.',
+			],
+		];
+		for (const [fields, message] of cases)
+			expect(() => direct(fields)).toThrow(message);
+		expect(() =>
+			adapter.compileSetOperation(
+				{
+					kind: 'setOperation',
+					op: 'union',
+					all: true,
+					left: leaf(['id']),
+					right: {
+						kind: 'setOperation',
+						op: 'union',
+						all: true,
+						left: leaf(['id']),
+						right: leaf(['id']),
+						limit: -1,
+					},
+				} as SetOperationIntent,
+				db.model,
+			),
+		).toThrow(
+			'Invalid set operation limit: it must be a non-negative safe integer.',
+		);
 	});
 });

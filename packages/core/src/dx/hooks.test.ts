@@ -3401,6 +3401,53 @@ describe('Statement read hooks', () => {
 		expect(log[0]).toBe('before:users:first:fixed:setOperation');
 	});
 
+	it('ordered, capped set operation (#271)', async () => {
+		const log: string[] = [];
+		const statements: unknown[] = [];
+		const sqls: unknown[] = [];
+		const hooks = recording(log)
+			.beforeQuery((ctx) => {
+				statements.push(ctx.statement);
+				sqls.push(ctx.sql);
+				return ctx;
+			})
+			.afterQuery(() => [{ id: 42 }, { id: 43 }] as never);
+		const base = statementAdapter('A', log, () => [{ id: 1 }, { id: 2 }]);
+		const adapter = {
+			...base,
+			capabilities: { ...base.capabilities, supportsSetOperationTail: true },
+		} as Adapter;
+		const orm = ormOf(adapter, hooks);
+		const ordered = orm
+			.select('users')
+			.columns(['id'])
+			.unionAll(orm.select('users').columns(['id']))
+			.orderBy('id', 'desc')
+			.limit(2)
+			.offset(1);
+		expect(await ordered.first()).toEqual({ id: 42 });
+		expect(await ordered.all()).toEqual([{ id: 42 }, { id: 43 }]);
+		expect(log).toEqual([
+			'before:users:first:fixed:setOperation',
+			'execute:A:setop',
+			'observe:users',
+			'after:users:first',
+			'before:users:all:fixed:setOperation',
+			'execute:A:setop',
+			'observe:users',
+			'after:users:all',
+		]);
+		for (const statement of statements)
+			expect(statement).toMatchObject({
+				kind: 'setOperation',
+				orderBy: [{ field: 'id', direction: 'desc' }],
+				limit: 2,
+				offset: 1,
+			});
+		// beforeQuery runs before compilation: no SQL yet.
+		expect(sqls).toEqual([undefined, undefined]);
+	});
+
 	it('keeps a correlation id', async () => {
 		const log: string[] = [];
 		const seen: unknown[] = [];

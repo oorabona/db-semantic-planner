@@ -151,6 +151,14 @@ describe('item 2 — clauses after set operation throw (not silently dropped)', 
 		expect(msg).toMatch(/orderBy/i);
 	});
 
+	it('names the trailing clause and gives no subquery advice (#271)', () => {
+		expect(
+			compileFails(
+				'users | select id, name | union (orders | select id, userId) | order by id',
+			),
+		).toBe('Clauses after a set operation are not supported (found: orderBy).');
+	});
+
 	it('throws when a limit clause follows a union', () => {
 		const msg = compileFails(
 			'users | select id, name | union (orders | select id, userId) | limit 10',
