@@ -98,6 +98,21 @@ describe('Issue #762 — query-local names', () => {
 		expect(result.rows).toEqual([{ postTitle: 'seed' }]);
 	});
 
+	it('reads a declared column through chained CTEs by its physical label (#1210)', async () => {
+		const pool = await resetCamelWidgets('seed');
+		const orm = createOrm({
+			schema: issue762Schema,
+			adapter: adapterForTest(pool),
+		});
+		const chained = orm.nql`with raw as (camelWidgets | select id, displayName), named as (raw | select displayName) named | select displayName`;
+		expect(chained.dump().sql).toBe(
+			`WITH raw AS (SELECT camel_widgets.id, camel_widgets.display_name FROM ${SCHEMA}.camel_widgets), named AS (SELECT raw.display_name FROM raw) SELECT named.display_name FROM named`,
+		);
+		expect(await chained.all()).toEqual([{ displayName: 'seed' }]);
+		const single = orm.nql`with raw as (camelWidgets | select id, displayName) raw | select displayName`;
+		expect(await single.all()).toEqual([{ displayName: 'seed' }]);
+	});
+
 	it('round-trips camelCase declared columns and a camelCase RETURNING label', async () => {
 		const pool = await resetCamelWidgets();
 		const adapter = adapterForTest(pool);

@@ -529,12 +529,23 @@ export function projectNamedFields<T = unknown>(
 	const hydrationPlan = projectedHydrationPlan(source, options);
 	const outputs = new Map<string, OutputProjection>();
 	for (const selection of options.selections) {
-		const sourceOutput = source.projection.outputs.get(selection.inputKey);
+		const byLabel = source.projection.outputs.get(selection.inputKey);
+		const byLogicalKey =
+			byLabel === undefined
+				? outputByLogicalKey(source.projection.outputs, selection.inputKey)
+				: undefined;
+		// A field selected by its logical name and not renamed keeps the label
+		// its source emits: `SELECT raw.author_id` returns `author_id`.
+		const outputKey =
+			byLogicalKey !== undefined && selection.outputKey === selection.inputKey
+				? byLogicalKey.outputKey
+				: selection.outputKey;
+		const sourceOutput = byLabel ?? byLogicalKey;
 		setProjectedOutput(
 			outputs,
-			selection.outputKey,
+			outputKey,
 			sourceOutput
-				? withOutputKey(sourceOutput, selection.outputKey)
+				? withOutputKey(sourceOutput, outputKey)
 				: descriptorForSource(selection.outputKey, {
 						kind: 'unresolved',
 						reason: `projection input '${selection.inputKey}' was not present in source`,
@@ -556,6 +567,20 @@ export function projectNamedFields<T = unknown>(
 		projection: { kind: 'known', outputs },
 		...(hydrationPlan !== undefined ? { hydrationPlan } : {}),
 	});
+}
+
+/** The one source output whose logical name is `key`, when exactly one has it. */
+function outputByLogicalKey(
+	outputs: ReadonlyMap<string, OutputProjection>,
+	key: string,
+): OutputProjection | undefined {
+	let found: OutputProjection | undefined;
+	for (const output of outputs.values()) {
+		if (output.logicalKey !== key) continue;
+		if (found !== undefined) return undefined;
+		found = output;
+	}
+	return found;
 }
 
 function setProjectedOutput(
