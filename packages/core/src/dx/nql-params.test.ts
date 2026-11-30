@@ -1324,6 +1324,9 @@ describe('NQL read hook lifecycle', () => {
 		});
 		replace = [];
 		expect(await orm.nql`users | select id, name`.first()).toBeNull();
+		// run() discards what afterQuery returns.
+		replace = [{ id: 7, name: 'Sentinel' }];
+		expect(await orm.nql`users | select id, name`.run()).toBeUndefined();
 	});
 
 	it('executes the intent beforeQuery returns, for this call only', async () => {
@@ -1662,7 +1665,9 @@ active_users | select id, name`.all();
 		};
 		const seen: string[] = [];
 		const onError = (ctx: { phase: string; sql?: string; error: Error }) => {
-			seen.push(`${ctx.phase}:${ctx.sql ?? 'no sql'}:${ctx.error.message}`);
+			seen.push(
+				`${ctx.phase}:${String(JSON.stringify(ctx.sql))}:${ctx.error.message}`,
+			);
 			return ctx.error;
 		};
 		await expect(
@@ -1675,6 +1680,13 @@ active_users | select id, name`.all();
 					.beforeQuery((ctx) => {
 						calls.push('before-2');
 						return ctx;
+					})
+					.observeAfterQuery(() => {
+						calls.push('observe-after-before-failure');
+					})
+					.afterQuery((_ctx, rows) => {
+						calls.push('after-after-before-failure');
+						return rows;
 					})
 					.onError(onError),
 			),
@@ -1735,10 +1747,10 @@ active_users | select id, name`.all();
 			'execute-failed',
 		]);
 		expect(seen).toEqual([
-			'beforeQuery:no sql:before failed',
-			'afterQuery:SELECT users.id FROM users:connection lost',
-			'afterQuery:SELECT users.id FROM users:after failed',
-			'afterQuery:SELECT users.id FROM users:connection lost',
+			'beforeQuery:undefined:before failed',
+			'afterQuery:"SELECT users.id FROM users":connection lost',
+			'afterQuery:"SELECT users.id FROM users":after failed',
+			'afterQuery:"SELECT users.id FROM users":connection lost',
 		]);
 	});
 
@@ -1888,9 +1900,16 @@ a | select id`.all(),
 		expect(onHookError).not.toHaveBeenCalled();
 		expect(onError).not.toHaveBeenCalled();
 		log.length = 0;
+		const branches: string[] = [];
 		for (const guard of [
-			(ctx: QueryHookContext) => (ctx.fixed ? ctx : undefined),
-			(ctx: QueryHookContext) => (ctx.fixed ? undefined : ctx),
+			(ctx: QueryHookContext) => {
+				branches.push(ctx.fixed ? 'fixed:ctx' : 'plain');
+				return ctx.fixed ? ctx : undefined;
+			},
+			(ctx: QueryHookContext) => {
+				branches.push(ctx.fixed ? 'fixed:undefined' : 'plain');
+				return ctx.fixed ? undefined : ctx;
+			},
 		]) {
 			const guarded = createOrm({
 				schema: db,
@@ -1903,6 +1922,10 @@ a | select id`.all(),
 a | select id`.all();
 		}
 		expect(log).toEqual(Array(6).fill('execute'));
+		expect(branches).toEqual([
+			...Array(3).fill('fixed:ctx'),
+			...Array(3).fill('fixed:undefined'),
+		]);
 	});
 
 	it("rebuilds a fixed read's context between hooks", async () => {
@@ -1911,21 +1934,25 @@ a | select id`.all();
 		const seen: string[] = [];
 		const hooks = createHookManager()
 			.beforeQuery((ctx) => ({
-				table: ctx.table,
+				table: 'other',
 				operation: ctx.operation,
 				intent: ctx.intent,
-				resultType: ctx.resultType,
+				resultType: 'first',
+				schemaName: 'elsewhere',
 				correlationId: 'r',
 			}))
 			.beforeQuery((ctx) => {
-				seen.push(`${ctx.fixed}:${ctx.correlationId}`);
+				seen.push(
+					`${ctx.table}:${ctx.resultType}:${ctx.schemaName ?? '-'}:${ctx.fixed}:${ctx.correlationId}`,
+				);
 				if (ctx.fixed) return ctx;
 				return { ...ctx, intent: { ...ctx.intent, limit: 1 } };
 			});
 		const orm = createOrm({ schema: db, adapter, hooks });
 		await orm.nql`users | select id | bind a
 a | select id`.all();
-		expect(seen).toEqual(['true:r']);
+		// The read's own fields come back; only the correlation id is taken.
+		expect(seen).toEqual(['a:all:-:true:r']);
 		expect(log).toEqual(['execute']);
 	});
 
@@ -1962,6 +1989,13 @@ a | select id`.all();
 			.beforeMutation((ctx) => {
 				hookCalls.push('beforeMutation');
 				return ctx;
+			})
+			.observeAfterQuery(() => {
+				hookCalls.push('observe');
+			})
+			.afterQuery((_ctx, rows) => {
+				hookCalls.push('after');
+				return rows;
 			});
 		const orm = createOrm({ schema: db, adapter, hooks });
 		await expect(

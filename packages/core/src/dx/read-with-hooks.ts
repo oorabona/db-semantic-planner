@@ -36,7 +36,13 @@ import {
 
 /** A read compiled from the intent the hooks returned, ready to execute. */
 export type PreparedRead<TRow> = {
-	/** The intent the read executes, default filters included. */
+	/**
+	 * The intent reported to afterQuery. For a read compiled from its intent
+	 * alone, the executed intent with the default filters applied after the
+	 * hooks; for a CTE or set-operation read, its outer query or left-most
+	 * operand as composed, the filters of the other leaves being applied when
+	 * the statement compiles.
+	 */
 	readonly intent: QueryIntent;
 	readonly sql: string;
 	readonly parameters: readonly unknown[];
@@ -49,7 +55,11 @@ export type ReadWithHooksOptions<TRow> = {
 	readonly store: HookStore;
 	/** The table named to the hooks and to onError. */
 	readonly table: string;
-	/** The read's intent before the hooks, default filters not applied. */
+	/**
+	 * The intent the hooks receive. For a read compiled from its intent alone,
+	 * without the default filters, which apply after the hooks; for a fluent
+	 * set-operation operand planned when it was composed, with its filter.
+	 */
 	readonly rawIntent: QueryIntent;
 	/**
 	 * Set for a read the hooks cannot change, with the whole statement of a
@@ -138,6 +148,7 @@ export async function runReadWithHooks<R, TRow = unknown>(
 			throw await runOnErrorHooks(store.onError, {
 				table,
 				operation: 'select',
+				...(options.inTransaction && { inTransaction: true }),
 				error: normalizeHookError(error),
 				intent: rawIntent,
 				phase: 'beforeQuery',
@@ -157,6 +168,7 @@ export async function runReadWithHooks<R, TRow = unknown>(
 			throw await runOnErrorHooks(store.onError, {
 				table,
 				operation: 'select',
+				...(options.inTransaction && { inTransaction: true }),
 				error: normalizeHookError(error),
 				intent,
 				phase: 'afterQuery',
@@ -208,6 +220,7 @@ export async function runReadWithHooks<R, TRow = unknown>(
 			throw await runOnErrorHooks(store.onError, {
 				table,
 				operation: 'select',
+				...(options.inTransaction && { inTransaction: true }),
 				error: normalizeHookError(error),
 				intent,
 				phase: 'afterQuery',

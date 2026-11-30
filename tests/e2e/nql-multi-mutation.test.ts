@@ -547,7 +547,11 @@ b | select published, n`.all();
 	 * An ORM on its own pool whose connections record the SQL they receive,
 	 * and hooks recording what they see.
 	 */
-	const recordedOrm = (hooks: ReturnType<typeof createHookManager>) => {
+	const recordedOrm = (
+		hooks: ReturnType<typeof createHookManager>,
+		// Receives 'sql:select' for each read statement, beside the hook events.
+		trace?: string[],
+	) => {
 		const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 		const statements: string[] = [];
 		// Each new connection records the SQL it receives.
@@ -559,11 +563,17 @@ b | select published, n`.all();
 				...args: unknown[]
 			) => {
 				const first = args[0];
-				statements.push(
+				const text =
 					typeof first === 'string'
 						? first
-						: String((first as { text?: string }).text),
-				);
+						: String((first as { text?: string }).text);
+				statements.push(text);
+				if (
+					trace &&
+					/^\s*(WITH\b[\s\S]*\bSELECT\b|SELECT\b)/i.test(text) &&
+					!/\b(INSERT|UPDATE|DELETE)\b/i.test(text)
+				)
+					trace.push('sql:select');
 				return query(...args);
 			};
 		});
@@ -607,7 +617,9 @@ b | select published, n`.all();
 
 	it('runs the query hooks for each read step of a program', async () => {
 		const events: string[] = [];
-		const { orm, pool } = recordedOrm(eventHooks(events));
+		const { orm, pool } = recordedOrm(eventHooks(events), events);
+		const hookEvents = () =>
+			events.filter((event) => !event.startsWith('sql:'));
 		try {
 			const fourSteps = (id: number) =>
 				orm.nql<{
@@ -617,13 +629,24 @@ m | select title | bind b
 update posts set title = ${'hooks second'} where id = ${id} | select id | bind changed
 b | select title`;
 			expect(await fourSteps(98500).all()).toEqual([{ title: 'hooks first' }]);
+			// Each read step's beforeQuery runs before its SELECT is sent.
+			expect(
+				events.filter(
+					(event) => event.startsWith('beforeQuery') || event === 'sql:select',
+				),
+			).toEqual([
+				'beforeQuery:m:all:true:true',
+				'sql:select',
+				'beforeQuery:b:all:true:true',
+				'sql:select',
+			]);
 			const triple = (table: string, resultType: string) => [
 				`beforeQuery:${table}:${resultType}:true:true`,
 				`observeAfterQuery:${table}:${resultType}:true:true`,
 				`afterQuery:${table}:${resultType}:true:true`,
 			];
 			const mutation = ['beforeMutation:posts', 'afterMutation:posts'];
-			expect(events).toEqual([
+			expect(hookEvents()).toEqual([
 				...mutation,
 				...triple('m', 'all'),
 				...mutation,
@@ -631,7 +654,7 @@ b | select title`;
 			]);
 			events.length = 0;
 			expect(await fourSteps(98501).first()).toEqual({ title: 'hooks first' });
-			expect(events).toEqual([
+			expect(hookEvents()).toEqual([
 				...mutation,
 				...triple('m', 'all'),
 				...mutation,
@@ -641,7 +664,7 @@ b | select title`;
 			await orm.nql`posts | where id = ${1} | select id | bind src
 insert into posts set id = ${98502}, title = ${'hooks third'}, content = ${'hooks fixture'}, authorId = ${1}, published = ${false} | select id | bind ins
 update posts set published = ${true} where id in (src | select id) | select id`.all();
-			expect(events).toEqual([
+			expect(hookEvents()).toEqual([
 				...triple('posts', 'all'),
 				...mutation,
 				...mutation,
@@ -649,7 +672,7 @@ update posts set published = ${true} where id in (src | select id) | select id`.
 			events.length = 0;
 			await orm.nql`posts | where id = ${1} | select id | bind src
 update posts set published = ${true} where id in (src | select id) | select id`.all();
-			expect(events).toEqual(mutation);
+			expect(hookEvents()).toEqual(mutation);
 		} finally {
 			await pool.end();
 		}
@@ -664,11 +687,13 @@ update posts set published = ${true} where id in (src | select id) | select id`.
 			},
 		].entries()) {
 			// The second transform replaces a row and returns nothing.
-			const hooks = createHookManager().afterQuery((ctx, rows) =>
-				ctx.table === 'm'
+			const transformed: string[] = [];
+			const hooks = createHookManager().afterQuery((ctx, rows) => {
+				transformed.push(ctx.table);
+				return ctx.table === 'm'
 					? (transform(rows as unknown[]) as unknown as typeof rows)
-					: rows,
-			);
+					: rows;
+			});
 			const { orm, pool } = recordedOrm(hooks);
 			try {
 				const id = 98510 + index;
@@ -680,9 +705,37 @@ m | select title | bind b
 update posts set title = ${'later'} where id = ${id} | select id | bind changed
 b | select title`.all(),
 				).toEqual([{ title: 'sql value' }]);
+				// The transformer ran on the snapshot m and on the final read.
+				expect(transformed).toEqual(['m', 'b']);
 			} finally {
 				await pool.end();
 			}
+		}
+	});
+
+	it("returns the final read's afterQuery result from a program", async () => {
+		const { orm, pool } = recordedOrm(
+			createHookManager().afterQuery((ctx, rows) =>
+				ctx.table === 'b'
+					? ([{ title: 'T1' }, { title: 'T2' }] as unknown as typeof rows)
+					: rows,
+			),
+		);
+		try {
+			const program = (id: number) =>
+				orm.nql<{
+					title: string;
+				}>`insert into posts set id = ${id}, title = ${'sql'}, content = ${'hooks fixture'}, authorId = ${1}, published = ${false} | select id, title | bind m
+m | select title | bind b
+update posts set title = ${'later'} where id = ${id} | select id | bind changed
+b | select title`;
+			expect(await program(98540).all()).toEqual([
+				{ title: 'T1' },
+				{ title: 'T2' },
+			]);
+			expect(await program(98541).first()).toEqual({ title: 'T1' });
+		} finally {
+			await pool.end();
 		}
 	});
 
@@ -720,11 +773,15 @@ b | select title`.all(),
 m | select title | bind b
 update posts set title = ${'updated'} where id = ${id} | select id | bind changed
 b | select title`.all();
+		const narrowingCalls: string[] = [];
 		const narrowed = recordedOrm(
-			createHookManager().beforeQuery((ctx) => ({
-				...ctx,
-				intent: { ...ctx.intent, where: eq('title', 'other') },
-			})),
+			createHookManager().beforeQuery((ctx) => {
+				narrowingCalls.push(ctx.table);
+				return {
+					...ctx,
+					intent: { ...ctx.intent, where: eq('title', 'other') },
+				};
+			}),
 		);
 		const unhooked = recordedOrm(createHookManager());
 		// A guarded hook returning nothing on a fixed read lets every step run.
@@ -739,6 +796,7 @@ b | select title`.all();
 			expect(await program(narrowed.orm, 98520)).toEqual([{ title: 'kept' }]);
 			expect(await program(unhooked.orm, 98521)).toEqual([{ title: 'kept' }]);
 			expect(await program(guarded.orm, 98522)).toEqual([{ title: 'kept' }]);
+			expect(narrowingCalls).toEqual(['m', 'b']);
 			expect(narrowed.statements).toEqual(unhooked.statements);
 			expect(guarded.statements).toEqual(unhooked.statements);
 			const persisted = await sql<{ id: number; title: string }>`

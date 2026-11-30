@@ -779,12 +779,19 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 							.include('group', { join: 'left' }),
 					)
 					.all();
+			const calls: string[] = [];
 			const hooked = createOrm({
 				schema: scoped,
 				adapter: await getTestAdapter(),
 				hooks: createHookManager()
-					.beforeQuery((ctx) => ctx)
-					.afterQuery((_ctx, rows) => rows),
+					.beforeQuery((ctx) => {
+						calls.push('before');
+						return ctx;
+					})
+					.afterQuery((_ctx, rows) => {
+						calls.push('after');
+						return rows;
+					}),
 			}).withSchema(SCOPED);
 			// The read has no ORDER BY: compare the rows by id.
 			const byId = (rows: readonly unknown[]) =>
@@ -792,6 +799,8 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 					(a, b) => (a as { id: number }).id - (b as { id: number }).id,
 				);
 			const rows = byId(await read(hooked));
+			// The neutral hooks ran around the read.
+			expect(calls).toEqual(['before', 'after']);
 			expect(rows).toEqual(byId(await read(await scopedOrm())));
 			// The adapter's rows, include transport fields kept, as without hooks.
 			expect(rows).toEqual([

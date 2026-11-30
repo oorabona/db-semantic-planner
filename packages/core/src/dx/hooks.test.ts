@@ -3395,6 +3395,9 @@ describe('Statement read hooks', () => {
 		expect(statement.left.right).toEqual(intentOf(b));
 		expect(statement.right).toEqual(intentOf(c));
 		expect(intents[0]).toBe(statement.left.left);
+		// all() reports the same whole statement and left-most operand.
+		expect(statements[1]).toEqual(statements[0]);
+		expect(intents[1]).toEqual(intents[0]);
 		expect(log[0]).toBe('before:users:first:fixed:setOperation');
 	});
 
@@ -3421,7 +3424,9 @@ describe('Statement read hooks', () => {
 
 	it('runs the hooks of the instance that executes', async () => {
 		const log: string[] = [];
-		const A = ormOf(statementAdapter('A', log), recording(log, 'A:'));
+		const adapterA = statementAdapter('A', log);
+		const compileA = vi.spyOn(adapterA, 'compileCteQuery');
+		const A = ormOf(adapterA, recording(log, 'A:'));
 		const B = ormOf(statementAdapter('B', log), recording(log, 'B:'));
 		await A.withCte('c')
 			.as(A.select('users').columns(['id']))
@@ -3442,6 +3447,11 @@ describe('Statement read hooks', () => {
 			.union(B.select('users').columns(['id']))
 			.except(B.select('users').columns(['id']))
 			.all();
+		// A's compiler received both declarations of the two-link chain.
+		const chain = compileA.mock.calls[0]?.[0] as unknown as
+			| { ctes: { name: string }[] }
+			| undefined;
+		expect(chain?.ctes.map((cte) => cte.name)).toEqual(['c', 'd']);
 		// Each form runs A's hooks around one execution on A's adapter.
 		const triple = (kind: string, adapterSql: string) => [
 			`A:before:users:all:fixed:${kind}`,
@@ -3513,7 +3523,10 @@ describe('Statement read hooks', () => {
 			const compileCteQuery = vi.spyOn(adapter, 'compileCteQuery');
 			const compileSetOperation = vi.spyOn(adapter, 'compileSetOperation');
 			const received: QueryHookContext[] = [];
+			// Deep copies taken before the hook returns its change.
+			const copies: { intent: unknown; statement: unknown }[] = [];
 			const seen: string[] = [];
+			const after: { intent: unknown; statement: unknown }[] = [];
 			const orm = createOrm({
 				schema: statementSchema,
 				adapter,
@@ -3521,20 +3534,38 @@ describe('Statement read hooks', () => {
 				hooks: createHookManager()
 					.beforeQuery((ctx) => {
 						received.push(ctx);
+						copies.push({
+							intent: structuredClone(ctx.intent),
+							statement: structuredClone(ctx.statement),
+						});
 						if (change === 'from')
 							return { ...ctx, intent: { ...ctx.intent, from: 'posts' } };
-						return change === 'intent'
-							? { ...ctx, intent: { ...ctx.intent, limit: 1 } }
-							: {
-									...ctx,
-									...(ctx.statement && { statement: { ...ctx.statement } }),
-								};
+						if (change === 'intent')
+							return { ...ctx, intent: { ...ctx.intent, limit: 1 } };
+						// A statement that would compile to other SQL.
+						const statement = ctx.statement;
+						return {
+							...ctx,
+							...(statement?.kind === 'cteQuery' && {
+								statement: {
+									...statement,
+									query: { ...statement.query, limit: 1 },
+								},
+							}),
+							...(statement?.kind === 'setOperation' && {
+								statement: { ...statement, all: !statement.all },
+							}),
+						};
 					})
 					.afterQuery((ctx, rows) => {
 						const before = received.at(-1);
 						seen.push(
 							`${ctx.intent === before?.intent}:${ctx.statement === before?.statement}`,
 						);
+						after.push({
+							intent: structuredClone(ctx.intent),
+							statement: structuredClone(ctx.statement),
+						});
 						return rows;
 					})
 					.onError(onError),
@@ -3558,10 +3589,42 @@ describe('Statement read hooks', () => {
 				received[1]?.statement,
 			);
 			expect(seen).toEqual(['true:true', 'true:true']);
+			// The compiler and afterQuery received the read's own content, not
+			// the change merged into it.
+			expect(compileCteQuery.mock.calls[0]?.[0]).toEqual(copies[0]?.statement);
+			expect(compileSetOperation.mock.calls[0]?.[0]).toEqual(
+				copies[1]?.statement,
+			);
+			expect(after).toEqual(copies);
 			expect(log).toEqual(['execute:A:cte', 'execute:A:setop']);
 		}
 		expect(onHookError).not.toHaveBeenCalled();
 		expect(onError).not.toHaveBeenCalled();
+	});
+
+	it('lets a guarded hook returning nothing run a fixed read', async () => {
+		const log: string[] = [];
+		const branches: string[] = [];
+		const orm = ormOf(
+			statementAdapter('A', log),
+			createHookManager().beforeQuery((ctx) => {
+				branches.push(ctx.fixed ? 'fixed' : 'plain');
+				if (ctx.fixed) return undefined;
+				return ctx;
+			}),
+		);
+		await orm
+			.select('users')
+			.columns(['id'])
+			.union(orm.select('users').columns(['id']))
+			.all();
+		await orm
+			.withCte('a')
+			.as(orm.select('users').columns(['id']))
+			.query((q) => q.select('a'))
+			.all();
+		expect(branches).toEqual(['fixed', 'fixed']);
+		expect(log).toEqual(['execute:A:setop', 'execute:A:cte']);
 	});
 
 	it("gives the next hook the read's own context", async () => {
@@ -3591,7 +3654,9 @@ describe('Statement read hooks', () => {
 		const seen: string[] = [];
 		const calls: string[] = [];
 		const onError = (ctx: { phase: string; sql?: string; error: Error }) => {
-			seen.push(`${ctx.phase}:${ctx.sql ?? 'no sql'}:${ctx.error.message}`);
+			seen.push(
+				`${ctx.phase}:${String(JSON.stringify(ctx.sql))}:${ctx.error.message}`,
+			);
 			return ctx.error;
 		};
 		// Hooks and the driver write to one log, in call order.
@@ -3621,6 +3686,13 @@ describe('Statement read hooks', () => {
 					.beforeQuery((ctx) => {
 						calls.push('before-2');
 						return ctx;
+					})
+					.observeAfterQuery(() => {
+						calls.push('observe-after-before-failure');
+					})
+					.afterQuery((_ctx, rows) => {
+						calls.push('after-after-before-failure');
+						return rows;
 					})
 					.onError(onError),
 			),
@@ -3674,9 +3746,9 @@ describe('Statement read hooks', () => {
 			'after-first',
 		]);
 		expect(seen).toEqual([
-			'beforeQuery:no sql:before failed',
-			'afterQuery:A:setop:connection lost',
-			'afterQuery:A:setop:after failed',
+			'beforeQuery:undefined:before failed',
+			'afterQuery:"A:setop":connection lost',
+			'afterQuery:"A:setop":after failed',
 		]);
 	});
 });

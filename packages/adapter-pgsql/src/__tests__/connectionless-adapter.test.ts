@@ -139,6 +139,13 @@ describe('connectionless execution refusal', () => {
 					calls.push('beforeQuery');
 					return ctx;
 				})
+				.observeAfterQuery(() => {
+					calls.push('observeAfterQuery');
+				})
+				.afterQuery((_ctx, rows) => {
+					calls.push('afterQuery');
+					return rows;
+				})
 				.onError((ctx) => {
 					calls.push('onError');
 					return ctx.error;
