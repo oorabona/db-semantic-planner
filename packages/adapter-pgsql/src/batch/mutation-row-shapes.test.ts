@@ -192,7 +192,7 @@ describe('mutation enumerable own keys contract', () => {
 			])
 			.dump();
 		expect(result.sql).toBe(
-			'UPDATE calls SET a = t.a,"updatedAt" = now() FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS t(id, a) WHERE calls.id = t.id',
+			'UPDATE calls SET a = t.a,"updatedAt" = now() FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS a) AS t WHERE calls.id = t.id',
 		);
 		expect(
 			adapter.compileBatchUpdate({
@@ -393,7 +393,7 @@ describe('mutation enumerable own keys contract', () => {
 	it('avoids a batch source alias colliding with target t', () => {
 		const rows = [{ id: 1, a: 2 }];
 		const expected =
-			'UPDATE t SET a = t1.a FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS t1(id, a) WHERE t.id = t1.id';
+			'UPDATE t SET a = t1.a FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS a) AS t1 WHERE t.id = t1.id';
 		expect(update(rows).sql).toBe(expected);
 		expect(orm.update('t').batchSet('id', rows).dump().sql).toBe(expected);
 	});

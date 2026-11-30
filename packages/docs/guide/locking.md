@@ -174,9 +174,26 @@ Two transactions can deadlock if they each hold a lock the other wants. Rules to
 2. Keep transactions short — acquire locks as late as possible, release as early as possible.
 3. Prefer `SKIP LOCKED` over blocking when the order of processing does not matter.
 
-### Do not FOR UPDATE on JOIN targets
+### Which tables a lock reaches
 
-Applying `FOR UPDATE` to a query that joins another table locks rows in *both* tables. `LockIntent` only carries `strength` and `waitPolicy` — there is no `OF table` parameter in the builder, so you cannot target a single table in a join using the built-in lock helpers. To lock only specific rows in a join context, restructure the query: issue a separate locking `SELECT` on the target table first, then join the already-locked IDs.
+`LockIntent` carries only `strength` and `waitPolicy`; there is no `OF table` parameter in the builder. The
+adapter decides the scope from the query's FROM:
+
+- **With an include rendered as a join** — `include(rel, { join: 'left' })` or `'inner'`, or the `lateral` and
+  `cte` include strategies — on a table root, the lock names the root table alone (`FOR UPDATE OF jobs`): neither
+  the included rows nor any other joined table, manual joins included, are locked. The name is unqualified, also
+  under `withSchema()`. When the root is a batch, the lock is refused, whatever else is joined. A default include
+  read through a `json_agg` subquery adds no join and follows the rules below.
+- **Beside a batch** (`.join(batchValues(...))`), the lock names every table of FROM (`FOR UPDATE OF jobs, u`)
+  and leaves the batch and any CTE out. A batch read with no table to lock is refused: `a lock on a batch
+  read locks no row; lock a table the batch is joined to`.
+- **Otherwise** the clause has no `OF`, and a manual inner `.join()` of another table locks rows in *both* tables.
+
+A table that stays on the nullable side of a manual `LEFT JOIN` cannot be locked: PostgreSQL refuses the query
+(`FOR UPDATE cannot be applied to the nullable side of an outer join`), whether the clause names that table in `OF`
+or has no `OF` at all. A `WHERE` condition that rejects NULL on that table (`u.id = 2`) lets PostgreSQL plan the
+join as an inner one, and the lock is then taken on both tables. To lock only some of the tables of a join, restructure the query: issue a separate locking `SELECT`
+on the target table first, then join the already-locked IDs.
 
 ### Locks and set operations
 

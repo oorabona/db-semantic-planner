@@ -345,7 +345,9 @@ describe('bigint js column metadata provenance', () => {
 
 		const compiled = adapter.compile(plan, { model: testSchema.model });
 
-		expect(compiled.sql).toContain('FROM unnest');
+		expect(compiled.sql).toBe(
+			'SELECT events.sequence FROM (SELECT pg_catalog.unnest(CAST($1 AS int8[])) AS sequence) AS events',
+		);
 		expect(compiled.columnMetadata?.has('sequence') ?? false).toBe(false);
 	});
 

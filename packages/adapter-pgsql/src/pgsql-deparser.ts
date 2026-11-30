@@ -752,6 +752,10 @@ function deparseSubLink(node: SubLink): string {
 		return `ALL (${subquery})`;
 	}
 
+	if (node.subLinkType === 'ARRAY_SUBLINK') {
+		return `ARRAY(${subquery})`;
+	}
+
 	// EXPR_SUBLINK — scalar subquery in expression context
 	return `(${subquery})`;
 }
