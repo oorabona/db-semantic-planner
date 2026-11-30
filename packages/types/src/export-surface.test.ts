@@ -67,6 +67,8 @@ const rootNames = [
 	'SelectExecution',
 	'ResolvedJoin',
 	'RangeAllocator',
+	// The returned columns an adapter decoded from JSON (#1181).
+	'DecodedJsonColumns',
 ];
 const rootRuntime = [
 	'RangeAllocator',
