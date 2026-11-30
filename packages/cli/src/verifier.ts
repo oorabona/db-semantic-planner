@@ -7,7 +7,12 @@
  * Detects: tables, columns, types, nullable, defaults, FKs, indexes, PKs.
  */
 
-import type { ChangeKind, SchemaChange, SchemaDiff } from '@dbsp/adapter-pgsql';
+import {
+	type ChangeKind,
+	escapeDiagnosticText,
+	type SchemaChange,
+	type SchemaDiff,
+} from '@dbsp/adapter-pgsql';
 
 // ============================================================================
 // Types
@@ -62,6 +67,8 @@ export type DriftType =
 	| 'sequence_mismatch'
 	// Constraints
 	| 'constraint_validation_mismatch'
+	| 'fk_not_enforced'
+	| 'fk_name_mismatch'
 	// Row-Level Security
 	| 'rls_enabled_mismatch'
 	| 'missing_policy_in_db'
@@ -151,6 +158,8 @@ const CHANGE_TO_DRIFT: Record<
 		type: 'constraint_validation_mismatch',
 		severity: 'warning',
 	},
+	foreign_key_not_enforced: { type: 'fk_not_enforced', severity: 'error' },
+	foreign_key_name_mismatch: { type: 'fk_name_mismatch', severity: 'error' },
 	// Row-Level Security
 	enable_rls: { type: 'rls_enabled_mismatch', severity: 'warning' },
 	disable_rls: { type: 'rls_enabled_mismatch', severity: 'warning' },
@@ -245,6 +254,13 @@ export function verifyFromDiff(
 /**
  * Format verification result for CLI output.
  */
+/** The two foreign-key diagnostics carry raw catalogue names in their repair: their text form is escaped. */
+function issueText(issue: DriftIssue): string {
+	return issue.type === 'fk_not_enforced' || issue.type === 'fk_name_mismatch'
+		? escapeDiagnosticText(issue.message)
+		: issue.message;
+}
+
 export function formatVerifyResult(result: VerifyResult): string {
 	const lines: string[] = [];
 
@@ -269,7 +285,7 @@ export function formatVerifyResult(result: VerifyResult): string {
 		if (errors.length > 0) {
 			lines.push(`❌ ${errors.length} error(s):`);
 			for (const issue of errors) {
-				lines.push(`   ${issue.message}`);
+				lines.push(`   ${issueText(issue)}`);
 			}
 			lines.push('');
 		}
@@ -277,7 +293,7 @@ export function formatVerifyResult(result: VerifyResult): string {
 		if (warnings.length > 0) {
 			lines.push(`⚠️  ${warnings.length} warning(s):`);
 			for (const issue of warnings) {
-				lines.push(`   ${issue.message}`);
+				lines.push(`   ${issueText(issue)}`);
 			}
 			lines.push('');
 		}
@@ -285,7 +301,7 @@ export function formatVerifyResult(result: VerifyResult): string {
 		if (infos.length > 0) {
 			lines.push(`ℹ️  ${infos.length} info:`);
 			for (const issue of infos) {
-				lines.push(`   ${issue.message}`);
+				lines.push(`   ${issueText(issue)}`);
 			}
 			lines.push('');
 		}

@@ -12,6 +12,7 @@ import {
 	validateNormalizedManagedStepManifest,
 } from '@dbsp/core/internal';
 import type {
+	DbCasing,
 	DestructiveAuthorityEvidence,
 	LedgerAddress,
 	LedgerChainMember,
@@ -36,10 +37,11 @@ import {
 	type GeneratedPostconditionSession,
 	withGeneratedPostconditionSession,
 } from '../ddl/generated-postcondition-verifier.js';
-import { modelForDeclaredAdoption } from '../ddl/live-diff.js';
+import {
+	comparePgDeclaredAdoptionSchema,
+	modelForDeclaredAdoption,
+} from '../ddl/live-diff.js';
 import { pgDeclaredSequenceAdoptionDeclaration } from '../ddl/managed-step-manifest.js';
-import { compareSchemata } from '../ddl/schema-diff.js';
-import { createPgAdapter } from '../pgsql-adapter.js';
 import {
 	executePgDeclaredAdoption,
 	preflightPgDeclaredAdoption,
@@ -199,15 +201,25 @@ function validateAtomicCreationGroup(
 	return undefined;
 }
 
-/** Adoption uses the established schema differ; it has no bespoke comparator. */
+/**
+ * Adoption uses the declared-adoption comparison of the other adoption paths, on
+ * the executor the admission hands over, so it reads the live foreign-key facts.
+ */
 async function adoptionShapeMatches(
-	pool: Pool,
+	executor: TransitionJournalQueryable,
 	schema: string,
 	shape: TableIR,
+	dbCasing: DbCasing,
 ): Promise<boolean> {
-	const live = await createPgAdapter(pool).introspect({ schema });
-	const diff = compareSchemata(modelForDeclaredAdoption(shape), live);
-	return !diff.changes.some((change) => change.table === shape.name);
+	const diff = await comparePgDeclaredAdoptionSchema({
+		executor: executor as Pool | PoolClient,
+		model: modelForDeclaredAdoption(shape),
+		schema,
+		// The recorded shape is the declared (logical) table: the plan's casing names it physically.
+		dbCasing,
+	});
+	// The comparison is scoped to this one declared table: any change is a mismatch, whatever its physical name.
+	return diff.changes.length === 0;
 }
 
 const SYSTEM_LEDGER_SCHEMAS = new Set([
@@ -513,6 +525,8 @@ export async function executeGeneratorPlan(input: {
 	readonly plan?: { readonly steps: readonly unknown[] };
 	readonly planDigest: string;
 	readonly schema: string;
+	/** The plan's casing; the fallback adoption check names the recorded (logical) shape with it. */
+	readonly dbCasing?: DbCasing;
 	/** Preserve scopes and trust roots until admission; never reduce to classes. */
 	readonly approval?: ScopedApprovalSet;
 	/** Durable witness minted while apply holds this run's journal lock. */
@@ -1212,9 +1226,10 @@ export async function executeGeneratorPlan(input: {
 						? input.verifyDeclaredAdoptionShape(executor, step)
 						: lifecycle.kind === 'adoption'
 							? adoptionShapeMatches(
-									adoptionPool!,
+									executor,
 									input.schema,
 									lifecycle.shape,
+									input.dbCasing ?? 'preserve',
 								)
 							: Promise.resolve(false),
 			});
@@ -1326,9 +1341,10 @@ export async function executeGeneratorPlan(input: {
 							? input.verifyDeclaredAdoptionShape(executor, step)
 							: lifecycle.kind === 'adoption'
 								? adoptionShapeMatches(
-										adoptionPool!,
+										executor,
 										input.schema,
 										lifecycle.shape,
+										input.dbCasing ?? 'preserve',
 									)
 								: Promise.resolve(false),
 					...(input.observer === undefined ? {} : { observer: input.observer }),

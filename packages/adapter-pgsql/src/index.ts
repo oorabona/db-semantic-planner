@@ -63,6 +63,7 @@ export {
 	IndexPredicateCanonicalizationError,
 	type IndexRenderSpec,
 	isGeneratedMutationDestructive,
+	type LiveForeignKeyFact,
 	type MigrationSQLOptions,
 	mapColumnType,
 	mapOnDeleteAction,
@@ -80,6 +81,7 @@ export {
 	renderCreateIndex,
 	type SchemaChange,
 	type SchemaDiff,
+	type SchemaDiffMatches,
 	toGeneratedPostconditionBindingAddress,
 	verifyGeneratedCheckPostcondition,
 	verifyGeneratedColumnPostcondition,
@@ -139,6 +141,7 @@ export {
 	type IntrospectedModelIR,
 	type IntrospectionOptions,
 	introspect,
+	type PgLiveForeignKeyFact,
 	type SchemaScopeOptions,
 } from './introspection.js';
 // Mutations

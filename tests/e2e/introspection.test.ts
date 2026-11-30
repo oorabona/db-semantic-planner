@@ -8,13 +8,17 @@
  * The old async path (createOrm({ adapter })) was removed in ARCH-006.
  */
 
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
 import { createOrm, getSchemaFromDb, isRef } from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
 	closeTestDb,
 	createBlogSchema,
 	createPgsqlAdapterForSchema,
+	createSchema,
 	dropBlogSchema,
+	dropSchema,
+	getTestPool,
 } from './testkit/index.js';
 
 const SCHEMA = 'introspection_test';
@@ -187,6 +191,52 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			expect(schema.introspectedAt!.getTime()).toBeLessThanOrEqual(
 				after.getTime(),
 			);
+		});
+	});
+	describe('live foreign-key facts', () => {
+		const FACTS_SCHEMA = 'introspection_fk_facts';
+
+		beforeAll(async () => {
+			await dropSchema(FACTS_SCHEMA);
+			await createSchema(FACTS_SCHEMA);
+			await (await getTestPool()).query(
+				`CREATE TABLE ${FACTS_SCHEMA}.parent (id integer PRIMARY KEY);
+				 CREATE TABLE ${FACTS_SCHEMA}.child (id integer PRIMARY KEY, a integer, b integer, c integer);
+				 ALTER TABLE ${FACTS_SCHEMA}.child ADD CONSTRAINT fk_valid FOREIGN KEY (a) REFERENCES ${FACTS_SCHEMA}.parent (id);
+				 ALTER TABLE ${FACTS_SCHEMA}.child ADD CONSTRAINT fk_not_valid FOREIGN KEY (b) REFERENCES ${FACTS_SCHEMA}.parent (id) NOT VALID;
+				 ALTER TABLE ${FACTS_SCHEMA}.child ADD CONSTRAINT fk_not_enforced FOREIGN KEY (c) REFERENCES ${FACTS_SCHEMA}.parent (id) NOT ENFORCED;`,
+			);
+		});
+
+		afterAll(async () => {
+			await dropSchema(FACTS_SCHEMA);
+		});
+
+		it('keeps each foreign key in its IR shape and reads validity and enforcement beside it', async () => {
+			const model = await createPgAdapter(await getTestPool()).introspect({
+				schema: FACTS_SCHEMA,
+			});
+			const toParent = (column: string) => ({
+				columns: [column],
+				references: { table: 'parent', columns: ['id'] },
+			});
+			// Catalogue order: by constraint name.
+			expect(model.getTable('child')?.foreignKeys).toEqual([
+				toParent('c'),
+				toParent('b'),
+				toParent('a'),
+			]);
+			expect(
+				model.foreignKeyFacts?.map(({ name, notValid, notEnforced }) => ({
+					name,
+					notValid,
+					notEnforced,
+				})),
+			).toEqual([
+				{ name: 'fk_not_enforced', notValid: true, notEnforced: true },
+				{ name: 'fk_not_valid', notValid: true, notEnforced: false },
+				{ name: 'fk_valid', notValid: false, notEnforced: false },
+			]);
 		});
 	});
 });

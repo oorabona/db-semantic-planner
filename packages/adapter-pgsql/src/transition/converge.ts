@@ -44,6 +44,7 @@ import {
 	createPgIndexAdoptionStep,
 } from '../ddl/managed-step-manifest.js';
 import { generateMigrationSQL, getPhase } from '../ddl/migration-sql.js';
+import { isLocalReference } from '../ddl/schema-diff.js';
 import { mapColumnType } from '../ddl/type-mapping.js';
 import {
 	createPgPhysicalModel,
@@ -715,11 +716,7 @@ function validateApplicationOwnership(
 	const foreignKeyReferencedKeys = new Set(
 		[...model.tables.values()].flatMap((table) =>
 			table.foreignKeys.flatMap((foreignKey) => {
-				if (
-					foreignKey.references.schema !== undefined &&
-					foreignKey.references.schema !== schema
-				)
-					return [];
+				if (!isLocalReference(foreignKey.references, schema)) return [];
 				const columns = canonicalColumnSet(foreignKey.references.columns);
 				return columns === undefined
 					? []
@@ -2286,12 +2283,33 @@ export async function convergePgPhysical(
 			(change) =>
 				!additiveChange(change, database, schema, createdTableAddresses),
 		);
-		if (rejected.length > 0)
-			throw refusal(
-				'unsupported-change',
-				rejected,
-				`converge refuses change ${rejected.map((change) => change.kind).join(', ')}`,
-			);
+		if (rejected.length > 0) {
+			// A blocking foreign-key state prints its own repair, before the other refused kinds.
+			const isDiagnostic = (change: SchemaChange) =>
+				change.kind === 'foreign_key_not_enforced' ||
+				change.kind === 'foreign_key_name_mismatch';
+			const sortKey = (change: SchemaChange) =>
+				`${change.table}\u0000${String(change.meta?.liveName)}`;
+			const diagnostics = rejected
+				.filter(isDiagnostic)
+				.sort((left, right) =>
+					sortKey(left) < sortKey(right)
+						? -1
+						: sortKey(left) > sortKey(right)
+							? 1
+							: 0,
+				);
+			const others = rejected.filter((change) => !isDiagnostic(change));
+			const details = [
+				...diagnostics.map((change) => `converge refuses ${change.details}`),
+				...(others.length === 0
+					? []
+					: [
+							`converge refuses change ${others.map((change) => change.kind).join(', ')}`,
+						]),
+			];
+			throw refusal('unsupported-change', rejected, details.join('; '));
+		}
 		// A10: the stale index records of the model's tables, in one statement.
 		const staleIndexes = new Map(
 			(

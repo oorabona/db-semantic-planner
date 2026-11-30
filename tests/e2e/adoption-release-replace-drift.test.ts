@@ -6,6 +6,7 @@ import {
 	createPgAdapter,
 	DBSP_LEDGER_MARKER_TABLE,
 	PG_LEDGER_SHAPE_VERSION,
+	type PgOutcomeCheckpoint,
 	readPgCatalogueIdentity,
 	readPgLedgerAddressChain,
 	runPgReinitializePreflight,
@@ -13,12 +14,16 @@ import {
 import {
 	appendPgLedgerResolution,
 	comparePgDatabaseSchema,
+	convergePg,
+	executeGeneratorPlan,
+	lockPgJournalRun,
 } from '@dbsp/adapter-pgsql/internal';
 import { schema } from '@dbsp/core';
-import { projectLedgerChain } from '@dbsp/core/internal';
+import { mintDurablyLoadedRun, projectLedgerChain } from '@dbsp/core/internal';
 import type { LedgerAddress, LedgerPayload } from '@dbsp/types';
 import { REFUSAL_VOCABULARY } from '@dbsp/types/internal';
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import pg from 'pg';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	runApply,
 	runNoArgumentApply,
@@ -32,6 +37,29 @@ import type { PlanResult } from '../../packages/cli/src/commands/plan.js';
 import { runRelease } from '../../packages/cli/src/commands/release.js';
 import { openFixtureOutcomeClaim } from './outcome-claim-fixture.js';
 import { dropSchema, getTestPool } from './testkit/index.js';
+
+/**
+ * The reviewed run's checkpoint observer. `dbsp apply` passes none; a test sets
+ * one to act between the claim's locks and its admission checks.
+ */
+let reviewedRunObserver:
+	| ((point: PgOutcomeCheckpoint) => Promise<void>)
+	| undefined;
+vi.mock('@dbsp/adapter-pgsql/internal', async (importOriginal) => {
+	const actual =
+		await importOriginal<typeof import('@dbsp/adapter-pgsql/internal')>();
+	return {
+		...actual,
+		executeGeneratorPlan: (
+			input: Parameters<typeof actual.executeGeneratorPlan>[0],
+		) =>
+			actual.executeGeneratorPlan(
+				reviewedRunObserver === undefined || input.observer !== undefined
+					? input
+					: { ...input, observer: reviewedRunObserver },
+			),
+	};
+});
 
 const schemas: string[] = [];
 const schemaFiles: string[] = [];
@@ -806,6 +834,293 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 				`SELECT count(*)::int AS count FROM ${quote(schema)}.dbsp_ledger_event WHERE address_name = 'orders' AND event_kind = 'adopt'`,
 			),
 		).resolves.toMatchObject({ rows: [{ count: 0 }] });
+	});
+
+	describe('live foreign-key state of a declared adoption', () => {
+		const FOREIGN_KEY = 'fk_orders_customer_id';
+
+		/** Unmanaged parent and child whose foreign key carries the declared name, in `state`. */
+		async function foreignKeyTables(
+			schema: string,
+			state: 'valid' | 'NOT VALID' | 'NOT ENFORCED',
+		) {
+			const pool = await getTestPool();
+			await pool.query(
+				`CREATE TABLE ${quote(schema)}.customers (id integer PRIMARY KEY); CREATE TABLE ${quote(schema)}.orders (id integer PRIMARY KEY, customer_id integer); ALTER TABLE ${quote(schema)}.orders ADD CONSTRAINT ${FOREIGN_KEY} FOREIGN KEY (customer_id) REFERENCES ${quote(schema)}.customers(id)${state === 'NOT VALID' ? ' NOT VALID' : ''}`,
+			);
+			if (state === 'NOT ENFORCED')
+				await pool.query(
+					`ALTER TABLE ${quote(schema)}.orders ALTER CONSTRAINT ${FOREIGN_KEY} NOT ENFORCED`,
+				);
+		}
+
+		async function declaredModel(schemaFile: string) {
+			const loaded = (await import(schemaFile)).default;
+			return loaded.model ?? loaded;
+		}
+
+		async function adoptEvents(schema: string, name: string) {
+			const result = await (await getTestPool()).query(
+				`SELECT count(*)::int AS count FROM ${quote(schema)}.dbsp_ledger_event WHERE address_name = $1 AND event_kind = 'adopt'`,
+				[name],
+			);
+			return result.rows[0]?.count;
+		}
+
+		async function switchToNotEnforced(
+			schema: string,
+			table = 'orders',
+			foreignKey = FOREIGN_KEY,
+		) {
+			const client = new pg.Client({
+				connectionString: process.env.DATABASE_URL,
+			});
+			await client.connect();
+			try {
+				await client.query(
+					`ALTER TABLE ${quote(schema)}.${quote(table)} ALTER CONSTRAINT ${quote(foreignKey)} NOT ENFORCED`,
+				);
+				const committed = await client.query(
+					`SELECT (pg_catalog.to_jsonb(c) ->> 'conenforced')::boolean AS enforced FROM pg_catalog.pg_constraint c WHERE c.conrelid = $1::regclass AND c.conname = $2`,
+					[`${schema}.${table}`, foreignKey],
+				);
+				expect(committed.rows).toEqual([{ enforced: false }]);
+			} finally {
+				await client.end();
+			}
+		}
+
+		it.each([['NOT VALID'], ['NOT ENFORCED']] as const)(
+			'refuses to adopt a table whose declared-valid foreign key is %s',
+			async (state) => {
+				const { pool, schemas: names } = await fixture();
+				const schema = names[0]!;
+				await foreignKeyTables(schema, state);
+				const schemaFile = await adoptionForeignKeySchemaFile({
+					childHasForeignKey: true,
+				});
+				await expect(
+					runNoArgumentApply(
+						{ db: process.env.DATABASE_URL!, schemaFile, schema, yes: true },
+						async () => true,
+						(runId, options) => runApply(runId, options, pool),
+					),
+				).resolves.toMatchObject({ outcome: 'adoption-refused' });
+				await expect(
+					convergePg(pool, await declaredModel(schemaFile), { schema }),
+				).rejects.toMatchObject({ refusal: 'adoption-refused' });
+				await expect(adoptEvents(schema, 'orders')).resolves.toBe(0);
+			},
+		);
+
+		it('refuses the reviewed adoption when its foreign key stops being enforced after the locks', async () => {
+			const { pool, schemas: names } = await fixture();
+			const schema = names[0]!;
+			await foreignKeyTables(schema, 'valid');
+			const schemaFile = await adoptionForeignKeySchemaFile({
+				childHasForeignKey: true,
+			});
+			const planned = await runGeneratorPlan({
+				db: process.env.DATABASE_URL!,
+				schema,
+				schemaFile,
+			});
+			generatorSchemaFiles.set(planned, schemaFile);
+			const reviewed = generatorPlan(planned);
+			// The orders step's claim is the n-th to reach the checkpoint.
+			const ordersClaim =
+				reviewed.plan.steps.findIndex(
+					(step) =>
+						(step as { address?: { name?: string } }).address?.name ===
+						'orders',
+				) + 1;
+			expect(ordersClaim).toBeGreaterThan(0);
+			let reached = 0;
+			reviewedRunObserver = async (point) => {
+				if (point !== 'post-lock-integrity-before-append') return;
+				reached += 1;
+				if (reached === ordersClaim) await switchToNotEnforced(schema);
+			};
+			try {
+				await expect(
+					runApply(
+						reviewed.runId,
+						{ db: process.env.DATABASE_URL!, planDigest: reviewed.planDigest },
+						pool,
+					),
+				).resolves.toMatchObject({ outcome: 'adoption-refused' });
+			} finally {
+				reviewedRunObserver = undefined;
+			}
+			expect(reached).toBeGreaterThanOrEqual(ordersClaim);
+			await expect(adoptEvents(schema, 'orders')).resolves.toBe(0);
+		});
+
+		it('refuses converge adoption when its foreign key stops being enforced before the claimed check', async () => {
+			const calibration = unique('unit13');
+			const { pool, schemas: names } = await fixture(
+				unique('unit13'),
+				calibration,
+			);
+			const schema = names[0]!;
+			const schemaFile = await adoptionForeignKeySchemaFile({
+				childHasForeignKey: true,
+			});
+			const model = await declaredModel(schemaFile);
+			const foreignKeyRead = (text: string) =>
+				text.includes("c.contype = 'f'") && text.includes('AS not_valid');
+			/** Runs converge with `before` called ahead of each foreign-key catalogue read. */
+			const converge = (target: string, before: () => Promise<void>) => {
+				const intercept = <T extends object>(executor: T): T =>
+					new Proxy(executor, {
+						get(object, property) {
+							if (property === 'query')
+								return async (...args: unknown[]) => {
+									const text =
+										typeof args[0] === 'string'
+											? args[0]
+											: (args[0] as { text?: string } | undefined)?.text;
+									if (text !== undefined && foreignKeyRead(text))
+										await before();
+									return (
+										object as unknown as {
+											query: (...a: unknown[]) => Promise<unknown>;
+										}
+									).query(...args);
+								};
+							if (property === 'connect')
+								return async () =>
+									intercept(await (object as unknown as pg.Pool).connect());
+							const value = Reflect.get(object, property, object);
+							return typeof value === 'function' ? value.bind(object) : value;
+						},
+					});
+				return convergePg(intercept(pool), model, { schema: target });
+			};
+
+			// Calibration on an identical schema: the last read is the claimed admission check.
+			await foreignKeyTables(calibration, 'valid');
+			let reads = 0;
+			await expect(
+				converge(calibration, async () => {
+					reads += 1;
+				}),
+			).resolves.toMatchObject({ kind: 'applied' });
+			expect(reads).toBeGreaterThanOrEqual(2);
+
+			await foreignKeyTables(schema, 'valid');
+			let seen = 0;
+			const refused = await converge(schema, async () => {
+				seen += 1;
+				if (seen === reads) await switchToNotEnforced(schema);
+			}).catch((error: unknown) => error);
+			expect(refused).toMatchObject({ refusal: 'adoption-refused' });
+			// Planning would refuse with the diagnostic among its changes; the claimed check refuses with the plan's.
+			expect(
+				(refused as { changes: readonly { kind: string }[] }).changes.map(
+					(change) => change.kind,
+				),
+			).not.toContain('foreign_key_not_enforced');
+			await expect(adoptEvents(schema, 'orders')).resolves.toBe(0);
+		});
+
+		it('adopts, then refuses after a switch, through the fallback adoption check on the claimed session of a one-connection pool', async () => {
+			const control = unique('unit13');
+			const { database: databaseId, schemas: names } = await fixture(
+				unique('unit13'),
+				control,
+			);
+			const schema = names[0]!;
+			// camelCase tables and column under snake_case: the fallback names the recorded shape with the plan's casing.
+			const schemaFile = `${process.cwd()}/.unit13-${unique('fallback-casing')}.mjs`;
+			await writeFile(
+				schemaFile,
+				[
+					"import { ref, schema } from '@dbsp/core';",
+					"export const dbCasing = 'snake_case';",
+					'export default schema(',
+					'  {',
+					"    customerAccounts: { id: { type: 'integer', primaryKey: true } },",
+					"    customerOrders: { id: { type: 'integer', primaryKey: true }, customerId: ref('customerAccounts', { nullable: true }) },",
+					'  },',
+					'  { customerAccounts: { adopt: true }, customerOrders: { adopt: true } },',
+					');',
+					'',
+				].join('\n'),
+				'utf8',
+			);
+			schemaFiles.push(schemaFile);
+			/** Runs the reviewed plan with no verifier on a one-connection pool; `switchAt` names the claim to switch at. */
+			const fallbackRun = async (target: string, switchAt: boolean) => {
+				await (await getTestPool()).query(
+					`CREATE TABLE ${quote(target)}.customer_accounts (id integer PRIMARY KEY); CREATE TABLE ${quote(target)}.customer_orders (id integer PRIMARY KEY, customer_id integer); ALTER TABLE ${quote(target)}.customer_orders ADD CONSTRAINT fk_customer_orders_customer_id FOREIGN KEY (customer_id) REFERENCES ${quote(target)}.customer_accounts(id)`,
+				);
+				const planned = await runGeneratorPlan({
+					db: process.env.DATABASE_URL!,
+					schema: target,
+					schemaFile,
+				});
+				generatorSchemaFiles.set(planned, schemaFile);
+				const reviewed = generatorPlan(planned);
+				const ordersClaim =
+					reviewed.plan.steps.findIndex(
+						(step) =>
+							(step as { address?: { name?: string } }).address?.name ===
+							'customer_orders',
+					) + 1;
+				expect(ordersClaim).toBeGreaterThan(0);
+				const runPool = new pg.Pool({
+					connectionString: process.env.DATABASE_URL,
+					max: 1,
+				});
+				let reached = 0;
+				try {
+					const result = await executeGeneratorPlan({
+						pool: runPool,
+						plan: reviewed.plan,
+						planDigest: reviewed.planDigest,
+						schema: target,
+						dbCasing: 'snake_case',
+						run: lockPgJournalRun(
+							mintDurablyLoadedRun({
+								runId: reviewed.runId,
+								planDigest: reviewed.planDigest,
+								targetContextDigest: `fallback:${target}`,
+								databaseId,
+								coreVersion: 'fallback-e2e',
+								startedAt: '2026-11-30T00:00:00.000Z',
+								replayability: 'replayable',
+							}),
+						),
+						runId: reviewed.runId,
+						recordAttempt: async () => undefined,
+						observer: async (point) => {
+							if (point !== 'post-lock-integrity-before-append') return;
+							reached += 1;
+							if (switchAt && reached === ordersClaim)
+								await switchToNotEnforced(
+									target,
+									'customer_orders',
+									'fk_customer_orders_customer_id',
+								);
+						},
+					});
+					expect(reached).toBeGreaterThanOrEqual(ordersClaim);
+					return result;
+				} finally {
+					await runPool.end();
+				}
+			};
+
+			await expect(fallbackRun(control, false)).resolves.toMatchObject({
+				outcome: 'completed',
+			});
+			await expect(adoptEvents(control, 'customer_orders')).resolves.toBe(1);
+			await expect(fallbackRun(schema, true)).resolves.toMatchObject({
+				outcome: 'adoption-refused',
+			});
+			await expect(adoptEvents(schema, 'customer_orders')).resolves.toBe(0);
+		});
 	});
 
 	it('restores the complete initial-schema bootstrap through the persisted generator path', async () => {

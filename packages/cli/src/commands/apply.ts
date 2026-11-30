@@ -1394,6 +1394,7 @@ async function runApplyInternal(
 						manifest: manifest.manifest,
 						planDigest: actualDigest,
 						schema: recordedSchema,
+						dbCasing: material.dbCasing,
 						approval: { approvals: policy.accepts },
 						recordAttempt: async (executionId) => {
 							const journalLease =

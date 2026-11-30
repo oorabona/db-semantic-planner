@@ -1183,6 +1183,14 @@ describe('introspection — FK handling and delete rules', () => {
 						is_nullable: 'NO',
 						column_default: null,
 					},
+					{
+						table_name: 'audit',
+						column_name: 'pa',
+						data_type: 'integer',
+						udt_name: 'int4',
+						is_nullable: 'NO',
+						column_default: null,
+					},
 				],
 			},
 			{
@@ -1198,6 +1206,9 @@ describe('introspection — FK handling and delete rules', () => {
 						constraint_name: 'fk_comp',
 						source_table: 'child',
 						source_column: 'pa',
+						target_schema: 'public',
+						not_valid: false,
+						enforced: false,
 						target_table: 'parent',
 						target_column: 'a',
 						delete_rule: 'CASCADE',
@@ -1206,18 +1217,51 @@ describe('introspection — FK handling and delete rules', () => {
 						constraint_name: 'fk_comp',
 						source_table: 'child',
 						source_column: 'pb',
+						target_schema: 'public',
+						not_valid: false,
+						enforced: false,
 						target_table: 'parent',
 						target_column: 'b',
 						delete_rule: 'CASCADE',
+					},
+					{
+						constraint_name: 'fk_audit',
+						source_table: 'audit',
+						source_column: 'pa',
+						target_schema: 'public',
+						target_table: 'parent',
+						target_column: 'a',
+						delete_rule: 'NO ACTION',
+						not_valid: true,
+						enforced: true,
 					},
 				],
 			},
 			{ rows: [] },
 		);
-		const model = await introspect(pool);
+		const model = await introspect(pool, { exclude: ['audit'] });
 		const fk = model.getTable('child')?.foreignKeys[0];
 		expect(fk?.columns).toEqual(['pa', 'pb']);
 		expect(fk?.references.columns).toEqual(['a', 'b']);
+		expect(model.getTable('audit')).toBeUndefined();
+		expect(model.foreignKeyFacts).toEqual([
+			{
+				table: 'child',
+				name: 'fk_comp',
+				columns: ['pa', 'pb'],
+				references: { table: 'parent', columns: ['a', 'b'] },
+				notValid: false,
+				notEnforced: true,
+			},
+			{
+				table: 'audit',
+				name: 'fk_audit',
+				columns: ['pa'],
+				references: { table: 'parent', columns: ['a'] },
+				notValid: true,
+				notEnforced: false,
+			},
+		]);
 	});
 
 	it('excludes FK to filtered-out target table', async () => {

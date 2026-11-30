@@ -27,6 +27,7 @@ import type {
 	IntrospectionOptions,
 	SchemaScopeOptions,
 } from '../introspection.js';
+import { pgLiveForeignKeyFacts } from '../introspection.js';
 import { createPgAdapter, type PgAdapter } from '../pgsql-adapter.js';
 import {
 	createPgPhysicalModel,
@@ -704,16 +705,17 @@ export async function comparePgDatabaseSchema(
 	}
 	let diff: SchemaDiff;
 	try {
-		diff = compareSchemata(
-			desiredForCompare,
-			dbModelForCompare,
-			toCompareOptions(physicalOptions, {
+		// A live comparison: every live foreign key it examines needs its catalogue facts.
+		const liveForeignKeyFacts = pgLiveForeignKeyFacts(rawDatabaseModel) ?? [];
+		diff = compareSchemata(desiredForCompare, dbModelForCompare, {
+			...toCompareOptions(physicalOptions, {
 				delegateExpressionCanonicalization:
 					options?.requireExpressionCanonicalization === true &&
 					!useCanonicalizer &&
 					compareCheckConstraints,
 			}),
-		);
+			liveForeignKeyFacts,
+		});
 	} catch (error) {
 		if (
 			error instanceof LegacySequenceNameError &&

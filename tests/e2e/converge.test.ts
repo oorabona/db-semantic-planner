@@ -2608,6 +2608,133 @@ describe('convergePg', () => {
 		}
 	});
 
+	it('refuses to validate a managed NOT VALID foreign key it reads through the declaration scope', async () => {
+		const pool = await getTestPool();
+		const parent = table('not_valid_parent', false);
+		const child = (notValid: boolean): TableIR => ({
+			...table('not_valid_child', false),
+			columns: [
+				{ name: 'id', type: 'integer', nullable: false },
+				{ name: 'parent_id', type: 'integer', nullable: true },
+			],
+			foreignKeys: [
+				{
+					columns: ['parent_id'],
+					references: { table: 'not_valid_parent', columns: ['id'] },
+					...(notValid ? { notValid: true } : {}),
+				},
+			],
+			indexes: [
+				{ name: 'not_valid_child_parent_id_index', columns: ['parent_id'] },
+			],
+		});
+		await expect(
+			convergePg(pool, model([parent, child(true)]), { schema }),
+		).resolves.toMatchObject({ kind: 'applied' });
+		await expect(
+			pool.query(
+				'SELECT convalidated FROM pg_catalog.pg_constraint WHERE conrelid = $1::regclass AND contype = $2',
+				[`${schema}.not_valid_child`, 'f'],
+			),
+		).resolves.toMatchObject({ rows: [{ convalidated: false }] });
+
+		await expect(
+			convergePg(pool, model([parent, child(false)]), { schema }),
+		).rejects.toMatchObject({
+			refusal: 'unsupported-change',
+			detail: 'converge refuses change validate_constraint',
+		});
+	});
+
+	it('refuses NOT ENFORCED foreign keys with one repair each, sorted by table then name', async () => {
+		const pool = await getTestPool();
+		const parent = table('enforce_parent', false);
+		const columns = [
+			{ name: 'id', type: 'integer', nullable: false },
+			{ name: 'p1', type: 'integer', nullable: true },
+			{ name: 'p2', type: 'integer', nullable: true },
+		] satisfies TableIR['columns'];
+		const toParent = (column: string) => ({
+			columns: [column],
+			references: { table: 'enforce_parent', columns: ['id'] },
+		});
+		const declaredFirst: TableIR = {
+			...table('enforce_z', false),
+			columns,
+			foreignKeys: [toParent('p1')],
+			indexes: [{ name: 'enforce_z_p1_index', columns: ['p1'] }],
+		};
+		const declaredSecond: TableIR = {
+			...table('enforce_a', false),
+			columns,
+			foreignKeys: [toParent('p2'), toParent('p1')],
+			indexes: [
+				{ name: 'enforce_a_p1_index', columns: ['p1'] },
+				{ name: 'enforce_a_p2_index', columns: ['p2'] },
+			],
+		};
+		const desired = [parent, declaredFirst, declaredSecond];
+		await expect(
+			convergePg(pool, model(desired), { schema }),
+		).resolves.toMatchObject({ kind: 'applied' });
+		// Live names chosen so that table order and name order disagree with comparison order.
+		for (const [tableName, generated, name] of [
+			['enforce_z', 'fk_enforce_z_p1', 'z_only_fk'],
+			['enforce_a', 'fk_enforce_a_p2', 'z_fk'],
+			['enforce_a', 'fk_enforce_a_p1', 'a_fk'],
+		])
+			await pool.query(
+				`ALTER TABLE "${schema}"."${tableName}" RENAME CONSTRAINT "${generated}" TO "${name}"; ALTER TABLE "${schema}"."${tableName}" ALTER CONSTRAINT "${name}" NOT ENFORCED`,
+			);
+		const refuses = (tableName: string, name: string) =>
+			`converge refuses foreign key ${name} on ${tableName}: it is NOT ENFORCED; remove the rows that break it, then run ALTER TABLE "${schema}"."${tableName}" ALTER CONSTRAINT "${name}" ENFORCED`;
+
+		await expect(
+			convergePg(pool, model(desired), { schema }),
+		).rejects.toMatchObject({
+			refusal: 'unsupported-change',
+			detail: [
+				refuses('enforce_a', 'a_fk'),
+				refuses('enforce_a', 'z_fk'),
+				refuses('enforce_z', 'z_only_fk'),
+			].join('; '),
+		});
+	});
+
+	it('refuses a mismatched adoption before a NOT ENFORCED foreign key', async () => {
+		const pool = await getTestPool();
+		const parent = table('enforce_first_parent', false);
+		const child: TableIR = {
+			...table('enforce_first_child', false),
+			columns: [
+				{ name: 'id', type: 'integer', nullable: false },
+				{ name: 'parent_id', type: 'integer', nullable: true },
+			],
+			foreignKeys: [
+				{
+					columns: ['parent_id'],
+					references: { table: 'enforce_first_parent', columns: ['id'] },
+				},
+			],
+			indexes: [
+				{ name: 'enforce_first_child_parent_id_index', columns: ['parent_id'] },
+			],
+		};
+		await expect(
+			convergePg(pool, model([parent, child]), { schema }),
+		).resolves.toMatchObject({ kind: 'applied' });
+		await pool.query(
+			`ALTER TABLE "${schema}"."enforce_first_child" ALTER CONSTRAINT "fk_enforce_first_child_parent_id" NOT ENFORCED; CREATE TABLE "${schema}"."enforce_adopt_mismatch" ("id" integer NOT NULL PRIMARY KEY)`,
+		);
+		await expect(
+			convergePg(
+				pool,
+				model([parent, child, legacyTable('enforce_adopt_mismatch')]),
+				{ schema },
+			),
+		).rejects.toMatchObject({ refusal: 'adoption-refused' });
+	});
+
 	it('converges a fresh single-column FK with its carried automatic index and rechecks cleanly', async () => {
 		const pool = await getTestPool();
 		const desired = model([

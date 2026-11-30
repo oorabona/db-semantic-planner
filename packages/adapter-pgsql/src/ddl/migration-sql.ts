@@ -410,6 +410,9 @@ function isChangeSupported(
 			return caps.supportsDDLCheckConstraints === true;
 		case 'validate_constraint':
 			return isValidateConstraintSupported(change, caps);
+		case 'foreign_key_not_enforced':
+		case 'foreign_key_name_mismatch':
+			return true;
 		case 'add_comment':
 		case 'drop_comment':
 			return caps.supportsDDLComments === true;
@@ -775,6 +778,9 @@ export function getPhase(kind: SchemaChange['kind']): number {
 			return 15;
 		case 'validate_constraint':
 			// Runs after add_foreign_key / add_check_constraint so the constraint exists
+			return 16;
+		case 'foreign_key_not_enforced':
+		case 'foreign_key_name_mismatch':
 			return 16;
 		case 'enable_rls':
 		case 'disable_rls':
@@ -1186,6 +1192,10 @@ function changeToUpSQL(
 			return upAddCheckConstraint(change, schemaName);
 		case 'validate_constraint':
 			return upValidateConstraint(change, schemaName);
+		case 'foreign_key_not_enforced':
+		case 'foreign_key_name_mismatch':
+			// Diagnostic only: the repair is the operator's, no SQL is rendered.
+			return undefined;
 		case 'drop_check_constraint': {
 			const check = change.meta?.check as CheckConstraintIR;
 			return check
@@ -1804,6 +1814,9 @@ function changeToDownSQL(
 			};
 		}
 
+		case 'foreign_key_not_enforced':
+		case 'foreign_key_name_mismatch':
+			return { sql: undefined, destructive: false };
 		case 'validate_constraint':
 			// DOWN: VALIDATE CONSTRAINT cannot be reversed in PostgreSQL
 			return {
