@@ -2089,3 +2089,256 @@ describe('insert_select and upsert_select at the adapter (#1189)', () => {
 		);
 	});
 });
+
+describe('a chain insert_select at the adapter (#1212)', () => {
+	const chainDb = schemaFn({
+		posts: {
+			id: { type: 'integer', primaryKey: true },
+			score: 'integer',
+			title: 'text',
+		},
+		archive: {
+			id: { type: 'integer', primaryKey: true },
+			score: 'integer',
+			title: 'text',
+		},
+	});
+	const model = chainDb.model;
+	const adapter = createPgCompileOnlyAdapter({ model });
+	const orm = createOrm({
+		schema: chainDb,
+		adapter,
+		suppressDxWarnings: true,
+	}) as any;
+	const columns = ['id', 'score'];
+	const unnest = (
+		name = 'c',
+		cols: Record<string, unknown> = { id: [1], score: [2] },
+	) => ({
+		kind: 'unnestCte',
+		name,
+		columns: cols,
+	});
+	// A chain insert issued by the builder, the intent the adapter receives.
+	const chainIntent = (cols = columns) =>
+		orm
+			.withCte('c')
+			.fromUnnest({ id: [1], score: [2] })
+			.query((db: any) => db.insert('archive').from('c', { columns: cols }))
+			.dump().intent;
+	const forms = [
+		{
+			prefix: 'Invalid insert: ',
+			label: 'insert_select',
+			compile: (intent: Record<string, unknown>, options: object = {}) =>
+				adapter.compileInsertSelect(
+					{ ...chainIntent(), ...intent, type: 'insert_select' } as never,
+					{ model, ...options },
+				),
+		},
+		{
+			prefix: 'Invalid upsert: ',
+			label: 'upsert_select',
+			compile: (intent: Record<string, unknown>, options: object = {}) =>
+				adapter.compileUpsertSelect(
+					{
+						...chainIntent(),
+						...intent,
+						type: 'upsert_select',
+						onConflict: { columns: ['id'] },
+						action: { type: 'doNothing' },
+					} as never,
+					{ model, ...options },
+				),
+		},
+	];
+	const read = (builder: any) =>
+		builder.buildRelationalReadIntent('insert source', ['c'], ['c']);
+	const lock =
+		'a lock on a CTE read does not lock its source rows; put the lock in the body that reads the table';
+
+	it('compiles the issued intent', () => {
+		expect(adapter.compileInsertSelect(chainIntent(), { model }).sql).toBe(
+			'INSERT INTO archive (id, score) WITH c AS (SELECT t.id AS id, t.score AS score FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS t(id, score)) SELECT c.id, c.score FROM c',
+		);
+	});
+
+	it('refuses a malformed chain insert_select', () => {
+		for (const { prefix, label, compile } of forms) {
+			const suffix =
+				label === 'upsert_select' ? ' ON CONFLICT (id) DO NOTHING' : '';
+			const refuses = (
+				intent: Record<string, unknown>,
+				text: string,
+				options?: object,
+			) => expect(() => compile(intent, options)).toThrow(prefix + text);
+			const oneCte = `${label} reads one CTE of its chain, with a where`;
+			refuses({ select: read(orm.select('posts').columns(columns)) }, oneCte);
+			refuses(
+				{ select: read(orm.select('c').columns(columns).limit(1)) },
+				oneCte,
+			);
+			refuses(
+				{ select: read(orm.select('c').columns(['score', 'id'])) },
+				`${label} select field 'score' is not the inserted column 'id' at position 1`,
+			);
+			refuses(
+				{ select: read(orm.select('c').columns(['id'])) },
+				`${label} select lists 1 fields for 2 inserted columns`,
+			);
+			refuses(
+				{ select: read(orm.select('c')) },
+				`${label} select lists 0 fields for 2 inserted columns`,
+			);
+			refuses(
+				{ columns: [] },
+				`${label} columns must name at least one column`,
+			);
+			refuses(
+				{
+					columns: ['id', 'id'],
+					select: read(orm.select('c').columns(['id', 'id'])),
+				},
+				`${label} columns name 'id' twice`,
+			);
+			refuses(
+				{ ctes: [unnest(), unnest()] },
+				`${label} declares the CTE 'c' twice`,
+			);
+			refuses(
+				{ ctes: [{ kind: 'rawCte', name: 'r' }, unnest()] },
+				`${label} CTE 'r' is a 'rawCte'; a chain insert takes unnestCte and simpleCte`,
+			);
+			refuses({ ctes: [unnest('c', {})] }, `${label} CTE 'c' has no columns`);
+			refuses(
+				{ ctes: [unnest('e', {}), unnest()] },
+				`${label} CTE 'e' has no columns`,
+			);
+			refuses(
+				{ ctes: [unnest('c', { id: 1, score: [2] })] },
+				`${label} CTE 'c' has a column that is not an array`,
+			);
+			refuses(
+				{ ctes: [unnest('c', { id: [1, 2], score: [2] })] },
+				`${label} CTE 'c' has columns of unequal length (2, 1)`,
+			);
+			const batch = orm.batchValues([[1, 2]], ['id'], ['integer']);
+			const batchBody = () =>
+				orm
+					.from(batch)
+					.columns(['id'])
+					.buildRelationalReadIntent('CTE', ['c'], ['c']);
+			const batchRead = {
+				select: read(orm.select('src').columns(['id'])),
+				columns: ['id'],
+			};
+			refuses(
+				{
+					...batchRead,
+					ctes: [
+						unnest(),
+						{ kind: 'simpleCte', name: 'src', query: batchBody() },
+					],
+				},
+				`${label} CTE 'src' reads a batch; insert a batch with from(batch)`,
+			);
+			const unmarked = batchBody();
+			delete unmarked.batchValuesSource;
+			refuses(
+				{
+					...batchRead,
+					ctes: [unnest(), { kind: 'simpleCte', name: 'src', query: unmarked }],
+				},
+				`${label} CTE 'src' reads a batch; insert a batch with from(batch)`,
+			);
+			refuses(
+				{
+					select: read(
+						orm
+							.select('c')
+							.columns(columns)
+							.where(
+								eq('id', orm.select('c').columns(['id']).limit(1).forUpdate()),
+							),
+					),
+				},
+				lock,
+			);
+			const body = (builder: any) => ({
+				...batchRead,
+				select: read(orm.select('d').columns(['id'])),
+				ctes: [
+					unnest(),
+					{
+						kind: 'simpleCte',
+						name: 'd',
+						query: builder.buildRelationalReadIntent('CTE', ['c'], ['c']),
+					},
+				],
+			});
+			refuses(
+				body(
+					orm
+						.select('c')
+						.columns(['id'])
+						.join('posts', { as: 'p', on: eq('c.id', 1) })
+						.forUpdate(),
+				),
+				lock,
+			);
+			refuses(
+				{},
+				'maxBatchSize applies to values() rows or a batch source; a CTE source has no row count when compiled',
+				{ maxBatchSize: 10 },
+			);
+			// The emitted read matches the columns; its registered plan does not.
+			const issued = orm
+				.withCte('c')
+				.fromUnnest({ id: [1], score: [2] })
+				.query((db: any) =>
+					db.insert('archive').from('c', { columns: ['score', 'id'] }),
+				)
+				.dump().intent;
+			issued.select.select = { type: 'fields', fields: ['id', 'score'] };
+			refuses(
+				{ ctes: issued.ctes, select: issued.select, columns: ['id', 'score'] },
+				`${label} select field 'score' is not the inserted column 'id' at position 1`,
+			);
+			// Accepted: a body that joins a batch, a table root locked beside a CTE.
+			expect(
+				compile({
+					...batchRead,
+					ctes: [
+						unnest(),
+						{
+							kind: 'simpleCte',
+							name: 'src',
+							query: orm
+								.select('posts')
+								.join(batch, { as: 'ids', on: eq('posts.id', 1) })
+								.columns(['id'])
+								.buildRelationalReadIntent('CTE', ['c'], ['c']),
+						},
+					],
+				}).sql,
+			).toBe(
+				'INSERT INTO archive (id) WITH c AS (SELECT t.id AS id, t.score AS score FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS t(id, score)), src AS (SELECT posts.id FROM posts JOIN unnest(CAST($3 AS integer[])) AS ids(id) ON posts.id = $4) SELECT src.id FROM src' +
+					suffix,
+			);
+			expect(
+				compile(
+					body(
+						orm
+							.select('posts')
+							.columns(['id'])
+							.join('c', { as: 'cc', on: eq('posts.id', 1) })
+							.forUpdate(),
+					),
+				).sql,
+			).toBe(
+				'INSERT INTO archive (id) WITH c AS (SELECT t.id AS id, t.score AS score FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS t(id, score)), d AS (SELECT posts.id FROM posts JOIN c AS cc ON posts.id = $3 FOR UPDATE) SELECT d.id FROM d' +
+					suffix,
+			);
+		}
+	});
+});

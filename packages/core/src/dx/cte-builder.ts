@@ -30,6 +30,11 @@ import { executeCompiledQuery } from '../adapter.js';
 import { isBoundPayload } from '../intent-payload.js';
 import { requireAdapter as requireAdapterUtil } from './builder-utils.js';
 import { InvalidOperationError } from './errors.js';
+import {
+	type CteChainSource,
+	InsertBuilder,
+	UpsertBuilder,
+} from './mutation-builders.js';
 import { QueryBuilderImpl } from './query-builder.js';
 import type { QueryBuilder } from './query-builder-types.js';
 import { NON_SUBQUERY_BUILDER_BRAND } from './symbols.js';
@@ -96,6 +101,40 @@ export type CteBodyCallback<
 	Dynamic extends boolean,
 > = (db: CteScope<DB, Names, Dynamic>) => QueryBuilder<unknown>;
 
+/**
+ * The scope a `query()` callback receives: `select` as in a body, and the
+ * insert and upsert that may end the chain, reading one of its CTEs with
+ * `from(name, { columns })` (#1212).
+ */
+export interface CteClosingScope<
+	DB,
+	Names extends string = never,
+	Dynamic extends boolean = false,
+> extends CteScope<DB, Names, Dynamic> {
+	insert<K extends keyof DB & string>(
+		table: K,
+	): InsertBuilder<DB[K], void, Dynamic extends true ? string : Names>;
+	upsert<K extends keyof DB & string>(
+		table: K,
+	): UpsertBuilder<DB[K], void, Dynamic extends true ? string : Names>;
+}
+
+/** The chain's scope as a closing callback types it. */
+type ClosingScopeOf<
+	DB,
+	Names extends string,
+	Current extends string,
+	Dynamic extends boolean,
+> = CteClosingScope<
+	DB,
+	Names | Current,
+	Dynamic extends true
+		? true
+		: IsSingleLiteral<Current> extends true
+			? false
+			: true
+>;
+
 /** Creates a select builder on the chain's ORM. */
 export type CteSelectFactory = (name: string) => QueryBuilder<unknown>;
 
@@ -115,12 +154,25 @@ type CteDeclaration = {
 	readonly indexColumn?: string;
 };
 
+/**
+ * Creates the insert and upsert builders a chain's final statement may be
+ * (#1212), bound to the chain.
+ */
+export type CteMutationFactory = {
+	insert(table: string, chain: CteChainSource): InsertBuilder<unknown>;
+	upsert(table: string, chain: CteChainSource): UpsertBuilder<unknown>;
+};
+
 type CteChainContext = {
 	readonly adapter: Adapter | undefined;
 	readonly schemaName: string | undefined;
 	readonly model: ModelIR | undefined;
 	readonly select: CteSelectFactory | undefined;
+	readonly mutate: CteMutationFactory | undefined;
 };
+
+const CLOSING_MUTATION_REASON =
+	'withCte().query() callback must return a query builder, or db.insert()/db.upsert() reading a CTE of the chain with from(name)';
 
 const BODY_KIND_REASON =
 	'withCte().as() takes a query builder from orm.select() or orm.from(<table>)';
@@ -170,9 +222,10 @@ export class CteBuilder<
 		model?: ModelIR,
 		select?: CteSelectFactory,
 		previous: readonly CteDeclaration[] = [],
+		mutate?: CteMutationFactory,
 	) {
 		this.cteName = name;
-		this.context = { adapter, schemaName, model, select };
+		this.context = { adapter, schemaName, model, select, mutate };
 		this.previous = previous;
 	}
 
@@ -273,39 +326,53 @@ export class CteBuilder<
 			this.context.model,
 			this.context.select,
 			declarations,
+			this.context.mutate,
 		);
 	}
 
 	/**
 	 * Close the chain with its outer query: a select builder, whose result
 	 * type it keeps, or a callback `(db) => builder` with the result type
-	 * given explicitly.
+	 * given explicitly. The callback may instead return `db.insert(table)` or
+	 * `db.upsert(table)` reading a CTE of the chain with `from(name, { columns })`
+	 * (#1212); `query()` then returns that builder.
 	 */
 	query<TResult>(
 		selectBuilder: QueryBuilder<TResult>,
 	): CteQueryBuilder<TResult>;
+	/**
+	 * Close the chain with an insert or upsert reading one of its CTEs
+	 * (#1212): the callback's `db.insert(table).from(name, { columns })` or
+	 * `db.upsert(table)…`, returned as is.
+	 */
+	query<
+		// biome-ignore lint/suspicious/noExplicitAny: any row and result type
+		B extends InsertBuilder<any, any, any> | UpsertBuilder<any, any, any>,
+	>(callback: (db: ClosingScopeOf<DB, Names, Current, Dynamic>) => B): B;
 	query<TResult = unknown>(
-		callback: CteBodyCallback<
-			DB,
-			Names | Current,
-			Dynamic extends true
-				? true
-				: IsSingleLiteral<Current> extends true
-					? false
-					: true
-		>,
+		callback: (
+			db: ClosingScopeOf<DB, Names, Current, Dynamic>,
+		) => QueryBuilder<unknown>,
 	): CteQueryBuilder<TResult>;
 	query<TResult = unknown>(
-		outer: QueryBuilder<TResult> | ((db: never) => QueryBuilder<unknown>),
-	): CteQueryBuilder<TResult> {
+		outer: QueryBuilder<TResult> | ((db: never) => unknown),
+	): unknown {
 		const declarations = this.declarations();
-		const builder =
-			typeof outer === 'function'
-				? this.checkedBuilder(
-						(outer as (db: unknown) => unknown)(this.scope()),
-						QUERY_CALLBACK_REASON,
-					)
-				: (outer as QueryBuilderImpl<TResult>);
+		let builder: QueryBuilderImpl<unknown>;
+		if (typeof outer === 'function') {
+			const chain = this.chainSource(declarations);
+			const result = (outer as (db: unknown) => unknown)(this.scope(chain));
+			// A chain may end with the insert or upsert its scope created,
+			// reading one of its CTEs (#1212).
+			if (result instanceof InsertBuilder || result instanceof UpsertBuilder) {
+				if (result.endsCteChain(chain))
+					return result as unknown as CteQueryBuilder<TResult>;
+				// A builder of a chain's scope that does not end this call's chain:
+				// another chain, another query() call, or no CTE read.
+				if (result.belongsToCteChain()) refuse(CLOSING_MUTATION_REASON);
+			}
+			builder = this.checkedBuilder(result, QUERY_CALLBACK_REASON);
+		} else builder = outer as QueryBuilderImpl<unknown>;
 		return new CteQueryBuilder<TResult>(
 			declarations,
 			builder as QueryBuilderImpl<TResult>,
@@ -333,15 +400,45 @@ export class CteBuilder<
 		];
 	}
 
-	private scope(): CteScope<DB, Names, Dynamic> {
+	private scope(chain?: CteChainSource): CteScope<DB, Names, Dynamic> {
 		const select = this.context.select;
 		if (select === undefined)
 			refuse('a callback body requires a CTE chain created by orm.withCte()');
-		return { select: (name: string) => select(name) } as CteScope<
-			DB,
-			Names,
-			Dynamic
-		>;
+		const mutate = this.context.mutate;
+		return {
+			select: (name: string) => select(name),
+			...(chain !== undefined &&
+				mutate !== undefined && {
+					insert: (table: string) => mutate.insert(table, chain),
+					upsert: (table: string) => mutate.upsert(table, chain),
+				}),
+		} as CteScope<DB, Names, Dynamic>;
+	}
+
+	/** What an insert or upsert ending this chain needs from it (#1212). */
+	private chainSource(declarations: readonly CteDeclaration[]): CteChainSource {
+		const select = this.context.select;
+		const names = declarations.map((declaration) => declaration.name);
+		return {
+			names,
+			issueCtes: () => issueDeclarations(declarations, true).ctes,
+			issueRead: (name, conditions, columns) => {
+				if (select === undefined)
+					refuse('a CTE read requires a chain created by orm.withCte()');
+				let read = select(name).columns([
+					...columns,
+				]) as QueryBuilderImpl<unknown>;
+				for (const condition of conditions)
+					read = read.where(condition) as QueryBuilderImpl<unknown>;
+				const query = read.buildRelationalReadIntent(
+					'insert source',
+					names,
+					names,
+				);
+				refuseLockOnCteRead(query, names);
+				return query;
+			},
+		};
 	}
 
 	/** A select builder of the chain's model, or a refusal. */
@@ -408,29 +505,7 @@ export class CteQueryBuilder<TResult = unknown> {
 	 * CTEs declared before it, the outer query with every name of the chain.
 	 */
 	buildIntent(): CteQueryIntent {
-		const ctes: (UnnestCteIntent | SimpleCteIntent)[] = [];
-		const visible: string[] = [];
-		for (const declaration of this.declarations) {
-			if (declaration.source.kind === 'unnest') {
-				ctes.push({
-					kind: 'unnestCte',
-					name: declaration.name,
-					columns: declaration.source.columns,
-					...(declaration.indexColumn !== undefined && {
-						indexColumn: declaration.indexColumn,
-					}),
-				});
-			} else {
-				const query = declaration.source.body.buildRelationalReadIntent(
-					'CTE',
-					[...visible],
-					[...visible],
-				);
-				refuseLockOnCteRead(query, visible);
-				ctes.push({ kind: 'simpleCte', name: declaration.name, query });
-			}
-			visible.push(declaration.name);
-		}
+		const { ctes, visible } = issueDeclarations(this.declarations, false);
 		const query =
 			this.outerBuilder.buildRelationalReadIntent?.('CTE query', visible) ??
 			this.outerBuilder.buildIntent();
@@ -493,6 +568,57 @@ export class CteQueryBuilder<TResult = unknown> {
 	execute(): Promise<TResult[]> {
 		return this.all();
 	}
+}
+
+/**
+ * Issue a chain's declarations: each body with the names of the CTEs
+ * declared before it. A mutation's issuance (`copyArrays`) copies and
+ * freezes each unnest CTE's arrays, so a later change to the caller's arrays
+ * does not reach a statement already issued (#1212); a read keeps them.
+ */
+function issueDeclarations(
+	declarations: readonly CteDeclaration[],
+	copyArrays: boolean,
+): {
+	readonly ctes: (UnnestCteIntent | SimpleCteIntent)[];
+	readonly visible: string[];
+} {
+	const ctes: (UnnestCteIntent | SimpleCteIntent)[] = [];
+	const visible: string[] = [];
+	for (const declaration of declarations) {
+		if (declaration.source.kind === 'unnest') {
+			ctes.push({
+				kind: 'unnestCte',
+				name: declaration.name,
+				columns: copyArrays
+					? Object.freeze(
+							Object.fromEntries(
+								Object.entries(declaration.source.columns).map(
+									// A non-array reaches the adapter, which refuses it by name.
+									([column, values]) => [
+										column,
+										Array.isArray(values) ? Object.freeze([...values]) : values,
+									],
+								),
+							),
+						)
+					: declaration.source.columns,
+				...(declaration.indexColumn !== undefined && {
+					indexColumn: declaration.indexColumn,
+				}),
+			});
+		} else {
+			const query = declaration.source.body.buildRelationalReadIntent(
+				'CTE',
+				[...visible],
+				[...visible],
+			);
+			refuseLockOnCteRead(query, visible);
+			ctes.push({ kind: 'simpleCte', name: declaration.name, query });
+		}
+		visible.push(declaration.name);
+	}
+	return { ctes, visible };
 }
 
 /**

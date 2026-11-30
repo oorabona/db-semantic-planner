@@ -3,6 +3,7 @@
  * Mutation intent types for Insert, Update, Delete, Upsert (DX-010).
  */
 
+import type { SimpleCteIntent, UnnestCteIntent } from './cte-intent.js';
 import type { ParamIntent } from './expression-intent.js';
 import type { QueryIntent } from './query-intent.js';
 import type { WhereIntent } from './where-intent.js';
@@ -251,12 +252,15 @@ export interface UpsertIntent {
 }
 
 /**
- * Insert-select intent - insert the rows of a batch read (#1189).
+ * Insert-select intent - insert the rows of a read (#1189, #1212).
  * Produces: INSERT INTO table (columns) SELECT ... FROM unnest(...) AS alias(...) [WHERE ...]
+ * for a batch, or INSERT INTO table (columns) WITH ... SELECT ... FROM cte [WHERE ...]
+ * for a CTE of a `withCte` chain (`ctes`).
  *
- * `select` is a read issued by the read side for `orm.from(batch)`, rooted at
- * the batch and listing exactly `columns`, in order: the INSERT pairs them by
- * position. Compiled by `adapter.compileInsertSelect`.
+ * `select` is a read issued by the read side, for `orm.from(batch)` or for
+ * `db.select(cte)` in the chain's scope, rooted at the batch or the CTE and
+ * listing exactly `columns`, in order: the INSERT pairs them by position.
+ * Compiled by `adapter.compileInsertSelect`.
  */
 export interface InsertSelectIntent {
 	readonly type: 'insert_select';
@@ -264,11 +268,21 @@ export interface InsertSelectIntent {
 	/** Target table name */
 	readonly table: string;
 
-	/** The batch read whose rows are inserted (its `from` is the batch alias) */
+	/**
+	 * The read whose rows are inserted: its `from` is the batch alias, or with
+	 * `ctes` the name of one of them
+	 */
 	readonly select: QueryIntent;
 
 	/** Target columns, in the order the read lists them */
 	readonly columns: readonly string[];
+
+	/**
+	 * The CTEs of the `withCte` chain the statement ends (#1212); `select` is
+	 * then rooted at one of them, and the WITH belongs to the source SELECT:
+	 * `INSERT INTO table (columns) WITH … SELECT …`.
+	 */
+	readonly ctes?: readonly (UnnestCteIntent | SimpleCteIntent)[];
 
 	/** Columns to return from inserted rows */
 	readonly returning?: readonly string[];
@@ -278,7 +292,7 @@ export interface InsertSelectIntent {
 }
 
 /**
- * Upsert-select intent - upsert the rows of a batch read (#1189).
+ * Upsert-select intent - upsert the rows of a batch or CTE read (#1189, #1212).
  * Produces: INSERT INTO table (columns) SELECT ... ON CONFLICT ... DO UPDATE/NOTHING
  * Compiled by `adapter.compileUpsertSelect`.
  */
@@ -288,7 +302,10 @@ export interface UpsertSelectIntent {
 	/** Target table name */
 	readonly table: string;
 
-	/** The batch read whose rows are upserted (its `from` is the batch alias) */
+	/**
+	 * The read whose rows are upserted: its `from` is the batch alias, or with
+	 * `ctes` the name of one of them
+	 */
 	readonly select: QueryIntent;
 
 	/** Target columns, in the order the read lists them */
@@ -299,6 +316,9 @@ export interface UpsertSelectIntent {
 
 	/** Action to take on conflict */
 	readonly action: UpsertConflictAction;
+
+	/** The CTEs of the `withCte` chain the statement ends (#1212). */
+	readonly ctes?: readonly (UnnestCteIntent | SimpleCteIntent)[];
 
 	/** Columns to return from affected rows */
 	readonly returning?: readonly string[];
