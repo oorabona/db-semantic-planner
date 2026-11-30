@@ -239,14 +239,14 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 				])
 				.set({ score: score as never });
 		expect(dumped(batch(op('+', exprRef('score'), 1)).dump())).toEqual({
-			sql: 'UPDATE posts SET title = t.title,score = posts.score + 1 FROM unnest(CAST($1 AS int4[]), CAST($2 AS text[])) AS t(id, title) WHERE posts.id = t.id',
+			sql: 'UPDATE posts SET title = t.title,score = posts.score + 1 FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS title) AS t WHERE posts.id = t.id',
 			params: [
 				[1, 2],
 				['a', 'b'],
 			],
 		});
 		expect(dumped(batch(op('+', param(2), literal(1))).dump())).toEqual({
-			sql: 'UPDATE posts SET title = t.title,score = $3 + 1 FROM unnest(CAST($1 AS int4[]), CAST($2 AS text[])) AS t(id, title) WHERE posts.id = t.id',
+			sql: 'UPDATE posts SET title = t.title,score = $3 + 1 FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS title) AS t WHERE posts.id = t.id',
 			params: [[1, 2], ['a', 'b'], 2],
 		});
 		expect(
@@ -256,7 +256,7 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 					.dump(),
 			),
 		).toEqual({
-			sql: 'UPDATE posts SET title = t.title,score = $4 + 1 FROM unnest(CAST($2 AS int4[]), CAST($3 AS text[])) AS t(id, title) WHERE posts.id = t.id AND posts.score = $1',
+			sql: 'UPDATE posts SET title = t.title,score = $4 + 1 FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id, pg_catalog.unnest(CAST($3 AS text[])) AS title) AS t WHERE posts.id = t.id AND posts.score = $1',
 			params: [7, [1, 2], ['a', 'b'], 9],
 		});
 	});
@@ -945,7 +945,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		['a', 'b'],
 	];
 	const B =
-		'unnest(CAST($1 AS integer[]), CAST($2 AS integer[]), CAST($3 AS text[])) AS batch(id, score, title)';
+		'(SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS integer[])) AS score, pg_catalog.unnest(CAST($3 AS text[])) AS title) AS batch';
 	const BODY = `SELECT batch.id, batch.score, batch.title FROM ${B}`;
 	const symbolExists = () =>
 		rawExists(
@@ -954,7 +954,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 				.where(eq('id', outerRef('batch.symbol_id'))),
 		);
 	const EMBEDDINGS_BODY =
-		'INSERT INTO embeddings (symbol_id, model, chunk_index, vector) SELECT batch.symbol_id, batch.model, batch.chunk_index, batch.vector FROM unnest(CAST($1 AS integer[]), CAST($2 AS text[]), CAST($3 AS integer[]), CAST($4 AS vector[])) AS batch(symbol_id, model, chunk_index, vector)';
+		'INSERT INTO embeddings (symbol_id, model, chunk_index, vector) SELECT batch.symbol_id, batch.model, batch.chunk_index, batch.vector FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS symbol_id, pg_catalog.unnest(CAST($2 AS text[])) AS model, pg_catalog.unnest(CAST($3 AS integer[])) AS chunk_index, pg_catalog.unnest(CAST($4 AS vector[])) AS vector) AS batch';
 
 	it('from(): upserts from a batch with a source-row condition (#1189)', () => {
 		const d = o
@@ -1057,7 +1057,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		const condition = () =>
 			rawExists(subquery('posts').select('id').where(eq('score', 1)));
 		const sqlText =
-			'INSERT INTO archive (id) SELECT batch.id FROM unnest(CAST($1 AS integer[])) AS batch(id) WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $2';
+			'INSERT INTO archive (id) SELECT batch.id FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id) AS batch WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $2';
 		const filtered = o.insert('archive').from(ib).where(condition()).dump();
 		expect([filtered.sql, filtered.parameters]).toEqual([
 			`${sqlText} AND posts_sq.score = $3)`,
@@ -1113,7 +1113,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		columns.reverse();
 		const d = builder.dump();
 		expect([d.sql, d.parameters]).toEqual([
-			'INSERT INTO archive (id, score) SELECT batch.id, batch.score FROM unnest(CAST($1 AS integer[]), CAST($2 AS integer[])) WITH ORDINALITY AS batch(score, id, ord)',
+			'INSERT INTO archive (id, score) SELECT batch.id, batch.score FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS score, pg_catalog.unnest(CAST($2 AS integer[])) AS id, pg_catalog.unnest(ARRAY(SELECT g FROM pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS integer[])), pg_catalog.cardinality(CAST($2 AS integer[])))) AS g ORDER BY g)) AS ord) AS batch',
 			[
 				[5, 6],
 				[1, 2],
@@ -1139,7 +1139,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			['integer', 'integer'],
 		);
 		expect(snake.insert('archive_rows').from(sb).dump().sql).toBe(
-			'INSERT INTO archive_rows (id, some_value) SELECT batch.id, batch."someValue" FROM unnest(CAST($1 AS integer[]), CAST($2 AS integer[])) AS batch(id, "someValue")',
+			'INSERT INTO archive_rows (id, some_value) SELECT batch.id, batch."someValue" FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS integer[])) AS "someValue") AS batch',
 		);
 	});
 
@@ -1148,7 +1148,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			ordinality: true,
 		});
 		expect(o.insert('numbered').from(nb).dump().sql).toBe(
-			'INSERT INTO numbered (id, ord) SELECT batch.id, batch.ord FROM unnest(CAST($1 AS integer[])) WITH ORDINALITY AS batch(id, ord)',
+			'INSERT INTO numbered (id, ord) SELECT batch.id, batch.ord FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(ARRAY(SELECT g FROM pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS integer[])))) AS g ORDER BY g)) AS ord) AS batch',
 		);
 	});
 
@@ -1236,7 +1236,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			o.upsert('archive').from(idOnly).onConflict(['id']).doNothing().dump()
 				.sql,
 		).toBe(
-			'INSERT INTO archive (id) SELECT batch.id FROM unnest(CAST($1 AS integer[])) AS batch(id) ON CONFLICT (id) DO NOTHING',
+			'INSERT INTO archive (id) SELECT batch.id FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id) AS batch ON CONFLICT (id) DO NOTHING',
 		);
 	});
 

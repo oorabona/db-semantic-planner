@@ -463,7 +463,7 @@ describe('a name reads the visible CTE of that name', () => {
 					),
 			),
 		).toEqual({
-			sql: 'WITH ids AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT users.* FROM unnest(CAST($2 AS int4[])) AS users(id) WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE users_sq.active = $3)',
+			sql: 'WITH ids AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT users.* FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id) AS users WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE users_sq.active = $3)',
 			params: [[1], [2], true],
 		});
 	});
@@ -911,7 +911,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 					.where(rawExists(subquery('users').select('id')));
 			const union = leaf(filtered, 1).unionAll(leaf(off, 2));
 			const expected = [
-				'SELECT b.* FROM unnest(CAST($1 AS int4[])) AS b(id) WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE users_sq.id = $2) UNION ALL SELECT b.* FROM unnest(CAST($3 AS int4[])) AS b(id) WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq)',
+				'SELECT b.* FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS b WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE users_sq.id = $2) UNION ALL SELECT b.* FROM (SELECT pg_catalog.unnest(CAST($3 AS int4[])) AS id) AS b WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq)',
 				[[1], 7, [2]],
 			];
 			const dump = union.dump();
@@ -1199,7 +1199,7 @@ describe('an issued query keeps what its builder decided (#1153)', () => {
 					),
 			),
 		).toEqual({
-			sql: `WITH ids ${IDS} SELECT posts.*, author.id AS "author.id", author.active AS "author.active", author.id AS __dbsp_presence_author FROM unnest(CAST($2 AS int4[]), CAST($3 AS int4[]), CAST($4 AS int4[])) AS posts(id, "authorId", "editorId") LEFT JOIN users AS author ON posts."authorId" = author.id AND author.active = $2`,
+			sql: `WITH ids ${IDS} SELECT posts.*, author.id AS "author.id", author.active AS "author.active", author.id AS __dbsp_presence_author FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id, pg_catalog.unnest(CAST($3 AS int4[])) AS "authorId", pg_catalog.unnest(CAST($4 AS int4[])) AS "editorId") AS posts LEFT JOIN users AS author ON posts."authorId" = author.id AND author.active = $2`,
 			params: [[1], true, [1], [2], [3]],
 		});
 	});

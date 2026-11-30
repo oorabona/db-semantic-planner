@@ -2062,7 +2062,7 @@ describe('insert_select and upsert_select at the adapter (#1189)', () => {
 			{ model, defaultFilters: { posts: eq('score', 0) } },
 		);
 		expect([compiled.sql, compiled.parameters]).toEqual([
-			'INSERT INTO archive (id, score) SELECT batch.id, batch.score FROM unnest(CAST($1 AS integer[]), CAST($2 AS integer[])) AS batch(id, score) WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $3 AND posts_sq.score = $4) ON CONFLICT (id) DO NOTHING',
+			'INSERT INTO archive (id, score) SELECT batch.id, batch.score FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS integer[])) AS score) AS batch WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $3 AND posts_sq.score = $4) ON CONFLICT (id) DO NOTHING',
 			[[1, 2], [5, 6], 1, 0],
 		]);
 	});
@@ -2085,7 +2085,7 @@ describe('insert_select and upsert_select at the adapter (#1189)', () => {
 			{ model },
 		);
 		expect(compiled.sql).toBe(
-			'INSERT INTO embeddings (symbol_id, model) SELECT batch.symbol_id, batch.model FROM unnest(CAST($1 AS integer[]), CAST($2 AS text[])) AS batch(symbol_id, model) RETURNING embeddings.symbol_id AS sid',
+			'INSERT INTO embeddings (symbol_id, model) SELECT batch.symbol_id, batch.model FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS symbol_id, pg_catalog.unnest(CAST($2 AS text[])) AS model) AS batch RETURNING embeddings.symbol_id AS sid',
 		);
 	});
 });
@@ -2322,7 +2322,7 @@ describe('a chain insert_select at the adapter (#1212)', () => {
 					],
 				}).sql,
 			).toBe(
-				'INSERT INTO archive (id) WITH c AS (SELECT t.id AS id, t.score AS score FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS t(id, score)), src AS (SELECT posts.id FROM posts JOIN unnest(CAST($3 AS integer[])) AS ids(id) ON posts.id = $4) SELECT src.id FROM src' +
+				'INSERT INTO archive (id) WITH c AS (SELECT t.id AS id, t.score AS score FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS t(id, score)), src AS (SELECT posts.id FROM posts JOIN (SELECT pg_catalog.unnest(CAST($3 AS integer[])) AS id) AS ids ON posts.id = $4) SELECT src.id FROM src' +
 					suffix,
 			);
 			expect(

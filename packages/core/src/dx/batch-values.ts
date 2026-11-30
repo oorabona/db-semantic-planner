@@ -117,24 +117,13 @@ export function validateTypeName(typeName: string): void {
 }
 
 /**
- * BatchValuesRef — a virtual batch data source backed by unnest($1::type[], ...).
+ * Options of a BatchValuesRef — a virtual batch data source: one array
+ * parameter per column, unnested in a subquery's select list.
  *
  * Created via `orm.batchValues(data, columns, types, opts?)`.
  * Used as a source in `.from()` or `.join()` to operate on a set of
- * parameter-bound arrays without a real table.
- *
- * @example Batch UPDATE
- * ```typescript
- * const batch = orm.batchValues(
- *   [ids, calleeIds],
- *   ['id', 'callee_id'],
- *   ['integer', 'integer'],
- * );
- * await orm.modify(calls)
- *   .join(batch, { on: eq('calls.id', ref('batch.id')) })
- *   .set({ callee_id: ref('batch.callee_id') })
- *   .execute();
- * ```
+ * parameter-bound arrays without a real table. A batch UPDATE takes rows
+ * instead: `orm.update('calls').batchSet('id', rows)`.
  *
  * @example Batch lookup with ordinality
  * ```typescript
@@ -142,38 +131,36 @@ export function validateTypeName(typeName: string): void {
  *   [paths, names],
  *   ['path', 'name'],
  *   ['text', 'text'],
- *   { ordinality: true },
+ *   { alias: 'requested', ordinality: true },
  * );
- * await orm.from(requested)
- *   .join('files', { on: eq('files.path', ref('requested.path')) })
- *   .orderBy('requested.ord')
- *   .all();
+ * await orm.from(requested).orderBy('requested.ord').all();
  * ```
  */
 export type BatchValuesOptions = {
-	/** Add WITH ORDINALITY -- appends an 'ord' column with row numbers */
+	/** Append an 'ord' column numbering the batch rows from 1 (bigint) */
 	readonly ordinality?: boolean;
 	/** Alias for the unnest source in SQL (default: 'batch') */
 	readonly alias?: string;
 };
 
 /**
- * A virtual batch data source backed by `unnest($1::type[], $2::type[], ...)`.
+ * A virtual batch data source: `(SELECT pg_catalog.unnest(CAST($1 AS type[]))
+ * AS col1, …) AS alias`.
  *
  * Not a QueryBuilder -- it is a lightweight descriptor passed to `.from()` or
- * `.join()`. The adapter compiles it to a RangeFunction AST node.
+ * `.join()`. The adapter compiles it to a subquery range.
  */
 export type BatchValuesRef = {
 	readonly __kind: 'batchValues';
 	/** Column-major data arrays: one array per column */
 	readonly data: readonly unknown[][];
-	/** Column names for the unnest alias clause */
+	/** Column names of the range, one per unnested array */
 	readonly columns: readonly string[];
 	/** PostgreSQL type names for CAST ($1::type[]) -- e.g. 'integer', 'text' */
 	readonly types: readonly string[];
 	/** SQL alias used to reference this source (default: 'batch') */
 	readonly alias: string;
-	/** When true, WITH ORDINALITY is emitted -- adds an 'ord' column */
+	/** When true, an 'ord' column numbers the rows from 1 (bigint) */
 	readonly ordinality: boolean;
 };
 
@@ -226,7 +213,7 @@ export function batchValues(
 	// Security: validate alias and column names centrally so BOTH the
 	// orm.from(batchValues(...)) and orm...join(batchValues(...)) paths are
 	// protected at the source.  The deparser emits these as SQL identifiers
-	// in AS alias(col1, col2) — an unvalidated name could inject SQL.
+	// (AS col1, …) AS alias — an unvalidated name could inject SQL.
 	const alias = opts?.alias ?? 'batch';
 	validateIdentifier(alias, 'alias');
 	for (const col of columns) {

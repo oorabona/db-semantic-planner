@@ -28,7 +28,7 @@ import {
 } from '@dbsp/types/internal';
 import type { Node } from '@pgsql/types';
 import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
-import { andExpr, funcCall, sqlRangeVar } from './ast-helpers.js';
+import { andExpr, sqlRangeVar } from './ast-helpers.js';
 import {
 	assertDeclaredTableNameable,
 	declaredRelationBindingFor,
@@ -83,6 +83,7 @@ import {
 	resolveDeclaredIdentifier,
 } from './sql-identifier.js';
 import { stableJson } from './transition/stable-json.js';
+import { unnestRange } from './unnest-range.js';
 
 /** Exact source/key duplicates have one SQL projection, including at the root. */
 function deduplicateRootProjection(
@@ -239,7 +240,7 @@ function assertSafeTypeName(typeName: string, colIndex: number): void {
  */
 
 // ============================================================================
-// Batch Values RangeFunction builder (shared by JOIN and FROM cases)
+// Batch Values range builder (shared by JOIN and FROM cases)
 // ============================================================================
 
 type BatchValuesRangeFnResult = {
@@ -248,8 +249,8 @@ type BatchValuesRangeFnResult = {
 };
 
 /**
- * Build a `unnest($1::type[], ...) AS alias(col1, col2 [, ord])` RangeFunction node
- * from a BatchValuesJoinPayload.
+ * Build the batch range `(SELECT pg_catalog.unnest($1::type[]) AS col1, … [, … AS ord])
+ * AS alias` (see `unnestRange`) from a BatchValuesJoinPayload.
  *
  * The returned `params` array contains the column data arrays in order, numbered
  * from `startParamIndex`. A BatchValues FROM places them first in the query; a
@@ -312,18 +313,14 @@ function buildBatchValuesRangeFn(
 		return createTypeCastParamRef(paramIdx, pgBaseType, true);
 	});
 
-	const unnestCall = funcCall('unnest', unnestArgs);
-	const colnames = [...bv.columns, ...(bv.ordinality ? ['ord'] : [])].map(
-		(c) => ({ String: { sval: c } }),
+	const rangeFunction = unnestRange(
+		effectiveAlias,
+		bv.columns.map((name, index) => ({
+			name,
+			array: unnestArgs[index] as Node,
+		})),
+		bv.ordinality ? 'ord' : undefined,
 	);
-
-	const rangeFunction: Node = {
-		RangeFunction: {
-			functions: [{ List: { items: [unnestCall] } }],
-			ordinality: bv.ordinality,
-			alias: { aliasname: effectiveAlias, colnames },
-		},
-	};
 
 	return { rangeFunction, params };
 }
@@ -441,9 +438,9 @@ function compileJoinIntents(
 				}),
 			});
 		} else if (resolved.kind === 'values') {
-			// ── BatchValues mode: unnest($N::type[], ...) AS alias(col1, col2) ──
-			// Compiles a batch-values join: the rarg is a RangeFunction wrapping
-			// unnest() instead of a plain RangeVar.
+			// ── BatchValues mode: (SELECT pg_catalog.unnest($N::type[]) AS col1, ...) AS alias ──
+			// Compiles a batch-values join: the rarg is the batch subquery range
+			// instead of a plain RangeVar.
 			// Params start locally at $1; compileJoinDecision offsets both fragments.
 			const bv = joins[resolved.intentIndex]?.batchValues;
 			if (!bv)
@@ -470,7 +467,7 @@ function compileJoinIntents(
 			);
 
 			// Combine bv unnest params + any ON condition params into batchValuesParams.
-			// compileJoinDecision appends these together and offsets the RangeFunction
+			// compileJoinDecision appends these together and offsets the batch range
 			// and ON placeholders by the number of parameters already in the query.
 			const allBvParams: unknown[] = [
 				...bvParams,
@@ -1052,8 +1049,8 @@ function buildSimplifiedPlanReport(
 	allDecisions: PlanDecision[],
 	schemaName: string | undefined,
 ): SimplifiedPlanReport {
-	// BatchValues FROM source: the FROM clause is an unnest() table function.
-	// Build the RangeFunction and record params separately so compiler.ts can
+	// BatchValues FROM source: the FROM clause is the batch subquery range.
+	// Build the range and record params separately so compiler.ts can
 	// inject them at the front of the parameter list.
 	const bvFromSource = plan.intent?.batchValuesSource;
 	const batchValuesFromFields = bvFromSource

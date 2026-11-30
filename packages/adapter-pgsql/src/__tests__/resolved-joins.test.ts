@@ -226,7 +226,7 @@ describe('left-to-right ON visibility', () => {
 				.join(values, { on: eq('b1.id', exprRef('v.bId')) })
 				.dump().sql,
 		).toBe(
-			'SELECT a.* FROM a JOIN b AS b1 ON a.id = b1."aId" JOIN unnest(CAST($1 AS integer[])) AS v("bId") ON b1.id = v."bId"',
+			'SELECT a.* FROM a JOIN b AS b1 ON a.id = b1."aId" JOIN (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS "bId") AS v ON b1.id = v."bId"',
 		);
 	});
 });
@@ -299,7 +299,7 @@ describe('ON planning contract (#891)', () => {
 			.dump();
 		expect(compiled.params).toEqual(['root%', 'include%', [7], 'on%']);
 		expect(compiled.sql).toBe(
-			'SELECT calls.*, caller.id AS "caller.id", caller.name AS "caller.name", caller.id AS __dbsp_presence_caller FROM calls JOIN unnest(CAST($3 AS integer[])) AS v(id) ON calls."callerId" = v.id AND v.id LIKE $4 LEFT JOIN users AS caller ON calls."callerId" = caller.id WHERE calls.id LIKE $1 AND caller.name LIKE $2',
+			'SELECT calls.*, caller.id AS "caller.id", caller.name AS "caller.name", caller.id AS __dbsp_presence_caller FROM calls JOIN (SELECT pg_catalog.unnest(CAST($3 AS integer[])) AS id) AS v ON calls."callerId" = v.id AND v.id LIKE $4 LEFT JOIN users AS caller ON calls."callerId" = caller.id WHERE calls.id LIKE $1 AND caller.name LIKE $2',
 		);
 	});
 });
@@ -319,7 +319,7 @@ it('values ON sees root, self, every prior alias and its outerRef target', () =>
 		})
 		.plan();
 	expect(adapter.compile(report, { model: poison(db.model) }).sql).toBe(
-		'SELECT calls.* FROM calls JOIN users AS u1 ON calls."callerId" = u1.id JOIN users AS u2 ON u1.id = u2.id JOIN unnest(CAST($1 AS integer[])) AS v(id) ON calls."callerId" = v.id AND u1.id = v.id AND u2.id = calls."callerId"',
+		'SELECT calls.* FROM calls JOIN users AS u1 ON calls."callerId" = u1.id JOIN users AS u2 ON u1.id = u2.id JOIN (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id) AS v ON calls."callerId" = v.id AND u1.id = v.id AND u2.id = calls."callerId"',
 	);
 });
 

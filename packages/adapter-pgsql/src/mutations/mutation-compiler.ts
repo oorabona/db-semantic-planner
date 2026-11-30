@@ -46,6 +46,7 @@ import type {
 import { normalizeParamIntent, unwrapParamIntent } from '../param-intent.js';
 import { createTypeCastParamRef } from '../param-ref.js';
 import { queryLocal, type SqlIdentifier } from '../sql-identifier.js';
+import { unnestRange } from '../unnest-range.js';
 import type { DuplicateMatchCheckParts } from './duplicate-match-check.js';
 
 // ============================================================================
@@ -566,7 +567,8 @@ export interface BatchUpdateConfig {
  *
  * Generates:
  *   UPDATE "table" SET "update_col" = t."update_col" [, "scalar_col" = $N]
- *   FROM unnest(CAST($1 AS type[]), CAST($2 AS type[])) AS t("match_col", "update_col")
+ *   FROM (SELECT pg_catalog.unnest(CAST($1 AS type[])) AS "match_col",
+ *                pg_catalog.unnest(CAST($2 AS type[])) AS "update_col") AS t
  *   WHERE "table"."match_col" = t."match_col"
  *   [RETURNING ...]
  *
@@ -617,19 +619,14 @@ export function compileUnnestUpdateParts(
 		return createTypeCastParamRef(paramIdx, pgBaseType, true);
 	});
 
-	// Build: FROM unnest(CAST($1 AS int4[]), ...) AS t("col1", "col2", ...)
-	const unnestCall = funcCall('unnest', unnestArgs);
-	const rangeFunction: Node = {
-		RangeFunction: {
-			functions: [{ List: { items: [unnestCall] } }],
-			alias: {
-				aliasname: sourceAlias,
-				colnames: dbAllColumns.map((c) => ({
-					String: { sval: c },
-				})),
-			},
-		},
-	};
+	// Build: FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS "col1", ...) AS t
+	const rangeFunction = unnestRange(
+		sourceAlias,
+		dbAllColumns.map((name, index) => ({
+			name,
+			array: unnestArgs[index] as Node,
+		})),
+	);
 
 	// Build SET clause: update cols = t."col", scalar cols = $N
 	const setClause: Array<{ column: SqlIdentifier; value: Node }> = [

@@ -463,7 +463,7 @@ describe('#982: multi-hop relation join', () => {
 			.where(eq('calls.id', 9));
 		const dump = query.dump();
 		expect(ws(dump.sql)).toEqual(
-			`SELECT calls.* FROM calls ${CALLEE} ${CALLEE_FILE} JOIN unnest(CAST($2 AS int4[])) AS bv(id) ON bv.id = calls.id WHERE calls.id = $1`,
+			`SELECT calls.* FROM calls ${CALLEE} ${CALLEE_FILE} JOIN (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id) AS bv ON bv.id = calls.id WHERE calls.id = $1`,
 		);
 		expect(dump.params).toEqual([9, [1]]);
 		expect(

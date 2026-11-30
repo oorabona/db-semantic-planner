@@ -1802,7 +1802,8 @@ export class UpdateBuilder<
 	 *
 	 * Generates:
 	 *   UPDATE "table" SET "col" = t."col"
-	 *   FROM unnest(CAST($1 AS type[]), CAST($2 AS type[])) AS t("match_col", "col")
+	 *   FROM (SELECT pg_catalog.unnest(CAST($1 AS type[])) AS "match_col",
+	 *                pg_catalog.unnest(CAST($2 AS type[])) AS "col") AS t
 	 *   WHERE "table"."match_col" = t."match_col"
 	 *
 	 * Can be chained with .set() for scalar values applied to all rows.
