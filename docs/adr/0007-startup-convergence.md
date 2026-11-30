@@ -7,6 +7,15 @@ issuecomment-5858590586, issuecomment-5860057918) and shipped in #805, #808, #80
 #813, #814 and #816, and the `dbsp migrate` command #769 names. It supersedes three rules of ADR
 0006, named in "What ADR 0006 no longer says".
 
+Superseded in part by #1133 and #1146: the rule that indexes and foreign keys are added only to
+tables the same call creates ("It admits only startup-safe additions", the paragraph after its list,
+"The tables a call creates commit atomically" on admission by ledger provenance, and the
+consequence on a new index, CHECK constraint or foreign key on an existing managed table). Converge
+now builds a declared index on an existing managed table when the caller opts in, and adds a foreign
+key on an existing managed table as a `NOT VALID` addition followed by its validation; the converge
+guide carries the rule. Still in force: every step is transactional, converge runs are not
+journaled, and CHECK constraints on existing tables stay refused.
+
 ADR 0009 supersedes the call shape given here: `convergePg(pool, physical, options)` takes a
 `PgPhysicalModel`, which carries the schema, the naming choice and `fkAutoIndex`, instead of a
 `ModelIR` with per-call `schema` and `dbCasing`.

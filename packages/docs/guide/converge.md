@@ -106,18 +106,24 @@ runs still executing, and the execution ids no dbsp command resolves, whose owne
 - **Index records**: each declared index of a table it manages gets its own ledger record, holding
   the index's identity (see [Index records and removals](#index-records-and-removals)).
 - **Removal of an index it manages** once the model stops declaring it.
+- **Indexes on tables it manages**, only when you pass `existingTableIndexes: 'build-in-transaction'`,
+  and **foreign keys on tables it manages**, added then validated, with the validation of a
+  `NOT VALID` foreign key it manages (see
+  [Indexes and foreign keys on existing tables](#indexes-and-foreign-keys-on-existing-tables)).
 
-Apart from removing an index it manages, it does not drop, rename or change existing definitions, it does not add indexes, CHECK constraints
-or foreign keys to a table that already exists, and it refuses `replace` and `readdress`, except that
+Apart from removing an index it manages, it does not drop, rename or change existing definitions, it does not add CHECK constraints
+to a table that already exists, and it refuses `replace` and `readdress`, except that
 an assert may change an [owned CHECK, index or column type](#owned-surfaces). Owned CHECKs and indexes
 on an existing table are left to that assert. It does not create enums or extensions: those the model
 uses must already exist. An enum's declared name is its physical PostgreSQL type name under every
 `dbCasing`, the name its columns' types refer to, so declare `mood_type` to match a live `mood_type`.
 
-- A foreign key needs both of its tables created by the same call and its referenced columns covered by
-  a primary key, a unique column or a declared unique index that is neither partial nor on an
-  expression. For an uncovered single-column referencing key, converge creates the model's automatic
+- A foreign key needs its referenced columns covered by a primary key, a unique column or a declared
+  unique index that is neither partial nor on an expression. Between two tables the same call
+  creates, for an uncovered single-column referencing key, converge creates the model's automatic
   foreign-key index (enabled by default); a declared covering or single-column index suppresses it.
+  A foreign key that involves a table that already exists follows
+  [Indexes and foreign keys on existing tables](#indexes-and-foreign-keys-on-existing-tables).
 - A new column on a managed table is nullable without a default, or NOT NULL with a boolean,
   finite-number or string literal default (not a function call such as `now()`). A column with a
   default must use a PostgreSQL built-in base type or an enum, whether it is declared by a neutral type
@@ -128,6 +134,54 @@ uses must already exist. An enum's declared name is its physical PostgreSQL type
 The tables a call creates and every change on them commit in one transaction: if one of them fails,
 none of them remains and the next call starts again from absent tables. A sequence created by the
 same call commits on its own and can remain after a failure.
+
+### Indexes and foreign keys on existing tables
+
+These rules apply to a table converge manages under its live identity. A table created, adopted or
+not managed by dbsp follows its own rules above.
+
+- **Index.** Refused `unsupported-change` (`converge refuses change create_index`) unless you pass
+  `existingTableIndexes: 'build-in-transaction'`. With it, converge builds the index with a plain
+  `CREATE INDEX` in its own step and transaction. The build holds `SHARE` on the table until the step
+  commits, so writes to the table wait for the whole build; the read-back adds
+  `SHARE UPDATE EXCLUSIVE`. Both locks are waited for under the five-second `lock_timeout`. Converge
+  sets no `statement_timeout` on the build: the server's settings for the session or role apply. A
+  unique index over duplicate rows fails its step and leaves nothing behind. Still refused with the
+  option: an index on a partitioned table, an index on an expression (the comparison reads such an
+  index back without its keys and would plan it again), and an index the same call would build while
+  it drops another index of that table (drop it in a separate call first, so a failed build cannot
+  follow a committed drop). A changed definition of an existing index stays refused.
+- **Foreign key on an existing table.** Planned as two steps in the same call, with no option: an
+  `add_foreign_key` that adds the constraint `NOT VALID`, then a `validate_constraint` that validates
+  it. The addition takes `SHARE ROW EXCLUSIVE` on both tables, briefly; while it waits for its lock,
+  writers queue behind it. The validation takes `SHARE UPDATE EXCLUSIVE` on the table and `ROW SHARE`
+  on the referenced table, which do not block ordinary writes. When PostgreSQL validates row by row
+  instead of with one query (the role lacks `SELECT` on either table, or row-level security applies),
+  it locks referenced rows `FOR KEY SHARE`, which a `DELETE` or a key update of those rows waits for.
+  Every validation runs after every addition of the call. If rows break the constraint, the
+  validation fails, the call returns `partially-applied`, and the constraint stays `NOT VALID`,
+  enforced for new rows; fix the rows and call converge again, which plans the validation alone. A
+  foreign key declared `notValid: true` is added and stays `NOT VALID`.
+- **Foreign key from a created table to an existing one.** One addition inside the created tables'
+  transaction, rendered as declared. It holds its lock on the existing table until that transaction
+  commits. A unique index the call builds on the existing table for its key runs just before that
+  transaction, with the column additions it needs.
+- **Admission.** The referenced table must be in the converge schema, declared, created by the call
+  or managed, and not adopted by the same call (its foreign keys wait for the next call). The
+  referenced columns must be a primary key, a unique column or a declared unique index that is
+  neither partial nor on an expression. A single-column referencing key on an existing table needs a
+  declared index on that column (a primary key or unique column on it, a declared btree index with it
+  as first column, without predicate or expression, or any declared single-column index on it): this
+  is a declared-index rule, not a promise of an index usable before the addition. On a created table
+  the automatic foreign-key index also counts.
+- **Partitioned tables.** An index on an existing partitioned table, a foreign key on a partitioned
+  table, on a partition or to a partitioned table that involves an existing table, and the validation
+  of such a foreign key are refused `unsupported-change`. A foreign key between two tables the same
+  call creates keeps its rule, partitioned or not.
+- **Validation of a foreign key you made `NOT VALID`.** When the model declares a foreign key valid
+  and its live constraint is `NOT VALID`, converge validates it if dbsp manages a constraint of that
+  name on that table; otherwise it refuses `unmanaged-object`.
+- **Order.** Steps keep their order otherwise, so a plan without such a dependency is unchanged.
 
 ### Index records and removals
 
@@ -191,12 +245,17 @@ that table has another OID. A record with no OID, or a name with no live index, 
   table is managed under its live identity and is not adopted in the same call (an adopting call
   leaves it for the next call).
 - **Check** lists each candidate in `ledgerMaintenance.staleIndexRecords` without proving it: it runs
-  neither definition proof, so it creates no temporary table for it and raises no refusal for it.
+  neither definition proof, so it creates no temporary table for it and runs no re-record proof for
+  it. An index the comparison reads not valid refuses the call in check and apply alike (see
+  [Refusals](#refusals)).
 - **Apply** proves each candidate, in model table order then declaration order:
   1. against its declaration, with the scratch definition proof. An absent index is skipped. A
      difference only in a key collation, an operator class or operator-class parameters refuses the
-     call `unsupported-change` before any step runs. Any other difference, a definition that no
-     longer builds, or an invalid index lists it as not re-recorded.
+     call `unsupported-change` before any step runs. Any other difference, or a definition that no
+     longer builds, lists it as not re-recorded. An index the comparison reads not valid refuses the
+     call before this proof; one that becomes not valid after the comparison's read is listed as
+     not re-recorded (`it is not valid`). The proof looks a record up by the declared name, so it can
+     also list another index of that name that the comparison did not pair.
   2. against the projection its chain recorded, on the same read. A difference, or a recorded
      projection that is incomplete (as after a table re-address), lists it as not re-recorded.
   3. its declaration is built as the version 3 generated postcondition that converge's own index
@@ -272,7 +331,8 @@ Some indexes keep today's rules: no record is made while they are declared, and 
 refused with the reason above.
 
 - A declared index satisfied by a live index of another name (a rename to an equivalent definition
-  stays `no-drift`). When the model drops the declaration, the live index is handled like any other
+  stays `no-drift` while that index is valid; one that is not valid refuses the call, see
+  [Refusals](#refusals)). When the model drops the declaration, the live index is handled like any other
   removal: dropped if its table's recorded adoption declaration names it and its definition matches.
 - An invalid live index with no record of its own. An index converge already manages is dropped even
   when it is invalid, because its record proves it.
@@ -488,7 +548,7 @@ refusal, or a `partially-applied` or `transport-ambiguous` result.
 
 | `refusal` | Meaning |
 |---|---|
-| `invalid-options` | `mode` is not `'apply'`, `'check'` or absent, `initialize` is not `'never'`, `'pristine'`, `'adopt-existing'` or absent, a step is malformed (duplicate or empty `id`, empty `digest`, unknown `phase`, `scope` other than `'schema'`, a timeout that is not a whole number of milliseconds from 1 to 2147483647, or a missing `inspect` or `apply`), `owns` is malformed, duplicated, undeclared, in the wrong phase, reserves a foreign-key unique key, or runs a CHECK owner before another column-type owner for the same table, or `externalIndexes` is malformed, duplicated, names an undeclared table, or names a declared index. |
+| `invalid-options` | `mode` is not `'apply'`, `'check'` or absent, `initialize` is not `'never'`, `'pristine'`, `'adopt-existing'` or absent, `existingTableIndexes` is not `'refuse'`, `'build-in-transaction'` or absent, a step is malformed (duplicate or empty `id`, empty `digest`, unknown `phase`, `scope` other than `'schema'`, a timeout that is not a whole number of milliseconds from 1 to 2147483647, or a missing `inspect` or `apply`), `owns` is malformed, duplicated, undeclared, in the wrong phase, reserves a foreign-key unique key, or runs a CHECK owner before another column-type owner for the same table, or `externalIndexes` is malformed, duplicated, names an undeclared table, or names a declared index. |
 | `application-step-changed` | A `once` step already recorded under its `id` is declared with another `digest`. Give the changed step a new `id`. |
 | `application-step-failed` | A step's `inspect` or `apply` threw, owned CHECK state rendering failed, an `assert` stayed unhealthy after `apply`, or a step timed out. It names the step and carries the original rendering error as `cause`; failed rendering-scope cleanup destroys the session. During planning only that scope is rolled back and no step ran; during execution the step transaction is rolled back and not recorded. |
 | `ledger-absent` | The schema has no ledger and `initialize` is `'never'`, or the call is a check: pass `initialize`, or run `runPgReinitializePreflight`. |
@@ -498,8 +558,8 @@ refusal, or a `partially-applied` or `transport-ambiguous` result.
 | `database-read-only` | The target refuses writes (a standby, or a session whose transactions are read-only); converge checks this before comparing and writes nothing, even when the model already matches. A target that becomes read-only after that check and before converge's first write is reported `execution-refused`, with the reason in `detail`; after earlier steps committed, the result is `partially-applied`. |
 | `busy` | Another converge call or transition writer holds the schema's ledger lock, or every open claim belongs to a run still executing. Retry after a delay. |
 | `recovery-required` | Earlier runs left open claims. Reconcile each run in `runIds` with `reconcilePgTransitionRun(pool, runId)` (the pool must allow two connections) or `dbsp reconcile --db <database> <run-id>`; `busyRunIds` lists runs still executing. `executionIds` lists claims no readable journal run explains; no public operation resolves a claim by execution id, so they need the ledger owner. Call converge again once no claim is open. |
-| `unsupported-change` | The model asks for a change converge does not apply, including the removal of an index converge does not drop (see [Index records and removals](#index-records-and-removals)) and the validation of a foreign key that is `NOT VALID` while declared valid (`converge refuses change validate_constraint`; `dbsp apply` validates it when dbsp manages the constraint and its live name is the declared one, and otherwise refuses; on a table declared `adopt: true` the difference refuses the adoption). For a declared index refused for a hidden definition difference, recreate the index as declared. A live foreign key that is `NOT ENFORCED`, or that converge would alter or validate while it carries another name than its declared one, is refused with its repair: one `converge refuses foreign key <live name> on <table>: …` entry per constraint, sorted by table then live constraint name and joined by `; `, ending with the statement to run (`ALTER TABLE … ALTER CONSTRAINT … ENFORCED` once no row breaks the constraint, or `ALTER TABLE … RENAME CONSTRAINT … TO …` back to the declared name); other refused changes follow as `converge refuses change <kinds>`. The statement in `detail` is exact; the CLI's text output escapes backslashes and line breaks. `dbsp verify` reports these two states as `fk_not_enforced` and `fk_name_mismatch` errors and `dbsp apply` refuses them; on a table declared `replace: true` it refuses the replacement itself, which would re-create the table without its foreign keys. Otherwise plan it with `dbsp plan` and `dbsp apply`, or change the model. |
-| `unmanaged-object` | A live object at an address converge would manage is not managed by dbsp: an existing table or sequence, an object created while converge was running, or an index whose removal converge cannot prove it manages. `dbsp migrate` exits 75 for it. |
+| `unsupported-change` | The model asks for a change converge does not apply, including the removal of an index converge does not drop (see [Index records and removals](#index-records-and-removals)), the validation of a CHECK constraint (`converge refuses change validate_constraint`), and what [Indexes and foreign keys on existing tables](#indexes-and-foreign-keys-on-existing-tables) refuses. A declared index whose live index is not valid or not ready, on a table converge manages, refuses the whole call before any step, in check and apply: one `converge refuses invalid index <index> on <table>: …` entry per index, sorted by table then index name and joined by `; `, naming its repair (for a standalone index, `DROP INDEX` once no build, reindex or concurrent drop of it is in progress, then converge again with `existingTableIndexes: 'build-in-transaction'` to rebuild it; for an index attached to a partitioned index, `REINDEX INDEX` then `ALTER INDEX … ATTACH PARTITION`; for a partitioned index, a valid attached index on every partition). One such index blocks every other change of the call until it is repaired. An index the comparison read not valid that is gone when converge reads it again is reported as gone or replaced: call converge again. On a table declared `adopt: true` the difference in a foreign key refuses the adoption. For a declared index refused for a hidden definition difference, recreate the index as declared. A live foreign key that is `NOT ENFORCED`, or that converge would alter or validate while it carries another name than its declared one, is refused with its repair: one `converge refuses foreign key <live name> on <table>: …` entry per constraint, sorted by table then live constraint name and joined by `; `, ending with the statement to run (`ALTER TABLE … ALTER CONSTRAINT … ENFORCED` once no row breaks the constraint, or `ALTER TABLE … RENAME CONSTRAINT … TO …` back to the declared name); other refused changes follow as `converge refuses change <kinds>`. The statement in `detail` is exact; the CLI's text output escapes backslashes and line breaks. `dbsp verify` reports these two states as `fk_not_enforced` and `fk_name_mismatch` errors and `dbsp apply` refuses them; on a table declared `replace: true` it refuses the replacement itself, which would re-create the table without its foreign keys. Otherwise plan it with `dbsp plan` and `dbsp apply`, or change the model. |
+| `unmanaged-object` | A live object at an address converge would manage is not managed by dbsp: an existing table or sequence, an object created while converge was running, an index whose removal converge cannot prove it manages, or a `NOT VALID` foreign key to validate that dbsp does not manage under that name (`converge refuses validate_constraint <name> on <table>: dbsp does not manage a constraint of that name`). `dbsp migrate` exits 75 for it. |
 | `unmanaged-parent` | A change targets a table dbsp does not manage. |
 | `concurrent-drift` | A declared object disappeared while converge was planning. |
 | `adoption-refused` | An index record or re-record that refused in its own transaction (its proof, recorded OID or read-back; see [Concurrent reindex](#concurrent-reindex) for re-records, whose other failures are `execution-refused`), or a table or sequence marked `adopt: true`, or treated as marked under `initialize: 'adopt-existing'`, could not be adopted. With an unknown ledger state, it is absent or differs from its declaration; a sequence is also refused when it is owned by a column (`OWNED BY`, serial or identity), is not `bigint` with cache 1, or is declared in another schema. An object already managed under the same catalogue identity is skipped, and its drift follows the ordinary rules (for example `unsupported-change`). Any other ledger state is refused, which includes a managed object that was dropped and recreated; converge offers no way to take over a table or sequence; a declared index taken over after a concurrent reindex is described under [Concurrent reindex](#concurrent-reindex). |
@@ -532,6 +592,9 @@ them as `unmanaged-object`. Two ways take them into management:
   `adopt-existing`: its model changes converge like those of any managed table.
 - Adopting a table also records each of its declared indexes, in the same call (see
   [Index records and removals](#index-records-and-removals)).
+- A declared index that is not valid on a table the call adopts does not stop the adoption; the next
+  call, which reads the table as managed, refuses it with its repair (see [Refusals](#refusals)).
+- A foreign key to a table adopted in the same call is refused; the next call adds it.
 - Without `adopt-existing`, `adopt: true` on a table that does not exist is refused, so do not set it
   on a fresh install.
 - An install that lags the model, for example a missing column, must be brought to the model before
@@ -614,6 +677,10 @@ declared in the model and only filters a live-side `drop_index`; an owned index 
 is removed from both comparison sides, and is maintained by an assert. An index converge would
 otherwise drop, such as one whose declaration and `owns` entry you removed, is kept when you name
 it here.
+
+The mask filters only the `drop_index` of an external index. When an external index satisfies a
+declaration, the comparison pairs it, so if it is not valid the call is refused as described under
+[Refusals](#refusals).
 
 ## Running alongside `dbsp apply`
 
