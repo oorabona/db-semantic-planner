@@ -1916,6 +1916,12 @@ export function physicalConvergeOptions(
  * connection's entries, so `current_schema()` is the target. Lookup goes through
  * `pg_catalog` first unless those entries name it explicitly, then the target,
  * `pg_temp` and those entries.
+ * An index record whose OID is no longer live (after `REINDEX … CONCURRENTLY`)
+ * is ledger upkeep, not a plan step: apply re-records a declared one after
+ * proving it and reports it in `ledgerMaintenance`, check lists it in
+ * `ledgerMaintenance.staleIndexRecords`, and neither appears in `applied`, the
+ * plan's steps or its digest. The removal of a stale undeclared index refuses
+ * `unmanaged-object`.
  */
 export function convergePg(
 	pool: Pool,

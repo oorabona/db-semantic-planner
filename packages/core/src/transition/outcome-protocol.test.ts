@@ -1,5 +1,4 @@
 import type {
-	AdoptionOutcomeClaimPlan,
 	ApplicationStepOutcomeClaimPlan,
 	ClaimToken,
 	LedgerAddress,
@@ -15,6 +14,11 @@ import {
 	findUniqueLedgerTerminal,
 	outcomeClaimId,
 } from './outcome-protocol.js';
+
+type AdoptionOutcomeClaimPlan = Extract<
+	OutcomeClaimPlan,
+	{ readonly claimSpecies: 'adoption' }
+>;
 
 const address: LedgerAddress = {
 	scope: 'schema',

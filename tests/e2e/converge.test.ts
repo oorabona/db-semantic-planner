@@ -7502,8 +7502,9 @@ describe('convergePg', () => {
 							recordAttempt: async () => undefined,
 						}),
 					).resolves.toMatchObject({ outcome: 'completed' });
-					const observed = (await indexEvents(target, index.name)).at(-1)
-						?.observed as { readonly projection?: object } | undefined;
+					const observed = (await indexEvents(target, index.name as string)).at(
+						-1,
+					)?.observed as { readonly projection?: object } | undefined;
 					expect(observed?.projection).toBeDefined();
 					expect(observed?.projection).not.toHaveProperty('collationOids');
 					expect(observed?.projection).not.toHaveProperty('opclassOids');
@@ -8017,10 +8018,15 @@ describe('convergePg', () => {
 					for (const mode of ['check', 'apply'] as const) {
 						const run = await watching(async (watched) => {
 							try {
-								await convergePg(watched, withoutSynthetic(), {
-									schema: target,
-									mode,
-								});
+								if (mode === 'check')
+									await convergePg(watched, withoutSynthetic(), {
+										schema: target,
+										mode,
+									});
+								else
+									await convergePg(watched, withoutSynthetic(), {
+										schema: target,
+									});
 								return undefined;
 							} catch (error) {
 								return error;
@@ -8330,27 +8336,38 @@ describe('convergePg', () => {
 					inspect: async () => 'healthy' as const,
 					apply: async () => undefined,
 				};
-				for (const mode of ['check', 'apply'] as const)
-					await expect(
-						convergePg(pool, model([symbolsTable([titled])]), {
-							schema: owned,
-							mode,
-							steps: [owner],
-						}),
-					).resolves.not.toHaveProperty('ledgerMaintenance');
+				await expect(
+					convergePg(pool, model([symbolsTable([titled])]), {
+						schema: owned,
+						mode: 'check',
+						steps: [owner],
+					}),
+				).resolves.not.toHaveProperty('ledgerMaintenance');
+				await expect(
+					convergePg(pool, model([symbolsTable([titled])]), {
+						schema: owned,
+						steps: [owner],
+					}),
+				).resolves.not.toHaveProperty('ledgerMaintenance');
 				expect(await indexEvents(owned, titled.name)).toEqual(ownedBefore);
 
 				const external = await createdSymbols([titled, bodyHash]);
 				await reindex(external, titled.name);
 				const externalBefore = await indexEvents(external, titled.name);
-				for (const mode of ['check', 'apply'] as const)
-					await expect(
-						convergePg(pool, model([symbolsTable([bodyHash])]), {
-							schema: external,
-							mode,
-							externalIndexes: [{ table: 'symbols', name: titled.name }],
-						}),
-					).resolves.not.toHaveProperty('ledgerMaintenance');
+				const externalIndexes = [{ table: 'symbols', name: titled.name }];
+				await expect(
+					convergePg(pool, model([symbolsTable([bodyHash])]), {
+						schema: external,
+						mode: 'check',
+						externalIndexes,
+					}),
+				).resolves.not.toHaveProperty('ledgerMaintenance');
+				await expect(
+					convergePg(pool, model([symbolsTable([bodyHash])]), {
+						schema: external,
+						externalIndexes,
+					}),
+				).resolves.not.toHaveProperty('ledgerMaintenance');
 				expect(await indexEvents(external, titled.name)).toEqual(
 					externalBefore,
 				);
