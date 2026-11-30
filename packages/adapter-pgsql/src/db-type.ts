@@ -273,16 +273,17 @@ function canonicalizeDbType(type: string): string {
 }
 
 /**
- * The type a batch column is cast to when the batch feeds an INSERT or UPSERT
- * (#1280). A length-bounded string or bit type travels as the same type
- * without its length, so the target column's assignment refuses a value too
- * long instead of an explicit cast shortening it. Every other type keeps its
- * declared cast: a numeric or temporal precision rounds on assignment as it
- * does on a cast. A bare `char`, `nchar` or `bit` means a length of 1, so it
- * travels without length too; any other spelling with no length has nothing
- * to drop and keeps its declared cast, an unqualified one resolved by
- * PostgreSQL as declared. A quoted name is the type's own name (`"char"` is
- * the single-byte type), as is a `pg_catalog`-qualified one.
+ * A declared type without its length (#1280): the same type, catalog-qualified,
+ * for a length-bounded string or bit type (`varchar(n)`, `char(n)`, `bit(n)`,
+ * `varbit(n)` and their aliases), and the declaration itself for any other.
+ * A cast to a length shortens a value before a target column could refuse it,
+ * so an insert or upsert from a batch refuses a declaration this changes and
+ * names the result as the type to declare. A numeric or temporal precision is
+ * not a length: it rounds on assignment as on a cast. A bare `char`, `nchar`
+ * or `bit` means a length of 1; any other spelling with no length is returned
+ * as declared, an unqualified one resolved by PostgreSQL. A quoted name is the
+ * type's own name (`"char"` is the single-byte type), as is a
+ * `pg_catalog`-qualified one.
  */
 const TRANSPORT_BY_TYPE_NAME = new Map<string, string>([
 	['varchar', 'varchar'],

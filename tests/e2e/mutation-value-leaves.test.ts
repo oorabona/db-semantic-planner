@@ -13,6 +13,7 @@ import {
 	fn,
 	inArray,
 	like,
+	not,
 	op,
 	outerRef,
 	param,
@@ -2038,10 +2039,10 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 	it('stores values the column holds, and rounds numeric(p,s) and timestamp(p), as a single-row insert does', async () => {
 		for (const write of ['insert', 'upsert'] as const) {
 			for (const [column, value, expected] of [
-				// Full-width values: no transport type narrows them (char or bit
-				// without a modifier would mean a width of 1).
+				// Full-width values, a short char padded by the column.
 				['vc', 'abc', 'abc'],
 				['ch', 'ab', 'ab'],
+				['ch', 'a', 'a '],
 				['bt', '101', '101'],
 				// A shorter varbit is stored as given; excess trailing spaces are
 				// dropped by the assignment.
@@ -2051,21 +2052,46 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 				['nm', '123.456', '123.46'],
 				['ts', '2024-01-01 10:00:00.789', '2024-01-01 10:00:01'],
 			] as const) {
+				const row = (rows: Record<string, unknown>[]) =>
+					rows.map((stored) => [stored.k, stored[column]]);
 				await writes[write](column, value);
-				const fromBatch = (await stored())[0]?.[column];
+				const fromBatch = row(await stored());
 				await orm
 					.insert('t')
 					.values({ k: 1, [column]: value })
 					.execute();
-				const fromValues = (await stored())[0]?.[column];
-				expect([fromBatch, fromValues]).toEqual([expected, expected]);
+				const fromValues = row(await stored());
+				expect([fromBatch, fromValues]).toEqual([
+					[[1, expected]],
+					[[1, expected]],
+				]);
 			}
 		}
 	});
 
+	it('returns the values the column stored, as values() does', async () => {
+		for (const write of [
+			() =>
+				orm
+					.insert('t')
+					.from(batch('vc', 'abc  '))
+					.returning(['k', 'vc'])
+					.execute(),
+			() =>
+				orm
+					.upsert('t')
+					.from(batch('vc', 'abc  '))
+					.onConflict(['k'])
+					.doNothing()
+					.returning(['k', 'vc'])
+					.execute(),
+		]) {
+			expect(await write()).toEqual([{ k: 1, vc: 'abc' }]);
+			await stored();
+		}
+	});
+
 	it('keeps the declared semantics for a where() on the batch', async () => {
-		// char(2) keeps blank-padded equality and pads 'a' to 'a ' for LIKE;
-		// varchar(3) drops the excess space; numeric(5,2) is compared rounded.
 		// The filter reads the declared value: bpchar equality ignores trailing
 		// spaces, an unpadded 'a' does not match like 'a_', a varchar keeps its
 		// excess space, and numeric(5,2) is compared rounded.
@@ -2172,6 +2198,108 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 				(await stored()).map((row: Record<string, unknown>) => [row.k, row.vc]),
 			).toEqual([[1, 'old']]);
 		}
+	});
+
+	it('filters on the declared value: like matches a two-character value, not an unpadded one', async () => {
+		await orm
+			.insert('t')
+			.from(
+				orm.batchValues(
+					[
+						[1, 2],
+						['ab', 'a'],
+					],
+					['k', 'ch'],
+					['int4', 'bpchar'],
+				),
+			)
+			.where(like('ch', 'a_'))
+			.execute();
+		expect(
+			(await stored()).map((row: Record<string, unknown>) => [row.k, row.ch]),
+		).toEqual([[1, 'ab']]);
+	});
+
+	it('decodes every cell before the filter: an invalid cell fails a row the filter leaves out', async () => {
+		const bits = (second: string) =>
+			orm.batchValues(
+				[
+					[1, 2],
+					['101', second],
+				],
+				['k', 'bt'],
+				['int4', 'pg_catalog.bit'],
+			);
+		await expect(
+			orm.insert('t').from(bits('102')).where(eq('k', 1)).execute(),
+		).rejects.toThrow('"2" is not a valid binary digit');
+		expect(await stored()).toEqual([]);
+		await orm.insert('t').from(bits('100')).where(eq('k', 1)).execute();
+		expect(
+			(await stored()).map((row: Record<string, unknown>) => [row.k, row.bt]),
+		).toEqual([[1, '101']]);
+	});
+
+	it('runs a filter subquery against the table as it was before the statement', async () => {
+		// Both rows pass a filter that excludes a value already in the table:
+		// neither sees the other, inserted by the same statement.
+		await orm
+			.insert('t')
+			.from(
+				orm.batchValues(
+					[
+						[1, 2],
+						['zz', 'zz'],
+					],
+					['k', 'vc'],
+					['int4', 'varchar'],
+				),
+			)
+			.where(
+				not(
+					rawExists(
+						subquery('t')
+							.select('id')
+							.where(eq('vc', outerRef('batch.vc'))),
+					),
+				),
+			)
+			.execute();
+		expect(
+			(await stored()).map((row: Record<string, unknown>) => [row.k, row.vc]),
+		).toEqual([
+			[1, 'zz'],
+			[2, 'zz'],
+		]);
+	});
+
+	it('refuses two batch rows that would both update one existing row', async () => {
+		const pool = await getTestPool();
+		await pool.query(
+			`INSERT INTO ${TYPMOD_SCHEMA}.t (k, vc) VALUES (1, 'old')`,
+		);
+		await expect(
+			orm
+				.upsert('t')
+				.from(
+					orm.batchValues(
+						[
+							[1, 1],
+							['a', 'b'],
+						],
+						['k', 'vc'],
+						['int4', 'varchar'],
+					),
+				)
+				.onConflict(['k'])
+				.doUpdate()
+				.execute(),
+		).rejects.toThrow(
+			'ON CONFLICT DO UPDATE command cannot affect row a second time',
+		);
+		expect(
+			(await stored()).map((row: Record<string, unknown>) => [row.k, row.vc]),
+		).toEqual([[1, 'old']]);
 	});
 
 	it('refuses a declared length by name before anything is sent', async () => {

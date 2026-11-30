@@ -1795,9 +1795,18 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			expect(() => misc(column, type, cells).dump()).toThrow(
 				`Invalid insert: the batch column '${column}' has type ${type}, but misc.${column} is ${target}`,
 			);
-		refusedType('code', 'char', 'char(5)', ['ABCDE']);
+		// A declared length is refused with the unbounded type to declare,
+		// whatever its width; pg_catalog.char is the single-byte "char" type.
+		const refusedLength = (column: string, type: string, unbounded: string) =>
+			expect(() => misc(column, type, ['1']).dump()).toThrow(
+				`Invalid insert: the batch column '${column}' is declared ${type}, whose length would shorten a value before misc.${column} checks it; declare it ${unbounded} so the column refuses a value too long`,
+			);
+		refusedLength('code', 'char', 'pg_catalog.bpchar');
+		refusedLength('code', 'char(4)', 'pg_catalog.bpchar');
+		refusedLength('code', 'char(05)', 'pg_catalog.bpchar');
+		refusedLength('code', 'char(5)[]', 'pg_catalog.bpchar');
+		refusedLength('bits', 'bit', 'pg_catalog.bit');
 		refusedType('code', 'pg_catalog.char', 'char(5)', ['ABCDE']);
-		refusedType('bits', 'bit', 'bit(4)', ['1010']);
 		refusedType('f', 'float8', 'real', [1.5]);
 		expect(() => misc('code', 'character(5)', ['ABCDE']).dump()).toThrow(
 			"Invalid insert: the batch column 'code' is declared character(5), whose length would shorten a value before misc.code checks it; declare it pg_catalog.bpchar so the column refuses a value too long",
@@ -1897,6 +1906,29 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		).toThrow(
 			"Invalid insert: the batch column 'doc' holds a cell an array cannot carry; use values() for it",
 		);
+	});
+
+	it('sends nothing for a refused declared length, one statement for an unbounded one (#1280)', async () => {
+		const { orm: recorded, sent } = recordingOrm();
+		const write = (type: string) =>
+			recorded
+				.insert('misc')
+				.from(
+					recorded.batchValues(
+						[[1], ['AB']],
+						['id', 'code'],
+						['integer', type],
+					),
+				)
+				.execute();
+		await expect(write('character(5)')).rejects.toThrow(
+			"the batch column 'code' is declared character(5)",
+		);
+		expect(sent).toEqual([]);
+		await write('bpchar');
+		expect(sent.map((statement) => statement.sql)).toEqual([
+			'INSERT INTO misc (id, code) SELECT batch.id, batch.code FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS bpchar[])) AS code) AS batch',
+		]);
 	});
 
 	/** An ORM over a PostgreSQL adapter whose pool records each statement. */
