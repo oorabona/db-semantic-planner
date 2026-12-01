@@ -88,6 +88,7 @@ describe('PgAdapter', () => {
 				supportsTransactionOptions: true,
 				supportsPinnedConnections: true,
 				supportsBatchDuplicateMatchCheck: true,
+				supportsSetOperationTail: true,
 				supportsRecursiveCTE: true,
 				supportsWindowFunctions: true,
 				supportsArrayType: true,
