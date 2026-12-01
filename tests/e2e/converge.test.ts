@@ -9068,6 +9068,69 @@ describe('convergePg', () => {
 			).resolves.toBeNull();
 		});
 
+		it('I6 / name already held: a declared index whose name a live index holds with another definition refuses', async () => {
+			const pool = await getTestPool();
+			// Twins: z_ix answers a_ix's declaration, so the comparison plans z_ix again.
+			const twins = [
+				parentTable([
+					{ name: 'a_ix', columns: ['code'] },
+					{ name: 'z_ix', columns: ['code'] },
+				]),
+			];
+			const twinSchema = await managedTables(twins);
+			await pool.query(`DROP INDEX "${twinSchema}".a_ix`);
+			const zBefore = await liveIndexOid(twinSchema, 'z_ix');
+			await expect(
+				convergePg(pool, model(twins), {
+					schema: twinSchema,
+					...buildOption,
+				}),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses create_index z_ix on parent: an index of that name already exists with another definition; drop it or rename the declaration first',
+			});
+			await expect(liveIndexOid(twinSchema, 'a_ix')).resolves.toBeNull();
+			await expect(liveIndexOid(twinSchema, 'z_ix')).resolves.toBe(zBefore);
+			// A redeclared index kept by the foreign-key exemption under its old definition.
+			const covered = (indexes: TableIR['indexes']): TableIR => ({
+				...childTable([fkTo('parent_id', 'parent')], indexes),
+				columns: [
+					intColumn('id'),
+					intColumn('parent_id', true),
+					intColumn('code', true),
+				],
+			});
+			const choice = await managedTables([
+				parentTable(),
+				covered([
+					{ name: 'ix_choice', columns: ['parent_id'] },
+					{ name: 'ix_cover', columns: ['parent_id', 'code'] },
+				]),
+			]);
+			const choiceBefore = await liveIndexOid(choice, 'ix_choice');
+			await expect(
+				convergePg(
+					pool,
+					model([
+						parentTable(),
+						covered([
+							{ name: 'ix_choice', columns: ['code'] },
+							{ name: 'ix_cover', columns: ['parent_id', 'code'] },
+						]),
+					]),
+					{ schema: choice, ...buildOption },
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses create_index ix_choice on child: an index of that name already exists with another definition; drop it or rename the declaration first',
+			});
+			await expect(liveIndexOid(choice, 'ix_choice')).resolves.toBe(
+				choiceBefore,
+			);
+		});
+
 		it('F1 / split: adds a foreign key on existing tables NOT VALID, then validates it', async () => {
 			const target = await managedTables([parentTable(), childTable()]);
 			const pool = await getTestPool();
@@ -10545,7 +10608,7 @@ describe('convergePg', () => {
 		it('B4 / quoting and one read: doubles quotes in identifiers and reads the refused indexes once', async () => {
 			const target = await managedTables([parentTable()]);
 			await (await getTestPool()).query(
-				`CREATE INDEX "ix""quoted" ON "${target}".parent (code); CREATE INDEX idx_other ON "${target}".parent (id, code)`,
+				`CREATE INDEX "ix""quoted" ON "${target}".parent (code); CREATE INDEX idx_other ON "${target}".parent (id, code); CREATE INDEX idx_valid ON "${target}".parent (code, id)`,
 			);
 			await invalidate(target, 'ix"quoted');
 			await invalidate(target, 'idx_other');
@@ -10553,10 +10616,19 @@ describe('convergePg', () => {
 				parentTable([
 					{ name: 'z_code', columns: ['code'] },
 					{ name: 'z_id_code', columns: ['id', 'code'] },
+					{ name: 'z_code_id', columns: ['code', 'id'] },
 				]),
 			]);
 			const log: string[] = [];
-			const pool = interceptingPool(async () => undefined, log);
+			const detailReads: unknown[][] = [];
+			const pool = interceptingPool(async (sql, _run, params) => {
+				if (
+					sql.includes('pg_catalog.pg_inherits') &&
+					sql.includes('indisready AS ready')
+				)
+					detailReads.push(params ?? []);
+				return undefined;
+			}, log);
 			try {
 				await expect(
 					convergePg(pool, declared, { schema: target, mode: 'check' }),
@@ -10571,6 +10643,7 @@ describe('convergePg', () => {
 							sql.includes('indisready AS ready'),
 					),
 				).toHaveLength(1);
+				expect(detailReads).toEqual([[target, ['idx_other', 'ix"quoted']]]);
 			} finally {
 				await pool.end();
 			}
@@ -10717,6 +10790,176 @@ describe('convergePg', () => {
 			} finally {
 				await pool.end();
 			}
+		});
+
+		it('F3 / referencing key forms: a primary key, a unique column or a leading btree admits, a non-leading one refuses', async () => {
+			const pool = await getTestPool();
+			const forms: readonly [string, Partial<TableIR>, boolean][] = [
+				['primary key', { primaryKey: 'parent_id', indexes: [] }, true],
+				[
+					'unique column',
+					{
+						columns: [
+							intColumn('id'),
+							{ ...intColumn('parent_id', true), unique: true },
+						],
+						indexes: [],
+					},
+					true,
+				],
+				[
+					'leading composite btree',
+					{
+						indexes: [
+							{ name: 'child_parent_id_id', columns: ['parent_id', 'id'] },
+						],
+					},
+					true,
+				],
+				[
+					'non-leading composite btree',
+					{
+						indexes: [
+							{ name: 'child_id_parent_id', columns: ['id', 'parent_id'] },
+						],
+					},
+					false,
+				],
+			];
+			for (const [form, shape, admitted] of forms) {
+				const base: TableIR = {
+					...childTable([], []),
+					...(form === 'primary key'
+						? { columns: [intColumn('id'), intColumn('parent_id')] }
+						: {}),
+					...shape,
+				};
+				const target = await managedTables([parentTable(), base]);
+				const call = convergePg(
+					pool,
+					model([
+						parentTable(),
+						{ ...base, foreignKeys: [fkTo('parent_id', 'parent')] },
+					]),
+					{ schema: target },
+				);
+				if (admitted)
+					await expect(call, form).resolves.toEqual({
+						kind: 'applied',
+						applied: ['add_foreign_key', 'validate_constraint'],
+					});
+				else
+					await expect(call, form).rejects.toMatchObject({
+						refusal: 'unsupported-change',
+						detail: expect.stringContaining(
+							'without a declared foreign key index: child.parent_id;',
+						),
+					});
+			}
+		});
+
+		it('B15 / re-created table: a table re-created by hand under its recorded name keeps the unmanaged refusal', async () => {
+			const legacy: TableIR = {
+				name: 'legacy',
+				columns: [intColumn('id'), intColumn('code', true)],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [{ name: 'legacy_code_index', columns: ['code'] }],
+			};
+			const target = await managedTables([legacy]);
+			const pool = await getTestPool();
+			const before = await liveIndexOid(target, 'legacy');
+			await pool.query(
+				`DROP TABLE "${target}".legacy; CREATE TABLE "${target}".legacy (id integer PRIMARY KEY, code integer); CREATE INDEX legacy_code_index ON "${target}".legacy (code)`,
+			);
+			await invalidate(target, 'legacy_code_index');
+			expect(await liveIndexOid(target, 'legacy')).not.toBe(before);
+			const error = await refusalOf(
+				convergePg(pool, model([legacy]), { schema: target, mode: 'check' }),
+			);
+			expect(error.refusal).toBe('unmanaged-object');
+			expect(error.detail).not.toContain('converge refuses invalid index');
+		});
+
+		it('B14 / attached leaf recorded after repair: plans and records the missing leaf index once repaired', async () => {
+			const parentSchema = await indexSchema();
+			const target = await managedTables([parentTable()]);
+			const pool = await getTestPool();
+			await pool.query(
+				`CREATE TABLE "${parentSchema}".events (id integer NOT NULL, kind integer) PARTITION BY RANGE (id);
+				 CREATE TABLE "${target}".events_low (id integer NOT NULL, kind integer);
+				 ALTER TABLE "${parentSchema}".events ATTACH PARTITION "${target}".events_low FOR VALUES FROM (0) TO (100)`,
+			);
+			const leaf: TableIR = {
+				name: 'events_low',
+				columns: [intColumn('id'), intColumn('kind', true)],
+				foreignKeys: [],
+				indexes: [],
+			};
+			await expect(
+				convergePg(pool, model([parentTable(), { ...leaf, adopt: true }]), {
+					schema: target,
+				}),
+			).resolves.toEqual({ kind: 'applied', applied: ['adopt_table'] });
+			await pool.query(
+				`CREATE INDEX events_kind ON ONLY "${parentSchema}".events (kind);
+				 CREATE INDEX events_low_kind ON "${target}".events_low (kind);
+				 ALTER INDEX "${parentSchema}".events_kind ATTACH PARTITION "${target}".events_low_kind`,
+			);
+			await invalidate(target, 'events_low_kind');
+			const declaredLeaf = {
+				...leaf,
+				indexes: [{ name: 'events_low_kind', columns: ['kind'] }],
+			};
+			await expect(
+				convergePg(pool, model([parentTable(), declaredLeaf]), {
+					schema: target,
+					mode: 'check',
+				}),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: `converge refuses invalid index "events_low_kind" on "events_low": it is not valid and is attached to partitioned index "events_kind"; fix what made its build fail, run REINDEX INDEX "${target}"."events_low_kind", then ALTER INDEX "${parentSchema}"."events_kind" ATTACH PARTITION "${target}"."events_low_kind"`,
+			});
+			await pool.query(`REINDEX INDEX "${target}"."events_low_kind"`);
+			await pool.query(
+				`ALTER INDEX "${parentSchema}"."events_kind" ATTACH PARTITION "${target}"."events_low_kind"`,
+			);
+			await expect(
+				projectsManaged(target, 'index', 'events_low_kind', 'events_low'),
+			).resolves.toBe(false);
+			const next = await convergePg(
+				pool,
+				model([parentTable(), declaredLeaf]),
+				{
+					schema: target,
+					mode: 'check',
+				},
+			);
+			expect(next).toMatchObject({
+				kind: 'would-apply',
+				steps: [
+					{
+						kind: 'adopt_index',
+						table: 'events_low',
+						address: { kind: 'index', name: 'events_low_kind' },
+					},
+				],
+			});
+			expect(stepKinds(next)).toHaveLength(1);
+			await expect(
+				convergePg(pool, model([parentTable(), declaredLeaf]), {
+					schema: target,
+				}),
+			).resolves.toEqual({ kind: 'applied', applied: ['adopt_index'] });
+			await expect(
+				projectsManaged(target, 'index', 'events_low_kind', 'events_low'),
+			).resolves.toBe(true);
+			await expect(
+				convergePg(pool, model([parentTable(), declaredLeaf]), {
+					schema: target,
+					mode: 'check',
+				}),
+			).resolves.toEqual({ kind: 'no-drift' });
 		});
 
 		it('B10 / partitioned index: refuses an invalid partitioned index, then converges after the stated ATTACH', async () => {

@@ -429,7 +429,8 @@ export interface ConvergePgBaseOptions {
 	 * on the table until the step commits: writes to that table wait for the
 	 * whole build. An index on a partitioned table, an index on an expression,
 	 * and an index the same call would build while it drops another index of
-	 * that table stay refused. See the converge guide, "What converge applies".
+	 * that table stay refused. See
+	 * {@link https://oorabona.github.io/db-semantic-planner/guide/converge#indexes-and-foreign-keys-on-existing-tables | the converge guide}.
 	 */
 	readonly existingTableIndexes?: 'refuse' | 'build-in-transaction';
 }
@@ -1712,6 +1713,12 @@ async function assertExistingTableAdmissions(input: {
 	const facts = await readRelationFacts(
 		client,
 		changes.flatMap((change) => {
+			if (
+				change.kind !== 'create_index' &&
+				change.kind !== 'add_foreign_key' &&
+				change.kind !== 'validate_constraint'
+			)
+				return [];
 			const referenced = referencedTableAddress(change, database, schema);
 			return [
 				{ schema, name: change.table },
@@ -1753,6 +1760,19 @@ async function assertExistingTableAdmissions(input: {
 					'unsupported-change',
 					[change],
 					`converge refuses create_index ${name} on ${change.table}: an index on an expression cannot be added to an existing table`,
+				);
+			// The executor skips a creation whose address already holds a managed
+			// index; a live index under the declared name must not stand for it.
+			if (
+				(await readPgCatalogueIdentity(
+					client,
+					generatedAddress(change, database, schema),
+				)) !== undefined
+			)
+				throw refusal(
+					'unsupported-change',
+					[change],
+					`converge refuses create_index ${name} on ${change.table}: an index of that name already exists with another definition; drop it or rename the declaration first`,
 				);
 			const dropped = droppedIndexes.get(change.table);
 			if (dropped)
@@ -1863,7 +1883,13 @@ function uncoveredExistingFkColumns(
 function uncoveredFreshFkColumns(
 	changes: readonly SchemaChange[],
 	model: ModelIR,
+	fkAutoIndex: boolean,
 ): readonly { readonly table: string; readonly column: string }[] {
+	const created = new Set(
+		changes.flatMap((change) =>
+			change.kind === 'create_table' ? [change.table] : [],
+		),
+	);
 	return changes.flatMap((change) => {
 		if (change.kind !== 'create_table') return [];
 		const table = [...model.tables.values()].find(
@@ -1877,7 +1903,11 @@ function uncoveredFreshFkColumns(
 			const column = foreignKey.columns[0];
 			return foreignKey.columns.length === 1 &&
 				column !== undefined &&
-				foreignKey.autoIndexName === undefined &&
+				// Toward an existing table, a carried name counts only when the index is rendered.
+				(foreignKey.autoIndexName === undefined ||
+					(!fkAutoIndex &&
+						foreignKey.references.schema === undefined &&
+						!created.has(foreignKey.references.table))) &&
 				!hasDeclaredFkIndexAdmission(table, column)
 				? [{ table: change.table, column }]
 				: [];
@@ -2197,9 +2227,10 @@ export function physicalConvergeOptions(
  * created table, and on an existing managed table as a `NOT VALID` addition
  * followed by its validation (the addition alone for a foreign key declared
  * `notValid: true`), when the referenced table is declared, in the
- * target schema, created or managed, and not adopted by the call, and no
- * partitioned table or partition is involved (a foreign key between two
- * tables the call creates keeps its rule, partitioned or not); it validates a `NOT VALID`
+ * target schema, created or managed, and not adopted by the call, its table
+ * is neither partitioned nor a partition, and the referenced table is not
+ * partitioned (a foreign key between two tables the call creates keeps its
+ * rule, partitioned or not); it validates a `NOT VALID`
  * foreign key it manages once the model declares it valid. A declared index whose live index is not valid, on
  * a managed table, refuses the call with its repair. See the converge guide.
  * Other defaulted original database types are refused.
@@ -2741,7 +2772,11 @@ export async function convergePgPhysical(
 				model,
 			),
 		);
-		const uncoveredFkColumns = uncoveredFreshFkColumns(diff.changes, model);
+		const uncoveredFkColumns = uncoveredFreshFkColumns(
+			diff.changes,
+			model,
+			physical.fkAutoIndex,
+		);
 		if (uncoveredFkColumns.length > 0) {
 			const tables = new Set(uncoveredFkColumns.map(({ table }) => table));
 			throw refusal(

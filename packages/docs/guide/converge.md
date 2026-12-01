@@ -138,20 +138,23 @@ same call commits on its own and can remain after a failure.
 
 ### Indexes and foreign keys on existing tables
 
-These rules apply to a table converge manages under its live identity. A table created, adopted or
-not managed by dbsp follows its own rules above.
+These rules apply to a table converge manages under its live identity, which converge checks while it
+plans; DDL another session runs after that check is outside what converge proves. A table created,
+adopted or not managed by dbsp follows its own rules above.
 
 - **Index.** Refused `unsupported-change` (`converge refuses change create_index`) unless you pass
   `existingTableIndexes: 'build-in-transaction'`. With it, converge builds the index with a plain
   `CREATE INDEX` in its own step and transaction. The build holds `SHARE` on the table until the step
   commits, so writes to the table wait for the whole build; the read-back adds
   `SHARE UPDATE EXCLUSIVE`. Both locks are waited for under the five-second `lock_timeout`. Converge
-  sets no `statement_timeout` on the build: the server's settings for the session or role apply. A
+  sets no `statement_timeout` or `transaction_timeout` on the build: the server's settings for the
+  session or role apply, and their expiry fails the step. A
   unique index over duplicate rows fails its step and leaves nothing behind. Still refused with the
   option: an index on a partitioned table, an index on an expression (the comparison reads such an
   index back without its keys and would plan it again), and an index the same call would build while
   it drops another index of that table (drop it in a separate call first, so a failed build cannot
-  follow a committed drop). A changed definition of an existing index stays refused.
+  follow a committed drop), and an index whose name a live index already holds with another
+  definition. A changed definition of an existing index stays refused.
 - **Foreign key on an existing table.** Planned as two steps in the same call, with no option: an
   `add_foreign_key` that adds the constraint `NOT VALID`, then a `validate_constraint` that validates
   it. The addition takes `SHARE ROW EXCLUSIVE` on both tables, briefly; while it waits for its lock,
@@ -160,8 +163,10 @@ not managed by dbsp follows its own rules above.
   instead of with one query (the role lacks `SELECT` on either table, or row-level security applies),
   it locks referenced rows `FOR KEY SHARE`, which a `DELETE` or a key update of those rows waits for.
   Every validation runs after every addition of the call. If rows break the constraint, the
-  validation fails, the call returns `partially-applied`, and the constraint stays `NOT VALID`,
-  enforced for new rows; fix the rows and call converge again, which plans the validation alone. A
+  validation fails and the constraint stays `NOT VALID`, enforced for new rows: the call returns
+  `partially-applied` when an earlier step of the call committed (the addition, for example), and
+  refuses `execution-refused` when the validation was its only step. Fix the rows and call converge
+  again, which plans the validation alone. A
   foreign key declared `notValid: true` is added and stays `NOT VALID`.
 - **Foreign key from a created table to an existing one.** One addition inside the created tables'
   transaction, rendered as declared. It holds its lock on the existing table until that transaction
@@ -333,7 +338,7 @@ Some indexes keep today's rules: no record is made while they are declared, and 
 refused with the reason above.
 
 - A declared index satisfied by a live index of another name (a rename to an equivalent definition
-  stays `no-drift` while that index is valid; one that is not valid refuses the call, see
+  stays `no-drift` while that index is valid and ready; one that is not valid or not ready refuses the call, see
   [Refusals](#refusals)). When the model drops the declaration, the live index is handled like any other
   removal: dropped if its table's recorded adoption declaration names it and its definition matches.
 - An invalid live index with no record of its own. An index converge already manages is dropped even
