@@ -1591,6 +1591,44 @@ async function readRelationFacts(
 	);
 }
 
+/** Whether a relation of this name exists in the schema (relation names are unique per schema). */
+async function relationNameHeld(
+	client: Queryable,
+	schema: string,
+	name: string,
+): Promise<boolean> {
+	return (
+		(
+			await client.query(
+				`SELECT 1 FROM pg_catalog.pg_class c
+				   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+				  WHERE n.nspname = $1 AND c.relname = $2`,
+				[schema, name],
+			)
+		).rows.length > 0
+	);
+}
+
+/** Whether the table already has a constraint of this name. */
+async function constraintNameHeld(
+	client: Queryable,
+	schema: string,
+	table: string,
+	name: string,
+): Promise<boolean> {
+	return (
+		(
+			await client.query(
+				`SELECT 1 FROM pg_catalog.pg_constraint con
+				   JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
+				   JOIN pg_catalog.pg_namespace n ON n.oid = rel.relnamespace
+				  WHERE n.nspname = $1 AND rel.relname = $2 AND con.conname = $3`,
+				[schema, table, name],
+			)
+		).rows.length > 0
+	);
+}
+
 function quoted(name: string): string {
 	return `"${name.replaceAll('"', '""')}"`;
 }
@@ -1609,7 +1647,7 @@ async function assertPairedIndexesValid(input: {
 			(match.live.valid === false || match.live.ready === false) &&
 			!adoptedTables.has(match.table),
 	);
-	const refused: { table: string; index: string }[] = [];
+	const refused: { table: string; index: string; expression: boolean }[] = [];
 	const managedTables = new Map<string, boolean>();
 	for (const match of candidates) {
 		const name = match.live.name;
@@ -1629,7 +1667,11 @@ async function assertPairedIndexesValid(input: {
 			managedTables.set(match.table, tableManaged);
 		}
 		if (!tableManaged) continue;
-		refused.push({ table: match.table, index: name });
+		refused.push({
+			table: match.table,
+			index: name,
+			expression: (match.declared.expressions?.length ?? 0) > 0,
+		});
 	}
 	if (refused.length === 0) return;
 	refused.sort((left, right) =>
@@ -1665,7 +1707,7 @@ async function assertPairedIndexesValid(input: {
 			)
 		).rows.map((row) => [row.relname, row]),
 	);
-	const entries = refused.map(({ table, index }) => {
+	const entries = refused.map(({ table, index, expression }) => {
 		const head = `converge refuses invalid index ${quoted(index)} on ${quoted(table)}: `;
 		const fact = facts.get(index);
 		if (!fact || fact.table_name !== table || (fact.valid && fact.ready))
@@ -1675,7 +1717,11 @@ async function assertPairedIndexesValid(input: {
 			return `${head}it is not valid; every partition, at every level, needs a valid attached index: attach one with ALTER INDEX ${self} ATTACH PARTITION "<partition schema>"."<partition index>", rebuild an attached one that is not valid with REINDEX INDEX, and repair a partitioned one below the same way first; converge does not build an index on an existing partitioned table`;
 		if (fact.parent !== null && fact.parent_schema !== null)
 			return `${head}it is not valid and is attached to partitioned index ${quoted(fact.parent)}; fix what made its build fail, run REINDEX INDEX ${self}, then ALTER INDEX ${quoted(fact.parent_schema)}.${quoted(fact.parent)} ATTACH PARTITION ${self}`;
-		return `${head}it is not valid (indisvalid, indisready or indislive is false); when no CREATE INDEX, REINDEX or DROP INDEX CONCURRENTLY of it is in progress (pg_stat_progress_create_index shows builds and reindexes; a concurrent drop shows as a session waiting in pg_stat_activity, visible in full only to a role allowed to see other sessions, otherwise ask the operator who runs maintenance), fix what made its build fail (duplicate keys for a unique index), run DROP INDEX ${self} (it takes ACCESS EXCLUSIVE on the table), then run converge again, with existingTableIndexes: 'build-in-transaction' when the declared index must be rebuilt`;
+		const situation = `${head}it is not valid (indisvalid, indisready or indislive is false); when no CREATE INDEX, REINDEX or DROP INDEX CONCURRENTLY of it is in progress (pg_stat_progress_create_index shows builds and reindexes; a concurrent drop shows as a session waiting in pg_stat_activity, visible in full only to a role allowed to see other sessions, otherwise ask the operator who runs maintenance), fix what made its build fail (duplicate keys for a unique index), `;
+		// Converge cannot rebuild an index on an expression on an existing table (K1).
+		return expression
+			? `${situation}run REINDEX INDEX ${self} (it blocks writes to the table, and new queries can wait for it, while it runs), then run converge again; converge does not rebuild an index on an expression on an existing table`
+			: `${situation}run DROP INDEX ${self} (it takes ACCESS EXCLUSIVE on the table), then run converge again, with existingTableIndexes: 'build-in-transaction' when the declared index must be rebuilt`;
 	});
 	throw refusal('unsupported-change', [], entries.join('; '));
 }
@@ -1761,25 +1807,20 @@ async function assertExistingTableAdmissions(input: {
 					[change],
 					`converge refuses create_index ${name} on ${change.table}: an index on an expression cannot be added to an existing table`,
 				);
-			// The executor skips a creation whose address already holds a managed
-			// index; a live index under the declared name must not stand for it.
-			if (
-				(await readPgCatalogueIdentity(
-					client,
-					generatedAddress(change, database, schema),
-				)) !== undefined
-			)
+			// Vacancy: the executor treats a managed object at a creation's address as
+			// applied and skips its DDL, and relation names are unique per schema.
+			if (await relationNameHeld(client, schema, name))
 				throw refusal(
 					'unsupported-change',
 					[change],
-					`converge refuses create_index ${name} on ${change.table}: an index of that name already exists with another definition; drop it or rename the declaration first`,
+					`converge refuses create_index ${name} on ${change.table}: a relation of that name already exists; drop it or rename the declaration first`,
 				);
 			const dropped = droppedIndexes.get(change.table);
 			if (dropped)
 				throw refusal(
 					'unsupported-change',
 					[change, dropped],
-					`converge refuses create_index ${name} on ${change.table}: the same call drops index ${indexForChange(dropped)?.name ?? ''}; drop it in a separate call first`,
+					`converge refuses create_index ${name} on ${change.table}: the same call drops index ${indexForChange(dropped)?.name ?? ''}; declare the new index under its own name while keeping the old one, and remove the old one in a later call once the new one is built`,
 				);
 		}
 		if (change.kind === 'add_foreign_key') {
@@ -1820,6 +1861,15 @@ async function assertExistingTableAdmissions(input: {
 					'unsupported-change',
 					[change],
 					`${head}: a partitioned table or a partition is involved`,
+				);
+			if (
+				!isCreated(change.table) &&
+				(await constraintNameHeld(client, schema, change.table, name))
+			)
+				throw refusal(
+					'unsupported-change',
+					[change],
+					`${head}: a constraint of that name already exists; drop it or rename the declaration first`,
 				);
 		}
 		if (change.kind === 'validate_constraint') {

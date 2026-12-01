@@ -9039,7 +9039,7 @@ describe('convergePg', () => {
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				detail:
-					'converge refuses create_index b_ix on users: the same call drops index a_ix; drop it in a separate call first',
+					'converge refuses create_index b_ix on users: the same call drops index a_ix; declare the new index under its own name while keeping the old one, and remove the old one in a later call once the new one is built',
 			});
 			await expect(liveIndexOid(target, 'a_ix')).resolves.toBe(before);
 			await expect(liveIndexOid(target, 'b_ix')).resolves.toBeNull();
@@ -9088,10 +9088,21 @@ describe('convergePg', () => {
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				detail:
-					'converge refuses create_index z_ix on parent: an index of that name already exists with another definition; drop it or rename the declaration first',
+					'converge refuses create_index z_ix on parent: a relation of that name already exists; drop it or rename the declaration first',
 			});
 			await expect(liveIndexOid(twinSchema, 'a_ix')).resolves.toBeNull();
 			await expect(liveIndexOid(twinSchema, 'z_ix')).resolves.toBe(zBefore);
+			// The advised DROP INDEX lets converge build both twins.
+			await pool.query(`DROP INDEX "${twinSchema}".z_ix`);
+			await expect(
+				convergePg(pool, model(twins), { schema: twinSchema, ...buildOption }),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['create_index', 'create_index'],
+			});
+			await expect(
+				convergePg(pool, model(twins), { schema: twinSchema, mode: 'check' }),
+			).resolves.toEqual({ kind: 'no-drift' });
 			// A redeclared index kept by the foreign-key exemption under its old definition.
 			const covered = (indexes: TableIR['indexes']): TableIR => ({
 				...childTable([fkTo('parent_id', 'parent')], indexes),
@@ -9124,11 +9135,43 @@ describe('convergePg', () => {
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				detail:
-					'converge refuses create_index ix_choice on child: an index of that name already exists with another definition; drop it or rename the declaration first',
+					'converge refuses create_index ix_choice on child: a relation of that name already exists; drop it or rename the declaration first',
 			});
 			await expect(liveIndexOid(choice, 'ix_choice')).resolves.toBe(
 				choiceBefore,
 			);
+			// A name another table's index holds in the schema refuses before the column addition.
+			const elsewhere = await managedTables([parentTable(), childTable()]);
+			await pool.query(
+				`CREATE TABLE "${elsewhere}".undeclared (id integer); CREATE INDEX parent_extra_index ON "${elsewhere}".undeclared (id)`,
+			);
+			await expect(
+				convergePg(
+					pool,
+					model([
+						{
+							...parentTable([
+								{ name: 'parent_extra_index', columns: ['extra'] },
+							]),
+							columns: [...parentTable().columns, intColumn('extra', true)],
+						},
+						childTable(),
+					]),
+					{ schema: elsewhere, ...buildOption },
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses create_index parent_extra_index on parent: a relation of that name already exists; drop it or rename the declaration first',
+			});
+			expect(
+				(
+					await pool.query(
+						'SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 AND column_name = $3',
+						[elsewhere, 'parent', 'extra'],
+					)
+				).rowCount,
+			).toBe(0);
 		});
 
 		it('F1 / split: adds a foreign key on existing tables NOT VALID, then validates it', async () => {
@@ -9364,6 +9407,97 @@ describe('convergePg', () => {
 			await expect(
 				convergePg(pool, desired, { schema: target, mode: 'check' }),
 			).resolves.toEqual({ kind: 'no-drift' });
+		});
+
+		it('F4 / constraint name held: a foreign key under a name a constraint of the table holds refuses', async () => {
+			const pool = await getTestPool();
+			const parent: TableIR = {
+				name: 'parent',
+				columns: [intColumn('id')],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [],
+			};
+			const child = (foreignKeys: TableIR['foreignKeys']): TableIR => ({
+				name: 'child',
+				columns: [intColumn('id'), intColumn('a', true), intColumn('b', true)],
+				primaryKey: 'id',
+				foreignKeys,
+				indexes: [
+					{ name: 'child_a_index', columns: ['a'] },
+					{ name: 'child_b_index', columns: ['b'] },
+				],
+			});
+			// Physical names: the logical snapshot's names, with the foreign keys renamed as declared.
+			const physical = (
+				target: string,
+				foreignKeys: TableIR['foreignKeys'],
+			) => {
+				const logical = createPgPhysicalModel({
+					mode: 'logical',
+					schema: target,
+					model: model([parent, child(foreignKeys)]),
+				});
+				const tables = [...logical.model.tables.values()].map((table) =>
+					table.name !== 'child'
+						? table
+						: {
+								...table,
+								foreignKeys: table.foreignKeys.map((foreignKey) => {
+									const name = foreignKeys.find(
+										(declared) => declared.columns[0] === foreignKey.columns[0],
+									)?.name;
+									return name === undefined
+										? foreignKey
+										: { ...foreignKey, name };
+								}),
+							},
+				);
+				return createPgPhysicalModel({
+					mode: 'physical',
+					schema: target,
+					model: model(tables),
+				});
+			};
+			const target = await indexSchema();
+			await expect(
+				convergePhysicalPg(
+					pool,
+					physical(target, [
+						{
+							name: 'fk_x',
+							columns: ['a'],
+							references: { table: 'parent', columns: ['id'] },
+						},
+					]),
+					{ initialize: 'pristine' },
+				),
+			).resolves.toMatchObject({ kind: 'applied' });
+			await expect(
+				convergePhysicalPg(
+					pool,
+					physical(target, [
+						{
+							name: 'fk_y',
+							columns: ['a'],
+							references: { table: 'parent', columns: ['id'] },
+						},
+						{
+							name: 'fk_x',
+							columns: ['b'],
+							references: { table: 'parent', columns: ['id'] },
+							notValid: true,
+						},
+					]),
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses add_foreign_key fk_x on child: a constraint of that name already exists; drop it or rename the declaration first',
+			});
+			await expect(foreignKeys(target)).resolves.toEqual([
+				{ table: 'child', name: 'fk_x', valid: true },
+			]);
 		});
 
 		it('A1 / converge retry: validates a managed NOT VALID foreign key once declared valid', async () => {
@@ -10298,6 +10432,52 @@ describe('convergePg', () => {
 			});
 			await expect(
 				convergePg(pool, model(tables), { schema: target, mode: 'check' }),
+			).resolves.toEqual({ kind: 'no-drift' });
+		});
+
+		it('B7 / expression index: an invalid expression index gets the REINDEX repair, which converges', async () => {
+			const keyed: TableIR = {
+				name: 'keyed',
+				columns: [
+					intColumn('id'),
+					{ ...textColumn('code', true), originalDbType: 'text' },
+					intColumn('group_id', true),
+				],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [
+					{
+						name: 'keyed_code_group',
+						columns: ['group_id'],
+						expressions: ['lower(code)'],
+						unique: true,
+					},
+				],
+			};
+			const target = await managedTables([keyed]);
+			const pool = await getTestPool();
+			await expect(
+				convergePg(pool, model([keyed]), { schema: target, mode: 'check' }),
+			).resolves.toEqual({ kind: 'no-drift' });
+			const before = await liveIndexOid(target, 'keyed_code_group');
+			await invalidate(target, 'keyed_code_group');
+			const error = await refusalOf(
+				convergePg(pool, model([keyed]), { schema: target, mode: 'check' }),
+			);
+			expect(error).toMatchObject({
+				refusal: 'unsupported-change',
+				detail: `converge refuses invalid index "keyed_code_group" on "keyed": it is not valid (indisvalid, indisready or indislive is false); when no CREATE INDEX, REINDEX or DROP INDEX CONCURRENTLY of it is in progress (pg_stat_progress_create_index shows builds and reindexes; a concurrent drop shows as a session waiting in pg_stat_activity, visible in full only to a role allowed to see other sessions, otherwise ask the operator who runs maintenance), fix what made its build fail (duplicate keys for a unique index), run REINDEX INDEX "${target}"."keyed_code_group" (it blocks writes to the table, and new queries can wait for it, while it runs), then run converge again; converge does not rebuild an index on an expression on an existing table`,
+			});
+			const statement = /run (REINDEX INDEX "[^"]+"\."[^"]+")/.exec(
+				String(error.detail),
+			)?.[1];
+			expect(statement).toBe(`REINDEX INDEX "${target}"."keyed_code_group"`);
+			await pool.query(statement!);
+			await expect(liveIndexOid(target, 'keyed_code_group')).resolves.toBe(
+				before,
+			);
+			await expect(
+				convergePg(pool, model([keyed]), { schema: target, mode: 'check' }),
 			).resolves.toEqual({ kind: 'no-drift' });
 		});
 
