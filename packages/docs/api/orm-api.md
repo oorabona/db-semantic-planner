@@ -947,7 +947,7 @@ const dump = q1.union(q2).dump();
 console.log(dump.sql); // SELECT ... UNION SELECT ...
 ```
 
-Returns a `SetOperationBuilder` with `.all()`, `.first()`, and `.dump()` methods.
+Returns a `SetOperationBuilder` with `.orderBy()`, `.limit()`, `.offset()`, `.all()`, `.first()`, and `.dump()` methods. `.orderBy()` names output columns the first query writes (an alias or a selected column); see the [set operations guide](../guide/set-operations.md#ordering-limiting-and-offsetting-the-combined-rows).
 
 ---
 

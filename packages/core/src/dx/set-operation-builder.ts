@@ -21,15 +21,23 @@ import type {
 	SetOperationType,
 } from '../intent-ast.js';
 import type { ModelIR } from '../model-ir.js';
-import { ExecutionError } from './errors.js';
+import { ExecutionError, InvalidOperationError } from './errors.js';
 import type { QueryResultType } from './hooks.js';
+import { validateLimit } from './limit-validation.js';
 import {
 	leftmostOperand,
 	type ReadHookRuntime,
 	runStatementRead,
 } from './read-with-hooks.js';
 import { NON_SUBQUERY_BUILDER_BRAND } from './symbols.js';
-import type { QueryBuilder } from './types.js';
+import type { NullsPosition, QueryBuilder, SortDirection } from './types.js';
+
+/** One key of a set operation's order: an output column of its first query. */
+export interface SetOperationOrderBySpec {
+	readonly column: string;
+	readonly direction?: SortDirection;
+	readonly nulls?: NullsPosition;
+}
 
 // ============================================================================
 // Public interface
@@ -73,6 +81,32 @@ export interface SetOperationBuilder<TResult = unknown> {
 
 	/** Combine via EXCEPT ALL (rows in left but not right, with duplicates). */
 	exceptAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult>;
+
+	/**
+	 * Order the combined rows by output columns of the first query: a column
+	 * it selects or an output it aliases. Each call appends keys.
+	 *
+	 * @example
+	 * ```typescript
+	 * q1.unionAll(q2).orderBy('path').orderBy('line', 'desc', { nulls: 'last' });
+	 * q1.unionAll(q2).orderBy([{ column: 'path' }, { column: 'line', direction: 'desc' }]);
+	 * ```
+	 */
+	orderBy(
+		column: string,
+		direction?: SortDirection,
+		options?: { readonly nulls?: NullsPosition },
+	): SetOperationBuilder<TResult>;
+	/** Order by several keys, each with its own direction and nulls. */
+	orderBy(
+		keys: readonly SetOperationOrderBySpec[],
+	): SetOperationBuilder<TResult>;
+
+	/** Return at most `count` combined rows. */
+	limit(count: number): SetOperationBuilder<TResult>;
+
+	/** Skip the first `count` combined rows. */
+	offset(count: number): SetOperationBuilder<TResult>;
 
 	/** Compile to SQL and return a Dump (no execution). Requires adapter. */
 	dump(): Dump;
@@ -147,6 +181,91 @@ export class SetOperationBuilderImpl<TResult = unknown>
 
 	exceptAll(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {
 		return this.combine('except', true, other);
+	}
+
+	orderBy(
+		column: string | readonly SetOperationOrderBySpec[],
+		direction?: SortDirection,
+		options?: { readonly nulls?: NullsPosition },
+	): SetOperationBuilder<TResult> {
+		if (typeof column !== 'string' && !Array.isArray(column))
+			throw new InvalidOperationError(
+				'orderBy',
+				'a set operation is ordered by an output column name; column refs and expressions are not accepted',
+			);
+		if (
+			typeof column !== 'string' &&
+			(direction !== undefined || options !== undefined)
+		)
+			throw new InvalidOperationError(
+				'orderBy',
+				'a list of keys carries its direction and nulls in each entry, not as further arguments',
+			);
+		const specs: readonly SetOperationOrderBySpec[] =
+			typeof column === 'string'
+				? [
+						{
+							column,
+							...(direction !== undefined && { direction }),
+							...(options?.nulls !== undefined && { nulls: options.nulls }),
+						},
+					]
+				: column;
+		if (!Array.isArray(specs) || specs.length === 0)
+			throw new InvalidOperationError(
+				'orderBy',
+				'a set operation is ordered by an output column name, or a non-empty list of { column, direction?, nulls? }',
+			);
+		// Array.from visits the holes of a sparse list, so they are refused too.
+		const keys = Array.from(specs, (spec) => {
+			if (typeof spec?.column !== 'string' || spec.column === '')
+				throw new InvalidOperationError(
+					'orderBy',
+					'a set operation is ordered by the name of an output column of its first query',
+				);
+			return {
+				field: spec.column,
+				direction: spec.direction === undefined ? 'asc' : spec.direction,
+				...(spec.nulls !== undefined && { nulls: spec.nulls }),
+			};
+		});
+		return this.with({
+			orderBy: [...(this.intent.orderBy ?? []), ...keys],
+		});
+	}
+
+	limit(count: number): SetOperationBuilder<TResult> {
+		validateLimit(count);
+		return this.with({ limit: count });
+	}
+
+	offset(count: number): SetOperationBuilder<TResult> {
+		if (!Number.isSafeInteger(count) || count < 0)
+			throw new InvalidOperationError(
+				'offset',
+				'offset must be a non-negative safe integer',
+			);
+		return this.with({ offset: count });
+	}
+
+	private with(
+		fields: Partial<Pick<SetOperationIntent, 'orderBy' | 'limit' | 'offset'>>,
+	): SetOperationBuilder<TResult> {
+		if (
+			this.adapter !== undefined &&
+			this.adapter.capabilities.supportsSetOperationTail !== true
+		)
+			throw new InvalidOperationError(
+				Object.keys(fields)[0] ?? 'orderBy',
+				'ordering, limiting or offsetting a set operation is not supported by this adapter; it does not declare supportsSetOperationTail',
+			);
+		return new SetOperationBuilderImpl<TResult>(
+			{ ...this.intent, ...fields },
+			this.model,
+			this.adapter,
+			this.schemaName,
+			this.hooks,
+		);
 	}
 
 	private combine(

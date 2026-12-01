@@ -280,6 +280,7 @@ export {
 	type SchemaIndexOptions,
 	type SchemaOptions,
 	type SetOperationBuilder,
+	type SetOperationOrderBySpec,
 	type SqlRawExpression,
 	type StreamOptions,
 	SubqueryBuilder,

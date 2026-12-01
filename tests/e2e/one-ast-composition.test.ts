@@ -3,12 +3,16 @@
  * its grouping, and an orm.recursive depth guard cuts the walk where it says.
  */
 import {
+	caseWhen,
+	cast,
+	createHookManager,
 	createOrm,
 	eq,
 	exprRef,
 	isNull,
 	literal,
 	op,
+	param,
 	schema,
 } from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -153,5 +157,166 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 		} finally {
 			await execInSchema(SCHEMA, 'UPDATE nodes SET hidden = NULL WHERE id = 3');
 		}
+	});
+});
+
+describe('ordering, limiting and offsetting a set operation on PostgreSQL (#271)', () => {
+	const setopSchema = schema({
+		setop_calls: {
+			id: { type: 'integer', primaryKey: true },
+			path: 'text',
+			line: 'integer',
+			verified: 'boolean',
+		},
+		setop_ranked: {
+			id: { type: 'integer', primaryKey: true },
+			path: 'text',
+			line: 'integer',
+			verified: 'boolean',
+		},
+	} as const);
+
+	beforeAll(async () => {
+		await execInSchema(
+			SCHEMA,
+			`CREATE TABLE setop_calls (id integer PRIMARY KEY, path text NOT NULL, line integer NOT NULL, verified boolean NOT NULL);
+			 INSERT INTO setop_calls VALUES (1,'p1',2,true),(3,'p1',2,true),(5,'p2',1,true),(2,'p1',2,false),(4,'p0',5,false),(6,'p2',9,false);
+			 CREATE TABLE setop_ranked (id integer PRIMARY KEY, path text NOT NULL, line integer NOT NULL, verified boolean NOT NULL);
+			 INSERT INTO setop_ranked VALUES (1,'p1',2,true),(3,'p1',2,true),(8,'p1',5,true),(2,'p1',2,false),(4,'p0',5,false);`,
+		);
+	});
+
+	const ormWith = async (hooks?: ReturnType<typeof createHookManager>) =>
+		createOrm({
+			schema: setopSchema,
+			adapter: await getTestAdapter(),
+			...(hooks !== undefined && { hooks }),
+		}).withSchema(SCHEMA);
+	type Orm = Awaited<ReturnType<typeof ormWith>>;
+	const arm = (orm: Orm, verified: boolean) =>
+		orm
+			.select('setop_calls')
+			.where(eq('verified', verified))
+			.columns(['id', 'path', 'line']);
+
+	it('orders, caps and offsets the combined rows of a set operation (#271)', async () => {
+		const orm = await ormWith();
+		const capped = await arm(orm, true)
+			.unionAll(arm(orm, false))
+			.orderBy('line', 'desc')
+			.limit(2)
+			.all();
+		expect(capped.map((row) => row.line)).toEqual([9, 5]);
+		const offset = await arm(orm, true)
+			.unionAll(arm(orm, false))
+			.orderBy('id')
+			.limit(2)
+			.offset(1)
+			.all();
+		expect(offset.map((row) => row.id)).toEqual([2, 3]);
+	});
+
+	it('first() returns the first row of an ordered set operation (#271)', async () => {
+		const sqls: string[] = [];
+		const hooks = createHookManager().afterQuery((ctx, rows) => {
+			if (ctx.sql !== undefined) sqls.push(ctx.sql);
+			return rows;
+		});
+		const orm = await ormWith(hooks);
+		const lowest = await arm(orm, false)
+			.unionAll(arm(orm, true))
+			.orderBy('line')
+			.first();
+		expect(lowest).toEqual({ id: 5, path: 'p2', line: 1 });
+		const highest = await arm(orm, true)
+			.unionAll(arm(orm, false))
+			.orderBy('line', 'desc')
+			.first();
+		expect(highest).toEqual({ id: 6, path: 'p2', line: 9 });
+		expect(sqls).toHaveLength(2);
+		expect(sqls[1]?.endsWith('ORDER BY line DESC')).toBe(true);
+		// first() reads the ordered rows as asked: no LIMIT in either arm.
+		for (const sql of sqls) expect(sql).not.toContain('LIMIT');
+	});
+
+	it("passes the ordered set operation's SQL to afterQuery (#271)", async () => {
+		const sqls: string[] = [];
+		const hooks = createHookManager().afterQuery((ctx, rows) => {
+			if (ctx.sql !== undefined) sqls.push(ctx.sql);
+			return rows;
+		});
+		const orm = await ormWith(hooks);
+		await arm(orm, true)
+			.unionAll(arm(orm, false))
+			.orderBy('line', 'desc')
+			.limit(2)
+			.all();
+		expect(sqls).toHaveLength(1);
+		expect(sqls[0]?.endsWith('ORDER BY line DESC LIMIT 2')).toBe(true);
+		const paged = arm(orm, true)
+			.unionAll(arm(orm, false))
+			.orderBy('line', 'desc')
+			.limit(2)
+			.offset(1);
+		expect((await paged.all()).map((row) => row.line)).toEqual([5, 2]);
+		expect((await paged.first())?.line).toBe(5);
+		expect(sqls).toHaveLength(3);
+		for (const sql of sqls.slice(1))
+			expect(sql.endsWith('ORDER BY line DESC LIMIT 2 OFFSET 1')).toBe(true);
+	});
+
+	it('orders by an aliased expression of the first arm, whatever the second arm calls that column (#271)', async () => {
+		const orm = await ormWith();
+		const first = () =>
+			orm
+				.select('setop_ranked')
+				.columns([
+					caseWhen(eq('verified', true), literal(0))
+						.else(literal(1))
+						.as('rank'),
+					'path',
+					'line',
+					'id',
+				]);
+		const second = (rank: unknown) =>
+			orm
+				.select('setop_ranked')
+				.where(eq('id', 2))
+				.columns([rank, 'path', 'line', 'id'] as never);
+		const order = [
+			{ column: 'rank' },
+			{ column: 'path' },
+			{ column: 'line' },
+			{ column: 'id', direction: 'desc' as const },
+		];
+		for (const rank of [
+			literal(0).as('rank'),
+			literal(0).as('other'),
+			literal(0),
+		]) {
+			const query = first().unionAll(second(rank)).orderBy(order);
+			expect(
+				query
+					.dump()
+					.sql.endsWith('ORDER BY rank ASC, path ASC, line ASC, id DESC'),
+			).toBe(true);
+			expect((await query.all()).map((row) => row.id)).toEqual([
+				3, 2, 1, 8, 4, 2,
+			]);
+		}
+	});
+
+	it('leaves an ambiguous ORDER BY name to PostgreSQL (#271)', async () => {
+		const orm = await ormWith();
+		const query = orm
+			.select('setop_calls')
+			.columns([
+				exprRef('setop_calls.id').as('int4'),
+				cast(param(7), 'integer'),
+			])
+			.unionAll(orm.select('setop_calls').columns(['id', 'line'] as never))
+			.orderBy('int4');
+		expect(query.dump().sql.endsWith('ORDER BY int4 ASC')).toBe(true);
+		await expect(query.all()).rejects.toThrow('ORDER BY "int4" is ambiguous');
 	});
 });

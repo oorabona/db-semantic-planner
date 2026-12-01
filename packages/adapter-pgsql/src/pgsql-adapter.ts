@@ -3018,6 +3018,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			supportsTransactionOptions: supportsManagedTransactions,
 			supportsPinnedConnections: supportsManagedTransactions,
 			supportsBatchDuplicateMatchCheck: true,
+			supportsSetOperationTail: true,
 			supportsRecursiveCTE: true,
 			supportsWindowFunctions: true,
 			supportsArrayType: true,

@@ -4,7 +4,11 @@
  */
 
 import type { ParamIntent } from './expression-intent.js';
-import type { IncludeIntent, OrderByIntent } from './include-intent.js';
+import type {
+	IncludeIntent,
+	OrderByFieldIntent,
+	OrderByIntent,
+} from './include-intent.js';
 import type { LockIntent } from './lock-intent.js';
 import type { SelectIntent } from './select-intent.js';
 import type { WhereIntent } from './where-intent.js';
@@ -193,4 +197,14 @@ export interface SetOperationIntent {
 	readonly all: boolean;
 	readonly left: QueryIntent | SetOperationIntent;
 	readonly right: QueryIntent | SetOperationIntent;
+	/**
+	 * Order of the combined rows, by output columns of the first query: a
+	 * column it selects or an output it aliases, never a name the database
+	 * chooses for an unaliased expression.
+	 */
+	readonly orderBy?: readonly OrderByFieldIntent[];
+	/** Maximum number of combined rows. */
+	readonly limit?: number;
+	/** Number of combined rows to skip. */
+	readonly offset?: number;
 }

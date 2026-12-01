@@ -11,7 +11,7 @@
 
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 import { describe, expect, it } from 'vitest';
-import { ExecutionError } from '../errors.js';
+import { ExecutionError, InvalidOperationError } from '../errors.js';
 import { createOrm } from '../orm.js';
 import { QueryBuilderImpl } from '../query-builder.js';
 import { ref, schema, schemaToModelIR } from '../schema.js';
@@ -299,5 +299,151 @@ describe('QueryBuilder set operations — no adapter errors', () => {
 		const setOpBuilder = builder.union(otherBuilder);
 
 		await expect(setOpBuilder.all()).rejects.toThrow(ExecutionError);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// orderBy / limit / offset on the set-operation builder (#271)
+// ---------------------------------------------------------------------------
+describe('ordering, limiting and offsetting a set operation (#271)', () => {
+	const arm = () => compilableOrm.select('employees').columns(['id', 'name']);
+	const ARMS =
+		'SELECT employees.id, employees.name FROM employees UNION ALL SELECT employees.id, employees.name FROM employees';
+
+	it('derives a new builder each time and leaves the original unchanged (AC-15)', () => {
+		const s = arm().unionAll(arm());
+		const o = s.orderBy('id');
+		expect(s.dump().sql).toBe(ARMS);
+		o.limit(1);
+		o.offset(1);
+		expect(o.dump().sql).toBe(`${ARMS} ORDER BY id ASC`);
+		expect(o.orderBy('name').dump().sql).toBe(
+			`${ARMS} ORDER BY id ASC, name ASC`,
+		);
+		expect(o.orderBy('id', 'desc').dump().sql).toBe(
+			`${ARMS} ORDER BY id ASC, id DESC`,
+		);
+	});
+
+	// The class, the method it names and the reason of an InvalidOperationError.
+	const refusal = (call: () => unknown) => {
+		try {
+			call();
+		} catch (error) {
+			expect(error).toBeInstanceOf(InvalidOperationError);
+			const { operation, reason } = error as InvalidOperationError;
+			return { operation, reason };
+		}
+		throw new Error('expected a refusal');
+	};
+
+	it('refuses the three methods when the adapter lacks supportsSetOperationTail (AC-18)', () => {
+		const reason =
+			'ordering, limiting or offsetting a set operation is not supported by this adapter; it does not declare supportsSetOperationTail';
+		const base = createMockAdapter();
+		for (const adapter of [
+			base,
+			{
+				...base,
+				capabilities: { ...base.capabilities, supportsSetOperationTail: false },
+			},
+		]) {
+			const o = createOrm({ schema: testSchema, adapter });
+			const s = () =>
+				o
+					.select('employees')
+					.columns(['id'])
+					.unionAll(o.select('employees').columns(['id']));
+			expect(refusal(() => s().orderBy('id'))).toEqual({
+				operation: 'orderBy',
+				reason,
+			});
+			expect(refusal(() => s().limit(1))).toEqual({
+				operation: 'limit',
+				reason,
+			});
+			expect(refusal(() => s().offset(1))).toEqual({
+				operation: 'offset',
+				reason,
+			});
+		}
+	});
+
+	it('refuses invalid builder input (RF-3)', () => {
+		const s = () => arm().unionAll(arm());
+		const cases: [() => unknown, string, string][] = [
+			[
+				() => s().orderBy(Array(1)),
+				'orderBy',
+				'a set operation is ordered by the name of an output column of its first query',
+			],
+			[
+				() => s().orderBy([]),
+				'orderBy',
+				'a set operation is ordered by an output column name, or a non-empty list of { column, direction?, nulls? }',
+			],
+			[
+				() => s().orderBy(''),
+				'orderBy',
+				'a set operation is ordered by the name of an output column of its first query',
+			],
+			[
+				() => s().orderBy([{ column: 1 as never }]),
+				'orderBy',
+				'a set operation is ordered by the name of an output column of its first query',
+			],
+			[
+				() => s().orderBy(compilableOrm.tables.employees.id as never, 'desc'),
+				'orderBy',
+				'a set operation is ordered by an output column name; column refs and expressions are not accepted',
+			],
+			[
+				() =>
+					(s().orderBy as (...args: unknown[]) => unknown)(
+						[{ column: 'id' }],
+						'desc',
+					),
+				'orderBy',
+				'a list of keys carries its direction and nulls in each entry, not as further arguments',
+			],
+			[
+				() =>
+					(s().orderBy as (...args: unknown[]) => unknown)(
+						[{ column: 'id' }],
+						undefined,
+						{ nulls: 'first' },
+					),
+				'orderBy',
+				'a list of keys carries its direction and nulls in each entry, not as further arguments',
+			],
+			[
+				() => s().limit(-1),
+				'limit',
+				'limit must be a non-negative safe integer',
+			],
+			[
+				() => s().offset(1.5),
+				'offset',
+				'offset must be a non-negative safe integer',
+			],
+			[
+				() => s().offset(2 ** 53),
+				'offset',
+				'offset must be a non-negative safe integer',
+			],
+		];
+		for (const [call, operation, reason] of cases) {
+			const refused = refusal(call);
+			expect(refused.operation).toBe(operation);
+			expect(refused.reason).toBe(reason);
+		}
+		// A direction outside the domain reaches the compiler, which refuses it.
+		expect(() =>
+			s()
+				.orderBy('id', null as never)
+				.dump(),
+		).toThrow(
+			"Invalid set operation orderBy: 'id' has direction of type object; use 'asc' or 'desc'.",
+		);
 	});
 });
