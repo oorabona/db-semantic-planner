@@ -1795,11 +1795,23 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			expect(() => misc(column, type, cells).dump()).toThrow(
 				`Invalid insert: the batch column '${column}' has type ${type}, but misc.${column} is ${target}`,
 			);
-		refusedType('code', 'char', 'char(5)', ['ABCDE']);
+		// A declared length is refused with the unbounded type to declare,
+		// whatever its width; pg_catalog.char is the single-byte "char" type.
+		const refusedLength = (column: string, type: string, unbounded: string) =>
+			expect(() => misc(column, type, ['1']).dump()).toThrow(
+				`Invalid insert: the batch column '${column}' is declared ${type}, whose length would shorten a value before misc.${column} receives it; declare it ${unbounded} to pass the value whole`,
+			);
+		refusedLength('code', 'char', 'pg_catalog.bpchar');
+		refusedLength('code', 'char(4)', 'pg_catalog.bpchar');
+		refusedLength('code', 'char(05)', 'pg_catalog.bpchar');
+		refusedLength('code', 'char(5)[]', 'pg_catalog.bpchar');
+		refusedLength('bits', 'bit', 'pg_catalog.bit');
 		refusedType('code', 'pg_catalog.char', 'char(5)', ['ABCDE']);
-		refusedType('bits', 'bit', 'bit(4)', ['1010']);
 		refusedType('f', 'float8', 'real', [1.5]);
-		expect(() => misc('code', 'character(5)', ['ABCDE']).dump()).not.toThrow();
+		expect(() => misc('code', 'character(5)', ['ABCDE']).dump()).toThrow(
+			"Invalid insert: the batch column 'code' is declared character(5), whose length would shorten a value before misc.code receives it; declare it pg_catalog.bpchar to pass the value whole",
+		);
+		expect(() => misc('code', 'bpchar', ['ABCDE']).dump()).not.toThrow();
 		expect(() => misc('f', 'real', [1.5]).dump()).not.toThrow();
 		expect(() =>
 			o
@@ -1896,6 +1908,43 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		);
 	});
 
+	it('sends nothing for a refused declared length, one statement for an unbounded one (#1280)', async () => {
+		const { orm: recorded, sent } = recordingOrm();
+		const write = (type: string) =>
+			recorded
+				.insert('misc')
+				.from(
+					recorded.batchValues(
+						[[1], ['AB']],
+						['id', 'code'],
+						['integer', type],
+					),
+				)
+				.execute();
+		await expect(write('character(5)')).rejects.toThrow(
+			"the batch column 'code' is declared character(5)",
+		);
+		await expect(
+			recorded
+				.upsert('misc')
+				.from(
+					recorded.batchValues(
+						[[1], ['AB']],
+						['id', 'code'],
+						['integer', 'character(5)'],
+					),
+				)
+				.onConflict(['id'])
+				.doNothing()
+				.execute(),
+		).rejects.toThrow("the batch column 'code' is declared character(5)");
+		expect(sent).toEqual([]);
+		await write('bpchar');
+		expect(sent.map((statement) => statement.sql)).toEqual([
+			'INSERT INTO misc (id, code) SELECT batch.id, batch.code FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS bpchar[])) AS code) AS batch',
+		]);
+	});
+
 	/** An ORM over a PostgreSQL adapter whose pool records each statement. */
 	function recordingOrm(hooks?: ReturnType<typeof createHookManager>) {
 		const sent: { sql: string; params: readonly unknown[] }[] = [];
@@ -1935,4 +1984,164 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			compiled,
 		};
 	}
+});
+
+describe('an insert or upsert from a batch refuses a declared length (#1280)', () => {
+	const bounded = schema({
+		t: {
+			id: { type: 'integer', primaryKey: true, autoIncrement: true },
+			k: { type: 'integer', unique: true },
+			vc: { type: 'string', dbType: 'varchar(3)', nullable: true },
+			ch: { type: 'string', dbType: 'char(2)', nullable: true },
+			nc: { type: 'string', dbType: 'nchar(2)', nullable: true },
+			c1: { type: 'string', dbType: 'char(1)', nullable: true },
+			bt: { type: 'string', dbType: 'bit(3)', nullable: true },
+			b1: { type: 'string', dbType: 'bit(1)', nullable: true },
+			vb: { type: 'string', dbType: 'varbit(3)', nullable: true },
+			nm: { type: 'decimal', dbType: 'numeric(5,2)', nullable: true },
+			ts: { type: 'timestamp', dbType: 'timestamp(0)', nullable: true },
+			ve: { type: 'string', dbType: 'vector(3)', nullable: true },
+			vu: { type: 'string', dbType: 'varchar', nullable: true },
+		},
+	});
+	const o = createOrm({
+		schema: bounded,
+		adapter: createPgCompileOnlyAdapter({ model: bounded.model }),
+	});
+	const one = (column: string, declared: string) =>
+		o.batchValues([[1], ['1']], ['k', column], ['int4', declared]);
+	const writes = {
+		insert: (column: string, declared: string) =>
+			o.insert('t').from(one(column, declared)),
+		upsert: (column: string, declared: string) =>
+			o.upsert('t').from(one(column, declared)).onConflict(['k']).doNothing(),
+	};
+
+	it.each([
+		['vc', 'varchar(3)', 'pg_catalog.varchar'],
+		['vc', 'character varying(3)', 'pg_catalog.varchar'],
+		['vc', 'pg_catalog.varchar(3)', 'pg_catalog.varchar'],
+		['vc', 'PG_CATALOG.VARCHAR(3)', 'pg_catalog.varchar'],
+		['ch', 'char(2)', 'pg_catalog.bpchar'],
+		['ch', 'character(2)', 'pg_catalog.bpchar'],
+		['ch', 'bpchar(2)', 'pg_catalog.bpchar'],
+		['ch', 'pg_catalog.bpchar(2)', 'pg_catalog.bpchar'],
+		['nc', 'nchar(2)', 'pg_catalog.bpchar'],
+		['ch', 'nchar(2)', 'pg_catalog.bpchar'],
+		['nc', 'char(2)', 'pg_catalog.bpchar'],
+		['nc', 'nchar', 'pg_catalog.bpchar'],
+		['c1', 'char', 'pg_catalog.bpchar'],
+		['c1', 'character', 'pg_catalog.bpchar'],
+		['bt', 'bit(3)', 'pg_catalog.bit'],
+		['bt', 'pg_catalog.bit(3)', 'pg_catalog.bit'],
+		['b1', 'bit', 'pg_catalog.bit'],
+		['vb', 'varbit(3)', 'pg_catalog.varbit'],
+		['vb', 'bit varying(3)', 'pg_catalog.varbit'],
+		['vb', 'pg_catalog.varbit(3)', 'pg_catalog.varbit'],
+		// The declaration decides, not the target: an unbounded column too.
+		['vu', 'varchar(3)', 'pg_catalog.varchar'],
+	])('refuses %s declared %s, naming %s', (column, declared, unbounded) => {
+		for (const write of ['insert', 'upsert'] as const)
+			expect(() => writes[write](column, declared).dump()).toThrow(
+				`Invalid ${write}: the batch column '${column}' is declared ${declared}, whose length would shorten a value before t.${column} receives it; declare it ${unbounded} to pass the value whole`,
+			);
+	});
+
+	it('reports another family as a type mismatch, not a length', () => {
+		expect(() => writes.insert('ch', 'varchar(3)').dump()).toThrow(
+			"Invalid insert: the batch column 'ch' has type varchar(3), but t.ch is char(2)",
+		);
+	});
+
+	it('casts an unbounded declaration as declared, and keeps other modifiers', () => {
+		const batch = () =>
+			o.batchValues(
+				[
+					[1],
+					['abc'],
+					['ab'],
+					['101'],
+					['101'],
+					['1.25'],
+					['2024-01-01'],
+					['[1,2,3]'],
+				],
+				['k', 'vc', 'ch', 'bt', 'vb', 'nm', 'ts', 've'],
+				[
+					'int4',
+					'varchar',
+					'bpchar',
+					'pg_catalog.bit',
+					'varbit',
+					'numeric(5,2)',
+					'timestamp(0)',
+					'vector(3)',
+				],
+			);
+		const insert =
+			'INSERT INTO t (k, vc, ch, bt, vb, nm, ts, ve) SELECT batch.k, batch.vc, batch.ch, batch.bt, batch.vb, batch.nm, batch.ts, batch.ve FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS k, pg_catalog.unnest(CAST($2 AS varchar[])) AS vc, pg_catalog.unnest(CAST($3 AS bpchar[])) AS ch, pg_catalog.unnest(CAST($4 AS pg_catalog.bit[])) AS bt, pg_catalog.unnest(CAST($5 AS varbit[])) AS vb, pg_catalog.unnest(CAST($6 AS numeric(5,2)[])) AS nm, pg_catalog.unnest(CAST($7 AS timestamp(0)[])) AS ts, pg_catalog.unnest(CAST($8 AS vector(3)[])) AS ve) AS batch';
+		expect(o.insert('t').from(batch()).dump().sql).toBe(insert);
+		expect(
+			o.upsert('t').from(batch()).onConflict(['k']).doNothing().dump().sql,
+		).toBe(`${insert} ON CONFLICT (k) DO NOTHING`);
+	});
+
+	it('keeps a declared length on a batch read', () => {
+		expect(
+			o.from(o.batchValues([['abc']], ['vc'], ['varchar(3)'])).dump().sql,
+		).toBe(
+			'SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS varchar(3)[])) AS vc) AS batch',
+		);
+	});
+});
+
+describe('batchTransportType reads identifiers as PostgreSQL does (#1280)', () => {
+	it('drops the length only for the catalog types, whatever their spelling', async () => {
+		const { batchTransportType } = await import('../db-type.js');
+		expect(
+			[
+				'varchar(3)',
+				'character varying(3)',
+				'char',
+				'character(5)',
+				'bit',
+				'bit varying(3)',
+				'pg_catalog.varchar(3)',
+				'PG_CATALOG.VARCHAR(3)',
+				'pg_catalog."varchar"(3)',
+				'"PG_CATALOG".varchar(3)',
+				'"VARCHAR"(3)',
+				'app.varchar(3)',
+				'numeric(5,2)',
+				'vector(3)',
+				'nchar(2)',
+				'nchar',
+				'varchar',
+				'bpchar',
+				'varbit',
+				'pg_catalog.varbit',
+			].map(batchTransportType),
+		).toEqual([
+			'pg_catalog.varchar',
+			'pg_catalog.varchar',
+			'pg_catalog.bpchar',
+			'pg_catalog.bpchar',
+			'pg_catalog.bit',
+			'pg_catalog.varbit',
+			'pg_catalog.varchar',
+			'pg_catalog.varchar',
+			'pg_catalog.varchar',
+			'"PG_CATALOG".varchar(3)',
+			'"VARCHAR"(3)',
+			'app.varchar(3)',
+			'numeric(5,2)',
+			'vector(3)',
+			'pg_catalog.bpchar',
+			'pg_catalog.bpchar',
+			'varchar',
+			'bpchar',
+			'varbit',
+			'pg_catalog.varbit',
+		]);
+	});
 });

@@ -67,6 +67,7 @@ import {
 	validateBatchCardinality,
 } from './compiler-utils.js';
 import {
+	batchTransportType,
 	canonicalDbTypeParts,
 	dbTypeCastTarget,
 	renderColumnDbType,
@@ -2138,15 +2139,28 @@ export function prepareBatchSelect(
 				: batchDeclared,
 			'cast',
 		);
-		if (
-			batchType.base !== targetType.base ||
-			batchType.isArray ||
-			(batchType.modifier !== undefined &&
-				batchType.modifier !== targetType.modifier)
-		)
-			throw fail(
+		const mismatch = () =>
+			fail(
 				`the batch column '${name}' has type ${batchDeclared}, but ${intent.table}.${name} is ${targetType.base}${targetType.modifier === undefined ? '' : `(${targetType.modifier})`}`,
 			);
+		if (batchType.base !== targetType.base || batchType.isArray)
+			throw mismatch();
+		// A declared length (a bare `char` or `bit` included, which means 1)
+		// would shorten a value before the target column checks it (#1280);
+		// refused before the widths are compared, so every width gets the advice.
+		const castDeclared = batchDeclared.trim().endsWith('[]')
+			? batchDeclared.trim().slice(0, -2)
+			: batchDeclared.trim();
+		const unbounded = batchTransportType(castDeclared);
+		if (unbounded !== castDeclared)
+			throw fail(
+				`the batch column '${name}' is declared ${batchDeclared}, whose length would shorten a value before ${intent.table}.${name} receives it; declare it ${unbounded} to pass the value whole`,
+			);
+		if (
+			batchType.modifier !== undefined &&
+			batchType.modifier !== targetType.modifier
+		)
+			throw mismatch();
 	});
 
 	// Geometry and transport: one row per index, every cell carried as is.
