@@ -143,8 +143,8 @@ export interface SchemaDiff {
 	readonly summary: DiffSummary;
 	/**
 	 * What the comparison consumed: the live foreign key and index each declaration matched. A pair carries the live
-	 * foreign key's catalogue facts (`liveFacts`) only in a live comparison. Absent on a hand-built diff; no decision
-	 * depends on reading it.
+	 * foreign key's catalogue facts (`liveFacts`) only in a live comparison. A live comparison's index pairs feed
+	 * converge's refusal of a declared index whose live index is not valid; a hand-built diff carries none.
 	 */
 	readonly matches?: SchemaDiffMatches;
 }

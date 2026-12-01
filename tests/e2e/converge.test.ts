@@ -279,6 +279,15 @@ function address(
 
 const indexSchemas: string[] = [];
 
+/** The refusal detail of a declared standalone index converge reads not valid (#1133). */
+function invalidIndexDetail(
+	target: string,
+	tableName: string,
+	index: string,
+): string {
+	return `converge refuses invalid index "${index}" on "${tableName}": it is not valid (indisvalid, indisready or indislive is false); when no CREATE INDEX, REINDEX or DROP INDEX CONCURRENTLY of it is in progress (pg_stat_progress_create_index shows builds and reindexes; a concurrent drop shows as a session waiting in pg_stat_activity, visible in full only to a role allowed to see other sessions, otherwise ask the operator who runs maintenance), fix what made its build fail (duplicate keys for a unique index), run DROP INDEX "${target}"."${index}" (it takes ACCESS EXCLUSIVE on the table), then run converge again, with existingTableIndexes: 'build-in-transaction' when the declared index must be rebuilt`;
+}
+
 /** A fresh schema for one index scenario; dropped with the suite. */
 async function indexSchema(): Promise<string> {
 	const name = `cidx_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
@@ -2608,7 +2617,7 @@ describe('convergePg', () => {
 		}
 	});
 
-	it('refuses to validate a managed NOT VALID foreign key it reads through the declaration scope', async () => {
+	it('validates a managed NOT VALID foreign key it created in the group once declared valid', async () => {
 		const pool = await getTestPool();
 		const parent = table('not_valid_parent', false);
 		const child = (notValid: boolean): TableIR => ({
@@ -2638,12 +2647,28 @@ describe('convergePg', () => {
 			),
 		).resolves.toMatchObject({ rows: [{ convalidated: false }] });
 
-		await expect(
-			convergePg(pool, model([parent, child(false)]), { schema }),
-		).rejects.toMatchObject({
-			refusal: 'unsupported-change',
-			detail: 'converge refuses change validate_constraint',
+		const valid = model([parent, child(false)]);
+		const checked = await convergePg(pool, valid, { schema, mode: 'check' });
+		expect(checked).toMatchObject({
+			kind: 'would-apply',
+			steps: [{ kind: 'validate_constraint' }],
 		});
+		expect(
+			(checked as { readonly steps: readonly unknown[] }).steps,
+		).toHaveLength(1);
+		await expect(convergePg(pool, valid, { schema })).resolves.toEqual({
+			kind: 'applied',
+			applied: ['validate_constraint'],
+		});
+		await expect(
+			pool.query(
+				'SELECT convalidated FROM pg_catalog.pg_constraint WHERE conrelid = $1::regclass AND contype = $2',
+				[`${schema}.not_valid_child`, 'f'],
+			),
+		).resolves.toMatchObject({ rows: [{ convalidated: true }] });
+		await expect(
+			convergePg(pool, valid, { schema, mode: 'check' }),
+		).resolves.toEqual({ kind: 'no-drift' });
 	});
 
 	it('refuses NOT ENFORCED foreign keys with one repair each, sorted by table then name', async () => {
@@ -2957,19 +2982,13 @@ describe('convergePg', () => {
 		}
 	});
 
-	it('refuses new-table children that target an existing managed table', async () => {
+	it('admits a new-table child that targets an existing managed table', async () => {
 		const pool = await getTestPool();
 		await expect(
 			convergePg(pool, model([table('managed_parent', false)]), { schema }),
 		).resolves.toMatchObject({ kind: 'applied' });
 		const desired = model([
-			{
-				...table('managed_parent', false),
-				indexes: [{ name: 'managed_parent_id_index', columns: ['id'] }],
-				checkConstraints: [
-					{ name: 'managed_parent_id_check', expression: 'id > 0' },
-				],
-			},
+			table('managed_parent', false),
 			{
 				...table('new_child', false),
 				columns: [
@@ -2990,14 +3009,21 @@ describe('convergePg', () => {
 				],
 			},
 		]);
-		await expect(convergePg(pool, desired, { schema })).rejects.toMatchObject({
-			refusal: 'unsupported-change',
+		await expect(convergePg(pool, desired, { schema })).resolves.toEqual({
+			kind: 'applied',
+			applied: [
+				'create_table',
+				'create_index',
+				'add_foreign_key',
+				'add_check_constraint',
+			],
 		});
 		await expect(
-			pool.query('SELECT pg_catalog.to_regclass($1) AS relation', [
-				`${schema}.new_child`,
-			]),
-		).resolves.toMatchObject({ rows: [{ relation: null }] });
+			pool.query(
+				'SELECT convalidated FROM pg_catalog.pg_constraint WHERE conrelid = $1::regclass AND contype = $2',
+				[`${schema}.new_child`, 'f'],
+			),
+		).resolves.toMatchObject({ rows: [{ convalidated: true }] });
 	});
 
 	it('refuses a declared unmanaged sequence', async () => {
@@ -6096,7 +6122,7 @@ describe('convergePg', () => {
 			expect(await indexEvents(removed, 'z_ix')).toEqual([]);
 		});
 
-		it('does not record or drop an invalid adopted index', async () => {
+		it('refuses an invalid adopted declared index with its repair, and does not drop an undeclared one', async () => {
 			const pool = await getTestPool();
 			const unique = {
 				name: 'idx_symbols_title_unique',
@@ -6126,9 +6152,19 @@ describe('convergePg', () => {
 				return target;
 			};
 			const declared = await invalid();
-			await expect(
-				convergePg(pool, model([symbolsTable([unique])]), { schema: declared }),
-			).resolves.toEqual({ kind: 'no-drift', applied: [] });
+			const events = await eventCount(declared);
+			for (const options of [{ mode: 'check' as const }, {}])
+				await expect(
+					Reflect.apply(convergePg, undefined, [
+						pool,
+						model([symbolsTable([unique])]),
+						{ schema: declared, ...options },
+					]),
+				).rejects.toMatchObject({
+					refusal: 'unsupported-change',
+					detail: invalidIndexDetail(declared, 'symbols', unique.name),
+				});
+			expect(await eventCount(declared)).toBe(events);
 			expect(await indexEvents(declared, unique.name)).toEqual([]);
 
 			const removed = await invalid();
@@ -6653,7 +6689,7 @@ describe('convergePg', () => {
 			expect(await liveIndexOid(late, identity.name)).not.toBeNull();
 		});
 
-		it('refuses to drop the valid twin of an invalid declared index, but not for an unrelated invalid sibling', async () => {
+		it('refuses an invalid declared index with its repair, but not one an assert owns', async () => {
 			const pool = await getTestPool();
 			const first = { name: 'a_ix', columns: ['file_id'], unique: true };
 			const second = { name: 'z_ix', columns: ['file_id'], unique: true };
@@ -6665,9 +6701,7 @@ describe('convergePg', () => {
 				convergePg(pool, model([symbolsTable([first])]), { schema: twins }),
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
-				detail: expect.stringContaining(
-					'declared index a_ix has no live index of its own name matching its definition',
-				),
+				detail: invalidIndexDetail(twins, 'symbols', 'a_ix'),
 			});
 			expect(await liveIndexOid(twins, 'z_ix')).not.toBeNull();
 
@@ -6680,7 +6714,11 @@ describe('convergePg', () => {
 				convergePg(pool, model([symbolsTable([synthetic, quiet])]), {
 					schema: siblings,
 				}),
-			).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: invalidIndexDetail(siblings, 'symbols', 'w_ix'),
+			});
+			expect(await liveIndexOid(siblings, bodyHash.name)).not.toBeNull();
 
 			const owned = await createdSymbols([synthetic, bodyHash, quiet]);
 			await pool.query(
@@ -8237,12 +8275,6 @@ describe('convergePg', () => {
 					undefined,
 				],
 				[
-					'it is not valid (indisvalid, indisready or indislive is false)',
-					titled,
-					`REINDEX INDEX CONCURRENTLY "$SCHEMA".${titled.name}; UPDATE pg_catalog.pg_index SET indisvalid = false WHERE indexrelid = '"$SCHEMA".${titled.name}'::regclass`,
-					undefined,
-				],
-				[
 					'its recorded projection is incomplete',
 					titled,
 					`REINDEX INDEX CONCURRENTLY "$SCHEMA".${titled.name}`,
@@ -8275,6 +8307,46 @@ describe('convergePg', () => {
 					expect(await indexEvents(target, titled.name)).toEqual(before);
 				},
 			);
+
+			it('refuses a stale declared index that is not valid with its repair, then converges after it', async () => {
+				const target = await createdSymbols([titled]);
+				const pool = await getTestPool();
+				await pool.query(
+					`REINDEX INDEX CONCURRENTLY "${target}".${titled.name}`,
+				);
+				await pool.query(
+					`UPDATE pg_catalog.pg_index SET indisvalid = false WHERE indexrelid = '"${target}".${titled.name}'::regclass`,
+				);
+				const before = await indexEvents(target, titled.name);
+				const error = await convergePg(pool, model([symbolsTable([titled])]), {
+					schema: target,
+				}).then(
+					(result) => result,
+					(caught: unknown) => caught,
+				);
+				expect(error).toMatchObject({
+					refusal: 'unsupported-change',
+					detail: invalidIndexDetail(target, 'symbols', titled.name),
+				});
+				expect(JSON.stringify(error)).not.toContain('unprovedIndexes');
+				expect(await indexEvents(target, titled.name)).toEqual(before);
+				await pool.query(`DROP INDEX "${target}"."${titled.name}"`);
+				await expect(
+					convergePg(pool, model([symbolsTable([titled])]), {
+						schema: target,
+						existingTableIndexes: 'build-in-transaction',
+					}),
+				).resolves.toMatchObject({
+					kind: 'applied',
+					applied: ['create_index'],
+				});
+				await expect(
+					convergePg(pool, model([symbolsTable([titled])]), {
+						schema: target,
+						mode: 'check',
+					}),
+				).resolves.toEqual({ kind: 'no-drift' });
+			});
 
 			it('lists a reindexed index whose declaration cannot be built as unproved', async () => {
 				const target = await createdSymbols([titled]);
@@ -8585,6 +8657,2604 @@ describe('convergePg', () => {
 				expect(await eventCount(target)).toBe(events);
 				expect(await reservationCount(target)).toBe(0);
 			});
+		});
+	});
+
+	describe('existing tables (#1133, #1146)', () => {
+		const buildOption = {
+			existingTableIndexes: 'build-in-transaction',
+		} as const;
+		const intColumn = (name: string, nullable = false) => ({
+			name,
+			type: 'integer' as const,
+			nullable,
+		});
+		const textColumn = (name: string, nullable = false) => ({
+			name,
+			type: 'string' as const,
+			nullable,
+		});
+		const parentTable = (indexes: TableIR['indexes'] = []): TableIR => ({
+			name: 'parent',
+			columns: [intColumn('id'), textColumn('code', true)],
+			primaryKey: 'id',
+			foreignKeys: [],
+			indexes,
+		});
+		const fkTo = (
+			column: string,
+			referenced: string,
+			extra: Partial<TableIR['foreignKeys'][number]> = {},
+		): TableIR['foreignKeys'][number] => ({
+			columns: [column],
+			references: { table: referenced, columns: ['id'] },
+			...extra,
+		});
+		const childTable = (
+			foreignKeys: TableIR['foreignKeys'] = [],
+			indexes: TableIR['indexes'] = [
+				{ name: 'child_parent_id_index', columns: ['parent_id'] },
+			],
+			name = 'child',
+		): TableIR => ({
+			name,
+			columns: [intColumn('id'), intColumn('parent_id', true)],
+			primaryKey: 'id',
+			foreignKeys,
+			indexes,
+		});
+
+		/** A fresh schema whose tables converge created and manages. */
+		async function managedTables(tables: readonly TableIR[]): Promise<string> {
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			await expect(
+				convergePg(pool, model(tables), {
+					schema: target,
+					initialize: 'pristine',
+				}),
+			).resolves.toMatchObject({ kind: 'applied' });
+			return target;
+		}
+
+		async function refusalOf(
+			call: Promise<unknown>,
+		): Promise<PgConvergeRefusalError> {
+			const outcome = await call.then(
+				(result) => ({ result }),
+				(error: unknown) => ({ error }),
+			);
+			if (!('error' in outcome))
+				throw new Error(
+					`expected a refusal, got ${JSON.stringify(outcome.result)}`,
+				);
+			expect(outcome.error).toBeInstanceOf(PgConvergeRefusalError);
+			return outcome.error as PgConvergeRefusalError;
+		}
+
+		async function foreignKeys(target: string): Promise<
+			readonly {
+				readonly table: string;
+				readonly name: string;
+				readonly valid: boolean;
+			}[]
+		> {
+			const pool = await getTestPool();
+			return (
+				await pool.query<{ table: string; name: string; valid: boolean }>(
+					`SELECT relation.relname AS table, constraint_item.conname AS name, constraint_item.convalidated AS valid
+					   FROM pg_catalog.pg_constraint constraint_item
+					   JOIN pg_catalog.pg_class relation ON relation.oid = constraint_item.conrelid
+					   JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace
+					  WHERE namespace.nspname = $1 AND constraint_item.contype = 'f' AND relation.relname NOT LIKE 'dbsp\\_%'
+					  ORDER BY 1, 2`,
+					[target],
+				)
+			).rows;
+		}
+
+		async function indexDefinition(
+			target: string,
+			name: string,
+		): Promise<
+			{ readonly definition: string; readonly valid: boolean } | undefined
+		> {
+			const pool = await getTestPool();
+			return (
+				await pool.query<{ definition: string; valid: boolean }>(
+					`SELECT pg_catalog.pg_get_indexdef(index_item.indexrelid) AS definition, index_item.indisvalid AS valid
+					   FROM pg_catalog.pg_index index_item
+					  WHERE index_item.indexrelid = pg_catalog.to_regclass(format('%I.%I', $1::text, $2::text))`,
+					[target, name],
+				)
+			).rows[0];
+		}
+
+		async function projectsManaged(
+			target: string,
+			kind: LedgerAddress['kind'],
+			name: string,
+			parentName?: string,
+		): Promise<boolean> {
+			const pool = await getTestPool();
+			const databaseId = await database();
+			const base = {
+				scope: 'schema' as const,
+				engine: 'postgresql',
+				database: databaseId,
+				schema: target,
+			};
+			const chain = await readPgLedgerAddressChain(
+				pool,
+				{ scope: 'schema', schema: target },
+				{
+					...base,
+					kind,
+					name,
+					...(parentName === undefined
+						? {}
+						: {
+								parent: { ...base, kind: 'table' as const, name: parentName },
+							}),
+				},
+			);
+			const state = projectLedgerChain(chain);
+			return (
+				state.kind === 'projected-ledger-chain' &&
+				state.stableState === 'managed'
+			);
+		}
+
+		const stepKinds = (result: unknown) =>
+			(
+				result as { readonly steps: readonly { readonly kind: string }[] }
+			).steps.map(({ kind }) => kind);
+		type PlannedStep = {
+			readonly stepKey: string;
+			readonly kind: string;
+			readonly dependencyOrder: readonly string[];
+		};
+		const plannedSteps = (result: unknown) =>
+			(result as { readonly steps: readonly PlannedStep[] }).steps;
+
+		it('I1 / no option: refuses an index on an existing table and adds nothing', async () => {
+			const target = await managedTables([parentTable()]);
+			const pool = await getTestPool();
+			await pool.query(`INSERT INTO "${target}".parent VALUES (1, 'a')`);
+			const desired = model([
+				{
+					...parentTable([
+						{
+							name: 'parent_extra_index',
+							columns: ['extra'],
+							where: 'extra IS NOT NULL',
+						},
+					]),
+					columns: [...parentTable().columns, intColumn('extra', true)],
+				},
+			]);
+			for (const options of [{}, { existingTableIndexes: 'refuse' as const }])
+				await expect(
+					convergePg(pool, desired, { schema: target, ...options }),
+				).rejects.toMatchObject({
+					refusal: 'unsupported-change',
+					detail: 'converge refuses change create_index',
+				});
+			expect(
+				(
+					await pool.query(
+						'SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 AND column_name = $3',
+						[target, 'parent', 'extra'],
+					)
+				).rowCount,
+			).toBe(0);
+		});
+
+		it('I1 / option: builds a declared index on an existing table through the exported entry', async () => {
+			const target = await managedTables([parentTable()]);
+			const pool = await getTestPool();
+			await pool.query(`INSERT INTO "${target}".parent VALUES (1, 'a')`);
+			const tables = [
+				{
+					...parentTable([
+						{
+							name: 'parent_extra_index',
+							columns: ['extra'],
+							where: 'extra IS NOT NULL',
+						},
+					]),
+					columns: [...parentTable().columns, intColumn('extra', true)],
+				},
+			];
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				model: model(tables),
+				schema: target,
+			});
+			const checked = await convertPhysicalCheck(pool, physical);
+			expect(checked.kind).toBe('would-apply');
+			expect(stepKinds(checked)).toEqual(['add_column', 'create_index']);
+			await expect(
+				convergePhysicalPg(pool, physical, buildOption),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['add_column', 'create_index'],
+			});
+			await expect(
+				indexDefinition(target, 'parent_extra_index'),
+			).resolves.toEqual({
+				definition: `CREATE INDEX parent_extra_index ON ${target}.parent USING btree (extra) WHERE (extra IS NOT NULL)`,
+				valid: true,
+			});
+			await expect(
+				projectsManaged(target, 'index', 'parent_extra_index', 'parent'),
+			).resolves.toBe(true);
+			await expect(
+				convergePhysicalPg(pool, physical, { mode: 'check' }),
+			).resolves.toEqual({ kind: 'no-drift' });
+
+			async function convertPhysicalCheck(
+				currentPool: pg.Pool,
+				snapshot: typeof physical,
+			) {
+				return convergePhysicalPg(currentPool, snapshot, {
+					mode: 'check',
+					...buildOption,
+				});
+			}
+		});
+
+		it('I2: a unique index over duplicate rows fails its step and leaves nothing, each time', async () => {
+			const target = await managedTables([parentTable()]);
+			const pool = await getTestPool();
+			await pool.query(
+				`INSERT INTO "${target}".parent VALUES (1, 'same'), (2, 'same')`,
+			);
+			const desired = model([
+				parentTable([
+					{ name: 'parent_code_unique', columns: ['code'], unique: true },
+				]),
+			]);
+			for (let attempt = 0; attempt < 2; attempt += 1) {
+				const error = await refusalOf(
+					convergePg(pool, desired, { schema: target, ...buildOption }),
+				);
+				expect(error.refusal).toBe('execution-refused');
+				expect(error.detail).toContain('could not create unique index');
+				await expect(
+					liveIndexOid(target, 'parent_code_unique'),
+				).resolves.toBeNull();
+			}
+		});
+
+		it('I3: a changed definition of a managed index stays refused under the option', async () => {
+			const target = await managedTables([
+				parentTable([{ name: 'parent_code_index', columns: ['code'] }]),
+			]);
+			const pool = await getTestPool();
+			const before = await liveIndexOid(target, 'parent_code_index');
+			await expect(
+				convergePg(
+					pool,
+					model([
+						parentTable([
+							{ name: 'parent_code_index', columns: ['code', 'id'] },
+						]),
+					]),
+					{ schema: target, ...buildOption },
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses drop_index parent_code_index on parent: the model declares parent_code_index',
+			});
+			await expect(liveIndexOid(target, 'parent_code_index')).resolves.toBe(
+				before,
+			);
+		});
+
+		it('I4: refuses an index on an existing partitioned table and builds nothing', async () => {
+			const partitioned: TableIR = {
+				name: 'events',
+				columns: [intColumn('id'), intColumn('kind', true)],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [],
+				partition: { strategy: 'RANGE', columns: ['id'] },
+			};
+			const target = await managedTables([partitioned]);
+			const pool = await getTestPool();
+			await expect(
+				convergePg(
+					pool,
+					model([
+						{
+							...partitioned,
+							indexes: [{ name: 'events_kind_index', columns: ['kind'] }],
+						},
+					]),
+					{ schema: target, ...buildOption },
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses create_index events_kind_index on partitioned table events',
+			});
+			await expect(
+				liveIndexOid(target, 'events_kind_index'),
+			).resolves.toBeNull();
+		});
+
+		it('I5: refuses an expression index on an existing table and builds nothing', async () => {
+			const target = await managedTables([parentTable()]);
+			const pool = await getTestPool();
+			await expect(
+				convergePg(
+					pool,
+					model([
+						parentTable([
+							{
+								name: 'parent_lower_code',
+								columns: [],
+								expressions: ['lower(code)'],
+							},
+						]),
+					]),
+					{ schema: target, ...buildOption },
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses create_index parent_lower_code on parent: an index on an expression cannot be added to an existing table',
+			});
+			await expect(
+				liveIndexOid(target, 'parent_lower_code'),
+			).resolves.toBeNull();
+		});
+
+		it('I6: refuses a rename and redefinition of a managed unique index before any step', async () => {
+			const users = (indexes: TableIR['indexes']): TableIR => ({
+				name: 'users',
+				columns: [
+					intColumn('id'),
+					textColumn('email', true),
+					textColumn('login', true),
+				],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes,
+			});
+			const target = await managedTables([
+				users([{ name: 'a_ix', columns: ['email'], unique: true }]),
+			]);
+			const pool = await getTestPool();
+			const before = await liveIndexOid(target, 'a_ix');
+			const events = await eventCount(target);
+			await expect(
+				convergePg(
+					pool,
+					model([users([{ name: 'b_ix', columns: ['login'], unique: true }])]),
+					{ schema: target, ...buildOption },
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses create_index b_ix on users: the same call drops index a_ix; declare the new index under its own name while keeping the old one, and remove the old one in a later call once the new one is built',
+			});
+			await expect(liveIndexOid(target, 'a_ix')).resolves.toBe(before);
+			await expect(liveIndexOid(target, 'b_ix')).resolves.toBeNull();
+			expect(await eventCount(target)).toBe(events);
+			// A drop on another table does not refuse the build.
+			const other = await managedTables([
+				users([{ name: 'a_ix', columns: ['email'], unique: true }]),
+				parentTable([{ name: 'parent_code_index', columns: ['code'] }]),
+			]);
+			await expect(
+				convergePg(
+					pool,
+					model([
+						users([
+							{ name: 'a_ix', columns: ['email'], unique: true },
+							{ name: 'b_ix', columns: ['login'], unique: true },
+						]),
+						parentTable(),
+					]),
+					{ schema: other, ...buildOption },
+				),
+			).resolves.toMatchObject({ kind: 'applied' });
+			await expect(liveIndexOid(other, 'b_ix')).resolves.not.toBeNull();
+			await expect(
+				liveIndexOid(other, 'parent_code_index'),
+			).resolves.toBeNull();
+		});
+
+		it('I6 / name already held: a declared index whose name a live index holds with another definition refuses', async () => {
+			const pool = await getTestPool();
+			// Twins: z_ix answers a_ix's declaration, so the comparison plans z_ix again.
+			const twins = [
+				parentTable([
+					{ name: 'a_ix', columns: ['code'] },
+					{ name: 'z_ix', columns: ['code'] },
+				]),
+			];
+			const twinSchema = await managedTables(twins);
+			await pool.query(`DROP INDEX "${twinSchema}".a_ix`);
+			const zBefore = await liveIndexOid(twinSchema, 'z_ix');
+			await expect(
+				convergePg(pool, model(twins), {
+					schema: twinSchema,
+					...buildOption,
+				}),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses create_index z_ix on parent: a relation of that name already exists; drop it or rename the declaration first',
+			});
+			await expect(liveIndexOid(twinSchema, 'a_ix')).resolves.toBeNull();
+			await expect(liveIndexOid(twinSchema, 'z_ix')).resolves.toBe(zBefore);
+			// The advised DROP INDEX lets converge build both twins.
+			await pool.query(`DROP INDEX "${twinSchema}".z_ix`);
+			await expect(
+				convergePg(pool, model(twins), { schema: twinSchema, ...buildOption }),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['create_index', 'create_index'],
+			});
+			await expect(
+				convergePg(pool, model(twins), { schema: twinSchema, mode: 'check' }),
+			).resolves.toEqual({ kind: 'no-drift' });
+			// A redeclared index kept by the foreign-key exemption under its old definition.
+			const covered = (indexes: TableIR['indexes']): TableIR => ({
+				...childTable([fkTo('parent_id', 'parent')], indexes),
+				columns: [
+					intColumn('id'),
+					intColumn('parent_id', true),
+					intColumn('code', true),
+				],
+			});
+			const choice = await managedTables([
+				parentTable(),
+				covered([
+					{ name: 'ix_choice', columns: ['parent_id'] },
+					{ name: 'ix_cover', columns: ['parent_id', 'code'] },
+				]),
+			]);
+			const choiceBefore = await liveIndexOid(choice, 'ix_choice');
+			await expect(
+				convergePg(
+					pool,
+					model([
+						parentTable(),
+						covered([
+							{ name: 'ix_choice', columns: ['code'] },
+							{ name: 'ix_cover', columns: ['parent_id', 'code'] },
+						]),
+					]),
+					{ schema: choice, ...buildOption },
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses create_index ix_choice on child: a relation of that name already exists; drop it or rename the declaration first',
+			});
+			await expect(liveIndexOid(choice, 'ix_choice')).resolves.toBe(
+				choiceBefore,
+			);
+			// A name another table's index holds in the schema refuses before the column addition.
+			const elsewhere = await managedTables([parentTable(), childTable()]);
+			await pool.query(
+				`CREATE TABLE "${elsewhere}".undeclared (id integer); CREATE INDEX parent_extra_index ON "${elsewhere}".undeclared (id)`,
+			);
+			await expect(
+				convergePg(
+					pool,
+					model([
+						{
+							...parentTable([
+								{ name: 'parent_extra_index', columns: ['extra'] },
+							]),
+							columns: [...parentTable().columns, intColumn('extra', true)],
+						},
+						childTable(),
+					]),
+					{ schema: elsewhere, ...buildOption },
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses create_index parent_extra_index on parent: a relation of that name already exists; drop it or rename the declaration first',
+			});
+			expect(
+				(
+					await pool.query(
+						'SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 AND column_name = $3',
+						[elsewhere, 'parent', 'extra'],
+					)
+				).rowCount,
+			).toBe(0);
+		});
+
+		it('F1 / split: adds a foreign key on existing tables NOT VALID, then validates it', async () => {
+			const target = await managedTables([parentTable(), childTable()]);
+			const pool = await getTestPool();
+			await pool.query(
+				`INSERT INTO "${target}".parent VALUES (1, 'a'); INSERT INTO "${target}".child VALUES (1, 1), (2, NULL)`,
+			);
+			const desired = model([
+				parentTable(),
+				childTable([fkTo('parent_id', 'parent')]),
+			]);
+			const checked = await convergePg(pool, desired, {
+				schema: target,
+				mode: 'check',
+			});
+			const steps = plannedSteps(checked);
+			expect(steps.map(({ kind }) => kind)).toEqual([
+				'add_foreign_key',
+				'validate_constraint',
+			]);
+			expect(steps[1]?.dependencyOrder).toEqual([steps[0]?.stepKey]);
+			await expect(
+				convergePg(pool, desired, { schema: target }),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['add_foreign_key', 'validate_constraint'],
+			});
+			const [constraint] = await foreignKeys(target);
+			expect(constraint).toMatchObject({ table: 'child', valid: true });
+			await expect(
+				convergePg(pool, desired, { schema: target, mode: 'check' }),
+			).resolves.toEqual({ kind: 'no-drift' });
+		});
+
+		it('F2 / orphan and retry: leaves the constraint NOT VALID and validates it once fixed', async () => {
+			const target = await managedTables([parentTable(), childTable()]);
+			const pool = await getTestPool();
+			await pool.query(
+				`INSERT INTO "${target}".parent VALUES (1, 'a'); INSERT INTO "${target}".child VALUES (1, 99)`,
+			);
+			const desired = model([
+				parentTable(),
+				childTable([fkTo('parent_id', 'parent')]),
+			]);
+			const result = await convergePg(pool, desired, { schema: target });
+			expect(result).toMatchObject({
+				kind: 'partially-applied',
+				completedStepKeys: ['converge:0'],
+				notStartedStepKeys: ['converge:1'],
+			});
+			expect((result as { readonly detail: string }).detail).toContain(
+				'fk_child_parent_id',
+			);
+			await expect(foreignKeys(target)).resolves.toEqual([
+				{ table: 'child', name: 'fk_child_parent_id', valid: false },
+			]);
+			await expect(
+				pool.query(`INSERT INTO "${target}".child VALUES (2, 98)`),
+			).rejects.toMatchObject({ code: '23503' });
+			expect(
+				stepKinds(
+					await convergePg(pool, desired, { schema: target, mode: 'check' }),
+				),
+			).toEqual(['validate_constraint']);
+			await pool.query(`DELETE FROM "${target}".child WHERE parent_id = 99`);
+			await expect(
+				convergePg(pool, desired, { schema: target }),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['validate_constraint'],
+			});
+			await expect(
+				convergePg(pool, desired, { schema: target, mode: 'check' }),
+			).resolves.toEqual({ kind: 'no-drift' });
+		});
+
+		it('F2 / second foreign key: a failed validation leaves the other addition committed', async () => {
+			const other = childTable(
+				[],
+				[{ name: 'other_parent_id_index', columns: ['parent_id'] }],
+				'other',
+			);
+			const target = await managedTables([parentTable(), childTable(), other]);
+			const pool = await getTestPool();
+			await pool.query(
+				`INSERT INTO "${target}".parent VALUES (1, 'a'); INSERT INTO "${target}".child VALUES (1, 99); INSERT INTO "${target}".other VALUES (1, 1)`,
+			);
+			const desired = model([
+				parentTable(),
+				childTable([fkTo('parent_id', 'parent')]),
+				{ ...other, foreignKeys: [fkTo('parent_id', 'parent')] },
+			]);
+			const checked = await convergePg(pool, desired, {
+				schema: target,
+				mode: 'check',
+			});
+			expect(stepKinds(checked)).toEqual([
+				'add_foreign_key',
+				'add_foreign_key',
+				'validate_constraint',
+				'validate_constraint',
+			]);
+			await expect(
+				convergePg(pool, desired, { schema: target }),
+			).resolves.toMatchObject({
+				kind: 'partially-applied',
+				completedStepKeys: ['converge:0', 'converge:1'],
+				notStartedStepKeys: ['converge:2', 'converge:3'],
+			});
+			await expect(foreignKeys(target)).resolves.toEqual([
+				{ table: 'child', name: 'fk_child_parent_id', valid: false },
+				{ table: 'other', name: 'fk_other_parent_id', valid: false },
+			]);
+		});
+
+		it('F3 / declared index rule: refuses a foreign key on an existing table without a declared index', async () => {
+			const target = await managedTables([parentTable(), childTable([], [])]);
+			const pool = await getTestPool();
+			await expect(
+				convergePg(
+					pool,
+					model([parentTable(), childTable([fkTo('parent_id', 'parent')], [])]),
+					{ schema: target },
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses fresh foreign keys without a declared foreign key index: child.parent_id; declare a single-column index on each listed column, or a primary key or btree index (non-partial, without expressions) whose first column is that column',
+			});
+			await expect(foreignKeys(target)).resolves.toEqual([]);
+		});
+
+		it('F3 / partial index admitted: a declared single-column partial index admits the foreign key', async () => {
+			const partial = [
+				{
+					name: 'child_parent_id_partial',
+					columns: ['parent_id'],
+					where: 'parent_id IS NOT NULL',
+				},
+			];
+			const target = await managedTables([
+				parentTable(),
+				childTable([], partial),
+			]);
+			const pool = await getTestPool();
+			await expect(
+				convergePg(
+					pool,
+					model([
+						parentTable(),
+						childTable([fkTo('parent_id', 'parent')], partial),
+					]),
+					{ schema: target },
+				),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['add_foreign_key', 'validate_constraint'],
+			});
+		});
+
+		it('F3 / owned referencing index: an index an after-generated-ddl assert owns admits the foreign key', async () => {
+			const owned = [{ name: 'child_parent_id_owned', columns: ['parent_id'] }];
+			const target = await managedTables([parentTable(), childTable([], [])]);
+			const pool = await getTestPool();
+			const step = {
+				kind: 'assert' as const,
+				id: 'child-parent-index',
+				digest: 'v1',
+				phase: 'after-generated-ddl' as const,
+				owns: { indexes: [{ table: 'child', name: 'child_parent_id_owned' }] },
+				inspect: async () => 'healthy' as const,
+				apply: async () => undefined,
+			};
+			await expect(
+				convergePg(
+					pool,
+					model([
+						parentTable(),
+						childTable([fkTo('parent_id', 'parent')], owned),
+					]),
+					{ schema: target, steps: [step] },
+				),
+			).resolves.toMatchObject({
+				kind: 'applied',
+				applied: expect.arrayContaining([
+					'add_foreign_key',
+					'validate_constraint',
+				]),
+			});
+		});
+
+		it('F3 / created source automatic index: a created table referencing an existing one gets its automatic index', async () => {
+			const target = await managedTables([parentTable()]);
+			const pool = await getTestPool();
+			await expect(
+				convergePg(
+					pool,
+					model([parentTable(), childTable([fkTo('parent_id', 'parent')], [])]),
+					{ schema: target },
+				),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['create_table', 'add_foreign_key'],
+			});
+			const indexes = (
+				await pool.query<{ readonly definition: string }>(
+					'SELECT indexdef AS definition FROM pg_catalog.pg_indexes WHERE schemaname = $1 AND tablename = $2 ORDER BY indexname',
+					[target, 'child'],
+				)
+			).rows.map(({ definition }) => definition);
+			expect(indexes).toContain(
+				`CREATE INDEX idx_child_parent_id ON ${target}.child USING btree (parent_id)`,
+			);
+		});
+
+		it('F4 / declared notValid: adds the foreign key alone and leaves it NOT VALID', async () => {
+			const target = await managedTables([parentTable(), childTable()]);
+			const pool = await getTestPool();
+			const desired = model([
+				parentTable(),
+				childTable([fkTo('parent_id', 'parent', { notValid: true })]),
+			]);
+			await expect(
+				convergePg(pool, desired, { schema: target }),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['add_foreign_key'],
+			});
+			await expect(foreignKeys(target)).resolves.toEqual([
+				{ table: 'child', name: 'fk_child_parent_id', valid: false },
+			]);
+			await expect(
+				convergePg(pool, desired, { schema: target, mode: 'check' }),
+			).resolves.toEqual({ kind: 'no-drift' });
+		});
+
+		it('F4 / constraint name held: a foreign key under a name a constraint of the table holds refuses', async () => {
+			const pool = await getTestPool();
+			const parent: TableIR = {
+				name: 'parent',
+				columns: [intColumn('id')],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [],
+			};
+			const child = (foreignKeys: TableIR['foreignKeys']): TableIR => ({
+				name: 'child',
+				columns: [intColumn('id'), intColumn('a', true), intColumn('b', true)],
+				primaryKey: 'id',
+				foreignKeys,
+				indexes: [
+					{ name: 'child_a_index', columns: ['a'] },
+					{ name: 'child_b_index', columns: ['b'] },
+				],
+			});
+			// Physical names: the logical snapshot's names, with the foreign keys renamed as declared.
+			const physical = (
+				target: string,
+				foreignKeys: TableIR['foreignKeys'],
+			) => {
+				const logical = createPgPhysicalModel({
+					mode: 'logical',
+					schema: target,
+					model: model([parent, child(foreignKeys)]),
+				});
+				const tables = [...logical.model.tables.values()].map((table) =>
+					table.name !== 'child'
+						? table
+						: {
+								...table,
+								foreignKeys: table.foreignKeys.map((foreignKey) => {
+									const name = foreignKeys.find(
+										(declared) => declared.columns[0] === foreignKey.columns[0],
+									)?.name;
+									return name === undefined
+										? foreignKey
+										: { ...foreignKey, name };
+								}),
+							},
+				);
+				return createPgPhysicalModel({
+					mode: 'physical',
+					schema: target,
+					model: model(tables),
+				});
+			};
+			const target = await indexSchema();
+			await expect(
+				convergePhysicalPg(
+					pool,
+					physical(target, [
+						{
+							name: 'fk_x',
+							columns: ['a'],
+							references: { table: 'parent', columns: ['id'] },
+						},
+					]),
+					{ initialize: 'pristine' },
+				),
+			).resolves.toMatchObject({ kind: 'applied' });
+			await expect(
+				convergePhysicalPg(
+					pool,
+					physical(target, [
+						{
+							name: 'fk_y',
+							columns: ['a'],
+							references: { table: 'parent', columns: ['id'] },
+						},
+						{
+							name: 'fk_x',
+							columns: ['b'],
+							references: { table: 'parent', columns: ['id'] },
+							notValid: true,
+						},
+					]),
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses add_foreign_key fk_x on child: a constraint of that name already exists; drop it or rename the declaration first',
+			});
+			await expect(foreignKeys(target)).resolves.toEqual([
+				{ table: 'child', name: 'fk_x', valid: true },
+			]);
+		});
+
+		it('A1 / converge retry: validates a managed NOT VALID foreign key once declared valid', async () => {
+			const target = await managedTables([parentTable(), childTable()]);
+			const pool = await getTestPool();
+			await expect(
+				convergePg(
+					pool,
+					model([
+						parentTable(),
+						childTable([fkTo('parent_id', 'parent', { notValid: true })]),
+					]),
+					{ schema: target },
+				),
+			).resolves.toEqual({ kind: 'applied', applied: ['add_foreign_key'] });
+			const desired = model([
+				parentTable(),
+				childTable([fkTo('parent_id', 'parent')]),
+			]);
+			expect(
+				stepKinds(
+					await convergePg(pool, desired, { schema: target, mode: 'check' }),
+				),
+			).toEqual(['validate_constraint']);
+			await expect(
+				convergePg(pool, desired, { schema: target }),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['validate_constraint'],
+			});
+			await expect(foreignKeys(target)).resolves.toEqual([
+				{ table: 'child', name: 'fk_child_parent_id', valid: true },
+			]);
+			await expect(
+				convergePg(pool, desired, { schema: target, mode: 'check' }),
+			).resolves.toEqual({ kind: 'no-drift' });
+		});
+
+		it('F5 / to a created table: plans the created table, the dependent addition and its validation', async () => {
+			const owners: TableIR = {
+				name: 'owners',
+				columns: [intColumn('id')],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [],
+			};
+			const target = await managedTables([childTable()]);
+			const pool = await getTestPool();
+			const desired = model([
+				owners,
+				childTable([fkTo('parent_id', 'owners')]),
+			]);
+			const steps = plannedSteps(
+				await convergePg(pool, desired, { schema: target, mode: 'check' }),
+			);
+			expect(steps.map(({ kind }) => kind)).toEqual([
+				'create_table',
+				'add_foreign_key',
+				'validate_constraint',
+			]);
+			expect(steps[1]?.dependencyOrder).toEqual([steps[0]?.stepKey]);
+			expect(steps[2]?.dependencyOrder).toEqual([steps[1]?.stepKey]);
+			await expect(
+				convergePg(pool, desired, { schema: target }),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['create_table', 'add_foreign_key', 'validate_constraint'],
+			});
+		});
+
+		it('F5 / created unique key: the split addition depends on the unique index its created target builds', async () => {
+			const owners: TableIR = {
+				name: 'owners',
+				columns: [intColumn('id'), intColumn('code')],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [
+					{ name: 'owners_code_unique', columns: ['code'], unique: true },
+				],
+			};
+			const target = await managedTables([childTable()]);
+			const pool = await getTestPool();
+			const desired = model([
+				owners,
+				childTable([
+					{
+						columns: ['parent_id'],
+						references: { table: 'owners', columns: ['code'] },
+					},
+				]),
+			]);
+			const steps = plannedSteps(
+				await convergePg(pool, desired, { schema: target, mode: 'check' }),
+			);
+			expect(steps.map(({ kind }) => kind)).toEqual([
+				'create_table',
+				'create_index',
+				'add_foreign_key',
+				'validate_constraint',
+			]);
+			expect([...(steps[2]?.dependencyOrder ?? [])].sort()).toEqual(
+				[steps[0]?.stepKey, steps[1]?.stepKey].sort(),
+			);
+		});
+
+		it('F7 / referenced key: refuses a foreign key to columns of an existing table that are not a key', async () => {
+			const target = await managedTables([parentTable(), childTable()]);
+			const pool = await getTestPool();
+			await expect(
+				convergePg(
+					pool,
+					model([
+						parentTable(),
+						childTable([
+							{
+								columns: ['parent_id'],
+								references: { table: 'parent', columns: ['code'] },
+							},
+						]),
+					]),
+					{ schema: target },
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses fresh foreign key fk_child_parent_id: referenced columns parent(code) have no declared qualifying unique key',
+			});
+		});
+
+		it('F8 / order: builds the referenced unique index before the created tables, which depend on it', async () => {
+			const target = await managedTables([parentTable()]);
+			const pool = await getTestPool();
+			const desired = model([
+				parentTable([
+					{ name: 'parent_code_unique', columns: ['code'], unique: true },
+				]),
+				{
+					...childTable(
+						[
+							{
+								columns: ['parent_code'],
+								references: { table: 'parent', columns: ['code'] },
+							},
+						],
+						[{ name: 'child_parent_code_index', columns: ['parent_code'] }],
+					),
+					columns: [intColumn('id'), textColumn('parent_code', true)],
+				},
+			]);
+			const steps = plannedSteps(
+				await convergePg(pool, desired, {
+					schema: target,
+					mode: 'check',
+					...buildOption,
+				}),
+			);
+			expect(steps.map(({ kind }) => kind)).toEqual([
+				'create_index',
+				'create_table',
+				'create_index',
+				'add_foreign_key',
+			]);
+			expect(steps[3]?.dependencyOrder).toContain(steps[0]?.stepKey);
+			// The moved index commits before the group: a failed group keeps it.
+			const failing = await managedTables([parentTable()]);
+			await pool.query(
+				`CREATE VIEW "${failing}".child_parent_code_index AS SELECT 1 AS one`,
+			);
+			await expect(
+				convergePg(pool, desired, { schema: failing, ...buildOption }),
+			).resolves.toMatchObject({
+				kind: 'partially-applied',
+				completedStepKeys: ['converge:0'],
+			});
+			await expect(
+				liveIndexOid(failing, 'parent_code_unique'),
+			).resolves.not.toBeNull();
+			await expect(liveIndexOid(failing, 'child')).resolves.toBeNull();
+			await expect(
+				convergePg(pool, desired, { schema: target, ...buildOption }),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: [
+					'create_index',
+					'create_table',
+					'create_index',
+					'add_foreign_key',
+				],
+			});
+		});
+
+		it('F8 / transitive move: moves the key index with the columns it needs, and nothing else', async () => {
+			const base: TableIR = {
+				name: 'parent',
+				columns: [intColumn('id')],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [],
+			};
+			const target = await managedTables([base]);
+			const pool = await getTestPool();
+			const desired = model([
+				{
+					...base,
+					columns: [
+						intColumn('id'),
+						textColumn('code', true),
+						textColumn('label', true),
+						textColumn('extra', true),
+					],
+					indexes: [
+						{
+							name: 'parent_code_unique',
+							columns: ['code'],
+							unique: true,
+							include: ['label'],
+						},
+					],
+				},
+				{
+					...childTable(
+						[
+							{
+								columns: ['parent_code'],
+								references: { table: 'parent', columns: ['code'] },
+							},
+						],
+						[{ name: 'child_parent_code_index', columns: ['parent_code'] }],
+					),
+					columns: [intColumn('id'), textColumn('parent_code', true)],
+				},
+			]);
+			const checked = await convergePg(pool, desired, {
+				schema: target,
+				mode: 'check',
+				...buildOption,
+			});
+			expect(
+				(
+					checked as {
+						readonly steps: readonly {
+							readonly kind: string;
+							readonly details: string;
+						}[];
+					}
+				).steps.map(({ kind, details }) => `${kind}:${details}`),
+			).toEqual([
+				expect.stringMatching(/^add_column:.*code/),
+				expect.stringMatching(/^add_column:.*label/),
+				expect.stringMatching(/^create_index:/),
+				expect.stringMatching(/^create_table:/),
+				expect.stringMatching(/^create_index:/),
+				expect.stringMatching(/^add_foreign_key:/),
+				expect.stringMatching(/^add_column:.*extra/),
+			]);
+			// The moved columns and index commit before the group; the independent column waits.
+			const failing = await managedTables([base]);
+			await pool.query(
+				`CREATE VIEW "${failing}".child_parent_code_index AS SELECT 1 AS one`,
+			);
+			await expect(
+				convergePg(pool, desired, { schema: failing, ...buildOption }),
+			).resolves.toMatchObject({
+				kind: 'partially-applied',
+				completedStepKeys: ['converge:0', 'converge:1', 'converge:2'],
+			});
+			await expect(
+				pool.query(
+					'SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position',
+					[failing, 'parent'],
+				),
+			).resolves.toMatchObject({
+				rows: [
+					{ column_name: 'id' },
+					{ column_name: 'code' },
+					{ column_name: 'label' },
+				],
+			});
+			await expect(
+				liveIndexOid(failing, 'parent_code_unique'),
+			).resolves.not.toBeNull();
+			await expect(
+				convergePg(pool, desired, { schema: target, ...buildOption }),
+			).resolves.toMatchObject({ kind: 'applied' });
+		});
+
+		it('F8 / independent steps keep their order: a failed group rolls back before an independent column', async () => {
+			const target = await managedTables([parentTable()]);
+			const pool = await getTestPool();
+			await pool.query(
+				`CREATE VIEW "${target}".fresh_collision AS SELECT 1 AS one`,
+			);
+			const desired = model([
+				{
+					...parentTable(),
+					columns: [...parentTable().columns, intColumn('extra', true)],
+				},
+				{
+					name: 'fresh',
+					columns: [intColumn('id'), intColumn('code')],
+					primaryKey: 'id',
+					foreignKeys: [],
+					indexes: [{ name: 'fresh_collision', columns: ['code'] }],
+				},
+			]);
+			expect(
+				stepKinds(
+					await convergePg(pool, desired, { schema: target, mode: 'check' }),
+				),
+			).toEqual(['create_table', 'create_index', 'add_column']);
+			await expect(
+				convergePg(pool, desired, { schema: target }),
+			).rejects.toMatchObject({
+				refusal: 'execution-refused',
+				message: expect.stringContaining('already exists'),
+			});
+			await expect(liveIndexOid(target, 'fresh')).resolves.toBeNull();
+		});
+
+		it('F9 / existing partition: refuses a foreign key added to an existing partition', async () => {
+			const target = await managedTables([parentTable()]);
+			const pool = await getTestPool();
+			await pool.query(
+				`CREATE TABLE "${target}".measures (id integer NOT NULL, parent_id integer) PARTITION BY RANGE (id); CREATE TABLE "${target}".measures_low PARTITION OF "${target}".measures FOR VALUES FROM (0) TO (100)`,
+			);
+			const partition: TableIR = {
+				name: 'measures_low',
+				adopt: true,
+				columns: [intColumn('id'), intColumn('parent_id', true)],
+				foreignKeys: [],
+				indexes: [],
+			};
+			await expect(
+				convergePg(pool, model([parentTable(), partition]), { schema: target }),
+			).resolves.toMatchObject({ kind: 'applied' });
+			const { adopt: _adopt, ...managedPartition } = partition;
+			const leafIndex = [
+				{ name: 'measures_low_parent_id_index', columns: ['parent_id'] },
+			];
+			// A partition is not partitioned: its index alone is built.
+			await expect(
+				convergePg(
+					pool,
+					model([parentTable(), { ...managedPartition, indexes: leafIndex }]),
+					{ schema: target, ...buildOption },
+				),
+			).resolves.toEqual({ kind: 'applied', applied: ['create_index'] });
+			await expect(
+				convergePg(
+					pool,
+					model([
+						parentTable(),
+						{
+							...managedPartition,
+							foreignKeys: [fkTo('parent_id', 'parent')],
+							indexes: [
+								{
+									name: 'measures_low_parent_id_index',
+									columns: ['parent_id'],
+								},
+							],
+						},
+					]),
+					{ schema: target, ...buildOption },
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses add_foreign_key fk_measures_low_parent_id on measures_low: a partitioned table or a partition is involved',
+			});
+		});
+
+		const partitionedEvents = (
+			foreignKeys: TableIR['foreignKeys'] = [],
+		): TableIR => ({
+			name: 'events',
+			columns: [intColumn('id'), intColumn('parent_id', true)],
+			primaryKey: 'id',
+			foreignKeys,
+			indexes: [{ name: 'events_parent_id_index', columns: ['parent_id'] }],
+			partition: { strategy: 'RANGE', columns: ['id'] },
+		});
+
+		it('F9 / partitioned source: refuses a foreign key on an existing partitioned table', async () => {
+			const target = await managedTables([parentTable(), partitionedEvents()]);
+			const pool = await getTestPool();
+			await expect(
+				convergePg(
+					pool,
+					model([
+						parentTable(),
+						partitionedEvents([fkTo('parent_id', 'parent')]),
+					]),
+					{ schema: target },
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses add_foreign_key fk_events_parent_id on events: a partitioned table or a partition is involved',
+			});
+		});
+
+		it('F9 / existing partitioned target: refuses a foreign key to an existing partitioned table', async () => {
+			const target = await managedTables([partitionedEvents(), childTable()]);
+			const pool = await getTestPool();
+			await expect(
+				convergePg(
+					pool,
+					model([
+						partitionedEvents(),
+						childTable([fkTo('parent_id', 'events')]),
+					]),
+					{ schema: target },
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses add_foreign_key fk_child_parent_id on child: a partitioned table or a partition is involved',
+			});
+		});
+
+		it('F9 / created partitioned target: refuses a foreign key to a partitioned table the call creates', async () => {
+			const target = await managedTables([childTable()]);
+			const pool = await getTestPool();
+			await expect(
+				convergePg(
+					pool,
+					model([
+						partitionedEvents(),
+						childTable([fkTo('parent_id', 'events')]),
+					]),
+					{ schema: target },
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses add_foreign_key fk_child_parent_id on child: a partitioned table or a partition is involved',
+			});
+			await expect(liveIndexOid(target, 'events')).resolves.toBeNull();
+		});
+
+		it('F9 / created partitioned source: refuses a created partitioned table referencing an existing one', async () => {
+			const target = await managedTables([parentTable()]);
+			const pool = await getTestPool();
+			await expect(
+				convergePg(
+					pool,
+					model([
+						parentTable(),
+						partitionedEvents([fkTo('parent_id', 'parent')]),
+					]),
+					{ schema: target },
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses add_foreign_key fk_events_parent_id on events: a partitioned table or a partition is involved',
+			});
+		});
+
+		it('F10 / other schema: refuses a foreign key to a table in another schema', async () => {
+			const other = await indexSchema();
+			const pool = await getTestPool();
+			await pool.query(
+				`CREATE TABLE "${other}".remote (id integer PRIMARY KEY)`,
+			);
+			const remote = {
+				columns: ['parent_id'],
+				references: { schema: other, table: 'remote', columns: ['id'] },
+			};
+			const target = await managedTables([childTable()]);
+			await expect(
+				convergePg(pool, model([childTable([remote])]), { schema: target }),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses add_foreign_key fk_child_parent_id on child: it references a table in another schema',
+			});
+			await expect(
+				convergePg(
+					pool,
+					model([
+						childTable(),
+						childTable(
+							[remote],
+							[{ name: 'fresh_parent_id_index', columns: ['parent_id'] }],
+							'fresh',
+						),
+					]),
+					{ schema: target },
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses add_foreign_key fk_fresh_parent_id on fresh: it references a table in another schema',
+			});
+			// A local table of the same name created by the call does not stand for the remote one.
+			await expect(
+				convergePg(
+					pool,
+					model([
+						childTable(),
+						{
+							name: 'remote',
+							columns: [intColumn('id')],
+							primaryKey: 'id',
+							foreignKeys: [],
+							indexes: [],
+						},
+						childTable(
+							[remote],
+							[{ name: 'fresh_parent_id_index', columns: ['parent_id'] }],
+							'fresh',
+						),
+					]),
+					{ schema: target },
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses add_foreign_key fk_fresh_parent_id on fresh: it references a table in another schema',
+			});
+			await expect(liveIndexOid(target, 'remote')).resolves.toBeNull();
+			await expect(liveIndexOid(target, 'fresh')).resolves.toBeNull();
+		});
+
+		it('F11 / adopted target: refuses a foreign key to a table the call adopts, then adopts it alone', async () => {
+			const target = await managedTables([childTable()]);
+			const pool = await getTestPool();
+			await pool.query(
+				`CREATE TABLE "${target}".legacy (id integer PRIMARY KEY)`,
+			);
+			const legacy: TableIR = {
+				name: 'legacy',
+				adopt: true,
+				columns: [intColumn('id')],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [],
+			};
+			const events = await eventCount(target);
+			await expect(
+				convergePg(
+					pool,
+					model([legacy, childTable([fkTo('parent_id', 'legacy')])]),
+					{
+						schema: target,
+					},
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses add_foreign_key fk_child_parent_id on child: it references legacy, which this call adopts',
+			});
+			await expect(
+				convergePg(
+					pool,
+					model([
+						legacy,
+						childTable(),
+						childTable(
+							[fkTo('parent_id', 'legacy')],
+							[{ name: 'fresh_parent_id_index', columns: ['parent_id'] }],
+							'fresh',
+						),
+					]),
+					{ schema: target },
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses add_foreign_key fk_fresh_parent_id on fresh: it references legacy, which this call adopts',
+			});
+			expect(await eventCount(target)).toBe(events);
+			await expect(
+				convergePg(pool, model([legacy, childTable()]), { schema: target }),
+			).resolves.toEqual({ kind: 'applied', applied: ['adopt_table'] });
+		});
+
+		it("F11 / undeclared or unmanaged target: keeps today's refusals", async () => {
+			const target = await managedTables([childTable()]);
+			const pool = await getTestPool();
+			await pool.query(
+				`CREATE TABLE "${target}".legacy (id integer PRIMARY KEY)`,
+			);
+			await expect(
+				convergePg(pool, model([childTable([fkTo('parent_id', 'legacy')])]), {
+					schema: target,
+				}),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: 'converge refuses change add_foreign_key',
+			});
+			const legacy: TableIR = {
+				name: 'legacy',
+				columns: [intColumn('id')],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [],
+			};
+			await expect(
+				convergePg(
+					pool,
+					model([legacy, childTable([fkTo('parent_id', 'legacy')])]),
+					{
+						schema: target,
+					},
+				),
+			).rejects.toMatchObject({
+				refusal: 'unmanaged-object',
+				detail: 'converge refuses unmanaged live table legacy',
+			});
+		});
+
+		it('F13 / existing key: a created table referencing an existing unique key moves nothing', async () => {
+			const keyed = parentTable([
+				{ name: 'parent_code_unique', columns: ['code'], unique: true },
+			]);
+			const target = await managedTables([keyed]);
+			const pool = await getTestPool();
+			const desired = model([
+				parentTable([
+					{ name: 'parent_code_unique', columns: ['code'], unique: true },
+					{
+						name: 'parent_code_id_unique',
+						columns: ['code'],
+						unique: true,
+						include: ['id'],
+					},
+				]),
+				{
+					...childTable(
+						[
+							{
+								columns: ['parent_code'],
+								references: { table: 'parent', columns: ['code'] },
+								notValid: true,
+							},
+						],
+						[{ name: 'child_parent_code_index', columns: ['parent_code'] }],
+					),
+					columns: [intColumn('id'), textColumn('parent_code', true)],
+				},
+			]);
+			const steps = plannedSteps(
+				await convergePg(pool, desired, {
+					schema: target,
+					mode: 'check',
+					...buildOption,
+				}),
+			);
+			expect(steps.map(({ kind }) => kind)).toEqual([
+				'create_table',
+				'create_index',
+				'add_foreign_key',
+				'create_index',
+			]);
+			expect(steps[2]?.dependencyOrder).toEqual([steps[0]?.stepKey]);
+			await expect(
+				convergePg(pool, desired, { schema: target, ...buildOption }),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: [
+					'create_table',
+					'create_index',
+					'add_foreign_key',
+					'create_index',
+				],
+			});
+			await expect(foreignKeys(target)).resolves.toEqual([
+				{ table: 'child', name: 'fk_child_parent_code', valid: false },
+			]);
+		});
+
+		it('G1 / group committed first: a failed validation leaves the created table and the addition committed', async () => {
+			const owners: TableIR = {
+				name: 'owners',
+				columns: [intColumn('id')],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [],
+			};
+			const target = await managedTables([childTable()]);
+			const pool = await getTestPool();
+			await pool.query(`INSERT INTO "${target}".child VALUES (1, 5)`);
+			const result = await convergePg(
+				pool,
+				model([owners, childTable([fkTo('parent_id', 'owners')])]),
+				{ schema: target },
+			);
+			expect(result).toMatchObject({
+				kind: 'partially-applied',
+				completedStepKeys: ['converge:0', 'converge:1'],
+				notStartedStepKeys: ['converge:2'],
+			});
+			await expect(liveIndexOid(target, 'owners')).resolves.not.toBeNull();
+			await expect(foreignKeys(target)).resolves.toEqual([
+				{ table: 'child', name: 'fk_child_parent_id', valid: false },
+			]);
+		});
+
+		it('A2 / unmanaged same name: refuses to validate a NOT VALID foreign key made by hand', async () => {
+			const target = await managedTables([parentTable(), childTable()]);
+			const pool = await getTestPool();
+			await pool.query(
+				`ALTER TABLE "${target}".child ADD CONSTRAINT fk_child_parent_id FOREIGN KEY (parent_id) REFERENCES "${target}".parent (id) NOT VALID`,
+			);
+			await expect(
+				convergePg(
+					pool,
+					model([parentTable(), childTable([fkTo('parent_id', 'parent')])]),
+					{
+						schema: target,
+					},
+				),
+			).rejects.toMatchObject({
+				refusal: 'unmanaged-object',
+				detail:
+					'converge refuses validate_constraint fk_child_parent_id on child: dbsp does not manage a constraint of that name',
+			});
+			await expect(foreignKeys(target)).resolves.toEqual([
+				{ table: 'child', name: 'fk_child_parent_id', valid: false },
+			]);
+		});
+
+		it('A2 / re-created under the recorded name: refuses a constraint recreated by hand', async () => {
+			const target = await managedTables([parentTable(), childTable()]);
+			const pool = await getTestPool();
+			const notValid = model([
+				parentTable(),
+				childTable([fkTo('parent_id', 'parent', { notValid: true })]),
+			]);
+			await expect(
+				convergePg(pool, notValid, { schema: target }),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['add_foreign_key'],
+			});
+			await pool.query(
+				`ALTER TABLE "${target}".child DROP CONSTRAINT fk_child_parent_id; ALTER TABLE "${target}".child ADD CONSTRAINT fk_child_parent_id FOREIGN KEY (parent_id) REFERENCES "${target}".parent (id) NOT VALID`,
+			);
+			await expect(
+				convergePg(
+					pool,
+					model([parentTable(), childTable([fkTo('parent_id', 'parent')])]),
+					{
+						schema: target,
+					},
+				),
+			).rejects.toMatchObject({
+				refusal: 'unmanaged-object',
+				detail:
+					'converge refuses validate_constraint fk_child_parent_id on child: dbsp does not manage a constraint of that name',
+			});
+			await expect(foreignKeys(target)).resolves.toEqual([
+				{ table: 'child', name: 'fk_child_parent_id', valid: false },
+			]);
+		});
+
+		it('A5 / partitioned source validation: refuses to validate a foreign key on a partitioned table', async () => {
+			const target = await managedTables([
+				parentTable(),
+				partitionedEvents([fkTo('parent_id', 'parent', { notValid: true })]),
+			]);
+			const pool = await getTestPool();
+			await expect(
+				convergePg(
+					pool,
+					model([
+						parentTable(),
+						partitionedEvents([fkTo('parent_id', 'parent')]),
+					]),
+					{ schema: target },
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses validate_constraint fk_events_parent_id on events: a partitioned table or a partition is involved',
+			});
+			await expect(foreignKeys(target)).resolves.toEqual([
+				{ table: 'events', name: 'fk_events_parent_id', valid: false },
+			]);
+		});
+
+		it('A5 / partitioned target validation: refuses to validate a foreign key to a partitioned table', async () => {
+			const target = await managedTables([
+				partitionedEvents(),
+				childTable([fkTo('parent_id', 'events', { notValid: true })]),
+			]);
+			const pool = await getTestPool();
+			await expect(
+				convergePg(
+					pool,
+					model([
+						partitionedEvents(),
+						childTable([fkTo('parent_id', 'events')]),
+					]),
+					{ schema: target },
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses validate_constraint fk_child_parent_id on child: a partitioned table or a partition is involved',
+			});
+			await expect(foreignKeys(target)).resolves.toEqual([
+				{ table: 'child', name: 'fk_child_parent_id', valid: false },
+			]);
+		});
+
+		it('A3 / CHECK validation: keeps refusing to validate a NOT VALID CHECK', async () => {
+			const checked = (notValid: boolean): TableIR => ({
+				...parentTable(),
+				checkConstraints: [
+					{
+						name: 'parent_id_positive',
+						expression: 'id > 0',
+						...(notValid ? { notValid: true } : {}),
+					},
+				],
+			});
+			const target = await managedTables([checked(true)]);
+			const pool = await getTestPool();
+			await expect(
+				convergePg(pool, model([checked(false)]), { schema: target }),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: 'converge refuses change validate_constraint',
+			});
+		});
+
+		/** Mark a live index not valid, as a failed concurrent build leaves it. */
+		async function invalidate(target: string, index: string): Promise<void> {
+			const pool = await getTestPool();
+			await pool.query(
+				"UPDATE pg_catalog.pg_index SET indisvalid = false WHERE indexrelid = pg_catalog.to_regclass(format('%I.%I', $1::text, $2::text))",
+				[target, index],
+			);
+		}
+
+		it('B4 / order: lists invalid indexes by table then index name in code-unit order', async () => {
+			const tables = [
+				parentTable([
+					{ name: 'idx_aaa', columns: ['code'] },
+					{ name: 'idx_Zed', columns: ['id', 'code'] },
+				]),
+				childTable([], [{ name: 'zz_child_index', columns: ['parent_id'] }]),
+			];
+			const target = await managedTables(tables);
+			const pool = await getTestPool();
+			for (const [, index] of [
+				['parent', 'idx_aaa'],
+				['parent', 'idx_Zed'],
+				['child', 'zz_child_index'],
+			])
+				await invalidate(target, index!);
+			await expect(
+				convergePg(pool, model(tables), { schema: target, mode: 'check' }),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: [
+					invalidIndexDetail(target, 'child', 'zz_child_index'),
+					invalidIndexDetail(target, 'parent', 'idx_Zed'),
+					invalidIndexDetail(target, 'parent', 'idx_aaa'),
+				].join('; '),
+			});
+		});
+
+		it('B6 / precedence: the invalid-index refusal follows adoption and precedes admission', async () => {
+			const tables = [
+				parentTable([{ name: 'parent_code_index', columns: ['code'] }]),
+				childTable([], []),
+			];
+			const target = await managedTables(tables);
+			const pool = await getTestPool();
+			await invalidate(target, 'parent_code_index');
+			await expect(
+				convergePg(pool, model([tables[0]!, childTable()]), { schema: target }),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: invalidIndexDetail(target, 'parent', 'parent_code_index'),
+			});
+			await pool.query(
+				`CREATE TABLE "${target}".legacy (id integer PRIMARY KEY, extra integer)`,
+			);
+			await expect(
+				convergePg(
+					pool,
+					model([
+						...tables,
+						{
+							name: 'legacy',
+							adopt: true,
+							columns: [intColumn('id')],
+							primaryKey: 'id',
+							foreignKeys: [],
+							indexes: [],
+						},
+					]),
+					{ schema: target },
+				),
+			).rejects.toMatchObject({ refusal: 'adoption-refused' });
+		});
+
+		it('B7 / repair: the stated DROP INDEX then a converge with the option converges again', async () => {
+			const tables = [
+				parentTable([{ name: 'parent_code_index', columns: ['code'] }]),
+			];
+			const target = await managedTables(tables);
+			const pool = await getTestPool();
+			const before = await liveIndexOid(target, 'parent_code_index');
+			const chainBefore = await indexEvents(target, 'parent_code_index');
+			await invalidate(target, 'parent_code_index');
+			const error = await refusalOf(
+				convergePg(pool, model(tables), { schema: target }),
+			);
+			const statement = /run (DROP INDEX "[^"]+"\."[^"]+")/.exec(
+				String(error.detail),
+			)?.[1];
+			expect(statement).toBe(`DROP INDEX "${target}"."parent_code_index"`);
+			await pool.query(statement!);
+			await expect(
+				convergePg(pool, model(tables), { schema: target, ...buildOption }),
+			).resolves.toEqual({ kind: 'applied', applied: ['create_index'] });
+			const after = await liveIndexOid(target, 'parent_code_index');
+			expect(after).not.toBe(before);
+			const chainAfter = await indexEvents(target, 'parent_code_index');
+			expect(chainAfter.slice(0, chainBefore.length)).toEqual(chainBefore);
+			expect(chainAfter.length).toBeGreaterThan(chainBefore.length);
+			expect(chainAfter.at(-1)).toMatchObject({
+				event_kind: 'observed',
+				catalogue_identity: { value: { oid: after } },
+			});
+			await expect(
+				convergePg(pool, model(tables), { schema: target, mode: 'check' }),
+			).resolves.toEqual({ kind: 'no-drift' });
+		});
+
+		it('B7 / expression index: an invalid expression index gets the REINDEX repair, which converges', async () => {
+			const keyed: TableIR = {
+				name: 'keyed',
+				columns: [
+					intColumn('id'),
+					{ ...textColumn('code', true), originalDbType: 'text' },
+					intColumn('group_id', true),
+				],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [
+					{
+						name: 'keyed_code_group',
+						columns: ['group_id'],
+						expressions: ['lower(code)'],
+						unique: true,
+					},
+				],
+			};
+			const target = await managedTables([keyed]);
+			const pool = await getTestPool();
+			await expect(
+				convergePg(pool, model([keyed]), { schema: target, mode: 'check' }),
+			).resolves.toEqual({ kind: 'no-drift' });
+			const before = await liveIndexOid(target, 'keyed_code_group');
+			await invalidate(target, 'keyed_code_group');
+			const error = await refusalOf(
+				convergePg(pool, model([keyed]), { schema: target, mode: 'check' }),
+			);
+			expect(error).toMatchObject({
+				refusal: 'unsupported-change',
+				detail: `converge refuses invalid index "keyed_code_group" on "keyed": it is not valid (indisvalid, indisready or indislive is false); when no CREATE INDEX, REINDEX or DROP INDEX CONCURRENTLY of it is in progress (pg_stat_progress_create_index shows builds and reindexes; a concurrent drop shows as a session waiting in pg_stat_activity, visible in full only to a role allowed to see other sessions, otherwise ask the operator who runs maintenance), fix what made its build fail (duplicate keys for a unique index), run REINDEX INDEX "${target}"."keyed_code_group" (it blocks writes to the table, and new queries can wait for it, while it runs), then run converge again; converge does not rebuild an index on an expression on an existing table`,
+			});
+			const statement = /run (REINDEX INDEX "[^"]+"\."[^"]+")/.exec(
+				String(error.detail),
+			)?.[1];
+			expect(statement).toBe(`REINDEX INDEX "${target}"."keyed_code_group"`);
+			await pool.query(statement!);
+			await expect(liveIndexOid(target, 'keyed_code_group')).resolves.toBe(
+				before,
+			);
+			await expect(
+				convergePg(pool, model([keyed]), { schema: target, mode: 'check' }),
+			).resolves.toEqual({ kind: 'no-drift' });
+		});
+
+		it('B9 / paired by structure: names the live index the comparison paired with another declared name', async () => {
+			const target = await managedTables([parentTable()]);
+			const pool = await getTestPool();
+			await pool.query(`CREATE INDEX a_ix ON "${target}".parent (code)`);
+			await invalidate(target, 'a_ix');
+			await expect(
+				convergePg(
+					pool,
+					model([parentTable([{ name: 'z_ix', columns: ['code'] }])]),
+					{ schema: target, mode: 'check' },
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: invalidIndexDetail(target, 'parent', 'a_ix'),
+			});
+		});
+
+		it('B13 / external index: an invalid external index paired with a declaration refuses', async () => {
+			const target = await managedTables([parentTable()]);
+			const pool = await getTestPool();
+			await pool.query(`CREATE INDEX a_ix ON "${target}".parent (code)`);
+			await invalidate(target, 'a_ix');
+			await expect(
+				convergePg(
+					pool,
+					model([parentTable([{ name: 'z_ix', columns: ['code'] }])]),
+					{
+						schema: target,
+						mode: 'check',
+						externalIndexes: [{ table: 'parent', name: 'a_ix' }],
+					},
+				),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: invalidIndexDetail(target, 'parent', 'a_ix'),
+			});
+		});
+
+		it('B11 / exempted index: an invalid index the comparison exempts does not refuse', async () => {
+			const tables = [
+				parentTable(),
+				{
+					...childTable(
+						[fkTo('parent_id', 'parent')],
+						[
+							{
+								name: 'child_parent_id_id_index',
+								columns: ['parent_id', 'id'],
+							},
+						],
+					),
+				},
+			];
+			const target = await indexSchema();
+			const pool = await getTestPool();
+			await expect(
+				convergePg(pool, model(tables), {
+					schema: target,
+					initialize: 'pristine',
+				}),
+			).resolves.toMatchObject({ kind: 'applied' });
+			await pool.query(
+				`CREATE INDEX stray_parent_id ON "${target}".child (parent_id)`,
+			);
+			await invalidate(target, 'stray_parent_id');
+			await expect(
+				convergePg(pool, model(tables), { schema: target, mode: 'check' }),
+			).resolves.toEqual({ kind: 'no-drift' });
+		});
+
+		it('B12 / adopted table: adopts a table with an invalid declared index, then refuses next call', async () => {
+			const target = await managedTables([childTable()]);
+			const pool = await getTestPool();
+			await pool.query(
+				`CREATE TABLE "${target}".legacy (id integer PRIMARY KEY, code integer); CREATE INDEX legacy_code_index ON "${target}".legacy (code)`,
+			);
+			await invalidate(target, 'legacy_code_index');
+			const legacy: TableIR = {
+				name: 'legacy',
+				columns: [intColumn('id'), intColumn('code', true)],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [{ name: 'legacy_code_index', columns: ['code'] }],
+			};
+			await expect(
+				convergePg(pool, model([childTable(), { ...legacy, adopt: true }]), {
+					schema: target,
+				}),
+			).resolves.toMatchObject({ kind: 'applied', applied: ['adopt_table'] });
+			await expect(
+				convergePg(pool, model([childTable(), legacy]), {
+					schema: target,
+					mode: 'check',
+				}),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: invalidIndexDetail(target, 'legacy', 'legacy_code_index'),
+			});
+		});
+
+		it("B15 / unmanaged table: a paired invalid index on an unmanaged table keeps today's refusal", async () => {
+			const target = await managedTables([childTable()]);
+			const pool = await getTestPool();
+			await pool.query(
+				`CREATE TABLE "${target}".legacy (id integer PRIMARY KEY, code integer); CREATE INDEX legacy_code_index ON "${target}".legacy (code)`,
+			);
+			await invalidate(target, 'legacy_code_index');
+			await expect(
+				convergePg(
+					pool,
+					model([
+						childTable(),
+						{
+							name: 'legacy',
+							columns: [intColumn('id'), intColumn('code', true)],
+							primaryKey: 'id',
+							foreignKeys: [],
+							indexes: [{ name: 'legacy_code_index', columns: ['code'] }],
+						},
+					]),
+					{ schema: target, mode: 'check' },
+				),
+			).rejects.toMatchObject({
+				refusal: 'unmanaged-object',
+				detail: 'converge refuses unmanaged live table legacy',
+			});
+		});
+
+		it('B16 / detail read lost: an index dropped before the detail read is reported gone', async () => {
+			const tables = [
+				parentTable([{ name: 'parent_code_index', columns: ['code'] }]),
+			];
+			const target = await managedTables(tables);
+			await invalidate(target, 'parent_code_index');
+			let dropped = false;
+			const pool = interceptingPool(async (sql) => {
+				if (
+					!dropped &&
+					sql.includes('pg_catalog.pg_inherits') &&
+					sql.includes('indisready AS ready')
+				) {
+					dropped = true;
+					const other = await getTestPool();
+					await other.query(`DROP INDEX "${target}".parent_code_index`);
+				}
+				return undefined;
+			});
+			try {
+				await expect(
+					convergePg(pool, model(tables), { schema: target, mode: 'check' }),
+				).rejects.toMatchObject({
+					refusal: 'unsupported-change',
+					detail:
+						'converge refuses invalid index "parent_code_index" on "parent": it was not valid when compared and is gone or replaced now; run converge again before any repair',
+				});
+				expect(dropped).toBe(true);
+			} finally {
+				await pool.end();
+			}
+		});
+
+		it('F7 / referenced key variants: admits an inline unique column, refuses a partial unique index', async () => {
+			const pool = await getTestPool();
+			const uniqueColumn: TableIR = {
+				...parentTable(),
+				columns: [
+					intColumn('id'),
+					{ ...textColumn('code', true), unique: true },
+				],
+			};
+			const codeKey = [
+				{
+					columns: ['parent_code'],
+					references: { table: 'parent', columns: ['code'] },
+				},
+			];
+			const child = {
+				...childTable(codeKey, [
+					{ name: 'child_parent_code_index', columns: ['parent_code'] },
+				]),
+				columns: [intColumn('id'), textColumn('parent_code', true)],
+			};
+			const childBase = { ...child, foreignKeys: [] };
+			const inline = await managedTables([uniqueColumn, childBase]);
+			await expect(
+				convergePg(pool, model([uniqueColumn, child]), { schema: inline }),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['add_foreign_key', 'validate_constraint'],
+			});
+			for (const index of [
+				{
+					name: 'parent_code_partial',
+					columns: ['code'],
+					unique: true,
+					where: 'code IS NOT NULL',
+				},
+			]) {
+				const tables = [parentTable([index]), childBase];
+				const target = await managedTables(tables);
+				await expect(
+					convergePg(pool, model([parentTable([index]), child]), {
+						schema: target,
+					}),
+				).rejects.toMatchObject({
+					refusal: 'unsupported-change',
+					detail:
+						'converge refuses fresh foreign key fk_child_parent_code: referenced columns parent(code) have no declared qualifying unique key',
+				});
+			}
+		});
+
+		it('F3 / composite key: a composite foreign key on an existing table needs no declared index', async () => {
+			const pool = await getTestPool();
+			const pair: TableIR = {
+				name: 'pair',
+				columns: [intColumn('a'), intColumn('b')],
+				primaryKey: ['a', 'b'],
+				foreignKeys: [],
+				indexes: [],
+			};
+			const holder = (foreignKeys: TableIR['foreignKeys']): TableIR => ({
+				name: 'holder',
+				columns: [intColumn('id'), intColumn('a', true), intColumn('b', true)],
+				primaryKey: 'id',
+				foreignKeys,
+				indexes: [],
+			});
+			const target = await managedTables([pair, holder([])]);
+			await expect(
+				convergePg(
+					pool,
+					model([
+						pair,
+						holder([
+							{
+								columns: ['a', 'b'],
+								references: { table: 'pair', columns: ['a', 'b'] },
+							},
+						]),
+					]),
+					{ schema: target },
+				),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['add_foreign_key', 'validate_constraint'],
+			});
+		});
+
+		it('F9 / partition target: a foreign key to a partition is added and validated', async () => {
+			const target = await managedTables([childTable()]);
+			const pool = await getTestPool();
+			await pool.query(
+				`CREATE TABLE "${target}".measures (id integer NOT NULL, kind integer) PARTITION BY RANGE (id); CREATE TABLE "${target}".measures_low PARTITION OF "${target}".measures FOR VALUES FROM (0) TO (100); ALTER TABLE "${target}".measures_low ADD PRIMARY KEY (id)`,
+			);
+			const leaf: TableIR = {
+				name: 'measures_low',
+				columns: [intColumn('id'), intColumn('kind', true)],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [],
+			};
+			await expect(
+				convergePg(pool, model([childTable(), { ...leaf, adopt: true }]), {
+					schema: target,
+				}),
+			).resolves.toMatchObject({ kind: 'applied' });
+			await expect(
+				convergePg(
+					pool,
+					model([
+						childTable([fkTo('parent_id', 'measures_low', { notValid: true })]),
+						leaf,
+					]),
+					{ schema: target },
+				),
+			).resolves.toEqual({ kind: 'applied', applied: ['add_foreign_key'] });
+			await expect(
+				convergePg(
+					pool,
+					model([childTable([fkTo('parent_id', 'measures_low')]), leaf]),
+					{ schema: target },
+				),
+			).resolves.toEqual({ kind: 'applied', applied: ['validate_constraint'] });
+		});
+
+		it('B5 / not ready: an index that is valid but not ready refuses', async () => {
+			const tables = [
+				parentTable([{ name: 'parent_code_index', columns: ['code'] }]),
+			];
+			const target = await managedTables(tables);
+			const pool = await getTestPool();
+			await pool.query(
+				"UPDATE pg_catalog.pg_index SET indisready = false WHERE indexrelid = pg_catalog.to_regclass(format('%I.%I', $1::text, $2::text))",
+				[target, 'parent_code_index'],
+			);
+			await expect(
+				convergePg(pool, model(tables), { schema: target, mode: 'check' }),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: invalidIndexDetail(target, 'parent', 'parent_code_index'),
+			});
+		});
+
+		it('B4 / quoting and one read: doubles quotes in identifiers and reads the refused indexes once', async () => {
+			const target = await managedTables([parentTable()]);
+			await (await getTestPool()).query(
+				`CREATE INDEX "ix""quoted" ON "${target}".parent (code); CREATE INDEX idx_other ON "${target}".parent (id, code); CREATE INDEX idx_valid ON "${target}".parent (code, id)`,
+			);
+			await invalidate(target, 'ix"quoted');
+			await invalidate(target, 'idx_other');
+			const declared = model([
+				parentTable([
+					{ name: 'z_code', columns: ['code'] },
+					{ name: 'z_id_code', columns: ['id', 'code'] },
+					{ name: 'z_code_id', columns: ['code', 'id'] },
+				]),
+			]);
+			const log: string[] = [];
+			const detailReads: unknown[][] = [];
+			const pool = interceptingPool(async (sql, _run, params) => {
+				if (
+					sql.includes('pg_catalog.pg_inherits') &&
+					sql.includes('indisready AS ready')
+				)
+					detailReads.push(params ?? []);
+				return undefined;
+			}, log);
+			try {
+				await expect(
+					convergePg(pool, declared, { schema: target, mode: 'check' }),
+				).rejects.toMatchObject({
+					refusal: 'unsupported-change',
+					detail: `${invalidIndexDetail(target, 'parent', 'idx_other')}; converge refuses invalid index "ix""quoted" on "parent": it is not valid (indisvalid, indisready or indislive is false); when no CREATE INDEX, REINDEX or DROP INDEX CONCURRENTLY of it is in progress (pg_stat_progress_create_index shows builds and reindexes; a concurrent drop shows as a session waiting in pg_stat_activity, visible in full only to a role allowed to see other sessions, otherwise ask the operator who runs maintenance), fix what made its build fail (duplicate keys for a unique index), run DROP INDEX "${target}"."ix""quoted" (it takes ACCESS EXCLUSIVE on the table), then run converge again, with existingTableIndexes: 'build-in-transaction' when the declared index must be rebuilt`,
+				});
+				expect(
+					log.filter(
+						(sql) =>
+							sql.includes('pg_catalog.pg_inherits') &&
+							sql.includes('indisready AS ready'),
+					),
+				).toHaveLength(1);
+				expect(detailReads).toEqual([[target, ['idx_other', 'ix"quoted']]]);
+			} finally {
+				await pool.end();
+			}
+		});
+
+		it('B16 / replaced: an index replaced by a usable one before the detail read is reported replaced', async () => {
+			const tables = [
+				parentTable([{ name: 'parent_code_index', columns: ['code'] }]),
+			];
+			const target = await managedTables(tables);
+			await invalidate(target, 'parent_code_index');
+			let replaced = false;
+			const pool = interceptingPool(async (sql) => {
+				if (
+					!replaced &&
+					sql.includes('pg_catalog.pg_inherits') &&
+					sql.includes('indisready AS ready')
+				) {
+					replaced = true;
+					const other = await getTestPool();
+					await other.query(
+						`DROP INDEX "${target}".parent_code_index; CREATE INDEX parent_code_index ON "${target}".parent (code)`,
+					);
+				}
+				return undefined;
+			});
+			try {
+				await expect(
+					convergePg(pool, model(tables), { schema: target, mode: 'check' }),
+				).rejects.toMatchObject({
+					refusal: 'unsupported-change',
+					detail:
+						'converge refuses invalid index "parent_code_index" on "parent": it was not valid when compared and is gone or replaced now; run converge again before any repair',
+				});
+				expect(replaced).toBe(true);
+			} finally {
+				await pool.end();
+			}
+		});
+
+		it('B10 / attached partitioned index: an invalid partitioned index attached to another gets the partitioned entry', async () => {
+			const partitioned: TableIR = {
+				name: 'events_mid',
+				columns: [intColumn('id'), intColumn('kind', true)],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [{ name: 'events_mid_kind', columns: ['kind'] }],
+				partition: { strategy: 'RANGE', columns: ['id'] },
+			};
+			const target = await managedTables([parentTable()]);
+			const pool = await getTestPool();
+			await pool.query(
+				`CREATE TABLE "${target}".events (id integer NOT NULL, kind integer, PRIMARY KEY (id)) PARTITION BY RANGE (id);
+				 CREATE TABLE "${target}".events_mid PARTITION OF "${target}".events FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (id);
+				 CREATE TABLE "${target}".events_leaf PARTITION OF "${target}".events_mid FOR VALUES FROM (0) TO (50);
+				 CREATE INDEX events_kind ON ONLY "${target}".events (kind);
+				 CREATE INDEX events_mid_kind ON ONLY "${target}".events_mid (kind);
+				 ALTER INDEX "${target}".events_kind ATTACH PARTITION "${target}".events_mid_kind`,
+			);
+			await expect(
+				convergePg(
+					pool,
+					model([parentTable(), { ...partitioned, adopt: true }]),
+					{ schema: target },
+				),
+			).resolves.toMatchObject({ kind: 'applied' });
+			await expect(
+				convergePg(pool, model([parentTable(), partitioned]), {
+					schema: target,
+					mode: 'check',
+				}),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: `converge refuses invalid index "events_mid_kind" on "events_mid": it is not valid; every partition, at every level, needs a valid attached index: attach one with ALTER INDEX "${target}"."events_mid_kind" ATTACH PARTITION "<partition schema>"."<partition index>", rebuild an attached one that is not valid with REINDEX INDEX, and repair a partitioned one below the same way first; converge does not build an index on an existing partitioned table`,
+			});
+		});
+
+		it('F3 / declared index rule: the refusal carries only the uncovered addition', async () => {
+			const twoColumns = (foreignKeys: TableIR['foreignKeys']): TableIR => ({
+				...childTable(foreignKeys),
+				columns: [
+					intColumn('id'),
+					intColumn('parent_id', true),
+					intColumn('other_id', true),
+				],
+			});
+			const target = await managedTables([parentTable(), twoColumns([])]);
+			const pool = await getTestPool();
+			const error = await refusalOf(
+				convergePg(
+					pool,
+					model([
+						parentTable(),
+						twoColumns([
+							fkTo('parent_id', 'parent'),
+							fkTo('other_id', 'parent'),
+						]),
+					]),
+					{ schema: target },
+				),
+			);
+			expect(error.detail).toContain(
+				'without a declared foreign key index: child.other_id;',
+			);
+			expect(
+				error.changes.map(({ kind, details }) => ({
+					kind,
+					uncovered: details.includes('other_id'),
+				})),
+			).toEqual([{ kind: 'add_foreign_key', uncovered: true }]);
+		});
+
+		it('B16 / another table: a same-name index on another table at the detail read is not the refused one', async () => {
+			const tables = [
+				parentTable([{ name: 'parent_code_index', columns: ['code'] }]),
+				childTable(),
+			];
+			const target = await managedTables(tables);
+			await invalidate(target, 'parent_code_index');
+			let moved = false;
+			const pool = interceptingPool(async (sql) => {
+				if (
+					!moved &&
+					sql.includes('pg_catalog.pg_inherits') &&
+					sql.includes('indisready AS ready')
+				) {
+					moved = true;
+					const other = await getTestPool();
+					await other.query(
+						`DROP INDEX "${target}".parent_code_index; CREATE INDEX parent_code_index ON "${target}".child (parent_id); UPDATE pg_catalog.pg_index SET indisvalid = false WHERE indexrelid = '"${target}".parent_code_index'::regclass`,
+					);
+				}
+				return undefined;
+			});
+			try {
+				await expect(
+					convergePg(pool, model(tables), { schema: target, mode: 'check' }),
+				).rejects.toMatchObject({
+					refusal: 'unsupported-change',
+					detail:
+						'converge refuses invalid index "parent_code_index" on "parent": it was not valid when compared and is gone or replaced now; run converge again before any repair',
+				});
+				expect(moved).toBe(true);
+			} finally {
+				await pool.end();
+			}
+		});
+
+		it('F3 / referencing key forms: a primary key, a unique column or a leading btree admits, a non-leading one refuses', async () => {
+			const pool = await getTestPool();
+			const forms: readonly [string, Partial<TableIR>, boolean][] = [
+				['primary key', { primaryKey: 'parent_id', indexes: [] }, true],
+				[
+					'unique column',
+					{
+						columns: [
+							intColumn('id'),
+							{ ...intColumn('parent_id', true), unique: true },
+						],
+						indexes: [],
+					},
+					true,
+				],
+				[
+					'leading composite btree',
+					{
+						indexes: [
+							{ name: 'child_parent_id_id', columns: ['parent_id', 'id'] },
+						],
+					},
+					true,
+				],
+				[
+					'non-leading composite btree',
+					{
+						indexes: [
+							{ name: 'child_id_parent_id', columns: ['id', 'parent_id'] },
+						],
+					},
+					false,
+				],
+			];
+			for (const [form, shape, admitted] of forms) {
+				const base: TableIR = {
+					...childTable([], []),
+					...(form === 'primary key'
+						? { columns: [intColumn('id'), intColumn('parent_id')] }
+						: {}),
+					...shape,
+				};
+				const target = await managedTables([parentTable(), base]);
+				const call = convergePg(
+					pool,
+					model([
+						parentTable(),
+						{ ...base, foreignKeys: [fkTo('parent_id', 'parent')] },
+					]),
+					{ schema: target },
+				);
+				if (admitted)
+					await expect(call, form).resolves.toEqual({
+						kind: 'applied',
+						applied: ['add_foreign_key', 'validate_constraint'],
+					});
+				else
+					await expect(call, form).rejects.toMatchObject({
+						refusal: 'unsupported-change',
+						detail: expect.stringContaining(
+							'without a declared foreign key index: child.parent_id;',
+						),
+					});
+			}
+		});
+
+		it('B15 / re-created table: a table re-created by hand under its recorded name keeps the unmanaged refusal', async () => {
+			const legacy: TableIR = {
+				name: 'legacy',
+				columns: [intColumn('id'), intColumn('code', true)],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [{ name: 'legacy_code_index', columns: ['code'] }],
+			};
+			const target = await managedTables([legacy]);
+			const pool = await getTestPool();
+			const before = await liveIndexOid(target, 'legacy');
+			await pool.query(
+				`DROP TABLE "${target}".legacy; CREATE TABLE "${target}".legacy (id integer PRIMARY KEY, code integer); CREATE INDEX legacy_code_index ON "${target}".legacy (code)`,
+			);
+			await invalidate(target, 'legacy_code_index');
+			expect(await liveIndexOid(target, 'legacy')).not.toBe(before);
+			const error = await refusalOf(
+				convergePg(pool, model([legacy]), { schema: target, mode: 'check' }),
+			);
+			expect(error.refusal).toBe('unmanaged-object');
+			expect(error.detail).not.toContain('converge refuses invalid index');
+		});
+
+		it('B14 / attached leaf recorded after repair: plans and records the missing leaf index once repaired', async () => {
+			const parentSchema = await indexSchema();
+			const target = await managedTables([parentTable()]);
+			const pool = await getTestPool();
+			await pool.query(
+				`CREATE TABLE "${parentSchema}".events (id integer NOT NULL, kind integer) PARTITION BY RANGE (id);
+				 CREATE TABLE "${target}".events_low (id integer NOT NULL, kind integer);
+				 ALTER TABLE "${parentSchema}".events ATTACH PARTITION "${target}".events_low FOR VALUES FROM (0) TO (100)`,
+			);
+			const leaf: TableIR = {
+				name: 'events_low',
+				columns: [intColumn('id'), intColumn('kind', true)],
+				foreignKeys: [],
+				indexes: [],
+			};
+			await expect(
+				convergePg(pool, model([parentTable(), { ...leaf, adopt: true }]), {
+					schema: target,
+				}),
+			).resolves.toEqual({ kind: 'applied', applied: ['adopt_table'] });
+			await pool.query(
+				`CREATE INDEX events_kind ON ONLY "${parentSchema}".events (kind);
+				 CREATE INDEX events_low_kind ON "${target}".events_low (kind);
+				 ALTER INDEX "${parentSchema}".events_kind ATTACH PARTITION "${target}".events_low_kind`,
+			);
+			await invalidate(target, 'events_low_kind');
+			const declaredLeaf = {
+				...leaf,
+				indexes: [{ name: 'events_low_kind', columns: ['kind'] }],
+			};
+			await expect(
+				convergePg(pool, model([parentTable(), declaredLeaf]), {
+					schema: target,
+					mode: 'check',
+				}),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: `converge refuses invalid index "events_low_kind" on "events_low": it is not valid and is attached to partitioned index "events_kind"; fix what made its build fail, run REINDEX INDEX "${target}"."events_low_kind", then ALTER INDEX "${parentSchema}"."events_kind" ATTACH PARTITION "${target}"."events_low_kind"`,
+			});
+			await pool.query(`REINDEX INDEX "${target}"."events_low_kind"`);
+			await pool.query(
+				`ALTER INDEX "${parentSchema}"."events_kind" ATTACH PARTITION "${target}"."events_low_kind"`,
+			);
+			await expect(
+				projectsManaged(target, 'index', 'events_low_kind', 'events_low'),
+			).resolves.toBe(false);
+			const next = await convergePg(
+				pool,
+				model([parentTable(), declaredLeaf]),
+				{
+					schema: target,
+					mode: 'check',
+				},
+			);
+			expect(next).toMatchObject({
+				kind: 'would-apply',
+				steps: [
+					{
+						kind: 'adopt_index',
+						table: 'events_low',
+						address: { kind: 'index', name: 'events_low_kind' },
+					},
+				],
+			});
+			expect(stepKinds(next)).toHaveLength(1);
+			await expect(
+				convergePg(pool, model([parentTable(), declaredLeaf]), {
+					schema: target,
+				}),
+			).resolves.toEqual({ kind: 'applied', applied: ['adopt_index'] });
+			await expect(
+				projectsManaged(target, 'index', 'events_low_kind', 'events_low'),
+			).resolves.toBe(true);
+			await expect(
+				convergePg(pool, model([parentTable(), declaredLeaf]), {
+					schema: target,
+					mode: 'check',
+				}),
+			).resolves.toEqual({ kind: 'no-drift' });
+		});
+
+		it('B10 / partitioned index: refuses an invalid partitioned index, then converges after the stated ATTACH', async () => {
+			const partitioned: TableIR = {
+				name: 'events',
+				columns: [intColumn('id'), intColumn('kind', true)],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [{ name: 'events_kind_index', columns: ['kind'] }],
+				partition: { strategy: 'RANGE', columns: ['id'] },
+			};
+			const target = await managedTables([{ ...partitioned, indexes: [] }]);
+			const pool = await getTestPool();
+			await pool.query(
+				`CREATE TABLE "${target}".events_low PARTITION OF "${target}".events FOR VALUES FROM (0) TO (100); CREATE INDEX events_kind_index ON ONLY "${target}".events (kind)`,
+			);
+			const error = await refusalOf(
+				convergePg(pool, model([partitioned]), {
+					schema: target,
+					mode: 'check',
+				}),
+			);
+			expect(error).toMatchObject({
+				refusal: 'unsupported-change',
+				detail: `converge refuses invalid index "events_kind_index" on "events": it is not valid; every partition, at every level, needs a valid attached index: attach one with ALTER INDEX "${target}"."events_kind_index" ATTACH PARTITION "<partition schema>"."<partition index>", rebuild an attached one that is not valid with REINDEX INDEX, and repair a partitioned one below the same way first; converge does not build an index on an existing partitioned table`,
+			});
+			await pool.query(
+				`CREATE INDEX events_low_kind ON "${target}".events_low (kind); ALTER INDEX "${target}"."events_kind_index" ATTACH PARTITION "${target}"."events_low_kind"`,
+			);
+			const next = await convergePg(pool, model([partitioned]), {
+				schema: target,
+				mode: 'check',
+			});
+			expect(next).toMatchObject({
+				kind: 'would-apply',
+				steps: [
+					{
+						kind: 'adopt_index',
+						table: 'events',
+						address: { kind: 'index', name: 'events_kind_index' },
+					},
+				],
+			});
+			expect(stepKinds(next)).toHaveLength(1);
+			await expect(
+				projectsManaged(target, 'index', 'events_kind_index', 'events'),
+			).resolves.toBe(false);
+			await expect(
+				convergePg(pool, model([partitioned]), { schema: target }),
+			).resolves.toEqual({ kind: 'applied', applied: ['adopt_index'] });
+			await expect(
+				projectsManaged(target, 'index', 'events_kind_index', 'events'),
+			).resolves.toBe(true);
+			await expect(
+				convergePg(pool, model([partitioned]), {
+					schema: target,
+					mode: 'check',
+				}),
+			).resolves.toEqual({ kind: 'no-drift' });
+		});
+
+		it('B14 / attached leaf: names the partitioned parent in its own schema, then converges after REINDEX and ATTACH', async () => {
+			const parentSchema = await indexSchema();
+			const target = await managedTables([parentTable()]);
+			const pool = await getTestPool();
+			await pool.query(
+				`CREATE TABLE "${parentSchema}".events (id integer NOT NULL, kind integer) PARTITION BY RANGE (id);
+				 CREATE TABLE "${target}".events_low (id integer NOT NULL, kind integer);
+				 INSERT INTO "${target}".events_low VALUES (1, 7);
+				 ALTER TABLE "${parentSchema}".events ATTACH PARTITION "${target}".events_low FOR VALUES FROM (0) TO (100);
+				 CREATE INDEX events_kind ON ONLY "${parentSchema}".events (kind);
+				 CREATE INDEX events_low_kind ON "${target}".events_low (kind);
+				 ALTER INDEX "${parentSchema}".events_kind ATTACH PARTITION "${target}".events_low_kind`,
+			);
+			const leaf: TableIR = {
+				name: 'events_low',
+				adopt: true,
+				columns: [intColumn('id'), intColumn('kind', true)],
+				foreignKeys: [],
+				indexes: [{ name: 'events_low_kind', columns: ['kind'] }],
+			};
+			await expect(
+				convergePg(pool, model([parentTable(), leaf]), { schema: target }),
+			).resolves.toMatchObject({ kind: 'applied' });
+			const { adopt: _adopt, ...managedLeaf } = leaf;
+			await invalidate(target, 'events_low_kind');
+			const error = await refusalOf(
+				convergePg(pool, model([parentTable(), managedLeaf]), {
+					schema: target,
+					mode: 'check',
+				}),
+			);
+			expect(error).toMatchObject({
+				refusal: 'unsupported-change',
+				detail: `converge refuses invalid index "events_low_kind" on "events_low": it is not valid and is attached to partitioned index "events_kind"; fix what made its build fail, run REINDEX INDEX "${target}"."events_low_kind", then ALTER INDEX "${parentSchema}"."events_kind" ATTACH PARTITION "${target}"."events_low_kind"`,
+			});
+			await pool.query(`REINDEX INDEX "${target}"."events_low_kind"`);
+			await pool.query(
+				`ALTER INDEX "${parentSchema}"."events_kind" ATTACH PARTITION "${target}"."events_low_kind"`,
+			);
+			const next = await convergePg(pool, model([parentTable(), managedLeaf]), {
+				schema: target,
+				mode: 'check',
+			});
+			// The leaf's record was made when the table was adopted; REINDEX keeps its OID.
+			expect(next).toEqual({ kind: 'no-drift' });
+			await expect(
+				projectsManaged(target, 'index', 'events_low_kind', 'events_low'),
+			).resolves.toBe(true);
+			await expect(
+				convergePg(pool, model([parentTable(), managedLeaf]), {
+					schema: target,
+					mode: 'check',
+				}),
+			).resolves.toEqual({ kind: 'no-drift' });
 		});
 	});
 });

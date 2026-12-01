@@ -70,6 +70,31 @@ function assertStep(owns: unknown): unknown {
 }
 
 describe('public convergePg', () => {
+	it('rejects an unknown existingTableIndexes value before connecting', async () => {
+		for (const existingTableIndexes of ['sometimes', null]) {
+			const pool = poolThatMustNotConnect();
+			const caught = await Promise.resolve()
+				.then(() =>
+					Reflect.apply(convergePg, undefined, [
+						pool,
+						physicalWithUsers(),
+						{ existingTableIndexes },
+					]),
+				)
+				.then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+			expect(caught).toBeInstanceOf(PgConvergeRefusalError);
+			expect(caught).toMatchObject({
+				refusal: 'invalid-options',
+				detail:
+					'converge existingTableIndexes must be refuse or build-in-transaction',
+			});
+			expect(pool.connect).not.toHaveBeenCalled();
+		}
+	});
+
 	it('consumes a physical snapshot without recreating its catalog names', async () => {
 		const physical = createPgPhysicalModel({
 			mode: 'physical',

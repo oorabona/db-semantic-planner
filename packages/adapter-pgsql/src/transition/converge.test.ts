@@ -1845,6 +1845,26 @@ describe('convergePg refusal boundary', () => {
 		},
 	);
 
+	it('refuses an unknown existingTableIndexes value before connecting', async () => {
+		for (const existingTableIndexes of ['sometimes', null]) {
+			const pool = poolFor();
+			const error = await Promise.resolve(
+				Reflect.apply(convergePg, undefined, [
+					pool,
+					emptyModel(),
+					{ existingTableIndexes },
+				]),
+			).catch((caught: unknown) => caught);
+
+			expect(error).toMatchObject({
+				refusal: 'invalid-options',
+				detail:
+					'converge existingTableIndexes must be refuse or build-in-transaction',
+			});
+			expect(pool.connect).not.toHaveBeenCalled();
+		}
+	});
+
 	it('keeps generic preflight failures as reinitialize-preflight-failed', async () => {
 		mocks.currency.mockResolvedValue({ kind: 'absent' });
 		mocks.preflight.mockResolvedValue({
@@ -2091,6 +2111,215 @@ describe('convergePg refusal boundary', () => {
 				}),
 			),
 		);
+	});
+
+	it('reads the partitioning of a validation target in its own schema', async () => {
+		const users: TableIR = {
+			name: 'users',
+			columns: [{ name: 'parent_id', type: 'integer', nullable: true }],
+			foreignKeys: [
+				{
+					name: 'fk_users_parent_id',
+					columns: ['parent_id'],
+					references: { schema: 'other', table: 'parent', columns: ['id'] },
+				},
+			],
+			indexes: [{ name: 'users_parent_id_index', columns: ['parent_id'] }],
+		};
+		mocks.compare.mockResolvedValue({
+			changes: [
+				{
+					...change('validate_constraint', { fk: users.foreignKeys[0] }),
+					table: 'users',
+				},
+			],
+		});
+		mockManagedObjects();
+		const base = client();
+		const query = base.query as unknown as (
+			sql: string,
+			params?: unknown[],
+		) => Promise<unknown>;
+		// The catalogue holds a partitioned other.parent and an ordinary public.parent.
+		const catalogue = [
+			{
+				nspname: 'other',
+				relname: 'parent',
+				relkind: 'p',
+				relispartition: false,
+			},
+			{
+				nspname: 'public',
+				relname: 'parent',
+				relkind: 'r',
+				relispartition: false,
+			},
+		];
+		const partitionedOther = {
+			...base,
+			query: vi.fn(async (sql: string, params?: unknown[]) => {
+				if (!sql.includes('wanted(schema_name, relation_name)'))
+					return query(sql, params);
+				const [schemas, names] = params as [string[], string[]];
+				return {
+					rows: catalogue.filter((row) =>
+						schemas.some(
+							(schemaName, position) =>
+								schemaName === row.nspname && names[position] === row.relname,
+						),
+					),
+				};
+			}),
+		} as unknown as PoolClient;
+
+		await expect(
+			convergePg(poolFor(partitionedOther), modelWithTables([users])),
+		).rejects.toMatchObject({
+			refusal: 'unsupported-change',
+			detail:
+				'converge refuses validate_constraint fk_users_parent_id on users: a partitioned table or a partition is involved',
+		});
+		expect(mocks.execute).not.toHaveBeenCalled();
+	});
+
+	it('refuses to validate a foreign key whose table is a partition', async () => {
+		const leaf: TableIR = {
+			name: 'leaf',
+			columns: [{ name: 'parent_id', type: 'integer', nullable: true }],
+			foreignKeys: [
+				{
+					name: 'fk_leaf_parent_id',
+					columns: ['parent_id'],
+					references: { table: 'parent', columns: ['id'] },
+				},
+			],
+			indexes: [{ name: 'leaf_parent_id_index', columns: ['parent_id'] }],
+		};
+		const parent: TableIR = {
+			name: 'parent',
+			columns: [{ name: 'id', type: 'integer', nullable: false }],
+			primaryKey: 'id',
+			foreignKeys: [],
+			indexes: [],
+		};
+		mocks.compare.mockResolvedValue({
+			changes: [
+				{
+					...change('validate_constraint', { fk: leaf.foreignKeys[0] }),
+					table: 'leaf',
+				},
+			],
+		});
+		mockManagedObjects();
+		const base = client();
+		const query = base.query as unknown as (
+			sql: string,
+			params?: unknown[],
+		) => Promise<unknown>;
+		const leafClient = {
+			...base,
+			query: vi.fn(async (sql: string, params?: unknown[]) =>
+				sql.includes('wanted(schema_name, relation_name)')
+					? {
+							rows: [
+								{
+									nspname: 'public',
+									relname: 'leaf',
+									relkind: 'r',
+									relispartition: true,
+								},
+								{
+									nspname: 'public',
+									relname: 'parent',
+									relkind: 'r',
+									relispartition: false,
+								},
+							],
+						}
+					: query(sql, params),
+			),
+		} as unknown as PoolClient;
+
+		await expect(
+			convergePg(poolFor(leafClient), modelWithTables([leaf, parent])),
+		).rejects.toMatchObject({
+			refusal: 'unsupported-change',
+			detail:
+				'converge refuses validate_constraint fk_leaf_parent_id on leaf: a partitioned table or a partition is involved',
+		});
+		expect(mocks.execute).not.toHaveBeenCalled();
+	});
+
+	it('digests a split foreign key manifest with its addition and its validation', async () => {
+		const parent: TableIR = {
+			name: 'parent',
+			columns: [{ name: 'id', type: 'integer', nullable: false }],
+			primaryKey: 'id',
+			foreignKeys: [],
+			indexes: [],
+		};
+		const users: TableIR = {
+			name: 'users',
+			columns: [{ name: 'parent_id', type: 'integer', nullable: true }],
+			foreignKeys: [
+				{
+					name: 'fk_users_parent_id',
+					columns: ['parent_id'],
+					references: { table: 'parent', columns: ['id'] },
+				},
+			],
+			indexes: [{ name: 'users_parent_id_index', columns: ['parent_id'] }],
+		};
+		mocks.compare.mockResolvedValue({
+			changes: [
+				{
+					...change('add_foreign_key', { fk: users.foreignKeys[0] }),
+					table: 'users',
+				},
+			],
+		});
+		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
+		mockManagedObjects();
+
+		const checked = await convergePg(
+			poolFor(),
+			modelWithTables([parent, users]),
+			{ mode: 'check' },
+		);
+		let applyInput: Parameters<typeof executeGeneratorPlan>[0] | undefined;
+		mocks.execute.mockImplementation(async (input) => {
+			applyInput = input;
+			return { outcome: 'completed' };
+		});
+		await expect(
+			convergePg(poolFor(), modelWithTables([parent, users])),
+		).resolves.toEqual({
+			kind: 'applied',
+			applied: ['add_foreign_key', 'validate_constraint'],
+		});
+		if (checked.kind !== 'would-apply' || !applyInput?.manifest)
+			throw new Error('expected a planned manifest');
+		expect(checked.steps.map(({ kind }) => kind)).toEqual([
+			'add_foreign_key',
+			'validate_constraint',
+		]);
+		expect(applyInput.manifest.steps).toHaveLength(2);
+		// The addition records its declaration NOT VALID, the validation the declared one.
+		expect(JSON.stringify(applyInput.manifest.steps[0])).toContain(
+			'"notValid":true',
+		);
+		expect(JSON.stringify(applyInput.manifest.steps[1])).toContain(
+			'"notValid":false',
+		);
+		const expectedDigest = canonicalJsonDigest({
+			kind: 'postgresql-additive-converge-v1',
+			database: 'app',
+			schema: 'public',
+			steps: applyInput.manifest.steps,
+			applicationSteps: [],
+		});
+		expect(checked.planDigest).toBe(expectedDigest);
+		expect(applyInput.planDigest).toBe(expectedDigest);
 	});
 
 	it('refuses a declared adoption mismatch before invoking the executor', async () => {
@@ -3239,29 +3468,208 @@ describe('convergePg refusal boundary', () => {
 		});
 	});
 
-	it('refuses a foreign key from a new table to an existing table', async () => {
+	it('admits a foreign key from a new table to an existing table inside the group', async () => {
+		const newTable: TableIR = {
+			name: 'new_table',
+			columns: [{ name: 'user_id', type: 'integer', nullable: false }],
+			foreignKeys: [
+				{
+					name: 'fk_new_table_user_id',
+					columns: ['user_id'],
+					references: { table: 'users', columns: ['id'] },
+				},
+			],
+			indexes: [{ name: 'new_table_user_id_index', columns: ['user_id'] }],
+		};
+		const users: TableIR = {
+			name: 'users',
+			columns: [{ name: 'id', type: 'integer', nullable: false }],
+			primaryKey: 'id',
+			foreignKeys: [],
+			indexes: [],
+		};
 		mocks.compare.mockResolvedValue({
 			changes: [
 				{
-					...change('create_table', { table: { name: 'new_table' } }),
+					...change('create_table', { table: newTable }),
 					table: 'new_table',
 				},
 				{
-					...change('add_foreign_key', {
-						fk: {
-							name: 'fk_new_table_user_id',
-							columns: ['user_id'],
-							references: { table: 'users', columns: ['id'] },
-						},
-					}),
+					...change('add_foreign_key', { fk: newTable.foreignKeys[0] }),
 					table: 'new_table',
 				},
 			],
 		});
+		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
+		mockManagedObjects();
 
-		await expect(convergePg(poolFor(), emptyModel())).rejects.toMatchObject({
-			refusal: 'unsupported-change',
+		await expect(
+			convergePg(poolFor(), modelWithTables([users, newTable])),
+		).resolves.toMatchObject({ kind: 'applied' });
+		const executionInput = mocks.execute.mock.calls[0]?.[0] as {
+			readonly atomicCreationGroup?: readonly string[];
+			readonly manifest: {
+				readonly steps: readonly {
+					readonly stepKey: string;
+					readonly kind?: string;
+				}[];
+			};
+		};
+		expect(executionInput.atomicCreationGroup).toEqual([
+			'converge:0',
+			'converge:1',
+		]);
+		expect(executionInput.manifest.steps.map(({ stepKey }) => stepKey)).toEqual(
+			['converge:0', 'converge:1'],
+		);
+	});
+
+	it('keeps a NOT VALID foreign key from a new table to an existing table inside the group', async () => {
+		const newTable: TableIR = {
+			name: 'new_table',
+			columns: [{ name: 'user_id', type: 'integer', nullable: false }],
+			foreignKeys: [
+				{
+					name: 'fk_new_table_user_id',
+					columns: ['user_id'],
+					references: { table: 'users', columns: ['id'] },
+					notValid: true,
+				},
+			],
+			indexes: [{ name: 'new_table_user_id_index', columns: ['user_id'] }],
+		};
+		const users: TableIR = {
+			name: 'users',
+			columns: [{ name: 'id', type: 'integer', nullable: false }],
+			primaryKey: 'id',
+			foreignKeys: [],
+			indexes: [],
+		};
+		mocks.compare.mockResolvedValue({
+			changes: [
+				{ ...change('create_table', { table: newTable }), table: 'new_table' },
+				{
+					...change('add_foreign_key', { fk: newTable.foreignKeys[0] }),
+					table: 'new_table',
+				},
+			],
 		});
+		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
+		mockManagedObjects();
+
+		await expect(
+			convergePg(poolFor(), modelWithTables([users, newTable])),
+		).resolves.toMatchObject({ kind: 'applied' });
+		const executionInput = mocks.execute.mock.calls[0]?.[0] as {
+			readonly atomicCreationGroup?: readonly string[];
+		};
+		expect(executionInput.atomicCreationGroup).toEqual([
+			'converge:0',
+			'converge:1',
+		]);
+	});
+
+	it('does not count a carried automatic index name toward an existing table when automatic indexes are off', async () => {
+		const newTable: TableIR = {
+			name: 'new_table',
+			columns: [{ name: 'user_id', type: 'integer', nullable: false }],
+			foreignKeys: [
+				{
+					name: 'fk_new_table_user_id',
+					columns: ['user_id'],
+					references: { table: 'users', columns: ['id'] },
+					autoIndexName: 'idx_new_table_user_id',
+				},
+			],
+			indexes: [],
+		};
+		const users: TableIR = {
+			name: 'users',
+			columns: [{ name: 'id', type: 'integer', nullable: false }],
+			primaryKey: 'id',
+			foreignKeys: [],
+			indexes: [],
+		};
+		mocks.compare.mockResolvedValue({
+			changes: [
+				{ ...change('create_table', { table: newTable }), table: 'new_table' },
+				{
+					...change('add_foreign_key', { fk: newTable.foreignKeys[0] }),
+					table: 'new_table',
+				},
+			],
+		});
+		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
+		mockManagedObjects();
+
+		await expect(
+			convergePg(poolFor(), modelWithTables([users, newTable]), {
+				fkAutoIndex: false,
+			}),
+		).rejects.toMatchObject({
+			refusal: 'unsupported-change',
+			detail: expect.stringContaining(
+				'without a declared foreign key index: new_table.user_id;',
+			),
+		});
+		expect(mocks.execute).not.toHaveBeenCalled();
+	});
+
+	it('keeps the created table alone in the group when an existing table references it', async () => {
+		const owners: TableIR = {
+			name: 'owners',
+			columns: [{ name: 'id', type: 'integer', nullable: false }],
+			primaryKey: 'id',
+			foreignKeys: [],
+			indexes: [],
+		};
+		const users: TableIR = {
+			name: 'users',
+			columns: [{ name: 'owner_id', type: 'integer', nullable: true }],
+			foreignKeys: [
+				{
+					name: 'fk_users_owner_id',
+					columns: ['owner_id'],
+					references: { table: 'owners', columns: ['id'] },
+				},
+			],
+			indexes: [{ name: 'users_owner_id_index', columns: ['owner_id'] }],
+		};
+		mocks.compare.mockResolvedValue({
+			changes: [
+				{ ...change('create_table', { table: owners }), table: 'owners' },
+				{
+					...change('add_foreign_key', { fk: users.foreignKeys[0] }),
+					table: 'users',
+				},
+			],
+		});
+		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
+		mockManagedObjects();
+
+		await expect(
+			convergePg(poolFor(), modelWithTables([owners, users])),
+		).resolves.toMatchObject({ kind: 'applied' });
+		const executionInput = mocks.execute.mock.calls[0]?.[0] as {
+			readonly atomicCreationGroup?: readonly string[];
+			readonly manifest: {
+				readonly steps: readonly {
+					readonly stepKey: string;
+					readonly dependencyOrder: readonly string[];
+				}[];
+			};
+		};
+		expect(executionInput.atomicCreationGroup).toEqual(['converge:0']);
+		expect(
+			executionInput.manifest.steps.map(({ stepKey, dependencyOrder }) => ({
+				stepKey,
+				dependencyOrder,
+			})),
+		).toEqual([
+			{ stepKey: 'converge:0', dependencyOrder: [] },
+			{ stepKey: 'converge:1', dependencyOrder: ['converge:0'] },
+			{ stepKey: 'converge:2', dependencyOrder: ['converge:1'] },
+		]);
 	});
 
 	it('refuses a drop before execution', async () => {
