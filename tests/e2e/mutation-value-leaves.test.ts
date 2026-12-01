@@ -2094,6 +2094,29 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 			expect(await write()).toEqual([{ k: 1, vc: 'abc' }]);
 			await stored();
 		}
+		// On a conflict: doUpdate writes and returns the stored value,
+		// doNothing returns nothing and keeps the row.
+		const pool = await getTestPool();
+		for (const [action, returned, kept] of [
+			['doUpdate', [{ k: 1, vc: 'abc' }], 'abc'],
+			['doNothing', [], 'old'],
+		] as const) {
+			await pool.query(
+				`INSERT INTO ${TYPMOD_SCHEMA}.t (k, vc) VALUES (1, 'old')`,
+			);
+			expect(
+				await orm
+					.upsert('t')
+					.from(batch('vc', 'abc  '))
+					.onConflict(['k'])
+					[action]()
+					.returning(['k', 'vc'])
+					.execute(),
+			).toEqual(returned);
+			expect(
+				(await stored()).map((row: Record<string, unknown>) => [row.k, row.vc]),
+			).toEqual([[1, kept]]);
+		}
 	});
 
 	it('keeps the declared semantics for a where() on the batch', async () => {
@@ -2106,14 +2129,23 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 			['vc', 'abc ', eq('vc', 'abc'), []],
 			['nm', '123.456', eq('nm', '123.46'), ['123.46']],
 		] as const) {
-			await orm
-				.insert('t')
-				.from(batch(column, value))
-				.where(condition)
-				.execute();
-			expect(
-				(await stored()).map((row: Record<string, unknown>) => row[column]),
-			).toEqual(expected);
+			for (const write of [
+				() =>
+					orm.insert('t').from(batch(column, value)).where(condition).execute(),
+				() =>
+					orm
+						.upsert('t')
+						.from(batch(column, value))
+						.where(condition)
+						.onConflict(['k'])
+						.doNothing()
+						.execute(),
+			]) {
+				await write();
+				expect(
+					(await stored()).map((row: Record<string, unknown>) => row[column]),
+				).toEqual(expected);
+			}
 		}
 	});
 
@@ -2131,6 +2163,8 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 				eq('bt', '10'),
 				'bit string length 2 does not match type bit(3)',
 			],
+			// The declared precision is evaluated for the filter itself.
+			['nm', '1000.00', eq('nm', '0'), 'numeric field overflow'],
 		] as const) {
 			for (const write of [
 				() =>
@@ -2159,14 +2193,31 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 				['k', 'vc'],
 				['int4', 'varchar'],
 			);
+		const upsert = () =>
+			orm.upsert('t').from(twoRows()).onConflict(['k']).doNothing();
 		await expect(orm.insert('t').from(twoRows()).execute()).rejects.toThrow(
 			'value too long for type character varying(3)',
 		);
+		await expect(upsert().execute()).rejects.toThrow(
+			'value too long for type character varying(3)',
+		);
 		expect(await stored()).toEqual([]);
-		await orm.insert('t').from(twoRows()).where(eq('k', 1)).execute();
-		expect(
-			(await stored()).map((row: Record<string, unknown>) => [row.k, row.vc]),
-		).toEqual([[1, 'ab']]);
+		for (const write of [
+			() => orm.insert('t').from(twoRows()).where(eq('k', 1)).execute(),
+			() =>
+				orm
+					.upsert('t')
+					.from(twoRows())
+					.where(eq('k', 1))
+					.onConflict(['k'])
+					.doNothing()
+					.execute(),
+		]) {
+			await write();
+			expect(
+				(await stored()).map((row: Record<string, unknown>) => [row.k, row.vc]),
+			).toEqual([[1, 'ab']]);
+		}
 	});
 
 	it('refuses a too-long value declared with a pg_catalog-qualified type', async () => {
@@ -2246,15 +2297,17 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 	});
 
 	it('runs a filter subquery against the table as it was before the statement', async () => {
-		// Both rows pass a filter that excludes a value already in the table:
-		// neither sees the other, inserted by the same statement.
+		// The filter excludes a value already in the table ('yy'); the two 'zz'
+		// rows pass it, neither seeing the other inserted by the same statement.
+		const pool = await getTestPool();
+		await pool.query(`INSERT INTO ${TYPMOD_SCHEMA}.t (k, vc) VALUES (9, 'yy')`);
 		await orm
 			.insert('t')
 			.from(
 				orm.batchValues(
 					[
-						[1, 2],
-						['zz', 'zz'],
+						[1, 2, 3],
+						['yy', 'zz', 'zz'],
 					],
 					['k', 'vc'],
 					['int4', 'varchar'],
@@ -2273,8 +2326,9 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 		expect(
 			(await stored()).map((row: Record<string, unknown>) => [row.k, row.vc]),
 		).toEqual([
-			[1, 'zz'],
 			[2, 'zz'],
+			[3, 'zz'],
+			[9, 'yy'],
 		]);
 	});
 
@@ -2305,13 +2359,35 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 		expect(
 			(await stored()).map((row: Record<string, unknown>) => [row.k, row.vc]),
 		).toEqual([[1, 'old']]);
+		// On an empty table the first row inserts the key, and the second fails
+		// whatever the doUpdate condition.
+		await expect(
+			orm
+				.upsert('t')
+				.from(
+					orm.batchValues(
+						[
+							[1, 1],
+							['a', 'b'],
+						],
+						['k', 'vc'],
+						['int4', 'varchar'],
+					),
+				)
+				.onConflict(['k'])
+				.doUpdate({ vc: 'yes' }, eq('vc', 'no'))
+				.execute(),
+		).rejects.toThrow(
+			'ON CONFLICT DO UPDATE command cannot affect row a second time',
+		);
+		expect(await stored()).toEqual([]);
 	});
 
 	it('refuses a declared length by name before anything is sent', async () => {
 		const declared = () =>
 			orm.batchValues([[1], ['abcdef']], ['k', 'vc'], ['int4', 'varchar(3)']);
 		await expect(orm.insert('t').from(declared()).execute()).rejects.toThrow(
-			"the batch column 'vc' is declared varchar(3), whose length would shorten a value before t.vc checks it; declare it pg_catalog.varchar so the column refuses a value too long",
+			"the batch column 'vc' is declared varchar(3), whose length would shorten a value before t.vc receives it; declare it pg_catalog.varchar to pass the value whole",
 		);
 		expect(await stored()).toEqual([]);
 	});
@@ -2338,7 +2414,6 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 			)
 			.all();
 		// timestamp(0) rounds .789 up to the next second.
-		const ts = timed[0]?.ts as Date;
-		expect([ts.getSeconds(), ts.getMilliseconds()]).toEqual([1, 0]);
+		expect(timed).toEqual([{ ts: new Date(2024, 0, 1, 10, 0, 1, 0) }]);
 	});
 });

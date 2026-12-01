@@ -1799,7 +1799,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		// whatever its width; pg_catalog.char is the single-byte "char" type.
 		const refusedLength = (column: string, type: string, unbounded: string) =>
 			expect(() => misc(column, type, ['1']).dump()).toThrow(
-				`Invalid insert: the batch column '${column}' is declared ${type}, whose length would shorten a value before misc.${column} checks it; declare it ${unbounded} so the column refuses a value too long`,
+				`Invalid insert: the batch column '${column}' is declared ${type}, whose length would shorten a value before misc.${column} receives it; declare it ${unbounded} to pass the value whole`,
 			);
 		refusedLength('code', 'char', 'pg_catalog.bpchar');
 		refusedLength('code', 'char(4)', 'pg_catalog.bpchar');
@@ -1809,7 +1809,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		refusedType('code', 'pg_catalog.char', 'char(5)', ['ABCDE']);
 		refusedType('f', 'float8', 'real', [1.5]);
 		expect(() => misc('code', 'character(5)', ['ABCDE']).dump()).toThrow(
-			"Invalid insert: the batch column 'code' is declared character(5), whose length would shorten a value before misc.code checks it; declare it pg_catalog.bpchar so the column refuses a value too long",
+			"Invalid insert: the batch column 'code' is declared character(5), whose length would shorten a value before misc.code receives it; declare it pg_catalog.bpchar to pass the value whole",
 		);
 		expect(() => misc('code', 'bpchar', ['ABCDE']).dump()).not.toThrow();
 		expect(() => misc('f', 'real', [1.5]).dump()).not.toThrow();
@@ -1924,6 +1924,20 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		await expect(write('character(5)')).rejects.toThrow(
 			"the batch column 'code' is declared character(5)",
 		);
+		await expect(
+			recorded
+				.upsert('misc')
+				.from(
+					recorded.batchValues(
+						[[1], ['AB']],
+						['id', 'code'],
+						['integer', 'character(5)'],
+					),
+				)
+				.onConflict(['id'])
+				.doNothing()
+				.execute(),
+		).rejects.toThrow("the batch column 'code' is declared character(5)");
 		expect(sent).toEqual([]);
 		await write('bpchar');
 		expect(sent.map((statement) => statement.sql)).toEqual([
@@ -1987,6 +2001,7 @@ describe('an insert or upsert from a batch refuses a declared length (#1280)', (
 			nm: { type: 'decimal', dbType: 'numeric(5,2)', nullable: true },
 			ts: { type: 'timestamp', dbType: 'timestamp(0)', nullable: true },
 			ve: { type: 'string', dbType: 'vector(3)', nullable: true },
+			vu: { type: 'string', dbType: 'varchar', nullable: true },
 		},
 	});
 	const o = createOrm({
@@ -2023,11 +2038,19 @@ describe('an insert or upsert from a batch refuses a declared length (#1280)', (
 		['vb', 'varbit(3)', 'pg_catalog.varbit'],
 		['vb', 'bit varying(3)', 'pg_catalog.varbit'],
 		['vb', 'pg_catalog.varbit(3)', 'pg_catalog.varbit'],
+		// The declaration decides, not the target: an unbounded column too.
+		['vu', 'varchar(3)', 'pg_catalog.varchar'],
 	])('refuses %s declared %s, naming %s', (column, declared, unbounded) => {
 		for (const write of ['insert', 'upsert'] as const)
 			expect(() => writes[write](column, declared).dump()).toThrow(
-				`Invalid ${write}: the batch column '${column}' is declared ${declared}, whose length would shorten a value before t.${column} checks it; declare it ${unbounded} so the column refuses a value too long`,
+				`Invalid ${write}: the batch column '${column}' is declared ${declared}, whose length would shorten a value before t.${column} receives it; declare it ${unbounded} to pass the value whole`,
 			);
+	});
+
+	it('reports another family as a type mismatch, not a length', () => {
+		expect(() => writes.insert('ch', 'varchar(3)').dump()).toThrow(
+			"Invalid insert: the batch column 'ch' has type varchar(3), but t.ch is char(2)",
+		);
 	});
 
 	it('casts an unbounded declaration as declared, and keeps other modifiers', () => {

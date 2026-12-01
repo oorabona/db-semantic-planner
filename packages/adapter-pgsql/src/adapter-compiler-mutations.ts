@@ -2154,7 +2154,7 @@ export function prepareBatchSelect(
 		const unbounded = batchTransportType(castDeclared);
 		if (unbounded !== castDeclared)
 			throw fail(
-				`the batch column '${name}' is declared ${batchDeclared}, whose length would shorten a value before ${intent.table}.${name} checks it; declare it ${unbounded} so the column refuses a value too long`,
+				`the batch column '${name}' is declared ${batchDeclared}, whose length would shorten a value before ${intent.table}.${name} receives it; declare it ${unbounded} to pass the value whole`,
 			);
 		if (
 			batchType.modifier !== undefined &&
