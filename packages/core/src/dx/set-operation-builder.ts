@@ -225,7 +225,7 @@ export class SetOperationBuilderImpl<TResult = unknown>
 				);
 			return {
 				field: spec.column,
-				direction: spec.direction ?? 'asc',
+				direction: spec.direction === undefined ? 'asc' : spec.direction,
 				...(spec.nulls !== undefined && { nulls: spec.nulls }),
 			};
 		});

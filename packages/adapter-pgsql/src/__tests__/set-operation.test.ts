@@ -1025,6 +1025,44 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 		expect(snake.compileSetOperation(folded.intent, db.model).sql).toBe(
 			'SELECT marks.file_path, lower(marks.path) FROM marks UNION ALL SELECT marks.file_path, marks.path FROM marks ORDER BY file_path ASC',
 		);
+		const bound = compile(
+			'marks | select filePath | bind v\nv | select filePath | union (marks | select filePath)',
+			db.model,
+		);
+		if (!bound.success || !bound.ast) throw new Error(bound.errors[0]?.message);
+		const boundAst = bound.ast as CompiledNqlQuery;
+		const boundSet = boundAst.setOperation as SetOperationIntent;
+		const castLeft = {
+			...(boundSet.left as QueryIntent),
+			select: {
+				type: 'expressions',
+				columns: [
+					{ kind: 'ref', column: 'v.file_path' },
+					{
+						kind: 'cast',
+						expr: { kind: 'ref', column: 'v.file_path' },
+						typeName: 'integer',
+						as: 'filePath',
+					},
+				],
+			},
+		} as unknown as QueryIntent;
+		expect(
+			snake.compile(
+				{
+					...boundAst,
+					setOperation: {
+						...boundSet,
+						left: castLeft,
+						right: castLeft,
+						orderBy: [{ field: 'filePath', direction: 'asc' }],
+					},
+				},
+				{ model: db.model },
+			).sql,
+		).toBe(
+			'WITH v AS (SELECT marks.file_path FROM marks) SELECT v.file_path, CAST(v.file_path AS integer) AS "filePath" FROM v UNION SELECT v.file_path, CAST(v.file_path AS integer) AS "filePath" FROM v ORDER BY "filePath" ASC',
+		);
 		const nested = snakeOrm
 			.select('marks')
 			.columns(['filePath', fn('lower', exprRef('marks.path'))])
@@ -1203,8 +1241,15 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 						.orderBy('int4'),
 			],
 		];
-		for (const [key, build] of cases)
-			expect(() => build().dump()).toThrow(refusal(key));
+		for (const [key, build] of cases) {
+			let message: string | undefined;
+			try {
+				build().dump();
+			} catch (error) {
+				message = (error as Error).message;
+			}
+			expect(message).toBe(refusal(key));
+		}
 	});
 
 	it('refuses an intent outside the domain at any node (RF-4)', () => {

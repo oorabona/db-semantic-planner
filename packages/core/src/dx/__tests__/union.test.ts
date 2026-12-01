@@ -380,7 +380,7 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 			[
 				() => s().orderBy([]),
 				'orderBy',
-				'a set operation is ordered by an output column name, or a non-empty list',
+				'a set operation is ordered by an output column name, or a non-empty list of { column, direction?, nulls? }',
 			],
 			[
 				() => s().orderBy(''),
@@ -395,7 +395,7 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 			[
 				() => s().orderBy(compilableOrm.tables.employees.id as never, 'desc'),
 				'orderBy',
-				'column refs and expressions are not accepted',
+				'a set operation is ordered by an output column name; column refs and expressions are not accepted',
 			],
 			[
 				() =>
@@ -404,7 +404,7 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 						'desc',
 					),
 				'orderBy',
-				'a list of keys carries its direction and nulls in each entry',
+				'a list of keys carries its direction and nulls in each entry, not as further arguments',
 			],
 			[
 				() =>
@@ -414,7 +414,7 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 						{ nulls: 'first' },
 					),
 				'orderBy',
-				'a list of keys carries its direction and nulls in each entry',
+				'a list of keys carries its direction and nulls in each entry, not as further arguments',
 			],
 			[
 				() => s().limit(-1),
@@ -426,11 +426,24 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 				'offset',
 				'offset must be a non-negative safe integer',
 			],
+			[
+				() => s().offset(2 ** 53),
+				'offset',
+				'offset must be a non-negative safe integer',
+			],
 		];
 		for (const [call, operation, reason] of cases) {
 			const refused = refusal(call);
 			expect(refused.operation).toBe(operation);
-			expect(refused.reason).toContain(reason);
+			expect(refused.reason).toBe(reason);
 		}
+		// A direction outside the domain reaches the compiler, which refuses it.
+		expect(() =>
+			s()
+				.orderBy('id', null as never)
+				.dump(),
+		).toThrow(
+			"Invalid set operation orderBy: 'id' has direction of type object; use 'asc' or 'desc'.",
+		);
 	});
 });

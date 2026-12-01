@@ -145,13 +145,21 @@ function orderedStatement(
 			);
 	}
 	const statement = (ast as { SelectStmt: Record<string, unknown> }).SelectStmt;
+	// The first leaf's own statement: no descent through a chain per node.
 	const written =
-		intent.orderBy === undefined ? new Set<string>() : writtenNames(ast);
+		intent.orderBy === undefined
+			? new Set<string>()
+			: writtenNames(first.ast ?? ast);
+	let byPublicKey: ReadonlyMap<string, readonly string[]> | undefined;
+	const names = () => {
+		byPublicKey ??= publicKeyNames(first, written);
+		return byPublicKey;
+	};
 	const sortClause = (intent.orderBy ?? []).map((key) =>
 		sortBy(
 			{
 				ColumnRef: {
-					fields: [{ String: { sval: orderKey(key.field, first, written) } }],
+					fields: [{ String: { sval: orderKey(key.field, written, names) } }],
 				},
 			},
 			key.direction === 'desc' ? 'DESC' : 'ASC',
@@ -212,31 +220,42 @@ function writtenNames(ast: Node): ReadonlySet<string> {
 }
 
 /**
+ * The written names of the first query's outputs, by public key: each name at
+ * its returned length, once.
+ */
+function publicKeyNames(
+	first: ProjectionEnvelope,
+	written: ReadonlySet<string>,
+): ReadonlyMap<string, readonly string[]> {
+	const byKey = new Map<string, string[]>();
+	if (first.projection.kind !== 'known') return byKey;
+	for (const [name, output] of first.projection.outputs) {
+		const returned = truncateIdentifier(name, 63);
+		if (!written.has(returned)) continue;
+		const names = byKey.get(output.logicalKey) ?? [];
+		if (!names.includes(returned)) names.push(returned);
+		byKey.set(output.logicalKey, names);
+	}
+	return byKey;
+}
+
+/**
  * The name the combined result returns for `field`: a name the first query
  * writes in its SQL targets, an alias or a column reference. Nothing is read
  * through `*`, and no name the database would choose is predicted. A public
- * key maps to a written name through the compiled projection. A name written
- * twice, or also returned by a target nobody named, is left to PostgreSQL,
- * which refuses the statement as ambiguous.
+ * key maps to a written name through the compiled projection, when it maps
+ * to exactly one. A name written twice is refused while the operands compile
+ * (a conflicting public key); an ambiguity that remains in the SQL, such as a
+ * written name also returned by an unaliased expression or by a `*`, is left
+ * to PostgreSQL.
  */
 function orderKey(
 	field: string,
-	first: ProjectionEnvelope,
 	written: ReadonlySet<string>,
+	names: () => ReadonlyMap<string, readonly string[]>,
 ): string {
 	if (written.has(field)) return field;
-	const projection = first.projection;
-	const mapped =
-		projection.kind === 'known'
-			? [
-					...new Set(
-						[...projection.outputs]
-							.filter(([, output]) => output.logicalKey === field)
-							.map(([name]) => truncateIdentifier(name, 63))
-							.filter((name) => written.has(name)),
-					),
-				]
-			: [];
+	const mapped = names().get(field) ?? [];
 	if (mapped.length === 1 && mapped[0] !== undefined) return mapped[0];
 	throw new Error(
 		`Cannot order a set operation by '${field}': select it there by name or give it an alias.`,

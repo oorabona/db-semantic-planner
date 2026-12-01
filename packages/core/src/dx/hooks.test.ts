@@ -3408,7 +3408,8 @@ describe('Statement read hooks', () => {
 		const after: unknown[] = [];
 		const hooks = recording(log)
 			.beforeQuery((ctx) => {
-				statements.push(ctx.statement);
+				// A copy at call time: a field added after the hook would not count.
+				statements.push(structuredClone(ctx.statement));
 				sqls.push(ctx.sql);
 				return ctx;
 			})
