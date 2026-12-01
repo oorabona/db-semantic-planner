@@ -273,6 +273,84 @@ function canonicalizeDbType(type: string): string {
 }
 
 /**
+ * A declared type without its length (#1280): the same type, catalog-qualified,
+ * for a length-bounded string or bit type (`varchar(n)`, `char(n)`, `bit(n)`,
+ * `varbit(n)` and their aliases), and the declaration itself for any other.
+ * A cast to a length shortens a value before a target column could refuse it,
+ * so an insert or upsert from a batch refuses a declaration this changes and
+ * names the result as the type to declare. A numeric or temporal precision is
+ * not a length: it rounds on assignment as on a cast. A bare `char`, `nchar`
+ * or `bit` means a length of 1; any other spelling with no length is returned
+ * as declared, an unqualified one resolved by PostgreSQL. A quoted name is the
+ * type's own name (`"char"` is the single-byte type), as is a
+ * `pg_catalog`-qualified one.
+ */
+const TRANSPORT_BY_TYPE_NAME = new Map<string, string>([
+	['varchar', 'varchar'],
+	['bpchar', 'bpchar'],
+	['bit', 'bit'],
+	['varbit', 'varbit'],
+]);
+const TRANSPORT_BY_GRAMMAR_NAME = new Map<string, string>([
+	['varchar', 'varchar'],
+	['character varying', 'varchar'],
+	['char varying', 'varchar'],
+	['national character varying', 'varchar'],
+	['national char varying', 'varchar'],
+	['nchar varying', 'varchar'],
+	['char', 'bpchar'],
+	['character', 'bpchar'],
+	['nchar', 'bpchar'],
+	['national character', 'bpchar'],
+	['national char', 'bpchar'],
+	['bpchar', 'bpchar'],
+	['bit', 'bit'],
+	['bit varying', 'varbit'],
+	['varbit', 'varbit'],
+]);
+/** Grammar spellings that mean a length of 1 when written without one. */
+const WIDTH_ONE_WITHOUT_LENGTH = new Set([
+	'char',
+	'character',
+	'nchar',
+	'national character',
+	'national char',
+	'bit',
+]);
+
+export function batchTransportType(declared: string): string {
+	const split = splitDbType(declared);
+	const arraySuffix = split.isArray ? '[]' : '';
+	const qualified = splitQualifiedIdentifier(split.base);
+	let literal: string | undefined;
+	let grammar: string | undefined;
+	if (qualified !== null) {
+		// A quoted schema keeps its case ("PG_CATALOG" is another schema); an
+		// unquoted name folds to lower case, as PostgreSQL reads it.
+		if (normalizeIdentifierForComparison(qualified.schema) !== 'pg_catalog')
+			return declared;
+		literal = normalizeIdentifierForComparison(qualified.name);
+	} else if (split.base.startsWith('"')) {
+		literal = unquoteIdentifier(split.base);
+	} else {
+		grammar = split.base.toLowerCase();
+	}
+	const family =
+		literal !== undefined
+			? TRANSPORT_BY_TYPE_NAME.get(literal)
+			: TRANSPORT_BY_GRAMMAR_NAME.get(grammar ?? '');
+	if (family === undefined) return declared;
+	if (
+		split.modifier === undefined &&
+		(grammar === undefined || !WIDTH_ONE_WITHOUT_LENGTH.has(grammar))
+	)
+		return declared;
+	// Qualified: `bit` unqualified is the keyword, which means bit(1), and a
+	// qualified name cannot be shadowed by a type on the search path.
+	return `pg_catalog.${family}${arraySuffix}`;
+}
+
+/**
  * Return a truncation-safe PostgreSQL CAST target for a database type string.
  */
 export function dbTypeCastTarget(originalDbType: string): string {
@@ -389,6 +467,12 @@ const DECLARATION_PSEUDO_TYPES = new Set([
  * `pg_catalog.integer` or `pg_catalog.char` keeps its qualified spelling. In a
  * `cast` context the declaration pseudo-types (`serial`, …) are not folded.
  */
+const NCHAR_SPELLINGS = new Set([
+	'nchar',
+	'national character',
+	'national char',
+]);
+
 export function canonicalDbTypeParts(
 	type: string,
 	context: 'cast' | 'declaration' = 'declaration',
@@ -422,13 +506,17 @@ export function canonicalDbTypeParts(
 			isArray: split.isArray,
 		};
 	}
+	// `nchar` and `national char(acter)` are PostgreSQL's spellings of `char`.
+	const charKeyword = NCHAR_SPELLINGS.has(keyword) ? 'char' : keyword;
 	const folded =
-		context === 'cast' && DECLARATION_PSEUDO_TYPES.has(keyword)
-			? keyword
-			: (TYPE_ALIASES.get(keyword) ?? keyword);
+		context === 'cast' && DECLARATION_PSEUDO_TYPES.has(charKeyword)
+			? charKeyword
+			: (TYPE_ALIASES.get(charKeyword) ?? charKeyword);
 	const implicitWidth =
 		modifier === undefined &&
-		(keyword === 'char' || keyword === 'character' || keyword === 'bit');
+		(charKeyword === 'char' ||
+			charKeyword === 'character' ||
+			charKeyword === 'bit');
 	return {
 		base: folded,
 		modifier: implicitWidth ? '1' : modifier,

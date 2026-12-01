@@ -12,6 +12,8 @@ import {
 	exprRef,
 	fn,
 	inArray,
+	like,
+	not,
 	op,
 	outerRef,
 	param,
@@ -1930,5 +1932,488 @@ describe('characterisation: from(): a source query with an unaliased expression 
 		expect(
 			(await pool.query(`SELECT id, lower FROM ${SOURCE_SCHEMA}.sink`)).rows,
 		).toEqual([{ id: 1, lower: 'ada' }]);
+	});
+});
+
+describe('from(): a batch value the column cannot hold (#1280)', () => {
+	const TYPMOD_SCHEMA = 'insert_from_batch_typmod_e2e';
+	const typmodDb = schema({
+		t: {
+			id: { type: 'integer', primaryKey: true, autoIncrement: true },
+			k: { type: 'integer', unique: true },
+			vc: { type: 'string', dbType: 'varchar(3)', nullable: true },
+			ch: { type: 'string', dbType: 'char(2)', nullable: true },
+			bt: { type: 'string', dbType: 'bit(3)', nullable: true },
+			nm: { type: 'decimal', dbType: 'numeric(5,2)', nullable: true },
+			ts: { type: 'timestamp', dbType: 'timestamp(0)', nullable: true },
+			vb: { type: 'string', dbType: 'varbit(3)', nullable: true },
+			nc: { type: 'string', dbType: 'nchar(2)', nullable: true },
+		},
+	});
+	// Batch columns are declared without a length; other modifiers as the column.
+	const types = {
+		vc: 'varchar',
+		ch: 'bpchar',
+		bt: 'pg_catalog.bit',
+		nm: 'numeric(5,2)',
+		ts: 'timestamp(0)',
+		vb: 'varbit',
+		nc: 'pg_catalog.bpchar',
+	} as const;
+	type Column = keyof typeof types;
+	let orm: any;
+	const stored = async () => {
+		const pool = await getTestPool();
+		const { rows } = await pool.query(
+			`SELECT k, vc, ch, bt::text AS bt, nm::text AS nm, ts::text AS ts, vb::text AS vb, nc FROM ${TYPMOD_SCHEMA}.t ORDER BY k`,
+		);
+		await pool.query(`TRUNCATE ${TYPMOD_SCHEMA}.t`);
+		return rows;
+	};
+	const batch = (column: Column, value: string) =>
+		orm.batchValues([[1], [value]], ['k', column], ['int4', types[column]]);
+	const writes = {
+		insert: (column: Column, value: string) =>
+			orm.insert('t').from(batch(column, value)).execute(),
+		upsert: (column: Column, value: string) =>
+			orm
+				.upsert('t')
+				.from(batch(column, value))
+				.onConflict(['k'])
+				.doNothing()
+				.execute(),
+	};
+
+	beforeAll(async () => {
+		await dropSchema(TYPMOD_SCHEMA);
+		await createSchema(TYPMOD_SCHEMA);
+		const pool = await getTestPool();
+		await sql`
+			CREATE TABLE ${sql.ref(TYPMOD_SCHEMA)}.t (
+				id serial PRIMARY KEY, k int4 UNIQUE, vc varchar(3), ch char(2),
+				bt bit(3), nm numeric(5,2), ts timestamp(0),
+				vb varbit(3), nc nchar(2)
+			)
+		`.execute(pool);
+		orm = createOrm({
+			schema: typmodDb,
+			adapter: createPgAdapter(pool, {
+				model: typmodDb.model,
+				schemaName: TYPMOD_SCHEMA,
+			}),
+			suppressDxWarnings: true,
+		});
+	});
+
+	beforeEach(async () => {
+		const pool = await getTestPool();
+		await pool.query(`TRUNCATE ${TYPMOD_SCHEMA}.t`);
+	});
+
+	afterAll(async () => {
+		await dropSchema(TYPMOD_SCHEMA);
+		await closeTestDb();
+	});
+
+	it('refuses a value too long for varchar(n), char(n) or bit(n), as values() does', async () => {
+		for (const write of ['insert', 'upsert'] as const) {
+			for (const [column, value, message] of [
+				['vc', 'abcdef', 'value too long for type character varying(3)'],
+				['ch', 'abc', 'value too long for type character(2)'],
+				['bt', '1011', 'bit string length 4 does not match type bit(3)'],
+				// A short bit string is refused too, not padded.
+				['bt', '10', 'bit string length 2 does not match type bit(3)'],
+				['vb', '1011', 'bit string too long for type bit varying(3)'],
+				['nc', 'abc', 'value too long for type character(2)'],
+			] as const) {
+				await expect(writes[write](column, value)).rejects.toThrow(message);
+				// values() refuses the same row with the same message.
+				await expect(
+					orm
+						.insert('t')
+						.values({ k: 1, [column]: value })
+						.execute(),
+				).rejects.toThrow(message);
+				expect(await stored()).toEqual([]);
+			}
+		}
+	});
+
+	it('stores values the column holds, and rounds numeric(p,s) and timestamp(p), as a single-row insert does', async () => {
+		for (const write of ['insert', 'upsert'] as const) {
+			for (const [column, value, expected] of [
+				// Full-width values, a short char padded by the column.
+				['vc', 'abc', 'abc'],
+				['ch', 'ab', 'ab'],
+				['ch', 'a', 'a '],
+				['nc', 'ab', 'ab'],
+				['nc', 'a', 'a '],
+				['bt', '101', '101'],
+				// A shorter varbit is stored as given; excess trailing spaces are
+				// dropped by the assignment.
+				['vb', '10', '10'],
+				['vc', 'abc  ', 'abc'],
+				['ch', 'ab  ', 'ab'],
+				['nm', '123.456', '123.46'],
+				['ts', '2024-01-01 10:00:00.789', '2024-01-01 10:00:01'],
+			] as const) {
+				const row = (rows: Record<string, unknown>[]) =>
+					rows.map((stored) => [stored.k, stored[column]]);
+				await writes[write](column, value);
+				const fromBatch = row(await stored());
+				await orm
+					.insert('t')
+					.values({ k: 1, [column]: value })
+					.execute();
+				const fromValues = row(await stored());
+				expect([fromBatch, fromValues]).toEqual([
+					[[1, expected]],
+					[[1, expected]],
+				]);
+			}
+		}
+	});
+
+	it('returns the values the column stored, as values() does', async () => {
+		for (const write of [
+			() =>
+				orm
+					.insert('t')
+					.from(batch('vc', 'abc  '))
+					.returning(['k', 'vc'])
+					.execute(),
+			() =>
+				orm
+					.upsert('t')
+					.from(batch('vc', 'abc  '))
+					.onConflict(['k'])
+					.doNothing()
+					.returning(['k', 'vc'])
+					.execute(),
+		]) {
+			expect(await write()).toEqual([{ k: 1, vc: 'abc' }]);
+			await stored();
+		}
+		// On a conflict: doUpdate writes and returns the stored value,
+		// doNothing returns nothing and keeps the row.
+		const pool = await getTestPool();
+		for (const [action, returned, kept] of [
+			['doUpdate', [{ k: 1, vc: 'abc' }], 'abc'],
+			['doNothing', [], 'old'],
+		] as const) {
+			await pool.query(
+				`INSERT INTO ${TYPMOD_SCHEMA}.t (k, vc) VALUES (1, 'old')`,
+			);
+			expect(
+				await orm
+					.upsert('t')
+					.from(batch('vc', 'abc  '))
+					.onConflict(['k'])
+					[action]()
+					.returning(['k', 'vc'])
+					.execute(),
+			).toEqual(returned);
+			expect(
+				(await stored()).map((row: Record<string, unknown>) => [row.k, row.vc]),
+			).toEqual([[1, kept]]);
+		}
+	});
+
+	it('keeps the declared semantics for a where() on the batch', async () => {
+		// The filter reads the declared value: bpchar equality ignores trailing
+		// spaces, an unpadded 'a' does not match like 'a_', a varchar keeps its
+		// excess space, and numeric(5,2) is compared rounded.
+		for (const [column, value, condition, expected] of [
+			['ch', 'a ', eq('ch', 'a'), ['a ']],
+			['ch', 'a', like('ch', 'a_'), []],
+			['vc', 'abc ', eq('vc', 'abc'), []],
+			['nm', '123.456', eq('nm', '123.46'), ['123.46']],
+		] as const) {
+			for (const write of [
+				() =>
+					orm.insert('t').from(batch(column, value)).where(condition).execute(),
+				() =>
+					orm
+						.upsert('t')
+						.from(batch(column, value))
+						.where(condition)
+						.onConflict(['k'])
+						.doNothing()
+						.execute(),
+			]) {
+				await write();
+				expect(
+					(await stored()).map((row: Record<string, unknown>) => row[column]),
+				).toEqual(expected);
+			}
+		}
+	});
+
+	it('refuses a too-long value that a where() selects', async () => {
+		for (const [column, value, condition, message] of [
+			[
+				'vc',
+				'abcdef',
+				eq('vc', 'abcdef'),
+				'value too long for type character varying(3)',
+			],
+			[
+				'bt',
+				'10',
+				eq('bt', '10'),
+				'bit string length 2 does not match type bit(3)',
+			],
+			// The declared precision is evaluated for the filter itself.
+			['nm', '1000.00', eq('nm', '0'), 'numeric field overflow'],
+		] as const) {
+			for (const write of [
+				() =>
+					orm.insert('t').from(batch(column, value)).where(condition).execute(),
+				() =>
+					orm
+						.upsert('t')
+						.from(batch(column, value))
+						.where(condition)
+						.onConflict(['k'])
+						.doNothing()
+						.execute(),
+			])
+				await expect(write()).rejects.toThrow(message);
+		}
+		expect(await stored()).toEqual([]);
+	});
+
+	it('refuses a batch whose second row is too long, and writes the first when a where() leaves the second out', async () => {
+		const twoRows = () =>
+			orm.batchValues(
+				[
+					[1, 2],
+					['ab', 'abcdef'],
+				],
+				['k', 'vc'],
+				['int4', 'varchar'],
+			);
+		const upsert = () =>
+			orm.upsert('t').from(twoRows()).onConflict(['k']).doNothing();
+		await expect(orm.insert('t').from(twoRows()).execute()).rejects.toThrow(
+			'value too long for type character varying(3)',
+		);
+		await expect(upsert().execute()).rejects.toThrow(
+			'value too long for type character varying(3)',
+		);
+		expect(await stored()).toEqual([]);
+		for (const write of [
+			() => orm.insert('t').from(twoRows()).where(eq('k', 1)).execute(),
+			() =>
+				orm
+					.upsert('t')
+					.from(twoRows())
+					.where(eq('k', 1))
+					.onConflict(['k'])
+					.doNothing()
+					.execute(),
+		]) {
+			await write();
+			expect(
+				(await stored()).map((row: Record<string, unknown>) => [row.k, row.vc]),
+			).toEqual([[1, 'ab']]);
+		}
+	});
+
+	it('refuses a too-long value declared with a pg_catalog-qualified type', async () => {
+		const qualified = () =>
+			orm.batchValues(
+				[[1], ['abcdef']],
+				['k', 'vc'],
+				['int4', 'pg_catalog.varchar'],
+			);
+		await expect(orm.insert('t').from(qualified()).execute()).rejects.toThrow(
+			'value too long for type character varying(3)',
+		);
+		await expect(
+			orm.upsert('t').from(qualified()).onConflict(['k']).doNothing().execute(),
+		).rejects.toThrow('value too long for type character varying(3)');
+		expect(await stored()).toEqual([]);
+	});
+
+	it('refuses a too-long value on an upsert whose row conflicts, whether it updates or skips', async () => {
+		const pool = await getTestPool();
+		for (const action of ['doUpdate', 'doNothing'] as const) {
+			await pool.query(
+				`INSERT INTO ${TYPMOD_SCHEMA}.t (k, vc) VALUES (1, 'old')`,
+			);
+			await expect(
+				orm
+					.upsert('t')
+					.from(batch('vc', 'abcdef'))
+					.onConflict(['k'])
+					[action]()
+					.execute(),
+			).rejects.toThrow('value too long for type character varying(3)');
+			expect(
+				(await stored()).map((row: Record<string, unknown>) => [row.k, row.vc]),
+			).toEqual([[1, 'old']]);
+		}
+	});
+
+	it('filters on the declared value: like matches a two-character value, not an unpadded one', async () => {
+		await orm
+			.insert('t')
+			.from(
+				orm.batchValues(
+					[
+						[1, 2],
+						['ab', 'a'],
+					],
+					['k', 'ch'],
+					['int4', 'bpchar'],
+				),
+			)
+			.where(like('ch', 'a_'))
+			.execute();
+		expect(
+			(await stored()).map((row: Record<string, unknown>) => [row.k, row.ch]),
+		).toEqual([[1, 'ab']]);
+	});
+
+	it('decodes every cell before the filter: an invalid cell fails a row the filter leaves out', async () => {
+		const bits = (second: string) =>
+			orm.batchValues(
+				[
+					[1, 2],
+					['101', second],
+				],
+				['k', 'bt'],
+				['int4', 'pg_catalog.bit'],
+			);
+		await expect(
+			orm.insert('t').from(bits('102')).where(eq('k', 1)).execute(),
+		).rejects.toThrow('"2" is not a valid binary digit');
+		expect(await stored()).toEqual([]);
+		await orm.insert('t').from(bits('100')).where(eq('k', 1)).execute();
+		expect(
+			(await stored()).map((row: Record<string, unknown>) => [row.k, row.bt]),
+		).toEqual([[1, '101']]);
+	});
+
+	it('runs a filter subquery against the table as it was before the statement', async () => {
+		// The filter excludes a value already in the table ('yy'); the two 'zz'
+		// rows pass it, neither seeing the other inserted by the same statement.
+		const pool = await getTestPool();
+		await pool.query(`INSERT INTO ${TYPMOD_SCHEMA}.t (k, vc) VALUES (9, 'yy')`);
+		await orm
+			.insert('t')
+			.from(
+				orm.batchValues(
+					[
+						[1, 2, 3],
+						['yy', 'zz', 'zz'],
+					],
+					['k', 'vc'],
+					['int4', 'varchar'],
+				),
+			)
+			.where(
+				not(
+					rawExists(
+						subquery('t')
+							.select('id')
+							.where(eq('vc', outerRef('batch.vc'))),
+					),
+				),
+			)
+			.execute();
+		expect(
+			(await stored()).map((row: Record<string, unknown>) => [row.k, row.vc]),
+		).toEqual([
+			[2, 'zz'],
+			[3, 'zz'],
+			[9, 'yy'],
+		]);
+	});
+
+	it('refuses two batch rows that would both update one existing row', async () => {
+		const pool = await getTestPool();
+		await pool.query(
+			`INSERT INTO ${TYPMOD_SCHEMA}.t (k, vc) VALUES (1, 'old')`,
+		);
+		await expect(
+			orm
+				.upsert('t')
+				.from(
+					orm.batchValues(
+						[
+							[1, 1],
+							['a', 'b'],
+						],
+						['k', 'vc'],
+						['int4', 'varchar'],
+					),
+				)
+				.onConflict(['k'])
+				.doUpdate()
+				.execute(),
+		).rejects.toThrow(
+			'ON CONFLICT DO UPDATE command cannot affect row a second time',
+		);
+		expect(
+			(await stored()).map((row: Record<string, unknown>) => [row.k, row.vc]),
+		).toEqual([[1, 'old']]);
+		// On an empty table the first row inserts the key, and the second fails
+		// whatever the doUpdate condition.
+		await expect(
+			orm
+				.upsert('t')
+				.from(
+					orm.batchValues(
+						[
+							[1, 1],
+							['a', 'b'],
+						],
+						['k', 'vc'],
+						['int4', 'varchar'],
+					),
+				)
+				.onConflict(['k'])
+				.doUpdate({ vc: 'yes' }, eq('vc', 'no'))
+				.execute(),
+		).rejects.toThrow(
+			'ON CONFLICT DO UPDATE command cannot affect row a second time',
+		);
+		expect(await stored()).toEqual([]);
+	});
+
+	it('refuses a declared length by name before anything is sent', async () => {
+		const declared = () =>
+			orm.batchValues([[1], ['abcdef']], ['k', 'vc'], ['int4', 'varchar(3)']);
+		await expect(orm.insert('t').from(declared()).execute()).rejects.toThrow(
+			"the batch column 'vc' is declared varchar(3), whose length would shorten a value before t.vc receives it; declare it pg_catalog.varchar to pass the value whole",
+		);
+		expect(await stored()).toEqual([]);
+	});
+
+	it('keeps the declared cast on a batch read', async () => {
+		const rows = await orm
+			.from(
+				orm.batchValues(
+					[['abcdef'], ['abc'], ['1011']],
+					['vc', 'ch', 'bt'],
+					['varchar(3)', 'char(2)', 'bit(3)'],
+				),
+			)
+			.all();
+		// The declared casts apply as written on a read.
+		expect(rows).toEqual([{ vc: 'abc', ch: 'ab', bt: '101' }]);
+		const timed = await orm
+			.from(
+				orm.batchValues(
+					[['2024-01-01 10:00:00.789']],
+					['ts'],
+					['timestamp(0)'],
+				),
+			)
+			.all();
+		// timestamp(0) rounds .789 up to the next second.
+		expect(timed).toEqual([{ ts: new Date(2024, 0, 1, 10, 0, 1, 0) }]);
 	});
 });
