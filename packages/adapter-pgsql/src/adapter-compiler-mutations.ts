@@ -72,6 +72,7 @@ import {
 	batchTransportType,
 	canonicalDbTypeParts,
 	dbTypeCastTarget,
+	quoteTypeIdentifier,
 	renderColumnDbType,
 	splitDbType,
 	splitQualifiedIdentifier,
@@ -2191,11 +2192,20 @@ function compileMatchInput(
 			return refuse(
 				`cannot be used when a row sets the generated column '${column}', which OVERRIDING SYSTEM VALUE would let through`,
 			);
-		const declared = validateDbType(
-			renderColumnDbType(modelColumn, deps.schemaName, {
-				qualifyTargetPublic: true,
-			}),
-		);
+		const rendered = renderColumnDbType(modelColumn, deps.schemaName, {
+			qualifyTargetPublic: true,
+		});
+		const catalogType = modelColumn.originalPgCatalogTypeName;
+		const hasDeclaredType = !!modelColumn.originalDbType?.trim();
+		let declared = rendered;
+		if (catalogType !== undefined && !splitDbType(rendered).isArray) {
+			// Use the catalog name, not a formatted alias such as "timestamp
+			// with time zone". The destination applies its own type modifiers.
+			declared = `pg_catalog.${quoteTypeIdentifier(catalogType)}`;
+		} else if (!hasDeclaredType && modelColumn.type === 'json') {
+			declared = 'pg_catalog.json';
+		}
+		declared = validateDbType(declared);
 		const rejectColumn = (reason: string): never =>
 			refuse(
 				`cannot carry column '${column}': ${reason}; remove matchInput to keep it`,
@@ -2222,7 +2232,9 @@ function compileMatchInput(
 		// Types inferred from the model denote the built-ins. An authored type
 		// spelling keeps its declared address and length-safe transport cast.
 		const elementType =
-			!modelColumn.originalDbType?.trim() && transportType === declared
+			!hasDeclaredType &&
+			transportType === declared &&
+			!splitDbType(declared).schemaQualified
 				? `pg_catalog.${stripArraySuffix(inferPgArrayType(column, { [column]: declared }))}`
 				: transportType;
 		return {

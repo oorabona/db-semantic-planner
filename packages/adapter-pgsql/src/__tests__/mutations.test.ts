@@ -18,7 +18,7 @@ import {
 	subquery,
 } from '@dbsp/core';
 
-import type { ModelIR, TableIR } from '@dbsp/types';
+import type { ColumnIR, ModelIR, TableIR } from '@dbsp/types';
 
 import type { Node } from '@pgsql/types';
 import { describe, expect, it } from 'vitest';
@@ -134,6 +134,117 @@ describe('insert returning matchInput', () => {
 	const expectedUpsert = `${reservation('upsert')} ON CONFLICT (k) DO NOTHING ${join} ${countChecks('upsert')} END) IS NULL`;
 	const insert = () => orm.insert('t');
 	const upsert = () => orm.upsert('t').values(shortRows);
+
+	function withTypeMetadata(k: Partial<ColumnIR>, n: Partial<ColumnIR> = {}) {
+		const tables = new Map(model.tables);
+		tables.set('t', {
+			...table,
+			columns: table.columns.map((column) => ({
+				...column,
+				...(column.name === 'k' ? k : column.name === 'n' ? n : {}),
+			})),
+		});
+		return createOrm({
+			model: new ModelIRImpl(tables, new Map(model.relations)),
+			adapter: createPgCompileOnlyAdapter(),
+		});
+	}
+
+	it('uses json transport for logical json and honors the explicit physical override', () => {
+		const json = withTypeMetadata(
+			{ type: 'json' },
+			{ type: 'json', originalDbType: 'pg_catalog.jsonb' },
+		);
+		const cells = [{ k: '{ "n": 1, "n": 2 }', n: '{ "n": 1, "n": 2 }' }];
+		const compiled = [
+			json.insert('t').values(cells).returning(['id', 'k'], enabled).dump(),
+			json
+				.upsert('t')
+				.values(cells)
+				.onConflict(['k'])
+				.doNothing()
+				.returning(['id', 'k'], enabled)
+				.dump(),
+		];
+		for (const [index, expected] of [
+			expectedInsert,
+			expectedUpsert,
+		].entries()) {
+			expect(compiled[index]?.sql).toBe(
+				expected
+					.replaceAll(
+						'CAST($1 AS pg_catalog.text[])',
+						'CAST($1 AS pg_catalog.json[])',
+					)
+					.replaceAll(
+						'CAST($2 AS pg_catalog.int4[])',
+						'CAST($2 AS pg_catalog.jsonb[])',
+					),
+			);
+		}
+	});
+
+	it('keeps the existing cast for authored names and models without catalog provenance', () => {
+		const legacy = withTypeMetadata({ originalDbType: 'text' });
+		const authored = schemaFn({
+			t: {
+				id: { type: 'integer', primaryKey: true, autoIncrement: true },
+				k: { type: 'text', dbType: 'pg_catalog.text' },
+				n: 'integer',
+			},
+		});
+		const qualified = createOrm({
+			schema: authored,
+			adapter: createPgCompileOnlyAdapter(),
+		});
+		const bare = createOrm({
+			schema: schemaFn({
+				t: { ...authored.definition.t, k: { type: 'text', dbType: 'text' } },
+			}),
+			adapter: createPgCompileOnlyAdapter(),
+		});
+		const bareSql = expectedInsert.replaceAll(
+			'CAST($1 AS pg_catalog.text[])',
+			'CAST($1 AS text[])',
+		);
+		expect(
+			legacy
+				.insert('t')
+				.values(shortRows)
+				.returning(['id', 'k'], enabled)
+				.dump().sql,
+		).toBe(bareSql);
+		expect(
+			bare.insert('t').values(shortRows).returning(['id', 'k'], enabled).dump()
+				.sql,
+		).toBe(bareSql);
+		expect(
+			qualified
+				.insert('t')
+				.values(shortRows)
+				.returning(['id', 'k'], enabled)
+				.dump().sql,
+		).toBe(expectedInsert);
+	});
+
+	it('refuses a JavaScript array for a logical json cell with a physical text declaration', () => {
+		const text = withTypeMetadata({
+			type: 'json',
+			originalDbType: 'pg_catalog.text',
+		});
+		expect(() =>
+			text
+				.insert('t')
+				.values({ k: [1, 2] })
+				.returning(['id'], enabled)
+				.dump(),
+		).toThrow(
+			expect.objectContaining({
+				message:
+					"Invalid insert: returning({ matchInput }) cannot carry column 'k': row 1 has an array cell outside a JSON column; remove matchInput to keep it",
+			}),
+		);
+	});
 
 	it('keeps one bound array per nullable column and guards both casts in the exact SQL', () => {
 		const input = [

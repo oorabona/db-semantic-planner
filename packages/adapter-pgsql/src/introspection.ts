@@ -97,6 +97,9 @@ interface RawColumn {
 	column_name: string;
 	data_type: string;
 	udt_name: string;
+	udt_schema: string;
+	domain_name: string | null;
+	domain_schema: string | null;
 	is_nullable: string;
 	column_default: string | null;
 	collation_name: string | null;
@@ -396,6 +399,7 @@ async function queryAllCatalogs(
 			// 1. Columns (including identity, collation, and SERIAL default ownership)
 			pool.query<RawColumn>(
 				`SELECT columns.table_name, columns.column_name, columns.data_type, columns.udt_name,
+			        columns.udt_schema, columns.domain_name, columns.domain_schema,
 			        columns.is_nullable, columns.column_default, columns.collation_name,
 			        columns.is_identity, columns.identity_generation,
 			        EXISTS (
@@ -1282,6 +1286,12 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 			formattedType.typeSchema !== 'pg_catalog'
 				? formattedType.typeSchema
 				: undefined;
+		// For a domain, the UDT fields identify the underlying type. Capture
+		// the column's own catalog type without changing its formatted spelling.
+		const originalPgCatalogTypeName =
+			(col.domain_schema ?? col.udt_schema) === 'pg_catalog'
+				? (col.domain_name ?? col.udt_name)
+				: undefined;
 
 		return {
 			name: col.column_name,
@@ -1298,6 +1308,9 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 			// adds is search_path-relative, so originalDbType is stored bare and the
 			// catalog schema/scope are stored structurally.
 			originalDbType,
+			...(originalPgCatalogTypeName !== undefined && {
+				originalPgCatalogTypeName,
+			}),
 			...(originalDbTypeSchema !== undefined
 				? {
 						originalDbTypeSchema,

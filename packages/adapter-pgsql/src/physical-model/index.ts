@@ -616,6 +616,7 @@ const columnFields = {
 	nullable: 'preserve',
 	default: 'preserve',
 	originalDbType: 'preserve',
+	originalPgCatalogTypeName: 'preserve',
 	originalDbTypeSchema: 'preserve',
 	originalDbTypeSchemaScope: 'preserve',
 	unique: 'preserve',

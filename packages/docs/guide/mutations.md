@@ -96,12 +96,13 @@ key on a skipped row leaves `null` at that position. The result is the INSERT's
 `RETURNING` image. Updates performed by AFTER INSERT triggers are outside it.
 
 Use a single-column primary key with `autoIncrement: true` or `identity` set
-in the model. The target
-must own the sequence. A partition whose identity is inherited raises a
+in a model that describes the target's identity modes. The target must own
+the sequence. A partition whose identity is inherited raises a
 missing-sequence error. Insert through the partitioned parent in that case.
 A serial column's default must return its owned sequence's value directly.
-The matching insert writes the raw reserved value, so a custom default can
-produce a different key in an ordinary insert.
+A custom default can produce a different key in an ordinary insert. The
+matching insert still reserves from the owned sequence and raises a
+primary-key violation if the reserved value is already present.
 
 The role needs INSERT on the target columns, including the key, SELECT on
 the key, projected and conflict-target columns, and USAGE or UPDATE on the
@@ -131,6 +132,17 @@ compile option, rejects larger batches. Each column array is subject to
 PostgreSQL's 1 GB field limit.
 Qualify an explicit type as `pg_catalog.text` to select the built-in type
 regardless of the connection's `search_path`.
+Matching mutations also keep the catalog identity of built-ins when you use
+the model returned by adapter introspection. Loading a fresh model recovers
+that identity for earlier models. Key eligibility still follows the model's
+generation marker.
+
+A logical `json` column without a physical override travels as PostgreSQL
+`json` in a matching write. A target `json` column preserves the original JSON
+text, and a target `jsonb` column applies its normal assignment conversion.
+An explicit `dbType` still governs the choice. Schema generation continues to
+use `jsonb` by default for the logical shorthand. Set `dbType: 'pg_catalog.json'`
+to generate a physical `json` column.
 
 If the application configures custom driver parsers, the correspondence
 guarantee relies on preserving the private `bool` and `int8` values.
