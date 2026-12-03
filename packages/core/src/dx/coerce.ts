@@ -23,6 +23,7 @@
  */
 
 import { EXPRESSION_BRAND, NotYetSupportedError, REF_BRAND } from '@dbsp/types';
+import { OUTER_REF_BRAND } from '@dbsp/types/internal';
 import type {
 	ExpressionIntent,
 	LiteralExpressionIntent,
@@ -99,9 +100,24 @@ function isBrandedExpression(
 	);
 }
 
+/** Inspect a discriminator or method without running an accessor on a data object. */
+function leafDataProperty(leaf: object, key: string): unknown {
+	for (
+		let source: object | null = leaf;
+		source !== null;
+		source = Object.getPrototypeOf(source)
+	) {
+		const descriptor = Object.getOwnPropertyDescriptor(source, key);
+		if (descriptor !== undefined) return descriptor.value;
+	}
+	return undefined;
+}
+
 function isOuterRef(leaf: object): boolean {
-	const candidate = leaf as { kind?: unknown; outer?: unknown };
-	return candidate.kind === 'ref' && candidate.outer === true;
+	return (
+		leafDataProperty(leaf, 'kind') === 'ref' &&
+		leafDataProperty(leaf, 'outer') === true
+	);
 }
 
 function isSelectBuilder(
@@ -138,13 +154,9 @@ function isNonSubqueryBuilder(leaf: object): boolean {
 		] === true
 	)
 		return true;
-	const candidate = leaf as {
-		buildIntent?: unknown;
-		buildSubqueryIntent?: unknown;
-	};
 	return (
-		typeof candidate.buildIntent === 'function' ||
-		typeof candidate.buildSubqueryIntent === 'function'
+		typeof leafDataProperty(leaf, 'buildIntent') === 'function' ||
+		typeof leafDataProperty(leaf, 'buildSubqueryIntent') === 'function'
 	);
 }
 
@@ -367,12 +379,20 @@ export function coerceValue(
 	return leaf;
 }
 
-function expressionKind(leaf: object): string | undefined {
+function expressionKind(
+	leaf: object,
+	outerRefKind?: 'branded-outer-ref',
+): string | undefined {
 	if (isBrandedExpression(leaf)) return 'an expression';
 	if (isColumnRef(leaf)) return 'a ColumnRef';
 	if (isSubqueryExpression(leaf)) return 'a SubqueryExpression';
 	if (REF_BRAND in leaf) return 'ref()';
-	if (isOuterRef(leaf)) return 'outerRef()';
+	if (
+		outerRefKind === 'branded-outer-ref'
+			? OUTER_REF_BRAND in leaf
+			: isOuterRef(leaf)
+	)
+		return 'outerRef()';
 	if (isSubqueryLeafBuilder(leaf)) return 'a query builder';
 	return undefined;
 }
@@ -464,10 +484,18 @@ export function refuseTypedFunctionOriginRef(): never {
  * Whether a value is an expression object in value position, as
  * {@link coerceValue} leaves it: an `ExpressionRef` or branded spec, a schema
  * `ref()` or an `outerRef()`. Plain values, `null`, arrays, `Date`s and plain
- * objects are not.
+ * objects are not. Matching writes use explicit markers only and also refuse
+ * expression builders and SQL markers that may be nested inside data.
  */
-export function isValueExpression(leaf: unknown): boolean {
+export function isValueExpression(leaf: unknown, form?: 'explicit'): boolean {
 	if (typeof leaf !== 'object' || leaf === null) return false;
+	if (form === 'explicit')
+		return (
+			expressionKind(leaf, 'branded-outer-ref') !== undefined ||
+			NON_SUBQUERY_BUILDER_BRAND in leaf ||
+			isSqlRaw(leaf) ||
+			leaf instanceof CaseBuilder
+		);
 	return isBrandedExpression(leaf) || REF_BRAND in leaf || isOuterRef(leaf);
 }
 

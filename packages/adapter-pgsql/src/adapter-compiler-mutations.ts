@@ -15,6 +15,7 @@ import {
 import {
 	coerceValue,
 	inspectMutationRows,
+	isValueExpression,
 	leafKind,
 	resolveSelectWhere,
 	resolveValueExpression,
@@ -40,7 +41,6 @@ import type {
 	WhereIntent,
 } from '@dbsp/types';
 import { isParamIntent, RangeAllocator } from '@dbsp/types';
-import { OUTER_REF_BRAND } from '@dbsp/types/internal';
 import type { Node, OnConflictClause } from '@pgsql/types';
 import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
 import {
@@ -1962,30 +1962,37 @@ const DATA_LEAF_KINDS = new Set(['an array', 'a Date', 'a plain object']);
  * `ref()`, `outerRef()`, a ColumnRef, a subquery…), by the leaf kinds the
  * value normalisation names (`leafKind`).
  */
-function isExpressionLeaf(cell: unknown, json = false): boolean {
-	if ((!json && isParamIntent(cell)) || isCompiledMutationValue(cell))
-		return true;
-	if (typeof cell !== 'object' || cell === null) return false;
-	const kind = leafKind(cell);
-	if (json && kind === 'outerRef()') return OUTER_REF_BRAND in cell;
-	return !DATA_LEAF_KINDS.has(kind);
+function isExpressionLeaf(cell: unknown): boolean {
+	return (
+		isParamIntent(cell) ||
+		isCompiledMutationValue(cell) ||
+		(typeof cell === 'object' &&
+			cell !== null &&
+			!DATA_LEAF_KINDS.has(leafKind(cell)))
+	);
+}
+
+/** Payload shape alone never identifies an expression in a matching write. */
+function isMatchInputExpression(cell: object): boolean {
+	return isCompiledMutationValue(cell) || isValueExpression(cell, 'explicit');
 }
 
 /**
  * Whether a value serialises as written: primitives, and arrays and plain
- * objects whose own properties are data properties (no accessor, no
- * `toJSON`), all the way down.
+ * objects whose own properties are data properties, all the way down.
+ * Matching writes check cycles and expression identity. A JSON column also
+ * reserves serializer names, while a scalar refuses actual serializers.
  */
 function isPlainJsonValue(
 	value: unknown,
-	matchInputStack?: Set<object>,
+	matching?: { transport: 'json' | 'scalar'; stack: Set<object> },
 ): boolean {
 	if (value === null) return true;
 	if (typeof value !== 'object')
 		return (
 			typeof value === 'string' ||
 			(typeof value === 'number' &&
-				(matchInputStack === undefined || Number.isFinite(value))) ||
+				(matching === undefined || Number.isFinite(value))) ||
 			typeof value === 'boolean'
 		);
 	const array = Array.isArray(value);
@@ -1996,18 +2003,13 @@ function isPlainJsonValue(
 			: prototype !== Object.prototype && prototype !== null
 	)
 		return false;
-	if (matchInputStack?.has(value)) return false;
 	if (
-		matchInputStack !== undefined &&
-		(EXPRESSION_BRAND in value ||
-			REF_BRAND in value ||
-			OUTER_REF_BRAND in value ||
-			isSqlRaw(value) ||
-			isCompiledMutationValue(value))
+		matching !== undefined &&
+		(matching.stack.has(value) || isMatchInputExpression(value))
 	)
 		return false;
-	matchInputStack?.add(value);
-	if (array && matchInputStack !== undefined) {
+	matching?.stack.add(value);
+	if (array && matching !== undefined) {
 		for (let index = 0; index < value.length; index++) {
 			if (!Object.hasOwn(value, index)) return false;
 		}
@@ -2015,8 +2017,8 @@ function isPlainJsonValue(
 	for (const key of Reflect.ownKeys(value)) {
 		if (typeof key === 'symbol') continue;
 		if (
-			key === 'toJSON' ||
-			(matchInputStack !== undefined && key === 'toPostgres')
+			(key === 'toJSON' && matching?.transport !== 'scalar') ||
+			(key === 'toPostgres' && matching?.transport === 'json')
 		)
 			return false;
 		const descriptor = Object.getOwnPropertyDescriptor(value, key);
@@ -2024,15 +2026,11 @@ function isPlainJsonValue(
 		if (descriptor.get !== undefined || descriptor.set !== undefined)
 			return false;
 		if (array && key === 'length') continue;
-		if (
-			matchInputStack !== undefined &&
-			!array &&
-			descriptor.value === undefined
-		)
+		if (matching !== undefined && !array && descriptor.value === undefined)
 			continue;
-		if (!isPlainJsonValue(descriptor.value, matchInputStack)) return false;
+		if (!isPlainJsonValue(descriptor.value, matching)) return false;
 	}
-	matchInputStack?.delete(value);
+	matching?.stack.delete(value);
 	return true;
 }
 
@@ -2041,15 +2039,14 @@ function matchInputCell(
 	transport: 'json' | 'bytea' | 'scalar',
 	refuse: (reason: string) => never,
 ): unknown {
-	const json = transport === 'json';
 	const param = normalizeParamIntent(cell);
-	const value =
-		(!json || param !== cell) && isParamIntent(param) ? param.value : cell;
-	if (isExpressionLeaf(value, json)) return refuse('an expression cell');
+	const value = param !== cell && isParamIntent(param) ? param.value : cell;
 	if (value === null || value === undefined) return null;
+	if (typeof value === 'object' && isMatchInputExpression(value))
+		return refuse('an expression cell');
 	if (transport === 'json') {
 		if (typeof value === 'string') return value;
-		if (!isPlainJsonValue(value, new Set()))
+		if (!isPlainJsonValue(value, { transport: 'json', stack: new Set() }))
 			return refuse('a non-plain JSON cell');
 		return JSON.stringify(value);
 	}
@@ -2058,17 +2055,18 @@ function matchInputCell(
 	if (ArrayBuffer.isView(value)) {
 		if (transport !== 'bytea')
 			return refuse('a binary cell outside a bytea column');
-		if (!isPlainBinary(value)) return refuse('a cell an array cannot carry');
-		return value;
+		return matchInputBinary(value) ?? refuse('a cell an array cannot carry');
 	}
 	if (
-		!carriedByUnnest(value) ||
-		(typeof value === 'object' &&
-			!(value instanceof Date) &&
-			!isPlainJsonValue(value, new Set()))
+		typeof value === 'string' ||
+		typeof value === 'number' ||
+		typeof value === 'boolean' ||
+		typeof value === 'bigint' ||
+		value instanceof Date ||
+		isPlainJsonValue(value, { transport: 'scalar', stack: new Set() })
 	)
-		return refuse('a cell an array cannot carry');
-	return value;
+		return value;
+	return refuse('a cell an array cannot carry');
 }
 
 function declaresArrayForMatchInput(declared: string): boolean {
@@ -2194,7 +2192,9 @@ function compileMatchInput(
 				`cannot be used when a row sets the generated column '${column}', which OVERRIDING SYSTEM VALUE would let through`,
 			);
 		const declared = validateDbType(
-			renderColumnDbType(modelColumn, deps.schemaName),
+			renderColumnDbType(modelColumn, deps.schemaName, {
+				qualifyTargetPublic: true,
+			}),
 		);
 		const rejectColumn = (reason: string): never =>
 			refuse(
@@ -2310,6 +2310,20 @@ function isPlainBinary(cell: ArrayBufferView): boolean {
 			(key) => typeof key === 'string' && /^\d+$/.test(key),
 		)
 	);
+}
+
+/** Use the view's bytes without enumerating its indices or passing overrides to pg. */
+function matchInputBinary(cell: ArrayBufferView): Buffer | undefined {
+	if (
+		!BINARY_PROTOTYPES.includes(Object.getPrototypeOf(cell)) ||
+		Object.hasOwn(cell, 'buffer') ||
+		Object.hasOwn(cell, 'byteOffset') ||
+		Object.hasOwn(cell, 'byteLength') ||
+		Object.hasOwn(cell, 'toString') ||
+		Object.hasOwn(cell, 'length')
+	)
+		return undefined;
+	return Buffer.from(cell.buffer, cell.byteOffset, cell.byteLength);
 }
 
 /**

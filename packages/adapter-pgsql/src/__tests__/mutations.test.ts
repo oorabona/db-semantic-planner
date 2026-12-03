@@ -491,6 +491,8 @@ describe('insert returning matchInput', () => {
 		for (const b of [
 			u.onConflict(['id']).doNothing().returning(['id'], enabled),
 			after.onConflict(['id']).doNothing(),
+			u.onConflict(['k', 'id']).doNothing().returning(['id'], enabled),
+			after.onConflict(['k', 'id']).doNothing(),
 			u.onConflictConstraint('t_pkey').doNothing().returning(['id'], enabled),
 			after.onConflictConstraint('t_pkey').doNothing(),
 			u.onConflictConstraint('pk_t').doNothing().returning(['id'], enabled),
@@ -519,6 +521,16 @@ describe('insert returning matchInput', () => {
 			['insert', fromInsert.where(eq('k', 'x'))],
 			['upsert', fromUpsert],
 			['upsert', fromUpsert.where(eq('k', 'x'))],
+			['insert', insert().returning(['id'], enabled).from(batch)],
+			[
+				'upsert',
+				orm
+					.upsert('t')
+					.returning(['id'], enabled)
+					.from(batch)
+					.onConflict(['k'])
+					.doNothing(),
+			],
 			[
 				'insert',
 				cte.query((db) =>
@@ -537,6 +549,26 @@ describe('insert returning matchInput', () => {
 						.onConflict(['k'])
 						.doNothing()
 						.returning(['id'], enabled),
+				),
+			],
+			[
+				'insert',
+				cte.query((db) =>
+					db
+						.insert('t')
+						.returning(['id'], enabled)
+						.from('input', { columns: ['k'] }),
+				),
+			],
+			[
+				'upsert',
+				cte.query((db) =>
+					db
+						.upsert('t')
+						.returning(['id'], enabled)
+						.from('input', { columns: ['k'] })
+						.onConflict(['k'])
+						.doNothing(),
 				),
 			],
 		] as const)
@@ -580,7 +612,9 @@ describe('insert returning matchInput', () => {
 					.returning(['id'], enabled)
 					.dump(),
 			).toThrow(
-				`Invalid insert: returning({ matchInput }) cannot carry ${message}; remove matchInput to keep it`,
+				expect.objectContaining({
+					message: `Invalid insert: returning({ matchInput }) cannot carry ${message}; remove matchInput to keep it`,
+				}),
 			);
 		expect(
 			orm

@@ -138,10 +138,12 @@ An `int8` parser that returns the same integer as a `bigint` is compatible.
 
 A matching batch containing SQL NULL requires `array_nulls=on` on its
 connection. With `array_nulls=off`, the statement rejects the entire batch.
-It uses the cells written by `beforeMutation` and leaves the session setting
-alone. Text `'NULL'` and JSON text `'null'` by themselves work with either
-setting. On the ordinary column-array mutation path, SQL NULL handling
-assumes PostgreSQL's default `array_nulls=on` setting.
+It uses the cells written by `beforeMutation` and checks the setting before
+casting the arrays that contain SQL NULL. PostgreSQL can reject an invalid
+value in another column during parameter binding. The session setting stays
+as configured. Text `'NULL'` and JSON text `'null'` by themselves work with
+either setting. On the ordinary column-array mutation path, SQL NULL
+handling assumes PostgreSQL's default `array_nulls=on` setting.
 
 ---
 

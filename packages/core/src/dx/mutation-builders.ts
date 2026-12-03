@@ -754,8 +754,10 @@ function copyCell(cell: unknown, preserveDescriptors: boolean): unknown {
 /** A `{ kind: 'param', value }` document (an NQL cell), not a branded DX expression. */
 function isPlainParamCell(cell: unknown): boolean {
 	return (
-		isParamIntent(cell) &&
-		[Object.prototype, null].includes(Object.getPrototypeOf(cell))
+		typeof cell === 'object' &&
+		cell !== null &&
+		[Object.prototype, null].includes(Object.getPrototypeOf(cell)) &&
+		isParamIntent(cell)
 	);
 }
 

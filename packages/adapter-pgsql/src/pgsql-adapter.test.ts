@@ -67,12 +67,18 @@ describe('matchInput execution results', () => {
 		const builder = upsert
 			? orm.upsert('t').values(values).onConflict(['name']).doNothing()
 			: orm.insert('t').values(values);
-		const { intent } = builder.returning(['id', 'name'], { matchInput }).dump();
-		if (intent.type === 'upsert')
-			return { adapter, pool, query: adapter.compileUpsert(intent) };
-		if (intent.type === 'insert')
-			return { adapter, pool, query: adapter.compileInsert(intent) };
-		throw new Error('Expected values mutation');
+		const compile = upsert
+			? vi.spyOn(adapter, 'compileUpsert')
+			: vi.spyOn(adapter, 'compileInsert');
+		try {
+			builder.returning(['id', 'name'], { matchInput }).dump();
+			const compiled = compile.mock.results[0];
+			if (compiled?.type !== 'return')
+				throw new Error('Expected the builder to compile a mutation');
+			return { adapter, pool, query: compiled.value };
+		} finally {
+			compile.mockRestore();
+		}
 	}
 
 	const third = {
@@ -177,6 +183,19 @@ describe('matchInput execution results', () => {
 			'returning({ matchInput }): repeated input ordinal',
 		);
 	});
+
+	it.each([
+		['missing', { dbsp_ord: 2, id: 30, name: 'second' }],
+		['non-boolean', { ...second, dbsp_inserted_row: 'false' }],
+	] as const)(
+		'rejects %s private presence on an upsert',
+		async (_label, row) => {
+			const { adapter, query } = setup([third, first, row], true, true);
+			const message = 'returning({ matchInput }): invalid insert presence';
+			await expect(adapter.executeWithMeta(query)).rejects.toThrow(message);
+			await expect(adapter.execute(query)).rejects.toThrow(message);
+		},
+	);
 
 	it.each([false, true])(
 		'refuses SDK rebuild of the matching form (upsert %s)',
