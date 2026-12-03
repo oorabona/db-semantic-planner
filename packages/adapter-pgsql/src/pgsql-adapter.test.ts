@@ -7,7 +7,10 @@ import { plan as nativePlan, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
 
 import { createOrm, type PlanReport, ref, schema } from '@dbsp/core';
 import { supportsExecution } from '@dbsp/core/internal';
-import { projectionlessCompiledQuery } from '@dbsp/types/adapter-sdk';
+import {
+	projectionlessCompiledQuery,
+	rebuildCompiledQuery,
+} from '@dbsp/types/adapter-sdk';
 import type { Pool, PoolClient } from 'pg';
 import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import {
@@ -44,7 +47,11 @@ describe('matchInput execution results', () => {
 		},
 	});
 
-	function setup(rows: Record<string, unknown>[]) {
+	function setup(
+		rows: Record<string, unknown>[],
+		matchInput = true,
+		upsert = false,
+	) {
 		const pool = {
 			...createMockPool(),
 			query: vi.fn(async () => ({
@@ -56,18 +63,36 @@ describe('matchInput execution results', () => {
 		} as unknown as Pool;
 		const adapter = createPgAdapter(pool, { model: db.model });
 		const orm = createOrm({ schema: db, adapter });
-		const { intent } = orm
-			.insert('t')
-			.values([{ name: 'first' }, { name: 'second' }, { name: 'third' }])
-			.returning(['id', 'name'], { matchInput: true })
-			.dump();
-		if (intent.type !== 'insert') throw new Error('Expected values insert');
-		return { adapter, query: adapter.compileInsert(intent) };
+		const values = [{ name: 'first' }, { name: 'second' }, { name: 'third' }];
+		const builder = upsert
+			? orm.upsert('t').values(values).onConflict(['name']).doNothing()
+			: orm.insert('t').values(values);
+		const { intent } = builder.returning(['id', 'name'], { matchInput }).dump();
+		if (intent.type === 'upsert')
+			return { adapter, pool, query: adapter.compileUpsert(intent) };
+		if (intent.type === 'insert')
+			return { adapter, pool, query: adapter.compileInsert(intent) };
+		throw new Error('Expected values mutation');
 	}
 
-	const third = { dbsp_ord: '3', dbsp_returned_key: 20, id: 20, name: 'third' };
-	const second = { dbsp_ord: 2, dbsp_returned_key: 30, id: 30, name: 'second' };
-	const first = { dbsp_ord: 1n, dbsp_returned_key: 10, id: 10, name: 'first' };
+	const third = {
+		dbsp_ord: '3',
+		dbsp_inserted_row: true,
+		id: 20,
+		name: 'third',
+	};
+	const second = {
+		dbsp_ord: 2,
+		dbsp_inserted_row: true,
+		id: 30,
+		name: 'second',
+	};
+	const first = {
+		dbsp_ord: 1n,
+		dbsp_inserted_row: true,
+		id: 10,
+		name: 'first',
+	};
 
 	it('places rows by ordinal and strips private fields in both execution methods', async () => {
 		const { adapter, query } = setup([third, second, first]);
@@ -101,14 +126,29 @@ describe('matchInput execution results', () => {
 			'invalid input ordinal',
 		],
 		[
-			'missing private returned key',
+			'missing private presence',
 			[third, first, { dbsp_ord: 2, id: 30, name: 'second' }],
-			'missing returned key',
+			'invalid insert presence',
 		],
 		[
-			'null private returned key on a plain insert',
-			[third, first, { ...second, dbsp_returned_key: null }],
-			'missing returned key',
+			'non-boolean presence',
+			[third, first, { ...second, dbsp_inserted_row: 'true' }],
+			'invalid insert presence',
+		],
+		[
+			'false presence on a plain insert',
+			[third, first, { ...second, dbsp_inserted_row: false }],
+			'missing inserted row',
+		],
+		[
+			'fractional ordinal',
+			[third, first, { ...second, dbsp_ord: 1.5 }],
+			'invalid input ordinal',
+		],
+		[
+			'missing ordinal',
+			[third, first, { dbsp_inserted_row: true, id: 30, name: 'second' }],
+			'invalid input ordinal',
 		],
 	] as const)(
 		'rejects a %s in both execution methods',
@@ -122,6 +162,32 @@ describe('matchInput execution results', () => {
 			);
 		},
 	);
+
+	it.each([false, true])(
+		'refuses SDK rebuild of the matching form (upsert %s)',
+		(upsert) => {
+			const { pool, query } = setup([], true, upsert);
+			expect(() => rebuildCompiledQuery(query, query)).toThrow(
+				'returning({ matchInput }): recompile the mutation',
+			);
+			expect(pool.query).not.toHaveBeenCalled();
+			const ordinary = setup([], false, upsert).query;
+			expect(rebuildCompiledQuery(ordinary, ordinary).sql).toBe(ordinary.sql);
+		},
+	);
+
+	it('refuses single-row and streaming terminals before querying', async () => {
+		const { adapter, pool, query } = setup([third, second, first]);
+		const message =
+			'returning({ matchInput }): use execute() or executeWithMeta()';
+		await expect(adapter.executeOne(query)).rejects.toThrow(message);
+		await expect(adapter.executeOneOrThrow(query)).rejects.toThrow(message);
+		await expect(async () => adapter.stream(query).next()).rejects.toThrow(
+			message,
+		);
+		expect(pool.query).not.toHaveBeenCalled();
+		expect(pool.connect).not.toHaveBeenCalled();
+	});
 });
 
 const mutationTestModel = schema({

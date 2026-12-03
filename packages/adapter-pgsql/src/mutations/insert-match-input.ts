@@ -1,12 +1,10 @@
 import type { CompiledQuery } from '@dbsp/types';
+import { preventCompiledQueryRebuild } from '@dbsp/types/adapter-sdk';
 import type { InsertStmt, Node, OnConflictClause } from '@pgsql/types';
 import {
 	binaryExpr,
 	coalesceExpr,
-	countStar,
-	eqExpr,
 	funcCall,
-	gtExpr,
 	integerNode,
 	joinExpr,
 	notExpr,
@@ -27,7 +25,7 @@ import { unnestRange } from '../unnest-range.js';
 
 type MatchInputResult = {
 	readonly ordinal: string;
-	readonly key: string;
+	readonly presence: string;
 	readonly length: number;
 	readonly allowSkipped: boolean;
 };
@@ -39,6 +37,10 @@ export function recordMatchInputResult(
 	result: MatchInputResult,
 ): void {
 	matchInputResults.set(query, result);
+	preventCompiledQueryRebuild(
+		query,
+		'returning({ matchInput }): recompile the mutation instead of rebuilding its compiled query',
+	);
 }
 
 export function matchInputResultFor(
@@ -47,9 +49,16 @@ export function matchInputResultFor(
 	return matchInputResults.get(query);
 }
 
+export function requireMatchInputArrayTerminal(query: CompiledQuery): void {
+	if (matchInputResultFor(query) !== undefined)
+		throw new Error(
+			'returning({ matchInput }): use execute() or executeWithMeta() for the complete result',
+		);
+}
+
 export function decodeMatchInput(
 	rows: readonly Record<string, unknown>[],
-	{ length, ordinal, key, allowSkipped }: MatchInputResult,
+	{ length, ordinal, presence, allowSkipped }: MatchInputResult,
 ): { rows: (Record<string, unknown> | null)[]; rowCount: number } {
 	if (rows.length !== length)
 		throw new Error(
@@ -57,7 +66,11 @@ export function decodeMatchInput(
 		);
 	const aligned = new Array<Record<string, unknown> | null>(length);
 	let rowCount = 0;
-	for (const { [ordinal]: inputOrdinal, [key]: returnedKey, ...row } of rows) {
+	for (const {
+		[ordinal]: inputOrdinal,
+		[presence]: inserted,
+		...row
+	} of rows) {
 		const position =
 			typeof inputOrdinal === 'number' ||
 			typeof inputOrdinal === 'bigint' ||
@@ -68,12 +81,22 @@ export function decodeMatchInput(
 			throw new Error('returning({ matchInput }): invalid input ordinal');
 		if (aligned[position - 1] !== undefined)
 			throw new Error('returning({ matchInput }): repeated input ordinal');
-		if (returnedKey === undefined || (returnedKey === null && !allowSkipped))
-			throw new Error('returning({ matchInput }): missing returned key');
-		aligned[position - 1] = returnedKey === null ? null : row;
-		if (returnedKey !== null) rowCount++;
+		if (typeof inserted !== 'boolean')
+			throw new Error('returning({ matchInput }): invalid insert presence');
+		if (!inserted && !allowSkipped)
+			throw new Error('returning({ matchInput }): missing inserted row');
+		aligned[position - 1] = inserted ? row : null;
+		if (inserted) rowCount++;
 	}
 	return { rows: aligned, rowCount };
+}
+
+function catalogOperator(operator: string, left: Node, right: Node): Node {
+	return binaryExpr(['pg_catalog', operator], left, right);
+}
+
+function catalogCount(): Node {
+	return funcCall(['pg_catalog', 'count'], [], { star: true });
 }
 
 export function matchInputArray(
@@ -100,7 +123,7 @@ export function matchInputArray(
 			args: [
 				{
 					CaseWhen: {
-						expr: eqExpr(setting, stringConstNode('on')),
+						expr: catalogOperator('=', setting, stringConstNode('on')),
 						result: typeCast(text, elementType, true),
 					},
 				},
@@ -129,14 +152,16 @@ function subquery(select: Node): Node {
 	return { SubLink: { subLinkType: 'EXPR_SUBLINK', subselect: select } };
 }
 
-function isNull(arg: Node): Node {
-	return { NullTest: { arg, nulltesttype: 'IS_NULL' } } as Node;
+function isNull(arg: Node, negated = false): Node {
+	return {
+		NullTest: { arg, nulltesttype: negated ? 'IS_NOT_NULL' : 'IS_NULL' },
+	};
 }
 
 function countRows(source: SqlIdentifier, where?: Node): Node {
 	return subquery(
 		selectStmt({
-			targetList: [sqlResTarget(countStar())],
+			targetList: [sqlResTarget(catalogCount())],
 			from: [sqlRangeVar(source)],
 			...(where !== undefined && { where }),
 		}),
@@ -152,11 +177,11 @@ function countRepeatedKeys(
 		targetList: [sqlResTarget(integerNode(1))],
 		from: [sqlRangeVar(source)],
 		groupBy: [sqlColumnRef(key)],
-		having: gtExpr(countStar(), integerNode(1)),
+		having: catalogOperator('>', catalogCount(), integerNode(1)),
 	});
 	return subquery(
 		selectStmt({
-			targetList: [sqlResTarget(countStar())],
+			targetList: [sqlResTarget(catalogCount())],
 			from: [
 				{ RangeSubselect: { subquery: repeated, alias: { aliasname: alias } } },
 			],
@@ -169,12 +194,15 @@ function matchCheck(prefix: string, failures: readonly [Node, string][]): Node {
 	// so PostgreSQL only evaluates the failing cast in the selected branch.
 	const args = failures.map(([count, message]) => ({
 		CaseWhen: {
-			expr: gtExpr(count, integerNode(0)),
+			expr: catalogOperator('>', count, integerNode(0)),
 			result: typeCast(
-				binaryExpr(
-					'||',
-					binaryExpr('||', stringConstNode(prefix), structuredClone(count)),
-					stringConstNode(message),
+				funcCall(
+					['pg_catalog', 'concat'],
+					[
+						stringConstNode(prefix),
+						structuredClone(count),
+						stringConstNode(message),
+					],
 				),
 				'pg_catalog.int4',
 			),
@@ -202,7 +230,7 @@ type MatchInputStatement = {
 export function buildMatchInputStatement(
 	input: MatchInputStatement,
 	state: CompilerState,
-): { ast: Node; ordinal: string; returnedKey: string } {
+): { ast: Node; ordinal: string; presence: string } {
 	const name = localNames([
 		input.table,
 		...input.physicalColumns,
@@ -215,6 +243,7 @@ export function buildMatchInputStatement(
 	const ordinal = name('ord');
 	const reservedKey = name('key');
 	const returnedKey = name('returned_key');
+	const presence = name('inserted_row');
 	const sequenceResult = name('sequence');
 	const sequence = name('sequence_name');
 	const columns = input.columns.map((column, i) => ({
@@ -239,7 +268,13 @@ export function buildMatchInputStatement(
 			sqlResTarget(
 				funcCall(
 					['pg_catalog', 'pg_get_serial_sequence'],
-					[tableParam, keyParam],
+					[
+						typeCast(
+							typeCast(tableParam, 'pg_catalog.regclass'),
+							'pg_catalog.text',
+						),
+						keyParam,
+					],
 				),
 				sequence,
 			),
@@ -329,7 +364,8 @@ export function buildMatchInputStatement(
 				'JOIN_FULL',
 				sqlRangeVar(reservation),
 				sqlRangeVar(inserted),
-				eqExpr(
+				catalogOperator(
+					'=',
 					sqlColumnRef(reservedKey, reservation),
 					sqlColumnRef(returnedKey, inserted),
 				),
@@ -348,7 +384,8 @@ export function buildMatchInputStatement(
 						subselect: selectStmt({
 							targetList: [sqlResTarget(integerNode(1))],
 							from: [sqlRangeVar(reservation)],
-							where: eqExpr(
+							where: catalogOperator(
+								'=',
 								sqlColumnRef(reservedKey, reservation),
 								sqlColumnRef(returnedKey, inserted),
 							),
@@ -369,7 +406,9 @@ export function buildMatchInputStatement(
 	];
 	if (input.conflict === undefined)
 		failures.push([
-			countRows(matched, isNull(sqlColumnRef(returnedKey, matched))),
+			// With unique keys and every returned key accounted for, the
+			// difference counts missing inputs without scanning the projection.
+			catalogOperator('-', countRows(reservation), countRows(inserted)),
 			' input rows have no inserted row',
 		]);
 
@@ -377,7 +416,10 @@ export function buildMatchInputStatement(
 		ast: selectStmt({
 			targetList: [
 				sqlResTarget(sqlColumnRef(ordinal, matched)),
-				sqlResTarget(sqlColumnRef(returnedKey, matched)),
+				sqlResTarget(
+					isNull(sqlColumnRef(returnedKey, matched), true),
+					presence,
+				),
 				...returning.map(({ name, label }) =>
 					sqlResTarget(sqlColumnRef(name, matched), queryLocal(label)),
 				),
@@ -393,6 +435,6 @@ export function buildMatchInputStatement(
 			},
 		}),
 		ordinal,
-		returnedKey,
+		presence,
 	};
 }

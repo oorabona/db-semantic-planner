@@ -40,6 +40,7 @@ import type {
 	WhereIntent,
 } from '@dbsp/types';
 import { isParamIntent, RangeAllocator } from '@dbsp/types';
+import { OUTER_REF_BRAND } from '@dbsp/types/internal';
 import type { Node, OnConflictClause } from '@pgsql/types';
 import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
 import {
@@ -71,7 +72,6 @@ import {
 	batchTransportType,
 	canonicalDbTypeParts,
 	dbTypeCastTarget,
-	isPgBuiltInTypeName,
 	renderColumnDbType,
 	splitDbType,
 	splitQualifiedIdentifier,
@@ -126,7 +126,7 @@ import {
 	DEFAULT_INSERT_CELL,
 	isCompiledMutationValue,
 } from './mutations/mutation-compiler.js';
-import { unwrapParamIntent } from './param-intent.js';
+import { normalizeParamIntent, unwrapParamIntent } from './param-intent.js';
 import {
 	finalizeEnvelope,
 	fromAstProjection,
@@ -1961,10 +1961,13 @@ const DATA_LEAF_KINDS = new Set(['an array', 'a Date', 'a plain object']);
  * `ref()`, `outerRef()`, a ColumnRef, a subquery…), by the leaf kinds the
  * value normalisation names (`leafKind`).
  */
-function isExpressionLeaf(cell: unknown): boolean {
-	if (isParamIntent(cell) || isCompiledMutationValue(cell)) return true;
+function isExpressionLeaf(cell: unknown, json = false): boolean {
+	if ((!json && isParamIntent(cell)) || isCompiledMutationValue(cell))
+		return true;
 	if (typeof cell !== 'object' || cell === null) return false;
-	return !DATA_LEAF_KINDS.has(leafKind(cell));
+	const kind = leafKind(cell);
+	if (json && kind === 'outerRef()') return OUTER_REF_BRAND in cell;
+	return !DATA_LEAF_KINDS.has(kind);
 }
 
 /**
@@ -1994,6 +1997,11 @@ function isPlainJsonValue(
 		return false;
 	if (matchInputStack?.has(value)) return false;
 	matchInputStack?.add(value);
+	if (array && matchInputStack !== undefined) {
+		for (let index = 0; index < value.length; index++) {
+			if (!Object.hasOwn(value, index)) return false;
+		}
+	}
 	for (const key of Reflect.ownKeys(value)) {
 		if (typeof key === 'symbol') continue;
 		if (
@@ -2023,8 +2031,11 @@ function matchInputCell(
 	transport: 'json' | 'bytea' | 'scalar',
 	refuse: (reason: string) => never,
 ): unknown {
-	const value = unwrapParamIntent(cell);
-	if (isExpressionLeaf(value) && (value === cell || transport !== 'json'))
+	const json = transport === 'json';
+	const param = normalizeParamIntent(cell);
+	const value =
+		(!json || param !== cell) && isParamIntent(param) ? param.value : cell;
+	if (isExpressionLeaf(value, json) && (value === cell || !json))
 		return refuse('an expression cell');
 	if (value === null || value === undefined) return null;
 	if (transport === 'json') {
@@ -2055,11 +2066,21 @@ function declaresArrayForMatchInput(declared: string): boolean {
 	const { base, isArray } = splitDbType(declared);
 	if (isArray) return true;
 	const qualified = splitQualifiedIdentifier(base);
-	if (!qualified || identifierText(qualified.schema) !== 'pg_catalog')
+	if (qualified && identifierText(qualified.schema) !== 'pg_catalog')
 		return false;
-	const name = identifierText(qualified.name);
-	return name.startsWith('_') && isPgBuiltInTypeName(name.slice(1));
+	// Catalog array names use an underscore. A caller can disambiguate a
+	// custom type with the same spelling by declaring its own schema.
+	return identifierText(qualified?.name ?? base).startsWith('_');
 }
+
+const SERIAL_TRANSPORT_TYPES = new Map([
+	['smallserial', 'pg_catalog.int2'],
+	['serial2', 'pg_catalog.int2'],
+	['serial', 'pg_catalog.int4'],
+	['serial4', 'pg_catalog.int4'],
+	['bigserial', 'pg_catalog.int8'],
+	['serial8', 'pg_catalog.int8'],
+]);
 
 function compileMatchInput(
 	intent: InsertIntent | UpsertIntent,
@@ -2188,7 +2209,9 @@ function compileMatchInput(
 				rejectColumn(`row ${i + 1} has ${kind}`),
 			),
 		);
-		const transportType = batchTransportType(declared);
+		const transportType =
+			SERIAL_TRANSPORT_TYPES.get(declared.toLowerCase()) ??
+			batchTransportType(declared);
 		// Types inferred from the model denote the built-ins. An authored type
 		// spelling keeps its declared address and length-safe transport cast.
 		const elementType =
@@ -2212,7 +2235,7 @@ function compileMatchInput(
 		mutationReturningSources(deps, table, returning, intent.returningItems),
 		intent.returningItems,
 	);
-	const { ast, ordinal, returnedKey } = buildMatchInputStatement(
+	const { ast, ordinal, presence } = buildMatchInputStatement(
 		{
 			table: tableName,
 			logicalTable: table,
@@ -2258,7 +2281,7 @@ function compileMatchInput(
 	);
 	recordMatchInputResult(compiled, {
 		ordinal,
-		key: returnedKey,
+		presence,
 		length: intent.values.length,
 		allowSkipped: intent.type === 'upsert',
 	});

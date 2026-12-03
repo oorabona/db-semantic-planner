@@ -152,6 +152,7 @@ import { decodedJsonKind, rebindReturnedCell } from './json-array-cells.js';
 import {
 	decodeMatchInput,
 	matchInputResultFor,
+	requireMatchInputArrayTerminal,
 } from './mutations/insert-match-input.js';
 import { createParamRef } from './param-ref.js';
 import type { PgPhysicalModel } from './physical-model/index.js';
@@ -4216,6 +4217,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 * Execute a query and return the first result or null.
 	 */
 	async executeOne<T>(query: CompiledQuery<T>): Promise<T | null> {
+		requireMatchInputArrayTerminal(query);
 		const results = await this.execute<T>(query);
 		return results[0] ?? null;
 	}
@@ -4251,6 +4253,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		options?: AdapterStreamOptions,
 	): AsyncIterableIterator<T> {
 		const guardedQuery = guardCompiledQuery(query, 'stream');
+		requireMatchInputArrayTerminal(guardedQuery);
 		return this.streamCursor<T>(
 			guardedQuery.sql,
 			guardedQuery.parameters,

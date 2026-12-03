@@ -63,8 +63,12 @@ describe('insert returning matchInput', () => {
 			id: sequenceKey,
 			box: { type: 'text', dbType: 'box' },
 			geometry: { type: 'text', dbType: 'gis.geometry' },
+			geography: { type: 'text', dbType: 'gis.geography' },
 			array: { type: 'text', dbType: 'text[]' },
 			catalogArray: { type: 'text', dbType: 'pg_catalog._int4' },
+			unqualifiedCatalogArray: { type: 'text', dbType: '_int4' },
+			aclArray: { type: 'text', dbType: 'pg_catalog._aclitem' },
+			customScalar: { type: 'text', dbType: 'app._int4' },
 			text: 'text',
 			number: 'integer',
 		},
@@ -93,37 +97,39 @@ describe('insert returning matchInput', () => {
 		{ k: 'k1', n: 2 },
 	];
 	const shortParameters = [['k3', 'k2', 'k1'], [0, 1, 2], '"t"', 'id'];
-	const reservation = (operation: 'insert' | 'upsert') =>
+	const reservation = (operation: 'insert' | 'upsert', target = 't') =>
 		[
 			'WITH dbsp_reserved AS (SELECT dbsp_input.dbsp_ord, pg_catalog.nextval((SELECT',
 			'COALESCE(CAST(dbsp_sequence.dbsp_sequence_name AS pg_catalog.regclass),',
 			`CAST(CAST(pg_catalog.concat('${operation} on t: key ''', CAST($4 AS pg_catalog.text),`,
 			`''' has no sequence on this table; insert through the table that owns it') AS pg_catalog.int4) AS pg_catalog.regclass))`,
-			'FROM (SELECT pg_catalog.pg_get_serial_sequence($3, $4) AS dbsp_sequence_name) AS dbsp_sequence)) AS dbsp_key, dbsp_input.dbsp_c0, dbsp_input.dbsp_c1',
+			'FROM (SELECT pg_catalog.pg_get_serial_sequence(CAST(CAST($3 AS pg_catalog.regclass) AS pg_catalog.text), $4) AS dbsp_sequence_name) AS dbsp_sequence)) AS dbsp_key, dbsp_input.dbsp_c0, dbsp_input.dbsp_c1',
 			'FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.text[])) AS dbsp_c0, pg_catalog.unnest(CAST($2 AS pg_catalog.int4[])) AS dbsp_c1,',
 			'pg_catalog.unnest(ARRAY(SELECT g FROM pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS pg_catalog.text[])), pg_catalog.cardinality(CAST($2 AS pg_catalog.int4[])))) AS g ORDER BY g)) AS dbsp_ord) AS dbsp_input),',
-			'dbsp_inserted AS (INSERT INTO t (id, k, n) SELECT dbsp_reserved.dbsp_key, dbsp_reserved.dbsp_c0, dbsp_reserved.dbsp_c1 FROM dbsp_reserved',
+			`dbsp_inserted AS (INSERT INTO ${target} (id, k, n) SELECT dbsp_reserved.dbsp_key, dbsp_reserved.dbsp_c0, dbsp_reserved.dbsp_c1 FROM dbsp_reserved`,
 		].join(' ');
 	const join = [
 		'RETURNING t.id AS dbsp_returned_key, t.id AS dbsp_r0, t.k AS dbsp_r1),',
 		'dbsp_matched AS (SELECT dbsp_reserved.dbsp_ord, dbsp_inserted.dbsp_returned_key, dbsp_inserted.dbsp_r0, dbsp_inserted.dbsp_r1',
-		'FROM dbsp_reserved FULL JOIN dbsp_inserted ON dbsp_reserved.dbsp_key = dbsp_inserted.dbsp_returned_key)',
-		'SELECT dbsp_matched.dbsp_ord, dbsp_matched.dbsp_returned_key, dbsp_matched.dbsp_r0 AS id, dbsp_matched.dbsp_r1 AS k FROM dbsp_matched',
+		'FROM dbsp_reserved FULL JOIN dbsp_inserted ON dbsp_reserved.dbsp_key OPERATOR(pg_catalog.=) dbsp_inserted.dbsp_returned_key)',
+		'SELECT dbsp_matched.dbsp_ord, dbsp_matched.dbsp_returned_key IS NOT NULL AS dbsp_inserted_row, dbsp_matched.dbsp_r0 AS id, dbsp_matched.dbsp_r1 AS k FROM dbsp_matched',
 	].join(' ');
 	const unmatched =
-		'(SELECT count(*) FROM dbsp_inserted WHERE NOT (EXISTS (SELECT 1 FROM dbsp_reserved WHERE dbsp_reserved.dbsp_key = dbsp_inserted.dbsp_returned_key)))';
+		'(SELECT pg_catalog.count(*) FROM dbsp_inserted WHERE NOT (EXISTS (SELECT 1 FROM dbsp_reserved WHERE dbsp_reserved.dbsp_key OPERATOR(pg_catalog.=) dbsp_inserted.dbsp_returned_key)))';
+	const returnedDuplicates =
+		'(SELECT pg_catalog.count(*) FROM (SELECT 1 FROM dbsp_inserted GROUP BY dbsp_returned_key HAVING pg_catalog.count(*) OPERATOR(pg_catalog.>) 1) AS dbsp_returned_duplicates)';
+	const reservedDuplicates =
+		'(SELECT pg_catalog.count(*) FROM (SELECT 1 FROM dbsp_reserved GROUP BY dbsp_key HAVING pg_catalog.count(*) OPERATOR(pg_catalog.>) 1) AS dbsp_reserved_duplicates)';
 	const countChecks = (operation: 'insert' | 'upsert') =>
 		[
 			'WHERE (SELECT CASE',
-			`WHEN ${unmatched} > 0`,
-			`THEN CAST(('${operation} on t: ' || ${unmatched}) || ' returned rows match no input row' AS pg_catalog.int4)`,
-			'WHEN (SELECT count(*) FROM (SELECT 1 FROM dbsp_inserted GROUP BY dbsp_returned_key HAVING count(*) > 1) AS dbsp_returned_duplicates) > 0',
-			`THEN CAST(('${operation} on t: ' || (SELECT count(*) FROM (SELECT 1 FROM dbsp_inserted GROUP BY dbsp_returned_key HAVING count(*) > 1) AS dbsp_returned_duplicates)) || ' returned keys repeat' AS pg_catalog.int4)`,
-			'WHEN (SELECT count(*) FROM (SELECT 1 FROM dbsp_reserved GROUP BY dbsp_key HAVING count(*) > 1) AS dbsp_reserved_duplicates) > 0',
-			`THEN CAST(('${operation} on t: ' || (SELECT count(*) FROM (SELECT 1 FROM dbsp_reserved GROUP BY dbsp_key HAVING count(*) > 1) AS dbsp_reserved_duplicates)) || ' reserved keys repeat' AS pg_catalog.int4)`,
+			`WHEN ${unmatched} OPERATOR(pg_catalog.>) 0 THEN CAST(pg_catalog.concat('${operation} on t: ', ${unmatched}, ' returned rows match no input row') AS pg_catalog.int4)`,
+			`WHEN ${returnedDuplicates} OPERATOR(pg_catalog.>) 0 THEN CAST(pg_catalog.concat('${operation} on t: ', ${returnedDuplicates}, ' returned keys repeat') AS pg_catalog.int4)`,
+			`WHEN ${reservedDuplicates} OPERATOR(pg_catalog.>) 0 THEN CAST(pg_catalog.concat('${operation} on t: ', ${reservedDuplicates}, ' reserved keys repeat') AS pg_catalog.int4)`,
 		].join(' ');
-	const missingCheck =
-		"WHEN (SELECT count(*) FROM dbsp_matched WHERE dbsp_matched.dbsp_returned_key IS NULL) > 0 THEN CAST(('insert on t: ' || (SELECT count(*) FROM dbsp_matched WHERE dbsp_matched.dbsp_returned_key IS NULL)) || ' input rows have no inserted row' AS pg_catalog.int4)";
+	const missingRows =
+		'(SELECT pg_catalog.count(*) FROM dbsp_reserved) OPERATOR(pg_catalog.-) (SELECT pg_catalog.count(*) FROM dbsp_inserted)';
+	const missingCheck = `WHEN (${missingRows}) OPERATOR(pg_catalog.>) 0 THEN CAST(pg_catalog.concat('insert on t: ', ${missingRows}, ' input rows have no inserted row') AS pg_catalog.int4)`;
 	const expectedInsert = `${reservation('insert')} ${join} ${countChecks('insert')} ${missingCheck} END) IS NULL`;
 	const expectedUpsert = `${reservation('upsert')} ON CONFLICT (k) DO NOTHING ${join} ${countChecks('upsert')} END) IS NULL`;
 	const insert = () => orm.insert('t');
@@ -135,7 +141,7 @@ describe('insert returning matchInput', () => {
 			{ k: 'other', n: 1 },
 		];
 		const guarded =
-			"CASE WHEN pg_catalog.current_setting('array_nulls') = 'on' THEN CAST(CAST($2 AS pg_catalog.text) AS pg_catalog.int4[]) ELSE CAST(CAST(CAST(pg_catalog.concat('insert on t: returning({ matchInput }) requires array_nulls=on for SQL NULL cells') AS pg_catalog.int4) AS pg_catalog.text) AS pg_catalog.int4[]) END";
+			"CASE WHEN pg_catalog.current_setting('array_nulls') OPERATOR(pg_catalog.=) 'on' THEN CAST(CAST($2 AS pg_catalog.text) AS pg_catalog.int4[]) ELSE CAST(CAST(CAST(pg_catalog.concat('insert on t: returning({ matchInput }) requires array_nulls=on for SQL NULL cells') AS pg_catalog.int4) AS pg_catalog.text) AS pg_catalog.int4[]) END";
 		const dump = insert().values(input).returning(['id', 'k'], enabled).dump();
 		expect([dump.sql, dump.parameters]).toEqual([
 			expectedInsert.replaceAll('CAST($2 AS pg_catalog.int4[])', guarded),
@@ -162,6 +168,101 @@ describe('insert returning matchInput', () => {
 			"Invalid insert: returning({ matchInput }) cannot carry column 'catalogArray': it is array-typed; remove matchInput to keep it",
 		);
 	});
+
+	it('refuses unqualified and catalogue array spellings and accepts a qualified custom scalar', () => {
+		for (const row of [
+			{ unqualifiedCatalogArray: '{1,2}' },
+			{ aclArray: '{alice=r/alice}' },
+		]) {
+			const column = Object.keys(row)[0];
+			expect(() =>
+				orm.insert('types').values(row).returning(['id'], enabled).dump(),
+			).toThrow(
+				`Invalid insert: returning({ matchInput }) cannot carry column '${column}': it is array-typed; remove matchInput to keep it`,
+			);
+		}
+		const dump = orm
+			.insert('types')
+			.values({ customScalar: 'scalar', number: 1 })
+			.returning(['id', 'customScalar'], enabled)
+			.dump();
+		const expected = expectedInsert
+			.replaceAll('insert on t:', 'insert on types:')
+			.replace(
+				'INSERT INTO t (id, k, n)',
+				'INSERT INTO types (id, "customScalar", number)',
+			)
+			.replace(
+				'RETURNING t.id AS dbsp_returned_key, t.id AS dbsp_r0, t.k AS dbsp_r1',
+				'RETURNING types.id AS dbsp_returned_key, types.id AS dbsp_r0, types."customScalar" AS dbsp_r1',
+			)
+			.replaceAll('CAST($1 AS pg_catalog.text[])', 'CAST($1 AS app._int4[])')
+			.replace(
+				'dbsp_matched.dbsp_r1 AS k',
+				'dbsp_matched.dbsp_r1 AS "customScalar"',
+			);
+		expect([dump.sql, dump.parameters]).toEqual([
+			expected,
+			[['scalar'], [1], '"types"', 'id'],
+		]);
+	});
+
+	it('compiles BY DEFAULT without an override on a qualified target', () => {
+		const byDefault = new Map(tables);
+		byDefault.set('t', {
+			...table,
+			columns: table.columns.map((column) =>
+				column.name === 'id' ? { ...column, identity: 'byDefault' } : column,
+			),
+		});
+		const db = createOrm({
+			schema: {
+				...database,
+				model: new ModelIRImpl(byDefault, new Map(database.model.relations)),
+			},
+			adapter: createPgCompileOnlyAdapter(),
+		}).withSchema('match_identity_test');
+		const dump = db
+			.insert('t')
+			.values(shortRows)
+			.returning(['id', 'k'], enabled)
+			.dump();
+		expect([dump.sql, dump.parameters]).toEqual([
+			`${reservation('insert', 'match_identity_test.t')} ${join} ${countChecks('insert')} ${missingCheck} END) IS NULL`,
+			[['k3', 'k2', 'k1'], [0, 1, 2], '"match_identity_test"."t"', 'id'],
+		]);
+	});
+
+	it.each([
+		['smallserial', 'int2'],
+		['serial2', 'int2'],
+		['serial', 'int4'],
+		['serial4', 'int4'],
+		['bigserial', 'int8'],
+		['serial8', 'int8'],
+	])(
+		'compiles the physical array cast for secondary %s',
+		(dbType, physical) => {
+			const db = createOrm({
+				schema: schemaFn({
+					t: { id: sequenceKey, k: 'text', n: { type: 'integer', dbType } },
+				}),
+				adapter: createPgCompileOnlyAdapter(),
+			});
+			const dump = db
+				.insert('t')
+				.values(shortRows)
+				.returning(['id', 'k'], enabled)
+				.dump();
+			expect([dump.sql, dump.parameters]).toEqual([
+				expectedInsert.replaceAll(
+					'CAST($2 AS pg_catalog.int4[])',
+					`CAST($2 AS pg_catalog.${physical}[])`,
+				),
+				shortParameters,
+			]);
+		},
+	);
 
 	it('refuses custom serialization nested inside scalar cells', () => {
 		let calls = 0;
@@ -286,6 +387,17 @@ describe('insert returning matchInput', () => {
 			.dump();
 		expect([i.sql, i.parameters]).toEqual([expectedInsert, shortParameters]);
 		expect([u.sql, u.parameters]).toEqual([expectedUpsert, shortParameters]);
+		const uAfterValues = orm
+			.upsert('t')
+			.returning(['id', 'k'], enabled)
+			.values(shortRows)
+			.onConflict(['k'])
+			.doNothing()
+			.dump();
+		expect([uAfterValues.sql, uAfterValues.parameters]).toEqual([
+			expectedUpsert,
+			shortParameters,
+		]);
 	});
 
 	it('keeps ordinary RETURNING when omitted, false, or replaced', () => {
@@ -297,6 +409,7 @@ describe('insert returning matchInput', () => {
 			i.returning(['id']),
 			i.returning(['id'], { matchInput: false }),
 			i.returning(['k'], enabled).returning(['id']),
+			i.returning(['k'], enabled).returning(['id'], { matchInput: false }),
 		]) {
 			const d = b.dump();
 			expect([d.sql, d.parameters]).toEqual([
@@ -308,6 +421,7 @@ describe('insert returning matchInput', () => {
 			u.returning(['id']),
 			u.returning(['id'], { matchInput: false }),
 			u.returning(['k'], enabled).returning(['id']),
+			u.returning(['k'], enabled).returning(['id'], { matchInput: false }),
 		]) {
 			const d = b.dump();
 			expect([d.sql, d.parameters]).toEqual([
@@ -438,6 +552,10 @@ describe('insert returning matchInput', () => {
 			[
 				{ geometry: 'POINT(1 2)' },
 				"column 'geometry': type geometry uses a non-comma array delimiter",
+			],
+			[
+				{ geography: 'POINT(1 2)' },
+				"column 'geography': type geography uses a non-comma array delimiter",
 			],
 			[{ array: ['a'] }, "column 'array': it is array-typed"],
 			[

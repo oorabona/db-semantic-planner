@@ -1,4 +1,5 @@
 import { brandValue, EXPRESSION_BRAND } from '@dbsp/types';
+import { OUTER_REF_BRAND } from '@dbsp/types/internal';
 /**
  * @module subquery-builder
  * Subquery builder for scalar subquery expressions in WHERE clauses.
@@ -377,11 +378,11 @@ export function outerRef(column: string): SubqueryRefIntent {
 	//
 	// `SubqueryRefIntent` now declares `readonly outer?: true` so the object
 	// literal is type-safe and no cast is needed.
-	return {
-		kind: 'ref',
-		column,
-		outer: true,
-	};
+	return brandValue(
+		{ kind: 'ref', column, outer: true } satisfies SubqueryRefIntent,
+		OUTER_REF_BRAND,
+		true,
+	);
 }
 
 // ============================================================================

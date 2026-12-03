@@ -124,14 +124,16 @@ export function nullConstNode(): Node {
  * Create an A_Expr node for binary operations
  */
 export function binaryExpr(
-	operator: string,
+	operator: string | readonly string[],
 	left: Node,
 	right: Node,
 	kind: A_Expr_Kind = 'AEXPR_OP',
 ): Node {
 	const expr: A_Expr = {
 		kind,
-		name: [stringNode(operator)],
+		name: (typeof operator === 'string' ? [operator] : operator).map(
+			stringNode,
+		),
 		lexpr: left,
 		rexpr: right,
 	};
