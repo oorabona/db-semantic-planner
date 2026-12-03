@@ -51,7 +51,6 @@ import {
 	compileSelectEnvelope,
 	nestedSelectCompiler,
 } from './adapter-compiler-select.js';
-import { typeCast } from './ast-helpers.js';
 import {
 	emittedBindName,
 	hasBindingName,
@@ -64,6 +63,7 @@ import { buildCustomFnFilter, renumberParamRefsInAst } from './compiler.js';
 import {
 	inferPgArrayType,
 	parseRawExpression,
+	stripArraySuffix,
 	transposeToColumnArrays,
 	validateBatchCardinality,
 } from './compiler-utils.js';
@@ -71,6 +71,7 @@ import {
 	batchTransportType,
 	canonicalDbTypeParts,
 	dbTypeCastTarget,
+	isPgBuiltInTypeName,
 	renderColumnDbType,
 	splitDbType,
 	splitQualifiedIdentifier,
@@ -115,6 +116,7 @@ import {
 } from './mutations/index.js';
 import {
 	buildMatchInputStatement,
+	matchInputArray,
 	recordMatchInputResult,
 } from './mutations/insert-match-input.js';
 import {
@@ -2037,9 +2039,26 @@ function matchInputCell(
 		if (transport !== 'bytea')
 			return refuse('a binary cell outside a bytea column');
 		if (!isPlainBinary(value)) return refuse('a cell an array cannot carry');
+		return value;
 	}
-	if (!carriedByUnnest(value)) return refuse('a cell an array cannot carry');
+	if (
+		!carriedByUnnest(value) ||
+		(typeof value === 'object' &&
+			!(value instanceof Date) &&
+			!isPlainJsonValue(value, new Set()))
+	)
+		return refuse('a cell an array cannot carry');
 	return value;
+}
+
+function declaresArrayForMatchInput(declared: string): boolean {
+	const { base, isArray } = splitDbType(declared);
+	if (isArray) return true;
+	const qualified = splitQualifiedIdentifier(base);
+	if (!qualified || identifierText(qualified.schema) !== 'pg_catalog')
+		return false;
+	const name = identifierText(qualified.name);
+	return name.startsWith('_') && isPgBuiltInTypeName(name.slice(1));
 }
 
 function compileMatchInput(
@@ -2153,7 +2172,8 @@ function compileMatchInput(
 			refuse(
 				`cannot carry column '${column}': ${reason}; remove matchInput to keep it`,
 			);
-		if (splitDbType(declared).isArray) return rejectColumn('it is array-typed');
+		if (declaresArrayForMatchInput(declared))
+			return rejectColumn('it is array-typed');
 		const delimiter = nonCommaDelimiterType(declared);
 		if (delimiter !== undefined)
 			return rejectColumn(`type ${delimiter} uses a non-comma array delimiter`);
@@ -2168,12 +2188,20 @@ function compileMatchInput(
 				rejectColumn(`row ${i + 1} has ${kind}`),
 			),
 		);
+		const transportType = batchTransportType(declared);
+		// Types inferred from the model denote the built-ins. An authored type
+		// spelling keeps its declared address and length-safe transport cast.
+		const elementType =
+			!modelColumn.originalDbType?.trim() && transportType === declared
+				? `pg_catalog.${stripArraySuffix(inferPgArrayType(column, { [column]: declared }))}`
+				: transportType;
 		return {
 			column: columnName(column),
-			array: typeCast(
+			array: matchInputArray(
 				bindParameter(values, state),
-				batchTransportType(declared),
-				true,
+				elementType,
+				values.includes(null),
+				`${type} on ${table}: returning({ matchInput }) requires array_nulls=on for SQL NULL cells`,
 			),
 		};
 	});
@@ -2232,6 +2260,7 @@ function compileMatchInput(
 		ordinal,
 		key: returnedKey,
 		length: intent.values.length,
+		allowSkipped: intent.type === 'upsert',
 	});
 	return compiled;
 }

@@ -9,6 +9,7 @@ import {
 	gtExpr,
 	integerNode,
 	joinExpr,
+	notExpr,
 	selectStmt,
 	sqlColumnRef,
 	sqlInsertStmt,
@@ -28,6 +29,7 @@ type MatchInputResult = {
 	readonly ordinal: string;
 	readonly key: string;
 	readonly length: number;
+	readonly allowSkipped: boolean;
 };
 
 const matchInputResults = new WeakMap<CompiledQuery, MatchInputResult>();
@@ -47,7 +49,7 @@ export function matchInputResultFor(
 
 export function decodeMatchInput(
 	rows: readonly Record<string, unknown>[],
-	{ length, ordinal, key }: MatchInputResult,
+	{ length, ordinal, key, allowSkipped }: MatchInputResult,
 ): { rows: (Record<string, unknown> | null)[]; rowCount: number } {
 	if (rows.length !== length)
 		throw new Error(
@@ -66,10 +68,50 @@ export function decodeMatchInput(
 			throw new Error('returning({ matchInput }): invalid input ordinal');
 		if (aligned[position - 1] !== undefined)
 			throw new Error('returning({ matchInput }): repeated input ordinal');
+		if (returnedKey === undefined || (returnedKey === null && !allowSkipped))
+			throw new Error('returning({ matchInput }): missing returned key');
 		aligned[position - 1] = returnedKey === null ? null : row;
 		if (returnedKey !== null) rowCount++;
 	}
 	return { rows: aligned, rowCount };
+}
+
+export function matchInputArray(
+	parameter: Node,
+	elementType: string,
+	hasSqlNull: boolean,
+	diagnostic: string,
+): Node {
+	if (!hasSqlNull) return typeCast(parameter, elementType, true);
+
+	// Force text at bind time. PostgreSQL must check the setting before it
+	// interprets any NULL tokens in the driver's array literal.
+	const text = typeCast(parameter, 'pg_catalog.text');
+	const setting = funcCall(
+		['pg_catalog', 'current_setting'],
+		[stringConstNode('array_nulls')],
+	);
+	const failure = typeCast(
+		funcCall(['pg_catalog', 'concat'], [stringConstNode(diagnostic)]),
+		'pg_catalog.int4',
+	);
+	return {
+		CaseExpr: {
+			args: [
+				{
+					CaseWhen: {
+						expr: eqExpr(setting, stringConstNode('on')),
+						result: typeCast(text, elementType, true),
+					},
+				},
+			],
+			defresult: typeCast(
+				typeCast(failure, 'pg_catalog.text'),
+				elementType,
+				true,
+			),
+		},
+	};
 }
 
 function localNames(taken: readonly string[]) {
@@ -296,7 +338,24 @@ export function buildMatchInputStatement(
 	});
 	const failures: [Node, string][] = [
 		[
-			countRows(matched, isNull(sqlColumnRef(ordinal, matched))),
+			// Test membership before materializing the full join. Repeated keys
+			// can multiply its rows before the duplicate checks get to run.
+			countRows(
+				inserted,
+				notExpr({
+					SubLink: {
+						subLinkType: 'EXISTS_SUBLINK',
+						subselect: selectStmt({
+							targetList: [sqlResTarget(integerNode(1))],
+							from: [sqlRangeVar(reservation)],
+							where: eqExpr(
+								sqlColumnRef(reservedKey, reservation),
+								sqlColumnRef(returnedKey, inserted),
+							),
+						}),
+					},
+				}),
+			),
 			' returned rows match no input row',
 		],
 		[

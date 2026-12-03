@@ -64,6 +64,7 @@ describe('insert returning matchInput', () => {
 			box: { type: 'text', dbType: 'box' },
 			geometry: { type: 'text', dbType: 'gis.geometry' },
 			array: { type: 'text', dbType: 'text[]' },
+			catalogArray: { type: 'text', dbType: 'pg_catalog._int4' },
 			text: 'text',
 			number: 'integer',
 		},
@@ -99,8 +100,8 @@ describe('insert returning matchInput', () => {
 			`CAST(CAST(pg_catalog.concat('${operation} on t: key ''', CAST($4 AS pg_catalog.text),`,
 			`''' has no sequence on this table; insert through the table that owns it') AS pg_catalog.int4) AS pg_catalog.regclass))`,
 			'FROM (SELECT pg_catalog.pg_get_serial_sequence($3, $4) AS dbsp_sequence_name) AS dbsp_sequence)) AS dbsp_key, dbsp_input.dbsp_c0, dbsp_input.dbsp_c1',
-			'FROM (SELECT pg_catalog.unnest(CAST($1 AS TEXT[])) AS dbsp_c0, pg_catalog.unnest(CAST($2 AS INTEGER[])) AS dbsp_c1,',
-			'pg_catalog.unnest(ARRAY(SELECT g FROM pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS TEXT[])), pg_catalog.cardinality(CAST($2 AS INTEGER[])))) AS g ORDER BY g)) AS dbsp_ord) AS dbsp_input),',
+			'FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.text[])) AS dbsp_c0, pg_catalog.unnest(CAST($2 AS pg_catalog.int4[])) AS dbsp_c1,',
+			'pg_catalog.unnest(ARRAY(SELECT g FROM pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS pg_catalog.text[])), pg_catalog.cardinality(CAST($2 AS pg_catalog.int4[])))) AS g ORDER BY g)) AS dbsp_ord) AS dbsp_input),',
 			'dbsp_inserted AS (INSERT INTO t (id, k, n) SELECT dbsp_reserved.dbsp_key, dbsp_reserved.dbsp_c0, dbsp_reserved.dbsp_c1 FROM dbsp_reserved',
 		].join(' ');
 	const join = [
@@ -109,11 +110,13 @@ describe('insert returning matchInput', () => {
 		'FROM dbsp_reserved FULL JOIN dbsp_inserted ON dbsp_reserved.dbsp_key = dbsp_inserted.dbsp_returned_key)',
 		'SELECT dbsp_matched.dbsp_ord, dbsp_matched.dbsp_returned_key, dbsp_matched.dbsp_r0 AS id, dbsp_matched.dbsp_r1 AS k FROM dbsp_matched',
 	].join(' ');
+	const unmatched =
+		'(SELECT count(*) FROM dbsp_inserted WHERE NOT (EXISTS (SELECT 1 FROM dbsp_reserved WHERE dbsp_reserved.dbsp_key = dbsp_inserted.dbsp_returned_key)))';
 	const countChecks = (operation: 'insert' | 'upsert') =>
 		[
 			'WHERE (SELECT CASE',
-			'WHEN (SELECT count(*) FROM dbsp_matched WHERE dbsp_matched.dbsp_ord IS NULL) > 0',
-			`THEN CAST(('${operation} on t: ' || (SELECT count(*) FROM dbsp_matched WHERE dbsp_matched.dbsp_ord IS NULL)) || ' returned rows match no input row' AS pg_catalog.int4)`,
+			`WHEN ${unmatched} > 0`,
+			`THEN CAST(('${operation} on t: ' || ${unmatched}) || ' returned rows match no input row' AS pg_catalog.int4)`,
 			'WHEN (SELECT count(*) FROM (SELECT 1 FROM dbsp_inserted GROUP BY dbsp_returned_key HAVING count(*) > 1) AS dbsp_returned_duplicates) > 0',
 			`THEN CAST(('${operation} on t: ' || (SELECT count(*) FROM (SELECT 1 FROM dbsp_inserted GROUP BY dbsp_returned_key HAVING count(*) > 1) AS dbsp_returned_duplicates)) || ' returned keys repeat' AS pg_catalog.int4)`,
 			'WHEN (SELECT count(*) FROM (SELECT 1 FROM dbsp_reserved GROUP BY dbsp_key HAVING count(*) > 1) AS dbsp_reserved_duplicates) > 0',
@@ -125,6 +128,62 @@ describe('insert returning matchInput', () => {
 	const expectedUpsert = `${reservation('upsert')} ON CONFLICT (k) DO NOTHING ${join} ${countChecks('upsert')} END) IS NULL`;
 	const insert = () => orm.insert('t');
 	const upsert = () => orm.upsert('t').values(shortRows);
+
+	it('keeps one bound array per nullable column and guards both casts in the exact SQL', () => {
+		const input = [
+			{ k: 'text', n: null },
+			{ k: 'other', n: 1 },
+		];
+		const guarded =
+			"CASE WHEN pg_catalog.current_setting('array_nulls') = 'on' THEN CAST(CAST($2 AS pg_catalog.text) AS pg_catalog.int4[]) ELSE CAST(CAST(CAST(pg_catalog.concat('insert on t: returning({ matchInput }) requires array_nulls=on for SQL NULL cells') AS pg_catalog.int4) AS pg_catalog.text) AS pg_catalog.int4[]) END";
+		const dump = insert().values(input).returning(['id', 'k'], enabled).dump();
+		expect([dump.sql, dump.parameters]).toEqual([
+			expectedInsert.replaceAll('CAST($2 AS pg_catalog.int4[])', guarded),
+			[['text', 'other'], [null, 1], '"t"', 'id'],
+		]);
+
+		const ordinary = insert()
+			.values(Array.from({ length: 60 }, () => ({ k: 'text', n: null })))
+			.returning(['id', 'k'])
+			.dump();
+		expect(ordinary.sql).toBe(
+			'INSERT INTO t (k, n) SELECT unnest(CAST($1 AS text[])) AS k, unnest(CAST($2 AS int4[])) AS n RETURNING t.id AS id, t.k AS k',
+		);
+	});
+
+	it('refuses a named catalog array type before execution', () => {
+		expect(() =>
+			orm
+				.insert('types')
+				.values({ catalogArray: '{1,2}' })
+				.returning(['id'], enabled)
+				.dump(),
+		).toThrow(
+			"Invalid insert: returning({ matchInput }) cannot carry column 'catalogArray': it is array-typed; remove matchInput to keep it",
+		);
+	});
+
+	it('refuses custom serialization nested inside scalar cells', () => {
+		let calls = 0;
+		const value = param({
+			nested: {
+				toJSON() {
+					calls++;
+					return 'serialized';
+				},
+			},
+		});
+		expect(() =>
+			orm
+				.insert('types')
+				.values({ text: value } as never)
+				.returning(['id'], enabled)
+				.dump(),
+		).toThrow(
+			"Invalid insert: returning({ matchInput }) cannot carry column 'text': row 1 has a cell an array cannot carry; remove matchInput to keep it",
+		);
+		expect(calls).toBe(0);
+	});
 
 	it('compiles the same exact one-statement SQL for 3 or 60 rows', () => {
 		const keys = [

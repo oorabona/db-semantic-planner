@@ -1598,7 +1598,7 @@ export class InsertBuilder<
 	/**
 	 * Set values to insert.
 	 * Accepts a single object or an array for bulk insert.
-	 * Missing enumerable own keys use DEFAULT; explicit undefined and null use SQL NULL.
+	 * Missing enumerable own keys use DEFAULT. SQL VALUES writes explicit undefined and null as SQL NULL.
 	 */
 	values<TInput extends Insertable<TRow> | readonly Insertable<TRow>[]>(
 		data: TInput &
@@ -2254,7 +2254,7 @@ export class UpsertBuilder<
 	/**
 	 * Set values to insert.
 	 * Accepts a single object or an array for bulk upsert.
-	 * Batch rows must share enumerable own keys; explicit undefined and null use SQL NULL.
+	 * Batch rows must share enumerable own keys. SQL VALUES writes explicit undefined and null as SQL NULL.
 	 */
 	values<TInput extends Insertable<TRow> | readonly Insertable<TRow>[]>(
 		data: TInput &

@@ -24,7 +24,7 @@ orm.insert('users')
 
 ### Bulk Insert
 
-Pass an array to `.values()` to insert multiple rows in a single statement. Missing enumerable own keys use the column DEFAULT in that row, while explicit `undefined` or `null` uses SQL NULL; heterogeneous inserts always use VALUES, and so does a large batch whose cells a column array cannot carry (see [Large batches](#large-batches)). Heterogeneous inserts are limited to 131,070 cells (rows × union columns, twice the PostgreSQL bind limit); split larger batches by shape.
+Pass an array to `.values()` to insert multiple rows in a single statement. Missing enumerable own keys use the column DEFAULT in that row. Explicit `undefined` or `null` uses SQL NULL on the VALUES path. Heterogeneous inserts and large batches whose cells a column array cannot carry use VALUES (see [Large batches](#large-batches)). Heterogeneous inserts are limited to 131,070 cells (rows × union columns, twice the PostgreSQL bind limit). Split larger batches by shape.
 
 ```typescript
 orm.insert('users')
@@ -107,7 +107,7 @@ The option requires an explicit, nonempty returning column list without
 `ALWAYS` identity column are refused. The adapter must declare
 `supportsInsertMatchInput` and implement `executeWithMeta()` to execute it.
 
-Input values travel in column arrays. Use scalar cells or `param(v)`; other
+Input values travel in column arrays. Use scalar cells or `param(v)`. Other
 expressions, array-typed columns, types with non-comma delimiters, and arrays
 outside JSON columns are refused. Binary cells require `bytea`. JSON cells
 accept plain JSON values or JSON text. A JavaScript `null` or `undefined` is
@@ -115,6 +115,13 @@ SQL NULL, while the string `'null'` is JSON null. Custom serializer objects
 and non-finite JSON numbers are refused. `maxBatchSize`, when given as a
 compile option, rejects larger batches. Each column array is subject to
 PostgreSQL's 1 GB field limit.
+
+A matching batch containing SQL NULL requires `array_nulls=on` on its
+connection. With `array_nulls=off`, the statement rejects the entire batch.
+It uses the cells written by `beforeMutation` and leaves the session setting
+alone. Text `'NULL'` and JSON text `'null'` by themselves work with either
+setting. On the ordinary column-array mutation path, SQL NULL handling
+assumes PostgreSQL's default `array_nulls=on` setting.
 
 ---
 
@@ -376,7 +383,7 @@ if (
 
 ## Upsert
 
-Insert a row, or update it on conflict. Batch upsert rows must have identical enumerable own keys (key order may differ); explicit `undefined` or `null` uses SQL NULL.
+Insert a row, or update it on conflict. Batch upsert rows must have identical enumerable own keys (key order may differ). Explicit `undefined` or `null` uses SQL NULL on the VALUES path. PostgreSQL's ordinary column-array path assumes `array_nulls=on` to store SQL NULL.
 
 `doUpdate({})` is refused: name a column to update, or use `doNothing()`. A `doUpdate()` without arguments updates the inserted columns (with a column target, those that are not conflict columns); when that leaves none, the upsert is refused rather than compiled with an empty `DO UPDATE SET`. `doUpdate()` also needs a conflict target: `onConflict([])` with `doUpdate()` is refused, while `onConflict([])` with `doNothing()` compiles `ON CONFLICT DO NOTHING`.
 

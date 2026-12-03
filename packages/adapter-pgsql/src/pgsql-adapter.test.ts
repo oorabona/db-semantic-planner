@@ -100,6 +100,16 @@ describe('matchInput execution results', () => {
 			[third, first, { ...second, dbsp_ord: '4' }],
 			'invalid input ordinal',
 		],
+		[
+			'missing private returned key',
+			[third, first, { dbsp_ord: 2, id: 30, name: 'second' }],
+			'missing returned key',
+		],
+		[
+			'null private returned key on a plain insert',
+			[third, first, { ...second, dbsp_returned_key: null }],
+			'missing returned key',
+		],
 	] as const)(
 		'rejects a %s in both execution methods',
 		async (_label, returned, message) => {
