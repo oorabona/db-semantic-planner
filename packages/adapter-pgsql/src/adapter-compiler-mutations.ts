@@ -51,6 +51,7 @@ import {
 	compileSelectEnvelope,
 	nestedSelectCompiler,
 } from './adapter-compiler-select.js';
+import { typeCast } from './ast-helpers.js';
 import {
 	emittedBindName,
 	hasBindingName,
@@ -76,6 +77,7 @@ import {
 	validateDbType,
 } from './db-type.js';
 import { deparseQuoted } from './deparse.js';
+import { bindParameter } from './handlers/expression/param-value.js';
 import {
 	type CompilerContext,
 	type CompilerState,
@@ -111,6 +113,10 @@ import {
 	type UpsertConfig,
 	type UpsertFromConfig,
 } from './mutations/index.js';
+import {
+	buildMatchInputStatement,
+	recordMatchInputResult,
+} from './mutations/insert-match-input.js';
 import {
 	buildReturningExprs,
 	COMPILED_MUTATION_VALUE,
@@ -941,6 +947,8 @@ export function compileInsert(
 			operation: 'insert',
 		});
 	validateMutationRowCount('insert', rows, options);
+	if (intent.matchInput === true)
+		return compileMatchInput(intent, columns, heterogeneous, options, deps);
 	if (
 		heterogeneous &&
 		rows.length > HETEROGENEOUS_INSERT_CELL_LIMIT / columns.length
@@ -1729,6 +1737,8 @@ export function compileUpsert(
 
 	validateMutationRowCount('upsert', rows, options);
 	const columns = [...inspectedColumns];
+	if (intent.matchInput === true)
+		return compileMatchInput(intent, columns, false, options, deps);
 
 	// Explicit SET values apply only on conflict; INSERT rows retain their values().
 	const prepare = mutationValuePreparer(deps, intent.table, 'upsert');
@@ -1960,12 +1970,16 @@ function isExpressionLeaf(cell: unknown): boolean {
  * objects whose own properties are data properties (no accessor, no
  * `toJSON`), all the way down.
  */
-function isPlainJsonValue(value: unknown): boolean {
+function isPlainJsonValue(
+	value: unknown,
+	matchInputStack?: Set<object>,
+): boolean {
 	if (value === null) return true;
 	if (typeof value !== 'object')
 		return (
 			typeof value === 'string' ||
-			typeof value === 'number' ||
+			(typeof value === 'number' &&
+				(matchInputStack === undefined || Number.isFinite(value))) ||
 			typeof value === 'boolean'
 		);
 	const array = Array.isArray(value);
@@ -1976,17 +1990,250 @@ function isPlainJsonValue(value: unknown): boolean {
 			: prototype !== Object.prototype && prototype !== null
 	)
 		return false;
+	if (matchInputStack?.has(value)) return false;
+	matchInputStack?.add(value);
 	for (const key of Reflect.ownKeys(value)) {
 		if (typeof key === 'symbol') continue;
-		if (key === 'toJSON') return false;
+		if (
+			key === 'toJSON' ||
+			(matchInputStack !== undefined && key === 'toPostgres')
+		)
+			return false;
 		const descriptor = Object.getOwnPropertyDescriptor(value, key);
 		if (descriptor === undefined) continue;
 		if (descriptor.get !== undefined || descriptor.set !== undefined)
 			return false;
 		if (array && key === 'length') continue;
-		if (!isPlainJsonValue(descriptor.value)) return false;
+		if (
+			matchInputStack !== undefined &&
+			!array &&
+			descriptor.value === undefined
+		)
+			continue;
+		if (!isPlainJsonValue(descriptor.value, matchInputStack)) return false;
 	}
+	matchInputStack?.delete(value);
 	return true;
+}
+
+function matchInputCell(
+	cell: unknown,
+	transport: 'json' | 'bytea' | 'scalar',
+	refuse: (reason: string) => never,
+): unknown {
+	const value = unwrapParamIntent(cell);
+	if (isExpressionLeaf(value) && (value === cell || transport !== 'json'))
+		return refuse('an expression cell');
+	if (value === null || value === undefined) return null;
+	if (transport === 'json') {
+		if (typeof value === 'string') return value;
+		if (!isPlainJsonValue(value, new Set()))
+			return refuse('a non-plain JSON cell');
+		return JSON.stringify(value);
+	}
+	if (Array.isArray(value))
+		return refuse('an array cell outside a JSON column');
+	if (ArrayBuffer.isView(value)) {
+		if (transport !== 'bytea')
+			return refuse('a binary cell outside a bytea column');
+		if (!isPlainBinary(value)) return refuse('a cell an array cannot carry');
+	}
+	if (!carriedByUnnest(value)) return refuse('a cell an array cannot carry');
+	return value;
+}
+
+function compileMatchInput(
+	intent: InsertIntent | UpsertIntent,
+	columns: readonly string[],
+	heterogeneous: boolean,
+	options: CompileOptions | undefined,
+	deps: AdapterCompilerDeps,
+): CompiledQuery {
+	const { type, table, returning } = intent;
+	const refuse = (message: string): never => {
+		throw new InvalidOperationError(
+			type,
+			`returning({ matchInput }) ${message}`,
+		);
+	};
+	if (!returning?.length || returning.includes('*'))
+		return refuse(
+			'needs explicit returning columns; name the columns to return',
+		);
+	const modelTable = deps.model.getTable(table);
+	const primaryKey = modelTable?.primaryKey;
+	const keyName = Array.isArray(primaryKey) ? primaryKey[0] : primaryKey;
+	const key = modelTable?.columns.find((column) => column.name === keyName);
+	if (
+		!modelTable ||
+		!key ||
+		(Array.isArray(primaryKey) && primaryKey.length !== 1) ||
+		(key.autoIncrement !== true && key.identity === undefined)
+	)
+		return refuse(
+			`needs a single-column key generated by a sequence (serial or identity); ${table}'s key is not`,
+		);
+	if (columns.includes(key.name))
+		return refuse(
+			`cannot be used when the rows set the key column '${key.name}'; leave it to the sequence`,
+		);
+	if (heterogeneous)
+		return refuse(
+			'needs uniform rows: every row must name the same columns; pass null for a column a row leaves empty',
+		);
+
+	const state = createCompilerState();
+	const tableName = declaredMutationTable(deps, table);
+	const columnName = (column: string) =>
+		declaredMutationColumn(deps, table, column);
+	let conflict: OnConflictClause | undefined;
+	if (intent.type === 'upsert') {
+		if (intent.action.type !== 'doNothing')
+			return refuse(
+				'needs doNothing(): an update on conflict does not return the key reserved for that input row',
+			);
+		const target = intent.onConflict;
+		const keyArbiter = () =>
+			refuse(
+				`needs a different arbiter: the conflict target must name columns other than the key '${key.name}', which the statement reserves`,
+			);
+		if (
+			'columns' in target
+				? target.columns.length === 0 || target.columns.includes(key.name)
+				: target.constraint === modelTable.primaryKeyName ||
+					target.constraint === key.uniqueConstraintName
+		)
+			return keyArbiter();
+		const config = conflictClauseConfig(
+			intent,
+			[],
+			deps,
+			{ rawExprs: {}, scalarSet: {} },
+			undefined,
+		);
+		const constraint = config.conflictTarget.constraint;
+		if (constraint !== undefined) {
+			const physicalTable =
+				deps.declaredNames?.physicalModel.model.getTable(tableName);
+			if (
+				constraint === physicalTable?.primaryKeyName ||
+				constraint ===
+					physicalTable?.columns.find(
+						(column) => column.name === columnName(key.name),
+					)?.uniqueConstraintName
+			)
+				return keyArbiter();
+		}
+		conflict = buildOnConflictClause(
+			{
+				...config,
+				table: declaredMutationTable(deps, table),
+				columns: [],
+				values: [],
+			},
+			state,
+		);
+	}
+
+	const overrides = key.identity === 'always';
+	const sourceColumns = columns.map((column) => {
+		const modelColumn = modelTable.columns.find(
+			(entry) => entry.name === column,
+		);
+		if (modelColumn === undefined)
+			throw new Error(`Column '${column}' is absent from '${table}'`);
+		if (overrides && modelColumn.identity === 'always')
+			return refuse(
+				`cannot be used when a row sets the generated column '${column}', which OVERRIDING SYSTEM VALUE would let through`,
+			);
+		const declared = validateDbType(
+			renderColumnDbType(modelColumn, deps.schemaName),
+		);
+		const rejectColumn = (reason: string): never =>
+			refuse(
+				`cannot carry column '${column}': ${reason}; remove matchInput to keep it`,
+			);
+		if (splitDbType(declared).isArray) return rejectColumn('it is array-typed');
+		const delimiter = nonCommaDelimiterType(declared);
+		if (delimiter !== undefined)
+			return rejectColumn(`type ${delimiter} uses a non-comma array delimiter`);
+		const base = canonicalDbTypeParts(declared).base;
+		const transport = isCatalogJsonTypeName(declared)
+			? 'json'
+			: base === 'bytea' || base === '"bytea"'
+				? 'bytea'
+				: 'scalar';
+		const values = intent.values.map((row, i) =>
+			matchInputCell(row[column], transport, (kind) =>
+				rejectColumn(`row ${i + 1} has ${kind}`),
+			),
+		);
+		return {
+			column: columnName(column),
+			array: typeCast(
+				bindParameter(values, state),
+				batchTransportType(declared),
+				true,
+			),
+		};
+	});
+
+	const returningExprs = buildReturningExprs(
+		returning,
+		tableName,
+		mutationReturningSources(deps, table, returning, intent.returningItems),
+		intent.returningItems,
+	);
+	const { ast, ordinal, returnedKey } = buildMatchInputStatement(
+		{
+			table: tableName,
+			logicalTable: table,
+			...(deps.schemaName !== undefined && {
+				schema: queryLocal(deps.schemaName),
+			}),
+			key: columnName(key.name),
+			override: overrides,
+			columns: sourceColumns,
+			returning: (returningExprs ?? []).map((node) => {
+				const { name, val } = (
+					node as { ResTarget: { name: string; val: Node } }
+				).ResTarget;
+				return { label: name, value: val };
+			}),
+			physicalColumns: modelTable.columns.map((column) =>
+				columnName(column.name),
+			),
+			...(conflict !== undefined && { conflict }),
+		},
+		state,
+	);
+	const projection = compileMutationEnvelope(
+		{
+			InsertStmt: {
+				relation: { relname: tableName, inh: true, relpersistence: 'p' },
+				...(returningExprs !== undefined && {
+					returningClause: { exprs: returningExprs },
+				}),
+			},
+		},
+		table,
+		state,
+		options,
+		deps,
+	);
+	const compiled = finalizeEnvelope(
+		preserveOneToOne(projection, {
+			sql: deparseQuoted(ast),
+			parameters: state.parameters,
+			ast,
+		}),
+	);
+	recordMatchInputResult(compiled, {
+		ordinal,
+		key: returnedKey,
+		length: intent.values.length,
+	});
+	return compiled;
 }
 
 const BINARY_PROTOTYPES: readonly object[] = [

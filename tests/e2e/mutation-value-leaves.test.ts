@@ -13,6 +13,8 @@ import {
 	fn,
 	inArray,
 	like,
+	ModelIRImpl,
+	type MutationHookContext,
 	not,
 	op,
 	outerRef,
@@ -24,8 +26,19 @@ import {
 	subquery,
 } from '@dbsp/core';
 import { Pool } from 'pg';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { createPgAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
+import {
+	afterAll,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	vi,
+} from 'vitest';
+import {
+	createPgAdapter,
+	PgTransactionAbortedError,
+} from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
 import {
 	closeTestDb,
 	createSchema,
@@ -91,6 +104,832 @@ const makeOrm = (pool: Awaited<ReturnType<typeof getTestPool>>) =>
 		adapter: createPgAdapter(pool, { model: db.model, schemaName: SCHEMA }),
 		suppressDxWarnings: true,
 	});
+
+describe('matchInput', () => {
+	const scope = 'insert_match_input';
+	const serial = {
+		type: 'integer',
+		primaryKey: true,
+		autoIncrement: true,
+	} as const;
+	const identity = { type: 'integer', primaryKey: true } as const;
+	const names = { k: 'text', n: 'integer' } as const;
+	const definition = schema({
+		t: { id: serial, ...names },
+		always_id: { id: identity, ...names },
+		default_id: { id: identity, ...names },
+		collisions: { id: serial, dbsp_ord: 'text', dbsp_returned_key: 'integer' },
+		cells: {
+			id: serial,
+			doc: { type: 'jsonb', nullable: true },
+			big: { type: 'bigint', js: 'number', nullable: true },
+			vc: { type: 'string', dbType: 'varchar(3)', nullable: true },
+			ch: { type: 'string', dbType: 'character(5)', nullable: true },
+			bt: { type: 'string', dbType: 'bit(3)', nullable: true },
+			bin: { type: 'text', dbType: '"bytea"', nullable: true },
+		},
+		repeated: { id: serial, ...names },
+		cycling: { id: serial, ...names },
+		no_sequence: { id: serial, ...names },
+		parent: { id: identity, ...names },
+		child: { id: identity, ...names },
+		camelRows: { rowId: serial, someValue: 'text' },
+	});
+	const tables = new Map(definition.model.tables);
+	for (const [tableName, table] of tables) {
+		if (['always_id', 'default_id', 'parent', 'child'].includes(tableName))
+			tables.set(tableName, {
+				...table,
+				columns: table.columns.map((column) =>
+					column.name === 'id'
+						? {
+								...column,
+								identity: tableName === 'default_id' ? 'byDefault' : 'always',
+							}
+						: column,
+				),
+			});
+		if (tableName === 't')
+			tables.set(tableName, {
+				...table,
+				columns: table.columns.map((column) =>
+					column.name === 'k' ? { ...column, unique: true } : column,
+				),
+			});
+	}
+	const model = new ModelIRImpl(tables, new Map(definition.model.relations));
+	const matchSchema = { ...definition, model };
+	const enabled = { matchInput: true } as const;
+	const selected = ['id', 'k', 'n'] as const;
+	const inputs = [
+		{ k: 'k3', n: 0 },
+		{ k: 'k2', n: 1 },
+		{ k: 'k1', n: 2 },
+	];
+	let pool: Pool;
+	const makeMatchOrm = (
+		connection: Pool,
+		hooks?: ReturnType<typeof createHookManager>,
+	) =>
+		createOrm({
+			schema: matchSchema,
+			adapter: createPgAdapter(connection, { schemaName: scope }),
+			...(hooks !== undefined && { hooks }),
+		});
+	const orm = () => makeMatchOrm(pool);
+	const query = async (text: string, values?: unknown[]) =>
+		(await pool.query(text, values)).rows;
+	const insert = () =>
+		orm().insert('t').values(inputs).returning(selected, enabled);
+	const skip = (rows = inputs, db = orm()) =>
+		db
+			.upsert('t')
+			.values(rows)
+			.onConflict(['k'])
+			.doNothing()
+			.returning(selected, enabled);
+	const trigger = async (table: 't' | 'repeated', body: string) => {
+		await query(`CREATE OR REPLACE FUNCTION ${scope}.match_trigger()
+			RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${body} END $$;
+			CREATE TRIGGER match_trigger BEFORE INSERT ON ${scope}.${table}
+			FOR EACH ROW EXECUTE FUNCTION ${scope}.match_trigger()`);
+	};
+	const moveKey = () => trigger('t', 'NEW.id := NEW.id + 1000; RETURN NEW;');
+	const suppressMiddle = () =>
+		trigger('t', "IF NEW.k = 'k2' THEN RETURN NULL; END IF; RETURN NEW;");
+
+	function recordingPool(options?: string) {
+		const connection = new Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+			options,
+		});
+		const recordings: { sql: string; name?: string }[] = [];
+		connection.on('connect', (client) => {
+			const query = client.query.bind(client);
+			vi.spyOn(client, 'query').mockImplementation(((
+				statement: string | { text: string; name?: string },
+				...args: unknown[]
+			) => {
+				recordings.push(
+					typeof statement === 'string'
+						? { sql: statement }
+						: {
+								sql: statement.text,
+								...(statement.name !== undefined && { name: statement.name }),
+							},
+				);
+				return Reflect.apply(query, client, [statement, ...args]);
+			}) as typeof client.query);
+		});
+		return { connection, recordings };
+	}
+
+	beforeAll(async () => {
+		await dropSchema(scope);
+		await createSchema(scope);
+		pool = await getTestPool();
+		await query(`
+			CREATE TABLE ${scope}.t (id serial PRIMARY KEY, k text CONSTRAINT t_k_key UNIQUE, n integer);
+			CREATE TABLE ${scope}.always_id (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, k text, n integer);
+			CREATE TABLE ${scope}.default_id (id integer GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, k text, n integer);
+			CREATE TABLE ${scope}.collisions (id serial PRIMARY KEY, dbsp_ord text, dbsp_returned_key integer);
+			CREATE TABLE ${scope}.cells (id serial PRIMARY KEY, doc jsonb, big bigint, vc varchar(3), ch character(5), bt bit(3), bin bytea);
+			CREATE TABLE ${scope}.repeated (id serial PRIMARY KEY DEFERRABLE INITIALLY DEFERRED, k text UNIQUE, n integer);
+			CREATE TABLE ${scope}.cycling (id serial PRIMARY KEY, k text UNIQUE, n integer);
+			CREATE TABLE ${scope}.no_sequence (id integer PRIMARY KEY, k text, n integer);
+			CREATE TABLE ${scope}.parent (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, k text, n integer) PARTITION BY RANGE (id);
+			CREATE TABLE ${scope}.child PARTITION OF ${scope}.parent FOR VALUES FROM (1) TO (1000);
+			CREATE TABLE ${scope}.camel_rows (row_id serial PRIMARY KEY, some_value text);
+		`);
+	});
+
+	beforeEach(async () => {
+		await query(`
+			DROP TRIGGER IF EXISTS match_trigger ON ${scope}.t;
+			DROP TRIGGER IF EXISTS match_trigger ON ${scope}.repeated;
+			TRUNCATE ${scope}.t, ${scope}.always_id, ${scope}.default_id, ${scope}.collisions,
+				${scope}.cells, ${scope}.repeated, ${scope}.cycling, ${scope}.no_sequence,
+				${scope}.parent, ${scope}.camel_rows RESTART IDENTITY
+		`);
+	});
+
+	afterAll(async () => {
+		await dropSchema(scope);
+		await closeTestDb();
+	});
+
+	async function readBack(
+		table: 't' | 'always_id' | 'default_id',
+		result: readonly { id: number }[],
+	) {
+		return query(
+			`SELECT t.id, t.k, t.n FROM unnest($1::int[]) WITH ORDINALITY AS x(id, ord)
+			JOIN ${scope}.${table} AS t USING (id) ORDER BY x.ord`,
+			[result.map(({ id }) => id)],
+		);
+	}
+
+	it('matches the ids stored with three inputs in input order', async () => {
+		await query(
+			`ALTER SEQUENCE ${scope}.t_id_seq INCREMENT BY -1 RESTART WITH 40`,
+		);
+		try {
+			const result = await insert().execute();
+			expect(result.map(({ k, n }) => ({ k, n }))).toEqual([
+				{ k: 'k3', n: 0 },
+				{ k: 'k2', n: 1 },
+				{ k: 'k1', n: 2 },
+			]);
+			expect(await readBack('t', result)).toEqual(result);
+		} finally {
+			await query(
+				`ALTER SEQUENCE ${scope}.t_id_seq INCREMENT BY 1 RESTART WITH 1`,
+			);
+		}
+	});
+
+	it('matches 60 inputs with the same SQL as three inputs', async () => {
+		const expected = [
+			'k60',
+			'k59',
+			'k58',
+			'k57',
+			'k56',
+			'k55',
+			'k54',
+			'k53',
+			'k52',
+			'k51',
+			'k50',
+			'k49',
+			'k48',
+			'k47',
+			'k46',
+			'k45',
+			'k44',
+			'k43',
+			'k42',
+			'k41',
+			'k40',
+			'k39',
+			'k38',
+			'k37',
+			'k36',
+			'k35',
+			'k34',
+			'k33',
+			'k32',
+			'k31',
+			'k30',
+			'k29',
+			'k28',
+			'k27',
+			'k26',
+			'k25',
+			'k24',
+			'k23',
+			'k22',
+			'k21',
+			'k20',
+			'k19',
+			'k18',
+			'k17',
+			'k16',
+			'k15',
+			'k14',
+			'k13',
+			'k12',
+			'k11',
+			'k10',
+			'k9',
+			'k8',
+			'k7',
+			'k6',
+			'k5',
+			'k4',
+			'k3',
+			'k2',
+			'k1',
+		];
+		const b = orm()
+			.insert('t')
+			.values(
+				Array.from({ length: 60 }, (_, n) => ({
+					k: `k${60 - n}`,
+					n,
+				})),
+			)
+			.returning(selected, enabled);
+		expect(b.dump().sql).toBe(insert().dump().sql);
+		const result = await b.execute();
+		expect(result.map(({ k }) => k)).toEqual(expected);
+		expect(await readBack('t', result)).toEqual(result);
+	});
+
+	it.each(['always_id', 'default_id'] as const)(
+		'matches sequence keys on %s',
+		async (table) => {
+			const b = orm().insert(table).values(inputs).returning(selected, enabled);
+			// The serial statement is pinned in the compiler suite. The BY DEFAULT
+			// variant has the same shape with the target relation substituted.
+			if (table === 'default_id')
+				expect(b.dump().sql).toBe(
+					insert()
+						.dump()
+						.sql.replaceAll(
+							'insert_match_input.t',
+							'insert_match_input.default_id',
+						)
+						.replaceAll('insert on t:', 'insert on default_id:')
+						.replaceAll(' t.', ' default_id.'),
+				);
+			const result = await b.execute();
+			expect(result.map(({ k, n }) => ({ k, n }))).toEqual([
+				{ k: 'k3', n: 0 },
+				{ k: 'k2', n: 1 },
+				{ k: 'k1', n: 2 },
+			]);
+			expect(await readBack(table, result)).toEqual(result);
+		},
+	);
+
+	it('returns columns whose labels collide with the first private labels', async () => {
+		const result = await orm()
+			.insert('collisions')
+			.values([
+				{ dbsp_ord: 'b', dbsp_returned_key: 220 },
+				{ dbsp_ord: 'a', dbsp_returned_key: 110 },
+			])
+			.returning(['dbsp_ord', 'dbsp_returned_key'], enabled)
+			.execute();
+		expect(result).toStrictEqual([
+			{ dbsp_ord: 'b', dbsp_returned_key: 220 },
+			{ dbsp_ord: 'a', dbsp_returned_key: 110 },
+		]);
+		expect(
+			await query(
+				`SELECT dbsp_ord, dbsp_returned_key FROM ${scope}.collisions ORDER BY dbsp_ord DESC`,
+			),
+		).toEqual([
+			{ dbsp_ord: 'b', dbsp_returned_key: 220 },
+			{ dbsp_ord: 'a', dbsp_returned_key: 110 },
+		]);
+	});
+
+	it('distinguishes objects, arrays, JSON null and SQL NULL in position', async () => {
+		const result = await orm()
+			.insert('cells')
+			.values([
+				{ doc: { a: 1 } },
+				{ doc: [1, 'x'] },
+				{ doc: 'null' },
+				{ doc: null },
+			] as never)
+			.returning(['id', 'doc'], enabled)
+			.execute();
+		expect(result.map(({ doc }) => doc)).toEqual([
+			{ a: 1 },
+			[1, 'x'],
+			null,
+			null,
+		]);
+		expect(
+			await query(
+				`SELECT c.doc, jsonb_typeof(c.doc) AS kind, c.doc IS NULL AS sql_null
+			FROM unnest($1::int[]) WITH ORDINALITY AS x(id, ord)
+			JOIN ${scope}.cells AS c USING (id) ORDER BY x.ord`,
+				[result.map(({ id }) => id)],
+			),
+		).toEqual([
+			{ doc: { a: 1 }, kind: 'object', sql_null: false },
+			{ doc: [1, 'x'], kind: 'array', sql_null: false },
+			{ doc: null, kind: 'null', sql_null: false },
+			{ doc: null, kind: null, sql_null: true },
+		]);
+	});
+
+	it('applies the RETURNING read type for bigint', async () => {
+		await expect(
+			orm()
+				.insert('cells')
+				.values([{ big: 42 }])
+				.returning(['big'], enabled)
+				.execute(),
+		).resolves.toStrictEqual([{ big: 42 }]);
+	});
+
+	it('lets the target reject a string longer than varchar(3)', async () => {
+		await expect(
+			orm()
+				.insert('cells')
+				.values([{ vc: 'abcd' }])
+				.returning(['id'], enabled)
+				.execute(),
+		).rejects.toThrow('value too long for type character varying(3)');
+		expect(await query(`SELECT id FROM ${scope}.cells`)).toEqual([]);
+	});
+
+	it('keeps the full width of character and bit cells', async () => {
+		await expect(
+			orm()
+				.insert('cells')
+				.values([{ ch: 'ABCDE', bt: '101' }])
+				.returning(['ch', 'bt'], enabled)
+				.execute(),
+		).resolves.toStrictEqual([{ ch: 'ABCDE', bt: '101' }]);
+	});
+
+	it('unwraps JSON params and refuses non-plain JSON', async () => {
+		const insertDoc = (doc: unknown) =>
+			orm()
+				.insert('cells')
+				.values([{ doc }] as never)
+				.returning(['doc'], enabled)
+				.execute();
+		await expect(insertDoc(param({ a: 1, b: undefined }))).resolves.toEqual([
+			{ doc: { a: 1 } },
+		]);
+		await expect(
+			insertDoc(param({ kind: 'param', value: 'literal JSON' })),
+		).resolves.toEqual([{ doc: { kind: 'param', value: 'literal JSON' } }]);
+		for (const bad of [{ toPostgres: () => null }, NaN])
+			await expect(insertDoc(bad)).rejects.toThrow(
+				"Invalid insert: returning({ matchInput }) cannot carry column 'doc': row 1 has a non-plain JSON cell; remove matchInput to keep it",
+			);
+	});
+
+	it('treats a present undefined as SQL NULL and transports bytea', async () => {
+		await expect(
+			orm()
+				.insert('cells')
+				.values([
+					{ vc: undefined, bin: Uint8Array.of(0, 255, 19) },
+					{ vc: 'ok', bin: Uint8Array.of(38) },
+				] as never)
+				.returning(['vc', 'bin'], enabled)
+				.execute(),
+		).resolves.toStrictEqual([
+			{ vc: null, bin: Buffer.from([0, 255, 19]) },
+			{ vc: 'ok', bin: Buffer.from([38]) },
+		]);
+		expect(
+			await query(
+				`SELECT vc, encode(bin, 'hex') AS bin FROM ${scope}.cells ORDER BY bin`,
+			),
+		).toEqual([
+			{ vc: null, bin: '00ff13' },
+			{ vc: 'ok', bin: '26' },
+		]);
+	});
+
+	it('puts null at a skipped middle input and reports two inserted rows', async () => {
+		await query(`INSERT INTO ${scope}.t (id, k, n) VALUES (100, 'k2', 9)`);
+		const counts: (number | undefined)[] = [];
+		const db = makeMatchOrm(
+			pool,
+			createHookManager().afterMutation((ctx) => {
+				counts.push(ctx.affectedRows);
+			}),
+		);
+		const result = await skip(inputs, db).execute();
+		expect(
+			result.map((row) => (row === null ? null : { k: row.k, n: row.n })),
+		).toEqual([{ k: 'k3', n: 0 }, null, { k: 'k1', n: 2 }]);
+		expect(counts).toEqual([2]);
+	});
+
+	it('keeps every null when all inputs are skipped and reports zero inserts', async () => {
+		await insert().execute();
+		const counts: (number | undefined)[] = [];
+		const db = makeMatchOrm(
+			pool,
+			createHookManager().afterMutation((ctx) => {
+				counts.push(ctx.affectedRows);
+			}),
+		);
+		await expect(skip(inputs, db).execute()).resolves.toStrictEqual([
+			null,
+			null,
+			null,
+		]);
+		expect(counts).toEqual([0]);
+	});
+
+	it('places the winner of an in-batch conflict at its own position', async () => {
+		const result = await skip([
+			{ k: 'same', n: 1 },
+			{ k: 'same', n: 2 },
+		]).execute();
+		const stored = await query(`SELECT id, k, n FROM ${scope}.t`);
+		expect(stored).toHaveLength(1);
+		expect([1, 2]).toContain(stored[0].n);
+		if (stored[0].n === 1)
+			expect(result).toStrictEqual([
+				{ id: stored[0].id, k: 'same', n: 1 },
+				null,
+			]);
+		else
+			expect(result).toStrictEqual([
+				null,
+				{ id: stored[0].id, k: 'same', n: 2 },
+			]);
+	});
+
+	it('puts null at the input suppressed by a trigger on doNothing', async () => {
+		await suppressMiddle();
+		const result = await skip().execute();
+		expect(result.map((row) => row?.k ?? null)).toEqual(['k3', null, 'k1']);
+		expect(await query(`SELECT k FROM ${scope}.t ORDER BY k`)).toEqual([
+			{ k: 'k1' },
+			{ k: 'k3' },
+		]);
+	});
+
+	it('matches an upsert using a named non-key constraint', async () => {
+		await query(`INSERT INTO ${scope}.t (id, k, n) VALUES (100, 'k2', 9)`);
+		const result = await orm()
+			.upsert('t')
+			.values(inputs)
+			.onConflictConstraint('t_k_key')
+			.doNothing()
+			.returning(selected, enabled)
+			.execute();
+		expect(result.map((row) => row?.k ?? null)).toEqual(['k3', null, 'k1']);
+		expect(await query(`SELECT k, n FROM ${scope}.t ORDER BY k`)).toEqual([
+			{ k: 'k1', n: 2 },
+			{ k: 'k2', n: 9 },
+			{ k: 'k3', n: 0 },
+		]);
+	});
+
+	it('undoes an insert when a trigger moves keys outside the reservations', async () => {
+		await moveKey();
+		await expect(insert().execute()).rejects.toThrow(
+			'insert on t: 3 returned rows match no input row',
+		);
+		expect(await query(`SELECT id FROM ${scope}.t`)).toEqual([]);
+	});
+
+	it('undoes an insert when a trigger suppresses an input', async () => {
+		await suppressMiddle();
+		await expect(insert().execute()).rejects.toThrow(
+			'insert on t: 1 input rows have no inserted row',
+		);
+		expect(await query(`SELECT id FROM ${scope}.t`)).toEqual([]);
+	});
+
+	it('checks returned keys even with a deferred primary key', async () => {
+		await trigger(
+			'repeated',
+			'IF NEW.id = 1 THEN NEW.id := 2; END IF; RETURN NEW;',
+		);
+		await expect(
+			orm().transaction(async (tx) =>
+				tx
+					.upsert('repeated')
+					.values(inputs)
+					.onConflict(['k'])
+					.doNothing()
+					.returning(selected, enabled)
+					.execute(),
+			),
+		).rejects.toThrow('upsert on repeated: 1 returned keys repeat');
+		expect(await query(`SELECT id FROM ${scope}.repeated`)).toEqual([]);
+	});
+
+	it('checks a repeated CYCLE reservation even when its row is skipped', async () => {
+		await query(`ALTER SEQUENCE ${scope}.cycling_id_seq MINVALUE 100 MAXVALUE 101 START WITH 100 RESTART WITH 100 CYCLE;
+			INSERT INTO ${scope}.cycling (id, k, n) VALUES (1, 'k1', 42)`);
+		await expect(
+			orm()
+				.upsert('cycling')
+				.values(inputs)
+				.onConflict(['k'])
+				.doNothing()
+				.returning(selected, enabled)
+				.execute(),
+		).rejects.toThrow('upsert on cycling: 1 reserved keys repeat');
+		expect(await query(`SELECT id, k, n FROM ${scope}.cycling`)).toEqual([
+			{ id: 1, k: 'k1', n: 42 },
+		]);
+	});
+
+	it('raises by name when the modeled key has no sequence', async () => {
+		await expect(
+			orm()
+				.insert('no_sequence')
+				.values(inputs)
+				.returning(selected, enabled)
+				.execute(),
+		).rejects.toThrow(
+			"insert on no_sequence: key 'id' has no sequence on this table; insert through the table that owns it",
+		);
+		expect(await query(`SELECT id FROM ${scope}.no_sequence`)).toEqual([]);
+	});
+
+	it('refuses an inherited identity on a partition and accepts its parent', async () => {
+		const db = orm();
+		await expect(
+			db.insert('child').values(inputs).returning(selected, enabled).execute(),
+		).rejects.toThrow(
+			"insert on child: key 'id' has no sequence on this table; insert through the table that owns it",
+		);
+		expect(await query(`SELECT id FROM ${scope}.child`)).toEqual([]);
+		const result = await db
+			.insert('parent')
+			.values(inputs)
+			.returning(selected, enabled)
+			.execute();
+		expect(result.map(({ k }) => k)).toEqual(['k3', 'k2', 'k1']);
+		expect(await query(`SELECT k, n FROM ${scope}.child ORDER BY k`)).toEqual([
+			{ k: 'k1', n: 2 },
+			{ k: 'k2', n: 1 },
+			{ k: 'k3', n: 0 },
+		]);
+	});
+
+	it('poisons the transaction on a failed match and rolls back earlier writes', async () => {
+		await trigger(
+			't',
+			"IF NEW.k <> 'earlier' THEN NEW.id := NEW.id + 1000; END IF; RETURN NEW;",
+		);
+		const { connection, recordings } = recordingPool();
+		try {
+			await expect(
+				makeMatchOrm(connection).transaction(async (tx) => {
+					await tx.insert('t').values({ k: 'earlier', n: 4 }).execute();
+					const message = 'insert on t: 3 returned rows match no input row';
+					try {
+						await tx
+							.insert('t')
+							.values(inputs)
+							.returning(selected, enabled)
+							.execute();
+					} catch (error) {
+						expect(error).toBeInstanceOf(Error);
+						expect((error as Error).message).toContain(message);
+						const before = recordings.length;
+						try {
+							await tx.select('t').all();
+							throw new Error('Expected the aborted scope to reject');
+						} catch (aborted) {
+							expect(aborted).toBeInstanceOf(PgTransactionAbortedError);
+							expect((aborted as Error).cause).toBeInstanceOf(Error);
+							expect(((aborted as Error).cause as Error).message).toContain(
+								message,
+							);
+						}
+						expect(recordings).toHaveLength(before);
+						throw error;
+					}
+				}),
+			).rejects.toThrow('insert on t: 3 returned rows match no input row');
+			expect(await query(`SELECT id FROM ${scope}.t`)).toEqual([]);
+		} finally {
+			await connection.end();
+		}
+	});
+
+	it('reports the unmatched returned row before the missing input row', async () => {
+		await trigger(
+			't',
+			"IF NEW.k = 'k2' THEN NEW.id := NEW.id + 1000; END IF; RETURN NEW;",
+		);
+		await expect(insert().execute()).rejects.toThrow(
+			'insert on t: 1 returned rows match no input row',
+		);
+		expect(await query(`SELECT id FROM ${scope}.t`)).toEqual([]);
+	});
+
+	it('exposes the bound when a trigger swaps reserved keys', async () => {
+		await trigger('t', 'NEW.id := 3 - NEW.id; RETURN NEW;');
+		const b = orm()
+			.insert('t')
+			.values([
+				{ k: 'a', n: 1 },
+				{ k: 'b', n: 2 },
+			])
+			.returning(selected, enabled);
+		const result = await b.execute();
+		expect(result.map(({ k, n }) => ({ k, n }))).toEqual([
+			{ k: 'b', n: 2 },
+			{ k: 'a', n: 1 },
+		]);
+		expect(await readBack('t', result)).toEqual(result);
+	});
+
+	it('sends one statement on the pool connection', async () => {
+		const { connection, recordings } = recordingPool();
+		try {
+			const b = makeMatchOrm(connection)
+				.insert('t')
+				.values(inputs)
+				.returning(selected, enabled);
+			const { sql } = b.dump();
+			await b.execute();
+			expect(recordings).toEqual([{ sql }]);
+		} finally {
+			await connection.end();
+		}
+	});
+
+	it('resolves withSchema and snake_case for both the target and sequence lookup', async () => {
+		const db = createOrm({
+			schema: matchSchema,
+			adapter: createPgAdapter(pool, { dbCasing: 'snake_case' }),
+		}).withSchema(scope);
+		const b = db
+			.insert('camelRows')
+			.values([{ someValue: 'value' }])
+			.returning(['rowId', 'someValue'], enabled);
+		expect(b.dump().parameters).toEqual([
+			['value'],
+			'"insert_match_input"."camel_rows"',
+			'row_id',
+		]);
+		await expect(b.execute()).resolves.toEqual([
+			{ rowId: 1, someValue: 'value' },
+		]);
+		expect(
+			await query(`SELECT row_id, some_value FROM ${scope}.camel_rows`),
+		).toEqual([{ row_id: 1, some_value: 'value' }]);
+	});
+
+	it('sends no prepared name and follows a newly shadowing table', async () => {
+		const a = 'match_input_path_a';
+		const b = 'match_input_path_b';
+		await createSchema(a);
+		await createSchema(b);
+		const { connection, recordings } = recordingPool(
+			`-c search_path=${a},${b}`,
+		);
+		try {
+			await query(`CREATE TABLE ${b}.t (id serial PRIMARY KEY, k text, n integer);
+				ALTER SEQUENCE ${b}.t_id_seq RESTART WITH 101`);
+			const db = createOrm({
+				schema: matchSchema,
+				adapter: createPgAdapter(connection, { preparedStatements: true }),
+			});
+			const builder = (k: string, n: number) =>
+				db.insert('t').values([{ k, n }]).returning(selected, enabled);
+			const first = builder('first', 10);
+			const statement = first.dump().sql;
+			await expect(first.execute()).resolves.toEqual([
+				{ id: 101, k: 'first', n: 10 },
+			]);
+			await query(
+				`CREATE TABLE ${a}.t (id serial PRIMARY KEY, k text, n integer)`,
+			);
+			await expect(builder('second', 20).execute()).resolves.toEqual([
+				{ id: 1, k: 'second', n: 20 },
+			]);
+			expect(recordings).toEqual([{ sql: statement }, { sql: statement }]);
+			expect(await query(`SELECT id, k, n FROM ${a}.t`)).toEqual([
+				{ id: 1, k: 'second', n: 20 },
+			]);
+			expect(await query(`SELECT id, k, n FROM ${b}.t`)).toEqual([
+				{ id: 101, k: 'first', n: 10 },
+			]);
+		} finally {
+			await connection.end();
+			await dropSchema(a);
+			await dropSchema(b);
+		}
+	});
+
+	it('aligns the values and row count written by beforeMutation', async () => {
+		const db = makeMatchOrm(
+			pool,
+			createHookManager().beforeMutation(<T>(ctx: MutationHookContext<T>) => ({
+				...ctx,
+				data: [
+					{ k: 'rewritten', n: 15 },
+					{ k: 'k2', n: 1 },
+					{ k: 'added', n: 21 },
+				] as T[],
+			})),
+		);
+		const result = await db
+			.insert('t')
+			.values([
+				{ k: 'k3', n: 0 },
+				{ k: 'k2', n: 1 },
+			])
+			.returning(selected, enabled)
+			.execute();
+		expect(result.map(({ k, n }) => ({ k, n }))).toEqual([
+			{ k: 'rewritten', n: 15 },
+			{ k: 'k2', n: 1 },
+			{ k: 'added', n: 21 },
+		]);
+		expect(await readBack('t', result)).toEqual(result);
+	});
+
+	it('refuses a generated key set by beforeMutation before issuing SQL', async () => {
+		const { connection, recordings } = recordingPool();
+		try {
+			const db = makeMatchOrm(
+				connection,
+				createHookManager().beforeMutation(
+					<T>(ctx: MutationHookContext<T>) => ({
+						...ctx,
+						data: [{ id: 42, k: 'k3', n: 0 }] as T[],
+					}),
+				),
+			);
+			await expect(
+				db
+					.insert('t')
+					.values([{ k: 'k3', n: 0 }])
+					.returning(selected, enabled)
+					.execute(),
+			).rejects.toThrow(
+				"Invalid insert: returning({ matchInput }) cannot be used when the rows set the key column 'id'; leave it to the sequence",
+			);
+			expect(recordings).toEqual([]);
+		} finally {
+			await connection.end();
+		}
+	});
+
+	it('hands the aligned array to the afterMutation chain and returns its result', async () => {
+		const visits: (string | null)[][] = [];
+		const orderedNames = (result: unknown[]): (string | null)[] =>
+			result.map((row) => (row === null ? null : (row as { k: string }).k));
+		const db = makeMatchOrm(
+			pool,
+			createHookManager()
+				.afterMutation((_ctx, result) => {
+					visits.push(orderedNames(result));
+					return result.map((row) =>
+						row === null ? row : Object.assign({}, row, { hooked: 2 }),
+					);
+				})
+				.afterMutation((_ctx, result) => {
+					visits.push(orderedNames(result));
+					return [...result].reverse();
+				}),
+		);
+		await query(`INSERT INTO ${scope}.t (id, k, n) VALUES (100, 'k2', 99)`);
+		const result = await skip(inputs, db).execute();
+		expect(visits).toEqual([
+			['k3', null, 'k1'],
+			['k1', null, 'k3'],
+		]);
+		expect(
+			result.map((row) =>
+				row === null
+					? null
+					: { k: row.k, n: row.n, hooked: (row as { hooked?: number }).hooked },
+			),
+		).toEqual([
+			{ k: 'k1', n: 2, hooked: 2 },
+			null,
+			{ k: 'k3', n: 0, hooked: 2 },
+		]);
+	});
+});
 
 describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 	let orm: ReturnType<typeof makeOrm>;

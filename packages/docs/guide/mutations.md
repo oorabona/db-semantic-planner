@@ -47,6 +47,75 @@ const { sql: newUserSql } = orm.insert('users')
 
 ```
 
+Plain multi-row `returning(columns)` promises no order.
+
+#### Match returned rows to inputs
+
+On PostgreSQL, use `returning(columns, { matchInput: true })` with `values()` to
+pair generated keys and other returned values with the rows you supplied.
+
+The array the first `afterMutation` hook receives, or `execute()` returns when no hook transforms it, has exactly as many entries as rows inserted from, in their order: the rows as written after the `beforeMutation` hooks.
+Only the pairing is guaranteed. Keys can have gaps and can decrease between
+input positions. An upsert with `doNothing()` returns `null` for each input that
+inserted no row, whether a conflict or a trigger suppressed it. If two inputs
+conflict with each other, PostgreSQL chooses the winner. The hooks receive
+`affectedRows` as the number of inserted rows.
+
+The statement reserves a key from the target's sequence for each input ordinal
+in a CTE. PostgreSQL evaluates the shared volatile CTE once and the
+data-modifying CTE to completion. The statement joins the
+`RETURNING` rows to the reservations by key, and the adapter places each row
+at its input ordinal. The SQL is sent unprepared so both the INSERT and
+sequence lookup resolve the target under the same search path.
+
+The statement raises the first applicable error, in this order:
+
+1. A returned key matches no input row.
+2. A returned key repeats.
+3. A reserved key repeats.
+4. On a plain insert, an input has no inserted row.
+
+A failed check undoes the statement's writes. Sequence values already consumed
+are spent. Inside `orm.transaction()`, a failed match aborts the transaction scope it ran in, as any failing statement does: the adapter refuses the next call through that scope with `PgTransactionAbortedError`, whose cause is the match error, without sending it (an `onError` hook may replace the error the caller sees). A top-level transaction then rolls back; in a nested `tx.transaction()`, the nested callback's rejection restores its savepoint, and the parent may continue.
+An error in result decoding, read-type conversion or an `afterMutation` hook
+after a successful driver call follows the usual mutation transaction rules.
+
+The guarantee requires BEFORE INSERT triggers to leave reserved keys intact
+and rules to leave the INSERT intact. A permutation of reserved keys can look
+valid to the checks. The same applies on `doNothing()` if one row takes
+another input's reserved key and that other input is suppressed. A changed
+key on a skipped row leaves `null` at that position. The result is the INSERT's
+`RETURNING` image. Updates performed by AFTER INSERT triggers are outside it.
+
+Use a single-column primary key declared as serial or identity. The target
+must own the sequence. A partition whose identity is inherited raises a
+missing-sequence error. Insert through the partitioned parent in that case.
+A serial column's default must draw from its owned sequence. If its default
+draws from a different sequence, `matchInput` still reserves from the owned
+one, and an existing primary key can cause a collision.
+
+The role needs INSERT on the target columns, including the key, SELECT on
+the key, projected and conflict-target columns, and USAGE or UPDATE on the
+sequence plus USAGE on its schema. In particular, reserving identity values
+requires explicit sequence privileges.
+
+The option requires an explicit, nonempty returning column list without
+`*`. Every row must name the same columns and omit the generated key. Use
+`null` for an explicitly empty cell. The option refuses `from()`, `affectedRows()`,
+`doUpdate()`, and a conflict target that is empty or names the key. An
+`ALWAYS` identity key requires an override, so rows that also set another
+`ALWAYS` identity column are refused. The adapter must declare
+`supportsInsertMatchInput` and implement `executeWithMeta()` to execute it.
+
+Input values travel in column arrays. Use scalar cells or `param(v)`; other
+expressions, array-typed columns, types with non-comma delimiters, and arrays
+outside JSON columns are refused. Binary cells require `bytea`. JSON cells
+accept plain JSON values or JSON text. A JavaScript `null` or `undefined` is
+SQL NULL, while the string `'null'` is JSON null. Custom serializer objects
+and non-finite JSON numbers are refused. `maxBatchSize`, when given as a
+compile option, rejects larger batches. Each column array is subject to
+PostgreSQL's 1 GB field limit.
+
 ---
 
 ## Values

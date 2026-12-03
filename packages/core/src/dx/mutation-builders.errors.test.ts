@@ -11,6 +11,7 @@
  */
 
 import { NotYetSupportedError } from '@dbsp/types';
+import { projectionlessCompiledQuery } from '@dbsp/types/adapter-sdk';
 import { describe, expect, it, vi } from 'vitest';
 import { caseWhen } from './case-when-builder.js';
 import {
@@ -57,6 +58,81 @@ const orm = createOrm({
 	adapter: createMockAdapter(),
 	schema: testSchema,
 }) as unknown as OrmInstanceInternal;
+
+describe('returning matchInput adapter requirements', () => {
+	function setup(supportsMatchInput: boolean, withMeta: boolean) {
+		const base = createMockAdapter();
+		const { executeWithMeta, ...adapter } = base;
+		const execute = vi.fn(async () => []);
+		const compileInsert = vi.fn(() =>
+			projectionlessCompiledQuery(
+				{ sql: 'SELECT 1 AS id', parameters: [] },
+				'mutation builder capability test',
+			),
+		);
+		const db = createOrm({
+			schema: testSchema,
+			adapter: {
+				...adapter,
+				capabilities: {
+					...adapter.capabilities,
+					...(supportsMatchInput && { supportsInsertMatchInput: true }),
+				},
+				compileInsert,
+				compileUpsert: compileInsert,
+				execute,
+				...(withMeta && executeWithMeta !== undefined && { executeWithMeta }),
+			},
+		});
+		const rows = [{ name: 'Alice', email: 'a@example.com', active: true }];
+		const options = { matchInput: true } as const;
+		return {
+			compileInsert,
+			execute,
+			insert: db.insert('users').values(rows).returning(['id'], options),
+			upsert: db
+				.upsert('users')
+				.values(rows)
+				.onConflict(['email'])
+				.doNothing()
+				.returning(['id'], options),
+		};
+	}
+
+	it('refuses affectedRows by name', async () => {
+		const { insert, upsert, compileInsert } = setup(true, true);
+		await expect(insert.affectedRows()).rejects.toThrow(
+			'Invalid insert: returning({ matchInput }) needs execute(); affectedRows() is unavailable',
+		);
+		await expect(upsert.affectedRows()).rejects.toThrow(
+			'Invalid upsert: returning({ matchInput }) needs execute(); affectedRows() is unavailable',
+		);
+		expect(compileInsert).not.toHaveBeenCalled();
+	});
+
+	it('refuses a compile-capable adapter without the capability', async () => {
+		const { insert, upsert, compileInsert, execute } = setup(false, true);
+		const reason =
+			'returning({ matchInput }) is not supported by this adapter; it does not declare supportsInsertMatchInput';
+		expect(() => insert.dump()).toThrow(`Invalid insert: ${reason}`);
+		await expect(insert.execute()).rejects.toThrow(`Invalid insert: ${reason}`);
+		expect(() => upsert.dump()).toThrow(`Invalid upsert: ${reason}`);
+		await expect(upsert.execute()).rejects.toThrow(`Invalid upsert: ${reason}`);
+		expect(compileInsert).not.toHaveBeenCalled();
+		expect(execute).not.toHaveBeenCalled();
+	});
+
+	it('can dump but refuses execution without metadata', async () => {
+		const { insert, upsert, execute } = setup(true, false);
+		const reason =
+			'returning({ matchInput }) needs an adapter that implements executeWithMeta()';
+		expect(insert.dump().sql).toBe('SELECT 1 AS id');
+		await expect(insert.execute()).rejects.toThrow(`Invalid insert: ${reason}`);
+		expect(upsert.dump().sql).toBe('SELECT 1 AS id');
+		await expect(upsert.execute()).rejects.toThrow(`Invalid upsert: ${reason}`);
+		expect(execute).not.toHaveBeenCalled();
+	});
+});
 
 /**
  * Helper to build base options without adapter (for requireAdapter tests).

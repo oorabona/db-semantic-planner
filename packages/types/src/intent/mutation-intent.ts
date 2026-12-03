@@ -26,6 +26,8 @@ export interface MutationReturningItem {
  */
 export interface InsertIntent {
 	readonly type: 'insert';
+	/** Match returned rows to the values rows in input order. */
+	readonly matchInput?: true;
 
 	/** Target table name */
 	readonly table: string;
@@ -227,6 +229,8 @@ export type UpsertConflictAction =
  */
 export interface UpsertIntent {
 	readonly type: 'upsert';
+	/** Match returned rows to the values rows, with null for skipped rows. */
+	readonly matchInput?: true;
 
 	/** Target table name */
 	readonly table: string;

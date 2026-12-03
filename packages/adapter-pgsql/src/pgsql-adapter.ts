@@ -149,6 +149,10 @@ import {
 	introspectWithExecutor as introspectDb,
 } from './introspection.js';
 import { decodedJsonKind, rebindReturnedCell } from './json-array-cells.js';
+import {
+	decodeMatchInput,
+	matchInputResultFor,
+} from './mutations/insert-match-input.js';
 import { createParamRef } from './param-ref.js';
 import type { PgPhysicalModel } from './physical-model/index.js';
 import { getPostgresqlCapabilitiesTargetVersion } from './postgresql-capabilities.js';
@@ -3018,6 +3022,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			supportsTransactionOptions: supportsManagedTransactions,
 			supportsPinnedConnections: supportsManagedTransactions,
 			supportsBatchDuplicateMatchCheck: true,
+			supportsInsertMatchInput: true,
 			supportsSetOperationTail: true,
 			supportsRecursiveCTE: true,
 			supportsWindowFunctions: true,
@@ -4124,15 +4129,26 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	}> {
 		this.requireConnection('execute');
 		const guardedQuery = guardCompiledQuery(query, 'execute');
+		const matchInput = matchInputResultFor(guardedQuery);
 		const result = await this.executeQueryProtectingOpenTransaction<
 			Record<string, unknown>
-		>(guardedQuery.sql, guardedQuery.parameters, { prepareEligible: true });
+		>(guardedQuery.sql, guardedQuery.parameters, {
+			prepareEligible: matchInput === undefined,
+		});
 		const metadata = queryResultMetadata(result);
 		// A checked batch update without RETURNING selects an empty list, one
 		// row per updated row: those rows carry no data, only the count.
-		const rows = returnsRowsWithoutData(guardedQuery)
-			? []
-			: this.transformResultRows(result.rows, guardedQuery);
+		let rows: readonly unknown[];
+		let rowCount = metadata.rowCount ?? 0;
+		if (matchInput !== undefined) {
+			const aligned = decodeMatchInput(result.rows, matchInput);
+			rows = this.transformResultRows(aligned.rows, guardedQuery);
+			rowCount = aligned.rowCount;
+		} else {
+			rows = returnsRowsWithoutData(guardedQuery)
+				? []
+				: this.transformResultRows(result.rows, guardedQuery);
+		}
 		// Which returned columns the driver decoded from JSON, by the key each
 		// has in `rows`: a runtime binding sends those back as JSON text.
 		// A label can be `__proto__`: the record has no prototype and takes data
@@ -4150,7 +4166,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		}
 		return {
 			rows,
-			rowCount: metadata.rowCount ?? 0,
+			rowCount,
 			...(metadata.command !== undefined ? { command: metadata.command } : {}),
 			...(Array.isArray(result.fields) && { decodedJsonColumns }),
 		};
@@ -4162,8 +4178,17 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	private transformResultRows(
 		rows: Record<string, unknown>[],
 		query: CompiledQuery,
-	): Record<string, unknown>[] {
+	): Record<string, unknown>[];
+	private transformResultRows(
+		rows: (Record<string, unknown> | null)[],
+		query: CompiledQuery,
+	): (Record<string, unknown> | null)[];
+	private transformResultRows(
+		rows: (Record<string, unknown> | null)[],
+		query: CompiledQuery,
+	): (Record<string, unknown> | null)[] {
 		return rows.map((row) => {
+			if (row === null) return null;
 			const transformed: Record<string, unknown> = {};
 			for (const [key, value] of Object.entries(row)) {
 				const metadata = query.columnMetadata?.get(key);

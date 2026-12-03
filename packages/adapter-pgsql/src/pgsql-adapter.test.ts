@@ -5,7 +5,7 @@ import { plan as nativePlan, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
  * Tests adapter interface implementation without database connection.
  */
 
-import { type PlanReport, ref, schema } from '@dbsp/core';
+import { createOrm, type PlanReport, ref, schema } from '@dbsp/core';
 import { supportsExecution } from '@dbsp/core/internal';
 import { projectionlessCompiledQuery } from '@dbsp/types/adapter-sdk';
 import type { Pool, PoolClient } from 'pg';
@@ -35,6 +35,84 @@ function createMockPool(): Pool {
 		// Add other Pool methods as needed
 	} as unknown as Pool;
 }
+
+describe('matchInput execution results', () => {
+	const db = schema({
+		t: {
+			id: { type: 'integer', primaryKey: true, autoIncrement: true },
+			name: 'text',
+		},
+	});
+
+	function setup(rows: Record<string, unknown>[]) {
+		const pool = {
+			...createMockPool(),
+			query: vi.fn(async () => ({
+				rows,
+				rowCount: rows.length,
+				command: 'SELECT',
+				fields: [],
+			})),
+		} as unknown as Pool;
+		const adapter = createPgAdapter(pool, { model: db.model });
+		const orm = createOrm({ schema: db, adapter });
+		const { intent } = orm
+			.insert('t')
+			.values([{ name: 'first' }, { name: 'second' }, { name: 'third' }])
+			.returning(['id', 'name'], { matchInput: true })
+			.dump();
+		if (intent.type !== 'insert') throw new Error('Expected values insert');
+		return { adapter, query: adapter.compileInsert(intent) };
+	}
+
+	const third = { dbsp_ord: '3', dbsp_returned_key: 20, id: 20, name: 'third' };
+	const second = { dbsp_ord: 2, dbsp_returned_key: 30, id: 30, name: 'second' };
+	const first = { dbsp_ord: 1n, dbsp_returned_key: 10, id: 10, name: 'first' };
+
+	it('places rows by ordinal and strips private fields in both execution methods', async () => {
+		const { adapter, query } = setup([third, second, first]);
+		const rows = [
+			{ id: 10, name: 'first' },
+			{ id: 30, name: 'second' },
+			{ id: 20, name: 'third' },
+		];
+		await expect(adapter.executeWithMeta(query)).resolves.toMatchObject({
+			rows,
+			rowCount: 3,
+		});
+		await expect(adapter.execute(query)).resolves.toStrictEqual(rows);
+	});
+
+	it.each([
+		['missing row', [third, first], 'expected 3 result rows, received 2'],
+		[
+			'repeated ordinal',
+			[third, first, { ...second, dbsp_ord: '1' }],
+			'repeated input ordinal',
+		],
+		[
+			'zero ordinal',
+			[third, first, { ...second, dbsp_ord: '0' }],
+			'invalid input ordinal',
+		],
+		[
+			'ordinal above the input count',
+			[third, first, { ...second, dbsp_ord: '4' }],
+			'invalid input ordinal',
+		],
+	] as const)(
+		'rejects a %s in both execution methods',
+		async (_label, returned, message) => {
+			const { adapter, query } = setup([...returned]);
+			await expect(adapter.executeWithMeta(query)).rejects.toThrow(
+				`returning({ matchInput }): ${message}`,
+			);
+			await expect(adapter.execute(query)).rejects.toThrow(
+				`returning({ matchInput }): ${message}`,
+			);
+		},
+	);
+});
 
 const mutationTestModel = schema({
 	users: {
@@ -88,6 +166,7 @@ describe('PgAdapter', () => {
 				supportsTransactionOptions: true,
 				supportsPinnedConnections: true,
 				supportsBatchDuplicateMatchCheck: true,
+				supportsInsertMatchInput: true,
 				supportsSetOperationTail: true,
 				supportsRecursiveCTE: true,
 				supportsWindowFunctions: true,

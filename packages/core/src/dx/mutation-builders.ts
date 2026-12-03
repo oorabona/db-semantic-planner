@@ -283,6 +283,15 @@ export function compileMutationIntent(
 	intent: MutationIntent,
 	options?: CompileOptions,
 ): CompiledQuery {
+	if (
+		(intent.type === 'insert' || intent.type === 'upsert') &&
+		intent.matchInput === true &&
+		adapter.capabilities.supportsInsertMatchInput !== true
+	)
+		throw new InvalidOperationError(
+			intent.type,
+			'returning({ matchInput }) is not supported by this adapter; it does not declare supportsInsertMatchInput',
+		);
 	switch (intent.type) {
 		case 'insert':
 			return adapter.compileInsert(intent, options);
@@ -331,6 +340,7 @@ export function compileMutationIntent(
 type MutationBaseOpts = {
 	table: string;
 	model: ModelIR;
+	matchInput?: boolean | undefined;
 	adapter?: Adapter | undefined;
 	schemaName?: string | undefined;
 	hookStore?: HookStore | undefined;
@@ -1249,6 +1259,7 @@ abstract class MutationBuilderBase<
 	protected readonly adapter: Adapter | undefined;
 	protected readonly schemaName: string | undefined;
 	protected readonly returningColumns: readonly string[] | undefined;
+	protected readonly matchInput: boolean;
 	protected readonly hookStore: HookStore | undefined;
 	protected readonly onHookError: HookErrorHandler | undefined;
 	protected readonly onObserverError: ObserverErrorHandler | undefined;
@@ -1266,6 +1277,7 @@ abstract class MutationBuilderBase<
 		this.adapter = opts.adapter;
 		this.schemaName = opts.schemaName;
 		this.returningColumns = opts.returning && [...opts.returning];
+		this.matchInput = opts.matchInput === true;
 		this.hookStore = opts.hookStore;
 		this.onHookError = opts.onHookError;
 		this.onObserverError = opts.onObserverError;
@@ -1296,6 +1308,7 @@ abstract class MutationBuilderBase<
 		return {
 			table: this.table,
 			model: this.model,
+			matchInput: this.matchInput,
 			adapter: this.adapter,
 			schemaName: this.schemaName,
 			hookStore: this.hookStore,
@@ -1371,6 +1384,11 @@ abstract class MutationBuilderBase<
 	}
 
 	async affectedRows(): Promise<number> {
+		if (this.matchInput)
+			throw new InvalidOperationError(
+				this.operationName,
+				'returning({ matchInput }) needs execute(); affectedRows() is unavailable',
+			);
 		const adapter = this.requireAdapter(this.operationName);
 		const intent = this.executionIntent();
 		const operation = `${this.operationName}.affectedRows()`;
@@ -1415,6 +1433,11 @@ abstract class MutationBuilderBase<
 			...(this.schemaName ? { schemaName: this.schemaName } : {}),
 		};
 		const compiled = this.compileIntent(adapter, intent, compileOptions);
+		if (this.matchInput && typeof adapter.executeWithMeta !== 'function')
+			throw new InvalidOperationError(
+				this.operationName,
+				'returning({ matchInput }) needs an adapter that implements executeWithMeta()',
+			);
 
 		if (this.returningColumns && this.returningColumns.length > 0) {
 			return {
@@ -1621,6 +1644,7 @@ export class InsertBuilder<
 	 */
 	returning<K extends MutationKey<TRow>>(
 		columns: readonly K[],
+		options?: { readonly matchInput?: boolean },
 	): InsertBuilder<TRow, MutationReturningRow<TRow, K>[], TSources> {
 		return new InsertBuilder<TRow, MutationReturningRow<TRow, K>[], TSources>({
 			...this.baseOpts,
@@ -1628,11 +1652,17 @@ export class InsertBuilder<
 			valuesGiven: this.valuesGiven,
 			batchSource: this.batchSource,
 			returning: columns,
+			matchInput: options?.matchInput,
 		});
 	}
 
 	protected buildIntent(): InsertIntent | InsertSelectIntent {
 		if (this.batchSource !== undefined) {
+			if (this.matchInput)
+				throw new InvalidOperationError(
+					'insert',
+					'returning({ matchInput }) needs values() rows',
+				);
 			const { select, columns, ctes } = issueBatchSource(
 				'insert',
 				this.batchSource,
@@ -1662,9 +1692,13 @@ export class InsertBuilder<
 			type: 'insert',
 			table: this.table,
 			values: this.valuesData,
+			...(this.matchInput && { matchInput: true }),
 		};
 
-		if (this.returningColumns && this.returningColumns.length > 0) {
+		if (
+			this.returningColumns &&
+			(this.matchInput || this.returningColumns.length > 0)
+		) {
 			return { ...intent, returning: this.returningColumns };
 		}
 
@@ -2347,13 +2381,29 @@ export class UpsertBuilder<
 	 */
 	returning<K extends MutationKey<TRow>>(
 		columns: readonly K[],
-	): UpsertBuilder<TRow, MutationReturningRow<TRow, K>[], TSources> {
-		return new UpsertBuilder<TRow, MutationReturningRow<TRow, K>[], TSources>({
+		options?: { readonly matchInput?: false },
+	): UpsertBuilder<TRow, MutationReturningRow<TRow, K>[], TSources>;
+	returning<K extends MutationKey<TRow>>(
+		columns: readonly K[],
+		options: { readonly matchInput?: boolean } | undefined,
+	): UpsertBuilder<TRow, (MutationReturningRow<TRow, K> | null)[], TSources>;
+	returning<K extends MutationKey<TRow>>(
+		columns: readonly K[],
+		options?: { readonly matchInput?: boolean },
+	):
+		| UpsertBuilder<TRow, MutationReturningRow<TRow, K>[], TSources>
+		| UpsertBuilder<TRow, (MutationReturningRow<TRow, K> | null)[], TSources> {
+		return new UpsertBuilder<
+			TRow,
+			(MutationReturningRow<TRow, K> | null)[],
+			TSources
+		>({
 			...this.baseOpts,
 			...this.sourceState,
 			onConflict: this.conflictTarget,
 			action: this.conflictAction,
 			returning: columns,
+			matchInput: options?.matchInput,
 		});
 	}
 
@@ -2380,6 +2430,11 @@ export class UpsertBuilder<
 		}
 
 		if (this.batchSource !== undefined) {
+			if (this.matchInput)
+				throw new InvalidOperationError(
+					'upsert',
+					'returning({ matchInput }) needs values() rows',
+				);
 			const { select, columns, ctes } = issueBatchSource(
 				'upsert',
 				this.batchSource,
@@ -2407,9 +2462,13 @@ export class UpsertBuilder<
 			values: this.valuesData,
 			onConflict: this.conflictTarget,
 			action: this.conflictAction,
+			...(this.matchInput && { matchInput: true }),
 		};
 
-		if (this.returningColumns && this.returningColumns.length > 0) {
+		if (
+			this.returningColumns &&
+			(this.matchInput || this.returningColumns.length > 0)
+		) {
 			return { ...intent, returning: this.returningColumns };
 		}
 
