@@ -113,6 +113,23 @@ describe('matchInput execution results', () => {
 		await expect(adapter.execute(query)).resolves.toStrictEqual(rows);
 	});
 
+	it('keeps a middle upsert skip in both execution methods', async () => {
+		const { adapter, query } = setup(
+			[third, first, { ...second, dbsp_inserted_row: false }],
+			true,
+			true,
+		);
+		const expected = [
+			{ id: 10, name: 'first' },
+			null,
+			{ id: 20, name: 'third' },
+		];
+		const meta = await adapter.executeWithMeta(query);
+		expect(meta.rows).toStrictEqual(expected);
+		expect(meta.rowCount).toBe(2);
+		await expect(adapter.execute(query)).resolves.toStrictEqual(expected);
+	});
+
 	it.each([
 		['missing row', [third, first], 'expected 3 result rows, received 2'],
 		[

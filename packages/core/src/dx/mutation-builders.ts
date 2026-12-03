@@ -34,7 +34,12 @@ import type { ModelIR } from '../model-ir.js';
 import { inspectMutationRows } from '../mutation-rows.js';
 import { type BatchValuesRef, isBatchValuesRef } from './batch-values.js';
 import { andWhere } from './builder-utils.js';
-import { coerceValue, leafKind } from './coerce.js';
+import {
+	coerceInitialMutationValue,
+	coerceValue,
+	DeferredMutationValue,
+	leafKind,
+} from './coerce.js';
 import {
 	ExecutionError,
 	InvalidOperationError,
@@ -165,14 +170,17 @@ function coerceMutationValues<T extends object>(
 	data: T,
 	helper: 'insert' | 'update' | 'upsert',
 	keys: Iterable<string> = Object.keys(data),
+	initialValues = false,
 ): T {
 	const row = data as Record<string, unknown>;
 	const entries: [string, unknown][] = [];
 	for (const key of keys) {
 		const value = row[key];
-		const leaf = isSqlRaw(value)
-			? value
-			: coerceValue(value, helper, 'mutation value');
+		const leaf = initialValues
+			? coerceInitialMutationValue(value, helper)
+			: isSqlRaw(value)
+				? value
+				: coerceValue(value, helper, 'mutation value');
 		entries.push([key, leaf]);
 	}
 	// Always a new object: the builder never holds the caller's row (#648).
@@ -741,6 +749,8 @@ function writtenValuesOf(intent: MutationIntent): WrittenValues | undefined {
 
 /** A copy of one value cell: plain `{ kind: 'param', value }` cells are new objects. */
 function copyCell(cell: unknown, preserveDescriptors: boolean): unknown {
+	if (cell instanceof DeferredMutationValue)
+		cell = cell.resolve(preserveDescriptors);
 	if (preserveDescriptors && typeof cell === 'object' && cell !== null) {
 		const prototype = Object.getPrototypeOf(cell);
 		if (prototype === null || prototype === Object.prototype) {
@@ -998,8 +1008,8 @@ function createMutationHookAcceptance(
 					// NQL cells are copied before they are checked, so the checked
 					// values are the executed ones.
 					(row, index) =>
-						ctx.nql
-							? copyRow(row)
+						ctx.nql || matchInput
+							? copyRow(row, matchInput)
 							: coerceMutationValues(row, op, rowKeys[index]),
 				);
 				if (ctx.nql)
@@ -1659,7 +1669,8 @@ export class InsertBuilder<
 		return new InsertBuilder<TRow, TResult, TSources>({
 			...this.baseOpts,
 			values: (valueArray as readonly Record<string, unknown>[]).map(
-				(row, index) => coerceMutationValues(row, 'insert', rowKeys[index]),
+				(row, index) =>
+					coerceMutationValues(row, 'insert', rowKeys[index], true),
 			),
 			returning: this.returningColumns,
 		});
@@ -2315,7 +2326,8 @@ export class UpsertBuilder<
 		return new UpsertBuilder<TRow, TResult, TSources>({
 			...this.baseOpts,
 			values: (valueArray as readonly Record<string, unknown>[]).map(
-				(row, index) => coerceMutationValues(row, 'upsert', rowKeys[index]),
+				(row, index) =>
+					coerceMutationValues(row, 'upsert', rowKeys[index], true),
 			),
 			onConflict: this.conflictTarget,
 			action: this.conflictAction,

@@ -125,9 +125,13 @@ expressions, array-typed columns, `box`, `geometry`, `geography`, and arrays
 outside JSON columns are refused. PostgreSQL interprets other declared types.
 Binary cells require `bytea`. JSON cells
 accept plain JSON values or JSON text. A JavaScript `null` or `undefined` is
-SQL NULL, while the string `'null'` is JSON null. Custom serializer objects
-and non-finite JSON numbers are refused. Match mode treats plain JSON
-documents that resemble expressions as data. `maxBatchSize`, when given as a
+SQL NULL, while the string `'null'` is JSON null. Accessors, custom serializers,
+and non-finite JSON numbers are refused. Matching treats plain JSON documents
+that resemble expressions as data. For an insert or upsert value whose
+classification would invoke a custom accessor, the terminal uses the final
+`returning()` mode. Ordinary mode evaluates an ambiguous initial accessor
+before running mutation hooks and sending SQL. Matching JSON validation leaves
+the accessor uncalled. `maxBatchSize`, when given as a
 compile option, rejects larger batches. Each column array is subject to
 PostgreSQL's 1 GB field limit.
 Qualify an explicit type as `pg_catalog.text` to select the built-in type
@@ -140,9 +144,12 @@ generation marker.
 A logical `json` column without a physical override travels as PostgreSQL
 `json` in a matching write. A target `json` column preserves the original JSON
 text, and a target `jsonb` column applies its normal assignment conversion.
-An explicit `dbType` still governs the choice. Schema generation continues to
-use `jsonb` by default for the logical shorthand. Set `dbType: 'pg_catalog.json'`
-to generate a physical `json` column.
+An explicit `dbType` still governs the choice. Without catalog provenance, an
+unqualified authored name follows PostgreSQL's type resolution, subject to the
+transport conversions above. Qualify `pg_catalog.json` or `pg_catalog.jsonb`
+for the native type, and include the type schema for a custom type with either
+name. Schema generation continues to use `jsonb` by default for the logical
+shorthand. Set `dbType: 'pg_catalog.json'` to generate a physical `json` column.
 
 If the application configures custom driver parsers, the correspondence
 guarantee relies on preserving the private `bool` and `int8` values.

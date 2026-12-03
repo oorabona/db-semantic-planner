@@ -38,7 +38,7 @@ import { CaseBuilder } from './case-when-builder.js';
 import { getColumnName, isRelationPathColumn } from './column-utils.js';
 import { InvalidOperationError } from './errors.js';
 import { ExpressionRef } from './expressions.js';
-import { isSqlRaw } from './filters.js';
+import { isSqlRaw, SQL_RAW_MARKER } from './filters.js';
 import type { QueryBuilder } from './query-builder-types.js';
 import type { RefDefinition } from './schema.js';
 import {
@@ -90,44 +90,46 @@ const COMPARISON_VALUE = 'comparison value';
 const NOT_A_SUBQUERY =
 	'this builder is not a subquery; use orm.select(...), subquery(table) or a SubqueryExpression';
 
+type ReadProperty = (object: object, key: PropertyKey) => unknown;
+
 function isBrandedExpression(
 	leaf: object,
+	read: ReadProperty = Reflect.get,
 ): leaf is { readonly intent: ExpressionIntent } {
 	return (
 		EXPRESSION_BRAND in leaf &&
-		(leaf as { [EXPRESSION_BRAND]: unknown })[EXPRESSION_BRAND] === true &&
+		read(leaf, EXPRESSION_BRAND) === true &&
 		'intent' in leaf
 	);
 }
 
-/** Inspect a discriminator or method without running an accessor on a data object. */
-function leafDataProperty(leaf: object, key: string): unknown {
+const DEFER_INITIAL_ACCESSOR = Symbol();
+
+/** Use the ordinary classifier without invoking getters while the mode is undecided. */
+function readInitialProperty(leaf: object, key: PropertyKey): unknown {
+	if (!(key in leaf)) return undefined;
 	for (
 		let source: object | null = leaf;
 		source !== null;
 		source = Object.getPrototypeOf(source)
 	) {
 		const descriptor = Object.getOwnPropertyDescriptor(source, key);
-		if (descriptor !== undefined) return descriptor.value;
+		if (descriptor === undefined) continue;
+		if (descriptor.get !== undefined) throw DEFER_INITIAL_ACCESSOR;
+		return descriptor.value;
 	}
 	return undefined;
 }
 
-function isOuterRef(leaf: object): boolean {
-	return (
-		leafDataProperty(leaf, 'kind') === 'ref' &&
-		leafDataProperty(leaf, 'outer') === true
-	);
+function isOuterRef(leaf: object, read: ReadProperty = Reflect.get): boolean {
+	return read(leaf, 'kind') === 'ref' && read(leaf, 'outer') === true;
 }
 
 function isSelectBuilder(
 	leaf: object,
+	read: ReadProperty = Reflect.get,
 ): leaf is { buildSubqueryIntent(): QueryIntent } {
-	return (
-		(leaf as { readonly [SELECT_BUILDER_BRAND]?: unknown })[
-			SELECT_BUILDER_BRAND
-		] === true
-	);
+	return read(leaf, SELECT_BUILDER_BRAND) === true;
 }
 
 /**
@@ -146,17 +148,16 @@ export function isSubqueryLeafBuilder(leaf: unknown): boolean {
  * Any other builder: a branded set-operation, CTE, recursive, NQL or mutation
  * builder, or any other object exposing `buildIntent` or `buildSubqueryIntent`.
  */
-function isNonSubqueryBuilder(leaf: object): boolean {
-	if (leaf instanceof SubqueryBuilder || isSelectBuilder(leaf)) return false;
-	if (
-		(leaf as { readonly [NON_SUBQUERY_BUILDER_BRAND]?: unknown })[
-			NON_SUBQUERY_BUILDER_BRAND
-		] === true
-	)
-		return true;
+function isNonSubqueryBuilder(
+	leaf: object,
+	read: ReadProperty = Reflect.get,
+): boolean {
+	if (leaf instanceof SubqueryBuilder || isSelectBuilder(leaf, read))
+		return false;
+	if (read(leaf, NON_SUBQUERY_BUILDER_BRAND) === true) return true;
 	return (
-		typeof leafDataProperty(leaf, 'buildIntent') === 'function' ||
-		typeof leafDataProperty(leaf, 'buildSubqueryIntent') === 'function'
+		typeof read(leaf, 'buildIntent') === 'function' ||
+		typeof read(leaf, 'buildSubqueryIntent') === 'function'
 	);
 }
 
@@ -177,13 +178,19 @@ function isNonSubqueryBuilder(leaf: object): boolean {
 export function toSubqueryExpression(
 	leaf: unknown,
 	helper: string,
+	read: ReadProperty = Reflect.get,
 ): SubqueryExpression | undefined {
 	if (typeof leaf !== 'object' || leaf === null) return undefined;
 	if (isSubqueryExpression(leaf)) return leaf;
 	if (leaf instanceof SubqueryBuilder) return leaf.build();
-	if (isSelectBuilder(leaf))
-		return new SubqueryExpression(leaf.buildSubqueryIntent());
-	if (isNonSubqueryBuilder(leaf))
+	if (isSelectBuilder(leaf, read)) {
+		const build = read(
+			leaf,
+			'buildSubqueryIntent',
+		) as typeof leaf.buildSubqueryIntent;
+		return new SubqueryExpression(Reflect.apply(build, leaf, []));
+	}
+	if (isNonSubqueryBuilder(leaf, read))
 		throw new InvalidOperationError(helper, NOT_A_SUBQUERY);
 	return undefined;
 }
@@ -360,14 +367,19 @@ export function coerceValue(
 	leaf: unknown,
 	helper: string,
 	position: string = COMPARISON_VALUE,
+	read: ReadProperty = Reflect.get,
 ): unknown {
 	if (typeof leaf !== 'object' || leaf === null) return leaf;
 	if (Array.isArray(leaf) || leaf instanceof Date) return leaf;
-	if (isBrandedExpression(leaf) || REF_BRAND in leaf || isOuterRef(leaf))
+	if (
+		isBrandedExpression(leaf, read) ||
+		REF_BRAND in leaf ||
+		isOuterRef(leaf, read)
+	)
 		return leaf;
 	if (isColumnRef(leaf))
 		return new ExpressionRef(coerceReference(leaf, helper, position));
-	const subquery = toSubqueryExpression(leaf, helper);
+	const subquery = toSubqueryExpression(leaf, helper, read);
 	if (subquery !== undefined)
 		return new ExpressionRef({
 			kind: 'subquery',
@@ -377,6 +389,33 @@ export function coerceValue(
 	if (leaf instanceof CaseBuilder)
 		throw new InvalidOperationError(helper, UNFINISHED_CASE);
 	return leaf;
+}
+
+/** A values() cell that can only be classified once the final mode is known. */
+export class DeferredMutationValue {
+	constructor(
+		private readonly value: object,
+		private readonly helper: string,
+	) {}
+
+	resolve(matchInput: boolean): unknown {
+		if (matchInput || isSqlRaw(this.value)) return this.value;
+		return coerceValue(this.value, this.helper, 'mutation value');
+	}
+}
+
+export function coerceInitialMutationValue(
+	leaf: unknown,
+	helper: string,
+): unknown {
+	if (typeof leaf !== 'object' || leaf === null) return leaf;
+	try {
+		if (readInitialProperty(leaf, SQL_RAW_MARKER) === true) return leaf;
+		return coerceValue(leaf, helper, 'mutation value', readInitialProperty);
+	} catch (error) {
+		if (error !== DEFER_INITIAL_ACCESSOR) throw error;
+		return new DeferredMutationValue(leaf, helper);
+	}
 }
 
 function expressionKind(

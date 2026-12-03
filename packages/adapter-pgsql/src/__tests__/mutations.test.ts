@@ -75,7 +75,15 @@ describe('insert returning matchInput', () => {
 	});
 	const tables = new Map(database.model.tables);
 	const table = tables.get('t') as TableIR;
-	tables.set('t', { ...table, primaryKeyName: 't_pkey' });
+	tables.set('t', {
+		...table,
+		primaryKeyName: 't_pkey',
+		columns: table.columns.map((column) =>
+			column.name === 'n'
+				? { ...column, unique: true, uniqueConstraintName: 't_n_key' }
+				: column,
+		),
+	});
 	const identities = tables.get('identities') as TableIR;
 	tables.set('identities', {
 		...identities,
@@ -134,6 +142,18 @@ describe('insert returning matchInput', () => {
 	const expectedUpsert = `${reservation('upsert')} ON CONFLICT (k) DO NOTHING ${join} ${countChecks('upsert')} END) IS NULL`;
 	const insert = () => orm.insert('t');
 	const upsert = () => orm.upsert('t').values(shortRows);
+
+	it('compiles the explicit name of the upsert arbiter', () => {
+		const query = upsert()
+			.onConflictConstraint('t_n_key')
+			.doNothing()
+			.returning(['id', 'k'], enabled)
+			.dump();
+		expect(query.sql).toBe(
+			`${reservation('upsert')} ON CONFLICT ON CONSTRAINT t_n_key DO NOTHING ${join} ${countChecks('upsert')} END) IS NULL`,
+		);
+		expect(query.parameters).toStrictEqual(shortParameters);
+	});
 
 	function withTypeMetadata(k: Partial<ColumnIR>, n: Partial<ColumnIR> = {}) {
 		const tables = new Map(model.tables);

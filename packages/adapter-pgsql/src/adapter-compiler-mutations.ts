@@ -1,3 +1,4 @@
+import { isProxy } from 'node:util/types';
 import { EXPRESSION_BRAND, REF_BRAND } from '@dbsp/types';
 /**
  * Mutation compilation: INSERT, UPDATE, DELETE, UPSERT.
@@ -128,7 +129,7 @@ import {
 	DEFAULT_INSERT_CELL,
 	isCompiledMutationValue,
 } from './mutations/mutation-compiler.js';
-import { normalizeParamIntent, unwrapParamIntent } from './param-intent.js';
+import { unwrapParamIntent } from './param-intent.js';
 import {
 	finalizeEnvelope,
 	fromAstProjection,
@@ -1981,13 +1982,9 @@ function isMatchInputExpression(cell: object): boolean {
 /**
  * Whether a value serialises as written: primitives, and arrays and plain
  * objects whose own properties are data properties, all the way down.
- * Matching writes check cycles and expression identity. A JSON column also
- * reserves serializer names, while a scalar refuses actual serializers.
+ * Matching writes to scalar columns check cycles and expression identity.
  */
-function isPlainJsonValue(
-	value: unknown,
-	matching?: { transport: 'json' | 'scalar'; stack: Set<object> },
-): boolean {
+function isPlainJsonValue(value: unknown, matching?: Set<object>): boolean {
 	if (value === null) return true;
 	if (typeof value !== 'object')
 		return (
@@ -2006,10 +2003,10 @@ function isPlainJsonValue(
 		return false;
 	if (
 		matching !== undefined &&
-		(matching.stack.has(value) || isMatchInputExpression(value))
+		(matching.has(value) || isMatchInputExpression(value))
 	)
 		return false;
-	matching?.stack.add(value);
+	matching?.add(value);
 	if (array && matching !== undefined) {
 		for (let index = 0; index < value.length; index++) {
 			if (!Object.hasOwn(value, index)) return false;
@@ -2017,11 +2014,7 @@ function isPlainJsonValue(
 	}
 	for (const key of Reflect.ownKeys(value)) {
 		if (typeof key === 'symbol') continue;
-		if (
-			(key === 'toJSON' && matching?.transport !== 'scalar') ||
-			(key === 'toPostgres' && matching?.transport === 'json')
-		)
-			return false;
+		if (key === 'toJSON' && matching === undefined) return false;
 		const descriptor = Object.getOwnPropertyDescriptor(value, key);
 		if (descriptor === undefined) continue;
 		if (descriptor.get !== undefined || descriptor.set !== undefined)
@@ -2031,8 +2024,158 @@ function isPlainJsonValue(
 			continue;
 		if (!isPlainJsonValue(descriptor.value, matching)) return false;
 	}
-	matching?.stack.delete(value);
+	matching?.delete(value);
 	return true;
+}
+
+type JsonData = null | string | number | boolean | object;
+
+type JsonCaptureFrame = {
+	readonly source: object;
+	readonly target: object;
+	readonly keys: readonly (string | symbol)[];
+	cursor: number;
+};
+
+function hasPlainJsonPrototype(value: object, array: boolean): boolean {
+	const prototype = Object.getPrototypeOf(value);
+	const builtin = array ? Array : Object;
+	if (prototype === builtin.prototype || (!array && prototype === null))
+		return true;
+	if (prototype === null || isProxy(prototype)) return false;
+	// An intrinsic from another context has its own native constructor and
+	// prototype. Check the descriptor so a custom constructor getter stays inert.
+	const owner = Object.getOwnPropertyDescriptor(
+		prototype,
+		'constructor',
+	)?.value;
+	return (
+		typeof owner === 'function' &&
+		!isProxy(owner) &&
+		Object.getOwnPropertyDescriptor(owner, 'prototype')?.value === prototype &&
+		Function.prototype.toString.call(owner) ===
+			Function.prototype.toString.call(builtin)
+	);
+}
+
+function isOrdinaryMatchObject(value: object): boolean {
+	return (
+		!isProxy(value) &&
+		!Object.getOwnPropertySymbols(value).some((key) => {
+			const descriptor = Object.getOwnPropertyDescriptor(value, key);
+			return descriptor !== undefined && !Object.hasOwn(descriptor, 'value');
+		})
+	);
+}
+
+function jsonCaptureFrame(source: object): JsonCaptureFrame | undefined {
+	if (!isOrdinaryMatchObject(source)) return undefined;
+	const array = Array.isArray(source);
+	if (!hasPlainJsonPrototype(source, array) || isMatchInputExpression(source))
+		return undefined;
+	if (array) {
+		for (let index = 0; index < source.length; index++) {
+			if (!Object.hasOwn(source, index)) return undefined;
+		}
+	}
+	return {
+		source,
+		target: Object.setPrototypeOf(array ? [] : {}, null) as object,
+		keys: Reflect.ownKeys(source),
+		cursor: 0,
+	};
+}
+
+function jsonPrimitive(value: unknown): value is Exclude<JsonData, object> {
+	return (
+		value === null ||
+		typeof value === 'string' ||
+		typeof value === 'boolean' ||
+		(typeof value === 'number' && Number.isFinite(value))
+	);
+}
+
+/** Capture values from descriptors. Serialization uses only the captured data. */
+function captureMatchJson(value: unknown): JsonData | undefined {
+	if (jsonPrimitive(value)) return value;
+	if (typeof value !== 'object' || value === null) return undefined;
+	const root = jsonCaptureFrame(value);
+	if (root === undefined) return undefined;
+	const stack = [root];
+	const ancestors = new Set([value]);
+	const copies = new WeakMap([[value, root.target]]);
+	let frame = root;
+	while (true) {
+		const key = frame.keys[frame.cursor++];
+		if (key === undefined) {
+			ancestors.delete(frame.source);
+			stack.pop();
+			const parent = stack.at(-1);
+			if (parent === undefined) return root.target;
+			frame = parent;
+			continue;
+		}
+		if (
+			typeof key === 'symbol' ||
+			(Array.isArray(frame.source) && key === 'length')
+		)
+			continue;
+		if (key === 'toJSON' || key === 'toPostgres') return undefined;
+		const descriptor = Object.getOwnPropertyDescriptor(frame.source, key);
+		if (descriptor === undefined || !Object.hasOwn(descriptor, 'value'))
+			return undefined;
+		const child: unknown = descriptor.value;
+		if (child === undefined && !Array.isArray(frame.source)) continue;
+		let captured: JsonData;
+		let next: JsonCaptureFrame | undefined;
+		if (jsonPrimitive(child)) {
+			captured = child;
+		} else {
+			if (typeof child !== 'object' || child === null || ancestors.has(child))
+				return undefined;
+			const prior = copies.get(child);
+			if (prior !== undefined) {
+				captured = prior;
+			} else {
+				next = jsonCaptureFrame(child);
+				if (next === undefined) return undefined;
+				captured = next.target;
+				copies.set(child, captured);
+				ancestors.add(child);
+			}
+		}
+		Object.defineProperty(frame.target, key, {
+			value: captured,
+			enumerable: descriptor.enumerable === true,
+		});
+		if (next !== undefined) {
+			stack.push(next);
+			frame = next;
+		}
+	}
+}
+
+function unwrapMatchInputParam(cell: unknown): unknown {
+	if (
+		typeof cell !== 'object' ||
+		cell === null ||
+		isProxy(cell) ||
+		Object.getOwnPropertyDescriptor(cell, EXPRESSION_BRAND)?.value !== true
+	)
+		return cell;
+	const intent: unknown = Object.getOwnPropertyDescriptor(
+		cell,
+		'intent',
+	)?.value;
+	if (
+		typeof intent !== 'object' ||
+		intent === null ||
+		isProxy(intent) ||
+		Object.getOwnPropertyDescriptor(intent, 'kind')?.value !== 'param'
+	)
+		return cell;
+	const bound = Object.getOwnPropertyDescriptor(intent, 'value');
+	return bound && Object.hasOwn(bound, 'value') ? bound.value : cell;
 }
 
 function matchInputCell(
@@ -2040,16 +2183,27 @@ function matchInputCell(
 	transport: 'json' | 'bytea' | 'scalar',
 	refuse: (reason: string) => never,
 ): unknown {
-	const param = normalizeParamIntent(cell);
-	const value = param !== cell && isParamIntent(param) ? param.value : cell;
+	const value = unwrapMatchInputParam(cell);
 	if (value === null || value === undefined) return null;
-	if (typeof value === 'object' && isMatchInputExpression(value))
-		return refuse('an expression cell');
+	if (typeof value === 'object' && !ArrayBuffer.isView(value)) {
+		if (!isOrdinaryMatchObject(value))
+			return refuse(
+				transport === 'json'
+					? 'a non-plain JSON cell'
+					: 'a cell an array cannot carry',
+			);
+		if (isMatchInputExpression(value)) return refuse('an expression cell');
+	}
 	if (transport === 'json') {
 		if (typeof value === 'string') return value;
-		if (!isPlainJsonValue(value, { transport: 'json', stack: new Set() }))
-			return refuse('a non-plain JSON cell');
-		return JSON.stringify(value);
+		const captured = captureMatchJson(value);
+		if (captured === undefined) return refuse('a non-plain JSON cell');
+		try {
+			return JSON.stringify(captured);
+		} catch (error) {
+			if (!(error instanceof RangeError)) throw error;
+			return refuse('a JSON cell exceeding the runtime serialization limit');
+		}
 	}
 	if (Array.isArray(value))
 		return refuse('an array cell outside a JSON column');
@@ -2064,7 +2218,7 @@ function matchInputCell(
 		typeof value === 'boolean' ||
 		typeof value === 'bigint' ||
 		value instanceof Date ||
-		isPlainJsonValue(value, { transport: 'scalar', stack: new Set() })
+		isPlainJsonValue(value, new Set())
 	)
 		return value;
 	return refuse('a cell an array cannot carry');
