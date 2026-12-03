@@ -95,7 +95,8 @@ another input's reserved key and that other input is suppressed. A changed
 key on a skipped row leaves `null` at that position. The result is the INSERT's
 `RETURNING` image. Updates performed by AFTER INSERT triggers are outside it.
 
-Use a single-column primary key declared as serial or identity. The target
+Use a single-column primary key with `autoIncrement: true` or `identity` set
+in the model. The target
 must own the sequence. A partition whose identity is inherited raises a
 missing-sequence error. Insert through the partitioned parent in that case.
 A serial column's default must return its owned sequence's value directly.
@@ -128,6 +129,8 @@ and non-finite JSON numbers are refused. Match mode treats plain JSON
 documents that resemble expressions as data. `maxBatchSize`, when given as a
 compile option, rejects larger batches. Each column array is subject to
 PostgreSQL's 1 GB field limit.
+Qualify an explicit type as `pg_catalog.text` to select the built-in type
+regardless of the connection's `search_path`.
 
 If the application configures custom driver parsers, the correspondence
 guarantee relies on preserving the private `bool` and `int8` values.

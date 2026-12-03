@@ -740,7 +740,14 @@ function writtenValuesOf(intent: MutationIntent): WrittenValues | undefined {
 }
 
 /** A copy of one value cell: plain `{ kind: 'param', value }` cells are new objects. */
-function copyCell(cell: unknown): unknown {
+function copyCell(cell: unknown, preserveDescriptors: boolean): unknown {
+	if (preserveDescriptors && typeof cell === 'object' && cell !== null) {
+		const prototype = Object.getPrototypeOf(cell);
+		if (prototype === null || prototype === Object.prototype) {
+			// The matching compiler validates accessors and serializers on JSON cells.
+			return Object.create(prototype, Object.getOwnPropertyDescriptors(cell));
+		}
+	}
 	return isPlainParamCell(cell) ? { ...(cell as object) } : cell;
 }
 
@@ -752,17 +759,28 @@ function isPlainParamCell(cell: unknown): boolean {
 	);
 }
 
-function copyRow(row: Record<string, unknown>): Record<string, unknown> {
+function copyRow(
+	row: Record<string, unknown>,
+	preserveDescriptors = false,
+): Record<string, unknown> {
 	// Own data properties, so a column named `__proto__` stays a column.
 	return Object.fromEntries(
-		Object.keys(row).map((key) => [key, copyCell(row[key])]),
+		Object.keys(row).map((key) => [
+			key,
+			copyCell(row[key], preserveDescriptors),
+		]),
 	);
 }
 
-function copyWrittenValues(values: WrittenValues): WrittenValues {
+function copyWrittenValues(
+	values: WrittenValues,
+	preserveDescriptors = false,
+): WrittenValues {
 	return Array.isArray(values)
-		? (values as readonly Record<string, unknown>[]).map(copyRow)
-		: copyRow(values as Record<string, unknown>);
+		? (values as readonly Record<string, unknown>[]).map((row) =>
+				copyRow(row, preserveDescriptors),
+			)
+		: copyRow(values as Record<string, unknown>, preserveDescriptors);
 }
 
 /** The intent with its written-values member replaced (an NQL upsert keeps one row object for both branches). */
@@ -918,9 +936,14 @@ function createMutationHookAcceptance(
 	// the top level, so an in-place `where`, `table` or `allowAll` edit throws.
 	const fixedIntent = Object.freeze({ ...intent }) as MutationIntent;
 	const nqlUpsert = ctx.nql && intent.type === 'upsert';
+	const matchInput =
+		(intent.type === 'insert' || intent.type === 'upsert') &&
+		intent.matchInput === true;
 	let accepted: WrittenValues | undefined = (() => {
 		const values = writtenValuesOf(intent);
-		return values === undefined ? undefined : copyWrittenValues(values);
+		return values === undefined
+			? undefined
+			: copyWrittenValues(values, matchInput);
 	})();
 	let correlationId: string | undefined;
 
@@ -933,7 +956,11 @@ function createMutationHookAcceptance(
 		const view =
 			accepted === undefined
 				? fixedIntent
-				: withWrittenValues(intent, copyWrittenValues(accepted), ctx.nql);
+				: withWrittenValues(
+						intent,
+						copyWrittenValues(accepted, matchInput),
+						ctx.nql,
+					);
 		const { cardinality, data } = extractMutationIntentData(view);
 		return {
 			table: ctx.table,
@@ -980,7 +1007,10 @@ function createMutationHookAcceptance(
 						accepted as readonly Record<string, unknown>[] | undefined,
 					);
 				rows = coerced;
-				return copyWrittenValues(rows as readonly Record<string, unknown>[]);
+				return copyWrittenValues(
+					rows as readonly Record<string, unknown>[],
+					matchInput,
+				);
 			}
 			case 'update': {
 				assertMutationObjectPayload('update', data);
@@ -1022,7 +1052,7 @@ function createMutationHookAcceptance(
 				);
 				assertMutationPayloadColumns('update', ctx.model, ctx.table, columns);
 				const batchRows = (data as readonly Record<string, unknown>[]).map(
-					copyRow,
+					(row) => copyRow(row),
 				);
 				if (ctx.nql)
 					assertNqlCells(
@@ -1127,11 +1157,15 @@ export function copyMutationIntent<TIntent extends MutationIntent>(
 		case 'insert':
 			return {
 				...base,
-				values: base.values.map(copyRow),
+				values: base.values.map((row) =>
+					copyRow(row, base.matchInput === true),
+				),
 				...copyReturning(base),
 			} as unknown as TIntent;
 		case 'upsert': {
-			const values = base.values.map(copyRow);
+			const values = base.values.map((row) =>
+				copyRow(row, base.matchInput === true),
+			);
 			const sharedRow =
 				base.action.type === 'doUpdate' &&
 				base.values.length === 1 &&
@@ -1169,7 +1203,7 @@ export function copyMutationIntent<TIntent extends MutationIntent>(
 			return {
 				...base,
 				matchColumns: [...base.matchColumns],
-				updates: base.updates.map(copyRow),
+				updates: base.updates.map((row) => copyRow(row)),
 				...(base.scalarSet !== undefined && {
 					scalarSet: copyRow(base.scalarSet),
 				}),

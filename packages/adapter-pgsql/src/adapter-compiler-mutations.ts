@@ -91,6 +91,7 @@ import {
 	refuseJsonArray,
 	serialiseJsonArray,
 } from './json-array-cells.js';
+import { hasCatalogArrayTypeName } from './mutations/catalog-array-type-names.js';
 import { wrapWithDuplicateMatchCheck } from './mutations/duplicate-match-check.js';
 import {
 	type BatchUpdateConfig,
@@ -1996,6 +1997,15 @@ function isPlainJsonValue(
 	)
 		return false;
 	if (matchInputStack?.has(value)) return false;
+	if (
+		matchInputStack !== undefined &&
+		(EXPRESSION_BRAND in value ||
+			REF_BRAND in value ||
+			OUTER_REF_BRAND in value ||
+			isSqlRaw(value) ||
+			isCompiledMutationValue(value))
+	)
+		return false;
 	matchInputStack?.add(value);
 	if (array && matchInputStack !== undefined) {
 		for (let index = 0; index < value.length; index++) {
@@ -2035,8 +2045,7 @@ function matchInputCell(
 	const param = normalizeParamIntent(cell);
 	const value =
 		(!json || param !== cell) && isParamIntent(param) ? param.value : cell;
-	if (isExpressionLeaf(value, json) && (value === cell || !json))
-		return refuse('an expression cell');
+	if (isExpressionLeaf(value, json)) return refuse('an expression cell');
 	if (value === null || value === undefined) return null;
 	if (transport === 'json') {
 		if (typeof value === 'string') return value;
@@ -2068,9 +2077,7 @@ function declaresArrayForMatchInput(declared: string): boolean {
 	const qualified = splitQualifiedIdentifier(base);
 	if (qualified && identifierText(qualified.schema) !== 'pg_catalog')
 		return false;
-	// Catalog array names use an underscore. A caller can disambiguate a
-	// custom type with the same spelling by declaring its own schema.
-	return identifierText(qualified?.name ?? base).startsWith('_');
+	return hasCatalogArrayTypeName(identifierText(qualified?.name ?? base));
 }
 
 const SERIAL_TRANSPORT_TYPES = new Map([

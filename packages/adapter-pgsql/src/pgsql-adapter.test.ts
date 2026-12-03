@@ -101,10 +101,9 @@ describe('matchInput execution results', () => {
 			{ id: 30, name: 'second' },
 			{ id: 20, name: 'third' },
 		];
-		await expect(adapter.executeWithMeta(query)).resolves.toMatchObject({
-			rows,
-			rowCount: 3,
-		});
+		const meta = await adapter.executeWithMeta(query);
+		expect(meta.rows).toStrictEqual(rows);
+		expect(meta.rowCount).toBe(3);
 		await expect(adapter.execute(query)).resolves.toStrictEqual(rows);
 	});
 
@@ -150,6 +149,11 @@ describe('matchInput execution results', () => {
 			[third, first, { dbsp_inserted_row: true, id: 30, name: 'second' }],
 			'invalid input ordinal',
 		],
+		[
+			'non-decimal ordinal string',
+			[third, first, { ...second, dbsp_ord: '2e0' }],
+			'invalid input ordinal',
+		],
 	] as const)(
 		'rejects a %s in both execution methods',
 		async (_label, returned, message) => {
@@ -162,6 +166,17 @@ describe('matchInput execution results', () => {
 			);
 		},
 	);
+
+	it('rejects a repeated ordinal after a skipped upsert row', async () => {
+		const skipped = { ...second, dbsp_inserted_row: false };
+		const { adapter, query } = setup([skipped, second, first], true, true);
+		await expect(adapter.executeWithMeta(query)).rejects.toThrow(
+			'returning({ matchInput }): repeated input ordinal',
+		);
+		await expect(adapter.execute(query)).rejects.toThrow(
+			'returning({ matchInput }): repeated input ordinal',
+		);
+	});
 
 	it.each([false, true])(
 		'refuses SDK rebuild of the matching form (upsert %s)',
@@ -176,18 +191,25 @@ describe('matchInput execution results', () => {
 		},
 	);
 
-	it('refuses single-row and streaming terminals before querying', async () => {
-		const { adapter, pool, query } = setup([third, second, first]);
-		const message =
-			'returning({ matchInput }): use execute() or executeWithMeta()';
-		await expect(adapter.executeOne(query)).rejects.toThrow(message);
-		await expect(adapter.executeOneOrThrow(query)).rejects.toThrow(message);
-		await expect(async () => adapter.stream(query).next()).rejects.toThrow(
-			message,
-		);
-		expect(pool.query).not.toHaveBeenCalled();
-		expect(pool.connect).not.toHaveBeenCalled();
-	});
+	it.each([false, true])(
+		'refuses single-row and streaming terminals before querying (upsert %s)',
+		async (upsert) => {
+			const { adapter, pool, query } = setup(
+				[third, second, first],
+				true,
+				upsert,
+			);
+			const message =
+				'returning({ matchInput }): use execute() or executeWithMeta()';
+			await expect(adapter.executeOne(query)).rejects.toThrow(message);
+			await expect(adapter.executeOneOrThrow(query)).rejects.toThrow(message);
+			await expect(async () => adapter.stream(query).next()).rejects.toThrow(
+				message,
+			);
+			expect(pool.query).not.toHaveBeenCalled();
+			expect(pool.connect).not.toHaveBeenCalled();
+		},
+	);
 });
 
 const mutationTestModel = schema({

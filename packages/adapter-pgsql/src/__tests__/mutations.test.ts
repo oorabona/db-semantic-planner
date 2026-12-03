@@ -211,9 +211,11 @@ describe('insert returning matchInput', () => {
 		const byDefault = new Map(tables);
 		byDefault.set('t', {
 			...table,
-			columns: table.columns.map((column) =>
-				column.name === 'id' ? { ...column, identity: 'byDefault' } : column,
-			),
+			columns: table.columns.map((column) => {
+				if (column.name !== 'id') return column;
+				const { autoIncrement: _autoIncrement, ...key } = column;
+				return { ...key, identity: 'byDefault' };
+			}),
 		});
 		const db = createOrm({
 			schema: {
