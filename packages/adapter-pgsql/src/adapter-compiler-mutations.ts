@@ -1,22 +1,4 @@
-import {
-	isAnyArrayBuffer,
-	isArgumentsObject,
-	isBoxedPrimitive,
-	isDate,
-	isExternal,
-	isGeneratorObject,
-	isMap,
-	isMapIterator,
-	isModuleNamespaceObject,
-	isNativeError,
-	isPromise,
-	isProxy,
-	isRegExp,
-	isSet,
-	isSetIterator,
-	isWeakMap,
-	isWeakSet,
-} from 'node:util/types';
+import nodeTypes, { isDate, isProxy } from 'node:util/types';
 import { EXPRESSION_BRAND, REF_BRAND } from '@dbsp/types';
 /**
  * Mutation compilation: INSERT, UPDATE, DELETE, UPSERT.
@@ -2114,24 +2096,24 @@ function hasScalarSerializer(value: object): boolean {
 	});
 }
 
-// These intrinsic predicates still identify native values after a prototype change.
+// The browser playground provides a subset of the Node predicates.
 const nonRecordBrands = [
-	isAnyArrayBuffer,
-	isArgumentsObject,
-	isBoxedPrimitive,
-	isExternal,
-	isGeneratorObject,
-	isMap,
-	isMapIterator,
-	isModuleNamespaceObject,
-	isNativeError,
-	isPromise,
-	isRegExp,
-	isSet,
-	isSetIterator,
-	isWeakMap,
-	isWeakSet,
-];
+	nodeTypes.isAnyArrayBuffer,
+	nodeTypes.isArgumentsObject,
+	nodeTypes.isBoxedPrimitive,
+	nodeTypes.isExternal,
+	nodeTypes.isGeneratorObject,
+	nodeTypes.isMap,
+	nodeTypes.isMapIterator,
+	nodeTypes.isModuleNamespaceObject,
+	nodeTypes.isNativeError,
+	nodeTypes.isPromise,
+	nodeTypes.isRegExp,
+	nodeTypes.isSet,
+	nodeTypes.isSetIterator,
+	nodeTypes.isWeakMap,
+	nodeTypes.isWeakSet,
+].filter((hasBrand) => typeof hasBrand === 'function');
 
 function jsonCaptureFrame(
 	source: object,

@@ -133,7 +133,7 @@ the underlying storage and bytes stable until the driver serializes the
 parameter. JSON cells accept plain JSON values or JSON text. A JavaScript
 `null` or `undefined` is
 SQL NULL, while the string `'null'` is JSON null. Accessors, custom serializers,
-and non-finite JSON numbers are refused. Matching also refuses identifiable
+and non-finite JSON numbers are refused. On Node, matching also refuses identifiable
 native objects such as a Map or a boxed number whose prototype was changed.
 Matching treats plain JSON documents
 that resemble expressions as data. A non-JSON scalar column can carry a plain
