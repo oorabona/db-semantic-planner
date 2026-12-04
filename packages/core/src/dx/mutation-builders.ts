@@ -34,7 +34,13 @@ import type { ModelIR } from '../model-ir.js';
 import { inspectMutationRows } from '../mutation-rows.js';
 import { type BatchValuesRef, isBatchValuesRef } from './batch-values.js';
 import { andWhere } from './builder-utils.js';
-import { coerceValue, leafKind } from './coerce.js';
+import {
+	assertValidMarkedMutationBuilder,
+	coerceInitialMutationValue,
+	coerceValue,
+	DeferredMutationValue,
+	leafKind,
+} from './coerce.js';
 import {
 	ExecutionError,
 	InvalidOperationError,
@@ -165,14 +171,17 @@ function coerceMutationValues<T extends object>(
 	data: T,
 	helper: 'insert' | 'update' | 'upsert',
 	keys: Iterable<string> = Object.keys(data),
+	initialValues = false,
 ): T {
 	const row = data as Record<string, unknown>;
 	const entries: [string, unknown][] = [];
 	for (const key of keys) {
 		const value = row[key];
-		const leaf = isSqlRaw(value)
-			? value
-			: coerceValue(value, helper, 'mutation value');
+		const leaf = initialValues
+			? coerceInitialMutationValue(value, helper)
+			: isSqlRaw(value)
+				? value
+				: coerceValue(value, helper, 'mutation value');
 		entries.push([key, leaf]);
 	}
 	// Always a new object: the builder never holds the caller's row (#648).
@@ -283,6 +292,15 @@ export function compileMutationIntent(
 	intent: MutationIntent,
 	options?: CompileOptions,
 ): CompiledQuery {
+	if (
+		(intent.type === 'insert' || intent.type === 'upsert') &&
+		intent.matchInput === true &&
+		adapter.capabilities.supportsInsertMatchInput !== true
+	)
+		throw new InvalidOperationError(
+			intent.type,
+			'returning({ matchInput }) is not supported by this adapter; it does not declare supportsInsertMatchInput',
+		);
 	switch (intent.type) {
 		case 'insert':
 			return adapter.compileInsert(intent, options);
@@ -331,6 +349,7 @@ export function compileMutationIntent(
 type MutationBaseOpts = {
 	table: string;
 	model: ModelIR;
+	matchInput?: boolean | undefined;
 	adapter?: Adapter | undefined;
 	schemaName?: string | undefined;
 	hookStore?: HookStore | undefined;
@@ -729,8 +748,10 @@ function writtenValuesOf(intent: MutationIntent): WrittenValues | undefined {
 	}
 }
 
-/** A copy of one value cell: plain `{ kind: 'param', value }` cells are new objects. */
-function copyCell(cell: unknown): unknown {
+/** Keep matching cells shared while copying their row containers. */
+function copyCell(cell: unknown, preserveDescriptors: boolean): unknown {
+	if (DeferredMutationValue.is(cell)) cell = cell.resolve(preserveDescriptors);
+	if (preserveDescriptors) return cell;
 	return isPlainParamCell(cell) ? { ...(cell as object) } : cell;
 }
 
@@ -742,17 +763,28 @@ function isPlainParamCell(cell: unknown): boolean {
 	);
 }
 
-function copyRow(row: Record<string, unknown>): Record<string, unknown> {
+function copyRow(
+	row: Record<string, unknown>,
+	preserveDescriptors = false,
+): Record<string, unknown> {
 	// Own data properties, so a column named `__proto__` stays a column.
 	return Object.fromEntries(
-		Object.keys(row).map((key) => [key, copyCell(row[key])]),
+		Object.keys(row).map((key) => [
+			key,
+			copyCell(row[key], preserveDescriptors),
+		]),
 	);
 }
 
-function copyWrittenValues(values: WrittenValues): WrittenValues {
+function copyWrittenValues(
+	values: WrittenValues,
+	preserveDescriptors = false,
+): WrittenValues {
 	return Array.isArray(values)
-		? (values as readonly Record<string, unknown>[]).map(copyRow)
-		: copyRow(values as Record<string, unknown>);
+		? (values as readonly Record<string, unknown>[]).map((row) =>
+				copyRow(row, preserveDescriptors),
+			)
+		: copyRow(values as Record<string, unknown>, preserveDescriptors);
 }
 
 /** The intent with its written-values member replaced (an NQL upsert keeps one row object for both branches). */
@@ -908,9 +940,14 @@ function createMutationHookAcceptance(
 	// the top level, so an in-place `where`, `table` or `allowAll` edit throws.
 	const fixedIntent = Object.freeze({ ...intent }) as MutationIntent;
 	const nqlUpsert = ctx.nql && intent.type === 'upsert';
+	const matchInput =
+		(intent.type === 'insert' || intent.type === 'upsert') &&
+		intent.matchInput === true;
 	let accepted: WrittenValues | undefined = (() => {
 		const values = writtenValuesOf(intent);
-		return values === undefined ? undefined : copyWrittenValues(values);
+		return values === undefined
+			? undefined
+			: copyWrittenValues(values, matchInput);
 	})();
 	let correlationId: string | undefined;
 
@@ -923,7 +960,11 @@ function createMutationHookAcceptance(
 		const view =
 			accepted === undefined
 				? fixedIntent
-				: withWrittenValues(intent, copyWrittenValues(accepted), ctx.nql);
+				: withWrittenValues(
+						intent,
+						copyWrittenValues(accepted, matchInput),
+						ctx.nql,
+					);
 		const { cardinality, data } = extractMutationIntentData(view);
 		return {
 			table: ctx.table,
@@ -956,12 +997,17 @@ function createMutationHookAcceptance(
 				const { columns, rowKeys } = assertNonEmptyMutationRows(op, rows);
 				assertMutationPayloadColumns(op, ctx.model, ctx.table, columns);
 				const coerced = (rows as readonly Record<string, unknown>[]).map(
-					// NQL cells are copied before they are checked, so the checked
-					// values are the executed ones.
-					(row, index) =>
-						ctx.nql
-							? copyRow(row)
-							: coerceMutationValues(row, op, rowKeys[index]),
+					(row, index) => {
+						if (!ctx.nql && !matchInput)
+							return coerceMutationValues(row, op, rowKeys[index]);
+						// Check the accepted copy so a row accessor is read just once.
+						const copied = copyRow(row, matchInput);
+						if (matchInput) {
+							for (const cell of Object.values(copied))
+								assertValidMarkedMutationBuilder(cell, op);
+						}
+						return copied;
+					},
 				);
 				if (ctx.nql)
 					assertNqlCells(
@@ -970,7 +1016,10 @@ function createMutationHookAcceptance(
 						accepted as readonly Record<string, unknown>[] | undefined,
 					);
 				rows = coerced;
-				return copyWrittenValues(rows as readonly Record<string, unknown>[]);
+				return copyWrittenValues(
+					rows as readonly Record<string, unknown>[],
+					matchInput,
+				);
 			}
 			case 'update': {
 				assertMutationObjectPayload('update', data);
@@ -1012,7 +1061,7 @@ function createMutationHookAcceptance(
 				);
 				assertMutationPayloadColumns('update', ctx.model, ctx.table, columns);
 				const batchRows = (data as readonly Record<string, unknown>[]).map(
-					copyRow,
+					(row) => copyRow(row),
 				);
 				if (ctx.nql)
 					assertNqlCells(
@@ -1117,11 +1166,15 @@ export function copyMutationIntent<TIntent extends MutationIntent>(
 		case 'insert':
 			return {
 				...base,
-				values: base.values.map(copyRow),
+				values: base.values.map((row) =>
+					copyRow(row, base.matchInput === true),
+				),
 				...copyReturning(base),
 			} as unknown as TIntent;
 		case 'upsert': {
-			const values = base.values.map(copyRow);
+			const values = base.values.map((row) =>
+				copyRow(row, base.matchInput === true),
+			);
 			const sharedRow =
 				base.action.type === 'doUpdate' &&
 				base.values.length === 1 &&
@@ -1159,7 +1212,7 @@ export function copyMutationIntent<TIntent extends MutationIntent>(
 			return {
 				...base,
 				matchColumns: [...base.matchColumns],
-				updates: base.updates.map(copyRow),
+				updates: base.updates.map((row) => copyRow(row)),
 				...(base.scalarSet !== undefined && {
 					scalarSet: copyRow(base.scalarSet),
 				}),
@@ -1249,6 +1302,7 @@ abstract class MutationBuilderBase<
 	protected readonly adapter: Adapter | undefined;
 	protected readonly schemaName: string | undefined;
 	protected readonly returningColumns: readonly string[] | undefined;
+	protected readonly matchInput: boolean;
 	protected readonly hookStore: HookStore | undefined;
 	protected readonly onHookError: HookErrorHandler | undefined;
 	protected readonly onObserverError: ObserverErrorHandler | undefined;
@@ -1266,6 +1320,7 @@ abstract class MutationBuilderBase<
 		this.adapter = opts.adapter;
 		this.schemaName = opts.schemaName;
 		this.returningColumns = opts.returning && [...opts.returning];
+		this.matchInput = opts.matchInput === true;
 		this.hookStore = opts.hookStore;
 		this.onHookError = opts.onHookError;
 		this.onObserverError = opts.onObserverError;
@@ -1296,6 +1351,7 @@ abstract class MutationBuilderBase<
 		return {
 			table: this.table,
 			model: this.model,
+			matchInput: this.matchInput,
 			adapter: this.adapter,
 			schemaName: this.schemaName,
 			hookStore: this.hookStore,
@@ -1371,6 +1427,11 @@ abstract class MutationBuilderBase<
 	}
 
 	async affectedRows(): Promise<number> {
+		if (this.matchInput)
+			throw new InvalidOperationError(
+				this.operationName,
+				'returning({ matchInput }) needs execute(); affectedRows() is unavailable',
+			);
 		const adapter = this.requireAdapter(this.operationName);
 		const intent = this.executionIntent();
 		const operation = `${this.operationName}.affectedRows()`;
@@ -1415,6 +1476,11 @@ abstract class MutationBuilderBase<
 			...(this.schemaName ? { schemaName: this.schemaName } : {}),
 		};
 		const compiled = this.compileIntent(adapter, intent, compileOptions);
+		if (this.matchInput && typeof adapter.executeWithMeta !== 'function')
+			throw new InvalidOperationError(
+				this.operationName,
+				'returning({ matchInput }) needs an adapter that implements executeWithMeta()',
+			);
 
 		if (this.returningColumns && this.returningColumns.length > 0) {
 			return {
@@ -1575,7 +1641,7 @@ export class InsertBuilder<
 	/**
 	 * Set values to insert.
 	 * Accepts a single object or an array for bulk insert.
-	 * Missing enumerable own keys use DEFAULT; explicit undefined and null use SQL NULL.
+	 * Missing enumerable own keys use DEFAULT. SQL VALUES writes explicit undefined and null as SQL NULL.
 	 */
 	values<TInput extends Insertable<TRow> | readonly Insertable<TRow>[]>(
 		data: TInput &
@@ -1600,7 +1666,8 @@ export class InsertBuilder<
 		return new InsertBuilder<TRow, TResult, TSources>({
 			...this.baseOpts,
 			values: (valueArray as readonly Record<string, unknown>[]).map(
-				(row, index) => coerceMutationValues(row, 'insert', rowKeys[index]),
+				(row, index) =>
+					coerceMutationValues(row, 'insert', rowKeys[index], true),
 			),
 			returning: this.returningColumns,
 		});
@@ -1621,6 +1688,7 @@ export class InsertBuilder<
 	 */
 	returning<K extends MutationKey<TRow>>(
 		columns: readonly K[],
+		options?: { readonly matchInput?: boolean },
 	): InsertBuilder<TRow, MutationReturningRow<TRow, K>[], TSources> {
 		return new InsertBuilder<TRow, MutationReturningRow<TRow, K>[], TSources>({
 			...this.baseOpts,
@@ -1628,11 +1696,17 @@ export class InsertBuilder<
 			valuesGiven: this.valuesGiven,
 			batchSource: this.batchSource,
 			returning: columns,
+			matchInput: options?.matchInput,
 		});
 	}
 
 	protected buildIntent(): InsertIntent | InsertSelectIntent {
 		if (this.batchSource !== undefined) {
+			if (this.matchInput)
+				throw new InvalidOperationError(
+					'insert',
+					'returning({ matchInput }) needs values() rows',
+				);
 			const { select, columns, ctes } = issueBatchSource(
 				'insert',
 				this.batchSource,
@@ -1662,9 +1736,13 @@ export class InsertBuilder<
 			type: 'insert',
 			table: this.table,
 			values: this.valuesData,
+			...(this.matchInput && { matchInput: true }),
 		};
 
-		if (this.returningColumns && this.returningColumns.length > 0) {
+		if (
+			this.returningColumns &&
+			(this.matchInput || this.returningColumns.length > 0)
+		) {
 			return { ...intent, returning: this.returningColumns };
 		}
 
@@ -2220,7 +2298,7 @@ export class UpsertBuilder<
 	/**
 	 * Set values to insert.
 	 * Accepts a single object or an array for bulk upsert.
-	 * Batch rows must share enumerable own keys; explicit undefined and null use SQL NULL.
+	 * Batch rows must share enumerable own keys. SQL VALUES writes explicit undefined and null as SQL NULL.
 	 */
 	values<TInput extends Insertable<TRow> | readonly Insertable<TRow>[]>(
 		data: TInput &
@@ -2245,7 +2323,8 @@ export class UpsertBuilder<
 		return new UpsertBuilder<TRow, TResult, TSources>({
 			...this.baseOpts,
 			values: (valueArray as readonly Record<string, unknown>[]).map(
-				(row, index) => coerceMutationValues(row, 'upsert', rowKeys[index]),
+				(row, index) =>
+					coerceMutationValues(row, 'upsert', rowKeys[index], true),
 			),
 			onConflict: this.conflictTarget,
 			action: this.conflictAction,
@@ -2347,13 +2426,29 @@ export class UpsertBuilder<
 	 */
 	returning<K extends MutationKey<TRow>>(
 		columns: readonly K[],
-	): UpsertBuilder<TRow, MutationReturningRow<TRow, K>[], TSources> {
-		return new UpsertBuilder<TRow, MutationReturningRow<TRow, K>[], TSources>({
+		options?: { readonly matchInput?: false },
+	): UpsertBuilder<TRow, MutationReturningRow<TRow, K>[], TSources>;
+	returning<K extends MutationKey<TRow>>(
+		columns: readonly K[],
+		options: { readonly matchInput?: boolean } | undefined,
+	): UpsertBuilder<TRow, (MutationReturningRow<TRow, K> | null)[], TSources>;
+	returning<K extends MutationKey<TRow>>(
+		columns: readonly K[],
+		options?: { readonly matchInput?: boolean },
+	):
+		| UpsertBuilder<TRow, MutationReturningRow<TRow, K>[], TSources>
+		| UpsertBuilder<TRow, (MutationReturningRow<TRow, K> | null)[], TSources> {
+		return new UpsertBuilder<
+			TRow,
+			(MutationReturningRow<TRow, K> | null)[],
+			TSources
+		>({
 			...this.baseOpts,
 			...this.sourceState,
 			onConflict: this.conflictTarget,
 			action: this.conflictAction,
 			returning: columns,
+			matchInput: options?.matchInput,
 		});
 	}
 
@@ -2380,6 +2475,11 @@ export class UpsertBuilder<
 		}
 
 		if (this.batchSource !== undefined) {
+			if (this.matchInput)
+				throw new InvalidOperationError(
+					'upsert',
+					'returning({ matchInput }) needs values() rows',
+				);
 			const { select, columns, ctes } = issueBatchSource(
 				'upsert',
 				this.batchSource,
@@ -2407,9 +2507,13 @@ export class UpsertBuilder<
 			values: this.valuesData,
 			onConflict: this.conflictTarget,
 			action: this.conflictAction,
+			...(this.matchInput && { matchInput: true }),
 		};
 
-		if (this.returningColumns && this.returningColumns.length > 0) {
+		if (
+			this.returningColumns &&
+			(this.matchInput || this.returningColumns.length > 0)
+		) {
 			return { ...intent, returning: this.returningColumns };
 		}
 

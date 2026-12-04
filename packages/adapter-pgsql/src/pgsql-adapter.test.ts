@@ -5,9 +5,12 @@ import { plan as nativePlan, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
  * Tests adapter interface implementation without database connection.
  */
 
-import { type PlanReport, ref, schema } from '@dbsp/core';
+import { createOrm, type PlanReport, ref, schema } from '@dbsp/core';
 import { supportsExecution } from '@dbsp/core/internal';
-import { projectionlessCompiledQuery } from '@dbsp/types/adapter-sdk';
+import {
+	projectionlessCompiledQuery,
+	rebuildCompiledQuery,
+} from '@dbsp/types/adapter-sdk';
 import type { Pool, PoolClient } from 'pg';
 import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import {
@@ -35,6 +38,233 @@ function createMockPool(): Pool {
 		// Add other Pool methods as needed
 	} as unknown as Pool;
 }
+
+describe('matchInput execution results', () => {
+	const db = schema({
+		t: {
+			id: { type: 'integer', primaryKey: true, autoIncrement: true },
+			name: 'text',
+		},
+	});
+
+	function setup(
+		rows: Record<string, unknown>[],
+		matchInput = true,
+		upsert = false,
+	) {
+		const pool = {
+			...createMockPool(),
+			query: vi.fn(async () => ({
+				rows: rows.map((row) => ({ ...row })),
+				rowCount: rows.length,
+				command: 'SELECT',
+				fields: [],
+			})),
+		} as unknown as Pool;
+		const adapter = createPgAdapter(pool, { model: db.model });
+		const orm = createOrm({ schema: db, adapter });
+		const values = [{ name: 'first' }, { name: 'second' }, { name: 'third' }];
+		const builder = upsert
+			? orm.upsert('t').values(values).onConflict(['name']).doNothing()
+			: orm.insert('t').values(values);
+		const compile = upsert
+			? vi.spyOn(adapter, 'compileUpsert')
+			: vi.spyOn(adapter, 'compileInsert');
+		try {
+			builder.returning(['id', 'name'], { matchInput }).dump();
+			const compiled = compile.mock.results[0];
+			if (compiled?.type !== 'return')
+				throw new Error('Expected the builder to compile a mutation');
+			return { adapter, pool, query: compiled.value };
+		} finally {
+			compile.mockRestore();
+		}
+	}
+
+	const third = {
+		dbsp_ord: '3',
+		dbsp_inserted_row: true,
+		id: 20,
+		name: 'third',
+	};
+	const second = {
+		dbsp_ord: 2,
+		dbsp_inserted_row: true,
+		id: 30,
+		name: 'second',
+	};
+	const first = {
+		dbsp_ord: 1n,
+		dbsp_inserted_row: true,
+		id: 10,
+		name: 'first',
+	};
+
+	it('places rows by ordinal and strips private fields in both execution methods', async () => {
+		const { adapter, query } = setup([third, second, first]);
+		const rows = [
+			{ id: 10, name: 'first' },
+			{ id: 30, name: 'second' },
+			{ id: 20, name: 'third' },
+		];
+		const meta = await adapter.executeWithMeta(query);
+		expect(meta.rows).toStrictEqual(rows);
+		expect(meta.rowCount).toBe(3);
+		await expect(adapter.execute(query)).resolves.toStrictEqual(rows);
+	});
+
+	it('keeps a middle upsert skip in both execution methods', async () => {
+		const { adapter, query } = setup(
+			[third, first, { ...second, dbsp_inserted_row: false }],
+			true,
+			true,
+		);
+		const expected = [
+			{ id: 10, name: 'first' },
+			null,
+			{ id: 20, name: 'third' },
+		];
+		const meta = await adapter.executeWithMeta(query);
+		expect(meta.rows).toStrictEqual(expected);
+		expect(meta.rowCount).toBe(2);
+		await expect(adapter.execute(query)).resolves.toStrictEqual(expected);
+	});
+
+	it.each([
+		['missing row', [third, first], 'expected 3 result rows, received 2'],
+		[
+			'extra row',
+			[third, first, second, { ...first, dbsp_ord: 4, id: 40 }],
+			'expected 3 result rows, received 4',
+		],
+		[
+			'repeated ordinal',
+			[third, first, { ...second, dbsp_ord: '1' }],
+			'repeated input ordinal',
+		],
+		[
+			'zero ordinal',
+			[third, first, { ...second, dbsp_ord: '0' }],
+			'invalid input ordinal',
+		],
+		[
+			'ordinal above the input count',
+			[third, first, { ...second, dbsp_ord: '4' }],
+			'invalid input ordinal',
+		],
+		[
+			'missing private presence',
+			[third, first, { dbsp_ord: 2, id: 30, name: 'second' }],
+			'invalid insert presence',
+		],
+		[
+			'non-boolean presence',
+			[third, first, { ...second, dbsp_inserted_row: 'true' }],
+			'invalid insert presence',
+		],
+		[
+			'false presence on a plain insert',
+			[third, first, { ...second, dbsp_inserted_row: false }],
+			'missing inserted row',
+		],
+		[
+			'fractional ordinal',
+			[third, first, { ...second, dbsp_ord: 1.5 }],
+			'invalid input ordinal',
+		],
+		[
+			'missing ordinal',
+			[third, first, { dbsp_inserted_row: true, id: 30, name: 'second' }],
+			'invalid input ordinal',
+		],
+		[
+			'non-decimal ordinal string',
+			[third, first, { ...second, dbsp_ord: '2e0' }],
+			'invalid input ordinal',
+		],
+		[
+			'boolean ordinal',
+			[third, { ...first, dbsp_ord: true }, second],
+			'invalid input ordinal',
+		],
+	] as const)(
+		'rejects a %s in both execution methods',
+		async (_label, returned, message) => {
+			const { adapter, query } = setup([...returned]);
+			await expect(adapter.executeWithMeta(query)).rejects.toThrow(
+				`returning({ matchInput }): ${message}`,
+			);
+			await expect(adapter.execute(query)).rejects.toThrow(
+				`returning({ matchInput }): ${message}`,
+			);
+		},
+	);
+
+	it('rejects a repeated ordinal after a skipped upsert row', async () => {
+		const skipped = { ...second, dbsp_inserted_row: false };
+		const { adapter, query } = setup([skipped, second, first], true, true);
+		await expect(adapter.executeWithMeta(query)).rejects.toThrow(
+			'returning({ matchInput }): repeated input ordinal',
+		);
+		await expect(adapter.execute(query)).rejects.toThrow(
+			'returning({ matchInput }): repeated input ordinal',
+		);
+	});
+
+	it.each([
+		['missing', { dbsp_ord: 2, id: 30, name: 'second' }],
+		['non-boolean', { ...second, dbsp_inserted_row: 'false' }],
+	] as const)(
+		'rejects %s private presence on an upsert',
+		async (_label, row) => {
+			const { adapter, query } = setup([third, first, row], true, true);
+			const message = 'returning({ matchInput }): invalid insert presence';
+			await expect(adapter.executeWithMeta(query)).rejects.toThrow(message);
+			await expect(adapter.execute(query)).rejects.toThrow(message);
+		},
+	);
+
+	it.each([false, true])(
+		'refuses SDK rebuild of the matching form (upsert %s)',
+		(upsert) => {
+			const { pool, query } = setup([], true, upsert);
+			for (const parameters of [query.parameters, [...query.parameters]]) {
+				expect(() =>
+					rebuildCompiledQuery(query, { sql: query.sql, parameters }),
+				).toThrow('returning({ matchInput }): recompile the mutation');
+			}
+			expect(pool.query).not.toHaveBeenCalled();
+			const ordinary = setup([], false, upsert).query;
+			const ordinaryPatch = {
+				sql: ordinary.sql,
+				parameters: [...ordinary.parameters],
+			};
+			expect(rebuildCompiledQuery(ordinary, ordinaryPatch).sql).toBe(
+				ordinary.sql,
+			);
+		},
+	);
+
+	it.each([false, true])(
+		'refuses single-row and streaming terminals before querying (upsert %s)',
+		async (upsert) => {
+			const { adapter, pool, query } = setup(
+				[third, second, first],
+				true,
+				upsert,
+			);
+			const message =
+				'returning({ matchInput }): use execute() or executeWithMeta()';
+			await expect(adapter.executeOne(query)).rejects.toThrow(message);
+			await expect(adapter.executeOneOrThrow(query)).rejects.toThrow(message);
+			await expect(async () => adapter.stream(query).next()).rejects.toThrow(
+				message,
+			);
+			expect(pool.query).not.toHaveBeenCalled();
+			expect(pool.connect).not.toHaveBeenCalled();
+		},
+	);
+});
 
 const mutationTestModel = schema({
 	users: {
@@ -88,6 +318,7 @@ describe('PgAdapter', () => {
 				supportsTransactionOptions: true,
 				supportsPinnedConnections: true,
 				supportsBatchDuplicateMatchCheck: true,
+				supportsInsertMatchInput: true,
 				supportsSetOperationTail: true,
 				supportsRecursiveCTE: true,
 				supportsWindowFunctions: true,

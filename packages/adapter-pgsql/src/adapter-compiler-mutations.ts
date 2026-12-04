@@ -1,3 +1,4 @@
+import nodeTypes, { isDate, isProxy } from 'node:util/types';
 import { EXPRESSION_BRAND, REF_BRAND } from '@dbsp/types';
 /**
  * Mutation compilation: INSERT, UPDATE, DELETE, UPSERT.
@@ -15,6 +16,7 @@ import {
 import {
 	coerceValue,
 	inspectMutationRows,
+	isValueExpression,
 	leafKind,
 	resolveSelectWhere,
 	resolveValueExpression,
@@ -63,6 +65,7 @@ import { buildCustomFnFilter, renumberParamRefsInAst } from './compiler.js';
 import {
 	inferPgArrayType,
 	parseRawExpression,
+	stripArraySuffix,
 	transposeToColumnArrays,
 	validateBatchCardinality,
 } from './compiler-utils.js';
@@ -70,6 +73,7 @@ import {
 	batchTransportType,
 	canonicalDbTypeParts,
 	dbTypeCastTarget,
+	quoteTypeIdentifier,
 	renderColumnDbType,
 	splitDbType,
 	splitQualifiedIdentifier,
@@ -88,6 +92,7 @@ import {
 	refuseJsonArray,
 	serialiseJsonArray,
 } from './json-array-cells.js';
+import { hasCatalogArrayTypeName } from './mutations/catalog-array-type-names.js';
 import { wrapWithDuplicateMatchCheck } from './mutations/duplicate-match-check.js';
 import {
 	type BatchUpdateConfig,
@@ -111,6 +116,10 @@ import {
 	type UpsertConfig,
 	type UpsertFromConfig,
 } from './mutations/index.js';
+import {
+	buildMatchInputStatement,
+	recordMatchInputResult,
+} from './mutations/insert-match-input.js';
 import {
 	buildReturningExprs,
 	COMPILED_MUTATION_VALUE,
@@ -941,6 +950,8 @@ export function compileInsert(
 			operation: 'insert',
 		});
 	validateMutationRowCount('insert', rows, options);
+	if (intent.matchInput === true)
+		return compileMatchInput(intent, columns, heterogeneous, options, deps);
 	if (
 		heterogeneous &&
 		rows.length > HETEROGENEOUS_INSERT_CELL_LIMIT / columns.length
@@ -1729,6 +1740,8 @@ export function compileUpsert(
 
 	validateMutationRowCount('upsert', rows, options);
 	const columns = [...inspectedColumns];
+	if (intent.matchInput === true)
+		return compileMatchInput(intent, columns, false, options, deps);
 
 	// Explicit SET values apply only on conflict; INSERT rows retain their values().
 	const prepare = mutationValuePreparer(deps, intent.table, 'upsert');
@@ -1950,15 +1963,31 @@ const DATA_LEAF_KINDS = new Set(['an array', 'a Date', 'a plain object']);
  * value normalisation names (`leafKind`).
  */
 function isExpressionLeaf(cell: unknown): boolean {
-	if (isParamIntent(cell) || isCompiledMutationValue(cell)) return true;
-	if (typeof cell !== 'object' || cell === null) return false;
-	return !DATA_LEAF_KINDS.has(leafKind(cell));
+	return (
+		isParamIntent(cell) ||
+		isCompiledMutationValue(cell) ||
+		(typeof cell === 'object' &&
+			cell !== null &&
+			!DATA_LEAF_KINDS.has(leafKind(cell)))
+	);
+}
+
+/** Payload shape alone never identifies an expression in a matching write. */
+function isMatchInputExpression(cell: object, allowOwnBrand = false): boolean {
+	const compiled = findValueDescriptor(cell, COMPILED_MUTATION_VALUE);
+	return (
+		isAccessor(compiled) ||
+		compiled?.value === true ||
+		isValueExpression(
+			cell,
+			allowOwnBrand ? 'explicit-except-own-brand' : 'explicit',
+		)
+	);
 }
 
 /**
  * Whether a value serialises as written: primitives, and arrays and plain
- * objects whose own properties are data properties (no accessor, no
- * `toJSON`), all the way down.
+ * objects whose own properties are data properties, all the way down.
  */
 function isPlainJsonValue(value: unknown): boolean {
 	if (value === null) return true;
@@ -1989,6 +2018,582 @@ function isPlainJsonValue(value: unknown): boolean {
 	return true;
 }
 
+type JsonData = null | string | number | boolean | object;
+
+type JsonCaptureFrame = {
+	readonly source: object;
+	readonly target: object;
+	readonly keys: readonly (string | symbol)[];
+	cursor: number;
+};
+
+function hasPlainJsonPrototype(value: object, array: boolean): boolean {
+	const prototype = Object.getPrototypeOf(value);
+	const builtin = array ? Array : Object;
+	if (prototype === builtin.prototype || (!array && prototype === null))
+		return true;
+	if (prototype === null || isProxy(prototype)) return false;
+	// An intrinsic from another context has its own native constructor and
+	// prototype. Check the descriptor so a custom constructor getter stays inert.
+	const owner = Object.getOwnPropertyDescriptor(
+		prototype,
+		'constructor',
+	)?.value;
+	return (
+		typeof owner === 'function' &&
+		!isProxy(owner) &&
+		Object.getOwnPropertyDescriptor(owner, 'prototype')?.value === prototype &&
+		Function.prototype.toString.call(owner) ===
+			Function.prototype.toString.call(builtin)
+	);
+}
+
+function isOrdinaryMatchObject(
+	value: object,
+	checkSymbolAccessors = true,
+): boolean {
+	for (
+		let source: object | null = value;
+		source !== null;
+		source = Object.getPrototypeOf(source)
+	) {
+		if (isProxy(source)) return false;
+		if (!checkSymbolAccessors) continue;
+		for (const key of Object.getOwnPropertySymbols(source)) {
+			const descriptor = Object.getOwnPropertyDescriptor(source, key);
+			if (descriptor !== undefined && !Object.hasOwn(descriptor, 'value'))
+				return false;
+		}
+	}
+	return true;
+}
+
+function findValueDescriptor(
+	value: object,
+	key: PropertyKey,
+): PropertyDescriptor | undefined {
+	for (
+		let source: object | null = value;
+		source !== null;
+		source = Object.getPrototypeOf(source)
+	) {
+		const descriptor = Object.getOwnPropertyDescriptor(source, key);
+		if (descriptor !== undefined) return descriptor;
+	}
+	return undefined;
+}
+
+function isAccessor(descriptor: PropertyDescriptor | undefined): boolean {
+	return descriptor !== undefined && !Object.hasOwn(descriptor, 'value');
+}
+
+function hasJsonDiscriminatorAccessor(value: object): boolean {
+	const kind = findValueDescriptor(value, 'kind');
+	return (
+		isAccessor(kind) ||
+		isAccessor(findValueDescriptor(value, 'buildIntent')) ||
+		isAccessor(findValueDescriptor(value, 'buildSubqueryIntent')) ||
+		(kind?.value === 'ref' && isAccessor(findValueDescriptor(value, 'outer')))
+	);
+}
+
+function hasScalarSerializer(value: object): boolean {
+	return ['toJSON', 'toPostgres'].some((key) => {
+		const descriptor = findValueDescriptor(value, key);
+		return isAccessor(descriptor) || typeof descriptor?.value === 'function';
+	});
+}
+
+// The browser playground provides a subset of the Node predicates.
+const nonRecordBrands = [
+	nodeTypes.isAnyArrayBuffer,
+	nodeTypes.isArgumentsObject,
+	nodeTypes.isBoxedPrimitive,
+	nodeTypes.isCryptoKey,
+	nodeTypes.isExternal,
+	nodeTypes.isGeneratorObject,
+	nodeTypes.isKeyObject,
+	nodeTypes.isMap,
+	nodeTypes.isMapIterator,
+	nodeTypes.isModuleNamespaceObject,
+	nodeTypes.isNativeError,
+	nodeTypes.isPromise,
+	nodeTypes.isRegExp,
+	nodeTypes.isSet,
+	nodeTypes.isSetIterator,
+	nodeTypes.isWeakMap,
+	nodeTypes.isWeakSet,
+].filter((hasBrand) => typeof hasBrand === 'function');
+
+function jsonCaptureFrame(
+	source: object,
+	nativeJson: boolean,
+	nested = false,
+): JsonCaptureFrame | undefined {
+	if (
+		ArrayBuffer.isView(source) ||
+		isDate(source) ||
+		!isOrdinaryMatchObject(source)
+	)
+		return undefined;
+	const array = Array.isArray(source);
+	const prototype = Object.getPrototypeOf(source);
+	const plain =
+		nativeJson || nested
+			? hasPlainJsonPrototype(source, array)
+			: array
+				? prototype === Array.prototype
+				: prototype === Object.prototype || prototype === null;
+	if (
+		!plain ||
+		(!array && nonRecordBrands.some((hasBrand) => hasBrand(source))) ||
+		isMatchInputExpression(source) ||
+		(nativeJson
+			? 'toJSON' in source ||
+				'toPostgres' in source ||
+				hasJsonDiscriminatorAccessor(source)
+			: hasScalarSerializer(source))
+	)
+		return undefined;
+	if (array) {
+		for (let index = 0; index < source.length; index++) {
+			if (!Object.hasOwn(source, index)) return undefined;
+		}
+	}
+	return {
+		source,
+		target: Object.setPrototypeOf(array ? [] : {}, null) as object,
+		keys: Reflect.ownKeys(source),
+		cursor: 0,
+	};
+}
+
+function jsonPrimitive(
+	value: unknown,
+	nativeJson: boolean,
+): value is Exclude<JsonData, object> {
+	return (
+		value === null ||
+		typeof value === 'string' ||
+		typeof value === 'boolean' ||
+		(typeof value === 'number' && (!nativeJson || Number.isFinite(value)))
+	);
+}
+
+const NativeDate = Date;
+const nativeDatePrototype = NativeDate.prototype;
+const nativeDateGetTime = nativeDatePrototype.getTime;
+const nativeDateToISOString = nativeDatePrototype.toISOString;
+const nativeDateSerializers = [
+	['toPostgres', undefined],
+	['toJSON', nativeDatePrototype.toJSON],
+	['toISOString', nativeDateToISOString],
+	['valueOf', nativeDatePrototype.valueOf],
+	[Symbol.toPrimitive, nativeDatePrototype[Symbol.toPrimitive]],
+] as const;
+
+/** Observe Date serialization only through descriptors and the native value. */
+function nativeDateTime(value: Date): number | undefined {
+	for (const [key, intrinsic] of nativeDateSerializers) {
+		const descriptor = findValueDescriptor(value, key);
+		if (isAccessor(descriptor) || descriptor?.value !== intrinsic)
+			return undefined;
+	}
+	return nativeDateGetTime.call(value);
+}
+
+/** Capture values from descriptors. Serialization uses only the captured data. */
+function captureMatchJson(
+	value: unknown,
+	nativeJson: boolean,
+): JsonData | undefined {
+	if (jsonPrimitive(value, nativeJson)) return value;
+	if (typeof value !== 'object' || value === null) return undefined;
+	const root = jsonCaptureFrame(value, nativeJson);
+	if (root === undefined) return undefined;
+	const stack = [root];
+	const ancestors = new Set([value]);
+	const copies = new WeakMap([[value, root.target]]);
+	let frame = root;
+	while (true) {
+		const key = frame.keys[frame.cursor++];
+		if (key === undefined) {
+			ancestors.delete(frame.source);
+			stack.pop();
+			const parent = stack.at(-1);
+			if (parent === undefined) return root.target;
+			frame = parent;
+			continue;
+		}
+		if (
+			typeof key === 'symbol' ||
+			(Array.isArray(frame.source) && key === 'length')
+		)
+			continue;
+		const descriptor = Object.getOwnPropertyDescriptor(frame.source, key);
+		if (descriptor === undefined || !Object.hasOwn(descriptor, 'value'))
+			return undefined;
+		const child: unknown = descriptor.value;
+		if (child === undefined && !Array.isArray(frame.source)) continue;
+		let captured: JsonData;
+		let next: JsonCaptureFrame | undefined;
+		if (jsonPrimitive(child, nativeJson)) {
+			captured = child;
+		} else if (!nativeJson && child === undefined) {
+			captured = null;
+		} else {
+			if (typeof child !== 'object' || child === null || ancestors.has(child))
+				return undefined;
+			const prior = copies.get(child);
+			if (prior !== undefined) {
+				captured = prior;
+			} else if (!nativeJson && isDate(child)) {
+				if (
+					!isOrdinaryMatchObject(child, false) ||
+					!(child instanceof NativeDate) ||
+					isMatchInputExpression(child)
+				)
+					return undefined;
+				const time = nativeDateTime(child);
+				if (time === undefined) return undefined;
+				captured = Number.isFinite(time)
+					? nativeDateToISOString.call(child)
+					: null;
+			} else {
+				next = jsonCaptureFrame(child, nativeJson, true);
+				if (next === undefined) return undefined;
+				captured = next.target;
+				copies.set(child, captured);
+				ancestors.add(child);
+			}
+		}
+		Object.defineProperty(frame.target, key, {
+			value: captured,
+			enumerable: descriptor.enumerable === true,
+		});
+		if (next !== undefined) {
+			stack.push(next);
+			frame = next;
+		}
+	}
+}
+
+function unwrapMatchInputParam(cell: unknown): unknown {
+	if (typeof cell !== 'object' || cell === null || isProxy(cell)) return cell;
+	const brand = Object.getOwnPropertyDescriptor(cell, EXPRESSION_BRAND);
+	if (
+		isAccessor(brand) ||
+		brand?.value !== true ||
+		!isOrdinaryMatchObject(cell, false) ||
+		isMatchInputExpression(cell, true)
+	)
+		return cell;
+	const intentDescriptor = Object.getOwnPropertyDescriptor(cell, 'intent');
+	if (isAccessor(intentDescriptor)) return cell;
+	const intent: unknown = intentDescriptor?.value;
+	if (
+		typeof intent !== 'object' ||
+		intent === null ||
+		!isOrdinaryMatchObject(intent, false)
+	)
+		return cell;
+	const kind = Object.getOwnPropertyDescriptor(intent, 'kind');
+	if (isAccessor(kind) || kind?.value !== 'param') return cell;
+	const bound = Object.getOwnPropertyDescriptor(intent, 'value');
+	return bound && Object.hasOwn(bound, 'value') ? bound.value : cell;
+}
+
+function matchInputCell(
+	cell: unknown,
+	transport: 'json' | 'bytea' | 'scalar',
+	refuse: (reason: string) => never,
+): unknown {
+	const value = unwrapMatchInputParam(cell);
+	if (value === null || value === undefined) return null;
+	const nativeJson = transport === 'json';
+	const notCarried = nativeJson
+		? 'a non-plain JSON cell'
+		: 'a cell an array cannot carry';
+	const binary = ArrayBuffer.isView(value);
+	if (typeof value === 'object') {
+		const date = isDate(value);
+		// Check prototypes before inspecting markers or a native representation.
+		if (!isOrdinaryMatchObject(value, !binary && !date))
+			return refuse(notCarried);
+		if (isMatchInputExpression(value)) return refuse('an expression cell');
+		if (date) {
+			if (nativeJson || !(value instanceof NativeDate))
+				return refuse(notCarried);
+			const time = nativeDateTime(value);
+			return time === undefined ? refuse(notCarried) : new NativeDate(time);
+		}
+	}
+	if (typeof value === 'string') return value;
+	if (!nativeJson) {
+		if (Array.isArray(value))
+			return refuse('an array cell outside a JSON column');
+		if (binary) {
+			if (transport !== 'bytea')
+				return refuse('a binary cell outside a bytea column');
+			return matchInputBinary(value) ?? refuse(notCarried);
+		}
+		if (
+			typeof value === 'number' ||
+			typeof value === 'boolean' ||
+			typeof value === 'bigint'
+		)
+			return value;
+	}
+	const captured = captureMatchJson(value, nativeJson);
+	if (captured === undefined) return refuse(notCarried);
+	try {
+		return JSON.stringify(captured);
+	} catch (error) {
+		if (!(error instanceof RangeError)) throw error;
+		return refuse(
+			nativeJson
+				? 'a JSON cell exceeding the runtime serialization limit'
+				: notCarried,
+		);
+	}
+}
+
+function declaresArrayForMatchInput(declared: string): boolean {
+	const { base, isArray } = splitDbType(declared);
+	if (isArray) return true;
+	const qualified = splitQualifiedIdentifier(base);
+	if (qualified && identifierText(qualified.schema) !== 'pg_catalog')
+		return false;
+	return hasCatalogArrayTypeName(identifierText(qualified?.name ?? base));
+}
+
+const SERIAL_TRANSPORT_TYPES = new Map([
+	['smallserial', 'pg_catalog.int2'],
+	['serial2', 'pg_catalog.int2'],
+	['serial', 'pg_catalog.int4'],
+	['serial4', 'pg_catalog.int4'],
+	['bigserial', 'pg_catalog.int8'],
+	['serial8', 'pg_catalog.int8'],
+]);
+
+function compileMatchInput(
+	intent: InsertIntent | UpsertIntent,
+	columns: readonly string[],
+	heterogeneous: boolean,
+	options: CompileOptions | undefined,
+	deps: AdapterCompilerDeps,
+): CompiledQuery {
+	const { type, table, returning } = intent;
+	const refuse = (message: string): never => {
+		throw new InvalidOperationError(
+			type,
+			`returning({ matchInput }) ${message}`,
+		);
+	};
+	if (!returning?.length || returning.includes('*'))
+		return refuse(
+			'needs explicit returning columns; name the columns to return',
+		);
+	const modelTable = deps.model.getTable(table);
+	const primaryKey = modelTable?.primaryKey;
+	const keyName = Array.isArray(primaryKey) ? primaryKey[0] : primaryKey;
+	const key = modelTable?.columns.find((column) => column.name === keyName);
+	if (
+		!modelTable ||
+		!key ||
+		(Array.isArray(primaryKey) && primaryKey.length !== 1) ||
+		(key.autoIncrement !== true && key.identity === undefined)
+	)
+		return refuse(
+			`needs a single-column key generated by a sequence (serial or identity); ${table}'s key is not`,
+		);
+	if (columns.includes(key.name))
+		return refuse(
+			`cannot be used when the rows set the key column '${key.name}'; leave it to the sequence`,
+		);
+	if (heterogeneous)
+		return refuse(
+			'needs uniform rows: every row must name the same columns; pass null for a column a row leaves empty',
+		);
+
+	const state = createCompilerState();
+	const tableName = declaredMutationTable(deps, table);
+	const columnName = (column: string) =>
+		declaredMutationColumn(deps, table, column);
+	let conflict: OnConflictClause | undefined;
+	if (intent.type === 'upsert') {
+		if (intent.action.type !== 'doNothing')
+			return refuse(
+				'needs doNothing(): an update on conflict does not return the key reserved for that input row',
+			);
+		const target = intent.onConflict;
+		const keyArbiter = () =>
+			refuse(
+				`needs a different arbiter: the conflict target must name columns other than the key '${key.name}', which the statement reserves`,
+			);
+		if (
+			'columns' in target
+				? target.columns.length === 0 || target.columns.includes(key.name)
+				: target.constraint === modelTable.primaryKeyName ||
+					target.constraint === key.uniqueConstraintName
+		)
+			return keyArbiter();
+		const config = conflictClauseConfig(
+			intent,
+			[],
+			deps,
+			{ rawExprs: {}, scalarSet: {} },
+			undefined,
+		);
+		const constraint = config.conflictTarget.constraint;
+		if (constraint !== undefined) {
+			const physicalTable =
+				deps.declaredNames?.physicalModel.model.getTable(tableName);
+			if (
+				constraint === physicalTable?.primaryKeyName ||
+				constraint ===
+					physicalTable?.columns.find(
+						(column) => column.name === columnName(key.name),
+					)?.uniqueConstraintName
+			)
+				return keyArbiter();
+		}
+		conflict = buildOnConflictClause(
+			{
+				...config,
+				table: declaredMutationTable(deps, table),
+				columns: [],
+				values: [],
+			},
+			state,
+		);
+	}
+
+	const overrides = key.identity === 'always';
+	const sourceColumns = columns.map((column) => {
+		const modelColumn = modelTable.columns.find(
+			(entry) => entry.name === column,
+		);
+		if (modelColumn === undefined)
+			throw new Error(`Column '${column}' is absent from '${table}'`);
+		if (overrides && modelColumn.identity === 'always')
+			return refuse(
+				`cannot be used when a row sets the generated column '${column}', which OVERRIDING SYSTEM VALUE would let through`,
+			);
+		const rendered = renderColumnDbType(modelColumn, deps.schemaName, {
+			qualifyTargetPublic: true,
+		});
+		const catalogType = modelColumn.originalPgCatalogTypeName;
+		const hasDeclaredType = !!modelColumn.originalDbType?.trim();
+		let declared = rendered;
+		if (catalogType !== undefined && !splitDbType(rendered).isArray) {
+			// Use the catalog name, not a formatted alias such as "timestamp
+			// with time zone". The destination applies its own type modifiers.
+			declared = `pg_catalog.${quoteTypeIdentifier(catalogType)}`;
+		} else if (!hasDeclaredType && modelColumn.type === 'json') {
+			declared = 'pg_catalog.json';
+		}
+		declared = validateDbType(declared);
+		const rejectColumn = (reason: string): never =>
+			refuse(
+				`cannot carry column '${column}': ${reason}; remove matchInput to keep it`,
+			);
+		if (declaresArrayForMatchInput(declared))
+			return rejectColumn('it is array-typed');
+		const delimiter = nonCommaDelimiterType(declared);
+		if (delimiter !== undefined)
+			return rejectColumn(`type ${delimiter} uses a non-comma array delimiter`);
+		const qualified = splitQualifiedIdentifier(splitDbType(declared).base);
+		const transport = isCatalogJsonTypeName(declared)
+			? 'json'
+			: qualified !== null &&
+					identifierText(qualified.schema) === 'pg_catalog' &&
+					identifierText(qualified.name) === 'bytea'
+				? 'bytea'
+				: 'scalar';
+		const values = intent.values.map((row, i) =>
+			matchInputCell(row[column], transport, (kind) =>
+				rejectColumn(`row ${i + 1} has ${kind}`),
+			),
+		);
+		const transportType =
+			SERIAL_TRANSPORT_TYPES.get(declared.toLowerCase()) ??
+			batchTransportType(declared);
+		// Types inferred from the model denote the built-ins. An authored type
+		// spelling keeps its declared address and length-safe transport cast.
+		const elementType =
+			!hasDeclaredType &&
+			transportType === declared &&
+			!splitDbType(declared).schemaQualified
+				? `pg_catalog.${stripArraySuffix(inferPgArrayType(column, { [column]: declared }))}`
+				: transportType;
+		return {
+			column: columnName(column),
+			values,
+			elementType,
+		};
+	});
+
+	const returningExprs = buildReturningExprs(
+		returning,
+		tableName,
+		mutationReturningSources(deps, table, returning, intent.returningItems),
+		intent.returningItems,
+	);
+	const { ast, ordinal, presence } = buildMatchInputStatement(
+		{
+			table: tableName,
+			logicalTable: table,
+			...(deps.schemaName !== undefined && {
+				schema: queryLocal(deps.schemaName),
+			}),
+			key: columnName(key.name),
+			override: overrides,
+			columns: sourceColumns,
+			length: intent.values.length,
+			returning: (returningExprs ?? []).map((node) => {
+				const { name, val } = (
+					node as { ResTarget: { name: string; val: Node } }
+				).ResTarget;
+				return { label: name, value: val };
+			}),
+			physicalColumns: modelTable.columns.map((column) =>
+				columnName(column.name),
+			),
+			...(conflict !== undefined && { conflict }),
+		},
+		state,
+	);
+	const projection = compileMutationEnvelope(
+		{
+			InsertStmt: {
+				relation: { relname: tableName, inh: true, relpersistence: 'p' },
+				...(returningExprs !== undefined && {
+					returningClause: { exprs: returningExprs },
+				}),
+			},
+		},
+		table,
+		state,
+		options,
+		deps,
+	);
+	const compiled = finalizeEnvelope(
+		preserveOneToOne(projection, {
+			sql: deparseQuoted(ast),
+			parameters: state.parameters,
+			ast,
+		}),
+	);
+	recordMatchInputResult(compiled, {
+		ordinal,
+		presence,
+		length: intent.values.length,
+		allowSkipped: intent.type === 'upsert',
+	});
+	return compiled;
+}
+
 const BINARY_PROTOTYPES: readonly object[] = [
 	Buffer.prototype,
 	Uint8Array.prototype,
@@ -2004,6 +2609,68 @@ function isPlainBinary(cell: ArrayBufferView): boolean {
 			(key) => typeof key === 'string' && /^\d+$/.test(key),
 		)
 	);
+}
+
+function nativeViewReader<T>(
+	prototype: object,
+	key: PropertyKey,
+): (view: ArrayBufferView) => T {
+	const get = Object.getOwnPropertyDescriptor(prototype, key)?.get;
+	if (get === undefined)
+		throw new Error(`Missing native view accessor '${String(key)}'`);
+	return (view) => Reflect.apply(get, view, []) as T;
+}
+
+function viewReaders(prototype: object) {
+	return {
+		buffer: nativeViewReader<ArrayBufferLike>(prototype, 'buffer'),
+		byteOffset: nativeViewReader<number>(prototype, 'byteOffset'),
+		byteLength: nativeViewReader<number>(prototype, 'byteLength'),
+	};
+}
+
+const typedArrayPrototype = Object.getPrototypeOf(
+	Uint8Array.prototype,
+) as object;
+const typedArrayReaders = viewReaders(typedArrayPrototype);
+const typedArrayName = nativeViewReader<string | undefined>(
+	typedArrayPrototype,
+	Symbol.toStringTag,
+);
+const dataViewReaders = viewReaders(DataView.prototype);
+const typedArrayValues = Uint8Array.prototype.values;
+
+/** Use the view's native span without enumerating its indices or passing overrides to pg. */
+function matchInputBinary(cell: ArrayBufferView): Buffer | undefined {
+	if (
+		Object.hasOwn(cell, 'buffer') ||
+		Object.hasOwn(cell, 'byteOffset') ||
+		Object.hasOwn(cell, 'byteLength') ||
+		Object.hasOwn(cell, 'toString') ||
+		Object.hasOwn(cell, 'length')
+	)
+		return undefined;
+	// This native getter returns undefined for a DataView, even across contexts.
+	const dataView = typedArrayName(cell) === undefined;
+	const readers = dataView ? dataViewReaders : typedArrayReaders;
+	try {
+		const length = readers.byteLength(cell);
+		// Typed arrays report zero for both an empty span and an invalid view.
+		// Creating their iterator validates the view without reading any elements.
+		if (!dataView && length === 0) Reflect.apply(typedArrayValues, cell, []);
+		// The native view constructor checks the storage's internal byte length.
+		// Buffer.from(storage) would read a caller-defined byteLength property.
+		const bytes = new Uint8Array(
+			readers.buffer(cell),
+			readers.byteOffset(cell),
+			length,
+		);
+		return Buffer.from(bytes);
+	} catch (error) {
+		if (error instanceof TypeError || error instanceof RangeError)
+			return undefined;
+		throw error;
+	}
 }
 
 /**

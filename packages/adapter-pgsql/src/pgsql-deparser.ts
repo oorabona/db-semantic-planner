@@ -455,7 +455,12 @@ function deparseResTarget(node: ResTarget): string {
 
 function getOpName(node: A_Expr): string {
 	if (!node.name || node.name.length === 0) return '';
-	return strNodeVal(node.name[0]!);
+	const op = strNodeVal(node.name[node.name.length - 1]!);
+	if (node.name.length === 1) return op;
+	const qualifier = node.name
+		.slice(0, -1)
+		.map((part) => quoteIdent(strNodeVal(part)));
+	return `OPERATOR(${qualifier.join('.')}.${op})`;
 }
 
 function deparseAExpr(node: A_Expr): string {

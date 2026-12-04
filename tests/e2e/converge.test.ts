@@ -21,6 +21,7 @@ import {
 	executeGeneratorPlan,
 	lockPgJournalRun,
 	PgConvergeRefusalError,
+	planPgTransitionRun,
 	provePgIndexDefinition,
 	readStaleIndexCandidates,
 } from '@dbsp/adapter-pgsql/internal';
@@ -3053,6 +3054,91 @@ describe('convergePg', () => {
 		await expect(
 			managed(address(databaseId, 'column', 'nickname', root)),
 		).resolves.toBe(true);
+	});
+
+	it('plans no schema drift when introspection adds transport provenance', async () => {
+		const pool = await getTestPool();
+		const source = `${schema}_catalogue_plan`;
+		await createSchema(source);
+		try {
+			await pool.query(`CREATE TABLE "${source}".t (note text)`);
+			const fresh = await createPgAdapter(pool).introspect({ schema: source });
+			const previous = model(
+				[...fresh.tables.values()].map((table) => ({
+					...table,
+					columns: table.columns.map(
+						({ originalPgCatalogTypeName, ...column }) => column,
+					),
+				})),
+			);
+			expect(fresh.getTable('t')?.columns[0]?.originalPgCatalogTypeName).toBe(
+				'text',
+			);
+			const physical = createPgPhysicalModel({
+				mode: 'physical',
+				model: previous,
+				schema: source,
+			});
+			const result = await planPgTransitionRun(
+				physical,
+				(client, target) =>
+					createPgAdapter(client as unknown as pg.PoolClient, {
+						borrowedClient: true,
+					}).introspect(target === undefined ? {} : { schema: target }),
+				pool,
+				{ persist: false },
+			);
+			expect(result.kind).toBe('no-drift');
+			expect(result.compare.kind).toBe('no-drift');
+		} finally {
+			await dropSchema(source);
+		}
+	});
+
+	it('converges a nullable native column from an introspected model', async () => {
+		const pool = await getTestPool();
+		const source = `${schema}_catalogue_add`;
+		const target = `${schema}_catalogue_target`;
+		await createSchema(source);
+		await createSchema(target);
+		try {
+			await pool.query(
+				`CREATE TABLE "${source}".t (id integer PRIMARY KEY, note text)`,
+			);
+			const initial = createPgPhysicalModel({
+				mode: 'logical',
+				model: model([table('t', false)]),
+				schema: target,
+			});
+			await expect(
+				convergePhysicalPg(pool, initial, { initialize: 'pristine' }),
+			).resolves.toMatchObject({ kind: 'applied' });
+			const observed = await createPgAdapter(pool).introspect({
+				schema: source,
+			});
+			expect(
+				observed.getTable('t')?.columns.find((column) => column.name === 'note')
+					?.originalPgCatalogTypeName,
+			).toBe('text');
+			const desired = createPgPhysicalModel({
+				mode: 'logical',
+				model: observed,
+				schema: target,
+			});
+			await expect(convergePhysicalPg(pool, desired)).resolves.toMatchObject({
+				kind: 'applied',
+			});
+			const result = await pool.query(
+				'SELECT data_type, is_nullable FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 AND column_name = $3',
+				[target, 't', 'note'],
+			);
+			expect(result.rows).toStrictEqual([
+				{ data_type: 'text', is_nullable: 'YES' },
+			]);
+		} finally {
+			await dropSchema(target);
+			await dropSchema(source);
+		}
 	});
 
 	it('leaves a caller-named external index in place and otherwise still refuses it', async () => {

@@ -700,6 +700,7 @@ export function stripDbTypeSchema(dbType: string): string {
 export function renderColumnDbType(
 	col: ColumnIR,
 	targetSchema?: string,
+	options?: { readonly qualifyTargetPublic?: boolean },
 ): string {
 	const originalDbType = col.originalDbType?.trim();
 	if (!originalDbType) return mapColumnTypeFallback(col.type);
@@ -717,10 +718,13 @@ export function renderColumnDbType(
 		const scope = col.originalDbTypeSchemaScope ?? 'absolute';
 		const effectiveSchema =
 			scope === 'absolute' ? originalSchema : (targetSchema ?? originalSchema);
-		// A TARGET public type stays bare (no churn to the default output); an
-		// ABSOLUTE public type is qualified so it resolves regardless of search_path.
-		// An always-fully-qualify-public opt-in is a deferred policy question (#303).
-		if (effectiveSchema === 'public' && scope === 'target') {
+		// Keep the default target-public spelling. Callers that use the emitted
+		// type to classify a cast need its known schema even when it is public.
+		if (
+			effectiveSchema === 'public' &&
+			scope === 'target' &&
+			!options?.qualifyTargetPublic
+		) {
 			return stripDbTypeSchema(originalDbType);
 		}
 		return `${quoteTypeSchemaIdentifier(effectiveSchema)}.${stripDbTypeSchema(originalDbType)}`;

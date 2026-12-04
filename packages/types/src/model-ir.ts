@@ -219,6 +219,9 @@ export interface ColumnIR {
 	 */
 	readonly originalDbType?: string;
 
+	/** Non-enumerable transport metadata for an introspected `pg_catalog` type. */
+	readonly originalPgCatalogTypeName?: string;
+
 	/**
 	 * Catalog schema for `originalDbType` when it references a custom database
 	 * type. Undefined for PostgreSQL built-ins and for schemas that do not carry

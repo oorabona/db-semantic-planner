@@ -165,6 +165,45 @@ describe('FIND-032+033: .returning() and execute() types', () => {
 		>();
 	});
 
+	it('infers the result of returning with matchInput', () => {
+		const rows = [{ name: 'Alice', email: 'a@b.com', active: true }];
+		const insert = orm.into(orm.tables.users).values(rows);
+		const upsert = orm
+			.upsertInto(orm.tables.users)
+			.values(rows)
+			.onConflict(['email'])
+			.doNothing();
+		const maybe: boolean = Boolean(rows.length);
+		const explicitKey = insert.returning<'id'>(['id'], { matchInput: true });
+		const insertMaybe = insert.returning(['id'], { matchInput: maybe });
+		const insertFalse = insert.returning(['id'], { matchInput: false });
+		const aligned = upsert.returning(['id'], { matchInput: true });
+		const unknown = upsert.returning(['id'], { matchInput: maybe });
+		const plain = upsert.returning(['id']);
+		const off = upsert.returning(['id'], { matchInput: false });
+		expectTypeOf(explicitKey.execute).returns.toEqualTypeOf<
+			Promise<{ id: number }[]>
+		>();
+		expectTypeOf(insertMaybe.execute).returns.toEqualTypeOf<
+			Promise<{ id: number }[]>
+		>();
+		expectTypeOf(insertFalse.execute).returns.toEqualTypeOf<
+			Promise<{ id: number }[]>
+		>();
+		expectTypeOf(aligned.execute).returns.toEqualTypeOf<
+			Promise<({ id: number } | null)[]>
+		>();
+		expectTypeOf(unknown.execute).returns.toEqualTypeOf<
+			Promise<({ id: number } | null)[]>
+		>();
+		expectTypeOf(plain.execute).returns.toEqualTypeOf<
+			Promise<{ id: number }[]>
+		>();
+		expectTypeOf(off.execute).returns.toEqualTypeOf<
+			Promise<{ id: number }[]>
+		>();
+	});
+
 	it('mutation builders expose affectedRows(): Promise<number>', () => {
 		const insertBuilder = orm
 			.into(orm.tables.users)

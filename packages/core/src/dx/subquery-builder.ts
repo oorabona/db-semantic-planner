@@ -1,4 +1,5 @@
 import { brandValue, EXPRESSION_BRAND } from '@dbsp/types';
+import { OUTER_REF_BRAND } from '@dbsp/types/internal';
 /**
  * @module subquery-builder
  * Subquery builder for scalar subquery expressions in WHERE clauses.
@@ -17,6 +18,7 @@ import { andWhere } from './builder-utils.js';
 import {
 	coerceColumnName,
 	coerceReference,
+	type ReadProperty,
 	type ReferenceLeaf,
 } from './coerce.js';
 import { isRelationPathColumn } from './column-utils.js';
@@ -377,11 +379,11 @@ export function outerRef(column: string): SubqueryRefIntent {
 	//
 	// `SubqueryRefIntent` now declares `readonly outer?: true` so the object
 	// literal is type-safe and no cast is needed.
-	return {
-		kind: 'ref',
-		column,
-		outer: true,
-	};
+	return brandValue(
+		{ kind: 'ref', column, outer: true } satisfies SubqueryRefIntent,
+		OUTER_REF_BRAND,
+		true,
+	);
 }
 
 // ============================================================================
@@ -398,8 +400,14 @@ export function isSubqueryExpression(
 	return (
 		typeof value === 'object' &&
 		value !== null &&
-		(value as { [SUBQUERY_EXPRESSION_BRAND]?: unknown })[
-			SUBQUERY_EXPRESSION_BRAND
-		] === true
+		hasSubqueryExpressionBrand(value, Reflect.get)
 	);
+}
+
+/** @internal */
+export function hasSubqueryExpressionBrand(
+	value: object,
+	read: ReadProperty,
+): value is SubqueryExpression {
+	return read(value, SUBQUERY_EXPRESSION_BRAND) === true;
 }

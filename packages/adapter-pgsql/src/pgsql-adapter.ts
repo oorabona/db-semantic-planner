@@ -149,6 +149,11 @@ import {
 	introspectWithExecutor as introspectDb,
 } from './introspection.js';
 import { decodedJsonKind, rebindReturnedCell } from './json-array-cells.js';
+import {
+	decodeMatchInput,
+	matchInputResultFor,
+	requireMatchInputArrayTerminal,
+} from './mutations/insert-match-input.js';
 import { createParamRef } from './param-ref.js';
 import type { PgPhysicalModel } from './physical-model/index.js';
 import { getPostgresqlCapabilitiesTargetVersion } from './postgresql-capabilities.js';
@@ -1604,6 +1609,7 @@ function formatGuardPathSegment(key: string): string {
 function findNqlBindingRefMarker(
 	value: unknown,
 	path: string,
+	matchingMutation: boolean,
 	seen = new WeakSet<object>(),
 ): { ref: string; path: string } | undefined {
 	if (value === null || typeof value !== 'object') {
@@ -1617,6 +1623,10 @@ function findNqlBindingRefMarker(
 		};
 	}
 
+	// Matching compilation has checked and copied its binary cells. Their
+	// numeric properties contain bytes, so they cannot hold a binding marker.
+	if (matchingMutation && Buffer.isBuffer(value)) return undefined;
+
 	if (seen.has(value)) {
 		return undefined;
 	}
@@ -1624,7 +1634,12 @@ function findNqlBindingRefMarker(
 
 	if (Array.isArray(value)) {
 		for (let i = 0; i < value.length; i++) {
-			const found = findNqlBindingRefMarker(value[i], `${path}[${i}]`, seen);
+			const found = findNqlBindingRefMarker(
+				value[i],
+				`${path}[${i}]`,
+				matchingMutation,
+				seen,
+			);
 			if (found) return found;
 		}
 		return undefined;
@@ -1635,6 +1650,7 @@ function findNqlBindingRefMarker(
 		const found = findNqlBindingRefMarker(
 			record[key],
 			`${path}${formatGuardPathSegment(key)}`,
+			matchingMutation,
 			seen,
 		);
 		if (found) return found;
@@ -1648,7 +1664,11 @@ function guardCompiledQuery<T>(
 	context: string,
 ): CompiledQuery<T> {
 	assertCompiledQuery(query);
-	const found = findNqlBindingRefMarker(query.parameters, 'parameters');
+	const found = findNqlBindingRefMarker(
+		query.parameters,
+		'parameters',
+		matchInputResultFor(query) !== undefined,
+	);
 	if (found) {
 		throw new Error(
 			`NQL binding reference marker '${found.ref}' survived into emitted SQL parameters at ${found.path} while compiling ${context}. ` +
@@ -3018,6 +3038,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			supportsTransactionOptions: supportsManagedTransactions,
 			supportsPinnedConnections: supportsManagedTransactions,
 			supportsBatchDuplicateMatchCheck: true,
+			supportsInsertMatchInput: true,
 			supportsSetOperationTail: true,
 			supportsRecursiveCTE: true,
 			supportsWindowFunctions: true,
@@ -4124,15 +4145,26 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	}> {
 		this.requireConnection('execute');
 		const guardedQuery = guardCompiledQuery(query, 'execute');
+		const matchInput = matchInputResultFor(guardedQuery);
 		const result = await this.executeQueryProtectingOpenTransaction<
 			Record<string, unknown>
-		>(guardedQuery.sql, guardedQuery.parameters, { prepareEligible: true });
+		>(guardedQuery.sql, guardedQuery.parameters, {
+			prepareEligible: matchInput === undefined,
+		});
 		const metadata = queryResultMetadata(result);
 		// A checked batch update without RETURNING selects an empty list, one
 		// row per updated row: those rows carry no data, only the count.
-		const rows = returnsRowsWithoutData(guardedQuery)
-			? []
-			: this.transformResultRows(result.rows, guardedQuery);
+		let rows: readonly unknown[];
+		let rowCount = metadata.rowCount ?? 0;
+		if (matchInput !== undefined) {
+			const aligned = decodeMatchInput(result.rows, matchInput);
+			rows = this.transformResultRows(aligned.rows, guardedQuery);
+			rowCount = aligned.rowCount;
+		} else {
+			rows = returnsRowsWithoutData(guardedQuery)
+				? []
+				: this.transformResultRows(result.rows, guardedQuery);
+		}
 		// Which returned columns the driver decoded from JSON, by the key each
 		// has in `rows`: a runtime binding sends those back as JSON text.
 		// A label can be `__proto__`: the record has no prototype and takes data
@@ -4150,7 +4182,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		}
 		return {
 			rows,
-			rowCount: metadata.rowCount ?? 0,
+			rowCount,
 			...(metadata.command !== undefined ? { command: metadata.command } : {}),
 			...(Array.isArray(result.fields) && { decodedJsonColumns }),
 		};
@@ -4162,7 +4194,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	private transformResultRows(
 		rows: Record<string, unknown>[],
 		query: CompiledQuery,
-	): Record<string, unknown>[] {
+	): Record<string, unknown>[];
+	private transformResultRows(
+		rows: (Record<string, unknown> | null)[],
+		query: CompiledQuery,
+	): (Record<string, unknown> | null)[];
+	private transformResultRows(
+		rows: (Record<string, unknown> | null)[],
+		query: CompiledQuery,
+	): (Record<string, unknown> | null)[] {
 		// Resolve the lookup maps once per result batch, not once per cell.
 		const columnMetadata =
 			query.columnMetadata !== undefined && query.columnMetadata.size > 0
@@ -4172,6 +4212,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const renames =
 			keyMap !== undefined && keyMap.size > 0 ? keyMap : undefined;
 		return rows.map((row) => {
+			if (row === null) return null;
 			const transformed: Record<string, unknown> = {};
 			for (const key of Object.keys(row)) {
 				const value = row[key];
@@ -4206,6 +4247,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 * Execute a query and return the first result or null.
 	 */
 	async executeOne<T>(query: CompiledQuery<T>): Promise<T | null> {
+		requireMatchInputArrayTerminal(query);
 		const results = await this.execute<T>(query);
 		return results[0] ?? null;
 	}
@@ -4241,6 +4283,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		options?: AdapterStreamOptions,
 	): AsyncIterableIterator<T> {
 		const guardedQuery = guardCompiledQuery(query, 'stream');
+		requireMatchInputArrayTerminal(guardedQuery);
 		return this.streamCursor<T>(
 			guardedQuery.sql,
 			guardedQuery.parameters,

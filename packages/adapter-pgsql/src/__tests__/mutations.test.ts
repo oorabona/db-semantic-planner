@@ -9,6 +9,7 @@ import {
 	exists,
 	fn,
 	literal,
+	ModelIRImpl,
 	notExists,
 	param,
 	rawExists,
@@ -17,7 +18,7 @@ import {
 	subquery,
 } from '@dbsp/core';
 
-import type { ModelIR, TableIR } from '@dbsp/types';
+import type { ColumnIR, ModelIR, TableIR } from '@dbsp/types';
 
 import type { Node } from '@pgsql/types';
 import { describe, expect, it } from 'vitest';
@@ -39,6 +40,936 @@ import {
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 import { createPgPhysicalModel } from '../physical-model/index.js';
 import { queryLocal } from '../sql-identifier.js';
+
+describe('insert returning matchInput', () => {
+	const sequenceKey = {
+		type: 'integer',
+		primaryKey: true,
+		autoIncrement: true,
+	} as const;
+	const database = schemaFn({
+		t: { id: sequenceKey, k: 'text', n: { type: 'integer', nullable: true } },
+		provided: { id: { type: 'integer', primaryKey: true }, k: 'text' },
+		composite: {
+			id: sequenceKey,
+			part: { type: 'integer', primaryKey: true },
+			k: 'text',
+		},
+		identities: {
+			id: { type: 'integer', primaryKey: true },
+			ticket: 'integer',
+			k: { type: 'text', unique: true },
+		},
+		types: {
+			id: sequenceKey,
+			box: { type: 'text', dbType: 'box' },
+			catalogBox: { type: 'text', dbType: 'pg_catalog.box' },
+			geometry: { type: 'text', dbType: 'gis.geometry' },
+			geography: { type: 'text', dbType: 'gis.geography' },
+			bare_geometry: { type: 'text', dbType: 'geometry' },
+			bare_geography: { type: 'text', dbType: 'geography' },
+			array: { type: 'text', dbType: 'text[]' },
+			catalogArray: { type: 'text', dbType: 'pg_catalog._int4' },
+			unqualifiedCatalogArray: { type: 'text', dbType: '_int4' },
+			aclArray: { type: 'text', dbType: 'pg_catalog._aclitem' },
+			customScalar: { type: 'text', dbType: 'app._int4' },
+			text: 'text',
+			number: 'integer',
+		},
+	});
+	const tables = new Map(database.model.tables);
+	const table = tables.get('t') as TableIR;
+	tables.set('t', {
+		...table,
+		primaryKeyName: 't_pkey',
+		columns: table.columns.map((column) => {
+			if (column.name === 'n')
+				return { ...column, unique: true, uniqueConstraintName: 't_n_key' };
+			if (column.name === 'id')
+				return { ...column, unique: true, uniqueConstraintName: 't_id_unique' };
+			return column;
+		}),
+	});
+	const identities = tables.get('identities') as TableIR;
+	tables.set('identities', {
+		...identities,
+		columns: identities.columns.map((column) =>
+			column.name === 'k' ? column : { ...column, identity: 'always' },
+		),
+	});
+	const model = new ModelIRImpl(tables, new Map(database.model.relations));
+	const orm = createOrm({
+		schema: { ...database, model },
+		adapter: createPgCompileOnlyAdapter(),
+		suppressDxWarnings: true,
+	});
+	const enabled = { matchInput: true } as const;
+	const shortRows = [
+		{ k: 'k3', n: 0 },
+		{ k: 'k2', n: 1 },
+		{ k: 'k1', n: 2 },
+	];
+	const shortParameters = [['k3', 'k2', 'k1'], [0, 1, 2], '"t"', 'id'];
+	const directSource = [
+		'FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.text[])) AS dbsp_c0, pg_catalog.unnest(CAST($2 AS pg_catalog.int4[])) AS dbsp_c1,',
+		'pg_catalog.unnest(ARRAY(SELECT g FROM pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS pg_catalog.text[])), pg_catalog.cardinality(CAST($2 AS pg_catalog.int4[])))) AS g ORDER BY g)) AS dbsp_ord) AS dbsp_input),',
+	].join(' ');
+	const reservation = (
+		operation: 'insert' | 'upsert',
+		target = 't',
+		source = directSource,
+		relation = '$3',
+		key = '$4',
+	) =>
+		[
+			'WITH dbsp_reserved AS (SELECT dbsp_input.dbsp_ord, pg_catalog.nextval((SELECT',
+			'COALESCE(CAST(dbsp_sequence.dbsp_sequence_name AS pg_catalog.regclass),',
+			`CAST(CAST(pg_catalog.concat('${operation} on t: key ''', CAST(${key} AS pg_catalog.text),`,
+			`''' has no sequence on this table; insert through the table that owns it') AS pg_catalog.int4) AS pg_catalog.regclass))`,
+			`FROM (SELECT pg_catalog.pg_get_serial_sequence(CAST(CAST(${relation} AS pg_catalog.regclass) AS pg_catalog.text), ${key}) AS dbsp_sequence_name) AS dbsp_sequence)) AS dbsp_key, dbsp_input.dbsp_c0, dbsp_input.dbsp_c1`,
+			source,
+			`dbsp_inserted AS (INSERT INTO ${target} (id, k, n) SELECT dbsp_reserved.dbsp_key, dbsp_reserved.dbsp_c0, dbsp_reserved.dbsp_c1 FROM dbsp_reserved`,
+		].join(' ');
+	const join = [
+		'RETURNING t.id AS dbsp_returned_key, t.id AS dbsp_r0, t.k AS dbsp_r1),',
+		'dbsp_matched AS (SELECT dbsp_reserved.dbsp_ord, dbsp_inserted.dbsp_returned_key, dbsp_inserted.dbsp_r0, dbsp_inserted.dbsp_r1',
+		'FROM dbsp_reserved FULL JOIN dbsp_inserted ON dbsp_reserved.dbsp_key OPERATOR(pg_catalog.=) dbsp_inserted.dbsp_returned_key)',
+		'SELECT dbsp_matched.dbsp_ord, dbsp_matched.dbsp_returned_key IS NOT NULL AS dbsp_inserted_row, dbsp_matched.dbsp_r0 AS id, dbsp_matched.dbsp_r1 AS k FROM dbsp_matched',
+	].join(' ');
+	const unmatched =
+		'(SELECT pg_catalog.count(*) FROM dbsp_inserted WHERE NOT (EXISTS (SELECT 1 FROM dbsp_reserved WHERE dbsp_reserved.dbsp_key OPERATOR(pg_catalog.=) dbsp_inserted.dbsp_returned_key)))';
+	const returnedDuplicates =
+		'(SELECT pg_catalog.count(*) FROM (SELECT 1 FROM dbsp_inserted GROUP BY dbsp_returned_key HAVING pg_catalog.count(*) OPERATOR(pg_catalog.>) 1) AS dbsp_returned_duplicates)';
+	const reservedDuplicates =
+		'(SELECT pg_catalog.count(*) FROM (SELECT 1 FROM dbsp_reserved GROUP BY dbsp_key HAVING pg_catalog.count(*) OPERATOR(pg_catalog.>) 1) AS dbsp_reserved_duplicates)';
+	const countChecks = (operation: 'insert' | 'upsert') =>
+		[
+			'WHERE (SELECT CASE',
+			`WHEN ${unmatched} OPERATOR(pg_catalog.>) 0 THEN CAST(pg_catalog.concat('${operation} on t: ', ${unmatched}, ' returned rows match no input row') AS pg_catalog.int4)`,
+			`WHEN ${returnedDuplicates} OPERATOR(pg_catalog.>) 0 THEN CAST(pg_catalog.concat('${operation} on t: ', ${returnedDuplicates}, ' returned keys repeat') AS pg_catalog.int4)`,
+			`WHEN ${reservedDuplicates} OPERATOR(pg_catalog.>) 0 THEN CAST(pg_catalog.concat('${operation} on t: ', ${reservedDuplicates}, ' reserved keys repeat') AS pg_catalog.int4)`,
+		].join(' ');
+	const missingRows =
+		'(SELECT pg_catalog.count(*) FROM dbsp_reserved) OPERATOR(pg_catalog.-) (SELECT pg_catalog.count(*) FROM dbsp_inserted)';
+	const missingCheck = `WHEN (${missingRows}) OPERATOR(pg_catalog.>) 0 THEN CAST(pg_catalog.concat('insert on t: ', ${missingRows}, ' input rows have no inserted row') AS pg_catalog.int4)`;
+	const expectedInsert = `${reservation('insert')} ${join} ${countChecks('insert')} ${missingCheck} END) IS NULL`;
+	const expectedUpsert = `${reservation('upsert')} ON CONFLICT (k) DO NOTHING ${join} ${countChecks('upsert')} END) IS NULL`;
+	const insert = () => orm.insert('t');
+	const upsert = () => orm.upsert('t').values(shortRows);
+
+	it('compiles the explicit name of the upsert arbiter', () => {
+		const query = upsert()
+			.onConflictConstraint('t_n_key')
+			.doNothing()
+			.returning(['id', 'k'], enabled)
+			.dump();
+		expect(query.sql).toBe(
+			`${reservation('upsert')} ON CONFLICT ON CONSTRAINT t_n_key DO NOTHING ${join} ${countChecks('upsert')} END) IS NULL`,
+		);
+		expect(query.parameters).toStrictEqual(shortParameters);
+	});
+
+	function withTypeMetadata(k: Partial<ColumnIR>, n: Partial<ColumnIR> = {}) {
+		const tables = new Map(model.tables);
+		tables.set('t', {
+			...table,
+			columns: table.columns.map((column) => ({
+				...column,
+				...(column.name === 'k' ? k : column.name === 'n' ? n : {}),
+			})),
+		});
+		return createOrm({
+			model: new ModelIRImpl(tables, new Map(model.relations)),
+			adapter: createPgCompileOnlyAdapter(),
+		});
+	}
+
+	it('uses json transport for logical json and honors the explicit physical override', () => {
+		const json = withTypeMetadata(
+			{ type: 'json' },
+			{ type: 'json', originalDbType: 'pg_catalog.jsonb' },
+		);
+		const cells = [{ k: '{ "n": 1, "n": 2 }', n: '{ "n": 1, "n": 2 }' }];
+		const compiled = [
+			json.insert('t').values(cells).returning(['id', 'k'], enabled).dump(),
+			json
+				.upsert('t')
+				.values(cells)
+				.onConflict(['k'])
+				.doNothing()
+				.returning(['id', 'k'], enabled)
+				.dump(),
+		];
+		for (const [index, expected] of [
+			expectedInsert,
+			expectedUpsert,
+		].entries()) {
+			expect(compiled[index]?.sql).toBe(
+				expected
+					.replaceAll(
+						'CAST($1 AS pg_catalog.text[])',
+						'CAST($1 AS pg_catalog.json[])',
+					)
+					.replaceAll(
+						'CAST($2 AS pg_catalog.int4[])',
+						'CAST($2 AS pg_catalog.jsonb[])',
+					),
+			);
+		}
+	});
+
+	it('keeps the existing cast for authored names and models without catalog provenance', () => {
+		const legacy = withTypeMetadata({ originalDbType: 'text' });
+		const authored = schemaFn({
+			t: {
+				id: { type: 'integer', primaryKey: true, autoIncrement: true },
+				k: { type: 'text', dbType: 'pg_catalog.text' },
+				n: 'integer',
+			},
+		});
+		const qualified = createOrm({
+			schema: authored,
+			adapter: createPgCompileOnlyAdapter(),
+		});
+		const bare = createOrm({
+			schema: schemaFn({
+				t: { ...authored.definition.t, k: { type: 'text', dbType: 'text' } },
+			}),
+			adapter: createPgCompileOnlyAdapter(),
+		});
+		const bareSql = expectedInsert.replaceAll(
+			'CAST($1 AS pg_catalog.text[])',
+			'CAST($1 AS text[])',
+		);
+		expect(
+			legacy
+				.insert('t')
+				.values(shortRows)
+				.returning(['id', 'k'], enabled)
+				.dump().sql,
+		).toBe(bareSql);
+		expect(
+			bare.insert('t').values(shortRows).returning(['id', 'k'], enabled).dump()
+				.sql,
+		).toBe(bareSql);
+		expect(
+			qualified
+				.insert('t')
+				.values(shortRows)
+				.returning(['id', 'k'], enabled)
+				.dump().sql,
+		).toBe(expectedInsert);
+	});
+
+	it('refuses a JavaScript array for a logical json cell with a physical text declaration', () => {
+		const text = withTypeMetadata({
+			type: 'json',
+			originalDbType: 'pg_catalog.text',
+		});
+		expect(() =>
+			text
+				.insert('t')
+				.values({ k: [1, 2] })
+				.returning(['id'], enabled)
+				.dump(),
+		).toThrow(
+			expect.objectContaining({
+				message:
+					"Invalid insert: returning({ matchInput }) cannot carry column 'k': row 1 has an array cell outside a JSON column; remove matchInput to keep it",
+			}),
+		);
+	});
+
+	it('binds nullable typed values and their positions in the exact SQL', () => {
+		const fixtures = [
+			{
+				modelType: 'datetime',
+				cast: 'pg_catalog.timestamptz',
+				input: [
+					{ k: 'text', n: null },
+					{ k: 'other', n: '2025-01-02 12:00:00' },
+				],
+				values: ['2025-01-02 12:00:00'],
+				positions: [2],
+			},
+			{
+				modelType: 'text',
+				cast: 'pg_catalog.bytea',
+				input: [
+					{ k: 'text', n: null },
+					{ k: 'other', n: null },
+				],
+				values: [],
+				positions: [],
+			},
+		] as const;
+		for (const { modelType, cast, input, values, positions } of fixtures) {
+			const database = withTypeMetadata(
+				{},
+				{ type: modelType, originalDbType: cast },
+			);
+			for (const operation of ['insert', 'upsert'] as const) {
+				const builder =
+					operation === 'insert'
+						? database.insert('t')
+						: database.upsert('t').onConflict(['k']).doNothing();
+				const source = [
+					'FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.text[])) AS dbsp_c0,',
+					`pg_catalog.unnest(ARRAY(SELECT CASE WHEN dbsp_packed1.dbsp_ord IS NULL THEN NULL::${cast} ELSE dbsp_packed1.dbsp_c1 END`,
+					'FROM (SELECT pg_catalog.generate_series(CAST(1 AS bigint), CAST(2 AS bigint)) AS dbsp_ord) AS dbsp_positions1',
+					`LEFT JOIN (SELECT pg_catalog.unnest(CAST($2 AS ${cast}[])) AS dbsp_c1, pg_catalog.unnest(CAST($3 AS pg_catalog.int4[])) AS dbsp_ord) AS dbsp_packed1`,
+					'ON dbsp_positions1.dbsp_ord OPERATOR(pg_catalog.=) dbsp_packed1.dbsp_ord ORDER BY dbsp_positions1.dbsp_ord)) AS dbsp_c1,',
+					'pg_catalog.generate_series(CAST(1 AS bigint), CAST(2 AS bigint)) AS dbsp_ord',
+					`WHERE CASE WHEN pg_catalog.current_setting('array_nulls') OPERATOR(pg_catalog.=) 'on' THEN true ELSE CAST(pg_catalog.concat('${operation} on t: returning({ matchInput }) requires array_nulls=on for SQL NULL cells') AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS dbsp_input),`,
+				].join(' ');
+				const reserve = reservation(operation, 't', source, '$4', '$5');
+				const expected =
+					operation === 'insert'
+						? `${reserve} ${join} ${countChecks('insert')} ${missingCheck} END) IS NULL`
+						: `${reserve} ON CONFLICT (k) DO NOTHING ${join} ${countChecks('upsert')} END) IS NULL`;
+				const dump = builder
+					.values(input)
+					.returning(['id', 'k'], enabled)
+					.dump();
+				expect(dump.sql).toBe(expected);
+				expect(dump.parameters).toStrictEqual([
+					['text', 'other'],
+					values,
+					positions,
+					'"t"',
+					'id',
+				]);
+			}
+		}
+
+		const ordinary = insert()
+			.values(Array.from({ length: 60 }, () => ({ k: 'text', n: null })))
+			.returning(['id', 'k'])
+			.dump();
+		expect(ordinary.sql).toBe(
+			'INSERT INTO t (k, n) SELECT unnest(CAST($1 AS text[])) AS k, unnest(CAST($2 AS int4[])) AS n RETURNING t.id AS id, t.k AS k',
+		);
+	});
+
+	it('refuses a named catalog array type before execution', () => {
+		expect(() =>
+			orm
+				.insert('types')
+				.values({ catalogArray: '{1,2}' })
+				.returning(['id'], enabled)
+				.dump(),
+		).toThrow(
+			"Invalid insert: returning({ matchInput }) cannot carry column 'catalogArray': it is array-typed; remove matchInput to keep it",
+		);
+	});
+
+	it('refuses unqualified and catalogue array spellings and accepts a qualified custom scalar', () => {
+		for (const row of [
+			{ unqualifiedCatalogArray: '{1,2}' },
+			{ aclArray: '{alice=r/alice}' },
+		]) {
+			const column = Object.keys(row)[0];
+			expect(() =>
+				orm.insert('types').values(row).returning(['id'], enabled).dump(),
+			).toThrow(
+				`Invalid insert: returning({ matchInput }) cannot carry column '${column}': it is array-typed; remove matchInput to keep it`,
+			);
+		}
+		const dump = orm
+			.insert('types')
+			.values({ customScalar: 'scalar', number: 1 })
+			.returning(['id', 'customScalar'], enabled)
+			.dump();
+		const expected = expectedInsert
+			.replaceAll('insert on t:', 'insert on types:')
+			.replace(
+				'INSERT INTO t (id, k, n)',
+				'INSERT INTO types (id, "customScalar", number)',
+			)
+			.replace(
+				'RETURNING t.id AS dbsp_returned_key, t.id AS dbsp_r0, t.k AS dbsp_r1',
+				'RETURNING types.id AS dbsp_returned_key, types.id AS dbsp_r0, types."customScalar" AS dbsp_r1',
+			)
+			.replaceAll('CAST($1 AS pg_catalog.text[])', 'CAST($1 AS app._int4[])')
+			.replace(
+				'dbsp_matched.dbsp_r1 AS k',
+				'dbsp_matched.dbsp_r1 AS "customScalar"',
+			);
+		expect([dump.sql, dump.parameters]).toEqual([
+			expected,
+			[['scalar'], [1], '"types"', 'id'],
+		]);
+	});
+
+	it('compiles BY DEFAULT without an override on a qualified target', () => {
+		const byDefault = new Map(tables);
+		byDefault.set('t', {
+			...table,
+			columns: table.columns.map((column) => {
+				if (column.name !== 'id') return column;
+				const { autoIncrement: _autoIncrement, ...key } = column;
+				return { ...key, identity: 'byDefault' };
+			}),
+		});
+		const db = createOrm({
+			schema: {
+				...database,
+				model: new ModelIRImpl(byDefault, new Map(database.model.relations)),
+			},
+			adapter: createPgCompileOnlyAdapter(),
+		}).withSchema('match_identity_test');
+		const dump = db
+			.insert('t')
+			.values(shortRows)
+			.returning(['id', 'k'], enabled)
+			.dump();
+		expect([dump.sql, dump.parameters]).toEqual([
+			`${reservation('insert', 'match_identity_test.t')} ${join} ${countChecks('insert')} ${missingCheck} END) IS NULL`,
+			[['k3', 'k2', 'k1'], [0, 1, 2], '"match_identity_test"."t"', 'id'],
+		]);
+	});
+
+	it.each([
+		['smallserial', 'int2'],
+		['serial2', 'int2'],
+		['serial', 'int4'],
+		['serial4', 'int4'],
+		['bigserial', 'int8'],
+		['serial8', 'int8'],
+	])(
+		'compiles the physical array cast for secondary %s',
+		(dbType, physical) => {
+			const db = createOrm({
+				schema: schemaFn({
+					t: { id: sequenceKey, k: 'text', n: { type: 'integer', dbType } },
+				}),
+				adapter: createPgCompileOnlyAdapter(),
+			});
+			const dump = db
+				.insert('t')
+				.values(shortRows)
+				.returning(['id', 'k'], enabled)
+				.dump();
+			expect([dump.sql, dump.parameters]).toEqual([
+				expectedInsert.replaceAll(
+					'CAST($2 AS pg_catalog.int4[])',
+					`CAST($2 AS pg_catalog.${physical}[])`,
+				),
+				shortParameters,
+			]);
+		},
+	);
+
+	it('refuses custom serialization nested inside scalar cells', () => {
+		let calls = 0;
+		const value = param({
+			nested: {
+				toJSON() {
+					calls++;
+					return 'serialized';
+				},
+			},
+		});
+		expect(() =>
+			orm
+				.insert('types')
+				.values({ text: value } as never)
+				.returning(['id'], enabled)
+				.dump(),
+		).toThrow(
+			"Invalid insert: returning({ matchInput }) cannot carry column 'text': row 1 has a cell an array cannot carry; remove matchInput to keep it",
+		);
+		expect(calls).toBe(0);
+	});
+
+	it('compiles the same exact one-statement SQL for 3 or 60 rows', () => {
+		const keys = [
+			'k60',
+			'k59',
+			'k58',
+			'k57',
+			'k56',
+			'k55',
+			'k54',
+			'k53',
+			'k52',
+			'k51',
+			'k50',
+			'k49',
+			'k48',
+			'k47',
+			'k46',
+			'k45',
+			'k44',
+			'k43',
+			'k42',
+			'k41',
+			'k40',
+			'k39',
+			'k38',
+			'k37',
+			'k36',
+			'k35',
+			'k34',
+			'k33',
+			'k32',
+			'k31',
+			'k30',
+			'k29',
+			'k28',
+			'k27',
+			'k26',
+			'k25',
+			'k24',
+			'k23',
+			'k22',
+			'k21',
+			'k20',
+			'k19',
+			'k18',
+			'k17',
+			'k16',
+			'k15',
+			'k14',
+			'k13',
+			'k12',
+			'k11',
+			'k10',
+			'k9',
+			'k8',
+			'k7',
+			'k6',
+			'k5',
+			'k4',
+			'k3',
+			'k2',
+			'k1',
+		];
+		const nums = [
+			0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+			21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
+			39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56,
+			57, 58, 59,
+		];
+		const short = insert()
+			.values(shortRows)
+			.returning(['id', 'k'], enabled)
+			.dump();
+		const long = insert()
+			.values(
+				Array.from({ length: 60 }, (_, n) => ({
+					k: `k${60 - n}`,
+					n,
+				})),
+			)
+			.returning(['id', 'k'], enabled)
+			.dump();
+		expect([short.sql, short.parameters]).toEqual([
+			expectedInsert,
+			shortParameters,
+		]);
+		expect([long.sql, long.parameters]).toEqual([
+			expectedInsert,
+			[keys, nums, '"t"', 'id'],
+		]);
+	});
+
+	it('keeps the option when values, onConflict or doNothing follow it', () => {
+		const i = insert().returning(['id', 'k'], enabled).values(shortRows).dump();
+		const u = upsert()
+			.returning(['id', 'k'], enabled)
+			.onConflict(['k'])
+			.doNothing()
+			.dump();
+		expect([i.sql, i.parameters]).toEqual([expectedInsert, shortParameters]);
+		expect([u.sql, u.parameters]).toEqual([expectedUpsert, shortParameters]);
+		const uAfterValues = orm
+			.upsert('t')
+			.returning(['id', 'k'], enabled)
+			.values(shortRows)
+			.onConflict(['k'])
+			.doNothing()
+			.dump();
+		expect([uAfterValues.sql, uAfterValues.parameters]).toEqual([
+			expectedUpsert,
+			shortParameters,
+		]);
+	});
+
+	it('keeps ordinary RETURNING when omitted, false, or replaced', () => {
+		const i = insert().values(shortRows);
+		const u = upsert().onConflict(['k']).doNothing();
+		const expected = 'INSERT INTO t (k, n) VALUES ($1, $2), ($3, $4), ($5, $6)';
+		const parameters = ['k3', 0, 'k2', 1, 'k1', 2];
+		for (const b of [
+			i.returning(['id']),
+			i.returning(['id'], { matchInput: false }),
+			i.returning(['k'], enabled).returning(['id']),
+			i.returning(['k'], enabled).returning(['id'], { matchInput: false }),
+		]) {
+			const d = b.dump();
+			expect([d.sql, d.parameters]).toEqual([
+				`${expected} RETURNING t.id AS id`,
+				parameters,
+			]);
+		}
+		for (const b of [
+			u.returning(['id']),
+			u.returning(['id'], { matchInput: false }),
+			u.returning(['k'], enabled).returning(['id']),
+			u.returning(['k'], enabled).returning(['id'], { matchInput: false }),
+		]) {
+			const d = b.dump();
+			expect([d.sql, d.parameters]).toEqual([
+				`${expected} ON CONFLICT (k) DO NOTHING RETURNING t.id AS id`,
+				parameters,
+			]);
+		}
+	});
+
+	it.each([
+		['provided', { k: 'x' }],
+		['composite', { k: 'x', part: 1 }],
+	] as const)(
+		'refuses a key on %s without one generated primary-key column',
+		(t, row) => {
+			expect(() =>
+				orm
+					.insert(t)
+					.values(row as never)
+					.returning(['id'], enabled)
+					.dump(),
+			).toThrow(
+				`Invalid insert: returning({ matchInput }) needs a single-column key generated by a sequence (serial or identity); ${t}'s key is not`,
+			);
+		},
+	);
+
+	it('refuses supplied keys, even when undefined', () => {
+		for (const id of [1, undefined])
+			expect(() =>
+				insert()
+					.values({ id, k: 'k' } as never)
+					.returning(['k'], enabled)
+					.dump(),
+			).toThrow(
+				"Invalid insert: returning({ matchInput }) cannot be used when the rows set the key column 'id'; leave it to the sequence",
+			);
+	});
+
+	it('refuses heterogeneous insert rows', () => {
+		expect(() =>
+			insert()
+				.values([{ k: 'a', n: 1 }, { k: 'b' }])
+				.returning(['id'], enabled)
+				.dump(),
+		).toThrow(
+			'Invalid insert: returning({ matchInput }) needs uniform rows: every row must name the same columns; pass null for a column a row leaves empty',
+		);
+	});
+
+	it('refuses doUpdate in either call order', () => {
+		const u = upsert().onConflict(['k']);
+		for (const b of [
+			u.doUpdate({ n: 4 }).returning(['id'], enabled),
+			u.returning(['id'], enabled).doUpdate({ n: 4 }),
+		])
+			expect(() => b.dump()).toThrow(
+				'Invalid upsert: returning({ matchInput }) needs doNothing(): an update on conflict does not return the key reserved for that input row',
+			);
+	});
+
+	it('refuses key and empty conflict targets in either call order', () => {
+		const u = upsert();
+		const after = u.returning(['id'], enabled);
+		for (const b of [
+			u.onConflict(['id']).doNothing().returning(['id'], enabled),
+			after.onConflict(['id']).doNothing(),
+			u.onConflict(['k', 'id']).doNothing().returning(['id'], enabled),
+			after.onConflict(['k', 'id']).doNothing(),
+			u.onConflictConstraint('t_pkey').doNothing().returning(['id'], enabled),
+			after.onConflictConstraint('t_pkey').doNothing(),
+			u.onConflictConstraint('pk_t').doNothing().returning(['id'], enabled),
+			after.onConflictConstraint('pk_t').doNothing(),
+			u
+				.onConflictConstraint('t_id_unique')
+				.doNothing()
+				.returning(['id'], enabled),
+			after.onConflictConstraint('t_id_unique').doNothing(),
+			u.onConflict([]).doNothing().returning(['id'], enabled),
+			after.onConflict([]).doNothing(),
+		]) {
+			expect(() => b.dump()).toThrow(
+				"Invalid upsert: returning({ matchInput }) needs a different arbiter: the conflict target must name columns other than the key 'id', which the statement reserves",
+			);
+		}
+	});
+
+	it('refuses batch and CTE sources, including after where', () => {
+		const batch = orm.batchValues([['x']], ['k'], ['text']);
+		const filter = eq('k', 'x');
+		const batchInsert = insert().from(batch);
+		const batchUpsert = orm
+			.upsert('t')
+			.from(batch)
+			.onConflict(['k'])
+			.doNothing();
+		const fromInsert = batchInsert.returning(['id'], enabled);
+		const fromUpsert = batchUpsert.returning(['id'], enabled);
+		const beforeInsert = insert().returning(['id'], enabled).from(batch);
+		const beforeUpsert = orm
+			.upsert('t')
+			.returning(['id'], enabled)
+			.from(batch)
+			.onConflict(['k'])
+			.doNothing();
+		const cte = orm.withCte('input').fromUnnest({ k: ['x'] });
+		for (const [label, b] of [
+			['insert', fromInsert],
+			['insert', fromInsert.where(filter)],
+			['insert', batchInsert.where(filter).returning(['id'], enabled)],
+			['upsert', fromUpsert],
+			['upsert', fromUpsert.where(filter)],
+			['upsert', batchUpsert.where(filter).returning(['id'], enabled)],
+			['insert', beforeInsert],
+			['insert', beforeInsert.where(filter)],
+			['upsert', beforeUpsert],
+			['upsert', beforeUpsert.where(filter)],
+			[
+				'insert',
+				cte.query((db) =>
+					db
+						.insert('t')
+						.from('input', { columns: ['k'] })
+						.returning(['id'], enabled),
+				),
+			],
+			[
+				'upsert',
+				cte.query((db) =>
+					db
+						.upsert('t')
+						.from('input', { columns: ['k'] })
+						.onConflict(['k'])
+						.doNothing()
+						.returning(['id'], enabled),
+				),
+			],
+			[
+				'insert',
+				cte.query((db) =>
+					db
+						.insert('t')
+						.returning(['id'], enabled)
+						.from('input', { columns: ['k'] }),
+				),
+			],
+			[
+				'upsert',
+				cte.query((db) =>
+					db
+						.upsert('t')
+						.returning(['id'], enabled)
+						.from('input', { columns: ['k'] })
+						.onConflict(['k'])
+						.doNothing(),
+				),
+			],
+			[
+				'insert',
+				cte.query((db) =>
+					db
+						.insert('t')
+						.returning(['id'], enabled)
+						.from('input', { columns: ['k'] })
+						.where(filter),
+				),
+			],
+			[
+				'upsert',
+				cte.query((db) =>
+					db
+						.upsert('t')
+						.returning(['id'], enabled)
+						.from('input', { columns: ['k'] })
+						.onConflict(['k'])
+						.doNothing()
+						.where(filter),
+				),
+			],
+			[
+				'insert',
+				cte.query((db) =>
+					db
+						.insert('t')
+						.from('input', { columns: ['k'] })
+						.where(filter)
+						.returning(['id'], enabled),
+				),
+			],
+			[
+				'upsert',
+				cte.query((db) =>
+					db
+						.upsert('t')
+						.from('input', { columns: ['k'] })
+						.onConflict(['k'])
+						.doNothing()
+						.where(filter)
+						.returning(['id'], enabled),
+				),
+			],
+		] as const)
+			expect(() => b.dump()).toThrow(
+				`Invalid ${label}: returning({ matchInput }) needs values() rows`,
+			);
+	});
+
+	it('refuses cells outside column array transport and accepts param', () => {
+		for (const [row, message] of [
+			[
+				{ box: '(1,2),(3,4)' },
+				"column 'box': type box uses a non-comma array delimiter",
+			],
+			[
+				{ catalogBox: '(1,2),(3,4)' },
+				"column 'catalogBox': type box uses a non-comma array delimiter",
+			],
+			[
+				{ geometry: 'POINT(1 2)' },
+				"column 'geometry': type geometry uses a non-comma array delimiter",
+			],
+			[
+				{ geography: 'POINT(1 2)' },
+				"column 'geography': type geography uses a non-comma array delimiter",
+			],
+			[
+				{ bare_geometry: 'POINT(1 2)' },
+				"column 'bare_geometry': type geometry uses a non-comma array delimiter",
+			],
+			[
+				{ bare_geography: 'POINT(1 2)' },
+				"column 'bare_geography': type geography uses a non-comma array delimiter",
+			],
+			[{ array: ['a'] }, "column 'array': it is array-typed"],
+			[
+				{ text: ['a'] },
+				"column 'text': row 1 has an array cell outside a JSON column",
+			],
+			[
+				{ number: fn('abs', param(5)) },
+				"column 'number': row 1 has an expression cell",
+			],
+			[
+				{ text: Uint8Array.of(1) },
+				"column 'text': row 1 has a binary cell outside a bytea column",
+			],
+		] as const)
+			expect(() =>
+				orm
+					.insert('types')
+					.values(row as never)
+					.returning(['id'], enabled)
+					.dump(),
+			).toThrow(
+				expect.objectContaining({
+					message: `Invalid insert: returning({ matchInput }) cannot carry ${message}; remove matchInput to keep it`,
+				}),
+			);
+		expect(
+			orm
+				.insert('types')
+				.values({ number: param(5) } as never)
+				.returning(['id'], enabled)
+				.dump().parameters,
+		).toEqual([[5], '"types"', 'id']);
+		const customBox = withTypeMetadata({ originalDbType: 'app.box' });
+		expect(
+			customBox
+				.insert('t')
+				.values(shortRows)
+				.returning(['id', 'k'], enabled)
+				.dump().sql,
+		).toBe(
+			expectedInsert.replaceAll(
+				'CAST($1 AS pg_catalog.text[])',
+				'CAST($1 AS app.box[])',
+			),
+		);
+	});
+
+	it.each([[[]], [['*']], [['id', '*']]])(
+		'refuses returning projection %j',
+		(columns) => {
+			for (const [label, b] of [
+				[
+					'insert',
+					insert()
+						.values(shortRows)
+						.returning(columns as never, enabled),
+				],
+				[
+					'upsert',
+					upsert()
+						.onConflict(['k'])
+						.doNothing()
+						.returning(columns as never, enabled),
+				],
+			] as const)
+				expect(() => b.dump()).toThrow(
+					`Invalid ${label}: returning({ matchInput }) needs explicit returning columns; name the columns to return`,
+				);
+		},
+	);
+
+	it('refuses empty rows before compiling', async () => {
+		const noInsert = insert().values([]).returning(['id'], enabled);
+		const noUpsert = orm
+			.upsert('t')
+			.values([])
+			.onConflict(['k'])
+			.doNothing()
+			.returning(['id'], enabled);
+		expect(() => noInsert.dump()).toThrow(
+			'Invalid insert: No values provided for insert',
+		);
+		await expect(noInsert.execute()).rejects.toThrow(
+			'Invalid insert: No values provided for insert',
+		);
+		expect(() => noUpsert.dump()).toThrow(
+			'Invalid upsert: No values provided for upsert',
+		);
+		await expect(noUpsert.execute()).rejects.toThrow(
+			'Invalid upsert: No values provided for upsert',
+		);
+	});
+
+	it('honors maxBatchSize without splitting', () => {
+		const i = insert().values(shortRows).returning(['id'], enabled);
+		const u = upsert().onConflict(['k']).doNothing().returning(['id'], enabled);
+		expect(() => i.dump({ maxBatchSize: 2 })).toThrow(
+			'Invalid insert: Batch size 3 exceeds maxBatchSize 2',
+		);
+		expect(() => u.dump({ maxBatchSize: 2 })).toThrow(
+			'Invalid upsert: Batch size 3 exceeds maxBatchSize 2',
+		);
+	});
+
+	it('refuses values for another ALWAYS identity when overriding the key', () => {
+		const insert = orm.insert('identities');
+		const upsert = orm.upsert('identities').onConflict(['k']).doNothing();
+		for (const [mode, builder] of Object.entries({ insert, upsert })) {
+			expect(() =>
+				builder
+					.values({ k: 'given', ticket: 5 })
+					.returning(['id'], enabled)
+					.dump(),
+			).toThrow(
+				`Invalid ${mode}: returning({ matchInput }) cannot be used when a row sets the generated column 'ticket', which OVERRIDING SYSTEM VALUE would let through`,
+			);
+		}
+	});
+});
 
 const mutationBehaviorModel = schemaFn({
 	users: { id: 'integer', name: 'text', email: 'text', active: 'boolean' },

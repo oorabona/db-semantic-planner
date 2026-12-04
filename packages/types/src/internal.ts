@@ -22,6 +22,7 @@ export {
 	belongsToManyTraversalRefusal,
 	dropsJoinIncludeData,
 } from './intent/join-include.js';
+export { OUTER_REF_BRAND } from './value-brands.js';
 
 /** @internal Minimal relation shape needed to validate NQL binding include hops. */
 export interface NqlBindingIncludeRelationShape {

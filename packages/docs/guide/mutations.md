@@ -24,7 +24,7 @@ orm.insert('users')
 
 ### Bulk Insert
 
-Pass an array to `.values()` to insert multiple rows in a single statement. Missing enumerable own keys use the column DEFAULT in that row, while explicit `undefined` or `null` uses SQL NULL; heterogeneous inserts always use VALUES, and so does a large batch whose cells a column array cannot carry (see [Large batches](#large-batches)). Heterogeneous inserts are limited to 131,070 cells (rows × union columns, twice the PostgreSQL bind limit); split larger batches by shape.
+Pass an array to `.values()` to insert multiple rows in a single statement. Missing enumerable own keys use the column DEFAULT in that row. Explicit `undefined` or `null` uses SQL NULL on the VALUES path. Heterogeneous inserts and large batches whose cells a column array cannot carry use VALUES (see [Large batches](#large-batches)). Heterogeneous inserts are limited to 131,070 cells (rows × union columns, twice the PostgreSQL bind limit). Split larger batches by shape.
 
 ```typescript
 orm.insert('users')
@@ -46,6 +46,166 @@ const { sql: newUserSql } = orm.insert('users')
   .dump();
 
 ```
+
+Plain multi-row `returning(columns)` promises no order.
+
+#### Match returned rows to inputs
+
+On PostgreSQL, use `returning(columns, { matchInput: true })` with `values()` to
+pair generated keys and other returned values with the rows you supplied.
+
+The array the first `afterMutation` hook receives, or `execute()` returns when no hook transforms it, has exactly as many entries as rows inserted from, in their order: the rows as written after the `beforeMutation` hooks.
+Only the pairing is guaranteed. Keys can have gaps and can decrease between
+input positions. An upsert with `doNothing()` returns `null` for each input that
+inserted no row, whether a conflict or a trigger suppressed it. If two inputs
+conflict with each other, PostgreSQL chooses the winner. The hooks receive
+`affectedRows` as the number of inserted rows.
+
+The statement reserves a key from the target's sequence for each input ordinal
+in a CTE. PostgreSQL evaluates the shared volatile CTE once and the
+data-modifying CTE to completion. The statement joins the
+`RETURNING` rows to the reservations by key, and the adapter places each row
+at its input ordinal. The adapter sends the statement unprepared. PostgreSQL
+resolves the INSERT target at parse time and binds the same table as a `regclass`
+before executing the statement. A trigger can change `search_path` during
+execution and the sequence lookup still uses the bound table. Coordinate any
+concurrent DDL that could change name resolution between parse and bind or
+change the sequence's ownership.
+
+The correspondence checks raise the first applicable error in this order.
+Errors from other parts of the statement, such as a primary-key violation,
+can occur before the checks complete.
+
+1. A returned key matches no input row.
+2. A returned key repeats.
+3. A reserved key repeats.
+4. On a plain insert, an input has no inserted row.
+
+A failed check undoes the statement's writes. Sequence values already consumed
+are spent. Inside `orm.transaction()`, a failed match aborts the transaction
+scope it ran in. The adapter refuses the next call through that scope with
+`PgTransactionAbortedError`, whose cause is the match error. An `onError` hook
+may replace the error the caller sees. dbsp rolls back a SQL transaction it
+opened. If dbsp opened the scope at a savepoint inside an existing transaction,
+it restores that savepoint and the outer transaction may continue. Calling
+`orm.transaction()` on a borrowed client requires `managedTransactions: true`.
+A standalone mutation on a borrowed client in an open transaction uses a
+statement savepoint, so the surrounding transaction stays usable after a failed
+check.
+Errors in driver parsing, adapter decoding, read-type conversion or an
+`afterMutation` hook can occur after PostgreSQL has carried out the write.
+In autocommit a successful statement remains committed.
+
+The guarantee requires BEFORE INSERT triggers to leave reserved keys intact
+and rules to leave the INSERT intact. A permutation of reserved keys can look
+valid to the checks. The same applies on `doNothing()` if one row takes
+another input's reserved key and that other input is suppressed. A changed
+key on a skipped row leaves `null` at that position. The result is the INSERT's
+`RETURNING` image. Updates performed by AFTER INSERT triggers are outside it.
+
+Use a single-column primary key with `autoIncrement: true` or `identity` set
+in a model that describes the target's identity modes. The target must own
+the sequence. A partition whose identity is inherited raises a
+missing-sequence error. Insert through the partitioned parent in that case.
+Without an owned sequence on an eligible target, use the ordinary returning
+form.
+A serial column's default must return its owned sequence's value directly.
+If the model still marks the column as generated after its default changes,
+matching can reserve from the owned sequence and raise a primary-key violation
+if the key is already present. If the replacement default points to a different
+sequence, a freshly introspected model loses the generation marker and matching
+refuses the key before SQL.
+
+The role needs INSERT on the target columns, including the key, SELECT on
+the key, projected and conflict-target columns, and USAGE or UPDATE on the
+sequence plus USAGE on its schema. In particular, reserving identity values
+requires explicit sequence privileges.
+
+The option requires an explicit, nonempty returning column list without
+`*`. Every row must name the same columns and omit the generated key. Use
+`null` for an explicitly empty cell. The option refuses `from()`, `affectedRows()`,
+`doUpdate()`, and a conflict target that is empty or names the key. An
+`ALWAYS` identity key requires an override, so rows that also set another
+`ALWAYS` identity column are refused. The adapter must declare
+`supportsInsertMatchInput` and implement `executeWithMeta()` to execute it.
+Compiled matching queries use `execute()` or `executeWithMeta()`. Use the
+builder to recompile a matching mutation. The SDK rejects rebuilding it with
+`rebuildCompiledQuery()`.
+
+Input values travel in column arrays. Use scalar cells or `param(v)`. Other
+expressions, array-typed columns, unqualified and `pg_catalog`-qualified
+`box`, `geometry` and `geography` in any schema, and arrays outside JSON columns
+are refused. PostgreSQL interprets other declared types.
+Matching binary cells require a declaration of `pg_catalog.bytea` or a native
+`bytea` type identified by introspection. Matching carries the raw spans of
+native `Buffer`, typed-array and `DataView` values, including views from another
+JavaScript context. Use `param(view)` when the TypeScript column type represents
+`bytea` as text. Keep the underlying storage and bytes stable until the driver
+serializes the parameter. JSON cells accept plain JSON values or JSON text. A JavaScript
+`null` or `undefined` is
+SQL NULL, while the string `'null'` is JSON null. Accessors, custom serializers,
+and non-finite JSON numbers are refused. Matching uses Node's type predicates
+to refuse detectable native objects such as a Map, a boxed number, or a crypto
+key even when their prototype was changed.
+Matching treats plain JSON documents
+that resemble expressions as data. Matching validates expression marks on a
+`param()` wrapper before unwrapping it once. It then validates marks on the
+value and its nested data. A competing mark or marker accessor on the wrapper
+causes a refusal before SQL.
+
+A non-JSON scalar column can carry a plain record using ordinary scalar
+serialization. Nested plain records and dense arrays can come from another
+JavaScript context. Nested local Dates become ISO strings, and array elements
+set to `undefined` or `NaN` become JSON null. Matching refuses foreign Dates
+before SQL, both as whole scalar cells and inside scalar records. A whole local
+Date is bound using its native time value. Unrelated application properties on
+these dates are left unread. The whole cell is SQL NULL when its value is
+`null` or `undefined`.
+
+The final `returning()` mode determines how insert and upsert handle ambiguous
+values. Ordinary mode classifies Proxy-backed values, custom accessors and
+callable properties named `buildIntent` or `buildSubqueryIntent` at compilation,
+before hooks and SQL. On Node, matching refuses Proxies without invoking their
+traps. It also refuses inherited JSON accessors involved in structural
+classification. A known invalid builder still fails at
+`values()`. If a matching `beforeMutation` hook supplies an invalid builder
+as a cell, continuing from `onHookError` retains the last accepted rows.
+
+`maxBatchSize`, when given as a compile option, rejects larger batches.
+Each payload array and each array of positions is subject to PostgreSQL's 1 GB
+field limit.
+Qualify an explicit type as `pg_catalog.text` to select the built-in type
+regardless of the connection's `search_path`.
+Matching mutations also keep the catalog identity of built-ins when you use
+the model returned by adapter introspection. Loading a fresh model recovers
+that identity for earlier models. Key eligibility still follows the model's
+generation marker.
+
+A logical `json` column without a physical override travels as PostgreSQL
+`json` in a matching write. A target `json` column preserves the original JSON
+text, and a target `jsonb` column applies its normal assignment conversion.
+An explicit `dbType` still governs the choice. Without catalog provenance, an
+unqualified authored name follows PostgreSQL's type resolution, subject to the
+transport conversions above. Qualify `pg_catalog.json` or `pg_catalog.jsonb`
+for the native type, and include the type schema for a custom type with either
+name. Schema generation continues to use `jsonb` by default for the logical
+shorthand. Set `dbType: 'pg_catalog.json'` to generate a physical `json` column.
+
+If the application configures custom driver parsers, the correspondence
+guarantee relies on preserving the private `bool` and `int8` values.
+An `int8` parser that returns the same integer as a `bigint` is compatible.
+
+A matching batch containing SQL NULL requires `array_nulls=on` on its
+connection. With `array_nulls=off`, the statement rejects the entire batch.
+`dump()` compiles the builder's rows without running hooks. Execution uses
+the cells accepted after `beforeMutation`. PostgreSQL
+binds present values in typed column arrays before triggers run, and the
+statement restores SQL NULLs from the bound input positions. PostgreSQL can
+reject an invalid value during parameter binding before the setting check.
+Matching leaves the session setting as configured. Text `'NULL'` and JSON text
+`'null'` by themselves work with either setting. On the ordinary column-array
+mutation path, SQL NULL handling assumes PostgreSQL's default `array_nulls=on`
+setting.
 
 ---
 
@@ -105,10 +265,11 @@ accepted. The text of a `sql()` marker is not analysed.
 `excluded` (the row proposed by an upsert) is not visible to expressions: write `sql('excluded.price')`, or call
 `doUpdate()` without arguments to set every non-conflict column from it.
 
-The content of an array or a plain object is bound as given (an array in a json column becomes its JSON text, see [JSON arrays](#json-arrays)): a `jsonb` document with a `kind` key stays data, except
+In ordinary mutations, the content of an array or a plain object is bound as given (an array in a json column becomes its JSON text, see [JSON arrays](#json-arrays)): a `jsonb` document with a `kind` key stays data, except
 two reserved shapes. `{ kind: 'param', value }` is unwrapped to its `value`, and `{ kind: 'ref', column, outer: true }`
 is read as an `outerRef()` (refused as a value). Wrap such a document in `param()` to bind it whole:
 `set({ meta: param({ kind: 'param', value: 5 }) })`.
+Matching mutations preserve plain JSON documents with either shape.
 
 ### JSON arrays
 
@@ -116,7 +277,7 @@ A JavaScript array written to a json column is bound as the text `JSON.stringify
 `param()`, in `values()`, `set()`, `doUpdate()`, batch inserts and upserts, `batchSet().set()` and NQL tag mutations;
 a `batchSet()` row cell takes a bare array only (a `param()` cell is refused, as every expression cell is). A json column here is one whose logical type is `json` or `jsonb` and whose
 declared type is the catalog type: no `dbType`, or `json`/`jsonb` (unquoted, any case, optionally in `pg_catalog`). So
-`[]` is stored as `[]` and `[1, 2]` as `[1, 2]`. Through the builders, `undefined`, `NaN` and `Infinity` elements become
+`[]` is stored as `[]` and `[1, 2]` as `[1, 2]`. In ordinary mutations, `undefined`, `NaN` and `Infinity` elements become
 `null` and a `Date` its ISO string, as `JSON.stringify` does; an NQL interpolation keeps NQL's parameter checks, which
 refuse `undefined` and non-finite numbers at the top level and inside nested arrays. A string is bound as given (jsonb
 stores its normal form), so a serialiser of your own keeps working. A builder array that JSON cannot serialise (a
@@ -307,7 +468,7 @@ if (
 
 ## Upsert
 
-Insert a row, or update it on conflict. Batch upsert rows must have identical enumerable own keys (key order may differ); explicit `undefined` or `null` uses SQL NULL.
+Insert a row, or update it on conflict. Batch upsert rows must have identical enumerable own keys (key order may differ). Explicit `undefined` or `null` uses SQL NULL on the VALUES path. PostgreSQL's ordinary column-array path assumes `array_nulls=on` to store SQL NULL.
 
 `doUpdate({})` is refused: name a column to update, or use `doNothing()`. A `doUpdate()` without arguments updates the inserted columns (with a column target, those that are not conflict columns); when that leaves none, the upsert is refused rather than compiled with an empty `DO UPDATE SET`. `doUpdate()` also needs a conflict target: `onConflict([])` with `doUpdate()` is refused, while `onConflict([])` with `doNothing()` compiles `ON CONFLICT DO NOTHING`.
 

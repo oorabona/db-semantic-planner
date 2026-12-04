@@ -101,8 +101,10 @@ const namingRuntime = [
 	'identityNaming',
 	'getNamingPluginForDbCasing',
 ];
+const internalRuntimeBrands = ['OUTER_REF_BRAND'];
 const internalNames = [
 	...namingRuntime,
+	...internalRuntimeBrands,
 	'NamingPlugin',
 	'resolveDeclaredRelationKeys',
 	...joinIncludeExports,
@@ -119,6 +121,7 @@ const movedRuntime = before.root.runtime.filter((name) =>
 );
 const internalRuntime = [
 	...namingRuntime,
+	...internalRuntimeBrands,
 	'resolveDeclaredRelationKeys',
 	...joinIncludeExports,
 	...resolvedIncludeExports,

@@ -16,6 +16,16 @@ const COMPILED_QUERY_ASSERTION_MESSAGE =
 	'CompiledQuery must be produced by an adapter constructor — use executeRaw() or streamRaw() for raw SQL. If this query WAS produced by an adapter, check for duplicate or version-mismatched @dbsp/types in your dependency tree: the runtime brand is scoped to one installed copy of @dbsp/types.';
 
 const compiledQueryRegistry = new WeakSet<object>();
+const rebuildRefusals = new WeakMap<CompiledQuery, string>();
+
+/** Record an adapter execution restriction for a query with private state. */
+export function preventCompiledQueryRebuild(
+	query: CompiledQuery,
+	message: string,
+): void {
+	assertCompiledQuery(query);
+	rebuildRefusals.set(query, message);
+}
 
 export function compiledQueryFromProjection<T>(fields: {
 	sql: string;
@@ -65,6 +75,8 @@ export function rebuildCompiledQuery<T>(
 	prior: CompiledQuery<T>,
 	patch: { sql: string; parameters: readonly unknown[] },
 ): CompiledQuery<T> {
+	const refusal = rebuildRefusals.get(prior);
+	if (refusal !== undefined) throw new Error(refusal);
 	const query = Object.freeze({
 		sql: patch.sql,
 		parameters: Object.freeze([...patch.parameters]),

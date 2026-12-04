@@ -91,6 +91,8 @@ export interface AdapterCapabilities {
 	 * flag itself.
 	 */
 	readonly supportsBatchDuplicateMatchCheck?: boolean;
+	/** Whether values inserts and do-nothing upserts support matching RETURNING rows to inputs. */
+	readonly supportsInsertMatchInput?: boolean;
 	/**
 	 * When true, compileSetOperation() honours `orderBy`, `limit` and
 	 * `offset` on a set-operation intent. When absent/false, core refuses

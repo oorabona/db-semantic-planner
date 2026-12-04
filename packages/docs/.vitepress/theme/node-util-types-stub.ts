@@ -7,4 +7,17 @@ export function isProxy(_value: unknown): boolean {
 	return false;
 }
 
-export default { isProxy };
+const nativeDateGetTime = Date.prototype.getTime;
+
+export function isDate(value: unknown): value is Date {
+	if (typeof value !== 'object' || value === null) return false;
+	try {
+		nativeDateGetTime.call(value);
+		return true;
+	} catch (error) {
+		if (!(error instanceof TypeError)) throw error;
+		return false;
+	}
+}
+
+export default { isDate, isProxy };
