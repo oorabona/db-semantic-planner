@@ -4186,8 +4186,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						: value;
 				const modelKey = renames?.get(key) ?? key;
 				// A key Object.prototype already has (`__proto__`, `constructor`, …)
-				// is defined as an own data property, bypassing the inherited
-				// accessor or a frozen prototype (#639); any other key is assigned.
+				// is defined on the returned row instead of assigned, so the
+				// assignment never goes through the row's inherited property
+				// (#639); any other key is assigned.
 				if (Object.hasOwn(Object.prototype, modelKey))
 					Object.defineProperty(transformed, modelKey, {
 						value: converted,
