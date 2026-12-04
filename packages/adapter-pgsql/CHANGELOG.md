@@ -1,5 +1,48 @@
 # Changelog
 
+## [11.0.0](https://github.com/oorabona/db-semantic-planner/compare/adapter-pgsql-v10.2.0...adapter-pgsql-v11.0.0) (2026-12-04)
+
+
+### ⚠ BREAKING CHANGES
+
+* **adapter-pgsql,cli:** ChangeKind gains two values and these foreign-key states are no longer reported in sync.
+
+### Features
+
+* **adapter-pgsql,cli:** Compare live foreign keys with their catalogue facts ([#1254](https://github.com/oorabona/db-semantic-planner/issues/1254)) ([38b4b82](https://github.com/oorabona/db-semantic-planner/commit/38b4b82b967351bcdaf0f76cc12ec09b3db96bfa)), closes [#1244](https://github.com/oorabona/db-semantic-planner/issues/1244) [#1241](https://github.com/oorabona/db-semantic-planner/issues/1241)
+* **adapter-pgsql:** Converge indexes and foreign keys on existing tables ([#1285](https://github.com/oorabona/db-semantic-planner/issues/1285)) ([d01a85d](https://github.com/oorabona/db-semantic-planner/commit/d01a85dd75a2194c5bd89c3488e498558fec145e))
+* **adapter-pgsql:** Match returned insert rows to their inputs ([eb6401b](https://github.com/oorabona/db-semantic-planner/commit/eb6401b4b48bb3c8a65d907d8202ca91f719dfca))
+* **adapter-pgsql:** Re-record a declared index after a concurrent reindex ([#1229](https://github.com/oorabona/db-semantic-planner/issues/1229)) ([487551a](https://github.com/oorabona/db-semantic-planner/commit/487551aa21402690a3f06db71f793a0190c69d7c)), closes [#1187](https://github.com/oorabona/db-semantic-planner/issues/1187)
+* **core,adapter-pgsql:** End a withCte chain with an insert or upsert from a CTE ([#1246](https://github.com/oorabona/db-semantic-planner/issues/1246)) ([7d2fc02](https://github.com/oorabona/db-semantic-planner/commit/7d2fc02a3e7ea776a9e3cbc375dff2f6b41a48ff)), closes [#1212](https://github.com/oorabona/db-semantic-planner/issues/1212)
+* **core,adapter-pgsql:** Insert and upsert from a batch of values ([#1231](https://github.com/oorabona/db-semantic-planner/issues/1231)) ([04872b8](https://github.com/oorabona/db-semantic-planner/commit/04872b8fce8eedb8b7c21d331c424e31d67c983c)), closes [#1189](https://github.com/oorabona/db-semantic-planner/issues/1189)
+* **core:** Every executed read runs the query hooks ([#1274](https://github.com/oorabona/db-semantic-planner/issues/1274)) ([83dbbd6](https://github.com/oorabona/db-semantic-planner/commit/83dbbd654a2b438a8d33a4ec068f12123139c42e))
+* **core:** Name a query as a CTE with withCte(name).as(query) ([#1227](https://github.com/oorabona/db-semantic-planner/issues/1227)) ([f94de4e](https://github.com/oorabona/db-semantic-planner/commit/f94de4ed6161be6f4e4f222662685278ca3d891b))
+* **core:** Order, limit and offset a set operation ([#1287](https://github.com/oorabona/db-semantic-planner/issues/1287)) ([02aec3d](https://github.com/oorabona/db-semantic-planner/commit/02aec3d3e63bb2635e4bc105faac3a6945a30179))
+
+
+### Bug Fixes
+
+* **adapter-pgsql:** Apply a js read type where positional branches agree ([#1249](https://github.com/oorabona/db-semantic-planner/issues/1249)) ([2ce5e11](https://github.com/oorabona/db-semantic-planner/commit/2ce5e119cf2b628bd0936b07a570ff10d2f3b876)), closes [#352](https://github.com/oorabona/db-semantic-planner/issues/352)
+* **adapter-pgsql:** Keep a composite batch cell in one column ([#1258](https://github.com/oorabona/db-semantic-planner/issues/1258)) ([b745956](https://github.com/oorabona/db-semantic-planner/commit/b7459562a45bc4322c0df4bf37d6906f529fa841))
+* **adapter-pgsql:** Project an exprRef to a source column like the column ([#1222](https://github.com/oorabona/db-semantic-planner/issues/1222)) ([693102a](https://github.com/oorabona/db-semantic-planner/commit/693102a00d1a07d06dc924b440ad1fd5227a536e))
+* **adapter-pgsql:** Read a CTE field selected by logical name at its source label ([#1213](https://github.com/oorabona/db-semantic-planner/issues/1213)) ([9c01599](https://github.com/oorabona/db-semantic-planner/commit/9c0159957945fd531ed1e4e0df04fc695a93bb32))
+* **adapter-pgsql:** Refuse a declared length on a batch that feeds an insert ([#1281](https://github.com/oorabona/db-semantic-planner/issues/1281)) ([0b150b0](https://github.com/oorabona/db-semantic-planner/commit/0b150b02a4ea091bf450fab0b433341362a5d2f3))
+* **adapter-pgsql:** Resolve a column qualifier to the aliased table ([#1234](https://github.com/oorabona/db-semantic-planner/issues/1234)) ([f7b19dd](https://github.com/oorabona/db-semantic-planner/commit/f7b19dd9a34bd034a7ef7a65599e1a68b29b9823)), closes [#1233](https://github.com/oorabona/db-semantic-planner/issues/1233)
+* **core:** Preserve bigint cursor pagination keys ([#1216](https://github.com/oorabona/db-semantic-planner/issues/1216)) ([3bbc5ea](https://github.com/oorabona/db-semantic-planner/commit/3bbc5eae81dfbc2899a3438523ab4eba176baafa))
+
+
+### Performance Improvements
+
+* **adapter-pgsql:** Build result rows without a property definition per cell ([#1306](https://github.com/oorabona/db-semantic-planner/issues/1306)) ([726bb00](https://github.com/oorabona/db-semantic-planner/commit/726bb007e6e9a24d3eb13e3cdd12262f662142ee)), closes [#1305](https://github.com/oorabona/db-semantic-planner/issues/1305)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/core bumped to 9.3.0
+    * @dbsp/types bumped to 8.3.0
+
 ## [10.2.0](https://github.com/oorabona/db-semantic-planner/compare/adapter-pgsql-v10.1.0...adapter-pgsql-v10.2.0) (2026-11-30)
 
 

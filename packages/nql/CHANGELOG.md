@@ -1,5 +1,19 @@
 # Changelog
 
+## [3.1.0](https://github.com/oorabona/db-semantic-planner/compare/nql-v3.0.3...nql-v3.1.0) (2026-12-04)
+
+
+### Features
+
+* **core:** Order, limit and offset a set operation ([#1287](https://github.com/oorabona/db-semantic-planner/issues/1287)) ([02aec3d](https://github.com/oorabona/db-semantic-planner/commit/02aec3d3e63bb2635e4bc105faac3a6945a30179))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/types bumped to 8.3.0
+
 ## [3.0.3](https://github.com/oorabona/db-semantic-planner/compare/nql-v3.0.2...nql-v3.0.3) (2026-11-30)
 
 

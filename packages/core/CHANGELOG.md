@@ -1,5 +1,32 @@
 # Changelog
 
+## [9.3.0](https://github.com/oorabona/db-semantic-planner/compare/core-v9.2.0...core-v9.3.0) (2026-12-04)
+
+
+### Features
+
+* **adapter-pgsql:** Match returned insert rows to their inputs ([eb6401b](https://github.com/oorabona/db-semantic-planner/commit/eb6401b4b48bb3c8a65d907d8202ca91f719dfca))
+* **adapter-pgsql:** Re-record a declared index after a concurrent reindex ([#1229](https://github.com/oorabona/db-semantic-planner/issues/1229)) ([487551a](https://github.com/oorabona/db-semantic-planner/commit/487551aa21402690a3f06db71f793a0190c69d7c)), closes [#1187](https://github.com/oorabona/db-semantic-planner/issues/1187)
+* **core,adapter-pgsql:** End a withCte chain with an insert or upsert from a CTE ([#1246](https://github.com/oorabona/db-semantic-planner/issues/1246)) ([7d2fc02](https://github.com/oorabona/db-semantic-planner/commit/7d2fc02a3e7ea776a9e3cbc375dff2f6b41a48ff)), closes [#1212](https://github.com/oorabona/db-semantic-planner/issues/1212)
+* **core,adapter-pgsql:** Insert and upsert from a batch of values ([#1231](https://github.com/oorabona/db-semantic-planner/issues/1231)) ([04872b8](https://github.com/oorabona/db-semantic-planner/commit/04872b8fce8eedb8b7c21d331c424e31d67c983c)), closes [#1189](https://github.com/oorabona/db-semantic-planner/issues/1189)
+* **core:** Every executed read runs the query hooks ([#1274](https://github.com/oorabona/db-semantic-planner/issues/1274)) ([83dbbd6](https://github.com/oorabona/db-semantic-planner/commit/83dbbd654a2b438a8d33a4ec068f12123139c42e))
+* **core:** Name a query as a CTE with withCte(name).as(query) ([#1227](https://github.com/oorabona/db-semantic-planner/issues/1227)) ([f94de4e](https://github.com/oorabona/db-semantic-planner/commit/f94de4ed6161be6f4e4f222662685278ca3d891b))
+* **core:** Order, limit and offset a set operation ([#1287](https://github.com/oorabona/db-semantic-planner/issues/1287)) ([02aec3d](https://github.com/oorabona/db-semantic-planner/commit/02aec3d3e63bb2635e4bc105faac3a6945a30179))
+
+
+### Bug Fixes
+
+* **adapter-pgsql:** Keep a composite batch cell in one column ([#1258](https://github.com/oorabona/db-semantic-planner/issues/1258)) ([b745956](https://github.com/oorabona/db-semantic-planner/commit/b7459562a45bc4322c0df4bf37d6906f529fa841))
+* **core:** Preserve bigint cursor pagination keys ([#1216](https://github.com/oorabona/db-semantic-planner/issues/1216)) ([3bbc5ea](https://github.com/oorabona/db-semantic-planner/commit/3bbc5eae81dfbc2899a3438523ab4eba176baafa))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/nql bumped to 3.1.0
+    * @dbsp/types bumped to 8.3.0
+
 ## [9.2.0](https://github.com/oorabona/db-semantic-planner/compare/core-v9.1.0...core-v9.2.0) (2026-11-30)
 
 
