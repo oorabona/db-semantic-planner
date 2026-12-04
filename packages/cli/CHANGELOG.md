@@ -1,5 +1,32 @@
 # Changelog
 
+## [6.0.0](https://github.com/oorabona/db-semantic-planner/compare/cli-v5.1.1...cli-v6.0.0) (2026-12-04)
+
+
+### ⚠ BREAKING CHANGES
+
+* **adapter-pgsql,cli:** ChangeKind gains two values and these foreign-key states are no longer reported in sync.
+
+### Features
+
+* **adapter-pgsql,cli:** Compare live foreign keys with their catalogue facts ([#1254](https://github.com/oorabona/db-semantic-planner/issues/1254)) ([38b4b82](https://github.com/oorabona/db-semantic-planner/commit/38b4b82b967351bcdaf0f76cc12ec09b3db96bfa)), closes [#1244](https://github.com/oorabona/db-semantic-planner/issues/1244) [#1241](https://github.com/oorabona/db-semantic-planner/issues/1241)
+* **adapter-pgsql:** Re-record a declared index after a concurrent reindex ([#1229](https://github.com/oorabona/db-semantic-planner/issues/1229)) ([487551a](https://github.com/oorabona/db-semantic-planner/commit/487551aa21402690a3f06db71f793a0190c69d7c)), closes [#1187](https://github.com/oorabona/db-semantic-planner/issues/1187)
+
+
+### Bug Fixes
+
+* **cli:** Refuse a table replacement that would lose declared objects ([#1267](https://github.com/oorabona/db-semantic-planner/issues/1267)) ([95daff5](https://github.com/oorabona/db-semantic-planner/commit/95daff53988fad4be148fa9c4bc19b7c5b8ed3b6))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/adapter-pgsql bumped to 11.0.0
+    * @dbsp/core bumped to 9.3.0
+    * @dbsp/nql bumped to 3.1.0
+    * @dbsp/types bumped to 8.3.0
+
 ## [5.1.1](https://github.com/oorabona/db-semantic-planner/compare/cli-v5.1.0...cli-v5.1.1) (2026-11-30)
 
 

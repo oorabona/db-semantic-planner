@@ -1,6 +1,6 @@
 {
 	"name": "@dbsp/nql",
-	"version": "3.0.3",
+	"version": "3.1.0",
 	"description": "NQL (Natural Query Language) - A human and LLM-friendly query language for databases",
 	"type": "module",
 	"main": "./dist/index.js",

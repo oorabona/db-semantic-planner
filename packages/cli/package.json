@@ -1,6 +1,6 @@
 {
 	"name": "@dbsp/cli",
-	"version": "5.1.1",
+	"version": "6.0.0",
 	"description": "CLI tools for db-semantic-planner — REPL, schema generation, DDL provisioning",
 	"author": "Olivier Orabona <oorabona@users.noreply.github.com>",
 	"license": "MIT",
