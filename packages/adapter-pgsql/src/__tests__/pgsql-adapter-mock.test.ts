@@ -17,7 +17,10 @@ import { POSTGRESQL_CAPABILITIES } from '@dbsp/core';
 
 import { type Adapter, createOrm, exists, plan, ref, schema } from '@dbsp/core';
 import type { TransactionOptions } from '@dbsp/types';
-import { projectionlessCompiledQuery } from '@dbsp/types/adapter-sdk';
+import {
+	compiledQueryFromProjection,
+	projectionlessCompiledQuery,
+} from '@dbsp/types/adapter-sdk';
 import type { Pool, PoolClient } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -3841,9 +3844,113 @@ describe('PgAdapter.execute — row transformation', () => {
 		expect(row).toBeDefined();
 		expect(Object.getPrototypeOf(row!)).toBe(Object.prototype);
 		expect(Object.hasOwn(row!, '__proto__')).toBe(true);
-		expect(Object.getOwnPropertyDescriptor(row!, '__proto__')?.value).toEqual({
-			isAdmin: true,
+		expect(Object.getOwnPropertyDescriptor(row!, '__proto__')).toEqual({
+			value: { isAdmin: true },
+			enumerable: true,
+			writable: true,
+			configurable: true,
 		});
+	});
+
+	it('hydrates a returned label renamed to __proto__ as an own data property', async () => {
+		const adapter = createPgAdapter(
+			makePool({ rows: [{ id: 7, sequence: '9007199254740993' }] }),
+		);
+		const query = compiledQueryFromProjection<Record<string, unknown>>({
+			sql: 'SELECT id, sequence FROM records',
+			parameters: [],
+			columnMetadata: new Map([
+				['sequence', { table: 'records', column: 'sequence', js: 'bigint' }],
+			]),
+			outputKeyMap: new Map([
+				['id', 'recordId'],
+				['sequence', '__proto__'],
+			]),
+		});
+
+		const [row] = await adapter.execute<Record<string, unknown>>(query);
+		expect(row).toBeDefined();
+		expect(Object.getPrototypeOf(row!)).toBe(Object.prototype);
+		expect(Object.keys(row!)).toEqual(['recordId', '__proto__']);
+		expect(Object.getOwnPropertyDescriptor(row!, '__proto__')).toEqual({
+			value: 9007199254740993n,
+			enumerable: true,
+			writable: true,
+			configurable: true,
+		});
+		expect(row!.recordId).toBe(7);
+	});
+
+	it('keeps a column whose name Object.prototype carries as an own data property', async () => {
+		const seen: unknown[] = [];
+		Object.defineProperty(Object.prototype, 'hostExtra', {
+			configurable: true,
+			enumerable: true,
+			writable: true,
+			value: 'not a column',
+		});
+		Object.defineProperty(Object.prototype, 'inheritedLabel', {
+			configurable: true,
+			enumerable: true,
+			get() {
+				return 'inherited';
+			},
+			set(value: unknown) {
+				seen.push(value);
+			},
+		});
+		try {
+			const adapter = createPgAdapter(
+				makePool({ rows: [{ id: 1, inheritedLabel: 'column value' }] }),
+			);
+			const query = compiledQueryFromProjection<Record<string, unknown>>({
+				sql: 'SELECT id, inherited_label AS "inheritedLabel" FROM records',
+				parameters: [],
+				columnMetadata: new Map(),
+			});
+
+			const [row] = await adapter.execute<Record<string, unknown>>(query);
+			expect(seen).toEqual([]);
+			expect(Object.keys(row!)).toEqual(['id', 'inheritedLabel']);
+			expect(Object.getOwnPropertyDescriptor(row!, 'inheritedLabel')).toEqual({
+				value: 'column value',
+				enumerable: true,
+				writable: true,
+				configurable: true,
+			});
+		} finally {
+			delete (Object.prototype as Record<string, unknown>).inheritedLabel;
+			delete (Object.prototype as Record<string, unknown>).hostExtra;
+		}
+	});
+
+	it('keeps a column whose name Object.prototype holds read-only, as on a frozen prototype', async () => {
+		Object.defineProperty(Object.prototype, 'lockedLabel', {
+			configurable: true,
+			writable: false,
+			value: 'inherited',
+		});
+		try {
+			const adapter = createPgAdapter(
+				makePool({ rows: [{ id: 1, lockedLabel: 'column value' }] }),
+			);
+			const query = compiledQueryFromProjection<Record<string, unknown>>({
+				sql: 'SELECT id, locked_label AS "lockedLabel" FROM records',
+				parameters: [],
+				columnMetadata: new Map(),
+			});
+
+			const [row] = await adapter.execute<Record<string, unknown>>(query);
+			expect(Object.keys(row!)).toEqual(['id', 'lockedLabel']);
+			expect(Object.getOwnPropertyDescriptor(row!, 'lockedLabel')).toEqual({
+				value: 'column value',
+				enumerable: true,
+				writable: true,
+				configurable: true,
+			});
+		} finally {
+			delete (Object.prototype as Record<string, unknown>).lockedLabel;
+		}
 	});
 
 	it('refuses compiler aliases that collide after PostgreSQL truncation', () => {
