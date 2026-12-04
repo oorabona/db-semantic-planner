@@ -2101,8 +2101,10 @@ const nonRecordBrands = [
 	nodeTypes.isAnyArrayBuffer,
 	nodeTypes.isArgumentsObject,
 	nodeTypes.isBoxedPrimitive,
+	nodeTypes.isCryptoKey,
 	nodeTypes.isExternal,
 	nodeTypes.isGeneratorObject,
+	nodeTypes.isKeyObject,
 	nodeTypes.isMap,
 	nodeTypes.isMapIterator,
 	nodeTypes.isModuleNamespaceObject,
@@ -2235,13 +2237,10 @@ function captureMatchJson(
 			const prior = copies.get(child);
 			if (prior !== undefined) {
 				captured = prior;
-			} else if (
-				!nativeJson &&
-				isDate(child) &&
-				Object.getPrototypeOf(child) === nativeDatePrototype
-			) {
+			} else if (!nativeJson && isDate(child)) {
 				if (
 					!isOrdinaryMatchObject(child, false) ||
+					!(child instanceof NativeDate) ||
 					isMatchInputExpression(child)
 				)
 					return undefined;
@@ -2493,10 +2492,12 @@ function compileMatchInput(
 		const delimiter = nonCommaDelimiterType(declared);
 		if (delimiter !== undefined)
 			return rejectColumn(`type ${delimiter} uses a non-comma array delimiter`);
-		const base = canonicalDbTypeParts(declared).base;
+		const qualified = splitQualifiedIdentifier(splitDbType(declared).base);
 		const transport = isCatalogJsonTypeName(declared)
 			? 'json'
-			: base === 'bytea' || base === '"bytea"'
+			: qualified !== null &&
+					identifierText(qualified.schema) === 'pg_catalog' &&
+					identifierText(qualified.name) === 'bytea'
 				? 'bytea'
 				: 'scalar';
 		const values = intent.values.map((row, i) =>

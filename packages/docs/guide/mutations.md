@@ -82,8 +82,16 @@ can occur before the checks complete.
 4. On a plain insert, an input has no inserted row.
 
 A failed check undoes the statement's writes. Sequence values already consumed
-are spent. Inside `orm.transaction()`, a failed match aborts the transaction scope it ran in. The adapter refuses the next call through that scope with `PgTransactionAbortedError`, whose cause is the match error. An `onError` hook may replace the error the caller sees. dbsp rolls back a SQL transaction it opened. If dbsp opened the scope at a savepoint inside an existing transaction, it restores that savepoint and the outer transaction may continue. This also applies to a top-level ORM call on a borrowed client that already has an open SQL transaction.
-Opening that scope on a borrowed client requires `managedTransactions: true`.
+are spent. Inside `orm.transaction()`, a failed match aborts the transaction
+scope it ran in. The adapter refuses the next call through that scope with
+`PgTransactionAbortedError`, whose cause is the match error. An `onError` hook
+may replace the error the caller sees. dbsp rolls back a SQL transaction it
+opened. If dbsp opened the scope at a savepoint inside an existing transaction,
+it restores that savepoint and the outer transaction may continue. Calling
+`orm.transaction()` on a borrowed client requires `managedTransactions: true`.
+A standalone mutation on a borrowed client in an open transaction uses a
+statement savepoint, so the surrounding transaction stays usable after a failed
+check.
 Errors in driver parsing, adapter decoding, read-type conversion or an
 `afterMutation` hook can occur after PostgreSQL has carried out the write.
 In autocommit a successful statement remains committed.
@@ -102,9 +110,11 @@ missing-sequence error. Insert through the partitioned parent in that case.
 Without an owned sequence on an eligible target, use the ordinary returning
 form.
 A serial column's default must return its owned sequence's value directly.
-A custom default can produce a different key in an ordinary insert. The
-matching insert still reserves from the owned sequence and raises a
-primary-key violation if the reserved value is already present.
+If the model still marks the column as generated after its default changes,
+matching can reserve from the owned sequence and raise a primary-key violation
+if the key is already present. If the replacement default points to a different
+sequence, a freshly introspected model loses the generation marker and matching
+refuses the key before SQL.
 
 The role needs INSERT on the target columns, including the key, SELECT on
 the key, projected and conflict-target columns, and USAGE or UPDATE on the
@@ -126,15 +136,17 @@ Input values travel in column arrays. Use scalar cells or `param(v)`. Other
 expressions, array-typed columns, unqualified and `pg_catalog`-qualified
 `box`, `geometry` and `geography` in any schema, and arrays outside JSON columns
 are refused. PostgreSQL interprets other declared types.
-Matching `bytea` cells accept the raw spans of native `Buffer`, typed-array and
-`DataView` values, including views from another JavaScript context. Use
-`param(view)` when the TypeScript column type represents `bytea` as text. Keep
-the underlying storage and bytes stable until the driver serializes the
-parameter. JSON cells accept plain JSON values or JSON text. A JavaScript
+Matching binary cells require a declaration of `pg_catalog.bytea` or a native
+`bytea` type identified by introspection. Matching carries the raw spans of
+native `Buffer`, typed-array and `DataView` values, including views from another
+JavaScript context. Use `param(view)` when the TypeScript column type represents
+`bytea` as text. Keep the underlying storage and bytes stable until the driver
+serializes the parameter. JSON cells accept plain JSON values or JSON text. A JavaScript
 `null` or `undefined` is
 SQL NULL, while the string `'null'` is JSON null. Accessors, custom serializers,
-and non-finite JSON numbers are refused. On Node, matching also refuses identifiable
-native objects such as a Map or a boxed number whose prototype was changed.
+and non-finite JSON numbers are refused. Matching uses Node's type predicates
+to refuse detectable native objects such as a Map, a boxed number, or a crypto
+key even when their prototype was changed.
 Matching treats plain JSON documents
 that resemble expressions as data. A non-JSON scalar column can carry a plain
 record using ordinary scalar serialization, including the ISO string for a

@@ -109,12 +109,10 @@ function isBrandedExpression(
 const DEFER_INITIAL_MUTATION_VALUE = Symbol();
 
 /** Detect a Proxy before reflecting on it or following its prototype. */
-export function isProxyBackedValue(leaf: unknown): boolean {
-	if (leaf === null || (typeof leaf !== 'object' && typeof leaf !== 'function'))
-		return false;
+function isProxyBackedValue(leaf: object): boolean {
 	for (
 		let value: object | null = leaf;
-		value !== null;
+		value !== null && value !== Object.prototype;
 		value = Object.getPrototypeOf(value)
 	) {
 		if (isProxy(value)) return true;
@@ -127,7 +125,6 @@ function findPropertyDescriptor(
 	leaf: object,
 	key: PropertyKey,
 ): PropertyDescriptor | undefined {
-	if (!(key in leaf)) return undefined;
 	for (
 		let source: object | null = leaf;
 		source !== null;
@@ -140,6 +137,7 @@ function findPropertyDescriptor(
 }
 
 function readInitialProperty(leaf: object, key: PropertyKey): unknown {
+	if (!(key in leaf)) return undefined;
 	const descriptor = findPropertyDescriptor(leaf, key);
 	if (descriptor?.get !== undefined) throw DEFER_INITIAL_MUTATION_VALUE;
 	return descriptor?.value;
@@ -178,6 +176,10 @@ function isNonSubqueryBuilder(
 ): boolean {
 	if (leaf instanceof SubqueryBuilder || isSelectBuilder(leaf, read))
 		return false;
+	return isNonSubqueryBuilderShape(leaf, read);
+}
+
+function isNonSubqueryBuilderShape(leaf: object, read: ReadProperty): boolean {
 	if (read(leaf, NON_SUBQUERY_BUILDER_BRAND) === true) return true;
 	const structuralBuilder =
 		typeof read(leaf, 'buildIntent') === 'function' ||
@@ -219,7 +221,12 @@ export function toSubqueryExpression(
 		) as typeof leaf.buildSubqueryIntent;
 		return new SubqueryExpression(Reflect.apply(build, leaf, []));
 	}
-	if (isNonSubqueryBuilder(leaf, read))
+	// Descriptor-based initial reads can reuse the select checks above.
+	if (
+		read === readInitialProperty
+			? isNonSubqueryBuilderShape(leaf, read)
+			: isNonSubqueryBuilder(leaf, read)
+	)
 		throw new InvalidOperationError(helper, NOT_A_SUBQUERY);
 	return undefined;
 }
@@ -422,15 +429,35 @@ export function coerceValue(
 
 /** A values() cell that can only be classified once the final mode is known. */
 export class DeferredMutationValue {
-	constructor(
-		private readonly value: object,
-		private readonly helper: string,
-	) {}
+	readonly #value: object;
+	readonly #helper: string;
+
+	constructor(value: object, helper: string) {
+		this.#value = value;
+		this.#helper = helper;
+	}
+
+	static is(value: unknown): value is DeferredMutationValue {
+		return typeof value === 'object' && value !== null && #value in value;
+	}
 
 	resolve(matchInput: boolean): unknown {
-		if (matchInput || isSqlRaw(this.value)) return this.value;
-		return coerceValue(this.value, this.helper, 'mutation value');
+		if (matchInput || isSqlRaw(this.#value)) return this.#value;
+		return coerceValue(this.#value, this.#helper, 'mutation value');
 	}
+}
+
+function assertMarkedBuilder(
+	leaf: object,
+	helper: string,
+	read: ReadProperty,
+): void {
+	if (
+		read(leaf, NON_SUBQUERY_BUILDER_BRAND) === true &&
+		!isSelectBuilder(leaf, read) &&
+		!(leaf instanceof SubqueryBuilder)
+	)
+		throw new InvalidOperationError(helper, NOT_A_SUBQUERY);
 }
 
 /** Reject an identified invalid builder without classifying application data by shape. */
@@ -438,17 +465,10 @@ export function assertValidMarkedMutationBuilder(
 	leaf: unknown,
 	helper: string,
 	read: ReadProperty = (value, key) =>
-		findPropertyDescriptor(value, key)?.value,
+		key in value ? findPropertyDescriptor(value, key)?.value : undefined,
 ): void {
-	if (
-		typeof leaf === 'object' &&
-		leaf !== null &&
-		!isProxyBackedValue(leaf) &&
-		read(leaf, NON_SUBQUERY_BUILDER_BRAND) === true &&
-		!isSelectBuilder(leaf, read) &&
-		!(leaf instanceof SubqueryBuilder)
-	)
-		throw new InvalidOperationError(helper, NOT_A_SUBQUERY);
+	if (typeof leaf === 'object' && leaf !== null && !isProxyBackedValue(leaf))
+		assertMarkedBuilder(leaf, helper, read);
 }
 
 export function coerceInitialMutationValue(
@@ -458,7 +478,7 @@ export function coerceInitialMutationValue(
 	if (typeof leaf !== 'object' || leaf === null) return leaf;
 	if (isProxyBackedValue(leaf)) return new DeferredMutationValue(leaf, helper);
 	try {
-		assertValidMarkedMutationBuilder(leaf, helper, readInitialProperty);
+		assertMarkedBuilder(leaf, helper, readInitialProperty);
 		if (readInitialProperty(leaf, SQL_RAW_MARKER) === true) return leaf;
 		return coerceValue(leaf, helper, 'mutation value', readInitialProperty);
 	} catch (error) {

@@ -4,6 +4,9 @@
  * above the default batchThreshold of 50), and expression values compile.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createSecretKey, webcrypto } from 'node:crypto';
+import { types as nodeTypes } from 'node:util';
 import { runInNewContext } from 'node:vm';
 import {
 	batchValues,
@@ -155,7 +158,7 @@ describe('matchInput', () => {
 			vc: { type: 'string', dbType: 'varchar(3)', nullable: true },
 			ch: { type: 'string', dbType: 'character(5)', nullable: true },
 			bt: { type: 'string', dbType: 'bit(3)', nullable: true },
-			bin: { type: 'text', dbType: '"bytea"', nullable: true },
+			bin: { type: 'text', dbType: '"pg_catalog"."bytea"', nullable: true },
 		},
 		null_setting: {
 			id: serial,
@@ -621,24 +624,28 @@ describe('matchInput', () => {
 				.returning(['doc'], enabled)
 				.execute(),
 		).resolves.toStrictEqual(stored);
-		const message =
-			"cannot carry column 'doc': row 1 has an expression cell; remove matchInput to keep it";
 		const { connection, recordings } = recordingPool();
 		try {
-			await expect(
-				makeMatchOrm(connection)
-					.insert('cells')
-					.values({ doc: outerRef('id') } as never)
-					.returning(['doc'], enabled)
-					.execute(),
-			).rejects.toThrow(message);
-			await expect(
-				asWritten(outerRef('id'), connection)
-					.insert('cells')
-					.values({ doc: null } as never)
-					.returning(['doc'], enabled)
-					.execute(),
-			).rejects.toThrow(message);
+			for (const [mode, build] of Object.entries(jsonWrites)) {
+				const message = `Invalid ${mode}: returning({ matchInput }) cannot carry column 'doc': row 1 has an expression cell; remove matchInput to keep it`;
+				for (const value of [outerRef('id'), param(outerRef('id'))]) {
+					const db = makeMatchOrm(connection);
+					const hooks = createHookManager().beforeMutation(
+						<T>(ctx: MutationHookContext<T>) => ({
+							...ctx,
+							data: [{ k: 'hook-reference', doc: value }] as T[],
+						}),
+					);
+					for (const pending of [
+						build(db, 'reference', value),
+						build(makeMatchOrm(connection, hooks), 'hook-original', null),
+					]) {
+						await expect(
+							pending.returning(['doc'], enabled).execute(),
+						).rejects.toThrow(expect.objectContaining({ message }));
+					}
+				}
+			}
 			expect(recordings).toEqual([]);
 		} finally {
 			await connection.end();
@@ -1135,7 +1142,6 @@ describe('matchInput', () => {
 				}),
 			);
 			for (const doc of [
-				param(outerRef('id')),
 				param(rawSql('now()')),
 				{ list: [outerRef('id')] },
 				nonenumerable,
@@ -1548,12 +1554,17 @@ describe('matchInput', () => {
 						'{"nested":{"tag":"kept"}}',
 					]);
 					Object.defineProperty(prototype, marker, { get: getter });
-					for (const doc of [
+					const documents = [
 						own,
 						param(own),
 						child,
+						param(child),
+						{ nested: own },
+						param({ nested: own }),
+						{ nested: child },
 						param({ nested: child }),
-					]) {
+					];
+					for (const doc of documents) {
 						for (const pending of [
 							build(db, 'marker', doc).returning(['doc'], enabled),
 							returningFirst('reversed-marker', doc),
@@ -1565,7 +1576,7 @@ describe('matchInput', () => {
 							expect(getter).toHaveBeenCalledTimes(0);
 						}
 					}
-					for (const doc of [own, child, param({ nested: child })]) {
+					for (const doc of documents) {
 						const hookDb = makeMatchOrm(
 							connection,
 							createHookManager().beforeMutation(
@@ -1738,16 +1749,30 @@ describe('matchInput', () => {
 			expect(priorHook).toHaveBeenCalledTimes(0);
 			expect(recordings).toStrictEqual([]);
 			for (const [mode, build] of Object.entries(jsonWrites)) {
-				const getter = vi.fn(() => 'description');
+				const branch = new AsyncLocalStorage<'ordinary' | 'matching'>();
+				const reads: ('ordinary' | 'matching' | undefined)[] = [];
+				const getter = vi.fn(() => {
+					reads.push(branch.getStore());
+					return 'description';
+				});
 				const doc = Object.defineProperty({ tag: 'kept' }, 'buildIntent', {
 					get: getter,
 				});
-				const ordinary = build(db, mode, doc).returning(['doc']);
+				const parent = build(db, mode, doc);
+				const ordinary = parent.returning(['doc']);
+				const matching = parent.returning(['doc'], enabled);
 				expect(getter).toHaveBeenCalledTimes(0);
-				await expect(ordinary.execute()).resolves.toStrictEqual([
-					{ doc: { tag: 'kept' } },
+				await Promise.all([
+					expect(
+						branch.run('ordinary', () => ordinary.execute()),
+					).resolves.toStrictEqual([{ doc: { tag: 'kept' } }]),
+					expect(
+						branch.run('matching', () => matching.execute()),
+					).rejects.toThrow(
+						expect.objectContaining({ message: nonPlainJson(mode) }),
+					),
 				]);
-				expect(getter).toHaveBeenCalledTimes(2);
+				expect(reads).toStrictEqual(['ordinary', 'ordinary']);
 			}
 			expect(
 				await query(`SELECT k, doc FROM ${scope}.null_setting ORDER BY k`),
@@ -2081,6 +2106,14 @@ describe('matchInput', () => {
 						`Invalid ${mode}: returning({ matchInput }) cannot carry column 'v': row 1 has a cell an array cannot carry; remove matchInput to keep it`,
 					);
 				}
+				await expect(
+					start
+						.values({ k: 'foreign', v: param(foreignDate) })
+						.returning(['v'], enabled)
+						.execute(),
+				).rejects.toThrow(
+					`Invalid ${mode}: returning({ matchInput }) cannot carry column 'v': row 1 has a cell an array cannot carry; remove matchInput to keep it`,
+				);
 				expect(recordings).toStrictEqual([]);
 				expect(
 					await query(`SELECT k FROM ${scope}.null_setting`),
@@ -2100,6 +2133,7 @@ describe('matchInput', () => {
 			const foreign = runInNewContext(
 				'Object.setPrototypeOf(new Map([[1, 2]]), null)',
 			);
+			const set = Object.setPrototypeOf(new Set([10]), null);
 			for (const [mode, build] of Object.entries(jsonWrites)) {
 				const plain = Object.assign(Object.create(null), { kept: 10 });
 				await expect(
@@ -2111,7 +2145,7 @@ describe('matchInput', () => {
 					]),
 				).toStrictEqual([{ doc: { kept: 10 } }]);
 				recordings.length = 0;
-				for (const value of [map, boxed, foreign]) {
+				for (const value of [map, boxed, foreign, set]) {
 					for (const doc of [value, param(value), { nested: value }]) {
 						await expect(
 							build(db, 'native', doc).returning(['doc'], enabled).execute(),
@@ -2146,6 +2180,237 @@ describe('matchInput', () => {
 				}
 				expect(recordings).toStrictEqual([]);
 			}
+		} finally {
+			await connection.end();
+		}
+	});
+
+	it('refuses prototype-altered crypto values without reading symbol accessors', async () => {
+		const { connection, recordings } = recordingPool();
+		try {
+			const db = makeMatchOrm(connection);
+			const secret = new Uint8Array(32);
+			const key = await webcrypto.subtle.importKey(
+				'raw',
+				secret,
+				{ name: 'HMAC', hash: 'SHA-256' },
+				false,
+				['sign'],
+			);
+			const samples = [
+				[createSecretKey(secret), nodeTypes.isKeyObject],
+				[key, nodeTypes.isCryptoKey],
+			] as const;
+			for (const [value, predicate] of samples) {
+				Object.setPrototypeOf(value, null);
+				expect(predicate(value)).toBe(true);
+				const keys = Object.getOwnPropertySymbols(value);
+				const getter = vi.fn(
+					(descriptor: PropertyDescriptor) => descriptor.value,
+				);
+				const withSymbolAccessors = Object.create(null);
+				for (const symbol of keys) {
+					const descriptor = Object.getOwnPropertyDescriptor(value, symbol);
+					if (descriptor !== undefined)
+						Object.defineProperty(withSymbolAccessors, symbol, {
+							get: () => getter(descriptor),
+						});
+				}
+				// Node 22 reads a symbol to recognize these types. Newer Node
+				// versions can keep the brand in a native slot.
+				if (keys.length > 0) {
+					expect(predicate(withSymbolAccessors)).toBe(true);
+					expect(getter).toHaveBeenCalledTimes(1);
+					getter.mockClear();
+				}
+				for (const [mode, build] of Object.entries(jsonWrites)) {
+					const scalar =
+						mode === 'insert'
+							? db.insert('null_setting')
+							: db.upsert('null_setting').onConflict(['k']).doNothing();
+					const candidates =
+						keys.length > 0 ? [value, withSymbolAccessors] : [value];
+					for (const candidate of candidates) {
+						await expect(
+							build(db, 'crypto', param(candidate))
+								.returning(['doc'], enabled)
+								.execute(),
+						).rejects.toThrow(nonPlainJson(mode));
+						await expect(
+							scalar
+								.values({ k: 'crypto', v: param({ nested: candidate }) })
+								.returning(['v'], enabled)
+								.execute(),
+						).rejects.toThrow(
+							`Invalid ${mode}: returning({ matchInput }) cannot carry column 'v': row 1 has a cell an array cannot carry; remove matchInput to keep it`,
+						);
+					}
+					expect(getter).not.toHaveBeenCalled();
+					expect(recordings).toStrictEqual([]);
+				}
+			}
+			await expect(
+				db
+					.insert('null_setting')
+					.values({
+						k: 'plain',
+						doc: param(Object.assign(Object.create(null), { kept: 10 })),
+					})
+					.returning(['doc'], enabled)
+					.execute(),
+			).resolves.toStrictEqual([{ doc: { kept: 10 } }]);
+			expect(
+				await query(`SELECT doc FROM ${scope}.null_setting`),
+			).toStrictEqual([{ doc: { kept: 10 } }]);
+		} finally {
+			await connection.end();
+		}
+	});
+
+	it('keeps ordinary JSON array proxies without reading their prototypes', async () => {
+		const { connection, recordings } = recordingPool();
+		const readPrototype = vi.fn(() => {
+			throw new Error('ordinary array prototype was read');
+		});
+		const proxy = () => new Proxy([1, 2], { getPrototypeOf: readPrototype });
+		const expected = [{ doc: [1, 2] }];
+		try {
+			const db = makeMatchOrm(connection);
+			for (const [mode, build] of Object.entries(jsonWrites)) {
+				await expect(
+					build(db, `${mode}-plain`, proxy()).returning(['doc']).execute(),
+				).resolves.toStrictEqual(expected);
+				await expect(
+					build(db, `${mode}-cleared`, proxy())
+						.returning(['doc'], enabled)
+						.returning(['doc'])
+						.execute(),
+				).resolves.toStrictEqual(expected);
+				recordings.length = 0;
+				await expect(
+					build(db, `${mode}-refused`, proxy())
+						.returning(['doc'], enabled)
+						.execute(),
+				).rejects.toThrow(nonPlainJson(mode));
+				expect(recordings).toStrictEqual([]);
+			}
+			await query(
+				`INSERT INTO ${scope}.null_setting(k) VALUES ('update'), ('conflict')`,
+			);
+			await expect(
+				db
+					.update('null_setting')
+					.set({ doc: proxy() })
+					.where(eq('k', 'update'))
+					.returning(['doc'])
+					.execute(),
+			).resolves.toStrictEqual(expected);
+			await expect(
+				db
+					.upsert('null_setting')
+					.values({ k: 'conflict' })
+					.onConflict(['k'])
+					.doUpdate({ doc: proxy() })
+					.returning(['doc'])
+					.execute(),
+			).resolves.toStrictEqual(expected);
+			expect(readPrototype).not.toHaveBeenCalled();
+			expect(
+				await query(`SELECT k, doc FROM ${scope}.null_setting ORDER BY k`),
+			).toStrictEqual([
+				{ k: 'conflict', doc: [1, 2] },
+				{ k: 'insert-cleared', doc: [1, 2] },
+				{ k: 'insert-plain', doc: [1, 2] },
+				{ k: 'update', doc: [1, 2] },
+				{ k: 'upsert-cleared', doc: [1, 2] },
+				{ k: 'upsert-plain', doc: [1, 2] },
+			]);
+		} finally {
+			await connection.end();
+		}
+	});
+
+	it('carries local Date subclasses with the native serializer at either depth', async () => {
+		const { connection, recordings } = recordingPool('-c TimeZone=UTC');
+		class Instant extends Date {}
+		const override = vi.fn(() => NaN);
+		class CustomInstant extends Instant {
+			override valueOf() {
+				return override();
+			}
+		}
+		try {
+			const db = makeMatchOrm(connection);
+			for (const mode of ['insert', 'upsert'] as const) {
+				const start =
+					mode === 'insert'
+						? db.insert('null_setting')
+						: db.upsert('null_setting').onConflict(['k']).doNothing();
+				await expect(
+					start
+						.values([
+							{ k: `${mode}-whole`, stamp: param(new Instant(0)), v: null },
+							{
+								k: `${mode}-nested`,
+								stamp: null,
+								v: param({ a: new Instant(0) }),
+							},
+						])
+						.returning(['k', 'stamp', 'v'], enabled)
+						.execute(),
+				).resolves.toStrictEqual([
+					{
+						k: `${mode}-whole`,
+						stamp: new Date('1970-01-01T00:00:00.000Z'),
+						v: null,
+					},
+					{
+						k: `${mode}-nested`,
+						stamp: null,
+						v: '{"a":"1970-01-01T00:00:00.000Z"}',
+					},
+				]);
+				recordings.length = 0;
+				await expect(
+					start
+						.values({ k: 'invalid-whole', stamp: param(new CustomInstant(0)) })
+						.returning(['k'], enabled)
+						.execute(),
+				).rejects.toThrow(
+					`Invalid ${mode}: returning({ matchInput }) cannot carry column 'stamp': row 1 has a cell an array cannot carry; remove matchInput to keep it`,
+				);
+				await expect(
+					start
+						.values({
+							k: 'invalid-nested',
+							v: param({ a: new CustomInstant(0) }),
+						})
+						.returning(['k'], enabled)
+						.execute(),
+				).rejects.toThrow(
+					`Invalid ${mode}: returning({ matchInput }) cannot carry column 'v': row 1 has a cell an array cannot carry; remove matchInput to keep it`,
+				);
+				expect(override).not.toHaveBeenCalled();
+				expect(recordings).toStrictEqual([]);
+			}
+			expect(
+				await query(
+					`SELECT k, (stamp AT TIME ZONE 'UTC')::text AS utc, v FROM ${scope}.null_setting ORDER BY k`,
+				),
+			).toStrictEqual([
+				{
+					k: 'insert-nested',
+					utc: null,
+					v: '{"a":"1970-01-01T00:00:00.000Z"}',
+				},
+				{ k: 'insert-whole', utc: '1970-01-01 00:00:00', v: null },
+				{
+					k: 'upsert-nested',
+					utc: null,
+					v: '{"a":"1970-01-01T00:00:00.000Z"}',
+				},
+				{ k: 'upsert-whole', utc: '1970-01-01 00:00:00', v: null },
+			]);
 		} finally {
 			await connection.end();
 		}
@@ -2199,16 +2464,20 @@ describe('matchInput', () => {
 						tag: { value: 'plain', enumerable: true },
 					},
 				);
-				for (const unsupported of [
+				const unsupported = [
 					proxy,
 					revoked.proxy,
 					param(proxy),
 					param(revoked.proxy),
 					wrappedWithProxy,
 					{ nested: proxy },
+					{ nested: revoked.proxy },
+					param({ nested: proxy }),
+					param({ nested: revoked.proxy }),
 					withProxyPrototype,
-				]) {
-					const query = build(db, 'unwritten', unsupported).returning(
+				];
+				for (const cell of unsupported) {
+					const query = build(db, 'unwritten', cell).returning(
 						['doc'],
 						enabled,
 					);
@@ -2219,12 +2488,12 @@ describe('matchInput', () => {
 							: db.upsert('null_setting').onConflict(['k']).doNothing();
 					const returningFirst = pending
 						.returning(['doc'], enabled)
-						.values({ k: 'reversed-proxy', doc: unsupported } as never);
+						.values({ k: 'reversed-proxy', doc: cell } as never);
 					await expect(returningFirst.execute()).rejects.toThrow(
 						nonPlainJson(mode),
 					);
 				}
-				for (const cell of [proxy, revoked.proxy]) {
+				for (const cell of unsupported) {
 					const hooked = makeMatchOrm(
 						connection,
 						createHookManager().beforeMutation(
@@ -2753,6 +3022,109 @@ describe('matchInput', () => {
 			{ vc: null, bin: '00ff13' },
 			{ vc: 'ok', bin: '26' },
 		]);
+	});
+
+	it('requires native bytea identity before admitting a binary view', async () => {
+		const { connection, recordings } = recordingPool(
+			`-c search_path=${scope},pg_catalog`,
+		);
+		try {
+			await query(`
+				CREATE DOMAIN ${scope}.bytea AS pg_catalog.text;
+				CREATE TABLE ${scope}.binary_native (id serial PRIMARY KEY, k text UNIQUE, v pg_catalog.bytea);
+				CREATE TABLE ${scope}.binary_application (id serial PRIMARY KEY, k text UNIQUE, v ${scope}.bytea)
+			`);
+			const adapter = createPgAdapter(connection, { schemaName: scope });
+			const introspected = await createPgAdapter(pool, {
+				schemaName: scope,
+			}).introspect({
+				schema: scope,
+				include: ['binary_native', 'binary_application'],
+			});
+			const withProvenance = createOrm({
+				model: introspected,
+				adapter,
+			}).withSchema(scope);
+			const authored = (dbType: string) => {
+				const columns = {
+					id: serial,
+					k: { type: 'text', unique: true },
+					v: { type: 'text', dbType },
+				} as const;
+				return createOrm({
+					schema: schema({
+						binary_native: columns,
+						binary_application: columns,
+					}),
+					adapter,
+				}).withSchema(scope);
+			};
+			const qualified = authored('pg_catalog.bytea');
+			const quoted = authored('"pg_catalog"."bytea"');
+			const bare = authored('bytea');
+			const application = authored(`${scope}.bytea`);
+			const write = (
+				mode: 'insert' | 'upsert',
+				db: typeof withProvenance,
+				table: 'binary_native' | 'binary_application',
+				k: string,
+				v: string | ReturnType<typeof param>,
+			) => {
+				const inputs = { k, v };
+				const start =
+					mode === 'insert'
+						? db.insert(table)
+						: db.upsert(table).onConflict(['k']).doNothing();
+				return start.values(inputs).returning(['k'], enabled).execute();
+			};
+			const view = param(Uint8Array.of(0x12, 0x34));
+			for (const mode of ['insert', 'upsert'] as const) {
+				for (const db of [bare, application, withProvenance]) {
+					await expect(
+						write(mode, db, 'binary_application', 'refused', view),
+					).rejects.toThrow(
+						`Invalid ${mode}: returning({ matchInput }) cannot carry column 'v': row 1 has a binary cell outside a bytea column; remove matchInput to keep it`,
+					);
+					expect(recordings).toStrictEqual([]);
+				}
+				for (const [label, db] of [
+					['qualified', qualified],
+					['quoted', quoted],
+					['introspected', withProvenance],
+				] as const) {
+					const k = `${mode}-${label}`;
+					await expect(
+						write(mode, db, 'binary_native', k, view),
+					).resolves.toStrictEqual([{ k }]);
+				}
+				await expect(
+					write(mode, bare, 'binary_application', mode, 'kept'),
+				).resolves.toStrictEqual([{ k: mode }]);
+				recordings.length = 0;
+			}
+			expect(
+				await query(
+					`SELECT k, encode(v, 'hex') AS hex FROM ${scope}.binary_native ORDER BY k`,
+				),
+			).toStrictEqual([
+				{ k: 'insert-introspected', hex: '1234' },
+				{ k: 'insert-qualified', hex: '1234' },
+				{ k: 'insert-quoted', hex: '1234' },
+				{ k: 'upsert-introspected', hex: '1234' },
+				{ k: 'upsert-qualified', hex: '1234' },
+				{ k: 'upsert-quoted', hex: '1234' },
+			]);
+			expect(
+				await query(`SELECT k, v FROM ${scope}.binary_application ORDER BY k`),
+			).toStrictEqual([
+				{ k: 'insert', v: 'kept' },
+				{ k: 'upsert', v: 'kept' },
+			]);
+		} finally {
+			await connection.end();
+			await query(`DROP TABLE IF EXISTS ${scope}.binary_native, ${scope}.binary_application;
+				DROP DOMAIN IF EXISTS ${scope}.bytea`);
+		}
 	});
 
 	it('uses a binary view slice and rejects a replaced offset before sending SQL', async () => {
@@ -4004,8 +4376,8 @@ describe('matchInput', () => {
 		await createSchema(earlier);
 		await createSchema(target);
 		try {
-			await query(`CREATE TABLE ${earlier}.t (id serial PRIMARY KEY, k text, n integer);
-				CREATE TABLE ${target}.t (id serial PRIMARY KEY, k text, n integer);
+			await query(`CREATE TABLE ${earlier}.t (id serial PRIMARY KEY, k text UNIQUE, n integer);
+				CREATE TABLE ${target}.t (id serial PRIMARY KEY, k text UNIQUE, n integer);
 				ALTER SEQUENCE ${target}.t_id_seq RESTART WITH 101;
 				CREATE FUNCTION ${target}.switch_path() RETURNS trigger LANGUAGE plpgsql AS $$
 				BEGIN PERFORM pg_catalog.set_config('search_path', '${earlier},${target}', true); RETURN NULL; END $$;
@@ -4022,17 +4394,35 @@ describe('matchInput', () => {
 						.returning(selected, enabled)
 						.execute(),
 				).resolves.toEqual([{ id: 101, k: 'kept', n: 1 }]);
+				expect(
+					await query(`SELECT last_value, is_called FROM ${earlier}.t_id_seq`),
+				).toStrictEqual([{ last_value: '1', is_called: false }]);
+				expect(
+					await query(`SELECT last_value, is_called FROM ${target}.t_id_seq`),
+				).toStrictEqual([{ last_value: '101', is_called: true }]);
+				await expect(
+					db
+						.upsert('t')
+						.values({ k: 'second', n: 2 })
+						.onConflict(['k'])
+						.doNothing()
+						.returning(selected, enabled)
+						.execute(),
+				).resolves.toStrictEqual([{ id: 102, k: 'second', n: 2 }]);
 			});
-			expect(await query(`SELECT id,k,n FROM ${target}.t`)).toEqual([
-				{ id: 101, k: 'kept', n: 1 },
-			]);
+			expect(await query(`SELECT id,k,n FROM ${target}.t ORDER BY id`)).toEqual(
+				[
+					{ id: 101, k: 'kept', n: 1 },
+					{ id: 102, k: 'second', n: 2 },
+				],
+			);
 			expect(await query(`SELECT id FROM ${earlier}.t`)).toEqual([]);
 			expect(
 				await query(`SELECT last_value, is_called FROM ${earlier}.t_id_seq`),
 			).toEqual([{ last_value: '1', is_called: false }]);
 			expect(
 				await query(`SELECT last_value, is_called FROM ${target}.t_id_seq`),
-			).toEqual([{ last_value: '101', is_called: true }]);
+			).toEqual([{ last_value: '102', is_called: true }]);
 		} finally {
 			await dropSchema(earlier);
 			await dropSchema(target);

@@ -39,7 +39,6 @@ import {
 	coerceInitialMutationValue,
 	coerceValue,
 	DeferredMutationValue,
-	isProxyBackedValue,
 	leafKind,
 } from './coerce.js';
 import {
@@ -751,9 +750,7 @@ function writtenValuesOf(intent: MutationIntent): WrittenValues | undefined {
 
 /** Keep matching cells shared while copying their row containers. */
 function copyCell(cell: unknown, preserveDescriptors: boolean): unknown {
-	if (preserveDescriptors && isProxyBackedValue(cell)) return cell;
-	if (cell instanceof DeferredMutationValue)
-		cell = cell.resolve(preserveDescriptors);
+	if (DeferredMutationValue.is(cell)) cell = cell.resolve(preserveDescriptors);
 	if (preserveDescriptors) return cell;
 	return isPlainParamCell(cell) ? { ...(cell as object) } : cell;
 }
@@ -761,10 +758,8 @@ function copyCell(cell: unknown, preserveDescriptors: boolean): unknown {
 /** A `{ kind: 'param', value }` document (an NQL cell), not a branded DX expression. */
 function isPlainParamCell(cell: unknown): boolean {
 	return (
-		typeof cell === 'object' &&
-		cell !== null &&
-		[Object.prototype, null].includes(Object.getPrototypeOf(cell)) &&
-		isParamIntent(cell)
+		isParamIntent(cell) &&
+		[Object.prototype, null].includes(Object.getPrototypeOf(cell))
 	);
 }
 
