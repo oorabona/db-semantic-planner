@@ -110,15 +110,24 @@ describe('insert returning matchInput', () => {
 		{ k: 'k1', n: 2 },
 	];
 	const shortParameters = [['k3', 'k2', 'k1'], [0, 1, 2], '"t"', 'id'];
-	const reservation = (operation: 'insert' | 'upsert', target = 't') =>
+	const directSource = [
+		'FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.text[])) AS dbsp_c0, pg_catalog.unnest(CAST($2 AS pg_catalog.int4[])) AS dbsp_c1,',
+		'pg_catalog.unnest(ARRAY(SELECT g FROM pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS pg_catalog.text[])), pg_catalog.cardinality(CAST($2 AS pg_catalog.int4[])))) AS g ORDER BY g)) AS dbsp_ord) AS dbsp_input),',
+	].join(' ');
+	const reservation = (
+		operation: 'insert' | 'upsert',
+		target = 't',
+		source = directSource,
+		relation = '$3',
+		key = '$4',
+	) =>
 		[
 			'WITH dbsp_reserved AS (SELECT dbsp_input.dbsp_ord, pg_catalog.nextval((SELECT',
 			'COALESCE(CAST(dbsp_sequence.dbsp_sequence_name AS pg_catalog.regclass),',
-			`CAST(CAST(pg_catalog.concat('${operation} on t: key ''', CAST($4 AS pg_catalog.text),`,
+			`CAST(CAST(pg_catalog.concat('${operation} on t: key ''', CAST(${key} AS pg_catalog.text),`,
 			`''' has no sequence on this table; insert through the table that owns it') AS pg_catalog.int4) AS pg_catalog.regclass))`,
-			'FROM (SELECT pg_catalog.pg_get_serial_sequence(CAST(CAST($3 AS pg_catalog.regclass) AS pg_catalog.text), $4) AS dbsp_sequence_name) AS dbsp_sequence)) AS dbsp_key, dbsp_input.dbsp_c0, dbsp_input.dbsp_c1',
-			'FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.text[])) AS dbsp_c0, pg_catalog.unnest(CAST($2 AS pg_catalog.int4[])) AS dbsp_c1,',
-			'pg_catalog.unnest(ARRAY(SELECT g FROM pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS pg_catalog.text[])), pg_catalog.cardinality(CAST($2 AS pg_catalog.int4[])))) AS g ORDER BY g)) AS dbsp_ord) AS dbsp_input),',
+			`FROM (SELECT pg_catalog.pg_get_serial_sequence(CAST(CAST(${relation} AS pg_catalog.regclass) AS pg_catalog.text), ${key}) AS dbsp_sequence_name) AS dbsp_sequence)) AS dbsp_key, dbsp_input.dbsp_c0, dbsp_input.dbsp_c1`,
+			source,
 			`dbsp_inserted AS (INSERT INTO ${target} (id, k, n) SELECT dbsp_reserved.dbsp_key, dbsp_reserved.dbsp_c0, dbsp_reserved.dbsp_c1 FROM dbsp_reserved`,
 		].join(' ');
 	const join = [
@@ -271,18 +280,44 @@ describe('insert returning matchInput', () => {
 		);
 	});
 
-	it('keeps one bound array per nullable column and guards both casts in the exact SQL', () => {
+	it('binds nullable typed values and their positions in the exact SQL', () => {
 		const input = [
 			{ k: 'text', n: null },
-			{ k: 'other', n: 1 },
+			{ k: 'other', n: '2025-01-02 12:00:00' },
 		];
-		const guarded =
-			"CASE WHEN pg_catalog.current_setting('array_nulls') OPERATOR(pg_catalog.=) 'on' THEN CAST(CAST($2 AS pg_catalog.text) AS pg_catalog.int4[]) ELSE CAST(CAST(CAST(pg_catalog.concat('insert on t: returning({ matchInput }) requires array_nulls=on for SQL NULL cells') AS pg_catalog.int4) AS pg_catalog.text) AS pg_catalog.int4[]) END";
-		const dump = insert().values(input).returning(['id', 'k'], enabled).dump();
-		expect([dump.sql, dump.parameters]).toEqual([
-			expectedInsert.replaceAll('CAST($2 AS pg_catalog.int4[])', guarded),
-			[['text', 'other'], [null, 1], '"t"', 'id'],
-		]);
+		const time = withTypeMetadata(
+			{},
+			{ type: 'datetime', originalDbType: 'pg_catalog.timestamptz' },
+		);
+		for (const operation of ['insert', 'upsert'] as const) {
+			const builder =
+				operation === 'insert'
+					? time.insert('t')
+					: time.upsert('t').onConflict(['k']).doNothing();
+			const source = [
+				'FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.text[])) AS dbsp_c0,',
+				'pg_catalog.unnest(ARRAY(SELECT CASE WHEN dbsp_packed1.dbsp_ord IS NULL THEN NULL::pg_catalog.timestamptz ELSE dbsp_packed1.dbsp_c1 END',
+				'FROM (SELECT pg_catalog.generate_series(CAST(1 AS bigint), CAST(2 AS bigint)) AS dbsp_ord) AS dbsp_positions1',
+				'LEFT JOIN (SELECT pg_catalog.unnest(CAST($2 AS pg_catalog.timestamptz[])) AS dbsp_c1, pg_catalog.unnest(CAST($3 AS pg_catalog.int4[])) AS dbsp_ord) AS dbsp_packed1',
+				'ON dbsp_positions1.dbsp_ord OPERATOR(pg_catalog.=) dbsp_packed1.dbsp_ord ORDER BY dbsp_positions1.dbsp_ord)) AS dbsp_c1,',
+				'pg_catalog.generate_series(CAST(1 AS bigint), CAST(2 AS bigint)) AS dbsp_ord',
+				`WHERE CASE WHEN pg_catalog.current_setting('array_nulls') OPERATOR(pg_catalog.=) 'on' THEN true ELSE CAST(pg_catalog.concat('${operation} on t: returning({ matchInput }) requires array_nulls=on for SQL NULL cells') AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS dbsp_input),`,
+			].join(' ');
+			const reserve = reservation(operation, 't', source, '$4', '$5');
+			const expected =
+				operation === 'insert'
+					? `${reserve} ${join} ${countChecks('insert')} ${missingCheck} END) IS NULL`
+					: `${reserve} ON CONFLICT (k) DO NOTHING ${join} ${countChecks('upsert')} END) IS NULL`;
+			const dump = builder.values(input).returning(['id', 'k'], enabled).dump();
+			expect(dump.sql).toBe(expected);
+			expect(dump.parameters).toStrictEqual([
+				['text', 'other'],
+				['2025-01-02 12:00:00'],
+				[2],
+				'"t"',
+				'id',
+			]);
+		}
 
 		const ordinary = insert()
 			.values(Array.from({ length: 60 }, () => ({ k: 'text', n: null })))

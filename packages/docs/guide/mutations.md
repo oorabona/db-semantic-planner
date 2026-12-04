@@ -133,7 +133,9 @@ the underlying storage and bytes stable until the driver serializes the
 parameter. JSON cells accept plain JSON values or JSON text. A JavaScript
 `null` or `undefined` is
 SQL NULL, while the string `'null'` is JSON null. Accessors, custom serializers,
-and non-finite JSON numbers are refused. Matching treats plain JSON documents
+and non-finite JSON numbers are refused. Matching also refuses identifiable
+native objects such as a Map or a boxed number whose prototype was changed.
+Matching treats plain JSON documents
 that resemble expressions as data. A non-JSON scalar column can carry a plain
 record using ordinary scalar serialization, including the ISO string for a
 nested local Date and JSON null for a nested array element set to
@@ -150,9 +152,9 @@ classification. A known invalid builder still fails at
 `values()`. If a matching `beforeMutation` hook supplies an invalid builder
 as a cell, continuing from `onHookError` retains the last accepted rows.
 
-`maxBatchSize`, when given as a
-compile option, rejects larger batches. Each column array is subject to
-PostgreSQL's 1 GB field limit.
+`maxBatchSize`, when given as a compile option, rejects larger batches.
+Each payload array and each array of positions is subject to PostgreSQL's 1 GB
+field limit.
 Qualify an explicit type as `pg_catalog.text` to select the built-in type
 regardless of the connection's `search_path`.
 Matching mutations also keep the catalog identity of built-ins when you use
@@ -176,12 +178,15 @@ An `int8` parser that returns the same integer as a `bigint` is compatible.
 
 A matching batch containing SQL NULL requires `array_nulls=on` on its
 connection. With `array_nulls=off`, the statement rejects the entire batch.
-It uses the cells written by `beforeMutation` and checks the setting before
-casting the arrays that contain SQL NULL. PostgreSQL can reject an invalid
-value in another column during parameter binding. The session setting stays
-as configured. Text `'NULL'` and JSON text `'null'` by themselves work with
-either setting. On the ordinary column-array mutation path, SQL NULL
-handling assumes PostgreSQL's default `array_nulls=on` setting.
+`dump()` compiles the builder's rows without running hooks. Execution uses
+the cells accepted after `beforeMutation`. PostgreSQL
+binds present values in typed column arrays before triggers run, and the
+statement restores SQL NULLs from the bound input positions. PostgreSQL can
+reject an invalid value during parameter binding before the setting check.
+Matching leaves the session setting as configured. Text `'NULL'` and JSON text
+`'null'` by themselves work with either setting. On the ordinary column-array
+mutation path, SQL NULL handling assumes PostgreSQL's default `array_nulls=on`
+setting.
 
 ---
 

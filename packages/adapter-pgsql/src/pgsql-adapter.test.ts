@@ -228,10 +228,11 @@ describe('matchInput execution results', () => {
 		'refuses SDK rebuild of the matching form (upsert %s)',
 		(upsert) => {
 			const { pool, query } = setup([], true, upsert);
-			const equivalent = { sql: query.sql, parameters: [...query.parameters] };
-			expect(() => rebuildCompiledQuery(query, equivalent)).toThrow(
-				'returning({ matchInput }): recompile the mutation',
-			);
+			for (const parameters of [query.parameters, [...query.parameters]]) {
+				expect(() =>
+					rebuildCompiledQuery(query, { sql: query.sql, parameters }),
+				).toThrow('returning({ matchInput }): recompile the mutation');
+			}
 			expect(pool.query).not.toHaveBeenCalled();
 			const ordinary = setup([], false, upsert).query;
 			const ordinaryPatch = {

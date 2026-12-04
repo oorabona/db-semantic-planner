@@ -1,4 +1,22 @@
-import { isDate, isProxy } from 'node:util/types';
+import {
+	isAnyArrayBuffer,
+	isArgumentsObject,
+	isBoxedPrimitive,
+	isDate,
+	isExternal,
+	isGeneratorObject,
+	isMap,
+	isMapIterator,
+	isModuleNamespaceObject,
+	isNativeError,
+	isPromise,
+	isProxy,
+	isRegExp,
+	isSet,
+	isSetIterator,
+	isWeakMap,
+	isWeakSet,
+} from 'node:util/types';
 import { EXPRESSION_BRAND, REF_BRAND } from '@dbsp/types';
 /**
  * Mutation compilation: INSERT, UPDATE, DELETE, UPSERT.
@@ -80,7 +98,6 @@ import {
 	validateDbType,
 } from './db-type.js';
 import { deparseQuoted } from './deparse.js';
-import { bindParameter } from './handlers/expression/param-value.js';
 import {
 	type CompilerContext,
 	type CompilerState,
@@ -119,7 +136,6 @@ import {
 } from './mutations/index.js';
 import {
 	buildMatchInputStatement,
-	matchInputArray,
 	recordMatchInputResult,
 } from './mutations/insert-match-input.js';
 import {
@@ -2098,6 +2114,25 @@ function hasScalarSerializer(value: object): boolean {
 	});
 }
 
+// These intrinsic predicates still identify native values after a prototype change.
+const nonRecordBrands = [
+	isAnyArrayBuffer,
+	isArgumentsObject,
+	isBoxedPrimitive,
+	isExternal,
+	isGeneratorObject,
+	isMap,
+	isMapIterator,
+	isModuleNamespaceObject,
+	isNativeError,
+	isPromise,
+	isRegExp,
+	isSet,
+	isSetIterator,
+	isWeakMap,
+	isWeakSet,
+];
+
 function jsonCaptureFrame(
 	source: object,
 	nativeJson: boolean,
@@ -2117,6 +2152,7 @@ function jsonCaptureFrame(
 			: prototype === Object.prototype || prototype === null;
 	if (
 		!plain ||
+		(!array && nonRecordBrands.some((hasBrand) => hasBrand(source))) ||
 		isMatchInputExpression(source) ||
 		(nativeJson
 			? 'toJSON' in source ||
@@ -2499,12 +2535,8 @@ function compileMatchInput(
 				: transportType;
 		return {
 			column: columnName(column),
-			array: matchInputArray(
-				bindParameter(values, state),
-				elementType,
-				values.includes(null),
-				`${type} on ${table}: returning({ matchInput }) requires array_nulls=on for SQL NULL cells`,
-			),
+			values,
+			elementType,
 		};
 	});
 
@@ -2524,6 +2556,7 @@ function compileMatchInput(
 			key: columnName(key.name),
 			override: overrides,
 			columns: sourceColumns,
+			length: intent.values.length,
 			returning: (returningExprs ?? []).map((node) => {
 				const { name, val } = (
 					node as { ResTarget: { name: string; val: Node } }

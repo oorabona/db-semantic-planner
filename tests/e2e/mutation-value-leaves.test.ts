@@ -159,7 +159,7 @@ describe('matchInput', () => {
 		},
 		null_setting: {
 			id: serial,
-			k: { type: 'text', unique: true },
+			k: { type: 'text', nullable: true, unique: true },
 			v: { type: 'text', nullable: true },
 			n: { type: 'integer', nullable: true },
 			doc: { type: 'jsonb', nullable: true },
@@ -272,25 +272,37 @@ describe('matchInput', () => {
 	const suppressMiddle = () =>
 		trigger('t', "IF NEW.k = 'k2' THEN RETURN NULL; END IF; RETURN NEW;");
 
-	function recordingPool(options?: string) {
+	function recordingPool(options?: string, recordParameters = false) {
 		const connection = new Pool({
 			connectionString: process.env.DATABASE_URL,
 			max: 1,
 			options,
 		});
-		const recordings: { sql: string; name?: string }[] = [];
+		const recordings: {
+			sql: string;
+			name?: string;
+			parameters?: unknown[];
+		}[] = [];
 		connection.on('connect', (client) => {
 			const query = client.query.bind(client);
 			vi.spyOn(client, 'query').mockImplementation(((
-				statement: string | { text: string; name?: string },
+				statement: string | { text: string; name?: string; values?: unknown[] },
 				...args: unknown[]
 			) => {
 				recordings.push(
 					typeof statement === 'string'
-						? { sql: statement }
+						? {
+								sql: statement,
+								...(recordParameters &&
+									Array.isArray(args[0]) && { parameters: args[0] }),
+							}
 						: {
 								sql: statement.text,
 								...(statement.name !== undefined && { name: statement.name }),
+								...(recordParameters &&
+									statement.values !== undefined && {
+										parameters: statement.values,
+									}),
 							},
 				);
 				return Reflect.apply(query, client, [statement, ...args]);
@@ -770,13 +782,12 @@ describe('matchInput', () => {
 					'(SELECT pg_catalog.count(*) FROM (SELECT 1 FROM dbsp_reserved GROUP BY dbsp_key HAVING pg_catalog.count(*) OPERATOR(pg_catalog.>) 1) AS dbsp_reserved_duplicates)';
 				const missing =
 					'(SELECT pg_catalog.count(*) FROM dbsp_reserved) OPERATOR(pg_catalog.-) (SELECT pg_catalog.count(*) FROM dbsp_inserted)';
-				const precisionSql = (momentCast: string, amountCast: string) =>
+				const precisionSql = (source: string, relation = '$3', key = '$4') =>
 					[
 						'WITH dbsp_reserved AS (SELECT dbsp_input.dbsp_ord, pg_catalog.nextval((SELECT COALESCE(CAST(dbsp_sequence.dbsp_sequence_name AS pg_catalog.regclass),',
-						"CAST(CAST(pg_catalog.concat('insert on catalog_transport: key ''', CAST($4 AS pg_catalog.text), ''' has no sequence on this table; insert through the table that owns it') AS pg_catalog.int4) AS pg_catalog.regclass))",
-						'FROM (SELECT pg_catalog.pg_get_serial_sequence(CAST(CAST($3 AS pg_catalog.regclass) AS pg_catalog.text), $4) AS dbsp_sequence_name) AS dbsp_sequence)) AS dbsp_key, dbsp_input.dbsp_c0, dbsp_input.dbsp_c1',
-						`FROM (SELECT pg_catalog.unnest(${momentCast}) AS dbsp_c0, pg_catalog.unnest(${amountCast}) AS dbsp_c1,`,
-						`pg_catalog.unnest(ARRAY(SELECT g FROM pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(${momentCast}), pg_catalog.cardinality(${amountCast}))) AS g ORDER BY g)) AS dbsp_ord) AS dbsp_input),`,
+						`CAST(CAST(pg_catalog.concat('insert on catalog_transport: key ''', CAST(${key} AS pg_catalog.text), ''' has no sequence on this table; insert through the table that owns it') AS pg_catalog.int4) AS pg_catalog.regclass))`,
+						`FROM (SELECT pg_catalog.pg_get_serial_sequence(CAST(CAST(${relation} AS pg_catalog.regclass) AS pg_catalog.text), ${key}) AS dbsp_sequence_name) AS dbsp_sequence)) AS dbsp_key, dbsp_input.dbsp_c0, dbsp_input.dbsp_c1`,
+						source,
 						'dbsp_inserted AS (INSERT INTO insert_match_input.catalog_transport (id, moment, amount) SELECT dbsp_reserved.dbsp_key, dbsp_reserved.dbsp_c0, dbsp_reserved.dbsp_c1 FROM dbsp_reserved',
 						'RETURNING catalog_transport.id AS dbsp_returned_key, catalog_transport.id AS dbsp_r0),',
 						'dbsp_matched AS (SELECT dbsp_reserved.dbsp_ord, dbsp_inserted.dbsp_returned_key, dbsp_inserted.dbsp_r0',
@@ -789,22 +800,38 @@ describe('matchInput', () => {
 					].join(' ');
 				expect(precision.dump().sql).toBe(
 					precisionSql(
-						'CAST($1 AS pg_catalog.timestamptz[])',
-						'CAST($2 AS pg_catalog.numeric[])',
+						[
+							'FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.timestamptz[])) AS dbsp_c0, pg_catalog.unnest(CAST($2 AS pg_catalog.numeric[])) AS dbsp_c1,',
+							'pg_catalog.unnest(ARRAY(SELECT g FROM pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS pg_catalog.timestamptz[])), pg_catalog.cardinality(CAST($2 AS pg_catalog.numeric[])))) AS g ORDER BY g)) AS dbsp_ord) AS dbsp_input),',
+						].join(' '),
 					),
 				);
 				const guarded = database
 					.insert('catalog_transport')
 					.values([precise, { moment: null, amount: null }])
 					.returning(['id'], enabled);
-				const guardError =
-					"CAST(CAST(pg_catalog.concat('insert on catalog_transport: returning({ matchInput }) requires array_nulls=on for SQL NULL cells') AS pg_catalog.int4) AS pg_catalog.text)";
-				expect(guarded.dump().sql).toBe(
-					precisionSql(
-						`CASE WHEN pg_catalog.current_setting('array_nulls') OPERATOR(pg_catalog.=) 'on' THEN CAST(CAST($1 AS pg_catalog.text) AS pg_catalog.timestamptz[]) ELSE CAST(${guardError} AS pg_catalog.timestamptz[]) END`,
-						`CASE WHEN pg_catalog.current_setting('array_nulls') OPERATOR(pg_catalog.=) 'on' THEN CAST(CAST($2 AS pg_catalog.text) AS pg_catalog.numeric[]) ELSE CAST(${guardError} AS pg_catalog.numeric[]) END`,
-					),
-				);
+				const nullableSource = [
+					'FROM (SELECT pg_catalog.unnest(ARRAY(SELECT CASE WHEN dbsp_packed0.dbsp_ord IS NULL THEN NULL::pg_catalog.timestamptz ELSE dbsp_packed0.dbsp_c0 END',
+					'FROM (SELECT pg_catalog.generate_series(CAST(1 AS bigint), CAST(2 AS bigint)) AS dbsp_ord) AS dbsp_positions0',
+					'LEFT JOIN (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.timestamptz[])) AS dbsp_c0, pg_catalog.unnest(CAST($2 AS pg_catalog.int4[])) AS dbsp_ord) AS dbsp_packed0',
+					'ON dbsp_positions0.dbsp_ord OPERATOR(pg_catalog.=) dbsp_packed0.dbsp_ord ORDER BY dbsp_positions0.dbsp_ord)) AS dbsp_c0,',
+					'pg_catalog.unnest(ARRAY(SELECT CASE WHEN dbsp_packed1.dbsp_ord IS NULL THEN NULL::pg_catalog.numeric ELSE dbsp_packed1.dbsp_c1 END',
+					'FROM (SELECT pg_catalog.generate_series(CAST(1 AS bigint), CAST(2 AS bigint)) AS dbsp_ord) AS dbsp_positions1',
+					'LEFT JOIN (SELECT pg_catalog.unnest(CAST($3 AS pg_catalog.numeric[])) AS dbsp_c1, pg_catalog.unnest(CAST($4 AS pg_catalog.int4[])) AS dbsp_ord) AS dbsp_packed1',
+					'ON dbsp_positions1.dbsp_ord OPERATOR(pg_catalog.=) dbsp_packed1.dbsp_ord ORDER BY dbsp_positions1.dbsp_ord)) AS dbsp_c1,',
+					'pg_catalog.generate_series(CAST(1 AS bigint), CAST(2 AS bigint)) AS dbsp_ord',
+					"WHERE CASE WHEN pg_catalog.current_setting('array_nulls') OPERATOR(pg_catalog.=) 'on' THEN true ELSE CAST(pg_catalog.concat('insert on catalog_transport: returning({ matchInput }) requires array_nulls=on for SQL NULL cells') AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS dbsp_input),",
+				].join(' ');
+				const compiled = guarded.dump();
+				expect(compiled.sql).toBe(precisionSql(nullableSource, '$5', '$6'));
+				expect(compiled.parameters).toStrictEqual([
+					['2026-12-03 15:02:06.128+02'],
+					[1],
+					['10.128'],
+					[1],
+					'"insert_match_input"."catalog_transport"',
+					'id',
+				]);
 				const [withPrecision, withNulls] = await guarded.execute();
 				const readPrecision = `SELECT moment::pg_catalog.text, amount::pg_catalog.text FROM ${scope}.catalog_transport WHERE id = $1`;
 				expect(
@@ -1538,7 +1565,7 @@ describe('matchInput', () => {
 							expect(getter).toHaveBeenCalledTimes(0);
 						}
 					}
-					for (const doc of [own, param({ nested: child })]) {
+					for (const doc of [own, child, param({ nested: child })]) {
 						const hookDb = makeMatchOrm(
 							connection,
 							createHookManager().beforeMutation(
@@ -1679,21 +1706,21 @@ describe('matchInput', () => {
 				);
 				expect(kind).toHaveBeenCalledTimes(1);
 				expect(method).toHaveBeenCalledTimes(1);
-				const alternating = vi
-					.fn()
-					.mockReturnValueOnce('plain')
-					.mockReturnValue(() => null);
-				const varying = Object.defineProperty(
-					{ tag: 'unwritten' },
-					'buildIntent',
-					{ get: alternating },
-				);
-				const dumped = build(db, 'alternating', varying).returning(['doc']);
-				expect(alternating).toHaveBeenCalledTimes(0);
-				expect(() => dumped.dump()).toThrow(
-					expect.objectContaining({ message: notSubquery(mode) }),
-				);
-				expect(alternating).toHaveBeenCalledTimes(2);
+				for (const method of ['buildIntent', 'buildSubqueryIntent']) {
+					const alternating = vi
+						.fn()
+						.mockReturnValueOnce('plain')
+						.mockReturnValue(() => null);
+					const varying = Object.defineProperty({ tag: 'unwritten' }, method, {
+						get: alternating,
+					});
+					const dumped = build(db, 'alternating', varying).returning(['doc']);
+					expect(alternating).toHaveBeenCalledTimes(0);
+					expect(() => dumped.dump()).toThrow(
+						expect.objectContaining({ message: notSubquery(mode) }),
+					);
+					expect(alternating).toHaveBeenCalledTimes(2);
+				}
 				const failure = new Error('ordinary accessor failed');
 				const throwing = vi.fn(() => {
 					throw failure;
@@ -1843,7 +1870,11 @@ describe('matchInput', () => {
 
 	it('recovers the accepted matching rows after a hook supplies a marked invalid builder', async () => {
 		for (const mode of ['insert', 'upsert'] as const) {
-			for (const outcome of ['replacement', 'null-return'] as const) {
+			for (const outcome of [
+				'replacement',
+				'null-return',
+				'undefined-return',
+			] as const) {
 				const invalid = orm().insert('null_setting');
 				const k = `${mode}-builder-${outcome}`;
 				const initial = [
@@ -1861,9 +1892,11 @@ describe('matchInput', () => {
 						data: accepted as T[],
 					}))
 					.beforeMutation(<T>(ctx: MutationHookContext<T>) => {
-						if (outcome === 'null-return') {
+						if (outcome !== 'replacement') {
 							(ctx.data as { doc: unknown }[])[1]!.doc = invalid;
-							return null as unknown as undefined;
+							return outcome === 'null-return'
+								? (null as unknown as undefined)
+								: undefined;
 						}
 						return {
 							...ctx,
@@ -2058,6 +2091,66 @@ describe('matchInput', () => {
 		}
 	});
 
+	it('refuses native objects with ordinary-looking prototypes before SQL', async () => {
+		const { connection, recordings } = recordingPool();
+		try {
+			const db = makeMatchOrm(connection);
+			const map = Object.setPrototypeOf(new Map([['kept', 10]]), null);
+			const boxed = Object.setPrototypeOf(Object(10), Object.prototype);
+			const foreign = runInNewContext(
+				'Object.setPrototypeOf(new Map([[1, 2]]), null)',
+			);
+			for (const [mode, build] of Object.entries(jsonWrites)) {
+				const plain = Object.assign(Object.create(null), { kept: 10 });
+				await expect(
+					build(db, mode, param(plain)).returning(['doc'], enabled).execute(),
+				).resolves.toStrictEqual([{ doc: { kept: 10 } }]);
+				expect(
+					await query(`SELECT doc FROM ${scope}.null_setting WHERE k = $1`, [
+						mode,
+					]),
+				).toStrictEqual([{ doc: { kept: 10 } }]);
+				recordings.length = 0;
+				for (const value of [map, boxed, foreign]) {
+					for (const doc of [value, param(value), { nested: value }]) {
+						await expect(
+							build(db, 'native', doc).returning(['doc'], enabled).execute(),
+						).rejects.toThrow(nonPlainJson(mode));
+					}
+					const hooked = makeMatchOrm(
+						connection,
+						createHookManager().beforeMutation(
+							<T>(ctx: MutationHookContext<T>) => ({
+								...ctx,
+								data: { k: 'hook-native', doc: value } as T,
+							}),
+						),
+					);
+					await expect(
+						build(hooked, 'hook-original', null)
+							.returning(['doc'], enabled)
+							.execute(),
+					).rejects.toThrow(nonPlainJson(mode));
+					const scalar =
+						mode === 'insert'
+							? db.insert('null_setting')
+							: db.upsert('null_setting').onConflict(['k']).doNothing();
+					await expect(
+						scalar
+							.values({ k: 'scalar-native', v: param({ nested: value }) })
+							.returning(['v'], enabled)
+							.execute(),
+					).rejects.toThrow(
+						`Invalid ${mode}: returning({ matchInput }) cannot carry column 'v': row 1 has a cell an array cannot carry; remove matchInput to keep it`,
+					);
+				}
+				expect(recordings).toStrictEqual([]);
+			}
+		} finally {
+			await connection.end();
+		}
+	});
+
 	it('refuses Proxy-backed JSON without inspecting the Proxy', async () => {
 		const { connection, recordings } = recordingPool();
 		const traps = vi.fn();
@@ -2120,6 +2213,16 @@ describe('matchInput', () => {
 						enabled,
 					);
 					await expect(query.execute()).rejects.toThrow(nonPlainJson(mode));
+					const pending =
+						mode === 'insert'
+							? db.insert('null_setting')
+							: db.upsert('null_setting').onConflict(['k']).doNothing();
+					const returningFirst = pending
+						.returning(['doc'], enabled)
+						.values({ k: 'reversed-proxy', doc: unsupported } as never);
+					await expect(returningFirst.execute()).rejects.toThrow(
+						nonPlainJson(mode),
+					);
 				}
 				for (const cell of [proxy, revoked.proxy]) {
 					const hooked = makeMatchOrm(
@@ -2964,6 +3067,203 @@ describe('matchInput', () => {
 		message: `invalid input syntax for type integer: "${operation} on null_setting: returning({ matchInput }) requires array_nulls=on for SQL NULL cells"`,
 	});
 
+	it('binds nullable timestamps before the statement trigger', async () => {
+		const { connection, recordings } = recordingPool(
+			'-c timezone=UTC -c array_nulls=on',
+			true,
+		);
+		try {
+			await query(`
+				CREATE FUNCTION ${scope}.match_timezone() RETURNS trigger LANGUAGE plpgsql
+				AS $$ BEGIN
+					PERFORM pg_catalog.set_config('TimeZone', 'America/New_York', true);
+					RETURN NULL;
+				END $$;
+				CREATE TRIGGER match_timezone BEFORE INSERT ON ${scope}.null_setting
+					FOR EACH STATEMENT EXECUTE FUNCTION ${scope}.match_timezone()
+			`);
+			const db = makeMatchOrm(connection);
+			const first = { k: 'a', stamp: '2025-01-02 12:00:00' };
+			const missing = { k: 'b', stamp: null };
+			const last = { k: 'c', stamp: '2025-01-03 14:30:00' };
+			for (const mode of ['insert', 'upsert'] as const) {
+				const builder =
+					mode === 'insert'
+						? db.insert('null_setting')
+						: db.upsert('null_setting').onConflict(['k']).doNothing();
+				const cases = [
+					{
+						rows: [first, missing],
+						matching: false,
+						stored: [
+							{ k: 'a', utc: '2025-01-02 12:00:00' },
+							{ k: 'b', utc: null },
+						],
+					},
+					{
+						rows: [first, last],
+						matching: true,
+						stored: [
+							{ k: 'a', utc: '2025-01-02 12:00:00' },
+							{ k: 'c', utc: '2025-01-03 14:30:00' },
+						],
+					},
+					{
+						rows: [first, missing, last],
+						matching: true,
+						stored: [
+							{ k: 'a', utc: '2025-01-02 12:00:00' },
+							{ k: 'b', utc: null },
+							{ k: 'c', utc: '2025-01-03 14:30:00' },
+						],
+						bound: [
+							['a', 'b', 'c'],
+							['2025-01-02 12:00:00', '2025-01-03 14:30:00'],
+							[1, 3],
+							'"insert_match_input"."null_setting"',
+							'id',
+						],
+					},
+				];
+				for (const fixture of cases) {
+					await query(`TRUNCATE ${scope}.null_setting`);
+					recordings.length = 0;
+					const mutation = builder
+						.values(fixture.rows)
+						.returning(['k', 'stamp'], { matchInput: fixture.matching });
+					const compiled = mutation.dump();
+					const result = await mutation.execute();
+					if (fixture.bound) {
+						expect(result).toStrictEqual([
+							{ k: 'a', stamp: new Date('2025-01-02T12:00:00.000Z') },
+							{ k: 'b', stamp: null },
+							{ k: 'c', stamp: new Date('2025-01-03T14:30:00.000Z') },
+						]);
+						expect(compiled.parameters).toStrictEqual(fixture.bound);
+						expect(recordings).toStrictEqual([
+							{ sql: compiled.sql, parameters: fixture.bound },
+						]);
+					}
+					expect(
+						await query(`
+						SELECT k, pg_catalog.to_char(stamp AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS utc
+						FROM ${scope}.null_setting ORDER BY k
+					`),
+					).toStrictEqual(fixture.stored);
+				}
+				await query(`TRUNCATE ${scope}.null_setting`);
+				recordings.length = 0;
+				const invalid = builder
+					.values([{ k: 'invalid', stamp: 'not a timestamp' }, missing])
+					.returning(['stamp'], enabled);
+				const compiled = invalid.dump();
+				await expect(invalid.execute()).rejects.toMatchObject({
+					code: '22007',
+				});
+				expect(recordings).toStrictEqual([
+					{ sql: compiled.sql, parameters: compiled.parameters },
+				]);
+				expect(
+					await query(`SELECT k FROM ${scope}.null_setting`),
+				).toStrictEqual([]);
+			}
+		} finally {
+			await connection.end();
+			await query(`DROP TRIGGER IF EXISTS match_timezone ON ${scope}.null_setting;
+				DROP FUNCTION IF EXISTS ${scope}.match_timezone()`);
+		}
+	});
+
+	it('restores independent NULL positions through the last input row', async () => {
+		const input = [
+			{ k: 'a', v: 'NULL', doc: null, bin: null },
+			{ k: 'b', v: null, doc: 'null', bin: null },
+			{ k: 'c', v: 'value', doc: { kept: true }, bin: null },
+			{ k: null, v: null, doc: null, bin: null },
+		];
+		const db = orm();
+		for (const mode of ['insert', 'upsert'] as const) {
+			const builder =
+				mode === 'insert'
+					? db.insert('null_setting')
+					: db.upsert('null_setting').onConflict(['k']).doNothing();
+			const mutation = builder
+				.values(input)
+				.returning(['k', 'v', 'doc', 'bin'], enabled);
+			const execution = await mutation.execute().then(
+				(result) => ({ result }),
+				(error: unknown) => ({ error }),
+			);
+			expect(
+				await query(`
+				SELECT k, v, doc::text AS doc, bin FROM ${scope}.null_setting ORDER BY k NULLS LAST
+			`),
+			).toStrictEqual([
+				{ k: 'a', v: 'NULL', doc: null, bin: null },
+				{ k: 'b', v: null, doc: 'null', bin: null },
+				{ k: 'c', v: 'value', doc: '{"kept": true}', bin: null },
+				{ k: null, v: null, doc: null, bin: null },
+			]);
+			expect(execution).toStrictEqual({
+				result: [
+					{ k: 'a', v: 'NULL', doc: null, bin: null },
+					{ k: 'b', v: null, doc: null, bin: null },
+					{ k: 'c', v: 'value', doc: { kept: true }, bin: null },
+					{ k: null, v: null, doc: null, bin: null },
+				],
+			});
+			expect(mutation.dump().parameters).toStrictEqual([
+				['a', 'b', 'c'],
+				[1, 2, 3],
+				['NULL', 'value'],
+				[1, 3],
+				['null', '{"kept":true}'],
+				[2, 3],
+				[],
+				[],
+				'"insert_match_input"."null_setting"',
+				'id',
+			]);
+			await query(`TRUNCATE ${scope}.null_setting`);
+		}
+	});
+
+	it('checks the domain constraint of a reconstructed NULL', async () => {
+		await query(`
+			CREATE DOMAIN ${scope}.required_text AS text
+				CONSTRAINT requires_present_value CHECK (VALUE IS NOT NULL);
+			CREATE TABLE ${scope}.domain_values (
+				id serial PRIMARY KEY, k text UNIQUE, v ${scope}.required_text);
+		`);
+		const adapter = createPgAdapter(pool, { schemaName: scope });
+		const model = await adapter.introspect({
+			schema: scope,
+			include: ['domain_values'],
+		});
+		const db = createOrm({ model, adapter }).withSchema(scope);
+		for (const mode of ['insert', 'upsert'] as const) {
+			const builder =
+				mode === 'insert'
+					? db.insert('domain_values')
+					: db.upsert('domain_values').onConflict(['k']).doNothing();
+			await expect(
+				builder
+					.values([
+						{ k: 'valid', v: 'kept' },
+						{ k: 'invalid', v: null },
+					])
+					.returning(['k', 'v'], enabled)
+					.execute(),
+			).rejects.toMatchObject({
+				code: '23514',
+				constraint: 'requires_present_value',
+			});
+			expect(
+				await query(`SELECT k, v FROM ${scope}.domain_values`),
+			).toStrictEqual([]);
+		}
+	});
+
 	it('rejects SQL NULL atomically with array_nulls=off', async () => {
 		const { connection, recordings } = recordingPool('-c array_nulls=off');
 		try {
@@ -3112,7 +3412,10 @@ describe('matchInput', () => {
 			RETURNS pg_catalog.text LANGUAGE sql AS $$ SELECT 'on'::pg_catalog.text $$;
 			CREATE FUNCTION ${scope}.test_text_equal(pg_catalog.text, pg_catalog.text)
 			RETURNS boolean LANGUAGE sql AS $$ SELECT true $$;
-			CREATE OPERATOR ${scope}.= (LEFTARG = pg_catalog.text, RIGHTARG = pg_catalog.text, FUNCTION = ${scope}.test_text_equal)`);
+			CREATE OPERATOR ${scope}.= (LEFTARG = pg_catalog.text, RIGHTARG = pg_catalog.text, FUNCTION = ${scope}.test_text_equal);
+			CREATE FUNCTION ${scope}.test_ordinal_equal(pg_catalog.int8, pg_catalog.int4)
+			RETURNS boolean LANGUAGE sql AS $$ SELECT false $$;
+			CREATE OPERATOR ${scope}.= (LEFTARG = pg_catalog.int8, RIGHTARG = pg_catalog.int4, FUNCTION = ${scope}.test_ordinal_equal)`);
 		try {
 			await inSession(
 				`-c search_path=${scope},pg_catalog -c array_nulls=off`,
@@ -3137,9 +3440,39 @@ describe('matchInput', () => {
 					]);
 				},
 			);
+			await inSession(
+				`-c search_path=${scope},pg_catalog -c array_nulls=on`,
+				async (client) => {
+					await expect(
+						onClient(client)
+							.insert('null_setting')
+							.values([
+								{ k: 'first', v: 'first' },
+								{ k: 'gap', v: null },
+								{ k: 'last', v: 'last' },
+							])
+							.returning(['v'], enabled)
+							.execute(),
+					).resolves.toStrictEqual([
+						{ v: 'first' },
+						{ v: null },
+						{ v: 'last' },
+					]);
+				},
+			);
+			expect(
+				await query(`SELECT k, v FROM ${scope}.null_setting ORDER BY k`),
+			).toStrictEqual([
+				{ k: 'first', v: 'first' },
+				{ k: 'gap', v: null },
+				{ k: 'last', v: 'last' },
+				{ k: 'plain', v: 'stored' },
+			]);
 		} finally {
 			await query(
 				`DROP OPERATOR ${scope}.= (pg_catalog.text, pg_catalog.text);
+				DROP OPERATOR ${scope}.= (pg_catalog.int8, pg_catalog.int4);
+				DROP FUNCTION ${scope}.test_ordinal_equal(pg_catalog.int8, pg_catalog.int4);
 				DROP FUNCTION ${scope}.test_text_equal(pg_catalog.text, pg_catalog.text);
 				DROP FUNCTION ${scope}.current_setting(pg_catalog.text); DROP DOMAIN ${scope}.text`,
 			);
@@ -3555,7 +3888,8 @@ describe('matchInput', () => {
 			const { sql, parameters } = b.dump();
 			expect(parameters).toEqual([
 				['a', 'b'],
-				[null, 9],
+				[9],
+				[2],
 				'"insert_match_input"."null_setting"',
 				'id',
 			]);
@@ -5365,6 +5699,11 @@ describe('a composite batch column (#1225)', () => {
 			id: { type: 'integer', primaryKey: true },
 			pair: { type: 'text', dbType: PAIR, nullable: true },
 		},
+		matching: {
+			id: { type: 'integer', primaryKey: true, autoIncrement: true },
+			k: { type: 'text', unique: true },
+			pair: { type: 'text', dbType: PAIR, nullable: true },
+		},
 	});
 	let pool: Awaited<ReturnType<typeof getTestPool>>;
 	let orm: any;
@@ -5391,6 +5730,9 @@ describe('a composite batch column (#1225)', () => {
 		await pool.query(
 			`CREATE TABLE ${R}.archive (id int4 PRIMARY KEY, pair ${PAIR})`,
 		);
+		await pool.query(
+			`CREATE TABLE ${R}.matching (id serial PRIMARY KEY, k text UNIQUE, pair ${PAIR})`,
+		);
 		orm = createOrm({
 			schema: rDb,
 			adapter: createPgAdapter(pool, { model: rDb.model, schemaName: R }),
@@ -5416,6 +5758,34 @@ describe('a composite batch column (#1225)', () => {
 			{ pair: '(7,8)', id: 1, ord: '1' },
 			{ pair: '(9,9)', id: 2, ord: '2' },
 		]);
+	});
+
+	it('preserves a whole composite cell when matching a nullable batch', async () => {
+		for (const mode of ['insert', 'upsert'] as const) {
+			const builder =
+				mode === 'insert'
+					? orm.insert('matching')
+					: orm.upsert('matching').onConflict(['k']).doNothing();
+			await expect(
+				builder
+					.values([
+						{ k: 'present', pair: '(7,8)' },
+						{ k: 'missing', pair: null },
+					])
+					.returning(['k', 'pair'], { matchInput: true })
+					.execute(),
+			).resolves.toStrictEqual([
+				{ k: 'present', pair: '(7,8)' },
+				{ k: 'missing', pair: null },
+			]);
+			expect(
+				await q(`SELECT k, pair::text FROM ${R}.matching ORDER BY k`),
+			).toStrictEqual([
+				{ k: 'missing', pair: null },
+				{ k: 'present', pair: '(7,8)' },
+			]);
+			await q(`TRUNCATE ${R}.matching`);
+		}
 	});
 
 	it('joins a table on the batch and projects the composite', async () => {

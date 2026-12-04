@@ -3,14 +3,19 @@ import { preventCompiledQueryRebuild } from '@dbsp/types/adapter-sdk';
 import type { InsertStmt, Node, OnConflictClause } from '@pgsql/types';
 import {
 	binaryExpr,
+	booleanConstNode,
 	coalesceExpr,
 	funcCall,
 	integerNode,
 	joinExpr,
+	leftJoin,
 	notExpr,
+	nullConstNode,
 	selectStmt,
+	sortBy,
 	sqlColumnRef,
 	sqlInsertStmt,
+	sqlRangeAlias,
 	sqlRangeVar,
 	sqlResTarget,
 	stringConstNode,
@@ -99,23 +104,20 @@ function catalogCount(): Node {
 	return funcCall(['pg_catalog', 'count'], [], { star: true });
 }
 
-export function matchInputArray(
-	parameter: Node,
-	elementType: string,
-	hasSqlNull: boolean,
-	diagnostic: string,
-): Node {
-	if (!hasSqlNull) return typeCast(parameter, elementType, true);
-
-	// Force text at bind time. PostgreSQL must check the setting before it
-	// interprets any NULL tokens in the driver's array literal.
-	const text = typeCast(parameter, 'pg_catalog.text');
+function requireArrayNulls(prefix: string): Node {
 	const setting = funcCall(
 		['pg_catalog', 'current_setting'],
 		[stringConstNode('array_nulls')],
 	);
 	const failure = typeCast(
-		funcCall(['pg_catalog', 'concat'], [stringConstNode(diagnostic)]),
+		funcCall(
+			['pg_catalog', 'concat'],
+			[
+				stringConstNode(
+					`${prefix}returning({ matchInput }) requires array_nulls=on for SQL NULL cells`,
+				),
+			],
+		),
 		'pg_catalog.int4',
 	);
 	return {
@@ -124,15 +126,106 @@ export function matchInputArray(
 				{
 					CaseWhen: {
 						expr: catalogOperator('=', setting, stringConstNode('on')),
-						result: typeCast(text, elementType, true),
+						result: booleanConstNode(true),
 					},
 				},
 			],
-			defresult: typeCast(
-				typeCast(failure, 'pg_catalog.text'),
-				elementType,
-				true,
-			),
+			defresult: catalogOperator('=', failure, integerNode(0)),
+		},
+	};
+}
+
+type MatchInputColumn = {
+	readonly column: SqlIdentifier;
+	readonly values: readonly unknown[];
+	readonly elementType: string;
+};
+
+function bindMatchInputColumn(
+	{ values, elementType }: MatchInputColumn,
+	state: CompilerState,
+): { array: Node; positions?: Node } {
+	const bindValues = (payload: readonly unknown[]) =>
+		typeCast(bindParameter(payload, state), elementType, true);
+	if (!values.includes(null)) return { array: bindValues(values) };
+
+	const payload: unknown[] = [];
+	const positions: number[] = [];
+	for (const [index, value] of values.entries()) {
+		if (value === null) continue;
+		payload.push(value);
+		positions.push(index + 1);
+	}
+	return {
+		array: bindValues(payload),
+		positions: typeCast(
+			bindParameter(positions, state),
+			'pg_catalog.int4',
+			true,
+		),
+	};
+}
+
+function fullOrdinals(length: number): Node {
+	return funcCall(
+		['pg_catalog', 'generate_series'],
+		[
+			typeCast(integerNode(1), 'bigint'),
+			typeCast(integerNode(length), 'bigint'),
+		],
+	);
+}
+
+function restoreNullableArray(
+	column: { name: SqlIdentifier; array: Node; elementType: string },
+	positions: Node,
+	ordinal: SqlIdentifier,
+	fullPositions: SqlIdentifier,
+	packed: SqlIdentifier,
+	length: number,
+): Node {
+	const series = {
+		RangeSubselect: {
+			subquery: selectStmt({
+				targetList: [sqlResTarget(fullOrdinals(length), ordinal)],
+			}),
+			alias: sqlRangeAlias(fullPositions),
+		},
+	};
+	const available = unnestRange(packed, [
+		{ name: column.name, array: column.array },
+		{ name: ordinal, array: positions },
+	]);
+	const inputOrdinal = sqlColumnRef(ordinal, fullPositions);
+	const packedOrdinal = sqlColumnRef(ordinal, packed);
+	const value: Node = {
+		CaseExpr: {
+			args: [
+				{
+					CaseWhen: {
+						expr: isNull(packedOrdinal),
+						// PostgreSQL checks domain constraints when it converts the NULL.
+						result: typeCast(nullConstNode(), column.elementType),
+					},
+				},
+			],
+			defresult: sqlColumnRef(column.name, packed),
+		},
+	};
+	return {
+		SubLink: {
+			subLinkType: 'ARRAY_SUBLINK',
+			subselect: selectStmt({
+				targetList: [sqlResTarget(value)],
+				from: [
+					leftJoin(
+						series,
+						available,
+						catalogOperator('=', inputOrdinal, packedOrdinal),
+					),
+				],
+				orderBy: [sortBy(inputOrdinal)],
+			}),
 		},
 	};
 }
@@ -221,7 +314,8 @@ type MatchInputStatement = {
 	readonly schema?: SqlIdentifier;
 	readonly key: SqlIdentifier;
 	readonly override: boolean;
-	readonly columns: readonly { column: SqlIdentifier; array: Node }[];
+	readonly columns: readonly MatchInputColumn[];
+	readonly length: number;
 	readonly returning: readonly { label: string; value: Node }[];
 	readonly physicalColumns: readonly SqlIdentifier[];
 	readonly conflict?: OnConflictClause;
@@ -247,7 +341,9 @@ export function buildMatchInputStatement(
 	const sequenceResult = name('sequence');
 	const sequence = name('sequence_name');
 	const columns = input.columns.map((column, i) => ({
-		...column,
+		column: column.column,
+		elementType: column.elementType,
+		...bindMatchInputColumn(column, state),
 		name: name(`c${i}`),
 	}));
 	const returning = input.returning.map((item, i) => ({
@@ -256,6 +352,40 @@ export function buildMatchInputStatement(
 	}));
 	const operation = input.conflict === undefined ? 'insert' : 'upsert';
 	const prefix = `${operation} on ${input.logicalTable}: `;
+
+	const source = columns.some(({ positions }) => positions !== undefined)
+		? ({
+				RangeSubselect: {
+					subquery: selectStmt({
+						targetList: [
+							...columns.map((column, i) =>
+								sqlResTarget(
+									funcCall(
+										['pg_catalog', 'unnest'],
+										[
+											column.positions === undefined
+												? column.array
+												: restoreNullableArray(
+														column,
+														column.positions,
+														ordinal,
+														name(`positions${i}`),
+														name(`packed${i}`),
+														input.length,
+													),
+										],
+									),
+									column.name,
+								),
+							),
+							sqlResTarget(fullOrdinals(input.length), ordinal),
+						],
+						where: requireArrayNulls(prefix),
+					}),
+					alias: sqlRangeAlias(batch),
+				},
+			} satisfies Node)
+		: unnestRange(batch, columns, ordinal);
 
 	const qualifiedTable = [input.schema, input.table]
 		.filter((part) => part !== undefined)
@@ -331,7 +461,7 @@ export function buildMatchInputStatement(
 			),
 			...columns.map(({ name }) => sqlResTarget(sqlColumnRef(name, batch))),
 		],
-		from: [unnestRange(batch, columns, ordinal)],
+		from: [source],
 	});
 	const { InsertStmt: insert } = sqlInsertStmt({
 		table: input.table,
