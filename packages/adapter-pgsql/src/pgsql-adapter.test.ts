@@ -133,6 +133,11 @@ describe('matchInput execution results', () => {
 	it.each([
 		['missing row', [third, first], 'expected 3 result rows, received 2'],
 		[
+			'extra row',
+			[third, first, second, { ...first, dbsp_ord: 4, id: 40 }],
+			'expected 3 result rows, received 4',
+		],
+		[
 			'repeated ordinal',
 			[third, first, { ...second, dbsp_ord: '1' }],
 			'repeated input ordinal',

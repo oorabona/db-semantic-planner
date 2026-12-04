@@ -132,11 +132,21 @@ parameter. JSON cells
 accept plain JSON values or JSON text. A JavaScript `null` or `undefined` is
 SQL NULL, while the string `'null'` is JSON null. Accessors, custom serializers,
 and non-finite JSON numbers are refused. Matching treats plain JSON documents
-that resemble expressions as data. For an insert or upsert value whose
-classification would invoke a custom accessor, the terminal uses the final
-`returning()` mode. Ordinary mode evaluates an ambiguous initial accessor
-before running mutation hooks and sending SQL. Matching JSON validation leaves
-the accessor uncalled. `maxBatchSize`, when given as a
+that resemble expressions as data. A non-JSON scalar column can carry a plain
+record using ordinary scalar serialization, including the ISO string for a
+nested local Date and JSON null for a nested array element set to
+`undefined` or `NaN`. The whole cell is still SQL NULL when its value is
+`null` or `undefined`.
+
+The final `returning()` mode determines how insert and upsert handle ambiguous
+values. Ordinary mode classifies an accessor or callable property named
+`buildIntent` or `buildSubqueryIntent` at compilation, before hooks and SQL.
+Matching mode checks explicit builder identity and validates the data without
+calling those accessors or methods. A known invalid builder still fails at
+`values()`. If a matching `beforeMutation` hook supplies an invalid builder
+as a cell, continuing from `onHookError` retains the last accepted rows.
+
+`maxBatchSize`, when given as a
 compile option, rejects larger batches. Each column array is subject to
 PostgreSQL's 1 GB field limit.
 Qualify an explicit type as `pg_catalog.text` to select the built-in type

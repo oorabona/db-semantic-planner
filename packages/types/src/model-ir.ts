@@ -219,7 +219,7 @@ export interface ColumnIR {
 	 */
 	readonly originalDbType?: string;
 
-	/** Native type name for an introspected PostgreSQL column in `pg_catalog`. */
+	/** Non-enumerable transport metadata for an introspected `pg_catalog` type. */
 	readonly originalPgCatalogTypeName?: string;
 
 	/**

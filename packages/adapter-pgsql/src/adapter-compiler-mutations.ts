@@ -1982,15 +1982,13 @@ function isMatchInputExpression(cell: object): boolean {
 /**
  * Whether a value serialises as written: primitives, and arrays and plain
  * objects whose own properties are data properties, all the way down.
- * Matching writes to scalar columns check cycles and expression identity.
  */
-function isPlainJsonValue(value: unknown, matching?: Set<object>): boolean {
+function isPlainJsonValue(value: unknown): boolean {
 	if (value === null) return true;
 	if (typeof value !== 'object')
 		return (
 			typeof value === 'string' ||
-			(typeof value === 'number' &&
-				(matching === undefined || Number.isFinite(value))) ||
+			typeof value === 'number' ||
 			typeof value === 'boolean'
 		);
 	const array = Array.isArray(value);
@@ -2001,30 +1999,16 @@ function isPlainJsonValue(value: unknown, matching?: Set<object>): boolean {
 			: prototype !== Object.prototype && prototype !== null
 	)
 		return false;
-	if (
-		matching !== undefined &&
-		(matching.has(value) || isMatchInputExpression(value))
-	)
-		return false;
-	matching?.add(value);
-	if (array && matching !== undefined) {
-		for (let index = 0; index < value.length; index++) {
-			if (!Object.hasOwn(value, index)) return false;
-		}
-	}
 	for (const key of Reflect.ownKeys(value)) {
 		if (typeof key === 'symbol') continue;
-		if (key === 'toJSON' && matching === undefined) return false;
+		if (key === 'toJSON') return false;
 		const descriptor = Object.getOwnPropertyDescriptor(value, key);
 		if (descriptor === undefined) continue;
 		if (descriptor.get !== undefined || descriptor.set !== undefined)
 			return false;
 		if (array && key === 'length') continue;
-		if (matching !== undefined && !array && descriptor.value === undefined)
-			continue;
-		if (!isPlainJsonValue(descriptor.value, matching)) return false;
+		if (!isPlainJsonValue(descriptor.value)) return false;
 	}
-	matching?.delete(value);
 	return true;
 }
 
@@ -2078,15 +2062,46 @@ function isOrdinaryMatchObject(
 	return true;
 }
 
-function jsonCaptureFrame(source: object): JsonCaptureFrame | undefined {
+function hasScalarSerializer(value: object): boolean {
+	for (const key of ['toJSON', 'toPostgres']) {
+		if (!(key in value)) continue;
+		for (
+			let owner: object | null = value;
+			owner !== null;
+			owner = Object.getPrototypeOf(owner)
+		) {
+			const descriptor = Object.getOwnPropertyDescriptor(owner, key);
+			if (descriptor === undefined) continue;
+			if (
+				!Object.hasOwn(descriptor, 'value') ||
+				typeof descriptor.value === 'function'
+			)
+				return true;
+			break;
+		}
+	}
+	return false;
+}
+
+function jsonCaptureFrame(
+	source: object,
+	nativeJson: boolean,
+): JsonCaptureFrame | undefined {
 	if (ArrayBuffer.isView(source) || !isOrdinaryMatchObject(source))
 		return undefined;
 	const array = Array.isArray(source);
+	const prototype = Object.getPrototypeOf(source);
+	const plain = nativeJson
+		? hasPlainJsonPrototype(source, array)
+		: array
+			? prototype === Array.prototype
+			: prototype === Object.prototype || prototype === null;
 	if (
-		!hasPlainJsonPrototype(source, array) ||
+		!plain ||
 		isMatchInputExpression(source) ||
-		'toJSON' in source ||
-		'toPostgres' in source
+		(nativeJson
+			? 'toJSON' in source || 'toPostgres' in source
+			: hasScalarSerializer(source))
 	)
 		return undefined;
 	if (array) {
@@ -2102,20 +2117,45 @@ function jsonCaptureFrame(source: object): JsonCaptureFrame | undefined {
 	};
 }
 
-function jsonPrimitive(value: unknown): value is Exclude<JsonData, object> {
+function jsonPrimitive(
+	value: unknown,
+	nativeJson: boolean,
+): value is Exclude<JsonData, object> {
 	return (
 		value === null ||
 		typeof value === 'string' ||
 		typeof value === 'boolean' ||
-		(typeof value === 'number' && Number.isFinite(value))
+		(typeof value === 'number' && (!nativeJson || Number.isFinite(value)))
 	);
 }
 
+function captureScalarDate(value: object): string | null | undefined {
+	if (
+		!isOrdinaryMatchObject(value) ||
+		isMatchInputExpression(value) ||
+		Reflect.ownKeys(value).length !== 0
+	)
+		return undefined;
+	try {
+		// The intrinsic rejects an object with Date's prototype but no Date value.
+		const time = Date.prototype.getTime.call(value);
+		return Number.isFinite(time)
+			? Date.prototype.toISOString.call(value)
+			: null;
+	} catch (error) {
+		if (!(error instanceof TypeError)) throw error;
+		return undefined;
+	}
+}
+
 /** Capture values from descriptors. Serialization uses only the captured data. */
-function captureMatchJson(value: unknown): JsonData | undefined {
-	if (jsonPrimitive(value)) return value;
+function captureMatchJson(
+	value: unknown,
+	nativeJson: boolean,
+): JsonData | undefined {
+	if (jsonPrimitive(value, nativeJson)) return value;
 	if (typeof value !== 'object' || value === null) return undefined;
-	const root = jsonCaptureFrame(value);
+	const root = jsonCaptureFrame(value, nativeJson);
 	if (root === undefined) return undefined;
 	const stack = [root];
 	const ancestors = new Set([value]);
@@ -2143,16 +2183,26 @@ function captureMatchJson(value: unknown): JsonData | undefined {
 		if (child === undefined && !Array.isArray(frame.source)) continue;
 		let captured: JsonData;
 		let next: JsonCaptureFrame | undefined;
-		if (jsonPrimitive(child)) {
+		if (jsonPrimitive(child, nativeJson)) {
 			captured = child;
+		} else if (!nativeJson && child === undefined) {
+			captured = null;
 		} else {
 			if (typeof child !== 'object' || child === null || ancestors.has(child))
 				return undefined;
 			const prior = copies.get(child);
 			if (prior !== undefined) {
 				captured = prior;
+			} else if (
+				!nativeJson &&
+				!isProxy(child) &&
+				Object.getPrototypeOf(child) === Date.prototype
+			) {
+				const date = captureScalarDate(child);
+				if (date === undefined) return undefined;
+				captured = date;
 			} else {
-				next = jsonCaptureFrame(child);
+				next = jsonCaptureFrame(child, nativeJson);
 				if (next === undefined) return undefined;
 				captured = next.target;
 				copies.set(child, captured);
@@ -2200,46 +2250,46 @@ function matchInputCell(
 ): unknown {
 	const value = unwrapMatchInputParam(cell);
 	if (value === null || value === undefined) return null;
+	const nativeJson = transport === 'json';
+	const notCarried = nativeJson
+		? 'a non-plain JSON cell'
+		: 'a cell an array cannot carry';
 	const binary = ArrayBuffer.isView(value);
 	if (typeof value === 'object') {
 		// Native views need only the explicit marker check. Listing all their
 		// own symbols would also walk their numeric indices.
-		if (!isOrdinaryMatchObject(value, !binary))
-			return refuse(
-				transport === 'json'
-					? 'a non-plain JSON cell'
-					: 'a cell an array cannot carry',
-			);
+		if (!isOrdinaryMatchObject(value, !binary)) return refuse(notCarried);
 		if (isMatchInputExpression(value)) return refuse('an expression cell');
 	}
-	if (transport === 'json') {
-		if (typeof value === 'string') return value;
-		const captured = captureMatchJson(value);
-		if (captured === undefined) return refuse('a non-plain JSON cell');
-		try {
-			return JSON.stringify(captured);
-		} catch (error) {
-			if (!(error instanceof RangeError)) throw error;
-			return refuse('a JSON cell exceeding the runtime serialization limit');
+	if (typeof value === 'string') return value;
+	if (!nativeJson) {
+		if (Array.isArray(value))
+			return refuse('an array cell outside a JSON column');
+		if (binary) {
+			if (transport !== 'bytea')
+				return refuse('a binary cell outside a bytea column');
+			return matchInputBinary(value) ?? refuse(notCarried);
 		}
+		if (
+			typeof value === 'number' ||
+			typeof value === 'boolean' ||
+			typeof value === 'bigint' ||
+			value instanceof Date
+		)
+			return value;
 	}
-	if (Array.isArray(value))
-		return refuse('an array cell outside a JSON column');
-	if (binary) {
-		if (transport !== 'bytea')
-			return refuse('a binary cell outside a bytea column');
-		return matchInputBinary(value) ?? refuse('a cell an array cannot carry');
+	const captured = captureMatchJson(value, nativeJson);
+	if (captured === undefined) return refuse(notCarried);
+	try {
+		return JSON.stringify(captured);
+	} catch (error) {
+		if (!(error instanceof RangeError)) throw error;
+		return refuse(
+			nativeJson
+				? 'a JSON cell exceeding the runtime serialization limit'
+				: notCarried,
+		);
 	}
-	if (
-		typeof value === 'string' ||
-		typeof value === 'number' ||
-		typeof value === 'boolean' ||
-		typeof value === 'bigint' ||
-		value instanceof Date ||
-		isPlainJsonValue(value, new Set())
-	)
-		return value;
-	return refuse('a cell an array cannot carry');
 }
 
 function declaresArrayForMatchInput(declared: string): boolean {

@@ -616,7 +616,7 @@ const columnFields = {
 	nullable: 'preserve',
 	default: 'preserve',
 	originalDbType: 'preserve',
-	originalPgCatalogTypeName: 'preserve',
+	originalPgCatalogTypeName: 'omit',
 	originalDbTypeSchema: 'preserve',
 	originalDbTypeSchemaScope: 'preserve',
 	unique: 'preserve',
@@ -625,7 +625,7 @@ const columnFields = {
 	collation: 'preserve',
 	comment: 'preserve',
 	identity: 'preserve',
-} satisfies Record<keyof ColumnIR, 'map' | 'preserve'>;
+} satisfies Record<keyof ColumnIR, 'map' | 'preserve' | 'omit'>;
 const indexFields = {
 	name: 'map',
 	columns: 'map',

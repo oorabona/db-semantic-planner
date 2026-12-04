@@ -105,7 +105,7 @@ function isBrandedExpression(
 	);
 }
 
-const DEFER_INITIAL_ACCESSOR = Symbol();
+const DEFER_INITIAL_MUTATION_VALUE = Symbol();
 
 /** Use the ordinary classifier without invoking getters while the mode is undecided. */
 function findPropertyDescriptor(
@@ -126,7 +126,7 @@ function findPropertyDescriptor(
 
 function readInitialProperty(leaf: object, key: PropertyKey): unknown {
 	const descriptor = findPropertyDescriptor(leaf, key);
-	if (descriptor?.get !== undefined) throw DEFER_INITIAL_ACCESSOR;
+	if (descriptor?.get !== undefined) throw DEFER_INITIAL_MUTATION_VALUE;
 	return descriptor?.value;
 }
 
@@ -164,10 +164,12 @@ function isNonSubqueryBuilder(
 	if (leaf instanceof SubqueryBuilder || isSelectBuilder(leaf, read))
 		return false;
 	if (read(leaf, NON_SUBQUERY_BUILDER_BRAND) === true) return true;
-	return (
+	const structuralBuilder =
 		typeof read(leaf, 'buildIntent') === 'function' ||
-		typeof read(leaf, 'buildSubqueryIntent') === 'function'
-	);
+		typeof read(leaf, 'buildSubqueryIntent') === 'function';
+	if (structuralBuilder && read === readInitialProperty)
+		throw DEFER_INITIAL_MUTATION_VALUE;
+	return structuralBuilder;
 }
 
 /**
@@ -416,22 +418,34 @@ export class DeferredMutationValue {
 	}
 }
 
+/** Reject an identified invalid builder without classifying application data by shape. */
+export function assertValidMarkedMutationBuilder(
+	leaf: unknown,
+	helper: string,
+	read: ReadProperty = (value, key) =>
+		findPropertyDescriptor(value, key)?.value,
+): void {
+	if (
+		typeof leaf === 'object' &&
+		leaf !== null &&
+		read(leaf, NON_SUBQUERY_BUILDER_BRAND) === true &&
+		!isSelectBuilder(leaf, read) &&
+		!(leaf instanceof SubqueryBuilder)
+	)
+		throw new InvalidOperationError(helper, NOT_A_SUBQUERY);
+}
+
 export function coerceInitialMutationValue(
 	leaf: unknown,
 	helper: string,
 ): unknown {
 	if (typeof leaf !== 'object' || leaf === null) return leaf;
 	try {
-		if (
-			readInitialProperty(leaf, NON_SUBQUERY_BUILDER_BRAND) === true &&
-			!isSelectBuilder(leaf, readInitialProperty) &&
-			!(leaf instanceof SubqueryBuilder)
-		)
-			throw new InvalidOperationError(helper, NOT_A_SUBQUERY);
+		assertValidMarkedMutationBuilder(leaf, helper, readInitialProperty);
 		if (readInitialProperty(leaf, SQL_RAW_MARKER) === true) return leaf;
 		return coerceValue(leaf, helper, 'mutation value', readInitialProperty);
 	} catch (error) {
-		if (error !== DEFER_INITIAL_ACCESSOR) throw error;
+		if (error !== DEFER_INITIAL_MUTATION_VALUE) throw error;
 		return new DeferredMutationValue(leaf, helper);
 	}
 }

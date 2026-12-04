@@ -1293,7 +1293,7 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 				? (col.domain_name ?? col.udt_name)
 				: undefined;
 
-		return {
+		const column: ColumnIR = {
 			name: col.column_name,
 			type: mapPgType(col.data_type, col.udt_name),
 			nullable: col.is_nullable === 'YES',
@@ -1308,9 +1308,6 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 			// adds is search_path-relative, so originalDbType is stored bare and the
 			// catalog schema/scope are stored structurally.
 			originalDbType,
-			...(originalPgCatalogTypeName !== undefined && {
-				originalPgCatalogTypeName,
-			}),
 			...(originalDbTypeSchema !== undefined
 				? {
 						originalDbTypeSchema,
@@ -1326,6 +1323,13 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 			...(logicalIdentity ? { logicalIdentity } : {}),
 			...(colComment ? { comment: colComment } : {}),
 		};
+		// Matching can use the native type without adding a declaration field
+		// to schema comparison, serialization, or DDL admission.
+		if (originalPgCatalogTypeName !== undefined)
+			Object.defineProperty(column, 'originalPgCatalogTypeName', {
+				value: originalPgCatalogTypeName,
+			});
+		return column;
 	});
 
 	// Build FK list for this table

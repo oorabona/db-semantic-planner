@@ -35,6 +35,7 @@ import { inspectMutationRows } from '../mutation-rows.js';
 import { type BatchValuesRef, isBatchValuesRef } from './batch-values.js';
 import { andWhere } from './builder-utils.js';
 import {
+	assertValidMarkedMutationBuilder,
 	coerceInitialMutationValue,
 	coerceValue,
 	DeferredMutationValue,
@@ -1006,12 +1007,17 @@ function createMutationHookAcceptance(
 				const { columns, rowKeys } = assertNonEmptyMutationRows(op, rows);
 				assertMutationPayloadColumns(op, ctx.model, ctx.table, columns);
 				const coerced = (rows as readonly Record<string, unknown>[]).map(
-					// NQL cells are copied before they are checked, so the checked
-					// values are the executed ones.
-					(row, index) =>
-						ctx.nql || matchInput
-							? copyRow(row, matchInput)
-							: coerceMutationValues(row, op, rowKeys[index]),
+					(row, index) => {
+						if (!ctx.nql && !matchInput)
+							return coerceMutationValues(row, op, rowKeys[index]);
+						// Check the accepted copy so a row accessor is read just once.
+						const copied = copyRow(row, matchInput);
+						if (matchInput) {
+							for (const cell of Object.values(copied))
+								assertValidMarkedMutationBuilder(cell, op);
+						}
+						return copied;
+					},
 				);
 				if (ctx.nql)
 					assertNqlCells(
