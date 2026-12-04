@@ -4163,10 +4163,19 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		rows: Record<string, unknown>[],
 		query: CompiledQuery,
 	): Record<string, unknown>[] {
+		// Resolved once per query, not once per cell.
+		const columnMetadata =
+			query.columnMetadata !== undefined && query.columnMetadata.size > 0
+				? query.columnMetadata
+				: undefined;
+		const keyMap = outputKeyMapFor(query);
+		const renames =
+			keyMap !== undefined && keyMap.size > 0 ? keyMap : undefined;
 		return rows.map((row) => {
 			const transformed: Record<string, unknown> = {};
-			for (const [key, value] of Object.entries(row)) {
-				const metadata = query.columnMetadata?.get(key);
+			for (const key of Object.keys(row)) {
+				const value = row[key];
+				const metadata = columnMetadata?.get(key);
 				const converted =
 					metadata !== undefined
 						? convertBigintJsReadValue(value, metadata.js, {
@@ -4175,13 +4184,17 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								outputKey: key,
 							})
 						: value;
-				const modelKey = outputKeyMapFor(query)?.get(key) ?? key;
-				Object.defineProperty(transformed, modelKey, {
-					value: converted,
-					enumerable: true,
-					writable: true,
-					configurable: true,
-				});
+				const modelKey = renames?.get(key) ?? key;
+				// Assigning `__proto__` would replace the prototype instead of
+				// adding a column (#639): that one key becomes a data property.
+				if (modelKey === '__proto__')
+					Object.defineProperty(transformed, modelKey, {
+						value: converted,
+						enumerable: true,
+						writable: true,
+						configurable: true,
+					});
+				else transformed[modelKey] = converted;
 			}
 			return transformed;
 		});
