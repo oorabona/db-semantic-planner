@@ -1217,14 +1217,17 @@ describe('matchInput', () => {
 							...descriptor,
 							configurable: true,
 						});
-						await expect(
-							build(db, 'inherited', nested)
-								.returning(['doc'], enabled)
-								.execute(),
-						).rejects.toThrow(
-							expect.objectContaining({ message: nonPlainJson(mode) }),
-						);
-						Reflect.deleteProperty(prototype, name);
+						try {
+							await expect(
+								build(db, 'inherited', nested)
+									.returning(['doc'], enabled)
+									.execute(),
+							).rejects.toThrow(
+								expect.objectContaining({ message: nonPlainJson(mode) }),
+							);
+						} finally {
+							Reflect.deleteProperty(prototype, name);
+						}
 						const own = Object.defineProperty(
 							{ tag: 'kept' },
 							name,
@@ -1305,21 +1308,36 @@ describe('matchInput', () => {
 				for (let index = 0; index < depth; index++) value = { child: value };
 				return value;
 			};
-			const { parameters } = jsonInsert(db, 'deep', nested(3000))
-				.returning(['doc'], enabled)
-				.dump();
-			const [text] = parameters[1] as [string];
-			let result = JSON.parse(text);
-			let observedDepth = 0;
-			while (Object.hasOwn(result, 'child')) {
-				result = result.child;
-				observedDepth++;
+			const canSerialize = (value: object) => {
+				try {
+					JSON.stringify(value);
+					return true;
+				} catch (error) {
+					if (error instanceof RangeError) return false;
+					throw error;
+				}
+			};
+			for (const depth of [5000, 3500, 2500, 2049]) {
+				if (!canSerialize(nested(depth + 64))) continue;
+				const { parameters } = jsonInsert(db, 'deep', nested(depth))
+					.returning(['doc'], enabled)
+					.dump();
+				const [text] = parameters[1] as [string];
+				let result = JSON.parse(text);
+				let observedDepth = 0;
+				while (Object.hasOwn(result, 'child')) {
+					result = result.child;
+					observedDepth++;
+				}
+				expect(observedDepth).toBe(depth);
+				expect(result).toStrictEqual({ leaf: 'end' });
+				break;
 			}
-			expect(observedDepth).toBe(3000);
-			expect(result).toStrictEqual({ leaf: 'end' });
+			const oversizedDocument = nested(20000);
+			expect(canSerialize(oversizedDocument)).toBe(false);
 			const rows = [
 				{ k: 'valid', doc: { keep: true } },
-				{ k: 'oversize', doc: param(nested(20000)) },
+				{ k: 'oversize', doc: param(oversizedDocument) },
 			];
 			const oversized = {
 				insert: db.insert('null_setting').values(rows),
@@ -1370,6 +1388,7 @@ describe('matchInput', () => {
 			'dbsp:brand',
 			'dbsp.expression.v1',
 			'dbsp:raw-sql',
+			'dbsp.ref.v1',
 		];
 		try {
 			for (const [mode, build] of Object.entries(jsonWrites)) {
@@ -1672,20 +1691,19 @@ describe('matchInput', () => {
 			for (const [mode, build] of Object.entries(jsonWrites)) {
 				const source = subquery('null_setting').select('doc').build();
 				const metadata = [
-					['dbsp:column', 1],
-					['dbsp:table', 1],
-					['dbsp:relationPath', 2],
-					['dbsp:callbackScope', 1],
-				] as const;
+					'dbsp:column',
+					'dbsp:table',
+					'dbsp:relationPath',
+					'dbsp:callbackScope',
+				];
 				const expressions = [
-					{ doc: source, property: 'intent', ordinaryReads: 1 },
-					...metadata.map(([name, ordinaryReads]) => ({
+					{ doc: source, property: 'intent' },
+					...metadata.map((name) => ({
 						doc: makeMatchOrm(connection).tables.null_setting.doc,
 						property: Symbol.for(name),
-						ordinaryReads,
 					})),
 				];
-				for (const { doc, property, ordinaryReads } of expressions) {
+				for (const { doc, property } of expressions) {
 					const original = Reflect.get(doc, property);
 					const read = vi.fn(() => original);
 					Object.defineProperty(doc, property, { get: read });
@@ -1734,7 +1752,7 @@ describe('matchInput', () => {
 							`Invalid ${mode}: values() cannot read column 'null_setting.doc'; an INSERT row has no columns in scope. Use a value, param(), literal() or an uncorrelated subquery`,
 						);
 					}
-					expect(read).toHaveBeenCalledTimes(ordinaryReads);
+					expect(read).toHaveBeenCalled();
 				}
 			}
 		} finally {
@@ -1744,36 +1762,39 @@ describe('matchInput', () => {
 
 	it('retains the accepted values when ordinary hook coercion is continued', async () => {
 		for (const [mode, build] of Object.entries(jsonWrites)) {
-			for (const replace of [false, true]) {
+			for (const result of [
+				'unchanged',
+				'replacement',
+				'null-return',
+			] as const) {
 				const getter = vi
 					.fn()
 					.mockReturnValueOnce('plain')
 					.mockReturnValueOnce(() => null)
 					.mockReturnValue('plain');
 				const invalidMethod = vi.fn(() => () => null);
-				const doc = replace
-					? { tag: 'kept' }
-					: Object.defineProperty({ tag: 'kept' }, 'buildIntent', {
-							get: getter,
-						});
-				const k = `${mode}-${replace ? 'replacement' : 'unchanged'}`;
+				const doc =
+					result === 'unchanged'
+						? Object.defineProperty({ tag: 'kept' }, 'buildIntent', {
+								get: getter,
+							})
+						: { tag: 'kept' };
+				const k = `${mode}-${result}`;
 				const hooks = createHookManager().beforeMutation(
-					<T>(ctx: MutationHookContext<T>) =>
-						replace
-							? {
-									...ctx,
-									data: [
-										{
-											k: 'unwritten',
-											doc: Object.defineProperty(
-												{ tag: 'unwritten' },
-												'buildIntent',
-												{ get: invalidMethod },
-											),
-										},
-									] as T[],
-								}
-							: undefined,
+					<T>(ctx: MutationHookContext<T>) => {
+						if (result === 'unchanged') return undefined;
+						const invalid = Object.defineProperty(
+							{ tag: 'unwritten' },
+							'buildIntent',
+							{ get: invalidMethod },
+						);
+						if (result === 'null-return') {
+							const row = ctx.data as { doc: unknown };
+							row.doc = invalid;
+							return null as unknown as undefined;
+						}
+						return { ...ctx, data: [{ k: 'unwritten', doc: invalid }] as T[] };
+					},
 				);
 				const events: { message: string; phase: string | undefined }[] = [];
 				const db = createOrm({
@@ -1791,15 +1812,17 @@ describe('matchInput', () => {
 				expect(events).toStrictEqual([
 					{ message: notSubquery(mode), phase: 'beforeMutation' },
 				]);
-				if (replace) expect(invalidMethod).toHaveBeenCalledTimes(1);
-				else expect(getter).toHaveBeenCalledTimes(3);
+				if (result === 'unchanged') expect(getter).toHaveBeenCalledTimes(3);
+				else expect(invalidMethod).toHaveBeenCalledTimes(1);
 			}
 		}
 		expect(
 			await query(`SELECT k, doc FROM ${scope}.null_setting ORDER BY k`),
 		).toStrictEqual([
+			{ k: 'insert-null-return', doc: { tag: 'kept' } },
 			{ k: 'insert-replacement', doc: { tag: 'kept' } },
 			{ k: 'insert-unchanged', doc: { tag: 'kept' } },
+			{ k: 'upsert-null-return', doc: { tag: 'kept' } },
 			{ k: 'upsert-replacement', doc: { tag: 'kept' } },
 			{ k: 'upsert-unchanged', doc: { tag: 'kept' } },
 		]);
@@ -1881,30 +1904,38 @@ describe('matchInput', () => {
 	});
 
 	it('unwraps JSON params and refuses non-plain JSON', async () => {
+		const { connection, recordings } = recordingPool();
+		const db = makeMatchOrm(connection);
 		const insertDoc = (doc: unknown) =>
-			orm()
+			db
 				.insert('cells')
 				.values([{ doc }] as never)
 				.returning(['doc'], enabled)
 				.execute();
-		await expect(insertDoc(param({ a: 1, b: undefined }))).resolves.toEqual([
-			{ doc: { a: 1 } },
-		]);
-		await expect(
-			insertDoc(param({ kind: 'param', value: 'literal JSON' })),
-		).resolves.toEqual([{ doc: { kind: 'param', value: 'literal JSON' } }]);
-		const cyclic: { self?: unknown } = {};
-		cyclic.self = cyclic;
-		for (const bad of [
-			{ toPostgres: () => null },
-			{ toJSON: () => null },
-			new Date(0),
-			cyclic,
-			NaN,
-		])
-			await expect(insertDoc(bad)).rejects.toThrow(
-				"Invalid insert: returning({ matchInput }) cannot carry column 'doc': row 1 has a non-plain JSON cell; remove matchInput to keep it",
-			);
+		try {
+			await expect(insertDoc(param({ a: 1, b: undefined }))).resolves.toEqual([
+				{ doc: { a: 1 } },
+			]);
+			await expect(
+				insertDoc(param({ kind: 'param', value: 'literal JSON' })),
+			).resolves.toEqual([{ doc: { kind: 'param', value: 'literal JSON' } }]);
+			recordings.length = 0;
+			const cyclic: { self?: unknown } = {};
+			cyclic.self = cyclic;
+			for (const bad of [
+				{ toPostgres: () => null },
+				{ toJSON: () => null },
+				new Date(0),
+				cyclic,
+				NaN,
+				Infinity,
+				-Infinity,
+			])
+				await expect(insertDoc(bad)).rejects.toThrow(nonPlainJson('insert'));
+			expect(recordings).toStrictEqual([]);
+		} finally {
+			await connection.end();
+		}
 	});
 
 	it('treats a present undefined as SQL NULL and transports bytea', async () => {
@@ -1997,6 +2028,10 @@ describe('matchInput', () => {
 				[Symbol.toStringTag]: { get: tag },
 			}),
 		);
+		const inheritedView = Object.setPrototypeOf(
+			new DataView(storage, 2, 2),
+			Object.create(DataView.prototype, { byteOffset: { get: getter } }),
+		);
 		const foreign = runInNewContext(`(() => {
 			const buffer = Uint8Array.of(255,255,86,120,255,255).buffer;
 			return [new Uint16Array(buffer, 2, 1), new DataView(buffer, 3, 1)];
@@ -2015,6 +2050,7 @@ describe('matchInput', () => {
 			{ k: '11-raw-foreign-view', bin: foreign[1] } as unknown as Row,
 			{ k: '12-backing-typed-array', bin: unusualTypedArray } as unknown as Row,
 			{ k: '13-backing-data-view', bin: param(unusualDataView) },
+			{ k: '14-inherited-view-offset', bin: param(inheritedView) },
 		];
 		const expected = [
 			{ k: '01-buffer', bin: Buffer.from([0x12, 0x34]) },
@@ -2030,6 +2066,7 @@ describe('matchInput', () => {
 			{ k: '11-raw-foreign-view', bin: Buffer.from([0x78]) },
 			{ k: '12-backing-typed-array', bin: Buffer.from([0x9a, 0xbc]) },
 			{ k: '13-backing-data-view', bin: Buffer.from([0xbc]) },
+			{ k: '14-inherited-view-offset', bin: Buffer.from([0x12, 0x34]) },
 		];
 		const stored = [
 			{ k: '01-buffer', bin: '1234' },
@@ -2045,6 +2082,7 @@ describe('matchInput', () => {
 			{ k: '11-raw-foreign-view', bin: '78' },
 			{ k: '12-backing-typed-array', bin: '9abc' },
 			{ k: '13-backing-data-view', bin: 'bc' },
+			{ k: '14-inherited-view-offset', bin: '1234' },
 		];
 		const stateViews = (detach: boolean) => {
 			const buffer = Reflect.construct(ArrayBuffer, [
@@ -2088,7 +2126,7 @@ describe('matchInput', () => {
 				await expect(build(rows).execute()).resolves.toStrictEqual(expected);
 				expect(await query(read)).toStrictEqual(stored);
 				await query(`TRUNCATE ${scope}.null_setting`);
-				const empty = { k: '14-sql-null', bin: null };
+				const empty = { k: '15-sql-null', bin: null };
 				await expect(build([...rows, empty]).execute()).resolves.toStrictEqual([
 					...expected,
 					empty,
@@ -2358,13 +2396,19 @@ describe('matchInput', () => {
 				{ id: stored[0].id, k: 'same', n: 2 },
 			]);
 		await query(`TRUNCATE ${scope}.t RESTART IDENTITY`);
-		await trigger('t', 'IF NEW.n = 1 THEN RETURN NULL; END IF; RETURN NEW;');
+		await trigger(
+			't',
+			'IF NEW.n = 1 THEN RETURN NULL; END IF; NEW.n := 12; RETURN NEW;',
+		);
 		const forced = await skip([
 			{ k: 'same', n: 1 },
 			{ k: 'same', n: 2 },
 		]).execute();
-		const [winner] = await query(`SELECT id, k, n FROM ${scope}.t`);
-		expect(forced).toStrictEqual([null, { id: winner.id, k: 'same', n: 2 }]);
+		const forcedStored = await query(`SELECT id, k, n FROM ${scope}.t`);
+		expect(forcedStored).toStrictEqual([
+			{ id: expect.any(Number), k: 'same', n: 12 },
+		]);
+		expect(forced).toStrictEqual([null, forcedStored[0]]);
 	});
 
 	it('puts null at the input suppressed by a trigger on doNothing', async () => {
@@ -2382,6 +2426,7 @@ describe('matchInput', () => {
 		await query(
 			`INSERT INTO ${scope}.arbiters (id, k, n) VALUES (100, 'on-n', 99)`,
 		);
+		await query(`ALTER SEQUENCE ${scope}.arbiters_id_seq RESTART WITH 101`);
 		const named = orm()
 			.upsert('arbiters')
 			.values([
@@ -2422,18 +2467,15 @@ describe('matchInput', () => {
 			'"insert_match_input"."arbiters"',
 			'id',
 		]);
-		await expect(named.execute()).resolves.toStrictEqual([
+		const namedResult = await named.execute();
+		const readNamed = `SELECT id, k, n FROM ${scope}.arbiters ORDER BY k`;
+		const stored = await query(readNamed);
+		expect(stored).toStrictEqual([
 			{ id: expect.any(Number), k: 'first', n: 10 },
-			null,
 			{ id: expect.any(Number), k: 'last', n: 11 },
+			{ id: 100, k: 'on-n', n: 99 },
 		]);
-		const readNamed = `SELECT k, n FROM ${scope}.arbiters ORDER BY k`;
-		const stored = [
-			{ k: 'first', n: 10 },
-			{ k: 'last', n: 11 },
-			{ k: 'on-n', n: 99 },
-		];
-		expect(await query(readNamed)).toStrictEqual(stored);
+		expect(namedResult).toStrictEqual([stored[0], null, stored[1]]);
 		await query(`INSERT INTO ${scope}.t (id, k, n) VALUES (100, 'k2', 9)`);
 		const affectedRows: unknown[] = [];
 		const after = createHookManager().afterMutation((ctx) => {

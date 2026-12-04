@@ -177,6 +177,11 @@ describe('matchInput execution results', () => {
 			[third, first, { ...second, dbsp_ord: '2e0' }],
 			'invalid input ordinal',
 		],
+		[
+			'boolean ordinal',
+			[third, { ...first, dbsp_ord: true }, second],
+			'invalid input ordinal',
+		],
 	] as const)(
 		'rejects a %s in both execution methods',
 		async (_label, returned, message) => {
@@ -218,12 +223,19 @@ describe('matchInput execution results', () => {
 		'refuses SDK rebuild of the matching form (upsert %s)',
 		(upsert) => {
 			const { pool, query } = setup([], true, upsert);
-			expect(() => rebuildCompiledQuery(query, query)).toThrow(
+			const equivalent = { sql: query.sql, parameters: [...query.parameters] };
+			expect(() => rebuildCompiledQuery(query, equivalent)).toThrow(
 				'returning({ matchInput }): recompile the mutation',
 			);
 			expect(pool.query).not.toHaveBeenCalled();
 			const ordinary = setup([], false, upsert).query;
-			expect(rebuildCompiledQuery(ordinary, ordinary).sql).toBe(ordinary.sql);
+			const ordinaryPatch = {
+				sql: ordinary.sql,
+				parameters: [...ordinary.parameters],
+			};
+			expect(rebuildCompiledQuery(ordinary, ordinaryPatch).sql).toBe(
+				ordinary.sql,
+			);
 		},
 	);
 
