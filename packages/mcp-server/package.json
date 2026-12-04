@@ -56,7 +56,8 @@
 	"dependencies": {
 		"@dbsp/core": "workspace:*",
 		"@dbsp/types": "workspace:*",
-		"@modelcontextprotocol/sdk": "catalog:"
+		"@modelcontextprotocol/sdk": "catalog:",
+		"zod": "catalog:"
 	},
 	"peerDependencies": {
 		"tsx": "catalog:"
