@@ -4163,7 +4163,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		rows: Record<string, unknown>[],
 		query: CompiledQuery,
 	): Record<string, unknown>[] {
-		// Resolved once per query, not once per cell.
+		// Resolve the lookup maps once per result batch, not once per cell.
 		const columnMetadata =
 			query.columnMetadata !== undefined && query.columnMetadata.size > 0
 				? query.columnMetadata
@@ -4185,9 +4185,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							})
 						: value;
 				const modelKey = renames?.get(key) ?? key;
-				// Assigning `__proto__` would replace the prototype instead of
-				// adding a column (#639): that one key becomes a data property.
-				if (modelKey === '__proto__')
+				// A key Object.prototype already has (`__proto__`, `constructor`, …)
+				// is defined as an own data property, bypassing the inherited
+				// accessor or a frozen prototype (#639); any other key is assigned.
+				if (Object.hasOwn(Object.prototype, modelKey))
 					Object.defineProperty(transformed, modelKey, {
 						value: converted,
 						enumerable: true,

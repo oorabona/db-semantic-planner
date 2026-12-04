@@ -3879,6 +3879,41 @@ describe('PgAdapter.execute — row transformation', () => {
 		expect(row!.recordId).toBe(7);
 	});
 
+	it('keeps a column whose name Object.prototype carries as an own data property', async () => {
+		const seen: unknown[] = [];
+		Object.defineProperty(Object.prototype, 'inheritedLabel', {
+			configurable: true,
+			get() {
+				return 'inherited';
+			},
+			set(value: unknown) {
+				seen.push(value);
+			},
+		});
+		try {
+			const adapter = createPgAdapter(
+				makePool({ rows: [{ inheritedLabel: 'column value', id: 1 }] }),
+			);
+			const query = compiledQueryFromProjection<Record<string, unknown>>({
+				sql: 'SELECT inherited_label AS "inheritedLabel", id FROM records',
+				parameters: [],
+				columnMetadata: new Map(),
+			});
+
+			const [row] = await adapter.execute<Record<string, unknown>>(query);
+			expect(seen).toEqual([]);
+			expect(Object.keys(row!)).toEqual(['inheritedLabel', 'id']);
+			expect(Object.getOwnPropertyDescriptor(row!, 'inheritedLabel')).toEqual({
+				value: 'column value',
+				enumerable: true,
+				writable: true,
+				configurable: true,
+			});
+		} finally {
+			delete (Object.prototype as Record<string, unknown>).inheritedLabel;
+		}
+	});
+
 	it('refuses compiler aliases that collide after PostgreSQL truncation', () => {
 		const prefix = 'a'.repeat(63);
 		const model = schema({ records: { id: 'integer' } }).model;
