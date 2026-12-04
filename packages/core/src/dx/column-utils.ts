@@ -1,3 +1,4 @@
+import type { ReadProperty } from './coerce.js';
 import {
 	COLUMN_META,
 	RELATION_FROM_TABLE,
@@ -19,23 +20,24 @@ import type { ColumnRef } from './table-ref.js';
  */
 export function getColumnName(
 	field: ColumnRef<string, string, unknown> | string,
+	read: ReadProperty = Reflect.get,
 ): string {
 	if (typeof field === 'string') {
 		return field;
 	}
-	const colName = field[COLUMN_META];
+	const colName = read(field, COLUMN_META) as string | undefined;
 	if (colName === undefined) {
 		throw new Error('Invalid ColumnRef: missing COLUMN_META');
 	}
-	const relationPath = (
-		field as { readonly [RELATION_PATH]?: readonly string[] }
-	)[RELATION_PATH];
+	const relationPath = read(field, RELATION_PATH) as
+		| readonly string[]
+		| undefined;
 	if (relationPath !== undefined) {
 		return relationPath.length === 0
 			? colName
 			: `${relationPath.join('.')}.${colName}`;
 	}
-	const tableName = field[TABLE_META];
+	const tableName = read(field, TABLE_META) as string | undefined;
 	if (tableName === undefined) {
 		throw new Error('Invalid ColumnRef: missing TABLE_META');
 	}
@@ -51,11 +53,12 @@ export function getColumnName(
  */
 export function isRelationPathColumn(
 	field: ColumnRef<string, string, unknown> | string,
+	read: ReadProperty = Reflect.get,
 ): boolean {
 	if (typeof field === 'string') return false;
-	const relationPath = (
-		field as { readonly [RELATION_PATH]?: readonly string[] }
-	)[RELATION_PATH];
+	const relationPath = read(field, RELATION_PATH) as
+		| readonly string[]
+		| undefined;
 	return relationPath !== undefined && relationPath.length > 0;
 }
 

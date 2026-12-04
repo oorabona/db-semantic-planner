@@ -2535,7 +2535,14 @@ function matchInputBinary(cell: ArrayBufferView): Buffer | undefined {
 		// Typed arrays report zero for both an empty span and an invalid view.
 		// Creating their iterator validates the view without reading any elements.
 		if (!dataView && length === 0) Reflect.apply(typedArrayValues, cell, []);
-		return Buffer.from(readers.buffer(cell), readers.byteOffset(cell), length);
+		// The native view constructor checks the storage's internal byte length.
+		// Buffer.from(storage) would read a caller-defined byteLength property.
+		const bytes = new Uint8Array(
+			readers.buffer(cell),
+			readers.byteOffset(cell),
+			length,
+		);
+		return Buffer.from(bytes);
 	} catch (error) {
 		if (error instanceof TypeError || error instanceof RangeError)
 			return undefined;

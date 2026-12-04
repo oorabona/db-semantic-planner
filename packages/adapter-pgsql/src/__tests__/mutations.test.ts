@@ -640,29 +640,34 @@ describe('insert returning matchInput', () => {
 
 	it('refuses batch and CTE sources, including after where', () => {
 		const batch = orm.batchValues([['x']], ['k'], ['text']);
-		const fromInsert = insert().from(batch).returning(['id'], enabled);
-		const fromUpsert = orm
+		const filter = eq('k', 'x');
+		const batchInsert = insert().from(batch);
+		const batchUpsert = orm
 			.upsert('t')
 			.from(batch)
 			.onConflict(['k'])
-			.doNothing()
-			.returning(['id'], enabled);
+			.doNothing();
+		const fromInsert = batchInsert.returning(['id'], enabled);
+		const fromUpsert = batchUpsert.returning(['id'], enabled);
+		const beforeInsert = insert().returning(['id'], enabled).from(batch);
+		const beforeUpsert = orm
+			.upsert('t')
+			.returning(['id'], enabled)
+			.from(batch)
+			.onConflict(['k'])
+			.doNothing();
 		const cte = orm.withCte('input').fromUnnest({ k: ['x'] });
 		for (const [label, b] of [
 			['insert', fromInsert],
-			['insert', fromInsert.where(eq('k', 'x'))],
+			['insert', fromInsert.where(filter)],
+			['insert', batchInsert.where(filter).returning(['id'], enabled)],
 			['upsert', fromUpsert],
-			['upsert', fromUpsert.where(eq('k', 'x'))],
-			['insert', insert().returning(['id'], enabled).from(batch)],
-			[
-				'upsert',
-				orm
-					.upsert('t')
-					.returning(['id'], enabled)
-					.from(batch)
-					.onConflict(['k'])
-					.doNothing(),
-			],
+			['upsert', fromUpsert.where(filter)],
+			['upsert', batchUpsert.where(filter).returning(['id'], enabled)],
+			['insert', beforeInsert],
+			['insert', beforeInsert.where(filter)],
+			['upsert', beforeUpsert],
+			['upsert', beforeUpsert.where(filter)],
 			[
 				'insert',
 				cte.query((db) =>
@@ -701,6 +706,28 @@ describe('insert returning matchInput', () => {
 						.from('input', { columns: ['k'] })
 						.onConflict(['k'])
 						.doNothing(),
+				),
+			],
+			[
+				'insert',
+				cte.query((db) =>
+					db
+						.insert('t')
+						.from('input', { columns: ['k'] })
+						.where(filter)
+						.returning(['id'], enabled),
+				),
+			],
+			[
+				'upsert',
+				cte.query((db) =>
+					db
+						.upsert('t')
+						.from('input', { columns: ['k'] })
+						.onConflict(['k'])
+						.doNothing()
+						.where(filter)
+						.returning(['id'], enabled),
 				),
 			],
 		] as const)

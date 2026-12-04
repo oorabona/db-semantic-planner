@@ -233,6 +233,7 @@ export function coerceReference(
 	leaf: unknown,
 	helper: string,
 	position: string = EXPRESSION_ARGUMENT,
+	read: ReadProperty = Reflect.get,
 ): ExpressionIntent {
 	switch (typeof leaf) {
 		case 'string':
@@ -261,23 +262,21 @@ export function coerceReference(
 	if (leaf === null) return refuse(helper, 'null');
 	if (Array.isArray(leaf) || leaf instanceof Date)
 		return { kind: 'param', value: leaf } satisfies ParamExpressionIntent;
-	if (isBrandedExpression(leaf)) return leaf.intent;
-	if (isSubqueryExpression(leaf))
+	if (isBrandedExpression(leaf, read))
+		return read(leaf, 'intent') as ExpressionIntent;
+	if (hasSubqueryExpressionBrand(leaf, read))
 		return {
 			kind: 'subquery',
-			query: leaf.intent,
+			query: read(leaf, 'intent') as QueryIntent,
 		} satisfies SubqueryExpressionIntent;
-	if (isColumnRef(leaf)) {
-		if (
-			(leaf as { readonly [CALLBACK_SCOPE]?: object })[CALLBACK_SCOPE] !==
-			undefined
-		)
+	if (hasColumnRefBrand(leaf, read)) {
+		if (read(leaf, CALLBACK_SCOPE) !== undefined)
 			throw new NotYetSupportedError(
 				'a callback-scoped ColumnRef',
 				position,
 				1052,
 			);
-		if (isRelationPathColumn(leaf))
+		if (isRelationPathColumn(leaf, read))
 			throw new NotYetSupportedError(
 				'a relation-reached ColumnRef',
 				position,
@@ -285,23 +284,23 @@ export function coerceReference(
 			);
 		return {
 			kind: 'ref',
-			column: getColumnName(leaf),
+			column: getColumnName(leaf, read),
 		} satisfies RefExpressionIntent;
 	}
 	if (REF_BRAND in leaf)
 		return {
 			kind: 'ref',
-			column: (leaf as RefDefinition).target,
+			column: read(leaf, 'target') as string,
 		} satisfies RefExpressionIntent;
-	if (isOuterRef(leaf))
+	if (isOuterRef(leaf, read))
 		throw new NotYetSupportedError('outerRef()', position, 1029);
-	const subquery = toSubqueryExpression(leaf, helper);
+	const subquery = toSubqueryExpression(leaf, helper, read);
 	if (subquery !== undefined)
 		return {
 			kind: 'subquery',
-			query: subquery.intent,
+			query: read(subquery, 'intent') as QueryIntent,
 		} satisfies SubqueryExpressionIntent;
-	if (isSqlRaw(leaf))
+	if (SQL_RAW_MARKER in leaf && read(leaf, SQL_RAW_MARKER) === true)
 		throw new InvalidOperationError(
 			helper,
 			'sql() is only accepted in set(), values(), doUpdate() and batchSet().set(); use literal(), param() or an expression here',
@@ -393,15 +392,15 @@ export function coerceValue(
 	)
 		return leaf;
 	if (hasColumnRefBrand(leaf, read))
-		return new ExpressionRef(coerceReference(leaf, helper, position));
+		return new ExpressionRef(coerceReference(leaf, helper, position, read));
 	const subquery = toSubqueryExpression(leaf, helper, read);
 	if (subquery !== undefined)
 		return new ExpressionRef({
 			kind: 'subquery',
-			query: subquery.intent,
+			query: read(subquery, 'intent') as QueryIntent,
 		} satisfies SubqueryExpressionIntent);
 	if (SQL_RAW_MARKER in leaf && read(leaf, SQL_RAW_MARKER) === true)
-		return coerceReference(leaf, helper);
+		return coerceReference(leaf, helper, EXPRESSION_ARGUMENT, read);
 	if (leaf instanceof CaseBuilder)
 		throw new InvalidOperationError(helper, UNFINISHED_CASE);
 	return leaf;
