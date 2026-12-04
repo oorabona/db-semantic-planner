@@ -752,6 +752,7 @@ function copyCell(cell: unknown, preserveDescriptors: boolean): unknown {
 	if (cell instanceof DeferredMutationValue)
 		cell = cell.resolve(preserveDescriptors);
 	if (preserveDescriptors && typeof cell === 'object' && cell !== null) {
+		if (ArrayBuffer.isView(cell)) return cell;
 		const prototype = Object.getPrototypeOf(cell);
 		if (prototype === null || prototype === Object.prototype) {
 			// The matching compiler validates accessors and serializers on JSON cells.

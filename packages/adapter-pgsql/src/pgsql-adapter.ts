@@ -1609,6 +1609,7 @@ function formatGuardPathSegment(key: string): string {
 function findNqlBindingRefMarker(
 	value: unknown,
 	path: string,
+	matchingMutation: boolean,
 	seen = new WeakSet<object>(),
 ): { ref: string; path: string } | undefined {
 	if (value === null || typeof value !== 'object') {
@@ -1622,6 +1623,10 @@ function findNqlBindingRefMarker(
 		};
 	}
 
+	// Matching compilation has checked and copied its binary cells. Their
+	// numeric properties contain bytes, so they cannot hold a binding marker.
+	if (matchingMutation && Buffer.isBuffer(value)) return undefined;
+
 	if (seen.has(value)) {
 		return undefined;
 	}
@@ -1629,7 +1634,12 @@ function findNqlBindingRefMarker(
 
 	if (Array.isArray(value)) {
 		for (let i = 0; i < value.length; i++) {
-			const found = findNqlBindingRefMarker(value[i], `${path}[${i}]`, seen);
+			const found = findNqlBindingRefMarker(
+				value[i],
+				`${path}[${i}]`,
+				matchingMutation,
+				seen,
+			);
 			if (found) return found;
 		}
 		return undefined;
@@ -1640,6 +1650,7 @@ function findNqlBindingRefMarker(
 		const found = findNqlBindingRefMarker(
 			record[key],
 			`${path}${formatGuardPathSegment(key)}`,
+			matchingMutation,
 			seen,
 		);
 		if (found) return found;
@@ -1653,7 +1664,11 @@ function guardCompiledQuery<T>(
 	context: string,
 ): CompiledQuery<T> {
 	assertCompiledQuery(query);
-	const found = findNqlBindingRefMarker(query.parameters, 'parameters');
+	const found = findNqlBindingRefMarker(
+		query.parameters,
+		'parameters',
+		matchInputResultFor(query) !== undefined,
+	);
 	if (found) {
 		throw new Error(
 			`NQL binding reference marker '${found.ref}' survived into emitted SQL parameters at ${found.path} while compiling ${context}. ` +

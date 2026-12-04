@@ -65,6 +65,8 @@ describe('insert returning matchInput', () => {
 			catalogBox: { type: 'text', dbType: 'pg_catalog.box' },
 			geometry: { type: 'text', dbType: 'gis.geometry' },
 			geography: { type: 'text', dbType: 'gis.geography' },
+			bare_geometry: { type: 'text', dbType: 'geometry' },
+			bare_geography: { type: 'text', dbType: 'geography' },
 			array: { type: 'text', dbType: 'text[]' },
 			catalogArray: { type: 'text', dbType: 'pg_catalog._int4' },
 			unqualifiedCatalogArray: { type: 'text', dbType: '_int4' },
@@ -79,11 +81,13 @@ describe('insert returning matchInput', () => {
 	tables.set('t', {
 		...table,
 		primaryKeyName: 't_pkey',
-		columns: table.columns.map((column) =>
-			column.name === 'n'
-				? { ...column, unique: true, uniqueConstraintName: 't_n_key' }
-				: column,
-		),
+		columns: table.columns.map((column) => {
+			if (column.name === 'n')
+				return { ...column, unique: true, uniqueConstraintName: 't_n_key' };
+			if (column.name === 'id')
+				return { ...column, unique: true, uniqueConstraintName: 't_id_unique' };
+			return column;
+		}),
 	});
 	const identities = tables.get('identities') as TableIR;
 	tables.set('identities', {
@@ -629,6 +633,11 @@ describe('insert returning matchInput', () => {
 			after.onConflictConstraint('t_pkey').doNothing(),
 			u.onConflictConstraint('pk_t').doNothing().returning(['id'], enabled),
 			after.onConflictConstraint('pk_t').doNothing(),
+			u
+				.onConflictConstraint('t_id_unique')
+				.doNothing()
+				.returning(['id'], enabled),
+			after.onConflictConstraint('t_id_unique').doNothing(),
 			u.onConflict([]).doNothing().returning(['id'], enabled),
 			after.onConflict([]).doNothing(),
 		]) {
@@ -713,6 +722,28 @@ describe('insert returning matchInput', () => {
 				cte.query((db) =>
 					db
 						.insert('t')
+						.returning(['id'], enabled)
+						.from('input', { columns: ['k'] })
+						.where(filter),
+				),
+			],
+			[
+				'upsert',
+				cte.query((db) =>
+					db
+						.upsert('t')
+						.returning(['id'], enabled)
+						.from('input', { columns: ['k'] })
+						.onConflict(['k'])
+						.doNothing()
+						.where(filter),
+				),
+			],
+			[
+				'insert',
+				cte.query((db) =>
+					db
+						.insert('t')
 						.from('input', { columns: ['k'] })
 						.where(filter)
 						.returning(['id'], enabled),
@@ -753,6 +784,14 @@ describe('insert returning matchInput', () => {
 			[
 				{ geography: 'POINT(1 2)' },
 				"column 'geography': type geography uses a non-comma array delimiter",
+			],
+			[
+				{ bare_geometry: 'POINT(1 2)' },
+				"column 'bare_geometry': type geometry uses a non-comma array delimiter",
+			],
+			[
+				{ bare_geography: 'POINT(1 2)' },
+				"column 'bare_geography': type geography uses a non-comma array delimiter",
 			],
 			[{ array: ['a'] }, "column 'array': it is array-typed"],
 			[

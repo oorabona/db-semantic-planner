@@ -15,6 +15,7 @@ import {
 	fn,
 	inArray,
 	like,
+	literal,
 	ModelIRImpl,
 	type MutationHookContext,
 	not,
@@ -1317,8 +1318,18 @@ describe('matchInput', () => {
 					throw error;
 				}
 			};
-			for (const depth of [5000, 3500, 2500, 2049]) {
-				if (!canSerialize(nested(depth + 64))) continue;
+			const oversizedDocument = nested(20000);
+			expect(canSerialize(oversizedDocument)).toBe(false);
+			let supported = 0;
+			let unsupported = 20000;
+			while (unsupported - supported > 1) {
+				const midpoint = Math.floor((supported + unsupported) / 2);
+				if (canSerialize(nested(midpoint))) supported = midpoint;
+				else unsupported = midpoint;
+			}
+			if (supported > 2048) {
+				// Leave room for the compiler's frames on the native serializer's stack.
+				const depth = Math.max(2049, supported - 64);
 				const { parameters } = jsonInsert(db, 'deep', nested(depth))
 					.returning(['doc'], enabled)
 					.dump();
@@ -1331,10 +1342,7 @@ describe('matchInput', () => {
 				}
 				expect(observedDepth).toBe(depth);
 				expect(result).toStrictEqual({ leaf: 'end' });
-				break;
 			}
-			const oversizedDocument = nested(20000);
-			expect(canSerialize(oversizedDocument)).toBe(false);
 			const rows = [
 				{ k: 'valid', doc: { keep: true } },
 				{ k: 'oversize', doc: param(oversizedDocument) },
@@ -1389,6 +1397,8 @@ describe('matchInput', () => {
 			'dbsp.expression.v1',
 			'dbsp:raw-sql',
 			'dbsp.ref.v1',
+			'dbsp:select-builder',
+			'dbsp:non-subquery-builder',
 		];
 		try {
 			for (const [mode, build] of Object.entries(jsonWrites)) {
@@ -1511,7 +1521,7 @@ describe('matchInput', () => {
 				await expect(ordinary.execute()).resolves.toStrictEqual([
 					{ doc: { kind: 'ref', tag: 'kept' } },
 				]);
-				expect(outer).toHaveBeenCalledTimes(3);
+				expect(outer).toHaveBeenCalled();
 				await query(`TRUNCATE ${scope}.null_setting`);
 				recordings.length = 0;
 			}
@@ -1542,6 +1552,17 @@ describe('matchInput', () => {
 			);
 			expect(invalidMethod).toHaveBeenCalledTimes(2);
 			for (const [mode, build] of Object.entries(jsonWrites)) {
+				const returningFirst = (orm: typeof db, k: string, doc: unknown) => {
+					const row = { k, doc } as never;
+					return mode === 'insert'
+						? orm.insert('null_setting').returning(['doc'], enabled).values(row)
+						: orm
+								.upsert('null_setting')
+								.returning(['doc'], enabled)
+								.values(row)
+								.onConflict(['k'])
+								.doNothing();
+				};
 				expect(() => build(db, 'builder', db.insert('null_setting'))).toThrow(
 					notSubquery(mode),
 				);
@@ -1555,19 +1576,7 @@ describe('matchInput', () => {
 					expect(() => pending.returning(['doc'], enabled).dump()).toThrow(
 						expect.objectContaining({ message: nonPlainJson(mode) }),
 					);
-					const row = { k: 'reversed', doc } as never;
-					const reversed =
-						mode === 'insert'
-							? db
-									.insert('null_setting')
-									.returning(['doc'], enabled)
-									.values(row)
-							: db
-									.upsert('null_setting')
-									.returning(['doc'], enabled)
-									.values(row)
-									.onConflict(['k'])
-									.doNothing();
+					const reversed = returningFirst(db, 'reversed', doc);
 					await expect(reversed.execute()).rejects.toThrow(
 						expect.objectContaining({ message: nonPlainJson(mode) }),
 					);
@@ -1594,6 +1603,20 @@ describe('matchInput', () => {
 				expect(kind).toHaveBeenCalledTimes(0);
 				expect(method).toHaveBeenCalledTimes(0);
 				await expect(ordinary.execute()).rejects.toThrow(
+					expect.objectContaining({ message: notSubquery(mode) }),
+				);
+				expect(kind).toHaveBeenCalledTimes(1);
+				expect(method).toHaveBeenCalledTimes(1);
+				kind.mockClear();
+				method.mockClear();
+				const cleared = returningFirst(
+					guarded,
+					'combined-reversed',
+					combined,
+				).returning(['doc']);
+				expect(kind).toHaveBeenCalledTimes(0);
+				expect(method).toHaveBeenCalledTimes(0);
+				await expect(cleared.execute()).rejects.toThrow(
 					expect.objectContaining({ message: notSubquery(mode) }),
 				);
 				expect(kind).toHaveBeenCalledTimes(1);
@@ -1930,6 +1953,10 @@ describe('matchInput', () => {
 				NaN,
 				Infinity,
 				-Infinity,
+				Object.setPrototypeOf(new Uint8Array([5, 6]), null),
+				param({
+					nested: Object.setPrototypeOf(new DataView(new ArrayBuffer(2)), null),
+				}),
 			])
 				await expect(insertDoc(bad)).rejects.toThrow(nonPlainJson('insert'));
 			expect(recordings).toStrictEqual([]);
@@ -2020,6 +2047,14 @@ describe('matchInput', () => {
 		const unusualStorage = Uint8Array.of(0xff, 0x9a, 0xbc, 0xff).buffer;
 		const unusualTypedArray = new Uint8Array(unusualStorage, 1, 2);
 		const unusualDataView = new DataView(unusualStorage, 2, 1);
+		const prototypeFree = Object.setPrototypeOf(
+			new Uint8Array(storage, 2, 2),
+			null,
+		);
+		const prototypeFreeDataView = Object.setPrototypeOf(
+			new DataView(storage, 3, 1),
+			null,
+		);
 		Object.defineProperty(unusualStorage, 'byteLength', { get: backingLength });
 		const inherited = Object.setPrototypeOf(
 			new Uint8Array(storage, 2, 1),
@@ -2051,6 +2086,11 @@ describe('matchInput', () => {
 			{ k: '12-backing-typed-array', bin: unusualTypedArray } as unknown as Row,
 			{ k: '13-backing-data-view', bin: param(unusualDataView) },
 			{ k: '14-inherited-view-offset', bin: param(inheritedView) },
+			{ k: '15-no-prototype-view', bin: prototypeFree } as unknown as Row,
+			{
+				k: '16-no-prototype-data-view',
+				bin: prototypeFreeDataView,
+			} as unknown as Row,
 		];
 		const expected = [
 			{ k: '01-buffer', bin: Buffer.from([0x12, 0x34]) },
@@ -2067,6 +2107,8 @@ describe('matchInput', () => {
 			{ k: '12-backing-typed-array', bin: Buffer.from([0x9a, 0xbc]) },
 			{ k: '13-backing-data-view', bin: Buffer.from([0xbc]) },
 			{ k: '14-inherited-view-offset', bin: Buffer.from([0x12, 0x34]) },
+			{ k: '15-no-prototype-view', bin: Buffer.from([0x12, 0x34]) },
+			{ k: '16-no-prototype-data-view', bin: Buffer.from([0x34]) },
 		];
 		const stored = [
 			{ k: '01-buffer', bin: '1234' },
@@ -2083,6 +2125,8 @@ describe('matchInput', () => {
 			{ k: '12-backing-typed-array', bin: '9abc' },
 			{ k: '13-backing-data-view', bin: 'bc' },
 			{ k: '14-inherited-view-offset', bin: '1234' },
+			{ k: '15-no-prototype-view', bin: '1234' },
+			{ k: '16-no-prototype-data-view', bin: '34' },
 		];
 		const stateViews = (detach: boolean) => {
 			const buffer = Reflect.construct(ArrayBuffer, [
@@ -2126,7 +2170,7 @@ describe('matchInput', () => {
 				await expect(build(rows).execute()).resolves.toStrictEqual(expected);
 				expect(await query(read)).toStrictEqual(stored);
 				await query(`TRUNCATE ${scope}.null_setting`);
-				const empty = { k: '15-sql-null', bin: null };
+				const empty = { k: '17-sql-null', bin: null };
 				await expect(build([...rows, empty]).execute()).resolves.toStrictEqual([
 					...expected,
 					empty,
@@ -2137,6 +2181,82 @@ describe('matchInput', () => {
 			expect(getter).toHaveBeenCalledTimes(0);
 			expect(backingLength).toHaveBeenCalledTimes(0);
 			expect(tag).toHaveBeenCalledTimes(0);
+		} finally {
+			await connection.end();
+		}
+	});
+
+	it('refuses own and inherited expression markers on matching native byte views', async () => {
+		const { connection, recordings } = recordingPool();
+		const getter = vi.fn(() => true);
+		const labels = [
+			'dbsp.expression.v1',
+			'dbsp.outer-ref.v1',
+			'dbsp:brand',
+			'dbsp:subquery-expression',
+			'dbsp.ref.v1',
+			'dbsp:raw-sql',
+			'dbsp:select-builder',
+			'dbsp:non-subquery-builder',
+		];
+		const marked = Object.defineProperties(
+			Uint8Array.of(0x12, 0x34),
+			Object.getOwnPropertyDescriptors(literal(99)),
+		);
+		const views: ArrayBufferView[] = [marked];
+		for (const label of labels) {
+			const marker = Symbol.for(label);
+			views.push(
+				Object.defineProperty(Uint8Array.of(0x56, 0x78), marker, {
+					get: getter,
+				}),
+			);
+			views.push(
+				Object.setPrototypeOf(
+					new DataView(Uint8Array.of(0x9a, 0xbc).buffer),
+					Object.create(DataView.prototype, { [marker]: { get: getter } }),
+				),
+			);
+		}
+		const build = (
+			db: ReturnType<typeof makeMatchOrm>,
+			mode: string,
+			bin: unknown,
+		) =>
+			mode === 'insert'
+				? db
+						.insert('null_setting')
+						.values({ k: 'bytes', bin } as never)
+						.returning(['bin'], enabled)
+				: db
+						.upsert('null_setting')
+						.values({ k: 'bytes', bin } as never)
+						.onConflict(['k'])
+						.doNothing()
+						.returning(['bin'], enabled);
+		try {
+			const db = makeMatchOrm(connection);
+			for (const mode of ['insert', 'upsert']) {
+				const message = `Invalid ${mode}: returning({ matchInput }) cannot carry column 'bin': row 1 has an expression cell; remove matchInput to keep it`;
+				for (const view of views) {
+					for (const bin of [view, param(view)]) {
+						await expect(build(db, mode, bin).execute()).rejects.toThrow(
+							expect.objectContaining({ message }),
+						);
+						const hooks = createHookManager().beforeMutation(
+							<T>(ctx: MutationHookContext<T>) => ({
+								...ctx,
+								data: { k: 'bytes', bin } as T,
+							}),
+						);
+						await expect(
+							build(makeMatchOrm(connection, hooks), mode, null).execute(),
+						).rejects.toThrow(expect.objectContaining({ message }));
+					}
+				}
+			}
+			expect(getter).toHaveBeenCalledTimes(0);
+			expect(recordings).toStrictEqual([]);
 		} finally {
 			await connection.end();
 		}

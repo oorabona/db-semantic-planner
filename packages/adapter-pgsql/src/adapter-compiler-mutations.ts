@@ -2058,13 +2058,17 @@ function hasPlainJsonPrototype(value: object, array: boolean): boolean {
 	);
 }
 
-function isOrdinaryMatchObject(value: object): boolean {
+function isOrdinaryMatchObject(
+	value: object,
+	checkSymbolAccessors = true,
+): boolean {
 	for (
 		let source: object | null = value;
 		source !== null;
 		source = Object.getPrototypeOf(source)
 	) {
 		if (isProxy(source)) return false;
+		if (!checkSymbolAccessors) continue;
 		for (const key of Object.getOwnPropertySymbols(source)) {
 			const descriptor = Object.getOwnPropertyDescriptor(source, key);
 			if (descriptor !== undefined && !Object.hasOwn(descriptor, 'value'))
@@ -2075,7 +2079,8 @@ function isOrdinaryMatchObject(value: object): boolean {
 }
 
 function jsonCaptureFrame(source: object): JsonCaptureFrame | undefined {
-	if (!isOrdinaryMatchObject(source)) return undefined;
+	if (ArrayBuffer.isView(source) || !isOrdinaryMatchObject(source))
+		return undefined;
 	const array = Array.isArray(source);
 	if (
 		!hasPlainJsonPrototype(source, array) ||
@@ -2195,8 +2200,11 @@ function matchInputCell(
 ): unknown {
 	const value = unwrapMatchInputParam(cell);
 	if (value === null || value === undefined) return null;
-	if (typeof value === 'object' && !ArrayBuffer.isView(value)) {
-		if (!isOrdinaryMatchObject(value))
+	const binary = ArrayBuffer.isView(value);
+	if (typeof value === 'object') {
+		// Native views need only the explicit marker check. Listing all their
+		// own symbols would also walk their numeric indices.
+		if (!isOrdinaryMatchObject(value, !binary))
 			return refuse(
 				transport === 'json'
 					? 'a non-plain JSON cell'
@@ -2217,7 +2225,7 @@ function matchInputCell(
 	}
 	if (Array.isArray(value))
 		return refuse('an array cell outside a JSON column');
-	if (ArrayBuffer.isView(value)) {
+	if (binary) {
 		if (transport !== 'bytea')
 			return refuse('a binary cell outside a bytea column');
 		return matchInputBinary(value) ?? refuse('a cell an array cannot carry');

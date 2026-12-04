@@ -130,9 +130,6 @@ function readInitialProperty(leaf: object, key: PropertyKey): unknown {
 	return descriptor?.value;
 }
 
-const readStoredProperty: ReadProperty = (leaf, key) =>
-	findPropertyDescriptor(leaf, key)?.value;
-
 function isOuterRef(leaf: object, read: ReadProperty = Reflect.get): boolean {
 	return read(leaf, 'kind') === 'ref' && read(leaf, 'outer') === true;
 }
@@ -441,19 +438,14 @@ export function coerceInitialMutationValue(
 
 function expressionKind(
 	leaf: object,
-	outerRefKind?: 'branded-outer-ref',
+	read: ReadProperty = Reflect.get,
+	brandedOuterRef = false,
 ): string | undefined {
-	const read =
-		outerRefKind === 'branded-outer-ref' ? readStoredProperty : Reflect.get;
 	if (isBrandedExpression(leaf, read)) return 'an expression';
 	if (hasColumnRefBrand(leaf, read)) return 'a ColumnRef';
 	if (hasSubqueryExpressionBrand(leaf, read)) return 'a SubqueryExpression';
 	if (REF_BRAND in leaf) return 'ref()';
-	if (
-		outerRefKind === 'branded-outer-ref'
-			? OUTER_REF_BRAND in leaf
-			: isOuterRef(leaf)
-	)
+	if (brandedOuterRef ? OUTER_REF_BRAND in leaf : isOuterRef(leaf))
 		return 'outerRef()';
 	if (leaf instanceof SubqueryBuilder || isSelectBuilder(leaf, read))
 		return 'a query builder';
@@ -552,13 +544,22 @@ export function refuseTypedFunctionOriginRef(): never {
  */
 export function isValueExpression(leaf: unknown, form?: 'explicit'): boolean {
 	if (typeof leaf !== 'object' || leaf === null) return false;
-	if (form === 'explicit')
+	if (form === 'explicit') {
+		let markerAccessor = false;
+		const readMarker: ReadProperty = (object, key) => {
+			const descriptor = findPropertyDescriptor(object, key);
+			if (descriptor !== undefined && !Object.hasOwn(descriptor, 'value'))
+				markerAccessor = true;
+			return descriptor?.value;
+		};
 		return (
-			expressionKind(leaf, 'branded-outer-ref') !== undefined ||
+			expressionKind(leaf, readMarker, true) !== undefined ||
 			NON_SUBQUERY_BUILDER_BRAND in leaf ||
-			readStoredProperty(leaf, SQL_RAW_MARKER) === true ||
-			leaf instanceof CaseBuilder
+			readMarker(leaf, SQL_RAW_MARKER) === true ||
+			leaf instanceof CaseBuilder ||
+			markerAccessor
 		);
+	}
 	return isBrandedExpression(leaf) || REF_BRAND in leaf || isOuterRef(leaf);
 }
 
