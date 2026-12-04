@@ -487,18 +487,14 @@ export function coerceInitialMutationValue(
 	}
 }
 
-function expressionKind(
-	leaf: object,
-	read: ReadProperty = Reflect.get,
-	brandedOuterRef = false,
-): string | undefined {
-	if (isBrandedExpression(leaf, read)) return 'an expression';
-	if (hasColumnRefBrand(leaf, read)) return 'a ColumnRef';
-	if (hasSubqueryExpressionBrand(leaf, read)) return 'a SubqueryExpression';
+function expressionKind(leaf: object): string | undefined {
+	if (isBrandedExpression(leaf)) return 'an expression';
+	if (hasColumnRefBrand(leaf, Reflect.get)) return 'a ColumnRef';
+	if (hasSubqueryExpressionBrand(leaf, Reflect.get))
+		return 'a SubqueryExpression';
 	if (REF_BRAND in leaf) return 'ref()';
-	if (brandedOuterRef ? OUTER_REF_BRAND in leaf : isOuterRef(leaf))
-		return 'outerRef()';
-	if (leaf instanceof SubqueryBuilder || isSelectBuilder(leaf, read))
+	if (isOuterRef(leaf)) return 'outerRef()';
+	if (leaf instanceof SubqueryBuilder || isSelectBuilder(leaf))
 		return 'a query builder';
 	return undefined;
 }
@@ -592,26 +588,45 @@ export function refuseTypedFunctionOriginRef(): never {
  * `ref()` or an `outerRef()`. Plain values, `null`, arrays, `Date`s and plain
  * objects are not. Matching writes use explicit markers only and also refuse
  * expression builders and SQL markers that may be nested inside data.
+ * When checking a parameter wrapper, its own data expression brand is allowed.
  */
-export function isValueExpression(leaf: unknown, form?: 'explicit'): boolean {
+export function isValueExpression(
+	leaf: unknown,
+	form?: 'explicit' | 'explicit-except-own-brand',
+): boolean {
 	if (typeof leaf !== 'object' || leaf === null) return false;
-	if (form === 'explicit') {
-		let markerAccessor = false;
-		const readMarker: ReadProperty = (object, key) => {
-			const descriptor = findPropertyDescriptor(object, key);
-			if (descriptor !== undefined && !Object.hasOwn(descriptor, 'value'))
-				markerAccessor = true;
-			return descriptor?.value;
-		};
-		return (
-			expressionKind(leaf, readMarker, true) !== undefined ||
-			NON_SUBQUERY_BUILDER_BRAND in leaf ||
-			readMarker(leaf, SQL_RAW_MARKER) === true ||
-			leaf instanceof CaseBuilder ||
+	if (form === undefined)
+		return isBrandedExpression(leaf) || REF_BRAND in leaf || isOuterRef(leaf);
+
+	// Matching callers have already ruled out proxies in the prototype chain.
+	let markerAccessor = false;
+	const readMarker: ReadProperty = (object, key) => {
+		const descriptor = Object.getOwnPropertyDescriptor(object, key);
+		if (descriptor === undefined) return undefined;
+		if (Object.hasOwn(descriptor, 'value')) return descriptor.value;
+		markerAccessor = true;
+		return undefined;
+	};
+	for (
+		let source: object | null = leaf;
+		source !== null;
+		source = Object.getPrototypeOf(source)
+	) {
+		const branded = readMarker(source, EXPRESSION_BRAND) === true;
+		if (
+			(branded && (form !== 'explicit-except-own-brand' || source !== leaf)) ||
+			hasColumnRefBrand(source, readMarker) ||
+			hasSubqueryExpressionBrand(source, readMarker) ||
+			Object.hasOwn(source, REF_BRAND) ||
+			Object.hasOwn(source, OUTER_REF_BRAND) ||
+			Object.hasOwn(source, NON_SUBQUERY_BUILDER_BRAND) ||
+			isSelectBuilder(source, readMarker) ||
+			readMarker(source, SQL_RAW_MARKER) === true ||
 			markerAccessor
-		);
+		)
+			return true;
 	}
-	return isBrandedExpression(leaf) || REF_BRAND in leaf || isOuterRef(leaf);
+	return leaf instanceof SubqueryBuilder || leaf instanceof CaseBuilder;
 }
 
 /**

@@ -1749,36 +1749,40 @@ describe('matchInput', () => {
 			expect(priorHook).toHaveBeenCalledTimes(0);
 			expect(recordings).toStrictEqual([]);
 			for (const [mode, build] of Object.entries(jsonWrites)) {
-				const branch = new AsyncLocalStorage<'ordinary' | 'matching'>();
-				const reads: ('ordinary' | 'matching' | undefined)[] = [];
-				const getter = vi.fn(() => {
-					reads.push(branch.getStore());
-					return 'description';
-				});
-				const doc = Object.defineProperty({ tag: 'kept' }, 'buildIntent', {
-					get: getter,
-				});
-				const parent = build(db, mode, doc);
-				const ordinary = parent.returning(['doc']);
-				const matching = parent.returning(['doc'], enabled);
-				expect(getter).toHaveBeenCalledTimes(0);
-				await Promise.all([
-					expect(
-						branch.run('ordinary', () => ordinary.execute()),
-					).resolves.toStrictEqual([{ doc: { tag: 'kept' } }]),
-					expect(
-						branch.run('matching', () => matching.execute()),
-					).rejects.toThrow(
-						expect.objectContaining({ message: nonPlainJson(mode) }),
-					),
-				]);
-				expect(reads).toStrictEqual(['ordinary', 'ordinary']);
+				for (const accessor of ['buildIntent', 'buildSubqueryIntent']) {
+					const branch = new AsyncLocalStorage<'ordinary' | 'matching'>();
+					const reads: ('ordinary' | 'matching' | undefined)[] = [];
+					const getter = vi.fn(() => {
+						reads.push(branch.getStore());
+						return 'description';
+					});
+					const doc = Object.defineProperty({ tag: 'kept' }, accessor, {
+						get: getter,
+					});
+					const parent = build(db, `${mode}-${accessor}`, doc);
+					const ordinary = parent.returning(['doc']);
+					const matching = parent.returning(['doc'], enabled);
+					expect(getter).toHaveBeenCalledTimes(0);
+					await Promise.all([
+						expect(
+							branch.run('ordinary', () => ordinary.execute()),
+						).resolves.toStrictEqual([{ doc: { tag: 'kept' } }]),
+						expect(
+							branch.run('matching', () => matching.execute()),
+						).rejects.toThrow(
+							expect.objectContaining({ message: nonPlainJson(mode) }),
+						),
+					]);
+					expect(reads).toStrictEqual(['ordinary', 'ordinary']);
+				}
 			}
 			expect(
 				await query(`SELECT k, doc FROM ${scope}.null_setting ORDER BY k`),
 			).toStrictEqual([
-				{ k: 'insert', doc: { tag: 'kept' } },
-				{ k: 'upsert', doc: { tag: 'kept' } },
+				{ k: 'insert-buildIntent', doc: { tag: 'kept' } },
+				{ k: 'insert-buildSubqueryIntent', doc: { tag: 'kept' } },
+				{ k: 'upsert-buildIntent', doc: { tag: 'kept' } },
+				{ k: 'upsert-buildSubqueryIntent', doc: { tag: 'kept' } },
 			]);
 		} finally {
 			await connection.end();
@@ -2124,6 +2128,221 @@ describe('matchInput', () => {
 		}
 	});
 
+	it('carries nested scalar data across JavaScript contexts', async () => {
+		const { connection, recordings } = recordingPool('-c array_nulls=on', true);
+		const foreignArray: number[] = runInNewContext('[1, 2]');
+		const foreignRecord: { kept: boolean } =
+			runInNewContext('({ kept: true })');
+		const foreignScalarValues: unknown[] = runInNewContext('[undefined, NaN]');
+		const foreignSparse: unknown[] = runInNewContext('[, 2]');
+		const foreignSubclass: unknown[] = runInNewContext(
+			'new (class extends Array {})(1, 2)',
+		);
+		const first = { k: 'a', v: param({ nested: foreignArray }) };
+		const denseRows = [
+			first,
+			{ k: 'b', v: param({ nested: foreignRecord }) },
+			{ k: 'c', v: param({ nested: foreignScalarValues }) },
+			{ k: 'd', v: param({ nested: [1, 2] }) },
+			{ k: 'e', v: param({ nested: { kept: true } }) },
+		];
+		const expected = [
+			{ k: 'a', v: '{"nested":[1,2]}' },
+			{ k: 'b', v: '{"nested":{"kept":true}}' },
+			{ k: 'c', v: '{"nested":[null,null]}' },
+			{ k: 'd', v: '{"nested":[1,2]}' },
+			{ k: 'e', v: '{"nested":{"kept":true}}' },
+		];
+		const sparseExpected = [
+			{ k: 'a', v: '{"nested":[1,2]}' },
+			{ k: 'ab', v: null },
+			{ k: 'b', v: '{"nested":{"kept":true}}' },
+			{ k: 'c', v: '{"nested":[null,null]}' },
+			{ k: 'd', v: '{"nested":[1,2]}' },
+			{ k: 'e', v: '{"nested":{"kept":true}}' },
+		];
+		try {
+			const db = makeMatchOrm(connection);
+			const read = `SELECT k, v FROM ${scope}.null_setting ORDER BY k`;
+			for (const mode of ['insert', 'upsert'] as const) {
+				const builder =
+					mode === 'insert'
+						? db.insert('null_setting')
+						: db.upsert('null_setting').onConflict(['k']).doNothing();
+				const dense = builder.values(denseRows).returning(['k', 'v'], enabled);
+				await expect(dense.execute()).resolves.toStrictEqual(expected);
+				expect(await query(read)).toStrictEqual(expected);
+				expect(recordings.map(({ parameters }) => parameters)).toStrictEqual([
+					[
+						['a', 'b', 'c', 'd', 'e'],
+						[
+							'{"nested":[1,2]}',
+							'{"nested":{"kept":true}}',
+							'{"nested":[null,null]}',
+							'{"nested":[1,2]}',
+							'{"nested":{"kept":true}}',
+						],
+						'"insert_match_input"."null_setting"',
+						'id',
+					],
+				]);
+				await query(`TRUNCATE ${scope}.null_setting`);
+				recordings.length = 0;
+				const sparse = builder
+					.values([first, { k: 'ab', v: null }, ...denseRows.slice(1)])
+					.returning(['k', 'v'], enabled);
+				await expect(sparse.execute()).resolves.toStrictEqual(sparseExpected);
+				expect(await query(read)).toStrictEqual(sparseExpected);
+				expect(recordings.map(({ parameters }) => parameters)).toStrictEqual([
+					[
+						['a', 'ab', 'b', 'c', 'd', 'e'],
+						[
+							'{"nested":[1,2]}',
+							'{"nested":{"kept":true}}',
+							'{"nested":[null,null]}',
+							'{"nested":[1,2]}',
+							'{"nested":{"kept":true}}',
+						],
+						[1, 3, 4, 5, 6],
+						'"insert_match_input"."null_setting"',
+						'id',
+					],
+				]);
+				await query(`TRUNCATE ${scope}.null_setting`);
+				recordings.length = 0;
+				for (const value of [
+					param({ nested: foreignSparse }),
+					param({ nested: foreignSubclass }),
+					param(foreignRecord),
+				]) {
+					await expect(
+						builder
+							.values({ k: 'refused', v: value })
+							.returning(['v'], enabled)
+							.execute(),
+					).rejects.toThrow(
+						`Invalid ${mode}: returning({ matchInput }) cannot carry column 'v': row 1 has a cell an array cannot carry; remove matchInput to keep it`,
+					);
+				}
+				await expect(
+					builder
+						.values({ k: 'whole-array', v: param(foreignArray) })
+						.returning(['v'], enabled)
+						.execute(),
+				).rejects.toThrow(
+					`Invalid ${mode}: returning({ matchInput }) cannot carry column 'v': row 1 has an array cell outside a JSON column; remove matchInput to keep it`,
+				);
+				expect(recordings).toStrictEqual([]);
+				expect(await query(read)).toStrictEqual([]);
+			}
+		} finally {
+			await connection.end();
+		}
+	});
+
+	it('validates explicit markers on both sides of the parameter unwrap', async () => {
+		const { connection, recordings } = recordingPool();
+		const rawMarker = Object.getOwnPropertySymbols(rawSql('NULL')).find(
+			(symbol) => symbol.description === 'dbsp:raw-sql',
+		);
+		const expressionMarker = Object.getOwnPropertySymbols(param(null)).find(
+			(symbol) => symbol.description === 'dbsp.expression.v1',
+		);
+		if (!rawMarker || !expressionMarker)
+			throw new Error('Expected the expression helpers to carry their markers');
+		const getter = vi.fn(() => true);
+		const foreign = runInNewContext('({ kept: true })') as { kept: boolean };
+		Object.defineProperty(Object.getPrototypeOf(foreign), expressionMarker, {
+			value: true,
+		});
+		const parameterWithMarker = (where: 'own' | 'inherited' | 'data') => {
+			const wrapper = param({ kept: true });
+			const target =
+				where === 'inherited'
+					? Object.create(Object.getPrototypeOf(wrapper))
+					: wrapper;
+			Object.defineProperty(
+				target,
+				rawMarker,
+				where === 'data' ? { value: true } : { get: getter },
+			);
+			if (where === 'inherited') Object.setPrototypeOf(wrapper, target);
+			return wrapper;
+		};
+		try {
+			const db = makeMatchOrm(connection);
+			for (const [mode, build] of Object.entries(jsonWrites)) {
+				const wrapperMessage = new RegExp(
+					`^Invalid ${mode}: returning\\(\\{ matchInput \\}\\) cannot carry column 'doc': row 1 has (an expression cell|a non-plain JSON cell); remove matchInput to keep it$`,
+				);
+				const initial =
+					mode === 'insert'
+						? db.insert('null_setting')
+						: db.upsert('null_setting').onConflict(['k']).doNothing();
+				for (const where of ['own', 'inherited', 'data'] as const) {
+					const wrapper = parameterWithMarker(where);
+					const row = { k: 'refused', doc: wrapper };
+					for (const pending of [
+						initial.values(row).returning(['doc'], enabled),
+						initial.returning(['doc'], enabled).values(row),
+					]) {
+						expect(() => pending.dump()).toThrow(wrapperMessage);
+						await expect(pending.execute()).rejects.toThrow(wrapperMessage);
+					}
+					const hooked = makeMatchOrm(
+						connection,
+						createHookManager().beforeMutation(
+							<T>(ctx: MutationHookContext<T>) => ({
+								...ctx,
+								data: { k: 'hook-wrapper', doc: wrapper } as T,
+							}),
+						),
+					);
+					await expect(
+						build(hooked, 'hook-original', null)
+							.returning(['doc'], enabled)
+							.execute(),
+					).rejects.toThrow(wrapperMessage);
+				}
+				const expression = `Invalid ${mode}: returning({ matchInput }) cannot carry column 'doc': row 1 has an expression cell; remove matchInput to keep it`;
+				for (const value of [foreign, param(foreign)]) {
+					await expect(
+						build(db, 'marked', value).returning(['doc'], enabled).execute(),
+					).rejects.toThrow(expect.objectContaining({ message: expression }));
+				}
+				await expect(
+					build(db, 'nested', param({ nested: foreign }))
+						.returning(['doc'], enabled)
+						.execute(),
+				).rejects.toThrow(nonPlainJson(mode));
+				await expect(
+					initial
+						.values({ k: 'nested-scalar', v: param({ nested: foreign }) })
+						.returning(['v'], enabled)
+						.execute(),
+				).rejects.toThrow(
+					`Invalid ${mode}: returning({ matchInput }) cannot carry column 'v': row 1 has a cell an array cannot carry; remove matchInput to keep it`,
+				);
+				expect(recordings).toStrictEqual([]);
+				expect(getter).not.toHaveBeenCalled();
+				await expect(
+					build(db, mode, param({ kept: true }))
+						.returning(['doc'], enabled)
+						.execute(),
+				).resolves.toStrictEqual([{ doc: { kept: true } }]);
+				recordings.length = 0;
+			}
+			expect(
+				await query(`SELECT k, doc FROM ${scope}.null_setting ORDER BY k`),
+			).toStrictEqual([
+				{ k: 'insert', doc: { kept: true } },
+				{ k: 'upsert', doc: { kept: true } },
+			]);
+		} finally {
+			await connection.end();
+		}
+	});
+
 	it('refuses native objects with ordinary-looking prototypes before SQL', async () => {
 		const { connection, recordings } = recordingPool();
 		try {
@@ -2349,11 +2568,15 @@ describe('matchInput', () => {
 				await expect(
 					start
 						.values([
-							{ k: `${mode}-whole`, stamp: param(new Instant(0)), v: null },
+							{
+								k: `${mode}-whole`,
+								stamp: param(new Instant('2025-01-02T03:04:05.000Z')),
+								v: null,
+							},
 							{
 								k: `${mode}-nested`,
 								stamp: null,
-								v: param({ a: new Instant(0) }),
+								v: param({ a: new Instant('2025-06-07T08:09:10.000Z') }),
 							},
 						])
 						.returning(['k', 'stamp', 'v'], enabled)
@@ -2361,13 +2584,13 @@ describe('matchInput', () => {
 				).resolves.toStrictEqual([
 					{
 						k: `${mode}-whole`,
-						stamp: new Date('1970-01-01T00:00:00.000Z'),
+						stamp: new Date('2025-01-02T03:04:05.000Z'),
 						v: null,
 					},
 					{
 						k: `${mode}-nested`,
 						stamp: null,
-						v: '{"a":"1970-01-01T00:00:00.000Z"}',
+						v: '{"a":"2025-06-07T08:09:10.000Z"}',
 					},
 				]);
 				recordings.length = 0;
@@ -2401,15 +2624,15 @@ describe('matchInput', () => {
 				{
 					k: 'insert-nested',
 					utc: null,
-					v: '{"a":"1970-01-01T00:00:00.000Z"}',
+					v: '{"a":"2025-06-07T08:09:10.000Z"}',
 				},
-				{ k: 'insert-whole', utc: '1970-01-01 00:00:00', v: null },
+				{ k: 'insert-whole', utc: '2025-01-02 03:04:05', v: null },
 				{
 					k: 'upsert-nested',
 					utc: null,
-					v: '{"a":"1970-01-01T00:00:00.000Z"}',
+					v: '{"a":"2025-06-07T08:09:10.000Z"}',
 				},
-				{ k: 'upsert-whole', utc: '1970-01-01 00:00:00', v: null },
+				{ k: 'upsert-whole', utc: '2025-01-02 03:04:05', v: null },
 			]);
 		} finally {
 			await connection.end();
@@ -3182,6 +3405,9 @@ describe('matchInput', () => {
 		const getter = vi.fn(() => 0);
 		const tag = vi.fn(() => 'DataView');
 		const backingLength = vi.fn(() => 0);
+		const inheritedBuffer = vi.fn(
+			() => Uint8Array.of(0xff, 0xff, 0xde, 0xad, 0xff, 0xff).buffer,
+		);
 		const unusualStorage = Uint8Array.of(0xff, 0x9a, 0xbc, 0xff).buffer;
 		const unusualTypedArray = new Uint8Array(unusualStorage, 1, 2);
 		const unusualDataView = new DataView(unusualStorage, 2, 1);
@@ -3197,13 +3423,17 @@ describe('matchInput', () => {
 		const inherited = Object.setPrototypeOf(
 			new Uint8Array(storage, 2, 1),
 			Object.create(Uint8Array.prototype, {
+				buffer: { get: inheritedBuffer },
 				byteOffset: { get: getter },
 				[Symbol.toStringTag]: { get: tag },
 			}),
 		);
 		const inheritedView = Object.setPrototypeOf(
 			new DataView(storage, 2, 2),
-			Object.create(DataView.prototype, { byteOffset: { get: getter } }),
+			Object.create(DataView.prototype, {
+				buffer: { get: inheritedBuffer },
+				byteOffset: { get: getter },
+			}),
 		);
 		const foreign = runInNewContext(`(() => {
 			const buffer = Uint8Array.of(255,255,86,120,255,255).buffer;
@@ -3326,6 +3556,7 @@ describe('matchInput', () => {
 			}
 			expect(getter).toHaveBeenCalledTimes(0);
 			expect(backingLength).toHaveBeenCalledTimes(0);
+			expect(inheritedBuffer).not.toHaveBeenCalled();
 			expect(tag).toHaveBeenCalledTimes(0);
 		} finally {
 			await connection.end();
@@ -3475,6 +3706,10 @@ describe('matchInput', () => {
 					{
 						rows: [first, last],
 						matching: true,
+						returned: [
+							{ k: 'a', stamp: new Date('2025-01-02T12:00:00.000Z') },
+							{ k: 'c', stamp: new Date('2025-01-03T14:30:00.000Z') },
+						],
 						stored: [
 							{ k: 'a', utc: '2025-01-02 12:00:00' },
 							{ k: 'c', utc: '2025-01-03 14:30:00' },
@@ -3483,6 +3718,11 @@ describe('matchInput', () => {
 					{
 						rows: [first, missing, last],
 						matching: true,
+						returned: [
+							{ k: 'a', stamp: new Date('2025-01-02T12:00:00.000Z') },
+							{ k: 'b', stamp: null },
+							{ k: 'c', stamp: new Date('2025-01-03T14:30:00.000Z') },
+						],
 						stored: [
 							{ k: 'a', utc: '2025-01-02 12:00:00' },
 							{ k: 'b', utc: null },
@@ -3505,12 +3745,8 @@ describe('matchInput', () => {
 						.returning(['k', 'stamp'], { matchInput: fixture.matching });
 					const compiled = mutation.dump();
 					const result = await mutation.execute();
+					if (fixture.returned) expect(result).toStrictEqual(fixture.returned);
 					if (fixture.bound) {
-						expect(result).toStrictEqual([
-							{ k: 'a', stamp: new Date('2025-01-02T12:00:00.000Z') },
-							{ k: 'b', stamp: null },
-							{ k: 'c', stamp: new Date('2025-01-03T14:30:00.000Z') },
-						]);
 						expect(compiled.parameters).toStrictEqual(fixture.bound);
 						expect(recordings).toStrictEqual([
 							{ sql: compiled.sql, parameters: fixture.bound },

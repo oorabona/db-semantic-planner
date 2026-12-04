@@ -148,12 +148,19 @@ and non-finite JSON numbers are refused. Matching uses Node's type predicates
 to refuse detectable native objects such as a Map, a boxed number, or a crypto
 key even when their prototype was changed.
 Matching treats plain JSON documents
-that resemble expressions as data. A non-JSON scalar column can carry a plain
-record using ordinary scalar serialization, including the ISO string for a
-nested local Date and JSON null for a nested array element set to
-`undefined` or `NaN`. A whole local Date is bound using its native time value.
-Unrelated application properties on these dates are left unread. The whole
-cell is still SQL NULL when its value is `null` or `undefined`.
+that resemble expressions as data. Matching validates expression marks on a
+`param()` wrapper before unwrapping it once. It then validates marks on the
+value and its nested data. A competing mark or marker accessor on the wrapper
+causes a refusal before SQL.
+
+A non-JSON scalar column can carry a plain record using ordinary scalar
+serialization. Nested plain records and dense arrays can come from another
+JavaScript context. Nested local Dates become ISO strings, and array elements
+set to `undefined` or `NaN` become JSON null. Matching refuses foreign Dates
+before SQL, both as whole scalar cells and inside scalar records. A whole local
+Date is bound using its native time value. Unrelated application properties on
+these dates are left unread. The whole cell is SQL NULL when its value is
+`null` or `undefined`.
 
 The final `returning()` mode determines how insert and upsert handle ambiguous
 values. Ordinary mode classifies Proxy-backed values, custom accessors and

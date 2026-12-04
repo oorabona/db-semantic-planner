@@ -281,42 +281,65 @@ describe('insert returning matchInput', () => {
 	});
 
 	it('binds nullable typed values and their positions in the exact SQL', () => {
-		const input = [
-			{ k: 'text', n: null },
-			{ k: 'other', n: '2025-01-02 12:00:00' },
-		];
-		const time = withTypeMetadata(
-			{},
-			{ type: 'datetime', originalDbType: 'pg_catalog.timestamptz' },
-		);
-		for (const operation of ['insert', 'upsert'] as const) {
-			const builder =
-				operation === 'insert'
-					? time.insert('t')
-					: time.upsert('t').onConflict(['k']).doNothing();
-			const source = [
-				'FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.text[])) AS dbsp_c0,',
-				'pg_catalog.unnest(ARRAY(SELECT CASE WHEN dbsp_packed1.dbsp_ord IS NULL THEN NULL::pg_catalog.timestamptz ELSE dbsp_packed1.dbsp_c1 END',
-				'FROM (SELECT pg_catalog.generate_series(CAST(1 AS bigint), CAST(2 AS bigint)) AS dbsp_ord) AS dbsp_positions1',
-				'LEFT JOIN (SELECT pg_catalog.unnest(CAST($2 AS pg_catalog.timestamptz[])) AS dbsp_c1, pg_catalog.unnest(CAST($3 AS pg_catalog.int4[])) AS dbsp_ord) AS dbsp_packed1',
-				'ON dbsp_positions1.dbsp_ord OPERATOR(pg_catalog.=) dbsp_packed1.dbsp_ord ORDER BY dbsp_positions1.dbsp_ord)) AS dbsp_c1,',
-				'pg_catalog.generate_series(CAST(1 AS bigint), CAST(2 AS bigint)) AS dbsp_ord',
-				`WHERE CASE WHEN pg_catalog.current_setting('array_nulls') OPERATOR(pg_catalog.=) 'on' THEN true ELSE CAST(pg_catalog.concat('${operation} on t: returning({ matchInput }) requires array_nulls=on for SQL NULL cells') AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS dbsp_input),`,
-			].join(' ');
-			const reserve = reservation(operation, 't', source, '$4', '$5');
-			const expected =
-				operation === 'insert'
-					? `${reserve} ${join} ${countChecks('insert')} ${missingCheck} END) IS NULL`
-					: `${reserve} ON CONFLICT (k) DO NOTHING ${join} ${countChecks('upsert')} END) IS NULL`;
-			const dump = builder.values(input).returning(['id', 'k'], enabled).dump();
-			expect(dump.sql).toBe(expected);
-			expect(dump.parameters).toStrictEqual([
-				['text', 'other'],
-				['2025-01-02 12:00:00'],
-				[2],
-				'"t"',
-				'id',
-			]);
+		const fixtures = [
+			{
+				modelType: 'datetime',
+				cast: 'pg_catalog.timestamptz',
+				input: [
+					{ k: 'text', n: null },
+					{ k: 'other', n: '2025-01-02 12:00:00' },
+				],
+				values: ['2025-01-02 12:00:00'],
+				positions: [2],
+			},
+			{
+				modelType: 'text',
+				cast: 'pg_catalog.bytea',
+				input: [
+					{ k: 'text', n: null },
+					{ k: 'other', n: null },
+				],
+				values: [],
+				positions: [],
+			},
+		] as const;
+		for (const { modelType, cast, input, values, positions } of fixtures) {
+			const database = withTypeMetadata(
+				{},
+				{ type: modelType, originalDbType: cast },
+			);
+			for (const operation of ['insert', 'upsert'] as const) {
+				const builder =
+					operation === 'insert'
+						? database.insert('t')
+						: database.upsert('t').onConflict(['k']).doNothing();
+				const source = [
+					'FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.text[])) AS dbsp_c0,',
+					`pg_catalog.unnest(ARRAY(SELECT CASE WHEN dbsp_packed1.dbsp_ord IS NULL THEN NULL::${cast} ELSE dbsp_packed1.dbsp_c1 END`,
+					'FROM (SELECT pg_catalog.generate_series(CAST(1 AS bigint), CAST(2 AS bigint)) AS dbsp_ord) AS dbsp_positions1',
+					`LEFT JOIN (SELECT pg_catalog.unnest(CAST($2 AS ${cast}[])) AS dbsp_c1, pg_catalog.unnest(CAST($3 AS pg_catalog.int4[])) AS dbsp_ord) AS dbsp_packed1`,
+					'ON dbsp_positions1.dbsp_ord OPERATOR(pg_catalog.=) dbsp_packed1.dbsp_ord ORDER BY dbsp_positions1.dbsp_ord)) AS dbsp_c1,',
+					'pg_catalog.generate_series(CAST(1 AS bigint), CAST(2 AS bigint)) AS dbsp_ord',
+					`WHERE CASE WHEN pg_catalog.current_setting('array_nulls') OPERATOR(pg_catalog.=) 'on' THEN true ELSE CAST(pg_catalog.concat('${operation} on t: returning({ matchInput }) requires array_nulls=on for SQL NULL cells') AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS dbsp_input),`,
+				].join(' ');
+				const reserve = reservation(operation, 't', source, '$4', '$5');
+				const expected =
+					operation === 'insert'
+						? `${reserve} ${join} ${countChecks('insert')} ${missingCheck} END) IS NULL`
+						: `${reserve} ON CONFLICT (k) DO NOTHING ${join} ${countChecks('upsert')} END) IS NULL`;
+				const dump = builder
+					.values(input)
+					.returning(['id', 'k'], enabled)
+					.dump();
+				expect(dump.sql).toBe(expected);
+				expect(dump.parameters).toStrictEqual([
+					['text', 'other'],
+					values,
+					positions,
+					'"t"',
+					'id',
+				]);
+			}
 		}
 
 		const ordinary = insert()

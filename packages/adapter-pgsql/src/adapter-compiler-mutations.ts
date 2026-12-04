@@ -1973,8 +1973,16 @@ function isExpressionLeaf(cell: unknown): boolean {
 }
 
 /** Payload shape alone never identifies an expression in a matching write. */
-function isMatchInputExpression(cell: object): boolean {
-	return isCompiledMutationValue(cell) || isValueExpression(cell, 'explicit');
+function isMatchInputExpression(cell: object, allowOwnBrand = false): boolean {
+	const compiled = findValueDescriptor(cell, COMPILED_MUTATION_VALUE);
+	return (
+		isAccessor(compiled) ||
+		compiled?.value === true ||
+		isValueExpression(
+			cell,
+			allowOwnBrand ? 'explicit-except-own-brand' : 'explicit',
+		)
+	);
 }
 
 /**
@@ -2120,6 +2128,7 @@ const nonRecordBrands = [
 function jsonCaptureFrame(
 	source: object,
 	nativeJson: boolean,
+	nested = false,
 ): JsonCaptureFrame | undefined {
 	if (
 		ArrayBuffer.isView(source) ||
@@ -2129,11 +2138,12 @@ function jsonCaptureFrame(
 		return undefined;
 	const array = Array.isArray(source);
 	const prototype = Object.getPrototypeOf(source);
-	const plain = nativeJson
-		? hasPlainJsonPrototype(source, array)
-		: array
-			? prototype === Array.prototype
-			: prototype === Object.prototype || prototype === null;
+	const plain =
+		nativeJson || nested
+			? hasPlainJsonPrototype(source, array)
+			: array
+				? prototype === Array.prototype
+				: prototype === Object.prototype || prototype === null;
 	if (
 		!plain ||
 		(!array && nonRecordBrands.some((hasBrand) => hasBrand(source))) ||
@@ -2250,7 +2260,7 @@ function captureMatchJson(
 					? nativeDateToISOString.call(child)
 					: null;
 			} else {
-				next = jsonCaptureFrame(child, nativeJson);
+				next = jsonCaptureFrame(child, nativeJson, true);
 				if (next === undefined) return undefined;
 				captured = next.target;
 				copies.set(child, captured);
@@ -2269,25 +2279,26 @@ function captureMatchJson(
 }
 
 function unwrapMatchInputParam(cell: unknown): unknown {
+	if (typeof cell !== 'object' || cell === null || isProxy(cell)) return cell;
+	const brand = Object.getOwnPropertyDescriptor(cell, EXPRESSION_BRAND);
 	if (
-		typeof cell !== 'object' ||
-		cell === null ||
-		isProxy(cell) ||
-		Object.getOwnPropertyDescriptor(cell, EXPRESSION_BRAND)?.value !== true ||
-		!isOrdinaryMatchObject(cell, false)
+		isAccessor(brand) ||
+		brand?.value !== true ||
+		!isOrdinaryMatchObject(cell, false) ||
+		isMatchInputExpression(cell, true)
 	)
 		return cell;
-	const intent: unknown = Object.getOwnPropertyDescriptor(
-		cell,
-		'intent',
-	)?.value;
+	const intentDescriptor = Object.getOwnPropertyDescriptor(cell, 'intent');
+	if (isAccessor(intentDescriptor)) return cell;
+	const intent: unknown = intentDescriptor?.value;
 	if (
 		typeof intent !== 'object' ||
 		intent === null ||
-		!isOrdinaryMatchObject(intent, false) ||
-		Object.getOwnPropertyDescriptor(intent, 'kind')?.value !== 'param'
+		!isOrdinaryMatchObject(intent, false)
 	)
 		return cell;
+	const kind = Object.getOwnPropertyDescriptor(intent, 'kind');
+	if (isAccessor(kind) || kind?.value !== 'param') return cell;
 	const bound = Object.getOwnPropertyDescriptor(intent, 'value');
 	return bound && Object.hasOwn(bound, 'value') ? bound.value : cell;
 }
