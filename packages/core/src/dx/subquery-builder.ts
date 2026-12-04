@@ -18,6 +18,7 @@ import { andWhere } from './builder-utils.js';
 import {
 	coerceColumnName,
 	coerceReference,
+	type ReadProperty,
 	type ReferenceLeaf,
 } from './coerce.js';
 import { isRelationPathColumn } from './column-utils.js';
@@ -399,8 +400,14 @@ export function isSubqueryExpression(
 	return (
 		typeof value === 'object' &&
 		value !== null &&
-		(value as { [SUBQUERY_EXPRESSION_BRAND]?: unknown })[
-			SUBQUERY_EXPRESSION_BRAND
-		] === true
+		hasSubqueryExpressionBrand(value, Reflect.get)
 	);
+}
+
+/** @internal */
+export function hasSubqueryExpressionBrand(
+	value: object,
+	read: ReadProperty,
+): value is SubqueryExpression {
+	return read(value, SUBQUERY_EXPRESSION_BRAND) === true;
 }

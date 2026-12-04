@@ -121,9 +121,14 @@ builder to recompile a matching mutation. The SDK rejects rebuilding it with
 `rebuildCompiledQuery()`.
 
 Input values travel in column arrays. Use scalar cells or `param(v)`. Other
-expressions, array-typed columns, `box`, `geometry`, `geography`, and arrays
-outside JSON columns are refused. PostgreSQL interprets other declared types.
-Binary cells require `bytea`. JSON cells
+expressions, array-typed columns, unqualified and `pg_catalog`-qualified
+`box`, `geometry` and `geography` in any schema, and arrays outside JSON columns
+are refused. PostgreSQL interprets other declared types.
+Matching `bytea` cells accept the raw spans of native `Buffer`, typed-array and
+`DataView` values, including views from another JavaScript context. Use
+`param(view)` when the TypeScript column type represents `bytea` as text. Keep
+the underlying storage and bytes stable until the driver serializes the
+parameter. JSON cells
 accept plain JSON values or JSON text. A JavaScript `null` or `undefined` is
 SQL NULL, while the string `'null'` is JSON null. Accessors, custom serializers,
 and non-finite JSON numbers are refused. Matching treats plain JSON documents

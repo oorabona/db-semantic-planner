@@ -2059,19 +2059,30 @@ function hasPlainJsonPrototype(value: object, array: boolean): boolean {
 }
 
 function isOrdinaryMatchObject(value: object): boolean {
-	return (
-		!isProxy(value) &&
-		!Object.getOwnPropertySymbols(value).some((key) => {
-			const descriptor = Object.getOwnPropertyDescriptor(value, key);
-			return descriptor !== undefined && !Object.hasOwn(descriptor, 'value');
-		})
-	);
+	for (
+		let source: object | null = value;
+		source !== null;
+		source = Object.getPrototypeOf(source)
+	) {
+		if (isProxy(source)) return false;
+		for (const key of Object.getOwnPropertySymbols(source)) {
+			const descriptor = Object.getOwnPropertyDescriptor(source, key);
+			if (descriptor !== undefined && !Object.hasOwn(descriptor, 'value'))
+				return false;
+		}
+	}
+	return true;
 }
 
 function jsonCaptureFrame(source: object): JsonCaptureFrame | undefined {
 	if (!isOrdinaryMatchObject(source)) return undefined;
 	const array = Array.isArray(source);
-	if (!hasPlainJsonPrototype(source, array) || isMatchInputExpression(source))
+	if (
+		!hasPlainJsonPrototype(source, array) ||
+		isMatchInputExpression(source) ||
+		'toJSON' in source ||
+		'toPostgres' in source
+	)
 		return undefined;
 	if (array) {
 		for (let index = 0; index < source.length; index++) {
@@ -2120,7 +2131,6 @@ function captureMatchJson(value: unknown): JsonData | undefined {
 			(Array.isArray(frame.source) && key === 'length')
 		)
 			continue;
-		if (key === 'toJSON' || key === 'toPostgres') return undefined;
 		const descriptor = Object.getOwnPropertyDescriptor(frame.source, key);
 		if (descriptor === undefined || !Object.hasOwn(descriptor, 'value'))
 			return undefined;
@@ -2478,10 +2488,38 @@ function isPlainBinary(cell: ArrayBufferView): boolean {
 	);
 }
 
-/** Use the view's bytes without enumerating its indices or passing overrides to pg. */
+function nativeViewReader<T>(
+	prototype: object,
+	key: PropertyKey,
+): (view: ArrayBufferView) => T {
+	const get = Object.getOwnPropertyDescriptor(prototype, key)?.get;
+	if (get === undefined)
+		throw new Error(`Missing native view accessor '${String(key)}'`);
+	return (view) => Reflect.apply(get, view, []) as T;
+}
+
+function viewReaders(prototype: object) {
+	return {
+		buffer: nativeViewReader<ArrayBufferLike>(prototype, 'buffer'),
+		byteOffset: nativeViewReader<number>(prototype, 'byteOffset'),
+		byteLength: nativeViewReader<number>(prototype, 'byteLength'),
+	};
+}
+
+const typedArrayPrototype = Object.getPrototypeOf(
+	Uint8Array.prototype,
+) as object;
+const typedArrayReaders = viewReaders(typedArrayPrototype);
+const typedArrayName = nativeViewReader<string | undefined>(
+	typedArrayPrototype,
+	Symbol.toStringTag,
+);
+const dataViewReaders = viewReaders(DataView.prototype);
+const typedArrayValues = Uint8Array.prototype.values;
+
+/** Use the view's native span without enumerating its indices or passing overrides to pg. */
 function matchInputBinary(cell: ArrayBufferView): Buffer | undefined {
 	if (
-		!BINARY_PROTOTYPES.includes(Object.getPrototypeOf(cell)) ||
 		Object.hasOwn(cell, 'buffer') ||
 		Object.hasOwn(cell, 'byteOffset') ||
 		Object.hasOwn(cell, 'byteLength') ||
@@ -2489,7 +2527,20 @@ function matchInputBinary(cell: ArrayBufferView): Buffer | undefined {
 		Object.hasOwn(cell, 'length')
 	)
 		return undefined;
-	return Buffer.from(cell.buffer, cell.byteOffset, cell.byteLength);
+	// This native getter returns undefined for a DataView, even across contexts.
+	const dataView = typedArrayName(cell) === undefined;
+	const readers = dataView ? dataViewReaders : typedArrayReaders;
+	try {
+		const length = readers.byteLength(cell);
+		// Typed arrays report zero for both an empty span and an invalid view.
+		// Creating their iterator validates the view without reading any elements.
+		if (!dataView && length === 0) Reflect.apply(typedArrayValues, cell, []);
+		return Buffer.from(readers.buffer(cell), readers.byteOffset(cell), length);
+	} catch (error) {
+		if (error instanceof TypeError || error instanceof RangeError)
+			return undefined;
+		throw error;
+	}
 }
 
 /**

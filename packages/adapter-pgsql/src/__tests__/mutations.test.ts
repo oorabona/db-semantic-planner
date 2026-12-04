@@ -62,6 +62,7 @@ describe('insert returning matchInput', () => {
 		types: {
 			id: sequenceKey,
 			box: { type: 'text', dbType: 'box' },
+			catalogBox: { type: 'text', dbType: 'pg_catalog.box' },
 			geometry: { type: 'text', dbType: 'gis.geometry' },
 			geography: { type: 'text', dbType: 'gis.geography' },
 			array: { type: 'text', dbType: 'text[]' },
@@ -715,6 +716,10 @@ describe('insert returning matchInput', () => {
 				"column 'box': type box uses a non-comma array delimiter",
 			],
 			[
+				{ catalogBox: '(1,2),(3,4)' },
+				"column 'catalogBox': type box uses a non-comma array delimiter",
+			],
+			[
 				{ geometry: 'POINT(1 2)' },
 				"column 'geometry': type geometry uses a non-comma array delimiter",
 			],
@@ -754,6 +759,19 @@ describe('insert returning matchInput', () => {
 				.returning(['id'], enabled)
 				.dump().parameters,
 		).toEqual([[5], '"types"', 'id']);
+		const customBox = withTypeMetadata({ originalDbType: 'app.box' });
+		expect(
+			customBox
+				.insert('t')
+				.values(shortRows)
+				.returning(['id', 'k'], enabled)
+				.dump().sql,
+		).toBe(
+			expectedInsert.replaceAll(
+				'CAST($1 AS pg_catalog.text[])',
+				'CAST($1 AS app.box[])',
+			),
+		);
 	});
 
 	it.each([[[]], [['*']], [['id', '*']]])(

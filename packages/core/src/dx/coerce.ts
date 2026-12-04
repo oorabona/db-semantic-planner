@@ -42,6 +42,7 @@ import { isSqlRaw, SQL_RAW_MARKER } from './filters.js';
 import type { QueryBuilder } from './query-builder-types.js';
 import type { RefDefinition } from './schema.js';
 import {
+	hasSubqueryExpressionBrand,
 	isSubqueryExpression,
 	SubqueryBuilder,
 	SubqueryExpression,
@@ -51,7 +52,7 @@ import {
 	NON_SUBQUERY_BUILDER_BRAND,
 	SELECT_BUILDER_BRAND,
 } from './symbols.js';
-import { type ColumnRef, isColumnRef } from './table-ref.js';
+import { type ColumnRef, hasColumnRefBrand, isColumnRef } from './table-ref.js';
 import type { ExpressionSpec } from './types.js';
 
 /**
@@ -90,7 +91,8 @@ const COMPARISON_VALUE = 'comparison value';
 const NOT_A_SUBQUERY =
 	'this builder is not a subquery; use orm.select(...), subquery(table) or a SubqueryExpression';
 
-type ReadProperty = (object: object, key: PropertyKey) => unknown;
+/** @internal */
+export type ReadProperty = (object: object, key: PropertyKey) => unknown;
 
 function isBrandedExpression(
 	leaf: object,
@@ -106,7 +108,10 @@ function isBrandedExpression(
 const DEFER_INITIAL_ACCESSOR = Symbol();
 
 /** Use the ordinary classifier without invoking getters while the mode is undecided. */
-function readInitialProperty(leaf: object, key: PropertyKey): unknown {
+function findPropertyDescriptor(
+	leaf: object,
+	key: PropertyKey,
+): PropertyDescriptor | undefined {
 	if (!(key in leaf)) return undefined;
 	for (
 		let source: object | null = leaf;
@@ -114,12 +119,19 @@ function readInitialProperty(leaf: object, key: PropertyKey): unknown {
 		source = Object.getPrototypeOf(source)
 	) {
 		const descriptor = Object.getOwnPropertyDescriptor(source, key);
-		if (descriptor === undefined) continue;
-		if (descriptor.get !== undefined) throw DEFER_INITIAL_ACCESSOR;
-		return descriptor.value;
+		if (descriptor !== undefined) return descriptor;
 	}
 	return undefined;
 }
+
+function readInitialProperty(leaf: object, key: PropertyKey): unknown {
+	const descriptor = findPropertyDescriptor(leaf, key);
+	if (descriptor?.get !== undefined) throw DEFER_INITIAL_ACCESSOR;
+	return descriptor?.value;
+}
+
+const readStoredProperty: ReadProperty = (leaf, key) =>
+	findPropertyDescriptor(leaf, key)?.value;
 
 function isOuterRef(leaf: object, read: ReadProperty = Reflect.get): boolean {
 	return read(leaf, 'kind') === 'ref' && read(leaf, 'outer') === true;
@@ -181,8 +193,11 @@ export function toSubqueryExpression(
 	read: ReadProperty = Reflect.get,
 ): SubqueryExpression | undefined {
 	if (typeof leaf !== 'object' || leaf === null) return undefined;
-	if (isSubqueryExpression(leaf)) return leaf;
-	if (leaf instanceof SubqueryBuilder) return leaf.build();
+	if (hasSubqueryExpressionBrand(leaf, read)) return leaf;
+	if (leaf instanceof SubqueryBuilder) {
+		const build = read(leaf, 'build') as typeof leaf.build;
+		return Reflect.apply(build, leaf, []);
+	}
 	if (isSelectBuilder(leaf, read)) {
 		const build = read(
 			leaf,
@@ -377,7 +392,7 @@ export function coerceValue(
 		isOuterRef(leaf, read)
 	)
 		return leaf;
-	if (isColumnRef(leaf))
+	if (hasColumnRefBrand(leaf, read))
 		return new ExpressionRef(coerceReference(leaf, helper, position));
 	const subquery = toSubqueryExpression(leaf, helper, read);
 	if (subquery !== undefined)
@@ -385,7 +400,8 @@ export function coerceValue(
 			kind: 'subquery',
 			query: subquery.intent,
 		} satisfies SubqueryExpressionIntent);
-	if (isSqlRaw(leaf)) return coerceReference(leaf, helper);
+	if (SQL_RAW_MARKER in leaf && read(leaf, SQL_RAW_MARKER) === true)
+		return coerceReference(leaf, helper);
 	if (leaf instanceof CaseBuilder)
 		throw new InvalidOperationError(helper, UNFINISHED_CASE);
 	return leaf;
@@ -410,6 +426,12 @@ export function coerceInitialMutationValue(
 ): unknown {
 	if (typeof leaf !== 'object' || leaf === null) return leaf;
 	try {
+		if (
+			readInitialProperty(leaf, NON_SUBQUERY_BUILDER_BRAND) === true &&
+			!isSelectBuilder(leaf, readInitialProperty) &&
+			!(leaf instanceof SubqueryBuilder)
+		)
+			throw new InvalidOperationError(helper, NOT_A_SUBQUERY);
 		if (readInitialProperty(leaf, SQL_RAW_MARKER) === true) return leaf;
 		return coerceValue(leaf, helper, 'mutation value', readInitialProperty);
 	} catch (error) {
@@ -422,9 +444,11 @@ function expressionKind(
 	leaf: object,
 	outerRefKind?: 'branded-outer-ref',
 ): string | undefined {
-	if (isBrandedExpression(leaf)) return 'an expression';
-	if (isColumnRef(leaf)) return 'a ColumnRef';
-	if (isSubqueryExpression(leaf)) return 'a SubqueryExpression';
+	const read =
+		outerRefKind === 'branded-outer-ref' ? readStoredProperty : Reflect.get;
+	if (isBrandedExpression(leaf, read)) return 'an expression';
+	if (hasColumnRefBrand(leaf, read)) return 'a ColumnRef';
+	if (hasSubqueryExpressionBrand(leaf, read)) return 'a SubqueryExpression';
 	if (REF_BRAND in leaf) return 'ref()';
 	if (
 		outerRefKind === 'branded-outer-ref'
@@ -432,7 +456,8 @@ function expressionKind(
 			: isOuterRef(leaf)
 	)
 		return 'outerRef()';
-	if (isSubqueryLeafBuilder(leaf)) return 'a query builder';
+	if (leaf instanceof SubqueryBuilder || isSelectBuilder(leaf, read))
+		return 'a query builder';
 	return undefined;
 }
 
@@ -532,7 +557,7 @@ export function isValueExpression(leaf: unknown, form?: 'explicit'): boolean {
 		return (
 			expressionKind(leaf, 'branded-outer-ref') !== undefined ||
 			NON_SUBQUERY_BUILDER_BRAND in leaf ||
-			isSqlRaw(leaf) ||
+			readStoredProperty(leaf, SQL_RAW_MARKER) === true ||
 			leaf instanceof CaseBuilder
 		);
 	return isBrandedExpression(leaf) || REF_BRAND in leaf || isOuterRef(leaf);

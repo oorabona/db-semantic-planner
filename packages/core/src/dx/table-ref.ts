@@ -29,6 +29,7 @@
  * @since DX-040
  */
 
+import type { ReadProperty } from './coerce.js';
 import {
 	BRAND,
 	COLUMN_META,
@@ -423,9 +424,16 @@ export function isColumnRef(
 	return (
 		typeof value === 'object' &&
 		value !== null &&
-		BRAND in value &&
-		(value as Record<symbol, unknown>)[BRAND] === 'ColumnRef'
+		hasColumnRefBrand(value, Reflect.get)
 	);
+}
+
+/** @internal */
+export function hasColumnRefBrand(
+	value: object,
+	read: ReadProperty,
+): value is ColumnRef<string, string, unknown> {
+	return BRAND in value && read(value, BRAND) === 'ColumnRef';
 }
 
 /**

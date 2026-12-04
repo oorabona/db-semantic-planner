@@ -162,6 +162,7 @@ describe('matchInput', () => {
 			v: { type: 'text', nullable: true },
 			n: { type: 'integer', nullable: true },
 			doc: { type: 'jsonb', nullable: true },
+			bin: { type: 'text', dbType: 'pg_catalog.bytea', nullable: true },
 		},
 		repeated: { id: serial, ...names },
 		cycling: { id: serial, ...names },
@@ -307,7 +308,7 @@ describe('matchInput', () => {
 			CREATE TABLE ${scope}.json_transport (id serial PRIMARY KEY, k pg_catalog.text UNIQUE, doc pg_catalog.json, converted pg_catalog.jsonb, explicit_doc pg_catalog.jsonb);
 			CREATE TABLE ${scope}.secondary_serial (id serial PRIMARY KEY, small smallserial, standard serial, large bigserial);
 			CREATE TABLE ${scope}.cells (id serial PRIMARY KEY, doc jsonb, big bigint, vc varchar(3), ch character(5), bt bit(3), bin bytea);
-			CREATE TABLE ${scope}.null_setting (id serial PRIMARY KEY, k text UNIQUE, v text, n int, doc jsonb);
+			CREATE TABLE ${scope}.null_setting (id serial PRIMARY KEY, k text UNIQUE, v text, n int, doc jsonb, bin bytea);
 			CREATE TABLE ${scope}.repeated (id serial PRIMARY KEY DEFERRABLE INITIALLY DEFERRED, k text UNIQUE, n integer);
 			CREATE TABLE ${scope}.cycling (id serial PRIMARY KEY, k text UNIQUE, n integer);
 			CREATE TABLE ${scope}.no_sequence (id integer PRIMARY KEY, k text, n integer);
@@ -1165,9 +1166,75 @@ describe('matchInput', () => {
 					.returning(['doc'], enabled)
 					.execute(),
 			).resolves.toStrictEqual([{ doc: { kept: 5 } }]);
+			await expect(
+				jsonUpsert(db, 'direct-record', data)
+					.returning(['doc'], enabled)
+					.execute(),
+			).resolves.toStrictEqual([{ doc: { kept: 5 } }]);
 			expect(
-				await query(`SELECT doc FROM ${scope}.null_setting`),
-			).toStrictEqual([{ doc: { kept: 5 } }]);
+				await query(`SELECT k, doc FROM ${scope}.null_setting ORDER BY k`),
+			).toStrictEqual([
+				{ k: 'direct-record', doc: { kept: 5 } },
+				{ k: 'native-record', doc: { kept: 5 } },
+			]);
+		} finally {
+			await connection.end();
+		}
+	});
+
+	it('refuses own and inherited JSON serializers without evaluating them', async () => {
+		const { connection, recordings } = recordingPool();
+		const db = makeMatchOrm(connection);
+		const getter = vi.fn(() => 'description');
+		const serializer = vi.fn(() => 'unexpected');
+		try {
+			for (const [mode, build] of Object.entries(jsonWrites)) {
+				for (const name of ['toJSON', 'toPostgres']) {
+					const { doc, prototype } = runInNewContext(
+						'({ doc: { tag: "kept" }, prototype: Object.prototype })',
+					);
+					const nested = { child: doc };
+					const valid = build(db, `${mode}-${name}`, nested).returning(
+						['doc'],
+						enabled,
+					);
+					await expect(valid.execute()).resolves.toStrictEqual([
+						{ doc: { child: { tag: 'kept' } } },
+					]);
+					recordings.length = 0;
+					for (const descriptor of [
+						{ value: 0 },
+						{ value: serializer },
+						{ get: getter },
+					]) {
+						Object.defineProperty(prototype, name, {
+							...descriptor,
+							configurable: true,
+						});
+						await expect(
+							build(db, 'inherited', nested)
+								.returning(['doc'], enabled)
+								.execute(),
+						).rejects.toThrow(
+							expect.objectContaining({ message: nonPlainJson(mode) }),
+						);
+						Reflect.deleteProperty(prototype, name);
+						const own = Object.defineProperty(
+							{ tag: 'kept' },
+							name,
+							descriptor,
+						);
+						await expect(
+							build(db, 'own', own).returning(['doc'], enabled).execute(),
+						).rejects.toThrow(
+							expect.objectContaining({ message: nonPlainJson(mode) }),
+						);
+					}
+					expect(recordings).toStrictEqual([]);
+				}
+			}
+			expect(getter).toHaveBeenCalledTimes(0);
+			expect(serializer).toHaveBeenCalledTimes(0);
 		} finally {
 			await connection.end();
 		}
@@ -1232,7 +1299,7 @@ describe('matchInput', () => {
 				for (let index = 0; index < depth; index++) value = { child: value };
 				return value;
 			};
-			const { parameters } = jsonInsert(db, 'deep', nested(2000))
+			const { parameters } = jsonInsert(db, 'deep', nested(3000))
 				.returning(['doc'], enabled)
 				.dump();
 			const [text] = parameters[1] as [string];
@@ -1242,16 +1309,26 @@ describe('matchInput', () => {
 				result = result.child;
 				observedDepth++;
 			}
-			expect(observedDepth).toBe(2000);
+			expect(observedDepth).toBe(3000);
 			expect(result).toStrictEqual({ leaf: 'end' });
-			for (const [mode, build] of Object.entries(jsonWrites)) {
+			const rows = [
+				{ k: 'valid', doc: { keep: true } },
+				{ k: 'oversize', doc: param(nested(20000)) },
+			];
+			const oversized = {
+				insert: db.insert('null_setting').values(rows),
+				upsert: db
+					.upsert('null_setting')
+					.values(rows)
+					.onConflict(['k'])
+					.doNothing(),
+			};
+			for (const [mode, build] of Object.entries(oversized)) {
 				await expect(
-					build(db, 'oversize', nested(20000))
-						.returning(['doc'], enabled)
-						.execute(),
+					build.returning(['doc'], enabled).execute(),
 				).rejects.toThrow(
 					expect.objectContaining({
-						message: `Invalid ${mode}: returning({ matchInput }) cannot carry column 'doc': row 1 has a JSON cell exceeding the runtime serialization limit; remove matchInput to keep it`,
+						message: `Invalid ${mode}: returning({ matchInput }) cannot carry column 'doc': row 2 has a JSON cell exceeding the runtime serialization limit; remove matchInput to keep it`,
 					}),
 				);
 			}
@@ -1278,6 +1355,138 @@ describe('matchInput', () => {
 
 	const notSubquery = (mode: string) =>
 		`Invalid ${mode}: this builder is not a subquery; use orm.select(...), subquery(table) or a SubqueryExpression`;
+
+	it('does not read structural or explicit marker getters on matching JSON cells', async () => {
+		const { connection, recordings } = recordingPool();
+		const db = makeMatchOrm(connection);
+		const markerNames = [
+			'dbsp:subquery-expression',
+			'dbsp:brand',
+			'dbsp.expression.v1',
+		];
+		try {
+			for (const [mode, build] of Object.entries(jsonWrites)) {
+				const disguised = vi.fn(() => 'ref');
+				const invalidBuilder = Object.defineProperties(
+					db.update('null_setting'),
+					{
+						kind: { get: disguised },
+						outer: { value: true },
+					},
+				);
+				expect(() => build(db, 'invalid-builder', invalidBuilder)).toThrow(
+					notSubquery(mode),
+				);
+				expect(disguised).toHaveBeenCalledTimes(0);
+
+				const outer = vi.fn(() => false);
+				const referenceShaped = Object.defineProperty(
+					{ kind: 'ref', tag: 'kept' },
+					'outer',
+					{ get: outer },
+				);
+				const finalMatching = build(db, 'outer', referenceShaped).returning(
+					['doc'],
+					enabled,
+				);
+				expect(outer).toHaveBeenCalledTimes(0);
+				await expect(finalMatching.execute()).rejects.toThrow(
+					expect.objectContaining({ message: nonPlainJson(mode) }),
+				);
+				const row = { k: 'reversed-outer', doc: referenceShaped } as never;
+				const afterReturning =
+					mode === 'insert'
+						? db.insert('null_setting').returning(['doc'], enabled).values(row)
+						: db
+								.upsert('null_setting')
+								.returning(['doc'], enabled)
+								.values(row)
+								.onConflict(['k'])
+								.doNothing();
+				await expect(afterReturning.execute()).rejects.toThrow(
+					expect.objectContaining({ message: nonPlainJson(mode) }),
+				);
+				expect(outer).toHaveBeenCalledTimes(0);
+
+				for (const name of markerNames) {
+					const marker = Symbol.for(name);
+					const getter = vi.fn(() => false);
+					const own = Object.defineProperty({ tag: 'private' }, marker, {
+						get: getter,
+					});
+					const { child, prototype } = runInNewContext(
+						'({ child: { tag: "kept" }, prototype: Object.prototype })',
+					);
+					const valid = build(db, 'foreign-control', { nested: child })
+						.returning(['doc'], enabled)
+						.dump();
+					expect(valid.parameters[1]).toStrictEqual([
+						'{"nested":{"tag":"kept"}}',
+					]);
+					Object.defineProperty(prototype, marker, { get: getter });
+					for (const doc of [
+						own,
+						param(own),
+						child,
+						param({ nested: child }),
+					]) {
+						const pending = build(db, 'marker', doc).returning(
+							['doc'],
+							enabled,
+						);
+						expect(getter).toHaveBeenCalledTimes(0);
+						await expect(pending.execute()).rejects.toThrow(
+							expect.objectContaining({ message: nonPlainJson(mode) }),
+						);
+						expect(getter).toHaveBeenCalledTimes(0);
+					}
+					const hookDb = makeMatchOrm(
+						connection,
+						createHookManager().beforeMutation(
+							<T>(ctx: MutationHookContext<T>) => ({
+								...ctx,
+								data: [
+									{ k: 'marker-hook', doc: param({ nested: child }) },
+								] as T[],
+							}),
+						),
+					);
+					await expect(
+						build(hookDb, 'original', null)
+							.returning(['doc'], enabled)
+							.execute(),
+					).rejects.toThrow(
+						expect.objectContaining({ message: nonPlainJson(mode) }),
+					);
+					expect(getter).toHaveBeenCalledTimes(0);
+				}
+
+				expect(recordings).toStrictEqual([]);
+				const inheritedParam = Object.create(param({ tag: 'unwritten' }));
+				await expect(
+					build(db, 'inherited-param', inheritedParam)
+						.returning(['doc'], enabled)
+						.execute(),
+				).rejects.toThrow(
+					expect.objectContaining({
+						message: `Invalid ${mode}: returning({ matchInput }) cannot carry column 'doc': row 1 has an expression cell; remove matchInput to keep it`,
+					}),
+				);
+				expect(recordings).toStrictEqual([]);
+				const ordinary = build(db, 'ordinary-outer', referenceShaped)
+					.returning(['doc'], enabled)
+					.returning(['doc']);
+				await expect(ordinary.execute()).resolves.toStrictEqual([
+					{ doc: { kind: 'ref', tag: 'kept' } },
+				]);
+				expect(outer).toHaveBeenCalledTimes(3);
+				await query(`TRUNCATE ${scope}.null_setting`);
+				recordings.length = 0;
+			}
+		} finally {
+			await connection.end();
+		}
+	});
 
 	it('decides ambiguous mutation accessors at compilation without changing known builder refusals', async () => {
 		const { connection, recordings } = recordingPool();
@@ -1666,6 +1875,125 @@ describe('matchInput', () => {
 		}
 	});
 
+	it('stores native byte view spans and refuses invalid or replaced spans', async () => {
+		const { connection, recordings } = recordingPool();
+		const db = makeMatchOrm(connection);
+		type Row = { k: string; bin: ReturnType<typeof param> | null };
+		const builds = {
+			insert: (rows: Row[]) =>
+				db.insert('null_setting').values(rows).returning(['k', 'bin'], enabled),
+			upsert: (rows: Row[]) =>
+				db
+					.upsert('null_setting')
+					.values(rows)
+					.onConflict(['k'])
+					.doNothing()
+					.returning(['k', 'bin'], enabled),
+		};
+		const storage = Uint8Array.of(0xff, 0xff, 0x12, 0x34, 0xff, 0xff).buffer;
+		const getter = vi.fn(() => 0);
+		const tag = vi.fn(() => 'DataView');
+		const inherited = Object.setPrototypeOf(
+			new Uint8Array(storage, 2, 1),
+			Object.create(Uint8Array.prototype, {
+				byteOffset: { get: getter },
+				[Symbol.toStringTag]: { get: tag },
+			}),
+		);
+		const foreign = runInNewContext(`(() => {
+			const buffer = Uint8Array.of(255,255,86,120,255,255).buffer;
+			return [new Uint16Array(buffer, 2, 1), new DataView(buffer, 3, 1)];
+		})()`);
+		const rows = [
+			{ k: '01-buffer', bin: param(Buffer.from(storage, 2, 2)) },
+			{ k: '02-wide', bin: param(new Uint16Array(storage, 2, 1)) },
+			{ k: '03-data-view', bin: param(new DataView(storage, 2, 2)) },
+			{ k: '04-foreign-wide', bin: param(foreign[0]) },
+			{ k: '05-foreign-view', bin: param(foreign[1]) },
+			{ k: '06-typed-empty', bin: param(new Uint8Array(storage, 2, 0)) },
+			{ k: '07-view-empty', bin: param(new DataView(storage, 2, 0)) },
+			{ k: '08-inherited-offset', bin: param(inherited) },
+			{ k: '09-raw-view', bin: new DataView(storage, 3, 1) } as unknown as Row,
+		];
+		const expected = [
+			{ k: '01-buffer', bin: Buffer.from([0x12, 0x34]) },
+			{ k: '02-wide', bin: Buffer.from([0x12, 0x34]) },
+			{ k: '03-data-view', bin: Buffer.from([0x12, 0x34]) },
+			{ k: '04-foreign-wide', bin: Buffer.from([0x56, 0x78]) },
+			{ k: '05-foreign-view', bin: Buffer.from([0x78]) },
+			{ k: '06-typed-empty', bin: Buffer.alloc(0) },
+			{ k: '07-view-empty', bin: Buffer.alloc(0) },
+			{ k: '08-inherited-offset', bin: Buffer.from([0x12]) },
+			{ k: '09-raw-view', bin: Buffer.from([0x34]) },
+		];
+		const stored = [
+			{ k: '01-buffer', bin: '1234' },
+			{ k: '02-wide', bin: '1234' },
+			{ k: '03-data-view', bin: '1234' },
+			{ k: '04-foreign-wide', bin: '5678' },
+			{ k: '05-foreign-view', bin: '78' },
+			{ k: '06-typed-empty', bin: '' },
+			{ k: '07-view-empty', bin: '' },
+			{ k: '08-inherited-offset', bin: '12' },
+			{ k: '09-raw-view', bin: '34' },
+		];
+		const stateViews = (detach: boolean) => {
+			const buffer = Reflect.construct(ArrayBuffer, [
+				6,
+				{ maxByteLength: 12 },
+			]) as ArrayBuffer;
+			const invalid = [
+				new Uint16Array(buffer, 2, 1),
+				new DataView(buffer, 2, 2),
+			];
+			if (detach) structuredClone(buffer, { transfer: [buffer] });
+			else Reflect.apply(Reflect.get(buffer, 'resize'), buffer, [1]);
+			return invalid;
+		};
+		const names = ['buffer', 'byteOffset', 'byteLength', 'length', 'toString'];
+		const replaced = names.flatMap((name) => [
+			Object.defineProperty(new Uint16Array(storage, 2, 1), name, {
+				get: getter,
+			}),
+			Object.defineProperty(new DataView(storage, 2, 2), name, { get: getter }),
+		]);
+		try {
+			for (const [mode, build] of Object.entries(builds)) {
+				for (const view of [
+					...replaced,
+					...stateViews(true),
+					...stateViews(false),
+				]) {
+					await expect(
+						build([{ k: 'unwritten', bin: param(view) }]).execute(),
+					).rejects.toThrow(
+						expect.objectContaining({
+							message: `Invalid ${mode}: returning({ matchInput }) cannot carry column 'bin': row 1 has a cell an array cannot carry; remove matchInput to keep it`,
+						}),
+					);
+				}
+			}
+			expect(recordings).toStrictEqual([]);
+			const read = `SELECT k, encode(bin, 'hex') AS bin FROM ${scope}.null_setting ORDER BY k`;
+			for (const build of Object.values(builds)) {
+				await expect(build(rows).execute()).resolves.toStrictEqual(expected);
+				expect(await query(read)).toStrictEqual(stored);
+				await query(`TRUNCATE ${scope}.null_setting`);
+				const empty = { k: '10-sql-null', bin: null };
+				await expect(build([...rows, empty]).execute()).resolves.toStrictEqual([
+					...expected,
+					empty,
+				]);
+				expect(await query(read)).toStrictEqual([...stored, empty]);
+				await query(`TRUNCATE ${scope}.null_setting`);
+			}
+			expect(getter).toHaveBeenCalledTimes(0);
+			expect(tag).toHaveBeenCalledTimes(0);
+		} finally {
+			await connection.end();
+		}
+	});
+
 	it('puts null at a skipped middle input and reports two inserted rows', async () => {
 		await query(`ALTER SEQUENCE ${scope}.t_id_seq RESTART WITH 500;
 			INSERT INTO ${scope}.t (id, k, n) VALUES (100, 'k2', 9)`);
@@ -1944,18 +2272,58 @@ describe('matchInput', () => {
 		await query(
 			`INSERT INTO ${scope}.arbiters (id, k, n) VALUES (100, 'on-n', 99)`,
 		);
-		await expect(
-			orm()
-				.upsert('arbiters')
-				.values({ k: 'different-k', n: 99 })
-				.onConflictConstraint('arbiters_n_key')
-				.doNothing()
-				.returning(selected, enabled)
-				.execute(),
-		).resolves.toStrictEqual([null]);
-		expect(await query(`SELECT id, k, n FROM ${scope}.arbiters`)).toStrictEqual(
-			[{ id: 100, k: 'on-n', n: 99 }],
+		const named = orm()
+			.upsert('arbiters')
+			.values([
+				{ k: 'first', n: 10 },
+				{ k: 'different-k', n: 99 },
+				{ k: 'last', n: 11 },
+			])
+			.onConflictConstraint('arbiters_n_key')
+			.doNothing()
+			.returning(selected, enabled);
+		const unmatched =
+			'(SELECT pg_catalog.count(*) FROM dbsp_inserted WHERE NOT (EXISTS (SELECT 1 FROM dbsp_reserved WHERE dbsp_reserved.dbsp_key OPERATOR(pg_catalog.=) dbsp_inserted.dbsp_returned_key)))';
+		const repeated =
+			'(SELECT pg_catalog.count(*) FROM (SELECT 1 FROM dbsp_inserted GROUP BY dbsp_returned_key HAVING pg_catalog.count(*) OPERATOR(pg_catalog.>) 1) AS dbsp_returned_duplicates)';
+		const repeatedReservations =
+			'(SELECT pg_catalog.count(*) FROM (SELECT 1 FROM dbsp_reserved GROUP BY dbsp_key HAVING pg_catalog.count(*) OPERATOR(pg_catalog.>) 1) AS dbsp_reserved_duplicates)';
+		const dump = named.dump();
+		expect(dump.sql).toBe(
+			[
+				'WITH dbsp_reserved AS (SELECT dbsp_input.dbsp_ord, pg_catalog.nextval((SELECT COALESCE(CAST(dbsp_sequence.dbsp_sequence_name AS pg_catalog.regclass),',
+				"CAST(CAST(pg_catalog.concat('upsert on arbiters: key ''', CAST($4 AS pg_catalog.text), ''' has no sequence on this table; insert through the table that owns it') AS pg_catalog.int4) AS pg_catalog.regclass))",
+				'FROM (SELECT pg_catalog.pg_get_serial_sequence(CAST(CAST($3 AS pg_catalog.regclass) AS pg_catalog.text), $4) AS dbsp_sequence_name) AS dbsp_sequence)) AS dbsp_key, dbsp_input.dbsp_c0, dbsp_input.dbsp_c1',
+				'FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.text[])) AS dbsp_c0, pg_catalog.unnest(CAST($2 AS pg_catalog.int4[])) AS dbsp_c1,',
+				'pg_catalog.unnest(ARRAY(SELECT g FROM pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS pg_catalog.text[])), pg_catalog.cardinality(CAST($2 AS pg_catalog.int4[])))) AS g ORDER BY g)) AS dbsp_ord) AS dbsp_input),',
+				'dbsp_inserted AS (INSERT INTO insert_match_input.arbiters (id, k, n) SELECT dbsp_reserved.dbsp_key, dbsp_reserved.dbsp_c0, dbsp_reserved.dbsp_c1 FROM dbsp_reserved',
+				'ON CONFLICT ON CONSTRAINT arbiters_n_key DO NOTHING RETURNING arbiters.id AS dbsp_returned_key, arbiters.id AS dbsp_r0, arbiters.k AS dbsp_r1, arbiters.n AS dbsp_r2),',
+				'dbsp_matched AS (SELECT dbsp_reserved.dbsp_ord, dbsp_inserted.dbsp_returned_key, dbsp_inserted.dbsp_r0, dbsp_inserted.dbsp_r1, dbsp_inserted.dbsp_r2',
+				'FROM dbsp_reserved FULL JOIN dbsp_inserted ON dbsp_reserved.dbsp_key OPERATOR(pg_catalog.=) dbsp_inserted.dbsp_returned_key)',
+				'SELECT dbsp_matched.dbsp_ord, dbsp_matched.dbsp_returned_key IS NOT NULL AS dbsp_inserted_row, dbsp_matched.dbsp_r0 AS id, dbsp_matched.dbsp_r1 AS k, dbsp_matched.dbsp_r2 AS n FROM dbsp_matched WHERE (SELECT CASE',
+				`WHEN ${unmatched} OPERATOR(pg_catalog.>) 0 THEN CAST(pg_catalog.concat('upsert on arbiters: ', ${unmatched}, ' returned rows match no input row') AS pg_catalog.int4)`,
+				`WHEN ${repeated} OPERATOR(pg_catalog.>) 0 THEN CAST(pg_catalog.concat('upsert on arbiters: ', ${repeated}, ' returned keys repeat') AS pg_catalog.int4)`,
+				`WHEN ${repeatedReservations} OPERATOR(pg_catalog.>) 0 THEN CAST(pg_catalog.concat('upsert on arbiters: ', ${repeatedReservations}, ' reserved keys repeat') AS pg_catalog.int4) END) IS NULL`,
+			].join(' '),
 		);
+		expect(dump.parameters).toStrictEqual([
+			['first', 'different-k', 'last'],
+			[10, 99, 11],
+			'"insert_match_input"."arbiters"',
+			'id',
+		]);
+		await expect(named.execute()).resolves.toStrictEqual([
+			{ id: expect.any(Number), k: 'first', n: 10 },
+			null,
+			{ id: expect.any(Number), k: 'last', n: 11 },
+		]);
+		const readNamed = `SELECT k, n FROM ${scope}.arbiters ORDER BY k`;
+		const stored = [
+			{ k: 'first', n: 10 },
+			{ k: 'last', n: 11 },
+			{ k: 'on-n', n: 99 },
+		];
+		expect(await query(readNamed)).toStrictEqual(stored);
 		await query(`INSERT INTO ${scope}.t (id, k, n) VALUES (100, 'k2', 9)`);
 		const affectedRows: unknown[] = [];
 		const after = createHookManager().afterMutation((ctx) => {
@@ -1991,15 +2359,13 @@ describe('matchInput', () => {
 		await expect(
 			orm()
 				.upsert('arbiters')
-				.values({ n: 10, k: 'fresh' })
+				.values({ n: 12, k: 'fresh' })
 				.onConflictConstraint('arbiters_n_key')
 				.doNothing()
 				.returning(selected, enabled)
 				.execute(),
 		).rejects.toMatchObject({ code: '23505', constraint: 'arbiters_pkey' });
-		expect(await query(`SELECT id, k, n FROM ${scope}.arbiters`)).toStrictEqual(
-			[{ id: 100, k: 'on-n', n: 99 }],
-		);
+		expect(await query(readNamed)).toStrictEqual(stored);
 	});
 
 	it('uses SQL presence with independently decoded key and ordinal fields', async () => {
