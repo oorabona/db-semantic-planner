@@ -17,7 +17,10 @@ import { POSTGRESQL_CAPABILITIES } from '@dbsp/core';
 
 import { type Adapter, createOrm, exists, plan, ref, schema } from '@dbsp/core';
 import type { TransactionOptions } from '@dbsp/types';
-import { projectionlessCompiledQuery } from '@dbsp/types/adapter-sdk';
+import {
+	compiledQueryFromProjection,
+	projectionlessCompiledQuery,
+} from '@dbsp/types/adapter-sdk';
 import type { Pool, PoolClient } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -3841,9 +3844,39 @@ describe('PgAdapter.execute — row transformation', () => {
 		expect(row).toBeDefined();
 		expect(Object.getPrototypeOf(row!)).toBe(Object.prototype);
 		expect(Object.hasOwn(row!, '__proto__')).toBe(true);
-		expect(Object.getOwnPropertyDescriptor(row!, '__proto__')?.value).toEqual({
-			isAdmin: true,
+		expect(Object.getOwnPropertyDescriptor(row!, '__proto__')).toEqual({
+			value: { isAdmin: true },
+			enumerable: true,
+			writable: true,
+			configurable: true,
 		});
+	});
+
+	it('hydrates a returned label renamed to __proto__ as an own data property', async () => {
+		const adapter = createPgAdapter(
+			makePool({ rows: [{ payload: { isAdmin: true }, id: 7 }] }),
+		);
+		const query = compiledQueryFromProjection<Record<string, unknown>>({
+			sql: 'SELECT payload, id FROM records',
+			parameters: [],
+			columnMetadata: new Map(),
+			outputKeyMap: new Map([
+				['payload', '__proto__'],
+				['id', 'recordId'],
+			]),
+		});
+
+		const [row] = await adapter.execute<Record<string, unknown>>(query);
+		expect(row).toBeDefined();
+		expect(Object.getPrototypeOf(row!)).toBe(Object.prototype);
+		expect(Object.keys(row!)).toEqual(['__proto__', 'recordId']);
+		expect(Object.getOwnPropertyDescriptor(row!, '__proto__')).toEqual({
+			value: { isAdmin: true },
+			enumerable: true,
+			writable: true,
+			configurable: true,
+		});
+		expect(row!.recordId).toBe(7);
 	});
 
 	it('refuses compiler aliases that collide after PostgreSQL truncation', () => {
