@@ -39,6 +39,7 @@ import {
 	coerceInitialMutationValue,
 	coerceValue,
 	DeferredMutationValue,
+	isProxyBackedValue,
 	leafKind,
 } from './coerce.js';
 import {
@@ -750,8 +751,11 @@ function writtenValuesOf(intent: MutationIntent): WrittenValues | undefined {
 
 /** A copy of one value cell: plain `{ kind: 'param', value }` cells are new objects. */
 function copyCell(cell: unknown, preserveDescriptors: boolean): unknown {
-	if (cell instanceof DeferredMutationValue)
+	if (preserveDescriptors && isProxyBackedValue(cell)) return cell;
+	if (cell instanceof DeferredMutationValue) {
 		cell = cell.resolve(preserveDescriptors);
+		if (preserveDescriptors && isProxyBackedValue(cell)) return cell;
+	}
 	if (preserveDescriptors && typeof cell === 'object' && cell !== null) {
 		if (ArrayBuffer.isView(cell)) return cell;
 		const prototype = Object.getPrototypeOf(cell);

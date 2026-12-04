@@ -2062,25 +2062,40 @@ function isOrdinaryMatchObject(
 	return true;
 }
 
-function hasScalarSerializer(value: object): boolean {
-	for (const key of ['toJSON', 'toPostgres']) {
-		if (!(key in value)) continue;
-		for (
-			let owner: object | null = value;
-			owner !== null;
-			owner = Object.getPrototypeOf(owner)
-		) {
-			const descriptor = Object.getOwnPropertyDescriptor(owner, key);
-			if (descriptor === undefined) continue;
-			if (
-				!Object.hasOwn(descriptor, 'value') ||
-				typeof descriptor.value === 'function'
-			)
-				return true;
-			break;
-		}
+function findValueDescriptor(
+	value: object,
+	key: PropertyKey,
+): PropertyDescriptor | undefined {
+	for (
+		let source: object | null = value;
+		source !== null;
+		source = Object.getPrototypeOf(source)
+	) {
+		const descriptor = Object.getOwnPropertyDescriptor(source, key);
+		if (descriptor !== undefined) return descriptor;
 	}
-	return false;
+	return undefined;
+}
+
+function isAccessor(descriptor: PropertyDescriptor | undefined): boolean {
+	return descriptor !== undefined && !Object.hasOwn(descriptor, 'value');
+}
+
+function hasJsonDiscriminatorAccessor(value: object): boolean {
+	const kind = findValueDescriptor(value, 'kind');
+	return (
+		isAccessor(kind) ||
+		isAccessor(findValueDescriptor(value, 'buildIntent')) ||
+		isAccessor(findValueDescriptor(value, 'buildSubqueryIntent')) ||
+		(kind?.value === 'ref' && isAccessor(findValueDescriptor(value, 'outer')))
+	);
+}
+
+function hasScalarSerializer(value: object): boolean {
+	return ['toJSON', 'toPostgres'].some((key) => {
+		const descriptor = findValueDescriptor(value, key);
+		return isAccessor(descriptor) || typeof descriptor?.value === 'function';
+	});
 }
 
 function jsonCaptureFrame(
@@ -2100,7 +2115,9 @@ function jsonCaptureFrame(
 		!plain ||
 		isMatchInputExpression(source) ||
 		(nativeJson
-			? 'toJSON' in source || 'toPostgres' in source
+			? 'toJSON' in source ||
+				'toPostgres' in source ||
+				hasJsonDiscriminatorAccessor(source)
 			: hasScalarSerializer(source))
 	)
 		return undefined;
@@ -2129,19 +2146,25 @@ function jsonPrimitive(
 	);
 }
 
-function captureScalarDate(value: object): string | null | undefined {
-	if (
-		!isOrdinaryMatchObject(value) ||
-		isMatchInputExpression(value) ||
-		Reflect.ownKeys(value).length !== 0
-	)
-		return undefined;
+/** Observe Date serialization only through descriptors and the native value. */
+function nativeDateTime(value: object): number | undefined {
+	for (const key of [
+		'toPostgres',
+		'toJSON',
+		'toISOString',
+		'valueOf',
+		Symbol.toPrimitive,
+	]) {
+		const descriptor = findValueDescriptor(value, key);
+		if (
+			isAccessor(descriptor) ||
+			descriptor?.value !== findValueDescriptor(Date.prototype, key)?.value
+		)
+			return undefined;
+	}
 	try {
 		// The intrinsic rejects an object with Date's prototype but no Date value.
-		const time = Date.prototype.getTime.call(value);
-		return Number.isFinite(time)
-			? Date.prototype.toISOString.call(value)
-			: null;
+		return Date.prototype.getTime.call(value);
 	} catch (error) {
 		if (!(error instanceof TypeError)) throw error;
 		return undefined;
@@ -2198,9 +2221,14 @@ function captureMatchJson(
 				!isProxy(child) &&
 				Object.getPrototypeOf(child) === Date.prototype
 			) {
-				const date = captureScalarDate(child);
-				if (date === undefined) return undefined;
-				captured = date;
+				if (
+					!isOrdinaryMatchObject(child, false) ||
+					isMatchInputExpression(child)
+				)
+					return undefined;
+				const time = nativeDateTime(child);
+				if (time === undefined) return undefined;
+				captured = Number.isFinite(time) ? new Date(time).toISOString() : null;
 			} else {
 				next = jsonCaptureFrame(child, nativeJson);
 				if (next === undefined) return undefined;
@@ -2256,9 +2284,16 @@ function matchInputCell(
 		: 'a cell an array cannot carry';
 	const binary = ArrayBuffer.isView(value);
 	if (typeof value === 'object') {
-		// Native views need only the explicit marker check. Listing all their
-		// own symbols would also walk their numeric indices.
-		if (!isOrdinaryMatchObject(value, !binary)) return refuse(notCarried);
+		const canBeDate = !nativeJson && !binary;
+		// Check prototypes before inspecting markers or a native representation.
+		if (!isOrdinaryMatchObject(value, !binary && !canBeDate))
+			return refuse(notCarried);
+		if (canBeDate && value instanceof Date) {
+			if (isMatchInputExpression(value)) return refuse('an expression cell');
+			const time = nativeDateTime(value);
+			return time === undefined ? refuse(notCarried) : new Date(time);
+		}
+		if (canBeDate && !isOrdinaryMatchObject(value)) return refuse(notCarried);
 		if (isMatchInputExpression(value)) return refuse('an expression cell');
 	}
 	if (typeof value === 'string') return value;
@@ -2273,8 +2308,7 @@ function matchInputCell(
 		if (
 			typeof value === 'number' ||
 			typeof value === 'boolean' ||
-			typeof value === 'bigint' ||
-			value instanceof Date
+			typeof value === 'bigint'
 		)
 			return value;
 	}

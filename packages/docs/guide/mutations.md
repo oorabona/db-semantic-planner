@@ -99,6 +99,8 @@ Use a single-column primary key with `autoIncrement: true` or `identity` set
 in a model that describes the target's identity modes. The target must own
 the sequence. A partition whose identity is inherited raises a
 missing-sequence error. Insert through the partitioned parent in that case.
+Without an owned sequence on an eligible target, use the ordinary returning
+form.
 A serial column's default must return its owned sequence's value directly.
 A custom default can produce a different key in an ordinary insert. The
 matching insert still reserves from the owned sequence and raises a
@@ -128,21 +130,23 @@ Matching `bytea` cells accept the raw spans of native `Buffer`, typed-array and
 `DataView` values, including views from another JavaScript context. Use
 `param(view)` when the TypeScript column type represents `bytea` as text. Keep
 the underlying storage and bytes stable until the driver serializes the
-parameter. JSON cells
-accept plain JSON values or JSON text. A JavaScript `null` or `undefined` is
+parameter. JSON cells accept plain JSON values or JSON text. A JavaScript
+`null` or `undefined` is
 SQL NULL, while the string `'null'` is JSON null. Accessors, custom serializers,
 and non-finite JSON numbers are refused. Matching treats plain JSON documents
 that resemble expressions as data. A non-JSON scalar column can carry a plain
 record using ordinary scalar serialization, including the ISO string for a
 nested local Date and JSON null for a nested array element set to
-`undefined` or `NaN`. The whole cell is still SQL NULL when its value is
-`null` or `undefined`.
+`undefined` or `NaN`. A whole local Date is bound using its native time value.
+Unrelated application properties on these dates are left unread. The whole
+cell is still SQL NULL when its value is `null` or `undefined`.
 
 The final `returning()` mode determines how insert and upsert handle ambiguous
-values. Ordinary mode classifies an accessor or callable property named
-`buildIntent` or `buildSubqueryIntent` at compilation, before hooks and SQL.
-Matching mode checks explicit builder identity and validates the data without
-calling those accessors or methods. A known invalid builder still fails at
+values. Ordinary mode classifies Proxy-backed values, custom accessors and
+callable properties named `buildIntent` or `buildSubqueryIntent` at compilation,
+before hooks and SQL. On Node, matching refuses Proxies without invoking their
+traps. It also refuses inherited JSON accessors involved in structural
+classification. A known invalid builder still fails at
 `values()`. If a matching `beforeMutation` hook supplies an invalid builder
 as a cell, continuing from `onHookError` retains the last accepted rows.
 

@@ -58,6 +58,7 @@ describe('insert returning matchInput', () => {
 		identities: {
 			id: { type: 'integer', primaryKey: true },
 			ticket: 'integer',
+			k: { type: 'text', unique: true },
 		},
 		types: {
 			id: sequenceKey,
@@ -92,10 +93,9 @@ describe('insert returning matchInput', () => {
 	const identities = tables.get('identities') as TableIR;
 	tables.set('identities', {
 		...identities,
-		columns: identities.columns.map((column) => ({
-			...column,
-			identity: 'always',
-		})),
+		columns: identities.columns.map((column) =>
+			column.name === 'k' ? column : { ...column, identity: 'always' },
+		),
 	});
 	const model = new ModelIRImpl(tables, new Map(database.model.relations));
 	const orm = createOrm({
@@ -898,15 +898,18 @@ describe('insert returning matchInput', () => {
 	});
 
 	it('refuses values for another ALWAYS identity when overriding the key', () => {
-		expect(() =>
-			orm
-				.insert('identities')
-				.values({ ticket: 5 } as never)
-				.returning(['id'], enabled)
-				.dump(),
-		).toThrow(
-			"Invalid insert: returning({ matchInput }) cannot be used when a row sets the generated column 'ticket', which OVERRIDING SYSTEM VALUE would let through",
-		);
+		const insert = orm.insert('identities');
+		const upsert = orm.upsert('identities').onConflict(['k']).doNothing();
+		for (const [mode, builder] of Object.entries({ insert, upsert })) {
+			expect(() =>
+				builder
+					.values({ k: 'given', ticket: 5 })
+					.returning(['id'], enabled)
+					.dump(),
+			).toThrow(
+				`Invalid ${mode}: returning({ matchInput }) cannot be used when a row sets the generated column 'ticket', which OVERRIDING SYSTEM VALUE would let through`,
+			);
+		}
 	});
 });
 

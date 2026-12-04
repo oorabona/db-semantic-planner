@@ -55,7 +55,7 @@ describe('matchInput execution results', () => {
 		const pool = {
 			...createMockPool(),
 			query: vi.fn(async () => ({
-				rows,
+				rows: rows.map((row) => ({ ...row })),
 				rowCount: rows.length,
 				command: 'SELECT',
 				fields: [],

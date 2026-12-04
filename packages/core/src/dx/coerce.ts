@@ -22,6 +22,7 @@
  * `outerRef()` or a `sql()` marker as a parameter value.
  */
 
+import { isProxy } from 'node:util/types';
 import { EXPRESSION_BRAND, NotYetSupportedError, REF_BRAND } from '@dbsp/types';
 import { OUTER_REF_BRAND } from '@dbsp/types/internal';
 import type {
@@ -106,6 +107,20 @@ function isBrandedExpression(
 }
 
 const DEFER_INITIAL_MUTATION_VALUE = Symbol();
+
+/** Detect a Proxy before reflecting on it or following its prototype. */
+export function isProxyBackedValue(leaf: unknown): boolean {
+	if (leaf === null || (typeof leaf !== 'object' && typeof leaf !== 'function'))
+		return false;
+	for (
+		let value: object | null = leaf;
+		value !== null;
+		value = Object.getPrototypeOf(value)
+	) {
+		if (isProxy(value)) return true;
+	}
+	return false;
+}
 
 /** Use the ordinary classifier without invoking getters while the mode is undecided. */
 function findPropertyDescriptor(
@@ -428,6 +443,7 @@ export function assertValidMarkedMutationBuilder(
 	if (
 		typeof leaf === 'object' &&
 		leaf !== null &&
+		!isProxyBackedValue(leaf) &&
 		read(leaf, NON_SUBQUERY_BUILDER_BRAND) === true &&
 		!isSelectBuilder(leaf, read) &&
 		!(leaf instanceof SubqueryBuilder)
@@ -440,6 +456,7 @@ export function coerceInitialMutationValue(
 	helper: string,
 ): unknown {
 	if (typeof leaf !== 'object' || leaf === null) return leaf;
+	if (isProxyBackedValue(leaf)) return new DeferredMutationValue(leaf, helper);
 	try {
 		assertValidMarkedMutationBuilder(leaf, helper, readInitialProperty);
 		if (readInitialProperty(leaf, SQL_RAW_MARKER) === true) return leaf;
