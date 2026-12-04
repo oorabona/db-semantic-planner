@@ -2255,18 +2255,17 @@ describe('matchInput', () => {
 		Object.defineProperty(Object.getPrototypeOf(foreign), expressionMarker, {
 			value: true,
 		});
-		const parameterWithMarker = (where: 'own' | 'inherited' | 'data') => {
+		const parameterWithMarker = (inherited: boolean, accessor: boolean) => {
 			const wrapper = param({ kept: true });
-			const target =
-				where === 'inherited'
-					? Object.create(Object.getPrototypeOf(wrapper))
-					: wrapper;
+			const target = inherited
+				? Object.create(Object.getPrototypeOf(wrapper))
+				: wrapper;
 			Object.defineProperty(
 				target,
 				rawMarker,
-				where === 'data' ? { value: true } : { get: getter },
+				accessor ? { get: getter } : { value: true },
 			);
-			if (where === 'inherited') Object.setPrototypeOf(wrapper, target);
+			if (inherited) Object.setPrototypeOf(wrapper, target);
 			return wrapper;
 		};
 		try {
@@ -2279,8 +2278,12 @@ describe('matchInput', () => {
 					mode === 'insert'
 						? db.insert('null_setting')
 						: db.upsert('null_setting').onConflict(['k']).doNothing();
-				for (const where of ['own', 'inherited', 'data'] as const) {
-					const wrapper = parameterWithMarker(where);
+				for (const wrapper of [
+					parameterWithMarker(false, true),
+					parameterWithMarker(true, true),
+					parameterWithMarker(false, false),
+					parameterWithMarker(true, false),
+				]) {
 					const row = { k: 'refused', doc: wrapper };
 					for (const pending of [
 						initial.values(row).returning(['doc'], enabled),
@@ -2325,11 +2328,17 @@ describe('matchInput', () => {
 				);
 				expect(recordings).toStrictEqual([]);
 				expect(getter).not.toHaveBeenCalled();
+				const valid = Object.defineProperty(
+					param({ kept: true }),
+					'description',
+					{
+						get: getter,
+					},
+				);
 				await expect(
-					build(db, mode, param({ kept: true }))
-						.returning(['doc'], enabled)
-						.execute(),
+					build(db, mode, valid).returning(['doc'], enabled).execute(),
 				).resolves.toStrictEqual([{ doc: { kept: true } }]);
+				expect(getter).not.toHaveBeenCalled();
 				recordings.length = 0;
 			}
 			expect(
