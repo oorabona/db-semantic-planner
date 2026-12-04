@@ -749,21 +749,12 @@ function writtenValuesOf(intent: MutationIntent): WrittenValues | undefined {
 	}
 }
 
-/** A copy of one value cell: plain `{ kind: 'param', value }` cells are new objects. */
+/** Keep matching cells shared while copying their row containers. */
 function copyCell(cell: unknown, preserveDescriptors: boolean): unknown {
 	if (preserveDescriptors && isProxyBackedValue(cell)) return cell;
-	if (cell instanceof DeferredMutationValue) {
+	if (cell instanceof DeferredMutationValue)
 		cell = cell.resolve(preserveDescriptors);
-		if (preserveDescriptors && isProxyBackedValue(cell)) return cell;
-	}
-	if (preserveDescriptors && typeof cell === 'object' && cell !== null) {
-		if (ArrayBuffer.isView(cell)) return cell;
-		const prototype = Object.getPrototypeOf(cell);
-		if (prototype === null || prototype === Object.prototype) {
-			// The matching compiler validates accessors and serializers on JSON cells.
-			return Object.create(prototype, Object.getOwnPropertyDescriptors(cell));
-		}
-	}
+	if (preserveDescriptors) return cell;
 	return isPlainParamCell(cell) ? { ...(cell as object) } : cell;
 }
 

@@ -1,4 +1,4 @@
-import { isProxy } from 'node:util/types';
+import { isDate, isProxy } from 'node:util/types';
 import { EXPRESSION_BRAND, REF_BRAND } from '@dbsp/types';
 /**
  * Mutation compilation: INSERT, UPDATE, DELETE, UPSERT.
@@ -2102,7 +2102,11 @@ function jsonCaptureFrame(
 	source: object,
 	nativeJson: boolean,
 ): JsonCaptureFrame | undefined {
-	if (ArrayBuffer.isView(source) || !isOrdinaryMatchObject(source))
+	if (
+		ArrayBuffer.isView(source) ||
+		isDate(source) ||
+		!isOrdinaryMatchObject(source)
+	)
 		return undefined;
 	const array = Array.isArray(source);
 	const prototype = Object.getPrototypeOf(source);
@@ -2146,29 +2150,26 @@ function jsonPrimitive(
 	);
 }
 
+const NativeDate = Date;
+const nativeDatePrototype = NativeDate.prototype;
+const nativeDateGetTime = nativeDatePrototype.getTime;
+const nativeDateToISOString = nativeDatePrototype.toISOString;
+const nativeDateSerializers = [
+	['toPostgres', undefined],
+	['toJSON', nativeDatePrototype.toJSON],
+	['toISOString', nativeDateToISOString],
+	['valueOf', nativeDatePrototype.valueOf],
+	[Symbol.toPrimitive, nativeDatePrototype[Symbol.toPrimitive]],
+] as const;
+
 /** Observe Date serialization only through descriptors and the native value. */
-function nativeDateTime(value: object): number | undefined {
-	for (const key of [
-		'toPostgres',
-		'toJSON',
-		'toISOString',
-		'valueOf',
-		Symbol.toPrimitive,
-	]) {
+function nativeDateTime(value: Date): number | undefined {
+	for (const [key, intrinsic] of nativeDateSerializers) {
 		const descriptor = findValueDescriptor(value, key);
-		if (
-			isAccessor(descriptor) ||
-			descriptor?.value !== findValueDescriptor(Date.prototype, key)?.value
-		)
+		if (isAccessor(descriptor) || descriptor?.value !== intrinsic)
 			return undefined;
 	}
-	try {
-		// The intrinsic rejects an object with Date's prototype but no Date value.
-		return Date.prototype.getTime.call(value);
-	} catch (error) {
-		if (!(error instanceof TypeError)) throw error;
-		return undefined;
-	}
+	return nativeDateGetTime.call(value);
 }
 
 /** Capture values from descriptors. Serialization uses only the captured data. */
@@ -2218,8 +2219,8 @@ function captureMatchJson(
 				captured = prior;
 			} else if (
 				!nativeJson &&
-				!isProxy(child) &&
-				Object.getPrototypeOf(child) === Date.prototype
+				isDate(child) &&
+				Object.getPrototypeOf(child) === nativeDatePrototype
 			) {
 				if (
 					!isOrdinaryMatchObject(child, false) ||
@@ -2228,7 +2229,9 @@ function captureMatchJson(
 					return undefined;
 				const time = nativeDateTime(child);
 				if (time === undefined) return undefined;
-				captured = Number.isFinite(time) ? new Date(time).toISOString() : null;
+				captured = Number.isFinite(time)
+					? nativeDateToISOString.call(child)
+					: null;
 			} else {
 				next = jsonCaptureFrame(child, nativeJson);
 				if (next === undefined) return undefined;
@@ -2253,7 +2256,8 @@ function unwrapMatchInputParam(cell: unknown): unknown {
 		typeof cell !== 'object' ||
 		cell === null ||
 		isProxy(cell) ||
-		Object.getOwnPropertyDescriptor(cell, EXPRESSION_BRAND)?.value !== true
+		Object.getOwnPropertyDescriptor(cell, EXPRESSION_BRAND)?.value !== true ||
+		!isOrdinaryMatchObject(cell, false)
 	)
 		return cell;
 	const intent: unknown = Object.getOwnPropertyDescriptor(
@@ -2263,7 +2267,7 @@ function unwrapMatchInputParam(cell: unknown): unknown {
 	if (
 		typeof intent !== 'object' ||
 		intent === null ||
-		isProxy(intent) ||
+		!isOrdinaryMatchObject(intent, false) ||
 		Object.getOwnPropertyDescriptor(intent, 'kind')?.value !== 'param'
 	)
 		return cell;
@@ -2284,17 +2288,17 @@ function matchInputCell(
 		: 'a cell an array cannot carry';
 	const binary = ArrayBuffer.isView(value);
 	if (typeof value === 'object') {
-		const canBeDate = !nativeJson && !binary;
+		const date = isDate(value);
 		// Check prototypes before inspecting markers or a native representation.
-		if (!isOrdinaryMatchObject(value, !binary && !canBeDate))
+		if (!isOrdinaryMatchObject(value, !binary && !date))
 			return refuse(notCarried);
-		if (canBeDate && value instanceof Date) {
-			if (isMatchInputExpression(value)) return refuse('an expression cell');
-			const time = nativeDateTime(value);
-			return time === undefined ? refuse(notCarried) : new Date(time);
-		}
-		if (canBeDate && !isOrdinaryMatchObject(value)) return refuse(notCarried);
 		if (isMatchInputExpression(value)) return refuse('an expression cell');
+		if (date) {
+			if (nativeJson || !(value instanceof NativeDate))
+				return refuse(notCarried);
+			const time = nativeDateTime(value);
+			return time === undefined ? refuse(notCarried) : new NativeDate(time);
+		}
 	}
 	if (typeof value === 'string') return value;
 	if (!nativeJson) {
