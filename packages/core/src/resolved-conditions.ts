@@ -709,7 +709,13 @@ export function resolveConditionContext(
 		ranges: readonly ResolvedRange[],
 		enclosing: readonly (readonly ResolvedRange[])[],
 	): ResolvedExpression => {
-		if (subqueryRefusal || mode?.include)
+		if (mode?.include)
+			throw new NotYetSupportedError(
+				'a scalar subquery expression',
+				'include where',
+				1094,
+			);
+		if (subqueryRefusal)
 			throw new Error(
 				"compileExpressionIntent: 'subquery' expression kind requires ctx.compileSubquery to be set. Use asExpr() in .columns(), .orderBy(), HAVING, CASE values or conditions, and FILTER conditions with a query compilation context.",
 			);

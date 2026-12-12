@@ -1,6 +1,10 @@
 import {
+	createOrm,
+	exprRef,
 	plan as nativePlan,
+	op,
 	POSTGRESQL_CAPABILITIES,
+	param,
 	ref,
 	schema,
 } from '@dbsp/core';
@@ -31,6 +35,32 @@ function compile(plan: PlanReport): {
 }
 
 describe('INCLUDE-WHERE-SCOPE-2HOP: 2-hop include WHERE compiled', () => {
+	it('binds a predicate expression on the nested include to its own range', () => {
+		const orm = createOrm({
+			model: compileModel,
+			adapter: createPgCompileOnlyAdapter({ model: compileModel }),
+		});
+		const { sql, params } = orm
+			.select('calls')
+			.columns(['id'])
+			.include('callee', {
+				join: 'inner',
+				include: [
+					{
+						relation: 'file',
+						join: 'inner',
+						where: op('=', exprRef('project_id'), param(42)),
+					},
+				],
+			})
+			.dump();
+
+		expect({ sql, params }).toEqual({
+			sql: 'SELECT calls.id, callee.id AS "callee.id", callee.file_id AS "callee.file_id", callee.id AS __dbsp_presence_callee, file.id AS "callee.file.id", file.project_id AS "callee.file.project_id", file.id AS "__dbsp_presence_callee.file" FROM calls JOIN callees AS callee ON calls.callee_id = callee.id JOIN files AS file ON callee.file_id = file.id WHERE file.project_id = $1',
+			params: [42],
+		});
+	});
+
 	it('where on 2nd-hop include is applied to root query', () => {
 		const plan: PlanReport = nativePlan(
 			{

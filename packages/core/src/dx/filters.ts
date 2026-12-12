@@ -57,7 +57,9 @@ import {
 } from './coerce.js';
 import { getColumnName, pathOrigin } from './column-utils.js';
 import { InvalidOperationError, validateIdentifier } from './errors.js';
+import type { PredicateRef } from './expressions.js';
 import type { QueryBuilder } from './query-builder-types.js';
+import { explicitWhereCondition } from './read-condition.js';
 import type {
 	SubqueryBuilder,
 	SubqueryExpression,
@@ -505,6 +507,21 @@ export function isNotNull(
 // Logical Operators
 // ============================================================================
 
+type LogicalCondition = WhereIntent | PredicateRef;
+type LogicalConditions = LogicalCondition[] | [readonly LogicalCondition[]];
+
+function logicalConditions(
+	conditions: LogicalConditions,
+	operation: 'and' | 'or',
+): WhereIntent[] {
+	const operands =
+		conditions.length === 1 && Array.isArray(conditions[0])
+			? (conditions[0] as readonly LogicalCondition[])
+			: (conditions as LogicalCondition[]);
+	// Copy the input so changing the caller's array cannot change the predicate.
+	return operands.map((operand) => explicitWhereCondition(operand, operation));
+}
+
 /**
  * Logical AND: all conditions must match
  *
@@ -513,18 +530,8 @@ export function isNotNull(
  * @example and(eq('a', 1), gt('b', 2)) → a = 1 AND b > 2
  * @example and([eq('a', 1), gt('b', 2)]) → a = 1 AND b > 2
  */
-export function and(
-	...conditions: WhereIntent[] | [readonly WhereIntent[]]
-): WhereAndIntent {
-	// Handle both variadic and array forms
-	const flatConditions =
-		conditions.length === 1 && Array.isArray(conditions[0])
-			? // Copy the caller's array: a later push into it must not change a
-				// condition (or a builder) already holding it.
-				[...(conditions[0] as readonly WhereIntent[])]
-			: (conditions as WhereIntent[]);
-
-	return { kind: 'and', conditions: flatConditions };
+export function and(...conditions: LogicalConditions): WhereAndIntent {
+	return { kind: 'and', conditions: logicalConditions(conditions, 'and') };
 }
 
 /**
@@ -535,18 +542,8 @@ export function and(
  * @example or(eq('status', 'active'), eq('status', 'pending'))
  * @example or([eq('status', 'active'), eq('status', 'pending')])
  */
-export function or(
-	...conditions: WhereIntent[] | [readonly WhereIntent[]]
-): WhereOrIntent {
-	// Handle both variadic and array forms
-	const flatConditions =
-		conditions.length === 1 && Array.isArray(conditions[0])
-			? // Copy the caller's array: a later push into it must not change a
-				// condition (or a builder) already holding it.
-				[...(conditions[0] as readonly WhereIntent[])]
-			: (conditions as WhereIntent[]);
-
-	return { kind: 'or', conditions: flatConditions };
+export function or(...conditions: LogicalConditions): WhereOrIntent {
+	return { kind: 'or', conditions: logicalConditions(conditions, 'or') };
 }
 
 /**
@@ -554,8 +551,8 @@ export function or(
  *
  * @example not(eq('deleted', true)) → NOT (deleted = true)
  */
-export function not(condition: WhereIntent): WhereNotIntent {
-	return { kind: 'not', condition };
+export function not(condition: LogicalCondition): WhereNotIntent {
+	return { kind: 'not', condition: explicitWhereCondition(condition, 'not') };
 }
 
 // ============================================================================
