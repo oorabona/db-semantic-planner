@@ -543,10 +543,12 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 				's',
 			);
 			expect(() => invoke(builder)).toThrow(message);
-			expectDump(
-				builder,
+			const actual = builder.dump();
+			expect(actual.sql).toBe(
 				`${body} SELECT DISTINCT ON (id) walk.id FROM walk GROUP BY walk.id ORDER BY walk.id ASC`,
 			);
+			expect(actual.params).toEqual([42, 3]);
+			expect(actual.intent.query.groupBy).toEqual(['id']);
 		},
 	);
 

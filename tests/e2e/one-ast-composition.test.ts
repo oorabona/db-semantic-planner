@@ -515,6 +515,7 @@ describe('outer clauses on a recursive caller walk (#1319)', () => {
 	});
 
 	it('AC9 real-db-recursive-distinct: a read started before a builder change keeps its keys', async () => {
+		const { setImmediate } = await import('node:timers/promises');
 		let reportEntry!: (event: 'entered') => void;
 		const entered = new Promise<'entered'>((resolve) => {
 			reportEntry = resolve;
@@ -540,35 +541,39 @@ describe('outer clauses on a recursive caller walk (#1319)', () => {
 			});
 		const walk = await walkFactory(hooks);
 		const builder = walk().columns(['id']).orderBy('id');
-		const pending = builder.all();
-		let settled = false;
-		const finished = pending.then(
-			() => {
-				settled = true;
-				return 'completed before hook';
-			},
-			() => {
-				settled = true;
-				return 'failed before hook';
-			},
-		);
-		try {
-			expect(await Promise.race([entered, finished])).toBe('entered');
-			builder.distinct();
-			expect(settled).toBe(false);
-		} finally {
-			release();
-			await finished;
-		}
-		expect(await pending).toEqual([
-			{ id: 1n },
-			{ id: 3n },
-			{ id: 3n },
-			{ id: 4n },
-			{ id: 4n },
-			{ id: 5n },
-			{ id: 42n },
-		]);
+		await withStatementCount(async (count) => {
+			const pending = builder.all();
+			let settled = false;
+			const finished = pending.then(
+				() => {
+					settled = true;
+					return 'completed before hook';
+				},
+				() => {
+					settled = true;
+					return 'failed before hook';
+				},
+			);
+			try {
+				expect(await Promise.race([entered, finished])).toBe('entered');
+				builder.distinct();
+				await setImmediate();
+				expect(count()).toBe(0);
+				expect(settled).toBe(false);
+			} finally {
+				release();
+				await finished;
+			}
+			expect(await pending).toEqual([
+				{ id: 1n },
+				{ id: 3n },
+				{ id: 3n },
+				{ id: 4n },
+				{ id: 4n },
+				{ id: 5n },
+				{ id: 42n },
+			]);
+		});
 		expect(await builder.all()).toEqual([
 			{ id: 1n },
 			{ id: 3n },
