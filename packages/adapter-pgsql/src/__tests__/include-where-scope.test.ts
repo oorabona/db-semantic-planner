@@ -6,11 +6,11 @@ import {
 	exprRef,
 	fn,
 	fullTextSearch,
-	InvalidOperationError,
 	literal,
 	plan as nativePlan,
 	op,
 	POSTGRESQL_CAPABILITIES,
+	type PredicateExpressionRef,
 	param,
 	ref,
 	schema,
@@ -136,27 +136,59 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 		});
 	});
 
-	it('preserves the qualification of an ordinary condition inside CASE', () => {
+	it('keeps the existing qualifier rule for a standalone intent without a scope', () => {
+		const predicate = op('=', exprRef('users.id'), param(5));
 		const { sql, params } = employeeOrm
 			.select('users')
 			.include('manager', {
 				join: 'left',
-				where: and(
-					op(
-						'=',
-						caseWhen(eq('users.id', 1), exprRef('users.id')).else(literal(0)),
-						param(5),
-					),
-					fn('abs', exprRef('users.id')).eq(6),
-				),
+				where: { kind: 'expression', expr: predicate.intent },
 			})
 			.dump();
 
 		expect({ sql, params }).toEqual({
-			sql: `${employeesJoin} WHERE CASE WHEN manager.id = $1 THEN users.id ELSE 0 END = $2 AND abs(manager.id) = $3`,
-			params: [1, 5, 6],
+			sql: `${employeesJoin} WHERE manager.id = $1`,
+			params: [5],
 		});
 	});
+
+	it.each([
+		[
+			'a comparison with a qualified operand',
+			eq('id', exprRef('users.id')),
+			'manager.id = users.id THEN users.id ELSE 0 END = $1 AND abs(manager.id) = $2',
+			[5, 6],
+		],
+		[
+			'a comparison with a nested function',
+			fn('abs', exprRef('users.id')).eq(1),
+			'abs(users.id) = $1 THEN users.id ELSE 0 END = $2 AND abs(manager.id) = $3',
+			[1, 5, 6],
+		],
+	] as const)(
+		'uses the marked scope for %s inside CASE without changing its sibling',
+		(_name, when, condition, parameters) => {
+			const { sql, params } = employeeOrm
+				.select('users')
+				.include('manager', {
+					join: 'left',
+					where: and(
+						op(
+							'=',
+							caseWhen(when, exprRef('users.id')).else(literal(0)),
+							param(5),
+						),
+						fn('abs', exprRef('users.id')).eq(6),
+					),
+				})
+				.dump();
+
+			expect({ sql, params }).toEqual({
+				sql: `${employeesJoin} WHERE CASE WHEN ${condition}`,
+				params: parameters,
+			});
+		},
+	);
 
 	it('resolves a logical table name to its sole visible include range', () => {
 		const { sql, params } = employeeOrm
@@ -175,19 +207,31 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 	});
 
 	it('reports invisible and ambiguous qualifiers in include predicates', () => {
-		const author = (column: string) =>
+		const author = (where: PredicateExpressionRef) =>
 			employeeOrm.select('posts').include('author', {
 				join: 'left',
-				where: op('=', exprRef(column), param(5)),
+				where,
 			});
-		expect(() => author('audit.id').dump()).toThrow(
-			/^WHERE qualifier 'audit' is not visible in this query\.$/,
-		);
-		expect(() =>
-			author('users.id').include('reviewer', { join: 'left' }).dump(),
-		).toThrow(
-			/^WHERE qualifier 'users' is ambiguous between 'author', 'reviewer'\.$/,
-		);
+		for (const makePredicate of [
+			(column: string) => op('=', exprRef(column), param(5)),
+			(column: string) =>
+				op(
+					'=',
+					caseWhen(eq('id', exprRef(column)), literal(1)).else(literal(0)),
+					literal(1),
+				),
+		]) {
+			expect(() => author(makePredicate('audit.id')).dump()).toThrow(
+				/^WHERE qualifier 'audit' is not visible in this query\.$/,
+			);
+			expect(() =>
+				author(makePredicate('users.id'))
+					.include('reviewer', { join: 'left' })
+					.dump(),
+			).toThrow(
+				/^WHERE qualifier 'users' is ambiguous between 'author', 'reviewer'\.$/,
+			);
+		}
 	});
 
 	it('names include WHERE for invalid direct and nested predicate arguments', () => {
@@ -207,18 +251,68 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 				}),
 		]) {
 			expect(() => include(exprRef('id') as never)).toThrowError(
-				new InvalidOperationError(
-					'include where',
-					'expected a PredicateRef; use unsafeAsPredicate() to assert a deliberate boolean expression',
-				),
+				expect.objectContaining({
+					name: 'InvalidOperationError',
+					message:
+						'Invalid include where: expected a PredicateRef; use unsafeAsPredicate() to assert a deliberate boolean expression',
+				}),
 			);
 			expect(() => include(foreign as never)).toThrowError(
-				new InvalidOperationError(
-					'include where',
-					"predicate belongs to another @dbsp/core copy; reconstruct it with this copy's predicate factories",
-				),
+				expect.objectContaining({
+					name: 'InvalidOperationError',
+					message:
+						"Invalid include where: predicate belongs to another @dbsp/core copy; reconstruct it with this copy's predicate factories",
+				}),
 			);
 		}
+	});
+
+	it('uses the CTE output names and types in include predicates', () => {
+		const db = schema({
+			users: {
+				id: { type: 'integer', primaryKey: true },
+				scoreValue: 'integer',
+				status: { type: 'text', dbType: 'profile_state' },
+				managerId: ref('users', {
+					nullable: true,
+					roles: { parent: 'manager', children: 'reports' },
+				}),
+			},
+			posts: {
+				id: { type: 'integer', primaryKey: true },
+				authorId: ref('users', { as: 'author' }),
+			},
+		});
+		const orm = createOrm({
+			schema: db,
+			adapter: createPgCompileOnlyAdapter({
+				model: db.model,
+				dbCasing: 'snake_case',
+			}),
+		});
+		const { sql, params } = orm
+			.withCte('users')
+			.fromUnnest({
+				id: [5],
+				scoreValue: [8],
+				score_value: [9],
+				status: ['active'],
+			})
+			.query(
+				orm.select('posts').include('author', {
+					join: 'left',
+					where: and(
+						op('=', exprRef('author.scoreValue'), param(8)),
+						eq('author.status', 'active'),
+					),
+				}),
+			)
+			.dump();
+
+		expect({ sql, params }).toEqual({
+			sql: 'WITH users AS (SELECT t.id AS id, t."scoreValue" AS "scoreValue", t.score_value AS score_value, t.status AS status FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[]), CAST($3 AS int4[]), CAST($4 AS text[])) AS t(id, "scoreValue", score_value, status)) SELECT posts.*, author.id AS "author.id", author."scoreValue" AS "author.scoreValue", author.score_value AS "author.score_value", author.status AS "author.status", author.id AS __dbsp_presence_author FROM posts LEFT JOIN users AS author ON posts.author_id = author.id WHERE author."scoreValue" = $5 AND author.status = $6',
+			params: [[5], [8], [9], ['active'], 8, 'active'],
+		});
 	});
 
 	it.each([

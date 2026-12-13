@@ -2405,7 +2405,10 @@ export class PlanCompiler {
 			const predicate = decision.includePredicate;
 			const condition = compileResolvedCondition(
 				predicate.condition,
-				this.createSelectWhereContext(plan),
+				{
+					...this.handlerCtx(),
+					currentAlias: this.selectWhereQualifier(plan),
+				},
 				this.state,
 			);
 			const projection = this.keylessJoinProjections.get(
@@ -2424,18 +2427,12 @@ export class PlanCompiler {
 		return where;
 	}
 
-	private createSelectWhereContext(
-		plan: SimplifiedPlanReport,
-	): HandlerCompilerContext {
-		const ctx = this.createHandlerContext(
-			plan,
-			this.tableIdentifier(plan.rootTable),
+	private selectWhereQualifier(plan: SimplifiedPlanReport): string {
+		return (
+			plan.batchValuesFromAlias ??
+			plan.rootAlias ??
+			this.tableIdentifier(plan.rootTable)
 		);
-		return {
-			...ctx,
-			currentAlias:
-				plan.batchValuesFromAlias ?? ctx.currentAlias ?? plan.rootTable,
-		};
 	}
 
 	private reserveManualJoinAliases(decisions: readonly PlanDecision[]): void {
@@ -2784,9 +2781,13 @@ export class PlanCompiler {
 		let resolvedWherePending = plan.resolvedWhere;
 		const flushRootWhere = () => {
 			if (resolvedWherePending) {
+				const ctx = this.createHandlerContext(
+					plan,
+					this.tableIdentifier(plan.rootTable),
+				);
 				const root = compileResolvedCondition(
 					resolvedWherePending,
-					this.createSelectWhereContext(plan),
+					{ ...ctx, currentAlias: this.selectWhereQualifier(plan) },
 					this.state,
 				);
 				where = where ? andExpr(where, root) : root;

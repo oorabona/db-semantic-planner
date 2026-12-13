@@ -1,7 +1,6 @@
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 import { EXPRESSION_BRAND, type WhereIntent } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
-import { InvalidOperationError } from './errors.js';
 import * as expressions from './expressions.js';
 import {
 	boolFn,
@@ -291,16 +290,16 @@ describe('predicate-branded expression primitives', () => {
 			['recursive where', recursiveWhere],
 		] as const) {
 			expect(() => entryPoint(ref('a') as never)).toThrowError(
-				new InvalidOperationError(
-					operation,
-					'expected a PredicateRef; use unsafeAsPredicate() to assert a deliberate boolean expression',
-				),
+				expect.objectContaining({
+					name: 'InvalidOperationError',
+					message: `Invalid ${operation}: expected a PredicateRef; use unsafeAsPredicate() to assert a deliberate boolean expression`,
+				}),
 			);
 			expect(() => entryPoint(foreignPredicate as never)).toThrowError(
-				new InvalidOperationError(
-					operation,
-					"predicate belongs to another @dbsp/core copy; reconstruct it with this copy's predicate factories",
-				),
+				expect.objectContaining({
+					name: 'InvalidOperationError',
+					message: `Invalid ${operation}: predicate belongs to another @dbsp/core copy; reconstruct it with this copy's predicate factories`,
+				}),
 			);
 		}
 	});
