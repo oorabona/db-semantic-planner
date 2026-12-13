@@ -577,15 +577,17 @@ export function resolveConditionContext(
 		outer: boolean,
 	): ResolvedRange | undefined => {
 		assertQualifierVisible(qualifier, scope);
-		// A range named by the qualifier binds first, the root included (an alias
-		// replaces a table's name, as in SQL); the table-name fallback applies only
-		// when no range of this scope carries that name.
+		// A named range takes precedence in include comparisons. Legacy scopes
+		// first keep any written binding, and marked predicates use visible ranges.
 		const rule = !outer && scope === visible ? includeQualifierScope : 'legacy';
-		const written = writtenQualifiers.get(scope)?.get(qualifier);
 		const exact =
-			(rule === 'legacy' ? written : undefined) ??
+			(rule === 'legacy'
+				? writtenQualifiers.get(scope)?.get(qualifier)
+				: undefined) ??
 			scope.find((r) => r.alias === qualifier) ??
-			(rule === 'alias-first' ? written : undefined);
+			(rule === 'alias-first'
+				? writtenQualifiers.get(scope)?.get(qualifier)
+				: undefined);
 		if (exact) return exact;
 		const candidates = scope.filter((r) => r.table === qualifier);
 		if (candidates.length > 1)

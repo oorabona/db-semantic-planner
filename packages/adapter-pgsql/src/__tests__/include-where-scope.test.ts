@@ -6,6 +6,7 @@ import {
 	exprRef,
 	fn,
 	fullTextSearch,
+	isNull,
 	literal,
 	plan as nativePlan,
 	op,
@@ -98,6 +99,18 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 			'manager.id = users.id',
 			[],
 		],
+		[
+			'a qualified right operand of a function comparison',
+			fn('abs', exprRef('id')).eq(exprRef('users.id')),
+			'abs(manager.id) = users.id',
+			[],
+		],
+		[
+			'a qualified null check',
+			isNull('users.managerId'),
+			'users."managerId" IS NULL',
+			[],
+		],
 	] as const)(
 		'resolves %s to the emitted root rather than the include table name',
 		(_name, where, filter, parameters) => {
@@ -113,33 +126,36 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 		},
 	);
 
-	it('uses a visible manual join alias that spells a nested include table name', () => {
-		const { sql, params } = employeeOrm
-			.select('posts')
-			.columns(['id'])
-			.join('users', {
-				as: 'users',
-				on: eq('posts.reviewerId', exprRef('users.id')),
-			})
-			.include('author', {
-				join: 'left',
-				select: { type: 'fields', fields: ['id'] },
-				include: [
-					{
-						relation: 'manager',
-						join: 'left',
-						select: { type: 'fields', fields: ['id'] },
-						where: eq('users.id', exprRef('id')),
-					},
-				],
-			})
-			.dump();
+	it.each(['users', 'audit'] as const)(
+		'uses the visible manual join %s AS users in a nested include',
+		(table) => {
+			const { sql, params } = employeeOrm
+				.select('posts')
+				.columns(['id'])
+				.join(table, {
+					as: 'users',
+					on: eq('posts.reviewerId', exprRef('users.id')),
+				})
+				.include('author', {
+					join: 'left',
+					select: { type: 'fields', fields: ['id'] },
+					include: [
+						{
+							relation: 'manager',
+							join: 'left',
+							select: { type: 'fields', fields: ['id'] },
+							where: eq('users.id', exprRef('id')),
+						},
+					],
+				})
+				.dump();
 
-		expect({ sql, params }).toEqual({
-			sql: 'SELECT posts.id, author.id AS "author.id", author.id AS __dbsp_presence_author, manager.id AS "author.manager.id", manager.id AS "__dbsp_presence_author.manager" FROM posts JOIN users AS users ON posts."reviewerId" = users.id LEFT JOIN users AS author ON posts."authorId" = author.id LEFT JOIN users AS manager ON author."managerId" = manager.id WHERE users.id = manager.id',
-			params: [],
-		});
-	});
+			expect({ sql, params }).toEqual({
+				sql: `SELECT posts.id, author.id AS "author.id", author.id AS __dbsp_presence_author, manager.id AS "author.manager.id", manager.id AS "__dbsp_presence_author.manager" FROM posts JOIN ${table} AS users ON posts."reviewerId" = users.id LEFT JOIN users AS author ON posts."authorId" = author.id LEFT JOIN users AS manager ON author."managerId" = manager.id WHERE users.id = manager.id`,
+				params: [],
+			});
+		},
+	);
 
 	it.each([
 		[
@@ -303,6 +319,45 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 			sql: 'SELECT posts.id, author.id AS "author.id", author.id AS __dbsp_presence_author, reviewer.id AS "reviewer.id", reviewer.id AS __dbsp_presence_reviewer FROM posts LEFT JOIN users AS author ON posts."authorId" = author.id LEFT JOIN users AS reviewer ON posts."reviewerId" = reviewer.id WHERE author.id = $1',
 			params: [5],
 		});
+	});
+
+	it('uses the logical name of another table joined under one alias', () => {
+		const { sql, params } = employeeOrm
+			.select('posts')
+			.columns(['id'])
+			.join('audit', {
+				as: 'review_log',
+				on: eq('posts.reviewerId', exprRef('review_log.id')),
+			})
+			.include('author', {
+				join: 'left',
+				select: { type: 'fields', fields: ['id'] },
+				where: eq('audit.id', 5),
+			})
+			.dump();
+
+		expect({ sql, params }).toEqual({
+			sql: 'SELECT posts.id, author.id AS "author.id", author.id AS __dbsp_presence_author FROM posts JOIN audit AS review_log ON posts."reviewerId" = review_log.id LEFT JOIN users AS author ON posts."authorId" = author.id WHERE review_log.id = $1',
+			params: [5],
+		});
+	});
+
+	it('rejects the logical name of another table joined under two aliases', () => {
+		const query = employeeOrm
+			.select('posts')
+			.join('audit', {
+				as: 'a1',
+				on: eq('posts.authorId', exprRef('a1.id')),
+			})
+			.join('audit', {
+				as: 'a2',
+				on: eq('posts.reviewerId', exprRef('a2.id')),
+			})
+			.include('author', { join: 'left', where: eq('audit.id', 5) });
+
+		expect(() => query.dump()).toThrow(
+			new Error("WHERE qualifier 'audit' is ambiguous between 'a1', 'a2'."),
+		);
 	});
 
 	it('reports invisible and ambiguous qualifiers in include predicates', () => {
