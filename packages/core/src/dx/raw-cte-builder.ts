@@ -96,6 +96,9 @@ export class RawCteQueryBuilder<TResult = unknown> {
 
 	private outerSelect: SelectWithExpressionsIntent | undefined;
 	private outerWhere: WhereIntent | undefined;
+	private outerDistinct = false;
+	private outerDistinctOn: string[] = [];
+	private readonly outerGroupBy: string[] = [];
 	private outerOrderBy: OrderByIntent[] | undefined;
 	private outerLimit: number | undefined;
 	private outerOffset: number | undefined;
@@ -145,12 +148,27 @@ export class RawCteQueryBuilder<TResult = unknown> {
 		return columnEntry(column, this.cteName);
 	}
 
-	private refuseColumnRef(leaf: unknown, helper: string): void {
+	private refuseColumnRef(
+		leaf: unknown,
+		helper: string,
+		recommendation = 'a column name or an expression',
+	): void {
 		if (typeof leaf === 'object' && leaf !== null && isColumnRef(leaf))
 			throw new InvalidOperationError(
 				helper,
-				`a ColumnRef names a model table; the recursive query reads only '${this.cteName}', so use a column name or an expression`,
+				`a ColumnRef names a model table; the recursive query reads only '${this.cteName}', so use ${recommendation}`,
 			);
+	}
+
+	private outerKey(leaf: unknown, helper: 'distinctOn' | 'groupBy'): string {
+		this.refuseColumnRef(leaf, helper, 'a column name');
+		if (typeof leaf !== 'string' || leaf.length === 0) {
+			throw new InvalidOperationError(
+				helper,
+				'use a column name from the recursive CTE',
+			);
+		}
+		return leaf;
 	}
 
 	/**
@@ -161,6 +179,39 @@ export class RawCteQueryBuilder<TResult = unknown> {
 			this.outerWhere,
 			explicitWhereCondition(condition, 'recursive where'),
 		);
+		return this;
+	}
+
+	/** Deduplicate the projected rows of the outer query. */
+	distinct(): this {
+		this.outerDistinct = true;
+		return this;
+	}
+
+	/** Keep one outer row per key. A non-empty list takes precedence over DISTINCT. */
+	distinctOn(...columns: string[]): this {
+		this.outerDistinctOn = columns.map((column) =>
+			this.outerKey(column, 'distinctOn'),
+		);
+		return this;
+	}
+
+	/** Append columns of the CTE to the outer GROUP BY. */
+	groupBy(columns: readonly string[]): this {
+		if (!Array.isArray(columns)) {
+			throw new InvalidOperationError(
+				'groupBy',
+				'use an array of column names',
+			);
+		}
+		// Validate by index so a hole is refused before any key is appended.
+		const keys = Array.from({ length: columns.length }, (_, index) =>
+			this.outerKey(
+				Object.hasOwn(columns, index) ? columns[index] : undefined,
+				'groupBy',
+			),
+		);
+		this.outerGroupBy.push(...keys);
 		return this;
 	}
 
@@ -205,6 +256,11 @@ export class RawCteQueryBuilder<TResult = unknown> {
 			from: this.cteName,
 			...(this.outerSelect !== undefined && { select: this.outerSelect }),
 			...(this.outerWhere !== undefined && { where: this.outerWhere }),
+			...(this.outerDistinct && { distinct: true }),
+			...(this.outerDistinctOn.length > 0 && {
+				distinctOn: [...this.outerDistinctOn],
+			}),
+			...(this.outerGroupBy.length > 0 && { groupBy: [...this.outerGroupBy] }),
 			...(this.outerOrderBy !== undefined && { orderBy: this.outerOrderBy }),
 			...(this.outerLimit !== undefined && { limit: this.outerLimit }),
 			...(this.outerOffset !== undefined && { offset: this.outerOffset }),

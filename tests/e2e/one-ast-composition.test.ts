@@ -404,3 +404,203 @@ describe('ordering, limiting and offsetting a set operation on PostgreSQL (#271)
 		await expect(query.all()).rejects.toThrow('ORDER BY "int4" is ambiguous');
 	});
 });
+
+describe('outer clauses on a recursive caller walk (#1319)', () => {
+	const graph = schema({
+		symbols: { id: { type: 'bigint', js: 'bigint', primaryKey: true } },
+		calls: {
+			callerId: { type: 'bigint', js: 'bigint', primaryKey: true },
+			calleeId: { type: 'bigint', js: 'bigint', primaryKey: true },
+		},
+	} as const);
+
+	beforeAll(async () => {
+		await execInSchema(
+			SCHEMA,
+			`
+			CREATE TABLE symbols (id bigint PRIMARY KEY);
+			CREATE TABLE calls (
+				caller_id bigint NOT NULL,
+				callee_id bigint NOT NULL,
+				PRIMARY KEY (caller_id, callee_id)
+			);
+			INSERT INTO symbols (id) VALUES (1), (3), (4), (5), (42);
+			INSERT INTO calls (caller_id, callee_id) VALUES
+				(1, 42), (3, 42), (3, 1), (4, 3), (5, 4);
+		`,
+		);
+	});
+
+	async function walkFactory(hooks?: ReturnType<typeof createHookManager>) {
+		const orm = createOrm({
+			schema: graph,
+			adapter: await getTestAdapter(),
+			...(hooks !== undefined && { hooks }),
+		}).withSchema(SCHEMA);
+		return () =>
+			orm.recursive<{ id: bigint; depth?: number }>('walk', {
+				base: orm
+					.select('symbols')
+					.where(eq('id', 42n))
+					.columns(['id', literal(0).as('depth')]),
+				step: orm
+					.select('calls')
+					.join('walk', {
+						as: 'walk',
+						on: eq('calls.calleeId', exprRef('walk.id')),
+					})
+					.columns([
+						'callerId',
+						op('+', exprRef('walk.depth'), literal(1)).as('depth'),
+					]),
+				maxDepth: 3,
+				unionAll: false,
+			});
+	}
+
+	it('AC10 real-db-recursive-distinct: an orm.recursive walk returns each reached id once', async () => {
+		const walk = await walkFactory();
+		expect(await walk().columns(['id']).orderBy('id').all()).toEqual([
+			{ id: 1n },
+			{ id: 3n },
+			{ id: 3n },
+			{ id: 4n },
+			{ id: 4n },
+			{ id: 5n },
+			{ id: 42n },
+		]);
+		expect(await walk().columns(['id']).orderBy('id').distinct().all()).toEqual(
+			[{ id: 1n }, { id: 3n }, { id: 4n }, { id: 5n }, { id: 42n }],
+		);
+		expect(
+			await walk()
+				.columns(['id', 'depth'])
+				.orderBy('id')
+				.orderBy('depth')
+				.distinctOn('id')
+				.all(),
+		).toEqual([
+			{ id: 1n, depth: 1 },
+			{ id: 3n, depth: 1 },
+			{ id: 4n, depth: 2 },
+			{ id: 5n, depth: 3 },
+			{ id: 42n, depth: 0 },
+		]);
+		expect(
+			await walk().columns(['id']).orderBy('id').groupBy(['id']).all(),
+		).toEqual([{ id: 1n }, { id: 3n }, { id: 4n }, { id: 5n }, { id: 42n }]);
+		expect(
+			await walk()
+				.columns(['id'])
+				.orderBy('id')
+				.limit(2)
+				.offset(1)
+				.distinct()
+				.all(),
+		).toEqual([{ id: 3n }, { id: 4n }]);
+	});
+
+	it('AC9 real-db-recursive-distinct: a read started before a builder change keeps its keys', async () => {
+		let reportEntry!: (event: 'entered') => void;
+		const entered = new Promise<'entered'>((resolve) => {
+			reportEntry = resolve;
+		});
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const before: (boolean | undefined)[] = [];
+		const after: (readonly string[] | undefined)[] = [];
+		const hooks = createHookManager()
+			.beforeQuery(async ({ intent }) => {
+				before.push(intent.distinct);
+				reportEntry('entered');
+				await gate;
+			})
+			.afterQuery(({ intent }, rows) => {
+				after.push(intent.distinctOn);
+				return intent.distinctOn && Array.isArray(rows)
+					? (rows.slice(1) as typeof rows)
+					: rows;
+			});
+		const walk = await walkFactory(hooks);
+		const builder = walk().columns(['id']).orderBy('id');
+		const pending = builder.all();
+		let settled = false;
+		const finished = pending.then(
+			() => {
+				settled = true;
+				return 'completed before hook';
+			},
+			() => {
+				settled = true;
+				return 'failed before hook';
+			},
+		);
+		try {
+			expect(await Promise.race([entered, finished])).toBe('entered');
+			builder.distinct();
+			expect(settled).toBe(false);
+		} finally {
+			release();
+			await finished;
+		}
+		expect(await pending).toEqual([
+			{ id: 1n },
+			{ id: 3n },
+			{ id: 3n },
+			{ id: 4n },
+			{ id: 4n },
+			{ id: 5n },
+			{ id: 42n },
+		]);
+		expect(await builder.all()).toEqual([
+			{ id: 1n },
+			{ id: 3n },
+			{ id: 4n },
+			{ id: 5n },
+			{ id: 42n },
+		]);
+		expect(
+			await walk().columns(['id']).orderBy('id').distinctOn('id').execute(),
+		).toEqual([{ id: 3n }, { id: 4n }, { id: 5n }, { id: 42n }]);
+		expect(before).toEqual([undefined, true, undefined]);
+		expect(after).toEqual([undefined, undefined, ['id']]);
+	});
+
+	it('RT4b real-db-recursive-distinct: a refused name does not send the recursive statement', async () => {
+		const { getTestPool } = await import('./testkit/index.js');
+		const { vi } = await import('vitest');
+		const walk = await walkFactory();
+		const withRefusingHook = await walkFactory(
+			createHookManager().beforeQuery(() => {
+				throw new Error('hook refused first');
+			}),
+		);
+		const pool = await getTestPool();
+		// Count calls while still letting the pool send every statement to PostgreSQL.
+		const send = vi.spyOn(pool, 'query');
+		try {
+			const message =
+				"Local relation 'walk' does not project expression column 'nope'.";
+			await expect(
+				walk().columns(['id']).distinctOn('nope').all(),
+			).rejects.toThrow(message);
+			expect(send).toHaveBeenCalledTimes(0);
+			await expect(
+				walk().columns(['id']).groupBy(['nope']).all(),
+			).rejects.toThrow(message);
+			expect(send).toHaveBeenCalledTimes(0);
+			await expect(
+				withRefusingHook().columns(['id']).distinctOn('nope').all(),
+			).rejects.toThrow('hook refused first');
+			expect(send).toHaveBeenCalledTimes(0);
+			expect(
+				await walk().columns(['id']).orderBy('id').distinct().all(),
+			).toEqual([{ id: 1n }, { id: 3n }, { id: 4n }, { id: 5n }, { id: 42n }]);
+			expect(send).toHaveBeenCalledTimes(1);
+		} finally {
+			send.mockRestore();
+		}
+	});
+});
