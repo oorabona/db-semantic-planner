@@ -29,7 +29,7 @@ orm.recursive<TResult>(name: string, options: RecursiveOptions): RawCteQueryBuil
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `base` | `QueryBuilder` | required | Anchor query — the starting rows (e.g. root node) |
-| `step` | `QueryBuilder` | required | Recursive step — must select from `name` (the CTE itself) |
+| `step` | `QueryBuilder` | required | Recursive step that reads `name` (the CTE) in `FROM` or through a join |
 | `maxDepth` | `number` | none | Guard against infinite loops — injects `WHERE <depthColumn> < maxDepth` into the step |
 | `depthColumn` | `string` | `'depth'` | Column name used by the depth guard (only matters when `maxDepth` is set) |
 | `unionAll` | `boolean` | `true` | `true` = `UNION ALL` (keeps duplicates, faster); `false` = `UNION` (deduplicates) |
@@ -224,7 +224,62 @@ FROM reachable_nodes
 
 Note: `UNION ALL` is the default and is faster — it avoids the deduplication pass. Use `UNION` only when you specifically need distinct rows across iterations.
 
-### 4. Dry-run / observability with `.dump()`
+### 4. Find callers through a call edge table
+
+Start at a symbol and follow incoming edges in `calls(caller_id, callee_id)`. Each step reads `calls` and joins the current `walk` on the callee. The step projects the caller and increments its depth. `maxDepth: 3` allows up to three hops from the seed.
+
+```typescript
+import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
+import { createOrm, eq, exprRef, literal, op, schema } from '@dbsp/core';
+
+const callGraph = schema({
+  symbols: {
+    id: { type: 'integer', primaryKey: true },
+  },
+  calls: {
+    callerId: { type: 'integer', primaryKey: true },
+    calleeId: { type: 'integer', primaryKey: true },
+  },
+} as const);
+const orm = createOrm({
+  schema: callGraph,
+  adapter: createPgCompileOnlyAdapter({
+    model: callGraph.model,
+    dbCasing: 'snake_case',
+  }),
+});
+
+const seed = 42;
+const callers = orm
+  .recursive('walk', {
+    base: orm.select('symbols').where(eq('id', seed))
+      .columns(['id', literal(0).as('depth')]),
+    step: orm.select('calls')
+      .join('walk', { on: eq('calls.calleeId', exprRef('walk.id')), as: 'walk' })
+      .columns(['callerId', op('+', exprRef('walk.depth'), literal(1)).as('depth')]),
+    maxDepth: 3,
+    unionAll: false,
+  })
+  .columns(['id'])
+  .dump();
+```
+
+Generated SQL (`$1 = 42`, `$2 = 3`):
+
+```sql
+WITH RECURSIVE walk AS (
+  SELECT symbols.id, 0 AS depth FROM symbols WHERE symbols.id = $1
+  UNION
+  SELECT calls.caller_id, walk.depth + 1 AS depth
+  FROM calls JOIN walk AS walk ON calls.callee_id = walk.id
+  WHERE depth < $2
+)
+SELECT walk.id FROM walk
+```
+
+`UNION` deduplicates whole CTE rows. Here a symbol reached at different depths can appear more than once in the outer `id` projection.
+
+### 5. Dry-run / observability with `.dump()`
 
 Inspect the compiled SQL and parameters without running against the database:
 
@@ -282,8 +337,8 @@ console.log(params); // [7, 20]
   refused without one, because an unqualified `FROM nodes` in the base would read the CTE itself. With
   `orm.withSchema(…)` the base reads `<schema>.nodes`.
 
-- **The step query must select from the CTE name, not the original table.** `step: orm.select('parent_chain')` — not `orm.select('employees')`. Selecting from the wrong table produces a plain self-join, not recursion.
-- **`maxDepth` requires a depth-tracking column in your data.** The guard `WHERE depth < $N` only works if your base and step queries actually carry and increment a `depth` column. The ORM injects the WHERE clause but does not add the column for you. Without a real depth column the guard references a non-existent column and PostgreSQL will error.
+- **The step must read the CTE.** It can use the CTE in `FROM` or join it from another source, as in the call edge example above.
+- **`maxDepth` requires the base and step to project a depth column.** Start at an initial depth in the base and increment it in the step. The ORM adds the `WHERE depth < $N` guard using the depth column in the step's source.
 - **`depthColumn` defaults to `'depth'`** — if your depth column has a different name (e.g. `level`), pass `depthColumn: 'level'` or the generated WHERE will be wrong.
 - **Step WHERE and `maxDepth` are AND-ed, not replaced.** If the step query has its own `.where()`, the depth guard is ANDed into that WHERE as `AND depth < $N`. Parameter numbering is adjusted automatically.
 - **Parameter renumbering is automatic.** Base params are `$1…$N`, step params follow as `$N+1…$M`, and maxDepth (if set) comes last. You do not manage numbering manually.
