@@ -756,6 +756,14 @@ describe('join(batchValuesRef) — identifier validation (GAP-1)', () => {
 });
 
 describe('orm.batchValues output columns', () => {
+	it('rejects an ordinality collision in a one-column batch', () => {
+		expect(() =>
+			orm.batchValues([[42]], ['ord'], ['integer'], { ordinality: true }),
+		).toThrow(
+			/^Invalid batchValues: column 'ord' is reserved when ordinality is enabled$/,
+		);
+	});
+
 	it.each([
 		['ord', 'id'],
 		['id', 'ord'],
@@ -787,6 +795,33 @@ describe('orm.batchValues output columns', () => {
 		},
 	);
 
+	it.each([
+		{
+			label: 'duplicate id without options',
+			columns: ['id', 'id'],
+			options: undefined,
+			message: "Invalid batchValues: duplicate output column 'id'",
+		},
+		{
+			label: 'duplicate score with an alias',
+			columns: ['id', 'score', 'score'],
+			options: { alias: 'batch' },
+			message: "Invalid batchValues: duplicate output column 'score'",
+		},
+		{
+			label: 'duplicate ord without ordinality',
+			columns: ['ord', 'ord'],
+			options: { ordinality: false },
+			message: "Invalid batchValues: duplicate output column 'ord'",
+		},
+	])('reports $label', ({ columns, options, message }) => {
+		const data = columns.map(() => [42]);
+		const types = columns.map(() => 'integer');
+		expect(() => orm.batchValues(data, columns, types, options)).toThrow(
+			expect.objectContaining({ message }),
+		);
+	});
+
 	it.each([undefined, { alias: 'requested' }, { ordinality: false }])(
 		'accepts ord without ordinality (%j)',
 		(options) => {
@@ -809,6 +844,20 @@ describe('orm.batchValues output columns', () => {
 		expect(batch.columns).toEqual(['id', 'ID', 'Ord']);
 	});
 
+	it('validates the copied names rather than reading a column twice', () => {
+		let nextName = 'id';
+		const columns = Object.defineProperty(['id', 'score'], 1, {
+			get() {
+				const name = nextName;
+				nextName = 'score';
+				return name;
+			},
+		});
+		expect(() =>
+			orm.batchValues([[42], [84]], columns, ['integer', 'integer']),
+		).toThrow(/^Invalid batchValues: duplicate output column 'id'$/);
+	});
+
 	it('keeps the validated names when reading a cell mutates the caller names', () => {
 		const columns = ['id', 'score'];
 		const values = Object.defineProperty([84], 0, {
@@ -823,5 +872,28 @@ describe('orm.batchValues output columns', () => {
 		]);
 		expect(columns).toEqual(['id', 'id']);
 		expect(batch.columns).toEqual(['id', 'score']);
+		expect(Object.isFrozen(batch.columns)).toBe(true);
+	});
+
+	it('keeps the copied columns and the validated ordinality option', () => {
+		const columns = ['id', 'ord'];
+		let nextOrdinality = false;
+		const options = Object.defineProperty({}, 'ordinality', {
+			get() {
+				const value = nextOrdinality;
+				nextOrdinality = true;
+				columns.reverse();
+				return value;
+			},
+		});
+		const batch = orm.batchValues(
+			[[42], [84]],
+			columns,
+			['integer', 'integer'],
+			options,
+		);
+		expect(columns).toEqual(['ord', 'id']);
+		expect(batch.columns).toEqual(['id', 'ord']);
+		expect(batch.ordinality).toBe(false);
 	});
 });

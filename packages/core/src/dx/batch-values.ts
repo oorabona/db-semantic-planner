@@ -216,17 +216,10 @@ export function batchValues(
 	// (AS col1, …) AS alias — an unvalidated name could inject SQL.
 	const alias = opts?.alias ?? 'batch';
 	validateIdentifier(alias, 'alias');
-	const ordinality = opts?.ordinality ?? false;
 	const frozenColumns: readonly string[] = Object.freeze([...columns]);
 	const outputNames = new Set<string>();
 	for (const col of frozenColumns) {
 		validateIdentifier(col, 'column');
-		if (ordinality && col === 'ord') {
-			throw new InvalidOperationError(
-				'batchValues',
-				"column 'ord' is reserved when ordinality is enabled",
-			);
-		}
 		if (outputNames.has(col)) {
 			throw new InvalidOperationError(
 				'batchValues',
@@ -248,6 +241,13 @@ export function batchValues(
 	// Store normalized (trimmed) type names so the adapter's compile-time checks
 	// (e.g. endsWith('[]')) work correctly without re-trimming at every call site.
 	const frozenTypes: readonly string[] = Object.freeze([...normalizedTypes]);
+	const ordinality = opts?.ordinality ?? false;
+	if (ordinality && outputNames.has('ord')) {
+		throw new InvalidOperationError(
+			'batchValues',
+			"column 'ord' is reserved when ordinality is enabled",
+		);
+	}
 	return Object.freeze({
 		__kind: 'batchValues',
 		data: frozenData,

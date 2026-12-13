@@ -41,6 +41,28 @@ function ws(sql: string): string {
 }
 
 describe('FR-3: batchValues()', () => {
+	it('public factory rejects use of the ordinality name', () => {
+		expect(() =>
+			batchValues([[42]], ['ord'], ['integer'], { ordinality: true }),
+		).toThrow(
+			/^Invalid batchValues: column 'ord' is reserved when ordinality is enabled$/,
+		);
+	});
+
+	it('public factory rejects duplicate names', () => {
+		expect(() =>
+			batchValues([[42], [84]], ['id', 'id'], ['integer', 'integer']),
+		).toThrow(/^Invalid batchValues: duplicate output column 'id'$/);
+	});
+
+	it('public factory accepts ord without ordinality', () => {
+		const batch = batchValues([[42]], ['ord'], ['integer'], {
+			ordinality: false,
+		});
+		expect(batch.columns).toEqual(['ord']);
+		expect(batch.ordinality).toBe(false);
+	});
+
 	it('T1: SELECT FROM unnest batch — basic', () => {
 		const orm = buildOrm();
 		const batch = batchValues(
