@@ -1,5 +1,6 @@
 import { EXPRESSION_BRAND } from '@dbsp/types';
 import type { OrderByLeaf } from './coerce.js';
+import type { PredicateRef } from './expressions.js';
 import type { ColumnRef } from './table-ref.js';
 /**
  * @fileoverview Core DX layer type definitions.
@@ -217,7 +218,7 @@ export interface IncludeOptions {
 	 * Added to the root WHERE. Accepted only when the include compiles as a join;
 	 * other include strategies refuse it (#892).
 	 */
-	readonly where?: WhereIntent;
+	readonly where?: WhereIntent | PredicateRef;
 
 	/**
 	 * What columns to select from related records.

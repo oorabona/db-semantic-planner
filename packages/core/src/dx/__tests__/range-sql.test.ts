@@ -874,31 +874,24 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 		).toThrow('outerRef() requires an enclosing query range.');
 	});
 
-	it('RF5i subquery bound in include where: include mode refuses a subquery', () => {
-		const message =
-			"compileExpressionIntent: 'subquery' expression kind requires ctx.compileSubquery to be set.";
-		expect(() =>
-			q()
-				.include('author', {
-					join: 'inner',
-					where: rangeOverlaps('span', {
-						lower: subquery('posts').max('score'),
-						upper: 5,
-					}),
-				})
-				.dump(),
-		).toThrow(message);
-		expect(() =>
-			q()
-				.include('author', {
-					join: 'inner',
-					where: rangeOverlaps('span', {
-						lower: subquery('posts').count().asExpr('n'),
-						upper: 5,
-					}),
-				})
-				.dump(),
-		).toThrow(message);
+	it('RF5i names include where when refusing a subquery as a range bound', () => {
+		for (const lower of [
+			subquery('posts').max('score'),
+			subquery('posts').count().asExpr('n'),
+		]) {
+			notYet(
+				() =>
+					q()
+						.include('author', {
+							join: 'inner',
+							where: rangeOverlaps('span', { lower, upper: 5 }),
+						})
+						.dump(),
+				'a scalar subquery expression',
+				'include where',
+				1094,
+			);
+		}
 	});
 
 	it('RF6 column refused by the range-type rule: no type, a non-range type, a multirange, arrays and modifiers', () => {

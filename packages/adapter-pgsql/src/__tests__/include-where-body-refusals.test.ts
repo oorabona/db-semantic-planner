@@ -3,7 +3,10 @@ import {
 	createOrm,
 	eq,
 	exists,
+	exprRef,
 	fn,
+	fullTextSearch,
+	gt,
 	InvalidOperationError,
 	inSubquery,
 	literal,
@@ -103,6 +106,54 @@ describe('include where subquery bodies', () => {
 });
 
 describe('include where expression values', () => {
+	it('binds a full-text predicate to the joined include range', () => {
+		const { sql, params } = orm
+			.select('posts')
+			.where(eq('id', 7))
+			.include('author', {
+				join: 'inner',
+				where: fullTextSearch({
+					query: 'Ada',
+					tableAlias: 'author',
+					fields: [{ name: 'name', boost: 1 }],
+				}),
+			})
+			.dump();
+
+		expect({ sql, params }).toEqual({
+			sql: 'SELECT posts.*, author.id AS "author.id", author.name AS "author.name", author.id AS __dbsp_presence_author FROM posts JOIN users AS author ON posts."authorId" = author.id WHERE posts.id = $1 AND author.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(1, paradedb.parse(field => \'name\', query_string => $2))])',
+			params: [7, 'Ada'],
+		});
+	});
+
+	it.each([
+		['filter helper', () => gt('id', subquery('audit').count())],
+		[
+			'predicate operator',
+			() => op('>', exprRef('id'), subquery('audit').count()),
+		],
+	] as const)(
+		'names the include position for a scalar subquery in a %s',
+		(_name, condition) => {
+			expect.assertions(2);
+			try {
+				orm
+					.select('posts')
+					.include('author', { join: 'left', where: condition() })
+					.dump();
+			} catch (error) {
+				expect(error).toBeInstanceOf(NotYetSupportedError);
+				expect(error).toMatchObject({
+					message:
+						'a scalar subquery expression in an include where is not supported yet (#1094).',
+					construct: 'a scalar subquery expression',
+					position: 'include where',
+					issue: 1094,
+				});
+			}
+		},
+	);
+
 	const relationCase = () => caseWhen(exists('authored'), 'a').else('b');
 	it('refuses the measured empty-builder CASE call at construction', () => {
 		// The empty call's first result is undefined, which a CASE result refuses.

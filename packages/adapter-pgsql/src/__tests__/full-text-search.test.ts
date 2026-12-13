@@ -9,6 +9,8 @@
  */
 
 import {
+	and,
+	boolFn,
 	caseWhen,
 	createOrm,
 	eq,
@@ -17,7 +19,9 @@ import {
 	InvalidOperationError,
 	literal,
 	NotYetSupportedError,
+	not,
 	op,
+	or,
 	outerRef,
 	param,
 	ref,
@@ -93,6 +97,71 @@ describe('textScore', () => {
 // ---------------------------------------------------------------------------
 
 describe('fullTextSearch', () => {
+	it('keeps a search operator alongside an ordinary AND child', () => {
+		const { sql, params } = symbolsOrm
+			.select('symbols')
+			.where(and(eq('id', 1), op('@@@', exprRef('symbols.name'), param('x'))))
+			.dump();
+
+		expect({ sql, params }).toEqual({
+			sql: 'SELECT symbols.* FROM symbols WHERE symbols.id = $1 AND symbols.name @@@ $2',
+			params: [1, 'x'],
+		});
+	});
+
+	it('keeps predicate expressions and grouping in nested AND and OR arrays', () => {
+		const { sql, params } = symbolsOrm
+			.select('symbols')
+			.where(
+				and([
+					op('>', exprRef('id'), param(1)),
+					or([
+						eq('name', 'exact'),
+						boolFn('starts_with', 'name', param('pre')),
+					]),
+				]),
+			)
+			.dump();
+
+		expect({ sql, params }).toEqual({
+			sql: 'SELECT symbols.* FROM symbols WHERE symbols.id > $1 AND (symbols.name = $2 OR starts_with(symbols.name, $3))',
+			params: [1, 'exact', 'pre'],
+		});
+	});
+
+	it('keeps scalar and composed predicates in a variadic OR', () => {
+		const { sql, params } = symbolsOrm
+			.select('symbols')
+			.where(
+				or(
+					op('=', exprRef('id'), param(1)),
+					op(
+						'AND',
+						op('>', exprRef('id'), param(10)),
+						op('=', exprRef('name'), param('exact')),
+					),
+				),
+			)
+			.dump();
+
+		expect({ sql, params }).toEqual({
+			sql: 'SELECT symbols.* FROM symbols WHERE symbols.id = $1 OR symbols.id > $2 AND symbols.name = $3',
+			params: [1, 10, 'exact'],
+		});
+	});
+
+	it('keeps a comparison predicate under NOT', () => {
+		const { sql, params } = symbolsOrm
+			.select('symbols')
+			.where(not(op('>', exprRef('id'), param(10))))
+			.dump();
+
+		expect({ sql, params }).toEqual({
+			sql: 'SELECT symbols.* FROM symbols WHERE NOT (symbols.id > $1)',
+			params: [10],
+		});
+	});
+
 	it('tableAlias is required — the provided alias is used as LHS of @@@', () => {
 		// Bug 3 fix: tableAlias no longer defaults to 't0'.
 		// The root table in a standard query has no alias, so the caller must pass

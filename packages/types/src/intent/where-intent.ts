@@ -515,6 +515,8 @@ export type WhereExpressionIntent =
 	| {
 			readonly kind: 'expression';
 			readonly expr: StandaloneWhereExpressionIntent;
+			/** Resolve qualified refs in the expression and its nested conditions against visible include ranges. */
+			readonly qualifierScope?: 'visible';
 			/** A standalone expression that is already a SQL predicate. */
 			readonly operator?: never;
 			readonly value?: never;

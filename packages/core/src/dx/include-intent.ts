@@ -11,6 +11,7 @@ import type { IncludeIntent, IncludeRecursiveOptions } from '../intent-ast.js';
 import type { ModelIR } from '../model-ir.js';
 import { validateRecursiveIncludeStrategy } from '../planner.js';
 import { InvalidOperationError } from './errors.js';
+import { explicitWhereCondition } from './read-condition.js';
 import type {
 	IncludeOptionsWithRecursive,
 	NestedInclude,
@@ -54,7 +55,7 @@ export function includeOptionsToIntent(
 		intent.via = options.via;
 	}
 	if (options.where !== undefined) {
-		intent.where = options.where;
+		intent.where = explicitWhereCondition(options.where, 'include where');
 	}
 	if (options.select !== undefined) {
 		intent.select = options.select;
@@ -105,7 +106,7 @@ export function nestedIncludeToIntent(nested: NestedInclude): IncludeIntent {
 		intent.via = nested.via;
 	}
 	if (nested.where !== undefined) {
-		intent.where = nested.where;
+		intent.where = explicitWhereCondition(nested.where, 'include where');
 	}
 	if (nested.select !== undefined) {
 		intent.select = nested.select;

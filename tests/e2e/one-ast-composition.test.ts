@@ -13,6 +13,7 @@ import {
 	literal,
 	op,
 	param,
+	ref,
 	schema,
 } from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -106,6 +107,68 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			{ id: 2, depth: 2 },
 			{ id: 3, depth: 3 },
 		]);
+	});
+
+	it('filters the completed recursive walk with an outer comparison predicate', async () => {
+		const adapter = await getTestAdapter();
+		const orm = createOrm({ schema: compositionSchema, adapter }).withSchema(
+			SCHEMA,
+		);
+		const query = orm
+			.recursive('chain', {
+				base: orm.select('nodes').columns(['id']).where(eq('id', 1)),
+				step: orm
+					.select('nodes')
+					.join('chain', {
+						on: eq('nodes.parentId', exprRef('chain.id')),
+						as: 'chain',
+					})
+					.columns(['id']),
+			})
+			.where(op('>', exprRef('id'), param(4)))
+			.orderBy('id');
+
+		const { sql, params } = query.dump();
+		expect({ sql, params }).toEqual({
+			sql: 'WITH RECURSIVE chain AS (SELECT nodes.id FROM one_ast_composition_e2e.nodes WHERE nodes.id = $1 UNION ALL SELECT nodes.id FROM one_ast_composition_e2e.nodes JOIN chain AS chain ON nodes.parent_id = chain.id) SELECT chain.* FROM chain WHERE chain.id > $2 ORDER BY chain.id ASC',
+			params: [1, 4],
+		});
+		expect(await query.all()).toEqual([{ id: 5 }, { id: 6 }]);
+	});
+
+	it('filters the root row after a beforeQuery hook copies the include predicate', async () => {
+		const model = schema({
+			nodes: {
+				id: { type: 'integer', primaryKey: true },
+				parentId: ref('nodes', {
+					nullable: true,
+					roles: { parent: 'parent', children: 'children' },
+				}),
+			},
+		});
+		let copies = 0;
+		const orm = createOrm({
+			schema: model,
+			adapter: await getTestAdapter(),
+			hooks: createHookManager().beforeQuery((context) => {
+				copies++;
+				return {
+					...context,
+					intent: { ...structuredClone(context.intent), limit: 2 },
+				};
+			}),
+		}).withSchema(SCHEMA);
+
+		const rows = await orm
+			.select('nodes')
+			.include('parent', {
+				join: 'left',
+				where: op('=', exprRef('nodes.id'), param(2)),
+			})
+			.all();
+
+		expect(copies).toBe(1);
+		expect(rows.map((row) => row.id)).toEqual([2]);
 	});
 
 	it('a step that joins its own CTE filters the table it scans, not the CTE named like a filtered table', async () => {

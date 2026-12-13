@@ -37,12 +37,14 @@ import {
 } from './builder-utils.js';
 import type { OrderByLeaf } from './coerce.js';
 import { InvalidOperationError } from './errors.js';
+import type { PredicateRef } from './expressions.js';
 import {
 	columnEntry,
 	orderingOf,
 	type QueryBuilderImpl,
 } from './query-builder.js';
 import type { QueryBuilder } from './query-builder-types.js';
+import { explicitWhereCondition } from './read-condition.js';
 import { readHooksOf, runStatementRead } from './read-with-hooks.js';
 import type { DefaultFilters, RefDefinition } from './schema.js';
 import { NON_SUBQUERY_BUILDER_BRAND } from './symbols.js';
@@ -154,8 +156,11 @@ export class RawCteQueryBuilder<TResult = unknown> {
 	/**
 	 * Filter the outer query result. Successive calls are combined with AND.
 	 */
-	where(condition: WhereIntent): this {
-		this.outerWhere = andWhere(this.outerWhere, condition);
+	where(condition: WhereIntent | PredicateRef): this {
+		this.outerWhere = andWhere(
+			this.outerWhere,
+			explicitWhereCondition(condition, 'recursive where'),
+		);
 		return this;
 	}
 

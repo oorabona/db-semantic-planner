@@ -1623,7 +1623,9 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 					.select('posts')
 					.include('author', { join: 'left', where: cond() })
 					.dump(),
-			).toThrow(refusal);
+			).toThrow(
+				'a scalar subquery expression in an include where is not supported yet (#1094).',
+			);
 		});
 		it.each(configs)('T3 join-on (%s)', (_name, o) => {
 			expect(() =>

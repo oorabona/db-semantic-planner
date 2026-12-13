@@ -2394,19 +2394,21 @@ export class PlanCompiler {
 
 	/**
 	 * Fold WHERE conditions from a join-strategy include decision into the
-	 * accumulated WHERE expression. The join alias is used as currentAlias so
-	 * column refs like `project_id` resolve against the joined table, not root.
+	 * accumulated WHERE expression. The resolved range identifies each operand.
 	 */
 	private compileIncludeWhereConditions(
 		decision: PlanDecision,
+		plan: SimplifiedPlanReport,
 		where: Node | undefined,
 	): Node | undefined {
 		if (decision.includePredicate) {
 			const predicate = decision.includePredicate;
-			const ctx = this.handlerCtx();
 			const condition = compileResolvedCondition(
 				predicate.condition,
-				ctx,
+				{
+					...this.handlerCtx(),
+					currentAlias: this.selectWhereQualifier(plan),
+				},
 				this.state,
 			);
 			const projection = this.keylessJoinProjections.get(
@@ -2423,6 +2425,14 @@ export class PlanCompiler {
 		}
 
 		return where;
+	}
+
+	private selectWhereQualifier(plan: SimplifiedPlanReport): string {
+		return (
+			plan.batchValuesFromAlias ??
+			plan.rootAlias ??
+			this.tableIdentifier(plan.rootTable)
+		);
 	}
 
 	private reserveManualJoinAliases(decisions: readonly PlanDecision[]): void {
@@ -2777,11 +2787,7 @@ export class PlanCompiler {
 				);
 				const root = compileResolvedCondition(
 					resolvedWherePending,
-					{
-						...ctx,
-						currentAlias:
-							plan.batchValuesFromAlias ?? ctx.currentAlias ?? plan.rootTable,
-					},
+					{ ...ctx, currentAlias: this.selectWhereQualifier(plan) },
 					this.state,
 				);
 				where = where ? andExpr(where, root) : root;
@@ -2820,7 +2826,7 @@ export class PlanCompiler {
 						targetList,
 						includeJoinResults.get(decision),
 					);
-					where = this.compileIncludeWhereConditions(decision, where);
+					where = this.compileIncludeWhereConditions(decision, plan, where);
 					break;
 
 				case 'join':

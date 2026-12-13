@@ -547,6 +547,7 @@ export function resolveConditionContext(
 	}
 	if (mode?.include)
 		writtenQualifiers.set(visible, new Map([[root.table, root]]));
+	let useVisibleIncludeRanges = false;
 	// ON preserves the authored root qualifier even for a self-join.
 	if (mode?.subqueryRefusal && !mode.include)
 		writtenQualifiers.set(visible, new Map([[root.alias, root]]));
@@ -580,7 +581,9 @@ export function resolveConditionContext(
 		// replaces a table's name, as in SQL); the table-name fallback applies only
 		// when no range of this scope carries that name.
 		const exact =
-			writtenQualifiers.get(scope)?.get(qualifier) ??
+			(useVisibleIncludeRanges && !outer && scope === visible
+				? undefined
+				: writtenQualifiers.get(scope)?.get(qualifier)) ??
 			scope.find((r) => r.alias === qualifier);
 		if (exact) return exact;
 		if (candidates.length > 1)
@@ -627,7 +630,8 @@ export function resolveConditionContext(
 			const qualifier = parts.shift()!;
 			const found = matchQualifier(qualifier, ranges, false);
 			if (found) range = found;
-			else if (mode?.include) range = allocator.bind(qualifier, qualifier);
+			else if (mode?.include && !useVisibleIncludeRanges)
+				range = allocator.bind(qualifier, qualifier);
 			else
 				throw new Error(
 					`${currentLabel()} qualifier '${qualifier}' is not visible in this query.`,
@@ -709,7 +713,13 @@ export function resolveConditionContext(
 		ranges: readonly ResolvedRange[],
 		enclosing: readonly (readonly ResolvedRange[])[],
 	): ResolvedExpression => {
-		if (subqueryRefusal || mode?.include)
+		if (mode?.include)
+			throw new NotYetSupportedError(
+				'a scalar subquery expression',
+				'include where',
+				1094,
+			);
+		if (subqueryRefusal)
 			throw new Error(
 				"compileExpressionIntent: 'subquery' expression kind requires ctx.compileSubquery to be set. Use asExpr() in .columns(), .orderBy(), HAVING, CASE values or conditions, and FILTER conditions with a query compilation context.",
 			);
@@ -1139,9 +1149,11 @@ export function resolveConditionContext(
 		ranges: readonly ResolvedRange[],
 		enclosing: readonly (readonly ResolvedRange[])[],
 	): ResolvedExpression => {
+		const operand = (name: string, outer = false) =>
+			column(name, current, ranges, enclosing, outer);
 		const ref = (name: string): ResolvedExpression => ({
 			kind: 'ref',
-			operand: column(name, current, ranges, enclosing),
+			operand: operand(name),
 			...(mode?.include &&
 				current.id !== root.id &&
 				!name.includes('.') && { unqualified: true as const }),
@@ -1181,11 +1193,8 @@ export function resolveConditionContext(
 						!('outer' in input && input.outer) && {
 							unqualified: true as const,
 						}),
-					operand: column(
+					operand: operand(
 						input.column,
-						current,
-						ranges,
-						enclosing,
 						'outer' in input && input.outer === true,
 					),
 				};
@@ -1247,12 +1256,7 @@ export function resolveConditionContext(
 							}
 							return {
 								kind: 'wholeRow',
-								range: column(
-									name.endsWith('.*') ? name : `${name}.*`,
-									current,
-									ranges,
-									enclosing,
-								).range,
+								range: operand(name.endsWith('.*') ? name : `${name}.*`).range,
 							};
 						})(),
 						expr(input.right),
@@ -1670,17 +1674,29 @@ export function resolveConditionContext(
 					operator: node.operator,
 					body: body(node.subquery, 'scalar', ranges, enclosing),
 				};
-			case 'expression':
-				return {
-					kind: 'expression',
-					expression: expression(node.expr, current, ranges, enclosing),
-					...(node.operator !== undefined && {
-						comparison: {
-							operator: node.operator,
-							right: rhs(node.value, 'none'),
-						},
-					}),
-				};
+			case 'expression': {
+				const previous = useVisibleIncludeRanges;
+				if (
+					mode?.include &&
+					node.operator === undefined &&
+					node.qualifierScope === 'visible'
+				)
+					useVisibleIncludeRanges = true;
+				try {
+					return {
+						kind: 'expression',
+						expression: expression(node.expr, current, ranges, enclosing),
+						...(node.operator !== undefined && {
+							comparison: {
+								operator: node.operator,
+								right: rhs(node.value, 'none'),
+							},
+						}),
+					};
+				} finally {
+					useVisibleIncludeRanges = previous;
+				}
+			}
 			default:
 				throw new Error(
 					`Unsupported predicate kind '${escapeDiagnosticText(String((node as { kind: unknown }).kind))}'`,

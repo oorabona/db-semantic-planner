@@ -296,7 +296,7 @@ function isExpressionPredicateRef(
 /** Derive the WHERE representation from a predicate's single canonical intent. */
 export function predicateWhereIntent(predicate: PredicateRef): WhereIntent {
 	return isExpressionPredicateRef(predicate)
-		? { kind: 'expression', expr: predicate.intent }
+		? { kind: 'expression', expr: predicate.intent, qualifierScope: 'visible' }
 		: predicate.intent;
 }
 
