@@ -1,5 +1,17 @@
 # Changelog
 
+## [6.0.1](https://github.com/oorabona/db-semantic-planner/compare/cli-v6.0.0...cli-v6.0.1) (2026-12-13)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/adapter-pgsql bumped to 11.1.0
+    * @dbsp/core bumped to 9.4.0
+    * @dbsp/nql bumped to 3.1.1
+    * @dbsp/types bumped to 8.3.1
+
 ## [6.0.0](https://github.com/oorabona/db-semantic-planner/compare/cli-v5.1.1...cli-v6.0.0) (2026-12-04)
 
 
