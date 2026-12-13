@@ -229,12 +229,9 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 		);
 		expectDump(
 			walk()
-				.columns([
-					'id',
-					fn('coalesce', fn('min', exprRef('depth')), param(7)).as('m'),
-				])
+				.columns(['id', op('+', fn('min', exprRef('depth')), param(7)).as('m')])
 				.groupBy(['id']),
-			`${body} SELECT walk.id, "coalesce"(min(depth), $3) AS m FROM walk GROUP BY walk.id`,
+			`${body} SELECT walk.id, min(depth) + $3 AS m FROM walk GROUP BY walk.id`,
 			[42, 3, 7],
 		);
 	});
@@ -514,6 +511,7 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 				invalidKey === 'expression' ? `${advice}|.*#1072` : advice;
 			const message = new RegExp(
 				`^(?!.*(?:or a ColumnRef|or an expression))(?:${supported})`,
+				's',
 			);
 			expect(() => invoke(builder)).toThrow(message);
 			expectDump(

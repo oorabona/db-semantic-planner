@@ -211,7 +211,7 @@ export class RawCteQueryBuilder<TResult = unknown> {
 				'groupBy',
 			),
 		);
-		this.outerGroupBy.push(...keys);
+		for (const key of keys) this.outerGroupBy.push(key);
 		return this;
 	}
 

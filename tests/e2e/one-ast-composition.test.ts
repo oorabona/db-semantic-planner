@@ -512,10 +512,11 @@ describe('outer clauses on a recursive caller walk (#1319)', () => {
 		const before: (boolean | undefined)[] = [];
 		const after: (readonly string[] | undefined)[] = [];
 		const hooks = createHookManager()
-			.beforeQuery(async ({ intent }) => {
-				before.push(intent.distinct);
+			.beforeQuery(async (context) => {
+				before.push(context.intent.distinct);
 				reportEntry('entered');
 				await gate;
+				return context;
 			})
 			.afterQuery(({ intent }, rows) => {
 				after.push(intent.distinctOn);
@@ -569,7 +570,7 @@ describe('outer clauses on a recursive caller walk (#1319)', () => {
 	});
 
 	it('RT4b real-db-recursive-distinct: a refused name does not send the recursive statement', async () => {
-		const { getTestPool } = await import('./testkit/index.js');
+		const { default: pg } = await import('pg');
 		const { vi } = await import('vitest');
 		const walk = await walkFactory();
 		const withRefusingHook = await walkFactory(
@@ -577,9 +578,8 @@ describe('outer clauses on a recursive caller walk (#1319)', () => {
 				throw new Error('hook refused first');
 			}),
 		);
-		const pool = await getTestPool();
-		// Count calls while still letting the pool send every statement to PostgreSQL.
-		const send = vi.spyOn(pool, 'query');
+		// Count statements sent through a real client, including clients leased from the pool.
+		const send = vi.spyOn(pg.Client.prototype, 'query');
 		try {
 			const message =
 				"Local relation 'walk' does not project expression column 'nope'.";

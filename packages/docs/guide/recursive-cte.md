@@ -294,14 +294,14 @@ SELECT DISTINCT walk.id FROM walk
 
 ### 5. Pick one row per key or group the outer rows
 
-Use `distinctOn()` to keep a row with its other selected columns, or `groupBy()` to group on one or more CTE columns. You can include aggregate expressions in `.columns()` on a grouped query.
+This example emits the same starting `id` at each depth up to 3. Use `distinctOn()` to keep its deepest row, or `groupBy()` to return one group per `id`. You can include aggregate expressions in `.columns()` on a grouped query.
 
 ```typescript
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
-import { createOrm, eq, schema } from '@dbsp/core';
+import { createOrm, eq, exprRef, literal, op, schema } from '@dbsp/core';
 
 const db = schema({
-  nodes: { id: { type: 'integer', primaryKey: true }, depth: 'integer' },
+  nodes: { id: { type: 'integer', primaryKey: true } },
 } as const);
 const orm = createOrm({
   model: db.model,
@@ -309,8 +309,9 @@ const orm = createOrm({
 });
 
 const walk = () => orm.recursive('walk', {
-  base: orm.select('nodes').where(eq('id', 42)).columns(['id', 'depth']),
-  step: orm.select('walk').where(eq('id', 0)).columns(['id', 'depth']),
+  base: orm.select('nodes').where(eq('id', 42)).columns(['id', literal(0).as('depth')]),
+  step: orm.select('walk').columns(['id', op('+', exprRef('walk.depth'), literal(1)).as('depth')]),
+  maxDepth: 3,
 });
 
 const deepest = walk()
@@ -322,34 +323,34 @@ const deepest = walk()
 
 const grouped = walk().columns(['id']).groupBy(['id']).dump();
 
-const body = 'WITH RECURSIVE walk AS (SELECT nodes.id, nodes.depth FROM nodes WHERE nodes.id = $1 ' +
-  'UNION ALL SELECT walk.id, walk.depth FROM walk WHERE walk.id = $2)';
+const body = 'WITH RECURSIVE walk AS (SELECT nodes.id, 0 AS depth FROM nodes WHERE nodes.id = $1 ' +
+  'UNION ALL SELECT walk.id, walk.depth + 1 AS depth FROM walk WHERE depth < $2)';
 const expectedDeepest = `${body} SELECT DISTINCT ON (id) walk.id, walk.depth FROM walk ORDER BY walk.id ASC, walk.depth DESC`;
 const expectedGrouped = `${body} SELECT walk.id FROM walk GROUP BY walk.id`;
-if (deepest.sql !== expectedDeepest || JSON.stringify(deepest.params) !== JSON.stringify([42, 0])) {
+if (deepest.sql !== expectedDeepest || JSON.stringify(deepest.params) !== JSON.stringify([42, 3])) {
   throw new Error(`Unexpected DISTINCT ON query: ${deepest.sql} ${JSON.stringify(deepest.params)}`);
 }
-if (grouped.sql !== expectedGrouped || JSON.stringify(grouped.params) !== JSON.stringify([42, 0])) {
+if (grouped.sql !== expectedGrouped || JSON.stringify(grouped.params) !== JSON.stringify([42, 3])) {
   throw new Error(`Unexpected GROUP BY query: ${grouped.sql} ${JSON.stringify(grouped.params)}`);
 }
 ```
 
-The two statements use parameters `[42, 0]`:
+The two statements use parameters `[42, 3]`:
 
 ```sql
 WITH RECURSIVE walk AS (
-  SELECT nodes.id, nodes.depth FROM nodes WHERE nodes.id = $1
+  SELECT nodes.id, 0 AS depth FROM nodes WHERE nodes.id = $1
   UNION ALL
-  SELECT walk.id, walk.depth FROM walk WHERE walk.id = $2
+  SELECT walk.id, walk.depth + 1 AS depth FROM walk WHERE depth < $2
 )
 SELECT DISTINCT ON (id) walk.id, walk.depth FROM walk ORDER BY walk.id ASC, walk.depth DESC
 ```
 
 ```sql
 WITH RECURSIVE walk AS (
-  SELECT nodes.id, nodes.depth FROM nodes WHERE nodes.id = $1
+  SELECT nodes.id, 0 AS depth FROM nodes WHERE nodes.id = $1
   UNION ALL
-  SELECT walk.id, walk.depth FROM walk WHERE walk.id = $2
+  SELECT walk.id, walk.depth + 1 AS depth FROM walk WHERE depth < $2
 )
 SELECT walk.id FROM walk GROUP BY walk.id
 ```
@@ -408,7 +409,7 @@ console.log(params); // [7, 20]
 - **Use the CTE's output column names as keys.** `.distinctOn()` and `.groupBy()` take strings such as `'id'` or
   `'walk.id'`. A dot separates the CTE name from the column, so a label that itself contains a dot cannot be used
   as a key. When the CTE's output list cannot be inferred, use the SQL spelling, such as `'walk.caller_id'`
-  under snake-case naming.
+  under snake-case naming. Passing `''` as a key raises an error.
 - **`DISTINCT ON` uses PostgreSQL's ordering rules.** Begin `orderBy()` with the key expressions, then add a tie-breaker
   such as depth. A bare key may resolve to an outer output alias of the same SQL name. Qualify the key to select the
   CTE column. If an alias also has the qualified spelling, use `orderBy(exprRef('walk.id'))` to order by the CTE column.
@@ -429,8 +430,10 @@ console.log(params); // [7, 20]
 - **`maxDepth` requires the base and step to project a depth column.** Start at an initial depth in the base and increment it in the step. The ORM adds the `WHERE depth < $N` guard using the depth column in the step's source.
 - **`depthColumn` defaults to `'depth'`** — if your depth column has a different name (e.g. `level`), pass `depthColumn: 'level'` or the generated WHERE will be wrong.
 - **Step WHERE and `maxDepth` are AND-ed, not replaced.** If the step query has its own `.where()`, the depth guard is ANDed into that WHERE as `AND depth < $N`. Parameter numbering is adjusted automatically.
-- **Parameter renumbering is automatic.** Base params are `$1…$N`, step params follow as `$N+1…$M`, and maxDepth (if set) comes last. You do not manage numbering manually.
-- **`UNION ALL` (default) does not deduplicate.** For trees this is fine — each path is unique. For graphs where the same node is reachable via multiple paths, use `unionAll: false` to avoid duplicate rows, at the cost of a deduplication pass per iteration.
+- **Parameter renumbering is automatic.** The base parameters come first, followed by step parameters, `maxDepth`
+  if set, and any parameters from the outer query.
+- **`UNION ALL` (default) keeps duplicate rows.** Use `unionAll: false` to deduplicate complete CTE rows during the
+  walk. Use `.columns(['id']).distinct()` to return each reached id once when the CTE includes depth or other path data.
 - **No adapter = runtime error.** Calling `.dump()` or `.all()` on a builder constructed without an adapter throws `InvalidOperationError`. Always obtain the builder via `orm.recursive()` (which has an adapter bound), not via `createRawCteBuilder()` directly unless you pass an adapter explicitly.
 - **A `js` read type is applied when base and step agree.** A column declared `{ type: 'bigint', js: 'bigint' }` is converted when the base and the step return, at that position, columns with the same `js` read type; a step that re-selects the CTE's own column at the same position agrees with the base. When they disagree, the column carries the driver's value unconverted (a string for a PostgreSQL `bigint`). A base or step whose result columns cannot be matched one to one with its SELECT targets — a `*` target, an unaliased computed column, or a step that lists a computed column before a plain one — still refuses a `js` read type with a `NotYetSupportedError` naming #352.
 - **Schema scoping is inherited.** If you obtained the ORM via `orm.withSchema('tenant_123')`, the recursive query will use `"tenant_123"."table"` in the base and step queries automatically.
