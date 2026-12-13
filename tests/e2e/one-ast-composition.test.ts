@@ -2,7 +2,6 @@
  * Composed statements on a real database (ADR 0012): a set operation keeps
  * its grouping, and an orm.recursive depth guard cuts the walk where it says.
  */
-import { setImmediate } from 'node:timers/promises';
 import {
 	caseWhen,
 	cast,
@@ -584,44 +583,46 @@ describe('outer clauses on a recursive caller walk (#1319)', () => {
 		expect(after).toEqual([undefined, undefined, ['id']]);
 	});
 
-	it('AC9 real-db-recursive-distinct: waits for a paused hook before sending SQL', async () => {
-		let reportEntry!: (event: 'entered') => void;
-		const entered = new Promise<'entered'>((resolve) => {
-			reportEntry = resolve;
-		});
-		let release!: () => void;
-		const gate = new Promise<void>((resolve) => {
-			release = resolve;
-		});
-		const failure = new Error('hook refused after release');
-		const walk = await walkFactory(
-			createHookManager().beforeQuery(async () => {
-				reportEntry('entered');
-				await gate;
-				throw failure;
-			}),
-		);
-		await withStatementCount(async (count) => {
-			const outcome = walk()
-				.columns(['id'])
-				.distinct()
-				.all()
-				.then(
+	it.each([false, true])(
+		'AC9 real-db-recursive-distinct: waits for a paused hook before sending SQL (distinct: %s)',
+		async (distinct) => {
+			const { setImmediate } = await import('node:timers/promises');
+			let reportEntry!: (event: 'entered') => void;
+			const entered = new Promise<'entered'>((resolve) => {
+				reportEntry = resolve;
+			});
+			let release!: () => void;
+			const gate = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const failure = new Error('hook refused after release');
+			const walk = await walkFactory(
+				createHookManager().beforeQuery(async () => {
+					reportEntry('entered');
+					await gate;
+					throw failure;
+				}),
+			);
+			await withStatementCount(async (count) => {
+				const builder = walk().columns(['id']);
+				if (distinct) builder.distinct();
+				const outcome = builder.all().then(
 					() => 'completed before hook',
 					(error: unknown) => error,
 				);
-			try {
-				expect(await Promise.race([entered, outcome])).toBe('entered');
-				await setImmediate();
+				try {
+					expect(await Promise.race([entered, outcome])).toBe('entered');
+					await setImmediate();
+					expect(count()).toBe(0);
+				} finally {
+					release();
+					await outcome;
+				}
+				expect(await outcome).toBe(failure);
 				expect(count()).toBe(0);
-			} finally {
-				release();
-				await outcome;
-			}
-			expect(await outcome).toBe(failure);
-			expect(count()).toBe(0);
-		});
-	});
+			});
+		},
+	);
 
 	it('RT4b real-db-recursive-distinct: a refused name does not send the recursive statement', async () => {
 		const { default: pg } = await import('pg');
@@ -637,11 +638,11 @@ describe('outer clauses on a recursive caller walk (#1319)', () => {
 				"Local relation 'walk' does not project expression column 'nope'.";
 			await expect(
 				walk().columns(['id']).distinctOn('nope').all(),
-			).rejects.toThrow(message);
+			).rejects.toMatchObject({ message });
 			expect(count()).toBe(0);
 			await expect(
 				walk().columns(['id']).groupBy(['nope']).all(),
-			).rejects.toThrow(message);
+			).rejects.toMatchObject({ message });
 			expect(count()).toBe(0);
 			await expect(
 				withRefusingHook().columns(['id']).distinctOn('nope').all(),

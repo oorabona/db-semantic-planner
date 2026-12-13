@@ -280,13 +280,11 @@ if (callers.sql !== expected ||
 Generated SQL (`$1 = 42`, `$2 = 3`):
 
 ```sql
-WITH RECURSIVE walk AS (
-  SELECT symbols.id, 0 AS depth FROM symbols WHERE symbols.id = $1
+WITH RECURSIVE walk AS (SELECT symbols.id, 0 AS depth FROM symbols WHERE symbols.id = $1
   UNION
   SELECT calls.caller_id, walk.depth + 1 AS depth
   FROM calls JOIN walk AS walk ON calls.callee_id = walk.id
-  WHERE depth < $2
-)
+  WHERE depth < $2)
 SELECT DISTINCT walk.id FROM walk
 ```
 
@@ -338,20 +336,16 @@ if (grouped.sql !== expectedGrouped || JSON.stringify(grouped.params) !== JSON.s
 The two statements use parameters `[42, 3]`:
 
 ```sql
-WITH RECURSIVE walk AS (
-  SELECT nodes.id, 0 AS depth FROM nodes WHERE nodes.id = $1
+WITH RECURSIVE walk AS (SELECT nodes.id, 0 AS depth FROM nodes WHERE nodes.id = $1
   UNION ALL
-  SELECT walk.id, walk.depth + 1 AS depth FROM walk WHERE depth < $2
-)
+  SELECT walk.id, walk.depth + 1 AS depth FROM walk WHERE depth < $2)
 SELECT DISTINCT ON (id) walk.id, walk.depth FROM walk ORDER BY walk.id ASC, walk.depth DESC
 ```
 
 ```sql
-WITH RECURSIVE walk AS (
-  SELECT nodes.id, 0 AS depth FROM nodes WHERE nodes.id = $1
+WITH RECURSIVE walk AS (SELECT nodes.id, 0 AS depth FROM nodes WHERE nodes.id = $1
   UNION ALL
-  SELECT walk.id, walk.depth + 1 AS depth FROM walk WHERE depth < $2
-)
+  SELECT walk.id, walk.depth + 1 AS depth FROM walk WHERE depth < $2)
 SELECT walk.id FROM walk GROUP BY walk.id
 ```
 

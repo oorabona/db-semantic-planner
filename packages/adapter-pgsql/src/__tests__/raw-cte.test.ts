@@ -407,6 +407,9 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 			groupBy: ['id', 'depth'],
 			distinctOn: ['depth'],
 		});
+		builder.distinctOn();
+		expect(builder.buildIntent().query).not.toHaveProperty('distinctOn');
+		expect(builder.dump().intent.query).not.toHaveProperty('distinctOn');
 
 		const keys = ['id'];
 		const independent = walk().columns(['id', 'depth']).groupBy(keys);
@@ -419,6 +422,12 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 	});
 
 	it('AC11 distinctOn and groupBy accept column names only, and the three methods return this', () => {
+		expectTypeOf<Parameters<RawCteQueryBuilder['distinctOn']>>().toEqualTypeOf<
+			[...columns: string[]]
+		>();
+		expectTypeOf<Parameters<RawCteQueryBuilder['groupBy']>>().toEqualTypeOf<
+			[columns: readonly string[]]
+		>();
 		interface RecursiveSubtype extends RawCteQueryBuilder {
 			readonly marker: 'recursive subtype';
 		}
@@ -526,9 +535,9 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 				.orderBy('id')
 				.groupBy(['id'])
 				.distinctOn('id');
-			const advice = `.*${method}.*use a column name`;
+			const advice = `(?=.*${method})(?=.*use a column name)`;
 			const supported =
-				invalidKey === 'expression' ? `${advice}|.*#1072` : advice;
+				invalidKey === 'expression' ? `${advice}|(?=.*#1072)` : advice;
 			const message = new RegExp(
 				`^(?!.*(?:or a ColumnRef|or an expression))(?:${supported})`,
 				's',
@@ -556,7 +565,7 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 					const query = keyBy(walk().columns(['id']), key);
 					const message =
 						"Local relation 'walk' does not project expression column 'nope'.";
-					await expect(finish(query)).rejects.toThrow(message);
+					await expect(finish(query)).rejects.toMatchObject({ message });
 				},
 			);
 		}
@@ -565,12 +574,18 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 			expect(() =>
 				keyBy(symbols(orm.withSchema('t1')).columns(['callerId']), 'id').dump(),
 			).toThrow(
-				"Local relation 'symbols' does not project expression column 'id'.",
+				expect.objectContaining({
+					message:
+						"Local relation 'symbols' does not project expression column 'id'.",
+				}),
 			);
 		});
 		it('refuses the CTE name without a matching column', () => {
 			expect(() => keyBy(walk().columns(['id']), 'walk').dump()).toThrow(
-				"Local relation 'walk' does not project expression column 'walk'.",
+				expect.objectContaining({
+					message:
+						"Local relation 'walk' does not project expression column 'walk'.",
+				}),
 			);
 		});
 		it('refuses an outer projection alias that orderBy accepts', () => {
@@ -582,7 +597,10 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 				`${body} SELECT id % 2 AS parity FROM walk ORDER BY parity ASC`,
 			);
 			expect(() => keyBy(parity, 'parity').dump()).toThrow(
-				"Local relation 'walk' does not project expression column 'parity'.",
+				expect.objectContaining({
+					message:
+						"Local relation 'walk' does not project expression column 'parity'.",
+				}),
 			);
 		});
 	});
