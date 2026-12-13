@@ -1,5 +1,5 @@
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
-import { EXPRESSION_BRAND } from '@dbsp/types';
+import { EXPRESSION_BRAND, type WhereIntent } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import * as expressions from './expressions.js';
 import {
@@ -15,6 +15,7 @@ import {
 	unary,
 	unsafeAsPredicate,
 } from './expressions.js';
+import { and, not, or } from './filters.js';
 import { fullTextSearch } from './full-text-search.js';
 import { createOrm } from './orm.js';
 import { rangeOverlaps } from './range.js';
@@ -194,6 +195,29 @@ describe('predicate-branded expression primitives', () => {
 		).toThrowError(/Invalid where: expected a PredicateRef/);
 	});
 
+	it('names NOT when an expression is passed as its predicate', () => {
+		expect(() => not(ref('a') as never)).toThrowError(
+			/^Invalid not: expected a PredicateRef; use unsafeAsPredicate\(\) to assert a deliberate boolean expression$/,
+		);
+	});
+
+	it.each([
+		['and', and],
+		['or', or],
+	] as const)(
+		'rejects a hole in %s before compiling a mutation',
+		(name, group) => {
+			expect(() =>
+				orm
+					.delete('documents')
+					.where(group(new Array<WhereIntent>(1)))
+					.dump(),
+			).toThrowError(
+				new RegExp(`^Invalid ${name}: expected a condition at position 1$`),
+			);
+		},
+	);
+
 	it('rejects scalar functions in where()', () => {
 		expect(() =>
 			orm
@@ -223,6 +247,17 @@ describe('predicate-branded expression primitives', () => {
 			typedOrm.from(db.tables.documents).where(foreignPredicate as never),
 		).toThrowError(
 			/Invalid where: predicate belongs to another @dbsp\/core copy/,
+		);
+
+		expect(() =>
+			orm
+				.recursive('tree', {
+					base: orm.select('documents'),
+					step: orm.select('tree'),
+				})
+				.where(foreignPredicate as never),
+		).toThrowError(
+			/^Invalid recursive where: predicate belongs to another @dbsp\/core copy; reconstruct it with this copy's predicate factories$/,
 		);
 	});
 

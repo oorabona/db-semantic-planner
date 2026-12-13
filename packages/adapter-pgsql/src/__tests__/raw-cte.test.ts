@@ -365,12 +365,13 @@ describe('FR-8: orm.recursive() — WITH RECURSIVE CTE', () => {
 					.where(eq('id', 99)),
 				step: orm.select('tree').columns(['id', 'span']),
 			})
+			.where(gt('id', 3))
 			.where(rangeOverlaps('span', [2, 4], 'int4range'))
 			.dump();
 
 		expect({ sql, params }).toEqual({
-			sql: 'WITH RECURSIVE tree AS (SELECT symbols.id, int4range(1, 5) AS span FROM symbols WHERE symbols.id = $1 UNION ALL SELECT tree.id, tree.span FROM tree) SELECT tree.* FROM tree WHERE tree.span && int4range($2, $3)',
-			params: [99, 2, 4],
+			sql: 'WITH RECURSIVE tree AS (SELECT symbols.id, int4range(1, 5) AS span FROM symbols WHERE symbols.id = $1 UNION ALL SELECT tree.id, tree.span FROM tree) SELECT tree.* FROM tree WHERE tree.id > $2 AND tree.span && int4range($3, $4)',
+			params: [99, 3, 2, 4],
 		});
 	});
 

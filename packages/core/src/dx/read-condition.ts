@@ -1,7 +1,7 @@
 /**
- * Lower predicate references at builder entry points. Read filters also accept
- * object syntax and convert it immediately, so later edits to the object do not
- * reach the query.
+ * Lower predicate references at builder entry points. Read filters also convert
+ * object-filter fields and operators at the call site while retaining bound
+ * values by reference.
  */
 
 import type { WhereIntent } from '../intent-ast.js';

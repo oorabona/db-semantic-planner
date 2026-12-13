@@ -2,8 +2,11 @@ import {
 	and,
 	createOrm,
 	eq,
+	exprRef,
 	NotYetSupportedError,
+	op,
 	or,
+	param,
 	ref,
 	schema,
 } from '@dbsp/core';
@@ -40,6 +43,21 @@ const orm = createOrm({
 
 const strategies = ['inner', 'left'] as const;
 describe('#888 join include where strategies', () => {
+	it('keeps a comparison predicate on a LEFT JOIN in the root WHERE', () => {
+		const { sql, params } = orm
+			.select('users')
+			.include('posts', {
+				join: 'left',
+				where: op('>', exprRef('score'), param(5)),
+			})
+			.dump();
+
+		expect({ sql, params }).toEqual({
+			sql: 'SELECT users.*, posts.id AS "posts.id", posts.published AS "posts.published", posts.score AS "posts.score", posts."authorId" AS "posts.authorId", posts.id AS __dbsp_presence_posts FROM users LEFT JOIN posts AS posts ON users.id = posts."authorId" WHERE posts.score > $1',
+			params: [5],
+		});
+	});
+
 	for (const join of strategies) {
 		for (const [name, where] of [
 			['published', eq('published', true)],
@@ -96,6 +114,18 @@ const fixtures: Record<string, { sql: string; params: unknown[] }> = {
 };
 
 describe('#888 non-join include refusal', () => {
+	it('refuses a predicate expression on a json_agg include', () => {
+		expect(() =>
+			orm
+				.select('users')
+				.withPlanOptions({ defaultIncludeStrategy: 'json_agg' })
+				.include('posts', { where: op('>', exprRef('score'), param(5)) })
+				.dump(),
+		).toThrowError(
+			/^include where in a json_agg include at include\[0\]\(posts\) is not supported yet \(#892\)\.$/,
+		);
+	});
+
 	for (const strategy of ['json_agg', 'lateral', 'cte'] as const) {
 		for (const [name, where] of [
 			['comparison', eq('published', true)],

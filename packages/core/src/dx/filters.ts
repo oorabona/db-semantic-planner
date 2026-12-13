@@ -516,10 +516,18 @@ function logicalConditions(
 ): WhereIntent[] {
 	const operands =
 		conditions.length === 1 && Array.isArray(conditions[0])
-			? (conditions[0] as readonly LogicalCondition[])
+			? [...(conditions[0] as readonly LogicalCondition[])]
 			: (conditions as LogicalCondition[]);
-	// Copy the input so changing the caller's array cannot change the predicate.
-	return operands.map((operand) => explicitWhereCondition(operand, operation));
+	// Both forms now own a dense array, including iterator results from the caller.
+	for (const [index, operand] of operands.entries()) {
+		if (operand === undefined)
+			throw new InvalidOperationError(
+				operation,
+				`expected a condition at position ${index + 1}`,
+			);
+		operands[index] = explicitWhereCondition(operand, operation);
+	}
+	return operands as WhereIntent[];
 }
 
 /**

@@ -1,6 +1,11 @@
 import {
+	createOrm,
+	exprRef,
+	fullTextSearch,
 	plan as nativePlan,
+	op,
 	POSTGRESQL_CAPABILITIES,
+	param,
 	ref,
 	schema,
 } from '@dbsp/core';
@@ -48,6 +53,52 @@ function compile(plan: PlanReport): {
 // ---------------------------------------------------------------------------
 
 describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () => {
+	const employees = schema({
+		users: {
+			id: { type: 'integer', primaryKey: true },
+			managerId: ref('users', {
+				nullable: true,
+				roles: { parent: 'manager', children: 'reports' },
+			}),
+		},
+	});
+	const employeeOrm = createOrm({
+		schema: employees,
+		adapter: createPgCompileOnlyAdapter({ model: employees.model }),
+	});
+
+	it.each([
+		[
+			'a qualified comparison',
+			op('=', exprRef('users.id'), param(5)),
+			'users.id = $1',
+			[5],
+		],
+		[
+			'fullTextSearch',
+			fullTextSearch({
+				query: 'Ada',
+				tableAlias: 'users',
+				fields: [{ name: 'id', boost: 1 }],
+			}),
+			"users.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(1, paradedb.parse(field => 'id', query_string => $1))])",
+			['Ada'],
+		],
+	] as const)(
+		'resolves %s against the authored range of a self-join',
+		(_name, where, filter, parameters) => {
+			const { sql, params } = employeeOrm
+				.select('users')
+				.include('manager', { join: 'left', where })
+				.dump();
+
+			expect({ sql, params }).toEqual({
+				sql: `SELECT users.*, manager.id AS "manager.id", manager."managerId" AS "manager.managerId", manager.id AS __dbsp_presence_manager FROM users LEFT JOIN users AS manager ON users."managerId" = manager.id WHERE ${filter}`,
+				params: parameters,
+			});
+		},
+	);
+
 	it('compiles WHERE clause from include with join:inner and simple eq condition', () => {
 		// Reproduces: orm.select('symbols')
 		//   .include('file', { join: 'inner', where: eq('project_id', 42) })

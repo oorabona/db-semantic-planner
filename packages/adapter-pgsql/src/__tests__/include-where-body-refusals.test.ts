@@ -135,18 +135,22 @@ describe('include where expression values', () => {
 	] as const)(
 		'names the include position for a scalar subquery in a %s',
 		(_name, condition) => {
-			expect(() =>
+			expect.assertions(2);
+			try {
 				orm
 					.select('posts')
 					.include('author', { join: 'left', where: condition() })
-					.dump(),
-			).toThrow(
-				new NotYetSupportedError(
-					'a scalar subquery expression',
-					'include where',
-					1094,
-				),
-			);
+					.dump();
+			} catch (error) {
+				expect(error).toBeInstanceOf(NotYetSupportedError);
+				expect(error).toMatchObject({
+					message:
+						'a scalar subquery expression in an include where is not supported yet (#1094).',
+					construct: 'a scalar subquery expression',
+					position: 'include where',
+					issue: 1094,
+				});
+			}
 		},
 	);
 

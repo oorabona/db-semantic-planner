@@ -129,6 +129,27 @@ describe('fullTextSearch', () => {
 		});
 	});
 
+	it('keeps scalar and composed predicates in a variadic OR', () => {
+		const { sql, params } = symbolsOrm
+			.select('symbols')
+			.where(
+				or(
+					op('=', exprRef('id'), param(1)),
+					op(
+						'AND',
+						op('>', exprRef('id'), param(10)),
+						op('=', exprRef('name'), param('exact')),
+					),
+				),
+			)
+			.dump();
+
+		expect({ sql, params }).toEqual({
+			sql: 'SELECT symbols.* FROM symbols WHERE symbols.id = $1 OR symbols.id > $2 AND symbols.name = $3',
+			params: [1, 10, 'exact'],
+		});
+	});
+
 	it('keeps a comparison predicate under NOT', () => {
 		const { sql, params } = symbolsOrm
 			.select('symbols')
