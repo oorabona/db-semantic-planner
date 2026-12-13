@@ -305,6 +305,12 @@ describe('#310 bigint js read type e2e', () => {
 			'SELECT readings.id, readings.observed_at FROM bigint_js_read_type_e2e.readings WHERE readings.id = $1 UNION ALL SELECT readings.id, readings.observed_at FROM bigint_js_read_type_e2e.readings WHERE readings.id = $2 ORDER BY id DESC';
 		const row1 = { id: 1, observedAt: 9_007_199_254_740_993n };
 		const row2 = { id: 2, observedAt: 9_007_199_254_740_993n };
+		class BoundReadLimit {
+			readonly value = 6;
+			get kind(): 'param' {
+				return 'param';
+			}
+		}
 
 		async function firstReads(hooks?: ReturnType<typeof createHookManager>) {
 			const adapter = createPgAdapter(await getTestPool(), {
@@ -380,7 +386,7 @@ describe('#310 bigint js read type e2e', () => {
 			},
 			{
 				kind: 'bound',
-				limit: { kind: 'param', value: 6 },
+				limit: new BoundReadLimit(),
 				sql: `${selectSql} LIMIT $2 OFFSET 1`,
 				params: [1, 1],
 			},

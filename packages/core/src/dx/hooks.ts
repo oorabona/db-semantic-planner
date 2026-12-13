@@ -458,7 +458,7 @@ export async function withReentrancyGuard<R>(
 	return activeHookStores.run(next, () => fn(store));
 }
 
-/** @internal Whether any query hook receives the executed row array. */
+/** @internal Whether after-query transformers or observers are registered. */
 export function hasAfterQueryHooks(store: HookStore): boolean {
 	return store.afterQuery.length > 0 || store.afterQueryObservers.length > 0;
 }

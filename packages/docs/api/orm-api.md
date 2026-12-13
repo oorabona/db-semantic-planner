@@ -1182,6 +1182,8 @@ console.log(params); // ['Alice', 'alice@example.com']
 | `byIds(values)` | `Promise<T[]>` | Find multiple by PKs |
 | `exists()` | `Promise<boolean>` | Check if any rows match (optimized) |
 
+`first()` on a select or a set operation can stop evaluation after the first row. Use `all()` when every row in the selected result set must be evaluated. Selects that request row locks preserve the requested limit and offset. After-query callbacks receive the full selected result before `first()` returns a row.
+
 ```typescript
 // Standard execution
 const dump1 = orm.select('users').dump();
