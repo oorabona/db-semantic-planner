@@ -205,12 +205,14 @@ export class RawCteQueryBuilder<TResult = unknown> {
 			);
 		}
 		// Validate by index so a hole is refused before any key is appended.
-		const keys = Array.from({ length: columns.length }, (_, index) =>
-			this.outerKey(
+		const keys: string[] = [];
+		for (let index = 0; index < columns.length; index += 1) {
+			const key = this.outerKey(
 				Object.hasOwn(columns, index) ? columns[index] : undefined,
 				'groupBy',
-			),
-		);
+			);
+			keys.push(key);
+		}
 		for (const key of keys) this.outerGroupBy.push(key);
 		return this;
 	}

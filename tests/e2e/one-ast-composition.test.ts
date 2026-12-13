@@ -2,6 +2,7 @@
  * Composed statements on a real database (ADR 0012): a set operation keeps
  * its grouping, and an orm.recursive depth guard cuts the walk where it says.
  */
+import { setImmediate } from 'node:timers/promises';
 import {
 	caseWhen,
 	cast,
@@ -458,6 +459,20 @@ describe('outer clauses on a recursive caller walk (#1319)', () => {
 			});
 	}
 
+	async function withStatementCount(
+		run: (count: () => number) => Promise<void>,
+	) {
+		const { default: pg } = await import('pg');
+		const { vi } = await import('vitest');
+		// Count statements sent through a real client, including clients leased from the pool.
+		const send = vi.spyOn(pg.Client.prototype, 'query');
+		try {
+			await run(() => send.mock.calls.length);
+		} finally {
+			send.mockRestore();
+		}
+	}
+
 	it('AC10 real-db-recursive-distinct: an orm.recursive walk returns each reached id once', async () => {
 		const walk = await walkFactory();
 		expect(await walk().columns(['id']).orderBy('id').all()).toEqual([
@@ -569,38 +584,86 @@ describe('outer clauses on a recursive caller walk (#1319)', () => {
 		expect(after).toEqual([undefined, undefined, ['id']]);
 	});
 
+	it('AC9 real-db-recursive-distinct: waits for a paused hook before sending SQL', async () => {
+		let reportEntry!: (event: 'entered') => void;
+		const entered = new Promise<'entered'>((resolve) => {
+			reportEntry = resolve;
+		});
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const failure = new Error('hook refused after release');
+		const walk = await walkFactory(
+			createHookManager().beforeQuery(async () => {
+				reportEntry('entered');
+				await gate;
+				throw failure;
+			}),
+		);
+		await withStatementCount(async (count) => {
+			const outcome = walk()
+				.columns(['id'])
+				.distinct()
+				.all()
+				.then(
+					() => 'completed before hook',
+					(error: unknown) => error,
+				);
+			try {
+				expect(await Promise.race([entered, outcome])).toBe('entered');
+				await setImmediate();
+				expect(count()).toBe(0);
+			} finally {
+				release();
+				await outcome;
+			}
+			expect(await outcome).toBe(failure);
+			expect(count()).toBe(0);
+		});
+	});
+
 	it('RT4b real-db-recursive-distinct: a refused name does not send the recursive statement', async () => {
 		const { default: pg } = await import('pg');
-		const { vi } = await import('vitest');
 		const walk = await walkFactory();
 		const withRefusingHook = await walkFactory(
 			createHookManager().beforeQuery(() => {
 				throw new Error('hook refused first');
 			}),
 		);
-		// Count statements sent through a real client, including clients leased from the pool.
-		const send = vi.spyOn(pg.Client.prototype, 'query');
-		try {
+		const originalQuery = pg.Client.prototype.query;
+		await withStatementCount(async (count) => {
 			const message =
 				"Local relation 'walk' does not project expression column 'nope'.";
 			await expect(
 				walk().columns(['id']).distinctOn('nope').all(),
 			).rejects.toThrow(message);
-			expect(send).toHaveBeenCalledTimes(0);
+			expect(count()).toBe(0);
 			await expect(
 				walk().columns(['id']).groupBy(['nope']).all(),
 			).rejects.toThrow(message);
-			expect(send).toHaveBeenCalledTimes(0);
+			expect(count()).toBe(0);
 			await expect(
 				withRefusingHook().columns(['id']).distinctOn('nope').all(),
-			).rejects.toThrow('hook refused first');
-			expect(send).toHaveBeenCalledTimes(0);
+			).rejects.toThrow(/^hook refused first$/);
+			expect(count()).toBe(0);
 			expect(
 				await walk().columns(['id']).orderBy('id').distinct().all(),
 			).toEqual([{ id: 1n }, { id: 3n }, { id: 4n }, { id: 5n }, { id: 42n }]);
-			expect(send).toHaveBeenCalledTimes(1);
-		} finally {
-			send.mockRestore();
-		}
+			expect(count()).toBe(1);
+		});
+		expect(pg.Client.prototype.query).toBe(originalQuery);
+	});
+
+	it('RT4b restores the client when the statement count check throws', async () => {
+		const { default: pg } = await import('pg');
+		const originalQuery = pg.Client.prototype.query;
+		const failure = new Error('statement count check failed');
+		await expect(
+			withStatementCount(async () => {
+				throw failure;
+			}),
+		).rejects.toBe(failure);
+		expect(pg.Client.prototype.query).toBe(originalQuery);
 	});
 });

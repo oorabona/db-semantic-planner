@@ -403,8 +403,8 @@ console.log(params); // [7, 20]
 
 - **The outer query reads only the CTE.** `.columns()` and `.orderBy()` refuse a `ColumnRef` (it names a model
   table, never the CTE) and `null`.
-- **Deduplication and grouping happen in the outer query.** `.distinct()` compares every selected column, so omit
-  `depth` from the projection to deduplicate by `id` alone. These clauses run after the recursive walk and its
+- **Deduplication and grouping happen in the outer query.** `.distinct()` compares every selected column. To
+  deduplicate by `id` alone, use `.columns(['id']).distinct()`. These clauses run after the recursive walk and its
   depth guard, and before the outer limit and offset.
 - **Use the CTE's output column names as keys.** `.distinctOn()` and `.groupBy()` take strings such as `'id'` or
   `'walk.id'`. A dot separates the CTE name from the column, so a label that itself contains a dot cannot be used

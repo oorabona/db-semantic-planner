@@ -156,15 +156,21 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 		expect(actual.params).toEqual(params);
 	}
 
-	it('AC1 distinct on the outer query', () => {
+	it('AC1 distinct on the outer query with columns', () => {
 		expectDump(
 			walk().columns(['id']).distinct(),
 			`${body} SELECT DISTINCT walk.id FROM walk`,
 		);
+	});
+
+	it('AC1 distinct on the outer query is idempotent', () => {
 		expectDump(
 			walk().columns(['id']).distinct().distinct(),
 			`${body} SELECT DISTINCT walk.id FROM walk`,
 		);
+	});
+
+	it('AC1 distinct on the outer query without columns', () => {
 		expectDump(walk().distinct(), `${body} SELECT DISTINCT walk.* FROM walk`);
 	});
 
@@ -277,25 +283,30 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 		);
 	});
 
-	it('AC8 names resolve against the CTE under casing and schema scope', () => {
-		const outer =
-			'SELECT DISTINCT ON (caller_id) symbols.caller_id FROM symbols GROUP BY symbols.caller_id ORDER BY symbols.caller_id ASC';
-		expectDump(
-			symbols()
-				.columns(['callerId'])
-				.orderBy('callerId')
-				.distinctOn('callerId')
-				.groupBy(['callerId']),
-			`${symbolsBody} ${outer}`,
-		);
-		expectDump(
-			symbols(orm.withSchema('t1'))
-				.columns(['callerId'])
-				.orderBy('callerId')
-				.distinctOn('callerId')
-				.groupBy(['callerId']),
-			`${scopedSymbolsBody} ${outer}`,
-		);
+	it.each([
+		['without schema', () => symbols(), symbolsBody],
+		[
+			'under withSchema',
+			() => symbols(orm.withSchema('t1')),
+			scopedSymbolsBody,
+		],
+	] as const)(
+		'AC8 keys resolve against the homonymous CTE %s',
+		(_, build, cte) => {
+			const outer =
+				'SELECT DISTINCT ON (caller_id) symbols.caller_id FROM symbols GROUP BY symbols.caller_id ORDER BY symbols.caller_id ASC';
+			expectDump(
+				build()
+					.columns(['callerId'])
+					.orderBy('callerId')
+					.distinctOn('callerId')
+					.groupBy(['callerId']),
+				`${cte} ${outer}`,
+			);
+		},
+	);
+
+	it('AC8 the walk itself remains unqualified under withSchema', () => {
 		expectDump(
 			walk(orm.withSchema('t1')).columns(['id']).distinct(),
 			'WITH RECURSIVE walk AS (SELECT symbols.id, 0 AS depth FROM t1.symbols WHERE symbols.id = $1 UNION SELECT calls.caller_id, walk.depth + 1 AS depth FROM t1.calls JOIN walk AS walk ON calls.callee_id = walk.id WHERE depth < $2) SELECT DISTINCT walk.id FROM walk',
@@ -432,10 +443,19 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 		expectTypeOf(typecheck).returns.toEqualTypeOf<void>();
 	});
 
-	it('AC13 a non-empty DISTINCT ON list takes precedence over distinct in either order, and an empty call reveals it', () => {
-		const distinctFirst = walk().columns(['id']).distinct().distinctOn('id');
-		const distinctOnFirst = walk().columns(['id']).distinctOn('id').distinct();
-		for (const builder of [distinctFirst, distinctOnFirst]) {
+	it.each([
+		[
+			'distinct before distinctOn',
+			() => walk().columns(['id']).distinct().distinctOn('id'),
+		],
+		[
+			'distinctOn before distinct',
+			() => walk().columns(['id']).distinctOn('id').distinct(),
+		],
+	] as const)(
+		'AC13 gives DISTINCT ON precedence and restores DISTINCT after clearing: %s',
+		(_, build) => {
+			const builder = build();
 			expectDump(builder, `${body} SELECT DISTINCT ON (id) walk.id FROM walk`);
 			expect(builder.buildIntent().query).toMatchObject({
 				distinct: true,
@@ -445,8 +465,8 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 				builder.distinctOn(),
 				`${body} SELECT DISTINCT walk.id FROM walk`,
 			);
-		}
-	});
+		},
+	);
 
 	it('RT1 a ColumnRef is refused in distinctOn and groupBy', () => {
 		const ref = orm.tables.symbols.id as never;
@@ -521,28 +541,39 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 		},
 	);
 
-	it.each([
+	describe.each([
 		['distinctOn', (w: RawCteQueryBuilder, key: string) => w.distinctOn(key)],
 		['groupBy', (w: RawCteQueryBuilder, key: string) => w.groupBy([key])],
-	] as const)(
-		'RT4 %s refuses a name absent from a known projection before executing',
-		async (_, keyBy) => {
-			for (const key of ['nope', 'walk.nope']) {
-				const sql = keyBy(walk().columns(['id']), key);
-				const message =
-					"Local relation 'walk' does not project expression column 'nope'.";
-				expect(() => sql.dump()).toThrow(message);
-				await expect(sql.all()).rejects.toThrow(message);
-				await expect(sql.execute()).rejects.toThrow(message);
-			}
+	] as const)('RT4 %s with a known projection', (_, keyBy) => {
+		for (const [terminal, finish] of [
+			['dump', async (query: RawCteQueryBuilder) => query.dump()],
+			['all', (query: RawCteQueryBuilder) => query.all()],
+			['execute', (query: RawCteQueryBuilder) => query.execute()],
+		] as const) {
+			it.each(['nope', 'walk.nope'])(
+				`refuses %s via ${terminal}`,
+				async (key) => {
+					const query = keyBy(walk().columns(['id']), key);
+					const message =
+						"Local relation 'walk' does not project expression column 'nope'.";
+					await expect(finish(query)).rejects.toThrow(message);
+				},
+			);
+		}
+
+		it('refuses a model-only column under withSchema', () => {
 			expect(() =>
 				keyBy(symbols(orm.withSchema('t1')).columns(['callerId']), 'id').dump(),
 			).toThrow(
 				"Local relation 'symbols' does not project expression column 'id'.",
 			);
+		});
+		it('refuses the CTE name without a matching column', () => {
 			expect(() => keyBy(walk().columns(['id']), 'walk').dump()).toThrow(
 				"Local relation 'walk' does not project expression column 'walk'.",
 			);
+		});
+		it('refuses an outer projection alias that orderBy accepts', () => {
 			const parity = walk()
 				.columns([op('%', exprRef('id'), literal(2)).as('parity')])
 				.orderBy('parity');
@@ -553,13 +584,16 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 			expect(() => keyBy(parity, 'parity').dump()).toThrow(
 				"Local relation 'walk' does not project expression column 'parity'.",
 			);
-		},
-	);
+		});
+	});
 
-	it('RT4 distinguishes compilation from execution and leaves opaque names to PostgreSQL', async () => {
+	it('RT4 compilation of a known key reaches the connection check', async () => {
 		await expect(walk().columns(['id']).distinctOn('id').all()).rejects.toThrow(
-			'Cannot execute recursive().all(): this PgAdapter was constructed without a connection.',
+			/^Cannot execute recursive\(\)\.all\(\): this PgAdapter was constructed without a connection\.(?=\r?\n|$)/,
 		);
+	});
+
+	it('RT4 refuses a grouping qualifier outside the CTE', () => {
 		expect(() => walk().columns(['id']).groupBy(['symbols.id']).dump()).toThrow(
 			'relation column "symbols"."id" has no emitted alias in this query',
 		);
@@ -567,21 +601,35 @@ describe('orm.recursive outer distinct, distinctOn and groupBy (#1319)', () => {
 			walk().columns(['id']).groupBy(['id']),
 			`${body} SELECT walk.id FROM walk GROUP BY walk.id`,
 		);
+	});
+
+	it('RT4 emits an unknown DISTINCT ON key for an opaque projection', () => {
 		expectDump(
 			opaque().columns(['id']).distinctOn('nope'),
 			`${opaqueBody} SELECT DISTINCT ON (nope) walk.id FROM walk`,
 			[1, 0],
 		);
+	});
+
+	it('RT4 emits an unknown GROUP BY key for an opaque projection', () => {
 		expectDump(
 			opaque().columns(['id']).groupBy(['nope']),
 			`${opaqueBody} SELECT walk.id FROM walk GROUP BY walk.nope`,
 			[1, 0],
 		);
+	});
+
+	it('RT4 emits the CTE name as a key with an opaque projection and a computed select target', () => {
 		expectDump(
-			opaque().columns(['id']).distinctOn('walk'),
-			`${opaqueBody} SELECT DISTINCT ON (walk) walk.id FROM walk`,
+			opaque()
+				.columns([op('%', exprRef('id'), literal(2)).as('parity')])
+				.distinctOn('walk'),
+			`${opaqueBody} SELECT DISTINCT ON (walk) id % 2 AS parity FROM walk`,
 			[1, 0],
 		);
+	});
+
+	it('RT4 leaves an opaque outer projection alias to PostgreSQL', () => {
 		expectDump(
 			opaque()
 				.columns([op('%', exprRef('id'), literal(2)).as('parity')])
