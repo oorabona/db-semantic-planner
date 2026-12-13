@@ -85,6 +85,56 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 		'SELECT users.*, manager.id AS "manager.id", manager."managerId" AS "manager.managerId", manager.id AS __dbsp_presence_manager FROM users LEFT JOIN users AS manager ON users."managerId" = manager.id';
 
 	it.each([
+		['a field comparison', eq('users.id', 5), 'users.id = $1'],
+		[
+			'a function comparison',
+			fn('abs', exprRef('users.id')).eq(5),
+			'abs(users.id) = $1',
+		],
+	] as const)(
+		'resolves %s to the emitted root rather than the include table name',
+		(_name, where, filter) => {
+			const { sql, params } = employeeOrm
+				.select('users')
+				.include('manager', { join: 'left', where })
+				.dump();
+
+			expect({ sql, params }).toEqual({
+				sql: `${employeesJoin} WHERE ${filter}`,
+				params: [5],
+			});
+		},
+	);
+
+	it('uses a visible manual join alias that spells a nested include table name', () => {
+		const { sql, params } = employeeOrm
+			.select('posts')
+			.columns(['id'])
+			.join('users', {
+				as: 'users',
+				on: eq('posts.reviewerId', exprRef('users.id')),
+			})
+			.include('author', {
+				join: 'left',
+				select: { type: 'fields', fields: ['id'] },
+				include: [
+					{
+						relation: 'manager',
+						join: 'left',
+						select: { type: 'fields', fields: ['id'] },
+						where: eq('users.id', exprRef('id')),
+					},
+				],
+			})
+			.dump();
+
+		expect({ sql, params }).toEqual({
+			sql: 'SELECT posts.id, author.id AS "author.id", author.id AS __dbsp_presence_author, manager.id AS "author.manager.id", manager.id AS "__dbsp_presence_author.manager" FROM posts JOIN users AS users ON posts."reviewerId" = users.id LEFT JOIN users AS author ON posts."authorId" = author.id LEFT JOIN users AS manager ON author."managerId" = manager.id WHERE users.id = manager.id',
+			params: [],
+		});
+	});
+
+	it.each([
 		[
 			'a qualified comparison',
 			op('=', exprRef('users.id'), param(5)),
@@ -156,17 +206,17 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 		[
 			'a comparison with a qualified operand',
 			eq('id', exprRef('users.id')),
-			'manager.id = users.id THEN users.id ELSE 0 END = $1 AND abs(manager.id) = $2',
+			'manager.id = users.id THEN users.id ELSE 0 END = $1 AND abs(users.id) = $2',
 			[5, 6],
 		],
 		[
 			'a comparison with a nested function',
 			fn('abs', exprRef('users.id')).eq(1),
-			'abs(users.id) = $1 THEN users.id ELSE 0 END = $2 AND abs(manager.id) = $3',
+			'abs(users.id) = $1 THEN users.id ELSE 0 END = $2 AND abs(users.id) = $3',
 			[1, 5, 6],
 		],
 	] as const)(
-		'uses the marked scope for %s inside CASE without changing its sibling',
+		'resolves the written root in %s inside CASE and in its sibling',
 		(_name, when, condition, parameters) => {
 			const { sql, params } = employeeOrm
 				.select('users')
