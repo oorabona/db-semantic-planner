@@ -1,5 +1,14 @@
 # Changelog
 
+## [3.1.1](https://github.com/oorabona/db-semantic-planner/compare/nql-v3.1.0...nql-v3.1.1) (2026-12-13)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/types bumped to 8.3.1
+
 ## [3.1.0](https://github.com/oorabona/db-semantic-planner/compare/nql-v3.0.3...nql-v3.1.0) (2026-12-04)
 
 

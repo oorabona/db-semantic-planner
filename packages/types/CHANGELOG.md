@@ -1,5 +1,12 @@
 # Changelog
 
+## [8.3.1](https://github.com/oorabona/db-semantic-planner/compare/types-v8.3.0...types-v8.3.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **core:** Normalize predicate expressions in WHERE positions ([a99abb4](https://github.com/oorabona/db-semantic-planner/commit/a99abb4be8769cdfd2c1b10c90f545cdfef134df))
+
 ## [8.3.0](https://github.com/oorabona/db-semantic-planner/compare/types-v8.2.0...types-v8.3.0) (2026-12-04)
 
 

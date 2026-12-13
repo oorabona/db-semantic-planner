@@ -1,5 +1,26 @@
 # Changelog
 
+## [11.1.0](https://github.com/oorabona/db-semantic-planner/compare/adapter-pgsql-v11.0.0...adapter-pgsql-v11.1.0) (2026-12-13)
+
+
+### Features
+
+* **core:** Add distinct and group by to recursive reads ([f87e133](https://github.com/oorabona/db-semantic-planner/commit/f87e133c9db773b595f3dcea817407d554f115cc))
+
+
+### Bug Fixes
+
+* **core:** Honor written aliases in join include filters ([f1fa6c9](https://github.com/oorabona/db-semantic-planner/commit/f1fa6c90993a4ba8be17e49ab61d4f3aa48870f9))
+* **core:** Normalize predicate expressions in WHERE positions ([a99abb4](https://github.com/oorabona/db-semantic-planner/commit/a99abb4be8769cdfd2c1b10c90f545cdfef134df))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/core bumped to 9.4.0
+    * @dbsp/types bumped to 8.3.1
+
 ## [11.0.0](https://github.com/oorabona/db-semantic-planner/compare/adapter-pgsql-v10.2.0...adapter-pgsql-v11.0.0) (2026-12-04)
 
 

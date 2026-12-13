@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.0.22](https://github.com/oorabona/db-semantic-planner/compare/mcp-server-v2.0.21...mcp-server-v2.0.22) (2026-12-13)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/core bumped to 9.4.0
+    * @dbsp/types bumped to 8.3.1
+
 ## [2.0.21](https://github.com/oorabona/db-semantic-planner/compare/mcp-server-v2.0.20...mcp-server-v2.0.21) (2026-12-04)
 
 

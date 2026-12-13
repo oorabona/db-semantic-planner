@@ -1,5 +1,27 @@
 # Changelog
 
+## [9.4.0](https://github.com/oorabona/db-semantic-planner/compare/core-v9.3.0...core-v9.4.0) (2026-12-13)
+
+
+### Features
+
+* **core:** Add distinct and group by to recursive reads ([f87e133](https://github.com/oorabona/db-semantic-planner/commit/f87e133c9db773b595f3dcea817407d554f115cc))
+
+
+### Bug Fixes
+
+* **core:** Cap first reads at execution ([#1324](https://github.com/oorabona/db-semantic-planner/issues/1324)) ([c30b3fe](https://github.com/oorabona/db-semantic-planner/commit/c30b3fe1fc55cc054568aec9e41ba94a6e3aa2d5))
+* **core:** Honor written aliases in join include filters ([f1fa6c9](https://github.com/oorabona/db-semantic-planner/commit/f1fa6c90993a4ba8be17e49ab61d4f3aa48870f9))
+* **core:** Normalize predicate expressions in WHERE positions ([a99abb4](https://github.com/oorabona/db-semantic-planner/commit/a99abb4be8769cdfd2c1b10c90f545cdfef134df))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/nql bumped to 3.1.1
+    * @dbsp/types bumped to 8.3.1
+
 ## [9.3.0](https://github.com/oorabona/db-semantic-planner/compare/core-v9.2.0...core-v9.3.0) (2026-12-04)
 
 
