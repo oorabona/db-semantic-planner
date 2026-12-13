@@ -9,6 +9,7 @@ import {
 	createOrm,
 	eq,
 	exprRef,
+	fn,
 	isNull,
 	literal,
 	op,
@@ -36,6 +37,16 @@ const compositionSchema = schema({
 		parentId: { type: 'integer', nullable: true },
 	},
 } as const);
+
+const nodeRelations = schema({
+	nodes: {
+		id: { type: 'integer', primaryKey: true },
+		parentId: ref('nodes', {
+			nullable: true,
+			roles: { parent: 'parent', children: 'children' },
+		}),
+	},
+});
 
 beforeAll(async () => {
 	await dropSchema(SCHEMA);
@@ -137,18 +148,9 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 	});
 
 	it('filters the root row after a beforeQuery hook copies the include predicate', async () => {
-		const model = schema({
-			nodes: {
-				id: { type: 'integer', primaryKey: true },
-				parentId: ref('nodes', {
-					nullable: true,
-					roles: { parent: 'parent', children: 'children' },
-				}),
-			},
-		});
 		let copies = 0;
 		const orm = createOrm({
-			schema: model,
+			schema: nodeRelations,
 			adapter: await getTestAdapter(),
 			hooks: createHookManager().beforeQuery((context) => {
 				copies++;
@@ -169,6 +171,25 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 
 		expect(copies).toBe(1);
 		expect(rows.map((row) => row.id)).toEqual([2]);
+	});
+
+	it('filters a self-join by the written root qualifier in an include comparison', async () => {
+		const orm = createOrm({
+			schema: nodeRelations,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+
+		const rows = await orm
+			.select('nodes')
+			.columns(['id'])
+			.include('parent', {
+				join: 'left',
+				select: { type: 'fields', fields: ['id'] },
+				where: fn('abs', exprRef('nodes.id')).eq(2),
+			})
+			.all();
+
+		expect(rows).toEqual([{ id: 2, parent: { id: 1 } }]);
 	});
 
 	it('a step that joins its own CTE filters the table it scans, not the CTE named like a filtered table', async () => {

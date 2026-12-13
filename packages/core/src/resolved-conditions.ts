@@ -547,7 +547,8 @@ export function resolveConditionContext(
 	}
 	if (mode?.include)
 		writtenQualifiers.set(visible, new Map([[root.table, root]]));
-	let useVisibleIncludeRanges = false;
+	let includeQualifierScope: 'alias-first' | 'legacy' | 'visible' =
+		mode?.include ? 'alias-first' : 'legacy';
 	// ON preserves the authored root qualifier even for a self-join.
 	if (mode?.subqueryRefusal && !mode.include)
 		writtenQualifiers.set(visible, new Map([[root.alias, root]]));
@@ -576,16 +577,19 @@ export function resolveConditionContext(
 		outer: boolean,
 	): ResolvedRange | undefined => {
 		assertQualifierVisible(qualifier, scope);
-		const candidates = scope.filter((r) => r.table === qualifier);
-		// A range named by the qualifier binds first, the root included (an alias
-		// replaces a table's name, as in SQL); the table-name fallback applies only
-		// when no range of this scope carries that name.
+		// A named range takes precedence in include comparisons. Legacy scopes
+		// first keep any written binding, and marked predicates use visible ranges.
+		const rule = !outer && scope === visible ? includeQualifierScope : 'legacy';
 		const exact =
-			(useVisibleIncludeRanges && !outer && scope === visible
-				? undefined
-				: writtenQualifiers.get(scope)?.get(qualifier)) ??
-			scope.find((r) => r.alias === qualifier);
+			(rule === 'legacy'
+				? writtenQualifiers.get(scope)?.get(qualifier)
+				: undefined) ??
+			scope.find((r) => r.alias === qualifier) ??
+			(rule === 'alias-first'
+				? writtenQualifiers.get(scope)?.get(qualifier)
+				: undefined);
 		if (exact) return exact;
+		const candidates = scope.filter((r) => r.table === qualifier);
 		if (candidates.length > 1)
 			throw new Error(
 				`${outer ? 'outerRef' : currentLabel()} qualifier '${qualifier}' is ambiguous between ${candidates
@@ -630,7 +634,7 @@ export function resolveConditionContext(
 			const qualifier = parts.shift()!;
 			const found = matchQualifier(qualifier, ranges, false);
 			if (found) range = found;
-			else if (mode?.include && !useVisibleIncludeRanges)
+			else if (mode?.include && includeQualifierScope !== 'visible')
 				range = allocator.bind(qualifier, qualifier);
 			else
 				throw new Error(
@@ -1675,13 +1679,14 @@ export function resolveConditionContext(
 					body: body(node.subquery, 'scalar', ranges, enclosing),
 				};
 			case 'expression': {
-				const previous = useVisibleIncludeRanges;
-				if (
-					mode?.include &&
-					node.operator === undefined &&
-					node.qualifierScope === 'visible'
-				)
-					useVisibleIncludeRanges = true;
+				const previous = includeQualifierScope;
+				if (mode?.include && node.operator === undefined) {
+					if (node.qualifierScope === 'visible')
+						includeQualifierScope = 'visible';
+					// Preserve unmarked standalone WhereIntent semantics, unless a
+					// surrounding predicate already established visible-range scope.
+					else if (previous !== 'visible') includeQualifierScope = 'legacy';
+				}
 				try {
 					return {
 						kind: 'expression',
@@ -1694,7 +1699,7 @@ export function resolveConditionContext(
 						}),
 					};
 				} finally {
-					useVisibleIncludeRanges = previous;
+					includeQualifierScope = previous;
 				}
 			}
 			default:
