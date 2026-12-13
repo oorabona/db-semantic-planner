@@ -85,15 +85,22 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 		'SELECT users.*, manager.id AS "manager.id", manager."managerId" AS "manager.managerId", manager.id AS __dbsp_presence_manager FROM users LEFT JOIN users AS manager ON users."managerId" = manager.id';
 
 	it.each([
-		['a field comparison', eq('users.id', 5), 'users.id = $1'],
+		['a field comparison', eq('users.id', 5), 'users.id = $1', [5]],
 		[
 			'a function comparison',
 			fn('abs', exprRef('users.id')).eq(5),
 			'abs(users.id) = $1',
+			[5],
+		],
+		[
+			'a qualified right operand',
+			eq('id', exprRef('users.id')),
+			'manager.id = users.id',
+			[],
 		],
 	] as const)(
 		'resolves %s to the emitted root rather than the include table name',
-		(_name, where, filter) => {
+		(_name, where, filter, parameters) => {
 			const { sql, params } = employeeOrm
 				.select('users')
 				.include('manager', { join: 'left', where })
@@ -101,7 +108,7 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 
 			expect({ sql, params }).toEqual({
 				sql: `${employeesJoin} WHERE ${filter}`,
-				params: [5],
+				params: parameters,
 			});
 		},
 	);
@@ -202,6 +209,29 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 		});
 	});
 
+	it('inherits visible scope inside a marked CASE and restores scope for each sibling', () => {
+		const unmarked = (id: number) => ({
+			kind: 'expression' as const,
+			expr: op('=', exprRef('users.id'), param(id)).intent,
+		});
+		const { sql, params } = employeeOrm
+			.select('users')
+			.include('manager', {
+				join: 'left',
+				where: and(
+					op('=', caseWhen(unmarked(5), literal(1)).else(literal(0)), param(1)),
+					unmarked(6),
+					fn('abs', exprRef('users.id')).eq(7),
+				),
+			})
+			.dump();
+
+		expect({ sql, params }).toEqual({
+			sql: `${employeesJoin} WHERE CASE WHEN users.id = $1 THEN 1 ELSE 0 END = $2 AND manager.id = $3 AND abs(users.id) = $4`,
+			params: [5, 1, 6, 7],
+		});
+	});
+
 	it.each([
 		[
 			'a comparison with a qualified operand',
@@ -252,6 +282,25 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 			.dump();
 		expect({ sql, params }).toEqual({
 			sql: 'SELECT posts.id, author.id AS "author.id", author.id AS __dbsp_presence_author FROM posts LEFT JOIN users AS author ON posts."authorId" = author.id WHERE author.id = $1',
+			params: [5],
+		});
+	});
+
+	it('uses the include table fallback for comparisons even when another include reads the same table', () => {
+		const fields = { type: 'fields', fields: ['id'] } as const;
+		const { sql, params } = employeeOrm
+			.select('posts')
+			.columns(['id'])
+			.include('author', {
+				join: 'left',
+				select: fields,
+				where: eq('users.id', 5),
+			})
+			.include('reviewer', { join: 'left', select: fields })
+			.dump();
+
+		expect({ sql, params }).toEqual({
+			sql: 'SELECT posts.id, author.id AS "author.id", author.id AS __dbsp_presence_author, reviewer.id AS "reviewer.id", reviewer.id AS __dbsp_presence_reviewer FROM posts LEFT JOIN users AS author ON posts."authorId" = author.id LEFT JOIN users AS reviewer ON posts."reviewerId" = reviewer.id WHERE author.id = $1',
 			params: [5],
 		});
 	});

@@ -577,18 +577,17 @@ export function resolveConditionContext(
 		outer: boolean,
 	): ResolvedRange | undefined => {
 		assertQualifierVisible(qualifier, scope);
-		const candidates = scope.filter((r) => r.table === qualifier);
 		// A range named by the qualifier binds first, the root included (an alias
 		// replaces a table's name, as in SQL); the table-name fallback applies only
 		// when no range of this scope carries that name.
-		const alias = scope.find((r) => r.alias === qualifier);
+		const rule = !outer && scope === visible ? includeQualifierScope : 'legacy';
 		const written = writtenQualifiers.get(scope)?.get(qualifier);
 		const exact =
-			!outer && scope === visible && includeQualifierScope !== 'legacy'
-				? (alias ??
-					(includeQualifierScope === 'alias-first' ? written : undefined))
-				: (written ?? alias);
+			(rule === 'legacy' ? written : undefined) ??
+			scope.find((r) => r.alias === qualifier) ??
+			(rule === 'alias-first' ? written : undefined);
 		if (exact) return exact;
+		const candidates = scope.filter((r) => r.table === qualifier);
 		if (candidates.length > 1)
 			throw new Error(
 				`${outer ? 'outerRef' : currentLabel()} qualifier '${qualifier}' is ambiguous between ${candidates
