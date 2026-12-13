@@ -1,13 +1,16 @@
 import {
 	caseWhen,
+	createHookManager,
 	createOrm,
 	eq,
 	exprRef,
+	gte,
 	literal,
+	type QueryHookContext,
 	ref,
 	schema,
 } from '@dbsp/core';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createPgAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
 import {
 	closeTestDb,
@@ -293,6 +296,195 @@ describe('#310 bigint js read type e2e', () => {
 			{ id: 2, observedAt: WRITTEN_BIGINT },
 			{ id: 1, observedAt: WRITTEN_BIGINT },
 		]);
+	});
+
+	describe('first() row limits (#1279)', () => {
+		const selectSql =
+			'SELECT readings.id, readings.observed_at FROM bigint_js_read_type_e2e.readings WHERE readings.id >= $1 ORDER BY readings.id ASC';
+		const setSql =
+			'SELECT readings.id, readings.observed_at FROM bigint_js_read_type_e2e.readings WHERE readings.id = $1 UNION ALL SELECT readings.id, readings.observed_at FROM bigint_js_read_type_e2e.readings WHERE readings.id = $2 ORDER BY id DESC';
+		const row1 = { id: 1, observedAt: 9_007_199_254_740_993n };
+		const row2 = { id: 2, observedAt: 9_007_199_254_740_993n };
+		class BoundReadLimit {
+			readonly value = 6;
+			get kind(): 'param' {
+				return 'param';
+			}
+		}
+
+		async function firstReads(hooks?: ReturnType<typeof createHookManager>) {
+			const adapter = createPgAdapter(await getTestPool(), {
+				dbCasing: 'snake_case',
+				schemaName: SCHEMA,
+			});
+			const execute = vi.spyOn(adapter, 'execute');
+			const orm = createOrm({
+				schema: bigintReadSchema,
+				adapter,
+				...(hooks !== undefined && { hooks }),
+			});
+			const base = orm.select('readings').columns(['id', 'observedAt']);
+			return {
+				execute,
+				select: base.where(gte('id', 1)).orderBy('id'),
+				set: base
+					.where(eq('id', 1))
+					.unionAll(base.where(eq('id', 2)))
+					.orderBy('id', 'desc'),
+			};
+		}
+
+		it.each([
+			{
+				kind: 'select',
+				sql: selectSql,
+				params: [1],
+				first: row1,
+				second: row2,
+			},
+			{ kind: 'set', sql: setSql, params: [1, 2], first: row2, second: row1 },
+		] as const)(
+			'caps a $kind read and respects offset and limit zero',
+			async (testCase) => {
+				const { execute, ...reads } = await firstReads();
+				const builder = reads[testCase.kind];
+				await expect(builder.first()).resolves.toEqual(testCase.first);
+				await expect(builder.limit(6).offset(1).first()).resolves.toEqual(
+					testCase.second,
+				);
+				await expect(builder.limit(0).first()).resolves.toBeUndefined();
+				expect(execute).toHaveBeenNthCalledWith(
+					1,
+					expect.objectContaining({
+						sql: `${testCase.sql} LIMIT 1`,
+						parameters: testCase.params,
+					}),
+				);
+				expect(execute).toHaveBeenNthCalledWith(
+					2,
+					expect.objectContaining({
+						sql: `${testCase.sql} LIMIT 1 OFFSET 1`,
+						parameters: testCase.params,
+					}),
+				);
+				expect(execute).toHaveBeenNthCalledWith(
+					3,
+					expect.objectContaining({
+						sql: `${testCase.sql} LIMIT 0`,
+						parameters: testCase.params,
+					}),
+				);
+			},
+		);
+
+		it.each([
+			{
+				kind: 'numeric',
+				limit: 6,
+				sql: `${selectSql} LIMIT 1 OFFSET 1`,
+				params: [1],
+			},
+			{
+				kind: 'bound',
+				limit: new BoundReadLimit(),
+				sql: `${selectSql} LIMIT $2 OFFSET 1`,
+				params: [1, 1],
+			},
+		] as const)(
+			'caps an effective $kind limit with beforeQuery alone',
+			async (testCase) => {
+				const readTypes: string[] = [];
+				const hooks = createHookManager().beforeQuery((ctx) => {
+					readTypes.push(ctx.resultType);
+					return ctx.fixed
+						? ctx
+						: {
+								...ctx,
+								intent: {
+									...ctx.intent,
+									limit: testCase.limit,
+									offset: 1,
+								},
+							};
+				});
+				const { execute, select, set } = await firstReads(hooks);
+				await expect(select.first()).resolves.toEqual(row2);
+				await expect(set.offset(1).first()).resolves.toEqual(row1);
+				expect(readTypes).toEqual(['first', 'first']);
+				expect(execute).toHaveBeenNthCalledWith(
+					1,
+					expect.objectContaining({
+						sql: testCase.sql,
+						parameters: testCase.params,
+					}),
+				);
+				expect(execute).toHaveBeenNthCalledWith(
+					2,
+					expect.objectContaining({
+						sql: `${setSql} LIMIT 1 OFFSET 1`,
+						parameters: [1, 2],
+					}),
+				);
+			},
+		);
+
+		it('preserves an opaque bound LIMIT from beforeQuery', async () => {
+			const hooks = createHookManager().beforeQuery((ctx) => ({
+				...ctx,
+				intent: { ...ctx.intent, limit: { kind: 'param', value: '0' } },
+			}));
+			const { execute, select } = await firstReads(hooks);
+			await expect(select.first()).resolves.toBeUndefined();
+			expect(execute).toHaveBeenCalledWith(
+				expect.objectContaining({
+					sql: `${selectSql} LIMIT $2`,
+					parameters: [1, '0'],
+				}),
+			);
+		});
+
+		it.each(['observer', 'transformer'] as const)(
+			'keeps the full rows for an afterQuery %s',
+			async (kind) => {
+				const observed: { resultType: string; rows: unknown }[] = [];
+				const record = (ctx: QueryHookContext, rows: unknown) => {
+					observed.push({ resultType: ctx.resultType, rows });
+				};
+				const manager = createHookManager();
+				const hooks =
+					kind === 'observer'
+						? manager.observeAfterQuery(record)
+						: manager.afterQuery((ctx, rows) => {
+								record(ctx, rows);
+								return Array.isArray(rows)
+									? ([...rows].reverse() as typeof rows)
+									: rows;
+							});
+				const { execute, select, set } = await firstReads(hooks);
+				const results = [await select.first(), await set.first()];
+				expect(observed).toEqual([
+					{ resultType: 'first', rows: [row1, row2] },
+					{ resultType: 'first', rows: [row2, row1] },
+				]);
+				expect(results).toEqual(
+					kind === 'observer' ? [row1, row2] : [row2, row1],
+				);
+				expect(execute).toHaveBeenNthCalledWith(
+					1,
+					expect.objectContaining({
+						sql: selectSql,
+						parameters: [1],
+					}),
+				);
+				expect(execute).toHaveBeenNthCalledWith(
+					2,
+					expect.objectContaining({
+						sql: setSql,
+						parameters: [1, 2],
+					}),
+				);
+			},
+		);
 	});
 });
 

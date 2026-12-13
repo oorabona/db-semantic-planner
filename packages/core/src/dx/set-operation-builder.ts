@@ -22,7 +22,7 @@ import type {
 } from '../intent-ast.js';
 import type { ModelIR } from '../model-ir.js';
 import { ExecutionError, InvalidOperationError } from './errors.js';
-import type { QueryResultType } from './hooks.js';
+import { hasAfterQueryHooks, hasHooks, type QueryResultType } from './hooks.js';
 import { validateLimit } from './limit-validation.js';
 import {
 	leftmostOperand,
@@ -318,14 +318,21 @@ export class SetOperationBuilderImpl<TResult = unknown>
 
 	private async read(resultType: QueryResultType): Promise<TResult[]> {
 		const adapter = this.requireAdapter();
+		const store = this.hooks?.hookStore;
+		const limitFirst =
+			resultType === 'first' &&
+			adapter.capabilities.supportsSetOperationTail === true &&
+			!(store && hasAfterQueryHooks(store) && hasHooks(store));
+		const intent = limitFirst
+			? { ...this.intent, limit: Math.min(this.intent.limit ?? 1, 1) }
+			: this.intent;
 		return runStatementRead<TResult>({
 			hooks: this.hooks,
 			statement: this.intent,
 			rawIntent: leftmostOperand(this.intent),
 			resultType,
 			schemaName: this.schemaName,
-			compile: () =>
-				adapter.compileSetOperation<TResult>(this.intent, this.model),
+			compile: () => adapter.compileSetOperation<TResult>(intent, this.model),
 			execute: (compiled) =>
 				executeCompiledQuery(
 					adapter,

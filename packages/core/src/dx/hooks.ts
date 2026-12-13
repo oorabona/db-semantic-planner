@@ -458,6 +458,11 @@ export async function withReentrancyGuard<R>(
 	return activeHookStores.run(next, () => fn(store));
 }
 
+/** @internal Whether after-query transformers or observers are registered. */
+export function hasAfterQueryHooks(store: HookStore): boolean {
+	return store.afterQuery.length > 0 || store.afterQueryObservers.length > 0;
+}
+
 /**
  * @internal
  * Checks whether a hook manager has any hooks registered

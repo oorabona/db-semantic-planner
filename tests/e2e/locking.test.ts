@@ -9,11 +9,19 @@
 
 import {
 	createPgAdapter,
+	PgAdapter,
 	PgTransactionAbortSignalError,
 	PgTransactionTimeoutError,
 } from '@dbsp/adapter-pgsql';
-import { batchValues, createOrm, eq, exprRef, schema } from '@dbsp/core';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+	batchValues,
+	createHookManager,
+	createOrm,
+	eq,
+	exprRef,
+	schema,
+} from '@dbsp/core';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createSchema, dropSchema } from './testkit/db.js';
 import {
 	closeTestDb,
@@ -88,6 +96,57 @@ describe('E15 — Row-level locking', () => {
 
 		expect(jobs.length).toBe(5);
 	});
+
+	it.each(['builder', 'beforeQuery'] as const)(
+		'first() preserves a two-row lock from %s',
+		async (source) => {
+			const pool = await getTestPool();
+			const adapter = await getTestAdapter();
+			const hooks =
+				source === 'beforeQuery'
+					? createHookManager().beforeQuery((ctx) => ({
+							...ctx,
+							intent: {
+								...ctx.intent,
+								lock: { strength: 'forUpdate', waitPolicy: 'block' },
+							},
+						}))
+					: undefined;
+			const orm = createOrm({
+				model: jobSchema.model,
+				adapter,
+				...(hooks !== undefined && { hooks }),
+			}).withSchema(SCHEMA);
+			const execute = vi.spyOn(PgAdapter.prototype, 'execute');
+			try {
+				await orm.transaction(async (tx) => {
+					const query = tx
+						.select('jobs')
+						.where(eq('status', 'pending'))
+						.columns(['id'])
+						.orderBy('id')
+						.limit(2);
+					await expect(
+						(source === 'builder' ? query.forUpdate() : query).first(),
+					).resolves.toEqual({ id: 1 });
+					expect(execute).toHaveBeenCalledWith(
+						expect.objectContaining({
+							sql: 'SELECT jobs.id FROM locking_e2e.jobs WHERE jobs.status = $1 ORDER BY jobs.id ASC LIMIT 2 FOR UPDATE',
+							parameters: ['pending'],
+						}),
+					);
+					await expect(
+						pool.query(
+							'SELECT id FROM locking_e2e.jobs WHERE id = $1 FOR UPDATE NOWAIT',
+							[2],
+						),
+					).rejects.toMatchObject({ code: '55P03' });
+				});
+			} finally {
+				execute.mockRestore();
+			}
+		},
+	);
 
 	it('keeps session-level advisory locks on the pinned connection', async () => {
 		const adapter = await getTestAdapter();

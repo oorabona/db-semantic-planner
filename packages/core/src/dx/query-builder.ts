@@ -2,17 +2,18 @@
 import type { Mutable } from '@dbsp/types/internal';
 import { type Adapter, type Dump, executeCompiledQuery } from '../adapter.js';
 import { copyDefaultFilters, getDefaultFilter } from '../default-filter-map.js';
-import type {
-	AggregateIntent,
-	ColumnExpressionIntent,
-	ExpressionIntent,
-	IncludeIntent,
-	JoinIntent,
-	OrderByIntent,
-	QueryIntent,
-	SelectAggregateIntent,
-	SelectIntent,
-	WhereIntent,
+import {
+	type AggregateIntent,
+	type ColumnExpressionIntent,
+	type ExpressionIntent,
+	type IncludeIntent,
+	isParamIntent,
+	type JoinIntent,
+	type OrderByIntent,
+	type QueryIntent,
+	type SelectAggregateIntent,
+	type SelectIntent,
+	type WhereIntent,
 } from '../intent-ast.js';
 import type { ModelIR } from '../model-ir.js';
 import type { PlanOptions, PlanReport } from '../planner.js';
@@ -56,6 +57,7 @@ import {
 } from './filters.js';
 import {
 	type HookStore,
+	hasAfterQueryHooks,
 	hasHooks,
 	normalizeHookError,
 	type QueryHookContext,
@@ -881,7 +883,12 @@ export class QueryBuilderImpl<TResult = unknown>
 			const rows = await this.executeWithHooks<TResult[]>(adapter, 'first');
 			return rows[0];
 		}
-		const rows = await this.all();
+		const limit = Math.min(this.limitValue ?? 1, 1);
+		const builder =
+			this.lockIntent !== undefined || this.limitValue === limit
+				? this
+				: this.limit(limit);
+		const rows = await builder.all();
 		return rows[0];
 	}
 
@@ -1493,7 +1500,14 @@ export class QueryBuilderImpl<TResult = unknown>
 			onHookError: this.ctx.onHookError,
 			onObserverError: this.ctx.onObserverError,
 			prepare: (hookedIntent) => {
-				const intent = this.applyDefaultFiltersToIntent(hookedIntent);
+				const filtered = this.applyDefaultFiltersToIntent(hookedIntent);
+				// Keep the full row array for after-query callbacks and preserve lock coverage.
+				const intent =
+					resultType === 'first' &&
+					filtered.lock === undefined &&
+					!hasAfterQueryHooks(store)
+						? this.capFirstRead(filtered)
+						: filtered;
 				const planOptions: PlanOptions = {
 					...(this.ctx.dialectCapabilities && {
 						dialectCapabilities: this.ctx.dialectCapabilities,
@@ -1540,6 +1554,25 @@ export class QueryBuilderImpl<TResult = unknown>
 				};
 			},
 		});
+	}
+
+	private capFirstRead(intent: QueryIntent): QueryIntent {
+		const { limit } = intent;
+		if (limit === undefined) return { ...intent, limit: 1 };
+		const value =
+			typeof limit === 'number'
+				? limit
+				: isParamIntent(limit)
+					? limit.value
+					: undefined;
+		// Preserve opaque values and let the adapter handle invalid limits.
+		if (typeof value === 'number' && Number.isSafeInteger(value) && value > 1) {
+			return {
+				...intent,
+				limit: typeof limit === 'number' ? 1 : { kind: 'param', value: 1 },
+			};
+		}
+		return intent;
 	}
 
 	/**
