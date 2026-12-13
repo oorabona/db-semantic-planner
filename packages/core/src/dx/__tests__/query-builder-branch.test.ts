@@ -876,6 +876,8 @@ describe('orm.batchValues output columns', () => {
 	});
 
 	it('keeps the copied columns and the validated ordinality option', () => {
+		const firstColumn = [42];
+		const data = [firstColumn, [84]];
 		const columns = ['id', 'ord'];
 		let nextOrdinality = false;
 		const options = Object.defineProperty({}, 'ordinality', {
@@ -883,17 +885,48 @@ describe('orm.batchValues output columns', () => {
 				const value = nextOrdinality;
 				nextOrdinality = true;
 				columns.reverse();
+				firstColumn[0] = 126;
 				return value;
 			},
 		});
 		const batch = orm.batchValues(
-			[[42], [84]],
+			data,
 			columns,
 			['integer', 'integer'],
 			options,
 		);
 		expect(columns).toEqual(['ord', 'id']);
+		expect(data).toEqual([[126], [84]]);
+		expect(batch.data).toEqual([[42], [84]]);
 		expect(batch.columns).toEqual(['id', 'ord']);
 		expect(batch.ordinality).toBe(false);
+	});
+
+	it('rejects a copied ord even if reading the option removes it from caller names', () => {
+		const columns = ['ord'];
+		const options = Object.defineProperty({}, 'ordinality', {
+			get() {
+				columns[0] = 'score';
+				return true;
+			},
+		});
+		expect(() =>
+			orm.batchValues([[42]], columns, ['integer'], options),
+		).toThrow(
+			/^Invalid batchValues: column 'ord' is reserved when ordinality is enabled$/,
+		);
+	});
+
+	it('accepts a copied score even if reading the option adds ord to caller names', () => {
+		const columns = ['score'];
+		const options = Object.defineProperty({}, 'ordinality', {
+			get() {
+				columns[0] = 'ord';
+				return true;
+			},
+		});
+		const batch = orm.batchValues([[42]], columns, ['integer'], options);
+		expect(batch.columns).toEqual(['score']);
+		expect(batch.ordinality).toBe(true);
 	});
 });
