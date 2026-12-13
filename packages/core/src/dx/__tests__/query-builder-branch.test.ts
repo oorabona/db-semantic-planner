@@ -754,3 +754,29 @@ describe('join(batchValuesRef) — identifier validation (GAP-1)', () => {
 		).not.toThrow();
 	});
 });
+
+describe('orm.batchValues output columns', () => {
+	it('rejects a user column named ord when ordinality is enabled', () => {
+		expect(() =>
+			orm.batchValues([[42]], ['ord'], ['integer'], { ordinality: true }),
+		).toThrow(
+			"Invalid batchValues: column 'ord' is reserved when ordinality is enabled",
+		);
+	});
+
+	it('rejects repeated user column names without ordinality', () => {
+		expect(() =>
+			orm.batchValues([[42], [84]], ['id', 'id'], ['integer', 'integer']),
+		).toThrow("Invalid batchValues: duplicate output column 'id'");
+	});
+
+	it('accepts ord without ordinality and keeps quoted names case sensitive', () => {
+		expect(orm.batchValues([[42]], ['ord'], ['integer']).columns).toEqual([
+			'ord',
+		]);
+		expect(
+			orm.batchValues([[42]], ['Ord'], ['integer'], { ordinality: true })
+				.columns,
+		).toEqual(['Ord']);
+	});
+});
