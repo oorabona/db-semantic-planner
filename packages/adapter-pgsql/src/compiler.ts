@@ -2394,19 +2394,18 @@ export class PlanCompiler {
 
 	/**
 	 * Fold WHERE conditions from a join-strategy include decision into the
-	 * accumulated WHERE expression. The join alias is used as currentAlias so
-	 * column refs like `project_id` resolve against the joined table, not root.
+	 * accumulated WHERE expression. The resolved range identifies each operand.
 	 */
 	private compileIncludeWhereConditions(
 		decision: PlanDecision,
+		plan: SimplifiedPlanReport,
 		where: Node | undefined,
 	): Node | undefined {
 		if (decision.includePredicate) {
 			const predicate = decision.includePredicate;
-			const ctx = this.handlerCtx();
 			const condition = compileResolvedCondition(
 				predicate.condition,
-				ctx,
+				this.createSelectWhereContext(plan),
 				this.state,
 			);
 			const projection = this.keylessJoinProjections.get(
@@ -2423,6 +2422,20 @@ export class PlanCompiler {
 		}
 
 		return where;
+	}
+
+	private createSelectWhereContext(
+		plan: SimplifiedPlanReport,
+	): HandlerCompilerContext {
+		const ctx = this.createHandlerContext(
+			plan,
+			this.tableIdentifier(plan.rootTable),
+		);
+		return {
+			...ctx,
+			currentAlias:
+				plan.batchValuesFromAlias ?? ctx.currentAlias ?? plan.rootTable,
+		};
 	}
 
 	private reserveManualJoinAliases(decisions: readonly PlanDecision[]): void {
@@ -2771,17 +2784,9 @@ export class PlanCompiler {
 		let resolvedWherePending = plan.resolvedWhere;
 		const flushRootWhere = () => {
 			if (resolvedWherePending) {
-				const ctx = this.createHandlerContext(
-					plan,
-					this.tableIdentifier(plan.rootTable),
-				);
 				const root = compileResolvedCondition(
 					resolvedWherePending,
-					{
-						...ctx,
-						currentAlias:
-							plan.batchValuesFromAlias ?? ctx.currentAlias ?? plan.rootTable,
-					},
+					this.createSelectWhereContext(plan),
 					this.state,
 				);
 				where = where ? andExpr(where, root) : root;
@@ -2820,7 +2825,7 @@ export class PlanCompiler {
 						targetList,
 						includeJoinResults.get(decision),
 					);
-					where = this.compileIncludeWhereConditions(decision, where);
+					where = this.compileIncludeWhereConditions(decision, plan, where);
 					break;
 
 				case 'join':

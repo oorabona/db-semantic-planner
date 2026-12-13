@@ -13,6 +13,7 @@ import {
 	literal,
 	op,
 	param,
+	ref,
 	schema,
 } from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -133,6 +134,41 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			params: [1, 4],
 		});
 		expect(await query.all()).toEqual([{ id: 5 }, { id: 6 }]);
+	});
+
+	it('filters the root row after a beforeQuery hook copies the include predicate', async () => {
+		const model = schema({
+			nodes: {
+				id: { type: 'integer', primaryKey: true },
+				parentId: ref('nodes', {
+					nullable: true,
+					roles: { parent: 'parent', children: 'children' },
+				}),
+			},
+		});
+		let copies = 0;
+		const orm = createOrm({
+			schema: model,
+			adapter: await getTestAdapter(),
+			hooks: createHookManager().beforeQuery((context) => {
+				copies++;
+				return {
+					...context,
+					intent: { ...structuredClone(context.intent), limit: 2 },
+				};
+			}),
+		}).withSchema(SCHEMA);
+
+		const rows = await orm
+			.select('nodes')
+			.include('parent', {
+				join: 'left',
+				where: op('=', exprRef('nodes.id'), param(2)),
+			})
+			.all();
+
+		expect(copies).toBe(1);
+		expect(rows.map((row) => row.id)).toEqual([2]);
 	});
 
 	it('a step that joins its own CTE filters the table it scans, not the CTE named like a filtered table', async () => {

@@ -34,7 +34,6 @@ import {
 	refuseTypedFunctionObjects,
 	refuseTypedFunctionOriginRef,
 } from './dx/coerce.js';
-import { isPredicateExpressionCondition } from './dx/expressions.js';
 import {
 	CALLBACK_SCOPE,
 	QUANTIFIER_SCOPE,
@@ -548,7 +547,6 @@ export function resolveConditionContext(
 	}
 	if (mode?.include)
 		writtenQualifiers.set(visible, new Map([[root.table, root]]));
-	let useVisibleIncludeRanges = false;
 	// ON preserves the authored root qualifier even for a self-join.
 	if (mode?.subqueryRefusal && !mode.include)
 		writtenQualifiers.set(visible, new Map([[root.alias, root]]));
@@ -575,6 +573,7 @@ export function resolveConditionContext(
 		qualifier: string,
 		scope: readonly ResolvedRange[],
 		outer: boolean,
+		useVisibleIncludeRanges = false,
 	): ResolvedRange | undefined => {
 		assertQualifierVisible(qualifier, scope);
 		const candidates = scope.filter((r) => r.table === qualifier);
@@ -602,6 +601,7 @@ export function resolveConditionContext(
 		ranges: readonly ResolvedRange[],
 		enclosing: readonly (readonly ResolvedRange[])[],
 		outer = false,
+		useVisibleIncludeRanges = false,
 	): ResolvedColumnOperand => {
 		const written = name;
 		const dot = name.lastIndexOf('.');
@@ -629,7 +629,12 @@ export function resolveConditionContext(
 			}
 		} else if (parts.length > 1) {
 			const qualifier = parts.shift()!;
-			const found = matchQualifier(qualifier, ranges, false);
+			const found = matchQualifier(
+				qualifier,
+				ranges,
+				false,
+				useVisibleIncludeRanges,
+			);
 			if (found) range = found;
 			else if (mode?.include && !useVisibleIncludeRanges)
 				range = allocator.bind(qualifier, qualifier);
@@ -1149,9 +1154,10 @@ export function resolveConditionContext(
 		current: ResolvedRange,
 		ranges: readonly ResolvedRange[],
 		enclosing: readonly (readonly ResolvedRange[])[],
+		useVisibleIncludeRanges = false,
 	): ResolvedExpression => {
 		const operand = (name: string, outer = false) =>
-			column(name, current, ranges, enclosing, outer);
+			column(name, current, ranges, enclosing, outer, useVisibleIncludeRanges);
 		const ref = (name: string): ResolvedExpression => ({
 			kind: 'ref',
 			operand: operand(name),
@@ -1160,7 +1166,7 @@ export function resolveConditionContext(
 				!name.includes('.') && { unqualified: true as const }),
 		});
 		const expr = (value: ExpressionIntent) =>
-			expression(value, current, ranges, enclosing);
+			expression(value, current, ranges, enclosing, useVisibleIncludeRanges);
 		const arg = (
 			value: unknown,
 			stringsAreColumns = false,
@@ -1675,25 +1681,25 @@ export function resolveConditionContext(
 					operator: node.operator,
 					body: body(node.subquery, 'scalar', ranges, enclosing),
 				};
-			case 'expression': {
-				const previous = useVisibleIncludeRanges;
-				if (mode?.include && isPredicateExpressionCondition(node))
-					useVisibleIncludeRanges = true;
-				try {
-					return {
-						kind: 'expression',
-						expression: expression(node.expr, current, ranges, enclosing),
-						...(node.operator !== undefined && {
-							comparison: {
-								operator: node.operator,
-								right: rhs(node.value, 'none'),
-							},
-						}),
-					};
-				} finally {
-					useVisibleIncludeRanges = previous;
-				}
-			}
+			case 'expression':
+				return {
+					kind: 'expression',
+					expression: expression(
+						node.expr,
+						current,
+						ranges,
+						enclosing,
+						mode?.include &&
+							node.operator === undefined &&
+							node.qualifierScope === 'visible',
+					),
+					...(node.operator !== undefined && {
+						comparison: {
+							operator: node.operator,
+							right: rhs(node.value, 'none'),
+						},
+					}),
+				};
 			default:
 				throw new Error(
 					`Unsupported predicate kind '${escapeDiagnosticText(String((node as { kind: unknown }).kind))}'`,

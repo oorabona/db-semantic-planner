@@ -295,19 +295,9 @@ function isExpressionPredicateRef(
 
 /** Derive the WHERE representation from a predicate's single canonical intent. */
 export function predicateWhereIntent(predicate: PredicateRef): WhereIntent {
-	if (!isExpressionPredicateRef(predicate)) return predicate.intent;
-	const condition = { kind: 'expression', expr: predicate.intent } as const;
-	predicateExpressionConditions.add(condition);
-	return condition;
-}
-
-// Include WHERE retains the qualifier rules of manually authored intents.
-const predicateExpressionConditions = new WeakSet<WhereExpressionIntent>();
-
-export function isPredicateExpressionCondition(
-	condition: WhereExpressionIntent,
-): boolean {
-	return predicateExpressionConditions.has(condition);
+	return isExpressionPredicateRef(predicate)
+		? { kind: 'expression', expr: predicate.intent, qualifierScope: 'visible' }
+		: predicate.intent;
 }
 
 // ============================================================================

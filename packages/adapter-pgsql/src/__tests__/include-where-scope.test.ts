@@ -1,7 +1,13 @@
 import {
+	and,
+	caseWhen,
 	createOrm,
+	eq,
 	exprRef,
+	fn,
 	fullTextSearch,
+	InvalidOperationError,
+	literal,
 	plan as nativePlan,
 	op,
 	POSTGRESQL_CAPABILITIES,
@@ -61,11 +67,22 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 				roles: { parent: 'manager', children: 'reports' },
 			}),
 		},
+		posts: {
+			id: { type: 'integer', primaryKey: true },
+			authorId: ref('users', { as: 'author' }),
+			reviewerId: ref('users', { as: 'reviewer' }),
+		},
+		audit: { id: 'integer' },
+	});
+	const employeeAdapter = createPgCompileOnlyAdapter({
+		model: employees.model,
 	});
 	const employeeOrm = createOrm({
 		schema: employees,
-		adapter: createPgCompileOnlyAdapter({ model: employees.model }),
+		adapter: employeeAdapter,
 	});
+	const employeesJoin =
+		'SELECT users.*, manager.id AS "manager.id", manager."managerId" AS "manager.managerId", manager.id AS __dbsp_presence_manager FROM users LEFT JOIN users AS manager ON users."managerId" = manager.id';
 
 	it.each([
 		[
@@ -93,7 +110,158 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 				.dump();
 
 			expect({ sql, params }).toEqual({
-				sql: `SELECT users.*, manager.id AS "manager.id", manager."managerId" AS "manager.managerId", manager.id AS __dbsp_presence_manager FROM users LEFT JOIN users AS manager ON users."managerId" = manager.id WHERE ${filter}`,
+				sql: `${employeesJoin} WHERE ${filter}`,
+				params: parameters,
+			});
+		},
+	);
+
+	it('keeps both qualified operands of a copied include predicate', () => {
+		const query = employeeOrm.select('users').include('manager', {
+			join: 'left',
+			where: op(
+				'AND',
+				op('=', exprRef('users.id'), param(5)),
+				op('=', exprRef('manager.id'), param(6)),
+			),
+		});
+		const intent = { ...structuredClone(query.plan().intent), limit: 2 };
+		const { sql, parameters } = employeeAdapter.compile(
+			nativePlan(intent, employees.model),
+		);
+
+		expect({ sql, parameters }).toEqual({
+			sql: `${employeesJoin} WHERE users.id = $1 AND manager.id = $2 LIMIT 2`,
+			parameters: [5, 6],
+		});
+	});
+
+	it('preserves the qualification of an ordinary condition inside CASE', () => {
+		const { sql, params } = employeeOrm
+			.select('users')
+			.include('manager', {
+				join: 'left',
+				where: and(
+					op(
+						'=',
+						caseWhen(eq('users.id', 1), exprRef('users.id')).else(literal(0)),
+						param(5),
+					),
+					fn('abs', exprRef('users.id')).eq(6),
+				),
+			})
+			.dump();
+
+		expect({ sql, params }).toEqual({
+			sql: `${employeesJoin} WHERE CASE WHEN manager.id = $1 THEN users.id ELSE 0 END = $2 AND abs(manager.id) = $3`,
+			params: [1, 5, 6],
+		});
+	});
+
+	it('resolves a logical table name to its sole visible include range', () => {
+		const { sql, params } = employeeOrm
+			.select('posts')
+			.columns(['id'])
+			.include('author', {
+				join: 'left',
+				select: { type: 'fields', fields: ['id'] },
+				where: op('=', exprRef('users.id'), param(5)),
+			})
+			.dump();
+		expect({ sql, params }).toEqual({
+			sql: 'SELECT posts.id, author.id AS "author.id", author.id AS __dbsp_presence_author FROM posts LEFT JOIN users AS author ON posts."authorId" = author.id WHERE author.id = $1',
+			params: [5],
+		});
+	});
+
+	it('reports invisible and ambiguous qualifiers in include predicates', () => {
+		const author = (column: string) =>
+			employeeOrm.select('posts').include('author', {
+				join: 'left',
+				where: op('=', exprRef(column), param(5)),
+			});
+		expect(() => author('audit.id').dump()).toThrow(
+			/^WHERE qualifier 'audit' is not visible in this query\.$/,
+		);
+		expect(() =>
+			author('users.id').include('reviewer', { join: 'left' }).dump(),
+		).toThrow(
+			/^WHERE qualifier 'users' is ambiguous between 'author', 'reviewer'\.$/,
+		);
+	});
+
+	it('names include WHERE for invalid direct and nested predicate arguments', () => {
+		const brand = Symbol.for('dbsp.predicate.v1');
+		const predicate = op('=', exprRef('id'), param(5));
+		const foreign = {
+			[brand]: Reflect.get(predicate, brand),
+			intent: 'foreign',
+		};
+		const query = employeeOrm.select('users');
+		for (const include of [
+			(where: never) => query.include('manager', { join: 'left', where }),
+			(where: never) =>
+				query.include('reports', {
+					join: 'left',
+					include: [{ relation: 'manager', join: 'left', where }],
+				}),
+		]) {
+			expect(() => include(exprRef('id') as never)).toThrowError(
+				new InvalidOperationError(
+					'include where',
+					'expected a PredicateRef; use unsafeAsPredicate() to assert a deliberate boolean expression',
+				),
+			);
+			expect(() => include(foreign as never)).toThrowError(
+				new InvalidOperationError(
+					'include where',
+					"predicate belongs to another @dbsp/core copy; reconstruct it with this copy's predicate factories",
+				),
+			);
+		}
+	});
+
+	it.each([
+		[
+			op('=', exprRef('userProfiles.id'), param(5)),
+			'user_profiles.id = $1',
+			[5],
+		],
+		[
+			fullTextSearch({
+				query: 'Ada',
+				tableAlias: 'userProfiles',
+				fields: [{ name: 'id', boost: 1 }],
+			}),
+			"user_profiles.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(1, paradedb.parse(field => 'id', query_string => $1))])",
+			['Ada'],
+		],
+	] as const)(
+		'uses the emitted snake-case root qualifier in an include WHERE',
+		(condition, filter, parameters) => {
+			const profiles = schema({
+				userProfiles: {
+					id: { type: 'integer', primaryKey: true },
+					managerId: ref('userProfiles', {
+						nullable: true,
+						roles: { parent: 'manager', children: 'reports' },
+					}),
+				},
+			});
+			const orm = createOrm({
+				schema: profiles,
+				adapter: createPgCompileOnlyAdapter({
+					model: profiles.model,
+					dbCasing: 'snake_case',
+				}),
+			});
+			const { sql, params } = orm
+				.select('userProfiles')
+				.include('manager', { join: 'left', where: condition })
+				.dump();
+
+			expect({ sql, params }).toEqual({
+				sql: `SELECT user_profiles.*, manager.id AS "manager.id", manager.manager_id AS "manager.managerId", manager.id AS __dbsp_presence_manager FROM user_profiles LEFT JOIN user_profiles AS manager ON user_profiles.manager_id = manager.id WHERE ${filter}`,
 				params: parameters,
 			});
 		},

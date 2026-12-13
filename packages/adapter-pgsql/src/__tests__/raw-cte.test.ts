@@ -375,6 +375,28 @@ describe('FR-8: orm.recursive() — WITH RECURSIVE CTE', () => {
 		});
 	});
 
+	it('lowers a composed predicate in a recursive outer WHERE', () => {
+		const orm = buildOrm();
+		const { sql, params } = orm
+			.recursive('tree', {
+				base: orm.select('symbols').columns(['id']).where(eq('id', 99)),
+				step: orm.select('tree').columns(['id']),
+			})
+			.where(
+				op(
+					'AND',
+					op('>', exprRef('id'), param(1)),
+					op('<', exprRef('id'), param(4)),
+				),
+			)
+			.dump();
+
+		expect({ sql, params }).toEqual({
+			sql: 'WITH RECURSIVE tree AS (SELECT symbols.id FROM symbols WHERE symbols.id = $1 UNION ALL SELECT tree.id FROM tree) SELECT tree.* FROM tree WHERE tree.id > $2 AND tree.id < $3',
+			params: [99, 1, 4],
+		});
+	});
+
 	it('T8: WITH RECURSIVE keyword is present', () => {
 		const orm = buildOrm() as any;
 
