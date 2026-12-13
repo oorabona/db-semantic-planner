@@ -43,6 +43,9 @@ batchValues(
 const batch = orm.batchValues(data, columns, types, opts?)
 ```
 
+Both forms require unique output names. With `ordinality: true`, `ord` is reserved for the row number.
+Name validation throws `InvalidOperationError` for a collision when you construct the batch.
+
 ### BatchValuesOptions
 
 ```typescript

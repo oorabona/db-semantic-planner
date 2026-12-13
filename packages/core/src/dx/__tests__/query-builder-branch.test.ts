@@ -754,3 +754,179 @@ describe('join(batchValuesRef) — identifier validation (GAP-1)', () => {
 		).not.toThrow();
 	});
 });
+
+describe('orm.batchValues output columns', () => {
+	it('rejects an ordinality collision in a one-column batch', () => {
+		expect(() =>
+			orm.batchValues([[42]], ['ord'], ['integer'], { ordinality: true }),
+		).toThrow(
+			/^Invalid batchValues: column 'ord' is reserved when ordinality is enabled$/,
+		);
+	});
+
+	it.each([
+		['ord', 'id'],
+		['id', 'ord'],
+	])('rejects columns %s, %s with ordinality', (first, second) => {
+		const create = () =>
+			orm.batchValues([[42], [84]], [first, second], ['integer', 'integer'], {
+				ordinality: true,
+			});
+		expect(create).toThrow(InvalidOperationError);
+		expect(create).toThrow(
+			/^Invalid batchValues: column 'ord' is reserved when ordinality is enabled$/,
+		);
+	});
+
+	it.each([false, true])(
+		'rejects repeated names with ordinality %s',
+		(ordinality) => {
+			const create = () =>
+				orm.batchValues(
+					[[42], [84], [126]],
+					['id', 'score', 'id'],
+					['integer', 'integer', 'integer'],
+					{ ordinality },
+				);
+			expect(create).toThrow(InvalidOperationError);
+			expect(create).toThrow(
+				/^Invalid batchValues: duplicate output column 'id'$/,
+			);
+		},
+	);
+
+	it.each([
+		{
+			label: 'duplicate id without options',
+			columns: ['id', 'id'],
+			options: undefined,
+			message: "Invalid batchValues: duplicate output column 'id'",
+		},
+		{
+			label: 'duplicate score with an alias',
+			columns: ['id', 'score', 'score'],
+			options: { alias: 'batch' },
+			message: "Invalid batchValues: duplicate output column 'score'",
+		},
+		{
+			label: 'duplicate ord without ordinality',
+			columns: ['ord', 'ord'],
+			options: { ordinality: false },
+			message: "Invalid batchValues: duplicate output column 'ord'",
+		},
+	])('reports $label', ({ columns, options, message }) => {
+		const data = columns.map(() => [42]);
+		const types = columns.map(() => 'integer');
+		expect(() => orm.batchValues(data, columns, types, options)).toThrow(
+			expect.objectContaining({ message }),
+		);
+	});
+
+	it.each([undefined, { alias: 'requested' }, { ordinality: false }])(
+		'accepts ord without ordinality (%j)',
+		(options) => {
+			expect(
+				orm.batchValues([[42]], ['ord'], ['integer'], options),
+			).toMatchObject({
+				columns: ['ord'],
+				ordinality: false,
+			});
+		},
+	);
+
+	it('keeps output names case sensitive', () => {
+		const batch = orm.batchValues(
+			[[42], [84], [126]],
+			['id', 'ID', 'Ord'],
+			['integer', 'integer', 'integer'],
+			{ ordinality: true },
+		);
+		expect(batch.columns).toEqual(['id', 'ID', 'Ord']);
+	});
+
+	it('validates the copied names rather than reading a column twice', () => {
+		let nextName = 'id';
+		const columns = Object.defineProperty(['id', 'score'], 1, {
+			get() {
+				const name = nextName;
+				nextName = 'score';
+				return name;
+			},
+		});
+		expect(() =>
+			orm.batchValues([[42], [84]], columns, ['integer', 'integer']),
+		).toThrow(/^Invalid batchValues: duplicate output column 'id'$/);
+	});
+
+	it('keeps the validated names when reading a cell mutates the caller names', () => {
+		const columns = ['id', 'score'];
+		const values = Object.defineProperty([84], 0, {
+			get() {
+				columns[1] = 'id';
+				return 84;
+			},
+		});
+		const batch = orm.batchValues([[42], values], columns, [
+			'integer',
+			'integer',
+		]);
+		expect(columns).toEqual(['id', 'id']);
+		expect(batch.columns).toEqual(['id', 'score']);
+		expect(Object.isFrozen(batch.columns)).toBe(true);
+	});
+
+	it('keeps the copied columns and the validated ordinality option', () => {
+		const firstColumn = [42];
+		const data = [firstColumn, [84]];
+		const columns = ['id', 'ord'];
+		let nextOrdinality = false;
+		const options = Object.defineProperty({}, 'ordinality', {
+			get() {
+				const value = nextOrdinality;
+				nextOrdinality = true;
+				columns.reverse();
+				firstColumn[0] = 126;
+				return value;
+			},
+		});
+		const batch = orm.batchValues(
+			data,
+			columns,
+			['integer', 'integer'],
+			options,
+		);
+		expect(columns).toEqual(['ord', 'id']);
+		expect(data).toEqual([[126], [84]]);
+		expect(batch.data).toEqual([[42], [84]]);
+		expect(batch.columns).toEqual(['id', 'ord']);
+		expect(batch.ordinality).toBe(false);
+	});
+
+	it('rejects a copied ord even if reading the option removes it from caller names', () => {
+		const columns = ['ord'];
+		const options = Object.defineProperty({}, 'ordinality', {
+			get() {
+				columns[0] = 'score';
+				return true;
+			},
+		});
+		expect(() =>
+			orm.batchValues([[42]], columns, ['integer'], options),
+		).toThrow(
+			/^Invalid batchValues: column 'ord' is reserved when ordinality is enabled$/,
+		);
+	});
+
+	it('accepts a copied score even if reading the option adds ord to caller names', () => {
+		const columns = ['score'];
+		const options = Object.defineProperty({}, 'ordinality', {
+			get() {
+				columns[0] = 'ord';
+				return true;
+			},
+		});
+		const batch = orm.batchValues([[42]], columns, ['integer'], options);
+		expect(batch.columns).toEqual(['score']);
+		expect(batch.ordinality).toBe(true);
+	});
+});

@@ -1683,27 +1683,18 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 				() => start().from(ab, { columns: ['id', 'id'] }),
 				"from() columns name 'id' twice",
 			);
+			// A caller can supply a descriptor without going through batchValues().
 			refuses(
 				() =>
 					start()
-						.from(
-							o.batchValues([[1], [2]], ['id', 'ord'], ['integer', 'integer'], {
-								ordinality: true,
-							}),
-						)
+						.from({ ...ab, columns: ['id', 'score', 'ord'], ordinality: true })
 						.dump(),
 				"the batch 'batch' has two columns named 'ord'",
 			);
 			refuses(
 				() =>
 					start()
-						.from(
-							o.batchValues(
-								[[1], [2], [3]],
-								['id', 'score', 'score'],
-								['integer', 'integer', 'integer'],
-							),
-						)
+						.from({ ...ab, columns: ['id', 'score', 'score'] })
 						.dump(),
 				"the batch 'batch' has two columns named 'score'",
 			);

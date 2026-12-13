@@ -713,7 +713,7 @@ export interface OrmInstance<DB = Record<string, unknown>> {
 	 * A batch UPDATE takes rows instead: `orm.update(table).batchSet(key, rows)`.
 	 *
 	 * @param data    Column-major arrays: `[idsArray, namesArray, ...]`
-	 * @param columns Column names: `['id', 'name', ...]`
+	 * @param columns Unique column names. `ord` is reserved when ordinality is enabled.
 	 * @param types   PG type names for CAST: `['integer', 'text', ...]`
 	 * @param opts    Optional: alias (default 'batch') and ordinality flag
 	 *

@@ -1,4 +1,4 @@
-import { validateIdentifier } from './errors.js';
+import { InvalidOperationError, validateIdentifier } from './errors.js';
 
 // ============================================================================
 // Structured PostgreSQL type-name grammar
@@ -180,7 +180,7 @@ export function isBatchValuesRef(value: unknown): value is BatchValuesRef {
  * Factory function -- create a BatchValuesRef descriptor.
  *
  * @param data    Column-major arrays: `[idsArray, namesArray, ...]`
- * @param columns Column names: `['id', 'name', ...]`
+ * @param columns Unique column names. `ord` is reserved when ordinality is enabled.
  * @param types   PG type names: `['integer', 'text', ...]`
  * @param opts    Optional: alias and ordinality flag
  */
@@ -216,8 +216,17 @@ export function batchValues(
 	// (AS col1, …) AS alias — an unvalidated name could inject SQL.
 	const alias = opts?.alias ?? 'batch';
 	validateIdentifier(alias, 'alias');
-	for (const col of columns) {
+	const frozenColumns: readonly string[] = Object.freeze([...columns]);
+	const outputNames = new Set<string>();
+	for (const col of frozenColumns) {
 		validateIdentifier(col, 'column');
+		if (outputNames.has(col)) {
+			throw new InvalidOperationError(
+				'batchValues',
+				`duplicate output column '${col}'`,
+			);
+		}
+		outputNames.add(col);
 	}
 	// Defensive copies: freeze all returned arrays so post-construction mutation
 	// of the caller's arrays cannot change what gets compiled.
@@ -229,16 +238,22 @@ export function batchValues(
 	const frozenData: readonly unknown[][] = Object.freeze(
 		data.map((row) => Object.freeze([...row]) as unknown[]),
 	);
-	const frozenColumns: readonly string[] = Object.freeze([...columns]);
 	// Store normalized (trimmed) type names so the adapter's compile-time checks
 	// (e.g. endsWith('[]')) work correctly without re-trimming at every call site.
 	const frozenTypes: readonly string[] = Object.freeze([...normalizedTypes]);
+	const ordinality = opts?.ordinality ?? false;
+	if (ordinality && outputNames.has('ord')) {
+		throw new InvalidOperationError(
+			'batchValues',
+			"column 'ord' is reserved when ordinality is enabled",
+		);
+	}
 	return Object.freeze({
 		__kind: 'batchValues',
 		data: frozenData,
 		columns: frozenColumns,
 		types: frozenTypes,
 		alias,
-		ordinality: opts?.ordinality ?? false,
+		ordinality,
 	});
 }
