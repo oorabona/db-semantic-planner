@@ -217,8 +217,9 @@ export function batchValues(
 	const alias = opts?.alias ?? 'batch';
 	validateIdentifier(alias, 'alias');
 	const ordinality = opts?.ordinality ?? false;
+	const frozenColumns: readonly string[] = Object.freeze([...columns]);
 	const outputNames = new Set<string>();
-	for (const col of columns) {
+	for (const col of frozenColumns) {
 		validateIdentifier(col, 'column');
 		if (ordinality && col === 'ord') {
 			throw new InvalidOperationError(
@@ -244,7 +245,6 @@ export function batchValues(
 	const frozenData: readonly unknown[][] = Object.freeze(
 		data.map((row) => Object.freeze([...row]) as unknown[]),
 	);
-	const frozenColumns: readonly string[] = Object.freeze([...columns]);
 	// Store normalized (trimmed) type names so the adapter's compile-time checks
 	// (e.g. endsWith('[]')) work correctly without re-trimming at every call site.
 	const frozenTypes: readonly string[] = Object.freeze([...normalizedTypes]);

@@ -756,27 +756,72 @@ describe('join(batchValuesRef) — identifier validation (GAP-1)', () => {
 });
 
 describe('orm.batchValues output columns', () => {
-	it('rejects a user column named ord when ordinality is enabled', () => {
-		expect(() =>
-			orm.batchValues([[42]], ['ord'], ['integer'], { ordinality: true }),
-		).toThrow(
-			"Invalid batchValues: column 'ord' is reserved when ordinality is enabled",
+	it.each([
+		['ord', 'id'],
+		['id', 'ord'],
+	])('rejects columns %s, %s with ordinality', (first, second) => {
+		const create = () =>
+			orm.batchValues([[42], [84]], [first, second], ['integer', 'integer'], {
+				ordinality: true,
+			});
+		expect(create).toThrow(InvalidOperationError);
+		expect(create).toThrow(
+			/^Invalid batchValues: column 'ord' is reserved when ordinality is enabled$/,
 		);
 	});
 
-	it('rejects repeated user column names without ordinality', () => {
-		expect(() =>
-			orm.batchValues([[42], [84]], ['id', 'id'], ['integer', 'integer']),
-		).toThrow("Invalid batchValues: duplicate output column 'id'");
+	it.each([false, true])(
+		'rejects repeated names with ordinality %s',
+		(ordinality) => {
+			const create = () =>
+				orm.batchValues(
+					[[42], [84], [126]],
+					['id', 'score', 'id'],
+					['integer', 'integer', 'integer'],
+					{ ordinality },
+				);
+			expect(create).toThrow(InvalidOperationError);
+			expect(create).toThrow(
+				/^Invalid batchValues: duplicate output column 'id'$/,
+			);
+		},
+	);
+
+	it.each([undefined, { alias: 'requested' }, { ordinality: false }])(
+		'accepts ord without ordinality (%j)',
+		(options) => {
+			expect(
+				orm.batchValues([[42]], ['ord'], ['integer'], options),
+			).toMatchObject({
+				columns: ['ord'],
+				ordinality: false,
+			});
+		},
+	);
+
+	it('keeps output names case sensitive', () => {
+		const batch = orm.batchValues(
+			[[42], [84], [126]],
+			['id', 'ID', 'Ord'],
+			['integer', 'integer', 'integer'],
+			{ ordinality: true },
+		);
+		expect(batch.columns).toEqual(['id', 'ID', 'Ord']);
 	});
 
-	it('accepts ord without ordinality and keeps quoted names case sensitive', () => {
-		expect(orm.batchValues([[42]], ['ord'], ['integer']).columns).toEqual([
-			'ord',
+	it('keeps the validated names when reading a cell mutates the caller names', () => {
+		const columns = ['id', 'score'];
+		const values = Object.defineProperty([84], 0, {
+			get() {
+				columns[1] = 'id';
+				return 84;
+			},
+		});
+		const batch = orm.batchValues([[42], values], columns, [
+			'integer',
+			'integer',
 		]);
-		expect(
-			orm.batchValues([[42]], ['Ord'], ['integer'], { ordinality: true })
-				.columns,
-		).toEqual(['Ord']);
+		expect(columns).toEqual(['id', 'id']);
+		expect(batch.columns).toEqual(['id', 'score']);
 	});
 });
