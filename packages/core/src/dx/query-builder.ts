@@ -56,6 +56,7 @@ import {
 } from './filters.js';
 import {
 	type HookStore,
+	hasAfterQueryHooks,
 	hasHooks,
 	normalizeHookError,
 	type QueryHookContext,
@@ -881,7 +882,9 @@ export class QueryBuilderImpl<TResult = unknown>
 			const rows = await this.executeWithHooks<TResult[]>(adapter, 'first');
 			return rows[0];
 		}
-		const rows = await this.all();
+		const limit = Math.min(this.limitValue ?? 1, 1);
+		const builder = this.limitValue === limit ? this : this.limit(limit);
+		const rows = await builder.all();
 		return rows[0];
 	}
 
@@ -1493,7 +1496,12 @@ export class QueryBuilderImpl<TResult = unknown>
 			onHookError: this.ctx.onHookError,
 			onObserverError: this.ctx.onObserverError,
 			prepare: (hookedIntent) => {
-				const intent = this.applyDefaultFiltersToIntent(hookedIntent);
+				const filtered = this.applyDefaultFiltersToIntent(hookedIntent);
+				// After-query callbacks receive the full row array before first() selects a row.
+				const intent =
+					resultType === 'first' && !hasAfterQueryHooks(store)
+						? this.capFirstRead(filtered)
+						: filtered;
 				const planOptions: PlanOptions = {
 					...(this.ctx.dialectCapabilities && {
 						dialectCapabilities: this.ctx.dialectCapabilities,
@@ -1540,6 +1548,20 @@ export class QueryBuilderImpl<TResult = unknown>
 				};
 			},
 		});
+	}
+
+	private capFirstRead(intent: QueryIntent): QueryIntent {
+		const { limit } = intent;
+		if (limit === undefined) return { ...intent, limit: 1 };
+		const value = typeof limit === 'number' ? limit : limit.value;
+		// Preserve opaque values and let the adapter handle invalid limits.
+		if (typeof value === 'number' && Number.isSafeInteger(value) && value > 1) {
+			return {
+				...intent,
+				limit: typeof limit === 'number' ? 1 : { ...limit, value: 1 },
+			};
+		}
+		return intent;
 	}
 
 	/**
