@@ -12,6 +12,7 @@ import {
 	eq,
 	exprRef,
 	gt,
+	param,
 	ref,
 	schema,
 } from '@dbsp/core';
@@ -81,6 +82,36 @@ describe('FR-3: batchValues()', () => {
 		);
 		expect(dump.params[0]).toEqual(['/a', '/b']);
 		expect(dump.params[1]).toEqual(['a.ts', 'b.ts']);
+	});
+
+	it('keeps JSON documents and parameter wrappers as ordinary array elements', () => {
+		const orm = buildOrm();
+		const doc = orm
+			.from(batchValues([[1], [{ a: null }]], ['id', 'doc'], ['int4', 'jsonb']))
+			.dump();
+		expect({ sql: doc.sql, params: doc.params }).toEqual({
+			sql: 'SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS jsonb[])) AS doc) AS batch',
+			params: [[1], [{ a: null }]],
+		});
+		const wrapped = orm
+			.from(
+				batchValues(
+					[
+						[1, 2],
+						['a', param(null)],
+					],
+					['id', 'label'],
+					['int4', 'text'],
+				),
+			)
+			.dump();
+		expect({ sql: wrapped.sql, params: wrapped.params }).toMatchObject({
+			sql: 'SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS label) AS batch',
+			params: [
+				[1, 2],
+				['a', { intent: { kind: 'param', value: null } }],
+			],
+		});
 	});
 
 	it('T2: ordinality adds an ord column', () => {

@@ -14,6 +14,10 @@ import type { MutationReturningItem, WhereIntent } from '@dbsp/types';
 import type { InferClause, Node, OnConflictClause } from '@pgsql/types';
 import { funcCall, sqlColumnRef } from '../ast-helpers.js';
 import {
+	batchMutationLabel,
+	guardColumnArrayNulls,
+} from '../column-array-null-guard.js';
+import {
 	inferPgArrayType,
 	parseRawExpression,
 	stripArraySuffix,
@@ -326,7 +330,7 @@ export function compileUnnestUpsert(
 	const columnArrays = transposeToColumnArrays(columns, values);
 
 	// Build SELECT target list: unnest($N::type[]) AS "col"
-	const targetList: Node[] = columns.map((col, i) => {
+	const unnestArgs = columns.map((col, i) => {
 		const colArray: unknown[] = columnArrays[i] ?? [];
 
 		// Find a non-null sample value for runtime type fallback
@@ -341,23 +345,20 @@ export function compileUnnestUpsert(
 		state.paramIndex++;
 		const paramIdx = state.paramIndex;
 
-		// Build: unnest($N::base_type[])
-		const typeCasted = createTypeCastParamRef(paramIdx, pgBaseType, true);
-		const unnestCall = funcCall('unnest', [typeCasted]);
-
-		// ResTarget with column alias: unnest(...) AS "colname"
-		return {
-			ResTarget: {
-				name: col,
-				val: unnestCall,
-			},
-		};
+		return createTypeCastParamRef(paramIdx, pgBaseType, true);
 	});
+	const targetList: Node[] = columns.map((col, i) => ({
+		ResTarget: { name: col, val: funcCall('unnest', [unnestArgs[i]!]) },
+	}));
 
 	// Build the SELECT statement for INSERT ... SELECT
+	const arrayGuard = guardColumnArrayNulls(columnArrays, unnestArgs, () =>
+		batchMutationLabel('upsert into', dbTable, ctx.schema),
+	);
 	const selectQuery: Node = {
 		SelectStmt: {
 			targetList,
+			...(arrayGuard && { whereClause: arrayGuard }),
 		},
 	};
 
