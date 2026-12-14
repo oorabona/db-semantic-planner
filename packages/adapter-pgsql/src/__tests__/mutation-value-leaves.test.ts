@@ -64,6 +64,14 @@ const dumped = (d: { sql: string; parameters: readonly unknown[] }) => ({
 	sql: d.sql,
 	params: d.parameters,
 });
+const expectedNullGuard = (label: string, array: string, mask: string) =>
+	`CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT pg_catalog.unnest(${array}) AS value, pg_catalog.generate_subscripts(${array}, 1) AS position) AS bound_cells WHERE pg_catalog.get_bit('${mask}'::pg_catalog.varbit, position OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('${label}: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(${array})) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END`;
+const expectedSingleNullGuard = (
+	label: string,
+	array: string,
+	position: number,
+) =>
+	`CASE WHEN NOT ((${array})[${position}] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('${label}: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(${array})) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END`;
 // Expression values are not part of every row type; exercise the runtime contract.
 const update = (score: unknown) =>
 	dumped(
@@ -591,17 +599,43 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 			f: null,
 			d: null,
 		};
+		const sql =
+			'INSERT INTO c (id, ts, j, lts, lj, n, f, d) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS timestamp[])) AS ts, unnest(CAST($3 AS json[])) AS j, unnest(CAST($4 AS timestamptz[])) AS lts, unnest(CAST($5 AS jsonb[])) AS lj, unnest(CAST($6 AS int4[])) AS n, unnest(CAST($7 AS float4[])) AS f, unnest(CAST($8 AS float8[])) AS d';
+		const guards = (label: string) =>
+			[
+				'CAST($2 AS timestamp[])',
+				'CAST($3 AS json[])',
+				'CAST($4 AS timestamptz[])',
+				'CAST($5 AS jsonb[])',
+				'CAST($6 AS int4[])',
+				'CAST($7 AS float4[])',
+				'CAST($8 AS float8[])',
+			]
+				.map((array) => expectedNullGuard(label, array, 'xC'))
+				.join(' AND ');
 		expect(
-			o
-				.insert('c')
-				.values([
-					{ id: 1, ...row },
-					{ id: 2, ...row },
-				])
-				.dump(UNNEST).sql,
-		).toBe(
-			'INSERT INTO c (id, ts, j, lts, lj, n, f, d) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS timestamp[])) AS ts, unnest(CAST($3 AS json[])) AS j, unnest(CAST($4 AS timestamptz[])) AS lts, unnest(CAST($5 AS jsonb[])) AS lj, unnest(CAST($6 AS int4[])) AS n, unnest(CAST($7 AS float4[])) AS f, unnest(CAST($8 AS float8[])) AS d',
-		);
+			dumped(
+				o
+					.insert('c')
+					.values([
+						{ id: 1, ...row },
+						{ id: 2, ...row },
+					])
+					.dump(UNNEST),
+			),
+		).toEqual({
+			sql: `${sql} WHERE ${guards('insert into c')}`,
+			params: [
+				[1, 2],
+				[null, null],
+				[null, null],
+				[null, null],
+				[null, null],
+				[null, null],
+				[null, null],
+				[null, null],
+			],
+		});
 		expect(
 			o
 				.upsert('c')
@@ -613,7 +647,7 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 				.doNothing()
 				.dump(UNNEST).sql,
 		).toBe(
-			'INSERT INTO c (id, ts, j, lts, lj, n, f, d) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS timestamp[])) AS ts, unnest(CAST($3 AS json[])) AS j, unnest(CAST($4 AS timestamptz[])) AS lts, unnest(CAST($5 AS jsonb[])) AS lj, unnest(CAST($6 AS int4[])) AS n, unnest(CAST($7 AS float4[])) AS f, unnest(CAST($8 AS float8[])) AS d ON CONFLICT (id) DO NOTHING',
+			`${sql} WHERE ${guards('upsert into c')} ON CONFLICT (id) DO NOTHING`,
 		);
 	});
 
@@ -644,7 +678,7 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 				UNNEST,
 			),
 		).toEqual({
-			sql: head,
+			sql: `${head} WHERE ${expectedNullGuard('insert into posts', 'CAST($2 AS int4[])', 'xC')}`,
 			params: [
 				[1, 2],
 				[null, null],
@@ -665,6 +699,130 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 		).toEqual({
 			sql: `${head} ON CONFLICT (id) DO UPDATE SET title = $3`,
 			params: [[1, 2], [5, 5], 'u'],
+		});
+	});
+
+	it('keeps scalar SET and column-array parameter positions distinct', () => {
+		const definition = schema({
+			items: {
+				id: { type: 'integer', primaryKey: true },
+				label: { type: 'text', nullable: true },
+				note: { type: 'text', nullable: true },
+				active: 'boolean',
+			},
+		});
+		const db = createOrm({
+			schema: definition,
+			adapter: createPgCompileOnlyAdapter(),
+		});
+		const from =
+			'FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id, pg_catalog.unnest(CAST($3 AS text[])) AS label';
+		const where = 'AS t WHERE items.id = t.id AND items.active = $1';
+		const plain = db
+			.update('items')
+			.batchSet('id', [{ id: 1, label: 'a' }])
+			.set({ note: null })
+			.where(eq('active', true));
+		expect(dumped(plain.dump())).toEqual({
+			sql: `UPDATE items SET label = t.label,note = NULL ${from}) ${where}`,
+			params: [true, [1], ['a']],
+		});
+		const batch = db
+			.update('items')
+			.batchSet('id', [
+				{ id: 1, label: 'a' },
+				{ id: 2, label: null },
+			])
+			.set({ note: 'x' })
+			.where(eq('active', true));
+		expect(dumped(batch.dump())).toEqual({
+			sql: `UPDATE items SET label = t.label,note = $4 ${from} WHERE ${expectedSingleNullGuard('update items', 'CAST($3 AS text[])', 2)}) ${where}`,
+			params: [true, [1, 2], ['a', null], 'x'],
+		});
+	});
+
+	it('keeps null-free column arrays and honors an explicit threshold of zero', () => {
+		const definition = schema({
+			items: {
+				id: { type: 'integer', primaryKey: true },
+				label: { type: 'text', nullable: true },
+			},
+		});
+		const db = createOrm({
+			schema: definition,
+			adapter: createPgCompileOnlyAdapter(),
+		});
+		const head =
+			'INSERT INTO items (id, label) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS text[])) AS label';
+		const ids = Array.from({ length: 51 }, (_, index) => index + 1);
+		const labels = ids.map((id) => `v${id}`);
+		const rows = ids.map((id) => ({ id, label: `v${id}` }));
+		expect(dumped(db.insert('items').values(rows).dump())).toEqual({
+			sql: head,
+			params: [ids, labels],
+		});
+		expect(
+			dumped(
+				db
+					.upsert('items')
+					.values(rows)
+					.onConflict(['id'])
+					.doUpdate({ label: 'set' })
+					.dump(),
+			),
+		).toEqual({
+			sql: `${head} ON CONFLICT (id) DO UPDATE SET label = $3`,
+			params: [ids, labels, 'set'],
+		});
+		const one = [{ id: 1, label: null }];
+		expect(dumped(db.insert('items').values(one).dump(UNNEST))).toEqual({
+			sql: `${head} WHERE ${expectedSingleNullGuard('insert into items', 'CAST($2 AS text[])', 1)}`,
+			params: [[1], [null]],
+		});
+		expect(
+			dumped(
+				db
+					.upsert('items')
+					.values(one)
+					.onConflict(['id'])
+					.doNothing()
+					.dump(UNNEST),
+			),
+		).toEqual({
+			sql: `${head} WHERE ${expectedSingleNullGuard('upsert into items', 'CAST($2 AS text[])', 1)} ON CONFLICT (id) DO NOTHING`,
+			params: [[1], [null]],
+		});
+	});
+
+	it('checks a distinct position for each nullable column array', () => {
+		const definition = schema({
+			items: {
+				id: { type: 'integer', primaryKey: true },
+				label: { type: 'text', nullable: true },
+				note: { type: 'text', nullable: true },
+			},
+		});
+		const db = createOrm({
+			schema: definition,
+			adapter: createPgCompileOnlyAdapter(),
+		});
+		const ids = Array.from({ length: 60 }, (_, index) => index + 1);
+		const write = db.insert('items').values(
+			ids.map((id) => ({
+				id,
+				label: id === 2 ? null : 'a',
+				note: id === 4 ? null : 'n',
+			})),
+		);
+		expect(dumped(write.dump())).toEqual({
+			sql:
+				'INSERT INTO items (id, label, note) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS text[])) AS label, unnest(CAST($3 AS text[])) AS note ' +
+				`WHERE ${expectedSingleNullGuard('insert into items', 'CAST($2 AS text[])', 2)} AND ${expectedSingleNullGuard('insert into items', 'CAST($3 AS text[])', 4)}`,
+			params: [
+				ids,
+				['a', null, ...Array(58).fill('a')],
+				['n', 'n', 'n', null, ...Array(56).fill('n')],
+			],
 		});
 	});
 

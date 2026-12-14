@@ -12,6 +12,7 @@ import {
 	eq,
 	exprRef,
 	gt,
+	param,
 	ref,
 	schema,
 } from '@dbsp/core';
@@ -82,6 +83,107 @@ describe('FR-3: batchValues()', () => {
 		expect(dump.params[0]).toEqual(['/a', '/b']);
 		expect(dump.params[1]).toEqual(['a.ts', 'b.ts']);
 	});
+
+	it('keeps JSON documents and parameter wrappers as ordinary array elements', () => {
+		const orm = buildOrm();
+		const doc = orm
+			.from(batchValues([[1], [{ a: null }]], ['id', 'doc'], ['int4', 'jsonb']))
+			.dump();
+		expect({ sql: doc.sql, params: doc.params }).toEqual({
+			sql: 'SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS jsonb[])) AS doc) AS batch',
+			params: [[1], [{ a: null }]],
+		});
+		const wrapped = orm
+			.from(
+				batchValues(
+					[
+						[1, 2],
+						['a', param(null)],
+					],
+					['id', 'label'],
+					['int4', 'text'],
+				),
+			)
+			.dump();
+		expect({ sql: wrapped.sql, params: wrapped.params }).toStrictEqual({
+			sql: 'SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS label) AS batch',
+			params: [
+				[1, 2],
+				['a', param(null)],
+			],
+		});
+		expect(JSON.stringify(wrapped.params)).toBe(
+			'[[1,2],["a",{"intent":{"kind":"param","value":null}}]]',
+		);
+	});
+
+	const limitedTextRead = (predicate: string) =>
+		`SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS text[])) AS v WHERE CASE WHEN ${predicate} THEN true ELSE CAST(pg_catalog.concat('batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS batch LIMIT 1`;
+
+	it.each([
+		{
+			positions: [100_000],
+			test: 'NOT ((CAST($1 AS text[]))[100000] IS DISTINCT FROM NULL)',
+		},
+		{
+			positions: [99_999, 100_000],
+			test: 'NOT (EXISTS (SELECT 1 FROM (SELECT CAST($1 AS text[]) AS cells OFFSET 0) AS bound_array WHERE bound_array.cells[99999] IS DISTINCT FROM NULL OR bound_array.cells[100000] IS DISTINCT FROM NULL))',
+		},
+		{
+			positions: [25_000, 50_000, 75_000, 100_000],
+			test: 'NOT (EXISTS (SELECT 1 FROM (SELECT CAST($1 AS text[]) AS cells OFFSET 0) AS bound_array WHERE bound_array.cells[25000] IS DISTINCT FROM NULL OR bound_array.cells[50000] IS DISTINCT FROM NULL OR bound_array.cells[75000] IS DISTINCT FROM NULL OR bound_array.cells[100000] IS DISTINCT FROM NULL))',
+		},
+	])(
+		'checks exactly the NULL positions $positions in a large batch read',
+		({ positions, test }) => {
+			const orm = buildOrm();
+			const cells: (string | null)[] = Array(100_000).fill('a');
+			for (const position of positions) cells[position - 1] = null;
+			const dump = orm
+				.from(batchValues([cells], ['v'], ['text']))
+				.limit(1)
+				.dump();
+			expect(dump.sql).toBe(limitedTextRead(test));
+			expect(dump.params).toStrictEqual([cells]);
+		},
+	);
+
+	it.each([
+		{ length: 32_767, count: 2, mask: `x8${'0'.repeat(8190)}2` },
+		{ length: 32_768, count: 2, positions: [1, 32_768] },
+		{
+			length: 100_000,
+			count: 128,
+			positions: [1, ...Array.from({ length: 127 }, (_, i) => 99_874 + i)],
+		},
+		{
+			length: 100_000,
+			count: 129,
+			mask: `x8${'0'.repeat(24967)}${'F'.repeat(32)}`,
+		},
+	])(
+		'checks all $count NULL positions in $length cells at the guard boundary',
+		({ length, count, mask, positions }) => {
+			const orm = buildOrm();
+			const cells: (string | null)[] = Array(length).fill('a');
+			cells[0] = null;
+			cells.fill(null, length - count + 1);
+			const dump = orm
+				.from(batchValues([cells], ['v'], ['text']))
+				.limit(1)
+				.dump();
+			expect(dump.params).toStrictEqual([cells]);
+			const subscripts = positions
+				?.map(
+					(position) => `bound_array.cells[${position}] IS DISTINCT FROM NULL`,
+				)
+				.join(' OR ');
+			const test = positions
+				? `NOT (EXISTS (SELECT 1 FROM (SELECT CAST($1 AS text[]) AS cells OFFSET 0) AS bound_array WHERE ${subscripts}))`
+				: `NOT (EXISTS (SELECT 1 FROM (SELECT pg_catalog.unnest(CAST($1 AS text[])) AS value, pg_catalog.generate_subscripts(CAST($1 AS text[]), 1) AS position) AS bound_cells WHERE pg_catalog.get_bit('${mask}'::pg_catalog.varbit, position OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL))`;
+			expect(dump.sql).toBe(limitedTextRead(test));
+		},
+	);
 
 	it('T2: ordinality adds an ord column', () => {
 		const orm = buildOrm();

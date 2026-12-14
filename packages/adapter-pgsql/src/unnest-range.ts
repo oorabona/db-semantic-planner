@@ -45,6 +45,7 @@ export function unnestRange(
 	alias: string,
 	columns: readonly UnnestRangeColumn[],
 	ordinalityColumn?: string,
+	where?: Node,
 ): Node {
 	const targets: Node[] = columns.map((column) =>
 		sqlResTarget(
@@ -91,7 +92,7 @@ export function unnestRange(
 	}
 	return {
 		RangeSubselect: {
-			subquery: selectStmt({ targetList: targets }),
+			subquery: selectStmt({ targetList: targets, ...(where && { where }) }),
 			alias: { aliasname: alias },
 		},
 	} as Node;
