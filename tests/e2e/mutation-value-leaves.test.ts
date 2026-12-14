@@ -1714,7 +1714,7 @@ describe('matchInput', () => {
 				await expect(ordinary.execute()).rejects.toThrow(
 					expect.objectContaining({ message: notSubquery(mode) }),
 				);
-				expect(kind).toHaveBeenCalledTimes(1);
+				expect(kind).not.toHaveBeenCalled();
 				expect(method).toHaveBeenCalledTimes(1);
 				kind.mockClear();
 				method.mockClear();
@@ -1728,22 +1728,24 @@ describe('matchInput', () => {
 				await expect(cleared.execute()).rejects.toThrow(
 					expect.objectContaining({ message: notSubquery(mode) }),
 				);
-				expect(kind).toHaveBeenCalledTimes(1);
+				expect(kind).not.toHaveBeenCalled();
 				expect(method).toHaveBeenCalledTimes(1);
-				for (const method of ['buildIntent', 'buildSubqueryIntent']) {
+				for (const member of ['buildIntent', 'buildSubqueryIntent']) {
 					const alternating = vi
 						.fn()
 						.mockReturnValueOnce('plain')
 						.mockReturnValue(() => null);
-					const varying = Object.defineProperty({ tag: 'unwritten' }, method, {
+					const varying = Object.defineProperty({ tag: 'kept' }, member, {
+						enumerable: true,
 						get: alternating,
 					});
 					const dumped = build(db, 'alternating', varying).returning(['doc']);
 					expect(alternating).toHaveBeenCalledTimes(0);
-					expect(() => dumped.dump()).toThrow(
-						expect.objectContaining({ message: notSubquery(mode) }),
-					);
-					expect(alternating).toHaveBeenCalledTimes(2);
+					expect(dumped.dump().parameters).toStrictEqual([
+						'alternating',
+						{ tag: 'kept', [member]: 'plain' },
+					]);
+					expect(alternating).toHaveBeenCalledTimes(1);
 				}
 				const failure = new Error('ordinary accessor failed');
 				const throwing = vi.fn(() => {
@@ -1786,7 +1788,7 @@ describe('matchInput', () => {
 							expect.objectContaining({ message: nonPlainJson(mode) }),
 						),
 					]);
-					expect(reads).toStrictEqual(['ordinary', 'ordinary']);
+					expect(reads).toStrictEqual(['ordinary']);
 				}
 			}
 			expect(
@@ -3060,18 +3062,21 @@ describe('matchInput', () => {
 				const getter = vi
 					.fn()
 					.mockReturnValueOnce('plain')
-					.mockReturnValueOnce(() => null)
-					.mockReturnValue('plain');
+					.mockReturnValue(() => null);
 				const invalidMethod = vi.fn(() => () => null);
 				const doc =
 					result === 'unchanged'
 						? Object.defineProperty({ tag: 'kept' }, 'buildIntent', {
+								enumerable: true,
 								get: getter,
 							})
 						: { tag: 'kept' };
 				const k = `${mode}-${result}`;
 				let hooks = createHookManager();
-				const expected = { tag: result === 'unchanged' ? 'kept' : 'accepted' };
+				const expected =
+					result === 'unchanged'
+						? { tag: 'kept', buildIntent: 'plain' }
+						: { tag: 'accepted' };
 				const next = vi.fn();
 				if (result !== 'unchanged')
 					hooks = hooks.beforeMutation(<T>(ctx: MutationHookContext<T>) => ({
@@ -3109,11 +3114,13 @@ describe('matchInput', () => {
 				await expect(
 					build(db, k, doc).returning(['doc']).execute(),
 				).resolves.toStrictEqual([{ doc: expected }]);
-				expect(events).toStrictEqual([
-					{ message: notSubquery(mode), phase: 'beforeMutation' },
-				]);
-				if (result === 'unchanged') expect(getter).toHaveBeenCalledTimes(3);
-				else {
+				if (result === 'unchanged') {
+					expect(events).toStrictEqual([]);
+					expect(getter).toHaveBeenCalledTimes(1);
+				} else {
+					expect(events).toStrictEqual([
+						{ message: notSubquery(mode), phase: 'beforeMutation' },
+					]);
 					expect(invalidMethod).toHaveBeenCalledTimes(1);
 					expect(next).toHaveBeenCalledExactlyOnceWith({ k, doc: expected });
 				}
@@ -3124,10 +3131,10 @@ describe('matchInput', () => {
 		).toStrictEqual([
 			{ k: 'insert-null-return', doc: { tag: 'accepted' } },
 			{ k: 'insert-replacement', doc: { tag: 'accepted' } },
-			{ k: 'insert-unchanged', doc: { tag: 'kept' } },
+			{ k: 'insert-unchanged', doc: { tag: 'kept', buildIntent: 'plain' } },
 			{ k: 'upsert-null-return', doc: { tag: 'accepted' } },
 			{ k: 'upsert-replacement', doc: { tag: 'accepted' } },
-			{ k: 'upsert-unchanged', doc: { tag: 'kept' } },
+			{ k: 'upsert-unchanged', doc: { tag: 'kept', buildIntent: 'plain' } },
 		]);
 	});
 
@@ -5181,6 +5188,496 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				})
 				.filter((query) => query.sql?.startsWith(prefix));
 
+		it('captures a proxy-wrapped array as JSON array data', async () => {
+			const array = Object.assign(Object.setPrototypeOf([1, 2], null), {
+				kind: 'param',
+				value: 3,
+			});
+			await orm
+				.insert('posts')
+				.values({
+					id: 1,
+					meta: new Proxy(array, {}) as never,
+				})
+				.execute();
+			expect(await stored()).toEqual([{ doc: '[1, 2]', is_null: false }]);
+		});
+
+		it('does not read an enumerable symbol getter while capturing JSON data', async () => {
+			const read = vi.fn(() => {
+				throw new Error('symbol getter was called');
+			});
+			const doc = Object.defineProperty(
+				{ kind: 'param', value: 7 },
+				Symbol('metadata'),
+				{
+					enumerable: true,
+					get: read,
+				},
+			);
+			await orm.insert('posts').values({ id: 1, meta: doc }).execute();
+			expect(read).not.toHaveBeenCalled();
+			expect(await stored()).toEqual([
+				{ doc: '{"kind": "param", "value": 7}', is_null: false },
+			]);
+		});
+
+		it('lets a hook replace a document before reading its throwing getter', async () => {
+			const read = vi.fn(() => {
+				throw new Error('discarded getter was called');
+			});
+			const seen = vi.fn();
+			const hooks = createHookManager().beforeMutation(
+				<T>(ctx: MutationHookContext<T>) => {
+					seen();
+					return { ...ctx, data: { id: 1, meta: { kept: true } } as T };
+				},
+			);
+			const hooked = createOrm({
+				schema: db,
+				hooks,
+				adapter: createPgAdapter(await getTestPool(), { schemaName: SCHEMA }),
+			});
+			const doc = {
+				kind: 'param',
+				value: 7,
+				get extra() {
+					return read();
+				},
+			};
+			await hooked.insert('posts').values({ id: 1, meta: doc }).execute();
+			expect(seen).toHaveBeenCalledTimes(1);
+			expect(read).not.toHaveBeenCalled();
+			expect(await stored()).toEqual([
+				{ doc: '{"kept": true}', is_null: false },
+			]);
+		});
+
+		it.each(['toJSON', 'toPostgres'] as const)(
+			'uses the source receiver of a non-enumerable %s getter on insert',
+			async (method) => {
+				const source = new WeakMap<object, { serialized: boolean }>();
+				const doc = { kind: 'param', value: 7 };
+				source.set(doc, { serialized: true });
+				const read = vi.fn(function (this: object) {
+					const payload = source.get(this);
+					if (!payload) throw new Error('wrong serializer receiver');
+					return () =>
+						method === 'toPostgres' ? JSON.stringify(payload) : payload;
+				});
+				Object.defineProperty(doc, method, { get: read });
+				await orm.insert('posts').values({ id: 1, meta: doc }).execute();
+				expect(read).toHaveBeenCalledTimes(1);
+				expect(read.mock.contexts[0]).toBe(doc);
+				expect(await stored()).toEqual([
+					{ doc: '{"serialized": true}', is_null: false },
+				]);
+			},
+		);
+
+		it.each(['insert', 'upsert'] as const)(
+			'keeps nullable %s rows on VALUES when the accepted document has an accessor',
+			async (operation) => {
+				if (operation === 'upsert') await seed();
+				const read = vi.fn(() => 'document');
+				const doc = {
+					get kind() {
+						return read();
+					},
+					value: 7,
+				};
+				const proposedRows = rows(51, (id) => ({
+					meta: id === 1 ? doc : { ordinary: true },
+					title: null,
+				}));
+				const client = await (await getTestPool()).connect();
+				const send = vi.spyOn(client, 'query');
+				try {
+					await client.query('SET array_nulls TO off');
+					const borrowed = createOrm({
+						schema: db,
+						adapter: createPgAdapter(client, {
+							schemaName: SCHEMA,
+							borrowedClient: true,
+							preparedStatements: false,
+						}),
+					});
+					const write =
+						operation === 'insert'
+							? borrowed.insert('posts').values(proposedRows as never)
+							: borrowed
+									.upsert('posts')
+									.values(proposedRows as never)
+									.onConflict(['id'])
+									.doUpdate();
+					await write.execute();
+					const ids = Array.from({ length: 51 }, (_, index) => index + 1);
+					const groups = ids.map((id) => `($${2 * id - 1}, $${2 * id}, NULL)`);
+					const conflict =
+						operation === 'insert'
+							? ''
+							: ' ON CONFLICT (id) DO UPDATE SET meta = excluded.meta, title = excluded.title';
+					expect(
+						submittedWrites(send.mock.calls, `INSERT INTO ${posts} `),
+					).toEqual([
+						{
+							sql: `INSERT INTO ${posts} (id, meta, title) VALUES ${groups.join(', ')}${conflict}`,
+							parameters: ids.flatMap((id) => [
+								id,
+								id === 1 ? { kind: 'document', value: 7 } : { ordinary: true },
+							]),
+						},
+					]);
+					expect(read).toHaveBeenCalledTimes(1);
+					expect(await stored()).toEqual([
+						{ doc: '{"kind": "document", "value": 7}', is_null: false },
+					]);
+					expect(
+						await query(
+							`SELECT count(*)::int AS count FROM ${posts} WHERE title IS NULL`,
+						),
+					).toEqual([{ count: 51 }]);
+				} finally {
+					send.mockRestore();
+					await client.query('RESET array_nulls');
+					client.release();
+				}
+			},
+		);
+
+		it('binds the captured descriptive builder member without reading a second callable result', async () => {
+			const read = vi
+				.fn()
+				.mockReturnValueOnce('description')
+				.mockReturnValue(() => ({}));
+			const doc = {
+				kind: 'param',
+				value: 7,
+				get buildIntent() {
+					return read();
+				},
+			};
+			await orm.insert('posts').values({ id: 1, meta: doc }).execute();
+			expect(read).toHaveBeenCalledTimes(1);
+			expect(await stored()).toEqual([
+				{
+					doc: '{"kind": "param", "value": 7, "buildIntent": "description"}',
+					is_null: false,
+				},
+			]);
+		});
+
+		it('still refuses a callable builder member behind an accessor discriminator', async () => {
+			await seed();
+			const readKind = vi.fn(() => 'ref');
+			const readBuilder = vi.fn(() => () => ({}));
+			const doc = {
+				get kind() {
+					return readKind();
+				},
+				column: 'meta',
+				outer: true,
+				get buildSubqueryIntent() {
+					return readBuilder();
+				},
+			};
+			await expect(async () =>
+				orm
+					.update('posts')
+					.where(eq('id', 1))
+					.set({ meta: doc as never })
+					.execute(),
+			).rejects.toThrow('this builder is not a subquery');
+			expect(readKind).not.toHaveBeenCalled();
+			expect(readBuilder).toHaveBeenCalledTimes(1);
+			expect(await stored()).toEqual([
+				{ doc: '{"previous": true}', is_null: false },
+			]);
+		});
+
+		it.each([
+			{ member: 'callable', keep: 'previous', errors: ['beforeMutation'] },
+			{ member: 'descriptive', keep: 'candidate', errors: [] },
+		])(
+			'uses the accepted row after a hook supplies a $member builder-member getter',
+			async ({ member, keep, errors }) => {
+				const read = vi.fn(() =>
+					member === 'callable' ? () => null : 'description',
+				);
+				const doc = Object.defineProperty({ tag: 'candidate' }, 'buildIntent', {
+					get: read,
+				});
+				const seenErrors = vi.fn();
+				const hooks = createHookManager()
+					.beforeMutation(<T>(ctx: MutationHookContext<T>) => ({
+						...ctx,
+						data: [{ id: 1, meta: doc }] as T[],
+					}))
+					.beforeMutation(<T>(ctx: MutationHookContext<T>) => {
+						const row = (Array.isArray(ctx.data)
+							? ctx.data[0]
+							: ctx.data) as unknown as {
+							meta: { tag: string };
+						};
+						return {
+							...ctx,
+							data: [{ id: 1, meta: { stored: row.meta.tag } }] as T[],
+						};
+					});
+				const hooked = createOrm({
+					schema: db,
+					hooks,
+					adapter: createPgAdapter(await getTestPool(), { schemaName: SCHEMA }),
+					onHookError(error, _hook, _ctx, phase) {
+						seenErrors(phase, error.message);
+						return 'continue';
+					},
+				});
+				await hooked
+					.insert('posts')
+					.values({ id: 1, meta: { tag: 'previous' } })
+					.execute();
+				expect(await stored()).toEqual([
+					{ doc: `{"stored": "${keep}"}`, is_null: false },
+				]);
+				expect(seenErrors.mock.calls).toEqual(
+					errors.map((phase) => [
+						phase,
+						'Invalid insert: this builder is not a subquery; use orm.select(...), subquery(table) or a SubqueryExpression',
+					]),
+				);
+				expect(read).toHaveBeenCalledTimes(1);
+			},
+		);
+
+		it('refuses a class instance with a callable builder member during hook acceptance', async () => {
+			const read = vi.fn(() => () => null);
+			class Document {
+				tag = 'candidate';
+				get buildIntent() {
+					return read();
+				}
+			}
+			const seenError = vi.fn();
+			const hooks = createHookManager()
+				.beforeMutation(<T>(ctx: MutationHookContext<T>) => ({
+					...ctx,
+					data: { id: 1, meta: new Document() } as T,
+				}))
+				.beforeMutation(<T>(ctx: MutationHookContext<T>) => {
+					const row = ctx.data as { meta: { tag: string } };
+					return {
+						...ctx,
+						data: { id: 1, meta: { stored: row.meta.tag } } as T,
+					};
+				});
+			const hooked = createOrm({
+				schema: db,
+				hooks,
+				adapter: createPgAdapter(await getTestPool(), { schemaName: SCHEMA }),
+				onHookError(error, _hook, _ctx, phase) {
+					seenError(error.message, phase);
+					return 'continue';
+				},
+			});
+			await hooked
+				.insert('posts')
+				.values({ id: 1, meta: { tag: 'previous' } })
+				.execute();
+			expect(await stored()).toStrictEqual([
+				{ doc: '{"stored": "previous"}', is_null: false },
+			]);
+			expect(seenError).toHaveBeenCalledExactlyOnceWith(
+				'Invalid insert: this builder is not a subquery; use orm.select(...), subquery(table) or a SubqueryExpression',
+				'beforeMutation',
+			);
+			expect(read).toHaveBeenCalledTimes(1);
+		});
+
+		it('carries a class instance through hooks and binds its captured builder member', async () => {
+			const read = vi
+				.fn()
+				.mockReturnValueOnce('description')
+				.mockReturnValue(() => null);
+			const serialize = vi.fn();
+			class Document {
+				#tag = 'source receiver';
+				tag = 'candidate';
+				toJSON() {
+					serialize(this.#tag);
+					return this;
+				}
+			}
+			const doc = Object.defineProperty(new Document(), 'buildIntent', {
+				enumerable: true,
+				get: read,
+			});
+			const seen = vi.fn();
+			const observed = vi.fn();
+			const after = vi.fn();
+			const hooks = createHookManager()
+				.beforeMutation(<T>(ctx: MutationHookContext<T>) => ({
+					...ctx,
+					data: { id: 1, meta: doc } as T,
+				}))
+				.beforeMutation((ctx) => {
+					seen((ctx.data as { meta: unknown }).meta === doc);
+				})
+				.observeAfterMutation((ctx) => {
+					observed((ctx.data as { meta: unknown }).meta);
+				})
+				.afterMutation((ctx) => {
+					after((ctx.data as { meta: unknown }).meta === doc);
+				});
+			const hooked = createOrm({
+				schema: db,
+				hooks,
+				adapter: createPgAdapter(await getTestPool(), { schemaName: SCHEMA }),
+			});
+			await hooked
+				.insert('posts')
+				.values({ id: 1, meta: { tag: 'previous' } })
+				.execute();
+			expect(seen).toHaveBeenCalledExactlyOnceWith(true);
+			expect(observed).toHaveBeenCalledExactlyOnceWith({
+				tag: 'candidate',
+				buildIntent: 'description',
+			});
+			expect(after).toHaveBeenCalledExactlyOnceWith(true);
+			expect(read).toHaveBeenCalledTimes(1);
+			expect(serialize).toHaveBeenCalledExactlyOnceWith('source receiver');
+			expect(await stored()).toStrictEqual([
+				{
+					doc: '{"tag": "candidate", "buildIntent": "description"}',
+					is_null: false,
+				},
+			]);
+		});
+
+		it.each(['kind', 'value'] as const)(
+			'refuses an enumerable %s getter supplied by a batch hook without reading a discarded cell',
+			async (property) => {
+				await seed();
+				const discarded = vi.fn(() => {
+					throw new Error('discarded assignment was read');
+				});
+				const read = vi.fn(() => {
+					throw new Error('accepted accessor was read');
+				});
+				const replacement = vi.fn();
+				const doc = Object.defineProperty(
+					{ kind: 'param', value: 7 },
+					property,
+					{
+						enumerable: true,
+						get: read,
+					},
+				);
+				const hooks = createHookManager()
+					.beforeMutation(<T>(ctx: MutationHookContext<T>) => ({
+						...ctx,
+						data: [
+							Object.defineProperty({ id: 1 }, 'meta', {
+								enumerable: true,
+								get: discarded,
+							}),
+						] as T[],
+					}))
+					.beforeMutation(<T>(ctx: MutationHookContext<T>) => {
+						replacement();
+						return { ...ctx, data: [{ id: 1, meta: doc }] as T[] };
+					});
+				const client = await (await getTestPool()).connect();
+				const send = vi.spyOn(client, 'query');
+				try {
+					const hooked = createOrm({
+						schema: db,
+						hooks,
+						adapter: createPgAdapter(client, {
+							schemaName: SCHEMA,
+							borrowedClient: true,
+						}),
+					});
+					await expect(
+						hooked
+							.update('posts')
+							.batchSet('id', [{ id: 1, meta: { initial: true } }])
+							.execute(),
+					).rejects.toThrow(
+						"batchSet row 0 column 'meta' is an object with an accessor property",
+					);
+					expect(replacement).toHaveBeenCalledTimes(1);
+					expect(discarded).not.toHaveBeenCalled();
+					expect(read).not.toHaveBeenCalled();
+					expect(submittedWrites(send.mock.calls, `UPDATE ${posts} `)).toEqual(
+						[],
+					);
+					expect(await stored()).toEqual([
+						{ doc: '{"previous": true}', is_null: false },
+					]);
+				} finally {
+					send.mockRestore();
+					client.release();
+				}
+			},
+		);
+
+		it('captures an explicit conflict assignment separately from array-eligible proposed rows', async () => {
+			await seed();
+			const read = vi
+				.fn()
+				.mockReturnValueOnce('description')
+				.mockReturnValue('different');
+			const doc = {
+				kind: 'param',
+				value: 7,
+				get buildIntent() {
+					return read();
+				},
+			};
+			const proposedRows = rows(51, () => ({ meta: { proposed: true } }));
+			const client = await (await getTestPool()).connect();
+			const send = vi.spyOn(client, 'query');
+			try {
+				const borrowed = createOrm({
+					schema: db,
+					adapter: createPgAdapter(client, {
+						schemaName: SCHEMA,
+						borrowedClient: true,
+						preparedStatements: false,
+					}),
+				});
+				await borrowed
+					.upsert('posts')
+					.values(proposedRows as never)
+					.onConflict(['id'])
+					.doUpdate({ meta: doc })
+					.execute();
+				expect(
+					submittedWrites(send.mock.calls, `INSERT INTO ${posts} `),
+				).toEqual([
+					{
+						sql: `INSERT INTO ${posts} (id, meta) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS jsonb[])) AS meta ON CONFLICT (id) DO UPDATE SET meta = $3`,
+						parameters: [
+							Array.from({ length: 51 }, (_, index) => index + 1),
+							Array.from({ length: 51 }, () => ({ proposed: true })),
+							{ kind: 'param', value: 7, buildIntent: 'description' },
+						],
+					},
+				]);
+				expect(read).toHaveBeenCalledTimes(1);
+				expect(await stored()).toEqual([
+					{
+						doc: '{"kind": "param", "value": 7, "buildIntent": "description"}',
+						is_null: false,
+					},
+				]);
+			} finally {
+				send.mockRestore();
+				client.release();
+			}
+		});
+
 		it.each([
 			{
 				doc: { kind: 'param', value: null, tag: 'kept' },
@@ -5426,9 +5923,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				hooks: createHookManager()
 					.beforeMutation((ctx) => {
 						const cell = (ctx.data as { meta: typeof doc }).meta;
-						expect(
-							Object.getOwnPropertyDescriptor(cell, 'value'),
-						).toMatchObject({ value: 'original' });
+						expect(cell.value).toBe('original');
 						Reflect.deleteProperty(cell, 'kind');
 						cell.tag = 'accepted';
 					})

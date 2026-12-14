@@ -36,13 +36,14 @@ import { inspectMutationRows } from '../mutation-rows.js';
 import { type BatchValuesRef, isBatchValuesRef } from './batch-values.js';
 import { andWhere } from './builder-utils.js';
 import {
+	acceptFluentMutationValue,
 	assertValidMarkedMutationBuilder,
-	coerceFluentMutationValue,
+	captureFluentMutationValue,
 	coerceInitialMutationValue,
-	DeferredMutationValue,
-	isFluentMutationRecord,
+	copyFluentMutationDocument,
 	leafKind,
-	mutationDocumentShape,
+	MutationBuilderReads,
+	sourceOfMutationBinding,
 } from './coerce.js';
 import {
 	ExecutionError,
@@ -163,30 +164,20 @@ type MutationReturningRow<T, K extends MutationKey<T>> = T extends object
 type MutationWhereCondition = WhereIntent | PredicateRef;
 
 /**
- * Coerce the values of one mutation payload as value leaves (ADR 0011): a
- * `ColumnRef`, a `SubqueryExpression`, a select query builder or a
- * `subquery(table)` builder becomes an `ExpressionRef` (a builder keeps its
- * filter policy), any other builder and an unfinished `caseWhen()` are
- * refused, a `sql()` marker is kept, and plain values are returned unchanged. The
- * result is always a new object holding the given keys.
+ * Stage a write payload in its own row. Recognized expressions can be
+ * coerced immediately. Leave accessors for the execution that uses the row.
  */
 function coerceMutationValues<T extends object>(
 	data: T,
 	helper: 'insert' | 'update' | 'upsert',
 	keys: Iterable<string> = Object.keys(data),
-	initialValues = false,
+	builderReads?: MutationBuilderReads,
 ): T {
-	const row = data as Record<string, unknown>;
-	const entries: [string, unknown][] = [];
-	for (const key of keys) {
-		const value = row[key];
-		const leaf = initialValues
+	return copyDeferredRow(data as Record<string, unknown>, keys, (value) =>
+		builderReads === undefined
 			? coerceInitialMutationValue(value, helper)
-			: coerceFluentMutationValue(value, helper);
-		entries.push([key, leaf]);
-	}
-	// Always a new object: the builder never holds the caller's row (#648).
-	return Object.fromEntries(entries) as T;
+			: acceptFluentMutationValue(value, helper, builderReads),
+	) as T;
 }
 
 function toWhereIntent(condition: MutationWhereCondition): WhereIntent {
@@ -366,6 +357,7 @@ type MutationBaseOpts = {
 	onHookError?: HookErrorHandler | undefined;
 	onObserverError?: ObserverErrorHandler | undefined;
 	inTransaction?: boolean | undefined;
+	builderReads?: MutationBuilderReads | undefined;
 	/**
 	 * Issues the read of a batch source (#1189): `from(batch)` on the read
 	 * builder of the ORM that created this builder, with the recorded
@@ -676,6 +668,7 @@ async function runMutationWithHooksInner<
 				afterMutationResult,
 				opts.onObserverError,
 			);
+			restoreMutationBindingSources(executedIntent);
 			const transformed = await runAfterMutationHooks(
 				store.afterMutation,
 				afterCtx,
@@ -696,6 +689,8 @@ async function runMutationWithHooksInner<
 				: {}),
 		};
 	} catch (error) {
+		if (executedIntent !== undefined)
+			restoreMutationBindingSources(executedIntent);
 		if (store.onError.length > 0) {
 			const errorCtx = {
 				table: opts.table,
@@ -732,6 +727,8 @@ type WrittenValues =
 	| Record<string, unknown>
 	| readonly Record<string, unknown>[];
 
+const fluentBuilderReads = new WeakMap<MutationIntent, MutationBuilderReads>();
+
 /** Context keys a beforeMutation hook may change. */
 const HOOK_WRITABLE_KEYS = new Set(['data', 'correlationId', 'cardinality']);
 
@@ -758,47 +755,14 @@ function writtenValuesOf(intent: MutationIntent): WrittenValues | undefined {
 	}
 }
 
-const isolatedWriteDocuments = new WeakSet<object>();
-
-/** Snapshot scalar fields once on the source, preserving batch descriptors for validation. */
-function copyFluentParamRecord(record: object, batch: boolean): object {
-	const descriptors = Object.getOwnPropertyDescriptors(record);
-	for (const key of Reflect.ownKeys(descriptors)) {
-		const descriptor = Reflect.get(descriptors, key) as PropertyDescriptor;
-		if (!descriptor.enumerable) continue;
-		if ('value' in descriptor || !batch) {
-			Reflect.set(descriptors, key, {
-				enumerable: true,
-				configurable: true,
-				writable: true,
-				value:
-					'value' in descriptor ? descriptor.value : Reflect.get(record, key),
-			});
-		}
-	}
-	const copy = Object.create(Object.getPrototypeOf(record), descriptors);
-	isolatedWriteDocuments.add(copy);
-	return copy;
-}
-
 /** Keep matching cells shared while copying their row containers. */
 function copyCell(
 	cell: unknown,
 	preserveDescriptors: boolean,
 	fluent: boolean,
-	batch: boolean,
 ): unknown {
-	if (DeferredMutationValue.is(cell)) cell = cell.resolve(preserveDescriptors);
 	if (preserveDescriptors) return cell;
-	if (fluent && !isProxy(cell) && Array.isArray(cell)) return cell;
-	if (fluent && isFluentMutationRecord(cell, 'batch')) {
-		const shape = mutationDocumentShape(cell);
-		return isolatedWriteDocuments.has(cell) ||
-			shape === 'param' ||
-			(shape === 'accessor' && 'value' in cell)
-			? copyFluentParamRecord(cell, batch)
-			: cell;
-	}
+	if (fluent) return copyFluentMutationDocument(cell);
 	return isPlainParamCell(cell) ? { ...(cell as object) } : cell;
 }
 
@@ -810,24 +774,80 @@ function isPlainParamCell(cell: unknown): boolean {
 	);
 }
 
+function defineWriteCell(
+	row: Record<string, unknown>,
+	column: string,
+	value: unknown,
+): void {
+	Object.defineProperty(row, column, {
+		configurable: true,
+		enumerable: true,
+		writable: true,
+		value,
+	});
+}
+
+function copyDeferredRow(
+	row: Record<string, unknown>,
+	keys: Iterable<string> = Object.keys(row),
+	copyCell: (value: unknown, key: string) => unknown = (value) => value,
+): Record<string, unknown> {
+	const copy: Record<string, unknown> = {};
+	const proxy = isProxy(row);
+	for (const key of keys) {
+		const descriptor = proxy
+			? { enumerable: true, get: () => Reflect.get(row, key) }
+			: Object.getOwnPropertyDescriptor(row, key);
+		if (descriptor === undefined) continue;
+		if ('value' in descriptor) {
+			defineWriteCell(copy, key, copyCell(descriptor.value, key));
+		} else {
+			const read = descriptor.get;
+			Object.defineProperty(copy, key, {
+				configurable: true,
+				enumerable: true,
+				get() {
+					return read === undefined ? undefined : Reflect.apply(read, row, []);
+				},
+				set(this: Record<string, unknown>, value: unknown) {
+					defineWriteCell(this, key, value);
+				},
+			});
+		}
+	}
+	return copy;
+}
+
 function copyRow(
 	row: Record<string, unknown>,
 	preserveDescriptors = false,
 	fluent = false,
 	matchColumns?: readonly string[],
 ): Record<string, unknown> {
+	if (fluent && !preserveDescriptors)
+		return copyDeferredRow(row, Object.keys(row), (cell, key) =>
+			copyCell(cell, false, !matchColumns?.includes(key)),
+		);
 	// Own data properties, so a column named `__proto__` stays a column.
 	return Object.fromEntries(
 		Object.keys(row).map((key) => [
 			key,
-			copyCell(
-				row[key],
-				preserveDescriptors,
-				fluent && !matchColumns?.includes(key),
-				matchColumns !== undefined,
-			),
+			copyCell(row[key], preserveDescriptors, false),
 		]),
 	);
+}
+
+function copyAcceptedWriteRow(
+	row: Record<string, unknown>,
+	operation: 'insert' | 'update' | 'upsert',
+	builderReads: MutationBuilderReads,
+): Record<string, unknown> {
+	return copyDeferredRow(row, Object.keys(row), (cell) => {
+		const accepted = acceptFluentMutationValue(cell, operation, builderReads);
+		return Object.is(accepted, cell)
+			? copyFluentMutationDocument(cell)
+			: accepted;
+	});
 }
 
 function copyWrittenValues(
@@ -997,6 +1017,7 @@ function createMutationHookAcceptance(
 	const fixedIntent = Object.freeze({ ...intent }) as MutationIntent;
 	const nqlUpsert = ctx.nql && intent.type === 'upsert';
 	const fluent = !ctx.nql;
+	let builderReads = fluentBuilderReads.get(intent);
 	const matchColumns =
 		intent.type === 'batchUpdate' ? intent.matchColumns : undefined;
 	const matchInput =
@@ -1044,42 +1065,41 @@ function createMutationHookAcceptance(
 		);
 	};
 
-	const checkValues = (data: unknown): WrittenValues => {
+	const checkValues = (
+		data: unknown,
+		candidateReads?: MutationBuilderReads,
+	): WrittenValues => {
 		switch (intent.type) {
 			case 'insert':
 			case 'upsert': {
 				const op = intent.type;
-				let rows: readonly unknown[] = Array.isArray(data) ? data : [data];
+				const rows: readonly unknown[] = Array.isArray(data) ? data : [data];
 				if (rows.length === 0)
 					throw new InvalidOperationError(op, `No values provided for ${op}`);
 				if (nqlUpsert && rows.length > 1) refuseKey('data');
-				const { columns, rowKeys } = assertNonEmptyMutationRows(op, rows);
+				const { columns } = assertNonEmptyMutationRows(op, rows);
 				assertMutationPayloadColumns(op, ctx.model, ctx.table, columns);
-				const coerced = (rows as readonly Record<string, unknown>[]).map(
-					(row, index) => {
-						if (!ctx.nql && !matchInput)
-							return coerceMutationValues(row, op, rowKeys[index]);
-						// Check the accepted copy so a row accessor is read just once.
-						const copied = copyRow(row, matchInput);
-						if (matchInput) {
-							for (const cell of Object.values(copied))
-								assertValidMarkedMutationBuilder(cell, op);
-						}
-						return copied;
-					},
-				);
+				const writtenRows = rows as readonly Record<string, unknown>[];
+				if (candidateReads !== undefined && !matchInput)
+					return writtenRows.map((row) =>
+						copyAcceptedWriteRow(row, op, candidateReads),
+					);
+				const coerced = writtenRows.map((row) => {
+					// Check the accepted copy so a row accessor is read just once.
+					const copied = copyRow(row, matchInput);
+					if (matchInput) {
+						for (const cell of Object.values(copied))
+							assertValidMarkedMutationBuilder(cell, op);
+					}
+					return copied;
+				});
 				if (ctx.nql)
 					assertNqlCells(
 						op,
 						coerced,
 						accepted as readonly Record<string, unknown>[] | undefined,
 					);
-				rows = coerced;
-				return copyWrittenValues(
-					rows as readonly Record<string, unknown>[],
-					matchInput,
-					fluent,
-				);
+				return copyWrittenValues(coerced, matchInput, fluent);
 			}
 			case 'update': {
 				assertMutationObjectPayload('update', data);
@@ -1091,18 +1111,17 @@ function createMutationHookAcceptance(
 					ctx.table,
 					Object.keys(data),
 				);
-				const coerced = ctx.nql
-					? copyRow(data)
-					: coerceMutationValues(data, 'update');
-				if (ctx.nql)
-					assertNqlCells(
-						'update',
-						[coerced],
-						accepted === undefined
-							? undefined
-							: [accepted as Record<string, unknown>],
-					);
-				return copyWrittenValues(coerced, false, fluent);
+				if (candidateReads !== undefined)
+					return copyAcceptedWriteRow(data, 'update', candidateReads);
+				const coerced = copyRow(data);
+				assertNqlCells(
+					'update',
+					[coerced],
+					accepted === undefined
+						? undefined
+						: [accepted as Record<string, unknown>],
+				);
+				return copyWrittenValues(coerced);
 			}
 			case 'batchUpdate': {
 				if (!Array.isArray(data) || data.length === 0)
@@ -1138,7 +1157,12 @@ function createMutationHookAcceptance(
 
 	return {
 		candidate,
-		executedIntent: intentOf,
+		executedIntent() {
+			const executed = intentOf();
+			if (builderReads !== undefined)
+				fluentBuilderReads.set(executed, builderReads);
+			return executed;
+		},
 		correlationId: () => correlationId,
 		accept(returned, received) {
 			// Every own enumerable key, symbols included.
@@ -1161,10 +1185,13 @@ function createMutationHookAcceptance(
 					refuseKey(String(key));
 			}
 			let next = accepted;
+			const nextReads = fluent
+				? new MutationBuilderReads(builderReads)
+				: undefined;
 			if (!hasWrittenValues(intent)) {
 				if (returned.data !== undefined) refuseKey('data');
 			} else {
-				next = checkValues(returned.data);
+				next = checkValues(returned.data, nextReads);
 			}
 			const derived = extractMutationIntentData(
 				next === undefined ? intent : withWrittenValues(intent, next, ctx.nql),
@@ -1177,6 +1204,7 @@ function createMutationHookAcceptance(
 			// Read everything first: a failing read leaves the accepted state as is.
 			const nextCorrelationId = returned.correlationId;
 			accepted = next;
+			builderReads = nextReads;
 			correlationId = nextCorrelationId;
 			return candidate();
 		},
@@ -1208,7 +1236,7 @@ function copyLimit(limit: unknown): unknown {
 function copyRows(
 	rows: readonly Record<string, unknown>[] | undefined,
 ): Record<string, unknown>[] | undefined {
-	return rows?.map((row) => ({ ...row }));
+	return rows?.map((row) => copyDeferredRow(row));
 }
 
 /**
@@ -1220,21 +1248,26 @@ function copyRows(
  */
 export function copyMutationIntent<TIntent extends MutationIntent>(
 	intent: TIntent,
-	fluent = false,
+	builderReads?: MutationBuilderReads,
 ): TIntent {
 	const base = intent as MutationIntent;
+	const fluent = builderReads !== undefined;
 	switch (base.type) {
 		case 'insert':
 			return {
 				...base,
 				values: base.values.map((row) =>
-					copyRow(row, base.matchInput === true, fluent),
+					builderReads !== undefined && base.matchInput !== true
+						? copyAcceptedWriteRow(row, 'insert', builderReads)
+						: copyRow(row, base.matchInput === true, fluent),
 				),
 				...copyReturning(base),
 			} as unknown as TIntent;
 		case 'upsert': {
 			const values = base.values.map((row) =>
-				copyRow(row, base.matchInput === true, fluent),
+				builderReads !== undefined && base.matchInput !== true
+					? copyAcceptedWriteRow(row, 'upsert', builderReads)
+					: copyRow(row, base.matchInput === true, fluent),
 			);
 			const sharedRow =
 				base.action.type === 'doUpdate' &&
@@ -1336,6 +1369,83 @@ export function copyMutationIntent<TIntent extends MutationIntent>(
 	}
 }
 
+type MutationBindingSource = {
+	readonly row: Record<string, unknown>;
+	readonly column: string;
+	readonly source: object;
+};
+
+const mutationBindingSources = new WeakMap<
+	MutationIntent,
+	MutationBindingSource[]
+>();
+
+/** Make the original instances available again after binding and observer cloning. */
+function restoreMutationBindingSources(intent: MutationIntent): void {
+	const sources = mutationBindingSources.get(intent);
+	if (sources === undefined) return;
+	for (const { row, column, source } of sources)
+		defineWriteCell(row, column, source);
+	mutationBindingSources.delete(intent);
+}
+
+/** Resolve the slots of an execution-local row immediately before compilation. */
+function captureWriteRow(
+	row: Record<string, unknown>,
+	builderReads: MutationBuilderReads,
+	sources: MutationBindingSource[],
+	operation?: 'insert' | 'update' | 'upsert',
+): void {
+	for (const column of Object.keys(row)) {
+		const cell = row[column];
+		const binding =
+			operation === undefined
+				? cell
+				: captureFluentMutationValue(cell, operation, builderReads);
+		const source =
+			binding === cell ? undefined : sourceOfMutationBinding(binding);
+		if (source !== undefined) sources.push({ row, column, source });
+		defineWriteCell(row, column, binding);
+	}
+}
+
+function captureFluentMutationIntent(intent: MutationIntent): void {
+	const builderReads =
+		fluentBuilderReads.get(intent) ?? new MutationBuilderReads();
+	const sources: MutationBindingSource[] = [];
+	mutationBindingSources.set(intent, sources);
+	switch (intent.type) {
+		case 'insert':
+		case 'upsert': {
+			if (intent.matchInput !== true)
+				for (const row of intent.values)
+					captureWriteRow(row, builderReads, sources, intent.type);
+			if (
+				intent.type === 'upsert' &&
+				intent.action.type === 'doUpdate' &&
+				intent.action.set !== undefined &&
+				(intent.matchInput === true ||
+					!intent.values.includes(intent.action.set))
+			)
+				captureWriteRow(intent.action.set, builderReads, sources, 'upsert');
+			break;
+		}
+		case 'upsert_select':
+			if (intent.action.type === 'doUpdate' && intent.action.set !== undefined)
+				captureWriteRow(intent.action.set, builderReads, sources, 'upsert');
+			break;
+		case 'update':
+			captureWriteRow(intent.set, builderReads, sources, 'update');
+			break;
+		case 'batchUpdate':
+			for (const row of intent.updates)
+				captureWriteRow(row, builderReads, sources);
+			if (intent.scalarSet !== undefined)
+				captureWriteRow(intent.scalarSet, builderReads, sources, 'update');
+			break;
+	}
+}
+
 // ============================================================================
 // Abstract Base
 // ============================================================================
@@ -1388,6 +1498,7 @@ abstract class MutationBuilderBase<
 		this.onHookError = opts.onHookError;
 		this.onObserverError = opts.onObserverError;
 		this.inTransaction = opts.inTransaction;
+		this.builderReads = opts.builderReads;
 		this.issueBatchRead = opts.issueBatchRead;
 		this.cteChain = opts.cteChain;
 	}
@@ -1399,8 +1510,13 @@ abstract class MutationBuilderBase<
 	protected abstract buildIntent(): TIntent;
 
 	/** The intent of one execution or dump: new containers on every call (#648). */
+	protected readonly builderReads: MutationBuilderReads | undefined;
+
 	protected executionIntent(): TIntent {
-		return copyMutationIntent(this.buildIntent(), true);
+		const builderReads = new MutationBuilderReads(this.builderReads);
+		const intent = copyMutationIntent(this.buildIntent(), builderReads);
+		fluentBuilderReads.set(intent, builderReads);
+		return intent;
 	}
 
 	/** Delegate to the adapter's mutation-specific compile method. */
@@ -1421,6 +1537,7 @@ abstract class MutationBuilderBase<
 			onHookError: this.onHookError,
 			onObserverError: this.onObserverError,
 			inTransaction: this.inTransaction,
+			builderReads: this.builderReads,
 			issueBatchRead: this.issueBatchRead,
 			cteChain: this.cteChain,
 		};
@@ -1441,6 +1558,7 @@ abstract class MutationBuilderBase<
 	dump(extraOptions?: CompileOptions): MutationDump {
 		const adapter = this.requireAdapter('dump');
 		const intent = this.executionIntent();
+		captureFluentMutationIntent(intent);
 		const compileOptions: FluentMutationCompileOptions = {
 			model: this.model,
 			...(this.schemaName !== undefined && { schemaName: this.schemaName }),
@@ -1452,6 +1570,7 @@ abstract class MutationBuilderBase<
 			intent,
 			Object.keys(compileOptions).length > 0 ? compileOptions : undefined,
 		);
+		restoreMutationBindingSources(intent);
 
 		const meta: DumpMeta = {
 			compiledAt: new Date(),
@@ -1535,6 +1654,7 @@ abstract class MutationBuilderBase<
 		intent: TIntent,
 		operation = `${this.operationName}()`,
 	): PreparedMutationExecution<T> {
+		captureFluentMutationIntent(intent);
 		const compileOptions: FluentMutationCompileOptions = {
 			model: this.model,
 			...(this.schemaName ? { schemaName: this.schemaName } : {}),
@@ -1731,8 +1851,7 @@ export class InsertBuilder<
 		return new InsertBuilder<TRow, TResult, TSources>({
 			...this.baseOpts,
 			values: (valueArray as readonly Record<string, unknown>[]).map(
-				(row, index) =>
-					coerceMutationValues(row, 'insert', rowKeys[index], true),
+				(row, index) => coerceMutationValues(row, 'insert', rowKeys[index]),
 			),
 			returning: this.returningColumns,
 		});
@@ -1857,7 +1976,7 @@ export class UpdateBuilder<
 		},
 	) {
 		super(opts);
-		this.setData = { ...(opts.set ?? {}) };
+		this.setData = opts.set === undefined ? {} : copyDeferredRow(opts.set);
 		this.whereIntent = opts.where;
 		this.allowAllFlag = opts.allowAll ?? false;
 		this.batchMatchColumns = opts.batchMatchColumns && [
@@ -1881,10 +2000,20 @@ export class UpdateBuilder<
 			this.table,
 			Object.keys(data),
 		);
+		const builderReads = new MutationBuilderReads(this.builderReads);
 		return this.keepingDuplicateMatchCheck(
 			new UpdateBuilder<TRow, TResult>({
 				...this.baseOpts,
-				set: coerceMutationValues({ ...this.setData, ...data }, 'update'),
+				builderReads,
+				set: Object.defineProperties(
+					{},
+					{
+						...Object.getOwnPropertyDescriptors(this.setData),
+						...Object.getOwnPropertyDescriptors(
+							coerceMutationValues(data, 'update', undefined, builderReads),
+						),
+					},
+				),
 				where: this.whereIntent,
 				allowAll: this.allowAllFlag,
 				returning: this.returningColumns,
@@ -2275,7 +2404,7 @@ export class UpsertBuilder<
 					: { ...opts.onConflict };
 		this.conflictAction =
 			opts.action?.type === 'doUpdate' && opts.action.set !== undefined
-				? { ...opts.action, set: { ...opts.action.set } }
+				? { ...opts.action, set: copyDeferredRow(opts.action.set) }
 				: opts.action && { ...opts.action };
 	}
 
@@ -2388,8 +2517,7 @@ export class UpsertBuilder<
 		return new UpsertBuilder<TRow, TResult, TSources>({
 			...this.baseOpts,
 			values: (valueArray as readonly Record<string, unknown>[]).map(
-				(row, index) =>
-					coerceMutationValues(row, 'upsert', rowKeys[index], true),
+				(row, index) => coerceMutationValues(row, 'upsert', rowKeys[index]),
 			),
 			onConflict: this.conflictTarget,
 			action: this.conflictAction,
@@ -2456,15 +2584,25 @@ export class UpsertBuilder<
 				Object.keys(set),
 			);
 		}
+		const builderReads =
+			set === undefined
+				? this.builderReads
+				: new MutationBuilderReads(this.builderReads);
 		const action: UpsertConflictAction = {
 			type: 'doUpdate',
 			...(set !== undefined && {
-				set: coerceMutationValues(set as Record<string, unknown>, 'upsert'),
+				set: coerceMutationValues(
+					set as Record<string, unknown>,
+					'upsert',
+					undefined,
+					builderReads,
+				),
 			}),
 			...(where && { where: toWhereIntent(where) }),
 		};
 		return new UpsertBuilder<TRow, TResult, TSources>({
 			...this.baseOpts,
+			builderReads,
 			...this.sourceState,
 			onConflict: this.conflictTarget,
 			action,

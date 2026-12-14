@@ -14,6 +14,7 @@ import {
 	plan as planFn,
 } from '@dbsp/core';
 import {
+	capturedFluentDocumentUsesValues,
 	coerceValue,
 	inspectMutationRows,
 	isFluentMutationRecord,
@@ -559,8 +560,8 @@ function valueExpressionIntent(leaf: unknown): ExpressionIntent | undefined {
 }
 
 /**
- * The value preparer of one mutation statement (ADR 0011 delivery 4). Each
- * value goes through core's `coerceValue`; an expression value is resolved
+ * The value preparer of one mutation statement (ADR 0011 delivery 4). Fluent
+ * values arrive after core coercion. An expression value is resolved
  * against the target table, bound as the root range of an allocator of its
  * own (each value is a separate SQL scope, and a shared allocator would make
  * alias searches grow with the batch), and returned as a
@@ -575,10 +576,15 @@ function mutationValuePreparer(
 ): MutationValuePreparer {
 	const writeJsonArray = jsonArrayWriter(deps, table, operation);
 	const fluentData = (value: unknown): object | undefined => {
-		if (!deps.fluentMutationValues || !isFluentMutationRecord(value, 'batch'))
+		if (
+			!deps.fluentMutationValues ||
+			typeof value !== 'object' ||
+			value === null
+		)
 			return undefined;
-		if (mutationDocumentShape(value) === undefined)
-			return isFluentMutationRecord(value, 'scalar') ? value : undefined;
+		const usesValues = capturedFluentDocumentUsesValues(value);
+		if (usesValues === undefined) return undefined;
+		if (!usesValues) return value;
 		// Bind once without structural interpretation. A compiled cell stays on
 		// VALUES when used in a proposed row, preserving the existing transport.
 		return {
@@ -632,7 +638,9 @@ function mutationValuePreparer(
 				compile: () => parseRawExpression(sql),
 			} satisfies CompiledMutationValue;
 		}
-		const leaf = coerceValue(value, operation);
+		const leaf = deps.fluentMutationValues
+			? value
+			: coerceValue(value, operation);
 		const intent = valueExpressionIntent(leaf);
 		if (intent === undefined) return leaf;
 		const { allocator, root } = valueScope();
@@ -947,11 +955,16 @@ function assertBatchCell(
 		);
 }
 
-function omitNonEnumerableValueAccessor(record: object): object {
-	const value = Object.getOwnPropertyDescriptor(record, 'value');
-	if (value?.enumerable !== false || value.get === undefined) return record;
+function captureBatchAssignment(record: object): object {
 	const descriptors = Object.getOwnPropertyDescriptors(record);
-	delete descriptors.value;
+	const value = descriptors.value;
+	// This former param-shaped assignment binds its enumerable data fields.
+	if (
+		value?.enumerable === false &&
+		value.get !== undefined &&
+		mutationDocumentShape(record) === 'param'
+	)
+		delete descriptors.value;
 	return Object.create(Object.getPrototypeOf(record), descriptors);
 }
 
@@ -1396,15 +1409,12 @@ export function compileBatchUpdate(
 			const plainData =
 				!match &&
 				deps.fluentMutationValues === true &&
-				isFluentMutationRecord(read, 'batch');
-			const cell =
-				plainData && mutationDocumentShape(read) === 'param'
-					? // Preserve the fluent cell's non-enumerable value getter
-						// compatibility while validating the other descriptors.
-						omitNonEnumerableValueAccessor(read)
-					: Array.isArray(read) && !match
-						? (prepare.writeJsonArray(col, read) ?? read)
-						: read;
+				isFluentMutationRecord(read);
+			const cell = plainData
+				? captureBatchAssignment(read)
+				: Array.isArray(read) && !match
+					? (prepare.writeJsonArray(col, read) ?? read)
+					: read;
 			assertBatchCell(
 				cell,
 				col,

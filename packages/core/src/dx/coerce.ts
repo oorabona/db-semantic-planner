@@ -144,10 +144,7 @@ function readInitialProperty(leaf: object, key: PropertyKey): unknown {
 }
 
 /** Recognize a write document without reading application getters. */
-export function isFluentMutationRecord(
-	value: unknown,
-	position: 'scalar' | 'batch',
-): value is object {
+export function isFluentMutationRecord(value: unknown): value is object {
 	if (
 		value === null ||
 		typeof value !== 'object' ||
@@ -185,14 +182,7 @@ export function isFluentMutationRecord(
 		hasSubqueryExpressionBrand(value, (leaf, key) => key in leaf)
 	)
 		return false;
-	return position === 'batch' || !hasPotentialMutationBuilderMember(value);
-}
-
-function hasPotentialMutationBuilderMember(value: object): boolean {
-	return ['buildIntent', 'buildSubqueryIntent'].some((key) => {
-		const member = findPropertyDescriptor(value, key);
-		return member?.get !== undefined || typeof member?.value === 'function';
-	});
+	return true;
 }
 
 /** Read the old discriminators without invoking application getters. */
@@ -491,51 +481,6 @@ export function coerceValue(
 	return leaf;
 }
 
-/** Validate builder members before interpreting an ordinary write document. */
-export function coerceFluentMutationValue(
-	leaf: unknown,
-	helper: string,
-	read: ReadProperty = Reflect.get,
-): unknown {
-	if (isFluentMutationRecord(leaf, 'batch')) {
-		if (!hasPotentialMutationBuilderMember(leaf)) return leaf;
-		const shape = mutationDocumentShape(leaf);
-		if (shape === 'param' || shape === 'outer-ref') {
-			if (isNonSubqueryBuilderShape(leaf, read))
-				throw new InvalidOperationError(helper, NOT_A_SUBQUERY);
-			return leaf;
-		}
-	}
-	if (
-		typeof leaf === 'object' &&
-		leaf !== null &&
-		SQL_RAW_MARKER in leaf &&
-		read(leaf, SQL_RAW_MARKER) === true
-	)
-		return leaf;
-	return coerceValue(leaf, helper, 'mutation value', read);
-}
-
-/** A values() cell that can only be classified once the final mode is known. */
-export class DeferredMutationValue {
-	readonly #value: object;
-	readonly #helper: string;
-
-	constructor(value: object, helper: string) {
-		this.#value = value;
-		this.#helper = helper;
-	}
-
-	static is(value: unknown): value is DeferredMutationValue {
-		return typeof value === 'object' && value !== null && #value in value;
-	}
-
-	resolve(matchInput: boolean): unknown {
-		if (matchInput) return this.#value;
-		return coerceFluentMutationValue(this.#value, this.#helper);
-	}
-}
-
 function assertMarkedBuilder(
 	leaf: object,
 	helper: string,
@@ -565,14 +510,315 @@ export function coerceInitialMutationValue(
 	helper: string,
 ): unknown {
 	if (typeof leaf !== 'object' || leaf === null) return leaf;
-	if (isProxyBackedValue(leaf)) return new DeferredMutationValue(leaf, helper);
+	if (isProxyBackedValue(leaf) || isFluentMutationRecord(leaf)) return leaf;
 	try {
 		assertMarkedBuilder(leaf, helper, readInitialProperty);
-		return coerceFluentMutationValue(leaf, helper, readInitialProperty);
+		if (readInitialProperty(leaf, SQL_RAW_MARKER) === true) return leaf;
+		return coerceValue(leaf, helper, 'mutation value', readInitialProperty);
 	} catch (error) {
 		if (error !== DEFER_INITIAL_MUTATION_VALUE) throw error;
-		return new DeferredMutationValue(leaf, helper);
+		return leaf;
 	}
+}
+
+const mutationBuilderMembers = ['buildIntent', 'buildSubqueryIntent'] as const;
+const acceptedBuilderGetters = new WeakMap<() => unknown, { value: unknown }>();
+const isolatedWriteDocuments = new WeakSet<object>();
+
+type BuilderMemberRead = {
+	readonly getter: () => unknown;
+	readonly value: unknown;
+};
+
+/** Accepted accessor results for scalar leaves that must retain their identity. */
+export class MutationBuilderReads {
+	private readonly reads = new WeakMap<
+		object,
+		Map<PropertyKey, BuilderMemberRead>
+	>();
+
+	constructor(private readonly previous?: MutationBuilderReads) {}
+
+	get(
+		record: object,
+		key: PropertyKey,
+		getter: () => unknown,
+	): BuilderMemberRead | undefined {
+		const read = this.reads.get(record)?.get(key);
+		return read?.getter === getter
+			? read
+			: this.previous?.get(record, key, getter);
+	}
+
+	read(record: object, key: PropertyKey, getter: () => unknown): unknown {
+		const previous = this.get(record, key, getter);
+		if (previous !== undefined) return previous.value;
+		const value = Reflect.apply(getter, record, []);
+		let members = this.reads.get(record);
+		if (members === undefined) {
+			members = new Map();
+			this.reads.set(record, members);
+		}
+		members.set(key, { getter, value });
+		return value;
+	}
+}
+
+function copyMutationDocument(
+	record: object,
+	replacements?: ReadonlyMap<string, PropertyDescriptor>,
+): object {
+	const descriptors = Object.getOwnPropertyDescriptors(record);
+	for (const key of Reflect.ownKeys(descriptors)) {
+		const descriptor = Reflect.get(descriptors, key) as PropertyDescriptor;
+		if (
+			descriptor.get !== undefined &&
+			!acceptedBuilderGetters.has(descriptor.get)
+		)
+			descriptor.get = Function.prototype.bind.call(descriptor.get, record);
+		if (descriptor.enumerable) {
+			descriptor.configurable = true;
+			if ('value' in descriptor) descriptor.writable = true;
+		}
+	}
+	if (replacements !== undefined)
+		for (const [key, descriptor] of replacements)
+			Reflect.set(descriptors, key, descriptor);
+	const copy = Object.create(Object.getPrototypeOf(record), descriptors);
+	isolatedWriteDocuments.add(copy);
+	return copy;
+}
+
+/** Isolate edits to a hook's document without evaluating its other getters. */
+export function copyFluentMutationDocument(value: unknown): unknown {
+	if (!isFluentMutationRecord(value)) return value;
+	const shape = mutationDocumentShape(value);
+	return isolatedWriteDocuments.has(value) ||
+		shape === 'param' ||
+		(shape === 'accessor' && 'value' in value)
+		? copyMutationDocument(value)
+		: value;
+}
+
+function captureAcceptedBuilderMembers(leaf: object, helper: string): object {
+	let replacements: Map<string, PropertyDescriptor> | undefined;
+	for (const key of mutationBuilderMembers) {
+		const descriptor = findPropertyDescriptor(leaf, key);
+		const getter = descriptor?.get;
+		const captured =
+			getter === undefined ? undefined : acceptedBuilderGetters.get(getter);
+		const member =
+			captured !== undefined
+				? captured.value
+				: getter === undefined
+					? descriptor?.value
+					: Reflect.apply(getter, leaf, []);
+		if (typeof member === 'function')
+			throw new InvalidOperationError(helper, NOT_A_SUBQUERY);
+		if (getter !== undefined && captured === undefined) {
+			const read = () => member;
+			acceptedBuilderGetters.set(read, { value: member });
+			replacements ??= new Map();
+			replacements.set(key, {
+				...descriptor,
+				configurable: true,
+				enumerable: Object.hasOwn(leaf, key) && descriptor?.enumerable === true,
+				get: read,
+			});
+		}
+	}
+	return replacements === undefined
+		? leaf
+		: copyMutationDocument(leaf, replacements);
+}
+
+/** Refuse an invalid builder while a hook return can still be rolled back. */
+export function acceptFluentMutationValue(
+	leaf: unknown,
+	helper: string,
+	builderReads: MutationBuilderReads,
+): unknown {
+	if (isFluentMutationRecord(leaf))
+		return captureAcceptedBuilderMembers(leaf, helper);
+	if (typeof leaf !== 'object' || leaf === null || isProxyBackedValue(leaf))
+		return leaf;
+	try {
+		// Preserve already decidable refusals without touching another accessor.
+		const read: ReadProperty = (record, key) => {
+			if (key === 'buildIntent' || key === 'buildSubqueryIntent') {
+				const getter = findPropertyDescriptor(record, key)?.get;
+				if (getter !== undefined) return builderReads.read(record, key, getter);
+			}
+			return readInitialProperty(record, key);
+		};
+		assertMarkedBuilder(leaf, helper, read);
+		if (read(leaf, SQL_RAW_MARKER) === true) return leaf;
+		return coerceValue(leaf, helper, 'mutation value', read);
+	} catch (error) {
+		if (error !== DEFER_INITIAL_MUTATION_VALUE) throw error;
+		return leaf;
+	}
+}
+
+const fluentDocumentTransport = new WeakMap<object, boolean>();
+const mutationBindingSources = new WeakMap<object, object>();
+
+/** Source instance of a temporary binding view. */
+export function sourceOfMutationBinding(value: unknown): object | undefined {
+	return typeof value === 'object' && value !== null
+		? mutationBindingSources.get(value)
+		: undefined;
+}
+
+/** Transport choice of a captured data document, or undefined for another leaf. */
+export function capturedFluentDocumentUsesValues(
+	value: unknown,
+): boolean | undefined {
+	return typeof value === 'object' && value !== null
+		? fluentDocumentTransport.get(value)
+		: undefined;
+}
+
+/**
+ * Capture the accepted scalar document with its original descriptor information
+ * still available for transport. Batch assignments validate their descriptors
+ * separately without evaluating getters.
+ */
+function captureMutationBinding(
+	value: unknown,
+	helper: string,
+	builderReads: MutationBuilderReads,
+): unknown {
+	const ordinary = isFluentMutationRecord(value);
+	if (
+		!ordinary &&
+		(typeof value !== 'object' ||
+			value === null ||
+			ArrayBuffer.isView(value) ||
+			isProxy(value))
+	)
+		return value;
+	if (
+		!ordinary &&
+		!mutationBuilderMembers.some((key) => {
+			const descriptor = Object.getOwnPropertyDescriptor(value, key);
+			return (
+				descriptor?.enumerable === true &&
+				descriptor.get !== undefined &&
+				builderReads.get(value, key, descriptor.get) !== undefined
+			);
+		})
+	)
+		return value;
+	const prototype = Object.getPrototypeOf(value);
+	const descriptors = Object.getOwnPropertyDescriptors(value);
+	const descriptorOf = (key: PropertyKey): PropertyDescriptor | undefined =>
+		Object.getOwnPropertyDescriptor(descriptors, key)?.value ??
+		(prototype === null ? undefined : findPropertyDescriptor(prototype, key));
+	const captured = new Map<PropertyKey, unknown>();
+	const read: ReadProperty = (record, key) => {
+		if (!captured.has(key)) {
+			const descriptor = descriptorOf(key);
+			const getter = descriptor?.get;
+			const accepted =
+				getter === undefined
+					? undefined
+					: (acceptedBuilderGetters.get(getter) ??
+						builderReads.get(record, key, getter));
+			captured.set(
+				key,
+				accepted !== undefined
+					? accepted.value
+					: getter === undefined
+						? descriptor?.value
+						: Reflect.apply(getter, record, []),
+			);
+		}
+		return captured.get(key);
+	};
+	let needsValues = false;
+	if (ordinary) {
+		const kind = read(value, 'kind');
+		const outer = kind === 'ref' ? descriptorOf('outer') : undefined;
+		needsValues =
+			(kind === 'param' && descriptorOf('value') !== undefined) ||
+			(outer !== undefined &&
+				(outer.value === true || outer.get !== undefined));
+		if (isNonSubqueryBuilderShape(value, read))
+			throw new InvalidOperationError(helper, NOT_A_SUBQUERY);
+	}
+
+	// Match the driver's precedence. A serializer accessor runs with its source
+	// receiver, and its result is a data property so pg cannot read it twice.
+	const postgres = read(value, 'toPostgres');
+	const serializer = typeof postgres === 'function' ? 'toPostgres' : 'toJSON';
+	const hasSerializer = typeof read(value, serializer) === 'function';
+	for (const key of Reflect.ownKeys(descriptors)) {
+		const descriptor = Reflect.get(descriptors, key) as PropertyDescriptor;
+		if ('value' in descriptor) continue;
+		needsValues = true;
+		if (
+			typeof key === 'string' &&
+			(captured.has(key) ||
+				(descriptor.enumerable && !hasSerializer) ||
+				(!ordinary &&
+					descriptor.get !== undefined &&
+					builderReads.get(value, key, descriptor.get) !== undefined))
+		)
+			Reflect.set(descriptors, key, {
+				configurable: descriptor.configurable,
+				enumerable: descriptor.enumerable,
+				writable: true,
+				value: read(value, key),
+			});
+		else if (descriptor.get !== undefined)
+			descriptor.get = () => read(value, key);
+	}
+	if (hasSerializer) {
+		const method = read(value, serializer) as (...args: unknown[]) => unknown;
+		const asCapturedDocument = (result: unknown) =>
+			result === value ? document : result;
+		Reflect.set(descriptors, serializer, {
+			...Object.getOwnPropertyDescriptor(descriptors, serializer)?.value,
+			value: (arg: unknown) => {
+				const input =
+					serializer === 'toPostgres' && typeof arg === 'function'
+						? (nested: unknown) => arg(asCapturedDocument(nested))
+						: arg;
+				return asCapturedDocument(Reflect.apply(method, value, [input]));
+			},
+		});
+	}
+	const document: object = Object.create(prototype, descriptors);
+	if (ordinary) fluentDocumentTransport.set(document, needsValues);
+	else mutationBindingSources.set(document, value);
+	return document;
+}
+
+/** Prepare a scalar fluent write once, before the adapter chooses transport. */
+export function captureFluentMutationValue(
+	value: unknown,
+	helper: string,
+	builderReads: MutationBuilderReads,
+): unknown {
+	if (isFluentMutationRecord(value))
+		return captureMutationBinding(value, helper, builderReads);
+	if (Array.isArray(value) || isSqlRaw(value)) return value;
+	const read: ReadProperty = (record, key) => {
+		if (
+			(key === 'buildIntent' || key === 'buildSubqueryIntent') &&
+			!isProxyBackedValue(record)
+		) {
+			const getter = findPropertyDescriptor(record, key)?.get;
+			if (getter !== undefined) return builderReads.read(record, key, getter);
+		}
+		return Reflect.get(record, key);
+	};
+	return captureMutationBinding(
+		coerceValue(value, helper, 'mutation value', read),
+		helper,
+		builderReads,
+	);
 }
 
 function expressionKind(leaf: object): string | undefined {

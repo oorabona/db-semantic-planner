@@ -51,6 +51,7 @@ export {
 	SQLITE_CAPABILITIES,
 } from './dialects/index.js';
 export {
+	capturedFluentDocumentUsesValues,
 	coerceReference,
 	coerceValue,
 	isFluentMutationRecord,
