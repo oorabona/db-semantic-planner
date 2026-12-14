@@ -35,6 +35,26 @@ function memberDescriptor(
 	}
 }
 
+const verifiedCapabilities = new WeakSet<object>();
+
+function isCapabilityData(value: unknown): boolean {
+	if (!value || typeof value !== 'object' || isProxy(value)) return false;
+	if (verifiedCapabilities.has(value)) return true;
+	const proto: unknown = Object.getPrototypeOf(value);
+	if (proto !== null && proto !== Object.prototype) return false;
+	const valid = Reflect.ownKeys(value).every((key) => {
+		const field = Object.getOwnPropertyDescriptor(value, key);
+		return (
+			!!field &&
+			'value' in field &&
+			(typeof field.value !== 'object' || field.value === null) &&
+			typeof field.value !== 'function'
+		);
+	});
+	if (valid && Object.isFrozen(value)) verifiedCapabilities.add(value);
+	return valid;
+}
+
 /** Discover the capture member without executing getters or Proxy traps. */
 export function captureAdapter(
 	adapter: Adapter,
@@ -46,6 +66,17 @@ export function captureAdapter(
 	try {
 		const compiler = Reflect.apply(capture, adapter, [captureModel]);
 		if (!compiler || isProxy(compiler)) return;
+		const casing = memberDescriptor(compiler, 'dbCasing');
+		const dialect = memberDescriptor(compiler, 'dialectCapabilities');
+		const features = memberDescriptor(compiler, 'compileCapabilities');
+		if (
+			typeof casing?.value !== 'string' ||
+			(dialect &&
+				(!('value' in dialect) ||
+					(dialect.value !== undefined && !isCapabilityData(dialect.value)))) ||
+			!isCapabilityData(features?.value)
+		)
+			return;
 		for (const name of requiredMethods) {
 			const method = memberDescriptor(compiler, name)?.value;
 			if (typeof method !== 'function' || isProxy(method)) return;

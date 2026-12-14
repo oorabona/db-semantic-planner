@@ -2982,6 +2982,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		return Object.freeze(
 			Object.assign(Object.create(pgCompilerPrototype) as CapturedCompiler, {
 				schemaName: schemaName.value,
+				dbCasing: dbCasing.value,
 				_dbCasing: dbCasing.value,
 				_capabilities: compileCapabilities,
 				defaultPk: defaultPk.value,
@@ -7855,7 +7856,10 @@ const pgCompilerPrototype: object = Object.freeze(
 		null,
 		Object.fromEntries(
 			pgAdapterMethods.filter(
-				([name]) => name !== 'constructor' && name !== 'dialectCapabilities',
+				([name]) =>
+					name !== 'constructor' &&
+					name !== 'dialectCapabilities' &&
+					name !== 'dbCasing',
 			),
 		),
 	),
@@ -7879,13 +7883,17 @@ function ownData(object: object, key: string): { value: unknown } | undefined {
 		: undefined;
 }
 
+let lastDialectCapture:
+	| (DialectCapabilities & Readonly<Record<string, unknown>>)
+	| undefined;
+
 function captureDialectCapabilities(): DialectCapabilities | undefined {
 	if (
 		isProxy(POSTGRESQL_CAPABILITIES) ||
 		Object.getPrototypeOf(POSTGRESQL_CAPABILITIES) !== Object.prototype
 	)
 		return;
-	const captured = Object.create(null);
+	let changed: Record<string, unknown> | undefined;
 	for (const name of pgDialectCapabilityNames) {
 		const field = ownData(POSTGRESQL_CAPABILITIES, name);
 		if (
@@ -7894,9 +7902,20 @@ function captureDialectCapabilities(): DialectCapabilities | undefined {
 			typeof field.value === 'function'
 		)
 			return;
-		captured[name] = field.value;
+		if (
+			!lastDialectCapture ||
+			!Object.is(lastDialectCapture[name], field.value)
+		) {
+			changed ??= Object.assign(
+				Object.create(null) as Record<string, unknown>,
+				lastDialectCapture,
+			);
+			changed[name] = field.value;
+		}
 	}
-	return Object.freeze(captured);
+	if (changed)
+		lastDialectCapture = Object.freeze(changed) as typeof lastDialectCapture;
+	return lastDialectCapture;
 }
 
 function capturePgCompileCapabilities(

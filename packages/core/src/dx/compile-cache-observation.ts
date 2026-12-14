@@ -15,7 +15,10 @@ const host = globalThis as typeof globalThis & {
 	[observationKey]?:
 		| {
 				verify: boolean;
-				modules: Map<number, CompileCacheCounters>;
+				modules: Map<
+					number,
+					{ counted: CompileCacheCounters; source: 'source' | 'distribution' }
+				>;
 				nextModule: number;
 		  }
 		| undefined;
@@ -27,6 +30,9 @@ host[observationKey] ??= {
 };
 const observation = host[observationKey];
 const moduleId = ++observation.nextModule;
+const source = import.meta.url.endsWith('/compile-cache-observation.ts')
+	? 'source'
+	: 'distribution';
 let counters: CompileCacheCounters | undefined;
 let registered = false;
 
@@ -48,7 +54,7 @@ export function cacheCounters(): CompileCacheCounters | undefined {
 	if (!observation.verify && !counters) return;
 	counters ??= emptyCounters();
 	if (observation.verify && !registered) {
-		observation.modules.set(moduleId, counters);
+		observation.modules.set(moduleId, { counted: counters, source });
 		registered = true;
 	}
 	return counters;
@@ -71,8 +77,9 @@ export function enableCompileCacheVerification(): void {
 export function compileCacheVerificationReceipt() {
 	return {
 		active: observation.verify,
-		modules: [...observation.modules].map(([id, counted]) => ({
+		modules: [...observation.modules].map(([id, { counted, source }]) => ({
 			id,
+			source,
 			...counted,
 			verified: { ...counted.verified },
 		})),

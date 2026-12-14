@@ -1,0 +1,31 @@
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const pnpm = process.env.npm_execpath;
+if (!pnpm) throw new Error('Run the unit tests through pnpm');
+
+const args = process.argv.slice(2);
+const workspace = ['-r', '--filter', './packages/*'];
+const verification = process.env.DBSP_COMPILE_CACHE_RECEIPTS;
+
+function run(argv, env = process.env) {
+	const result = spawnSync(process.execPath, [pnpm, ...argv], {
+		env,
+		stdio: 'inherit',
+	});
+	if (result.error) throw result.error;
+	if (result.status !== 0) process.exit(result.status ?? 1);
+}
+
+if (verification) {
+	const externalConfigs = ['cli', 'gui'];
+	const excluded = externalConfigs.flatMap((name) => ['--filter', `!./packages/${name}`]);
+	run([...workspace, ...excluded, 'test', ...args]);
+	const config = fileURLToPath(new URL('../tests/compile-cache/vitest-external-config.ts', import.meta.url));
+	for (const name of externalConfigs) {
+		run(['-C', `packages/${name}`, 'exec', 'vitest', 'run', '--config', config, ...args], {
+			...process.env,
+			DBSP_COMPILE_CACHE_INVOCATION: name,
+		});
+	}
+} else run([...workspace, 'test', ...args]);

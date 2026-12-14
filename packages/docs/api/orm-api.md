@@ -409,7 +409,7 @@ const orm = createOrm({
 });
 ```
 
-`createOrm` reads a capturable model once and reuses its snapshot for ORMs created with the same model object.
+When the ORM can capture both the model and the adapter's compiler, `createOrm` reads the model once and reuses the snapshot for other captured ORMs created with the same model object.
 
 #### Options
 

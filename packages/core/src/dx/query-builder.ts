@@ -1063,6 +1063,10 @@ export class QueryBuilderImpl<TResult = unknown>
 	}
 
 	dump(meta?: DumpMetaInput): Dump {
+		return isolateCompileWarnings(() => this.compileDump(meta));
+	}
+
+	private compileDump(meta: DumpMetaInput | undefined): Dump {
 		const adapter = this.getConfiguredAdapter();
 		const compilation = this.ctx.compilation;
 		const bypass = this.cacheBypass();

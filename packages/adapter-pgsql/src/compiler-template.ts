@@ -2,6 +2,7 @@ import type { Adapter, CompiledQuery } from '@dbsp/types';
 import {
 	compiledQueryFromProjection,
 	projectionlessCompiledQuery,
+	rebuildCompiledQuery,
 } from '@dbsp/types/adapter-sdk';
 
 export type CapturedCompiler = NonNullable<
@@ -40,6 +41,11 @@ export function compileReadTemplate(
 		}
 		for (const [index, value] of query.parameters.entries()) {
 			if (positionsBySlot.has(value as object) && !observed.has(index)) return;
+		}
+		try {
+			rebuildCompiledQuery(query, query);
+		} catch {
+			return undefined;
 		}
 		return { query, positions };
 	} finally {

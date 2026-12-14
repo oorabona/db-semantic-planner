@@ -2,7 +2,6 @@ import { isProxy } from 'node:util/types';
 import type { ModelIR, QueryIntent } from '@dbsp/types';
 
 const construct = Symbol('construct');
-const size = Symbol('size');
 const comparisonOperators = new Set(['eq', 'neq', 'gt', 'gte', 'lt', 'lte']);
 const joinTypes = new Set(['inner', 'left', 'right', 'full', 'cross']);
 const objectPrototypeNames = Reflect.ownKeys(Object.prototype).length;
@@ -27,7 +26,6 @@ export function readShape(
 	const parts: string[] = [];
 	const values: unknown[] = [];
 	let units = keyLimit;
-	let visits = Math.max(256, Math.min(65_536, keyLimit * 2));
 	let oversized = false;
 	let badValue = false;
 	let any = false;
@@ -57,7 +55,6 @@ export function readShape(
 		string(Object.is(value, -0) ? '-0' : String(value));
 	}
 	function record(value: unknown): Data {
-		if (--visits < 0) throw size;
 		if (!value || typeof value !== 'object' || isProxy(value)) throw construct;
 		const prototype: unknown = Object.getPrototypeOf(value);
 		if (prototype !== Object.prototype && prototype !== null) throw construct;
@@ -80,24 +77,26 @@ export function readShape(
 		if (!descriptor || !('value' in descriptor)) throw construct;
 		return descriptor.value;
 	}
-	function array(
-		input: unknown,
-		visit: (item: unknown) => void,
-		encodeLength = true,
-	): void {
+	function denseArray(input: unknown): unknown[] {
 		if (
 			isProxy(input) ||
 			!Array.isArray(input) ||
 			Object.getPrototypeOf(input) !== Array.prototype
 		)
 			throw construct;
-		const length = input.length;
-		if (encodeLength) visits -= length + 1;
-		if (visits < 0) throw size;
-		if (Reflect.ownKeys(input).length !== length + 1) throw construct;
+		if (Reflect.ownKeys(input).length !== input.length + 1) throw construct;
+		return input;
+	}
+	function array(
+		input: unknown,
+		visit: (item: unknown) => void,
+		encodeLength = true,
+	): void {
+		const items = denseArray(input);
+		const length = items.length;
 		if (encodeLength) add(`${length}[`);
 		for (let index = 0; index < length; index++) {
-			const item = Object.getOwnPropertyDescriptor(input, index);
+			const item = Object.getOwnPropertyDescriptor(items, index);
 			if (!item || !('value' in item)) throw construct;
 			visit(item.value);
 		}
@@ -120,27 +119,48 @@ export function readShape(
 		aliases.add(string(column.as));
 		joined = true;
 	}
-	function where(
+	function where(initial: unknown, field: (name: unknown) => void): void {
+		const stack: ({ value: unknown } | { node: Data; close: boolean })[] = [
+			{ value: initial },
+		];
+		for (let task = stack.pop(); task !== undefined; task = stack.pop()) {
+			if ('node' in task) {
+				active.delete(task.node);
+				if (task.close) add(']');
+				continue;
+			}
+			visitWhere(task.value, field, stack);
+		}
+	}
+	function visitWhere(
 		value: unknown,
 		field: (name: unknown) => void,
-		depth = 0,
+		stack: ({ value: unknown } | { node: Data; close: boolean })[],
 	): void {
-		if (depth > 512) throw size;
 		const node = record(value);
 		if (active.has(node)) throw construct;
-		active.add(node);
 		const kind = tag(node, 'kind');
 		switch (kind) {
 			case 'and':
-			case 'or':
+			case 'or': {
 				fields(node, ['kind', 'conditions']);
 				add(kind === 'and' ? '&' : '|');
-				array(node.conditions, (child) => where(child, field, depth + 1));
+				const children = denseArray(node.conditions);
+				add(`${children.length}[`);
+				active.add(node);
+				stack.push({ node, close: true });
+				for (let index = children.length - 1; index >= 0; index--) {
+					const child = Object.getOwnPropertyDescriptor(children, index);
+					if (!child || !('value' in child)) throw construct;
+					stack.push({ value: child.value });
+				}
 				break;
+			}
 			case 'not':
 				fields(node, ['kind', 'condition']);
 				add('!');
-				where(node.condition, field, depth + 1);
+				active.add(node);
+				stack.push({ node, close: false }, { value: node.condition });
 				break;
 			case 'null':
 				fields(node, ['kind', 'operator', 'field']);
@@ -162,7 +182,7 @@ export function readShape(
 				const type = typeof node.value;
 				if (type !== 'string' && type !== 'number' && type !== 'bigint')
 					badValue = true;
-				values.push(node.value);
+				if (!oversized) values.push(node.value);
 				break;
 			}
 			case 'any':
@@ -183,13 +203,12 @@ export function readShape(
 					},
 					false,
 				);
-				values.push(node.values);
+				if (!oversized) values.push(node.values);
 				any = true;
 				break;
 			default:
 				throw construct;
 		}
-		active.delete(node);
 	}
 
 	try {
@@ -292,13 +311,11 @@ export function readShape(
 				const direction = order.direction;
 				if (direction !== 'asc' && direction !== 'desc') throw construct;
 				add(direction === 'asc' ? 'u' : 'd');
-				if (
-					Object.hasOwn(order, 'nulls') &&
-					order.nulls !== 'first' &&
-					order.nulls !== 'last'
-				)
-					throw construct;
-				add(order.nulls === 'first' ? 'F' : order.nulls === 'last' ? 'L' : '-');
+				if (Object.hasOwn(order, 'nulls')) {
+					const nulls = order.nulls;
+					if (nulls !== 'first' && nulls !== 'last') throw construct;
+					add(nulls === 'first' ? 'F' : 'L');
+				} else add('-');
 			});
 		}
 		if (Object.hasOwn(query, 'limit')) {
@@ -328,7 +345,6 @@ export function readShape(
 		};
 	} catch (error) {
 		if (error === construct) return 'construct';
-		if (error === size) return 'size';
 		throw error;
 	}
 }

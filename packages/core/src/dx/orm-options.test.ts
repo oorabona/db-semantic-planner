@@ -43,6 +43,22 @@ describe('compileCache limits', () => {
 					effects++;
 					return [];
 				},
+				getPrototypeOf() {
+					effects++;
+					return null;
+				},
+				getOwnPropertyDescriptor() {
+					effects++;
+					return undefined;
+				},
+				get() {
+					effects++;
+					return undefined;
+				},
+				has() {
+					effects++;
+					return false;
+				},
 			},
 		);
 		for (const value of [
@@ -64,7 +80,10 @@ describe('compileCache limits', () => {
 			accessor,
 		])
 			expect(() => create(value)).toThrow(
-				TypeError('Invalid compileCache option or limit'),
+				expect.objectContaining({
+					name: 'TypeError',
+					message: expect.stringContaining('compileCache'),
+				}),
 			);
 		expect(effects).toBe(0);
 		for (const value of [

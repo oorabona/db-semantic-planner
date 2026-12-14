@@ -115,28 +115,18 @@ export function createDeclaredNameResolver(
 	// across the model. Build that reverse lookup once with the cached physical
 	// model rather than scanning the inventory for every helper call.
 	const uniqueIndexes = new Map<string, string | undefined>();
-	const tables = new Map<string, string>();
-	const columns = new Map<string, Map<string, string>>();
 	const logicalColumns = new Map<string, string>();
 	for (const entry of inventory.entries) {
-		const { logical, physical } = entry;
-		if (logical.kind === 'index') {
-			uniqueIndexes.set(
-				logical.name,
-				uniqueIndexes.has(logical.name) ? undefined : physical,
-			);
-		} else if (logical.kind === 'table' && logical.schema === schema) {
-			tables.set(logical.name, physical);
-		} else if (logical.kind === 'column') {
-			logicalColumns.set(`${logical.table}\u0000${physical}`, logical.name);
-			if (logical.schema !== schema) continue;
-			let byName = columns.get(logical.table);
-			if (!byName) {
-				byName = new Map();
-				columns.set(logical.table, byName);
-			}
-			byName.set(logical.name, physical);
-		}
+		if (entry.logical.kind !== 'index') continue;
+		const seen = uniqueIndexes.has(entry.logical.name);
+		uniqueIndexes.set(entry.logical.name, seen ? undefined : entry.physical);
+	}
+	for (const entry of inventory.entries) {
+		if (entry.logical.kind !== 'column') continue;
+		logicalColumns.set(
+			`${entry.logical.table}\u0000${entry.physical}`,
+			entry.logical.name,
+		);
 	}
 	const get = (
 		address: Parameters<typeof inventory.get>[0],
@@ -145,8 +135,9 @@ export function createDeclaredNameResolver(
 
 	const resolver = Object.freeze({
 		physicalModel,
-		table: (name: string) => tables.get(name),
-		column: (table: string, name: string) => columns.get(table)?.get(name),
+		table: (name: string) => get({ kind: 'table', schema, name }),
+		column: (table: string, name: string) =>
+			get({ kind: 'column', schema, table, name }),
 		logicalColumn: (table: string, physicalName: string) =>
 			logicalColumns.get(`${table}\u0000${physicalName}`),
 		index: (table: string, name: string) =>

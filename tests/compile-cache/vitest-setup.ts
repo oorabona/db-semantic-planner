@@ -28,6 +28,8 @@ afterAll(() => {
 		const previous = before.get(module.id);
 		return {
 			id: module.id,
+			source: module.source,
+			hits: module.hits - (previous?.hits ?? 0),
 			verifiedPlans: module.verifiedPlans - (previous?.verifiedPlans ?? 0),
 			verifiedCompiles:
 				module.verifiedCompiles - (previous?.verifiedCompiles ?? 0),

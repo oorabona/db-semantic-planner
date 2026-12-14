@@ -346,7 +346,12 @@ export class ReadCompileCache {
 				} catch {
 					throw verificationError(key, stage);
 				}
-				const difference = mismatch(bound, control);
+				let difference: string | undefined;
+				try {
+					difference = mismatch(bound, control);
+				} catch {
+					throw verificationError(key, 'comparison');
+				}
 				if (difference) throw verificationError(key, difference);
 				if (counters) counters.verified[family]++;
 			}

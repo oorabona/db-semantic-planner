@@ -21,6 +21,8 @@ for (const name of readdirSync(directory).filter((file) => file.endsWith('.json'
 	report.suites++;
 	for (const module of receipt.modules) {
 		const hits = shapes.reduce((sum, family) => sum + module.verified[family], 0);
+		assert(['source', 'distribution'].includes(module.source), `Missing module provenance: ${name}`);
+		assert.equal(module.hits, hits, `Missing verified binds: ${name}`);
 		assert.equal(module.verifiedPlans, hits, `Missing control plans: ${name}`);
 		assert.equal(module.verifiedCompiles, hits, `Missing control compiles: ${name}`);
 		for (const family of shapes) {
