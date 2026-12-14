@@ -45,6 +45,7 @@ import {
 	collectExpressionSurfaces,
 	compareSchemata,
 	ExpressionCanonicalizationUnavailableError,
+	type PartialIndexNameOccupant,
 	partialIndexAdditionNames,
 	type SchemaChange,
 	type SchemaDiff,
@@ -762,13 +763,22 @@ export async function comparePgDatabaseSchema(
 
 	const partialAdditions = partialIndexAdditionNames(diff.changes);
 	if (partialAdditions.size !== 0) {
-		// Introspection represents only some constraint-backed indexes in ModelIR.
-		const indexes = await adapter.executeRaw<{ name: string; table: string }>(
-			'SELECT indexname AS name, tablename AS "table" FROM pg_catalog.pg_indexes WHERE schemaname = $1 AND indexname = ANY($2::text[])',
-			[
-				options?.schema ?? adapter.getSchemaName() ?? 'public',
-				[...new Set(partialAdditions.values())],
-			],
+		// A constraint or parent index can prevent a direct DROP INDEX. Read
+		// only the live occupants of the names requested by this diff.
+		const indexes = await adapter.executeRaw<PartialIndexNameOccupant>(
+			`SELECT index_relation.relname AS name, owner.relname AS "table",
+			        (EXISTS (SELECT 1 FROM pg_catalog.pg_constraint c
+			                  WHERE c.conindid = index_relation.oid AND c.contype IN ('p', 'u', 'x'))
+			         OR EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i
+			                     WHERE i.inhrelid = index_relation.oid)) AS "blocksDropIndex",
+			        ARRAY(SELECT a.attname::text FROM pg_catalog.pg_attribute a
+			               WHERE a.attrelid = owner.oid AND a.attnum = ANY(index_meta.indkey)) AS columns
+			   FROM pg_catalog.pg_class index_relation
+			   JOIN pg_catalog.pg_namespace ns ON ns.oid = index_relation.relnamespace
+			   JOIN pg_catalog.pg_index index_meta ON index_meta.indexrelid = index_relation.oid
+			   JOIN pg_catalog.pg_class owner ON owner.oid = index_meta.indrelid
+			  WHERE ns.nspname = $1 AND index_relation.relname = ANY($2::text[])`,
+			[options?.schema ?? 'public', [...new Set(partialAdditions.values())]],
 		);
 		const changes = annotatePartialIndexNameConflicts(
 			diff.changes,

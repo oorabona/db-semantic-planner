@@ -38,6 +38,7 @@ import { identityNaming, type NamingPlugin } from '../naming-plugin.js';
 import {
 	createPgPhysicalModel,
 	pgForeignKeyName,
+	pgPrimaryKeyName,
 } from '../physical-model/index.js';
 import {
 	LegacySequenceNameError,
@@ -622,42 +623,55 @@ export function partialIndexAdditionNames(
 	return additions;
 }
 
+export interface PartialIndexNameOccupant {
+	readonly name: string;
+	readonly table: string;
+	readonly blocksDropIndex?: boolean;
+	readonly columns?: readonly string[];
+}
+
 export function annotatePartialIndexNameConflicts(
 	changes: readonly SchemaChange[],
 	dbTables: ReadonlyMap<string, TableIR>,
-	catalogueIndexes: readonly {
-		readonly name: string;
-		readonly table: string;
-	}[] = [],
+	catalogueIndexes: readonly PartialIndexNameOccupant[] = [],
 ): readonly SchemaChange[] {
 	const additions = partialIndexAdditionNames(changes);
 	if (additions.size === 0) return changes;
-	const liveNames = new Map<string, string>();
-	for (const index of catalogueIndexes) liveNames.set(index.name, index.table);
+	const liveNames = new Map<string, PartialIndexNameOccupant>();
 	for (const table of dbTables.values()) {
-		if (table.primaryKeyName !== undefined)
-			liveNames.set(table.primaryKeyName, table.name);
+		const record = (name: string) => {
+			liveNames.set(name, { name, table: table.name });
+		};
+		if (table.primaryKeyName !== undefined) record(table.primaryKeyName);
 		for (const column of table.columns) {
 			if (column.uniqueConstraintName !== undefined)
-				liveNames.set(column.uniqueConstraintName, table.name);
+				record(column.uniqueConstraintName);
 		}
 		for (const index of table.indexes) {
-			if (index.name !== undefined) liveNames.set(index.name, table.name);
+			if (index.name !== undefined) record(index.name);
 		}
 	}
+	for (const index of catalogueIndexes) liveNames.set(index.name, index);
 	const releases = new Map<string, SchemaChange>();
 	const droppedTables = new Map<string, SchemaChange>();
+	const droppedColumns = new Map<string, SchemaChange>();
 	for (const change of changes) {
 		if (change.kind === 'drop_table') {
 			droppedTables.set(change.table, change);
+		} else if (change.kind === 'drop_column' && change.column !== undefined) {
+			droppedColumns.set(`${change.table}\0${change.column}`, change);
 		} else if (change.kind === 'drop_index') {
 			const index = indexForChange(change);
-			if (index) releases.set(indexReplacementKey(change.table, index), change);
-		} else if (
-			change.kind === 'drop_primary_key' &&
-			typeof change.meta?.name === 'string'
-		) {
-			releases.set(change.meta.name, change);
+			if (index) {
+				const name = indexReplacementKey(change.table, index);
+				if (!liveNames.get(name)?.blocksDropIndex) releases.set(name, change);
+			}
+		} else if (change.kind === 'drop_primary_key') {
+			const name =
+				typeof change.meta?.name === 'string'
+					? change.meta.name
+					: pgPrimaryKeyName(change.table);
+			releases.set(name, change);
 		} else if (
 			change.kind === 'alter_column_unique' &&
 			change.meta?.unique === false &&
@@ -670,7 +684,13 @@ export function annotatePartialIndexNameConflicts(
 		const name = additions.get(change);
 		const owner = name === undefined ? undefined : liveNames.get(name);
 		if (name === undefined || owner === undefined) return change;
-		const release = releases.get(name) ?? droppedTables.get(owner);
+		const explicitRelease = releases.get(name);
+		const release =
+			(explicitRelease?.table === owner.table ? explicitRelease : undefined) ??
+			droppedTables.get(owner.table) ??
+			owner.columns
+				?.map((column) => droppedColumns.get(`${owner.table}\0${column}`))
+				.find((drop) => drop !== undefined);
 		if (release)
 			return release.destructive ? { ...change, destructive: true } : change;
 		return { ...change, meta: { ...change.meta, indexNameInUse: true } };
