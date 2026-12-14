@@ -5163,9 +5163,9 @@ describe('PgAdapter', () => {
 			const scoped = adapter.withSchema('tenant_2') as PgAdapter;
 			const scopedCompiler = scoped.captureCompiler((source) => source);
 			expect(scopedCompiler?.scope({ model })).toBe('tenant_2');
-			expect(
-				scopedCompiler?.scope({ model, schemaName: 'tenant_3' }),
-			).toBe('tenant_3');
+			expect(scopedCompiler?.scope({ model, schemaName: 'tenant_3' })).toBe(
+				'tenant_3',
+			);
 		});
 
 		it('should generate DDL in compile-only mode', () => {
