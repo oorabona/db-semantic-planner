@@ -2996,7 +2996,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					this: CapturedCompiler,
 					options: Pick<CompileOptions, 'schemaName'>,
 				) {
-					// The model and dialect are fixed by this compiler; only schema varies.
+					// Eligible reads from one ORM root share its captured model and dialect.
+					// The scope key encodes their effective schema. Explicit compile options
+					// can still override the model or dialect outside this cache path.
 					return options.schemaName || this.schemaName || '';
 				},
 				compileTemplate(
