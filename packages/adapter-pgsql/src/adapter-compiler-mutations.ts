@@ -18,6 +18,7 @@ import {
 	inspectMutationRows,
 	isValueExpression,
 	leafKind,
+	resolveScanDefaultFilter,
 	resolveSelectWhere,
 	resolveValueExpression,
 } from '@dbsp/core/internal';
@@ -1179,8 +1180,8 @@ export function compileInsertFrom(
 
 /**
  * Resolve a mutation WHERE through core's root condition resolver, as a SELECT
- * WHERE is, and return a compiler for it. Mutations stay unfiltered: no default
- * filters are applied; a builder nested in the WHERE keeps its own policy.
+ * WHERE is, and return a compiler for it. Table reads within the condition
+ * follow mutation policy. A builder nested in the WHERE keeps its own policy.
  */
 function resolvedMutationWhere(
 	where: WhereIntent | undefined,
@@ -1213,6 +1214,28 @@ function resolvedMutationWhere(
 		);
 	}
 	return (ctx, state) => compileResolvedCondition(resolved, ctx, state);
+}
+
+/** Compile a scan's policy against the physical source of an NQL write. */
+export function compileNqlWriteSourcePolicy(
+	table: string,
+	deps: AdapterCompilerDeps,
+): { predicate: Node; parameters: readonly unknown[] } | undefined {
+	const root = new RangeAllocator().bind(table, table);
+	const filter = resolveScanDefaultFilter(
+		deps.defaultFilters,
+		root,
+		deps.model,
+	);
+	if (!filter) return undefined;
+	const ctx = mutationContext(deps, table, MAX_DEPTH_LIMIT);
+	const state = createCompilerState();
+	const predicate = compileResolvedCondition(
+		filter,
+		{ ...ctx, currentAlias: declaredMutationTable(deps, table) },
+		state,
+	);
+	return { predicate, parameters: state.parameters };
 }
 
 // ============================================================================

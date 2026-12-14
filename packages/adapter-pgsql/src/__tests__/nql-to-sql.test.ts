@@ -92,6 +92,104 @@ const testSchema = schema({
 	},
 });
 
+describe('NQL physical write sources with default filters', () => {
+	const definition = schema(
+		{
+			posts: { id: { type: 'integer', primaryKey: true }, score: 'integer' },
+			archive: { id: { type: 'integer', primaryKey: true }, score: 'integer' },
+		},
+		undefined,
+		{ defaultFilters: { posts: eq('score', 0), archive: eq('score', 9) } },
+	);
+	const adapter = createPgCompileOnlyAdapter({ model: definition.model });
+	const orm = createOrm({ schema: definition, adapter });
+
+	it('filters the physical insert source before the condition and limit', () => {
+		const query =
+			orm.nql`insert into archive from posts where id >= ${1} limit ${3}`.dump();
+		expect(query).toMatchObject({
+			sql: 'INSERT INTO archive SELECT * FROM posts WHERE posts.score = $1 AND posts.id >= $2 LIMIT $3',
+			parameters: [0, 1, 3],
+		});
+		const disjunction =
+			orm.nql`insert into archive from posts where id = ${1} or id = ${2} limit ${3}`.dump();
+		expect(disjunction).toMatchObject({
+			sql: 'INSERT INTO archive SELECT * FROM posts WHERE posts.score = $1 AND (posts.id = $2 OR posts.id = $3) LIMIT $4',
+			parameters: [0, 1, 2, 3],
+		});
+	});
+
+	it('filters the upsert source and keeps the original query under the opt-out', () => {
+		const filtered = orm.nql`upsert into archive on id from posts`.dump();
+		expect(filtered).toMatchObject({
+			sql: 'INSERT INTO archive (id, score) SELECT posts.id AS id, posts.score AS score FROM posts WHERE posts.score = $1 ON CONFLICT (id) DO UPDATE SET score = excluded.score',
+			parameters: [0],
+		});
+		const optedOut = orm.withoutDefaultFilters()
+			.nql`upsert into archive on id from posts`.dump();
+		expect(optedOut).toMatchObject({
+			sql: 'INSERT INTO archive (id, score) SELECT posts.id AS id, posts.score AS score FROM posts ON CONFLICT (id) DO UPDATE SET score = excluded.score',
+			parameters: [],
+		});
+	});
+
+	it('keeps the mutation intent and direct compiler methods unchanged', () => {
+		const insert: InsertFromIntent = {
+			type: 'insert_from',
+			table: 'archive',
+			source: 'posts',
+		};
+		const upsert: UpsertFromIntent = {
+			...insert,
+			type: 'upsert_from',
+			conflictColumns: ['id'],
+		};
+		const options = {
+			model: definition.model,
+			defaultFilters: { posts: eq('score', 0) },
+		};
+		const query = orm.nql`insert into archive from posts`;
+		expect(query.toIntentIR()).toStrictEqual(insert);
+		expect(query.dump()).toMatchObject({ intent: insert });
+		const lowLevelInsert = adapter.compileInsertFrom(insert, options);
+		expect({
+			sql: lowLevelInsert.sql,
+			params: lowLevelInsert.parameters,
+		}).toStrictEqual({
+			sql: 'INSERT INTO archive SELECT * FROM posts',
+			params: [],
+		});
+		const lowLevelUpsert = adapter.compileUpsertFrom(upsert, options);
+		expect({
+			sql: lowLevelUpsert.sql,
+			params: lowLevelUpsert.parameters,
+		}).toStrictEqual({
+			sql: 'INSERT INTO archive (id, score) SELECT posts.id AS id, posts.score AS score FROM posts ON CONFLICT (id) DO UPDATE SET score = excluded.score',
+			params: [],
+		});
+		const invalidOptions = {
+			...options,
+			defaultFilters: { posts: eq('archive.score', 0) },
+		};
+		expect(() => adapter.compile({ mutation: insert }, invalidOptions)).toThrow(
+			"Default filter for table 'posts' must reference only its own scan.",
+		);
+		const sourceQuery: QueryIntent = {
+			type: 'select',
+			from: 'posts',
+			select: { type: 'fields', fields: ['id', 'score'] },
+		};
+		const sourceBundle = { mutation: { ...insert, sourceQuery } };
+		for (const compileOptions of [{ model: definition.model }, options]) {
+			const compiled = adapter.compile(sourceBundle, compileOptions);
+			expect({ sql: compiled.sql, params: compiled.parameters }).toStrictEqual({
+				sql: 'WITH posts AS (SELECT posts.id, posts.score FROM posts) INSERT INTO archive (id, score) SELECT posts.id AS id, posts.score AS score FROM posts',
+				params: [],
+			});
+		}
+	});
+});
+
 // ---------------------------------------------------------------------------
 // Helper: NQL → normalized SQL
 // ---------------------------------------------------------------------------

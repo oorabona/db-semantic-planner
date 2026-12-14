@@ -31,6 +31,8 @@ import {
 	schema,
 	subquery,
 } from '@dbsp/core';
+import { compile as compileNql } from '@dbsp/nql';
+import type { CompiledNqlQuery, QueryIntent, WhereIntent } from '@dbsp/types';
 import { Pool, type PoolClient, types } from 'pg';
 import {
 	afterAll,
@@ -5360,6 +5362,105 @@ insert into archive3 from src3 where id in (ids)`.run();
 		]);
 	});
 
+	it.each(['insert', 'upsert'] as const)(
+		'nql: applies the physical source filter to a direct %s and its returning binding',
+		async (operation) => {
+			await query(
+				`INSERT INTO ${SCHEMA}.src3 VALUES (1, 'kept', 0), (2, 'filtered', 1)`,
+			);
+			const definition = schema(
+				{
+					src3: {
+						id: { type: 'integer', primaryKey: true },
+						title: 'text',
+						score: 'integer',
+					},
+					archive3: {
+						id: { type: 'integer', primaryKey: true },
+						title: 'text',
+						score: 'integer',
+					},
+					posts: {
+						id: { type: 'integer', primaryKey: true },
+						score: 'integer',
+					},
+				},
+				undefined,
+				{
+					defaultFilters: {
+						src3: eq('score', 0),
+						archive3: eq('score', 123),
+						posts: eq('score', 123),
+					},
+				},
+			);
+			const beforeQuery = vi.fn();
+			const beforeMutation = vi.fn();
+			const filtered = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(await getTestPool(), { schemaName: SCHEMA }),
+				hooks: createHookManager()
+					.beforeQuery(beforeQuery)
+					.beforeMutation(beforeMutation),
+			});
+			const rows = () =>
+				query(`SELECT id, title, score FROM ${SCHEMA}.archive3 ORDER BY id`);
+			const kept = { id: 1, title: 'kept', score: 0 };
+			const excluded = { id: 2, title: 'filtered', score: 1 };
+			const write = (target: typeof filtered) =>
+				operation === 'insert'
+					? target.nql`insert into archive3 from src3 where id = ${1} or id = ${2} limit ${3}`
+					: target.nql`upsert into archive3 on id from src3 where id = ${1} or id = ${2} limit ${3}`;
+
+			if (operation === 'upsert')
+				await query(
+					`INSERT INTO ${SCHEMA}.archive3 VALUES (1, 'hidden conflict row', 9)`,
+				);
+			await write(filtered).run();
+			expect(beforeMutation).toHaveBeenCalledOnce();
+			expect(beforeMutation.mock.calls[0]?.[0]).toMatchObject({
+				operation: `${operation}_from`,
+			});
+			expect(beforeQuery).not.toHaveBeenCalled();
+			expect(await rows()).toStrictEqual([kept]);
+
+			await query(`TRUNCATE ${SCHEMA}.archive3`);
+			await write(filtered.withoutDefaultFilters()).run();
+			expect(await rows()).toStrictEqual([kept, excluded]);
+
+			await query(`TRUNCATE ${SCHEMA}.archive3`);
+			const program =
+				operation === 'insert'
+					? filtered.nql`insert into archive3 from src3 | select id | bind copied
+copied | select id`
+					: filtered.nql`upsert into archive3 on id from src3 | select id | bind copied
+copied | select id`;
+			const expectedStepSql =
+				operation === 'insert'
+					? `INSERT INTO ${SCHEMA}.archive3 SELECT * FROM ${SCHEMA}.src3 WHERE src3.score = $1 RETURNING archive3.id AS id`
+					: `INSERT INTO ${SCHEMA}.archive3 (id, title, score) SELECT ${SCHEMA}.src3.id AS id, ${SCHEMA}.src3.title AS title, ${SCHEMA}.src3.score AS score FROM ${SCHEMA}.src3 WHERE src3.score = $1 ON CONFLICT (id) DO UPDATE SET title = excluded.title, score = excluded.score RETURNING archive3.id AS id`;
+			expect(program.dump().sequence?.[0]).toStrictEqual({
+				kind: 'mutation',
+				bindName: 'copied',
+				sql: expectedStepSql,
+				params: [0],
+			});
+			await expect(program.all()).resolves.toStrictEqual([{ id: 1 }]);
+			expect(await rows()).toStrictEqual([kept]);
+
+			// A subquery inside the mutation condition keeps the mutation policy.
+			await query(
+				`TRUNCATE ${SCHEMA}.archive3; INSERT INTO ${SCHEMA}.posts (id, score) VALUES (1, 0), (2, 0)`,
+			);
+			const readInCondition =
+				operation === 'insert'
+					? filtered.nql`insert into archive3 from src3 where id in (posts | select id)`
+					: filtered.nql`upsert into archive3 on id from src3 where id in (posts | select id)`;
+			await readInCondition.run();
+			expect(await rows()).toStrictEqual([kept]);
+		},
+	);
+
 	it('nql: upsert-from where id in (binding) upserts the bound rows', async () => {
 		await query(
 			`INSERT INTO ${SCHEMA}.src3 VALUES (1, 'a', 1), (2, 'b', 2), (3, 'c', 3)`,
@@ -5377,6 +5478,257 @@ upsert into archive3 on id from src3 where id in (ids)`.run();
 			{ id: 3, title: 'c', score: 3 },
 			{ id: 9, title: 'keep', score: 0 },
 		]);
+	});
+
+	it('nql: counts the source filter at the PostgreSQL bind limit', {
+		timeout: 30_000,
+	}, async () => {
+		await query(
+			`INSERT INTO ${SCHEMA}.src3 VALUES (1, 'kept', 0), (2, 'filtered', 1)`,
+		);
+		const pool = await getTestPool();
+		const adapter = createPgAdapter(pool, { schemaName: SCHEMA });
+		const options = { model: db.model };
+		const policy = { ...options, defaultFilters: { src3: eq('score', 0) } };
+		const stored = () =>
+			query(`SELECT id, title, score FROM ${SCHEMA}.archive3 ORDER BY id`);
+		const bundle = (count: number): CompiledNqlQuery => {
+			const where: WhereIntent = {
+				kind: 'or',
+				conditions: Array.from({ length: count }, (_, value) => ({
+					kind: 'comparison',
+					field: 'id',
+					operator: 'eq',
+					value: { kind: 'param', value },
+				})),
+			};
+			return {
+				mutation: {
+					type: 'insert_from',
+					table: 'archive3',
+					source: 'src3',
+					where,
+					limit: { kind: 'param', value: 5 },
+				},
+			};
+		};
+		const withinLimit = bundle(65_533);
+		const atLimit = bundle(65_534);
+		const kept = { id: 1, title: 'kept', score: 0 };
+		const filtered = { id: 2, title: 'filtered', score: 1 };
+		for (const [source, count] of [
+			[withinLimit, 65_534],
+			[atLimit, 65_535],
+		] as const) {
+			const unfiltered = adapter.compile(source, options);
+			expect(unfiltered.parameters).toHaveLength(count);
+			await pool.query(unfiltered.sql, [...unfiltered.parameters]);
+			expect(await stored()).toStrictEqual([kept, filtered]);
+			await query(`TRUNCATE ${SCHEMA}.archive3`);
+		}
+		const admitted = adapter.compile(withinLimit, policy);
+		expect(admitted.parameters).toHaveLength(65_535);
+		await pool.query(admitted.sql, [...admitted.parameters]);
+		expect(await stored()).toStrictEqual([kept]);
+		await query(`TRUNCATE ${SCHEMA}.archive3`);
+		expect(() => adapter.compile(atLimit, policy)).toThrow(
+			"Invalid insert_from: insert_from: the NQL statement's default filters exceed PostgreSQL limit 65535",
+		);
+		expect(await stored()).toStrictEqual([]);
+	});
+
+	it('nql: filters an intermediate write and preserves a physical namesake and its shifted parameter', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query(`
+				CREATE TEMP TABLE seed (id int4 PRIMARY KEY, score int4);
+				CREATE TEMP TABLE posts (id int4 PRIMARY KEY, score int4);
+				CREATE TEMP TABLE source_rows (id int4 PRIMARY KEY, score int4);
+				CREATE TEMP TABLE mid (id int4 PRIMARY KEY, score int4);
+				CREATE TEMP TABLE sink (id int4 PRIMARY KEY, score int4);
+				INSERT INTO seed VALUES (3, 1), (4, 0);
+				INSERT INTO posts VALUES (2, 1), (3, 0);
+				INSERT INTO source_rows VALUES (8, 0), (9, 1);
+			`);
+			const columns = {
+				id: { type: 'integer', primaryKey: true },
+				score: 'integer',
+			} as const;
+			const { model } = schema({
+				seed: columns,
+				posts: columns,
+				sourceRows: columns,
+				mid: columns,
+				sink: columns,
+			});
+			const adapter = createPgAdapter(client, {
+				borrowedClient: true,
+				dbCasing: 'snake_case',
+			});
+			const defaultFilters = {
+				posts: eq('score', 0),
+				sourceRows: eq('score', 0),
+			};
+			const result = compileNql(
+				`seed | select id, score | bind source_rows
+upsert into mid on id from posts where id > 1 | select id, score | bind written
+upsert into sink on id from sourceRows where id > 2 | select id, score`,
+				model,
+			);
+			if (!result.success || !result.ast)
+				throw new Error(JSON.stringify(result.errors));
+			const compiled = adapter.compile(result.ast, { model, defaultFilters });
+			expect({ sql: compiled.sql, params: compiled.parameters }).toStrictEqual({
+				sql: 'WITH source_rows AS (SELECT seed.id, seed.score FROM seed), written AS (INSERT INTO mid (id, score) SELECT posts.id AS id, posts.score AS score FROM posts WHERE posts.score = $1 AND posts.id > $2 ON CONFLICT (id) DO UPDATE SET score = excluded.score RETURNING mid.id AS id, mid.score AS score) INSERT INTO sink (id, score) SELECT source_rows.id AS id, source_rows.score AS score FROM source_rows WHERE source_rows.id > $3 ON CONFLICT (id) DO UPDATE SET score = excluded.score RETURNING sink.id AS id, sink.score AS score',
+				params: [0, 1, 2],
+			});
+			await client.query(compiled.sql, [...compiled.parameters]);
+			expect(
+				(await client.query('SELECT id, score FROM mid ORDER BY id')).rows,
+			).toStrictEqual([{ id: 3, score: 0 }]);
+			expect(
+				(await client.query('SELECT id, score FROM sink ORDER BY id')).rows,
+			).toStrictEqual([
+				{ id: 3, score: 1 },
+				{ id: 4, score: 0 },
+			]);
+
+			await client.query('TRUNCATE sink');
+			const runtimeBundle: CompiledNqlQuery = {
+				mutation: {
+					type: 'insert_from',
+					table: 'sink',
+					source: 'sourceRows',
+				},
+				runtimeBindings: new Map([
+					[
+						'source_rows',
+						{
+							columns: ['id', 'score'],
+							rows: [{ id: 7, score: 1 }],
+							columnTypes: {
+								id: { kind: 'column', type: 'integer' },
+								score: { kind: 'column', type: 'integer' },
+							},
+						},
+					],
+				]),
+			};
+			const runtimeOnly = adapter.compile(runtimeBundle, {
+				model,
+				defaultFilters,
+			});
+			expect({
+				sql: runtimeOnly.sql,
+				params: runtimeOnly.parameters,
+			}).toStrictEqual({
+				sql: 'WITH source_rows(id, score) AS (SELECT NULL::integer AS id, NULL::integer AS score WHERE false UNION ALL VALUES (CAST($1 AS integer), CAST($2 AS integer))) INSERT INTO sink SELECT * FROM source_rows',
+				params: [7, 1],
+			});
+			await client.query(runtimeOnly.sql, [...runtimeOnly.parameters]);
+			expect(
+				(await client.query('SELECT id, score FROM sink')).rows,
+			).toStrictEqual([{ id: 7, score: 1 }]);
+
+			await client.query('TRUNCATE sink');
+			const qualified = adapter.compile(runtimeBundle, {
+				model,
+				defaultFilters,
+				schemaName: 'pg_temp',
+			});
+			expect({
+				sql: qualified.sql,
+				params: qualified.parameters,
+			}).toStrictEqual({
+				sql: 'WITH source_rows(id, score) AS (SELECT NULL::integer AS id, NULL::integer AS score WHERE false UNION ALL VALUES (CAST($1 AS integer), CAST($2 AS integer))) INSERT INTO pg_temp.sink SELECT * FROM pg_temp.source_rows WHERE source_rows.score = $3',
+				params: [7, 1, 0],
+			});
+			await client.query(qualified.sql, [...qualified.parameters]);
+			expect(
+				(await client.query('SELECT id, score FROM sink')).rows,
+			).toStrictEqual([{ id: 8, score: 0 }]);
+
+			// A later CTE shadows the source only when the containing WITH is recursive.
+			await client.query(`TRUNCATE seed, source_rows, mid;
+				INSERT INTO seed VALUES (1, 0), (2, 0), (3, 0);
+				INSERT INTO source_rows VALUES (1, 1), (2, 0)`);
+			const read = compileNql(
+				`seed | select id, score | bind seed_rows
+insert into mid from sourceRows where id in (seed_rows | select id) | select id, score | bind written
+written | select id, score`,
+				model,
+			);
+			if (!read.success || !read.ast?.query)
+				throw new Error(JSON.stringify(read.errors));
+			const fields = (from: string): QueryIntent => ({
+				type: 'select',
+				from,
+				select: { type: 'fields', fields: ['id', 'score'] },
+			});
+			const { query: finalRead, ...rest } = read.ast;
+			const leaf = (name: string, recursive: boolean): CompiledNqlQuery => ({
+				...rest,
+				cteQuery: {
+					kind: 'cteQuery',
+					ctes: [
+						recursive
+							? {
+									kind: 'rawCte',
+									name,
+									base: fields('seed'),
+									step: fields(name),
+									unionAll: false,
+								}
+							: { kind: 'simpleCte', name, query: fields('seed') },
+					],
+					query: finalRead,
+				},
+			});
+			const variants = [
+				{
+					bundle: leaf('walk', true),
+					sql: 'WITH RECURSIVE seed_rows AS (SELECT seed.id, seed.score FROM seed), written AS (INSERT INTO mid SELECT * FROM source_rows WHERE source_rows.score = $1 AND source_rows.id = ANY (SELECT seed_rows_subq_0.id FROM seed_rows AS seed_rows_subq_0) RETURNING mid.id AS id, mid.score AS score), walk AS (SELECT seed.id, seed.score FROM seed UNION SELECT walk.id, walk.score FROM walk) SELECT written.id, written.score FROM written',
+					params: [0],
+					rows: [{ id: 2, score: 0 }],
+				},
+				{
+					bundle: leaf('source_rows', false),
+					sql: 'WITH seed_rows AS (SELECT seed.id, seed.score FROM seed), written AS (INSERT INTO mid SELECT * FROM source_rows WHERE source_rows.score = $1 AND source_rows.id = ANY (SELECT seed_rows_subq_0.id FROM seed_rows AS seed_rows_subq_0) RETURNING mid.id AS id, mid.score AS score), source_rows AS (SELECT seed.id, seed.score FROM seed) SELECT written.id, written.score FROM written',
+					params: [0],
+					rows: [{ id: 2, score: 0 }],
+				},
+				{
+					bundle: leaf('source_rows', true),
+					sql: 'WITH RECURSIVE seed_rows AS (SELECT seed.id, seed.score FROM seed), written AS (INSERT INTO mid SELECT * FROM source_rows WHERE source_rows.id = ANY (SELECT seed_rows_subq_0.id FROM seed_rows AS seed_rows_subq_0) RETURNING mid.id AS id, mid.score AS score), source_rows AS (SELECT seed.id, seed.score FROM seed UNION SELECT source_rows.id, source_rows.score FROM source_rows) SELECT written.id, written.score FROM written',
+					params: [],
+					rows: [
+						{ id: 1, score: 0 },
+						{ id: 2, score: 0 },
+						{ id: 3, score: 0 },
+					],
+				},
+			];
+			for (const { bundle, sql, params, rows } of variants) {
+				await client.query('TRUNCATE mid');
+				const write = adapter.compile(bundle, { model, defaultFilters });
+				expect({ sql: write.sql, params: write.parameters }).toStrictEqual({
+					sql,
+					params,
+				});
+				await client.query(write.sql, [...write.parameters]);
+				expect(
+					(await client.query('SELECT id, score FROM mid ORDER BY id')).rows,
+				).toStrictEqual(rows);
+			}
+		} finally {
+			try {
+				await client.query(
+					'DROP TABLE IF EXISTS pg_temp.sink, pg_temp.mid, pg_temp.source_rows, pg_temp.posts, pg_temp.seed',
+				);
+			} finally {
+				client.release();
+			}
+		}
 	});
 });
 

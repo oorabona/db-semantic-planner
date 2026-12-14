@@ -1,5 +1,6 @@
 import {
 	createOrm,
+	eq,
 	InvalidOperationError,
 	isNull,
 	ref,
@@ -14,6 +15,7 @@ import type {
 	QueryIntent,
 	UpdateIntent,
 	UpsertIntent,
+	WhereIntent,
 } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
 import {
@@ -37,6 +39,121 @@ const testSchema = schema({
 		title: 'string',
 		displayName: 'string',
 	},
+});
+
+describe('default filters on compiled NQL write sources', () => {
+	const adapter = createPgCompileOnlyAdapter({ dbCasing: 'snake_case' });
+	const options = { model: testSchema.model };
+	const policy = { ...options, defaultFilters: { items: eq('name', 'keep') } };
+	const comparisons = (length: number): WhereIntent => ({
+		kind: 'or',
+		conditions: Array.from({ length }, (_, value) => ({
+			kind: 'comparison',
+			field: 'id',
+			operator: 'eq',
+			value: { kind: 'param', value },
+		})),
+	});
+
+	it('preserves the original compile admission and diagnostics at the wire limit', {
+		timeout: 15_000,
+	}, () => {
+		const mutation = {
+			type: 'insert_from',
+			table: 'archivedItems',
+			source: 'items',
+			where: comparisons(65_534),
+		} as const;
+		const admitted = adapter.compile({ mutation }, policy);
+		expect(admitted.parameters).toHaveLength(65_535);
+		expect(admitted.parameters.slice(0, 3)).toStrictEqual(['keep', 0, 1]);
+		expect(admitted.parameters[65_534]).toBe(65_533);
+		expect(admitted.sql).toMatch(/items\.id = \$65535\)$/);
+		const bundle: CompiledNqlQuery = {
+			mutation: { ...mutation, limit: { kind: 'param', value: 5 } },
+		};
+		expect(adapter.compile(bundle, options).parameters).toHaveLength(65_535);
+		expect(() => adapter.compile(bundle, policy)).toThrow(
+			"Invalid insert_from: insert_from: the NQL statement's default filters exceed PostgreSQL limit 65535",
+		);
+		expect(adapter.compile(bundle, options).sql).toMatch(/LIMIT \$65535$/);
+		for (const compileOptions of [options, policy]) {
+			const alreadyRefused = {
+				mutation: { ...mutation, where: comparisons(65_536) },
+			};
+			expect(() => adapter.compile(alreadyRefused, compileOptions)).toThrow(
+				'Invalid ParamRef: ParamRef.number exceeds maximum (65535), got: 65536',
+			);
+			const gap: CompiledNqlQuery = {
+				mutation: {
+					...mutation,
+					where: comparisons(65_535),
+					limit: { kind: 'param', value: 5 },
+				},
+			};
+			expect(adapter.compile(gap, compileOptions).parameters).toHaveLength(
+				65_536,
+			);
+		}
+	});
+
+	it('names the intermediate write when its filter takes a read past the bind limit', () => {
+		const bundle = compileNqlBundle(`upsert into archivedItems on id from items
+  | select id | bind written
+written | where id > 1 | select id`);
+		const written = bundle.mutationBindings!.get('written')! as Extract<
+			NonNullable<CompiledNqlQuery['mutation']>,
+			{ type: 'upsert_from' }
+		>;
+		const nearLimit = {
+			...bundle,
+			mutationBindings: new Map([
+				['written', { ...written, where: comparisons(65_534) }],
+			]),
+		};
+		expect(adapter.compile(nearLimit, options).parameters).toHaveLength(65_535);
+		expect(() => adapter.compile(nearLimit, policy)).toThrow(
+			"Invalid upsert_from: upsert_from: the NQL statement's default filters exceed PostgreSQL limit 65535",
+		);
+	});
+
+	it('checks the original offset for nonempty runtime bindings and admits empty ones', () => {
+		const bundle = compileNqlBundle(`upsert into archivedItems on id from items
+  | select id | bind written
+insert into items set id = 1 | select id | bind mat
+mat | select id`);
+		const written = bundle.mutationBindings!.get('written')! as Extract<
+			NonNullable<CompiledNqlQuery['mutation']>,
+			{ type: 'upsert_from' }
+		>;
+		const withRuntimeRows = (
+			length: number,
+			rows: { id: number }[],
+		): CompiledNqlQuery => ({
+			...bundle,
+			mutationBindings: new Map([
+				...bundle.mutationBindings!,
+				['written', { ...written, where: comparisons(length) }],
+			]),
+			runtimeBindings: new Map([['mat', { columns: ['id'], rows }]]),
+		});
+		const within = withRuntimeRows(31_999, [{ id: 8 }]);
+		const atLimit = adapter.compile(within, policy);
+		expect(atLimit.parameters).toHaveLength(32_001);
+		expect(atLimit.parameters.slice(0, 3)).toStrictEqual(['keep', 0, 1]);
+		expect(atLimit.parameters.slice(-2)).toStrictEqual([31_998, 8]);
+		expect(atLimit.sql).toMatch(/VALUES \(CAST\(\$32001 AS integer\)\)/);
+		const empty = withRuntimeRows(32_001, []);
+		expect(adapter.compile(empty, options).parameters).toHaveLength(32_001);
+		expect(adapter.compile(empty, policy).parameters).toHaveLength(32_002);
+		for (const compileOptions of [options, policy]) {
+			expect(() =>
+				adapter.compile(withRuntimeRows(32_001, [{ id: 8 }]), compileOptions),
+			).toThrow(
+				"NQL runtime binding 'mat' would materialize 1 VALUES parameters; limit is 32000. Current parameter offset is 32001, which would make 32002 total parameters before compiling the final statement.",
+			);
+		}
+	});
 });
 
 const itemsQuery: QueryIntent = {
