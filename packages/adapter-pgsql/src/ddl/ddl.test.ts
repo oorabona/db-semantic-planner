@@ -835,15 +835,11 @@ describe('DDL Generator', () => {
 				);
 
 				expect(indexStatements, description).toHaveLength(2);
-				const [declared, automatic] =
-					declaredIndex.name === undefined
-						? ['idx_posts_user_id_declared', 'idx_posts_user_id']
-						: ['idx_posts_user_id', 'idx_posts_user_id_fk'];
 				expect(indexStatements[0]).toContain(
-					`CREATE INDEX "${declared}" ON "posts"`,
+					'CREATE INDEX "idx_posts_user_id" ON "posts"',
 				);
 				expect(indexStatements[1]).toBe(
-					`CREATE INDEX "${automatic}" ON "posts" ("user_id");`,
+					'CREATE INDEX "idx_posts_user_id_fk" ON "posts" ("user_id");',
 				);
 			},
 		);

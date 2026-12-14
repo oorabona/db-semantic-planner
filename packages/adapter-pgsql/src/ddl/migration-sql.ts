@@ -30,6 +30,7 @@ import {
 import { getPostgresqlCapabilitiesTargetVersion } from '../postgresql-capabilities.js';
 import {
 	assertString,
+	escapeDiagnosticText,
 	sanitizeCommentText,
 	validateCheckExpression,
 	validateDbTypeName,
@@ -493,9 +494,18 @@ function changesAppliedByUp(
 		: diff.changes.filter((c) => !c.destructive);
 
 	const caps = options?.dialectCapabilities;
-	return caps
+	const supportedChanges = caps
 		? filteredChanges.filter((c) => isChangeSupported(c, caps))
 		: filteredChanges;
+	const conflict = supportedChanges.find(
+		(change) => change.meta?.indexNameInUse === true,
+	);
+	if (conflict) {
+		throw new Error(
+			`Cannot add the partial index on ${escapeDiagnosticText(conflict.table)}: an index of that name already exists; give the new partial index a distinct name`,
+		);
+	}
+	return supportedChanges;
 }
 
 function indexContextFromOptions(

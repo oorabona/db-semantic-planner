@@ -1998,7 +1998,9 @@ async function assertExistingTableAdmissions(input: {
 				throw refusal(
 					'unsupported-change',
 					[change],
-					`converge refuses create_index ${name} on ${change.table}: a relation of that name already exists; drop it or rename the declaration first`,
+					index?.where === undefined
+						? `converge refuses create_index ${name} on ${change.table}: a relation of that name already exists; drop it or rename the declaration first`
+						: `converge refuses create_index ${name} on ${change.table}: a relation of that name already exists; give the new partial index a distinct name`,
 				);
 			const dropped = droppedIndexes.get(change.table);
 			if (dropped)

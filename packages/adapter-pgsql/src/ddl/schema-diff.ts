@@ -601,11 +601,51 @@ export function compareSchemata(
 		options?.schema,
 	);
 	return {
-		changes: annotatedChanges,
+		changes: annotatePartialIndexNameConflicts(annotatedChanges, dbTables),
 		hasDestructive: annotatedChanges.some((c) => c.destructive),
 		summary: buildSummary(annotatedChanges),
 		matches: { foreignKeys: fkMatches, indexes: indexMatches },
 	};
+}
+
+function annotatePartialIndexNameConflicts(
+	changes: readonly SchemaChange[],
+	dbTables: ReadonlyMap<string, TableIR>,
+): readonly SchemaChange[] {
+	const additions = new Map<SchemaChange, string>();
+	for (const change of changes) {
+		if (change.kind !== 'create_index' || !dbTables.has(change.table)) continue;
+		const index = indexForChange(change);
+		if (index?.where !== undefined) {
+			additions.set(change, indexReplacementKey(change.table, index));
+		}
+	}
+	if (additions.size === 0) return changes;
+	const replacements = new Map<string, Set<string>>();
+	for (const change of changes) {
+		if (change.kind !== 'drop_index') continue;
+		const index = indexForChange(change);
+		if (index === undefined) continue;
+		const names = replacements.get(change.table) ?? new Set<string>();
+		names.add(indexReplacementKey(change.table, index));
+		replacements.set(change.table, names);
+	}
+	const liveNames = new Set(
+		[...dbTables.values()].flatMap((table) =>
+			table.indexes.map((index) => index.name),
+		),
+	);
+	return changes.map((change) => {
+		const name = additions.get(change);
+		if (
+			name === undefined ||
+			!liveNames.has(name) ||
+			replacements.get(change.table)?.has(name)
+		) {
+			return change;
+		}
+		return { ...change, meta: { ...change.meta, indexNameInUse: true } };
+	});
 }
 
 function annotateReferencedKeyRemovals(

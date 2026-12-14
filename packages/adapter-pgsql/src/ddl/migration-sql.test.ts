@@ -4219,10 +4219,6 @@ describe('FK enhancements — migration SQL', () => {
 					.map((statement) => statement.match(/^CREATE INDEX "([^"]+)"/)?.[1])
 					.filter((name): name is string => name !== undefined);
 
-			const [declared, automatic] =
-				declaredIndex.name === undefined
-					? ['idx_posts_user_id_declared', 'idx_posts_user_id']
-					: ['idx_posts_user_id', 'idx_posts_user_id_fk'];
 			expect(names(migration), description).toEqual([
 				'idx_posts_user_id',
 				'idx_posts_user_id_fk',
@@ -4243,7 +4239,10 @@ describe('FK enhancements — migration SQL', () => {
 			const physicalMigration = generatePhysicalMigrationSQL(
 				comparePhysicalSchemata(physical, database),
 			);
-			expect(names(physicalMigration)).toEqual([declared, automatic]);
+			expect(names(physicalMigration)).toEqual([
+				'idx_posts_user_id',
+				'idx_posts_user_id_fk',
+			]);
 			expect(names(physicalMigration)).toEqual(
 				names(generatePhysicalDDL(physical)),
 			);
