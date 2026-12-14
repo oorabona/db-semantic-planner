@@ -358,7 +358,7 @@ describe('generateIndexesPhase', () => {
 					{ name: 'posts_user_id', columns: ['user_id'], where: 'id > 0' },
 				],
 			},
-			false,
+			true,
 		],
 		[
 			'an expression index',
@@ -371,7 +371,7 @@ describe('generateIndexesPhase', () => {
 					},
 				],
 			},
-			false,
+			true,
 		],
 		[
 			'a gin index',
@@ -380,7 +380,7 @@ describe('generateIndexesPhase', () => {
 					{ name: 'posts_user_id', columns: ['user_id'], method: 'gin' },
 				],
 			},
-			false,
+			true,
 		],
 		[
 			'a hash index',
@@ -389,10 +389,10 @@ describe('generateIndexesPhase', () => {
 					{ name: 'posts_user_id', columns: ['user_id'], method: 'hash' },
 				],
 			},
-			false,
+			true,
 		],
 	] as const)(
-		'generates an auto-index only when the declared key permits it: %s is %s',
+		'generates an auto-index only when there is no covering key: %s',
 		(_reason, overrides, expected) => {
 			const posts = makeTable('posts', {
 				foreignKeys: [
@@ -405,8 +405,8 @@ describe('generateIndexesPhase', () => {
 			});
 
 			expect(
-				generateIndexesPhase(makeCtx({ tables: [posts] })).some((statement) =>
-					statement.includes('idx_posts_user_id'),
+				generateIndexesPhase(makeCtx({ tables: [posts] })).includes(
+					'CREATE INDEX "idx_posts_user_id" ON "posts" ("user_id");',
 				),
 			).toBe(expected);
 		},

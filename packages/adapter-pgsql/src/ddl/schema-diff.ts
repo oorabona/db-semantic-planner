@@ -38,6 +38,7 @@ import { identityNaming, type NamingPlugin } from '../naming-plugin.js';
 import {
 	createPgPhysicalModel,
 	pgForeignKeyName,
+	pgPrimaryKeyName,
 } from '../physical-model/index.js';
 import {
 	LegacySequenceNameError,
@@ -45,7 +46,10 @@ import {
 } from '../sequence-name.js';
 import { escapeDiagnosticText } from '../validate.js';
 import { canGenerateCreateIndex } from './ddl-generator.js';
-import { hasDeclaredSingleColumnFkIndex } from './fk-index-coverage.js';
+import {
+	hasDeclaredSingleColumnFkIndex,
+	shouldEmitAutoFkIndex,
+} from './fk-index-coverage.js';
 import {
 	normalizeOptionalBoolean,
 	normalizeSequenceInteger,
@@ -598,11 +602,99 @@ export function compareSchemata(
 		options?.schema,
 	);
 	return {
-		changes: annotatedChanges,
+		changes: annotatePartialIndexNameConflicts(annotatedChanges, dbTables),
 		hasDestructive: annotatedChanges.some((c) => c.destructive),
 		summary: buildSummary(annotatedChanges),
 		matches: { foreignKeys: fkMatches, indexes: indexMatches },
 	};
+}
+
+export function partialIndexAdditionNames(
+	changes: readonly SchemaChange[],
+): Map<SchemaChange, string> {
+	const additions = new Map<SchemaChange, string>();
+	for (const change of changes) {
+		if (change.kind !== 'create_index') continue;
+		const index = indexForChange(change);
+		if (index?.where !== undefined) {
+			additions.set(change, indexReplacementKey(change.table, index));
+		}
+	}
+	return additions;
+}
+
+export interface PartialIndexNameOccupant {
+	readonly name: string;
+	readonly table: string;
+	readonly blocksDropIndex?: boolean;
+	readonly columns?: readonly string[];
+}
+
+export function annotatePartialIndexNameConflicts(
+	changes: readonly SchemaChange[],
+	dbTables: ReadonlyMap<string, TableIR>,
+	catalogueIndexes: readonly PartialIndexNameOccupant[] = [],
+): readonly SchemaChange[] {
+	const additions = partialIndexAdditionNames(changes);
+	if (additions.size === 0) return changes;
+	const liveNames = new Map<string, PartialIndexNameOccupant>();
+	for (const table of dbTables.values()) {
+		const record = (name: string) => {
+			liveNames.set(name, { name, table: table.name });
+		};
+		if (table.primaryKeyName !== undefined) record(table.primaryKeyName);
+		for (const column of table.columns) {
+			if (column.uniqueConstraintName !== undefined)
+				record(column.uniqueConstraintName);
+		}
+		for (const index of table.indexes) {
+			if (index.name !== undefined) record(index.name);
+		}
+	}
+	for (const index of catalogueIndexes) liveNames.set(index.name, index);
+	const releases = new Map<string, SchemaChange>();
+	const droppedTables = new Map<string, SchemaChange>();
+	const droppedColumns = new Map<string, SchemaChange>();
+	for (const change of changes) {
+		if (change.kind === 'drop_table') {
+			droppedTables.set(change.table, change);
+		} else if (change.kind === 'drop_column' && change.column !== undefined) {
+			droppedColumns.set(`${change.table}\0${change.column}`, change);
+		} else if (change.kind === 'drop_index') {
+			const index = indexForChange(change);
+			if (index) {
+				const name = indexReplacementKey(change.table, index);
+				if (!liveNames.get(name)?.blocksDropIndex) releases.set(name, change);
+			}
+		} else if (change.kind === 'drop_primary_key') {
+			const name =
+				typeof change.meta?.name === 'string'
+					? change.meta.name
+					: pgPrimaryKeyName(change.table);
+			releases.set(name, change);
+		} else if (
+			change.kind === 'alter_column_unique' &&
+			change.meta?.unique === false &&
+			typeof change.meta.constraintName === 'string'
+		) {
+			releases.set(change.meta.constraintName, change);
+		}
+	}
+	return changes.map((change) => {
+		const name = additions.get(change);
+		const owner = name === undefined ? undefined : liveNames.get(name);
+		if (name === undefined || owner === undefined) return change;
+		const explicitRelease = releases.get(name);
+		const release =
+			(explicitRelease?.table === owner.table ? explicitRelease : undefined) ??
+			droppedTables.get(owner.table) ??
+			owner.columns
+				?.map((column) => droppedColumns.get(`${owner.table}\0${column}`))
+				.find((drop) => drop !== undefined);
+		if (release)
+			return release.destructive ? { ...change, destructive: true } : change;
+		return { ...change, meta: { ...change.meta, indexNameInUse: true } };
+	});
 }
 
 function annotateReferencedKeyRemovals(
@@ -1396,12 +1488,8 @@ function compareIndexes(
 	changes: SchemaChange[],
 	indexMatches: { table: string; declared: IndexIR; live: IndexIR }[],
 ): void {
-	// Build the set of FK auto-index keys using the pre-#830 emission rule.
-	// These indexes are managed automatically — they should never trigger index
-	// diffs, including when a PK or leading composite key now covers the FK.
-	// These declared indexes still stay in schemaIdxMap below. This set only keeps an
-	// existing FK auto-index from being dropped before the requested index reaches
-	// the emitter and fails loudly.
+	// Retain the existing FK index while an unemittable declaration reaches
+	// the emitter and fails. Each FK contributes at most one exemption.
 	const declaredUnemittableFkIndexCols = new Set(
 		schema.indexes.flatMap((idx) =>
 			idx.columns.length === 1 && isUnemittableFkIndex(schema.name, idx)
@@ -1409,34 +1497,22 @@ function compareIndexes(
 				: [],
 		),
 	);
-	const indexExemptionBudgets = (foreignKeys: readonly ForeignKeyIR[]) => {
-		const budgets = new Map<string, number>();
-		for (const fk of foreignKeys) {
+	const autoFkIndexBudgets = new Map<string, number>();
+	for (const fk of schema.foreignKeys) {
+		const column = fk.columns[0];
+		if (fk.columns.length !== 1 || column === undefined) continue;
+		// Keep the pre-#830 exemption when a PK or leading composite key
+		// now supplies coverage that previously required an automatic index.
+		if (
+			fk.autoIndexName !== undefined ||
+			!hasDeclaredSingleColumnFkIndex(schema, column) ||
+			shouldEmitAutoFkIndex(schema, column) ||
+			declaredUnemittableFkIndexCols.has(column)
+		) {
 			const key = indexComparisonKey({ columns: fk.columns, unique: false });
-			budgets.set(key, (budgets.get(key) ?? 0) + 1);
+			autoFkIndexBudgets.set(key, (autoFkIndexBudgets.get(key) ?? 0) + 1);
 		}
-		return budgets;
-	};
-	const autoFkIndexBudgets = indexExemptionBudgets(
-		schema.foreignKeys.filter((fk) => {
-			const fkCol = fk.columns[0];
-			return (
-				fk.columns.length === 1 &&
-				fkCol !== undefined &&
-				!hasDeclaredSingleColumnFkIndex(schema, fkCol)
-			);
-		}),
-	);
-	const declaredUnemittableFkAutoIndexBudgets = indexExemptionBudgets(
-		schema.foreignKeys.filter((fk) => {
-			const fkCol = fk.columns[0];
-			return (
-				fk.columns.length === 1 &&
-				fkCol !== undefined &&
-				declaredUnemittableFkIndexCols.has(fkCol)
-			);
-		}),
-	);
+	}
 
 	// Index identity: structural definition (name is cosmetic)
 	const unmatchedDbIndexes = db.indexes.map((index) => ({
@@ -1512,21 +1588,16 @@ function compareIndexes(
 			.map((col) => col.name),
 	);
 
-	const consumeExemptions = (budgets: Map<string, number>) => {
-		for (const [key, bucket] of unmatchedDbIndexesByKey) {
-			let remaining = budgets.get(key) ?? 0;
-			for (const unmatched of bucket.items) {
-				if (remaining === 0) break;
-				if (!unmatched.matched && !unmatched.exempted) {
-					unmatched.exempted = true;
-					remaining -= 1;
-				}
+	for (const [key, budget] of autoFkIndexBudgets) {
+		let remaining = budget;
+		for (const unmatched of unmatchedDbIndexesByKey.get(key)?.items ?? []) {
+			if (remaining === 0) break;
+			if (!unmatched.matched) {
+				unmatched.exempted = true;
+				remaining -= 1;
 			}
-			budgets.set(key, remaining);
 		}
-	};
-	consumeExemptions(autoFkIndexBudgets);
-	consumeExemptions(declaredUnemittableFkAutoIndexBudgets);
+	}
 
 	// Indexes in DB but not in schema → drop (skip auto-FK and auto-unique indexes — they are auto-managed)
 	const pendingDrops: PendingIndexDrop[] = [];

@@ -4126,7 +4126,7 @@ describe('FK enhancements — migration SQL', () => {
 		);
 	});
 
-	it('should not generate an FK auto-index when only a partial index is declared on the FK column', () => {
+	it('generates a full FK lookup index alongside a distinct named partial index', () => {
 		const usersTable = makeTable(
 			'users',
 			[makeCol({ name: 'id', type: 'integer' })],
@@ -4167,7 +4167,7 @@ describe('FK enhancements — migration SQL', () => {
 		expect(sql).toContain(
 			'CREATE INDEX "idx_orders_user_id_active" ON "orders" ("user_id") WHERE deleted_at IS NULL;',
 		);
-		expect(sql).not.toContain(
+		expect(sql).toContain(
 			'CREATE INDEX "idx_orders_user_id" ON "orders" ("user_id");',
 		);
 	});
@@ -4192,8 +4192,8 @@ describe('FK enhancements — migration SQL', () => {
 			},
 		],
 	] satisfies readonly [string, IndexIR][])(
-		'generates only the declared %s and no FK auto-index',
-		(description, declaredIndex) => {
+		'generates a distinct FK lookup index alongside the declared %s',
+		(description: string, declaredIndex: IndexIR) => {
 			const users: TableIR = {
 				...makeTable('users', [makeCol({ name: 'id', type: 'integer' })], 'id'),
 			};
@@ -4219,8 +4219,33 @@ describe('FK enhancements — migration SQL', () => {
 					.map((statement) => statement.match(/^CREATE INDEX "([^"]+)"/)?.[1])
 					.filter((name): name is string => name !== undefined);
 
-			expect(names(migration), description).toEqual(['idx_posts_user_id']);
-			expect(names(migration)).toEqual(names(generateDDL(schema)));
+			expect(names(migration), description).toEqual([
+				'idx_posts_user_id',
+				'idx_posts_user_id_fk',
+			]);
+			expect(migration).toContain(
+				'CREATE INDEX "idx_posts_user_id_fk" ON "posts" ("user_id");',
+			);
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				schema: 'app',
+				model: schema,
+			});
+			const database = createPgPhysicalModel({
+				mode: 'physical',
+				schema: 'app',
+				model: makeModel([]),
+			});
+			const physicalMigration = generatePhysicalMigrationSQL(
+				comparePhysicalSchemata(physical, database),
+			);
+			expect(names(physicalMigration)).toEqual([
+				'idx_posts_user_id',
+				'idx_posts_user_id_fk',
+			]);
+			expect(names(physicalMigration)).toEqual(
+				names(generatePhysicalDDL(physical)),
+			);
 		},
 	);
 

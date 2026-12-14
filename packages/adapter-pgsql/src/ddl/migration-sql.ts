@@ -30,6 +30,7 @@ import {
 import { getPostgresqlCapabilitiesTargetVersion } from '../postgresql-capabilities.js';
 import {
 	assertString,
+	escapeDiagnosticText,
 	sanitizeCommentText,
 	validateCheckExpression,
 	validateDbTypeName,
@@ -191,10 +192,18 @@ function requiredAutoFkIndexName(
 ): string {
 	const carried = table.foreignKeys[foreignKeyIndex]?.autoIndexName;
 	if (carried !== undefined) return carried;
+	// Raw diffs render each declared index independently under its default
+	// name. Reserve those names when allocating the automatic index.
 	const physical = createPgPhysicalModel({
 		mode: 'logical',
 		schema: schemaName ?? 'public',
-		model: physicalizeNameTable(table),
+		model: physicalizeNameTable({
+			...table,
+			indexes: table.indexes.map((index) => ({
+				...index,
+				name: requiredPhysicalIndexName(index, table.name, schemaName),
+			})),
+		}),
 	});
 	const name = physical.model.getTable(table.name)?.foreignKeys[foreignKeyIndex]
 		?.autoIndexName;
@@ -485,9 +494,24 @@ function changesAppliedByUp(
 		: diff.changes.filter((c) => !c.destructive);
 
 	const caps = options?.dialectCapabilities;
-	return caps
+	const supportedChanges = caps
 		? filteredChanges.filter((c) => isChangeSupported(c, caps))
 		: filteredChanges;
+	const conflict = supportedChanges.find(
+		(change) => change.meta?.indexNameInUse === true,
+	);
+	if (conflict) {
+		const index = conflict.meta?.index as IndexIR;
+		const name = requiredPhysicalIndexName(
+			index,
+			conflict.table,
+			options?.schemaName,
+		);
+		throw new Error(
+			`Cannot add partial index ${escapeDiagnosticText(name)} on ${escapeDiagnosticText(conflict.table)}: an index of that name already exists; give the new partial index a distinct name`,
+		);
+	}
+	return supportedChanges;
 }
 
 function indexContextFromOptions(
@@ -700,8 +724,7 @@ export function generateMigrationSQL(
 	}
 	assertSchemaName(scope, schemaName, MIGRATION_SCHEMA_SCOPE_SUBJECT);
 
-	// FK auto-indexes for new tables (single-column FKs without a declared
-	// single-column index or another covering declared key)
+	// FK auto-indexes for new tables with a single-column FK and no covering key.
 	if (options?.fkAutoIndex !== false) {
 		for (const spec of collectFkAutoIndexSpecs(
 			changes,

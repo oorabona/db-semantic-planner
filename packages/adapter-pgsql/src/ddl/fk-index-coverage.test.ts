@@ -55,6 +55,7 @@ describe('hasDeclaredFkIndexCoverage', () => {
 		],
 	] as const)('covers by %s', (_reason, declared) => {
 		expect(hasDeclaredFkIndexCoverage(declared, 'project_id')).toBe(true);
+		expect(shouldEmitAutoFkIndex(declared, 'project_id')).toBe(false);
 	});
 
 	it.each([
@@ -67,12 +68,9 @@ describe('hasDeclaredFkIndexCoverage', () => {
 		['gin index', { columns: ['project_id'], method: 'gin' }],
 		['hash index', { columns: ['project_id'], method: 'hash' }],
 	] as const)('does not cover by %s', (_reason, index) => {
-		expect(
-			hasDeclaredFkIndexCoverage(
-				table({ indexes: [index satisfies IndexIR] }),
-				'project_id',
-			),
-		).toBe(false);
+		const declared = table({ indexes: [index satisfies IndexIR] });
+		expect(hasDeclaredFkIndexCoverage(declared, 'project_id')).toBe(false);
+		expect(shouldEmitAutoFkIndex(declared, 'project_id')).toBe(true);
 	});
 });
 
@@ -132,12 +130,9 @@ describe('hasDeclaredFkIndexAdmission', () => {
 			'hash index',
 			table({ indexes: [{ columns: ['project_id'], method: 'hash' }] }),
 		],
-	] as const)(
-		'matches automatic FK-index suppression for %s',
-		(_reason, declared) => {
-			expect(shouldEmitAutoFkIndex(declared, 'project_id') === false).toBe(
-				hasDeclaredFkIndexAdmission(declared, 'project_id'),
-			);
-		},
-	);
+	] as const)('preserves admission for %s', (_reason, declared) => {
+		expect(hasDeclaredFkIndexAdmission(declared, 'project_id')).toBe(
+			_reason !== 'non-leading composite index',
+		);
+	});
 });

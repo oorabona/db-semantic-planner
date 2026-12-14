@@ -30,9 +30,9 @@ export function hasDeclaredFkIndexCoverage(
 }
 
 /**
- * Whether a declared index is the single-column key recognized by the current
- * generation and fresh-FK admission rules. Unlike coverage, this intentionally
- * considers every declared single-column index, regardless of its options.
+ * Whether the legacy rules recognized a declared single-column key for this FK.
+ * Admission and compatibility with existing names include indexes with
+ * predicates, expressions, or a method other than B-tree.
  */
 export function hasDeclaredSingleColumnFkIndex(
 	table: TableIR,
@@ -46,8 +46,8 @@ export function hasDeclaredSingleColumnFkIndex(
 /**
  * Whether a declared key admits a fresh single-column foreign key.
  *
- * Admission matches automatic FK-index emission: a covering key or any
- * declared single-column index means generation needs no automatic index.
+ * The existing admission policy also accepts a declared single-column index
+ * when automatic indexes are disabled.
  */
 export function hasDeclaredFkIndexAdmission(
 	table: TableIR,
@@ -62,14 +62,13 @@ export function hasDeclaredFkIndexAdmission(
 /**
  * Whether generation should emit an automatic index for a single-column FK.
  *
- * A declared single-column index suppresses automatic generation even when it
- * is not a covering lookup key.
+ * Only a covering key can replace the automatic lookup index.
  */
 export function shouldEmitAutoFkIndex(
 	table: TableIR,
 	fkColumn: string,
 ): boolean {
-	return !hasDeclaredFkIndexAdmission(table, fkColumn);
+	return !hasDeclaredFkIndexCoverage(table, fkColumn);
 }
 
 function primaryKeyColumns(

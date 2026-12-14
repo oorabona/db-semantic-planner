@@ -139,6 +139,7 @@ function makeAdapter(
 ): PgAdapter {
 	const adapter = {
 		introspect: vi.fn(async () => dbModel),
+		executeRaw: vi.fn(async () => []),
 		withScratchScope: vi.fn(
 			withScratchScope ?? (async (fn) => fn(adapter as unknown as PgAdapter)),
 		),

@@ -1731,7 +1731,7 @@ describe('compareSchemata', () => {
 			).toContain('drop_index');
 		});
 
-		it('drops a plain auto-index beside a declared partial FK-column index', () => {
+		it('preserves the full lookup index beside a declared partial FK-column index', () => {
 			const fk: ForeignKeyIR = {
 				columns: ['user_id'],
 				references: { table: 'users', columns: ['id'] },
@@ -1767,15 +1767,7 @@ describe('compareSchemata', () => {
 			expect(
 				compareSchemata(makeModel([users, posts]), makeModel([users, dbPosts]))
 					.changes,
-			).toEqual([
-				expect.objectContaining({
-					kind: 'drop_index',
-					table: 'posts',
-					meta: expect.objectContaining({
-						index: expect.objectContaining({ name: 'idx_posts_user_id' }),
-					}),
-				}),
-			]);
+			).toEqual([]);
 		});
 
 		it('should match indexes by columns+unique, not name', () => {

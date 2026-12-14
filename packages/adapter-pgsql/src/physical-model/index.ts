@@ -180,6 +180,12 @@ export function createPgPhysicalModel(
 		tableNames.set(table.name, name(table.name));
 
 	const tables = new Map<string, TableIR>();
+	const deferredAutoIndexes: {
+		table: string;
+		logicalTable: TableIR;
+		autoPositions: number[];
+		logicalIndexNames: Set<string>;
+	}[] = [];
 	for (const [tableKey, table] of input.model.tables) {
 		const physicalTable = tableNames.get(table.name)!;
 		const tableSchema = input.schema;
@@ -309,7 +315,8 @@ export function createPgPhysicalModel(
 			);
 		}
 
-		const foreignKeys = table.foreignKeys.map((foreignKey) => {
+		const autoPositions: number[] = [];
+		const foreignKeys = table.foreignKeys.map((foreignKey, position) => {
 			const columnsForFk = foreignKey.columns.map(
 				(column) => columnNames.get(column) ?? name(column),
 			);
@@ -331,14 +338,25 @@ export function createPgPhysicalModel(
 					`foreign key ${table.name}.${foreignKey.columns.join(',')}`,
 				);
 			}
-			const autoIndexName =
+			const indexColumn = columnsForFk[0];
+			const logicalIndexColumn = foreignKey.columns[0];
+			let autoIndexName = foreignKey.autoIndexName;
+			if (
 				physical &&
 				fkAutoIndex &&
 				columnsForFk.length === 1 &&
-				columnsForFk[0] !== undefined &&
-				shouldEmitAutoFkIndex(table, foreignKey.columns[0]!)
-					? pgAutoFkIndexName(physicalTable, columnsForFk[0])
-					: foreignKey.autoIndexName;
+				indexColumn !== undefined &&
+				logicalIndexColumn !== undefined &&
+				shouldEmitAutoFkIndex(table, logicalIndexColumn)
+			) {
+				if (
+					table.indexes.some((index) => index.columns[0] === logicalIndexColumn)
+				) {
+					if (autoIndexName === undefined) autoPositions.push(position);
+				} else {
+					autoIndexName = pgAutoFkIndexName(physicalTable, indexColumn);
+				}
+			}
 			return Object.freeze({
 				...cloneRecord(foreignKey),
 				columns: Object.freeze(columnsForFk),
@@ -354,6 +372,7 @@ export function createPgPhysicalModel(
 			});
 		});
 
+		const logicalIndexNames = new Set<string>();
 		const indexes = table.indexes.map((index) => {
 			const physicalColumns = index.columns.map(
 				(column) => columnNames.get(column) ?? name(column),
@@ -366,6 +385,7 @@ export function createPgPhysicalModel(
 				? pgIndexName(physicalTable, physicalColumns, named)
 				: named;
 			if (physicalIndex !== undefined) {
+				logicalIndexNames.add(logicalIndex!);
 				entries.push(
 					entry('index', tableSchema, table.name, logicalIndex!, physicalIndex),
 				);
@@ -390,14 +410,16 @@ export function createPgPhysicalModel(
 			if (foreignKey.autoIndexName === undefined) continue;
 			const logicalColumn = table.foreignKeys[index]?.columns[0];
 			if (logicalColumn === undefined) continue;
+			const logicalName = physical
+				? `idx_${table.name}_${logicalColumn}`
+				: foreignKey.autoIndexName;
+			logicalIndexNames.add(logicalName);
 			entries.push(
 				entry(
 					'index',
 					tableSchema,
 					table.name,
-					physical
-						? `idx_${table.name}_${logicalColumn}`
-						: foreignKey.autoIndexName,
+					logicalName,
 					foreignKey.autoIndexName,
 				),
 			);
@@ -499,6 +521,13 @@ export function createPgPhysicalModel(
 				: { pseudoColumns: Object.freeze(pseudoColumns) }),
 		};
 		tables.set(physical ? physicalTable : tableKey, Object.freeze(copiedTable));
+		if (autoPositions.length !== 0)
+			deferredAutoIndexes.push({
+				table: physicalTable,
+				logicalTable: table,
+				autoPositions,
+				logicalIndexNames,
+			});
 	}
 
 	const enums = new Map<string, EnumIR>();
@@ -556,6 +585,65 @@ export function createPgPhysicalModel(
 			undefined,
 			physicalSequence,
 			`standalone sequence ${sequence.name}`,
+		);
+	}
+
+	// Allocate the remaining index names after explicit objects and legacy
+	// automatic names have claimed their positions in the PostgreSQL namespace.
+	for (const {
+		table,
+		logicalTable,
+		autoPositions,
+		logicalIndexNames,
+	} of deferredAutoIndexes) {
+		const definition = tables.get(table)!;
+		const foreignKeys = [...definition.foreignKeys];
+		for (const position of autoPositions) {
+			const fk = foreignKeys[position]!;
+			const physicalColumn = fk.columns[0]!;
+			const logicalColumn = logicalTable.foreignKeys[position]!.columns[0]!;
+			const preferred = pgAutoFkIndexName(table, physicalColumn);
+			const logicalPreferred = `idx_${logicalTable.name}_${logicalColumn}`;
+			let ordinal = -1;
+			let physicalName: string;
+			let logicalName: string;
+			do {
+				const ending = ordinal < 0 ? '' : `_fk${ordinal || ''}`;
+				physicalName = `${truncateBytes(preferred, 63 - ending.length)}${ending}`;
+				logicalName = `${logicalPreferred}${ending}`;
+				ordinal += 1;
+			} while (
+				logicalIndexNames.has(logicalName) ||
+				claims.hasRelation(input.schema, physicalName)
+			);
+			logicalIndexNames.add(logicalName);
+			entries.push(
+				entry(
+					'index',
+					input.schema,
+					logicalTable.name,
+					logicalName,
+					physicalName,
+				),
+			);
+			claims.add(
+				'pg_class',
+				input.schema,
+				undefined,
+				physicalName,
+				`automatic foreign-key index ${logicalTable.name}.${logicalColumn}`,
+			);
+			foreignKeys[position] = Object.freeze({
+				...fk,
+				autoIndexName: physicalName,
+			});
+		}
+		tables.set(
+			table,
+			Object.freeze({
+				...definition,
+				foreignKeys: Object.freeze(foreignKeys),
+			}),
 		);
 	}
 
@@ -957,6 +1045,9 @@ function entry(
 class ClaimCollector {
 	readonly values: PgPhysicalNameClaim[] = [];
 	#seen = new Map<string, PgPhysicalNameClaim>();
+	hasRelation(schema: string, physicalName: string): boolean {
+		return this.#seen.has(`pg_class\u0000${schema}\u0000\u0000${physicalName}`);
+	}
 	add(
 		namespace: PgPhysicalNamespace,
 		schema: string,

@@ -209,7 +209,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 		expect((await changes(desired)).changes).toEqual([]);
 	});
 
-	it('converges an unnamed partial FK index without an automatic index', async () => {
+	it('converges an unnamed partial FK index alongside the automatic lookup index', async () => {
 		const desired = model([
 			table('fk_auto_index_users', [column('id', 'integer')], {
 				primaryKey: 'id',
@@ -236,14 +236,153 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 		await apply(desired);
 		const pool = await getTestPool();
 		const indexes = await pool.query(
-			'SELECT indexname FROM pg_catalog.pg_indexes WHERE schemaname = $1 AND tablename = $2 ORDER BY indexname',
+			'SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE schemaname = $1 AND tablename = $2 ORDER BY indexname',
 			[SCHEMA, 'fk_auto_index_posts'],
 		);
 		expect(indexes.rows).toEqual([
-			{ indexname: 'idx_fk_auto_index_posts_user_id' },
-			{ indexname: 'pk_fk_auto_index_posts' },
+			{
+				indexname: 'idx_fk_auto_index_posts_user_id',
+				indexdef: `CREATE INDEX idx_fk_auto_index_posts_user_id ON ${SCHEMA}.fk_auto_index_posts USING btree (user_id) WHERE (id > 0)`,
+			},
+			{
+				indexname: 'idx_fk_auto_index_posts_user_id_fk',
+				indexdef: `CREATE INDEX idx_fk_auto_index_posts_user_id_fk ON ${SCHEMA}.fk_auto_index_posts USING btree (user_id)`,
+			},
+			{
+				indexname: 'pk_fk_auto_index_posts',
+				indexdef: `CREATE UNIQUE INDEX pk_fk_auto_index_posts ON ${SCHEMA}.fk_auto_index_posts USING btree (id)`,
+			},
 		]);
 		expect((await changes(desired)).changes).toEqual([]);
+	});
+
+	it.each(['index', 'table'] as const)(
+		'reuses an index name after the migration drops its former %s',
+		async (owner) => {
+			const old = table('old', [column('id', 'integer')], {
+				indexes: [{ name: 'by_tag', columns: ['id'] }],
+			});
+			const posts = table('posts', [column('id', 'integer')]);
+			await apply(model([old, posts]));
+			const desired = model([
+				...(owner === 'index' ? [{ ...old, indexes: [] }] : []),
+				{
+					...posts,
+					indexes: [{ name: 'by_tag', columns: ['id'], where: 'id > 0' }],
+				},
+			]);
+			const diff = await changes(desired);
+			const statements = generateMigrationSQL(diff, { schemaName: SCHEMA });
+			expect(statements).toEqual([
+				owner === 'index'
+					? `DROP INDEX IF EXISTS "${SCHEMA}"."by_tag";`
+					: `DROP TABLE IF EXISTS "${SCHEMA}"."old" CASCADE;`,
+				`CREATE INDEX "by_tag" ON "${SCHEMA}"."posts" ("id") WHERE (id > 0);`,
+			]);
+			if (owner === 'table') {
+				expect(
+					generateMigrationSQL(diff, {
+						schemaName: SCHEMA,
+						includeDestructive: false,
+					}),
+				).toEqual([]);
+			}
+			const pool = await getTestPool();
+			for (const statement of statements) await pool.query(statement);
+			expect((await changes(desired)).changes).toEqual([]);
+		},
+	);
+
+	it.each([
+		[
+			'primary key',
+			'id integer NOT NULL, CONSTRAINT pk_old PRIMARY KEY (id)',
+			'pk_old',
+			'ALTER TABLE "schema_diff_fixed_point_797"."old" DROP CONSTRAINT IF EXISTS "pk_old" CASCADE;',
+		],
+		[
+			'column with a unique constraint',
+			'id integer NOT NULL, legacy integer, CONSTRAINT by_tag UNIQUE (id, legacy)',
+			'by_tag',
+			'ALTER TABLE "schema_diff_fixed_point_797"."old" DROP COLUMN "legacy" CASCADE;',
+		],
+	])(
+		'reuses an index name after dropping its %s',
+		async (_label, ddl, name, drop) => {
+			const old = table('old', [column('id', 'integer')]);
+			const posts = table('posts', [column('id', 'integer')]);
+			await apply(model([posts]));
+			const pool = await getTestPool();
+			await pool.query(`CREATE TABLE "${SCHEMA}"."old" (${ddl})`);
+			const desired = model([
+				old,
+				{ ...posts, indexes: [{ name, columns: ['id'], where: 'id > 0' }] },
+			]);
+			const diff = await changes(desired);
+			const statements = generateMigrationSQL(diff, { schemaName: SCHEMA });
+			expect(statements).toEqual([
+				drop,
+				`CREATE INDEX "${name}" ON "${SCHEMA}"."posts" ("id") WHERE (id > 0);`,
+			]);
+			expect(
+				generateMigrationSQL(diff, {
+					schemaName: SCHEMA,
+					includeDestructive: false,
+				}),
+			).toEqual([]);
+			for (const statement of statements) await pool.query(statement);
+			expect((await changes(desired)).changes).toEqual([]);
+		},
+	);
+
+	it('refuses an index name held by a retained exclusion constraint', async () => {
+		const old = table('old', [column('id', 'integer')]);
+		const posts = table('posts', [column('id', 'integer')]);
+		await apply(model([old, posts]));
+		const pool = await getTestPool();
+		await pool.query(
+			`ALTER TABLE "${SCHEMA}"."old" ADD CONSTRAINT by_tag EXCLUDE USING gist (int4range(id, id + 1) WITH &&)`,
+		);
+		const diff = await changes(
+			model([
+				old,
+				{
+					...posts,
+					indexes: [{ name: 'by_tag', columns: ['id'], where: 'id > 0' }],
+				},
+			]),
+		);
+		expect(() => generateMigrationSQL(diff, { schemaName: SCHEMA })).toThrow(
+			'Cannot add partial index by_tag on posts: an index of that name already exists; give the new partial index a distinct name',
+		);
+	});
+
+	it('refuses an index name held by an attached partition index', async () => {
+		const pool = await getTestPool();
+		await pool.query(
+			`CREATE TABLE "${SCHEMA}"."old" (id integer NOT NULL) PARTITION BY RANGE (id);
+			 CREATE TABLE "${SCHEMA}"."old_leaf" PARTITION OF "${SCHEMA}"."old" FOR VALUES FROM (0) TO (100);
+			 CREATE INDEX "parent_index" ON "${SCHEMA}"."old" (id);
+			 ALTER INDEX "${SCHEMA}"."old_leaf_id_idx" RENAME TO "by_tag";
+			 CREATE TABLE "${SCHEMA}"."posts" (id integer NOT NULL)`,
+		);
+		const live = await adapter.introspect({ schema: SCHEMA });
+		const old = live.getTable('old')!;
+		const leaf = live.getTable('old_leaf')!;
+		const posts = live.getTable('posts')!;
+		const diff = await changes(
+			model([
+				old,
+				{ ...leaf, indexes: [] },
+				{
+					...posts,
+					indexes: [{ name: 'by_tag', columns: ['id'], where: 'id > 0' }],
+				},
+			]),
+		);
+		expect(() => generateMigrationSQL(diff, { schemaName: SCHEMA })).toThrow(
+			'Cannot add partial index by_tag on posts: an index of that name already exists; give the new partial index a distinct name',
+		);
 	});
 
 	it('keeps a non-owned nextval default and its free-standing sequence', async () => {
