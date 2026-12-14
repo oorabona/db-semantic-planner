@@ -1293,14 +1293,15 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 				? (col.domain_name ?? col.udt_name)
 				: undefined;
 
+		const nullable = col.is_nullable === 'YES';
+		const generatedBySerial = col.is_generated_sequence_default && !nullable;
 		const column: ColumnIR = {
 			name: col.column_name,
 			type: mapPgType(col.data_type, col.udt_name),
-			nullable: col.is_nullable === 'YES',
-			// Wrap raw column_default string in { sql } so formatDefaultValue emits
-			// it verbatim (e.g. CURRENT_TIMESTAMP, nextval('seq'::regclass)) instead
-			// of quoting it as a string literal.
-			...(col.column_default != null
+			nullable,
+			// SERIAL already supplies its owned default. Keep the SQL of other
+			// defaults, including sequence defaults on columns altered to nullable.
+			...(col.column_default != null && !generatedBySerial
 				? { default: { sql: col.column_default } }
 				: {}),
 			...(col.is_generated_sequence_default ? { autoIncrement: true } : {}),

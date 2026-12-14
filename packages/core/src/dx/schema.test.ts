@@ -663,6 +663,21 @@ describe('ModelIR integration', () => {
 		expect(relationsToUsers.length).toBe(2); // posts.author, comments.commenter
 	});
 
+	it.each([0, { sql: '42' }])(
+		'refuses an authored default %j on an auto-increment column',
+		(defaultValue) => {
+			expect(() =>
+				schema({
+					widgets: {
+						id: { type: 'integer', autoIncrement: true, default: defaultValue },
+					},
+				}),
+			).toThrow(
+				'Column "widgets.id" cannot combine autoIncrement with an authored default',
+			);
+		},
+	);
+
 	it('should handle FK column type inference from target PK', () => {
 		// Arrange
 		const def = {

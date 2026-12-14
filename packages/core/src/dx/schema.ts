@@ -1423,10 +1423,15 @@ function buildRefColumn(
  * Builds a regular ColumnIR from a normalized column definition.
  */
 function buildRegularColumn(
+	tableName: string,
 	columnName: string,
 	columnDef: ColumnDef,
 ): { col: ColumnIR; isPk: boolean } {
 	const def = normalizeColumnDef(columnDef);
+	if (def.autoIncrement && def.default !== undefined)
+		throw new SchemaValidationError(
+			`Column "${tableName}.${columnName}" cannot combine autoIncrement with an authored default`,
+		);
 	const col: Mutable<ColumnIR> = {
 		name: columnName,
 		type: def.type,
@@ -1447,7 +1452,7 @@ function buildRegularColumn(
  * Builds columns, foreign keys, and explicit primary key list for a table.
  */
 function buildColumnsForTable(
-	_tableName: string,
+	tableName: string,
 	tableDef: TableDef,
 	definition: SchemaDefinition,
 ): { columns: ColumnIR[]; foreignKeys: ForeignKeyIR[]; primaryKey: string[] } {
@@ -1461,7 +1466,11 @@ function buildColumnsForTable(
 			columns.push(col);
 			foreignKeys.push(fk);
 		} else {
-			const { col, isPk } = buildRegularColumn(columnName, columnDef);
+			const { col, isPk } = buildRegularColumn(
+				tableName,
+				columnName,
+				columnDef,
+			);
 			columns.push(col);
 			if (isPk) primaryKey.push(columnName);
 		}

@@ -200,7 +200,7 @@ Shorthand (type only) or object with options:
 |--------|------|-------------|
 | `type` | `ColumnType` | Column data type (required in object form) |
 | `primaryKey` | `boolean` | Mark as primary key |
-| `autoIncrement` | `boolean` | Auto-increment (serial) |
+| `autoIncrement` | `boolean` | Auto-increment (serial). A column with `autoIncrement: true` cannot declare a `default`. |
 | `nullable` | `boolean` | Allow NULL values |
 | `unique` | `boolean` | Unique constraint |
 | `index` | `boolean` | Create index |

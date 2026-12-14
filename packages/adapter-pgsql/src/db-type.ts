@@ -457,6 +457,21 @@ const DECLARATION_PSEUDO_TYPES = new Set([
 	'bigserial',
 ]);
 
+export function isPgSerialPseudoType(type: string): boolean {
+	const split = splitDbType(type);
+	if (split.isArray || split.modifier !== undefined) return false;
+	const qualified = splitQualifiedIdentifier(split.base);
+	if (qualified !== null) {
+		return (
+			normalizeIdentifierForComparison(qualified.schema) === 'pg_catalog' &&
+			DECLARATION_PSEUDO_TYPES.has(
+				normalizeIdentifierForComparison(qualified.name),
+			)
+		);
+	}
+	return DECLARATION_PSEUDO_TYPES.has(split.base.toLowerCase());
+}
+
 /**
  * A type's canonical base, modifier and array flag, as PostgreSQL resolves
  * it: an unquoted keyword is folded to its canonical name (`int4` and

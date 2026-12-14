@@ -10,11 +10,22 @@
  */
 
 import {
+	comparePgDatabaseSchema,
+	createPgPhysicalModel,
+	generateDDL as generatePhysicalDDL,
+} from '@dbsp/adapter-pgsql';
+import {
 	compareSchemata,
 	generateDDL,
 	generateMigrationSQL,
 } from '@dbsp/adapter-pgsql/internal';
-import { createOrm, eq, getSchemaFromDb, ModelIRImpl } from '@dbsp/core';
+import {
+	createOrm,
+	eq,
+	getSchemaFromDb,
+	ModelIRImpl,
+	schema,
+} from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
 	closeTestDb,
@@ -276,5 +287,93 @@ DROP TYPE IF EXISTS "${TENANT_SCHEMA}"."status" CASCADE;`,
 		expect(
 			diff.changes.filter((c) => c.kind === 'alter_column_type'),
 		).toHaveLength(0);
+	});
+
+	it.each([
+		'serial',
+		'serial2',
+		'serial4',
+		'serial8',
+		'smallserial',
+		'bigserial',
+		'pg_catalog.serial',
+	])(
+		'refuses an authored default with the PostgreSQL %s pseudo-type',
+		(dbType) => {
+			const declaration = schema({
+				widgets: { id: { type: 'integer', dbType, default: 42 } },
+			});
+			const desired = createPgPhysicalModel({
+				mode: 'logical',
+				model: declaration.model,
+				schema: SCHEMA,
+			});
+			expect(() => generatePhysicalDDL(desired)).toThrow(
+				'Column "id" cannot combine a SERIAL type with an authored default',
+			);
+		},
+	);
+
+	it('re-emits introspected SERIAL and BIGSERIAL with independent owned sequences', async () => {
+		const source = 'dbsp_serial_source';
+		const target = 'dbsp_serial_target';
+		await createSchema(source);
+		await createSchema(target);
+		try {
+			const pool = await getTestPool();
+			await pool.query(
+				'CREATE TABLE dbsp_serial_source.widgets (id SERIAL PRIMARY KEY, counter BIGSERIAL)',
+			);
+			await pool.query('INSERT INTO dbsp_serial_source.widgets DEFAULT VALUES');
+			const adapter = await createPgsqlAdapterForSchema(target);
+			const introspected = await getSchemaFromDb(adapter, { schema: source });
+			expect(introspected.model.getTable('widgets')?.columns).toEqual([
+				expect.objectContaining({ name: 'id', autoIncrement: true }),
+				expect.objectContaining({ name: 'counter', autoIncrement: true }),
+			]);
+			const desired = createPgPhysicalModel({
+				mode: 'logical',
+				model: introspected.model,
+				schema: target,
+			});
+			const statements = generatePhysicalDDL(desired);
+			expect(statements).toEqual([
+				'CREATE TABLE "dbsp_serial_target"."widgets" (\n  "id" SERIAL,\n  "counter" BIGSERIAL,\n  CONSTRAINT "pk_widgets" PRIMARY KEY ("id")\n);',
+			]);
+			for (const statement of statements) await pool.query(statement);
+			const owned = await pool.query(
+				"SELECT pg_get_serial_sequence('dbsp_serial_target.widgets', 'id') AS id, pg_get_serial_sequence('dbsp_serial_target.widgets', 'counter') AS counter",
+			);
+			expect(owned.rows).toEqual([
+				{
+					id: 'dbsp_serial_target.widgets_id_seq',
+					counter: 'dbsp_serial_target.widgets_counter_seq',
+				},
+			]);
+			expect(
+				(
+					await pool.query(
+						'INSERT INTO dbsp_serial_target.widgets DEFAULT VALUES RETURNING id, counter',
+					)
+				).rows,
+			).toEqual([{ id: 1, counter: '1' }]);
+			expect(
+				(
+					await pool.query(
+						'INSERT INTO dbsp_serial_target.widgets DEFAULT VALUES RETURNING id, counter',
+					)
+				).rows,
+			).toEqual([{ id: 2, counter: '2' }]);
+			expect(
+				(
+					await comparePgDatabaseSchema(adapter, desired, {
+						ignoreUnmanagedExtensions: true,
+					})
+				).changes,
+			).toEqual([]);
+		} finally {
+			await dropSchema(target);
+			await dropSchema(source);
+		}
 	});
 });
