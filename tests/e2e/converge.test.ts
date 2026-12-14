@@ -3860,6 +3860,7 @@ describe('convergePg', () => {
 			const collision = await comparePhysicalDatabaseSchema(
 				adapter,
 				withPartialIndex(),
+				{ ignoreUnmanagedExtensions: true },
 			);
 			const collisionMessage =
 				'Cannot add partial index idx_children_parent_id on children: an index of that name already exists; give the new partial index a distinct name';
@@ -3878,7 +3879,9 @@ describe('convergePg', () => {
 			}
 			expect(await indexes()).toEqual(before);
 			const desired = withPartialIndex('idx_children_parent_id_active');
-			const distinct = await comparePhysicalDatabaseSchema(adapter, desired);
+			const distinct = await comparePhysicalDatabaseSchema(adapter, desired, {
+				ignoreUnmanagedExtensions: true,
+			});
 			expect(generateMigrationSQL(distinct)).toEqual([
 				`CREATE INDEX "idx_children_parent_id_active" ON "${target}"."children" ("parent_id") WHERE (nickname IS NOT NULL);`,
 			]);
