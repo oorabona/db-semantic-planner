@@ -200,7 +200,7 @@ Shorthand (type only) or object with options:
 |--------|------|-------------|
 | `type` | `ColumnType` | Column data type (required in object form) |
 | `primaryKey` | `boolean` | Mark as primary key |
-| `autoIncrement` | `boolean` | Auto-increment (serial) |
+| `autoIncrement` | `boolean` | Auto-increment (serial). A column with `autoIncrement: true` cannot declare a `default`. |
 | `nullable` | `boolean` | Allow NULL values |
 | `unique` | `boolean` | Unique constraint |
 | `index` | `boolean` | Create index |
@@ -240,6 +240,8 @@ const db = schema({
 
 | Option | Type | Description |
 |--------|------|-------------|
+| `type` | Column type | Explicit type of a column-level foreign key. By default the type is inferred. |
+| `autoIncrement` | `boolean` | Generate values for an integer foreign-key column. The column cannot declare a `default`. |
 | `nullable` | `boolean` | Optional relation (LEFT JOIN) |
 | `unique` | `boolean` | Makes it 1:1 instead of 1:N |
 | `onDelete` | `'CASCADE' \| 'SET NULL' \| 'RESTRICT' \| 'NO ACTION'` | Delete action |
@@ -248,7 +250,7 @@ const db = schema({
 | `inverse` | `string` | Reverse relation name on target table |
 | `roles` | `SelfRefRoles` | Role names for self-referential relations |
 | `columns` | `string[]` | Source columns (composite FK) |
-| `references` | `string[]` | Target columns (defaults to PK) |
+| `references` | `string[]` | Target columns. The default is `['id']`. |
 
 ### Self-Referential Relations
 

@@ -1,5 +1,9 @@
 import type { ColumnIR } from '@dbsp/types';
-import { pgBuiltInTypeFamily, renderColumnDbType } from '../db-type.js';
+import {
+	isPgSerialPseudoType,
+	pgBuiltInTypeFamily,
+	renderColumnDbType,
+} from '../db-type.js';
 
 export type ColumnEmissionDecision =
 	| {
@@ -31,17 +35,33 @@ export class AutoIncrementNullableColumnError extends Error {
 	}
 }
 
+export function validatePgSerialDefault(
+	column: ColumnIR,
+	targetSchema?: string,
+): void {
+	if (
+		column.default !== undefined &&
+		column.originalDbType !== undefined &&
+		isPgSerialPseudoType(renderColumnDbType(column, targetSchema))
+	)
+		throw new Error(
+			`Column "${column.name}" cannot combine a SERIAL type with an authored default`,
+		);
+}
+
 /**
  * The single source of truth for a column's emitted type/default relationship.
- * An authored default deliberately wins over autoIncrement: SERIAL/BIGSERIAL
- * creates its own default and cannot also preserve an authored one.
+ * The schema DSL rejects autoIncrement with an authored default. ModelIR can
+ * also carry an explicit PostgreSQL SERIAL type, which supplies its own default.
  */
 export function decideColumnEmission(
 	column: ColumnIR,
 	targetSchema?: string,
 ): ColumnEmissionDecision {
-	if (column.default !== undefined)
+	if (column.default !== undefined) {
+		validatePgSerialDefault(column, targetSchema);
 		return { type: 'plain', defaultKind: 'authored' };
+	}
 	if (!column.autoIncrement) return { type: 'plain' };
 
 	const databaseType = renderColumnDbType(column, targetSchema);

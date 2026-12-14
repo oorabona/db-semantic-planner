@@ -103,10 +103,14 @@ export interface RefOptions {
 	schema?: string;
 
 	// FK column constraints
+	/** Overrides the inferred type of a column-level ref(). */
+	type?: SchemaColumnType;
 	/** Is this FK nullable? → optional relation */
 	nullable?: boolean;
 	/** Is this FK unique? → 1:1 instead of 1:N */
 	unique?: boolean;
+	/** Generate values for an integer column declared with ref(). */
+	autoIncrement?: boolean;
 	/** Optional read-side JavaScript representation for bigint/int8 FK columns */
 	js?: ColumnJsReadType;
 
@@ -531,9 +535,9 @@ export type InferColumn<C extends ColumnDef> =
 /**
  * Infers the FK column type from a RefDefinition.
  *
- * ⚠️ **Limitation:** FK columns are typed as `number | string` because inferring
- * the target PK type at compile time would require resolving cross-table references,
- * which creates circular type dependencies in TypeScript.
+ * Without an explicit type, FK columns are typed as `number | string` because
+ * inferring the target PK type at compile time would require resolving cross-table
+ * references, which creates circular type dependencies in TypeScript.
  *
  * **Why not infer from target table?**
  * Given `ref('users')`, we'd need to:
@@ -557,7 +561,13 @@ type InferRefColumnNonNull<R extends RefDefinition> = R extends {
 		? bigint
 		: R extends { readonly options: { readonly js: 'string' } }
 			? string
-			: number | string;
+			: R extends {
+						readonly options: {
+							readonly type: infer T extends SchemaColumnType;
+						};
+					}
+				? InferColumnType<T>
+				: number | string;
 
 export type InferRefColumn<R extends RefDefinition> = R extends {
 	readonly options: { readonly nullable: true };
@@ -1308,7 +1318,10 @@ function getTargetPkType(
 
 	if ('id' in targetDef) {
 		const idDef = targetDef.id;
-		if (idDef && !isRef(idDef)) return normalizeColumnDef(idDef).type;
+		if (idDef)
+			return isRef(idDef)
+				? (idDef.options.type ?? 'uuid')
+				: normalizeColumnDef(idDef).type;
 	}
 	return 'uuid';
 }
@@ -1316,8 +1329,8 @@ function getTargetPkType(
 /**
  * Returns the ColumnType for a specific named column in a target table definition.
  * Used by buildRefColumn to derive the source column type when `references` points
- * to a non-PK unique column. Falls back to `undefined` when the column is not found
- * or is itself a ref (chain case handled by getTargetPkType).
+ * to a non-PK unique column. For a ref without an explicit type, follow the
+ * referenced column to infer its type. Returns `undefined` when unresolved.
  */
 function getReferencedColumnType(
 	targetDef: TableDef,
@@ -1328,6 +1341,7 @@ function getReferencedColumnType(
 	const colDef = targetDef[referencedCol];
 	if (!colDef) return undefined;
 	if (isRef(colDef)) {
+		if (colDef.options.type !== undefined) return colDef.options.type;
 		// R6-5 (chained ref): follow the chain to resolve the final concrete type.
 		// Guard against cycles and runaway chains with a visited-key accumulator.
 		if (!definition) return undefined;
@@ -1381,21 +1395,23 @@ function buildRefColumn(
 		columnDef.options.references?.length === 1
 			? columnDef.options.references[0]
 			: undefined;
-	const inferredType =
-		targetCol && targetDef
+	const type =
+		columnDef.options.type ??
+		(targetCol && targetDef
 			? (getReferencedColumnType(targetDef, targetCol, definition) ??
 				getTargetPkType(definition, columnDef.target))
-			: getTargetPkType(definition, columnDef.target);
+			: getTargetPkType(definition, columnDef.target));
 	const col: Mutable<ColumnIR> = {
 		name: columnName,
-		type: inferredType,
+		type,
 		nullable: columnDef.options.nullable ?? false,
 	};
 	if (columnDef.options.js !== undefined) {
-		validateColumnJsReadType(columnName, inferredType, columnDef.options.js);
+		validateColumnJsReadType(columnName, type, columnDef.options.js);
 		col.js = columnDef.options.js;
 	}
 	if (columnDef.options.unique) col.unique = true;
+	if (columnDef.options.autoIncrement) col.autoIncrement = true;
 
 	if (
 		columnDef.options.references &&
@@ -1419,14 +1435,28 @@ function buildRefColumn(
 	return { col: col as ColumnIR, fk: fk as ForeignKeyIR };
 }
 
+function validateAutoIncrementDefault(
+	tableName: string,
+	columnName: string,
+	options: { autoIncrement?: boolean; default?: unknown },
+): void {
+	if (options.autoIncrement && options.default !== undefined) {
+		throw new SchemaValidationError(
+			`Column "${tableName}.${columnName}" cannot combine autoIncrement with an authored default`,
+		);
+	}
+}
+
 /**
  * Builds a regular ColumnIR from a normalized column definition.
  */
 function buildRegularColumn(
+	tableName: string,
 	columnName: string,
 	columnDef: ColumnDef,
 ): { col: ColumnIR; isPk: boolean } {
 	const def = normalizeColumnDef(columnDef);
+	validateAutoIncrementDefault(tableName, columnName, def);
 	const col: Mutable<ColumnIR> = {
 		name: columnName,
 		type: def.type,
@@ -1447,7 +1477,7 @@ function buildRegularColumn(
  * Builds columns, foreign keys, and explicit primary key list for a table.
  */
 function buildColumnsForTable(
-	_tableName: string,
+	tableName: string,
 	tableDef: TableDef,
 	definition: SchemaDefinition,
 ): { columns: ColumnIR[]; foreignKeys: ForeignKeyIR[]; primaryKey: string[] } {
@@ -1457,11 +1487,16 @@ function buildColumnsForTable(
 
 	for (const [columnName, columnDef] of Object.entries(tableDef)) {
 		if (isRef(columnDef)) {
+			validateAutoIncrementDefault(tableName, columnName, columnDef.options);
 			const { col, fk } = buildRefColumn(columnName, columnDef, definition);
 			columns.push(col);
 			foreignKeys.push(fk);
 		} else {
-			const { col, isPk } = buildRegularColumn(columnName, columnDef);
+			const { col, isPk } = buildRegularColumn(
+				tableName,
+				columnName,
+				columnDef,
+			);
 			columns.push(col);
 			if (isPk) primaryKey.push(columnName);
 		}

@@ -68,7 +68,7 @@ function createMockPool(
 // Column type mapping
 // ---------------------------------------------------------------------------
 describe('introspection — column type mapping', () => {
-	it('preserves a SERIAL default and marks its owned int4 column as auto-incrementing', async () => {
+	it('represents an owned SERIAL default by the auto-increment marker', async () => {
 		const columns = {
 			rows: [
 				{
@@ -79,6 +79,7 @@ describe('introspection — column type mapping', () => {
 					is_nullable: 'NO',
 					column_default: "nextval('projects_id_seq'::regclass)",
 					is_generated_sequence_default: true,
+					regenerable_sequence_name: 'projects_id_seq',
 				},
 				{
 					table_name: 'projects',
@@ -103,13 +104,15 @@ describe('introspection — column type mapping', () => {
 			expect.objectContaining({
 				name: 'id',
 				autoIncrement: true,
-				default: { sql: "nextval('projects_id_seq'::regclass)" },
 			}),
 			expect.objectContaining({
 				name: 'not_generated',
 				default: { sql: "nextval('free_seq'::regclass)" },
 			}),
 		]);
+		expect(model.getTable('projects')?.columns[0]).not.toHaveProperty(
+			'default',
+		);
 		expect(
 			model
 				.getTable('projects')
