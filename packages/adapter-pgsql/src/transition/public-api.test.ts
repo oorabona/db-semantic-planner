@@ -93,6 +93,11 @@ describe('public convergePg', () => {
 		const check = (pool: Pool, physical: PgPhysicalModel) =>
 			convergePg(pool, physical, { mode: 'check' });
 		expectTypeOf(check).returns.toEqualTypeOf<Promise<PgConvergeCheckResult>>();
+		const boundCheck = (pool: Pool, physical: PgPhysicalModel) =>
+			convergePg.bind(undefined, pool, physical, { mode: 'check' });
+		expectTypeOf(boundCheck).returns.returns.toEqualTypeOf<
+			Promise<PgConvergeCheckResult>
+		>();
 	});
 
 	it('rejects an unknown existingTableIndexes value before connecting', async () => {
