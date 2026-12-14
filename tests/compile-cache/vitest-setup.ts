@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
-import { join, relative } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { afterAll } from 'vitest';
 import {
 	compileCacheVerificationReceipt,
@@ -9,15 +8,11 @@ import {
 } from '../../packages/core/dist/internal.js';
 
 const directory = process.env.DBSP_COMPILE_CACHE_RECEIPTS;
+const invocation = process.env.DBSP_COMPILE_CACHE_INVOCATION;
 if (!directory)
 	throw new Error('Compile cache verification needs a receipt directory');
-
-const repository = fileURLToPath(new URL('../..', import.meta.url));
-const location = relative(repository, process.cwd());
-const invocation =
-	location === '' ? 'e2e' : /^packages\/([^/]+)$/.exec(location)?.[1];
 if (!invocation)
-	throw new Error(`Unknown compile cache invocation: ${location}`);
+	throw new Error('Compile cache verification needs an invocation name');
 
 enableCompileCacheVerification();
 const before = new Map(
