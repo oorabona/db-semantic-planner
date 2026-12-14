@@ -559,7 +559,9 @@ database error inside an `initialize` preflight scope (a missing privilege, for 
 becomes `initialization-refused` with the error in `initialization.detail`, and an error in an
 application step's `inspect` or `apply`, or while rendering an owned CHECK's state, which becomes
 `application-step-failed` naming the step. A rendering failure carries the original error as
-`cause` and, when it has a SQLSTATE, reports that SQLSTATE and PostgreSQL message in `detail`; an error thrown by `inspect` or `apply` is reported by its message in `detail`. A failed cleanup of
+`cause` and, when it has a SQLSTATE, reports that SQLSTATE and PostgreSQL message in `detail`.
+A callback failure reports the callback's message in `detail` and retains the thrown value as
+`error.cause.cause`, where `error` is the `PgConvergeRefusalError`. A failed cleanup of
 that rendering scope destroys the session: during planning only the rendering scope is rolled back
 and no step ran; during execution the step transaction rolls back as for any `application-step-failed`. A failure
 during execution becomes an `execution-refused`, `adoption-refused` or `application-step-failed`

@@ -529,8 +529,12 @@ async function withPgApplicationStepTx<T>(
 ): Promise<T> {
 	const tx = createRevocablePgApplicationStepTx(client);
 	try {
-		onCallback?.();
-		return await callback(tx);
+		try {
+			onCallback?.();
+			return await callback(tx);
+		} finally {
+			tx.revoke();
+		}
 	} catch (error) {
 		throw new PgApplicationStepError(
 			'application-step-failed',
@@ -538,8 +542,6 @@ async function withPgApplicationStepTx<T>(
 			error instanceof Error ? error.message : String(error),
 			{ cause: error, callbackFailure: true },
 		);
-	} finally {
-		tx.revoke();
 	}
 }
 

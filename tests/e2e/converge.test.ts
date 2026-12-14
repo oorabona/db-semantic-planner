@@ -61,6 +61,22 @@ class ApplicationCallbackError extends Error {
 	readonly diagnostic = 'callback detail';
 }
 
+async function applicationCallbackCause(
+	result: Promise<unknown>,
+	expectedDetail: string,
+): Promise<unknown> {
+	await expect(result).rejects.toMatchObject({
+		refusal: 'application-step-failed',
+		detail: expectedDetail,
+	});
+	const refusal: unknown = await result.catch((error: unknown) => error);
+	expect(refusal).toBeInstanceOf(PgConvergeRefusalError);
+	const wrapper = (refusal as Error).cause as Error;
+	expect(wrapper).toBeInstanceOf(Error);
+	expect(wrapper.constructor.name).toBe('PgApplicationStepError');
+	return wrapper.cause;
+}
+
 type OwnedCheckInspection = {
 	readonly checks: readonly {
 		readonly table: string;
@@ -1824,18 +1840,13 @@ describe('convergePg', () => {
 			const result = check
 				? convergePhysicalPg(pool, physical, { mode: 'check', steps })
 				: convergePhysicalPg(pool, physical, { steps });
-			await expect(result).rejects.toMatchObject({
-				refusal: 'application-step-failed',
-				detail: expect.stringContaining(id),
-				message: expect.stringContaining('inspection failed'),
-			});
-			const refusal: unknown = await result.catch((error: unknown) => error);
-			expect(refusal).toBeInstanceOf(PgConvergeRefusalError);
-			const wrapper = (refusal as Error).cause as Error;
-			expect(wrapper.name).toBe('PgApplicationStepError');
-			expect(wrapper.cause).toBe(thrown);
-			expect(wrapper.cause).toBeInstanceOf(ApplicationCallbackError);
-			expect(wrapper.cause).toHaveProperty('diagnostic', 'callback detail');
+			const cause = await applicationCallbackCause(
+				result,
+				`application step ${id}: inspection failed`,
+			);
+			expect(cause).toBe(thrown);
+			expect(cause).toBeInstanceOf(ApplicationCallbackError);
+			expect(cause).toHaveProperty('diagnostic', 'callback detail');
 			expect(await ledgerRowCounts(pool)).toEqual(before);
 		}
 	});
@@ -1861,17 +1872,13 @@ describe('convergePg', () => {
 			},
 		};
 		const result = convergePhysicalPg(pool, physical, { steps: [failed] });
-		await expect(result).rejects.toMatchObject({
-			refusal: 'application-step-failed',
-			detail: expect.stringContaining(id),
-		});
-		const refusal: unknown = await result.catch((error: unknown) => error);
-		expect(refusal).toBeInstanceOf(PgConvergeRefusalError);
-		const wrapper = (refusal as Error).cause as Error;
-		expect(wrapper.name).toBe('PgApplicationStepError');
-		expect(wrapper.cause).toBe(thrown);
-		expect(wrapper.cause).toBeInstanceOf(ApplicationCallbackError);
-		expect(wrapper.cause).toHaveProperty('diagnostic', 'callback detail');
+		const cause = await applicationCallbackCause(
+			result,
+			`application step ${id}: backfill failed`,
+		);
+		expect(cause).toBe(thrown);
+		expect(cause).toBeInstanceOf(ApplicationCallbackError);
+		expect(cause).toHaveProperty('diagnostic', 'callback detail');
 		expect(await ledgerRowCounts(pool)).toEqual(before);
 		await expect(
 			convergePg(pool, model([]), {
@@ -1883,6 +1890,84 @@ describe('convergePg', () => {
 			applied: [`application-step:${id}`],
 		});
 	});
+
+	it.each(['initial inspection', 'repair', 'final inspection'] as const)(
+		'preserves the callback failure in the assert %s before generated DDL',
+		async (failingCallback) => {
+			const pool = await getTestPool();
+			const target = `${schema}_assert_error`;
+			await createSchema(target);
+			try {
+				const desired = createPgPhysicalModel({
+					mode: 'logical',
+					model: model([table('widgets', false)]),
+					schema: target,
+				});
+				await convergePhysicalPg(
+					pool,
+					createPgPhysicalModel({
+						mode: 'logical',
+						model: model([]),
+						schema: target,
+					}),
+					{ initialize: 'pristine' },
+				);
+				const nested = Object.assign(new Error('driver message'), {
+					code: '23505',
+				});
+				const thrown =
+					failingCallback === 'repair'
+						? 'repair failed'
+						: new ApplicationCallbackError('inspection failed', {
+								cause: nested,
+							});
+				let inspections = 0;
+				const result = convergePhysicalPg(pool, desired, {
+					steps: [
+						{
+							kind: 'assert',
+							id: 'failing_assert',
+							digest: 'v1',
+							phase: 'before-generated-ddl',
+							inspect: () => {
+								inspections += 1;
+								if (
+									failingCallback === 'initial inspection' ||
+									(failingCallback === 'final inspection' && inspections === 2)
+								)
+									throw thrown;
+								return 'unhealthy';
+							},
+							apply: async () => {
+								if (failingCallback === 'repair') throw thrown;
+							},
+						},
+					],
+				});
+				const cause = await applicationCallbackCause(
+					result,
+					failingCallback === 'repair'
+						? 'application step failing_assert: repair failed'
+						: 'application step failing_assert: inspection failed',
+				);
+				expect(cause).toBe(thrown);
+				if (typeof thrown !== 'string')
+					expect((cause as Error).cause).toBe(nested);
+				expect(inspections).toBe(
+					failingCallback === 'final inspection' ? 2 : 1,
+				);
+				expect(
+					(
+						await pool.query('SELECT to_regclass($1) AS relation', [
+							`${target}.widgets`,
+						])
+					).rows,
+				).toEqual([{ relation: null }]);
+			} finally {
+				await dropSchema(target);
+			}
+		},
+	);
 
 	it('refuses a once declaration whose digest changes after completion', async () => {
 		const pool = await getTestPool();
@@ -2057,26 +2142,26 @@ describe('convergePg', () => {
 		const id = `timeout-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
 		await convergePg(pool, model([]), { schema, initialize: 'pristine' });
 		const before = await ledgerRowCounts(pool);
-		await expect(
-			convergePg(pool, model([]), {
-				schema,
-				steps: [
-					{
-						kind: 'once',
-						id,
-						digest: 'v1',
-						phase: 'after-generated-ddl',
-						statementTimeoutMs: 50,
-						apply: async (tx) => {
-							await tx.query('SELECT pg_catalog.pg_sleep(1)');
-						},
+		const result = convergePg(pool, model([]), {
+			schema,
+			steps: [
+				{
+					kind: 'once',
+					id,
+					digest: 'v1',
+					phase: 'after-generated-ddl',
+					statementTimeoutMs: 50,
+					apply: async (tx) => {
+						await tx.query('SELECT pg_catalog.pg_sleep(1)');
 					},
-				],
-			}),
-		).rejects.toMatchObject({
-			refusal: 'application-step-failed',
-			detail: expect.stringContaining(id),
+				},
+			],
 		});
+		const cause = await applicationCallbackCause(
+			result,
+			`application step ${id}: canceling statement due to statement timeout`,
+		);
+		expect(cause).toHaveProperty('code', '57014');
 		expect(await ledgerRowCounts(pool)).toEqual(before);
 	});
 
