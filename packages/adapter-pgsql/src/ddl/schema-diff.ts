@@ -45,7 +45,10 @@ import {
 } from '../sequence-name.js';
 import { escapeDiagnosticText } from '../validate.js';
 import { canGenerateCreateIndex } from './ddl-generator.js';
-import { hasDeclaredSingleColumnFkIndex } from './fk-index-coverage.js';
+import {
+	hasDeclaredSingleColumnFkIndex,
+	shouldEmitAutoFkIndex,
+} from './fk-index-coverage.js';
 import {
 	normalizeOptionalBoolean,
 	normalizeSequenceInteger,
@@ -1396,10 +1399,8 @@ function compareIndexes(
 	changes: SchemaChange[],
 	indexMatches: { table: string; declared: IndexIR; live: IndexIR }[],
 ): void {
-	// Protect physical automatic FK indexes and keep the pre-#830 exemption
-	// for declarations whose PK or leading composite key now covers the FK.
-	// The separate exemption for unemittable declarations keeps an existing FK
-	// index in place while the requested index reaches the emitter and fails.
+	// Retain the existing FK index while an unemittable declaration reaches
+	// the emitter and fails. Each FK contributes at most one exemption.
 	const declaredUnemittableFkIndexCols = new Set(
 		schema.indexes.flatMap((idx) =>
 			idx.columns.length === 1 && isUnemittableFkIndex(schema.name, idx)
@@ -1407,35 +1408,22 @@ function compareIndexes(
 				: [],
 		),
 	);
-	const indexExemptionBudgets = (foreignKeys: readonly ForeignKeyIR[]) => {
-		const budgets = new Map<string, number>();
-		for (const fk of foreignKeys) {
+	const autoFkIndexBudgets = new Map<string, number>();
+	for (const fk of schema.foreignKeys) {
+		const column = fk.columns[0];
+		if (fk.columns.length !== 1 || column === undefined) continue;
+		// Keep the pre-#830 exemption when a PK or leading composite key
+		// now supplies coverage that previously required an automatic index.
+		if (
+			fk.autoIndexName !== undefined ||
+			!hasDeclaredSingleColumnFkIndex(schema, column) ||
+			shouldEmitAutoFkIndex(schema, column) ||
+			declaredUnemittableFkIndexCols.has(column)
+		) {
 			const key = indexComparisonKey({ columns: fk.columns, unique: false });
-			budgets.set(key, (budgets.get(key) ?? 0) + 1);
+			autoFkIndexBudgets.set(key, (autoFkIndexBudgets.get(key) ?? 0) + 1);
 		}
-		return budgets;
-	};
-	const autoFkIndexBudgets = indexExemptionBudgets(
-		schema.foreignKeys.filter((fk) => {
-			const fkCol = fk.columns[0];
-			return (
-				fk.columns.length === 1 &&
-				fkCol !== undefined &&
-				(fk.autoIndexName !== undefined ||
-					!hasDeclaredSingleColumnFkIndex(schema, fkCol))
-			);
-		}),
-	);
-	const declaredUnemittableFkAutoIndexBudgets = indexExemptionBudgets(
-		schema.foreignKeys.filter((fk) => {
-			const fkCol = fk.columns[0];
-			return (
-				fk.columns.length === 1 &&
-				fkCol !== undefined &&
-				declaredUnemittableFkIndexCols.has(fkCol)
-			);
-		}),
-	);
+	}
 
 	// Index identity: structural definition (name is cosmetic)
 	const unmatchedDbIndexes = db.indexes.map((index) => ({
@@ -1511,21 +1499,16 @@ function compareIndexes(
 			.map((col) => col.name),
 	);
 
-	const consumeExemptions = (budgets: Map<string, number>) => {
-		for (const [key, bucket] of unmatchedDbIndexesByKey) {
-			let remaining = budgets.get(key) ?? 0;
-			for (const unmatched of bucket.items) {
-				if (remaining === 0) break;
-				if (!unmatched.matched && !unmatched.exempted) {
-					unmatched.exempted = true;
-					remaining -= 1;
-				}
+	for (const [key, budget] of autoFkIndexBudgets) {
+		let remaining = budget;
+		for (const unmatched of unmatchedDbIndexesByKey.get(key)?.items ?? []) {
+			if (remaining === 0) break;
+			if (!unmatched.matched) {
+				unmatched.exempted = true;
+				remaining -= 1;
 			}
-			budgets.set(key, remaining);
 		}
-	};
-	consumeExemptions(autoFkIndexBudgets);
-	consumeExemptions(declaredUnemittableFkAutoIndexBudgets);
+	}
 
 	// Indexes in DB but not in schema → drop (skip auto-FK and auto-unique indexes — they are auto-managed)
 	const pendingDrops: PendingIndexDrop[] = [];

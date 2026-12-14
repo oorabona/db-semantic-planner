@@ -1,3 +1,4 @@
+import { hasInferredIndexName } from '@dbsp/core/internal';
 import type {
 	CheckConstraintIR,
 	ColumnIR,
@@ -391,14 +392,16 @@ export function createPgPhysicalModel(
 			// automatic index on databases that already have one.
 			const needsDistinctName =
 				physical &&
-				index.name === undefined &&
 				index.columns.length === 1 &&
-				autoIndexColumns.has(index.columns[0]!);
-			if (needsDistinctName) unnamedPositions.push(position);
-			const physicalIndex =
-				physical && !needsDistinctName
-					? pgIndexName(physicalTable, physicalColumns, named)
-					: named;
+				autoIndexColumns.has(index.columns[0]!) &&
+				(index.name === undefined || hasInferredIndexName(index));
+			let physicalIndex = named;
+			if (needsDistinctName) {
+				unnamedPositions.push(position);
+				physicalIndex = undefined;
+			} else if (physical) {
+				physicalIndex = pgIndexName(physicalTable, physicalColumns, named);
+			}
 			if (physicalIndex !== undefined) {
 				logicalIndexNames.add(logicalIndex!);
 				entries.push(

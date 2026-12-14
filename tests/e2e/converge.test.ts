@@ -26,7 +26,12 @@ import {
 	provePgIndexDefinition,
 	readStaleIndexCandidates,
 } from '@dbsp/adapter-pgsql/internal';
-import { resetLogger, setLogger } from '@dbsp/core';
+import {
+	schema as defineSchema,
+	ref,
+	resetLogger,
+	setLogger,
+} from '@dbsp/core';
 import {
 	canonicalJsonDigest,
 	mintDurablyLoadedRun,
@@ -3788,27 +3793,21 @@ describe('convergePg', () => {
 		const target = `${schema}_partial_fk_added`;
 		await createSchema(target);
 		try {
-			const parent = table('parents', false);
-			const child: TableIR = {
-				...table('children'),
-				columns: [
-					...table('children').columns,
-					{ name: 'parent_id', type: 'integer', nullable: false },
-				],
-				foreignKeys: [
-					{
-						columns: ['parent_id'],
-						references: { table: 'parents', columns: ['id'] },
-					},
-				],
-			};
-			const physical = (definition: TableIR) =>
+			const tables = {
+				parents: { id: { type: 'integer', primaryKey: true } },
+				children: {
+					id: { type: 'integer', primaryKey: true },
+					nickname: { type: 'string', nullable: true },
+					parent_id: ref('parents', { nullable: false }),
+				},
+			} as const;
+			const physical = (desired: ModelIR) =>
 				createPgPhysicalModel({
 					mode: 'logical',
-					model: model([parent, definition]),
+					model: desired,
 					schema: target,
 				});
-			await convergePhysicalPg(pool, physical(child), {
+			await convergePhysicalPg(pool, physical(defineSchema(tables).model), {
 				initialize: 'pristine',
 			});
 			const indexes = async () =>
@@ -3826,10 +3825,15 @@ describe('convergePg', () => {
 					oid: expect.any(Number),
 				},
 			]);
-			const desired = physical({
-				...child,
-				indexes: [{ columns: ['parent_id'], where: 'nickname IS NOT NULL' }],
-			});
+			const desired = physical(
+				defineSchema(tables, {
+					children: {
+						indexes: [
+							{ columns: ['parent_id'], where: 'nickname IS NOT NULL' },
+						],
+					},
+				}).model,
+			);
 			await expect(
 				convergePhysicalPg(pool, desired, {
 					existingTableIndexes: 'build-in-transaction',

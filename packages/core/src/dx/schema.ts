@@ -1597,6 +1597,14 @@ function buildColumnIndexes(tableName: string, tableDef: TableDef): IndexIR[] {
 	return indexes;
 }
 
+const inferredIndexNames = new WeakMap<IndexIR, string>();
+
+/** Whether the schema builder supplied the index's current name. */
+export function hasInferredIndexName(index: IndexIR): boolean {
+	const inferred = inferredIndexNames.get(index);
+	return inferred !== undefined && inferred === index.name;
+}
+
 /**
  * Processes table-level constraints (indexes, CHECK constraints, composite FKs).
  */
@@ -1620,11 +1628,13 @@ function buildTableConstraints(
 	if (tableConstraints.indexes) {
 		for (const idx of tableConstraints.indexes) {
 			validateSchemaIndexOptions(tableName, idx);
+			const name = idx.name ?? `idx_${tableName}_${idx.columns.join('_')}`;
 			const indexIR: Mutable<IndexIR> = {
-				name: idx.name ?? `idx_${tableName}_${idx.columns.join('_')}`,
+				name,
 				columns: idx.columns,
 				unique: idx.unique ?? false,
 			};
+			if (idx.name === undefined) inferredIndexNames.set(indexIR, name);
 			if (idx.nullsNotDistinct !== undefined) {
 				indexIR.nullsNotDistinct = idx.nullsNotDistinct;
 			}

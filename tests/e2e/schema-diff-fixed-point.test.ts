@@ -209,7 +209,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 		expect((await changes(desired)).changes).toEqual([]);
 	});
 
-	it('converges an unnamed partial FK index without an automatic index', async () => {
+	it('converges an unnamed partial FK index alongside the automatic lookup index', async () => {
 		const desired = model([
 			table('fk_auto_index_users', [column('id', 'integer')], {
 				primaryKey: 'id',
@@ -236,12 +236,22 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 		await apply(desired);
 		const pool = await getTestPool();
 		const indexes = await pool.query(
-			'SELECT indexname FROM pg_catalog.pg_indexes WHERE schemaname = $1 AND tablename = $2 ORDER BY indexname',
+			'SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE schemaname = $1 AND tablename = $2 ORDER BY indexname',
 			[SCHEMA, 'fk_auto_index_posts'],
 		);
 		expect(indexes.rows).toEqual([
-			{ indexname: 'idx_fk_auto_index_posts_user_id' },
-			{ indexname: 'pk_fk_auto_index_posts' },
+			{
+				indexname: 'idx_fk_auto_index_posts_user_id',
+				indexdef: `CREATE INDEX idx_fk_auto_index_posts_user_id ON ${SCHEMA}.fk_auto_index_posts USING btree (user_id) WHERE (id > 0)`,
+			},
+			{
+				indexname: 'idx_fk_auto_index_posts_user_id_fk',
+				indexdef: `CREATE INDEX idx_fk_auto_index_posts_user_id_fk ON ${SCHEMA}.fk_auto_index_posts USING btree (user_id)`,
+			},
+			{
+				indexname: 'pk_fk_auto_index_posts',
+				indexdef: `CREATE UNIQUE INDEX pk_fk_auto_index_posts ON ${SCHEMA}.fk_auto_index_posts USING btree (id)`,
+			},
 		]);
 		expect((await changes(desired)).changes).toEqual([]);
 	});

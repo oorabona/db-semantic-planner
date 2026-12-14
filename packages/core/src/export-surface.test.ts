@@ -60,6 +60,8 @@ const internalAdditions = [
 	'planInScope',
 	// The recursive emit refusal shared by planRecursive and compileRecursive (#1009).
 	'assertRecursiveEmitNotSet',
+	// PostgreSQL index allocation distinguishes explicit and inferred names (#309).
+	'hasInferredIndexName',
 ];
 // The scope a query is planned in: local sources and a body's enclosing query (#891 slice 5b).
 const internalTypeAdditions = ['PlanScope'];
