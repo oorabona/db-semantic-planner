@@ -13,6 +13,7 @@ import type {
 	ForeignKeyIR,
 	IndexIR,
 	LedgerAddress,
+	LedgerChainMember,
 	LedgerHome,
 	ModelIR,
 	NormalizedManagedStep,
@@ -1106,6 +1107,12 @@ function additiveChange(
 			change.meta?.check === undefined
 		);
 	if (change.kind === 'add_column') return startupSafeAddColumn(change);
+	if (change.kind === 'alter_column_nullable')
+		return (
+			change.column !== undefined &&
+			change.meta?.oldNullable === false &&
+			change.meta.nullable === true
+		);
 	if (change.kind === 'create_sequence') return true;
 	// Index removals are decided by converge's own index planning (D1).
 	if (change.kind === 'drop_index') return true;
@@ -1134,6 +1141,82 @@ function additiveChange(
 	if (change.kind === 'add_foreign_key' && parent)
 		return referencedTableAddress(change, database, schema) !== undefined;
 	return false;
+}
+
+async function assertNullableColumnChanges(
+	client: PoolClient,
+	schema: string,
+	changes: readonly SchemaChange[],
+	ownedColumnTypes?: ReadonlySet<string>,
+): Promise<void> {
+	const relaxations = changes.filter(
+		(change) => change.kind === 'alter_column_nullable',
+	);
+	if (relaxations.length === 0) return;
+	const owned = relaxations.filter(
+		({ table, column }) =>
+			column !== undefined &&
+			ownedColumnTypes?.has(pgsqlSurfaceKey(table, column)),
+	);
+	if (owned.length > 0)
+		throw refusal(
+			'unsupported-change',
+			owned,
+			'converge refuses change alter_column_nullable while an application step owns the column type',
+		);
+
+	// The live catalogue can protect a column even when the declaration does
+	// not. A recursive ALTER would also edit tables outside this column step.
+	const blocked = await client.query<{ position: number }>(
+		`SELECT requested.position::pg_catalog.int4
+		 FROM ROWS FROM (pg_catalog.unnest($2::pg_catalog.text[]), pg_catalog.unnest($3::pg_catalog.text[]))
+		      WITH ORDINALITY AS requested(table_name, column_name, position)
+		 JOIN pg_catalog.pg_namespace ns ON ns.nspname = $1
+		 JOIN pg_catalog.pg_class rel ON rel.relnamespace = ns.oid AND rel.relname = requested.table_name
+		 JOIN pg_catalog.pg_attribute col ON col.attrelid = rel.oid AND col.attname = requested.column_name
+		 JOIN pg_catalog.pg_type column_type ON column_type.oid = col.atttypid
+		 LEFT JOIN pg_catalog.pg_constraint not_null ON not_null.conrelid = rel.oid
+		      AND not_null.contype = 'n' AND col.attnum = ANY(not_null.conkey)
+		 WHERE col.attidentity <> ''
+		    OR (column_type.typtype = 'd' AND EXISTS (
+		        WITH RECURSIVE domain_chain(rejects_null, base_type) AS (
+		            SELECT column_type.typnotnull, column_type.typbasetype
+		            UNION ALL
+		            SELECT parent_type.typnotnull, parent_type.typbasetype
+		            FROM domain_chain domain
+		            JOIN pg_catalog.pg_type parent_type ON parent_type.oid = domain.base_type
+		            WHERE NOT domain.rejects_null
+		        )
+		        SELECT 1 FROM domain_chain WHERE rejects_null
+		    ))
+		    OR EXISTS (
+		        SELECT 1 FROM pg_catalog.pg_index idx
+		        WHERE idx.indrelid = rel.oid AND (idx.indisprimary OR idx.indisreplident)
+		          AND col.attnum = ANY((idx.indkey::pg_catalog.int2[])[0:idx.indnkeyatts - 1])
+		    )
+		    OR (not_null.connoinherit IS DISTINCT FROM true AND EXISTS (
+		        SELECT 1 FROM pg_catalog.pg_inherits child WHERE child.inhparent = rel.oid
+		    ))
+		    OR EXISTS (
+		        SELECT 1 FROM pg_catalog.pg_inherits parent
+		        JOIN pg_catalog.pg_attribute inherited ON inherited.attrelid = parent.inhparent
+		        WHERE (rel.relispartition OR not_null.oid IS NULL) AND parent.inhrelid = rel.oid
+		          AND inherited.attname = col.attname AND inherited.attnotnull
+		    )
+		    OR not_null.coninhcount > 0
+		 ORDER BY requested.position`,
+		[
+			schema,
+			relaxations.map(({ table }) => table),
+			relaxations.map(({ column }) => column),
+		],
+	);
+	if (blocked.rows.length > 0)
+		throw refusal(
+			'unsupported-change',
+			blocked.rows.map(({ position }) => relaxations[position - 1]!),
+			'converge refuses change alter_column_nullable on protected or inherited columns',
+		);
 }
 
 function parentAddress(address: LedgerAddress): LedgerAddress | undefined {
@@ -1192,22 +1275,39 @@ async function isManagedCurrent(
 	client: PoolClient,
 	address: LedgerAddress,
 ): Promise<ManagedCurrent> {
+	return (await readCurrentOwnership(client, address)).state;
+}
+
+async function readCurrentOwnership(
+	client: PoolClient,
+	address: LedgerAddress,
+): Promise<{
+	readonly state: ManagedCurrent;
+	readonly terminal?: LedgerChainMember;
+	readonly hasHistory?: boolean;
+}> {
 	const live = await readPgCatalogueIdentity(client, address);
-	if (!live?.catalogueIdentity) return 'absent';
+	if (!live?.catalogueIdentity) return { state: 'absent' };
 	const chain = await readPgLedgerAddressChain(
 		client,
 		addressHome(address),
 		address,
 	);
 	const state = projectLedgerChain(chain);
-	return state.kind === 'projected-ledger-chain' &&
+	const managed =
+		state.kind === 'projected-ledger-chain' &&
 		state.stableState === 'managed' &&
 		isDeepStrictEqual(
 			chain.terminalMember?.catalogueIdentity,
 			live.catalogueIdentity,
-		)
-		? 'managed'
-		: 'unmanaged';
+		);
+	return {
+		state: managed ? 'managed' : 'unmanaged',
+		...(managed && chain.terminalMember
+			? { terminal: chain.terminalMember }
+			: {}),
+		hasHistory: chain.events.length > 0,
+	};
 }
 
 /**
@@ -1266,6 +1366,7 @@ async function assertOwnedChange(
 	if (!address) throw new Error(`converge step ${step.stepKey} has no address`);
 	const parent = parentAddress(address);
 	const requiresCreatedParent = change.kind === 'add_check_constraint';
+	let parentTerminal: LedgerChainMember | undefined;
 	if (
 		parent &&
 		requiresCreatedParent &&
@@ -1287,19 +1388,97 @@ async function assertOwnedChange(
 				[change],
 				`converge refuses ${change.kind} because parent ${parent.name} is created later in the manifest`,
 			);
-		if ((await isManagedCurrent(client, parent)) !== 'managed')
+		const ownership = await readCurrentOwnership(client, parent);
+		if (ownership.state !== 'managed')
 			throw refusal(
 				'unmanaged-parent',
 				[change],
 				`converge refuses ${change.kind} on unmanaged parent ${parent.name}`,
 			);
+		parentTerminal = ownership.terminal;
 	}
-	if ((await isManagedCurrent(client, address)) === 'unmanaged')
-		throw refusal(
-			'unmanaged-object',
-			[change],
-			`converge refuses unmanaged live ${address.kind} ${address.name}`,
-		);
+	const ownership = await readCurrentOwnership(client, address);
+	if (ownership.state !== 'unmanaged') return;
+	// An inline column has no separate claim. Its managed table's recorded
+	// observation proves it existed at creation or adoption. A later column with an
+	// independent claim must still pass the ordinary ownership check.
+	if (
+		change.kind === 'alter_column_nullable' &&
+		parent &&
+		ownership.hasHistory === false &&
+		parentTerminal &&
+		(await hasRecordedInlineNotNullColumn(
+			client,
+			parent,
+			address,
+			parentTerminal,
+		))
+	)
+		return;
+	throw refusal(
+		'unmanaged-object',
+		[change],
+		`converge refuses unmanaged live ${address.kind} ${address.name}`,
+	);
+}
+
+async function hasRecordedInlineNotNullColumn(
+	client: PoolClient,
+	table: LedgerAddress,
+	column: LedgerAddress,
+	terminal: LedgerChainMember,
+): Promise<boolean> {
+	const observed = terminal.observed?.value;
+	if (
+		observed === null ||
+		typeof observed !== 'object' ||
+		!('kind' in observed) ||
+		observed.kind !== 'table'
+	)
+		return false;
+	const adopted = terminal.eventKind === 'adopt';
+	const shape = adopted && 'shape' in observed ? observed.shape : observed;
+	if (
+		shape === null ||
+		typeof shape !== 'object' ||
+		!('columns' in shape) ||
+		!Array.isArray(shape.columns)
+	)
+		return false;
+	const position = shape.columns.findIndex(
+		(entry) => entry?.name === column.name && entry.nullable === false,
+	);
+	if (position === -1) return false;
+	const positions =
+		'columnPositions' in observed ? observed.columnPositions : undefined;
+	if (positions !== undefined && !Array.isArray(positions)) return false;
+	const currentPosition = Array.isArray(positions)
+		? positions.find((entry) => entry?.name === column.name)?.position
+		: undefined;
+	if (Array.isArray(positions) && !Number.isInteger(currentPosition))
+		return false;
+	// Older adoption records keep only the column set. A replacement cannot
+	// occupy a slot within the original column count.
+	const legacyAdoption = adopted && !Array.isArray(positions);
+	const expectedPosition = currentPosition ?? position + 1;
+	const live = await client.query(
+		`SELECT 1
+		 FROM pg_catalog.pg_namespace ns
+		 JOIN pg_catalog.pg_class rel ON rel.relnamespace = ns.oid
+		 JOIN pg_catalog.pg_attribute col ON col.attrelid = rel.oid
+		 WHERE ns.nspname = $1 AND rel.relname = $2 AND col.attname = $3
+		   AND (col.attnum = $4 OR ($5 AND col.attnum BETWEEN 1 AND $6))
+		   AND NOT col.attisdropped`,
+		[
+			table.schema,
+			table.name,
+			column.name,
+			expectedPosition,
+			legacyAdoption,
+			shape.columns.length,
+		],
+	);
+	return live.rows.length === 1;
 }
 
 async function assertExistingDeclaredTablesManaged(
@@ -2267,10 +2446,10 @@ export function physicalConvergeOptions(
 }
 
 /**
- * Converges only startup-safe PostgreSQL additions: it creates tables and
+ * Converges startup-safe PostgreSQL changes. It creates tables and
  * sequences, adds nullable columns without defaults and NOT NULL columns with
  * boolean, finite-number, or non-function-like string literal defaults of a
- * a PostgreSQL built-in base type or an enum to managed tables, and creates
+ * PostgreSQL built-in base type or an enum to managed tables, and creates
  * CHECK constraints when their table is created by this same run. It creates
  * an index on a created table, and on an existing managed table only under
  * `existingTableIndexes: 'build-in-transaction'`. It adds a foreign key on a
@@ -2311,8 +2490,8 @@ export function physicalConvergeOptions(
  * the executor's five-second lock_timeout and held through read-back and the
  * ledger terminal. A no-rewrite default is therefore not non-blocking.
  *
- * Converge mutates only declared additions whose target and existing parent pass
- * managed admission. It compares the declared tables, sequences, and enums'
+ * Converge admits declared additions and supported relaxations of NOT NULL
+ * whose target and existing parent pass managed admission. It compares the declared tables, sequences, and enums'
  * structural shape; it does not audit the provenance of an exact-matching child
  * already present on a managed table.
  * An assert may own declared CHECKs, column types, and named indexes; those
@@ -2771,6 +2950,12 @@ export async function convergePgPhysical(
 			];
 			throw refusal('unsupported-change', rejected, details.join('; '));
 		}
+		await assertNullableColumnChanges(
+			client,
+			schema,
+			diff.changes,
+			ownershipMask?.columnTypes,
+		);
 		// A10: the stale index records of the model's tables, in one statement.
 		const staleIndexes = new Map(
 			(
@@ -3344,6 +3529,10 @@ export async function convergePgPhysical(
 			}
 			throw error;
 		}
+		// A before-generated-DDL step can add an undeclared descendant of
+		// a managed table. Recheck before any generated statement can reach it.
+		if (appliedApplicationSteps.length > 0)
+			await assertNullableColumnChanges(client, schema, diff.changes);
 		const run: TransitionRunMetadata = {
 			runId: `dbsp-converge-${randomUUID()}`,
 			planDigest,

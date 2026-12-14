@@ -3126,6 +3126,48 @@ describe('convergePg refusal boundary', () => {
 		);
 	});
 
+	it('plans only DROP NOT NULL for an existing column becoming nullable', async () => {
+		const delta = {
+			...change('alter_column_nullable', {
+				oldNullable: false,
+				nullable: true,
+			}),
+			destructive: false,
+		};
+		mocks.compare.mockResolvedValue({ changes: [delta] });
+		const { generateMigrationSQL } = await vi.importActual<
+			typeof import('../ddl/migration-sql.js')
+		>('../ddl/migration-sql.js');
+		mocks.generate.mockImplementation((...args) =>
+			generateMigrationSQL(
+				...(args as Parameters<typeof generateMigrationSQL>),
+			),
+		);
+		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
+		mockManagedObjects();
+		const desired = modelWithTables([
+			{
+				name: 'users',
+				columns: [{ name: 'email', type: 'string', nullable: true }],
+				foreignKeys: [],
+				indexes: [],
+			},
+		]);
+		await expect(convergePg(poolFor(), desired)).resolves.toEqual({
+			kind: 'applied',
+			applied: ['alter_column_nullable'],
+		});
+		expect(
+			mocks.execute.mock.calls[0]?.[0].manifest?.steps[0]?.statementBundle
+				.statements,
+		).toEqual([
+			{
+				ordinal: 0,
+				sql: 'ALTER TABLE "public"."users" ALTER COLUMN "email" DROP NOT NULL;',
+			},
+		]);
+	});
+
 	it('admits a nullable column with js and originalDbType but no default', async () => {
 		await expectAdmittedAddColumn({
 			name: 'coverage_epoch',
