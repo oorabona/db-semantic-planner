@@ -601,7 +601,7 @@ describe('E15 — Row-level locking', () => {
 			name: 'PgTransactionAbortedError',
 			cause: {
 				message:
-					'PostgreSQL disarmed transaction_timeout during savepoint recovery',
+					'PostgreSQL transaction_timeout could not be preserved during savepoint recovery',
 				cause: { code: '22012' },
 			},
 		});

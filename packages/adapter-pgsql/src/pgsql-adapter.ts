@@ -6323,32 +6323,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			const session = transactionSessions.get(client);
 			if (session?.recoveryFailure) throw session.recoveryFailure;
 			if (session?.deadlineScope) {
-				// ROLLBACK TO clears the failed state, but cannot restore a timer
-				// that PostgreSQL disarmed when it aborted the subtransaction.
-				try {
-					await this.executeScopeBoundaryStatement(
-						client,
-						allowedScopeToken,
-						scopeState,
-						'SELECT 1',
-						{ allowAncestorScopeToken: true, allowPoisonedScope: true },
-					);
-				} catch (error) {
-					if (!isPgErrorWithCode(error, IN_FAILED_SQL_TRANSACTION)) throw error;
-					const failure = new PgTransactionAbortedError(
-						new Error(
-							'PostgreSQL disarmed transaction_timeout during savepoint recovery',
-							{
-								cause:
-									options?.cause ?? scopeState.poisoned?.error.cause ?? error,
-							},
-						),
-					);
-					this.poisonScopeState(session.deadlineScope, failure);
-					session.recoveryFailure = failure;
-					session.reject(failure);
-					throw failure;
-				}
+				// Check before ROLLBACK TO clears the failed subtransaction state.
+				// It cannot restore a timer PostgreSQL has disarmed.
+				await this.executeScopeBoundaryStatement(
+					client,
+					allowedScopeToken,
+					scopeState,
+					'SELECT 1',
+					{ allowAncestorScopeToken: true, allowPoisonedScope: true },
+				);
 			}
 			await this.executeScopeBoundaryStatement(
 				client,
@@ -6361,6 +6344,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				},
 			);
 		} catch (error) {
+			const cause = isPgErrorWithCode(error, IN_FAILED_SQL_TRANSACTION)
+				? (options?.cause ?? scopeState.poisoned?.error.cause ?? error)
+				: error;
+			const interruption = this.recordSavepointRecoveryFailure(client, cause);
+			if (interruption) throw interruption;
 			if (
 				(options?.ignoreNoActiveTransaction ?? true) &&
 				isPgErrorWithCode(error, NO_ACTIVE_SQL_TRANSACTION)
@@ -6372,22 +6360,46 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		return true;
 	}
 
+	private recordSavepointRecoveryFailure(
+		client: PoolClient,
+		cause: unknown,
+	): Error | undefined {
+		const session = transactionSessions.get(client);
+		const interruption = session?.failure ?? session?.recoveryFailure;
+		if (interruption) return interruption;
+		if (!session?.deadlineScope) return undefined;
+		const failure = new PgTransactionAbortedError(
+			new Error(
+				'PostgreSQL transaction_timeout could not be preserved during savepoint recovery',
+				{ cause },
+			),
+		);
+		this.poisonScopeState(session.deadlineScope, failure);
+		session.recoveryFailure = failure;
+		session.reject(failure);
+		return failure;
+	}
+
 	private async releaseSavepoint(
 		client: PoolClient,
 		savepointName: string,
 		allowedScopeToken: DbspScopeToken,
 		scopeState: DbspScopeState,
 	): Promise<void> {
-		await this.executeScopeBoundaryStatement(
-			client,
-			allowedScopeToken,
-			scopeState,
-			`RELEASE SAVEPOINT ${savepointName}`,
-			{
-				allowAncestorScopeToken: true,
-				allowPoisonedScope: true,
-			},
-		);
+		try {
+			await this.executeScopeBoundaryStatement(
+				client,
+				allowedScopeToken,
+				scopeState,
+				`RELEASE SAVEPOINT ${savepointName}`,
+				{
+					allowAncestorScopeToken: true,
+					allowPoisonedScope: true,
+				},
+			);
+		} catch (error) {
+			throw this.recordSavepointRecoveryFailure(client, error) ?? error;
+		}
 	}
 
 	private async rollbackTransactionIfOpen(
