@@ -6,6 +6,13 @@ import type { Adapter } from '../adapter.js';
 import { copyDefaultFilters } from '../default-filter-map.js';
 import type { ModelIR } from '../model-ir.js';
 import type { PlanOptions } from '../planner.js';
+import {
+	type CompileCacheLimits,
+	compileCacheLimits,
+	ReadCompileCache,
+} from './compile-cache.js';
+import { cacheCounters } from './compile-cache-observation.js';
+import { captureAdapter, withCapturedCompiler } from './compiler-snapshot.js';
 import { NamingConventionMismatchError } from './errors.js';
 import {
 	getHookStore,
@@ -14,6 +21,7 @@ import {
 	type ObserverErrorHandler,
 } from './hooks.js';
 import type { WarningCategory } from './logger.js';
+import { stageModelSnapshots } from './model-snapshot.js';
 import { negotiateFeatures } from './negotiate-features.js';
 import { createOrmInstance } from './orm-instance.js';
 import type {
@@ -120,6 +128,8 @@ export interface SimplifiedOrmOptions<
 	 * ```
 	 */
 	readonly planOptions?: PlanOptions;
+	/** Reuse compiled fluent reads by default. Pass false to compile each read. */
+	readonly compileCache?: boolean | CompileCacheLimits;
 
 	/**
 	 * Hook manager for query/mutation interception (E17b).
@@ -169,6 +179,29 @@ export interface SimplifiedOrmOptions<
 	 * ```
 	 */
 	readonly suppressDxWarnings?: boolean;
+}
+
+const snapshotTables = new WeakMap<
+	ModelIR,
+	{ normal?: object; suppressed?: object }
+>();
+
+function tablesForSnapshot(
+	model: ModelIR,
+	suppressWarnings: readonly WarningCategory[] | undefined,
+): object {
+	const slot = suppressWarnings ? 'suppressed' : 'normal';
+	let tables = snapshotTables.get(model);
+	if (!tables) {
+		tables = {};
+		snapshotTables.set(model, tables);
+	}
+	tables[slot] ??= createTablesProxy(
+		model,
+		[...model.tables.keys()],
+		suppressWarnings ? { suppressWarnings } : undefined,
+	);
+	return tables[slot];
 }
 
 /**
@@ -241,7 +274,9 @@ export function createOrm<T extends SchemaDefinition>(
 		onObserverError,
 		unsupportedFeatures,
 		suppressDxWarnings,
+		compileCache,
 	} = options;
+	const cacheLimits = compileCacheLimits(compileCache);
 
 	// Derive the internal, general-shaped suppress list from the DX-only
 	// public option (#159 finding 2 — 'runtime' would be a silent no-op here
@@ -254,27 +289,16 @@ export function createOrm<T extends SchemaDefinition>(
 	let model: ModelIR;
 	let schemaDefinition: unknown;
 	let defaultFilters: DefaultFilters | undefined;
+	let schemaCasing: Adapter['dbCasing'] | undefined;
 
 	if (schemaObj && 'model' in schemaObj) {
 		// Full schema object provided
 		model = schemaObj.model;
 		schemaDefinition = schemaObj.definition;
+		schemaCasing = schemaObj.dbCasing;
 		defaultFilters = schemaObj.defaultFilters
 			? copyDefaultFilters(schemaObj.defaultFilters)
 			: undefined;
-
-		// ARCH-006: Validate casing consistency
-		if (
-			adapter &&
-			schemaObj.dbCasing &&
-			adapter.dbCasing &&
-			schemaObj.dbCasing !== adapter.dbCasing
-		) {
-			throw new NamingConventionMismatchError({
-				schemaCasing: schemaObj.dbCasing,
-				adapterCasing: adapter.dbCasing,
-			});
-		}
 	} else if (modelDirect) {
 		// ModelIR provided directly (simpler API for introspection/tests)
 		model = modelDirect;
@@ -287,55 +311,97 @@ export function createOrm<T extends SchemaDefinition>(
 				'from the adapter (e.g. adapter.introspect()).',
 		);
 	}
-
-	// CAPS-003: Feature negotiation — cross-check ModelIR against adapter capabilities
-	if (adapter?.dialectCapabilities) {
-		const result = negotiateFeatures(
-			model,
-			adapter.dialectCapabilities,
-			unsupportedFeatures ?? 'warning',
-		);
-		for (const w of result.warnings) {
-			console.warn(`[dbsp] ${w.message}`);
+	const sourceModel = model;
+	const staged = stageModelSnapshots();
+	try {
+		const snapshot = staged.capture(model);
+		const compiler = snapshot && captureAdapter(adapter, staged.capture);
+		const executionAdapter = compiler
+			? withCapturedCompiler(adapter, compiler)
+			: adapter;
+		if (compiler && snapshot) {
+			model = snapshot;
+			const counters = cacheCounters();
+			if (counters) counters.compilerCaptures++;
 		}
+		if (schemaCasing) {
+			const adapterCasing = executionAdapter.dbCasing;
+			if (adapterCasing && adapterCasing !== schemaCasing) {
+				throw new NamingConventionMismatchError({
+					schemaCasing,
+					adapterCasing,
+				});
+			}
+		}
+
+		// CAPS-003: Feature negotiation — cross-check ModelIR against adapter capabilities
+		if (executionAdapter?.dialectCapabilities) {
+			const result = negotiateFeatures(
+				model,
+				executionAdapter.dialectCapabilities,
+				unsupportedFeatures ?? 'warning',
+			);
+			for (const w of result.warnings) {
+				console.warn(`[dbsp] ${w.message}`);
+			}
+		}
+
+		// E17b: Freeze hook manager on ORM creation — no hooks can be added after
+		const frozenHookStore = hookManager
+			? getHookStore(hookManager.freeze())
+			: undefined;
+
+		// DX-040-SURFACE: Build tables proxy for type-safe table access
+		// Use schema's pre-built proxy if available, otherwise build from model.
+		// When suppressWarnings is set, always rebuild via createTablesProxy so
+		// per-instance suppression reaches createTableRef even when a pre-built
+		// schema.tables proxy exists (#159) — reusing schemaObj.tables verbatim
+		// would silently ignore the option.
+		const tablesProxy: object = compiler
+			? tablesForSnapshot(model, suppressWarnings)
+			: schemaObj && 'tables' in schemaObj && !suppressWarnings
+				? (schemaObj.tables as object)
+				: createTablesProxy(
+						model,
+						model.tables ? [...model.tables.keys()] : [],
+						suppressWarnings ? { suppressWarnings } : undefined,
+					);
+
+		// Create ORM instance with ModelIR
+		// Cast to InferDB<T> since createOrmInstance uses internal types
+		const orm = createOrmInstance(
+			model,
+			strictMode,
+			{}, // relationHints removed in ARCH-006
+			executionAdapter,
+			undefined, // schemaName
+			executionAdapter.dialectCapabilities,
+			schemaDefinition,
+			globalPlanOptions,
+			defaultFilters,
+			frozenHookStore,
+			onHookError,
+			undefined, // inTransaction
+			tablesProxy,
+			onObserverError,
+			{
+				sourceModel,
+				compiler,
+				cache:
+					cacheLimits && compiler
+						? new ReadCompileCache(cacheLimits)
+						: undefined,
+				bypass:
+					cacheLimits && !compiler
+						? snapshot
+							? 'adapter'
+							: 'model'
+						: undefined,
+			},
+		);
+		if (compiler) staged.publish();
+		return orm as unknown as OrmInstance<InferDB<T>>;
+	} finally {
+		staged.release();
 	}
-
-	// E17b: Freeze hook manager on ORM creation — no hooks can be added after
-	const frozenHookStore = hookManager
-		? getHookStore(hookManager.freeze())
-		: undefined;
-
-	// DX-040-SURFACE: Build tables proxy for type-safe table access
-	// Use schema's pre-built proxy if available, otherwise build from model.
-	// When suppressWarnings is set, always rebuild via createTablesProxy so
-	// per-instance suppression reaches createTableRef even when a pre-built
-	// schema.tables proxy exists (#159) — reusing schemaObj.tables verbatim
-	// would silently ignore the option.
-	const tablesProxy: object =
-		schemaObj && 'tables' in schemaObj && !suppressWarnings
-			? (schemaObj.tables as object)
-			: createTablesProxy(
-					model,
-					model.tables ? [...model.tables.keys()] : [],
-					suppressWarnings ? { suppressWarnings } : undefined,
-				);
-
-	// Create ORM instance with ModelIR
-	// Cast to InferDB<T> since createOrmInstance uses internal types
-	return createOrmInstance(
-		model,
-		strictMode,
-		{}, // relationHints removed in ARCH-006
-		adapter,
-		undefined, // schemaName
-		adapter.dialectCapabilities,
-		schemaDefinition,
-		globalPlanOptions,
-		defaultFilters,
-		frozenHookStore,
-		onHookError,
-		undefined, // inTransaction
-		tablesProxy,
-		onObserverError,
-	) as unknown as OrmInstance<InferDB<T>>;
 }

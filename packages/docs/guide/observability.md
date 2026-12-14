@@ -50,11 +50,15 @@ type Dump = {
     schema?:        string;  // Schema name if using orm.withSchema()
     queryName?:     string;  // Optional label set with .as()
     correlationId?: string;  // Tracing ID
+    compiledAt?:    Date;
+    compileCache?:  import('@dbsp/types').DumpMeta['compileCache'];  // Fluent reads with compile caching enabled
   };
 };
 ```
 
 > **Note:** `plan` is omitted for set-operation dumps (UNION / INTERSECT / EXCEPT) and for NQL `with` (CTE) and set-operation queries, because those queries bypass the semantic planner. Use `dump.plan?.decisions` or guard with `if (dump.plan)` when writing observability hooks that need to be generic across all query types.
+
+`compileCache` describes the shape compiled by this `dump()`. The report has a `state` and, for bypassed or rejected shapes, a `reason`. For an unlocked builder without hooks or a tighter limit, `first()` uses the shape reported by `builder.limit(1).dump()`. See [Compiled read cache](/guide/production#compiled-read-cache).
 
 ---
 

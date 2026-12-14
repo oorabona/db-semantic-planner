@@ -171,6 +171,7 @@ export function resolveFromlessExpression(
 	model: ModelIR,
 	options: {
 		readonly defaultFilters?: Readonly<Record<string, WhereIntent>> | undefined;
+		readonly useIssuerModels?: boolean | undefined;
 	} = {},
 ): ResolvedExpression {
 	const allocator = new RangeAllocator();
@@ -187,6 +188,7 @@ export function resolveFromlessExpression(
 		[],
 		{
 			label: 'selectExpression',
+			useIssuerModels: options.useIssuerModels,
 			...(options.defaultFilters && { defaultFilters: options.defaultFilters }),
 			unreadableRange: { id: root.id, refuse: refuseFromlessRead },
 		},
@@ -315,6 +317,7 @@ export interface OriginFrame {
 	readonly kind: 'query' | 'relation' | 'call';
 	readonly root?: ResolvedRange;
 	readonly ranges: readonly ResolvedRange[];
+	readonly model?: ModelIR | undefined;
 	readonly source?: ResolvedRange;
 	readonly names?: readonly string[];
 	readonly target?: ResolvedRange;
@@ -334,6 +337,7 @@ export function resolveConditionContext(
 	initialAliasCount = 0,
 	additionalOuterRanges: readonly ResolvedRange[] = [],
 	mode?: {
+		readonly useIssuerModels?: boolean | undefined;
 		readonly defaultFilters?: Readonly<Record<string, WhereIntent>> | undefined;
 		readonly rootDefaultFilter?: ResolvedCondition | undefined;
 		readonly subqueryRefusal?: string;
@@ -399,10 +403,22 @@ export function resolveConditionContext(
 		kind: 'query',
 		root: mode?.originRoot ?? root,
 		ranges: mode?.originRoot ? [mode.originRoot, ...rootScope] : rootScope,
+		model,
 	};
 	let frame: OriginFrame = entryFrame;
 	if (mode?.inCallArgument)
 		frame = { parent: entryFrame, kind: 'call', ranges: [] };
+	const modelFor = (range?: ResolvedRange): ModelIR | undefined => {
+		for (
+			let origin: OriginFrame | undefined = frame;
+			origin;
+			origin = origin.parent
+		) {
+			if (origin.model && (!range || origin.ranges.includes(range)))
+				return origin.model;
+		}
+		return model;
+	};
 	const callFrame = (): OriginFrame => ({
 		parent: frame,
 		kind: 'call',
@@ -643,11 +659,12 @@ export function resolveConditionContext(
 		}
 		if (mode?.unreadableRange && range.id === mode.unreadableRange.id)
 			mode.unreadableRange.refuse({ column: written });
+		const rangeModel = mode?.include ? modelFor(range) : undefined;
 		if (
 			mode?.include &&
 			parts.join('.') !== '*' &&
-			model &&
-			!model
+			rangeModel &&
+			!rangeModel
 				.getTable(range.table)
 				?.columns.some((c) => c.name === parts.join('.'))
 		)
@@ -665,6 +682,7 @@ export function resolveConditionContext(
 		segments: readonly string[],
 		kind: string,
 	) => {
+		const model = modelFor(source);
 		if (segments.length > 10)
 			throw new Error(
 				`Dotted relation path exceeds the maximum depth of 10 hops: "${segments.join('.')}…".`,
@@ -727,7 +745,12 @@ export function resolveConditionContext(
 			throw new Error(
 				"compileExpressionIntent: 'subquery' expression kind requires ctx.compileSubquery to be set. Use asExpr() in .columns(), .orderBy(), HAVING, CASE values or conditions, and FILTER conditions with a query compilation context.",
 			);
-		if (!model) {
+		const issued = getRelationalReadPolicy(query);
+		const bodyModel =
+			mode?.useIssuerModels === true
+				? (issued?.model ?? modelFor())
+				: modelFor();
+		if (!bodyModel) {
 			return {
 				kind: 'subquery',
 				body: body(query, 'scalar', ranges, enclosing, true),
@@ -736,7 +759,6 @@ export function resolveConditionContext(
 		assertScalarBodyConstructs(query);
 		// A body's own policy wins, an explicit disable included; otherwise it
 		// reads the filters in force here (none in a mutation WHERE).
-		const issued = getRelationalReadPolicy(query);
 		// Every enclosing range was reserved when it entered the query, so the
 		// body's alias avoids them all; the nested plan reserves the body's alias.
 		const scopes = [enclosingScope(ranges), ...enclosing];
@@ -747,9 +769,10 @@ export function resolveConditionContext(
 		);
 		const select = planNestedSelect(
 			query,
-			model,
+			bodyModel,
 			issued ? issued.filters : activeFilters,
 			{
+				useIssuerModels: mode?.useIssuerModels,
 				classifySource: mode?.classifySource,
 				nested: {
 					allocator,
@@ -797,6 +820,10 @@ export function resolveConditionContext(
 		if (subqueryRefusal && use !== 'in') throw new Error(subqueryRefusal);
 		const previousFilters = activeFilters;
 		const issued = getRelationalReadPolicy(query);
+		const bodyModel =
+			mode?.useIssuerModels === true
+				? (issued?.model ?? modelFor())
+				: modelFor();
 		if (issued) activeFilters = issued.filters;
 		let alias: string;
 		const expressionPrior = expressionNext.get(query.from) ?? 0;
@@ -835,7 +862,13 @@ export function resolveConditionContext(
 		activeNames.add(range.alias);
 		const innerEnclosing = [enclosingScope(ranges), ...enclosing];
 		const previousFrame = frame;
-		frame = { parent: frame, kind: 'query', root: range, ranges: [range] };
+		frame = {
+			parent: frame,
+			kind: 'query',
+			root: range,
+			ranges: [range],
+			model: bodyModel,
+		};
 		const where = query.where
 			? visit(query.where, range, [range], innerEnclosing)
 			: undefined;
@@ -906,7 +939,11 @@ export function resolveConditionContext(
 		activeNames.delete(range.alias);
 		if (isExpressionBody) expressionNext.set(query.from, expressionPrior);
 		frame = previousFrame;
-		const defaultFilter = resolveScanDefaultFilter(activeFilters, range, model);
+		const defaultFilter = resolveScanDefaultFilter(
+			activeFilters,
+			range,
+			bodyModel,
+		);
 		const result: ResolvedSubqueryBody =
 			use === 'exists'
 				? {
@@ -960,6 +997,7 @@ export function resolveConditionContext(
 		nested?: WhereIntent,
 		dotted?: { node: WhereIntent; field: string },
 	): ResolvedCondition => {
+		const model = modelFor(source);
 		if (mode?.unreadableRange && source.id === mode.unreadableRange.id)
 			mode.unreadableRange.refuse({ relation: segments.join('.') });
 		const trusted = getTrustedNqlRelationFilterFields(node);
@@ -1065,11 +1103,18 @@ export function resolveConditionContext(
 		const token = mark(node, QUANTIFIER_SCOPE);
 		const relationFrame: OriginFrame =
 			mark(node, REWRITTEN_SUBQUERY) !== undefined
-				? { parent: frame, kind: 'query', root: target, ranges: innerRanges }
+				? {
+						parent: frame,
+						kind: 'query',
+						root: target,
+						ranges: innerRanges,
+						model,
+					}
 				: {
 						parent: frame,
 						kind: 'relation',
 						ranges: innerRanges,
+						model,
 						source,
 						names: path.logicalSegments,
 						target,

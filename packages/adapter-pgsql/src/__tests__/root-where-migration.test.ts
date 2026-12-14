@@ -508,11 +508,10 @@ describe('mutation WHERE resolves through the root resolver (#891)', () => {
 				noModel.compileDelete({ type: 'delete', table: 'users', where }),
 			).toThrow(refusal);
 		}
-		const spy = vi.spyOn(mutationAdapter, 'compileUpsert');
-		guard(raw);
-		const intent = spy.mock.calls[0]?.[0];
-		expect(intent).toBeDefined();
-		expect(() => noModel.compileUpsert(intent!)).toThrow(refusal);
+		const { intent } = guard(raw);
+		expect(intent.type).toBe('upsert');
+		if (intent.type !== 'upsert') throw new Error('Expected an upsert intent');
+		expect(() => noModel.compileUpsert(intent)).toThrow(refusal);
 	});
 
 	describe('a snake_case target and nested read policies', () => {

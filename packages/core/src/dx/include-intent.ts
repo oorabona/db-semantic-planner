@@ -6,7 +6,10 @@
  */
 
 import type { Mutable } from '@dbsp/types/internal';
-import { POSTGRESQL_CAPABILITIES } from '../dialects/index.js';
+import {
+	type DialectCapabilities,
+	POSTGRESQL_CAPABILITIES,
+} from '../dialects/index.js';
 import type { IncludeIntent, IncludeRecursiveOptions } from '../intent-ast.js';
 import type { ModelIR } from '../model-ir.js';
 import { validateRecursiveIncludeStrategy } from '../planner.js';
@@ -172,6 +175,7 @@ export function validateRecursiveInclude(
 	sourceTable: string,
 	relationName: string,
 	options: RecursiveIncludeOptions,
+	capabilities: DialectCapabilities = POSTGRESQL_CAPABILITIES,
 ): void {
 	// Get the relation from the model
 	const qualifiedName = `${sourceTable}.${options.via ?? relationName}`;
@@ -197,7 +201,7 @@ export function validateRecursiveInclude(
 			relation,
 			'include[0]',
 			relationName,
-			POSTGRESQL_CAPABILITIES,
+			capabilities,
 			undefined,
 			undefined,
 			false,

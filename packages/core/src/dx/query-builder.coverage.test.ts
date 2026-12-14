@@ -12,11 +12,17 @@
  * - Schema-scoped queries
  */
 
+import {
+	compiledQueryFromProjection,
+	projectionlessCompiledQuery,
+} from '@dbsp/types/adapter-sdk';
 import { describe, expect, it, vi } from 'vitest';
 import type { Adapter, Dump } from '../adapter.js';
+import { POSTGRESQL_CAPABILITIES } from '../dialects/index.js';
 import { ref as exprRef, fn } from './expressions.js';
-import { distinct, eq } from './filters.js';
+import { and, distinct, eq, inArray } from './filters.js';
 import { createHookManager } from './hooks.js';
+import { emitWarning, resetLogger, setLogger, silentLogger } from './logger.js';
 import { createOrm } from './orm.js';
 import { ref, schema } from './schema.js';
 import { createMockAdapter } from './test-utils.js';
@@ -49,7 +55,7 @@ const testSchema = schema({
 // Spy Adapter — returns configurable results
 // ============================================================================
 
-function createSpyAdapter(executeResult: unknown[] = []) {
+function createSpyAdapter(executeResult: unknown[] = [], cacheFixture = false) {
 	const base = createMockAdapter();
 	const compileSpy = vi.fn((report: PlanReport, _opts?: unknown) => ({
 		sql: 'SELECT * FROM "users"',
@@ -86,8 +92,794 @@ function createSpyAdapter(executeResult: unknown[] = []) {
 			}
 		}),
 	} as unknown as Adapter;
+	if (cacheFixture) {
+		const compile = vi.fn((report) => {
+			const values = (node) =>
+				!node
+					? []
+					: node.kind === 'and'
+						? node.conditions.flatMap(values)
+						: [node.value];
+			return projectionlessCompiledQuery(
+				{
+					sql: 'SELECT id FROM users WHERE id = $1',
+					parameters: values(report.intent.where),
+				},
+				'cache fixture',
+			);
+		});
+		const bind = vi.fn((template, slotValues) =>
+			projectionlessCompiledQuery(
+				{ sql: template.sql, parameters: [...slotValues] },
+				'cache fixture hit',
+			),
+		);
+		const template = vi.fn((_report, _options, tokens) => ({
+			query: projectionlessCompiledQuery(
+				{ sql: 'SELECT id FROM users WHERE id = $1', parameters: tokens },
+				'cache fixture template',
+			),
+			positions: tokens.map((_token, index) => [index]),
+		}));
+		adapter.captureCompiler = () => ({
+			...adapter,
+			compile,
+			compileCapabilities: adapter.capabilities,
+			scope: ({ schemaName }) => schemaName ?? '',
+			compileTemplate: template,
+			bind,
+		});
+		return {
+			adapter,
+			cacheCompile: compile,
+			template,
+			bind,
+			execute: executeSpy,
+		};
+	}
 	return adapter;
 }
+
+describe('fluent compile cache', () => {
+	const point = (orm, value) =>
+		orm.select('users').columns(['id']).where(eq('id', value));
+
+	it('default filters bypass reuse and derived unfiltered reads can hit', async () => {
+		const { adapter, cacheCompile, bind } = createSpyAdapter([], true);
+		const filter = {
+			kind: 'comparison',
+			field: 'active',
+			operator: 'eq',
+			value: true,
+		};
+		const filtered = schema(
+			{
+				users: { id: { type: 'integer', primaryKey: true }, active: 'boolean' },
+			},
+			undefined,
+			{
+				defaultFilters: { users: filter },
+			},
+		);
+		const orm = createOrm({ adapter, schema: filtered });
+		await point(orm, 1).all();
+		filter.value = false;
+		await point(orm, 2).all();
+		expect(
+			cacheCompile.mock.results.map(({ value }) => value.parameters),
+		).toEqual([
+			[true, 1],
+			[false, 2],
+		]);
+		expect(point(orm, 2).dump().meta.compileCache).toEqual({
+			state: 'bypassed',
+			reason: 'defaultFilters',
+		});
+		const unfiltered = orm.withoutDefaultFilters();
+		await point(unfiltered, 3).all();
+		await point(unfiltered, 4).all();
+		await point(unfiltered, 5).all();
+		expect(bind.mock.calls[0]?.[1]).toEqual([5]);
+		await point(orm, 6).all();
+		expect(cacheCompile.mock.results.at(-1)?.value.parameters).toEqual([
+			false,
+			6,
+		]);
+		expect(bind).toHaveBeenCalledTimes(1);
+	});
+
+	it('hooked reads and reads inside hooks bypass the cache', async () => {
+		const { adapter, cacheCompile, template, bind } = createSpyAdapter(
+			[],
+			true,
+		);
+		let orm: ReturnType<typeof createOrm>;
+		const before = vi.fn(async (ctx) => {
+			await point(orm, 90).all();
+			return {
+				...ctx,
+				intent: { ...ctx.intent, where: and(ctx.intent.where, eq('id', 11)) },
+			};
+		});
+		const after = vi.fn((_ctx, rows) => rows);
+		const hooks = createHookManager().beforeQuery(before).afterQuery(after);
+		orm = createOrm({ adapter, schema: testSchema, hooks });
+		for (const id of [1, 2, 3]) await point(orm, id).all();
+		expect(before).toHaveBeenCalledTimes(3);
+		expect(after).toHaveBeenCalledTimes(3);
+		expect(after.mock.calls.map(([ctx]) => ctx.parameters)).toEqual([
+			[1, 11],
+			[2, 11],
+			[3, 11],
+		]);
+		expect(
+			cacheCompile.mock.results.map(({ value }) => value.parameters),
+		).toEqual([[90], [1, 11], [90], [2, 11], [90], [3, 11]]);
+		expect(template).not.toHaveBeenCalled();
+		expect(bind).not.toHaveBeenCalled();
+		expect(point(orm, 1).dump().meta.compileCache).toEqual({
+			state: 'bypassed',
+			reason: 'hooks',
+		});
+	});
+
+	it('reports the effective first shape and its independent visit state', async () => {
+		const { adapter, bind } = createSpyAdapter([], true);
+		const orm = createOrm({ adapter, schema: testSchema });
+		await point(orm, 1).first();
+		await point(orm, 2).first();
+		await point(orm, 3).first();
+		expect(point(orm, 3).dump().meta.compileCache).toEqual({ state: 'new' });
+		expect(point(orm, 3).limit(1).dump().meta.compileCache).toEqual({
+			state: 'stored',
+		});
+		expect(bind.mock.calls[0]?.[1]).toEqual([3]);
+	});
+
+	it('reports plan option bypass without consulting an admitted shape', async () => {
+		const { adapter } = createSpyAdapter([], true);
+		const orm = createOrm({ adapter, schema: testSchema });
+		await point(orm, 1).all();
+		await point(orm, 2).all();
+		const ordinary = point(orm, 3);
+		const before = ordinary.ctx.compilation.cache.inspect();
+		expect(
+			ordinary.withPlanOptions({ enableCTEs: false }).dump().meta.compileCache,
+		).toEqual({
+			state: 'bypassed',
+			reason: 'planOptions',
+		});
+		expect(ordinary.ctx.compilation.cache.inspect()).toEqual(before);
+	});
+
+	it('admits only on successful compile even if execution rejects', async () => {
+		const { adapter, execute, template, bind } = createSpyAdapter([], true);
+		const orm = createOrm({ adapter, schema: testSchema });
+		const driverError = new Error('driver rejected');
+		const query = point(orm, 1);
+		expect(query.dump().meta.compileCache).toEqual({ state: 'new' });
+		execute
+			.mockRejectedValueOnce(driverError)
+			.mockRejectedValueOnce(driverError);
+		await expect(query.all()).rejects.toBe(driverError);
+		expect(query.dump().meta.compileCache).toEqual({ state: 'seen' });
+		expect(template).not.toHaveBeenCalled();
+		await expect(point(orm, 2).all()).rejects.toBe(driverError);
+		expect(query.dump().meta.compileCache).toEqual({ state: 'stored' });
+		expect(template).toHaveBeenCalledTimes(1);
+		await point(orm, 7).all();
+		expect(bind.mock.calls[0]?.[1]).toEqual([7]);
+		expect(execute.mock.calls[2]?.[0]).toMatchObject({
+			sql: 'SELECT id FROM users WHERE id = $1',
+			parameters: [7],
+		});
+	});
+
+	it('without the cache nothing is reused', async () => {
+		const { adapter, cacheCompile, template, bind, execute } = createSpyAdapter(
+			[],
+			true,
+		);
+		const orm = createOrm({ adapter, schema: testSchema, compileCache: false });
+		for (const id of [1, 2, 7]) await point(orm, id).all();
+		expect(cacheCompile).toHaveBeenCalledTimes(3);
+		expect(adapter.compile).not.toHaveBeenCalled();
+		expect(execute.mock.calls.map(([query]) => query.parameters)).toEqual([
+			[1],
+			[2],
+			[7],
+		]);
+		expect(template).not.toHaveBeenCalled();
+		expect(bind).not.toHaveBeenCalled();
+		expect(point(orm, 7).dump().meta ?? {}).not.toHaveProperty('compileCache');
+	});
+
+	it('the cache is on by default and query caches are per createOrm root', async () => {
+		const { adapter, bind, template } = createSpyAdapter([], true);
+		const first = createOrm({ adapter, schema: testSchema });
+		const second = createOrm({ adapter, schema: testSchema });
+		await point(first, 1).all();
+		await point(first, 2).all();
+		await point(first, 3).all();
+		const firstRead = point(first, 1);
+		const secondRead = point(second, 2);
+		expect(firstRead.ctx.compilation.compiler).not.toBe(
+			secondRead.ctx.compilation.compiler,
+		);
+		expect(firstRead.ctx.model).toBe(secondRead.ctx.model);
+		expect(firstRead.dump().meta.compileCache).toEqual({ state: 'stored' });
+		expect(secondRead.dump().meta.compileCache).toEqual({ state: 'new' });
+		await secondRead.all();
+		expect(secondRead.dump().meta.compileCache).toEqual({ state: 'seen' });
+		expect(template).toHaveBeenCalledTimes(1);
+		expect(bind.mock.calls[0]?.[1]).toEqual([3]);
+	});
+
+	it('shares the owned model with a root created during compiler capture', () => {
+		const { adapter } = createSpyAdapter([], true);
+		const reentrantSchema = schema({ users: { id: 'integer' } });
+		const capture = adapter.captureCompiler;
+		let nested: ReturnType<typeof createOrm> | undefined;
+		adapter.captureCompiler = (source) => {
+			adapter.captureCompiler = capture;
+			nested = createOrm({ adapter, schema: reentrantSchema });
+			return capture(source);
+		};
+		const outer = createOrm({ adapter, schema: reentrantSchema });
+		expect(point(outer, 1).ctx.model).not.toBe(reentrantSchema.model);
+		expect(point(outer, 1).ctx.model).toBe(point(nested, 1).ctx.model);
+	});
+
+	it('bypasses a compiler that omits an available write method without reading call', () => {
+		const { adapter } = createSpyAdapter([], true);
+		const capture = adapter.captureCompiler;
+		adapter.compileInsertSelect = vi.fn();
+		adapter.captureCompiler = (model) => {
+			const { compileInsertSelect: _omitted, ...incomplete } = capture(model);
+			return incomplete;
+		};
+		const readCall = vi.fn(() => {
+			throw new Error('call accessor');
+		});
+		Object.defineProperty(adapter.captureCompiler, 'call', { get: readCall });
+		const orm = createOrm({ adapter, schema: testSchema });
+		expect(readCall).not.toHaveBeenCalled();
+		expect(point(orm, 1).ctx.model).toBe(testSchema.model);
+		expect(point(orm, 1).dump().meta.compileCache).toEqual({
+			state: 'bypassed',
+			reason: 'adapter',
+		});
+	});
+
+	it('refuses a capture with accessor-backed compiler data without calling the getter', () => {
+		for (const property of [
+			'dbCasing',
+			'dialectCapabilities',
+			'compileCapabilities',
+		]) {
+			const { adapter } = createSpyAdapter([], true);
+			const getter = vi.fn(() => {
+				throw new Error('compiler field getter');
+			});
+			const capture = adapter.captureCompiler;
+			adapter.captureCompiler = (source) =>
+				Object.defineProperty(capture(source), property, { get: getter });
+			const orm = createOrm({ adapter, schema: testSchema });
+			expect(point(orm, 1).ctx.model).toBe(testSchema.model);
+			expect(point(orm, 1).dump().meta.compileCache).toEqual({
+				state: 'bypassed',
+				reason: 'adapter',
+			});
+			expect(getter).not.toHaveBeenCalled();
+		}
+	});
+
+	it('dump does not become a cache visit and admission does not change the builder', async () => {
+		const { adapter, bind, execute } = createSpyAdapter([], true);
+		const orm = createOrm({ adapter, schema: testSchema });
+		const frozen = Object.freeze(eq('id', 7));
+		const first = orm.select('users').columns(['id']).where(frozen);
+		expect(first.dump()).toMatchObject({
+			params: [7],
+			meta: { compileCache: { state: 'new' } },
+		});
+		expect(first.dump()).toMatchObject({
+			params: [7],
+			meta: { compileCache: { state: 'new' } },
+		});
+		await point(orm, 1).all();
+		await first.all();
+		expect(first.dump().meta.compileCache).toEqual({ state: 'stored' });
+		await first.all();
+		expect(execute.mock.calls.map(([compiled]) => compiled.parameters)).toEqual(
+			[[1], [7], [7]],
+		);
+		expect(bind.mock.lastCall?.[1]).toEqual([7]);
+		expect(frozen).toEqual({
+			kind: 'comparison',
+			field: 'id',
+			operator: 'eq',
+			value: 7,
+		});
+	});
+
+	it.each([
+		['refuses', 'refused', () => undefined],
+		[
+			'throws',
+			'error',
+			() => {
+				throw new Error('template failure');
+			},
+		],
+		[
+			'produces different SQL',
+			'mismatch',
+			(_report, _options, tokens) => ({
+				query: projectionlessCompiledQuery(
+					{ sql: 'SELECT 2', parameters: tokens },
+					'different template',
+				),
+				positions: [[0]],
+			}),
+		],
+	])(
+		'records a template that %s once and keeps serving fresh queries',
+		async (_title, reason, operation) => {
+			const { adapter, cacheCompile, bind, template, execute } =
+				createSpyAdapter([], true);
+			template.mockImplementation(operation);
+			const orm = createOrm({ adapter, schema: testSchema });
+			for (const value of [1, 2, 3]) await point(orm, value).all();
+			expect(cacheCompile).toHaveBeenCalledTimes(3);
+			expect(template).toHaveBeenCalledTimes(1);
+			expect(bind).not.toHaveBeenCalled();
+			expect(
+				execute.mock.calls.map(([compiled]) => compiled.parameters),
+			).toEqual([[1], [2], [3]]);
+			expect(point(orm, 3).dump().meta.compileCache).toEqual({
+				state: 'notReusable',
+				reason,
+			});
+		},
+	);
+
+	it('leaves the first sighting available after a failed second compile', async () => {
+		const { adapter, cacheCompile, bind, template, execute } = createSpyAdapter(
+			[],
+			true,
+		);
+		const orm = createOrm({ adapter, schema: testSchema });
+		await point(orm, 1).all();
+		const error = new Error('fresh compile failed');
+		cacheCompile.mockImplementationOnce(() => {
+			throw error;
+		});
+		await expect(point(orm, 2).all()).rejects.toBe(error);
+		expect(template).not.toHaveBeenCalled();
+		expect(point(orm, 3).dump().meta.compileCache).toEqual({ state: 'seen' });
+		await point(orm, 3).all();
+		await point(orm, 4).all();
+		expect(template).toHaveBeenCalledTimes(1);
+		expect(bind.mock.lastCall?.[1]).toEqual([4]);
+		expect(execute.mock.calls.map(([compiled]) => compiled.parameters)).toEqual(
+			[[1], [3], [4]],
+		);
+	});
+
+	it('counts refused shapes toward the entry bound and refreshes successful reads', async () => {
+		for (const touch of [false, true]) {
+			const { adapter, bind, template } = createSpyAdapter([], true);
+			const orm = createOrm({
+				adapter,
+				schema: testSchema,
+				compileCache: { maxEntries: 2 },
+			});
+			const A = point(orm, 1).limit(1);
+			const N = point(orm, 2).limit(2);
+			const B = point(orm, 3).limit(3);
+			await A.all();
+			await A.all();
+			template.mockReturnValueOnce(undefined);
+			await N.all();
+			await N.all();
+			if (touch) await A.all();
+			await B.all();
+			await B.all();
+			await A.all();
+			expect(bind).toHaveBeenCalledTimes(touch ? 2 : 0);
+			expect(A.dump().meta.compileCache).toEqual({
+				state: touch ? 'stored' : 'seen',
+			});
+		}
+	});
+
+	it('observes nested successful compiles at publication', async () => {
+		const { adapter, cacheCompile, template, bind } = createSpyAdapter(
+			[],
+			true,
+		);
+		const orm = createOrm({ adapter, schema: testSchema });
+		const compile = cacheCompile.getMockImplementation();
+		let nested: Promise<unknown> | undefined;
+		cacheCompile.mockImplementationOnce((report) => {
+			nested = point(orm, 2).all();
+			return compile(report);
+		});
+		await point(orm, 1).all();
+		await nested;
+		expect(point(orm, 3).dump().meta.compileCache).toEqual({ state: 'stored' });
+		expect(template).toHaveBeenCalledTimes(1);
+		await point(orm, 3).all();
+		expect(bind.mock.lastCall?.[1]).toEqual([3]);
+	});
+
+	it('evicts a failed bind and starts the next sighting afresh', async () => {
+		const expectedRows = [{ id: 3, marker: 'fresh fallback' }];
+		const { adapter, bind, execute, template } = createSpyAdapter(
+			expectedRows,
+			true,
+		);
+		const orm = createOrm({ adapter, schema: testSchema });
+		await point(orm, 1).all();
+		await point(orm, 2).all();
+		bind.mockImplementationOnce(() => {
+			throw new Error('refused bind');
+		});
+		await expect(point(orm, 3).all()).resolves.toEqual(expectedRows);
+		expect(execute).toHaveBeenCalledTimes(3);
+		expect(execute.mock.lastCall?.[0].parameters).toEqual([3]);
+		expect(point(orm, 3).dump().meta.compileCache).toEqual({ state: 'new' });
+		await point(orm, 4).all();
+		expect(point(orm, 4).dump().meta.compileCache).toEqual({ state: 'seen' });
+		await point(orm, 5).all();
+		await point(orm, 6).all();
+		expect(template).toHaveBeenCalledTimes(2);
+		expect(bind.mock.lastCall?.[1]).toEqual([6]);
+	});
+
+	it('keeps warning priority when a template fails', async () => {
+		const { adapter, template, execute } = createSpyAdapter([], true);
+		const orm = createOrm({ adapter, schema: testSchema });
+		const log = vi.fn();
+		setLogger({ warn: log });
+		try {
+			template.mockImplementationOnce(() => {
+				emitWarning('template warning', 'runtime');
+				throw new Error('template failure');
+			});
+			await point(orm, 1).all();
+			await point(orm, 2).all();
+			await point(orm, 3).all();
+			expect(log).not.toHaveBeenCalled();
+			expect(template).toHaveBeenCalledTimes(1);
+			expect(execute.mock.calls.map(([query]) => query.parameters)).toEqual([
+				[1],
+				[2],
+				[3],
+			]);
+			expect(point(orm, 3).dump().meta.compileCache).toEqual({
+				state: 'notReusable',
+				reason: 'warning',
+			});
+		} finally {
+			resetLogger();
+		}
+	});
+
+	it('refuses a successful template that attempted a warning', async () => {
+		const { adapter, template, bind, execute } = createSpyAdapter([], true);
+		const normalTemplate = template.getMockImplementation();
+		const orm = createOrm({ adapter, schema: testSchema });
+		const log = vi.fn();
+		setLogger({ warn: log });
+		try {
+			template.mockImplementationOnce((...args) => {
+				emitWarning('template warning', 'runtime');
+				return normalTemplate(...args);
+			});
+			for (const value of [1, 2, 3]) await point(orm, value).all();
+			expect(log).not.toHaveBeenCalled();
+			expect(bind).not.toHaveBeenCalled();
+			expect(execute.mock.calls.map(([query]) => query.parameters)).toEqual([
+				[1],
+				[2],
+				[3],
+			]);
+			expect(point(orm, 3).dump().meta.compileCache).toEqual({
+				state: 'notReusable',
+				reason: 'warning',
+			});
+		} finally {
+			resetLogger();
+		}
+	});
+
+	it('refuses different result metadata and a constant parameter on the admitting visit', async () => {
+		for (const variant of ['metadata', 'constant']) {
+			const { adapter, cacheCompile, template, bind, execute } =
+				createSpyAdapter([], true);
+			const sql = 'SELECT id FROM users WHERE id = $1';
+			const columnMetadata = new Map([
+				['id', { table: 'users', column: 'id' }],
+			]);
+			const outputKeyMap = new Map([['id', 'id']]);
+			const result = (input, bad = false) =>
+				compiledQueryFromProjection({
+					sql,
+					parameters: variant === 'constant' ? [input, 'constant'] : [input],
+					columnMetadata,
+					outputKeyMap:
+						bad && variant === 'metadata'
+							? new Map([['id', 'different']])
+							: outputKeyMap,
+				});
+			cacheCompile.mockImplementation(({ intent }) =>
+				result(intent.where.value),
+			);
+			template.mockImplementation((_report, _options, [token]) => ({
+				query: result(token, true),
+				positions: [[0]],
+			}));
+			const orm = createOrm({ adapter, schema: testSchema });
+			for (const value of [2, 4, 7]) await point(orm, value).all();
+			expect(cacheCompile).toHaveBeenCalledTimes(3);
+			expect(template).toHaveBeenCalledTimes(1);
+			expect(bind).not.toHaveBeenCalled();
+			expect(
+				execute.mock.calls.map(([compiled]) => [
+					compiled.sql,
+					compiled.parameters,
+				]),
+			).toEqual(
+				variant === 'constant'
+					? [
+							[sql, [2, 'constant']],
+							[sql, [4, 'constant']],
+							[sql, [7, 'constant']],
+						]
+					: [
+							[sql, [2]],
+							[sql, [4]],
+							[sql, [7]],
+						],
+			);
+			expect(point(orm, 7).dump().meta.compileCache).toEqual({
+				state: 'notReusable',
+				reason: 'mismatch',
+			});
+		}
+	});
+
+	it('attributes fresh warnings even under a silent logger and keeps nested reads separate', async () => {
+		const { adapter, cacheCompile, template, bind } = createSpyAdapter(
+			[],
+			true,
+		);
+		const orm = createOrm({ adapter, schema: testSchema });
+		const compile = cacheCompile.getMockImplementation();
+		cacheCompile.mockImplementation((report) => {
+			if (report.intent.limit === 1) emitWarning('fresh warning', 'runtime');
+			return compile(report);
+		});
+		const noisy = (id) => point(orm, id).limit(1);
+		const nested = [];
+		const log = vi.fn(() => nested.push(point(orm, 88).limit(2).all()));
+		setLogger(silentLogger);
+		try {
+			await noisy(1).all();
+			await noisy(2).all();
+			expect(template).not.toHaveBeenCalled();
+			setLogger({ warn: log });
+			await noisy(3).all();
+			await noisy(4).all();
+			await Promise.all(nested);
+			expect(log.mock.calls).toEqual([['fresh warning'], ['fresh warning']]);
+			expect(point(orm, 90).limit(2).dump().meta.compileCache).toEqual({
+				state: 'stored',
+			});
+			await point(orm, 90).limit(2).all();
+			expect(bind.mock.lastCall?.[1]).toEqual([90]);
+			setLogger(silentLogger);
+			expect(noisy(3).dump().meta.compileCache).toEqual({
+				state: 'notReusable',
+				reason: 'warning',
+			});
+		} finally {
+			resetLogger();
+		}
+	});
+
+	it('evicts the oldest statement when another read publishes during admission', async () => {
+		const sql =
+			'SELECT id FROM users WHERE id = $1 /* statement text with retained charge: ' +
+			'x'.repeat(100) +
+			' */';
+		const fixture = () => {
+			const mock = createSpyAdapter([], true);
+			mock.cacheCompile.mockImplementation(({ intent }) =>
+				projectionlessCompiledQuery(
+					{ sql, parameters: [intent.where.value] },
+					'budget fixture',
+				),
+			);
+			mock.template.mockImplementation((_plan, _options, tokens) => ({
+				query: projectionlessCompiledQuery(
+					{ sql, parameters: tokens },
+					'budget template',
+				),
+				positions: [[0]],
+			}));
+			return mock;
+		};
+		const sample = fixture();
+		const sampleRoot = createOrm({
+			adapter: sample.adapter,
+			schema: testSchema,
+		});
+		const get = (orm, limit) => point(orm, 7).limit(limit);
+		for (const limit of [1, 1, 2, 3]) await get(sampleRoot, limit).all();
+		const inspect = (root) => get(root, 1).ctx.compilation.cache.inspect();
+		const [storedA, seenW, seenR] = inspect(sampleRoot).entries;
+		await get(sampleRoot, 2).all();
+		const storedW = inspect(sampleRoot).entries.at(-1);
+		const maxBytes = storedA.bytes + storedW.bytes;
+		expect(storedA.bytes + seenW.bytes + seenR.bytes).toBeLessThan(maxBytes);
+		const { adapter, cacheCompile } = fixture();
+		const orm = createOrm({
+			adapter,
+			schema: testSchema,
+			compileCache: { maxBytes },
+		});
+		for (const limit of [1, 1, 2]) await get(orm, limit).all();
+		const compile = cacheCompile.getMockImplementation();
+		let nested: Promise<unknown> | undefined;
+		cacheCompile.mockImplementationOnce((report) => {
+			nested = get(orm, 3).all();
+			return compile(report);
+		});
+		await get(orm, 2).all();
+		await nested;
+		expect(inspect(orm)).toEqual({
+			entries: [seenR, storedW],
+			bytes: seenR.bytes + storedW.bytes,
+		});
+		expect(get(orm, 1).dump().meta.compileCache).toEqual({ state: 'new' });
+	});
+
+	it('retains the detached SQL and binding layout across distinct slot values', async () => {
+		const { adapter, bind } = createSpyAdapter([], true);
+		const orm = createOrm({ adapter, schema: testSchema });
+		const values = [
+			'first value',
+			'second value',
+			'third value',
+			'fourth value',
+		];
+		for (const value of values) await point(orm, value).all();
+		const [layout] = bind.mock.calls[0];
+		expect(bind.mock.lastCall?.[0]).toBe(layout);
+		expect(layout).toStrictEqual({
+			sql: 'SELECT id FROM users WHERE id = $1',
+			columnMetadata: undefined,
+			outputKeyMap: undefined,
+			parameterCount: 1,
+			positions: [[0]],
+		});
+		const [{ key }] = point(orm, 7).ctx.compilation.cache.inspect().entries;
+		for (const value of values) expect(key).not.toContain(value);
+	});
+
+	it('keeps dumps neutral for recency and separates explicit limits from first()', async () => {
+		const { adapter, bind } = createSpyAdapter([], true);
+		const orm = createOrm({
+			adapter,
+			schema: testSchema,
+			compileCache: { maxEntries: 2 },
+		});
+		const a = point(orm, 7).limit(7);
+		await a.first();
+		await a.first();
+		expect(a.dump().meta.compileCache).toEqual({ state: 'new' });
+		const limited = a.limit(1);
+		const b = point(orm, 9).limit(2);
+		await b.all();
+		await b.all();
+		expect(limited.dump().meta.compileCache).toEqual({ state: 'stored' });
+		const c = point(orm, 10).limit(3);
+		await c.all();
+		await c.all();
+		expect(limited.dump().meta.compileCache).toEqual({ state: 'new' });
+		await b.all();
+		expect(bind.mock.lastCall?.[1]).toEqual([9]);
+		expect(
+			orm
+				.select('users')
+				.where(and(eq('active', true), inArray('id', [7])))
+				.dump().meta.compileCache,
+		).toEqual({ state: 'bypassed', reason: 'construct' });
+	});
+
+	it('keeps warnings from a nested fresh read visible during template admission', async () => {
+		const { adapter, template, bind } = createSpyAdapter([], true);
+		const orm = createOrm({ adapter, schema: testSchema });
+		const compileTemplate = template.getMockImplementation();
+		const log = vi.fn();
+		let nested: Promise<unknown> | undefined;
+		setLogger({ warn: log });
+		try {
+			template.mockImplementationOnce((...args) => {
+				nested = point(orm, 90).forUpdate().all();
+				point(orm, 91).forUpdate().dump();
+				return compileTemplate(...args);
+			});
+			await point(orm, 1).all();
+			await point(orm, 2).all();
+			await nested;
+			expect(log.mock.calls).toEqual([
+				[expect.stringContaining('outside a transaction')],
+				[expect.stringContaining('outside a transaction')],
+			]);
+			expect(point(orm, 3).dump().meta.compileCache).toEqual({
+				state: 'stored',
+			});
+			await point(orm, 3).all();
+			expect(bind.mock.lastCall?.[1]).toEqual([3]);
+		} finally {
+			resetLogger();
+		}
+	});
+
+	it('preserves independent values for overlapping hits', async () => {
+		const { adapter, execute } = createSpyAdapter([], true);
+		const orm = createOrm({ adapter, schema: testSchema });
+		await point(orm, 1).all();
+		await point(orm, 2).all();
+		let finish: (rows: unknown[]) => void;
+		execute.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					finish = resolve;
+				}),
+		);
+		const first = point(orm, 7).all();
+		try {
+			await point(orm, 9).all();
+			const firstParameters = execute.mock.calls[2]?.[0].parameters;
+			const secondParameters = execute.mock.calls[3]?.[0].parameters;
+			expect(firstParameters).not.toBe(secondParameters);
+			expect(firstParameters).toEqual([7]);
+			expect(secondParameters).toEqual([9]);
+		} finally {
+			finish?.([]);
+			await first;
+		}
+	});
+
+	it('preserves bytes, recency and compile authority on exists and stream', async () => {
+		const { adapter, cacheCompile, template, bind } = createSpyAdapter(
+			[],
+			true,
+		);
+		const orm = createOrm({ adapter, schema: testSchema });
+		const read = point(orm, 1);
+		await read.all();
+		await read.all();
+		const before = read.ctx.compilation.cache.inspect();
+		cacheCompile.mockClear();
+		for (let run = 0; run < 2; run++) {
+			await read.exists();
+			for await (const _ of read.stream()) {
+				/* drain */
+			}
+		}
+		expect(cacheCompile).toHaveBeenCalledTimes(4);
+		expect(adapter.compile).not.toHaveBeenCalled();
+		expect(template).toHaveBeenCalledTimes(1);
+		expect(bind).not.toHaveBeenCalled();
+		expect(read.ctx.compilation.cache.inspect()).toEqual(before);
+	});
+});
 
 // ============================================================================
 // paginate() — withCount variations
@@ -2478,6 +3270,38 @@ describe('count with distinct() helper', () => {
 // ============================================================================
 
 describe('include() with recursive options', () => {
+	it('uses plan-option capabilities for early recursive validation', () => {
+		const treeSchema = schema({
+			categories: {
+				id: { type: 'integer', primaryKey: true },
+				parentId: ref('categories', {
+					nullable: true,
+					roles: { parent: 'parent', children: 'children' },
+				}),
+			},
+		});
+		const { adapter } = createSpyAdapter([], true);
+		adapter.dialectCapabilities = {
+			...POSTGRESQL_CAPABILITIES,
+			supportsRecursiveCTE: false,
+		};
+		const orm = createOrm({ adapter, schema: treeSchema });
+		expect(orm.select('categories').ctx.compilation.compiler).toBeDefined();
+		const include = (builder) =>
+			builder.include('children', {
+				recursive: true,
+				direction: 'descendants',
+			});
+		expect(() => include(orm.select('categories'))).toThrow();
+		expect(() =>
+			include(
+				orm.select('categories').withPlanOptions({
+					dialectCapabilities: POSTGRESQL_CAPABILITIES,
+				}),
+			),
+		).not.toThrow();
+	});
+
 	it('should handle recursive include on self-referential table', async () => {
 		const treeSchema = schema({
 			categories: {

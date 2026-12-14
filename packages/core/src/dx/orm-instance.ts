@@ -17,7 +17,8 @@ import type { PlanOptions } from '../planner.js';
 import type { BatchValuesOptions, BatchValuesRef } from './batch-values.js';
 import { batchValues } from './batch-values.js';
 import { coerceReference, type ReferenceLeaf } from './coerce.js';
-import { CteBuilder } from './cte-builder.js';
+import type { OrmCompilation } from './compile-cache.js';
+import { CteBuilder, withCteSourceModel } from './cte-builder.js';
 import {
 	ExecutionError,
 	InvalidOperationError,
@@ -523,6 +524,7 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 	inTransaction?: boolean,
 	tablesProxy?: object,
 	onObserverError?: ObserverErrorHandler,
+	compilation?: OrmCompilation,
 ): OrmInstanceInternal<DB> {
 	defaultFilters = defaultFilters
 		? copyDefaultFilters(defaultFilters)
@@ -599,6 +601,7 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 		...(onHookError !== undefined ? { onHookError } : {}),
 		...(onObserverError !== undefined ? { onObserverError } : {}),
 		...(inTransaction !== undefined ? { inTransaction } : {}),
+		...(compilation && { compilation }),
 	};
 
 	// Wrap the tables proxy to augment each table access with DDL methods
@@ -625,6 +628,7 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 				inTransaction,
 				tablesProxy,
 				onObserverError,
+				compilation,
 			);
 		},
 		strictMode,
@@ -722,6 +726,7 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 				inTransaction,
 				tablesProxy,
 				onObserverError,
+				compilation,
 			);
 		},
 
@@ -1058,6 +1063,7 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 						true, // inTransaction
 						tablesProxy,
 						onObserverError,
+						compilation,
 					);
 					return fn(txOrm);
 				}, options);
@@ -1106,6 +1112,7 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 						pinnedAdapter.inTransaction,
 						tablesProxy,
 						onObserverError,
+						compilation,
 					);
 					return fn(pinnedOrm);
 				}, options);
@@ -1200,23 +1207,26 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 			name: Name,
 		): CteBuilder<DB, never, false, Name> {
 			return setReadHooks(
-				new CteBuilder<DB, never, false, Name>(
-					name,
-					adapter,
-					schemaName,
-					model,
-					(from) => new QueryBuilderImpl(queryCtx, from, relationHints),
-					[],
-					{
-						insert: (table, cteChain) => {
-							validateIdentifier(table, 'table');
-							return new InsertBuilder({ table, ...mutationOpts, cteChain });
+				withCteSourceModel(
+					new CteBuilder<DB, never, false, Name>(
+						name,
+						adapter,
+						schemaName,
+						model,
+						(from) => new QueryBuilderImpl(queryCtx, from, relationHints),
+						[],
+						{
+							insert: (table, cteChain) => {
+								validateIdentifier(table, 'table');
+								return new InsertBuilder({ table, ...mutationOpts, cteChain });
+							},
+							upsert: (table, cteChain) => {
+								validateIdentifier(table, 'table');
+								return new UpsertBuilder({ table, ...mutationOpts, cteChain });
+							},
 						},
-						upsert: (table, cteChain) => {
-							validateIdentifier(table, 'table');
-							return new UpsertBuilder({ table, ...mutationOpts, cteChain });
-						},
-					},
+					),
+					compilation?.sourceModel,
 				),
 				queryCtx,
 			);

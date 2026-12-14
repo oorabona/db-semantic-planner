@@ -10,6 +10,7 @@ import {
 	ref,
 	schema,
 } from '@dbsp/core';
+import { observeCompileCache } from '@dbsp/core/internal';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createPgAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
 import {
@@ -113,6 +114,43 @@ describe('#310 bigint js read type e2e', () => {
 		expect(
 			included[0]?.readings.map((reading) => reading.observedAt),
 		).toContain(WRITTEN_BIGINT);
+	});
+
+	it('decodes an opted-in bigint on a compiled read hit', async () => {
+		const adapter = await getTestAdapter();
+		const orm = createOrm({ schema: bigintReadSchema, adapter }).withSchema(
+			SCHEMA,
+		);
+		const read = (scope: typeof orm, id: number) =>
+			scope
+				.select('readings')
+				.columns(['id', 'observedAt'])
+				.where(eq('id', id));
+		expect(await read(orm, 1).all()).toEqual([
+			{ id: 1, observedAt: WRITTEN_BIGINT },
+		]);
+		expect(await read(orm, 999).all()).toEqual([]);
+		const counts = observeCompileCache();
+		const hits = counts.hits;
+		const rollback = new Error('test rollback');
+		await expect(
+			orm.transaction(async (tx) => {
+				await tx.raw(
+					`UPDATE ${SCHEMA}.readings SET observed_at = $1 WHERE id = $2`,
+					[WRITTEN_BIGINT + 1n, 1],
+				);
+				expect(await read(tx, 1).all()).toEqual([
+					{ id: 1, observedAt: WRITTEN_BIGINT + 1n },
+				]);
+				throw rollback;
+			}),
+		).rejects.toBe(rollback);
+		await orm.withPinnedConnection(async (pinned) => {
+			expect(await read(pinned, 1).all()).toEqual([
+				{ id: 1, observedAt: WRITTEN_BIGINT },
+			]);
+		});
+		expect(counts.hits - hits).toBe(2);
 	});
 
 	it('keeps the bigint read type of a column referenced through chained CTEs', async () => {

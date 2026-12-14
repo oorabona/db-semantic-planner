@@ -176,6 +176,17 @@ type CteChainContext = {
 	readonly mutate: CteMutationFactory | undefined;
 };
 
+const cteSourceModels = new WeakMap<object, ModelIR>();
+
+/** Preserve the caller's model identity without changing CteBuilder's public constructor. */
+export function withCteSourceModel<T extends object>(
+	builder: T,
+	model: ModelIR | undefined,
+): T {
+	if (model) cteSourceModels.set(builder, model);
+	return builder;
+}
+
 const CLOSING_MUTATION_REASON =
 	'withCte().query() callback must return a query builder, or db.insert()/db.upsert() reading a CTE of the chain with from(name)';
 
@@ -325,14 +336,17 @@ export class CteBuilder<
 		if (declarations.some((declaration) => declaration.name === name))
 			refuse(`CTE '${name}' is already defined in this WITH`);
 		return setReadHooks(
-			new CteBuilder(
-				name,
-				this.context.adapter,
-				this.context.schemaName,
-				this.context.model,
-				this.context.select,
-				declarations,
-				this.context.mutate,
+			withCteSourceModel(
+				new CteBuilder(
+					name,
+					this.context.adapter,
+					this.context.schemaName,
+					this.context.model,
+					this.context.select,
+					declarations,
+					this.context.mutate,
+				),
+				cteSourceModels.get(this),
 			),
 			readHooksOf(this),
 		);
@@ -464,7 +478,8 @@ export class CteBuilder<
 			refuse(reason);
 		if (
 			this.context.model !== undefined &&
-			value.ctx.model !== this.context.model
+			(value.ctx.compilation?.sourceModel ?? value.ctx.model) !==
+				(cteSourceModels.get(this) ?? this.context.model)
 		)
 			refuse(FOREIGN_MODEL_REASON);
 		return value as QueryBuilderImpl<unknown>;

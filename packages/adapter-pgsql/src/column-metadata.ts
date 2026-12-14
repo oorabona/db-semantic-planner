@@ -280,15 +280,7 @@ function findColumnByDbName(
 }
 
 function pgReturnedIdentifier(identifier: string): string {
-	let result = '';
-	let byteLength = 0;
-	for (const character of identifier) {
-		const width = Buffer.byteLength(character, 'utf8');
-		if (byteLength + width > 63) break;
-		result += character;
-		byteLength += width;
-	}
-	return result;
+	return truncateIdentifier(identifier, 63);
 }
 
 function resolveQualifiedColumn(
@@ -650,15 +642,23 @@ export function truncateIdentifier(
 	identifier: string,
 	maxBytes: number,
 ): string {
-	let result = '';
 	let byteLength = 0;
-	for (const character of identifier) {
-		const characterBytes = new TextEncoder().encode(character).length;
-		if (byteLength + characterBytes > maxBytes) break;
-		result += character;
-		byteLength += characterBytes;
+	for (let cursor = 0; cursor < identifier.length; ) {
+		const codePoint = identifier.codePointAt(cursor)!;
+		// UTF-8 also uses three bytes for an unpaired surrogate's replacement character.
+		const width =
+			codePoint < 0x80
+				? 1
+				: codePoint < 0x800
+					? 2
+					: codePoint < 0x10000
+						? 3
+						: 4;
+		byteLength += width;
+		if (byteLength > maxBytes) return identifier.slice(0, cursor);
+		cursor += width === 4 ? 2 : 1;
 	}
-	return result;
+	return identifier;
 }
 
 function targetListForAst(ast: Node): readonly unknown[] | undefined {

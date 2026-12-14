@@ -838,6 +838,24 @@ app.get('/health/ready', async (req, res) => {
 
 ## Performance Tuning
 
+### Compiled read cache
+
+`createOrm` enables compiled read caching by default. Eligible fluent reads reuse compiled SQL and the metadata needed to decode rows. Each call binds its own parameters, and results always come from the database. A shape is considered for reuse after two successful fresh compilations.
+
+Eligible reads select declared columns, optionally join a relation of the root table, and use simple ordering, limits or offsets. Comparisons accept strings, numbers and bigints. Typed `any()` accepts a dense array of strings, numbers, bigints, booleans or nulls. Logical combinations and null predicates are also eligible. Includes, grouping, aggregate projections, locks, subqueries, raw expressions, `param()` wrappers retained in the intent, streaming, NQL and mutations compile fresh. `any()` unwraps `param()` elements before building its intent.
+
+Pass `compileCache: false` to compile each read, or supply limits in `compileCache`. Each root ORM keeps its own cache, shared with ORMs derived from it.
+
+| Limit | Default | Scope |
+| --- | ---: | --- |
+| `maxEntries` | 500 | Total tracked shapes |
+| `maxBytes` | 4,194,304 | Total charged bytes |
+| `maxEntryBytes` | 65,536 | Charged bytes per shape |
+
+The byte charge covers retained SQL, shape keys, read metadata and parameter positions. Heap usage also includes JavaScript object overhead and shared model snapshots. The cache evicts least-recently-used entries to stay within its limits.
+
+`dump().meta.compileCache` reports `new`, `seen`, `stored`, `notReusable` or `bypassed` for the dumped read shape without changing the cache. Bypass reasons include `model` or `adapter` when capture fails, `hooks`, `defaultFilters`, `planOptions`, an unsupported `construct` or `value`, and `size`. A shape considered for reuse can be rejected with `warning`, `error`, `refused`, `mismatch` or `size`.
+
 ### Include Strategy Selection
 
 For non-recursive includes, the planner resolves explicit `include.join`, then the relation `includeStrategy` hint, then an applicable `defaultIncludeStrategy`, then query shape. Explicit join refuses conflicting `json_agg`, `lateral`, or `cte` hints; a default only fills the gap.

@@ -21,6 +21,84 @@ const testSchema = schema({
 	},
 });
 
+describe('compileCache limits', () => {
+	it('rejects an invalid bound without reading accessors or proxies', () => {
+		const create = (compileCache: unknown) =>
+			createOrm({
+				adapter: createMockAdapter(),
+				schema: testSchema,
+				compileCache: compileCache as never,
+			});
+		let effects = 0;
+		const accessor = {
+			get maxBytes() {
+				effects++;
+				return 1;
+			},
+		};
+		const proxy = new Proxy(
+			{},
+			{
+				ownKeys() {
+					effects++;
+					return [];
+				},
+				getPrototypeOf() {
+					effects++;
+					return null;
+				},
+				getOwnPropertyDescriptor() {
+					effects++;
+					return undefined;
+				},
+				get() {
+					effects++;
+					return undefined;
+				},
+				has() {
+					effects++;
+					return false;
+				},
+			},
+		);
+		for (const value of [
+			{ maxEntries: 0 },
+			{ maxEntries: 1.5 },
+			{ maxEntries: NaN },
+			{ maxEntries: '10' },
+			{ maxBytes: 0 },
+			{ maxBytes: '1' },
+			{ maxBytes: 2 ** 53 },
+			{ maxEntryBytes: 1.5 },
+			{ maxEntryBytes: -1 },
+			null,
+			{ maxEntries: 5, extra: 1 },
+			{ maxSize: 1 },
+			'yes',
+			Object.create({ maxBytes: 1 }),
+			proxy,
+			accessor,
+		]) {
+			let error: unknown;
+			try {
+				create(value);
+			} catch (caught) {
+				error = caught;
+			}
+			expect(error).toBeInstanceOf(TypeError);
+			expect((error as Error).message).toContain('compileCache');
+		}
+		expect(effects).toBe(0);
+		for (const value of [
+			{},
+			{ maxBytes: undefined },
+			{ maxBytes: 1, maxEntryBytes: 65_536, maxEntries: 1 },
+		]) {
+			expect(() => create(value)).not.toThrow();
+		}
+	});
+});
+
 describe('NQL-ALIGN Block 3: Global ORM Options', () => {
 	describe('options acceptance', () => {
 		it('should accept maxDepth option in createOrm', () => {

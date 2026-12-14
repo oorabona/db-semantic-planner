@@ -10,6 +10,7 @@
  */
 
 import type { Node } from '@pgsql/types';
+import { recordTemplateParameter } from '../../compiler-template.js';
 import { mapModelIRTypeToPgBase } from '../../compiler-utils.js';
 import { createParamRef, createTypeCastParamRef } from '../../param-ref.js';
 import type { CompilerState } from '../types.js';
@@ -54,6 +55,8 @@ export function compileAny(
 ): Node {
 	// Register the array as a single parameter
 	state.paramIndex++;
+	if (columnType || abstractBase)
+		recordTemplateParameter(values, state.parameters.length);
 	state.parameters.push(values);
 
 	let typedParam: Node;

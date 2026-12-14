@@ -19,7 +19,6 @@ import type { ModelIR } from '../model-ir.js';
 import type { PlanOptions, PlanReport } from '../planner.js';
 import {
 	AmbiguousPlanError,
-	plan,
 	planInScope,
 	validateIncludeStrategy,
 } from '../planner.js';
@@ -39,6 +38,9 @@ import {
 	toSubqueryExpression,
 } from './coerce.js';
 import { isRelationPathColumn } from './column-utils.js';
+import type { CompileCacheReport } from './compile-cache.js';
+import { readShape } from './compile-cache-key.js';
+import { cacheCounters } from './compile-cache-observation.js';
 import {
 	AmbiguousRelationError,
 	ExecutionError,
@@ -77,7 +79,7 @@ import {
 	validateRecursiveInclude,
 } from './include-intent.js';
 import { validateLimit } from './limit-validation.js';
-import { emitWarning } from './logger.js';
+import { emitWarning, isolateCompileWarnings } from './logger.js';
 import type { WhereFilter } from './object-filter.js';
 import * as paginationImpl from './pagination-impl.js';
 import type { QueryBuilderContext } from './query-builder-context.js';
@@ -187,6 +189,9 @@ export class QueryBuilderImpl<TResult = unknown>
 		relation: string,
 		options?: IncludeOptionsWithRecursive,
 	): QueryBuilder<TResult> {
+		const capabilities =
+			this.ctx.planOptionsOverride?.dialectCapabilities ??
+			this.ctx.dialectCapabilities;
 		// Runtime callers may still pass an obsolete strategy outside the typed API.
 		const validateOptions = (value: unknown): void => {
 			if (!value || typeof value !== 'object') return;
@@ -195,7 +200,7 @@ export class QueryBuilderImpl<TResult = unknown>
 				typeof value.strategy === 'string' &&
 				value.strategy !== 'flat'
 			) {
-				validateIncludeStrategy(value.strategy, this.ctx.dialectCapabilities);
+				validateIncludeStrategy(value.strategy, capabilities);
 			}
 			if ('include' in value && Array.isArray(value.include)) {
 				for (const nested of value.include) validateOptions(nested);
@@ -206,7 +211,13 @@ export class QueryBuilderImpl<TResult = unknown>
 
 		// Validate recursive includes (DX-017)
 		if (isRecursiveIncludeOptions(options)) {
-			validateRecursiveInclude(this.ctx.model, this.from, relation, options);
+			validateRecursiveInclude(
+				this.ctx.model,
+				this.from,
+				relation,
+				options,
+				capabilities,
+			);
 			// DX-017: No longer store separately - let includeOptionsToIntent handle conversion
 		}
 
@@ -784,12 +795,17 @@ export class QueryBuilderImpl<TResult = unknown>
 	private planWith(
 		classifySource: SourceClassifier | undefined,
 		warnOnLock = false,
+		builtIntent?: QueryIntent,
 	): PlanReport {
 		const localRoot =
 			classifySource !== undefined &&
 			(this.batchValuesSource !== undefined ||
 				classifySource(this.from) === 'local');
-		const intent = this.buildIntent(!localRoot);
+		const intent = builtIntent ?? this.buildIntent(!localRoot);
+		if (this.ctx.compilation?.compiler) {
+			const counters = cacheCounters();
+			if (counters) counters.plans++;
+		}
 
 		// E15: Warn when lock is used outside a transaction context
 		if (warnOnLock && intent.lock && !this.ctx.inTransaction) {
@@ -813,11 +829,10 @@ export class QueryBuilderImpl<TResult = unknown>
 		});
 
 		try {
-			return classifySource
-				? planInScope(intentWithHints, this.ctx.model, planOptions, {
-						classifySource,
-					})
-				: plan(intentWithHints, this.ctx.model, planOptions);
+			return planInScope(intentWithHints, this.ctx.model, planOptions, {
+				classifySource,
+				useIssuerModels: !!this.ctx.compilation?.compiler,
+			});
 		} catch (error) {
 			if (error instanceof AmbiguousPlanError) {
 				return this.handleAmbiguity(error, intentWithHints, planOptions);
@@ -826,33 +841,97 @@ export class QueryBuilderImpl<TResult = unknown>
 		}
 	}
 
-	async all(): Promise<TResult[]> {
-		const adapter = this.getConfiguredAdapter();
+	private cacheBypass():
+		| Extract<CompileCacheReport, { state: 'bypassed' }>['reason']
+		| undefined {
+		const compilation = this.ctx.compilation;
+		if (compilation?.bypass) return compilation.bypass;
+		if (!compilation?.cache) return;
+		const hooks = this.ctx.hookStore;
+		if (
+			hooks &&
+			(hooks.beforeQuery.length ||
+				hooks.afterQueryObservers.length ||
+				hooks.afterQuery.length ||
+				hooks.beforeMutation.length ||
+				hooks.afterMutationObservers.length ||
+				hooks.afterMutation.length ||
+				hooks.onError.length)
+		)
+			return 'hooks';
+		if (this.ctx.defaultFilters) return 'defaultFilters';
+		if (this.ctx.planOptionsOverride) return 'planOptions';
+		if (this.recursiveIncludes.length || this.batchValuesSource)
+			return 'construct';
+		return undefined;
+	}
 
-		// E17b: Hook-aware execution path
-		if (this.ctx.hookStore && hasHooks(this.ctx.hookStore)) {
-			return this.executeWithHooks(adapter, 'all');
+	private compileAll(adapter: Adapter) {
+		const compileOptions = this.compileOptions();
+
+		const compilation = this.ctx.compilation;
+		const cache = compilation?.cache;
+		const compiler = compilation?.compiler;
+		const candidate =
+			cache && compiler && !this.cacheBypass() ? this.buildIntent() : undefined;
+		const shape =
+			candidate &&
+			cache &&
+			compiler &&
+			readShape(
+				candidate,
+				this.ctx.model,
+				this.getEffectiveStrictMode(),
+				compiler.scope(compileOptions),
+				cache.keyLimit,
+			);
+		const planRead = (intent: QueryIntent) =>
+			this.planWith(undefined, true, intent);
+		const compile = (report: PlanReport) =>
+			adapter.compile(report, compileOptions);
+		if (shape && typeof shape !== 'string' && cache && compiler && candidate) {
+			return cache.read(
+				shape,
+				candidate,
+				compiler,
+				compileOptions,
+				planRead,
+				compile,
+			);
 		}
+		const report = candidate ? planRead(candidate) : this.plan();
+		return { report, query: compile(report) };
+	}
 
-		// Fast path: no hooks — existing behavior, zero overhead
-		const planReport = this.plan();
-
-		// Build compile options with exactOptionalPropertyTypes compliance
-		const compileOptions: {
-			schemaName?: string;
-			model: ModelIR;
-		} = { model: this.ctx.model };
+	private compileOptions(): {
+		schemaName?: string;
+		model: ModelIR;
+	} {
+		const compileOptions: { schemaName?: string; model: ModelIR } = {
+			model: this.ctx.model,
+		};
 		if (this.ctx.schemaName !== undefined) {
 			compileOptions.schemaName = this.ctx.schemaName;
 		}
+		return compileOptions;
+	}
 
-		// Compile the complete SELECT, including its SQL-based includes
-		const compiled = adapter.compile(planReport, compileOptions);
+	async all(): Promise<TResult[]> {
+		const adapter = this.getConfiguredAdapter();
+		if (this.ctx.hookStore && hasHooks(this.ctx.hookStore)) {
+			return isolateCompileWarnings(() =>
+				this.executeWithHooks(adapter, 'all'),
+			);
+		}
+		const { report: planReport, query: compiled } = isolateCompileWarnings(() =>
+			this.compileAll(adapter),
+		);
 		const mainResults = (await executeCompiledQuery(
 			adapter,
 			compiled,
 			'all()',
 		)) as TResult[];
+		if (!planReport) return mainResults;
 
 		// Create hydrator for result transformation (AUD-005)
 		const hydrator = new ResultHydrator<TResult>(
@@ -991,17 +1070,38 @@ export class QueryBuilderImpl<TResult = unknown>
 	}
 
 	dump(meta?: DumpMetaInput): Dump {
-		const adapter = this.getConfiguredAdapter();
-		const planReport = this.plan();
+		return isolateCompileWarnings(() => this.compileDump(meta));
+	}
 
-		// Build compile options with exactOptionalPropertyTypes compliance
-		const compileOptions: {
-			schemaName?: string;
-			model: ModelIR;
-		} = { model: this.ctx.model };
-		if (this.ctx.schemaName !== undefined) {
-			compileOptions.schemaName = this.ctx.schemaName;
+	private compileDump(meta: DumpMetaInput | undefined): Dump {
+		const adapter = this.getConfiguredAdapter();
+		const compileOptions = this.compileOptions();
+		const compilation = this.ctx.compilation;
+		const bypass = this.cacheBypass();
+		const cache = compilation?.cache;
+		const compiler = compilation?.compiler;
+		const intent =
+			cache && compiler && !bypass ? this.buildIntent() : undefined;
+		let compileCache: CompileCacheReport | undefined = bypass && {
+			state: 'bypassed',
+			reason: bypass,
+		};
+		if (intent && cache && compiler) {
+			const shape = readShape(
+				intent,
+				this.ctx.model,
+				this.getEffectiveStrictMode(),
+				compiler.scope(compileOptions),
+				cache.keyLimit,
+			);
+			compileCache =
+				typeof shape === 'string'
+					? { state: 'bypassed', reason: shape }
+					: cache.report(shape.key);
 		}
+		const planReport = intent
+			? this.planWith(undefined, true, intent)
+			: this.plan();
 
 		const compiled = adapter.compile(planReport, compileOptions);
 
@@ -1024,11 +1124,14 @@ export class QueryBuilderImpl<TResult = unknown>
 				meta: {
 					...dump.meta,
 					schema: this.ctx.schemaName,
+					...(compileCache && { compileCache }),
 				},
 			};
 		}
 
-		return dump;
+		return compileCache
+			? { ...dump, meta: { ...dump.meta, compileCache } }
+			: dump;
 	}
 
 	async exists(): Promise<boolean> {
@@ -1614,7 +1717,9 @@ export class QueryBuilderImpl<TResult = unknown>
 	): PlanReport {
 		planOptions = this.withDefaultFilterPlanOptions(planOptions);
 		try {
-			return plan(intent, this.ctx.model, planOptions);
+			return planInScope(intent, this.ctx.model, planOptions, {
+				useIssuerModels: !!this.ctx.compilation?.compiler,
+			});
 		} catch (error) {
 			if (error instanceof AmbiguousPlanError) {
 				return this.handleAmbiguity(error, intent, planOptions);
@@ -1657,7 +1762,9 @@ export class QueryBuilderImpl<TResult = unknown>
 		};
 
 		// Re-plan with disambiguation
-		const result = plan(intent, this.ctx.model, planOptions);
+		const result = planInScope(intent, this.ctx.model, planOptions, {
+			useIssuerModels: !!this.ctx.compilation?.compiler,
+		});
 
 		// Add warning about automatic disambiguation.
 		// The chosen relation is the alphabetically-first name (deterministic
