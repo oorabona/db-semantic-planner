@@ -5,8 +5,7 @@
  * 1. Explicit indexes defined on each table
  * 2. Auto-generated indexes for FK columns (when fkAutoIndex=true)
  *
- * Auto-indexes are only generated for single-column FKs that do not already
- * have an explicit index, following PostgreSQL best practices for JOIN performance.
+ * Auto-indexes are generated for single-column FKs without a covering key.
  *
  * @module ddl/phases/indexes
  */

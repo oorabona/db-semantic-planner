@@ -8,6 +8,7 @@ import {
 	createPgPhysicalModel,
 	createPgTransitionRunPersister,
 	DBSP_LEDGER_MARKER_TABLE,
+	generateDDL,
 	PG_LEDGER_SHAPE_VERSION,
 	type PgApplicationStepTx,
 	readPgLedgerAddressChain,
@@ -3663,6 +3664,81 @@ describe('convergePg', () => {
 		).rejects.toMatchObject({ refusal: 'adoption-refused' });
 	});
 
+	it('converges a partial FK index alongside a distinct full lookup index', async () => {
+		const pool = await getTestPool();
+		const target = `${schema}_partial_fk`;
+		await createSchema(target);
+		try {
+			const desired = model([
+				table('parents', false),
+				{
+					...table('children'),
+					columns: [
+						...table('children').columns,
+						{ name: 'parent_id', type: 'integer', nullable: false },
+					],
+					foreignKeys: [
+						{
+							columns: ['parent_id'],
+							references: { table: 'parents', columns: ['id'] },
+						},
+					],
+					indexes: [
+						{
+							name: 'idx_children_parent_id',
+							columns: ['parent_id'],
+							where: 'nickname IS NOT NULL',
+						},
+					],
+				},
+			]);
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				model: desired,
+				schema: target,
+			});
+			expect(generateDDL(physical)).toEqual([
+				`CREATE TABLE "${target}"."parents" (\n  "id" INTEGER NOT NULL,\n  CONSTRAINT "pk_parents" PRIMARY KEY ("id")\n);`,
+				`CREATE TABLE "${target}"."children" (\n  "id" INTEGER NOT NULL,\n  "nickname" VARCHAR(255),\n  "parent_id" INTEGER NOT NULL,\n  CONSTRAINT "pk_children" PRIMARY KEY ("id")\n);`,
+				`ALTER TABLE "${target}"."children" ADD CONSTRAINT "fk_children_parent_id" FOREIGN KEY ("parent_id") REFERENCES "${target}"."parents" ("id");`,
+				`CREATE INDEX "idx_children_parent_id" ON "${target}"."children" ("parent_id") WHERE nickname IS NOT NULL;`,
+				`CREATE INDEX "idx_children_parent_id_fk" ON "${target}"."children" ("parent_id");`,
+			]);
+			await expect(
+				convergePhysicalPg(pool, physical, { initialize: 'pristine' }),
+			).resolves.toMatchObject({ kind: 'applied' });
+
+			const lookupIndexes = () =>
+				pool.query(
+					"SELECT indexname, indexdef, to_regclass(format('%I.%I', schemaname, indexname))::oid AS oid FROM pg_catalog.pg_indexes WHERE schemaname = $1 AND tablename = 'children' AND indexname LIKE 'idx_%' ORDER BY indexname",
+					[target],
+				);
+			const before = (await lookupIndexes()).rows;
+			expect(
+				before.map(({ indexname, indexdef }) => ({ indexname, indexdef })),
+			).toEqual([
+				{
+					indexname: 'idx_children_parent_id',
+					indexdef: `CREATE INDEX idx_children_parent_id ON ${target}.children USING btree (parent_id) WHERE (nickname IS NOT NULL)`,
+				},
+				{
+					indexname: 'idx_children_parent_id_fk',
+					indexdef: `CREATE INDEX idx_children_parent_id_fk ON ${target}.children USING btree (parent_id)`,
+				},
+			]);
+			await expect(
+				convergePhysicalPg(pool, physical, { mode: 'check' }),
+			).resolves.toEqual({ kind: 'no-drift' });
+			await expect(convergePhysicalPg(pool, physical)).resolves.toEqual({
+				kind: 'no-drift',
+				applied: [],
+			});
+			expect((await lookupIndexes()).rows).toEqual(before);
+		} finally {
+			await dropSchema(target);
+		}
+	});
+
 	it('converges a fresh single-column FK with its carried automatic index and rechecks cleanly', async () => {
 		const pool = await getTestPool();
 		const desired = model([
@@ -3705,6 +3781,76 @@ describe('convergePg', () => {
 		await expect(
 			convergePhysicalPg(pool, physical, { mode: 'check' }),
 		).resolves.toEqual({ kind: 'no-drift' });
+	});
+
+	it('adds an unnamed partial FK index while preserving the original automatic index', async () => {
+		const pool = await getTestPool();
+		const target = `${schema}_partial_fk_added`;
+		await createSchema(target);
+		try {
+			const parent = table('parents', false);
+			const child: TableIR = {
+				...table('children'),
+				columns: [
+					...table('children').columns,
+					{ name: 'parent_id', type: 'integer', nullable: false },
+				],
+				foreignKeys: [
+					{
+						columns: ['parent_id'],
+						references: { table: 'parents', columns: ['id'] },
+					},
+				],
+			};
+			const physical = (definition: TableIR) =>
+				createPgPhysicalModel({
+					mode: 'logical',
+					model: model([parent, definition]),
+					schema: target,
+				});
+			await convergePhysicalPg(pool, physical(child), {
+				initialize: 'pristine',
+			});
+			const indexes = async () =>
+				(
+					await pool.query(
+						"SELECT indexname, indexdef, to_regclass(format('%I.%I', schemaname, indexname))::oid AS oid FROM pg_catalog.pg_indexes WHERE schemaname = $1 AND tablename = 'children' AND indexname LIKE 'idx_%' ORDER BY indexname",
+						[target],
+					)
+				).rows;
+			const before = await indexes();
+			expect(before).toEqual([
+				{
+					indexname: 'idx_children_parent_id',
+					indexdef: `CREATE INDEX idx_children_parent_id ON ${target}.children USING btree (parent_id)`,
+					oid: expect.any(Number),
+				},
+			]);
+			const desired = physical({
+				...child,
+				indexes: [{ columns: ['parent_id'], where: 'nickname IS NOT NULL' }],
+			});
+			await expect(
+				convergePhysicalPg(pool, desired, {
+					existingTableIndexes: 'build-in-transaction',
+				}),
+			).resolves.toMatchObject({
+				kind: 'applied',
+			});
+			expect(await indexes()).toEqual([
+				...before,
+				{
+					indexname: 'idx_children_parent_id_declared',
+					indexdef: `CREATE INDEX idx_children_parent_id_declared ON ${target}.children USING btree (parent_id) WHERE (nickname IS NOT NULL)`,
+					oid: expect.any(Number),
+				},
+			]);
+			await expect(
+				convergePhysicalPg(pool, desired, { mode: 'check' }),
+			).resolves.toEqual({ kind: 'no-drift' });
+		} finally {
+			await dropSchema(target);
+		}
 	});
 
 	it('adopts a physical snapshot with catalog primary-key and CHECK names without renaming either', async () => {

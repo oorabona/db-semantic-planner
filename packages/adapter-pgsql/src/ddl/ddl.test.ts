@@ -725,7 +725,7 @@ describe('DDL Generator', () => {
 			expect(autoIndex).toContain('ON "posts" ("user_id")');
 		});
 
-		it('does not add an auto-index when an FK column has a partial index', () => {
+		it('adds a full FK lookup index alongside a distinct named partial index', () => {
 			const schema = {
 				tables: new Map([
 					[
@@ -774,6 +774,7 @@ describe('DDL Generator', () => {
 				'CREATE TABLE "orders" (\n  "id" INTEGER NOT NULL,\n  "user_id" INTEGER NOT NULL,\n  "deleted_at" TIMESTAMPTZ,\n  CONSTRAINT "pk_orders" PRIMARY KEY ("id")\n);',
 				'ALTER TABLE "orders" ADD CONSTRAINT "fk_orders_user_id" FOREIGN KEY ("user_id") REFERENCES "users" ("id");',
 				'CREATE INDEX "idx_orders_user_id_active" ON "orders" ("user_id") WHERE deleted_at IS NULL;',
+				'CREATE INDEX "idx_orders_user_id" ON "orders" ("user_id");',
 			]);
 		});
 
@@ -797,8 +798,8 @@ describe('DDL Generator', () => {
 				},
 			],
 		] satisfies readonly [string, IndexIR][])(
-			'does not generate an FK auto-index after a declared %s',
-			(description, declaredIndex) => {
+			'generates a distinct FK lookup index after a declared %s',
+			(description: string, declaredIndex: IndexIR) => {
 				const users: TableIR = {
 					name: 'users',
 					columns: [{ name: 'id', type: 'integer', nullable: false }],
@@ -833,13 +834,17 @@ describe('DDL Generator', () => {
 					statement.startsWith('CREATE INDEX'),
 				);
 
-				expect(indexStatements, description).toHaveLength(1);
-				expect(
-					indexStatements.some((statement) =>
-						statement.includes('CREATE INDEX "idx_posts_user_id"'),
-					),
-				).toBe(true);
-				expect(indexStatements[0]).toContain('"idx_posts_user_id"');
+				expect(indexStatements, description).toHaveLength(2);
+				const [declared, automatic] =
+					declaredIndex.name === undefined
+						? ['idx_posts_user_id_declared', 'idx_posts_user_id']
+						: ['idx_posts_user_id', 'idx_posts_user_id_fk'];
+				expect(indexStatements[0]).toContain(
+					`CREATE INDEX "${declared}" ON "posts"`,
+				);
+				expect(indexStatements[1]).toBe(
+					`CREATE INDEX "${automatic}" ON "posts" ("user_id");`,
+				);
 			},
 		);
 

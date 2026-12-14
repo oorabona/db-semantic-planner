@@ -1396,12 +1396,10 @@ function compareIndexes(
 	changes: SchemaChange[],
 	indexMatches: { table: string; declared: IndexIR; live: IndexIR }[],
 ): void {
-	// Build the set of FK auto-index keys using the pre-#830 emission rule.
-	// These indexes are managed automatically — they should never trigger index
-	// diffs, including when a PK or leading composite key now covers the FK.
-	// These declared indexes still stay in schemaIdxMap below. This set only keeps an
-	// existing FK auto-index from being dropped before the requested index reaches
-	// the emitter and fails loudly.
+	// Protect physical automatic FK indexes and keep the pre-#830 exemption
+	// for declarations whose PK or leading composite key now covers the FK.
+	// The separate exemption for unemittable declarations keeps an existing FK
+	// index in place while the requested index reaches the emitter and fails.
 	const declaredUnemittableFkIndexCols = new Set(
 		schema.indexes.flatMap((idx) =>
 			idx.columns.length === 1 && isUnemittableFkIndex(schema.name, idx)
@@ -1423,7 +1421,8 @@ function compareIndexes(
 			return (
 				fk.columns.length === 1 &&
 				fkCol !== undefined &&
-				!hasDeclaredSingleColumnFkIndex(schema, fkCol)
+				(fk.autoIndexName !== undefined ||
+					!hasDeclaredSingleColumnFkIndex(schema, fkCol))
 			);
 		}),
 	);

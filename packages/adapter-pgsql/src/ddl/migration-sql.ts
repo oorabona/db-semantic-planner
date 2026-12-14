@@ -191,10 +191,18 @@ function requiredAutoFkIndexName(
 ): string {
 	const carried = table.foreignKeys[foreignKeyIndex]?.autoIndexName;
 	if (carried !== undefined) return carried;
+	// Raw diffs render each declared index independently under its default
+	// name. Reserve those names when allocating the automatic index.
 	const physical = createPgPhysicalModel({
 		mode: 'logical',
 		schema: schemaName ?? 'public',
-		model: physicalizeNameTable(table),
+		model: physicalizeNameTable({
+			...table,
+			indexes: table.indexes.map((index) => ({
+				...index,
+				name: requiredPhysicalIndexName(index, table.name, schemaName),
+			})),
+		}),
 	});
 	const name = physical.model.getTable(table.name)?.foreignKeys[foreignKeyIndex]
 		?.autoIndexName;
@@ -700,8 +708,7 @@ export function generateMigrationSQL(
 	}
 	assertSchemaName(scope, schemaName, MIGRATION_SCHEMA_SCOPE_SUBJECT);
 
-	// FK auto-indexes for new tables (single-column FKs without a declared
-	// single-column index or another covering declared key)
+	// FK auto-indexes for new tables with a single-column FK and no covering key.
 	if (options?.fkAutoIndex !== false) {
 		for (const spec of collectFkAutoIndexSpecs(
 			changes,
