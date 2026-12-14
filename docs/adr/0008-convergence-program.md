@@ -137,6 +137,14 @@ application should not run as.
    (operator decision 2026-09-30). It only regrouped what `(pool, model, options)` already carries and
    would have cost a deprecation path on a published API. It is reconsidered if a consumer needs to load
    a program as one value, for example `dbsp migrate` loading declared steps from a module.
+   Reconsidered and dropped again (operator decision 2026-12-14). Since ADR 0009 the published call
+   takes its schema and naming from the `PgPhysicalModel` alone, and its option types no longer carry
+   `schema`, `dbCasing` or the internal seams, so the composition would have regrouped the same five
+   options. The two defects it was meant to remove are fixed on the existing signature: a caller holding
+   apply-or-check options calls `convergePg` without a cast and gets the union result (#1362), and an
+   options object carrying an own key outside the published option types is refused `invalid-options`
+   before connecting instead of being ignored (#1358, a breaking change for a typed caller that passes a
+   composed object carrying an extra key).
 
 ## Consequences
 
