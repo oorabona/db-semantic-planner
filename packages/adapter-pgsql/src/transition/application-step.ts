@@ -122,6 +122,8 @@ export type PgPlannedApplicationStep =
 	  };
 
 export class PgApplicationStepError extends Error {
+	readonly callbackFailure: boolean;
+
 	constructor(
 		readonly refusal:
 			| 'application-step-changed'
@@ -129,10 +131,11 @@ export class PgApplicationStepError extends Error {
 			| 'recovery-required',
 		readonly stepId: string,
 		detail: string,
-		options?: ErrorOptions,
+		options?: ErrorOptions & { readonly callbackFailure?: true },
 	) {
 		super(detail, options);
 		this.name = 'PgApplicationStepError';
+		this.callbackFailure = options?.callbackFailure === true;
 	}
 }
 
@@ -520,6 +523,7 @@ export function createPgApplicationStepTx(
 
 async function withPgApplicationStepTx<T>(
 	client: PoolClient,
+	stepId: string,
 	callback: (tx: PgApplicationStepTx) => Promise<T> | T,
 	onCallback?: () => void,
 ): Promise<T> {
@@ -527,6 +531,13 @@ async function withPgApplicationStepTx<T>(
 	try {
 		onCallback?.();
 		return await callback(tx);
+	} catch (error) {
+		throw new PgApplicationStepError(
+			'application-step-failed',
+			stepId,
+			error instanceof Error ? error.message : String(error),
+			{ cause: error, callbackFailure: true },
+		);
 	} finally {
 		tx.revoke();
 	}
@@ -639,20 +650,12 @@ async function inspectPgApplicationStep(
 	owned: PgApplicationStepOwnedState,
 	onCallback?: () => void,
 ): Promise<'healthy' | 'unhealthy'> {
-	let status: unknown;
-	try {
-		status = await withPgApplicationStepTx(
-			client,
-			(tx) => step.inspect(tx, owned),
-			onCallback,
-		);
-	} catch (error) {
-		throw new PgApplicationStepError(
-			'application-step-failed',
-			step.id,
-			error instanceof Error ? error.message : String(error),
-		);
-	}
+	const status: unknown = await withPgApplicationStepTx(
+		client,
+		step.id,
+		(tx) => step.inspect(tx, owned),
+		onCallback,
+	);
 	if (status !== 'healthy' && status !== 'unhealthy')
 		throw new PgApplicationStepError(
 			'application-step-failed',
@@ -1046,6 +1049,7 @@ export async function runPgApplicationSteps(input: {
 			);
 			await withPgApplicationStepTx(
 				input.client,
+				step.id,
 				(tx) =>
 					step.kind === 'assert' ? step.apply(tx, owned!) : step.apply(tx),
 				input.onApplicationStepCallback,

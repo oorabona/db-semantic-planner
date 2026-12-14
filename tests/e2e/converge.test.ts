@@ -57,6 +57,10 @@ import {
 	runPreflight,
 } from './transition-reinitialize-preflight-testkit.js';
 
+class ApplicationCallbackError extends Error {
+	readonly diagnostic = 'callback detail';
+}
+
 type OwnedCheckInspection = {
 	readonly checks: readonly {
 		readonly table: string;
@@ -1796,8 +1800,14 @@ describe('convergePg', () => {
 	it('refuses planning inspection errors in apply and check mode without recording a step', async () => {
 		const pool = await getTestPool();
 		const id = `inspect-error-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
-		await convergePg(pool, model([]), { schema, initialize: 'pristine' });
+		const physical = createPgPhysicalModel({
+			mode: 'logical',
+			model: model([]),
+			schema,
+		});
+		await convergePhysicalPg(pool, physical, { initialize: 'pristine' });
 		const before = await ledgerRowCounts(pool);
+		const thrown = new ApplicationCallbackError('inspection failed');
 		const steps = [
 			{
 				kind: 'assert' as const,
@@ -1805,22 +1815,27 @@ describe('convergePg', () => {
 				digest: 'v1',
 				phase: 'after-generated-ddl' as const,
 				inspect: async () => {
-					throw new Error('syntax error at or near "constraint"');
+					throw thrown;
 				},
 				apply: async () => undefined,
 			},
 		];
 		for (const check of [false, true]) {
 			const result = check
-				? convergePg(pool, model([]), { schema, mode: 'check', steps })
-				: convergePg(pool, model([]), { schema, steps });
+				? convergePhysicalPg(pool, physical, { mode: 'check', steps })
+				: convergePhysicalPg(pool, physical, { steps });
 			await expect(result).rejects.toMatchObject({
 				refusal: 'application-step-failed',
 				detail: expect.stringContaining(id),
-				message: expect.stringContaining(
-					'syntax error at or near "constraint"',
-				),
+				message: expect.stringContaining('inspection failed'),
 			});
+			const refusal: unknown = await result.catch((error: unknown) => error);
+			expect(refusal).toBeInstanceOf(PgConvergeRefusalError);
+			const wrapper = (refusal as Error).cause as Error;
+			expect(wrapper.name).toBe('PgApplicationStepError');
+			expect(wrapper.cause).toBe(thrown);
+			expect(wrapper.cause).toBeInstanceOf(ApplicationCallbackError);
+			expect(wrapper.cause).toHaveProperty('diagnostic', 'callback detail');
 			expect(await ledgerRowCounts(pool)).toEqual(before);
 		}
 	});
@@ -1828,23 +1843,35 @@ describe('convergePg', () => {
 	it('rolls back a failing once and permits its later repaired declaration', async () => {
 		const pool = await getTestPool();
 		const id = `once-failure-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
-		await convergePg(pool, model([]), { schema, initialize: 'pristine' });
+		const physical = createPgPhysicalModel({
+			mode: 'logical',
+			model: model([]),
+			schema,
+		});
+		await convergePhysicalPg(pool, physical, { initialize: 'pristine' });
 		const before = await ledgerRowCounts(pool);
+		const thrown = new ApplicationCallbackError('backfill failed');
 		const failed = {
 			kind: 'once' as const,
 			id,
 			digest: 'v1',
 			phase: 'after-generated-ddl' as const,
 			apply: async () => {
-				throw new Error('backfill failed');
+				throw thrown;
 			},
 		};
-		await expect(
-			convergePg(pool, model([]), { schema, steps: [failed] }),
-		).rejects.toMatchObject({
+		const result = convergePhysicalPg(pool, physical, { steps: [failed] });
+		await expect(result).rejects.toMatchObject({
 			refusal: 'application-step-failed',
 			detail: expect.stringContaining(id),
 		});
+		const refusal: unknown = await result.catch((error: unknown) => error);
+		expect(refusal).toBeInstanceOf(PgConvergeRefusalError);
+		const wrapper = (refusal as Error).cause as Error;
+		expect(wrapper.name).toBe('PgApplicationStepError');
+		expect(wrapper.cause).toBe(thrown);
+		expect(wrapper.cause).toBeInstanceOf(ApplicationCallbackError);
+		expect(wrapper.cause).toHaveProperty('diagnostic', 'callback detail');
 		expect(await ledgerRowCounts(pool)).toEqual(before);
 		await expect(
 			convergePg(pool, model([]), {

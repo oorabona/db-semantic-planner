@@ -500,7 +500,7 @@ function applicationStepFailure(error: PgApplicationStepError): {
 		leafCause instanceof Error ? leafCause.message : String(leafCause);
 	return {
 		detail: `application step ${escapeDiagnosticText(error.stepId)}: ${code === undefined ? escapeDiagnosticText(message) : `${escapeDiagnosticText(code)} ${escapeDiagnosticText(message)}`}`,
-		cause: compositeCause ?? leafCause,
+		cause: error.callbackFailure ? error : (compositeCause ?? leafCause),
 	};
 }
 
