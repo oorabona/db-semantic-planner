@@ -5844,11 +5844,14 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				await this.drainScopeWork(scopeState);
 				this.throwIfScopePoisoned(scopeState);
 			} catch (error) {
-				const fatal = sessionTimeout.session.failure;
-				if (fatal) {
+				const interruption =
+					sessionTimeout.session.failure ??
+					sessionTimeout.session.recoveryFailure;
+				if (interruption) {
 					this.closeScope(scopeState);
-					scopeFailure = { error: fatal };
-					throw fatal;
+					await this.drainScopeChildren(scopeState);
+					scopeFailure = { error: interruption };
+					throw interruption;
 				}
 				let transactionError = transactionTimeoutErrorOrOriginal(
 					error,
@@ -5886,10 +5889,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					cleanupErr = error;
 				}
 				if (cleanupErr !== undefined) {
-					const expired = sessionTimeout.session.failure;
-					if (expired) {
-						scopeFailure = { error: expired };
-						throw expired;
+					const interruption =
+						sessionTimeout.session.failure ??
+						sessionTimeout.session.recoveryFailure;
+					if (interruption) {
+						await this.drainScopeChildren(scopeState);
+						scopeFailure = { error: interruption };
+						throw interruption;
 					}
 					await this.drainScopeChildren(scopeState);
 					if (
@@ -5972,10 +5978,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					},
 				);
 			} catch (releaseErr) {
-				const expired = sessionTimeout.session.failure;
-				if (expired) {
-					scopeFailure = { error: expired };
-					throw expired;
+				const interruption =
+					sessionTimeout.session.failure ??
+					sessionTimeout.session.recoveryFailure;
+				if (interruption) {
+					scopeFailure = { error: interruption };
+					throw interruption;
 				}
 				const cleanupFailure = await this.rollbackSavepointAfterReleaseFailure(
 					client,
@@ -6306,7 +6314,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		savepointName: string,
 		allowedScopeToken: DbspScopeToken,
 		scopeState: DbspScopeState,
-		options?: { readonly ignoreNoActiveTransaction?: boolean },
+		options?: {
+			readonly ignoreNoActiveTransaction?: boolean;
+			readonly cause?: unknown;
+		},
 	): Promise<boolean> {
 		try {
 			const session = transactionSessions.get(client);
@@ -6328,7 +6339,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						new Error(
 							'PostgreSQL disarmed transaction_timeout during savepoint recovery',
 							{
-								cause: scopeState.poisoned?.error.cause ?? error,
+								cause:
+									options?.cause ?? scopeState.poisoned?.error.cause ?? error,
 							},
 						),
 					);
@@ -6535,17 +6547,17 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		cleanupAction: string,
 	): Promise<Error> {
 		try {
-			await this.executeScopeBoundaryStatement(
+			await this.rollbackSavepoint(
 				client,
+				savepointName,
 				allowedScopeToken,
 				scopeState,
-				`ROLLBACK TO SAVEPOINT ${savepointName}`,
-				{
-					allowAncestorScopeToken: true,
-					allowPoisonedScope: true,
-				},
+				{ ignoreNoActiveTransaction: false, cause: releaseErr },
 			);
 		} catch (rollbackErr) {
+			const session = transactionSessions.get(client);
+			const interruption = session?.failure ?? session?.recoveryFailure;
+			if (interruption) return interruption;
 			const classifiedRollbackFailure =
 				await this.classifySavepointReleaseFailure(
 					client,

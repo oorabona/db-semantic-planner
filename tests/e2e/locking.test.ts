@@ -11,6 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
 	createPgAdapter,
 	PgAdapter,
+	PgTransactionAbortedError,
 	PgTransactionAbortSignalError,
 	PgTransactionOptionsError,
 	PgTransactionSessionTimeoutError,
@@ -579,28 +580,97 @@ describe('E15 — Row-level locking', () => {
 		});
 		const rows = `SELECT status FROM "${SCHEMA}".jobs WHERE status = 'lost-deadline'`;
 		let callbackFinished = false;
+		let written: unknown;
+		const observed = vi.fn<(error: unknown) => void>();
 		const aborted = orm.transaction(
 			async (parent) => {
-				await parent.raw(
-					`INSERT INTO "${SCHEMA}".jobs (status, priority) VALUES ('lost-deadline', 1)`,
+				written = await parent.raw(
+					`INSERT INTO "${SCHEMA}".jobs (status, priority) VALUES ('lost-deadline', 1) RETURNING status`,
 				);
 				await parent
 					.transaction((child) => child.raw('SELECT 1 / 0'))
-					.catch(() => undefined);
+					.catch(observed);
 				await delay(400);
 				callbackFinished = true;
 			},
 			{ transactionTimeoutMs: 1000 },
 		);
-		await expect(aborted).rejects.toMatchObject({
+		const result = await aborted.catch((error: unknown) => error);
+		expect(result).toBeInstanceOf(PgTransactionAbortedError);
+		expect(result).toMatchObject({
 			name: 'PgTransactionAbortedError',
 			cause: {
 				message:
 					'PostgreSQL disarmed transaction_timeout during savepoint recovery',
+				cause: { code: '22012' },
 			},
 		});
+		await vi.waitFor(() => expect(observed).toHaveBeenCalledOnce());
+		expect(observed.mock.calls[0]?.[0]).toBe(result);
+		expect(written).toEqual([{ status: 'lost-deadline' }]);
 		expect(callbackFinished).toBe(false);
 		expect((await pool.query(rows)).rows).toEqual([]);
+	});
+
+	it('rolls back a recovered SQL failure on a borrowed client and preserves a caller-owned transaction', async ({
+		skip,
+	}) => {
+		const pool = await getTestPool();
+		if (
+			Number(
+				(await pool.query('SHOW server_version_num')).rows[0]
+					.server_version_num,
+			) < 170000
+		)
+			skip();
+		const client = await pool.connect();
+		try {
+			const adapter = createPgAdapter(client, {
+				borrowedClient: true,
+				managedTransactions: true,
+			});
+			await expect(
+				adapter.transaction(
+					async (parent) => {
+						await parent.executeRaw(
+							`INSERT INTO "${SCHEMA}".jobs (status, priority) VALUES ('borrowed-deadline', 1)`,
+						);
+						await parent
+							.transaction((child) => child.executeRaw('SELECT 1 / 0'))
+							.catch(() => undefined);
+					},
+					{ transactionTimeoutMs: 2000 },
+				),
+			).rejects.toBeInstanceOf(PgTransactionAbortedError);
+			const rows = `SELECT status FROM "${SCHEMA}".jobs WHERE status = 'borrowed-deadline'`;
+			expect((await client.query(rows)).rows).toEqual([]);
+			await expect(
+				adapter.transaction((tx) => tx.executeRaw('SHOW transaction_timeout'), {
+					transactionTimeoutMs: 1000,
+				}),
+			).resolves.toEqual([{ transaction_timeout: '1s' }]);
+
+			await client.query('BEGIN');
+			await client.query("SET LOCAL transaction_timeout = '2s'");
+			await client.query(
+				`INSERT INTO "${SCHEMA}".jobs (status, priority) VALUES ('borrowed-deadline', 1)`,
+			);
+			const callback = vi.fn(async () => undefined);
+			await expect(
+				adapter.transaction(callback, { transactionTimeoutMs: 100 }),
+			).rejects.toBeInstanceOf(PgTransactionOptionsError);
+			expect(callback).not.toHaveBeenCalled();
+			expect((await client.query('SHOW transaction_timeout')).rows).toEqual([
+				{ transaction_timeout: '2s' },
+			]);
+			await client.query('COMMIT');
+			expect((await client.query(rows)).rows).toEqual([
+				{ status: 'borrowed-deadline' },
+			]);
+		} finally {
+			await client.query('ROLLBACK').catch(() => undefined);
+			client.release();
+		}
 	});
 
 	it('preserves the armed deadline when a savepoint callback throws without a SQL error', async ({

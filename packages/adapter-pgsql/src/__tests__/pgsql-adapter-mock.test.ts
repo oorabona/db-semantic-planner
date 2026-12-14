@@ -985,6 +985,59 @@ describe('PgAdapter.transaction — BEGIN/COMMIT success path', () => {
 		).toBe(true);
 	});
 
+	it('aborts the parent when a savepoint release failure disarms its deadline', async () => {
+		let failed = false;
+		const releaseFailure = Object.assign(
+			new Error('statement timeout at release'),
+			{ code: '57014' },
+		);
+		const client = Object.assign(
+			new EventEmitter(),
+			makeClient(async (sql) => {
+				if (sql.startsWith('RELEASE SAVEPOINT') && !failed) {
+					failed = true;
+					throw releaseFailure;
+				}
+				if (sql === 'SELECT 1' && failed) {
+					throw Object.assign(new Error('current transaction is aborted'), {
+						code: '25P02',
+					});
+				}
+				if (sql === 'ROLLBACK' || sql.startsWith('ROLLBACK TO SAVEPOINT'))
+					failed = false;
+				return {
+					rows:
+						sql === 'SHOW server_version_num'
+							? [{ server_version_num: '170000' }]
+							: sql === 'SHOW transaction_timeout'
+								? [{ transaction_timeout: '0' }]
+								: [],
+					rowCount: 0,
+				};
+			}),
+		);
+		const adapter = createPgAdapter(makePool({ rows: [] }, client));
+		const failure = await adapter
+			.transaction(
+				async (parent) => {
+					await parent
+						.transaction(async () => undefined)
+						.catch(() => undefined);
+				},
+				{ transactionTimeoutMs: 2000 },
+			)
+			.catch((error: unknown) => error);
+		expect(failure).toBeInstanceOf(PgTransactionAbortedError);
+		expect(((failure as Error).cause as Error).cause).toBe(releaseFailure);
+		const statements = queryCalls(client.query as ReturnType<typeof vi.fn>);
+		expect(statements.at(-1)).toBe('ROLLBACK');
+		expect(statements).not.toContain('COMMIT');
+		expect(
+			statements.some((sql) => sql.startsWith('ROLLBACK TO SAVEPOINT')),
+		).toBe(false);
+		expect(client.release).toHaveBeenCalledExactlyOnceWith();
+	});
+
 	it('retains the original localized idle timeout through the physical end of the session', async () => {
 		const client = Object.assign(new EventEmitter(), makeClient());
 		const adapter = createPgAdapter(makePool({ rows: [] }, client));
