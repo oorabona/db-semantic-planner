@@ -326,7 +326,10 @@ export interface SchemaOptions {
 	 * information and is left to PostgreSQL. Context-only expression leaves are refused.
 	 * Filters apply to every table scan of a read. Opt out with a builder's
 	 * `withoutDefaultFilters()` or `orm.withoutDefaultFilters()`.
-	 * Mutations and raw SQL are unfiltered. Many-to-many junction tables (#787)
+	 * NQL insert and upsert apply the default filter of an unambiguous physical
+	 * source within PostgreSQL's bind limit. Mutation targets, raw SQL, and reads
+	 * introduced by NQL mutation conditions are unfiltered. A supplied read
+	 * builder retains its own filter policy. Many-to-many junction tables (#787)
 	 * and, in NQL, pseudo-column projections, binding relation-column projections
 	 * and relation reads from projected CTEs refuse applicable filters by table and
 	 * query path. Fluent reads under a CTE plan each declared table's filter and

@@ -1,4 +1,5 @@
 import {
+	and,
 	createOrm,
 	eq,
 	gt,
@@ -120,8 +121,16 @@ describe('default filters on compiled NQL write sources', () => {
 		};
 		const originalSourceQuery = adapter.compile(sourceQueryGap, options);
 		expect(originalSourceQuery.parameters).toHaveLength(65_536);
-		expect(originalSourceQuery.sql).toMatch(/WHERE captured\.id > \$65536$/);
+		expect(originalSourceQuery.sql.startsWith('WITH captured AS (')).toBe(true);
+		expect(originalSourceQuery.sql.endsWith('WHERE captured.id > $65536')).toBe(
+			true,
+		);
 		const filteredSourceQuery = adapter.compile(sourceQueryGap, policy);
+		expect(filteredSourceQuery.sql.startsWith('WITH captured AS (')).toBe(true);
+		expect(filteredSourceQuery.sql.endsWith('WHERE captured.id > $65536')).toBe(
+			true,
+		);
+		expect(filteredSourceQuery.parameters).toHaveLength(65_536);
 		expect([
 			filteredSourceQuery.sql,
 			filteredSourceQuery.parameters,
@@ -172,7 +181,7 @@ insert into archivedItems from items where id in (ids)`);
 		expect(() => adapter.compile(fullBinding, policy)).toThrow(newRefusal);
 		const originalRefusal = {
 			...fullBinding,
-			mutation: { ...final, where: eq('id', 0) },
+			mutation: { ...final, where: and(final.where!, gt('id', 0)) },
 		};
 		for (const compileOptions of [options, policy]) {
 			expect(() => adapter.compile(originalRefusal, compileOptions)).toThrow(

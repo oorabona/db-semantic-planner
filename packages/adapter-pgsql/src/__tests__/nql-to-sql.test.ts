@@ -181,10 +181,11 @@ insert into kv_sink from r where key = ANY(${[uuid]})`.dump();
 			]);
 			if (tableCast) {
 				const table =
-					database.nql`kv_source | where key = ANY(${[uuid]}) | select id`.dump();
-				if (!('params' in table)) throw new Error('Expected a read dump');
-				expect([table.sql, table.params]).toStrictEqual([
-					`SELECT kv_source.id FROM kv_source WHERE kv_source.key = ANY (CAST($1 AS ${tableCast}[]))`,
+					database.nql`insert into kv_sink from kv_source where key = ANY(${[uuid]})`.dump();
+				if (!('parameters' in table))
+					throw new Error('Expected a mutation dump');
+				expect([table.sql, table.parameters]).toStrictEqual([
+					`INSERT INTO kv_sink SELECT * FROM kv_source WHERE kv_source.key = ANY (CAST($1 AS ${tableCast}[]))`,
 					[[uuid]],
 				]);
 			}
@@ -219,12 +220,25 @@ insert into kv_sink from r where key = ANY(${[uuid]})`.dump();
 			sql: 'INSERT INTO archive SELECT * FROM posts',
 			params: [],
 		});
-		const lowLevelUpsert = adapter.compileUpsertFrom(upsert, options);
+		const fullColumns = {
+			id: { type: 'integer', primaryKey: true },
+			score: 'integer',
+			key: 'uuid',
+			uid: 'integer',
+		} as const;
+		const fullModel = schema({
+			posts: fullColumns,
+			archive: fullColumns,
+		}).model;
+		const lowLevelUpsert = adapter.compileUpsertFrom(upsert, {
+			...options,
+			model: fullModel,
+		});
 		expect({
 			sql: lowLevelUpsert.sql,
 			params: lowLevelUpsert.parameters,
 		}).toStrictEqual({
-			sql: 'INSERT INTO archive (id, score) SELECT posts.id AS id, posts.score AS score FROM posts ON CONFLICT (id) DO UPDATE SET score = excluded.score',
+			sql: 'INSERT INTO archive (id, score, key, uid) SELECT posts.id AS id, posts.score AS score, posts.key AS key, posts.uid AS uid FROM posts ON CONFLICT (id) DO UPDATE SET score = excluded.score, key = excluded.key, uid = excluded.uid',
 			params: [],
 		});
 		const invalidOptions = {

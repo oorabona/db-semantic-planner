@@ -9,6 +9,7 @@ import { createSecretKey, webcrypto } from 'node:crypto';
 import { types as nodeTypes } from 'node:util';
 import { runInNewContext } from 'node:vm';
 import {
+	and,
 	batchValues,
 	createHookManager,
 	createOrm,
@@ -5538,8 +5539,15 @@ copied | select id`;
 
 		it('keeps names referenced by a source condition in their original scope', async () => {
 			const db = fixtureOrm();
-			await db.nql`posts | where id > ${1} | bind posts
-insert into archive from posts where score in (posts | where score = ${0} | select id)`.run();
+			const shadowed = db.nql`posts | where id > ${1} | bind posts
+insert into archive from posts where score in (posts | where score = ${0} | select id)`;
+			const dump = shadowed.dump();
+			if (!('parameters' in dump)) throw new Error('Expected a mutation dump');
+			expect([dump.sql, dump.parameters]).toStrictEqual([
+				'WITH posts AS (SELECT posts.* FROM posts WHERE posts.id > $1) INSERT INTO archive (id, score, key, uid) SELECT posts.id AS id, posts.score AS score, posts.key AS key, posts.uid AS uid FROM posts WHERE posts.score = ANY (SELECT posts_subq_0.id FROM posts AS posts_subq_0 WHERE posts_subq_0.score = $2)',
+				[1, 0],
+			]);
+			await shadowed.run();
 			expect(await archived()).toStrictEqual([]);
 			await db.nql`posts | where id > ${1} | bind src
 insert into archive from src where score in (posts | where score = ${0} | select id)`.run();
@@ -5592,6 +5600,11 @@ upsert into archive on id from src`.run();
 			expect(await archived()).toStrictEqual([
 				{ id: 1, score: 0, key: key9, uid: 2 },
 			]);
+
+			await fixture.query('TRUNCATE archive');
+			await fixture.query('INSERT INTO archive VALUES (1, 9, $1, 2)', [key9]);
+			await db.nql`upsert into archive on id from posts`.run();
+			expect(await archived()).toStrictEqual([first]);
 		});
 
 		it('reports the inline write and its separate snapshot through the existing hooks', async () => {
@@ -5616,7 +5629,7 @@ upsert into archive on id from src`.run();
 			await expect(
 				db.nql`posts | select id, score, key, uid | bind src
 update posts set key = ${key9} where id = 1 | select id | bind updated
-insert into archive from src where id = 1 | select id`.all(),
+insert into archive from src where key = ${key1} | select id`.all(),
 			).resolves.toStrictEqual([{ id: 1 }]);
 			expect(events).toStrictEqual(['query', 'update', 'insert_from']);
 			expect(await archived()).toStrictEqual([first]);
@@ -5652,7 +5665,8 @@ insert into archive from src where some(author).email = ${'b@x'}`.run();
 				conditionOnly.nql`posts | select id, score, key, uid | bind src
 insert into archive from src where author.email = ${'b@x'}`.run(),
 			).rejects.toMatchObject({
-				message: "NQL compilation failed: Query 'src' reads from an NQL binding and cannot reference relation path 'author.email'. Relation paths require a physical model table, not a CTE binding. If an interpolation was intended as NQL structure, wrap a trusted fragment with nqlRaw().",
+				message:
+					"NQL compilation failed: Query 'src' reads from an NQL binding and cannot reference relation path 'author.email'. Relation paths require a physical model table, not a CTE binding. If an interpolation was intended as NQL structure, wrap a trusted fragment with nqlRaw().",
 			});
 			expect(await archived()).toStrictEqual([second]);
 		});
@@ -5790,6 +5804,15 @@ insert into destination from picked where key = ANY(${[urn]}) | select id`;
 			const introspected = createOrm({ model, adapter }).withSchema(
 				'nql_write_uuid_data',
 			);
+			const preview =
+				introspected.nql`insert into destination from items where id = ${99} | select id, key | bind r
+insert into snapshot_out from r where key = ANY(${[uuid]})`.dump();
+			if (!('parameters' in preview))
+				throw new Error('Expected a mutation dump');
+			expect([preview.sql, preview.parameters]).toStrictEqual([
+				'WITH r(id, key) AS (SELECT NULL::int4 AS id, NULL::uuid AS key WHERE false) INSERT INTO nql_write_uuid_data.snapshot_out (id, key) SELECT r.id AS id, r.key AS key FROM r WHERE r.key = ANY (CAST($1 AS text[]))',
+				[[uuid]],
+			]);
 			const client = await pool.connect();
 			const sent = vi.spyOn(client, 'query');
 			client.release();
@@ -6120,10 +6143,10 @@ upsert into archive3 on id from src3 where id in (ids)`.run();
 				dbCasing: 'snake_case',
 			});
 			const program = compileNql(
-				`seed | bind src_rows
-insert into mid from srcRows | select id, score | bind written
-seed | bind other_rows
-upsert into sink on id from otherRows | select id, score`,
+				`seed | select id, score | bind src_rows
+seed | select id, score | bind other_rows
+insert into mid from srcRows where id in (src_rows | select id) | select id, score | bind written
+upsert into sink on id from otherRows where id in (other_rows | select id) | select id, score`,
 				model,
 			);
 			if (!program.success || !program.ast)
@@ -6132,9 +6155,8 @@ upsert into sink on id from otherRows | select id, score`,
 				model,
 				defaultFilters: { srcRows: eq('score', 0), otherRows: eq('score', 0) },
 			});
-			const original = adapter.compile(program.ast, { model });
 			expect([compiled.sql, compiled.parameters]).toStrictEqual([
-				original.sql,
+				'WITH src_rows AS (SELECT seed.id, seed.score FROM seed), other_rows AS (SELECT seed.id, seed.score FROM seed), written AS (INSERT INTO mid SELECT * FROM src_rows WHERE src_rows.id = ANY (SELECT src_rows_subq_0.id FROM src_rows AS src_rows_subq_0) RETURNING mid.id AS id, mid.score AS score) INSERT INTO sink (id, score) SELECT other_rows.id AS id, other_rows.score AS score FROM other_rows WHERE other_rows.id = ANY (SELECT other_rows_subq_0.id FROM other_rows AS other_rows_subq_0) ON CONFLICT (id) DO UPDATE SET score = excluded.score RETURNING sink.id AS id, sink.score AS score',
 				[],
 			]);
 			const expected = [
@@ -6228,6 +6250,19 @@ mat | select id`,
 				expect(
 					(await client.query('SELECT id, score FROM mid ORDER BY id')).rows,
 				).toStrictEqual(rows);
+				const tooWide: CompiledNqlQuery = {
+					...bundle,
+					mutationBindings: new Map([
+						...bundle.mutationBindings!,
+						[
+							'written',
+							{ ...written, where: and(predicates, eq('score', -1)) },
+						],
+					]),
+				};
+				expect(() => adapter.compile(tooWide, options)).toThrow(
+					/^NQL runtime binding 'mat' would materialize 1 VALUES parameters; limit is 32000\. Current parameter offset is 32000, which would make 32001 total parameters before compiling the final statement\.$/,
+				);
 			}
 		} finally {
 			try {
@@ -6571,13 +6606,12 @@ written | select id, score`,
 			const logicalNamesake = adapter.compile(leaf('sourceRows', true), {
 				model,
 				defaultFilters,
-				schemaName: 'pg_temp',
 			});
 			expect({
 				sql: logicalNamesake.sql,
 				params: logicalNamesake.parameters,
 			}).toStrictEqual({
-				sql: 'WITH RECURSIVE seed_rows AS (SELECT seed.id, seed.score FROM pg_temp.seed), written AS (INSERT INTO pg_temp.mid SELECT * FROM pg_temp.source_rows WHERE source_rows.score = $1 AND source_rows.id = ANY (SELECT seed_rows_subq_0.id FROM seed_rows AS seed_rows_subq_0) RETURNING mid.id AS id, mid.score AS score), "sourceRows" AS (SELECT seed.id, seed.score FROM pg_temp.seed UNION SELECT "sourceRows".id, "sourceRows".score FROM "sourceRows") SELECT written.id, written.score FROM written',
+				sql: 'WITH RECURSIVE seed_rows AS (SELECT seed.id, seed.score FROM seed), written AS (INSERT INTO mid SELECT * FROM source_rows WHERE source_rows.score = $1 AND source_rows.id = ANY (SELECT seed_rows_subq_0.id FROM seed_rows AS seed_rows_subq_0) RETURNING mid.id AS id, mid.score AS score), "sourceRows" AS (SELECT seed.id, seed.score FROM seed UNION SELECT "sourceRows".id, "sourceRows".score FROM "sourceRows") SELECT written.id, written.score FROM written',
 				params: [0],
 			});
 			await client.query(logicalNamesake.sql, [...logicalNamesake.parameters]);

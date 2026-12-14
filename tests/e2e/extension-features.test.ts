@@ -289,7 +289,7 @@ describe('extension feature real-DB e2e', () => {
 					CREATE TEMP TABLE mid (id int4 PRIMARY KEY, score int4);
 					CREATE TEMP TABLE sink (id int4 PRIMARY KEY, score int4);
 					INSERT INTO seed VALUES (1, 0), (2, 0), (3, 0);
-					INSERT INTO source_rows VALUES (1, 0, 'keep'), (2, 0, 'drop'), (3, 0, 'keep');
+					INSERT INTO source_rows VALUES (1, 0, 'keep'), (2, 0, 'drop'), (3, 0, 'keep'), (4, 0, 'keep');
 					CREATE INDEX ON source_rows USING bm25 (id, extra) WITH (key_field = 'id');
 				`);
 				const fields = {
