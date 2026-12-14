@@ -48,15 +48,15 @@ const publishedOptionKeys: ReadonlySet<PropertyKey> = new Set(
 	convergePgOptionKeys,
 );
 
-/** Longest key text a refusal quotes. */
+/** Longest key text, in code points, a refusal quotes. */
 const MAX_QUOTED_KEY_LENGTH = 64;
 
 function quotedOptionKey(key: string | symbol): string {
-	const text = String(key);
+	const codePoints = Array.from(String(key));
 	const bounded =
-		text.length > MAX_QUOTED_KEY_LENGTH
-			? `${text.slice(0, MAX_QUOTED_KEY_LENGTH)}...`
-			: text;
+		codePoints.length > MAX_QUOTED_KEY_LENGTH
+			? `${codePoints.slice(0, MAX_QUOTED_KEY_LENGTH).join('')}...`
+			: codePoints.join('');
 	return `"${escapeDiagnosticText(bounded).replaceAll('"', '\\"')}"`;
 }
 

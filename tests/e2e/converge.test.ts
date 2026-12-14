@@ -624,7 +624,7 @@ describe('convergePg', () => {
 		}
 	});
 
-	it('refuses an option outside the published types and writes nothing in either schema', async () => {
+	it('refuses an option outside the published types, writes nothing, and runs a published call in the model schema', async () => {
 		const pool = await getTestPool();
 		const table = 'options_schema_items';
 		const physical = createPgPhysicalModel({
@@ -640,6 +640,10 @@ describe('convergePg', () => {
 			]),
 		});
 		const apply = vi.fn(async (tx: PgApplicationStepTx) => {
+			const current = await tx.query<{ readonly name: string }>(
+				'SELECT current_schema() AS name',
+			);
+			expect(current.rows).toEqual([{ name: schema }]);
 			await tx.query('CREATE TABLE options_schema_step (x integer)');
 		});
 		const steps = [
@@ -685,6 +689,24 @@ describe('convergePg', () => {
 		await expect(relations()).resolves.toMatchObject({ rows: [] });
 		expect(await ledgerRowCounts(pool)).toEqual(ledgerBefore);
 		expect(await ledgerRowCounts(pool, typesSchema)).toEqual(otherLedgerBefore);
+
+		await expect(
+			convergePhysicalPg(pool, physical, {
+				initialize: 'adopt-existing',
+				steps,
+			}),
+		).resolves.toMatchObject({
+			kind: 'applied',
+			applied: ['create_table', 'application-step:options-schema-step'],
+		});
+		expect(apply).toHaveBeenCalledTimes(1);
+		await expect(relations()).resolves.toMatchObject({
+			rows: expect.arrayContaining([
+				{ nspname: schema, relname: table },
+				{ nspname: schema, relname: 'options_schema_step' },
+			]),
+		});
+		expect((await relations()).rows).toHaveLength(2);
 	});
 
 	it('checks and applies DROP NOT NULL once on a managed column', async () => {

@@ -462,16 +462,14 @@ await convergePg(pool, createPgPhysicalModel({ mode: 'logical', model, schema: '
 - Each step transaction sets `search_path` to the converged schema, `pg_temp`, then the
   connection's own entries, so `current_schema()` is the physical model's `schema` and an unqualified
   `CREATE TABLE` or `CREATE FUNCTION` lands there whatever the pool's default is. Unless the
-  connection's own `search_path` names `pg_catalog` explicitly, PostgreSQL searches it first, so a
-  built-in table, view or type name wins over a same-named one in that schema; when it is named
-  explicitly, it is searched at that position. For functions and operators the path order only
-  breaks ties between identical argument types: an unqualified call can resolve to an overload in
-  that schema whose argument types fit the call better than the built-in's, so write
-  `pg_catalog.<name>(…)` where the built-in is meant.
-  Otherwise a table, view or type name that exists in that schema resolves there and a session
-  temporary table cannot shadow it; a name absent from it continues down the path, like any query your application
-  runs with that path, so schema-qualify names that live elsewhere. A schema literally named `$user`
-  cannot be a converge target: `convergePg` refuses a schema the DDL renderers cannot write.
+  connection's own `search_path` names `pg_catalog` explicitly, PostgreSQL searches it first.
+  Unqualified names then resolve by PostgreSQL's own search-path and type-resolution rules, under
+  which a function or operator in that schema can be chosen over a built-in one; qualify a name
+  (`pg_catalog.lower(…)`, `OPERATOR(pg_catalog.+)`) wherever its schema matters. A table in that
+  schema is found before a session temporary table of the same name, and a name absent from it
+  continues down the path, like any query your application runs with that path. A schema literally
+  named `$user` cannot be a converge target: `convergePg` refuses a schema the DDL renderers cannot
+  write.
 - `lockTimeoutMs` and `statementTimeoutMs` set PostgreSQL's `lock_timeout` and `statement_timeout`
   in the transactions that run the step's `inspect` or `apply`, so they limit each lock wait and
   each statement there, converge's ledger statements included. They do not limit how long the
