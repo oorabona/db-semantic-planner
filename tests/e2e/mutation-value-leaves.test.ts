@@ -5624,7 +5624,9 @@ upsert into archive on id from src`.run();
 				{ id: 1, score: 0, key: null, uid: null },
 			]);
 
-			await fixture.query('TRUNCATE archive');
+			await fixture.query(
+				'TRUNCATE archive; UPDATE posts SET score = 0 WHERE id = 2',
+			);
 			events.length = 0;
 			await expect(
 				db.nql`posts | select id, score, key, uid | bind src
