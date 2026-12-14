@@ -621,7 +621,7 @@ describe('convergePg', () => {
 		}
 	});
 
-	it('refuses an options.schema that differs from the physical schema and writes nothing in either', async () => {
+	it('refuses an option outside the published types and writes nothing in either schema', async () => {
 		const pool = await getTestPool();
 		const table = 'options_schema_items';
 		const physical = createPgPhysicalModel({
@@ -659,18 +659,24 @@ describe('convergePg', () => {
 				],
 			);
 		const ledgerBefore = await ledgerRowCounts(pool);
-		const refused = {
-			refusal: 'invalid-options',
-			detail: `converge refuses options.schema ${typesSchema}: the physical model targets schema ${schema}`,
-		};
-		for (const mode of ['check', 'apply'] as const)
+		for (const [options, key] of [
+			[{ mode: 'check', schema: typesSchema, steps }, 'schema'],
+			[{ initialize: 'adopt-existing', schema: typesSchema, steps }, 'schema'],
+			[
+				{ initialize: 'adopt-existing', dbCasing: 'snake_case', steps },
+				'dbCasing',
+			],
+			[{ mode: 'check', stepz: steps }, 'stepz'],
+			[{ initialize: 'adopt-existing', stepz: steps }, 'stepz'],
+		] as const)
 			expect(() =>
-				Reflect.apply(convergePhysicalPg, undefined, [
-					pool,
-					physical,
-					{ mode, schema: typesSchema, initialize: 'adopt-existing', steps },
-				]),
-			).toThrow(expect.objectContaining(refused));
+				Reflect.apply(convergePhysicalPg, undefined, [pool, physical, options]),
+			).toThrow(
+				expect.objectContaining({
+					refusal: 'invalid-options',
+					detail: `converge refuses unknown option ${key}; the published options are mode, initialize, externalIndexes, steps, existingTableIndexes, and the target schema and casing come from the physical model`,
+				}),
+			);
 		expect(apply).not.toHaveBeenCalled();
 		await expect(relations()).resolves.toMatchObject({ rows: [] });
 		expect(await ledgerRowCounts(pool)).toEqual(ledgerBefore);

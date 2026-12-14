@@ -24,6 +24,45 @@ export interface ConvergePgCheckOptions extends ConvergePgBaseOptions {
 }
 
 /**
+ * Every key of the published option types; a missing or extra entry is a type
+ * error, so this list cannot drift from `ConvergePgOptions` and
+ * `ConvergePgCheckOptions`.
+ */
+const PUBLISHED_OPTION_KEYS: {
+	readonly [K in keyof ConvergePgOptions | keyof ConvergePgCheckOptions]-?: K;
+} = {
+	mode: 'mode',
+	initialize: 'initialize',
+	externalIndexes: 'externalIndexes',
+	steps: 'steps',
+	existingTableIndexes: 'existingTableIndexes',
+};
+/** Exported for the test that compares it with the published types. */
+export const convergePgOptionKeys: readonly string[] = Object.values(
+	PUBLISHED_OPTION_KEYS,
+);
+const publishedOptionKeys: ReadonlySet<PropertyKey> = new Set(
+	convergePgOptionKeys,
+);
+
+/**
+ * Refuses an option the published types do not declare, such as `schema`,
+ * `dbCasing` or a misspelled key, instead of ignoring it (#1355).
+ */
+function refuseUnpublishedOptionKeys(options: unknown): void {
+	if (typeof options !== 'object' || options === null) return;
+	const unknown = Reflect.ownKeys(options).filter(
+		(key) => !publishedOptionKeys.has(key),
+	);
+	if (unknown.length > 0)
+		throw new PgConvergeRefusalError(
+			'invalid-options',
+			[],
+			`converge refuses unknown option ${unknown.map((key) => escapeDiagnosticText(String(key))).join(', ')}; the published options are ${convergePgOptionKeys.join(', ')}, and the target schema and casing come from the physical model`,
+		);
+}
+
+/**
  * Converges a database to a physical model. The call is refused
  * `unsupported-change` when the live index of a declared name is valid, is not
  * owned by an assert, sits on a table that is managed or being adopted by the
@@ -59,15 +98,7 @@ export function convergePg(
 			`converge refuses physical schema ${escapeDiagnosticText(String(physical.schema))}: ${escapeDiagnosticText(error instanceof Error ? error.message : String(error))}`,
 		);
 	}
-	// The target schema is the physical model's; an untyped `schema` option that
-	// names another one is refused rather than ignored (#1355).
-	const optionSchema = (options as { readonly schema?: unknown }).schema;
-	if (optionSchema !== undefined && optionSchema !== physical.schema)
-		throw new PgConvergeRefusalError(
-			'invalid-options',
-			[],
-			`converge refuses options.schema ${escapeDiagnosticText(String(optionSchema))}: the physical model targets schema ${escapeDiagnosticText(physical.schema)}`,
-		);
+	refuseUnpublishedOptionKeys(options);
 	return convergePgPhysical(
 		pool,
 		physical,
