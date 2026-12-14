@@ -48,11 +48,12 @@ export function convergePg(
 export function convergePg(
 	pool: Pool,
 	physical: PgPhysicalModel,
-	options?: ConvergePgOptions | ConvergePgCheckOptions,
+	options: ConvergePgOptions | ConvergePgCheckOptions,
 ): Promise<PgConvergeResult | PgConvergeCheckResult>;
-// Repeats the check signature last: `bind`, `call`, `apply`, `Parameters` and
-// `ReturnType` read the final overload, which kept the check result before the
-// union overload existed.
+// Repeats the check signature last: `call`, `apply`, `Parameters`,
+// `ReturnType` and a `bind` that presets arguments read only the final
+// overload, which was the check signature before the union overload existed.
+// A `bind` of `this` alone keeps every overload.
 export function convergePg(
 	pool: Pool,
 	physical: PgPhysicalModel,

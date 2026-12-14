@@ -98,6 +98,14 @@ describe('public convergePg', () => {
 		expectTypeOf(boundCheck).returns.returns.toEqualTypeOf<
 			Promise<PgConvergeCheckResult>
 		>();
+		const maybeCheck = (
+			pool: Pool,
+			physical: PgPhysicalModel,
+			options: ConvergePgCheckOptions | undefined,
+		) =>
+			// @ts-expect-error absent check options must not silently run apply
+			convergePg(pool, physical, options);
+		expectTypeOf(maybeCheck).toBeFunction();
 	});
 
 	it('rejects an unknown existingTableIndexes value before connecting', async () => {
