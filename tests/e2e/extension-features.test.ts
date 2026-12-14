@@ -2,6 +2,7 @@ import {
 	booleanSearch,
 	boost,
 	cosineDistance,
+	createPgAdapter,
 	innerProduct,
 	l2Distance,
 	parse,
@@ -17,11 +18,13 @@ import {
 	literal,
 	op,
 	param,
+	schema,
 	textScore,
 	type WhereIntent,
 } from '@dbsp/core';
+import { compile as compileNql } from '@dbsp/nql';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { closeTestDb, getTestAdapter } from './testkit/db.js';
+import { closeTestDb, getTestAdapter, getTestPool } from './testkit/db.js';
 import {
 	createExtensionFeatureIndexes,
 	createExtensionFeatureSchema,
@@ -275,6 +278,101 @@ describe('extension feature real-DB e2e', () => {
 	});
 
 	describe('ParadeDB BM25', () => {
+		it('applies a whole-row search filter on each physical NQL write source', async () => {
+			requirePgSearch(capabilities);
+			const pool = await getTestPool();
+			const client = await pool.connect();
+			try {
+				await client.query(`
+					CREATE TEMP TABLE seed (id int4 PRIMARY KEY, score int4);
+					CREATE TEMP TABLE source_rows (id int4 PRIMARY KEY, score int4, extra text);
+					CREATE TEMP TABLE mid (id int4 PRIMARY KEY, score int4);
+					CREATE TEMP TABLE sink (id int4 PRIMARY KEY, score int4);
+					INSERT INTO seed VALUES (1, 0), (2, 0), (3, 0);
+					INSERT INTO source_rows VALUES (1, 0, 'keep'), (2, 0, 'drop'), (3, 0, 'keep'), (4, 0, 'keep');
+					CREATE INDEX ON source_rows USING bm25 (id, extra) WITH (key_field = 'id');
+				`);
+				const fields = {
+					id: { type: 'integer', primaryKey: true },
+					score: 'integer',
+				} as const;
+				const defaultFilters = {
+					sourceRows: asWhereExpression(
+						boostedSearchExpression('sourceRows', 'keep', { extra: 1 }),
+					),
+				};
+				const definition = schema(
+					{
+						seed: fields,
+						sourceRows: { ...fields, extra: 'text' },
+						mid: fields,
+						sink: fields,
+					},
+					undefined,
+					{ defaultFilters },
+				);
+				const { model } = definition;
+				const adapter = createPgAdapter(client, {
+					dbCasing: 'snake_case',
+					borrowedClient: true,
+				});
+				const orm = createOrm({ schema: definition, adapter });
+				const stored = async (target: 'mid' | 'sink') =>
+					(await client.query(`SELECT id, score FROM ${target} ORDER BY id`))
+						.rows;
+				const kept = [
+					{ id: 1, score: 0 },
+					{ id: 3, score: 0 },
+				];
+
+				const direct = orm.nql`upsert into sink on id from sourceRows where id < ${4} | select id, score`;
+				const dump = direct.dump();
+				expect(dump).toMatchObject({
+					sql: "INSERT INTO sink (id, score) SELECT source_rows.id AS id, source_rows.score AS score FROM source_rows WHERE source_rows.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(1, paradedb.parse(field => 'extra', query_string => $1))]) AND source_rows.id < $2 ON CONFLICT (id) DO UPDATE SET score = excluded.score RETURNING sink.id AS id, sink.score AS score",
+					parameters: ['keep', 4],
+				});
+				await direct.run();
+				expect(await stored('sink')).toStrictEqual(kept);
+				await client.query('TRUNCATE sink');
+
+				const bundle = compileNql(
+					`seed | where id > 0 | select id, score | bind seed_rows
+upsert into mid on id from sourceRows where id in (seed_rows | select id) | select id, score | bind written
+upsert into sink on id from sourceRows where id in (seed_rows | where id < 9 | select id) | select id, score`,
+					model,
+				);
+				if (!bundle.success || !bundle.ast)
+					throw new Error(JSON.stringify(bundle.errors));
+				const compiled = adapter.compile(bundle.ast, { model, defaultFilters });
+				expect({
+					sql: compiled.sql,
+					params: compiled.parameters,
+				}).toStrictEqual({
+					sql: "WITH seed_rows AS (SELECT seed.id, seed.score FROM seed WHERE seed.id > $1), written AS (INSERT INTO mid (id, score) SELECT source_rows.id AS id, source_rows.score AS score FROM source_rows WHERE source_rows.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(1, paradedb.parse(field => 'extra', query_string => $2))]) AND source_rows.id = ANY (SELECT seed_rows_subq_0.id FROM seed_rows AS seed_rows_subq_0) ON CONFLICT (id) DO UPDATE SET score = excluded.score RETURNING mid.id AS id, mid.score AS score) INSERT INTO sink (id, score) SELECT source_rows.id AS id, source_rows.score AS score FROM source_rows WHERE source_rows.* @@@ paradedb.boolean(should => ARRAY[paradedb.boost(1, paradedb.parse(field => 'extra', query_string => $3))]) AND source_rows.id = ANY (SELECT seed_rows_subq_0.id FROM seed_rows AS seed_rows_subq_0 WHERE seed_rows_subq_0.id < $4) ON CONFLICT (id) DO UPDATE SET score = excluded.score RETURNING sink.id AS id, sink.score AS score",
+					params: [0, 'keep', 'keep', 9],
+				});
+				await client.query(compiled.sql, [...compiled.parameters]);
+				expect(await stored('mid')).toStrictEqual(kept);
+				expect(await stored('sink')).toStrictEqual(kept);
+
+				await client.query('TRUNCATE sink');
+				const program = orm.nql`seed | where id > ${0} | select id, score | bind seed_rows
+upsert into sink on id from sourceRows where id in (seed_rows | where id < ${9} | select id) | select id, score`;
+				const rows = await program.all();
+				expect(rows).toHaveLength(2);
+				expect(rows).toEqual(expect.arrayContaining(kept));
+				expect(await stored('sink')).toStrictEqual(kept);
+			} finally {
+				try {
+					await client.query(
+						'DROP TABLE IF EXISTS pg_temp.sink, pg_temp.mid, pg_temp.source_rows, pg_temp.seed',
+					);
+				} finally {
+					client.release();
+				}
+			}
+		});
+
 		it('ranks BM25 search results by term frequency and exposes relative scores', async () => {
 			requirePgSearch(capabilities);
 			const adapter = await getTestAdapter();

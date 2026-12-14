@@ -95,6 +95,195 @@ const testSchema = schema({
 	},
 });
 
+describe('NQL physical write sources with default filters', () => {
+	const definition = schema(
+		{
+			posts: { id: { type: 'integer', primaryKey: true }, score: 'integer' },
+			archive: { id: { type: 'integer', primaryKey: true }, score: 'integer' },
+		},
+		undefined,
+		{ defaultFilters: { posts: eq('score', 0), archive: eq('score', 9) } },
+	);
+	const adapter = createPgCompileOnlyAdapter({ model: definition.model });
+	const orm = createOrm({ schema: definition, adapter });
+
+	it('filters the physical insert source before the condition and limit', () => {
+		const query =
+			orm.nql`insert into archive from posts where id >= ${1} limit ${3}`.dump();
+		expect(query).toMatchObject({
+			sql: 'INSERT INTO archive SELECT * FROM posts WHERE posts.score = $1 AND posts.id >= $2 LIMIT $3',
+			parameters: [0, 1, 3],
+		});
+		const disjunction =
+			orm.nql`insert into archive from posts where id = ${1} or id = ${2} limit ${3}`.dump();
+		expect(disjunction).toMatchObject({
+			sql: 'INSERT INTO archive SELECT * FROM posts WHERE posts.score = $1 AND (posts.id = $2 OR posts.id = $3) LIMIT $4',
+			parameters: [0, 1, 2, 3],
+		});
+	});
+
+	it('filters the upsert source and keeps the original query under the opt-out', () => {
+		const filtered = orm.nql`upsert into archive on id from posts`.dump();
+		expect(filtered).toMatchObject({
+			sql: 'INSERT INTO archive (id, score) SELECT posts.id AS id, posts.score AS score FROM posts WHERE posts.score = $1 ON CONFLICT (id) DO UPDATE SET score = excluded.score',
+			parameters: [0],
+		});
+		const optedOut = orm.withoutDefaultFilters()
+			.nql`upsert into archive on id from posts`.dump();
+		expect(optedOut).toMatchObject({
+			sql: 'INSERT INTO archive (id, score) SELECT posts.id AS id, posts.score AS score FROM posts ON CONFLICT (id) DO UPDATE SET score = excluded.score',
+			parameters: [],
+		});
+	});
+
+	it('keeps UUID type spelling and separate casts for table and binding conditions', () => {
+		const uuid = '11111111-1111-1111-1111-111111111111';
+		const id = { type: 'integer', primaryKey: true } as const;
+		const declarations = [
+			{ type: 'uuid', spelling: 'uuid', tableCast: 'uuid' },
+			{
+				type: { type: 'uuid', dbType: 'uuid' },
+				spelling: 'uuid',
+				tableCast: 'uuid',
+			},
+			{
+				type: { type: 'uuid', dbType: 'pg_catalog.uuid' },
+				spelling: 'pg_catalog.uuid',
+				tableCast: 'pg_catalog.uuid',
+			},
+			{
+				type: { type: 'uuid', dbType: 'PG_CATALOG."uuid"' },
+				spelling: 'PG_CATALOG."uuid"',
+				tableCast: undefined,
+			},
+			{
+				type: { type: 'uuid', dbType: '"pg_catalog".uuid' },
+				spelling: '"pg_catalog".uuid',
+				tableCast: undefined,
+			},
+			{
+				type: { type: 'uuid', dbType: 'pg_catalog."UUID"' },
+				spelling: 'pg_catalog."UUID"',
+				tableCast: undefined,
+			},
+		] as const;
+		for (const { type, spelling, tableCast } of declarations) {
+			const fields = { id, key: type };
+			const database = createOrm({
+				schema: schema({ kv_source: fields, kv_mid: fields, kv_sink: fields }),
+				adapter: createPgCompileOnlyAdapter(),
+			});
+			const captured =
+				database.nql`insert into kv_mid from kv_source where id = ${99} | select id, key | bind r
+insert into kv_sink from r where key = ANY(${[uuid]})`.dump();
+			if (!('parameters' in captured))
+				throw new Error('Expected a mutation dump');
+			expect([captured.sql, captured.parameters]).toStrictEqual([
+				`WITH r(id, key) AS (SELECT NULL::integer AS id, NULL::${spelling} AS key WHERE false) INSERT INTO kv_sink (id, key) SELECT r.id AS id, r.key AS key FROM r WHERE r.key = ANY (CAST($1 AS text[]))`,
+				[[uuid]],
+			]);
+			if (tableCast) {
+				const table =
+					database.nql`insert into kv_sink from kv_source where key = ANY(${[uuid]})`.dump();
+				if (!('parameters' in table))
+					throw new Error('Expected a mutation dump');
+				expect([table.sql, table.parameters]).toStrictEqual([
+					`INSERT INTO kv_sink SELECT * FROM kv_source WHERE kv_source.key = ANY (CAST($1 AS ${tableCast}[]))`,
+					[[uuid]],
+				]);
+			}
+		}
+	});
+
+	it('keeps the mutation intent and direct compiler methods unchanged', () => {
+		const insert: InsertFromIntent = {
+			type: 'insert_from',
+			table: 'archive',
+			source: 'posts',
+		};
+		const upsert: UpsertFromIntent = {
+			...insert,
+			type: 'upsert_from',
+			conflictColumns: ['id'],
+		};
+		const options = {
+			model: definition.model,
+			defaultFilters: { posts: eq('score', 0) },
+		};
+		const query = orm.nql`insert into archive from posts`;
+		expect(query.toIntentIR()).toStrictEqual(insert);
+		const dump = query.dump();
+		if (!('intent' in dump)) throw new Error('Expected a mutation dump');
+		expect(dump.intent).toStrictEqual(insert);
+		const lowLevelInsert = adapter.compileInsertFrom(insert, options);
+		expect({
+			sql: lowLevelInsert.sql,
+			params: lowLevelInsert.parameters,
+		}).toStrictEqual({
+			sql: 'INSERT INTO archive SELECT * FROM posts',
+			params: [],
+		});
+		const fullColumns = {
+			id: { type: 'integer', primaryKey: true },
+			score: 'integer',
+			key: 'uuid',
+			uid: 'integer',
+		} as const;
+		const fullModel = schema({
+			posts: fullColumns,
+			archive: fullColumns,
+		}).model;
+		const lowLevelUpsert = adapter.compileUpsertFrom(upsert, {
+			...options,
+			model: fullModel,
+		});
+		expect({
+			sql: lowLevelUpsert.sql,
+			params: lowLevelUpsert.parameters,
+		}).toStrictEqual({
+			sql: 'INSERT INTO archive (id, score, key, uid) SELECT posts.id AS id, posts.score AS score, posts.key AS key, posts.uid AS uid FROM posts ON CONFLICT (id) DO UPDATE SET score = excluded.score, key = excluded.key, uid = excluded.uid',
+			params: [],
+		});
+		const invalidOptions = {
+			...options,
+			defaultFilters: { posts: eq('archive.score', 0) },
+		};
+		expect(() => adapter.compile({ mutation: insert }, invalidOptions)).toThrow(
+			"Default filter for table 'posts' must reference only its own scan.",
+		);
+		const sourceQuery: QueryIntent = {
+			type: 'select',
+			from: 'posts',
+			select: { type: 'fields', fields: ['id', 'score'] },
+		};
+		const sourceBundle = { mutation: { ...insert, sourceQuery } };
+		for (const compileOptions of [{ model: definition.model }, options]) {
+			const compiled = adapter.compile(sourceBundle, compileOptions);
+			expect({ sql: compiled.sql, params: compiled.parameters }).toStrictEqual({
+				sql: 'WITH posts AS (SELECT posts.id, posts.score FROM posts) INSERT INTO archive (id, score) SELECT posts.id AS id, posts.score AS score FROM posts',
+				params: [],
+			});
+		}
+		const boundRead: QueryIntent = { ...sourceQuery, where: eq('id', 2) };
+		const sourcedInsert = adapter.compileInsertFrom(
+			{ ...insert, sourceQuery: boundRead },
+			options,
+		);
+		const sourcedUpsert = adapter.compileUpsertFrom(
+			{ ...upsert, sourceQuery: boundRead },
+			options,
+		);
+		expect([sourcedInsert.sql, sourcedInsert.parameters]).toStrictEqual([
+			'WITH posts AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1) INSERT INTO archive (id, score) SELECT posts.id AS id, posts.score AS score FROM posts',
+			[2],
+		]);
+		expect([sourcedUpsert.sql, sourcedUpsert.parameters]).toStrictEqual([
+			'WITH posts AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1) INSERT INTO archive (id, score) SELECT posts.id AS id, posts.score AS score FROM posts ON CONFLICT (id) DO UPDATE SET score = excluded.score',
+			[2],
+		]);
+	});
+});
+
 // ---------------------------------------------------------------------------
 // Helper: NQL → normalized SQL
 // ---------------------------------------------------------------------------

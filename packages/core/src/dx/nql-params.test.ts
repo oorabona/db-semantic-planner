@@ -608,6 +608,67 @@ insert into archivedUsers from active_users`.dump() as MutationDump;
 });
 
 describe('NQL mutation hook lifecycle', () => {
+	it('passes write-source intents and default filters through the ordinary adapter compile entry', async () => {
+		const fields = {
+			id: { type: 'integer', primaryKey: true },
+			active: 'boolean',
+		} as const;
+		const defaultFilters = { users: eq('active', true) };
+		const db = schema({ users: fields, archivedUsers: fields }, undefined, {
+			defaultFilters,
+		});
+		const base = createPgCompileOnlyAdapter() as unknown as Adapter;
+		const requests: { input: unknown; options: CompileOptions | undefined }[] =
+			[];
+		const executeWithMeta = vi.fn(async (_query: CompiledQuery) => ({
+			rows: [],
+			rowCount: 1,
+		}));
+		const adapter: Adapter = {
+			...base,
+			compile<T = unknown>(
+				input: PlanReport | CompiledNqlQuery,
+				options?: CompileOptions,
+			) {
+				requests.push({ input, options });
+				return base.compile<T>(input, options);
+			},
+			executeWithMeta,
+		};
+		const orm = createOrm({ schema: db, adapter });
+		const insert = orm.nql`insert into archivedUsers from users`;
+		const upsert = orm.nql`upsert into archivedUsers on id from users`;
+		const insertIntent = {
+			type: 'insert_from',
+			table: 'archivedUsers',
+			source: 'users',
+		};
+		const upsertIntent = {
+			type: 'upsert_from',
+			table: 'archivedUsers',
+			source: 'users',
+			conflictColumns: ['id'],
+		};
+		expect(insert.toIntentIR()).toStrictEqual(insertIntent);
+		expect(upsert.toIntentIR()).toStrictEqual(upsertIntent);
+		await insert.run();
+		await upsert.run();
+		expect(
+			requests.map(({ input }) => (input as CompiledNqlQuery).mutation),
+		).toStrictEqual([insertIntent, upsertIntent]);
+		expect(requests).toMatchObject([
+			{
+				input: { mutation: insertIntent },
+				options: { defaultFilters, model: db.model },
+			},
+			{
+				input: { mutation: upsertIntent },
+				options: { defaultFilters, model: db.model },
+			},
+		]);
+		expect(executeWithMeta).toHaveBeenCalledTimes(2);
+	});
+
 	it('runs beforeMutation and afterMutation hooks around NQL tag mutations', async () => {
 		const db = createParamTestSchema();
 		const base = createPgCompileOnlyAdapter() as unknown as Adapter;
