@@ -23,11 +23,11 @@ zero extra round-trips, no temp tables. A composite-typed cell stays one column.
 Reads and joins refuse the statement when PostgreSQL reads a top-level `null`
 or `undefined` in a one-dimensional batch column array that was decoded as
 a non-NULL value under `array_nulls=off`. SQL NULL padding for unequal column
-lengths and `null` nested inside an array cell are outside the check. After
-successful array decoding, `LIMIT 0` returns no rows without checking the
-unread batch. An element type
-that rejects bare `NULL` under `off`, such as `integer`, still fails when
-PostgreSQL decodes the array.
+lengths and `null` nested inside an array cell are outside the check.
+`LIMIT 0` skips the check when PostgreSQL leaves the batch unread.
+PostgreSQL can still raise a decoding or planning error, for example when
+an `integer` array rejects bare `NULL` under `off` or a numeric value
+overflows its declared precision.
 
 ## API
 
