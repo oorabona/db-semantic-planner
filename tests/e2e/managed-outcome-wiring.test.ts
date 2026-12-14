@@ -1830,7 +1830,9 @@ describe('SC-43 #481 managed-outcome wiring', { concurrent: false }, () => {
 			if (!db) throw new Error('DATABASE_URL is required for CLI E2E');
 			const completed = spawnCli([
 				'plan',
-				await cliSchemaFile(),
+				await cliSchemaFile(
+					"schema({}, undefined, undefined, { extensions: ['plpgsql'] })",
+				),
 				'--db',
 				db,
 				'--schema',

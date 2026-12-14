@@ -10,11 +10,22 @@
  */
 
 import {
+	comparePgDatabaseSchema,
+	createPgPhysicalModel,
+	generateMigrationSQL as generatePhysicalMigrationSQL,
+} from '@dbsp/adapter-pgsql';
+import {
 	compareSchemata,
 	generateDDL,
 	generateMigrationSQL,
 } from '@dbsp/adapter-pgsql/internal';
-import { createOrm, eq, getSchemaFromDb, ModelIRImpl } from '@dbsp/core';
+import {
+	createOrm,
+	eq,
+	getSchemaFromDb,
+	ModelIRImpl,
+	schema,
+} from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
 	closeTestDb,
@@ -276,5 +287,49 @@ DROP TYPE IF EXISTS "${TENANT_SCHEMA}"."status" CASCADE;`,
 		expect(
 			diff.changes.filter((c) => c.kind === 'alter_column_type'),
 		).toHaveLength(0);
+	});
+
+	it('converges with or without a declaration of the implicit plpgsql extension', async () => {
+		const target = 'dbsp_implicit_plpgsql';
+		await createSchema(target);
+		try {
+			const pool = await getTestPool();
+			const adapter = await createPgsqlAdapterForSchema(target);
+			const catalogue = () =>
+				pool.query(
+					"SELECT oid, extname FROM pg_catalog.pg_extension WHERE extname = 'plpgsql'",
+				);
+			const before = (await catalogue()).rows;
+			expect(before).toEqual([{ oid: expect.any(Number), extname: 'plpgsql' }]);
+			const otherExtensions =
+				(await adapter.introspect({ schema: target })).extensions ?? [];
+			const desired = (extensions: string[]) =>
+				createPgPhysicalModel({
+					mode: 'logical',
+					schema: target,
+					model: schema(
+						{ widgets: { id: { type: 'integer', primaryKey: true } } },
+						undefined,
+						undefined,
+						{ extensions },
+					).model,
+				});
+			const compare = (extensions: string[]) =>
+				comparePgDatabaseSchema(adapter, desired(extensions));
+			const declared = [...otherExtensions, 'plpgsql'];
+			const statements = generatePhysicalMigrationSQL(await compare(declared));
+			expect(statements).toEqual([
+				'CREATE TABLE "dbsp_implicit_plpgsql"."widgets" (\n  "id" INTEGER NOT NULL,\n  CONSTRAINT "pk_widgets" PRIMARY KEY ("id")\n);',
+			]);
+			for (const statement of statements) await pool.query(statement);
+			for (const extensions of [declared, [...otherExtensions]]) {
+				const diff = await compare(extensions);
+				expect(diff.changes).toEqual([]);
+				expect(generatePhysicalMigrationSQL(diff)).toEqual([]);
+			}
+			expect((await catalogue()).rows).toEqual(before);
+		} finally {
+			await dropSchema(target);
+		}
 	});
 });
