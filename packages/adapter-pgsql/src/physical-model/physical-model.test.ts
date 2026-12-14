@@ -68,31 +68,53 @@ const orderItems: TableIR = {
 };
 
 describe('createPgPhysicalModel', () => {
-	const withExtensions = (extensions: string[], mode: 'logical' | 'physical') =>
+	const withExtensions = (
+		extensions: string[] | undefined,
+		mode: 'logical' | 'physical',
+	) =>
 		createPgPhysicalModel({
 			mode,
 			schema: 'app',
-			model: { ...model([]), extensions },
+			model: {
+				...model([]),
+				...(extensions === undefined ? {} : { extensions }),
+			},
 		});
 
 	it('leaves a plpgsql-only declaration unmanaged', () => {
 		const declared = withExtensions(['plpgsql'], 'logical');
 		expect(declared.model.extensions).toBeUndefined();
 		expect(generateDDL(declared)).toEqual([]);
+		expect(
+			withExtensions(undefined, 'logical').model.extensions,
+		).toBeUndefined();
 		expect(withExtensions([], 'logical').model.extensions).toEqual([]);
 	});
 
 	it('ignores live plpgsql while adding and removing other extensions', () => {
-		expect(
-			generateMigrationSQL(
-				compareSchemata(
-					withExtensions(['pgcrypto'], 'logical'),
-					withExtensions(['plpgsql', 'hstore'], 'physical'),
-				),
-			),
-		).toEqual([
+		const diff = compareSchemata(
+			withExtensions(['plpgsql_check'], 'logical'),
+			withExtensions(['plpgsql', 'hstore'], 'physical'),
+		);
+		expect(diff.changes).toEqual([
+			{
+				kind: 'create_extension',
+				table: '',
+				destructive: false,
+				details: 'Create extension "plpgsql_check"',
+				meta: { extension: 'plpgsql_check' },
+			},
+			{
+				kind: 'drop_extension',
+				table: '',
+				destructive: true,
+				details: 'Drop extension "hstore"',
+				meta: { extension: 'hstore' },
+			},
+		]);
+		expect(generateMigrationSQL(diff)).toEqual([
 			'DROP EXTENSION IF EXISTS "hstore" CASCADE;',
-			'CREATE EXTENSION IF NOT EXISTS "pgcrypto";',
+			'CREATE EXTENSION IF NOT EXISTS "plpgsql_check";',
 		]);
 	});
 

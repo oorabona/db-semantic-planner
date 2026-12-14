@@ -13,6 +13,7 @@ function enumModel(values: readonly string[]): ModelIR {
 	return {
 		tables: new Map(),
 		relations: new Map(),
+		extensions: ['plpgsql'],
 		enums: new Map([
 			['moodType', { name: 'moodType', schema: schemaName, values }],
 		]),
@@ -82,6 +83,11 @@ describe('dbsp plan: enum-add-value', () => {
 				address: expect.objectContaining({ kind: 'enum', name: 'moodType' }),
 			}),
 		);
+		expect(
+			result.plan?.declarations?.declarations.filter(
+				({ address }) => address.kind === 'extension',
+			),
+		).toEqual([]);
 		const runId = result.runId!;
 		plannedRunId = runId;
 		const verificationPool = await getTestPool();
