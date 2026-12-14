@@ -117,7 +117,55 @@ written | where id > 1 | select id`);
 		);
 	});
 
-	it('checks the original offset for nonempty runtime bindings and admits empty ones', () => {
+	it('checks the combined wire budget with read bindings and preserves earlier errors', {
+		timeout: 15_000,
+	}, () => {
+		const bundle = compileNqlBundle(`posts | where id > 1 | select id | bind ids
+insert into archivedItems from items where id in (ids)`);
+		const ids = bundle.bindings!.get('ids')!;
+		const final = bundle.mutation as Extract<
+			NonNullable<CompiledNqlQuery['mutation']>,
+			{ type: 'insert_from' }
+		>;
+		const fullBinding: CompiledNqlQuery = {
+			...bundle,
+			bindings: new Map([['ids', { ...ids, where: comparisons(65_535) }]]),
+		};
+		const original = adapter.compile(fullBinding, options);
+		expect(original.parameters).toHaveLength(65_535);
+		expect(original.sql).toMatch(
+			/posts\.id = \$65535\) INSERT INTO archived_items/,
+		);
+		const newRefusal =
+			"Invalid insert_from: insert_from: the NQL statement's default filters exceed PostgreSQL limit 65535";
+		expect(() => adapter.compile(fullBinding, policy)).toThrow(newRefusal);
+		const originalRefusal = {
+			...fullBinding,
+			mutation: { ...final, where: eq('id', 0) },
+		};
+		for (const compileOptions of [options, policy]) {
+			expect(() => adapter.compile(originalRefusal, compileOptions)).toThrow(
+				'Invalid insert_from: insert_from: the NQL statement requires 65536 parameters (65535 from its bindings), exceeding PostgreSQL limit 65535',
+			);
+		}
+		const fullWrite = {
+			...bundle,
+			mutation: { ...final, where: comparisons(65_534) },
+		};
+		expect(adapter.compile(fullWrite, options).parameters).toHaveLength(65_535);
+		for (const filter of [eq('name', 'keep'), comparisons(2)]) {
+			expect(() =>
+				adapter.compile(fullWrite, {
+					...options,
+					defaultFilters: { items: filter },
+				}),
+			).toThrow(newRefusal);
+		}
+	});
+
+	it('checks the original offset for nonempty runtime bindings and admits empty ones', {
+		timeout: 15_000,
+	}, () => {
 		const bundle = compileNqlBundle(`upsert into archivedItems on id from items
   | select id | bind written
 insert into items set id = 1 | select id | bind mat
@@ -138,11 +186,20 @@ mat | select id`);
 			runtimeBindings: new Map([['mat', { columns: ['id'], rows }]]),
 		});
 		const within = withRuntimeRows(31_999, [{ id: 8 }]);
+		expect(adapter.compile(within, options).parameters).toHaveLength(32_000);
 		const atLimit = adapter.compile(within, policy);
 		expect(atLimit.parameters).toHaveLength(32_001);
 		expect(atLimit.parameters.slice(0, 3)).toStrictEqual(['keep', 0, 1]);
 		expect(atLimit.parameters.slice(-2)).toStrictEqual([31_998, 8]);
 		expect(atLimit.sql).toMatch(/VALUES \(CAST\(\$32001 AS integer\)\)/);
+		expect(() =>
+			adapter.compile(within, {
+				...options,
+				defaultFilters: { items: comparisons(33_536) },
+			}),
+		).toThrow(
+			"Invalid upsert_from: upsert_from: the NQL statement's default filters exceed PostgreSQL limit 65535",
+		);
 		const empty = withRuntimeRows(32_001, []);
 		expect(adapter.compile(empty, options).parameters).toHaveLength(32_001);
 		expect(adapter.compile(empty, policy).parameters).toHaveLength(32_002);

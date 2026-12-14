@@ -5480,6 +5480,135 @@ upsert into archive3 on id from src3 where id in (ids)`.run();
 		]);
 	});
 
+	it('nql: keeps direct inserts positional and direct upserts mapped by name', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query(`
+				CREATE TEMP TABLE source_rows (id int4, score int4, label text);
+				CREATE TEMP TABLE reordered (score int4, id int4, label text);
+				CREATE TEMP TABLE renamed (a int4, b int4, c text);
+				CREATE TEMP TABLE wide (id int4, score int4, label text, extra text);
+				CREATE TEMP TABLE narrow (id int4 PRIMARY KEY, score int4);
+				CREATE TEMP TABLE keys (id int4 PRIMARY KEY, label text);
+				CREATE TEMP TABLE by_position (score int4 UNIQUE, id int4, label text);
+				INSERT INTO source_rows VALUES (1, 0, 'a'), (2, 1, 'b');
+			`);
+			const rows = {
+				id: { type: 'integer', primaryKey: true },
+				score: 'integer',
+				label: 'text',
+			} as const;
+			const definition = schema(
+				{
+					source_rows: rows,
+					reordered: { score: rows.score, id: rows.id, label: rows.label },
+					renamed: { a: rows.id, b: rows.score, c: rows.label },
+					wide: { ...rows, extra: 'text' },
+					narrow: { id: rows.id, score: rows.score },
+					keys: { id: rows.id, label: rows.label },
+					by_position: rows,
+				},
+				undefined,
+				{ defaultFilters: { source_rows: eq('score', 0) } },
+			);
+			const filtered = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(client, { borrowedClient: true }),
+			});
+			const unfiltered = filtered.withoutDefaultFilters();
+			const reordered = unfiltered.nql`insert into reordered from source_rows`;
+			expect(reordered.dump()).toMatchObject({
+				sql: 'INSERT INTO reordered SELECT * FROM source_rows',
+				parameters: [],
+			});
+			await reordered.run();
+			expect(
+				(
+					await client.query(
+						'SELECT score, id, label FROM reordered ORDER BY score',
+					)
+				).rows,
+			).toStrictEqual([
+				{ score: 1, id: 0, label: 'a' },
+				{ score: 2, id: 1, label: 'b' },
+			]);
+			const renamed = unfiltered.nql`insert into renamed from source_rows`;
+			expect(renamed.dump()).toMatchObject({
+				sql: 'INSERT INTO renamed SELECT * FROM source_rows',
+				parameters: [],
+			});
+			await renamed.run();
+			expect(
+				(await client.query('SELECT a, b, c FROM renamed ORDER BY a')).rows,
+			).toStrictEqual([
+				{ a: 1, b: 0, c: 'a' },
+				{ a: 2, b: 1, c: 'b' },
+			]);
+			await client.query('TRUNCATE renamed');
+			await filtered.nql`insert into renamed from source_rows`.run();
+			expect(
+				(await client.query('SELECT a, b, c FROM renamed')).rows,
+			).toStrictEqual([{ a: 1, b: 0, c: 'a' }]);
+
+			await unfiltered.nql`insert into wide from source_rows`.run();
+			expect(
+				(
+					await client.query(
+						'SELECT id, score, label, extra FROM wide ORDER BY id',
+					)
+				).rows,
+			).toStrictEqual([
+				{ id: 1, score: 0, label: 'a', extra: null },
+				{ id: 2, score: 1, label: 'b', extra: null },
+			]);
+			await expect(
+				unfiltered.nql`insert into narrow from source_rows`.run(),
+			).rejects.toMatchObject({ code: '42601' });
+			await expect(
+				unfiltered.nql`insert into keys from source_rows`.run(),
+			).rejects.toMatchObject({ code: '42601' });
+			await unfiltered.nql`upsert into narrow on id from source_rows`.run();
+			await unfiltered.nql`upsert into keys on id from source_rows`.run();
+			expect(
+				(await client.query('SELECT id, score FROM narrow ORDER BY id')).rows,
+			).toStrictEqual([
+				{ id: 1, score: 0 },
+				{ id: 2, score: 1 },
+			]);
+			expect(
+				(await client.query('SELECT id, label FROM keys ORDER BY id')).rows,
+			).toStrictEqual([
+				{ id: 1, label: 'a' },
+				{ id: 2, label: 'b' },
+			]);
+
+			await client.query(
+				"TRUNCATE source_rows; INSERT INTO source_rows VALUES (1, 7, 'a'), (2, 7, 'b')",
+			);
+			const physicalOrder = unfiltered.nql`insert into by_position from source_rows`;
+			expect(physicalOrder.dump()).toMatchObject({
+				sql: 'INSERT INTO by_position SELECT * FROM source_rows',
+				parameters: [],
+			});
+			await physicalOrder.run();
+			expect(
+				(await client.query('SELECT id, score FROM by_position ORDER BY score'))
+					.rows,
+			).toStrictEqual([
+				{ id: 7, score: 1 },
+				{ id: 7, score: 2 },
+			]);
+		} finally {
+			try {
+				await client.query(
+					'DROP TABLE IF EXISTS pg_temp.source_rows, pg_temp.reordered, pg_temp.renamed, pg_temp.wide, pg_temp.narrow, pg_temp.keys, pg_temp.by_position',
+				);
+			} finally {
+				client.release();
+			}
+		}
+	});
+
 	it('nql: counts the source filter at the PostgreSQL bind limit', {
 		timeout: 30_000,
 	}, async () => {
@@ -5720,6 +5849,69 @@ written | select id, score`,
 					(await client.query('SELECT id, score FROM mid ORDER BY id')).rows,
 				).toStrictEqual(rows);
 			}
+
+			await client.query('TRUNCATE mid');
+			const qualifiedRecursive = adapter.compile(leaf('source_rows', true), {
+				model,
+				defaultFilters,
+				schemaName: 'pg_temp',
+			});
+			expect({
+				sql: qualifiedRecursive.sql,
+				params: qualifiedRecursive.parameters,
+			}).toStrictEqual({
+				sql: 'WITH RECURSIVE seed_rows AS (SELECT seed.id, seed.score FROM pg_temp.seed), written AS (INSERT INTO pg_temp.mid SELECT * FROM pg_temp.source_rows WHERE source_rows.score = $1 AND source_rows.id = ANY (SELECT seed_rows_subq_0.id FROM seed_rows AS seed_rows_subq_0) RETURNING mid.id AS id, mid.score AS score), source_rows AS (SELECT seed.id, seed.score FROM pg_temp.seed UNION SELECT source_rows.id, source_rows.score FROM source_rows) SELECT written.id, written.score FROM written',
+				params: [0],
+			});
+			await client.query(qualifiedRecursive.sql, [
+				...qualifiedRecursive.parameters,
+			]);
+			expect(
+				(await client.query('SELECT id, score FROM mid')).rows,
+			).toStrictEqual([{ id: 2, score: 0 }]);
+
+			await client.query('TRUNCATE mid');
+			const laterBinding = compileNql(
+				`upsert into mid on id from sourceRows | select id, score | bind written
+seed | select id, score | bind source_rows
+written | select id, score`,
+				model,
+			);
+			if (!laterBinding.success || !laterBinding.ast)
+				throw new Error(JSON.stringify(laterBinding.errors));
+			const ordered = adapter.compile(laterBinding.ast, {
+				model,
+				defaultFilters,
+			});
+			expect({ sql: ordered.sql, params: ordered.parameters }).toStrictEqual({
+				sql: 'WITH written AS (INSERT INTO mid (id, score) SELECT source_rows.id AS id, source_rows.score AS score FROM source_rows WHERE source_rows.score = $1 ON CONFLICT (id) DO UPDATE SET score = excluded.score RETURNING mid.id AS id, mid.score AS score), source_rows AS (SELECT seed.id, seed.score FROM seed) SELECT written.id, written.score FROM written',
+				params: [0],
+			});
+			await client.query(ordered.sql, [...ordered.parameters]);
+			expect(
+				(await client.query('SELECT id, score FROM mid')).rows,
+			).toStrictEqual([{ id: 2, score: 0 }]);
+
+			const simple = variants[1]!;
+			const pruned = adapter.compile(
+				{
+					...simple.bundle,
+					bindings: new Map([
+						...simple.bundle.bindings!,
+						['source_rows', fields('seed')],
+					]),
+				},
+				{ model, defaultFilters },
+			);
+			expect({ sql: pruned.sql, params: pruned.parameters }).toStrictEqual({
+				sql: simple.sql,
+				params: [0],
+			});
+			await client.query('TRUNCATE mid');
+			await client.query(pruned.sql, [...pruned.parameters]);
+			expect(
+				(await client.query('SELECT id, score FROM mid')).rows,
+			).toStrictEqual([{ id: 2, score: 0 }]);
 		} finally {
 			try {
 				await client.query(
