@@ -172,16 +172,19 @@ function legacyTable(name: string, adopt = true): TableIR {
 	};
 }
 
-async function ledgerRowCounts(pool: pg.Pool): Promise<Map<string, number>> {
+async function ledgerRowCounts(
+	pool: pg.Pool,
+	ledgerSchema: string = schema,
+): Promise<Map<string, number>> {
 	const tables = await pool.query<{ readonly table_name: string }>(
 		"SELECT table_name FROM information_schema.tables WHERE table_schema = $1 AND table_name LIKE 'dbsp_ledger_%' ORDER BY table_name",
-		[schema],
+		[ledgerSchema],
 	);
 	const counts = await Promise.all(
 		tables.rows.map(async ({ table_name: tableName }) => {
 			const quotedTable = `"${tableName.replaceAll('"', '""')}"`;
 			const result = await pool.query<{ readonly count: string }>(
-				`SELECT count(*)::text AS count FROM "${schema}".${quotedTable}`,
+				`SELECT count(*)::text AS count FROM "${ledgerSchema}".${quotedTable}`,
 			);
 			return [tableName, Number(result.rows[0]?.count)] as const;
 		}),
@@ -659,6 +662,7 @@ describe('convergePg', () => {
 				],
 			);
 		const ledgerBefore = await ledgerRowCounts(pool);
+		const otherLedgerBefore = await ledgerRowCounts(pool, typesSchema);
 		for (const [options, key] of [
 			[{ mode: 'check', schema: typesSchema, steps }, 'schema'],
 			[{ initialize: 'adopt-existing', schema: typesSchema, steps }, 'schema'],
@@ -674,12 +678,13 @@ describe('convergePg', () => {
 			).toThrow(
 				expect.objectContaining({
 					refusal: 'invalid-options',
-					detail: `converge refuses unknown option ${key}; the published options are mode, initialize, externalIndexes, steps, existingTableIndexes, and the target schema and casing come from the physical model`,
+					detail: `converge refuses unknown option "${key}"; the published options are mode, initialize, externalIndexes, steps, existingTableIndexes, and the target schema and casing come from the physical model`,
 				}),
 			);
 		expect(apply).not.toHaveBeenCalled();
 		await expect(relations()).resolves.toMatchObject({ rows: [] });
 		expect(await ledgerRowCounts(pool)).toEqual(ledgerBefore);
+		expect(await ledgerRowCounts(pool, typesSchema)).toEqual(otherLedgerBefore);
 	});
 
 	it('checks and applies DROP NOT NULL once on a managed column', async () => {

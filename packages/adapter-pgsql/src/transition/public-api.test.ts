@@ -1,13 +1,18 @@
 import { ModelIRImpl } from '@dbsp/core';
 import type { Pool } from 'pg';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import * as physicalModel from '../physical-model/index.js';
 import {
 	createPgPhysicalModel,
 	type PgPhysicalModel,
 } from '../physical-model/index.js';
 import { PgConvergeRefusalError } from './converge.js';
-import { convergePg, convergePgOptionKeys } from './public-api.js';
+import {
+	type ConvergePgCheckOptions,
+	type ConvergePgOptions,
+	convergePg,
+	convergePgOptionKeys,
+} from './public-api.js';
 
 function physicalWithUsers() {
 	return createPgPhysicalModel({
@@ -175,6 +180,12 @@ describe('public convergePg', () => {
 	});
 
 	it('publishes exactly the option keys of the published types', () => {
+		expectTypeOf<(typeof convergePgOptionKeys)[number]>().toEqualTypeOf<
+			keyof ConvergePgOptions
+		>();
+		expectTypeOf<(typeof convergePgOptionKeys)[number]>().toEqualTypeOf<
+			keyof ConvergePgCheckOptions
+		>();
 		expect([...convergePgOptionKeys].sort()).toEqual([
 			'existingTableIndexes',
 			'externalIndexes',
@@ -184,16 +195,37 @@ describe('public convergePg', () => {
 		]);
 	});
 
-	it('refuses an option outside the published types before connecting', () => {
+	it('refuses an own option outside the published types before connecting', () => {
 		const pool = poolThatMustNotConnect();
 		const step = assertStep(undefined);
-		for (const [options, key] of [
-			[{ schema: 'other' }, 'schema'],
-			[{ mode: 'check', schema: 'public' }, 'schema'],
-			[{ dbCasing: 'snake_case' }, 'dbCasing'],
-			[{ mode: 'check', stepz: [step] }, 'stepz'],
-			[{ fkAutoIndex: false }, 'fkAutoIndex'],
-			[{ declaredSequenceNames: new Map() }, 'declaredSequenceNames'],
+		const tail =
+			'; the published options are mode, initialize, externalIndexes, steps, existingTableIndexes, and the target schema and casing come from the physical model';
+		const shared = { mode: 'check', label: 'startup' } as const;
+		for (const [options, refused] of [
+			[{ schema: 'other' }, '"schema"'],
+			[{ mode: 'check', schema: 'public' }, '"schema"'],
+			[{ schema: undefined }, '"schema"'],
+			[{ dbCasing: 'snake_case' }, '"dbCasing"'],
+			[{ dbCasing: 'preserve' }, '"dbCasing"'],
+			[{ mode: 'check', stepz: [step] }, '"stepz"'],
+			[{ fkAutoIndex: false }, '"fkAutoIndex"'],
+			[{ declaredSequenceNames: new Map() }, '"declaredSequenceNames"'],
+			[{ ...shared }, '"label"'],
+			[
+				Object.defineProperty({ mode: 'check' }, 'hidden', {
+					value: true,
+					enumerable: false,
+				}),
+				'"hidden"',
+			],
+			[{ [Symbol('tag')]: true }, '"Symbol(tag)"'],
+			[{ schema: 'a', dbCasing: 'preserve' }, '"schema" and 1 more unknown'],
+			[{ 'bad\nkey"': true }, '"bad\\nkey\\""'],
+			[{ ['k'.repeat(70)]: true }, `"${'k'.repeat(64)}..."`],
+			[
+				Object.assign(() => undefined, { mode: 'check' }),
+				'"length" and 1 more unknown',
+			],
 		] as const) {
 			let caught: unknown;
 			try {
@@ -205,15 +237,17 @@ describe('public convergePg', () => {
 			} catch (error) {
 				caught = error;
 			}
+			expect(caught).toBeInstanceOf(PgConvergeRefusalError);
 			expect(caught).toMatchObject({
 				refusal: 'invalid-options',
-				detail: `converge refuses unknown option ${key}; the published options are mode, initialize, externalIndexes, steps, existingTableIndexes, and the target schema and casing come from the physical model`,
+				changes: [],
+				detail: `converge refuses unknown option ${refused}${tail}`,
 			});
 		}
 		expect(pool.connect).not.toHaveBeenCalled();
 	});
 
-	it('reaches the pool with only published options or none', async () => {
+	it('reaches the pool with only published own options or none', async () => {
 		for (const options of [
 			undefined,
 			{},
@@ -224,6 +258,7 @@ describe('public convergePg', () => {
 				steps: [],
 				existingTableIndexes: 'refuse',
 			},
+			Object.create({ schema: 'other', stepz: [] }),
 		]) {
 			const connect = vi.fn(() => {
 				throw new Error('test pool reached');

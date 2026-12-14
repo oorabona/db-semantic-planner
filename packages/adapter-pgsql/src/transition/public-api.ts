@@ -37,29 +37,52 @@ const PUBLISHED_OPTION_KEYS: {
 	steps: 'steps',
 	existingTableIndexes: 'existingTableIndexes',
 };
+type PublishedOptionKey =
+	| keyof ConvergePgOptions
+	| keyof ConvergePgCheckOptions;
+
 /** Exported for the test that compares it with the published types. */
-export const convergePgOptionKeys: readonly string[] = Object.values(
-	PUBLISHED_OPTION_KEYS,
-);
+export const convergePgOptionKeys: readonly PublishedOptionKey[] =
+	Object.values(PUBLISHED_OPTION_KEYS);
 const publishedOptionKeys: ReadonlySet<PropertyKey> = new Set(
 	convergePgOptionKeys,
 );
 
+/** Longest key text a refusal quotes. */
+const MAX_QUOTED_KEY_LENGTH = 64;
+
+function quotedOptionKey(key: string | symbol): string {
+	const text = String(key);
+	const bounded =
+		text.length > MAX_QUOTED_KEY_LENGTH
+			? `${text.slice(0, MAX_QUOTED_KEY_LENGTH)}...`
+			: text;
+	return `"${escapeDiagnosticText(bounded).replaceAll('"', '\\"')}"`;
+}
+
 /**
- * Refuses an option the published types do not declare, such as `schema`,
- * `dbCasing` or a misspelled key, instead of ignoring it (#1355).
+ * Refuses any own key, enumerable or not, string or symbol, outside the
+ * published option types, such as `schema`, `dbCasing` or a misspelled key,
+ * instead of ignoring it (#1355). The detail names the first such key.
  */
 function refuseUnpublishedOptionKeys(options: unknown): void {
-	if (typeof options !== 'object' || options === null) return;
+	if (
+		(typeof options !== 'object' && typeof options !== 'function') ||
+		options === null
+	)
+		return;
 	const unknown = Reflect.ownKeys(options).filter(
 		(key) => !publishedOptionKeys.has(key),
 	);
-	if (unknown.length > 0)
-		throw new PgConvergeRefusalError(
-			'invalid-options',
-			[],
-			`converge refuses unknown option ${unknown.map((key) => escapeDiagnosticText(String(key))).join(', ')}; the published options are ${convergePgOptionKeys.join(', ')}, and the target schema and casing come from the physical model`,
-		);
+	const first = unknown[0];
+	if (first === undefined) return;
+	const more =
+		unknown.length > 1 ? ` and ${unknown.length - 1} more unknown` : '';
+	throw new PgConvergeRefusalError(
+		'invalid-options',
+		[],
+		`converge refuses unknown option ${quotedOptionKey(first)}${more}; the published options are ${convergePgOptionKeys.join(', ')}, and the target schema and casing come from the physical model`,
+	);
 }
 
 /**
