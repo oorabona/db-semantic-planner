@@ -74,6 +74,7 @@ async function applicationCallbackCause(
 	const wrapper = (refusal as Error).cause as Error;
 	expect(wrapper).toBeInstanceOf(Error);
 	expect(wrapper.constructor.name).toBe('PgApplicationStepError');
+	expect(Object.hasOwn(wrapper, 'cause')).toBe(true);
 	return wrapper.cause;
 }
 
@@ -1969,6 +1970,64 @@ describe('convergePg', () => {
 		},
 	);
 
+	it.each([
+		{ name: 'null', thrown: null, detail: 'null' },
+		{ name: 'undefined', thrown: undefined, detail: 'undefined' },
+		{
+			name: 'structured message',
+			thrown: { message: 'repair\nfailed', code: 'diagnostic-field' },
+			detail: 'repair\\nfailed',
+		},
+		{
+			name: 'unprintable object',
+			thrown: Object.create(null),
+			detail: 'application step callback failed without a diagnostic message',
+		},
+	])(
+		'retains a $name rejection after generated DDL',
+		async ({ thrown, detail }) => {
+			const pool = await getTestPool();
+			const target = `${schema}_after_ddl`;
+			await createSchema(target);
+			try {
+				const desired = createPgPhysicalModel({
+					mode: 'logical',
+					model: model([table('widgets', false)]),
+					schema: target,
+				});
+				const result = convergePhysicalPg(pool, desired, {
+					initialize: 'pristine',
+					steps: [
+						{
+							kind: 'once',
+							id: 'rejected_value',
+							digest: 'v1',
+							phase: 'after-generated-ddl',
+							apply: () => {
+								throw thrown;
+							},
+						},
+					],
+				});
+				const value = await applicationCallbackCause(
+					result,
+					`application step rejected_value: ${detail}`,
+				);
+				expect(value).toBe(thrown);
+				expect(
+					(
+						await pool.query(
+							'SELECT to_regclass($1) IS NOT NULL AS installed',
+							[`${target}.widgets`],
+						)
+					).rows,
+				).toEqual([{ installed: true }]);
+			} finally {
+				await dropSchema(target);
+			}
+		},
+	);
+
 	it('refuses a once declaration whose digest changes after completion', async () => {
 		const pool = await getTestPool();
 		const id = `once-digest-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
@@ -2142,6 +2201,7 @@ describe('convergePg', () => {
 		const id = `timeout-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
 		await convergePg(pool, model([]), { schema, initialize: 'pristine' });
 		const before = await ledgerRowCounts(pool);
+		let driverError: unknown;
 		const result = convergePg(pool, model([]), {
 			schema,
 			steps: [
@@ -2152,15 +2212,23 @@ describe('convergePg', () => {
 					phase: 'after-generated-ddl',
 					statementTimeoutMs: 50,
 					apply: async (tx) => {
-						await tx.query('SELECT pg_catalog.pg_sleep(1)');
+						try {
+							await tx.query('SELECT pg_catalog.pg_sleep(1)');
+						} catch (error) {
+							driverError = error;
+							throw error;
+						}
 					},
 				},
 			],
 		});
+		await expect(result).rejects.toBeInstanceOf(PgConvergeRefusalError);
+		expect(driverError).toBeInstanceOf(Error);
 		const cause = await applicationCallbackCause(
 			result,
-			`application step ${id}: canceling statement due to statement timeout`,
+			`application step ${id}: ${(driverError as Error).message}`,
 		);
+		expect(cause).toBe(driverError);
 		expect(cause).toHaveProperty('code', '57014');
 		expect(await ledgerRowCounts(pool)).toEqual(before);
 	});
@@ -6094,6 +6162,7 @@ describe('convergePg', () => {
 		]);
 		let lockClient: pg.PoolClient | undefined;
 		let inspectCalls = 0;
+		let repairRan = false;
 		const steps = [
 			{
 				kind: 'assert' as const,
@@ -6121,6 +6190,7 @@ describe('convergePg', () => {
 				},
 				apply: async (tx: PgApplicationStepTx) => {
 					await tx.query(`CREATE TABLE "${effectTable}" (id integer)`);
+					repairRan = true;
 				},
 			},
 		];
@@ -6131,7 +6201,10 @@ describe('convergePg', () => {
 			).rejects.toMatchObject({
 				refusal: 'application-step-failed',
 				changes: expect.any(Array),
+				detail: expect.stringContaining(`application step ${id}: 55P03 `),
+				cause: { code: '55P03' },
 			});
+			expect(repairRan).toBe(true);
 			await expect(
 				pool.query<{ readonly event_kind: string }>(
 					`SELECT event_kind FROM "${schema}".dbsp_ledger_event WHERE planned_claim_key = $1 AND event_kind IN ('intent', 'observed')`,

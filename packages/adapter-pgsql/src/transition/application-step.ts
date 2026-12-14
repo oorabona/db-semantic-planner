@@ -521,6 +521,18 @@ export function createPgApplicationStepTx(
 	return createRevocablePgApplicationStepTx(client);
 }
 
+function applicationCallbackMessage(error: unknown): string {
+	try {
+		if (typeof error === 'object' && error !== null && 'message' in error) {
+			const { message } = error;
+			if (typeof message === 'string') return message;
+		}
+		return String(error);
+	} catch {
+		return 'application step callback failed without a diagnostic message';
+	}
+}
+
 async function withPgApplicationStepTx<T>(
 	client: PoolClient,
 	stepId: string,
@@ -539,7 +551,7 @@ async function withPgApplicationStepTx<T>(
 		throw new PgApplicationStepError(
 			'application-step-failed',
 			stepId,
-			error instanceof Error ? error.message : String(error),
+			applicationCallbackMessage(error),
 			{ cause: error, callbackFailure: true },
 		);
 	}
