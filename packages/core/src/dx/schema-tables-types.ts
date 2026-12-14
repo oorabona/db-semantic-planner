@@ -79,6 +79,7 @@ interface RefDefinition<
 interface RefOptionsShape {
 	as?: string;
 	inverse?: string;
+	type?: SchemaColumnType;
 	nullable?: boolean;
 	unique?: boolean;
 	js?: ColumnJsReadType;
@@ -179,7 +180,13 @@ type InferRefColumnNonNullTSType<R extends RefDefinition> = R extends {
 		? bigint
 		: R extends { readonly options: { readonly js: 'string' } }
 			? string
-			: number | string;
+			: R extends {
+						readonly options: {
+							readonly type: infer T extends SchemaColumnType;
+						};
+					}
+				? MapColumnTypeToTS<T>
+				: number | string;
 
 /**
  * Infer the TypeScript type for a column or ref-backed FK definition.

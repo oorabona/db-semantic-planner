@@ -33,7 +33,12 @@ import { buildRelationKeyFields } from '@dbsp/types/internal';
 import type { Pool, QueryResult, QueryResultRow } from 'pg';
 import { DEFAULT_PK_COLUMN } from './assert-field.js';
 import { stripNotValidSuffix } from './check-expression.js';
-import { quoteTypeIdentifier, stripDbTypeSchema } from './db-type.js';
+import {
+	normalizeIdentifierForComparison,
+	quoteTypeIdentifier,
+	splitQualifiedIdentifier,
+	stripDbTypeSchema,
+} from './db-type.js';
 import { generatedSequenceDefaultQuery } from './ddl/generated-sequence-default.js';
 import { normalizeSequenceInteger } from './ddl/generated-source-normalizers.js';
 import { makeObjectName } from './physical-model/index.js';
@@ -108,6 +113,7 @@ interface RawColumn {
 	identity_generation: string | null;
 	is_generated_sequence_default: boolean;
 	regenerable_sequence_name: string | null;
+	unqualified_sequence_name_matches: boolean | null;
 }
 
 interface RawFormattedColumnType {
@@ -405,7 +411,8 @@ async function queryAllCatalogs(
 			        columns.is_nullable, columns.column_default, columns.collation_name,
 			        columns.is_identity, columns.identity_generation,
 			        owned_sequence.oid IS NOT NULL AS is_generated_sequence_default,
-			        owned_sequence.regenerable_name AS regenerable_sequence_name
+			        owned_sequence.regenerable_name AS regenerable_sequence_name,
+			        owned_sequence.unqualified_name_matches AS unqualified_sequence_name_matches
 			 FROM information_schema.columns columns
 			 LEFT JOIN LATERAL (
 			          SELECT owned.oid, CASE WHEN
@@ -432,7 +439,11 @@ async function queryAllCatalogs(
 			                AND dependency.objid = default_value.oid
 			                AND dependency.refclassid = 'pg_catalog.pg_proc'::pg_catalog.regclass
 			            )
-			            THEN owned.relname END AS regenerable_name
+			            THEN owned.relname END AS regenerable_name,
+			            COALESCE(
+			              pg_catalog.to_regclass(pg_catalog.quote_ident(owned.relname))::pg_catalog.oid = owned.oid,
+			              true
+			            ) AS unqualified_name_matches
 			          FROM pg_catalog.pg_namespace namespace
 			          JOIN pg_catalog.pg_class relation
 			            ON relation.relnamespace = namespace.oid
@@ -1260,7 +1271,10 @@ function buildLogicalIdentityMaps(rows: readonly RawLogicalIdentity[]): {
 /** Context bag passed to buildTableIR. */
 interface TableIRContext {
 	tableColumns: Map<string, RawColumn[]>;
-	lateBoundSequenceNames: ReadonlySet<string>;
+	lateBoundSequenceNames: {
+		qualified: ReadonlySet<string>;
+		unqualified: ReadonlySet<string>;
+	};
 	formattedColumnTypes: Map<string, FormattedColumnType>;
 	tablePKs: Map<string, string[]>;
 	fksByConstraint: Map<string, FKEntry>;
@@ -1281,44 +1295,26 @@ interface TableIRContext {
 
 function findLateBoundSequenceNames(
 	columns: readonly RawColumn[],
-): Set<string> {
-	const names = new Set<string>();
+	schema: string,
+): TableIRContext['lateBoundSequenceNames'] {
+	const qualified = new Set<string>();
+	const unqualified = new Set<string>();
 	// PostgreSQL does not record a sequence dependency for the text overload.
 	// Its deparser shows the implicit cast back to regclass.
 	const literalNextval =
 		/^(?:pg_catalog\.)?nextval\(\('((?:[^']|'')*)'::text\)::regclass\)$/;
 	for (const column of columns) {
-		const name = literalNextval.exec(column.column_default ?? '')?.[1];
-		if (name !== undefined)
-			names.add(name.replaceAll("''", "'").replaceAll('"', ''));
+		const literal = literalNextval.exec(column.column_default ?? '')?.[1];
+		if (literal === undefined) continue;
+		const name = literal.replaceAll("''", "'").trim();
+		const parts = splitQualifiedIdentifier(name);
+		if (!parts) {
+			unqualified.add(normalizeIdentifierForComparison(name));
+		} else if (normalizeIdentifierForComparison(parts.schema) === schema) {
+			qualified.add(normalizeIdentifierForComparison(parts.name));
+		}
 	}
-	return names;
-}
-
-function canRecreateSerialName(
-	tableName: string,
-	columnName: string,
-	sequenceName: string,
-	ctx: TableIRContext,
-): boolean {
-	const ordinaryName = makeObjectName(tableName, columnName, 'seq');
-	if (ordinaryName === sequenceName) return true;
-	if (ctx.tableNames.includes(ordinaryName)) return false;
-
-	// A filtered-out table can explain PostgreSQL choosing a numbered name.
-	// Require every earlier name to remain occupied in the source catalogue.
-	const ordinal = Number(/_seq([1-9]\d*)$/.exec(sequenceName)?.[1]);
-	if (
-		!Number.isSafeInteger(ordinal) ||
-		makeObjectName(tableName, columnName, `seq${ordinal}`) !== sequenceName
-	)
-		return false;
-	for (let index = 0; index < ordinal; index++) {
-		const suffix = index === 0 ? 'seq' : `seq${index}`;
-		if (!ctx.tableColumns.has(makeObjectName(tableName, columnName, suffix)))
-			return false;
-	}
-	return true;
+	return { qualified, unqualified };
 }
 
 /** Build a single TableIR from all pre-grouped maps. */
@@ -1370,9 +1366,10 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 		const generatedBySerial =
 			!nullable &&
 			sequenceName != null &&
-			canRecreateSerialName(tableName, col.column_name, sequenceName, ctx) &&
-			!ctx.lateBoundSequenceNames.has(sequenceName) &&
-			!ctx.lateBoundSequenceNames.has(`${ctx.schema}.${sequenceName}`);
+			sequenceName === makeObjectName(tableName, col.column_name, 'seq') &&
+			!ctx.lateBoundSequenceNames.qualified.has(sequenceName) &&
+			(col.unqualified_sequence_name_matches === false ||
+				!ctx.lateBoundSequenceNames.unqualified.has(sequenceName));
 		const column: ColumnIR = {
 			name: col.column_name,
 			type: mapPgType(col.data_type, col.udt_name),
@@ -1595,7 +1592,10 @@ export async function introspectWithExecutor(
 	const tableIndexes = buildIndexMap(raw.indexes);
 	const uniqueColumns = buildUniqueColumnMap(raw.uniqueColumns);
 	const tableColumns = buildColumnMap(raw.columns);
-	const lateBoundSequenceNames = findLateBoundSequenceNames(raw.columns);
+	const lateBoundSequenceNames = findLateBoundSequenceNames(
+		raw.columns,
+		schema,
+	);
 	const formattedColumnTypes = buildFormattedColumnTypeMap(
 		raw.formattedColumnTypes,
 	);

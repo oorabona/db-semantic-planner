@@ -639,7 +639,7 @@ function unquoteIdentifier(id: string): string {
 	return t;
 }
 
-function normalizeIdentifierForComparison(id: string): string {
+export function normalizeIdentifierForComparison(id: string): string {
 	const normalized = normalizeBase(id);
 	return normalized.includes('"')
 		? unquoteIdentifier(normalized)

@@ -48,7 +48,15 @@ describe('dbsp introspect', { concurrent: false }, () => {
 		await createBlogSchema(schema);
 		const pool = await getTestPool();
 		await pool.query(
-			`CREATE TABLE "${schema}".serial_child (id SERIAL PRIMARY KEY REFERENCES "${schema}".authors(id) ON DELETE CASCADE ON UPDATE RESTRICT, counter BIGSERIAL)`,
+			`CREATE TABLE "${schema}".serial_parent (id BIGSERIAL PRIMARY KEY)`,
+		);
+		await pool.query(
+			`CREATE TABLE "${schema}".serial_child (
+				id SERIAL PRIMARY KEY REFERENCES "${schema}".authors(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+				counter BIGSERIAL,
+				wide_id BIGSERIAL REFERENCES "${schema}".companies(id),
+				narrow_id SERIAL REFERENCES "${schema}".serial_parent(id)
+			)`,
 		);
 
 		const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => {
@@ -76,7 +84,27 @@ describe('dbsp introspect', { concurrent: false }, () => {
 			autoIncrement: true,
 		});
 		expect(loaded.model.getRelationsFrom('serialChild')).toEqual([
-			expect.objectContaining({ source: 'serialChild', target: 'authors' }),
+			expect.objectContaining({
+				type: 'belongsTo',
+				source: 'serialChild',
+				target: 'authors',
+				foreignKey: 'id',
+				targetKey: ['id'],
+			}),
+			expect.objectContaining({
+				type: 'belongsTo',
+				source: 'serialChild',
+				target: 'companies',
+				foreignKey: 'wideId',
+				targetKey: ['id'],
+			}),
+			expect.objectContaining({
+				type: 'belongsTo',
+				source: 'serialChild',
+				target: 'serialParent',
+				foreignKey: 'narrowId',
+				targetKey: ['id'],
+			}),
 		]);
 		expect(loaded.model.getRelationsFrom('authors')).toContainEqual(
 			expect.objectContaining({ source: 'authors', target: 'serialChild' }),
@@ -94,11 +122,51 @@ describe('dbsp introspect', { concurrent: false }, () => {
 				statement.startsWith(`CREATE TABLE "${target}"."serial_child"`),
 			),
 		).toEqual([
-			`CREATE TABLE "${target}"."serial_child" (\n  "id" SERIAL,\n  "counter" BIGSERIAL,\n  CONSTRAINT "pk_serial_child" PRIMARY KEY ("id")\n);`,
+			`CREATE TABLE "${target}"."serial_child" (\n  "id" SERIAL,\n  "counter" BIGSERIAL,\n  "wide_id" BIGSERIAL,\n  "narrow_id" SERIAL,\n  CONSTRAINT "pk_serial_child" PRIMARY KEY ("id")\n);`,
 		]);
 		expect(ddl).toContain(
 			`ALTER TABLE "${target}"."serial_child" ADD CONSTRAINT "fk_serial_child_id" FOREIGN KEY ("id") REFERENCES "${target}"."authors" ("id") ON DELETE CASCADE ON UPDATE RESTRICT;`,
 		);
+		expect(ddl).toContain(
+			`ALTER TABLE "${target}"."serial_child" ADD CONSTRAINT "fk_serial_child_wide_id" FOREIGN KEY ("wide_id") REFERENCES "${target}"."companies" ("id");`,
+		);
+		expect(ddl).toContain(
+			`ALTER TABLE "${target}"."serial_child" ADD CONSTRAINT "fk_serial_child_narrow_id" FOREIGN KEY ("narrow_id") REFERENCES "${target}"."serial_parent" ("id");`,
+		);
+
+		schemas.push(target);
+		await createSchema(target);
+		for (const statement of ddl) await pool.query(statement);
+		const columns = await pool.query(
+			`SELECT attname, format_type(atttypid, atttypmod) AS type,
+			        pg_get_serial_sequence($1, attname) AS sequence
+			 FROM pg_attribute
+			 WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped
+			 ORDER BY attnum`,
+			[`${target}.serial_child`],
+		);
+		expect(columns.rows).toEqual([
+			{
+				attname: 'id',
+				type: 'integer',
+				sequence: `${target}.serial_child_id_seq`,
+			},
+			{
+				attname: 'counter',
+				type: 'bigint',
+				sequence: `${target}.serial_child_counter_seq`,
+			},
+			{
+				attname: 'wide_id',
+				type: 'bigint',
+				sequence: `${target}.serial_child_wide_id_seq`,
+			},
+			{
+				attname: 'narrow_id',
+				type: 'integer',
+				sequence: `${target}.serial_child_narrow_id_seq`,
+			},
+		]);
 	});
 });
 
@@ -173,7 +241,7 @@ describe('PostgreSQL SERIAL introspection and re-emission', () => {
 		}
 	});
 
-	it('recreates a numbered SERIAL sequence when the colliding source table is filtered out', async () => {
+	it('keeps the explicit default when a numbered sequence cannot establish its origin', async () => {
 		const source = 'dbsp_serial_collision';
 		const target = 'dbsp_serial_copy';
 		await createSchema(source);
@@ -203,10 +271,49 @@ describe('PostgreSQL SERIAL introspection and re-emission', () => {
 				schema: target,
 			});
 			expect(generateDDL(desired)).toEqual([
-				'CREATE TABLE "dbsp_serial_copy"."widgets" (\n  "id" SERIAL\n);',
+				'CREATE TABLE "dbsp_serial_copy"."widgets" (\n  "id" INT4 NOT NULL DEFAULT nextval(\'dbsp_serial_collision.widgets_id_seq1\'::regclass)\n);',
 			]);
 		} finally {
 			await dropSchema(source);
+		}
+	});
+
+	it('recreates the owned sequence when a late-bound default resolves to an unrelated sequence', async () => {
+		const source = testSchema();
+		const table = `widget_${source.slice(-12)}`;
+		const sequence = `${table}_id_seq`;
+		await createSchema(source);
+		const pool = await getTestPool();
+		try {
+			await pool.query(`CREATE SEQUENCE public."${sequence}"`);
+			await pool.query(`CREATE TABLE "${source}"."${table}" (id SERIAL)`);
+			await pool.query(
+				`CREATE TABLE "${source}".consumer (other integer DEFAULT nextval('${sequence}'::text))`,
+			);
+			expect(
+				(
+					await pool.query(
+						'SELECT to_regclass($1)::oid = to_regclass($2)::oid AS resolves_to_public',
+						[sequence, `public.${sequence}`],
+					)
+				).rows,
+			).toEqual([{ resolves_to_public: true }]);
+			const adapter = await createPgsqlAdapterForSchema(source);
+			const model = await adapter.introspect({
+				schema: source,
+				include: [table],
+			});
+			const desired = createPgPhysicalModel({
+				mode: 'logical',
+				model,
+				schema: 'dbsp_serial_copy',
+			});
+			expect(generateDDL(desired)).toEqual([
+				`CREATE TABLE "dbsp_serial_copy"."${table}" (\n  "id" SERIAL\n);`,
+			]);
+		} finally {
+			await dropSchema(source);
+			await pool.query(`DROP SEQUENCE IF EXISTS public."${sequence}"`);
 		}
 	});
 

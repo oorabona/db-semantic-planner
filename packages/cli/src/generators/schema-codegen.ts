@@ -249,6 +249,7 @@ function generateRefCode(
 	}
 
 	if (hasGeneratedSequence(column)) {
+		refOptions.push(`type: ${singleQuoteEscape(column.type)}`);
 		refOptions.push('autoIncrement: true');
 	}
 

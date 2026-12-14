@@ -684,6 +684,19 @@ describe('ModelIR integration', () => {
 		},
 	);
 
+	it('refuses an authored default on an auto-increment ref column', () => {
+		expect(() =>
+			schema({
+				parents: { id: 'integer' },
+				children: {
+					id: ref('parents', { autoIncrement: true, default: 0 }),
+				},
+			}),
+		).toThrow(
+			'Column "children.id" cannot combine autoIncrement with an authored default',
+		);
+	});
+
 	it('treats an undefined default and a false auto-increment flag as absent', () => {
 		const declared = schema({
 			widgets: {
@@ -721,6 +734,41 @@ describe('ModelIR integration', () => {
 
 		// Assert - FK should match target's PK type
 		expect(authorIdCol!.type).toBe('integer');
+	});
+
+	it('uses the explicit type of a generated ref for local and incoming columns', () => {
+		const declared = schema({
+			parents: { id: 'integer' },
+			children: {
+				id: ref('parents', { type: 'bigint', autoIncrement: true }),
+			},
+			audits: {
+				id: 'integer',
+				childId: ref('children', { as: 'child', autoIncrement: false }),
+				previousChildId: ref('children', {
+					as: 'previousChild',
+					references: ['id'],
+				}),
+			},
+		});
+		type DB = InferDB<typeof declared.definition>;
+		expectTypeOf<DB['children']['id']>().toEqualTypeOf<bigint>();
+		expectTypeOf<
+			typeof declared.tables.children.id._type
+		>().toEqualTypeOf<bigint>();
+		expect(declared.model.getTable('children')?.columns).toEqual([
+			{ name: 'id', type: 'bigint', nullable: false, autoIncrement: true },
+		]);
+		const audits = declared.model.getTable('audits');
+		expect(audits?.columns).toEqual([
+			{ name: 'id', type: 'integer', nullable: false },
+			{ name: 'childId', type: 'bigint', nullable: false },
+			{ name: 'previousChildId', type: 'bigint', nullable: false },
+		]);
+		expect(audits?.foreignKeys).toContainEqual({
+			columns: ['childId'],
+			references: { table: 'children', columns: ['id'] },
+		});
 	});
 });
 
