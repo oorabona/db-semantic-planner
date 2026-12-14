@@ -1,5 +1,19 @@
 # Changelog
 
+## [9.4.1](https://github.com/oorabona/db-semantic-planner/compare/core-v9.4.0...core-v9.4.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **core:** Reject duplicate batch output columns ([#1339](https://github.com/oorabona/db-semantic-planner/issues/1339)) ([cc0f504](https://github.com/oorabona/db-semantic-planner/commit/cc0f50434bb68b5c00e0d565cec47f7914f75d0f))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/nql bumped to 3.1.2
+
 ## [9.4.0](https://github.com/oorabona/db-semantic-planner/compare/core-v9.3.0...core-v9.4.0) (2026-12-13)
 
 

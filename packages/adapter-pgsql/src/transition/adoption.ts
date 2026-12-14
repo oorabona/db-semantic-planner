@@ -1,6 +1,7 @@
 /** Explicit, token-gated admission of a pre-existing object into management. */
 import { isDeepStrictEqual } from 'node:util';
 import {
+	canonicalJsonDigest,
 	outcomeClaimEventId,
 	outcomeClaimId,
 	projectLedgerChain,
@@ -68,6 +69,42 @@ export interface PgPersistedDeclaredAdoptionInput
 	readonly step: NormalizedManagedStep;
 	/** Test-only admitted-path observation; absent from normal callers. */
 	readonly observer?: PgOutcomeCheckpointObserver;
+}
+
+async function observeAdoptedShape(
+	executor: TransitionJournalQueryable,
+	address: LedgerAddress,
+	declaration: LedgerPayload,
+): Promise<LedgerPayload> {
+	const declared = declaration.value;
+	if (
+		address.kind !== 'table' ||
+		declared === null ||
+		typeof declared !== 'object' ||
+		!('shape' in declared)
+	)
+		return declaration;
+	const { rows } = await executor.query(
+		`SELECT col.attname::pg_catalog.text AS name, col.attnum::pg_catalog.int4 AS position
+		 FROM pg_catalog.pg_namespace ns
+		 JOIN pg_catalog.pg_class rel ON rel.relnamespace = ns.oid
+		 JOIN pg_catalog.pg_attribute col ON col.attrelid = rel.oid
+		 WHERE ns.nspname = $1 AND rel.relname = $2 AND col.attnum > 0 AND NOT col.attisdropped
+		 ORDER BY col.attnum`,
+		[address.schema, address.name],
+	);
+	const columnPositions = rows.map(({ name, position }) => {
+		if (typeof name !== 'string' || typeof position !== 'number')
+			throw new Error('table adoption could not read column positions');
+		return { name, position };
+	});
+	const value = {
+		kind: 'table',
+		name: address.name,
+		shape: declared.shape,
+		columnPositions,
+	};
+	return { ...declaration, value, digest: canonicalJsonDigest(value) };
 }
 
 /**
@@ -224,7 +261,8 @@ export async function executePgDeclaredAdoption(
 					};
 				return undefined;
 			},
-			readBack: async () => input.declaration,
+			readBack: (executor) =>
+				observeAdoptedShape(executor, input.address, input.declaration),
 			recordCatalogueIdentity: true,
 			...(input.observer === undefined ? {} : { observer: input.observer }),
 		};

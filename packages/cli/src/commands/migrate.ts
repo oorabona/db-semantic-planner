@@ -29,11 +29,7 @@ export interface MigrateOptions {
 
 export const MIGRATE_OUTCOME_CONTRACT = [
 	['no-drift', 0, 'no schema change to apply; see ledgerMaintenance'],
-	[
-		'applied',
-		0,
-		'admitted additions, adoptions, index records or managed index removals applied',
-	],
+	['applied', 0, 'admitted changes, adoptions, or index operations applied'],
 	['partially-applied', 11, 'some target effects may be durable'],
 	['busy', 21, 'ledger lock or claims are busy; retry later'],
 	['database-read-only', 34, 'target cannot accept managed writes'],
@@ -493,7 +489,7 @@ export function formatMigrateHuman(result: MigrateResult, db: string): string {
 
 export const migrateCommand = new Command('migrate')
 	.description(
-		'Converge without confirmation: applies only the additions, declared adoptions, index records and removals of managed indexes the schema file no longer declares that convergePg admits; refused changes send no DDL that persists, but execution can still be refused or partially applied. Use dbsp plan plus dbsp apply for reviewed changes.',
+		'Converge without confirmation. Applies startup-safe additions, drops NOT NULL on eligible managed columns, adopts declared objects, and manages indexes. An execution can be refused or partially applied. Use dbsp plan plus dbsp apply for reviewed changes.',
 	)
 	.argument('<schema-file>', 'Schema DSL file')
 	.requiredOption('-d, --db <url>', 'Database connection URL (required)')
