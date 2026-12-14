@@ -84,8 +84,11 @@ describe('#1291 fluent documents and parameter intents', () => {
 		);
 		expect(dump.parameters).toEqual([
 			1,
-			{ kind: 'param', value: '[1,2)', toPostgres: doc.toPostgres },
+			{ kind: 'param', value: '[1,2)', toPostgres: expect.any(Function) },
 		]);
+		expect((dump.parameters[1] as { toPostgres(): unknown }).toPostgres()).toBe(
+			'[1,2)',
+		);
 	});
 
 	it('keeps the batch parameter-limit diagnostic with a document in the last slot', () => {

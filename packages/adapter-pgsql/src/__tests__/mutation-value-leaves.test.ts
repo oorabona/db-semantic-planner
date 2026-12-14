@@ -486,10 +486,11 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 		);
 		expect(instance.params[1]).toBe(doc);
 		expect(instance.params[3]).toBe(doc);
-		for (const custom of [
-			{ toPostgres: () => null },
-			{ toJSON: () => undefined },
-		]) {
+		for (const [method, serialized] of [
+			['toPostgres', null],
+			['toJSON', undefined],
+		] as const) {
+			const custom = { [method]: () => serialized };
 			const converted = insert(
 				[
 					{ id: 1, meta: custom },
@@ -500,7 +501,16 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 			expect(converted.sql).toBe(
 				'INSERT INTO posts (id, meta) VALUES ($1, $2), ($3, $4)',
 			);
-			expect(converted.params).toEqual([1, custom, 2, custom]);
+			expect(converted.params).toEqual([
+				1,
+				{ [method]: expect.any(Function) },
+				2,
+				{ [method]: expect.any(Function) },
+			]);
+			for (const parameter of [converted.params[1], converted.params[3]]) {
+				const binding = parameter as Record<typeof method, () => unknown>;
+				expect(binding[method]()).toBe(serialized);
+			}
 		}
 		const symbolFunction = { a: 1, [Symbol('serialise')]: () => null };
 		const viaSymbol = insert(
@@ -532,9 +542,11 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 		expect(viaAccessor.sql).toBe(
 			'INSERT INTO posts (id, meta) VALUES ($1, $2), ($3, $4)',
 		);
-		expect(viaAccessor.params[1]).toBe(accessor);
-		expect(viaAccessor.params[3]).toBe(accessor);
 		expect(getterCalls).toBe(0);
+		const binding = viaAccessor.params[1] as { toJSON(): unknown };
+		expect(binding.toJSON()).toBeUndefined();
+		expect(binding.toJSON()).toBeUndefined();
+		expect(getterCalls).toBe(1);
 		const d0 = new Date(0);
 		const d1 = new Date(1);
 		expect(

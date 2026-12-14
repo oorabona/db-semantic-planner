@@ -661,6 +661,7 @@ export function acceptFluentMutationValue(
 }
 
 const fluentDocumentTransport = new WeakMap<object, boolean>();
+const mutationSerializers = ['toPostgres', 'toJSON'] as const;
 const mutationBindingSources = new WeakMap<object, object>();
 
 /** Source instance of a temporary binding view. */
@@ -711,9 +712,10 @@ function captureMutationBinding(
 	)
 		return value;
 	const prototype = Object.getPrototypeOf(value);
-	const descriptors = Object.getOwnPropertyDescriptors(value);
+	const sourceDescriptors = Object.getOwnPropertyDescriptors(value);
+	const descriptors = { ...sourceDescriptors };
 	const descriptorOf = (key: PropertyKey): PropertyDescriptor | undefined =>
-		Object.getOwnPropertyDescriptor(descriptors, key)?.value ??
+		Object.getOwnPropertyDescriptor(sourceDescriptors, key)?.value ??
 		(prototype === null ? undefined : findPropertyDescriptor(prototype, key));
 	const captured = new Map<PropertyKey, unknown>();
 	const read: ReadProperty = (record, key) => {
@@ -748,19 +750,24 @@ function captureMutationBinding(
 			throw new InvalidOperationError(helper, NOT_A_SUBQUERY);
 	}
 
-	// Match the driver's precedence. A serializer accessor runs with its source
-	// receiver, and its result is a data property so pg cannot read it twice.
-	const postgres = read(value, 'toPostgres');
-	const serializer = typeof postgres === 'function' ? 'toPostgres' : 'toJSON';
-	const hasSerializer = typeof read(value, serializer) === 'function';
+	// A serializer can bypass the document fields entirely. Keep those fields
+	// lazy as well as the serializer getter until PostgreSQL binds the value.
+	const maySerialize = mutationSerializers.some((key) => {
+		const descriptor = descriptorOf(key);
+		return (
+			descriptor?.get !== undefined || typeof descriptor?.value === 'function'
+		);
+	});
 	for (const key of Reflect.ownKeys(descriptors)) {
 		const descriptor = Reflect.get(descriptors, key) as PropertyDescriptor;
 		if ('value' in descriptor) continue;
 		needsValues = true;
 		if (
 			typeof key === 'string' &&
+			key !== 'toJSON' &&
+			key !== 'toPostgres' &&
 			(captured.has(key) ||
-				(descriptor.enumerable && !hasSerializer) ||
+				(descriptor.enumerable && !maySerialize) ||
 				(!ordinary &&
 					descriptor.get !== undefined &&
 					builderReads.get(value, key, descriptor.get) !== undefined))
@@ -772,22 +779,47 @@ function captureMutationBinding(
 				value: read(value, key),
 			});
 		else if (descriptor.get !== undefined)
-			descriptor.get = () => read(value, key);
+			Reflect.set(descriptors, key, {
+				...descriptor,
+				get: () => read(value, key),
+			});
 	}
-	if (hasSerializer) {
-		const method = read(value, serializer) as (...args: unknown[]) => unknown;
+	for (const serializer of mutationSerializers) {
+		const descriptor = descriptorOf(serializer);
+		if (!descriptor) continue;
+		const enumerable =
+			Object.hasOwn(sourceDescriptors, serializer) &&
+			descriptor.enumerable === true;
 		const asCapturedDocument = (result: unknown) =>
 			result === value ? document : result;
-		Reflect.set(descriptors, serializer, {
-			...Object.getOwnPropertyDescriptor(descriptors, serializer)?.value,
-			value: (arg: unknown) => {
+		const captureMethod = (method: unknown) => {
+			if (typeof method !== 'function') return method;
+			return (arg: unknown) => {
 				const input =
 					serializer === 'toPostgres' && typeof arg === 'function'
 						? (nested: unknown) => arg(asCapturedDocument(nested))
 						: arg;
 				return asCapturedDocument(Reflect.apply(method, value, [input]));
-			},
-		});
+			};
+		};
+		if (descriptor.get === undefined) {
+			if (typeof descriptor.value === 'function')
+				Reflect.set(descriptors, serializer, {
+					...descriptor,
+					enumerable,
+					value: captureMethod(descriptor.value),
+				});
+		} else {
+			let capturedMethod: { readonly value: unknown } | undefined;
+			Reflect.set(descriptors, serializer, {
+				configurable: descriptor.configurable,
+				enumerable,
+				get() {
+					capturedMethod ??= { value: captureMethod(read(value, serializer)) };
+					return capturedMethod.value;
+				},
+			});
+		}
 	}
 	const document: object = Object.create(prototype, descriptors);
 	if (ordinary) fluentDocumentTransport.set(document, needsValues);
