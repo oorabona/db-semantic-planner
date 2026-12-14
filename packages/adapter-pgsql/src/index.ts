@@ -186,6 +186,7 @@ export {
 	PgTransactionAbortedError,
 	PgTransactionAbortSignalError,
 	PgTransactionOptionsError,
+	PgTransactionSessionTimeoutError,
 	PgTransactionTimeoutError,
 } from './pgsql-adapter.js';
 // PostgreSQL physical-name authority

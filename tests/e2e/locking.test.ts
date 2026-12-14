@@ -7,10 +7,13 @@
  * - Lock strengths produce correct SQL and execute against real PostgreSQL
  */
 
+import { setTimeout as delay } from 'node:timers/promises';
 import {
 	createPgAdapter,
 	PgAdapter,
 	PgTransactionAbortSignalError,
+	PgTransactionOptionsError,
+	PgTransactionSessionTimeoutError,
 	PgTransactionTimeoutError,
 } from '@dbsp/adapter-pgsql';
 import {
@@ -479,6 +482,162 @@ describe('E15 — Row-level locking', () => {
 			await holder.query('ROLLBACK').catch(() => undefined);
 			holder.release();
 		}
+	});
+
+	it('sets idle and whole-transaction timeouts locally and gates transaction_timeout by server version', async () => {
+		const pool = await getTestPool();
+		const adapter = createPgAdapter(pool);
+		const orm = createOrm({ schema: jobSchema, adapter });
+		const version = Number(
+			(await pool.query('SHOW server_version_num')).rows[0].server_version_num,
+		);
+		const idleSql =
+			"SELECT current_setting('idle_in_transaction_session_timeout') AS timeout";
+		await expect(
+			orm.transaction((tx) => tx.raw(idleSql), {
+				idleInTransactionTimeoutMs: 2345,
+			}),
+		).resolves.toEqual([{ timeout: '2345ms' }]);
+
+		const callback = vi.fn(async () => undefined);
+		if (version < 170000) {
+			const refusal = orm.transaction(callback, { transactionTimeoutMs: 3456 });
+			await expect(refusal).rejects.toBeInstanceOf(PgTransactionOptionsError);
+			await expect(refusal).rejects.toThrow(
+				'transactionTimeoutMs requires PostgreSQL 17 or newer',
+			);
+			expect(callback).not.toHaveBeenCalled();
+		} else {
+			const totalSql =
+				"SELECT current_setting('transaction_timeout') AS timeout";
+			await expect(
+				orm.transaction((tx) => tx.raw(totalSql), {
+					transactionTimeoutMs: 3456,
+				}),
+			).resolves.toEqual([{ timeout: '3456ms' }]);
+			await expect(adapter.executeRaw(totalSql)).resolves.toEqual([
+				{ timeout: '0' },
+			]);
+		}
+		await expect(adapter.executeRaw(idleSql)).resolves.toEqual([
+			{ timeout: '0' },
+		]);
+		await orm.transaction(async (outer) => {
+			await expect(
+				outer.transaction((inner) => inner.raw(idleSql), {
+					idleInTransactionTimeoutMs: 2345,
+				}),
+			).resolves.toEqual([{ timeout: '2345ms' }]);
+			await expect(outer.raw(idleSql)).resolves.toEqual([{ timeout: '0' }]);
+		});
+	});
+
+	it('reports a fatal idle transaction timeout and replaces the dead connection', async () => {
+		const pool = await getTestPool();
+		const adapter = createPgAdapter(pool);
+		let endedPid: number | undefined;
+		let callbackResumed = false;
+		const expired = adapter.transaction(
+			async (tx) => {
+				const [row] = await tx.executeRaw<{ pid: number }>(
+					'SELECT pg_backend_pid() AS pid',
+				);
+				endedPid = row?.pid;
+				await delay(500);
+				callbackResumed = true;
+				await tx.executeRaw('SELECT 1');
+			},
+			{ idleInTransactionTimeoutMs: 100 },
+		);
+		await expect(expired).rejects.toBeInstanceOf(
+			PgTransactionSessionTimeoutError,
+		);
+		await expect(expired).rejects.toMatchObject({
+			timeout: 'idle_in_transaction_session_timeout',
+			cause: { code: '25P03', severity: 'FATAL' },
+		});
+		expect(callbackResumed).toBe(false);
+		expect(endedPid).toEqual(expect.any(Number));
+		const result = await pool.query(
+			'SELECT pg_backend_pid() AS pid, EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1) AS expired_backend_exists',
+			[endedPid],
+		);
+		expect(result.rows).toEqual([
+			{ pid: expect.any(Number), expired_backend_exists: false },
+		]);
+		expect(result.rows[0].pid).not.toBe(endedPid);
+	});
+
+	it('reports session expiry from a savepoint even if the outer callback handles it', async () => {
+		const pool = await getTestPool();
+		const orm = createOrm({
+			schema: jobSchema,
+			adapter: createPgAdapter(pool),
+		});
+		const expired = orm.transaction(async (outer) => {
+			await outer.raw(
+				`INSERT INTO "${SCHEMA}".jobs (status, priority) VALUES ('nested-idle-timeout', 1)`,
+			);
+			await expect(
+				outer.transaction(
+					async (inner) => {
+						await inner.raw('SELECT 1');
+						await delay(500);
+					},
+					{ idleInTransactionTimeoutMs: 100 },
+				),
+			).rejects.toBeInstanceOf(PgTransactionSessionTimeoutError);
+			return 'handled';
+		});
+		await expect(expired).rejects.toMatchObject({
+			name: 'PgTransactionSessionTimeoutError',
+			timeout: 'idle_in_transaction_session_timeout',
+			cause: { code: '25P03', severity: 'FATAL' },
+		});
+		expect(
+			(
+				await pool.query(
+					`SELECT status FROM "${SCHEMA}".jobs WHERE status = 'nested-idle-timeout'`,
+				)
+			).rows,
+		).toEqual([]);
+	});
+
+	it('reports a fatal whole-transaction timeout and rolls back its work', async ({
+		skip,
+	}) => {
+		const pool = await getTestPool();
+		if (
+			Number(
+				(await pool.query('SHOW server_version_num')).rows[0]
+					.server_version_num,
+			) < 170000
+		)
+			skip();
+
+		const adapter = createPgAdapter(pool);
+		await expect(
+			adapter.transaction(
+				async (tx) => {
+					await tx.executeRaw(
+						`INSERT INTO "${SCHEMA}".jobs (status, priority) VALUES ('total-timeout', 1)`,
+					);
+					await tx.executeRaw('SELECT pg_sleep(0.5)');
+				},
+				{ transactionTimeoutMs: 100 },
+			),
+		).rejects.toMatchObject({
+			name: 'PgTransactionSessionTimeoutError',
+			timeout: 'transaction_timeout',
+			cause: { code: '25P04', severity: 'FATAL' },
+		});
+		expect(
+			(
+				await pool.query(
+					`SELECT status FROM "${SCHEMA}".jobs WHERE status = 'total-timeout'`,
+				)
+			).rows,
+		).toEqual([]);
 	});
 
 	it('AbortSignal destroys a pool-owned transaction blocked on a row lock', async () => {

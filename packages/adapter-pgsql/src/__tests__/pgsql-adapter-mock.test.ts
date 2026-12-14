@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { POSTGRESQL_CAPABILITIES } from '@dbsp/core';
 /**
  * Strict branch-coverage tests for pgsql-adapter.ts using pg.Pool mocks.
@@ -24,6 +25,7 @@ import {
 import type { Pool, PoolClient } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
 import {
+	derivePgCapabilitiesForVersion,
 	introspect,
 	PgAdvisoryLockOptionsError,
 	PgPreparedStatementReplayError,
@@ -863,6 +865,76 @@ describe('PgAdapter.transaction — BEGIN/COMMIT success path', () => {
 			"SET LOCAL statement_timeout = '600000ms'",
 			'COMMIT',
 		]);
+	});
+
+	it('sets session-ending timeouts on PostgreSQL 17 before the first callback statement', async () => {
+		const client = Object.assign(
+			new EventEmitter(),
+			makeClient(async (sql) => ({
+				rows:
+					sql === 'SHOW server_version_num'
+						? [{ server_version_num: '170000' }]
+						: [],
+				rowCount: 0,
+			})),
+		);
+		const adapter = createPgAdapter(makePool({ rows: [] }, client));
+		await adapter.transaction(async (tx) => await tx.executeRaw('SELECT 1'), {
+			idleInTransactionTimeoutMs: 200,
+			transactionTimeoutMs: 300,
+		});
+
+		expect(queryCalls(client.query as ReturnType<typeof vi.fn>)).toEqual([
+			'BEGIN',
+			'SHOW server_version_num',
+			"SET LOCAL idle_in_transaction_session_timeout = '200ms'",
+			"SET LOCAL transaction_timeout = '300ms'",
+			'SELECT 1',
+			'COMMIT',
+		]);
+		expect(client.listenerCount('error')).toBe(0);
+	});
+
+	it('refuses transaction_timeout before sending SET LOCAL on PostgreSQL 16', async () => {
+		const client = Object.assign(
+			new EventEmitter(),
+			makeClient(async (sql) => ({
+				rows:
+					sql === 'SHOW server_version_num'
+						? [{ server_version_num: '160016' }]
+						: [],
+				rowCount: 0,
+			})),
+		);
+		const adapter = createPgAdapter(makePool({ rows: [] }, client));
+		const callback = vi.fn(async () => undefined);
+		await expect(
+			adapter.transaction(callback, {
+				idleInTransactionTimeoutMs: 200,
+				transactionTimeoutMs: 300,
+			}),
+		).rejects.toBeInstanceOf(PgTransactionOptionsError);
+
+		expect(callback).not.toHaveBeenCalled();
+		expect(queryCalls(client.query as ReturnType<typeof vi.fn>)).toEqual([
+			'BEGIN',
+			'SHOW server_version_num',
+			'ROLLBACK',
+		]);
+		expect(client.release).toHaveBeenCalledWith();
+		expect(client.listenerCount('error')).toBe(0);
+	});
+
+	it('projects the whole-transaction timeout capability from PostgreSQL 17', () => {
+		expect(
+			derivePgCapabilitiesForVersion('16.16').supportsTransactionTimeout,
+		).toBe(false);
+		expect(
+			derivePgCapabilitiesForVersion('17').supportsTransactionTimeout,
+		).toBe(true);
+		expect(
+			derivePgCapabilitiesForVersion('18.7').supportsTransactionTimeout,
+		).toBe(true);
 	});
 
 	it('rejects invalid runtime transaction option values before SQL', async () => {

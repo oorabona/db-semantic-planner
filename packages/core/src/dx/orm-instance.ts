@@ -176,6 +176,8 @@ function hasTransactionOptions(
 			options.readOnly !== undefined ||
 			options.lockTimeoutMs !== undefined ||
 			options.statementTimeoutMs !== undefined ||
+			options.idleInTransactionTimeoutMs !== undefined ||
+			options.transactionTimeoutMs !== undefined ||
 			options.signal !== undefined)
 	);
 }
@@ -1022,7 +1024,7 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 			) {
 				return Promise.reject(
 					new Error(
-						'This adapter does not support transaction options (isolationLevel/readOnly/lockTimeoutMs/statementTimeoutMs/signal); it does not declare supportsTransactionOptions.',
+						'This adapter does not support transaction options (isolationLevel/readOnly/lockTimeoutMs/statementTimeoutMs/idleInTransactionTimeoutMs/transactionTimeoutMs/signal); it does not declare supportsTransactionOptions.',
 					),
 				);
 			}

@@ -217,6 +217,10 @@ export interface TransactionBeginOptions {
 }
 
 export interface TransactionOptions extends TransactionBeginOptions {
+	/** PostgreSQL idle-in-transaction limit in milliseconds. Expiry ends the session. */
+	readonly idleInTransactionTimeoutMs?: number;
+	/** PostgreSQL 17+ whole-transaction limit in milliseconds. Expiry ends the session. */
+	readonly transactionTimeoutMs?: number;
 	readonly signal?: AbortSignal;
 }
 

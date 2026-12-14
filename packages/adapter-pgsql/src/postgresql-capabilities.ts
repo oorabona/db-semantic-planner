@@ -7,6 +7,7 @@ import {
 } from './transition/index-feature-capabilities.js';
 
 const POSTGRESQL_CAPABILITY_FLOOR = serverVersionNum('10')!;
+const TRANSACTION_TIMEOUT_MIN_VERSION = serverVersionNum('17')!;
 const STRICT_POSTGRESQL_VERSION_RE = /^\d+(\.\d+){0,2}$/;
 const POSTGRESQL_CAPABILITY_TARGET_VERSIONS = new WeakMap<
 	DialectCapabilities,
@@ -70,6 +71,7 @@ export function derivePgCapabilitiesForVersion(
 	}
 
 	const caps: MutableDialectCapabilities = { ...POSTGRESQL_CAPABILITIES };
+	caps.supportsTransactionTimeout = supportsPgTransactionTimeout(actual);
 	for (const projection of INDEX_FEATURE_CAPABILITY_PROJECTIONS) {
 		if (actual < projection.descriptor.predicate.minServerVersionNum) {
 			caps[projection.flag] = false;
@@ -77,6 +79,10 @@ export function derivePgCapabilitiesForVersion(
 	}
 	POSTGRESQL_CAPABILITY_TARGET_VERSIONS.set(caps, trimmed);
 	return caps;
+}
+
+export function supportsPgTransactionTimeout(versionNum: number): boolean {
+	return versionNum >= TRANSACTION_TIMEOUT_MIN_VERSION;
 }
 
 export function getPostgresqlCapabilitiesTargetVersion(

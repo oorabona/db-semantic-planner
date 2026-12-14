@@ -118,6 +118,9 @@ export interface DialectCapabilities {
 	 */
 	readonly supportsLockWaitPolicies?: boolean;
 
+	/** Supports the PostgreSQL 17+ transaction_timeout setting. */
+	readonly supportsTransactionTimeout?: boolean;
+
 	/** Supports schema prefixes (e.g., schema.table) */
 	readonly supportsSchemas: boolean;
 

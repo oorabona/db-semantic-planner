@@ -56,11 +56,24 @@ if (result.updated !== 2) {
 
 The callback receives `tx`, an ORM instance bound to the connection the transaction is running on. Its return value becomes the resolved value of `orm.transaction()`.
 
+## PostgreSQL transaction time limits
+
+Pass the limits in the second argument to `orm.transaction()`. The adapter applies them using `SET LOCAL` before it invokes the callback. Values are in milliseconds and are clamped to 1 through 600,000.
+
+| Option | Bounds |
+| --- | --- |
+| `lockTimeoutMs` | Waiting to acquire a lock |
+| `statementTimeoutMs` | Execution of a single statement |
+| `idleInTransactionTimeoutMs` | Time spent idle with a transaction open |
+| `transactionTimeoutMs` | Total transaction duration on PostgreSQL 17 and later |
+
+`transactionTimeoutMs` is refused before the callback runs on older PostgreSQL servers. When either session-ending limit expires, `transaction()` rejects with `PgTransactionSessionTimeoutError` from `@dbsp/adapter-pgsql`. Its `timeout` identifies the PostgreSQL setting, and `cause` retains the PostgreSQL error. PostgreSQL ends the connection and rolls back the transaction, including any enclosing transaction if the limit was applied inside a savepoint.
+
 ## What it guarantees
 
 - The callback's work commits together, or not at all.
 - **A statement issued inside the transaction never executes after the boundary** — not even one you forgot to `await`. It is drained before the commit, or refused.
-- A nested `transaction()` is a real savepoint. If you await it, you can catch its failure without losing the parent's work.
+- A nested `transaction()` is a real savepoint. If you await it, you can catch a failure at that savepoint while the connection remains usable.
 - **A nested `transaction()` must be awaited** before the parent callback returns.
 - The connection never returns to the pool with a transaction still open on it.
 - dbsp never reports success when nothing committed. PostgreSQL answers `COMMIT` on a broken transaction with the command tag `ROLLBACK`, and dbsp checks.
@@ -226,7 +239,7 @@ If you genuinely need to carry on past a statement that may fail, isolate it in 
 
 ## Nested transactions are savepoints
 
-A `transaction()` inside a `transaction()` is a real `SAVEPOINT`, so a failure inside it can be caught and survived without losing the parent's work:
+A `transaction()` inside a `transaction()` is a real `SAVEPOINT`. The parent can catch a statement failure inside that savepoint and continue on the same connection.
 
 ```typescript
 // doctest: real-db-only — requires a live PostgreSQL connection
