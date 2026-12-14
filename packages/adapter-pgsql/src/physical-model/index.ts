@@ -17,10 +17,7 @@ import {
 	type PhysicalNameInventory,
 } from '@dbsp/types/internal';
 import { validatePgSerialDefault } from '../ddl/column-emission-decision.js';
-import {
-	hasDeclaredSingleColumnFkIndex,
-	shouldEmitAutoFkIndex,
-} from '../ddl/fk-index-coverage.js';
+import { shouldEmitAutoFkIndex } from '../ddl/fk-index-coverage.js';
 import {
 	getNamingPluginForDbCasing,
 	identityNaming,
@@ -352,7 +349,9 @@ export function createPgPhysicalModel(
 				logicalIndexColumn !== undefined &&
 				shouldEmitAutoFkIndex(table, logicalIndexColumn)
 			) {
-				if (hasDeclaredSingleColumnFkIndex(table, logicalIndexColumn)) {
+				if (
+					table.indexes.some((index) => index.columns[0] === logicalIndexColumn)
+				) {
 					if (autoIndexName === undefined) autoPositions.push(position);
 				} else {
 					autoIndexName = pgAutoFkIndexName(physicalTable, indexColumn);

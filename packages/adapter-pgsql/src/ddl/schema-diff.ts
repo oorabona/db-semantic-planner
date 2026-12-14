@@ -608,42 +608,71 @@ export function compareSchemata(
 	};
 }
 
-function annotatePartialIndexNameConflicts(
+export function partialIndexAdditionNames(
 	changes: readonly SchemaChange[],
-	dbTables: ReadonlyMap<string, TableIR>,
-): readonly SchemaChange[] {
+): Map<SchemaChange, string> {
 	const additions = new Map<SchemaChange, string>();
 	for (const change of changes) {
-		if (change.kind !== 'create_index' || !dbTables.has(change.table)) continue;
+		if (change.kind !== 'create_index') continue;
 		const index = indexForChange(change);
 		if (index?.where !== undefined) {
 			additions.set(change, indexReplacementKey(change.table, index));
 		}
 	}
+	return additions;
+}
+
+export function annotatePartialIndexNameConflicts(
+	changes: readonly SchemaChange[],
+	dbTables: ReadonlyMap<string, TableIR>,
+	catalogueIndexes: readonly {
+		readonly name: string;
+		readonly table: string;
+	}[] = [],
+): readonly SchemaChange[] {
+	const additions = partialIndexAdditionNames(changes);
 	if (additions.size === 0) return changes;
-	const replacements = new Map<string, Set<string>>();
-	for (const change of changes) {
-		if (change.kind !== 'drop_index') continue;
-		const index = indexForChange(change);
-		if (index === undefined) continue;
-		const names = replacements.get(change.table) ?? new Set<string>();
-		names.add(indexReplacementKey(change.table, index));
-		replacements.set(change.table, names);
+	const liveNames = new Map<string, string>();
+	for (const index of catalogueIndexes) liveNames.set(index.name, index.table);
+	for (const table of dbTables.values()) {
+		if (table.primaryKeyName !== undefined)
+			liveNames.set(table.primaryKeyName, table.name);
+		for (const column of table.columns) {
+			if (column.uniqueConstraintName !== undefined)
+				liveNames.set(column.uniqueConstraintName, table.name);
+		}
+		for (const index of table.indexes) {
+			if (index.name !== undefined) liveNames.set(index.name, table.name);
+		}
 	}
-	const liveNames = new Set(
-		[...dbTables.values()].flatMap((table) =>
-			table.indexes.map((index) => index.name),
-		),
-	);
+	const releases = new Map<string, SchemaChange>();
+	const droppedTables = new Map<string, SchemaChange>();
+	for (const change of changes) {
+		if (change.kind === 'drop_table') {
+			droppedTables.set(change.table, change);
+		} else if (change.kind === 'drop_index') {
+			const index = indexForChange(change);
+			if (index) releases.set(indexReplacementKey(change.table, index), change);
+		} else if (
+			change.kind === 'drop_primary_key' &&
+			typeof change.meta?.name === 'string'
+		) {
+			releases.set(change.meta.name, change);
+		} else if (
+			change.kind === 'alter_column_unique' &&
+			change.meta?.unique === false &&
+			typeof change.meta.constraintName === 'string'
+		) {
+			releases.set(change.meta.constraintName, change);
+		}
+	}
 	return changes.map((change) => {
 		const name = additions.get(change);
-		if (
-			name === undefined ||
-			!liveNames.has(name) ||
-			replacements.get(change.table)?.has(name)
-		) {
-			return change;
-		}
+		const owner = name === undefined ? undefined : liveNames.get(name);
+		if (name === undefined || owner === undefined) return change;
+		const release = releases.get(name) ?? droppedTables.get(owner);
+		if (release)
+			return release.destructive ? { ...change, destructive: true } : change;
 		return { ...change, meta: { ...change.meta, indexNameInUse: true } };
 	});
 }

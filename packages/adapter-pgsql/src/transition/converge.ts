@@ -1977,16 +1977,20 @@ async function assertExistingTableAdmissions(input: {
 		!isCreated(name) &&
 		facts.get(relationKey(schema, name))?.relispartition === true;
 	for (const change of changes) {
-		if (change.kind === 'create_index' && !isCreated(change.table)) {
+		if (change.kind === 'create_index') {
 			const index = indexForChange(change);
 			const name = index?.name ?? '';
-			if (facts.get(relationKey(schema, change.table))?.relkind === 'p')
+			const existingTable = !isCreated(change.table);
+			if (
+				existingTable &&
+				facts.get(relationKey(schema, change.table))?.relkind === 'p'
+			)
 				throw refusal(
 					'unsupported-change',
 					[change],
 					`converge refuses create_index ${name} on partitioned table ${change.table}`,
 				);
-			if ((index?.expressions?.length ?? 0) > 0)
+			if (existingTable && (index?.expressions?.length ?? 0) > 0)
 				throw refusal(
 					'unsupported-change',
 					[change],
@@ -1994,7 +1998,10 @@ async function assertExistingTableAdmissions(input: {
 				);
 			// Vacancy: the executor treats a managed object at a creation's address as
 			// applied and skips its DDL, and relation names are unique per schema.
-			if (await relationNameHeld(client, schema, name))
+			if (
+				(existingTable || index?.where !== undefined) &&
+				(await relationNameHeld(client, schema, name))
+			)
 				throw refusal(
 					'unsupported-change',
 					[change],
@@ -2002,7 +2009,9 @@ async function assertExistingTableAdmissions(input: {
 						? `converge refuses create_index ${name} on ${change.table}: a relation of that name already exists; drop it or rename the declaration first`
 						: `converge refuses create_index ${name} on ${change.table}: a relation of that name already exists; give the new partial index a distinct name`,
 				);
-			const dropped = droppedIndexes.get(change.table);
+			const dropped = existingTable
+				? droppedIndexes.get(change.table)
+				: undefined;
 			if (dropped)
 				throw refusal(
 					'unsupported-change',

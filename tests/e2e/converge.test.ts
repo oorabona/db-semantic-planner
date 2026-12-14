@@ -3861,24 +3861,30 @@ describe('convergePg', () => {
 				adapter,
 				withPartialIndex(),
 			);
-			expect(() => generateMigrationSQL(collision)).toThrow(
-				'give the new partial index a distinct name',
-			);
-			expect(() => generateDownSQL(collision)).toThrow(
-				'give the new partial index a distinct name',
-			);
-			await expect(
-				convergePhysicalPg(pool, withPartialIndex(), {
-					existingTableIndexes: 'build-in-transaction',
-				}),
-			).rejects.toMatchObject({
-				refusal: 'unsupported-change',
-				detail: expect.stringContaining(
-					'give the new partial index a distinct name',
-				),
-			});
+			const collisionMessage =
+				'Cannot add partial index idx_children_parent_id on children: an index of that name already exists; give the new partial index a distinct name';
+			expect(() => generateMigrationSQL(collision)).toThrow(collisionMessage);
+			expect(() => generateDownSQL(collision)).toThrow(collisionMessage);
+			for (const name of [undefined, 'idx_children_parent_id']) {
+				await expect(
+					convergePhysicalPg(pool, withPartialIndex(name), {
+						existingTableIndexes: 'build-in-transaction',
+					}),
+				).rejects.toMatchObject({
+					refusal: 'unsupported-change',
+					detail:
+						'converge refuses create_index idx_children_parent_id on children: a relation of that name already exists; give the new partial index a distinct name',
+				});
+			}
 			expect(await indexes()).toEqual(before);
 			const desired = withPartialIndex('idx_children_parent_id_active');
+			const distinct = await comparePhysicalDatabaseSchema(adapter, desired);
+			expect(generateMigrationSQL(distinct)).toEqual([
+				`CREATE INDEX "idx_children_parent_id_active" ON "${target}"."children" ("parent_id") WHERE (nickname IS NOT NULL);`,
+			]);
+			expect(generateDownSQL(distinct)).toEqual([
+				`DROP INDEX IF EXISTS "${target}"."idx_children_parent_id_active";`,
+			]);
 			await expect(
 				convergePhysicalPg(pool, desired, {
 					existingTableIndexes: 'build-in-transaction',
@@ -3897,6 +3903,58 @@ describe('convergePg', () => {
 			await expect(
 				convergePhysicalPg(pool, desired, { mode: 'check' }),
 			).resolves.toEqual({ kind: 'no-drift' });
+			const childModel = defineSchema(tables, {
+				children: {
+					indexes: [
+						{
+							name: 'idx_children_parent_id_active',
+							columns: ['parent_id'],
+							where: 'nickname IS NOT NULL',
+						},
+					],
+				},
+			}).model;
+			const newTableCollision = createPgPhysicalModel({
+				mode: 'logical',
+				schema: target,
+				fkAutoIndex: false,
+				model: model([
+					...childModel.tables.values(),
+					{
+						...table('extras', false),
+						indexes: [
+							{
+								name: 'idx_children_parent_id',
+								columns: ['id'],
+								where: 'id > 0',
+							},
+						],
+					},
+				]),
+			});
+			await expect(
+				convergePhysicalPg(pool, newTableCollision, { mode: 'check' }),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses create_index idx_children_parent_id on extras: a relation of that name already exists; give the new partial index a distinct name',
+			});
+			await pool.query(
+				`ALTER TABLE "${target}"."parents" RENAME CONSTRAINT "pk_parents" TO "idx_existing_pk"`,
+			);
+			const next = model([
+				...childModel.tables.values(),
+				{
+					...table('extras', false),
+					indexes: [
+						{ name: 'idx_existing_pk', columns: ['id'], where: 'id > 0' },
+					],
+				},
+			]);
+			const held = await comparePhysicalDatabaseSchema(adapter, physical(next));
+			expect(() => generateMigrationSQL(held)).toThrow(
+				'give the new partial index a distinct name',
+			);
 		} finally {
 			await dropSchema(target);
 		}

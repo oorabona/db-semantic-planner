@@ -797,6 +797,14 @@ describe('DDL Generator', () => {
 					where: 'id > 0',
 				},
 			],
+			[
+				'explicitly colliding partial composite index',
+				{
+					name: 'idx_posts_user_id',
+					columns: ['user_id', 'id'],
+					where: 'id > 0',
+				},
+			],
 		] satisfies readonly [string, IndexIR][])(
 			'generates a distinct FK lookup index after a declared %s',
 			(description: string, declaredIndex: IndexIR) => {

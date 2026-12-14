@@ -501,8 +501,14 @@ function changesAppliedByUp(
 		(change) => change.meta?.indexNameInUse === true,
 	);
 	if (conflict) {
+		const index = conflict.meta?.index as IndexIR;
+		const name = requiredPhysicalIndexName(
+			index,
+			conflict.table,
+			options?.schemaName,
+		);
 		throw new Error(
-			`Cannot add the partial index on ${escapeDiagnosticText(conflict.table)}: an index of that name already exists; give the new partial index a distinct name`,
+			`Cannot add partial index ${escapeDiagnosticText(name)} on ${escapeDiagnosticText(conflict.table)}: an index of that name already exists; give the new partial index a distinct name`,
 		);
 	}
 	return supportedChanges;

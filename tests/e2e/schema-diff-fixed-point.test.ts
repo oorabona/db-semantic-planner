@@ -256,6 +256,43 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 		expect((await changes(desired)).changes).toEqual([]);
 	});
 
+	it.each(['index', 'table'] as const)(
+		'reuses an index name after the migration drops its former %s',
+		async (owner) => {
+			const old = table('old', [column('id', 'integer')], {
+				indexes: [{ name: 'by_tag', columns: ['id'] }],
+			});
+			const posts = table('posts', [column('id', 'integer')]);
+			await apply(model([old, posts]));
+			const desired = model([
+				...(owner === 'index' ? [{ ...old, indexes: [] }] : []),
+				{
+					...posts,
+					indexes: [{ name: 'by_tag', columns: ['id'], where: 'id > 0' }],
+				},
+			]);
+			const diff = await changes(desired);
+			const statements = generateMigrationSQL(diff, { schemaName: SCHEMA });
+			expect(statements).toEqual([
+				owner === 'index'
+					? `DROP INDEX IF EXISTS "${SCHEMA}"."by_tag";`
+					: `DROP TABLE IF EXISTS "${SCHEMA}"."old" CASCADE;`,
+				`CREATE INDEX "by_tag" ON "${SCHEMA}"."posts" ("id") WHERE (id > 0);`,
+			]);
+			if (owner === 'table') {
+				expect(
+					generateMigrationSQL(diff, {
+						schemaName: SCHEMA,
+						includeDestructive: false,
+					}),
+				).toEqual([]);
+			}
+			const pool = await getTestPool();
+			for (const statement of statements) await pool.query(statement);
+			expect((await changes(desired)).changes).toEqual([]);
+		},
+	);
+
 	it('keeps a non-owned nextval default and its free-standing sequence', async () => {
 		const desired = model(
 			[

@@ -40,10 +40,12 @@ import {
 import { escapeDiagnosticText } from '../validate.js';
 import { generateDownSQL, generateMigrationSQL } from './migration-sql.js';
 import {
+	annotatePartialIndexNameConflicts,
 	type CompareSchemataOptions,
 	collectExpressionSurfaces,
 	compareSchemata,
 	ExpressionCanonicalizationUnavailableError,
+	partialIndexAdditionNames,
 	type SchemaChange,
 	type SchemaDiff,
 } from './schema-diff.js';
@@ -758,6 +760,27 @@ export async function comparePgDatabaseSchema(
 		);
 	}
 
+	const partialAdditions = partialIndexAdditionNames(diff.changes);
+	if (partialAdditions.size !== 0) {
+		// Introspection represents only some constraint-backed indexes in ModelIR.
+		const indexes = await adapter.executeRaw<{ name: string; table: string }>(
+			'SELECT indexname AS name, tablename AS "table" FROM pg_catalog.pg_indexes WHERE schemaname = $1 AND indexname = ANY($2::text[])',
+			[
+				options?.schema ?? adapter.getSchemaName() ?? 'public',
+				[...new Set(partialAdditions.values())],
+			],
+		);
+		const changes = annotatePartialIndexNameConflicts(
+			diff.changes,
+			dbModelForCompare.tables,
+			indexes,
+		);
+		diff = {
+			...diff,
+			changes,
+			hasDestructive: changes.some((change) => change.destructive),
+		};
+	}
 	canonicalDesiredModels.set(diff, desiredForCompare);
 
 	if (options?.previouslyAppliedDiff !== undefined) {
