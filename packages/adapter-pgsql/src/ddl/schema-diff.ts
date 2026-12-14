@@ -2082,11 +2082,8 @@ function compareExtensions(
 	changes: SchemaChange[],
 	opts: { ignoreUnmanaged: boolean } = { ignoreUnmanaged: false },
 ): void {
-	// Match introspection: PostgreSQL's implicit plpgsql is outside extension diffs.
-	const schemaExts = new Set(
-		schema.extensions?.filter((ext) => ext !== 'plpgsql'),
-	);
-	const dbExts = new Set(db.extensions?.filter((ext) => ext !== 'plpgsql'));
+	const schemaExts = new Set(schema.extensions ?? []);
+	const dbExts = new Set(db.extensions ?? []);
 
 	for (const ext of schemaExts) {
 		if (!dbExts.has(ext)) {

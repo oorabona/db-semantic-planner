@@ -254,7 +254,7 @@ export type SchemaConstraints = Record<string, SchemaTableOptions>;
  * Top-level schema-wide DDL objects: extensions, sequences.
  */
 export interface SchemaExtras {
-	/** PostgreSQL extensions to ensure (CREATE EXTENSION IF NOT EXISTS "name") */
+	/** PostgreSQL extensions to ensure. The implicit plpgsql extension is unmanaged. */
 	extensions?: string[];
 	/**
 	 * Sequences to create (CREATE SEQUENCE), or, with `adopt: true`, an existing standalone

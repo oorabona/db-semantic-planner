@@ -796,12 +796,15 @@ function createModel(
 	}
 	const readonlyTables = readOnlyMap(tables);
 	const readonlyRelations = readOnlyMap(relations);
+	// Match introspection and keep an implicit-only declaration unmanaged.
+	const extensions = model.extensions?.filter((name) => name !== 'plpgsql');
 	const copied: ModelIR = {
 		tables: readonlyTables,
 		relations: readonlyRelations,
-		...(model.extensions === undefined
+		...(extensions === undefined ||
+		(extensions.length === 0 && model.extensions?.length !== 0)
 			? {}
-			: { extensions: Object.freeze([...model.extensions]) }),
+			: { extensions: Object.freeze(extensions) }),
 		...(model.enums === undefined ? {} : { enums: readOnlyMap(enums) }),
 		...(model.sequences === undefined
 			? {}

@@ -68,6 +68,46 @@ const orderItems: TableIR = {
 };
 
 describe('createPgPhysicalModel', () => {
+	const withExtensions = (extensions: string[], mode: 'logical' | 'physical') =>
+		createPgPhysicalModel({
+			mode,
+			schema: 'app',
+			model: { ...model([]), extensions },
+		});
+
+	it('leaves a plpgsql-only declaration unmanaged', () => {
+		const declared = withExtensions(['plpgsql'], 'logical');
+		expect(declared.model.extensions).toBeUndefined();
+		expect(generateDDL(declared)).toEqual([]);
+		expect(withExtensions([], 'logical').model.extensions).toEqual([]);
+	});
+
+	it('ignores live plpgsql while adding and removing other extensions', () => {
+		expect(
+			generateMigrationSQL(
+				compareSchemata(
+					withExtensions(['pgcrypto'], 'logical'),
+					withExtensions(['plpgsql', 'hstore'], 'physical'),
+				),
+			),
+		).toEqual([
+			'DROP EXTENSION IF EXISTS "hstore" CASCADE;',
+			'CREATE EXTENSION IF NOT EXISTS "pgcrypto";',
+		]);
+	});
+
+	it('ignores declared plpgsql while adding other managed extensions', () => {
+		expect(
+			generateMigrationSQL(
+				compareSchemata(
+					withExtensions(['plpgsql', 'pgcrypto'], 'logical'),
+					withExtensions(['hstore'], 'physical'),
+					{ ignoreUnmanagedExtensions: true },
+				),
+			),
+		).toEqual(['CREATE EXTENSION IF NOT EXISTS "pgcrypto";']);
+	});
+
 	it('supplies physical names to core declaration binding', () => {
 		const physical = createPgPhysicalModel({
 			mode: 'logical',
