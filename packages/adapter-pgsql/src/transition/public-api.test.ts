@@ -174,6 +174,44 @@ describe('public convergePg', () => {
 		expect(pool.connect).not.toHaveBeenCalled();
 	});
 
+	it('refuses an options.schema naming another schema than the physical model before connecting', () => {
+		const pool = poolThatMustNotConnect();
+
+		for (const mode of ['apply', 'check'] as const) {
+			let caught: unknown;
+			try {
+				Reflect.apply(convergePg, undefined, [
+					pool,
+					physicalWithUsers(),
+					{ mode, schema: 'other' },
+				]);
+			} catch (error) {
+				caught = error;
+			}
+			expect(caught).toMatchObject({
+				refusal: 'invalid-options',
+				detail:
+					'converge refuses options.schema other: the physical model targets schema public',
+			});
+		}
+		expect(pool.connect).not.toHaveBeenCalled();
+	});
+
+	it('accepts an options.schema equal to the physical schema', async () => {
+		const connect = vi.fn(() => {
+			throw new Error('test pool reached');
+		});
+
+		await expect(
+			Reflect.apply(convergePg, undefined, [
+				{ connect } as unknown as Pool,
+				physicalWithUsers(),
+				{ schema: 'public' },
+			]),
+		).rejects.toThrow('test pool reached');
+		expect(connect).toHaveBeenCalledTimes(1);
+	});
+
 	it('refuses a non-string physical schema before connecting', () => {
 		const physical = {
 			...physicalWithUsers(),

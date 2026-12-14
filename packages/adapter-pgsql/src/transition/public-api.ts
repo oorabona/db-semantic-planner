@@ -59,6 +59,15 @@ export function convergePg(
 			`converge refuses physical schema ${escapeDiagnosticText(String(physical.schema))}: ${escapeDiagnosticText(error instanceof Error ? error.message : String(error))}`,
 		);
 	}
+	// The target schema is the physical model's; an untyped `schema` option that
+	// names another one is refused rather than ignored (#1355).
+	const optionSchema = (options as { readonly schema?: unknown }).schema;
+	if (optionSchema !== undefined && optionSchema !== physical.schema)
+		throw new PgConvergeRefusalError(
+			'invalid-options',
+			[],
+			`converge refuses options.schema ${escapeDiagnosticText(String(optionSchema))}: the physical model targets schema ${escapeDiagnosticText(physical.schema)}`,
+		);
 	return convergePgPhysical(
 		pool,
 		physical,

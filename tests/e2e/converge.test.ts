@@ -621,6 +621,61 @@ describe('convergePg', () => {
 		}
 	});
 
+	it('refuses an options.schema that differs from the physical schema and writes nothing in either', async () => {
+		const pool = await getTestPool();
+		const table = 'options_schema_items';
+		const physical = createPgPhysicalModel({
+			mode: 'logical',
+			schema,
+			model: model([
+				{
+					name: table,
+					columns: [{ name: 'id', type: 'integer', nullable: false }],
+					foreignKeys: [],
+					indexes: [],
+				},
+			]),
+		});
+		const apply = vi.fn(async (tx: PgApplicationStepTx) => {
+			await tx.query('CREATE TABLE options_schema_step (x integer)');
+		});
+		const steps = [
+			{
+				kind: 'once' as const,
+				id: 'options-schema-step',
+				digest: 'v1',
+				phase: 'after-generated-ddl' as const,
+				apply,
+			},
+		];
+		const relations = () =>
+			pool.query(
+				`SELECT n.nspname, c.relname FROM pg_catalog.pg_class c
+				   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+				  WHERE n.nspname = ANY($1::text[]) AND c.relname = ANY($2::text[])`,
+				[
+					[schema, typesSchema],
+					[table, 'options_schema_step'],
+				],
+			);
+		const ledgerBefore = await ledgerRowCounts(pool);
+		const refused = {
+			refusal: 'invalid-options',
+			detail: `converge refuses options.schema ${typesSchema}: the physical model targets schema ${schema}`,
+		};
+		for (const mode of ['check', 'apply'] as const)
+			expect(() =>
+				Reflect.apply(convergePhysicalPg, undefined, [
+					pool,
+					physical,
+					{ mode, schema: typesSchema, initialize: 'adopt-existing', steps },
+				]),
+			).toThrow(expect.objectContaining(refused));
+		expect(apply).not.toHaveBeenCalled();
+		await expect(relations()).resolves.toMatchObject({ rows: [] });
+		expect(await ledgerRowCounts(pool)).toEqual(ledgerBefore);
+	});
+
 	it('checks and applies DROP NOT NULL once on a managed column', async () => {
 		const pool = await getTestPool();
 		const table = 'nullable_items';

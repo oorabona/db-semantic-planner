@@ -460,12 +460,12 @@ await convergePg(pool, createPgPhysicalModel({ mode: 'logical', model, schema: '
   `statement_timeout` applies only if the step sets `statementTimeoutMs`, to `inspect` as well as
   `apply`. Both are whole milliseconds from 1 to 2147483647.
 - Each step transaction sets `search_path` to the converged schema, `pg_temp`, then the
-  connection's own entries, so `current_schema()` is `options.schema` and an unqualified
+  connection's own entries, so `current_schema()` is the physical model's `schema` and an unqualified
   `CREATE TABLE` or `CREATE FUNCTION` lands there whatever the pool's default is. Unless the
   connection's own `search_path` names `pg_catalog` explicitly, PostgreSQL searches it first, so a
-  built-in name wins over a same-named object in `options.schema`; when it is named explicitly, it is
+  built-in name wins over a same-named object in that schema; when it is named explicitly, it is
   searched at that position.
-  Otherwise a name that exists in `options.schema` resolves there and a session temporary table
+  Otherwise a name that exists in that schema resolves there and a session temporary table
   cannot shadow it; a name absent from it continues down the path, like any query your application
   runs with that path, so schema-qualify names that live elsewhere. A schema literally named `$user`
   cannot be a converge target: `convergePg` refuses a schema the DDL renderers cannot write.
