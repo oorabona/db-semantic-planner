@@ -184,7 +184,7 @@ export function deparse(node: Node): string {
 			const suffix = path.map((step) => {
 				if ('A_Indices' in step) {
 					const { is_slice, lidx, uidx } = step.A_Indices;
-					if (is_slice || lidx || !uidx)
+					if (!arg || is_slice || lidx || !uidx)
 						throw new Error('deparse: unsupported array indirection');
 					return `[${deparse(uidx)}]`;
 				}

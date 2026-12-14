@@ -141,6 +141,17 @@ describe('deparse: top-level dispatch', () => {
 		);
 	});
 
+	it('refuses an array subscript without a base expression', () => {
+		const node: Node = {
+			A_Indirection: {
+				indirection: [{ A_Indices: { uidx: aConst({ ival: 4 }) } }],
+			},
+		};
+		expect(() => deparse(node)).toThrow(
+			'deparse: unsupported array indirection',
+		);
+	});
+
 	it('handles Null node', () => {
 		expect(deparse(pgNode({ Null: {} }))).toBe('NULL');
 	});

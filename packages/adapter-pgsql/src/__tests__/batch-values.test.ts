@@ -117,6 +117,9 @@ describe('FR-3: batchValues()', () => {
 		);
 	});
 
+	const limitedTextRead = (predicate: string) =>
+		`SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS text[])) AS v WHERE CASE WHEN ${predicate} THEN true ELSE CAST(pg_catalog.concat('batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS batch LIMIT 1`;
+
 	it.each([
 		{
 			positions: [100_000],
@@ -140,9 +143,7 @@ describe('FR-3: batchValues()', () => {
 				.from(batchValues([cells], ['v'], ['text']))
 				.limit(1)
 				.dump();
-			expect(dump.sql).toBe(
-				`SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS text[])) AS v WHERE CASE WHEN ${test} THEN true ELSE CAST(pg_catalog.concat('batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS batch LIMIT 1`,
-			);
+			expect(dump.sql).toBe(limitedTextRead(test));
 			expect(dump.params).toStrictEqual([cells]);
 		},
 	);
@@ -172,28 +173,15 @@ describe('FR-3: batchValues()', () => {
 				.limit(1)
 				.dump();
 			expect(dump.params).toStrictEqual([cells]);
-			if (positions) {
-				expect(dump.sql).toContain(
-					'(SELECT CAST($1 AS text[]) AS cells OFFSET 0) AS bound_array',
-				);
-				const predicate = positions
-					.map(
-						(position) =>
-							`bound_array.cells[${position}] IS DISTINCT FROM NULL`,
-					)
-					.join(' OR ');
-				expect(dump.sql).toContain(
-					`AS bound_array WHERE ${predicate})) THEN true`,
-				);
-				expect(dump.sql).not.toContain('pg_catalog.get_bit');
-			} else {
-				expect(
-					[...dump.sql.matchAll(/pg_catalog\.get_bit\('([^']+)'/g)].map(
-						(match) => match[1],
-					),
-				).toEqual([mask]);
-				expect(dump.sql).not.toContain('bound_array.cells[');
-			}
+			const subscripts = positions
+				?.map(
+					(position) => `bound_array.cells[${position}] IS DISTINCT FROM NULL`,
+				)
+				.join(' OR ');
+			const test = positions
+				? `NOT (EXISTS (SELECT 1 FROM (SELECT CAST($1 AS text[]) AS cells OFFSET 0) AS bound_array WHERE ${subscripts}))`
+				: `NOT (EXISTS (SELECT 1 FROM (SELECT pg_catalog.unnest(CAST($1 AS text[])) AS value, pg_catalog.generate_subscripts(CAST($1 AS text[]), 1) AS position) AS bound_cells WHERE pg_catalog.get_bit('${mask}'::pg_catalog.varbit, position OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL))`;
+			expect(dump.sql).toBe(limitedTextRead(test));
 		},
 	);
 

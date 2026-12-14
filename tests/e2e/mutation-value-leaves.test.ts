@@ -4636,11 +4636,16 @@ describe('matchInput', () => {
 					expect(
 						(
 							await connection.query(
-								`SELECT k FROM ${scope}.null_setting WHERE k LIKE $1 AND v IS NULL`,
+								`SELECT k, v FROM ${scope}.null_setting WHERE k LIKE $1 ORDER BY split_part(k, '-', 3)::integer`,
 								[`${prefix}%`],
 							)
 						).rows,
-					).toEqual([{ k: prefix + position }]);
+					).toStrictEqual(
+						Array.from({ length: 60 }, (_, index) => ({
+							k: prefix + (index + 1),
+							v: index + 1 === position ? null : 'a',
+						})),
+					);
 				}
 			}
 			const sends = recordings.filter(({ sql }) =>
@@ -4686,6 +4691,7 @@ describe('matchInput', () => {
 		async (setting, plan) => {
 			const { connection, recordings } = recordingPool(
 				`-c array_nulls=${setting} -c plan_cache_mode=${plan}`,
+				true,
 			);
 			try {
 				const client = await connection.connect();
@@ -4755,6 +4761,18 @@ describe('matchInput', () => {
 					const reads = recordings.filter(({ sql }) =>
 						sql.includes(' AS batch LIMIT 0'),
 					);
+					const guardedRead =
+						"SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS label WHERE CASE WHEN NOT ((CAST($2 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($2 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS batch LIMIT 0";
+					const readParameters = [
+						[1, 2],
+						['a', null],
+					];
+					expect(
+						reads.map(({ sql, parameters }) => [sql, parameters]),
+					).toStrictEqual([
+						[guardedRead, readParameters],
+						[guardedRead, readParameters],
+					]);
 					expect(writes.map(({ name }) => name)).toEqual([
 						undefined,
 						expect.stringMatching(/\S/),
@@ -5905,8 +5923,18 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					message:
 						'invalid input syntax for type integer: "batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length 100000"',
 				});
-				if (positions.length === 1)
-					await expect(read.limit(0).all()).resolves.toStrictEqual([]);
+				if (positions.length === 1) {
+					const sent = vi.spyOn(client, 'query');
+					try {
+						await expect(read.limit(0).all()).resolves.toStrictEqual([]);
+						expect(sent).toHaveBeenLastCalledWith(
+							"SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS text[])) AS v WHERE CASE WHEN NOT ((CAST($1 AS text[]))[100000] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS batch LIMIT 0",
+							[cells],
+						);
+					} finally {
+						sent.mockRestore();
+					}
+				}
 			} finally {
 				try {
 					await client.query('RESET array_nulls');
@@ -5985,6 +6013,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					...Array(32_766).fill('a'),
 					null,
 				];
+				const expectedParameters = [sparse.slice()];
 				const sparseBatch = batchValues(
 					[sparse],
 					['v'],
@@ -5997,8 +6026,8 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					"SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_temp.toggle_text[])) AS v WHERE CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT CAST($1 AS pg_temp.toggle_text[]) AS cells OFFSET 0) AS bound_array WHERE bound_array.cells[1] IS DISTINCT FROM NULL OR bound_array.cells[32768] IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_temp.toggle_text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS batch";
 				expect(limited.sql).toBe(`${expected} LIMIT 1`);
 				expect(pruned.sql).toBe(`${expected} LIMIT 0`);
-				expect(limited.params).toStrictEqual([sparse]);
-				expect(pruned.params).toStrictEqual([sparse]);
+				expect(limited.params).toStrictEqual(expectedParameters);
+				expect(pruned.params).toStrictEqual(expectedParameters);
 				const query = vi.spyOn(client, 'query');
 				for (let attempt = 0; attempt < 2; attempt++) {
 					await expect(sparseRead.limit(1).all()).rejects.toMatchObject({
@@ -6015,22 +6044,34 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					]);
 				}
 				for (const { sql } of [limited, pruned]) {
-					const names = query.mock.calls.flatMap(([input]) => {
+					const sends = query.mock.calls.flatMap(([input, values]) => {
 						if (typeof input === 'string')
-							return input === sql ? [undefined] : [];
-						const request = input as { text?: string; name?: string };
-						return request.text === sql ? [request.name] : [];
+							return input === sql ? [{ name: undefined, values }] : [];
+						const request = input as {
+							text?: string;
+							name?: string;
+							values?: unknown[];
+						};
+						return request.text === sql
+							? [{ name: request.name, values: request.values }]
+							: [];
 					});
-					expect(names).toStrictEqual([undefined, expect.stringMatching(/\S/)]);
+					expect(sends).toStrictEqual([
+						{ name: undefined, values: expectedParameters },
+						{ name: expect.stringMatching(/\S/), values: expectedParameters },
+					]);
 					expect(
 						(
 							await client.query(
 								'SELECT statement FROM pg_catalog.pg_prepared_statements WHERE name = $1',
-								[names[1]],
+								[sends[1]?.name],
 							)
 						).rows,
 					).toStrictEqual([{ statement: sql }]);
 				}
+				expect((await client.query('SHOW plan_cache_mode')).rows).toStrictEqual(
+					[{ plan_cache_mode: mode }],
+				);
 			} finally {
 				try {
 					await client.query(`DROP DOMAIN IF EXISTS pg_temp.toggle_text;

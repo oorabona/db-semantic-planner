@@ -207,7 +207,7 @@ Matching leaves the session setting as configured. Text `'NULL'` and JSON text
 
 An ordinary column-array insert refuses the statement when PostgreSQL reads a
 top-level `null` or `undefined` in a one-dimensional column array that was
-decoded as text under `array_nulls=off`. A `null` nested inside an array cell
+decoded as a non-NULL value under `array_nulls=off`. A `null` nested inside an array cell
 is outside this check. For array-eligible rows at the default threshold, 50
 rows use scalar `VALUES` and can store SQL NULL under `off`. With 51 rows,
 the column-array strategy refuses the same batch.
@@ -338,7 +338,7 @@ Each row column travels to PostgreSQL as one array, so a row cell must be a plai
 - `null` or `undefined` in a match column: a `NULL` key matches no row, so update that row with `where()` and `set()`.
 
 If PostgreSQL decodes a top-level `null` or `undefined` row cell in a
-one-dimensional column array as text under `array_nulls=off`, the update
+one-dimensional column array as a non-NULL value under `array_nulls=off`, the update
 fails when it reads the batch. After successful array decoding, a filter that
 PostgreSQL proves false before reading the batch, such as `inArray('id', [])`,
 skips the check and affects zero rows. An element type such as `integer` can
@@ -482,7 +482,7 @@ if (
 
 ## Upsert
 
-Insert a row, or update it on conflict. Batch upsert rows must have identical enumerable own keys (key order may differ). Explicit `undefined` or `null` uses SQL NULL on the VALUES path. A column-array upsert refuses the statement when PostgreSQL reads a top-level `null` or `undefined` in a one-dimensional column array that was decoded as text under `array_nulls=off`. The check does not inspect a `null` nested inside an array cell.
+Insert a row, or update it on conflict. Batch upsert rows must have identical enumerable own keys (key order may differ). Explicit `undefined` or `null` uses SQL NULL on the VALUES path. A column-array upsert refuses the statement when PostgreSQL reads a top-level `null` or `undefined` in a one-dimensional column array that was decoded as a non-NULL value under `array_nulls=off`. The check does not inspect a `null` nested inside an array cell.
 
 `doUpdate({})` is refused: name a column to update, or use `doNothing()`. A `doUpdate()` without arguments updates the inserted columns (with a column target, those that are not conflict columns); when that leaves none, the upsert is refused rather than compiled with an empty `DO UPDATE SET`. `doUpdate()` also needs a conflict target: `onConflict([])` with `doUpdate()` is refused, while `onConflict([])` with `doNothing()` compiles `ON CONFLICT DO NOTHING`.
 
