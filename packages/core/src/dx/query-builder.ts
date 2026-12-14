@@ -867,14 +867,7 @@ export class QueryBuilderImpl<TResult = unknown>
 	}
 
 	private compileAll(adapter: Adapter) {
-		// Build compile options with exactOptionalPropertyTypes compliance
-		const compileOptions: {
-			schemaName?: string;
-			model: ModelIR;
-		} = { model: this.ctx.model };
-		if (this.ctx.schemaName !== undefined) {
-			compileOptions.schemaName = this.ctx.schemaName;
-		}
+		const compileOptions = this.compileOptions();
 
 		const compilation = this.ctx.compilation;
 		const cache = compilation?.cache;
@@ -908,6 +901,19 @@ export class QueryBuilderImpl<TResult = unknown>
 		}
 		const report = candidate ? planRead(candidate) : this.plan();
 		return { report, query: compile(report) };
+	}
+
+	private compileOptions(): {
+		schemaName?: string;
+		model: ModelIR;
+	} {
+		const compileOptions: { schemaName?: string; model: ModelIR } = {
+			model: this.ctx.model,
+		};
+		if (this.ctx.schemaName !== undefined) {
+			compileOptions.schemaName = this.ctx.schemaName;
+		}
+		return compileOptions;
 	}
 
 	async all(): Promise<TResult[]> {
@@ -1069,6 +1075,7 @@ export class QueryBuilderImpl<TResult = unknown>
 
 	private compileDump(meta: DumpMetaInput | undefined): Dump {
 		const adapter = this.getConfiguredAdapter();
+		const compileOptions = this.compileOptions();
 		const compilation = this.ctx.compilation;
 		const bypass = this.cacheBypass();
 		const cache = compilation?.cache;
@@ -1084,11 +1091,7 @@ export class QueryBuilderImpl<TResult = unknown>
 				intent,
 				this.ctx.model,
 				this.getEffectiveStrictMode(),
-				compiler.scope(
-					this.ctx.schemaName === undefined
-						? {}
-						: { schemaName: this.ctx.schemaName },
-				),
+				compiler.scope(compileOptions),
 				cache.keyLimit,
 			);
 			compileCache =
@@ -1099,15 +1102,6 @@ export class QueryBuilderImpl<TResult = unknown>
 		const planReport = intent
 			? this.planWith(undefined, true, intent)
 			: this.plan();
-
-		// Build compile options with exactOptionalPropertyTypes compliance
-		const compileOptions: {
-			schemaName?: string;
-			model: ModelIR;
-		} = { model: this.ctx.model };
-		if (this.ctx.schemaName !== undefined) {
-			compileOptions.schemaName = this.ctx.schemaName;
-		}
 
 		const compiled = adapter.compile(planReport, compileOptions);
 

@@ -389,8 +389,8 @@ export class ReadCompileCache {
 			else
 				this.#insert(key, {
 					state: 'stored',
-					template: admitted,
-					bytes: chargedReadEntry(key, admitted),
+					template: admitted.template,
+					bytes: admitted.bytes,
 				});
 		}
 		return current;
@@ -404,7 +404,7 @@ export class ReadCompileCache {
 		plan: (intent: QueryIntent) => PlanReport,
 		fresh: FreshRead,
 		warned: boolean,
-	): CompiledReadTemplate | Refusal {
+	): { template: CompiledReadTemplate; bytes: number } | Refusal {
 		if (warned) return 'warning';
 		const warnings = { attempts: 0, silent: true };
 		try {
@@ -419,12 +419,9 @@ export class ReadCompileCache {
 					: 'refused';
 			});
 			if (warnings.attempts) return 'warning';
-			if (
-				typeof admitted !== 'string' &&
-				chargedReadEntry(shape.key, admitted) > this.#entryCap
-			)
-				return 'size';
-			return admitted;
+			if (typeof admitted === 'string') return admitted;
+			const bytes = chargedReadEntry(shape.key, admitted);
+			return bytes > this.#entryCap ? 'size' : { template: admitted, bytes };
 		} catch {
 			return warnings.attempts ? 'warning' : 'error';
 		}

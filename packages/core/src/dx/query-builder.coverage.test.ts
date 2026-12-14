@@ -144,6 +144,25 @@ describe('fluent compile cache', () => {
 	const point = (orm, value) =>
 		orm.select('users').columns(['id']).where(eq('id', value));
 
+	it('reports the stored shape using the same effective scope as execution', async () => {
+		const { adapter } = createSpyAdapter([], true);
+		const capture = adapter.captureCompiler;
+		adapter.captureCompiler = (model) => {
+			const compiler = capture(model);
+			return {
+				...compiler,
+				scope: (options) =>
+					options.model === model ? 'explicit-model' : 'fallback-model',
+			};
+		};
+		const orm = createOrm({ adapter, schema: testSchema });
+		await point(orm, 1).all();
+		await point(orm, 2).all();
+		expect(point(orm, 3).dump().meta.compileCache).toEqual({
+			state: 'stored',
+		});
+	});
+
 	it('default filters bypass reuse and derived unfiltered reads can hit', async () => {
 		const { adapter, cacheCompile, bind } = createSpyAdapter([], true);
 		const filter = {
@@ -234,6 +253,22 @@ describe('fluent compile cache', () => {
 			state: 'stored',
 		});
 		expect(bind.mock.calls[0]?.[1]).toEqual([3]);
+	});
+
+	it('reports plan option bypass without consulting an admitted shape', async () => {
+		const { adapter } = createSpyAdapter([], true);
+		const orm = createOrm({ adapter, schema: testSchema });
+		await point(orm, 1).all();
+		await point(orm, 2).all();
+		const ordinary = point(orm, 3);
+		const before = ordinary.ctx.compilation.cache.inspect();
+		expect(
+			ordinary.withPlanOptions({ enableCTEs: false }).dump().meta.compileCache,
+		).toEqual({
+			state: 'bypassed',
+			reason: 'planOptions',
+		});
+		expect(ordinary.ctx.compilation.cache.inspect()).toEqual(before);
 	});
 
 	it('admits only on successful compile even if execution rejects', async () => {
@@ -499,14 +534,18 @@ describe('fluent compile cache', () => {
 	});
 
 	it('evicts a failed bind and starts the next sighting afresh', async () => {
-		const { adapter, bind, execute, template } = createSpyAdapter([], true);
+		const expectedRows = [{ id: 3, marker: 'fresh fallback' }];
+		const { adapter, bind, execute, template } = createSpyAdapter(
+			expectedRows,
+			true,
+		);
 		const orm = createOrm({ adapter, schema: testSchema });
 		await point(orm, 1).all();
 		await point(orm, 2).all();
 		bind.mockImplementationOnce(() => {
 			throw new Error('refused bind');
 		});
-		await point(orm, 3).all();
+		await expect(point(orm, 3).all()).resolves.toEqual(expectedRows);
 		expect(execute).toHaveBeenCalledTimes(3);
 		expect(execute.mock.lastCall?.[0].parameters).toEqual([3]);
 		expect(point(orm, 3).dump().meta.compileCache).toEqual({ state: 'new' });
@@ -533,6 +572,34 @@ describe('fluent compile cache', () => {
 			await point(orm, 3).all();
 			expect(log).not.toHaveBeenCalled();
 			expect(template).toHaveBeenCalledTimes(1);
+			expect(execute.mock.calls.map(([query]) => query.parameters)).toEqual([
+				[1],
+				[2],
+				[3],
+			]);
+			expect(point(orm, 3).dump().meta.compileCache).toEqual({
+				state: 'notReusable',
+				reason: 'warning',
+			});
+		} finally {
+			resetLogger();
+		}
+	});
+
+	it('refuses a successful template that attempted a warning', async () => {
+		const { adapter, template, bind, execute } = createSpyAdapter([], true);
+		const normalTemplate = template.getMockImplementation();
+		const orm = createOrm({ adapter, schema: testSchema });
+		const log = vi.fn();
+		setLogger({ warn: log });
+		try {
+			template.mockImplementationOnce((...args) => {
+				emitWarning('template warning', 'runtime');
+				return normalTemplate(...args);
+			});
+			for (const value of [1, 2, 3]) await point(orm, value).all();
+			expect(log).not.toHaveBeenCalled();
+			expect(bind).not.toHaveBeenCalled();
 			expect(execute.mock.calls.map(([query]) => query.parameters)).toEqual([
 				[1],
 				[2],

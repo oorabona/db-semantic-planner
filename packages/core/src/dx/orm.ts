@@ -181,6 +181,29 @@ export interface SimplifiedOrmOptions<
 	readonly suppressDxWarnings?: boolean;
 }
 
+const snapshotTables = new WeakMap<
+	ModelIR,
+	{ normal?: object; suppressed?: object }
+>();
+
+function tablesForSnapshot(
+	model: ModelIR,
+	suppressWarnings: readonly WarningCategory[] | undefined,
+): object {
+	const slot = suppressWarnings ? 'suppressed' : 'normal';
+	let tables = snapshotTables.get(model);
+	if (!tables) {
+		tables = {};
+		snapshotTables.set(model, tables);
+	}
+	tables[slot] ??= createTablesProxy(
+		model,
+		[...model.tables.keys()],
+		suppressWarnings ? { suppressWarnings } : undefined,
+	);
+	return tables[slot];
+}
+
 /**
  * Create an ORM instance with the specified configuration.
  *
@@ -237,29 +260,6 @@ export interface SimplifiedOrmOptions<
  * const users = await orm.select('users').all();
  * ```
  */
-const snapshotTables = new WeakMap<
-	ModelIR,
-	{ normal?: object; suppressed?: object }
->();
-
-function tablesForSnapshot(
-	model: ModelIR,
-	suppressWarnings: readonly WarningCategory[] | undefined,
-): object {
-	const slot = suppressWarnings ? 'suppressed' : 'normal';
-	let tables = snapshotTables.get(model);
-	if (!tables) {
-		tables = {};
-		snapshotTables.set(model, tables);
-	}
-	tables[slot] ??= createTablesProxy(
-		model,
-		[...model.tables.keys()],
-		suppressWarnings ? { suppressWarnings } : undefined,
-	);
-	return tables[slot];
-}
-
 export function createOrm<T extends SchemaDefinition>(
 	options: SimplifiedOrmOptions<T>,
 ): OrmInstance<InferDB<T>> {

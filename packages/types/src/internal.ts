@@ -24,6 +24,11 @@ export {
 } from './intent/join-include.js';
 export { OUTER_REF_BRAND } from './value-brands.js';
 
+/** @internal The ORM captured the compiler and its planning model. */
+export const OWNED_COMPILER_MODEL: unique symbol = Symbol(
+	'@dbsp/ownedCompilerModel',
+);
+
 /** @internal Minimal relation shape needed to validate NQL binding include hops. */
 export interface NqlBindingIncludeRelationShape {
 	readonly type?: NqlBindingRelationType | undefined;

@@ -77,6 +77,7 @@ import {
 	getNqlBindingRefName,
 	isNqlBindingRef,
 	markPlannedReport,
+	OWNED_COMPILER_MODEL,
 } from '@dbsp/types/internal';
 import type { Node, SelectStmt } from '@pgsql/types';
 import type { Pool, PoolClient, QueryResult, QueryResultRow } from 'pg';
@@ -3741,6 +3742,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		// the one a read compiles (default filters, a builder's own policy).
 		const resolved = resolveFromlessExpression(expr, model, {
 			defaultFilters: options?.defaultFilters,
+			useIssuerModels:
+				(
+					options as
+						| (CompileOptions & { [OWNED_COMPILER_MODEL]?: boolean })
+						| undefined
+				)?.[OWNED_COMPILER_MODEL] === true,
 		});
 		const state = createCompilerState();
 		const ctx = {

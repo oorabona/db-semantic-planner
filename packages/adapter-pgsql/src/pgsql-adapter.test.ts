@@ -204,6 +204,7 @@ describe('owned compiled reads', () => {
 		let layer = [3];
 		for (let depth = 1; depth <= 3 && layer.length; depth++) {
 			const calls = vi.mocked(pool.query).mock.calls.length;
+			const assertHit = depth === 3 ? hitCounters() : undefined;
 			const rows = await orm
 				.select('calls')
 				.join('callerFile')
@@ -213,6 +214,7 @@ describe('owned compiled reads', () => {
 				.all();
 			expect(vi.mocked(pool.query).mock.calls.length).toBe(calls + 1);
 			expect(stats.hits - hits).toBe(depth === 3 ? 1 : 0);
+			assertHit?.();
 			layer = rows.map((row) => {
 				if (typeof row.caller_id !== 'number')
 					throw new Error('Expected a numeric caller ID');
@@ -805,6 +807,7 @@ describe('owned compiled reads', () => {
 		});
 		expect(counts.captures - before).toBe(1);
 		expect(read(first).dump()).toMatchObject({ sql: left, params: [] });
+		expect(read(disabled).dump()).toMatchObject({ sql: left, params: [] });
 		expect(read(otherRoot).dump()).toMatchObject({ sql: left, params: [] });
 		const hit = hitCounters();
 		await read(first).where(eq('id', 7)).all();
@@ -812,6 +815,11 @@ describe('owned compiled reads', () => {
 		expect(pool.query).toHaveBeenLastCalledWith(
 			left + ' WHERE posts.id = $1',
 			[7],
+		);
+		await read(first).where(eq('id', 8)).limit(2).all();
+		expect(pool.query).toHaveBeenLastCalledWith(
+			left + ' WHERE posts.id = $1 LIMIT 2',
+			[8],
 		);
 		for (const orm of [disabled, otherRoot]) {
 			await read(orm).where(eq('id', 7)).all();
@@ -974,6 +982,11 @@ describe('owned compiled reads', () => {
 				sql: `${left} UNION ALL ${right}`,
 				params: [],
 			});
+			await read(first).unionAll(read(other)).all();
+			expect(pool.query).toHaveBeenLastCalledWith(
+				`${left} UNION ALL ${right}`,
+				[],
+			);
 		}
 		expect(replacement).not.toHaveBeenCalled();
 	});
@@ -1553,7 +1566,7 @@ describe('owned compiled reads', () => {
 			[
 				'aggregate',
 				'construct',
-				(root) => read(root).count('id', 'count').groupBy(['id']),
+				(root) => read(root).count('id', 'count'),
 			],
 			['group by', 'construct', (root) => read(root).groupBy(['id'])],
 			[
@@ -1594,7 +1607,9 @@ describe('owned compiled reads', () => {
 				const stats = observeCompileCache();
 				const start = { ...stats };
 				for (let visit = 0; visit < 3; visit++) {
+					const calls = vi.mocked(pool.query).mock.calls.length;
 					await candidate.all();
+					expect(vi.mocked(pool.query).mock.calls.length, label).toBe(calls + 1);
 					expect(vi.mocked(pool.query).mock.lastCall, label).toEqual(expected);
 				}
 				expect(stats.plans - start.plans, label).toBe(3);
@@ -1656,6 +1671,29 @@ describe('owned compiled reads', () => {
 		).toMatchObject({
 			sql: 'SELECT (SELECT parts_1.id FROM parts AS parts_1 WHERE EXISTS (SELECT 1 FROM parents AS parents_exists_0 WHERE parts_1.alternate_id = parents_exists_0.id AND parents_exists_0.name = $1) LIMIT 1) AS parent_id FROM parts',
 			params: ['sam'],
+		});
+		const leftLiveAdapter = createPgCompileOnlyAdapter();
+		vi.spyOn(leftLiveAdapter, 'compile');
+		const rightLiveAdapter = createPgCompileOnlyAdapter();
+		vi.spyOn(rightLiveAdapter, 'compile');
+		const leftLive = createOrm({
+			schema: declarations(false),
+			adapter: leftLiveAdapter,
+		});
+		const rightLive = createOrm({
+			schema: declarations(true),
+			adapter: rightLiveAdapter,
+		});
+		const liveBody = rightLive
+			.select('parts')
+			.columns(['id'])
+			.where(exists('parent', { where: eq('name', 'sam') }))
+			.limit(1);
+		expect(
+			leftLive.selectExpression(liveBody.asExpr('parent_id')),
+		).toMatchObject({
+			sql: 'SELECT (SELECT parts.id FROM parts WHERE EXISTS (SELECT 1 FROM parents AS parents_exists_0 WHERE parts.primary_id = parents_exists_0.id AND parents_exists_0.name = $1) LIMIT 1) AS parent_id',
+			parameters: ['sam'],
 		});
 	});
 

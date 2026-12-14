@@ -18,7 +18,7 @@ import type { BatchValuesOptions, BatchValuesRef } from './batch-values.js';
 import { batchValues } from './batch-values.js';
 import { coerceReference, type ReferenceLeaf } from './coerce.js';
 import type { OrmCompilation } from './compile-cache.js';
-import { CteBuilder } from './cte-builder.js';
+import { CteBuilder, withCteSourceModel } from './cte-builder.js';
 import {
 	ExecutionError,
 	InvalidOperationError,
@@ -1205,23 +1205,25 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 			name: Name,
 		): CteBuilder<DB, never, false, Name> {
 			return setReadHooks(
-				new CteBuilder<DB, never, false, Name>(
-					name,
-					adapter,
-					schemaName,
-					model,
-					(from) => new QueryBuilderImpl(queryCtx, from, relationHints),
-					[],
-					{
-						insert: (table, cteChain) => {
-							validateIdentifier(table, 'table');
-							return new InsertBuilder({ table, ...mutationOpts, cteChain });
+				withCteSourceModel(
+					new CteBuilder<DB, never, false, Name>(
+						name,
+						adapter,
+						schemaName,
+						model,
+						(from) => new QueryBuilderImpl(queryCtx, from, relationHints),
+						[],
+						{
+							insert: (table, cteChain) => {
+								validateIdentifier(table, 'table');
+								return new InsertBuilder({ table, ...mutationOpts, cteChain });
+							},
+							upsert: (table, cteChain) => {
+								validateIdentifier(table, 'table');
+								return new UpsertBuilder({ table, ...mutationOpts, cteChain });
+							},
 						},
-						upsert: (table, cteChain) => {
-							validateIdentifier(table, 'table');
-							return new UpsertBuilder({ table, ...mutationOpts, cteChain });
-						},
-					},
+					),
 					compilation?.sourceModel,
 				),
 				queryCtx,

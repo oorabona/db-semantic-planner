@@ -171,6 +171,7 @@ export function resolveFromlessExpression(
 	model: ModelIR,
 	options: {
 		readonly defaultFilters?: Readonly<Record<string, WhereIntent>> | undefined;
+		readonly useIssuerModels?: boolean | undefined;
 	} = {},
 ): ResolvedExpression {
 	const allocator = new RangeAllocator();
@@ -187,6 +188,7 @@ export function resolveFromlessExpression(
 		[],
 		{
 			label: 'selectExpression',
+			useIssuerModels: options.useIssuerModels,
 			...(options.defaultFilters && { defaultFilters: options.defaultFilters }),
 			unreadableRange: { id: root.id, refuse: refuseFromlessRead },
 		},
@@ -745,7 +747,7 @@ export function resolveConditionContext(
 			);
 		const issued = getRelationalReadPolicy(query);
 		const bodyModel =
-			mode?.useIssuerModels !== false
+			mode?.useIssuerModels === true
 				? (issued?.model ?? modelFor())
 				: modelFor();
 		if (!bodyModel) {
@@ -819,7 +821,7 @@ export function resolveConditionContext(
 		const previousFilters = activeFilters;
 		const issued = getRelationalReadPolicy(query);
 		const bodyModel =
-			mode?.useIssuerModels !== false
+			mode?.useIssuerModels === true
 				? (issued?.model ?? modelFor())
 				: modelFor();
 		if (issued) activeFilters = issued.filters;
