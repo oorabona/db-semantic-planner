@@ -28,6 +28,13 @@ function testSchema(): string {
 	return `introspect_command_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
 }
 
+function schemaStatements(statements: readonly string[]): string[] {
+	// The PostgreSQL test image installs database-wide extensions before the fixture runs.
+	return statements.filter(
+		(statement) => !statement.startsWith('CREATE EXTENSION IF NOT EXISTS '),
+	);
+}
+
 afterEach(async () => {
 	for (const schema of schemas.splice(0)) await dropSchema(schema);
 	for (const directory of directories.splice(0))
@@ -233,7 +240,7 @@ describe('PostgreSQL SERIAL introspection and re-emission', () => {
 				model,
 				schema: 'public',
 			});
-			expect(generateDDL(desired)).toEqual([
+			expect(schemaStatements(generateDDL(desired))).toEqual([
 				'CREATE TABLE "public"."widgets" (\n  "id" "public".serial DEFAULT 7\n);',
 			]);
 		} finally {
@@ -270,7 +277,7 @@ describe('PostgreSQL SERIAL introspection and re-emission', () => {
 				model,
 				schema: target,
 			});
-			expect(generateDDL(desired)).toEqual([
+			expect(schemaStatements(generateDDL(desired))).toEqual([
 				'CREATE TABLE "dbsp_serial_copy"."widgets" (\n  "id" INT4 NOT NULL DEFAULT nextval(\'dbsp_serial_collision.widgets_id_seq1\'::regclass)\n);',
 			]);
 		} finally {
@@ -308,7 +315,7 @@ describe('PostgreSQL SERIAL introspection and re-emission', () => {
 				model,
 				schema: 'dbsp_serial_copy',
 			});
-			expect(generateDDL(desired)).toEqual([
+			expect(schemaStatements(generateDDL(desired))).toEqual([
 				`CREATE TABLE "dbsp_serial_copy"."${table}" (\n  "id" SERIAL\n);`,
 			]);
 		} finally {
@@ -485,7 +492,7 @@ describe('PostgreSQL SERIAL introspection and re-emission', () => {
 				schema: target,
 			});
 			const statements = generateDDL(desired);
-			expect(statements).toEqual([
+			expect(schemaStatements(statements)).toEqual([
 				'CREATE TABLE "dbsp_serial_target"."widgets" (\n  "id" SERIAL,\n  "counter" BIGSERIAL,\n  CONSTRAINT "pk_widgets" PRIMARY KEY ("id")\n);',
 			]);
 			for (const statement of statements) await pool.query(statement);
