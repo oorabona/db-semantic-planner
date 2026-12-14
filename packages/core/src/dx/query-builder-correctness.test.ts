@@ -216,6 +216,14 @@ describe('FIND-017: stream() compiles SQL AFTER beforeQuery hooks run', () => {
 		).rejects.toThrow('does not support transaction options');
 		expect(transactionSpy).not.toHaveBeenCalled();
 
+		await expect(
+			orm.transaction(async () => 'ok', { idleInTransactionTimeoutMs: 100 }),
+		).rejects.toThrow('does not support transaction options');
+		await expect(
+			orm.transaction(async () => 'ok', { transactionTimeoutMs: 100 }),
+		).rejects.toThrow('does not support transaction options');
+		expect(transactionSpy).not.toHaveBeenCalled();
+
 		const allUndefinedOptions = {
 			isolationLevel: undefined,
 			readOnly: undefined,

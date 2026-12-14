@@ -2,7 +2,9 @@ import type { TransactionOptions } from '@dbsp/types';
 
 export type PgsqlTransactionTimeoutParameter =
 	| 'lock_timeout'
-	| 'statement_timeout';
+	| 'statement_timeout'
+	| 'idle_in_transaction_session_timeout'
+	| 'transaction_timeout';
 
 export interface PgsqlTransactionTimeoutStatement {
 	readonly parameter: PgsqlTransactionTimeoutParameter;
@@ -39,7 +41,9 @@ export function hasTransactionTimeoutOptions(
 ): boolean {
 	return (
 		hasTransactionLockTimeoutOption(options) ||
-		hasTransactionStatementTimeoutOption(options)
+		hasTransactionStatementTimeoutOption(options) ||
+		options?.idleInTransactionTimeoutMs !== undefined ||
+		options?.transactionTimeoutMs !== undefined
 	);
 }
 
@@ -82,6 +86,24 @@ export function transactionTimeoutStatements(
 			sql: setLocalTransactionTimeoutSql(
 				'statement_timeout',
 				`${clampTransactionTimeoutMs(options.statementTimeoutMs)}ms`,
+			),
+		});
+	}
+	if (options?.idleInTransactionTimeoutMs !== undefined) {
+		statements.push({
+			parameter: 'idle_in_transaction_session_timeout',
+			sql: setLocalTransactionTimeoutSql(
+				'idle_in_transaction_session_timeout',
+				`${clampTransactionTimeoutMs(options.idleInTransactionTimeoutMs)}ms`,
+			),
+		});
+	}
+	if (options?.transactionTimeoutMs !== undefined) {
+		statements.push({
+			parameter: 'transaction_timeout',
+			sql: setLocalTransactionTimeoutSql(
+				'transaction_timeout',
+				`${clampTransactionTimeoutMs(options.transactionTimeoutMs)}ms`,
 			),
 		});
 	}

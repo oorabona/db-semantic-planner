@@ -56,18 +56,33 @@ if (result.updated !== 2) {
 
 The callback receives `tx`, an ORM instance bound to the connection the transaction is running on. Its return value becomes the resolved value of `orm.transaction()`.
 
+## PostgreSQL transaction time limits
+
+Pass the limits in the second argument to `orm.transaction()`. The adapter applies them using `SET LOCAL` before it invokes the callback. Values are in milliseconds and are clamped to 1 through 600,000.
+
+| Option | Bounds |
+| --- | --- |
+| `lockTimeoutMs` | Waiting to acquire a lock |
+| `statementTimeoutMs` | Execution of a single statement |
+| `idleInTransactionTimeoutMs` | Time spent idle with a transaction open |
+| `transactionTimeoutMs` | Physical transaction duration after PostgreSQL 17 or later arms the timer |
+
+`transactionTimeoutMs` requires PostgreSQL 17 or later and a physical transaction with no active transaction deadline. A savepoint inherits the physical transaction deadline and refuses its own `transactionTimeoutMs`. If dbsp cannot preserve that deadline during savepoint recovery, it rolls back the physical transaction and rejects with `PgTransactionAbortedError`, even when the parent callback catches the savepoint error. The error's cause chain retains the PostgreSQL error when recovery fails on a SQL statement.
+
+When either session-ending limit expires, `transaction()` rejects with `PgTransactionSessionTimeoutError` from `@dbsp/adapter-pgsql`. Its `timeout` identifies the PostgreSQL setting, and `cause` retains the PostgreSQL error. PostgreSQL ends the connection and rolls back the physical transaction.
+
 ## What it guarantees
 
 - The callback's work commits together, or not at all.
 - **A statement issued inside the transaction never executes after the boundary** — not even one you forgot to `await`. It is drained before the commit, or refused.
-- A nested `transaction()` is a real savepoint. If you await it, you can catch its failure without losing the parent's work.
+- A nested `transaction()` is a real savepoint. If you await it and recovery succeeds, you can catch its failure and keep using the parent transaction.
 - **A nested `transaction()` must be awaited** before the parent callback returns.
 - The connection never returns to the pool with a transaction still open on it.
 - dbsp never reports success when nothing committed. PostgreSQL answers `COMMIT` on a broken transaction with the command tag `ROLLBACK`, and dbsp checks.
 
 ## Errors, and the one thing that surprises people
 
-Usually, a `throw` inside the callback rolls the transaction back and re-throws the same error. You never call rollback yourself. The important exception is cleanup: raw transaction control such as an unawaited `tx.raw('COMMIT')`, or a rollback/release failure while dbsp is closing the scope, can surface over the callback error. In that case the callback error is retained as the surfaced error's `cause`.
+Usually, a `throw` inside the callback rolls the transaction back and re-throws the same error. You never call rollback yourself. Cleanup failures can surface over the callback error when dbsp closes the scope. For example, an unawaited `tx.raw('COMMIT')` or a rollback or release failure can retain the callback error as the surfaced error's `cause`. If savepoint recovery loses a physical transaction deadline, the cause chain identifies why recovery failed.
 
 But **catching a database error *inside* the callback does not give you a usable transaction back.**
 
@@ -226,7 +241,7 @@ If you genuinely need to carry on past a statement that may fail, isolate it in 
 
 ## Nested transactions are savepoints
 
-A `transaction()` inside a `transaction()` is a real `SAVEPOINT`, so a failure inside it can be caught and survived without losing the parent's work:
+A `transaction()` inside a `transaction()` is a real `SAVEPOINT`. The parent can catch a statement failure inside that savepoint and continue on the same connection.
 
 ```typescript
 // doctest: real-db-only — requires a live PostgreSQL connection
@@ -345,7 +360,7 @@ try {
 }
 ```
 
-The declaration is the point. dbsp does not inspect the object you handed it and guess whether it may open a transaction on it — a checked-out client belongs to whoever checked it out, and dbsp refuses rather than assume. On a borrowed client it also savepoints the statements *it* issues, so a dbsp failure does not poison a transaction that is yours.
+The declaration is the point. dbsp does not inspect the object you handed it and guess whether it may open a transaction on it — a checked-out client belongs to whoever checked it out, and dbsp refuses rather than assume. On a borrowed client it also savepoints the statements *it* issues, so statement errors can be recovered while the connection remains usable. If an opted-in timeout ends the session, pass the `PgTransactionSessionTimeoutError` to `client.release(error)` to evict the connection from the pool.
 
 ## What it cannot promise
 

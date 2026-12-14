@@ -479,7 +479,7 @@ orm.withSchema('tenant_42').transaction(async (tx) => {
 });
 ```
 
-**A nested transaction is a real savepoint.** It does not re-`BEGIN`, but it does take a `SAVEPOINT` with an unguessable name, so a failure inside it can be caught and survived without losing the parent's work. It **must be awaited** — dbsp refuses an unobserved child before the parent commits, even one that already succeeded. See [Transactions](/guide/transactions) for the full contract.
+**A nested transaction is a real savepoint.** The parent can catch a statement failure at that savepoint while the connection remains usable. The nested call **must be awaited**. dbsp refuses an unobserved child before the parent commits, even one that already succeeded. See [Transactions](/guide/transactions) for the full contract.
 
 ```typescript
 // doctest: skip — exec-only operation; uses logs table not in default preamble schema
@@ -499,7 +499,7 @@ orm.transaction(async (outer) => {
 |----------|--------|
 | Success | `COMMIT` after callback returns |
 | Error thrown | `ROLLBACK`, error re-thrown |
-| Nested call | Real `SAVEPOINT` — an inner failure can be survived. Must be awaited. |
+| Nested call | Real `SAVEPOINT`. Await the nested call to handle any error. |
 | Connection | Dedicated client, released on completion |
 
 ---
