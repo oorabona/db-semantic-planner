@@ -104,9 +104,13 @@ describe('mutation enumerable own keys contract', () => {
 			];
 			const inserted = insert(values, batchThreshold);
 			const upserted = upsert(values, batchThreshold);
+			const arraySource =
+				'INSERT INTO t (id, a) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS int4[])) AS a ' +
+				"WHERE CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS value, pg_catalog.generate_subscripts(CAST($2 AS int4[]), 1) AS position) AS bound_cells WHERE pg_catalog.get_bit('xC'::pg_catalog.varbit, position OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL)) THEN true ";
 			expect(inserted.sql).toBe(
 				batchThreshold === 0
-					? 'INSERT INTO t (id, a) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS int4[])) AS a'
+					? arraySource +
+							"ELSE CAST(pg_catalog.concat('insert into t: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($2 AS int4[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END"
 					: 'INSERT INTO t (id, a) VALUES ($1, NULL), ($2, NULL)',
 			);
 			expect(inserted.parameters).toEqual(
@@ -119,7 +123,8 @@ describe('mutation enumerable own keys contract', () => {
 			);
 			expect(upserted.sql).toBe(
 				batchThreshold === 0
-					? 'INSERT INTO t (id, a) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS int4[])) AS a ON CONFLICT (id) DO NOTHING'
+					? arraySource +
+							"ELSE CAST(pg_catalog.concat('upsert into t: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($2 AS int4[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END ON CONFLICT (id) DO NOTHING"
 					: 'INSERT INTO t (id, a) VALUES ($1, NULL), ($2, NULL) ON CONFLICT (id) DO NOTHING',
 			);
 			expect(upserted.parameters).toEqual(

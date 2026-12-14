@@ -108,6 +108,18 @@ describe('#1291 fluent batch document cells', () => {
 				.dump(),
 		).toThrow("batchSet row 0 column 'doc' is a class instance");
 	});
+
+	it.each([
+		{ cell: param(7), kind: 'an expression' },
+		{ cell: outerRef('id'), kind: 'outerRef()' },
+	])('retains the fluent batch refusal of $kind', ({ cell, kind }) => {
+		expect(() =>
+			orm
+				.update('documents')
+				.batchSet('id', [{ id: 1, doc: cell as never }])
+				.dump(),
+		).toThrow(`batchSet row 0 column 'doc' is ${kind}`);
+	});
 });
 
 // ---------------------------------------------------------------------------
@@ -415,6 +427,16 @@ describe('batchSet keeps its array casts (ADR 0011 delivery 4)', () => {
 			adapter: createPgCompileOnlyAdapter({ model: typed.model }),
 		});
 		const row = { ts: null, j: null, n: null, f: null, g: null };
+		const guards = [
+			'CAST($2 AS timestamp[])',
+			'CAST($3 AS json[])',
+			'CAST($4 AS int4[])',
+			'CAST($5 AS float4[])',
+			'CAST($6 AS float8[])',
+		].map(
+			(array) =>
+				`CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT pg_catalog.unnest(${array}) AS value, pg_catalog.generate_subscripts(${array}, 1) AS position) AS bound_cells WHERE pg_catalog.get_bit('xC'::pg_catalog.varbit, position OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('update c: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(${array})) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END`,
+		);
 		expect(
 			orm
 				.update('c')
@@ -424,7 +446,7 @@ describe('batchSet keeps its array casts (ADR 0011 delivery 4)', () => {
 				])
 				.dump().sql,
 		).toBe(
-			'UPDATE c SET ts = t.ts,j = t.j,n = t.n,f = t.f,g = t.g FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS timestamp[])) AS ts, pg_catalog.unnest(CAST($3 AS json[])) AS j, pg_catalog.unnest(CAST($4 AS int4[])) AS n, pg_catalog.unnest(CAST($5 AS float4[])) AS f, pg_catalog.unnest(CAST($6 AS float8[])) AS g) AS t WHERE c.id = t.id',
+			`UPDATE c SET ts = t.ts,j = t.j,n = t.n,f = t.f,g = t.g FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS timestamp[])) AS ts, pg_catalog.unnest(CAST($3 AS json[])) AS j, pg_catalog.unnest(CAST($4 AS int4[])) AS n, pg_catalog.unnest(CAST($5 AS float4[])) AS f, pg_catalog.unnest(CAST($6 AS float8[])) AS g WHERE ${guards.join(' AND ')}) AS t WHERE c.id = t.id`,
 		);
 		expect(
 			orm

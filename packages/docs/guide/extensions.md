@@ -6,6 +6,9 @@ title: Extensions (pgvector + ParadeDB)
 
 This guide shows how to use the pgvector and ParadeDB extension helpers that ship with `@dbsp/adapter-pgsql`. Use it when you need vector similarity search (ANN/cosine/L2), BM25 full-text relevance ranking, or when you want to write your own extension wrappers on top of the expression primitive system.
 
+PostgreSQL installs `plpgsql` by default. dbsp leaves it unmanaged and ignores it
+when it appears in a schema's extension list.
+
 ## When
 
 Use extensions when you need PostgreSQL-native capabilities beyond standard SQL:

@@ -20,6 +20,15 @@ without inserting them into the database first. Typical use cases:
 `(SELECT pg_catalog.unnest(CAST($1 AS type[])) AS col1, pg_catalog.unnest(CAST($2 AS type[])) AS col2, ...) AS alias` —
 zero extra round-trips, no temp tables. A composite-typed cell stays one column.
 
+Reads and joins refuse the statement when PostgreSQL reads a top-level `null`
+or `undefined` in a one-dimensional batch column array that was decoded as
+a non-NULL value under `array_nulls=off`. SQL NULL padding for unequal column
+lengths and `null` nested inside an array cell are outside the check.
+`LIMIT 0` skips the check when PostgreSQL leaves the batch unread.
+PostgreSQL can still raise a decoding or planning error, for example when
+an `integer` array rejects bare `NULL` under `off` or a numeric value
+overflows its declared precision.
+
 ## API
 
 ### Standalone factory (import from `@dbsp/core`)

@@ -63,6 +63,7 @@ import {
 	sourceClassifier,
 	withBindingName,
 } from './binding-registry.js';
+import { batchMutationLabel } from './column-array-null-guard.js';
 import { buildCustomFnFilter, renumberParamRefsInAst } from './compiler.js';
 import {
 	inferPgArrayType,
@@ -128,9 +129,9 @@ import {
 	type CompiledMutationValue,
 	DEFAULT_INSERT_CELL,
 	isCompiledMutationValue,
+	valueToNode,
 } from './mutations/mutation-compiler.js';
 import { unwrapParamIntent } from './param-intent.js';
-import { createParamRef } from './param-ref.js';
 import {
 	finalizeEnvelope,
 	fromAstProjection,
@@ -581,9 +582,8 @@ function mutationValuePreparer(
 		// VALUES when used in a proposed row, preserving the existing transport.
 		return {
 			[COMPILED_MUTATION_VALUE]: true,
-			compile(state) {
-				state.parameters.push(value);
-				return createParamRef(++state.paramIndex);
+			compile(state, dbType) {
+				return valueToNode({ kind: 'param', value }, state, dbType);
 			},
 		} satisfies CompiledMutationValue;
 	};
@@ -707,6 +707,7 @@ function carriedByUnnest(cell: unknown, plainData = false): boolean {
 		(key) => descriptors[key as keyof typeof descriptors] as PropertyDescriptor,
 	))
 		if (
+			(plainData && !('value' in descriptor)) ||
 			descriptor.get !== undefined ||
 			descriptor.set !== undefined ||
 			typeof descriptor.value === 'function'
@@ -863,7 +864,7 @@ const DX_LEAF_KINDS = new Set([
 ]);
 
 /** The word for a cell `carriedByUnnest` refuses. */
-function uncarriedKind(cell: unknown): string {
+function uncarriedKind(cell: unknown, plainData: boolean): string {
 	if (typeof cell !== 'object' || cell === null) return leafKind(cell);
 	if (Array.isArray(cell)) return 'an array';
 	const prototype = Object.getPrototypeOf(cell);
@@ -873,7 +874,14 @@ function uncarriedKind(cell: unknown): string {
 	const values = Reflect.ownKeys(descriptors).map(
 		(key) => descriptors[key as keyof typeof descriptors] as PropertyDescriptor,
 	);
-	if (values.some((d) => d.get !== undefined || d.set !== undefined))
+	if (
+		values.some(
+			(d) =>
+				(plainData && !('value' in d)) ||
+				d.get !== undefined ||
+				d.set !== undefined,
+		)
+	)
 		return 'an object with an accessor property';
 	if (values.some((d) => typeof d.value === 'function'))
 		return 'an object with a function property';
@@ -923,7 +931,7 @@ function assertBatchCell(
 				: 'pass a value the column type accepts',
 		);
 	if (!carriedByUnnest(cell, plainData)) {
-		const uncarried = uncarriedKind(cell);
+		const uncarried = uncarriedKind(cell, plainData);
 		refuse(uncarried, uncarriedRemedy(uncarried));
 	}
 	if (ArrayBuffer.isView(cell) && elementType() !== 'bytea')
@@ -938,17 +946,12 @@ function assertBatchCell(
 		);
 }
 
-function copyEnumerableBatchFields(record: object): object {
+function omitNonEnumerableValueAccessor(record: object): object {
 	const descriptors = Object.getOwnPropertyDescriptors(record);
-	const enumerable = Reflect.ownKeys(descriptors).filter(
-		(key) => (Reflect.get(descriptors, key) as PropertyDescriptor).enumerable,
-	);
-	return Object.create(
-		Object.getPrototypeOf(record),
-		Object.fromEntries(
-			enumerable.map((key) => [key, Reflect.get(descriptors, key)]),
-		),
-	);
+	const value = descriptors.value;
+	if (value?.enumerable !== false || value.get === undefined) return record;
+	delete descriptors.value;
+	return Object.create(Object.getPrototypeOf(record), descriptors);
 }
 
 // ============================================================================
@@ -1395,9 +1398,9 @@ export function compileBatchUpdate(
 				isFluentMutationRecord(read, 'batch');
 			const cell =
 				plainData && mutationDocumentShape(read) === 'param'
-					? // The old fluent copy selected enumerable fields. Keep that
-						// projection without invoking getters or flattening descriptors.
-						copyEnumerableBatchFields(read)
+					? // Preserve the fluent cell's non-enumerable value getter
+						// compatibility while validating the other descriptors.
+						omitNonEnumerableValueAccessor(read)
 					: Array.isArray(read) && !match
 						? (prepare.writeJsonArray(col, read) ?? read)
 						: read;
@@ -3123,21 +3126,29 @@ function compileSelectMutation(
 	deps: AdapterCompilerDeps,
 ): CompiledQuery {
 	const operation = intent.type === 'insert_select' ? 'insert' : 'upsert';
+	const ctx = mutationContext(deps, intent.table, MAX_DEPTH_LIMIT);
+	const table = declaredMutationTable(deps, intent.table);
+	const tableMetadata = declaredMutationTableMetadata(deps, intent.table);
+	const dbTable = tableMetadata?.physicalName ?? table;
 	// A chain's WITH stays in the source SELECT, out of the conflict clause's
 	// scope: INSERT INTO t (…) WITH … SELECT … (#1212).
 	const source =
 		prepared.cteSource ??
-		compileSelectEnvelope(prepared.report as PlanReport, options, deps);
+		compileSelectEnvelope(
+			prepared.report as PlanReport,
+			options,
+			deps,
+			undefined,
+			false,
+			() => batchMutationLabel(`${operation} into`, dbTable, ctx.schema),
+		);
 	const selectAst =
 		prepared.cteSource?.ast ??
 		requireStatementAst(
 			source as ProjectionEnvelope,
 			`the batch read of ${intent.type}`,
 		);
-	const ctx = mutationContext(deps, intent.table, MAX_DEPTH_LIMIT);
 	const state = createCompilerState();
-	const table = declaredMutationTable(deps, intent.table);
-	const tableMetadata = declaredMutationTableMetadata(deps, intent.table);
 	const columns = prepared.columns.map((column) =>
 		declaredMutationColumn(deps, intent.table, column),
 	);
@@ -3160,7 +3171,6 @@ function compileSelectMutation(
 		};
 		onConflictClause = buildOnConflictClause(config, state);
 	}
-	const dbTable = tableMetadata?.physicalName ?? table;
 	const returningExprs = buildReturningExprs(
 		intent.returning,
 		dbTable,

@@ -370,6 +370,12 @@ describe('Compiler — lock clause beside a batch (#1225)', () => {
 
 	it('refuses a lock on a batch read alone', () => {
 		expect(() => snake.from(ids()).forUpdate().dump()).toThrow(refusal);
+		const guarded = batchValues(
+			[[1], [null]],
+			['id', 'label'],
+			['integer', 'text'],
+		);
+		expect(() => snake.from(guarded).forUpdate().dump()).toThrow(refusal);
 	});
 
 	it('refuses a lock on a batch root aliased like a table joined to a batch', () => {

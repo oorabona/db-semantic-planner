@@ -203,9 +203,14 @@ binds present values in typed column arrays before triggers run, and the
 statement restores SQL NULLs from the bound input positions. PostgreSQL can
 reject an invalid value during parameter binding before the setting check.
 Matching leaves the session setting as configured. Text `'NULL'` and JSON text
-`'null'` by themselves work with either setting. On the ordinary column-array
-mutation path, SQL NULL handling assumes PostgreSQL's default `array_nulls=on`
-setting.
+`'null'` by themselves work with either setting.
+
+An ordinary column-array insert refuses the statement when PostgreSQL reads a
+top-level `null` or `undefined` in a one-dimensional column array that was
+decoded as a non-NULL value under `array_nulls=off`. A `null` nested inside an array cell
+is outside this check. For array-eligible rows at the default threshold, 50
+rows use scalar `VALUES` and can store SQL NULL under `off`. With 51 rows,
+the column-array strategy refuses the same batch.
 
 ---
 
@@ -215,7 +220,7 @@ The values of `set()`, `values()`, `doUpdate()` and `batchSet().set()` follow on
 
 | Value | Becomes |
 |-------|---------|
-| string, number, boolean, `bigint`, `Date`, array, plain object | a bound parameter `$N`; an array in a json column is bound as its JSON text (see [JSON arrays](#json-arrays)); `null` and `undefined` keep their handling (two plain-object shapes are reserved, see below) |
+| string, number, boolean, `bigint`, `Date`, array, plain object | a bound parameter `$N`; an array in a json column is bound as its JSON text (see [JSON arrays](#json-arrays)); `null` and `undefined` retain the handling described below |
 | `param(v)` | a bound parameter carrying `v`, as given; an array `v` assigned to a json column is bound as its JSON text |
 | an expression: `op()`, `fn()`, a finished `caseWhen()`, `literal()`, `exprRef()`, a subquery, a table `ColumnRef`, a schema `ref()` | compiled SQL |
 | `sql('…')` | the parsed raw fragment |
@@ -324,7 +329,7 @@ Successive `.where()` calls on `update()`, `modify()` and `delete()` combine wit
 
 `batchSet(matchKeys, rows)` requires identical enumerable own keys and every match key in every row; a mismatch refuses with the zero-based row index and key. Scalar `.set()` assignments apply to every row, including evaluated `sql` raw expressions.
 
-Each row column travels to PostgreSQL as one array, so a row cell must be a plain value that array carries as `set()` would store it. These cells are refused by name, with the row index and column, before any SQL runs:
+Each row column travels to PostgreSQL as one array. A row cell must be a plain value accepted by that array's element type. These cells are refused by name, with the row index and column, before any SQL runs:
 
 - an expression, `param()`, `sql()`, a column reference or a query builder: batch cells are plain values, use `set()` per row (complete an unfinished `caseWhen()` with `.else(value)` first);
 - `outerRef()`: a batch row has no enclosing query;
@@ -337,6 +342,19 @@ Each row column travels to PostgreSQL as one array, so a row cell must be a plai
 In an assignment column, a plain document can have either of the shapes shown in [Values](#values).
 The parameter-shaped assignment with a non-enumerable `value` getter carries its enumerable data fields
 without calling that getter. An enumerable accessor is still refused.
+
+A JSON batch cell can pass through a `jsonb[]` source even when the target column is `json`.
+This normalizes JSON text and may reject a value such as an escaped U+0000 that a scalar
+assignment to physical `json` can store.
+
+If PostgreSQL decodes a top-level `null` or `undefined` row cell in a
+one-dimensional column array as a non-NULL value under `array_nulls=off`, the update
+fails when it reads the batch. After successful array decoding, a filter that
+PostgreSQL proves false before reading the batch, such as `inArray('id', [])`,
+skips the check and affects zero rows. An element type such as `integer` can
+reject bare `NULL` during decoding even with that filter. A scalar
+`.set({ column: null })` assignment writes the SQL literal `NULL` outside the
+arrays. The check does not inspect a `null` nested inside an array cell.
 
 Two rows with the same match key (equal strings, numbers, booleans, bigints, dates or binary values) are refused too: PostgreSQL would update that row from one of them in no defined order. Merge them, or split the batch.
 
@@ -474,7 +492,7 @@ if (
 
 ## Upsert
 
-Insert a row, or update it on conflict. Batch upsert rows must have identical enumerable own keys (key order may differ). Explicit `undefined` or `null` uses SQL NULL on the VALUES path. PostgreSQL's ordinary column-array path assumes `array_nulls=on` to store SQL NULL.
+Insert a row, or update it on conflict. Batch upsert rows must have identical enumerable own keys (key order may differ). Explicit `undefined` or `null` uses SQL NULL on the VALUES path. A column-array upsert refuses the statement when PostgreSQL reads a top-level `null` or `undefined` in a one-dimensional column array that was decoded as a non-NULL value under `array_nulls=off`. The check does not inspect a `null` nested inside an array cell.
 
 `doUpdate({})` is refused: name a column to update, or use `doNothing()`. A `doUpdate()` without arguments updates the inserted columns (with a column target, those that are not conflict columns); when that leaves none, the upsert is refused rather than compiled with an empty `DO UPDATE SET`. `doUpdate()` also needs a conflict target: `onConflict([])` with `doUpdate()` is refused, while `onConflict([])` with `doNothing()` compiles `ON CONFLICT DO NOTHING`.
 
@@ -649,6 +667,7 @@ if (
 - **Columns.** The inserted columns are the batch's columns (plus `ord` with `{ ordinality: true }`), or the `columns` option of `.from(batch, { columns })`, in the order the INSERT lists them. A batch holds only the inserted columns, and each batch column's declared type matches its target column's type: aliases are equal (`integer`, `int4`, `pg_catalog.int4`), and a modifier, when the batch gives one, must be the target's (`vector` and `vector(3)` fit a `vector(3)` column, `vector(4)` does not). A bare `char` or `bit` means width 1, so it does not fit a `char(5)` or `bit(4)` column. A custom type is declared as the model renders it (schema-qualified when the model qualifies it). A target column of an array type is refused.
 - **Lengths.** The batch's declared type is the read's explicit cast, and a cast to a length shortens a value before the target column could refuse it. So a batch column declared with a length, `varchar(n)`, `char(n)`, `bit(n)` or `varbit(n)` in any spelling (`character varying(n)`, `character(n)`, `nchar(n)`, `bit varying(n)`, `pg_catalog`-qualified, a bare `char` or `bit` included), is refused by name, with the unbounded type to declare instead. Other modifiers apply as declared: a `numeric(p,s)` or `timestamp(p)` rounds as the assignment would, and an extension type's modifier is kept.
 - **What a `where()` on the batch sees.** It reads the batch's declared, unbounded value, not the value the column will store: a `char` value is not yet blank-padded for `like()`, and excess trailing spaces are not yet dropped. The batch's arrays are decoded before the filter runs, so a cell that is not a valid value of its declared type fails the statement even on a row the filter leaves out; a declared precision is applied when PostgreSQL evaluates the cast, so a `numeric(p,s)` value that overflows it can fail the statement on such a row as well. A subquery in the filter reads the table as it was before the statement, so it does not see the rows the same statement inserts.
+- **When PostgreSQL reads the batch.** When PostgreSQL evaluates a one-dimensional column array, the check rejects a top-level JavaScript `null` or `undefined` that decoded as a non-NULL value under `array_nulls=off`. A literal string `'NULL'` keeps its normal type conversion, and the check leaves nested cells alone. After successful array decoding, an `inArray('id', [])` filter PostgreSQL proves false before reading the batch skips the check and writes nothing. An element type such as `integer` can reject bare `NULL` during decoding even with that filter.
 - **One statement.** The batch is one INSERT: with `doUpdate()`, two batch rows with the same conflict key fail the statement with PostgreSQL's `ON CONFLICT DO UPDATE command cannot affect row a second time` whenever the first of them inserted the row, whatever the `doUpdate` condition, and when both would update an existing row; send them in separate batches.
 - **A CTE source.** In the callback of `orm.withCte(…).query()`, `db.insert(table)` and `db.upsert(table)` read a CTE of the chain with `.from(name, { columns })` ([Named queries with `withCte`](./subqueries#named-queries-with-withcte)). `columns` is required: the INSERT lists them, and the CTE is read as `db.select(name).columns(columns)` reads it, so under `snake_case` a camelCase name is read at its physical label. Until the outputs of a CTE are taken from its compiled SQL (#1237), two bounds apply. A joined column or an expression with no alias in the body cannot be listed: give it an alias (`exprRef('n.postId').as('postId')`). A body over a CTE that selects the same field twice is refused: drop the duplicate or alias the outputs apart. Likewise, `columns([])` in a body over a CTE does not keep that CTE's `snake_case` labels: omit `.columns([])` there.
 

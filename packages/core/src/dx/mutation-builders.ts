@@ -764,6 +764,8 @@ function copyFluentParamRecord(record: object): object {
 	const descriptors = Object.getOwnPropertyDescriptors(record);
 	for (const key of Reflect.ownKeys(descriptors)) {
 		const descriptor = Reflect.get(descriptors, key) as PropertyDescriptor;
+		if (descriptor.get !== undefined)
+			descriptor.get = descriptor.get.bind(record);
 		if (!descriptor.enumerable || !('value' in descriptor)) continue;
 		descriptor.writable = true;
 		descriptor.configurable = true;
@@ -779,8 +781,10 @@ function copyCell(
 ): unknown {
 	if (DeferredMutationValue.is(cell)) cell = cell.resolve(preserveDescriptors);
 	if (preserveDescriptors) return cell;
+	if (fluent && Array.isArray(cell)) return cell;
 	if (fluent && isFluentMutationRecord(cell, 'batch')) {
-		return mutationDocumentShape(cell) === 'param'
+		const shape = mutationDocumentShape(cell);
+		return shape === 'param' || (shape === 'accessor' && 'value' in cell)
 			? copyFluentParamRecord(cell)
 			: cell;
 	}

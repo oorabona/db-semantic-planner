@@ -129,6 +129,12 @@ function emitDefault(d: unknown): string {
 	);
 }
 
+function hasGeneratedSequence(
+	column: TableIR['columns'][number] | undefined,
+): boolean {
+	return column?.autoIncrement === true && column.default === undefined;
+}
+
 /**
  * Generate column definition object code.
  */
@@ -159,6 +165,7 @@ function generateColumnCode(
 		!isPrimaryKey &&
 		!column.nullable &&
 		column.default === undefined &&
+		!hasGeneratedSequence(column) &&
 		!column.unique;
 
 	if (canUseShortForm) {
@@ -170,7 +177,7 @@ function generateColumnCode(
 		return code;
 	}
 
-	// Long form: { type, primaryKey?, nullable?, default?, unique? }
+	// Long form: { type, primaryKey?, nullable?, autoIncrement?, default?, unique? }
 	const props: string[] = [];
 	props.push(`type: ${singleQuoteEscape(column.type)}`);
 
@@ -180,6 +187,10 @@ function generateColumnCode(
 
 	if (column.nullable) {
 		props.push('nullable: true');
+	}
+
+	if (hasGeneratedSequence(column)) {
+		props.push('autoIncrement: true');
 	}
 
 	if (column.default !== undefined) {
@@ -235,6 +246,11 @@ function generateRefCode(
 	// CODEX-13: FK column that is also PK — emit isPrimaryKey inside ref() options
 	if (isPrimaryKey) {
 		refOptions.push('isPrimaryKey: true');
+	}
+
+	if (hasGeneratedSequence(column)) {
+		refOptions.push(`type: ${singleQuoteEscape(column.type)}`);
+		refOptions.push('autoIncrement: true');
 	}
 
 	// Nullable FK

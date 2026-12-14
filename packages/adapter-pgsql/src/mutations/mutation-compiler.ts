@@ -32,6 +32,10 @@ import {
 } from '../ast-helpers.js';
 import type { RelationBinding } from '../binding-registry.js';
 import {
+	batchMutationLabel,
+	guardColumnArrayNulls,
+} from '../column-array-null-guard.js';
+import {
 	inferPgArrayType,
 	parseRawExpression,
 	stripArraySuffix,
@@ -182,7 +186,7 @@ export const COMPILED_MUTATION_VALUE: unique symbol = Symbol(
  */
 export interface CompiledMutationValue {
 	readonly [COMPILED_MUTATION_VALUE]: true;
-	readonly compile: (state: CompilerState) => Node;
+	readonly compile: (state: CompilerState, dbType?: string) => Node;
 }
 
 export function isCompiledMutationValue(
@@ -427,7 +431,7 @@ export function compileUnnestInsert(
 	const columnArrays = transposeToColumnArrays(columns, values);
 
 	// Build SELECT target list: unnest($N::type[]) AS "col"
-	const targetList: Node[] = columns.map((col, i) => {
+	const unnestArgs = columns.map((col, i) => {
 		// columnArrays[i] is always defined (transposeToColumnArrays maps over columns),
 		// but TypeScript doesn't know that — use a safe fallback.
 		const colArray: unknown[] = columnArrays[i] ?? [];
@@ -444,18 +448,20 @@ export function compileUnnestInsert(
 		state.paramIndex++;
 		const paramIdx = state.paramIndex;
 
-		// Build: unnest($N::base_type[])
-		const typeCasted = createTypeCastParamRef(paramIdx, pgBaseType, true);
-		const unnestCall = funcCall('unnest', [typeCasted]);
-
-		// ResTarget with column alias: unnest(...) AS "colname"
-		return sqlResTarget(unnestCall, col);
+		return createTypeCastParamRef(paramIdx, pgBaseType, true);
 	});
+	const targetList = columns.map((col, i) =>
+		sqlResTarget(funcCall('unnest', [unnestArgs[i]!]), col),
+	);
 
 	// Build the SELECT statement for INSERT ... SELECT (no op field = SETOP_NONE by default)
+	const arrayGuard = guardColumnArrayNulls(columnArrays, unnestArgs, () =>
+		batchMutationLabel('insert into', dbTable, ctx.schema),
+	);
 	const selectQuery: Node = {
 		SelectStmt: {
 			targetList,
+			...(arrayGuard && { whereClause: arrayGuard }),
 		},
 	};
 
@@ -626,6 +632,10 @@ export function compileUnnestUpdateParts(
 			name,
 			array: unnestArgs[index] as Node,
 		})),
+		undefined,
+		guardColumnArrayNulls(columnArrays, unnestArgs, () =>
+			batchMutationLabel('update', dbTable, ctx.schema),
+		),
 	);
 
 	// Build SET clause: update cols = t."col", scalar cols = $N
@@ -1022,7 +1032,7 @@ export function valueToNode(
 	dbType?: string,
 	forceParam = false,
 ): Node {
-	if (isCompiledMutationValue(value)) return value.compile(state);
+	if (isCompiledMutationValue(value)) return value.compile(state, dbType);
 	const normalizedValue = normalizeParamIntent(value);
 	const isParam = isParamIntent(normalizedValue);
 	const boundValue = unwrapParamIntent(normalizedValue);

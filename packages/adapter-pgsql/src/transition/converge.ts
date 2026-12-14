@@ -492,6 +492,12 @@ function applicationStepFailure(error: PgApplicationStepError): {
 	readonly detail: string;
 	readonly cause: unknown;
 } {
+	const heading = `application step ${escapeDiagnosticText(error.stepId)}`;
+	if (error.callbackFailure)
+		return {
+			detail: `${heading}: ${escapeDiagnosticText(error.message)}`,
+			cause: error,
+		};
 	const originalCause = error.cause ?? error;
 	const leafCause = originalApplicationStepCause(originalCause);
 	const compositeCause = applicationStepCleanupCause(originalCause);
@@ -499,7 +505,7 @@ function applicationStepFailure(error: PgApplicationStepError): {
 	const message =
 		leafCause instanceof Error ? leafCause.message : String(leafCause);
 	return {
-		detail: `application step ${escapeDiagnosticText(error.stepId)}: ${code === undefined ? escapeDiagnosticText(message) : `${escapeDiagnosticText(code)} ${escapeDiagnosticText(message)}`}`,
+		detail: `${heading}: ${code === undefined ? escapeDiagnosticText(message) : `${escapeDiagnosticText(code)} ${escapeDiagnosticText(message)}`}`,
 		cause: compositeCause ?? leafCause,
 	};
 }

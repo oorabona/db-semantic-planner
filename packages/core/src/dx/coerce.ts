@@ -148,7 +148,12 @@ export function isFluentMutationRecord(
 	value: unknown,
 	position: 'scalar' | 'batch',
 ): value is object {
-	if (value === null || typeof value !== 'object' || isProxy(value))
+	if (
+		value === null ||
+		typeof value !== 'object' ||
+		Array.isArray(value) ||
+		isProxy(value)
+	)
 		return false;
 	const prototype = Object.getPrototypeOf(value);
 	if (prototype !== null && prototype !== Object.prototype) {

@@ -347,7 +347,10 @@ describe('insert returning matchInput', () => {
 			.returning(['id', 'k'])
 			.dump();
 		expect(ordinary.sql).toBe(
-			'INSERT INTO t (k, n) SELECT unnest(CAST($1 AS text[])) AS k, unnest(CAST($2 AS int4[])) AS n RETURNING t.id AS id, t.k AS k',
+			'INSERT INTO t (k, n) SELECT unnest(CAST($1 AS text[])) AS k, unnest(CAST($2 AS int4[])) AS n ' +
+				"WHERE CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS value, pg_catalog.generate_subscripts(CAST($2 AS int4[]), 1) AS position) AS bound_cells WHERE pg_catalog.get_bit('xFFFFFFFFFFFFFFF'::pg_catalog.varbit, position OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL)) THEN true " +
+				"ELSE CAST(pg_catalog.concat('insert into t: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($2 AS int4[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END " +
+				'RETURNING t.id AS id, t.k AS k',
 		);
 	});
 

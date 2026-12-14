@@ -15,7 +15,11 @@ import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 import { queryLocal } from '../sql-identifier.js';
 
 const db = schema({
-	t: { id: { type: 'integer', primaryKey: true }, j: 'jsonb' },
+	t: {
+		id: { type: 'integer', primaryKey: true },
+		j: 'jsonb',
+		r: { type: 'text', dbType: 'int4range' },
+	},
 });
 const orm = createOrm({
 	schema: db,
@@ -47,7 +51,11 @@ describe('#1291 fluent documents and parameter intents', () => {
 		expect(result.sql).toBe(
 			'INSERT INTO t (id, j) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS jsonb[])) AS j ON CONFLICT (id) DO UPDATE SET j = $3',
 		);
-		expect(result.parameters).toEqual([[1], [{ proposed: true }], doc]);
+		expect(result.parameters).toEqual([
+			[1],
+			[{ proposed: true }],
+			{ kind: 'param', value: ['inner'], tag: 'kept' },
+		]);
 	});
 
 	it('binds a wrapped reference-shaped document through the column array', () => {
@@ -59,7 +67,35 @@ describe('#1291 fluent documents and parameter intents', () => {
 		expect(result.sql).toBe(
 			'INSERT INTO t (id, j) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS jsonb[])) AS j',
 		);
-		expect(result.parameters).toEqual([[1], [doc]]);
+		expect(result.parameters).toEqual([
+			[1],
+			[{ kind: 'ref', column: 'id', outer: true }],
+		]);
+	});
+
+	it('keeps the normal range cast when a formerly reserved document binds last', () => {
+		const doc = { kind: 'param', value: '[1,2)', toPostgres: () => '[1,2)' };
+		const dump = orm
+			.insert('t')
+			.values({ id: 1, r: doc as never })
+			.dump();
+		expect(dump.sql).toBe(
+			'INSERT INTO t (id, r) VALUES ($1, CAST($2 AS int4range))',
+		);
+		expect(dump.parameters).toEqual([
+			1,
+			{ kind: 'param', value: '[1,2)', toPostgres: doc.toPostgres },
+		]);
+	});
+
+	it('keeps the batch parameter-limit diagnostic with a document in the last slot', () => {
+		const rows = Array.from({ length: 32768 }, (_, index) => ({
+			id: index + 1,
+			j: index === 32767 ? { kind: 'param', value: 7 } : { ordinary: true },
+		}));
+		expect(() => orm.insert('t').values(rows).dump()).toThrow(
+			'Invalid insert: insert: batch requires 65536 parameters, exceeding PostgreSQL limit 65535',
+		);
 	});
 
 	it('retains the direct adapter intent interpretation', () => {
@@ -71,13 +107,18 @@ describe('#1291 fluent documents and parameter intents', () => {
 		});
 		expect(statement.sql).toBe('INSERT INTO t (id, j) VALUES ($1, $2)');
 		expect(statement.parameters).toEqual([1, null]);
-		expect(() =>
-			adapter.compileInsert({
-				type: 'insert',
-				table: 't',
-				values: [{ id: 1, j: outerRef('id') }],
-			}),
-		).toThrow('outerRef() requires an enclosing query range.');
+		for (const reference of [
+			outerRef('id'),
+			{ kind: 'ref', column: 'id', outer: true },
+		]) {
+			expect(() =>
+				adapter.compileInsert({
+					type: 'insert',
+					table: 't',
+					values: [{ id: 1, j: reference }],
+				}),
+			).toThrow('outerRef() requires an enclosing query range.');
+		}
 	});
 });
 
