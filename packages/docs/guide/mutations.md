@@ -337,11 +337,12 @@ Each row column travels to PostgreSQL as one array, so a row cell must be a plai
 - a binary value (`Buffer`, `Uint8Array`, …) in a column that is not `bytea`;
 - `null` or `undefined` in a match column: a `NULL` key matches no row, so update that row with `where()` and `set()`.
 
-When PostgreSQL reads the batch under `array_nulls=off`, a top-level `null`
-or `undefined` row cell in a one-dimensional column array is refused if it
-was decoded as text. A scalar `.set({ column: null })` assignment writes the
-SQL literal `NULL` outside the arrays. The check does not inspect a `null`
-nested inside an array cell.
+If PostgreSQL decodes a top-level `null` or `undefined` row cell in a
+one-dimensional column array as text under `array_nulls=off`, the update
+fails when it reads the batch. A filter that PostgreSQL proves false before
+reading the batch, such as `inArray('id', [])`, affects zero rows. A scalar
+`.set({ column: null })` assignment writes the SQL literal `NULL` outside the
+arrays. The check does not inspect a `null` nested inside an array cell.
 
 Two rows with the same match key (equal strings, numbers, booleans, bigints, dates or binary values) are refused too: PostgreSQL would update that row from one of them in no defined order. Merge them, or split the batch.
 

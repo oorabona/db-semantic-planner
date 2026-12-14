@@ -5182,7 +5182,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			const client = await (await getTestPool()).connect();
 			try {
 				await client.query(`SET array_nulls TO ${setting};
-					CREATE TEMP TABLE typed_batch (id int4 PRIMARY KEY, label text, n int4, doc jsonb, plain_doc json, raw bytea);
+					CREATE TEMP TABLE typed_batch (id int4 PRIMARY KEY, label text, n int4, doc jsonb, plain_doc json, raw bytea, duration interval day);
 					CREATE DOMAIN pg_temp.checked_text AS text CONSTRAINT checked_text_value CHECK (VALUE <> 'NULL');
 					ALTER TABLE typed_batch ADD dom pg_temp.checked_text`);
 				const definition = schema({
@@ -5198,6 +5198,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 							nullable: true,
 						},
 						raw: { type: 'text', dbType: 'bytea', nullable: true },
+						duration: { type: 'text', dbType: 'interval day', nullable: true },
 					},
 				});
 				const db = createOrm({
@@ -5374,6 +5375,42 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 							plain_doc: id === 2 || id === 3 ? null : { k: 1 },
 						})),
 					);
+				}
+				await client.query('TRUNCATE typed_batch');
+				const intervals = db
+					.insert('typed_batch')
+					.values(
+						ids.map((id) => ({
+							id,
+							duration: id === 2 ? null : '2 days 4 hours',
+						})),
+					);
+				const intervalSql = intervals.dump().sql;
+				expect(
+					intervalSql.match(/CAST\(\$2 AS interval day\[\]\)/g),
+				).toHaveLength(1);
+				expect(intervalSql).toContain('pg_catalog.unnest($2) AS value');
+				if (setting === 'off') {
+					await expect(intervals.execute()).rejects.toMatchObject({
+						code: '22007',
+						message: 'invalid input syntax for type interval: "NULL"',
+					});
+					expect(
+						(await client.query('SELECT id FROM typed_batch')).rows,
+					).toEqual([]);
+				} else {
+					await intervals.execute();
+					expect(
+						(
+							await client.query(
+								'SELECT id, duration::text FROM typed_batch WHERE id <= 3 ORDER BY id',
+							)
+						).rows,
+					).toEqual([
+						{ id: 1, duration: '2 days' },
+						{ id: 2, duration: null },
+						{ id: 3, duration: '2 days' },
+					]);
 				}
 				expect((await client.query('SHOW array_nulls')).rows).toEqual([
 					{ array_nulls: setting },
@@ -5587,7 +5624,11 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 						});
 						expect(await stored()).toEqual(initial);
 					} else {
-						const result = await run();
+						const result =
+							test.pruned && 'affectedRows' in builder
+								? await builder.affectedRows()
+								: await run();
+						if (test.pruned) expect(result).toBe(0);
 						if (test.selected !== undefined) {
 							expect(result).toEqual(
 								test.selected.map((id) => ({ id, label: expected[id - 1] })),

@@ -47,14 +47,12 @@ function decodedArray(cast: Node): Node {
 		// createTypeCastParamRef carries the validated spelling in one name node.
 		// The projection establishes the array type and applies the modifier later.
 		const name = typeName?.names?.[0];
-		if (
-			arg &&
-			name &&
-			'String' in name &&
-			name.String.sval !== undefined &&
-			canonicalDbTypeParts(name.String.sval, 'cast').modifier !== undefined
-		) {
-			return arg;
+		if (arg && name && 'String' in name && name.String.sval !== undefined) {
+			const type = canonicalDbTypeParts(name.String.sval, 'cast');
+			// INTERVAL also accepts a field range without parentheses.
+			if (type.modifier !== undefined || type.base.startsWith('interval ')) {
+				return arg;
+			}
 		}
 	}
 	return cast;
