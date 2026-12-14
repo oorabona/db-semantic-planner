@@ -4,7 +4,7 @@ title: Startup Convergence
 
 # How to converge a schema at application start
 
-`convergePg` applies the additions your declared model needs to a PostgreSQL schema, from inside
+`convergePg` applies supported schema changes your declared model needs to a PostgreSQL schema, from inside
 your application, at every start, with no plan to review. It also records the indexes it manages
 and drops one of them once the model stops declaring it. It compares the tables, sequences and
 enums the model declares. Changes it does not apply unattended are refused while
@@ -16,6 +16,7 @@ planning; plan those with
 
 - Your application owns its schema and must create it on a fresh install.
 - A new version adds tables, or columns that are nullable or NOT NULL with a literal default.
+- A new version makes a managed column nullable.
 - An earlier version created the tables outside dbsp, and you want dbsp to manage them from now on.
 
 ## The startup sequence
@@ -134,8 +135,12 @@ uses must already exist. An enum's declared name is its physical PostgreSQL type
   (`originalDbTypeSchema`), as an enum column in a non-public schema does, is refused. Adding a
   column takes an `ACCESS EXCLUSIVE` lock on its table, bounded by a five-second `lock_timeout`.
 - `DROP NOT NULL` uses the same table lock. Converge refuses columns protected by a primary key,
-  an identity declaration, a replica identity index or a domain declared `NOT NULL`. It also
-  refuses inherited `NOT NULL` constraints and changes that would reach descendant tables.
+  an identity declaration, a replica identity index or a `NOT NULL` domain anywhere in their type
+  chain. It refuses inherited `NOT NULL` constraints, changes that would reach descendant tables,
+  and columns whose type is owned by an application step. A legacy adoption record without
+  attribute positions can establish ownership only for columns within the recorded column count.
+  If a before-DDL application step creates a descendant, that step stays committed and the
+  generated `DROP NOT NULL` is refused.
 
 The tables a call creates and every change on them commit in one transaction: if one of them fails,
 none of them remains and the next call starts again from absent tables. A sequence created by the

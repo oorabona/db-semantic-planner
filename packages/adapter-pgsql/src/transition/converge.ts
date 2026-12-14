@@ -1147,17 +1147,29 @@ async function assertNullableColumnChanges(
 	client: PoolClient,
 	schema: string,
 	changes: readonly SchemaChange[],
+	ownedColumnTypes?: ReadonlySet<string>,
 ): Promise<void> {
 	const relaxations = changes.filter(
 		(change) => change.kind === 'alter_column_nullable',
 	);
 	if (relaxations.length === 0) return;
+	const owned = relaxations.filter(
+		({ table, column }) =>
+			column !== undefined &&
+			ownedColumnTypes?.has(pgsqlSurfaceKey(table, column)),
+	);
+	if (owned.length > 0)
+		throw refusal(
+			'unsupported-change',
+			owned,
+			'converge refuses change alter_column_nullable while an application step owns the column type',
+		);
 
 	// The live catalogue can protect a column even when the declaration does
 	// not. A recursive ALTER would also edit tables outside this column step.
 	const blocked = await client.query<{ position: number }>(
-		`SELECT requested.position::integer
-		 FROM ROWS FROM (pg_catalog.unnest($2::text[]), pg_catalog.unnest($3::text[]))
+		`SELECT requested.position::pg_catalog.int4
+		 FROM ROWS FROM (pg_catalog.unnest($2::pg_catalog.text[]), pg_catalog.unnest($3::pg_catalog.text[]))
 		      WITH ORDINALITY AS requested(table_name, column_name, position)
 		 JOIN pg_catalog.pg_namespace ns ON ns.nspname = $1
 		 JOIN pg_catalog.pg_class rel ON rel.relnamespace = ns.oid AND rel.relname = requested.table_name
@@ -1166,11 +1178,21 @@ async function assertNullableColumnChanges(
 		 LEFT JOIN pg_catalog.pg_constraint not_null ON not_null.conrelid = rel.oid
 		      AND not_null.contype = 'n' AND col.attnum = ANY(not_null.conkey)
 		 WHERE col.attidentity <> ''
-		    OR column_type.typnotnull
+		    OR (column_type.typtype = 'd' AND EXISTS (
+		        WITH RECURSIVE domain_chain(rejects_null, base_type) AS (
+		            SELECT column_type.typnotnull, column_type.typbasetype
+		            UNION ALL
+		            SELECT parent_type.typnotnull, parent_type.typbasetype
+		            FROM domain_chain domain
+		            JOIN pg_catalog.pg_type parent_type ON parent_type.oid = domain.base_type
+		            WHERE NOT domain.rejects_null
+		        )
+		        SELECT 1 FROM domain_chain WHERE rejects_null
+		    ))
 		    OR EXISTS (
 		        SELECT 1 FROM pg_catalog.pg_index idx
 		        WHERE idx.indrelid = rel.oid AND (idx.indisprimary OR idx.indisreplident)
-		          AND col.attnum = ANY((idx.indkey::smallint[])[0:idx.indnkeyatts - 1])
+		          AND col.attnum = ANY((idx.indkey::pg_catalog.int2[])[0:idx.indnkeyatts - 1])
 		    )
 		    OR (not_null.connoinherit IS DISTINCT FROM true AND EXISTS (
 		        SELECT 1 FROM pg_catalog.pg_inherits child WHERE child.inhparent = rel.oid
@@ -1427,23 +1449,32 @@ async function hasRecordedInlineNotNullColumn(
 		(entry) => entry?.name === column.name && entry.nullable === false,
 	);
 	if (position === -1) return false;
-	// The creation observation is ordered by attnum. Adoption proves the set
-	// of columns without their order. A replacement's attnum must exceed the
-	// number of columns recorded at adoption, even if some slots were empty.
+	const positions =
+		'columnPositions' in observed ? observed.columnPositions : undefined;
+	if (positions !== undefined && !Array.isArray(positions)) return false;
+	const currentPosition = Array.isArray(positions)
+		? positions.find((entry) => entry?.name === column.name)?.position
+		: undefined;
+	if (Array.isArray(positions) && !Number.isInteger(currentPosition))
+		return false;
+	// Older adoption records keep only the column set. A replacement cannot
+	// occupy a slot within the original column count.
+	const legacyAdoption = adopted && !Array.isArray(positions);
+	const expectedPosition = currentPosition ?? position + 1;
 	const live = await client.query(
 		`SELECT 1
 		 FROM pg_catalog.pg_namespace ns
 		 JOIN pg_catalog.pg_class rel ON rel.relnamespace = ns.oid
 		 JOIN pg_catalog.pg_attribute col ON col.attrelid = rel.oid
 		 WHERE ns.nspname = $1 AND rel.relname = $2 AND col.attname = $3
-		   AND ($4 OR col.attnum = $5) AND col.attnum BETWEEN 1 AND $6
+		   AND (col.attnum = $4 OR ($5 AND col.attnum BETWEEN 1 AND $6))
 		   AND NOT col.attisdropped`,
 		[
 			table.schema,
 			table.name,
 			column.name,
-			adopted,
-			position + 1,
+			expectedPosition,
+			legacyAdoption,
 			shape.columns.length,
 		],
 	);
@@ -2415,10 +2446,10 @@ export function physicalConvergeOptions(
 }
 
 /**
- * Converges startup-safe PostgreSQL changes: it creates tables and
+ * Converges only startup-safe PostgreSQL additions: it creates tables and
  * sequences, adds nullable columns without defaults and NOT NULL columns with
  * boolean, finite-number, or non-function-like string literal defaults of a
- * PostgreSQL built-in base type or an enum to managed tables, and creates
+ * a PostgreSQL built-in base type or an enum to managed tables, and creates
  * CHECK constraints when their table is created by this same run. It creates
  * an index on a created table, and on an existing managed table only under
  * `existingTableIndexes: 'build-in-transaction'`. It adds a foreign key on a
@@ -2459,8 +2490,8 @@ export function physicalConvergeOptions(
  * the executor's five-second lock_timeout and held through read-back and the
  * ledger terminal. A no-rewrite default is therefore not non-blocking.
  *
- * Converge also drops NOT NULL on managed columns when the live catalogue
- * allows it. It compares the declared tables, sequences, and enums'
+ * Converge admits declared additions and supported relaxations of NOT NULL
+ * whose target and existing parent pass managed admission. It compares the declared tables, sequences, and enums'
  * structural shape; it does not audit the provenance of an exact-matching child
  * already present on a managed table.
  * An assert may own declared CHECKs, column types, and named indexes; those
@@ -2919,7 +2950,12 @@ export async function convergePgPhysical(
 			];
 			throw refusal('unsupported-change', rejected, details.join('; '));
 		}
-		await assertNullableColumnChanges(client, schema, diff.changes);
+		await assertNullableColumnChanges(
+			client,
+			schema,
+			diff.changes,
+			ownershipMask?.columnTypes,
+		);
 		// A10: the stale index records of the model's tables, in one statement.
 		const staleIndexes = new Map(
 			(

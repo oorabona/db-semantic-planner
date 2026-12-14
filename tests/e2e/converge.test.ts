@@ -626,8 +626,10 @@ describe('convergePg', () => {
 		const target = `"${schema}"."${table}"`;
 		const ddl = `ALTER TABLE ${target} ALTER COLUMN "note" DROP NOT NULL;`;
 		const requiredType = 'nonnullable_integer';
+		const derivedType = 'nonnullable_integer_derived';
 		await pool.query(
-			`CREATE DOMAIN "${typesSchema}"."${requiredType}" AS integer NOT NULL`,
+			`CREATE DOMAIN "${typesSchema}"."${requiredType}" AS integer NOT NULL;
+			 CREATE DOMAIN "${typesSchema}"."${derivedType}" AS "${typesSchema}"."${requiredType}"`,
 		);
 		const columns: TableIR['columns'] = [
 			{ name: 'id', type: 'integer', nullable: false },
@@ -649,6 +651,13 @@ describe('convergePg', () => {
 				originalDbTypeSchema: typesSchema,
 			},
 			{ name: 'replaced_note', type: 'integer', nullable: false, default: 7 },
+			{
+				name: 'nested_required',
+				type: 'integer',
+				nullable: false,
+				originalDbType: derivedType,
+				originalDbTypeSchema: typesSchema,
+			},
 			{
 				name: 'initially_optional',
 				type: 'integer',
@@ -674,6 +683,11 @@ describe('convergePg', () => {
 								name: 'nullable_items_replica_key',
 								columns: ['id', 'replica_key'],
 								include: ['note'],
+								unique: true,
+							},
+							{
+								name: 'nullable_items_unique_note',
+								columns: ['note'],
 								unique: true,
 							},
 						],
@@ -752,7 +766,7 @@ describe('convergePg', () => {
 				`ALTER TABLE ${target} REPLICA IDENTITY USING INDEX "nullable_items_replica_key"`,
 			);
 			await pool.query(
-				`INSERT INTO ${target} (id, note, replica_key, required_value) VALUES (1, 'kept', 1, 1)`,
+				`INSERT INTO ${target} (id, note, replica_key, required_value, nested_required) VALUES (1, 'kept', 1, 1, 1)`,
 			);
 			const ledgerBefore = await ledgerRowCounts(pool);
 			await expect(
@@ -765,12 +779,95 @@ describe('convergePg', () => {
 			await expect(catalog()).resolves.toMatchObject({ rows: before });
 			expect(await ledgerRowCounts(pool)).toEqual(ledgerBefore);
 
+			const ownedType = scopedModel(
+				['note'],
+				columns.map((column) =>
+					column.name === 'note'
+						? {
+								...column,
+								type: 'integer',
+								originalDbType: requiredType,
+								originalDbTypeSchema: typesSchema,
+							}
+						: column,
+				),
+			);
+			const inspectType = vi.fn(async (tx: PgApplicationStepTx) => {
+				const result = await tx.query<{ domain_name: string }>(
+					'SELECT domain_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 AND column_name = $3',
+					[schema, table, 'note'],
+				);
+				return result.rows[0]?.domain_name === requiredType
+					? ('healthy' as const)
+					: ('unhealthy' as const);
+			});
+			const typeOwner = {
+				kind: 'assert' as const,
+				id: 'nullable_type_owner',
+				digest: 'v1',
+				phase: 'after-generated-ddl' as const,
+				owns: { columnTypes: [{ table, column: 'note' }] },
+				inspect: inspectType,
+				apply: async (tx: PgApplicationStepTx) => {
+					await tx.query(
+						`ALTER TABLE ${target} ALTER COLUMN note TYPE "${typesSchema}"."${requiredType}" USING 1`,
+					);
+				},
+			};
+			const ownerRefused = {
+				name: 'PgConvergeRefusalError',
+				refusal: 'unsupported-change',
+				detail:
+					'converge refuses change alter_column_nullable while an application step owns the column type',
+				changes: [change('note')],
+			};
+			await expect(
+				convergePhysicalPg(observedPool, ownedType, {
+					mode: 'check',
+					steps: [typeOwner],
+				}),
+			).rejects.toMatchObject(ownerRefused);
+			await expect(
+				convergePhysicalPg(observedPool, ownedType, { steps: [typeOwner] }),
+			).rejects.toMatchObject(ownerRefused);
+			expect(inspectType).not.toHaveBeenCalled();
+
 			await assertRefused(
 				scopedModel(['note', 'pk_part', 'ticket']),
 				protectedChange('pk_part', 'ticket'),
 			);
 			for (const name of ['note', 'pk_part', 'ticket'])
 				await expect(catalog(name)).resolves.toMatchObject({ rows: before });
+
+			const free = (name: string, nullable: boolean): TableIR => ({
+				name,
+				columns: [{ name: 'id', type: 'integer', nullable }],
+				foreignKeys: [],
+				indexes: [],
+			});
+			const freeTable = 'nullable_free_items';
+			const newTable = 'nullable_pending';
+			await convergePg(pool, model([free(freeTable, false)]), { schema });
+			const acrossTables = createPgPhysicalModel({
+				mode: 'logical',
+				schema,
+				model: model([
+					free(newTable, true),
+					free(freeTable, true),
+					scopedModel(['id']).model.tables.get(table)!,
+				]),
+			});
+			await assertRefused(acrossTables, protectedChange('id'));
+			await expect(
+				pool.query(
+					`SELECT
+				   (SELECT is_nullable FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 AND column_name = 'id') AS is_nullable,
+				   pg_catalog.to_regclass($3)::text AS pending_table`,
+					[schema, freeTable, `${schema}.${newTable}`],
+				),
+			).resolves.toMatchObject({
+				rows: [{ is_nullable: 'NO', pending_table: null }],
+			});
 
 			const descendant = `"${schema}"."nullable_child"`;
 			const steps = [
@@ -786,21 +883,30 @@ describe('convergePg', () => {
 			expect(alters()).toEqual([]);
 			await pool.query(`DROP TABLE ${descendant}`);
 
-			await expect(convergePhysicalPg(observedPool, relaxed)).resolves.toEqual({
+			const backfill = beforeDdl(
+				'nullable_backfill',
+				`UPDATE ${target} SET note = 'filled' WHERE id = 1`,
+			);
+			await expect(
+				convergePhysicalPg(observedPool, relaxed, { steps: [backfill] }),
+			).resolves.toEqual({
 				kind: 'applied',
-				applied: ['alter_column_nullable'],
+				applied: [
+					'alter_column_nullable',
+					'application-step:nullable_backfill',
+				],
 			});
 			await expect(catalog()).resolves.toMatchObject({
 				rows: [{ is_nullable: 'YES', not_null_constraints: [] }],
 			});
 			await pool.query(
-				`INSERT INTO ${target} (id, note, replica_key, required_value) VALUES (2, NULL, 2, 1)`,
+				`INSERT INTO ${target} (id, note, replica_key, required_value, nested_required) VALUES (2, NULL, 2, 1, 1)`,
 			);
 			await expect(
 				pool.query(`SELECT id, note FROM ${target} ORDER BY id`),
 			).resolves.toMatchObject({
 				rows: [
-					{ id: 1, note: 'kept' },
+					{ id: 1, note: 'filled' },
 					{ id: 2, note: null },
 				],
 			});
@@ -819,6 +925,7 @@ describe('convergePg', () => {
 				'serial',
 				'replica_key',
 				'required_value',
+				'nested_required',
 			]) {
 				await assertRefused(scopedModel(['note', name]), protectedChange(name));
 				await expect(catalog(name)).resolves.toMatchObject({ rows: before });
@@ -882,7 +989,14 @@ describe('convergePg', () => {
 		const ordinaryChild = 'nullable_ordinary_child';
 		const partitionParent = 'nullable_partition_parent';
 		const partition = 'nullable_partition_leaf';
+		const adopted = 'nullable_adopted_items';
+		const reverseOrder = (name: string, relaxed?: string): TableIR => {
+			const definition = table(name, relaxed);
+			return { ...definition, columns: [...definition.columns].reverse() };
+		};
 		await pool.query(`
+			CREATE TABLE "${schema}"."${adopted}" (discarded integer, id integer NOT NULL, local integer NOT NULL);
+			ALTER TABLE "${schema}"."${adopted}" DROP COLUMN discarded;
 			CREATE TABLE "${schema}"."${ordinaryParent}" (id integer NOT NULL, local integer NOT NULL);
 			CREATE TABLE "${schema}"."${ordinaryChild}" () INHERITS ("${schema}"."${ordinaryParent}");
 			CREATE TABLE "${schema}"."${partitionParent}" (id integer NOT NULL, local integer) PARTITION BY RANGE (id);
@@ -892,12 +1006,17 @@ describe('convergePg', () => {
 		await expect(
 			convergePg(
 				pool,
-				model([table(ordinaryParent), table(ordinaryChild), table(partition)]),
+				model([
+					table(ordinaryParent),
+					table(ordinaryChild),
+					table(partition),
+					reverseOrder(adopted),
+				]),
 				{ schema },
 			),
 		).resolves.toEqual({
 			kind: 'applied',
-			applied: ['adopt_table', 'adopt_table', 'adopt_table'],
+			applied: ['adopt_table', 'adopt_table', 'adopt_table', 'adopt_table'],
 		});
 		for (const name of [ordinaryParent, ordinaryChild, partition]) {
 			await expect(
@@ -908,6 +1027,52 @@ describe('convergePg', () => {
 				changes: [{ kind: 'alter_column_nullable', table: name, column: 'id' }],
 			});
 		}
+		const adapter = createPgAdapter(pool);
+		const partitionDefinition = (
+			await adapter.introspect({ schema })
+		).tables.get(partitionParent)!;
+		await expect(
+			convergePg(
+				pool,
+				model([
+					{
+						...partitionDefinition,
+						columns: partitionDefinition.columns.map((column) =>
+							column.name === 'id' ? { ...column, nullable: true } : column,
+						),
+					},
+				]),
+				{ schema, mode: 'check' },
+			),
+		).rejects.toMatchObject({
+			name: 'PgConvergeRefusalError',
+			refusal: 'unsupported-change',
+			detail:
+				'converge refuses change alter_column_nullable on protected or inherited columns',
+			changes: [
+				{ kind: 'alter_column_nullable', table: partitionParent, column: 'id' },
+			],
+		});
+		await pool.query(`ALTER TABLE "${schema}"."${adopted}" DROP COLUMN id;
+			ALTER TABLE "${schema}"."${adopted}" ADD COLUMN id integer NOT NULL`);
+		await expect(
+			convergePg(pool, model([reverseOrder(adopted, 'id')]), {
+				schema,
+				mode: 'check',
+			}),
+		).rejects.toMatchObject({
+			name: 'PgConvergeRefusalError',
+			refusal: 'unmanaged-object',
+			changes: [
+				{ kind: 'alter_column_nullable', table: adopted, column: 'id' },
+			],
+		});
+		await expect(
+			convergePg(pool, model([reverseOrder(adopted, 'local')]), { schema }),
+		).resolves.toEqual({
+			kind: 'applied',
+			applied: ['alter_column_nullable'],
+		});
 		const relaxedPartition = model([table(partition, 'local')]);
 		await expect(
 			convergePg(pool, relaxedPartition, { schema }),
@@ -960,11 +1125,23 @@ describe('convergePg', () => {
 		const localChild = 'nullable_local_child';
 		await pool.query(`
 			CREATE TABLE "${schema}"."${localParent}" (id integer NOT NULL NO INHERIT, local integer NOT NULL);
-			CREATE TABLE "${schema}"."${localChild}" () INHERITS ("${schema}"."${localParent}");
+			CREATE TABLE "${schema}"."${localChild}" (id integer NOT NULL) INHERITS ("${schema}"."${localParent}");
 		`);
 		await expect(
 			convergePg(pool, model([table(localParent)]), { schema }),
 		).resolves.toMatchObject({ kind: 'applied', applied: ['adopt_table'] });
+		await expect(
+			convergePg(pool, model([table(localChild)]), { schema }),
+		).resolves.toMatchObject({
+			kind: 'applied',
+			applied: ['adopt_table'],
+		});
+		await expect(
+			convergePg(pool, model([table(localChild, 'id')]), { schema }),
+		).resolves.toMatchObject({
+			kind: 'applied',
+			applied: ['alter_column_nullable'],
+		});
 		await expect(
 			convergePg(pool, model([table(localParent, 'id')]), { schema }),
 		).resolves.toMatchObject({
@@ -3916,6 +4093,43 @@ describe('convergePg', () => {
 				{ schema },
 			),
 		).resolves.toEqual({ kind: 'no-drift', applied: [] });
+		const relaxed = model([
+			{
+				...table(name, false),
+				columns: [
+					{ name: 'id', type: 'integer', nullable: false },
+					...columns.map((column) =>
+						column.name === 'is_primary'
+							? { ...column, nullable: true }
+							: column,
+					),
+				],
+			},
+		]);
+		await expect(convergePg(pool, relaxed, { schema })).resolves.toEqual({
+			kind: 'applied',
+			applied: ['alter_column_nullable'],
+		});
+		await expect(
+			pool.query(
+				`UPDATE "${schema}"."${name}" SET is_primary = NULL WHERE id = 1 RETURNING is_primary`,
+			),
+		).resolves.toMatchObject({ rows: [{ is_primary: null }] });
+		await expect(
+			readPgLedgerAddressChain(
+				pool,
+				{ scope: 'schema', schema },
+				address(databaseId, 'column', 'is_primary', root),
+			),
+		).resolves.toMatchObject({
+			terminalMember: {
+				eventKind: 'observed',
+				catalogueIdentity: {
+					value: { parentOid: expect.any(String), name: 'is_primary' },
+				},
+				observed: { value: { kind: 'column', nullable: true } },
+			},
+		});
 	});
 
 	it('adds a string literal default containing quotes and backslashes intact', async () => {
