@@ -106,6 +106,9 @@ type Rows = Record<string, unknown>[];
 const rows = (n: number, cell: (id: number) => Record<string, unknown>): Rows =>
 	Array.from({ length: n }, (_, i) => ({ id: i + 1, ...cell(i + 1) }));
 
+const bitmapGuard = (label: string, array: string, mask: string) =>
+	`CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT pg_catalog.unnest(${array}) AS value, pg_catalog.generate_subscripts(${array}, 1) AS position) AS bound_cells WHERE pg_catalog.get_bit('${mask}'::pg_catalog.varbit, position OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('${label}: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(${array})) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END`;
+
 const makeOrm = (pool: Awaited<ReturnType<typeof getTestPool>>) =>
 	createOrm({
 		schema: db,
@@ -4521,8 +4524,17 @@ describe('matchInput', () => {
 					),
 				);
 				const write = db.insert('null_setting').values(rows(dumpValue));
-				const guard = 'NOT ((CAST($2 AS text[]))[2] IS DISTINCT FROM NULL)';
-				expect(write.dump().sql.includes(guard)).toBe(dumpValue === null);
+				const insert = `INSERT INTO ${scope}.null_setting (k, v) SELECT unnest(CAST($1 AS text[])) AS k, unnest(CAST($2 AS text[])) AS v`;
+				const guarded = `${insert} WHERE CASE WHEN NOT ((CAST($2 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('insert into ${scope}.null_setting: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($2 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END`;
+				const parameters = (value: string | null) => [
+					Array.from({ length: 60 }, (_, i) => String(i + 1)),
+					['a', value, ...Array(58).fill('a')],
+				];
+				const dump = write.dump();
+				expect([dump.sql, dump.parameters]).toStrictEqual([
+					dumpValue === null ? guarded : insert,
+					parameters(dumpValue),
+				]);
 				expect(hook).not.toHaveBeenCalled();
 				if (hookValue === null) {
 					await expect(write.execute()).rejects.toMatchObject({
@@ -4537,10 +4549,9 @@ describe('matchInput', () => {
 					sql.startsWith('INSERT INTO '),
 				);
 				expect(writes).toHaveLength(1);
-				expect(writes[0]?.sql.includes(guard)).toBe(hookValue === null);
-				expect(writes[0]?.parameters).toEqual([
-					rows(hookValue).map(({ k }) => k),
-					rows(hookValue).map(({ v }) => v),
+				expect([writes[0]?.sql, writes[0]?.parameters]).toStrictEqual([
+					hookValue === null ? guarded : insert,
+					parameters(hookValue),
 				]);
 				expect(
 					(
@@ -4637,7 +4648,7 @@ describe('matchInput', () => {
 			);
 			expect(sends.map(({ name }) => name)).toEqual([
 				undefined,
-				expect.any(String),
+				expect.stringMatching(/\S/),
 				undefined,
 				undefined,
 				undefined,
@@ -4652,6 +4663,14 @@ describe('matchInput', () => {
 				sends[5]?.sql,
 			]);
 			expect(new Set(sends.map(({ sql }) => sql)).size).toBe(3);
+			expect(
+				(
+					await connection.query(
+						'SELECT statement FROM pg_catalog.pg_prepared_statements WHERE name = $1',
+						[sends[1]?.name],
+					)
+				).rows,
+			).toStrictEqual([{ statement: sends[1]?.sql }]);
 		} finally {
 			await connection.end();
 		}
@@ -4738,12 +4757,20 @@ describe('matchInput', () => {
 					);
 					expect(writes.map(({ name }) => name)).toEqual([
 						undefined,
-						expect.any(String),
+						expect.stringMatching(/\S/),
 					]);
 					expect(reads.map(({ name }) => name)).toEqual([
 						undefined,
-						expect.any(String),
+						expect.stringMatching(/\S/),
 					]);
+					expect(
+						(
+							await client.query(
+								'SELECT statement FROM pg_catalog.pg_prepared_statements WHERE name = $1',
+								[reads[1]?.name],
+							)
+						).rows,
+					).toStrictEqual([{ statement: reads[1]?.sql }]);
 					if (setting === 'on') {
 						expect(
 							(
@@ -5257,20 +5284,27 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					await expect(explicit.all()).rejects.toMatchObject(
 						guardError('batch batch', 2),
 					);
-					await expect(
-						db
-							.from(
-								db.batchValues(
-									[
-										[1, 2],
-										['a', null],
-									],
-									['id', 'label'],
-									['int4', 'varchar'],
-								),
-							)
-							.all(),
-					).rejects.toMatchObject(guardError('batch batch', 2));
+					const varchar = db.from(
+						db.batchValues(
+							[
+								[1, 2],
+								['a', null],
+							],
+							['id', 'label'],
+							['int4', 'varchar'],
+						),
+					);
+					const varcharDump = varchar.dump();
+					expect(varcharDump.sql).toBe(
+						"SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS varchar[])) AS label WHERE CASE WHEN NOT ((CAST($2 AS varchar[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($2 AS varchar[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS batch",
+					);
+					expect(varcharDump.params).toStrictEqual([
+						[1, 2],
+						['a', null],
+					]);
+					await expect(varchar.all()).rejects.toMatchObject(
+						guardError('batch batch', 2),
+					);
 					await expect(raw.execute()).rejects.toMatchObject(
 						guardError('insert into typed_batch', 51),
 					);
@@ -5355,23 +5389,26 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 							plain_doc: id === 2 || id === 3 ? null : '{"k": 1}',
 						})),
 					);
-					expect(writeJson.dump().sql).toContain(
-						'unnest(CAST($2 AS json[])) AS plain_doc',
+					const jsonDump = writeJson.dump();
+					expect(jsonDump.sql).toBe(
+						`INSERT INTO typed_batch (id, plain_doc) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS json[])) AS plain_doc WHERE ${bitmapGuard('insert into typed_batch', 'CAST($2 AS json[])', 'x600000000000000')}`,
 					);
-					expect(writeJson.dump().sql).toContain(
-						"pg_catalog.get_bit('x600000000000000'::pg_catalog.varbit",
-					);
+					expect(jsonDump.parameters).toStrictEqual([
+						jsonIds,
+						['{"k": 1}', null, null, ...Array(57).fill('{"k": 1}')],
+					]);
 					await writeJson.execute();
 					expect(
 						(
 							await client.query(
-								'SELECT id, plain_doc FROM typed_batch ORDER BY id',
+								'SELECT id, plain_doc, plain_doc IS NULL AS sql_null FROM typed_batch ORDER BY id',
 							)
 						).rows,
 					).toEqual(
 						jsonIds.map((id) => ({
 							id,
 							plain_doc: id === 2 || id === 3 ? null : { k: 1 },
+							sql_null: id === 2 || id === 3,
 						})),
 					);
 				}
@@ -5590,9 +5627,11 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					const text = builder.dump().sql;
 					const positions = test.n === 60 ? 'x666666666666666' : 'x6';
 					expect(text.match(/pg_catalog\.get_bit\('/g)).toHaveLength(1);
-					expect(text).toContain(
-						`pg_catalog.get_bit('${positions}'::pg_catalog.varbit`,
-					);
+					const array =
+						test.selected?.length === 2
+							? 'CAST($3 AS text[])'
+							: 'CAST($2 AS text[])';
+					expect(text).toContain(bitmapGuard(test.label, array, positions));
 					if (test.selected?.length === 2) {
 						expect(text).toContain(
 							'pg_catalog.unnest(CAST($3 AS text[])) AS label',
@@ -5878,10 +5917,17 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 		},
 	);
 
-	it('refuses a later corrupted domain element after an earlier element was bound as SQL NULL', async () => {
-		const client = await (await getTestPool()).connect();
-		try {
-			await client.query(`CREATE TEMP TABLE documents (id integer primary key);
+	it.each(['force_generic_plan', 'force_custom_plan'])(
+		'refuses a later corrupted domain element after an earlier element was bound as SQL NULL with %s',
+		async (mode) => {
+			const pool = new Pool({
+				connectionString: process.env.DATABASE_URL,
+				options: `-c plan_cache_mode=${mode}`,
+				max: 1,
+			});
+			const client = await pool.connect();
+			try {
+				await client.query(`CREATE TEMP TABLE documents (id integer primary key);
 				CREATE FUNCTION pg_temp.toggle_on_null(value text) RETURNS boolean LANGUAGE plpgsql AS $$
 				BEGIN
 					IF value IS NULL THEN
@@ -5893,70 +5939,69 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				CREATE DOMAIN pg_temp.toggle_text AS text CHECK (pg_temp.toggle_on_null(VALUE));
 				SET array_nulls TO on;
 			`);
-			const definition = schema({
-				documents: { id: { type: 'integer', primaryKey: true } },
-			});
-			const scoped = createOrm({
-				schema: definition,
-				adapter: createPgAdapter(client, { borrowedClient: true }),
-			});
-			const read = (type: 'text' | 'pg_temp.toggle_text') =>
-				scoped
-					.from(
-						scoped.batchValues(
-							[
-								[1, 2, 3, 4],
-								[null, 'kept', null, 'NULL'],
-							],
-							['id', 'label'],
-							['int4', type],
-						),
-					)
-					.orderBy('id')
-					.all();
-			await expect(read('text')).resolves.toEqual([
-				{ id: 1, label: null },
-				{ id: 2, label: 'kept' },
-				{ id: 3, label: null },
-				{ id: 4, label: 'NULL' },
-			]);
-			await expect(read('pg_temp.toggle_text')).rejects.toMatchObject({
-				code: '22P02',
-				message:
-					'invalid input syntax for type integer: "batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length 4"',
-			});
-			expect((await client.query('SHOW array_nulls')).rows).toEqual([
-				{ array_nulls: 'on' },
-			]);
+				const definition = schema({
+					documents: { id: { type: 'integer', primaryKey: true } },
+				});
+				const scoped = createOrm({
+					schema: definition,
+					adapter: createPgAdapter(client, {
+						borrowedClient: true,
+						preparedStatements: true,
+					}),
+				});
+				const read = (type: 'text' | 'pg_temp.toggle_text') =>
+					scoped
+						.from(
+							scoped.batchValues(
+								[
+									[1, 2, 3, 4],
+									[null, 'kept', null, 'NULL'],
+								],
+								['id', 'label'],
+								['int4', type],
+							),
+						)
+						.orderBy('id')
+						.all();
+				await expect(read('text')).resolves.toEqual([
+					{ id: 1, label: null },
+					{ id: 2, label: 'kept' },
+					{ id: 3, label: null },
+					{ id: 4, label: 'NULL' },
+				]);
+				await expect(read('pg_temp.toggle_text')).rejects.toMatchObject({
+					code: '22P02',
+					message:
+						'invalid input syntax for type integer: "batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length 4"',
+				});
+				expect((await client.query('SHOW array_nulls')).rows).toEqual([
+					{ array_nulls: 'on' },
+				]);
 
-			// Bind the first NULL while array_nulls is on and the last after
-			// the domain check changes it within the same parameter send.
-			const sparse: (string | null)[] = [
-				null,
-				...Array(32_766).fill('a'),
-				null,
-			];
-			const sparseRead = scoped.from(
-				batchValues([sparse], ['v'], ['pg_temp.toggle_text']),
-			);
-			const limited = sparseRead.limit(1).dump();
-			const pruned = sparseRead.limit(0).dump();
-			const expected =
-				"SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_temp.toggle_text[])) AS v WHERE CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT CAST($1 AS pg_temp.toggle_text[]) AS cells OFFSET 0) AS bound_array WHERE bound_array.cells[1] IS DISTINCT FROM NULL OR bound_array.cells[32768] IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_temp.toggle_text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS batch";
-			expect(limited.sql).toBe(`${expected} LIMIT 1`);
-			expect(pruned.sql).toBe(`${expected} LIMIT 0`);
-			expect(limited.params).toStrictEqual([sparse]);
-			expect(pruned.params).toStrictEqual([sparse]);
-			for (const mode of ['force_generic_plan', 'force_custom_plan']) {
-				await client.query(`SET plan_cache_mode TO ${mode}`);
-				for (const named of [false, true]) {
-					await expect(
-						client.query({
-							text: limited.sql,
-							values: [...limited.params],
-							...(named && { name: `sparse_null_guard_${mode}` }),
-						}),
-					).rejects.toMatchObject({
+				// Bind the first NULL while array_nulls is on and the last after
+				// the domain check changes it within the same parameter send.
+				const sparse: (string | null)[] = [
+					null,
+					...Array(32_766).fill('a'),
+					null,
+				];
+				const sparseBatch = batchValues(
+					[sparse],
+					['v'],
+					['pg_temp.toggle_text'],
+				);
+				const sparseRead = scoped.from(sparseBatch);
+				const limited = sparseRead.limit(1).dump();
+				const pruned = sparseRead.limit(0).dump();
+				const expected =
+					"SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_temp.toggle_text[])) AS v WHERE CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT CAST($1 AS pg_temp.toggle_text[]) AS cells OFFSET 0) AS bound_array WHERE bound_array.cells[1] IS DISTINCT FROM NULL OR bound_array.cells[32768] IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_temp.toggle_text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS batch";
+				expect(limited.sql).toBe(`${expected} LIMIT 1`);
+				expect(pruned.sql).toBe(`${expected} LIMIT 0`);
+				expect(limited.params).toStrictEqual([sparse]);
+				expect(pruned.params).toStrictEqual([sparse]);
+				const query = vi.spyOn(client, 'query');
+				for (let attempt = 0; attempt < 2; attempt++) {
+					await expect(sparseRead.limit(1).all()).rejects.toMatchObject({
 						code: '22P02',
 						message:
 							'invalid input syntax for type integer: "batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length 32768"',
@@ -5964,30 +6009,43 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					expect((await client.query('SHOW array_nulls')).rows).toStrictEqual([
 						{ array_nulls: 'on' },
 					]);
-					const result = await client.query({
-						text: pruned.sql,
-						values: [...pruned.params],
-						...(named && { name: `sparse_null_pruned_${mode}` }),
-					});
-					expect(result.rows).toStrictEqual([]);
+					await expect(sparseRead.limit(0).all()).resolves.toStrictEqual([]);
 					expect((await client.query('SHOW array_nulls')).rows).toStrictEqual([
 						{ array_nulls: 'on' },
 					]);
 				}
-			}
-		} finally {
-			try {
-				await client.query(`DROP DOMAIN IF EXISTS pg_temp.toggle_text;
+				for (const { sql } of [limited, pruned]) {
+					const names = query.mock.calls.flatMap(([input]) => {
+						if (typeof input === 'string')
+							return input === sql ? [undefined] : [];
+						const request = input as { text?: string; name?: string };
+						return request.text === sql ? [request.name] : [];
+					});
+					expect(names).toStrictEqual([undefined, expect.stringMatching(/\S/)]);
+					expect(
+						(
+							await client.query(
+								'SELECT statement FROM pg_catalog.pg_prepared_statements WHERE name = $1',
+								[names[1]],
+							)
+						).rows,
+					).toStrictEqual([{ statement: sql }]);
+				}
+			} finally {
+				try {
+					await client.query(`DROP DOMAIN IF EXISTS pg_temp.toggle_text;
 					DROP FUNCTION IF EXISTS pg_temp.toggle_on_null(text);
 					DROP TABLE IF EXISTS pg_temp.documents;
 					RESET array_nulls;
 					RESET plan_cache_mode;
 				`);
-			} finally {
-				client.release();
+				} finally {
+					client.release();
+					await pool.end();
+				}
 			}
-		}
-	});
+		},
+	);
 
 	it('param: param(5) cells store 5 on both strategies', async () => {
 		for (const n of [2, 51]) {
@@ -8177,7 +8235,7 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 							: numericOverflow;
 					await expect(write.execute()).rejects.toMatchObject(expected);
 					await expect(write.execute()).rejects.toMatchObject(expected);
-					expect(names()).toEqual([undefined, expect.any(String)]);
+					expect(names()).toEqual([undefined, expect.stringMatching(/\S/)]);
 					expect((await client.query('SHOW array_nulls')).rows).toEqual([
 						{ array_nulls: setting },
 					]);
@@ -8210,7 +8268,7 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 				);
 				await expect(write.execute()).rejects.toMatchObject(numericOverflow);
 				await expect(write.execute()).rejects.toMatchObject(numericOverflow);
-				expect(names()).toEqual([undefined, expect.any(String)]);
+				expect(names()).toEqual([undefined, expect.stringMatching(/\S/)]);
 				expect(
 					(await client.query(`SELECT id FROM ${TYPMOD_SCHEMA}.dual`)).rows,
 				).toEqual([]);

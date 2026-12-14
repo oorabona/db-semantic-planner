@@ -105,13 +105,16 @@ describe('FR-3: batchValues()', () => {
 				),
 			)
 			.dump();
-		expect({ sql: wrapped.sql, params: wrapped.params }).toMatchObject({
+		expect({ sql: wrapped.sql, params: wrapped.params }).toStrictEqual({
 			sql: 'SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS label) AS batch',
 			params: [
 				[1, 2],
-				['a', { intent: { kind: 'param', value: null } }],
+				['a', param(null)],
 			],
 		});
+		expect(JSON.stringify(wrapped.params)).toBe(
+			'[[1,2],["a",{"intent":{"kind":"param","value":null}}]]',
+		);
 	});
 
 	it.each([
@@ -145,13 +148,21 @@ describe('FR-3: batchValues()', () => {
 	);
 
 	it.each([
-		{ length: 32_767, count: 2, form: 'bitmap' },
-		{ length: 32_768, count: 2, form: 'sparse' },
-		{ length: 100_000, count: 128, form: 'sparse' },
-		{ length: 100_000, count: 129, form: 'bitmap' },
+		{ length: 32_767, count: 2, mask: `x8${'0'.repeat(8190)}2` },
+		{ length: 32_768, count: 2, positions: [1, 32_768] },
+		{
+			length: 100_000,
+			count: 128,
+			positions: [1, ...Array.from({ length: 127 }, (_, i) => 99_874 + i)],
+		},
+		{
+			length: 100_000,
+			count: 129,
+			mask: `x8${'0'.repeat(24967)}${'F'.repeat(32)}`,
+		},
 	])(
-		'uses the $form guard for $count NULL positions in $length cells',
-		({ length, count, form }) => {
+		'checks all $count NULL positions in $length cells at the guard boundary',
+		({ length, count, mask, positions }) => {
 			const orm = buildOrm();
 			const cells: (string | null)[] = Array(length).fill('a');
 			cells[0] = null;
@@ -161,20 +172,26 @@ describe('FR-3: batchValues()', () => {
 				.limit(1)
 				.dump();
 			expect(dump.params).toStrictEqual([cells]);
-			if (form === 'sparse') {
+			if (positions) {
 				expect(dump.sql).toContain(
 					'(SELECT CAST($1 AS text[]) AS cells OFFSET 0) AS bound_array',
 				);
+				const predicate = positions
+					.map(
+						(position) =>
+							`bound_array.cells[${position}] IS DISTINCT FROM NULL`,
+					)
+					.join(' OR ');
 				expect(dump.sql).toContain(
-					'bound_array.cells[1] IS DISTINCT FROM NULL OR',
+					`AS bound_array WHERE ${predicate})) THEN true`,
 				);
-				expect(dump.sql).toContain(
-					`bound_array.cells[${length}] IS DISTINCT FROM NULL)`,
-				);
-				expect(dump.sql.match(/bound_array\.cells\[/g)).toHaveLength(count);
 				expect(dump.sql).not.toContain('pg_catalog.get_bit');
 			} else {
-				expect(dump.sql).toContain('pg_catalog.get_bit');
+				expect(
+					[...dump.sql.matchAll(/pg_catalog\.get_bit\('([^']+)'/g)].map(
+						(match) => match[1],
+					),
+				).toEqual([mask]);
 				expect(dump.sql).not.toContain('bound_array.cells[');
 			}
 		},
