@@ -1025,7 +1025,7 @@ interface CapturedCompiler
 		| 'supportsInsertMatchInput'
 		| 'supportsSetOperationTail'
 	>;
-	/** Encode the effective compilation options for a read. */
+	/** Encode the effective schema scope for a read on this captured compiler. */
 	scope(options: CompileOptions): string;
 	compileTemplate(
 		plan: PlanReport,

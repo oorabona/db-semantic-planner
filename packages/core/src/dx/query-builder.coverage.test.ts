@@ -144,25 +144,6 @@ describe('fluent compile cache', () => {
 	const point = (orm, value) =>
 		orm.select('users').columns(['id']).where(eq('id', value));
 
-	it('reports the stored shape using the same effective scope as execution', async () => {
-		const { adapter } = createSpyAdapter([], true);
-		const capture = adapter.captureCompiler;
-		adapter.captureCompiler = (model) => {
-			const compiler = capture(model);
-			return {
-				...compiler,
-				scope: (options) =>
-					options.model === model ? 'explicit-model' : 'fallback-model',
-			};
-		};
-		const orm = createOrm({ adapter, schema: testSchema });
-		await point(orm, 1).all();
-		await point(orm, 2).all();
-		expect(point(orm, 3).dump().meta.compileCache).toEqual({
-			state: 'stored',
-		});
-	});
-
 	it('default filters bypass reuse and derived unfiltered reads can hit', async () => {
 		const { adapter, cacheCompile, bind } = createSpyAdapter([], true);
 		const filter = {

@@ -5151,6 +5151,23 @@ describe('PgAdapter', () => {
 			);
 		});
 
+		it('keys the captured compiler scope by the effective schema', () => {
+			const model = cacheSchema.model;
+			const adapter = createPgCompileOnlyAdapter({ model });
+			const compiler = adapter.captureCompiler((source) => source);
+			expect(compiler?.scope({ model })).toBe('');
+			expect(compiler?.scope({ model, schemaName: 'tenant_1' })).toBe(
+				'tenant_1',
+			);
+
+			const scoped = adapter.withSchema('tenant_2') as PgAdapter;
+			const scopedCompiler = scoped.captureCompiler((source) => source);
+			expect(scopedCompiler?.scope({ model })).toBe('tenant_2');
+			expect(
+				scopedCompiler?.scope({ model, schemaName: 'tenant_3' }),
+			).toBe('tenant_3');
+		});
+
 		it('should generate DDL in compile-only mode', () => {
 			const schema = {
 				tables: new Map([

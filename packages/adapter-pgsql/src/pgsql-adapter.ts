@@ -2996,6 +2996,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					this: CapturedCompiler,
 					options: Pick<CompileOptions, 'schemaName'>,
 				) {
+					// The model and dialect are fixed by this compiler; only schema varies.
 					return options.schemaName || this.schemaName || '';
 				},
 				compileTemplate(
