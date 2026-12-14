@@ -875,7 +875,9 @@ describe('PgAdapter.transaction — BEGIN/COMMIT success path', () => {
 				rows:
 					sql === 'SHOW server_version_num'
 						? [{ server_version_num: '170000' }]
-						: [],
+						: sql === 'SHOW transaction_timeout'
+							? [{ transaction_timeout: '0' }]
+							: [],
 				rowCount: 0,
 			})),
 		);
@@ -883,6 +885,7 @@ describe('PgAdapter.transaction — BEGIN/COMMIT success path', () => {
 		const beforeCallback = [
 			'BEGIN',
 			'SHOW server_version_num',
+			'SHOW transaction_timeout',
 			"SET LOCAL lock_timeout = '20ms'",
 			"SET LOCAL statement_timeout = '40ms'",
 			"SET LOCAL idle_in_transaction_session_timeout = '1ms'",
@@ -909,6 +912,35 @@ describe('PgAdapter.transaction — BEGIN/COMMIT success path', () => {
 			'COMMIT',
 		]);
 		expect(client.listenerCount('error')).toBe(0);
+	});
+
+	it('refuses to replace an already configured physical transaction timeout', async () => {
+		const client = Object.assign(
+			new EventEmitter(),
+			makeClient(async (sql) => ({
+				rows:
+					sql === 'SHOW server_version_num'
+						? [{ server_version_num: '170000' }]
+						: sql === 'SHOW transaction_timeout'
+							? [{ transaction_timeout: '2s' }]
+							: [],
+				rowCount: 0,
+			})),
+		);
+		const adapter = createPgAdapter(makePool({ rows: [] }, client));
+		const callback = vi.fn(async () => undefined);
+		await expect(
+			adapter.transaction(callback, { transactionTimeoutMs: 200 }),
+		).rejects.toThrow(
+			'transactionTimeoutMs cannot replace an existing PostgreSQL transaction_timeout',
+		);
+		expect(callback).not.toHaveBeenCalled();
+		expect(queryCalls(client.query as ReturnType<typeof vi.fn>)).toEqual([
+			'BEGIN',
+			'SHOW server_version_num',
+			'SHOW transaction_timeout',
+			'ROLLBACK',
+		]);
 	});
 
 	it('refuses transaction_timeout before sending SET LOCAL on PostgreSQL 16', async () => {
@@ -1008,7 +1040,9 @@ describe('PgAdapter.transaction — BEGIN/COMMIT success path', () => {
 					rows:
 						sql === 'SHOW server_version_num'
 							? [{ server_version_num: '170000' }]
-							: [],
+							: sql === 'SHOW transaction_timeout'
+								? [{ transaction_timeout: '0' }]
+								: [],
 					rowCount: 0,
 				};
 			}),

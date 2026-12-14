@@ -65,9 +65,11 @@ Pass the limits in the second argument to `orm.transaction()`. The adapter appli
 | `lockTimeoutMs` | Waiting to acquire a lock |
 | `statementTimeoutMs` | Execution of a single statement |
 | `idleInTransactionTimeoutMs` | Time spent idle with a transaction open |
-| `transactionTimeoutMs` | Total transaction duration on PostgreSQL 17 and later |
+| `transactionTimeoutMs` | Physical transaction duration after PostgreSQL 17 or later arms the timer |
 
-`transactionTimeoutMs` is refused before the callback runs on older PostgreSQL servers. When either session-ending limit expires, `transaction()` rejects with `PgTransactionSessionTimeoutError` from `@dbsp/adapter-pgsql`. Its `timeout` identifies the PostgreSQL setting, and `cause` retains the PostgreSQL error. PostgreSQL ends the connection and rolls back the transaction, including any enclosing transaction if the limit was applied inside a savepoint.
+`transactionTimeoutMs` requires PostgreSQL 17 or later and a physical transaction with no active transaction deadline. A savepoint inherits the physical transaction deadline. If a SQL error at a savepoint disarms that deadline, dbsp rolls back the physical transaction and rejects with `PgTransactionAbortedError`, even when the parent callback catches the savepoint error.
+
+When either session-ending limit expires, `transaction()` rejects with `PgTransactionSessionTimeoutError` from `@dbsp/adapter-pgsql`. Its `timeout` identifies the PostgreSQL setting, and `cause` retains the PostgreSQL error. PostgreSQL ends the connection and rolls back the physical transaction.
 
 ## What it guarantees
 

@@ -1313,9 +1313,11 @@ const transactionSessions = new WeakMap<PoolClient, PgTransactionSession>();
 
 interface PgTransactionSession {
 	readonly expired: Promise<never>;
-	readonly reject: (error: PgTransactionSessionTimeoutError) => void;
+	readonly reject: (error: Error) => void;
 	readonly timeouts: Set<ResolvedPgsqlTransactionOptions>;
 	scopes: number;
+	deadlineScope?: DbspScopeState;
+	recoveryFailure?: PgTransactionAbortedError;
 	failure?: PgTransactionSessionTimeoutError;
 	pendingFailure?: PgTransactionSessionTimeoutError;
 	stopListening?: () => void;
@@ -1343,7 +1345,7 @@ function pgSessionTimeoutError(
 }
 
 function createPgTransactionSession(): PgTransactionSession {
-	let rejectTimeout!: (error: PgTransactionSessionTimeoutError) => void;
+	let rejectTimeout!: (error: Error) => void;
 	const expired = new Promise<never>((_, reject) => {
 		rejectTimeout = reject;
 	});
@@ -1418,8 +1420,10 @@ async function runPgTransactionBody<T>(
 	body: () => Promise<T>,
 ): Promise<T> {
 	if (session.failure) throw session.failure;
+	if (session.recoveryFailure) throw session.recoveryFailure;
 	const result = await Promise.race([body(), session.expired]);
 	if (session.failure) throw session.failure;
+	if (session.recoveryFailure) throw session.recoveryFailure;
 	return result;
 }
 
@@ -6040,10 +6044,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const statements = options?.timeoutStatements ?? [];
 		if (statements.length === 0) return [];
 		if (options?.transactionTimeoutMs !== undefined)
-			await this.requireTransactionTimeoutSupport(
-				client,
-				scopeToken,
-				scopeState,
+			throw new PgTransactionOptionsError(
+				'transactionTimeoutMs applies to the physical transaction and cannot be set in a savepoint',
 			);
 
 		const snapshot: {
@@ -6123,18 +6125,32 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				transactionBeginSql(options),
 			);
 			begun = true;
-			if (options?.transactionTimeoutMs !== undefined)
+			if (options?.transactionTimeoutMs !== undefined) {
 				await this.requireTransactionTimeoutSupport(
 					client,
 					scopeToken,
 					scopeState,
 				);
+				const setting = await this.executeScopeBoundaryStatement(
+					client,
+					scopeToken,
+					scopeState,
+					'SHOW transaction_timeout',
+				);
+				if (setting.rows[0]?.transaction_timeout !== '0') {
+					throw new PgTransactionOptionsError(
+						'transactionTimeoutMs cannot replace an existing PostgreSQL transaction_timeout',
+					);
+				}
+			}
 			await this.applyTransactionTimeouts(
 				client,
 				scopeToken,
 				scopeState,
 				options,
 			);
+			if (options?.transactionTimeoutMs !== undefined)
+				sessionTimeout.session.deadlineScope = scopeState;
 			scopeState.streamFailureRecovery = async () => {
 				await this.rollbackTransactionIfOpen(client, scopeToken, scopeState);
 				transactionRolledBackBeforeClose = true;
@@ -6188,13 +6204,20 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				throw fatal;
 			}
 			let transactionError = transactionTimeoutErrorOrOriginal(error, options);
-			try {
-				this.closeScopeAndAssertChildren(scopeState);
-			} catch (scopeError) {
-				transactionError = transactionTimeoutErrorOrOriginal(
-					scopeError,
-					options,
-				);
+			const recoveryFailure = sessionTimeout.session.recoveryFailure;
+			if (recoveryFailure) {
+				await this.drainScopeChildren(scopeState);
+				this.closeScope(scopeState);
+				transactionError = recoveryFailure;
+			} else {
+				try {
+					this.closeScopeAndAssertChildren(scopeState);
+				} catch (scopeError) {
+					transactionError = transactionTimeoutErrorOrOriginal(
+						scopeError,
+						options,
+					);
+				}
 			}
 			if (begun && !committed && !transactionRolledBackBeforeClose) {
 				try {
@@ -6286,6 +6309,35 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		options?: { readonly ignoreNoActiveTransaction?: boolean },
 	): Promise<boolean> {
 		try {
+			const session = transactionSessions.get(client);
+			if (session?.recoveryFailure) throw session.recoveryFailure;
+			if (session?.deadlineScope) {
+				// ROLLBACK TO clears the failed state, but cannot restore a timer
+				// that PostgreSQL disarmed when it aborted the subtransaction.
+				try {
+					await this.executeScopeBoundaryStatement(
+						client,
+						allowedScopeToken,
+						scopeState,
+						'SELECT 1',
+						{ allowAncestorScopeToken: true, allowPoisonedScope: true },
+					);
+				} catch (error) {
+					if (!isPgErrorWithCode(error, IN_FAILED_SQL_TRANSACTION)) throw error;
+					const failure = new PgTransactionAbortedError(
+						new Error(
+							'PostgreSQL disarmed transaction_timeout during savepoint recovery',
+							{
+								cause: scopeState.poisoned?.error.cause ?? error,
+							},
+						),
+					);
+					this.poisonScopeState(session.deadlineScope, failure);
+					session.recoveryFailure = failure;
+					session.reject(failure);
+					throw failure;
+				}
+			}
 			await this.executeScopeBoundaryStatement(
 				client,
 				allowedScopeToken,

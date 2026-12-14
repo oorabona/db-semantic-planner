@@ -532,6 +532,108 @@ describe('E15 — Row-level locking', () => {
 		});
 	});
 
+	it('refuses to arm or replace the physical transaction deadline from a savepoint', async () => {
+		const pool = await getTestPool();
+		const orm = createOrm({
+			schema: jobSchema,
+			adapter: createPgAdapter(pool),
+		});
+		const version = Number(
+			(await pool.query('SHOW server_version_num')).rows[0].server_version_num,
+		);
+		const callback = vi.fn(async () => undefined);
+		for (const options of [
+			undefined,
+			...(version >= 170000 ? [{ transactionTimeoutMs: 2000 }] : []),
+		]) {
+			await orm.transaction(async (parent) => {
+				await expect(
+					parent.transaction(callback, { transactionTimeoutMs: 100 }),
+				).rejects.toThrow(
+					'transactionTimeoutMs applies to the physical transaction and cannot be set in a savepoint',
+				);
+				if (version >= 170000) {
+					await expect(parent.raw('SHOW transaction_timeout')).resolves.toEqual(
+						[{ transaction_timeout: options === undefined ? '0' : '2s' }],
+					);
+				}
+			}, options);
+		}
+		expect(callback).not.toHaveBeenCalled();
+	});
+
+	it('rolls back the physical transaction even if its callback catches a savepoint failure and waits', async ({
+		skip,
+	}) => {
+		const pool = await getTestPool();
+		if (
+			Number(
+				(await pool.query('SHOW server_version_num')).rows[0]
+					.server_version_num,
+			) < 170000
+		)
+			skip();
+		const orm = createOrm({
+			schema: jobSchema,
+			adapter: createPgAdapter(pool),
+		});
+		const rows = `SELECT status FROM "${SCHEMA}".jobs WHERE status = 'lost-deadline'`;
+		let callbackFinished = false;
+		const aborted = orm.transaction(
+			async (parent) => {
+				await parent.raw(
+					`INSERT INTO "${SCHEMA}".jobs (status, priority) VALUES ('lost-deadline', 1)`,
+				);
+				await parent
+					.transaction((child) => child.raw('SELECT 1 / 0'))
+					.catch(() => undefined);
+				await delay(400);
+				callbackFinished = true;
+			},
+			{ transactionTimeoutMs: 1000 },
+		);
+		await expect(aborted).rejects.toMatchObject({
+			name: 'PgTransactionAbortedError',
+			cause: {
+				message:
+					'PostgreSQL disarmed transaction_timeout during savepoint recovery',
+			},
+		});
+		expect(callbackFinished).toBe(false);
+		expect((await pool.query(rows)).rows).toEqual([]);
+	});
+
+	it('preserves the armed deadline when a savepoint callback throws without a SQL error', async ({
+		skip,
+	}) => {
+		const pool = await getTestPool();
+		if (
+			Number(
+				(await pool.query('SHOW server_version_num')).rows[0]
+					.server_version_num,
+			) < 170000
+		)
+			skip();
+		const orm = createOrm({
+			schema: jobSchema,
+			adapter: createPgAdapter(pool),
+		});
+		const failure = new Error('application failure');
+		await expect(
+			orm.transaction(
+				async (parent) => {
+					await expect(
+						parent.transaction(async () => {
+							throw failure;
+						}),
+					).rejects.toBe(failure);
+					return parent.raw('SHOW transaction_timeout');
+				},
+				{ transactionTimeoutMs: 2000 },
+			),
+		).resolves.toEqual([{ transaction_timeout: '2s' }]);
+	});
+
 	it('reports a fatal idle transaction timeout and replaces the dead connection', async () => {
 		const pool = await getTestPool();
 		const adapter = createPgAdapter(pool);
