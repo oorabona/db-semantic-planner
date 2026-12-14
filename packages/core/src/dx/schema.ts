@@ -107,6 +107,8 @@ export interface RefOptions {
 	nullable?: boolean;
 	/** Is this FK unique? → 1:1 instead of 1:N */
 	unique?: boolean;
+	/** Generate values for an integer column declared with ref(). */
+	autoIncrement?: boolean;
 	/** Optional read-side JavaScript representation for bigint/int8 FK columns */
 	js?: ColumnJsReadType;
 
@@ -1396,6 +1398,7 @@ function buildRefColumn(
 		col.js = columnDef.options.js;
 	}
 	if (columnDef.options.unique) col.unique = true;
+	if (columnDef.options.autoIncrement) col.autoIncrement = true;
 
 	if (
 		columnDef.options.references &&

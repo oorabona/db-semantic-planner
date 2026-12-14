@@ -733,6 +733,7 @@ export function renderColumnDbType(
 		if (
 			effectiveSchema === 'public' &&
 			scope === 'target' &&
+			!isPgSerialPseudoType(stripDbTypeSchema(originalDbType)) &&
 			!options?.qualifyTargetPublic
 		) {
 			return stripDbTypeSchema(originalDbType);

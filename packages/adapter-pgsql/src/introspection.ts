@@ -409,7 +409,8 @@ async function queryAllCatalogs(
 			 FROM information_schema.columns columns
 			 LEFT JOIN LATERAL (
 			          SELECT owned.oid, CASE WHEN
-			            seq.seqtypid = attribute.atttypid
+			            owned.relpersistence = 'p'
+			            AND seq.seqtypid = attribute.atttypid
 			            AND seq.seqstart = 1 AND seq.seqincrement = 1
 			            AND seq.seqmin = 1 AND seq.seqcache = 1 AND NOT seq.seqcycle
 			            AND seq.seqmax = CASE
@@ -418,13 +419,18 @@ async function queryAllCatalogs(
 			            END
 			            AND NOT EXISTS (
 			              SELECT 1 FROM pg_catalog.pg_depend dependency
-			              WHERE dependency.classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass
-			                AND (
-			                  (dependency.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
-			                    AND dependency.refobjid = owned.oid AND dependency.objid <> default_value.oid)
-			                  OR (dependency.refclassid = 'pg_catalog.pg_proc'::pg_catalog.regclass
-			                    AND dependency.objid = default_value.oid)
+			              WHERE dependency.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
+			                AND dependency.refobjid = owned.oid
+			                AND NOT (
+			                  dependency.classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass
+			                  AND dependency.objid = default_value.oid
 			                )
+			            )
+			            AND NOT EXISTS (
+			              SELECT 1 FROM pg_catalog.pg_depend dependency
+			              WHERE dependency.classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass
+			                AND dependency.objid = default_value.oid
+			                AND dependency.refclassid = 'pg_catalog.pg_proc'::pg_catalog.regclass
 			            )
 			            THEN owned.relname END AS regenerable_name
 			          FROM pg_catalog.pg_namespace namespace
@@ -1254,6 +1260,7 @@ function buildLogicalIdentityMaps(rows: readonly RawLogicalIdentity[]): {
 /** Context bag passed to buildTableIR. */
 interface TableIRContext {
 	tableColumns: Map<string, RawColumn[]>;
+	lateBoundSequenceNames: ReadonlySet<string>;
 	formattedColumnTypes: Map<string, FormattedColumnType>;
 	tablePKs: Map<string, string[]>;
 	fksByConstraint: Map<string, FKEntry>;
@@ -1270,6 +1277,48 @@ interface TableIRContext {
 	tableNames: string[];
 	schema: string;
 	warnings: string[];
+}
+
+function findLateBoundSequenceNames(
+	columns: readonly RawColumn[],
+): Set<string> {
+	const names = new Set<string>();
+	// PostgreSQL does not record a sequence dependency for the text overload.
+	// Its deparser shows the implicit cast back to regclass.
+	const literalNextval =
+		/^(?:pg_catalog\.)?nextval\(\('((?:[^']|'')*)'::text\)::regclass\)$/;
+	for (const column of columns) {
+		const name = literalNextval.exec(column.column_default ?? '')?.[1];
+		if (name !== undefined)
+			names.add(name.replaceAll("''", "'").replaceAll('"', ''));
+	}
+	return names;
+}
+
+function canRecreateSerialName(
+	tableName: string,
+	columnName: string,
+	sequenceName: string,
+	ctx: TableIRContext,
+): boolean {
+	const ordinaryName = makeObjectName(tableName, columnName, 'seq');
+	if (ordinaryName === sequenceName) return true;
+	if (ctx.tableNames.includes(ordinaryName)) return false;
+
+	// A filtered-out table can explain PostgreSQL choosing a numbered name.
+	// Require every earlier name to remain occupied in the source catalogue.
+	const ordinal = Number(/_seq([1-9]\d*)$/.exec(sequenceName)?.[1]);
+	if (
+		!Number.isSafeInteger(ordinal) ||
+		makeObjectName(tableName, columnName, `seq${ordinal}`) !== sequenceName
+	)
+		return false;
+	for (let index = 0; index < ordinal; index++) {
+		const suffix = index === 0 ? 'seq' : `seq${index}`;
+		if (!ctx.tableColumns.has(makeObjectName(tableName, columnName, suffix)))
+			return false;
+	}
+	return true;
 }
 
 /** Build a single TableIR from all pre-grouped maps. */
@@ -1317,10 +1366,13 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 				: undefined;
 
 		const nullable = col.is_nullable === 'YES';
+		const sequenceName = col.regenerable_sequence_name;
 		const generatedBySerial =
 			!nullable &&
-			col.regenerable_sequence_name ===
-				makeObjectName(tableName, col.column_name, 'seq');
+			sequenceName != null &&
+			canRecreateSerialName(tableName, col.column_name, sequenceName, ctx) &&
+			!ctx.lateBoundSequenceNames.has(sequenceName) &&
+			!ctx.lateBoundSequenceNames.has(`${ctx.schema}.${sequenceName}`);
 		const column: ColumnIR = {
 			name: col.column_name,
 			type: mapPgType(col.data_type, col.udt_name),
@@ -1543,6 +1595,7 @@ export async function introspectWithExecutor(
 	const tableIndexes = buildIndexMap(raw.indexes);
 	const uniqueColumns = buildUniqueColumnMap(raw.uniqueColumns);
 	const tableColumns = buildColumnMap(raw.columns);
+	const lateBoundSequenceNames = findLateBoundSequenceNames(raw.columns);
 	const formattedColumnTypes = buildFormattedColumnTypeMap(
 		raw.formattedColumnTypes,
 	);
@@ -1572,6 +1625,7 @@ export async function introspectWithExecutor(
 	for (const tableName of tableNames) {
 		const table = buildTableIR(tableName, {
 			tableColumns,
+			lateBoundSequenceNames,
 			formattedColumnTypes,
 			tablePKs,
 			fksByConstraint,

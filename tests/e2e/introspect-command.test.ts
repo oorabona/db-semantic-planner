@@ -48,7 +48,7 @@ describe('dbsp introspect', { concurrent: false }, () => {
 		await createBlogSchema(schema);
 		const pool = await getTestPool();
 		await pool.query(
-			`CREATE TABLE "${schema}".serial_child (id SERIAL PRIMARY KEY REFERENCES "${schema}".authors(id), counter BIGSERIAL)`,
+			`CREATE TABLE "${schema}".serial_child (id SERIAL PRIMARY KEY REFERENCES "${schema}".authors(id) ON DELETE CASCADE ON UPDATE RESTRICT, counter BIGSERIAL)`,
 		);
 
 		const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => {
@@ -75,6 +75,12 @@ describe('dbsp introspect', { concurrent: false }, () => {
 			name: 'id',
 			autoIncrement: true,
 		});
+		expect(loaded.model.getRelationsFrom('serialChild')).toEqual([
+			expect.objectContaining({ source: 'serialChild', target: 'authors' }),
+		]);
+		expect(loaded.model.getRelationsFrom('authors')).toContainEqual(
+			expect.objectContaining({ source: 'authors', target: 'serialChild' }),
+		);
 		const target = `${schema}_copy`;
 		const physical = createPgPhysicalModel({
 			mode: 'logical',
@@ -91,7 +97,7 @@ describe('dbsp introspect', { concurrent: false }, () => {
 			`CREATE TABLE "${target}"."serial_child" (\n  "id" SERIAL,\n  "counter" BIGSERIAL,\n  CONSTRAINT "pk_serial_child" PRIMARY KEY ("id")\n);`,
 		]);
 		expect(ddl).toContain(
-			`ALTER TABLE "${target}"."serial_child" ADD CONSTRAINT "fk_serial_child_id" FOREIGN KEY ("id") REFERENCES "${target}"."authors" ("id");`,
+			`ALTER TABLE "${target}"."serial_child" ADD CONSTRAINT "fk_serial_child_id" FOREIGN KEY ("id") REFERENCES "${target}"."authors" ("id") ON DELETE CASCADE ON UPDATE RESTRICT;`,
 		);
 	});
 });
@@ -141,6 +147,132 @@ describe('PostgreSQL SERIAL introspection and re-emission', () => {
 		expect(generateDDL(desired)).toEqual([
 			'CREATE TABLE "dbsp_serial_ddl"."widgets" (\n  "id" SERIAL,\n  "custom" app.serial NOT NULL DEFAULT 7,\n  "cited" "Serial" NOT NULL DEFAULT 8,\n  CONSTRAINT "pk_widgets" PRIMARY KEY ("id")\n);',
 		]);
+	});
+
+	it('qualifies an introspected domain named serial when emitting into public', async () => {
+		const source = 'dbsp_serial_domain';
+		await createSchema(source);
+		try {
+			const pool = await getTestPool();
+			await pool.query('CREATE DOMAIN dbsp_serial_domain.serial AS integer');
+			await pool.query(
+				'CREATE TABLE dbsp_serial_domain.widgets (id dbsp_serial_domain.serial DEFAULT 7)',
+			);
+			const adapter = await createPgsqlAdapterForSchema(source);
+			const model = await adapter.introspect({ schema: source });
+			const desired = createPgPhysicalModel({
+				mode: 'logical',
+				model,
+				schema: 'public',
+			});
+			expect(generateDDL(desired)).toEqual([
+				'CREATE TABLE "public"."widgets" (\n  "id" "public".serial DEFAULT 7\n);',
+			]);
+		} finally {
+			await dropSchema(source);
+		}
+	});
+
+	it('recreates a numbered SERIAL sequence when the colliding source table is filtered out', async () => {
+		const source = 'dbsp_serial_collision';
+		const target = 'dbsp_serial_copy';
+		await createSchema(source);
+		try {
+			const pool = await getTestPool();
+			await pool.query(
+				'CREATE TABLE dbsp_serial_collision.widgets_id_seq (value integer)',
+			);
+			await pool.query(
+				'CREATE TABLE dbsp_serial_collision.widgets (id SERIAL)',
+			);
+			expect(
+				(
+					await pool.query(
+						"SELECT pg_get_serial_sequence('dbsp_serial_collision.widgets', 'id') AS name",
+					)
+				).rows,
+			).toEqual([{ name: 'dbsp_serial_collision.widgets_id_seq1' }]);
+			const adapter = await createPgsqlAdapterForSchema(source);
+			const model = await adapter.introspect({
+				schema: source,
+				include: ['widgets'],
+			});
+			const desired = createPgPhysicalModel({
+				mode: 'logical',
+				model,
+				schema: target,
+			});
+			expect(generateDDL(desired)).toEqual([
+				'CREATE TABLE "dbsp_serial_copy"."widgets" (\n  "id" SERIAL\n);',
+			]);
+		} finally {
+			await dropSchema(source);
+		}
+	});
+
+	it('keeps the explicit defaults of late-bound and unlogged sequence users', async () => {
+		const source = 'dbsp_serial_late';
+		await createSchema(source);
+		try {
+			const pool = await getTestPool();
+			await pool.query(
+				"CREATE TABLE dbsp_serial_late.widgets (id SERIAL, other integer DEFAULT nextval('dbsp_serial_late.widgets_id_seq'::text))",
+			);
+			await pool.query(
+				'CREATE UNLOGGED TABLE dbsp_serial_late.sessions (id SERIAL)',
+			);
+			await pool.query('CREATE TABLE dbsp_serial_late.owned (id SERIAL)');
+			await pool.query(
+				"CREATE POLICY current_value ON dbsp_serial_late.owned USING (id = currval('dbsp_serial_late.owned_id_seq'::regclass))",
+			);
+			const adapter = await createPgsqlAdapterForSchema(source);
+			const observed = await adapter.introspect({ schema: source });
+			expect(observed.getTable('widgets')?.columns[0]?.default).toEqual({
+				sql: "nextval('dbsp_serial_late.widgets_id_seq'::regclass)",
+			});
+			expect(observed.getTable('sessions')?.columns[0]?.default).toEqual({
+				sql: "nextval('dbsp_serial_late.sessions_id_seq'::regclass)",
+			});
+			expect(observed.getTable('owned')?.columns[0]?.default).toEqual({
+				sql: "nextval('dbsp_serial_late.owned_id_seq'::regclass)",
+			});
+		} finally {
+			await dropSchema(source);
+		}
+	});
+
+	it('keeps nextval expressions for owned sequences with nonstandard options', async () => {
+		const source = 'dbsp_serial_options';
+		await createSchema(source);
+		try {
+			const pool = await getTestPool();
+			await pool.query(
+				'CREATE TABLE dbsp_serial_options.items (wide SERIAL, starter SERIAL, bottom SERIAL, top SERIAL, cached SERIAL, cycling SERIAL)',
+			);
+			for (const statement of [
+				'ALTER SEQUENCE dbsp_serial_options.items_wide_seq AS BIGINT',
+				'ALTER SEQUENCE dbsp_serial_options.items_starter_seq START WITH 10',
+				'ALTER SEQUENCE dbsp_serial_options.items_bottom_seq MINVALUE 0',
+				'ALTER SEQUENCE dbsp_serial_options.items_top_seq MAXVALUE 999',
+				'ALTER SEQUENCE dbsp_serial_options.items_cached_seq CACHE 3',
+				'ALTER SEQUENCE dbsp_serial_options.items_cycling_seq CYCLE',
+			])
+				await pool.query(statement);
+			const adapter = await createPgsqlAdapterForSchema(source);
+			const observed = await adapter.introspect({ schema: source });
+			expect(
+				observed.getTable('items')?.columns.map((column) => column.default),
+			).toEqual([
+				{ sql: "nextval('dbsp_serial_options.items_wide_seq'::regclass)" },
+				{ sql: "nextval('dbsp_serial_options.items_starter_seq'::regclass)" },
+				{ sql: "nextval('dbsp_serial_options.items_bottom_seq'::regclass)" },
+				{ sql: "nextval('dbsp_serial_options.items_top_seq'::regclass)" },
+				{ sql: "nextval('dbsp_serial_options.items_cached_seq'::regclass)" },
+				{ sql: "nextval('dbsp_serial_options.items_cycling_seq'::regclass)" },
+			]);
+		} finally {
+			await dropSchema(source);
+		}
 	});
 
 	it('retains the defaults of customized, shared, renamed, and nullable sequences', async () => {

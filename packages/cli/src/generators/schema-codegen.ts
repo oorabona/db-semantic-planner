@@ -248,6 +248,10 @@ function generateRefCode(
 		refOptions.push('isPrimaryKey: true');
 	}
 
+	if (hasGeneratedSequence(column)) {
+		refOptions.push('autoIncrement: true');
+	}
+
 	// Nullable FK
 	if (fkInfo.nullable || column.nullable) {
 		refOptions.push('nullable: true');
@@ -338,9 +342,6 @@ function generateTableCode(
 			const colDef = table.columns.find(
 				(c) => c.name === localCol || c.name === snakeToCamelCase(localCol),
 			);
-			// A ref() cannot carry a sequence default. Keep the column explicit
-			// and emit this relationship among the table constraints.
-			if (hasGeneratedSequence(colDef)) continue;
 
 			const entry: {
 				table: string;
@@ -444,19 +445,12 @@ function stringRecordLiteral(
 }
 
 function tableLevelForeignKeys(table: TableIR): TableIR['foreignKeys'] {
-	const generated = new Set(
-		table.columns.filter(hasGeneratedSequence).map(({ name }) => name),
-	);
-	return table.foreignKeys.filter((fk) => {
-		const column = fk.columns[0];
-		return (
+	return table.foreignKeys.filter(
+		(fk) =>
 			fk.references.schema !== undefined ||
 			fk.columns.length > 1 ||
-			fk.references.columns.length > 1 ||
-			(column !== undefined &&
-				(generated.has(column) || generated.has(snakeToCamelCase(column))))
-		);
-	});
+			fk.references.columns.length > 1,
+	);
 }
 
 function hasExpressions(idx: IndexIR): boolean {
