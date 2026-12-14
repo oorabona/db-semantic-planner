@@ -49,6 +49,7 @@ const internalAdditions = [
 	'coerceValue',
 	// Written-value classification shared with the adapter (#1291).
 	'FLUENT_MUTATION_VALUES',
+	'capturedFluentDocumentUsesValues',
 	'isFluentMutationRecord',
 	'mutationDocumentShape',
 	// The leaf rule of the adapter's extension helpers (ADR 0011, #1082).
