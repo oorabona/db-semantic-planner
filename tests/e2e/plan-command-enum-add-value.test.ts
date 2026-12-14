@@ -152,6 +152,7 @@ describe('dbsp plan: enum-add-value', () => {
 		};
 		const missing = await planWithExtensions([
 			'plpgsql',
+			'pg_trgm',
 			'dbsp_missing_extension',
 		]);
 		expect(missing.status).toBe(1);

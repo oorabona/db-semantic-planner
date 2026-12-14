@@ -93,7 +93,7 @@ describe('createPgPhysicalModel', () => {
 
 	it('ignores live plpgsql while adding and removing other extensions', () => {
 		const diff = compareSchemata(
-			withExtensions(['plpgsql_check'], 'logical'),
+			withExtensions(['plpgsql', 'plpgsql_check'], 'logical'),
 			withExtensions(['plpgsql', 'hstore'], 'physical'),
 		);
 		expect(diff.changes).toEqual([
@@ -116,6 +116,14 @@ describe('createPgPhysicalModel', () => {
 			'DROP EXTENSION IF EXISTS "hstore" CASCADE;',
 			'CREATE EXTENSION IF NOT EXISTS "plpgsql_check";',
 		]);
+		expect(
+			generateMigrationSQL(
+				compareSchemata(
+					withExtensions([], 'logical'),
+					withExtensions(['plpgsql', 'plpgsql_check'], 'physical'),
+				),
+			),
+		).toEqual(['DROP EXTENSION IF EXISTS "plpgsql_check" CASCADE;']);
 	});
 
 	it('ignores declared plpgsql while adding other managed extensions', () => {
