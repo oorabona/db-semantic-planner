@@ -78,13 +78,16 @@ describe('compileCache limits', () => {
 			Object.create({ maxBytes: 1 }),
 			proxy,
 			accessor,
-		])
-			expect(() => create(value)).toThrow(
-				expect.objectContaining({
-					name: 'TypeError',
-					message: expect.stringContaining('compileCache'),
-				}),
-			);
+		]) {
+			let error: unknown;
+			try {
+				create(value);
+			} catch (caught) {
+				error = caught;
+			}
+			expect(error).toBeInstanceOf(TypeError);
+			expect((error as Error).message).toContain('compileCache');
+		}
 		expect(effects).toBe(0);
 		for (const value of [
 			{},

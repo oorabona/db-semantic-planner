@@ -335,6 +335,7 @@ export function resolveConditionContext(
 	initialAliasCount = 0,
 	additionalOuterRanges: readonly ResolvedRange[] = [],
 	mode?: {
+		readonly useIssuerModels?: boolean | undefined;
 		readonly defaultFilters?: Readonly<Record<string, WhereIntent>> | undefined;
 		readonly rootDefaultFilter?: ResolvedCondition | undefined;
 		readonly subqueryRefusal?: string;
@@ -743,7 +744,9 @@ export function resolveConditionContext(
 				"compileExpressionIntent: 'subquery' expression kind requires ctx.compileSubquery to be set. Use asExpr() in .columns(), .orderBy(), HAVING, CASE values or conditions, and FILTER conditions with a query compilation context.",
 			);
 		const issued = getRelationalReadPolicy(query);
-		const bodyModel = issued?.model ?? modelFor();
+		const bodyModel = mode?.useIssuerModels
+			? (issued?.model ?? modelFor())
+			: modelFor();
 		if (!bodyModel) {
 			return {
 				kind: 'subquery',
@@ -766,6 +769,7 @@ export function resolveConditionContext(
 			bodyModel,
 			issued ? issued.filters : activeFilters,
 			{
+				useIssuerModels: mode?.useIssuerModels,
 				classifySource: mode?.classifySource,
 				nested: {
 					allocator,
@@ -813,7 +817,9 @@ export function resolveConditionContext(
 		if (subqueryRefusal && use !== 'in') throw new Error(subqueryRefusal);
 		const previousFilters = activeFilters;
 		const issued = getRelationalReadPolicy(query);
-		const bodyModel = issued?.model ?? modelFor();
+		const bodyModel = mode?.useIssuerModels
+			? (issued?.model ?? modelFor())
+			: modelFor();
 		if (issued) activeFilters = issued.filters;
 		let alias: string;
 		const expressionPrior = expressionNext.get(query.from) ?? 0;

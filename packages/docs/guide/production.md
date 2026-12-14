@@ -842,7 +842,7 @@ app.get('/health/ready', async (req, res) => {
 
 `createOrm` enables compiled read caching by default. Eligible fluent reads reuse compiled SQL and the metadata needed to decode rows. Each call binds its own parameters, and results always come from the database. A shape is considered for reuse after two successful fresh compilations.
 
-Eligible reads select declared columns, optionally join a relation of the root table, and use simple ordering, limits or offsets. Comparisons accept strings, numbers and bigints. Typed `any()` accepts a dense array of strings, numbers, bigints, booleans or nulls. Logical combinations and null predicates are also eligible. Includes, grouping, aggregate projections, locks, subqueries, raw expressions, explicit `param()` values, streaming, NQL and mutations compile fresh.
+Eligible reads select declared columns, optionally join a relation of the root table, and use simple ordering, limits or offsets. Comparisons accept strings, numbers and bigints. Typed `any()` accepts a dense array of strings, numbers, bigints, booleans or nulls. Logical combinations and null predicates are also eligible. Includes, grouping, aggregate projections, locks, subqueries, raw expressions, `param()` wrappers retained in the intent, streaming, NQL and mutations compile fresh. `any()` unwraps `param()` elements before building its intent.
 
 Pass `compileCache: false` to compile each read, or supply limits in `compileCache`. Each root ORM keeps its own cache, shared with ORMs derived from it.
 

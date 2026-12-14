@@ -172,6 +172,7 @@ type CteChainContext = {
 	readonly adapter: Adapter | undefined;
 	readonly schemaName: string | undefined;
 	readonly model: ModelIR | undefined;
+	readonly sourceModel: ModelIR | undefined;
 	readonly select: CteSelectFactory | undefined;
 	readonly mutate: CteMutationFactory | undefined;
 };
@@ -228,9 +229,10 @@ export class CteBuilder<
 		select?: CteSelectFactory,
 		previous: readonly CteDeclaration[] = [],
 		mutate?: CteMutationFactory,
+		sourceModel?: ModelIR,
 	) {
 		this.cteName = name;
-		this.context = { adapter, schemaName, model, select, mutate };
+		this.context = { adapter, schemaName, model, sourceModel, select, mutate };
 		this.previous = previous;
 	}
 
@@ -333,6 +335,7 @@ export class CteBuilder<
 				this.context.select,
 				declarations,
 				this.context.mutate,
+				this.context.sourceModel,
 			),
 			readHooksOf(this),
 		);
@@ -464,7 +467,8 @@ export class CteBuilder<
 			refuse(reason);
 		if (
 			this.context.model !== undefined &&
-			value.ctx.model !== this.context.model
+			(value.ctx.compilation?.sourceModel ?? value.ctx.model) !==
+				(this.context.sourceModel ?? this.context.model)
 		)
 			refuse(FOREIGN_MODEL_REASON);
 		return value as QueryBuilderImpl<unknown>;

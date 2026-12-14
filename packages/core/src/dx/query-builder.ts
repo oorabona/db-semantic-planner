@@ -19,7 +19,6 @@ import type { ModelIR } from '../model-ir.js';
 import type { PlanOptions, PlanReport } from '../planner.js';
 import {
 	AmbiguousPlanError,
-	plan,
 	planInScope,
 	validateIncludeStrategy,
 } from '../planner.js';
@@ -827,11 +826,10 @@ export class QueryBuilderImpl<TResult = unknown>
 		});
 
 		try {
-			return classifySource
-				? planInScope(intentWithHints, this.ctx.model, planOptions, {
-						classifySource,
-					})
-				: plan(intentWithHints, this.ctx.model, planOptions);
+			return planInScope(intentWithHints, this.ctx.model, planOptions, {
+				classifySource,
+				useIssuerModels: !!this.ctx.compilation?.compiler,
+			});
 		} catch (error) {
 			if (error instanceof AmbiguousPlanError) {
 				return this.handleAmbiguity(error, intentWithHints, planOptions);
@@ -1722,7 +1720,9 @@ export class QueryBuilderImpl<TResult = unknown>
 	): PlanReport {
 		planOptions = this.withDefaultFilterPlanOptions(planOptions);
 		try {
-			return plan(intent, this.ctx.model, planOptions);
+			return planInScope(intent, this.ctx.model, planOptions, {
+				useIssuerModels: !!this.ctx.compilation?.compiler,
+			});
 		} catch (error) {
 			if (error instanceof AmbiguousPlanError) {
 				return this.handleAmbiguity(error, intent, planOptions);
@@ -1765,7 +1765,9 @@ export class QueryBuilderImpl<TResult = unknown>
 		};
 
 		// Re-plan with disambiguation
-		const result = plan(intent, this.ctx.model, planOptions);
+		const result = planInScope(intent, this.ctx.model, planOptions, {
+			useIssuerModels: !!this.ctx.compilation?.compiler,
+		});
 
 		// Add warning about automatic disambiguation.
 		// The chosen relation is the alphabetically-first name (deterministic

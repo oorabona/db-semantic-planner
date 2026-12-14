@@ -8,6 +8,7 @@ import type {
 	PlanReport,
 	QueryIntent,
 } from '@dbsp/types';
+import type { ModelIR } from '../model-ir.js';
 import { makeReadTemplate, type ReadShape } from './compile-cache-key.js';
 import {
 	cacheCounters,
@@ -71,6 +72,7 @@ export interface OrmCompilation {
 	readonly compiler: CapturedCompiler | undefined;
 	readonly cache: ReadCompileCache | undefined;
 	readonly bypass: 'model' | 'adapter' | undefined;
+	readonly sourceModel: ModelIR;
 }
 
 interface CompiledRead {

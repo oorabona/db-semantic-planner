@@ -289,6 +289,8 @@ export function plan(
 
 /** Where a query is planned: the local sources it can see, and for a nested body its enclosing query. */
 export interface PlanScope {
+	/** Captured ORM roots use the model of the builder that issued each body. */
+	readonly useIssuerModels?: boolean | undefined;
 	/** Whether a FROM name is a query-local source (an NQL binding or a CTE), which wins over a model table. */
 	readonly classifySource?:
 		| ((name: string) => ResolvedRange['source'])
@@ -519,6 +521,7 @@ export function planInScope(
 	let resolution: ReturnType<typeof resolveReportIncludes>;
 	try {
 		resolution = resolveReportIncludes(plannedIntent, state.decisions, model, {
+			useIssuerModels: scope.useIssuerModels,
 			whereReservedNames: opts.whereReservedNames,
 			defaultFilters: opts.defaultFilters,
 			classifySource: scope.classifySource,

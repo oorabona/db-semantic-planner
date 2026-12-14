@@ -1222,6 +1222,7 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 							return new UpsertBuilder({ table, ...mutationOpts, cteChain });
 						},
 					},
+					compilation?.sourceModel,
 				),
 				queryCtx,
 			);

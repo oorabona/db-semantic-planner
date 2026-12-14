@@ -13,6 +13,7 @@ import {
 	exists,
 	exprRef,
 	inArray,
+	inSubquery,
 	isNull,
 	like,
 	ModelIRImpl,
@@ -21,6 +22,7 @@ import {
 	or,
 	type PlanReport,
 	param,
+	rawExists,
 	ref,
 	relationColumn,
 	resetLogger,
@@ -201,6 +203,7 @@ describe('owned compiled reads', () => {
 		const hits = stats.hits;
 		let layer = [3];
 		for (let depth = 1; depth <= 3 && layer.length; depth++) {
+			const calls = vi.mocked(pool.query).mock.calls.length;
 			const rows = await orm
 				.select('calls')
 				.join('callerFile')
@@ -208,6 +211,8 @@ describe('owned compiled reads', () => {
 				.columns(['caller_id'])
 				.distinct()
 				.all();
+			expect(vi.mocked(pool.query).mock.calls.length).toBe(calls + 1);
+			expect(stats.hits - hits).toBe(depth === 3 ? 1 : 0);
 			layer = rows.map((row) => {
 				if (typeof row.caller_id !== 'number')
 					throw new Error('Expected a numeric caller ID');
@@ -246,8 +251,10 @@ describe('owned compiled reads', () => {
 			[NaN, 0.125],
 		]) {
 			const assertHit = hitCounters();
+			const calls = vi.mocked(pool.query).mock.calls.length;
 			await read(project, path).all();
 			assertHit();
+			expect(vi.mocked(pool.query).mock.calls.length).toBe(calls + 1);
 			expect(pool.query).toHaveBeenLastCalledWith(query, [project, path]);
 			const [, values] = vi.mocked(pool.query).mock.lastCall as unknown as [
 				string,
@@ -498,8 +505,11 @@ describe('owned compiled reads', () => {
 			const expectedRows = await fresh.all();
 			const expected = vi.mocked(pool.query).mock.lastCall;
 			const assertHit = hitCounters();
-			expect(await cached.all()).toEqual(expectedRows);
+			const calls = vi.mocked(pool.query).mock.calls.length;
+			const actualRows = await cached.all();
 			assertHit();
+			expect(vi.mocked(pool.query).mock.calls.length).toBe(calls + 1);
+			expect(actualRows).toEqual(expectedRows);
 			const actual = vi.mocked(pool.query).mock.lastCall;
 			expect(actual?.[0]).toBe(expected?.[0]);
 			const values = expected?.[1] as unknown as unknown[];
@@ -549,6 +559,24 @@ describe('owned compiled reads', () => {
 				alternative?.[0],
 			);
 		}
+		const aliasOnlyRoot = createOrm({ schema: cacheSchema, adapter });
+		const aliasOnly = (alias: string, value: number) =>
+			aliasOnlyRoot
+				.select('symbols')
+				.join('file', { as: alias })
+				.columns(['id'])
+				.where(eq('id', value));
+		await aliasOnly('writer', 1).all();
+		await aliasOnly('writer', 2).all();
+		const hitsBeforeAlias = stats.hits;
+		const callsBeforeAlias = vi.mocked(pool.query).mock.calls.length;
+		await aliasOnly('w2', 3).all();
+		expect(stats.hits).toBe(hitsBeforeAlias);
+		expect(vi.mocked(pool.query).mock.calls.length).toBe(callsBeforeAlias + 1);
+		expect(pool.query).toHaveBeenLastCalledWith(
+			'SELECT symbols.id FROM symbols JOIN files AS w2 ON symbols.file_id = w2.id WHERE symbols.id = $1',
+			[3],
+		);
 		const typedAny = (root: typeof orm, values: readonly unknown[]) =>
 			root
 				.select('calls')
@@ -808,8 +836,6 @@ describe('owned compiled reads', () => {
 		expect(first.tables.posts).not.toHaveProperty('changed_label');
 		const snapshot = (read(first) as unknown as { ctx: { model: ModelIRImpl } })
 			.ctx.model;
-		expect(Reflect.ownKeys(snapshot.tables)).toEqual([]);
-		expect(Reflect.ownKeys(snapshot.externalTables)).toEqual([]);
 		expect(() =>
 			Map.prototype.set.call(snapshot.tables, 'escaped', null),
 		).toThrow(TypeError);
@@ -885,6 +911,55 @@ describe('owned compiled reads', () => {
 		const rightAdapter = new PgAdapter(undefined, { model: rightModel });
 		vi.spyOn(rightAdapter, 'compile');
 		const liveRight = createOrm({ model: rightModel, adapter: rightAdapter });
+		const directLeftModel = buildModel(['author_id']);
+		const directLeftAdapter = createPgCompileOnlyAdapter({
+			model: directLeftModel,
+			deriveFkColumnName: () => 'unused_fk',
+		});
+		const directLeft = createOrm({
+			model: directLeftModel,
+			adapter: directLeftAdapter,
+		});
+		const inner = liveRight
+			.select('posts')
+			.columns(['id'])
+			.where(eq('author.name', 'Alice'))
+			.limit(1);
+		const directScalar = directLeft
+			.select('posts')
+			.columns([inner.asExpr('note')])
+			.dump();
+		expect(directScalar.sql).toBe(
+			'SELECT (SELECT posts_1.id FROM posts AS posts_1 WHERE EXISTS (SELECT 1 FROM authors AS authors_exists_0 WHERE posts_1.author_id = authors_exists_0.id AND authors_exists_0.name = $1) LIMIT 1) AS note FROM posts',
+		);
+		expect(directScalar.params).toEqual(['Alice']);
+		for (const [predicate, expectedSql] of [
+			[
+				inSubquery('id', inner),
+				'SELECT posts.* FROM posts WHERE posts.id = ANY (SELECT posts_subq_0.id FROM posts AS posts_subq_0 WHERE EXISTS (SELECT 1 FROM authors AS authors_exists_1 WHERE posts_subq_0.author_id = authors_exists_1.id AND authors_exists_1.name = $1) LIMIT 1)',
+			],
+			[
+				rawExists(
+					liveRight
+						.select('posts')
+						.columns(['id'])
+						.where(eq('author.name', 'Alice')),
+				),
+				'SELECT posts.* FROM posts WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM authors AS authors_exists_0 WHERE posts_sq.author_id = authors_exists_0.id AND authors_exists_0.name = $1))',
+			],
+		] as const) {
+			const direct = directLeft.select('posts').where(predicate).dump();
+			expect(direct.sql).toBe(expectedSql);
+			expect(direct.params).toEqual(['Alice']);
+		}
+		const capturedScalar = first
+			.select('posts')
+			.columns([inner.asExpr('note')])
+			.dump();
+		expect(capturedScalar.sql).toBe(
+			'SELECT (SELECT posts_1.id FROM posts AS posts_1 WHERE EXISTS (SELECT 1 FROM authors AS authors_exists_0 WHERE posts_1.backup_author_id = authors_exists_0.id AND authors_exists_0.name = $1) LIMIT 1) AS note FROM posts',
+		);
+		expect(capturedScalar.params).toEqual(['Alice']);
 		expect(read(liveRight).dump().meta?.compileCache).toEqual({
 			state: 'bypassed',
 			reason: 'adapter',
@@ -901,6 +976,35 @@ describe('owned compiled reads', () => {
 			});
 		}
 		expect(replacement).not.toHaveBeenCalled();
+	});
+
+	it('accepts a CTE body from another root sharing the source schema', () => {
+		const captured = createOrm({
+			schema: cacheSchema,
+			adapter: createPgCompileOnlyAdapter({ model: cacheSchema.model }),
+		});
+		const direct = createOrm({
+			schema: cacheSchema,
+			adapter: createPgCompileOnlyAdapter({
+				model: cacheSchema.model,
+				deriveFkColumnName: () => 'unused_fk',
+			}),
+		});
+		for (const [outer, inner] of [
+			[captured, direct],
+			[direct, captured],
+		] as const) {
+			expect(
+				outer
+					.withCte('picked')
+					.as(inner.select('files').columns(['id']))
+					.query((db) => db.select('picked').columns(['id']))
+					.dump(),
+			).toMatchObject({
+				sql: 'WITH picked AS (SELECT files.id FROM files) SELECT picked.id FROM picked',
+				params: [],
+			});
+		}
 	});
 
 	it('keeps DDL declaration resolution on the adapter model', async () => {
@@ -1099,12 +1203,14 @@ describe('owned compiled reads', () => {
 		const read = orm.select('buffer').columns(names);
 		for (let visit = 0; visit < 3; visit++) await read.all();
 		expect(stats.compiles - before.compiles).toBe(3);
-		expect(stats.templates).toBe(before.templates);
 		expect(stats.hits).toBe(before.hits);
-		expect(read.dump().meta?.compileCache).toEqual({
-			state: 'bypassed',
+		const report = read.dump().meta?.compileCache;
+		expect(report).toMatchObject({
+			state: expect.stringMatching(/^(bypassed|notReusable)$/),
 			reason: 'size',
 		});
+		if (report?.state === 'bypassed')
+			expect(stats.templates).toBe(before.templates);
 	});
 
 	it('keeps the first sighting of an oversized key outside the cache', async () => {

@@ -311,6 +311,7 @@ export function createOrm<T extends SchemaDefinition>(
 				'from the adapter (e.g. adapter.introspect()).',
 		);
 	}
+	const sourceModel = model;
 	const staged = stageModelSnapshots();
 	try {
 		const snapshot = staged.capture(model);
@@ -384,6 +385,7 @@ export function createOrm<T extends SchemaDefinition>(
 			tablesProxy,
 			onObserverError,
 			{
+				sourceModel,
 				compiler,
 				cache:
 					cacheLimits && compiler
