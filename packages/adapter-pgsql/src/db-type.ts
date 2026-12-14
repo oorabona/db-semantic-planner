@@ -457,6 +457,16 @@ const DECLARATION_PSEUDO_TYPES = new Set([
 	'bigserial',
 ]);
 
+export function isPgSerialPseudoType(type: string): boolean {
+	const split = splitDbType(type);
+	return (
+		!split.isArray &&
+		split.modifier === undefined &&
+		!split.schemaQualified &&
+		DECLARATION_PSEUDO_TYPES.has(normalizeIdentifierForComparison(split.base))
+	);
+}
+
 /**
  * A type's canonical base, modifier and array flag, as PostgreSQL resolves
  * it: an unquoted keyword is folded to its canonical name (`int4` and
@@ -629,7 +639,7 @@ function unquoteIdentifier(id: string): string {
 	return t;
 }
 
-function normalizeIdentifierForComparison(id: string): string {
+export function normalizeIdentifierForComparison(id: string): string {
 	const normalized = normalizeBase(id);
 	return normalized.includes('"')
 		? unquoteIdentifier(normalized)
@@ -723,6 +733,7 @@ export function renderColumnDbType(
 		if (
 			effectiveSchema === 'public' &&
 			scope === 'target' &&
+			!isPgSerialPseudoType(stripDbTypeSchema(originalDbType)) &&
 			!options?.qualifyTargetPublic
 		) {
 			return stripDbTypeSchema(originalDbType);

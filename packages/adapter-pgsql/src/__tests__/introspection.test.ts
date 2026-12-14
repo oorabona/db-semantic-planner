@@ -1068,22 +1068,23 @@ describe('introspect', () => {
 		await introspect(pool, { schema: 'tenant_1' });
 
 		const mockQuery = pool.query as ReturnType<typeof vi.fn>;
-		// 15 queries total: columns, PKs, FKs, indexes, unique columns, enums,
-		// comments, checks, partitions, extensions, sequences, rls state, policies,
-		// formatted column types, logical-identity carrier probe
-		// Note: extensions query has no schema param (queries all extensions globally)
-		expect(mockQuery).toHaveBeenCalledTimes(15);
-		// All parameterized queries (those with a second arg) should pass 'tenant_1'
-		for (const call of mockQuery.mock.calls) {
-			if (call[1] !== undefined) {
-				const sql = String(call[0]);
-				if (sql.includes('to_regclass')) {
-					expect(call[1]).toEqual(['"dbsp_meta"."dbsp_logical_identity"']);
-				} else {
-					expect(call[1]).toEqual(['tenant_1']);
-				}
-			}
-		}
+		expect(mockQuery.mock.calls.map(([, parameters]) => parameters)).toEqual([
+			['tenant_1'], // Columns
+			['tenant_1'], // Primary keys
+			['tenant_1'], // Foreign keys
+			['tenant_1'], // Indexes
+			['tenant_1'], // Unique columns
+			['tenant_1'], // Enums
+			['tenant_1'], // Comments
+			['tenant_1'], // Checks
+			['tenant_1'], // Partitions
+			undefined, // Globally installed extensions
+			['tenant_1'], // Sequences
+			['tenant_1'], // RLS state
+			['tenant_1'], // Policies
+			['tenant_1'], // Formatted column types
+			['"dbsp_meta"."dbsp_logical_identity"'], // Logical-identity carrier
+		]);
 		const uniqueConstraintQuery = mockQuery.mock.calls.find((call) =>
 			String(call[0]).includes('array_length(c.conkey, 1) = 1'),
 		);

@@ -10,6 +10,7 @@ import { types as nodeTypes } from 'node:util';
 import { runInNewContext } from 'node:vm';
 import {
 	and,
+	any,
 	batchValues,
 	createHookManager,
 	createOrm,
@@ -108,6 +109,9 @@ const db = schema({
 type Rows = Record<string, unknown>[];
 const rows = (n: number, cell: (id: number) => Record<string, unknown>): Rows =>
 	Array.from({ length: n }, (_, i) => ({ id: i + 1, ...cell(i + 1) }));
+
+const bitmapGuard = (label: string, array: string, mask: string) =>
+	`CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT pg_catalog.unnest(${array}) AS value, pg_catalog.generate_subscripts(${array}, 1) AS position) AS bound_cells WHERE pg_catalog.get_bit('${mask}'::pg_catalog.varbit, position OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('${label}: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(${array})) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END`;
 
 const makeOrm = (pool: Awaited<ReturnType<typeof getTestPool>>) =>
 	createOrm({
@@ -4497,6 +4501,325 @@ describe('matchInput', () => {
 		expect(await readBack('t', result)).toEqual(result);
 	});
 
+	it.each([
+		{ dumpValue: 'a', hookValue: null },
+		{ dumpValue: null, hookValue: 'filled' },
+	])(
+		'builds the array guard from execution hook values ($dumpValue to $hookValue)',
+		async ({ dumpValue, hookValue }) => {
+			const { connection, recordings } = recordingPool(
+				'-c array_nulls=off',
+				true,
+			);
+			try {
+				const rows = (v: string | null) =>
+					Array.from({ length: 60 }, (_, index) => ({
+						k: String(index + 1),
+						v: index === 1 ? v : 'a',
+					}));
+				const hook = vi.fn();
+				const db = makeMatchOrm(
+					connection,
+					createHookManager().beforeMutation(
+						<T>(ctx: MutationHookContext<T>) => {
+							hook();
+							return { ...ctx, data: rows(hookValue) as T[] };
+						},
+					),
+				);
+				const write = db.insert('null_setting').values(rows(dumpValue));
+				const insert = `INSERT INTO ${scope}.null_setting (k, v) SELECT unnest(CAST($1 AS text[])) AS k, unnest(CAST($2 AS text[])) AS v`;
+				const guarded = `${insert} WHERE CASE WHEN NOT ((CAST($2 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('insert into ${scope}.null_setting: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($2 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END`;
+				const parameters = (value: string | null) => [
+					Array.from({ length: 60 }, (_, i) => String(i + 1)),
+					['a', value, ...Array(58).fill('a')],
+				];
+				const dump = write.dump();
+				expect([dump.sql, dump.parameters]).toStrictEqual([
+					dumpValue === null ? guarded : insert,
+					parameters(dumpValue),
+				]);
+				expect(hook).not.toHaveBeenCalled();
+				if (hookValue === null) {
+					await expect(write.execute()).rejects.toMatchObject({
+						code: '22P02',
+						message: `invalid input syntax for type integer: "insert into ${scope}.null_setting: SQL NULL cells were bound as text; array_nulls must be on; array length 60"`,
+					});
+				} else {
+					await write.execute();
+				}
+				expect(hook).toHaveBeenCalledTimes(1);
+				const writes = recordings.filter(({ sql }) =>
+					sql.startsWith('INSERT INTO '),
+				);
+				expect(writes).toHaveLength(1);
+				expect([writes[0]?.sql, writes[0]?.parameters]).toStrictEqual([
+					hookValue === null ? guarded : insert,
+					parameters(hookValue),
+				]);
+				expect(
+					(
+						await connection.query(
+							`SELECT k, v FROM ${scope}.null_setting WHERE k='2'`,
+						)
+					).rows,
+				).toEqual(hookValue === null ? [] : [{ k: '2', v: 'filled' }]);
+				expect(
+					(
+						await connection.query(
+							`SELECT count(*)::int AS n FROM ${scope}.null_setting`,
+						)
+					).rows,
+				).toEqual([{ n: hookValue === null ? 0 : 60 }]);
+			} finally {
+				await connection.end();
+			}
+		},
+	);
+
+	it('uses the catalog concat even when an application overload would allow corrupted input', async () => {
+		await query(`CREATE FUNCTION ${scope}.concat(pg_catalog.text, pg_catalog.int4)
+			RETURNS pg_catalog.text LANGUAGE sql AS $$ SELECT '0'::pg_catalog.text $$`);
+		try {
+			await inSession(
+				`-c search_path=${scope},pg_catalog -c array_nulls=off`,
+				async (client) => {
+					expect(
+						(
+							await client.query(
+								"SELECT concat('x'::pg_catalog.text, 1) AS value",
+							)
+						).rows,
+					).toEqual([{ value: '0' }]);
+					const write = onClient(client)
+						.insert('null_setting')
+						.values(
+							Array.from({ length: 51 }, (_, index) => ({
+								k: String(index + 1),
+								v: index === 1 ? null : 'a',
+							})),
+						);
+					await expect(write.execute()).rejects.toMatchObject({
+						code: '22P02',
+						message: `invalid input syntax for type integer: "insert into ${scope}.null_setting: SQL NULL cells were bound as text; array_nulls must be on; array length 51"`,
+					});
+					expect(
+						(await client.query(`SELECT k FROM ${scope}.null_setting`)).rows,
+					).toEqual([]);
+				},
+			);
+		} finally {
+			await query(
+				`DROP FUNCTION ${scope}.concat(pg_catalog.text, pg_catalog.int4)`,
+			);
+		}
+	});
+
+	it('uses one prepared registry slot for the first null-position map', async () => {
+		const { connection, recordings } = recordingPool('-c array_nulls=on');
+		try {
+			const db = createOrm({
+				schema: matchSchema,
+				adapter: createPgAdapter(connection, {
+					schemaName: scope,
+					preparedStatements: { maxStatements: 1 },
+				}),
+			});
+			for (const position of [2, 3, 4]) {
+				for (const attempt of [1, 2]) {
+					const prefix = `${position}-${attempt}-`;
+					await db
+						.insert('null_setting')
+						.values(
+							Array.from({ length: 60 }, (_, index) => ({
+								k: prefix + (index + 1),
+								v: index + 1 === position ? null : 'a',
+							})),
+						)
+						.execute();
+					expect(
+						(
+							await connection.query(
+								`SELECT k, v FROM ${scope}.null_setting WHERE k LIKE $1 ORDER BY split_part(k, '-', 3)::integer`,
+								[`${prefix}%`],
+							)
+						).rows,
+					).toStrictEqual(
+						Array.from({ length: 60 }, (_, index) => ({
+							k: prefix + (index + 1),
+							v: index + 1 === position ? null : 'a',
+						})),
+					);
+				}
+			}
+			const sends = recordings.filter(({ sql }) =>
+				sql.startsWith('INSERT INTO '),
+			);
+			expect(sends.map(({ name }) => name)).toEqual([
+				undefined,
+				expect.stringMatching(/\S/),
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+			]);
+			expect(sends.map(({ sql }) => sql)).toEqual([
+				sends[1]?.sql,
+				sends[1]?.sql,
+				sends[3]?.sql,
+				sends[3]?.sql,
+				sends[5]?.sql,
+				sends[5]?.sql,
+			]);
+			expect(new Set(sends.map(({ sql }) => sql)).size).toBe(3);
+			expect(
+				(
+					await connection.query(
+						'SELECT statement FROM pg_catalog.pg_prepared_statements WHERE name = $1',
+						[sends[1]?.name],
+					)
+				).rows,
+			).toStrictEqual([{ statement: sends[1]?.sql }]);
+		} finally {
+			await connection.end();
+		}
+	});
+
+	it.each([
+		['off', 'force_generic_plan'],
+		['off', 'force_custom_plan'],
+		['on', 'force_generic_plan'],
+		['on', 'force_custom_plan'],
+	] as const)(
+		'uses the same connection for the batch guard with array_nulls=%s and %s',
+		async (setting, plan) => {
+			const { connection, recordings } = recordingPool(
+				`-c array_nulls=${setting} -c plan_cache_mode=${plan}`,
+				true,
+			);
+			try {
+				const client = await connection.connect();
+				try {
+					const db = createOrm({
+						schema: matchSchema,
+						adapter: createPgAdapter(client, {
+							schemaName: scope,
+							borrowedClient: true,
+							preparedStatements: true,
+						}),
+					});
+					const pid = () =>
+						client
+							.query('SELECT pg_backend_pid() AS pid')
+							.then(({ rows }) => rows);
+					const beforePid = await pid();
+					const input = ['a', null, undefined, 'NULL'] as const;
+					const labels = ['a', null, null, 'NULL'] as const;
+					for (const attempt of [1, 2]) {
+						const keys = Array.from(
+							{ length: 60 },
+							(_, index) => `${attempt}-${String(index + 1).padStart(2, '0')}`,
+						);
+						const write = db
+							.insert('null_setting')
+							.values(keys.map((k, index) => ({ k, v: input[index % 4] })));
+						if (setting === 'off') {
+							await expect(write.execute()).rejects.toMatchObject({
+								code: '22P02',
+								message: `invalid input syntax for type integer: "insert into ${scope}.null_setting: SQL NULL cells were bound as text; array_nulls must be on; array length 60"`,
+							});
+						} else {
+							await write.execute();
+						}
+						expect(
+							(
+								await client.query(
+									`SELECT k, v FROM ${scope}.null_setting WHERE k LIKE $1 ORDER BY k`,
+									[`${attempt}-%`],
+								)
+							).rows,
+						).toEqual(
+							setting === 'off'
+								? []
+								: keys.map((k, index) => ({ k, v: labels[index % 4] })),
+						);
+						await expect(
+							db
+								.from(
+									db.batchValues(
+										[
+											[1, 2],
+											['a', null],
+										],
+										['id', 'label'],
+										['int4', 'text'],
+									),
+								)
+								.limit(0)
+								.all(),
+						).resolves.toEqual([]);
+					}
+					const writes = recordings.filter(({ sql }) =>
+						sql.startsWith('INSERT INTO '),
+					);
+					const reads = recordings.filter(({ sql }) =>
+						sql.includes(' AS batch LIMIT 0'),
+					);
+					const guardedRead =
+						"SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS label WHERE CASE WHEN NOT ((CAST($2 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($2 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS batch LIMIT 0";
+					const readParameters = [
+						[1, 2],
+						['a', null],
+					];
+					expect(
+						reads.map(({ sql, parameters }) => [sql, parameters]),
+					).toStrictEqual([
+						[guardedRead, readParameters],
+						[guardedRead, readParameters],
+					]);
+					expect(writes.map(({ name }) => name)).toEqual([
+						undefined,
+						expect.stringMatching(/\S/),
+					]);
+					expect(reads.map(({ name }) => name)).toEqual([
+						undefined,
+						expect.stringMatching(/\S/),
+					]);
+					expect(
+						(
+							await client.query(
+								'SELECT statement FROM pg_catalog.pg_prepared_statements WHERE name = $1',
+								[reads[1]?.name],
+							)
+						).rows,
+					).toStrictEqual([{ statement: reads[1]?.sql }]);
+					if (setting === 'on') {
+						expect(
+							(
+								await client.query(
+									'SELECT generic_plans, custom_plans FROM pg_catalog.pg_prepared_statements WHERE name = $1',
+									[writes[1]?.name],
+								)
+							).rows,
+						).toEqual([
+							plan === 'force_generic_plan'
+								? { generic_plans: '1', custom_plans: '0' }
+								: { generic_plans: '0', custom_plans: '1' },
+						]);
+					}
+					expect(await pid()).toEqual(beforePid);
+					expect((await client.query('SHOW plan_cache_mode')).rows).toEqual([
+						{ plan_cache_mode: plan },
+					]);
+				} finally {
+					client.release();
+				}
+			} finally {
+				await connection.end();
+			}
+		},
+	);
+
 	it('sends one statement on the pool connection', async () => {
 		const { connection, recordings } = recordingPool('-c array_nulls=on');
 		try {
@@ -4827,6 +5150,947 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 		await dropSchema(SCHEMA);
 		await closeTestDb();
 	});
+
+	it.each(['off', 'on'] as const)(
+		'preserves batch CHECK diagnostics and identity allocation with array_nulls=%s',
+		async (setting) => {
+			const client = await (await getTestPool()).connect();
+			try {
+				await client.query(`SET array_nulls TO ${setting}`);
+				await client.query(`
+					CREATE TEMP TABLE checked (
+						id integer GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+						label text, n int4 CHECK (n <> 2)
+					)
+				`);
+				const definition = schema({
+					checked: {
+						id: { type: 'integer', primaryKey: true, autoIncrement: true },
+						label: { type: 'text', nullable: true },
+						n: 'integer',
+					},
+				});
+				const checkedOrm = createOrm({
+					schema: definition,
+					adapter: createPgAdapter(client, { borrowedClient: true }),
+				});
+				const identityState = async () =>
+					(
+						await client.query(
+							'SELECT last_value, is_called FROM checked_id_seq',
+						)
+					).rows;
+				expect(await identityState()).toEqual([
+					{ last_value: '1', is_called: false },
+				]);
+				const builder = checkedOrm.insert('checked').values(
+					Array.from({ length: 51 }, (_, index) => ({
+						label: index === 0 ? null : 'v',
+						n: index + 1,
+					})),
+				);
+				await expect(builder.execute()).rejects.toMatchObject(
+					setting === 'off'
+						? {
+								code: '22P02',
+								message:
+									'invalid input syntax for type integer: "insert into checked: SQL NULL cells were bound as text; array_nulls must be on; array length 51"',
+							}
+						: {
+								code: '23514',
+								message:
+									'new row for relation "checked" violates check constraint "checked_n_check"',
+								detail: 'Failing row contains (2, v, 2).',
+							},
+				);
+				expect(await identityState()).toEqual([
+					setting === 'off'
+						? { last_value: '1', is_called: false }
+						: { last_value: '2', is_called: true },
+				]);
+				expect((await client.query('SELECT id FROM checked')).rows).toEqual([]);
+				expect((await client.query('SHOW array_nulls')).rows).toEqual([
+					{ array_nulls: setting },
+				]);
+			} finally {
+				try {
+					await client.query(
+						'DROP TABLE IF EXISTS pg_temp.checked; RESET array_nulls',
+					);
+				} finally {
+					client.release();
+				}
+			}
+		},
+	);
+
+	it.each(['off', 'on'] as const)(
+		'preserves array type input and padded results with array_nulls=%s',
+		async (setting) => {
+			const client = await (await getTestPool()).connect();
+			try {
+				await client.query(`SET array_nulls TO ${setting};
+					CREATE TEMP TABLE typed_batch (id int4 PRIMARY KEY, label text, n int4, doc jsonb, plain_doc json, raw bytea, duration interval day);
+					CREATE DOMAIN pg_temp.checked_text AS text CONSTRAINT checked_text_value CHECK (VALUE <> 'NULL');
+					ALTER TABLE typed_batch ADD dom pg_temp.checked_text`);
+				const definition = schema({
+					typed_batch: {
+						id: { type: 'integer', primaryKey: true },
+						label: { type: 'text', nullable: true },
+						n: { type: 'integer', nullable: true },
+						doc: { type: 'jsonb', nullable: true },
+						plain_doc: { type: 'json', dbType: 'json', nullable: true },
+						dom: {
+							type: 'text',
+							dbType: 'pg_temp.checked_text',
+							nullable: true,
+						},
+						raw: { type: 'text', dbType: 'bytea', nullable: true },
+						duration: { type: 'text', dbType: 'interval day', nullable: true },
+					},
+				});
+				const db = createOrm({
+					schema: definition,
+					adapter: createPgAdapter(client, { borrowedClient: true }),
+				});
+				const ids = Array.from({ length: 51 }, (_, index) => index + 1);
+				const raw = db.insert('typed_batch').values(
+					ids.map((id) => ({
+						id,
+						raw: id === 2 ? null : Buffer.from([1, 2]),
+					})) as never,
+				);
+				const padded = db
+					.from(
+						db.batchValues(
+							[['x'], [1, 2, 3]],
+							['label', 'id'],
+							['text', 'int4'],
+							{ ordinality: true },
+						),
+					)
+					.orderBy('ord');
+				await expect(padded.all()).resolves.toEqual([
+					{ label: 'x', id: 1, ord: '1' },
+					{ label: null, id: 2, ord: '2' },
+					{ label: null, id: 3, ord: '3' },
+				]);
+				const explicit = db
+					.from(
+						db.batchValues(
+							[
+								[1, 2, 3],
+								['a', null],
+							],
+							['id', 'label'],
+							['int4', 'text'],
+							{ ordinality: true },
+						),
+					)
+					.orderBy('ord');
+				const domain = db.insert('typed_batch').from(
+					db.batchValues(
+						[
+							[1, 2],
+							['a', null],
+						],
+						['id', 'dom'],
+						['int4', 'pg_temp.checked_text'],
+					),
+				);
+				if (setting === 'off') {
+					const guardError = (label: string, length: number) => ({
+						code: '22P02',
+						message: `invalid input syntax for type integer: "${label}: SQL NULL cells were bound as text; array_nulls must be on; array length ${length}"`,
+					});
+					await expect(explicit.all()).rejects.toMatchObject(
+						guardError('batch batch', 2),
+					);
+					const varchar = db.from(
+						db.batchValues(
+							[
+								[1, 2],
+								['a', null],
+							],
+							['id', 'label'],
+							['int4', 'varchar'],
+						),
+					);
+					const varcharDump = varchar.dump();
+					expect(varcharDump.sql).toBe(
+						"SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS varchar[])) AS label WHERE CASE WHEN NOT ((CAST($2 AS varchar[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($2 AS varchar[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS batch",
+					);
+					expect(varcharDump.params).toStrictEqual([
+						[1, 2],
+						['a', null],
+					]);
+					await expect(varchar.all()).rejects.toMatchObject(
+						guardError('batch batch', 2),
+					);
+					await expect(raw.execute()).rejects.toMatchObject(
+						guardError('insert into typed_batch', 51),
+					);
+					await expect(domain.execute()).rejects.toMatchObject({
+						code: '23514',
+						message: expect.stringMatching(
+							/^value for domain .* violates check constraint "checked_text_value"$/,
+						),
+						constraint: 'checked_text_value',
+					});
+					const intInputError = {
+						code: '22P02',
+						message: 'invalid input syntax for type integer: "NULL"',
+					};
+					await expect(
+						db
+							.insert('typed_batch')
+							.values(ids.map((id) => ({ id, n: id === 2 ? null : 1 })))
+							.execute(),
+					).rejects.toMatchObject(intInputError);
+					const pruned = db
+						.insert('typed_batch')
+						.from(
+							db.batchValues(
+								[[null], ['a']],
+								['id', 'label'],
+								['int4', 'text'],
+							),
+						)
+						.where(inArray('id', []));
+					expect(pruned.dump()).toMatchObject({
+						parameters: [[null], ['a']],
+						sql: expect.stringMatching(/AS batch WHERE false$/),
+					});
+					await expect(pruned.execute()).rejects.toMatchObject(intInputError);
+					await expect(
+						db
+							.insert('typed_batch')
+							.values(
+								ids.map((id) => ({ id, doc: id === 2 ? null : '{"k": 1}' })),
+							)
+							.execute(),
+					).rejects.toMatchObject({
+						code: '22P02',
+						message: 'invalid input syntax for type json',
+						detail: 'Token "NULL" is invalid.',
+					});
+					expect(
+						(await client.query('SELECT id FROM typed_batch')).rows,
+					).toEqual([]);
+				} else {
+					await expect(explicit.all()).resolves.toEqual([
+						{ id: 1, label: 'a', ord: '1' },
+						{ id: 2, label: null, ord: '2' },
+						{ id: 3, label: null, ord: '3' },
+					]);
+					await raw.execute();
+					expect(
+						(
+							await client.query(
+								"SELECT id, encode(raw, 'hex') AS raw FROM typed_batch ORDER BY id",
+							)
+						).rows,
+					).toEqual(ids.map((id) => ({ id, raw: id === 2 ? null : '0102' })));
+					await client.query('TRUNCATE typed_batch');
+					await domain.execute();
+					expect(
+						(
+							await client.query(
+								'SELECT id, dom AS label FROM typed_batch ORDER BY id',
+							)
+						).rows,
+					).toEqual([
+						{ id: 1, label: 'a' },
+						{ id: 2, label: null },
+					]);
+					await client.query('TRUNCATE typed_batch');
+					const jsonIds = Array.from({ length: 60 }, (_, index) => index + 1);
+					const writeJson = db.insert('typed_batch').values(
+						jsonIds.map((id) => ({
+							id,
+							plain_doc: id === 2 || id === 3 ? null : '{"k": 1}',
+						})),
+					);
+					const jsonDump = writeJson.dump();
+					expect(jsonDump.sql).toBe(
+						`INSERT INTO typed_batch (id, plain_doc) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS json[])) AS plain_doc WHERE ${bitmapGuard('insert into typed_batch', 'CAST($2 AS json[])', 'x600000000000000')}`,
+					);
+					expect(jsonDump.parameters).toStrictEqual([
+						jsonIds,
+						['{"k": 1}', null, null, ...Array(57).fill('{"k": 1}')],
+					]);
+					await writeJson.execute();
+					expect(
+						(
+							await client.query(
+								'SELECT id, plain_doc, plain_doc IS NULL AS sql_null FROM typed_batch ORDER BY id',
+							)
+						).rows,
+					).toEqual(
+						jsonIds.map((id) => ({
+							id,
+							plain_doc: id === 2 || id === 3 ? null : { k: 1 },
+							sql_null: id === 2 || id === 3,
+						})),
+					);
+				}
+				await client.query('TRUNCATE typed_batch');
+				const intervals = db.insert('typed_batch').values(
+					ids.map((id) => ({
+						id,
+						duration: id === 2 ? null : '2 days 4 hours',
+					})),
+				);
+				const intervalDump = intervals.dump();
+				expect(intervalDump.sql).toBe(
+					"INSERT INTO typed_batch (id, duration) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS interval day[])) AS duration WHERE CASE WHEN NOT (($2)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('insert into typed_batch: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($2)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END",
+				);
+				const expectedDurations: (string | null)[] =
+					Array(51).fill('2 days 4 hours');
+				expectedDurations[1] = null;
+				expect(intervalDump.parameters).toStrictEqual([ids, expectedDurations]);
+				if (setting === 'off') {
+					await expect(intervals.execute()).rejects.toMatchObject({
+						code: '22007',
+						message: 'invalid input syntax for type interval: "NULL"',
+					});
+					expect(
+						(await client.query('SELECT id FROM typed_batch')).rows,
+					).toEqual([]);
+				} else {
+					await intervals.execute();
+					expect(
+						(
+							await client.query(
+								'SELECT id, duration::text FROM typed_batch WHERE id <= 3 ORDER BY id',
+							)
+						).rows,
+					).toEqual([
+						{ id: 1, duration: '2 days' },
+						{ id: 2, duration: null },
+						{ id: 3, duration: '2 days' },
+					]);
+				}
+				expect((await client.query('SHOW array_nulls')).rows).toEqual([
+					{ array_nulls: setting },
+				]);
+			} finally {
+				try {
+					await client.query(
+						'DROP TABLE IF EXISTS pg_temp.typed_batch; DROP DOMAIN IF EXISTS pg_temp.checked_text; RESET array_nulls',
+					);
+				} finally {
+					client.release();
+				}
+			}
+		},
+	);
+
+	it.each(['off', 'on'] as const)(
+		'checks all SQL NULL cells in evaluated column-array sources with array_nulls=%s',
+		async (setting) => {
+			const client = await (await getTestPool()).connect();
+			try {
+				await client.query(`SET array_nulls TO ${setting}`);
+				await client.query(
+					'CREATE TEMP TABLE items (id int4 PRIMARY KEY, label text, note text)',
+				);
+				const definition = schema({
+					items: {
+						id: { type: 'integer', primaryKey: true },
+						label: { type: 'text', nullable: true },
+						note: { type: 'text', nullable: true },
+					},
+				});
+				const scoped = createOrm({
+					schema: definition,
+					adapter: createPgAdapter(client, { borrowedClient: true }),
+				});
+				const input: readonly (string | null | undefined)[] = [
+					'a',
+					null,
+					undefined,
+					'NULL',
+				];
+				const expected: readonly (string | null)[] = ['a', null, null, 'NULL'];
+				const short = Array.from({ length: 4 }, (_, index) => ({
+					id: index + 1,
+					label: input[index],
+				}));
+				const long = Array.from({ length: 60 }, (_, index) => ({
+					id: index + 1,
+					label: input[index % 4],
+				}));
+				const source = scoped.batchValues(
+					[[1, 2, 3, 4], [...input]],
+					['id', 'label'],
+					['int4', 'text'],
+					{ alias: 'incoming' },
+				);
+				const joined = scoped
+					.select('items')
+					.join(source, { on: eq('items.id', ref('incoming.id')) })
+					.columns(['id', exprRef('incoming.label').as('label')])
+					.orderBy('id');
+				const allFour = [1, 2, 3, 4];
+				const cases = [
+					{
+						label: 'insert into items',
+						n: 60,
+						build: () => scoped.insert('items').values(long),
+					},
+					{
+						label: 'upsert into items',
+						n: 60,
+						build: () =>
+							scoped
+								.upsert('items')
+								.values(long)
+								.onConflict(['id'])
+								.doNothing(),
+					},
+					{
+						label: 'upsert into items',
+						n: 60,
+						existing: true,
+						build: () =>
+							scoped.upsert('items').values(long).onConflict(['id']).doUpdate(),
+					},
+					{
+						label: 'upsert into items',
+						n: 60,
+						existing: 30,
+						updatedLabel: 'set',
+						build: () =>
+							scoped
+								.upsert('items')
+								.values(long)
+								.onConflict(['id'])
+								.doUpdate({ label: 'set' }),
+					},
+					{
+						label: 'update items',
+						n: 4,
+						existing: true,
+						build: () => scoped.update('items').batchSet('id', short as never),
+					},
+					{
+						label: 'update items',
+						n: 4,
+						existing: true,
+						build: () =>
+							scoped
+								.update('items')
+								.batchSet('id', short as never, { duplicateMatchCheck: true }),
+					},
+					{
+						label: 'insert into items',
+						n: 4,
+						build: () => scoped.insert('items').from(source),
+					},
+					{
+						label: 'upsert into items',
+						n: 4,
+						build: () =>
+							scoped
+								.upsert('items')
+								.from(source)
+								.onConflict(['id'])
+								.doNothing(),
+					},
+					{
+						label: 'upsert into items',
+						n: 4,
+						existing: true,
+						build: () =>
+							scoped.upsert('items').from(source).onConflict(['id']).doUpdate(),
+					},
+					{
+						label: 'batch incoming',
+						n: 4,
+						selected: allFour,
+						build: () => scoped.from(source).orderBy('id'),
+					},
+					{
+						label: 'batch incoming',
+						n: 4,
+						selected: allFour,
+						existing: true,
+						build: () => joined,
+					},
+					{
+						label: 'batch incoming',
+						n: 4,
+						selected: [2, 4],
+						existing: true,
+						build: () => joined.where(any('id', [2, 4])),
+					},
+					{
+						label: 'update items',
+						n: 4,
+						existing: true,
+						pruned: true,
+						build: () =>
+							scoped
+								.update('items')
+								.batchSet('id', short as never)
+								.where(inArray('id', [])),
+					},
+					{
+						label: 'insert into items',
+						n: 4,
+						pruned: true,
+						build: () =>
+							scoped.insert('items').from(source).where(inArray('id', [])),
+					},
+				];
+				for (const test of cases) {
+					const builder = test.build();
+					const text = builder.dump().sql;
+					const positions = test.n === 60 ? 'x666666666666666' : 'x6';
+					expect(text.match(/pg_catalog\.get_bit\('/g)).toHaveLength(1);
+					const array =
+						test.selected?.length === 2
+							? 'CAST($3 AS text[])'
+							: 'CAST($2 AS text[])';
+					expect(text).toContain(bitmapGuard(test.label, array, positions));
+					if (test.selected?.length === 2) {
+						expect(text).toContain(
+							'pg_catalog.unnest(CAST($3 AS text[])) AS label',
+						);
+						expect(text).toContain(
+							'pg_catalog.unnest(CAST($3 AS text[])) AS value',
+						);
+					}
+					const run = () =>
+						'all' in builder ? builder.all() : builder.execute();
+					await client.query('TRUNCATE items');
+					const existing =
+						typeof test.existing === 'number'
+							? test.existing
+							: test.existing
+								? test.n
+								: 0;
+					if (test.existing) {
+						await client.query(
+							"INSERT INTO items SELECT id, 'old' FROM generate_series(1, $1) AS id",
+							[existing],
+						);
+					}
+					const stored = () =>
+						client
+							.query('SELECT id, label FROM items ORDER BY id')
+							.then(({ rows }) => rows);
+					const initial = await stored();
+					if (setting === 'off' && !test.pruned) {
+						await expect(run()).rejects.toMatchObject({
+							code: '22P02',
+							message: `invalid input syntax for type integer: "${test.label}: SQL NULL cells were bound as text; array_nulls must be on; array length ${test.n}"`,
+						});
+						expect(await stored()).toEqual(initial);
+					} else {
+						const result =
+							test.pruned && 'affectedRows' in builder
+								? await builder.affectedRows()
+								: await run();
+						if (test.pruned) expect(result).toBe(0);
+						if (test.selected !== undefined) {
+							expect(result).toEqual(
+								test.selected.map((id) => ({ id, label: expected[id - 1] })),
+							);
+						}
+						expect(await stored()).toEqual(
+							test.selected !== undefined || test.pruned
+								? initial
+								: Array.from({ length: test.n }, (_, index) => ({
+										id: index + 1,
+										label:
+											index < existing && test.updatedLabel !== undefined
+												? test.updatedLabel
+												: expected[index % 4],
+									})),
+						);
+					}
+					expect((await client.query('SHOW array_nulls')).rows).toEqual([
+						{ array_nulls: setting },
+					]);
+				}
+
+				const undefinedOnly = scoped.batchValues(
+					[
+						[1, 2, 3],
+						['a', undefined, 'NULL'],
+					],
+					['id', 'label'],
+					['int4', 'text'],
+				);
+				const read = scoped.from(undefinedOnly).orderBy('id');
+				if (setting === 'off') {
+					await expect(read.all()).rejects.toMatchObject({
+						code: '22P02',
+						message:
+							'invalid input syntax for type integer: "batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length 3"',
+					});
+					await client.query('TRUNCATE items');
+					await scoped.insert('items').values(long.slice(0, 50)).execute();
+					const valuesRows = () =>
+						client
+							.query('SELECT id, label FROM items ORDER BY id')
+							.then(({ rows }) => rows);
+					const expectedValues = Array.from({ length: 50 }, (_, index) => ({
+						id: index + 1,
+						label: expected[index % 4],
+					}));
+					expect(await valuesRows()).toEqual(expectedValues);
+					await expect(
+						scoped.insert('items').values(long.slice(0, 51)).execute(),
+					).rejects.toMatchObject({
+						code: '22P02',
+						message:
+							'invalid input syntax for type integer: "insert into items: SQL NULL cells were bound as text; array_nulls must be on; array length 51"',
+					});
+					expect(await valuesRows()).toEqual(expectedValues);
+				} else {
+					await expect(read.all()).resolves.toEqual([
+						{ id: 1, label: 'a' },
+						{ id: 2, label: null },
+						{ id: 3, label: 'NULL' },
+					]);
+				}
+
+				for (const shape of ['param-null', 'two-columns'] as const) {
+					await client.query('TRUNCATE items');
+					const values = Array.from({ length: 60 }, (_, index) => ({
+						id: index + 1,
+						label:
+							index !== 1 ? 'a' : shape === 'param-null' ? param(null) : null,
+						...(shape === 'two-columns' && { note: index === 3 ? null : 'n' }),
+					}));
+					const write = scoped.insert('items').values(values as never);
+					if (setting === 'off') {
+						await expect(write.execute()).rejects.toMatchObject({
+							code: '22P02',
+							message:
+								'invalid input syntax for type integer: "insert into items: SQL NULL cells were bound as text; array_nulls must be on; array length 60"',
+						});
+						expect((await client.query('SELECT id FROM items')).rows).toEqual(
+							[],
+						);
+					} else {
+						await write.execute();
+						expect(
+							(
+								await client.query(
+									'SELECT id, label, note FROM items ORDER BY id',
+								)
+							).rows,
+						).toEqual(
+							Array.from({ length: 60 }, (_, index) => ({
+								id: index + 1,
+								label: index === 1 ? null : 'a',
+								note: shape === 'param-null' || index === 3 ? null : 'n',
+							})),
+						);
+					}
+				}
+			} finally {
+				try {
+					await client.query(
+						'DROP TABLE IF EXISTS pg_temp.items; RESET array_nulls',
+					);
+				} finally {
+					client.release();
+				}
+			}
+		},
+	);
+
+	it.each([
+		{ setting: 'off', changed: 'on', operation: 'INSERT' },
+		{ setting: 'off', changed: 'on', operation: 'UPDATE' },
+		{ setting: 'on', changed: 'off', operation: 'INSERT' },
+	] as const)(
+		'uses bound nulls when the statement trigger switches array_nulls from $setting to $changed for $operation',
+		async ({ setting, changed, operation }) => {
+			const client = await (await getTestPool()).connect();
+			try {
+				await client.query(`CREATE TEMP TABLE switched (id integer PRIMARY KEY, label text);
+					CREATE FUNCTION pg_temp.flip_array_nulls() RETURNS trigger LANGUAGE plpgsql AS $$
+					BEGIN
+						PERFORM pg_catalog.set_config('array_nulls', TG_ARGV[0], true);
+						RETURN NULL;
+					END
+					$$;
+					CREATE TRIGGER flip_array_nulls BEFORE ${operation} ON switched
+						FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.flip_array_nulls('${changed}');
+					SET array_nulls TO ${setting}`);
+				const definition = schema({
+					switched: {
+						id: { type: 'integer', primaryKey: true },
+						label: { type: 'text', nullable: true },
+					},
+				});
+				const scoped = createOrm({
+					schema: definition,
+					adapter: createPgAdapter(client, { borrowedClient: true }),
+				});
+				const cells = ['a', null, undefined, 'NULL'] as const;
+				const input = Array.from(
+					{ length: operation === 'INSERT' ? 60 : 4 },
+					(_, index) => ({
+						id: index + 1,
+						label: cells[index % 4],
+					}),
+				);
+				if (operation === 'UPDATE') {
+					await client.query(
+						"INSERT INTO switched VALUES (1, 'old'), (2, 'old'), (3, 'old'), (4, 'old')",
+					);
+					await expect(
+						scoped
+							.update('switched')
+							.batchSet('id', input as never)
+							.execute(),
+					).rejects.toMatchObject({
+						code: '22P02',
+						message:
+							'invalid input syntax for type integer: "update switched: SQL NULL cells were bound as text; array_nulls must be on; array length 4"',
+					});
+				} else if (setting === 'off') {
+					await expect(
+						scoped.insert('switched').values(input).execute(),
+					).rejects.toMatchObject({
+						code: '22P02',
+						message:
+							'invalid input syntax for type integer: "insert into switched: SQL NULL cells were bound as text; array_nulls must be on; array length 60"',
+					});
+				} else {
+					await scoped.insert('switched').values(input).execute();
+				}
+				const stored = (
+					await client.query('SELECT id, label FROM switched ORDER BY id')
+				).rows;
+				if (operation === 'UPDATE') {
+					expect(stored).toEqual([
+						{ id: 1, label: 'old' },
+						{ id: 2, label: 'old' },
+						{ id: 3, label: 'old' },
+						{ id: 4, label: 'old' },
+					]);
+				} else if (setting === 'off') {
+					expect(stored).toEqual([]);
+				} else {
+					const labels = ['a', null, null, 'NULL'] as const;
+					expect(stored).toEqual(
+						Array.from({ length: 60 }, (_, index) => ({
+							id: index + 1,
+							label: labels[index % 4],
+						})),
+					);
+				}
+				expect((await client.query('SHOW array_nulls')).rows).toEqual([
+					{ array_nulls: setting },
+				]);
+			} finally {
+				try {
+					await client.query(
+						'DROP TABLE IF EXISTS pg_temp.switched; DROP FUNCTION IF EXISTS pg_temp.flip_array_nulls(); RESET array_nulls',
+					);
+				} finally {
+					client.release();
+				}
+			}
+		},
+	);
+
+	it.each(
+		[[100_000], [99_999, 100_000], [25_000, 50_000, 75_000, 100_000]].map(
+			(positions) => ({ positions }),
+		),
+	)(
+		'checks all intended positions $positions before returning a limited batch read',
+		async ({ positions }) => {
+			const client = await (await getTestPool()).connect();
+			try {
+				const scoped = createOrm({
+					schema: db,
+					adapter: createPgAdapter(client, { borrowedClient: true }),
+				});
+				const cells: (string | null)[] = Array(100_000).fill('a');
+				for (const position of positions) cells[position - 1] = null;
+				const read = scoped.from(batchValues([cells], ['v'], ['text']));
+				await client.query('SET array_nulls TO on');
+				await expect(read.limit(1).all()).resolves.toStrictEqual([{ v: 'a' }]);
+				await client.query('SET array_nulls TO off');
+				await expect(read.limit(1).all()).rejects.toMatchObject({
+					code: '22P02',
+					message:
+						'invalid input syntax for type integer: "batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length 100000"',
+				});
+				if (positions.length === 1) {
+					const sent = vi.spyOn(client, 'query');
+					try {
+						await expect(read.limit(0).all()).resolves.toStrictEqual([]);
+						expect(sent).toHaveBeenLastCalledWith(
+							"SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS text[])) AS v WHERE CASE WHEN NOT ((CAST($1 AS text[]))[100000] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS batch LIMIT 0",
+							[cells],
+						);
+					} finally {
+						sent.mockRestore();
+					}
+				}
+			} finally {
+				try {
+					await client.query('RESET array_nulls');
+				} finally {
+					client.release();
+				}
+			}
+		},
+	);
+
+	it.each(['force_generic_plan', 'force_custom_plan'])(
+		'refuses a later corrupted domain element after an earlier element was bound as SQL NULL with %s',
+		async (mode) => {
+			const pool = new Pool({
+				connectionString: process.env.DATABASE_URL,
+				options: `-c plan_cache_mode=${mode}`,
+				max: 1,
+			});
+			const client = await pool.connect();
+			try {
+				await client.query(`CREATE TEMP TABLE documents (id integer primary key);
+				CREATE FUNCTION pg_temp.toggle_on_null(value text) RETURNS boolean LANGUAGE plpgsql AS $$
+				BEGIN
+					IF value IS NULL THEN
+						PERFORM set_config('array_nulls', 'off', true);
+					END IF;
+					RETURN true;
+				END
+				$$;
+				CREATE DOMAIN pg_temp.toggle_text AS text CHECK (pg_temp.toggle_on_null(VALUE));
+				SET array_nulls TO on;
+			`);
+				const definition = schema({
+					documents: { id: { type: 'integer', primaryKey: true } },
+				});
+				const scoped = createOrm({
+					schema: definition,
+					adapter: createPgAdapter(client, {
+						borrowedClient: true,
+						preparedStatements: true,
+					}),
+				});
+				const read = (type: 'text' | 'pg_temp.toggle_text') =>
+					scoped
+						.from(
+							scoped.batchValues(
+								[
+									[1, 2, 3, 4],
+									[null, 'kept', null, 'NULL'],
+								],
+								['id', 'label'],
+								['int4', type],
+							),
+						)
+						.orderBy('id')
+						.all();
+				await expect(read('text')).resolves.toEqual([
+					{ id: 1, label: null },
+					{ id: 2, label: 'kept' },
+					{ id: 3, label: null },
+					{ id: 4, label: 'NULL' },
+				]);
+				await expect(read('pg_temp.toggle_text')).rejects.toMatchObject({
+					code: '22P02',
+					message:
+						'invalid input syntax for type integer: "batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length 4"',
+				});
+				expect((await client.query('SHOW array_nulls')).rows).toEqual([
+					{ array_nulls: 'on' },
+				]);
+
+				// Bind the first NULL while array_nulls is on and the last after
+				// the domain check changes it within the same parameter send.
+				const sparse: (string | null)[] = [
+					null,
+					...Array(32_766).fill('a'),
+					null,
+				];
+				const expectedParameters = [sparse.slice()];
+				const sparseBatch = batchValues(
+					[sparse],
+					['v'],
+					['pg_temp.toggle_text'],
+				);
+				const sparseRead = scoped.from(sparseBatch);
+				const limited = sparseRead.limit(1).dump();
+				const pruned = sparseRead.limit(0).dump();
+				const expected =
+					"SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_temp.toggle_text[])) AS v WHERE CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT CAST($1 AS pg_temp.toggle_text[]) AS cells OFFSET 0) AS bound_array WHERE bound_array.cells[1] IS DISTINCT FROM NULL OR bound_array.cells[32768] IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_temp.toggle_text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS batch";
+				expect(limited.sql).toBe(`${expected} LIMIT 1`);
+				expect(pruned.sql).toBe(`${expected} LIMIT 0`);
+				expect(limited.params).toStrictEqual(expectedParameters);
+				expect(pruned.params).toStrictEqual(expectedParameters);
+				const query = vi.spyOn(client, 'query');
+				for (let attempt = 0; attempt < 2; attempt++) {
+					await expect(sparseRead.limit(1).all()).rejects.toMatchObject({
+						code: '22P02',
+						message:
+							'invalid input syntax for type integer: "batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length 32768"',
+					});
+					expect((await client.query('SHOW array_nulls')).rows).toStrictEqual([
+						{ array_nulls: 'on' },
+					]);
+					await expect(sparseRead.limit(0).all()).resolves.toStrictEqual([]);
+					expect((await client.query('SHOW array_nulls')).rows).toStrictEqual([
+						{ array_nulls: 'on' },
+					]);
+				}
+				for (const { sql } of [limited, pruned]) {
+					const sends = query.mock.calls.flatMap(([input, values]) => {
+						if (typeof input === 'string')
+							return input === sql ? [{ name: undefined, values }] : [];
+						const request = input as {
+							text?: string;
+							name?: string;
+							values?: unknown[];
+						};
+						return request.text === sql
+							? [{ name: request.name, values: request.values }]
+							: [];
+					});
+					expect(sends).toStrictEqual([
+						{ name: undefined, values: expectedParameters },
+						{ name: expect.stringMatching(/\S/), values: expectedParameters },
+					]);
+					expect(
+						(
+							await client.query(
+								'SELECT statement FROM pg_catalog.pg_prepared_statements WHERE name = $1',
+								[sends[1]?.name],
+							)
+						).rows,
+					).toStrictEqual([{ statement: sql }]);
+				}
+				expect((await client.query('SHOW plan_cache_mode')).rows).toStrictEqual(
+					[{ plan_cache_mode: mode }],
+				);
+			} finally {
+				try {
+					await client.query(`DROP DOMAIN IF EXISTS pg_temp.toggle_text;
+					DROP FUNCTION IF EXISTS pg_temp.toggle_on_null(text);
+					DROP TABLE IF EXISTS pg_temp.documents;
+					RESET array_nulls;
+					RESET plan_cache_mode;
+				`);
+				} finally {
+					client.release();
+					await pool.end();
+				}
+			}
+		},
+	);
 
 	it('param: param(5) cells store 5 on both strategies', async () => {
 		for (const n of [2, 51]) {
@@ -7697,6 +8961,19 @@ describe('a composite batch column (#1225)', () => {
 			{ pair: '(7,8)', id: 1, ord: '1' },
 			{ pair: '(9,9)', id: 2, ord: '2' },
 		]);
+		const nullable = batchValues(
+			[
+				['(7,8)', null],
+				[1, 2],
+			],
+			['pair', 'id'],
+			[PAIR, 'integer'],
+			{ ordinality: true },
+		);
+		expect(await orm.from(nullable).orderBy('batch.ord').all()).toEqual([
+			{ pair: '(7,8)', id: 1, ord: '1' },
+			{ pair: null, id: 2, ord: '2' },
+		]);
 	});
 
 	it('preserves a whole composite cell when matching a nullable batch', async () => {
@@ -7967,6 +9244,12 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 			ts: { type: 'timestamp', dbType: 'timestamp(0)', nullable: true },
 			vb: { type: 'string', dbType: 'varbit(3)', nullable: true },
 			nc: { type: 'string', dbType: 'nchar(2)', nullable: true },
+			label: { type: 'text', nullable: true },
+		},
+		dual: {
+			id: { type: 'integer', primaryKey: true },
+			a: { type: 'decimal', dbType: 'numeric(5,2)' },
+			b: { type: 'decimal', dbType: 'numeric(6,3)', nullable: true },
 		},
 	});
 	// Batch columns are declared without a length; other modifiers as the column.
@@ -8011,7 +9294,12 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 			CREATE TABLE ${sql.ref(TYPMOD_SCHEMA)}.t (
 				id serial PRIMARY KEY, k int4 UNIQUE, vc varchar(3), ch char(2),
 				bt bit(3), nm numeric(5,2), ts timestamp(0),
-				vb varbit(3), nc nchar(2)
+				vb varbit(3), nc nchar(2), label text
+			)
+		`.execute(pool);
+		await sql`
+			CREATE TABLE ${sql.ref(TYPMOD_SCHEMA)}.dual (
+				id int4 PRIMARY KEY, a numeric(5,2), b numeric(6,3)
 			)
 		`.execute(pool);
 		orm = createOrm({
@@ -8200,6 +9488,136 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 				await expect(write()).rejects.toThrow(message);
 		}
 		expect(await stored()).toEqual([]);
+	});
+
+	const numericOverflow = {
+		code: '22003',
+		message: 'numeric field overflow',
+		detail:
+			'A field with precision 5, scale 2 must round to an absolute value less than 10^3.',
+	};
+
+	async function withRecordedTypmodSession(
+		setting: 'on' | 'off',
+		plan: 'force_generic_plan' | 'force_custom_plan',
+		run: (
+			session: ReturnType<typeof typmodOrm>,
+			client: PoolClient,
+			names: () => (string | undefined)[],
+		) => Promise<void>,
+	) {
+		const pool = new Pool({
+			connectionString: process.env.DATABASE_URL,
+			options: `-c array_nulls=${setting} -c plan_cache_mode=${plan}`,
+			max: 1,
+		});
+		try {
+			const client = await pool.connect();
+			try {
+				const query = vi.spyOn(client, 'query');
+				await run(typmodOrm(client), client, () =>
+					query.mock.calls.flatMap(([input]) => {
+						const request = input as { text?: string; name?: string } | string;
+						if (typeof request === 'string') {
+							return request.startsWith('INSERT INTO ') ? [undefined] : [];
+						}
+						return request.text?.startsWith('INSERT INTO ')
+							? [request.name]
+							: [];
+					}),
+				);
+			} finally {
+				client.release();
+			}
+		} finally {
+			await pool.end();
+		}
+	}
+
+	function typmodOrm(client: PoolClient) {
+		return createOrm({
+			schema: typmodDb,
+			adapter: createPgAdapter(client, {
+				model: typmodDb.model,
+				schemaName: TYPMOD_SCHEMA,
+				borrowedClient: true,
+				preparedStatements: true,
+			}),
+			suppressDxWarnings: true,
+		});
+	}
+
+	it.each([
+		['off', 'force_generic_plan'],
+		['off', 'force_custom_plan'],
+		['on', 'force_generic_plan'],
+		['on', 'force_custom_plan'],
+	] as const)(
+		'reports the first failure with array_nulls=%s and %s',
+		async (setting, plan) => {
+			await withRecordedTypmodSession(
+				setting,
+				plan,
+				async (session, client, names) => {
+					const write = session
+						.insert('t')
+						.from(
+							session.batchValues(
+								[[1], [null], ['1000.00']],
+								['k', 'label', 'nm'],
+								['int4', 'text', 'numeric(5,2)'],
+							),
+						)
+						.where(eq('nm', '0'));
+					const expected =
+						setting === 'off' && plan === 'force_generic_plan'
+							? {
+									code: '22P02',
+									message:
+										'invalid input syntax for type integer: "insert into insert_from_batch_typmod_e2e.t: SQL NULL cells were bound as text; array_nulls must be on; array length 1"',
+								}
+							: numericOverflow;
+					await expect(write.execute()).rejects.toMatchObject(expected);
+					await expect(write.execute()).rejects.toMatchObject(expected);
+					expect(names()).toEqual([undefined, expect.stringMatching(/\S/)]);
+					expect((await client.query('SHOW array_nulls')).rows).toEqual([
+						{ array_nulls: setting },
+					]);
+					expect((await client.query('SHOW plan_cache_mode')).rows).toEqual([
+						{ plan_cache_mode: plan },
+					]);
+					expect(
+						(await client.query(`SELECT k FROM ${TYPMOD_SCHEMA}.t`)).rows,
+					).toEqual([]);
+				},
+			);
+		},
+	);
+
+	it('keeps the first numeric type modifier error when another array holds a SQL NULL', async () => {
+		await withRecordedTypmodSession(
+			'on',
+			'force_generic_plan',
+			async (session, client, names) => {
+				const write = session.insert('dual').from(
+					session.batchValues(
+						[
+							[1, 2],
+							['1000.00', '0'],
+							[null, '1000.000'],
+						],
+						['id', 'a', 'b'],
+						['int4', 'numeric(5,2)', 'numeric(6,3)'],
+					),
+				);
+				await expect(write.execute()).rejects.toMatchObject(numericOverflow);
+				await expect(write.execute()).rejects.toMatchObject(numericOverflow);
+				expect(names()).toEqual([undefined, expect.stringMatching(/\S/)]);
+				expect(
+					(await client.query(`SELECT id FROM ${TYPMOD_SCHEMA}.dual`)).rows,
+				).toEqual([]);
+			},
+		);
 	});
 
 	it('refuses a batch whose second row is too long, and writes the first when a where() leaves the second out', async () => {

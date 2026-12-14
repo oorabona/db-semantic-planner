@@ -121,6 +121,37 @@ describe('deparse: top-level dispatch', () => {
 		expect(deparse({ A_Star: {} } as Node)).toBe('*');
 	});
 
+	it('refuses array slices instead of treating the upper bound as a subscript', () => {
+		const node: Node = {
+			A_Indirection: {
+				arg: pgNode({ ColumnRef: { fields: [{ String: { sval: 'cells' } }] } }),
+				indirection: [
+					{
+						A_Indices: {
+							is_slice: true,
+							lidx: aConst({ ival: 2 }),
+							uidx: aConst({ ival: 4 }),
+						},
+					},
+				],
+			},
+		};
+		expect(() => deparse(node)).toThrow(
+			'deparse: unsupported array indirection',
+		);
+	});
+
+	it('refuses an array subscript without a base expression', () => {
+		const node: Node = {
+			A_Indirection: {
+				indirection: [{ A_Indices: { uidx: aConst({ ival: 4 }) } }],
+			},
+		};
+		expect(() => deparse(node)).toThrow(
+			'deparse: unsupported array indirection',
+		);
+	});
+
 	it('handles Null node', () => {
 		expect(deparse(pgNode({ Null: {} }))).toBe('NULL');
 	});

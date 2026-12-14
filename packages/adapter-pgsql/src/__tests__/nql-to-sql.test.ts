@@ -57,6 +57,9 @@ import { normalizeSQL } from '../ast-helpers.js';
 import { intentToDecisions } from '../intent-to-decisions.js';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
+const expectedNullGuard = (label: string, array: string, position: number) =>
+	`CASE WHEN NOT ((${array})[${position}] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('${label}: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(${array})) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END`;
+
 // ---------------------------------------------------------------------------
 // Test schema: departments → employees (1:N)
 // ---------------------------------------------------------------------------
@@ -2669,6 +2672,75 @@ describe('NQL → SQL mutation E2E', () => {
 // NQL → SQL multi-row INSERT E2E tests (DX-CATA-1 Block 3)
 // ---------------------------------------------------------------------------
 describe('NQL → SQL multi-row INSERT E2E', () => {
+	it('applies the same null guard to NQL column-array writes', () => {
+		const columns = {
+			id: { type: 'integer', primaryKey: true },
+			label: { type: 'string', nullable: true },
+			doc: { type: 'json', nullable: true },
+		} as const;
+		const definition = schema({ docs: columns, items: columns });
+		const nqlAdapter = createPgCompileOnlyAdapter();
+		const database = createOrm({ schema: definition, adapter: nqlAdapter });
+		const sql = 'INSERT INTO docs (id, label, doc)';
+		const source =
+			'SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS text[])) AS label, unnest(CAST($3 AS jsonb[])) AS doc';
+		const ids = Array.from({ length: 51 }, (_, index) => index + 1);
+		const labels = ids.map((id) => (id === 2 ? null : `l${id}`));
+		const docs = ids.map((id) => `{"k": ${id}}`);
+		const assignments = (id: number) =>
+			`id = ${id}, label = ${id === 2 ? 'null' : `'l${id}'`}, doc = '${docs[id - 1]}'`;
+		const tag = (text: string) => Object.assign([text], { raw: [text] });
+		const expectedValues = [
+			'($1, $2, $3)',
+			'($4, NULL, $5)',
+			...Array.from({ length: 48 }, (_, index) => {
+				const first = index * 3 + 6;
+				return `($${first}, $${first + 1}, $${first + 2})`;
+			}),
+		].join(', ');
+		const scalarParameters = [
+			1,
+			'l1',
+			'{"k": 1}',
+			2,
+			'{"k": 2}',
+			...ids.slice(2, 50).flatMap((id) => [id, `l${id}`, `{"k": ${id}}`]),
+		];
+		for (const form of ['values', 'pipe-set']) {
+			const dump = (count: number) => {
+				const rows = ids.slice(0, count);
+				const text =
+					form === 'values'
+						? `values ${rows.map((id) => `(${assignments(id)})`).join(', ')}`
+						: rows.map((id) => `set ${assignments(id)}`).join(' | ');
+				return database.nql(tag(`insert into docs ${text}`)).dump();
+			};
+			expect(dump(51)).toMatchObject({
+				sql: `${sql} ${source} WHERE ${expectedNullGuard('insert into docs', 'CAST($2 AS text[])', 2)}`,
+				parameters: [ids, labels, docs],
+			});
+			expect(dump(50)).toMatchObject({
+				sql: `${sql} VALUES ${expectedValues}`,
+				parameters: scalarParameters,
+			});
+		}
+		const upsert = compile(
+			"upsert into items on id set id = 1, label = null, doc = '{}'",
+			definition.model,
+		);
+		if (!upsert.success || !upsert.ast)
+			throw new Error(JSON.stringify(upsert.errors));
+		expect(
+			nqlAdapter.compile(upsert.ast, {
+				model: definition.model,
+				batchThreshold: 0,
+			}),
+		).toMatchObject({
+			sql: `INSERT INTO items (id, label, doc) ${source} WHERE ${expectedNullGuard('upsert into items', 'CAST($2 AS text[])', 1)} ON CONFLICT (id) DO UPDATE SET id = $4, label = $5, doc = $6`,
+			parameters: [[1], [null], ['{}'], 1, null, '{}'],
+		});
+	});
+
 	it('B8a: SQL-style values produces multi-row INSERT', () => {
 		const { sql, params } = mutationToSQL(
 			"insert into authors values (name = 'Alice'), (name = 'Bob')",

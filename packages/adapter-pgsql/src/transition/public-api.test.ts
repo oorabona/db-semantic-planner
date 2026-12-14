@@ -1,13 +1,21 @@
 import { ModelIRImpl } from '@dbsp/core';
 import type { Pool } from 'pg';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import * as physicalModel from '../physical-model/index.js';
 import {
 	createPgPhysicalModel,
 	type PgPhysicalModel,
 } from '../physical-model/index.js';
-import { PgConvergeRefusalError } from './converge.js';
-import { convergePg } from './public-api.js';
+import {
+	type PgConvergeCheckResult,
+	PgConvergeRefusalError,
+	type PgConvergeResult,
+} from './converge.js';
+import {
+	type ConvergePgCheckOptions,
+	type ConvergePgOptions,
+	convergePg,
+} from './public-api.js';
 
 function physicalWithUsers() {
 	return createPgPhysicalModel({
@@ -70,6 +78,36 @@ function assertStep(owns: unknown): unknown {
 }
 
 describe('public convergePg', () => {
+	it('accepts apply-or-check options and returns either result', () => {
+		const converge = (
+			pool: Pool,
+			physical: PgPhysicalModel,
+			options: ConvergePgOptions | ConvergePgCheckOptions,
+		) => convergePg(pool, physical, options);
+		expectTypeOf(converge).returns.toEqualTypeOf<
+			Promise<PgConvergeResult | PgConvergeCheckResult>
+		>();
+		const apply = (pool: Pool, physical: PgPhysicalModel) =>
+			convergePg(pool, physical);
+		expectTypeOf(apply).returns.toEqualTypeOf<Promise<PgConvergeResult>>();
+		const check = (pool: Pool, physical: PgPhysicalModel) =>
+			convergePg(pool, physical, { mode: 'check' });
+		expectTypeOf(check).returns.toEqualTypeOf<Promise<PgConvergeCheckResult>>();
+		const boundCheck = (pool: Pool, physical: PgPhysicalModel) =>
+			convergePg.bind(undefined, pool, physical, { mode: 'check' });
+		expectTypeOf(boundCheck).returns.returns.toEqualTypeOf<
+			Promise<PgConvergeCheckResult>
+		>();
+		const maybeCheck = (
+			pool: Pool,
+			physical: PgPhysicalModel,
+			options: ConvergePgCheckOptions | undefined,
+		) =>
+			// @ts-expect-error absent check options must not silently run apply
+			convergePg(pool, physical, options);
+		expectTypeOf(maybeCheck).toBeFunction();
+	});
+
 	it('rejects an unknown existingTableIndexes value before connecting', async () => {
 		for (const existingTableIndexes of ['sometimes', null]) {
 			const pool = poolThatMustNotConnect();

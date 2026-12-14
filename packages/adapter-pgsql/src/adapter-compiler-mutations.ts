@@ -62,6 +62,7 @@ import {
 	sourceClassifier,
 	withBindingName,
 } from './binding-registry.js';
+import { batchMutationLabel } from './column-array-null-guard.js';
 import { buildCustomFnFilter, renumberParamRefsInAst } from './compiler.js';
 import {
 	inferPgArrayType,
@@ -3097,21 +3098,29 @@ function compileSelectMutation(
 	deps: AdapterCompilerDeps,
 ): CompiledQuery {
 	const operation = intent.type === 'insert_select' ? 'insert' : 'upsert';
+	const ctx = mutationContext(deps, intent.table, MAX_DEPTH_LIMIT);
+	const table = declaredMutationTable(deps, intent.table);
+	const tableMetadata = declaredMutationTableMetadata(deps, intent.table);
+	const dbTable = tableMetadata?.physicalName ?? table;
 	// A chain's WITH stays in the source SELECT, out of the conflict clause's
 	// scope: INSERT INTO t (…) WITH … SELECT … (#1212).
 	const source =
 		prepared.cteSource ??
-		compileSelectEnvelope(prepared.report as PlanReport, options, deps);
+		compileSelectEnvelope(
+			prepared.report as PlanReport,
+			options,
+			deps,
+			undefined,
+			false,
+			() => batchMutationLabel(`${operation} into`, dbTable, ctx.schema),
+		);
 	const selectAst =
 		prepared.cteSource?.ast ??
 		requireStatementAst(
 			source as ProjectionEnvelope,
 			`the batch read of ${intent.type}`,
 		);
-	const ctx = mutationContext(deps, intent.table, MAX_DEPTH_LIMIT);
 	const state = createCompilerState();
-	const table = declaredMutationTable(deps, intent.table);
-	const tableMetadata = declaredMutationTableMetadata(deps, intent.table);
 	const columns = prepared.columns.map((column) =>
 		declaredMutationColumn(deps, intent.table, column),
 	);
@@ -3134,7 +3143,6 @@ function compileSelectMutation(
 		};
 		onConflictClause = buildOnConflictClause(config, state);
 	}
-	const dbTable = tableMetadata?.physicalName ?? table;
 	const returningExprs = buildReturningExprs(
 		intent.returning,
 		dbTable,

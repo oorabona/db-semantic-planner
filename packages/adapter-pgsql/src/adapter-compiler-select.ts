@@ -37,6 +37,7 @@ import {
 	sourceClassifier,
 	tableBindingFor,
 } from './binding-registry.js';
+import { guardColumnArrayNulls } from './column-array-null-guard.js';
 import {
 	aggregateProjectionIdentity,
 	compiledProjectionLabels,
@@ -264,8 +265,9 @@ function buildBatchValuesRangeFn(
 	bv: import('@dbsp/types').BatchValuesJoinPayload,
 	startParamIndex: number,
 	aliasOverride?: string,
+	describeBatch = () => `batch ${aliasOverride ?? bv.alias}`,
 ): BatchValuesRangeFnResult {
-	const params: unknown[] = [];
+	const params: unknown[][] = [];
 	let paramIdx = startParamIndex - 1;
 	const effectiveAlias = aliasOverride ?? bv.alias;
 
@@ -320,6 +322,7 @@ function buildBatchValuesRangeFn(
 			array: unnestArgs[index] as Node,
 		})),
 		bv.ordinality ? 'ord' : undefined,
+		guardColumnArrayNulls(params, unnestArgs, describeBatch),
 	);
 
 	return { rangeFunction, params };
@@ -1048,6 +1051,7 @@ function buildSimplifiedPlanReport(
 	plan: PlanReport,
 	allDecisions: PlanDecision[],
 	schemaName: string | undefined,
+	describeBatch?: () => string,
 ): SimplifiedPlanReport {
 	// BatchValues FROM source: the FROM clause is the batch subquery range.
 	// Build the range and record params separately so compiler.ts can
@@ -1058,6 +1062,8 @@ function buildSimplifiedPlanReport(
 				const { rangeFunction, params } = buildBatchValuesRangeFn(
 					bvFromSource,
 					1,
+					undefined,
+					describeBatch,
 				);
 				return {
 					batchValuesFromNode: rangeFunction,
@@ -1101,6 +1107,7 @@ export function compileSelectEnvelope<T = unknown>(
 	nested?: NestedSelectScope,
 	/** The output names become the consumer's row keys (root, leftmost set-operation leaf, recursive outer query). */
 	exposesNames = false,
+	describeBatch?: () => string,
 ): ProjectionEnvelope<T> {
 	// Every route (direct compile, an NQL bundle's plan, internal callers)
 	// compiles only a report this loaded copy planned, and only from its intent.
@@ -1351,6 +1358,7 @@ export function compileSelectEnvelope<T = unknown>(
 			planForCompilation,
 			allDecisions,
 			schemaName,
+			describeBatch,
 		);
 		simplifiedPlan = {
 			...simplifiedPlan,

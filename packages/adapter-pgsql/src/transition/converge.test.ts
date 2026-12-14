@@ -10,6 +10,7 @@ import {
 	physicalizeDeclaredSequences,
 	SequenceNameMapKeyMismatchError,
 } from '../sequence-name.js';
+import { PgApplicationStepError } from './application-step.js';
 import type { PgDatabaseWritability } from './database-writability.js';
 import type {
 	executeGeneratorPlan,
@@ -1002,6 +1003,29 @@ describe('convergePg refusal boundary', () => {
 		}
 	});
 
+	it('keeps the typed application wrapper for a planning callback rejection', async () => {
+		mocks.compare.mockResolvedValue({ changes: [] });
+		mockManagedObjectsWithUnmanagedApplicationSteps();
+		const originalError = new Error('callback rejected');
+		const error = await convergePg(poolFor(), emptyModel(), {
+			steps: [
+				{
+					kind: 'assert',
+					id: 'reject-inspection',
+					digest: 'v1',
+					phase: 'after-generated-ddl',
+					inspect: () => {
+						throw originalError;
+					},
+					apply: () => undefined,
+				},
+			],
+		}).catch((caught: unknown) => caught);
+		const wrapper = (error as Error).cause;
+		expect(wrapper).toBeInstanceOf(PgApplicationStepError);
+		expect((wrapper as PgApplicationStepError).cause).toBe(originalError);
+	});
+
 	it('keeps a scratch-cleanup failure as the cause while reporting the SQLSTATE leaf', async () => {
 		const timeout = Object.assign(new Error('statement timed out'), {
 			code: '57014',
@@ -1049,9 +1073,10 @@ describe('convergePg refusal boundary', () => {
 		};
 		mocks.compare.mockResolvedValue({ changes: [] });
 		mockManagedObjectsWithUnmanagedApplicationSteps();
+		const connection = client();
 		try {
 			const error = await convergePg(
-				poolFor(),
+				poolFor(connection),
 				modelWithTables([
 					{
 						name: 'projects',
@@ -1082,6 +1107,7 @@ describe('convergePg refusal boundary', () => {
 			});
 			expect((error as Error).cause).toBeInstanceOf(AggregateError);
 			expect((error as Error).cause).toMatchObject({ cleanupError });
+			expect(connection.release).toHaveBeenCalledWith((error as Error).cause);
 		} finally {
 			mocks.adapter.withScratchScope = withScratchScope;
 		}

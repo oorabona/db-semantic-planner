@@ -392,51 +392,60 @@ describe('E15 — Row-level locking', () => {
 		}
 	});
 
-	it('locks the table rows a batch is joined to (#1225)', async () => {
-		const pool = await getTestPool();
-		for (const scoped of [true, false]) {
-			const reader = await pool.connect();
-			const other = await pool.connect();
-			try {
-				if (!scoped) await reader.query(`SET search_path TO ${SCHEMA}`);
-				const base = createOrm({
-					schema: jobSchema,
-					adapter: createPgAdapter(reader as never, {
-						model: jobSchema.model,
-						borrowedClient: true,
-					}),
-					suppressDxWarnings: true,
-				});
-				const orm = scoped ? base.withSchema(SCHEMA) : base;
-				await reader.query('BEGIN');
-				const locked = await orm
-					.select('jobs')
-					.join(batchValues([[1]], ['id'], ['integer'], { alias: 'b' }), {
-						on: eq('jobs.id', exprRef('b.id')),
-					})
-					.columns(['id'])
-					.forUpdate()
-					.all();
-				expect(locked, `withSchema: ${scoped}`).toEqual([{ id: 1 }]);
+	it.each([false, true])(
+		'locks the table rows a batch is joined to (#1225), guarded %s',
+		async (guarded) => {
+			const pool = await getTestPool();
+			for (const scoped of [true, false]) {
+				const reader = await pool.connect();
+				const other = await pool.connect();
+				try {
+					if (!scoped) await reader.query(`SET search_path TO ${SCHEMA}`);
+					const base = createOrm({
+						schema: jobSchema,
+						adapter: createPgAdapter(reader as never, {
+							model: jobSchema.model,
+							borrowedClient: true,
+						}),
+						suppressDxWarnings: true,
+					});
+					const orm = scoped ? base.withSchema(SCHEMA) : base;
+					await reader.query('BEGIN');
+					await reader.query('SET LOCAL array_nulls TO on');
+					const batch = guarded
+						? batchValues([[1], [null]], ['id', 'label'], ['integer', 'text'], {
+								alias: 'b',
+							})
+						: batchValues([[1]], ['id'], ['integer'], { alias: 'b' });
+					const locked = await orm
+						.select('jobs')
+						.join(batch, {
+							on: eq('jobs.id', exprRef('b.id')),
+						})
+						.columns(['id'])
+						.forUpdate()
+						.all();
+					expect(locked, `withSchema: ${scoped}`).toEqual([{ id: 1 }]);
 
-				await other.query('BEGIN');
-				await other.query(
-					`SELECT id FROM "${SCHEMA}".jobs WHERE id = 2 FOR UPDATE NOWAIT`,
-				);
-				await expect(
-					other.query(
-						`SELECT id FROM "${SCHEMA}".jobs WHERE id = 1 FOR UPDATE NOWAIT`,
-					),
-				).rejects.toThrow(/could not obtain lock/);
-			} finally {
-				await other.query('ROLLBACK').catch(() => undefined);
-				await reader.query('ROLLBACK').catch(() => undefined);
-				if (!scoped) await reader.query('RESET search_path');
-				reader.release();
-				other.release();
+					await other.query('BEGIN');
+					await other.query(
+						`SELECT id FROM "${SCHEMA}".jobs WHERE id = 2 FOR UPDATE NOWAIT`,
+					);
+					await expect(
+						other.query(
+							`SELECT id FROM "${SCHEMA}".jobs WHERE id = 1 FOR UPDATE NOWAIT`,
+						),
+					).rejects.toThrow(/could not obtain lock/);
+				} finally {
+					await other.query('ROLLBACK').catch(() => undefined);
+					await reader.query('ROLLBACK').catch(() => undefined);
+					if (!scoped) await reader.query('RESET search_path');
+					reader.release();
+					other.release();
+				}
 			}
-		}
-	});
+		},
+	);
 
 	it('lock_timeout raises a typed transaction timeout under a held lock', async () => {
 		const pool = await getTestPool();

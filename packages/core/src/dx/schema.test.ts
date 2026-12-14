@@ -663,6 +663,58 @@ describe('ModelIR integration', () => {
 		expect(relationsToUsers.length).toBe(2); // posts.author, comments.commenter
 	});
 
+	it.each([0, null, { sql: '42' }])(
+		'refuses an authored default %j on an auto-increment column',
+		(defaultValue) => {
+			const declare = () =>
+				schema({
+					widgets: {
+						id: { type: 'integer', primaryKey: true },
+						counter: {
+							type: 'integer',
+							autoIncrement: true,
+							default: defaultValue,
+						},
+					},
+				});
+			expect(declare).toThrow(SchemaValidationError);
+			expect(declare).toThrow(
+				'Column "widgets.counter" cannot combine autoIncrement with an authored default',
+			);
+		},
+	);
+
+	it('refuses an authored default on an auto-increment ref column', () => {
+		expect(() =>
+			schema({
+				parents: { id: 'integer' },
+				children: {
+					id: ref('parents', { autoIncrement: true, default: 0 }),
+				},
+			}),
+		).toThrow(
+			'Column "children.id" cannot combine autoIncrement with an authored default',
+		);
+	});
+
+	it('treats an undefined default and a false auto-increment flag as absent', () => {
+		const declared = schema({
+			widgets: {
+				generated: { type: 'integer', autoIncrement: true, default: undefined },
+				authored: { type: 'integer', autoIncrement: false, default: 42 },
+			},
+		});
+		expect(declared.model.getTable('widgets')?.columns).toEqual([
+			{
+				name: 'generated',
+				type: 'integer',
+				nullable: false,
+				autoIncrement: true,
+			},
+			{ name: 'authored', type: 'integer', nullable: false, default: 42 },
+		]);
+	});
+
 	it('should handle FK column type inference from target PK', () => {
 		// Arrange
 		const def = {
@@ -682,6 +734,41 @@ describe('ModelIR integration', () => {
 
 		// Assert - FK should match target's PK type
 		expect(authorIdCol!.type).toBe('integer');
+	});
+
+	it('uses the explicit type of a generated ref for local and incoming columns', () => {
+		const declared = schema({
+			parents: { id: 'integer' },
+			children: {
+				id: ref('parents', { type: 'bigint', autoIncrement: true }),
+			},
+			audits: {
+				id: 'integer',
+				childId: ref('children', { as: 'child', autoIncrement: false }),
+				previousChildId: ref('children', {
+					as: 'previousChild',
+					references: ['id'],
+				}),
+			},
+		});
+		type DB = InferDB<typeof declared.definition>;
+		expectTypeOf<DB['children']['id']>().toEqualTypeOf<bigint>();
+		expectTypeOf<
+			typeof declared.tables.children.id._type
+		>().toEqualTypeOf<bigint>();
+		expect(declared.model.getTable('children')?.columns).toEqual([
+			{ name: 'id', type: 'bigint', nullable: false, autoIncrement: true },
+		]);
+		const audits = declared.model.getTable('audits');
+		expect(audits?.columns).toEqual([
+			{ name: 'id', type: 'integer', nullable: false },
+			{ name: 'childId', type: 'bigint', nullable: false },
+			{ name: 'previousChildId', type: 'bigint', nullable: false },
+		]);
+		expect(audits?.foreignKeys).toContainEqual({
+			columns: ['childId'],
+			references: { table: 'children', columns: ['id'] },
+		});
 	});
 });
 

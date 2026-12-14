@@ -33,9 +33,15 @@ import { buildRelationKeyFields } from '@dbsp/types/internal';
 import type { Pool, QueryResult, QueryResultRow } from 'pg';
 import { DEFAULT_PK_COLUMN } from './assert-field.js';
 import { stripNotValidSuffix } from './check-expression.js';
-import { quoteTypeIdentifier, stripDbTypeSchema } from './db-type.js';
-import { generatedSequenceDefaultPredicate } from './ddl/generated-sequence-default.js';
+import {
+	normalizeIdentifierForComparison,
+	quoteTypeIdentifier,
+	splitQualifiedIdentifier,
+	stripDbTypeSchema,
+} from './db-type.js';
+import { generatedSequenceDefaultQuery } from './ddl/generated-sequence-default.js';
 import { normalizeSequenceInteger } from './ddl/generated-source-normalizers.js';
+import { makeObjectName } from './physical-model/index.js';
 import {
 	DBSP_META_SCHEMA,
 	isDbspLedgerInfrastructureTable,
@@ -106,6 +112,8 @@ interface RawColumn {
 	is_identity: string;
 	identity_generation: string | null;
 	is_generated_sequence_default: boolean;
+	regenerable_sequence_name: string | null;
+	unqualified_sequence_name_matches: boolean | null;
 }
 
 interface RawFormattedColumnType {
@@ -402,8 +410,40 @@ async function queryAllCatalogs(
 			        columns.udt_schema, columns.domain_name, columns.domain_schema,
 			        columns.is_nullable, columns.column_default, columns.collation_name,
 			        columns.is_identity, columns.identity_generation,
-			        EXISTS (
-			          SELECT 1
+			        owned_sequence.oid IS NOT NULL AS is_generated_sequence_default,
+			        owned_sequence.regenerable_name AS regenerable_sequence_name,
+			        owned_sequence.unqualified_name_matches AS unqualified_sequence_name_matches
+			 FROM information_schema.columns columns
+			 LEFT JOIN LATERAL (
+			          SELECT owned.oid, CASE WHEN
+			            owned.relpersistence = 'p'
+			            AND seq.seqtypid = attribute.atttypid
+			            AND seq.seqstart = 1 AND seq.seqincrement = 1
+			            AND seq.seqmin = 1 AND seq.seqcache = 1 AND NOT seq.seqcycle
+			            AND seq.seqmax = CASE
+			              WHEN attribute.atttypid = 'pg_catalog.int4'::pg_catalog.regtype THEN 2147483647
+			              ELSE 9223372036854775807
+			            END
+			            AND NOT EXISTS (
+			              SELECT 1 FROM pg_catalog.pg_depend dependency
+			              WHERE dependency.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
+			                AND dependency.refobjid = owned.oid
+			                AND NOT (
+			                  dependency.classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass
+			                  AND dependency.objid = default_value.oid
+			                )
+			            )
+			            AND NOT EXISTS (
+			              SELECT 1 FROM pg_catalog.pg_depend dependency
+			              WHERE dependency.classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass
+			                AND dependency.objid = default_value.oid
+			                AND dependency.refclassid = 'pg_catalog.pg_proc'::pg_catalog.regclass
+			            )
+			            THEN owned.relname END AS regenerable_name,
+			            COALESCE(
+			              pg_catalog.to_regclass(pg_catalog.quote_ident(owned.relname))::pg_catalog.oid = owned.oid,
+			              true
+			            ) AS unqualified_name_matches
 			          FROM pg_catalog.pg_namespace namespace
 			          JOIN pg_catalog.pg_class relation
 			            ON relation.relnamespace = namespace.oid
@@ -414,17 +454,17 @@ async function queryAllCatalogs(
 			          JOIN pg_catalog.pg_attrdef default_value
 			            ON default_value.adrelid = attribute.attrelid
 			           AND default_value.adnum = attribute.attnum
+			          CROSS JOIN LATERAL (${generatedSequenceDefaultQuery({
+									relation: 'relation',
+									attribute: 'attribute',
+									attrdef: 'default_value',
+								})}) owned
+			          JOIN pg_catalog.pg_sequence seq ON seq.seqrelid = owned.oid
 			          WHERE namespace.nspname = columns.table_schema
 			            AND relation.relname = columns.table_name
 			            AND attribute.attname = columns.column_name
 			            AND attribute.atttypid IN ('pg_catalog.int4'::pg_catalog.regtype, 'pg_catalog.int8'::pg_catalog.regtype)
-			            AND ${generatedSequenceDefaultPredicate({
-										relation: 'relation',
-										attribute: 'attribute',
-										attrdef: 'default_value',
-									})}
-			        ) AS is_generated_sequence_default
-			 FROM information_schema.columns columns
+			        ) owned_sequence ON true
 			 WHERE columns.table_schema = $1
 			 ORDER BY columns.table_name, columns.ordinal_position`,
 				[schema],
@@ -1231,6 +1271,10 @@ function buildLogicalIdentityMaps(rows: readonly RawLogicalIdentity[]): {
 /** Context bag passed to buildTableIR. */
 interface TableIRContext {
 	tableColumns: Map<string, RawColumn[]>;
+	lateBoundSequenceNames: {
+		qualified: ReadonlySet<string>;
+		unqualified: ReadonlySet<string>;
+	};
 	formattedColumnTypes: Map<string, FormattedColumnType>;
 	tablePKs: Map<string, string[]>;
 	fksByConstraint: Map<string, FKEntry>;
@@ -1247,6 +1291,30 @@ interface TableIRContext {
 	tableNames: string[];
 	schema: string;
 	warnings: string[];
+}
+
+function findLateBoundSequenceNames(
+	columns: readonly RawColumn[],
+	schema: string,
+): TableIRContext['lateBoundSequenceNames'] {
+	const qualified = new Set<string>();
+	const unqualified = new Set<string>();
+	// PostgreSQL does not record a sequence dependency for the text overload.
+	// Its deparser shows the implicit cast back to regclass.
+	const literalNextval =
+		/^(?:pg_catalog\.)?nextval\(\('((?:[^']|'')*)'::text\)::regclass\)$/;
+	for (const column of columns) {
+		const literal = literalNextval.exec(column.column_default ?? '')?.[1];
+		if (literal === undefined) continue;
+		const name = literal.replaceAll("''", "'").trim();
+		const parts = splitQualifiedIdentifier(name);
+		if (!parts) {
+			unqualified.add(normalizeIdentifierForComparison(name));
+		} else if (normalizeIdentifierForComparison(parts.schema) === schema) {
+			qualified.add(normalizeIdentifierForComparison(parts.name));
+		}
+	}
+	return { qualified, unqualified };
 }
 
 /** Build a single TableIR from all pre-grouped maps. */
@@ -1293,14 +1361,22 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 				? (col.domain_name ?? col.udt_name)
 				: undefined;
 
+		const nullable = col.is_nullable === 'YES';
+		const sequenceName = col.regenerable_sequence_name;
+		const generatedBySerial =
+			!nullable &&
+			sequenceName != null &&
+			sequenceName === makeObjectName(tableName, col.column_name, 'seq') &&
+			!ctx.lateBoundSequenceNames.qualified.has(sequenceName) &&
+			(col.unqualified_sequence_name_matches === false ||
+				!ctx.lateBoundSequenceNames.unqualified.has(sequenceName));
 		const column: ColumnIR = {
 			name: col.column_name,
 			type: mapPgType(col.data_type, col.udt_name),
-			nullable: col.is_nullable === 'YES',
-			// Wrap raw column_default string in { sql } so formatDefaultValue emits
-			// it verbatim (e.g. CURRENT_TIMESTAMP, nextval('seq'::regclass)) instead
-			// of quoting it as a string literal.
-			...(col.column_default != null
+			nullable,
+			// SERIAL can recreate an unshared, ordinary sequence under its default
+			// name. Preserve the observed SQL for other defaults.
+			...(col.column_default != null && !generatedBySerial
 				? { default: { sql: col.column_default } }
 				: {}),
 			...(col.is_generated_sequence_default ? { autoIncrement: true } : {}),
@@ -1516,6 +1592,10 @@ export async function introspectWithExecutor(
 	const tableIndexes = buildIndexMap(raw.indexes);
 	const uniqueColumns = buildUniqueColumnMap(raw.uniqueColumns);
 	const tableColumns = buildColumnMap(raw.columns);
+	const lateBoundSequenceNames = findLateBoundSequenceNames(
+		raw.columns,
+		schema,
+	);
 	const formattedColumnTypes = buildFormattedColumnTypeMap(
 		raw.formattedColumnTypes,
 	);
@@ -1545,6 +1625,7 @@ export async function introspectWithExecutor(
 	for (const tableName of tableNames) {
 		const table = buildTableIR(tableName, {
 			tableColumns,
+			lateBoundSequenceNames,
 			formattedColumnTypes,
 			tablePKs,
 			fksByConstraint,
