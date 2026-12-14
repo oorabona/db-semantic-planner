@@ -15,6 +15,7 @@ import {
 	type ConvergePgCheckOptions,
 	type ConvergePgOptions,
 	convergePg,
+	convergePgOptionKeys,
 } from './public-api.js';
 
 function physicalWithUsers() {
@@ -210,6 +211,136 @@ describe('public convergePg', () => {
 		});
 		expect((caught as PgConvergeRefusalError).detail).not.toContain('\n');
 		expect(pool.connect).not.toHaveBeenCalled();
+	});
+
+	it('publishes exactly the option keys of the published types', () => {
+		expectTypeOf<(typeof convergePgOptionKeys)[number]>().toEqualTypeOf<
+			keyof ConvergePgOptions
+		>();
+		expectTypeOf<(typeof convergePgOptionKeys)[number]>().toEqualTypeOf<
+			keyof ConvergePgCheckOptions
+		>();
+		expect([...convergePgOptionKeys].sort()).toEqual([
+			'existingTableIndexes',
+			'externalIndexes',
+			'initialize',
+			'mode',
+			'steps',
+		]);
+	});
+
+	it('refuses an own option outside the published types before connecting', () => {
+		const pool = poolThatMustNotConnect();
+		const step = assertStep(undefined);
+		const tail =
+			'; the published options are mode, initialize, externalIndexes, steps, existingTableIndexes, and the target schema and casing come from the physical model';
+		const shared = { mode: 'check', label: 'startup' } as const;
+		for (const [options, refused] of [
+			[{ schema: 'other' }, '"schema"'],
+			[{ mode: 'check', schema: 'public' }, '"schema"'],
+			[{ schema: undefined }, '"schema"'],
+			[{ dbCasing: 'snake_case' }, '"dbCasing"'],
+			[{ dbCasing: 'preserve' }, '"dbCasing"'],
+			[{ mode: 'check', stepz: [step] }, '"stepz"'],
+			[{ fkAutoIndex: false }, '"fkAutoIndex"'],
+			[{ declaredSequenceNames: new Map() }, '"declaredSequenceNames"'],
+			[{ ...shared }, '"label"'],
+			[
+				Object.defineProperty({ mode: 'check' }, 'hidden', {
+					value: true,
+					enumerable: false,
+				}),
+				'"hidden"',
+			],
+			[{ [Symbol('tag')]: true }, '"Symbol(tag)"'],
+			[{ schema: 'a', dbCasing: 'preserve' }, '"schema" and 1 more unknown'],
+			[{ 'bad\nkey"': true }, '"bad\\nkey\\""'],
+			[{ ['k'.repeat(70)]: true }, `"${'k'.repeat(64)}..."`],
+			[
+				Object.assign(() => undefined, { mode: 'check', label: 'startup' }),
+				'"length" and 2 more unknown',
+			],
+			[
+				{ mode: 'check', schema: 'a', dbCasing: 'preserve', label: 'x' },
+				'"schema" and 2 more unknown',
+			],
+			[{ ['k'.repeat(64)]: true }, `"${'k'.repeat(64)}"`],
+			[{ ['😀'.repeat(65)]: true }, `"${'😀'.repeat(64)}..."`],
+			[{ '': true }, '""'],
+			[{ mode: 'check', constructor: 'startup' }, '"constructor"'],
+			[{ ['😀'.repeat(64)]: true }, `"${'😀'.repeat(64)}"`],
+			[{ [`A${'😀'.repeat(63)}Z`]: true }, `"A${'😀'.repeat(63)}..."`],
+			[{ [`${'x'.repeat(63)}é`]: true }, `"${'x'.repeat(63)}e..."`],
+			[{ [`${'x'.repeat(63)}\n`]: true }, `"${'x'.repeat(63)}\\n"`],
+		] as const) {
+			let caught: unknown;
+			try {
+				Reflect.apply(convergePg, undefined, [
+					pool,
+					physicalWithUsers(),
+					options,
+				]);
+			} catch (error) {
+				caught = error;
+			}
+			expect(caught).toBeInstanceOf(PgConvergeRefusalError);
+			expect(caught).toMatchObject({
+				refusal: 'invalid-options',
+				changes: [],
+				detail: `converge refuses unknown option ${refused}${tail}`,
+			});
+		}
+		expect(pool.connect).not.toHaveBeenCalled();
+	});
+
+	it('refuses a typed shared const or spread that carries an extra key', () => {
+		const pool = poolThatMustNotConnect();
+		const shared = { mode: 'check', label: 'startup' } as const;
+		const config = { schema: 'public', initialize: 'never' } as const;
+		const tail =
+			'; the published options are mode, initialize, externalIndexes, steps, existingTableIndexes, and the target schema and casing come from the physical model';
+		expect(() => convergePg(pool, physicalWithUsers(), shared)).toThrow(
+			expect.objectContaining({
+				refusal: 'invalid-options',
+				detail: `converge refuses unknown option "label"${tail}`,
+			}),
+		);
+		expect(() =>
+			convergePg(pool, physicalWithUsers(), { ...config, mode: 'apply' }),
+		).toThrow(
+			expect.objectContaining({
+				refusal: 'invalid-options',
+				detail: `converge refuses unknown option "schema"${tail}`,
+			}),
+		);
+		expect(pool.connect).not.toHaveBeenCalled();
+	});
+
+	it('reaches the pool with only published own options or none', async () => {
+		for (const options of [
+			undefined,
+			{},
+			{
+				mode: 'apply',
+				initialize: 'never',
+				externalIndexes: [],
+				steps: [],
+				existingTableIndexes: 'refuse',
+			},
+			Object.create({ schema: 'other', stepz: [] }),
+		]) {
+			const connect = vi.fn(() => {
+				throw new Error('test pool reached');
+			});
+			await expect(
+				Reflect.apply(convergePg, undefined, [
+					{ connect } as unknown as Pool,
+					physicalWithUsers(),
+					options,
+				]),
+			).rejects.toThrow('test pool reached');
+			expect(connect).toHaveBeenCalledTimes(1);
+		}
 	});
 
 	it('refuses a non-string physical schema before connecting', () => {

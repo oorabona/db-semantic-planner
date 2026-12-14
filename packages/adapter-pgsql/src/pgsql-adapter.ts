@@ -89,6 +89,7 @@ import {
 	compileInsertFrom as compileInsertFromImpl,
 	compileInsert as compileInsertImpl,
 	compileInsertSelect as compileInsertSelectImpl,
+	compileNqlWriteSourcePolicy,
 	compileUpdate as compileUpdateImpl,
 	compileUpsertFrom as compileUpsertFromImpl,
 	compileUpsert as compileUpsertImpl,
@@ -114,7 +115,7 @@ import {
 	defaultFkDerivation,
 	type FkColumnDerivation,
 } from './assert-field.js';
-import { selectStmt, stringNode } from './ast-helpers.js';
+import { andExpr, selectStmt, stringNode } from './ast-helpers.js';
 import {
 	type BindingNameRegistry,
 	emittedBindName,
@@ -1712,6 +1713,175 @@ function removeShadowedNqlBindingNames(
 	return bindingNames.filter((name) => !localNames.has(name));
 }
 
+type NqlPolicyWrite = {
+	readonly mutation: InsertFromIntent | UpsertFromIntent;
+	readonly offset: number;
+};
+
+function isNqlPolicyWrite(
+	mutation: CompiledNqlQuery['mutation'],
+	deps: AdapterCompilerDeps,
+): mutation is NqlPolicyWrite['mutation'] {
+	return (
+		(mutation?.type === 'insert_from' || mutation?.type === 'upsert_from') &&
+		mutation.sourceQuery === undefined &&
+		deps.defaultFilters !== undefined &&
+		Object.hasOwn(deps.defaultFilters, mutation.source) &&
+		deps.model.getTable(mutation.source) !== undefined
+	);
+}
+
+function nqlWriteSourceLimit(operation: NqlPolicyWrite['mutation']['type']) {
+	return new InvalidOperationError(
+		operation,
+		`${operation}: the NQL statement's default filters exceed PostgreSQL limit ${POSTGRESQL_PARAMETER_LIMIT}`,
+	);
+}
+
+function addNqlWriteSourcePredicate(statement: Node, predicate: Node): Node {
+	if (!('InsertStmt' in statement))
+		throw new Error('Expected an NQL insert-from or upsert-from statement.');
+	const body = statement.InsertStmt.selectStmt;
+	if (!body || !('SelectStmt' in body))
+		throw new Error('Expected a SELECT body for an NQL write source.');
+	const { whereClause } = body.SelectStmt;
+	return {
+		InsertStmt: {
+			...statement.InsertStmt,
+			selectStmt: {
+				SelectStmt: {
+					...body.SelectStmt,
+					whereClause: whereClause
+						? andExpr(predicate, whereClause)
+						: predicate,
+				},
+			},
+		},
+	};
+}
+
+function applyNqlWriteSourceFilters<T>(
+	original: CompiledQuery<T>,
+	leaf: ProjectionEnvelope<T>,
+	ctes: readonly Node[],
+	writes: ReadonlyMap<number, NqlPolicyWrite>,
+	bindingNames: readonly string[],
+	deps: AdapterCompilerDeps,
+): CompiledQuery<T> {
+	// Preserve the compile admission of a statement already beyond the wire
+	// limit. PostgreSQL cannot bind it, with or without a filter.
+	if (
+		writes.size === 0 ||
+		original.parameters.length > POSTGRESQL_PARAMETER_LIMIT
+	)
+		return original;
+	const leafAst = requireStatementAst(leaf, 'the final NQL statement');
+	const bindingPositions = new Map(
+		bindingNames.map((name, index) => [name, index]),
+	);
+	const leafWith =
+		'SelectStmt' in leafAst
+			? leafAst.SelectStmt.withClause
+			: 'InsertStmt' in leafAst
+				? leafAst.InsertStmt.withClause
+				: undefined;
+	const emittedPositions = new Map<string, number>();
+	// The final compiler may add CTEs for includes after the bundle's own CTEs.
+	for (const [index, node] of [...ctes, ...(leafWith?.ctes ?? [])].entries()) {
+		if ('CommonTableExpr' in node && node.CommonTableExpr.ctename !== undefined)
+			emittedPositions.set(node.CommonTableExpr.ctename, index);
+	}
+	const isCteVisible = (name: string, index: number) => {
+		const position = emittedPositions.get(name);
+		return (
+			position !== undefined &&
+			(leafWith?.recursive === true ||
+				index === ctes.length ||
+				position < index)
+		);
+	};
+	const placements = new Map<
+		number,
+		{ predicate: Node; parameters: readonly unknown[]; offset: number }
+	>();
+	let added = 0;
+	for (const [index, { mutation, offset }] of writes) {
+		// The mutation compiler resolves its source against the bindings already
+		// compiled. A recursive WITH can introduce more SQL-visible names later.
+		const sourceBinding = bindingPositions.get(mutation.source);
+		if (sourceBinding !== undefined && sourceBinding < index) continue;
+		const table = identifierText(
+			declaredTable(requireDeclaredNames(deps), mutation.source),
+		);
+		if (!deps.schemaName && isCteVisible(table, index)) continue;
+
+		let policy: ReturnType<typeof compileNqlWriteSourcePolicy>;
+		try {
+			policy = compileNqlWriteSourcePolicy(mutation.source, deps);
+		} catch (error) {
+			if (
+				error instanceof Error &&
+				error.message.startsWith(
+					'Invalid ParamRef: ParamRef.number exceeds maximum (65535)',
+				)
+			)
+				throw nqlWriteSourceLimit(mutation.type);
+			throw error;
+		}
+		if (!policy) continue;
+		const preceding = added;
+		added += policy.parameters.length;
+		if (original.parameters.length + added > POSTGRESQL_PARAMETER_LIMIT)
+			throw nqlWriteSourceLimit(mutation.type);
+		placements.set(index, {
+			...policy,
+			predicate: shiftParameters(policy.predicate, offset + preceding),
+			offset,
+		});
+	}
+	if (placements.size === 0) return original;
+
+	const parameters: unknown[] = [];
+	let consumed = 0;
+	let shift = 0;
+	const apply = (statement: Node, index: number): Node => {
+		const placement = placements.get(index);
+		if (!placement) return shiftParameters(statement, shift);
+		parameters.push(
+			...original.parameters.slice(consumed, placement.offset),
+			...placement.parameters,
+		);
+		consumed = placement.offset;
+		shift += placement.parameters.length;
+		return addNqlWriteSourcePredicate(
+			shiftParameters(statement, shift),
+			placement.predicate,
+		);
+	};
+	const filteredCtes = ctes.map((cte, index) => {
+		if (!('CommonTableExpr' in cte) || !cte.CommonTableExpr.ctequery)
+			throw new Error('Expected a compiled NQL binding CTE.');
+		return {
+			CommonTableExpr: {
+				...cte.CommonTableExpr,
+				ctequery: apply(cte.CommonTableExpr.ctequery, index),
+			},
+		};
+	});
+	const leafOffset = original.parameters.length - leaf.parameters.length;
+	const ast = withLeadingCtes(
+		apply(shiftParameters(leafAst, leafOffset), ctes.length),
+		filteredCtes,
+	);
+	parameters.push(...original.parameters.slice(consumed));
+	return guardCompiledQuery(
+		finalizeEnvelope<T>(
+			preserveOneToOne<T>(leaf, { sql: deparseQuoted(ast), parameters, ast }),
+		),
+		'NQL bundle',
+	);
+}
+
 function runtimeBindingSourceTable(
 	bundle: CompiledNqlQuery,
 	name: string,
@@ -3183,7 +3353,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		bindingNames?: BindingNameRegistry,
 		bindingProjections?: NqlBindingProjectionRegistry,
 	): CompiledQuery {
-		// The carrier applies to standalone read bindings, never mutation bodies.
+		// Compile the original mutation first. Bundle assembly applies an eligible
+		// source policy after the existing validation and parameter budgets.
 		if (options?.defaultFilters)
 			options = { ...options, defaultFilters: undefined };
 		const mutation = bundle.mutation;
@@ -3352,9 +3523,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const ctes: Node[] = [];
 		const parameters: unknown[] = [];
 		const deps = this.buildCompileDeps(options, model);
+		const writes = new Map<number, NqlPolicyWrite>();
+		const localCteNames = shadowingLocalCteNames(bundle);
 		const bindingNamesInOrder = removeShadowedNqlBindingNames(
 			orderedNqlBindingNames(bundle),
-			shadowingLocalCteNames(bundle),
+			localCteNames,
 		);
 		const bindingNames =
 			bindingNamesInOrder.length > 0 ? new Set(bindingNamesInOrder) : undefined;
@@ -3433,6 +3606,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				new Set(bindingProjections.keys()),
 				bindingProjections,
 			);
+			if (isNqlPolicyWrite(bindingBundle.mutation, deps))
+				writes.set(ctes.length, {
+					mutation: bindingBundle.mutation,
+					offset: parameters.length,
+				});
 			assertRelationalOutput(compiled.hydrationPlan, 'Relational bodies');
 			const outputSchema = bundle.bindingOutputSchemas?.get(name);
 			const compiledBindingOutputs =
@@ -3499,17 +3677,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			bindingProjections,
 			true,
 		);
-		if (ctes.length === 0) {
-			return guardCompiledQuery(
-				finalizeEnvelope<T>(compiledEnvelope),
-				'NQL bundle',
-			);
-		}
-
 		// The binding CTEs' parameters precede the final statement's: the composed
 		// statement is the one the driver numbers on 16 bits (#1156).
 		const total = parameters.length + compiledEnvelope.parameters.length;
-		if (total > POSTGRESQL_PARAMETER_LIMIT) {
+		if (ctes.length > 0 && total > POSTGRESQL_PARAMETER_LIMIT) {
 			const operation = bundle.mutation?.type ?? 'select';
 			throw new InvalidOperationError(
 				operation,
@@ -3518,22 +3689,42 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		}
 
 		// The final statement's own WITH, if any, keeps its CTEs after the bindings.
-		const ast = withLeadingCtes(
-			shiftParameters(
-				requireStatementAst(compiledEnvelope, 'the final NQL statement'),
-				parameters.length,
-			),
-			ctes,
-		);
-		return guardCompiledQuery(
-			finalizeEnvelope<T>(
-				preserveOneToOne<T>(compiledEnvelope, {
-					sql: deparseQuoted(ast),
-					parameters: [...parameters, ...compiledEnvelope.parameters],
-					ast,
-				}),
-			),
+		let envelope = compiledEnvelope;
+		if (ctes.length > 0) {
+			const ast = withLeadingCtes(
+				shiftParameters(
+					requireStatementAst(compiledEnvelope, 'the final NQL statement'),
+					parameters.length,
+				),
+				ctes,
+			);
+			envelope = preserveOneToOne<T>(compiledEnvelope, {
+				sql: deparseQuoted(ast),
+				parameters: [...parameters, ...compiledEnvelope.parameters],
+				ast,
+			});
+		}
+		const original = guardCompiledQuery(
+			finalizeEnvelope<T>(envelope),
 			'NQL bundle',
+		);
+		if (
+			!leafBundle.query &&
+			!leafBundle.cteQuery &&
+			!leafBundle.setOperation &&
+			isNqlPolicyWrite(leafBundle.mutation, deps)
+		)
+			writes.set(ctes.length, {
+				mutation: leafBundle.mutation,
+				offset: parameters.length,
+			});
+		return applyNqlWriteSourceFilters(
+			original,
+			compiledEnvelope,
+			ctes,
+			writes,
+			bindingNamesInOrder,
+			deps,
 		);
 	}
 

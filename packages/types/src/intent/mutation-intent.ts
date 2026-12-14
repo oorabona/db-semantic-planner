@@ -62,7 +62,10 @@ export interface InsertFromIntent {
 	/** Optional source query (when source is a bound reference from `| bind`) */
 	readonly sourceQuery?: QueryIntent | undefined;
 
-	/** Optional column mapping (defaults to same column names) */
+	/**
+	 * Optional target column names. If omitted, use the names from a resolvable
+	 * `sourceQuery` projection or copy the source columns by position.
+	 */
 	readonly columns?: readonly string[] | undefined;
 
 	/** Filter condition for source rows */

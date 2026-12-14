@@ -193,16 +193,19 @@ function legacyTable(name: string, adopt = true): TableIR {
 	};
 }
 
-async function ledgerRowCounts(pool: pg.Pool): Promise<Map<string, number>> {
+async function ledgerRowCounts(
+	pool: pg.Pool,
+	ledgerSchema: string = schema,
+): Promise<Map<string, number>> {
 	const tables = await pool.query<{ readonly table_name: string }>(
 		"SELECT table_name FROM information_schema.tables WHERE table_schema = $1 AND table_name LIKE 'dbsp_ledger_%' ORDER BY table_name",
-		[schema],
+		[ledgerSchema],
 	);
 	const counts = await Promise.all(
 		tables.rows.map(async ({ table_name: tableName }) => {
 			const quotedTable = `"${tableName.replaceAll('"', '""')}"`;
 			const result = await pool.query<{ readonly count: string }>(
-				`SELECT count(*)::text AS count FROM "${schema}".${quotedTable}`,
+				`SELECT count(*)::text AS count FROM "${ledgerSchema}".${quotedTable}`,
 			);
 			return [tableName, Number(result.rows[0]?.count)] as const;
 		}),
@@ -640,6 +643,91 @@ describe('convergePg', () => {
 				await closeTestDb();
 			}
 		}
+	});
+
+	it('refuses an option outside the published types, writes nothing, and runs a published call in the model schema', async () => {
+		const pool = await getTestPool();
+		const table = 'options_schema_items';
+		const physical = createPgPhysicalModel({
+			mode: 'logical',
+			schema,
+			model: model([
+				{
+					name: table,
+					columns: [{ name: 'id', type: 'integer', nullable: false }],
+					foreignKeys: [],
+					indexes: [],
+				},
+			]),
+		});
+		const apply = vi.fn(async (tx: PgApplicationStepTx) => {
+			const current = await tx.query<{ readonly name: string }>(
+				'SELECT current_schema() AS name',
+			);
+			expect(current.rows).toEqual([{ name: schema }]);
+			await tx.query('CREATE TABLE options_schema_step (x integer)');
+		});
+		const steps = [
+			{
+				kind: 'once' as const,
+				id: 'options-schema-step',
+				digest: 'v1',
+				phase: 'after-generated-ddl' as const,
+				apply,
+			},
+		];
+		const relations = () =>
+			pool.query(
+				`SELECT n.nspname, c.relname FROM pg_catalog.pg_class c
+				   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+				  WHERE n.nspname = ANY($1::text[]) AND c.relname = ANY($2::text[])`,
+				[
+					[schema, typesSchema],
+					[table, 'options_schema_step'],
+				],
+			);
+		const ledgerBefore = await ledgerRowCounts(pool);
+		const otherLedgerBefore = await ledgerRowCounts(pool, typesSchema);
+		for (const [options, key] of [
+			[{ mode: 'check', schema: typesSchema, steps }, 'schema'],
+			[{ initialize: 'adopt-existing', schema: typesSchema, steps }, 'schema'],
+			[
+				{ initialize: 'adopt-existing', dbCasing: 'snake_case', steps },
+				'dbCasing',
+			],
+			[{ mode: 'check', stepz: steps }, 'stepz'],
+			[{ initialize: 'adopt-existing', stepz: steps }, 'stepz'],
+		] as const)
+			expect(() =>
+				Reflect.apply(convergePhysicalPg, undefined, [pool, physical, options]),
+			).toThrow(
+				expect.objectContaining({
+					refusal: 'invalid-options',
+					detail: `converge refuses unknown option "${key}"; the published options are mode, initialize, externalIndexes, steps, existingTableIndexes, and the target schema and casing come from the physical model`,
+				}),
+			);
+		expect(apply).not.toHaveBeenCalled();
+		await expect(relations()).resolves.toMatchObject({ rows: [] });
+		expect(await ledgerRowCounts(pool)).toEqual(ledgerBefore);
+		expect(await ledgerRowCounts(pool, typesSchema)).toEqual(otherLedgerBefore);
+
+		await expect(
+			convergePhysicalPg(pool, physical, {
+				initialize: 'adopt-existing',
+				steps,
+			}),
+		).resolves.toMatchObject({
+			kind: 'applied',
+			applied: ['create_table', 'application-step:options-schema-step'],
+		});
+		expect(apply).toHaveBeenCalledTimes(1);
+		await expect(relations()).resolves.toMatchObject({
+			rows: expect.arrayContaining([
+				{ nspname: schema, relname: table },
+				{ nspname: schema, relname: 'options_schema_step' },
+			]),
+		});
+		expect((await relations()).rows).toHaveLength(2);
 	});
 
 	it('checks and applies DROP NOT NULL once on a managed column', async () => {
