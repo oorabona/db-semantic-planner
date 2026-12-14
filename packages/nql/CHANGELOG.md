@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.1.2](https://github.com/oorabona/db-semantic-planner/compare/nql-v3.1.1...nql-v3.1.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* **nql:** Restore npm installability ([74728f0](https://github.com/oorabona/db-semantic-planner/commit/74728f07e5f668e73f615b2693d975fae595e31c))
+
 ## [3.1.1](https://github.com/oorabona/db-semantic-planner/compare/nql-v3.1.0...nql-v3.1.1) (2026-12-13)
 
 

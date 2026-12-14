@@ -1,5 +1,21 @@
 # Changelog
 
+## [6.0.2](https://github.com/oorabona/db-semantic-planner/compare/cli-v6.0.1...cli-v6.0.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* **adapter-pgsql:** Keep nullability changes within verified column bounds ([fe1cd7a](https://github.com/oorabona/db-semantic-planner/commit/fe1cd7a595e1d67d33eae7c55ba908bb1df72697))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/adapter-pgsql bumped to 11.1.1
+    * @dbsp/core bumped to 9.4.1
+    * @dbsp/nql bumped to 3.1.2
+
 ## [6.0.1](https://github.com/oorabona/db-semantic-planner/compare/cli-v6.0.0...cli-v6.0.1) (2026-12-13)
 
 

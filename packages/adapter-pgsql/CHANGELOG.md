@@ -1,5 +1,21 @@
 # Changelog
 
+## [11.1.1](https://github.com/oorabona/db-semantic-planner/compare/adapter-pgsql-v11.1.0...adapter-pgsql-v11.1.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **adapter-pgsql:** Allow converge to relax column nullability ([50206fb](https://github.com/oorabona/db-semantic-planner/commit/50206fb97f9d857c25c4618302460b95696a28eb))
+* **adapter-pgsql:** Keep nullability changes within verified column bounds ([fe1cd7a](https://github.com/oorabona/db-semantic-planner/commit/fe1cd7a595e1d67d33eae7c55ba908bb1df72697))
+* **core:** Reject duplicate batch output columns ([#1339](https://github.com/oorabona/db-semantic-planner/issues/1339)) ([cc0f504](https://github.com/oorabona/db-semantic-planner/commit/cc0f50434bb68b5c00e0d565cec47f7914f75d0f))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/core bumped to 9.4.1
+
 ## [11.1.0](https://github.com/oorabona/db-semantic-planner/compare/adapter-pgsql-v11.0.0...adapter-pgsql-v11.1.0) (2026-12-13)
 
 
