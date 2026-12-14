@@ -18,7 +18,7 @@ import {
 	inspectMutationRows,
 	isValueExpression,
 	leafKind,
-	resolveScanDefaultFilter,
+	resolveReportIncludes,
 	resolveSelectWhere,
 	resolveValueExpression,
 } from '@dbsp/core/internal';
@@ -1221,12 +1221,15 @@ export function compileNqlWriteSourcePolicy(
 	table: string,
 	deps: AdapterCompilerDeps,
 ): { predicate: Node; parameters: readonly unknown[] } | undefined {
-	const root = new RangeAllocator().bind(table, table);
-	const filter = resolveScanDefaultFilter(
-		deps.defaultFilters,
-		root,
+	const { defaultFilters } = deps;
+	if (!defaultFilters) return undefined;
+	const { execution } = resolveReportIncludes(
+		{ type: 'select', from: table },
+		[],
 		deps.model,
+		{ defaultFilters },
 	);
+	const filter = execution.where;
 	if (!filter) return undefined;
 	const ctx = mutationContext(deps, table, MAX_DEPTH_LIMIT);
 	const state = createCompilerState();

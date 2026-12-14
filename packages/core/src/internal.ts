@@ -115,7 +115,6 @@ export {
 } from './relational-read-plans.js';
 export {
 	resolveFromlessExpression,
-	resolveScanDefaultFilter,
 	resolveSelectWhere,
 	resolveValueExpression,
 } from './resolved-conditions.js';
