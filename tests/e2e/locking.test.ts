@@ -570,6 +570,7 @@ describe('E15 — Row-level locking', () => {
 
 	it('reports session expiry from a savepoint even if the outer callback handles it', async () => {
 		const pool = await getTestPool();
+		let callbackFinished = false;
 		const orm = createOrm({
 			schema: jobSchema,
 			adapter: createPgAdapter(pool),
@@ -587,6 +588,8 @@ describe('E15 — Row-level locking', () => {
 					{ idleInTransactionTimeoutMs: 100 },
 				),
 			).rejects.toBeInstanceOf(PgTransactionSessionTimeoutError);
+			await delay(400);
+			callbackFinished = true;
 			return 'handled';
 		});
 		await expect(expired).rejects.toMatchObject({
@@ -594,6 +597,7 @@ describe('E15 — Row-level locking', () => {
 			timeout: 'idle_in_transaction_session_timeout',
 			cause: { code: '25P03', severity: 'FATAL' },
 		});
+		expect(callbackFinished).toBe(false);
 		expect(
 			(
 				await pool.query(
@@ -616,21 +620,23 @@ describe('E15 — Row-level locking', () => {
 			skip();
 
 		const adapter = createPgAdapter(pool);
+		let inserted: { status: string }[] | undefined;
 		await expect(
 			adapter.transaction(
 				async (tx) => {
-					await tx.executeRaw(
-						`INSERT INTO "${SCHEMA}".jobs (status, priority) VALUES ('total-timeout', 1)`,
+					inserted = await tx.executeRaw<{ status: string }>(
+						`INSERT INTO "${SCHEMA}".jobs (status, priority) VALUES ('total-timeout', 1) RETURNING status`,
 					);
-					await tx.executeRaw('SELECT pg_sleep(0.5)');
+					await tx.executeRaw('SELECT pg_sleep(1)');
 				},
-				{ transactionTimeoutMs: 100 },
+				{ transactionTimeoutMs: 300 },
 			),
 		).rejects.toMatchObject({
 			name: 'PgTransactionSessionTimeoutError',
 			timeout: 'transaction_timeout',
 			cause: { code: '25P04', severity: 'FATAL' },
 		});
+		expect(inserted).toEqual([{ status: 'total-timeout' }]);
 		expect(
 			(
 				await pool.query(
@@ -639,6 +645,48 @@ describe('E15 — Row-level locking', () => {
 			).rows,
 		).toEqual([]);
 	});
+
+	it.for(['callback', 'savepoint'] as const)(
+		'keeps the active-query timeout when the %s observes the failure',
+		async (path, { skip }) => {
+			const pool = await getTestPool();
+			if (
+				Number(
+					(await pool.query('SHOW server_version_num')).rows[0]
+						.server_version_num,
+				) < 170000
+			)
+				skip();
+			const adapter = createPgAdapter(pool);
+			const observed = vi.fn<(error: unknown) => void>();
+			const expired = adapter.transaction(
+				async (outer) => {
+					try {
+						if (path === 'savepoint') {
+							await outer.transaction((inner) =>
+								inner.executeRaw('SELECT pg_sleep(1)'),
+							);
+						} else {
+							await outer.executeRaw('SELECT pg_sleep(1)');
+						}
+					} catch (error) {
+						observed(error);
+					}
+				},
+				{ transactionTimeoutMs: 200 },
+			);
+			const failure = await expired.catch((error: unknown) => error);
+			expect(failure).toBeInstanceOf(PgTransactionSessionTimeoutError);
+			expect(failure).toMatchObject({
+				timeout: 'transaction_timeout',
+				cause: { code: '25P04', severity: 'FATAL' },
+			});
+			await vi.waitFor(() => expect(observed).toHaveBeenCalledOnce());
+			const result = observed.mock.calls[0]?.[0];
+			if (path === 'savepoint') expect(result).toBe(failure);
+			else expect(result).toBe((failure as Error).cause);
+		},
+	);
 
 	it('AbortSignal destroys a pool-owned transaction blocked on a row lock', async () => {
 		const pool = await getTestPool();

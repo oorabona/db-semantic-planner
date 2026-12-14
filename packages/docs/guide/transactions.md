@@ -358,7 +358,7 @@ try {
 }
 ```
 
-The declaration is the point. dbsp does not inspect the object you handed it and guess whether it may open a transaction on it — a checked-out client belongs to whoever checked it out, and dbsp refuses rather than assume. On a borrowed client it also savepoints the statements *it* issues, so a dbsp failure does not poison a transaction that is yours.
+The declaration is the point. dbsp does not inspect the object you handed it and guess whether it may open a transaction on it — a checked-out client belongs to whoever checked it out, and dbsp refuses rather than assume. On a borrowed client it also savepoints the statements *it* issues, so statement errors can be recovered while the connection remains usable. If an opted-in timeout ends the session, pass the `PgTransactionSessionTimeoutError` to `client.release(error)` to evict the connection from the pool.
 
 ## What it cannot promise
 

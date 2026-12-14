@@ -34,6 +34,7 @@ import {
 	PgTransactionAbortedError,
 	PgTransactionAbortSignalError,
 	PgTransactionOptionsError,
+	PgTransactionSessionTimeoutError,
 	PgTransactionTimeoutError,
 } from '../index.js';
 import {
@@ -879,16 +880,31 @@ describe('PgAdapter.transaction — BEGIN/COMMIT success path', () => {
 			})),
 		);
 		const adapter = createPgAdapter(makePool({ rows: [] }, client));
-		await adapter.transaction(async (tx) => await tx.executeRaw('SELECT 1'), {
-			idleInTransactionTimeoutMs: 200,
-			transactionTimeoutMs: 300,
-		});
-
-		expect(queryCalls(client.query as ReturnType<typeof vi.fn>)).toEqual([
+		const beforeCallback = [
 			'BEGIN',
 			'SHOW server_version_num',
-			"SET LOCAL idle_in_transaction_session_timeout = '200ms'",
-			"SET LOCAL transaction_timeout = '300ms'",
+			"SET LOCAL lock_timeout = '20ms'",
+			"SET LOCAL statement_timeout = '40ms'",
+			"SET LOCAL idle_in_transaction_session_timeout = '1ms'",
+			"SET LOCAL transaction_timeout = '600000ms'",
+		];
+		await adapter.transaction(
+			async (tx) => {
+				expect(queryCalls(client.query as ReturnType<typeof vi.fn>)).toEqual(
+					beforeCallback,
+				);
+				return await tx.executeRaw('SELECT 1');
+			},
+			{
+				lockTimeoutMs: 20,
+				statementTimeoutMs: 40,
+				idleInTransactionTimeoutMs: 0,
+				transactionTimeoutMs: 600_001,
+			},
+		);
+
+		expect(queryCalls(client.query as ReturnType<typeof vi.fn>)).toEqual([
+			...beforeCallback,
 			'SELECT 1',
 			'COMMIT',
 		]);
@@ -937,6 +953,82 @@ describe('PgAdapter.transaction — BEGIN/COMMIT success path', () => {
 		).toBe(true);
 	});
 
+	it('retains the original localized idle timeout through the physical end of the session', async () => {
+		const client = Object.assign(new EventEmitter(), makeClient());
+		const adapter = createPgAdapter(makePool({ rows: [] }, client));
+		const driverError = Object.assign(
+			new Error('Server closed the idle transaction'),
+			{
+				code: '25P03',
+				severity: '致命错误',
+			},
+		);
+		const result = adapter.transaction(
+			async () => {
+				queueMicrotask(() => client.emit('error', driverError));
+				return new Promise<never>(() => undefined);
+			},
+			{ idleInTransactionTimeoutMs: 100 },
+		);
+		const error = await result.catch((failure: unknown) => failure);
+		expect(error).toBeInstanceOf(PgTransactionSessionTimeoutError);
+		expect((error as Error).cause).toBe(driverError);
+		expect(client.release).toHaveBeenCalledExactlyOnceWith(error);
+		expect(queryCalls(client.query as ReturnType<typeof vi.fn>)).toEqual([
+			'BEGIN',
+			"SET LOCAL idle_in_transaction_session_timeout = '100ms'",
+		]);
+		expect(client.listenerCount('error')).toBe(1);
+		client.emit('error', new Error('Connection terminated unexpectedly'));
+		client.emit('end');
+		expect(client.listenerCount('error')).toBe(0);
+	});
+
+	it('keeps a localized active-query timeout when the socket reports its closure', async () => {
+		const driverError = Object.assign(
+			new Error('Server ended the transaction'),
+			{
+				code: '25P04',
+				severity: '致命错误',
+			},
+		);
+		const closed = new Error('Connection terminated unexpectedly');
+		const observed = vi.fn<(error: unknown) => void>();
+		const client = Object.assign(
+			new EventEmitter(),
+			makeClient(async (sql) => {
+				if (sql === 'SELECT 1') {
+					setImmediate(() => {
+						client.emit('error', closed);
+						client.emit('end');
+					});
+					throw driverError;
+				}
+				return {
+					rows:
+						sql === 'SHOW server_version_num'
+							? [{ server_version_num: '170000' }]
+							: [],
+					rowCount: 0,
+				};
+			}),
+		);
+		const adapter = createPgAdapter(makePool({ rows: [] }, client));
+		const result = adapter.transaction(
+			async (tx) => {
+				await tx.executeRaw('SELECT 1').catch(observed);
+				return new Promise<never>(() => undefined);
+			},
+			{ transactionTimeoutMs: 200 },
+		);
+		const error = await result.catch((failure: unknown) => failure);
+		expect(error).toBeInstanceOf(PgTransactionSessionTimeoutError);
+		expect((error as Error).cause).toBe(driverError);
+		expect(observed.mock.calls).toEqual([[driverError]]);
+		expect(client.release).toHaveBeenCalledExactlyOnceWith(error);
+		expect(client.listenerCount('error')).toBe(0);
+	});
+
 	it('rejects invalid runtime transaction option values before SQL', async () => {
 		const invalidCases = [
 			{ options: { readOnly: 'true' }, message: 'readOnly' },
@@ -956,6 +1048,22 @@ describe('PgAdapter.transaction — BEGIN/COMMIT success path', () => {
 			},
 			{ options: { statementTimeoutMs: '5' }, message: 'statementTimeoutMs' },
 			{ options: { statementTimeoutMs: null }, message: 'statementTimeoutMs' },
+			{
+				options: { idleInTransactionTimeoutMs: Number.NaN },
+				message: 'idleInTransactionTimeoutMs',
+			},
+			{
+				options: { idleInTransactionTimeoutMs: '5' },
+				message: 'idleInTransactionTimeoutMs',
+			},
+			{
+				options: { transactionTimeoutMs: Infinity },
+				message: 'transactionTimeoutMs',
+			},
+			{
+				options: { transactionTimeoutMs: null },
+				message: 'transactionTimeoutMs',
+			},
 			{ options: { isolationLevel: 'bogus' }, message: 'isolationLevel' },
 			{ options: { signal: 'x' }, message: 'signal' },
 		] as const;

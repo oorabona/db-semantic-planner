@@ -1309,74 +1309,130 @@ function transactionTimeoutErrorOrOriginal(
 }
 
 const transactionTimeoutSupport = new WeakMap<PoolClient, boolean>();
-const expiredTransactionSessions = new WeakMap<
-	PoolClient,
-	PgTransactionSessionTimeoutError
->();
+const transactionSessions = new WeakMap<PoolClient, PgTransactionSession>();
 
-function classifyPgSessionTimeout(
+interface PgTransactionSession {
+	readonly expired: Promise<never>;
+	readonly reject: (error: PgTransactionSessionTimeoutError) => void;
+	readonly timeouts: Set<ResolvedPgsqlTransactionOptions>;
+	scopes: number;
+	failure?: PgTransactionSessionTimeoutError;
+	pendingFailure?: PgTransactionSessionTimeoutError;
+	stopListening?: () => void;
+}
+
+function pgSessionTimeoutError(
+	session: PgTransactionSession,
 	error: unknown,
-	options: ResolvedPgsqlTransactionOptions | undefined,
 ): PgTransactionSessionTimeoutError | undefined {
-	if (
-		typeof error !== 'object' ||
-		error === null ||
-		!('severity' in error) ||
-		error.severity !== 'FATAL'
-	)
-		return undefined;
-	if (
-		options?.idleInTransactionTimeoutMs !== undefined &&
-		isPgErrorWithCode(error, '25P03')
-	)
-		return new PgTransactionSessionTimeoutError(
-			error,
-			'idle_in_transaction_session_timeout',
-		);
-	if (
-		options?.transactionTimeoutMs !== undefined &&
-		isPgErrorWithCode(error, '25P04')
-	)
-		return new PgTransactionSessionTimeoutError(error, 'transaction_timeout');
+	const timeout = isPgErrorWithCode(error, '25P03')
+		? 'idle_in_transaction_session_timeout'
+		: isPgErrorWithCode(error, '25P04')
+			? 'transaction_timeout'
+			: undefined;
+	if (timeout === undefined) return undefined;
+	for (const options of session.timeouts) {
+		const configured =
+			timeout === 'transaction_timeout'
+				? options.transactionTimeoutMs
+				: options.idleInTransactionTimeoutMs;
+		if (configured !== undefined)
+			return new PgTransactionSessionTimeoutError(error, timeout);
+	}
 	return undefined;
 }
 
-function rememberPgSessionTimeout(
-	client: PoolClient,
-	options: ResolvedPgsqlTransactionOptions | undefined,
-	error: unknown,
-): PgTransactionSessionTimeoutError | undefined {
-	const observed = expiredTransactionSessions.get(client);
-	if (observed) return observed;
-	const timeout = classifyPgSessionTimeout(error, options);
-	if (timeout) expiredTransactionSessions.set(client, timeout);
-	return timeout;
-}
-
-function watchPgSessionTimeout(
-	client: PoolClient,
-	options: ResolvedPgsqlTransactionOptions | undefined,
-) {
-	if (
-		options?.idleInTransactionTimeoutMs === undefined &&
-		options?.transactionTimeoutMs === undefined
-	)
-		return undefined;
+function createPgTransactionSession(): PgTransactionSession {
 	let rejectTimeout!: (error: PgTransactionSessionTimeoutError) => void;
 	const expired = new Promise<never>((_, reject) => {
 		rejectTimeout = reject;
 	});
 	void expired.catch(() => undefined);
+	return { expired, reject: rejectTimeout, scopes: 0, timeouts: new Set() };
+}
+
+function expirePgTransactionSession(
+	session: PgTransactionSession,
+	failure: PgTransactionSessionTimeoutError,
+): void {
+	if (session.failure !== undefined) return;
+	session.failure = failure;
+	session.reject(failure);
+}
+
+function listenForPgSessionExpiry(
+	client: PoolClient,
+	session: PgTransactionSession,
+): () => void {
 	const onError = (error: Error) => {
-		const timeout = rememberPgSessionTimeout(client, options, error);
-		if (timeout) rejectTimeout(timeout);
+		const timeout =
+			pgSessionTimeoutError(session, error) ?? session.pendingFailure;
+		if (timeout) expirePgTransactionSession(session, timeout);
 	};
-	// node-postgres emits a session-ending error when there is no active query.
+	const stop = () => {
+		client.removeListener('error', onError);
+		client.removeListener('end', onEnd);
+		delete session.stopListening;
+	};
+	const onEnd = () => {
+		if (session.pendingFailure)
+			expirePgTransactionSession(session, session.pendingFailure);
+		stop();
+	};
 	client.on('error', onError);
+	client.once('end', onEnd);
+	return stop;
+}
+
+function watchPgTransactionSession(
+	client: PoolClient,
+	options: ResolvedPgsqlTransactionOptions | undefined,
+) {
+	const session =
+		transactionSessions.get(client) ?? createPgTransactionSession();
+	transactionSessions.set(client, session);
+	session.scopes++;
+	if (
+		options?.idleInTransactionTimeoutMs !== undefined ||
+		options?.transactionTimeoutMs !== undefined
+	) {
+		session.timeouts.add(options);
+		session.stopListening ??= listenForPgSessionExpiry(client, session);
+	}
 	return {
-		expired,
-		dispose: () => client.removeListener('error', onError),
+		session,
+		dispose: () => {
+			if (options !== undefined) session.timeouts.delete(options);
+			session.scopes--;
+			// pg can emit a second error before the end event on a failed connection.
+			if (session.scopes === 0 && session.failure === undefined) {
+				session.stopListening?.();
+				transactionSessions.delete(client);
+			}
+		},
 	};
+}
+
+async function runPgTransactionBody<T>(
+	session: PgTransactionSession,
+	body: () => Promise<T>,
+): Promise<T> {
+	if (session.failure) throw session.failure;
+	const result = await Promise.race([body(), session.expired]);
+	if (session.failure) throw session.failure;
+	return result;
+}
+
+function notePgTransactionQueryError(client: PoolClient, error: unknown): void {
+	const session = transactionSessions.get(client);
+	if (!session || session.failure) return;
+	const timeout = pgSessionTimeoutError(session, error);
+	if (!timeout) return;
+	const severity = (error as { readonly severity?: string }).severity;
+	if (severity === 'FATAL') expirePgTransactionSession(session, timeout);
+	// PostgreSQL localizes severity. Keep the error until the driver
+	// confirms that the connection ended or receives a successful result.
+	else if (severity !== 'ERROR') session.pendingFailure = timeout;
 }
 
 function nextSavepointName(): string {
@@ -5751,8 +5807,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					options,
 				);
 			}
-			releaseScope({ error });
-			throw error;
+			const failure = transactionSessions.get(client)?.failure ?? error;
+			releaseScope({ error: failure });
+			throw failure;
 		}
 		scopeState.streamFailureRecovery = async () => {
 			const rolledBack = await this.rollbackSavepoint(
@@ -5764,7 +5821,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			savepointRolledBackBeforeClose ||= rolledBack;
 		};
 
-		const sessionTimeout = watchPgSessionTimeout(client, options);
+		const sessionTimeout = watchPgTransactionSession(client, options);
 		try {
 			let result: T;
 			let timeoutSnapshot: PgsqlTransactionTimeoutSnapshot = [];
@@ -5776,17 +5833,14 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					scopeState,
 					options,
 				);
-				const body = fn(txAdapter);
-				result = await (sessionTimeout === undefined
-					? body
-					: Promise.race([body, sessionTimeout.expired]));
-				const expired = expiredTransactionSessions.get(client);
-				if (expired) throw expired;
+				result = await runPgTransactionBody(sessionTimeout.session, () =>
+					fn(txAdapter),
+				);
 				this.closeScopeAndAssertChildren(scopeState);
 				await this.drainScopeWork(scopeState);
 				this.throwIfScopePoisoned(scopeState);
 			} catch (error) {
-				const fatal = rememberPgSessionTimeout(client, options, error);
+				const fatal = sessionTimeout.session.failure;
 				if (fatal) {
 					this.closeScope(scopeState);
 					scopeFailure = { error: fatal };
@@ -5828,7 +5882,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					cleanupErr = error;
 				}
 				if (cleanupErr !== undefined) {
-					const expired = rememberPgSessionTimeout(client, options, cleanupErr);
+					const expired = sessionTimeout.session.failure;
 					if (expired) {
 						scopeFailure = { error: expired };
 						throw expired;
@@ -5890,7 +5944,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						timeoutSnapshot,
 					);
 				} catch (restoreErr) {
-					const expired = rememberPgSessionTimeout(client, options, restoreErr);
+					const expired = sessionTimeout.session.failure;
 					if (expired) throw expired;
 					const cleanupFailure =
 						await this.rollbackSavepointAfterReleaseFailure(
@@ -5914,7 +5968,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					},
 				);
 			} catch (releaseErr) {
-				const expired = rememberPgSessionTimeout(client, options, releaseErr);
+				const expired = sessionTimeout.session.failure;
 				if (expired) {
 					scopeFailure = { error: expired };
 					throw expired;
@@ -5932,7 +5986,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			}
 			return result;
 		} finally {
-			sessionTimeout?.dispose();
+			sessionTimeout.dispose();
 			releaseScope(scopeFailure);
 		}
 	}
@@ -6052,7 +6106,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		let scopeState: DbspScopeState | undefined;
 		let scopeFailure: DbspScopeFailure | undefined;
 		let transactionRolledBackBeforeClose = false;
-		const sessionTimeout = watchPgSessionTimeout(client, options);
+		const sessionTimeout = watchPgTransactionSession(client, options);
 		try {
 			scopeToken = createScopeToken();
 			scopeState = createScopeState(this.scopeState?.statementLock);
@@ -6091,12 +6145,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				scopeState,
 				successAction === 'rollback',
 			);
-			const body = fn(txAdapter);
-			const result = await (sessionTimeout === undefined
-				? body
-				: Promise.race([body, sessionTimeout.expired]));
-			const expired = expiredTransactionSessions.get(client);
-			if (expired) throw expired;
+			const result = await runPgTransactionBody(sessionTimeout.session, () =>
+				fn(txAdapter),
+			);
 			this.closeScopeAndAssertChildren(scopeState);
 			await this.drainScopeWork(scopeState);
 			this.throwIfScopePoisoned(scopeState);
@@ -6130,7 +6181,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			this.assertCommitSucceeded(commitResult);
 			return result;
 		} catch (error) {
-			const fatal = rememberPgSessionTimeout(client, options, error);
+			const fatal = sessionTimeout.session.failure;
 			if (fatal) {
 				this.closeScope(scopeState);
 				scopeFailure = { error: fatal };
@@ -6149,11 +6200,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				try {
 					await this.rollbackTransactionIfOpen(client, scopeToken, scopeState);
 				} catch (rollbackErr) {
-					const expired = rememberPgSessionTimeout(
-						client,
-						options,
-						rollbackErr,
-					);
+					const expired = sessionTimeout.session.failure;
 					if (expired) {
 						scopeFailure = { error: expired };
 						throw expired;
@@ -6180,7 +6227,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			scopeFailure = { error: transactionError };
 			throw transactionError;
 		} finally {
-			sessionTimeout?.dispose();
+			sessionTimeout.dispose();
 			if (releaseScope === undefined) {
 				if (scopeFailure !== undefined) {
 					childObserver?.release(scopeFailure);
@@ -6192,7 +6239,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	}
 
 	private releaseClient(client: PoolClient, error?: Error | boolean): void {
-		error ??= expiredTransactionSessions.get(client);
+		error ??= transactionSessions.get(client)?.failure;
 		if (
 			error === undefined &&
 			!hasPreparedStatementQuarantine(client) &&
@@ -7148,9 +7195,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		options: StatementExecutionOptions,
 		allowedScopeToken: DbspScopeToken | undefined,
 	): Promise<QueryResult<T>> {
-		if (isPoolClientLike(executor)) {
+		const client = isPoolClientLike(executor) ? executor : undefined;
+		if (client) {
 			this.assertCanUseClient(
-				executor,
+				client,
 				allowedScopeToken,
 				options.allowAncestorScopeToken ?? false,
 				options.allowClosingScope ?? false,
@@ -7168,6 +7216,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				options.prepareEligible ?? false,
 				this.ownsSerializedClientForPreparedStatementReplay(executor),
 			);
+			if (client) {
+				const session = transactionSessions.get(client);
+				if (session?.pendingFailure) delete session.pendingFailure;
+			}
 			if (options.inspectTransactionControl !== false) {
 				await this.assertNoTransactionControlCommand(
 					executor,
@@ -7183,13 +7235,14 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			result = lastQueryResult(rawResult);
 		} catch (error) {
 			pendingError = error;
+			if (client) notePgTransactionQueryError(client, error);
 			if (
-				isPoolClientLike(executor) &&
+				client &&
 				options.inspectTransactionControl !== false &&
 				options.allowPoisonedScope !== true
 			) {
 				this.poisonClientScope(
-					executor,
+					client,
 					allowedScopeToken,
 					new PgTransactionAbortedError(error),
 				);
