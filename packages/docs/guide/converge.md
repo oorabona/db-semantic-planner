@@ -139,8 +139,8 @@ uses must already exist. An enum's declared name is its physical PostgreSQL type
   chain. It refuses inherited `NOT NULL` constraints, changes that would reach descendant tables,
   and columns whose type is owned by an application step. A legacy adoption record without
   attribute positions can establish ownership only for columns within the recorded column count.
-  If a before-DDL application step creates a descendant, that step stays committed and the
-  generated `DROP NOT NULL` is refused.
+  If a before-DDL application step creates a descendant that the relaxation would affect,
+  that step stays committed and the generated `DROP NOT NULL` is refused.
 
 The tables a call creates and every change on them commit in one transaction: if one of them fails,
 none of them remains and the next call starts again from absent tables. A sequence created by the

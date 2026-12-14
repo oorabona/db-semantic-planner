@@ -27,6 +27,7 @@ import {
 } from '@dbsp/adapter-pgsql/internal';
 import { resetLogger, setLogger } from '@dbsp/core';
 import {
+	canonicalJsonDigest,
 	mintDurablyLoadedRun,
 	projectLedgerChain,
 	semanticArtifactId,
@@ -629,7 +630,8 @@ describe('convergePg', () => {
 		const derivedType = 'nonnullable_integer_derived';
 		await pool.query(
 			`CREATE DOMAIN "${typesSchema}"."${requiredType}" AS integer NOT NULL;
-			 CREATE DOMAIN "${typesSchema}"."${derivedType}" AS "${typesSchema}"."${requiredType}"`,
+			 CREATE DOMAIN "${typesSchema}"."nonnullable_intermediate" AS "${typesSchema}"."${requiredType}";
+			 CREATE DOMAIN "${typesSchema}"."${derivedType}" AS "${typesSchema}"."nonnullable_intermediate"`,
 		);
 		const columns: TableIR['columns'] = [
 			{ name: 'id', type: 'integer', nullable: false },
@@ -656,6 +658,14 @@ describe('convergePg', () => {
 				type: 'integer',
 				nullable: false,
 				originalDbType: derivedType,
+				originalDbTypeSchema: typesSchema,
+			},
+			{
+				name: 'domain_note',
+				type: 'integer',
+				nullable: false,
+				default: 1,
+				originalDbType: domain,
 				originalDbTypeSchema: typesSchema,
 			},
 			{
@@ -821,15 +831,18 @@ describe('convergePg', () => {
 					'converge refuses change alter_column_nullable while an application step owns the column type',
 				changes: [change('note')],
 			};
-			await expect(
-				convergePhysicalPg(observedPool, ownedType, {
-					mode: 'check',
-					steps: [typeOwner],
-				}),
-			).rejects.toMatchObject(ownerRefused);
-			await expect(
-				convergePhysicalPg(observedPool, ownedType, { steps: [typeOwner] }),
-			).rejects.toMatchObject(ownerRefused);
+			for (const phase of [
+				'before-generated-ddl',
+				'after-generated-ddl',
+			] as const) {
+				const steps = [{ ...typeOwner, phase }];
+				await expect(
+					convergePhysicalPg(observedPool, ownedType, { mode: 'check', steps }),
+				).rejects.toMatchObject(ownerRefused);
+				await expect(
+					convergePhysicalPg(observedPool, ownedType, { steps }),
+				).rejects.toMatchObject(ownerRefused);
+			}
 			expect(inspectType).not.toHaveBeenCalled();
 
 			await assertRefused(
@@ -953,14 +966,40 @@ describe('convergePg', () => {
 			);
 			const withOutside: TableIR['columns'] = [
 				...columns,
-				{ name: 'outside', type: 'integer', nullable: true, default: 99 },
+				{ name: 'outside', type: 'integer', nullable: false, default: 99 },
 			];
 			await assertRefused(
 				scopedModel(['note', 'outside'], withOutside),
 				unrecorded('outside'),
 			);
 			await expect(catalog('outside')).resolves.toMatchObject({ rows: before });
-			expect(alters()).toEqual([ddl]);
+			const otherOwner = {
+				...typeOwner,
+				id: 'unrelated_type_owner',
+				owns: { columnTypes: [{ table, column: 'required_value' }] },
+				inspect: async () => 'healthy' as const,
+				apply: vi.fn(),
+			};
+			await expect(
+				convergePhysicalPg(
+					observedPool,
+					scopedModel(['note', 'domain_note'], withOutside),
+					{ steps: [otherOwner] },
+				),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['alter_column_nullable'],
+			});
+			expect(otherOwner.apply).not.toHaveBeenCalled();
+			await expect(
+				pool.query(
+					`UPDATE ${target} SET domain_note = NULL WHERE id = 2 RETURNING domain_note`,
+				),
+			).resolves.toMatchObject({ rows: [{ domain_note: null }] });
+			expect(alters()).toEqual([
+				ddl,
+				`ALTER TABLE ${target} ALTER COLUMN "domain_note" DROP NOT NULL;`,
+			]);
 			expect(timeouts).toEqual(['5s']);
 		} finally {
 			await observedPool.end();
@@ -990,6 +1029,7 @@ describe('convergePg', () => {
 		const partitionParent = 'nullable_partition_parent';
 		const partition = 'nullable_partition_leaf';
 		const adopted = 'nullable_adopted_items';
+		const legacy = 'nullable_legacy_adoption';
 		const reverseOrder = (name: string, relaxed?: string): TableIR => {
 			const definition = table(name, relaxed);
 			return { ...definition, columns: [...definition.columns].reverse() };
@@ -997,6 +1037,8 @@ describe('convergePg', () => {
 		await pool.query(`
 			CREATE TABLE "${schema}"."${adopted}" (discarded integer, id integer NOT NULL, local integer NOT NULL);
 			ALTER TABLE "${schema}"."${adopted}" DROP COLUMN discarded;
+			CREATE TABLE "${schema}"."${legacy}" (discarded integer, id integer NOT NULL, local integer NOT NULL);
+			ALTER TABLE "${schema}"."${legacy}" DROP COLUMN discarded;
 			CREATE TABLE "${schema}"."${ordinaryParent}" (id integer NOT NULL, local integer NOT NULL);
 			CREATE TABLE "${schema}"."${ordinaryChild}" () INHERITS ("${schema}"."${ordinaryParent}");
 			CREATE TABLE "${schema}"."${partitionParent}" (id integer NOT NULL, local integer) PARTITION BY RANGE (id);
@@ -1011,12 +1053,65 @@ describe('convergePg', () => {
 					table(ordinaryChild),
 					table(partition),
 					reverseOrder(adopted),
+					table(legacy),
 				]),
 				{ schema },
 			),
 		).resolves.toEqual({
 			kind: 'applied',
-			applied: ['adopt_table', 'adopt_table', 'adopt_table', 'adopt_table'],
+			applied: [
+				'adopt_table',
+				'adopt_table',
+				'adopt_table',
+				'adopt_table',
+				'adopt_table',
+			],
+		});
+		const databaseId = await database();
+		const adoptionObservation = async (name: string) => {
+			const chain = await readPgLedgerAddressChain(
+				pool,
+				{ scope: 'schema', schema },
+				address(databaseId, 'table', name),
+			);
+			expect(chain.terminalMember?.eventKind).toBe('adopt');
+			return chain.terminalMember!.observed!;
+		};
+		const observed = await adoptionObservation(adopted);
+		expect(observed.value).toMatchObject({
+			kind: 'table',
+			name: adopted,
+			columnPositions: [
+				{ name: 'id', position: 2 },
+				{ name: 'local', position: 3 },
+			],
+		});
+		expect(observed.digest).toBe(canonicalJsonDigest(observed.value));
+		const { columnPositions: _columnPositions, ...legacyValue } = (
+			await adoptionObservation(legacy)
+		).value as Record<string, unknown>;
+		await rewriteLedger(
+			schema,
+			"UPDATE $EVENT SET observed = $1, observed_digest = $2 WHERE address_kind = 'table' AND address_name = $3 AND event_kind = 'adopt'",
+			[legacyValue, canonicalJsonDigest(legacyValue), legacy],
+		);
+		await expect(
+			convergePg(pool, model([table(legacy, 'local')]), {
+				schema,
+				mode: 'check',
+			}),
+		).rejects.toMatchObject({
+			name: 'PgConvergeRefusalError',
+			refusal: 'unmanaged-object',
+			changes: [
+				{ kind: 'alter_column_nullable', table: legacy, column: 'local' },
+			],
+		});
+		await expect(
+			convergePg(pool, model([table(legacy, 'id')]), { schema }),
+		).resolves.toEqual({
+			kind: 'applied',
+			applied: ['alter_column_nullable'],
 		});
 		for (const name of [ordinaryParent, ordinaryChild, partition]) {
 			await expect(
@@ -1094,7 +1189,6 @@ describe('convergePg', () => {
 				{ column_name: 'local', is_nullable: 'YES' },
 			],
 		});
-		const databaseId = await database();
 		await expect(
 			releasePgManagedAddress({
 				executor: pool,

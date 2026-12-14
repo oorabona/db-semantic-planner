@@ -575,6 +575,13 @@ describe('dbsp migrate outcomes', () => {
 			.mockImplementation(() => true);
 		migrateCommand.outputHelp();
 		const help = write.mock.calls.map(([text]) => String(text)).join('');
+		const singleLineHelp = help.replace(/\s+/g, ' ');
+		expect(singleLineHelp).toContain(
+			'drops NOT NULL on eligible managed columns',
+		);
+		expect(singleLineHelp).toContain(
+			'applied (0): admitted changes, adoptions, or index operations applied',
+		);
 		expect(help).toContain('--external-index <model-table:index>');
 		expect(help).toMatch(/the table\s+is the model name/);
 		expect(help).toContain(

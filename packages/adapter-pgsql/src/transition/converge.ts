@@ -2446,10 +2446,10 @@ export function physicalConvergeOptions(
 }
 
 /**
- * Converges only startup-safe PostgreSQL additions: it creates tables and
+ * Converges startup-safe PostgreSQL changes. It creates tables and
  * sequences, adds nullable columns without defaults and NOT NULL columns with
  * boolean, finite-number, or non-function-like string literal defaults of a
- * a PostgreSQL built-in base type or an enum to managed tables, and creates
+ * PostgreSQL built-in base type or an enum to managed tables, and creates
  * CHECK constraints when their table is created by this same run. It creates
  * an index on a created table, and on an existing managed table only under
  * `existingTableIndexes: 'build-in-transaction'`. It adds a foreign key on a
