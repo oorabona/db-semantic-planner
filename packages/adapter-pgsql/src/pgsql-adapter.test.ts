@@ -5,8 +5,25 @@ import { plan as nativePlan, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
  * Tests adapter interface implementation without database connection.
  */
 
-import { createOrm, type PlanReport, ref, schema } from '@dbsp/core';
-import { supportsExecution } from '@dbsp/core/internal';
+import {
+	and,
+	any,
+	createOrm,
+	eq,
+	isNull,
+	ModelIRImpl,
+	neq,
+	or,
+	type PlanReport,
+	ref,
+	relationColumn,
+	schema,
+} from '@dbsp/core';
+import {
+	chargedReadEntry,
+	observeCompileCache,
+	supportsExecution,
+} from '@dbsp/core/internal';
 import {
 	projectionlessCompiledQuery,
 	rebuildCompiledQuery,
@@ -39,6 +56,790 @@ function createMockPool(): Pool {
 	} as unknown as Pool;
 }
 
+const cacheSchema = schema({
+	files: {
+		id: { type: 'integer', primaryKey: true },
+		project_id: 'integer',
+		path: 'text',
+		language: 'text',
+		hash: 'text',
+		line_count: 'integer',
+		size: 'integer',
+		mtime_ns: { type: 'bigint', js: 'bigint' },
+		ctime_ns: { type: 'bigint', js: 'bigint' },
+		status: 'text',
+		skip_reason: 'text',
+		dirty_at: 'text',
+		parser_model_version: 'text',
+		classified_max_file_size: 'integer',
+	},
+	symbols: {
+		id: { type: 'integer', primaryKey: true },
+		file_id: ref('files', { as: 'file' }),
+		parent_id: 'integer',
+		kind: 'text',
+		name: 'text',
+		signature: 'text',
+		start_line: 'integer',
+		end_line: 'integer',
+		start_col: 'integer',
+		end_col: 'integer',
+		body_hash: 'text',
+		parameters_hash: 'text',
+		doc_comment: 'text',
+		type_annotation: 'text',
+		exported: 'boolean',
+		is_async: 'boolean',
+		name_searchable: 'text',
+		doc_searchable: 'text',
+		llm_description: 'text',
+		description_stale: 'boolean',
+	},
+	calls: {
+		id: { type: 'integer', primaryKey: true },
+		caller_id: ref('symbols', { as: 'caller' }),
+		caller_file_id: ref('files', { as: 'callerFile' }),
+		callee_id: 'integer',
+		call_line: 'integer',
+		edge_type: 'text',
+		reference_kind: 'text',
+	},
+});
+
+function captureReadFixture(rows: Record<string, unknown>[] = []) {
+	const pool = createMockPool();
+	vi.mocked(pool.query).mockResolvedValue({
+		rows,
+		rowCount: rows.length,
+		command: 'SELECT',
+		fields: [],
+		oid: 0,
+	} as unknown as Awaited<ReturnType<Pool['query']>>);
+	const adapter = new PgAdapter(pool, { model: cacheSchema.model });
+	const orm = createOrm({ schema: cacheSchema, adapter });
+	return { orm, pool, adapter };
+}
+
+function hitCounters() {
+	const stats = observeCompileCache();
+	const before = { ...stats };
+	return () => {
+		const controls = process.env.DBSP_COMPILE_CACHE_RECEIPTS ? 1 : 0;
+		expect(stats.hits - before.hits).toBe(1);
+		expect(stats.plans - before.plans).toBe(controls);
+		expect(stats.compiles - before.compiles).toBe(controls);
+		expect(stats.templates - before.templates).toBe(0);
+	};
+}
+
+describe('owned compiled reads', () => {
+	it('a hit restores a truncated label to its logical key', async () => {
+		const column =
+			'extremelyLongCamelCaseColumnNameThatExceedsPostgresqlIdentifierLimitByFar';
+		const db = schema({
+			records: { id: { type: 'integer', primaryKey: true }, [column]: 'text' },
+		});
+		const pool = createMockPool();
+		vi.mocked(pool.query).mockResolvedValue({
+			rows: [
+				{
+					extremely_long_camel_case_column_name_that_exceeds_postgresql_i:
+						'value',
+				},
+			],
+			rowCount: 1,
+		} as unknown as Awaited<ReturnType<Pool['query']>>);
+		const orm = createOrm({
+			schema: db,
+			adapter: createPgAdapter(pool, {
+				model: db.model,
+				dbCasing: 'snake_case',
+			}),
+		});
+		const read = (id: number) =>
+			orm.select('records').columns([column]).where(eq('id', id)).all();
+		for (const id of [1, 2])
+			expect(await read(id)).toEqual([{ [column]: 'value' }]);
+		const assertHit = hitCounters();
+		expect(await read(3)).toEqual([{ [column]: 'value' }]);
+		assertHit();
+		expect(pool.query).toHaveBeenLastCalledWith(
+			'SELECT records.extremely_long_camel_case_column_name_that_exceeds_postgresql_i FROM records WHERE records.id = $1',
+			[3],
+		);
+	});
+
+	it('reuses the impact walk layer read', async () => {
+		const { orm, pool } = captureReadFixture();
+		const sql =
+			'SELECT DISTINCT calls.caller_id FROM calls JOIN files AS "callerFile" ON calls.caller_file_id = "callerFile".id WHERE calls.callee_id = ANY (CAST($1 AS int4[])) AND "callerFile".project_id = $2';
+		const result = (row: { caller_id: number }) =>
+			({ rows: [row], rowCount: 1 }) as unknown as Awaited<
+				ReturnType<Pool['query']>
+			>;
+		vi.mocked(pool.query)
+			.mockResolvedValueOnce(result({ caller_id: 8 }))
+			.mockResolvedValueOnce(result({ caller_id: 12 }));
+		const stats = observeCompileCache();
+		const hits = stats.hits;
+		let layer = [3];
+		for (let depth = 1; depth <= 3 && layer.length; depth++) {
+			const rows = await orm
+				.select('calls')
+				.join('callerFile')
+				.where(and(any('callee_id', layer), eq('callerFile.project_id', 7)))
+				.columns(['caller_id'])
+				.distinct()
+				.all();
+			layer = rows.map((row) => {
+				if (typeof row.caller_id !== 'number')
+					throw new Error('Expected a numeric caller ID');
+				return row.caller_id;
+			});
+		}
+		expect(vi.mocked(pool.query).mock.calls).toEqual([
+			[sql, [[3], 7]],
+			[sql, [[8], 7]],
+			[sql, [[12], 7]],
+		]);
+		expect(stats.hits - hits).toBe(1);
+	});
+	it('reuses slots across value classes and keeps literal query settings in the key', async () => {
+		const { orm, pool } = captureReadFixture();
+		const read = (
+			project: unknown,
+			path: unknown,
+			nulls: 'first' | 'last' = 'first',
+		) =>
+			orm
+				.select('files')
+				.columns(['id'])
+				.where(and(eq('project_id', project), eq('path', path)))
+				.orderBy([{ column: 'path', direction: 'asc', nulls }])
+				.limit(1)
+				.offset(5);
+		await read(1, 'one').all();
+		await read(2, 2).all();
+		const query =
+			'SELECT files.id FROM files WHERE files.project_id = $1 AND files.path = $2 ORDER BY files.path ASC NULLS FIRST LIMIT 1 OFFSET 5';
+		for (const [project, path] of [
+			['7', 'next'],
+			[2, 7n],
+			[-0, 0],
+			[NaN, 0.125],
+		]) {
+			const assertHit = hitCounters();
+			await read(project, path).all();
+			assertHit();
+			expect(pool.query).toHaveBeenLastCalledWith(query, [project, path]);
+			const [, values] = vi.mocked(pool.query).mock.lastCall as unknown as [
+				string,
+				unknown[],
+			];
+			expect(Object.is(values[0], project)).toBe(true);
+			expect(Object.is(values[1], path)).toBe(true);
+		}
+		await read(1, null).all();
+		expect(pool.query).toHaveBeenLastCalledWith(
+			'SELECT files.id FROM files WHERE files.project_id = $1 AND files.path IS NULL ORDER BY files.path ASC NULLS FIRST LIMIT 1 OFFSET 5',
+			[1],
+		);
+		await read(1, 'another').limit(2).all();
+		expect(pool.query).toHaveBeenLastCalledWith(
+			'SELECT files.id FROM files WHERE files.project_id = $1 AND files.path = $2 ORDER BY files.path ASC NULLS FIRST LIMIT 2 OFFSET 5',
+			[1, 'another'],
+		);
+		await read(1, 'another').offset(6).all();
+		expect(pool.query).toHaveBeenLastCalledWith(
+			'SELECT files.id FROM files WHERE files.project_id = $1 AND files.path = $2 ORDER BY files.path ASC NULLS FIRST LIMIT 1 OFFSET 6',
+			[1, 'another'],
+		);
+		await read(1, 'another', 'last').all();
+		expect(pool.query).toHaveBeenLastCalledWith(
+			'SELECT files.id FROM files WHERE files.project_id = $1 AND files.path = $2 ORDER BY files.path ASC NULLS LAST LIMIT 1 OFFSET 5',
+			[1, 'another'],
+		);
+	});
+
+	it('does not visit the cache for decorated, sparse or accessor-backed any arrays', async () => {
+		const { orm, pool } = captureReadFixture();
+		const read = (values: unknown[]) =>
+			orm
+				.select('files')
+				.columns(['id'])
+				.where({ kind: 'any', field: 'id', values });
+		await read([1]).all();
+		await read([1]).all();
+		const variant = Object.assign([1], { kind: 'param', value: [2] });
+		await read(variant).all();
+		expect(pool.query).toHaveBeenLastCalledWith(
+			'SELECT files.id FROM files WHERE files.id = ANY (CAST($1 AS int4[]))',
+			[[2]],
+		);
+		expect(read(variant).dump().meta?.compileCache).toEqual({
+			state: 'bypassed',
+			reason: 'construct',
+		});
+		const sparse = new Array(1);
+		expect(read(sparse).dump().meta?.compileCache).toEqual({
+			state: 'bypassed',
+			reason: 'construct',
+		});
+		let getterReads = 0;
+		const accessor = [1];
+		Object.defineProperty(accessor, 0, {
+			get() {
+				getterReads++;
+				return 6;
+			},
+		});
+		const fresh = createOrm({
+			schema: cacheSchema,
+			adapter: new PgAdapter(pool, { model: cacheSchema.model }),
+			compileCache: false,
+		});
+		const freshDump = fresh
+			.select('files')
+			.columns(['id'])
+			.where({ kind: 'any', field: 'id', values: accessor })
+			.dump();
+		const expectedReads = getterReads;
+		getterReads = 0;
+		const dump = read(accessor).dump();
+		expect(dump.sql).toBe(freshDump.sql);
+		expect(getterReads).toBe(expectedReads);
+		expect(dump.meta?.compileCache).toEqual({
+			state: 'bypassed',
+			reason: 'construct',
+		});
+	});
+	it('shares a detached model by identity and keeps each composed read plan', () => {
+		const tables = schema({
+			posts: {
+				id: { type: 'integer', primaryKey: true },
+				author_id: 'integer',
+				backup_author_id: 'integer',
+			},
+			authors: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+		}).model.tables;
+		const foreignKey = ['author_id'];
+		const buildModel = (key: string[]) =>
+			new ModelIRImpl(
+				new Map(tables),
+				new Map([
+					[
+						'posts.author',
+						{
+							name: 'author',
+							type: 'belongsTo',
+							source: 'posts',
+							target: 'authors',
+							cardinality: 'one',
+							optionality: 'required',
+							includeStrategy: 'auto',
+							joinDefault: 'auto',
+							foreignKey: key,
+						},
+					],
+				]),
+			);
+		const source = buildModel(foreignKey);
+		const counts = observeCompileCache();
+		const before = counts.captures;
+		const adapter = new PgAdapter(undefined, { model: source });
+		const first = createOrm({ model: source, adapter });
+		const read = (orm: typeof first) =>
+			orm.select('posts').join('author').columns(['id']);
+		const left =
+			'SELECT posts.id FROM posts JOIN authors AS author ON posts.author_id = author.id';
+		const right =
+			'SELECT posts.id FROM posts JOIN authors AS author ON posts.backup_author_id = author.id';
+		foreignKey[0] = 'backup_author_id';
+		const otherRoot = createOrm({
+			model: source,
+			adapter: new PgAdapter(undefined, { model: source }),
+		});
+		expect(counts.captures - before).toBe(1);
+		expect(read(first).dump()).toMatchObject({ sql: left, params: [] });
+		expect(read(otherRoot).dump()).toMatchObject({ sql: left, params: [] });
+		const snapshot = (read(first) as unknown as { ctx: { model: ModelIRImpl } })
+			.ctx.model;
+		expect(Reflect.ownKeys(snapshot.tables)).toEqual([]);
+		expect(Reflect.ownKeys(snapshot.externalTables)).toEqual([]);
+		expect(() =>
+			Map.prototype.set.call(snapshot.tables, 'escaped', null),
+		).toThrow(TypeError);
+		expect(() =>
+			Map.prototype.set.call(snapshot.tables.valueOf(), 'escaped', null),
+		).toThrow(TypeError);
+		expect(() =>
+			Set.prototype.add.call(snapshot.externalTables.valueOf(), 'escaped'),
+		).toThrow(TypeError);
+		snapshot.tables.forEach((_table, _name, collection) => {
+			expect(collection).toBe(snapshot.tables);
+		});
+		expect(snapshot.getRelation('posts.author')?.foreignKey).toEqual([
+			'author_id',
+		]);
+		const rightModel = buildModel(foreignKey);
+		const capturedRight = createOrm({
+			model: rightModel,
+			adapter: new PgAdapter(undefined, { model: rightModel }),
+		});
+		const rightAdapter = new PgAdapter(undefined, { model: rightModel });
+		vi.spyOn(rightAdapter, 'compile');
+		const liveRight = createOrm({ model: rightModel, adapter: rightAdapter });
+		expect(read(liveRight).dump().meta?.compileCache).toEqual({
+			state: 'bypassed',
+			reason: 'adapter',
+		});
+		const replacement = vi
+			.spyOn(adapter, 'compileSetOperation')
+			.mockImplementation(() => {
+				throw new Error('live set compiler');
+			});
+		for (const other of [capturedRight, liveRight]) {
+			expect(read(first).unionAll(read(other)).dump()).toMatchObject({
+				sql: `${left} UNION ALL ${right}`,
+				params: [],
+			});
+		}
+		expect(replacement).not.toHaveBeenCalled();
+	});
+
+	it('keeps DDL declaration resolution on the adapter model', async () => {
+		const db = schema({
+			things: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+		});
+		const ddl = schema({
+			things: { id: { type: 'integer', primaryKey: true }, alternate: 'text' },
+		});
+		const pool = createMockPool();
+		const orm = createOrm({
+			schema: db,
+			adapter: createPgAdapter(pool, { model: ddl.model }),
+		});
+		expect(orm.select('things').columns(['name']).dump()).toMatchObject({
+			sql: 'SELECT things.name FROM things',
+			params: [],
+		});
+		await expect(
+			orm.tables.things.indexes.create({ name: 'by_name', columns: ['name'] }),
+		).rejects.toThrow(
+			'Declared column "things.name" is missing from the physical inventory',
+		);
+		expect(pool.query).not.toHaveBeenCalled();
+	});
+
+	it('counts SQL, bindings and metadata toward the total byte limit', async () => {
+		expect(
+			chargedReadEntry('key', {
+				sql: 'SELECT $1',
+				parameterCount: 1,
+				positions: [[0]],
+				columnMetadata: [['out', { table: 't', column: 'c', js: 'bigint' }]],
+				outputKeyMap: [['out', 'logical']],
+			}),
+		).toBe(362);
+		const pool = createMockPool();
+		vi.mocked(pool.query).mockResolvedValue({
+			rows: [],
+			rowCount: 0,
+		} as unknown as Awaited<ReturnType<Pool['query']>>);
+		const fixed = {
+			schema: cacheSchema,
+			adapter: new PgAdapter(pool, { model: cacheSchema.model }),
+		};
+		const baseline = createOrm(fixed);
+		const read = (orm: typeof baseline, limit: number) =>
+			orm
+				.select('files')
+				.columns(['id'])
+				.where(eq('project_id', 7))
+				.limit(limit);
+		const first = read(baseline, 1);
+		const second = read(baseline, 2);
+		const third = read(baseline, 3);
+		await first.all();
+		await first.all();
+		await second.all();
+		await second.all();
+		await third.all();
+		const bounds = (
+			first as unknown as {
+				ctx: { compilation: { cache: { inspect(): { bytes: number } } } };
+			}
+		).ctx.compilation.cache.inspect();
+		const limited = createOrm({
+			...fixed,
+			compileCache: { maxBytes: bounds.bytes - 1 },
+		});
+		for (const limit of [1, 1, 2, 2, 3, 1]) await read(limited, limit).all();
+		expect(read(limited, 1).dump().meta?.compileCache).toEqual({
+			state: 'seen',
+		});
+		const hit = hitCounters();
+		await read(limited, 2).all();
+		hit();
+	});
+
+	it('keeps an untyped any cast fresh when a later value changes the cast', async () => {
+		const db = schema({
+			things: {
+				id: { type: 'integer', primaryKey: true },
+				code: 'citext' as never,
+			},
+		});
+		const pool = createMockPool();
+		vi.mocked(pool.query).mockResolvedValue({
+			rows: [],
+			rowCount: 0,
+		} as unknown as Awaited<ReturnType<Pool['query']>>);
+		const orm = createOrm({
+			schema: db,
+			adapter: createPgAdapter(pool, { model: db.model }),
+		});
+		const read = (values: unknown[]) =>
+			orm.select('things').columns(['id']).where(any('code', values));
+		await read(['a']).all();
+		await read(['b']).all();
+		expect(read(['c']).dump().meta?.compileCache).toEqual({
+			state: 'notReusable',
+			reason: 'refused',
+		});
+		await read([1, 2]).all();
+		expect(pool.query).toHaveBeenLastCalledWith(
+			'SELECT things.id FROM things WHERE things.code = ANY (CAST($1 AS int4[]))',
+			[[1, 2]],
+		);
+	});
+
+	it('keeps the first sighting of an oversized key outside the cache', async () => {
+		const { pool, adapter } = captureReadFixture();
+		const cache = createOrm({
+			schema: cacheSchema,
+			adapter,
+			compileCache: { maxEntryBytes: 160 },
+		});
+		const read = cache
+			.select('files')
+			.columns(['id'])
+			.where(eq('project_id', 7));
+		for (let index = 0; index < 3; index++) await read.all();
+		expect(read.dump()).toMatchObject({
+			params: [7],
+			meta: { compileCache: { state: 'bypassed', reason: 'size' } },
+		});
+		expect(pool.query).toHaveBeenCalledTimes(3);
+	});
+	it('reuses the compiled SQL of a repeated point read', async () => {
+		const { orm, pool, adapter } = captureReadFixture([
+			{ id: 8, mtime_ns: '10000000000001', ctime_ns: '10000000000002' },
+		]);
+		const calls = vi.spyOn(adapter, 'executeWithMeta');
+		const read = (project: number, path: string) =>
+			orm
+				.select('files')
+				.columns([
+					'id',
+					'project_id',
+					'path',
+					'language',
+					'hash',
+					'line_count',
+					'size',
+					'mtime_ns',
+					'ctime_ns',
+					'status',
+					'skip_reason',
+					'dirty_at',
+					'parser_model_version',
+					'classified_max_file_size',
+				])
+				.where(and(eq('project_id', project), eq('path', path)))
+				.first();
+		await read(1, 'src/a.ts');
+		await read(2, 'lib/b.ts');
+		const assertHit = hitCounters();
+		const row = await read(7, 'lib/c.ts');
+		assertHit();
+		expect(pool.query).toHaveBeenLastCalledWith(
+			'SELECT files.id, files.project_id, files.path, files.language, files.hash, files.line_count, files.size, files.mtime_ns, files.ctime_ns, files.status, files.skip_reason, files.dirty_at, files.parser_model_version, files.classified_max_file_size FROM files WHERE files.project_id = $1 AND files.path = $2 LIMIT 1',
+			[7, 'lib/c.ts'],
+		);
+		expect(row).toEqual({
+			id: 8,
+			mtime_ns: 10000000000001n,
+			ctime_ns: 10000000000002n,
+		});
+		const fresh = calls.mock.calls[0]?.[0];
+		const hit = calls.mock.calls[2]?.[0];
+		expect(hit?.columnMetadata?.size).toBe(2);
+		expect(hit?.outputKeyMap?.size).toBe(14);
+		expect([...(hit?.columnMetadata ?? [])]).toEqual([
+			...(fresh?.columnMetadata ?? []),
+		]);
+		expect([...(hit?.outputKeyMap ?? [])]).toEqual([
+			...(fresh?.outputKeyMap ?? []),
+		]);
+	});
+
+	it('reuses a joined point read with relation columns and ordering', async () => {
+		const { orm, pool } = captureReadFixture();
+		const read = (
+			fileId: number,
+			name: string,
+			direction: 'asc' | 'desc' = 'asc',
+		) =>
+			orm
+				.select('symbols')
+				.join('file')
+				.columns([
+					'id',
+					'file_id',
+					'parent_id',
+					'kind',
+					'name',
+					'signature',
+					'start_line',
+					'end_line',
+					'start_col',
+					'end_col',
+					'body_hash',
+					'parameters_hash',
+					'doc_comment',
+					'type_annotation',
+					'exported',
+					'is_async',
+					'name_searchable',
+					'doc_searchable',
+					'llm_description',
+					'description_stale',
+					relationColumn('file', 'path', 'file_path'),
+					relationColumn('file', 'language', 'file_language'),
+					relationColumn('file', 'hash', 'file_hash'),
+				])
+				.where(and(eq('file_id', fileId), eq('name', name)))
+				.orderBy({ start_line: direction, start_col: 'asc', id: 'asc' })
+				.first();
+		const prefix =
+			'SELECT symbols.id, symbols.file_id, symbols.parent_id, symbols.kind, symbols.name, symbols.signature, symbols.start_line, symbols.end_line, symbols.start_col, symbols.end_col, symbols.body_hash, symbols.parameters_hash, symbols.doc_comment, symbols.type_annotation, symbols.exported, symbols.is_async, symbols.name_searchable, symbols.doc_searchable, symbols.llm_description, symbols.description_stale, file.path AS file_path, file.language AS file_language, file.hash AS file_hash FROM symbols JOIN files AS file ON symbols.file_id = file.id WHERE symbols.file_id = $1 AND symbols.name = $2 ORDER BY ';
+		await read(1, 'foo');
+		await read(42, 'bar');
+		const assertHit = hitCounters();
+		await read(9, 'last');
+		assertHit();
+		expect(pool.query).toHaveBeenLastCalledWith(
+			`${prefix}symbols.start_line ASC, symbols.start_col ASC, symbols.id ASC LIMIT 1`,
+			[9, 'last'],
+		);
+		const stats = observeCompileCache();
+		const hits = stats.hits;
+		await read(9, 'last', 'desc');
+		expect(stats.hits).toBe(hits);
+		expect(pool.query).toHaveBeenLastCalledWith(
+			`${prefix}symbols.start_line DESC, symbols.start_col ASC, symbols.id ASC LIMIT 1`,
+			[9, 'last'],
+		);
+	});
+
+	it('rebinds an any array and a string slot', async () => {
+		const { orm, pool } = captureReadFixture();
+		const read = (
+			node: ReturnType<typeof any>,
+			project: number,
+			kind: string,
+		) =>
+			orm
+				.select('calls')
+				.join('caller', { type: 'left' })
+				.join('callerFile')
+				.columns([
+					'callee_id',
+					relationColumn('caller', 'name', 'name'),
+					'caller_file_id',
+					relationColumn('callerFile', 'project_id', 'file_project_id'),
+					relationColumn('callerFile', 'path', 'file_path'),
+					'call_line',
+					'edge_type',
+				])
+				.where(
+					and(
+						node,
+						eq('callerFile.project_id', project),
+						or(isNull('reference_kind'), neq('reference_kind', kind)),
+					),
+				)
+				.orderBy('callee_id')
+				.orderBy(relationColumn('callerFile', 'path', 'file_path'))
+				.orderBy('call_line')
+				.all();
+		await read(any('callee_id', [3, 4, 5]), 1, 'jsx_close');
+		await read(any('callee_id', [9]), 2, 'jsx_close');
+		const node = any('callee_id', [4, 6]);
+		const assertHit = hitCounters();
+		await read(node, 3, 'jsx');
+		assertHit();
+		expect(pool.query).toHaveBeenLastCalledWith(
+			'SELECT calls.callee_id, caller.name AS name, calls.caller_file_id, "callerFile".project_id AS file_project_id, "callerFile".path AS file_path, calls.call_line, calls.edge_type FROM calls LEFT JOIN symbols AS caller ON calls.caller_id = caller.id JOIN files AS "callerFile" ON calls.caller_file_id = "callerFile".id WHERE calls.callee_id = ANY (CAST($1 AS int4[])) AND "callerFile".project_id = $2 AND (calls.reference_kind IS NULL OR calls.reference_kind <> $3) ORDER BY calls.callee_id ASC, "callerFile".path ASC, calls.call_line ASC',
+			[[4, 6], 3, 'jsx'],
+		);
+		const call = vi.mocked(pool.query).mock.lastCall as unknown as [
+			string,
+			unknown[],
+		];
+		expect(call[1][0]).toBe(node.values);
+	});
+
+	it('preserves explicit mutation preview model and schema fallback', () => {
+		const ormModel = schema({
+			things: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+		}).model;
+		const fallback = schema({
+			things: { id: { type: 'integer', primaryKey: true }, alternate: 'text' },
+		}).model;
+		const adapter = createPgCompileOnlyAdapter({
+			model: fallback,
+			schemaName: 'root_scope',
+		});
+		const orm = createOrm({ model: ormModel, adapter }).withSchema(
+			'child_scope',
+		);
+		const preview = orm.insert('things').values({ id: 1, name: 'one' });
+		const undefinedModel = { model: undefined } as unknown as Parameters<
+			typeof preview.dump
+		>[0];
+		expect(preview.dump({ schemaName: '' })).toMatchObject({
+			sql: 'INSERT INTO child_scope.things (id, name) VALUES ($1, $2)',
+			parameters: [1, 'one'],
+		});
+		expect(preview.dump({ schemaName: 'second_preview' }).sql).toBe(
+			'INSERT INTO second_preview.things (id, name) VALUES ($1, $2)',
+		);
+		expect(() => preview.dump(undefinedModel)).toThrow(
+			"Declared column 'things.name' is missing from the physical inventory.",
+		);
+		const fallbackTable = fallback.getTable('things');
+		if (!fallbackTable) throw new Error('Missing fixture table');
+		Map.prototype.set.call(fallback.tables, 'things', {
+			...fallbackTable,
+			columns: ormModel.getTable('things')?.columns,
+		});
+		expect(() => preview.dump(undefinedModel)).toThrow(
+			"Declared column 'things.name' is missing from the physical inventory.",
+		);
+		const absent = createOrm({
+			model: ormModel,
+			adapter: createPgCompileOnlyAdapter(),
+		})
+			.insert('things')
+			.values({ id: 1, name: 'one' });
+		expect(absent.dump().sql).toBe(
+			'INSERT INTO things (id, name) VALUES ($1, $2)',
+		);
+		expect(() => absent.dump(undefinedModel)).toThrow(
+			'PgAdapter compilation requires a ModelIR; pass { model } to the adapter or to the compile options.',
+		);
+		const shared = createOrm({
+			model: ormModel,
+			adapter: createPgCompileOnlyAdapter({ model: ormModel }),
+		});
+		expect(
+			shared
+				.insert('things')
+				.values({ id: 1, name: 'one' })
+				.dump(undefinedModel).sql,
+		).toBe('INSERT INTO things (id, name) VALUES ($1, $2)');
+	});
+
+	it('leaves the root live when its distinct fallback cannot be captured', () => {
+		const adapter = createPgCompileOnlyAdapter({
+			model: new Proxy(cacheSchema.model, {}),
+		});
+		const orm = createOrm({ schema: cacheSchema, adapter });
+		expect(orm.select('files').columns(['id']).dump()).toMatchObject({
+			sql: 'SELECT files.id FROM files',
+			params: [],
+			meta: { compileCache: { state: 'bypassed', reason: 'adapter' } },
+		});
+	});
+
+	it('keeps using the original compiler and array capability once captured', async () => {
+		const { orm, pool, adapter } = captureReadFixture();
+		const read = (id: number) =>
+			orm
+				.select('files')
+				.columns(['id'])
+				.where(any('id', [id]));
+		await read(1).all();
+		await read(2).all();
+		const previous = POSTGRESQL_CAPABILITIES.supportsArrayType;
+		const replacement = vi.spyOn(adapter, 'compile').mockImplementation(() => {
+			throw new Error('live compiler');
+		});
+		try {
+			Object.assign(POSTGRESQL_CAPABILITIES, { supportsArrayType: false });
+			const assertHit = hitCounters();
+			await read(3).all();
+			assertHit();
+			expect(pool.query).toHaveBeenLastCalledWith(
+				'SELECT files.id FROM files WHERE files.id = ANY (CAST($1 AS int4[]))',
+				[[3]],
+			);
+			expect(read(4).limit(2).dump()).toMatchObject({
+				sql: 'SELECT files.id FROM files WHERE files.id = ANY (CAST($1 AS int4[])) LIMIT 2',
+				params: [[4]],
+			});
+			expect(replacement).not.toHaveBeenCalled();
+		} finally {
+			Object.assign(POSTGRESQL_CAPABILITIES, { supportsArrayType: previous });
+			replacement.mockRestore();
+		}
+	});
+
+	it('keeps the capabilities used by set tails and matched inserts once captured', () => {
+		const { orm, adapter } = captureReadFixture();
+		const model = schema({
+			items: {
+				id: { type: 'integer', primaryKey: true, autoIncrement: true },
+				label: 'text',
+			},
+		});
+		const writes = createOrm({ schema: model, adapter });
+		const capabilities = adapter.capabilities;
+		const insert = () =>
+			writes
+				.insert('items')
+				.values([{ label: 'eight' }])
+				.returning(['id'], { matchInput: true })
+				.dump();
+		const before = insert();
+		expect(before.parameters).toEqual([['eight'], '"items"', 'id']);
+		try {
+			// Assign an own property so other roots keep their normal PostgreSQL capabilities.
+			Object.defineProperty(adapter, 'capabilities', {
+				configurable: true,
+				value: {
+					...capabilities,
+					supportsSetOperationTail: false,
+					supportsInsertMatchInput: false,
+				},
+			});
+			const read = () => orm.select('files').columns(['id']);
+			expect(read().unionAll(read()).limit(1).dump()).toMatchObject({
+				sql: 'SELECT files.id FROM files UNION ALL SELECT files.id FROM files LIMIT 1',
+				params: [],
+			});
+			expect(insert()).toMatchObject({
+				sql: before.sql,
+				parameters: [['eight'], '"items"', 'id'],
+			});
+		} finally {
+			Reflect.deleteProperty(adapter, 'capabilities');
+		}
+	});
+});
+
 describe('matchInput execution results', () => {
 	const db = schema({
 		t: {
@@ -62,14 +863,14 @@ describe('matchInput execution results', () => {
 			})),
 		} as unknown as Pool;
 		const adapter = createPgAdapter(pool, { model: db.model });
+		const compile = upsert
+			? vi.spyOn(adapter, 'compileUpsert')
+			: vi.spyOn(adapter, 'compileInsert');
 		const orm = createOrm({ schema: db, adapter });
 		const values = [{ name: 'first' }, { name: 'second' }, { name: 'third' }];
 		const builder = upsert
 			? orm.upsert('t').values(values).onConflict(['name']).doNothing()
 			: orm.insert('t').values(values);
-		const compile = upsert
-			? vi.spyOn(adapter, 'compileUpsert')
-			: vi.spyOn(adapter, 'compileInsert');
 		try {
 			builder.returning(['id', 'name'], { matchInput }).dump();
 			const compiled = compile.mock.results[0];

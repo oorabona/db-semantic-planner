@@ -24,6 +24,36 @@ import { resetWarnedReservedWords } from './table-ref-factory.js';
  */
 export type WarningCategory = 'dx' | 'runtime';
 
+interface WarningObservation {
+	attempts: number;
+	readonly silent: boolean;
+}
+
+// Core source and the adapter's core distribution can be loaded in one process.
+const warningKey = Symbol.for('@dbsp/core/compile-warning-observation');
+const warningState = globalThis as typeof globalThis & {
+	[warningKey]?: WarningObservation | undefined;
+};
+
+export function observeCompileWarnings<T>(
+	observation: WarningObservation | undefined,
+	run: () => T,
+): T {
+	const prior = warningState[warningKey];
+	warningState[warningKey] = observation;
+	try {
+		return run();
+	} finally {
+		warningState[warningKey] = prior;
+	}
+}
+
+export function isolateCompileWarnings<T>(run: () => T): T {
+	return warningState[warningKey]
+		? observeCompileWarnings(undefined, run)
+		: run();
+}
+
 /**
  * Logger interface for dbsp library code.
  *
@@ -168,6 +198,11 @@ export function emitWarning(
 	category: WarningCategory,
 	options?: EmitWarningOptions,
 ): boolean {
+	const observation = warningState[warningKey];
+	if (observation) {
+		observation.attempts++;
+		if (observation.silent) return false;
+	}
 	if (
 		category === 'dx' &&
 		isEnvFlagEnabled(process.env.DBSP_SUPPRESS_DX_WARNINGS)
@@ -181,6 +216,8 @@ export function emitWarning(
 	if (logger === silentLogger) {
 		return false;
 	}
-	logger.warn(message);
+	if (observation)
+		observeCompileWarnings(undefined, () => logger.warn(message));
+	else logger.warn(message);
 	return true;
 }

@@ -75,6 +75,28 @@ jobs:
         working-directory: packages/gui/src-tauri
         run: cargo check --locked
 
+  compile-cache-verification:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -C packages/types build
+      - run: pnpm -C packages/nql build
+      - run: pnpm -C packages/core build
+      - run: pnpm -C packages/adapter-pgsql build
+      - name: Compare compiled read hits with fresh PostgreSQL statements
+        env:
+          TESTCONTAINERS_RYUK_DISABLED: 'true'
+        run: |
+          export DBSP_COMPILE_CACHE_RECEIPTS="$(mktemp -d)"
+          pnpm test
+          node scripts/check-compile-cache-receipts.mjs "$DBSP_COMPILE_CACHE_RECEIPTS"
+
   e2e:
     needs: test
     runs-on: ubuntu-latest

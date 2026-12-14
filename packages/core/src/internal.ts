@@ -56,6 +56,12 @@ export {
 	isValueExpression,
 	leafKind,
 } from './dx/coerce.js';
+export { chargedReadEntry } from './dx/compile-cache.js';
+export {
+	compileCacheVerificationReceipt,
+	enableCompileCacheVerification,
+	observeCompileCache,
+} from './dx/compile-cache-observation.js';
 export {
 	countDistinctRelationPathsByName,
 	deriveRelationPathFromIntentPath,

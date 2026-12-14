@@ -2,6 +2,7 @@ import type { Adapter } from '../adapter.js';
 import type { DialectCapabilities } from '../dialects/index.js';
 import type { ModelIR } from '../model-ir.js';
 import type { PlanOptions } from '../planner.js';
+import type { OrmCompilation } from './compile-cache.js';
 import type {
 	HookErrorHandler,
 	HookStore,
@@ -26,4 +27,5 @@ export interface QueryBuilderContext {
 	readonly onHookError?: HookErrorHandler | undefined;
 	readonly onObserverError?: ObserverErrorHandler | undefined;
 	readonly inTransaction?: boolean | undefined;
+	readonly compilation?: OrmCompilation | undefined;
 }

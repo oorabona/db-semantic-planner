@@ -448,7 +448,28 @@ export interface DumpMeta {
 	readonly queryName?: string;
 	readonly correlationId?: string;
 	readonly compiledAt?: Date;
+	readonly compileCache?: CompileCacheReport;
 }
+
+/** State of the compiled statement cache for a fluent read's dump. */
+type CompileCacheReport =
+	| { readonly state: 'new' | 'seen' | 'stored' }
+	| {
+			readonly state: 'bypassed';
+			readonly reason:
+				| 'model'
+				| 'adapter'
+				| 'hooks'
+				| 'defaultFilters'
+				| 'planOptions'
+				| 'construct'
+				| 'value'
+				| 'size';
+	  }
+	| {
+			readonly state: 'notReusable';
+			readonly reason: 'warning' | 'error' | 'refused' | 'mismatch' | 'size';
+	  };
 
 /**
  * A dump contains the plan, compiled SQL, and parameters for observability.
@@ -960,6 +981,11 @@ export interface Adapter<DB = unknown>
 	 */
 	readonly dbCasing: DbCasing;
 
+	/** Capture compiler inputs for a new ORM. An absent result keeps live compilation. */
+	captureCompiler?(
+		captureModel: (source: ModelIR) => ModelIR | undefined,
+	): CapturedCompiler | undefined;
+
 	/**
 	 * Execute a DDL statement directly (e.g. TRUNCATE, VACUUM, ALTER TABLE, CREATE INDEX).
 	 * Optional — adapters that do not provide DDL execution omit this method.
@@ -967,6 +993,54 @@ export interface Adapter<DB = unknown>
 	 * @since DDL-TABLE-001
 	 */
 	executeDDL?(sql: string): Promise<void>;
+}
+
+/** Detached statement data and zero-based parameter positions for every slot. */
+interface CompiledReadTemplate {
+	readonly sql: string;
+	readonly columnMetadata:
+		| readonly (readonly [string, CompiledColumnMetadata])[]
+		| undefined;
+	readonly outputKeyMap: readonly (readonly [string, string])[] | undefined;
+	readonly parameterCount: number;
+	readonly positions: readonly (readonly number[])[];
+}
+
+/** Compiler-only adapter operations backed by inputs owned at ORM creation. */
+interface CapturedCompiler
+	extends Omit<
+		CompilingAdapter,
+		'capabilities' | 'inTransaction' | 'validateIdentifier'
+	> {
+	readonly schemaName: string | undefined;
+	readonly dbCasing: DbCasing;
+	readonly compileCapabilities: Pick<
+		AdapterCapabilities,
+		| 'supportsReturning'
+		| 'supportsSchemas'
+		| 'supportsRecursiveCTE'
+		| 'supportsWindowFunctions'
+		| 'supportsArrayType'
+		| 'supportsBatchDuplicateMatchCheck'
+		| 'supportsInsertMatchInput'
+		| 'supportsSetOperationTail'
+	>;
+	/** Encode the effective schema for a read with this compiler's other defaults. */
+	scope(options: Pick<CompileOptions, 'schemaName'>): string;
+	compileTemplate(
+		plan: PlanReport,
+		options: CompileOptions,
+		slots: readonly object[],
+	):
+		| {
+				readonly query: CompiledQuery;
+				readonly positions: readonly (readonly number[])[];
+		  }
+		| undefined;
+	bind(
+		template: CompiledReadTemplate,
+		values: readonly unknown[],
+	): CompiledQuery;
 }
 
 /**

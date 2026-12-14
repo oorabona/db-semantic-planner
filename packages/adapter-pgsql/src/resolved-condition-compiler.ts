@@ -32,6 +32,7 @@ import {
 	assertDeclaredTableNameable,
 	sourceBindingFor,
 } from './binding-registry.js';
+import { recordTemplateParameter } from './compiler-template.js';
 import { mapModelIRTypeToPgBase } from './compiler-utils.js';
 import {
 	dbTypeCastTarget,
@@ -366,6 +367,7 @@ function parameter(
 	if (!p.bound && !force && (p.value === null || p.value === undefined))
 		return nullConstNode();
 	const index = ++state.paramIndex;
+	recordTemplateParameter(p.value, state.parameters.length);
 	state.parameters.push(p.value);
 	return type ? createTypeCastParamRef(index, type) : createParamRef(index);
 }

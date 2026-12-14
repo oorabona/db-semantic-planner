@@ -409,6 +409,8 @@ const orm = createOrm({
 });
 ```
 
+`createOrm` reads a capturable model once and reuses its snapshot for ORMs created with the same model object.
+
 #### Options
 
 | Option | Type | Default | Description |
@@ -417,6 +419,7 @@ const orm = createOrm({
 | `model` | `ModelIR` | - | Direct ModelIR (alternative to schema) |
 | `adapter` | `Adapter` | - | Database adapter; use a connectionless PgAdapter for compile-only work |
 | `strictMode` | `boolean` | `false` | Throw on ambiguous relations |
+| `compileCache` | `boolean` or limits object | `true` | Reuse compiled fluent reads. See [Compiled read cache](/guide/production#compiled-read-cache). |
 | `maxDepth` | `number` | `10` | Max recursive depth |
 | `maxTableHops` | `number` | `5` | Max relation hops |
 
@@ -1325,7 +1328,7 @@ const dump = orm.select('users').where(eq('active', true)).dump();
 console.log(dump.sql);      // SELECT * FROM "users" WHERE "active" = $1
 console.log(dump.params);   // [true]
 console.log(dump.plan);     // PlanReport
-console.log(dump.meta);     // { schema?: string, queryName?: string }
+console.log(dump.meta);     // { schema?, queryName?, correlationId?, compiledAt?, compileCache? }
 ```
 
 ---

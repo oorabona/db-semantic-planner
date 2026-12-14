@@ -122,6 +122,11 @@ import {
 	sourceClassifier,
 } from './binding-registry.js';
 import {
+	bindReadTemplate,
+	type CapturedCompiler,
+	compileReadTemplate,
+} from './compiler-template.js';
+import {
 	dbTypeCastTarget,
 	renderColumnDbType,
 	validateDbType,
@@ -2919,6 +2924,89 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	private readonly _capabilities: AdapterCapabilities;
 	private readonly defaultPk: string;
 	private readonly deriveFk: FkColumnDerivation;
+
+	captureCompiler(
+		captureModel: (source: ModelIR) => ModelIR | undefined,
+	): CapturedCompiler | undefined {
+		if (isProxy(this) || Object.getPrototypeOf(this) !== PgAdapter.prototype)
+			return;
+		if (
+			Object.getOwnPropertyNames(this).some((name) =>
+				pgAdapterMethodNames.has(name),
+			)
+		)
+			return;
+		for (const [name, value] of pgAdapterFunctions) {
+			const descriptor = Object.getOwnPropertyDescriptor(
+				PgAdapter.prototype,
+				name,
+			);
+			if (!descriptor || !('value' in descriptor) || descriptor.value !== value)
+				return;
+		}
+		for (const [name, get, set] of pgAdapterAccessors) {
+			const descriptor = Object.getOwnPropertyDescriptor(
+				PgAdapter.prototype,
+				name,
+			);
+			if (!descriptor || descriptor.get !== get || descriptor.set !== set)
+				return;
+		}
+		const schemaName = ownData(this, 'schemaName');
+		const dbCasing = ownData(this, '_dbCasing');
+		const defaultPk = ownData(this, 'defaultPk');
+		const deriveFk = ownData(this, 'deriveFk');
+		const source = ownData(this, 'model');
+		if (
+			!schemaName ||
+			(schemaName.value !== undefined &&
+				typeof schemaName.value !== 'string') ||
+			typeof dbCasing?.value !== 'string' ||
+			!['preserve', 'camelCase', 'snake_case'].includes(dbCasing.value) ||
+			typeof defaultPk?.value !== 'string' ||
+			deriveFk?.value !== defaultFkDerivation ||
+			!source
+		)
+			return;
+		const dialectCapabilities = captureDialectCapabilities();
+		const compileCapabilities = capturePgCompileCapabilities(
+			ownData(this, '_capabilities')?.value,
+		);
+		if (!dialectCapabilities || !compileCapabilities) return;
+		let model: ModelIR | undefined;
+		if (source.value !== undefined) {
+			if (source.value === null || typeof source.value !== 'object') return;
+			model = captureModel(source.value as ModelIR);
+			if (!model) return;
+		}
+		return Object.freeze(
+			Object.assign(Object.create(pgCompilerPrototype) as CapturedCompiler, {
+				schemaName: schemaName.value,
+				_dbCasing: dbCasing.value,
+				_capabilities: compileCapabilities,
+				defaultPk: defaultPk.value,
+				deriveFk: deriveFk.value,
+				model,
+				dialectCapabilities,
+				compileCapabilities,
+				scope(
+					this: CapturedCompiler,
+					options: Pick<CompileOptions, 'schemaName'>,
+				) {
+					return options.schemaName || this.schemaName || '';
+				},
+				compileTemplate(
+					this: CapturedCompiler,
+					plan: PlanReport,
+					options: CompileOptions,
+					slots: readonly object[],
+				) {
+					return compileReadTemplate(slots, () => this.compile(plan, options));
+				},
+				bind: bindReadTemplate,
+			}),
+		);
+	}
 
 	/**
 	 * Create a new PgAdapter.
@@ -7751,6 +7839,84 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 // ============================================================================
 // Factory Function
 // ============================================================================
+
+const pgAdapterMethods = Object.entries(
+	Object.getOwnPropertyDescriptors(PgAdapter.prototype),
+);
+const pgAdapterMethodNames = new Set(pgAdapterMethods.map(([name]) => name));
+const pgAdapterFunctions: [string, unknown][] = [];
+const pgAdapterAccessors: [string, unknown, unknown][] = [];
+for (const [name, descriptor] of pgAdapterMethods) {
+	if ('value' in descriptor) pgAdapterFunctions.push([name, descriptor.value]);
+	else pgAdapterAccessors.push([name, descriptor.get, descriptor.set]);
+}
+const pgCompilerPrototype: object = Object.freeze(
+	Object.create(
+		null,
+		Object.fromEntries(
+			pgAdapterMethods.filter(
+				([name]) => name !== 'constructor' && name !== 'dialectCapabilities',
+			),
+		),
+	),
+);
+const pgDialectCapabilityNames = Object.keys(POSTGRESQL_CAPABILITIES);
+const pgCompileCapabilityNames = [
+	'supportsReturning',
+	'supportsSchemas',
+	'supportsRecursiveCTE',
+	'supportsWindowFunctions',
+	'supportsArrayType',
+	'supportsBatchDuplicateMatchCheck',
+	'supportsInsertMatchInput',
+	'supportsSetOperationTail',
+] as const;
+
+function ownData(object: object, key: string): { value: unknown } | undefined {
+	const descriptor = Object.getOwnPropertyDescriptor(object, key);
+	return descriptor && 'value' in descriptor
+		? (descriptor as { value: unknown })
+		: undefined;
+}
+
+function captureDialectCapabilities(): DialectCapabilities | undefined {
+	if (
+		isProxy(POSTGRESQL_CAPABILITIES) ||
+		Object.getPrototypeOf(POSTGRESQL_CAPABILITIES) !== Object.prototype
+	)
+		return;
+	const captured = Object.create(null);
+	for (const name of pgDialectCapabilityNames) {
+		const field = ownData(POSTGRESQL_CAPABILITIES, name);
+		if (
+			!field ||
+			(typeof field.value === 'object' && field.value !== null) ||
+			typeof field.value === 'function'
+		)
+			return;
+		captured[name] = field.value;
+	}
+	return Object.freeze(captured);
+}
+
+function capturePgCompileCapabilities(
+	source: unknown,
+): CapturedCompiler['compileCapabilities'] | undefined {
+	if (
+		!source ||
+		typeof source !== 'object' ||
+		isProxy(source) ||
+		Object.getPrototypeOf(source) !== Object.prototype
+	)
+		return;
+	const captured = Object.create(null);
+	for (const name of pgCompileCapabilityNames) {
+		const field = ownData(source, name);
+		if (typeof field?.value !== 'boolean') return;
+		captured[name] = field.value;
+	}
+	return Object.freeze(captured);
+}
 
 /**
  * Create a PgAdapter from a pg Pool instance.
