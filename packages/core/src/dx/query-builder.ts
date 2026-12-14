@@ -189,6 +189,9 @@ export class QueryBuilderImpl<TResult = unknown>
 		relation: string,
 		options?: IncludeOptionsWithRecursive,
 	): QueryBuilder<TResult> {
+		const capabilities =
+			this.ctx.planOptionsOverride?.dialectCapabilities ??
+			this.ctx.dialectCapabilities;
 		// Runtime callers may still pass an obsolete strategy outside the typed API.
 		const validateOptions = (value: unknown): void => {
 			if (!value || typeof value !== 'object') return;
@@ -197,7 +200,7 @@ export class QueryBuilderImpl<TResult = unknown>
 				typeof value.strategy === 'string' &&
 				value.strategy !== 'flat'
 			) {
-				validateIncludeStrategy(value.strategy, this.ctx.dialectCapabilities);
+				validateIncludeStrategy(value.strategy, capabilities);
 			}
 			if ('include' in value && Array.isArray(value.include)) {
 				for (const nested of value.include) validateOptions(nested);
@@ -213,7 +216,7 @@ export class QueryBuilderImpl<TResult = unknown>
 				this.from,
 				relation,
 				options,
-				this.ctx.compilation?.compiler?.dialectCapabilities,
+				capabilities,
 			);
 			// DX-017: No longer store separately - let includeOptionsToIntent handle conversion
 		}

@@ -744,9 +744,10 @@ export function resolveConditionContext(
 				"compileExpressionIntent: 'subquery' expression kind requires ctx.compileSubquery to be set. Use asExpr() in .columns(), .orderBy(), HAVING, CASE values or conditions, and FILTER conditions with a query compilation context.",
 			);
 		const issued = getRelationalReadPolicy(query);
-		const bodyModel = mode?.useIssuerModels
-			? (issued?.model ?? modelFor())
-			: modelFor();
+		const bodyModel =
+			mode?.useIssuerModels !== false
+				? (issued?.model ?? modelFor())
+				: modelFor();
 		if (!bodyModel) {
 			return {
 				kind: 'subquery',
@@ -817,9 +818,10 @@ export function resolveConditionContext(
 		if (subqueryRefusal && use !== 'in') throw new Error(subqueryRefusal);
 		const previousFilters = activeFilters;
 		const issued = getRelationalReadPolicy(query);
-		const bodyModel = mode?.useIssuerModels
-			? (issued?.model ?? modelFor())
-			: modelFor();
+		const bodyModel =
+			mode?.useIssuerModels !== false
+				? (issued?.model ?? modelFor())
+				: modelFor();
 		if (issued) activeFilters = issued.filters;
 		let alias: string;
 		const expressionPrior = expressionNext.get(query.from) ?? 0;
