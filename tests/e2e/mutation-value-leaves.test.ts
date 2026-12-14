@@ -5871,6 +5871,24 @@ written | select id, score`,
 			).toStrictEqual([{ id: 2, score: 0 }]);
 
 			await client.query('TRUNCATE mid');
+			const logicalNamesake = adapter.compile(leaf('sourceRows', true), {
+				model,
+				defaultFilters,
+				schemaName: 'pg_temp',
+			});
+			expect({
+				sql: logicalNamesake.sql,
+				params: logicalNamesake.parameters,
+			}).toStrictEqual({
+				sql: 'WITH RECURSIVE seed_rows AS (SELECT seed.id, seed.score FROM pg_temp.seed), written AS (INSERT INTO pg_temp.mid SELECT * FROM pg_temp.source_rows WHERE source_rows.score = $1 AND source_rows.id = ANY (SELECT seed_rows_subq_0.id FROM seed_rows AS seed_rows_subq_0) RETURNING mid.id AS id, mid.score AS score), "sourceRows" AS (SELECT seed.id, seed.score FROM pg_temp.seed UNION SELECT "sourceRows".id, "sourceRows".score FROM "sourceRows") SELECT written.id, written.score FROM written',
+				params: [0],
+			});
+			await client.query(logicalNamesake.sql, [...logicalNamesake.parameters]);
+			expect(
+				(await client.query('SELECT id, score FROM mid')).rows,
+			).toStrictEqual([{ id: 2, score: 0 }]);
+
+			await client.query('TRUNCATE mid');
 			const laterBinding = compileNql(
 				`upsert into mid on id from sourceRows | select id, score | bind written
 seed | select id, score | bind source_rows

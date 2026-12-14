@@ -1781,7 +1781,7 @@ function applyNqlWriteSourceFilters<T>(
 	const localNames = new Set(localCteNames);
 	const recursive =
 		'SelectStmt' in leafAst && leafAst.SelectStmt.withClause?.recursive;
-	const isVisible = (name: string, index: number) => {
+	const isCteVisible = (name: string, index: number) => {
 		const position = bindingPositions.get(name);
 		return recursive || index === ctes.length
 			? position !== undefined || localNames.has(name)
@@ -1793,11 +1793,14 @@ function applyNqlWriteSourceFilters<T>(
 	>();
 	let added = 0;
 	for (const [index, { mutation, offset }] of writes) {
-		if (isVisible(mutation.source, index)) continue;
+		// The mutation compiler resolves its source against the bindings already
+		// compiled. A recursive WITH can introduce more SQL-visible names later.
+		const sourceBinding = bindingPositions.get(mutation.source);
+		if (sourceBinding !== undefined && sourceBinding < index) continue;
 		const table = identifierText(
 			declaredTable(requireDeclaredNames(deps), mutation.source),
 		);
-		if (!deps.schemaName && isVisible(table, index)) continue;
+		if (!deps.schemaName && isCteVisible(table, index)) continue;
 
 		let policy: ReturnType<typeof compileNqlWriteSourcePolicy>;
 		try {
