@@ -4521,9 +4521,8 @@ describe('matchInput', () => {
 					),
 				);
 				const write = db.insert('null_setting').values(rows(dumpValue));
-				expect(write.dump().sql.includes('pg_catalog.get_bit(')).toBe(
-					dumpValue === null,
-				);
+				const guard = 'NOT ((CAST($2 AS text[]))[2] IS DISTINCT FROM NULL)';
+				expect(write.dump().sql.includes(guard)).toBe(dumpValue === null);
 				expect(hook).not.toHaveBeenCalled();
 				if (hookValue === null) {
 					await expect(write.execute()).rejects.toMatchObject({
@@ -4538,9 +4537,7 @@ describe('matchInput', () => {
 					sql.startsWith('INSERT INTO '),
 				);
 				expect(writes).toHaveLength(1);
-				expect(writes[0]?.sql.includes('pg_catalog.get_bit(')).toBe(
-					hookValue === null,
-				);
+				expect(writes[0]?.sql.includes(guard)).toBe(hookValue === null);
 				expect(writes[0]?.parameters).toEqual([
 					rows(hookValue).map(({ k }) => k),
 					rows(hookValue).map(({ v }) => v),
@@ -5385,11 +5382,14 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 						duration: id === 2 ? null : '2 days 4 hours',
 					})),
 				);
-				const intervalSql = intervals.dump().sql;
-				expect(
-					intervalSql.match(/CAST\(\$2 AS interval day\[\]\)/g),
-				).toHaveLength(1);
-				expect(intervalSql).toContain('pg_catalog.unnest($2) AS value');
+				const intervalDump = intervals.dump();
+				expect(intervalDump.sql).toBe(
+					"INSERT INTO typed_batch (id, duration) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS interval day[])) AS duration WHERE CASE WHEN NOT (($2)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('insert into typed_batch: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($2)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END",
+				);
+				const expectedDurations: (string | null)[] =
+					Array(51).fill('2 days 4 hours');
+				expectedDurations[1] = null;
+				expect(intervalDump.parameters).toStrictEqual([ids, expectedDurations]);
 				if (setting === 'off') {
 					await expect(intervals.execute()).rejects.toMatchObject({
 						code: '22007',
@@ -5842,6 +5842,42 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 		},
 	);
 
+	it.each(
+		[[100_000], [99_999, 100_000], [25_000, 50_000, 75_000, 100_000]].map(
+			(positions) => ({ positions }),
+		),
+	)(
+		'checks all intended positions $positions before returning a limited batch read',
+		async ({ positions }) => {
+			const client = await (await getTestPool()).connect();
+			try {
+				const scoped = createOrm({
+					schema: db,
+					adapter: createPgAdapter(client, { borrowedClient: true }),
+				});
+				const cells: (string | null)[] = Array(100_000).fill('a');
+				for (const position of positions) cells[position - 1] = null;
+				const read = scoped.from(batchValues([cells], ['v'], ['text']));
+				await client.query('SET array_nulls TO on');
+				await expect(read.limit(1).all()).resolves.toStrictEqual([{ v: 'a' }]);
+				await client.query('SET array_nulls TO off');
+				await expect(read.limit(1).all()).rejects.toMatchObject({
+					code: '22P02',
+					message:
+						'invalid input syntax for type integer: "batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length 100000"',
+				});
+				if (positions.length === 1)
+					await expect(read.limit(0).all()).resolves.toStrictEqual([]);
+			} finally {
+				try {
+					await client.query('RESET array_nulls');
+				} finally {
+					client.release();
+				}
+			}
+		},
+	);
+
 	it('refuses a later corrupted domain element after an earlier element was bound as SQL NULL', async () => {
 		const client = await (await getTestPool()).connect();
 		try {
@@ -5892,12 +5928,60 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			expect((await client.query('SHOW array_nulls')).rows).toEqual([
 				{ array_nulls: 'on' },
 			]);
+
+			// Bind the first NULL while array_nulls is on and the last after
+			// the domain check changes it within the same parameter send.
+			const sparse: (string | null)[] = [
+				null,
+				...Array(32_766).fill('a'),
+				null,
+			];
+			const sparseRead = scoped.from(
+				batchValues([sparse], ['v'], ['pg_temp.toggle_text']),
+			);
+			const limited = sparseRead.limit(1).dump();
+			const pruned = sparseRead.limit(0).dump();
+			const expected =
+				"SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_temp.toggle_text[])) AS v WHERE CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT CAST($1 AS pg_temp.toggle_text[]) AS cells OFFSET 0) AS bound_array WHERE bound_array.cells[1] IS DISTINCT FROM NULL OR bound_array.cells[32768] IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_temp.toggle_text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS batch";
+			expect(limited.sql).toBe(`${expected} LIMIT 1`);
+			expect(pruned.sql).toBe(`${expected} LIMIT 0`);
+			expect(limited.params).toStrictEqual([sparse]);
+			expect(pruned.params).toStrictEqual([sparse]);
+			for (const mode of ['force_generic_plan', 'force_custom_plan']) {
+				await client.query(`SET plan_cache_mode TO ${mode}`);
+				for (const named of [false, true]) {
+					await expect(
+						client.query({
+							text: limited.sql,
+							values: [...limited.params],
+							...(named && { name: `sparse_null_guard_${mode}` }),
+						}),
+					).rejects.toMatchObject({
+						code: '22P02',
+						message:
+							'invalid input syntax for type integer: "batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length 32768"',
+					});
+					expect((await client.query('SHOW array_nulls')).rows).toStrictEqual([
+						{ array_nulls: 'on' },
+					]);
+					const result = await client.query({
+						text: pruned.sql,
+						values: [...pruned.params],
+						...(named && { name: `sparse_null_pruned_${mode}` }),
+					});
+					expect(result.rows).toStrictEqual([]);
+					expect((await client.query('SHOW array_nulls')).rows).toStrictEqual([
+						{ array_nulls: 'on' },
+					]);
+				}
+			}
 		} finally {
 			try {
 				await client.query(`DROP DOMAIN IF EXISTS pg_temp.toggle_text;
 					DROP FUNCTION IF EXISTS pg_temp.toggle_on_null(text);
 					DROP TABLE IF EXISTS pg_temp.documents;
 					RESET array_nulls;
+					RESET plan_cache_mode;
 				`);
 			} finally {
 				client.release();

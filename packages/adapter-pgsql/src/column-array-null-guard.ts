@@ -8,6 +8,7 @@ import {
 	integerNode,
 	notExpr,
 	nullConstNode,
+	orExpr,
 	selectStmt,
 	sqlColumnRef,
 	sqlRangeVar,
@@ -21,24 +22,42 @@ import { queryLocal, type SqlIdentifier } from './sql-identifier.js';
 
 const position = queryLocal('position');
 const value = queryLocal('value');
+const boundArray = queryLocal('bound_array');
+const cells = queryLocal('cells');
 
-function nullPositions(values: readonly unknown[]): string | undefined {
+function setNullBit(mask: Buffer, index: number): void {
+	const byte = Math.floor(index / 8);
+	mask[byte] = mask[byte]! | (0x80 >> (index % 8));
+}
+
+function nullPositions(
+	values: readonly unknown[],
+): string | number[] | undefined {
+	const maxSubscripts = values.length >= 32_768 ? 128 : 1;
+	const subscripts: number[] = [];
 	let mask: Buffer | undefined;
 	for (let index = 0; index < values.length; index++) {
 		const cell = values[index];
 		// A raw array cell makes node-postgres encode a multidimensional column.
 		// Its dimensions do not address scalar cells by these positions.
 		if (Array.isArray(cell)) return undefined;
-		if (cell === null || cell === undefined) {
-			mask ??= Buffer.alloc(Math.ceil(values.length / 8));
-			const byte = Math.floor(index / 8);
-			mask[byte] = mask[byte]! | (0x80 >> (index % 8));
+		if (cell !== null && cell !== undefined) continue;
+		if (!mask && subscripts.length < maxSubscripts) {
+			subscripts.push(index + 1);
+			continue;
 		}
+		if (!mask) {
+			mask = Buffer.alloc(Math.ceil(values.length / 8));
+			for (const subscript of subscripts) setNullBit(mask, subscript - 1);
+		}
+		setNullBit(mask, index);
 	}
-	return mask
-		?.toString('hex')
-		.slice(0, Math.ceil(values.length / 4))
-		.toUpperCase();
+	if (mask)
+		return mask
+			.toString('hex')
+			.slice(0, Math.ceil(values.length / 4))
+			.toUpperCase();
+	return subscripts.length > 0 ? subscripts : undefined;
 }
 
 function decodedArray(cast: Node): Node {
@@ -58,7 +77,7 @@ function decodedArray(cast: Node): Node {
 	return cast;
 }
 
-function guardArray(array: Node, mask: string, label: string): Node {
+function corruptedBitmapCell(array: Node, mask: string): Node {
 	const cells: Node = {
 		RangeSubselect: {
 			subquery: selectStmt({
@@ -83,7 +102,7 @@ function guardArray(array: Node, mask: string, label: string): Node {
 			binaryExpr(['pg_catalog', '-'], sqlColumnRef(position), integerNode(1)),
 		],
 	);
-	const corrupted: Node = {
+	return {
 		SubLink: {
 			subLinkType: 'EXISTS_SUBLINK',
 			subselect: selectStmt({
@@ -96,6 +115,57 @@ function guardArray(array: Node, mask: string, label: string): Node {
 			}),
 		},
 	};
+}
+
+function corruptedSubscript(array: Node, subscript: number): Node {
+	return distinctExpr(
+		{
+			A_Indirection: {
+				arg: array,
+				indirection: [{ A_Indices: { uidx: integerNode(subscript) } }],
+			},
+		},
+		nullConstNode(),
+	);
+}
+
+function corruptedSparseCell(array: Node, subscripts: readonly number[]): Node {
+	const projectedArray: Node = {
+		RangeSubselect: {
+			subquery: selectStmt({
+				targetList: [sqlResTarget(array, cells)],
+				offset: integerNode(0),
+			}),
+			alias: { aliasname: boundArray },
+		},
+	};
+	return {
+		SubLink: {
+			subLinkType: 'EXISTS_SUBLINK',
+			subselect: selectStmt({
+				targetList: [sqlResTarget(integerNode(1))],
+				from: [projectedArray],
+				where: orExpr(
+					...subscripts.map((subscript) =>
+						corruptedSubscript(sqlColumnRef(cells, boundArray), subscript),
+					),
+				),
+			}),
+		},
+	};
+}
+
+function guardArray(
+	array: Node,
+	positions: string | number[],
+	label: string,
+): Node {
+	const corrupted =
+		typeof positions === 'string'
+			? corruptedBitmapCell(array, positions)
+			: positions.length === 1
+				? corruptedSubscript(array, positions[0]!)
+				: corruptedSparseCell(array, positions);
 	const failure = typeCast(
 		funcCall(
 			['pg_catalog', 'concat'],
@@ -131,10 +201,10 @@ export function guardColumnArrayNulls(
 	const guards: Node[] = [];
 	let label: string | undefined;
 	for (const [index, values] of arrays.entries()) {
-		const mask = nullPositions(values);
-		if (mask === undefined) continue;
+		const positions = nullPositions(values);
+		if (positions === undefined) continue;
 		label ??= describe();
-		guards.push(guardArray(decodedArray(casts[index]!), mask, label));
+		guards.push(guardArray(decodedArray(casts[index]!), positions, label));
 	}
 	return guards.length > 1 ? andExpr(...guards) : guards[0];
 }

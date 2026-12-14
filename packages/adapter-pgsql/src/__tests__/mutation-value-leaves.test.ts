@@ -66,6 +66,12 @@ const dumped = (d: { sql: string; parameters: readonly unknown[] }) => ({
 });
 const expectedNullGuard = (label: string, array: string, mask: string) =>
 	`CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT pg_catalog.unnest(${array}) AS value, pg_catalog.generate_subscripts(${array}, 1) AS position) AS bound_cells WHERE pg_catalog.get_bit('${mask}'::pg_catalog.varbit, position OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('${label}: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(${array})) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END`;
+const expectedSingleNullGuard = (
+	label: string,
+	array: string,
+	position: number,
+) =>
+	`CASE WHEN NOT ((${array})[${position}] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('${label}: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(${array})) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END`;
 // Expression values are not part of every row type; exercise the runtime contract.
 const update = (score: unknown) =>
 	dumped(
@@ -730,7 +736,7 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 			.set({ note: 'x' })
 			.where(eq('active', true));
 		expect(dumped(batch.dump())).toEqual({
-			sql: `UPDATE items SET label = t.label,note = $4 ${from} WHERE ${expectedNullGuard('update items', 'CAST($3 AS text[])', 'x4')}) ${where}`,
+			sql: `UPDATE items SET label = t.label,note = $4 ${from} WHERE ${expectedSingleNullGuard('update items', 'CAST($3 AS text[])', 2)}) ${where}`,
 			params: [true, [1, 2], ['a', null], 'x'],
 		});
 	});
@@ -770,7 +776,7 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 		});
 		const one = [{ id: 1, label: null }];
 		expect(dumped(db.insert('items').values(one).dump(UNNEST))).toEqual({
-			sql: `${head} WHERE ${expectedNullGuard('insert into items', 'CAST($2 AS text[])', 'x8')}`,
+			sql: `${head} WHERE ${expectedSingleNullGuard('insert into items', 'CAST($2 AS text[])', 1)}`,
 			params: [[1], [null]],
 		});
 		expect(
@@ -783,12 +789,12 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 					.dump(UNNEST),
 			),
 		).toEqual({
-			sql: `${head} WHERE ${expectedNullGuard('upsert into items', 'CAST($2 AS text[])', 'x8')} ON CONFLICT (id) DO NOTHING`,
+			sql: `${head} WHERE ${expectedSingleNullGuard('upsert into items', 'CAST($2 AS text[])', 1)} ON CONFLICT (id) DO NOTHING`,
 			params: [[1], [null]],
 		});
 	});
 
-	it('uses a distinct mask for each nullable column array', () => {
+	it('checks a distinct position for each nullable column array', () => {
 		const definition = schema({
 			items: {
 				id: { type: 'integer', primaryKey: true },
@@ -811,7 +817,7 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 		expect(dumped(write.dump())).toEqual({
 			sql:
 				'INSERT INTO items (id, label, note) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS text[])) AS label, unnest(CAST($3 AS text[])) AS note ' +
-				`WHERE ${expectedNullGuard('insert into items', 'CAST($2 AS text[])', 'x400000000000000')} AND ${expectedNullGuard('insert into items', 'CAST($3 AS text[])', 'x100000000000000')}`,
+				`WHERE ${expectedSingleNullGuard('insert into items', 'CAST($2 AS text[])', 2)} AND ${expectedSingleNullGuard('insert into items', 'CAST($3 AS text[])', 4)}`,
 			params: [
 				ids,
 				['a', null, ...Array(58).fill('a')],

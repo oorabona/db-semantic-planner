@@ -114,6 +114,72 @@ describe('FR-3: batchValues()', () => {
 		});
 	});
 
+	it.each([
+		{
+			positions: [100_000],
+			test: 'NOT ((CAST($1 AS text[]))[100000] IS DISTINCT FROM NULL)',
+		},
+		{
+			positions: [99_999, 100_000],
+			test: 'NOT (EXISTS (SELECT 1 FROM (SELECT CAST($1 AS text[]) AS cells OFFSET 0) AS bound_array WHERE bound_array.cells[99999] IS DISTINCT FROM NULL OR bound_array.cells[100000] IS DISTINCT FROM NULL))',
+		},
+		{
+			positions: [25_000, 50_000, 75_000, 100_000],
+			test: 'NOT (EXISTS (SELECT 1 FROM (SELECT CAST($1 AS text[]) AS cells OFFSET 0) AS bound_array WHERE bound_array.cells[25000] IS DISTINCT FROM NULL OR bound_array.cells[50000] IS DISTINCT FROM NULL OR bound_array.cells[75000] IS DISTINCT FROM NULL OR bound_array.cells[100000] IS DISTINCT FROM NULL))',
+		},
+	])(
+		'checks exactly the NULL positions $positions in a large batch read',
+		({ positions, test }) => {
+			const orm = buildOrm();
+			const cells: (string | null)[] = Array(100_000).fill('a');
+			for (const position of positions) cells[position - 1] = null;
+			const dump = orm
+				.from(batchValues([cells], ['v'], ['text']))
+				.limit(1)
+				.dump();
+			expect(dump.sql).toBe(
+				`SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS text[])) AS v WHERE CASE WHEN ${test} THEN true ELSE CAST(pg_catalog.concat('batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS batch LIMIT 1`,
+			);
+			expect(dump.params).toStrictEqual([cells]);
+		},
+	);
+
+	it.each([
+		{ length: 32_767, count: 2, form: 'bitmap' },
+		{ length: 32_768, count: 2, form: 'sparse' },
+		{ length: 100_000, count: 128, form: 'sparse' },
+		{ length: 100_000, count: 129, form: 'bitmap' },
+	])(
+		'uses the $form guard for $count NULL positions in $length cells',
+		({ length, count, form }) => {
+			const orm = buildOrm();
+			const cells: (string | null)[] = Array(length).fill('a');
+			cells[0] = null;
+			cells.fill(null, length - count + 1);
+			const dump = orm
+				.from(batchValues([cells], ['v'], ['text']))
+				.limit(1)
+				.dump();
+			expect(dump.params).toStrictEqual([cells]);
+			if (form === 'sparse') {
+				expect(dump.sql).toContain(
+					'(SELECT CAST($1 AS text[]) AS cells OFFSET 0) AS bound_array',
+				);
+				expect(dump.sql).toContain(
+					'bound_array.cells[1] IS DISTINCT FROM NULL OR',
+				);
+				expect(dump.sql).toContain(
+					`bound_array.cells[${length}] IS DISTINCT FROM NULL)`,
+				);
+				expect(dump.sql.match(/bound_array\.cells\[/g)).toHaveLength(count);
+				expect(dump.sql).not.toContain('pg_catalog.get_bit');
+			} else {
+				expect(dump.sql).toContain('pg_catalog.get_bit');
+				expect(dump.sql).not.toContain('bound_array.cells[');
+			}
+		},
+	);
+
 	it('T2: ordinality adds an ord column', () => {
 		const orm = buildOrm();
 		const batch = batchValues(

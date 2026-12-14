@@ -20,6 +20,7 @@ import type {
 	A_ArrayExpr,
 	A_Const,
 	A_Expr,
+	A_Indirection,
 	Alias,
 	BoolExpr,
 	CaseExpr,
@@ -177,12 +178,17 @@ export function deparse(node: Node): string {
 		case 'RangeSubselect':
 			return deparseRangeSubselect(inner as Record<string, unknown>);
 		case 'A_Indirection': {
-			// (<composite value>).* or (<composite value>).<field>
-			const indirection = inner as { arg: Node; indirection?: Node[] };
-			const path = (indirection.indirection ?? []).map((step) =>
-				'A_Star' in (step as object) ? '*' : nodeToStr(step),
-			);
-			return `(${deparse(indirection.arg)}).${path.join('.')}`;
+			const { arg, indirection: path = [] } = inner as A_Indirection;
+			const base = arg ? deparse(arg) : '';
+			const first = path[0];
+			const suffix = path.map((step) => {
+				if ('A_Indices' in step) {
+					const { uidx } = step.A_Indices;
+					return `[${uidx ? deparse(uidx) : ''}]`;
+				}
+				return `.${'A_Star' in step ? '*' : nodeToStr(step)}`;
+			});
+			return `${arg && 'ColumnRef' in arg && first && 'A_Indices' in first ? base : `(${base})`}${suffix.join('')}`;
 		}
 		default:
 			throw new Error(`deparse: unsupported AST node type: ${key}`);

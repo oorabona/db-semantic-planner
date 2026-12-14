@@ -57,8 +57,8 @@ import { normalizeSQL } from '../ast-helpers.js';
 import { intentToDecisions } from '../intent-to-decisions.js';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
-const expectedNullGuard = (label: string, array: string, mask: string) =>
-	`CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT pg_catalog.unnest(${array}) AS value, pg_catalog.generate_subscripts(${array}, 1) AS position) AS bound_cells WHERE pg_catalog.get_bit('${mask}'::pg_catalog.varbit, position OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('${label}: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(${array})) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END`;
+const expectedNullGuard = (label: string, array: string, position: number) =>
+	`CASE WHEN NOT ((${array})[${position}] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('${label}: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(${array})) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END`;
 
 // ---------------------------------------------------------------------------
 // Test schema: departments → employees (1:N)
@@ -2527,7 +2527,7 @@ describe('NQL → SQL multi-row INSERT E2E', () => {
 				return database.nql(tag(`insert into docs ${text}`)).dump();
 			};
 			expect(dump(51)).toMatchObject({
-				sql: `${sql} ${source} WHERE ${expectedNullGuard('insert into docs', 'CAST($2 AS text[])', 'x4000000000000')}`,
+				sql: `${sql} ${source} WHERE ${expectedNullGuard('insert into docs', 'CAST($2 AS text[])', 2)}`,
 				parameters: [ids, labels, docs],
 			});
 			expect(dump(50)).toMatchObject({
@@ -2547,7 +2547,7 @@ describe('NQL → SQL multi-row INSERT E2E', () => {
 				batchThreshold: 0,
 			}),
 		).toMatchObject({
-			sql: `INSERT INTO items (id, label, doc) ${source} WHERE ${expectedNullGuard('upsert into items', 'CAST($2 AS text[])', 'x8')} ON CONFLICT (id) DO UPDATE SET id = $4, label = $5, doc = $6`,
+			sql: `INSERT INTO items (id, label, doc) ${source} WHERE ${expectedNullGuard('upsert into items', 'CAST($2 AS text[])', 1)} ON CONFLICT (id) DO UPDATE SET id = $4, label = $5, doc = $6`,
 			parameters: [[1], [null], ['{}'], 1, null, '{}'],
 		});
 	});
