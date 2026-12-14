@@ -1,9 +1,12 @@
+import { writeFile } from 'node:fs/promises';
 import type { ModelIR } from '@dbsp/core';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { runPlan } from '../../packages/cli/src/commands/plan.js';
+import { CliFixtures, executeCli } from './testkit/cli.js';
 import { createSchema, dropSchema, getTestPool } from './testkit/index.js';
 
 const schemaName = 'plan_command_enum_add_value';
+const cliFixtures = new CliFixtures('plan_implicit_extension');
 
 function quoteIdent(value: string): string {
 	return `"${value.replaceAll('"', '""')}"`;
@@ -31,6 +34,7 @@ describe('dbsp plan: enum-add-value', () => {
 	beforeAll(async () => createSchema(schemaName));
 
 	afterEach(async () => {
+		await cliFixtures.cleanup();
 		const pool = await getTestPool();
 		if (plannedRunId) {
 			await pool.query(
@@ -74,6 +78,7 @@ describe('dbsp plan: enum-add-value', () => {
 				}),
 			},
 		);
+		plannedRunId = result.runId ?? undefined;
 
 		expect(result.proveKind).toBe('proven');
 		expect(result.persisted).toBe(true);
@@ -89,7 +94,6 @@ describe('dbsp plan: enum-add-value', () => {
 			),
 		).toEqual([]);
 		const runId = result.runId!;
-		plannedRunId = runId;
 		const verificationPool = await getTestPool();
 		const runs = await verificationPool.query(
 			'SELECT run_id FROM dbsp_meta.dbsp_transition_run WHERE run_id = $1',
@@ -110,5 +114,76 @@ describe('dbsp plan: enum-add-value', () => {
 			[schemaName, 'moodType'],
 		);
 		expect(labels.rows.map((row) => row.label)).toEqual(['happy', 'sad']);
+	});
+
+	it('keeps ordinary extensions in CLI comparison and in the proven declarations', async () => {
+		const fixture = await cliFixtures.prepared('');
+		const target = quoteIdent(fixture.schema);
+		await fixture.pool.query(
+			`CREATE TYPE ${target}.mood AS ENUM ('happy', 'sad')`,
+		);
+		await fixture.pool.query(
+			`CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA ${target}`,
+		);
+		const planWithExtensions = async (extensions: string[]) => {
+			await writeFile(
+				fixture.schemaFile,
+				`
+				import { schema } from '@dbsp/core';
+				const desired = schema({}, undefined, undefined, { extensions: ${JSON.stringify(extensions)} });
+				const enums = new Map([['mood', {
+					name: 'mood', schema: ${JSON.stringify(fixture.schema)}, values: ['happy', 'sad', 'calm'],
+				}]]);
+				export default { ...desired, model: Object.assign(Object.create(desired.model), { enums }) };
+			`,
+			);
+			const cli = executeCli(fixture.directory, [
+				'plan',
+				fixture.schemaFile,
+				'--db',
+				fixture.databaseUrl,
+				'--schema',
+				fixture.schema,
+				'--dry-run',
+				'--format',
+				'json',
+			]);
+			return { status: cli.status, document: JSON.parse(cli.stdout) };
+		};
+		const missing = await planWithExtensions([
+			'plpgsql',
+			'dbsp_missing_extension',
+		]);
+		expect(missing.status).toBe(1);
+		expect(missing.document).toMatchObject({
+			compareKind: 'unsupported',
+			proveKind: 'blocked',
+		});
+		const proved = await planWithExtensions(['plpgsql', 'pg_trgm']);
+		expect(proved.status).toBe(0);
+		expect(proved.document).toMatchObject({ proveKind: 'proven' });
+		const declarations: NonNullable<
+			Awaited<ReturnType<typeof runPlan>>['plan']
+		>['declarations'] = proved.document.plan.declarations;
+		expect(
+			declarations?.declarations
+				.filter(({ address }) => address.kind === 'extension')
+				.map(({ address }) => address.name),
+		).toEqual(['pg_trgm']);
+		await fixture.pool.query(`ALTER TYPE ${target}.mood ADD VALUE 'calm'`);
+		const second = await planWithExtensions(['plpgsql', 'pg_trgm']);
+		expect(second.status).toBe(0);
+		expect(second.document).toMatchObject({
+			proveKind: 'no-drift',
+			runId: null,
+		});
+		expect(second.document).not.toHaveProperty('plan');
+		const catalogue = await fixture.pool.query(
+			"SELECT extname FROM pg_catalog.pg_extension WHERE extname IN ('plpgsql', 'pg_trgm') ORDER BY extname",
+		);
+		expect(catalogue.rows).toEqual([
+			{ extname: 'pg_trgm' },
+			{ extname: 'plpgsql' },
+		]);
 	});
 });
