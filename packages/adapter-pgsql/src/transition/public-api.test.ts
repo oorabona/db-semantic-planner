@@ -233,6 +233,11 @@ describe('public convergePg', () => {
 			[{ ['k'.repeat(64)]: true }, `"${'k'.repeat(64)}"`],
 			[{ ['😀'.repeat(65)]: true }, `"${'😀'.repeat(64)}..."`],
 			[{ '': true }, '""'],
+			[{ mode: 'check', constructor: 'startup' }, '"constructor"'],
+			[{ ['😀'.repeat(64)]: true }, `"${'😀'.repeat(64)}"`],
+			[{ [`A${'😀'.repeat(63)}Z`]: true }, `"A${'😀'.repeat(63)}..."`],
+			[{ [`${'x'.repeat(63)}é`]: true }, `"${'x'.repeat(63)}e..."`],
+			[{ [`${'x'.repeat(63)}\n`]: true }, `"${'x'.repeat(63)}\\n"`],
 		] as const) {
 			let caught: unknown;
 			try {
