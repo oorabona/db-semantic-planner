@@ -4510,13 +4510,15 @@ describe('matchInput', () => {
 						k: String(index + 1),
 						v: index === 1 ? v : 'a',
 					}));
-				const hook = vi.fn(<T>(ctx: MutationHookContext<T>) => ({
-					...ctx,
-					data: rows(hookValue) as T[],
-				}));
+				const hook = vi.fn();
 				const db = makeMatchOrm(
 					connection,
-					createHookManager().beforeMutation(hook),
+					createHookManager().beforeMutation(
+						<T>(ctx: MutationHookContext<T>) => {
+							hook();
+							return { ...ctx, data: rows(hookValue) as T[] };
+						},
+					),
 				);
 				const write = db.insert('null_setting').values(rows(dumpValue));
 				expect(write.dump().sql.includes('pg_catalog.get_bit(')).toBe(
@@ -5377,14 +5379,12 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					);
 				}
 				await client.query('TRUNCATE typed_batch');
-				const intervals = db
-					.insert('typed_batch')
-					.values(
-						ids.map((id) => ({
-							id,
-							duration: id === 2 ? null : '2 days 4 hours',
-						})),
-					);
+				const intervals = db.insert('typed_batch').values(
+					ids.map((id) => ({
+						id,
+						duration: id === 2 ? null : '2 days 4 hours',
+					})),
+				);
 				const intervalSql = intervals.dump().sql;
 				expect(
 					intervalSql.match(/CAST\(\$2 AS interval day\[\]\)/g),
@@ -5513,7 +5513,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 						label: 'update items',
 						n: 4,
 						existing: true,
-						build: () => scoped.update('items').batchSet('id', short),
+						build: () => scoped.update('items').batchSet('id', short as never),
 					},
 					{
 						label: 'update items',
@@ -5522,7 +5522,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 						build: () =>
 							scoped
 								.update('items')
-								.batchSet('id', short, { duplicateMatchCheck: true }),
+								.batchSet('id', short as never, { duplicateMatchCheck: true }),
 					},
 					{
 						label: 'insert into items',
@@ -5574,7 +5574,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 						build: () =>
 							scoped
 								.update('items')
-								.batchSet('id', short)
+								.batchSet('id', short as never)
 								.where(inArray('id', [])),
 					},
 					{
@@ -5605,7 +5605,11 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 						'all' in builder ? builder.all() : builder.execute();
 					await client.query('TRUNCATE items');
 					const existing =
-						test.existing === true ? test.n : (test.existing ?? 0);
+						typeof test.existing === 'number'
+							? test.existing
+							: test.existing
+								? test.n
+								: 0;
 					if (test.existing) {
 						await client.query(
 							"INSERT INTO items SELECT id, 'old' FROM generate_series(1, $1) AS id",
@@ -5782,7 +5786,10 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 						"INSERT INTO switched VALUES (1, 'old'), (2, 'old'), (3, 'old'), (4, 'old')",
 					);
 					await expect(
-						scoped.update('switched').batchSet('id', input).execute(),
+						scoped
+							.update('switched')
+							.batchSet('id', input as never)
+							.execute(),
 					).rejects.toMatchObject({
 						code: '22P02',
 						message:
