@@ -120,8 +120,8 @@ A `ColumnRef` value resolves like `exprRef('table.column')`. Inside a subquery o
 subquery's row, not the outer one: write `outerRef('column')` to compare with the enclosing row. A table the
 query cannot see is refused when the query is planned.
 
-A plain object shaped like a parameter, `{ kind: 'param', value }`, binds `value`. To bind such an object as data,
-wrap it in `param()`.
+In a predicate operand, a plain object shaped like a parameter, `{ kind: 'param', value }`, binds `value`.
+Wrap it in `param()` to compare with the whole document. See [mutation values](./mutations#values) for write assignments.
 
 A query builder (`orm.select(...)`, `subquery('t').select('col')`) is a scalar subquery: `eq('id', builder)`,
 `{ id: builder }` and `{ id: { $gt: builder } }` compare with `(SELECT …)`, the object-filter operators compiling as

@@ -53,8 +53,10 @@ export {
 export {
 	coerceReference,
 	coerceValue,
+	isFluentMutationRecord,
 	isValueExpression,
 	leafKind,
+	mutationDocumentShape,
 } from './dx/coerce.js';
 export {
 	countDistinctRelationPathsByName,
@@ -67,6 +69,10 @@ export {
 	stringAgg,
 	validateTypeName,
 } from './dx/index.js';
+export {
+	FLUENT_MUTATION_VALUES,
+	type FluentMutationCompileOptions,
+} from './dx/mutation-builders.js';
 export { compileNqlRead, createBindingFinalPlan } from './dx/nql.js';
 export { type RefDefinition, validateSchemaIndexOptions } from './dx/schema.js';
 export {

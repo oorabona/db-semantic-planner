@@ -39,7 +39,9 @@ import {
 	coerceInitialMutationValue,
 	coerceValue,
 	DeferredMutationValue,
+	isFluentMutationRecord,
 	leafKind,
+	mutationDocumentShape,
 } from './coerce.js';
 import {
 	ExecutionError,
@@ -179,7 +181,7 @@ function coerceMutationValues<T extends object>(
 		const value = row[key];
 		const leaf = initialValues
 			? coerceInitialMutationValue(value, helper)
-			: isSqlRaw(value)
+			: isFluentMutationRecord(value, 'scalar') || isSqlRaw(value)
 				? value
 				: coerceValue(value, helper, 'mutation value');
 		entries.push([key, leaf]);
@@ -280,6 +282,15 @@ export interface MutationDump {
 	/** Compile-only statement sequence for multi-statement NQL programs. */
 	readonly sequence?: readonly DumpSequenceStep[];
 }
+
+/** Distinguishes fluent write values from structural cells in adapter intents. */
+export const FLUENT_MUTATION_VALUES = Symbol.for(
+	'dbsp.fluent-mutation-values.v1',
+);
+
+export type FluentMutationCompileOptions = CompileOptions & {
+	readonly [FLUENT_MUTATION_VALUES]?: true;
+};
 
 /**
  * Compile a mutation intent through the adapter's mutation-specific compiler.
@@ -748,10 +759,31 @@ function writtenValuesOf(intent: MutationIntent): WrittenValues | undefined {
 	}
 }
 
+/** Keep the document's prototype and avoid materializing getters in snapshots. */
+function copyFluentParamRecord(record: object): object {
+	const descriptors = Object.getOwnPropertyDescriptors(record);
+	for (const key of Reflect.ownKeys(descriptors)) {
+		const descriptor = Reflect.get(descriptors, key) as PropertyDescriptor;
+		if (!descriptor.enumerable || !('value' in descriptor)) continue;
+		descriptor.writable = true;
+		descriptor.configurable = true;
+	}
+	return Object.create(Object.getPrototypeOf(record), descriptors);
+}
+
 /** Keep matching cells shared while copying their row containers. */
-function copyCell(cell: unknown, preserveDescriptors: boolean): unknown {
+function copyCell(
+	cell: unknown,
+	preserveDescriptors: boolean,
+	fluent: boolean,
+): unknown {
 	if (DeferredMutationValue.is(cell)) cell = cell.resolve(preserveDescriptors);
 	if (preserveDescriptors) return cell;
+	if (fluent && isFluentMutationRecord(cell, 'batch')) {
+		return mutationDocumentShape(cell) === 'param'
+			? copyFluentParamRecord(cell)
+			: cell;
+	}
 	return isPlainParamCell(cell) ? { ...(cell as object) } : cell;
 }
 
@@ -766,12 +798,18 @@ function isPlainParamCell(cell: unknown): boolean {
 function copyRow(
 	row: Record<string, unknown>,
 	preserveDescriptors = false,
+	fluent = false,
+	matchColumns?: readonly string[],
 ): Record<string, unknown> {
 	// Own data properties, so a column named `__proto__` stays a column.
 	return Object.fromEntries(
 		Object.keys(row).map((key) => [
 			key,
-			copyCell(row[key], preserveDescriptors),
+			copyCell(
+				row[key],
+				preserveDescriptors,
+				fluent && !matchColumns?.includes(key),
+			),
 		]),
 	);
 }
@@ -779,12 +817,14 @@ function copyRow(
 function copyWrittenValues(
 	values: WrittenValues,
 	preserveDescriptors = false,
+	fluent = false,
+	matchColumns?: readonly string[],
 ): WrittenValues {
 	return Array.isArray(values)
 		? (values as readonly Record<string, unknown>[]).map((row) =>
-				copyRow(row, preserveDescriptors),
+				copyRow(row, preserveDescriptors, fluent, matchColumns),
 			)
-		: copyRow(values as Record<string, unknown>, preserveDescriptors);
+		: copyRow(values as Record<string, unknown>, preserveDescriptors, fluent);
 }
 
 /** The intent with its written-values member replaced (an NQL upsert keeps one row object for both branches). */
@@ -940,6 +980,9 @@ function createMutationHookAcceptance(
 	// the top level, so an in-place `where`, `table` or `allowAll` edit throws.
 	const fixedIntent = Object.freeze({ ...intent }) as MutationIntent;
 	const nqlUpsert = ctx.nql && intent.type === 'upsert';
+	const fluent = !ctx.nql;
+	const matchColumns =
+		intent.type === 'batchUpdate' ? intent.matchColumns : undefined;
 	const matchInput =
 		(intent.type === 'insert' || intent.type === 'upsert') &&
 		intent.matchInput === true;
@@ -947,7 +990,7 @@ function createMutationHookAcceptance(
 		const values = writtenValuesOf(intent);
 		return values === undefined
 			? undefined
-			: copyWrittenValues(values, matchInput);
+			: copyWrittenValues(values, matchInput, fluent, matchColumns);
 	})();
 	let correlationId: string | undefined;
 
@@ -962,7 +1005,7 @@ function createMutationHookAcceptance(
 				? fixedIntent
 				: withWrittenValues(
 						intent,
-						copyWrittenValues(accepted, matchInput),
+						copyWrittenValues(accepted, matchInput, fluent, matchColumns),
 						ctx.nql,
 					);
 		const { cardinality, data } = extractMutationIntentData(view);
@@ -1019,6 +1062,7 @@ function createMutationHookAcceptance(
 				return copyWrittenValues(
 					rows as readonly Record<string, unknown>[],
 					matchInput,
+					fluent,
 				);
 			}
 			case 'update': {
@@ -1042,7 +1086,7 @@ function createMutationHookAcceptance(
 							? undefined
 							: [accepted as Record<string, unknown>],
 					);
-				return copyWrittenValues(coerced);
+				return copyWrittenValues(coerced, false, fluent);
 			}
 			case 'batchUpdate': {
 				if (!Array.isArray(data) || data.length === 0)
@@ -1061,7 +1105,7 @@ function createMutationHookAcceptance(
 				);
 				assertMutationPayloadColumns('update', ctx.model, ctx.table, columns);
 				const batchRows = (data as readonly Record<string, unknown>[]).map(
-					(row) => copyRow(row),
+					(row) => copyRow(row, false, fluent, intent.matchColumns),
 				);
 				if (ctx.nql)
 					assertNqlCells(
@@ -1160,6 +1204,7 @@ function copyRows(
  */
 export function copyMutationIntent<TIntent extends MutationIntent>(
 	intent: TIntent,
+	fluent = false,
 ): TIntent {
 	const base = intent as MutationIntent;
 	switch (base.type) {
@@ -1167,13 +1212,13 @@ export function copyMutationIntent<TIntent extends MutationIntent>(
 			return {
 				...base,
 				values: base.values.map((row) =>
-					copyRow(row, base.matchInput === true),
+					copyRow(row, base.matchInput === true, fluent),
 				),
 				...copyReturning(base),
 			} as unknown as TIntent;
 		case 'upsert': {
 			const values = base.values.map((row) =>
-				copyRow(row, base.matchInput === true),
+				copyRow(row, base.matchInput === true, fluent),
 			);
 			const sharedRow =
 				base.action.type === 'doUpdate' &&
@@ -1186,7 +1231,7 @@ export function copyMutationIntent<TIntent extends MutationIntent>(
 							...(base.action.set !== undefined && {
 								set: sharedRow
 									? (values[0] as Record<string, unknown>)
-									: copyRow(base.action.set),
+									: copyRow(base.action.set, false, fluent),
 							}),
 						}
 					: { ...base.action };
@@ -1205,16 +1250,18 @@ export function copyMutationIntent<TIntent extends MutationIntent>(
 		case 'update':
 			return {
 				...base,
-				set: copyRow(base.set),
+				set: copyRow(base.set, false, fluent),
 				...copyReturning(base),
 			} as unknown as TIntent;
 		case 'batchUpdate':
 			return {
 				...base,
 				matchColumns: [...base.matchColumns],
-				updates: base.updates.map((row) => copyRow(row)),
+				updates: base.updates.map((row) =>
+					copyRow(row, false, fluent, base.matchColumns),
+				),
 				...(base.scalarSet !== undefined && {
-					scalarSet: copyRow(base.scalarSet),
+					scalarSet: copyRow(base.scalarSet, false, fluent),
 				}),
 				...copyReturning(base),
 			} as unknown as TIntent;
@@ -1262,7 +1309,7 @@ export function copyMutationIntent<TIntent extends MutationIntent>(
 						? {
 								...base.action,
 								...(base.action.set !== undefined && {
-									set: copyRow(base.action.set),
+									set: copyRow(base.action.set, false, fluent),
 								}),
 							}
 						: { ...base.action },
@@ -1337,7 +1384,7 @@ abstract class MutationBuilderBase<
 
 	/** The intent of one execution or dump: new containers on every call (#648). */
 	protected executionIntent(): TIntent {
-		return copyMutationIntent(this.buildIntent());
+		return copyMutationIntent(this.buildIntent(), true);
 	}
 
 	/** Delegate to the adapter's mutation-specific compile method. */
@@ -1378,10 +1425,11 @@ abstract class MutationBuilderBase<
 	dump(extraOptions?: CompileOptions): MutationDump {
 		const adapter = this.requireAdapter('dump');
 		const intent = this.executionIntent();
-		const compileOptions: CompileOptions = {
+		const compileOptions: FluentMutationCompileOptions = {
 			model: this.model,
 			...(this.schemaName !== undefined && { schemaName: this.schemaName }),
 			...extraOptions,
+			[FLUENT_MUTATION_VALUES]: true,
 		};
 		const compiled = this.compileIntent(
 			adapter,
@@ -1471,9 +1519,10 @@ abstract class MutationBuilderBase<
 		intent: TIntent,
 		operation = `${this.operationName}()`,
 	): PreparedMutationExecution<T> {
-		const compileOptions: CompileOptions = {
+		const compileOptions: FluentMutationCompileOptions = {
 			model: this.model,
 			...(this.schemaName ? { schemaName: this.schemaName } : {}),
+			[FLUENT_MUTATION_VALUES]: true,
 		};
 		const compiled = this.compileIntent(adapter, intent, compileOptions);
 		if (this.matchInput && typeof adapter.executeWithMeta !== 'function')

@@ -140,6 +140,11 @@ Every argument belongs to one of four classes, recorded per argument in the appe
      (#1135); a parameter inside an expression binds v unchanged;
    - `literal(v)` always inlines v, a string `literal()` in a CASE result included;
    - `exprRef('c')` always references a column.
+
+   **Amendment (2026-12-14, #1291).** Plain documents with parameter or outer-reference fields are data in
+   ordinary fluent write assignments, including `batchSet()` assignment cells. Actual expressions, match keys and
+   raw adapter intent cells keep their existing rules.
+
 4. **`sql()` raw markers keep a limited role.** They are valid in `set`, `doUpdate`, batch `scalarSet` and, from
    delivery 4, INSERT and UPSERT `values()` cells, and are refused by name in any other leaf instead of being bound
    as an object (F14). A `sql()` marker in a `batchSet` row cell is refused by name (#1089).

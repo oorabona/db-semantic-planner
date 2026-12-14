@@ -265,11 +265,13 @@ accepted. The text of a `sql()` marker is not analysed.
 `excluded` (the row proposed by an upsert) is not visible to expressions: write `sql('excluded.price')`, or call
 `doUpdate()` without arguments to set every non-conflict column from it.
 
-In ordinary mutations, the content of an array or a plain object is bound as given (an array in a json column becomes its JSON text, see [JSON arrays](#json-arrays)): a `jsonb` document with a `kind` key stays data, except
-two reserved shapes. `{ kind: 'param', value }` is unwrapped to its `value`, and `{ kind: 'ref', column, outer: true }`
-is read as an `outerRef()` (refused as a value). Wrap such a document in `param()` to bind it whole:
-`set({ meta: param({ kind: 'param', value: 5 }) })`.
-Matching mutations preserve plain JSON documents with either shape.
+In ordinary mutations, a plain object is bound as data regardless of its keys, including
+`{ kind: 'param', value }` and `{ kind: 'ref', column, outer: true }`. Scalar assignments also accept ordinary
+objects from another JavaScript realm. Use `param(value)` to bind an explicit parameter and `outerRef(column)`
+inside a subquery to reference its enclosing row. See [JSON arrays](#json-arrays) for array values.
+
+An insert or upsert batch whose proposed rows contain a plain document with either shape above uses
+`VALUES`. Other eligible batches use column arrays.
 
 ### JSON arrays
 
@@ -325,12 +327,16 @@ Successive `.where()` calls on `update()`, `modify()` and `delete()` combine wit
 Each row column travels to PostgreSQL as one array, so a row cell must be a plain value that array carries as `set()` would store it. These cells are refused by name, with the row index and column, before any SQL runs:
 
 - an expression, `param()`, `sql()`, a column reference or a query builder: batch cells are plain values, use `set()` per row (complete an unfinished `caseWhen()` with `.else(value)` first);
-- `outerRef()` or a plain document of that shape: a batch row has no enclosing query, so pass the value, or `JSON.stringify(document)` for JSON data;
+- `outerRef()`: a batch row has no enclosing query;
 - a JavaScript array in a match column (a JavaScript array is not a match key; match on a scalar column), or in an assignment column that is not a json column (pass a value the column type accepts); in a json assignment column it is bound as its JSON text (see [JSON arrays](#json-arrays));
-- a plain object shaped like a `param()` intent (`{ kind: 'param', value }`): pass `JSON.stringify(document)` for JSON data;
+- a match key shaped like a parameter or an outer reference: match keys keep their existing comparison rules;
 - a class instance, or an object with an accessor or a function property: pass a string;
 - a binary value (`Buffer`, `Uint8Array`, …) in a column that is not `bytea`;
 - `null` or `undefined` in a match column: a `NULL` key matches no row, so update that row with `where()` and `set()`.
+
+In an assignment column, a plain document can have either of the shapes shown in [Values](#values).
+The parameter-shaped assignment with a non-enumerable `value` getter carries its enumerable data fields
+without calling that getter. An enumerable accessor is still refused.
 
 Two rows with the same match key (equal strings, numbers, booleans, bigints, dates or binary values) are refused too: PostgreSQL would update that row from one of them in no defined order. Merge them, or split the batch.
 

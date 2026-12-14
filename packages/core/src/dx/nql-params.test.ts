@@ -1016,6 +1016,25 @@ describe('NQL beforeMutation written values', () => {
 		expect(compile).not.toHaveBeenCalled();
 		expect(statements).toEqual([]);
 	});
+
+	it('refuses a bare outer-reference document in NQL beforeMutation data', async () => {
+		const { orm, statements, compile } = recordingNqlOrm(
+			before((ctx) => ({
+				...ctx,
+				data: {
+					...(ctx.data as Record<string, unknown>),
+					name: { kind: 'ref', column: 'name', outer: true },
+				},
+			})),
+		);
+		await expect(
+			orm.nql<unknown>`insert into users set name = ${'caller'}`.run(),
+		).rejects.toThrow(
+			"beforeMutation value for column 'name' is outerRef(); an NQL mutation's hook data must be a plain value or a param cell",
+		);
+		expect(compile).not.toHaveBeenCalled();
+		expect(statements).toEqual([]);
+	});
 });
 
 describe('FEAT-134 nqlRaw brand guard', () => {

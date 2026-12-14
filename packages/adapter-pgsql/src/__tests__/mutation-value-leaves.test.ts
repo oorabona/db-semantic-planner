@@ -713,7 +713,12 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 		for (const options of [undefined, UNNEST])
 			expect(insert(paramShaped, options)).toEqual({
 				sql: 'INSERT INTO posts (id, meta) VALUES ($1, $2), ($3, $4)',
-				params: [1, 5, 2, 6],
+				params: [
+					1,
+					{ kind: 'param', value: 5 },
+					2,
+					{ kind: 'param', value: 6 },
+				],
 			});
 		const x = { kind: 'literal', value: 'x' };
 		const y = { kind: 'literal', value: 'y' };

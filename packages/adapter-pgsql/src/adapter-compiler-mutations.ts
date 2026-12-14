@@ -16,8 +16,10 @@ import {
 import {
 	coerceValue,
 	inspectMutationRows,
+	isFluentMutationRecord,
 	isValueExpression,
 	leafKind,
+	mutationDocumentShape,
 	resolveSelectWhere,
 	resolveValueExpression,
 } from '@dbsp/core/internal';
@@ -128,6 +130,7 @@ import {
 	isCompiledMutationValue,
 } from './mutations/mutation-compiler.js';
 import { unwrapParamIntent } from './param-intent.js';
+import { createParamRef } from './param-ref.js';
 import {
 	finalizeEnvelope,
 	fromAstProjection,
@@ -529,6 +532,7 @@ type MutationValuePreparer = ((
 ) => unknown) & {
 	readonly jsonArrayInValues: () => boolean;
 	readonly writeJsonArray: JsonArrayWriter;
+	readonly fluentData: (value: unknown) => object | undefined;
 };
 
 /** The expression intent of an expression value (ADR 0011), if it is one. */
@@ -569,6 +573,20 @@ function mutationValuePreparer(
 	operation: 'insert' | 'update' | 'upsert',
 ): MutationValuePreparer {
 	const writeJsonArray = jsonArrayWriter(deps, table, operation);
+	const fluentData = (value: unknown): object | undefined => {
+		if (!deps.fluentMutationValues || !isFluentMutationRecord(value, 'scalar'))
+			return undefined;
+		if (mutationDocumentShape(value) === undefined) return value;
+		// Bind once without structural interpretation. A compiled cell stays on
+		// VALUES when used in a proposed row, preserving the existing transport.
+		return {
+			[COMPILED_MUTATION_VALUE]: true,
+			compile(state) {
+				state.parameters.push(value);
+				return createParamRef(++state.paramIndex);
+			},
+		} satisfies CompiledMutationValue;
+	};
 	let jsonArrayInValues = false;
 	const valueScope = () => {
 		const allocator = new RangeAllocator();
@@ -598,6 +616,8 @@ function mutationValuePreparer(
 		position: MutationValuePosition,
 		column: string,
 	): unknown => {
+		const data = fluentData(value);
+		if (data !== undefined) return data;
 		const json = writeJsonArray(column, value);
 		if (json !== undefined) {
 			if (position === 'VALUES') jsonArrayInValues = true;
@@ -638,6 +658,7 @@ function mutationValuePreparer(
 	return Object.assign(prepare, {
 		jsonArrayInValues: () => jsonArrayInValues,
 		writeJsonArray,
+		fluentData,
 	});
 }
 
@@ -646,7 +667,7 @@ function mutationValuePreparer(
  * what VALUES stores. An expression value or a `sql()` marker never is; a
  * `param(v)` is judged by `v`, read for transport only.
  */
-function carriedByUnnest(cell: unknown): boolean {
+function carriedByUnnest(cell: unknown, plainData = false): boolean {
 	if (isCompiledMutationValue(cell) || isSqlRaw(cell)) return false;
 	let value = cell;
 	if (
@@ -660,7 +681,7 @@ function carriedByUnnest(cell: unknown): boolean {
 		value = (
 			(cell as { intent: { value: unknown } }).intent as { value: unknown }
 		).value;
-	else if (isParamIntent(cell)) return false;
+	else if (!plainData && isParamIntent(cell)) return false;
 	if (value === null || value === undefined) return true;
 	switch (typeof value) {
 		case 'string':
@@ -691,7 +712,7 @@ function carriedByUnnest(cell: unknown): boolean {
 			typeof descriptor.value === 'function'
 		)
 			return false;
-	return !isParamIntent(value);
+	return plainData || !isParamIntent(value);
 }
 
 /** The column-array cells of an unnest batch: a `param(v)` contributes `v`. */
@@ -884,6 +905,7 @@ function assertBatchCell(
 	row: number,
 	isMatchColumn: boolean,
 	elementType: () => string,
+	plainData = false,
 ): void {
 	const refuse = (kind: string, remedy: string): never => {
 		throw new InvalidOperationError(
@@ -891,7 +913,7 @@ function assertBatchCell(
 			`batchSet row ${row} column '${column}' is ${kind}; ${remedy}`,
 		);
 	};
-	const kind = leafKind(cell);
+	const kind = plainData ? 'a plain object' : leafKind(cell);
 	if (DX_LEAF_KINDS.has(kind)) refuse(kind, uncarriedRemedy(kind));
 	if (Array.isArray(cell))
 		refuse(
@@ -900,7 +922,7 @@ function assertBatchCell(
 				? 'a JavaScript array is not a match key; match on a scalar column'
 				: 'pass a value the column type accepts',
 		);
-	if (!carriedByUnnest(cell)) {
+	if (!carriedByUnnest(cell, plainData)) {
 		const uncarried = uncarriedKind(cell);
 		refuse(uncarried, uncarriedRemedy(uncarried));
 	}
@@ -914,6 +936,19 @@ function assertBatchCell(
 			kind,
 			'a NULL match key matches no row; update that row with where() and set()',
 		);
+}
+
+function copyEnumerableBatchFields(record: object): object {
+	const descriptors = Object.getOwnPropertyDescriptors(record);
+	const enumerable = Reflect.ownKeys(descriptors).filter(
+		(key) => (Reflect.get(descriptors, key) as PropertyDescriptor).enumerable,
+	);
+	return Object.create(
+		Object.getPrototypeOf(record),
+		Object.fromEntries(
+			enumerable.map((key) => [key, Reflect.get(descriptors, key)]),
+		),
+	);
 }
 
 // ============================================================================
@@ -982,7 +1017,7 @@ export function compileInsert(
 		eligible &&
 		!hasArrayTypedColumn(candidateTypes) &&
 		!prepare.jsonArrayInValues() &&
-		values.every((row) => row.every(carriedByUnnest)) &&
+		values.every((row) => row.every((cell) => carriedByUnnest(cell))) &&
 		!needsValuesStrategy(intent.table, columns, values, candidateTypes, deps);
 	const columnTypes = getColumnTypes(
 		intent.table,
@@ -1353,16 +1388,31 @@ export function compileBatchUpdate(
 		allColumns.map((col) => {
 			if (!rowKeys[index]?.has(col)) return null;
 			const read = row[col];
+			const match = matchColumnSet.has(col);
+			const plainData =
+				!match &&
+				deps.fluentMutationValues === true &&
+				isFluentMutationRecord(read, 'batch');
 			const cell =
-				Array.isArray(read) && !matchColumnSet.has(col)
-					? (prepare.writeJsonArray(col, read) ?? read)
-					: read;
-			assertBatchCell(cell, col, index, matchColumnSet.has(col), () =>
-				unnestElementType(
-					declaredMutationColumn(deps, intent.table, col),
-					columnTypes,
-					cell,
-				),
+				plainData && mutationDocumentShape(read) === 'param'
+					? // The old fluent copy selected enumerable fields. Keep that
+						// projection without invoking getters or flattening descriptors.
+						copyEnumerableBatchFields(read)
+					: Array.isArray(read) && !match
+						? (prepare.writeJsonArray(col, read) ?? read)
+						: read;
+			assertBatchCell(
+				cell,
+				col,
+				index,
+				match,
+				() =>
+					unnestElementType(
+						declaredMutationColumn(deps, intent.table, col),
+						columnTypes,
+						cell,
+					),
+				plainData,
 			);
 			return cell ?? null;
 		}),
@@ -1529,7 +1579,9 @@ function prepareConflictSet(
 	const scalarSet = Object.create(null) as Record<string, unknown>;
 	if (action.type === 'doUpdate' && action.set) {
 		for (const [key, val] of Object.entries(action.set)) {
-			if (isSqlRaw(val)) rawExprs[key] = val.sql;
+			const data = prepare.fluentData(val);
+			if (data !== undefined) scalarSet[key] = data;
+			else if (isSqlRaw(val)) rawExprs[key] = val.sql;
 			else {
 				const json = prepare.writeJsonArray(key, val);
 				// The public param() factory wraps its ParamIntent in an expression ref.
@@ -1768,7 +1820,7 @@ export function compileUpsert(
 		eligible &&
 		!hasArrayTypedColumn(candidateTypes) &&
 		!prepare.jsonArrayInValues() &&
-		values.every((row) => row.every(carriedByUnnest)) &&
+		values.every((row) => row.every((cell) => carriedByUnnest(cell))) &&
 		!needsValuesStrategy(intent.table, columns, values, candidateTypes, deps);
 
 	const config: UpsertConfig = {

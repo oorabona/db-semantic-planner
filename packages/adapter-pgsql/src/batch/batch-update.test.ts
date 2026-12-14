@@ -8,6 +8,7 @@
  *   [RETURNING ...]
  */
 
+import { runInNewContext } from 'node:vm';
 import {
 	caseWhen,
 	createOrm,
@@ -55,6 +56,59 @@ function makeOrm() {
 		}),
 	);
 }
+
+describe('#1291 fluent batch document cells', () => {
+	const definition = schema({
+		documents: {
+			id: { type: 'integer', primaryKey: true },
+			doc: 'jsonb',
+			tag: 'text',
+		},
+	});
+	const adapter = createPgCompileOnlyAdapter({ model: definition.model });
+	const orm = createOrm({ adapter, schema: definition });
+	const shapes = [
+		{ kind: 'param', value: null },
+		{ kind: 'ref', column: 'doc', outer: true },
+	] as const;
+
+	it.each(shapes)('binds %o only as a fluent assignment cell', (doc) => {
+		const mutation = orm
+			.update('documents')
+			.batchSet('id', [{ id: 1, doc }])
+			.set({ tag: 'changed' })
+			.where(eq('tag', 'previous'))
+			.dump();
+		expect(mutation.sql).toBe(
+			'UPDATE documents SET doc = t.doc,tag = $4 FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id, pg_catalog.unnest(CAST($3 AS jsonb[])) AS doc) AS t WHERE documents.id = t.id AND documents.tag = $1',
+		);
+		expect(mutation.parameters).toEqual(['previous', [1], [doc], 'changed']);
+		expect(() =>
+			adapter.compileBatchUpdate({
+				type: 'batchUpdate',
+				table: 'documents',
+				matchColumns: ['id'],
+				updates: [{ id: 1, doc }],
+			}),
+		).toThrow("batchSet row 0 column 'doc'");
+		expect(() =>
+			orm
+				.update('documents')
+				.batchSet('doc', [{ doc, tag: 'changed' }])
+				.dump(),
+		).toThrow("batchSet row 0 column 'doc'");
+	});
+
+	it('retains the batch boundary for a foreign ordinary record', () => {
+		const doc = runInNewContext('({tag:"foreign",value:7})');
+		expect(() =>
+			orm
+				.update('documents')
+				.batchSet('id', [{ id: 1, doc }])
+				.dump(),
+		).toThrow("batchSet row 0 column 'doc' is a class instance");
+	});
+});
 
 // ---------------------------------------------------------------------------
 // SC-05: Basic batch update

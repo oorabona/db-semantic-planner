@@ -47,6 +47,10 @@ const rootTypeAdditions = [
 const internalAdditions = [
 	// The mutation value rule's leaf and resolver (ADR 0011 delivery 4).
 	'coerceValue',
+	// Written-value classification shared with the adapter (#1291).
+	'FLUENT_MUTATION_VALUES',
+	'isFluentMutationRecord',
+	'mutationDocumentShape',
 	// The leaf rule of the adapter's extension helpers (ADR 0011, #1082).
 	'coerceReference',
 	'isValueExpression',
@@ -61,8 +65,11 @@ const internalAdditions = [
 	// The recursive emit refusal shared by planRecursive and compileRecursive (#1009).
 	'assertRecursiveEmitNotSet',
 ];
-// The scope a query is planned in: local sources and a body's enclosing query (#891 slice 5b).
-const internalTypeAdditions = ['PlanScope'];
+const internalTypeAdditions = [
+	// The scope a query is planned in: local sources and a body's enclosing query (#891 slice 5b).
+	'PlanScope',
+	'FluentMutationCompileOptions',
+];
 const rootNames = [
 	'AmbiguousIncludeError',
 	'NotYetSupportedError',

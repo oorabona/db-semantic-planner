@@ -618,6 +618,13 @@ describe('matchInput', () => {
 				.execute(),
 		).resolves.toStrictEqual(stored);
 		await expect(
+			orm()
+				.insert('cells')
+				.values({ doc: param(doc) } as never)
+				.returning(['doc'], enabled)
+				.execute(),
+		).resolves.toStrictEqual(stored);
+		await expect(
 			asWritten(doc)
 				.insert('cells')
 				.values({ doc: null } as never)
@@ -651,6 +658,7 @@ describe('matchInput', () => {
 			await connection.end();
 		}
 		expect(await query(`SELECT doc FROM ${scope}.cells ORDER BY id`)).toEqual([
+			{ doc: { kind: 'ref', column: 'id', outer: true } },
 			{ doc: { kind: 'ref', column: 'id', outer: true } },
 			{ doc: { kind: 'ref', column: 'id', outer: true } },
 		]);
@@ -1615,7 +1623,7 @@ describe('matchInput', () => {
 				await expect(ordinary.execute()).resolves.toStrictEqual([
 					{ doc: { kind: 'ref', tag: 'kept' } },
 				]);
-				expect(outer).toHaveBeenCalled();
+				expect(outer).not.toHaveBeenCalled();
 				await query(`TRUNCATE ${scope}.null_setting`);
 				recordings.length = 0;
 			}
@@ -4821,6 +4829,815 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 	afterAll(async () => {
 		await dropSchema(SCHEMA);
 		await closeTestDb();
+	});
+
+	describe('#1291 fluent mutation documents', () => {
+		const posts = `${SCHEMA}.posts`;
+		const stored = () =>
+			query(
+				`SELECT meta::text AS doc, meta IS NULL AS is_null FROM ${posts} WHERE id = 1`,
+			);
+		const proposed = { proposed: true };
+		const seed = async () =>
+			query(
+				`INSERT INTO ${posts} VALUES (1, 'old', NULL, '{"previous":true}')`,
+			);
+
+		it.each([
+			{
+				doc: { kind: 'param', value: null, tag: 'kept' },
+				text: '{"tag": "kept", "kind": "param", "value": null}',
+				json: '{"kind":"param","value":null,"tag":"kept"}',
+			},
+			{
+				doc: { kind: 'ref', column: 'doc', outer: true, tag: 'kept' },
+				text: '{"tag": "kept", "kind": "ref", "outer": true, "column": "doc"}',
+				json: '{"kind":"ref","column":"doc","outer":true,"tag":"kept"}',
+			},
+		])(
+			'stores the complete $doc.kind document on each write path',
+			async ({ doc, text, json }) => {
+				const row = { id: 1, meta: doc };
+				const batch = batchValues(
+					[[1], [proposed]],
+					['id', 'meta'],
+					['int4', 'jsonb'],
+				);
+				const paths = [
+					{
+						prior: false,
+						build: () => orm.insert('posts').values(row),
+						sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2)`,
+						params: [1, doc],
+					},
+					{
+						prior: false,
+						build: () =>
+							orm.insert('posts').values([row, { id: 2, meta: proposed }]),
+						sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2), ($3, $4)`,
+						params: [1, doc, 2, proposed],
+					},
+					{
+						prior: false,
+						build: () =>
+							orm.upsert('posts').values(row).onConflict(['id']).doNothing(),
+						sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`,
+						params: [1, doc],
+					},
+					{
+						prior: true,
+						build: () =>
+							orm.upsert('posts').values(row).onConflict(['id']).doUpdate(),
+						sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET meta = excluded.meta`,
+						params: [1, doc],
+					},
+					{
+						prior: true,
+						build: () =>
+							orm
+								.upsert('posts')
+								.values({ id: 1, meta: proposed })
+								.onConflict(['id'])
+								.doUpdate({ meta: doc }),
+						sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET meta = $3`,
+						params: [1, proposed, doc],
+					},
+					{
+						prior: true,
+						build: () =>
+							orm
+								.upsert('posts')
+								.from(batch)
+								.onConflict(['id'])
+								.doUpdate({ meta: doc }),
+						sql: `INSERT INTO ${posts} (id, meta) SELECT batch.id, batch.meta FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS jsonb[])) AS meta) AS batch ON CONFLICT (id) DO UPDATE SET meta = $3`,
+						params: [[1], [proposed], doc],
+					},
+					{
+						prior: true,
+						build: () =>
+							orm.update('posts').where(eq('id', 1)).set({ meta: doc }),
+						sql: `UPDATE ${posts} SET meta = $1 WHERE posts.id = $2`,
+						params: [doc, 1],
+					},
+					{
+						prior: true,
+						build: () =>
+							orm
+								.update('posts')
+								.batchSet('id', [{ id: 1, title: 'changed' }])
+								.set({ meta: doc }),
+						sql: `UPDATE ${posts} SET title = t.title,meta = $3 FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS title) AS t WHERE posts.id = t.id`,
+						params: [[1], ['changed'], doc],
+					},
+					{
+						prior: true,
+						build: () => orm.update('posts').batchSet('id', [row]),
+						sql: `UPDATE ${posts} SET meta = t.meta FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS jsonb[])) AS meta) AS t WHERE posts.id = t.id`,
+						params: [[1], [doc]],
+					},
+				];
+				for (const { prior, build, sql, params } of paths) {
+					await query(`TRUNCATE ${posts}`);
+					if (prior) await seed();
+					const write = build();
+					expect(write.dump()).toMatchObject({ sql, parameters: params });
+					await write.execute();
+					expect(await stored()).toEqual([{ doc: text, is_null: false }]);
+				}
+				await query(`TRUNCATE ${posts}`);
+				await seed();
+				await query(
+					`INSERT INTO ${posts} (id, meta) VALUES (2, '{"proposed":true}')`,
+				);
+				const cte = orm
+					.withCte('selected')
+					.as(
+						orm
+							.select('posts')
+							.columns([raw('1', 'id'), 'meta'])
+							.where(eq('id', 2)),
+					)
+					.query((scope) =>
+						scope
+							.upsert('posts')
+							.from('selected', { columns: ['id', 'meta'] })
+							.onConflict(['id'])
+							.doUpdate({ meta: doc }),
+					);
+				expect(cte.dump()).toMatchObject({
+					sql: `INSERT INTO ${posts} (id, meta) WITH selected AS (SELECT 1 AS id, posts.meta FROM ${posts} WHERE posts.id = $1) SELECT selected.id, selected.meta FROM selected ON CONFLICT (id) DO UPDATE SET meta = $2`,
+					parameters: [2, doc],
+				});
+				await cte.execute();
+				expect(await stored()).toEqual([{ doc: text, is_null: false }]);
+
+				const jsonWrite = orm.insert('ev2').values({ id: 1, j: doc });
+				expect(jsonWrite.dump()).toMatchObject({
+					sql: `INSERT INTO ${SCHEMA}.ev2 (id, j) VALUES ($1, $2)`,
+					parameters: [1, doc],
+				});
+				await jsonWrite.execute();
+				expect(
+					await query(`SELECT j::text AS doc FROM ${SCHEMA}.ev2 WHERE id = 1`),
+				).toEqual([{ doc: json }]);
+			},
+		);
+
+		it('stores the whole scalar foreign-realm document', async () => {
+			await seed();
+			const foreign = runInNewContext('({kind:"param",value:7,tag:"kept"})');
+			const update = orm
+				.update('posts')
+				.where(eq('id', 1))
+				.set({ meta: foreign });
+			expect(update.dump()).toMatchObject({
+				sql: `UPDATE ${posts} SET meta = $1 WHERE posts.id = $2`,
+				parameters: [{ kind: 'param', value: 7, tag: 'kept' }, 1],
+			});
+			await update.execute();
+			expect(await stored()).toEqual([
+				{ doc: '{"tag": "kept", "kind": "param", "value": 7}', is_null: false },
+			]);
+		});
+
+		it('stores an explicitly wrapped outer reference as data', async () => {
+			await seed();
+			const actualRef = orm
+				.update('posts')
+				.where(eq('id', 1))
+				.set({ meta: param(outerRef('id')) as never });
+			expect(actualRef.dump()).toMatchObject({
+				sql: `UPDATE ${posts} SET meta = $1 WHERE posts.id = $2`,
+				parameters: [{ kind: 'ref', column: 'id', outer: true }, 1],
+			});
+			await actualRef.execute();
+			expect(await stored()).toEqual([
+				{
+					doc: '{"kind": "ref", "outer": true, "column": "id"}',
+					is_null: false,
+				},
+			]);
+		});
+
+		it('stores exact document shapes and an own __proto__ key in a single insert', async () => {
+			for (const { doc, storedText } of [
+				{
+					doc: { kind: 'param', value: null },
+					storedText: '{"kind": "param", "value": null}',
+				},
+				{
+					doc: { kind: 'ref', column: 'meta', outer: true },
+					storedText: '{"kind": "ref", "outer": true, "column": "meta"}',
+				},
+				{
+					doc: { kind: 'ref', outer: true },
+					storedText: '{"kind": "ref", "outer": true}',
+				},
+				{
+					doc: JSON.parse('{"kind":"param","value":null,"__proto__":"kept"}'),
+					storedText: '{"kind": "param", "value": null, "__proto__": "kept"}',
+				},
+			]) {
+				await query(`TRUNCATE ${posts}`);
+				const write = orm.insert('posts').values({ id: 1, meta: doc });
+				expect(write.dump()).toMatchObject({
+					sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2)`,
+					parameters: [1, doc],
+				});
+				await write.execute();
+				expect(await stored()).toEqual([{ doc: storedText, is_null: false }]);
+			}
+		});
+
+		it('stores a conflict assignment document containing an array', async () => {
+			await seed();
+			const write = orm
+				.upsert('posts')
+				.values({ id: 1, meta: { proposed: true } })
+				.onConflict(['id'])
+				.doUpdate({ meta: { kind: 'param', value: ['inner'], tag: 'kept' } });
+			expect(write.dump()).toMatchObject({
+				sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET meta = $3`,
+				parameters: [
+					1,
+					{ proposed: true },
+					{ kind: 'param', value: ['inner'], tag: 'kept' },
+				],
+			});
+			await write.execute();
+			expect(await stored()).toEqual([
+				{
+					doc: '{"tag": "kept", "kind": "param", "value": ["inner"]}',
+					is_null: false,
+				},
+			]);
+		});
+
+		it('keeps NQL parameter and filter operand interpretation separate from writes', async () => {
+			const paramDoc = { kind: 'param', value: null, tag: 'kept' };
+			await orm.nql`insert into posts set id = ${1}, meta = ${paramDoc}`.run();
+			expect(await stored()).toEqual([
+				{
+					doc: '{"tag": "kept", "kind": "param", "value": null}',
+					is_null: false,
+				},
+			]);
+			const refDoc = { kind: 'ref', column: 'doc', outer: true };
+			const nqlHooks = createHookManager().beforeMutation(
+				<T>(ctx: MutationHookContext<T>) => ({
+					...ctx,
+					data: { id: 2, meta: { kind: 'param', value: refDoc } } as T,
+				}),
+			);
+			const hooked = createOrm({
+				schema: db,
+				adapter: createPgAdapter(await getTestPool(), { schemaName: SCHEMA }),
+				hooks: nqlHooks,
+			});
+			await hooked.nql`insert into posts set id = ${2}, meta = ${{ initial: true }}`.run();
+			expect(
+				await query(`SELECT meta::text AS doc FROM ${posts} WHERE id = 2`),
+			).toEqual([{ doc: '{"kind": "ref", "outer": true, "column": "doc"}' }]);
+			await query(
+				`INSERT INTO ${posts} (id, meta) VALUES (3, '1'), (4, '{"kind":"param","value":1}')`,
+			);
+			const filtered = orm
+				.select('posts')
+				.columns(['id'])
+				.where(eq('meta', { kind: 'param', value: 1 }));
+			expect(filtered.dump()).toMatchObject({
+				sql: `SELECT posts.id FROM ${posts} WHERE posts.meta = $1`,
+				params: [1],
+			});
+			expect(await filtered.all()).toEqual([{ id: 3 }]);
+		});
+
+		it('writes plain document shapes to text and retains ordinary batch match keys', async () => {
+			const paramDoc = { kind: 'param', value: 'inner' };
+			const referenceDoc = { kind: 'ref', column: 'label', outer: true };
+			const write = orm.insert('posts').values([
+				{ id: 1, title: paramDoc as never },
+				{ id: 2, title: referenceDoc as never },
+			]);
+			expect(write.dump()).toMatchObject({
+				sql: `INSERT INTO ${posts} (id, title) VALUES ($1, $2), ($3, $4)`,
+				parameters: [
+					1,
+					{ kind: 'param', value: 'inner' },
+					2,
+					{ kind: 'ref', column: 'label', outer: true },
+				],
+			});
+			await write.execute();
+			expect(await query(`SELECT title FROM ${posts} ORDER BY id`)).toEqual([
+				{ title: '{"kind":"param","value":"inner"}' },
+				{ title: '{"kind":"ref","column":"label","outer":true}' },
+			]);
+			await query(
+				`UPDATE ${posts} SET meta = '{"arbitrary":"key"}' WHERE id = 1`,
+			);
+			const batch = orm
+				.update('posts')
+				.batchSet('meta', [{ meta: { arbitrary: 'key' }, title: 'selected' }]);
+			expect(batch.dump()).toMatchObject({
+				sql: `UPDATE ${posts} SET title = t.title FROM (SELECT pg_catalog.unnest(CAST($1 AS jsonb[])) AS meta, pg_catalog.unnest(CAST($2 AS text[])) AS title) AS t WHERE posts.meta = t.meta`,
+				parameters: [[{ arbitrary: 'key' }], ['selected']],
+			});
+			await batch.execute();
+			expect(
+				await query(`SELECT id FROM ${posts} WHERE title = 'selected'`),
+			).toEqual([{ id: 1 }]);
+		});
+
+		it.each(['insert', 'upsert'] as const)(
+			'preserves physical json text above the threshold in %s',
+			async (operation) => {
+				if (operation === 'upsert')
+					await query(
+						`INSERT INTO ${SCHEMA}.ev2 (id, j) VALUES (1, '{"previous":true}')`,
+					);
+				const ordinary = { ordinary: true };
+				const doc = { kind: 'ref', column: 'j', outer: true, tag: '\u0000' };
+				const payload = rows(51, (id) => ({ j: id === 1 ? doc : ordinary }));
+				const groups = payload.map(
+					(_, index) => `($${2 * index + 1}, $${2 * index + 2})`,
+				);
+				const expected = `INSERT INTO ${SCHEMA}.ev2 (id, j) VALUES ${groups.join(', ')}`;
+				const write =
+					operation === 'insert'
+						? orm.insert('ev2').values(payload as never)
+						: orm
+								.upsert('ev2')
+								.values(payload as never)
+								.onConflict(['id'])
+								.doUpdate();
+				expect(write.dump()).toMatchObject({
+					sql:
+						operation === 'insert'
+							? expected
+							: `${expected} ON CONFLICT (id) DO UPDATE SET j = excluded.j`,
+					parameters: Array.from(
+						{ length: 51 },
+						(_, index) => index + 1,
+					).flatMap((id) => [
+						id,
+						id === 1
+							? { kind: 'ref', column: 'j', outer: true, tag: '\u0000' }
+							: { ordinary: true },
+					]),
+				});
+				await write.execute();
+				expect(
+					await query(`SELECT j::text AS doc FROM ${SCHEMA}.ev2 WHERE id = 1`),
+				).toEqual([
+					{ doc: '{"kind":"ref","column":"j","outer":true,"tag":"\\u0000"}' },
+				]);
+			},
+		);
+
+		it('keeps BEFORE trigger rewrites and the skipped-conflict upsert', async () => {
+			const client = await (await getTestPool()).connect();
+			try {
+				await client.query(`
+					CREATE TEMP TABLE dbsp_1291_trigger (id int4 PRIMARY KEY, doc jsonb);
+					CREATE TEMP TABLE dbsp_1291_conflict (id int4 PRIMARY KEY, doc jsonb);
+					INSERT INTO dbsp_1291_conflict VALUES (1, '{"existing":true}');
+					CREATE FUNCTION pg_temp.dbsp_1291_rewrite() RETURNS trigger LANGUAGE plpgsql AS $$
+					BEGIN
+						IF NEW.doc = '{}'::jsonb THEN NEW.doc := '{"supplied_by_trigger":true}'::jsonb; END IF;
+						RETURN NEW;
+					END
+					$$;
+					CREATE FUNCTION pg_temp.dbsp_1291_skip() RETURNS trigger LANGUAGE plpgsql AS $$
+					BEGIN RETURN NULL; END
+					$$;
+					CREATE TRIGGER dbsp_1291_rewrite BEFORE INSERT OR UPDATE ON dbsp_1291_trigger
+						FOR EACH ROW EXECUTE FUNCTION pg_temp.dbsp_1291_rewrite();
+					CREATE TRIGGER dbsp_1291_skip BEFORE UPDATE ON dbsp_1291_conflict
+						FOR EACH ROW EXECUTE FUNCTION pg_temp.dbsp_1291_skip();
+				`);
+				const columns = {
+					id: { type: 'integer', primaryKey: true },
+					doc: 'jsonb',
+				} as const;
+				const borrowed = createOrm({
+					schema: schema({
+						dbsp_1291_trigger: columns,
+						dbsp_1291_conflict: columns,
+					}),
+					adapter: createPgAdapter(client, { borrowedClient: true }),
+				});
+				for (const { id, insertValue, updateValue } of [
+					{
+						id: 1,
+						insertValue: new Set([1]),
+						updateValue: new Map([['value', 2]]),
+					},
+					{
+						id: 2,
+						insertValue: param(new Set([1])),
+						updateValue: param(new Map([['value', 2]])),
+					},
+				]) {
+					const expected = [{ id, doc: { supplied_by_trigger: true } }];
+					const written = () =>
+						client.query(
+							'SELECT doc::text FROM dbsp_1291_trigger WHERE id = $1',
+							[id],
+						);
+					expect(
+						await borrowed
+							.insert('dbsp_1291_trigger')
+							.values({ id, doc: insertValue as never })
+							.returning(['id', 'doc'])
+							.execute(),
+					).toEqual(expected);
+					expect((await written()).rows).toEqual([
+						{ doc: '{"supplied_by_trigger": true}' },
+					]);
+					expect(
+						await borrowed
+							.update('dbsp_1291_trigger')
+							.where(eq('id', id))
+							.set({ doc: updateValue as never })
+							.returning(['id', 'doc'])
+							.execute(),
+					).toEqual(expected);
+					expect((await written()).rows).toEqual([
+						{ doc: '{"supplied_by_trigger": true}' },
+					]);
+				}
+				expect(
+					await borrowed
+						.upsert('dbsp_1291_conflict')
+						.values([
+							{ id: 2, doc: { inserted: true } },
+							{ id: 1, doc: { proposed: true } },
+						])
+						.onConflict(['id'])
+						.doUpdate({ doc: param(new Set([1])) as never })
+						.returning(['id', 'doc'])
+						.execute(),
+				).toEqual([{ id: 2, doc: { inserted: true } }]);
+				expect(
+					(
+						await client.query(
+							'SELECT id, doc::text FROM dbsp_1291_conflict ORDER BY id',
+						)
+					).rows,
+				).toEqual([
+					{ id: 1, doc: '{"existing": true}' },
+					{ id: 2, doc: '{"inserted": true}' },
+				]);
+			} finally {
+				await client.query(
+					'DROP TABLE IF EXISTS dbsp_1291_trigger, dbsp_1291_conflict',
+				);
+				await client.query(
+					'DROP FUNCTION IF EXISTS pg_temp.dbsp_1291_rewrite(), pg_temp.dbsp_1291_skip()',
+				);
+				client.release();
+			}
+		});
+
+		it('keeps only enumerable batch data without calling accessors', async () => {
+			await seed();
+			const client = await (await getTestPool()).connect();
+			const send = vi.spyOn(client, 'query');
+			try {
+				const borrowed = createOrm({
+					schema: db,
+					adapter: createPgAdapter(client, {
+						schemaName: SCHEMA,
+						borrowedClient: true,
+					}),
+				});
+				const getter = vi.fn(() => 'discarded');
+				const data = { kind: 'param', tag: 'kept' };
+				const nonEnumerable = Object.defineProperty({ ...data }, 'value', {
+					get: getter,
+				});
+				const write = borrowed
+					.update('posts')
+					.batchSet('id', [{ id: 1, meta: nonEnumerable }]);
+				expect(write.dump()).toMatchObject({
+					sql: `UPDATE ${posts} SET meta = t.meta FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS jsonb[])) AS meta) AS t WHERE posts.id = t.id`,
+					parameters: [[1], [{ kind: 'param', tag: 'kept' }]],
+				});
+				await write.execute();
+				expect(getter).toHaveBeenCalledTimes(0);
+				expect(await stored()).toEqual([
+					{ doc: '{"tag": "kept", "kind": "param"}', is_null: false },
+				]);
+				send.mockClear();
+				const enumerable = Object.defineProperty({ ...data }, 'value', {
+					get: getter,
+					enumerable: true,
+				});
+				const kindGetter = vi.fn(() => {
+					throw new Error('kind getter ran');
+				});
+				const throwing = Object.defineProperty({ value: 7 }, 'kind', {
+					get: kindGetter,
+					enumerable: true,
+				});
+				for (const meta of [enumerable, throwing]) {
+					await expect(
+						borrowed
+							.update('posts')
+							.batchSet('id', [{ id: 1, meta }])
+							.execute(),
+					).rejects.toThrow(
+						"batchSet row 0 column 'meta' is an object with an accessor property",
+					);
+				}
+				expect(getter).toHaveBeenCalledTimes(0);
+				expect(kindGetter).toHaveBeenCalledTimes(0);
+				const foreign = runInNewContext('({tag:"foreign",value:7})');
+				await expect(
+					borrowed
+						.update('posts')
+						.batchSet('id', [{ id: 1, meta: foreign }])
+						.execute(),
+				).rejects.toThrow("batchSet row 0 column 'meta' is a class instance");
+				expect(send).toHaveBeenCalledTimes(0);
+			} finally {
+				send.mockRestore();
+				client.release();
+			}
+		});
+
+		it.each([
+			{
+				mode: 'insert',
+				doc: { kind: 'ref', column: 'meta', outer: true },
+				storedText: '{"kind": "ref", "outer": true, "column": "meta"}',
+			},
+			{
+				mode: 'update',
+				doc: { kind: 'param', value: null, tag: 'accepted' },
+				storedText: '{"tag": "accepted", "kind": "param", "value": null}',
+			},
+			{
+				mode: 'batch',
+				doc: { kind: 'ref', column: 'meta', outer: true },
+				storedText: '{"kind": "ref", "outer": true, "column": "meta"}',
+			},
+		])(
+			'binds the whole accepted hook replacement on $mode',
+			async ({ mode, doc, storedText }) => {
+				if (mode !== 'insert') await seed();
+				const receipt = vi.fn();
+				const hooked = createOrm({
+					schema: db,
+					adapter: createPgAdapter(await getTestPool(), { schemaName: SCHEMA }),
+					hooks: createHookManager().beforeMutation(
+						<T>(ctx: MutationHookContext<T>) => {
+							receipt(ctx.data);
+							const data =
+								mode === 'update' ? { meta: doc } : { id: 1, meta: doc };
+							return {
+								...ctx,
+								data: (mode === 'batch' ? [data] : data) as T | T[],
+							};
+						},
+					),
+				});
+				const initial = { original: true };
+				if (mode === 'insert') {
+					await hooked
+						.insert('posts')
+						.values({ id: 1, meta: initial })
+						.execute();
+				} else if (mode === 'update') {
+					await hooked
+						.update('posts')
+						.where(eq('id', 1))
+						.set({ meta: initial })
+						.execute();
+				} else {
+					await hooked
+						.update('posts')
+						.batchSet('id', [{ id: 1, meta: initial }])
+						.execute();
+				}
+				const row = { id: 1, meta: { original: true } };
+				const seen =
+					mode === 'update'
+						? { meta: row.meta }
+						: mode === 'batch'
+							? [row]
+							: row;
+				expect(receipt).toHaveBeenCalledExactlyOnceWith(seen);
+				expect(await stored()).toEqual([{ doc: storedText, is_null: false }]);
+			},
+		);
+
+		it('isolates dumped and failed-hook fields while the observer gets the accepted document', async () => {
+			const doc = Object.assign(
+				Object.create(null) as Record<string, unknown>,
+				{
+					kind: 'param',
+					value: 7,
+					tag: 'kept',
+				},
+			);
+			const before = vi.fn();
+			const observed = vi.fn();
+			const onHookError = vi.fn(() => 'continue' as const);
+			const hooks = createHookManager()
+				.beforeMutation((ctx) => {
+					const row = ctx.data as { meta: typeof doc };
+					before(Object.getPrototypeOf(row.meta), row.meta.tag);
+					row.meta.tag = 'discarded';
+					throw new Error('failed hook');
+				})
+				.beforeMutation((ctx) => {
+					before(
+						Object.getPrototypeOf((ctx.data as { meta: typeof doc }).meta),
+						(ctx.data as { meta: typeof doc }).meta.tag,
+					);
+				})
+				.observeAfterMutation((ctx) => {
+					const seen = (ctx.data as { meta: typeof doc }).meta;
+					observed(Object.getPrototypeOf(seen), seen);
+				});
+			const hooked = createOrm({
+				schema: db,
+				adapter: createPgAdapter(await getTestPool(), { schemaName: SCHEMA }),
+				hooks,
+				onHookError,
+			});
+			const write = hooked
+				.insert('posts')
+				.values({ id: 1, meta: doc as never });
+			const first = write.dump();
+			expect(first).toMatchObject({
+				sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2)`,
+				parameters: [1, { kind: 'param', value: 7, tag: 'kept' }],
+			});
+			expect(before).toHaveBeenCalledTimes(0);
+			if (first.intent.type !== 'insert')
+				throw new Error('expected insert intent');
+			(first.intent.values[0]?.meta as typeof doc).tag = 'edited dump intent';
+			expect(write.dump().parameters).toEqual([
+				1,
+				{ kind: 'param', value: 7, tag: 'kept' },
+			]);
+			(write.dump().parameters[1] as typeof doc).tag = 'edited dump parameter';
+			await write.execute();
+			expect(before.mock.calls).toEqual([
+				[null, 'kept'],
+				[null, 'kept'],
+			]);
+			expect(onHookError).toHaveBeenCalledTimes(1);
+			expect(observed).toHaveBeenCalledExactlyOnceWith(Object.prototype, {
+				kind: 'param',
+				value: 7,
+				tag: 'kept',
+			});
+			expect(doc.tag).toBe('kept');
+			expect(await stored()).toEqual([
+				{ doc: '{"tag": "kept", "kind": "param", "value": 7}', is_null: false },
+			]);
+		});
+
+		it.each([
+			{ operation: 'insert', initialShape: true, acceptedShape: true },
+			{ operation: 'upsert', initialShape: true, acceptedShape: true },
+			{ operation: 'insert', initialShape: false, acceptedShape: false },
+			{ operation: 'upsert', initialShape: false, acceptedShape: false },
+			{ operation: 'upsert', initialShape: false, acceptedShape: true },
+			{ operation: 'upsert', initialShape: true, acceptedShape: false },
+		])(
+			'selects $operation transport with array_nulls=off (shape before=$initialShape, after=$acceptedShape)',
+			async ({ operation, initialShape, acceptedShape }) => {
+				if (operation === 'upsert') await seed();
+				const reserved = { kind: 'param', value: 7, tag: 'kept' };
+				const ordinary = { ordinary: true };
+				const title = acceptedShape ? null : 'kept';
+				const proposedRows = rows(51, (id) => ({
+					meta: id === 1 && initialShape ? reserved : ordinary,
+					title,
+				}));
+				const acceptedFirst = acceptedShape ? reserved : ordinary;
+				const client = await (await getTestPool()).connect();
+				await client.query('SET array_nulls TO off');
+				const send = vi.spyOn(client, 'query');
+				try {
+					const receipt = vi.fn();
+					const before = createHookManager().beforeMutation(
+						<T>(ctx: MutationHookContext<T>) => {
+							receipt(ctx.data);
+							return {
+								...ctx,
+								data: (ctx.data as Rows).map((row, index) =>
+									index === 0 ? { ...row, meta: acceptedFirst } : row,
+								) as T[],
+							};
+						},
+					);
+					const writeOrm = createOrm({
+						schema: db,
+						adapter: createPgAdapter(client, {
+							schemaName: SCHEMA,
+							borrowedClient: true,
+							preparedStatements: false,
+						}),
+						...(initialShape !== acceptedShape && { hooks: before }),
+					});
+					const write =
+						operation === 'insert'
+							? writeOrm.insert('posts').values(proposedRows as never)
+							: writeOrm
+									.upsert('posts')
+									.values(proposedRows as never)
+									.onConflict(['id'])
+									.doUpdate();
+					const prefix = `INSERT INTO ${posts} (id, meta, title) `;
+					const conflict =
+						operation === 'insert'
+							? ''
+							: ' ON CONFLICT (id) DO UPDATE SET meta = excluded.meta, title = excluded.title';
+					const ids = Array.from({ length: 51 }, (_, index) => index + 1);
+					const arraySql = `${prefix}SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS jsonb[])) AS meta, unnest(CAST($3 AS text[])) AS title${conflict}`;
+					const arrays = [
+						ids,
+						Array(51).fill({ ordinary: true }),
+						Array(51).fill(title),
+					];
+					const groups = acceptedShape
+						? ids.map((id) => `($${2 * id - 1}, $${2 * id}, NULL)`)
+						: ids.map((id) => `($${3 * id - 2}, $${3 * id - 1}, $${3 * id})`);
+					const valuesSql = `${prefix}VALUES ${groups.join(', ')}${conflict}`;
+					const values = ids.flatMap((id) =>
+						acceptedShape
+							? [id, id === 1 ? reserved : ordinary]
+							: [id, id === 1 ? reserved : ordinary, 'kept'],
+					);
+					expect(write.dump()).toMatchObject(
+						initialShape
+							? { sql: valuesSql, parameters: values }
+							: { sql: arraySql, parameters: arrays },
+					);
+					expect(receipt).not.toHaveBeenCalled();
+					await write.execute();
+					expect(receipt).toHaveBeenCalledTimes(
+						initialShape === acceptedShape ? 0 : 1,
+					);
+					const writes = send.mock.calls
+						.map((call: readonly unknown[]) => {
+							const [statement, parameters] = call;
+							const config = statement as
+								| { text: string; values: unknown[] }
+								| undefined;
+							return typeof statement === 'string'
+								? { sql: statement, parameters }
+								: { sql: config?.text, parameters: config?.values };
+						})
+						.filter((query) => query.sql?.startsWith(prefix));
+					expect(writes).toEqual([
+						acceptedShape
+							? { sql: valuesSql, parameters: values }
+							: { sql: arraySql, parameters: arrays },
+					]);
+					expect(await stored()).toEqual([
+						{
+							doc: acceptedShape
+								? '{"tag": "kept", "kind": "param", "value": 7}'
+								: '{"ordinary": true}',
+							is_null: false,
+						},
+					]);
+					expect(
+						await query(`SELECT count(*) FILTER (WHERE title IS NULL)::int AS null_tags,
+					count(*) FILTER (WHERE title = 'NULL')::int AS string_nulls,
+						count(*) FILTER (WHERE title = 'kept')::int AS kept_tags,
+						count(*) FILTER (WHERE meta = '{"ordinary":true}'::jsonb)::int AS ordinary_docs
+						FROM ${posts}`),
+					).toEqual([
+						acceptedShape
+							? {
+									null_tags: 51,
+									string_nulls: 0,
+									kept_tags: 0,
+									ordinary_docs: 50,
+								}
+							: {
+									null_tags: 0,
+									string_nulls: 0,
+									kept_tags: 51,
+									ordinary_docs: 51,
+								},
+					]);
+				} finally {
+					send.mockRestore();
+					await client.query('RESET array_nulls');
+					client.release();
+				}
+			},
+		);
 	});
 
 	it('param: param(5) cells store 5 on both strategies', async () => {

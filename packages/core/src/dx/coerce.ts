@@ -143,6 +143,70 @@ function readInitialProperty(leaf: object, key: PropertyKey): unknown {
 	return descriptor?.value;
 }
 
+/** Recognize a write document without reading application getters. */
+export function isFluentMutationRecord(
+	value: unknown,
+	position: 'scalar' | 'batch',
+): value is object {
+	if (value === null || typeof value !== 'object' || isProxy(value))
+		return false;
+	const prototype = Object.getPrototypeOf(value);
+	if (prototype !== null && prototype !== Object.prototype) {
+		if (isProxy(prototype) || Object.getPrototypeOf(prototype) !== null)
+			return false;
+		const prototypeConstructor = Object.getOwnPropertyDescriptor(
+			prototype,
+			'constructor',
+		)?.value;
+		if (
+			typeof prototypeConstructor !== 'function' ||
+			Function.prototype.toString.call(prototypeConstructor) !==
+				Function.prototype.toString.call(Object) ||
+			Object.getOwnPropertyDescriptor(prototypeConstructor, 'prototype')
+				?.value !== prototype
+		)
+			return false;
+	}
+	if (
+		EXPRESSION_BRAND in value ||
+		REF_BRAND in value ||
+		OUTER_REF_BRAND in value ||
+		SQL_RAW_MARKER in value ||
+		SELECT_BUILDER_BRAND in value ||
+		NON_SUBQUERY_BUILDER_BRAND in value ||
+		hasColumnRefBrand(value, (leaf, key) =>
+			key in leaf ? 'ColumnRef' : undefined,
+		) ||
+		hasSubqueryExpressionBrand(value, (leaf, key) => key in leaf)
+	)
+		return false;
+
+	// Scalar writes still validate potential builders, even when the method
+	// sits on an ordinary object. Batch cells use their own descriptor checks.
+	return (
+		position === 'batch' ||
+		!['buildIntent', 'buildSubqueryIntent'].some((key) => {
+			const member = findPropertyDescriptor(value, key);
+			return member?.get !== undefined || typeof member?.value === 'function';
+		})
+	);
+}
+
+/** Read the old discriminators without invoking application getters. */
+export function mutationDocumentShape(
+	value: object,
+): 'param' | 'outer-ref' | 'accessor' | undefined {
+	const kind = findPropertyDescriptor(value, 'kind');
+	if (kind?.get !== undefined) return 'accessor';
+	if (kind?.value === 'param' && 'value' in value) return 'param';
+	if (kind?.value === 'ref') {
+		const outer = findPropertyDescriptor(value, 'outer');
+		if (outer?.get !== undefined) return 'accessor';
+		if (outer?.value === true) return 'outer-ref';
+	}
+	return undefined;
+}
+
 function isOuterRef(leaf: object, read: ReadProperty = Reflect.get): boolean {
 	return read(leaf, 'kind') === 'ref' && read(leaf, 'outer') === true;
 }
@@ -379,11 +443,8 @@ function isParamExpression(leaf: object): boolean {
  * In a filter operand, core still reads the intent shapes
  * `{ kind: 'param', value }`, `{ kind: 'fieldRef', … }` and
  * `{ kind: 'ref', column }` structurally; wrap such an object in `param()` to
- * bind it as data. In a mutation value (`set()`, `values()`, `doUpdate()`,
- * `batchSet().set()`) only branded expressions, schema `ref()` and the
- * `outerRef()` shape are read structurally, and a plain `ParamIntent`-shaped
- * object is unwrapped one level as before (`param(obj)` binds such an object
- * as opaque data); every other plain object is bound.
+ * bind it as data. Fluent mutation assignments recognize ordinary write
+ * documents before using this shared classifier for expression values.
  * `ExpressionRef`s, branded specs, schema `ref()` and `outerRef()` are
  * returned unchanged; core compiles them. A `ColumnRef`, a bare
  * `SubqueryExpression`, a select query builder and a `subquery(table)` builder
@@ -476,6 +537,7 @@ export function coerceInitialMutationValue(
 	helper: string,
 ): unknown {
 	if (typeof leaf !== 'object' || leaf === null) return leaf;
+	if (isFluentMutationRecord(leaf, 'scalar')) return leaf;
 	if (isProxyBackedValue(leaf)) return new DeferredMutationValue(leaf, helper);
 	try {
 		assertMarkedBuilder(leaf, helper, readInitialProperty);

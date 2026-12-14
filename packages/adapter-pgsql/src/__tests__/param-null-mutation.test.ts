@@ -1,4 +1,12 @@
-import { createOrm, eq, literal, param, schema, sql } from '@dbsp/core';
+import {
+	createOrm,
+	eq,
+	literal,
+	outerRef,
+	param,
+	schema,
+	sql,
+} from '@dbsp/core';
 import { deparseSync } from 'pgsql-deparser';
 import { describe, expect, it } from 'vitest';
 import { createCompilerState } from '../handlers/types.js';
@@ -12,6 +20,65 @@ const db = schema({
 const orm = createOrm({
 	schema: db,
 	adapter: createPgCompileOnlyAdapter({ model: db.model }),
+});
+
+describe('#1291 fluent documents and parameter intents', () => {
+	it.each([
+		{ kind: 'param', value: null },
+		{ kind: 'ref', column: 'j', outer: true },
+		{ kind: 'ref', outer: true },
+	])('binds %o as data even with the batch threshold forced to zero', (doc) => {
+		const result = orm
+			.insert('t')
+			.values({ id: 1, j: doc })
+			.dump({ batchThreshold: 0 });
+		expect(result.sql).toBe('INSERT INTO t (id, j) VALUES ($1, $2)');
+		expect(result.parameters).toEqual([1, doc]);
+	});
+
+	it('keeps ARRAY transport for proposed rows with a separate document conflict assignment', () => {
+		const doc = { kind: 'param', value: ['inner'], tag: 'kept' };
+		const result = orm
+			.upsert('t')
+			.values({ id: 1, j: { proposed: true } })
+			.onConflict(['id'])
+			.doUpdate({ j: doc })
+			.dump({ batchThreshold: 0 });
+		expect(result.sql).toBe(
+			'INSERT INTO t (id, j) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS jsonb[])) AS j ON CONFLICT (id) DO UPDATE SET j = $3',
+		);
+		expect(result.parameters).toEqual([[1], [{ proposed: true }], doc]);
+	});
+
+	it('binds a wrapped reference-shaped document through the column array', () => {
+		const doc = { kind: 'ref', column: 'id', outer: true };
+		const result = orm
+			.insert('t')
+			.values({ id: 1, j: param(doc) as never })
+			.dump({ batchThreshold: 0 });
+		expect(result.sql).toBe(
+			'INSERT INTO t (id, j) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS jsonb[])) AS j',
+		);
+		expect(result.parameters).toEqual([[1], [doc]]);
+	});
+
+	it('retains the direct adapter intent interpretation', () => {
+		const adapter = createPgCompileOnlyAdapter({ model: db.model });
+		const statement = adapter.compileInsert({
+			type: 'insert',
+			table: 't',
+			values: [{ id: 1, j: { kind: 'param', value: null } }],
+		});
+		expect(statement.sql).toBe('INSERT INTO t (id, j) VALUES ($1, $2)');
+		expect(statement.parameters).toEqual([1, null]);
+		expect(() =>
+			adapter.compileInsert({
+				type: 'insert',
+				table: 't',
+				values: [{ id: 1, j: outerRef('id') }],
+			}),
+		).toThrow('outerRef() requires an enclosing query range.');
+	});
 });
 
 // Mutation payload types do not yet admit ExpressionRef; exercise the runtime contract.

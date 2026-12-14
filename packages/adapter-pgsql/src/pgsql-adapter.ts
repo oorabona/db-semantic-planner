@@ -1,5 +1,7 @@
 import {
 	copyDefaultFilters,
+	FLUENT_MUTATION_VALUES,
+	type FluentMutationCompileOptions,
 	planInScope,
 	resolveFromlessExpression,
 	resolveReportIncludes,
@@ -3139,6 +3141,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			scope ??
 			queryScopeForBindingProjections(bindingNames, relationTargetProjections);
 		return {
+			...((options as FluentMutationCompileOptions | undefined)?.[
+				FLUENT_MUTATION_VALUES
+			] && { fluentMutationValues: true }),
 			...(options?.defaultFilters && {
 				defaultFilters: options.defaultFilters,
 			}),
