@@ -334,7 +334,7 @@ Each row column travels to PostgreSQL as one array. A row cell must be a plain v
 - an expression, `param()`, `sql()`, a column reference or a query builder: batch cells are plain values, use `set()` per row (complete an unfinished `caseWhen()` with `.else(value)` first);
 - `outerRef()`: a batch row has no enclosing query;
 - a JavaScript array in a match column (a JavaScript array is not a match key; match on a scalar column), or in an assignment column that is not a json column (pass a value the column type accepts); in a json assignment column it is bound as its JSON text (see [JSON arrays](#json-arrays));
-- a match key shaped like a parameter or an outer reference: match keys keep their existing comparison rules;
+- a match key whose fields are interpreted as a parameter or an outer reference, such as a plain `{ kind: 'param', value }` with an enumerable `value`;
 - a class instance, or an object with an accessor or a function property: pass a string;
 - a binary value (`Buffer`, `Uint8Array`, …) in a column that is not `bytea`;
 - `null` or `undefined` in a match column: a `NULL` key matches no row, so update that row with `where()` and `set()`.

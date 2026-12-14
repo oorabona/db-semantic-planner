@@ -151,8 +151,8 @@ export function isFluentMutationRecord(
 	if (
 		value === null ||
 		typeof value !== 'object' ||
-		Array.isArray(value) ||
-		isProxy(value)
+		isProxy(value) ||
+		Array.isArray(value)
 	)
 		return false;
 	const prototype = Object.getPrototypeOf(value);
@@ -185,16 +185,14 @@ export function isFluentMutationRecord(
 		hasSubqueryExpressionBrand(value, (leaf, key) => key in leaf)
 	)
 		return false;
+	return position === 'batch' || !hasPotentialMutationBuilderMember(value);
+}
 
-	// Scalar writes still validate potential builders, even when the method
-	// sits on an ordinary object. Batch cells use their own descriptor checks.
-	return (
-		position === 'batch' ||
-		!['buildIntent', 'buildSubqueryIntent'].some((key) => {
-			const member = findPropertyDescriptor(value, key);
-			return member?.get !== undefined || typeof member?.value === 'function';
-		})
-	);
+function hasPotentialMutationBuilderMember(value: object): boolean {
+	return ['buildIntent', 'buildSubqueryIntent'].some((key) => {
+		const member = findPropertyDescriptor(value, key);
+		return member?.get !== undefined || typeof member?.value === 'function';
+	});
 }
 
 /** Read the old discriminators without invoking application getters. */
@@ -493,6 +491,31 @@ export function coerceValue(
 	return leaf;
 }
 
+/** Validate builder members before interpreting an ordinary write document. */
+export function coerceFluentMutationValue(
+	leaf: unknown,
+	helper: string,
+	read: ReadProperty = Reflect.get,
+): unknown {
+	if (isFluentMutationRecord(leaf, 'batch')) {
+		if (!hasPotentialMutationBuilderMember(leaf)) return leaf;
+		const shape = mutationDocumentShape(leaf);
+		if (shape === 'param' || shape === 'outer-ref') {
+			if (isNonSubqueryBuilderShape(leaf, read))
+				throw new InvalidOperationError(helper, NOT_A_SUBQUERY);
+			return leaf;
+		}
+	}
+	if (
+		typeof leaf === 'object' &&
+		leaf !== null &&
+		SQL_RAW_MARKER in leaf &&
+		read(leaf, SQL_RAW_MARKER) === true
+	)
+		return leaf;
+	return coerceValue(leaf, helper, 'mutation value', read);
+}
+
 /** A values() cell that can only be classified once the final mode is known. */
 export class DeferredMutationValue {
 	readonly #value: object;
@@ -508,8 +531,8 @@ export class DeferredMutationValue {
 	}
 
 	resolve(matchInput: boolean): unknown {
-		if (matchInput || isSqlRaw(this.#value)) return this.#value;
-		return coerceValue(this.#value, this.#helper, 'mutation value');
+		if (matchInput) return this.#value;
+		return coerceFluentMutationValue(this.#value, this.#helper);
 	}
 }
 
@@ -542,12 +565,10 @@ export function coerceInitialMutationValue(
 	helper: string,
 ): unknown {
 	if (typeof leaf !== 'object' || leaf === null) return leaf;
-	if (isFluentMutationRecord(leaf, 'scalar')) return leaf;
 	if (isProxyBackedValue(leaf)) return new DeferredMutationValue(leaf, helper);
 	try {
 		assertMarkedBuilder(leaf, helper, readInitialProperty);
-		if (readInitialProperty(leaf, SQL_RAW_MARKER) === true) return leaf;
-		return coerceValue(leaf, helper, 'mutation value', readInitialProperty);
+		return coerceFluentMutationValue(leaf, helper, readInitialProperty);
 	} catch (error) {
 		if (error !== DEFER_INITIAL_MUTATION_VALUE) throw error;
 		return new DeferredMutationValue(leaf, helper);

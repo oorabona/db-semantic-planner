@@ -80,7 +80,7 @@ const db = schema({
 	ev2: {
 		id: { type: 'integer', primaryKey: true },
 		ts: { type: 'timestamp', dbType: 'timestamp', nullable: true },
-		j: { type: 'json', dbType: 'json', nullable: true },
+		j: { type: 'json', dbType: 'pg_catalog.json', nullable: true },
 	},
 	nt: {
 		id: { type: 'integer', primaryKey: true },
@@ -5406,6 +5406,119 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			]);
 		});
 
+		it('keeps accepted document fields isolated after a hook removes the parameter marker', async () => {
+			const doc = {
+				kind: 'param',
+				get value() {
+					return this.tag;
+				},
+				tag: 'original',
+			};
+			const accepted = vi.fn();
+			const rejected = new Error('reject document edit');
+			const hooked = createOrm({
+				schema: db,
+				adapter: createPgAdapter(await getTestPool(), { schemaName: SCHEMA }),
+				onHookError: (error) => {
+					expect(error).toBe(rejected);
+					return 'continue';
+				},
+				hooks: createHookManager()
+					.beforeMutation((ctx) => {
+						const cell = (ctx.data as { meta: typeof doc }).meta;
+						expect(
+							Object.getOwnPropertyDescriptor(cell, 'value'),
+						).toMatchObject({ value: 'original' });
+						Reflect.deleteProperty(cell, 'kind');
+						cell.tag = 'accepted';
+					})
+					.beforeMutation((ctx) => {
+						(ctx.data as { meta: typeof doc }).meta.tag = 'rejected';
+						throw rejected;
+					})
+					.beforeMutation((ctx) => {
+						accepted({ ...(ctx.data as { meta: typeof doc }).meta });
+					}),
+			});
+			await hooked
+				.insert('posts')
+				.values({ id: 1, meta: doc as never })
+				.execute();
+			expect(accepted).toHaveBeenCalledExactlyOnceWith({
+				value: 'original',
+				tag: 'accepted',
+			});
+			expect(doc.tag).toBe('original');
+			expect(await stored()).toEqual([
+				{ doc: '{"tag": "accepted", "value": "original"}', is_null: false },
+			]);
+		});
+
+		it('binds a reserved shape with a descriptive builder property', async () => {
+			const doc = {
+				kind: 'param',
+				value: 7,
+				get buildIntent() {
+					return 'description';
+				},
+			};
+			const insert = orm.insert('posts').values({ id: 1, meta: doc as never });
+			expect(insert.dump().parameters).toEqual([
+				1,
+				{ kind: 'param', value: 7, buildIntent: 'description' },
+			]);
+			await insert.execute();
+			expect(await stored()).toEqual([
+				{
+					doc: '{"kind": "param", "value": 7, "buildIntent": "description"}',
+					is_null: false,
+				},
+			]);
+			const conflict = {
+				kind: 'ref',
+				column: 'meta',
+				outer: true,
+				get buildSubqueryIntent() {
+					return 'description';
+				},
+			};
+			const update = orm
+				.update('posts')
+				.where(eq('id', 1))
+				.set({ meta: conflict as never });
+			expect(update.dump().parameters).toEqual([
+				{
+					kind: 'ref',
+					column: 'meta',
+					outer: true,
+					buildSubqueryIntent: 'description',
+				},
+				1,
+			]);
+			await update.execute();
+			expect(await stored()).toEqual([
+				{
+					doc: '{"kind": "ref", "outer": true, "column": "meta", "buildSubqueryIntent": "description"}',
+					is_null: false,
+				},
+			]);
+			expect(() =>
+				orm
+					.insert('posts')
+					.values({
+						id: 2,
+						meta: {
+							kind: 'param',
+							value: 7,
+							get buildIntent() {
+								return () => ({});
+							},
+						} as never,
+					})
+					.dump(),
+			).toThrow('this builder is not a subquery');
+		});
+
 		it('stores an explicitly wrapped outer reference as data', async () => {
 			await seed();
 			const actualRef = orm
@@ -5797,6 +5910,18 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					parameters: [[1], [{ kind: 'param', tag: 'kept' }]],
 				});
 				await write.execute();
+				const submitted = submittedWrites(send.mock.calls, `UPDATE ${posts} `);
+				expect(submitted).toEqual([
+					{
+						sql: `UPDATE ${posts} SET meta = t.meta FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS jsonb[])) AS meta) AS t WHERE posts.id = t.id`,
+						parameters: [[1], [{ kind: 'param', tag: 'kept' }]],
+					},
+				]);
+				const [, submittedCells] = submitted[0]!.parameters as [
+					unknown,
+					[object],
+				];
+				expect(Object.hasOwn(submittedCells[0], 'value')).toBe(false);
 				expect(getter).toHaveBeenCalledTimes(0);
 				expect(await stored()).toEqual([
 					{ doc: '{"tag": "kept", "kind": "param"}', is_null: false },
@@ -5885,9 +6010,15 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			async ({ mode, doc, storedText }) => {
 				if (mode !== 'insert') await seed();
 				const receipt = vi.fn();
+				const client = await (await getTestPool()).connect();
+				const send = vi.spyOn(client, 'query');
 				const hooked = createOrm({
 					schema: db,
-					adapter: createPgAdapter(await getTestPool(), { schemaName: SCHEMA }),
+					adapter: createPgAdapter(client, {
+						schemaName: SCHEMA,
+						borrowedClient: true,
+						preparedStatements: false,
+					}),
 					hooks: createHookManager().beforeMutation(
 						<T>(ctx: MutationHookContext<T>) => {
 							const cell = (Array.isArray(ctx.data)
@@ -5911,22 +6042,60 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 								tag: 'kept',
 							})
 						: { initial: true };
-				if (mode === 'insert') {
-					await hooked
-						.insert('posts')
-						.values({ id: 1, meta: initial })
-						.execute();
-				} else if (mode === 'update') {
-					await hooked
-						.update('posts')
-						.where(eq('id', 1))
-						.set({ meta: initial })
-						.execute();
-				} else {
-					await hooked
-						.update('posts')
-						.batchSet('id', [{ id: 1, meta: initial }])
-						.execute();
+				try {
+					const expectedRef = {
+						kind: 'ref',
+						column: 'meta',
+						outer: true,
+						tag: 'kept',
+					};
+					if (mode === 'insert') {
+						await hooked
+							.insert('posts')
+							.values({ id: 1, meta: initial })
+							.execute();
+						expect(
+							submittedWrites(send.mock.calls, `INSERT INTO ${posts} `),
+						).toEqual([
+							{
+								sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2)`,
+								parameters: [1, expectedRef],
+							},
+						]);
+					} else if (mode === 'update') {
+						await hooked
+							.update('posts')
+							.where(eq('id', 1))
+							.set({ meta: initial })
+							.execute();
+						expect(
+							submittedWrites(send.mock.calls, `UPDATE ${posts} `),
+						).toEqual([
+							{
+								sql: `UPDATE ${posts} SET meta = $1 WHERE posts.id = $2`,
+								parameters: [
+									{ kind: 'param', value: null, tag: 'accepted' },
+									1,
+								],
+							},
+						]);
+					} else {
+						await hooked
+							.update('posts')
+							.batchSet('id', [{ id: 1, meta: initial }])
+							.execute();
+						expect(
+							submittedWrites(send.mock.calls, `UPDATE ${posts} `),
+						).toEqual([
+							{
+								sql: `UPDATE ${posts} SET meta = t.meta FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS jsonb[])) AS meta) AS t WHERE posts.id = t.id`,
+								parameters: [[1], [expectedRef]],
+							},
+						]);
+					}
+				} finally {
+					send.mockRestore();
+					client.release();
 				}
 				if (mode === 'insert') {
 					expect(receipt).toHaveBeenCalledExactlyOnceWith(null, {
@@ -5948,7 +6117,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				Object.create(null) as Record<string, unknown>,
 				{
 					kind: 'param',
-					value: 7,
+					value: { nested: 'kept' },
 					tag: 'kept',
 				},
 			);
@@ -5971,6 +6140,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				})
 				.observeAfterMutation((ctx) => {
 					const seen = (ctx.data as { meta: typeof doc }).meta;
+					expect(seen.value).not.toBe(doc.value);
 					observed(Object.getPrototypeOf(seen), seen);
 				});
 			const hooked = createOrm({
@@ -5985,8 +6155,12 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			const first = write.dump();
 			expect(first).toMatchObject({
 				sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2)`,
-				parameters: [1, { kind: 'param', value: 7, tag: 'kept' }],
+				parameters: [
+					1,
+					{ kind: 'param', value: { nested: 'kept' }, tag: 'kept' },
+				],
 			});
+			expect(Object.getPrototypeOf(first.parameters[1])).toBeNull();
 			expect(before).toHaveBeenCalledTimes(0);
 			if (first.intent.type !== 'insert')
 				throw new Error('expected insert intent');
@@ -5997,7 +6171,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			);
 			expect(write.dump().parameters).toEqual([
 				1,
-				{ kind: 'param', value: 7, tag: 'kept' },
+				{ kind: 'param', value: { nested: 'kept' }, tag: 'kept' },
 			]);
 			Reflect.set(
 				write.dump().parameters[1] as typeof doc,
@@ -6006,19 +6180,22 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			);
 			await write.execute();
 			expect(before.mock.calls).toEqual([
-				[null, { kind: 'param', value: 7, tag: 'kept' }],
-				[null, { kind: 'param', value: 7, tag: 'kept' }],
+				[null, { kind: 'param', value: { nested: 'kept' }, tag: 'kept' }],
+				[null, { kind: 'param', value: { nested: 'kept' }, tag: 'kept' }],
 			]);
 			expect(onHookError).toHaveBeenCalledTimes(1);
 			expect(onHookError.mock.calls[0]?.[0]).toBe(deliberateError);
 			expect(observed).toHaveBeenCalledExactlyOnceWith(Object.prototype, {
 				kind: 'param',
-				value: 7,
+				value: { nested: 'kept' },
 				tag: 'kept',
 			});
 			expect(doc.tag).toBe('kept');
 			expect(await stored()).toEqual([
-				{ doc: '{"tag": "kept", "kind": "param", "value": 7}', is_null: false },
+				{
+					doc: '{"tag": "kept", "kind": "param", "value": {"nested": "kept"}}',
+					is_null: false,
+				},
 			]);
 		});
 

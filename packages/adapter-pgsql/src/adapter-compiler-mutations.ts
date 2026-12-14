@@ -575,9 +575,10 @@ function mutationValuePreparer(
 ): MutationValuePreparer {
 	const writeJsonArray = jsonArrayWriter(deps, table, operation);
 	const fluentData = (value: unknown): object | undefined => {
-		if (!deps.fluentMutationValues || !isFluentMutationRecord(value, 'scalar'))
+		if (!deps.fluentMutationValues || !isFluentMutationRecord(value, 'batch'))
 			return undefined;
-		if (mutationDocumentShape(value) === undefined) return value;
+		if (mutationDocumentShape(value) === undefined)
+			return isFluentMutationRecord(value, 'scalar') ? value : undefined;
 		// Bind once without structural interpretation. A compiled cell stays on
 		// VALUES when used in a proposed row, preserving the existing transport.
 		return {
@@ -947,9 +948,9 @@ function assertBatchCell(
 }
 
 function omitNonEnumerableValueAccessor(record: object): object {
-	const descriptors = Object.getOwnPropertyDescriptors(record);
-	const value = descriptors.value;
+	const value = Object.getOwnPropertyDescriptor(record, 'value');
 	if (value?.enumerable !== false || value.get === undefined) return record;
+	const descriptors = Object.getOwnPropertyDescriptors(record);
 	delete descriptors.value;
 	return Object.create(Object.getPrototypeOf(record), descriptors);
 }

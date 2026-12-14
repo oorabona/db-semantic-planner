@@ -4,6 +4,7 @@
  * Part of DX-010: Mutations.
  */
 
+import { isProxy } from 'node:util/types';
 import { isParamIntent } from '@dbsp/types';
 import {
 	type Adapter,
@@ -36,8 +37,8 @@ import { type BatchValuesRef, isBatchValuesRef } from './batch-values.js';
 import { andWhere } from './builder-utils.js';
 import {
 	assertValidMarkedMutationBuilder,
+	coerceFluentMutationValue,
 	coerceInitialMutationValue,
-	coerceValue,
 	DeferredMutationValue,
 	isFluentMutationRecord,
 	leafKind,
@@ -55,7 +56,7 @@ import {
 	type PredicateRef,
 	predicateWhereIntent,
 } from './expressions.js';
-import { isSqlRaw, type SqlRawExpression } from './filters.js';
+import type { SqlRawExpression } from './filters.js';
 import type {
 	HookErrorHandler,
 	HookStore,
@@ -181,9 +182,7 @@ function coerceMutationValues<T extends object>(
 		const value = row[key];
 		const leaf = initialValues
 			? coerceInitialMutationValue(value, helper)
-			: isFluentMutationRecord(value, 'scalar') || isSqlRaw(value)
-				? value
-				: coerceValue(value, helper, 'mutation value');
+			: coerceFluentMutationValue(value, helper);
 		entries.push([key, leaf]);
 	}
 	// Always a new object: the builder never holds the caller's row (#648).
@@ -759,18 +758,27 @@ function writtenValuesOf(intent: MutationIntent): WrittenValues | undefined {
 	}
 }
 
-/** Keep the document's prototype and avoid materializing getters in snapshots. */
-function copyFluentParamRecord(record: object): object {
+const isolatedWriteDocuments = new WeakSet<object>();
+
+/** Snapshot scalar fields once on the source, preserving batch descriptors for validation. */
+function copyFluentParamRecord(record: object, batch: boolean): object {
 	const descriptors = Object.getOwnPropertyDescriptors(record);
 	for (const key of Reflect.ownKeys(descriptors)) {
 		const descriptor = Reflect.get(descriptors, key) as PropertyDescriptor;
-		if (descriptor.get !== undefined)
-			descriptor.get = descriptor.get.bind(record);
-		if (!descriptor.enumerable || !('value' in descriptor)) continue;
-		descriptor.writable = true;
-		descriptor.configurable = true;
+		if (!descriptor.enumerable) continue;
+		if ('value' in descriptor || !batch) {
+			Reflect.set(descriptors, key, {
+				enumerable: true,
+				configurable: true,
+				writable: true,
+				value:
+					'value' in descriptor ? descriptor.value : Reflect.get(record, key),
+			});
+		}
 	}
-	return Object.create(Object.getPrototypeOf(record), descriptors);
+	const copy = Object.create(Object.getPrototypeOf(record), descriptors);
+	isolatedWriteDocuments.add(copy);
+	return copy;
 }
 
 /** Keep matching cells shared while copying their row containers. */
@@ -778,14 +786,17 @@ function copyCell(
 	cell: unknown,
 	preserveDescriptors: boolean,
 	fluent: boolean,
+	batch: boolean,
 ): unknown {
 	if (DeferredMutationValue.is(cell)) cell = cell.resolve(preserveDescriptors);
 	if (preserveDescriptors) return cell;
-	if (fluent && Array.isArray(cell)) return cell;
+	if (fluent && !isProxy(cell) && Array.isArray(cell)) return cell;
 	if (fluent && isFluentMutationRecord(cell, 'batch')) {
 		const shape = mutationDocumentShape(cell);
-		return shape === 'param' || (shape === 'accessor' && 'value' in cell)
-			? copyFluentParamRecord(cell)
+		return isolatedWriteDocuments.has(cell) ||
+			shape === 'param' ||
+			(shape === 'accessor' && 'value' in cell)
+			? copyFluentParamRecord(cell, batch)
 			: cell;
 	}
 	return isPlainParamCell(cell) ? { ...(cell as object) } : cell;
@@ -813,6 +824,7 @@ function copyRow(
 				row[key],
 				preserveDescriptors,
 				fluent && !matchColumns?.includes(key),
+				matchColumns !== undefined,
 			),
 		]),
 	);
