@@ -133,6 +133,64 @@ describe('NQL physical write sources with default filters', () => {
 		});
 	});
 
+	it('keeps UUID type spelling and separate casts for table and binding conditions', () => {
+		const uuid = '11111111-1111-1111-1111-111111111111';
+		const id = { type: 'integer', primaryKey: true } as const;
+		const declarations = [
+			{ type: 'uuid', spelling: 'uuid', tableCast: 'uuid' },
+			{
+				type: { type: 'uuid', dbType: 'uuid' },
+				spelling: 'uuid',
+				tableCast: 'uuid',
+			},
+			{
+				type: { type: 'uuid', dbType: 'pg_catalog.uuid' },
+				spelling: 'pg_catalog.uuid',
+				tableCast: 'pg_catalog.uuid',
+			},
+			{
+				type: { type: 'uuid', dbType: 'PG_CATALOG."uuid"' },
+				spelling: 'PG_CATALOG."uuid"',
+				tableCast: undefined,
+			},
+			{
+				type: { type: 'uuid', dbType: '"pg_catalog".uuid' },
+				spelling: '"pg_catalog".uuid',
+				tableCast: undefined,
+			},
+			{
+				type: { type: 'uuid', dbType: 'pg_catalog."UUID"' },
+				spelling: 'pg_catalog."UUID"',
+				tableCast: undefined,
+			},
+		] as const;
+		for (const { type, spelling, tableCast } of declarations) {
+			const fields = { id, key: type };
+			const database = createOrm({
+				schema: schema({ kv_source: fields, kv_mid: fields, kv_sink: fields }),
+				adapter: createPgCompileOnlyAdapter(),
+			});
+			const captured =
+				database.nql`insert into kv_mid from kv_source where id = ${99} | select id, key | bind r
+insert into kv_sink from r where key = ANY(${[uuid]})`.dump();
+			if (!('parameters' in captured))
+				throw new Error('Expected a mutation dump');
+			expect([captured.sql, captured.parameters]).toStrictEqual([
+				`WITH r(id, key) AS (SELECT NULL::integer AS id, NULL::${spelling} AS key WHERE false) INSERT INTO kv_sink (id, key) SELECT r.id AS id, r.key AS key FROM r WHERE r.key = ANY (CAST($1 AS text[]))`,
+				[[uuid]],
+			]);
+			if (tableCast) {
+				const table =
+					database.nql`kv_source | where key = ANY(${[uuid]}) | select id`.dump();
+				if (!('params' in table)) throw new Error('Expected a read dump');
+				expect([table.sql, table.params]).toStrictEqual([
+					`SELECT kv_source.id FROM kv_source WHERE kv_source.key = ANY (CAST($1 AS ${tableCast}[]))`,
+					[[uuid]],
+				]);
+			}
+		}
+	});
+
 	it('keeps the mutation intent and direct compiler methods unchanged', () => {
 		const insert: InsertFromIntent = {
 			type: 'insert_from',
@@ -150,7 +208,9 @@ describe('NQL physical write sources with default filters', () => {
 		};
 		const query = orm.nql`insert into archive from posts`;
 		expect(query.toIntentIR()).toStrictEqual(insert);
-		expect(query.dump()).toMatchObject({ intent: insert });
+		const dump = query.dump();
+		if (!('intent' in dump)) throw new Error('Expected a mutation dump');
+		expect(dump.intent).toStrictEqual(insert);
 		const lowLevelInsert = adapter.compileInsertFrom(insert, options);
 		expect({
 			sql: lowLevelInsert.sql,
@@ -187,6 +247,23 @@ describe('NQL physical write sources with default filters', () => {
 				params: [],
 			});
 		}
+		const boundRead: QueryIntent = { ...sourceQuery, where: eq('id', 2) };
+		const sourcedInsert = adapter.compileInsertFrom(
+			{ ...insert, sourceQuery: boundRead },
+			options,
+		);
+		const sourcedUpsert = adapter.compileUpsertFrom(
+			{ ...upsert, sourceQuery: boundRead },
+			options,
+		);
+		expect([sourcedInsert.sql, sourcedInsert.parameters]).toStrictEqual([
+			'WITH posts AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1) INSERT INTO archive (id, score) SELECT posts.id AS id, posts.score AS score FROM posts',
+			[2],
+		]);
+		expect([sourcedUpsert.sql, sourcedUpsert.parameters]).toStrictEqual([
+			'WITH posts AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1) INSERT INTO archive (id, score) SELECT posts.id AS id, posts.score AS score FROM posts ON CONFLICT (id) DO UPDATE SET score = excluded.score',
+			[2],
+		]);
 	});
 });
 

@@ -1,6 +1,7 @@
 import {
 	createOrm,
 	eq,
+	gt,
 	InvalidOperationError,
 	isNull,
 	ref,
@@ -77,24 +78,54 @@ describe('default filters on compiled NQL write sources', () => {
 			"Invalid insert_from: insert_from: the NQL statement's default filters exceed PostgreSQL limit 65535",
 		);
 		expect(adapter.compile(bundle, options).sql).toMatch(/LIMIT \$65535$/);
+		const comparisonsOnly = {
+			mutation: { ...mutation, where: comparisons(65_535) },
+		};
+		const originalComparisons = adapter.compile(comparisonsOnly, options);
+		expect(originalComparisons.parameters).toHaveLength(65_535);
+		expect(originalComparisons.sql.endsWith('items.id = $65535')).toBe(true);
+		expect(() => adapter.compile(comparisonsOnly, policy)).toThrow(
+			/^Invalid insert_from: insert_from: the NQL statement's default filters exceed PostgreSQL limit 65535$/,
+		);
 		for (const compileOptions of [options, policy]) {
 			const alreadyRefused = {
 				mutation: { ...mutation, where: comparisons(65_536) },
 			};
 			expect(() => adapter.compile(alreadyRefused, compileOptions)).toThrow(
-				'Invalid ParamRef: ParamRef.number exceeds maximum (65535), got: 65536',
-			);
-			const gap: CompiledNqlQuery = {
-				mutation: {
-					...mutation,
-					where: comparisons(65_535),
-					limit: { kind: 'param', value: 5 },
-				},
-			};
-			expect(adapter.compile(gap, compileOptions).parameters).toHaveLength(
-				65_536,
+				/^Invalid ParamRef: ParamRef\.number exceeds maximum \(65535\), got: 65536$/,
 			);
 		}
+		const gap: CompiledNqlQuery = {
+			mutation: {
+				...comparisonsOnly.mutation,
+				limit: { kind: 'param', value: 5 },
+			},
+		};
+		const admittedGap = adapter.compile(gap, options);
+		expect(admittedGap.parameters).toHaveLength(65_536);
+		expect(admittedGap.sql).toMatch(/LIMIT \$65536$/);
+		expect(() => adapter.compile(gap, policy)).not.toThrow();
+
+		const sourceQueryGap: CompiledNqlQuery = {
+			mutation: {
+				...mutation,
+				source: 'captured',
+				sourceQuery: {
+					type: 'select',
+					from: 'items',
+					where: comparisons(65_535),
+				},
+				where: gt('id', 1),
+			},
+		};
+		const originalSourceQuery = adapter.compile(sourceQueryGap, options);
+		expect(originalSourceQuery.parameters).toHaveLength(65_536);
+		expect(originalSourceQuery.sql).toMatch(/WHERE captured\.id > \$65536$/);
+		const filteredSourceQuery = adapter.compile(sourceQueryGap, policy);
+		expect([
+			filteredSourceQuery.sql,
+			filteredSourceQuery.parameters,
+		]).toStrictEqual([originalSourceQuery.sql, originalSourceQuery.parameters]);
 	});
 
 	it('names the intermediate write when its filter takes a read past the bind limit', () => {
@@ -145,7 +176,7 @@ insert into archivedItems from items where id in (ids)`);
 		};
 		for (const compileOptions of [options, policy]) {
 			expect(() => adapter.compile(originalRefusal, compileOptions)).toThrow(
-				'Invalid insert_from: insert_from: the NQL statement requires 65536 parameters (65535 from its bindings), exceeding PostgreSQL limit 65535',
+				/^Invalid insert_from: insert_from: the NQL statement requires \d+ parameters \(65535 from its bindings\), exceeding PostgreSQL limit 65535$/,
 			);
 		}
 		const fullWrite = {
@@ -205,9 +236,14 @@ mat | select id`);
 		expect(adapter.compile(empty, policy).parameters).toHaveLength(32_002);
 		for (const compileOptions of [options, policy]) {
 			expect(() =>
+				adapter.compile(withRuntimeRows(32_000, [{ id: 8 }]), compileOptions),
+			).toThrow(
+				/^NQL runtime binding 'mat' would materialize 1 VALUES parameters; limit is 32000\. Current parameter offset is 32000, which would make 32001 total parameters before compiling the final statement\.$/,
+			);
+			expect(() =>
 				adapter.compile(withRuntimeRows(32_001, [{ id: 8 }]), compileOptions),
 			).toThrow(
-				"NQL runtime binding 'mat' would materialize 1 VALUES parameters; limit is 32000. Current parameter offset is 32001, which would make 32002 total parameters before compiling the final statement.",
+				/^NQL runtime binding 'mat' would materialize 1 VALUES parameters; limit is 32000\. Current parameter offset is 32001, which would make 32002 total parameters before compiling the final statement\.$/,
 			);
 		}
 	});
@@ -731,13 +767,14 @@ describe('NQL bind CTE identifier injection defense', () => {
 			'items | select id, name | bind items\ninsert into archivedItems from items',
 		);
 
-		const { error, sql } = tryCompileNqlBundle(bundle);
+		const { error, sql, params } = tryCompileNqlBundle(bundle);
 
 		expect(error).toBeUndefined();
 		expect(sql).toContain('WITH items AS');
 		expect(sql).toBe(
 			'WITH items AS (SELECT items.id, items.name FROM items) INSERT INTO "archivedItems" (id, name) SELECT items.id AS id, items.name AS name FROM items',
 		);
+		expect(params).toStrictEqual([]);
 	});
 
 	it('allows an insert-from binding to shadow a snake_case table name', () => {
@@ -745,7 +782,7 @@ describe('NQL bind CTE identifier injection defense', () => {
 			'items | select id, name | bind archived_items\ninsert into items from archived_items',
 		);
 
-		const { error, sql } = tryCompileNqlBundle(bundle, {
+		const { error, sql, params } = tryCompileNqlBundle(bundle, {
 			dbCasing: 'snake_case',
 		});
 
@@ -754,6 +791,7 @@ describe('NQL bind CTE identifier injection defense', () => {
 		expect(sql).toBe(
 			'WITH archived_items AS (SELECT items.id, items.name FROM items) INSERT INTO items (id, name) SELECT archived_items.id AS id, archived_items.name AS name FROM archived_items',
 		);
+		expect(params).toStrictEqual([]);
 	});
 
 	it('allows an upsert-from binding to shadow a physical table name', () => {
@@ -761,13 +799,14 @@ describe('NQL bind CTE identifier injection defense', () => {
 			'items | select id, name | bind items\nupsert into archivedItems on id from items',
 		);
 
-		const { error, sql } = tryCompileNqlBundle(bundle);
+		const { error, sql, params } = tryCompileNqlBundle(bundle);
 
 		expect(error).toBeUndefined();
 		expect(sql).toContain('WITH items AS');
 		expect(sql).toBe(
 			'WITH items AS (SELECT items.id, items.name FROM items) INSERT INTO "archivedItems" (id, name) SELECT items.id AS id, items.name AS name FROM items ON CONFLICT (id) DO UPDATE SET name = excluded.name',
 		);
+		expect(params).toStrictEqual([]);
 	});
 
 	it('allows an upsert-from binding to shadow a snake_case table name', () => {
@@ -775,7 +814,7 @@ describe('NQL bind CTE identifier injection defense', () => {
 			'items | select id, name | bind archived_items\nupsert into items on id from archived_items',
 		);
 
-		const { error, sql } = tryCompileNqlBundle(bundle, {
+		const { error, sql, params } = tryCompileNqlBundle(bundle, {
 			dbCasing: 'snake_case',
 		});
 
@@ -784,6 +823,7 @@ describe('NQL bind CTE identifier injection defense', () => {
 		expect(sql).toBe(
 			'WITH archived_items AS (SELECT items.id, items.name FROM items) INSERT INTO items (id, name) SELECT archived_items.id AS id, archived_items.name AS name FROM archived_items ON CONFLICT (id) DO UPDATE SET name = excluded.name',
 		);
+		expect(params).toStrictEqual([]);
 	});
 
 	it('keeps non-colliding insert/upsert sourceQuery bindings working', () => {

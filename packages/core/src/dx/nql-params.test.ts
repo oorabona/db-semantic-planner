@@ -653,6 +653,9 @@ describe('NQL mutation hook lifecycle', () => {
 		expect(upsert.toIntentIR()).toStrictEqual(upsertIntent);
 		await insert.run();
 		await upsert.run();
+		expect(
+			requests.map(({ input }) => (input as CompiledNqlQuery).mutation),
+		).toStrictEqual([insertIntent, upsertIntent]);
 		expect(requests).toMatchObject([
 			{
 				input: { mutation: insertIntent },

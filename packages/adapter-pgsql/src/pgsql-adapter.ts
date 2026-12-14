@@ -1764,7 +1764,6 @@ function applyNqlWriteSourceFilters<T>(
 	ctes: readonly Node[],
 	writes: ReadonlyMap<number, NqlPolicyWrite>,
 	bindingNames: readonly string[],
-	localCteNames: readonly string[],
 	deps: AdapterCompilerDeps,
 ): CompiledQuery<T> {
 	// Preserve the compile admission of a statement already beyond the wire
@@ -1778,14 +1777,26 @@ function applyNqlWriteSourceFilters<T>(
 	const bindingPositions = new Map(
 		bindingNames.map((name, index) => [name, index]),
 	);
-	const localNames = new Set(localCteNames);
-	const recursive =
-		'SelectStmt' in leafAst && leafAst.SelectStmt.withClause?.recursive;
+	const leafWith =
+		'SelectStmt' in leafAst
+			? leafAst.SelectStmt.withClause
+			: 'InsertStmt' in leafAst
+				? leafAst.InsertStmt.withClause
+				: undefined;
+	const emittedPositions = new Map<string, number>();
+	// The final compiler may add CTEs for includes after the bundle's own CTEs.
+	for (const [index, node] of [...ctes, ...(leafWith?.ctes ?? [])].entries()) {
+		if ('CommonTableExpr' in node && node.CommonTableExpr.ctename !== undefined)
+			emittedPositions.set(node.CommonTableExpr.ctename, index);
+	}
 	const isCteVisible = (name: string, index: number) => {
-		const position = bindingPositions.get(name);
-		return recursive || index === ctes.length
-			? position !== undefined || localNames.has(name)
-			: position !== undefined && position < index;
+		const position = emittedPositions.get(name);
+		return (
+			position !== undefined &&
+			(leafWith?.recursive === true ||
+				index === ctes.length ||
+				position < index)
+		);
 	};
 	const placements = new Map<
 		number,
@@ -3708,7 +3719,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			ctes,
 			writes,
 			bindingNamesInOrder,
-			localCteNames,
 			deps,
 		);
 	}

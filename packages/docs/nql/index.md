@@ -73,7 +73,7 @@ through the ORM return model columns under their logical keys (`parentId`).
 
 ### ORM default filters
 
-`orm.nql` applies schema `defaultFilters` to physical table reads, including roots, relation includes and predicates, joins, subqueries, read bindings, CTE bodies and set-operation leaves. An insert or upsert from a physical table applies that source table's filter unless an unqualified source name is shadowed by a visible CTE. Mutation targets and NQL subqueries inside a mutation condition are unfiltered. A supplied read builder retains its own filter policy. Use `orm.withoutDefaultFilters().nql` to opt out.
+`orm.nql` applies schema `defaultFilters` to physical table reads, including roots, relation includes and predicates, joins, subqueries, read bindings, CTE bodies and set-operation leaves. An insert or upsert applies the filter of its unambiguous physical source within PostgreSQL's bind limit. A visible CTE can shadow an unqualified source name. Mutation targets and reads introduced by NQL mutation conditions, including relation predicates and subqueries, are unfiltered. A supplied read builder retains its own filter policy. Use `orm.withoutDefaultFilters().nql` to opt out.
 
 Applicable filters on pseudo-column projections, binding relation-column projections and relation reads from projected CTEs are refused with the table name and query path. Many-to-many junction filters remain unsupported until #787.
 
@@ -1681,7 +1681,9 @@ console.log(archivedDrafts.parameters);
 
 `insert into … from <binding>` and `upsert into … on … from <binding>` insert the columns the binding projects, by name (a binding without `select` projects every column of its table, and a column it repeats is inserted once); the target's other columns take their defaults, and a projected column the target table does not have is refused by name before SQL runs.
 
-`insert into … from <table>` copies the source columns by position. A direct insert or upsert uses the source table's default filter before its `where` and `limit` unless a visible CTE shadows the unqualified source name. NQL subqueries inside the source condition follow the mutation policy and are unfiltered. A supplied read builder retains its own filter policy.
+`insert into … from <table>` copies the source columns by position. For a direct source within the bind limit, the output SQL puts the table's default filter first in the source `WHERE` and conjoins the supplied condition. The `LIMIT` applies to the rows selected by the combined predicate. A visible CTE can shadow an unqualified source name. Reads introduced by NQL mutation conditions, including relation predicates and subqueries, are unfiltered. A supplied read builder retains its own filter policy.
+
+If the source filter takes an otherwise admissible statement over PostgreSQL's 65,535 bind parameters, compilation refuses it. A statement that already exceeds that limit can retain its original SQL and parameters in `.dump()` for compatibility.
 
 A tag program can also contain ordered mutations. A non-final mutation may end with `| bind <name>` when it includes a `| select ...` returning projection. During execution, each mutation runs in source order inside one adapter transaction; each mutation fires its own `beforeMutation` and `afterMutation` hooks. Rows returned by a bound mutation feed later statements as a standard SQL CTE, for example `WITH created_user(id) AS (SELECT NULL::uuid AS id WHERE false UNION ALL VALUES (...))`. Each column is cast to its type from the model schema, so the CTE stays correctly typed even when zero rows come back. This is not a PostgreSQL writable CTE; NQL executes the mutation first, then materializes its returned rows for subsequent statements.
 
