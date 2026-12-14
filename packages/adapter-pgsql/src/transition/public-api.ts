@@ -48,6 +48,11 @@ export function convergePg(
 export function convergePg(
 	pool: Pool,
 	physical: PgPhysicalModel,
+	options?: ConvergePgOptions | ConvergePgCheckOptions,
+): Promise<PgConvergeResult | PgConvergeCheckResult>;
+export function convergePg(
+	pool: Pool,
+	physical: PgPhysicalModel,
 	options: ConvergePgOptions | ConvergePgCheckOptions = {},
 ): Promise<PgConvergeResult | PgConvergeCheckResult> {
 	try {
