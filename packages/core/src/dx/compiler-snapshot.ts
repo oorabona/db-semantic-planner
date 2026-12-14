@@ -1,9 +1,10 @@
 import { isProxy } from 'node:util/types';
 import type { Adapter, CompileOptions } from '@dbsp/types';
-import { OWNED_COMPILER_MODEL } from '@dbsp/types/internal';
 import type { ModelIR } from '../model-ir.js';
 import type { CapturedCompiler } from './compile-cache.js';
 import { cacheCounters } from './compile-cache-observation.js';
+
+const OWNED_COMPILER_MODEL = Symbol.for('@dbsp/ownedCompilerModel');
 
 const requiredMethods = [
 	'compile',

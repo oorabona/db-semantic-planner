@@ -1563,11 +1563,7 @@ describe('owned compiled reads', () => {
 					}),
 			],
 			['lock', 'construct', (root) => read(root).forUpdate()],
-			[
-				'aggregate',
-				'construct',
-				(root) => read(root).count('id', 'count'),
-			],
+			['aggregate', 'construct', (root) => read(root).count('id', 'count')],
 			['group by', 'construct', (root) => read(root).groupBy(['id'])],
 			[
 				'having',
@@ -1609,7 +1605,9 @@ describe('owned compiled reads', () => {
 				for (let visit = 0; visit < 3; visit++) {
 					const calls = vi.mocked(pool.query).mock.calls.length;
 					await candidate.all();
-					expect(vi.mocked(pool.query).mock.calls.length, label).toBe(calls + 1);
+					expect(vi.mocked(pool.query).mock.calls.length, label).toBe(
+						calls + 1,
+					);
 					expect(vi.mocked(pool.query).mock.lastCall, label).toEqual(expected);
 				}
 				expect(stats.plans - start.plans, label).toBe(3);

@@ -77,10 +77,10 @@ import {
 	getNqlBindingRefName,
 	isNqlBindingRef,
 	markPlannedReport,
-	OWNED_COMPILER_MODEL,
 } from '@dbsp/types/internal';
 import type { Node, SelectStmt } from '@pgsql/types';
 import type { Pool, PoolClient, QueryResult, QueryResultRow } from 'pg';
+
 import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
 import {
 	compileBatchUpdate as compileBatchUpdateImpl,
@@ -216,6 +216,7 @@ import { validateIdentifier } from './validate.js';
 
 type StreamRowMapper<T> = (rows: Record<string, unknown>[]) => T[];
 
+const OWNED_COMPILER_MODEL = Symbol.for('@dbsp/ownedCompilerModel');
 const MAX_NQL_RUNTIME_BINDING_VALUES_PARAMETERS = 32_000;
 
 const PGSQL_CONNECTION_AVAILABLE: ConnectionAvailability = {
