@@ -35,6 +35,20 @@ export class AutoIncrementNullableColumnError extends Error {
 	}
 }
 
+export function validatePgSerialDefault(
+	column: ColumnIR,
+	targetSchema?: string,
+): void {
+	if (
+		column.default !== undefined &&
+		column.originalDbType !== undefined &&
+		isPgSerialPseudoType(renderColumnDbType(column, targetSchema))
+	)
+		throw new Error(
+			`Column "${column.name}" cannot combine a SERIAL type with an authored default`,
+		);
+}
+
 /**
  * The single source of truth for a column's emitted type/default relationship.
  * The schema DSL rejects autoIncrement with an authored default. ModelIR can
@@ -45,10 +59,7 @@ export function decideColumnEmission(
 	targetSchema?: string,
 ): ColumnEmissionDecision {
 	if (column.default !== undefined) {
-		if (isPgSerialPseudoType(renderColumnDbType(column, targetSchema)))
-			throw new Error(
-				`Column "${column.name}" cannot combine a SERIAL type with an authored default`,
-			);
+		validatePgSerialDefault(column, targetSchema);
 		return { type: 'plain', defaultKind: 'authored' };
 	}
 	if (!column.autoIncrement) return { type: 'plain' };

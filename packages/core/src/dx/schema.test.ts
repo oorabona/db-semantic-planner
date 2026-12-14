@@ -663,20 +663,44 @@ describe('ModelIR integration', () => {
 		expect(relationsToUsers.length).toBe(2); // posts.author, comments.commenter
 	});
 
-	it.each([0, { sql: '42' }])(
+	it.each([0, null, { sql: '42' }])(
 		'refuses an authored default %j on an auto-increment column',
 		(defaultValue) => {
-			expect(() =>
+			const declare = () =>
 				schema({
 					widgets: {
-						id: { type: 'integer', autoIncrement: true, default: defaultValue },
+						id: { type: 'integer', primaryKey: true },
+						counter: {
+							type: 'integer',
+							autoIncrement: true,
+							default: defaultValue,
+						},
 					},
-				}),
-			).toThrow(
-				'Column "widgets.id" cannot combine autoIncrement with an authored default',
+				});
+			expect(declare).toThrow(SchemaValidationError);
+			expect(declare).toThrow(
+				'Column "widgets.counter" cannot combine autoIncrement with an authored default',
 			);
 		},
 	);
+
+	it('treats an undefined default and a false auto-increment flag as absent', () => {
+		const declared = schema({
+			widgets: {
+				generated: { type: 'integer', autoIncrement: true, default: undefined },
+				authored: { type: 'integer', autoIncrement: false, default: 42 },
+			},
+		});
+		expect(declared.model.getTable('widgets')?.columns).toEqual([
+			{
+				name: 'generated',
+				type: 'integer',
+				nullable: false,
+				autoIncrement: true,
+			},
+			{ name: 'authored', type: 'integer', nullable: false, default: 42 },
+		]);
+	});
 
 	it('should handle FK column type inference from target PK', () => {
 		// Arrange

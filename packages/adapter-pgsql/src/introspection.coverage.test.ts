@@ -79,6 +79,7 @@ describe('introspection — column type mapping', () => {
 					is_nullable: 'NO',
 					column_default: "nextval('projects_id_seq'::regclass)",
 					is_generated_sequence_default: true,
+					regenerable_sequence_name: 'projects_id_seq',
 				},
 				{
 					table_name: 'projects',

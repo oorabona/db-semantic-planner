@@ -34,8 +34,9 @@ import type { Pool, QueryResult, QueryResultRow } from 'pg';
 import { DEFAULT_PK_COLUMN } from './assert-field.js';
 import { stripNotValidSuffix } from './check-expression.js';
 import { quoteTypeIdentifier, stripDbTypeSchema } from './db-type.js';
-import { generatedSequenceDefaultPredicate } from './ddl/generated-sequence-default.js';
+import { generatedSequenceDefaultQuery } from './ddl/generated-sequence-default.js';
 import { normalizeSequenceInteger } from './ddl/generated-source-normalizers.js';
+import { makeObjectName } from './physical-model/index.js';
 import {
 	DBSP_META_SCHEMA,
 	isDbspLedgerInfrastructureTable,
@@ -106,6 +107,7 @@ interface RawColumn {
 	is_identity: string;
 	identity_generation: string | null;
 	is_generated_sequence_default: boolean;
+	regenerable_sequence_name: string | null;
 }
 
 interface RawFormattedColumnType {
@@ -402,8 +404,29 @@ async function queryAllCatalogs(
 			        columns.udt_schema, columns.domain_name, columns.domain_schema,
 			        columns.is_nullable, columns.column_default, columns.collation_name,
 			        columns.is_identity, columns.identity_generation,
-			        EXISTS (
-			          SELECT 1
+			        owned_sequence.oid IS NOT NULL AS is_generated_sequence_default,
+			        owned_sequence.regenerable_name AS regenerable_sequence_name
+			 FROM information_schema.columns columns
+			 LEFT JOIN LATERAL (
+			          SELECT owned.oid, CASE WHEN
+			            seq.seqtypid = attribute.atttypid
+			            AND seq.seqstart = 1 AND seq.seqincrement = 1
+			            AND seq.seqmin = 1 AND seq.seqcache = 1 AND NOT seq.seqcycle
+			            AND seq.seqmax = CASE
+			              WHEN attribute.atttypid = 'pg_catalog.int4'::pg_catalog.regtype THEN 2147483647
+			              ELSE 9223372036854775807
+			            END
+			            AND NOT EXISTS (
+			              SELECT 1 FROM pg_catalog.pg_depend dependency
+			              WHERE dependency.classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass
+			                AND (
+			                  (dependency.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
+			                    AND dependency.refobjid = owned.oid AND dependency.objid <> default_value.oid)
+			                  OR (dependency.refclassid = 'pg_catalog.pg_proc'::pg_catalog.regclass
+			                    AND dependency.objid = default_value.oid)
+			                )
+			            )
+			            THEN owned.relname END AS regenerable_name
 			          FROM pg_catalog.pg_namespace namespace
 			          JOIN pg_catalog.pg_class relation
 			            ON relation.relnamespace = namespace.oid
@@ -414,17 +437,17 @@ async function queryAllCatalogs(
 			          JOIN pg_catalog.pg_attrdef default_value
 			            ON default_value.adrelid = attribute.attrelid
 			           AND default_value.adnum = attribute.attnum
+			          CROSS JOIN LATERAL (${generatedSequenceDefaultQuery({
+									relation: 'relation',
+									attribute: 'attribute',
+									attrdef: 'default_value',
+								})}) owned
+			          JOIN pg_catalog.pg_sequence seq ON seq.seqrelid = owned.oid
 			          WHERE namespace.nspname = columns.table_schema
 			            AND relation.relname = columns.table_name
 			            AND attribute.attname = columns.column_name
 			            AND attribute.atttypid IN ('pg_catalog.int4'::pg_catalog.regtype, 'pg_catalog.int8'::pg_catalog.regtype)
-			            AND ${generatedSequenceDefaultPredicate({
-										relation: 'relation',
-										attribute: 'attribute',
-										attrdef: 'default_value',
-									})}
-			        ) AS is_generated_sequence_default
-			 FROM information_schema.columns columns
+			        ) owned_sequence ON true
 			 WHERE columns.table_schema = $1
 			 ORDER BY columns.table_name, columns.ordinal_position`,
 				[schema],
@@ -1294,13 +1317,16 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 				: undefined;
 
 		const nullable = col.is_nullable === 'YES';
-		const generatedBySerial = col.is_generated_sequence_default && !nullable;
+		const generatedBySerial =
+			!nullable &&
+			col.regenerable_sequence_name ===
+				makeObjectName(tableName, col.column_name, 'seq');
 		const column: ColumnIR = {
 			name: col.column_name,
 			type: mapPgType(col.data_type, col.udt_name),
 			nullable,
-			// SERIAL already supplies its owned default. Keep the SQL of other
-			// defaults, including sequence defaults on columns altered to nullable.
+			// SERIAL can recreate an unshared, ordinary sequence under its default
+			// name. Preserve the observed SQL for other defaults.
 			...(col.column_default != null && !generatedBySerial
 				? { default: { sql: col.column_default } }
 				: {}),

@@ -129,6 +129,12 @@ function emitDefault(d: unknown): string {
 	);
 }
 
+function hasGeneratedSequence(
+	column: TableIR['columns'][number] | undefined,
+): boolean {
+	return column?.autoIncrement === true && column.default === undefined;
+}
+
 /**
  * Generate column definition object code.
  */
@@ -159,6 +165,7 @@ function generateColumnCode(
 		!isPrimaryKey &&
 		!column.nullable &&
 		column.default === undefined &&
+		!hasGeneratedSequence(column) &&
 		!column.unique;
 
 	if (canUseShortForm) {
@@ -170,7 +177,7 @@ function generateColumnCode(
 		return code;
 	}
 
-	// Long form: { type, primaryKey?, nullable?, default?, unique? }
+	// Long form: { type, primaryKey?, nullable?, autoIncrement?, default?, unique? }
 	const props: string[] = [];
 	props.push(`type: ${singleQuoteEscape(column.type)}`);
 
@@ -180,6 +187,10 @@ function generateColumnCode(
 
 	if (column.nullable) {
 		props.push('nullable: true');
+	}
+
+	if (hasGeneratedSequence(column)) {
+		props.push('autoIncrement: true');
 	}
 
 	if (column.default !== undefined) {
@@ -327,6 +338,9 @@ function generateTableCode(
 			const colDef = table.columns.find(
 				(c) => c.name === localCol || c.name === snakeToCamelCase(localCol),
 			);
+			// A ref() cannot carry a sequence default. Keep the column explicit
+			// and emit this relationship among the table constraints.
+			if (hasGeneratedSequence(colDef)) continue;
 
 			const entry: {
 				table: string;
@@ -430,12 +444,19 @@ function stringRecordLiteral(
 }
 
 function tableLevelForeignKeys(table: TableIR): TableIR['foreignKeys'] {
-	return table.foreignKeys.filter(
-		(fk) =>
+	const generated = new Set(
+		table.columns.filter(hasGeneratedSequence).map(({ name }) => name),
+	);
+	return table.foreignKeys.filter((fk) => {
+		const column = fk.columns[0];
+		return (
 			fk.references.schema !== undefined ||
 			fk.columns.length > 1 ||
-			fk.references.columns.length > 1,
-	);
+			fk.references.columns.length > 1 ||
+			(column !== undefined &&
+				(generated.has(column) || generated.has(snakeToCamelCase(column))))
+		);
+	});
 }
 
 function hasExpressions(idx: IndexIR): boolean {

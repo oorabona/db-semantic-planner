@@ -290,29 +290,128 @@ DROP TYPE IF EXISTS "${TENANT_SCHEMA}"."status" CASCADE;`,
 	});
 
 	it.each([
-		'serial',
-		'serial2',
-		'serial4',
-		'serial8',
-		'smallserial',
-		'bigserial',
-		'pg_catalog.serial',
-	])(
-		'refuses an authored default with the PostgreSQL %s pseudo-type',
-		(dbType) => {
+		['serial', 42],
+		['SERIAL', 0],
+		['"serial"', null],
+		['serial2', { sql: '42' }],
+		['serial4', 42],
+		['serial8', 42],
+		['smallserial', 42],
+		['bigserial', 42],
+	] as const)(
+		'refuses the PostgreSQL %s pseudo-type with authored default %j before planning',
+		(dbType, defaultValue) => {
 			const declaration = schema({
-				widgets: { id: { type: 'integer', dbType, default: 42 } },
+				widgets: { id: { type: 'integer', dbType, default: defaultValue } },
 			});
-			const desired = createPgPhysicalModel({
-				mode: 'logical',
-				model: declaration.model,
-				schema: SCHEMA,
-			});
-			expect(() => generatePhysicalDDL(desired)).toThrow(
+			expect(() =>
+				createPgPhysicalModel({
+					mode: 'logical',
+					model: declaration.model,
+					schema: SCHEMA,
+				}),
+			).toThrow(
 				'Column "id" cannot combine a SERIAL type with an authored default',
 			);
 		},
 	);
+
+	it('keeps defaults on user-defined types named like SERIAL', () => {
+		const desired = createPgPhysicalModel({
+			mode: 'logical',
+			model: schema({
+				widgets: {
+					id: { type: 'integer', dbType: 'serial' },
+					custom: { type: 'integer', dbType: 'app.serial', default: 7 },
+					cited: { type: 'integer', dbType: '"Serial"', default: 8 },
+				},
+			}).model,
+			schema: SCHEMA,
+		});
+		expect(generatePhysicalDDL(desired)).toEqual([
+			'CREATE TABLE "dbtype_fidelity_test"."widgets" (\n  "id" SERIAL,\n  "custom" app.serial NOT NULL DEFAULT 7,\n  "cited" "Serial" NOT NULL DEFAULT 8,\n  CONSTRAINT "pk_widgets" PRIMARY KEY ("id")\n);',
+		]);
+	});
+
+	it('retains the defaults of customized, shared, renamed, and nullable sequences', async () => {
+		const source = 'dbsp_serial_special';
+		await createSchema(source);
+		try {
+			const pool = await getTestPool();
+			await pool.query(
+				'CREATE TABLE dbsp_serial_special.widgets (custom SERIAL, shared SERIAL, nullable SERIAL, renamed SERIAL)',
+			);
+			await pool.query(
+				'ALTER SEQUENCE dbsp_serial_special.widgets_custom_seq INCREMENT BY 10',
+			);
+			await pool.query(
+				"ALTER TABLE dbsp_serial_special.widgets ADD COLUMN other integer DEFAULT nextval('dbsp_serial_special.widgets_shared_seq'::regclass)",
+			);
+			await pool.query(
+				'ALTER TABLE dbsp_serial_special.widgets ALTER COLUMN nullable DROP NOT NULL',
+			);
+			await pool.query(
+				'ALTER SEQUENCE dbsp_serial_special.widgets_renamed_seq RENAME TO custom_name',
+			);
+			const adapter = await createPgsqlAdapterForSchema(source);
+			const observed = await adapter.introspect({ schema: source });
+			expect(
+				observed
+					.getTable('widgets')
+					?.columns.map(
+						({ name, autoIncrement, nullable, default: defaultValue }) => ({
+							name,
+							autoIncrement,
+							nullable,
+							defaultValue,
+						}),
+					),
+			).toEqual([
+				{
+					name: 'custom',
+					autoIncrement: true,
+					nullable: false,
+					defaultValue: {
+						sql: "nextval('dbsp_serial_special.widgets_custom_seq'::regclass)",
+					},
+				},
+				{
+					name: 'shared',
+					autoIncrement: true,
+					nullable: false,
+					defaultValue: {
+						sql: "nextval('dbsp_serial_special.widgets_shared_seq'::regclass)",
+					},
+				},
+				{
+					name: 'nullable',
+					autoIncrement: true,
+					nullable: true,
+					defaultValue: {
+						sql: "nextval('dbsp_serial_special.widgets_nullable_seq'::regclass)",
+					},
+				},
+				{
+					name: 'renamed',
+					autoIncrement: true,
+					nullable: false,
+					defaultValue: {
+						sql: "nextval('dbsp_serial_special.custom_name'::regclass)",
+					},
+				},
+				{
+					name: 'other',
+					autoIncrement: undefined,
+					nullable: true,
+					defaultValue: {
+						sql: "nextval('dbsp_serial_special.widgets_shared_seq'::regclass)",
+					},
+				},
+			]);
+		} finally {
+			await dropSchema(source);
+		}
+	});
 
 	it('re-emits introspected SERIAL and BIGSERIAL with independent owned sequences', async () => {
 		const source = 'dbsp_serial_source';

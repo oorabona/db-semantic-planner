@@ -16,6 +16,7 @@ import {
 	type PhysicalNameEntry,
 	type PhysicalNameInventory,
 } from '@dbsp/types/internal';
+import { validatePgSerialDefault } from '../ddl/column-emission-decision.js';
 import { shouldEmitAutoFkIndex } from '../ddl/fk-index-coverage.js';
 import {
 	getNamingPluginForDbCasing,
@@ -210,6 +211,7 @@ export function createPgPhysicalModel(
 		for (const column of table.columns)
 			columnNames.set(column.name, name(column.name));
 		const columns = table.columns.map((column) => {
+			validatePgSerialDefault(column, tableSchema);
 			const physicalColumn = columnNames.get(column.name)!;
 			let uniqueConstraintName: string | undefined;
 			entries.push(
@@ -997,7 +999,11 @@ function truncateIdentifier(value: string): string {
 }
 
 /** Faithful port of PostgreSQL makeObjectName's two-name-part shortening rule. */
-function makeObjectName(name1: string, name2: string, label: string): string {
+export function makeObjectName(
+	name1: string,
+	name2: string,
+	label: string,
+): string {
 	let first = name1;
 	let second = name2;
 	while (Buffer.byteLength(`${first}_${second}_${label}`, 'utf8') > 63) {

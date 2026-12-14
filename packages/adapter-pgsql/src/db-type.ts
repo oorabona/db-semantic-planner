@@ -459,17 +459,12 @@ const DECLARATION_PSEUDO_TYPES = new Set([
 
 export function isPgSerialPseudoType(type: string): boolean {
 	const split = splitDbType(type);
-	if (split.isArray || split.modifier !== undefined) return false;
-	const qualified = splitQualifiedIdentifier(split.base);
-	if (qualified !== null) {
-		return (
-			normalizeIdentifierForComparison(qualified.schema) === 'pg_catalog' &&
-			DECLARATION_PSEUDO_TYPES.has(
-				normalizeIdentifierForComparison(qualified.name),
-			)
-		);
-	}
-	return DECLARATION_PSEUDO_TYPES.has(split.base.toLowerCase());
+	return (
+		!split.isArray &&
+		split.modifier === undefined &&
+		!split.schemaQualified &&
+		DECLARATION_PSEUDO_TYPES.has(normalizeIdentifierForComparison(split.base))
+	);
 }
 
 /**
