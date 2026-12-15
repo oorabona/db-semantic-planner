@@ -174,11 +174,14 @@ describe('captured compiled parameters', () => {
 
 	it('detaches mutable native array leaves from both published and original values', async () => {
 		const { orm, pool } = captureReadFixture();
+		const shared = new Uint8Array(new SharedArrayBuffer(2));
+		shared.set([5, 6]);
 		const original = [
 			Buffer.from('abc'),
 			new Date('2025-01-02T00:00:00.000Z'),
 			Uint8Array.of(1, 2),
 			{ tag: 'saved' },
+			shared,
 		];
 		const result = orm.selectExpression(cast(param(original), 'text[]'));
 		const published = result.parameters[0] as unknown[];
@@ -186,10 +189,12 @@ describe('captured compiled parameters', () => {
 		(original[1] as Date).setUTCDate(3);
 		(original[2] as Uint8Array)[0] = 9;
 		(original[3] as { tag: string }).tag = 'changed';
+		shared[0] = 9;
 		(published[0] as Buffer)[1] = 120;
 		(published[1] as Date).setUTCDate(4);
 		(published[2] as Uint8Array)[1] = 9;
 		(published[3] as { tag: string }).tag = 'published';
+		(published[4] as Uint8Array)[1] = 9;
 		Object.defineProperty(published, 0, {
 			get: () => {
 				throw new Error('published leaf read');
@@ -203,6 +208,7 @@ describe('captured compiled parameters', () => {
 				new Date('2025-01-02T00:00:00.000Z'),
 				Uint8Array.of(1, 2),
 				{ tag: 'saved' },
+				Uint8Array.of(5, 6),
 			],
 		]);
 	});
@@ -213,6 +219,9 @@ describe('captured compiled parameters', () => {
 			orm.select('symbols').columns(['id']).where(any('id', values));
 		const plain = read([1, 2]);
 		const sparse = read([1, null]);
+		const sparseFresh = sparse.dump();
+		const sparseRepeat = sparse.dump();
+		expect(sparseRepeat.params[0]).toBe(sparseFresh.params[0]);
 		const moved = read([null, 1]);
 		const undefinedLeaf = read([1, undefined] as unknown as (number | null)[]);
 		const hole = [1, 2];
@@ -237,11 +246,9 @@ describe('captured compiled parameters', () => {
 		});
 		await plain.all();
 		await sparse.all();
-		await moved.all();
-		await undefinedLeaf.all();
-		await sparseHole.all();
 		await read([6, 7]).all();
 		await read([2, null]).all();
+		await moved.all();
 		await read([null, 2]).all();
 		const plainHit = hitCounters();
 		await read([9, 8, 7]).all();
@@ -255,6 +262,8 @@ describe('captured compiled parameters', () => {
 		await read([null, 4]).all();
 		movedHit();
 		expect(pool.query).toHaveBeenLastCalledWith(atOne, [[null, 4]]);
+		await undefinedLeaf.all();
+		await sparseHole.all();
 	});
 
 	it('executes a selectExpression from its compile-time array value', async () => {

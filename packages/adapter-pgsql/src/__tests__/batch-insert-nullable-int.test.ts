@@ -460,7 +460,7 @@ describe('BATCH-INSERT-NULLABLE-INT: schema-driven int4[] for nullable integer c
 			UNNEST_OPTIONS,
 		);
 		expect({ sql: arrays.sql, params: arrays.parameters }).toEqual({
-			sql: 'INSERT INTO events (id, tags) VALUES ($1, CAST($2 AS integer[])), ($3, CAST($4 AS integer[]))',
+			sql: 'INSERT INTO events (id, tags) VALUES ($1, (WITH bound_array_type AS (SELECT COALESCE((NULL::events).tags, $2)) SELECT $2)), ($3, (WITH bound_array_type AS (SELECT COALESCE((NULL::events).tags, $4)) SELECT $4))',
 			params: [1, [10, 20], 2, [30, 40]],
 		});
 		// The declared type decides, not only the cells: all-null cells too.
@@ -522,7 +522,7 @@ describe('BATCH-INSERT-NULLABLE-INT: schema-driven int4[] for nullable integer c
 		);
 
 		expect(result.sql).toBe(
-			'INSERT INTO events (id, tags) VALUES ($1, CAST($2 AS integer[])), ($3, CAST($4 AS integer[]))',
+			'INSERT INTO events (id, tags) VALUES ($1, (WITH bound_array_type AS (SELECT COALESCE((NULL::events).tags, $2)) SELECT $2)), ($3, (WITH bound_array_type AS (SELECT COALESCE((NULL::events).tags, $4)) SELECT $4))',
 		);
 	});
 

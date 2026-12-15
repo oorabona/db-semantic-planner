@@ -127,6 +127,7 @@ import {
 	guardTypedArrayValue,
 	isKnownNativeArrayType,
 } from './column-array-null-guard.js';
+import { captureParameter } from './compiled-parameter-capture.js';
 import {
 	bindReadTemplate,
 	type CapturedCompiler,
@@ -1843,57 +1844,6 @@ function findNqlBindingRefMarker(
 
 const compiledParameters = new WeakMap<CompiledQuery, readonly unknown[]>();
 
-function captureParameter(
-	value: unknown,
-	seen: WeakMap<object, unknown>,
-): unknown {
-	if (value === null || typeof value !== 'object') return value;
-	const prior = seen.get(value);
-	if (prior !== undefined) return prior;
-	if (Buffer.isBuffer(value)) {
-		const copy = Buffer.from(value);
-		seen.set(value, copy);
-		return copy;
-	}
-	if (value instanceof Date) {
-		const copy = new Date(value.getTime());
-		seen.set(value, copy);
-		return copy;
-	}
-	if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
-		const copy = structuredClone(value);
-		seen.set(value, copy);
-		return copy;
-	}
-	if (Array.isArray(value)) {
-		const copy = new Array<unknown>(value.length);
-		seen.set(value, copy);
-		for (let index = 0; index < value.length; index++) {
-			if (index in value) copy[index] = captureParameter(value[index], seen);
-		}
-		return copy;
-	}
-	const prototype = Object.getPrototypeOf(value);
-	if (prototype !== Object.prototype && prototype !== null) return value;
-	const copy = Object.create(prototype) as Record<PropertyKey, unknown>;
-	seen.set(value, copy);
-	for (const key of Reflect.ownKeys(value)) {
-		const descriptor = Object.getOwnPropertyDescriptor(value, key);
-		if (descriptor === undefined) continue;
-		if (!('value' in descriptor)) {
-			Object.defineProperty(copy, key, descriptor);
-			continue;
-		}
-		Object.defineProperty(copy, key, {
-			configurable: true,
-			enumerable: descriptor.enumerable ?? false,
-			writable: true,
-			value: captureParameter(descriptor.value, seen),
-		});
-	}
-	return copy;
-}
-
 function parametersForExecution(query: CompiledQuery): readonly unknown[] {
 	return compiledParameters.get(query) ?? query.parameters;
 }
@@ -1904,9 +1854,14 @@ function guardCompiledQuery<T>(
 ): CompiledQuery<T> {
 	assertCompiledQuery(query);
 	const executing = context === 'execute' || context === 'stream';
-	const parameters = executing
-		? parametersForExecution(query)
-		: query.parameters;
+	if (!executing && !compiledParameters.has(query)) {
+		const seen = new WeakMap<object, unknown>();
+		compiledParameters.set(
+			query,
+			query.parameters.map((value) => captureParameter(value, seen)),
+		);
+	}
+	const parameters = parametersForExecution(query);
 	const found = findNqlBindingRefMarker(
 		parameters,
 		'parameters',
@@ -1918,14 +1873,6 @@ function guardCompiledQuery<T>(
 				'Binding references must resolve to CTE subqueries before SQL emission.',
 		);
 	}
-	if (!executing && !compiledParameters.has(query)) {
-		const seen = new WeakMap<object, unknown>();
-		compiledParameters.set(
-			query,
-			query.parameters.map((value) => captureParameter(value, seen)),
-		);
-	}
-
 	return query;
 }
 
@@ -3976,6 +3923,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					? fromOutputDescriptors({
 							sql: compiled.sql,
 							parameters: compiled.parameters,
+							...(compiled.ast !== undefined && { ast: compiled.ast }),
 							columns: outputSchema.columns,
 							declaredOutputs: outputSchema.declaredOutputs,
 							...(emittedBindingOutputKeys !== undefined && {

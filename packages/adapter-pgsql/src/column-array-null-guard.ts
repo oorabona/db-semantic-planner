@@ -17,7 +17,9 @@ import {
 	stringNode,
 	typeCast,
 } from './ast-helpers.js';
+import { capturedGuardArray } from './compiled-parameter-capture.js';
 import {
+	batchTransportType,
 	canonicalDbTypeParts,
 	normalizeIdentifierForComparison,
 	splitDbType,
@@ -52,17 +54,19 @@ function nullPositions(values: readonly unknown[]): NullPositions | undefined {
 		else if (shape[depth] !== cells.length) invalid = true;
 		for (let index = 0; index < cells.length; index++) {
 			const cell = cells[index];
-			const coordinate = [...path, index + 1];
+			path.push(index + 1);
 			if (Array.isArray(cell)) {
-				visit(cell, coordinate);
+				visit(cell, path);
+				path.pop();
 				continue;
 			}
-			if (leafDepth === undefined) leafDepth = coordinate.length;
-			else if (leafDepth !== coordinate.length) invalid = true;
+			if (leafDepth === undefined) leafDepth = path.length;
+			else if (leafDepth !== path.length) invalid = true;
 			if (cell === null || cell === undefined) {
-				coordinates.push(coordinate);
+				coordinates.push([...path]);
 			}
 			ordinal++;
+			path.pop();
 		}
 	}
 	visit(values, []);
@@ -104,9 +108,11 @@ function decodedArray(cast: Node): Node {
 		const name = typeName?.names?.[0];
 		if (arg && name && 'String' in name && name.String.sval !== undefined) {
 			const type = canonicalDbTypeParts(name.String.sval, 'cast');
-			// INTERVAL also accepts a field range without parentheses.
+			// Decode through the unbounded base type before the projection cast
+			// applies a width modifier to the result.
 			if (type.modifier !== undefined || type.base.startsWith('interval ')) {
-				return arg;
+				const transport = batchTransportType(name.String.sval);
+				return transport === name.String.sval ? cast : typeCast(arg, transport);
 			}
 		}
 	}
@@ -266,7 +272,7 @@ export function guardColumnArrayNulls(
 	const guards: Node[] = [];
 	let label: string | undefined;
 	for (const [index, values] of arrays.entries()) {
-		const positions = nullPositions(values);
+		const positions = nullPositions(capturedGuardArray(values as unknown[]));
 		if (positions === undefined) continue;
 		label ??= describe();
 		guards.push(guardArray(decodedArray(casts[index]!), positions, label));

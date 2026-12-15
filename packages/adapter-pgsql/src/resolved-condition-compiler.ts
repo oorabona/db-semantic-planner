@@ -246,6 +246,25 @@ function columnType(
 	ctx: CompilerContext,
 	state: CompilerState,
 ): string | undefined {
+	const { binding, identifier } = address(operand, ctx);
+	const output =
+		binding.outputs?.get(identifier) ??
+		binding.outputsByLogicalKey?.get(operand.column);
+	if (output?.nativeArrayType !== undefined) return output.nativeArrayType;
+	const source = output?.source;
+	if (source?.kind === 'modelColumn') {
+		const sourced = resolveAddressedColumnMetadata(
+			source.table,
+			source.column,
+			ctx,
+			state,
+		);
+		if (sourced?.originalDbType) {
+			const type = renderColumnDbType(sourced, ctx.schema).trim();
+			validateDbType(type);
+			if (isKnownNativeArrayType(type)) return dbTypeCastTarget(type);
+		}
+	}
 	const col = metadata(operand, ctx, state);
 	if (!col?.originalDbType) return undefined;
 	const type = renderColumnDbType(col, ctx.schema).trim();
@@ -364,9 +383,13 @@ function parameter(
 	left?: ResolvedLeftOperand,
 	force = false,
 ): Node {
+	const nativeArrayType =
+		left !== undefined && Array.isArray(p.value)
+			? leftType(left, ctx, state)
+			: undefined;
 	const type =
 		left && (p.cast === 'column-db-type' || p.cast === 'column-array')
-			? leftType(left, ctx, state)
+			? (nativeArrayType ?? leftType(left, ctx, state))
 			: undefined;
 	// A resolved parameter's value is data: no parameter syntax is read in it.
 	if (!p.bound && !force && (p.value === null || p.value === undefined))
@@ -377,8 +400,11 @@ function parameter(
 	const param = type
 		? createTypeCastParamRef(index, type)
 		: createParamRef(index);
-	return type !== undefined && isKnownNativeArrayType(type)
-		? guardTypedArrayValue(p.value, param, 'comparison')
+	if (type !== undefined && isKnownNativeArrayType(type))
+		return guardTypedArrayValue(p.value, param, 'comparison');
+	return nativeArrayType !== undefined &&
+		isKnownNativeArrayType(nativeArrayType)
+		? guardInferredArrayValue(p.value, param, nativeArrayType, 'comparison')
 		: param;
 }
 function rhs(
@@ -390,7 +416,23 @@ function rhs(
 	if ('range' in value && 'column' in value) return column(value, ctx);
 	if (value.kind === 'parameter' && 'cast' in value)
 		return parameter(value, ctx, state, left);
-	return compileResolvedExpressionUnchecked(value, ctx, state);
+	const nativeArrayType =
+		value.kind === 'parameter' &&
+		Array.isArray(value.value) &&
+		left !== undefined
+			? leftType(left, ctx, state)
+			: undefined;
+	const compiled = compileResolvedExpressionUnchecked(value, ctx, state);
+	return value.kind === 'parameter' &&
+		nativeArrayType !== undefined &&
+		isKnownNativeArrayType(nativeArrayType)
+		? guardInferredArrayValue(
+				value.value,
+				compiled,
+				nativeArrayType,
+				'comparison',
+			)
+		: compiled;
 }
 function comparison(
 	operator: string,

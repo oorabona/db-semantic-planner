@@ -75,7 +75,6 @@ import {
 	batchTransportType,
 	canonicalDbTypeParts,
 	dbTypeCastTarget,
-	isPgBuiltInTypeName,
 	quoteTypeIdentifier,
 	renderColumnDbType,
 	splitDbType,
@@ -395,6 +394,24 @@ function mutationContext(
 	} as CompilerContext;
 }
 
+const catalogArrayBaseNames = new Map([
+	['integer', 'int4'],
+	['bigint', 'int8'],
+	['smallint', 'int2'],
+	['boolean', 'bool'],
+	['double precision', 'float8'],
+	['real', 'float4'],
+	['char', 'bpchar'],
+]);
+
+function catalogArrayCastType(type: string): string | undefined {
+	const parts = canonicalDbTypeParts(type, 'cast');
+	if (!parts.isArray) return undefined;
+	const base = catalogArrayBaseNames.get(parts.base) ?? parts.base;
+	const name = `_${base}`;
+	return hasCatalogArrayTypeName(name) ? `pg_catalog.${name}` : undefined;
+}
+
 /**
  * Build addressed column metadata for a table, keyed by emitted physical name.
  * Logical model lookup happens before that key is built, so the SQL compiler
@@ -429,12 +446,22 @@ function getColumnTypes(
 			// valid `numeric` and slip past validation. A defined-but-empty
 			// originalDbType is treated as absent (fall back to ColumnType).
 			const authored = columnIR.originalDbType?.trim();
-			const castTarget =
+			const renderedType =
 				authored !== undefined && authored !== ''
-					? dbTypeCastTarget(
-							validateDbType(renderColumnDbType(columnIR, targetSchema)),
+					? validateDbType(
+							renderColumnDbType(columnIR, targetSchema, {
+								qualifyTargetPublic: true,
+							}),
 						)
 					: columnIR.type;
+			const transportType = splitDbType(renderedType).isArray
+				? batchTransportType(renderedType)
+				: dbTypeCastTarget(renderedType);
+			const castTarget =
+				columnIR.originalDbTypeSchema === 'pg_catalog' &&
+				splitDbType(renderedType).isArray
+					? (catalogArrayCastType(transportType) ?? transportType)
+					: transportType;
 			// The batch path unnests a single-dimension array parameter into rows.
 			// unnest FLATTENS a multi-dimensional array, so a column whose type is
 			// itself an array cannot be batch-inserted via unnest — fail loud with a
@@ -455,9 +482,9 @@ function getColumnTypes(
 				databaseType: castTarget,
 				...(authored !== undefined &&
 					columnIR.originalDbTypeSchema === undefined &&
-					!isPgBuiltInTypeName(authored) &&
 					splitDbType(authored).isArray &&
-					splitQualifiedIdentifier(splitDbType(authored).base) === null && {
+					splitQualifiedIdentifier(splitDbType(authored).base) === null &&
+					!castTarget.startsWith('pg_catalog.') && {
 						typeWitness: {
 							table: declaredMutationTable(deps, tableName),
 							column: physicalName,

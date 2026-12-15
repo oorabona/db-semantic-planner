@@ -187,6 +187,7 @@ export function expressionNativeArrayType(
 	const output =
 		binding.outputs?.get(queryLocal(column)) ??
 		binding.outputsByLogicalKey?.get(column);
+	if (output?.nativeArrayType !== undefined) return output.nativeArrayType;
 	const source = output?.source;
 	const table =
 		source?.kind === 'modelColumn'

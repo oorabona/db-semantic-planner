@@ -23,6 +23,8 @@ export type RelationBindingKind =
 export type RelationBindingOutput = OutputDescriptor & {
 	readonly outputKey: SqlIdentifier;
 	readonly logicalKey: string;
+	/** Native array type established by an explicit CTE projection cast. */
+	readonly nativeArrayType?: string;
 };
 
 export type RelationBinding = {

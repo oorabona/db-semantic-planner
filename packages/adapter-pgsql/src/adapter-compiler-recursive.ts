@@ -977,6 +977,7 @@ export function compileCteQueryEnvelope<T = unknown>(
 				preserveOneToOne(innerCompiled, {
 					sql: innerCompiled.sql,
 					parameters: innerCompiled.parameters,
+					...(innerCompiled.ast !== undefined && { ast: innerCompiled.ast }),
 					preserveHydrationPlan: false,
 				}),
 			);
@@ -1298,6 +1299,7 @@ function buildRawCte(
 		bindingProjection: preserveOneToOne(merged, {
 			sql: cteSql,
 			parameters: allParams,
+			...(merged.ast !== undefined && { ast: merged.ast }),
 			preserveHydrationPlan: false,
 		}),
 	};

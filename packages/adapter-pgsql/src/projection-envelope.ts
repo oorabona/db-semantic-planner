@@ -79,6 +79,7 @@ export type FromModelColumnsOptions = {
 export type FromOutputDescriptorsOptions = {
 	readonly sql: string;
 	readonly parameters: readonly unknown[];
+	readonly ast?: Node;
 	readonly columns: readonly string[];
 	readonly declaredOutputs?: readonly OutputDescriptor[];
 	/** Explicit physical keys for a runtime binding materialized by the adapter. */
@@ -470,6 +471,7 @@ export function fromOutputDescriptors<T = unknown>(
 	return makeEnvelope<T>({
 		sql: options.sql,
 		parameters: options.parameters,
+		...(options.ast !== undefined && { ast: options.ast }),
 		projection: { kind: 'known', outputs },
 		...(options.hydrationPlan !== undefined
 			? { hydrationPlan: options.hydrationPlan }
