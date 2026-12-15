@@ -388,11 +388,11 @@ unlisted trigger visible at planning or at the recheck under the table lock. Kee
 definitions and enablement stable from planning through the drop. A malformed list is refused as
 `invalid-options` before connecting.
 
-The removal runs with `search_path` set to `pg_catalog, pg_temp`. Trigger functions that access
-application objects need schema-qualified references or a function-level search path that includes
-those objects. Check verifies admission through catalogue reads. If a trigger raises an error during
-apply, PostgreSQL rolls back that column removal. Session-level settings made by a trigger can
-persist on the pooled connection after the drop commits.
+Converge sets the removal transaction's initial `search_path` to `pg_catalog, pg_temp`. A trigger
+function can resolve application objects by qualifying their names or setting a search path that
+includes them. Check verifies admission through catalogue reads. If a trigger raises an error
+during apply, PostgreSQL rolls back that column removal. Session-level settings made by a trigger
+can persist on the pooled connection after the drop commits.
 
 Check lists the removal after the ordinary generated work and the application steps. Apply uses
 the same order, so an `after-generated-ddl` once step can read the old column and populate any
