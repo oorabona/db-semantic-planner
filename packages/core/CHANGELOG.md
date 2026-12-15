@@ -1,5 +1,44 @@
 # Changelog
 
+## [10.0.0](https://github.com/oorabona/db-semantic-planner/compare/core-v9.4.1...core-v10.0.0) (2026-12-15)
+
+
+### ⚠ BREAKING CHANGES
+
+* **adapter-pgsql:** comparisons of numeric columns with JavaScript numbers are exact. Matches that relied on float8 rounding disappear. Round explicitly or declare a double-precision comparison when needed. For a real column, PostgreSQL binds the array as real. A JavaScript 0.1 matches a row stored as 0.1::real. Cast both operands to double precision to compare at that precision. Narrow inferred arrays reject out-of-range values. Filter such values or use an explicitly wider comparison type.
+* **core:** Mixed value positions recognize expressions and builders by their library-issued identity. Plain parameter-shaped documents (`{ kind: 'param', value }`) and outer-reference-shaped documents (`{ kind: 'ref', column, outer: true }`) bind whole where the carrier accepts data. Use `param()` or `outerRef()` for expression behavior.
+* **adapter-pgsql:** Direct NQL insert-from through the NQL tag or PostgreSQL NQL bundle compiler now maps source and target columns by their declared logical names. Use a binding with explicit column aliases for intentional positional copies.
+* **cli:** A composed NQL program that emits a write requires a trailing ! in the connected REPL, including batch mode and programs whose final statement reads rows.
+* **adapter-pgsql:** With array_nulls=off, known array parameters whose SQL NULL elements would be stored as text now fail with 22P02. Editing input or published CompiledQuery parameters after compilation no longer changes the values sent at execution.
+* **adapter-pgsql:** Physical table reads in conflict actions can now see the table when the source binding shares its name; the affected upsert updates one row where it previously updated zero. Native UUID ANY lists use pg_catalog.uuid[] instead of the application's uuid = text operator: canonical UUIDs now match where an application operator filtered them out, URNs fail with 22P02, and a true NULL in a negated list fails with 22P02 under array_nulls=off where the former comparison wrote a row. Opaque SQL fragments in scopes affected by the private name now fail compilation, including fragments that could read the public CTE name, opaque constants and unrelated opaque reads in those scopes; use a structured reference or read the source table directly.
+* **core:** A schema column that combines autoIncrement: true with an authored default now throws a validation error. PostgreSQL SERIAL pseudo-types also reject authored defaults during DDL generation.
+
+### Features
+
+* **adapter-pgsql:** Add session-ending transaction timeouts ([6dbbc48](https://github.com/oorabona/db-semantic-planner/commit/6dbbc480b34d8ffc675075b7004cdb15ed0f21cd)), closes [#445](https://github.com/oorabona/db-semantic-planner/issues/445)
+
+
+### Bug Fixes
+
+* **adapter-pgsql:** Apply default filters to NQL write sources ([6fd51e9](https://github.com/oorabona/db-semantic-planner/commit/6fd51e99d32e470888b893a7876b6550283824a4))
+* **adapter-pgsql:** Guard known array parameter NULL elements ([#1397](https://github.com/oorabona/db-semantic-planner/issues/1397)) ([c2c2966](https://github.com/oorabona/db-semantic-planner/commit/c2c296608fda1f88a448e3423f720cc5d586603d))
+* **adapter-pgsql:** Ignore implicit plpgsql during schema comparison ([#1365](https://github.com/oorabona/db-semantic-planner/issues/1365)) ([7e2f387](https://github.com/oorabona/db-semantic-planner/commit/7e2f387715dfd70d2bfd0747f4b0b8bf9ef62662)), closes [#453](https://github.com/oorabona/db-semantic-planner/issues/453)
+* **adapter-pgsql:** Isolate bound NQL write sources ([#1395](https://github.com/oorabona/db-semantic-planner/issues/1395)) ([d736550](https://github.com/oorabona/db-semantic-planner/commit/d73655098aae9f6e690ca2e7befb39494fbdd6d9))
+* **adapter-pgsql:** Let PostgreSQL infer contextual parameter types ([5ed22b0](https://github.com/oorabona/db-semantic-planner/commit/5ed22b0b0fa6d9264bbe04e825d505f642404647))
+* **adapter-pgsql:** Match direct NQL insert-from columns by name ([fdbc11d](https://github.com/oorabona/db-semantic-planner/commit/fdbc11d3e127968dc4f3fd7bd6165ad6c9534acc)), closes [#1345](https://github.com/oorabona/db-semantic-planner/issues/1345)
+* **cli:** Require confirmation for composed REPL writes ([d5fcbe1](https://github.com/oorabona/db-semantic-planner/commit/d5fcbe1990ed5ea828555eb9b7df49871410f4d3))
+* **core:** Recognize value expressions by issued identity ([ea86927](https://github.com/oorabona/db-semantic-planner/commit/ea869271674f24053167f128786c647bf89c772c))
+* **core:** Reject authored defaults on auto-increment columns ([#1372](https://github.com/oorabona/db-semantic-planner/issues/1372)) ([4f528f1](https://github.com/oorabona/db-semantic-planner/commit/4f528f147149a4ae928e45567bcbf2fc57f1fa75)), closes [#610](https://github.com/oorabona/db-semantic-planner/issues/610)
+* **core:** Reuse fluent read statements from owned snapshots ([#1376](https://github.com/oorabona/db-semantic-planner/issues/1376)) ([4502b2f](https://github.com/oorabona/db-semantic-planner/commit/4502b2fd2fa15d311f1a297914a40ddae3fe7c87))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/nql bumped to 4.0.0
+    * @dbsp/types bumped to 9.0.0
+
 ## [9.4.1](https://github.com/oorabona/db-semantic-planner/compare/core-v9.4.0...core-v9.4.1) (2026-12-14)
 
 

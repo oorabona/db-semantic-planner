@@ -1,5 +1,20 @@
 # Changelog
 
+## [2.0.24](https://github.com/oorabona/db-semantic-planner/compare/mcp-server-v2.0.23...mcp-server-v2.0.24) (2026-12-15)
+
+
+### Bug Fixes
+
+* **core:** Reuse fluent read statements from owned snapshots ([#1376](https://github.com/oorabona/db-semantic-planner/issues/1376)) ([4502b2f](https://github.com/oorabona/db-semantic-planner/commit/4502b2fd2fa15d311f1a297914a40ddae3fe7c87))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/core bumped to 10.0.0
+    * @dbsp/types bumped to 9.0.0
+
 ## [2.0.23](https://github.com/oorabona/db-semantic-planner/compare/mcp-server-v2.0.22...mcp-server-v2.0.23) (2026-12-14)
 
 

@@ -1,5 +1,32 @@
 # Changelog
 
+## [7.0.0](https://github.com/oorabona/db-semantic-planner/compare/cli-v6.0.2...cli-v7.0.0) (2026-12-15)
+
+
+### ⚠ BREAKING CHANGES
+
+* **core:** Mixed value positions recognize expressions and builders by their library-issued identity. Plain parameter-shaped documents (`{ kind: 'param', value }`) and outer-reference-shaped documents (`{ kind: 'ref', column, outer: true }`) bind whole where the carrier accepts data. Use `param()` or `outerRef()` for expression behavior.
+* **adapter-pgsql:** Direct NQL insert-from through the NQL tag or PostgreSQL NQL bundle compiler now maps source and target columns by their declared logical names. Use a binding with explicit column aliases for intentional positional copies.
+* **cli:** A composed NQL program that emits a write requires a trailing ! in the connected REPL, including batch mode and programs whose final statement reads rows.
+* **core:** A schema column that combines autoIncrement: true with an authored default now throws a validation error. PostgreSQL SERIAL pseudo-types also reject authored defaults during DDL generation.
+
+### Bug Fixes
+
+* **adapter-pgsql:** Match direct NQL insert-from columns by name ([fdbc11d](https://github.com/oorabona/db-semantic-planner/commit/fdbc11d3e127968dc4f3fd7bd6165ad6c9534acc)), closes [#1345](https://github.com/oorabona/db-semantic-planner/issues/1345)
+* **cli:** Require confirmation for composed REPL writes ([d5fcbe1](https://github.com/oorabona/db-semantic-planner/commit/d5fcbe1990ed5ea828555eb9b7df49871410f4d3))
+* **core:** Recognize value expressions by issued identity ([ea86927](https://github.com/oorabona/db-semantic-planner/commit/ea869271674f24053167f128786c647bf89c772c))
+* **core:** Reject authored defaults on auto-increment columns ([#1372](https://github.com/oorabona/db-semantic-planner/issues/1372)) ([4f528f1](https://github.com/oorabona/db-semantic-planner/commit/4f528f147149a4ae928e45567bcbf2fc57f1fa75)), closes [#610](https://github.com/oorabona/db-semantic-planner/issues/610)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/adapter-pgsql bumped to 12.0.0
+    * @dbsp/core bumped to 10.0.0
+    * @dbsp/nql bumped to 4.0.0
+    * @dbsp/types bumped to 9.0.0
+
 ## [6.0.2](https://github.com/oorabona/db-semantic-planner/compare/cli-v6.0.1...cli-v6.0.2) (2026-12-14)
 
 

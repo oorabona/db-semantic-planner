@@ -1,5 +1,31 @@
 # Changelog
 
+## [9.0.0](https://github.com/oorabona/db-semantic-planner/compare/types-v8.3.1...types-v9.0.0) (2026-12-15)
+
+
+### ⚠ BREAKING CHANGES
+
+* **adapter-pgsql:** comparisons of numeric columns with JavaScript numbers are exact. Matches that relied on float8 rounding disappear. Round explicitly or declare a double-precision comparison when needed. For a real column, PostgreSQL binds the array as real. A JavaScript 0.1 matches a row stored as 0.1::real. Cast both operands to double precision to compare at that precision. Narrow inferred arrays reject out-of-range values. Filter such values or use an explicitly wider comparison type.
+* **core:** Mixed value positions recognize expressions and builders by their library-issued identity. Plain parameter-shaped documents (`{ kind: 'param', value }`) and outer-reference-shaped documents (`{ kind: 'ref', column, outer: true }`) bind whole where the carrier accepts data. Use `param()` or `outerRef()` for expression behavior.
+* **adapter-pgsql:** Direct NQL insert-from through the NQL tag or PostgreSQL NQL bundle compiler now maps source and target columns by their declared logical names. Use a binding with explicit column aliases for intentional positional copies.
+* **adapter-pgsql:** With array_nulls=off, known array parameters whose SQL NULL elements would be stored as text now fail with 22P02. Editing input or published CompiledQuery parameters after compilation no longer changes the values sent at execution.
+* **adapter-pgsql:** Native `json` columns receive exact authored text through these array writes. Expression indexes, CHECK constraints, triggers, and conflict detection observe the supplied text. Native `json` accepts escaped U+0000 unless an expression needs JSONB. An NQL program can still roll back on subsequent JSONB rematerialization. A mixed write to native `json` can fail with `54000` and write nothing when the binary envelope for a generated document exceeds PostgreSQL's JSONB size limit of about 256 MiB. Write that generated value in a separate batch with `dbType: 'pg_catalog.jsonb'` to retain the historical transport, and keep authored strings in the inferred batch to preserve their exact text. PostgreSQL's per-value rendering limits apply near 1 GiB. The textual envelope used for physical `text` can hit those limits before a direct assignment. Use explicit `pg_catalog.jsonb` for such a value. Unsupported inferred application scalars can fail at Bind (for example `22P02`) or assignment (`22023`). An implicit array mismatch can give `42804` at Parse. A shadowing application `jsonb` can give `42846` in the update projection or `22023` at assignment. Use an explicit schema-qualified `dbType` for the intended transport and declare the actual array and use VALUES or scalar SET for a database array. Record population can evaluate neighboring application domains and raise `23502`, `23514`, or a domain-function `42501`. Use explicit `pg_catalog.json` or `pg_catalog.jsonb` to bypass population. Qualify the table when a same-named type shadows its row type, including a table named `text`. Inferred arrays use unnamed statements. Split batches that exceed PostgreSQL's Bind message limit.
+
+### Features
+
+* **adapter-pgsql:** Add session-ending transaction timeouts ([6dbbc48](https://github.com/oorabona/db-semantic-planner/commit/6dbbc480b34d8ffc675075b7004cdb15ed0f21cd)), closes [#445](https://github.com/oorabona/db-semantic-planner/issues/445)
+
+
+### Bug Fixes
+
+* **adapter-pgsql:** Apply default filters to NQL write sources ([6fd51e9](https://github.com/oorabona/db-semantic-planner/commit/6fd51e99d32e470888b893a7876b6550283824a4))
+* **adapter-pgsql:** Guard known array parameter NULL elements ([#1397](https://github.com/oorabona/db-semantic-planner/issues/1397)) ([c2c2966](https://github.com/oorabona/db-semantic-planner/commit/c2c296608fda1f88a448e3423f720cc5d586603d))
+* **adapter-pgsql:** Let PostgreSQL infer contextual parameter types ([5ed22b0](https://github.com/oorabona/db-semantic-planner/commit/5ed22b0b0fa6d9264bbe04e825d505f642404647))
+* **adapter-pgsql:** Match direct NQL insert-from columns by name ([fdbc11d](https://github.com/oorabona/db-semantic-planner/commit/fdbc11d3e127968dc4f3fd7bd6165ad6c9534acc)), closes [#1345](https://github.com/oorabona/db-semantic-planner/issues/1345)
+* **adapter-pgsql:** Preserve authored JSON in column-array writes ([3adaf0a](https://github.com/oorabona/db-semantic-planner/commit/3adaf0a930bf3221798044cef88bfbb2f1ca3533))
+* **core:** Recognize value expressions by issued identity ([ea86927](https://github.com/oorabona/db-semantic-planner/commit/ea869271674f24053167f128786c647bf89c772c))
+* **core:** Reuse fluent read statements from owned snapshots ([#1376](https://github.com/oorabona/db-semantic-planner/issues/1376)) ([4502b2f](https://github.com/oorabona/db-semantic-planner/commit/4502b2fd2fa15d311f1a297914a40ddae3fe7c87))
+
 ## [8.3.1](https://github.com/oorabona/db-semantic-planner/compare/types-v8.3.0...types-v8.3.1) (2026-12-13)
 
 
