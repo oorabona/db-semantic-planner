@@ -36,6 +36,7 @@ import {
 } from '@dbsp/core';
 import { compile as compileNql } from '@dbsp/nql';
 import type { CompiledNqlQuery, QueryIntent, WhereIntent } from '@dbsp/types';
+import { rebuildCompiledQuery } from '@dbsp/types/adapter-sdk';
 import { Pool, type PoolClient, types } from 'pg';
 import {
 	afterAll,
@@ -49,6 +50,7 @@ import {
 } from 'vitest';
 import {
 	createPgAdapter,
+	createPgCompileOnlyAdapter,
 	PgTransactionAbortedError,
 } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
 import {
@@ -119,6 +121,819 @@ const makeOrm = (pool: Awaited<ReturnType<typeof getTestPool>>) =>
 		adapter: createPgAdapter(pool, { model: db.model, schemaName: SCHEMA }),
 		suppressDxWarnings: true,
 	});
+
+describe('JSON text in column-array writes (#1344 and #1293)', () => {
+	const scope = 'json_array_transport';
+	const definition = schema({
+		docs: {
+			id: { type: 'integer', primaryKey: true },
+			doc: 'json',
+			note: 'text',
+		},
+		converted: {
+			id: { type: 'integer', primaryKey: true },
+			doc: 'json',
+			note: 'text',
+		},
+		integer: { id: { type: 'integer', primaryKey: true }, doc: 'json' },
+		text: { id: { type: 'integer', primaryKey: true }, doc: 'json' },
+		t: {
+			id: { type: 'integer', primaryKey: true },
+			a: { type: 'json', nullable: true },
+			b: { type: 'json', dbType: '', nullable: true },
+			note: 'text',
+		},
+	});
+	const first = ' { "dupe": 1, "dupe": 2 } ';
+	const second = '\n{"dupe": 3,  "dupe": 4}\t';
+	const escaped = String.raw` { "escape": "\u0000" } `;
+	const ids = Array.from({ length: 51 }, (_, index) => index + 1);
+	const input = ids.map((id) => ({
+		id,
+		doc: id === 2 ? param(second) : first,
+	}));
+	const inputDocuments = [first, second, ...Array<string>(49).fill(first)];
+	let pool: Awaited<ReturnType<typeof getTestPool>>;
+	let client: PoolClient;
+
+	function database() {
+		return createOrm({
+			schema: definition,
+			adapter: createPgAdapter(client, {
+				borrowedClient: true,
+				model: definition.model,
+				schemaName: scope,
+			}),
+			suppressDxWarnings: true,
+		});
+	}
+
+	const assignment =
+		"CASE WHEN pg_catalog.pg_typeof(dbsp_array.dbsp_value1) OPERATOR(pg_catalog.=) 'pg_catalog.jsonb'::pg_catalog.regtype OR pg_catalog.pg_typeof(dbsp_array.dbsp_value1) OPERATOR(pg_catalog.=) 'pg_catalog.json'::pg_catalog.regtype THEN pg_catalog.to_json(dbsp_array.dbsp_value1) ELSE pg_catalog.to_json(CAST(CAST(dbsp_array.dbsp_value1 AS pg_catalog.text) AS pg_catalog.jsonb)) END";
+	const from = (table: 'docs' | 'converted', id = 1, doc = 2) =>
+		`FROM (SELECT pg_catalog.unnest(CAST($${id} AS int4[])) AS dbsp_value0, pg_catalog.unnest(CASE WHEN false THEN ARRAY[(NULL::"json_array_transport"."${table}").doc] ELSE $${doc} END) AS dbsp_value1) AS dbsp_array`;
+	const insert = (table: 'docs' | 'converted') =>
+		`INSERT INTO json_array_transport.${table} (id, doc) SELECT dbsp_array.dbsp_value0 AS id, ${assignment} AS doc ${from(table)}`;
+	const update = (
+		table: 'docs' | 'converted',
+		scalarSet: string,
+		filtered = false,
+	) =>
+		`UPDATE json_array_transport.${table} SET doc = ${assignment}${scalarSet} ${filtered ? from(table, 2, 3) : from(table)}, LATERAL (SELECT dbsp_array.dbsp_value0 AS id, CAST(dbsp_array.dbsp_value1 AS jsonb) AS doc) AS t WHERE ${table}.id = t.id${filtered ? ` AND ${table}.id = $1` : ''}`;
+
+	beforeAll(async () => {
+		pool = await getTestPool();
+		await createSchema(scope);
+		await pool.query(`CREATE TABLE ${scope}.docs (id int PRIMARY KEY, doc json, note text, untouched text);
+			CREATE TABLE ${scope}.converted (id int PRIMARY KEY, doc jsonb, note text);
+			CREATE TABLE ${scope}."integer" (id int PRIMARY KEY, doc json);
+			CREATE TABLE ${scope}."text" (id int PRIMARY KEY, doc json);
+			CREATE TABLE ${scope}.t (id int PRIMARY KEY, a json, b json, note text, untouched text, dbsp_value1 text DEFAULT 'target');`);
+	});
+	afterAll(async () => {
+		await dropSchema(scope);
+	});
+	beforeEach(async () => {
+		client = await pool.connect();
+		await client.query(
+			`TRUNCATE ${scope}.docs, ${scope}.converted, ${scope}."integer", ${scope}."text", ${scope}.t`,
+		);
+	});
+	afterEach(() => {
+		vi.restoreAllMocks();
+		client.release();
+	});
+
+	it('binds one array per column and stores the original insert text in json', async () => {
+		const query = vi.spyOn(client, 'query');
+		const write = database().insert('docs').values(input);
+		await write.execute();
+		const stored = await client.query(
+			`SELECT id, doc::text FROM ${scope}.docs WHERE id <= 2 ORDER BY id`,
+		);
+		expect(stored.rows).toStrictEqual([
+			{ id: 1, doc: first },
+			{ id: 2, doc: second },
+		]);
+		expect(query).toHaveBeenCalledWith(insert('docs'), [ids, inputDocuments]);
+	});
+
+	it('keeps normalized JSONB storage without a second bound document array', async () => {
+		const query = vi.spyOn(client, 'query');
+		await database().insert('converted').values(input).execute();
+		const stored = await client.query(
+			`SELECT id, doc::text FROM ${scope}.converted WHERE id <= 2 ORDER BY id`,
+		);
+		expect(stored.rows).toStrictEqual([
+			{ id: 1, doc: '{"dupe": 2}' },
+			{ id: 2, doc: '{"dupe": 4}' },
+		]);
+		expect(query).toHaveBeenCalledWith(insert('converted'), [
+			ids,
+			inputDocuments,
+		]);
+	});
+
+	it('stores original JSON text in a targetless do-nothing upsert and preserves the conflict', async () => {
+		await client.query(
+			`INSERT INTO ${scope}.docs (id, doc) VALUES (1, '{ "existing": 0 }')`,
+		);
+		const query = vi.spyOn(client, 'query');
+		await database()
+			.upsert('docs')
+			.values(input)
+			.onConflict([])
+			.doNothing()
+			.execute();
+		const stored = await client.query(
+			`SELECT id, doc::text FROM ${scope}.docs WHERE id <= 3 ORDER BY id`,
+		);
+		expect(stored.rows).toStrictEqual([
+			{ id: 1, doc: '{ "existing": 0 }' },
+			{ id: 2, doc: second },
+			{ id: 3, doc: first },
+		]);
+		expect(query).toHaveBeenCalledWith(
+			`${insert('docs')} ON CONFLICT DO NOTHING`,
+			[ids, inputDocuments],
+		);
+		await client.query(
+			`INSERT INTO ${scope}.converted (id, doc) VALUES (1, '{ "existing": 0 }')`,
+		);
+		await database()
+			.upsert('converted')
+			.values(input)
+			.onConflict([])
+			.doNothing()
+			.execute();
+		expect(
+			(
+				await client.query(
+					`SELECT id, doc::text FROM ${scope}.converted WHERE id <= 3 ORDER BY id`,
+				)
+			).rows,
+		).toStrictEqual([
+			{ id: 1, doc: '{"existing": 0}' },
+			{ id: 2, doc: '{"dupe": 4}' },
+			{ id: 3, doc: '{"dupe": 2}' },
+		]);
+		expect(query).toHaveBeenCalledWith(
+			`${insert('converted')} ON CONFLICT DO NOTHING`,
+			[ids, inputDocuments],
+		);
+	});
+
+	it('keeps typed source expressions and stores exact batchSet documents', async () => {
+		await client.query(
+			`INSERT INTO ${scope}.docs (id, doc) VALUES (1, '{}'), (2, '{}')`,
+		);
+		const query = vi.spyOn(client, 'query');
+		await database()
+			.update('docs')
+			.batchSet('id', [
+				{ id: 1, doc: first },
+				{ id: 2, doc: second },
+			])
+			.set({ note: rawSql('jsonb_typeof(t.doc)') })
+			.execute();
+		const stored = await client.query(
+			`SELECT id, doc::text, note FROM ${scope}.docs ORDER BY id`,
+		);
+		expect(stored.rows).toStrictEqual([
+			{ id: 1, doc: first, note: 'object' },
+			{ id: 2, doc: second, note: 'object' },
+		]);
+		expect(query).toHaveBeenCalledWith(
+			update('docs', ',note = jsonb_typeof(t.doc)'),
+			[
+				[1, 2],
+				[first, second],
+			],
+		);
+	});
+
+	it('accepts native JSON input in a filtered write and still validates JSONB at Bind', async () => {
+		for (const table of ['docs', 'converted'] as const)
+			await client.query(
+				`INSERT INTO ${scope}.${table} (id, doc) VALUES (1, '{}'), (2, '{}')`,
+			);
+		const query = vi.spyOn(client, 'query');
+		await database()
+			.update('docs')
+			.batchSet('id', [
+				{ id: 1, doc: escaped },
+				{ id: 2, doc: escaped },
+			])
+			.where(eq('id', 1))
+			.execute();
+		const stored = await client.query(
+			`SELECT id, doc::text FROM ${scope}.docs ORDER BY id`,
+		);
+		expect(stored.rows).toStrictEqual([
+			{ id: 1, doc: escaped },
+			{ id: 2, doc: '{}' },
+		]);
+		await expect(
+			database()
+				.update('converted')
+				.batchSet('id', [{ id: 2, doc: escaped }])
+				.where(eq('id', 1))
+				.execute(),
+		).rejects.toMatchObject({
+			code: '22P05',
+			where: expect.stringContaining('unnamed portal parameter'),
+		});
+		expect(query).toHaveBeenCalledWith(update('docs', '', true), [
+			1,
+			[1, 2],
+			[escaped, escaped],
+		]);
+		expect(query).toHaveBeenCalledWith(update('converted', '', true), [
+			1,
+			[2],
+			[escaped],
+		]);
+	});
+
+	it('uses independent authored positions and preserves the visible t1 row', async () => {
+		await client.query(
+			`INSERT INTO ${scope}.t (id, untouched) VALUES (1, 'keep'), (2, 'keep')`,
+		);
+		const sqlType = (point: number, bit: string) =>
+			`pg_catalog.get_bit('${bit}'::pg_catalog.varbit, dbsp_array.dbsp_position OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) ${point}`;
+		const query = vi.spyOn(client, 'query');
+		await database()
+			.update('t')
+			.batchSet('id', [
+				{ id: 1, a: first, b: ['left', 'right'] },
+				{ id: 2, a: ['up', 'down'], b: second },
+			])
+			.set({ note: rawSql("concat(dbsp_value1, ':', row_to_json(t1))") })
+			.returning(['*'] as never)
+			.execute();
+		const stored = await client.query(
+			`SELECT id, a::text, b::text, note, untouched FROM ${scope}.t ORDER BY id`,
+		);
+		expect(stored.rows).toStrictEqual([
+			{
+				id: 1,
+				a: first,
+				b: '["left", "right"]',
+				note: 'target:{"id":1,"a":{"dupe": 2},"b":["left", "right"]}',
+				untouched: 'keep',
+			},
+			{
+				id: 2,
+				a: '["up", "down"]',
+				b: second,
+				note: 'target:{"id":2,"a":["up", "down"],"b":{"dupe": 4}}',
+				untouched: 'keep',
+			},
+		]);
+		const updateCall = query.mock.calls.find(
+			([body]) =>
+				typeof body === 'string' && body.startsWith(`UPDATE ${scope}.t`),
+		);
+		expect(updateCall?.[0]).toContain(sqlType(0, 'x40'));
+		expect(updateCall?.[0]).toContain(sqlType(0, 'x80'));
+	});
+
+	it('qualifies shadowed row types and quotes an unqualified integer row type', async () => {
+		const unqualified = createOrm({
+			schema: definition,
+			adapter: createPgAdapter(client, { borrowedClient: true }),
+		});
+		await client.query(`SET search_path = ${scope}, public`);
+		try {
+			await unqualified.insert('integer').values(input).execute();
+			expect(
+				(
+					await client.query(
+						`SELECT doc::text FROM ${scope}."integer" WHERE id = 1`,
+					)
+				).rows,
+			).toStrictEqual([{ doc: first }]);
+			await expect(
+				unqualified.insert('text').values(input).execute(),
+			).rejects.toMatchObject({ code: '42809' });
+			await database().insert('text').values(input).execute();
+			expect(
+				(
+					await client.query(
+						`SELECT doc::text FROM ${scope}."text" WHERE id = 2`,
+					)
+				).rows,
+			).toStrictEqual([{ doc: second }]);
+		} finally {
+			await client.query('RESET search_path');
+		}
+	});
+
+	it('carries unnamed execution through SDK reconstruction for different destinations', async () => {
+		const adapter = createPgAdapter(client, {
+			borrowedClient: true,
+			model: definition.model,
+			preparedStatements: { maxStatements: 1 },
+		});
+		const compiled = createPgCompileOnlyAdapter({
+			model: definition.model,
+		}).compileInsert({
+			type: 'insert',
+			table: 'docs',
+			values: ids.map((id) => ({ id, doc: first })),
+		});
+		const rebuilt = rebuildCompiledQuery(compiled, compiled);
+		const patched = rebuildCompiledQuery(rebuilt, {
+			...rebuilt,
+			sql: `${rebuilt.sql} /* rebuilt */`,
+		});
+		const query = vi.spyOn(client, 'query');
+		const alt = `${scope}_alt`;
+		await client.query(
+			`CREATE SCHEMA ${alt}; CREATE TABLE ${alt}.docs (id int PRIMARY KEY, doc jsonb, note text)`,
+		);
+		try {
+			await client.query(`SET search_path = ${scope}, public`);
+			await adapter.execute(rebuilt);
+			await client.query('TRUNCATE docs');
+			await adapter.execute(patched);
+			expect(
+				(await client.query('SELECT doc::text FROM docs WHERE id = 1')).rows,
+			).toStrictEqual([{ doc: first }]);
+			await client.query(`SET search_path = ${alt}, public`);
+			await adapter.execute(rebuilt);
+			await client.query('TRUNCATE docs');
+			await adapter.execute(patched);
+			expect(
+				(await client.query('SELECT doc::text FROM docs WHERE id = 1')).rows,
+			).toStrictEqual([{ doc: '{"dupe": 2}' }]);
+			const unchanged = createOrm({ schema: definition, adapter });
+			await unchanged.insert('docs').values({ id: 60, doc: '{}' }).execute();
+			await unchanged.insert('docs').values({ id: 61, doc: '{}' }).execute();
+			expect(
+				query.mock.calls.filter(
+					([body]) => body === compiled.sql || body === patched.sql,
+				),
+			).toHaveLength(4);
+			expect(query).toHaveBeenCalledWith(
+				expect.objectContaining({
+					text: 'INSERT INTO docs (id, doc) VALUES ($1, $2)',
+					name: expect.stringMatching(/^dbsp_ps_/),
+				}),
+			);
+		} finally {
+			await client.query(`RESET search_path; DROP SCHEMA ${alt} CASCADE`);
+		}
+	});
+
+	it('rolls back a rematerialized NQL document and commits when the binding only returns its ID', async () => {
+		const literalRows = ids
+			.map((id) => `(id = ${id}, doc = '${escaped}')`)
+			.join(', ');
+		const adapter = createPgAdapter(pool, {
+			model: definition.model,
+			schemaName: scope,
+		});
+		const orm = createOrm({ schema: definition, adapter });
+		const text = (column: 'id' | 'doc') =>
+			`insert into docs values ${literalRows} | select ${column} | bind written\nwritten | select ${column}`;
+		const run = (column: 'id' | 'doc') =>
+			orm.nql(Object.assign([text(column)], { raw: [text(column)] })).all();
+		const observers = new Map<PoolClient, ReturnType<typeof observe>>();
+		function observe(connection: PoolClient) {
+			return vi.spyOn(connection, 'query');
+		}
+		const watch = (connection: PoolClient) => {
+			if (!observers.has(connection))
+				observers.set(connection, observe(connection));
+		};
+		pool.on('acquire', watch);
+		try {
+			await expect(run('doc')).rejects.toMatchObject({ code: '22P05' });
+			expect(
+				[...observers.values()].some((query) =>
+					query.mock.calls.some(
+						([body]) =>
+							typeof body === 'string' &&
+							/WITH written\(doc\).*CAST\(\$1 AS jsonb\)/.test(body),
+					),
+				),
+			).toBe(true);
+			expect((await client.query(`SELECT 1 FROM ${scope}.docs`)).rowCount).toBe(
+				0,
+			);
+			await expect(run('id')).resolves.toHaveLength(51);
+			expect(
+				(await client.query(`SELECT doc::text FROM ${scope}.docs WHERE id = 1`))
+					.rows,
+			).toStrictEqual([{ doc: escaped }]);
+			await client.query(`TRUNCATE ${scope}.docs`);
+			const composition = compileNql(text('doc'), definition.model);
+			expect(composition.errors).toStrictEqual([]);
+			await expect(
+				adapter.execute(adapter.compile(composition.ast!)),
+			).resolves.toHaveLength(51);
+			expect(
+				(
+					await client.query(
+						`SELECT doc::text FROM ${scope}.docs WHERE id = 51`,
+					)
+				).rows,
+			).toStrictEqual([{ doc: escaped }]);
+		} finally {
+			pool.off('acquire', watch);
+		}
+	});
+
+	it('uses exact text for expression-index conflicts and CHECK constraints', async () => {
+		const unique = `${scope}_lexical`;
+		await client.query(`CREATE UNIQUE INDEX ${unique} ON ${scope}.docs ((doc::text));
+			INSERT INTO ${scope}.docs (id, doc) VALUES (1, '{"dupe": 2}')`);
+		try {
+			const write = (offset: number) =>
+				database()
+					.upsert('docs')
+					.values(ids.map((id) => ({ id: id + offset, doc: first })))
+					.onConflict([])
+					.doNothing()
+					.execute();
+			await write(1);
+			await write(100);
+			expect(
+				(
+					await client.query(
+						`SELECT id, doc::text FROM ${scope}.docs ORDER BY id`,
+					)
+				).rows,
+			).toStrictEqual([
+				{ id: 1, doc: '{"dupe": 2}' },
+				{ id: 2, doc: first },
+			]);
+		} finally {
+			await client.query(
+				`DROP INDEX ${scope}.${unique}; TRUNCATE ${scope}.docs`,
+			);
+		}
+		await client.query(
+			`ALTER TABLE ${scope}.docs ADD CONSTRAINT canonical_only CHECK (doc::text = '{"dupe": 2}')`,
+		);
+		try {
+			await expect(
+				database()
+					.insert('docs')
+					.values(ids.map((id) => ({ id, doc: first })))
+					.execute(),
+			).rejects.toMatchObject({ code: '23514', constraint: 'canonical_only' });
+			expect((await client.query(`SELECT 1 FROM ${scope}.docs`)).rowCount).toBe(
+				0,
+			);
+		} finally {
+			await client.query(
+				`ALTER TABLE ${scope}.docs DROP CONSTRAINT canonical_only`,
+			);
+		}
+	});
+
+	it('keeps checked updates and returning-star fields without exposing the private source', async () => {
+		await client.query(
+			`INSERT INTO ${scope}.docs (id, doc, untouched) VALUES (1, '{}', 'open'), (2, '{}', 'keep')`,
+		);
+		const query = vi.spyOn(client, 'query');
+		for (const checked of [false, true]) {
+			await database()
+				.update('docs')
+				.batchSet('id', [{ id: 1, doc: first }], {
+					duplicateMatchCheck: checked,
+				})
+				.returning(['*'] as never)
+				.execute();
+			const write = query.mock.calls.reduce(
+				(last, [body], index) =>
+					typeof body === 'string' && body.includes(`UPDATE ${scope}.docs`)
+						? index
+						: last,
+				-1,
+			);
+			const result = await query.mock.results[write]?.value;
+			expect(
+				result?.fields.map(
+					({ name, dataTypeID }: { name: string; dataTypeID: number }) => [
+						name,
+						dataTypeID,
+					],
+				),
+			).toStrictEqual([
+				['id', 23],
+				['doc', 114],
+				['note', 25],
+				['untouched', 25],
+				['id', 23],
+				['doc', 3802],
+			]);
+		}
+		await database()
+			.update('docs')
+			.batchSet(
+				'id',
+				[
+					{ id: 1, doc: escaped },
+					{ id: 2, doc: escaped },
+				],
+				{ duplicateMatchCheck: true },
+			)
+			.where(eq('id', 1))
+			.execute();
+		expect(
+			(
+				await client.query(
+					`SELECT id, doc::text FROM ${scope}.docs ORDER BY id`,
+				)
+			).rows,
+		).toStrictEqual([
+			{ id: 1, doc: escaped },
+			{ id: 2, doc: '{}' },
+		]);
+	});
+
+	it('keeps SQL NULL distinct and retains the decoded-array guard', async () => {
+		const values = ids.map((id) => ({
+			id,
+			doc: id === 1 ? escaped : id === 2 ? ' null ' : id === 3 ? null : first,
+		}));
+		await database().insert('docs').values(values).execute();
+		expect(
+			(
+				await client.query(
+					`SELECT id, doc::text FROM ${scope}.docs WHERE id <= 3 ORDER BY id`,
+				)
+			).rows,
+		).toStrictEqual([
+			{ id: 1, doc: escaped },
+			{ id: 2, doc: ' null ' },
+			{ id: 3, doc: null },
+		]);
+		await client.query(`TRUNCATE ${scope}.docs; SET array_nulls=off`);
+		try {
+			await expect(
+				database()
+					.upsert('docs')
+					.values(
+						ids.map((id) => ({ id, doc: first, note: id === 2 ? null : 'ok' })),
+					)
+					.onConflict([])
+					.doNothing()
+					.execute(),
+			).rejects.toMatchObject({
+				code: '22P02',
+				message: expect.stringContaining('SQL NULL cells were bound as text'),
+			});
+			expect((await client.query(`SELECT 1 FROM ${scope}.docs`)).rowCount).toBe(
+				0,
+			);
+			await expect(
+				database()
+					.insert('docs')
+					.values(ids.map((id) => ({ id, doc: id === 2 ? null : first })))
+					.execute(),
+			).rejects.toMatchObject({
+				code: '22P02',
+				detail: 'Token "NULL" is invalid.',
+			});
+			await database()
+				.insert('docs')
+				.values(ids.map((id) => ({ id, doc: first })))
+				.execute();
+			expect(
+				(await client.query(`SELECT doc::text FROM ${scope}.docs WHERE id = 1`))
+					.rows,
+			).toStrictEqual([{ doc: first }]);
+		} finally {
+			await client.query('RESET array_nulls');
+		}
+	});
+
+	it('retains writes for a role without catalogue or payload SELECT', async () => {
+		const role = 'dbsp_json_array_writer';
+		await client.query('BEGIN');
+		try {
+			await client.query(`CREATE ROLE ${role}; REVOKE SELECT ON pg_catalog.pg_attribute FROM PUBLIC;
+				GRANT USAGE ON SCHEMA ${scope} TO ${role};
+				GRANT INSERT (id, doc), UPDATE (doc), SELECT (id) ON ${scope}.docs TO ${role}; SET LOCAL ROLE ${role}`);
+			const grants =
+				await client.query(`SELECT has_table_privilege('pg_catalog.pg_attribute', 'SELECT') AS catalog,
+				has_column_privilege('${scope}.docs', 'doc', 'SELECT') AS payload`);
+			expect(grants.rows).toStrictEqual([{ catalog: false, payload: false }]);
+			await database().insert('docs').values(input).execute();
+			await database()
+				.upsert('docs')
+				.values(ids.map((id) => ({ id: id + 50, doc: first })))
+				.onConflict([])
+				.doNothing()
+				.execute();
+			await database()
+				.update('docs')
+				.batchSet('id', [{ id: 1, doc: escaped }])
+				.execute();
+			await client.query('RESET ROLE');
+			expect(
+				(
+					await client.query(
+						`SELECT id, doc::text FROM ${scope}.docs WHERE id IN (1, 2, 52) ORDER BY id`,
+					)
+				).rows,
+			).toStrictEqual([
+				{ id: 1, doc: escaped },
+				{ id: 2, doc: second },
+				{ id: 52, doc: first },
+			]);
+		} finally {
+			await client.query('ROLLBACK');
+		}
+	});
+
+	it('uses the parsed target type when an old catalog snapshot still shows json', async () => {
+		await pool.query(
+			`CREATE TABLE ${scope}.changed(id integer PRIMARY KEY, doc json)`,
+		);
+		await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+		try {
+			await client.query(`SELECT count(*) FROM ${scope}.docs`);
+			await pool.query(
+				`ALTER TABLE ${scope}.changed ALTER COLUMN doc TYPE text USING doc::text`,
+			);
+			const catalog =
+				await client.query(`SELECT atttypid::pg_catalog.regtype::text AS type FROM pg_catalog.pg_attribute
+				WHERE attrelid = '${scope}.changed'::pg_catalog.regclass AND attname = 'doc'`);
+			expect(catalog.rows).toStrictEqual([{ type: 'json' }]);
+			const changed = schema({
+				changed: { id: { type: 'integer', primaryKey: true }, doc: 'json' },
+			});
+			const adapter = createPgAdapter(client, {
+				borrowedClient: true,
+				model: changed.model,
+				schemaName: scope,
+			});
+			const writer = createOrm({ schema: changed, adapter });
+			const query = vi.spyOn(client, 'query');
+			await writer.insert('changed').values(input).execute();
+			expect(
+				query.mock.calls.some(
+					([body]) =>
+						typeof body === 'string' &&
+						body.includes(`(NULL::"${scope}"."changed").doc`),
+				),
+			).toBe(true);
+			expect(
+				(
+					await client.query(
+						`SELECT doc::text FROM ${scope}.changed WHERE id = 1`,
+					)
+				).rows,
+			).toStrictEqual([{ doc: '{"dupe": 2}' }]);
+		} finally {
+			await client.query('ROLLBACK');
+			await pool.query(`DROP TABLE ${scope}.changed`);
+		}
+	});
+
+	it('uses application assignment casts with an explicit historical JSONB override', async () => {
+		await client.query('BEGIN');
+		try {
+			await client.query(`CREATE TYPE ${scope}.cast_result AS ENUM ('from_jsonb', 'from_json', ' { "dupe": 1, "dupe": 2 } ');
+				CREATE FUNCTION ${scope}.from_jsonb(jsonb) RETURNS ${scope}.cast_result LANGUAGE sql IMMUTABLE AS $$SELECT 'from_jsonb'::${scope}.cast_result$$;
+				CREATE FUNCTION ${scope}.from_json(json) RETURNS ${scope}.cast_result LANGUAGE sql IMMUTABLE AS $$SELECT 'from_json'::${scope}.cast_result$$;
+				CREATE CAST (jsonb AS ${scope}.cast_result) WITH FUNCTION ${scope}.from_jsonb(jsonb) AS ASSIGNMENT;
+				CREATE TABLE ${scope}.app (id int PRIMARY KEY, doc ${scope}.cast_result);`);
+			const id = { type: 'integer', primaryKey: true } as const;
+			const implicit = schema({ app: { id, doc: 'json' } });
+			const explicit = schema({
+				app: { id, doc: { type: 'json', dbType: 'pg_catalog.jsonb' } },
+			});
+			const app = createOrm({
+				schema: implicit,
+				adapter: createPgAdapter(client, {
+					borrowedClient: true,
+					schemaName: scope,
+				}),
+			});
+			const old = createOrm({
+				schema: explicit,
+				adapter: createPgAdapter(client, {
+					borrowedClient: true,
+					schemaName: scope,
+				}),
+			});
+			const documents = ids.map((rowId) => ({ id: rowId, doc: first }));
+			await expect(
+				app.insert('app').values(documents).execute(),
+			).rejects.toMatchObject({ code: '42804' });
+			await old.insert('app').values(documents).execute();
+			expect(
+				(await client.query(`SELECT doc::text FROM ${scope}.app WHERE id = 1`))
+					.rows,
+			).toStrictEqual([{ doc: 'from_jsonb' }]);
+			await client.query(
+				`TRUNCATE ${scope}.app; CREATE CAST (json AS ${scope}.cast_result) WITH FUNCTION ${scope}.from_json(json) AS ASSIGNMENT`,
+			);
+			await app.insert('app').values(documents).execute();
+			expect(
+				(await client.query(`SELECT doc::text FROM ${scope}.app WHERE id = 1`))
+					.rows,
+			).toStrictEqual([{ doc: 'from_json' }]);
+			await expect(
+				app
+					.insert('app')
+					.values(ids.map((rowId) => ({ id: rowId + 51, doc: '{}' })))
+					.execute(),
+			).rejects.toMatchObject({ code: '22P02' });
+		} finally {
+			await client.query('ROLLBACK');
+		}
+	});
+
+	it('retains the native typed update when jsonb is shadowed and the type is explicit', async () => {
+		const shadow = 'json_array_shadow';
+		await client.query('BEGIN');
+		try {
+			await client.query(`CREATE SCHEMA ${shadow}; CREATE TYPE ${shadow}.jsonb AS ENUM (' { "dupe": 1, "dupe": 2 } ');
+				CREATE FUNCTION ${shadow}.to_native(${shadow}.jsonb) RETURNS pg_catalog.json LANGUAGE sql IMMUTABLE AS $$SELECT '"old"'::pg_catalog.json$$;
+				CREATE CAST (${shadow}.jsonb AS pg_catalog.json) WITH FUNCTION ${shadow}.to_native(${shadow}.jsonb) AS ASSIGNMENT;
+				INSERT INTO ${scope}.docs (id, doc) VALUES (1, '{}'); SET LOCAL search_path = ${shadow}, pg_catalog`);
+			await expect(
+				database()
+					.update('docs')
+					.batchSet('id', [{ id: 1, doc: first }])
+					.execute(),
+			).rejects.toMatchObject({ code: '42846' });
+			const explicit = schema({
+				docs: {
+					id: { type: 'integer', primaryKey: true },
+					doc: { type: 'json', dbType: 'pg_catalog.jsonb' },
+					note: 'text',
+				},
+			});
+			const writer = createOrm({
+				schema: explicit,
+				adapter: createPgAdapter(client, {
+					borrowedClient: true,
+					model: explicit.model,
+					schemaName: scope,
+				}),
+			});
+			await writer
+				.update('docs')
+				.batchSet('id', [{ id: 1, doc: first }])
+				.set({ note: rawSql('jsonb_typeof(t.doc)') })
+				.execute();
+			expect(
+				(
+					await client.query(
+						`SELECT doc::text, note FROM ${scope}.docs WHERE id = 1`,
+					)
+				).rows,
+			).toStrictEqual([{ doc: '{"dupe": 2}', note: 'object' }]);
+		} finally {
+			await client.query('ROLLBACK');
+		}
+	});
+
+	it('compiles the pre-hook dump and uses the value accepted by the execution hook', async () => {
+		let receipts = 0;
+		const hooks = createHookManager().beforeMutation(
+			<T>(ctx: MutationHookContext<T>) => {
+				receipts++;
+				return { ...ctx, data: ids.map((id) => ({ id, doc: second })) as T[] };
+			},
+		);
+		const hooked = createOrm({
+			schema: definition,
+			adapter: createPgAdapter(client, {
+				borrowedClient: true,
+				model: definition.model,
+				schemaName: scope,
+			}),
+			hooks,
+		});
+		const write = hooked
+			.insert('docs')
+			.values(ids.map((id) => ({ id, doc: { original: true } })));
+		expect(write.dump().sql).toBe(
+			'INSERT INTO json_array_transport.docs (id, doc) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS jsonb[])) AS doc',
+		);
+		expect(receipts).toBe(0);
+		const query = vi.spyOn(client, 'query');
+		await write.execute();
+		expect(receipts).toBe(1);
+		expect(query).toHaveBeenCalledWith(insert('docs'), [
+			ids,
+			Array<string>(51).fill(second),
+		]);
+		expect(
+			(await client.query(`SELECT doc::text FROM ${scope}.docs WHERE id = 1`))
+				.rows,
+		).toStrictEqual([{ doc: second }]);
+	});
+});
 
 describe('matchInput', () => {
 	const scope = 'insert_match_input';

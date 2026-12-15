@@ -118,7 +118,8 @@ const adapter = createPgAdapter(pool, {
 
 Only compiled `execute()` / `executeWithMeta()` calls with at least one parameter
 are eligible. Raw SQL, DDL, cursor commands, and transaction plumbing always use
-the existing unnamed driver calls. A statement is admitted on its second sighting
+the existing unnamed driver calls. Column-array writes that infer a JSON array
+type from the destination also use unnamed calls. An eligible statement is admitted on its second sighting
 and normally remains admitted. First sightings occupy a bounded recency window; when
 that window is full, its oldest candidate is evicted, so a candidate evicted
 between sightings must be seen again before it can be admitted. Once named

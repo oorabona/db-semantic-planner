@@ -241,6 +241,7 @@ function compileMutationEnvelope(
 		ast,
 		rootTable,
 		model: deps.model,
+		...(state.requiresUnnamedExecution && { requiresUnnamedExecution: true }),
 		...(deps.declaredNames !== undefined && {
 			declaredNames: deps.declaredNames,
 		}),
@@ -452,6 +453,7 @@ function getColumnTypes(
 				logicalColumn: col,
 				physicalName,
 				databaseType: castTarget,
+				...(columnIR.type === 'json' && !authored && { implicitJson: true }),
 				...(arrayBase !== undefined && { arrayBase }),
 			};
 		}
@@ -1373,17 +1375,26 @@ export function compileBatchUpdate(
 
 	const matchColumnSet = new Set(matchColumns);
 	const prepare = mutationValuePreparer(deps, intent.table, 'update');
+	const serializedArrays = new Map<number, Set<number>>();
 	// Build the row-major values matrix: each cell is read once, checked, and
 	// that same value is transposed. A bare array in a json assignment column
 	// is transposed as its JSON text (#1135, D3).
 	const values = intent.updates.map((row, index) =>
-		allColumns.map((col) => {
+		allColumns.map((col, columnIndex) => {
 			if (!rowKeys[index]?.has(col)) return null;
 			const read = row[col];
 			const cell =
 				Array.isArray(read) && !matchColumnSet.has(col)
 					? (prepare.writeJsonArray(col, read) ?? read)
 					: read;
+			if (Array.isArray(read) && typeof cell === 'string') {
+				let positions = serializedArrays.get(columnIndex);
+				if (positions === undefined) {
+					positions = new Set();
+					serializedArrays.set(columnIndex, positions);
+				}
+				positions.add(index);
+			}
 			assertBatchCell(cell, col, index, matchColumnSet.has(col), () =>
 				unnestElementType(
 					declaredMutationColumn(deps, intent.table, col),
@@ -1436,6 +1447,8 @@ export function compileBatchUpdate(
 			declaredMutationColumn(deps, intent.table, column),
 		),
 		columnArrays,
+		...(serializedArrays.size > 0 && { serializedArrays }),
+		...(intent.duplicateMatchCheck === true && { duplicateMatchCheck: true }),
 		...(scalarSet && {
 			scalarSet: scalarSet.map(({ column, value }) => ({
 				column: declaredMutationColumn(deps, intent.table, column),

@@ -2684,6 +2684,10 @@ describe('NQL → SQL multi-row INSERT E2E', () => {
 		const sql = 'INSERT INTO docs (id, label, doc)';
 		const source =
 			'SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS text[])) AS label, unnest(CAST($3 AS jsonb[])) AS doc';
+		const jsonAssignment =
+			"CASE WHEN pg_catalog.pg_typeof(dbsp_array.dbsp_value2) OPERATOR(pg_catalog.=) 'pg_catalog.jsonb'::pg_catalog.regtype OR pg_catalog.pg_typeof(dbsp_array.dbsp_value2) OPERATOR(pg_catalog.=) 'pg_catalog.json'::pg_catalog.regtype THEN pg_catalog.to_json(dbsp_array.dbsp_value2) ELSE pg_catalog.to_json(CAST(CAST(dbsp_array.dbsp_value2 AS pg_catalog.text) AS pg_catalog.jsonb)) END";
+		const inputSource =
+			'SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS dbsp_value0, pg_catalog.unnest(CAST($2 AS text[])) AS dbsp_value1, pg_catalog.unnest(CASE WHEN false THEN ARRAY[(NULL::"docs").doc] ELSE $3 END) AS dbsp_value2';
 		const ids = Array.from({ length: 51 }, (_, index) => index + 1);
 		const labels = ids.map((id) => (id === 2 ? null : `l${id}`));
 		const docs = ids.map((id) => `{"k": ${id}}`);
@@ -2716,7 +2720,7 @@ describe('NQL → SQL multi-row INSERT E2E', () => {
 				return database.nql(tag(`insert into docs ${text}`)).dump();
 			};
 			expect(dump(51)).toMatchObject({
-				sql: `${sql} ${source} WHERE ${expectedNullGuard('insert into docs', 'CAST($2 AS text[])', 2)}`,
+				sql: `${sql} SELECT dbsp_array.dbsp_value0 AS id, dbsp_array.dbsp_value1 AS label, ${jsonAssignment} AS doc FROM (${inputSource} WHERE ${expectedNullGuard('insert into docs', 'CAST($2 AS text[])', 2)}) AS dbsp_array`,
 				parameters: [ids, labels, docs],
 			});
 			expect(dump(50)).toMatchObject({
