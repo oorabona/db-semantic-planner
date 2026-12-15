@@ -1,5 +1,9 @@
 import { exists, plan, ref, schema } from '@dbsp/core';
-import type { ExpressionIntent, PlanReport } from '@dbsp/types';
+import {
+	EXPRESSION_BRAND,
+	type ExpressionIntent,
+	type PlanReport,
+} from '@dbsp/types';
 import { describe, expect, it, vi } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
@@ -20,6 +24,40 @@ function external(): { -readonly [K in keyof PlanReport]: PlanReport[K] } {
 }
 
 describe('external expression authority', () => {
+	it.each(['lag', 'lead'] as const)(
+		'refuses an incompatible mark in a typed %s default',
+		(name) => {
+			const report = plan(
+				{
+					type: 'select',
+					from: 'users',
+					select: {
+						type: 'expressions',
+						columns: [
+							{
+								kind: 'window',
+								function: name,
+								field: 'id',
+								alias: 'previous',
+								offset: 1,
+								defaultValue: Object.defineProperty(
+									{ kind: 'param', value: 7 },
+									EXPRESSION_BRAND,
+									{ value: true },
+								),
+								over: { orderBy: [{ field: 'id', direction: 'asc' }] },
+							},
+						],
+					},
+				},
+				model,
+			);
+			expect(() => adapter.compile(report)).toThrow(
+				'without a compatible DBSP brand',
+			);
+		},
+	);
+
 	it.each(['lag', 'lead'] as const)(
 		'binds a raw %s default document whole',
 		(name) => {

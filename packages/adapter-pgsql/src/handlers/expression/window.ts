@@ -6,6 +6,7 @@
  * Produces FuncCall nodes with WindowDef (OVER clause).
  */
 
+import { assertCompatibleValue } from '@dbsp/core/internal';
 import type { Node, SortBy, WindowDef } from '@pgsql/types';
 import { guardInferredArrayValue } from '../../column-array-null-guard.js';
 import {
@@ -229,6 +230,7 @@ function createLagLeadHandler(
 
 			// Optional default value
 			if (decision.value !== undefined) {
+				assertCompatibleValue(decision.value, funcName);
 				const bound = unwrapIssuedParamIntent(decision.value);
 				const node = bindParameter(bound, state);
 				const type = expressionNativeArrayType(column, ctx);
@@ -341,6 +343,7 @@ export const genericWindowHandler: ExpressionHandler = {
 
 		// Add default value for lag/lead
 		if (decision.value !== undefined) {
+			assertCompatibleValue(decision.value, funcName);
 			const bound = unwrapIssuedParamIntent(decision.value);
 			const node = bindParameter(bound, state);
 			const type =

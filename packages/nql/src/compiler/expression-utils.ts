@@ -130,11 +130,13 @@ function captureParamValue(
 				);
 			} else {
 				const descriptor = arrayIndexDescriptor(value, i);
-				if (
-					descriptor === undefined ||
-					(descriptor !== null && 'value' in descriptor)
-				)
-					captureParamValue(indexName, descriptor?.value, false, path);
+				if (descriptor === undefined) {
+					// An index with no descriptor can still be supplied by has or get.
+					if (!(i in value) && value[i] === undefined)
+						captureParamValue(indexName, undefined, false, path);
+				} else if (descriptor !== null && 'value' in descriptor) {
+					captureParamValue(indexName, descriptor.value, false, path);
+				}
 			}
 		}
 		if (!readAccessors) return value;

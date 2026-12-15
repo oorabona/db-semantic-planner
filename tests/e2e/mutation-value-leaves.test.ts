@@ -10885,23 +10885,31 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 		},
 	);
 
-	it.each(['toJSON', 'toPostgres'] as const)(
-		'lets a later hook replace an edited custom-serialized document with a %s receiver',
-		async (method) => {
+	it.each([
+		['toJSON', 'toJSON'],
+		['toPostgres', 'toPostgres'],
+		['toJSON', 'toPostgres'],
+	] as const)(
+		'lets a later hook replace an edited custom-serialized document from %s to %s',
+		async (sourceMethod, replacementMethod) => {
 			const abandoned = vi.fn(function (this: { payload: number }) {
 				const value = { payload: this.payload };
-				return method === 'toPostgres' ? JSON.stringify(value) : value;
+				return sourceMethod === 'toPostgres' ? JSON.stringify(value) : value;
 			});
-			const source = Object.defineProperty({ payload: 1 }, method, {
+			const source = Object.defineProperty({ payload: 1 }, sourceMethod, {
 				value: abandoned,
 			});
 			const serialize = vi.fn(function (this: { payload: number }) {
 				const data = { replacement: this.payload === 7 };
-				return method === 'toJSON' ? data : JSON.stringify(data);
+				return replacementMethod === 'toJSON' ? data : JSON.stringify(data);
 			});
-			const replacement = Object.defineProperty({ payload: 7 }, method, {
-				value: serialize,
-			});
+			const replacement = Object.defineProperty(
+				{ payload: 7 },
+				replacementMethod,
+				{
+					value: serialize,
+				},
+			);
 			const observed = vi.fn();
 			const hooks = createHookManager()
 				.beforeMutation((context) => {
@@ -11657,6 +11665,72 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
 		).toEqual([{ meta: { captured: true } }]);
 	});
+
+	describe.each(['array proxy', 'proxy prototype'] as const)(
+		'virtual NQL index through %s',
+		(form) => {
+			function ids() {
+				const handler: ProxyHandler<unknown[]> = {
+					get(target, key, receiver) {
+						return key === '0' ? 42 : Reflect.get(target, key, receiver);
+					},
+				};
+				return form === 'array proxy'
+					? new Proxy(Array(1), handler)
+					: Object.setPrototypeOf(
+							Array(1),
+							new Proxy(Array.prototype, handler),
+						);
+			}
+
+			it('binds the virtual index in a named predicate', async () => {
+				const { ast } = parseNql('posts | where id = ANY(:ids) | select id');
+				if (!ast) throw new Error('Expected a parsed NQL program');
+				const compiler = new NqlCompiler({ params: { ids: ids() } }, db.model);
+				const adapter = createPgAdapter(await getTestPool(), {
+					model: db.model,
+					schemaName: SCHEMA,
+				});
+				const compiled = adapter.compile(compiler.compile(ast), {
+					model: db.model,
+				});
+				expect(compiled.sql).toBe(
+					`SELECT posts.id FROM ${SCHEMA}.posts WHERE posts.id = ANY (CAST($1 AS int4[]))`,
+				);
+				expect(compiled.parameters).toEqual([[42]]);
+				await orm
+					.insert('posts')
+					.values([{ id: 1 }, { id: 42 }])
+					.execute();
+				expect(await adapter.execute(compiled)).toEqual([{ id: 42 }]);
+			});
+
+			it('binds the virtual index in a tagged predicate', async () => {
+				const query = orm.nql`posts | where id = ANY(${ids()}) | select id`;
+				expect(query.dump()).toMatchObject({
+					sql: `SELECT posts.id FROM ${SCHEMA}.posts WHERE posts.id = ANY (CAST($1 AS int4[]))`,
+					params: [[42]],
+				});
+				await orm
+					.insert('posts')
+					.values([{ id: 1 }, { id: 42 }])
+					.execute();
+				expect(await query.all()).toEqual([{ id: 42 }]);
+			});
+
+			it('stores the virtual index in a tagged insert', async () => {
+				const insert = orm.nql`insert into posts set id = ${1}, meta = ${ids()}`;
+				expect(insert.dump()).toMatchObject({
+					sql: `INSERT INTO ${SCHEMA}.posts (id, meta) VALUES ($1, $2)`,
+				parameters: [1, '[42]'],
+				});
+				await insert.run();
+				expect(
+					await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+				).toEqual([{ meta: [42] }]);
+			});
+		},
+	);
 
 	it('binds each successful result of a reusable NQL compiler at the adapter port', async () => {
 		const parsed = parseNql('posts | where id = :id | select id');
