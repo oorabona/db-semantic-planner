@@ -13715,7 +13715,240 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			},
 		);
 
-		it('keeps BEFORE trigger rewrites and the skipped-conflict upsert', async () => {
+		describe.each([
+			{ table: 'posts', column: 'meta', type: 'jsonb' },
+			{ table: 'ev2', column: 'j', type: 'json' },
+		] as const)(
+			'unsupported objects in $type assignments',
+			({ table, column }) => {
+				class Document {
+					kept = true;
+				}
+
+				it.each([
+					{ path: 'values', label: 'Set', value: () => new Set([1, 2]) },
+					{ path: 'values', label: 'Map', value: () => new Map([['kept', 1]]) },
+					{ path: 'set', label: 'Set', value: () => new Set([1, 2]) },
+					{ path: 'set', label: 'Map', value: () => new Map([['kept', 1]]) },
+					{ path: 'doUpdate', label: 'Set', value: () => new Set([1, 2]) },
+					{
+						path: 'doUpdate',
+						label: 'Map',
+						value: () => new Map([['kept', 1]]),
+					},
+					{
+						path: 'set',
+						label: 'param(Map)',
+						value: () => param(new Map([['kept', 1]])),
+					},
+					{
+						path: 'values',
+						label: 'class instance',
+						value: () => new Document(),
+					},
+				])(
+					'refuses $label in $path before submission',
+					async ({ path, value }) => {
+						const qualified = `${SCHEMA}.${table}`;
+						await query(
+							`INSERT INTO ${qualified} (id, ${column}) VALUES (1, '{"previous":true}')`,
+						);
+						const client = await (await getTestPool()).connect();
+						const adapter = createPgAdapter(client, {
+							model: db.model,
+							schemaName: SCHEMA,
+							borrowedClient: true,
+						});
+						const execute = vi.spyOn(adapter, 'execute');
+						const sent = vi.spyOn(client, 'query');
+						try {
+							const writer = createOrm({ schema: db, adapter });
+							const assignment = { [column]: value() };
+							const write =
+								path === 'values'
+									? writer
+											.insert(table)
+											.values({ id: 2, ...assignment } as never)
+									: path === 'set'
+										? writer
+												.update(table)
+												.where(eq('id', 1))
+												.set(assignment as never)
+										: writer
+												.upsert(table)
+												.values({ id: 1 })
+												.onConflict(['id'])
+												.doUpdate(assignment as never);
+							const [result] = await Promise.allSettled([write.execute()]);
+							expect(
+								await query(
+									`SELECT id, ${column} AS doc FROM ${qualified} ORDER BY id`,
+								),
+							).toEqual([{ id: 1, doc: { previous: true } }]);
+							expect(result).toMatchObject({
+								status: 'rejected',
+								reason: {
+									name: 'InvalidOperationError',
+									message: expect.stringContaining(
+										`column '${column}' requires JSON data`,
+									),
+								},
+							});
+							expect(() => write.dump()).toThrow(
+								'Convert the value to JSON data before using JSON.stringify, or define a toJSON method',
+							);
+							expect(execute).not.toHaveBeenCalled();
+							expect(sent).not.toHaveBeenCalled();
+						} finally {
+							execute.mockRestore();
+							sent.mockRestore();
+							client.release();
+						}
+					},
+				);
+			},
+		);
+
+		it('writes supported JSON values with their existing representations', async () => {
+			const json = vi.fn(function (this: JsonDocument) {
+				return { json: this.payload };
+			});
+			const postgres = vi.fn(function (this: PgDocument) {
+				return { postgres: this.payload };
+			});
+			const resolveJson = vi.fn(() => json);
+			const resolvePostgres = vi.fn(() => postgres);
+			class JsonDocument {
+				readonly payload = 42;
+				get toJSON() {
+					return resolveJson();
+				}
+			}
+			class PgDocument {
+				readonly payload = 87;
+				get toPostgres() {
+					return resolvePostgres();
+				}
+			}
+			const jsonDocument = new JsonDocument();
+			const pgDocument = new PgDocument();
+			const write = orm.insert('ev2').values([
+				{ id: 1, j: { kept: true } },
+				{ id: 2, j: {} },
+				{ id: 3, j: [1, 2] },
+				{ id: 4, j: null },
+				{ id: 5, j: jsonDocument as never },
+				{ id: 6, j: param(pgDocument) as never },
+				{ id: 7, j: JSON.stringify([...new Map([['kept', 1]])]) },
+			]);
+			write.dump();
+			expect(resolveJson).not.toHaveBeenCalled();
+			expect(resolvePostgres).not.toHaveBeenCalled();
+			await write.execute();
+			expect(resolveJson).toHaveBeenCalledOnce();
+			expect(json).toHaveBeenCalledOnce();
+			expect(json.mock.contexts[0]).toBe(jsonDocument);
+			expect(postgres).toHaveBeenCalledOnce();
+			expect(postgres.mock.contexts[0]).toBe(pgDocument);
+			expect(
+				await query(
+					`SELECT id, j AS doc, j IS NULL AS is_null FROM ${SCHEMA}.ev2 ORDER BY id`,
+				),
+			).toEqual([
+				{ id: 1, doc: { kept: true }, is_null: false },
+				{ id: 2, doc: {}, is_null: false },
+				{ id: 3, doc: [1, 2], is_null: false },
+				{ id: 4, doc: null, is_null: true },
+				{ id: 5, doc: { json: 42 }, is_null: false },
+				{ id: 6, doc: { postgres: 87 }, is_null: false },
+				{ id: 7, doc: [['kept', 1]], is_null: false },
+			]);
+		});
+
+		it('checks the scalar JSON assignment of a batch update', () => {
+			const collection = new Set([1, 2]) as never;
+			const write = orm
+				.update('posts')
+				.batchSet('id', [{ id: 1, title: 'changed' }])
+				.set({ meta: collection });
+			expect(() => write.dump()).toThrow("column 'meta' requires JSON data");
+		});
+
+		it('checks the explicit JSON conflict assignment of a batch-sourced upsert', () => {
+			const batch = batchValues(
+				[[1], [proposed]],
+				['id', 'meta'],
+				['int4', 'jsonb'],
+			);
+			const write = orm
+				.upsert('posts')
+				.from(batch)
+				.onConflict(['id'])
+				.doUpdate({ meta: new Set([1, 2]) as never });
+			expect(() => write.dump()).toThrow("column 'meta' requires JSON data");
+		});
+
+		it('checks an NQL JSON interpolation at PostgreSQL statement compilation', () => {
+			const collection = new Set([1, 2]) as never;
+			const tagged = orm.nql`insert into posts set id = ${1}, meta = ${collection}`;
+			expect(tagged.toIntentIR()).toBeDefined();
+			expect(() => tagged.dump()).toThrow("column 'meta' requires JSON data");
+		});
+
+		it('checks the JSON value accepted by mutation hooks', async () => {
+			await seed();
+			const client = await (await getTestPool()).connect();
+			const adapter = createPgAdapter(client, {
+				model: db.model,
+				schemaName: SCHEMA,
+				borrowedClient: true,
+			});
+			const execute = vi.spyOn(adapter, 'execute');
+			const sent = vi.spyOn(client, 'query');
+			const collection = new Map([['kept', 1]]);
+			const hook = vi.fn((ctx: MutationHookContext) => {
+				const row = ctx.data as { meta: unknown };
+				row.meta = row.meta === collection ? { kept: true } : collection;
+				return undefined;
+			});
+			const writer = createOrm({
+				schema: db,
+				adapter,
+				hooks: createHookManager().beforeMutation(hook),
+			});
+			try {
+				await writer
+					.update('posts')
+					.where(eq('id', 1))
+					.set({ meta: collection as never })
+					.execute();
+				expect(await stored()).toEqual([
+					{ doc: '{"kept": true}', is_null: false },
+				]);
+				expect(hook).toHaveBeenCalledOnce();
+				execute.mockClear();
+				sent.mockClear();
+				await expect(
+					writer
+						.update('posts')
+						.where(eq('id', 1))
+						.set({ meta: { proposed: true } })
+						.execute(),
+				).rejects.toThrow("column 'meta' requires JSON data");
+				expect(hook).toHaveBeenCalledTimes(2);
+				expect(execute).not.toHaveBeenCalled();
+				expect(sent).not.toHaveBeenCalled();
+				expect(await stored()).toEqual([
+					{ doc: '{"kept": true}', is_null: false },
+				]);
+			} finally {
+				execute.mockRestore();
+				sent.mockRestore();
+				client.release();
+			}
+		});
+
+		it('allows valid trigger writes and refuses unsupported assignments before rewrite or skip', async () => {
 			const client = await (await getTestPool()).connect();
 			try {
 				await client.query(`
@@ -13740,23 +13973,24 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					id: { type: 'integer', primaryKey: true },
 					doc: 'jsonb',
 				} as const;
+				const adapter = createPgAdapter(client, { borrowedClient: true });
 				const borrowed = createOrm({
 					schema: schema({
 						dbsp_1291_trigger: columns,
 						dbsp_1291_conflict: columns,
 					}),
-					adapter: createPgAdapter(client, { borrowedClient: true }),
+					adapter,
 				});
 				for (const { id, insertValue, updateValue } of [
 					{
 						id: 1,
-						insertValue: new Set([1]),
-						updateValue: new Map([['value', 2]]),
+						insertValue: {},
+						updateValue: {},
 					},
 					{
 						id: 2,
-						insertValue: param(new Set([1])),
-						updateValue: param(new Map([['value', 2]])),
+						insertValue: param({}),
+						updateValue: param({}),
 					},
 				]) {
 					const expected = [{ id, doc: { supplied_by_trigger: true } }];
@@ -13799,7 +14033,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 							{ id: 1, doc: { proposed: true } },
 						])
 						.onConflict(['id'])
-						.doUpdate({ doc: param(new Set([1])) as never })
+						.doUpdate({ doc: param({}) })
 						.returning(['id', 'doc'])
 						.execute(),
 				).toEqual([{ id: 2, doc: { inserted: true } }]);
@@ -13813,6 +14047,73 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					{ id: 1, doc: '{"existing": true}' },
 					{ id: 2, doc: '{"inserted": true}' },
 				]);
+				const execute = vi.spyOn(adapter, 'execute');
+				const send = vi.spyOn(client, 'query');
+				try {
+					const value = new Set([1]) as never;
+					expect(
+						await borrowed
+							.upsert('dbsp_1291_conflict')
+							.values({ id: 1, doc: {} })
+							.onConflict(['id'])
+							.doNothing()
+							.returning(['id'])
+							.execute(),
+					).toEqual([]);
+					expect(
+						submittedWrites(send.mock.calls, 'INSERT INTO dbsp_1291_conflict '),
+					).toHaveLength(1);
+					execute.mockClear();
+					send.mockClear();
+					const rejected = [
+						borrowed.insert('dbsp_1291_trigger').values({ id: 3, doc: value }),
+						borrowed
+							.update('dbsp_1291_trigger')
+							.where(eq('id', 1))
+							.set({ doc: value }),
+						borrowed
+							.upsert('dbsp_1291_conflict')
+							.values([
+								{ id: 3, doc: { inserted: true } },
+								{ id: 1, doc: { proposed: true } },
+							])
+							.onConflict(['id'])
+							.doUpdate({ doc: value }),
+						borrowed
+							.upsert('dbsp_1291_conflict')
+							.values({ id: 1, doc: value })
+							.onConflict(['id'])
+							.doNothing(),
+					];
+					const messages = [];
+					for (const write of rejected) {
+						const message = await write.execute().then(
+							() => null,
+							(error: Error) => error.message,
+						);
+						messages.push(message);
+					}
+					expect(messages).toEqual(
+						rejected.map(() =>
+							expect.stringContaining("column 'doc' requires JSON data"),
+						),
+					);
+					expect(execute).not.toHaveBeenCalled();
+					expect(send).not.toHaveBeenCalled();
+					expect(
+						(
+							await client.query(
+								'SELECT id, doc FROM dbsp_1291_conflict ORDER BY id',
+							)
+						).rows,
+					).toEqual([
+						{ id: 1, doc: { existing: true } },
+						{ id: 2, doc: { inserted: true } },
+					]);
+				} finally {
+					execute.mockRestore();
+					send.mockRestore();
+				}
 			} finally {
 				await client.query(
 					'DROP TABLE IF EXISTS dbsp_1291_trigger, dbsp_1291_conflict',

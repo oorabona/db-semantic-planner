@@ -552,19 +552,19 @@ function insertArrayBase(
 type MutationValuePosition = 'SET' | 'DO UPDATE SET' | 'VALUES';
 
 /**
- * The JSON text to bind for a JavaScript array written to a json/jsonb column
- * of one statement's table (#1135): a bare array, a public `param(array)` or
- * the structural `{ kind: 'param', value: array }`, unwrapped once. Undefined
- * when the value is no array, the column is unknown, or the column keeps a
- * JavaScript array; a column the json predicate refuses throws.
+ * Check a whole JSON assignment and return the bind text for an array.
+ * Other accepted values retain the driver's existing binding behavior.
  */
-type JsonArrayWriter = (column: string, value: unknown) => string | undefined;
+type JsonAssignmentWriter = (
+	column: string,
+	value: unknown,
+) => string | undefined;
 
-function jsonArrayWriter(
+function jsonAssignmentWriter(
 	deps: AdapterCompilerDeps,
 	table: string,
 	operation: 'insert' | 'update' | 'upsert',
-): JsonArrayWriter {
+): JsonAssignmentWriter {
 	const columns = new Map(
 		(deps.model.getTable(table)?.columns ?? []).map((c) => [c.name, c]),
 	);
@@ -572,8 +572,10 @@ function jsonArrayWriter(
 	return (column, value) => {
 		// A bare array is the value itself, whatever own properties it has;
 		// only a non-array is unwrapped as a param() intent.
-		const array = Array.isArray(value) ? value : unwrapIssuedParamIntent(value);
-		if (!Array.isArray(array)) return undefined;
+		const payload = Array.isArray(value)
+			? value
+			: unwrapIssuedParamIntent(value);
+		if (payload === null || typeof payload !== 'object') return undefined;
 		const columnIR = columns.get(column);
 		if (columnIR === undefined) return undefined;
 		let disposition = dispositions.get(column);
@@ -582,9 +584,31 @@ function jsonArrayWriter(
 			dispositions.set(column, disposition);
 		}
 		if (disposition.kind === 'keep') return undefined;
-		if (disposition.kind === 'refuse')
-			return refuseJsonArray(column, disposition.declared, operation);
-		return serialiseJsonArray(array, column, operation);
+		if (Array.isArray(payload)) {
+			if (disposition.kind === 'refuse')
+				return refuseJsonArray(column, disposition.declared, operation);
+			return serialiseJsonArray(payload, column, operation);
+		}
+		if (
+			disposition.kind === 'serialise' &&
+			canDetectProxy &&
+			!isProxy(payload) &&
+			!hasPlainJsonPrototype(payload, false) &&
+			isOrdinaryMatchObject(payload, false) &&
+			!['toJSON', 'toPostgres'].some((key) => {
+				const descriptor = findValueDescriptor(payload, key);
+				return (
+					descriptor?.get !== undefined ||
+					typeof descriptor?.value === 'function'
+				);
+			})
+		) {
+			throw new InvalidOperationError(
+				operation,
+				`column '${column}' requires JSON data. Convert the value to JSON data before using JSON.stringify, or define a toJSON method`,
+			);
+		}
+		return undefined;
 	};
 }
 
@@ -599,7 +623,7 @@ type MutationValuePreparer = ((
 	column: string,
 ) => unknown) & {
 	readonly jsonArrayInValues: () => boolean;
-	readonly writeJsonArray: JsonArrayWriter;
+	readonly writeJsonAssignment: JsonAssignmentWriter;
 	readonly cell: (
 		row: Readonly<Record<string, unknown>>,
 		position: MutationValuePosition,
@@ -638,7 +662,7 @@ function mutationValuePreparer(
 	table: string,
 	operation: 'insert' | 'update' | 'upsert',
 ): MutationValuePreparer {
-	const writeJsonArray = jsonArrayWriter(deps, table, operation);
+	const writeJsonAssignment = jsonAssignmentWriter(deps, table, operation);
 	let jsonArrayInValues = false;
 	const valueScope = () => {
 		const allocator = new RangeAllocator();
@@ -686,7 +710,7 @@ function mutationValuePreparer(
 				intent === undefined
 					? leaf
 					: issueValue({ kind: 'param', value: intent.value }, CAPTURED_PARAM);
-			const json = writeJsonArray(column, scalar);
+			const json = writeJsonAssignment(column, scalar);
 			if (json === undefined) return scalar;
 			if (position === 'VALUES') jsonArrayInValues = true;
 			return json;
@@ -718,7 +742,7 @@ function mutationValuePreparer(
 	const capturedRows = new WeakMap<object, Map<string, unknown>>();
 	return Object.assign(prepare, {
 		jsonArrayInValues: () => jsonArrayInValues,
-		writeJsonArray,
+		writeJsonAssignment,
 		cell(
 			row: Readonly<Record<string, unknown>>,
 			position: MutationValuePosition,
@@ -1573,7 +1597,7 @@ export function compileBatchUpdate(
 			const read = readMutationCell(row, col, 'update', false);
 			const cell =
 				Array.isArray(read) && !matchColumnSet.has(col)
-					? (prepare.writeJsonArray(col, read) ?? read)
+					? (prepare.writeJsonAssignment(col, read) ?? read)
 					: !matchColumnSet.has(col) &&
 							issuedValueMark(row, FLUENT_BATCH_ROW_IDENTITY) === true
 						? fluentBatchAssignment(read)

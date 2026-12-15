@@ -331,6 +331,17 @@ also applies to explicit conflict SET assignments when the insert uses
 `.from(batch)`. Match keys and `batchValues()` write sources have separate
 carrier checks.
 
+For an ordinary PostgreSQL JSON assignment, `values()`, `set()` and
+`doUpdate()` refuse a class instance such as a `Set` or `Map` without
+a serializer. This uses the same JSON column definition as below and
+also checks the value inside an explicit `param()`. Plain documents and
+values with `toJSON` or `toPostgres` keep their usual representation.
+Convert a collection to JSON data before passing explicit JSON text,
+for example `JSON.stringify([...collection])`, or define a `toJSON`
+method. The compiler names the column before submitting the statement,
+including when a `BEFORE` trigger would rewrite the value or
+`ON CONFLICT DO NOTHING` would skip the row.
+
 ### JSON arrays
 
 A JavaScript array written to a json column is bound as the text `JSON.stringify(value)` returns, bare or in
