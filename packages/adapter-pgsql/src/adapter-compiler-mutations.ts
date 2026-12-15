@@ -570,6 +570,44 @@ type JsonAssignmentWriter = (
 	value: unknown,
 ) => string | undefined;
 
+const collectionProbeKey = {};
+const weakCollectionConversion =
+	'Pass the original data as a plain JSON value.';
+const jsonCollectionBrands = [
+	{
+		name: 'Set',
+		has: Set.prototype.has,
+		conversion: 'Pass [...value] as JSON data.',
+	},
+	{
+		name: 'Map',
+		has: Map.prototype.has,
+		conversion: 'Pass Object.fromEntries(value) or [...value] as JSON data.',
+	},
+	{
+		name: 'WeakSet',
+		has: WeakSet.prototype.has,
+		conversion: weakCollectionConversion,
+	},
+	{
+		name: 'WeakMap',
+		has: WeakMap.prototype.has,
+		conversion: weakCollectionConversion,
+	},
+] as const;
+
+function jsonCollectionBrand(value: object) {
+	for (const brand of jsonCollectionBrands) {
+		try {
+			// The intrinsic throws when the receiver lacks its collection slot.
+			brand.has.call(value, collectionProbeKey);
+		} catch {
+			continue;
+		}
+		return brand;
+	}
+}
+
 function jsonAssignmentWriter(
 	deps: AdapterCompilerDeps,
 	table: string,
@@ -615,22 +653,24 @@ function jsonAssignmentWriter(
 			// Inspect the captured references after compiling the statement, without
 			// rereading cells or calling the serializers the driver will use.
 			for (const [payload, column] of objects) {
+				const brand = jsonCollectionBrand(payload);
 				if (
-					isProxy(payload) ||
-					hasPlainJsonPrototype(payload, false) ||
+					brand === undefined ||
 					!isOrdinaryMatchObject(payload, false) ||
 					['toJSON', 'toPostgres'].some((key) => {
 						const descriptor = findValueDescriptor(payload, key);
 						return (
-							descriptor?.get !== undefined ||
-							typeof descriptor?.value === 'function'
+							descriptor !== undefined &&
+							(Object.hasOwn(descriptor, 'value')
+								? typeof descriptor.value === 'function'
+								: typeof descriptor.get === 'function')
 						);
 					})
 				)
 					continue;
 				throw new InvalidOperationError(
 					operation,
-					`column '${column}' requires JSON data. Convert the value to JSON data before using JSON.stringify, or define a toJSON method`,
+					`column '${column}' requires JSON data. ${brand.name} has no JSON representation. ${brand.conversion}`,
 				);
 			}
 		},

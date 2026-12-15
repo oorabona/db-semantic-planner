@@ -2779,7 +2779,7 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 					.values({ id: 1, eventData: new Set([1, 2]) } as never)
 					.dump(),
 			).toThrow(
-				"column 'eventData' requires JSON data. Convert the value to JSON data before using JSON.stringify, or define a toJSON method",
+				"column 'eventData' requires JSON data. Set has no JSON representation. Pass [...value] as JSON data.",
 			);
 		});
 	});

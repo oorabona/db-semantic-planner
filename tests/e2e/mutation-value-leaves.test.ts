@@ -15272,46 +15272,76 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			{ table: 'posts', column: 'meta', type: 'jsonb' },
 			{ table: 'ev2', column: 'j', type: 'json' },
 		] as const)(
-			'unsupported objects in $type assignments',
+			'unsupported collections in $type assignments',
 			({ table, column }) => {
-				class Document {
-					kept = true;
-				}
-
+				const kinds = {
+					Set: () => new Set([1, 2]),
+					Map: () => new Map([['kept', 1]]),
+				} as const;
 				it.each([
-					{ path: 'values', label: 'Set', value: () => new Set([1, 2]) },
-					{ path: 'values', label: 'Map', value: () => new Map([['kept', 1]]) },
-					{ path: 'set', label: 'Set', value: () => new Set([1, 2]) },
-					{ path: 'set', label: 'Map', value: () => new Map([['kept', 1]]) },
-					{ path: 'doUpdate', label: 'Set', value: () => new Set([1, 2]) },
-					{
-						path: 'doUpdate',
-						label: 'Map',
-						value: () => new Map([['kept', 1]]),
-					},
+					...(['values', 'set', 'doUpdate'] as const).flatMap((path) =>
+						(['Set', 'Map'] as const).map((kind) => ({
+							path,
+							kind,
+							label: kind,
+							value: kinds[kind],
+						})),
+					),
+					...(
+						[
+							{
+								label: 'foreign Set',
+								kind: 'Set',
+								value: () => runInNewContext('new Set([1, 2])'),
+							},
+							{
+								label: 'WeakSet',
+								kind: 'WeakSet',
+								value: () => new WeakSet([{}]),
+							},
+							{
+								label: 'WeakMap',
+								kind: 'WeakMap',
+								value: () => new WeakMap([[{}, 42]]),
+							},
+						] as const
+					).flatMap(({ label, kind, value }) => [
+						{ path: 'values', label, kind, value },
+						{
+							path: 'values',
+							label: `param(${label})`,
+							kind,
+							value: () => param(value()),
+						},
+					]),
+					...(['Set', 'Map'] as const).map((kind) => ({
+						path: 'values',
+						label: `param(${kind})`,
+						kind,
+						value: () => param(kinds[kind]()),
+					})),
 					{
 						path: 'set',
 						label: 'param(Map)',
-						value: () => param(new Map([['kept', 1]])),
-					},
-					{
-						path: 'values',
-						label: 'param(Set)',
-						value: () => param(new Set([1, 2])),
+						kind: 'Map',
+						value: () => param(kinds.Map()),
 					},
 					{
 						path: 'doUpdate',
 						label: 'param(Map)',
-						value: () => param(new Map([['kept', 1]])),
+						kind: 'Map',
+						value: () => param(kinds.Map()),
 					},
 					{
 						path: 'values',
-						label: 'class instance',
-						value: () => new Document(),
+						label: 'Set without a prototype',
+						kind: 'Set',
+						value: () => Object.setPrototypeOf(new Set([1, 2]), null),
 					},
 					{
 						path: 'set',
 						label: 'Set with a setter-only toJSON',
+						kind: 'Set',
 						value: () =>
 							Object.defineProperty(new Set([1, 2]), 'toJSON', {
 								set() {
@@ -15322,14 +15352,21 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					{
 						path: 'values',
 						label: 'Map with a noncallable toPostgres',
+						kind: 'Map',
 						value: () =>
 							Object.assign(new Map([['kept', 1]]), { toPostgres: false }),
 					},
 				])(
 					'refuses $label in $path before submission',
-					async ({ path, value }) => {
+					async ({ path, value, kind }) => {
 						const qualified = `${SCHEMA}.${table}`;
-						const message = `column '${column}' requires JSON data. Convert the value to JSON data before using JSON.stringify, or define a toJSON method`;
+						const conversion = {
+							Set: 'Pass [...value] as JSON data.',
+							Map: 'Pass Object.fromEntries(value) or [...value] as JSON data.',
+							WeakSet: 'Pass the original data as a plain JSON value.',
+							WeakMap: 'Pass the original data as a plain JSON value.',
+						}[kind];
+						const message = `column '${column}' requires JSON data. ${kind} has no JSON representation. ${conversion}`;
 						await query(
 							`INSERT INTO ${qualified} (id, ${column}) VALUES (1, '{"previous":true}')`,
 						);
@@ -15384,6 +15421,40 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				);
 			},
 		);
+
+		it('preserves documents independently of realm, constructor, and collection-like metadata', async () => {
+			class Document {
+				kept = true;
+			}
+			const foreign = runInNewContext(
+				'delete Object.prototype.constructor; ({ kept: true })',
+			);
+			const tagged = { [Symbol.toStringTag]: 'Set', kept: true };
+			const customPrototype = Object.assign(Object.create(Set.prototype), {
+				kept: true,
+			});
+			await orm
+				.insert('ev2')
+				.values([
+					{ id: 1, j: foreign },
+					{ id: 2, j: param(foreign) },
+					{ id: 3, j: new Document() as never },
+					{ id: 4, j: param(new Document()) as never },
+					{ id: 5, j: tagged },
+					{ id: 6, j: customPrototype },
+				])
+				.execute();
+			expect(
+				await query(`SELECT id, j AS doc FROM ${SCHEMA}.ev2 ORDER BY id`),
+			).toEqual([
+				{ id: 1, doc: { kept: true } },
+				{ id: 2, doc: { kept: true } },
+				{ id: 3, doc: { kept: true } },
+				{ id: 4, doc: { kept: true } },
+				{ id: 5, doc: { kept: true } },
+				{ id: 6, doc: { kept: true } },
+			]);
+		});
 
 		it.each(['values', 'set', 'doUpdate'] as const)(
 			'refuses a JSON collection whose serializer is removed during %s compilation',
@@ -15467,13 +15538,13 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			const resolvePostgres = vi.fn(function (this: PgDocument) {
 				return postgres;
 			});
-			class JsonDocument {
+			class JsonDocument extends Set<number> {
 				readonly payload = 42;
 				get toJSON() {
 					return resolveJson.call(this);
 				}
 			}
-			class PgDocument {
+			class PgDocument extends Map<string, number> {
 				readonly payload = 87;
 				get toPostgres() {
 					return resolvePostgres.call(this);
@@ -15506,6 +15577,8 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				{ id: 9, j: new MethodPgDocument() },
 				{ id: 10, j: { nested: new NestedDocument() } },
 				{ id: 11, j: cast(param(new NestedDocument()), 'json') },
+				{ id: 12, j: [...new Set([1, 2])] },
+				{ id: 13, j: Object.fromEntries(new Map([['kept', 1]])) },
 			]);
 			write.dump();
 			expect(resolveJson).not.toHaveBeenCalled();
@@ -15539,6 +15612,8 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				{ id: 9, doc: { method: 'pg' }, is_null: false },
 				{ id: 10, doc: { nested: { kept: 23 } }, is_null: false },
 				{ id: 11, doc: { kept: 23 }, is_null: false },
+				{ id: 12, doc: [1, 2], is_null: false },
+				{ id: 13, doc: { kept: 1 }, is_null: false },
 			]);
 		});
 

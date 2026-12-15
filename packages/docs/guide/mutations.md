@@ -332,16 +332,16 @@ also applies to explicit conflict SET assignments when the insert uses
 carrier checks.
 
 For an ordinary PostgreSQL JSON assignment, `values()`, `set()` and
-`doUpdate()` refuse a non-plain object such as a `Set` or `Map` without
-a serializer when the compiler can inspect the object without triggering
-a Proxy trap. This uses the same JSON column definition as below and also
-checks the value inside an explicit `param()`. Plain documents and values
-with `toJSON` or `toPostgres` keep their usual representation.
-Convert a collection to JSON data before passing explicit JSON text,
-for example `JSON.stringify([...collection])`, or define a `toJSON`
-method. The compiler names the column before submitting the statement,
-including when a `BEFORE` trigger would rewrite the value or
-`ON CONFLICT DO NOTHING` would skip the row.
+`doUpdate()` refuse `Set`, `Map`, `WeakSet` and `WeakMap` values when the
+compiler can inspect them without triggering a Proxy trap and finds no
+serializer. The check uses the JSON column definition below and covers
+the value inside an explicit `param()`, including collections from another
+JavaScript realm. Ordinary documents, class instances with enumerable own
+fields, and values with `toJSON` or `toPostgres` keep their usual encoding.
+Pass `[...value]` for a `Set`, `Object.fromEntries(value)` or `[...value]`
+for a `Map`, and the original JSON data for a weak collection. The compiler
+names the column before submitting the statement, including when a `BEFORE`
+trigger would rewrite the value or `ON CONFLICT DO NOTHING` would skip the row.
 
 ### JSON arrays
 
