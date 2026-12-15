@@ -869,6 +869,44 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 		});
 	});
 
+	it('keeps a visible CTE separate from a local batch join alias', async () => {
+		await withFixture(async (orm) => {
+			const values = batchValues([[1]], ['id'], ['int4']);
+			const source = orm
+				.withCte('batch')
+				.as(orm.select('probe_items').columns(['id']).where(eq('id', 2)));
+			const join = () =>
+				orm
+					.select('probe_items')
+					.join(values, { on: eq('probe_items.id', exprRef('batch.id')) })
+					.columns(['id']);
+			const cte =
+				'WITH batch AS (SELECT probe_items.id FROM probe_items WHERE probe_items.id = $1)';
+			const select =
+				'SELECT probe_items.id FROM probe_items JOIN (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id) AS batch ON probe_items.id = batch.id';
+			for (const [query, sql] of [
+				[source.query(join), `${cte} ${select}`],
+				[
+					source
+						.withCte('joined')
+						.as(join())
+						.query((db) => db.select('joined').columns(['id'])),
+					`${cte}, joined AS (${select}) SELECT joined.id FROM joined`,
+				],
+			] as const) {
+				expect
+					.soft([query.dump().sql, query.dump().params])
+					.toStrictEqual([sql, [2, [1]]]);
+				await expect.soft(query.all()).resolves.toStrictEqual([{ id: 1 }]);
+			}
+			const fromCte = source.query((db) => db.select('batch').columns(['id']));
+			expect
+				.soft([fromCte.dump().sql, fromCte.dump().params])
+				.toStrictEqual([`${cte} SELECT batch.id FROM batch`, [2]]);
+			await expect(fromCte.all()).resolves.toStrictEqual([{ id: 2 }]);
+		});
+	});
+
 	it('lets PostgreSQL infer an enum that the model declares', async () => {
 		await withFixture(async (_, client) => {
 			const model = new ModelIRImpl(

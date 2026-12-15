@@ -1474,7 +1474,9 @@ WHERE enclosing_symbol_id = $1
 
 When a generated source such as `unnest` requires a type, the adapter uses the ModelIR or the caller's declaration. The compiler raises `MissingParameterTypeError` when a required column type is absent. Supply explicit types for `batchValues` and `fromUnnest`. A `fromUnnest` source requires at least one declared column. Empty column arrays produce zero rows. Use `cast()` to declare the type of an expression explicitly.
 
-A field comparison uses a concrete composite type when introspection identifies the column as a composite or the schema author declares both `dbType: 'inventory.part_pair'` and `dbTypeKind: 'composite'`. `ANY`, `IN`, and `NOT IN` use the corresponding array type. Other comparisons leave typing to PostgreSQL, including comparisons on domains and on columns with only a custom type name. A comparison built with an expression operand can use `cast()` to declare the parameter's type.
+A field comparison uses a concrete composite type when introspection identifies the addressed column as a composite or the schema author declares both `dbType: 'inventory.part_pair'` and `dbTypeKind: 'composite'`. `ANY`, `IN`, and `NOT IN` use the corresponding array type.
+
+An introspection result describes the table in its original schema. When `withSchema()` selects a table in a different schema using that model, PostgreSQL infers the type from that table's column. A schema declaration can identify an applicable composite type explicitly. PostgreSQL also types other comparisons, including domains and columns with only a custom type name. Use `cast()` to specify the parameter type in a comparison built with an expression operand.
 
 ## 9. Naming Conventions
 

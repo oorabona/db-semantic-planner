@@ -1138,11 +1138,23 @@ export function compileSelectEnvelope<T = unknown>(
 			throw new Error(`Join ${join.intentPath} has no values payload`);
 		batchBindings.push(batchValuesBinding(join.range.alias, batch));
 	}
+	const batchAliases = new Set(
+		batchBindings.map((binding) => identifierText(binding.qualifier)),
+	);
+	// A local range alias can shadow a visible CTE qualifier. FROM lookups
+	// still find the CTE through the parent scope's separate source registry.
 	const compilerScope =
 		batchBindings.length === 0
 			? deps.scope
 			: queryScope(
-					[...(deps.scope?.bindings.values() ?? []), ...batchBindings],
+					[
+						...[...(deps.scope?.bindings.values() ?? [])].filter(
+							(binding) =>
+								binding.kind !== 'cte-bind' ||
+								!batchAliases.has(identifierText(binding.qualifier)),
+						),
+						...batchBindings,
+					],
 					deps.scope,
 				);
 	const compilerOptions: CompilerOptions = {
