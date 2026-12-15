@@ -921,7 +921,14 @@ function compileResolvedConditionUnchecked(
 				'supportsArrayType',
 				'ANY array operator is',
 			);
-			const type = leftType(tree.left, ctx, state);
+			const writeSourceType =
+				tree.left.kind === 'aggregate'
+					? undefined
+					: ctx.writeSourceAnyType?.(tree.left);
+			const type =
+				writeSourceType === 'pg_catalog.uuid'
+					? writeSourceType
+					: leftType(tree.left, ctx, state);
 			// Without a physical type, the model's abstract type sets the array base;
 			// for an aggregate, the base is the aggregate's result over that type.
 			const modelBase = (operand: ResolvedColumnOperand): string | undefined =>
@@ -934,13 +941,16 @@ function compileResolvedConditionUnchecked(
 							tree.left.function,
 							tree.left.column ? modelBase(tree.left.column) : undefined,
 						);
-			return compileAny(
+			const node = compileAny(
 				left(tree.left),
 				Array.isArray(tree.values.value) ? tree.values.value : [],
 				state,
 				type,
 				base,
 			);
+			return writeSourceType === 'deferred'
+				? Object.assign(node, { deferredWriteSourceUuid: true })
+				: node;
 		}
 		case 'in': {
 			if (tree.operand.kind === 'subquery') {

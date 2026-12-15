@@ -32,4 +32,8 @@ export interface AdapterCompilerDeps {
 	readonly scope?: QueryScope;
 	readonly bindingNames?: BindingNameRegistry;
 	readonly relationTargetProjections?: RelationTargetProjectionRegistry;
+	/** The enclosing NQL bundle names fallback sources in the assembled tree. */
+	readonly deferWriteSourceNaming?: boolean;
+	/** The assembled recursive WITH supplies write-source type authority. */
+	readonly deferWriteSourceTypes?: boolean;
 }

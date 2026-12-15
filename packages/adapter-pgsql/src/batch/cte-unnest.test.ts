@@ -3018,7 +3018,7 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 				{ model: db.model },
 			).sql,
 		).toBe(
-			'WITH b AS (SELECT users.id, lower(users.name) FROM users) INSERT INTO sink (id, lower) SELECT b.id AS id, b.lower AS lower FROM b',
+			'WITH __dbsp_write_source_1 AS (SELECT users.id, lower(users.name) FROM users) INSERT INTO sink (id, lower) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.lower AS lower FROM __dbsp_write_source_1',
 		);
 	});
 });
