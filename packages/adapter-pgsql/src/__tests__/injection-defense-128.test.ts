@@ -11,7 +11,7 @@
  *  4. ALTER COLUMN USING — validateSqlExpression on options.using
  *  5. partition strategy + RLS command — allowlist validation
  *  6. customOp operator / cast typeName / namedArg name — injection guards
- *  7. batch/unnest cast type — validateDbTypeName in mapToPgBaseType default path
+ *  7. batch/unnest cast type — validateDbType on the declared type
  */
 
 import {
@@ -737,13 +737,11 @@ describe('ITEM-6: namedArg name injection guard', () => {
 });
 
 // ============================================================================
-// ITEM 7: batch/unnest cast type via mapToPgBaseType custom path
+// ITEM 7: batch/unnest cast type validation
 // ============================================================================
 
 describe('ITEM-7: inferPgArrayType custom-type path validates via adapter validateDbType', () => {
 	it('rejects injection in custom type via columnTypes map', () => {
-		// The custom-type default path in mapToPgBaseType calls the adapter's
-		// PostgreSQL-aware validateDbType. "vector; DROP TABLE x" is not safe.
 		expect(() =>
 			inferPgArrayType('embedding', {
 				embedding: 'vector; DROP TABLE x',
@@ -1317,8 +1315,7 @@ describe('FINDING-2: assertBatchTypeName — schema-qualified type regression fi
 	});
 
 	it('allows schema-qualified type with array suffix: audit.status_enum[]', () => {
-		// inferPgArrayType strips [] before calling mapToPgBaseType; the validator
-		// sees 'audit.status_enum' (no suffix). Output re-appends [].
+		// Validation accepts the authored suffix, then emission keeps one [].
 		expect(() =>
 			inferPgArrayType('status', { status: 'audit.status_enum[]' }),
 		).not.toThrow();

@@ -776,6 +776,10 @@ FROM measurements
 WHERE amount::double precision = ANY($1::double precision[]);
 ```
 
+For a `real` column, PostgreSQL binds the members of an `ANY` array as `real`.
+A JavaScript `0.1` then matches a row stored as `0.1::real`. Use the explicit
+double-precision comparison above when you need double-precision semantics.
+
 For narrow integer columns, every member of an inferred array must fit the
 column's PostgreSQL type. Filter out invalid members or write a comparison
 with a wider, explicitly chosen type.

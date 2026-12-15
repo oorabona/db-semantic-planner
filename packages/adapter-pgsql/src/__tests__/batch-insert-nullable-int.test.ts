@@ -1,13 +1,6 @@
 /**
- * BATCH-INSERT-NULLABLE-INT: Schema-driven array type inference for nullable integer columns.
- *
- * Root cause: getColumnTypes() previously filtered to RANGE_TYPES only, so nullable integer
- * columns had no entry in the columnTypes map. When all batch values for such a column were
- * NULL, sampleValue was undefined → inferPgArrayType() defaulted to text[] → PostgreSQL
- * error: "column X is of type integer but expression is of type text".
- *
- * Fix: getColumnTypes() now covers ALL column types; mapToPgBaseType() handles ColumnType
- * aliases (e.g. 'integer' → int4, 'string' → text, 'datetime' → timestamptz).
+ * Batch inserts use each destination column's PostgreSQL storage type for
+ * the array cast, including nullable integer columns containing only NULLs.
  */
 
 import type { ModelIR, TableIR } from '@dbsp/types';
