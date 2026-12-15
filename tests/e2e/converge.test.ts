@@ -1674,7 +1674,7 @@ describe('convergePg', () => {
 							EXECUTE FUNCTION ${handler};
 						CREATE EVENT TRIGGER named_drop_b ON ddl_command_end
 							WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION ${handler};
-						CREATE EVENT TRIGGER "named_drop_cExact" ON sql_drop
+						CREATE EVENT TRIGGER "named_drop_cÉxact" ON sql_drop
 							WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION ${handler};
 					`);
 					const options = {
@@ -1683,8 +1683,8 @@ describe('convergePg', () => {
 							'named_drop_a',
 							'named_drop_b',
 							scenario === 'one unnamed'
-								? 'named_drop_cexact'
-								: 'named_drop_cExact',
+								? 'named_drop_céxact'
+								: 'named_drop_cÉxact',
 							...(scenario === 'extra absent name'
 								? ['absent_drop_event']
 								: []),
@@ -1693,14 +1693,27 @@ describe('convergePg', () => {
 					if (scenario === 'one unnamed') {
 						const expected = {
 							refusal: 'unsupported-change',
-							detail: `converge refuses drop_column ${name}.nickname: event trigger named_drop_cExact can run for the drop`,
+							detail: `converge refuses drop_column ${name}.nickname: event trigger named_drop_cÉxact can run for the drop`,
 						};
-						await expect(
-							convergePhysicalPg(pool, desired, { ...options, mode: 'check' }),
-						).rejects.toMatchObject(expected);
-						await expect(
-							convergePhysicalPg(pool, desired, options),
-						).rejects.toMatchObject(expected);
+						const latin1ClientPool = new pg.Pool({
+							connectionString: removalUrl,
+							max: 1,
+						});
+						try {
+							await latin1ClientPool.query("SET client_encoding TO 'LATIN1'");
+							await expect(
+								convergePhysicalPg(latin1ClientPool, desired, {
+									...options,
+									mode: 'check',
+								}),
+							).rejects.toMatchObject(expected);
+							await latin1ClientPool.query("SET client_encoding TO 'LATIN1'");
+							await expect(
+								convergePhysicalPg(latin1ClientPool, desired, options),
+							).rejects.toMatchObject(expected);
+						} finally {
+							await latin1ClientPool.end();
+						}
 						expect(
 							(await pool.query(`SELECT * FROM ${relation}`)).rows,
 						).toStrictEqual([{ id: 1, nickname: 'source' }]);
@@ -1739,13 +1752,59 @@ describe('convergePg', () => {
 					await pool.query(`
 						DROP EVENT TRIGGER IF EXISTS named_drop_a;
 						DROP EVENT TRIGGER IF EXISTS named_drop_b;
-						DROP EVENT TRIGGER IF EXISTS "named_drop_cExact";
+						DROP EVENT TRIGGER IF EXISTS "named_drop_cÉxact";
 						DROP FUNCTION ${handler};
 						DROP TABLE ${audit};
 					`);
 				}
 			},
 		);
+
+		it('ignores an absent event trigger name outside the database encoding', async () => {
+			const database = `${removalDatabase}_latin1`;
+			const admin = await getTestPool();
+			await admin.query(
+				`CREATE DATABASE ${quoteIdent(database)} TEMPLATE template0 ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C'`,
+			);
+			const url = new URL(removalUrl);
+			url.pathname = `/${database}`;
+			const pool = new pg.Pool({ connectionString: url.toString() });
+			const name = 'late_drop_named_latin1';
+			const relation = `"${schema}"."${name}"`;
+			try {
+				await pool.query(`CREATE SCHEMA "${schema}"`);
+				await convergePhysicalPg(pool, physical([table(name)]), {
+					initialize: 'pristine',
+				});
+				await pool.query(`
+					INSERT INTO ${relation} VALUES (1, 'source');
+					CREATE FUNCTION public.latin1_drop_event() RETURNS event_trigger
+						LANGUAGE plpgsql AS $$ BEGIN END $$;
+					CREATE EVENT TRIGGER "événement" ON sql_drop
+						WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION public.latin1_drop_event();
+				`);
+				const desired = physical([table(name, false)]);
+				const options = {
+					...grant(name),
+					allowEventTriggers: ['événement', 'absent_🚀'],
+				};
+				await expect(
+					convergePhysicalPg(pool, desired, { ...options, mode: 'check' }),
+				).resolves.toMatchObject({
+					kind: 'would-apply',
+					steps: [{ kind: 'drop_column', table: name, column: 'nickname' }],
+				});
+				await expect(
+					convergePhysicalPg(pool, desired, options),
+				).resolves.toStrictEqual({ kind: 'applied', applied: ['drop_column'] });
+				expect(
+					(await pool.query(`SELECT * FROM ${relation}`)).rows,
+				).toStrictEqual([{ id: 1 }]);
+			} finally {
+				await pool.end();
+				await admin.query(`DROP DATABASE ${quoteIdent(database)}`);
+			}
+		});
 
 		it('refuses an unlisted event trigger installed after planning', async () => {
 			const pool = removalPool;

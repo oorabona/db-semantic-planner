@@ -2669,7 +2669,7 @@ export async function convergePgPhysical(
 			"converge requireAdoptionController must be true and requires initialize: 'never'",
 		);
 	let dropPermissions: ReturnType<typeof resolveColumnDropPermissions>;
-	let allowedEventTriggers: readonly string[];
+	let allowedEventTriggers: ReturnType<typeof resolveAllowedEventTriggers>;
 	try {
 		dropPermissions = resolveColumnDropPermissions(
 			options.allowDropColumns,
