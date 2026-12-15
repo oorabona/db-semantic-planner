@@ -75,6 +75,7 @@ import {
 	PgColumnDropRefusal,
 	planConvergeColumnDrops,
 	readDropController,
+	resolveAllowedEventTriggers,
 	resolveColumnDropPermissions,
 	sameDropController,
 } from './converge-column-drop.js';
@@ -431,6 +432,8 @@ export interface ConvergePgBaseOptions {
 		readonly table: string;
 		readonly column: string;
 	}[];
+	/** Exact PostgreSQL event trigger names the caller accepts for opted-in column removals. */
+	readonly allowEventTriggers?: readonly string[];
 	/** Protect explicit table adoption with the initial session controller. */
 	readonly requireAdoptionController?: true;
 	/**
@@ -2411,6 +2414,7 @@ export function physicalConvergeOptions(
 		initialize,
 		existingTableIndexes,
 		allowDropColumns,
+		allowEventTriggers,
 		requireAdoptionController,
 		...optionValues
 	} = options;
@@ -2481,6 +2485,7 @@ export function physicalConvergeOptions(
 		...(initialize === undefined ? {} : { initialize }),
 		...(existingTableIndexes === undefined ? {} : { existingTableIndexes }),
 		...(allowDropColumns === undefined ? {} : { allowDropColumns }),
+		...(allowEventTriggers === undefined ? {} : { allowEventTriggers }),
 		...(requireAdoptionController === undefined
 			? {}
 			: { requireAdoptionController }),
@@ -2664,10 +2669,14 @@ export async function convergePgPhysical(
 			"converge requireAdoptionController must be true and requires initialize: 'never'",
 		);
 	let dropPermissions: ReturnType<typeof resolveColumnDropPermissions>;
+	let allowedEventTriggers: ReturnType<typeof resolveAllowedEventTriggers>;
 	try {
 		dropPermissions = resolveColumnDropPermissions(
 			options.allowDropColumns,
 			model,
+		);
+		allowedEventTriggers = resolveAllowedEventTriggers(
+			options.allowEventTriggers,
 		);
 	} catch (error) {
 		if (error instanceof PgColumnDropRefusal)
@@ -3050,6 +3059,7 @@ export async function convergePgPhysical(
 			schema,
 			model,
 			permissions: dropPermissions,
+			allowedEventTriggers,
 			changes: diff.changes,
 		});
 		await assertNullableColumnChanges(
@@ -3796,6 +3806,7 @@ export async function convergePgPhysical(
 						run: lockedRun,
 						manifest: late.manifest,
 						planDigest,
+						allowedEventTriggers,
 						entry,
 					});
 					completedDrops.push(entry.step.stepKey);

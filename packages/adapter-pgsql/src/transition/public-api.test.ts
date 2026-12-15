@@ -222,6 +222,7 @@ describe('public convergePg', () => {
 		>();
 		expect([...convergePgOptionKeys].sort()).toEqual([
 			'allowDropColumns',
+			'allowEventTriggers',
 			'existingTableIndexes',
 			'externalIndexes',
 			'initialize',
@@ -235,7 +236,7 @@ describe('public convergePg', () => {
 		const pool = poolThatMustNotConnect();
 		const step = assertStep(undefined);
 		const tail =
-			'; the published options are mode, initialize, externalIndexes, allowDropColumns, requireAdoptionController, steps, existingTableIndexes, and the target schema and casing come from the physical model';
+			'; the published options are mode, initialize, externalIndexes, allowDropColumns, allowEventTriggers, requireAdoptionController, steps, existingTableIndexes, and the target schema and casing come from the physical model';
 		const shared = { mode: 'check', label: 'startup' } as const;
 		for (const [options, refused] of [
 			[{ schema: 'other' }, '"schema"'],
@@ -300,7 +301,7 @@ describe('public convergePg', () => {
 		const shared = { mode: 'check', label: 'startup' } as const;
 		const config = { schema: 'public', initialize: 'never' } as const;
 		const tail =
-			'; the published options are mode, initialize, externalIndexes, allowDropColumns, requireAdoptionController, steps, existingTableIndexes, and the target schema and casing come from the physical model';
+			'; the published options are mode, initialize, externalIndexes, allowDropColumns, allowEventTriggers, requireAdoptionController, steps, existingTableIndexes, and the target schema and casing come from the physical model';
 		expect(() => convergePg(pool, physicalWithUsers(), shared)).toThrow(
 			expect.objectContaining({
 				refusal: 'invalid-options',

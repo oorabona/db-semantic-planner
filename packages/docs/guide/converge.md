@@ -376,9 +376,23 @@ The ledger must prove the live table and the column's PostgreSQL attribute numbe
 role must be the table's recorded controller and have PostgreSQL authority to alter it and to
 take an `ACCESS EXCLUSIVE` lock. The table
 must be standalone and keep at least one user column. Converge refuses separately identifiable
-dependencies, such as a view, an index or an owned sequence, and enabled event triggers that
-could run for the drop. Remove such dependencies in a prior operation. Migrate whole-row
-consumers and replication subscribers that use the old field before applying.
+dependencies, such as a view, an index or an owned sequence. Remove such dependencies in a prior
+operation. Migrate whole-row consumers and replication subscribers that use the old field before
+applying.
+
+For the removals listed in `allowDropColumns`, use `allowEventTriggers` in check and apply to name
+the PostgreSQL event triggers you accept running. Each entry is an exact, case-sensitive trigger
+name as stored in PostgreSQL. Absent names have no effect. Converge leaves the triggers enabled, and
+the caller is responsible for their behavior during the removal. Converge refuses a qualifying
+unlisted trigger visible at planning or at the recheck under the table lock. Keep event trigger
+definitions and enablement stable from planning through the drop. A malformed list is refused as
+`invalid-options` before connecting.
+
+Converge sets the removal transaction's initial `search_path` to `pg_catalog, pg_temp`. A trigger
+function can resolve application objects by qualifying their names or setting a search path that
+includes them. Check verifies admission through catalogue reads. If a trigger raises an error
+during apply, PostgreSQL rolls back that column removal. Session-level settings made by a trigger
+can persist on the pooled connection after the drop commits.
 
 Check lists the removal after the ordinary generated work and the application steps. Apply uses
 the same order, so an `after-generated-ddl` once step can read the old column and populate any
@@ -625,7 +639,7 @@ refusal, or a `partially-applied` or `transport-ambiguous` result.
 
 | `refusal` | Meaning |
 |---|---|
-| `invalid-options` | The options object has an own key, enumerable or not, outside `mode`, `initialize`, `externalIndexes`, `allowDropColumns`, `requireAdoptionController`, `steps` and `existingTableIndexes` (for example `schema`, `dbCasing` or a misspelled `stepz`; the target schema and casing come from the physical model), or `mode` is not `'apply'`, `'check'` or absent, `initialize` is not `'never'`, `'pristine'`, `'adopt-existing'` or absent, `existingTableIndexes` is not `'refuse'`, `'build-in-transaction'` or absent, a step is malformed (duplicate or empty `id`, empty `digest`, unknown `phase`, `scope` other than `'schema'`, a timeout that is not a whole number of milliseconds from 1 to 2147483647, or a missing `inspect` or `apply`), `owns` is malformed, duplicated, undeclared, in the wrong phase, reserves a foreign-key unique key, or runs a CHECK owner before another column-type owner for the same table, or `externalIndexes` is malformed, duplicated, names an undeclared table, or names a declared index. The same refusal covers invalid [column permissions](#removing-a-column) and invalid `requireAdoptionController` values. That option accepts `true` with `initialize: 'never'` or no explicit initialization. |
+| `invalid-options` | The options object has an own key, enumerable or not, outside `mode`, `initialize`, `externalIndexes`, `allowDropColumns`, `allowEventTriggers`, `requireAdoptionController`, `steps` and `existingTableIndexes` (for example `schema`, `dbCasing` or a misspelled `stepz`; the target schema and casing come from the physical model), or `mode` is not `'apply'`, `'check'` or absent, `initialize` is not `'never'`, `'pristine'`, `'adopt-existing'` or absent, `existingTableIndexes` is not `'refuse'`, `'build-in-transaction'` or absent, a step is malformed (duplicate or empty `id`, empty `digest`, unknown `phase`, `scope` other than `'schema'`, a timeout that is not a whole number of milliseconds from 1 to 2147483647, or a missing `inspect` or `apply`), `owns` is malformed, duplicated, undeclared, in the wrong phase, reserves a foreign-key unique key, or runs a CHECK owner before another column-type owner for the same table, or `externalIndexes` is malformed, duplicated, names an undeclared table, or names a declared index. The same refusal covers invalid [column removal options](#removing-a-column) and invalid `requireAdoptionController` values. That option accepts `true` with `initialize: 'never'` or no explicit initialization. |
 | `application-step-changed` | A `once` step already recorded under its `id` is declared with another `digest`. Give the changed step a new `id`. |
 | `application-step-failed` | A step's `inspect` or `apply` threw, owned CHECK state rendering failed, an `assert` stayed unhealthy after `apply`, or a step timed out. It names the step and carries the original rendering error as `cause`; failed rendering-scope cleanup destroys the session. During planning only that scope is rolled back and no step ran; during execution the step transaction is rolled back and not recorded. |
 | `ledger-absent` | The schema has no ledger and `initialize` is `'never'`, or the call is a check: pass `initialize`, or run `runPgReinitializePreflight`. |
