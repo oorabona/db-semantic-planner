@@ -1375,7 +1375,7 @@ export function compileBatchUpdate(
 
 	const matchColumnSet = new Set(matchColumns);
 	const prepare = mutationValuePreparer(deps, intent.table, 'update');
-	const serializedArrays = new Map<number, Set<number>>();
+	const serializedArrays = new Map<number, Uint8Array>();
 	// Build the row-major values matrix: each cell is read once, checked, and
 	// that same value is transposed. A bare array in a json assignment column
 	// is transposed as its JSON text (#1135, D3).
@@ -1402,10 +1402,11 @@ export function compileBatchUpdate(
 			) {
 				let positions = serializedArrays.get(columnIndex);
 				if (positions === undefined) {
-					positions = new Set();
+					positions = new Uint8Array(Math.ceil(intent.updates.length / 8));
 					serializedArrays.set(columnIndex, positions);
 				}
-				positions.add(index);
+				const offset = index >>> 3;
+				positions[offset] = positions[offset]! | (0x80 >>> (index & 7));
 			}
 			return cell ?? null;
 		}),

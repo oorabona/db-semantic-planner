@@ -574,7 +574,8 @@ export interface BatchUpdateConfig {
 	allColumns: SqlIdentifier[];
 	/** Column-major arrays: [[match_vals...], [update_vals...], ...] */
 	columnArrays: unknown[][];
-	serializedArrays?: ReadonlyMap<number, ReadonlySet<number>>;
+	/** MSB-first row positions serialized from JavaScript arrays, by column. */
+	serializedArrays?: ReadonlyMap<number, Uint8Array>;
 	duplicateMatchCheck?: true;
 	/** Optional scalar SET assignments applied to all rows */
 	scalarSet?: { column: SqlIdentifier; value: unknown }[];

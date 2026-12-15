@@ -20,10 +20,11 @@ import { queryLocal, type SqlIdentifier } from '../sql-identifier.js';
 /** Use destination inference only when a column contains authored JSON text. */
 export function authoredJsonPositions(
 	values: readonly unknown[],
-	serializedArrays: ReadonlySet<number> | undefined,
+	serializedArrays: Uint8Array | undefined,
 ): { generatedMask?: string } | undefined {
 	const isAuthored = (cell: unknown, index: number) =>
-		typeof cell === 'string' && !serializedArrays?.has(index);
+		typeof cell === 'string' &&
+		((serializedArrays?.[index >>> 3] ?? 0) & (0x80 >>> (index & 7))) === 0;
 	if (!values.some(isAuthored)) return undefined;
 	let mask: Buffer | undefined;
 	for (const [index, cell] of values.entries()) {
@@ -40,11 +41,15 @@ export function authoredJsonPositions(
 function reserveOpaqueIdentifiers(sql: string, used: Set<string>): void {
 	for (const [word] of sql.toLowerCase().matchAll(/[a-z_][a-z0-9_]*/g))
 		used.add(word);
-	for (const [, body] of sql.matchAll(/\bU&"((?:""|[^"])*)"/gi)) {
-		// A generated name fits within PostgreSQL's 63-byte identifier limit.
-		// Examining the first 8 input characters per byte covers either escape
-		// form, even when the fragment uses a custom UESCAPE delimiter.
-		const prefix = body!.slice(0, 63 * 8);
+	for (const opener of sql.matchAll(/\bU&"/gi)) {
+		// Inspect each opener independently so a marker in a literal or comment
+		// cannot consume the opening quote of a later identifier. Allow up to
+		// eight characters per identifier byte, plus the closing quote.
+		const start = opener.index + opener[0].length;
+		const prefix = /^((?:""|[^"])*)"/.exec(
+			sql.slice(start, start + 63 * 8 + 1),
+		)?.[1];
+		if (prefix === undefined) continue;
 		const delimiters = new Set(
 			Array.from(
 				prefix.matchAll(
@@ -286,13 +291,20 @@ export function jsonArraySource(
 			const jsonAssignment =
 				generatedMask === undefined
 					? raw
-					: ifElse(
-							orExpr(
-								isNull,
-								pgEqual(text, stringConstNode('null')),
-								authoredPosition(generatedMask, sqlColumnRef(ordinal, input)),
-							),
-							raw,
+					: choose(
+							[
+								[
+									orExpr(
+										isNull,
+										authoredPosition(
+											generatedMask,
+											sqlColumnRef(ordinal, input),
+										),
+									),
+									raw,
+								],
+								[pgEqual(text, stringConstNode('null')), raw],
+							],
 							populate(
 								'jsonb',
 								funcCall(
