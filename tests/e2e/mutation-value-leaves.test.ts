@@ -775,6 +775,7 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 			['dbsp_value1', 'target'],
 			[String.raw`U&"dbsp\005fvalue1"`, 'target'],
 			[`U&"dbsp!005fvalue1" UESCAPE '!'`, 'target'],
+			[`U&"dbsp__value1" UESCAPE '_'`, 'target'],
 			[String.raw`concat($$U&"$$, U&"dbsp\005fvalue1")`, 'U&"target'],
 		] as const) {
 			const nested = writer

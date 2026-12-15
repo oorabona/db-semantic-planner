@@ -53,7 +53,7 @@ function reserveOpaqueIdentifiers(sql: string, used: Set<string>): void {
 		const delimiters = new Set(
 			Array.from(
 				prefix.matchAll(
-					/([^0-9a-fA-F\s'"+])(?=\+[0-9a-fA-F]{6}|[0-9a-fA-F]{4})/g,
+					/([^0-9a-fA-F\s'"+])(?=\1|\+[0-9a-fA-F]{6}|[0-9a-fA-F]{4})/g,
 				),
 				([, delimiter]) => delimiter!,
 			),
