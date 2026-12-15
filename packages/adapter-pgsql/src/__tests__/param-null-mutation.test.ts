@@ -65,8 +65,8 @@ describe('explicit null mutation parameters (#891)', () => {
 		},
 	);
 	it('param() never reclassifies its content as an expression or SQL', () => {
-		// ADR 0011 delivery 4: a sql() marker inside param() is data (carried by unnest);
-		// a literal() inside param() is a bound object (a class instance takes VALUES).
+		// The SQL marker is plain data. An ExpressionRef is a class instance
+		// subject to the same JSON assignment check as any other bound object.
 		const marker = sql('now()');
 		const rows = [
 			{ id: 1, j: param(marker) as never },
@@ -86,16 +86,33 @@ describe('explicit null mutation parameters (#891)', () => {
 		]);
 		const five = literal(5);
 		for (const options of [undefined, { batchThreshold: 0 }]) {
+			expect(() =>
+				orm
+					.insert('t')
+					.values({ id: 1, j: param(five) as never })
+					.dump(options),
+			).toThrow("column 'j' requires JSON data");
+			const document = { intent: five.intent };
 			const bound = orm
 				.insert('t')
 				.values([
-					{ id: 1, j: param(five) as never },
-					{ id: 2, j: param(five) as never },
+					{ id: 1, j: param(document) as never },
+					{ id: 2, j: param(document) as never },
 				])
 				.dump(options);
-			expect(bound.sql).toBe('INSERT INTO t (id, j) VALUES ($1, $2), ($3, $4)');
-			expect(bound.parameters[1]).toBe(five);
-			expect(bound.parameters[3]).toBe(five);
+			expect(bound.sql).toBe(
+				options === undefined
+					? 'INSERT INTO t (id, j) VALUES ($1, $2), ($3, $4)'
+					: 'INSERT INTO t (id, j) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS jsonb[])) AS j',
+			);
+			expect(bound.parameters).toEqual(
+				options === undefined
+					? [1, document, 2, document]
+					: [
+							[1, 2],
+							[document, document],
+						],
+			);
 		}
 	});
 	it('upsert preserves bare undefined as NULL through the ORM', () => {

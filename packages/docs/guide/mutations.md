@@ -332,10 +332,11 @@ also applies to explicit conflict SET assignments when the insert uses
 carrier checks.
 
 For an ordinary PostgreSQL JSON assignment, `values()`, `set()` and
-`doUpdate()` refuse a class instance such as a `Set` or `Map` without
-a serializer. This uses the same JSON column definition as below and
-also checks the value inside an explicit `param()`. Plain documents and
-values with `toJSON` or `toPostgres` keep their usual representation.
+`doUpdate()` refuse a non-plain object such as a `Set` or `Map` without
+a serializer when the compiler can inspect the object without triggering
+a Proxy trap. This uses the same JSON column definition as below and also
+checks the value inside an explicit `param()`. Plain documents and values
+with `toJSON` or `toPostgres` keep their usual representation.
 Convert a collection to JSON data before passing explicit JSON text,
 for example `JSON.stringify([...collection])`, or define a `toJSON`
 method. The compiler names the column before submitting the statement,
@@ -347,7 +348,8 @@ including when a `BEFORE` trigger would rewrite the value or
 A JavaScript array written to a json column is bound as the text `JSON.stringify(value)` returns, bare or in
 `param()`, in `values()`, `set()`, `doUpdate()`, batch inserts and upserts, `batchSet().set()` and NQL tag mutations;
 a `batchSet()` row cell takes a bare array only (a `param()` cell is refused, as every expression cell is). A json column here is one whose logical type is `json` or `jsonb` and whose
-declared type is the catalog type: no `dbType`, or `json`/`jsonb` (unquoted, any case, optionally in `pg_catalog`). So
+declared type is the catalog type: no `dbType`, or `json`/`jsonb`, optionally in `pg_catalog`. Unquoted names ignore
+case. Quoted names must match the catalog spelling exactly. So
 `[]` is stored as `[]` and `[1, 2]` as `[1, 2]`. In ordinary mutations, `undefined`, `NaN` and `Infinity` elements become
 `null` and a `Date` its ISO string, as `JSON.stringify` does; an NQL interpolation keeps NQL's parameter checks, which
 refuse `undefined` and non-finite numbers at the top level and inside nested arrays. A string is bound as given (jsonb

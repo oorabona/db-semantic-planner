@@ -472,6 +472,9 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 		});
 		class Doc {
 			a = 1;
+			toJSON() {
+				return { a: this.a };
+			}
 		}
 		const doc = new Doc();
 		const instance = insert(

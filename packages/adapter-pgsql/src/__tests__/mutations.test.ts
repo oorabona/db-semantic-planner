@@ -2657,14 +2657,14 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 				isAmbiguous: () => ({ ambiguous: false }),
 			} as unknown as ModelIR;
 		};
-		const insertParams = (column: Column) => {
+		const insertParams = (column: Column, value: unknown = [1, 2]) => {
 			const model = modelWith(column);
 			return createOrm({
 				model,
 				adapter: createPgCompileOnlyAdapter({ model }),
 			})
 				.insert('d' as never)
-				.values({ k: 1, v: [1, 2] } as never)
+				.values({ k: 1, v: value } as never)
 				.dump().parameters;
 		};
 
@@ -2742,6 +2742,25 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 				);
 		});
 
+		it('checks scalar objects only for logical JSON columns with a catalog JSON type', () => {
+			const collection = new Set([1, 2]);
+			expect(() =>
+				insertParams(
+					{ type: 'jsonb', originalDbType: '"pg_catalog"."jsonb"' },
+					collection,
+				),
+			).toThrow("column 'v' requires JSON data");
+			expect(
+				insertParams(
+					{ type: 'jsonb', originalDbType: 'app.document' },
+					collection,
+				),
+			).toEqual([1, collection]);
+			expect(
+				insertParams({ type: 'text', originalDbType: 'jsonb' }, collection),
+			).toEqual([1, collection]);
+		});
+
 		it('resolves the column by its logical name', () => {
 			const casing = schemaFn({
 				events: {
@@ -2749,14 +2768,15 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 					eventData: { type: 'jsonb', nullable: true },
 				},
 			});
-			expect(
-				createOrm({
+			const writer = createOrm({
+				model: casing.model,
+				adapter: createPgCompileOnlyAdapter({
 					model: casing.model,
-					adapter: createPgCompileOnlyAdapter({
-						model: casing.model,
-						dbCasing: 'snake_case',
-					}),
-				})
+					dbCasing: 'snake_case',
+				}),
+			});
+			expect(
+				writer
 					.insert('events')
 					.values({ id: 1, eventData: [1, 2] } as never)
 					.dump(),
@@ -2764,6 +2784,14 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 				sql: 'INSERT INTO events (id, event_data) VALUES ($1, $2)',
 				parameters: [1, '[1,2]'],
 			});
+			expect(() =>
+				writer
+					.insert('events')
+					.values({ id: 1, eventData: new Set([1, 2]) } as never)
+					.dump(),
+			).toThrow(
+				"column 'eventData' requires JSON data. Convert the value to JSON data before using JSON.stringify, or define a toJSON method",
+			);
 		});
 	});
 });
