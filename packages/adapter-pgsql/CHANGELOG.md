@@ -1,5 +1,12 @@
 # Changelog
 
+## [12.0.1](https://github.com/oorabona/db-semantic-planner/compare/adapter-pgsql-v12.0.0...adapter-pgsql-v12.0.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **adapter-pgsql:** Accept named event triggers for column removal ([0defb9d](https://github.com/oorabona/db-semantic-planner/commit/0defb9da715d16c7f12c3b74b9ebd3c069af507c))
+
 ## [12.0.0](https://github.com/oorabona/db-semantic-planner/compare/adapter-pgsql-v11.1.1...adapter-pgsql-v12.0.0) (2026-12-15)
 
 
