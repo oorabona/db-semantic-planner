@@ -891,7 +891,7 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 			}
 			const taggedWrites = [...observers.values()].flatMap((query) =>
 				query.mock.calls
-					.map(([body]) => body)
+					.map(([body]): string | { text: string } => body)
 					.filter((body) =>
 						(typeof body === 'string' ? body : (body?.text ?? '')).startsWith(
 							`INSERT INTO ${scope}.docs`,
