@@ -90,11 +90,10 @@ import {
 	batchTransportType,
 	canonicalDbTypeParts,
 	dbTypeCastTarget,
-	isPgSerialPseudoType,
 	nonCommaDelimiterType,
-	normalizeIdentifierForComparison,
 	quoteTypeIdentifier,
 	renderColumnDbType,
+	serialTransportType,
 	splitDbType,
 	splitQualifiedIdentifier,
 	validateDbType,
@@ -2589,22 +2588,6 @@ function declaresArrayForMatchInput(declared: string): boolean {
 	if (qualified && identifierText(qualified.schema) !== 'pg_catalog')
 		return false;
 	return hasCatalogArrayTypeName(identifierText(qualified?.name ?? base));
-}
-
-const SERIAL_TRANSPORT_TYPES = new Map([
-	['smallserial', 'pg_catalog.int2'],
-	['serial2', 'pg_catalog.int2'],
-	['serial', 'pg_catalog.int4'],
-	['serial4', 'pg_catalog.int4'],
-	['bigserial', 'pg_catalog.int8'],
-	['serial8', 'pg_catalog.int8'],
-]);
-
-function serialTransportType(declaration: string): string | undefined {
-	if (!isPgSerialPseudoType(declaration)) return undefined;
-	return SERIAL_TRANSPORT_TYPES.get(
-		normalizeIdentifierForComparison(splitDbType(declaration).base),
-	);
 }
 
 function compileMatchInput(

@@ -52,7 +52,7 @@ import {
 	type SimplifiedPlanReport,
 } from './compiler.js';
 import { requireParameterType, stripArraySuffix } from './compiler-utils.js';
-import { validateDbType } from './db-type.js';
+import { serialTransportType, validateDbType } from './db-type.js';
 import { declaredColumnName } from './declared-name-resolver.js';
 import { type CompilerContext, createCompilerState } from './handlers/types.js';
 import { resolveIncludePayloadShapes } from './include-payload-shape.js';
@@ -154,6 +154,11 @@ function deduplicateRootProjection(
 	};
 }
 
+function batchValuesElementType(declaration: string): string {
+	const element = stripArraySuffix(declaration).trimEnd();
+	return serialTransportType(element) ?? element;
+}
+
 /** Establish the output authority of an unnest() range at the point it enters. */
 function batchValuesBinding(
 	alias: string,
@@ -178,7 +183,7 @@ function batchValuesBinding(
 							kind: 'expression',
 							reason: 'BatchValues output',
 							...(declaration && {
-								declaredType: stripArraySuffix(declaration).trimEnd(),
+								declaredType: batchValuesElementType(declaration),
 							}),
 						},
 						shape: { kind: 'scalar', cardinality: 'one' },
@@ -289,7 +294,7 @@ function buildBatchValuesRangeFn(
 		const colArray: unknown[] = (bv.data[i] as unknown[]) ?? [];
 		const type = requireParameterType('batchValues', col, bv.types?.[i]);
 		assertSafeTypeName(type, i);
-		const pgBaseType = stripArraySuffix(type).trimEnd();
+		const pgBaseType = batchValuesElementType(type);
 
 		// A JavaScript array cell of a declared json/jsonb column is one JSON
 		// value: bind its JSON text in a new array, the caller's arrays are

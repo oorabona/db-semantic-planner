@@ -56,7 +56,11 @@ import {
 import { guardColumnArrayNulls } from './column-array-null-guard.js';
 import { buildCustomFnFilter } from './compiler.js';
 import { requireParameterType, stripArraySuffix } from './compiler-utils.js';
-import { nonCommaDelimiterType, validateDbType } from './db-type.js';
+import {
+	nonCommaDelimiterType,
+	serialTransportType,
+	validateDbType,
+} from './db-type.js';
 import { deparseQuoted } from './deparse.js';
 import type { CompilerContext } from './handlers/index.js';
 import { createCompilerState } from './handlers/index.js';
@@ -1079,7 +1083,8 @@ function buildUnnestCte(
 			col,
 			cte.types && Object.hasOwn(cte.types, col) ? cte.types[col] : undefined,
 		);
-		const pgBaseType = stripArraySuffix(validateDbType(type)).trimEnd();
+		const element = stripArraySuffix(validateDbType(type)).trimEnd();
+		const pgBaseType = serialTransportType(element) ?? element;
 		const colArray = cte.columns[col];
 		if (!Array.isArray(colArray))
 			throw new Error(`${operation}: column '${col}' must be an array.`);

@@ -895,11 +895,17 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 		},
 	);
 
-	it('refuses an incomplete composite assertion before execution', async () => {
+	it('refuses incomplete or incompatible composite assertions before execution', async () => {
 		await withFixture(async (_, client) => {
 			const adapter = createPgAdapter(client, { borrowedClient: true });
 			const execute = vi.spyOn(adapter, 'execute');
-			for (const dbType of [undefined, 'pg_enum', 'pg_catalog.pg_enum[]']) {
+			for (const dbType of [
+				undefined,
+				'pg_enum',
+				'pg_catalog.pg_enum[]',
+				'pg_catalog.int4',
+				'pg_catalog.pg_enum(4)',
+			]) {
 				const declared = schema({
 					probe_items: {
 						id,
@@ -910,14 +916,18 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 						},
 					},
 				});
-				const invalid = createOrm({ schema: declared, adapter })
+				const selected = createOrm({ schema: declared, adapter })
 					.select('probe_items')
-					.columns(['id'])
-					.where(any('tags', ['exact']));
-				await expect.soft(invalid.all()).rejects.toMatchObject({
-					name: 'InvalidOperationError',
-					operation: 'comparison',
-				});
+					.columns(['id']);
+				for (const where of [
+					any('tags', ['exact']),
+					eq('tags', param(['exact'])),
+				]) {
+					await expect.soft(selected.where(where).all()).rejects.toMatchObject({
+						name: 'InvalidOperationError',
+						operation: 'comparison',
+					});
+				}
 			}
 			expect(execute).not.toHaveBeenCalled();
 		});
@@ -1262,6 +1272,55 @@ insert into probe_destination from snapshot | select id`;
 		});
 	});
 
+	it('reads serial declarations using their PostgreSQL integer storage widths', async () => {
+		await withFixture(async (orm) => {
+			const data = { id: [1], small: [31000], large: [3000000000] };
+			const batch = batchValues(
+				[data.id, data.small, data.large],
+				['id', 'small', 'large'],
+				['serial', 'smallserial', 'bigserial'],
+			);
+			const projection =
+				'SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.int2[])) AS small, pg_catalog.unnest(CAST($3 AS pg_catalog.int8[])) AS large';
+			const params = [[1], [31000], [3000000000]];
+			const rows = [{ id: 1, small: 31000, large: '3000000000' }];
+			for (const [query, sql, expected] of [
+				[
+					orm
+						.withCte('cells')
+						.fromUnnest(data, {
+							id: 'serial',
+							small: 'smallserial',
+							large: 'bigserial',
+						})
+						.query((db) =>
+							db.select('cells').columns(['id', 'small', 'large']),
+						),
+					`WITH cells AS (SELECT t.id AS id, t.small AS small, t.large AS large FROM (${projection}) AS t) SELECT cells.id, cells.small, cells.large FROM cells`,
+					rows,
+				],
+				[
+					orm.from(batch).columns(['id', 'small', 'large']),
+					`SELECT batch.id, batch.small, batch.large FROM (${projection}) AS batch`,
+					rows,
+				],
+				[
+					orm
+						.select('probe_items')
+						.join(batch, { on: eq('probe_items.id', exprRef('batch.id')) })
+						.columns(['id']),
+					`SELECT probe_items.id FROM probe_items JOIN (${projection}) AS batch ON probe_items.id = batch.id`,
+					[{ id: 1 }],
+				],
+			] as const) {
+				expect
+					.soft([query.dump().sql, query.dump().params])
+					.toStrictEqual([sql, params]);
+				await expect.soft(query.all()).resolves.toStrictEqual(expected);
+			}
+		});
+	});
+
 	it('refuses missing or nontransportable CTE declarations before writing', async () => {
 		await withFixture(async (_, client) => {
 			const adapter = createPgAdapter(client, { borrowedClient: true });
@@ -1398,6 +1457,50 @@ insert into probe_destination from snapshot | select id`;
 					.where(inArray('amount', [0.1]))
 					.all(),
 			).resolves.toStrictEqual([{ id: 1 }]);
+		});
+	});
+
+	it('matches padded character keys with PostgreSQL character equality', async () => {
+		await withFixture(async (_, client) => {
+			await client.query(`
+				CREATE TEMP TABLE probe_quantity (code char(4) PRIMARY KEY, qty integer);
+				INSERT INTO probe_quantity VALUES ('A', 1);
+			`);
+			const orm = createOrm({
+				schema: schema({
+					probe_quantity: {
+						code: { type: 'text', dbType: 'char(4)', primaryKey: true },
+						qty: 'integer',
+					},
+				}),
+				adapter: createPgAdapter(client, { borrowedClient: true }),
+			});
+			const update = orm.update('probe_quantity');
+			const read = () =>
+				orm
+					.select('probe_quantity')
+					.columns([cast('code', 'text').as('code'), 'qty'])
+					.all();
+			const single = update.set({ qty: 11 }).where(eq('code', 'A '));
+			expect
+				.soft([single.dump().sql, single.dump().parameters])
+				.toStrictEqual([
+					'UPDATE probe_quantity SET qty = $1 WHERE probe_quantity.code = $2',
+					[11, 'A '],
+				]);
+			await single.execute();
+			await expect
+				.soft(read())
+				.resolves.toStrictEqual([{ code: 'A', qty: 11 }]);
+			const batch = update.batchSet('code', [{ code: 'A ', qty: 22 }]);
+			expect
+				.soft([batch.dump().sql, batch.dump().parameters])
+				.toStrictEqual([
+					'UPDATE probe_quantity SET qty = t.qty FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.bpchar[])) AS code, pg_catalog.unnest(CAST($2 AS int4[])) AS qty) AS t WHERE probe_quantity.code = t.code',
+					[['A '], [22]],
+				]);
+			await batch.execute();
+			await expect(read()).resolves.toStrictEqual([{ code: 'A', qty: 22 }]);
 		});
 	});
 

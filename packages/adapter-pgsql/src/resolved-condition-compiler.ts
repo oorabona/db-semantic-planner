@@ -317,8 +317,16 @@ function comparisonType(
 	if (declared === undefined && !provenComposite) return undefined;
 	const { base, isArray, modifier } = splitDbType(declared ?? '');
 	const qualified = splitQualifiedIdentifier(base);
+	const schema =
+		qualified && normalizeIdentifierForComparison(qualified.schema);
+	const name = normalizeIdentifierForComparison(qualified?.name ?? base);
+	const builtin =
+		isPgBuiltInTypeName(base) ||
+		(schema === 'pg_catalog' &&
+			name === name.toLowerCase() &&
+			(isPgBuiltInTypeName(name) || hasCatalogArrayTypeName(name)));
 	if (provenComposite) {
-		if (!declared || !qualified || isArray || modifier !== undefined)
+		if (!declared || !qualified || isArray || modifier !== undefined || builtin)
 			throw invalidCompositeDeclaration(operand.column);
 		try {
 			validateDbType(declared);
@@ -333,17 +341,7 @@ function comparisonType(
 		)
 			return { cast: base };
 	}
-	const schema =
-		qualified && normalizeIdentifierForComparison(qualified.schema);
-	const name = normalizeIdentifierForComparison(qualified?.name ?? base);
-	if (
-		isArray ||
-		col?.type === 'uuid' ||
-		isPgBuiltInTypeName(base) ||
-		(schema === 'pg_catalog' &&
-			(isPgBuiltInTypeName(name) || hasCatalogArrayTypeName(name)))
-	)
-		return undefined;
+	if (isArray || col?.type === 'uuid' || builtin) return undefined;
 	const enumType = ctx.model?.enums?.get(name);
 	const originalSchema = col?.originalDbTypeSchema ?? (schema || undefined);
 	if (enumType !== undefined && enumType.schema === originalSchema)
@@ -359,17 +357,22 @@ function invalidCompositeDeclaration(column: string): InvalidOperationError {
 }
 
 function comparisonParamRef(
-	index: number,
+	param: Node,
+	value: unknown,
 	left: ResolvedLeftOperand | undefined,
 	ctx: CompilerContext,
 	state: CompilerState,
 ): Node {
-	if (left === undefined || left.kind === 'aggregate')
-		return createParamRef(index);
+	if (left === undefined || !('ParamRef' in param)) return param;
 	const type = comparisonType(left, ctx, state);
-	return type === undefined
-		? createParamRef(index)
-		: comparisonParameter(column(left, ctx), index, type);
+	const nativeArrayType = Array.isArray(value)
+		? leftType(left, ctx, state)
+		: undefined;
+	if (nativeArrayType !== undefined && isKnownNativeArrayType(nativeArrayType))
+		return guardInferredArrayValue(value, param, nativeArrayType, 'comparison');
+	return type === undefined || left.kind === 'aggregate'
+		? param
+		: comparisonParameter(column(left, ctx), param.ParamRef.number!, type);
 }
 
 function resolvedKnownArrayType(
@@ -493,25 +496,13 @@ function parameter(
 	left?: ResolvedLeftOperand,
 	force = false,
 ): Node {
-	const nativeArrayType =
-		left !== undefined && Array.isArray(p.value)
-			? leftType(left, ctx, state)
-			: undefined;
 	// A resolved parameter's value is data: no parameter syntax is read in it.
 	if (!p.bound && !force && (p.value === null || p.value === undefined))
 		return nullConstNode();
 	const index = ++state.paramIndex;
 	recordTemplateParameter(p.value, state.parameters.length);
 	state.parameters.push(p.value);
-	const param = createParamRef(index);
-	if (nativeArrayType !== undefined && isKnownNativeArrayType(nativeArrayType))
-		return guardInferredArrayValue(
-			p.value,
-			param,
-			nativeArrayType,
-			'comparison',
-		);
-	return comparisonParamRef(index, left, ctx, state);
+	return comparisonParamRef(createParamRef(index), p.value, left, ctx, state);
 }
 function rhs(
 	value: ResolvedRhs,
@@ -522,23 +513,10 @@ function rhs(
 	if ('range' in value && 'column' in value) return column(value, ctx);
 	if (value.kind === 'parameter' && 'cast' in value)
 		return parameter(value, ctx, state, left);
-	const nativeArrayType =
-		value.kind === 'parameter' &&
-		Array.isArray(value.value) &&
-		left !== undefined
-			? leftType(left, ctx, state)
-			: undefined;
 	const compiled = compileResolvedExpressionUnchecked(value, ctx, state);
-	if (value.kind !== 'parameter' || !('ParamRef' in compiled)) return compiled;
-	return nativeArrayType !== undefined &&
-		isKnownNativeArrayType(nativeArrayType)
-		? guardInferredArrayValue(
-				value.value,
-				compiled,
-				nativeArrayType,
-				'comparison',
-			)
-		: comparisonParamRef(compiled.ParamRef.number!, left, ctx, state);
+	return value.kind === 'parameter'
+		? comparisonParamRef(compiled, value.value, left, ctx, state)
+		: compiled;
 }
 function comparison(
 	operator: string,

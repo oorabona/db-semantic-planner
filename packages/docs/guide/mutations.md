@@ -781,6 +781,12 @@ For narrow integer columns, every member of an inferred array must fit the
 column's PostgreSQL type. Filter out invalid members or write a comparison
 with a wider, explicitly chosen type.
 
+For columns declared as `char(n)`, PostgreSQL ignores trailing spaces when
+matching JavaScript strings. Pass `{ duplicateMatchCheck: true }` to `batchSet`
+to reject a batch with multiple keys that match the same row. To make trailing
+spaces in the input significant, cast the column and the operand to `text` in
+an ordinary update.
+
 ## Safety Rules
 
 | Builder | Safety rule |
