@@ -1,5 +1,14 @@
 # Changelog
 
+## [7.0.1](https://github.com/oorabona/db-semantic-planner/compare/cli-v7.0.0...cli-v7.0.1) (2026-12-15)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @dbsp/adapter-pgsql bumped to 12.0.1
+
 ## [7.0.0](https://github.com/oorabona/db-semantic-planner/compare/cli-v6.0.2...cli-v7.0.0) (2026-12-15)
 
 
