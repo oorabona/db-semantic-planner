@@ -1014,6 +1014,8 @@ export async function resolvePgDestructiveOutcome(
 
 export interface PgOutcomeTransactionalRequest extends PgOutcomeClaimRequest {
 	readonly resolution: PgOutcomeResolution;
+	/** Use fresh catalogue snapshots after taking a relation lock. */
+	readonly readCommitted?: true;
 	/** Core has already opened the segment transaction; never nest BEGIN. */
 	readonly transactionOpen?: boolean;
 	/**
@@ -2392,7 +2394,13 @@ async function runPgTransactionalOutcomeOnSession(
 	const ownsTransaction = !request.transactionOpen;
 	try {
 		if (ownsTransaction) {
-			await begin(executor, request.lockTimeoutMs);
+			await begin(
+				executor,
+				request.lockTimeoutMs,
+				request.readCommitted
+					? 'BEGIN ISOLATION LEVEL READ COMMITTED'
+					: undefined,
+			);
 			begun = true;
 		}
 		const lock = await acquirePgLedgerLocks(executor, homesFor(request));

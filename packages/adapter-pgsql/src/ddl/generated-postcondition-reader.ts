@@ -195,6 +195,7 @@ async function readGeneratedV3Postcondition(
 				catalogueIdentity: verified.catalogueIdentity,
 				observed: generatedPayload({
 					kind: verified.kind,
+					verifiedColumnPositions: verified.projection.columnPositions,
 					columns: verified.projection.columns.map((column) => ({
 						name: column.name,
 						type: column.type,

@@ -273,8 +273,9 @@ function tableSession(
 			};
 		}
 		return {
-			rows: rows.map((row) => ({
+			rows: rows.map((row, index) => ({
 				relation_kind: 'r',
+				column_position: index + 1,
 				column_type_schema: 'pg_catalog',
 				column_default: null,
 				generated_sequence_default: String(row.column_default).startsWith(
@@ -1532,6 +1533,7 @@ describe('generated postcondition verifier', () => {
 					{
 						relation_kind: 'r',
 						column_name: 'id',
+						column_position: 1,
 						column_type: 'integer',
 						column_type_schema: 'pg_catalog',
 						is_not_null: true,
@@ -1898,6 +1900,7 @@ describe('generated postcondition verifier', () => {
 							generated_sequence_default: false,
 							collation_name: null,
 							identity_kind: '',
+							column_position: 1,
 						},
 					],
 				};

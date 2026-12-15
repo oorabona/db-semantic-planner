@@ -34,6 +34,8 @@ const PUBLISHED_OPTION_KEYS: {
 	mode: 'mode',
 	initialize: 'initialize',
 	externalIndexes: 'externalIndexes',
+	allowDropColumns: 'allowDropColumns',
+	requireAdoptionController: 'requireAdoptionController',
 	steps: 'steps',
 	existingTableIndexes: 'existingTableIndexes',
 };

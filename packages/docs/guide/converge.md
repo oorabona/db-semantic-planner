@@ -361,12 +361,71 @@ refused with the reason above.
 Converge never plans the removal of an index the comparison accepts: an index the model implies as a
 foreign key's automatic index, or an index that became a constraint's index.
 
+## Removing a column
+
+Remove the column from the model and list its exact physical table and column names in
+`allowDropColumns`. Apply and check accept the same option. An omitted or empty list leaves
+column removals refused as `unsupported-change`.
+
+```typescript
+// doctest: skip — newPhysical is the model without files.dirty_at
+const options = { allowDropColumns: [{ table: 'files', column: 'dirty_at' }] };
+const preview = await convergePg(pool, newPhysical, { ...options, mode: 'check' });
+await convergePg(pool, newPhysical, { ...options, mode: 'apply' });
+```
+
+The ledger must prove the live table and the column's PostgreSQL attribute number. The calling
+role must be the table's recorded controller and have PostgreSQL authority to alter it. The table
+must be standalone and keep at least one user column. Converge refuses separately identifiable
+dependencies, such as a view, an index or an owned sequence, and enabled event triggers that
+could run for the drop. Remove such dependencies in a prior operation. Migrate whole-row
+consumers and replication subscribers that use the old field before applying.
+
+Check lists the removal after the ordinary generated work and the application steps. Apply uses
+the same order, so an `after-generated-ddl` once step can read the old column and populate any
+new columns. Exclude writes to the old field and DDL that could change its identity or meaning
+from verification through the drop. If that exclusion lapses after the once step commits,
+reverify the source and copied values before retrying. A committed once step keeps its record.
+PostgreSQL removes the column and its values from the table's logical schema.
+
+### Re-adopting a table with an older ledger record
+
+If `unmanaged-object` says the table record predates positional proof, verify the live table
+identity, column names and data against the old model as the deployment role. Pause other
+schema management during the recovery. Prepare `oldPhysical` with the old column still
+declared and mark only the target table `adopt: true`. Keep the old comparison options,
+including any external indexes or application-owned surfaces.
+
+1. Preview the old model with the options below and confirm there is no unrelated work.
+2. Release the target table's existing managed address with `releasePgManagedAddress` or
+   `dbsp release`.
+3. Rerun the preview. The only generated step should be adoption of the target table.
+   Verify any application work is safe and check for unrelated index maintenance.
+4. Apply the guarded old model. Confirm the ledger records the new position proof and the
+   deployment role, then preview and apply the new model using `allowDropColumns`.
+
+```typescript
+// doctest: skip — oldPhysical and oldOptions describe the verified deployment
+const recovery = {
+  ...oldOptions,
+  requireAdoptionController: true,
+  initialize: 'never',
+} as const;
+await convergePg(pool, oldPhysical, { ...recovery, mode: 'check' });
+// After release and verification of the second preview:
+await convergePg(pool, oldPhysical, { ...recovery, mode: 'apply' });
+```
+
+If another role claims the table between preview and apply, the guarded call refuses
+`adoption-refused` before running any step. If recovery is interrupted, check the ledger
+and live identity before resuming the release or re-adoption.
+
 ## Results
 
 | `result.kind` | Meaning |
 |---|---|
 | `no-drift` | Nothing to apply for the declared tables, sequences and enums, every `once` [application step](#application-steps) recorded, and every `assert` healthy. It describes the plan: index re-records, if any, are reported separately in `ledgerMaintenance`. |
-| `applied` | Every planned step committed; `applied` lists their change kinds (`adopt_table`, `adopt_sequence` and `adopt_index` for adoptions, `drop_index` for a removal), followed by `application-step:<id>` for each application step that recorded a run. It names no re-record. |
+| `applied` | Every planned step committed. `applied` lists the ordinary generated and adoption change kinds, followed by `application-step:<id>` for each application step that recorded a run and then a `drop_column` entry for each opted-in removal. It names no re-record. |
 | `partially-applied` | The steps in `completedStepKeys` committed; those in `notStartedStepKeys` did not commit (a step whose transaction rolled back is listed there too). `detail` says why. Both lists cover generated and adoption steps only, not re-records: `before-generated-ddl` application steps that already ran stay committed and are not listed. |
 | `transport-ambiguous` | The connection was lost while a COMMIT was in flight. The next call observes whichever state PostgreSQL holds. |
 
