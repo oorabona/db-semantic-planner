@@ -12440,7 +12440,7 @@ copied | select copiedId`
 copied | select id`;
 			const expectedStepSql =
 				operation === 'insert'
-					? `INSERT INTO ${SCHEMA}.archive3 (id, title, score) SELECT ${SCHEMA}.src3.id AS id, ${SCHEMA}.src3.title AS title, ${SCHEMA}.src3.score AS score FROM ${SCHEMA}.src3 WHERE src3.score = $1 RETURNING archive3.id AS "copiedId"`
+					? `INSERT INTO ${SCHEMA}.archive3 (id, title, score) SELECT id AS id, title AS title, score AS score FROM ${SCHEMA}.src3 WHERE src3.score = $1 RETURNING archive3.id AS "copiedId"`
 					: `INSERT INTO ${SCHEMA}.archive3 (id, title, score) SELECT ${SCHEMA}.src3.id AS id, ${SCHEMA}.src3.title AS title, ${SCHEMA}.src3.score AS score FROM ${SCHEMA}.src3 WHERE src3.score = $1 ON CONFLICT (id) DO UPDATE SET title = excluded.title, score = excluded.score RETURNING archive3.id AS id`;
 			expect.soft(program.dump().sequence?.[0]).toStrictEqual({
 				kind: 'mutation',
@@ -12795,13 +12795,13 @@ copied | select id`;
 		it.each([
 			{
 				recursive: false,
-				sql: 'WITH written AS (INSERT INTO audit (id, score) SELECT source_rows.id AS id, source_rows.score AS score FROM source_rows WHERE source_rows.score = $1 RETURNING audit.id AS id), __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts), copied AS (INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING narrow.id AS id), walk AS (SELECT posts.id FROM posts) SELECT written.id FROM written',
+				sql: 'WITH written AS (INSERT INTO audit (id, score) SELECT id AS id, score AS score FROM source_rows WHERE source_rows.score = $1 RETURNING audit.id AS id), __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts), copied AS (INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING narrow.id AS id), walk AS (SELECT posts.id FROM posts) SELECT written.id FROM written',
 				parameters: [0],
 				rows: [{ id: 8, score: 0 }],
 			},
 			{
 				recursive: true,
-				sql: 'WITH RECURSIVE written AS (INSERT INTO audit (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING audit.id AS id), __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts), copied AS (INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING narrow.id AS id), walk AS (SELECT posts.id FROM posts UNION SELECT walk.id FROM walk) SELECT written.id FROM written',
+				sql: 'WITH RECURSIVE written AS (INSERT INTO audit (id, score) SELECT id AS id, score AS score FROM __dbsp_write_source_1 RETURNING audit.id AS id), __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts), copied AS (INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING narrow.id AS id), walk AS (SELECT posts.id FROM posts UNION SELECT walk.id FROM walk) SELECT written.id FROM written',
 				parameters: [],
 				rows: [
 					{ id: 1, score: 0 },
@@ -14748,7 +14748,7 @@ insert into bookarch from src where period overlaps [2024-01-16,2024-01-20)`,
 				});
 				const direct = db.nql`insert into destination_data from source_data`;
 				expect.soft(direct.dump()).toMatchObject({
-					sql: 'INSERT INTO destination_data (id, b, a) SELECT source_data.id AS id, source_data.b AS b, source_data.a AS a FROM source_data',
+					sql: 'INSERT INTO destination_data (id, b, a) SELECT id AS id, b AS b, a AS a FROM source_data',
 					parameters: [],
 				});
 				await expect
@@ -14999,7 +14999,7 @@ insert into ghost from narrow`,
 			});
 			const write = db.nql`insert into special_target from special_source`;
 			expect.soft(write.dump()).toMatchObject({
-				sql: 'INSERT INTO special_target (computed, identity_id) SELECT special_source.computed AS computed, special_source.identity_id AS identity_id FROM special_source',
+				sql: 'INSERT INTO special_target (computed, identity_id) SELECT computed AS computed, identity_id AS identity_id FROM special_source',
 				parameters: [],
 			});
 			await write.run();
@@ -15048,7 +15048,7 @@ insert into ghost from narrow`,
 					});
 					const write = db.nql`insert into special_target from narrow`;
 					expect.soft(write.dump()).toMatchObject({
-						sql: 'INSERT INTO special_target (id, score) SELECT narrow.id AS id, narrow.score AS score FROM narrow',
+						sql: 'INSERT INTO special_target (id, score) SELECT id AS id, score AS score FROM narrow',
 						parameters: [],
 					});
 					if (identity === 'byDefault') {
@@ -15104,7 +15104,7 @@ insert into ghost from narrow`,
 				}).withSchema('nql_copy_real');
 				const write = db.nql`insert into camelTarget from camelSource where recordId >= ${1} limit ${1}`;
 				expect.soft(write.dump()).toMatchObject({
-					sql: 'INSERT INTO nql_copy_real.camel_target (record_id, net_total, gross_total) SELECT nql_copy_real.camel_source.record_id AS record_id, nql_copy_real.camel_source.net_total AS net_total, nql_copy_real.camel_source.gross_total AS gross_total FROM nql_copy_real.camel_source WHERE camel_source.gross_total = $1 AND camel_source.record_id >= $2 LIMIT $3',
+					sql: 'INSERT INTO nql_copy_real.camel_target (record_id, net_total, gross_total) SELECT record_id AS record_id, net_total AS net_total, gross_total AS gross_total FROM nql_copy_real.camel_source WHERE camel_source.gross_total = $1 AND camel_source.record_id >= $2 LIMIT $3',
 					parameters: [101, 1, 1],
 				});
 				await write.run();
@@ -15159,7 +15159,7 @@ insert into ghost from narrow`,
 				const write = db.nql`shadow_seed | select id, score as val | bind source_rows
 insert into shadow_sink from sourceRows where id in (source_rows | select id)`;
 				expect.soft(write.dump()).toMatchObject({
-					sql: 'WITH source_rows AS (SELECT shadow_seed.id, shadow_seed.score AS val FROM shadow_seed) INSERT INTO shadow_sink (id, score) SELECT source_rows.id AS id, source_rows.score AS score FROM source_rows WHERE source_rows.id = ANY (SELECT source_rows_subq_0.id FROM source_rows AS source_rows_subq_0)',
+					sql: 'WITH source_rows AS (SELECT shadow_seed.id, shadow_seed.score AS val FROM shadow_seed) INSERT INTO shadow_sink (id, score) SELECT id AS id, score AS score FROM source_rows WHERE source_rows.id = ANY (SELECT source_rows_subq_0.id FROM source_rows AS source_rows_subq_0)',
 					parameters: [],
 				});
 				await expect.soft(write.run()).rejects.toMatchObject({ code: '42703' });
@@ -15173,6 +15173,215 @@ insert into shadow_sink from picked`.run();
 				expect(
 					(await client.query('SELECT id, score FROM shadow_sink')).rows,
 				).toStrictEqual([{ id: 5, score: 23 }]);
+			}));
+
+		it.each([
+			{
+				column: 'row_to_json',
+				type: 'json',
+				sql: 'WITH RECURSIVE written AS (INSERT INTO shadow_sink (id, row_to_json) SELECT id AS id, row_to_json AS row_to_json FROM source_rows RETURNING shadow_sink.id AS id), source_rows AS (SELECT shadow_seed.id FROM shadow_seed UNION SELECT source_rows.id FROM source_rows) SELECT written.id FROM written',
+			},
+			{
+				column: 'source_rows',
+				type: 'text',
+				sql: 'WITH RECURSIVE written AS (INSERT INTO shadow_sink (id, source_rows) SELECT id AS id, source_rows AS source_rows FROM source_rows AS __dbsp_copy_source RETURNING shadow_sink.id AS id), source_rows AS (SELECT shadow_seed.id FROM shadow_seed UNION SELECT source_rows.id FROM source_rows) SELECT written.id FROM written',
+			},
+		] as const)(
+			'direct insert-from refuses missing recursive source column $column',
+			({ column, type, sql }) =>
+				withFixtureClient(async (client) => {
+					await client.query(`
+					CREATE TEMP TABLE shadow_seed (id int4);
+					CREATE TEMP TABLE source_rows (id int4, ${column} ${type});
+					CREATE TEMP TABLE shadow_sink (id int4, ${column} ${type});
+					INSERT INTO shadow_seed VALUES (5)
+				`);
+					const fields = { id, [column]: { type, nullable: true } };
+					const { model } = schema({
+						shadow_seed: { id },
+						source_rows: fields,
+						shadow_sink: fields,
+					});
+					const adapter = createPgAdapter(client, {
+						borrowedClient: true,
+						model,
+					});
+					const read = (from: string): QueryIntent => ({
+						type: 'select',
+						from,
+						select: { type: 'fields', fields: ['id'] },
+					});
+					const compiled = adapter.compile({
+						bindings: new Map([['written', read('shadow_seed')]]),
+						mutationBindings: new Map([
+							[
+								'written',
+								{
+									type: 'insert_from',
+									table: 'shadow_sink',
+									source: 'source_rows',
+									returning: ['id'],
+								},
+							],
+						]),
+						cteQuery: {
+							kind: 'cteQuery',
+							ctes: [
+								{
+									kind: 'rawCte',
+									name: 'source_rows',
+									base: read('shadow_seed'),
+									step: read('source_rows'),
+									unionAll: false,
+								},
+							],
+							query: read('written'),
+						},
+					});
+					expect
+						.soft([compiled.sql, compiled.parameters])
+						.toStrictEqual([sql, []]);
+					await expect
+						.soft(adapter.execute(compiled))
+						.rejects.toMatchObject({ code: '42703' });
+					expect(
+						(await client.query(`SELECT id, ${column} FROM shadow_sink`)).rows,
+					).toStrictEqual([]);
+				}),
+		);
+
+		it('direct insert-from avoids whole-row lookup after a private CTE rename', () =>
+			withFixtureClient(async (client) => {
+				await client.query(`
+					CREATE TEMP TABLE shadow_seed (id int4);
+					CREATE TEMP TABLE source_rows (id int4, __dbsp_write_source_1 text);
+					CREATE TEMP TABLE shadow_sink (id int4, __dbsp_write_source_1 text);
+					INSERT INTO shadow_seed VALUES (5)
+				`);
+				const fields = { id, __dbsp_write_source_1: 'text' } as const;
+				const { model } = schema({
+					...tables,
+					shadow_seed: { id },
+					source_rows: fields,
+					shadow_sink: fields,
+				});
+				const adapter = createPgAdapter(client, {
+					borrowedClient: true,
+					model,
+				});
+				const read = (from: string): QueryIntent => ({
+					type: 'select',
+					from,
+					select: { type: 'fields', fields: ['id'] },
+				});
+				const picked = read('shadow_seed');
+				const compiled = adapter.compile({
+					bindings: new Map([
+						['written', picked],
+						['source_rows', picked],
+						['copied', picked],
+					]),
+					mutationBindings: new Map([
+						[
+							'written',
+							{
+								type: 'insert_from',
+								table: 'shadow_sink',
+								source: 'source_rows',
+								returning: ['id'],
+							},
+						],
+						[
+							'copied',
+							{
+								type: 'insert_from',
+								table: 'narrow',
+								source: 'source_rows',
+								sourceQuery: picked,
+							},
+						],
+					]),
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: [
+							{
+								kind: 'rawCte',
+								name: 'walk',
+								base: picked,
+								step: read('walk'),
+								unionAll: false,
+							},
+						],
+						query: read('written'),
+					},
+				});
+				expect
+					.soft(compiled.sql)
+					.toContain(
+						'SELECT id AS id, __dbsp_write_source_1 AS __dbsp_write_source_1 FROM __dbsp_write_source_1 AS __dbsp_copy_source',
+					);
+				await expect
+					.soft(adapter.execute(compiled))
+					.rejects.toMatchObject({ code: '42703' });
+				expect(
+					(
+						await client.query(
+							'SELECT id, __dbsp_write_source_1 FROM shadow_sink',
+						)
+					).rows,
+				).toStrictEqual([]);
+			}));
+
+		it('direct insert-from reads a source-named column with an aliased filter and correlation', () =>
+			withFixtureClient(async (client) => {
+				await client.query(`
+					CREATE TEMP TABLE matching_seed (id int4);
+					CREATE TEMP TABLE source_rows (id int4, score int4, source_rows text);
+					CREATE TEMP TABLE matching_sink (source_rows text, score int4, id int4);
+					INSERT INTO matching_seed VALUES (5), (6);
+					INSERT INTO source_rows VALUES (5, 1, 'kept'), (6, 0, 'filtered'), (7, 1, 'not correlated')
+				`);
+				const { model } = schema({
+					matching_seed: { id },
+					source_rows: { id, score: 'integer', source_rows: 'text' },
+					matching_sink: { source_rows: 'text', score: 'integer', id },
+				});
+				const adapter = createPgAdapter(client, {
+					borrowedClient: true,
+					model,
+				});
+				const compiled = adapter.compile(
+					{
+						mutation: {
+							type: 'insert_from',
+							table: 'matching_sink',
+							source: 'source_rows',
+							where: rawExists(
+								subquery('matching_seed')
+									.select('id')
+									.where(eq('id', outerRef('source_rows.id'))),
+							),
+						},
+					},
+					{
+						schemaName: 'pg_temp',
+						defaultFilters: { source_rows: eq('score', 1) },
+					},
+				);
+				expect
+					.soft([compiled.sql, compiled.parameters])
+					.toStrictEqual([
+						'INSERT INTO pg_temp.matching_sink (source_rows, score, id) SELECT source_rows AS source_rows, score AS score, id AS id FROM pg_temp.source_rows AS __dbsp_copy_source WHERE __dbsp_copy_source.score = $1 AND EXISTS (SELECT matching_seed_sq.id FROM pg_temp.matching_seed AS matching_seed_sq WHERE matching_seed_sq.id = __dbsp_copy_source.id)',
+						[1],
+					]);
+				await adapter.execute(compiled);
+				expect(
+					(
+						await client.query(
+							'SELECT id, score, source_rows FROM matching_sink',
+						)
+					).rows,
+				).toStrictEqual([{ id: 5, score: 1, source_rows: 'kept' }]);
 			}));
 
 		it('direct insert-from preserves onError translation', () =>
@@ -15256,7 +15465,8 @@ insert into archive from copy_mismatch where id in (first_write)`.run(),
 		});
 
 		it('rejects a target hidden by either a source or a peer binding', async () => {
-			const db = fixtureOrm();
+			const onError = vi.fn<(context: { error: Error }) => undefined>();
+			const db = fixtureOrm({}, createHookManager().onError(onError));
 			for (const write of [
 				db.nql`posts | bind archive
 insert into archive from archive`,
@@ -15264,11 +15474,24 @@ insert into archive from archive`,
 insert into archive from posts where id in (archive | select id)`,
 				db.nql`posts | bind archive
 upsert into archive on id from posts where id in (archive | select id)`,
+				db.nql`posts | select id | bind narrow
+insert into narrow from posts where id in (narrow | select id)`,
 			]) {
-				await expect(write.run()).rejects.toThrow(
-					"Declared table 'archive' emits as 'archive', which is shadowed by bind or CTE 'archive' in scope",
+				const message =
+					/Declared table '(archive|narrow)' emits as '\1', which is shadowed by bind or CTE '\1' in scope/;
+				onError.mockClear();
+				await expect(write.run()).rejects.toThrow(message);
+				expect(onError).toHaveBeenCalledWith(
+					expect.objectContaining({
+						error: expect.objectContaining({
+							message: expect.stringMatching(message),
+						}),
+					}),
 				);
 				expect(await archived()).toStrictEqual([]);
+				expect(
+					(await fixture.query('SELECT id FROM narrow')).rows,
+				).toStrictEqual([]);
 			}
 		});
 	});
@@ -15810,7 +16033,7 @@ upsert into archive3 on id from src3 where id in (ids)`.run();
 			const unfiltered = filtered.withoutDefaultFilters();
 			const reordered = unfiltered.nql`insert into reordered from source_rows`;
 			expect.soft(reordered.dump()).toMatchObject({
-				sql: 'INSERT INTO reordered (score, id, label) SELECT source_rows.score AS score, source_rows.id AS id, source_rows.label AS label FROM source_rows',
+				sql: 'INSERT INTO reordered (score, id, label) SELECT score AS score, id AS id, label AS label FROM source_rows',
 				parameters: [],
 			});
 			await reordered.run();
@@ -15924,7 +16147,7 @@ upsert into sink on id from otherRows where id in (other_rows | select id) | sel
 				defaultFilters: { srcRows: eq('score', 0), otherRows: eq('score', 0) },
 			});
 			expect([compiled.sql, compiled.parameters]).toStrictEqual([
-				'WITH src_rows AS (SELECT seed.id, seed.score FROM seed), other_rows AS (SELECT seed.id, seed.score FROM seed), written AS (INSERT INTO mid (id, score) SELECT src_rows.id AS id, src_rows.score AS score FROM src_rows WHERE src_rows.id = ANY (SELECT src_rows_subq_0.id FROM src_rows AS src_rows_subq_0) RETURNING mid.id AS id, mid.score AS score) INSERT INTO sink (id, score) SELECT other_rows.id AS id, other_rows.score AS score FROM other_rows WHERE other_rows.id = ANY (SELECT other_rows_subq_0.id FROM other_rows AS other_rows_subq_0) ON CONFLICT (id) DO UPDATE SET score = excluded.score RETURNING sink.id AS id, sink.score AS score',
+				'WITH src_rows AS (SELECT seed.id, seed.score FROM seed), other_rows AS (SELECT seed.id, seed.score FROM seed), written AS (INSERT INTO mid (id, score) SELECT id AS id, score AS score FROM src_rows WHERE src_rows.id = ANY (SELECT src_rows_subq_0.id FROM src_rows AS src_rows_subq_0) RETURNING mid.id AS id, mid.score AS score) INSERT INTO sink (id, score) SELECT other_rows.id AS id, other_rows.score AS score FROM other_rows WHERE other_rows.id = ANY (SELECT other_rows_subq_0.id FROM other_rows AS other_rows_subq_0) ON CONFLICT (id) DO UPDATE SET score = excluded.score RETURNING sink.id AS id, sink.score AS score',
 				[],
 			]);
 			const expected = [
@@ -16092,7 +16315,7 @@ mat | select id`,
 		const admitted = adapter.compile(withinLimit, policy);
 		expect(admitted.parameters).toHaveLength(65_535);
 		expect(admitted.sql.slice(0, admitted.sql.indexOf(' WHERE'))).toBe(
-			`INSERT INTO ${SCHEMA}.archive3 (id, title, score) SELECT ${SCHEMA}.src3.id AS id, ${SCHEMA}.src3.title AS title, ${SCHEMA}.src3.score AS score FROM ${SCHEMA}.src3`,
+			`INSERT INTO ${SCHEMA}.archive3 (id, title, score) SELECT id AS id, title AS title, score AS score FROM ${SCHEMA}.src3`,
 		);
 		await pool.query(admitted.sql, [...admitted.parameters]);
 		expect(await stored()).toStrictEqual([kept]);
@@ -16188,7 +16411,7 @@ upsert into sink on id from sourceRows where id > 2 | select id, score`,
 				sql: runtimeOnly.sql,
 				params: runtimeOnly.parameters,
 			}).toStrictEqual({
-				sql: 'WITH source_rows(id, score) AS (SELECT NULL::integer AS id, NULL::integer AS score WHERE false UNION ALL VALUES (CAST($1 AS integer), CAST($2 AS integer))) INSERT INTO sink (id, score) SELECT source_rows.id AS id, source_rows.score AS score FROM source_rows',
+				sql: 'WITH source_rows(id, score) AS (SELECT NULL::integer AS id, NULL::integer AS score WHERE false UNION ALL VALUES (CAST($1 AS integer), CAST($2 AS integer))) INSERT INTO sink (id, score) SELECT id AS id, score AS score FROM source_rows',
 				params: [7, 1],
 			});
 			await client.query(runtimeOnly.sql, [...runtimeOnly.parameters]);
@@ -16206,7 +16429,7 @@ upsert into sink on id from sourceRows where id > 2 | select id, score`,
 				sql: qualified.sql,
 				params: qualified.parameters,
 			}).toStrictEqual({
-				sql: 'WITH source_rows(id, score) AS (SELECT NULL::integer AS id, NULL::integer AS score WHERE false UNION ALL VALUES (CAST($1 AS integer), CAST($2 AS integer))) INSERT INTO pg_temp.sink (id, score) SELECT pg_temp.source_rows.id AS id, pg_temp.source_rows.score AS score FROM pg_temp.source_rows WHERE source_rows.score = $3',
+				sql: 'WITH source_rows(id, score) AS (SELECT NULL::integer AS id, NULL::integer AS score WHERE false UNION ALL VALUES (CAST($1 AS integer), CAST($2 AS integer))) INSERT INTO pg_temp.sink (id, score) SELECT id AS id, score AS score FROM pg_temp.source_rows WHERE source_rows.score = $3',
 				params: [7, 1, 0],
 			});
 			await client.query(qualified.sql, [...qualified.parameters]);
@@ -16229,7 +16452,7 @@ insert into sink from sourceRows where id in (source_rows | select id) | select 
 				defaultFilters,
 			});
 			expect([namesake.sql, namesake.parameters]).toStrictEqual([
-				'WITH source_rows AS (SELECT seed.id, seed.score FROM seed) INSERT INTO sink (id, score) SELECT source_rows.id AS id, source_rows.score AS score FROM source_rows WHERE source_rows.id = ANY (SELECT source_rows_subq_0.id FROM source_rows AS source_rows_subq_0) RETURNING sink.id AS id, sink.score AS score',
+				'WITH source_rows AS (SELECT seed.id, seed.score FROM seed) INSERT INTO sink (id, score) SELECT id AS id, score AS score FROM source_rows WHERE source_rows.id = ANY (SELECT source_rows_subq_0.id FROM source_rows AS source_rows_subq_0) RETURNING sink.id AS id, sink.score AS score',
 				[],
 			]);
 			await client.query(namesake.sql, [...namesake.parameters]);
@@ -16247,7 +16470,7 @@ insert into sink from sourceRows where id in (source_rows | select id) | select 
 				schemaName: 'pg_temp',
 			});
 			expect([physical.sql, physical.parameters]).toStrictEqual([
-				'WITH source_rows AS (SELECT seed.id, seed.score FROM pg_temp.seed) INSERT INTO pg_temp.sink (id, score) SELECT pg_temp.source_rows.id AS id, pg_temp.source_rows.score AS score FROM pg_temp.source_rows WHERE source_rows.score = $1 AND source_rows.id = ANY (SELECT source_rows_subq_0.id FROM source_rows AS source_rows_subq_0) RETURNING sink.id AS id, sink.score AS score',
+				'WITH source_rows AS (SELECT seed.id, seed.score FROM pg_temp.seed) INSERT INTO pg_temp.sink (id, score) SELECT id AS id, score AS score FROM pg_temp.source_rows WHERE source_rows.score = $1 AND source_rows.id = ANY (SELECT source_rows_subq_0.id FROM source_rows AS source_rows_subq_0) RETURNING sink.id AS id, sink.score AS score',
 				[0],
 			]);
 			await client.query(physical.sql, [...physical.parameters]);
@@ -16297,19 +16520,19 @@ written | select id, score`,
 			const variants = [
 				{
 					bundle: leaf('walk', true),
-					sql: 'WITH RECURSIVE seed_rows AS (SELECT seed.id, seed.score FROM seed), written AS (INSERT INTO mid (id, score) SELECT source_rows.id AS id, source_rows.score AS score FROM source_rows WHERE source_rows.score = $1 AND source_rows.id = ANY (SELECT seed_rows_subq_0.id FROM seed_rows AS seed_rows_subq_0) RETURNING mid.id AS id, mid.score AS score), walk AS (SELECT seed.id, seed.score FROM seed UNION SELECT walk.id, walk.score FROM walk) SELECT written.id, written.score FROM written',
+					sql: 'WITH RECURSIVE seed_rows AS (SELECT seed.id, seed.score FROM seed), written AS (INSERT INTO mid (id, score) SELECT id AS id, score AS score FROM source_rows WHERE source_rows.score = $1 AND source_rows.id = ANY (SELECT seed_rows_subq_0.id FROM seed_rows AS seed_rows_subq_0) RETURNING mid.id AS id, mid.score AS score), walk AS (SELECT seed.id, seed.score FROM seed UNION SELECT walk.id, walk.score FROM walk) SELECT written.id, written.score FROM written',
 					params: [0],
 					rows: [{ id: 2, score: 0 }],
 				},
 				{
 					bundle: leaf('source_rows', false),
-					sql: 'WITH seed_rows AS (SELECT seed.id, seed.score FROM seed), written AS (INSERT INTO mid (id, score) SELECT source_rows.id AS id, source_rows.score AS score FROM source_rows WHERE source_rows.score = $1 AND source_rows.id = ANY (SELECT seed_rows_subq_0.id FROM seed_rows AS seed_rows_subq_0) RETURNING mid.id AS id, mid.score AS score), source_rows AS (SELECT seed.id, seed.score FROM seed) SELECT written.id, written.score FROM written',
+					sql: 'WITH seed_rows AS (SELECT seed.id, seed.score FROM seed), written AS (INSERT INTO mid (id, score) SELECT id AS id, score AS score FROM source_rows WHERE source_rows.score = $1 AND source_rows.id = ANY (SELECT seed_rows_subq_0.id FROM seed_rows AS seed_rows_subq_0) RETURNING mid.id AS id, mid.score AS score), source_rows AS (SELECT seed.id, seed.score FROM seed) SELECT written.id, written.score FROM written',
 					params: [0],
 					rows: [{ id: 2, score: 0 }],
 				},
 				{
 					bundle: leaf('source_rows', true),
-					sql: 'WITH RECURSIVE seed_rows AS (SELECT seed.id, seed.score FROM seed), written AS (INSERT INTO mid (id, score) SELECT source_rows.id AS id, source_rows.score AS score FROM source_rows WHERE source_rows.id = ANY (SELECT seed_rows_subq_0.id FROM seed_rows AS seed_rows_subq_0) RETURNING mid.id AS id, mid.score AS score), source_rows AS (SELECT seed.id, seed.score FROM seed UNION SELECT source_rows.id, source_rows.score FROM source_rows) SELECT written.id, written.score FROM written',
+					sql: 'WITH RECURSIVE seed_rows AS (SELECT seed.id, seed.score FROM seed), written AS (INSERT INTO mid (id, score) SELECT id AS id, score AS score FROM source_rows WHERE source_rows.id = ANY (SELECT seed_rows_subq_0.id FROM seed_rows AS seed_rows_subq_0) RETURNING mid.id AS id, mid.score AS score), source_rows AS (SELECT seed.id, seed.score FROM seed UNION SELECT source_rows.id, source_rows.score FROM source_rows) SELECT written.id, written.score FROM written',
 					params: [],
 					rows: [
 						{ id: 1, score: 0 },
@@ -16337,7 +16560,7 @@ written | select id, score`,
 				originalRecursive.sql,
 				originalRecursive.parameters,
 			]).toStrictEqual([
-				'WITH RECURSIVE seed_rows AS (SELECT seed.id, seed.score FROM seed), written AS (INSERT INTO mid (id, score) SELECT source_rows.id AS id, source_rows.score AS score FROM source_rows WHERE source_rows.id = ANY (SELECT seed_rows_subq_0.id FROM seed_rows AS seed_rows_subq_0) RETURNING mid.id AS id, mid.score AS score), walk AS (SELECT seed.id, seed.score FROM seed UNION SELECT walk.id, walk.score FROM walk) SELECT written.id, written.score FROM written',
+				'WITH RECURSIVE seed_rows AS (SELECT seed.id, seed.score FROM seed), written AS (INSERT INTO mid (id, score) SELECT id AS id, score AS score FROM source_rows WHERE source_rows.id = ANY (SELECT seed_rows_subq_0.id FROM seed_rows AS seed_rows_subq_0) RETURNING mid.id AS id, mid.score AS score), walk AS (SELECT seed.id, seed.score FROM seed UNION SELECT walk.id, walk.score FROM walk) SELECT written.id, written.score FROM written',
 				[],
 			]);
 			await client.query(originalRecursive.sql, [
@@ -16360,7 +16583,7 @@ written | select id, score`,
 				sql: qualifiedRecursive.sql,
 				params: qualifiedRecursive.parameters,
 			}).toStrictEqual({
-				sql: 'WITH RECURSIVE seed_rows AS (SELECT seed.id, seed.score FROM pg_temp.seed), written AS (INSERT INTO pg_temp.mid (id, score) SELECT pg_temp.source_rows.id AS id, pg_temp.source_rows.score AS score FROM pg_temp.source_rows WHERE source_rows.score = $1 AND source_rows.id = ANY (SELECT seed_rows_subq_0.id FROM seed_rows AS seed_rows_subq_0) RETURNING mid.id AS id, mid.score AS score), source_rows AS (SELECT seed.id, seed.score FROM pg_temp.seed UNION SELECT source_rows.id, source_rows.score FROM source_rows) SELECT written.id, written.score FROM written',
+				sql: 'WITH RECURSIVE seed_rows AS (SELECT seed.id, seed.score FROM pg_temp.seed), written AS (INSERT INTO pg_temp.mid (id, score) SELECT id AS id, score AS score FROM pg_temp.source_rows WHERE source_rows.score = $1 AND source_rows.id = ANY (SELECT seed_rows_subq_0.id FROM seed_rows AS seed_rows_subq_0) RETURNING mid.id AS id, mid.score AS score), source_rows AS (SELECT seed.id, seed.score FROM pg_temp.seed UNION SELECT source_rows.id, source_rows.score FROM source_rows) SELECT written.id, written.score FROM written',
 				params: [0],
 			});
 			await client.query(qualifiedRecursive.sql, [
@@ -16382,7 +16605,7 @@ written | select id, score`,
 				sql: logicalNamesake.sql,
 				params: logicalNamesake.parameters,
 			}).toStrictEqual({
-				sql: 'WITH RECURSIVE seed_rows AS (SELECT seed.id, seed.score FROM seed), written AS (INSERT INTO mid (id, score) SELECT source_rows.id AS id, source_rows.score AS score FROM source_rows WHERE source_rows.score = $1 AND source_rows.id = ANY (SELECT seed_rows_subq_0.id FROM seed_rows AS seed_rows_subq_0) RETURNING mid.id AS id, mid.score AS score), "sourceRows" AS (SELECT seed.id, seed.score FROM seed UNION SELECT "sourceRows".id, "sourceRows".score FROM "sourceRows") SELECT written.id, written.score FROM written',
+				sql: 'WITH RECURSIVE seed_rows AS (SELECT seed.id, seed.score FROM seed), written AS (INSERT INTO mid (id, score) SELECT id AS id, score AS score FROM source_rows WHERE source_rows.score = $1 AND source_rows.id = ANY (SELECT seed_rows_subq_0.id FROM seed_rows AS seed_rows_subq_0) RETURNING mid.id AS id, mid.score AS score), "sourceRows" AS (SELECT seed.id, seed.score FROM seed UNION SELECT "sourceRows".id, "sourceRows".score FROM "sourceRows") SELECT written.id, written.score FROM written',
 				params: [0],
 			});
 			await client.query(logicalNamesake.sql, [...logicalNamesake.parameters]);
@@ -16433,7 +16656,7 @@ written | where score = 0 | select id, score`,
 				schemaName: 'pg_temp',
 			});
 			expect([direct.sql, direct.parameters]).toStrictEqual([
-				'WITH written AS (INSERT INTO pg_temp.mid (id, score) SELECT pg_temp.source_rows.id AS id, pg_temp.source_rows.score AS score FROM pg_temp.source_rows WHERE source_rows.score = $1 AND source_rows.id >= $2 RETURNING mid.id AS id, mid.score AS score), "sourceRows" AS (SELECT seed.id, seed.score FROM pg_temp.seed) SELECT written.id, written.score FROM written WHERE written.score = $3',
+				'WITH written AS (INSERT INTO pg_temp.mid (id, score) SELECT id AS id, score AS score FROM pg_temp.source_rows WHERE source_rows.score = $1 AND source_rows.id >= $2 RETURNING mid.id AS id, mid.score AS score), "sourceRows" AS (SELECT seed.id, seed.score FROM pg_temp.seed) SELECT written.id, written.score FROM written WHERE written.score = $3',
 				[0, 3, 0],
 			]);
 			await client.query(direct.sql, [...direct.parameters]);

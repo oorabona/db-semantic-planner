@@ -1943,17 +1943,12 @@ type NqlPolicyWrite = {
 function inferNqlInsertFromColumns(
 	intent: InsertFromIntent,
 	model: ModelIR,
-	bindingNames: BindingNameRegistry | undefined,
-): InsertFromIntent {
-	if (
-		intent.sourceQuery !== undefined ||
-		hasBindingName(bindingNames, intent.source) ||
-		(intent.columns !== undefined && intent.columns.length > 0)
-	) {
-		return intent;
-	}
+): readonly string[] {
 	if (intent.columns !== undefined) {
-		throw new InvalidOperationError('insert_from', 'empty target column list');
+		throw new InvalidOperationError(
+			'insert_from',
+			`empty column list for target '${intent.table}'`,
+		);
 	}
 
 	const target = model.getTable(intent.table);
@@ -1993,7 +1988,7 @@ function inferNqlInsertFromColumns(
 			`source '${intent.source}' and target '${intent.table}' have no columns in the model`,
 		);
 	}
-	return { ...intent, columns };
+	return columns;
 }
 
 function isNqlPolicyWrite(
@@ -2095,7 +2090,28 @@ function applyNqlWriteSourceFilters<T>(
 
 		let policy: ReturnType<typeof compileNqlWriteSourcePolicy>;
 		try {
-			policy = compileNqlWriteSourcePolicy(mutation.source, deps);
+			const cte = ctes[index];
+			const statement =
+				cte && 'CommonTableExpr' in cte
+					? cte.CommonTableExpr.ctequery
+					: leafAst;
+			const select =
+				statement && 'InsertStmt' in statement
+					? statement.InsertStmt.selectStmt
+					: undefined;
+			const range =
+				select && 'SelectStmt' in select
+					? select.SelectStmt.fromClause?.[0]
+					: undefined;
+			const alias =
+				range && 'RangeVar' in range
+					? range.RangeVar.alias?.aliasname
+					: undefined;
+			policy = compileNqlWriteSourcePolicy(
+				mutation.source,
+				deps,
+				alias === undefined ? undefined : queryLocal(alias),
+			);
 		} catch (error) {
 			if (
 				error instanceof Error &&
@@ -3765,13 +3781,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		// source policy after the existing validation and parameter budgets.
 		if (options?.defaultFilters)
 			options = { ...options, defaultFilters: undefined };
-		let mutation = bundle.mutation;
+		const mutation = bundle.mutation;
 		if (mutation === undefined) {
 			throw new Error('NQL bundle did not contain a mutation intent.');
 		}
-		if (mutation.type === 'insert_from') {
-			mutation = inferNqlInsertFromColumns(mutation, model, bindingNames);
-		}
+		const inferColumns =
+			mutation.type === 'insert_from' &&
+			mutation.sourceQuery === undefined &&
+			!hasBindingName(bindingNames, mutation.source) &&
+			!mutation.columns?.length;
 		const deps = this.buildCompileDeps(
 			options,
 			model,
@@ -3779,10 +3797,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			bindingProjections,
 		);
 		if (mutation.type === 'insert_from' || mutation.type === 'upsert_from') {
-			const emittedTable = identifierText(
-				declaredTable(requireDeclaredNames(deps), mutation.table),
-			);
-			if (bindingNames?.has(emittedTable)) {
+			const declared = requireDeclaredNames(deps);
+			const emittedTable = inferColumns
+				? declared.table(mutation.table)
+				: identifierText(declaredTable(declared, mutation.table));
+			if (emittedTable !== undefined && bindingNames?.has(emittedTable)) {
 				throw new Error(
 					`Declared table '${mutation.table}' emits as '${emittedTable}', which is shadowed by bind or CTE '${emittedTable}' in scope.`,
 				);
@@ -3807,7 +3826,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			case 'insert':
 				return compileInsertImpl(mutation, options, deps);
 			case 'insert_from':
-				return compileInsertFromImpl(mutation, options, mutationDeps);
+				return compileInsertFromImpl(
+					mutation,
+					options,
+					mutationDeps,
+					inferColumns ? inferNqlInsertFromColumns(mutation, model) : undefined,
+				);
 			case 'update':
 				return compileUpdateImpl(mutation, options, deps);
 			case 'delete':

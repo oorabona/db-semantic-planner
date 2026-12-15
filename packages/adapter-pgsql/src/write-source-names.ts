@@ -21,6 +21,15 @@ const statements = new Set([
 	'DeleteStmt',
 ]);
 
+const privateSourcePrefix = '__dbsp_write_source_';
+
+export function isPrivateWriteSourceName(name: string): boolean {
+	return (
+		name.startsWith(privateSourcePrefix) &&
+		/^[1-9]\d*$/.test(name.slice(privateSourcePrefix.length))
+	);
+}
+
 function statementFields(node: Node | undefined): StatementFields | undefined {
 	if (node === undefined) return undefined;
 	const [kind] = Object.keys(node);
@@ -92,7 +101,7 @@ export function privatelyNameWriteSources(
 	const replacements = new Map<Node, PrivateSource>();
 	const reserved = new Map<string, PrivateSource>();
 	for (const [definition, binding] of definitions) {
-		const sqlName = `__dbsp_write_source_${replacements.size + 1}`;
+		const sqlName = `${privateSourcePrefix}${replacements.size + 1}`;
 		const replacement = { binding, sqlName };
 		replacements.set(definition, replacement);
 		reserved.set(sqlName, replacement);

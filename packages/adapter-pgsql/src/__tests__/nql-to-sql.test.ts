@@ -166,7 +166,7 @@ describe('direct NQL insert-from bundle compilation', () => {
 		const compileBundle = () =>
 			adapter.compile({ mutation: { ...mutation, columns: [] } });
 		expect.soft(compileBundle).toThrow(InvalidOperationError);
-		expect.soft(compileBundle).toThrow(/empty.*column list/);
+		expect.soft(compileBundle).toThrow(/empty column list for target 'sink'/);
 	});
 
 	it('direct NQL bundle insert-from refuses a source known only to a later recursive CTE', () => {
@@ -222,7 +222,7 @@ describe('direct NQL insert-from bundle compilation', () => {
 		expect
 			.soft([compiled.sql, compiled.parameters])
 			.toStrictEqual([
-				'INSERT INTO sink ("camelName", "select", id) SELECT seed."camelName" AS "camelName", seed."select" AS "select", seed.id AS id FROM seed',
+				'INSERT INTO sink ("camelName", "select", id) SELECT "camelName" AS "camelName", "select" AS "select", id AS id FROM seed',
 				[],
 			]);
 		const positional = adapter.compileInsertFrom(mutation);
@@ -233,32 +233,47 @@ describe('direct NQL insert-from bundle compilation', () => {
 	});
 
 	it('keeps the existing insert semantics of read and runtime bindings without a sourceQuery', () => {
+		const runtime = {
+			columns: ['id'],
+			rows: [{ id: 7 }],
+			columnTypes: { id: { kind: 'column', type: 'integer' } },
+		} as const;
 		const cases = [
 			{
+				source: 'seed',
 				bindings: { bindings: new Map([['seed', select('shorter', 'id')]]) },
 				sql: 'WITH seed AS (SELECT shorter.id FROM shorter) INSERT INTO sink SELECT * FROM seed',
 				params: [],
 			},
 			{
+				source: 'src',
+				bindings: { bindings: new Map([['src', select('shorter', 'id')]]) },
+				sql: 'WITH src AS (SELECT shorter.id FROM shorter) INSERT INTO sink SELECT * FROM src',
+				params: [],
+			},
+			{
+				source: 'seed',
 				bindings: {
-					runtimeBindings: new Map([
-						[
-							'seed',
-							{
-								columns: ['id'],
-								rows: [{ id: 7 }],
-								columnTypes: { id: { kind: 'column', type: 'integer' } },
-							},
-						],
-					]),
+					runtimeBindings: new Map([['seed', runtime]]),
 				} satisfies Partial<CompiledNqlQuery>,
 				sql: 'WITH seed(id) AS (SELECT NULL::integer AS id WHERE false UNION ALL VALUES (CAST($1 AS integer))) INSERT INTO sink SELECT * FROM seed',
 				params: [7],
 			},
+			{
+				source: 'src',
+				bindings: {
+					runtimeBindings: new Map([['src', runtime]]),
+				} satisfies Partial<CompiledNqlQuery>,
+				sql: 'WITH src(id) AS (SELECT NULL::integer AS id WHERE false UNION ALL VALUES (CAST($1 AS integer))) INSERT INTO sink SELECT * FROM src',
+				params: [7],
+			},
 		];
-		for (const { bindings, sql, params } of cases) {
+		for (const { source, bindings, sql, params } of cases) {
 			for (const explicit of [mutation, { ...mutation, columns: [] }]) {
-				const compiled = adapter.compile({ ...bindings, mutation: explicit });
+				const compiled = adapter.compile({
+					...bindings,
+					mutation: { ...explicit, source },
+				});
 				expect([compiled.sql, compiled.parameters]).toStrictEqual([
 					sql,
 					params,
@@ -324,13 +339,13 @@ describe('NQL physical write sources with default filters', () => {
 		const query =
 			orm.nql`insert into archive from posts where id >= ${1} limit ${3}`.dump();
 		expect(query).toMatchObject({
-			sql: 'INSERT INTO archive (id, score) SELECT posts.id AS id, posts.score AS score FROM posts WHERE posts.score = $1 AND posts.id >= $2 LIMIT $3',
+			sql: 'INSERT INTO archive (id, score) SELECT id AS id, score AS score FROM posts WHERE posts.score = $1 AND posts.id >= $2 LIMIT $3',
 			parameters: [0, 1, 3],
 		});
 		const disjunction =
 			orm.nql`insert into archive from posts where id = ${1} or id = ${2} limit ${3}`.dump();
 		expect(disjunction).toMatchObject({
-			sql: 'INSERT INTO archive (id, score) SELECT posts.id AS id, posts.score AS score FROM posts WHERE posts.score = $1 AND (posts.id = $2 OR posts.id = $3) LIMIT $4',
+			sql: 'INSERT INTO archive (id, score) SELECT id AS id, score AS score FROM posts WHERE posts.score = $1 AND (posts.id = $2 OR posts.id = $3) LIMIT $4',
 			parameters: [0, 1, 2, 3],
 		});
 	});
@@ -407,7 +422,7 @@ insert into kv_sink from r where key = ANY(${[uuid]})`.dump();
 				if (!('parameters' in table))
 					throw new Error('Expected a mutation dump');
 				expect([table.sql, table.parameters]).toStrictEqual([
-					`INSERT INTO kv_sink (id, key) SELECT kv_source.id AS id, kv_source.key AS key FROM kv_source WHERE kv_source.key = ANY (CAST($1 AS ${tableCast}[]))`,
+					`INSERT INTO kv_sink (id, key) SELECT id AS id, key AS key FROM kv_source WHERE kv_source.key = ANY (CAST($1 AS ${tableCast}[]))`,
 					[[uuid]],
 				]);
 			}
@@ -3563,7 +3578,7 @@ draft_posts | where id in (comments | select postId) | select id`.dump();
 		);
 
 		expect(sql).toBe(
-			'insert into tenant_bound."archivedposts" (title, id) select tenant_bound.posts.title as title, tenant_bound.posts.id as id from tenant_bound.posts',
+			'insert into tenant_bound."archivedposts" (title, id) select title as title, id as id from tenant_bound.posts',
 		);
 	});
 
