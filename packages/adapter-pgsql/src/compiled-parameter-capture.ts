@@ -1,3 +1,6 @@
+import { isDate, isProxy } from 'node:util/types';
+import { isNqlBindingRef } from '@dbsp/types/internal';
+
 let guardedArrays = new WeakMap<unknown[], unknown[][]>();
 const capturedJsonWrappers = new WeakSet<object>();
 const jsonWrapperSources = new WeakMap<object, object>();
@@ -5,6 +8,9 @@ const pendingSnapshots = new WeakMap<readonly unknown[], readonly unknown[]>();
 const compiledSnapshots = new WeakMap<object, readonly unknown[]>();
 const objectTag = (value: object): string =>
 	Object.prototype.toString.call(value);
+const canDetectProxy = Function.prototype.toString
+	.call(isProxy)
+	.includes('[native code]');
 
 /** Discard observations abandoned by an earlier failed compilation. */
 export function beginGuardCapture(): void {
@@ -12,12 +18,21 @@ export function beginGuardCapture(): void {
 }
 
 export function hasCustomPostgresSerializer(value: object): boolean {
+	return hasCustomSerializer(value, 'toPostgres');
+}
+
+function hasCustomSerializer(
+	value: object,
+	key: 'toJSON' | 'toPostgres',
+): boolean {
+	if (!canDetectProxy) return !Array.isArray(value);
 	for (
 		let current: object | null = value;
 		current !== null;
 		current = Object.getPrototypeOf(current)
 	) {
-		const descriptor = Object.getOwnPropertyDescriptor(current, 'toPostgres');
+		if (isProxy(current)) return !Array.isArray(value);
+		const descriptor = Object.getOwnPropertyDescriptor(current, key);
 		if (descriptor !== undefined)
 			return !('value' in descriptor) || typeof descriptor.value === 'function';
 	}
@@ -47,7 +62,8 @@ function publishedShape(
 	value: unknown,
 	seen: WeakMap<object, unknown>,
 ): unknown {
-	if (value === null || typeof value !== 'object') return value;
+	if (value === null || typeof value !== 'object' || isProxy(value))
+		return value;
 	const prior = seen.get(value);
 	if (prior !== undefined) return prior;
 	if (Array.isArray(value)) {
@@ -65,8 +81,9 @@ function publishedShape(
 		return copy;
 	}
 	const prototype = Object.getPrototypeOf(value);
+	if (prototype !== null && isProxy(prototype)) return value;
 	if (prototype !== null && Object.getPrototypeOf(prototype) !== null)
-		return captureParameter(value, seen, false);
+		return value;
 	const copy = Object.create(prototype) as Record<PropertyKey, unknown>;
 	seen.set(value, copy);
 	for (const key of Reflect.ownKeys(value)) {
@@ -74,31 +91,6 @@ function publishedShape(
 		if ('value' in descriptor)
 			descriptor.value = publishedShape(descriptor.value, seen);
 		Object.defineProperty(copy, key, descriptor);
-	}
-	return copy;
-}
-
-/** Keep adapter control symbols visible to the compile-time refusal. */
-function captureSymbolicObject(
-	value: object,
-	seen: WeakMap<object, unknown>,
-	consumeGuardObservations: boolean,
-): object {
-	const copy = Object.create(Object.getPrototypeOf(value)) as Record<
-		PropertyKey,
-		unknown
-	>;
-	seen.set(value, copy);
-	for (const key of Reflect.ownKeys(value)) {
-		const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
-		const leaf =
-			'value' in descriptor ? descriptor.value : Reflect.get(value, key);
-		Object.defineProperty(copy, key, {
-			value: captureParameter(leaf, seen, consumeGuardObservations),
-			enumerable: descriptor.enumerable ?? false,
-			writable: true,
-			configurable: true,
-		});
 	}
 	return copy;
 }
@@ -112,7 +104,6 @@ function publishedCopy(
 	if (prior !== undefined) return prior;
 	if (capturedJsonWrappers.has(value)) {
 		const copy = publishedShape(jsonWrapperSources.get(value), seen);
-		jsonWrapperSources.delete(value);
 		seen.set(value, copy);
 		return copy;
 	}
@@ -131,9 +122,12 @@ function publishedCopy(
 /** Detach the public view before a CompiledQuery is frozen by the adapter SDK. */
 export function detachedPublishedParameters(
 	parameters: readonly unknown[],
+	deferJsonSerializer = false,
 ): readonly unknown[] {
 	const observed = new WeakMap<object, unknown>();
-	const snapshot = parameters.map((value) => captureParameter(value, observed));
+	const snapshot = parameters.map((value) =>
+		captureParameter(value, observed, true, deferJsonSerializer),
+	);
 	const publicCopy = new WeakMap<object, unknown>();
 	const published = snapshot.map((value) => publishedCopy(value, publicCopy));
 	pendingSnapshots.set(published, snapshot);
@@ -158,8 +152,10 @@ export function captureParameter(
 	value: unknown,
 	seen: WeakMap<object, unknown>,
 	consumeGuardObservations = true,
+	deferJsonSerializer = false,
 ): unknown {
 	if (value === null || typeof value !== 'object') return value;
+	if (isNqlBindingRef(value)) return value;
 	if (hasCustomPostgresSerializer(value)) return value;
 	if (consumeGuardObservations && Array.isArray(value)) {
 		const observations = guardedArrays.get(value);
@@ -172,13 +168,13 @@ export function captureParameter(
 	}
 	const prior = seen.get(value);
 	if (prior !== undefined) return prior;
-	if (Buffer.isBuffer(value)) {
+	if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) {
 		const copy = Buffer.allocUnsafeSlow(value.length);
 		value.copy(copy);
 		seen.set(value, copy);
 		return copy;
 	}
-	if (objectTag(value) === '[object Date]') {
+	if (isDate(value)) {
 		const copy = new Date(Date.prototype.getTime.call(value));
 		seen.set(value, copy);
 		return copy;
@@ -216,27 +212,36 @@ export function captureParameter(
 					value[index],
 					seen,
 					consumeGuardObservations,
+					deferJsonSerializer,
 				);
 		}
 		return copy;
 	}
+	const deferred = deferJsonSerializer && hasCustomSerializer(value, 'toJSON');
 	const prototype = Object.getPrototypeOf(value);
-	if (prototype !== null && Object.getPrototypeOf(prototype) !== null)
+	if (
+		!deferred &&
+		prototype !== null &&
+		Object.getPrototypeOf(prototype) !== null
+	)
 		return value;
-	const toPostgres = Object.getOwnPropertyDescriptor(value, 'toPostgres');
-	if (toPostgres !== undefined) {
-		if (!('value' in toPostgres) || typeof toPostgres.value === 'function')
-			return value;
-	}
-	if (Object.getOwnPropertySymbols(value).length > 0)
-		return captureSymbolicObject(value, seen, consumeGuardObservations);
 	// PostgreSQL serializes an ordinary object as one JSON value. Capture that
 	// whole value so nested toJSON(key) calls keep their parent property name.
-	const serialized = JSON.stringify(value);
+	let serialized = deferred ? undefined : JSON.stringify(value);
+	let captured = !deferred;
+	const json = () => {
+		if (!captured) {
+			serialized = JSON.stringify(value);
+			captured = true;
+		}
+		return serialized;
+	};
 	const copy = Object.freeze({
-		toPostgres: () => serialized,
-		toJSON: () =>
-			serialized === undefined ? undefined : JSON.parse(serialized),
+		toPostgres: json,
+		toJSON: () => {
+			const captured = json();
+			return captured === undefined ? undefined : JSON.parse(captured);
+		},
 	});
 	capturedJsonWrappers.add(copy);
 	jsonWrapperSources.set(copy, value);

@@ -273,7 +273,7 @@ The values of `set()`, `values()`, `doUpdate()` and `batchSet().set()` follow on
 
 | Value | Becomes |
 |-------|---------|
-| string, number, boolean, `bigint`, `Date`, array, plain object | a bound parameter `$N`; an array in a json column is bound as its JSON text (see [JSON arrays](#json-arrays)); `null` and `undefined` keep their handling (two plain-object shapes are reserved, see below) |
+| string, number, boolean, `bigint`, `Date`, array, plain object | a bound parameter `$N`; an array in a json column is bound as its JSON text (see [JSON arrays](#json-arrays)); `null` and `undefined` keep their handling |
 | `param(v)` | a bound parameter carrying `v`, as given; an array `v` assigned to a json column is bound as its JSON text |
 | an expression: `op()`, `fn()`, a finished `caseWhen()`, `literal()`, `exprRef()`, a subquery, a table `ColumnRef`, a schema `ref()` | compiled SQL |
 | `sql('…')` | the parsed raw fragment |
@@ -323,11 +323,13 @@ accepted. The text of a `sql()` marker is not analysed.
 `excluded` (the row proposed by an upsert) is not visible to expressions: write `sql('excluded.price')`, or call
 `doUpdate()` without arguments to set every non-conflict column from it.
 
-In ordinary mutations, the content of an array or a plain object is bound as given (an array in a json column becomes its JSON text, see [JSON arrays](#json-arrays)): a `jsonb` document with a `kind` key stays data, except
-two reserved shapes. `{ kind: 'param', value }` is unwrapped to its `value`, and `{ kind: 'ref', column, outer: true }`
-is read as an `outerRef()` (refused as a value). Wrap such a document in `param()` to bind it whole:
-`set({ meta: param({ kind: 'param', value: 5 }) })`.
-Matching mutations preserve plain JSON documents with either shape.
+Plain objects in assignments bind whole, including `{ kind: 'param', value }`
+and `{ kind: 'ref', column, outer: true }`. Use `param(value)` to specify a
+parameter or `outerRef(column)` to refer to an enclosing query. Only a
+library-issued expression or builder receives SQL meaning. This rule
+also applies to explicit conflict SET assignments when the insert uses
+`.from(batch)`. Match keys and `batchValues()` write sources have separate
+carrier checks.
 
 ### JSON arrays
 
@@ -383,10 +385,10 @@ Successive `.where()` calls on `update()`, `modify()` and `delete()` combine wit
 Each row column travels to PostgreSQL as one array, so a row cell must be a plain value that array carries as `set()` would store it. These cells are refused by name, with the row index and column, before any SQL runs:
 
 - an expression, `param()`, `sql()`, a column reference or a query builder: batch cells are plain values, use `set()` per row (complete an unfinished `caseWhen()` with `.else(value)` first);
-- `outerRef()` or a plain document of that shape: a batch row has no enclosing query, so pass the value, or `JSON.stringify(document)` for JSON data;
+- `outerRef()`: a batch row has no enclosing query, so pass the value;
 - a JavaScript array in a match column (a JavaScript array is not a match key; match on a scalar column), or in an assignment column that is not a json column (pass a value the column type accepts); in a json assignment column it is bound as its JSON text (see [JSON arrays](#json-arrays));
-- a plain object shaped like a `param()` intent (`{ kind: 'param', value }`): pass `JSON.stringify(document)` for JSON data;
-- a class instance, or an object with an accessor or a function property: pass a string;
+- plain `param`- or `outerRef`-shaped documents used as match keys. These shapes are data in assignment cells and follow the assignment carrier's normal requirements;
+- a class instance, or an object with an accessor or a function property: pass a string. For a plain assignment document with `kind: 'param'`, fluent `batchSet()` omits a non-enumerable `value` getter without calling it;
 - a binary value (`Buffer`, `Uint8Array`, …) in a column that is not `bytea`;
 - `null` or `undefined` in a match column: a `NULL` key matches no row, so update that row with `where()` and `set()`.
 
@@ -666,7 +668,17 @@ orm.upsert('userRoles')
 
 ## Insert or upsert from a batch
 
-`orm.insert(table).from(batch)` and `orm.upsert(table).from(batch)` write the rows of an `orm.batchValues(...)` reference in one statement: the batch becomes the INSERT's own `SELECT`, read exactly as `orm.from(batch)` reads it. A batch column is declared without a length (`varchar`, `bpchar`, `varbit`, `pg_catalog.bit`), so the target column checks the length: a value too long is refused as a single-row insert refuses it, excess trailing spaces dropped by PostgreSQL's assignment rule.
+`orm.insert(table).from(batch)` and `orm.upsert(table).from(batch)` use an
+`orm.batchValues(...)` reference as the INSERT's `SELECT`. Both write
+methods refuse plain source cells shaped like `{ kind: 'param', value }`
+or `{ kind: 'ref', column, outer: true }`. Use `values()` to write those
+documents directly. Explicit conflict SET assignments follow the
+[assignment value rules](#values).
+
+A batch column is declared without a length (`varchar`, `bpchar`,
+`varbit`, `pg_catalog.bit`). The target column applies PostgreSQL's
+assignment rule, which drops excess trailing spaces and rejects values
+that exceed the length.
 
 ```typescript
 import { createOrm, eq, outerRef, rawExists, schema, subquery } from '@dbsp/core';

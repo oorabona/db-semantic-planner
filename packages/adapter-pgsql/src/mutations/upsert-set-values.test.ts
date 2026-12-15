@@ -174,7 +174,7 @@ describe('#914 physical names, casts and exported compiler', () => {
 				onConflict: { columns: ['id'] },
 				action: {
 					type: 'doUpdate',
-					set: { n: { kind: 'param', value: '[2,4)' } },
+					set: { n: param('[2,4)') },
 				},
 			}),
 			'INSERT INTO t (id, n) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET n = CAST($3 AS int4range)',

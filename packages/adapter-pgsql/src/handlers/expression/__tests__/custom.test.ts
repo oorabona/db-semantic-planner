@@ -20,6 +20,7 @@ import {
 	unary,
 } from '@dbsp/core';
 import type { WhereComparisonIntent } from '@dbsp/types';
+import { FIELD_REF_INTENT_IDENTITY, issueValue } from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../../../pgsql-adapter.js';
 
@@ -147,7 +148,10 @@ describe('compileExpressionIntent', () => {
 				kind: 'comparison',
 				field: 'items.id',
 				operator: 'lt',
-				value: { kind: 'fieldRef', column: 'id', scope: 'outer' },
+				value: issueValue(
+					{ kind: 'fieldRef', column: 'id', scope: 'outer' },
+					FIELD_REF_INTENT_IDENTITY,
+				),
 			};
 			const { sql, params } = orm
 				.select('items')

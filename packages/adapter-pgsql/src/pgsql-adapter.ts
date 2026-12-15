@@ -1802,16 +1802,9 @@ function isCompiledNqlQuery(
 	);
 }
 
-function formatGuardPathSegment(key: string): string {
-	return /^[A-Za-z_$][\w$]*$/.test(key)
-		? `.${key}`
-		: `[${JSON.stringify(key)}]`;
-}
-
 function findNqlBindingRefMarker(
 	value: unknown,
 	path: string,
-	matchingMutation: boolean,
 	seen = new WeakSet<object>(),
 ): { ref: string; path: string } | undefined {
 	if (value === null || typeof value !== 'object') {
@@ -1825,34 +1818,21 @@ function findNqlBindingRefMarker(
 		};
 	}
 
-	// Matching compilation has checked and copied its binary cells. Their
-	// numeric properties contain bytes, so they cannot hold a binding marker.
-	if (matchingMutation && Buffer.isBuffer(value)) return undefined;
+	// Only structural array slots can hold unresolved markers. Bound documents
+	// are opaque, including documents with an accessor or a Proxy prototype.
+	if (!Array.isArray(value) || isProxy(value)) return undefined;
 
 	if (seen.has(value)) {
 		return undefined;
 	}
 	seen.add(value);
 
-	if (Array.isArray(value)) {
-		for (let i = 0; i < value.length; i++) {
-			const found = findNqlBindingRefMarker(
-				value[i],
-				`${path}[${i}]`,
-				matchingMutation,
-				seen,
-			);
-			if (found) return found;
-		}
-		return undefined;
-	}
-
-	const record = value as Record<string, unknown>;
-	for (const key of Object.keys(record)) {
+	for (let i = 0; i < value.length; i++) {
+		const descriptor = Object.getOwnPropertyDescriptor(value, i);
+		if (!descriptor || !('value' in descriptor)) continue;
 		const found = findNqlBindingRefMarker(
-			record[key],
-			`${path}${formatGuardPathSegment(key)}`,
-			matchingMutation,
+			descriptor.value,
+			`${path}[${i}]`,
 			seen,
 		);
 		if (found) return found;
@@ -1885,11 +1865,7 @@ function guardCompiledQuery<T>(
 		}
 	}
 	const parameters = parametersForExecution(query);
-	const found = findNqlBindingRefMarker(
-		parameters,
-		'parameters',
-		matchInputResultFor(query) !== undefined,
-	);
+	const found = findNqlBindingRefMarker(parameters, 'parameters');
 	if (found) {
 		throw new Error(
 			`NQL binding reference marker '${found.ref}' survived into emitted SQL parameters at ${found.path} while compiling ${context}. ` +
@@ -2135,6 +2111,8 @@ function applyNqlWriteSourceFilters<T>(
 	}
 	if (placements.size === 0) return original;
 
+	const originalParameters =
+		compiledCaptureFor(original) ?? original.parameters;
 	const parameters: unknown[] = [];
 	let consumed = 0;
 	let shift = 0;
@@ -2142,7 +2120,7 @@ function applyNqlWriteSourceFilters<T>(
 		const placement = placements.get(index);
 		if (!placement) return shiftParameters(statement, shift);
 		parameters.push(
-			...original.parameters.slice(consumed, placement.offset),
+			...originalParameters.slice(consumed, placement.offset),
 			...placement.parameters,
 		);
 		consumed = placement.offset;
@@ -2162,12 +2140,12 @@ function applyNqlWriteSourceFilters<T>(
 			},
 		};
 	});
-	const leafOffset = original.parameters.length - leaf.parameters.length;
+	const leafOffset = originalParameters.length - leaf.parameters.length;
 	const ast = withLeadingCtes(
 		apply(shiftParameters(leafAst, leafOffset), ctes.length),
 		filteredCtes,
 	);
-	parameters.push(...original.parameters.slice(consumed));
+	parameters.push(...originalParameters.slice(consumed));
 	return guardCompiledQuery(
 		finalizeEnvelope<T>(
 			preserveOneToOne<T>(leaf, {
@@ -2178,6 +2156,7 @@ function applyNqlWriteSourceFilters<T>(
 					requiresUnnamedExecution: true,
 				}),
 			}),
+			'write',
 		),
 		'NQL bundle',
 	);
@@ -4189,8 +4168,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				...(bindingRequiresUnnamed && { requiresUnnamedExecution: true }),
 			});
 		}
+		const mode =
+			bundle.mutation || bundle.mutationBindings?.size ? 'write' : 'read';
 		const original = guardCompiledQuery(
-			finalizeEnvelope<T>(envelope),
+			finalizeEnvelope<T>(envelope, mode),
 			'NQL bundle',
 		);
 		if (
@@ -4232,9 +4213,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		return finalizeEnvelope<T>(
 			preserveOneToOne<T>(envelope, {
 				sql: deparseQuoted(ast),
-				parameters: filtered.parameters,
+				parameters: compiledCaptureFor(filtered) ?? filtered.parameters,
 				ast,
 			}),
+			mode,
 		);
 	}
 

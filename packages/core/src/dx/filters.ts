@@ -1,4 +1,10 @@
-import { brandValue, EXPRESSION_BRAND } from '@dbsp/types';
+import { EXPRESSION_BRAND } from '@dbsp/types';
+import {
+	brandIssuedValue,
+	issuedValueMark,
+	issueValue,
+	SQL_RAW_MARKER,
+} from '@dbsp/types/internal';
 /**
  * @module filters
  * Drizzle-like filter helpers for ergonomic WHERE clause building.
@@ -425,30 +431,12 @@ export function any(
 			kind: 'any',
 			field: getColumnName(field),
 			values: Array.isArray(values)
-				? values.map((v) => unwrapParamElement(coerceListElement(v, 'any')))
+				? values.map((v) => coerceListElement(v, 'any'))
 				: values,
 			...pathOrigin(field),
 		},
 		field,
 	);
-}
-
-/**
- * `any()` binds its list as given on every route, so a `param(v)` element is
- * replaced by `v` here (#1011). A plain `{ kind: 'param', value }` object is
- * data and stays as given.
- */
-function unwrapParamElement(element: unknown): unknown {
-	if (
-		typeof element === 'object' &&
-		element !== null &&
-		EXPRESSION_BRAND in element &&
-		(element as { readonly intent?: { kind?: unknown } }).intent?.kind ===
-			'param'
-	)
-		return (element as unknown as { readonly intent: { value: unknown } })
-			.intent.value;
-	return element;
 }
 
 // ============================================================================
@@ -906,7 +894,7 @@ export function coalesce(
 		validateIdentifier(f, 'column');
 	}
 	validateIdentifier(as, 'column');
-	return brandValue(
+	return brandIssuedValue(
 		{
 			intent: { kind: 'coalesce', fields, as },
 		},
@@ -965,7 +953,7 @@ export function raw(sqlFragment: string, as: string): ExpressionSpec {
 	}
 	// FIND-008: Validate the alias as a SQL identifier; sqlFragment is an intentional raw escape hatch
 	validateIdentifier(as, 'column');
-	return brandValue(
+	return brandIssuedValue(
 		{
 			intent: { kind: 'raw', sql: sqlFragment, as },
 		},
@@ -1002,7 +990,7 @@ export function col(column: string, alias: string): ExpressionSpec {
 	// FIND-008: Validate column name and alias as SQL identifiers (same strictness as coalesce)
 	validateIdentifier(column, 'column');
 	validateIdentifier(alias, 'column');
-	return brandValue(
+	return brandIssuedValue(
 		{
 			intent: { kind: 'columnAlias', column, alias },
 		},
@@ -1064,7 +1052,7 @@ export function relationColumn<A extends string>(
 		validateIdentifier(column, 'column');
 	}
 	validateIdentifier(as as string, 'column');
-	return brandValue(
+	return brandIssuedValue(
 		{
 			intent: { kind: 'relationColumn', relation, column, as },
 		},
@@ -1081,7 +1069,7 @@ export function relationColumn<A extends string>(
  * Symbol to identify raw SQL expression values in set() / doUpdate()
  * @internal
  */
-export const SQL_RAW_MARKER = Symbol.for('dbsp:raw-sql');
+export { SQL_RAW_MARKER };
 
 /**
  * A raw SQL expression for use in mutation set values (doUpdate / set).
@@ -1131,19 +1119,17 @@ export function sql(sqlFragment: string): SqlRawExpression {
 	if (!sqlFragment || sqlFragment.trim() === '') {
 		throw new Error('sql() requires a non-empty SQL fragment');
 	}
-	return { [SQL_RAW_MARKER]: true, sql: sqlFragment };
+	return issueValue(
+		{ [SQL_RAW_MARKER]: true, sql: sqlFragment },
+		SQL_RAW_MARKER,
+	);
 }
 
 /**
  * Type guard: check if a value is a raw SQL expression created by {@link sql}.
  */
 export function isSqlRaw(value: unknown): value is SqlRawExpression {
-	return (
-		typeof value === 'object' &&
-		value !== null &&
-		SQL_RAW_MARKER in value &&
-		(value as Record<symbol, unknown>)[SQL_RAW_MARKER] === true
-	);
+	return issuedValueMark(value, SQL_RAW_MARKER) === true;
 }
 
 // ============================================================================

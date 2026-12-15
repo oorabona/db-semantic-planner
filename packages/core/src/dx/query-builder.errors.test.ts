@@ -663,13 +663,13 @@ describe('ordering, grouping and aggregate leaf refusals (ADR 0011 delivery 3)',
 		);
 	});
 
-	it('R3 orderBy structural builder object: refused by name, never read as a record (ADR 0011 delivery 5)', () => {
+	it('orderBy refuses the invalid direction in an unissued builder-shaped record', () => {
 		expectInvalid(
 			() =>
 				q().orderBy({
 					buildIntent: () => ({ type: 'select', from: 'posts' }),
 				}),
-			`Invalid orderBy: ${NOT_A_SUBQUERY}`,
+			"Invalid orderBy: direction for 'buildIntent' must be 'asc' or 'desc'",
 		);
 	});
 

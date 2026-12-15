@@ -491,6 +491,245 @@ describe('includes via relation paths in SELECT', () => {
 });
 
 describe('binding-final query sources', () => {
+	const cyclic: unknown[] = [];
+	cyclic.push(cyclic);
+	it.each([
+		{ input: Array(1), diagnostic: 'must not be undefined' },
+		{ input: [Number.NaN], diagnostic: 'must be a finite number' },
+		{
+			input: Object.setPrototypeOf(Array(1), { 0: Number.NaN }),
+			diagnostic: 'must be a finite number',
+		},
+		{ input: cyclic, diagnostic: 'contains a cycle' },
+	])(
+		'rejects an invalid initial array slot at compile time: $diagnostic',
+		({ input, diagnostic }) => {
+			const compiler = new NqlCompiler({ params: { input } }, schema);
+			expect(() => compiler.compile(parseProgram('users | select id'))).toThrow(
+				`Named parameter :input[0] ${diagnostic}`,
+			);
+		},
+	);
+
+	it.each([
+		{ mode: 'grow', ids: [0], expected: [42, 7] },
+		{ mode: 'shrink', ids: [0, 7], expected: [42] },
+	])(
+		'retains existing traversal while an indexed read can $mode the array',
+		({ mode, ids, expected }) => {
+			let reads = 0;
+			let addedReads = 0;
+			Object.defineProperty(ids, '0', {
+				get() {
+					reads++;
+					if (mode === 'grow') {
+						Object.defineProperty(ids, '1', {
+							get: () => (++addedReads === 1 ? 7 : 9),
+						});
+					} else {
+						ids.length = 1;
+					}
+					return 42;
+				},
+			});
+			const compiler = new NqlCompiler({ params: { ids } }, schema);
+			expect(reads).toBe(0);
+			expect(
+				compiler.compile(parseProgram('users | where id = ANY(:ids)')).query
+					?.where,
+			).toEqual({
+				kind: 'any',
+				field: 'id',
+				values: { kind: 'param', value: expected },
+			});
+			expect(reads).toBe(1);
+			expect(addedReads).toBe(mode === 'grow' ? 1 : 0);
+		},
+	);
+
+	it('recaptures a completed array when a later parameter failed compilation', () => {
+		let reads = 0;
+		let unusedReads = 0;
+		let unused = Number.NaN;
+		const ids = Object.defineProperty([0], '0', {
+			get: () => (++reads === 1 ? 42 : 87),
+		});
+		const unreferenced = Object.defineProperty([0], '0', {
+			get: () => ++unusedReads,
+		});
+		const compiler = new NqlCompiler(
+			{
+				params: {
+					ids,
+					unreferenced,
+					get unused() {
+						return unused;
+					},
+				},
+			},
+			schema,
+		);
+		const program = parseProgram('users | where id = ANY(:ids)');
+		expect(unusedReads).toBe(0);
+		expect(() => compiler.compile(program)).toThrow(
+			'Named parameter :unused must be a finite number',
+		);
+		expect(reads).toBe(1);
+		expect(unusedReads).toBe(1);
+		unused = 0;
+		expect(compiler.compile(program).query?.where).toEqual({
+			kind: 'any',
+			field: 'id',
+			values: { kind: 'param', value: [87] },
+		});
+		expect(reads).toBe(2);
+		expect(unusedReads).toBe(2);
+	});
+
+	it('diagnoses a nested indexed read without coercing the thrown value', () => {
+		const thrown = {
+			[Symbol.toPrimitive]() {
+				throw new Error('unexpected coercion');
+			},
+		};
+		const nested = Object.defineProperty([0, 0], '1', {
+			get() {
+				throw thrown;
+			},
+		});
+		const result = compile('users | where id = ANY(:ids)', schema, undefined, {
+			params: { ids: [nested] },
+		});
+		expect(result).toMatchObject({
+			success: false,
+			errors: [
+				{
+					code: 'ERR-SEM-007',
+					message: 'Named parameter :ids[0][1] could not be read',
+				},
+			],
+		});
+	});
+
+	it('defers a getter inherited by an initial array parameter', () => {
+		let reads = 0;
+		const input = Object.setPrototypeOf(Array(1), {
+			get 0() {
+				reads++;
+				return Number.NaN;
+			},
+		});
+		const compiler = new NqlCompiler({ params: { input } }, schema);
+		expect(reads).toBe(0);
+		expect(() => compiler.compile(parseProgram('users | select id'))).toThrow(
+			'Named parameter :input[0] must be a finite number',
+		);
+		expect(reads).toBe(1);
+	});
+
+	it('reports an invalid named getter at compilation, even when used', () => {
+		let reads = 0;
+		const compiler = new NqlCompiler(
+			{
+				params: {
+					get id() {
+						reads++;
+						return Number.NaN;
+					},
+				},
+			},
+			schema,
+		);
+		expect(reads).toBe(0);
+		expect(() =>
+			compiler.compile(parseProgram('users | where id = :id')),
+		).toThrow('Named parameter :id must be a finite number');
+		expect(reads).toBe(1);
+	});
+
+	it('rejects the first invalid read of a named array element at compilation', () => {
+		let reads = 0;
+		const ids = Object.defineProperty([1], '0', {
+			get: () => (++reads === 1 ? Number.NaN : 1),
+		});
+		const compiler = new NqlCompiler({ params: { ids } }, schema);
+		const program = parseProgram('users | where id = :ids');
+		expect(reads).toBe(0);
+		expect(() => compiler.compile(program)).toThrow(
+			'Named parameter :ids[0] must be a finite number',
+		);
+		expect(reads).toBe(1);
+		expect(compiler.compile(program).query?.where).toEqual({
+			kind: 'comparison',
+			field: 'id',
+			operator: 'eq',
+			value: { kind: 'param', value: [1] },
+		});
+		expect(reads).toBe(2);
+	});
+
+	it('captures a shared initial array slot once across its appearances', () => {
+		let observed = 0;
+		const slot = Object.defineProperty([0], '0', { get: () => ++observed });
+		const compiler = new NqlCompiler(
+			{ params: { input: [slot, slot] } },
+			schema,
+		);
+		const report = compiler.compile(parseProgram('users | where id = :input'));
+		expect(report.query?.where).toEqual({
+			kind: 'comparison',
+			field: 'id',
+			operator: 'eq',
+			value: { kind: 'param', value: [[1], [1]] },
+		});
+		expect(observed).toBe(1);
+	});
+
+	it('captures each initial value afresh after a failed compile', () => {
+		let observed = 0;
+		let unusedReads = 0;
+		let limit = Number.NaN;
+		const options = {
+			params: {
+				get id() {
+					return ++observed;
+				},
+				get unused() {
+					unusedReads++;
+					return limit;
+				},
+			},
+		};
+		const compiler = new NqlCompiler(options, schema);
+		const program = parseProgram('users | where id = :id | select id');
+		expect(observed).toBe(0);
+		expect(unusedReads).toBe(0);
+		expect(() => compiler.compile(program)).toThrow(
+			'Named parameter :unused must be a finite number',
+		);
+		expect(observed).toBe(1);
+		expect(unusedReads).toBe(1);
+		limit = 8;
+		expect(compiler.compile(program).query?.where).toEqual({
+			kind: 'comparison',
+			field: 'id',
+			operator: 'eq',
+			value: { kind: 'param', value: 2 },
+		});
+		expect(unusedReads).toBe(2);
+		expect(compiler.compile(program).query?.where).toEqual({
+			kind: 'comparison',
+			field: 'id',
+			operator: 'eq',
+			value: { kind: 'param', value: 3 },
+		});
+		expect(observed).toBe(3);
+		expect(unusedReads).toBe(3);
+		expect(
+			() => new NqlCompiler({ params: { unused: Number.NaN } }, schema),
+		).toThrow('Named parameter :unused must be a finite number');
+	});
+
 	it('does not leak virtual binding tables across successful compile calls on a reused compiler', () => {
 		const compiler = new NqlCompiler(undefined, schema);
 

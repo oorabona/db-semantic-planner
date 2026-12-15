@@ -5,7 +5,7 @@ import {
 	planInScope,
 	resolveReportIncludes,
 } from '@dbsp/core/internal';
-import { markPlannedReport } from '@dbsp/types/internal';
+import { isPlannedReport, markPlannedReport } from '@dbsp/types/internal';
 import { andExpr } from './ast-helpers.js';
 import { assertRelationalOutput } from './relational-output.js';
 import { compileResolvedCondition } from './resolved-condition-compiler.js';
@@ -178,9 +178,14 @@ export function issuedReadPlan(
 		(bindingNames?.size ?? 0) > 0 ||
 		(scope?.sources.size ?? 0) > 0;
 	const issued = scopeHasLocalNames ? undefined : getRelationalReadPlan(query);
-	if (issued) return { report: issued };
-	if (entry.planIn)
-		return { report: entry.planIn(sourceClassifier(bindingNames, scope)) };
+	const report =
+		issued ?? entry.planIn?.(sourceClassifier(bindingNames, scope));
+	// This entry comes from a compatible builder in the shared read registry.
+	// The public direct-report entry point still checks local plan authority.
+	if (report)
+		return {
+			report: isPlannedReport(report) ? report : markPlannedReport(report),
+		};
 	return { filters: entry.filters };
 }
 

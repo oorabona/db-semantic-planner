@@ -28,6 +28,7 @@ import {
 	TABLE_META,
 	type TableRef,
 } from './table-ref.js';
+import { createColumnRef } from './table-ref-factory.js';
 
 // ============================================================================
 // Test fixtures: Mock TableRef for type testing
@@ -326,10 +327,11 @@ describe('Type guards', () => {
 		_columns: {} as Record<string, unknown>,
 	};
 
-	const mockAliasedColumn = {
-		...mockColumnRef,
-		_alias: 'userId',
-	};
+	const issuedColumn = createColumnRef('users', 'id') as ColumnRef<
+		'users',
+		'id',
+		number
+	>;
 
 	describe('isTableRef', () => {
 		it('should return true for TableRef objects', () => {
@@ -346,8 +348,9 @@ describe('Type guards', () => {
 	});
 
 	describe('isColumnRef', () => {
-		it('should return true for ColumnRef objects', () => {
-			expect(isColumnRef(mockColumnRef)).toBe(true);
+		it('recognizes an issued ColumnRef and refuses an application marker', () => {
+			expect(isColumnRef(issuedColumn)).toBe(true);
+			expect(isColumnRef(mockColumnRef)).toBe(false);
 		});
 
 		it('should return false for non-ColumnRef values', () => {
@@ -389,11 +392,11 @@ describe('Type guards', () => {
 
 	describe('isAliasedColumn', () => {
 		it('should return true for AliasedColumn objects', () => {
-			expect(isAliasedColumn(mockAliasedColumn)).toBe(true);
+			expect(isAliasedColumn(issuedColumn.as('userId'))).toBe(true);
 		});
 
 		it('should return false for regular ColumnRef', () => {
-			expect(isAliasedColumn(mockColumnRef)).toBe(false);
+			expect(isAliasedColumn(issuedColumn)).toBe(false);
 		});
 
 		it('should return false for non-ColumnRef values', () => {

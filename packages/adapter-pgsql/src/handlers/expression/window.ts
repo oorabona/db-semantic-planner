@@ -6,9 +6,13 @@
  * Produces FuncCall nodes with WindowDef (OVER clause).
  */
 
+import { assertCompatibleValue } from '@dbsp/core/internal';
 import type { Node, SortBy, WindowDef } from '@pgsql/types';
 import { guardInferredArrayValue } from '../../column-array-null-guard.js';
-import { unwrapParamIntent } from '../../param-intent.js';
+import {
+	unwrapIssuedParamIntent,
+	unwrapParamIntent,
+} from '../../param-intent.js';
 import type {
 	CompilerState,
 	Decision,
@@ -226,7 +230,8 @@ function createLagLeadHandler(
 
 			// Optional default value
 			if (decision.value !== undefined) {
-				const bound = unwrapParamIntent(decision.value);
+				assertCompatibleValue(decision.value, funcName);
+				const bound = unwrapIssuedParamIntent(decision.value);
 				const node = bindParameter(bound, state);
 				const type = expressionNativeArrayType(column, ctx);
 				args.push(
@@ -338,7 +343,8 @@ export const genericWindowHandler: ExpressionHandler = {
 
 		// Add default value for lag/lead
 		if (decision.value !== undefined) {
-			const bound = unwrapParamIntent(decision.value);
+			assertCompatibleValue(decision.value, funcName);
+			const bound = unwrapIssuedParamIntent(decision.value);
 			const node = bindParameter(bound, state);
 			const type =
 				(funcName.toLowerCase() === 'lag' ||

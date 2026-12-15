@@ -130,7 +130,7 @@ describe('SC-05: basic batch update', () => {
 		expect(result.parameters[1]).toEqual([100, 200, 300]);
 	});
 
-	it('refuses a param-shaped record and carries other plain objects', () => {
+	it('carries plain records whole, including records that resemble expressions', () => {
 		const adapter = createBatchAdapter();
 		const literalShaped = { kind: 'literal', value: 'x' };
 		const carried = adapter.compileBatchUpdate({
@@ -147,26 +147,23 @@ describe('SC-05: basic batch update', () => {
 			[literalShaped, 5],
 		]);
 
-		const message =
-			"Invalid update: batchSet row 0 column 'callee_id' is an object shaped like a param() intent; pass JSON.stringify(document) if it is JSON data for a json column, or use set() per row";
-		expect(() =>
-			adapter.compileBatchUpdate({
-				type: 'batchUpdate',
-				table: 'calls',
-				matchColumns: ['id'],
-				updates: [{ id: 1, callee_id: { kind: 'param', value: 7 } }],
-			}),
-		).toThrow(message);
-		expect(() =>
+		expect(
 			batchOn('jsonb').compileBatchUpdate({
 				type: 'batchUpdate',
 				table: 't',
 				matchColumns: ['k'],
-				updates: [{ k: 1, v: { kind: 'param', value: 7 } }],
-			}),
-		).toThrow(
-			"Invalid update: batchSet row 0 column 'v' is an object shaped like a param() intent; pass JSON.stringify(document) if it is JSON data for a json column, or use set() per row",
-		);
+				updates: [
+					{ k: 1, v: { kind: 'param', value: 7 } },
+					{ k: 2, v: { kind: 'ref', column: 'k', outer: true } },
+				],
+			}).parameters,
+		).toEqual([
+			[1, 2],
+			[
+				{ kind: 'param', value: 7 },
+				{ kind: 'ref', column: 'k', outer: true },
+			],
+		]);
 	});
 });
 
@@ -550,7 +547,6 @@ describe('batchSet cells are plain values a column array carries (#1089)', () =>
 			[subquery('calls'), 'a query builder'],
 			[caseWhen(eq('k', 1), literal('x')), 'an unfinished caseWhen()'],
 			[orm.select('calls'), 'a query builder'],
-			[{ kind: 'ref', outer: true }, 'outerRef()'],
 		];
 		const remedy = (word: string) =>
 			word === 'outerRef()'

@@ -23,13 +23,22 @@ import {
 } from '@dbsp/types';
 import {
 	assertNoUnsupportedSubqueryModifiers,
+	FIELD_REF_INTENT_IDENTITY,
 	getTrustedNqlRelationFilterFields,
 	isFieldRef,
 	isSubqueryRef,
+	issuedValueMark,
+	NQL_EXPRESSION_IDENTITY,
+	OUTER_REF_BRAND,
+	PARAM_EXPRESSION_IDENTITY,
+	PARAM_INTENT_IDENTITY,
 	resolveDeclaredRelationPath,
 } from '@dbsp/types/internal';
 import { getDefaultFilter } from './default-filter-map.js';
 import {
+	assertCompatibleValue,
+	coerceListElement,
+	paramWrapperValue,
 	refuseTypedFunctionArguments,
 	refuseTypedFunctionObjects,
 	refuseTypedFunctionOriginRef,
@@ -56,23 +65,68 @@ export interface HavingAggregate {
 }
 
 function isExpression(value: unknown): value is { intent: ExpressionIntent } {
-	return (
-		value !== null && typeof value === 'object' && EXPRESSION_BRAND in value
-	);
+	return issuedValueMark(value, EXPRESSION_BRAND) === true;
 }
 function isRef(value: unknown): value is { target: string } {
-	return value !== null && typeof value === 'object' && REF_BRAND in value;
+	return issuedValueMark(value, REF_BRAND) === 'ref';
 }
 
-/** Preserve the legacy ON and include-body correlation refusals; parameter payloads are opaque. */
-function containsOuterReference(value: unknown): boolean {
-	if (!value || typeof value !== 'object' || isParamIntent(value)) return false;
+const MIXED_OPERAND_FIELDS = new Set([
+	'value',
+	'values',
+	'args',
+	'extraArgs',
+	'left',
+	'right',
+	'pattern',
+	'key',
+]);
+
+/** Range constructors have typed lower and upper operand slots. */
+function rangeValueOperand(
+	value: unknown,
+): { lower?: unknown; upper?: unknown; bounds?: string } | undefined {
+	if (value === null || typeof value !== 'object') return undefined;
+	if (isExpression(value) || paramWrapperValue(value) !== undefined)
+		return undefined;
+	return 'lower' in value || 'upper' in value
+		? (value as { lower?: unknown; upper?: unknown; bounds?: string })
+		: undefined;
+}
+
+/** Preserve correlation refusals without looking inside bound application data. */
+function containsOuterReference(value: unknown, mixed = false): boolean {
+	if (!value || typeof value !== 'object') return false;
+	if (issuedValueMark(value, OUTER_REF_BRAND) === true) return true;
+	if (
+		issuedValueMark(value, PARAM_EXPRESSION_IDENTITY) === true ||
+		issuedValueMark(value, PARAM_INTENT_IDENTITY) === true
+	)
+		return false;
+	if (isExpression(value)) return containsOuterReference(value.intent);
+	if (
+		mixed &&
+		issuedValueMark(value, NQL_EXPRESSION_IDENTITY) !== true &&
+		issuedValueMark(value, FIELD_REF_INTENT_IDENTITY) !== true
+	)
+		return false;
+	if (isParamIntent(value)) return false;
 	if (isSubqueryRef(value) && value.outer === true) return true;
-	return Object.values(value).some((item) =>
-		Array.isArray(item)
-			? item.some(containsOuterReference)
-			: containsOuterReference(item),
-	);
+	if ('kind' in value && value.kind === 'range' && 'value' in value) {
+		const bounds = rangeValueOperand(value.value);
+		if (bounds !== undefined)
+			return (
+				containsOuterReference(bounds.lower, true) ||
+				containsOuterReference(bounds.upper, true)
+			);
+	}
+	return Object.entries(value).some(([key, child]) => {
+		const operand = MIXED_OPERAND_FIELDS.has(key);
+		return Array.isArray(child) &&
+			(!operand || key === 'values' || key === 'args' || key === 'extraArgs')
+			? child.some((item) => containsOuterReference(item, operand))
+			: containsOuterReference(child, operand);
+	});
 }
 
 /** One traversal, with one shared allocator and no reconstruction of ancestor name sets. */
@@ -1213,11 +1267,11 @@ export function resolveConditionContext(
 			value: unknown,
 			stringsAreColumns = false,
 		): ResolvedExpression => {
-			if (isParamIntent(value))
-				return { kind: 'parameter', value: value.value };
+			const param = paramWrapperValue(value);
+			if (param !== undefined) return { kind: 'parameter', value: param.value };
 			if (isExpression(value)) return expr(value.intent);
 			if (isRef(value)) return ref(value.target);
-			if (value !== null && typeof value === 'object' && 'kind' in value)
+			if (issuedValueMark(value, NQL_EXPRESSION_IDENTITY) === true)
 				return expr(value as ExpressionIntent);
 			return stringsAreColumns && typeof value === 'string'
 				? ref(value)
@@ -1226,6 +1280,9 @@ export function resolveConditionContext(
 		const caseValue = (value: unknown): ResolvedExpression => {
 			if (value == null) return { kind: 'literal', value: null };
 			if (typeof value === 'string') return ref(value);
+			// CASE results are expression-only fields in the typed grammar.
+			if (typeof value === 'object' && 'kind' in value)
+				return expr(value as ExpressionIntent);
 			return arg(value);
 		};
 		switch (input.kind) {
@@ -1395,35 +1452,18 @@ export function resolveConditionContext(
 				);
 		}
 	};
-	// The public param() wrapper is an ExpressionRef; read it as its ParamIntent, once.
-	const authoredParam = (value: unknown): unknown =>
-		isExpression(value) && isParamIntent(value.intent) ? value.intent : value;
 	const parameter = (
 		value: unknown,
 		cast: ResolvedCast = 'none',
 	): ResolvedParameter => {
-		const authored = authoredParam(value);
+		assertCompatibleValue(value, 'where');
+		const authored = paramWrapperValue(value);
 		return {
 			kind: 'parameter',
-			value: isParamIntent(authored) ? authored.value : authored,
+			value: authored === undefined ? value : authored.value,
 			cast,
-			bound: isParamIntent(authored),
+			bound: authored !== undefined,
 		};
-	};
-	/**
-	 * A `RangeValue` operand (`{ lower, upper, bounds }`), as opposed to a bound
-	 * `param()`, a scalar or a range-literal string. It compiles to a range
-	 * constructor call, never to a text literal (#1047).
-	 */
-	const rangeValueOperand = (
-		value: unknown,
-	): { lower?: unknown; upper?: unknown; bounds?: string } | undefined => {
-		if (value === null || typeof value !== 'object') return undefined;
-		if (isExpression(value) || isParamIntent(authoredParam(value)))
-			return undefined;
-		return 'lower' in value || 'upper' in value
-			? (value as { lower?: unknown; upper?: unknown; bounds?: string })
-			: undefined;
 	};
 	const rangeParameter = (value: unknown): ResolvedParameter => {
 		const authored = parameter(value, 'range');
@@ -1433,18 +1473,32 @@ export function resolveConditionContext(
 		return { ...authored, cast: 'range-element' };
 	};
 
-	const normalizeList = (raw: unknown): unknown => {
-		const value = authoredParam(raw);
-		if (isParamIntent(value)) return value;
-		if (!Array.isArray(value)) return value;
-		const items = value.map(authoredParam);
-		if (
-			items.length === 1 &&
-			isParamIntent(items[0]) &&
-			Array.isArray(items[0].value)
-		)
-			return items[0];
-		return items.map((v) => (isParamIntent(v) ? v.value : v));
+	const listParameter = (
+		raw: unknown,
+		cast: 'any-array' | 'column-array',
+	): ResolvedParameter => {
+		if (!Array.isArray(raw)) {
+			// A structural ParamIntent here is part of the whole-list grammar.
+			if (isParamIntent(raw))
+				return { kind: 'parameter', value: raw.value, cast, bound: true };
+			return parameter(raw, cast);
+		}
+		let items: unknown[] | undefined;
+		for (let index = 0; index < raw.length; index++) {
+			const wrapper = paramWrapperValue(
+				coerceListElement(raw[index], cast === 'any-array' ? 'any' : 'inArray'),
+			);
+			if (wrapper === undefined) continue;
+			if (
+				cast === 'column-array' &&
+				raw.length === 1 &&
+				Array.isArray(wrapper.value)
+			)
+				return { kind: 'parameter', value: wrapper.value, cast, bound: true };
+			items ??= raw.slice();
+			items[index] = wrapper.value;
+		}
+		return { kind: 'parameter', value: items ?? raw, cast, bound: false };
 	};
 	const visit = (
 		node: WhereIntent,
@@ -1582,8 +1636,21 @@ export function resolveConditionContext(
 		};
 		const leftOperand = (): ResolvedLeftOperand => aliasOperand || left();
 		const rhs = (value: unknown, cast: ResolvedCast): ResolvedRhs => {
-			if (isParamIntent(value)) return parameter(value, cast);
-			if (isFieldRef(value))
+			if (issuedValueMark(value, PARAM_INTENT_IDENTITY) === true)
+				return parameter(value, cast);
+			if (issuedValueMark(value, PARAM_EXPRESSION_IDENTITY) === true)
+				return aliasOperand
+					? parameter(value, cast)
+					: expression(
+							(value as { intent: ExpressionIntent }).intent,
+							current,
+							ranges,
+							enclosing,
+						);
+			if (
+				issuedValueMark(value, FIELD_REF_INTENT_IDENTITY) === true &&
+				isFieldRef(value)
+			)
 				return column(
 					value.alias ? `${value.alias}.${value.column}` : value.column,
 					current,
@@ -1594,7 +1661,10 @@ export function resolveConditionContext(
 			if (isRef(value)) return column(value.target, current, ranges, enclosing);
 			if (isExpression(value))
 				return expression(value.intent, current, ranges, enclosing);
-			if (isSubqueryRef(value))
+			if (
+				issuedValueMark(value, OUTER_REF_BRAND) === true &&
+				isSubqueryRef(value)
+			)
 				return column(
 					value.column,
 					current,
@@ -1611,10 +1681,7 @@ export function resolveConditionContext(
 					left: leftOperand(),
 					operator: node.operator,
 					// A param() wrapper compared with an aggregate keeps the aggregate's cast.
-					right: rhs(
-						aliasOperand ? authoredParam(node.value) : node.value,
-						node.jsonPath ? 'none' : 'column-db-type',
-					),
+					right: rhs(node.value, node.jsonPath ? 'none' : 'column-db-type'),
 					...(node.jsonPath && {
 						jsonPath: node.jsonPath.map((v) => parameter(v)),
 					}),
@@ -1640,17 +1707,14 @@ export function resolveConditionContext(
 							}
 						: {
 								kind: 'values',
-								parameter: parameter(
-									normalizeList(node.values),
-									'column-array',
-								),
+								parameter: listParameter(node.values, 'column-array'),
 							},
 				};
 			case 'any':
 				return {
 					kind: 'any',
 					left: leftOperand(),
-					values: parameter(node.values, 'any-array'),
+					values: listParameter(node.values, 'any-array'),
 				};
 			case 'null':
 				return { kind: 'null', left: leftOperand(), operator: node.operator };

@@ -10,7 +10,11 @@ import {
 	subquery,
 } from '@dbsp/core';
 import type { CompileOptions, PlanReport } from '@dbsp/types';
-import { createPhysicalNameInventory } from '@dbsp/types/internal';
+import {
+	createPhysicalNameInventory,
+	FIELD_REF_INTENT_IDENTITY,
+	issueValue,
+} from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
 import { compileSelect } from '../adapter-compiler-select.js';
 import { defaultFkDerivation } from '../assert-field.js';
@@ -154,11 +158,14 @@ describe('join ON qualified outer reference visibility', () => {
 			for (const field of [false, true]) {
 				const on = (qualifier: string) => {
 					const ref = field
-						? {
-								kind: 'fieldRef' as const,
-								column: `${qualifier}.id`,
-								scope: 'outer' as const,
-							}
+						? issueValue(
+								{
+									kind: 'fieldRef' as const,
+									column: `${qualifier}.id`,
+									scope: 'outer' as const,
+								},
+								FIELD_REF_INTENT_IDENTITY,
+							)
 						: outerRef(`${qualifier}.id`);
 					return nested
 						? inSubquery(

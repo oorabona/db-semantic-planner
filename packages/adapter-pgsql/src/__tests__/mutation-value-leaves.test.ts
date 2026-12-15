@@ -535,7 +535,7 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 		expect(Object.is(viaAccessor.params[1], accessor)).toBe(false);
 		expect(Object.is(viaAccessor.params[3], accessor)).toBe(false);
 		expect(viaAccessor.params[1]).toStrictEqual(viaAccessor.params[3]);
-		expect(getterCalls).toBe(1);
+		expect(getterCalls).toBe(0);
 		const d0 = new Date(0);
 		const d1 = new Date(1);
 		expect(
@@ -872,7 +872,12 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 		for (const options of [undefined, UNNEST])
 			expect(insert(paramShaped, options)).toEqual({
 				sql: 'INSERT INTO posts (id, meta) VALUES ($1, $2), ($3, $4)',
-				params: [1, 5, 2, 6],
+				params: [
+					1,
+					{ kind: 'param', value: 5 },
+					2,
+					{ kind: 'param', value: 6 },
+				],
 			});
 		const x = { kind: 'literal', value: 'x' };
 		const y = { kind: 'literal', value: 'y' };

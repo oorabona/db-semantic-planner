@@ -1,4 +1,6 @@
+import { isProxy } from 'node:util/types';
 import { EXPRESSION_BRAND, REF_BRAND } from '@dbsp/types';
+import { issuedValueMark, OUTER_REF_BRAND } from '@dbsp/types/internal';
 
 /**
  * Whether a `RangeValue` side (`lower` / `upper`) is query structure: an
@@ -6,13 +8,11 @@ import { EXPRESSION_BRAND, REF_BRAND } from '@dbsp/types';
  * whatever its keys.
  */
 export function isRangeSideExpression(child: unknown): boolean {
-	if (!child || typeof child !== 'object') return false;
-	if (EXPRESSION_BRAND in child || REF_BRAND in child) return true;
-	const candidate = child as {
-		readonly kind?: unknown;
-		readonly outer?: unknown;
-	};
-	return candidate.kind === 'ref' && candidate.outer === true;
+	return (
+		issuedValueMark(child, EXPRESSION_BRAND) === true ||
+		issuedValueMark(child, REF_BRAND) === 'ref' ||
+		issuedValueMark(child, OUTER_REF_BRAND) === true
+	);
 }
 
 /** Whether a range condition's `value` is a `RangeValue` (`{ lower, upper }`). */
@@ -21,8 +21,9 @@ export function isRangeValueShape(child: unknown): boolean {
 		!!child &&
 		typeof child === 'object' &&
 		!Array.isArray(child) &&
-		!(EXPRESSION_BRAND in child) &&
-		('lower' in child || 'upper' in child)
+		!isProxy(child) &&
+		issuedValueMark(child, EXPRESSION_BRAND) !== true &&
+		(Object.hasOwn(child, 'lower') || Object.hasOwn(child, 'upper'))
 	);
 }
 
@@ -43,7 +44,7 @@ export function isBoundPayload(
 	if (key !== 'value' && key !== 'values') return false;
 	if (node.kind === 'namedArg') return false;
 	if (!child || typeof child !== 'object') return true;
-	if (EXPRESSION_BRAND in child) return false;
+	if (isRangeSideExpression(child)) return false;
 	return !(
 		node.kind === 'range' &&
 		key === 'value' &&

@@ -1,5 +1,9 @@
 import { exists, plan, ref, schema } from '@dbsp/core';
-import type { ExpressionIntent, PlanReport } from '@dbsp/types';
+import {
+	EXPRESSION_BRAND,
+	type ExpressionIntent,
+	type PlanReport,
+} from '@dbsp/types';
 import { describe, expect, it, vi } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
@@ -20,6 +24,72 @@ function external(): { -readonly [K in keyof PlanReport]: PlanReport[K] } {
 }
 
 describe('external expression authority', () => {
+	it.each(['lag', 'lead'] as const)(
+		'refuses an incompatible mark in a typed %s default',
+		(name) => {
+			const report = plan(
+				{
+					type: 'select',
+					from: 'users',
+					select: {
+						type: 'expressions',
+						columns: [
+							{
+								kind: 'window',
+								function: name,
+								field: 'id',
+								alias: 'previous',
+								offset: 1,
+								defaultValue: Object.defineProperty(
+									{ kind: 'param', value: 7 },
+									EXPRESSION_BRAND,
+									{ value: true },
+								),
+								over: { orderBy: [{ field: 'id', direction: 'asc' }] },
+							},
+						],
+					},
+				},
+				model,
+			);
+			expect(() => adapter.compile(report)).toThrow(
+				'without a compatible DBSP brand',
+			);
+		},
+	);
+
+	it.each(['lag', 'lead'] as const)(
+		'binds a raw %s default document whole',
+		(name) => {
+			const report = external();
+			report.intent = {
+				...report.intent!,
+				select: {
+					type: 'expressions',
+					columns: [
+						{
+							kind: 'window',
+							function: name,
+							field: 'id',
+							alias: 'previous',
+							offset: 1,
+							defaultValue: { kind: 'param', value: 7, kept: true },
+							over: { orderBy: [{ field: 'id', direction: 'asc' }] },
+						},
+					],
+				},
+			};
+			const compiled = adapter.compile(plan(report.intent!, model));
+			expect(compiled.sql).toBe(
+				`SELECT ${name}(users.id, $1, $2) OVER (ORDER BY users.id ASC) AS previous FROM users`,
+			);
+			expect(compiled.parameters).toEqual([
+				1,
+				{ kind: 'param', value: 7, kept: true },
+			]);
+		},
+	);
+
 	for (const slot of ['intent', 'executableIntent'] as const) {
 		it.each<ExpressionIntent>([
 			{
@@ -164,5 +234,70 @@ describe('loaded-copy report authority', () => {
 		expect(second.compile(secondReport).sql).toBe('SELECT rows.* FROM rows');
 		expect(() => second.compile(firstReport)).toThrow(refusal);
 		expect(() => first.compile(secondReport)).toThrow(refusal);
+	});
+
+	it('compiles browser proxy data without probing its identity or prototype', async () => {
+		vi.resetModules();
+		vi.doMock('node:util/types', async (importOriginal) => ({
+			...(await importOriginal<typeof import('node:util/types')>()),
+			isProxy: () => false,
+		}));
+		try {
+			const { param, schema } = await import('@dbsp/core');
+			const { createPgCompileOnlyAdapter } = await import(
+				'../pgsql-adapter.js'
+			);
+			const db = schema({ documents: { doc: 'jsonb' } });
+			const adapter = createPgCompileOnlyAdapter({ model: db.model });
+			const trap = vi.fn(() => {
+				throw new Error('Value admission reflected on a Proxy');
+			});
+			const handler = {
+				get: trap,
+				getOwnPropertyDescriptor: trap,
+				getPrototypeOf: trap,
+				has: trap,
+				ownKeys: trap,
+			};
+			const issued = param('issued scalar');
+			const wrapper = new Proxy(issued, handler);
+			const document = new Proxy({ kind: 'param', value: 'data' }, handler);
+			const proxiedPrototype = Object.create(new Proxy({}, handler), {
+				kept: { value: true, enumerable: true },
+			});
+			const compiled = adapter.compileInsert({
+				type: 'insert',
+				table: 'documents',
+				values: [issued, wrapper, document, proxiedPrototype].map((doc) => ({
+					doc,
+				})),
+			});
+			expect(compiled.sql).toBe(
+				'INSERT INTO documents (doc) VALUES ($1), ($2), ($3), ($4)',
+			);
+			expect(compiled.parameters).toHaveLength(4);
+			expect(compiled.parameters[0]).toBe('issued scalar');
+			expect(compiled.parameters[1] === wrapper).toBe(true);
+			expect(compiled.parameters[2] === document).toBe(true);
+			expect(compiled.parameters[3] === proxiedPrototype).toBe(true);
+
+			const bulk = adapter.compileInsert({
+				type: 'insert',
+				table: 'documents',
+				values: Array.from({ length: 51 }, (_, index) => ({
+					doc: index === 0 ? document : { index },
+				})),
+			});
+			expect(bulk.sql).toBe(
+				`INSERT INTO documents (doc) VALUES ${Array.from({ length: 51 }, (_, index) => `($${index + 1})`).join(', ')}`,
+			);
+			expect(bulk.parameters).toHaveLength(51);
+			expect(bulk.parameters[0] === document).toBe(true);
+			expect(bulk.parameters[50]).toEqual({ index: 50 });
+			expect(trap).not.toHaveBeenCalled();
+		} finally {
+			vi.doUnmock('node:util/types');
+			vi.resetModules();
+		}
 	});
 });

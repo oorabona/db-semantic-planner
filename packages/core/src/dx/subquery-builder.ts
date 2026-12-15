@@ -1,5 +1,11 @@
-import { brandValue, EXPRESSION_BRAND } from '@dbsp/types';
-import { OUTER_REF_BRAND } from '@dbsp/types/internal';
+import { EXPRESSION_BRAND } from '@dbsp/types';
+import {
+	brandIssuedValue,
+	issueValue,
+	OUTER_REF_BRAND,
+	SUBQUERY_EXPRESSION_BRAND,
+} from '@dbsp/types/internal';
+import { BRAND } from './symbols.js';
 /**
  * @module subquery-builder
  * Subquery builder for scalar subquery expressions in WHERE clauses.
@@ -74,6 +80,7 @@ export class SubqueryBuilder {
 
 	constructor(table: string) {
 		this._from = table;
+		issueValue(this, BRAND, 'SubqueryBuilder');
 	}
 
 	/**
@@ -271,10 +278,6 @@ export class SubqueryBuilder {
  * across copies of the package, and a plain object (a JSON value with a
  * `_type: 'subquery'` key) never carries it.
  */
-const SUBQUERY_EXPRESSION_BRAND: unique symbol = Symbol.for(
-	'dbsp:subquery-expression',
-);
-
 export class SubqueryExpression {
 	readonly _type = 'subquery' as const;
 	readonly [SUBQUERY_EXPRESSION_BRAND] = true as const;
@@ -282,6 +285,7 @@ export class SubqueryExpression {
 
 	constructor(intent: QueryIntent) {
 		this.intent = intent;
+		issueValue(this, SUBQUERY_EXPRESSION_BRAND);
 	}
 
 	/**
@@ -321,7 +325,7 @@ export class SubqueryExpression {
 	 * ])
 	 */
 	asExpr(alias: string): ExpressionSpec {
-		return brandValue(
+		return brandIssuedValue(
 			{
 				intent: { kind: 'subquery', query: this.intent, as: alias },
 			},
@@ -379,7 +383,7 @@ export function outerRef(column: string): SubqueryRefIntent {
 	//
 	// `SubqueryRefIntent` now declares `readonly outer?: true` so the object
 	// literal is type-safe and no cast is needed.
-	return brandValue(
+	return brandIssuedValue(
 		{ kind: 'ref', column, outer: true } satisfies SubqueryRefIntent,
 		OUTER_REF_BRAND,
 		true,

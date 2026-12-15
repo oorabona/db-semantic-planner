@@ -124,8 +124,7 @@ describe('SC-01: large batch (100 rows) uses unnest', () => {
 			literalShaped,
 			...Array.from({ length: 98 }, (_, i) => `v${i + 2}`),
 		]);
-		// A ParamIntent-shaped cell is unwrapped by VALUES, so its batch takes VALUES
-		// on both strategies (ADR 0011 delivery 4).
+		// Keep the plain document on VALUES, preserving the historical carrier choice.
 		const paramShaped = adapter.compileInsert({
 			type: 'insert',
 			table: 'embeddings',
@@ -140,7 +139,7 @@ describe('SC-01: large batch (100 rows) uses unnest', () => {
 		).toBe(true);
 		expect(paramShaped.parameters.slice(0, 4)).toEqual([
 			1,
-			7,
+			{ kind: 'param', value: 7 },
 			2,
 			literalShaped,
 		]);

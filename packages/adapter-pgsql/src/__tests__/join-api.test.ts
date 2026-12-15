@@ -22,6 +22,7 @@ import {
 	schema,
 } from '@dbsp/core';
 import type { WhereComparisonIntent } from '@dbsp/types';
+import { FIELD_REF_INTENT_IDENTITY, issueValue } from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
@@ -127,7 +128,10 @@ describe('FR-10 Block 2: JoinIntent SQL compilation', () => {
 			kind: 'comparison',
 			field: 'embeddings.id',
 			operator: 'lt',
-			value: { kind: 'fieldRef', column: 'id', scope: 'outer' },
+			value: issueValue(
+				{ kind: 'fieldRef', column: 'id', scope: 'outer' },
+				FIELD_REF_INTENT_IDENTITY,
+			),
 		};
 		const dump = (orm as any)
 			.select('embeddings')
@@ -267,7 +271,10 @@ describe('FR-10 Block 2: JOIN ON aliases pre-population', () => {
 			kind: 'comparison',
 			field: 'embeddings.id',
 			operator: 'eq',
-			value: { kind: 'fieldRef', column: 'id', scope: 'outer' as const },
+			value: issueValue(
+				{ kind: 'fieldRef', column: 'id', scope: 'outer' as const },
+				FIELD_REF_INTENT_IDENTITY,
+			),
 		};
 		const dump = (orm as any)
 			.select('embeddings')
@@ -284,7 +291,10 @@ describe('FR-10 Block 2: JOIN ON aliases pre-population', () => {
 			kind: 'comparison',
 			field: 'embeddings.id',
 			operator: 'eq',
-			value: { kind: 'fieldRef', column: 'id', scope: 'outer' as const },
+			value: issueValue(
+				{ kind: 'fieldRef', column: 'id', scope: 'outer' as const },
+				FIELD_REF_INTENT_IDENTITY,
+			),
 		};
 		expect(() =>
 			(orm as any)

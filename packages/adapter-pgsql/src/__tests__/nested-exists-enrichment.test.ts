@@ -20,7 +20,6 @@ import {
 	createOrm,
 	eq,
 	exists,
-	InvalidOperationError,
 	or,
 	outerRef,
 	POSTGRESQL_CAPABILITIES,
@@ -410,62 +409,22 @@ describe('nested exists — string[] relationFilter inside outer exists', () => 
 //   scalar still allows them (regression guard for propagation).
 // ---------------------------------------------------------------------------
 
-describe('scalar guard: limit and orderBy rejected', () => {
-	it('a structural { buildIntent } object with LIMIT is refused by name before planning (ADR 0011 delivery 5)', () => {
-		const orm = buildOrm();
-		const withLimit = {
-			buildIntent: () =>
-				({
-					type: 'select' as const,
-					from: 'posts',
-					select: {
-						type: 'aggregate' as const,
-						fn: 'count' as const,
-						field: 'id',
-					},
-					limit: 1,
-				}) as any,
-		};
-		// An object exposing buildIntent() is not a select builder: eq() refuses
-		// it by name, so the direct-path modifier guard is never reached.
-		expect(() => {
-			(orm as any)
-				.select('users')
-				.where(eq('id', withLimit as any))
-				.dump();
-		}).toThrow(
-			new InvalidOperationError(
-				'eq',
-				'this builder is not a subquery; use orm.select(...), subquery(table) or a SubqueryExpression',
-			),
-		);
-	});
-
-	it('a structural { buildIntent } object with ORDER BY is refused by name before planning (ADR 0011 delivery 5)', () => {
-		const orm = buildOrm();
-		const withOrder = {
-			buildIntent: () =>
-				({
-					type: 'select' as const,
-					from: 'posts',
-					select: { type: 'fields' as const, fields: ['id'] as const },
-					orderBy: [{ field: 'id', direction: 'asc' as const }],
-				}) as any,
-		};
-		// An object exposing buildIntent() is not a select builder: eq() refuses
-		// it by name, so the direct-path modifier guard is never reached.
-		expect(() => {
-			(orm as any)
-				.select('users')
-				.where(eq('id', withOrder as any))
-				.dump();
-		}).toThrow(
-			new InvalidOperationError(
-				'eq',
-				'this builder is not a subquery; use orm.select(...), subquery(table) or a SubqueryExpression',
-			),
-		);
-	});
+describe('unissued scalar subquery shapes', () => {
+	it.each([{ limit: 1 }, { orderBy: [{ field: 'id', direction: 'asc' }] }])(
+		'binds a builder-shaped operand as data when its payload is %j',
+		(modifier) => {
+			const orm = buildOrm();
+			const data = {
+				...modifier,
+				buildIntent: () => {
+					throw new Error('application method was called');
+				},
+			};
+			const { sql, params } = orm.select('users').where(eq('id', data)).dump();
+			expect(sql).toBe('SELECT users.* FROM users WHERE users.id = $1');
+			expect(params).toEqual([data]);
+		},
+	);
 });
 
 // ---------------------------------------------------------------------------

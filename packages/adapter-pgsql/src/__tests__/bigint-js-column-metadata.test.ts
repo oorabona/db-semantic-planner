@@ -18,6 +18,7 @@ import type {
 	TableIR,
 } from '@dbsp/types';
 import { NotYetSupportedError } from '@dbsp/types';
+import { issueValue, NQL_EXPRESSION_IDENTITY } from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
 import {
 	buildCompiledColumnProjections,
@@ -169,7 +170,7 @@ describe('bigint js column metadata provenance', () => {
 							{
 								kind: 'function',
 								name: 'count',
-								args: [{ kind: 'star' }],
+								args: [issueValue({ kind: 'star' }, NQL_EXPRESSION_IDENTITY)],
 								as: 'total',
 							},
 						],
@@ -1284,7 +1285,7 @@ describe('characterisation: read types through positional merges over local rela
 	const lower = (arg: Intent) => ({
 		kind: 'function',
 		name: 'lower',
-		args: [arg],
+		args: [issueValue(arg, NQL_EXPRESSION_IDENTITY)],
 	});
 	const where = (field: string, operator: string, value: unknown) => ({
 		kind: 'comparison',
@@ -1548,7 +1549,7 @@ describe('characterisation: read types through positional merges over local rela
 						select: columns(lower({ kind: 'column', column: 'name' }), {
 							kind: 'function',
 							name: 'upper',
-							args: [{ kind: 'column', column: 'name' }],
+							args: ['name'],
 						}),
 					},
 				},

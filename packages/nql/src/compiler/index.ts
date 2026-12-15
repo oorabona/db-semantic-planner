@@ -86,7 +86,7 @@ import {
 	UnresolvedSelectAllOutputSchemaError,
 } from './compile-query.js';
 import { compileSelectClause } from './compile-select.js';
-import { validateParamsMap } from './expression-utils.js';
+import { captureParamsMap, validateParamsMap } from './expression-utils.js';
 
 export { UnresolvedSelectAllOutputSchemaError } from './compile-query.js';
 // Re-export public types
@@ -511,6 +511,7 @@ function markReadBindingDependenciesRequiringSnapshot(
 export class NqlCompiler {
 	private readonly ctx: CompilerContext;
 	private readonly fns: CompilerFns;
+	private readonly initialParams: Readonly<Record<string, unknown>>;
 
 	constructor(options?: NqlCompilerOptions, schema?: ColumnValidatorSchema) {
 		const keywords =
@@ -531,6 +532,7 @@ export class NqlCompiler {
 		const params = options?.params ?? {};
 		const allowInternalParams = allowsInternalParams(options);
 		validateParamsMap(params, { allowInternalParams });
+		this.initialParams = params;
 
 		this.ctx = {
 			currentFromTable: undefined,
@@ -541,7 +543,7 @@ export class NqlCompiler {
 			validator,
 			bindingOutputColumns: new Map(),
 			bindingRelationFilters: new Map(),
-			params,
+			params: {},
 			maxAnyItems: maxAnyItemsRaw ?? MAX_ANY_ITEMS,
 			allowUnfilteredMutations: options?.allowUnfilteredMutations ?? false,
 			allowInternalParams,
@@ -565,8 +567,10 @@ export class NqlCompiler {
 	 */
 	compile(program: NqlProgram): CompileResult {
 		try {
+			this.ctx.params = captureParamsMap(this.initialParams, this.ctx);
 			return this.compileProgram(program);
 		} finally {
+			this.ctx.params = {};
 			this.ctx.bindingOutputColumns.clear();
 			this.ctx.bindingRelationFilters.clear();
 			this.ctx.lastMutationReturningItems = undefined;

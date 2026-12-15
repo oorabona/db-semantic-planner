@@ -17,6 +17,7 @@ import {
 	schema,
 } from '@dbsp/core';
 import type { WhereComparisonIntent } from '@dbsp/types';
+import { FIELD_REF_INTENT_IDENTITY, issueValue } from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
@@ -222,7 +223,10 @@ describe('FR-3: batchValues()', () => {
 			kind: 'comparison',
 			field: 'calls.id',
 			operator: 'eq',
-			value: { kind: 'fieldRef', column: 'id', scope: 'outer' },
+			value: issueValue(
+				{ kind: 'fieldRef', column: 'id', scope: 'outer' },
+				FIELD_REF_INTENT_IDENTITY,
+			),
 		};
 		const dump = (orm as any)
 			.select('calls')

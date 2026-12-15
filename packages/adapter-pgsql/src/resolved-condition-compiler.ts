@@ -67,10 +67,10 @@ import { compileLiteralNullComparison } from './handlers/where/literal-null.js';
 import { compileNull } from './handlers/where/null.js';
 import { compileRangeParameter } from './handlers/where/range.js';
 import {
-	compileValue,
 	resolveAddressedColumn,
 	resolveAddressedColumnMetadata,
 } from './handlers/where/utils.js';
+import { unwrapIssuedParamIntent } from './param-intent.js';
 import { createParamRef, createTypeCastParamRef } from './param-ref.js';
 import { renumberParamRefsInAst } from './param-renumber.js';
 import { queryLocal, resolveDeclaredIdentifier } from './sql-identifier.js';
@@ -997,7 +997,8 @@ function compileResolvedConditionUnchecked(
 				};
 				const arrayType = columnType(tree.left, ctx, state);
 				const checkedBound = (value: unknown): Node => {
-					const node = compileValue(value, state, undefined, true);
+					state.parameters.push(unwrapIssuedParamIntent(value));
+					const node = createParamRef(++state.paramIndex);
 					return arrayType !== undefined &&
 						isKnownNativeArrayType(arrayType) &&
 						'ParamRef' in node

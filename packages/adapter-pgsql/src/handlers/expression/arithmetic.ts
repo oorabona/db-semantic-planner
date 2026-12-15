@@ -33,7 +33,6 @@ function resolveOperand(
 	if (
 		typeof operand === 'object' &&
 		operand !== null &&
-		'kind' in operand &&
 		ctx.compileNqlSelectExpression
 	) {
 		return ctx.compileNqlSelectExpression(

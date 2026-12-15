@@ -93,7 +93,7 @@ Every argument belongs to one of four classes, recorded per argument in the appe
    - the schema `ref()` marker (`REF_BRAND`, `schema.ts:654`). On the right of a filter its `target` resolves to a
      column, as today (`resolved-conditions.ts:56`, `:1102`; `eq('users.id', ref('filter.id'))` gives `ON users.id =
      filter.id`, `batch-values.test.ts:222`). `param(ref(...))` stays opaque;
-   - the result of `outerRef(column)`, a plain `{ kind: 'ref', column, outer: true }`. It keeps its `outer` marker
+   - the result of `outerRef(column)`, a marked `{ kind: 'ref', column, outer: true }`. It keeps its `outer` marker
      until core's scope resolver binds it, and is never bound as a parameter.
 
    A `QueryBuilder` or `SubqueryBuilder` in a leaf becomes a scalar subquery expression. Its filter policy has three
@@ -102,7 +102,12 @@ Every argument belongs to one of four classes, recorded per argument in the appe
    - its own registered policy;
    - an explicit opt-out.
 
-   An expression object is never bound as a parameter.
+   The factory or builder constructor registers the identity in the shared
+   brand registry. In a mixed value position, an application record with
+   the same keys binds whole as data. Use `param(value)` to bind a value and
+   `outerRef(column)` to refer to an enclosing scope. In the typed
+   `kind: 'function'` form, compiler-issued arguments retain their meaning
+   and plain documents bind whole. Use `fn()` for public expression objects.
 2. **A plain value follows the position.**
    - **Reference position:**
      - a string is a column;
@@ -130,12 +135,11 @@ Every argument belongs to one of four classes, recorded per argument in the appe
        - `gt`, `gte`, `lt`, `lte`, `like` and `ilike` refuse a raw `null` ("cannot compare with literal null");
        - `update.set` inlines `NULL` and `doUpdate` binds it, with the same result;
        - only `param(null)` and the positions that bind a null today bind it.
-3. **Explicit markers override the position in every A and B leaf.** Class D surfaces keep their own contracts:
-   `batchSet` row cells are plain values, and NQL is out of scope. An expression, `param()`, `sql()` or `outerRef()`
-   cell, and a plain document shaped like a `param()` or `outerRef()` intent, is refused by name (#1089): a DX object
-   in a cell never produced valid data (PostgreSQL rejected it, or its internal JSON was stored), and a plain document
-   of one of those shapes, which a batch could store, is read as a marker by the single-row path (`set()` unwraps a
-   param-shaped record), so it is refused to remove that divergence; pass `JSON.stringify(document)` for JSON data.
+3. **Explicit markers override the position in every A and B leaf.** Class D surfaces keep their carrier rules.
+   `batchSet()` accepts plain values in row cells and refuses an issued expression, `param()`, `sql()` or
+   `outerRef()` by name. A plain parameter-shaped or outer-reference-shaped document binds whole in an
+   assignment when the carrier accepts it. Match keys and `batchValues()` write-source cells still refuse
+   these shapes. See [the mutation guide](../../packages/docs/guide/mutations.md#values) for carrier details.
    - `param(v)` always binds v, except that an array `v` assigned directly to a json/jsonb column binds its JSON text
      (#1135); a parameter inside an expression binds v unchanged;
    - `literal(v)` always inlines v, a string `literal()` in a CASE result included;

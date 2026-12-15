@@ -1053,7 +1053,9 @@ describe('NQL beforeMutation written values', () => {
 
 		await orm.nql<unknown>`insert into users set name = ${'caller'}`.run();
 
-		expect(statements[0]!.parameters).toEqual(['first']);
+		expect(statements[0]!.parameters).toEqual([
+			{ kind: 'param', value: 'first' },
+		]);
 	});
 
 	it('refuses an expression value in NQL beforeMutation data', async () => {

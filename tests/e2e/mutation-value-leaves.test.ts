@@ -4,8 +4,11 @@
  * above the default batchThreshold of 50), and expression values compile.
  */
 
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { createSecretKey, webcrypto } from 'node:crypto';
+import { cp, mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { types as nodeTypes } from 'node:util';
 import { runInNewContext } from 'node:vm';
 import {
@@ -13,6 +16,7 @@ import {
 	any,
 	array,
 	batchValues,
+	caseWhen,
 	cast,
 	createHookManager,
 	createOrm,
@@ -43,7 +47,11 @@ import {
 	schema,
 	subquery,
 } from '@dbsp/core';
-import { compile as compileNql } from '@dbsp/nql';
+import {
+	compile as compileNql,
+	NqlCompiler,
+	parse as parseNql,
+} from '@dbsp/nql';
 import type {
 	CompiledNqlQuery,
 	ModelIR,
@@ -78,6 +86,24 @@ import { sql } from './testkit/sql.js';
 
 const SCHEMA = 'mutation_value_leaves_e2e';
 
+function submittedWrites(
+	calls: readonly (readonly unknown[])[],
+	prefix: string,
+) {
+	return calls.flatMap(([statement, parameters]) => {
+		const config = statement as { text: string; values: unknown[] } | undefined;
+		const sql = typeof statement === 'string' ? statement : config?.text;
+		if (!sql?.startsWith(prefix)) return [];
+		const values = typeof statement === 'string' ? parameters : config?.values;
+		return [
+			{
+				sql,
+				parameters: JSON.parse(JSON.stringify(values ?? [])),
+			},
+		];
+	});
+}
+
 const db = schema({
 	posts: {
 		id: { type: 'integer', primaryKey: true },
@@ -102,6 +128,7 @@ const db = schema({
 		id: { type: 'integer', primaryKey: true },
 		ts: { type: 'timestamp', dbType: 'timestamp', nullable: true },
 		j: { type: 'json', dbType: 'json', nullable: true },
+		j2: { type: 'json', dbType: 'json', nullable: true },
 	},
 	nt: {
 		id: { type: 'integer', primaryKey: true },
@@ -6343,6 +6370,13 @@ describe('matchInput', () => {
 				.execute(),
 		).resolves.toStrictEqual(stored);
 		await expect(
+			orm()
+				.insert('cells')
+				.values({ doc: param(doc) })
+				.returning(['doc'], enabled)
+				.execute(),
+		).resolves.toStrictEqual(stored);
+		await expect(
 			asWritten(doc)
 				.insert('cells')
 				.values({ doc: null } as never)
@@ -6378,7 +6412,52 @@ describe('matchInput', () => {
 		expect(await query(`SELECT doc FROM ${scope}.cells ORDER BY id`)).toEqual([
 			{ doc: { kind: 'ref', column: 'id', outer: true } },
 			{ doc: { kind: 'ref', column: 'id', outer: true } },
+			{ doc: { kind: 'ref', column: 'id', outer: true } },
 		]);
+	});
+
+	it('carries JSON in matching writes when a symbol holds no expression mark', async () => {
+		const doc = Object.defineProperty(
+			{ kind: 'param', value: 7 },
+			Symbol.for('dbsp.expression.v1'),
+			{ value: false },
+		);
+		await expect(
+			orm()
+				.insert('cells')
+				.values({ doc })
+				.returning(['doc'], enabled)
+				.execute(),
+		).resolves.toStrictEqual([{ doc: { kind: 'param', value: 7 } }]);
+		expect(await query(`SELECT doc FROM ${scope}.cells ORDER BY id`)).toEqual([
+			{ doc: { kind: 'param', value: 7 } },
+		]);
+	});
+
+	it('distinguishes a descriptor-only matching payload from a factory parameter', async () => {
+		const payload = { kind: 'param', value: 7 };
+		const marked = Object.defineProperty(
+			{ ...payload },
+			Symbol.for('dbsp.expression.v1'),
+			{ value: true },
+		);
+		const write = orm()
+			.insert('cells')
+			.values({ doc: marked })
+			.returning(['doc'], enabled);
+		await expect(write.execute()).rejects.toThrow(
+			'without a compatible DBSP brand',
+		);
+		expect(await query(`SELECT doc FROM ${scope}.cells ORDER BY id`)).toEqual(
+			[],
+		);
+		await expect(
+			orm()
+				.insert('cells')
+				.values({ doc: param(payload) })
+				.returning(['doc'], enabled)
+				.execute(),
+		).resolves.toStrictEqual([{ doc: { kind: 'param', value: 7 } }]);
 	});
 
 	it('carries an unqualified custom scalar whose name starts with an underscore', async () => {
@@ -7330,7 +7409,7 @@ describe('matchInput', () => {
 						.execute(),
 				).rejects.toThrow(
 					expect.objectContaining({
-						message: `Invalid ${mode}: returning({ matchInput }) cannot carry column 'doc': row 1 has an expression cell; remove matchInput to keep it`,
+						message: `Invalid ${mode}: returning({ matchInput }) cannot carry column 'doc': row 1 has a value issued without a compatible DBSP brand; remove matchInput to keep it`,
 					}),
 				);
 				expect(recordings).toStrictEqual([]);
@@ -7340,7 +7419,7 @@ describe('matchInput', () => {
 				await expect(ordinary.execute()).resolves.toStrictEqual([
 					{ doc: { kind: 'ref', tag: 'kept' } },
 				]);
-				expect(outer).toHaveBeenCalled();
+				expect(outer).not.toHaveBeenCalled();
 				await query(`TRUNCATE ${scope}.null_setting`);
 				recordings.length = 0;
 			}
@@ -7349,166 +7428,52 @@ describe('matchInput', () => {
 		}
 	});
 
-	it('decides ambiguous mutation accessors at compilation without changing known builder refusals', async () => {
+	it('uses identity for builder admission without inspecting application getters', async () => {
 		const { connection, recordings } = recordingPool();
-		const priorHook = vi.fn();
-		const hooks = createHookManager().beforeMutation((ctx) => {
-			priorHook();
-			return ctx;
-		});
 		try {
-			const guarded = makeMatchOrm(connection, hooks);
 			const db = makeMatchOrm(connection);
-			for (const method of ['buildIntent', 'buildSubqueryIntent']) {
-				const invalidMethod = vi.fn(() => () => null);
-				const invalidSet = {
-					doc: Object.defineProperty({}, method, { get: invalidMethod }),
-				} as never;
-				expect(() => db.update('null_setting').set(invalidSet)).toThrow(
-					notSubquery('update'),
-				);
-				expect(() => jsonUpsert(db, 'set', null).doUpdate(invalidSet)).toThrow(
-					notSubquery('upsert'),
-				);
-				expect(invalidMethod).toHaveBeenCalledTimes(2);
-			}
 			for (const [mode, build] of Object.entries(jsonWrites)) {
-				const returningFirst = (orm: typeof db, k: string, doc: unknown) => {
-					const row = { k, doc } as never;
-					return mode === 'insert'
-						? orm.insert('null_setting').returning(['doc'], enabled).values(row)
-						: orm
-								.upsert('null_setting')
-								.returning(['doc'], enabled)
-								.values(row)
-								.onConflict(['k'])
-								.doNothing();
-				};
 				expect(() => build(db, 'builder', db.insert('null_setting'))).toThrow(
 					notSubquery(mode),
 				);
 				for (const method of ['buildIntent', 'buildSubqueryIntent']) {
-					const accessor = vi.fn(() => () => null);
-					const doc = Object.defineProperty({ tag: 'unwritten' }, method, {
-						get: accessor,
+					const unexpected = vi.fn(() => {
+						throw new Error('an application marker was read');
 					});
-					const pending = build(guarded, 'ambiguous', doc);
-					expect(accessor).toHaveBeenCalledTimes(0);
-					expect(() => pending.returning(['doc'], enabled).dump()).toThrow(
-						expect.objectContaining({ message: nonPlainJson(mode) }),
-					);
-					const reversed = returningFirst(db, 'reversed', doc);
-					await expect(reversed.execute()).rejects.toThrow(
-						expect.objectContaining({ message: nonPlainJson(mode) }),
-					);
-					expect(accessor).toHaveBeenCalledTimes(0);
-					await expect(
-						pending.returning(['doc'], enabled).returning(['doc']).execute(),
-					).rejects.toThrow(
-						expect.objectContaining({ message: notSubquery(mode) }),
-					);
-					expect(accessor).toHaveBeenCalledTimes(1);
-				}
-				const kind = vi.fn(() => 'param');
-				const method = vi.fn(() => () => null);
-				const combined = Object.defineProperties(
-					{ value: null, tag: 'unwritten' },
-					{
-						kind: { get: kind },
-						buildIntent: { get: method },
-					},
-				);
-				const ordinary = build(guarded, 'combined', combined).returning([
-					'doc',
-				]);
-				expect(kind).toHaveBeenCalledTimes(0);
-				expect(method).toHaveBeenCalledTimes(0);
-				await expect(ordinary.execute()).rejects.toThrow(
-					expect.objectContaining({ message: notSubquery(mode) }),
-				);
-				expect(kind).toHaveBeenCalledTimes(1);
-				expect(method).toHaveBeenCalledTimes(1);
-				kind.mockClear();
-				method.mockClear();
-				const cleared = returningFirst(
-					guarded,
-					'combined-reversed',
-					combined,
-				).returning(['doc']);
-				expect(kind).toHaveBeenCalledTimes(0);
-				expect(method).toHaveBeenCalledTimes(0);
-				await expect(cleared.execute()).rejects.toThrow(
-					expect.objectContaining({ message: notSubquery(mode) }),
-				);
-				expect(kind).toHaveBeenCalledTimes(1);
-				expect(method).toHaveBeenCalledTimes(1);
-				for (const method of ['buildIntent', 'buildSubqueryIntent']) {
-					const alternating = vi
+					const getter = vi
 						.fn()
-						.mockReturnValueOnce('plain')
+						.mockReturnValueOnce('description')
 						.mockReturnValue(() => null);
-					const varying = Object.defineProperty({ tag: 'unwritten' }, method, {
-						get: alternating,
-					});
-					const dumped = build(db, 'alternating', varying).returning(['doc']);
-					expect(alternating).toHaveBeenCalledTimes(0);
-					expect(() => dumped.dump()).toThrow(
-						expect.objectContaining({ message: notSubquery(mode) }),
+					const doc = Object.defineProperties(
+						{ tag: 'kept' },
+						{
+							kind: { get: unexpected },
+							[method]: { enumerable: true, get: getter },
+							[Symbol.for('dbsp.expression.v1')]: { get: unexpected },
+						},
 					);
-					expect(alternating).toHaveBeenCalledTimes(2);
-				}
-				const failure = new Error('ordinary accessor failed');
-				const throwing = vi.fn(() => {
-					throw failure;
-				});
-				const rejected = Object.defineProperty({}, 'buildIntent', {
-					get: throwing,
-				});
-				const beforeHooks = build(guarded, 'throws', rejected).returning([
-					'doc',
-				]);
-				expect(throwing).toHaveBeenCalledTimes(0);
-				await expect(beforeHooks.execute()).rejects.toBe(failure);
-				expect(throwing).toHaveBeenCalledTimes(1);
-			}
-			expect(priorHook).toHaveBeenCalledTimes(0);
-			expect(recordings).toStrictEqual([]);
-			for (const [mode, build] of Object.entries(jsonWrites)) {
-				for (const accessor of ['buildIntent', 'buildSubqueryIntent']) {
-					const branch = new AsyncLocalStorage<'ordinary' | 'matching'>();
-					const reads: ('ordinary' | 'matching' | undefined)[] = [];
-					const getter = vi.fn(() => {
-						reads.push(branch.getStore());
-						return 'description';
-					});
-					const doc = Object.defineProperty({ tag: 'kept' }, accessor, {
-						get: getter,
-					});
-					const parent = build(db, `${mode}-${accessor}`, doc);
-					const ordinary = parent.returning(['doc']);
-					const matching = parent.returning(['doc'], enabled);
-					expect(getter).toHaveBeenCalledTimes(0);
-					await Promise.all([
-						expect(
-							branch.run('ordinary', () => ordinary.execute()),
-						).resolves.toStrictEqual([{ doc: { tag: 'kept' } }]),
-						expect(
-							branch.run('matching', () => matching.execute()),
-						).rejects.toThrow(
-							expect.objectContaining({ message: nonPlainJson(mode) }),
-						),
-					]);
-					expect(reads).toStrictEqual(['ordinary', 'ordinary']);
+					const k = `${mode}-${method}`;
+					const pending = build(db, k, doc);
+					expect(getter).not.toHaveBeenCalled();
+					expect(() => pending.returning(['doc'], enabled).dump()).toThrow(
+						nonPlainJson(mode),
+					);
+					expect(recordings).toStrictEqual([]);
+					expect(getter).not.toHaveBeenCalled();
+					const stored = { tag: 'kept', [method]: 'description' };
+					await expect(
+						pending.returning(['doc']).execute(),
+					).resolves.toStrictEqual([{ doc: stored }]);
+					expect(getter).toHaveBeenCalledTimes(1);
+					expect(unexpected).not.toHaveBeenCalled();
+					expect(
+						await query(`SELECT doc FROM ${scope}.null_setting WHERE k = $1`, [
+							k,
+						]),
+					).toStrictEqual([{ doc: stored }]);
+					recordings.length = 0;
 				}
 			}
-			expect(
-				await query(`SELECT k, doc FROM ${scope}.null_setting ORDER BY k`),
-			).toStrictEqual([
-				{ k: 'insert-buildIntent', doc: { tag: 'kept' } },
-				{ k: 'insert-buildSubqueryIntent', doc: { tag: 'kept' } },
-				{ k: 'upsert-buildIntent', doc: { tag: 'kept' } },
-				{ k: 'upsert-buildSubqueryIntent', doc: { tag: 'kept' } },
-			]);
 		} finally {
 			await connection.end();
 		}
@@ -7740,23 +7705,28 @@ describe('matchInput', () => {
 						}
 						recordings.length = 0;
 						onBefore.mockClear();
-						for (const ambiguous of [
-							{ k, bin },
-							{ k, doc },
-						]) {
+						for (const [row, expected] of [
+							[
+								{ k: `${k}-binary`, bin },
+								{ bin: Buffer.from([0x12, 0x34]), doc: null },
+							],
+							[
+								{ k: `${k}-doc`, doc },
+								{ bin: null, doc: { tag: 'kept' } },
+							],
+						] as const) {
 							const ordinary = returningFirst
 								? start
 										.returning(['bin', 'doc'], enabled)
-										.values(ambiguous as never)
-										.returning(['doc'])
-								: start.values(ambiguous as never).returning(['doc']);
-							expect(() => ordinary.dump()).toThrow(notSubquery(mode));
-							await expect(ordinary.execute()).rejects.toThrow(
-								notSubquery(mode),
-							);
+										.values(row as never)
+										.returning(['bin', 'doc'])
+								: start.values(row as never).returning(['bin', 'doc']);
+							await expect(ordinary.execute()).resolves.toStrictEqual([
+								expected,
+							]);
 						}
-						expect(recordings).toStrictEqual([]);
-						expect(onBefore).not.toHaveBeenCalled();
+						expect(recordings).toHaveLength(2);
+						expect(onBefore).toHaveBeenCalledTimes(2);
 						expect(applicationMethod).not.toHaveBeenCalled();
 					}
 				}
@@ -8032,7 +8002,7 @@ describe('matchInput', () => {
 							.execute(),
 					).rejects.toThrow(wrapperMessage);
 				}
-				const expression = `Invalid ${mode}: returning({ matchInput }) cannot carry column 'doc': row 1 has an expression cell; remove matchInput to keep it`;
+				const expression = `Invalid ${mode}: returning({ matchInput }) cannot carry column 'doc': row 1 has a value issued without a compatible DBSP brand; remove matchInput to keep it`;
 				for (const value of [foreign, param(foreign)]) {
 					await expect(
 						build(db, 'marked', value).returning(['doc'], enabled).execute(),
@@ -8682,7 +8652,7 @@ describe('matchInput', () => {
 		expect(replacement).not.toHaveBeenCalled();
 	});
 
-	it('keeps edits to a shared JSON cell when hook error handling continues', async () => {
+	it('discards top-level document edits when hook error handling continues', async () => {
 		for (const [mode, build] of Object.entries(jsonWrites)) {
 			for (const matchInput of [false, true]) {
 				const next = vi.fn();
@@ -8705,17 +8675,17 @@ describe('matchInput', () => {
 					build(db, `${mode}-${matchInput}`, { phase: 'initial' })
 						.returning(['doc'], { matchInput })
 						.execute(),
-				).resolves.toStrictEqual([{ doc: { phase: 'edited' } }]);
-				expect(next).toHaveBeenCalledExactlyOnceWith('edited');
+				).resolves.toStrictEqual([{ doc: { phase: 'initial' } }]);
+				expect(next).toHaveBeenCalledExactlyOnceWith('initial');
 			}
 		}
 		expect(
 			await query(`SELECT k, doc FROM ${scope}.null_setting ORDER BY k`),
 		).toStrictEqual([
-			{ k: 'insert-false', doc: { phase: 'edited' } },
-			{ k: 'insert-true', doc: { phase: 'edited' } },
-			{ k: 'upsert-false', doc: { phase: 'edited' } },
-			{ k: 'upsert-true', doc: { phase: 'edited' } },
+			{ k: 'insert-false', doc: { phase: 'initial' } },
+			{ k: 'insert-true', doc: { phase: 'initial' } },
+			{ k: 'upsert-false', doc: { phase: 'initial' } },
+			{ k: 'upsert-true', doc: { phase: 'initial' } },
 		]);
 	});
 
@@ -8793,7 +8763,7 @@ describe('matchInput', () => {
 				hooks = hooks.beforeMutation(<T>(ctx: MutationHookContext<T>) => {
 					if (result === 'unchanged') return undefined;
 					const invalid = Object.defineProperty(
-						{ tag: 'unwritten' },
+						db.update('null_setting'),
 						'buildIntent',
 						{ get: invalidMethod },
 					);
@@ -8821,12 +8791,14 @@ describe('matchInput', () => {
 				await expect(
 					build(db, k, doc).returning(['doc']).execute(),
 				).resolves.toStrictEqual([{ doc: expected }]);
-				expect(events).toStrictEqual([
-					{ message: notSubquery(mode), phase: 'beforeMutation' },
-				]);
-				if (result === 'unchanged') expect(getter).toHaveBeenCalledTimes(3);
+				expect(events).toStrictEqual(
+					result === 'unchanged'
+						? []
+						: [{ message: notSubquery(mode), phase: 'beforeMutation' }],
+				);
+				if (result === 'unchanged') expect(getter).not.toHaveBeenCalled();
 				else {
-					expect(invalidMethod).toHaveBeenCalledTimes(1);
+					expect(invalidMethod).not.toHaveBeenCalled();
 					expect(next).toHaveBeenCalledExactlyOnceWith({ k, doc: expected });
 				}
 			}
@@ -10836,7 +10808,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				created timestamptz, data bytea, tags int4[]
 			)
 		`.execute(pool);
-		await sql`CREATE TABLE ${s}.ev2 (id int4 PRIMARY KEY, ts timestamp, j json)`.execute(
+		await sql`CREATE TABLE ${s}.ev2 (id int4 PRIMARY KEY, ts timestamp, j json, j2 json)`.execute(
 			pool,
 		);
 		await sql`CREATE DOMAIN ${s}.jd_payload AS jsonb`.execute(pool);
@@ -10865,6 +10837,3440 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 	afterAll(async () => {
 		await dropSchema(SCHEMA);
 		await closeTestDb();
+	});
+
+	it.each([
+		['toJSON', 'method'],
+		['toPostgres', 'method'],
+		['toJSON', 'accessor'],
+		['toPostgres', 'accessor'],
+	] as const)(
+		'refuses a surviving edit the original serializer cannot observe: %s %s',
+		async (method, descriptor) => {
+			const client = await (await getTestPool()).connect();
+			const sent = vi.spyOn(client, 'query');
+			try {
+				const serializer = vi.fn(function (this: { payload: number }) {
+					return method === 'toPostgres'
+						? JSON.stringify({ payload: this.payload })
+						: { payload: this.payload };
+				});
+				const getter = vi.fn(() => 'not a serializer');
+				const source = { payload: 1 };
+				if (descriptor === 'accessor')
+					Object.defineProperty(source, method, { get: getter });
+				else Object.defineProperty(source, method, { value: serializer });
+				const hooks = createHookManager().beforeMutation((context) => {
+					(context.data as { meta: { payload: number } }).meta.payload = 42;
+				});
+				const hooked = createOrm({
+					schema: db,
+					adapter: createPgAdapter(client, {
+						borrowedClient: true,
+						model: db.model,
+						schemaName: SCHEMA,
+					}),
+					hooks,
+				});
+
+				await expect(
+					hooked.insert('posts').values({ id: 1, meta: source }).execute(),
+				).rejects.toThrow("column 'meta' has a hook-local edit");
+
+				expect(source.payload).toBe(1);
+				expect(serializer).not.toHaveBeenCalled();
+				expect(getter).not.toHaveBeenCalled();
+				expect(sent).not.toHaveBeenCalled();
+				expect(
+					await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+				).toEqual([]);
+			} finally {
+				sent.mockRestore();
+				client.release();
+			}
+		},
+	);
+
+	it.each([
+		['toJSON', 'toJSON'],
+		['toPostgres', 'toPostgres'],
+		['toJSON', 'toPostgres'],
+	] as const)(
+		'lets a later hook replace an edited custom-serialized document from %s to %s',
+		async (sourceMethod, replacementMethod) => {
+			const abandoned = vi.fn(function (this: { payload: number }) {
+				const value = { payload: this.payload };
+				return sourceMethod === 'toPostgres' ? JSON.stringify(value) : value;
+			});
+			const source = Object.defineProperty({ payload: 1 }, sourceMethod, {
+				value: abandoned,
+			});
+			const serialize = vi.fn(function (this: { payload: number }) {
+				const data = { replacement: this.payload === 7 };
+				return replacementMethod === 'toJSON' ? data : JSON.stringify(data);
+			});
+			const replacement = Object.defineProperty(
+				{ payload: 7 },
+				replacementMethod,
+				{
+					value: serialize,
+				},
+			);
+			const observed = vi.fn();
+			const hooks = createHookManager()
+				.beforeMutation((context) => {
+					(context.data as { meta: { payload: number } }).meta.payload = 42;
+				})
+				.beforeMutation(<T>(context: MutationHookContext<T>) => {
+					observed(
+						(context.data as { meta: { payload: number } }).meta.payload,
+					);
+					return {
+						...context,
+						data: { id: 1, meta: replacement } as T,
+					};
+				});
+			const hooked = createOrm({
+				schema: db,
+				adapter: createPgAdapter(await getTestPool(), {
+					model: db.model,
+					schemaName: SCHEMA,
+				}),
+				hooks,
+			});
+
+			await hooked.insert('posts').values({ id: 1, meta: source }).execute();
+
+			expect(observed).toHaveBeenCalledExactlyOnceWith(42);
+			expect(source.payload).toBe(1);
+			expect(abandoned).not.toHaveBeenCalled();
+			expect(serialize).toHaveBeenCalledOnce();
+			expect(serialize.mock.contexts[0] === replacement).toBe(true);
+			expect(
+				await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+			).toEqual([{ meta: { replacement: true } }]);
+		},
+	);
+
+	it('recognizes genuine writes from a separately loaded brand registry', async () => {
+		const temporary = await mkdtemp(join(tmpdir(), 'dbsp-cross-copy-'));
+		const modules = join(temporary, 'node_modules');
+		const scope = join(modules, '@dbsp');
+		const root = (name: string) =>
+			dirname(dirname(fileURLToPath(import.meta.resolve(`@dbsp/${name}`))));
+		try {
+			await mkdir(scope, { recursive: true });
+			for (const name of ['types', 'core']) {
+				const target = join(scope, name);
+				await mkdir(target);
+				await cp(join(root(name), 'dist'), join(target, 'dist'), {
+					recursive: true,
+				});
+				await cp(
+					join(root(name), 'package.json'),
+					join(target, 'package.json'),
+				);
+			}
+			await symlink(root('nql'), join(scope, 'nql'), 'junction');
+			await symlink(
+				join(root('core'), 'node_modules', 'valibot'),
+				join(modules, 'valibot'),
+				'junction',
+			);
+			const foreign: typeof import('@dbsp/core') = await import(
+				pathToFileURL(join(scope, 'core', 'dist', 'index.js')).href
+			);
+			const foreignMarks: typeof import('@dbsp/types/internal') = await import(
+				pathToFileURL(join(scope, 'types', 'dist', 'internal.js')).href
+			);
+			const localMarks = await import('@dbsp/types/internal');
+			expect(foreignMarks.issueValue).not.toBe(localMarks.issueValue);
+			const foreignSchema = foreign.schema(db.definition, undefined, {
+				defaultFilters: { src3: foreign.eq('id', 2) },
+			});
+			const foreignOrm = foreign.createOrm({
+				schema: foreignSchema,
+				adapter: createPgAdapter(await getTestPool(), {
+					model: foreignSchema.model,
+					schemaName: SCHEMA,
+				}),
+			});
+			await orm
+				.insert('src3')
+				.values([
+					{ id: 1, title: 'without filter' },
+					{ id: 2, title: 'filtered' },
+				])
+				.execute();
+			const select = foreignOrm.select('src3').columns(['title']);
+			for (const skip of [false, true]) {
+				const right = foreignOrm.select('src3').columns(['id']);
+				const statement = orm
+					.select('src3')
+					.columns(['id'])
+					.where(eq('id', 1))
+					.unionAll(skip ? right.withoutDefaultFilters() : right);
+				const expectedSql = `SELECT src3.id FROM ${SCHEMA}.src3 WHERE src3.id = $1 UNION ALL SELECT src3.id FROM ${SCHEMA}.src3`;
+				const dump = statement.dump();
+				expect(dump.sql).toBe(
+					skip ? expectedSql : `${expectedSql} WHERE src3.id = $2`,
+				);
+				expect(dump.params).toEqual(skip ? [1] : [1, 2]);
+				const ids = (await statement.all()).map(({ id }) => id).sort();
+				expect(ids).toEqual(skip ? [1, 1, 2] : [1, 2]);
+			}
+			const subquery = foreign
+				.subquery('src3')
+				.select('title')
+				.where(foreign.eq('id', foreign.outerRef('id')));
+			const inserted = orm.insert('posts').values([
+				{ id: 1, title: foreign.param('explicit') },
+				{ id: 2, title: select },
+				{
+					id: 3,
+					title: select.withoutDefaultFilters().where(foreign.eq('id', 1)),
+				},
+			]);
+			const insertedDump = inserted.dump();
+			expect(insertedDump.sql).toBe(
+				`INSERT INTO ${SCHEMA}.posts (id, title) VALUES ($1, $2), ($3, (SELECT src3.title FROM ${SCHEMA}.src3 WHERE src3.id = $4)), ($5, (SELECT src3.title FROM ${SCHEMA}.src3 WHERE src3.id = $6))`,
+			);
+			expect(insertedDump.parameters).toEqual([1, 'explicit', 2, 2, 3, 1]);
+			await inserted.execute();
+			expect(
+				await query(`SELECT id, title FROM ${SCHEMA}.posts ORDER BY id`),
+			).toEqual([
+				{ id: 1, title: 'explicit' },
+				{ id: 2, title: 'filtered' },
+				{ id: 3, title: 'without filter' },
+			]);
+			for (const [id, title] of [
+				[1, subquery.build()],
+				[2, subquery],
+			] as const) {
+				const write = orm
+					.update('posts')
+					.set({ title: title as never })
+					.where(eq('id', id));
+				const dump = write.dump();
+				expect(dump.sql).toBe(
+					`UPDATE ${SCHEMA}.posts SET title = (SELECT src3.title FROM ${SCHEMA}.src3 WHERE src3.id = posts.id) WHERE posts.id = $1`,
+				);
+				expect(dump.parameters).toEqual([id]);
+				await write.execute();
+			}
+			expect(
+				await query(`SELECT id, title FROM ${SCHEMA}.posts ORDER BY id`),
+			).toEqual([
+				{ id: 1, title: 'without filter' },
+				{ id: 2, title: 'filtered' },
+				{ id: 3, title: 'without filter' },
+			]);
+			expect(() =>
+				orm.insert('posts').values({
+					id: 4,
+					title: foreign.caseWhen(
+						foreign.eq('id', 2),
+						foreign.literal('unfinished'),
+					) as never,
+				}),
+			).toThrow('caseWhen() is unfinished');
+		} finally {
+			await rm(temporary, { recursive: true, force: true });
+		}
+	});
+
+	it('binds SQL-looking document data with an own prototype key', async () => {
+		const input = JSON.parse(
+			'{"kind":"param","value":"lower(posts.title)","__proto__":{"kept":true}}',
+		);
+		const expected = {
+			kind: 'param',
+			value: 'lower(posts.title)',
+			['__proto__']: { kept: true },
+		};
+		const write = orm.insert('posts').values({ id: 1, meta: input });
+		const { sql, parameters } = write.dump();
+		expect(sql).toBe(`INSERT INTO ${SCHEMA}.posts (id, meta) VALUES ($1, $2)`);
+		expect(parameters).toStrictEqual([1, expected]);
+		await write.execute();
+		expect(
+			await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+		).toStrictEqual([{ meta: expected }]);
+	});
+
+	it.each(['columns', 'values'] as const)(
+		'selects %s transport from the first accepted getter value',
+		async (transport) => {
+			const client = await (await getTestPool()).connect();
+			const sent = vi.spyOn(client, 'query');
+			try {
+				await client.query('SET array_nulls=off');
+				const document =
+					transport === 'columns'
+						? { captured: true }
+						: { kind: 'param', value: { captured: true } };
+				const next =
+					transport === 'columns'
+						? { kind: 'param', value: { lost: true } }
+						: { lost: true };
+				const read = vi
+					.fn()
+					.mockImplementationOnce(function (this: { id: number }) {
+						return this.id === 1 ? document : { wrongReceiver: true };
+					})
+					.mockReturnValue(next);
+				const beforeTransport = vi.fn();
+				const hooks = createHookManager().beforeMutation(({ data }) => {
+					beforeTransport(read.mock.calls.length);
+					(data as { id: number }[])[0]!.id = 1;
+				});
+				const hooked = createOrm({
+					schema: db,
+					adapter: createPgAdapter(client, {
+						borrowedClient: true,
+						model: db.model,
+						schemaName: SCHEMA,
+					}),
+					hooks,
+				});
+				const batch = [
+					{
+						id: 0,
+						get meta() {
+							return read.call(this);
+						},
+					},
+					...Array.from({ length: 50 }, (_, index) => ({
+						id: index + 2,
+						meta: { kept: true },
+					})),
+				];
+				const write = hooked.insert('posts').values(batch);
+				const afterConstruction = read.mock.calls.length;
+				await write.execute();
+
+				expect(afterConstruction).toBe(0);
+				expect(beforeTransport).toHaveBeenCalledExactlyOnceWith(0);
+				expect(read).toHaveBeenCalledOnce();
+				const submitted = sent.mock.calls
+					.filter(
+						([statement]) =>
+							typeof statement === 'string' && statement.startsWith('INSERT'),
+					)
+					.map(([statement, values]) => [
+						statement,
+						JSON.parse(JSON.stringify(values)),
+					]);
+				const ids = Array.from({ length: 51 }, (_, index) => index + 1);
+				const prefix = `INSERT INTO ${SCHEMA}.posts (id, meta)`;
+				if (transport === 'columns') {
+					expect(submitted).toEqual([
+						[
+							`${prefix} SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS jsonb[])) AS meta`,
+							[ids, [document, ...Array(50).fill({ kept: true })]],
+						],
+					]);
+				} else {
+					const placeholders = ids
+						.map((id) => `($${2 * id - 1}, $${2 * id})`)
+						.join(', ');
+					expect(submitted).toEqual([
+						[
+							`${prefix} VALUES ${placeholders}`,
+							[
+								1,
+								document,
+								...ids.slice(1).flatMap((id) => [id, { kept: true }]),
+							],
+						],
+					]);
+				}
+				expect(
+					await query(`SELECT id, meta FROM ${SCHEMA}.posts ORDER BY id`),
+				).toEqual([
+					{ id: 1, meta: document },
+					...ids.slice(1).map((id) => ({ id, meta: { kept: true } })),
+				]);
+			} finally {
+				sent.mockRestore();
+				await client.query('RESET array_nulls');
+				client.release();
+			}
+		},
+	);
+
+	it('keeps library capture separate from reads inside an application hook', async () => {
+		const readers: object[] = [];
+		const source = {
+			get payload() {
+				return readers.push(this);
+			},
+		};
+		const before = vi.fn();
+		const after = vi.fn();
+		const observed = vi.fn();
+		const hooks = createHookManager()
+			.beforeMutation(() => {
+				before(source.payload);
+			})
+			.observeAfterMutation(({ data }) => {
+				after(data);
+			})
+			.observeAfterMutation(({ data }) => {
+				const document = (data as { meta: { payload: number } }).meta;
+				observed(document);
+				document.payload = 99;
+			});
+		const hooked = createOrm({
+			schema: db,
+			adapter: createPgAdapter(await getTestPool(), {
+				model: db.model,
+				schemaName: SCHEMA,
+			}),
+			hooks,
+		});
+
+		await hooked.insert('posts').values({ id: 1, meta: source }).execute();
+
+		expect(before).toHaveBeenCalledExactlyOnceWith(1);
+		expect(readers).toHaveLength(2);
+		expect(readers.every((receiver) => receiver === source)).toBe(true);
+		expect(after).toHaveBeenCalledExactlyOnceWith({
+			id: 1,
+			meta: { payload: 2 },
+		});
+		expect(observed).toHaveBeenCalledExactlyOnceWith({ payload: 99 });
+		expect(observed.mock.calls[0]?.[0]).not.toBe(after.mock.calls[0]?.[0].meta);
+		expect(
+			await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+		).toEqual([{ meta: { payload: 2 } }]);
+	});
+
+	it.each(['factory parameter', 'conflict assignment'] as const)(
+		'reports the stored capture to an observer for a %s',
+		async (position) => {
+			const getter = vi.fn().mockReturnValueOnce(1).mockReturnValue(2);
+			const event = vi.fn();
+			const source = {
+				get payload() {
+					return getter();
+				},
+			};
+			const hooks = createHookManager().observeAfterMutation((context) => {
+				const { intent } = context;
+				if (intent.type === 'upsert' && intent.action.type === 'doUpdate')
+					event(intent.action.set?.meta);
+				if (intent.type === 'insert') event(context.data);
+			});
+			const hooked = createOrm({
+				schema: db,
+				adapter: createPgAdapter(await getTestPool(), {
+					model: db.model,
+					schemaName: SCHEMA,
+				}),
+				hooks,
+			});
+			if (position === 'factory parameter') {
+				await hooked
+					.insert('posts')
+					.values({ id: 1, meta: param(source) })
+					.execute();
+				expect(event).toHaveBeenCalledExactlyOnceWith({
+					id: 1,
+					meta: { intent: { kind: 'param', value: { payload: 1 } } },
+				});
+			} else {
+				await query(
+					`INSERT INTO ${SCHEMA}.posts (id, meta) VALUES (1, 'null')`,
+				);
+				await hooked
+					.upsert('posts')
+					.values({ id: 1 })
+					.onConflict(['id'])
+					.doUpdate({
+						get meta() {
+							return { payload: getter() };
+						},
+					})
+					.execute();
+				expect(event).toHaveBeenCalledExactlyOnceWith({ payload: 1 });
+			}
+			expect(getter).toHaveBeenCalledOnce();
+			expect(
+				await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+			).toEqual([{ meta: { payload: 1 } }]);
+		},
+	);
+
+	it('gives each hook its own descriptor copy and calls its getter on that copy', async () => {
+		const visited: object[] = [];
+		const getter = vi.fn(function (this: object) {
+			return this === source ? 1 : 2;
+		});
+		const source = Object.defineProperty({}, 'payload', {
+			enumerable: true,
+			get: getter,
+		}) as { payload: number };
+		const observe = (context: MutationHookContext): undefined => {
+			const { meta } = context.data as { meta: typeof source };
+			expect(getter).toHaveBeenCalledTimes(visited.length);
+			expect(meta.payload).toBe(2);
+			visited.push(meta);
+			return undefined;
+		};
+		const hooks = createHookManager()
+			.beforeMutation(observe)
+			.beforeMutation(observe);
+		const hooked = createOrm({
+			schema: db,
+			adapter: createPgAdapter(await getTestPool(), {
+				model: db.model,
+				schemaName: SCHEMA,
+			}),
+			hooks,
+		});
+		await hooked.insert('posts').values({ id: 1, meta: source }).execute();
+		expect(visited).toHaveLength(2);
+		expect(visited[0] === visited[1]).toBe(false);
+		expect(visited.every((doc) => doc !== source)).toBe(true);
+		expect(
+			getter.mock.contexts.map(
+				(receiver, index) => receiver === [...visited, source][index],
+			),
+		).toEqual([true, true, true]);
+		expect(
+			await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+		).toEqual([{ meta: { payload: 1 } }]);
+	});
+
+	it('runs a document setter on the hook-local copy and writes its sibling edit', async () => {
+		const setter = vi.fn(function (this: { payload: number }, value: number) {
+			this.payload = value;
+		});
+		const source = Object.defineProperty({ payload: 1 }, 'requested', {
+			set: setter,
+		}) as { payload: number; requested: number };
+		const candidate = vi.fn();
+		const hooks = createHookManager().beforeMutation(({ data }) => {
+			const { meta } = data as { meta: typeof source };
+			candidate(meta);
+			meta.requested = 42;
+		});
+		const writer = createOrm({
+			schema: db,
+			adapter: createPgAdapter(await getTestPool(), {
+				model: db.model,
+				schemaName: SCHEMA,
+			}),
+			hooks,
+		});
+		await writer.insert('posts').values({ id: 1, meta: source }).execute();
+		expect(setter).toHaveBeenCalledExactlyOnceWith(42);
+		expect(setter.mock.contexts[0]).toBe(candidate.mock.calls[0]?.[0]);
+		expect(setter.mock.contexts[0]).not.toBe(source);
+		expect(source.payload).toBe(1);
+		expect(
+			await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+		).toEqual([{ meta: { payload: 42 } }]);
+	});
+
+	it('rolls back a descriptor edit by a failed hook before capturing the original getter', async () => {
+		const getter = vi.fn(() => 1);
+		const source = Object.defineProperty({}, 'payload', {
+			enumerable: true,
+			configurable: true,
+			get: getter,
+		});
+		const visited = vi.fn();
+		const onHookError = vi.fn(() => 'continue' as const);
+		const hooks = createHookManager()
+			.beforeMutation((context) => {
+				const { meta } = context.data as { meta: object };
+				Object.defineProperty(meta, 'payload', { value: 42 });
+				throw new Error('continued descriptor edit');
+			})
+			.beforeMutation((context) => {
+				const { meta } = context.data as { meta: object };
+				visited(
+					Object.getOwnPropertyDescriptor(meta, 'payload')?.get,
+					getter.mock.calls.length,
+				);
+			});
+		const hooked = createOrm({
+			schema: db,
+			adapter: createPgAdapter(await getTestPool(), {
+				model: db.model,
+				schemaName: SCHEMA,
+			}),
+			hooks,
+			onHookError,
+		});
+		await hooked.insert('posts').values({ id: 1, meta: source }).execute();
+		expect(onHookError).toHaveBeenCalledOnce();
+		expect(visited).toHaveBeenCalledExactlyOnceWith(getter, 0);
+		expect(Object.getOwnPropertyDescriptor(source, 'payload')?.get).toBe(
+			getter,
+		);
+		expect(getter).toHaveBeenCalledOnce();
+		expect(
+			await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+		).toEqual([{ meta: { payload: 1 } }]);
+	});
+
+	it.each([false, true])(
+		'uses the accepted document getter receiver after an edit: %s',
+		async (edit) => {
+			const receivers: object[] = [];
+			const source = {
+				tag: 'initial',
+				get view() {
+					receivers.push(this);
+					return `${this === source ? 'original' : 'copy'}:${this.tag}`;
+				},
+			};
+			let candidate: object | undefined;
+			const hooks = createHookManager().beforeMutation((context) => {
+				const doc = (context.data as { meta: typeof source }).meta;
+				candidate = doc;
+				if (edit) doc.tag = 'edited';
+			});
+			const hooked = createOrm({
+				schema: db,
+				adapter: createPgAdapter(await getTestPool(), {
+					model: db.model,
+					schemaName: SCHEMA,
+				}),
+				hooks,
+			});
+
+			await hooked.insert('posts').values({ id: 1, meta: source }).execute();
+
+			expect(candidate === source).toBe(false);
+			expect(receivers).toHaveLength(1);
+			expect(receivers[0] === source).toBe(!edit);
+			expect(source.tag).toBe('initial');
+			expect(
+				await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+			).toEqual([
+				{
+					meta: edit
+						? { tag: 'edited', view: 'copy:edited' }
+						: { tag: 'initial', view: 'original:initial' },
+				},
+			]);
+		},
+	);
+
+	it.each(['ordinary', 'parameter shape'] as const)(
+		'preserves document sharing across hook copies: %s',
+		async (shape) => {
+			const source =
+				shape === 'ordinary'
+					? { value: 'initial' }
+					: { kind: 'param', value: 'initial' };
+			type Row = { j: typeof source; j2: typeof source };
+			const observed = vi.fn();
+			const onHookError = vi.fn(() => 'continue' as const);
+			const hooks = createHookManager()
+				.beforeMutation((context) => {
+					const { j, j2 } = context.data as Row;
+					j.value = 'first';
+					observed(j === j2, j2.value, source.value);
+				})
+				.beforeMutation((context) => {
+					const { j, j2 } = context.data as Row;
+					j2.value = 'discarded';
+					observed(j === j2, j.value, source.value);
+					throw new Error('continued edit');
+				})
+				.beforeMutation((context) => {
+					const { j, j2 } = context.data as Row;
+					observed(j === j2, j.value, source.value);
+				});
+			const hooked = createOrm({
+				schema: db,
+				adapter: createPgAdapter(await getTestPool(), {
+					model: db.model,
+					schemaName: SCHEMA,
+				}),
+				hooks,
+				onHookError,
+			});
+
+			await hooked
+				.insert('ev2')
+				.values({ id: 1, j: source, j2: source })
+				.execute();
+
+			expect(observed.mock.calls).toEqual([
+				[true, 'first', 'initial'],
+				[true, 'discarded', 'initial'],
+				[true, 'first', 'initial'],
+			]);
+			expect(onHookError).toHaveBeenCalledOnce();
+			expect(source.value).toBe('initial');
+			const expected =
+				shape === 'ordinary'
+					? { value: 'first' }
+					: { kind: 'param', value: 'first' };
+			expect(
+				await query(`SELECT j, j2 FROM ${SCHEMA}.ev2 WHERE id = 1`),
+			).toEqual([{ j: expected, j2: expected }]);
+		},
+	);
+
+	it.each(['array', 'document'] as const)(
+		'serializes the shared NQL upsert slot once on the original instance: %s',
+		async (shape) => {
+			const reads: ('serializer' | 'library')[] = [];
+			let insideSerializer = false;
+			const source = shape === 'array' ? [0] : { payload: 0 };
+			const read = () =>
+				reads.push(insideSerializer ? 'serializer' : 'library');
+			const toJSON = vi.fn(function (this: typeof source) {
+				expect(this).toBe(source);
+				insideSerializer = true;
+				try {
+					return Array.isArray(this) ? [this[0]] : { payload: this.payload };
+				} finally {
+					insideSerializer = false;
+				}
+			});
+			Object.defineProperties(source, {
+				[shape === 'array' ? '0' : 'payload']: { get: read },
+				toJSON: { value: toJSON },
+			});
+			await query(`INSERT INTO ${SCHEMA}.posts (id, meta) VALUES (1, 'null')`);
+			const client = await (await getTestPool()).connect();
+			const sent = vi.spyOn(client, 'query');
+			try {
+				const writer = createOrm({
+					schema: db,
+					adapter: createPgAdapter(client, {
+						model: db.model,
+						schemaName: SCHEMA,
+						borrowedClient: true,
+					}),
+				});
+				await writer.nql`upsert into posts on id set id = ${1}, meta = ${source}`.run();
+				expect(toJSON).toHaveBeenCalledOnce();
+				const parameter = shape === 'array' ? '[2]' : { payload: 1 };
+				expect(
+					submittedWrites(sent.mock.calls, `INSERT INTO ${SCHEMA}.posts `),
+				).toEqual([
+					{
+						sql: `INSERT INTO ${SCHEMA}.posts (id, meta) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET id = $3, meta = $4`,
+						parameters: [1, parameter, 1, parameter],
+					},
+				]);
+			} finally {
+				sent.mockRestore();
+				client.release();
+			}
+
+			expect(toJSON).toHaveBeenCalledOnce();
+			expect(reads).toEqual(
+				shape === 'array' ? ['library', 'serializer'] : ['serializer'],
+			);
+			expect(
+				await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+			).toEqual([{ meta: shape === 'array' ? [2] : { payload: 1 } }]);
+		},
+	);
+
+	it('uses the original receiver and JSON key for a nested NQL array serializer', async () => {
+		const source = [1];
+		const serialize = vi.fn(function (this: number[], key: string) {
+			return { key, item: this[0] };
+		});
+		Object.defineProperty(source, 'toJSON', { value: serialize });
+		await orm.nql`insert into posts set id = ${1}, meta = ${[source]}`.run();
+		expect(serialize).toHaveBeenCalledExactlyOnceWith('0');
+		expect(serialize.mock.contexts[0] === source).toBe(true);
+		expect(
+			await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+		).toEqual([{ meta: [{ key: '0', item: 1 }] }]);
+	});
+
+	it('binds the value validated by initial NQL capture for repeated named parameters and a tag', async () => {
+		const named = vi.fn().mockReturnValueOnce(8).mockReturnValue(10);
+		const tag = vi.fn().mockReturnValueOnce(5).mockReturnValue(7);
+		const list = (get: () => number) =>
+			Object.defineProperty([0], '0', { get });
+		const adapter = createPgAdapter(await getTestPool(), {
+			model: db.model,
+			schemaName: SCHEMA,
+		});
+		const result = compileNql(
+			'insert into ev2 set id = 1, j = :input, j2 = :input',
+			db.model,
+			undefined,
+			{ params: { input: list(named) } },
+		);
+		if (!result.success || !result.ast)
+			throw new Error(JSON.stringify(result.errors));
+		expect(named).toHaveBeenCalledOnce();
+		const compiled = adapter.compile(result.ast);
+		expect(compiled.sql).toBe(
+			`INSERT INTO ${SCHEMA}.ev2 (id, j, j2) VALUES ($1, $2, $3)`,
+		);
+		expect(compiled.parameters).toEqual([1, '[8]', '[8]']);
+		await adapter.execute(compiled);
+		await orm.nql`insert into ev2 set id = ${2}, j = ${list(tag)}, j2 = ${null}`.run();
+		expect(named).toHaveBeenCalledOnce();
+		expect(tag).toHaveBeenCalledOnce();
+		expect(await query(`SELECT j, j2 FROM ${SCHEMA}.ev2 ORDER BY id`)).toEqual([
+			{ j: [8], j2: [8] },
+			{ j: [5], j2: null },
+		]);
+	});
+
+	it('binds one captured NQL hook value in both branches of a single-row upsert', async () => {
+		const getter = vi
+			.fn()
+			.mockReturnValueOnce({ captured: true })
+			.mockReturnValue({ lost: true });
+		const beforeTransport = vi.fn();
+		const hooks = createHookManager()
+			.beforeMutation((context) => {
+				Object.defineProperty(context.data, 'meta', { get: getter });
+			})
+			.beforeMutation(() => {
+				beforeTransport(getter.mock.calls.length);
+			});
+		await query(`INSERT INTO ${SCHEMA}.posts (id, meta) VALUES (1, 'null')`);
+		const client = await (await getTestPool()).connect();
+		const sent = vi.spyOn(client, 'query');
+		try {
+			const hooked = createOrm({
+				schema: db,
+				adapter: createPgAdapter(client, {
+					model: db.model,
+					schemaName: SCHEMA,
+					borrowedClient: true,
+				}),
+				hooks,
+			});
+			await hooked.nql`upsert into posts on id set id = ${1}, meta = ${{ initial: true }}`.run();
+			expect(
+				submittedWrites(sent.mock.calls, `INSERT INTO ${SCHEMA}.posts `),
+			).toEqual([
+				{
+					sql: `INSERT INTO ${SCHEMA}.posts (id, meta) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET id = $3, meta = $4`,
+					parameters: [1, { captured: true }, 1, { captured: true }],
+				},
+			]);
+		} finally {
+			sent.mockRestore();
+			client.release();
+		}
+		expect(beforeTransport).toHaveBeenCalledExactlyOnceWith(0);
+		expect(getter).toHaveBeenCalledOnce();
+		expect(
+			await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+		).toEqual([{ meta: { captured: true } }]);
+	});
+
+	describe.each(['array proxy', 'proxy prototype'] as const)(
+		'virtual NQL index through %s',
+		(form) => {
+			function ids(
+				read = (): unknown => 42,
+				traps: Pick<
+					ProxyHandler<unknown[]>,
+					'has' | 'getOwnPropertyDescriptor'
+				> = {},
+			) {
+				const handler: ProxyHandler<unknown[]> = {
+					...traps,
+					get(target, key, receiver) {
+						return key === '0' ? read() : Reflect.get(target, key, receiver);
+					},
+				};
+				return form === 'array proxy'
+					? new Proxy(Array(1), handler)
+					: Object.setPrototypeOf(
+							Array(1),
+							new Proxy(Array.prototype, handler),
+						);
+			}
+
+			it('binds each retained compilation of a changing virtual index', async () => {
+				const { ast } = parseNql('posts | where id = ANY(:ids) | select id');
+				if (!ast) throw new Error('Expected a parsed NQL program');
+				const read = vi.fn().mockReturnValueOnce(42).mockReturnValue(87);
+				const compiler = new NqlCompiler(
+					{ params: { ids: ids(read) } },
+					db.model,
+				);
+				const readsAtConstruction = read.mock.calls.length;
+				const first = compiler.compile(ast);
+				const readsAfterFirst = read.mock.calls.length;
+				const second = compiler.compile(ast);
+				const adapter = createPgAdapter(await getTestPool(), {
+					model: db.model,
+					schemaName: SCHEMA,
+				});
+				const firstQuery = adapter.compile(first, { model: db.model });
+				const secondQuery = adapter.compile(second, { model: db.model });
+				expect(firstQuery.parameters).toEqual([[42]]);
+				expect(secondQuery.parameters).toEqual([[87]]);
+				await orm
+					.insert('posts')
+					.values([{ id: 42 }, { id: 87 }])
+					.execute();
+				expect(await adapter.execute(firstQuery)).toEqual([{ id: 42 }]);
+				expect(await adapter.execute(secondQuery)).toEqual([{ id: 87 }]);
+				expect([
+					readsAtConstruction,
+					readsAfterFirst,
+					read.mock.calls.length,
+				]).toEqual([0, 1, 2]);
+			});
+
+			it('submits the first read of a changing virtual index and stores it', async () => {
+				const read = vi.fn().mockReturnValueOnce(42).mockReturnValue(87);
+				const client = await (await getTestPool()).connect();
+				const sent = vi.spyOn(client, 'query');
+				try {
+					const writer = createOrm({
+						schema: db,
+						adapter: createPgAdapter(client, {
+							model: db.model,
+							schemaName: SCHEMA,
+							borrowedClient: true,
+						}),
+					});
+					const array = ids(read);
+					const insert = writer.nql`insert into posts set id = ${1}, meta = ${array}`;
+					expect(read).not.toHaveBeenCalled();
+					await insert.run();
+					expect(
+						submittedWrites(sent.mock.calls, `INSERT INTO ${SCHEMA}.posts `),
+					).toEqual([
+						{
+							sql: `INSERT INTO ${SCHEMA}.posts (id, meta) VALUES ($1, $2)`,
+							parameters: [1, '[42]'],
+						},
+					]);
+					expect(read).toHaveBeenCalledOnce();
+				} finally {
+					sent.mockRestore();
+					client.release();
+				}
+				expect(
+					await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+				).toEqual([{ meta: [42] }]);
+			});
+
+			it.each(['has', 'getOwnPropertyDescriptor'] as const)(
+				'ignores the virtual index %s trap and binds 42',
+				async (trap) => {
+					const reject = vi.fn((target: unknown[], key: PropertyKey) => {
+						if (key === '0') throw new Error(`${trap} unavailable`);
+						return Reflect[trap](target, key);
+					});
+					const read = vi.fn(() => 42);
+					const array = ids(read, { [trap]: reject });
+					const tagged = orm.nql`posts | where id = ANY(${array}) | select id`;
+					expect(read).not.toHaveBeenCalled();
+					await orm
+						.insert('posts')
+						.values([{ id: 42 }, { id: 87 }])
+						.execute();
+					expect(await tagged.all()).toEqual([{ id: 42 }]);
+					expect(read).toHaveBeenCalledOnce();
+					expect(reject.mock.calls.filter(([, key]) => key === '0')).toEqual(
+						[],
+					);
+				},
+			);
+
+			it.each([
+				{
+					label: 'undefined',
+					read: () => undefined,
+					diagnostic: 'must not be undefined',
+				},
+				{
+					label: 'NaN',
+					read: () => Number.NaN,
+					diagnostic: 'must be a finite number',
+				},
+				{
+					label: 'throw',
+					read: () => {
+						throw new Error('index unavailable');
+					},
+					diagnostic: 'could not be read',
+				},
+			])(
+				'refuses the first virtual index $label before SQL and recaptures on retry',
+				async ({ read: firstRead, diagnostic }) => {
+					const { ast } = parseNql('posts | where id = ANY(:ids) | select id');
+					if (!ast) throw new Error('Expected a parsed NQL program');
+					const read = vi
+						.fn<() => unknown>(() => 42)
+						.mockImplementationOnce(firstRead);
+					const compiler = new NqlCompiler(
+						{ params: { ids: ids(read) } },
+						db.model,
+					);
+					expect(read).not.toHaveBeenCalled();
+					expect(() => compiler.compile(ast)).toThrow(
+						`Named parameter :ids[0] ${diagnostic}`,
+					);
+					expect(read).toHaveBeenCalledOnce();
+					const adapter = createPgAdapter(await getTestPool(), {
+						model: db.model,
+						schemaName: SCHEMA,
+					});
+					expect(
+						adapter.compile(compiler.compile(ast), { model: db.model })
+							.parameters,
+					).toEqual([[42]]);
+					expect(read).toHaveBeenCalledTimes(2);
+
+					const taggedRead = vi.fn(firstRead);
+					const array = ids(taggedRead);
+					const client = await (await getTestPool()).connect();
+					const sent = vi.spyOn(client, 'query');
+					const taggedAdapter = createPgAdapter(client, {
+						model: db.model,
+						schemaName: SCHEMA,
+						borrowedClient: true,
+					});
+					const compiled = vi.spyOn(taggedAdapter, 'compile');
+					try {
+						const writer = createOrm({
+							schema: db,
+							adapter: taggedAdapter,
+						});
+						const predicate = writer.nql`posts | where id = ANY(${array}) | select id`;
+						const insert = writer.nql`insert into posts set id = ${1}, meta = ${array}`;
+						expect(taggedRead).not.toHaveBeenCalled();
+						expect(() => predicate.toIntentIR()).toThrow(
+							`Named parameter :__p0[0] ${diagnostic}`,
+						);
+						expect(() => insert.toIntentIR()).toThrow(
+							`Named parameter :__p1[0] ${diagnostic}`,
+						);
+						await expect(insert.run()).rejects.toThrow(
+							`Named parameter :__p1[0] ${diagnostic}`,
+						);
+						expect(taggedRead).toHaveBeenCalledTimes(3);
+						expect(compiled).not.toHaveBeenCalled();
+						expect(sent).not.toHaveBeenCalled();
+					} finally {
+						compiled.mockRestore();
+						sent.mockRestore();
+						client.release();
+					}
+					expect(
+						await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+					).toEqual([]);
+				},
+			);
+
+			it('binds the virtual index in a named predicate', async () => {
+				const { ast } = parseNql('posts | where id = ANY(:ids) | select id');
+				if (!ast) throw new Error('Expected a parsed NQL program');
+				const compiler = new NqlCompiler({ params: { ids: ids() } }, db.model);
+				const adapter = createPgAdapter(await getTestPool(), {
+					model: db.model,
+					schemaName: SCHEMA,
+				});
+				const compiled = adapter.compile(compiler.compile(ast), {
+					model: db.model,
+				});
+				expect(compiled.sql).toBe(
+					`SELECT posts.id FROM ${SCHEMA}.posts WHERE posts.id = ANY (CAST($1 AS int4[]))`,
+				);
+				expect(compiled.parameters).toEqual([[42]]);
+				await orm
+					.insert('posts')
+					.values([{ id: 1 }, { id: 42 }])
+					.execute();
+				expect(await adapter.execute(compiled)).toEqual([{ id: 42 }]);
+			});
+
+			it('binds the virtual index in a tagged predicate', async () => {
+				const query = orm.nql`posts | where id = ANY(${ids()}) | select id`;
+				expect(query.dump()).toMatchObject({
+					sql: `SELECT posts.id FROM ${SCHEMA}.posts WHERE posts.id = ANY (CAST($1 AS int4[]))`,
+					params: [[42]],
+				});
+				await orm
+					.insert('posts')
+					.values([{ id: 1 }, { id: 42 }])
+					.execute();
+				expect(await query.all()).toEqual([{ id: 42 }]);
+			});
+
+			it('stores the virtual index in a tagged insert', async () => {
+				const insert = orm.nql`insert into posts set id = ${1}, meta = ${ids()}`;
+				expect(insert.dump()).toMatchObject({
+					sql: `INSERT INTO ${SCHEMA}.posts (id, meta) VALUES ($1, $2)`,
+					parameters: [1, '[42]'],
+				});
+				await insert.run();
+				expect(
+					await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+				).toEqual([{ meta: [42] }]);
+			});
+		},
+	);
+
+	it('uses the virtual indexed value when an own descriptor contains NaN', async () => {
+		const { ast } = parseNql('posts | where id = ANY(:ids) | select id');
+		if (!ast) throw new Error('Expected a parsed NQL program');
+		const read = vi.fn(() => 42);
+		const descriptor = vi.fn(Reflect.getOwnPropertyDescriptor);
+		const ids = new Proxy([Number.NaN], {
+			getOwnPropertyDescriptor: descriptor,
+			get(target, key, receiver) {
+				return key === '0' ? read() : Reflect.get(target, key, receiver);
+			},
+		});
+		const compiler = new NqlCompiler({ params: { ids } }, db.model);
+		expect(read).not.toHaveBeenCalled();
+		const adapter = createPgAdapter(await getTestPool(), {
+			model: db.model,
+			schemaName: SCHEMA,
+		});
+		const compiled = adapter.compile(compiler.compile(ast), {
+			model: db.model,
+		});
+		expect(compiled.parameters).toEqual([[42]]);
+		await orm
+			.insert('posts')
+			.values([{ id: 42 }, { id: 87 }])
+			.execute();
+		expect(await adapter.execute(compiled)).toEqual([{ id: 42 }]);
+		expect(read).toHaveBeenCalledOnce();
+		expect(descriptor.mock.calls.filter(([, key]) => key === '0')).toEqual([]);
+	});
+
+	it('binds each successful result of a reusable NQL compiler at the adapter port', async () => {
+		const parsed = parseNql('posts | where id = :id | select id');
+		if (!parsed.ast) throw new Error('Expected a parsed NQL program');
+		let id = 0;
+		let unusedReads = 0;
+		const compiler = new NqlCompiler(
+			{
+				params: {
+					get id() {
+						return ++id;
+					},
+					get unused() {
+						return ++unusedReads === 1 ? Number.NaN : 0;
+					},
+				},
+			},
+			db.model,
+		);
+		const adapter = createPgAdapter(await getTestPool(), {
+			model: db.model,
+			schemaName: SCHEMA,
+		});
+		await orm
+			.insert('posts')
+			.values([{ id: 2 }, { id: 3 }])
+			.execute();
+		expect(() => compiler.compile(parsed.ast!)).toThrow(
+			'Named parameter :unused must be a finite number',
+		);
+		expect(unusedReads).toBe(1);
+		for (const expected of [2, 3]) {
+			const query = adapter.compile(compiler.compile(parsed.ast), {
+				model: db.model,
+			});
+			expect(unusedReads).toBe(expected);
+			expect(query.sql).toBe(
+				`SELECT posts.id FROM ${SCHEMA}.posts WHERE posts.id = $1`,
+			);
+			expect(query.parameters).toEqual([expected]);
+			const result = await adapter.execute(query);
+			expect(result).toEqual([{ id: expected }]);
+		}
+	});
+
+	it.each([false, true])(
+		'persists or rolls back an incoming NQL parameter edit on continue: %s',
+		async (fail) => {
+			const next = vi.fn();
+			const continueError = vi.fn(() => 'continue' as const);
+			const hooks = createHookManager()
+				.beforeMutation((context) => {
+					const { meta } = context.data as { meta: { value: object } };
+					meta.value = { edited: true };
+					if (fail) throw new Error('continued edit');
+				})
+				.beforeMutation((context) => {
+					const { meta } = context.data as { meta: { value: object } };
+					next(meta.value);
+				});
+			const hooked = createOrm({
+				schema: db,
+				adapter: createPgAdapter(await getTestPool(), {
+					model: db.model,
+					schemaName: SCHEMA,
+				}),
+				hooks,
+				onHookError: continueError,
+			});
+			await hooked.nql`insert into posts set id = ${1}, meta = ${{ original: true }}`.run();
+			const expected = fail ? { original: true } : { edited: true };
+			expect(continueError).toHaveBeenCalledTimes(fail ? 1 : 0);
+			expect(next).toHaveBeenCalledExactlyOnceWith(expected);
+			expect(
+				await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+			).toEqual([{ meta: expected }]);
+		},
+	);
+
+	it.each([false, true])(
+		'passes a mutable issued parameter cell from a frozen NQL hook row: %s',
+		async (frozen) => {
+			const observed = vi.fn();
+			const edited = vi.fn();
+			const binds = vi.fn();
+			const deliberateError = new Error('continued edit');
+			const continued = vi.fn((_error: Error) => 'continue' as const);
+			const compiler = createPgCompileOnlyAdapter({ model: db.model });
+			const hooks = createHookManager()
+				.beforeMutation(<T>(context: MutationHookContext<T>) => {
+					const data = { id: 1, meta: param({ first: true }) };
+					return {
+						...context,
+						data: (frozen ? Object.freeze(data) : data) as T,
+					};
+				})
+				.beforeMutation((context) => {
+					const cell = (context.data as { meta: { value: unknown } }).meta;
+					observed(cell.value);
+					binds(
+						compiler.compileInsert({
+							type: 'insert',
+							table: 'posts',
+							values: [{ id: 1, meta: cell }],
+						}).parameters,
+					);
+					cell.value = { discarded: true };
+					edited(cell.value);
+					throw deliberateError;
+				})
+				.beforeMutation((context) => {
+					const cell = (context.data as { meta: { value: unknown } }).meta;
+					observed(cell.value);
+					cell.value = { committed: true };
+				});
+			const hooked = createOrm({
+				schema: db,
+				adapter: createPgAdapter(await getTestPool(), {
+					model: db.model,
+					schemaName: SCHEMA,
+				}),
+				hooks,
+				onHookError: continued,
+			});
+
+			await hooked.nql`insert into posts set id = ${1}, meta = ${{ initial: true }}`.run();
+
+			expect(observed.mock.calls).toEqual([
+				[{ first: true }],
+				[{ first: true }],
+			]);
+			expect(continued).toHaveBeenCalledOnce();
+			expect(continued.mock.calls[0]?.[0]).toBe(deliberateError);
+			expect(edited).toHaveBeenCalledExactlyOnceWith({ discarded: true });
+			expect(binds).toHaveBeenCalledExactlyOnceWith([1, { first: true }]);
+			expect(
+				await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+			).toEqual([{ meta: { committed: true } }]);
+		},
+	);
+
+	it.each([
+		{ shape: 'NaN', invalid: Number.NaN },
+		{ shape: 'sparse array', invalid: Array(1) },
+		{
+			shape: 'invalid replacement after a shared array edit',
+			invalid: Number.NaN,
+			array: true,
+		},
+	])(
+		'continues past a plainly invalid NQL hook cell and retains the shared nested edit: $shape',
+		async ({ invalid, array }) => {
+			const payload = array ? ['initial'] : { nested: { retained: 'initial' } };
+			const expected = array ? ['edited'] : { nested: { retained: 'edited' } };
+			const seen = vi.fn();
+			const onHookError = vi.fn(() => 'continue' as const);
+			const hooks = createHookManager()
+				.beforeMutation((context) => {
+					const row = context.data as {
+						meta: { value: unknown };
+					};
+					const current = row.meta.value as typeof payload;
+					if (Array.isArray(current)) current[0] = 'edited';
+					else current.nested.retained = 'edited';
+					row.meta.value = invalid;
+				})
+				.beforeMutation((context) => {
+					const row = context.data as { meta: { value: typeof payload } };
+					seen(row.meta.value);
+				});
+			const hooked = createOrm({
+				schema: db,
+				adapter: createPgAdapter(await getTestPool(), {
+					model: db.model,
+					schemaName: SCHEMA,
+				}),
+				hooks,
+				onHookError,
+			});
+
+			await hooked.nql`insert into posts set id = ${1}, meta = ${payload}`.run();
+
+			expect(onHookError).toHaveBeenCalledOnce();
+			expect(seen).toHaveBeenCalledExactlyOnceWith(expected);
+			expect(
+				await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+			).toEqual([{ meta: expected }]);
+		},
+	);
+
+	it.each(['insert', 'update', 'upsert'] as const)(
+		'continues an NQL %s after refusing a visible incompatible brand',
+		async (operation) => {
+			const read = vi.fn(() => {
+				throw new Error('incompatible document was read');
+			});
+			const input = Object.defineProperties(
+				{},
+				{
+					[Symbol.for('dbsp.outer-ref.v1')]: { value: true },
+					field: { get: read, enumerable: true },
+				},
+			);
+			const retained = vi.fn();
+			const onHookError = vi.fn((_error: Error) => 'continue' as const);
+			const hooks = createHookManager()
+				.beforeMutation((context) => {
+					Object.defineProperty(context.data, 'meta', { value: input });
+				})
+				.beforeMutation((context) => {
+					const { meta } = context.data as { meta: unknown };
+					retained(meta === input, meta);
+				});
+			const hooked = createOrm({
+				schema: db,
+				adapter: createPgAdapter(await getTestPool(), {
+					model: db.model,
+					schemaName: SCHEMA,
+				}),
+				hooks,
+				onHookError,
+			});
+			if (operation !== 'insert')
+				await query(
+					`INSERT INTO ${SCHEMA}.posts (id, meta) VALUES (1, 'null')`,
+				);
+			const document = { kept: true };
+			const write =
+				operation === 'insert'
+					? hooked.nql`insert into posts set id = ${1}, meta = ${document}`
+					: operation === 'update'
+						? hooked.nql`update posts set meta = ${document} where id = 1`
+						: hooked.nql`upsert into posts on id set id = ${1}, meta = ${document}`;
+			await write.run();
+			expect(onHookError).toHaveBeenCalledOnce();
+			expect(onHookError.mock.calls[0]?.[0]).toMatchObject({
+				message: expect.stringContaining('without a compatible DBSP brand'),
+			});
+			expect(retained).toHaveBeenCalledExactlyOnceWith(false, {
+				kind: 'param',
+				value: { kept: true },
+			});
+			expect(read).not.toHaveBeenCalled();
+			expect(
+				await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+			).toEqual([{ meta: { kept: true } }]);
+		},
+	);
+
+	it.each([
+		{
+			label: 'a plain parameter document',
+			value: { kind: 'param', value: { kept: true } },
+			expected: { kind: 'param', value: { kept: true } },
+		},
+		{
+			label: 'a plain reference document',
+			value: { kind: 'ref', column: 'id', outer: true },
+			expected: { kind: 'ref', column: 'id', outer: true },
+		},
+		{
+			label: 'a factory parameter',
+			value: param({ kind: 'param', value: { kept: true } }),
+			expected: { kind: 'param', value: { kept: true } },
+		},
+		{
+			label: 'a factory outer reference',
+			value: outerRef('id'),
+			expected: undefined,
+		},
+	])(
+		'admits NQL hook assignments by issued identity: $label',
+		async ({ value, expected }) => {
+			const hooks = createHookManager().beforeMutation((context) => {
+				Object.defineProperty(context.data, 'meta', { value });
+			});
+			const client = await (await getTestPool()).connect();
+			const sent = vi.spyOn(client, 'query');
+			try {
+				const adapter = createPgAdapter(client, {
+					model: db.model,
+					schemaName: SCHEMA,
+					borrowedClient: true,
+				});
+				const hooked = createOrm({ schema: db, adapter, hooks });
+				const write = hooked.nql`insert into posts set id = ${1}, meta = ${{ initial: true }}`;
+				if (expected === undefined) {
+					await expect(write.run()).rejects.toThrow(/meta.*outerRef\(\)/);
+					expect(sent).not.toHaveBeenCalled();
+					expect(
+						await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+					).toEqual([]);
+				} else {
+					await write.run();
+					expect(
+						submittedWrites(sent.mock.calls, `INSERT INTO ${SCHEMA}.posts `),
+					).toEqual([
+						{
+							sql: `INSERT INTO ${SCHEMA}.posts (id, meta) VALUES ($1, $2)`,
+							parameters: [1, expected],
+						},
+					]);
+					expect(
+						await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+					).toEqual([{ meta: expected }]);
+				}
+			} finally {
+				sent.mockRestore();
+				client.release();
+			}
+		},
+	);
+
+	describe('Plain documents through fluent mutations', () => {
+		const posts = `${SCHEMA}.posts`;
+		const stored = () =>
+			query(
+				`SELECT meta::text AS doc, meta IS NULL AS is_null FROM ${posts} WHERE id = 1`,
+			);
+		const proposed = { proposed: true };
+		const seed = async () =>
+			query(
+				`INSERT INTO ${posts} VALUES (1, 'old', NULL, '{"previous":true}')`,
+			);
+		const withBorrowedWriter = async (
+			beforeInsert: () => void,
+			run: (writer: typeof orm) => Promise<void>,
+		) => {
+			const client = await (await getTestPool()).connect();
+			const query = client.query;
+			const send = vi.spyOn(client, 'query').mockImplementation((...args) => {
+				const [statement] = args;
+				if (
+					typeof statement === 'string' &&
+					statement.startsWith(`INSERT INTO ${posts} `)
+				)
+					beforeInsert();
+				return Reflect.apply(query, client, args);
+			});
+			try {
+				const writer = createOrm({
+					schema: db,
+					adapter: createPgAdapter(client, {
+						model: db.model,
+						schemaName: SCHEMA,
+						borrowedClient: true,
+					}),
+				});
+				await run(writer);
+			} finally {
+				send.mockRestore();
+				client.release();
+			}
+		};
+
+		it.each([
+			{
+				doc: { kind: 'param', value: { inner: true }, extra: 'document' },
+				expected: { kind: 'param', value: { inner: true }, extra: 'document' },
+			},
+			{
+				doc: { kind: 'ref', column: 'id', outer: true, extra: 'document' },
+				expected: { kind: 'ref', column: 'id', outer: true, extra: 'document' },
+			},
+		])(
+			'stores a $doc.kind document through the typed batch update port',
+			async ({ doc, expected }) => {
+				await seed();
+				const adapter = createPgAdapter(await getTestPool(), {
+					model: db.model,
+					schemaName: SCHEMA,
+				});
+				const write = adapter.compileBatchUpdate({
+					type: 'batchUpdate',
+					table: 'posts',
+					matchColumns: ['id'],
+					updates: [{ id: 1, meta: doc }],
+				});
+				expect(write.parameters).toEqual([[1], [expected]]);
+				expect(doc).toEqual(expected);
+				await adapter.execute(write);
+				expect(await query(`SELECT meta FROM ${posts} WHERE id = 1`)).toEqual([
+					{ meta: expected },
+				]);
+			},
+		);
+
+		it.each([
+			{ doc: { kind: 'param', value: { inner: true }, extra: 'document' } },
+			{ doc: { kind: 'ref', column: 'id', outer: true, extra: 'document' } },
+		])(
+			'keeps the write-source cut and stores a $doc.kind conflict assignment',
+			async ({ doc }) => {
+				const reserved = batchValues(
+					[[1], [doc]],
+					['id', 'meta'],
+					['int4', 'jsonb'],
+				);
+				const ordinary = batchValues(
+					[[1], [{ ordinary: true }]],
+					['id', 'meta'],
+					['int4', 'jsonb'],
+				);
+				const client = await (await getTestPool()).connect();
+				const send = vi.spyOn(client, 'query');
+				try {
+					const writer = createOrm({
+						schema: db,
+						adapter: createPgAdapter(client, {
+							schemaName: SCHEMA,
+							borrowedClient: true,
+						}),
+					});
+					expect(writer.from(reserved).dump().params).toEqual([[1], [doc]]);
+					expect(await writer.from(reserved).all()).toEqual([
+						{ id: 1, meta: doc },
+					]);
+					for (const [mode, write] of [
+						['insert', writer.insert('posts').from(reserved)],
+						[
+							'upsert',
+							writer
+								.upsert('posts')
+								.from(reserved)
+								.onConflict(['id'])
+								.doNothing(),
+						],
+					] as const) {
+						await expect(write.execute()).rejects.toThrow(
+							`Invalid ${mode}: the batch column 'meta' holds a cell an array cannot carry; use values() for it`,
+						);
+					}
+					expect(submittedWrites(send.mock.calls, 'INSERT')).toEqual([]);
+					expect(await stored()).toEqual([]);
+					await writer.insert('posts').from(ordinary).execute();
+					expect(await query(`SELECT meta FROM ${posts} WHERE id = 1`)).toEqual(
+						[{ meta: { ordinary: true } }],
+					);
+					const update = writer
+						.upsert('posts')
+						.from(ordinary)
+						.onConflict(['id'])
+						.doUpdate({ meta: doc });
+					const published = update.dump().intent;
+					if (
+						published.type !== 'upsert_select' ||
+						published.action.type !== 'doUpdate'
+					)
+						throw new Error('Expected conflict SET');
+					(published.action.set?.meta as { extra: string }).extra =
+						'discarded dump edit';
+					await update.execute();
+					expect(doc.extra).toBe('document');
+					expect(await query(`SELECT meta FROM ${posts} WHERE id = 1`)).toEqual(
+						[{ meta: doc }],
+					);
+					await query(`DELETE FROM ${posts} WHERE id = 1`);
+					await writer
+						.upsert('posts')
+						.from(ordinary)
+						.onConflict(['id'])
+						.doNothing()
+						.execute();
+					expect(await query(`SELECT meta FROM ${posts} WHERE id = 1`)).toEqual(
+						[{ meta: { ordinary: true } }],
+					);
+				} finally {
+					send.mockRestore();
+					client.release();
+				}
+			},
+		);
+
+		it.each(['toJSON', 'toPostgres'] as const)(
+			'keeps driver behavior for %s returning its receiver',
+			async (method) => {
+				const source = { kind: 'param', value: 'data' };
+				const value = vi
+					.fn()
+					.mockReturnValueOnce('data')
+					.mockReturnValue('reread');
+				if (method === 'toJSON')
+					Object.defineProperty(source, 'value', { get: value });
+				const serialize = vi.fn(function (this: typeof source) {
+					return this;
+				});
+				Object.defineProperty(source, method, { value: serialize });
+				const write = orm.insert('posts').values({ id: 1, meta: source });
+				if (method === 'toPostgres') {
+					await expect(write.execute()).rejects.toThrow(/circular reference/i);
+					expect(await stored()).toEqual([]);
+				} else {
+					await write.execute();
+					expect(await query(`SELECT meta FROM ${posts} WHERE id = 1`)).toEqual(
+						[{ meta: { kind: 'param', value: 'data' } }],
+					);
+					expect(value).toHaveBeenCalledOnce();
+				}
+				expect(serialize).toHaveBeenCalledOnce();
+				expect(serialize.mock.contexts[0]).toBe(source);
+			},
+		);
+		it.each([
+			{
+				label: 'factory parameter',
+				key: 'id',
+				cell: param(7),
+				reason: 'expression',
+			},
+			{
+				label: 'factory reference',
+				key: 'id',
+				cell: outerRef('id'),
+				reason: 'outerRef()',
+			},
+			{
+				label: 'plain parameter-shaped match key',
+				key: 'meta',
+				cell: { kind: 'param', value: 7 },
+				reason: 'shaped like a param() intent',
+			},
+			{
+				label: 'plain reference-shaped match key',
+				key: 'meta',
+				cell: { kind: 'ref', column: 'id', outer: true },
+				reason: 'shaped like a param() intent',
+			},
+		] as const)(
+			'refuses a $label before sending a batch update',
+			async ({ key, cell, reason }) => {
+				await seed();
+				const client = await (await getTestPool()).connect();
+				const send = vi.spyOn(client, 'query');
+				try {
+					const writer = createOrm({
+						schema: db,
+						adapter: createPgAdapter(client, {
+							model: db.model,
+							schemaName: SCHEMA,
+							borrowedClient: true,
+						}),
+					});
+					const row =
+						key === 'id'
+							? { id: 1, meta: cell }
+							: { meta: cell, title: 'lost' };
+					const rejection = writer
+						.update('posts')
+						.batchSet(key, [row] as never)
+						.execute();
+					await expect(rejection).rejects.toThrow(
+						expect.objectContaining({
+							message: expect.stringContaining("batchSet row 0 column 'meta'"),
+						}),
+					);
+					await expect(rejection).rejects.toThrow(reason);
+					expect(send).not.toHaveBeenCalled();
+					expect(await stored()).toEqual([
+						{ doc: '{"previous": true}', is_null: false },
+					]);
+				} finally {
+					send.mockRestore();
+					client.release();
+				}
+			},
+		);
+
+		it('preserves issued assignment columns and the explicit SQL conflict assignment', async () => {
+			await query(
+				`INSERT INTO ${posts} (id, title, score) VALUES (1, 'kept', 7)`,
+			);
+			const fluent = orm
+				.update('posts')
+				.where(eq('id', 1))
+				.set({ meta: orm.tables.posts.score });
+			expect(fluent.dump()).toMatchObject({
+				sql: `UPDATE ${posts} SET meta = posts.score WHERE posts.id = $1`,
+				parameters: [1],
+			});
+			const adapter = createPgCompileOnlyAdapter({
+				model: db.model,
+				schemaName: SCHEMA,
+			});
+			const port = adapter.compileUpdate({
+				type: 'update',
+				table: 'posts',
+				set: { meta: orm.tables.posts.score },
+				where: eq('id', 1),
+			});
+			expect(port.sql).toBe(
+				`UPDATE ${posts} SET meta = posts.score WHERE posts.id = $1`,
+			);
+			expect(port.parameters).toEqual([1]);
+			const schemaReference = orm
+				.update('posts')
+				.where(eq('id', 1))
+				.set({ meta: ref('score') as never });
+			expect(schemaReference.dump()).toMatchObject({
+				sql: `UPDATE ${posts} SET meta = posts.score WHERE posts.id = $1`,
+				parameters: [1],
+			});
+			const predicate = orm
+				.select('posts')
+				.columns(['id'])
+				.where(eq('id', param(1)));
+			expect(predicate.dump()).toMatchObject({
+				sql: `SELECT posts.id FROM ${posts} WHERE posts.id = $1`,
+				params: [1],
+			});
+			expect(await predicate.all()).toEqual([{ id: 1 }]);
+			const sql = orm
+				.upsert('posts')
+				.values({ id: 1 })
+				.onConflict(['id'])
+				.doUpdate({ meta: rawSql('to_jsonb(posts.score)') });
+			expect(sql.dump()).toMatchObject({
+				sql: `INSERT INTO ${posts} (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET meta = to_jsonb(posts.score)`,
+				parameters: [1],
+			});
+			await sql.execute();
+			expect(await stored()).toEqual([{ doc: '7', is_null: false }]);
+		});
+
+		it('binds the whole explicit and interpolated document through the typed adapter and NQL tag', async () => {
+			const plain = { kind: 'param', value: { kept: true } };
+			const adapter = createPgAdapter(await getTestPool(), {
+				model: db.model,
+				schemaName: SCHEMA,
+			});
+			const write = adapter.compileInsert({
+				type: 'insert',
+				table: 'posts',
+				values: [
+					{ id: 1, meta: plain },
+					{ id: 2, meta: param({ kind: 'param', value: { kept: true } }) },
+					{ id: 3, meta: param({ kept: true }) },
+				],
+			});
+			expect(write.sql).toBe(
+				`INSERT INTO ${posts} (id, meta) VALUES ($1, $2), ($3, $4), ($5, $6)`,
+			);
+			expect(write.parameters).toEqual([1, plain, 2, plain, 3, { kept: true }]);
+			await adapter.execute(write);
+			await orm.nql`insert into posts set id = ${4}, meta = ${plain}`.run();
+			expect(await query(`SELECT id, meta FROM ${posts} ORDER BY id`)).toEqual([
+				{ id: 1, meta: { kind: 'param', value: { kept: true } } },
+				{ id: 2, meta: { kind: 'param', value: { kept: true } } },
+				{ id: 3, meta: { kept: true } },
+				{ id: 4, meta: { kind: 'param', value: { kept: true } } },
+			]);
+		});
+
+		it('captures a proxy-wrapped array as JSON array data', async () => {
+			const array = Object.assign(Object.setPrototypeOf([1, 2], null), {
+				kind: 'param',
+				value: 3,
+			});
+			const discriminator = vi.fn();
+			const proxy = new Proxy(array, {
+				get(target, key, receiver) {
+					if (key === 'kind' || key === 'value') discriminator(key);
+					return Reflect.get(target, key, receiver);
+				},
+			});
+			await orm
+				.insert('posts')
+				.values({
+					id: 1,
+					meta: proxy as never,
+				})
+				.execute();
+			expect(await stored()).toEqual([{ doc: '[1, 2]', is_null: false }]);
+			expect(discriminator).not.toHaveBeenCalled();
+		});
+
+		it.each([
+			['kind', 'param', { kind: 'param', value: 7 }],
+			['buildIntent', 'description', { buildIntent: 'description', value: 7 }],
+			[
+				'buildSubqueryIntent',
+				'description',
+				{ buildSubqueryIntent: 'description', value: 7 },
+			],
+		] as const)(
+			'reads the plain %s getter only at transport',
+			async (key, result, expected) => {
+				const getter = vi.fn(() => result);
+				const doc = Object.defineProperty({ value: 7 }, key, {
+					enumerable: true,
+					get: getter,
+				});
+				const beforeTransport = vi.fn();
+				const hooks = createHookManager().beforeMutation(() => {
+					beforeTransport(getter.mock.calls.length);
+				});
+				const hooked = createOrm({
+					schema: db,
+					adapter: createPgAdapter(await getTestPool(), {
+						model: db.model,
+						schemaName: SCHEMA,
+					}),
+					hooks,
+				});
+				await hooked.insert('posts').values({ id: 1, meta: doc }).execute();
+				expect(beforeTransport).toHaveBeenCalledExactlyOnceWith(0);
+				expect(getter).toHaveBeenCalledOnce();
+				expect(await query(`SELECT meta FROM ${posts} WHERE id = 1`)).toEqual([
+					{ meta: expected },
+				]);
+			},
+		);
+
+		it.each(['buildIntent', 'buildSubqueryIntent'] as const)(
+			'binds a document with a callable %s field',
+			async (key) => {
+				const callable = vi.fn(() => {
+					throw new Error('ordinary method was invoked');
+				});
+				const getter = vi.fn(() => ({ kept: true, [key]: callable }));
+				const write = orm.insert('posts').values({
+					id: 1,
+					get meta() {
+						return getter() as never;
+					},
+				});
+				expect(getter).not.toHaveBeenCalled();
+				await write.execute();
+				expect(getter).toHaveBeenCalledOnce();
+				expect(callable).not.toHaveBeenCalled();
+				expect(await stored()).toEqual([
+					{ doc: '{"kept": true}', is_null: false },
+				]);
+			},
+		);
+
+		it.each(['insert', 'explicit conflict update'] as const)(
+			'leaves Proxy records opaque while compiling an %s',
+			async (operation) => {
+				const traps: PropertyKey[] = [];
+				const doc = new Proxy(
+					{ kind: 'param', value: 7 },
+					{
+						get(target, key, receiver) {
+							traps.push(key);
+							return Reflect.get(target, key, receiver);
+						},
+						getOwnPropertyDescriptor(target, key) {
+							traps.push(key);
+							return Reflect.getOwnPropertyDescriptor(target, key);
+						},
+					},
+				);
+				if (operation === 'explicit conflict update') await seed();
+				const beforeSubmission = vi.fn(() => [...traps]);
+				await withBorrowedWriter(beforeSubmission, async (writer) => {
+					const write =
+						operation === 'insert'
+							? writer.insert('posts').values({ id: 1, meta: doc })
+							: writer
+									.upsert('posts')
+									.values({ id: 1 })
+									.onConflict(['id'])
+									.doUpdate({ meta: doc });
+					const dump = write.dump();
+					expect(traps).toEqual([]);
+					expect(dump.parameters).toHaveLength(2);
+					expect(dump.parameters[1]).toBe(doc);
+					await write.execute();
+				});
+				expect(beforeSubmission).toHaveBeenCalledOnce();
+				expect(beforeSubmission.mock.results[0]?.value).toEqual([]);
+				expect(await stored()).toEqual([
+					{ doc: '{"kind": "param", "value": 7}', is_null: false },
+				]);
+			},
+		);
+
+		it.each([
+			[
+				'legacy expression',
+				() =>
+					Object.defineProperty(
+						{ intent: { kind: 'param', value: 7 } },
+						Symbol.for('dbsp.expression.v1'),
+						{ value: true },
+					),
+			],
+			[
+				'separate realm',
+				() =>
+					runInNewContext(`(() => {
+				const brand = Symbol.for('dbsp.outer-ref.v1');
+				const registry = new WeakMap();
+				Object.defineProperty(globalThis, Symbol.for('dbsp:brand:registry:v1'), { value: registry });
+				const ref = Object.defineProperty({ kind: 'ref', column: 'id', outer: true }, brand, { value: true });
+				registry.set(ref, new Map([[brand, true]]));
+				return ref;
+			})()`) as object,
+			],
+			[
+				'application descriptor',
+				() =>
+					Object.defineProperty(
+						{ kept: true },
+						Symbol.for('dbsp.outer-ref.v1'),
+						{ value: true },
+					),
+			],
+		] as const)(
+			'refuses a detectable brand without compatible issuance: %s',
+			async (_label, document) => {
+				const client = await (await getTestPool()).connect();
+				const sent = vi.spyOn(client, 'query');
+				try {
+					const writer = createOrm({
+						schema: db,
+						adapter: createPgAdapter(client, {
+							model: db.model,
+							schemaName: SCHEMA,
+							borrowedClient: true,
+						}),
+					});
+					await expect(async () =>
+						writer
+							.insert('posts')
+							.values({ id: 1, meta: document() as never })
+							.execute(),
+					).rejects.toThrow('without a compatible DBSP brand');
+					expect(sent).not.toHaveBeenCalled();
+					expect(await stored()).toEqual([]);
+				} finally {
+					sent.mockRestore();
+					client.release();
+				}
+			},
+		);
+
+		it('refuses an incompatible brand before capturing its document getter through the adapter port', () => {
+			const read = vi.fn(() => {
+				throw new Error('incompatible document was read');
+			});
+			const doc = Object.defineProperties(
+				{},
+				{
+					[Symbol.for('dbsp.outer-ref.v1')]: { value: true },
+					payload: { enumerable: true, get: read },
+				},
+			);
+			const adapter = createPgCompileOnlyAdapter({
+				model: db.model,
+				schemaName: SCHEMA,
+			});
+			expect(() =>
+				adapter.compileInsert({
+					type: 'insert',
+					table: 'posts',
+					values: [{ id: 1, meta: doc }],
+				}),
+			).toThrow('without a compatible DBSP brand');
+			expect(read).not.toHaveBeenCalled();
+		});
+
+		it('stores an application Proxy around an issued reference as a separate value', async () => {
+			const traps = vi.fn();
+			const doc = new Proxy(outerRef('id'), {
+				get(target, key, receiver) {
+					traps('get', key);
+					return Reflect.get(target, key, receiver);
+				},
+				getPrototypeOf(target) {
+					traps('getPrototypeOf');
+					return Reflect.getPrototypeOf(target);
+				},
+				getOwnPropertyDescriptor(target, key) {
+					traps('getOwnPropertyDescriptor', key);
+					return Reflect.getOwnPropertyDescriptor(target, key);
+				},
+				ownKeys(target) {
+					traps('ownKeys');
+					return Reflect.ownKeys(target);
+				},
+				has(target, key) {
+					traps('has', key);
+					return Reflect.has(target, key);
+				},
+			});
+			const beforeSubmission = vi.fn(() => traps.mock.calls.slice());
+			await withBorrowedWriter(beforeSubmission, async (writer) => {
+				const write = writer
+					.insert('posts')
+					.values({ id: 1, meta: doc as never });
+				expect(write.dump().parameters[1]).toBe(doc);
+				expect(traps).not.toHaveBeenCalled();
+				await write.execute();
+			});
+			expect(beforeSubmission).toHaveBeenCalledOnce();
+			expect(beforeSubmission.mock.results[0]?.value).toEqual([]);
+			expect(await query(`SELECT meta FROM ${posts} WHERE id = 1`)).toEqual([
+				{ meta: { kind: 'ref', column: 'id', outer: true } },
+			]);
+		});
+
+		it('keeps a native Proxy prototype opaque through write admission', async () => {
+			const reflection = vi.fn();
+			const prototype = new Proxy(
+				{},
+				{
+					getOwnPropertyDescriptor(target, key) {
+						reflection('getOwnPropertyDescriptor', key);
+						return Reflect.getOwnPropertyDescriptor(target, key);
+					},
+					getPrototypeOf(target) {
+						reflection('getPrototypeOf');
+						return Reflect.getPrototypeOf(target);
+					},
+					ownKeys(target) {
+						reflection('ownKeys');
+						return Reflect.ownKeys(target);
+					},
+				},
+			);
+			const document = Object.assign(Object.create(prototype), {
+				kind: 'param',
+				value: 7,
+			});
+			const beforeSubmission = vi.fn(() => reflection.mock.calls.slice());
+			await withBorrowedWriter(beforeSubmission, async (writer) => {
+				const write = writer.insert('posts').values({ id: 1, meta: document });
+				expect(write.dump().parameters[1] === document).toBe(true);
+				expect(reflection).not.toHaveBeenCalled();
+				await write.execute();
+			});
+			expect(beforeSubmission).toHaveBeenCalledOnce();
+			expect(beforeSubmission.mock.results[0]?.value).toEqual([]);
+			expect(await query(`SELECT meta FROM ${posts} WHERE id = 1`)).toEqual([
+				{ meta: { kind: 'param', value: 7 } },
+			]);
+		});
+
+		it('does not read an enumerable symbol getter while capturing JSON data', async () => {
+			const read = vi.fn(() => {
+				throw new Error('symbol getter was called');
+			});
+			const doc = Object.defineProperty(
+				{ kind: 'param', value: 7 },
+				Symbol.for('dbsp.outer-ref.v1'),
+				{
+					enumerable: true,
+					get: read,
+				},
+			);
+			await orm.insert('posts').values({ id: 1, meta: doc }).execute();
+			expect(read).not.toHaveBeenCalled();
+			expect(await stored()).toEqual([
+				{ doc: '{"kind": "param", "value": 7}', is_null: false },
+			]);
+		});
+
+		it('lets a hook replace a document before reading its throwing getter', async () => {
+			const read = vi.fn(() => {
+				throw new Error('discarded getter was called');
+			});
+			const seen = vi.fn();
+			const hooks = createHookManager().beforeMutation(
+				<T>(ctx: MutationHookContext<T>) => {
+					seen();
+					return { ...ctx, data: { id: 1, meta: { kept: true } } as T };
+				},
+			);
+			const hooked = createOrm({
+				schema: db,
+				hooks,
+				adapter: createPgAdapter(await getTestPool(), { schemaName: SCHEMA }),
+			});
+			const doc = {
+				kind: 'param',
+				value: 7,
+				get extra() {
+					return read();
+				},
+			};
+			await hooked.insert('posts').values({ id: 1, meta: doc }).execute();
+			expect(seen).toHaveBeenCalledTimes(1);
+			expect(read).not.toHaveBeenCalled();
+			expect(await stored()).toEqual([
+				{ doc: '{"kept": true}', is_null: false },
+			]);
+		});
+
+		it.each(['insert', 'upsert'] as const)(
+			'checks the %s row limit before touching its data getter',
+			async (operation) => {
+				const getter = vi.fn(() => {
+					throw new Error('row limit should win');
+				});
+				const values = [
+					{
+						id: 1,
+						get meta() {
+							return getter();
+						},
+					},
+					{ id: 2, meta: { kept: true } },
+				];
+				const write =
+					operation === 'insert'
+						? orm.insert('posts').values(values)
+						: orm.upsert('posts').values(values).onConflict(['id']).doNothing();
+				expect(() => write.dump({ maxBatchSize: 1 })).toThrow(
+					'Batch size 2 exceeds maxBatchSize 1',
+				);
+				expect(getter).not.toHaveBeenCalled();
+			},
+		);
+
+		it.each([
+			['row slot', 'in place'],
+			['document field', 'in place'],
+			['row slot', 'returned'],
+			['document field', 'returned'],
+		] as const)(
+			'keeps a discarded %s getter unread when replacement is %s',
+			async (position, method) => {
+				const getter = vi.fn(() => {
+					throw new Error('discarded getter was read');
+				});
+				const row = { id: 1, meta: { kept: false } };
+				const original = position === 'row slot' ? row : row.meta;
+				const key = position === 'row slot' ? 'meta' : 'kept';
+				Object.defineProperty(original, key, {
+					get: getter,
+					enumerable: true,
+					configurable: true,
+				});
+				const hooks = createHookManager().beforeMutation(
+					<T>(context: MutationHookContext<T>) => {
+						if (method === 'returned')
+							return { ...context, data: { id: 1, meta: { kept: true } } as T };
+						const currentRow = context.data as typeof row;
+						const current =
+							position === 'row slot' ? currentRow : currentRow.meta;
+						Object.defineProperty(current, key, {
+							value: position === 'row slot' ? { kept: true } : true,
+						});
+						return undefined;
+					},
+				);
+				const hooked = createOrm({
+					schema: db,
+					adapter: createPgAdapter(await getTestPool(), {
+						model: db.model,
+						schemaName: SCHEMA,
+					}),
+					hooks,
+				});
+				await hooked.insert('posts').values(row).execute();
+				expect(Object.getOwnPropertyDescriptor(original, key)?.get).toBe(
+					getter,
+				);
+				expect(getter).not.toHaveBeenCalled();
+				expect(await stored()).toEqual([
+					{ doc: '{"kept": true}', is_null: false },
+				]);
+			},
+		);
+
+		it.each([
+			'visible',
+			'surviving getter',
+			'replaced getter',
+			'discarded hook',
+		] as const)(
+			'preserves the accepted cell at the builder boundary: %s',
+			async (mode) => {
+				const previous = { stored: 'previous' };
+				const replacement = { stored: 'replacement' };
+				const builder = orm.update('posts').set({ title: 'builder' });
+				const read = vi.fn(() => builder);
+				const continued = vi.fn((_error: Error) => 'continue' as const);
+				const later = vi.fn();
+				const hooks = createHookManager()
+					.beforeMutation((context) => {
+						const descriptor =
+							mode === 'visible' ? { value: builder } : { get: read };
+						Object.defineProperty(context.data, 'meta', descriptor);
+						if (mode === 'discarded hook')
+							throw new Error('continued replacement');
+					})
+					.beforeMutation((context) => {
+						later(
+							Object.getOwnPropertyDescriptor(context.data, 'meta')?.value,
+							read.mock.calls.length,
+						);
+						if (mode === 'replaced getter')
+							Object.defineProperty(context.data, 'meta', {
+								value: replacement,
+							});
+					});
+				const client = await (await getTestPool()).connect();
+				const send = vi.spyOn(client, 'query');
+				try {
+					const hooked = createOrm({
+						schema: db,
+						adapter: createPgAdapter(client, {
+							model: db.model,
+							schemaName: SCHEMA,
+							borrowedClient: true,
+						}),
+						hooks,
+						onHookError: continued,
+					});
+					const write = hooked
+						.insert('posts')
+						.values({ id: 1, meta: previous });
+					if (mode === 'surviving getter') {
+						await expect(write.execute()).rejects.toThrow(
+							'this builder is not a subquery',
+						);
+						expect(submittedWrites(send.mock.calls, 'INSERT')).toEqual([]);
+						expect(await stored()).toEqual([]);
+						expect(read).toHaveBeenCalledOnce();
+						expect(continued).not.toHaveBeenCalled();
+					} else {
+						await write.execute();
+						expect(read).not.toHaveBeenCalled();
+						const last = mode === 'replaced getter' ? replacement : previous;
+						expect(
+							await query(`SELECT meta FROM ${posts} WHERE id = 1`),
+						).toEqual([{ meta: last }]);
+						expect(continued).toHaveBeenCalledTimes(
+							mode === 'replaced getter' ? 0 : 1,
+						);
+						if (mode === 'visible')
+							expect(continued.mock.calls[0]?.[0]).toMatchObject({
+								message: expect.stringContaining(
+									'this builder is not a subquery',
+								),
+							});
+					}
+					expect(later).toHaveBeenCalledExactlyOnceWith(
+						mode === 'visible' || mode === 'discarded hook'
+							? previous
+							: undefined,
+						0,
+					);
+				} finally {
+					send.mockRestore();
+					client.release();
+				}
+			},
+		);
+
+		it.each(['toJSON', 'toPostgres'] as const)(
+			'uses the source receiver of a non-enumerable %s getter on insert',
+			async (method) => {
+				const source = new WeakMap<object, { serialized: boolean }>();
+				const doc = { kind: 'param', value: 7 };
+				source.set(doc, { serialized: true });
+				const serialize = vi.fn(function (this: object) {
+					const payload = source.get(this);
+					if (!payload) throw new Error('wrong serializer receiver');
+					return method === 'toPostgres' ? JSON.stringify(payload) : payload;
+				});
+				const read = vi.fn(function (this: object) {
+					return serialize;
+				});
+				Object.defineProperty(doc, method, { get: read });
+				const write = orm.insert('posts').values({ id: 1, meta: doc });
+				expect(write.dump().sql).toBe(
+					`INSERT INTO ${posts} (id, meta) VALUES ($1, $2)`,
+				);
+				expect(read).not.toHaveBeenCalled();
+				expect(serialize).not.toHaveBeenCalled();
+				await write.execute();
+				expect(read).toHaveBeenCalledTimes(method === 'toPostgres' ? 2 : 1);
+				expect(read.mock.contexts.every((receiver) => receiver === doc)).toBe(
+					true,
+				);
+				expect(serialize).toHaveBeenCalledTimes(1);
+				expect(serialize.mock.contexts[0]).toBe(doc);
+				expect(await stored()).toEqual([
+					{ doc: '{"serialized": true}', is_null: false },
+				]);
+			},
+		);
+
+		it.each(['kind', 'value'] as const)(
+			'refuses an enumerable %s getter supplied by a batch hook without reading a discarded cell',
+			async (property) => {
+				await seed();
+				const discarded = vi.fn(() => {
+					throw new Error('discarded assignment was read');
+				});
+				const read = vi.fn(() => {
+					throw new Error('accepted accessor was read');
+				});
+				const replacement = vi.fn();
+				const doc = Object.defineProperty(
+					{ kind: 'param', value: 7 },
+					property,
+					{
+						enumerable: true,
+						get: read,
+					},
+				);
+				const hooks = createHookManager()
+					.beforeMutation(<T>(ctx: MutationHookContext<T>) => ({
+						...ctx,
+						data: [
+							Object.defineProperty({ id: 1 }, 'meta', {
+								enumerable: true,
+								get: discarded,
+							}),
+						] as T[],
+					}))
+					.beforeMutation(<T>(ctx: MutationHookContext<T>) => {
+						replacement();
+						return { ...ctx, data: [{ id: 1, meta: doc }] as T[] };
+					});
+				const client = await (await getTestPool()).connect();
+				const send = vi.spyOn(client, 'query');
+				try {
+					const hooked = createOrm({
+						schema: db,
+						hooks,
+						adapter: createPgAdapter(client, {
+							schemaName: SCHEMA,
+							borrowedClient: true,
+						}),
+					});
+					await expect(
+						hooked
+							.update('posts')
+							.batchSet('id', [{ id: 1, meta: { initial: true } }])
+							.execute(),
+					).rejects.toThrow(
+						"batchSet row 0 column 'meta' is an object with an accessor property",
+					);
+					expect(replacement).toHaveBeenCalledTimes(1);
+					expect(discarded).not.toHaveBeenCalled();
+					expect(read).not.toHaveBeenCalled();
+					expect(submittedWrites(send.mock.calls, `UPDATE ${posts} `)).toEqual(
+						[],
+					);
+					expect(await stored()).toEqual([
+						{ doc: '{"previous": true}', is_null: false },
+					]);
+				} finally {
+					send.mockRestore();
+					client.release();
+				}
+			},
+		);
+
+		it('continues past an unfinished CASE provided by a batch hook', async () => {
+			await seed();
+			const previous = { stored: 'previous' };
+			const continued = vi.fn((_error: Error) => 'continue' as const);
+			const next = vi.fn();
+			const hooks = createHookManager()
+				.beforeMutation(<T>(context: MutationHookContext<T>) => ({
+					...context,
+					data: [{ id: 1, meta: caseWhen(eq('id', 1), literal(3)) }] as T[],
+				}))
+				.beforeMutation((context) => {
+					next(context.data);
+				});
+			const hooked = createOrm({
+				schema: db,
+				adapter: createPgAdapter(await getTestPool(), {
+					model: db.model,
+					schemaName: SCHEMA,
+				}),
+				hooks,
+				onHookError: continued,
+			});
+			await hooked
+				.update('posts')
+				.batchSet('id', [{ id: 1, meta: previous }])
+				.execute();
+			expect(continued).toHaveBeenCalledOnce();
+			expect(continued.mock.calls[0]?.[0].message).toContain(
+				'caseWhen() is unfinished',
+			);
+			expect(next).toHaveBeenCalledExactlyOnceWith([{ id: 1, meta: previous }]);
+			expect(await query(`SELECT meta FROM ${posts} WHERE id = 1`)).toEqual([
+				{ meta: previous },
+			]);
+		});
+
+		it('captures an explicit conflict assignment separately from array-eligible proposed rows', async () => {
+			await seed();
+			const read = vi
+				.fn()
+				.mockReturnValueOnce('description')
+				.mockReturnValue('different');
+			const doc = {
+				kind: 'param',
+				value: 7,
+				get buildIntent() {
+					return read();
+				},
+			};
+			const proposedRows = rows(51, () => ({ meta: { proposed: true } }));
+			const client = await (await getTestPool()).connect();
+			const send = vi.spyOn(client, 'query');
+			try {
+				const borrowed = createOrm({
+					schema: db,
+					adapter: createPgAdapter(client, {
+						schemaName: SCHEMA,
+						borrowedClient: true,
+						preparedStatements: false,
+					}),
+				});
+				await borrowed
+					.upsert('posts')
+					.values(proposedRows as never)
+					.onConflict(['id'])
+					.doUpdate({ meta: doc })
+					.execute();
+				expect(
+					submittedWrites(send.mock.calls, `INSERT INTO ${posts} `),
+				).toEqual([
+					{
+						sql: `INSERT INTO ${posts} (id, meta) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS jsonb[])) AS meta ON CONFLICT (id) DO UPDATE SET meta = $3`,
+						parameters: [
+							Array.from({ length: 51 }, (_, index) => index + 1),
+							Array.from({ length: 51 }, () => ({ proposed: true })),
+							{ kind: 'param', value: 7, buildIntent: 'description' },
+						],
+					},
+				]);
+				expect(read).toHaveBeenCalledTimes(1);
+				expect(await stored()).toEqual([
+					{
+						doc: '{"kind": "param", "value": 7, "buildIntent": "description"}',
+						is_null: false,
+					},
+				]);
+			} finally {
+				send.mockRestore();
+				client.release();
+			}
+		});
+
+		it.each([
+			{
+				doc: { kind: 'param', value: null, tag: 'kept' },
+				text: '{"tag": "kept", "kind": "param", "value": null}',
+				json: '{"kind":"param","value":null,"tag":"kept"}',
+			},
+			{
+				doc: { kind: 'ref', column: 'doc', outer: true, tag: 'kept' },
+				text: '{"tag": "kept", "kind": "ref", "outer": true, "column": "doc"}',
+				json: '{"kind":"ref","column":"doc","outer":true,"tag":"kept"}',
+			},
+		])(
+			'stores the complete $doc.kind document on each write path',
+			async ({ doc, text, json }) => {
+				const row = { id: 1, meta: doc };
+				const batch = batchValues(
+					[[1], [proposed]],
+					['id', 'meta'],
+					['int4', 'jsonb'],
+				);
+				const paths = [
+					{
+						prior: false,
+						build: () => orm.insert('posts').values(row),
+						sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2)`,
+						params: [1, doc],
+					},
+					{
+						prior: false,
+						build: () =>
+							orm.insert('posts').values([{ id: 2, meta: proposed }, row]),
+						sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2), ($3, $4)`,
+						params: [2, { proposed: true }, 1, doc],
+						twoRows: true,
+					},
+					{
+						prior: false,
+						build: () =>
+							orm.upsert('posts').values(row).onConflict(['id']).doNothing(),
+						sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`,
+						params: [1, doc],
+					},
+					{
+						prior: true,
+						build: () =>
+							orm.upsert('posts').values(row).onConflict(['id']).doUpdate(),
+						sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET meta = excluded.meta`,
+						params: [1, doc],
+					},
+					{
+						prior: true,
+						build: () =>
+							orm
+								.upsert('posts')
+								.values({ id: 1, meta: proposed })
+								.onConflict(['id'])
+								.doUpdate({ meta: doc }),
+						sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET meta = $3`,
+						params: [1, proposed, doc],
+					},
+					{
+						prior: true,
+						build: () =>
+							orm
+								.upsert('posts')
+								.from(batch)
+								.onConflict(['id'])
+								.doUpdate({ meta: doc }),
+						sql: `INSERT INTO ${posts} (id, meta) SELECT batch.id, batch.meta FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS jsonb[])) AS meta) AS batch ON CONFLICT (id) DO UPDATE SET meta = $3`,
+						params: [[1], [proposed], doc],
+					},
+					{
+						prior: true,
+						build: () =>
+							orm.update('posts').where(eq('id', 1)).set({ meta: doc }),
+						sql: `UPDATE ${posts} SET meta = $1 WHERE posts.id = $2`,
+						params: [doc, 1],
+					},
+					{
+						prior: true,
+						build: () =>
+							orm
+								.update('posts')
+								.batchSet('id', [{ id: 1, title: 'changed' }])
+								.set({ meta: doc }),
+						sql: `UPDATE ${posts} SET title = t.title,meta = $3 FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS title) AS t WHERE posts.id = t.id`,
+						params: [[1], ['changed'], doc],
+					},
+					{
+						prior: true,
+						build: () => orm.update('posts').batchSet('id', [row]),
+						sql: `UPDATE ${posts} SET meta = t.meta FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS jsonb[])) AS meta) AS t WHERE posts.id = t.id`,
+						params: [[1], [doc]],
+					},
+				];
+				for (const { prior, build, sql, params, twoRows } of paths) {
+					await query(`TRUNCATE ${posts}`);
+					if (prior) await seed();
+					const write = build();
+					expect(write.dump()).toMatchObject({ sql, parameters: params });
+					await write.execute();
+					expect(await stored()).toEqual([{ doc: text, is_null: false }]);
+					if (twoRows) {
+						expect(
+							await query(
+								`SELECT meta::text AS doc FROM ${posts} WHERE id = 2`,
+							),
+						).toEqual([{ doc: '{"proposed": true}' }]);
+					}
+				}
+				await query(`TRUNCATE ${posts}`);
+				await seed();
+				await query(
+					`INSERT INTO ${posts} (id, meta) VALUES (2, '{"proposed":true}')`,
+				);
+				const cte = orm
+					.withCte('selected')
+					.as(
+						orm
+							.select('posts')
+							.columns([raw('1', 'id'), 'meta'])
+							.where(eq('id', 2)),
+					)
+					.query((scope) =>
+						scope
+							.upsert('posts')
+							.from('selected', { columns: ['id', 'meta'] })
+							.onConflict(['id'])
+							.doUpdate({ meta: doc }),
+					);
+				expect(cte.dump()).toMatchObject({
+					sql: `INSERT INTO ${posts} (id, meta) WITH selected AS (SELECT 1 AS id, posts.meta FROM ${posts} WHERE posts.id = $1) SELECT selected.id, selected.meta FROM selected ON CONFLICT (id) DO UPDATE SET meta = $2`,
+					parameters: [2, doc],
+				});
+				await cte.execute();
+				expect(await stored()).toEqual([{ doc: text, is_null: false }]);
+
+				const jsonWrite = orm.insert('ev2').values({ id: 1, j: doc });
+				expect(jsonWrite.dump()).toMatchObject({
+					sql: `INSERT INTO ${SCHEMA}.ev2 (id, j) VALUES ($1, $2)`,
+					parameters: [1, doc],
+				});
+				await jsonWrite.execute();
+				expect(
+					await query(`SELECT j::text AS doc FROM ${SCHEMA}.ev2 WHERE id = 1`),
+				).toEqual([{ doc: json }]);
+			},
+		);
+
+		it('stores the whole scalar foreign-realm document', async () => {
+			await seed();
+			const foreign = runInNewContext('({kind:"param",value:7,tag:"kept"})');
+			const update = orm
+				.update('posts')
+				.where(eq('id', 1))
+				.set({ meta: foreign });
+			expect(update.dump()).toMatchObject({
+				sql: `UPDATE ${posts} SET meta = $1 WHERE posts.id = $2`,
+				parameters: [{ kind: 'param', value: 7, tag: 'kept' }, 1],
+			});
+			await update.execute();
+			expect(await stored()).toEqual([
+				{ doc: '{"tag": "kept", "kind": "param", "value": 7}', is_null: false },
+			]);
+		});
+
+		it.each([false, true])(
+			'binds a null-prototype array as JSON text (with named properties=%s)',
+			async (withFields) => {
+				const array = Object.setPrototypeOf([1, 2], null) as unknown[];
+				if (withFields) Object.assign(array, { kind: 'param', value: 3 });
+				const write = orm
+					.insert('posts')
+					.values({ id: 1, meta: array as never });
+				expect(write.dump()).toMatchObject({
+					sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2)`,
+					parameters: [1, '[1,2]'],
+				});
+				await write.execute();
+				expect(await stored()).toEqual([{ doc: '[1, 2]', is_null: false }]);
+			},
+		);
+
+		it('stores an explicitly wrapped outer reference as data', async () => {
+			await seed();
+			const actualRef = orm
+				.update('posts')
+				.where(eq('id', 1))
+				.set({ meta: param(outerRef('id')) as never });
+			expect(actualRef.dump()).toMatchObject({
+				sql: `UPDATE ${posts} SET meta = $1 WHERE posts.id = $2`,
+				parameters: [{ kind: 'ref', column: 'id', outer: true }, 1],
+			});
+			await actualRef.execute();
+			expect(await stored()).toEqual([
+				{
+					doc: '{"kind": "ref", "outer": true, "column": "id"}',
+					is_null: false,
+				},
+			]);
+		});
+
+		it('keeps an accessor-backed JSON document on scalar VALUES', async () => {
+			const getter = vi.fn(() => '\u0000');
+			const document = {
+				get payload() {
+					return getter();
+				},
+			};
+			const write = orm.insert('ev2').values(
+				Array.from({ length: 51 }, (_, index) => ({
+					id: index + 1,
+					j: index === 0 ? document : { kept: true },
+				})),
+			);
+			expect(getter).not.toHaveBeenCalled();
+			await write.execute();
+			expect(getter).toHaveBeenCalledOnce();
+			expect(
+				await query(`SELECT j::text AS doc FROM ${SCHEMA}.ev2 WHERE id = 1`),
+			).toEqual([{ doc: '{"payload":"\\u0000"}' }]);
+		});
+
+		it('binds an explicit document parameter and resolves a correlated scalar assignment', async () => {
+			const bound = orm.insert('posts').values({
+				id: 1,
+				meta: param({ kind: 'param', value: null, tag: 'kept' }) as never,
+			});
+			expect(bound.dump()).toMatchObject({
+				sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2)`,
+				parameters: [1, { kind: 'param', value: null, tag: 'kept' }],
+			});
+			await bound.execute();
+			expect(await stored()).toEqual([
+				{
+					doc: '{"tag": "kept", "kind": "param", "value": null}',
+					is_null: false,
+				},
+			]);
+			await query(
+				`INSERT INTO ${SCHEMA}.ev2 (id, j) VALUES (1, '{"target":true}'), (2, '{"other":true}')`,
+			);
+			const correlated = orm
+				.update('posts')
+				.where(eq('id', 1))
+				.set({
+					meta: subquery('ev2')
+						.select('j')
+						.where(eq('id', outerRef('id'))) as never,
+				});
+			expect(correlated.dump()).toMatchObject({
+				sql: `UPDATE ${posts} SET meta = (SELECT ev2.j FROM ${SCHEMA}.ev2 WHERE ev2.id = posts.id) WHERE posts.id = $1`,
+				parameters: [1],
+			});
+			await correlated.execute();
+			expect(await stored()).toEqual([
+				{ doc: '{"target": true}', is_null: false },
+			]);
+		});
+
+		it('stores exact document shapes and an own __proto__ key in a single insert', async () => {
+			for (const { doc, storedText } of [
+				{
+					doc: { kind: 'param', value: null },
+					storedText: '{"kind": "param", "value": null}',
+				},
+				{
+					doc: { kind: 'ref', column: 'meta', outer: true },
+					storedText: '{"kind": "ref", "outer": true, "column": "meta"}',
+				},
+				{
+					doc: { kind: 'ref', outer: true },
+					storedText: '{"kind": "ref", "outer": true}',
+				},
+				{
+					doc: JSON.parse('{"kind":"param","value":null,"__proto__":"kept"}'),
+					storedText: '{"kind": "param", "value": null, "__proto__": "kept"}',
+				},
+			]) {
+				await query(`TRUNCATE ${posts}`);
+				const write = orm.insert('posts').values({ id: 1, meta: doc });
+				expect(write.dump()).toMatchObject({
+					sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2)`,
+					parameters: [1, doc],
+				});
+				await write.execute();
+				expect(await stored()).toEqual([{ doc: storedText, is_null: false }]);
+			}
+		});
+
+		it('stores a conflict assignment document containing an array', async () => {
+			await seed();
+			const write = orm
+				.upsert('posts')
+				.values({ id: 1, meta: { proposed: true } })
+				.onConflict(['id'])
+				.doUpdate({ meta: { kind: 'param', value: ['inner'], tag: 'kept' } });
+			expect(write.dump()).toMatchObject({
+				sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET meta = $3`,
+				parameters: [
+					1,
+					{ proposed: true },
+					{ kind: 'param', value: ['inner'], tag: 'kept' },
+				],
+			});
+			await write.execute();
+			expect(await stored()).toEqual([
+				{
+					doc: '{"tag": "kept", "kind": "param", "value": ["inner"]}',
+					is_null: false,
+				},
+			]);
+		});
+
+		it('writes plain document shapes to text and retains ordinary batch match keys', async () => {
+			const first = orm.insert('posts').values({
+				id: 1,
+				title: { kind: 'param', value: 'inner' } as never,
+			});
+			const second = orm.insert('posts').values({
+				id: 2,
+				title: { kind: 'ref', column: 'label', outer: true } as never,
+			});
+			expect(first.dump()).toMatchObject({
+				sql: `INSERT INTO ${posts} (id, title) VALUES ($1, $2)`,
+				parameters: [1, { kind: 'param', value: 'inner' }],
+			});
+			expect(second.dump()).toMatchObject({
+				sql: `INSERT INTO ${posts} (id, title) VALUES ($1, $2)`,
+				parameters: [2, { kind: 'ref', column: 'label', outer: true }],
+			});
+			await first.execute();
+			await second.execute();
+			expect(await query(`SELECT title FROM ${posts} ORDER BY id`)).toEqual([
+				{ title: '{"kind":"param","value":"inner"}' },
+				{ title: '{"kind":"ref","column":"label","outer":true}' },
+			]);
+			await query(
+				`UPDATE ${posts} SET meta = '{"arbitrary":"key"}' WHERE id = 1`,
+			);
+			const batch = orm
+				.update('posts')
+				.batchSet('meta', [{ meta: { arbitrary: 'key' }, title: 'selected' }]);
+			expect(batch.dump()).toMatchObject({
+				sql: `UPDATE ${posts} SET title = t.title FROM (SELECT pg_catalog.unnest(CAST($1 AS jsonb[])) AS meta, pg_catalog.unnest(CAST($2 AS text[])) AS title) AS t WHERE posts.meta = t.meta`,
+				parameters: [[{ arbitrary: 'key' }], ['selected']],
+			});
+			await batch.execute();
+			expect(
+				await query(`SELECT id FROM ${posts} WHERE title = 'selected'`),
+			).toEqual([{ id: 1 }]);
+		});
+
+		it.each(['insert', 'upsert'] as const)(
+			'preserves physical json text above the threshold in %s',
+			async (operation) => {
+				if (operation === 'upsert')
+					await query(
+						`INSERT INTO ${SCHEMA}.ev2 (id, j) VALUES (1, '{"previous":true}')`,
+					);
+				const ordinary = { ordinary: true };
+				const doc = { kind: 'ref', column: 'j', outer: true, tag: '\u0000' };
+				const payload = rows(51, (id) => ({ j: id === 1 ? doc : ordinary }));
+				const groups = payload.map(
+					(_, index) => `($${2 * index + 1}, $${2 * index + 2})`,
+				);
+				const expected = `INSERT INTO ${SCHEMA}.ev2 (id, j) VALUES ${groups.join(', ')}`;
+				const wanted = {
+					sql:
+						operation === 'insert'
+							? expected
+							: `${expected} ON CONFLICT (id) DO UPDATE SET j = excluded.j`,
+					parameters: Array.from(
+						{ length: 51 },
+						(_, index) => index + 1,
+					).flatMap((id) => [
+						id,
+						id === 1
+							? { kind: 'ref', column: 'j', outer: true, tag: '\u0000' }
+							: { ordinary: true },
+					]),
+				};
+				const client = await (await getTestPool()).connect();
+				const send = vi.spyOn(client, 'query');
+				try {
+					const borrowed = createOrm({
+						schema: db,
+						adapter: createPgAdapter(client, {
+							schemaName: SCHEMA,
+							borrowedClient: true,
+							preparedStatements: false,
+						}),
+					});
+					const write =
+						operation === 'insert'
+							? borrowed.insert('ev2').values(payload as never)
+							: borrowed
+									.upsert('ev2')
+									.values(payload as never)
+									.onConflict(['id'])
+									.doUpdate();
+					expect(write.dump()).toMatchObject(wanted);
+					await write.execute();
+					expect(
+						submittedWrites(send.mock.calls, `INSERT INTO ${SCHEMA}.ev2 `),
+					).toEqual([wanted]);
+				} finally {
+					send.mockRestore();
+					client.release();
+				}
+				expect(
+					await query(`SELECT j::text AS doc FROM ${SCHEMA}.ev2 WHERE id = 1`),
+				).toEqual([
+					{ doc: '{"kind":"ref","column":"j","outer":true,"tag":"\\u0000"}' },
+				]);
+			},
+		);
+
+		it('keeps BEFORE trigger rewrites and the skipped-conflict upsert', async () => {
+			const client = await (await getTestPool()).connect();
+			try {
+				await client.query(`
+					CREATE TEMP TABLE dbsp_1291_trigger (id int4 PRIMARY KEY, doc jsonb);
+					CREATE TEMP TABLE dbsp_1291_conflict (id int4 PRIMARY KEY, doc jsonb);
+					INSERT INTO dbsp_1291_conflict VALUES (1, '{"existing":true}');
+					CREATE FUNCTION pg_temp.dbsp_1291_rewrite() RETURNS trigger LANGUAGE plpgsql AS $$
+					BEGIN
+						IF NEW.doc = '{}'::jsonb THEN NEW.doc := '{"supplied_by_trigger":true}'::jsonb; END IF;
+						RETURN NEW;
+					END
+					$$;
+					CREATE FUNCTION pg_temp.dbsp_1291_skip() RETURNS trigger LANGUAGE plpgsql AS $$
+					BEGIN RETURN NULL; END
+					$$;
+					CREATE TRIGGER dbsp_1291_rewrite BEFORE INSERT OR UPDATE ON dbsp_1291_trigger
+						FOR EACH ROW EXECUTE FUNCTION pg_temp.dbsp_1291_rewrite();
+					CREATE TRIGGER dbsp_1291_skip BEFORE UPDATE ON dbsp_1291_conflict
+						FOR EACH ROW EXECUTE FUNCTION pg_temp.dbsp_1291_skip();
+				`);
+				const columns = {
+					id: { type: 'integer', primaryKey: true },
+					doc: 'jsonb',
+				} as const;
+				const borrowed = createOrm({
+					schema: schema({
+						dbsp_1291_trigger: columns,
+						dbsp_1291_conflict: columns,
+					}),
+					adapter: createPgAdapter(client, { borrowedClient: true }),
+				});
+				for (const { id, insertValue, updateValue } of [
+					{
+						id: 1,
+						insertValue: new Set([1]),
+						updateValue: new Map([['value', 2]]),
+					},
+					{
+						id: 2,
+						insertValue: param(new Set([1])),
+						updateValue: param(new Map([['value', 2]])),
+					},
+				]) {
+					const expected = [{ id, doc: { supplied_by_trigger: true } }];
+					const written = () =>
+						client.query(
+							'SELECT doc::text FROM dbsp_1291_trigger WHERE id = $1',
+							[id],
+						);
+					expect(
+						await borrowed
+							.insert('dbsp_1291_trigger')
+							.values({ id, doc: insertValue as never })
+							.returning(['id', 'doc'])
+							.execute(),
+					).toEqual(expected);
+					expect((await written()).rows).toEqual([
+						{ doc: '{"supplied_by_trigger": true}' },
+					]);
+					await client.query(
+						`UPDATE dbsp_1291_trigger SET doc = '{"before_update":true}' WHERE id = $1`,
+						[id],
+					);
+					expect(
+						await borrowed
+							.update('dbsp_1291_trigger')
+							.where(eq('id', id))
+							.set({ doc: updateValue as never })
+							.returning(['id', 'doc'])
+							.execute(),
+					).toEqual(expected);
+					expect((await written()).rows).toEqual([
+						{ doc: '{"supplied_by_trigger": true}' },
+					]);
+				}
+				expect(
+					await borrowed
+						.upsert('dbsp_1291_conflict')
+						.values([
+							{ id: 2, doc: { inserted: true } },
+							{ id: 1, doc: { proposed: true } },
+						])
+						.onConflict(['id'])
+						.doUpdate({ doc: param(new Set([1])) as never })
+						.returning(['id', 'doc'])
+						.execute(),
+				).toEqual([{ id: 2, doc: { inserted: true } }]);
+				expect(
+					(
+						await client.query(
+							'SELECT id, doc::text FROM dbsp_1291_conflict ORDER BY id',
+						)
+					).rows,
+				).toEqual([
+					{ id: 1, doc: '{"existing": true}' },
+					{ id: 2, doc: '{"inserted": true}' },
+				]);
+			} finally {
+				await client.query(
+					'DROP TABLE IF EXISTS dbsp_1291_trigger, dbsp_1291_conflict',
+				);
+				await client.query(
+					'DROP FUNCTION IF EXISTS pg_temp.dbsp_1291_rewrite(), pg_temp.dbsp_1291_skip()',
+				);
+				client.release();
+			}
+		});
+
+		it('keeps only enumerable batch data without calling accessors', async () => {
+			await seed();
+			const client = await (await getTestPool()).connect();
+			const send = vi.spyOn(client, 'query');
+			try {
+				const borrowed = createOrm({
+					schema: db,
+					adapter: createPgAdapter(client, {
+						schemaName: SCHEMA,
+						borrowedClient: true,
+					}),
+				});
+				const getter = vi.fn(() => 'discarded');
+				const data = { kind: 'param', tag: 'kept' };
+				const nonEnumerable = Object.defineProperty({ ...data }, 'value', {
+					get: getter,
+				});
+				const write = borrowed
+					.update('posts')
+					.batchSet('id', [{ id: 1, meta: nonEnumerable }]);
+				expect(write.dump()).toMatchObject({
+					sql: `UPDATE ${posts} SET meta = t.meta FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS jsonb[])) AS meta) AS t WHERE posts.id = t.id`,
+					parameters: [[1], [{ kind: 'param', tag: 'kept' }]],
+				});
+				await write.execute();
+				const submitted = submittedWrites(send.mock.calls, `UPDATE ${posts} `);
+				expect(submitted).toEqual([
+					{
+						sql: `UPDATE ${posts} SET meta = t.meta FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS jsonb[])) AS meta) AS t WHERE posts.id = t.id`,
+						parameters: [[1], [{ kind: 'param', tag: 'kept' }]],
+					},
+				]);
+				const [, submittedCells] = submitted[0]!.parameters as [
+					unknown,
+					[object],
+				];
+				expect(Object.hasOwn(submittedCells[0], 'value')).toBe(false);
+				expect(getter).toHaveBeenCalledTimes(0);
+				expect(await stored()).toEqual([
+					{ doc: '{"tag": "kept", "kind": "param"}', is_null: false },
+				]);
+				send.mockClear();
+				const enumerable = Object.defineProperty({ ...data }, 'value', {
+					get: getter,
+					enumerable: true,
+				});
+				const kindGetter = vi.fn(() => {
+					throw new Error('kind getter ran');
+				});
+				const throwing = Object.defineProperty({ value: 7 }, 'kind', {
+					get: kindGetter,
+					enumerable: true,
+				});
+				for (const meta of [enumerable, throwing]) {
+					await expect(
+						borrowed
+							.update('posts')
+							.batchSet('id', [{ id: 1, meta }])
+							.execute(),
+					).rejects.toThrow(
+						"batchSet row 0 column 'meta' is an object with an accessor property",
+					);
+				}
+				for (const { meta, kind } of [
+					{
+						meta: Object.defineProperty({ kind: 'param', value: 7 }, 'empty', {
+							enumerable: true,
+							get: undefined,
+							set: undefined,
+						} as unknown as PropertyDescriptor),
+						kind: 'an object with an accessor property',
+					},
+					{
+						meta: Object.defineProperty({ kind: 'param', value: 7 }, 'toJSON', {
+							value: () => ({ replacement: true }),
+						}),
+						kind: 'an object with a function property',
+					},
+				]) {
+					await expect(
+						borrowed
+							.update('posts')
+							.batchSet('id', [{ id: 1, meta }])
+							.execute(),
+					).rejects.toThrow(`batchSet row 0 column 'meta' is ${kind}`);
+				}
+				expect(getter).toHaveBeenCalledTimes(0);
+				expect(kindGetter).toHaveBeenCalledTimes(0);
+				const foreign = runInNewContext('({tag:"foreign",value:7})');
+				await expect(
+					borrowed
+						.update('posts')
+						.batchSet('id', [{ id: 1, meta: foreign }])
+						.execute(),
+				).rejects.toThrow("batchSet row 0 column 'meta' is a class instance");
+				expect(send).toHaveBeenCalledTimes(0);
+			} finally {
+				send.mockRestore();
+				client.release();
+			}
+		});
+
+		it.each([
+			{
+				mode: 'insert',
+				doc: { kind: 'ref', column: 'meta', outer: true, tag: 'kept' },
+				storedText:
+					'{"tag": "kept", "kind": "ref", "outer": true, "column": "meta"}',
+			},
+			{
+				mode: 'update',
+				doc: { kind: 'param', value: null, tag: 'accepted' },
+				storedText: '{"tag": "accepted", "kind": "param", "value": null}',
+			},
+			{
+				mode: 'batch',
+				doc: { kind: 'ref', column: 'meta', outer: true, tag: 'kept' },
+				storedText:
+					'{"tag": "kept", "kind": "ref", "outer": true, "column": "meta"}',
+			},
+		])(
+			'binds the whole accepted hook replacement on $mode',
+			async ({ mode, doc, storedText }) => {
+				if (mode !== 'insert') await seed();
+				const receipt = vi.fn();
+				const client = await (await getTestPool()).connect();
+				const send = vi.spyOn(client, 'query');
+				const hooked = createOrm({
+					schema: db,
+					adapter: createPgAdapter(client, {
+						schemaName: SCHEMA,
+						borrowedClient: true,
+						preparedStatements: false,
+					}),
+					hooks: createHookManager().beforeMutation(
+						<T>(ctx: MutationHookContext<T>) => {
+							const cell = (Array.isArray(ctx.data)
+								? ctx.data[0]
+								: ctx.data) as unknown as { meta: object };
+							receipt(Object.getPrototypeOf(cell.meta), { ...cell.meta });
+							const data =
+								mode === 'update' ? { meta: doc } : { id: 1, meta: doc };
+							return {
+								...ctx,
+								data: (mode === 'batch' ? [data] : data) as T | T[],
+							};
+						},
+					),
+				});
+				const initial =
+					mode === 'insert'
+						? Object.assign(Object.create(null), {
+								kind: 'param',
+								value: null,
+								tag: 'kept',
+							})
+						: { initial: true };
+				try {
+					const expectedRef = {
+						kind: 'ref',
+						column: 'meta',
+						outer: true,
+						tag: 'kept',
+					};
+					if (mode === 'insert') {
+						await hooked
+							.insert('posts')
+							.values({ id: 1, meta: initial })
+							.execute();
+						expect(
+							submittedWrites(send.mock.calls, `INSERT INTO ${posts} `),
+						).toEqual([
+							{
+								sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2)`,
+								parameters: [1, expectedRef],
+							},
+						]);
+					} else if (mode === 'update') {
+						await hooked
+							.update('posts')
+							.where(eq('id', 1))
+							.set({ meta: initial })
+							.execute();
+						expect(
+							submittedWrites(send.mock.calls, `UPDATE ${posts} `),
+						).toEqual([
+							{
+								sql: `UPDATE ${posts} SET meta = $1 WHERE posts.id = $2`,
+								parameters: [
+									{ kind: 'param', value: null, tag: 'accepted' },
+									1,
+								],
+							},
+						]);
+					} else {
+						await hooked
+							.update('posts')
+							.batchSet('id', [{ id: 1, meta: initial }])
+							.execute();
+						expect(
+							submittedWrites(send.mock.calls, `UPDATE ${posts} `),
+						).toEqual([
+							{
+								sql: `UPDATE ${posts} SET meta = t.meta FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS jsonb[])) AS meta) AS t WHERE posts.id = t.id`,
+								parameters: [[1], [expectedRef]],
+							},
+						]);
+					}
+				} finally {
+					send.mockRestore();
+					client.release();
+				}
+				if (mode === 'insert') {
+					expect(receipt).toHaveBeenCalledExactlyOnceWith(null, {
+						kind: 'param',
+						value: null,
+						tag: 'kept',
+					});
+				} else {
+					expect(receipt).toHaveBeenCalledExactlyOnceWith(Object.prototype, {
+						initial: true,
+					});
+				}
+				expect(await stored()).toEqual([{ doc: storedText, is_null: false }]);
+			},
+		);
+
+		it('isolates dumped and failed-hook fields while the observer gets the accepted document', async () => {
+			const doc = Object.assign(
+				Object.create(null) as Record<string, unknown>,
+				{
+					kind: 'param',
+					value: { nested: 'kept' },
+					tag: 'kept',
+				},
+			);
+			const before = vi.fn();
+			const observed = vi.fn();
+			const deliberateError = new Error('failed hook');
+			const onHookError = vi.fn((_error: Error) => 'continue' as const);
+			const hooks = createHookManager()
+				.beforeMutation((ctx) => {
+					const row = ctx.data as { meta: typeof doc };
+					before(Object.getPrototypeOf(row.meta), { ...row.meta });
+					row.meta.tag = 'discarded';
+					throw deliberateError;
+				})
+				.beforeMutation((ctx) => {
+					before(
+						Object.getPrototypeOf((ctx.data as { meta: typeof doc }).meta),
+						{ ...(ctx.data as { meta: typeof doc }).meta },
+					);
+				})
+				.observeAfterMutation((ctx) => {
+					const seen = (ctx.data as { meta: typeof doc }).meta;
+					expect(seen.value).not.toBe(doc.value);
+					observed(Object.getPrototypeOf(seen), seen);
+				});
+			const hooked = createOrm({
+				schema: db,
+				adapter: createPgAdapter(await getTestPool(), { schemaName: SCHEMA }),
+				hooks,
+				onHookError,
+			});
+			const write = hooked
+				.insert('posts')
+				.values({ id: 1, meta: doc as never });
+			const first = write.dump();
+			expect(first).toMatchObject({
+				sql: `INSERT INTO ${posts} (id, meta) VALUES ($1, $2)`,
+				parameters: [
+					1,
+					{ kind: 'param', value: { nested: 'kept' }, tag: 'kept' },
+				],
+			});
+			expect(Object.getPrototypeOf(first.parameters[1])).toBeNull();
+			expect(before).toHaveBeenCalledTimes(0);
+			if (first.intent.type !== 'insert')
+				throw new Error('expected insert intent');
+			Reflect.set(
+				first.intent.values[0]?.meta as typeof doc,
+				'tag',
+				'edited dump intent',
+			);
+			expect(write.dump().parameters).toEqual([
+				1,
+				{ kind: 'param', value: { nested: 'kept' }, tag: 'kept' },
+			]);
+			Reflect.set(
+				write.dump().parameters[1] as typeof doc,
+				'tag',
+				'edited dump parameter',
+			);
+			expect(write.dump().parameters).toEqual([
+				1,
+				{ kind: 'param', value: { nested: 'kept' }, tag: 'kept' },
+			]);
+			await write.execute();
+			expect(before.mock.calls).toEqual([
+				[null, { kind: 'param', value: { nested: 'kept' }, tag: 'kept' }],
+				[null, { kind: 'param', value: { nested: 'kept' }, tag: 'kept' }],
+			]);
+			expect(onHookError).toHaveBeenCalledTimes(1);
+			expect(onHookError.mock.calls[0]?.[0]).toBe(deliberateError);
+			expect(observed).toHaveBeenCalledExactlyOnceWith(Object.prototype, {
+				kind: 'param',
+				value: { nested: 'kept' },
+				tag: 'kept',
+			});
+			expect(doc.tag).toBe('kept');
+			expect(await stored()).toEqual([
+				{
+					doc: '{"tag": "kept", "kind": "param", "value": {"nested": "kept"}}',
+					is_null: false,
+				},
+			]);
+		});
+
+		it.each([
+			{ operation: 'insert', initialShape: true, acceptedShape: true },
+			{ operation: 'upsert', initialShape: true, acceptedShape: true },
+			{ operation: 'insert', initialShape: false, acceptedShape: false },
+			{ operation: 'upsert', initialShape: false, acceptedShape: false },
+			{ operation: 'upsert', initialShape: false, acceptedShape: true },
+			{ operation: 'upsert', initialShape: true, acceptedShape: false },
+		])(
+			'selects $operation transport with array_nulls=off (shape before=$initialShape, after=$acceptedShape)',
+			async ({ operation, initialShape, acceptedShape }) => {
+				if (operation === 'upsert') await seed();
+				const reserved = { kind: 'param', value: null, tag: 'kept' };
+				const ordinary = { ordinary: true };
+				const title = acceptedShape ? null : 'kept';
+				const proposedRows = rows(51, (id) => ({
+					meta: id === 1 && initialShape ? reserved : ordinary,
+					title,
+				}));
+				const acceptedFirst = acceptedShape ? reserved : ordinary;
+				const client = await (await getTestPool()).connect();
+				await client.query('SET array_nulls TO off');
+				const send = vi.spyOn(client, 'query');
+				try {
+					const receipt = vi.fn();
+					const before = createHookManager().beforeMutation(
+						<T>(ctx: MutationHookContext<T>) => {
+							receipt(ctx.data);
+							return {
+								...ctx,
+								data: (ctx.data as Rows).map((row, index) =>
+									index === 0 ? { ...row, meta: acceptedFirst } : row,
+								) as T[],
+							};
+						},
+					);
+					const writeOrm = createOrm({
+						schema: db,
+						adapter: createPgAdapter(client, {
+							schemaName: SCHEMA,
+							borrowedClient: true,
+							preparedStatements: false,
+						}),
+						...(initialShape !== acceptedShape && { hooks: before }),
+					});
+					const write =
+						operation === 'insert'
+							? writeOrm.insert('posts').values(proposedRows as never)
+							: writeOrm
+									.upsert('posts')
+									.values(proposedRows as never)
+									.onConflict(['id'])
+									.doUpdate();
+					const prefix = `INSERT INTO ${posts} (id, meta, title) `;
+					const conflict =
+						operation === 'insert'
+							? ''
+							: ' ON CONFLICT (id) DO UPDATE SET meta = excluded.meta, title = excluded.title';
+					const ids = Array.from({ length: 51 }, (_, index) => index + 1);
+					const nullGuard =
+						title === null
+							? ` WHERE CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT pg_catalog.unnest(CAST($3 AS text[])) AS value, pg_catalog.generate_subscripts(CAST($3 AS text[]), 1) AS position) AS bound_cells WHERE pg_catalog.get_bit('xFFFFFFFFFFFFE'::pg_catalog.varbit, position OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('upsert into ${posts}: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($3 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END`
+							: '';
+					const arraySql = `${prefix}SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS jsonb[])) AS meta, unnest(CAST($3 AS text[])) AS title${nullGuard}${conflict}`;
+					const arrays = [
+						ids,
+						Array(51).fill({ ordinary: true }),
+						Array(51).fill(title),
+					];
+					const groups = acceptedShape
+						? ids.map((id) => `($${2 * id - 1}, $${2 * id}, NULL)`)
+						: ids.map((id) => `($${3 * id - 2}, $${3 * id - 1}, $${3 * id})`);
+					const valuesSql = `${prefix}VALUES ${groups.join(', ')}${conflict}`;
+					const values = ids.flatMap((id) =>
+						acceptedShape
+							? [id, id === 1 ? reserved : ordinary]
+							: [id, id === 1 ? reserved : ordinary, 'kept'],
+					);
+					expect(write.dump()).toMatchObject(
+						initialShape
+							? { sql: valuesSql, parameters: values }
+							: { sql: arraySql, parameters: arrays },
+					);
+					expect(receipt).not.toHaveBeenCalled();
+					await write.execute();
+					expect(receipt).toHaveBeenCalledTimes(
+						initialShape === acceptedShape ? 0 : 1,
+					);
+					const writes = submittedWrites(send.mock.calls, prefix);
+					expect(writes).toEqual([
+						acceptedShape
+							? { sql: valuesSql, parameters: values }
+							: { sql: arraySql, parameters: arrays },
+					]);
+					expect(await stored()).toEqual([
+						{
+							doc: acceptedShape
+								? '{"tag": "kept", "kind": "param", "value": null}'
+								: '{"ordinary": true}',
+							is_null: false,
+						},
+					]);
+					expect(
+						await query(`SELECT count(*) FILTER (WHERE title IS NULL)::int AS null_tags,
+					count(*) FILTER (WHERE title = 'NULL')::int AS string_nulls,
+						count(*) FILTER (WHERE title = 'kept')::int AS kept_tags,
+						count(*) FILTER (WHERE meta = '{"ordinary":true}'::jsonb)::int AS ordinary_docs
+						FROM ${posts}`),
+					).toEqual([
+						acceptedShape
+							? {
+									null_tags: 51,
+									string_nulls: 0,
+									kept_tags: 0,
+									ordinary_docs: 50,
+								}
+							: {
+									null_tags: 0,
+									string_nulls: 0,
+									kept_tags: 51,
+									ordinary_docs: 51,
+								},
+					]);
+				} finally {
+					send.mockRestore();
+					await client.query('RESET array_nulls');
+					client.release();
+				}
+			},
+		);
 	});
 
 	it.each(['off', 'on'] as const)(
@@ -11923,6 +15329,58 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			{ id: 1, meta: '[1, 2]', j: '[]' },
 			{ id: 2, meta: '[{"a": 1}]', j: '[]' },
 		]);
+	});
+
+	it('reports a transport getter error and rolls back an earlier NQL write', async () => {
+		const getter = vi.fn(() => {
+			throw new Error('test transport getter');
+		});
+		const accepted = vi.fn();
+		const onError = vi.fn();
+		const onHookError = vi.fn(() => 'continue' as const);
+		const hooks = createHookManager()
+			.beforeMutation((context) => {
+				if (context.table === 'posts') {
+					Object.defineProperty(context.data, 'meta', { get: getter });
+				}
+			})
+			.afterMutation((context, rows) => {
+				accepted(context.sql, context.parameters);
+				return rows;
+			})
+			.onError((context) => {
+				onError(context.table, context.operation, context.error.message);
+				return undefined;
+			});
+		const hooked = createOrm({
+			schema: db,
+			adapter: createPgAdapter(await getTestPool(), {
+				model: db.model,
+				schemaName: SCHEMA,
+			}),
+			hooks,
+			onHookError,
+		});
+
+		await expect(
+			hooked.transaction(async (tx) => {
+				await tx.nql`insert into archive3 set id = ${1}, score = ${42}`.run();
+				await tx.nql`insert into posts set id = ${1}, meta = ${{ initial: true }}`.run();
+			}),
+		).rejects.toThrow(/column 'meta'/);
+		expect(accepted).toHaveBeenCalledExactlyOnceWith(
+			`INSERT INTO ${SCHEMA}.archive3 (id, score) VALUES ($1, $2)`,
+			[1, 42],
+		);
+		expect(getter).toHaveBeenCalledOnce();
+		expect(onHookError).not.toHaveBeenCalled();
+		expect(onError).toHaveBeenCalledExactlyOnceWith(
+			'posts',
+			'insert',
+			expect.stringContaining("column 'meta'"),
+		);
+		expect(await query(`SELECT id FROM ${SCHEMA}.archive3`)).toEqual([]);
+		expect(await query(`SELECT id FROM ${SCHEMA}.posts`)).toEqual([]);
 	});
 
 	it('binary: Buffer cells store the same bytes on both strategies', async () => {
@@ -16304,7 +19762,7 @@ mat | select id`,
 					kind: 'comparison',
 					field: 'id',
 					operator: 'eq',
-					value: { kind: 'param', value },
+					value: param(value),
 				})),
 			};
 			const bundle: CompiledNqlQuery = {
@@ -16385,7 +19843,7 @@ mat | select id`,
 					kind: 'comparison',
 					field: 'id',
 					operator: 'eq',
-					value: { kind: 'param', value },
+					value: param(value),
 				})),
 			};
 			return {
@@ -18152,7 +21610,7 @@ describe('characterisation: from(): a source query with an unaliased expression 
 							{
 								kind: 'function',
 								name: 'lower',
-								args: [{ kind: 'column', column: 'name' }],
+								args: ['name'],
 							},
 						],
 					},

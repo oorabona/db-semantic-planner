@@ -21,6 +21,7 @@
  */
 
 import type { Mutable } from '@dbsp/types/internal';
+import { issueValue } from '@dbsp/types/internal';
 import {
 	type Adapter,
 	type CompiledQuery,
@@ -165,6 +166,7 @@ export class RecursiveQueryBuilder<TResult = unknown> {
 		this.adapter = adapter;
 		this.cteName = cteName;
 		this.schemaName = schemaName;
+		issueValue(this, NON_SUBQUERY_BUILDER_BRAND);
 	}
 
 	// =========================================================================

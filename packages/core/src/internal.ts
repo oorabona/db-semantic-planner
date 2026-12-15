@@ -51,8 +51,10 @@ export {
 	SQLITE_CAPABILITIES,
 } from './dialects/index.js';
 export {
+	assertCompatibleValue,
 	coerceReference,
 	coerceValue,
+	hasReservedValueMark,
 	isValueExpression,
 	leafKind,
 } from './dx/coerce.js';
@@ -73,6 +75,10 @@ export {
 	stringAgg,
 	validateTypeName,
 } from './dx/index.js';
+export {
+	readMutationCell,
+	requiresScalarDocumentTransport,
+} from './dx/mutation-capture.js';
 export { compileNqlRead, createBindingFinalPlan } from './dx/nql.js';
 export { type RefDefinition, validateSchemaIndexOptions } from './dx/schema.js';
 export {

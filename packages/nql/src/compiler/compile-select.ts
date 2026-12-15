@@ -22,7 +22,11 @@ import {
 	type SelectIntent,
 	type WindowFunction,
 } from '@dbsp/types';
-import { markNqlTrustedRelationFilter } from '@dbsp/types/internal';
+import {
+	issueValue,
+	markNqlTrustedRelationFilter,
+	NQL_EXPRESSION_IDENTITY,
+} from '@dbsp/types/internal';
 import { NqlErrorCodes, NqlSemanticException } from '../errors/types.js';
 import type {
 	NqlCaseExpression,
@@ -272,7 +276,10 @@ function expressionToSelectValue(
 	if (valueExpr.type === 'rangeLiteral' || valueExpr.type === 'dateRange') {
 		return valueExpr.value;
 	}
-	return compileExpressionToIntent(valueExpr, ctx, fns);
+	return issueValue(
+		compileExpressionToIntent(valueExpr, ctx, fns),
+		NQL_EXPRESSION_IDENTITY,
+	);
 }
 
 /**
@@ -296,15 +303,24 @@ function expressionToFunctionArg(
 		valueExpr.type === 'number' ||
 		valueExpr.type === 'boolean'
 	) {
-		return literalExpressionIntent(valueExpr.value);
+		return issueValue(
+			literalExpressionIntent(valueExpr.value),
+			NQL_EXPRESSION_IDENTITY,
+		);
 	}
 	if (valueExpr.type === 'null') {
-		return literalExpressionIntent(null);
+		return issueValue(literalExpressionIntent(null), NQL_EXPRESSION_IDENTITY);
 	}
 	if (valueExpr.type === 'rangeLiteral' || valueExpr.type === 'dateRange') {
-		return literalExpressionIntent(valueExpr.value);
+		return issueValue(
+			literalExpressionIntent(valueExpr.value),
+			NQL_EXPRESSION_IDENTITY,
+		);
 	}
-	return compileExpressionToIntent(valueExpr, ctx, fns);
+	return issueValue(
+		compileExpressionToIntent(valueExpr, ctx, fns),
+		NQL_EXPRESSION_IDENTITY,
+	);
 }
 
 /**

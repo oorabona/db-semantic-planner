@@ -2135,7 +2135,7 @@ describe('insert-from and upsert-from a binding (#1139)', () => {
 						{
 							kind: 'function',
 							name: 'lower',
-							args: [{ kind: 'column', column: 'name' }],
+							args: ['name'],
 							as: 'name',
 						},
 					],

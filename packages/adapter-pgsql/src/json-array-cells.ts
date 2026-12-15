@@ -8,6 +8,7 @@
 
 import { InvalidOperationError } from '@dbsp/core';
 import type { ColumnIR } from '@dbsp/types';
+import { CAPTURED_ARRAY_SOURCE, issuedValueMark } from '@dbsp/types/internal';
 import { splitQualifiedIdentifier } from './db-type.js';
 
 /** What a JavaScript array written to a column becomes. */
@@ -115,7 +116,14 @@ export function serialiseJsonArray(
 	};
 	let text: unknown;
 	try {
-		text = JSON.stringify(array);
+		text = JSON.stringify(array, (key, value: unknown) => {
+			const source = issuedValueMark(value, CAPTURED_ARRAY_SOURCE);
+			if (!Array.isArray(source)) return value;
+			const serializer = Reflect.get(source, 'toJSON');
+			if (typeof serializer !== 'function') return value;
+			const result = Reflect.apply(serializer, source, [key]);
+			return result === source ? value : result;
+		});
 	} catch (thrown) {
 		return refuse(thrownReason(thrown));
 	}

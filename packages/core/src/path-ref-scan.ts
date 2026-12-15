@@ -1,4 +1,5 @@
 import { EXPRESSION_BRAND } from '@dbsp/types';
+import { issuedValueMark, NQL_EXPRESSION_IDENTITY } from '@dbsp/types/internal';
 import { CALLBACK_SCOPE } from './dx/symbols.js';
 import { isRangeSideExpression, isRangeValueShape } from './intent-payload.js';
 
@@ -36,7 +37,7 @@ function isPayload(kind: unknown, key: string, child: unknown): boolean {
 		return kind === undefined && !isRangeSideExpression(child);
 	if (key !== 'value' && key !== 'values') return false;
 	if (kind === 'namedArg') return false;
-	if (!isObject(child) || !(EXPRESSION_BRAND in child))
+	if (!isObject(child) || !isRangeSideExpression(child))
 		return !(kind === 'range' && key === 'value' && isRangeValueShape(child));
 	return false;
 }
@@ -93,7 +94,7 @@ function walk(
 		if (opaqueDataArgs && kind === 'function' && key === 'args') {
 			if (Array.isArray(child))
 				for (const arg of items(child))
-					if (isIntentRecord(arg))
+					if (issuedValueMark(arg, NQL_EXPRESSION_IDENTITY) === true)
 						walk(arg, inBody, path, matches, onHit, opaqueDataArgs);
 			continue;
 		}
@@ -178,19 +179,6 @@ function walkIncludes(
 }
 
 /**
- * An intent record: a plain object with a string `kind`, not an array.
- *
- * @internal
- */
-export function isIntentRecord(value: unknown): boolean {
-	return (
-		isObject(value) &&
-		!Array.isArray(value) &&
-		typeof own(value, 'kind') === 'string'
-	);
-}
-
-/**
  * Call `visit` with the `args` of every `{ kind: 'function' }` node (a typed
  * function intent) reachable from `value`: a query (`isQuery`) through its
  * condition-bearing roots, or a condition or expression root, every body below
@@ -205,7 +193,8 @@ export function forEachTypedFunctionArgs(
 	visit: (args: unknown) => void,
 ): void {
 	const matches = (node: Node): boolean =>
-		own(node, 'kind') === 'function' && !(EXPRESSION_BRAND in node);
+		own(node, 'kind') === 'function' &&
+		issuedValueMark(node, EXPRESSION_BRAND) !== true;
 	const onHit = (node: Node): void => visit(own(node, 'args'));
 	if (isQuery && isObject(value))
 		walkQuery(value, true, new Set(), matches, onHit, true);
@@ -224,18 +213,23 @@ const hasOrigin = (node: Node): boolean =>
  * @internal
  */
 export function containsOriginRefs(value: unknown, inBody: boolean): boolean {
+	if (!Array.isArray(value)) return false;
+	const expressions = items(value).filter(
+		(arg) => issuedValueMark(arg, NQL_EXPRESSION_IDENTITY) === true,
+	);
 	let found = false;
 	const hit = () => {
 		found = true;
 	};
-	walk(value, inBody, new Set(), hasOrigin, hit);
+	walk(expressions, inBody, new Set(), hasOrigin, hit, true);
 	if (!found && !inBody)
 		walk(
-			value,
+			expressions,
 			true,
 			new Set(),
 			(node) => own(node, CALLBACK_SCOPE) !== undefined,
 			hit,
+			true,
 		);
 	return found;
 }

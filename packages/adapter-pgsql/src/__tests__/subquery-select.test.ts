@@ -41,7 +41,9 @@ import {
 	type WhereIntent,
 } from '@dbsp/core';
 import {
+	issueValue,
 	markPlannedReport,
+	NQL_EXPRESSION_IDENTITY,
 	type SubqueryExpressionIntent,
 } from '@dbsp/types/internal';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -2392,13 +2394,16 @@ describe('conditions holding or inside a query-local body resolve through core (
 						kind: 'function',
 						name: 'coalesce',
 						args: [
-							{
-								kind: 'aggregate',
-								function: 'count',
-								field: '*',
-								filter: gt('id', 1),
-							},
-							lit(0),
+							issueValue(
+								{
+									kind: 'aggregate',
+									function: 'count',
+									field: '*',
+									filter: gt('id', 1),
+								},
+								NQL_EXPRESSION_IDENTITY,
+							),
+							issueValue(lit(0), NQL_EXPRESSION_IDENTITY),
 						],
 						as: 'n',
 					},

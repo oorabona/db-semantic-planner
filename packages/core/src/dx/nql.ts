@@ -1,3 +1,4 @@
+import { issueValue } from '@dbsp/types/internal';
 import { copyDefaultFilters, getDefaultFilter } from '../default-filter-map.js';
 import {
 	validateRecursiveIncludeStrategy,
@@ -1610,6 +1611,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		this.onHookError = onHookError;
 		this.onObserverError = onObserverError;
 		this.inTransaction = inTransaction;
+		issueValue(this, NON_SUBQUERY_BUILDER_BRAND);
 	}
 
 	private compile(): CompiledNqlIntent {

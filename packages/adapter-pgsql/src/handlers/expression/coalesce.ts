@@ -6,12 +6,13 @@
  * Produces CoalesceExpr nodes.
  */
 
+import { issuedValueMark, NQL_EXPRESSION_IDENTITY } from '@dbsp/types/internal';
 import type { CoalesceExpr, Node } from '@pgsql/types';
 import {
 	commonKnownArrayType,
 	guardInferredArrayValue,
 } from '../../column-array-null-guard.js';
-import { unwrapParamIntent } from '../../param-intent.js';
+import { unwrapIssuedParamIntent } from '../../param-intent.js';
 import type {
 	CompilerContext,
 	CompilerState,
@@ -35,25 +36,22 @@ function buildValueNode(
 		return expressionColumnRef(value, ctx);
 	}
 
-	// If it's a decision with type 'column'
-	if (typeof value === 'object' && value !== null && 'type' in value) {
-		const decision = value as Decision;
-		if (decision.type === 'column' && decision.column) {
-			return expressionColumnRef(decision.column, ctx);
+	if (typeof value === 'object' && value !== null) {
+		if (ctx.compileNqlSelectExpression)
+			return ctx.compileNqlSelectExpression(
+				value,
+				ctx as CompilerContext,
+				state,
+			);
+		if ('type' in value) {
+			const decision = value as Decision;
+			if (decision.type === 'column' && decision.column)
+				return expressionColumnRef(decision.column, ctx);
 		}
 	}
 
-	if (
-		typeof value === 'object' &&
-		value !== null &&
-		'kind' in value &&
-		ctx.compileNqlSelectExpression
-	) {
-		return ctx.compileNqlSelectExpression(value, ctx as CompilerContext, state);
-	}
-
 	// Otherwise, parameterize it
-	return bindParameter(unwrapParamIntent(value), state);
+	return bindParameter(unwrapIssuedParamIntent(value), state);
 }
 
 /**
@@ -101,6 +99,8 @@ export const coalesceHandler: ExpressionHandler = {
 						? value
 						: value &&
 								typeof value === 'object' &&
+								(!ctx.compileNqlSelectExpression ||
+									issuedValueMark(value, NQL_EXPRESSION_IDENTITY) === true) &&
 								'column' in value &&
 								typeof value.column === 'string'
 							? value.column
@@ -162,7 +162,7 @@ export const nullIfHandler: ExpressionHandler = {
 
 		const colRef = expressionColumnRef(column, ctx);
 
-		const valueRef = bindParameter(unwrapParamIntent(value), state);
+		const valueRef = bindParameter(unwrapIssuedParamIntent(value), state);
 
 		return {
 			NullIfExpr: {

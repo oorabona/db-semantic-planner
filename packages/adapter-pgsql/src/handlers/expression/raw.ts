@@ -13,7 +13,7 @@
 import { emitWarning } from '@dbsp/core';
 import type { Node } from '@pgsql/types';
 import { stringConstNode } from '../../ast-helpers.js';
-import { unwrapParamIntent } from '../../param-intent.js';
+import { unwrapIssuedParamIntent } from '../../param-intent.js';
 import { escapeDiagnosticText } from '../../validate.js';
 import type {
 	CompilerState,
@@ -119,15 +119,8 @@ export const sqlFunctionHandler: ExpressionHandler = {
 		// Build argument nodes
 		const argNodes: Node[] = [];
 		if (args && Array.isArray(args)) {
-			for (const arg of args) {
-				if (typeof arg === 'object' && arg !== null && 'type' in arg) {
-					// Nested decision - would need recursive compilation
-					// For now, just parameterize
-					argNodes.push(bindParameter(unwrapParamIntent(arg), state));
-				} else {
-					argNodes.push(bindParameter(unwrapParamIntent(arg), state));
-				}
-			}
+			for (const arg of args)
+				argNodes.push(bindParameter(unwrapIssuedParamIntent(arg), state));
 		}
 
 		return {

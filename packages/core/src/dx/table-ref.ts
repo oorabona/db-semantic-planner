@@ -29,7 +29,7 @@
  * @since DX-040
  */
 
-import type { ReadProperty } from './coerce.js';
+import { issuedValueMark } from '@dbsp/types/internal';
 import {
 	BRAND,
 	COLUMN_META,
@@ -421,19 +421,7 @@ export function isTableRef(
 export function isColumnRef(
 	value: unknown,
 ): value is ColumnRef<string, string, unknown> {
-	return (
-		typeof value === 'object' &&
-		value !== null &&
-		hasColumnRefBrand(value, Reflect.get)
-	);
-}
-
-/** @internal */
-export function hasColumnRefBrand(
-	value: object,
-	read: ReadProperty,
-): value is ColumnRef<string, string, unknown> {
-	return BRAND in value && read(value, BRAND) === 'ColumnRef';
+	return issuedValueMark(value, BRAND) === 'ColumnRef';
 }
 
 /**

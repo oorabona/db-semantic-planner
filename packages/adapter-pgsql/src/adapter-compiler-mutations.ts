@@ -1,5 +1,13 @@
 import nodeTypes, { isDate, isProxy } from 'node:util/types';
 import { EXPRESSION_BRAND, REF_BRAND } from '@dbsp/types';
+import {
+	FLUENT_BATCH_ROW_IDENTITY,
+	isIssuedValue,
+	issuedValueMark,
+	issueValue,
+	OUTER_REF_BRAND,
+	PARAM_INTENT_IDENTITY,
+} from '@dbsp/types/internal';
 /**
  * Mutation compilation: INSERT, UPDATE, DELETE, UPSERT.
  * Extracted from PgAdapter.compileInsert/Update/Delete/Upsert/etc.
@@ -14,10 +22,14 @@ import {
 	plan as planFn,
 } from '@dbsp/core';
 import {
+	assertCompatibleValue,
 	coerceValue,
+	hasReservedValueMark,
 	inspectMutationRows,
 	isValueExpression,
 	leafKind,
+	readMutationCell,
+	requiresScalarDocumentTransport,
 	resolveReportIncludes,
 	resolveSelectWhere,
 	resolveValueExpression,
@@ -133,7 +145,7 @@ import {
 	DEFAULT_INSERT_CELL,
 	isCompiledMutationValue,
 } from './mutations/mutation-compiler.js';
-import { unwrapParamIntent } from './param-intent.js';
+import { CAPTURED_PARAM, unwrapIssuedParamIntent } from './param-intent.js';
 import {
 	finalizeEnvelope,
 	fromAstProjection,
@@ -259,6 +271,7 @@ function compileMutationQuery(
 ): CompiledQuery {
 	return finalizeEnvelope(
 		compileMutationEnvelope(ast, rootTable, state, options, deps),
+		'write',
 	);
 }
 
@@ -269,7 +282,7 @@ function prependSourceCte(
 	deps: AdapterCompilerDeps,
 ): CompiledQuery {
 	if (sourceCte === undefined) {
-		return finalizeEnvelope(query);
+		return finalizeEnvelope(query, 'write');
 	}
 	const sourceCteName = emittedBindName(queryLocal(sourceName));
 	validateIdentifier(sourceCteName, 'alias');
@@ -292,6 +305,7 @@ function prependSourceCte(
 			parameters: [...sourceCte.parameters, ...query.parameters],
 			ast,
 		}),
+		'write',
 	);
 }
 
@@ -558,7 +572,7 @@ function jsonArrayWriter(
 	return (column, value) => {
 		// A bare array is the value itself, whatever own properties it has;
 		// only a non-array is unwrapped as a param() intent.
-		const array = Array.isArray(value) ? value : unwrapParamIntent(value);
+		const array = Array.isArray(value) ? value : unwrapIssuedParamIntent(value);
 		if (!Array.isArray(array)) return undefined;
 		const columnIR = columns.get(column);
 		if (columnIR === undefined) return undefined;
@@ -586,26 +600,25 @@ type MutationValuePreparer = ((
 ) => unknown) & {
 	readonly jsonArrayInValues: () => boolean;
 	readonly writeJsonArray: JsonArrayWriter;
+	readonly cell: (
+		row: Readonly<Record<string, unknown>>,
+		position: MutationValuePosition,
+		column: string,
+	) => unknown;
 };
 
 /** The expression intent of an expression value (ADR 0011), if it is one. */
 function valueExpressionIntent(leaf: unknown): ExpressionIntent | undefined {
 	if (typeof leaf !== 'object' || leaf === null) return undefined;
-	if (
-		EXPRESSION_BRAND in leaf &&
-		(leaf as { [EXPRESSION_BRAND]: unknown })[EXPRESSION_BRAND] === true &&
-		'intent' in leaf
-	) {
-		const intent = (leaf as { intent: ExpressionIntent }).intent;
-		return isParamIntent(intent) ? undefined : intent;
+	if (issuedValueMark(leaf, EXPRESSION_BRAND) === true) {
+		return (leaf as { intent: ExpressionIntent }).intent;
 	}
-	if (REF_BRAND in leaf)
+	if (issuedValueMark(leaf, REF_BRAND) === 'ref')
 		return {
 			kind: 'ref',
 			column: (leaf as unknown as { target: string }).target,
 		};
-	const candidate = leaf as { kind?: unknown; outer?: unknown };
-	if (candidate.kind === 'ref' && candidate.outer === true)
+	if (issuedValueMark(leaf, OUTER_REF_BRAND) === true)
 		return leaf as ExpressionIntent;
 	return undefined;
 }
@@ -655,22 +668,29 @@ function mutationValuePreparer(
 		position: MutationValuePosition,
 		column: string,
 	): unknown => {
-		const json = writeJsonArray(column, value);
-		if (json !== undefined) {
-			if (position === 'VALUES') jsonArrayInValues = true;
-			return json;
-		}
 		if (isSqlRaw(value)) {
 			if (position !== 'VALUES') return value;
 			const sql = value.sql;
-			return {
-				[COMPILED_MUTATION_VALUE]: true,
-				compile: () => parseRawExpression(sql),
-			} satisfies CompiledMutationValue;
+			return issueValue(
+				{
+					[COMPILED_MUTATION_VALUE]: true,
+					compile: () => parseRawExpression(sql),
+				} satisfies CompiledMutationValue,
+				COMPILED_MUTATION_VALUE,
+			);
 		}
-		const leaf = coerceValue(value, operation);
+		const leaf = coerceValue(value, operation, 'mutation value');
 		const intent = valueExpressionIntent(leaf);
-		if (intent === undefined) return leaf;
+		if (intent === undefined || isParamIntent(intent)) {
+			const scalar =
+				intent === undefined
+					? leaf
+					: issueValue({ kind: 'param', value: intent.value }, CAPTURED_PARAM);
+			const json = writeJsonArray(column, scalar);
+			if (json === undefined) return scalar;
+			if (position === 'VALUES') jsonArrayInValues = true;
+			return json;
+		}
 		const { allocator, root } = valueScope();
 		const resolved = resolveValueExpression(
 			intent,
@@ -687,14 +707,37 @@ function mutationValuePreparer(
 			...mutationContext(deps, table, MAX_DEPTH_LIMIT),
 			currentAlias: declaredMutationTable(deps, table),
 		};
-		return {
-			[COMPILED_MUTATION_VALUE]: true,
-			compile: (state) => compileResolvedExpression(resolved, ctx, state),
-		} satisfies CompiledMutationValue;
+		return issueValue(
+			{
+				[COMPILED_MUTATION_VALUE]: true,
+				compile: (state) => compileResolvedExpression(resolved, ctx, state),
+			} satisfies CompiledMutationValue,
+			COMPILED_MUTATION_VALUE,
+		);
 	};
+	const capturedRows = new WeakMap<object, Map<string, unknown>>();
 	return Object.assign(prepare, {
 		jsonArrayInValues: () => jsonArrayInValues,
 		writeJsonArray,
+		cell(
+			row: Readonly<Record<string, unknown>>,
+			position: MutationValuePosition,
+			column: string,
+		): unknown {
+			let captured = capturedRows.get(row);
+			if (captured === undefined) {
+				captured = new Map();
+				capturedRows.set(row, captured);
+			}
+			if (captured.has(column)) return captured.get(column);
+			const prepared = prepare(
+				readMutationCell(row, column, operation) ?? null,
+				position,
+				column,
+			);
+			captured.set(column, prepared);
+			return prepared;
+		},
 	});
 }
 
@@ -703,21 +746,14 @@ function mutationValuePreparer(
  * what VALUES stores. An expression value or a `sql()` marker never is; a
  * `param(v)` is judged by `v`, read for transport only.
  */
-function carriedByUnnest(cell: unknown): boolean {
+const canDetectProxy = Function.prototype.toString
+	.call(isProxy)
+	.includes('[native code]');
+
+function carriedByUnnest(cell: unknown, preserveShapeRefusals = true): boolean {
 	if (isCompiledMutationValue(cell) || isSqlRaw(cell)) return false;
-	let value = cell;
-	if (
-		typeof cell === 'object' &&
-		cell !== null &&
-		EXPRESSION_BRAND in cell &&
-		(cell as { [EXPRESSION_BRAND]: unknown })[EXPRESSION_BRAND] === true &&
-		'intent' in cell &&
-		isParamIntent((cell as { intent: unknown }).intent)
-	)
-		value = (
-			(cell as { intent: { value: unknown } }).intent as { value: unknown }
-		).value;
-	else if (isParamIntent(cell)) return false;
+	if (issuedValueMark(cell, PARAM_INTENT_IDENTITY) === true) return false;
+	const value = unwrapIssuedParamIntent(cell);
 	if (value === null || value === undefined) return true;
 	switch (typeof value) {
 		case 'string':
@@ -731,6 +767,8 @@ function carriedByUnnest(cell: unknown): boolean {
 			return false;
 	}
 	if (Array.isArray(value)) return false;
+	if (!canDetectProxy || isProxy(value)) return false;
+	if (requiresScalarDocumentTransport(value as object)) return false;
 	if (value instanceof Date || ArrayBuffer.isView(value)) return true;
 	const prototype = Object.getPrototypeOf(value);
 	if (prototype !== Object.prototype && prototype !== null) return false;
@@ -742,19 +780,43 @@ function carriedByUnnest(cell: unknown): boolean {
 	for (const descriptor of Reflect.ownKeys(descriptors).map(
 		(key) => descriptors[key as keyof typeof descriptors] as PropertyDescriptor,
 	))
-		if (
-			descriptor.get !== undefined ||
-			descriptor.set !== undefined ||
-			typeof descriptor.value === 'function'
-		)
+		if (!('value' in descriptor) || typeof descriptor.value === 'function')
 			return false;
-	return !isParamIntent(value);
+	return !preserveShapeRefusals || !isFormerWriteShape(value);
+}
+
+function isFormerWriteShape(value: unknown): boolean {
+	if (value === null || typeof value !== 'object' || isProxy(value))
+		return false;
+	const kind = Object.getOwnPropertyDescriptor(value, 'kind')?.value;
+	return (
+		(kind === 'param' && Object.hasOwn(value, 'value')) ||
+		(kind === 'ref' &&
+			Object.getOwnPropertyDescriptor(value, 'outer')?.value === true)
+	);
+}
+
+/** Preserve the fluent carrier's descriptor-based omission of a hidden value getter. */
+function fluentBatchAssignment(value: unknown): unknown {
+	if (value === null || typeof value !== 'object' || isProxy(value))
+		return value;
+	const prototype = Object.getPrototypeOf(value);
+	if (prototype !== Object.prototype && prototype !== null) return value;
+	const descriptors = Object.getOwnPropertyDescriptors(value);
+	if (
+		descriptors.kind?.value !== 'param' ||
+		descriptors.value?.enumerable !== false ||
+		descriptors.value.get === undefined
+	)
+		return value;
+	delete descriptors.value;
+	return Object.create(prototype, descriptors);
 }
 
 /** The column-array cells of an unnest batch: a `param(v)` contributes `v`. */
 function unnestCells(values: readonly unknown[][]): unknown[][] {
 	return values.map((row) =>
-		row.map((cell) => unwrapParamIntent(cell) ?? null),
+		row.map((cell) => unwrapIssuedParamIntent(cell) ?? null),
 	);
 }
 
@@ -828,7 +890,7 @@ function needsValuesStrategy(
 		return true;
 	return columns.some((column, index) => {
 		const binary = values.some((row) =>
-			ArrayBuffer.isView(unwrapParamIntent(row[index])),
+			ArrayBuffer.isView(unwrapIssuedParamIntent(row[index])),
 		);
 		return (
 			binary &&
@@ -909,11 +971,11 @@ function uncarriedKind(cell: unknown): string {
 	const values = Reflect.ownKeys(descriptors).map(
 		(key) => descriptors[key as keyof typeof descriptors] as PropertyDescriptor,
 	);
-	if (values.some((d) => d.get !== undefined || d.set !== undefined))
+	if (values.some((descriptor) => !('value' in descriptor)))
 		return 'an object with an accessor property';
 	if (values.some((d) => typeof d.value === 'function'))
 		return 'an object with a function property';
-	if (isParamIntent(cell)) return 'an object shaped like a param() intent';
+	if (isFormerWriteShape(cell)) return 'an object shaped like a param() intent';
 	return leafKind(cell);
 }
 
@@ -949,6 +1011,7 @@ function assertBatchCell(
 		);
 	};
 	const kind = leafKind(cell);
+	assertCompatibleValue(cell, 'batchSet');
 	if (DX_LEAF_KINDS.has(kind)) refuse(kind, uncarriedRemedy(kind));
 	if (Array.isArray(cell))
 		refuse(
@@ -957,7 +1020,7 @@ function assertBatchCell(
 				? 'a JavaScript array is not a match key; match on a scalar column'
 				: 'pass a value the column type accepts',
 		);
-	if (!carriedByUnnest(cell)) {
+	if (!carriedByUnnest(cell, isMatchColumn)) {
 		const uncarried = uncarriedKind(cell);
 		refuse(uncarried, uncarriedRemedy(uncarried));
 	}
@@ -1021,7 +1084,7 @@ export function compileInsert(
 	const values = rows.map((row, index) =>
 		columns.map((col) =>
 			rowKeys[index]?.has(col)
-				? prepare(row[col] ?? null, 'VALUES', col)
+				? prepare.cell(row, 'VALUES', col)
 				: DEFAULT_INSERT_CELL,
 		),
 	);
@@ -1039,7 +1102,7 @@ export function compileInsert(
 		eligible &&
 		!hasArrayTypedColumn(candidateTypes) &&
 		!prepare.jsonArrayInValues() &&
-		values.every((row) => row.every(carriedByUnnest)) &&
+		values.every((row) => row.every((cell) => carriedByUnnest(cell))) &&
 		!needsValuesStrategy(intent.table, columns, values, candidateTypes, deps);
 	const columnTypes = getColumnTypes(
 		intent.table,
@@ -1394,9 +1457,9 @@ export function compileUpdate(
 	const config: UpdateConfig = {
 		table: declaredMutationTable(deps, intent.table),
 		tableMetadata: declaredMutationTableMetadata(deps, intent.table),
-		set: Object.entries(intent.set ?? {}).map(([column, value]) => ({
+		set: setColumns.map((column) => ({
 			column: declaredMutationColumn(deps, intent.table, column),
-			value: prepare(value, 'SET', column),
+			value: prepare.cell(intent.set, 'SET', column),
 		})),
 		...(whereCompiler && { whereCompiler }),
 		...(intent.returning && { returning: [...intent.returning] }),
@@ -1507,11 +1570,14 @@ export function compileBatchUpdate(
 	const values = intent.updates.map((row, index) =>
 		allColumns.map((col, columnIndex) => {
 			if (!rowKeys[index]?.has(col)) return null;
-			const read = row[col];
+			const read = readMutationCell(row, col, 'update', false);
 			const cell =
 				Array.isArray(read) && !matchColumnSet.has(col)
 					? (prepare.writeJsonArray(col, read) ?? read)
-					: read;
+					: !matchColumnSet.has(col) &&
+							issuedValueMark(row, FLUENT_BATCH_ROW_IDENTITY) === true
+						? fluentBatchAssignment(read)
+						: read;
 			assertBatchCell(cell, col, index, matchColumnSet.has(col), () =>
 				unnestElementType(
 					declaredMutationColumn(deps, intent.table, col),
@@ -1546,9 +1612,9 @@ export function compileBatchUpdate(
 
 	// Build scalar SET entries from scalarSet
 	const scalarSet = intent.scalarSet
-		? Object.entries(intent.scalarSet).map(([column, value]) => ({
+		? Object.keys(intent.scalarSet).map((column) => ({
 				column,
-				value: prepare(value, 'SET', column),
+				value: prepare.cell(intent.scalarSet!, 'SET', column),
 			}))
 		: undefined;
 
@@ -1621,6 +1687,7 @@ export function compileBatchUpdate(
 			parameters: update.parameters,
 			ast: checked,
 		}),
+		'write',
 	);
 	if (!intent.returning || intent.returning.length === 0)
 		checkedBatchUpdatesWithoutReturning.add(compiled);
@@ -1699,23 +1766,10 @@ function prepareConflictSet(
 	const rawExprs = Object.create(null) as Record<string, string>;
 	const scalarSet = Object.create(null) as Record<string, unknown>;
 	if (action.type === 'doUpdate' && action.set) {
-		for (const [key, val] of Object.entries(action.set)) {
+		for (const key of Object.keys(action.set)) {
+			const val = prepare.cell(action.set, 'DO UPDATE SET', key);
 			if (isSqlRaw(val)) rawExprs[key] = val.sql;
-			else {
-				const json = prepare.writeJsonArray(key, val);
-				// The public param() factory wraps its ParamIntent in an expression ref.
-				scalarSet[key] =
-					json !== undefined
-						? json
-						: val &&
-								typeof val === 'object' &&
-								EXPRESSION_BRAND in val &&
-								val[EXPRESSION_BRAND] === true &&
-								'intent' in val &&
-								isParamIntent(val.intent)
-							? val.intent
-							: prepare(val, 'DO UPDATE SET', key);
-			}
+			else scalarSet[key] = val;
 		}
 	}
 	return { rawExprs, scalarSet };
@@ -1918,11 +1972,7 @@ export function compileUpsert(
 	const prepare = mutationValuePreparer(deps, intent.table, 'upsert');
 	const values = rows.map((row, index) =>
 		columns.map((col) =>
-			prepare(
-				rowKeys[index]?.has(col) ? (row[col] ?? null) : null,
-				'VALUES',
-				col,
-			),
+			rowKeys[index]?.has(col) ? prepare.cell(row, 'VALUES', col) : null,
 		),
 	);
 	const { rawExprs, scalarSet } = prepareConflictSet(intent.action, prepare);
@@ -1939,7 +1989,7 @@ export function compileUpsert(
 		eligible &&
 		!hasArrayTypedColumn(candidateTypes) &&
 		!prepare.jsonArrayInValues() &&
-		values.every((row) => row.every(carriedByUnnest)) &&
+		values.every((row) => row.every((cell) => carriedByUnnest(cell))) &&
 		!needsValuesStrategy(intent.table, columns, values, candidateTypes, deps);
 
 	const config: UpsertConfig = {
@@ -2132,13 +2182,12 @@ function presentProperty(value: unknown): boolean {
 const DATA_LEAF_KINDS = new Set(['an array', 'a Date', 'a plain object']);
 
 /**
- * Whether a cell is an expression leaf (`param(v)`, a branded expression,
- * `ref()`, `outerRef()`, a ColumnRef, a subquery…), by the leaf kinds the
- * value normalisation names (`leafKind`).
+ * Reject expression leaves and the two reserved document shapes as
+ * `batchValues()` write-source cells.
  */
 function isExpressionLeaf(cell: unknown): boolean {
 	return (
-		isParamIntent(cell) ||
+		isFormerWriteShape(cell) ||
 		isCompiledMutationValue(cell) ||
 		(typeof cell === 'object' &&
 			cell !== null &&
@@ -2149,9 +2198,15 @@ function isExpressionLeaf(cell: unknown): boolean {
 /** Payload shape alone never identifies an expression in a matching write. */
 function isMatchInputExpression(cell: object, allowOwnBrand = false): boolean {
 	const compiled = findValueDescriptor(cell, COMPILED_MUTATION_VALUE);
+	const carrier = allowOwnBrand
+		? 'parameter-wrapper'
+		: ArrayBuffer.isView(cell) || isDate(cell)
+			? 'native-scalar'
+			: 'value';
 	return (
 		isAccessor(compiled) ||
 		compiled?.value === true ||
+		hasReservedValueMark(cell, carrier) ||
 		isValueExpression(
 			cell,
 			allowOwnBrand ? 'explicit-except-own-brand' : 'explicit',
@@ -2454,27 +2509,24 @@ function captureMatchJson(
 
 function unwrapMatchInputParam(cell: unknown): unknown {
 	if (typeof cell !== 'object' || cell === null || isProxy(cell)) return cell;
-	const brand = Object.getOwnPropertyDescriptor(cell, EXPRESSION_BRAND);
-	if (
-		isAccessor(brand) ||
-		brand?.value !== true ||
-		!isOrdinaryMatchObject(cell, false) ||
-		isMatchInputExpression(cell, true)
-	)
+	if (!isOrdinaryMatchObject(cell, false) || isMatchInputExpression(cell, true))
 		return cell;
-	const intentDescriptor = Object.getOwnPropertyDescriptor(cell, 'intent');
-	if (isAccessor(intentDescriptor)) return cell;
-	const intent: unknown = intentDescriptor?.value;
+	if (issuedValueMark(cell, PARAM_INTENT_IDENTITY) === true) {
+		const bound = Object.getOwnPropertyDescriptor(cell, 'value');
+		return bound && 'value' in bound ? bound.value : cell;
+	}
+	if (issuedValueMark(cell, EXPRESSION_BRAND) !== true) return cell;
+	const intent = Object.getOwnPropertyDescriptor(cell, 'intent')?.value;
 	if (
+		!intent ||
 		typeof intent !== 'object' ||
-		intent === null ||
 		!isOrdinaryMatchObject(intent, false)
 	)
 		return cell;
-	const kind = Object.getOwnPropertyDescriptor(intent, 'kind');
-	if (isAccessor(kind) || kind?.value !== 'param') return cell;
+	if (Object.getOwnPropertyDescriptor(intent, 'kind')?.value !== 'param')
+		return cell;
 	const bound = Object.getOwnPropertyDescriptor(intent, 'value');
-	return bound && Object.hasOwn(bound, 'value') ? bound.value : cell;
+	return bound && 'value' in bound ? bound.value : cell;
 }
 
 function matchInputCell(
@@ -2494,7 +2546,12 @@ function matchInputCell(
 		// Check prototypes before inspecting markers or a native representation.
 		if (!isOrdinaryMatchObject(value, !binary && !date))
 			return refuse(notCarried);
-		if (isMatchInputExpression(value)) return refuse('an expression cell');
+		if (isMatchInputExpression(value))
+			return refuse(
+				!binary && !date && !isIssuedValue(value) && hasReservedValueMark(value)
+					? 'a value issued without a compatible DBSP brand'
+					: 'an expression cell',
+			);
 		if (date) {
 			if (nativeJson || !(value instanceof NativeDate))
 				return refuse(notCarried);
@@ -2686,8 +2743,10 @@ function compileMatchInput(
 				? 'bytea'
 				: 'scalar';
 		const values = intent.values.map((row, i) =>
-			matchInputCell(row[column], transport, (kind) =>
-				rejectColumn(`row ${i + 1} has ${kind}`),
+			matchInputCell(
+				readMutationCell(row, column, type, false),
+				transport,
+				(kind) => rejectColumn(`row ${i + 1} has ${kind}`),
 			),
 		);
 		const transportType =
@@ -2758,6 +2817,7 @@ function compileMatchInput(
 			parameters: state.parameters,
 			ast,
 		}),
+		'write',
 	);
 	recordMatchInputResult(compiled, {
 		ordinal,
@@ -2769,7 +2829,7 @@ function compileMatchInput(
 }
 
 const BINARY_PROTOTYPES: readonly object[] = [
-	Buffer.prototype,
+	...(typeof Buffer === 'undefined' ? [] : [Buffer.prototype]),
 	Uint8Array.prototype,
 	Int8Array.prototype,
 	Uint8ClampedArray.prototype,

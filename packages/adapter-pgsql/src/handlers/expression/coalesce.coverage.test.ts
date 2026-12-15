@@ -4,6 +4,7 @@
  * Focus: Branch coverage for coalesceHandler, nullIfHandler, greatestHandler, leastHandler
  */
 
+import { param } from '@dbsp/core';
 import { describe, expect, it } from 'vitest';
 import { identityNaming } from '../../naming-plugin.js';
 import { createCompilerState } from '../types.js';
@@ -24,6 +25,25 @@ function makeCtx(overrides = {}) {
 }
 
 describe('coalesceHandler — coverage', () => {
+	it.each([nullIfHandler, coalesceHandler])(
+		'binds a raw document and an issued parameter distinctly: $types',
+		(handler) => {
+			const document = { kind: 'param', value: { nested: 1 }, kept: true };
+			const state = createCompilerState();
+			for (const value of [document, param(document)]) {
+				handler.compile(
+					{ type: handler.types[0], column: 'meta', value },
+					makeCtx(),
+					state,
+				);
+			}
+			expect(state.parameters).toEqual([
+				{ kind: 'param', value: { nested: 1 }, kept: true },
+				{ kind: 'param', value: { nested: 1 }, kept: true },
+			]);
+		},
+	);
+
 	it('compiles COALESCE with column + args (column refs)', () => {
 		const state = createCompilerState();
 		const node = coalesceHandler.compile(

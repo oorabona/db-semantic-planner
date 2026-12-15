@@ -211,7 +211,12 @@ describe('SC-12: large batch upsert (100 rows) uses unnest strategy', () => {
 				'INSERT INTO embeddings (symbol_id, chunk_index, vector, chunk_text) VALUES ($1, $2, $3, $4), ',
 			),
 		).toBe(true);
-		expect(paramShaped.parameters.slice(0, 4)).toEqual([1, 0, 7, 'chunk_0']);
+		expect(paramShaped.parameters.slice(0, 4)).toEqual([
+			1,
+			0,
+			{ kind: 'param', value: 7 },
+			'chunk_0',
+		]);
 	});
 
 	it('conflict columns appear in ON CONFLICT clause', () => {

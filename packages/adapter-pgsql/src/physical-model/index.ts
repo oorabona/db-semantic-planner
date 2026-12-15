@@ -1080,16 +1080,13 @@ class ClaimCollector {
 
 /** PostgreSQL's NAMEDATALEN-1 byte truncation, without splitting UTF-8 code points. */
 function truncateIdentifier(value: string): string {
-	if (Buffer.byteLength(value, 'utf8') <= 63) return value;
-	let bytes = 0;
-	let result = '';
-	for (const character of value) {
-		const size = Buffer.byteLength(character, 'utf8');
-		if (bytes + size > 63) break;
-		result += character;
-		bytes += size;
-	}
-	return result;
+	return utf8ByteLength(value) <= 63 ? value : truncateBytes(value, 63);
+}
+
+function utf8ByteLength(value: string): number {
+	return typeof Buffer === 'undefined'
+		? new TextEncoder().encode(value).byteLength
+		: Buffer.byteLength(value, 'utf8');
 }
 
 /** Faithful port of PostgreSQL makeObjectName's two-name-part shortening rule. */
@@ -1100,10 +1097,11 @@ export function makeObjectName(
 ): string {
 	let first = name1;
 	let second = name2;
-	while (Buffer.byteLength(`${first}_${second}_${label}`, 'utf8') > 63) {
-		if (Buffer.byteLength(first, 'utf8') >= Buffer.byteLength(second, 'utf8'))
-			first = truncateBytes(first, Buffer.byteLength(first, 'utf8') - 1);
-		else second = truncateBytes(second, Buffer.byteLength(second, 'utf8') - 1);
+	while (utf8ByteLength(`${first}_${second}_${label}`) > 63) {
+		const firstBytes = utf8ByteLength(first);
+		const secondBytes = utf8ByteLength(second);
+		if (firstBytes >= secondBytes) first = truncateBytes(first, firstBytes - 1);
+		else second = truncateBytes(second, secondBytes - 1);
 	}
 	return `${first}_${second}_${label}`;
 }
@@ -1112,7 +1110,7 @@ function truncateBytes(value: string, maximum: number): string {
 	let bytes = 0;
 	let result = '';
 	for (const character of value) {
-		const size = Buffer.byteLength(character, 'utf8');
+		const size = utf8ByteLength(character);
 		if (bytes + size > maximum) break;
 		result += character;
 		bytes += size;

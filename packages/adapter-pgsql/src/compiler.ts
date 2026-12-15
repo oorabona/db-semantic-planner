@@ -25,8 +25,13 @@ import {
 	getNqlBindingRefName,
 	getTrustedNqlRelationFilterFields,
 	isNqlBindingRef,
+	issuedValueMark,
+	issueValue,
+	NQL_EXPRESSION_IDENTITY,
 	NQL_SELECT_SCALAR_FUNCTION_ALLOWLIST,
 	NQL_SELECT_WINDOW_FUNCTION_ALLOWLIST,
+	PARAM_EXPRESSION_IDENTITY,
+	PARAM_INTENT_IDENTITY,
 } from '@dbsp/types/internal';
 import type { Node, RangeVar } from '@pgsql/types';
 import {
@@ -104,7 +109,7 @@ import {
 } from './handlers/types.js';
 import { buildKeyCorrelation } from './handlers/where/exists.js';
 import { buildColumnRef, compileValue } from './handlers/where/utils.js';
-import { unwrapParamIntent } from './param-intent.js';
+import { unwrapIssuedParamIntent, unwrapParamIntent } from './param-intent.js';
 import { createParamRef } from './param-ref.js';
 import { MAX_DEPTH_LIMIT } from './recursive/cte-compiler.js';
 import {
@@ -1672,6 +1677,7 @@ export class PlanCompiler {
 		arg: unknown,
 		ctx: HandlerCompilerContext,
 		state: HandlerCompilerState,
+		typedExpression = false,
 	): Node {
 		if (isNqlBindingRef(arg)) {
 			return buildColumnRef(getNqlBindingRefName(arg), ctx);
@@ -1682,6 +1688,14 @@ export class PlanCompiler {
 		}
 
 		if (typeof arg === 'object' && arg !== null) {
+			if (issuedValueMark(arg, PARAM_EXPRESSION_IDENTITY) === true)
+				return bindParameter(unwrapIssuedParamIntent(arg), state);
+			if (
+				!typedExpression &&
+				issuedValueMark(arg, NQL_EXPRESSION_IDENTITY) !== true &&
+				issuedValueMark(arg, PARAM_INTENT_IDENTITY) !== true
+			)
+				return bindParameter(arg, state);
 			const record = arg as Record<string, unknown>;
 
 			if (typeof record.kind !== 'string') {
@@ -1774,7 +1788,9 @@ export class PlanCompiler {
 					const isDistinct = record.distinct === true;
 					const aggregateArgs: unknown[] = [];
 					if (record.field === '*') {
-						aggregateArgs.push({ kind: 'star' });
+						aggregateArgs.push(
+							issueValue({ kind: 'star' }, NQL_EXPRESSION_IDENTITY),
+						);
 					} else if (typeof record.field === 'string') {
 						aggregateArgs.push(record.field);
 					}
@@ -1964,7 +1980,7 @@ export class PlanCompiler {
 				);
 			const whenNode = ctx.compileCaseCondition(condition, ctx, state);
 			const thenNode = guardedBranch(
-				this.compileNqlFunctionArg(result, ctx, state),
+				this.compileNqlFunctionArg(result, ctx, state, true),
 			);
 			return {
 				CaseWhen: {
@@ -1976,7 +1992,7 @@ export class PlanCompiler {
 
 		const defresult =
 			expr.else !== undefined
-				? guardedBranch(this.compileNqlFunctionArg(expr.else, ctx, state))
+				? guardedBranch(this.compileNqlFunctionArg(expr.else, ctx, state, true))
 				: undefined;
 
 		return {

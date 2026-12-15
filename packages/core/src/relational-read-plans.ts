@@ -5,6 +5,7 @@ import type {
 	QueryIntent,
 	ResolvedRange,
 } from '@dbsp/types';
+import { issuedValueMark, issueValue } from '@dbsp/types/internal';
 
 /** Classify the name a FROM writes in the scope a query is compiled in. */
 export type SourceClassifier = (name: string) => ResolvedRange['source'];
@@ -30,7 +31,7 @@ export interface RelationalReadEntry {
 
 // Retain the plan issued with each builder's policy, including opted-out leaves.
 // These bodies are in-process intents; policy is not public intent syntax.
-const plans = new WeakMap<QueryIntent, RelationalReadEntry>();
+const READ_POLICY = Symbol.for('dbsp:brand:relational-read-policy:v1');
 
 export function registerRelationalReadPlan(
 	report: PlanReport,
@@ -39,13 +40,13 @@ export function registerRelationalReadPlan(
 	localNames: readonly string[] = [],
 	planIn?: RelationalReadEntry['planIn'],
 ): QueryIntent {
-	plans.set(report.intent, {
+	issueValue(report.intent, READ_POLICY, {
 		report,
 		localNames,
 		model,
 		filters,
 		...(planIn && { planIn }),
-	});
+	} satisfies RelationalReadEntry);
 	return report.intent;
 }
 
@@ -53,7 +54,7 @@ export function registerRelationalReadPlan(
 export function getRelationalReadPlan(
 	intent: QueryIntent,
 ): PlanReport | undefined {
-	const issued = plans.get(intent);
+	const issued = getRelationalReadPolicy(intent);
 	return issued?.localNames?.length ? undefined : issued?.report;
 }
 
@@ -64,11 +65,17 @@ export function registerRelationalReadPolicy(
 	filters: PlanOptions['defaultFilters'],
 	planIn?: RelationalReadEntry['planIn'],
 ): QueryIntent {
-	plans.set(intent, { model, filters, ...(planIn && { planIn }) });
+	issueValue(intent, READ_POLICY, {
+		model,
+		filters,
+		...(planIn && { planIn }),
+	} satisfies RelationalReadEntry);
 	return intent;
 }
 export function getRelationalReadPolicy(
 	intent: QueryIntent,
 ): RelationalReadEntry | undefined {
-	return plans.get(intent);
+	return issuedValueMark(intent, READ_POLICY) as
+		| RelationalReadEntry
+		| undefined;
 }

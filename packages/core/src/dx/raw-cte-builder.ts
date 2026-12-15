@@ -29,6 +29,7 @@ import type {
 	SortDirection,
 	WhereIntent,
 } from '@dbsp/types';
+import { issueValue } from '@dbsp/types/internal';
 import { executeCompiledQuery } from '../adapter.js';
 import { registerRelationalReadPolicy } from '../relational-read-plans.js';
 import {
@@ -117,6 +118,7 @@ export class RawCteQueryBuilder<TResult = unknown> {
 		this.schemaName = schemaName;
 		this.model = model;
 		this.defaultFilters = defaultFilters;
+		issueValue(this, NON_SUBQUERY_BUILDER_BRAND);
 	}
 
 	/**
