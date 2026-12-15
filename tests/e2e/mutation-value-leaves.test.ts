@@ -11737,7 +11737,9 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 						}),
 					});
 					const array = ids(read);
-					await writer.nql`insert into posts set id = ${1}, meta = ${array}`.run();
+					const insert = writer.nql`insert into posts set id = ${1}, meta = ${array}`;
+					expect(read).not.toHaveBeenCalled();
+					await insert.run();
 					expect(
 						submittedWrites(sent.mock.calls, `INSERT INTO ${SCHEMA}.posts `),
 					).toEqual([
@@ -11766,6 +11768,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					const read = vi.fn(() => 42);
 					const array = ids(read, { [trap]: reject });
 					const tagged = orm.nql`posts | where id = ANY(${array}) | select id`;
+					expect(read).not.toHaveBeenCalled();
 					await orm
 						.insert('posts')
 						.values([{ id: 42 }, { id: 87 }])
@@ -11827,17 +11830,20 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					const array = ids(taggedRead);
 					const client = await (await getTestPool()).connect();
 					const sent = vi.spyOn(client, 'query');
+					const taggedAdapter = createPgAdapter(client, {
+						model: db.model,
+						schemaName: SCHEMA,
+						borrowedClient: true,
+					});
+					const compiled = vi.spyOn(taggedAdapter, 'compile');
 					try {
 						const writer = createOrm({
 							schema: db,
-							adapter: createPgAdapter(client, {
-								model: db.model,
-								schemaName: SCHEMA,
-								borrowedClient: true,
-							}),
+							adapter: taggedAdapter,
 						});
 						const predicate = writer.nql`posts | where id = ANY(${array}) | select id`;
 						const insert = writer.nql`insert into posts set id = ${1}, meta = ${array}`;
+						expect(taggedRead).not.toHaveBeenCalled();
 						expect(() => predicate.toIntentIR()).toThrow(
 							`Named parameter :__p0[0] ${diagnostic}`,
 						);
@@ -11848,10 +11854,10 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 							`Named parameter :__p1[0] ${diagnostic}`,
 						);
 						expect(taggedRead).toHaveBeenCalledTimes(3);
-						expect(
-							submittedWrites(sent.mock.calls, `INSERT INTO ${SCHEMA}.posts `),
-						).toEqual([]);
+						expect(compiled).not.toHaveBeenCalled();
+						expect(sent).not.toHaveBeenCalled();
 					} finally {
+						compiled.mockRestore();
 						sent.mockRestore();
 						client.release();
 					}
@@ -11909,6 +11915,36 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			});
 		},
 	);
+
+	it('uses the virtual indexed value when an own descriptor contains NaN', async () => {
+		const { ast } = parseNql('posts | where id = ANY(:ids) | select id');
+		if (!ast) throw new Error('Expected a parsed NQL program');
+		const read = vi.fn(() => 42);
+		const descriptor = vi.fn(Reflect.getOwnPropertyDescriptor);
+		const ids = new Proxy([Number.NaN], {
+			getOwnPropertyDescriptor: descriptor,
+			get(target, key, receiver) {
+				return key === '0' ? read() : Reflect.get(target, key, receiver);
+			},
+		});
+		const compiler = new NqlCompiler({ params: { ids } }, db.model);
+		expect(read).not.toHaveBeenCalled();
+		const adapter = createPgAdapter(await getTestPool(), {
+			model: db.model,
+			schemaName: SCHEMA,
+		});
+		const compiled = adapter.compile(compiler.compile(ast), {
+			model: db.model,
+		});
+		expect(compiled.parameters).toEqual([[42]]);
+		await orm
+			.insert('posts')
+			.values([{ id: 42 }, { id: 87 }])
+			.execute();
+		expect(await adapter.execute(compiled)).toEqual([{ id: 42 }]);
+		expect(read).toHaveBeenCalledOnce();
+		expect(descriptor.mock.calls.filter(([, key]) => key === '0')).toEqual([]);
+	});
 
 	it('binds each successful result of a reusable NQL compiler at the adapter port', async () => {
 		const parsed = parseNql('posts | where id = :id | select id');

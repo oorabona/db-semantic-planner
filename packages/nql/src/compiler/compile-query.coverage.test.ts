@@ -518,11 +518,17 @@ describe('binding-final query sources', () => {
 		'retains existing traversal while an indexed read can $mode the array',
 		({ mode, ids, expected }) => {
 			let reads = 0;
+			let addedReads = 0;
 			Object.defineProperty(ids, '0', {
 				get() {
 					reads++;
-					if (mode === 'grow') ids.push(7);
-					else ids.length = 1;
+					if (mode === 'grow') {
+						Object.defineProperty(ids, '1', {
+							get: () => (++addedReads === 1 ? 7 : 9),
+						});
+					} else {
+						ids.length = 1;
+					}
 					return 42;
 				},
 			});
@@ -537,19 +543,25 @@ describe('binding-final query sources', () => {
 				values: { kind: 'param', value: expected },
 			});
 			expect(reads).toBe(1);
+			expect(addedReads).toBe(mode === 'grow' ? 1 : 0);
 		},
 	);
 
 	it('recaptures a completed array when a later parameter failed compilation', () => {
 		let reads = 0;
+		let unusedReads = 0;
 		let unused = Number.NaN;
 		const ids = Object.defineProperty([0], '0', {
 			get: () => (++reads === 1 ? 42 : 87),
+		});
+		const unreferenced = Object.defineProperty([0], '0', {
+			get: () => ++unusedReads,
 		});
 		const compiler = new NqlCompiler(
 			{
 				params: {
 					ids,
+					unreferenced,
 					get unused() {
 						return unused;
 					},
@@ -558,10 +570,12 @@ describe('binding-final query sources', () => {
 			schema,
 		);
 		const program = parseProgram('users | where id = ANY(:ids)');
+		expect(unusedReads).toBe(0);
 		expect(() => compiler.compile(program)).toThrow(
 			'Named parameter :unused must be a finite number',
 		);
 		expect(reads).toBe(1);
+		expect(unusedReads).toBe(1);
 		unused = 0;
 		expect(compiler.compile(program).query?.where).toEqual({
 			kind: 'any',
@@ -569,6 +583,7 @@ describe('binding-final query sources', () => {
 			values: { kind: 'param', value: [87] },
 		});
 		expect(reads).toBe(2);
+		expect(unusedReads).toBe(2);
 	});
 
 	it('diagnoses a nested indexed read without coercing the thrown value', () => {

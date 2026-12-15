@@ -183,9 +183,10 @@ Resolution uses own properties on the params object. `{ p: null }` binds SQL `NU
 
 A reusable compiler captures its parameter values afresh on each
 `compile()` call. The compiler reads each array index once during
-compilation and binds the value it validated. A hole, an invalid array
-element, or an indexed read that throws reports the parameter name and
-index during compilation. An invalid non-array value visible without a
+compilation and binds the value it validated. An indexed read that returns
+`undefined` or another invalid value, or throws, reports the parameter name
+and index during compilation. Indexed access includes inherited and
+Proxy-supplied values. An invalid non-array value visible without a
 getter is refused at construction. Errors revealed by a parameter
 getter are reported during compilation, before SQL is submitted.
 Constructing an ORM tag builder defers compilation until an operation
