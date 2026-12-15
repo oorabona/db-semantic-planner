@@ -169,9 +169,7 @@ export interface CompilerContext {
 		state: CompilerState,
 	) => Node | undefined;
 	/**
-	 * Optional ModelIR for type-aware parameter casting.
-	 * When provided, WHERE comparisons emit `$N::type` to eliminate
-	 * PostgreSQL type inference ambiguity for nullable columns.
+	 * Optional ModelIR for declarations that parameter transport or guards need.
 	 */
 	readonly model?: ModelIR;
 }

@@ -620,7 +620,7 @@
 			"position": "dotted-two-hop",
 			"kind": "any",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = ANY (CAST($1 AS int4[]))))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = ANY ($1)))",
 			"params": [[3, 5]],
 			"error": null
 		},
@@ -628,7 +628,7 @@
 			"position": "dotted-two-hop",
 			"kind": "any",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = ANY (CAST($1 AS int4[])))) AND EXISTS (SELECT 1 FROM posts AS posts_exists_2 WHERE users.id = posts_exists_2.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_3 WHERE posts_exists_2.id = comments_exists_3.\"postId\" AND comments_exists_3.score = $2))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = ANY ($1))) AND EXISTS (SELECT 1 FROM posts AS posts_exists_2 WHERE users.id = posts_exists_2.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_3 WHERE posts_exists_2.id = comments_exists_3.\"postId\" AND comments_exists_3.score = $2))",
 			"params": [[3, 5], 13],
 			"error": null
 		},
@@ -636,7 +636,7 @@
 			"position": "dotted-two-hop",
 			"kind": "any",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = ANY (CAST($1 AS int4[])))) OR EXISTS (SELECT 1 FROM posts AS posts_exists_2 WHERE users.id = posts_exists_2.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_3 WHERE posts_exists_2.id = comments_exists_3.\"postId\" AND comments_exists_3.score = $2))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = ANY ($1))) OR EXISTS (SELECT 1 FROM posts AS posts_exists_2 WHERE users.id = posts_exists_2.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_3 WHERE posts_exists_2.id = comments_exists_3.\"postId\" AND comments_exists_3.score = $2))",
 			"params": [[3, 5], 13],
 			"error": null
 		},
@@ -644,7 +644,7 @@
 			"position": "dotted-two-hop",
 			"kind": "any",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = ANY (CAST($1 AS int4[])))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = ANY ($1))))",
 			"params": [[3, 5]],
 			"error": null
 		},
@@ -652,7 +652,7 @@
 			"position": "dotted-two-hop",
 			"kind": "any",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) AND (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_2 WHERE users.id = posts_exists_2.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_3 WHERE posts_exists_2.id = comments_exists_3.\"postId\" AND comments_exists_3.score = ANY (CAST($2 AS int4[]))))) OR EXISTS (SELECT 1 FROM posts AS posts_exists_4 WHERE users.id = posts_exists_4.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_5 WHERE posts_exists_4.id = comments_exists_5.\"postId\" AND comments_exists_5.score = $3)))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) AND (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_2 WHERE users.id = posts_exists_2.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_3 WHERE posts_exists_2.id = comments_exists_3.\"postId\" AND comments_exists_3.score = ANY ($2)))) OR EXISTS (SELECT 1 FROM posts AS posts_exists_4 WHERE users.id = posts_exists_4.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_5 WHERE posts_exists_4.id = comments_exists_5.\"postId\" AND comments_exists_5.score = $3)))",
 			"params": [13, [3, 5], 17],
 			"error": null
 		},
@@ -660,7 +660,7 @@
 			"position": "dotted-two-hop",
 			"kind": "any-empty",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = ANY (CAST($1 AS int4[]))))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = ANY ($1)))",
 			"params": [[]],
 			"error": null
 		},
@@ -668,7 +668,7 @@
 			"position": "dotted-two-hop",
 			"kind": "any-empty",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = ANY (CAST($1 AS int4[])))) AND EXISTS (SELECT 1 FROM posts AS posts_exists_2 WHERE users.id = posts_exists_2.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_3 WHERE posts_exists_2.id = comments_exists_3.\"postId\" AND comments_exists_3.score = $2))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = ANY ($1))) AND EXISTS (SELECT 1 FROM posts AS posts_exists_2 WHERE users.id = posts_exists_2.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_3 WHERE posts_exists_2.id = comments_exists_3.\"postId\" AND comments_exists_3.score = $2))",
 			"params": [[], 13],
 			"error": null
 		},
@@ -676,7 +676,7 @@
 			"position": "dotted-two-hop",
 			"kind": "any-empty",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = ANY (CAST($1 AS int4[])))) OR EXISTS (SELECT 1 FROM posts AS posts_exists_2 WHERE users.id = posts_exists_2.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_3 WHERE posts_exists_2.id = comments_exists_3.\"postId\" AND comments_exists_3.score = $2))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = ANY ($1))) OR EXISTS (SELECT 1 FROM posts AS posts_exists_2 WHERE users.id = posts_exists_2.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_3 WHERE posts_exists_2.id = comments_exists_3.\"postId\" AND comments_exists_3.score = $2))",
 			"params": [[], 13],
 			"error": null
 		},
@@ -684,7 +684,7 @@
 			"position": "dotted-two-hop",
 			"kind": "any-empty",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = ANY (CAST($1 AS int4[])))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = ANY ($1))))",
 			"params": [[]],
 			"error": null
 		},
@@ -692,7 +692,7 @@
 			"position": "dotted-two-hop",
 			"kind": "any-empty",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) AND (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_2 WHERE users.id = posts_exists_2.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_3 WHERE posts_exists_2.id = comments_exists_3.\"postId\" AND comments_exists_3.score = ANY (CAST($2 AS int4[]))))) OR EXISTS (SELECT 1 FROM posts AS posts_exists_4 WHERE users.id = posts_exists_4.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_5 WHERE posts_exists_4.id = comments_exists_5.\"postId\" AND comments_exists_5.score = $3)))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) AND (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_2 WHERE users.id = posts_exists_2.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_3 WHERE posts_exists_2.id = comments_exists_3.\"postId\" AND comments_exists_3.score = ANY ($2)))) OR EXISTS (SELECT 1 FROM posts AS posts_exists_4 WHERE users.id = posts_exists_4.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_5 WHERE posts_exists_4.id = comments_exists_5.\"postId\" AND comments_exists_5.score = $3)))",
 			"params": [13, [], 17],
 			"error": null
 		},

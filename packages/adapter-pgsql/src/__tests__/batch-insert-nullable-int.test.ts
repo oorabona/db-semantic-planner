@@ -1,13 +1,6 @@
 /**
- * BATCH-INSERT-NULLABLE-INT: Schema-driven array type inference for nullable integer columns.
- *
- * Root cause: getColumnTypes() previously filtered to RANGE_TYPES only, so nullable integer
- * columns had no entry in the columnTypes map. When all batch values for such a column were
- * NULL, sampleValue was undefined → inferPgArrayType() defaulted to text[] → PostgreSQL
- * error: "column X is of type integer but expression is of type text".
- *
- * Fix: getColumnTypes() now covers ALL column types; mapToPgBaseType() handles ColumnType
- * aliases (e.g. 'integer' → int4, 'string' → text, 'datetime' → timestamptz).
+ * Batch inserts use each destination column's PostgreSQL storage type for
+ * the array cast, including nullable integer columns containing only NULLs.
  */
 
 import type { ModelIR, TableIR } from '@dbsp/types';
@@ -197,8 +190,9 @@ describe('BATCH-INSERT-NULLABLE-INT: schema-driven int4[] for nullable integer c
 
 		const { sql } = adapter.compileInsert(intent, UNNEST_OPTIONS);
 
-		// originalDbType='integer' → mapToPgBaseType('integer') → int4
-		expect(sql).toContain('int4[]');
+		expect(sql).toContain(
+			'unnest(CAST($3 AS integer[])) AS enclosing_symbol_id',
+		);
 		expect(sql).not.toContain('text[]');
 	});
 
@@ -294,7 +288,7 @@ describe('BATCH-INSERT-NULLABLE-INT: schema-driven int4[] for nullable integer c
 		);
 
 		expect(result.sql).toBe(
-			'INSERT INTO flags (bits) SELECT unnest(CAST($1 AS bit varying[])) AS bits',
+			'INSERT INTO flags (bits) SELECT unnest(CAST($1 AS pg_catalog.bit[])) AS bits',
 		);
 		expect(result.parameters).toEqual([['10101010', '11110000']]);
 		expect(result.columnMetadata?.size).toBe(0);

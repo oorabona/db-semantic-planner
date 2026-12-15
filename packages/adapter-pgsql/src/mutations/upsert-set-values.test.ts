@@ -159,7 +159,7 @@ describe('#914 physical names, casts and exported compiler', () => {
 				.onConflictConstraint('pk_priceTiers')
 				.doUpdate({ quantityRange: param('[2,4)') })
 				.dump(),
-			'INSERT INTO tenant.price_tiers (id) VALUES ($1) ON CONFLICT ON CONSTRAINT pk_price_tiers DO UPDATE SET quantity_range = CAST($2 AS int4range)',
+			'INSERT INTO tenant.price_tiers (id) VALUES ($1) ON CONFLICT ON CONSTRAINT pk_price_tiers DO UPDATE SET quantity_range = $2',
 			[1, '[2,4)'],
 		);
 	});
@@ -177,7 +177,7 @@ describe('#914 physical names, casts and exported compiler', () => {
 					set: { n: param('[2,4)') },
 				},
 			}),
-			'INSERT INTO t (id, n) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET n = CAST($3 AS int4range)',
+			'INSERT INTO t (id, n) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET n = $3',
 			[1, '[1,3)', '[2,4)'],
 		);
 	});

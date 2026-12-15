@@ -100,7 +100,7 @@ describe('ColumnRef in WHERE: the ref keeps its table', () => {
 			() => inSubquery(files.id, subquery('symbols').select('file_id')),
 			'file.id = ANY (SELECT symbols_subq_1.file_id FROM symbols AS symbols_subq_1)',
 		],
-		['any', () => any(files.id, [1]), 'file.id = ANY (CAST($1 AS int4[]))'],
+		['any', () => any(files.id, [1]), 'file.id = ANY ($1)'],
 		['isNull', () => isNull(files.path), 'file.path IS NULL'],
 		['isNotNull', () => isNotNull(files.path), 'file.path IS NOT NULL'],
 		['neq', () => neq(files.id, 1), 'file.id <> $1'],
@@ -432,7 +432,7 @@ describe('A relation-path ref at the top level or as data keeps its #991 reading
 			.where(exists('parent', { where: eq('data', leaf) }))
 			.dump();
 		expect(plain.sql).toBe(
-			'SELECT nodes.* FROM nodes WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes.parent_id = nodes_exists_0.id AND nodes_exists_0.data = CAST($1 AS jsonb))',
+			'SELECT nodes.* FROM nodes WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes.parent_id = nodes_exists_0.id AND nodes_exists_0.data = $1)',
 		);
 		expect(plain.params).toEqual([
 			{
@@ -592,7 +592,7 @@ describe('Typed quantifiers and callback refs (#991, #1014)', () => {
 		[
 			'any',
 			(c: typeof nodes) => any(c.label!, ['a']),
-			'SELECT nodes.* FROM nodes WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes.id = nodes_exists_0.parent_id AND EXISTS (SELECT 1 FROM nodes AS nodes_exists_1 WHERE nodes_exists_0.parent_id = nodes_exists_1.id AND nodes_exists_0.label = ANY (CAST($1 AS text[]))))',
+			'SELECT nodes.* FROM nodes WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes.id = nodes_exists_0.parent_id AND EXISTS (SELECT 1 FROM nodes AS nodes_exists_1 WHERE nodes_exists_0.parent_id = nodes_exists_1.id AND nodes_exists_0.label = ANY ($1)))',
 			[['a']],
 		],
 		[
@@ -1060,7 +1060,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 	const cte = (query: unknown) =>
 		d
 			.withCte('recent')
-			.fromUnnest({ id: [1, 2] })
+			.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 			.query(query as never);
 	const aggBody = (filter: unknown) =>
 		new SE({
@@ -1369,7 +1369,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 		expectDump(
 			() =>
 				cte(d.select('posts').where(eq('id', lb(eq(posts.author.email, 'x'))))),
-			'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT posts.* FROM posts WHERE posts.id = (SELECT recent.id FROM recent WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts.author_id = users_exists_0.id AND users_exists_0.email = $2) LIMIT 1)',
+			'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.* FROM posts WHERE posts.id = (SELECT recent.id FROM recent WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts.author_id = users_exists_0.id AND users_exists_0.email = $2) LIMIT 1)',
 			[[1, 2], 'x'],
 		);
 	});
@@ -1384,7 +1384,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 							eq('id', lb(some(posts.replies, (k: Any) => eq(k.body, 'x')))),
 						),
 				),
-			'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT posts.* FROM posts WHERE posts.id = (SELECT recent.id FROM recent WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts.id = comments_exists_0.post_id AND comments_exists_0.body = $2) LIMIT 1)',
+			'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.* FROM posts WHERE posts.id = (SELECT recent.id FROM recent WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts.id = comments_exists_0.post_id AND comments_exists_0.body = $2) LIMIT 1)',
 			[[1, 2], 'x'],
 		);
 	});
@@ -1399,7 +1399,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 							some(users.writings, (p: Any) => eq('id', lb(eq(p.title, 'x')))),
 						),
 				),
-			'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND posts_exists_0.id = (SELECT recent.id FROM recent WHERE posts_exists_0.title = $2 LIMIT 1))',
+			'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND posts_exists_0.id = (SELECT recent.id FROM recent WHERE posts_exists_0.title = $2 LIMIT 1))',
 			[[1, 2], 'x'],
 		);
 	});
@@ -1422,7 +1422,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 							.as('c'),
 					]),
 				),
-			'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT CASE WHEN EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND (SELECT recent.id FROM recent WHERE recent.id = $2 LIMIT 1) > $3 AND posts_exists_0.published = $4) THEN 1 ELSE 0 END AS c FROM users',
+			'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT CASE WHEN EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND (SELECT recent.id FROM recent WHERE recent.id = $2 LIMIT 1) > $3 AND posts_exists_0.published = $4) THEN 1 ELSE 0 END AS c FROM users',
 			[[1, 2], 1, 0, true],
 		);
 	});
@@ -1432,7 +1432,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 			() =>
 				d
 					.withCte('recent')
-					.fromUnnest({ id: [1, 2] })
+					.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 					.query(
 						d
 							.select('posts')
@@ -1444,7 +1444,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 								),
 							),
 					),
-			'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT posts.* FROM posts WHERE EXISTS (SELECT recent_sq.id FROM recent AS recent_sq WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts.author_id = users_exists_0.id AND users_exists_0.email = $2))',
+			'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.* FROM posts WHERE EXISTS (SELECT recent_sq.id FROM recent AS recent_sq WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts.author_id = users_exists_0.id AND users_exists_0.email = $2))',
 			[[1, 2], 'x'],
 		);
 	});
@@ -2075,7 +2075,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 				pathRef: true,
 				pathTable: 'nodes',
 			},
-			'SELECT nodes.* FROM nodes WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes.parent_id = nodes_exists_0.id AND nodes_exists_0.label = ANY (CAST($1 AS text[])))',
+			'SELECT nodes.* FROM nodes WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes.parent_id = nodes_exists_0.id AND nodes_exists_0.label = ANY ($1))',
 			[['x']],
 		],
 		[
@@ -2187,7 +2187,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 			() =>
 				b
 					.withCte('recent')
-					.fromUnnest({ id: [1] })
+					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.query(
 						b.select('nodes').columns([
 							caseWhen(
@@ -2201,7 +2201,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 								.as('c'),
 						]),
 					),
-			'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT CASE WHEN EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes.id = nodes_exists_0.parent_id AND nodes_exists_0.label = $2) AND nodes.id = (SELECT recent.id FROM recent LIMIT 1) THEN 1 ELSE 0 END AS c FROM nodes',
+			'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT CASE WHEN EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes.id = nodes_exists_0.parent_id AND nodes_exists_0.label = $2) AND nodes.id = (SELECT recent.id FROM recent LIMIT 1) THEN 1 ELSE 0 END AS c FROM nodes',
 			[[1], 'x'],
 		);
 	});
@@ -2434,15 +2434,15 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 	])('AC8 / body-leaf (%s)', (name, build) => {
 		const expected: Record<string, { sql: string; params: unknown[] }> = {
 			L1: {
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT posts.id, (SELECT CASE WHEN EXISTS (SELECT 1 FROM users AS users_exists_1 WHERE posts.author_id = users_exists_1.id AND users_exists_1.email = $2) THEN 1 ELSE 0 END AS c FROM recent WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts.author_id = users_exists_0.id AND users_exists_0.email = $3) LIMIT 1) AS v FROM posts',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.id, (SELECT CASE WHEN EXISTS (SELECT 1 FROM users AS users_exists_1 WHERE posts.author_id = users_exists_1.id AND users_exists_1.email = $2) THEN 1 ELSE 0 END AS c FROM recent WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts.author_id = users_exists_0.id AND users_exists_0.email = $3) LIMIT 1) AS v FROM posts',
 				params: [[1, 2], 'x', 'x'],
 			},
 			L2: {
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT CASE WHEN (SELECT CASE WHEN EXISTS (SELECT 1 FROM users AS users_exists_1 WHERE posts.author_id = users_exists_1.id AND users_exists_1.email = $2) THEN 1 ELSE 0 END AS c FROM recent WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts.author_id = users_exists_0.id AND users_exists_0.email = $3) LIMIT 1) > $4 THEN 1 ELSE 0 END AS c FROM posts',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT CASE WHEN (SELECT CASE WHEN EXISTS (SELECT 1 FROM users AS users_exists_1 WHERE posts.author_id = users_exists_1.id AND users_exists_1.email = $2) THEN 1 ELSE 0 END AS c FROM recent WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts.author_id = users_exists_0.id AND users_exists_0.email = $3) LIMIT 1) > $4 THEN 1 ELSE 0 END AS c FROM posts',
 				params: [[1, 2], 'x', 'x', 0],
 			},
 			L3: {
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT posts.* FROM posts GROUP BY posts.id HAVING (SELECT CASE WHEN EXISTS (SELECT 1 FROM users AS users_exists_1 WHERE posts.author_id = users_exists_1.id AND users_exists_1.email = $2) THEN 1 ELSE 0 END AS c FROM recent WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts.author_id = users_exists_0.id AND users_exists_0.email = $3) LIMIT 1) > $4',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.* FROM posts GROUP BY posts.id HAVING (SELECT CASE WHEN EXISTS (SELECT 1 FROM users AS users_exists_1 WHERE posts.author_id = users_exists_1.id AND users_exists_1.email = $2) THEN 1 ELSE 0 END AS c FROM recent WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts.author_id = users_exists_0.id AND users_exists_0.email = $3) LIMIT 1) > $4',
 				params: [[1, 2], 'x', 'x', 0],
 			},
 		};
@@ -2456,7 +2456,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 			() =>
 				d
 					.withCte('recent')
-					.fromUnnest({ id: [1, 2] })
+					.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 					.query(
 						d.select('posts').columns([
 							'id',
@@ -2472,7 +2472,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 							}).asExpr('v'),
 						]),
 					),
-			'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT posts.id, (SELECT 1 AS c FROM recent WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts.author_id = users_exists_0.id AND users_exists_0.email = $2) LIMIT 1) AS v FROM posts',
+			'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.id, (SELECT 1 AS c FROM recent WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts.author_id = users_exists_0.id AND users_exists_0.email = $2) LIMIT 1) AS v FROM posts',
 			[[1, 2], 'x'],
 		);
 	});
@@ -2482,7 +2482,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 			() =>
 				b
 					.withCte('recent')
-					.fromUnnest({ id: [1] })
+					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.query(
 						b.select('nodes').columns([
 							caseWhen(
@@ -2493,7 +2493,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 								.as('c'),
 						]),
 					),
-			'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT CASE WHEN EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes.parent_id = nodes_exists_0.id AND nodes_exists_0.label = $2) AND nodes.id = (SELECT recent.id FROM recent LIMIT 1) THEN 1 ELSE 0 END AS c FROM nodes',
+			'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT CASE WHEN EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes.parent_id = nodes_exists_0.id AND nodes_exists_0.label = $2) AND nodes.id = (SELECT recent.id FROM recent LIMIT 1) THEN 1 ELSE 0 END AS c FROM nodes',
 			[[1], 'x'],
 		);
 	});
@@ -2503,7 +2503,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 			dumpOf(() =>
 				b
 					.withCte('recent')
-					.fromUnnest({ id: [1] })
+					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.query(
 						b.select('nodes').columns([
 							caseWhen(and(eq(saved.label, 'x'), eq('id', local())), literal(1))
@@ -2524,7 +2524,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 			() =>
 				b
 					.withCte('recent')
-					.fromUnnest({ id: [1] })
+					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.query(
 						b.select('nodes').columns([
 							caseWhen(
@@ -2540,7 +2540,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 								.as('c'),
 						]),
 					),
-			'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT CASE WHEN EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes.id = nodes_exists_0.parent_id AND EXISTS (SELECT 1 FROM nodes AS nodes_exists_1 WHERE nodes_exists_0.parent_id = nodes_exists_1.id AND nodes_exists_0.label = $2)) AND nodes.id = (SELECT recent.id FROM recent LIMIT 1) THEN 1 ELSE 0 END AS c FROM nodes',
+			'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT CASE WHEN EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes.id = nodes_exists_0.parent_id AND EXISTS (SELECT 1 FROM nodes AS nodes_exists_1 WHERE nodes_exists_0.parent_id = nodes_exists_1.id AND nodes_exists_0.label = $2)) AND nodes.id = (SELECT recent.id FROM recent LIMIT 1) THEN 1 ELSE 0 END AS c FROM nodes',
 			[[1], 'x'],
 		);
 	});
@@ -2563,7 +2563,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 							.as('c'),
 					]),
 				),
-			'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT CASE WHEN (SELECT recent.id FROM recent WHERE recent.id = $2 LIMIT 1) > $3 AND EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND posts_exists_0.published = $4) THEN 1 ELSE 0 END AS c FROM users',
+			'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT CASE WHEN (SELECT recent.id FROM recent WHERE recent.id = $2 LIMIT 1) > $3 AND EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND posts_exists_0.published = $4) THEN 1 ELSE 0 END AS c FROM users',
 			[[1, 2], 1, 0, true],
 		);
 	});
@@ -2581,7 +2581,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 							.as('c'),
 					]),
 				),
-			'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT CASE WHEN (SELECT recent.id FROM recent WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts.id = comments_exists_0.post_id AND comments_exists_0.body = $2) LIMIT 1) > $3 THEN 1 ELSE 0 END AS c FROM posts',
+			'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT CASE WHEN (SELECT recent.id FROM recent WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts.id = comments_exists_0.post_id AND comments_exists_0.body = $2) LIMIT 1) > $3 THEN 1 ELSE 0 END AS c FROM posts',
 			[[1, 2], 'x', 0],
 		);
 	});

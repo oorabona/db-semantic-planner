@@ -1429,7 +1429,7 @@ roomBookings | where bookingPeriod overlaps [2024-01-16,2024-01-20)
 ```sql
 SELECT room_bookings.*
 FROM ch4_scheduling.room_bookings
-WHERE room_bookings.booking_period && CAST($1 AS daterange)
+WHERE room_bookings.booking_period && $1
 -- params: ["[2024-01-16,2024-01-20)"]
 ```
 </details>
@@ -1456,7 +1456,7 @@ roomBookings | where bookingPeriod containedBy [2024-01-01,2024-02-01)
 ```sql
 SELECT room_bookings.*
 FROM ch4_scheduling.room_bookings
-WHERE room_bookings.booking_period <@ CAST($1 AS daterange)
+WHERE room_bookings.booking_period <@ $1
 -- params: ["[2024-01-01,2024-02-01)"]
 ```
 </details>
@@ -1485,7 +1485,8 @@ priceTiers | where quantityRange contains 25
 ```sql
 SELECT price_tiers.*
 FROM ch4_scheduling.price_tiers
-WHERE price_tiers.quantity_range @> CAST($1 AS integer)
+WHERE CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(price_tiers.quantity_range)], $1) IS NULL
+           ELSE price_tiers.quantity_range @> $1 END
 -- params: [25]
 ```
 </details>

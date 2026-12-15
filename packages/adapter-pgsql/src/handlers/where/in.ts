@@ -17,25 +17,27 @@ import {
 	guardInferredArrayValue,
 	isKnownNativeArrayType,
 } from '../../column-array-null-guard.js';
-import { createParamRef, createTypeCastParamRef } from '../../param-ref.js';
+import { createParamRef } from '../../param-ref.js';
 import { commonTableExpression } from '../../statement-ast.js';
 import type { CompilerState } from '../types.js';
+import {
+	type ComparisonParameterType,
+	comparisonParameter,
+} from './comparison.js';
 
-function checkedArrayOperand(
+export function checkedArrayOperand(
 	columnNode: Node,
 	values: unknown[],
 	paramNode: Node,
 	operator: '=' | '<>',
 	kind: 'AEXPR_OP_ANY' | 'AEXPR_OP_ALL',
+	operation = 'inArray',
 ): Node {
-	const guard = guardColumnArrayNulls([values], [paramNode], () => 'inArray');
+	const guard = guardColumnArrayNulls([values], [paramNode], () => operation);
 	if (guard === undefined) return paramNode;
-	const paramRef =
-		'TypeCast' in paramNode ? (paramNode.TypeCast.arg ?? paramNode) : paramNode;
 	const typeWitness =
-		'TypeCast' in paramNode
-			? undefined
-			: commonTableExpression(
+		'ParamRef' in paramNode
+			? commonTableExpression(
 					'bound_array_type',
 					selectStmt({
 						targetList: [
@@ -44,12 +46,13 @@ function checkedArrayOperand(
 									kind,
 									name: [{ String: { sval: operator } }],
 									lexpr: columnNode,
-									rexpr: paramRef,
+									rexpr: paramNode,
 								},
 							}),
 						],
 					}),
-				);
+				)
+			: undefined;
 	const subquery: Node = {
 		SubLink: {
 			subLinkType: 'EXPR_SUBLINK',
@@ -70,68 +73,6 @@ function checkedArrayOperand(
 				},
 			}
 		: coalesceExpr([subquery, nullConstNode()]);
-}
-
-/**
- * Create IN expression using = ANY($N)
- * Uses AEXPR_OP_ANY to avoid pg-deparse quoting "any" as an identifier
- */
-function createInExpr(
-	columnNode: Node,
-	state: CompilerState,
-	values: unknown[],
-	columnType?: string,
-): Node {
-	state.paramIndex++;
-	state.parameters.push(values);
-	const paramNode = columnType
-		? createTypeCastParamRef(state.paramIndex, columnType, true)
-		: createParamRef(state.paramIndex);
-	return {
-		A_Expr: {
-			kind: 'AEXPR_OP_ANY',
-			name: [{ String: { sval: '=' } }],
-			lexpr: columnNode,
-			rexpr: checkedArrayOperand(
-				columnNode,
-				values,
-				paramNode,
-				'=',
-				'AEXPR_OP_ANY',
-			),
-		},
-	};
-}
-
-/**
- * Create NOT IN expression using <> ALL($N)
- * Uses AEXPR_OP_ALL to avoid pg-deparse quoting "all" as an identifier
- */
-function createNotInExpr(
-	columnNode: Node,
-	state: CompilerState,
-	values: unknown[],
-	columnType?: string,
-): Node {
-	state.paramIndex++;
-	state.parameters.push(values);
-	const paramNode = columnType
-		? createTypeCastParamRef(state.paramIndex, columnType, true)
-		: createParamRef(state.paramIndex);
-	return {
-		A_Expr: {
-			kind: 'AEXPR_OP_ALL',
-			name: [{ String: { sval: '<>' } }],
-			lexpr: columnNode,
-			rexpr: checkedArrayOperand(
-				columnNode,
-				values,
-				paramNode,
-				'<>',
-				'AEXPR_OP_ALL',
-			),
-		},
-	};
 }
 
 /**
@@ -171,11 +112,22 @@ export function compileInValues(
 	negated: boolean,
 	columnType: string | undefined,
 	supportsArrays: boolean,
+	type?: ComparisonParameterType,
 ): Node {
 	if (!values.length) return booleanConstNode(negated);
 	if (!supportsArrays)
 		return createLiteralInListExpr(column, state, values, negated, columnType);
-	return negated
-		? createNotInExpr(column, state, values, columnType)
-		: createInExpr(column, state, values, columnType);
+	const index = ++state.paramIndex;
+	state.parameters.push(values);
+	const param = comparisonParameter(column, index, type, true);
+	const operator = negated ? '<>' : '=';
+	const kind = negated ? 'AEXPR_OP_ALL' : 'AEXPR_OP_ANY';
+	return {
+		A_Expr: {
+			kind,
+			name: [{ String: { sval: operator } }],
+			lexpr: column,
+			rexpr: checkedArrayOperand(column, values, param, operator, kind),
+		},
+	};
 }

@@ -233,8 +233,7 @@ describe('FR-3: batchValues()', () => {
 			.join(batch, { on: onCond, type: 'inner' })
 			.dump();
 		const sql = ws(dump.sql);
-		// Type-faithfulness fix: explicit 'integer' is preserved as-is (not normalized
-		// to 'int4' by mapToPgBaseType). PostgreSQL accepts both 'integer[]' and 'int4[]'.
+		// The join preserves the caller's 'integer' spelling.
 		expect(sql).toContain(
 			'JOIN (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS integer[])) AS callee_id) AS batch',
 		);
@@ -721,11 +720,6 @@ describe('batchValues() exact CAST SQL for array types (DEFECT-2 fix)', () => {
 	});
 
 	it('T-ARR-3: "numeric(10,2)" compiles to CAST($N AS numeric(10,2)[]) — explicit type preserved faithfully', () => {
-		// FIX (type-faithfulness): an explicit caller-provided type must be preserved
-		// as-is — NOT routed through mapToPgBaseType which normalised numeric→float8,
-		// losing decimal precision and changing comparison/update semantics.
-		// T-ARR-3 previously asserted CAST($1 AS float8[]) — that locked the
-		// precision-losing bug.  The correct production behavior is numeric(10,2)[].
 		const orm = buildOrm();
 		const batch = batchValues([[1.5, 2.5]], ['v'], ['numeric(10,2)'], {
 			alias: 'src',
@@ -790,8 +784,6 @@ describe('batchValues() exact CAST SQL for array types (DEFECT-2 fix)', () => {
 
 describe('batchValues() explicit type faithfulness (type-faithfulness fix)', () => {
 	it('T-FAITH-1: explicit "numeric(10,2)" → CAST($N AS numeric(10,2)[]) not float8[]', () => {
-		// Explicit caller types must NOT pass through mapToPgBaseType normalization.
-		// numeric(10,2) → float8 was the precision-losing bug this fix addresses.
 		const orm = buildOrm();
 		const batch = batchValues([[1.5, 2.5]], ['amount'], ['numeric(10,2)'], {
 			alias: 'src',
@@ -859,19 +851,11 @@ describe('batchValues() explicit type faithfulness (type-faithfulness fix)', () 
 		expect(sql).not.toContain('timestamptz[]');
 	});
 
-	it('T-FAITH-6: NO explicit type (inferred from string sample) → CAST($N AS text[]) — regression lock', () => {
-		// When no type is provided, inference from sample value must still work.
-		// This is the regression lock for the inferred-type path.
+	it('T-FAITH-6: emits a declared text array', () => {
 		const orm = buildOrm();
-		// batchValues() requires a types array of same length as data/columns,
-		// so we use a schema-only ORM with a text column to verify inference.
-		// Use a string sample value → should infer text[].
-		const batch = batchValues(
-			[['a', 'b', 'c']],
-			['tag'],
-			['text'], // explicit text — simplest way to lock inferred-text behavior
-			{ alias: 'src' },
-		);
+		const batch = batchValues([['a', 'b', 'c']], ['tag'], ['text'], {
+			alias: 'src',
+		});
 		const dump = (orm as any).from(batch).dump();
 		const sql = ws(dump.sql);
 		expect(sql).toContain('CAST($1 AS text[])');

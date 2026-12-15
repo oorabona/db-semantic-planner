@@ -17,12 +17,14 @@ import { compileResolvedCondition } from './resolved-condition-compiler.js';
  * @internal
  */
 
+import { InvalidOperationError } from '@dbsp/core';
 import type {
 	CompiledQuery,
 	CompileOptions,
 	CteQueryIntent,
 	ExpressionIntent,
 	ModelIR,
+	OutputDescriptor,
 	PlanReport,
 	QueryIntent,
 	RawCteIntent,
@@ -39,7 +41,6 @@ import {
 } from './adapter-compiler-select.js';
 import {
 	binaryExpr,
-	funcCall,
 	integerNode,
 	sqlColumnRef,
 	stringNode,
@@ -54,11 +55,19 @@ import {
 } from './binding-registry.js';
 import { guardColumnArrayNulls } from './column-array-null-guard.js';
 import { buildCustomFnFilter } from './compiler.js';
-import { inferPgArrayType, stripArraySuffix } from './compiler-utils.js';
+import { requireParameterType, stripArraySuffix } from './compiler-utils.js';
+import {
+	nonCommaDelimiterType,
+	serialTransportType,
+	validateDbType,
+} from './db-type.js';
 import { deparseQuoted } from './deparse.js';
 import type { CompilerContext } from './handlers/index.js';
 import { createCompilerState } from './handlers/index.js';
-import { serialiseJsonArray } from './json-array-cells.js';
+import {
+	isCatalogJsonTypeName,
+	serialiseJsonArray,
+} from './json-array-cells.js';
 import { createParamRef, createTypeCastParamRef } from './param-ref.js';
 import {
 	finalizeEnvelope,
@@ -89,6 +98,7 @@ import {
 	shiftParameters,
 	withLeadingCtes,
 } from './statement-ast.js';
+import { unnestRange } from './unnest-range.js';
 import { validateIdentifier } from './validate.js';
 
 type CteProjectionRegistry = ReadonlyMap<string, ProjectionEnvelope>;
@@ -919,7 +929,7 @@ export function compileCteQueryEnvelope<T = unknown>(
 			// Unnest-backed CTE: its counter starts after the earlier CTEs' parameters
 			const beforeUnnestParamCount = state.parameters.length;
 			state.paramIndex = allCteParams.length;
-			const node = buildUnnestCte(cte, state);
+			const { node, declaredOutputs } = buildUnnestCte(cte, state);
 			const cteParams = state.parameters.slice(beforeUnnestParamCount);
 			allCteParams.push(...cteParams);
 			cteNodes.push(node);
@@ -928,6 +938,7 @@ export function compileCteQueryEnvelope<T = unknown>(
 				fromOutputDescriptors({
 					sql: deparseQuoted(node),
 					parameters: cteParams,
+					declaredOutputs,
 					columns: [
 						...Object.keys(cte.columns),
 						...(cte.indexColumn !== undefined ? [cte.indexColumn] : []),
@@ -1057,88 +1068,105 @@ export function compileCteQueryEnvelope<T = unknown>(
 function buildUnnestCte(
 	cte: UnnestCteIntent,
 	state: ReturnType<typeof createCompilerState>,
-): Node {
+): { node: Node; declaredOutputs: OutputDescriptor[] } {
 	const columns = Object.keys(cte.columns);
-	const nativeArrays: (readonly unknown[])[] = [];
-	const hasIndex = cte.indexColumn !== undefined;
-	const indexCol = cte.indexColumn ?? 'ordinality';
-
-	// Build unnest arguments: CAST($N AS type[]) for each column
-	const unnestArgs: Node[] = columns.map((col) => {
-		const colArray = cte.columns[col] as unknown[];
-		const sampleValue = colArray.find((v) => v !== null && v !== undefined);
-		const pgArrayType = inferPgArrayType(col, undefined, sampleValue);
-		const pgBaseType = stripArraySuffix(pgArrayType);
-
-		// A column inferred jsonb binds each JavaScript array cell as its JSON
-		// text, in a new array: the intent and the caller's arrays stay as
-		// they are, so a second compile infers the same type (#1130).
-		state.parameters.push(
-			pgBaseType === 'jsonb'
-				? Array.from({ length: colArray.length }, (_, index) => {
-						const cell = colArray[index];
-						return Array.isArray(cell)
-							? serialiseJsonArray(cell, col, 'fromUnnest')
-							: cell;
-					})
-				: colArray,
+	if (columns.length === 0)
+		throw new InvalidOperationError(
+			'withCte',
+			`fromUnnest CTE '${cte.name}' has no columns`,
 		);
+	const nativeArrays: (readonly unknown[])[] = [];
+	const inputs = columns.map((col) => {
+		const operation = `fromUnnest ${cte.name}`;
+		const type = requireParameterType(
+			operation,
+			col,
+			cte.types && Object.hasOwn(cte.types, col) ? cte.types[col] : undefined,
+		);
+		const element = stripArraySuffix(validateDbType(type)).trimEnd();
+		const pgBaseType = serialTransportType(element) ?? element;
+		const colArray = cte.columns[col];
+		if (!Array.isArray(colArray))
+			throw new Error(`${operation}: column '${col}' must be an array.`);
+		if (nonCommaDelimiterType(pgBaseType))
+			throw new Error(
+				`${operation}: column '${col}' uses a non-comma array delimiter. Use a typed SQL source with individual cells.`,
+			);
+		const json = isCatalogJsonTypeName(pgBaseType);
+		if (!json && colArray.some(Array.isArray))
+			throw new Error(
+				`${operation}: column '${col}' has an array cell. Use a JSON declaration for JSON cells or a typed SQL source for native array cells.`,
+			);
+		const values = json
+			? Array.from({ length: colArray.length }, (_, index) => {
+					const cell = colArray[index];
+					return Array.isArray(cell)
+						? serialiseJsonArray(cell, col, 'fromUnnest')
+						: cell;
+				})
+			: colArray;
+		state.parameters.push(values);
 		state.paramIndex++;
-		nativeArrays.push(state.parameters.at(-1) as readonly unknown[]);
-		return createTypeCastParamRef(state.paramIndex, pgBaseType, true);
+		nativeArrays.push(values);
+		return {
+			name: col,
+			array: createTypeCastParamRef(state.paramIndex, pgBaseType, true),
+			declaredType: pgBaseType,
+		};
 	});
 
-	// All column alias names: col1, col2, ...[, ordinality]
-	const allAliasNames = [...columns, ...(hasIndex ? ['ordinality'] : [])];
-
-	// FROM unnest(args...) [WITH ORDINALITY] AS t("col1", "col2"[, ordinality])
-	const rangeFunc: Node = {
-		RangeFunction: {
-			ordinality: hasIndex,
-			functions: [{ List: { items: [funcCall('unnest', unnestArgs)] } }],
-			alias: {
-				aliasname: 't',
-				colnames: allAliasNames.map((n) => stringNode(n)),
-			},
-		},
-	};
-
-	// SELECT targets: t."col1", t."col2"[, (t.ordinality - 1) AS "idx"]
+	let ordinal = 'ordinality';
+	for (let suffix = 1; Object.hasOwn(cte.columns, ordinal); suffix++)
+		ordinal = `dbsp_ordinal_${suffix}`;
 	const targets: Node[] = columns.map((col) => ({
 		ResTarget: {
 			val: sqlColumnRef(queryLocal(col), queryLocal('t')),
 			name: col,
 		},
 	}));
-	if (hasIndex) {
+	if (cte.indexColumn !== undefined) {
 		targets.push({
 			ResTarget: {
 				val: binaryExpr(
 					'-',
-					sqlColumnRef(queryLocal('ordinality'), queryLocal('t')),
+					sqlColumnRef(queryLocal(ordinal), queryLocal('t')),
 					integerNode(1),
 				),
-				name: indexCol,
+				name: cte.indexColumn,
 			},
 		});
 	}
 
 	const guard = guardColumnArrayNulls(
 		nativeArrays,
-		unnestArgs,
+		inputs.map(({ array }) => array),
 		() => `fromUnnest ${cte.name}`,
 	);
 	const cteSelectStmt: SelectStmt = {
 		targetList: targets,
-		fromClause: [rangeFunc],
-		...(guard !== undefined && { whereClause: guard }),
+		fromClause: [
+			unnestRange(
+				't',
+				inputs,
+				cte.indexColumn === undefined ? undefined : ordinal,
+				guard,
+				'series',
+			),
+		],
 	};
 
 	return {
-		CommonTableExpr: {
-			ctename: emittedBindName(queryLocal(cte.name)),
-			ctequery: { SelectStmt: cteSelectStmt },
+		node: {
+			CommonTableExpr: {
+				ctename: emittedBindName(queryLocal(cte.name)),
+				ctequery: { SelectStmt: cteSelectStmt },
+			},
 		},
+		declaredOutputs: inputs.map(({ name, declaredType }) => ({
+			outputKey: name,
+			source: { kind: 'expression', reason: 'fromUnnest output', declaredType },
+			shape: { kind: 'scalar', cardinality: 'one' },
+		})),
 	};
 }
 

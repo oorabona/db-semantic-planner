@@ -6,6 +6,7 @@
 
 import type { Node } from '@pgsql/types';
 import {
+	booleanConstNode,
 	distinctExpr,
 	eqExpr,
 	gtExpr,
@@ -13,8 +14,41 @@ import {
 	ltExpr,
 	lteExpr,
 	neExpr,
+	nullConstNode,
 } from '../../ast-helpers.js';
+import { createParamRef, createTypeCastParamRef } from '../../param-ref.js';
 import { escapeDiagnosticText } from '../../validate.js';
+
+export type ComparisonParameterType =
+	| { readonly cast: string }
+	| { readonly inferFromColumn: true };
+
+function deadBranchType(expression: Node, otherwise: Node): Node {
+	return {
+		CaseExpr: {
+			args: [
+				{ CaseWhen: { expr: booleanConstNode(false), result: expression } },
+			],
+			defresult: otherwise,
+		},
+	};
+}
+
+export function comparisonParameter(
+	column: Node,
+	index: number,
+	type?: ComparisonParameterType,
+	array = false,
+): Node {
+	if (type === undefined) return createParamRef(index);
+	if ('cast' in type) return createTypeCastParamRef(index, type.cast, array);
+	// CASE uses the domain's base when its other branch is unknown. Apply
+	// this to the element before forming an array so it cannot coerce a bind.
+	const context = array
+		? { A_ArrayExpr: { elements: [deadBranchType(column, nullConstNode())] } }
+		: column;
+	return deadBranchType(context, createParamRef(index));
+}
 
 /** The result type of an aggregate over an argument of the given type, when known. */
 export function aggregateResultPgType(

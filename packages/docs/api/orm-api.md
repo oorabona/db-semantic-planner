@@ -1464,19 +1464,19 @@ generateSeries(0, 50, 5)     // generate_series(0, 50, 5) — with step
 nextval('order_id_seq')      // nextval('order_id_seq')
 ```
 
-### Automatic Parameter Type Casting
+### PostgreSQL Parameter Types
 
-When the adapter has access to ModelIR column types (via `originalDbType` from introspection), it automatically adds explicit type casts to query parameters:
+PostgreSQL infers ordinary comparison and assignment types from context:
 
 ```sql
--- Without casting (ambiguous for nullable columns)
 WHERE enclosing_symbol_id = $1
-
--- With casting (explicit, no type inference errors)
-WHERE enclosing_symbol_id = CAST($1 AS integer)
 ```
 
-This is transparent — no code changes needed. The adapter resolves types from the schema and applies casts where needed.
+When a generated source such as `unnest` requires a type, the adapter uses the ModelIR or the caller's declaration. The compiler raises `MissingParameterTypeError` when a required column type is absent. Supply explicit types for `batchValues` and `fromUnnest`. A `fromUnnest` source requires at least one declared column. Empty column arrays produce zero rows. Use `cast()` to declare the type of an expression explicitly.
+
+A field comparison uses a concrete composite type when introspection identifies the addressed column as a composite or the schema author declares both `dbType: 'inventory.part_pair'` and `dbTypeKind: 'composite'`. `ANY`, `IN`, and `NOT IN` use the corresponding array type.
+
+An introspection result describes the table in its original schema. When `withSchema()` selects a table in a different schema using that model, PostgreSQL infers the type from that table's column. A schema declaration can identify an applicable composite type explicitly. PostgreSQL also types other comparisons, including domains and columns with only a custom type name. Use `cast()` to specify the parameter type in a comparison built with an expression operand.
 
 ## 9. Naming Conventions
 

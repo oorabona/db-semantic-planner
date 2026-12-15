@@ -2112,9 +2112,9 @@ describe('PgAdapter - Coverage Tests', () => {
 				table: 'events',
 				values: [{ id: 1, period: '[2024-01-01,2024-12-31]', title: 'Test' }],
 			} as any);
-			expect(result.sql).toContain('INSERT');
-			// Range type should be cast
-			expect(result.sql).toContain('daterange');
+			expect(result.sql).toBe(
+				'INSERT INTO events (id, period, title) VALUES ($1, $2, $3)',
+			);
 		});
 	});
 
@@ -2651,7 +2651,12 @@ describe('compile without a model', () => {
 					{
 						kind: 'cteQuery',
 						ctes: [
-							{ kind: 'unnestCte', name: 'recent', columns: { id: [1, 2] } },
+							{
+								kind: 'unnestCte',
+								name: 'recent',
+								columns: { id: [1, 2] },
+								types: { id: 'int4' },
+							},
 						],
 						query: { type: 'select', from: 'users', where: eq('score', 1) },
 					},
@@ -2781,10 +2786,10 @@ describe('compile without a model', () => {
 				() =>
 					orm
 						.withCte('recent')
-						.fromUnnest({ id: [1, 2] })
+						.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 						.query(orm.select('users').where(eq('score', 1)))
 						.dump(),
-				'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT users.* FROM users WHERE users.score = $2',
+				'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT users.* FROM users WHERE users.score = $2',
 			],
 			[
 				'recursive',

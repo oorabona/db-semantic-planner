@@ -48,7 +48,7 @@ function connectionlessCteQuery() {
 	const { orm } = createConnectionlessOrm();
 	return orm
 		.withCte('lookup_ids')
-		.fromUnnest({ id: [1] })
+		.fromUnnest({ id: [1] }, { id: 'int4' })
 		.query(orm.select('users'));
 }
 

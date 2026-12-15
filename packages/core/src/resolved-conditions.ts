@@ -1465,14 +1465,6 @@ export function resolveConditionContext(
 			bound: authored !== undefined,
 		};
 	};
-	const rangeParameter = (value: unknown): ResolvedParameter => {
-		const authored = parameter(value, 'range');
-		if (authored.bound) return authored;
-		if (typeof value === 'string' && /^\[.*,.*[)\]]$/.test(value))
-			return authored;
-		return { ...authored, cast: 'range-element' };
-	};
-
 	const listParameter = (
 		raw: unknown,
 		cast: 'any-array' | 'column-array',
@@ -1680,7 +1672,6 @@ export function resolveConditionContext(
 					kind: 'comparison',
 					left: leftOperand(),
 					operator: node.operator,
-					// A param() wrapper compared with an aggregate keeps the aggregate's cast.
 					right: rhs(node.value, node.jsonPath ? 'none' : 'column-db-type'),
 					...(node.jsonPath && {
 						jsonPath: node.jsonPath.map((v) => parameter(v)),
@@ -1729,10 +1720,18 @@ export function resolveConditionContext(
 					side === undefined || side === null
 						? parameter(null)
 						: rhs(side, 'none');
+				const operand = parameter(node.value);
 				return {
 					kind: 'range',
 					left: left(),
 					operator: node.operator,
+					operandRole:
+						node.operandRole ??
+						(Array.isArray(operand.value)
+							? 'array'
+							: node.operator === 'contains'
+								? 'element'
+								: 'range'),
 					value:
 						rangeValue !== undefined
 							? {
@@ -1746,11 +1745,7 @@ export function resolveConditionContext(
 										| '()'
 										| '(]',
 								}
-							: node.operator === 'between'
-								? parameter(node.value)
-								: mode?.include
-									? { ...rangeParameter(node.value), cast: 'none' }
-									: rangeParameter(node.value),
+							: operand,
 				};
 			}
 			case 'jsonContains':

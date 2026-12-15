@@ -282,7 +282,7 @@ describe('captured compiled parameters', () => {
 		expect(sentArray[4]).toStrictEqual(Uint8Array.of(5, 6));
 	});
 
-	it('reuses typed ANY templates only for the same null-position guard', async () => {
+	it('reuses inferred ANY templates only for the same null-position guard', async () => {
 		const { orm, pool, adapter } = captureReadFixture();
 		const read = (values: (number | null)[]) =>
 			orm.select('symbols').columns(['id']).where(any('id', values));
@@ -297,11 +297,11 @@ describe('captured compiled parameters', () => {
 		Reflect.deleteProperty(hole, '1');
 		const sparseHole = read(hole);
 		const plainSql =
-			'SELECT symbols.id FROM symbols WHERE symbols.id = ANY (CAST($1 AS int4[]))';
+			'SELECT symbols.id FROM symbols WHERE symbols.id = ANY ($1)';
 		const atTwo =
-			"SELECT symbols.id FROM symbols WHERE symbols.id = ANY (CAST((SELECT CAST($1 AS int4[]) WHERE CASE WHEN NOT ((CAST($1 AS int4[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('any: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS int4[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS int4[]))";
+			"SELECT symbols.id FROM symbols WHERE symbols.id = ANY (COALESCE((WITH bound_array_type AS (SELECT symbols.id = ANY ($1)) SELECT $1 WHERE CASE WHEN NOT (($1)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('any: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END), NULL))";
 		const atOne =
-			"SELECT symbols.id FROM symbols WHERE symbols.id = ANY (CAST((SELECT CAST($1 AS int4[]) WHERE CASE WHEN NOT ((CAST($1 AS int4[]))[1] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('any: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS int4[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS int4[]))";
+			"SELECT symbols.id FROM symbols WHERE symbols.id = ANY (COALESCE((WITH bound_array_type AS (SELECT symbols.id = ANY ($1)) SELECT $1 WHERE CASE WHEN NOT (($1)[1] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('any: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END), NULL))";
 		expect(plain.dump()).toMatchObject({ sql: plainSql, params: [[1, 2]] });
 		expect(sparse.dump()).toMatchObject({ sql: atTwo, params: [[1, null]] });
 		expect(moved.dump()).toMatchObject({ sql: atOne, params: [[null, 1]] });
@@ -442,7 +442,7 @@ describe('owned compiled reads', () => {
 	it('reuses the impact walk layer read', async () => {
 		const { orm, pool } = captureReadFixture();
 		const sql =
-			'SELECT DISTINCT calls.caller_id FROM calls JOIN files AS "callerFile" ON calls.caller_file_id = "callerFile".id WHERE calls.callee_id = ANY (CAST($1 AS int4[])) AND "callerFile".project_id = $2';
+			'SELECT DISTINCT calls.caller_id FROM calls JOIN files AS "callerFile" ON calls.caller_file_id = "callerFile".id WHERE calls.callee_id = ANY ($1) AND "callerFile".project_id = $2';
 		const result = (row: { caller_id: number }) =>
 			({ rows: [row], rowCount: 1 }) as unknown as Awaited<
 				ReturnType<Pool['query']>
@@ -550,7 +550,7 @@ describe('owned compiled reads', () => {
 		const variant = Object.assign([1], { kind: 'param', value: [2] });
 		await read(variant).all();
 		expect(pool.query).toHaveBeenLastCalledWith(
-			'SELECT files.id FROM files WHERE files.id = ANY (CAST($1 AS int4[]))',
+			'SELECT files.id FROM files WHERE files.id = ANY ($1)',
 			[[1]],
 		);
 		expect(read(variant).dump().meta?.compileCache).toEqual({
@@ -560,7 +560,7 @@ describe('owned compiled reads', () => {
 		const branded = brandValue([7], EXPRESSION_BRAND, true);
 		await read(branded).all();
 		expect(pool.query).toHaveBeenLastCalledWith(
-			'SELECT files.id FROM files WHERE files.id = ANY (CAST($1 AS int4[]))',
+			'SELECT files.id FROM files WHERE files.id = ANY ($1)',
 			[[7]],
 		);
 		expect(vi.mocked(pool.query).mock.lastCall?.[1]?.[0]).toStrictEqual(
@@ -1420,7 +1420,7 @@ describe('owned compiled reads', () => {
 		remaining();
 	});
 
-	it('keeps an untyped any cast fresh when a later value changes the cast', async () => {
+	it('reuses an inferred ANY template for different bound value types', async () => {
 		const db = schema({
 			things: {
 				id: { type: 'integer', primaryKey: true },
@@ -1442,19 +1442,16 @@ describe('owned compiled reads', () => {
 		const before = { ...stats };
 		await read(['a']).all();
 		await read(['b']).all();
-		expect(read(['c']).dump().meta?.compileCache).toEqual({
-			state: 'notReusable',
-			reason: 'refused',
-		});
+		expect(read(['c']).dump().meta?.compileCache).toEqual({ state: 'stored' });
 		const attempts = { ...stats };
 		await read([1, 2]).all();
 		expect(pool.query).toHaveBeenLastCalledWith(
-			'SELECT things.id FROM things WHERE things.code = ANY (CAST($1 AS int4[]))',
+			'SELECT things.id FROM things WHERE things.code = ANY ($1)',
 			[[1, 2]],
 		);
 		expect(attempts.templates - before.templates).toBe(1);
 		expect(stats.templates).toBe(attempts.templates);
-		expect(stats.hits).toBe(before.hits);
+		expect(stats.hits).toBeGreaterThan(before.hits);
 	});
 
 	it('always compiles a projection of 600 long columns under the default entry limit', async () => {
@@ -1656,7 +1653,7 @@ describe('owned compiled reads', () => {
 		await read(node, 3, 'jsx');
 		assertHit();
 		expect(pool.query).toHaveBeenLastCalledWith(
-			'SELECT calls.callee_id, caller.name AS name, calls.caller_file_id, "callerFile".project_id AS file_project_id, "callerFile".path AS file_path, calls.call_line, calls.edge_type FROM calls LEFT JOIN symbols AS caller ON calls.caller_id = caller.id JOIN files AS "callerFile" ON calls.caller_file_id = "callerFile".id WHERE calls.callee_id = ANY (CAST($1 AS int4[])) AND "callerFile".project_id = $2 AND (calls.reference_kind IS NULL OR calls.reference_kind <> $3) ORDER BY calls.callee_id ASC, "callerFile".path ASC, calls.call_line ASC',
+			'SELECT calls.callee_id, caller.name AS name, calls.caller_file_id, "callerFile".project_id AS file_project_id, "callerFile".path AS file_path, calls.call_line, calls.edge_type FROM calls LEFT JOIN symbols AS caller ON calls.caller_id = caller.id JOIN files AS "callerFile" ON calls.caller_file_id = "callerFile".id WHERE calls.callee_id = ANY ($1) AND "callerFile".project_id = $2 AND (calls.reference_kind IS NULL OR calls.reference_kind <> $3) ORDER BY calls.callee_id ASC, "callerFile".path ASC, calls.call_line ASC',
 			[[4, 6], 3, 'jsx'],
 		);
 		const call = vi.mocked(pool.query).mock.lastCall as unknown as [
@@ -2004,11 +2001,11 @@ describe('owned compiled reads', () => {
 			await read(3).all();
 			assertHit();
 			expect(pool.query).toHaveBeenLastCalledWith(
-				'SELECT files.id FROM files WHERE files.id = ANY (CAST($1 AS int4[]))',
+				'SELECT files.id FROM files WHERE files.id = ANY ($1)',
 				[[3]],
 			);
 			expect(read(4).limit(2).dump()).toMatchObject({
-				sql: 'SELECT files.id FROM files WHERE files.id = ANY (CAST($1 AS int4[])) LIMIT 2',
+				sql: 'SELECT files.id FROM files WHERE files.id = ANY ($1) LIMIT 2',
 				params: [[4]],
 			});
 			expect(replacement).not.toHaveBeenCalled();
@@ -3039,7 +3036,7 @@ describe('PgAdapter', () => {
 			expect(compiled.parameters).toBeDefined();
 		});
 
-		it('should emit type-cast for range columns in INSERT', () => {
+		it('uses target context for a range column in INSERT', () => {
 			const pool = createMockPool();
 			const model = schema({
 				priceTiers: { name: 'string', quantityRange: 'int4range' },
@@ -3054,12 +3051,13 @@ describe('PgAdapter', () => {
 
 			const compiled = adapter.compileInsert(intent);
 
-			// Should contain int4range type cast in SQL (CAST($N AS int4range))
-			expect(compiled.sql).toContain('int4range');
+			expect(compiled.sql).toBe(
+				'INSERT INTO "priceTiers" (name, "quantityRange") VALUES ($1, $2)',
+			);
 			expect(compiled.parameters).toEqual(['Tier 1', '[1,50)']);
 		});
 
-		it('should emit type-cast for range columns in UPDATE', () => {
+		it('uses target context for a range column in UPDATE', () => {
 			const pool = createMockPool();
 			const model = schema({
 				priceTiers: { name: 'string', quantityRange: 'int4range' },
@@ -3074,8 +3072,9 @@ describe('PgAdapter', () => {
 
 			const compiled = adapter.compileUpdate(intent);
 
-			// Should contain int4range type cast in SQL (CAST($N AS int4range))
-			expect(compiled.sql).toContain('int4range');
+			expect(compiled.sql).toBe(
+				'UPDATE "priceTiers" SET name = $1,"quantityRange" = $2',
+			);
 			expect(compiled.parameters).toEqual(['Updated Tier', '[10,100)']);
 		});
 	});

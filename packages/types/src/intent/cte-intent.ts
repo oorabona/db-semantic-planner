@@ -4,14 +4,15 @@ import type { QueryIntent } from './query-intent.js';
  * CTE backed by unnest() arrays, optionally with WITH ORDINALITY for 0-based indexing.
  *
  * Generates:
- *   SELECT t."col1", t."col2", (t.ordinality - 1) AS "idx"
- *   FROM unnest(CAST($1 AS type[]), CAST($2 AS type[])) WITH ORDINALITY AS t("col1", "col2", ordinality)
+ *   SELECT unnest(CAST($1 AS type[])) AS "col1", unnest(CAST($2 AS type[])) AS "col2"
  */
 export interface UnnestCteIntent {
 	readonly kind: 'unnestCte';
 	readonly name: string;
 	/** Column name → array of values. All arrays must have the same length. */
 	readonly columns: Record<string, readonly unknown[]>;
+	/** PostgreSQL element declarations keyed by the source columns. */
+	readonly types?: Readonly<Record<string, string>>;
 	/** Optional column name for the 0-based ordinality index. */
 	readonly indexColumn?: string;
 }

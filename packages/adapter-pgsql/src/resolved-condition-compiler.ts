@@ -1,3 +1,4 @@
+import { InvalidOperationError } from '@dbsp/core';
 import { escapeDiagnosticText, validateTypeName } from '@dbsp/core/internal';
 import type {
 	ResolvedColumnOperand,
@@ -39,13 +40,15 @@ import {
 	isKnownNativeArrayType,
 } from './column-array-null-guard.js';
 import { recordTemplateParameter } from './compiler-template.js';
-import { mapModelIRTypeToPgBase } from './compiler-utils.js';
 import {
 	arrayAssignmentBaseType,
 	dbTypeCastTarget,
 	isPgBuiltInTypeName,
+	normalizeIdentifierForComparison,
+	quoteTypeIdentifier,
 	renderColumnDbType,
 	splitDbType,
+	splitQualifiedIdentifier,
 	validateDbType,
 } from './db-type.js';
 import {
@@ -58,6 +61,8 @@ import type { CompilerContext, CompilerState } from './handlers/types.js';
 import { compileAny } from './handlers/where/any.js';
 import {
 	aggregateResultPgType,
+	type ComparisonParameterType,
+	comparisonParameter,
 	compileComparison,
 } from './handlers/where/comparison.js';
 import { compileInValues } from './handlers/where/in.js';
@@ -70,8 +75,9 @@ import {
 	resolveAddressedColumn,
 	resolveAddressedColumnMetadata,
 } from './handlers/where/utils.js';
+import { hasCatalogArrayTypeName } from './mutations/catalog-array-type-names.js';
 import { unwrapIssuedParamIntent } from './param-intent.js';
-import { createParamRef, createTypeCastParamRef } from './param-ref.js';
+import { createParamRef } from './param-ref.js';
 import { renumberParamRefsInAst } from './param-renumber.js';
 import { queryLocal, resolveDeclaredIdentifier } from './sql-identifier.js';
 import { validateIdentifier } from './validate.js';
@@ -276,6 +282,99 @@ function columnType(
 		: dbTypeCastTarget(type);
 }
 
+/** Use concrete casts only for an exact, proven composite declaration. */
+function comparisonType(
+	operand: ResolvedLeftOperand,
+	ctx: CompilerContext,
+	state: CompilerState,
+): ComparisonParameterType | undefined {
+	if (operand.kind === 'aggregate') return undefined;
+	const { binding, identifier } = address(operand, ctx);
+	const output =
+		binding.outputs?.get(identifier) ??
+		binding.outputsByLogicalKey?.get(operand.column);
+	const source = output?.source;
+	const col =
+		source?.kind === 'modelColumn'
+			? resolveAddressedColumnMetadata(source.table, source.column, ctx, state)
+			: output === undefined && operand.range.source === 'declared'
+				? resolveAddressedColumnMetadata(
+						binding.logicalTable,
+						operand.column,
+						ctx,
+						state,
+					)
+				: undefined;
+	const declared =
+		source?.kind === 'expression' && source.declaredType !== undefined
+			? source.declaredType
+			: col?.originalPgCatalogTypeName
+				? `pg_catalog.${quoteTypeIdentifier(col.originalPgCatalogTypeName)}`
+				: col?.originalDbType
+					? renderColumnDbType(col, ctx.schema, { qualifyTargetPublic: true })
+					: undefined;
+	const provenComposite = col?.originalDbTypeKind === 'composite';
+	if (declared === undefined && !provenComposite) return undefined;
+	const { base, isArray, modifier } = splitDbType(declared ?? '');
+	const qualified = splitQualifiedIdentifier(base);
+	const schema =
+		qualified && normalizeIdentifierForComparison(qualified.schema);
+	const name = normalizeIdentifierForComparison(qualified?.name ?? base);
+	const builtin =
+		isPgBuiltInTypeName(base) ||
+		(schema === 'pg_catalog' &&
+			name === name.toLowerCase() &&
+			(isPgBuiltInTypeName(name) || hasCatalogArrayTypeName(name)));
+	if (provenComposite) {
+		if (!declared || !qualified || isArray || modifier !== undefined || builtin)
+			throw invalidCompositeDeclaration(operand.column);
+		try {
+			validateDbType(declared);
+		} catch {
+			throw invalidCompositeDeclaration(operand.column);
+		}
+		// The catalog observation describes the original physical column.
+		// A reused model can describe a different table in the current schema.
+		if (
+			col.originalCompositeColumnSchema === undefined ||
+			col.originalCompositeColumnSchema === ctx.schema
+		)
+			return { cast: base };
+	}
+	if (isArray || col?.type === 'uuid' || builtin) return undefined;
+	const enumType = ctx.model?.enums?.get(name);
+	const originalSchema = col?.originalDbTypeSchema ?? (schema || undefined);
+	if (enumType !== undefined && enumType.schema === originalSchema)
+		return undefined;
+	return { inferFromColumn: true };
+}
+
+function invalidCompositeDeclaration(column: string): InvalidOperationError {
+	return new InvalidOperationError(
+		'comparison',
+		`column '${column}' declares a composite without a qualified scalar dbType`,
+	);
+}
+
+function comparisonParamRef(
+	param: Node,
+	value: unknown,
+	left: ResolvedLeftOperand | undefined,
+	ctx: CompilerContext,
+	state: CompilerState,
+): Node {
+	if (left === undefined || !('ParamRef' in param)) return param;
+	const type = comparisonType(left, ctx, state);
+	const nativeArrayType = Array.isArray(value)
+		? leftType(left, ctx, state)
+		: undefined;
+	if (nativeArrayType !== undefined && isKnownNativeArrayType(nativeArrayType))
+		return guardInferredArrayValue(value, param, nativeArrayType, 'comparison');
+	return type === undefined || left.kind === 'aggregate'
+		? param
+		: comparisonParameter(column(left, ctx), param.ParamRef.number!, type);
+}
+
 function resolvedKnownArrayType(
 	expr: ResolvedExpression,
 	ctx: CompilerContext,
@@ -397,29 +496,13 @@ function parameter(
 	left?: ResolvedLeftOperand,
 	force = false,
 ): Node {
-	const nativeArrayType =
-		left !== undefined && Array.isArray(p.value)
-			? leftType(left, ctx, state)
-			: undefined;
-	const type =
-		left && (p.cast === 'column-db-type' || p.cast === 'column-array')
-			? (nativeArrayType ?? leftType(left, ctx, state))
-			: undefined;
 	// A resolved parameter's value is data: no parameter syntax is read in it.
 	if (!p.bound && !force && (p.value === null || p.value === undefined))
 		return nullConstNode();
 	const index = ++state.paramIndex;
 	recordTemplateParameter(p.value, state.parameters.length);
 	state.parameters.push(p.value);
-	const param = type
-		? createTypeCastParamRef(index, type)
-		: createParamRef(index);
-	if (type !== undefined && isKnownNativeArrayType(type))
-		return guardTypedArrayValue(p.value, param, 'comparison');
-	return nativeArrayType !== undefined &&
-		isKnownNativeArrayType(nativeArrayType)
-		? guardInferredArrayValue(p.value, param, nativeArrayType, 'comparison')
-		: param;
+	return comparisonParamRef(createParamRef(index), p.value, left, ctx, state);
 }
 function rhs(
 	value: ResolvedRhs,
@@ -430,22 +513,9 @@ function rhs(
 	if ('range' in value && 'column' in value) return column(value, ctx);
 	if (value.kind === 'parameter' && 'cast' in value)
 		return parameter(value, ctx, state, left);
-	const nativeArrayType =
-		value.kind === 'parameter' &&
-		Array.isArray(value.value) &&
-		left !== undefined
-			? leftType(left, ctx, state)
-			: undefined;
 	const compiled = compileResolvedExpressionUnchecked(value, ctx, state);
-	return value.kind === 'parameter' &&
-		nativeArrayType !== undefined &&
-		isKnownNativeArrayType(nativeArrayType)
-		? guardInferredArrayValue(
-				value.value,
-				compiled,
-				nativeArrayType,
-				'comparison',
-			)
+	return value.kind === 'parameter'
+		? comparisonParamRef(compiled, value.value, left, ctx, state)
 		: compiled;
 }
 function comparison(
@@ -466,11 +536,7 @@ function comparison(
 		if (nullResult) return nullResult;
 	}
 	if (operator === 'like' || operator === 'ilike')
-		return compileLike(
-			left,
-			rhs(right, ctx, state, operand),
-			operator === 'ilike',
-		);
+		return compileLike(left, rhs(right, ctx, state), operator === 'ilike');
 	const rightNode = rhs(right, ctx, state, operand);
 	return compileComparison(
 		op(operator),
@@ -925,28 +991,15 @@ function compileResolvedConditionUnchecked(
 				tree.left.kind === 'aggregate'
 					? undefined
 					: ctx.writeSourceAnyType?.(tree.left);
-			const type =
-				writeSourceType === 'pg_catalog.uuid'
-					? writeSourceType
-					: leftType(tree.left, ctx, state);
-			// Without a physical type, the model's abstract type sets the array base;
-			// for an aggregate, the base is the aggregate's result over that type.
-			const modelBase = (operand: ResolvedColumnOperand): string | undefined =>
-				mapModelIRTypeToPgBase(metadata(operand, ctx, state)?.type ?? '');
-			const base = type
-				? undefined
-				: tree.left.kind !== 'aggregate'
-					? modelBase(tree.left)
-					: aggregateResultPgType(
-							tree.left.function,
-							tree.left.column ? modelBase(tree.left.column) : undefined,
-						);
 			const node = compileAny(
 				left(tree.left),
 				Array.isArray(tree.values.value) ? tree.values.value : [],
 				state,
-				type,
-				base,
+				writeSourceType === 'pg_catalog.uuid'
+					? { cast: writeSourceType }
+					: writeSourceType === 'deferred'
+						? undefined
+						: comparisonType(tree.left, ctx, state),
 			);
 			return writeSourceType === 'deferred'
 				? Object.assign(node, { deferredWriteSourceUuid: true })
@@ -986,6 +1039,7 @@ function compileResolvedConditionUnchecked(
 					? leftType(tree.left, ctx, state)
 					: undefined,
 				supportsDialectCapability(ctx.dialectCapabilities, 'supportsArrayType'),
+				comparisonType(tree.left, ctx, state),
 			);
 		}
 		case 'range': {
@@ -1052,30 +1106,16 @@ function compileResolvedConditionUnchecked(
 					},
 				};
 			}
-			const type = metadata(tree.left, ctx, state)?.type;
-			let castType: string | undefined =
-				rangeValue.cast !== 'none' && type?.endsWith('range')
-					? type
+			const nativeType =
+				tree.operandRole === 'array'
+					? columnType(tree.left, ctx, state)
 					: undefined;
-			if (castType && rangeValue.cast === 'range-element') {
-				castType = castType.replace(/range$/, '');
-				castType =
-					(
-						{
-							int4: 'integer',
-							int8: 'bigint',
-							tstz: 'timestamptz',
-							ts: 'timestamp',
-						} as Record<string, string>
-					)[castType] ?? castType;
-			}
-			const nativeType = columnType(tree.left, ctx, state);
 			return compileRangeParameter(
 				col(tree.left),
 				rangeOperator,
 				rangeValue.value,
 				state,
-				castType,
+				tree.operandRole === 'element',
 				nativeType !== undefined && isKnownNativeArrayType(nativeType)
 					? nativeType
 					: undefined,

@@ -667,7 +667,7 @@ export interface OrmInstance<DB = Record<string, unknown>> {
 
 	/**
 	 * Start a `WITH` chain with a CTE named `name`. Give it a source with
-	 * `.fromUnnest(columns)` (value arrays) or `.as(query)` (a query builder,
+	 * `.fromUnnest(columns, types)` (typed value arrays) or `.as(query)` (a query builder,
 	 * or a callback `(db) => builder` whose `db.select` reads the CTEs
 	 * declared before it); declare the next CTE with `.withCte(next)`; close
 	 * the chain with `.query(outer)`.
