@@ -435,7 +435,8 @@ export interface ConvergePgBaseOptions {
 	readonly requireAdoptionController?: true;
 	/**
 	 * Transactional application-owned schema work. Recorded runs append
-	 * `application-step:<id>` to `applied`, after generated change kinds.
+	 * `application-step:<id>` to `applied`, after ordinary changes and before
+	 * opted-in column removals.
 	 * The transaction facade rejects leading transaction-control keywords; it is
 	 * a correctness guard, not a security boundary for code in this process.
 	 */
@@ -2405,8 +2406,14 @@ export function physicalConvergeOptions(
 	physical: PgPhysicalModel,
 	options: ConvergePgOptions | ConvergePgCheckOptions,
 ): ConvergePgOptions | ConvergePgCheckOptions {
-	const { allowDropColumns, requireAdoptionController, ...optionValues } =
-		options;
+	const {
+		mode,
+		initialize,
+		existingTableIndexes,
+		allowDropColumns,
+		requireAdoptionController,
+		...optionValues
+	} = options;
 	validateLogicalExternalIndexes(physical, options.externalIndexes);
 	let validatedSteps: readonly PgConvergeApplicationStep[];
 	try {
@@ -2469,8 +2476,10 @@ export function physicalConvergeOptions(
 			},
 		};
 	});
-	return {
+	const converted = {
 		...optionValues,
+		...(initialize === undefined ? {} : { initialize }),
+		...(existingTableIndexes === undefined ? {} : { existingTableIndexes }),
 		...(allowDropColumns === undefined ? {} : { allowDropColumns }),
 		...(requireAdoptionController === undefined
 			? {}
@@ -2478,12 +2487,18 @@ export function physicalConvergeOptions(
 		...(externalIndexes === undefined ? {} : { externalIndexes }),
 		...(steps === undefined ? {} : { steps }),
 		schema: physical.schema,
-		dbCasing: 'preserve',
+		dbCasing: 'preserve' as const,
 		fkAutoIndex: physical.fkAutoIndex,
 		declaredSequenceNames: declaredSequenceNamesFromInventory(
 			physical.inventory,
 		),
 	};
+	return mode === 'check'
+		? { ...converted, mode }
+		: {
+				...converted,
+				...(mode === undefined ? {} : { mode }),
+			};
 }
 
 /**

@@ -373,7 +373,8 @@ Preview with `convergePg(pool, newPhysical, { ...options, mode: 'check' })`, the
 `convergePg(pool, newPhysical, { ...options, mode: 'apply' })` to apply the change.
 
 The ledger must prove the live table and the column's PostgreSQL attribute number. The calling
-role must be the table's recorded controller and have PostgreSQL authority to alter it. The table
+role must be the table's recorded controller and have PostgreSQL authority to alter it and to
+take an `ACCESS EXCLUSIVE` lock. The table
 must be standalone and keep at least one user column. Converge refuses separately identifiable
 dependencies, such as a view, an index or an owned sequence, and enabled event triggers that
 could run for the drop. Remove such dependencies in a prior operation. Migrate whole-row

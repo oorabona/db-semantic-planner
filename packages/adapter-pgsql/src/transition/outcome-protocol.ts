@@ -2959,16 +2959,25 @@ export function checkApprovalScope(input: {
 		);
 		if (destructiveAcceptances.length === 0)
 			return refusal('operator acceptance is absent');
-		const resource =
-			input.operation.kind === 'single-outcome' && subject.address.parent
-				? { ...subject.address, qualifiedBy: [subject.address.parent.name] }
-				: subject.address;
+		const exactRetirement = input.operation.kind === 'single-outcome';
 		const accepted = destructiveAcceptances.some((grant) => {
 			const scope = grant.withinScope;
-			const inScope =
-				scope === undefined ||
-				scope.length === 0 ||
-				scope.some((selector) => selectorMatchesResource(selector, resource));
+			const inScope = exactRetirement
+				? scope?.some(
+						(selector) =>
+							selector.kind === subject.address.kind &&
+							selector.name === subject.address.name &&
+							selector.schema === subject.address.schema &&
+							subject.address.parent !== undefined &&
+							selector.within !== undefined &&
+							canonicalJson(selector.within) ===
+								canonicalJson(subject.address.parent),
+					)
+				: scope === undefined ||
+					scope.length === 0 ||
+					scope.some((selector) =>
+						selectorMatchesResource(selector, subject.address),
+					);
 			const expectedRoot = input.approval.declaredTrustRoot;
 			const trustRootChecked =
 				expectedRoot === undefined

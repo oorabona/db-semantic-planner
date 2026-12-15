@@ -981,7 +981,7 @@ describe('PostgreSQL outcome protocol compositions', () => {
 				resolution: { eventId: 'column-absent', eventKind: 'absent' as const },
 			},
 		};
-		const verdict = (name: string) =>
+		const verdict = (name: string, within = address) =>
 			checkApprovalScope({
 				run: lockedRun('column-retirement-run', planDigest),
 				operation,
@@ -989,7 +989,9 @@ describe('PostgreSQL outcome protocol compositions', () => {
 					approvals: [
 						{
 							class: `destructive-plan-accepted:${planDigest}`,
-							withinScope: [{ kind: 'column', name, within: address }],
+							withinScope: [
+								{ kind: 'column', schema: address.schema, name, within },
+							],
 						},
 					],
 				},
@@ -1000,6 +1002,11 @@ describe('PostgreSQL outcome protocol compositions', () => {
 				'admitted operation refuses destructive approval outside its scope or trust root',
 		});
 		expect(verdict('obsolete')).not.toHaveProperty('kind');
+		expect(verdict('obsolete', { ...address, kind: 'column' })).toStrictEqual({
+			kind: 'outcome-protocol-refused',
+			reason:
+				'admitted operation refuses destructive approval outside its scope or trust root',
+		});
 	});
 
 	it('refuses a destructive grant whose trust root differs from the declared policy root', () => {

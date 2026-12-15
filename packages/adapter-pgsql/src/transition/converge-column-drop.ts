@@ -233,6 +233,7 @@ interface ColumnFacts {
 	readonly topology: boolean;
 	readonly generated: boolean;
 	readonly alterable: boolean;
+	readonly lockable: boolean;
 	readonly otherColumn: boolean;
 	readonly dependency: string | null;
 	readonly trigger: string | null;
@@ -251,6 +252,9 @@ async function readColumnFacts(
 		 )) AS topology,
 		 COALESCE(a.attgenerated <> '', false) AS generated,
 		 pg_catalog.pg_has_role(r.relowner, 'USAGE') AS alterable,
+		 pg_catalog.has_table_privilege(r.oid, 'UPDATE, DELETE, TRUNCATE' ||
+		   CASE WHEN pg_catalog.current_setting('server_version_num')::pg_catalog.int4 >= 170000
+		     THEN ', MAINTAIN' ELSE '' END) AS lockable,
 		 EXISTS (SELECT 1 FROM pg_catalog.pg_attribute b
 		   WHERE b.attrelid = r.oid AND b.attnum > 0 AND NOT b.attisdropped AND b.attname <> $3) AS "otherColumn",
 		 (SELECT COALESCE(pg_catalog.pg_describe_object(d.classid, d.objid, d.objsubid), 'unknown dependency')
@@ -296,6 +300,7 @@ async function readColumnFacts(
 		typeof row.topology !== 'boolean' ||
 		typeof row.generated !== 'boolean' ||
 		typeof row.alterable !== 'boolean' ||
+		typeof row.lockable !== 'boolean' ||
 		typeof row.otherColumn !== 'boolean' ||
 		!(row.dependency === null || typeof row.dependency === 'string') ||
 		!(row.trigger === null || typeof row.trigger === 'string')
@@ -307,6 +312,7 @@ async function readColumnFacts(
 		topology: row.topology,
 		generated: row.generated,
 		alterable: row.alterable,
+		lockable: row.lockable,
 		otherColumn: row.otherColumn,
 		dependency: row.dependency,
 		trigger: row.trigger,
@@ -375,6 +381,13 @@ async function proveDrop(
 			pair,
 			'unmanaged-parent',
 			'the calling role lacks PostgreSQL ALTER TABLE authority',
+			change,
+		);
+	if (!facts.lockable)
+		throw dropRefusal(
+			pair,
+			'unmanaged-parent',
+			'the calling role lacks PostgreSQL table privileges for ACCESS EXCLUSIVE LOCK',
 			change,
 		);
 	const columnChain = await readPgLedgerAddressChain(client, home, address);
