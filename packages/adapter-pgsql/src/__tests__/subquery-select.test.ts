@@ -1479,7 +1479,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 				options,
 			);
 			expect({ sql: compiled.sql, params: compiled.parameters }).toEqual({
-				sql: 'WITH ids AS (SELECT users.id FROM users) INSERT INTO singles (id) SELECT ids.id AS id FROM ids WHERE abs((SELECT count(*) FROM ids AS ids_1)) > $1',
+				sql: 'WITH __dbsp_write_source_1 AS (SELECT users.id FROM users) INSERT INTO singles (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1 WHERE abs((SELECT count(*) FROM __dbsp_write_source_1 AS ids_1)) > $1',
 				params: [0],
 			});
 		});
@@ -1501,7 +1501,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 				options,
 			);
 			expect({ sql: compiled.sql, params: compiled.parameters }).toEqual({
-				sql: 'WITH ids AS (SELECT tags.id, tags.label FROM tags) INSERT INTO tags (id, label) SELECT ids.id AS id, ids.label AS label FROM ids WHERE abs((SELECT count(*) FROM ids AS ids_1)) > $1 ON CONFLICT (id) DO UPDATE SET label = excluded.label',
+				sql: 'WITH __dbsp_write_source_1 AS (SELECT tags.id, tags.label FROM tags) INSERT INTO tags (id, label) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.label AS label FROM __dbsp_write_source_1 WHERE abs((SELECT count(*) FROM __dbsp_write_source_1 AS ids_1)) > $1 ON CONFLICT (id) DO UPDATE SET label = excluded.label',
 				params: [0],
 			});
 		});
@@ -2934,7 +2934,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					{ model: db.model },
 				),
 			{
-				sql: 'WITH ids AS (SELECT users.id FROM users) INSERT INTO singles (id) SELECT ids.id AS id FROM ids WHERE (SELECT ids_1.* FROM ids AS ids_1 LIMIT 1) > $1',
+				sql: 'WITH __dbsp_write_source_1 AS (SELECT users.id FROM users) INSERT INTO singles (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1 WHERE (SELECT ids_1.* FROM __dbsp_write_source_1 AS ids_1 LIMIT 1) > $1',
 				params: [0],
 			},
 		],
@@ -2952,7 +2952,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					{ model: db.model },
 				),
 			{
-				sql: 'WITH ids AS (SELECT users.id FROM users) INSERT INTO singles (id) SELECT ids.id AS id FROM ids WHERE (SELECT ids_1.* FROM ids AS ids_1) > $1',
+				sql: 'WITH __dbsp_write_source_1 AS (SELECT users.id FROM users) INSERT INTO singles (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1 WHERE (SELECT ids_1.* FROM __dbsp_write_source_1 AS ids_1) > $1',
 				params: [0],
 			},
 		],
@@ -3352,7 +3352,7 @@ users | select id, (posts | select count(*)) as n`.dump() as {
 					{ model: db.model },
 				),
 			{
-				sql: 'WITH ids AS (SELECT users.id FROM users) INSERT INTO singles (id) SELECT ids.id AS id FROM ids WHERE (SELECT ids_1.id FROM ids AS ids_1 ORDER BY ids_1.id DESC LIMIT 1) > $1',
+				sql: 'WITH __dbsp_write_source_1 AS (SELECT users.id FROM users) INSERT INTO singles (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1 WHERE (SELECT ids_1.id FROM __dbsp_write_source_1 AS ids_1 ORDER BY ids_1.id DESC LIMIT 1) > $1',
 				params: [0],
 			},
 		],
@@ -3381,7 +3381,7 @@ users | select id, (posts | select count(*)) as n`.dump() as {
 					{ model: db.model },
 				),
 			{
-				sql: 'WITH ids AS (SELECT users.id, users.name FROM users) INSERT INTO users (id, name) SELECT ids.id AS id, ids.name AS name FROM ids WHERE (SELECT ids_1.id FROM ids AS ids_1 ORDER BY ids_1.id DESC LIMIT 1) > $1 ON CONFLICT (id) DO UPDATE SET name = excluded.name',
+				sql: 'WITH __dbsp_write_source_1 AS (SELECT users.id, users.name FROM users) INSERT INTO users (id, name) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.name AS name FROM __dbsp_write_source_1 WHERE (SELECT ids_1.id FROM __dbsp_write_source_1 AS ids_1 ORDER BY ids_1.id DESC LIMIT 1) > $1 ON CONFLICT (id) DO UPDATE SET name = excluded.name',
 				params: [0],
 			},
 		],
@@ -3408,7 +3408,7 @@ users | select id, (posts | select count(*)) as n`.dump() as {
 					{ model: db.model },
 				),
 			{
-				sql: 'WITH ids AS (SELECT users.id FROM users) INSERT INTO singles (id) SELECT ids.id AS id FROM ids WHERE (SELECT ids_1.id FROM ids AS ids_1 GROUP BY ids_1.id LIMIT 1) > $1',
+				sql: 'WITH __dbsp_write_source_1 AS (SELECT users.id FROM users) INSERT INTO singles (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1 WHERE (SELECT ids_1.id FROM __dbsp_write_source_1 AS ids_1 GROUP BY ids_1.id LIMIT 1) > $1',
 				params: [0],
 			},
 		],
@@ -3437,7 +3437,7 @@ users | select id, (posts | select count(*)) as n`.dump() as {
 					{ model: db.model },
 				),
 			{
-				sql: 'WITH ids AS (SELECT users.id, users.name FROM users) INSERT INTO users (id, name) SELECT ids.id AS id, ids.name AS name FROM ids WHERE (SELECT ids_1.id FROM ids AS ids_1 GROUP BY ids_1.id LIMIT 1) > $1 ON CONFLICT (id) DO UPDATE SET name = excluded.name',
+				sql: 'WITH __dbsp_write_source_1 AS (SELECT users.id, users.name FROM users) INSERT INTO users (id, name) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.name AS name FROM __dbsp_write_source_1 WHERE (SELECT ids_1.id FROM __dbsp_write_source_1 AS ids_1 GROUP BY ids_1.id LIMIT 1) > $1 ON CONFLICT (id) DO UPDATE SET name = excluded.name',
 				params: [0],
 			},
 		],
@@ -3464,7 +3464,7 @@ users | select id, (posts | select count(*)) as n`.dump() as {
 					{ model: db.model },
 				),
 			{
-				sql: 'WITH ids AS (SELECT users.id FROM users) INSERT INTO singles (id) SELECT ids.id AS id FROM ids WHERE (SELECT DISTINCT ON (id) ids_1.id FROM ids AS ids_1 LIMIT 1) > $1',
+				sql: 'WITH __dbsp_write_source_1 AS (SELECT users.id FROM users) INSERT INTO singles (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1 WHERE (SELECT DISTINCT ON (id) ids_1.id FROM __dbsp_write_source_1 AS ids_1 LIMIT 1) > $1',
 				params: [0],
 			},
 		],
@@ -3493,7 +3493,7 @@ users | select id, (posts | select count(*)) as n`.dump() as {
 					{ model: db.model },
 				),
 			{
-				sql: 'WITH ids AS (SELECT users.id, users.name FROM users) INSERT INTO users (id, name) SELECT ids.id AS id, ids.name AS name FROM ids WHERE (SELECT DISTINCT ON (id) ids_1.id FROM ids AS ids_1 LIMIT 1) > $1 ON CONFLICT (id) DO UPDATE SET name = excluded.name',
+				sql: 'WITH __dbsp_write_source_1 AS (SELECT users.id, users.name FROM users) INSERT INTO users (id, name) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.name AS name FROM __dbsp_write_source_1 WHERE (SELECT DISTINCT ON (id) ids_1.id FROM __dbsp_write_source_1 AS ids_1 LIMIT 1) > $1 ON CONFLICT (id) DO UPDATE SET name = excluded.name',
 				params: [0],
 			},
 		],

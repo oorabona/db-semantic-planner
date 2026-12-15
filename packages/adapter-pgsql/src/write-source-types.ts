@@ -1,0 +1,268 @@
+import type { ColumnIR, ModelIR } from '@dbsp/types';
+import type { CommonTableExpr, InsertStmt, Node, RangeVar } from '@pgsql/types';
+import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
+import {
+	normalizeIdentifierForComparison,
+	splitDbType,
+	splitQualifiedIdentifier,
+} from './db-type.js';
+import { createTypeCastParamRef } from './param-ref.js';
+import {
+	type ProjectionEnvelope,
+	sourceOutputKey,
+} from './projection-envelope.js';
+
+export function isCatalogUuidDeclaration(type: string | undefined): boolean {
+	if (type === undefined) return false;
+	const { base, isArray, modifier } = splitDbType(type);
+	const qualified = splitQualifiedIdentifier(base);
+	return (
+		!isArray &&
+		modifier === undefined &&
+		qualified !== null &&
+		normalizeIdentifierForComparison(qualified.schema) === 'pg_catalog' &&
+		normalizeIdentifierForComparison(qualified.name) === 'uuid'
+	);
+}
+
+export function isCatalogUuidColumn(column: ColumnIR | undefined): boolean {
+	return (
+		column?.originalPgCatalogTypeName === 'uuid' ||
+		isCatalogUuidDeclaration(column?.originalDbType)
+	);
+}
+
+export function writeSourceUuidType(
+	source: ProjectionEnvelope | undefined,
+	column: string,
+	model: ModelIR,
+): 'pg_catalog.uuid' | undefined {
+	if (source?.projection.kind !== 'known') return undefined;
+	const key = sourceOutputKey(source, column);
+	if (source.effectiveUuidOutputs !== undefined)
+		return source.effectiveUuidOutputs.has(key) ? 'pg_catalog.uuid' : undefined;
+	const descriptor = source.projection.outputs.get(key);
+	if (
+		descriptor?.shape.kind !== 'scalar' ||
+		descriptor.source.kind !== 'modelColumn'
+	)
+		return undefined;
+	const origin = descriptor.source;
+	const metadata = model
+		.getTable(origin.table)
+		?.columns.find((entry) => entry.name === origin.column);
+	return isCatalogUuidColumn(metadata) ? 'pg_catalog.uuid' : undefined;
+}
+
+type CteOutputAuthority = {
+	readonly cte: CommonTableExpr;
+	readonly inputs: ReadonlyMap<string, CteOutputAuthority>;
+	readonly materialized?: ReadonlySet<string>;
+};
+
+function stringValue(node: Node | undefined): string | undefined {
+	return node && 'String' in node ? node.String.sval : undefined;
+}
+
+function baseRanges(node: Node): RangeVar[] {
+	if ('RangeVar' in node) return [node.RangeVar];
+	if (!('JoinExpr' in node) || node.JoinExpr.alias !== undefined) return [];
+	const { larg, rarg } = node.JoinExpr;
+	return [...(larg ? baseRanges(larg) : []), ...(rarg ? baseRanges(rarg) : [])];
+}
+
+/**
+ * An earlier read can acquire a different FROM range when the final WITH is
+ * recursive. In that case prove UUID identity using the actual definition and
+ * a direct projected column's IR. Computed or unresolved outputs keep the cast
+ * emitted by the comparison compiler.
+ */
+export function typeRecursiveWriteSources(
+	ast: Node,
+	deps: AdapterCompilerDeps,
+	materializedTypes: ReadonlyMap<string, ReadonlySet<string>>,
+): Node {
+	if (!('SelectStmt' in ast) || !ast.SelectStmt.withClause?.recursive)
+		throw new Error('Expected the assembled recursive NQL WITH.');
+	const withClause = ast.SelectStmt.withClause;
+	const rootCtes = new Map<string, CteOutputAuthority>();
+	for (const node of withClause.ctes ?? []) {
+		if (
+			!('CommonTableExpr' in node) ||
+			node.CommonTableExpr.ctename === undefined
+		)
+			continue;
+		const name = node.CommonTableExpr.ctename;
+		const materialized = materializedTypes.get(name);
+		rootCtes.set(name, {
+			cte: node.CommonTableExpr,
+			inputs: rootCtes,
+			...(materialized && { materialized }),
+		});
+	}
+	const physicalTables = new Map<string, string>();
+	for (const logical of deps.model.tables.keys()) {
+		const emitted = deps.declaredNames?.table(logical);
+		if (emitted !== undefined) physicalTables.set(emitted, logical);
+	}
+
+	function physicalUuid(range: RangeVar, emitted: string): boolean {
+		if (
+			range.relname === undefined ||
+			(range.schemaname !== undefined &&
+				range.schemaname !== deps.declaredNames?.physicalModel.schema)
+		)
+			return false;
+		const table = physicalTables.get(range.relname);
+		if (table === undefined) return false;
+		const column = deps.declaredNames?.logicalColumn(table, emitted);
+		return isCatalogUuidColumn(
+			deps.model
+				.getTable(table)
+				?.columns.find((entry) => entry.name === column),
+		);
+	}
+
+	function projectedUuid(
+		definition: CteOutputAuthority,
+		output: string,
+		visited: Set<CteOutputAuthority>,
+	): boolean {
+		if (definition.materialized !== undefined)
+			return definition.materialized.has(output);
+		if (visited.has(definition)) return false;
+		const body = definition.cte.ctequery;
+		if (body === undefined || !('SelectStmt' in body)) return false;
+		const select = body.SelectStmt;
+		if (
+			select.withClause !== undefined ||
+			select.larg !== undefined ||
+			definition.cte.aliascolnames?.length
+		)
+			return false;
+		const ranges = select.fromClause?.flatMap(baseRanges) ?? [];
+		const projected = [];
+		for (const target of select.targetList ?? []) {
+			if (
+				!('ResTarget' in target) ||
+				!target.ResTarget.val ||
+				!('ColumnRef' in target.ResTarget.val)
+			)
+				continue;
+			const fields = target.ResTarget.val.ColumnRef.fields ?? [];
+			const last = fields.at(-1);
+			const qualifier = stringValue(fields.at(-2));
+			const wildcard = last !== undefined && 'A_Star' in last;
+			const name = stringValue(last);
+			if (!wildcard && (target.ResTarget.name ?? name) !== output) continue;
+			const candidates =
+				qualifier === undefined
+					? ranges
+					: ranges.filter(
+							(range) =>
+								(range.alias?.aliasname ?? range.relname) === qualifier,
+						);
+			const range = candidates.length === 1 ? candidates[0] : undefined;
+			if (range && (wildcard || name !== undefined))
+				projected.push({ range, column: wildcard ? output : name! });
+		}
+		if (projected.length !== 1) return false;
+		const { range, column } = projected[0]!;
+		const input =
+			!range.schemaname && range.relname !== undefined
+				? definition.inputs.get(range.relname)
+				: undefined;
+		if (input === undefined) return physicalUuid(range, column);
+		visited.add(definition);
+		return projectedUuid(input, column, visited);
+	}
+
+	function typeWhere(
+		value: unknown,
+		source: CteOutputAuthority | undefined,
+	): unknown {
+		if (Array.isArray(value))
+			return value.map((child) => typeWhere(child, source));
+		if (value === null || typeof value !== 'object') return value;
+		const node = value as Node & { deferredWriteSourceUuid?: true };
+		if (node.deferredWriteSourceUuid && 'A_Expr' in node) {
+			const { lexpr, rexpr } = node.A_Expr;
+			const column =
+				lexpr && 'ColumnRef' in lexpr
+					? stringValue(lexpr.ColumnRef.fields?.at(-1))
+					: undefined;
+			const arg = rexpr && 'TypeCast' in rexpr ? rexpr.TypeCast.arg : undefined;
+			const number = arg && 'ParamRef' in arg ? arg.ParamRef.number : undefined;
+			return {
+				A_Expr: {
+					...node.A_Expr,
+					...(source !== undefined &&
+						column !== undefined &&
+						number !== undefined &&
+						projectedUuid(source, column, new Set()) && {
+							rexpr: createTypeCastParamRef(number, 'pg_catalog.uuid', true),
+						}),
+				},
+			};
+		}
+		return Object.fromEntries(
+			Object.entries(node).map(([key, child]) => [
+				key,
+				typeWhere(child, source),
+			]),
+		);
+	}
+
+	function typeWrite(insert: InsertStmt): InsertStmt {
+		const body = insert.selectStmt;
+		if (
+			body === undefined ||
+			!('SelectStmt' in body) ||
+			body.SelectStmt.whereClause === undefined
+		)
+			return insert;
+		const range = body.SelectStmt.fromClause?.[0];
+		const name =
+			range && 'RangeVar' in range && !range.RangeVar.schemaname
+				? range.RangeVar.relname
+				: undefined;
+		const localCtes = insert.withClause?.ctes ?? [];
+		const visible = localCtes.length ? new Map(rootCtes) : rootCtes;
+		for (const local of localCtes) {
+			if (
+				'CommonTableExpr' in local &&
+				local.CommonTableExpr.ctename !== undefined
+			) {
+				visible.set(local.CommonTableExpr.ctename, {
+					cte: local.CommonTableExpr,
+					inputs: new Map(visible),
+				});
+			}
+		}
+		const whereClause = typeWhere(
+			body.SelectStmt.whereClause,
+			name === undefined ? undefined : visible.get(name),
+		) as Node;
+		return {
+			...insert,
+			selectStmt: { SelectStmt: { ...body.SelectStmt, whereClause } },
+		};
+	}
+	const ctes = withClause.ctes?.map((node) => {
+		if (!('CommonTableExpr' in node)) return node;
+		const body = node.CommonTableExpr.ctequery;
+		if (body === undefined || !('InsertStmt' in body)) return node;
+		return {
+			CommonTableExpr: {
+				...node.CommonTableExpr,
+				ctequery: { InsertStmt: typeWrite(body.InsertStmt) },
+			},
+		};
+	});
+	return {
+		SelectStmt: {
+			...ast.SelectStmt,
+			withClause: { ...withClause, ...(ctes !== undefined && { ctes }) },
+		},
+	};
+}

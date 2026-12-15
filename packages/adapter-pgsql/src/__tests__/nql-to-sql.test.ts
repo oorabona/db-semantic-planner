@@ -150,16 +150,19 @@ describe('NQL physical write sources with default filters', () => {
 				type: { type: 'uuid', dbType: 'pg_catalog.uuid' },
 				spelling: 'pg_catalog.uuid',
 				tableCast: 'pg_catalog.uuid',
+				bindingCast: 'pg_catalog.uuid',
 			},
 			{
 				type: { type: 'uuid', dbType: 'PG_CATALOG."uuid"' },
 				spelling: 'PG_CATALOG."uuid"',
 				tableCast: undefined,
+				bindingCast: 'pg_catalog.uuid',
 			},
 			{
 				type: { type: 'uuid', dbType: '"pg_catalog".uuid' },
 				spelling: '"pg_catalog".uuid',
 				tableCast: undefined,
+				bindingCast: 'pg_catalog.uuid',
 			},
 			{
 				type: { type: 'uuid', dbType: 'pg_catalog."UUID"' },
@@ -167,7 +170,10 @@ describe('NQL physical write sources with default filters', () => {
 				tableCast: undefined,
 			},
 		] as const;
-		for (const { type, spelling, tableCast } of declarations) {
+		for (const declaration of declarations) {
+			const { type, spelling, tableCast } = declaration;
+			const bindingCast =
+				'bindingCast' in declaration ? declaration.bindingCast : 'text';
 			const fields = { id, key: type };
 			const database = createOrm({
 				schema: schema({ kv_source: fields, kv_mid: fields, kv_sink: fields }),
@@ -179,7 +185,7 @@ insert into kv_sink from r where key = ANY(${[uuid]})`.dump();
 			if (!('parameters' in captured))
 				throw new Error('Expected a mutation dump');
 			expect([captured.sql, captured.parameters]).toStrictEqual([
-				`WITH r(id, key) AS (SELECT NULL::integer AS id, NULL::${spelling} AS key WHERE false) INSERT INTO kv_sink (id, key) SELECT r.id AS id, r.key AS key FROM r WHERE r.key = ANY (CAST($1 AS text[]))`,
+				`WITH __dbsp_write_source_1(id, key) AS (SELECT NULL::integer AS id, NULL::${spelling} AS key WHERE false) INSERT INTO kv_sink (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($1 AS ${bindingCast}[]))`,
 				[[uuid]],
 			]);
 			if (tableCast) {
@@ -192,6 +198,45 @@ insert into kv_sink from r where key = ANY(${[uuid]})`.dump();
 					[[uuid]],
 				]);
 			}
+		}
+	});
+
+	it('types the any intent leaving IN and NOT IN list binding as before', () => {
+		const uuid = '11111111-1111-1111-1111-111111111111';
+		const fields = {
+			id: { type: 'integer', primaryKey: true },
+			key: { type: 'uuid', dbType: 'pg_catalog.uuid' },
+		} as const;
+		const db = createOrm({
+			schema: schema({ items: fields, sink: fields }),
+			adapter: createPgCompileOnlyAdapter(),
+		});
+		const cases = [
+			[
+				db.nql`items | select id, key | bind picked
+insert into sink from picked where key = ANY(${[uuid]})`.dump(),
+				'__dbsp_write_source_1.key = ANY (CAST($1 AS pg_catalog.uuid[]))',
+			],
+			[
+				db.nql`items | select id, key | bind picked
+insert into sink from picked where key in (${[uuid]})`.dump(),
+				'__dbsp_write_source_1.key = ANY ($1)',
+			],
+			[
+				db.nql`items | select id, key | bind picked
+insert into sink from picked where key not in (${[uuid]})`.dump(),
+				'NOT (__dbsp_write_source_1.key = ANY ($1))',
+			],
+		] as const;
+		for (const [result, predicate] of cases) {
+			if (!('parameters' in result))
+				throw new Error('Expected a mutation dump');
+			expect
+				.soft([result.sql, result.parameters])
+				.toStrictEqual([
+					`WITH __dbsp_write_source_1 AS (SELECT items.id, items.key FROM items) INSERT INTO sink (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE ${predicate}`,
+					[[uuid]],
+				]);
 		}
 	});
 
@@ -260,7 +305,7 @@ insert into kv_sink from r where key = ANY(${[uuid]})`.dump();
 		for (const compileOptions of [{ model: definition.model }, options]) {
 			const compiled = adapter.compile(sourceBundle, compileOptions);
 			expect({ sql: compiled.sql, params: compiled.parameters }).toStrictEqual({
-				sql: 'WITH posts AS (SELECT posts.id, posts.score FROM posts) INSERT INTO archive (id, score) SELECT posts.id AS id, posts.score AS score FROM posts',
+				sql: 'WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts) INSERT INTO archive (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1',
 				params: [],
 			});
 		}
@@ -274,11 +319,11 @@ insert into kv_sink from r where key = ANY(${[uuid]})`.dump();
 			options,
 		);
 		expect([sourcedInsert.sql, sourcedInsert.parameters]).toStrictEqual([
-			'WITH posts AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1) INSERT INTO archive (id, score) SELECT posts.id AS id, posts.score AS score FROM posts',
+			'WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1) INSERT INTO archive (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1',
 			[2],
 		]);
 		expect([sourcedUpsert.sql, sourcedUpsert.parameters]).toStrictEqual([
-			'WITH posts AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1) INSERT INTO archive (id, score) SELECT posts.id AS id, posts.score AS score FROM posts ON CONFLICT (id) DO UPDATE SET score = excluded.score',
+			'WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1) INSERT INTO archive (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 ON CONFLICT (id) DO UPDATE SET score = excluded.score',
 			[2],
 		]);
 	});
@@ -2946,7 +2991,7 @@ describe('NQL → SQL bind + CTE E2E', () => {
 			mutationSchema.model,
 		);
 		expect(sql).toEqual(
-			'with subset as (select posts.id from posts where posts.published = $1) insert into "archivedposts" (id) select subset.id as id from subset',
+			'with __dbsp_write_source_1 as (select posts.id from posts where posts.published = $1) insert into "archivedposts" (id) select __dbsp_write_source_1.id as id from __dbsp_write_source_1',
 		);
 	});
 
@@ -3258,11 +3303,9 @@ draft_posts | where id in (comments | select postId) | select id`.dump();
 			'tenant_bound',
 		);
 
-		expect(sql).toContain('with subset as (');
-		expect(sql).toContain('from tenant_bound.posts');
-		expect(sql).toContain('insert into tenant_bound."archivedposts"');
-		expect(sql).toContain('from subset');
-		expect(sql).not.toContain('from tenant_bound.subset');
+		expect(sql).toBe(
+			'with __dbsp_write_source_1 as (select posts.id from tenant_bound.posts where posts.published = $1) insert into tenant_bound."archivedposts" (id) select __dbsp_write_source_1.id as id from __dbsp_write_source_1',
+		);
 	});
 
 	it('schema-scoped upsert-from bound CTE keeps CTE source unqualified', () => {
@@ -3272,11 +3315,9 @@ draft_posts | where id in (comments | select postId) | select id`.dump();
 			'tenant_bound',
 		);
 
-		expect(sql).toContain('with active_authors as (');
-		expect(sql).toContain('from tenant_bound.authors');
-		expect(sql).toContain('insert into tenant_bound.authors');
-		expect(sql).toContain('from active_authors');
-		expect(sql).not.toContain('from tenant_bound.active_authors');
+		expect(sql).toBe(
+			'with __dbsp_write_source_1 as (select authors.id, authors.name, authors.email, authors.active from tenant_bound.authors where authors.active = $1) insert into tenant_bound.authors (id, name, email, active) select __dbsp_write_source_1.id as id, __dbsp_write_source_1.name as name, __dbsp_write_source_1.email as email, __dbsp_write_source_1.active as active from __dbsp_write_source_1 on conflict (id) do update set name = excluded.name, email = excluded.email, active = excluded.active',
+		);
 	});
 
 	it('schema-scoped insert-from real table source stays schema-qualified', () => {
@@ -3305,11 +3346,9 @@ draft_posts | where id in (comments | select postId) | select id`.dump();
 		});
 		const sql = normalizeSQL(result.sql);
 
-		expect(sql).toContain('with subset as (');
-		expect(sql).toContain('from tenant_direct.posts');
-		expect(sql).toContain('insert into tenant_direct."archivedposts"');
-		expect(sql).toContain('from subset');
-		expect(sql).not.toContain('from tenant_direct.subset');
+		expect(sql).toBe(
+			'with __dbsp_write_source_1 as (select posts.id, posts.title, posts.published, posts."userid" from tenant_direct.posts where posts.published = $1) insert into tenant_direct."archivedposts" (id, title, published, "userid") select __dbsp_write_source_1.id as id, __dbsp_write_source_1.title as title, __dbsp_write_source_1.published as published, __dbsp_write_source_1."userid" as "userid" from __dbsp_write_source_1',
+		);
 		expect(result.parameters).toEqual([false]);
 	});
 
@@ -3328,11 +3367,9 @@ draft_posts | where id in (comments | select postId) | select id`.dump();
 		});
 		const sql = normalizeSQL(result.sql);
 
-		expect(sql).toContain('with active_authors as (');
-		expect(sql).toContain('from tenant_direct.authors');
-		expect(sql).toContain('insert into tenant_direct.authors');
-		expect(sql).toContain('from active_authors');
-		expect(sql).not.toContain('from tenant_direct.active_authors');
+		expect(sql).toBe(
+			'with __dbsp_write_source_1 as (select authors.id, authors.name, authors.email, authors.active from tenant_direct.authors where authors.active = $1) insert into tenant_direct.authors (id, name, email, active) select __dbsp_write_source_1.id as id, __dbsp_write_source_1.name as name, __dbsp_write_source_1.email as email, __dbsp_write_source_1.active as active from __dbsp_write_source_1 on conflict (id) do update set name = excluded.name, email = excluded.email, active = excluded.active',
+		);
 		expect(result.parameters).toEqual([true]);
 	});
 
@@ -3479,9 +3516,9 @@ describe('NQL → SQL upsert-from E2E', () => {
 			mutationSchema.model,
 		);
 		expect(sql).toEqual(
-			'with active as (select posts."userid" as id, posts.title as name from posts where posts.published = $1)' +
+			'with __dbsp_write_source_1 as (select posts."userid" as id, posts.title as name from posts where posts.published = $1)' +
 				' insert into authors (id, name)' +
-				' select active.id as id, active.name as name from active' +
+				' select __dbsp_write_source_1.id as id, __dbsp_write_source_1.name as name from __dbsp_write_source_1' +
 				' on conflict (id) do update set name = excluded.name',
 		);
 	});

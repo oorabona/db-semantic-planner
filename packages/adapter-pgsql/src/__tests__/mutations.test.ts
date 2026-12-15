@@ -2064,7 +2064,7 @@ describe('insert-from and upsert-from a binding (#1139)', () => {
 				sourceQuery: bound(['id']),
 			}).sql,
 		).toBe(
-			'WITH ids AS (SELECT users.id FROM users) INSERT INTO archived_users (id) SELECT ids.id AS id FROM ids',
+			'WITH __dbsp_write_source_1 AS (SELECT users.id FROM users) INSERT INTO archived_users (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1',
 		);
 		expect(
 			adapter.compileUpsertFrom({
@@ -2075,7 +2075,7 @@ describe('insert-from and upsert-from a binding (#1139)', () => {
 				conflictColumns: ['id'],
 			}).sql,
 		).toBe(
-			'WITH ids AS (SELECT users.id, users.name FROM users) INSERT INTO archived_users (id, name) SELECT ids.id AS id, ids.name AS name FROM ids ON CONFLICT (id) DO UPDATE SET name = excluded.name',
+			'WITH __dbsp_write_source_1 AS (SELECT users.id, users.name FROM users) INSERT INTO archived_users (id, name) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.name AS name FROM __dbsp_write_source_1 ON CONFLICT (id) DO UPDATE SET name = excluded.name',
 		);
 	});
 
@@ -2102,7 +2102,7 @@ describe('insert-from and upsert-from a binding (#1139)', () => {
 			},
 		}).sql;
 		expect(sql.slice(sql.indexOf('INSERT'))).toBe(
-			'INSERT INTO archived_users (id, name) SELECT ids.id AS id, ids.name AS name FROM ids',
+			'INSERT INTO archived_users (id, name) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.name AS name FROM __dbsp_write_source_1',
 		);
 	});
 
@@ -2178,7 +2178,7 @@ describe('insert-from and upsert-from a binding (#1139)', () => {
 			const sql = nqlOrm('snake_case').nql`src | select id, createdAt | bind b
 insert into narrow from b`.dump().sql;
 			expect(sql).toBe(
-				'WITH b AS (SELECT src.id, src.created_at FROM src) INSERT INTO narrow (id, created_at) SELECT b.id AS id, b.created_at AS created_at FROM b',
+				'WITH __dbsp_write_source_1 AS (SELECT src.id, src.created_at FROM src) INSERT INTO narrow (id, created_at) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.created_at AS created_at FROM __dbsp_write_source_1',
 			);
 		});
 
@@ -2186,7 +2186,7 @@ insert into narrow from b`.dump().sql;
 			const sql = nqlOrm('preserve').nql`src | select id, id | bind b
 insert into narrow from b`.dump().sql;
 			expect(insertTail(sql)).toBe(
-				'INSERT INTO narrow (id) SELECT b.id AS id FROM b',
+				'INSERT INTO narrow (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1',
 			);
 		});
 
@@ -2194,7 +2194,7 @@ insert into narrow from b`.dump().sql;
 			const sql = nqlOrm('preserve').nql`src | where id > 0 | bind b
 insert into dst from b`.dump().sql;
 			expect(insertTail(sql)).toBe(
-				'INSERT INTO dst (id, "createdAt", "authorId") SELECT b.id AS id, b."createdAt" AS "createdAt", b."authorId" AS "authorId" FROM b',
+				'INSERT INTO dst (id, "createdAt", "authorId") SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1."createdAt" AS "createdAt", __dbsp_write_source_1."authorId" AS "authorId" FROM __dbsp_write_source_1',
 			);
 			expect(
 				() =>

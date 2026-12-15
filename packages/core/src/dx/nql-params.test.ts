@@ -601,8 +601,9 @@ insert into archivedUsers from active_users`.dump() as MutationDump;
 			(compileInput as CompiledNqlQuery).bindings?.has('active_users'),
 		).toBe(true);
 		expect(compileOptions?.model).toBe(db.model);
-		expect(dump.sql).toMatch(/^WITH active_users AS \(/);
-		expect(dump.sql).toContain('INSERT INTO "archivedUsers"');
+		expect(dump.sql).toBe(
+			'WITH __dbsp_write_source_1 AS (SELECT users.id, users.name, users.active FROM users WHERE users.active = $1) INSERT INTO "archivedUsers" (id, name, active) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.name AS name, __dbsp_write_source_1.active AS active FROM __dbsp_write_source_1',
+		);
 		expect(dump.parameters).toEqual([true]);
 	});
 });

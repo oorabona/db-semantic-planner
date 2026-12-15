@@ -121,15 +121,23 @@ describe('default filters on compiled NQL write sources', () => {
 		};
 		const originalSourceQuery = adapter.compile(sourceQueryGap, options);
 		expect(originalSourceQuery.parameters).toHaveLength(65_536);
-		expect(originalSourceQuery.sql.startsWith('WITH captured AS (')).toBe(true);
-		expect(originalSourceQuery.sql.endsWith('WHERE captured.id > $65536')).toBe(
-			true,
-		);
+		expect(
+			originalSourceQuery.sql.startsWith('WITH __dbsp_write_source_1 AS ('),
+		).toBe(true);
+		expect(
+			originalSourceQuery.sql.endsWith(
+				'WHERE __dbsp_write_source_1.id > $65536',
+			),
+		).toBe(true);
 		const filteredSourceQuery = adapter.compile(sourceQueryGap, policy);
-		expect(filteredSourceQuery.sql.startsWith('WITH captured AS (')).toBe(true);
-		expect(filteredSourceQuery.sql.endsWith('WHERE captured.id > $65536')).toBe(
-			true,
-		);
+		expect(
+			filteredSourceQuery.sql.startsWith('WITH __dbsp_write_source_1 AS ('),
+		).toBe(true);
+		expect(
+			filteredSourceQuery.sql.endsWith(
+				'WHERE __dbsp_write_source_1.id > $65536',
+			),
+		).toBe(true);
 		expect(filteredSourceQuery.parameters).toHaveLength(65_536);
 		expect([
 			filteredSourceQuery.sql,
@@ -771,7 +779,7 @@ describe('NQL bind CTE identifier injection defense', () => {
 		expect(sql).toContain('FROM "archivedItems" AS "archivedItems_subq_0"');
 	});
 
-	it('allows an insert-from binding to shadow a physical table name', () => {
+	it('uses a private insert source when the binding shares a table name', () => {
 		const bundle = compileNqlBundle(
 			'items | select id, name | bind items\ninsert into archivedItems from items',
 		);
@@ -779,14 +787,13 @@ describe('NQL bind CTE identifier injection defense', () => {
 		const { error, sql, params } = tryCompileNqlBundle(bundle);
 
 		expect(error).toBeUndefined();
-		expect(sql).toContain('WITH items AS');
 		expect(sql).toBe(
-			'WITH items AS (SELECT items.id, items.name FROM items) INSERT INTO "archivedItems" (id, name) SELECT items.id AS id, items.name AS name FROM items',
+			'WITH __dbsp_write_source_1 AS (SELECT items.id, items.name FROM items) INSERT INTO "archivedItems" (id, name) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.name AS name FROM __dbsp_write_source_1',
 		);
 		expect(params).toStrictEqual([]);
 	});
 
-	it('allows an insert-from binding to shadow a snake_case table name', () => {
+	it('uses a private insert source when the binding shares an emitted table name', () => {
 		const bundle = compileNqlBundle(
 			'items | select id, name | bind archived_items\ninsert into items from archived_items',
 		);
@@ -796,14 +803,13 @@ describe('NQL bind CTE identifier injection defense', () => {
 		});
 
 		expect(error).toBeUndefined();
-		expect(sql).toContain('WITH archived_items AS');
 		expect(sql).toBe(
-			'WITH archived_items AS (SELECT items.id, items.name FROM items) INSERT INTO items (id, name) SELECT archived_items.id AS id, archived_items.name AS name FROM archived_items',
+			'WITH __dbsp_write_source_1 AS (SELECT items.id, items.name FROM items) INSERT INTO items (id, name) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.name AS name FROM __dbsp_write_source_1',
 		);
 		expect(params).toStrictEqual([]);
 	});
 
-	it('allows an upsert-from binding to shadow a physical table name', () => {
+	it('uses a private upsert source when the binding shares a table name', () => {
 		const bundle = compileNqlBundle(
 			'items | select id, name | bind items\nupsert into archivedItems on id from items',
 		);
@@ -811,14 +817,13 @@ describe('NQL bind CTE identifier injection defense', () => {
 		const { error, sql, params } = tryCompileNqlBundle(bundle);
 
 		expect(error).toBeUndefined();
-		expect(sql).toContain('WITH items AS');
 		expect(sql).toBe(
-			'WITH items AS (SELECT items.id, items.name FROM items) INSERT INTO "archivedItems" (id, name) SELECT items.id AS id, items.name AS name FROM items ON CONFLICT (id) DO UPDATE SET name = excluded.name',
+			'WITH __dbsp_write_source_1 AS (SELECT items.id, items.name FROM items) INSERT INTO "archivedItems" (id, name) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.name AS name FROM __dbsp_write_source_1 ON CONFLICT (id) DO UPDATE SET name = excluded.name',
 		);
 		expect(params).toStrictEqual([]);
 	});
 
-	it('allows an upsert-from binding to shadow a snake_case table name', () => {
+	it('uses a private upsert source when the binding shares an emitted table name', () => {
 		const bundle = compileNqlBundle(
 			'items | select id, name | bind archived_items\nupsert into items on id from archived_items',
 		);
@@ -828,9 +833,8 @@ describe('NQL bind CTE identifier injection defense', () => {
 		});
 
 		expect(error).toBeUndefined();
-		expect(sql).toContain('WITH archived_items AS');
 		expect(sql).toBe(
-			'WITH archived_items AS (SELECT items.id, items.name FROM items) INSERT INTO items (id, name) SELECT archived_items.id AS id, archived_items.name AS name FROM archived_items ON CONFLICT (id) DO UPDATE SET name = excluded.name',
+			'WITH __dbsp_write_source_1 AS (SELECT items.id, items.name FROM items) INSERT INTO items (id, name) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.name AS name FROM __dbsp_write_source_1 ON CONFLICT (id) DO UPDATE SET name = excluded.name',
 		);
 		expect(params).toStrictEqual([]);
 	});
@@ -851,12 +855,16 @@ describe('NQL bind CTE identifier injection defense', () => {
 		});
 
 		expect(insert.error).toBeUndefined();
-		expect(insert.sql).toContain('WITH staged_items AS (');
+		expect(insert.sql).toBe(
+			'WITH __dbsp_write_source_1 AS (SELECT items.id, items.name FROM items) INSERT INTO archived_items (id, name) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.name AS name FROM __dbsp_write_source_1',
+		);
 		expect(upsert.error).toBeUndefined();
-		expect(upsert.sql).toContain('WITH staged_items AS (');
+		expect(upsert.sql).toBe(
+			'WITH __dbsp_write_source_1 AS (SELECT items.id, items.name FROM items) INSERT INTO archived_items (id, name) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.name AS name FROM __dbsp_write_source_1 ON CONFLICT (id) DO UPDATE SET name = excluded.name',
+		);
 	});
 
-	it('emits camelCase insert/upsert sourceQuery bindings verbatim', () => {
+	it('uses the same private namespace for camelCase insert and upsert bindings', () => {
 		const insertBundle = compileNqlBundle(
 			'items | select id, name | bind activeItems\ninsert into archivedItems from activeItems',
 		);
@@ -872,11 +880,72 @@ describe('NQL bind CTE identifier injection defense', () => {
 		});
 
 		expect(insert.error).toBeUndefined();
-		expect(insert.sql).toContain('WITH "activeItems" AS (');
-		expect(insert.sql).toContain('FROM "activeItems"');
+		expect(insert.sql).toBe(
+			'WITH __dbsp_write_source_1 AS (SELECT items.id, items.name FROM items) INSERT INTO archived_items (id, name) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.name AS name FROM __dbsp_write_source_1',
+		);
 		expect(upsert.error).toBeUndefined();
-		expect(upsert.sql).toContain('WITH "activeItems" AS (');
-		expect(upsert.sql).toContain('FROM "activeItems"');
+		expect(upsert.sql).toBe(
+			'WITH __dbsp_write_source_1 AS (SELECT items.id, items.name FROM items) INSERT INTO archived_items (id, name) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.name AS name FROM __dbsp_write_source_1 ON CONFLICT (id) DO UPDATE SET name = excluded.name',
+		);
+	});
+
+	it('checks the private name against emitted table, CTE, and join alias names', () => {
+		const fields = { id: { type: 'integer', primaryKey: true } } as const;
+		const definition = schema({
+			seed: fields,
+			sink: fields,
+			__dbsp_write_source_1: fields,
+			__DBSP_WRITE_SOURCE_1: fields,
+		});
+		const adapter = createPgCompileOnlyAdapter({ model: definition.model });
+		const read = (from: string): QueryIntent => ({
+			type: 'select',
+			from,
+			select: { type: 'fields', fields: ['id'] },
+		});
+		const write = {
+			type: 'insert_from',
+			table: 'sink',
+			source: 'picked',
+		} as const;
+		const table = read('__dbsp_write_source_1');
+		const quoted = read('__DBSP_WRITE_SOURCE_1');
+		const seed = read('seed');
+		const alias: QueryIntent = {
+			...seed,
+			joins: [
+				{
+					type: 'inner',
+					table: 'sink',
+					alias: '__dbsp_write_source_1',
+					on: eq('seed.id', ref('__dbsp_write_source_1.id')),
+				},
+			],
+		};
+		for (const bundle of [
+			{ mutation: { ...write, sourceQuery: table } },
+			{ mutation: { ...write, sourceQuery: alias } },
+			{
+				bindings: new Map([
+					['__dbsp_write_source_1', seed],
+					['picked', seed],
+				]),
+				mutation: { ...write, sourceQuery: seed },
+			},
+		]) {
+			expect
+				.soft(() => adapter.compile(bundle))
+				.toThrow(
+					"Internal name '__dbsp_write_source_1' for binding 'picked' collides",
+				);
+		}
+		const result = adapter.compile({
+			mutation: { ...write, sourceQuery: quoted },
+		});
+		expect([result.sql, result.parameters]).toStrictEqual([
+			'WITH __dbsp_write_source_1 AS (SELECT "__DBSP_WRITE_SOURCE_1".id FROM "__DBSP_WRITE_SOURCE_1") INSERT INTO sink (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1',
+			[],
+		]);
 	});
 
 	it('rejects direct CompiledNqlQuery.bindings malicious bind name before WITH CTE emission', () => {

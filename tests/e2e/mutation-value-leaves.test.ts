@@ -6801,6 +6801,256 @@ copied | select id`;
 				)
 			).rows;
 
+		it.each([
+			{
+				recursive: false,
+				sql: 'WITH __dbsp_write_source_1 AS (SELECT picked.id FROM picked), __dbsp_write_source_2 AS (SELECT seed.id FROM seed), written AS (INSERT INTO archive (id) SELECT __dbsp_write_source_2.id AS id FROM __dbsp_write_source_2 RETURNING archive.id AS id), logged AS (INSERT INTO audit (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1 RETURNING audit.id AS id), walk AS (SELECT seed.id FROM seed) SELECT logged.id FROM logged',
+				audit: [{ id: 8 }],
+			},
+			{
+				recursive: true,
+				sql: 'WITH RECURSIVE __dbsp_write_source_1 AS (SELECT __dbsp_write_source_2.id FROM __dbsp_write_source_2), __dbsp_write_source_2 AS (SELECT seed.id FROM seed), written AS (INSERT INTO archive (id) SELECT __dbsp_write_source_2.id AS id FROM __dbsp_write_source_2 RETURNING archive.id AS id), logged AS (INSERT INTO audit (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1 RETURNING audit.id AS id), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk) SELECT logged.id FROM logged',
+				audit: [{ id: 1 }, { id: 2 }],
+			},
+		])(
+			'keeps an earlier structured read under final WITH recursive=$recursive',
+			async ({ recursive, sql: expectedSql, audit }) => {
+				await fixture.query(`
+				CREATE TEMP TABLE seed (id int4);
+				CREATE TEMP TABLE picked (id int4);
+				CREATE TEMP TABLE audit (id int4);
+				INSERT INTO seed VALUES (1), (2);
+				INSERT INTO picked VALUES (8)
+			`);
+				const fields = { id: 'integer' } as const;
+				const definition = schema({
+					seed: fields,
+					picked: fields,
+					archive: fields,
+					audit: fields,
+				});
+				const adapter = createPgAdapter(fixture, { model: definition.model });
+				const read = (from: string): QueryIntent => ({
+					type: 'select',
+					from,
+					select: { type: 'fields', fields: ['id'] },
+				});
+				const picked = read('seed');
+				const observed = read('picked');
+				const bundle: CompiledNqlQuery = {
+					bindings: new Map([
+						['observed', observed],
+						['picked', picked],
+						['written', picked],
+						['logged', observed],
+					]),
+					mutationBindings: new Map([
+						[
+							'written',
+							{
+								type: 'insert_from',
+								table: 'archive',
+								source: 'picked',
+								sourceQuery: picked,
+								returning: ['id'],
+							},
+						],
+						[
+							'logged',
+							{
+								type: 'insert_from',
+								table: 'audit',
+								source: 'observed',
+								sourceQuery: observed,
+								returning: ['id'],
+							},
+						],
+					]),
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: recursive
+							? [
+									{
+										kind: 'rawCte',
+										name: 'walk',
+										base: read('seed'),
+										step: read('walk'),
+										unionAll: false,
+									},
+								]
+							: [{ kind: 'simpleCte', name: 'walk', query: read('seed') }],
+						query: read('logged'),
+					},
+				};
+				const compiled = adapter.compile(bundle);
+				expect
+					.soft([compiled.sql, compiled.parameters])
+					.toStrictEqual([expectedSql, []]);
+				await adapter.execute(compiled);
+				expect(
+					(await fixture.query('SELECT id FROM archive ORDER BY id')).rows,
+				).toStrictEqual([{ id: 1 }, { id: 2 }]);
+				expect(
+					(await fixture.query('SELECT id FROM audit ORDER BY id')).rows,
+				).toStrictEqual(audit);
+			},
+		);
+
+		it.each([
+			{ sourceType: 'text', value: 'a label', expectedCast: 'text[]' },
+			{
+				sourceType: 'pg_catalog.uuid',
+				value: key1,
+				expectedCast: 'pg_catalog.uuid[]',
+			},
+		])(
+			'uses the projected comparison type $sourceType from final recursive scope',
+			async ({ sourceType, value, expectedCast }) => {
+				await fixture.query(`
+				CREATE TEMP TABLE seed (id int4, key ${sourceType});
+				CREATE TEMP TABLE picked (id int4, key pg_catalog.uuid);
+				CREATE TEMP TABLE audit (id int4, key text)
+			`);
+				await fixture.query('INSERT INTO seed VALUES (1, $1)', [value]);
+				const plain = { id, key: 'text' } as const;
+				const uuidFields = {
+					id,
+					key: { type: 'uuid', dbType: 'pg_catalog.uuid' },
+				} as const;
+				const model = schema({
+					seed: sourceType === 'text' ? plain : uuidFields,
+					picked: uuidFields,
+					audit: plain,
+				}).model;
+				const adapter = createPgAdapter(fixture, { model });
+				const read = (from: string, fields: string[]): QueryIntent => ({
+					type: 'select',
+					from,
+					select: { type: 'fields', fields },
+				});
+				const observed = read('picked', ['id', 'key']);
+				const bound = read('seed', ['id', 'key']);
+				const bundle: CompiledNqlQuery = {
+					bindings: new Map([
+						['observed', observed],
+						['picked', bound],
+						['logged', observed],
+					]),
+					mutationBindings: new Map([
+						[
+							'logged',
+							{
+								type: 'insert_from',
+								table: 'audit',
+								source: 'observed',
+								sourceQuery: observed,
+								where: any('key', [value]),
+								returning: ['id'],
+							},
+						],
+					]),
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: [
+							{
+								kind: 'rawCte',
+								name: 'walk',
+								base: read('seed', ['id']),
+								step: read('walk', ['id']),
+								unionAll: false,
+							},
+						],
+						query: read('logged', ['id']),
+					},
+				};
+				const compiled = adapter.compile(bundle);
+				expect
+					.soft([compiled.sql, compiled.parameters])
+					.toStrictEqual([
+						`WITH RECURSIVE __dbsp_write_source_1 AS (SELECT picked.id, picked.key FROM picked), picked AS (SELECT seed.id, seed.key FROM seed), logged AS (INSERT INTO audit (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($1 AS ${expectedCast})) RETURNING audit.id AS id), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk) SELECT logged.id FROM logged`,
+						[[value]],
+					]);
+				await adapter.execute(compiled);
+				expect(
+					(await fixture.query('SELECT id, key FROM audit ORDER BY id')).rows,
+				).toStrictEqual([{ id: 1, key: value }]);
+			},
+		);
+
+		it('keeps the text output of an include CTE visible in the final recursive scope', async () => {
+			await fixture.query(`
+				CREATE TEMP TABLE author_cte (id int4, email pg_catalog.uuid);
+				CREATE TEMP TABLE audit (id int4, email text)
+			`);
+			const definition = schema({
+				...tables,
+				author_cte: { id, email: { type: 'uuid', dbType: 'pg_catalog.uuid' } },
+				audit: { id, email: 'text' },
+			});
+			const adapter = createPgAdapter(fixture, { model: definition.model });
+			const db = createOrm({ schema: definition, adapter });
+			const builder = db
+				.select('posts')
+				.include('author')
+				.withPlanOptions({ defaultIncludeStrategy: 'cte' });
+			const leaf = (
+				builder as typeof builder & {
+					buildRelationalReadIntent(
+						path: string,
+						cteNames: string[],
+					): QueryIntent;
+				}
+			).buildRelationalReadIntent('CTE query', ['walk']);
+			const read = (from: string, fields: string[]): QueryIntent => ({
+				type: 'select',
+				from,
+				select: { type: 'fields', fields },
+			});
+			const source = read('author_cte', ['id', 'email']);
+			const compiled = adapter.compile({
+				bindings: new Map([
+					['observed', source],
+					['written', source],
+				]),
+				mutationBindings: new Map([
+					[
+						'written',
+						{
+							type: 'insert_from',
+							table: 'audit',
+							source: 'observed',
+							sourceQuery: source,
+							where: any('email', ['a@x']),
+							returning: ['id'],
+						},
+					],
+				]),
+				cteQuery: {
+					kind: 'cteQuery',
+					ctes: [
+						{
+							kind: 'rawCte',
+							name: 'walk',
+							base: read('users', ['id']),
+							step: read('walk', ['id']),
+							unionAll: false,
+						},
+					],
+					query: leaf,
+				},
+			});
+			expect
+				.soft([compiled.sql, compiled.parameters])
+				.toStrictEqual([
+					'WITH RECURSIVE __dbsp_write_source_1 AS (SELECT author_cte.id, author_cte.email FROM author_cte), written AS (INSERT INTO audit (id, email) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.email AS email FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.email = ANY (CAST($1 AS text[])) RETURNING audit.id AS id), walk AS (SELECT users.id FROM users UNION SELECT walk.id FROM walk), author_cte AS (SELECT users_inner_0.* FROM users AS users_inner_0) SELECT posts.* FROM posts LEFT JOIN author_cte AS author_ref_0 ON posts.uid = author_ref_0.id',
+					[['a@x']],
+				]);
+			await adapter.execute(compiled);
+			expect(
+				(await fixture.query('SELECT id, email FROM audit')).rows,
+			).toStrictEqual([{ id: 1, email: 'a@x' }]);
+		});
+
 		it('keeps names referenced by a source condition in their original scope', async () => {
 			const db = fixtureOrm();
 			const shadowed = db.nql`posts | where id > ${1} | bind posts
@@ -6808,7 +7058,7 @@ insert into archive from posts where score in (posts | where score = ${0} | sele
 			const dump = shadowed.dump();
 			if (!('parameters' in dump)) throw new Error('Expected a mutation dump');
 			expect([dump.sql, dump.parameters]).toStrictEqual([
-				'WITH posts AS (SELECT posts.* FROM posts WHERE posts.id > $1) INSERT INTO archive (id, score, key, uid) SELECT posts.id AS id, posts.score AS score, posts.key AS key, posts.uid AS uid FROM posts WHERE posts.score = ANY (SELECT posts_subq_0.id FROM posts AS posts_subq_0 WHERE posts_subq_0.score = $2)',
+				'WITH __dbsp_write_source_1 AS (SELECT posts.* FROM posts WHERE posts.id > $1) INSERT INTO archive (id, score, key, uid) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score, __dbsp_write_source_1.key AS key, __dbsp_write_source_1.uid AS uid FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.score = ANY (SELECT posts_subq_0.id FROM __dbsp_write_source_1 AS posts_subq_0 WHERE posts_subq_0.score = $2)',
 				[1, 0],
 			]);
 			await shadowed.run();
@@ -6816,6 +7066,35 @@ insert into archive from posts where score in (posts | where score = ${0} | sele
 			await db.nql`posts | where id > ${1} | bind src
 insert into archive from src where score in (posts | where score = ${0} | select id)`.run();
 			expect(await archived()).toStrictEqual([second]);
+		});
+
+		it('keeps a model relation directed to the selected binding in a second write source', async () => {
+			await fixture.query(
+				'CREATE TEMP TABLE author_copies (id int4, email text)',
+			);
+			const definition = schema({
+				...tables,
+				author_copies: { id, email: 'text' },
+			});
+			const parsed = compileNql(
+				"users | where id = 2 | select id, email | bind users\nposts | where some(author).email = 'a@x' | select id, score, key, uid | bind filtered\ninsert into author_copies from users | select id | bind copied\ninsert into archive from filtered | select id",
+				definition.model,
+			);
+			if (!parsed.success || !parsed.ast)
+				throw new Error('Expected the composed writes');
+			const adapter = createPgAdapter(fixture, { model: definition.model });
+			const compiled = adapter.compile(parsed.ast);
+			expect
+				.soft([compiled.sql, compiled.parameters])
+				.toStrictEqual([
+					'WITH __dbsp_write_source_1 AS (SELECT users.id, users.email FROM users WHERE users.id = $1), __dbsp_write_source_2 AS (SELECT posts.id, posts.score, posts.key, posts.uid FROM posts WHERE EXISTS (SELECT 1 FROM __dbsp_write_source_1 AS users_exists_0 WHERE posts.uid = users_exists_0.id AND users_exists_0.email = $2)), copied AS (INSERT INTO author_copies (id, email) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.email AS email FROM __dbsp_write_source_1 RETURNING author_copies.id AS id) INSERT INTO archive (id, score, key, uid) SELECT __dbsp_write_source_2.id AS id, __dbsp_write_source_2.score AS score, __dbsp_write_source_2.key AS key, __dbsp_write_source_2.uid AS uid FROM __dbsp_write_source_2 RETURNING archive.id AS id',
+					[2, 'a@x'],
+				]);
+			await adapter.execute(compiled);
+			expect(await archived()).toStrictEqual([]);
+			expect(
+				(await fixture.query('SELECT id, email FROM author_copies')).rows,
+			).toStrictEqual([{ id: 2, email: 'b@x' }]);
 		});
 
 		it('preserves the limit and output columns of read bindings used for writes', async () => {
@@ -6837,7 +7116,7 @@ insert into narrow from src`;
 			const dump = repeated.dump();
 			if (!('parameters' in dump)) throw new Error('Expected a mutation dump');
 			expect(dump.sql).toBe(
-				'WITH src AS (SELECT posts.id, posts.score FROM posts) INSERT INTO narrow (id, score) SELECT src.id AS id, src.score AS score FROM src',
+				'WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts) INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1',
 			);
 			expect(dump.parameters).toStrictEqual([]);
 			await repeated.run();
@@ -6859,8 +7138,18 @@ upsert into archive on id from src`.run();
 		it('updates a projected conflict and retains the unprojected columns', async () => {
 			const db = fixtureOrm({ posts: eq('score', 0), archive: eq('score', 0) });
 			await fixture.query('INSERT INTO archive VALUES (1, 9, $1, 2)', [key9]);
-			await db.nql`posts | select id, score | bind src
-upsert into archive on id from src`.run();
+			const projected = db.nql`posts | select id, score | bind excluded
+upsert into archive on id from excluded`;
+			const dumped = projected.dump();
+			if (!('parameters' in dumped))
+				throw new Error('Expected a mutation dump');
+			expect
+				.soft([dumped.sql, dumped.parameters])
+				.toStrictEqual([
+					'WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts WHERE posts.score = $1) INSERT INTO archive (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 ON CONFLICT (id) DO UPDATE SET score = excluded.score',
+					[0],
+				]);
+			await projected.run();
 			expect(await archived()).toStrictEqual([
 				{ id: 1, score: 0, key: key9, uid: 2 },
 			]);
@@ -6869,6 +7158,190 @@ upsert into archive on id from src`.run();
 			await fixture.query('INSERT INTO archive VALUES (1, 9, $1, 2)', [key9]);
 			await db.nql`upsert into archive on id from posts`.run();
 			expect(await archived()).toStrictEqual([first]);
+		});
+
+		it('keeps the physical table reachable from a PostgreSQL conflict action', async () => {
+			await fixture.query('INSERT INTO archive VALUES (1, 7, $1, 1)', [key1]);
+			const dumped = fixtureOrm()
+				.nql`posts | where id = ${1} | select id, score | bind posts
+upsert into archive on id from posts`.dump();
+			if (!('parameters' in dumped))
+				throw new Error('Expected a mutation dump');
+			expect
+				.soft([dumped.sql, dumped.parameters])
+				.toStrictEqual([
+					'WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1) INSERT INTO archive (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 ON CONFLICT (id) DO UPDATE SET score = excluded.score',
+					[1],
+				]);
+			const conflict = await fixture.query(
+				`${dumped.sql} + 9 WHERE EXISTS (SELECT 1 FROM posts WHERE posts.id = $2)`,
+				[...dumped.parameters, 2],
+			);
+			expect(conflict.rowCount).toBe(1);
+			expect(await archived()).toStrictEqual([{ ...first, score: 9 }]);
+		});
+
+		it.each(['(SELECT max(id) FROM posts)', '7'])(
+			'refuses opaque final projection %s before the composed write reaches PostgreSQL',
+			async (expression) => {
+				const adapter = createPgAdapter(fixture, {
+					model: schema(tables).model,
+				});
+				const source: QueryIntent = {
+					type: 'select',
+					from: 'posts',
+					where: eq('id', 1),
+					select: { type: 'fields', fields: ['id', 'score'] },
+				};
+				const bundle: CompiledNqlQuery = {
+					bindings: new Map([
+						['posts', source],
+						['copied', source],
+					]),
+					mutationBindings: new Map([
+						[
+							'copied',
+							{
+								type: 'insert_from',
+								table: 'narrow',
+								source: 'posts',
+								sourceQuery: source,
+								returning: ['id'],
+							},
+						],
+					]),
+					query: {
+						type: 'select',
+						from: 'users',
+						select: {
+							type: 'expressions',
+							columns: [raw(expression, 'id').intent],
+						},
+					},
+				};
+				const sent = vi.spyOn(fixture, 'query');
+				try {
+					await expect
+						.soft((async () => adapter.execute(adapter.compile(bundle)))())
+						.rejects.toThrow(
+							"Opaque SQL can see the write source binding 'posts'. Use a structured reference or read the source table directly.",
+						);
+					expect.soft(sent).not.toHaveBeenCalled();
+				} finally {
+					sent.mockRestore();
+				}
+				expect(
+					(await fixture.query('SELECT id FROM narrow ORDER BY id')).rows,
+				).toStrictEqual([]);
+			},
+		);
+
+		it('allows an opaque physical read before its non-recursive CTE is visible', async () => {
+			const adapter = createPgAdapter(fixture, { model: schema(tables).model });
+			const source: QueryIntent = {
+				type: 'select',
+				from: 'users',
+				where: eq('id', 1),
+				select: {
+					type: 'expressions',
+					columns: [raw('(SELECT max(id) FROM posts)', 'id').intent],
+				},
+			};
+			const compiled = adapter.compileInsertFrom({
+				type: 'insert_from',
+				table: 'archive',
+				source: 'posts',
+				sourceQuery: source,
+				returning: ['id'],
+			});
+			expect
+				.soft([compiled.sql, compiled.parameters])
+				.toStrictEqual([
+					'WITH __dbsp_write_source_1 AS (SELECT (SELECT max(id) FROM posts) AS id FROM users WHERE users.id = $1) INSERT INTO archive (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1 RETURNING archive.id AS id',
+					[1],
+				]);
+			await adapter.execute(compiled);
+			expect(await archived()).toStrictEqual([
+				{ id: 2, score: null, key: null, uid: null },
+			]);
+		});
+
+		it('evaluates two independent fallbacks using the same read once each', async () => {
+			await fixture.query('CREATE TEMP SEQUENCE write_source_calls');
+			const adapter = createPgAdapter(fixture, { model: schema(tables).model });
+			const source: QueryIntent = {
+				type: 'select',
+				from: 'users',
+				where: eq('id', 1),
+				select: {
+					type: 'expressions',
+					columns: [raw("nextval('write_source_calls')::int", 'id').intent],
+				},
+			};
+			const write = {
+				type: 'insert_from',
+				source: 'picked',
+				sourceQuery: source,
+				returning: ['id'],
+			} as const;
+			const bundle: CompiledNqlQuery = {
+				bindings: new Map([['copied', source]]),
+				mutationBindings: new Map([['copied', { ...write, table: 'archive' }]]),
+				mutation: { ...write, table: 'narrow' },
+			};
+			const compiled = adapter.compile(bundle);
+			expect
+				.soft([compiled.sql, compiled.parameters])
+				.toStrictEqual([
+					"WITH copied AS (WITH __dbsp_write_source_1 AS (SELECT nextval('write_source_calls')::int AS id FROM users WHERE users.id = $1) INSERT INTO archive (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1 RETURNING archive.id AS id), __dbsp_write_source_2 AS (SELECT nextval('write_source_calls')::int AS id FROM users WHERE users.id = $2) INSERT INTO narrow (id) SELECT __dbsp_write_source_2.id AS id FROM __dbsp_write_source_2 RETURNING narrow.id AS id",
+					[1, 1],
+				]);
+			const again = adapter.compile(bundle);
+			expect([again.sql, again.parameters]).toStrictEqual([
+				compiled.sql,
+				compiled.parameters,
+			]);
+			await adapter.execute(compiled);
+			expect(
+				(
+					await fixture.query(
+						'SELECT id FROM archive UNION ALL SELECT id FROM narrow ORDER BY id',
+					)
+				).rows,
+			).toStrictEqual([{ id: 1 }, { id: 2 }]);
+			expect(
+				(await fixture.query('SELECT last_value FROM write_source_calls')).rows,
+			).toStrictEqual([{ last_value: '2' }]);
+		});
+
+		it('refuses a generated-name collision in tag dump and execution', async () => {
+			const write = fixtureOrm()
+				.nql`posts | select id, score | bind __dbsp_write_source_1
+insert into narrow from __dbsp_write_source_1`;
+			const collision =
+				"Internal name '__dbsp_write_source_1' for binding '__dbsp_write_source_1' collides";
+			expect.soft(() => write.dump()).toThrow(collision);
+			const client = await fixture.connect();
+			const sent = vi.spyOn(client, 'query');
+			client.release();
+			try {
+				await expect.soft(write.run()).rejects.toThrow(collision);
+				const sql = sent.mock.calls.map(([input]: readonly unknown[]) =>
+					typeof input === 'string'
+						? input
+						: input && typeof input === 'object' && 'text' in input
+							? input.text
+							: undefined,
+				);
+				expect
+					.soft(sql)
+					.not.toContainEqual(expect.stringContaining('INSERT INTO narrow'));
+			} finally {
+				sent.mockRestore();
+			}
+			expect(
+				(await fixture.query('SELECT id FROM narrow ORDER BY id')).rows,
+			).toStrictEqual([]);
 		});
 
 		it('reports the inline write and its separate snapshot through the existing hooks', async () => {
@@ -7003,7 +7476,7 @@ insert into archive from posts where id in (archive | select id)`,
 		});
 	});
 
-	it('nql: preserves UUID operator and snapshot-domain resolution for bound writes', async () => {
+	it('nql: types native UUID lists and preserves the snapshot-domain comparison', async () => {
 		const pool = new Pool({
 			connectionString: process.env.DATABASE_URL,
 			max: 1,
@@ -7016,6 +7489,10 @@ insert into archive from posts where id in (archive | select id)`,
 				CREATE DOMAIN nql_write_uuid_policy.uuid AS text;
 				CREATE TABLE nql_write_uuid_data.items (id int4 PRIMARY KEY, key pg_catalog.uuid);
 				CREATE TABLE nql_write_uuid_data.destination (id int4 PRIMARY KEY, key pg_catalog.uuid);
+				CREATE TABLE nql_write_uuid_data.positional (id int4 PRIMARY KEY, key pg_catalog.uuid);
+				CREATE TABLE nql_write_uuid_data.forwarded_out (id int4 PRIMARY KEY, forwarded_key pg_catalog.uuid);
+				CREATE TABLE nql_write_uuid_data.domain_in (id int4 PRIMARY KEY, key nql_write_uuid_policy.uuid);
+				CREATE TABLE nql_write_uuid_data.domain_out (id int4 PRIMARY KEY, key nql_write_uuid_policy.uuid);
 				CREATE TABLE nql_write_uuid_data.snapshot_out (id int4 PRIMARY KEY, key nql_write_uuid_policy.uuid);
 				CREATE FUNCTION nql_write_uuid_policy.uuid_eq_urn(pg_catalog.uuid, pg_catalog.text) RETURNS boolean
 					LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT 'urn:uuid:' || $1::pg_catalog.text = $2 $$;
@@ -7033,7 +7510,11 @@ insert into archive from posts where id in (archive | select id)`,
 				key: { type: 'uuid', dbType: 'pg_catalog.uuid' },
 			} as const;
 			const typed = createOrm({
-				schema: schema({ items: fields, destination: fields }),
+				schema: schema({
+					items: fields,
+					destination: fields,
+					forwarded_out: { id, forwarded_key: fields.key },
+				}),
 				adapter,
 			}).withSchema('nql_write_uuid_data');
 			const urn = `urn:uuid:${uuid}`;
@@ -7042,27 +7523,191 @@ insert into destination from picked where key = ANY(${[urn]}) | select id`;
 			const selectedDump = selected.dump();
 			if (!('parameters' in selectedDump))
 				throw new Error('Expected a mutation dump');
-			expect([selectedDump.sql, selectedDump.parameters]).toStrictEqual([
-				'WITH picked AS (SELECT items.id, items.key FROM nql_write_uuid_data.items) INSERT INTO nql_write_uuid_data.destination (id, key) SELECT picked.id AS id, picked.key AS key FROM picked WHERE picked.key = ANY (CAST($1 AS text[])) RETURNING destination.id AS id',
-				[[urn]],
-			]);
-			await expect(selected.all()).resolves.toStrictEqual([{ id: 1 }]);
-			expect(
+			expect
+				.soft([selectedDump.sql, selectedDump.parameters])
+				.toStrictEqual([
+					'WITH __dbsp_write_source_1 AS (SELECT items.id, items.key FROM nql_write_uuid_data.items) INSERT INTO nql_write_uuid_data.destination (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($1 AS pg_catalog.uuid[])) RETURNING destination.id AS id',
+					[[urn]],
+				]);
+			const destination = async () =>
 				(
 					await pool.query(
-						'SELECT id, key FROM nql_write_uuid_data.destination',
+						'SELECT id, key FROM nql_write_uuid_data.destination ORDER BY id',
 					)
-				).rows,
-			).toStrictEqual([{ id: 1, key: uuid }]);
-			await expect(
-				pool.query(
-					selectedDump.sql.replace(
-						'CAST($1 AS text[])',
-						'CAST($1 AS pg_catalog.uuid[])',
-					),
+				).rows;
+			await expect
+				.soft(selected.all())
+				.rejects.toMatchObject({ code: '22P02' });
+			expect.soft(await destination()).toStrictEqual([]);
+
+			await pool.query('TRUNCATE nql_write_uuid_data.destination');
+			await pool.query('SET search_path TO nql_write_uuid_policy, pg_catalog');
+			const previous = '00000000-0000-0000-0000-000000000009';
+			await pool.query(
+				'INSERT INTO nql_write_uuid_data.destination VALUES (1, $1)',
+				[previous],
+			);
+			const canonical = typed.nql`items | select id, key | bind picked
+upsert into destination on id from picked where key = ANY(${[uuid]}) | select id`;
+			const canonicalDump = canonical.dump();
+			if (!('parameters' in canonicalDump))
+				throw new Error('Expected a mutation dump');
+			expect
+				.soft([canonicalDump.sql, canonicalDump.parameters])
+				.toStrictEqual([
+					'WITH __dbsp_write_source_1 AS (SELECT items.id, items.key FROM nql_write_uuid_data.items) INSERT INTO nql_write_uuid_data.destination (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($1 AS pg_catalog.uuid[])) ON CONFLICT (id) DO UPDATE SET key = excluded.key RETURNING destination.id AS id',
+					[[uuid]],
+				]);
+			await expect.soft(canonical.all()).resolves.toStrictEqual([{ id: 1 }]);
+			expect.soft(await destination()).toStrictEqual([{ id: 1, key: uuid }]);
+			await pool.query('SET search_path TO nql_write_uuid_policy, pg_catalog');
+			const rejectedUpdate = typed.nql`items | select id, key | bind picked
+upsert into destination on id from picked where key = ANY(${[urn]}) | select id`;
+			await expect
+				.soft(rejectedUpdate.all())
+				.rejects.toMatchObject({ code: '22P02' });
+			expect.soft(await destination()).toStrictEqual([{ id: 1, key: uuid }]);
+
+			await pool.query(
+				'TRUNCATE nql_write_uuid_data.destination; SET array_nulls TO on',
+			);
+			const nullComparison = typed.nql`items | select id, key | bind picked
+insert into destination from picked where not (key = ANY(${[null]})) | select id`;
+			const nullDump = nullComparison.dump();
+			if (!('parameters' in nullDump))
+				throw new Error('Expected a mutation dump');
+			expect
+				.soft([nullDump.sql, nullDump.parameters])
+				.toStrictEqual([
+					'WITH __dbsp_write_source_1 AS (SELECT items.id, items.key FROM nql_write_uuid_data.items) INSERT INTO nql_write_uuid_data.destination (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE NOT (__dbsp_write_source_1.key = ANY (CAST($1 AS pg_catalog.uuid[]))) RETURNING destination.id AS id',
+					[[null]],
+				]);
+			await expect.soft(nullComparison.all()).resolves.toStrictEqual([]);
+			expect.soft(await destination()).toStrictEqual([]);
+			await pool.query('SET array_nulls TO off');
+			await expect
+				.soft(nullComparison.all())
+				.rejects.toMatchObject({ code: '22P02' });
+			expect.soft(await destination()).toStrictEqual([]);
+			await pool.query(
+				'RESET array_nulls; SET search_path TO nql_write_uuid_policy, pg_catalog',
+			);
+
+			const definition = schema({
+				items: fields,
+				destination: fields,
+				positional: fields,
+			});
+			const read: QueryIntent = {
+				type: 'select',
+				from: 'items',
+				select: { type: 'fields', fields: ['id', 'key'] },
+			};
+			const shared: CompiledNqlQuery = {
+				bindings: new Map([
+					['picked', read],
+					['copied', read],
+				]),
+				mutationBindings: new Map([
+					[
+						'copied',
+						{
+							type: 'insert_from',
+							table: 'positional',
+							source: 'picked',
+							where: any('key', [urn]),
+							returning: ['id'],
+						},
+					],
+				]),
+				mutation: {
+					type: 'insert_from',
+					table: 'destination',
+					source: 'picked',
+					sourceQuery: read,
+				},
+			};
+			await pool.query('TRUNCATE nql_write_uuid_data.destination');
+			const copied = adapter.compile(shared, {
+				model: definition.model,
+				schemaName: 'nql_write_uuid_data',
+			});
+			expect
+				.soft([copied.sql, copied.parameters])
+				.toStrictEqual([
+					'WITH __dbsp_write_source_1 AS (SELECT items.id, items.key FROM nql_write_uuid_data.items), copied AS (INSERT INTO nql_write_uuid_data.positional SELECT * FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($1 AS text[])) RETURNING positional.id AS id) INSERT INTO nql_write_uuid_data.destination (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1',
 					[[urn]],
-				),
-			).rejects.toMatchObject({ code: '22P02' });
+				]);
+			await adapter.execute(copied);
+			expect.soft(await destination()).toStrictEqual([{ id: 1, key: uuid }]);
+			expect
+				.soft(
+					(
+						await pool.query(
+							'SELECT id, key FROM nql_write_uuid_data.positional',
+						)
+					).rows,
+				)
+				.toStrictEqual([{ id: 1, key: uuid }]);
+
+			await pool.query(
+				'INSERT INTO nql_write_uuid_data.domain_in VALUES (1, $1)',
+				[uuid],
+			);
+			const ambiguous = { id, key: 'uuid' } as const;
+			const domains = createOrm({
+				schema: schema({ domain_in: ambiguous, domain_out: ambiguous }),
+				adapter,
+			}).withSchema('nql_write_uuid_data');
+			const domainCopy = domains.nql`domain_in | select id, key | bind picked
+insert into domain_out from picked where key = ANY(${[uuid]})`;
+			const domainDump = domainCopy.dump();
+			if (!('parameters' in domainDump))
+				throw new Error('Expected a mutation dump');
+			expect
+				.soft([domainDump.sql, domainDump.parameters])
+				.toStrictEqual([
+					'WITH __dbsp_write_source_1 AS (SELECT domain_in.id, domain_in.key FROM nql_write_uuid_data.domain_in) INSERT INTO nql_write_uuid_data.domain_out (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($1 AS text[]))',
+					[[uuid]],
+				]);
+			await domainCopy.run();
+			expect
+				.soft(
+					(
+						await pool.query(
+							'SELECT id, key FROM nql_write_uuid_data.domain_out',
+						)
+					).rows,
+				)
+				.toStrictEqual([{ id: 1, key: uuid }]);
+
+			const forwarded = typed.nql`items | select id, key | bind snapshot
+update items set key = ${previous} where id = 1 | select id | bind updated
+snapshot | select id, key as forwarded_key | bind forwarded
+insert into forwarded_out from forwarded where forwarded_key = ANY(${[uuid]}) | select id`;
+			const forwardedDump = forwarded.dump();
+			if (!('parameters' in forwardedDump))
+				throw new Error('Expected a mutation dump');
+			expect
+				.soft([forwardedDump.sql, forwardedDump.parameters])
+				.toStrictEqual([
+					'WITH snapshot(id, key) AS (SELECT NULL::integer AS id, NULL::pg_catalog.uuid AS key WHERE false), __dbsp_write_source_1 AS (SELECT snapshot.id, snapshot.key AS forwarded_key FROM snapshot) INSERT INTO nql_write_uuid_data.forwarded_out (id, forwarded_key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.forwarded_key AS forwarded_key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.forwarded_key = ANY (CAST($1 AS pg_catalog.uuid[])) RETURNING forwarded_out.id AS id',
+					[[uuid]],
+				]);
+			await expect.soft(forwarded.all()).resolves.toStrictEqual([{ id: 1 }]);
+			expect
+				.soft(
+					(
+						await pool.query(
+							'SELECT id, forwarded_key FROM nql_write_uuid_data.forwarded_out',
+						)
+					).rows,
+				)
+				.toStrictEqual([{ id: 1, forwarded_key: uuid }]);
+			await pool.query(
+				'UPDATE nql_write_uuid_data.items SET key = $1 WHERE id = 1',
+				[uuid],
+			);
 
 			await pool.query('RESET search_path');
 			const model = await adapter.introspect({ schema: 'nql_write_uuid_data' });
@@ -7076,7 +7721,7 @@ insert into snapshot_out from r where key = ANY(${[uuid]})`.dump();
 			if (!('parameters' in preview))
 				throw new Error('Expected a mutation dump');
 			expect([preview.sql, preview.parameters]).toStrictEqual([
-				'WITH r(id, key) AS (SELECT NULL::int4 AS id, NULL::uuid AS key WHERE false) INSERT INTO nql_write_uuid_data.snapshot_out (id, key) SELECT r.id AS id, r.key AS key FROM r WHERE r.key = ANY (CAST($1 AS text[]))',
+				'WITH __dbsp_write_source_1(id, key) AS (SELECT NULL::int4 AS id, NULL::uuid AS key WHERE false) INSERT INTO nql_write_uuid_data.snapshot_out (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($1 AS text[]))',
 				[[uuid]],
 			]);
 			const client = await pool.connect();
@@ -7088,7 +7733,7 @@ update items set key = ${'00000000-0000-0000-0000-000000000009'} where id = 1 | 
 insert into snapshot_out from snapshot where key = ANY(${['not-a-uuid']}) | select id`;
 				await expect(write.all()).resolves.toStrictEqual([]);
 				const captureSql =
-					'WITH snapshot(id, key) AS (SELECT NULL::int4 AS id, NULL::uuid AS key WHERE false UNION ALL VALUES (CAST($1 AS int4), CAST($2 AS uuid))) INSERT INTO nql_write_uuid_data.snapshot_out (id, key) SELECT snapshot.id AS id, snapshot.key AS key FROM snapshot WHERE snapshot.key = ANY (CAST($3 AS text[])) RETURNING snapshot_out.id AS id';
+					'WITH __dbsp_write_source_1(id, key) AS (SELECT NULL::int4 AS id, NULL::uuid AS key WHERE false UNION ALL VALUES (CAST($1 AS int4), CAST($2 AS uuid))) INSERT INTO nql_write_uuid_data.snapshot_out (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($3 AS text[])) RETURNING snapshot_out.id AS id';
 				expect(sent).toHaveBeenCalledWith(captureSql, [
 					1,
 					uuid,

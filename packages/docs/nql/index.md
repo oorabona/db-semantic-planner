@@ -1662,7 +1662,7 @@ console.log(created.sql);
 console.log(created.parameters);
 ```
 
-Read-only `| bind` pipelines can feed a final mutation. The bound query is compiled as a CTE and all tag interpolations share one generated params map across the whole template:
+Read-only `| bind` pipelines can feed a final mutation. The bound query is compiled as a leading CTE with an adapter-generated name. Structured references keep reading the same binding, even when its NQL name matches a table. All tag interpolations share one generated params map across the whole template:
 
 ```typescript
 const archivedDrafts = orm.nql<unknown>`posts
@@ -1680,6 +1680,10 @@ console.log(archivedDrafts.parameters);
 ```
 
 `insert into … from <binding>` and `upsert into … on … from <binding>` insert the columns the binding projects, by name (a binding without `select` projects every column of its table, and a column it repeats is inserted once); the target's other columns take their defaults, and a projected column the target table does not have is refused by name before SQL runs.
+
+An `ANY` predicate on a source output with a known native PostgreSQL UUID type binds its list as `pg_catalog.uuid[]`. PostgreSQL compares UUID values and rejects entries that it cannot read as UUIDs. An unqualified UUID declaration without confirmed catalog identity keeps its original comparison rules.
+
+Use structured query references when a predicate or projection needs a binding. When the renamed source is visible, the adapter refuses opaque SQL fragments because their relation references are unavailable to the compiler. To read a physical relation, express that read directly against the source table.
 
 `insert into … from <table>` copies the source columns by position. For a direct source within the bind limit, the output SQL puts the table's default filter first in the source `WHERE` and conjoins the supplied condition. The `LIMIT` applies to the rows selected by the combined predicate. A visible CTE can shadow an unqualified source name. Reads introduced by NQL mutation conditions, including relation predicates and subqueries, are unfiltered. A supplied read builder retains its own filter policy.
 
