@@ -11722,7 +11722,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				const insert = orm.nql`insert into posts set id = ${1}, meta = ${ids()}`;
 				expect(insert.dump()).toMatchObject({
 					sql: `INSERT INTO ${SCHEMA}.posts (id, meta) VALUES ($1, $2)`,
-				parameters: [1, '[42]'],
+					parameters: [1, '[42]'],
 				});
 				await insert.run();
 				expect(
