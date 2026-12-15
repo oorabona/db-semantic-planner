@@ -92,6 +92,10 @@ export class ColumnValidator {
 		return this.schema.getTable(name)?.columns.map((column) => column.name);
 	}
 
+	hasModelTable(name: string): boolean {
+		return this.schema.getTable(name) !== undefined;
+	}
+
 	/**
 	 * Resolve a physical column's neutral type info for binding-snapshot
 	 * type propagation (#213). Returns undefined when the table/column is

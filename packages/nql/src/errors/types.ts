@@ -59,6 +59,10 @@ export function isNqlNotYetSupportedError(
 	);
 }
 
+export function isNqlInsertFromTableMissing(error: NqlError): boolean {
+	return error.code === NqlErrorCodes.SEM_INSERT_FROM_TABLE_MISSING;
+}
+
 /** Warning (non-fatal issues) */
 export interface NqlWarning {
 	code: string;
@@ -89,6 +93,7 @@ export const NqlErrorCodes = {
 	SEM_INVALID_IDENTIFIER: 'ERR-SEM-006',
 	SEM_INVALID_SYNTAX: 'ERR-SEM-007',
 	SEM_UNREACHABLE: 'ERR-SEM-008',
+	SEM_INSERT_FROM_TABLE_MISSING: 'ERR-SEM-009',
 
 	// Limit errors
 	LIMIT_SUBQUERY_DEPTH: 'ERR-LIMIT-001',

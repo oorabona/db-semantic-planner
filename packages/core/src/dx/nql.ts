@@ -30,6 +30,7 @@ import { NON_SUBQUERY_BUILDER_BRAND } from './symbols.js';
 
 import {
 	type CompiledNqlQuery,
+	isNqlInsertFromTableMissing,
 	isNqlNotYetSupportedError,
 	type NqlCompilerOptions,
 	NqlLexer,
@@ -76,7 +77,7 @@ import type {
 import type { ModelIR, RelationIR } from '../model-ir.js';
 import type { PlanDecision, PlanReport } from '../planner.js';
 import { plan as executePlan, planInScope } from '../planner.js';
-import { ExecutionError } from './errors.js';
+import { ExecutionError, InvalidOperationError } from './errors.js';
 import { and } from './filters.js';
 import {
 	type HookErrorHandler,
@@ -1649,6 +1650,14 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 					notYet.construct,
 					notYet.position,
 					notYet.issue,
+				);
+			const missingInsertFromTable = result.errors?.find(
+				isNqlInsertFromTableMissing,
+			);
+			if (missingInsertFromTable)
+				throw new InvalidOperationError(
+					'insert_from',
+					missingInsertFromTable.message,
 				);
 			const errors =
 				result.errors?.map((e) => e.message).join(', ') ?? 'Unknown error';

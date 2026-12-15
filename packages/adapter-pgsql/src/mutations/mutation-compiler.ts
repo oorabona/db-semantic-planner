@@ -334,6 +334,10 @@ export interface InsertFromConfig {
 	targetTableMetadata?: MutationTableMetadata;
 	/** Source table to select from */
 	source: RelationBinding;
+	/** Optional range alias, distinct from any unqualified projected column. */
+	sourceAlias?: SqlIdentifier;
+	/** Resolve inferred projections as columns of the only FROM range. */
+	unqualifiedSourceColumns?: true;
 	/** Addressed target and source columns. */
 	columns?: {
 		target: SqlIdentifier;
@@ -881,7 +885,7 @@ export function compileInsertFrom(
 	state: CompilerState,
 ): Node {
 	const source = config.source;
-	const sourceAlias = source.qualifier;
+	const sourceAlias = config.sourceAlias ?? source.qualifier;
 	const sourceSchema =
 		source.kind === 'declared-table' && ctx.schema
 			? queryLocal(ctx.schema)
@@ -897,7 +901,9 @@ export function compileInsertFrom(
 			.map(sourceColumnPair)
 			.map(({ target, source: sourceColumn }) =>
 				sqlResTarget(
-					sqlColumnRef(sourceColumn, sourceAlias, sourceSchema),
+					config.unqualifiedSourceColumns
+						? sqlColumnRef(sourceColumn)
+						: sqlColumnRef(sourceColumn, sourceAlias, sourceSchema),
 					target,
 				),
 			);
@@ -932,14 +938,7 @@ export function compileInsertFrom(
 		SelectStmt: {
 			targetList,
 			fromClause: [
-				{
-					RangeVar: {
-						relname: sourceAlias,
-						...(sourceSchema !== undefined && { schemaname: sourceSchema }),
-						inh: true,
-						relpersistence: 'p',
-					},
-				},
+				sqlRangeVar(source.qualifier, config.sourceAlias, sourceSchema),
 			],
 			...(whereClause && { whereClause }),
 			...(limitCount && { limitCount }),

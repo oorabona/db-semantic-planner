@@ -170,7 +170,10 @@ import {
 	withLeadingCtes,
 } from './statement-ast.js';
 import { validateIdentifier } from './validate.js';
-import { privatelyNameWriteSources } from './write-source-names.js';
+import {
+	isPrivateWriteSourceName,
+	privatelyNameWriteSources,
+} from './write-source-names.js';
 import { writeSourceUuidType } from './write-source-types.js';
 
 export const POSTGRESQL_PARAMETER_LIMIT = 65_535;
@@ -1212,6 +1215,7 @@ export function compileInsertFrom(
 	intent: InsertFromIntent,
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
+	inferredColumns?: readonly string[],
 ): CompiledQuery {
 	// schemaName precedence (options > adapter ctor) is resolved in PgAdapter.buildCompileDeps; deps.schemaName is authoritative here
 	const sourceCte =
@@ -1230,14 +1234,6 @@ export function compileInsertFrom(
 		MAX_DEPTH_LIMIT,
 	);
 	const state = createCompilerState();
-	// The source CTE is a local source of the WHERE, as in its compile context.
-	const whereCompiler = resolvedWriteSourceWhere(
-		intent,
-		deps,
-		bindingNames,
-		sourceCte,
-	);
-
 	const sourceBinding = mutationBinding(
 		{ ...deps, ...(bindingNames !== undefined && { bindingNames }) },
 		intent.source,
@@ -1252,31 +1248,55 @@ export function compileInsertFrom(
 		bindingColumns?.map((column) => [column.name, column.source]),
 	);
 	const insertColumns =
-		intent.columns ?? bindingColumns?.map((column) => column.name);
+		intent.columns ??
+		inferredColumns ??
+		bindingColumns?.map((column) => column.name);
+	const columns = insertColumns?.map((column) => ({
+		target: declaredMutationColumn(deps, intent.table, column),
+		source:
+			bindingSources.get(column) ??
+			mutationSourceColumn(deps, sourceBinding, intent.source, column),
+		targetAddress: declaredMutationColumnAddress(deps, intent.table, column),
+		...(sourceBinding.kind === 'declared-table' && {
+			sourceAddress: declaredMutationColumnAddress(deps, intent.source, column),
+		}),
+	}));
+	let sourceAlias: SqlIdentifier | undefined;
+	if (inferredColumns !== undefined && columns !== undefined) {
+		const names = columns.map(({ source }) =>
+			RangeAllocator.generatedAlias(source),
+		);
+		// A bare identifier matching the range can denote its whole row. A
+		// recursive namesake can also receive a private name after assembly.
+		if (
+			names.includes(RangeAllocator.generatedAlias(sourceBinding.qualifier)) ||
+			(deps.schemaName === undefined && names.some(isPrivateWriteSourceName))
+		) {
+			const allocator = new RangeAllocator([
+				...names,
+				...(bindingNames ?? []),
+				...(deps.scope?.bindings.keys() ?? []),
+			]);
+			sourceAlias = queryLocal(
+				allocator.allocate(intent.source, '__dbsp_copy_source').alias,
+			);
+		}
+	}
+	// The source CTE is a local source of the WHERE, as in its compile context.
+	const whereCompiler = resolvedWriteSourceWhere(
+		intent,
+		deps,
+		bindingNames,
+		sourceCte,
+		sourceAlias,
+	);
 	const config: InsertFromConfig = {
 		targetTable: declaredMutationTable(deps, intent.table),
 		targetTableMetadata: declaredMutationTableMetadata(deps, intent.table),
 		source: sourceBinding,
-		...(insertColumns && {
-			columns: insertColumns.map((column) => ({
-				target: declaredMutationColumn(deps, intent.table, column),
-				source:
-					bindingSources.get(column) ??
-					mutationSourceColumn(deps, sourceBinding, intent.source, column),
-				targetAddress: declaredMutationColumnAddress(
-					deps,
-					intent.table,
-					column,
-				),
-				...(sourceBinding.kind === 'declared-table' && {
-					sourceAddress: declaredMutationColumnAddress(
-						deps,
-						intent.source,
-						column,
-					),
-				}),
-			})),
-		}),
+		...(columns && { columns }),
+		...(inferredColumns !== undefined && { unqualifiedSourceColumns: true }),
+		...(sourceAlias !== undefined && { sourceAlias }),
 		...(whereCompiler && { whereCompiler }),
 		...(intent.limit !== undefined && { limit: intent.limit }),
 		...(intent.returning && { returning: [...intent.returning] }),
@@ -1311,10 +1331,12 @@ function resolvedMutationWhere(
 	table: string,
 	deps: AdapterCompilerDeps,
 	sourceProjection?: ProjectionEnvelope,
+	sourceAlias?: SqlIdentifier,
 ): ((ctx: CompilerContext, state: CompilerState) => Node) | undefined {
 	if (!where) return undefined;
 	const allocator = new RangeAllocator();
 	const root = allocator.bind(table, table);
+	if (sourceAlias !== undefined) allocator.reserve(sourceAlias);
 	// Generated subquery aliases must not capture a NQL binding in scope.
 	for (const name of [
 		...(deps.bindingNames ?? []),
@@ -1364,6 +1386,7 @@ function resolvedWriteSourceWhere(
 	deps: AdapterCompilerDeps,
 	bindingNames: AdapterCompilerDeps['bindingNames'],
 	sourceCte: SourceCteFragment | undefined,
+	sourceAlias?: SqlIdentifier,
 ) {
 	const projection =
 		intent.sourceQuery === undefined
@@ -1379,6 +1402,7 @@ function resolvedWriteSourceWhere(
 			...(bindingNames !== undefined && { bindingNames }),
 		},
 		projection,
+		sourceAlias,
 	);
 }
 
@@ -1386,6 +1410,7 @@ function resolvedWriteSourceWhere(
 export function compileNqlWriteSourcePolicy(
 	table: string,
 	deps: AdapterCompilerDeps,
+	sourceAlias?: SqlIdentifier,
 ): { predicate: Node; parameters: readonly unknown[] } | undefined {
 	const { defaultFilters } = deps;
 	if (!defaultFilters) return undefined;
@@ -1401,7 +1426,7 @@ export function compileNqlWriteSourcePolicy(
 	const state = createCompilerState();
 	const predicate = compileResolvedCondition(
 		filter,
-		{ ...ctx, currentAlias: declaredMutationTable(deps, table) },
+		{ ...ctx, currentAlias: sourceAlias ?? declaredMutationTable(deps, table) },
 		state,
 	);
 	return { predicate, parameters: state.parameters };
