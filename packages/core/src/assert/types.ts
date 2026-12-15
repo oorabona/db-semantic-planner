@@ -32,6 +32,8 @@ export interface AssertionQueryResult {
 	query: string;
 	success: boolean;
 	dbSuccess?: boolean;
+	/** The REPL is holding this mutation for explicit confirmation. */
+	requiresConfirmation?: true | undefined;
 	output?: string;
 	sql?: string;
 	params?: readonly unknown[];

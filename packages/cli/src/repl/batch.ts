@@ -47,6 +47,8 @@ export interface BatchResult {
 	params?: readonly unknown[];
 	error?: string;
 	type: 'command' | 'query' | 'mutation';
+	/** Execution of the composed NQL statement is awaiting a trailing bang. */
+	requiresConfirmation?: true;
 	/** Row count from DB execution (for db.* assertions) */
 	rowCount?: number;
 	/** Column names from DB result (for db.column.exists) */
@@ -107,11 +109,12 @@ export function mapEventsToBatchResult(
 			};
 		}
 
-		// Determine type from intent
+		// A composed statement can write while its final intent reads rows.
 		const resultType: 'query' | 'mutation' =
-			qr.intent &&
-			qr.intent.type !== 'query' &&
-			qr.intent.type !== 'setOperation'
+			qr.hasWrites ||
+			(qr.intent &&
+				qr.intent.type !== 'query' &&
+				qr.intent.type !== 'setOperation')
 				? 'mutation'
 				: 'query';
 
@@ -132,6 +135,9 @@ export function mapEventsToBatchResult(
 			sql: qr.sql,
 			params: qr.params,
 			type: resultType,
+			...(qr.requiresConfirmation && {
+				requiresConfirmation: qr.requiresConfirmation,
+			}),
 			...(qr.intent && { intent: qr.intent }),
 		};
 
@@ -231,6 +237,7 @@ export async function executeBatch(
 
 	// Parse assertion file if provided
 	let assertionBlocks: Parameters<typeof runAssertions>[0] | undefined;
+	let assertionQueries: string[] = [];
 	if (assertFile) {
 		let assertContent: string;
 		try {
@@ -262,11 +269,11 @@ export async function executeBatch(
 		// Pass `queries` raw so the helper handles all three cases in one place; an
 		// upstream pre-filter would defeat the flush semantics for the comment-inside-
 		// continuation edge case (engine flushes; pre-filter silently merges).
-		const preExecExecutableQueries = coalesceContinuations(queries);
+		assertionQueries = coalesceContinuations(queries);
 		const validationErrors = validateAssertionBlocks(
 			parseResult.blocks,
-			preExecExecutableQueries.length,
-			preExecExecutableQueries,
+			assertionQueries.length,
+			assertionQueries,
 		);
 		if (validationErrors.length > 0) {
 			await engine.destroy();
@@ -329,20 +336,18 @@ export async function executeBatch(
 	if (assertionBlocks) {
 		const hasDb = !!databaseUrl;
 		const executableResults: BatchResult[] = [];
-		const executableQueries: string[] = [];
-		// Results no longer map 1:1 with queries (continuation lines are skipped),
-		// so filter by result.query directly rather than by queries[i] index.
+		// A continuation's result carries its final input line for display.
+		// Resolve selectors against the same whole submissions as validation.
 		for (const result of results) {
 			const q = result.query.trim();
 			if (q.length > 0 && !q.startsWith('#')) {
 				executableResults.push(result);
-				executableQueries.push(result.query);
 			}
 		}
 		assertionSummary = runAssertions(
 			assertionBlocks,
 			executableResults,
-			executableQueries,
+			assertionQueries,
 			hasDb,
 		);
 	}

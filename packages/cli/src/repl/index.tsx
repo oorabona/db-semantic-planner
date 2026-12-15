@@ -163,6 +163,7 @@ function ReplApp({ config }: ReplAppProps) {
 					}
 					// Track for panel inspection
 					setLastQueryResult(event.result);
+					setLastExecResult(null);
 					// Auto-update panel if open
 					break;
 

@@ -113,6 +113,10 @@ export interface SeparateQueryResult {
 export interface QueryResult {
 	sql: string;
 	params: readonly unknown[];
+	/** The composed NQL statement contains a write. */
+	hasWrites?: true;
+	/** Execution of the composed NQL statement is awaiting a trailing bang. */
+	requiresConfirmation?: true;
 	/** Additional queries for SEPARATE strategy relations (manyToMany, hasMany) */
 	separateQueries?: SeparateQueryResult[];
 	plan?: {
