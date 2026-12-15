@@ -1,5 +1,11 @@
 import type { ColumnIR, ModelIR } from '@dbsp/types';
-import type { CommonTableExpr, InsertStmt, Node, RangeVar } from '@pgsql/types';
+import type {
+	CommonTableExpr,
+	InsertStmt,
+	Node,
+	RangeVar,
+	WithClause,
+} from '@pgsql/types';
 import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
 import {
 	normalizeIdentifierForComparison,
@@ -60,6 +66,27 @@ type CteOutputAuthority = {
 	readonly materialized?: ReadonlySet<string>;
 };
 
+function cteOutputsInScope(
+	withClause: WithClause | undefined,
+	inherited: ReadonlyMap<string, CteOutputAuthority>,
+	materializedTypes?: ReadonlyMap<string, ReadonlySet<string>>,
+): ReadonlyMap<string, CteOutputAuthority> {
+	if (!withClause?.ctes?.length) return inherited;
+	const visible = new Map(inherited);
+	for (const node of withClause.ctes) {
+		if (!('CommonTableExpr' in node)) continue;
+		const cte = node.CommonTableExpr;
+		if (cte.ctename === undefined) continue;
+		const materialized = materializedTypes?.get(cte.ctename);
+		visible.set(cte.ctename, {
+			cte,
+			inputs: withClause.recursive ? visible : new Map(visible),
+			...(materialized !== undefined && { materialized }),
+		});
+	}
+	return visible;
+}
+
 function stringValue(node: Node | undefined): string | undefined {
 	return node && 'String' in node ? node.String.sval : undefined;
 }
@@ -85,21 +112,7 @@ export function typeRecursiveWriteSources(
 	if (!('SelectStmt' in ast) || !ast.SelectStmt.withClause?.recursive)
 		throw new Error('Expected the assembled recursive NQL WITH.');
 	const withClause = ast.SelectStmt.withClause;
-	const rootCtes = new Map<string, CteOutputAuthority>();
-	for (const node of withClause.ctes ?? []) {
-		if (
-			!('CommonTableExpr' in node) ||
-			node.CommonTableExpr.ctename === undefined
-		)
-			continue;
-		const name = node.CommonTableExpr.ctename;
-		const materialized = materializedTypes.get(name);
-		rootCtes.set(name, {
-			cte: node.CommonTableExpr,
-			inputs: rootCtes,
-			...(materialized && { materialized }),
-		});
-	}
+	const rootCtes = cteOutputsInScope(withClause, new Map(), materializedTypes);
 	const physicalTables = new Map<string, string>();
 	for (const logical of deps.model.tables.keys()) {
 		const emitted = deps.declaredNames?.table(logical);
@@ -134,11 +147,7 @@ export function typeRecursiveWriteSources(
 		const body = definition.cte.ctequery;
 		if (body === undefined || !('SelectStmt' in body)) return false;
 		const select = body.SelectStmt;
-		if (
-			select.withClause !== undefined ||
-			select.larg !== undefined ||
-			definition.cte.aliascolnames?.length
-		)
+		if (select.larg !== undefined || definition.cte.aliascolnames?.length)
 			return false;
 		const ranges = select.fromClause?.flatMap(baseRanges) ?? [];
 		const projected = [];
@@ -170,7 +179,9 @@ export function typeRecursiveWriteSources(
 		const { range, column } = projected[0]!;
 		const input =
 			!range.schemaname && range.relname !== undefined
-				? definition.inputs.get(range.relname)
+				? cteOutputsInScope(select.withClause, definition.inputs).get(
+						range.relname,
+					)
 				: undefined;
 		if (input === undefined) return physicalUuid(range, column);
 		visited.add(definition);
@@ -226,19 +237,7 @@ export function typeRecursiveWriteSources(
 			range && 'RangeVar' in range && !range.RangeVar.schemaname
 				? range.RangeVar.relname
 				: undefined;
-		const localCtes = insert.withClause?.ctes ?? [];
-		const visible = localCtes.length ? new Map(rootCtes) : rootCtes;
-		for (const local of localCtes) {
-			if (
-				'CommonTableExpr' in local &&
-				local.CommonTableExpr.ctename !== undefined
-			) {
-				visible.set(local.CommonTableExpr.ctename, {
-					cte: local.CommonTableExpr,
-					inputs: new Map(visible),
-				});
-			}
-		}
+		const visible = cteOutputsInScope(insert.withClause, rootCtes);
 		const whereClause = typeWhere(
 			body.SelectStmt.whereClause,
 			name === undefined ? undefined : visible.get(name),

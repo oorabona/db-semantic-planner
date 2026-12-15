@@ -4,9 +4,12 @@ import {
 	eq,
 	gt,
 	InvalidOperationError,
+	inSubquery,
 	isNull,
+	literal,
 	ref,
 	schema,
+	subquery,
 } from '@dbsp/core';
 import { compile } from '@dbsp/nql';
 import type {
@@ -946,6 +949,57 @@ describe('NQL bind CTE identifier injection defense', () => {
 			'WITH __dbsp_write_source_1 AS (SELECT "__DBSP_WRITE_SOURCE_1".id FROM "__DBSP_WRITE_SOURCE_1") INSERT INTO sink (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1',
 			[],
 		]);
+		const literalInScope = adapter.compile({
+			bindings: new Map([
+				['picked', seed],
+				['copied', seed],
+			]),
+			mutationBindings: new Map([
+				['copied', { ...write, sourceQuery: seed, returning: ['id'] }],
+			]),
+			query: {
+				...seed,
+				select: {
+					type: 'expressions',
+					columns: [literal('__dbsp_write_source_1').intent],
+				},
+				joins: [
+					{
+						type: 'inner',
+						table: 'sink',
+						alias: '__DBSP_WRITE_SOURCE_1',
+						on: eq('seed.id', ref('__DBSP_WRITE_SOURCE_1.id')),
+					},
+				],
+			},
+		});
+		expect
+			.soft([literalInScope.sql, literalInScope.parameters])
+			.toStrictEqual([
+				'WITH __dbsp_write_source_1 AS (SELECT seed.id FROM seed), copied AS (INSERT INTO sink (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1 RETURNING sink.id AS id) SELECT \'__dbsp_write_source_1\' FROM seed JOIN sink AS "__DBSP_WRITE_SOURCE_1" ON seed.id = "__DBSP_WRITE_SOURCE_1".id',
+				[],
+			]);
+		const namespaced = createPgCompileOnlyAdapter({
+			model: schema({ seed: fields, sink: fields, __dbspWriteSource_1: fields })
+				.model,
+			dbCasing: 'snake_case',
+		});
+		expect(() =>
+			namespaced.compile({
+				mutation: {
+					...write,
+					sourceQuery: {
+						...seed,
+						where: inSubquery(
+							'id',
+							subquery('__dbspWriteSource_1').select('id'),
+						),
+					},
+				},
+			}),
+		).toThrow(
+			"Internal name '__dbsp_write_source_1' for binding 'picked' collides",
+		);
 	});
 
 	it('rejects direct CompiledNqlQuery.bindings malicious bind name before WITH CTE emission', () => {
