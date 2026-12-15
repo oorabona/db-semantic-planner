@@ -532,9 +532,10 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 		expect(viaAccessor.sql).toBe(
 			'INSERT INTO posts (id, meta) VALUES ($1, $2), ($3, $4)',
 		);
-		expect(viaAccessor.params[1]).toBe(accessor);
-		expect(viaAccessor.params[3]).toBe(accessor);
-		expect(getterCalls).toBe(0);
+		expect(Object.is(viaAccessor.params[1], accessor)).toBe(false);
+		expect(Object.is(viaAccessor.params[3], accessor)).toBe(false);
+		expect(viaAccessor.params[1]).toStrictEqual(viaAccessor.params[3]);
+		expect(getterCalls).toBe(1);
 		const d0 = new Date(0);
 		const d1 = new Date(1);
 		expect(

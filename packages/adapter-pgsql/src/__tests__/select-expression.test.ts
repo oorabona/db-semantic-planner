@@ -707,7 +707,8 @@ describe('filter operands and object filters (ADR 0011 delivery 2)', () => {
 		expect(byDate.sql).toBe(
 			'SELECT posts.id FROM posts WHERE posts.title = $1',
 		);
-		expect(byDate.params[0]).toBe(day);
+		expect(byDate.params[0]).toStrictEqual(day);
+		expect(Object.is(byDate.params[0], day)).toBe(false);
 		expect(sqlOf(where(eq('data', [1, 2])))).toEqual([
 			'SELECT posts.id FROM posts WHERE posts.data = $1',
 			[[1, 2]],
@@ -829,7 +830,7 @@ describe('filter operands and object filters (ADR 0011 delivery 2)', () => {
 			[[1, 2]],
 		]);
 		expect(sqlOf(where(inArray('id', [null])))).toEqual([
-			'SELECT posts.id FROM posts WHERE posts.id = ANY ($1)',
+			"SELECT posts.id FROM posts WHERE posts.id = ANY (COALESCE((WITH bound_array_type AS (SELECT posts.id = ANY ($1)) SELECT $1 WHERE CASE WHEN NOT (($1)[1] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('inArray: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END), NULL))",
 			[[null]],
 		]);
 		expect(sqlOf(where({ id: { $in: [1, 2] } }))).toEqual([
@@ -1580,7 +1581,8 @@ describe('subquery fields and selectExpression leaves (ADR 0011 delivery 6)', ()
 		const d = new Date('2024-01-01T00:00:00Z');
 		const dated = sel(d);
 		expect(dated[0]).toBe('SELECT $1');
-		expect((dated[1] as unknown[])[0]).toBe(d);
+		expect((dated[1] as unknown[])[0]).toStrictEqual(d);
+		expect(Object.is((dated[1] as unknown[])[0], d)).toBe(false);
 		expect(sel(subquery('posts').count())).toEqual([
 			'SELECT (SELECT count(*) FROM posts)',
 			[],

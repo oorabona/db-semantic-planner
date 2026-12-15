@@ -62,7 +62,10 @@ import {
 	sourceClassifier,
 	withBindingName,
 } from './binding-registry.js';
-import { batchMutationLabel } from './column-array-null-guard.js';
+import {
+	batchMutationLabel,
+	isKnownNativeArrayType,
+} from './column-array-null-guard.js';
 import { buildCustomFnFilter, renumberParamRefsInAst } from './compiler.js';
 import {
 	inferPgArrayType,
@@ -72,6 +75,7 @@ import {
 	validateBatchCardinality,
 } from './compiler-utils.js';
 import {
+	arrayAssignmentBaseType,
 	batchTransportType,
 	canonicalDbTypeParts,
 	dbTypeCastTarget,
@@ -395,6 +399,24 @@ function mutationContext(
 	} as CompilerContext;
 }
 
+const catalogArrayBaseNames = new Map([
+	['integer', 'int4'],
+	['bigint', 'int8'],
+	['smallint', 'int2'],
+	['boolean', 'bool'],
+	['double precision', 'float8'],
+	['real', 'float4'],
+	['char', 'bpchar'],
+]);
+
+function catalogArrayCastType(type: string): string | undefined {
+	const parts = canonicalDbTypeParts(type, 'cast');
+	if (!parts.isArray) return undefined;
+	const base = catalogArrayBaseNames.get(parts.base) ?? parts.base;
+	const name = `_${base}`;
+	return hasCatalogArrayTypeName(name) ? `pg_catalog.${name}` : undefined;
+}
+
 /**
  * Build addressed column metadata for a table, keyed by emitted physical name.
  * Logical model lookup happens before that key is built, so the SQL compiler
@@ -429,12 +451,22 @@ function getColumnTypes(
 			// valid `numeric` and slip past validation. A defined-but-empty
 			// originalDbType is treated as absent (fall back to ColumnType).
 			const authored = columnIR.originalDbType?.trim();
-			const castTarget =
+			const renderedType =
 				authored !== undefined && authored !== ''
-					? dbTypeCastTarget(
-							validateDbType(renderColumnDbType(columnIR, targetSchema)),
+					? validateDbType(
+							renderColumnDbType(columnIR, targetSchema, {
+								qualifyTargetPublic: true,
+							}),
 						)
 					: columnIR.type;
+			const transportType = splitDbType(renderedType).isArray
+				? arrayAssignmentBaseType(renderedType)
+				: dbTypeCastTarget(renderedType);
+			const castTarget =
+				columnIR.originalDbTypeSchema === 'pg_catalog' &&
+				splitDbType(renderedType).isArray
+					? (catalogArrayCastType(transportType) ?? transportType)
+					: transportType;
 			// The batch path unnests a single-dimension array parameter into rows.
 			// unnest FLATTENS a multi-dimensional array, so a column whose type is
 			// itself an array cannot be batch-inserted via unnest — fail loud with a
@@ -448,11 +480,29 @@ function getColumnTypes(
 			// in that same SQL namespace after looking up the logical model column.
 			const physicalName = declaredMutationColumn(deps, tableName, col);
 			const arrayBase = insertArrayBase(authored, castTarget, columnIR.type);
+			const unprovenArrayType =
+				isKnownNativeArrayType(castTarget) &&
+				targetSchema === undefined &&
+				columnIR.originalDbTypeSchema === undefined &&
+				splitQualifiedIdentifier(splitDbType(renderedType).base) === null;
 			result[physicalName] = {
 				logicalTable: tableName,
 				logicalColumn: col,
 				physicalName,
 				databaseType: castTarget,
+				...(unprovenArrayType && { arrayValueTypeProven: false }),
+				...(authored !== undefined &&
+					targetSchema !== undefined &&
+					columnIR.originalDbTypeSchema === undefined &&
+					splitDbType(authored).isArray &&
+					splitQualifiedIdentifier(splitDbType(authored).base) === null &&
+					!castTarget.startsWith('pg_catalog.') && {
+						typeWitness: {
+							table: declaredMutationTable(deps, tableName),
+							column: physicalName,
+							...(targetSchema !== undefined && { schema: targetSchema }),
+						},
+					}),
 				...(columnIR.type === 'json' && !authored && { implicitJson: true }),
 				...(arrayBase !== undefined && { arrayBase }),
 			};

@@ -29,6 +29,13 @@ import {
 	stringConstNode,
 	typeCast,
 } from '../../ast-helpers.js';
+import {
+	commonKnownArrayType,
+	guardInferredArrayValue,
+	guardTypedArrayValue,
+	isKnownNativeArrayType,
+} from '../../column-array-null-guard.js';
+import { arrayAssignmentBaseType } from '../../db-type.js';
 import { createParamRef } from '../../param-ref.js';
 import { resolveVisibleRelationAlias } from '../../relation-alias.js';
 import { escapeDiagnosticText, validateIdentifier } from '../../validate.js';
@@ -41,6 +48,7 @@ import type {
 } from '../types.js';
 import {
 	expressionColumnRef,
+	expressionNativeArrayType,
 	expressionQualifiedColumnRef,
 	expressionUnqualifiedColumnRef,
 	expressionUserQualifiedColumnRef,
@@ -170,12 +178,31 @@ export function compileExpressionIntent(
 						? expressionWholeRowRef(leftColumn.slice(0, -2), ctx, true)
 						: compileExpressionIntent(i.left, ctx, state);
 			const rightNode = compileExpressionIntent(i.right, ctx, state);
+			const operandType = (operand: ExpressionIntent) =>
+				operand.kind === 'ref'
+					? expressionNativeArrayType(operand.column, ctx)
+					: operand.kind === 'cast' && isKnownNativeArrayType(operand.typeName)
+						? arrayAssignmentBaseType(operand.typeName)
+						: undefined;
+			const nativeType = commonKnownArrayType([
+				operandType(i.left),
+				operandType(i.right),
+			]);
+			const guardOperand = (node: Node): Node =>
+				nativeType !== undefined && 'ParamRef' in node
+					? guardInferredArrayValue(
+							state.parameters[node.ParamRef.number! - 1],
+							node,
+							nativeType,
+							'operator',
+						)
+					: node;
 			return {
 				A_Expr: {
 					kind: 'AEXPR_OP',
 					name: [{ String: { sval: operator } }],
-					lexpr: leftNode,
-					rexpr: rightNode,
+					lexpr: guardOperand(leftNode),
+					rexpr: guardOperand(rightNode),
 				},
 			};
 		}
@@ -252,7 +279,14 @@ export function compileExpressionIntent(
 			// are not yet supported and will be rejected.
 			validateTypeName(typeName);
 			const argNode = compileExpressionIntent(i.expr, ctx, state);
-			return typeCast(argNode, typeName);
+			const cast = typeCast(argNode, typeName);
+			return 'ParamRef' in argNode && isKnownNativeArrayType(typeName)
+				? guardTypedArrayValue(
+						state.parameters[argNode.ParamRef.number! - 1],
+						cast,
+						'array cast',
+					)
+				: cast;
 		}
 
 		case 'literal': {
@@ -337,6 +371,25 @@ export function compileExpressionIntent(
 			const elements = ae.elements.map((el) =>
 				compileExpressionIntent(el, ctx, state),
 			);
+			const nativeType = commonKnownArrayType(
+				ae.elements.map((element) =>
+					element.kind === 'cast' && isKnownNativeArrayType(element.typeName)
+						? element.typeName
+						: undefined,
+				),
+			);
+			if (nativeType !== undefined) {
+				for (let index = 0; index < elements.length; index++) {
+					const node = elements[index]!;
+					if (!('ParamRef' in node)) continue;
+					elements[index] = guardInferredArrayValue(
+						state.parameters[node.ParamRef.number! - 1],
+						node,
+						nativeType,
+						'array constructor',
+					);
+				}
+			}
 			return { A_ArrayExpr: { elements } } as unknown as Node;
 		}
 
@@ -397,6 +450,32 @@ export function compileExpressionIntent(
 			if (!caseIntent.when || caseIntent.when.length === 0) {
 				throw new Error('CASE expression requires at least one WHEN clause');
 			}
+			const nativeType = commonKnownArrayType(
+				[
+					...caseIntent.when.map((branch) => branch.result),
+					caseIntent.else,
+				].map((value) => {
+					if (
+						!value ||
+						typeof value !== 'object' ||
+						!('kind' in value) ||
+						value.kind !== 'column' ||
+						!('column' in value) ||
+						typeof value.column !== 'string'
+					)
+						return undefined;
+					return expressionNativeArrayType(value.column, ctx);
+				}),
+			);
+			const guardedBranch = (node: Node): Node =>
+				nativeType !== undefined && 'ParamRef' in node
+					? guardInferredArrayValue(
+							state.parameters[node.ParamRef.number! - 1],
+							node,
+							nativeType,
+							'case',
+						)
+					: node;
 
 			const resolveBranch = (value: unknown): Node =>
 				resolveCaseValue(
@@ -421,7 +500,7 @@ export function compileExpressionIntent(
 
 			const caseArgs: Node[] = caseIntent.when.map((branch) => {
 				const whenNode = compileCaseCondition(branch.condition, ctx, state);
-				const thenNode = resolveBranch(branch.result);
+				const thenNode = guardedBranch(resolveBranch(branch.result));
 				return {
 					CaseWhen: { expr: whenNode, result: thenNode },
 				} as unknown as Node;
@@ -429,7 +508,7 @@ export function compileExpressionIntent(
 
 			let defresult: Node | undefined;
 			if (caseIntent.else !== undefined) {
-				defresult = resolveBranch(caseIntent.else);
+				defresult = guardedBranch(resolveBranch(caseIntent.else));
 			}
 
 			return {

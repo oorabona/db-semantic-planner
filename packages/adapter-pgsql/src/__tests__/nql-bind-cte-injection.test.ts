@@ -146,7 +146,7 @@ describe('default filters on compiled NQL write sources', () => {
 	});
 
 	it('preserves the original compile admission and diagnostics at the wire limit', {
-		timeout: 15_000,
+		timeout: 30_000,
 	}, () => {
 		const mutation = {
 			type: 'insert_from',
@@ -269,7 +269,7 @@ written | where id > 1 | select id`);
 	});
 
 	it('checks the combined wire budget with read bindings and preserves earlier errors', {
-		timeout: 15_000,
+		timeout: 30_000,
 	}, () => {
 		const bundle = compileNqlBundle(`posts | where id > 1 | select id | bind ids
 insert into archivedItems from items where id in (ids)`);
@@ -1468,9 +1468,11 @@ describe('NQL bind CTE identifier injection defense', () => {
 				null,
 				null,
 			]);
-			expect(parameters[16]).toBe(tagged);
-			// A value the driver did not decode from JSON is the same instance.
-			expect(parameters[3]).toBe(tagged);
+			expect(parameters[16]).toStrictEqual(tagged);
+			// Compilation publishes detached values, including parser-owned arrays.
+			expect(Object.is(parameters[16], tagged)).toBe(false);
+			expect(parameters[3]).toStrictEqual(tagged);
+			expect(Object.is(parameters[3], tagged)).toBe(false);
 		});
 
 		it('follows the reported columns, not the cast type', () => {

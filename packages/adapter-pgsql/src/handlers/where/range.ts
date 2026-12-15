@@ -5,6 +5,7 @@
  */
 
 import type { Node } from '@pgsql/types';
+import { guardInferredArrayValue } from '../../column-array-null-guard.js';
 import { createParamRef, createTypeCastParamRef } from '../../param-ref.js';
 import type { CompilerState } from '../types.js';
 
@@ -15,12 +16,15 @@ export function compileRangeParameter(
 	value: unknown,
 	state: CompilerState,
 	castType?: string,
+	arrayType?: string,
 ): Node {
 	const paramIdx = ++state.paramIndex;
 	state.parameters.push(value);
-	const rexpr = castType
+	let rexpr = castType
 		? createTypeCastParamRef(paramIdx, castType)
 		: createParamRef(paramIdx);
+	if (arrayType !== undefined)
+		rexpr = guardInferredArrayValue(value, rexpr, arrayType, 'range');
 
 	return {
 		A_Expr: {

@@ -32,9 +32,16 @@ import {
 	assertDeclaredTableNameable,
 	sourceBindingFor,
 } from './binding-registry.js';
+import {
+	commonKnownArrayType,
+	guardInferredArrayValue,
+	guardTypedArrayValue,
+	isKnownNativeArrayType,
+} from './column-array-null-guard.js';
 import { recordTemplateParameter } from './compiler-template.js';
 import { mapModelIRTypeToPgBase } from './compiler-utils.js';
 import {
+	arrayAssignmentBaseType,
 	dbTypeCastTarget,
 	isPgBuiltInTypeName,
 	renderColumnDbType,
@@ -241,11 +248,42 @@ function columnType(
 	ctx: CompilerContext,
 	state: CompilerState,
 ): string | undefined {
+	const { binding, identifier } = address(operand, ctx);
+	const output =
+		binding.outputs?.get(identifier) ??
+		binding.outputsByLogicalKey?.get(operand.column);
+	if (output?.nativeArrayType !== undefined) return output.nativeArrayType;
+	const source = output?.source;
+	if (source?.kind === 'modelColumn') {
+		const sourced = resolveAddressedColumnMetadata(
+			source.table,
+			source.column,
+			ctx,
+			state,
+		);
+		if (sourced?.originalDbType) {
+			const type = renderColumnDbType(sourced, ctx.schema).trim();
+			validateDbType(type);
+			if (isKnownNativeArrayType(type)) return arrayAssignmentBaseType(type);
+		}
+	}
 	const col = metadata(operand, ctx, state);
 	if (!col?.originalDbType) return undefined;
 	const type = renderColumnDbType(col, ctx.schema).trim();
 	validateDbType(type);
-	return dbTypeCastTarget(type);
+	return isKnownNativeArrayType(type)
+		? arrayAssignmentBaseType(type)
+		: dbTypeCastTarget(type);
+}
+
+function resolvedKnownArrayType(
+	expr: ResolvedExpression,
+	ctx: CompilerContext,
+	state: CompilerState,
+): string | undefined {
+	if (expr.kind === 'cast')
+		return isKnownNativeArrayType(expr.typeName) ? expr.typeName : undefined;
+	return expr.kind === 'ref' ? columnType(expr.operand, ctx, state) : undefined;
 }
 const BUILT_IN_RANGE_TYPES = new Set([
 	'int4range',
@@ -359,9 +397,13 @@ function parameter(
 	left?: ResolvedLeftOperand,
 	force = false,
 ): Node {
+	const nativeArrayType =
+		left !== undefined && Array.isArray(p.value)
+			? leftType(left, ctx, state)
+			: undefined;
 	const type =
 		left && (p.cast === 'column-db-type' || p.cast === 'column-array')
-			? leftType(left, ctx, state)
+			? (nativeArrayType ?? leftType(left, ctx, state))
 			: undefined;
 	// A resolved parameter's value is data: no parameter syntax is read in it.
 	if (!p.bound && !force && (p.value === null || p.value === undefined))
@@ -369,7 +411,15 @@ function parameter(
 	const index = ++state.paramIndex;
 	recordTemplateParameter(p.value, state.parameters.length);
 	state.parameters.push(p.value);
-	return type ? createTypeCastParamRef(index, type) : createParamRef(index);
+	const param = type
+		? createTypeCastParamRef(index, type)
+		: createParamRef(index);
+	if (type !== undefined && isKnownNativeArrayType(type))
+		return guardTypedArrayValue(p.value, param, 'comparison');
+	return nativeArrayType !== undefined &&
+		isKnownNativeArrayType(nativeArrayType)
+		? guardInferredArrayValue(p.value, param, nativeArrayType, 'comparison')
+		: param;
 }
 function rhs(
 	value: ResolvedRhs,
@@ -380,7 +430,23 @@ function rhs(
 	if ('range' in value && 'column' in value) return column(value, ctx);
 	if (value.kind === 'parameter' && 'cast' in value)
 		return parameter(value, ctx, state, left);
-	return compileResolvedExpressionUnchecked(value, ctx, state);
+	const nativeArrayType =
+		value.kind === 'parameter' &&
+		Array.isArray(value.value) &&
+		left !== undefined
+			? leftType(left, ctx, state)
+			: undefined;
+	const compiled = compileResolvedExpressionUnchecked(value, ctx, state);
+	return value.kind === 'parameter' &&
+		nativeArrayType !== undefined &&
+		isKnownNativeArrayType(nativeArrayType)
+		? guardInferredArrayValue(
+				value.value,
+				compiled,
+				nativeArrayType,
+				'comparison',
+			)
+		: compiled;
 }
 function comparison(
 	operator: string,
@@ -389,6 +455,7 @@ function comparison(
 	ctx: CompilerContext,
 	state: CompilerState,
 	operand?: ResolvedLeftOperand,
+	arrayType?: string,
 ): Node {
 	if (right.kind === 'parameter' && 'bound' in right && !right.bound) {
 		const nullResult = compileLiteralNullComparison(
@@ -404,7 +471,17 @@ function comparison(
 			rhs(right, ctx, state, operand),
 			operator === 'ilike',
 		);
-	return compileComparison(op(operator), left, rhs(right, ctx, state, operand));
+	const rightNode = rhs(right, ctx, state, operand);
+	return compileComparison(
+		op(operator),
+		left,
+		arrayType !== undefined &&
+			right.kind === 'parameter' &&
+			Array.isArray(right.value) &&
+			'ParamRef' in rightNode
+			? guardInferredArrayValue(right.value, rightNode, arrayType, 'comparison')
+			: rightNode,
+	);
 }
 function from(range: ResolvedRange, ctx: CompilerContext): Node {
 	const local = sourceBindingFor(ctx.scope, queryLocal(range.table));
@@ -566,8 +643,33 @@ function compileResolvedExpressionUnchecked(
 			);
 		case 'star':
 			return { ColumnRef: { fields: [{ A_Star: {} }] } };
-		case 'array':
-			return { A_ArrayExpr: { elements: expr.elements.map(compile) } };
+		case 'array': {
+			const elements = expr.elements.map(compile);
+			const type = commonKnownArrayType(
+				expr.elements.map((element) =>
+					element.kind === 'cast' && isKnownNativeArrayType(element.typeName)
+						? element.typeName
+						: undefined,
+				),
+			);
+			return {
+				A_ArrayExpr: {
+					elements:
+						type === undefined
+							? elements
+							: elements.map((node) =>
+									'ParamRef' in node
+										? guardInferredArrayValue(
+												state.parameters[node.ParamRef.number! - 1],
+												node,
+												type,
+												'array constructor',
+											)
+										: node,
+								),
+				},
+			};
+		}
 		case 'namedArg':
 			if (typeof expr.name !== 'string')
 				throw new Error(
@@ -587,7 +689,17 @@ function compileResolvedExpressionUnchecked(
 					`cast(): typeName must be a plain string, got ${typeof expr.typeName}.`,
 				);
 			validateTypeName(expr.typeName);
-			return typeCast(compile(expr.expression), expr.typeName);
+			{
+				const argument = compile(expr.expression);
+				const cast = typeCast(argument, expr.typeName);
+				return 'ParamRef' in argument && isKnownNativeArrayType(expr.typeName)
+					? guardTypedArrayValue(
+							state.parameters[argument.ParamRef.number! - 1],
+							cast,
+							'array cast',
+						)
+					: cast;
+			}
 		case 'subquery':
 			return {
 				SubLink: {
@@ -614,6 +726,23 @@ function compileResolvedExpressionUnchecked(
 					expr.syntax === 'unary' ? { allowWords: ['NOT'] } : undefined,
 				);
 			const nodes = expr.operands.map(compile);
+			const nativeType = commonKnownArrayType(
+				expr.operands.map((operand) =>
+					resolvedKnownArrayType(operand, ctx, state),
+				),
+			);
+			if (nativeType !== undefined) {
+				for (let index = 0; index < nodes.length; index++) {
+					const node = nodes[index]!;
+					if ('ParamRef' in node)
+						nodes[index] = guardInferredArrayValue(
+							state.parameters[node.ParamRef.number! - 1],
+							node,
+							nativeType,
+							'operator',
+						);
+				}
+			}
 			if (expr.syntax === 'comparison')
 				return compileComparison(comparisonOperator!, nodes[0]!, nodes[1]!);
 			return {
@@ -627,6 +756,24 @@ function compileResolvedExpressionUnchecked(
 		}
 		case 'call': {
 			const args = expr.args.map(compile);
+			const nativeType =
+				expr.name.toLowerCase() === 'coalesce'
+					? commonKnownArrayType(
+							expr.args.map((arg) => resolvedKnownArrayType(arg, ctx, state)),
+						)
+					: undefined;
+			if (nativeType !== undefined) {
+				for (let index = 0; index < args.length; index++) {
+					const node = args[index]!;
+					if ('ParamRef' in node)
+						args[index] = guardInferredArrayValue(
+							state.parameters[node.ParamRef.number! - 1],
+							node,
+							nativeType,
+							'coalesce',
+						);
+				}
+			}
 			const orderBy = expr.orderBy?.map((o) =>
 				sortBy(
 					compile(o.expression),
@@ -650,17 +797,42 @@ function compileResolvedExpressionUnchecked(
 		case 'case':
 			if (!expr.branches.length)
 				throw new Error('CASE expression requires at least one WHEN clause');
-			return {
-				CaseExpr: {
-					args: expr.branches.map((b) => ({
-						CaseWhen: {
-							expr: compileResolvedConditionUnchecked(b.condition, ctx, state),
-							result: compile(b.result),
-						},
-					})),
-					...(expr.fallback && { defresult: compile(expr.fallback) }),
-				},
-			};
+			{
+				const nativeType = commonKnownArrayType(
+					[...expr.branches.map((branch) => branch.result), expr.fallback].map(
+						(value) =>
+							value === undefined
+								? undefined
+								: resolvedKnownArrayType(value, ctx, state),
+					),
+				);
+				const guardBranch = (value: ResolvedExpression): Node => {
+					const node = compile(value);
+					return nativeType !== undefined && 'ParamRef' in node
+						? guardInferredArrayValue(
+								state.parameters[node.ParamRef.number! - 1],
+								node,
+								nativeType,
+								'case',
+							)
+						: node;
+				};
+				return {
+					CaseExpr: {
+						args: expr.branches.map((b) => ({
+							CaseWhen: {
+								expr: compileResolvedConditionUnchecked(
+									b.condition,
+									ctx,
+									state,
+								),
+								result: guardBranch(b.result),
+							},
+						})),
+						...(expr.fallback && { defresult: guardBranch(expr.fallback) }),
+					},
+				};
+			}
 	}
 }
 function compileResolvedConditionUnchecked(
@@ -823,8 +995,22 @@ function compileResolvedConditionUnchecked(
 					lower: unknown;
 					upper: unknown;
 				};
-				const lower = compileValue(v.lower, state, undefined, true),
-					upper = compileValue(v.upper, state, undefined, true);
+				const arrayType = columnType(tree.left, ctx, state);
+				const checkedBound = (value: unknown): Node => {
+					const node = compileValue(value, state, undefined, true);
+					return arrayType !== undefined &&
+						isKnownNativeArrayType(arrayType) &&
+						'ParamRef' in node
+						? guardInferredArrayValue(
+								state.parameters[node.ParamRef.number! - 1],
+								node,
+								arrayType,
+								'between',
+							)
+						: node;
+				};
+				const lower = checkedBound(v.lower),
+					upper = checkedBound(v.upper);
 				return {
 					A_Expr: {
 						kind: 'AEXPR_BETWEEN',
@@ -882,12 +1068,16 @@ function compileResolvedConditionUnchecked(
 						} as Record<string, string>
 					)[castType] ?? castType;
 			}
+			const nativeType = columnType(tree.left, ctx, state);
 			return compileRangeParameter(
 				col(tree.left),
 				rangeOperator,
 				rangeValue.value,
 				state,
 				castType,
+				nativeType !== undefined && isKnownNativeArrayType(nativeType)
+					? nativeType
+					: undefined,
 			);
 		}
 		case 'jsonContains':
@@ -908,6 +1098,17 @@ function compileResolvedConditionUnchecked(
 			);
 		case 'expression': {
 			if (tree.comparison) assertComparisonOperator(tree.comparison.operator);
+			const referenceType =
+				tree.expression.kind === 'ref'
+					? columnType(tree.expression.operand, ctx, state)
+					: undefined;
+			const arrayType =
+				tree.expression.kind === 'cast' &&
+				isKnownNativeArrayType(tree.expression.typeName)
+					? arrayAssignmentBaseType(tree.expression.typeName)
+					: referenceType !== undefined && isKnownNativeArrayType(referenceType)
+						? referenceType
+						: undefined;
 			const left = compileResolvedExpressionUnchecked(
 				tree.expression,
 				ctx,
@@ -920,6 +1121,8 @@ function compileResolvedConditionUnchecked(
 						tree.comparison.right,
 						ctx,
 						state,
+						undefined,
+						arrayType,
 					)
 				: left;
 		}

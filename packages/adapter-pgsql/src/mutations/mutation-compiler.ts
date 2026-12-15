@@ -18,6 +18,8 @@ import {
 } from '@dbsp/types';
 import type { Node } from '@pgsql/types';
 import {
+	coalesceExpr,
+	nullConstNode,
 	type SqlDeleteOptions,
 	type SqlInsertOptions,
 	type SqlUpdateOptions,
@@ -26,15 +28,19 @@ import {
 	sqlColumnRefStar,
 	sqlDeleteStmt,
 	sqlInsertStmt,
+	sqlRangeVar,
 	sqlResTarget,
 	sqlUpdateStmt,
+	stringNode,
 	typeCast,
 } from '../ast-helpers.js';
 import type { RelationBinding } from '../binding-registry.js';
 import {
 	batchMutationLabel,
 	guardColumnArrayNulls,
+	isKnownNativeArrayType,
 } from '../column-array-null-guard.js';
+import { hasCustomPostgresSerializer } from '../compiled-parameter-capture.js';
 import {
 	inferPgArrayType,
 	parseRawExpression,
@@ -42,6 +48,7 @@ import {
 	transposeToColumnArrays,
 	validateBatchCardinality,
 } from '../compiler-utils.js';
+import { batchTransportType } from '../db-type.js';
 import type {
 	CompilerContext,
 	CompilerState,
@@ -49,7 +56,9 @@ import type {
 } from '../handlers/types.js';
 import { normalizeParamIntent, unwrapParamIntent } from '../param-intent.js';
 import { createTypeCastParamRef } from '../param-ref.js';
+import { deparse } from '../pgsql-deparser.js';
 import { queryLocal, type SqlIdentifier } from '../sql-identifier.js';
+import { commonTableExpression } from '../statement-ast.js';
 import { unnestRange } from '../unnest-range.js';
 import type { DuplicateMatchCheckParts } from './duplicate-match-check.js';
 import {
@@ -173,6 +182,13 @@ export interface MutationColumnAddress {
 
 export interface MutationColumnMetadata extends MutationColumnAddress {
 	readonly databaseType: string;
+	/** An unqualified array declaration without a physical scope cannot type a bind. */
+	readonly arrayValueTypeProven?: false;
+	readonly typeWitness?: {
+		readonly table: SqlIdentifier;
+		readonly column: SqlIdentifier;
+		readonly schema?: string;
+	};
 	readonly implicitJson?: true;
 	/**
 	 * The element type of an INSERT/UPSERT `unnest` array cast when it differs
@@ -230,6 +246,25 @@ export function mutationColumnType(
 		);
 	}
 	return typeof metadata === 'string' ? metadata : metadata?.databaseType;
+}
+
+/** Use only physically established types to cast direct array values. */
+export function mutationColumnValueType(
+	columnTypes: MutationColumnTypes | undefined,
+	physicalName: SqlIdentifier,
+): string | undefined {
+	const metadata = columnTypes?.[physicalName];
+	return typeof metadata === 'object' && metadata.arrayValueTypeProven === false
+		? undefined
+		: mutationColumnType(columnTypes, physicalName);
+}
+
+export function mutationColumnWitness(
+	columnTypes: MutationColumnTypes | undefined,
+	physicalName: SqlIdentifier,
+): MutationColumnMetadata['typeWitness'] {
+	const metadata = columnTypes?.[physicalName];
+	return typeof metadata === 'object' ? metadata.typeWitness : undefined;
 }
 
 /**
@@ -372,11 +407,17 @@ export function compileInsert(
 		row.map((val, i) => {
 			const colName = columns[i];
 			const dbType = colName
-				? mutationColumnType(columnTypes, colName)
+				? mutationColumnValueType(columnTypes, colName)
 				: undefined;
 			return val === DEFAULT_INSERT_CELL
 				? { SetToDefault: {} }
-				: valueToNode(val, state, dbType);
+				: valueToNode(
+						val,
+						state,
+						dbType,
+						false,
+						colName ? mutationColumnWitness(columnTypes, colName) : undefined,
+					);
 		}),
 	);
 
@@ -524,7 +565,8 @@ export function compileUpdate(
 			value: assignmentToNode(
 				value,
 				state,
-				mutationColumnType(columnTypes, column),
+				mutationColumnValueType(columnTypes, column),
+				mutationColumnWitness(columnTypes, column),
 			),
 		}));
 
@@ -669,7 +711,8 @@ export function compileUnnestUpdateParts(
 		value: assignmentToNode(
 			value,
 			state,
-			mutationColumnType(columnTypes, column),
+			mutationColumnValueType(columnTypes, column),
+			mutationColumnWitness(columnTypes, column),
 		),
 	}));
 	const source = queryLocal(sourceAlias);
@@ -1102,11 +1145,63 @@ export const RANGE_TYPES = new Set([
 	'numrange',
 ]);
 
+function physicallyTypedArrayValue(
+	boundValue: unknown[],
+	paramRef: Node,
+	witness: NonNullable<MutationColumnMetadata['typeWitness']>,
+): Node {
+	const relation = deparse(
+		sqlRangeVar(
+			witness.table,
+			undefined,
+			witness.schema ? queryLocal(witness.schema) : undefined,
+		),
+	);
+	const physicalColumn: Node = {
+		A_Indirection: {
+			arg: typeCast(nullConstNode(), relation),
+			indirection: [stringNode(witness.column)],
+		},
+	};
+	const typeWitness = commonTableExpression(
+		'bound_array_type',
+		selectStmt({
+			targetList: [sqlResTarget(coalesceExpr([physicalColumn, paramRef]))],
+		}),
+	);
+	const guard = guardColumnArrayNulls(
+		[boundValue],
+		[paramRef],
+		() => 'array assignment',
+	);
+	return {
+		SubLink: {
+			subLinkType: 'EXPR_SUBLINK',
+			subselect: selectStmt({
+				withClause: { ctes: [typeWitness] },
+				targetList: [
+					sqlResTarget(
+						guard === undefined
+							? paramRef
+							: {
+									CaseExpr: {
+										args: [{ CaseWhen: { expr: guard, result: paramRef } }],
+										defresult: nullConstNode(),
+									},
+								},
+					),
+				],
+			}),
+		},
+	};
+}
+
 export function valueToNode(
 	value: unknown,
 	state: CompilerState,
 	dbType?: string,
 	forceParam = false,
+	typeWitness?: MutationColumnMetadata['typeWitness'],
 ): Node {
 	if (isCompiledMutationValue(value)) return value.compile(state);
 	const normalizedValue = normalizeParamIntent(value);
@@ -1130,17 +1225,38 @@ export function valueToNode(
 	// Add to parameters and return a ParamRef
 	state.parameters.push(boundValue);
 	state.paramIndex++;
+	const paramRef: Node = { ParamRef: { number: state.paramIndex } };
+	if (
+		Array.isArray(boundValue) &&
+		!hasCustomPostgresSerializer(boundValue) &&
+		dbType !== undefined &&
+		isKnownNativeArrayType(dbType)
+	) {
+		if (typeWitness !== undefined)
+			return physicallyTypedArrayValue(boundValue, paramRef, typeWitness);
+		const cast = typeCast(paramRef, batchTransportType(dbType));
+		const guard = guardColumnArrayNulls(
+			[boundValue],
+			[cast],
+			() => 'array assignment',
+		);
+		if (guard !== undefined) {
+			return {
+				CaseExpr: {
+					args: [{ CaseWhen: { expr: guard, result: cast } }],
+					defresult: nullConstNode(),
+				},
+			};
+		}
+		return cast;
+	}
 
 	// Range types require explicit cast ($N::int4range) for PostgreSQL to parse the literal
 	if (dbType && RANGE_TYPES.has(dbType)) {
-		return typeCast({ ParamRef: { number: state.paramIndex } }, dbType);
+		return typeCast(paramRef, dbType);
 	}
 
-	return {
-		ParamRef: {
-			number: state.paramIndex,
-		},
-	};
+	return paramRef;
 }
 
 function limitToNode(limit: number | ParamIntent, state: CompilerState): Node {
@@ -1163,8 +1279,9 @@ function assignmentToNode(
 	value: unknown,
 	state: CompilerState,
 	dbType: string | undefined,
+	typeWitness?: MutationColumnMetadata['typeWitness'],
 ): Node {
 	return isSqlRaw(value)
 		? parseRawExpression(value.sql)
-		: valueToNode(value, state, dbType);
+		: valueToNode(value, state, dbType, false, typeWitness);
 }

@@ -350,6 +350,15 @@ export function batchTransportType(declared: string): string {
 	return `pg_catalog.${family}${arraySuffix}`;
 }
 
+/** Base array cast for a scalar assignment or guard before destination typmods. */
+export function arrayAssignmentBaseType(declared: string): string {
+	const transported = batchTransportType(declared);
+	const split = splitDbType(transported);
+	return split.isArray && split.modifier !== undefined
+		? `${split.base}[]`
+		: transported;
+}
+
 /**
  * Return a truncation-safe PostgreSQL CAST target for a database type string.
  */

@@ -22,6 +22,10 @@ import {
 	type ColumnMetadataProjection,
 	truncateIdentifier,
 } from './column-metadata.js';
+import {
+	detachedPublishedParameters,
+	rememberCompiledCapture,
+} from './compiled-parameter-capture.js';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
 
 const projectionEnvelopeBrand: unique symbol = Symbol('projectionEnvelope');
@@ -87,6 +91,7 @@ export type FromModelColumnsOptions = {
 export type FromOutputDescriptorsOptions = {
 	readonly sql: string;
 	readonly parameters: readonly unknown[];
+	readonly ast?: Node;
 	readonly columns: readonly string[];
 	readonly declaredOutputs?: readonly OutputDescriptor[];
 	/** Explicit physical keys for a runtime binding materialized by the adapter. */
@@ -489,6 +494,7 @@ export function fromOutputDescriptors<T = unknown>(
 	return makeEnvelope<T>({
 		sql: options.sql,
 		parameters: options.parameters,
+		...(options.ast !== undefined && { ast: options.ast }),
 		projection: { kind: 'known', outputs },
 		...(options.hydrationPlan !== undefined
 			? { hydrationPlan: options.hydrationPlan }
@@ -789,12 +795,14 @@ export function finalizeEnvelope<T = unknown>(
 		const fields: {
 			sql: string;
 			parameters: readonly unknown[];
+			parameterSources: readonly unknown[];
 			columnMetadata: ReadonlyMap<string, CompiledColumnMetadata>;
 			outputKeyMap?: ReadonlyMap<string, string>;
 			hydrationPlan?: PlanReport;
 		} = {
 			sql: env.sql,
-			parameters: env.parameters,
+			parameters: detachedPublishedParameters(env.parameters),
+			parameterSources: env.parameters,
 			columnMetadata: new Map<string, CompiledColumnMetadata>(),
 			...(env.projection.outputKeyMap !== undefined && {
 				outputKeyMap: env.projection.outputKeyMap,
@@ -805,6 +813,7 @@ export function finalizeEnvelope<T = unknown>(
 		};
 		const compiled: CompiledQueryWithHydrationPlan<T> =
 			compiledQueryFromProjection(fields);
+		rememberCompiledCapture(compiled, fields.parameters);
 		if (env.projection.outputKeyMap !== undefined) {
 			projectionOutputMaps.set(compiled, env.projection.outputKeyMap);
 		}
@@ -835,12 +844,14 @@ export function finalizeEnvelope<T = unknown>(
 	const fields: {
 		sql: string;
 		parameters: readonly unknown[];
+		parameterSources: readonly unknown[];
 		columnMetadata: ReadonlyMap<string, CompiledColumnMetadata>;
 		outputKeyMap?: ReadonlyMap<string, string>;
 		hydrationPlan?: PlanReport;
 	} = {
 		sql: env.sql,
-		parameters: env.parameters,
+		parameters: detachedPublishedParameters(env.parameters),
+		parameterSources: env.parameters,
 		columnMetadata,
 		outputKeyMap,
 		...(env.hydrationPlan !== undefined
@@ -849,6 +860,7 @@ export function finalizeEnvelope<T = unknown>(
 	};
 	const compiled: CompiledQueryWithHydrationPlan<T> =
 		compiledQueryFromProjection(fields);
+	rememberCompiledCapture(compiled, fields.parameters);
 	projectionOutputMaps.set(compiled, outputKeyMap);
 	if (env.ast !== undefined) compiledStatementAsts.set(compiled, env.ast);
 	if (env.requiresUnnamedExecution) requireUnnamedCompiledQuery(compiled);

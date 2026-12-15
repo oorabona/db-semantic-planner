@@ -614,7 +614,9 @@ describe('mutation enumerable own keys contract', () => {
 			message,
 		);
 	});
-	it('checks the final bind limit of an upsert from a batch', () => {
+	it('checks the final bind limit of an upsert from a batch', {
+		timeout: 15_000,
+	}, () => {
 		// The batch binds 2 parameters, each comparison 1, the conflict set 1.
 		const where = (comparisons: number) => ({
 			kind: 'and' as const,

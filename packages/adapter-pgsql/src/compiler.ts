@@ -64,6 +64,10 @@ import {
 	sourceClassifier,
 	tableBindingFor,
 } from './binding-registry.js';
+import {
+	commonKnownArrayType,
+	guardInferredArrayValue,
+} from './column-array-null-guard.js';
 import { compileCondition } from './condition-compiler.js';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
 import { deparseQuoted } from './deparse.js';
@@ -93,6 +97,7 @@ import type {
 } from './handlers/types.js';
 import {
 	expressionColumnRef,
+	expressionNativeArrayType,
 	expressionQualifiedColumnRef,
 	expressionRelationBinding,
 	expressionUnqualifiedColumnRef,
@@ -1921,6 +1926,33 @@ export class PlanCompiler {
 		if (!Array.isArray(whenClauses) || whenClauses.length === 0) {
 			throw new Error('NQL CASE expression requires at least one WHEN clause');
 		}
+		const branchValues = [
+			...whenClauses.map((branch) => (branch as { result?: unknown }).result),
+			expr.else,
+		];
+		const nativeType = commonKnownArrayType(
+			branchValues.map((value) => {
+				if (
+					!value ||
+					typeof value !== 'object' ||
+					!('kind' in value) ||
+					value.kind !== 'column' ||
+					!('column' in value) ||
+					typeof value.column !== 'string'
+				)
+					return undefined;
+				return expressionNativeArrayType(value.column, ctx);
+			}),
+		);
+		const guardedBranch = (node: Node): Node =>
+			nativeType !== undefined && 'ParamRef' in node
+				? guardInferredArrayValue(
+						state.parameters[node.ParamRef.number! - 1],
+						node,
+						nativeType,
+						'case',
+					)
+				: node;
 
 		const args: Node[] = whenClauses.map((branch) => {
 			const condition = (branch as { condition?: unknown })
@@ -1931,7 +1963,9 @@ export class PlanCompiler {
 					"CASE WHEN condition reached the adapter without core's resolution.",
 				);
 			const whenNode = ctx.compileCaseCondition(condition, ctx, state);
-			const thenNode = this.compileNqlFunctionArg(result, ctx, state);
+			const thenNode = guardedBranch(
+				this.compileNqlFunctionArg(result, ctx, state),
+			);
 			return {
 				CaseWhen: {
 					expr: whenNode,
@@ -1942,7 +1976,7 @@ export class PlanCompiler {
 
 		const defresult =
 			expr.else !== undefined
-				? this.compileNqlFunctionArg(expr.else, ctx, state)
+				? guardedBranch(this.compileNqlFunctionArg(expr.else, ctx, state))
 				: undefined;
 
 		return {

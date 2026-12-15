@@ -140,7 +140,7 @@ describe('literal null comparisons (#891)', () => {
 			.where(inArray('score', [1, null]))
 			.dump();
 		expect(result.sql).toBe(
-			'SELECT users.* FROM users WHERE users.score = ANY ($1)',
+			"SELECT users.* FROM users WHERE users.score = ANY (COALESCE((WITH bound_array_type AS (SELECT users.score = ANY ($1)) SELECT $1 WHERE CASE WHEN NOT (($1)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('inArray: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END), NULL))",
 		);
 		expect(result.params).toEqual([[1, null]]);
 	});

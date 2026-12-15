@@ -68,7 +68,7 @@ describe('planned report compilation authority', () => {
 		expect(Object.isFrozen(value)).toBe(false);
 	});
 
-	it('copies include structures without traversing or freezing caller parameter graphs', () => {
+	it('captures include parameters without freezing caller graphs', () => {
 		let reads = 0;
 		const value = {
 			get opaque() {
@@ -93,7 +93,13 @@ describe('planned report compilation authority', () => {
 			dialectCapabilities: POSTGRESQL_CAPABILITIES,
 		});
 		expect(reads).toBe(0);
-		expect(adapter.compile(report).parameters).toContain(value);
+		const published = adapter.compile(report).parameters;
+		expect(published).toHaveLength(1);
+		expect(Object.is(published[0], value)).toBe(false);
+		expect(published[0]).toStrictEqual({
+			opaque: 'opaque',
+			bytes: Buffer.from([1, 2]),
+		});
 		expect(Object.isFrozen(input.include![0])).toBe(false);
 		expect(Object.isFrozen(input.include![0]!.where)).toBe(false);
 		expect(Object.isFrozen(value)).toBe(false);

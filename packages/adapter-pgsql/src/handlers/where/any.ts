@@ -10,6 +10,8 @@
  */
 
 import type { Node } from '@pgsql/types';
+import { selectStmt, sqlResTarget } from '../../ast-helpers.js';
+import { guardColumnArrayNulls } from '../../column-array-null-guard.js';
 import { recordTemplateParameter } from '../../compiler-template.js';
 import { mapModelIRTypeToPgBase } from '../../compiler-utils.js';
 import { createParamRef, createTypeCastParamRef } from '../../param-ref.js';
@@ -82,12 +84,38 @@ export function compileAny(
 		typedParam = createTypedArrayParam(state.paramIndex, pgBaseType);
 	}
 
+	const guard = guardColumnArrayNulls([values], [typedParam], () => 'any');
+	const subquery =
+		guard === undefined
+			? typedParam
+			: {
+					SubLink: {
+						subLinkType: 'EXPR_SUBLINK' as const,
+						subselect: selectStmt({
+							targetList: [sqlResTarget(typedParam)],
+							where: guard,
+						}),
+					},
+				};
+	// An uncast scalar subquery in ANY is parsed as an ANY subquery, comparing
+	// the left scalar with an array row. Keep the original array type outside it.
+	const right =
+		guard !== undefined &&
+		'TypeCast' in typedParam &&
+		typedParam.TypeCast.typeName !== undefined
+			? {
+					TypeCast: {
+						arg: subquery,
+						typeName: typedParam.TypeCast.typeName,
+					},
+				}
+			: subquery;
 	return {
 		A_Expr: {
 			kind: 'AEXPR_OP_ANY',
 			name: [{ String: { sval: '=' } }],
 			lexpr: columnNode,
-			rexpr: typedParam,
+			rexpr: right,
 		},
 	};
 }

@@ -1,9 +1,15 @@
 import type { Adapter, CompiledQuery } from '@dbsp/types';
 import {
+	compiledParameterHasSource,
 	compiledQueryFromProjection,
 	projectionlessCompiledQuery,
 	rebuildCompiledQuery,
 } from '@dbsp/types/adapter-sdk';
+import {
+	beginGuardCapture,
+	detachedPublishedParameters,
+	rememberCompiledCapture,
+} from './compiled-parameter-capture.js';
 
 export type CapturedCompiler = NonNullable<
 	ReturnType<NonNullable<Adapter['captureCompiler']>>
@@ -34,14 +40,16 @@ export function compileReadTemplate(
 			const bound = positionsBySlot.get(slot);
 			if (!bound?.length) return;
 			for (const index of bound) {
-				if (query.parameters[index] !== slot || observed.has(index)) return;
+				if (
+					!compiledParameterHasSource(query, index, slot) ||
+					observed.has(index)
+				)
+					return;
 				observed.add(index);
 			}
 			positions.push(bound);
 		}
-		for (const [index, value] of query.parameters.entries()) {
-			if (positionsBySlot.has(value as object) && !observed.has(index)) return;
-		}
+		if (observed.size !== query.parameters.length) return;
 		try {
 			rebuildCompiledQuery(query, query);
 		} catch {
@@ -57,6 +65,7 @@ export function bindReadTemplate(
 	template: CompiledReadTemplate,
 	values: readonly unknown[],
 ): CompiledQuery {
+	beginGuardCapture();
 	const parameters = new Array<unknown>(template.parameterCount);
 	for (const [slot, positions] of template.positions.entries()) {
 		for (const index of positions) parameters[index] = values[slot];
@@ -65,14 +74,23 @@ export function bindReadTemplate(
 		template.columnMetadata === undefined &&
 		template.outputKeyMap === undefined
 	) {
-		return projectionlessCompiledQuery(
-			{ sql: template.sql, parameters },
+		const published = detachedPublishedParameters(parameters);
+		const query = projectionlessCompiledQuery(
+			{
+				sql: template.sql,
+				parameters: published,
+				parameterSources: parameters,
+			},
 			'recorded projectionless read',
 		);
+		rememberCompiledCapture(query, published);
+		return query;
 	}
-	return compiledQueryFromProjection({
+	const published = detachedPublishedParameters(parameters);
+	const query = compiledQueryFromProjection({
 		sql: template.sql,
-		parameters,
+		parameters: published,
+		parameterSources: parameters,
 		columnMetadata: new Map(
 			template.columnMetadata?.map(([key, metadata]) => {
 				const descriptors = Object.getOwnPropertyDescriptors(metadata);
@@ -90,4 +108,6 @@ export function bindReadTemplate(
 			outputKeyMap: new Map(template.outputKeyMap),
 		}),
 	});
+	rememberCompiledCapture(query, published);
+	return query;
 }

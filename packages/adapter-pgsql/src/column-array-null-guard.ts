@@ -16,7 +16,17 @@ import {
 	stringConstNode,
 	typeCast,
 } from './ast-helpers.js';
-import { canonicalDbTypeParts } from './db-type.js';
+import {
+	capturedGuardArray,
+	hasCustomPostgresSerializer,
+} from './compiled-parameter-capture.js';
+import {
+	arrayAssignmentBaseType,
+	canonicalDbTypeParts,
+	normalizeIdentifierForComparison,
+	splitDbType,
+	splitQualifiedIdentifier,
+} from './db-type.js';
 import { deparse } from './pgsql-deparser.js';
 import { queryLocal, type SqlIdentifier } from './sql-identifier.js';
 
@@ -30,34 +40,66 @@ function setNullBit(mask: Buffer, index: number): void {
 	mask[byte] = mask[byte]! | (0x80 >> (index % 8));
 }
 
-function nullPositions(
-	values: readonly unknown[],
-): string | number[] | undefined {
-	const maxSubscripts = values.length >= 32_768 ? 128 : 1;
-	const subscripts: number[] = [];
-	let mask: Buffer | undefined;
-	for (let index = 0; index < values.length; index++) {
-		const cell = values[index];
-		// A raw array cell makes node-postgres encode a multidimensional column.
-		// Its dimensions do not address scalar cells by these positions.
-		if (Array.isArray(cell)) return undefined;
-		if (cell !== null && cell !== undefined) continue;
-		if (!mask && subscripts.length < maxSubscripts) {
-			subscripts.push(index + 1);
-			continue;
+type NullPositions =
+	| { coordinates: number[][] }
+	| { bitmap: string; rank: number };
+
+function nullPositions(values: readonly unknown[]): NullPositions | undefined {
+	const shape: number[] = [];
+	const coordinates: number[][] = [];
+	let ordinal = 0;
+	let leafDepth: number | undefined;
+	let invalid = false;
+	function visit(cells: readonly unknown[], path: number[]): void {
+		const depth = path.length;
+		if (shape[depth] === undefined) shape[depth] = cells.length;
+		else if (shape[depth] !== cells.length) invalid = true;
+		for (let index = 0; index < cells.length; index++) {
+			const cell = cells[index];
+			path.push(index + 1);
+			if (Array.isArray(cell)) {
+				visit(cell, path);
+				path.pop();
+				continue;
+			}
+			if (leafDepth === undefined) leafDepth = path.length;
+			else if (leafDepth !== path.length) invalid = true;
+			if (cell === null || cell === undefined) {
+				coordinates.push([...path]);
+			}
+			ordinal++;
+			path.pop();
 		}
-		if (!mask) {
-			mask = Buffer.alloc(Math.ceil(values.length / 8));
-			for (const subscript of subscripts) setNullBit(mask, subscript - 1);
-		}
-		setNullBit(mask, index);
 	}
-	if (mask)
-		return mask
+	visit(values, []);
+	if (
+		invalid ||
+		leafDepth !== shape.length ||
+		shape.length > 6 ||
+		coordinates.length === 0
+	)
+		return undefined;
+	const maxSubscripts = ordinal >= 32_768 ? 128 : 1;
+	if (coordinates.length <= maxSubscripts) return { coordinates };
+	const mask = Buffer.alloc(Math.ceil(ordinal / 8));
+	let flatIndex = 0;
+	function mark(cells: readonly unknown[]): void {
+		for (const cell of cells) {
+			if (Array.isArray(cell)) mark(cell);
+			else {
+				if (cell === null || cell === undefined) setNullBit(mask, flatIndex);
+				flatIndex++;
+			}
+		}
+	}
+	mark(values);
+	return {
+		bitmap: mask
 			.toString('hex')
-			.slice(0, Math.ceil(values.length / 4))
-			.toUpperCase();
-	return subscripts.length > 0 ? subscripts : undefined;
+			.slice(0, Math.ceil(ordinal / 4))
+			.toUpperCase(),
+		rank: shape.length,
+	};
 }
 
 function decodedArray(cast: Node): Node {
@@ -77,17 +119,25 @@ function decodedArray(cast: Node): Node {
 	return cast;
 }
 
-function corruptedBitmapCell(array: Node, mask: string): Node {
+function corruptedBitmapCell(array: Node, mask: string, rank: number): Node {
 	const cells: Node = {
 		RangeSubselect: {
 			subquery: selectStmt({
 				targetList: [
 					sqlResTarget(funcCall(['pg_catalog', 'unnest'], [array]), value),
 					sqlResTarget(
-						funcCall(
-							['pg_catalog', 'generate_subscripts'],
-							[array, integerNode(1)],
-						),
+						rank === 1
+							? funcCall(
+									['pg_catalog', 'generate_subscripts'],
+									[array, integerNode(1)],
+								)
+							: funcCall(
+									['pg_catalog', 'generate_series'],
+									[
+										integerNode(1),
+										funcCall(['pg_catalog', 'cardinality'], [array]),
+									],
+								),
 						position,
 					),
 				],
@@ -99,7 +149,13 @@ function corruptedBitmapCell(array: Node, mask: string): Node {
 		['pg_catalog', 'get_bit'],
 		[
 			typeCast(stringConstNode(`x${mask}`), 'pg_catalog.varbit'),
-			binaryExpr(['pg_catalog', '-'], sqlColumnRef(position), integerNode(1)),
+			binaryExpr(
+				['pg_catalog', '-'],
+				rank === 1
+					? sqlColumnRef(position)
+					: typeCast(sqlColumnRef(position), 'pg_catalog.int4'),
+				integerNode(1),
+			),
 		],
 	);
 	return {
@@ -117,19 +173,24 @@ function corruptedBitmapCell(array: Node, mask: string): Node {
 	};
 }
 
-function corruptedSubscript(array: Node, subscript: number): Node {
+function corruptedSubscript(array: Node, coordinate: readonly number[]): Node {
 	return distinctExpr(
 		{
 			A_Indirection: {
 				arg: array,
-				indirection: [{ A_Indices: { uidx: integerNode(subscript) } }],
+				indirection: coordinate.map((subscript) => ({
+					A_Indices: { uidx: integerNode(subscript) },
+				})),
 			},
 		},
 		nullConstNode(),
 	);
 }
 
-function corruptedSparseCell(array: Node, subscripts: readonly number[]): Node {
+function corruptedSparseCell(
+	array: Node,
+	coordinates: readonly (readonly number[])[],
+): Node {
 	const projectedArray: Node = {
 		RangeSubselect: {
 			subquery: selectStmt({
@@ -146,8 +207,8 @@ function corruptedSparseCell(array: Node, subscripts: readonly number[]): Node {
 				targetList: [sqlResTarget(integerNode(1))],
 				from: [projectedArray],
 				where: orExpr(
-					...subscripts.map((subscript) =>
-						corruptedSubscript(sqlColumnRef(cells, boundArray), subscript),
+					...coordinates.map((coordinate) =>
+						corruptedSubscript(sqlColumnRef(cells, boundArray), coordinate),
 					),
 				),
 			}),
@@ -157,15 +218,15 @@ function corruptedSparseCell(array: Node, subscripts: readonly number[]): Node {
 
 function guardArray(
 	array: Node,
-	positions: string | number[],
+	positions: NullPositions,
 	label: string,
 ): Node {
 	const corrupted =
-		typeof positions === 'string'
-			? corruptedBitmapCell(array, positions)
-			: positions.length === 1
-				? corruptedSubscript(array, positions[0]!)
-				: corruptedSparseCell(array, positions);
+		'bitmap' in positions
+			? corruptedBitmapCell(array, positions.bitmap, positions.rank)
+			: positions.coordinates.length === 1
+				? corruptedSubscript(array, positions.coordinates[0]!)
+				: corruptedSparseCell(array, positions.coordinates);
 	const failure = typeCast(
 		funcCall(
 			['pg_catalog', 'concat'],
@@ -201,12 +262,84 @@ export function guardColumnArrayNulls(
 	const guards: Node[] = [];
 	let label: string | undefined;
 	for (const [index, values] of arrays.entries()) {
-		const positions = nullPositions(values);
+		if (hasCustomPostgresSerializer(values as object)) continue;
+		const positions = nullPositions(capturedGuardArray(values as unknown[]));
 		if (positions === undefined) continue;
 		label ??= describe();
 		guards.push(guardArray(decodedArray(casts[index]!), positions, label));
 	}
 	return guards.length > 1 ? andExpr(...guards) : guards[0];
+}
+
+/** A declared array shape or an explicitly catalog-qualified array type. */
+export function isKnownNativeArrayType(type: string): boolean {
+	const parts = splitDbType(type);
+	if (parts.isArray) return true;
+	const qualified = splitQualifiedIdentifier(parts.base);
+	return (
+		qualified !== null &&
+		normalizeIdentifierForComparison(qualified.schema) === 'pg_catalog' &&
+		/^_[a-z][a-z0-9_]*$/.test(normalizeIdentifierForComparison(qualified.name))
+	);
+}
+
+/** A sibling gives a bind type only when every known array type agrees. */
+export function commonKnownArrayType(
+	types: readonly (string | undefined)[],
+): string | undefined {
+	const known = types.filter(
+		(type): type is string =>
+			type !== undefined && isKnownNativeArrayType(type),
+	);
+	const first = known[0];
+	return first !== undefined && known.every((type) => type === first)
+		? first
+		: undefined;
+}
+
+/** Keep the existing typed value while checking its bound null leaves. */
+export function guardTypedArrayValue(
+	value: unknown,
+	cast: Node,
+	label: string,
+): Node {
+	if (!Array.isArray(value)) return cast;
+	let checkCast = cast;
+	if ('TypeCast' in cast) {
+		const { typeName, arg } = cast.TypeCast;
+		const name = typeName?.names?.[0];
+		if (arg && name && 'String' in name && name.String.sval !== undefined) {
+			const baseType = arrayAssignmentBaseType(name.String.sval);
+			if (baseType !== name.String.sval) checkCast = typeCast(arg, baseType);
+		}
+	}
+	const check = guardColumnArrayNulls([value], [checkCast], () => label);
+	if (check === undefined) return cast;
+	return {
+		CaseExpr: {
+			args: [{ CaseWhen: { expr: check, result: cast } }],
+			defresult: nullConstNode(),
+		},
+	};
+}
+
+/** Use a known sibling's type without changing an otherwise unguarded bind. */
+export function guardInferredArrayValue(
+	value: unknown,
+	param: Node,
+	type: string,
+	label: string,
+): Node {
+	if (!Array.isArray(value) || hasCustomPostgresSerializer(value)) return param;
+	const typed = typeCast(param, type);
+	const check = guardColumnArrayNulls([value], [typed], () => label);
+	if (check === undefined) return param;
+	return {
+		CaseExpr: {
+			args: [{ CaseWhen: { expr: check, result: param } }],
+			defresult: nullConstNode(),
+		},
+	};
 }
 
 export function batchMutationLabel(

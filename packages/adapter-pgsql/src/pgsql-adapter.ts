@@ -125,6 +125,17 @@ import {
 	sourceClassifier,
 } from './binding-registry.js';
 import {
+	guardTypedArrayValue,
+	isKnownNativeArrayType,
+} from './column-array-null-guard.js';
+import {
+	beginGuardCapture,
+	captureParameter,
+	compiledCaptureFor,
+	detachedPublishedParameters,
+	rememberCompiledCapture,
+} from './compiled-parameter-capture.js';
+import {
 	bindReadTemplate,
 	type CapturedCompiler,
 	compileReadTemplate,
@@ -915,7 +926,9 @@ function cloneReplayableParameterValue(
 		if (Object.getPrototypeOf(value) !== Buffer.prototype)
 			throw new TypeError('custom Buffer is not replayable');
 		consumeReplayableParameterSnapshotBuffer(value, budget);
-		return Buffer.from(value);
+		const copy = Buffer.allocUnsafeSlow(value.length);
+		value.copy(copy);
+		return copy;
 	}
 
 	active.add(value);
@@ -1848,13 +1861,32 @@ function findNqlBindingRefMarker(
 	return undefined;
 }
 
+const compiledParameters = new WeakMap<CompiledQuery, readonly unknown[]>();
+
+function parametersForExecution(query: CompiledQuery): readonly unknown[] {
+	return compiledParameters.get(query) ?? query.parameters;
+}
+
 function guardCompiledQuery<T>(
 	query: CompiledQuery<T>,
 	context: string,
 ): CompiledQuery<T> {
 	assertCompiledQuery(query);
+	const executing = context === 'execute' || context === 'stream';
+	if (!executing && !compiledParameters.has(query)) {
+		const captured = compiledCaptureFor(query);
+		if (captured !== undefined) compiledParameters.set(query, captured);
+		else {
+			const seen = new WeakMap<object, unknown>();
+			compiledParameters.set(
+				query,
+				query.parameters.map((value) => captureParameter(value, seen)),
+			);
+		}
+	}
+	const parameters = parametersForExecution(query);
 	const found = findNqlBindingRefMarker(
-		query.parameters,
+		parameters,
 		'parameters',
 		matchInputResultFor(query) !== undefined,
 	);
@@ -1864,7 +1896,6 @@ function guardCompiledQuery<T>(
 				'Binding references must resolve to CTE subqueries before SQL emission.',
 		);
 	}
-
 	return query;
 }
 
@@ -2433,21 +2464,22 @@ function runtimeBindingCteNode(
 				// goes back as JSON text, or the driver would send an array as a
 				// PostgreSQL array (#1171, #1181). This reads the values pg's default
 				// json/jsonb parsers return.
-				parameters.push(
-					rebindReturnedCell(
-						binding.decodedJsonColumns === undefined
-							? 'unreported'
-							: Object.hasOwn(binding.decodedJsonColumns, column)
-								? binding.decodedJsonColumns[column]
-								: undefined,
-						pgType,
-						value,
-					),
+				const rebound = rebindReturnedCell(
+					binding.decodedJsonColumns === undefined
+						? 'unreported'
+						: Object.hasOwn(binding.decodedJsonColumns, column)
+							? binding.decodedJsonColumns[column]
+							: undefined,
+					pgType,
+					value,
 				);
+				parameters.push(rebound);
 				const paramRef = createParamRef(nextParam++);
-				return pgType === undefined
-					? paramRef
-					: runtimeBindingCast(paramRef, pgType);
+				if (pgType === undefined) return paramRef;
+				const cast = runtimeBindingCast(paramRef, pgType);
+				return isKnownNativeArrayType(pgType)
+					? guardTypedArrayValue(rebound, cast, `NQL binding ${name}.${column}`)
+					: cast;
 			}),
 		},
 	}));
@@ -3401,7 +3433,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				) {
 					return compileReadTemplate(slots, () => this.compile(plan, options));
 				},
-				bind: bindReadTemplate,
+				bind(
+					template: Parameters<CapturedCompiler['bind']>[0],
+					values: readonly unknown[],
+				) {
+					return guardCompiledQuery(
+						bindReadTemplate(template, values),
+						'template bind',
+					);
+				},
 			}),
 		);
 	}
@@ -3984,6 +4024,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					? fromOutputDescriptors({
 							sql: compiled.sql,
 							parameters: compiled.parameters,
+							...(compiled.ast !== undefined && { ast: compiled.ast }),
 							columns: outputSchema.columns,
 							declaredOutputs: outputSchema.declaredOutputs,
 							...(emittedBindingOutputKeys !== undefined && {
@@ -4197,6 +4238,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		plan: PlanReport | CompiledNqlQuery,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
+		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		if (isCompiledNqlQuery(plan)) {
 			return this.compileNqlBundle<T>(plan, options, model);
@@ -4227,6 +4269,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		expr: ExpressionIntent,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
+		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		const deps = this.buildCompileDeps(options, model);
 		// Core resolves the whole expression: a FROM-less SELECT has no row, so
@@ -4250,26 +4293,32 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			compileNestedSelect: nestedSelectCompiler(options, deps),
 		} as CompilerContext;
 		const node = compileResolvedExpression(resolved, ctx, state);
+		// Keep PostgreSQL's implicit cast output name when the array guard adds
+		// a CASE around a top-level cast.
+		const projected =
+			expr.kind === 'cast' && 'CaseExpr' in node
+				? runtimeBindingCast(node, expr.typeName)
+				: node;
 		// The expression's alias (`.as()`, `.asExpr()`) names the result column.
 		const alias = (expr as { readonly as?: unknown }).as;
 		const ast = selectStmt({
 			targetList: [
 				{
 					ResTarget: {
-						val: node,
+						val: projected,
 						...(typeof alias === 'string' && alias !== '' && { name: alias }),
 					},
 				},
 			],
 		});
 		const sql = deparseQuoted(ast);
-		return guardCompiledQuery(
-			projectionlessCompiledQuery(
-				{ sql, parameters: state.parameters },
-				'fromless-select-expression',
-			),
-			'select expression',
+		const published = detachedPublishedParameters(state.parameters);
+		const compiled = projectionlessCompiledQuery<T>(
+			{ sql, parameters: published, parameterSources: state.parameters },
+			'fromless-select-expression',
 		);
+		rememberCompiledCapture(compiled, published);
+		return guardCompiledQuery(compiled, 'select expression');
 	}
 
 	/**
@@ -4284,6 +4333,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 *   (binary cells only in bytea); VALUES otherwise.
 	 */
 	compileInsert(intent: InsertIntent, options?: CompileOptions): CompiledQuery {
+		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		const rowShape = inspectMutationRows(intent.values ?? [], {
 			operation: 'insert',
@@ -4319,6 +4369,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		intent: InsertFromIntent,
 		options?: CompileOptions,
 	): CompiledQuery {
+		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		this.assertDeclaredMutationReferences(
 			intent.table,
@@ -4353,6 +4404,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 * Compile an update intent to executable SQL.
 	 */
 	compileUpdate(intent: UpdateIntent, options?: CompileOptions): CompiledQuery {
+		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		this.assertDeclaredMutationReferences(
 			intent.table,
@@ -4388,6 +4440,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		intent: BatchUpdateIntent,
 		options?: CompileOptions,
 	): CompiledQuery {
+		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		return guardCompiledQuery(
 			compileBatchUpdateImpl(
@@ -4403,6 +4456,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 * Compile a delete intent to executable SQL.
 	 */
 	compileDelete(intent: DeleteIntent, options?: CompileOptions): CompiledQuery {
+		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		this.assertDeclaredMutationReferences(
 			intent.table,
@@ -4422,6 +4476,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 * Compile an upsert intent to executable SQL (DX-026).
 	 */
 	compileUpsert(intent: UpsertIntent, options?: CompileOptions): CompiledQuery {
+		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		const rowShape = inspectMutationRows(intent.values ?? [], {
 			operation: 'upsert',
@@ -4466,6 +4521,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		intent: UpsertFromIntent,
 		options?: CompileOptions,
 	): CompiledQuery {
+		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		this.assertDeclaredMutationReferences(
 			intent.table,
@@ -4508,6 +4564,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		intent: InsertSelectIntent,
 		options?: CompileOptions,
 	): CompiledQuery {
+		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		const deps = this.buildCompileDeps(options, model);
 		const prepared = prepareBatchSelect('insert', intent, options, deps);
@@ -4536,6 +4593,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		intent: UpsertSelectIntent,
 		options?: CompileOptions,
 	): CompiledQuery {
+		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		const deps = this.buildCompileDeps(options, model);
 		const prepared = prepareBatchSelect('upsert', intent, options, deps);
@@ -4569,6 +4627,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		model: ModelIR,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
+		beginGuardCapture();
 		const compileOptions: CompileOptions = { ...options, model };
 		return guardCompiledQuery(
 			compileRecursiveImpl<T>(
@@ -4592,6 +4651,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		intent: CteQueryIntent,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
+		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		return guardCompiledQuery(
 			compileCteQueryImpl<T>(
@@ -4611,6 +4671,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		model: ModelIR,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
+		beginGuardCapture();
 		return guardCompiledQuery(
 			this.compileSetOperationWithBindings<T>(intent, model, options),
 			'set operation',
@@ -4736,7 +4797,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const matchInput = matchInputResultFor(guardedQuery);
 		const result = await this.executeQueryProtectingOpenTransaction<
 			Record<string, unknown>
-		>(guardedQuery.sql, guardedQuery.parameters, {
+		>(guardedQuery.sql, parametersForExecution(guardedQuery), {
 			prepareEligible:
 				matchInput === undefined && !requiresUnnamedCompiledQuery(guardedQuery),
 		});
@@ -4875,7 +4936,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		requireMatchInputArrayTerminal(guardedQuery);
 		return this.streamCursor<T>(
 			guardedQuery.sql,
-			guardedQuery.parameters,
+			parametersForExecution(guardedQuery),
 			options,
 			(rows) => this.transformResultRows(rows, guardedQuery) as T[],
 			'stream',

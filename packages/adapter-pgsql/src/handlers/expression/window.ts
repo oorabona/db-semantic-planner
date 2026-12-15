@@ -7,6 +7,7 @@
  */
 
 import type { Node, SortBy, WindowDef } from '@pgsql/types';
+import { guardInferredArrayValue } from '../../column-array-null-guard.js';
 import { unwrapParamIntent } from '../../param-intent.js';
 import type {
 	CompilerState,
@@ -16,6 +17,7 @@ import type {
 } from '../types.js';
 import {
 	expressionColumnRef,
+	expressionNativeArrayType,
 	expressionUserQualifiedColumnRef,
 } from '../types.js';
 import { bindParameter } from './param-value.js';
@@ -224,7 +226,14 @@ function createLagLeadHandler(
 
 			// Optional default value
 			if (decision.value !== undefined) {
-				args.push(bindParameter(unwrapParamIntent(decision.value), state));
+				const bound = unwrapParamIntent(decision.value);
+				const node = bindParameter(bound, state);
+				const type = expressionNativeArrayType(column, ctx);
+				args.push(
+					type === undefined
+						? node
+						: guardInferredArrayValue(bound, node, type, funcName),
+				);
 			}
 
 			return buildWindowFunction(funcName, args, decision, ctx);
@@ -329,7 +338,19 @@ export const genericWindowHandler: ExpressionHandler = {
 
 		// Add default value for lag/lead
 		if (decision.value !== undefined) {
-			args.push(bindParameter(unwrapParamIntent(decision.value), state));
+			const bound = unwrapParamIntent(decision.value);
+			const node = bindParameter(bound, state);
+			const type =
+				(funcName.toLowerCase() === 'lag' ||
+					funcName.toLowerCase() === 'lead') &&
+				decision.column
+					? expressionNativeArrayType(decision.column, ctx)
+					: undefined;
+			args.push(
+				type === undefined
+					? node
+					: guardInferredArrayValue(bound, node, type, funcName.toLowerCase()),
+			);
 		}
 
 		return buildWindowFunction(funcName, args, decision, ctx);

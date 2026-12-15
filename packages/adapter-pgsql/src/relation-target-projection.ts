@@ -1,5 +1,6 @@
 /** Resolves columns through the relation bindings visible in a query scope. */
 import type { ModelIR, OutputDescriptor } from '@dbsp/types';
+import type { Node } from '@pgsql/types';
 import {
 	type BindingNameRegistry,
 	type QueryScope,
@@ -8,6 +9,7 @@ import {
 	relationBinding,
 	tableBindingFor,
 } from './binding-registry.js';
+import { isKnownNativeArrayType } from './column-array-null-guard.js';
 import type { ProjectionEnvelope } from './projection-envelope.js';
 import {
 	identifierText,
@@ -60,6 +62,31 @@ function legacyScope(
 	);
 }
 
+function castNativeArrayType(node: Node | undefined): string | undefined {
+	if (node === undefined) return undefined;
+	const cast = (
+		node as {
+			TypeCast?: { typeName?: { names?: unknown[]; arrayBounds?: unknown[] } };
+		}
+	).TypeCast;
+	if (cast !== undefined) {
+		const names = cast.typeName?.names?.map(
+			(part) => (part as { String?: { sval?: string } }).String?.sval,
+		);
+		if (names?.length === 1 && names[0] !== undefined) {
+			const type =
+				cast.typeName?.arrayBounds?.length && !names[0].endsWith('[]')
+					? `${names[0]}[]`
+					: names[0];
+			return isKnownNativeArrayType(type) ? type : undefined;
+		}
+	}
+	const branch = (
+		node as { CaseExpr?: { args?: { CaseWhen?: { result?: Node } }[] } }
+	).CaseExpr?.args?.[0]?.CaseWhen?.result;
+	return branch === undefined ? undefined : castNativeArrayType(branch);
+}
+
 /**
  * Establish local relation authority at a legacy compiler boundary.
  *
@@ -73,26 +100,59 @@ export function queryScopeForBindingProjections(
 	relationTargetProjections?: RelationTargetProjectionRegistry,
 ): QueryScope | undefined {
 	if (bindingNames === undefined) return undefined;
+	const earlier = new Map<string, RelationBindingOutput>();
 	return queryScope(
 		[...bindingNames].map((name) => {
 			const qualifier = queryLocal(name);
 			const envelope = relationTargetProjections?.get(name);
+			const targets = (
+				envelope?.ast as
+					| { SelectStmt?: { targetList?: { ResTarget?: { val?: Node } }[] } }
+					| undefined
+			)?.SelectStmt?.targetList;
+			const alignedTargets =
+				envelope?.projection.kind === 'known' &&
+				targets?.length === envelope.projection.outputs.size
+					? targets
+					: undefined;
 			const outputs =
 				envelope?.projection.kind === 'known' &&
 				envelope.projection.outputs.size > 0
 					? new Map<SqlIdentifier, RelationBindingOutput>(
-							[...envelope.projection.outputs.values()].map((output) => [
-								queryLocal(output.outputKey),
-								{
-									...output,
-									outputKey: queryLocal(output.outputKey),
-									logicalKey:
-										(output as Partial<RelationBindingOutput>).logicalKey ??
-										output.outputKey,
-								},
-							]),
+							[...envelope.projection.outputs.values()].map((output, index) => {
+								const target = alignedTargets?.[index]?.ResTarget?.val;
+								const fields = (
+									target as
+										| {
+												ColumnRef?: {
+													fields?: { String?: { sval?: string } }[];
+												};
+										  }
+										| undefined
+								)?.ColumnRef?.fields?.map((field) => field.String?.sval);
+								const inherited =
+									fields?.length === 2 && fields[0] && fields[1]
+										? earlier.get(`${fields[0]}.${fields[1]}`)?.nativeArrayType
+										: undefined;
+								const nativeArrayType =
+									castNativeArrayType(target) ?? inherited;
+								return [
+									queryLocal(output.outputKey),
+									{
+										...output,
+										...(nativeArrayType !== undefined && { nativeArrayType }),
+										outputKey: queryLocal(output.outputKey),
+										logicalKey:
+											(output as Partial<RelationBindingOutput>).logicalKey ??
+											output.outputKey,
+									},
+								] as const;
+							}),
 						)
 					: undefined;
+			if (outputs)
+				for (const [key, output] of outputs)
+					earlier.set(`${name}.${identifierText(key)}`, output);
 			return relationBinding({
 				qualifier,
 				kind: 'cte-bind',
