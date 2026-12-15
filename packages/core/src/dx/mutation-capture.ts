@@ -215,6 +215,7 @@ export function assertNqlHookCell(
 	column: string,
 	cell: unknown,
 ): void {
+	assertCompatibleValue(cell, operation);
 	const kind = leafKind(cell);
 	if (!NQL_PLAIN_KINDS.has(kind))
 		throw new InvalidOperationError(

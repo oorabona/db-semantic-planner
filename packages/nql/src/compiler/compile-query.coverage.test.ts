@@ -511,6 +511,27 @@ describe('binding-final query sources', () => {
 		expect(reads).toBe(1);
 	});
 
+	it('rejects the first invalid read of a named array element at compilation', () => {
+		let reads = 0;
+		const ids = Object.defineProperty([1], '0', {
+			get: () => (++reads === 1 ? Number.NaN : 1),
+		});
+		const compiler = new NqlCompiler({ params: { ids } }, schema);
+		const program = parseProgram('users | where id = :ids');
+		expect(reads).toBe(0);
+		expect(() => compiler.compile(program)).toThrow(
+			'Named parameter :ids[0] must be a finite number',
+		);
+		expect(reads).toBe(1);
+		expect(compiler.compile(program).query?.where).toEqual({
+			kind: 'comparison',
+			field: 'id',
+			operator: 'eq',
+			value: { kind: 'param', value: [1] },
+		});
+		expect(reads).toBe(2);
+	});
+
 	it('captures a shared initial array slot once across its appearances', () => {
 		let observed = 0;
 		const slot = Object.defineProperty([0], '0', { get: () => ++observed });
@@ -530,6 +551,7 @@ describe('binding-final query sources', () => {
 
 	it('captures each initial value afresh after a failed compile', () => {
 		let observed = 0;
+		let unusedReads = 0;
 		let limit = Number.NaN;
 		const options = {
 			params: {
@@ -537,6 +559,7 @@ describe('binding-final query sources', () => {
 					return ++observed;
 				},
 				get unused() {
+					unusedReads++;
 					return limit;
 				},
 			},
@@ -544,10 +567,12 @@ describe('binding-final query sources', () => {
 		const compiler = new NqlCompiler(options, schema);
 		const program = parseProgram('users | where id = :id | select id');
 		expect(observed).toBe(0);
+		expect(unusedReads).toBe(0);
 		expect(() => compiler.compile(program)).toThrow(
 			'Named parameter :unused must be a finite number',
 		);
 		expect(observed).toBe(1);
+		expect(unusedReads).toBe(1);
 		limit = 8;
 		expect(compiler.compile(program).query?.where).toEqual({
 			kind: 'comparison',
@@ -562,6 +587,7 @@ describe('binding-final query sources', () => {
 			value: { kind: 'param', value: 3 },
 		});
 		expect(observed).toBe(3);
+		expect(unusedReads).toBe(3);
 		expect(
 			() => new NqlCompiler({ params: { unused: Number.NaN } }, schema),
 		).toThrow('Named parameter :unused must be a finite number');

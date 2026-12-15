@@ -76,6 +76,24 @@ import { sql } from './testkit/sql.js';
 
 const SCHEMA = 'mutation_value_leaves_e2e';
 
+function submittedWrites(
+	calls: readonly (readonly unknown[])[],
+	prefix: string,
+) {
+	return calls.flatMap(([statement, parameters]) => {
+		const config = statement as { text: string; values: unknown[] } | undefined;
+		const sql = typeof statement === 'string' ? statement : config?.text;
+		if (!sql?.startsWith(prefix)) return [];
+		const values = typeof statement === 'string' ? parameters : config?.values;
+		return [
+			{
+				sql,
+				parameters: JSON.parse(JSON.stringify(values ?? [])),
+			},
+		];
+	});
+}
+
 const db = schema({
 	posts: {
 		id: { type: 'integer', primaryKey: true },
@@ -10811,9 +10829,14 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 		await closeTestDb();
 	});
 
-	it.each(['toJSON', 'toPostgres', 'accessor'] as const)(
-		'refuses a surviving edit the original serializer cannot observe: %s',
-		async (method) => {
+	it.each([
+		['toJSON', 'method'],
+		['toPostgres', 'method'],
+		['toJSON', 'accessor'],
+		['toPostgres', 'accessor'],
+	] as const)(
+		'refuses a surviving edit the original serializer cannot observe: %s %s',
+		async (method, descriptor) => {
 			const client = await (await getTestPool()).connect();
 			const sent = vi.spyOn(client, 'query');
 			try {
@@ -10824,8 +10847,8 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				});
 				const getter = vi.fn(() => 'not a serializer');
 				const source = { payload: 1 };
-				if (method === 'accessor')
-					Object.defineProperty(source, 'toJSON', { get: getter });
+				if (descriptor === 'accessor')
+					Object.defineProperty(source, method, { get: getter });
 				else Object.defineProperty(source, method, { value: serializer });
 				const hooks = createHookManager().beforeMutation((context) => {
 					(context.data as { meta: { payload: number } }).meta.payload = 42;
@@ -10981,17 +11004,20 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				.subquery('src3')
 				.select('title')
 				.where(foreign.eq('id', foreign.outerRef('id')));
-			await orm
-				.insert('posts')
-				.values([
-					{ id: 1, title: foreign.param('explicit') },
-					{ id: 2, title: select },
-					{
-						id: 3,
-						title: select.withoutDefaultFilters().where(foreign.eq('id', 1)),
-					},
-				])
-				.execute();
+			const inserted = orm.insert('posts').values([
+				{ id: 1, title: foreign.param('explicit') },
+				{ id: 2, title: select },
+				{
+					id: 3,
+					title: select.withoutDefaultFilters().where(foreign.eq('id', 1)),
+				},
+			]);
+			const insertedDump = inserted.dump();
+			expect(insertedDump.sql).toBe(
+				`INSERT INTO ${SCHEMA}.posts (id, title) VALUES ($1, $2), ($3, (SELECT src3.title FROM ${SCHEMA}.src3 WHERE src3.id = $4)), ($5, (SELECT src3.title FROM ${SCHEMA}.src3 WHERE src3.id = $6))`,
+			);
+			expect(insertedDump.parameters).toEqual([1, 'explicit', 2, 2, 3, 1]);
+			await inserted.execute();
 			expect(
 				await query(`SELECT id, title FROM ${SCHEMA}.posts ORDER BY id`),
 			).toEqual([
@@ -10999,16 +11025,21 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				{ id: 2, title: 'filtered' },
 				{ id: 3, title: 'without filter' },
 			]);
-			await orm
-				.update('posts')
-				.set({ title: subquery.build() })
-				.where(eq('id', 1))
-				.execute();
-			await orm
-				.update('posts')
-				.set({ title: subquery as never })
-				.where(eq('id', 2))
-				.execute();
+			for (const [id, title] of [
+				[1, subquery.build()],
+				[2, subquery],
+			] as const) {
+				const write = orm
+					.update('posts')
+					.set({ title: title as never })
+					.where(eq('id', id));
+				const dump = write.dump();
+				expect(dump.sql).toBe(
+					`UPDATE ${SCHEMA}.posts SET title = (SELECT src3.title FROM ${SCHEMA}.src3 WHERE src3.id = posts.id) WHERE posts.id = $1`,
+				);
+				expect(dump.parameters).toEqual([id]);
+				await write.execute();
+			}
 			expect(
 				await query(`SELECT id, title FROM ${SCHEMA}.posts ORDER BY id`),
 			).toEqual([
@@ -11158,12 +11189,18 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 		};
 		const before = vi.fn();
 		const after = vi.fn();
+		const observed = vi.fn();
 		const hooks = createHookManager()
 			.beforeMutation(() => {
 				before(source.payload);
 			})
 			.observeAfterMutation(({ data }) => {
 				after(data);
+			})
+			.observeAfterMutation(({ data }) => {
+				const document = (data as { meta: { payload: number } }).meta;
+				observed(document);
+				document.payload = 99;
 			});
 		const hooked = createOrm({
 			schema: db,
@@ -11183,6 +11220,8 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			id: 1,
 			meta: { payload: 2 },
 		});
+		expect(observed).toHaveBeenCalledExactlyOnceWith({ payload: 99 });
+		expect(observed.mock.calls[0]?.[0]).not.toBe(after.mock.calls[0]?.[0].meta);
 		expect(
 			await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
 		).toEqual([{ meta: { payload: 2 } }]);
@@ -11431,24 +11470,51 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 	);
 
 	it('serializes the shared NQL upsert slot once on the original instance', async () => {
-		const values: number[] = [];
+		const reads: ('serializer' | 'library')[] = [];
+		let insideSerializer = false;
 		const source = [0];
-		const read = vi.fn(() => values.push(values.length + 1));
+		const read = () => reads.push(insideSerializer ? 'serializer' : 'library');
 		const toJSON = vi.fn(function (this: number[]) {
 			expect(this).toBe(source);
-			return [this[0]];
+			insideSerializer = true;
+			try {
+				return [this[0]];
+			} finally {
+				insideSerializer = false;
+			}
 		});
 		Object.defineProperties(source, {
 			0: { get: read },
 			toJSON: { value: toJSON },
 		});
-		const statement = orm.nql`upsert into posts on id set id = ${1}, meta = ${source}`;
 		await query(`INSERT INTO ${SCHEMA}.posts (id, meta) VALUES (1, 'null')`);
-
-		await statement.run();
+		const client = await (await getTestPool()).connect();
+		const sent = vi.spyOn(client, 'query');
+		try {
+			const writer = createOrm({
+				schema: db,
+				adapter: createPgAdapter(client, {
+					model: db.model,
+					schemaName: SCHEMA,
+					borrowedClient: true,
+				}),
+			});
+			await writer.nql`upsert into posts on id set id = ${1}, meta = ${source}`.run();
+			expect(
+				submittedWrites(sent.mock.calls, `INSERT INTO ${SCHEMA}.posts `),
+			).toEqual([
+				{
+					sql: `INSERT INTO ${SCHEMA}.posts (id, meta) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET id = $3, meta = $4`,
+					parameters: [1, '[2]', 1, '[2]'],
+				},
+			]);
+		} finally {
+			sent.mockRestore();
+			client.release();
+		}
 
 		expect(toJSON).toHaveBeenCalledOnce();
-		expect(read).toHaveBeenCalledTimes(2);
+		expect(reads).toEqual(['library', 'serializer']);
 		expect(
 			await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
 		).toEqual([{ meta: [2] }]);
@@ -11624,10 +11690,16 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 	it.each([
 		{ shape: 'NaN', invalid: Number.NaN },
 		{ shape: 'sparse array', invalid: Array(1) },
+		{
+			shape: 'invalid replacement after a shared array edit',
+			invalid: Number.NaN,
+			array: true,
+		},
 	])(
 		'continues past a plainly invalid NQL hook cell and retains the shared nested edit: $shape',
-		async ({ invalid }) => {
-			const payload = { nested: { retained: 'initial' } };
+		async ({ invalid, array }) => {
+			const payload = array ? ['initial'] : { nested: { retained: 'initial' } };
+			const expected = array ? ['edited'] : { nested: { retained: 'edited' } };
 			const seen = vi.fn();
 			const onHookError = vi.fn(() => 'continue' as const);
 			const hooks = createHookManager()
@@ -11635,7 +11707,9 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					const row = context.data as {
 						meta: { value: unknown };
 					};
-					(row.meta.value as typeof payload).nested.retained = 'edited';
+					const current = row.meta.value as typeof payload;
+					if (Array.isArray(current)) current[0] = 'edited';
+					else current.nested.retained = 'edited';
 					row.meta.value = invalid;
 				})
 				.beforeMutation((context) => {
@@ -11655,41 +11729,128 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			await hooked.nql`insert into posts set id = ${1}, meta = ${payload}`.run();
 
 			expect(onHookError).toHaveBeenCalledOnce();
-			expect(seen).toHaveBeenCalledExactlyOnceWith({
-				nested: { retained: 'edited' },
-			});
+			expect(seen).toHaveBeenCalledExactlyOnceWith(expected);
 			expect(
 				await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
-			).toEqual([{ meta: { nested: { retained: 'edited' } } }]);
+			).toEqual([{ meta: expected }]);
+		},
+	);
+
+	it.each(['insert', 'update', 'upsert'] as const)(
+		'continues an NQL %s after refusing a visible incompatible brand',
+		async (operation) => {
+			const read = vi.fn(() => {
+				throw new Error('incompatible document was read');
+			});
+			const input = Object.defineProperties(
+				{},
+				{
+					[Symbol.for('dbsp.outer-ref.v1')]: { value: true },
+					field: { get: read, enumerable: true },
+				},
+			);
+			const retained = vi.fn();
+			const onHookError = vi.fn((_error: Error) => 'continue' as const);
+			const hooks = createHookManager()
+				.beforeMutation((context) => {
+					Object.defineProperty(context.data, 'meta', { value: input });
+				})
+				.beforeMutation((context) => {
+					retained(context.data);
+				});
+			const hooked = createOrm({
+				schema: db,
+				adapter: createPgAdapter(await getTestPool(), {
+					model: db.model,
+					schemaName: SCHEMA,
+				}),
+				hooks,
+				onHookError,
+			});
+			if (operation !== 'insert')
+				await query(
+					`INSERT INTO ${SCHEMA}.posts (id, meta) VALUES (1, 'null')`,
+				);
+			const document = { kept: true };
+			const write =
+				operation === 'insert'
+					? hooked.nql`insert into posts set id = ${1}, meta = ${document}`
+					: operation === 'update'
+						? hooked.nql`update posts set meta = ${document} where id = 1`
+						: hooked.nql`upsert into posts on id set id = ${1}, meta = ${document}`;
+			await write.run();
+			expect(onHookError).toHaveBeenCalledOnce();
+			expect(onHookError.mock.calls[0]?.[0]).toMatchObject({
+				message: expect.stringContaining('without a compatible DBSP brand'),
+			});
+			expect(retained).toHaveBeenCalledOnce();
+			expect(read).not.toHaveBeenCalled();
+			expect(
+				await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+			).toEqual([{ meta: { kept: true } }]);
 		},
 	);
 
 	it.each([
-		['a plain parameter document', { kind: 'param', value: { kept: true } }],
-		['a plain reference document', { kind: 'ref', column: 'id', outer: true }],
-		['a factory outer reference', outerRef('id')],
-	] as const)(
-		'admits NQL hook assignments by issued identity: %s',
-		async (label, value) => {
+		{
+			label: 'a plain parameter document',
+			value: { kind: 'param', value: { kept: true } },
+			expected: { kind: 'param', value: { kept: true } },
+		},
+		{
+			label: 'a plain reference document',
+			value: { kind: 'ref', column: 'id', outer: true },
+			expected: { kind: 'ref', column: 'id', outer: true },
+		},
+		{
+			label: 'a factory parameter',
+			value: param({ kind: 'param', value: { kept: true } }),
+			expected: { kind: 'param', value: { kept: true } },
+		},
+		{
+			label: 'a factory outer reference',
+			value: outerRef('id'),
+			expected: undefined,
+		},
+	])(
+		'admits NQL hook assignments by issued identity: $label',
+		async ({ value, expected }) => {
 			const hooks = createHookManager().beforeMutation((context) => {
 				Object.defineProperty(context.data, 'meta', { value });
 			});
-			const adapter = createPgAdapter(await getTestPool(), {
-				model: db.model,
-				schemaName: SCHEMA,
-			});
-			const hooked = createOrm({ schema: db, adapter, hooks });
-			const write = hooked.nql`insert into posts set id = ${1}, meta = ${{ initial: true }}`;
-			if (label === 'a factory outer reference') {
-				await expect(write.run()).rejects.toThrow(/meta/);
-				expect(
-					await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
-				).toEqual([]);
-			} else {
-				await write.run();
-				expect(
-					await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
-				).toEqual([{ meta: value }]);
+			const client = await (await getTestPool()).connect();
+			const sent = vi.spyOn(client, 'query');
+			try {
+				const adapter = createPgAdapter(client, {
+					model: db.model,
+					schemaName: SCHEMA,
+					borrowedClient: true,
+				});
+				const hooked = createOrm({ schema: db, adapter, hooks });
+				const write = hooked.nql`insert into posts set id = ${1}, meta = ${{ initial: true }}`;
+				if (expected === undefined) {
+					await expect(write.run()).rejects.toThrow(/meta.*outerRef\(\)/);
+					expect(sent).not.toHaveBeenCalled();
+					expect(
+						await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+					).toEqual([]);
+				} else {
+					await write.run();
+					expect(
+						submittedWrites(sent.mock.calls, `INSERT INTO ${SCHEMA}.posts `),
+					).toEqual([
+						{
+							sql: `INSERT INTO ${SCHEMA}.posts (id, meta) VALUES ($1, $2)`,
+							parameters: [1, expected],
+						},
+					]);
+					expect(
+						await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+					).toEqual([{ meta: expected }]);
+				}
+			} finally {
+				sent.mockRestore();
+				client.release();
 			}
 		},
 	);
@@ -11707,11 +11868,17 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			);
 
 		it.each([
-			{ doc: { kind: 'param', value: { inner: true }, extra: 'document' } },
-			{ doc: { kind: 'ref', column: 'id', outer: true, extra: 'document' } },
+			{
+				doc: { kind: 'param', value: { inner: true }, extra: 'document' },
+				expected: { kind: 'param', value: { inner: true }, extra: 'document' },
+			},
+			{
+				doc: { kind: 'ref', column: 'id', outer: true, extra: 'document' },
+				expected: { kind: 'ref', column: 'id', outer: true, extra: 'document' },
+			},
 		])(
 			'stores a $doc.kind document through the typed batch update port',
-			async ({ doc }) => {
+			async ({ doc, expected }) => {
 				await seed();
 				const adapter = createPgAdapter(await getTestPool(), {
 					model: db.model,
@@ -11723,10 +11890,11 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					matchColumns: ['id'],
 					updates: [{ id: 1, meta: doc }],
 				});
-				expect(write.parameters).toEqual([[1], [doc]]);
+				expect(write.parameters).toEqual([[1], [expected]]);
+				expect(doc).toEqual(expected);
 				await adapter.execute(write);
 				expect(await query(`SELECT meta FROM ${posts} WHERE id = 1`)).toEqual([
-					{ meta: doc },
+					{ meta: expected },
 				]);
 			},
 		);
@@ -11821,6 +11989,12 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			'keeps driver behavior for %s returning its receiver',
 			async (method) => {
 				const source = { kind: 'param', value: 'data' };
+				const value = vi
+					.fn()
+					.mockReturnValueOnce('data')
+					.mockReturnValue('reread');
+				if (method === 'toJSON')
+					Object.defineProperty(source, 'value', { get: value });
 				const serialize = vi.fn(function (this: typeof source) {
 					return this;
 				});
@@ -11834,32 +12008,12 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					expect(await query(`SELECT meta FROM ${posts} WHERE id = 1`)).toEqual(
 						[{ meta: { kind: 'param', value: 'data' } }],
 					);
+					expect(value).toHaveBeenCalledOnce();
 				}
 				expect(serialize).toHaveBeenCalledOnce();
 				expect(serialize.mock.contexts[0]).toBe(source);
 			},
 		);
-		const submittedWrites = (
-			calls: readonly (readonly unknown[])[],
-			prefix: string,
-		) =>
-			calls
-				.map(([statement, parameters]) => {
-					const config = statement as
-						| { text: string; values: unknown[] }
-						| undefined;
-					return typeof statement === 'string'
-						? {
-								sql: statement,
-								parameters: JSON.parse(JSON.stringify(parameters ?? [])),
-							}
-						: {
-								sql: config?.text,
-								parameters: JSON.parse(JSON.stringify(config?.values ?? [])),
-							};
-				})
-				.filter((query) => query.sql?.startsWith(prefix));
-
 		it.each([
 			{
 				label: 'factory parameter',
@@ -12015,14 +12169,22 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				kind: 'param',
 				value: 3,
 			});
+			const discriminator = vi.fn();
+			const proxy = new Proxy(array, {
+				get(target, key, receiver) {
+					if (key === 'kind' || key === 'value') discriminator(key);
+					return Reflect.get(target, key, receiver);
+				},
+			});
 			await orm
 				.insert('posts')
 				.values({
 					id: 1,
-					meta: new Proxy(array, {}) as never,
+					meta: proxy as never,
 				})
 				.execute();
 			expect(await stored()).toEqual([{ doc: '[1, 2]', is_null: false }]);
+			expect(discriminator).not.toHaveBeenCalled();
 		});
 
 		it.each([
@@ -12152,13 +12314,29 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 		] as const)(
 			'refuses a detectable brand without compatible issuance: %s',
 			async (_label, document) => {
-				await expect(async () =>
-					orm
-						.insert('posts')
-						.values({ id: 1, meta: document() as never })
-						.execute(),
-				).rejects.toThrow('without a compatible DBSP brand');
-				expect(await stored()).toEqual([]);
+				const client = await (await getTestPool()).connect();
+				const sent = vi.spyOn(client, 'query');
+				try {
+					const writer = createOrm({
+						schema: db,
+						adapter: createPgAdapter(client, {
+							model: db.model,
+							schemaName: SCHEMA,
+							borrowedClient: true,
+						}),
+					});
+					await expect(async () =>
+						writer
+							.insert('posts')
+							.values({ id: 1, meta: document() as never })
+							.execute(),
+					).rejects.toThrow('without a compatible DBSP brand');
+					expect(sent).not.toHaveBeenCalled();
+					expect(await stored()).toEqual([]);
+				} finally {
+					sent.mockRestore();
+					client.release();
+				}
 			},
 		);
 
@@ -12188,16 +12366,32 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 		});
 
 		it('stores an application Proxy around an issued reference as a separate value', async () => {
-			const traps: PropertyKey[] = [];
+			const traps = vi.fn();
 			const doc = new Proxy(outerRef('id'), {
 				get(target, key, receiver) {
-					traps.push(key);
+					traps('get', key);
 					return Reflect.get(target, key, receiver);
+				},
+				getPrototypeOf(target) {
+					traps('getPrototypeOf');
+					return Reflect.getPrototypeOf(target);
+				},
+				getOwnPropertyDescriptor(target, key) {
+					traps('getOwnPropertyDescriptor', key);
+					return Reflect.getOwnPropertyDescriptor(target, key);
+				},
+				ownKeys(target) {
+					traps('ownKeys');
+					return Reflect.ownKeys(target);
+				},
+				has(target, key) {
+					traps('has', key);
+					return Reflect.has(target, key);
 				},
 			});
 			const write = orm.insert('posts').values({ id: 1, meta: doc as never });
 			expect(write.dump().parameters[1]).toBe(doc);
-			expect(traps).toEqual([]);
+			expect(traps).not.toHaveBeenCalled();
 			await write.execute();
 			expect(await query(`SELECT meta FROM ${posts} WHERE id = 1`)).toEqual([
 				{ meta: { kind: 'ref', column: 'id', outer: true } },

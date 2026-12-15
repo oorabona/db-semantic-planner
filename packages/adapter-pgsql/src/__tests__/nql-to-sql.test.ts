@@ -4410,6 +4410,9 @@ describe('typed function intent arguments (#1116)', () => {
 			inColumns(caseWhen(eq('published', true), literal(1)).else(literal(0))),
 		).toThrowError(refusal('an expression'));
 	});
+	it('refuses a public parameter argument in a typed function projection', () => {
+		expect(inColumns(param('X'))).toThrowError(refusal('an expression'));
+	});
 	it('AC-A1 / ColumnRef', () => {
 		expect(inColumns(T.posts.title)).toThrowError(refusal('a ColumnRef'));
 	});
@@ -4473,6 +4476,15 @@ describe('typed function intent arguments (#1116)', () => {
 				.select('posts')
 				.columns(['id'])
 				.where(op('=', tf('upper', [exprRef('title')]), param('X')))
+				.dump(),
+		).toThrowError(refusal('an expression'));
+	});
+	it('refuses a public parameter argument in a typed function condition', () => {
+		expect(() =>
+			orm
+				.select('posts')
+				.columns(['id'])
+				.where(op('=', tf('lower', [param('X')]), param('x')))
 				.dump(),
 		).toThrowError(refusal('an expression'));
 	});

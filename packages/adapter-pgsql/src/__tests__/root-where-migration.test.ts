@@ -1675,10 +1675,26 @@ describe('root WHERE resolved parameters and EXISTS projections (#891 slice 4)',
 		] satisfies WhereIntent[]) {
 			expect(where(condition).params).toEqual([[rawOuter]]);
 		}
+		const objectFilter = orm
+			.select('categories')
+			.columns(['id'])
+			.where({ data: { $in: [wrapped] } } as never)
+			.dump();
+		expect(objectFilter.sql).toBe(
+			'SELECT categories.id FROM categories WHERE categories.data = ANY (CAST($1 AS jsonb[]))',
+		);
+		expect(objectFilter.params).toEqual([[rawOuter]]);
 	});
 
 	it('refuses a real schema reference in helper and manual lists', () => {
 		const reference = ref('categories');
+		expect(() =>
+			orm
+				.select('categories')
+				.columns(['id'])
+				.where({ data: { $in: [reference] } } as never)
+				.dump(),
+		).toThrow(/list element/);
 		for (const condition of [
 			() => inArray('data', [reference]),
 			() => any('data', [reference]),
