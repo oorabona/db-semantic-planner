@@ -310,11 +310,11 @@ const expected: Record<string, { sql: string; params: readonly unknown[] }> = {
 		params: [],
 	},
 	'having or': {
-		sql: 'SELECT users."tenantId", count(*) AS n FROM users GROUP BY users."tenantId" HAVING count(*) > CAST($1 AS bigint) OR count(*) = CAST($2 AS bigint)',
+		sql: 'SELECT users."tenantId", count(*) AS n FROM users GROUP BY users."tenantId" HAVING count(*) > $1 OR count(*) = $2',
 		params: [1, 0],
 	},
 	'having and': {
-		sql: 'SELECT users."tenantId", count(*) AS n FROM users GROUP BY users."tenantId" HAVING count(*) > CAST($1 AS bigint) AND count(*) = CAST($2 AS bigint)',
+		sql: 'SELECT users."tenantId", count(*) AS n FROM users GROUP BY users."tenantId" HAVING count(*) > $1 AND count(*) = $2',
 		params: [1, 0],
 	},
 	'delete lock': {

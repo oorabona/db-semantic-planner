@@ -219,6 +219,12 @@ export interface ColumnIR {
 	 */
 	readonly originalDbType?: string;
 
+	/** Non-enumerable SQL compilation metadata for a column's named composite. */
+	readonly originalDbTypeKind?: 'composite';
+
+	/** Non-enumerable physical schema in which introspection observed the composite column. */
+	readonly originalCompositeColumnSchema?: string;
+
 	/** Non-enumerable transport metadata for an introspected `pg_catalog` type. */
 	readonly originalPgCatalogTypeName?: string;
 

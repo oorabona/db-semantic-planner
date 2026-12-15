@@ -13,7 +13,8 @@ import {
 	splitDbType,
 	splitQualifiedIdentifier,
 } from './db-type.js';
-import { createTypeCastParamRef } from './param-ref.js';
+import { anyOperand } from './handlers/where/any.js';
+import { collectAndValidateParamRefs } from './param-ref.js';
 import {
 	type ProjectionEnvelope,
 	sourceOutputKey,
@@ -157,13 +158,14 @@ function projectedColumn(
 /**
  * An earlier read can acquire a different FROM range when the final WITH is
  * recursive. In that case prove UUID identity using the actual definition and
- * a direct projected column's IR. Computed or unresolved outputs keep the cast
- * emitted by the comparison compiler.
+ * a direct projected column's IR. PostgreSQL infers computed and unresolved
+ * outputs' parameter types.
  */
 export function typeRecursiveWriteSources(
 	ast: Node,
 	deps: AdapterCompilerDeps,
 	knownTypes: ReadonlyMap<string, ReadonlySet<string>>,
+	parameters: readonly unknown[],
 ): Node {
 	if (!('SelectStmt' in ast) || !ast.SelectStmt.withClause?.recursive)
 		throw new Error('Expected the assembled recursive NQL WITH.');
@@ -293,16 +295,23 @@ export function typeRecursiveWriteSources(
 				lexpr && 'ColumnRef' in lexpr
 					? stringValue(lexpr.ColumnRef.fields?.at(-1))
 					: undefined;
-			const arg = rexpr && 'TypeCast' in rexpr ? rexpr.TypeCast.arg : undefined;
-			const number = arg && 'ParamRef' in arg ? arg.ParamRef.number : undefined;
+			// A deferred predicate's left operand is a direct column. Any repeated
+			// references on the right are uses of the same (already shifted) bind.
+			const number =
+				collectAndValidateParamRefs(rexpr).paramRefs[0]?.paramRef.number;
+			const values = number === undefined ? undefined : parameters[number - 1];
 			return {
 				A_Expr: {
 					...node.A_Expr,
 					...(source !== undefined &&
 						column !== undefined &&
+						lexpr !== undefined &&
 						number !== undefined &&
+						Array.isArray(values) &&
 						projectedUuid(source, column) === true && {
-							rexpr: createTypeCastParamRef(number, 'pg_catalog.uuid', true),
+							rexpr: anyOperand(lexpr, values, number, {
+								cast: 'pg_catalog.uuid',
+							}),
 						}),
 				},
 			};

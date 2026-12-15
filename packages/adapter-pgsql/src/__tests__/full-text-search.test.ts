@@ -514,7 +514,7 @@ describe('the left operand of @@@ (#1084)', () => {
 			expect(
 				o
 					.withCte('title')
-					.fromUnnest({ id: [1] })
+					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.query(
 						o
 							.select('posts')
@@ -522,7 +522,7 @@ describe('the left operand of @@@ (#1084)', () => {
 					)
 					.dump().sql,
 			).toBe(
-				'WITH title AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT posts.id, title @@@ $2 AS m FROM posts',
+				'WITH title AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.id, title @@@ $2 AS m FROM posts',
 			);
 			expect(
 				fromJoin()
@@ -657,7 +657,7 @@ describe('the left operand of @@@ (#1084)', () => {
 		expect(() =>
 			o
 				.withCte('title')
-				.fromUnnest({ id: [1] })
+				.fromUnnest({ id: [1] }, { id: 'int4' })
 				.query(
 					o
 						.select('posts')

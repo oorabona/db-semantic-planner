@@ -1038,11 +1038,13 @@ describe('HAVING, CASE WHEN and aggregate FILTER resolve through the root resolv
 			params: [[1, 2]],
 		});
 		expect(flag(any('posts.score', [1, 2]))).toEqual({
-			sql: wrapped('posts_exists_0.score = ANY (CAST($1 AS int4[]))'),
+			sql: wrapped('posts_exists_0.score = ANY ($1)'),
 			params: [[1, 2]],
 		});
 		expect(flag(rangeContains('posts.period', '2024-01-05'))).toEqual({
-			sql: wrapped('posts_exists_0.period @> CAST($1 AS date)'),
+			sql: wrapped(
+				'CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(posts_exists_0.period)], $1) IS NULL ELSE posts_exists_0.period @> $1 END',
+			),
 			params: ['2024-01-05'],
 		});
 		expect(
@@ -1501,7 +1503,7 @@ describe('root WHERE resolved parameters and EXISTS projections (#891 slice 4)',
 		{ kind: 'fieldRef', column: 'data', scope: 'inner' },
 	])('binds a raw $kind in a comparable value slot', (object) => {
 		const compiled = where(eq('data', object));
-		expect(compiled.sql).toBe(select('categories.data = CAST($1 AS jsonb)'));
+		expect(compiled.sql).toBe(select('categories.data = $1'));
 		expect(compiled.params).toEqual([object]);
 	});
 	it('distinguishes plain and factory operands of a typed comparison', () => {
@@ -1681,7 +1683,7 @@ describe('root WHERE resolved parameters and EXISTS projections (#891 slice 4)',
 			.where({ data: { $in: [wrapped] } } as never)
 			.dump();
 		expect(objectFilter.sql).toBe(
-			'SELECT categories.id FROM categories WHERE categories.data = ANY (CAST($1 AS jsonb[]))',
+			'SELECT categories.id FROM categories WHERE categories.data = ANY ($1)',
 		);
 		expect(objectFilter.params).toEqual([[rawOuter]]);
 	});
@@ -1721,20 +1723,12 @@ describe('root WHERE resolved parameters and EXISTS projections (#891 slice 4)',
 			[oneElement, [[[1, 2]]]],
 		] as const) {
 			const compiled = where(condition);
-			expect(compiled.sql).toBe(
-				select('categories.id = ANY (CAST($1 AS int4[]))'),
-			);
+			expect(compiled.sql).toBe(select('categories.id = ANY ($1)'));
 			expect(compiled.params).toEqual(parameters);
 		}
 	});
 	for (const [key, name, condition, sql, params] of [
-		[
-			'paramref-root',
-			'eq',
-			eq('data', pr),
-			'categories.data = CAST($1 AS jsonb)',
-			[pr],
-		],
+		['paramref-root', 'eq', eq('data', pr), 'categories.data = $1', [pr]],
 		[
 			'paramref-root',
 			'jsonContains',

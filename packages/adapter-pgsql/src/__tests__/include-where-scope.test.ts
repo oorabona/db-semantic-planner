@@ -446,12 +446,15 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 		});
 		const { sql, params } = orm
 			.withCte('users')
-			.fromUnnest({
-				id: [5],
-				scoreValue: [8],
-				score_value: [9],
-				status: ['active'],
-			})
+			.fromUnnest(
+				{
+					id: [5],
+					scoreValue: [8],
+					score_value: [9],
+					status: ['active'],
+				},
+				{ id: 'int4', scoreValue: 'int4', score_value: 'int4', status: 'text' },
+			)
 			.query(
 				orm.select('posts').include('author', {
 					join: 'left',
@@ -464,7 +467,7 @@ describe('INCLUDE-WHERE-SCOPE: include({ join, where }) filters root rows', () =
 			.dump();
 
 		expect({ sql, params }).toEqual({
-			sql: 'WITH users AS (SELECT t.id AS id, t."scoreValue" AS "scoreValue", t.score_value AS score_value, t.status AS status FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[]), CAST($3 AS int4[]), CAST($4 AS text[])) AS t(id, "scoreValue", score_value, status)) SELECT posts.*, author.id AS "author.id", author."scoreValue" AS "author.scoreValue", author.score_value AS "author.score_value", author.status AS "author.status", author.id AS __dbsp_presence_author FROM posts LEFT JOIN users AS author ON posts.author_id = author.id WHERE author."scoreValue" = $5 AND author.status = $6',
+			sql: 'WITH users AS (SELECT t.id AS id, t."scoreValue" AS "scoreValue", t.score_value AS score_value, t.status AS status FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS "scoreValue", pg_catalog.unnest(CAST($3 AS int4[])) AS score_value, pg_catalog.unnest(CAST($4 AS text[])) AS status) AS t) SELECT posts.*, author.id AS "author.id", author."scoreValue" AS "author.scoreValue", author.score_value AS "author.score_value", author.status AS "author.status", author.id AS __dbsp_presence_author FROM posts LEFT JOIN users AS author ON posts.author_id = author.id WHERE author."scoreValue" = $5 AND author.status = $6',
 			params: [[5], [8], [9], ['active'], 8, 'active'],
 		});
 	});

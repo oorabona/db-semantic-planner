@@ -555,7 +555,7 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 	const underCte = (cte: string) => (o: Orm, shape: Shape) =>
 		o
 			.withCte(cte)
-			.fromUnnest({ id: [1, 2] })
+			.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 			.query(
 				o
 					.select(cte as never)
@@ -689,7 +689,7 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 		const shadow = (o: Orm, bodyOf: (o: Orm) => ReturnType<Orm['select']>) =>
 			o
 				.withCte('users')
-				.fromUnnest({ id: [2] })
+				.fromUnnest({ id: [2] }, { id: 'int4' })
 				.query(bodyOf(o))
 				.all();
 		it('K1 a qualifier naming the CTE, under withCte and in a raw CTE outer query', async () => {
@@ -759,7 +759,7 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 			// whose group's owner the CTE lacks, is absent.
 			const rows = await o
 				.withCte('users')
-				.fromUnnest({ id: [2] })
+				.fromUnnest({ id: [2] }, { id: 'int4' })
 				.query(
 					o
 						.select('entries')
@@ -776,7 +776,7 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 			const read = (o: Orm) =>
 				o
 					.withCte('users')
-					.fromUnnest({ id: [2] })
+					.fromUnnest({ id: [2] }, { id: 'int4' })
 					.query(
 						o
 							.select('entries')
@@ -820,7 +820,7 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 		// The CTE `user_profiles` holds id 7; the table holds id 1.
 		const rows = await o
 			.withCte('user_profiles')
-			.fromUnnest({ id: [7] })
+			.fromUnnest({ id: [7] }, { id: 'int4' })
 			.query(
 				o
 					.select('entries')

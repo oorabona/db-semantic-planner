@@ -90,7 +90,7 @@ describe('SC-03: HAVING with dotted aggregate col', () => {
 			.dump();
 
 		expect({ sql, params }).toEqual({
-			sql: 'SELECT symbols.id, count(callee_calls.id) AS call_count FROM symbols JOIN calls AS callee_calls ON symbols.id = callee_calls.callee_id GROUP BY symbols.id HAVING count(callee_calls.id) > CAST($1 AS bigint)',
+			sql: 'SELECT symbols.id, count(callee_calls.id) AS call_count FROM symbols JOIN calls AS callee_calls ON symbols.id = callee_calls.callee_id GROUP BY symbols.id HAVING count(callee_calls.id) > $1',
 			params: [10],
 		});
 	});

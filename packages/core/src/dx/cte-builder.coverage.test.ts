@@ -51,7 +51,7 @@ describe('CteQueryBuilder.dump()', () => {
 		// No schemaName → compileOptions = undefined
 		const adapter = makeCteAdapter();
 		const builder = new CteBuilder('lookups', adapter as never)
-			.fromUnnest({ id: [1, 2, 3] })
+			.fromUnnest({ id: [1, 2, 3] }, { id: 'int4' })
 			.query(testSchema.model as never); // pass model as minimal selectBuilder
 
 		// We need a proper QueryBuilder for the outer query.
@@ -59,7 +59,7 @@ describe('CteQueryBuilder.dump()', () => {
 		// Instead, build via CteBuilder directly with a minimal outer builder.
 		// The easiest approach: get the intent manually.
 		const cteQueryBuilder = new CteBuilder('lookup_ids', adapter as never)
-			.fromUnnest({ parent_id: [10, 20] })
+			.fromUnnest({ parent_id: [10, 20] }, { parent_id: 'int4' })
 			.query({
 				buildIntent: () => ({
 					type: 'select',
@@ -88,7 +88,7 @@ describe('CteQueryBuilder.dump()', () => {
 			adapter as never,
 			'tenant_1', // schemaName
 		)
-			.fromUnnest({ parent_id: [10, 20] })
+			.fromUnnest({ parent_id: [10, 20] }, { parent_id: 'int4' })
 			.query({
 				buildIntent: () => ({
 					type: 'select',
@@ -116,7 +116,7 @@ describe('CteQueryBuilder.all()', () => {
 		const rows = [{ id: 1 }, { id: 2 }];
 		const adapter = makeCteAdapter(rows);
 		const cteQueryBuilder = new CteBuilder('ids', adapter as never)
-			.fromUnnest({ id: [1, 2] })
+			.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 			.query({
 				buildIntent: () => ({ type: 'select', from: 'users' }),
 			} as never);
@@ -134,7 +134,7 @@ describe('CteQueryBuilder.all()', () => {
 		const rows = [{ id: 42 }];
 		const adapter = makeCteAdapter(rows);
 		const cteQueryBuilder = new CteBuilder('ids', adapter as never, 'myschema')
-			.fromUnnest({ id: [42] })
+			.fromUnnest({ id: [42] }, { id: 'int4' })
 			.query({
 				buildIntent: () => ({ type: 'select', from: 'users' }),
 			} as never);
@@ -153,7 +153,7 @@ describe('CteQueryBuilder.all()', () => {
 		const rows = [{ id: 7 }];
 		const adapter = makeCteAdapter(rows);
 		const cteQueryBuilder = new CteBuilder('ids', adapter as never)
-			.fromUnnest({ id: [7] })
+			.fromUnnest({ id: [7] }, { id: 'int4' })
 			.query({
 				buildIntent: () => ({ type: 'select', from: 'users' }),
 			} as never);
@@ -170,12 +170,18 @@ describe('CteQueryBuilder.all()', () => {
 describe('CteBuilder.fromUnnest() error paths', () => {
 	it('throws when array lengths mismatch', () => {
 		expect(() =>
-			new CteBuilder('bad').fromUnnest({ a: [1, 2], b: [10] }),
+			new CteBuilder('bad').fromUnnest(
+				{ a: [1, 2], b: [10] },
+				{ a: 'int4', b: 'int4' },
+			),
 		).toThrow(/Array length mismatch/);
 	});
 
 	it('allows single array column (no mismatch check)', () => {
-		const builder = new CteBuilder('single').fromUnnest({ a: [1, 2, 3] });
+		const builder = new CteBuilder('single').fromUnnest(
+			{ a: [1, 2, 3] },
+			{ a: 'int4' },
+		);
 		expect(builder).toBeDefined();
 	});
 });
@@ -204,7 +210,7 @@ describe('requireAdapter() success path (builder-utils.ts)', () => {
 	it('dump() succeeds when adapter is present (requireAdapter returns adapter)', () => {
 		const adapter = makeCteAdapter();
 		const cteQueryBuilder = new CteBuilder('ids', adapter as never)
-			.fromUnnest({ id: [1] })
+			.fromUnnest({ id: [1] }, { id: 'int4' })
 			.query({
 				buildIntent: () => ({ type: 'select', from: 'users' }),
 			} as never);
@@ -216,7 +222,7 @@ describe('requireAdapter() success path (builder-utils.ts)', () => {
 
 	it('dump() throws when adapter is absent', () => {
 		const cteQueryBuilder = new CteBuilder('ids') // no adapter
-			.fromUnnest({ id: [1] })
+			.fromUnnest({ id: [1] }, { id: 'int4' })
 			.query({
 				buildIntent: () => ({ type: 'select', from: 'users' }),
 			} as never);

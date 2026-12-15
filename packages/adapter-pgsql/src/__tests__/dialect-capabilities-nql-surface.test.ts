@@ -216,11 +216,11 @@ describe('NQL text surface dialect capability gates', () => {
 			params: [{ ip: '10.0.0.1' }],
 		});
 		expect(compileResult(rangeIntent)).toEqual({
-			sql: 'SELECT room_bookings.* FROM room_bookings WHERE room_bookings.booking_period && CAST($1 AS daterange)',
+			sql: 'SELECT room_bookings.* FROM room_bookings WHERE room_bookings.booking_period && $1',
 			params: ['[2024-01-16,2024-01-20)'],
 		});
 		expect(compileResult(anyIntent)).toEqual({
-			sql: 'SELECT users.* FROM users WHERE users.id = ANY (CAST($1 AS int4[]))',
+			sql: 'SELECT users.* FROM users WHERE users.id = ANY ($1)',
 			params: [[1, 2, 3]],
 		});
 		expect(compileResult(inListIntent)).toEqual({

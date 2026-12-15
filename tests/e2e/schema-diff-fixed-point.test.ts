@@ -14,7 +14,7 @@ import {
 	compareSchemata,
 	generateMigrationSQL,
 } from '@dbsp/adapter-pgsql/internal';
-import { ModelIRImpl } from '@dbsp/core';
+import { any, createOrm, ModelIRImpl, schema } from '@dbsp/core';
 import type {
 	ColumnIR,
 	DbCasing,
@@ -151,6 +151,76 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			ignoreUnmanagedExtensions: true,
 		});
 	}
+
+	it.each([
+		['pg_catalog.pg_enum', '(1,2,1,blue)', 'pg_catalog.pg_enum'],
+		[`${SCHEMA}_types.proof_pair`, '(7,blue)', `"${SCHEMA}_types".proof_pair`],
+	] as const)(
+		'leaves the schema plan empty for composite type %s (#1401)',
+		async (dbType, input, castType) => {
+			const typesSchema = `${SCHEMA}_types`;
+			await createSchema(typesSchema);
+			try {
+				const pool = await getTestPool();
+				await pool.query(`
+				CREATE TYPE "${typesSchema}".proof_pair AS (n int4, label text);
+				CREATE TABLE "${SCHEMA}".composite_labels (id int4 PRIMARY KEY, label ${dbType} NOT NULL)
+			`);
+				await pool.query(
+					`INSERT INTO "${SCHEMA}".composite_labels VALUES (1, $1)`,
+					[input],
+				);
+				const declaration = schema({
+					composite_labels: {
+						id: { type: 'integer', primaryKey: true },
+						label: { type: 'text', dbType, dbTypeKind: 'composite' },
+					},
+				});
+				const current = await adapter.introspect({ schema: SCHEMA });
+				const options = { schema: SCHEMA, ignoreUnmanagedExtensions: true };
+				expect
+					.soft(compareSchemata(declaration.model, current, options).changes)
+					.toEqual([]);
+				expect
+					.soft(
+						comparePhysicalSchemata(
+							createPgPhysicalModel({
+								mode: 'logical',
+								model: declaration.model,
+								schema: SCHEMA,
+							}),
+							createPgPhysicalModel({
+								mode: 'physical',
+								model: current,
+								schema: SCHEMA,
+							}),
+							options,
+						).changes,
+					)
+					.toEqual([]);
+				for (const source of [declaration.model, current]) {
+					const label = source.getTable('composite_labels')!.columns[1]!;
+					expect.soft(label.originalDbTypeKind).toBe('composite');
+					expect.soft(Object.keys(label)).not.toContain('originalDbTypeKind');
+					expect
+						.soft(Object.keys(label))
+						.not.toContain('originalCompositeColumnSchema');
+					const query = createOrm({ model: source, adapter })
+						.withSchema(SCHEMA)
+						.select('composite_labels')
+						.columns(['id'])
+						.where(any('label', [input]));
+					expect.soft(query.dump()).toMatchObject({
+						sql: `SELECT composite_labels.id FROM ${SCHEMA}.composite_labels WHERE composite_labels.label = ANY (CAST($1 AS ${source === current ? castType : dbType}[]))`,
+						params: [[input]],
+					});
+					await expect.soft(query.all()).resolves.toEqual([{ id: 1 }]);
+				}
+			} finally {
+				await dropSchema(typesSchema);
+			}
+		},
+	);
 
 	it('converges SERIAL and BIGSERIAL columns generated from autoIncrement', async () => {
 		const desired = model([

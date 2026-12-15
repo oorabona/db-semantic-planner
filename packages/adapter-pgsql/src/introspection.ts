@@ -122,6 +122,7 @@ interface RawFormattedColumnType {
 	db_type: string;
 	/** nspname of the column type's own namespace (pg_type.typnamespace). */
 	type_schema: string;
+	is_composite: boolean;
 }
 
 interface RawLogicalIdentity {
@@ -135,6 +136,7 @@ interface RawLogicalIdentity {
 interface FormattedColumnType {
 	dbType: string;
 	typeSchema: string;
+	isComposite: boolean;
 }
 
 interface RawPrimaryKey {
@@ -763,7 +765,8 @@ async function queryAllCatalogs(
 				`SELECT c.relname AS table_name,
 			        a.attname AS column_name,
 			        format_type(a.atttypid, a.atttypmod) AS db_type,
-			        tn.nspname AS type_schema
+			        tn.nspname AS type_schema,
+			        t.typtype = 'c' AS is_composite
 			 FROM pg_catalog.pg_attribute a
 			 JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
 			 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -776,6 +779,7 @@ async function queryAllCatalogs(
 			   AND (
 			     a.atttypmod <> -1
 			     OR t.typcategory = 'A'
+			     OR t.typtype = 'c'
 			     OR t.typnamespace <> 'pg_catalog'::regnamespace
 			   )`,
 				[schema],
@@ -1210,6 +1214,7 @@ function buildFormattedColumnTypeMap(
 		result.set(columnTypeMapKey(row.table_name, row.column_name), {
 			dbType: stripDbTypeSchema(row.db_type),
 			typeSchema: row.type_schema,
+			isComposite: row.is_composite === true,
 		});
 	}
 	return result;
@@ -1347,8 +1352,13 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 		const formattedType = ctx.formattedColumnTypes.get(
 			columnTypeMapKey(tableName, col.column_name),
 		);
+		// Catalog composites enter this query for proof of their type kind.
+		// Keep their existing schema-comparison spelling from the UDT inventory.
+		const catalogComposite =
+			formattedType?.isComposite && formattedType.typeSchema === 'pg_catalog';
 		const originalDbType =
-			formattedType?.dbType ?? quoteTypeIdentifier(col.udt_name);
+			(catalogComposite ? undefined : formattedType?.dbType) ??
+			quoteTypeIdentifier(col.udt_name);
 		const originalDbTypeSchema =
 			formattedType?.typeSchema !== undefined &&
 			formattedType.typeSchema !== 'pg_catalog'
@@ -1404,6 +1414,11 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 		if (originalPgCatalogTypeName !== undefined)
 			Object.defineProperty(column, 'originalPgCatalogTypeName', {
 				value: originalPgCatalogTypeName,
+			});
+		if (formattedType?.isComposite)
+			Object.defineProperties(column, {
+				originalDbTypeKind: { value: 'composite' },
+				originalCompositeColumnSchema: { value: ctx.schema },
 			});
 		return column;
 	});

@@ -1854,7 +1854,7 @@ posts | where id = 9 | select '$1' as t`.dump(),
 		);
 
 		expect(dump.sql).toBe(
-			"WITH a AS (SELECT posts.id FROM posts WHERE posts.id = CAST($1 AS integer)) SELECT '$1' AS t FROM posts WHERE posts.id = CAST($2 AS integer)",
+			"WITH a AS (SELECT posts.id FROM posts WHERE posts.id = $1) SELECT '$1' AS t FROM posts WHERE posts.id = $2",
 		);
 		expect(dump.params).toEqual([7, 9]);
 	});
@@ -1890,7 +1890,7 @@ posts | where title = ${'Price $1'} and id in (a) | select id`.dump(),
 			{
 				kind: 'mutation',
 				bindName: 'a',
-				sql: 'UPDATE posts SET title = $1 WHERE posts.id = CAST($2 AS integer) RETURNING posts.id AS id',
+				sql: 'UPDATE posts SET title = $1 WHERE posts.id = $2 RETURNING posts.id AS id',
 				params: ['new', 7],
 			},
 			{

@@ -100,7 +100,7 @@
 			"position": "update-where",
 			"kind": "range-contains-point",
 			"shape": "leaf",
-			"sql": "UPDATE users SET score = $1 WHERE users.period @> CAST($2 AS date)",
+			"sql": "UPDATE users SET score = $1 WHERE CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(users.period)], $2) IS NULL ELSE users.period @> $2 END",
 			"params": [41, "2026-01-15"],
 			"error": null
 		},
@@ -108,7 +108,7 @@
 			"position": "update-where",
 			"kind": "range-contains-point",
 			"shape": "and",
-			"sql": "UPDATE users SET score = $1 WHERE users.period @> CAST($2 AS date) AND users.score = $3",
+			"sql": "UPDATE users SET score = $1 WHERE CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(users.period)], $2) IS NULL ELSE users.period @> $2 END AND users.score = $3",
 			"params": [41, "2026-01-15", 13],
 			"error": null
 		},
@@ -116,7 +116,7 @@
 			"position": "update-where",
 			"kind": "range-contains-point",
 			"shape": "or",
-			"sql": "UPDATE users SET score = $1 WHERE users.period @> CAST($2 AS date) OR users.score = $3",
+			"sql": "UPDATE users SET score = $1 WHERE CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(users.period)], $2) IS NULL ELSE users.period @> $2 END OR users.score = $3",
 			"params": [41, "2026-01-15", 13],
 			"error": null
 		},
@@ -124,7 +124,7 @@
 			"position": "update-where",
 			"kind": "range-contains-point",
 			"shape": "not",
-			"sql": "UPDATE users SET score = $1 WHERE NOT (users.period @> CAST($2 AS date))",
+			"sql": "UPDATE users SET score = $1 WHERE NOT (CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(users.period)], $2) IS NULL ELSE users.period @> $2 END)",
 			"params": [41, "2026-01-15"],
 			"error": null
 		},
@@ -132,7 +132,7 @@
 			"position": "update-where",
 			"kind": "range-contains-point",
 			"shape": "two-level",
-			"sql": "UPDATE users SET score = $1 WHERE users.score = $2 AND (NOT (users.period @> CAST($3 AS date)) OR users.score = $4)",
+			"sql": "UPDATE users SET score = $1 WHERE users.score = $2 AND (NOT (CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(users.period)], $3) IS NULL ELSE users.period @> $3 END) OR users.score = $4)",
 			"params": [41, 13, "2026-01-15", 17],
 			"error": null
 		},

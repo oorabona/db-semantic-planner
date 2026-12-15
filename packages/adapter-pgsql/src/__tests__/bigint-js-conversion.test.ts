@@ -1174,7 +1174,7 @@ user_post_counts | select postViewCount, postSafeViewCount, postStringViewCount`
 
 		const rows = await orm
 			.withCte('lookup_events')
-			.fromUnnest({ id: ['event-1'] })
+			.fromUnnest({ id: ['event-1'] }, { id: 'text' })
 			.query(orm.select('events').columns(['sequence']))
 			.all();
 

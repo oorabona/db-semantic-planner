@@ -268,7 +268,7 @@ it('HAVING alias resolves through nested CASE conditions', () => {
 		)
 		.dump();
 	expect(result.sql).toBe(
-		'SELECT symbols.id, count(*) AS n FROM symbols GROUP BY symbols.id HAVING CASE WHEN CASE WHEN count(*) = CAST($1 AS bigint) THEN true ELSE false END = $2 THEN true ELSE false END = $3',
+		'SELECT symbols.id, count(*) AS n FROM symbols GROUP BY symbols.id HAVING CASE WHEN CASE WHEN count(*) = $1 THEN true ELSE false END = $2 THEN true ELSE false END = $3',
 	);
 	expect(result.params).toEqual([1, true, true]);
 });
@@ -736,7 +736,7 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 				expect(
 					users().count('id', alias).having(gt(alias, 1)).dump(),
 				).toMatchObject({
-					sql: `SELECT users.id, count(users.id) AS "${alias}" FROM users GROUP BY users.id HAVING count(users.id) > CAST($1 AS bigint)`,
+					sql: `SELECT users.id, count(users.id) AS "${alias}" FROM users GROUP BY users.id HAVING count(users.id) > $1`,
 					params: [1],
 				});
 				expect(
@@ -749,7 +749,7 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 						)
 						.dump(),
 				).toMatchObject({
-					sql: `SELECT users.id, count(users.id) AS "${alias}" FROM users GROUP BY users.id HAVING CASE WHEN count(users.id) > CAST($1 AS bigint) THEN true ELSE false END = $2`,
+					sql: `SELECT users.id, count(users.id) AS "${alias}" FROM users GROUP BY users.id HAVING CASE WHEN count(users.id) > $1 THEN true ELSE false END = $2`,
 					params: [1, true],
 				});
 			}
@@ -765,7 +765,7 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 					)
 					.dump(),
 			).toMatchObject({
-				sql: 'SELECT users.id, count(users.id) AS "stats.total" FROM users GROUP BY users.id HAVING users.id = CASE WHEN count(users.id) > CAST($1 AS bigint) THEN 1 ELSE 0 END',
+				sql: 'SELECT users.id, count(users.id) AS "stats.total" FROM users GROUP BY users.id HAVING users.id = CASE WHEN count(users.id) > $1 THEN 1 ELSE 0 END',
 				params: [1],
 			});
 			// An aggregate column of the select names its aggregate too.
@@ -783,14 +783,14 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 					.having(gt('stats.total', 1))
 					.dump(),
 			).toMatchObject({
-				sql: 'SELECT users.id, count(users.id) AS "stats.total" FROM users GROUP BY users.id HAVING count(users.id) > CAST($1 AS bigint)',
+				sql: 'SELECT users.id, count(users.id) AS "stats.total" FROM users GROUP BY users.id HAVING count(users.id) > $1',
 				params: [1],
 			});
 		});
 
 		it(`AC3 a DISTINCT count alias keeps DISTINCT in HAVING, from the builder and from a column (${name})`, () => {
 			const expected = {
-				sql: 'SELECT users.id, count(DISTINCT users.name) AS n FROM users GROUP BY users.id HAVING count(DISTINCT users.name) > CAST($1 AS bigint)',
+				sql: 'SELECT users.id, count(DISTINCT users.name) AS n FROM users GROUP BY users.id HAVING count(DISTINCT users.name) > $1',
 				params: [1],
 			};
 			expect(
@@ -847,7 +847,7 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 			const users = () => o.select('users').groupBy(['id']);
 			const shared = gt('users.id', 1);
 			const expected = {
-				sql: 'SELECT users.id, count(users.id) AS "users.id" FROM users GROUP BY users.id HAVING count(users.id) > CAST($1 AS bigint) ORDER BY CASE WHEN users.id > $2 THEN 1 ELSE 0 END ASC',
+				sql: 'SELECT users.id, count(users.id) AS "users.id" FROM users GROUP BY users.id HAVING count(users.id) > $1 ORDER BY CASE WHEN users.id > $2 THEN 1 ELSE 0 END ASC',
 				params: [1, 1],
 			};
 			expect(
@@ -896,7 +896,7 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 			expect(
 				users().columns(['id', filteredCount()]).having(gt('n', 0)).dump(),
 			).toMatchObject({
-				sql: 'SELECT users.id, count(*) FILTER (WHERE users.score = $1) AS n FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE users.score = $2) > CAST($3 AS bigint)',
+				sql: 'SELECT users.id, count(*) FILTER (WHERE users.score = $1) AS n FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE users.score = $2) > $3',
 				params: [1, 1, 0],
 			});
 			expect(
@@ -905,7 +905,7 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 					.having(inArray('n', [1, 2]))
 					.dump(),
 			).toMatchObject({
-				sql: 'SELECT users.id, count(*) FILTER (WHERE users.score = $1) AS n FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE users.score = $2) = ANY (CAST($3 AS bigint[]))',
+				sql: 'SELECT users.id, count(*) FILTER (WHERE users.score = $1) AS n FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE users.score = $2) = ANY ($3)',
 				params: [1, 1, [1, 2]],
 			});
 			// An empty list is a constant: the aggregate's FILTER binds nothing.
@@ -967,7 +967,7 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 						.having(inArray(alias, [1, 2]))
 						.dump(),
 				).toMatchObject({
-					sql: `${head} count(users.id) = ANY (CAST($1 AS bigint[]))`,
+					sql: `${head} count(users.id) = ANY ($1)`,
 					params: [[1, 2]],
 				});
 				expect(
@@ -975,7 +975,7 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 						.having(any(alias, [1, 2]))
 						.dump(),
 				).toMatchObject({
-					sql: `${head} count(users.id) = ANY (CAST($1 AS bigint[]))`,
+					sql: `${head} count(users.id) = ANY ($1)`,
 					params: [[1, 2]],
 				});
 				expect(counted().having(isNull(alias)).dump()).toMatchObject({
@@ -1013,7 +1013,7 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 					.having(gt('n', param(1)))
 					.dump(),
 			).toMatchObject({
-				sql: 'SELECT users.id, count(users.id) AS n FROM users GROUP BY users.id HAVING count(users.id) > CAST($1 AS bigint)',
+				sql: 'SELECT users.id, count(users.id) AS n FROM users GROUP BY users.id HAVING count(users.id) > $1',
 				params: [1],
 			});
 		});
@@ -1034,7 +1034,7 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 					.columns(['id', new SubqueryExpression(body).asExpr('v')])
 					.dump(),
 			).toMatchObject({
-				sql: 'SELECT users.id, (SELECT count(posts.id) AS n FROM posts WHERE posts.id = $1 GROUP BY posts.id HAVING count(posts.id) > CAST($2 AS bigint)) AS v FROM users',
+				sql: 'SELECT users.id, (SELECT count(posts.id) AS n FROM posts WHERE posts.id = $1 GROUP BY posts.id HAVING count(posts.id) > $2) AS v FROM users',
 				params: [1, 1],
 			});
 		});
@@ -1046,7 +1046,7 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 					.having(any('n', [1]))
 					.dump(),
 			).toMatchObject({
-				sql: 'SELECT users.id, sum(users.score) AS n FROM users GROUP BY users.id HAVING sum(users.score) = ANY (CAST($1 AS bigint[]))',
+				sql: 'SELECT users.id, sum(users.score) AS n FROM users GROUP BY users.id HAVING sum(users.score) = ANY ($1)',
 				params: [[1]],
 			});
 		});
@@ -1065,13 +1065,13 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 					.having(gt('n', 1))
 					.dump(),
 			).toMatchObject({
-				sql: 'SELECT users.id, count(*) AS n FROM users GROUP BY users.id HAVING count(*) > CAST($1 AS bigint)',
+				sql: 'SELECT users.id, count(*) AS n FROM users GROUP BY users.id HAVING count(*) > $1',
 				params: [1],
 			});
 			expect(
 				users().count({ as: 'n' }).having(gt('n', 1)).dump(),
 			).toMatchObject({
-				sql: 'SELECT users.id, count(*) AS n FROM users GROUP BY users.id HAVING count(*) > CAST($1 AS bigint)',
+				sql: 'SELECT users.id, count(*) AS n FROM users GROUP BY users.id HAVING count(*) > $1',
 				params: [1],
 			});
 		});
@@ -1323,7 +1323,10 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 			const query = (having: WhereIntent, order: WhereIntent) =>
 				(plain as unknown as { withCte(name: string): any })
 					.withCte('d')
-					.fromUnnest({ id: [1, 2], score: [3, 4] })
+					.fromUnnest(
+						{ id: [1, 2], score: [3, 4] },
+						{ id: 'int4', score: 'int4' },
+					)
 					.query(
 						plain
 							.select('d' as 'users')
@@ -1333,7 +1336,7 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 							.orderBy(caseWhen(order, literal(1)).else(literal(0))),
 					);
 			const expected = {
-				sql: 'WITH d AS (SELECT t.id AS id, t.score AS score FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS t(id, score)) SELECT d.id, count(d.id) AS score FROM d GROUP BY d.id HAVING count(d.id) > CAST($3 AS bigint) ORDER BY CASE WHEN d.score > $4 THEN 1 ELSE 0 END ASC',
+				sql: 'WITH d AS (SELECT t.id AS id, t.score AS score FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score) AS t) SELECT d.id, count(d.id) AS score FROM d GROUP BY d.id HAVING count(d.id) > $3 ORDER BY CASE WHEN d.score > $4 THEN 1 ELSE 0 END ASC',
 				params: [[1, 2], [3, 4], 1, 1],
 			};
 			const shared = gt('score', 1);

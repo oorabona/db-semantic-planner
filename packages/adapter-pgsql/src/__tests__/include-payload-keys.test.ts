@@ -756,7 +756,7 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 		expect(
 			o
 				.withCte('walk')
-				.fromUnnest({ id: [1] })
+				.fromUnnest({ id: [1] }, { id: 'int4' })
 				.query(
 					o
 						.select('posts')
@@ -768,7 +768,7 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 				)
 				.dump().sql,
 		).toBe(
-			'WITH walk AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT posts.id, 1, 2 FROM posts JOIN walk AS w ON posts.id = w.id',
+			'WITH walk AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.id, 1, 2 FROM posts JOIN walk AS w ON posts.id = w.id',
 		);
 	});
 	it('keeps a batchValues source, at the root or joined, on the carve-out', () => {
@@ -905,7 +905,7 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 		expect(() =>
 			o
 				.withCte('unused')
-				.fromUnnest({ id: [1] })
+				.fromUnnest({ id: [1] }, { id: 'int4' })
 				.query(o.select('posts').columns(['id', literal(1), literal(2)]))
 				.dump(),
 		).toThrow(refusal('?column?'));

@@ -728,7 +728,7 @@ describe('insert returning matchInput', () => {
 			.from(batch)
 			.onConflict(['k'])
 			.doNothing();
-		const cte = orm.withCte('input').fromUnnest({ k: ['x'] });
+		const cte = orm.withCte('input').fromUnnest({ k: ['x'] }, { k: 'text' });
 		for (const [label, b] of [
 			['insert', fromInsert],
 			['insert', fromInsert.where(filter)],
@@ -1164,7 +1164,7 @@ describe('Mutation Compiler', () => {
 			expect(state.parameters).toEqual(['tag1', 'tag2', 'tag3']);
 		});
 
-		it('should emit TypeCast for range type columns', () => {
+		it('binds range values as contextual parameters', () => {
 			const ctx = createContext('priceTiers');
 			const state = createState();
 
@@ -1183,13 +1183,7 @@ describe('Mutation Compiler', () => {
 			expect(valuesRow[0]).toHaveProperty('ParamRef');
 			expect(valuesRow[0].ParamRef.number).toBe(1);
 
-			// Second column (quantityRange) should be a TypeCast wrapping ParamRef
-			expect(valuesRow[1]).toHaveProperty('TypeCast');
-			expect(valuesRow[1].TypeCast.arg).toHaveProperty('ParamRef');
-			expect(valuesRow[1].TypeCast.arg.ParamRef.number).toBe(2);
-			expect(valuesRow[1].TypeCast.typeName.names[0].String.sval).toBe(
-				'int4range',
-			);
+			expect(valuesRow[1]).toEqual({ ParamRef: { number: 2 } });
 
 			expect(state.parameters).toEqual(['Tier 1', '[1,50)']);
 		});
@@ -1252,7 +1246,7 @@ describe('Mutation Compiler', () => {
 			expect(stmt.returningClause?.exprs).toHaveLength(3);
 		});
 
-		it('should emit TypeCast for range type columns in SET', () => {
+		it('binds range SET values as contextual parameters', () => {
 			const ctx = createContext('priceTiers');
 			const state = createState();
 
@@ -1272,13 +1266,8 @@ describe('Mutation Compiler', () => {
 			const nameTarget = stmt.targetList[0].ResTarget.val;
 			expect(nameTarget).toHaveProperty('ParamRef');
 
-			// Second SET target (quantityRange) should have a TypeCast
 			const rangeTarget = stmt.targetList[1].ResTarget.val;
-			expect(rangeTarget).toHaveProperty('TypeCast');
-			expect(rangeTarget.TypeCast.arg.ParamRef.number).toBe(2);
-			expect(rangeTarget.TypeCast.typeName.names[0].String.sval).toBe(
-				'int4range',
-			);
+			expect(rangeTarget).toEqual({ ParamRef: { number: 2 } });
 
 			expect(state.parameters).toEqual(['Updated Tier', '[10,100)']);
 		});
@@ -3122,12 +3111,13 @@ describe('a chain insert_select at the adapter (#1212)', () => {
 		kind: 'unnestCte',
 		name,
 		columns: cols,
+		types: { id: 'int4', score: 'int4' },
 	});
 	// A chain insert issued by the builder, the intent the adapter receives.
 	const chainIntent = (cols = columns) =>
 		orm
 			.withCte('c')
-			.fromUnnest({ id: [1], score: [2] })
+			.fromUnnest({ id: [1], score: [2] }, { id: 'int4', score: 'int4' })
 			.query((db: any) => db.insert('archive').from('c', { columns: cols }))
 			.dump().intent;
 	const forms = [
@@ -3163,7 +3153,7 @@ describe('a chain insert_select at the adapter (#1212)', () => {
 
 	it('compiles the issued intent', () => {
 		expect(adapter.compileInsertSelect(chainIntent(), { model }).sql).toBe(
-			'INSERT INTO archive (id, score) WITH c AS (SELECT t.id AS id, t.score AS score FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS t(id, score)) SELECT c.id, c.score FROM c',
+			'INSERT INTO archive (id, score) WITH c AS (SELECT t.id AS id, t.score AS score FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score) AS t) SELECT c.id, c.score FROM c',
 		);
 	});
 
@@ -3298,7 +3288,7 @@ describe('a chain insert_select at the adapter (#1212)', () => {
 			// The emitted read matches the columns; its registered plan does not.
 			const issued = orm
 				.withCte('c')
-				.fromUnnest({ id: [1], score: [2] })
+				.fromUnnest({ id: [1], score: [2] }, { id: 'int4', score: 'int4' })
 				.query((db: any) =>
 					db.insert('archive').from('c', { columns: ['score', 'id'] }),
 				)
@@ -3326,7 +3316,7 @@ describe('a chain insert_select at the adapter (#1212)', () => {
 					],
 				}).sql,
 			).toBe(
-				'INSERT INTO archive (id) WITH c AS (SELECT t.id AS id, t.score AS score FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS t(id, score)), src AS (SELECT posts.id FROM posts JOIN (SELECT pg_catalog.unnest(CAST($3 AS integer[])) AS id) AS ids ON posts.id = $4) SELECT src.id FROM src' +
+				'INSERT INTO archive (id) WITH c AS (SELECT t.id AS id, t.score AS score FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score) AS t), src AS (SELECT posts.id FROM posts JOIN (SELECT pg_catalog.unnest(CAST($3 AS integer[])) AS id) AS ids ON posts.id = $4) SELECT src.id FROM src' +
 					suffix,
 			);
 			expect(
@@ -3340,7 +3330,7 @@ describe('a chain insert_select at the adapter (#1212)', () => {
 					),
 				).sql,
 			).toBe(
-				'INSERT INTO archive (id) WITH c AS (SELECT t.id AS id, t.score AS score FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS t(id, score)), d AS (SELECT posts.id FROM posts JOIN c AS cc ON posts.id = $3 FOR UPDATE) SELECT d.id FROM d' +
+				'INSERT INTO archive (id) WITH c AS (SELECT t.id AS id, t.score AS score FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score) AS t), d AS (SELECT posts.id FROM posts JOIN c AS cc ON posts.id = $3 FOR UPDATE) SELECT d.id FROM d' +
 					suffix,
 			);
 		}

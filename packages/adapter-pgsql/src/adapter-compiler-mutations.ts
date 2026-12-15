@@ -82,7 +82,6 @@ import { buildCustomFnFilter, renumberParamRefsInAst } from './compiler.js';
 import {
 	inferPgArrayType,
 	parseRawExpression,
-	stripArraySuffix,
 	transposeToColumnArrays,
 	validateBatchCardinality,
 } from './compiler-utils.js';
@@ -91,8 +90,10 @@ import {
 	batchTransportType,
 	canonicalDbTypeParts,
 	dbTypeCastTarget,
+	nonCommaDelimiterType,
 	quoteTypeIdentifier,
 	renderColumnDbType,
+	serialTransportType,
 	splitDbType,
 	splitQualifiedIdentifier,
 	validateDbType,
@@ -434,6 +435,27 @@ function catalogArrayCastType(type: string): string | undefined {
 	return hasCatalogArrayTypeName(name) ? `pg_catalog.${name}` : undefined;
 }
 
+function catalogTypeFromDeclaration(declaration: string): string {
+	const { base } = canonicalDbTypeParts(declaration, 'cast');
+	return catalogArrayBaseNames.get(base) ?? base;
+}
+
+function mutationArrayBase(declaration: string, fromDsl: boolean): string {
+	const serialType = serialTransportType(declaration);
+	if (serialType !== undefined) return serialType;
+	const bounded = batchTransportType(declaration);
+	const split = splitDbType(bounded);
+	if (fromDsl && bounded === declaration)
+		return catalogTypeFromDeclaration(bounded);
+	if (
+		!split.schemaQualified &&
+		split.base.toLowerCase() === 'float' &&
+		split.modifier !== undefined
+	)
+		return catalogTypeFromDeclaration(bounded);
+	return split.base;
+}
+
 /**
  * Build addressed column metadata for a table, keyed by emitted physical name.
  * Logical model lookup happens before that key is built, so the SQL compiler
@@ -496,7 +518,16 @@ function getColumnTypes(
 			// Mutation compiler columns are physical identifiers. Keep the cast map
 			// in that same SQL namespace after looking up the logical model column.
 			const physicalName = declaredMutationColumn(deps, tableName, col);
-			const arrayBase = insertArrayBase(authored, castTarget, columnIR.type);
+			const arrayBase = unnestedColumns.has(col)
+				? mutationArrayBase(
+						validateDbType(
+							renderColumnDbType(columnIR, targetSchema, {
+								qualifyTargetPublic: true,
+							}),
+						),
+						!authored,
+					)
+				: undefined;
 			const unprovenArrayType =
 				isKnownNativeArrayType(castTarget) &&
 				targetSchema === undefined &&
@@ -526,27 +557,6 @@ function getColumnTypes(
 		}
 	}
 	return result;
-}
-
-/**
- * The element type a batch `unnest` array cast must name when the
- * base mapping would store other values than VALUES does: a physical
- * `timestamp` or `json`, the logical `number` (DDL `INTEGER`) and
- * `float(1..24)` (`real`).
- */
-function insertArrayBase(
-	authored: string | undefined,
-	castTarget: string,
-	logicalType: string,
-): string | undefined {
-	if (authored === undefined || authored === '')
-		return logicalType === 'number' ? 'int4' : undefined;
-	const base = castTarget.trim().toLowerCase();
-	if (base === 'timestamp') return 'timestamp';
-	if (base === 'json') return 'json';
-	const float = /^float\s*\(\s*(\d+)\s*\)$/.exec(base);
-	if (float && Number(float[1]) >= 1 && Number(float[1]) <= 24) return 'float4';
-	return undefined;
 }
 
 type MutationValuePosition = 'SET' | 'DO UPDATE SET' | 'VALUES';
@@ -871,24 +881,6 @@ function hasArrayTypedColumn(
 	);
 }
 
-/**
- * The name of a type whose array literal does not use a comma delimiter
- * (`box`, PostGIS `geometry`/`geography`), which an `unnest` column array
- * cannot carry, or undefined. `geometry` and `geography` match in any schema;
- * `box` unqualified or in `pg_catalog`. An unquoted name is compared
- * lower-cased, a quoted one exactly.
- */
-function nonCommaDelimiterType(databaseType: string): string | undefined {
-	const base = splitDbType(databaseType).base;
-	const qualified = splitQualifiedIdentifier(base);
-	const name = identifierText(qualified ? qualified.name : base);
-	const schema = qualified ? identifierText(qualified.schema) : undefined;
-	if (name === 'geometry' || name === 'geography') return name;
-	if (name === 'box' && (schema === undefined || schema === 'pg_catalog'))
-		return name;
-	return undefined;
-}
-
 function identifierText(part: string): string {
 	const trimmed = part.trim();
 	return trimmed.startsWith('"') && trimmed.endsWith('"')
@@ -900,9 +892,8 @@ function identifierText(part: string): string {
 function unnestElementType(
 	physicalColumn: string,
 	columnTypes: Record<string, MutationColumnMetadata> | undefined,
-	sample?: unknown,
 ): string {
-	const base = inferPgArrayType(physicalColumn, columnTypes, sample)
+	const base = inferPgArrayType(physicalColumn, columnTypes)
 		.slice(0, -2)
 		.trim();
 	const qualified = splitQualifiedIdentifier(base);
@@ -936,10 +927,12 @@ function needsValuesStrategy(
 		);
 		return (
 			binary &&
-			unnestElementType(
-				declaredMutationColumn(deps, table, column),
-				columnTypes,
-			) !== 'bytea'
+			(columnTypes?.[declaredMutationColumn(deps, table, column)] ===
+				undefined ||
+				unnestElementType(
+					declaredMutationColumn(deps, table, column),
+					columnTypes,
+				) !== 'bytea')
 		);
 	});
 }
@@ -1626,7 +1619,6 @@ export function compileBatchUpdate(
 				unnestElementType(
 					declaredMutationColumn(deps, intent.table, col),
 					columnTypes,
-					cell,
 				),
 			);
 			if (
@@ -2644,15 +2636,6 @@ function declaresArrayForMatchInput(declared: string): boolean {
 	return hasCatalogArrayTypeName(identifierText(qualified?.name ?? base));
 }
 
-const SERIAL_TRANSPORT_TYPES = new Map([
-	['smallserial', 'pg_catalog.int2'],
-	['serial2', 'pg_catalog.int2'],
-	['serial', 'pg_catalog.int4'],
-	['serial4', 'pg_catalog.int4'],
-	['bigserial', 'pg_catalog.int8'],
-	['serial8', 'pg_catalog.int8'],
-]);
-
 function compileMatchInput(
 	intent: InsertIntent | UpsertIntent,
 	columns: readonly string[],
@@ -2796,15 +2779,14 @@ function compileMatchInput(
 			),
 		);
 		const transportType =
-			SERIAL_TRANSPORT_TYPES.get(declared.toLowerCase()) ??
-			batchTransportType(declared);
+			serialTransportType(declared) ?? batchTransportType(declared);
 		// Types inferred from the model denote the built-ins. An authored type
 		// spelling keeps its declared address and length-safe transport cast.
 		const elementType =
 			!hasDeclaredType &&
 			transportType === declared &&
 			!splitDbType(declared).schemaQualified
-				? `pg_catalog.${stripArraySuffix(inferPgArrayType(column, { [column]: declared }))}`
+				? `pg_catalog.${catalogTypeFromDeclaration(declared)}`
 				: transportType;
 		return {
 			column: columnName(column),

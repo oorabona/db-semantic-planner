@@ -457,23 +457,40 @@ const KEYWORD_TYPE_NAMES = new Set([
 ]);
 
 /** Column-declaration pseudo-types, which name no type in a cast. */
-const DECLARATION_PSEUDO_TYPES = new Set([
-	'serial',
-	'serial2',
-	'serial4',
-	'serial8',
-	'smallserial',
-	'bigserial',
+const SERIAL_STORAGE_TYPES = new Map([
+	['smallserial', 'pg_catalog.int2'],
+	['serial2', 'pg_catalog.int2'],
+	['serial', 'pg_catalog.int4'],
+	['serial4', 'pg_catalog.int4'],
+	['bigserial', 'pg_catalog.int8'],
+	['serial8', 'pg_catalog.int8'],
 ]);
 
 export function isPgSerialPseudoType(type: string): boolean {
+	return serialTransportType(type) !== undefined;
+}
+
+export function serialTransportType(type: string): string | undefined {
 	const split = splitDbType(type);
-	return (
-		!split.isArray &&
-		split.modifier === undefined &&
-		!split.schemaQualified &&
-		DECLARATION_PSEUDO_TYPES.has(normalizeIdentifierForComparison(split.base))
-	);
+	if (split.isArray || split.modifier !== undefined || split.schemaQualified)
+		return undefined;
+	return SERIAL_STORAGE_TYPES.get(normalizeIdentifierForComparison(split.base));
+}
+
+/** Array element types the driver's comma-delimited array input cannot carry. */
+export function nonCommaDelimiterType(
+	databaseType: string,
+): string | undefined {
+	const { base } = splitDbType(databaseType);
+	const qualified = splitQualifiedIdentifier(base);
+	const name = normalizeIdentifierForComparison(qualified?.name ?? base);
+	const schema = qualified
+		? normalizeIdentifierForComparison(qualified.schema)
+		: undefined;
+	if (name === 'geometry' || name === 'geography') return name;
+	if (name === 'box' && (schema === undefined || schema === 'pg_catalog'))
+		return name;
+	return undefined;
 }
 
 /**
@@ -528,7 +545,7 @@ export function canonicalDbTypeParts(
 	// `nchar` and `national char(acter)` are PostgreSQL's spellings of `char`.
 	const charKeyword = NCHAR_SPELLINGS.has(keyword) ? 'char' : keyword;
 	const folded =
-		context === 'cast' && DECLARATION_PSEUDO_TYPES.has(charKeyword)
+		context === 'cast' && SERIAL_STORAGE_TYPES.has(charKeyword)
 			? charKeyword
 			: (TYPE_ALIASES.get(charKeyword) ?? charKeyword);
 	const implicitWidth =

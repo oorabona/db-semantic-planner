@@ -67,6 +67,8 @@ export type ColumnDef =
 			type: SchemaColumnType;
 			js?: ColumnJsReadType;
 			dbType?: string;
+			/** Assert that dbType is a named, schema-qualified PostgreSQL composite. */
+			dbTypeKind?: 'composite';
 			nullable?: boolean;
 			unique?: boolean;
 			primaryKey?: boolean;
@@ -1466,6 +1468,8 @@ function buildRegularColumn(
 		col.js = def.js;
 	}
 	if (def.dbType?.trim()) col.originalDbType = def.dbType.trim();
+	if (def.dbTypeKind === 'composite')
+		Object.defineProperty(col, 'originalDbTypeKind', { value: def.dbTypeKind });
 	if (def.unique) col.unique = def.unique;
 	if (def.autoIncrement) col.autoIncrement = def.autoIncrement;
 	if (def.default !== undefined) col.default = def.default;
@@ -1745,6 +1749,7 @@ function normalizeColumnDef(def: ColumnDef): {
 	type: SchemaColumnType;
 	js?: ColumnJsReadType;
 	dbType?: string;
+	dbTypeKind?: 'composite';
 	nullable?: boolean;
 	unique?: boolean;
 	primaryKey?: boolean;

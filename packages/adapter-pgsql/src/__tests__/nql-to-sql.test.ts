@@ -367,7 +367,7 @@ describe('NQL physical write sources with default filters', () => {
 		});
 	});
 
-	it('keeps UUID type spelling and separate casts for table and binding conditions', () => {
+	it('keeps declared UUID spelling and casts proven binding conditions', () => {
 		const uuid = '11111111-1111-1111-1111-111111111111';
 		const id = { type: 'integer', primaryKey: true } as const;
 		const declarations = [
@@ -404,7 +404,9 @@ describe('NQL physical write sources with default filters', () => {
 		for (const declaration of declarations) {
 			const { type, spelling, tableCast } = declaration;
 			const bindingCast =
-				'bindingCast' in declaration ? declaration.bindingCast : 'text';
+				'bindingCast' in declaration
+					? `CAST($1 AS ${declaration.bindingCast}[])`
+					: '$1';
 			const fields = { id, key: type };
 			const database = createOrm({
 				schema: schema({ kv_source: fields, kv_mid: fields, kv_sink: fields }),
@@ -416,7 +418,7 @@ insert into kv_sink from r where key = ANY(${[uuid]})`.dump();
 			if (!('parameters' in captured))
 				throw new Error('Expected a mutation dump');
 			expect([captured.sql, captured.parameters]).toStrictEqual([
-				`WITH __dbsp_write_source_1(id, key) AS (SELECT NULL::integer AS id, NULL::${spelling} AS key WHERE false) INSERT INTO kv_sink (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($1 AS ${bindingCast}[]))`,
+				`WITH __dbsp_write_source_1(id, key) AS (SELECT NULL::integer AS id, NULL::${spelling} AS key WHERE false) INSERT INTO kv_sink (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (${bindingCast})`,
 				[[uuid]],
 			]);
 			if (tableCast) {
@@ -425,7 +427,7 @@ insert into kv_sink from r where key = ANY(${[uuid]})`.dump();
 				if (!('parameters' in table))
 					throw new Error('Expected a mutation dump');
 				expect([table.sql, table.parameters]).toStrictEqual([
-					`INSERT INTO kv_sink (id, key) SELECT id AS id, key AS key FROM kv_source WHERE kv_source.key = ANY (CAST($1 AS ${tableCast}[]))`,
+					'INSERT INTO kv_sink (id, key) SELECT id AS id, key AS key FROM kv_source WHERE kv_source.key = ANY ($1)',
 					[[uuid]],
 				]);
 			}
@@ -2965,7 +2967,7 @@ describe('NQL → SQL multi-row INSERT E2E', () => {
 		const database = createOrm({ schema: definition, adapter: nqlAdapter });
 		const sql = 'INSERT INTO docs (id, label, doc)';
 		const source =
-			'SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS text[])) AS label, unnest(CAST($3 AS jsonb[])) AS doc';
+			'SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS pg_catalog.varchar[])) AS label, unnest(CAST($3 AS jsonb[])) AS doc';
 		const refusal = `(pg_catalog.jsonb_populate_record(NULL::"docs", '[]'::pg_catalog.jsonb)).doc`;
 		const jsonAssignment = [
 			"CASE WHEN 'jsonb'::pg_catalog.regtype OPERATOR(pg_catalog.<>) 'pg_catalog.jsonb'::pg_catalog.regtype",
@@ -2977,7 +2979,7 @@ describe('NQL → SQL multi-row INSERT E2E', () => {
 			`ELSE ${refusal} END`,
 		].join(' ');
 		const inputSource =
-			'SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS dbsp_value0, pg_catalog.unnest(CAST($2 AS text[])) AS dbsp_value1, pg_catalog.unnest(CASE WHEN false THEN ARRAY[(NULL::"docs").doc] ELSE $3 END) AS dbsp_value2';
+			'SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS dbsp_value0, pg_catalog.unnest(CAST($2 AS pg_catalog.varchar[])) AS dbsp_value1, pg_catalog.unnest(CASE WHEN false THEN ARRAY[(NULL::"docs").doc] ELSE $3 END) AS dbsp_value2';
 		const ids = Array.from({ length: 51 }, (_, index) => index + 1);
 		const labels = ids.map((id) => (id === 2 ? null : `l${id}`));
 		const docs = ids.map((id) => `{"k": ${id}}`);
@@ -3010,7 +3012,7 @@ describe('NQL → SQL multi-row INSERT E2E', () => {
 				return database.nql(tag(`insert into docs ${text}`)).dump();
 			};
 			expect(dump(51)).toMatchObject({
-				sql: `${sql} SELECT dbsp_array.dbsp_value0 AS id, dbsp_array.dbsp_value1 AS label, ${jsonAssignment} AS doc FROM (${inputSource} WHERE ${expectedNullGuard('insert into docs', 'CAST($2 AS text[])', 2)}) AS dbsp_array`,
+				sql: `${sql} SELECT dbsp_array.dbsp_value0 AS id, dbsp_array.dbsp_value1 AS label, ${jsonAssignment} AS doc FROM (${inputSource} WHERE ${expectedNullGuard('insert into docs', 'CAST($2 AS pg_catalog.varchar[])', 2)}) AS dbsp_array`,
 				parameters: [ids, labels, docs],
 			});
 			expect(dump(50)).toMatchObject({
@@ -3030,7 +3032,7 @@ describe('NQL → SQL multi-row INSERT E2E', () => {
 				batchThreshold: 0,
 			}),
 		).toMatchObject({
-			sql: `INSERT INTO items (id, label, doc) ${source} WHERE ${expectedNullGuard('upsert into items', 'CAST($2 AS text[])', 1)} ON CONFLICT (id) DO UPDATE SET id = $4, label = $5, doc = $6`,
+			sql: `INSERT INTO items (id, label, doc) ${source} WHERE ${expectedNullGuard('upsert into items', 'CAST($2 AS pg_catalog.varchar[])', 1)} ON CONFLICT (id) DO UPDATE SET id = $4, label = $5, doc = $6`,
 			parameters: [[1], [null], ['{}'], 1, null, '{}'],
 		});
 	});
@@ -4784,7 +4786,7 @@ describe('typed function intent arguments (#1116)', () => {
 		expect(() =>
 			orm
 				.withCte('recent')
-				.fromUnnest({ id: [1, 2] })
+				.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 				.query(orm.select('posts').columns(['id', local]))
 				.dump(),
 		).toThrowError(refusal('an expression'));

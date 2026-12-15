@@ -350,7 +350,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 				.having(gt('n', 1)),
 		);
 	const groupedSql = (name: 'plain' | 'filtered') =>
-		`(SELECT count(posts.id) AS n FROM posts WHERE ${where(name)}posts.user_id = users.id GROUP BY posts.user_id HAVING count(posts.id) > CAST($1 AS bigint))`;
+		`(SELECT count(posts.id) AS n FROM posts WHERE ${where(name)}posts.user_id = users.id GROUP BY posts.user_id HAVING count(posts.id) > $1)`;
 
 	const recursiveSql = (
 		db: typeof plainDb,
@@ -620,7 +620,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 		 * writes the filter into the body's own WHERE (#1035).
 		 */
 		const mutationGrouped =
-			'(SELECT count(posts.id) AS n FROM posts WHERE posts.user_id = users.id GROUP BY posts.user_id HAVING count(posts.id) > CAST($2 AS bigint))';
+			'(SELECT count(posts.id) AS n FROM posts WHERE posts.user_id = users.id GROUP BY posts.user_id HAVING count(posts.id) > $2)';
 		const dumped = (d: { sql: string; parameters: readonly unknown[] }) => ({
 			sql: d.sql,
 			params: d.parameters,
@@ -673,7 +673,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 		] as const)('AC3b recursive-start-where (%s)', (name, db, o) => {
 			expect(recursiveSql(db, fn('abs', grouped(o).asExpr('v')).gt(0))).toEqual(
 				{
-					sql: `WITH RECURSIVE tree AS (SELECT __n.id AS id, 1 AS __depth, ARRAY[__n.id] AS __visited FROM users AS __n WHERE abs((SELECT count(posts.id) AS n FROM posts WHERE ${where(name)}posts.user_id = __n.id GROUP BY posts.user_id HAVING count(posts.id) > CAST($1 AS bigint))) > $2 UNION ALL SELECT __n.id AS id, tree.__depth + 1 AS __depth, tree.__visited || __n.id AS __visited FROM tree JOIN users AS __n ON __n.bonus = tree.id WHERE tree.__depth < 2 AND __n.id <> ALL (tree.__visited)) SELECT tree.id AS id FROM tree`,
+					sql: `WITH RECURSIVE tree AS (SELECT __n.id AS id, 1 AS __depth, ARRAY[__n.id] AS __visited FROM users AS __n WHERE abs((SELECT count(posts.id) AS n FROM posts WHERE ${where(name)}posts.user_id = __n.id GROUP BY posts.user_id HAVING count(posts.id) > $1)) > $2 UNION ALL SELECT __n.id AS id, tree.__depth + 1 AS __depth, tree.__visited || __n.id AS __visited FROM tree JOIN users AS __n ON __n.bonus = tree.id WHERE tree.__depth < 2 AND __n.id <> ALL (tree.__visited)) SELECT tree.id AS id FROM tree`,
 					params: [1, 0],
 				},
 			);
@@ -948,7 +948,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 					.where(fn('abs', grouped(plain).asExpr('v')).gt(0))
 					.dump().sql,
 			).toBe(
-				'UPDATE tenant_1.users SET bonus = $1 WHERE abs((SELECT count(posts.id) AS n FROM tenant_1.posts WHERE posts.user_id = users.id GROUP BY posts.user_id HAVING count(posts.id) > CAST($2 AS bigint))) > $3',
+				'UPDATE tenant_1.users SET bonus = $1 WHERE abs((SELECT count(posts.id) AS n FROM tenant_1.posts WHERE posts.user_id = users.id GROUP BY posts.user_id HAVING count(posts.id) > $2)) > $3',
 			);
 		});
 		it.each([
@@ -959,7 +959,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 				recursiveSql(db, fn('abs', grouped(o).asExpr('v')).gt(0), 'tenant_1')
 					.sql,
 			).toBe(
-				`WITH RECURSIVE tree AS (SELECT __n.id AS id, 1 AS __depth, ARRAY[__n.id] AS __visited FROM tenant_1.users AS __n WHERE abs((SELECT count(posts.id) AS n FROM tenant_1.posts WHERE ${where(name)}posts.user_id = __n.id GROUP BY posts.user_id HAVING count(posts.id) > CAST($1 AS bigint))) > $2 UNION ALL SELECT __n.id AS id, tree.__depth + 1 AS __depth, tree.__visited || __n.id AS __visited FROM tree JOIN tenant_1.users AS __n ON __n.bonus = tree.id WHERE tree.__depth < 2 AND __n.id <> ALL (tree.__visited)) SELECT tree.id AS id FROM tree`,
+				`WITH RECURSIVE tree AS (SELECT __n.id AS id, 1 AS __depth, ARRAY[__n.id] AS __visited FROM tenant_1.users AS __n WHERE abs((SELECT count(posts.id) AS n FROM tenant_1.posts WHERE ${where(name)}posts.user_id = __n.id GROUP BY posts.user_id HAVING count(posts.id) > $1)) > $2 UNION ALL SELECT __n.id AS id, tree.__depth + 1 AS __depth, tree.__visited || __n.id AS __visited FROM tree JOIN tenant_1.users AS __n ON __n.bonus = tree.id WHERE tree.__depth < 2 AND __n.id <> ALL (tree.__visited)) SELECT tree.id AS id FROM tree`,
 			);
 		});
 	});
@@ -1377,7 +1377,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 		const withRecent = (o: Orm, x: WhereIntent) => {
 			const d = o
 				.withCte('recent')
-				.fromUnnest({ id: [1, 2] })
+				.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 				.query(
 					o
 						.select('users')
@@ -1406,7 +1406,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 				),
 			);
 		const recentSql = (name: string, condition: string) =>
-			`WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT users.* FROM users JOIN comments AS author ON users.id = $3 WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_1 JOIN users AS author_1 ON posts_exists_1.user_id = author_1.id WHERE users.id = posts_exists_1.user_id${name === 'filtered' ? ' AND posts_exists_1."deletedAt" IS NULL' : ''} AND ${condition})`;
+			`WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT users.* FROM users JOIN comments AS author ON users.id = $3 WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_1 JOIN users AS author_1 ON posts_exists_1.user_id = author_1.id WHERE users.id = posts_exists_1.user_id${name === 'filtered' ? ' AND posts_exists_1."deletedAt" IS NULL' : ''} AND ${condition})`;
 		it.each(configs)('COR3 local-qualified-below-nested (%s)', (name, o) => {
 			expect(belowNested(o, 'author.id')).toEqual({
 				sql: recentSql(
@@ -1869,7 +1869,7 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 
 describe('conditions holding or inside a query-local body resolve through core (#1040)', () => {
 	const RECENT =
-		'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id))';
+		'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t)';
 	const usersDb = schema({
 		users: {
 			id: { type: 'integer', primaryKey: true },
@@ -1896,7 +1896,7 @@ describe('conditions holding or inside a query-local body resolve through core (
 	) =>
 		o
 			.withCte('recent')
-			.fromUnnest({ id: [1, 2] })
+			.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 			.query(build(o.select('users') as ReturnType<O['select']>) as never)
 			.dump();
 	const lit = (value: number) => ({ kind: 'literal', value });
@@ -1965,7 +1965,7 @@ describe('conditions holding or inside a query-local body resolve through core (
 			params: [[1, 2], 1],
 		});
 		expect(column(bodies.having)).toEqual({
-			sql: `${RECENT} SELECT users.id, (SELECT count(*) AS n FROM recent WHERE recent.id = users.id GROUP BY recent.id HAVING count(*) > CAST($2 AS bigint)) AS v FROM users`,
+			sql: `${RECENT} SELECT users.id, (SELECT count(*) AS n FROM recent WHERE recent.id = users.id GROUP BY recent.id HAVING count(*) > $2) AS v FROM users`,
 			params: [[1, 2], 0],
 		});
 	});
@@ -2013,7 +2013,7 @@ describe('conditions holding or inside a query-local body resolve through core (
 				[1, 0],
 			],
 			having: [
-				'(SELECT count(*) AS n FROM recent WHERE recent.id = users.id GROUP BY recent.id HAVING count(*) > CAST($2 AS bigint))',
+				'(SELECT count(*) AS n FROM recent WHERE recent.id = users.id GROUP BY recent.id HAVING count(*) > $2)',
 				[0, 0],
 			],
 		} as const;
@@ -2072,7 +2072,7 @@ describe('conditions holding or inside a query-local body resolve through core (
 			out(() =>
 				o
 					.withCte('recent')
-					.fromUnnest({ id: [1, 2] })
+					.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 					.query(build(o.select('posts').join('author')) as never)
 					.dump(),
 			);
@@ -2146,7 +2146,7 @@ describe('conditions holding or inside a query-local body resolve through core (
 		const q = (build: (s: ReturnType<typeof o.select>) => unknown) =>
 			o
 				.withCte('recent')
-				.fromUnnest({ id: [1, 2] })
+				.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 				.query(build(o.select('users')) as never);
 		const caseQuery = q((s) =>
 			s.columns([
@@ -2224,7 +2224,7 @@ describe('conditions holding or inside a query-local body resolve through core (
 			out(() =>
 				o
 					.withCte('recent')
-					.fromUnnest({ id: [1, 2] })
+					.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 					.query(build(o.select('users')) as never)
 					.dump(),
 			);
@@ -2267,7 +2267,7 @@ describe('conditions holding or inside a query-local body resolve through core (
 			out(() =>
 				o
 					.withCte('recent')
-					.fromUnnest({ id: [1, 2] })
+					.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 					.query(
 						o
 							.select('users')
@@ -2323,7 +2323,7 @@ describe('conditions holding or inside a query-local body resolve through core (
 			out(() =>
 				o
 					.withCte('recent')
-					.fromUnnest({ id: [1, 2] })
+					.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 					.query(build(o.select('recent' as 'users')) as never)
 					.dump(),
 			);
@@ -2622,11 +2622,14 @@ describe('a body on a query-local source is planned like a body on a table (#104
 			return { error: (e as Error).message.split('\n')[0] ?? '' };
 		}
 	};
-	const recent = () => o.withCte('recent').fromUnnest({ id: [1, 2] });
+	const recent = () =>
+		o.withCte('recent').fromUnnest({ id: [1, 2] }, { id: 'int4' });
 	const nullableUnnest = (name: string, column: string) =>
-		`WITH ${name} AS (SELECT t.${column} AS ${column} FROM unnest(CAST($1 AS int4[])) AS t(${column}) WHERE CASE WHEN NOT ((CAST($1 AS int4[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('fromUnnest ${name}: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS int4[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END)`;
+		`WITH ${name} AS (SELECT t.${column} AS ${column} FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS ${column} WHERE CASE WHEN NOT ((CAST($1 AS int4[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('fromUnnest ${name}: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS int4[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS t)`;
 	const nullablePosts = () =>
-		o.withCte('posts').fromUnnest({ authorId: [1, null] });
+		o
+			.withCte('posts')
+			.fromUnnest({ authorId: [1, null] }, { authorId: 'int4' });
 	const leaf = () => inSubquery('id', subquery('posts').select('authorId'));
 	const localBody = (q: Record<string, unknown>) =>
 		new SubqueryExpression({
@@ -2664,7 +2667,7 @@ describe('a body on a query-local source is planned like a body on a table (#104
 			() =>
 				o
 					.withCte('users')
-					.fromUnnest({ id: [1, null] })
+					.fromUnnest({ id: [1, null] }, { id: 'int4' })
 					.query(
 						o
 							.select('posts')
@@ -2854,7 +2857,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 			() =>
 				o
 					.withCte('recent')
-					.fromUnnest({ id: [1] })
+					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.query(
 						o.select('recent' as 'users').columns([
 							'id',
@@ -2974,7 +2977,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					)
 					.dump(),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT posts.id, (SELECT id AS v FROM recent WHERE recent.id = $2 LIMIT 1) AS v FROM posts',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.id, (SELECT id AS v FROM recent WHERE recent.id = $2 LIMIT 1) AS v FROM posts',
 				params: [[1, 2], 1],
 			},
 		],
@@ -2992,7 +2995,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					)
 					.dump(),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT posts.id, (SELECT id AS v FROM recent WHERE recent.id = $2 LIMIT 1) AS v FROM posts',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.id, (SELECT id AS v FROM recent WHERE recent.id = $2 LIMIT 1) AS v FROM posts',
 				params: [[1, 2], 1],
 			},
 		],
@@ -3010,7 +3013,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					)
 					.dump(),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT posts.id, (SELECT id AS v FROM recent WHERE recent.id = posts.id LIMIT 1) AS v FROM posts',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.id, (SELECT id AS v FROM recent WHERE recent.id = posts.id LIMIT 1) AS v FROM posts',
 				params: [[1, 2]],
 			},
 		],
@@ -3019,12 +3022,12 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 			() =>
 				o
 					.withCte('recent')
-					.fromUnnest({ id: [1] })
+					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.withIndex('idx')
 					.query(o.select('posts').columns(['id', localBody({})]))
 					.dump(),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id, t.ordinality - 1 AS idx FROM unnest(CAST($1 AS int4[])) WITH ORDINALITY AS t(id, ordinality)) SELECT posts.id, (SELECT recent.* FROM recent LIMIT 1) AS v FROM posts',
+				sql: 'WITH recent AS (SELECT t.id AS id, t.ordinality - 1 AS idx FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS int4[])))) AS ordinality) AS t) SELECT posts.id, (SELECT recent.* FROM recent LIMIT 1) AS v FROM posts',
 				params: [[1]],
 			},
 		],
@@ -3057,7 +3060,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					)
 					.dump(),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT posts.id, (SELECT CASE WHEN recent.id = $2 THEN 1 ELSE 0 END AS c FROM recent LIMIT 1) AS v FROM posts',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.id, (SELECT CASE WHEN recent.id = $2 THEN 1 ELSE 0 END AS c FROM recent LIMIT 1) AS v FROM posts',
 				params: [[1, 2], 1],
 			},
 		],
@@ -3077,7 +3080,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					)
 					.dump(),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT posts.id, (SELECT id AS v FROM recent GROUP BY recent.id HAVING recent.id > $2 LIMIT 1) AS v FROM posts',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.id, (SELECT id AS v FROM recent GROUP BY recent.id HAVING recent.id > $2 LIMIT 1) AS v FROM posts',
 				params: [[1, 2], 0],
 			},
 		],
@@ -3103,7 +3106,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					)
 					.dump(),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT CASE WHEN (SELECT count(*) FROM recent) > $2 AND length(posts.name) > $3 THEN 1 ELSE 0 END AS c FROM posts JOIN users AS author ON posts."authorId" = author.id',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT CASE WHEN (SELECT count(*) FROM recent) > $2 AND length(posts.name) > $3 THEN 1 ELSE 0 END AS c FROM posts JOIN users AS author ON posts."authorId" = author.id',
 				params: [[1, 2], 0, 2],
 			},
 		],
@@ -3119,7 +3122,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					)
 					.dump(),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT posts.* FROM posts GROUP BY posts.id HAVING (SELECT count(*) FROM recent) > $2',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.* FROM posts GROUP BY posts.id HAVING (SELECT count(*) FROM recent) > $2',
 				params: [[1, 2], 0],
 			},
 		],
@@ -3136,7 +3139,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					)
 					.dump(),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT count(*) FILTER (WHERE (SELECT count(*) FROM recent) > $2) AS k FROM posts',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT count(*) FILTER (WHERE (SELECT count(*) FROM recent) > $2) AS k FROM posts',
 				params: [[1, 2], 0],
 			},
 		],
@@ -3151,7 +3154,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					)
 					.dump(),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT posts.* FROM posts WHERE (SELECT count(*) FROM recent) > $2',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.* FROM posts WHERE (SELECT count(*) FROM recent) > $2',
 				params: [[1, 2], 0],
 			},
 		],
@@ -3160,7 +3163,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 			() =>
 				of
 					.withCte('recent')
-					.fromUnnest({ id: [1, 2] })
+					.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 					.query(
 						of.select('users').columns([
 							'id',
@@ -3172,7 +3175,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					)
 					.dump(),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT users.id, (SELECT id AS v FROM recent WHERE (SELECT count(*) FROM posts WHERE posts.score = $2) > $3 LIMIT 1) AS v FROM users',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT users.id, (SELECT id AS v FROM recent WHERE (SELECT count(*) FROM posts WHERE posts.score = $2) > $3 LIMIT 1) AS v FROM users',
 				params: [[1, 2], 0, 0],
 			},
 		],
@@ -3203,7 +3206,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					)
 					.dump(),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT posts.id, (SELECT (SELECT id AS v FROM recent WHERE recent.id = author.id LIMIT 1) AS w FROM users LIMIT 1) AS v FROM posts JOIN users AS author ON posts."authorId" = author.id',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.id, (SELECT (SELECT id AS v FROM recent WHERE recent.id = author.id LIMIT 1) AS w FROM users LIMIT 1) AS v FROM posts JOIN users AS author ON posts."authorId" = author.id',
 				params: [[1, 2]],
 			},
 		],
@@ -3213,7 +3216,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 				o
 					.withSchema('t1')
 					.withCte('recent')
-					.fromUnnest({ id: [1] })
+					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.query(
 						o
 							.withSchema('t1')
@@ -3222,7 +3225,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					)
 					.dump(),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT posts.id, (SELECT count(*) FROM recent) AS n FROM t1.posts',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.id, (SELECT count(*) FROM recent) AS n FROM t1.posts',
 				params: [[1]],
 			},
 		],
@@ -3231,7 +3234,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 			() =>
 				of
 					.withCte('posts')
-					.fromUnnest({ id: [1] })
+					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.query(
 						of
 							.select('users')
@@ -3242,7 +3245,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					)
 					.dump(),
 			{
-				sql: 'WITH posts AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT users.id, (SELECT count(*) FROM posts WHERE posts.id > $2) AS n FROM users',
+				sql: 'WITH posts AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT users.id, (SELECT count(*) FROM posts WHERE posts.id > $2) AS n FROM users',
 				params: [[1], 0],
 			},
 		],
@@ -3264,7 +3267,7 @@ users | select id, (posts | select count(*)) as n`.dump() as {
 			() =>
 				of
 					.withCte('recent')
-					.fromUnnest({ id: [1] })
+					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.query(
 						of.select('users').columns([
 							'id',
@@ -3284,7 +3287,7 @@ users | select id, (posts | select count(*)) as n`.dump() as {
 					)
 					.dump(),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT users.id, (SELECT count(*) FROM recent WHERE (SELECT count(*) FROM posts WHERE posts.score = $2 AND posts.id = recent.id) > $3) AS n FROM users',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT users.id, (SELECT count(*) FROM recent WHERE (SELECT count(*) FROM posts WHERE posts.score = $2 AND posts.id = recent.id) > $3) AS n FROM users',
 				params: [[1], 0, 0],
 			},
 		],
@@ -3293,7 +3296,7 @@ users | select id, (posts | select count(*)) as n`.dump() as {
 			() =>
 				of
 					.withCte('recent')
-					.fromUnnest({ id: [1] })
+					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.query(
 						of.select('users').columns([
 							'id',
@@ -3314,7 +3317,7 @@ users | select id, (posts | select count(*)) as n`.dump() as {
 					)
 					.dump(),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT users.id, (SELECT count(*) FROM recent WHERE (SELECT count(*) FROM posts) > $2) AS n FROM users',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT users.id, (SELECT count(*) FROM recent WHERE (SELECT count(*) FROM posts) > $2) AS n FROM users',
 				params: [[1], 0],
 			},
 		],

@@ -225,6 +225,8 @@ export interface WhereRangeIntent {
 	readonly kind: 'range';
 	readonly field: string;
 	readonly operator: RangeOperator;
+	/** Authored operand shape, independent of its PostgreSQL type. */
+	readonly operandRole?: 'array' | 'range' | 'element';
 	/** Operand: RangeValue for range-to-range ops, or a scalar (string | number | boolean) for point-in-range ops */
 	readonly value: RangeOperand;
 }

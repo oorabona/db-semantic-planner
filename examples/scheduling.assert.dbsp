@@ -152,7 +152,7 @@ success: true
 intent.type: query
 intent.table: roomBookings
 intent.hasWhere: true
-sql.equals: SELECT room_bookings.* FROM ch4_scheduling.room_bookings WHERE room_bookings.booking_period && CAST($1 AS daterange)
+sql.equals: SELECT room_bookings.* FROM ch4_scheduling.room_bookings WHERE room_bookings.booking_period && $1
 db.output:
 | id | room_id | booked_by     | booking_period          | purpose            |
 | -- | ------- | ------------- | ----------------------- | ------------------ |
@@ -167,7 +167,7 @@ db.output:
 # ─────────────────────────────────────────
 --- query: 11
 success: true
-sql.equals: SELECT room_bookings.* FROM ch4_scheduling.room_bookings WHERE room_bookings.booking_period <@ CAST($1 AS daterange)
+sql.equals: SELECT room_bookings.* FROM ch4_scheduling.room_bookings WHERE room_bookings.booking_period <@ $1
 db.output:
 | id | room_id | booked_by     | booking_period          | purpose               |
 | -- | ------- | ------------- | ----------------------- | --------------------- |
@@ -190,7 +190,7 @@ db.output:
 # ─────────────────────────────────────────
 --- query: 12
 success: true
-sql.equals: SELECT price_tiers.* FROM ch4_scheduling.price_tiers WHERE price_tiers.quantity_range @> CAST($1 AS integer)
+sql.equals: SELECT price_tiers.* FROM ch4_scheduling.price_tiers WHERE CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(price_tiers.quantity_range)], $1) IS NULL ELSE price_tiers.quantity_range @> $1 END
 db.output:
 | id | product_name | quantity_range | unit_price |
 | -- | ------------ | -------------- | ---------- |
@@ -205,7 +205,7 @@ db.output:
 # ─────────────────────────────────────────
 --- query: 13
 success: true
-sql.equals: SELECT price_tiers.* FROM ch4_scheduling.price_tiers WHERE price_tiers.product_name = $1 AND price_tiers.quantity_range @> CAST($2 AS integer)
+sql.equals: SELECT price_tiers.* FROM ch4_scheduling.price_tiers WHERE price_tiers.product_name = $1 AND CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(price_tiers.quantity_range)], $2) IS NULL ELSE price_tiers.quantity_range @> $2 END
 db.rows.equals: 0
 
 # ─────────────────────────────────────────
@@ -242,7 +242,7 @@ intent.type: query
 intent.table: rooms
 intent.with: roomBookings
 intent.hasWhere: true
-sql.equals: SELECT rooms.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'roomId', __t__.room_id, 'bookedBy', __t__.booked_by, 'bookingPeriod', __t__.booking_period, 'purpose', __t__.purpose) ORDER BY __t__.id ASC NULLS LAST) FROM ch4_scheduling.room_bookings AS __t__ WHERE __t__.room_id = rooms.id), '[]'::json) AS "roomBookings_json" FROM ch4_scheduling.rooms WHERE EXISTS (SELECT 1 FROM ch4_scheduling.room_bookings AS "roomBookings_exists_0" WHERE rooms.id = "roomBookings_exists_0".room_id AND "roomBookings_exists_0".booking_period && CAST($1 AS daterange))
+sql.equals: SELECT rooms.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'roomId', __t__.room_id, 'bookedBy', __t__.booked_by, 'bookingPeriod', __t__.booking_period, 'purpose', __t__.purpose) ORDER BY __t__.id ASC NULLS LAST) FROM ch4_scheduling.room_bookings AS __t__ WHERE __t__.room_id = rooms.id), '[]'::json) AS "roomBookings_json" FROM ch4_scheduling.rooms WHERE EXISTS (SELECT 1 FROM ch4_scheduling.room_bookings AS "roomBookings_exists_0" WHERE rooms.id = "roomBookings_exists_0".room_id AND "roomBookings_exists_0".booking_period && $1)
 db.success: true
 
 # ─────────────────────────────────────────

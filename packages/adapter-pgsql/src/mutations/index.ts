@@ -20,7 +20,6 @@ export {
 	type MutationColumnAddress,
 	type MutationColumnMetadata,
 	type MutationTableMetadata,
-	RANGE_TYPES,
 	type UpdateConfig,
 	type UpsertFromConfig,
 } from './mutation-compiler.js';

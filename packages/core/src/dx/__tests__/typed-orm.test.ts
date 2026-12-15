@@ -603,14 +603,14 @@ describe('withCte().as(): the typed scope of a callback (#1190)', () => {
 			});
 		orm
 			.withCte('users')
-			.fromUnnest({ id: [1] })
+			.fromUnnest({ id: [1] }, { id: 'int4' })
 			.query((db) => {
 				expectTypeOf(db.select('users')).toEqualTypeOf<QueryBuilder<unknown>>();
 				return db.select('users');
 			});
 		orm
 			.withCte('work')
-			.fromUnnest({ id: [1] })
+			.fromUnnest({ id: [1] }, { id: 'int4' })
 			.query((db) => {
 				const name: string = 'work';
 				expectTypeOf(db.select(name)).toEqualTypeOf<QueryBuilder<unknown>>();
@@ -623,7 +623,7 @@ describe('withCte().as(): the typed scope of a callback (#1190)', () => {
 		const dynamic: string = 'x';
 		orm
 			.withCte(dynamic)
-			.fromUnnest({ id: [1] })
+			.fromUnnest({ id: [1] }, { id: 'int4' })
 			.query((db) => {
 				expectTypeOf(db.select('users')).toEqualTypeOf<QueryBuilder<unknown>>();
 				return db.select('users');
@@ -631,7 +631,7 @@ describe('withCte().as(): the typed scope of a callback (#1190)', () => {
 		const either = 'a' as 'a' | 'b';
 		orm
 			.withCte(either)
-			.fromUnnest({ id: [1] })
+			.fromUnnest({ id: [1] }, { id: 'int4' })
 			.query((db) => {
 				expectTypeOf(db.select('users')).toEqualTypeOf<QueryBuilder<unknown>>();
 				return db.select('users');

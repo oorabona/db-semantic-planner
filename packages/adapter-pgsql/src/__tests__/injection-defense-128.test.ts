@@ -11,7 +11,7 @@
  *  4. ALTER COLUMN USING — validateSqlExpression on options.using
  *  5. partition strategy + RLS command — allowlist validation
  *  6. customOp operator / cast typeName / namedArg name — injection guards
- *  7. batch/unnest cast type — validateDbTypeName in mapToPgBaseType default path
+ *  7. batch/unnest cast type — validateDbType on the declared type
  */
 
 import {
@@ -737,18 +737,16 @@ describe('ITEM-6: namedArg name injection guard', () => {
 });
 
 // ============================================================================
-// ITEM 7: batch/unnest cast type via mapToPgBaseType custom path
+// ITEM 7: batch/unnest cast type validation
 // ============================================================================
 
 describe('ITEM-7: inferPgArrayType custom-type path validates via adapter validateDbType', () => {
 	it('rejects injection in custom type via columnTypes map', () => {
-		// The custom-type default path in mapToPgBaseType calls the adapter's
-		// PostgreSQL-aware validateDbType. "vector; DROP TABLE x" is not safe.
 		expect(() =>
 			inferPgArrayType('embedding', {
 				embedding: 'vector; DROP TABLE x',
 			}),
-		).toThrow(/batchValues: invalid type name/);
+		).toThrow(/Unsafe database type name/);
 	});
 
 	it('rejects closing-paren injection in custom type', () => {
@@ -756,7 +754,7 @@ describe('ITEM-7: inferPgArrayType custom-type path validates via adapter valida
 			inferPgArrayType('col', {
 				col: 'text) NOT NULL --',
 			}),
-		).toThrow(/batchValues: invalid type name/);
+		).toThrow(/Unsafe database type name/);
 	});
 
 	it('allows valid custom type: vector', () => {
@@ -768,10 +766,9 @@ describe('ITEM-7: inferPgArrayType custom-type path validates via adapter valida
 	});
 
 	it('allows numeric type with precision: numeric(10,2)', () => {
-		// numeric(10,2) normalizes through the NUMERIC case to numeric
 		// so this exercises the switch-case path, not the custom default
 		const result = inferPgArrayType('price', { price: 'NUMERIC(10,2)' });
-		expect(result).toBe('numeric[]');
+		expect(result).toBe('NUMERIC(10,2)[]');
 	});
 
 	it('allows custom extension type: tsvector', () => {
@@ -1318,8 +1315,7 @@ describe('FINDING-2: assertBatchTypeName — schema-qualified type regression fi
 	});
 
 	it('allows schema-qualified type with array suffix: audit.status_enum[]', () => {
-		// inferPgArrayType strips [] before calling mapToPgBaseType; the validator
-		// sees 'audit.status_enum' (no suffix). Output re-appends [].
+		// Validation accepts the authored suffix, then emission keeps one [].
 		expect(() =>
 			inferPgArrayType('status', { status: 'audit.status_enum[]' }),
 		).not.toThrow();
@@ -1335,9 +1331,8 @@ describe('FINDING-2: assertBatchTypeName — schema-qualified type regression fi
 	});
 
 	it('allows numeric with precision: numeric(10,2)', () => {
-		// numeric(10,2) hits the NUMERIC case branch, not the default custom path
 		const result = inferPgArrayType('price', { price: 'numeric(10,2)' });
-		expect(result).toBe('numeric[]');
+		expect(result).toBe('numeric(10,2)[]');
 	});
 
 	it('allows tsvector custom extension type', () => {
@@ -1348,25 +1343,25 @@ describe('FINDING-2: assertBatchTypeName — schema-qualified type regression fi
 
 	it('rejects injection with semicolon: x; DROP TABLE t', () => {
 		expect(() => inferPgArrayType('col', { col: 'x; DROP TABLE t' })).toThrow(
-			/batchValues: invalid type name/,
+			/Unsafe database type name/,
 		);
 	});
 
 	it("rejects injection with single-quote: x'--", () => {
 		expect(() => inferPgArrayType('col', { col: "x'--" })).toThrow(
-			/batchValues: invalid type name/,
+			/Unsafe database type name/,
 		);
 	});
 
 	it('rejects triple-dot schema path: a.b.c', () => {
 		expect(() => inferPgArrayType('col', { col: 'a.b.c' })).toThrow(
-			/batchValues: invalid type name/,
+			/Unsafe database type name/,
 		);
 	});
 
 	it('rejects double array suffix: text[][]', () => {
 		expect(() => inferPgArrayType('col', { col: 'text[][]' })).toThrow(
-			/batchValues: invalid type name/,
+			/Unsafe database type name/,
 		);
 	});
 });

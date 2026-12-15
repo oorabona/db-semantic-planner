@@ -4199,7 +4199,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			'the filtered NQL statement',
 		);
 		const typedAst = writeSources.deferTypes
-			? typeRecursiveWriteSources(filteredAst, deps, knownSourceTypes)
+			? typeRecursiveWriteSources(
+					filteredAst,
+					deps,
+					knownSourceTypes,
+					filtered.parameters,
+				)
 			: filteredAst;
 		const ast = privatelyNameWriteSources(
 			typedAst,

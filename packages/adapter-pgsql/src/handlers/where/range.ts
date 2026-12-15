@@ -5,33 +5,66 @@
  */
 
 import type { Node } from '@pgsql/types';
+import { booleanConstNode, funcCall } from '../../ast-helpers.js';
 import { guardInferredArrayValue } from '../../column-array-null-guard.js';
-import { createParamRef, createTypeCastParamRef } from '../../param-ref.js';
+import { recordTemplateParameter } from '../../compiler-template.js';
+import { createParamRef } from '../../param-ref.js';
 import type { CompilerState } from '../types.js';
+import { compileNull } from './null.js';
 
-/** Parameter emission after the caller has resolved range/element cast policy. */
+/** Bind a range operand with its authored role and PostgreSQL context. */
 export function compileRangeParameter(
 	columnNode: Node,
 	pgOp: string,
 	value: unknown,
 	state: CompilerState,
-	castType?: string,
+	element: boolean,
 	arrayType?: string,
 ): Node {
 	const paramIdx = ++state.paramIndex;
+	recordTemplateParameter(value, state.parameters.length);
 	state.parameters.push(value);
-	let rexpr = castType
-		? createTypeCastParamRef(paramIdx, castType)
-		: createParamRef(paramIdx);
-	if (arrayType !== undefined)
-		rexpr = guardInferredArrayValue(value, rexpr, arrayType, 'range');
-
-	return {
+	const param = createParamRef(paramIdx);
+	const predicate: Node = {
 		A_Expr: {
 			kind: 'AEXPR_OP',
 			name: [{ String: { sval: pgOp } }],
 			lexpr: columnNode,
-			rexpr,
+			rexpr:
+				arrayType === undefined
+					? param
+					: guardInferredArrayValue(value, param, arrayType, 'range'),
+		},
+	};
+	if (!element || arrayType !== undefined) return predicate;
+	// The parser binds the exact range subtype, including domains, in the dead
+	// branch. The planner can still use the containment operator as an index condition.
+	return {
+		CaseExpr: {
+			args: [
+				{
+					CaseWhen: {
+						expr: booleanConstNode(false),
+						result: compileNull(
+							funcCall(
+								['pg_catalog', 'array_position'],
+								[
+									{
+										A_ArrayExpr: {
+											elements: [
+												funcCall(['pg_catalog', 'lower'], [columnNode]),
+											],
+										},
+									},
+									param,
+								],
+							),
+							true,
+						),
+					},
+				},
+			],
+			defresult: predicate,
 		},
 	};
 }
