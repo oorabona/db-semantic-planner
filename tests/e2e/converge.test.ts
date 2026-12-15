@@ -1650,6 +1650,188 @@ describe('convergePg', () => {
 			}
 		});
 
+		it.each(['all named', 'one unnamed', 'extra absent name'] as const)(
+			'checks and applies column removal with event triggers: %s',
+			async (scenario) => {
+				const pool = removalPool;
+				const name = `late_drop_named_${scenario.replaceAll(' ', '_')}`;
+				const relation = `"${schema}"."${name}"`;
+				const audit = 'public.named_drop_event_log';
+				const handler = 'public.record_named_drop_event()';
+				const desired = physical([table(name, false)]);
+				await convergePhysicalPg(pool, physical([table(name)]));
+				await pool.query(`
+					INSERT INTO ${relation} VALUES (1, 'source');
+					CREATE TABLE ${audit} (name text);
+					CREATE FUNCTION ${handler} RETURNS event_trigger
+					LANGUAGE plpgsql AS $$ BEGIN
+						INSERT INTO ${audit} VALUES (TG_EVENT || ':' || TG_TAG);
+					END $$;
+				`);
+				try {
+					await pool.query(`
+						CREATE EVENT TRIGGER named_drop_a ON sql_drop
+							EXECUTE FUNCTION ${handler};
+						CREATE EVENT TRIGGER named_drop_b ON ddl_command_end
+							WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION ${handler};
+						CREATE EVENT TRIGGER "named_drop_cExact" ON sql_drop
+							WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION ${handler};
+					`);
+					const options = {
+						...grant(name),
+						allowEventTriggers: [
+							'named_drop_a',
+							'named_drop_b',
+							scenario === 'one unnamed'
+								? 'named_drop_cexact'
+								: 'named_drop_cExact',
+							...(scenario === 'extra absent name'
+								? ['absent_drop_event']
+								: []),
+						],
+					};
+					if (scenario === 'one unnamed') {
+						const expected = {
+							refusal: 'unsupported-change',
+							detail: `converge refuses drop_column ${name}.nickname: event trigger named_drop_cExact can run for the drop`,
+						};
+						await expect(
+							convergePhysicalPg(pool, desired, { ...options, mode: 'check' }),
+						).rejects.toMatchObject(expected);
+						await expect(
+							convergePhysicalPg(pool, desired, options),
+						).rejects.toMatchObject(expected);
+						expect(
+							(await pool.query(`SELECT * FROM ${relation}`)).rows,
+						).toStrictEqual([{ id: 1, nickname: 'source' }]);
+						expect(
+							(await pool.query(`SELECT * FROM ${audit}`)).rows,
+						).toStrictEqual([]);
+					} else {
+						await expect(
+							convergePhysicalPg(pool, desired, { ...options, mode: 'check' }),
+						).resolves.toMatchObject({
+							kind: 'would-apply',
+							steps: [{ kind: 'drop_column', table: name, column: 'nickname' }],
+						});
+						expect(
+							(await pool.query(`SELECT * FROM ${audit}`)).rows,
+						).toStrictEqual([]);
+						await expect(
+							convergePhysicalPg(pool, desired, options),
+						).resolves.toStrictEqual({
+							kind: 'applied',
+							applied: ['drop_column'],
+						});
+						expect(
+							(await pool.query(`SELECT * FROM ${relation}`)).rows,
+						).toStrictEqual([{ id: 1 }]);
+						expect(
+							(await pool.query(`SELECT name FROM ${audit} ORDER BY name`))
+								.rows,
+						).toStrictEqual([
+							{ name: 'ddl_command_end:ALTER TABLE' },
+							{ name: 'sql_drop:ALTER TABLE' },
+							{ name: 'sql_drop:ALTER TABLE' },
+						]);
+					}
+				} finally {
+					await pool.query(`
+						DROP EVENT TRIGGER IF EXISTS named_drop_a;
+						DROP EVENT TRIGGER IF EXISTS named_drop_b;
+						DROP EVENT TRIGGER IF EXISTS "named_drop_cExact";
+						DROP FUNCTION ${handler};
+						DROP TABLE ${audit};
+					`);
+				}
+			},
+		);
+
+		it('refuses an unlisted event trigger installed after planning', async () => {
+			const pool = removalPool;
+			const name = 'late_drop_new_event';
+			const relation = `"${schema}"."${name}"`;
+			const desired = physical([table(name, false)]);
+			await convergePhysicalPg(pool, physical([table(name)]));
+			await pool.query(`
+				INSERT INTO ${relation} VALUES (1, 'source');
+				CREATE FUNCTION public.late_drop_event() RETURNS event_trigger
+					LANGUAGE plpgsql AS $$ BEGIN END $$;
+				CREATE EVENT TRIGGER named_existing_event ON sql_drop
+					WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION public.late_drop_event();
+			`);
+			const log: string[] = [];
+			let installed = false;
+			const watched = watchRemovalPool(async (sql, run) => {
+				if (sql !== `LOCK TABLE ONLY ${relation} IN ACCESS EXCLUSIVE MODE`)
+					return undefined;
+				const locked = await run(sql);
+				await pool.query(`CREATE EVENT TRIGGER unlisted_late_event ON sql_drop
+					WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION public.late_drop_event()`);
+				installed = true;
+				return locked;
+			}, log);
+			try {
+				await expect(
+					convergePhysicalPg(watched, desired, {
+						...grant(name),
+						allowEventTriggers: ['named_existing_event'],
+					}),
+				).rejects.toMatchObject({
+					refusal: 'execution-refused',
+					detail: `drop_column ${name}.nickname: converge refuses drop_column ${name}.nickname: event trigger unlisted_late_event can run for the drop`,
+				});
+				expect(installed).toBe(true);
+				expect(log).not.toContain(
+					`ALTER TABLE ONLY ${relation} DROP COLUMN "nickname" RESTRICT`,
+				);
+				expect(
+					(await pool.query(`SELECT * FROM ${relation}`)).rows,
+				).toStrictEqual([{ id: 1, nickname: 'source' }]);
+			} finally {
+				await watched.end();
+				await pool.query(`
+					DROP EVENT TRIGGER IF EXISTS unlisted_late_event;
+					DROP EVENT TRIGGER named_existing_event;
+					DROP FUNCTION public.late_drop_event();
+				`);
+			}
+		});
+
+		it('validates event trigger names before connecting in either mode', async () => {
+			const desired = physical([table('late_drop_event_validation', false)]);
+			const connect = vi.fn(async () => {
+				throw new Error('test connection boundary');
+			});
+			const pool = { connect } as unknown as pg.Pool;
+			for (const mode of ['check', 'apply'] as const) {
+				for (const [allowEventTriggers, detail] of [
+					[null, 'converge allowEventTriggers must be an array'],
+					['named_drop', 'converge allowEventTriggers must be an array'],
+					[
+						[42],
+						'converge allowEventTriggers[0] requires an event trigger name',
+					],
+					[
+						[undefined],
+						'converge allowEventTriggers[0] requires an event trigger name',
+					],
+					[
+						['bad\0name'],
+						'converge allowEventTriggers[0] requires an event trigger name',
+					],
+				] as const) {
+					await expect(
+						convergePhysicalPg(pool, desired, {
+							mode,
+							allowEventTriggers,
+						} as never),
+					).rejects.toMatchObject({ refusal: 'invalid-options', detail });
+				}
+			}
+			expect(connect).not.toHaveBeenCalled();
+		});
+
 		it('refuses a column drop on a typed table', async () => {
 			const pool = removalPool;
 			const name = 'late_drop_typed_table';
@@ -3882,7 +4064,7 @@ describe('convergePg', () => {
 			).toThrow(
 				expect.objectContaining({
 					refusal: 'invalid-options',
-					detail: `converge refuses unknown option "${key}"; the published options are mode, initialize, externalIndexes, allowDropColumns, requireAdoptionController, steps, existingTableIndexes, and the target schema and casing come from the physical model`,
+					detail: `converge refuses unknown option "${key}"; the published options are mode, initialize, externalIndexes, allowDropColumns, allowEventTriggers, requireAdoptionController, steps, existingTableIndexes, and the target schema and casing come from the physical model`,
 				}),
 			);
 		expect(apply).not.toHaveBeenCalled();

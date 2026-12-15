@@ -35,6 +35,7 @@ const PUBLISHED_OPTION_KEYS: {
 	initialize: 'initialize',
 	externalIndexes: 'externalIndexes',
 	allowDropColumns: 'allowDropColumns',
+	allowEventTriggers: 'allowEventTriggers',
 	requireAdoptionController: 'requireAdoptionController',
 	steps: 'steps',
 	existingTableIndexes: 'existingTableIndexes',

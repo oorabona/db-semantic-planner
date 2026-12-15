@@ -123,6 +123,32 @@ export function resolveColumnDropPermissions(
 	return pairs;
 }
 
+export function resolveAllowedEventTriggers(value: unknown): readonly string[] {
+	if (value === undefined) return [];
+	if (!Array.isArray(value))
+		throw new PgColumnDropRefusal(
+			'invalid-options',
+			'converge allowEventTriggers must be an array',
+		);
+	const names: string[] = [];
+	const length = value.length;
+	for (let position = 0; position < length; position += 1) {
+		const name: unknown = value[position];
+		if (
+			typeof name !== 'string' ||
+			name.length === 0 ||
+			name.includes('\0') ||
+			/[\uD800-\uDFFF]/u.test(name)
+		)
+			throw new PgColumnDropRefusal(
+				'invalid-options',
+				`converge allowEventTriggers[${position}] requires an event trigger name`,
+			);
+		names.push(name);
+	}
+	return names;
+}
+
 export async function readDropController(
 	executor: TransitionJournalQueryable,
 	code: 'adoption-refused' | 'unmanaged-parent' = 'unmanaged-parent',
@@ -244,6 +270,7 @@ async function readColumnFacts(
 	client: TransitionJournalQueryable,
 	schema: string,
 	{ table, column }: ColumnPair,
+	allowedEventTriggers: readonly string[],
 ): Promise<ColumnFacts | undefined> {
 	const { rows } = await client.query(
 		`SELECT r.oid::pg_catalog.text AS oid, a.attnum::pg_catalog.int4 AS position,
@@ -278,13 +305,14 @@ async function readColumnFacts(
 		     AND (evttags IS NULL OR 'ALTER TABLE' = ANY(evttags))
 		     AND (evtenabled = 'A' OR
 		       evtenabled = CASE WHEN pg_catalog.current_setting('session_replication_role') = 'replica' THEN 'R' ELSE 'O' END)
+		     AND evtname::pg_catalog.text COLLATE pg_catalog."C" <> ALL($4::pg_catalog.text[])
 		   ORDER BY evtname LIMIT 1) AS trigger
 		 FROM pg_catalog.pg_class r
 		 JOIN pg_catalog.pg_namespace n ON n.oid = r.relnamespace
 		 LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = r.oid AND a.attname = $3
 		   AND a.attnum > 0 AND NOT a.attisdropped
 		 WHERE n.nspname = $1 AND r.relname = $2`,
-		[schema, table, column],
+		[schema, table, column, allowedEventTriggers],
 	);
 	if (rows.length === 0) return undefined;
 	const row = rows[0];
@@ -474,6 +502,7 @@ export async function planConvergeColumnDrops(input: {
 	readonly schema: string;
 	readonly model: ModelIR;
 	readonly permissions: ReadonlyMap<string, ColumnPair>;
+	readonly allowedEventTriggers: readonly string[];
 	readonly changes: readonly SchemaChange[];
 }): Promise<readonly PlannedDrop[]> {
 	if (input.permissions.size === 0) return [];
@@ -497,7 +526,12 @@ export async function planConvergeColumnDrops(input: {
 			)) {
 				const change = drops.get(key);
 				try {
-					const facts = await readColumnFacts(input.client, input.schema, pair);
+					const facts = await readColumnFacts(
+						input.client,
+						input.schema,
+						pair,
+						input.allowedEventTriggers,
+					);
 					if (!facts || facts.position === null) {
 						if (change)
 							throw dropRefusal(
@@ -631,6 +665,7 @@ export async function executeConvergeColumnDrop(input: {
 	readonly run: PgLockedRun;
 	readonly manifest: ValidatedManagedStepManifest;
 	readonly planDigest: string;
+	readonly allowedEventTriggers: readonly string[];
 	readonly entry: ReturnType<
 		typeof createConvergeColumnDropManifest
 	>['entries'][number];
@@ -640,6 +675,7 @@ export async function executeConvergeColumnDrop(input: {
 		run,
 		manifest,
 		planDigest,
+		allowedEventTriggers,
 		entry: { drop, record, step },
 	} = input;
 	const address = drop.address;
@@ -675,7 +711,12 @@ export async function executeConvergeColumnDrop(input: {
 			'SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks WHERE locktype = $1 AND relation = $2::pg_catalog.oid AND pid = pg_catalog.pg_backend_pid() AND mode = $3 AND granted) AS locked',
 			['relation', drop.evidence.oid, 'AccessExclusiveLock'],
 		);
-		const facts = await readColumnFacts(client, schema, drop);
+		const facts = await readColumnFacts(
+			client,
+			schema,
+			drop,
+			allowedEventTriggers,
+		);
 		if (lockRow?.locked !== true || !facts?.otherColumn)
 			throw new Error(
 				'the admitted parent is not locked or no other user column would remain',
