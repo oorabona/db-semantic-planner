@@ -7667,6 +7667,138 @@ copied | select id`,
 			).toStrictEqual([{ id: 1, key: key1 }]);
 		});
 
+		it.each([
+			{
+				label: 'types permuted native UUID columns',
+				anchor: ['id', 'key', 'alt'],
+				step: ['id', 'alt', 'key'],
+				terms:
+					'SELECT seed.id, seed.key, seed.alt FROM seed UNION SELECT walk.id, walk.alt, walk.key FROM walk',
+				legacy: false,
+			},
+			{
+				label: 'keeps the historical comparison with an anchor wildcard',
+				anchor: ['*'],
+				step: ['id', 'key', 'alt'],
+				terms:
+					'SELECT seed.* FROM seed UNION SELECT walk.id, walk.key, walk.alt FROM walk',
+				legacy: true,
+			},
+			{
+				label: 'keeps the historical comparison with a recursive step wildcard',
+				anchor: ['id', 'key', 'alt'],
+				step: ['*'],
+				terms:
+					'SELECT seed.id, seed.key, seed.alt FROM seed UNION SELECT walk.* FROM walk',
+				legacy: true,
+			},
+		])(
+			'recursive write source $label',
+			async ({ anchor, step, terms, legacy }) => {
+				await fixture.query(`
+				CREATE TEMP TABLE seed (id int4, key pg_catalog.uuid, alt pg_catalog.uuid);
+				CREATE TEMP TABLE walk (id int4, key text, alt text);
+				CREATE TEMP TABLE audit (id int4, key text)
+			`);
+				await fixture.query('INSERT INTO seed VALUES (1, $1, $2)', [
+					key1,
+					key2,
+				]);
+				const uuid = { type: 'uuid', dbType: 'pg_catalog.uuid' } as const;
+				const model = schema({
+					seed: { id, key: uuid, alt: uuid },
+					walk: { id, key: 'text', alt: 'text' },
+					audit: { id, key: 'text' },
+				}).model;
+				const adapter = createPgAdapter(fixture, { model });
+				const read = (from: string, fields: string[]): QueryIntent => ({
+					type: 'select',
+					from,
+					select: { type: 'fields', fields },
+				});
+				const observed = read('walk', ['id', 'key']);
+				// The permuted row has the second UUID in key only after the step.
+				const value = legacy ? `urn:uuid:${key1}` : key2;
+				const compiled = adapter.compile({
+					bindings: new Map([
+						['observed', observed],
+						['written', observed],
+					]),
+					mutationBindings: new Map([
+						[
+							'written',
+							{
+								type: 'insert_from',
+								table: 'audit',
+								source: 'observed',
+								sourceQuery: observed,
+								where: any('key', [value]),
+								returning: ['id'],
+							},
+						],
+					]),
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: [
+							{
+								kind: 'rawCte',
+								name: 'walk',
+								base: read('seed', anchor),
+								step: read('walk', step),
+								unionAll: false,
+							},
+						],
+						query: read('written', ['id']),
+					},
+				});
+				const expectedSql = (name: string, cast: string) =>
+					`WITH RECURSIVE ${name} AS (SELECT walk.id, walk.key FROM walk), written AS (INSERT INTO audit (id, key) SELECT ${name}.id AS id, ${name}.key AS key FROM ${name} WHERE ${name}.key = ANY (CAST($1 AS ${cast}[])) RETURNING audit.id AS id), walk AS (${terms}) SELECT written.id FROM written`;
+				expect.soft(compiled.parameters).toStrictEqual([[value]]);
+				expect
+					.soft(
+						legacy
+							? [
+									expectedSql('__dbsp_write_source_1', 'text'),
+									expectedSql('observed', 'text'),
+								]
+							: [expectedSql('__dbsp_write_source_1', 'pg_catalog.uuid')],
+					)
+					.toContain(compiled.sql);
+
+				// An application operator lets PostgreSQL evaluate the historical
+				// text[] parameter. UUID input conversion rejects this operator's URN.
+				const client = await fixture.connect();
+				try {
+					if (legacy) {
+						await client.query(`
+						CREATE SCHEMA nql_recursive_uuid_policy;
+						CREATE FUNCTION nql_recursive_uuid_policy.uuid_eq_urn(pg_catalog.uuid, pg_catalog.text) RETURNS boolean
+							LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT 'urn:uuid:' || $1::pg_catalog.text = $2 $$;
+						CREATE OPERATOR nql_recursive_uuid_policy.=
+							(LEFTARG = pg_catalog.uuid, RIGHTARG = pg_catalog.text, FUNCTION = nql_recursive_uuid_policy.uuid_eq_urn);
+						SET search_path TO nql_recursive_uuid_policy, pg_catalog
+					`);
+					}
+					await expect
+						.soft(client.query(compiled.sql, [...compiled.parameters]))
+						.resolves.toBeDefined();
+					expect(
+						(await client.query('SELECT id, key FROM audit ORDER BY id')).rows,
+					).toStrictEqual([{ id: 1, key: legacy ? key1 : key2 }]);
+				} finally {
+					try {
+						if (legacy) {
+							await client.query(
+								'RESET search_path; DROP SCHEMA IF EXISTS nql_recursive_uuid_policy CASCADE',
+							);
+						}
+					} finally {
+						client.release();
+					}
+				}
+			},
+		);
+
 		it('types the UUID output of a fallback with its own include CTE', async () => {
 			const plain = { id, key: 'text' } as const;
 			const definition = schema({

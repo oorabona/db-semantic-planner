@@ -1,5 +1,6 @@
 import {
 	and,
+	any,
 	createOrm,
 	eq,
 	gt,
@@ -58,6 +59,82 @@ describe('default filters on compiled NQL write sources', () => {
 			operator: 'eq',
 			value: { kind: 'param', value },
 		})),
+	});
+
+	it('bounds the cost of proving a UUID output through 19 CTEs with shared inputs', {
+		timeout: 15_000,
+	}, () => {
+		const fieldTypes = { id: 'integer', key: 'text' } as const;
+		const model = schema({
+			seed: {
+				...fieldTypes,
+				key: { type: 'uuid', dbType: 'pg_catalog.uuid' },
+			},
+			walk: fieldTypes,
+			audit: fieldTypes,
+		}).model;
+		const read = (from: string, fields: string[]): QueryIntent => ({
+			type: 'select',
+			from,
+			select: { type: 'fields', fields },
+		});
+		const observed = read('walk', ['id', 'key']);
+		const ctes = Array.from({ length: 19 }, (_, index) => {
+			const input = read(index === 0 ? 'seed' : `hop_${index - 1}`, [
+				'id',
+				'key',
+			]);
+			return {
+				kind: 'rawCte' as const,
+				name: index === 18 ? 'walk' : `hop_${index}`,
+				base: input,
+				step: input,
+				unionAll: false,
+			};
+		});
+		const write = {
+			type: 'insert_from',
+			table: 'audit',
+			source: 'observed',
+			sourceQuery: observed,
+			returning: ['id'],
+		} satisfies NonNullable<CompiledNqlQuery['mutation']>;
+		const bundle = (
+			mutation: typeof write & { where?: WhereIntent },
+		): CompiledNqlQuery => ({
+			bindings: new Map([
+				['observed', observed],
+				['written', observed],
+			]),
+			mutationBindings: new Map([['written', mutation]]),
+			cteQuery: { kind: 'cteQuery', ctes, query: read('written', ['id']) },
+		});
+		const uuid = '00000000-0000-0000-0000-000000000001';
+		const control = bundle(write);
+		const predicate = bundle({ ...write, where: any('key', [uuid]) });
+		const compiled = adapter.compile(predicate, { model });
+		expect(compiled.sql).toContain('ANY (CAST($1 AS pg_catalog.uuid[]))');
+		expect(compiled.parameters).toEqual([[uuid]]);
+		adapter.compile(control, { model });
+
+		const elapsed = (input: CompiledNqlQuery): number => {
+			const start = performance.now();
+			adapter.compile(input, { model });
+			return performance.now() - start;
+		};
+		const controlTimes: number[] = [];
+		const predicateTimes: number[] = [];
+		for (let sample = 0; sample < 5; sample++) {
+			controlTimes.push(elapsed(control));
+			predicateTimes.push(elapsed(predicate));
+		}
+		const median = (samples: number[]) => samples.sort((a, b) => a - b)[2]!;
+		const baseline = median(controlTimes);
+		const typed = median(predicateTimes);
+		expect(
+			typed,
+			`UUID predicate ${typed.toFixed(1)} ms, control ${baseline.toFixed(1)} ms`,
+		).toBeLessThan(Math.max(3 * baseline, 50));
 	});
 
 	it('preserves the original compile admission and diagnostics at the wire limit', {

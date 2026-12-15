@@ -169,6 +169,8 @@ export function typeRecursiveWriteSources(
 		throw new Error('Expected the assembled recursive NQL WITH.');
 	const withClause = ast.SelectStmt.withClause;
 	const rootCtes = cteOutputsInScope(withClause, new Map(), knownTypes);
+	const uuidProofs = new Map<CteOutputAuthority, Map<string, boolean>>();
+	const activeProofs = new Set<CteOutputAuthority>();
 	const physicalTables = new Map<string, string>();
 	for (const logical of deps.model.tables.keys()) {
 		const emitted = deps.declaredNames?.table(logical);
@@ -195,46 +197,77 @@ export function typeRecursiveWriteSources(
 	function projectedUuid(
 		definition: CteOutputAuthority,
 		output: string,
-		visited: Set<CteOutputAuthority>,
-	): boolean {
+	): boolean | undefined {
 		if (definition.knownUuidOutputs !== undefined)
 			return definition.knownUuidOutputs.has(output);
-		if (visited.has(definition)) return false;
+		const cached = uuidProofs.get(definition)?.get(output);
+		if (cached !== undefined) return cached;
+		if (activeProofs.has(definition)) return undefined;
+		activeProofs.add(definition);
+		let proved: boolean | undefined;
+		try {
+			proved = proveProjectedUuid(definition, output);
+		} finally {
+			activeProofs.delete(definition);
+		}
+		// A cycle encountered on the current path is not a completed proof.
+		if (proved !== undefined) {
+			let outputs = uuidProofs.get(definition);
+			if (outputs === undefined) {
+				outputs = new Map();
+				uuidProofs.set(definition, outputs);
+			}
+			outputs.set(output, proved);
+		}
+		return proved;
+	}
+
+	function proveProjectedUuid(
+		definition: CteOutputAuthority,
+		output: string,
+	): boolean | undefined {
 		const body = definition.cte.ctequery;
 		if (body === undefined || !('SelectStmt' in body)) return false;
 		const select = body.SelectStmt;
 		if (definition.cte.aliascolnames?.length) return false;
 		const inputs = cteOutputsInScope(select.withClause, definition.inputs);
-		const path = new Set(visited).add(definition);
 		if (select.larg === undefined)
-			return columnIsUuid(projectedColumn(select, output, true), inputs, path);
+			return columnIsUuid(projectedColumn(select, output, true), inputs);
 		if (select.op !== 'SETOP_UNION' || select.rarg === undefined) return false;
-		// Prove the same output position in both terms. A direct self-reference
-		// can forward the anchor's type only for this already proven output.
-		const anchor = projectedColumn(select.larg, output, false);
-		if (
-			!anchor ||
-			!columnIsUuid(
-				anchor,
-				cteOutputsInScope(select.larg.withClause, inputs),
-				path,
-			)
-		)
-			return false;
+		// A wildcard leaves the output positions unknown. For explicit lists,
+		// prove the two expressions at the same position.
+		const anchorSelect = select.larg;
+		const anchor = projectedColumn(anchorSelect, output, false);
+		if (!anchor) return false;
+		const anchorInputs = cteOutputsInScope(anchorSelect.withClause, inputs);
+		const anchorUuid = columnIsUuid(anchor, anchorInputs);
+		if (anchorUuid !== true) return anchorUuid;
 		return columnIsUuid(
 			projectedColumn(select.rarg, anchor.index, false),
 			cteOutputsInScope(select.rarg.withClause, inputs),
-			path,
-			{ definition, output },
+			{
+				definition,
+				// A recursive reference reads the anchor's named output,
+				// even when the step projects it at a different position.
+				columnIsUuid: (name) =>
+					name === output
+						? true
+						: columnIsUuid(
+								projectedColumn(anchorSelect, name, false),
+								anchorInputs,
+							),
+			},
 		);
 	}
 
 	function columnIsUuid(
 		projection: ProjectedColumn | undefined,
 		inputs: ReadonlyMap<string, CteOutputAuthority>,
-		visited: Set<CteOutputAuthority>,
-		relay?: { definition: CteOutputAuthority; output: string },
-	): boolean {
+		relay?: {
+			definition: CteOutputAuthority;
+			columnIsUuid(name: string): boolean | undefined;
+		},
+	): boolean | undefined {
 		if (!projection) return false;
 		const { range, column } = projection;
 		const input =
@@ -242,8 +275,8 @@ export function typeRecursiveWriteSources(
 				? inputs.get(range.relname)
 				: undefined;
 		if (input === undefined) return physicalUuid(range, column);
-		if (input === relay?.definition && column === relay.output) return true;
-		return projectedUuid(input, column, visited);
+		if (input === relay?.definition) return relay.columnIsUuid(column);
+		return projectedUuid(input, column);
 	}
 
 	function typeWhere(
@@ -268,7 +301,7 @@ export function typeRecursiveWriteSources(
 					...(source !== undefined &&
 						column !== undefined &&
 						number !== undefined &&
-						projectedUuid(source, column, new Set()) && {
+						projectedUuid(source, column) === true && {
 							rexpr: createTypeCastParamRef(number, 'pg_catalog.uuid', true),
 						}),
 				},
