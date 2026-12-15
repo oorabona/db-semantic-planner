@@ -7,6 +7,7 @@
  */
 
 import type { CoalesceExpr, Node } from '@pgsql/types';
+import { guardInferredArrayValue } from '../../column-array-null-guard.js';
 import { unwrapParamIntent } from '../../param-intent.js';
 import type {
 	CompilerContext,
@@ -15,7 +16,7 @@ import type {
 	ExpressionCompilerContext,
 	ExpressionHandler,
 } from '../types.js';
-import { expressionColumnRef } from '../types.js';
+import { expressionColumnRef, expressionNativeArrayType } from '../types.js';
 import { bindParameter } from './param-value.js';
 
 /**
@@ -89,6 +90,34 @@ export const coalesceHandler: ExpressionHandler = {
 		// Add default value if present
 		if (defaultValue !== undefined) {
 			argNodes.push(buildValueNode(defaultValue, ctx, state));
+		}
+		const nativeType = [column, ...(args ?? []), defaultValue]
+			.map((value) => {
+				const name =
+					typeof value === 'string'
+						? value
+						: value &&
+								typeof value === 'object' &&
+								'column' in value &&
+								typeof value.column === 'string'
+							? value.column
+							: undefined;
+				return name === undefined
+					? undefined
+					: expressionNativeArrayType(name, ctx);
+			})
+			.find((type) => type !== undefined);
+		if (nativeType !== undefined) {
+			for (let index = 0; index < argNodes.length; index++) {
+				const node = argNodes[index]!;
+				if (!('ParamRef' in node)) continue;
+				argNodes[index] = guardInferredArrayValue(
+					state.parameters[node.ParamRef.number! - 1],
+					node,
+					nativeType,
+					'coalesce',
+				);
+			}
 		}
 
 		if (argNodes.length === 0) {

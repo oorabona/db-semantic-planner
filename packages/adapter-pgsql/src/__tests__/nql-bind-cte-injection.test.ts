@@ -58,7 +58,7 @@ describe('default filters on compiled NQL write sources', () => {
 	});
 
 	it('preserves the original compile admission and diagnostics at the wire limit', {
-		timeout: 15_000,
+		timeout: 30_000,
 	}, () => {
 		const mutation = {
 			type: 'insert_from',

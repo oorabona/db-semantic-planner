@@ -139,6 +139,12 @@ export interface CompiledColumnMetadata {
 export interface CompiledQuery<T = unknown> {
 	readonly [compiledQueryBrand]: true;
 	readonly sql: string;
+	/**
+	 * Parameters exposed for inspection. PostgreSQL adapter compilation captures
+	 * its execution values when it creates this query; editing this list or its
+	 * nested arrays does not change a later execute() or stream() call. Compile
+	 * again to send different values.
+	 */
 	readonly parameters: readonly unknown[];
 	readonly columnMetadata?: ReadonlyMap<string, CompiledColumnMetadata>;
 	/**

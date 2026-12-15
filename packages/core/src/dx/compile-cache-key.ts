@@ -185,7 +185,7 @@ export function readShape(
 				if (!oversized) values.push(node.value);
 				break;
 			}
-			case 'any':
+			case 'any': {
 				fields(node, ['kind', 'field', 'values']);
 				add('a');
 				field(node.field);
@@ -203,9 +203,20 @@ export function readShape(
 					},
 					false,
 				);
+				// Only the guard's null-position SQL shape distinguishes ANY keys.
+				// A null-free array and a sparse array reuse across different lengths.
+				const anyValues = node.values as unknown[];
+				const nulls: number[] = [];
+				for (let index = 0; index < anyValues.length; index++)
+					if (anyValues[index] === null || anyValues[index] === undefined)
+						nulls.push(index + 1);
+				const sparse = nulls.length <= (anyValues.length >= 32_768 ? 128 : 1);
+				add(sparse ? 's' : `d${anyValues.length}:`);
+				for (const index of nulls) add(`${index},`);
 				if (!oversized) values.push(node.values);
 				any = true;
 				break;
+			}
 			default:
 				throw construct;
 		}
@@ -368,7 +379,13 @@ export function makeReadTemplate(intent: QueryIntent): {
 				(kind === 'comparison' && key === 'value') ||
 				(kind === 'any' && key === 'values')
 			) {
-				const token = Object.freeze(kind === 'any' ? [] : {});
+				const token = Object.freeze(
+					kind === 'any'
+						? (descriptor.value as unknown[]).map((entry) =>
+								entry === null || entry === undefined ? null : 'template',
+							)
+						: {},
+				);
 				slots.push(token);
 				Object.defineProperty(target, key, { ...descriptor, value: token });
 			} else {

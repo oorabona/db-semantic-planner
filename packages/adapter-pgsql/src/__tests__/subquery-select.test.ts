@@ -2618,6 +2618,8 @@ describe('a body on a query-local source is planned like a body on a table (#104
 		}
 	};
 	const recent = () => o.withCte('recent').fromUnnest({ id: [1, 2] });
+	const nullableUnnest = (name: string, column: string) =>
+		`WITH ${name} AS (SELECT t.${column} AS ${column} FROM unnest(CAST($1 AS int4[])) AS t(${column}) WHERE CASE WHEN NOT ((CAST($1 AS int4[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('fromUnnest ${name}: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS int4[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END)`;
 	const nullablePosts = () =>
 		o.withCte('posts').fromUnnest({ authorId: [1, null] });
 	const leaf = () => inSubquery('id', subquery('posts').select('authorId'));
@@ -2667,7 +2669,7 @@ describe('a body on a query-local source is planned like a body on a table (#104
 					)
 					.dump(),
 			{
-				sql: 'WITH users AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT (SELECT count(*) FROM users WHERE NOT (users.id = ANY (SELECT posts_subq_0."authorId" FROM posts AS posts_subq_0))) AS n FROM posts',
+				sql: `${nullableUnnest('users', 'id')} SELECT (SELECT count(*) FROM users WHERE NOT (users.id = ANY (SELECT posts_subq_0."authorId" FROM posts AS posts_subq_0))) AS n FROM posts`,
 				params: [[1, null]],
 			},
 		],
@@ -2704,7 +2706,7 @@ describe('a body on a query-local source is planned like a body on a table (#104
 					)
 					.dump(),
 			{
-				sql: 'WITH posts AS (SELECT t."authorId" AS "authorId" FROM unnest(CAST($1 AS int4[])) AS t("authorId")) SELECT (SELECT (SELECT count(*) FROM users AS users_1 WHERE NOT (users_1.id = ANY (SELECT posts_subq_0."authorId" FROM posts AS posts_subq_0))) AS k FROM posts LIMIT 1) AS v FROM users',
+				sql: `${nullableUnnest('posts', '"authorId"')} SELECT (SELECT (SELECT count(*) FROM users AS users_1 WHERE NOT (users_1.id = ANY (SELECT posts_subq_0."authorId" FROM posts AS posts_subq_0))) AS k FROM posts LIMIT 1) AS v FROM users`,
 				params: [[1, null]],
 			},
 		],
@@ -2715,7 +2717,7 @@ describe('a body on a query-local source is planned like a body on a table (#104
 					.query(o.select('users').where(not(leaf())))
 					.dump(),
 			{
-				sql: 'WITH posts AS (SELECT t."authorId" AS "authorId" FROM unnest(CAST($1 AS int4[])) AS t("authorId")) SELECT users.* FROM users WHERE NOT (users.id = ANY (SELECT posts_subq_0."authorId" FROM posts AS posts_subq_0))',
+				sql: `${nullableUnnest('posts', '"authorId"')} SELECT users.* FROM users WHERE NOT (users.id = ANY (SELECT posts_subq_0."authorId" FROM posts AS posts_subq_0))`,
 				params: [[1, null]],
 			},
 		],
@@ -2741,7 +2743,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					)
 					.dump(),
 			{
-				sql: 'WITH posts AS (SELECT t."authorId" AS "authorId" FROM unnest(CAST($1 AS int4[])) AS t("authorId")) SELECT users.* FROM users WHERE NOT (users.id = ANY (SELECT posts_subq_0."authorId" FROM posts AS posts_subq_0))',
+				sql: `${nullableUnnest('posts', '"authorId"')} SELECT users.* FROM users WHERE NOT (users.id = ANY (SELECT posts_subq_0."authorId" FROM posts AS posts_subq_0))`,
 				params: [[1, null]],
 			},
 		],
@@ -2756,7 +2758,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					)
 					.dump(),
 			{
-				sql: 'WITH posts AS (SELECT t."authorId" AS "authorId" FROM unnest(CAST($1 AS int4[])) AS t("authorId")) SELECT users.* FROM users WHERE NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0."authorId")))',
+				sql: `${nullableUnnest('posts', '"authorId"')} SELECT users.* FROM users WHERE NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0."authorId")))`,
 				params: [[1, null]],
 			},
 		],

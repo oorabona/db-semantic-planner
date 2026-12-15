@@ -11,7 +11,9 @@ import { runInNewContext } from 'node:vm';
 import {
 	and,
 	any,
+	array,
 	batchValues,
+	cast,
 	createHookManager,
 	createOrm,
 	ExpressionRef,
@@ -26,7 +28,11 @@ import {
 	not,
 	op,
 	outerRef,
+	POSTGRESQL_CAPABILITIES,
 	param,
+	plan as planQuery,
+	rangeContains,
+	rangeOverlaps,
 	raw,
 	rawExists,
 	sql as rawSql,
@@ -104,6 +110,1672 @@ const db = schema({
 		title: { type: 'text', nullable: true },
 		score: { type: 'integer', nullable: true },
 	},
+});
+
+describe('known native array parameters (#1338)', () => {
+	it('uses the physical array type when search_path shadows a shape-only enum', async () => {
+		const client = await (await getTestPool()).connect();
+		const physical = 'array_guard_1338_physical';
+		const shadow = 'array_guard_1338_shadow';
+		const writer = 'array_guard_1338_writer';
+		try {
+			await client.query(
+				`CREATE SCHEMA ${physical}; CREATE SCHEMA ${shadow}; CREATE TYPE ${physical}.color AS ENUM ('red','blue'); CREATE TYPE ${shadow}.color AS ENUM ('wrong'); CREATE TYPE ${shadow}.text AS ENUM ('wrong'); CREATE TABLE ${physical}.records (id integer PRIMARY KEY, tags ${physical}.color[], native pg_catalog.text[]); INSERT INTO ${physical}.records VALUES (1, ARRAY['red','blue']::${physical}.color[], ARRAY['red','blue']); SET search_path TO ${shadow}, pg_catalog`,
+			);
+			const model = schema({
+				records: {
+					id: { type: 'integer', primaryKey: true },
+					tags: { type: 'text', dbType: 'color[]' },
+					native: { type: 'text', dbType: 'pg_catalog.text[]' },
+				},
+			});
+			const db = createOrm({
+				schema: model,
+				adapter: createPgAdapter(client, {
+					borrowedClient: true,
+					model: model.model,
+					schemaName: physical,
+				}),
+			}).withSchema(physical);
+			const stored = () =>
+				client.query(
+					`SELECT array_to_json(tags)::pg_catalog.text AS text, tags[2] IS NULL AS is_null, native::pg_catalog.text AS native, native[2] IS NULL AS native_null FROM ${physical}.records WHERE id = 1`,
+				);
+			for (const setting of ['on', 'off'] as const) {
+				await client.query(`SET array_nulls = ${setting}`);
+				const update = db
+					.update('records')
+					.where(eq('id', 1))
+					.set({ tags: ['red', null] });
+				const nativeUpdate = db
+					.update('records')
+					.where(eq('id', 1))
+					.set({ native: ['red', null] });
+				expect([update.dump().sql, update.dump().parameters]).toStrictEqual([
+					`UPDATE ${physical}.records SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::${physical}.records).tags, $1)) SELECT CASE WHEN CASE WHEN NOT (($1)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END) WHERE records.id = $2`,
+					[['red', null], 1],
+				]);
+				expect([
+					nativeUpdate.dump().sql,
+					nativeUpdate.dump().parameters,
+				]).toStrictEqual([
+					`UPDATE ${physical}.records SET native = CASE WHEN CASE WHEN NOT ((CAST($1 AS pg_catalog.text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_catalog.text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS pg_catalog.text[]) ELSE NULL END WHERE records.id = $2`,
+					[['red', null], 1],
+				]);
+				if (setting === 'off') {
+					await expect(update.execute()).rejects.toMatchObject({
+						code: '22P02',
+					});
+					await expect(nativeUpdate.execute()).rejects.toMatchObject({
+						code: '22P02',
+					});
+					expect((await stored()).rows).toStrictEqual([
+						{
+							text: '["red","blue"]',
+							is_null: false,
+							native: '{red,blue}',
+							native_null: false,
+						},
+					]);
+				} else {
+					await update.execute();
+					await nativeUpdate.execute();
+					expect((await stored()).rows).toStrictEqual([
+						{
+							text: '["red",null]',
+							is_null: true,
+							native: '{red,NULL}',
+							native_null: true,
+						},
+					]);
+					await client.query(
+						`UPDATE ${physical}.records SET tags = ARRAY['red','blue']::${physical}.color[] WHERE id = 1`,
+					);
+					await client.query(
+						`UPDATE ${physical}.records SET native = ARRAY['red','blue'] WHERE id = 1`,
+					);
+				}
+			}
+			await client.query(
+				`CREATE ROLE ${writer}; GRANT USAGE ON SCHEMA ${physical} TO ${writer}; GRANT UPDATE(tags), SELECT(id) ON ${physical}.records TO ${writer}; SET ROLE ${writer}; SET array_nulls = on`,
+			);
+			await db
+				.update('records')
+				.where(eq('id', 1))
+				.set({ tags: ['red', null] })
+				.execute();
+			await client.query('RESET ROLE');
+			expect((await stored()).rows).toStrictEqual([
+				{
+					text: '["red",null]',
+					is_null: true,
+					native: '{red,blue}',
+					native_null: false,
+				},
+			]);
+		} finally {
+			await client.query(
+				`RESET ROLE; RESET array_nulls; RESET search_path; DROP SCHEMA IF EXISTS ${physical} CASCADE; DROP SCHEMA IF EXISTS ${shadow} CASCADE; DROP ROLE IF EXISTS ${writer}`,
+			);
+			client.release();
+		}
+	});
+
+	const arraySchema = schema({
+		array_parameter_1338: {
+			id: { type: 'integer', primaryKey: true },
+			label: 'text',
+			tags: { type: 'text', dbType: 'text[]' },
+		},
+	});
+	const anySql =
+		"SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE array_parameter_1338.label = ANY (CAST((SELECT CAST($1 AS text[]) WHERE CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('any: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS text[]))";
+	const cteSql =
+		"WITH src AS (SELECT t.label AS label FROM unnest(CAST($1 AS text[])) AS t(label) WHERE CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('fromUnnest src: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) SELECT src.* FROM src";
+	const setSql =
+		"UPDATE array_parameter_1338 SET tags = CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS text[]) ELSE NULL END WHERE array_parameter_1338.id = $2";
+	const inSql =
+		"SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE array_parameter_1338.label = ANY (COALESCE((WITH bound_array_type AS (SELECT array_parameter_1338.label = ANY ($1)) SELECT $1 WHERE CASE WHEN NOT (($1)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('inArray: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END), NULL)) ORDER BY array_parameter_1338.id ASC";
+	const notInSql =
+		"SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE NOT (array_parameter_1338.label = ANY (COALESCE((WITH bound_array_type AS (SELECT array_parameter_1338.label = ANY ($1)) SELECT $1 WHERE CASE WHEN NOT (($1)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('inArray: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END), NULL))) ORDER BY array_parameter_1338.id ASC";
+
+	it('keeps guarded array SQL private across prepared-statement saturation', async () => {
+		const connection = new Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+		});
+		const client = await connection.connect();
+		const sends = vi.spyOn(client, 'query');
+		try {
+			await client.query('SET array_nulls = off');
+			const adapter = createPgAdapter(client, {
+				borrowedClient: true,
+				preparedStatements: { maxStatements: 1 },
+				model: arraySchema.model,
+			});
+			const first = adapter.compileSelectExpression(
+				cast(param([null, 'secret_first']), 'text[]').intent,
+			);
+			const second = adapter.compileSelectExpression(
+				cast(param(['secret_second', null]), 'text[]').intent,
+			);
+			const firstSql =
+				"SELECT CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[1] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array cast: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS text[]) ELSE NULL END";
+			const secondSql =
+				"SELECT CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array cast: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS text[]) ELSE NULL END";
+			expect([first.sql, first.parameters]).toStrictEqual([
+				firstSql,
+				[[null, 'secret_first']],
+			]);
+			expect([second.sql, second.parameters]).toStrictEqual([
+				secondSql,
+				[['secret_second', null]],
+			]);
+			for (const compiled of [first, first, second]) {
+				try {
+					await adapter.execute(compiled);
+					throw new Error('expected 22P02');
+				} catch (error) {
+					expect(error).toMatchObject({ code: '22P02' });
+					expect(String(error)).not.toMatch(/secret_first|secret_second/);
+				}
+				expect(compiled.sql).not.toMatch(/secret_first|secret_second/);
+			}
+			expect(
+				sends.mock.calls.filter(
+					(call) =>
+						typeof call[0] === 'object' ||
+						(typeof call[0] === 'string' && call[0].startsWith('SELECT')),
+				),
+			).toStrictEqual([
+				[firstSql, [[null, 'secret_first']]],
+				[
+					{
+						name: expect.stringMatching(/^dbsp_ps_[0-9a-f]{32}$/),
+						text: firstSql,
+						values: [[null, 'secret_first']],
+					},
+				],
+				[secondSql, [['secret_second', null]]],
+			]);
+		} finally {
+			sends.mockRestore();
+			await client.query('RESET array_nulls');
+			client.release();
+			await connection.end();
+		}
+	});
+
+	it('keeps a stream bind private when onStart edits the published dump', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query(
+				"CREATE TEMP TABLE array_parameter_1338 (id integer PRIMARY KEY, label text); INSERT INTO array_parameter_1338 VALUES (1,'a'),(2,'b'),(3,'NULL'); SET array_nulls = off",
+			);
+			const adapter = createPgAdapter(client, {
+				borrowedClient: true,
+				managedTransactions: true,
+			});
+			const db = createOrm({ schema: arraySchema, adapter });
+			const receipts: unknown[] = [];
+			const query = db
+				.select('array_parameter_1338')
+				.columns(['id'])
+				.where(any('label', ['a', 'b']))
+				.orderBy('id');
+			expect([query.dump().sql, query.dump().params]).toStrictEqual([
+				'SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE array_parameter_1338.label = ANY (CAST($1 AS text[])) ORDER BY array_parameter_1338.id ASC',
+				[['a', 'b']],
+			]);
+			const rows: unknown[] = [];
+			for await (const row of query.stream({
+				onStart(dump) {
+					receipts.push([...((dump.params[0] as unknown[]) ?? [])]);
+					(dump.params[0] as unknown[])[1] = null;
+				},
+			}))
+				rows.push(row);
+			expect(receipts).toStrictEqual([['a', 'b']]);
+			expect(rows).toStrictEqual([{ id: 1 }, { id: 2 }]);
+		} finally {
+			await client.query(
+				'RESET array_nulls; DROP TABLE IF EXISTS pg_temp.array_parameter_1338',
+			);
+			client.release();
+		}
+	});
+
+	it('guards native JavaScript arrays rebound from an NQL read and write', async () => {
+		const pool = new Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+		});
+		const scope = 'array_guard_1338_nql_binding';
+		try {
+			await pool.query(
+				`CREATE SCHEMA ${scope}; CREATE TABLE ${scope}.records (id integer PRIMARY KEY, label text, tags text[]); INSERT INTO ${scope}.records VALUES (1, 'old', ARRAY['a',NULL])`,
+			);
+			const model = schema({
+				records: {
+					id: { type: 'integer', primaryKey: true },
+					label: 'text',
+					tags: { type: 'text', dbType: 'text[]' },
+				},
+			});
+			const db = createOrm({
+				schema: model,
+				adapter: createPgAdapter(pool, {
+					model: model.model,
+					schemaName: scope,
+				}),
+			}).withSchema(scope);
+			const instrumented = await pool.connect();
+			const sends = vi.spyOn(instrumented, 'query');
+			instrumented.release();
+			const fromRead = db.nql`records | select id, tags | bind saved
+update records set label = 'read' where id = 1 | select id | bind written
+saved | select id, tags`;
+			const fromWrite = db.nql`update records set label = 'write' where id = 1 | select id, tags | bind saved
+saved | select id, tags`;
+			const stored = () =>
+				pool.query(
+					`SELECT label, tags::text AS text, tags[2] IS NULL AS is_null FROM ${scope}.records WHERE id = 1`,
+				);
+			await pool.query('SET array_nulls = on');
+			expect(await fromRead.all()).toStrictEqual([
+				{ id: 1, tags: ['a', null] },
+			]);
+			expect((await stored()).rows).toStrictEqual([
+				{ label: 'read', text: '{a,NULL}', is_null: true },
+			]);
+			expect(await fromWrite.all()).toStrictEqual([
+				{ id: 1, tags: ['a', null] },
+			]);
+			expect((await stored()).rows).toStrictEqual([
+				{ label: 'write', text: '{a,NULL}', is_null: true },
+			]);
+			await pool.query(
+				`UPDATE ${scope}.records SET label = 'old'; SET array_nulls = off`,
+			);
+			await expect(fromRead.all()).rejects.toMatchObject({ code: '22P02' });
+			expect((await stored()).rows).toStrictEqual([
+				{ label: 'old', text: '{a,NULL}', is_null: true },
+			]);
+			await expect(fromWrite.all()).rejects.toMatchObject({ code: '22P02' });
+			expect((await stored()).rows).toStrictEqual([
+				{ label: 'old', text: '{a,NULL}', is_null: true },
+			]);
+			const reboundSql =
+				"WITH saved(id, tags) AS (SELECT NULL::integer AS id, NULL::text[] AS tags WHERE false UNION ALL VALUES (CAST($1 AS integer), CASE WHEN CASE WHEN NOT ((CAST($2 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('NQL binding saved.tags: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($2 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($2 AS text[]) ELSE NULL END)) SELECT saved.id, saved.tags FROM saved";
+			expect(
+				sends.mock.calls.filter(
+					(call) => typeof call[0] === 'string' && call[0].includes('saved'),
+				),
+			).toStrictEqual([
+				[reboundSql, [1, ['a', null]]],
+				[reboundSql, [1, ['a', null]]],
+				[reboundSql, [1, ['a', null]]],
+				[reboundSql, [1, ['a', null]]],
+			]);
+			sends.mockRestore();
+		} finally {
+			await pool.query(
+				`RESET array_nulls; DROP SCHEMA IF EXISTS ${scope} CASCADE`,
+			);
+			await pool.end();
+		}
+	});
+
+	it('uses known catalog and domain-element arrays while leaving scalar _text types alone', async () => {
+		const client = await (await getTestPool()).connect();
+		const scope = 'array_guard_1338_type_names';
+		try {
+			await client.query(
+				`CREATE SCHEMA ${scope}; CREATE DOMAIN ${scope}._text AS text; CREATE DOMAIN ${scope}.element_domain AS text; CREATE TABLE ${scope}.records (id integer PRIMARY KEY, native pg_catalog._text, element ${scope}.element_domain[], scalar ${scope}._text, shadow ${scope}._text); INSERT INTO ${scope}.records VALUES (1, ARRAY['old','saved'], ARRAY['old','saved'], 'old', 'old'); SET search_path TO ${scope}, pg_catalog`,
+			);
+			const model = schema({
+				records: {
+					id: { type: 'integer', primaryKey: true },
+					native: { type: 'text', dbType: 'pg_catalog._text' },
+					element: { type: 'text', dbType: `${scope}.element_domain[]` },
+					scalar: { type: 'text', dbType: `${scope}._text` },
+					shadow: { type: 'text', dbType: '_text' },
+				},
+			});
+			const db = createOrm({
+				schema: model,
+				adapter: createPgAdapter(client, { borrowedClient: true }),
+			}).withSchema(scope);
+			const stored = () =>
+				client.query(
+					`SELECT native::text AS native, native[2] IS NULL AS native_null, element::text AS element, element[2] IS NULL AS element_null, scalar::text AS scalar, shadow::text AS shadow FROM ${scope}.records WHERE id = 1`,
+				);
+			for (const setting of ['off', 'on'] as const) {
+				await client.query(`SET array_nulls = ${setting}`);
+				await db
+					.update('records')
+					.where(eq('id', 1))
+					.set({ scalar: ['a', null], shadow: ['a', null] })
+					.execute();
+				for (const column of ['native', 'element'] as const) {
+					const update = db
+						.update('records')
+						.where(eq('id', 1))
+						.set({ [column]: ['a', null, 'NULL'] });
+					const type =
+						column === 'native'
+							? 'pg_catalog._text'
+							: `${scope}.element_domain[]`;
+					expect([update.dump().sql, update.dump().parameters]).toStrictEqual([
+						`UPDATE ${scope}.records SET ${column} = CASE WHEN CASE WHEN NOT ((CAST($1 AS ${type}))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS ${type}))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS ${type}) ELSE NULL END WHERE records.id = $2`,
+						[['a', null, 'NULL'], 1],
+					]);
+					if (setting === 'off')
+						await expect(update.execute()).rejects.toMatchObject({
+							code: '22P02',
+						});
+					else await update.execute();
+				}
+				expect((await stored()).rows).toStrictEqual([
+					{
+						native: setting === 'off' ? '{old,saved}' : '{a,NULL,"NULL"}',
+						native_null: setting === 'on',
+						element: setting === 'off' ? '{old,saved}' : '{a,NULL,"NULL"}',
+						element_null: setting === 'on',
+						scalar: '{"a",NULL}',
+						shadow: '{"a",NULL}',
+					},
+				]);
+			}
+		} finally {
+			await client.query(
+				`RESET array_nulls; RESET search_path; DROP SCHEMA IF EXISTS ${scope} CASCADE`,
+			);
+			client.release();
+		}
+	});
+
+	it('checks the array value submitted by a beforeMutation handler', async () => {
+		const client = await (await getTestPool()).connect();
+		const sends = vi.spyOn(client, 'query');
+		try {
+			await client.query(
+				'CREATE TEMP TABLE array_parameter_1338 (id integer PRIMARY KEY, label text, tags text[])',
+			);
+			const receipts: string[] = [];
+			const hooks = createHookManager().beforeMutation(
+				<T>(ctx: MutationHookContext<T>) => {
+					receipts.push(ctx.operation);
+					return {
+						...ctx,
+						data: [{ id: 1, label: 'hooked', tags: ['a', null] }] as T[],
+					};
+				},
+			);
+			const db = createOrm({
+				schema: arraySchema,
+				adapter: createPgAdapter(client, { borrowedClient: true }),
+				hooks,
+			});
+			const insert = () =>
+				db
+					.insert('array_parameter_1338')
+					.values({ id: 1, label: 'input', tags: ['a', 'b'] });
+			for (const setting of ['off', 'on'] as const) {
+				await client.query(`SET array_nulls = ${setting}`);
+				if (setting === 'off') {
+					await expect(insert().execute()).rejects.toMatchObject({
+						code: '22P02',
+					});
+					expect(
+						(
+							await client.query(
+								'SELECT count(*)::int AS n FROM array_parameter_1338',
+							)
+						).rows,
+					).toStrictEqual([{ n: 0 }]);
+				} else {
+					await insert().execute();
+					expect(
+						(
+							await client.query(
+								'SELECT label, tags::text AS text, tags[2] IS NULL AS is_null FROM array_parameter_1338',
+							)
+						).rows,
+					).toStrictEqual([
+						{ label: 'hooked', text: '{a,NULL}', is_null: true },
+					]);
+				}
+			}
+			expect(receipts).toStrictEqual(['insert', 'insert']);
+			const guardedInsert =
+				"INSERT INTO array_parameter_1338 (id, label, tags) VALUES ($1, $2, CASE WHEN CASE WHEN NOT ((CAST($3 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($3 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($3 AS text[]) ELSE NULL END)";
+			expect(
+				sends.mock.calls.filter(
+					(call) =>
+						typeof call[0] === 'string' && call[0].startsWith('INSERT INTO'),
+				),
+			).toStrictEqual([
+				[guardedInsert, [1, 'hooked', ['a', null]]],
+				[guardedInsert, [1, 'hooked', ['a', null]]],
+			]);
+		} finally {
+			sends.mockRestore();
+			await client.query(
+				'RESET array_nulls; DROP TABLE IF EXISTS pg_temp.array_parameter_1338',
+			);
+			client.release();
+		}
+	});
+
+	it('captures a scalar write before a delayed pool acquisition', async () => {
+		const pool = new Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+		});
+		const scope = 'array_guard_1338_delayed';
+		let held: PoolClient | undefined;
+		try {
+			await pool.query(
+				`CREATE SCHEMA ${scope}; CREATE TABLE ${scope}.records (id integer PRIMARY KEY, tags text[]); INSERT INTO ${scope}.records VALUES (1, ARRAY['old','saved']); SET array_nulls = off`,
+			);
+			const model = schema({
+				records: {
+					id: { type: 'integer', primaryKey: true },
+					tags: { type: 'text', dbType: 'text[]' },
+				},
+			});
+			const db = createOrm({
+				schema: model,
+				adapter: createPgAdapter(pool, {
+					model: model.model,
+					schemaName: scope,
+				}),
+			}).withSchema(scope);
+			held = await pool.connect();
+			const input = ['a', 'b'];
+			const update = db
+				.update('records')
+				.where(eq('id', 1))
+				.set({ tags: input });
+			expect([update.dump().sql, update.dump().parameters]).toStrictEqual([
+				`UPDATE ${scope}.records SET tags = CAST($1 AS text[]) WHERE records.id = $2`,
+				[['a', 'b'], 1],
+			]);
+			const pending = update.execute();
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			expect(pool.waitingCount).toBe(1);
+			input[1] = null as never;
+			held.release();
+			held = undefined;
+			await pending;
+			expect(
+				(
+					await pool.query(
+						`SELECT tags::text AS text, tags[2] IS NULL AS is_null FROM ${scope}.records WHERE id = 1`,
+					)
+				).rows,
+			).toStrictEqual([{ text: '{a,b}', is_null: false }]);
+		} finally {
+			held?.release();
+			await pool.query(
+				`RESET array_nulls; DROP SCHEMA IF EXISTS ${scope} CASCADE`,
+			);
+			await pool.end();
+		}
+	});
+
+	it('retains the server text array rebind boundary tracked by #1391', async () => {
+		const pool = new Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+		});
+		const scope = 'array_guard_1338_rebind';
+		try {
+			await pool.query(
+				`CREATE SCHEMA ${scope}; CREATE DOMAIN ${scope}.text_element_1338 AS text; CREATE TABLE ${scope}.source_1338 (id integer PRIMARY KEY, tags ${scope}.text_element_1338[]); CREATE TABLE ${scope}.box_source_1338 (id integer PRIMARY KEY, boxes box[]); CREATE TABLE ${scope}.native_1338 (id integer PRIMARY KEY, tags text[]); INSERT INTO ${scope}.source_1338 VALUES (1, '[0:2]={a,NULL,"NULL"}'::${scope}.text_element_1338[]); INSERT INTO ${scope}.box_source_1338 VALUES (1, ARRAY[box '(1,1),(0,0)', NULL]); INSERT INTO ${scope}.native_1338 VALUES (1, ARRAY['old','saved'])`,
+			);
+			const model = schema({
+				source_1338: {
+					id: { type: 'integer', primaryKey: true },
+					tags: { type: 'text', dbType: `${scope}.text_element_1338[]` },
+				},
+				box_source_1338: {
+					id: { type: 'integer', primaryKey: true },
+					boxes: { type: 'text', dbType: 'box[]' },
+				},
+				native_1338: {
+					id: { type: 'integer', primaryKey: true },
+					tags: { type: 'text', dbType: 'text[]' },
+				},
+			});
+			const adapter = createPgAdapter(pool, {
+				model: model.model,
+				schemaName: scope,
+			});
+			const instrumented = await pool.connect();
+			const sends = vi.spyOn(instrumented, 'query');
+			instrumented.release();
+			const db = createOrm({ schema: model, adapter }).withSchema(scope);
+			const program = db.nql`source_1338 | select id, tags | bind saved
+update native_1338 set id = 1 where id = 1 | select id | bind written
+saved | select id, tags`;
+			const boxes = db.nql`box_source_1338 | select id, boxes | bind saved
+update native_1338 set id = 1 where id = 1 | select id | bind written
+saved | select id, boxes`;
+			expect([program.dump().sql, program.dump().params]).toStrictEqual([
+				'WITH saved(id, tags) AS (SELECT NULL::integer AS id, NULL::array_guard_1338_rebind.text_element_1338[] AS tags WHERE false) SELECT saved.id, saved.tags FROM saved',
+				[],
+			]);
+			expect([boxes.dump().sql, boxes.dump().params]).toStrictEqual([
+				'WITH saved(id, boxes) AS (SELECT NULL::integer AS id, NULL::box[] AS boxes WHERE false) SELECT saved.id, saved.boxes FROM saved',
+				[],
+			]);
+			for (const setting of ['on', 'off'] as const) {
+				await pool.query(`SET array_nulls = ${setting}`);
+				const rows = await program.all();
+				expect(rows).toStrictEqual([
+					{
+						id: 1,
+						tags:
+							setting === 'off'
+								? '[0:2]={a,"NULL","NULL"}'
+								: '[0:2]={a,NULL,"NULL"}',
+					},
+				]);
+				if (setting === 'off')
+					await expect(boxes.all()).rejects.toMatchObject({ code: '22P02' });
+				else
+					expect(await boxes.all()).toStrictEqual([
+						{ id: 1, boxes: '{(1,1),(0,0);NULL}' },
+					]);
+				if (setting === 'off') {
+					await expect(
+						db
+							.update('native_1338')
+							.where(eq('id', 1))
+							.set({ tags: ['a', null] })
+							.execute(),
+					).rejects.toMatchObject({ code: '22P02' });
+				}
+			}
+			const reboundTagsSql = `WITH saved(id, tags) AS (SELECT NULL::integer AS id, NULL::${scope}.text_element_1338[] AS tags WHERE false UNION ALL VALUES (CAST($1 AS integer), CAST($2 AS ${scope}.text_element_1338[]))) SELECT saved.id, saved.tags FROM saved`;
+			const reboundBoxesSql =
+				'WITH saved(id, boxes) AS (SELECT NULL::integer AS id, NULL::box[] AS boxes WHERE false UNION ALL VALUES (CAST($1 AS integer), CAST($2 AS box[]))) SELECT saved.id, saved.boxes FROM saved';
+			expect(
+				sends.mock.calls.filter(
+					(call) => typeof call[0] === 'string' && call[0].includes('saved'),
+				),
+			).toStrictEqual([
+				[reboundTagsSql, [1, '[0:2]={a,NULL,"NULL"}']],
+				[reboundBoxesSql, [1, '{(1,1),(0,0);NULL}']],
+				[reboundTagsSql, [1, '[0:2]={a,NULL,"NULL"}']],
+				[reboundBoxesSql, [1, '{(1,1),(0,0);NULL}']],
+			]);
+			sends.mockRestore();
+		} finally {
+			await pool.query(
+				`RESET array_nulls; DROP SCHEMA IF EXISTS ${scope} CASCADE`,
+			);
+			await pool.end();
+		}
+	});
+
+	it.each(['force_generic_plan', 'force_custom_plan'] as const)(
+		'keeps opaque array domains and scalar domains outside this fix with %s',
+		async (plan) => {
+			const client = await (await getTestPool()).connect();
+			const scope =
+				plan === 'force_generic_plan'
+					? 'array_guard_1338_generic'
+					: 'array_guard_1338_custom';
+			try {
+				await client.query(
+					`CREATE SCHEMA ${scope}; CREATE DOMAIN ${scope}.tags_domain AS text[]; CREATE DOMAIN ${scope}.scalar_domain AS text; CREATE TABLE ${scope}.records (id integer PRIMARY KEY, tags ${scope}.tags_domain, scalar ${scope}.scalar_domain, native text[]); INSERT INTO ${scope}.records VALUES (1, ARRAY['old','saved'], 'old', ARRAY['old','saved'])`,
+				);
+				await client.query(`SET plan_cache_mode = ${plan}`);
+				const adapter = createPgAdapter(client, {
+					borrowedClient: true,
+					preparedStatements: true,
+				});
+				const declared = createOrm({
+					schema: schema({
+						records: {
+							id: { type: 'integer', primaryKey: true },
+							tags: { type: 'text', dbType: `${scope}.tags_domain` },
+							scalar: { type: 'text', dbType: `${scope}.scalar_domain` },
+							native: { type: 'text', dbType: 'text[]' },
+						},
+					}),
+					adapter,
+				}).withSchema(scope);
+				const introspected = createOrm({
+					model: await adapter.introspect({
+						schema: scope,
+						include: ['records'],
+					}),
+					adapter,
+				}).withSchema(scope);
+				const stored = () =>
+					client.query(
+						`SELECT tags::text AS text, tags[2] IS NULL AS is_null, scalar::text AS scalar, native::text AS native, native[2] IS NULL AS native_null FROM ${scope}.records WHERE id = 1`,
+					);
+				for (const setting of ['off', 'on'] as const) {
+					await client.query(`SET array_nulls = ${setting}`);
+					for (const [index, db] of [declared, introspected].entries()) {
+						expect(
+							db
+								.update('records')
+								.where(eq('id', 1))
+								.set({ tags: ['a', null], scalar: ['a', null] })
+								.dump(),
+						).toMatchObject({
+							sql: `UPDATE ${scope}.records SET tags = $1,scalar = $2 WHERE records.id = ${index === 0 ? '$3' : 'CAST($3 AS int4)'}`,
+							parameters: [['a', null], ['a', null], 1],
+						});
+						await db
+							.update('records')
+							.where(eq('id', 1))
+							.set({ tags: ['a', null], scalar: ['a', null] })
+							.execute();
+						const nativeWrite = db
+							.update('records')
+							.where(eq('id', 1))
+							.set({ native: ['a', null] });
+						if (setting === 'off')
+							await expect(nativeWrite.execute()).rejects.toMatchObject({
+								code: '22P02',
+							});
+						else await nativeWrite.execute();
+						expect((await stored()).rows).toStrictEqual([
+							{
+								text: setting === 'off' ? '{a,"NULL"}' : '{a,NULL}',
+								is_null: setting === 'on',
+								scalar: '{"a",NULL}',
+								native: setting === 'off' ? '{old,saved}' : '{a,NULL}',
+								native_null: setting === 'on',
+							},
+						]);
+					}
+				}
+			} finally {
+				await client.query(
+					`RESET array_nulls; RESET plan_cache_mode; DROP SCHEMA IF EXISTS ${scope} CASCADE`,
+				);
+				client.release();
+			}
+		},
+	);
+
+	it.each(['force_generic_plan', 'force_custom_plan'] as const)(
+		'guards INSERT and UPSERT values with %s named plans',
+		async (plan) => {
+			const client = await (await getTestPool()).connect();
+			try {
+				await client.query(
+					'CREATE TEMP TABLE array_parameter_1338 (id integer PRIMARY KEY, label text, tags text[])',
+				);
+				await client.query(
+					"INSERT INTO array_parameter_1338 VALUES (1,'old',ARRAY['saved',NULL])",
+				);
+				await client.query(`SET plan_cache_mode = ${plan}`);
+				const db = createOrm({
+					schema: arraySchema,
+					adapter: createPgAdapter(client, {
+						borrowedClient: true,
+						preparedStatements: true,
+					}),
+				});
+				const insert = db
+					.insert('array_parameter_1338')
+					.values({ id: 2, label: 'new', tags: ['a', null] });
+				const upsert = db
+					.upsert('array_parameter_1338')
+					.values({ id: 1, label: 'changed', tags: ['a', null] })
+					.onConflict(['id'])
+					.doUpdate();
+				const guardedTags =
+					"CASE WHEN CASE WHEN NOT ((CAST($3 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($3 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($3 AS text[]) ELSE NULL END";
+				expect([insert.dump().sql, insert.dump().parameters]).toStrictEqual([
+					`INSERT INTO array_parameter_1338 (id, label, tags) VALUES ($1, $2, ${guardedTags})`,
+					[2, 'new', ['a', null]],
+				]);
+				expect([upsert.dump().sql, upsert.dump().parameters]).toStrictEqual([
+					`INSERT INTO array_parameter_1338 (id, label, tags) VALUES ($1, $2, ${guardedTags}) ON CONFLICT (id) DO UPDATE SET label = excluded.label, tags = excluded.tags`,
+					[1, 'changed', ['a', null]],
+				]);
+				const saved = () =>
+					client.query(
+						'SELECT id, label, tags::text AS text, tags[2] IS NULL AS is_null FROM array_parameter_1338 ORDER BY id',
+					);
+				for (const setting of ['off', 'on'] as const) {
+					await client.query(`SET array_nulls = ${setting}`);
+					if (setting === 'off') {
+						await expect(insert.execute()).rejects.toMatchObject({
+							code: '22P02',
+						});
+						await expect(upsert.execute()).rejects.toMatchObject({
+							code: '22P02',
+						});
+						expect((await saved()).rows).toStrictEqual([
+							{ id: 1, label: 'old', text: '{saved,NULL}', is_null: true },
+						]);
+					} else {
+						await insert.execute();
+						await upsert.execute();
+						expect((await saved()).rows).toStrictEqual([
+							{ id: 1, label: 'changed', text: '{a,NULL}', is_null: true },
+							{ id: 2, label: 'new', text: '{a,NULL}', is_null: true },
+						]);
+					}
+				}
+			} finally {
+				await client.query(
+					'RESET array_nulls; RESET plan_cache_mode; DROP TABLE IF EXISTS pg_temp.array_parameter_1338',
+				);
+				client.release();
+			}
+		},
+	);
+
+	it.each(['force_generic_plan', 'force_custom_plan'] as const)(
+		'guards authored conflict SET and preserves array assignment coercion with %s',
+		async (plan) => {
+			const client = await (await getTestPool()).connect();
+			try {
+				await client.query(
+					'CREATE TEMP TABLE array_parameter_1338 (id integer PRIMARY KEY, label text, tags varchar(3)[])',
+				);
+				await client.query(
+					"INSERT INTO array_parameter_1338 VALUES (1,'old',ARRAY['old','sav'])",
+				);
+				await client.query(`SET plan_cache_mode = ${plan}`);
+				const model = schema({
+					array_parameter_1338: {
+						id: { type: 'integer', primaryKey: true },
+						label: 'text',
+						tags: { type: 'text', dbType: 'varchar(3)[]' },
+					},
+				});
+				const db = createOrm({
+					schema: model,
+					adapter: createPgAdapter(client, {
+						borrowedClient: true,
+						preparedStatements: true,
+					}),
+				});
+				const guarded = db
+					.upsert('array_parameter_1338')
+					.values({ id: 1, label: 'candidate', tags: ['new', 'old'] })
+					.onConflict(['id'])
+					.doUpdate({ tags: ['foo', null] });
+				const skipped = db
+					.upsert('array_parameter_1338')
+					.values({ id: 1, label: 'candidate', tags: ['new', 'old'] })
+					.onConflict(['id'])
+					.doUpdate({ tags: ['foo', null] }, eq('label', 'nobody'));
+				const tooLong = db
+					.update('array_parameter_1338')
+					.where(eq('id', 1))
+					.set({ tags: ['four', 'ok'] });
+				const guardedSet =
+					"CASE WHEN CASE WHEN NOT ((CAST($4 AS varchar[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($4 AS varchar[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($4 AS varchar[]) ELSE NULL END";
+				expect([guarded.dump().sql, guarded.dump().parameters]).toStrictEqual([
+					`INSERT INTO array_parameter_1338 (id, label, tags) VALUES ($1, $2, CAST($3 AS varchar[])) ON CONFLICT (id) DO UPDATE SET tags = ${guardedSet}`,
+					[1, 'candidate', ['new', 'old'], ['foo', null]],
+				]);
+				expect([skipped.dump().sql, skipped.dump().parameters]).toStrictEqual([
+					`INSERT INTO array_parameter_1338 (id, label, tags) VALUES ($1, $2, CAST($3 AS varchar[])) ON CONFLICT (id) DO UPDATE SET tags = ${guardedSet} WHERE array_parameter_1338.label = $5`,
+					[1, 'candidate', ['new', 'old'], ['foo', null], 'nobody'],
+				]);
+				expect([tooLong.dump().sql, tooLong.dump().parameters]).toStrictEqual([
+					'UPDATE array_parameter_1338 SET tags = CAST($1 AS varchar[]) WHERE array_parameter_1338.id = $2',
+					[['four', 'ok'], 1],
+				]);
+				const stored = () =>
+					client.query(
+						'SELECT label, tags::text AS text, tags[2] IS NULL AS is_null FROM array_parameter_1338 WHERE id = 1',
+					);
+				for (const setting of ['off', 'on'] as const) {
+					await client.query(`SET array_nulls = ${setting}`);
+					if (setting === 'off') {
+						await skipped.execute();
+						expect((await stored()).rows).toStrictEqual([
+							{ label: 'old', text: '{old,sav}', is_null: false },
+						]);
+						await expect(guarded.execute()).rejects.toMatchObject({
+							code: '22P02',
+						});
+						expect((await stored()).rows).toStrictEqual([
+							{ label: 'old', text: '{old,sav}', is_null: false },
+						]);
+					} else {
+						await guarded.execute();
+						expect((await stored()).rows).toStrictEqual([
+							{ label: 'old', text: '{foo,NULL}', is_null: true },
+						]);
+						await expect(tooLong.execute()).rejects.toMatchObject({
+							code: '22001',
+						});
+						expect((await stored()).rows).toStrictEqual([
+							{ label: 'old', text: '{foo,NULL}', is_null: true },
+						]);
+					}
+				}
+			} finally {
+				await client.query(
+					'RESET array_nulls; RESET plan_cache_mode; DROP TABLE IF EXISTS pg_temp.array_parameter_1338',
+				);
+				client.release();
+			}
+		},
+	);
+
+	it.each(['force_generic_plan', 'force_custom_plan'] as const)(
+		'keeps null elements and atomic writes with %s named plans',
+		async (plan) => {
+			const client = await (await getTestPool()).connect();
+			try {
+				await client.query(`CREATE TEMP TABLE array_parameter_1338 (
+					id integer PRIMARY KEY, label text, tags text[]
+				)`);
+				await client.query(
+					"INSERT INTO array_parameter_1338 VALUES (1, 'a', ARRAY['initial','second']), (2, 'NULL', ARRAY['initial','second'])",
+				);
+				await client.query(
+					'CREATE INDEX array_parameter_1338_label_idx ON array_parameter_1338(label)',
+				);
+				await client.query(`SET plan_cache_mode = ${plan}`);
+				const db = createOrm({
+					schema: arraySchema,
+					adapter: createPgAdapter(client, {
+						borrowedClient: true,
+						preparedStatements: true,
+					}),
+				});
+				const membership = db
+					.select('array_parameter_1338')
+					.columns(['id'])
+					.where(any('label', ['a', null]));
+				const pruned = db
+					.select('array_parameter_1338')
+					.columns(['id'])
+					.where(any('label', ['a', null]))
+					.limit(0);
+				const inclusion = db
+					.select('array_parameter_1338')
+					.columns(['id'])
+					.where(inArray('label', ['a', null]))
+					.orderBy('id');
+				const exclusion = db
+					.select('array_parameter_1338')
+					.columns(['id'])
+					.where(not(inArray('label', ['a', null])))
+					.orderBy('id');
+				const source = db
+					.withCte('src')
+					.fromUnnest({ label: ['a', null, 'NULL'] })
+					.query((query) => query.select('src'));
+				const unusedSource = db
+					.withCte('src')
+					.fromUnnest({ label: ['a', null, 'NULL'] })
+					.query((query) =>
+						query
+							.select('array_parameter_1338')
+							.columns(['id'])
+							.where(eq('id', 1)),
+					);
+				const update = db
+					.update('array_parameter_1338')
+					.where(eq('id', 1))
+					.set({ tags: ['a', null] });
+				expect(membership.dump()).toMatchObject({
+					sql: anySql,
+					params: [['a', null]],
+				});
+				expect([pruned.dump().sql, pruned.dump().params]).toStrictEqual([
+					`${anySql} LIMIT 0`,
+					[['a', null]],
+				]);
+				expect(inclusion.dump()).toMatchObject({
+					sql: inSql,
+					params: [['a', null]],
+				});
+				expect(exclusion.dump()).toMatchObject({
+					sql: notInSql,
+					params: [['a', null]],
+				});
+				expect(source.dump()).toMatchObject({
+					sql: cteSql,
+					params: [['a', null, 'NULL']],
+				});
+				expect([
+					unusedSource.dump().sql,
+					unusedSource.dump().params,
+				]).toStrictEqual([
+					"WITH src AS (SELECT t.label AS label FROM unnest(CAST($1 AS text[])) AS t(label) WHERE CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('fromUnnest src: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE array_parameter_1338.id = $2",
+					[['a', null, 'NULL'], 1],
+				]);
+				expect(update.dump()).toMatchObject({
+					sql: setSql,
+					parameters: [['a', null], 1],
+				});
+				await client.query('SET enable_seqscan = off');
+				const indexedPlan = await client.query({
+					text: `EXPLAIN ${anySql}`,
+					values: [['a', null]],
+				});
+				expect(
+					indexedPlan.rows.map((row) => row['QUERY PLAN']).join('\n'),
+				).toMatch(/Index Cond: \(label = ANY/);
+				await client.query('RESET enable_seqscan');
+				const stored = () =>
+					client.query(
+						'SELECT tags::text AS text, tags[2] IS NULL AS is_null FROM array_parameter_1338 WHERE id = 1',
+					);
+				for (const setting of ['on', 'off'] as const) {
+					await client.query(`SET array_nulls = ${setting}`);
+					expect(await pruned.all()).toStrictEqual([]);
+					expect(await unusedSource.all()).toStrictEqual([{ id: 1 }]);
+					if (setting === 'off') {
+						await expect(membership.all()).rejects.toMatchObject({
+							code: '22P02',
+						});
+						await expect(inclusion.all()).rejects.toMatchObject({
+							code: '22P02',
+						});
+						await expect(exclusion.all()).rejects.toMatchObject({
+							code: '22P02',
+						});
+						await expect(source.all()).rejects.toMatchObject({ code: '22P02' });
+						await expect(update.execute()).rejects.toMatchObject({
+							code: '22P02',
+						});
+						expect((await stored()).rows).toStrictEqual([
+							{ text: '{a,NULL}', is_null: true },
+						]);
+					} else {
+						expect(await membership.all()).toStrictEqual([{ id: 1 }]);
+						expect(await inclusion.all()).toStrictEqual([{ id: 1 }]);
+						expect(await exclusion.all()).toStrictEqual([]);
+						expect(await source.all()).toStrictEqual([
+							{ label: 'a' },
+							{ label: null },
+							{ label: 'NULL' },
+						]);
+						await update.execute();
+						expect((await stored()).rows).toStrictEqual([
+							{ text: '{a,NULL}', is_null: true },
+						]);
+					}
+					expect((await client.query('SHOW array_nulls')).rows).toStrictEqual([
+						{ array_nulls: setting },
+					]);
+				}
+			} finally {
+				await client.query(
+					'RESET array_nulls; RESET plan_cache_mode; RESET enable_seqscan; DROP TABLE IF EXISTS pg_temp.array_parameter_1338',
+				);
+				client.release();
+			}
+		},
+	);
+
+	it.each(['force_generic_plan', 'force_custom_plan'] as const)(
+		'checks inferred NQL expression arrays with %s named plans',
+		async (plan) => {
+			const client = await (await getTestPool()).connect();
+			try {
+				await client.query(
+					'CREATE TEMP TABLE array_parameter_1338 (id integer PRIMARY KEY, tags text[])',
+				);
+				await client.query(
+					"INSERT INTO array_parameter_1338 VALUES (1,NULL),(2,ARRAY['saved',NULL])",
+				);
+				await client.query(`SET plan_cache_mode = ${plan}`);
+				const adapter = createPgAdapter(client, {
+					borrowedClient: true,
+					preparedStatements: true,
+				});
+				const model = schema({
+					array_parameter_1338: {
+						id: { type: 'integer', primaryKey: true },
+						tags: { type: 'text', dbType: 'text[]', nullable: true },
+					},
+				});
+				const compile = (source: string) => {
+					const parsed = compileNql(source, model.model, undefined, {
+						params: { fallback: ['a', null] },
+					});
+					if (!parsed.success || !parsed.ast)
+						throw new Error(JSON.stringify(parsed.errors));
+					return adapter.compile(parsed.ast, { model: model.model });
+				};
+				const check = (param: number, label: string) =>
+					`CASE WHEN CASE WHEN NOT ((CAST($${param} AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('${label}: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($${param} AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $${param} ELSE NULL END`;
+				const coalesced = compile(
+					'array_parameter_1338 | select id, coalesce(tags, :fallback) as v | order by id',
+				);
+				const cased = compile(
+					'array_parameter_1338 | select id, case when id = 1 then :fallback else tags end as v | order by id',
+				);
+				const lagged = compile(
+					'array_parameter_1338 | select id, lag(tags, 1, :fallback) over (order by id) as v | order by id',
+				);
+				const led = compile(
+					'array_parameter_1338 | select id, lead(tags, 1, :fallback) over (order by id) as v | order by id',
+				);
+				const db = createOrm({ schema: model, adapter });
+				const constructed = db
+					.select('array_parameter_1338')
+					.columns([
+						array(cast(param(['a', 'b']), 'text[]'), param(['c', null])).as(
+							'v',
+						),
+					]);
+				const table = 'array_parameter_1338';
+				expect([coalesced.sql, coalesced.parameters]).toStrictEqual([
+					`SELECT ${table}.id, COALESCE(${table}.tags, ${check(1, 'coalesce')}) AS v FROM ${table} ORDER BY ${table}.id ASC`,
+					[['a', null]],
+				]);
+				expect([cased.sql, cased.parameters]).toStrictEqual([
+					`SELECT ${table}.id, CASE WHEN ${table}.id = $1 THEN ${check(2, 'case')} ELSE ${table}.tags END AS v FROM ${table} ORDER BY ${table}.id ASC`,
+					[1, ['a', null]],
+				]);
+				for (const [compiled, label] of [
+					[lagged, 'lag'],
+					[led, 'lead'],
+				] as const)
+					expect([compiled.sql, compiled.parameters]).toStrictEqual([
+						`SELECT ${table}.id, ${label}(${table}.tags, $1, ${check(2, label)}) OVER (ORDER BY ${table}.id ASC) AS v FROM ${table} ORDER BY ${table}.id ASC`,
+						[1, ['a', null]],
+					]);
+				expect([
+					constructed.dump().sql,
+					constructed.dump().params,
+				]).toStrictEqual([
+					`SELECT ARRAY[CAST($1 AS text[]), ${check(2, 'array constructor')}] AS v FROM ${table}`,
+					[
+						['a', 'b'],
+						['c', null],
+					],
+				]);
+				for (const setting of ['on', 'off'] as const) {
+					await client.query(`SET array_nulls = ${setting}`);
+					if (setting === 'off') {
+						for (const compiled of [coalesced, cased, lagged, led])
+							await expect(adapter.execute(compiled)).rejects.toMatchObject({
+								code: '22P02',
+							});
+						await expect(constructed.all()).rejects.toMatchObject({
+							code: '22P02',
+						});
+					} else {
+						expect(await adapter.execute(coalesced)).toStrictEqual([
+							{ id: 1, v: ['a', null] },
+							{ id: 2, v: ['saved', null] },
+						]);
+						expect(await adapter.execute(cased)).toStrictEqual([
+							{ id: 1, v: ['a', null] },
+							{ id: 2, v: ['saved', null] },
+						]);
+						expect(await adapter.execute(lagged)).toStrictEqual([
+							{ id: 1, v: ['a', null] },
+							{ id: 2, v: null },
+						]);
+						expect(await adapter.execute(led)).toStrictEqual([
+							{ id: 1, v: ['saved', null] },
+							{ id: 2, v: ['a', null] },
+						]);
+						expect(await constructed.all()).toStrictEqual([
+							{
+								v: [
+									['a', 'b'],
+									['c', null],
+								],
+							},
+							{
+								v: [
+									['a', 'b'],
+									['c', null],
+								],
+							},
+						]);
+					}
+					expect(
+						await adapter.execute(
+							compile(
+								'array_parameter_1338 | where id = 2 | select coalesce(tags, :fallback) as v',
+							),
+						),
+					).toStrictEqual([{ v: ['saved', null] }]);
+					expect(
+						await adapter.execute(
+							compile(
+								'array_parameter_1338 | where id = 2 | select case when id = 1 then :fallback else tags end as v',
+							),
+						),
+					).toStrictEqual([{ v: ['saved', null] }]);
+					expect(
+						await adapter.execute(
+							compile(
+								'array_parameter_1338 | select lag(tags, 0, :fallback) over (order by id) as v | order by id',
+							),
+						),
+					).toStrictEqual([{ v: null }, { v: ['saved', null] }]);
+					expect(
+						await adapter.execute(
+							compile(
+								'array_parameter_1338 | select lead(tags, 0, :fallback) over (order by id) as v | order by id',
+							),
+						),
+					).toStrictEqual([{ v: null }, { v: ['saved', null] }]);
+					expect(
+						(
+							await client.query(
+								'SELECT tags::text AS text, tags[2] IS NULL AS is_null FROM array_parameter_1338 WHERE id = 2',
+							)
+						).rows,
+					).toStrictEqual([{ text: '{saved,NULL}', is_null: true }]);
+				}
+			} finally {
+				await client.query(
+					'RESET array_nulls; RESET plan_cache_mode; DROP TABLE IF EXISTS pg_temp.array_parameter_1338',
+				);
+				client.release();
+			}
+		},
+	);
+
+	it.each(['force_generic_plan', 'force_custom_plan'] as const)(
+		'checks rectangular native array ranks with %s named plans',
+		async (plan) => {
+			const client = await (await getTestPool()).connect();
+			try {
+				await client.query(
+					'CREATE TEMP TABLE array_parameter_1338 (id integer PRIMARY KEY, tags text[])',
+				);
+				await client.query(
+					"INSERT INTO array_parameter_1338 VALUES (1,ARRAY['initial','second'])",
+				);
+				await client.query(`SET plan_cache_mode = ${plan}`);
+				const db = createOrm({
+					schema: arraySchema,
+					adapter: createPgAdapter(client, {
+						borrowedClient: true,
+						preparedStatements: true,
+					}),
+				});
+				const coordinates = [
+					{ rank: 2, subscript: '[1][2]', text: '{{a,NULL}}' },
+					{ rank: 3, subscript: '[1][1][2]', text: '{{{a,NULL}}}' },
+					{ rank: 4, subscript: '[1][1][1][2]', text: '{{{{a,NULL}}}}' },
+					{ rank: 5, subscript: '[1][1][1][1][2]', text: '{{{{{a,NULL}}}}}' },
+					{
+						rank: 6,
+						subscript: '[1][1][1][1][1][2]',
+						text: '{{{{{{a,NULL}}}}}}',
+					},
+				] as const;
+				for (const { rank, subscript, text } of coordinates) {
+					let values: unknown = ['a', null];
+					for (let depth = 1; depth < rank; depth++) values = [values];
+					const update = db
+						.update('array_parameter_1338')
+						.where(eq('id', 1))
+						.set({ tags: values as string[] });
+					const expectedSql = `UPDATE array_parameter_1338 SET tags = CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))${subscript} IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS text[]) ELSE NULL END WHERE array_parameter_1338.id = $2`;
+					expect([update.dump().sql, update.dump().parameters]).toStrictEqual([
+						expectedSql,
+						[values, 1],
+					]);
+					for (const setting of ['on', 'off'] as const) {
+						await client.query(`SET array_nulls = ${setting}`);
+						if (setting === 'off') {
+							await expect(update.execute()).rejects.toMatchObject({
+								code: '22P02',
+							});
+						} else {
+							await update.execute();
+						}
+						expect(
+							(
+								await client.query(
+									`SELECT tags::text AS text, tags${subscript} IS NULL AS is_null FROM array_parameter_1338 WHERE id = 1`,
+								)
+							).rows,
+						).toStrictEqual([{ text, is_null: true }]);
+					}
+				}
+				const dense = [
+					['a', null],
+					['b', null],
+				];
+				const denseUpdate = db
+					.update('array_parameter_1338')
+					.where(eq('id', 1))
+					.set({ tags: dense as unknown as string[] });
+				expect([
+					denseUpdate.dump().sql,
+					denseUpdate.dump().parameters,
+				]).toStrictEqual([
+					"UPDATE array_parameter_1338 SET tags = CASE WHEN CASE WHEN NOT (EXISTS (SELECT 1 FROM pg_catalog.unnest(CAST($1 AS text[])) WITH ORDINALITY AS bound_cells(value, position) WHERE pg_catalog.get_bit('x5'::pg_catalog.varbit, CAST(position AS pg_catalog.int4) OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS text[]) ELSE NULL END WHERE array_parameter_1338.id = $2",
+					[dense, 1],
+				]);
+				await client.query('SET array_nulls = on');
+				await denseUpdate.execute();
+				expect(
+					(
+						await client.query(
+							'SELECT tags::text AS text, tags[2][2] IS NULL AS is_null FROM array_parameter_1338 WHERE id = 1',
+						)
+					).rows,
+				).toStrictEqual([{ text: '{{a,NULL},{b,NULL}}', is_null: true }]);
+				await client.query('SET array_nulls = off');
+				await expect(denseUpdate.execute()).rejects.toMatchObject({
+					code: '22P02',
+				});
+				expect(
+					(
+						await client.query(
+							'SELECT tags::text AS text, tags[2][2] IS NULL AS is_null FROM array_parameter_1338 WHERE id = 1',
+						)
+					).rows,
+				).toStrictEqual([{ text: '{{a,NULL},{b,NULL}}', is_null: true }]);
+				const missing = new Array<string | null>(2);
+				missing[0] = 'a';
+				for (const values of [['a', undefined], missing]) {
+					const update = db
+						.update('array_parameter_1338')
+						.where(eq('id', 1))
+						.set({ tags: values as string[] });
+					expect(update.dump().sql).toBe(setSql);
+					await client.query('SET array_nulls = on');
+					await update.execute();
+					expect(
+						(
+							await client.query(
+								'SELECT tags::text AS text, tags[2] IS NULL AS is_null FROM array_parameter_1338 WHERE id = 1',
+							)
+						).rows,
+					).toStrictEqual([{ text: '{a,NULL}', is_null: true }]);
+					await client.query('SET array_nulls = off');
+					await expect(update.execute()).rejects.toMatchObject({
+						code: '22P02',
+					});
+					expect(
+						(
+							await client.query(
+								'SELECT tags::text AS text, tags[2] IS NULL AS is_null FROM array_parameter_1338 WHERE id = 1',
+							)
+						).rows,
+					).toStrictEqual([{ text: '{a,NULL}', is_null: true }]);
+				}
+				let rankSeven: unknown = ['a', null];
+				for (let depth = 1; depth < 7; depth++) rankSeven = [rankSeven];
+				for (const [values, code] of [
+					[rankSeven, '54000'],
+					[[['a', null], ['b']], '22P02'],
+				] as const) {
+					const invalid = db
+						.update('array_parameter_1338')
+						.where(eq('id', 1))
+						.set({ tags: values as string[] });
+					expect([invalid.dump().sql, invalid.dump().parameters]).toStrictEqual(
+						[
+							'UPDATE array_parameter_1338 SET tags = CAST($1 AS text[]) WHERE array_parameter_1338.id = $2',
+							[values, 1],
+						],
+					);
+					for (const setting of ['on', 'off'] as const) {
+						await client.query(`SET array_nulls = ${setting}`);
+						await expect(invalid.execute()).rejects.toMatchObject({ code });
+						expect(
+							(
+								await client.query(
+									'SELECT tags::text AS text, tags[2] IS NULL AS is_null FROM array_parameter_1338 WHERE id = 1',
+								)
+							).rows,
+						).toStrictEqual([{ text: '{a,NULL}', is_null: true }]);
+					}
+				}
+			} finally {
+				await client.query(
+					'RESET array_nulls; RESET plan_cache_mode; DROP TABLE IF EXISTS pg_temp.array_parameter_1338',
+				);
+				client.release();
+			}
+		},
+	);
+
+	it.each(['force_generic_plan', 'force_custom_plan'] as const)(
+		'executes privately captured public compiled arrays with %s named plans',
+		async (plan) => {
+			const client = await (await getTestPool()).connect();
+			try {
+				await client.query(
+					'CREATE TEMP TABLE array_parameter_1338 (id integer PRIMARY KEY, tags text[])',
+				);
+				await client.query(
+					"INSERT INTO array_parameter_1338 VALUES (1,ARRAY['initial','second'])",
+				);
+				await client.query(`SET plan_cache_mode = ${plan}`);
+				await client.query('SET array_nulls = off');
+				const adapter = createPgAdapter(client, {
+					borrowedClient: true,
+					preparedStatements: true,
+					managedTransactions: true,
+				});
+				const db = createOrm({ schema: arraySchema, adapter });
+				const original = ['a', 'b'];
+				const update = adapter.compileUpdate(
+					{
+						type: 'update',
+						table: 'array_parameter_1338',
+						set: { tags: original },
+						where: eq('id', 1),
+					},
+					{ model: arraySchema.model },
+				);
+				expect([update.sql, update.parameters]).toStrictEqual([
+					'UPDATE array_parameter_1338 SET tags = CAST($1 AS text[]) WHERE array_parameter_1338.id = $2',
+					[['a', 'b'], 1],
+				]);
+				expect(Object.isFrozen(update.parameters)).toBe(true);
+				(update.parameters[0] as string[])[1] = null;
+				original[0] = 'changed';
+				await adapter.execute(update);
+				const stored = () =>
+					client.query(
+						'SELECT tags::text AS text, tags[2] IS NULL AS is_null FROM array_parameter_1338 WHERE id = 1',
+					);
+				expect((await stored()).rows).toStrictEqual([
+					{ text: '{a,b}', is_null: false },
+				]);
+				const nullable = ['c', null];
+				const guarded = adapter.compileUpdate(
+					{
+						type: 'update',
+						table: 'array_parameter_1338',
+						set: { tags: nullable },
+						where: eq('id', 1),
+					},
+					{ model: arraySchema.model },
+				);
+				expect([guarded.sql, guarded.parameters]).toStrictEqual([
+					setSql,
+					[['c', null], 1],
+				]);
+				(guarded.parameters[0] as unknown[])[1] = 'visible';
+				nullable[0] = 'changed';
+				await expect(adapter.execute(guarded)).rejects.toMatchObject({
+					code: '22P02',
+				});
+				expect((await stored()).rows).toStrictEqual([
+					{ text: '{a,b}', is_null: false },
+				]);
+				const selected = ['x', 'y'];
+				const direct = adapter.compileSelectExpression(
+					cast(param(selected), 'text[]').intent,
+					{ model: arraySchema.model },
+				);
+				expect([direct.sql, direct.parameters]).toStrictEqual([
+					'SELECT CAST($1 AS text[])',
+					[['x', 'y']],
+				]);
+				(direct.parameters[0] as unknown[])[1] = null;
+				selected[0] = 'changed';
+				expect(await adapter.execute(direct)).toStrictEqual([
+					{ text: ['x', 'y'] },
+				]);
+				const fromOrm = db.selectExpression(cast(param(['m', 'n']), 'text[]'));
+				(fromOrm.parameters[0] as unknown[])[1] = null;
+				expect(await fromOrm.execute()).toStrictEqual([{ text: ['m', 'n'] }]);
+				const streamed: unknown[] = [];
+				for await (const row of adapter.stream(direct)) streamed.push(row);
+				expect(streamed).toStrictEqual([{ text: ['x', 'y'] }]);
+			} finally {
+				await client.query(
+					'RESET array_nulls; RESET plan_cache_mode; DROP TABLE IF EXISTS pg_temp.array_parameter_1338',
+				);
+				client.release();
+			}
+		},
+	);
+
+	it.each(['force_generic_plan', 'force_custom_plan'] as const)(
+		'guards portable array IN operands with %s named plans',
+		async (mode) => {
+			const client = await (await getTestPool()).connect();
+			try {
+				await client.query(
+					'CREATE TEMP TABLE array_parameter_1338 (id integer PRIMARY KEY, tags text[])',
+				);
+				await client.query(
+					"INSERT INTO array_parameter_1338 VALUES (1,ARRAY['c',NULL]),(2,ARRAY['a','b'])",
+				);
+				await client.query(`SET plan_cache_mode = ${mode}`);
+				const adapter = createPgAdapter(client, {
+					borrowedClient: true,
+					preparedStatements: true,
+				});
+				const capabilities = {
+					...POSTGRESQL_CAPABILITIES,
+					supportsArrayType: false,
+				};
+				const values = [
+					['a', 'b'],
+					['c', null],
+				];
+				const compile = (negated: boolean) => {
+					const condition = inArray('tags', values);
+					const intent: QueryIntent = {
+						type: 'select',
+						from: 'array_parameter_1338',
+						select: { type: 'fields', fields: ['id'] },
+						where: negated ? not(condition) : condition,
+					};
+					return adapter.compile(
+						planQuery(intent, arraySchema.model, {
+							dialectCapabilities: capabilities,
+						}),
+						{ model: arraySchema.model, dialectCapabilities: capabilities },
+					);
+				};
+				const positive = compile(false);
+				const negative = compile(true);
+				const check =
+					"CASE WHEN CASE WHEN NOT ((CAST($2 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('in list: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($2 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $2 ELSE NULL END";
+				expect([positive.sql, positive.parameters]).toStrictEqual([
+					`SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE array_parameter_1338.tags IN ($1, ${check})`,
+					values,
+				]);
+				expect([negative.sql, negative.parameters]).toStrictEqual([
+					`SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE NOT (array_parameter_1338.tags IN ($1, ${check}))`,
+					values,
+				]);
+				for (const setting of ['on', 'off'] as const) {
+					await client.query(`SET array_nulls = ${setting}`);
+					if (setting === 'off') {
+						await expect(adapter.execute(positive)).rejects.toMatchObject({
+							code: '22P02',
+						});
+						await expect(adapter.execute(negative)).rejects.toMatchObject({
+							code: '22P02',
+						});
+					} else {
+						expect(await adapter.execute(positive)).toStrictEqual([
+							{ id: 1 },
+							{ id: 2 },
+						]);
+						expect(await adapter.execute(negative)).toStrictEqual([]);
+					}
+					expect(
+						(
+							await client.query(
+								'SELECT tags::text AS text, tags[2] IS NULL AS is_null FROM array_parameter_1338 WHERE id = 1',
+							)
+						).rows,
+					).toStrictEqual([{ text: '{c,NULL}', is_null: true }]);
+				}
+			} finally {
+				await client.query(
+					'RESET array_nulls; RESET plan_cache_mode; DROP TABLE IF EXISTS pg_temp.array_parameter_1338',
+				);
+				client.release();
+			}
+		},
+	);
+
+	it.each(['force_generic_plan', 'force_custom_plan'] as const)(
+		'guards array comparisons and independent bounds with %s named plans',
+		async (mode) => {
+			const client = await (await getTestPool()).connect();
+			try {
+				await client.query(
+					'CREATE TEMP TABLE array_parameter_1338 (id integer PRIMARY KEY, tags text[])',
+				);
+				await client.query(
+					"INSERT INTO array_parameter_1338 VALUES (1,ARRAY['a',NULL]),(2,ARRAY['a','NULL'])",
+				);
+				await client.query(`SET plan_cache_mode = ${mode}`);
+				const adapter = createPgAdapter(client, {
+					borrowedClient: true,
+					preparedStatements: true,
+				});
+				const db = createOrm({ schema: arraySchema, adapter });
+				const check = (number: number, label: string) =>
+					`CASE WHEN CASE WHEN NOT ((CAST($${number} AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('${label}: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($${number} AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $${number} ELSE NULL END`;
+				const projected = [
+					db
+						.select('array_parameter_1338')
+						.columns([
+							'id',
+							op('=', exprRef('tags'), param(['a', null])).as('matches'),
+						])
+						.orderBy('id'),
+					db
+						.select('array_parameter_1338')
+						.columns([
+							'id',
+							op('=', param(['a', null]), exprRef('tags')).as('matches'),
+						])
+						.orderBy('id'),
+				];
+				const filtered = [
+					db
+						.select('array_parameter_1338')
+						.columns(['id'])
+						.where(op('=', exprRef('tags'), param(['a', null])))
+						.orderBy('id'),
+					db
+						.select('array_parameter_1338')
+						.columns(['id'])
+						.where(op('=', param(['a', null]), exprRef('tags')))
+						.orderBy('id'),
+				];
+				const range = [
+					db
+						.select('array_parameter_1338')
+						.columns(['id'])
+						.where(rangeContains('tags', param(['a', null]))),
+					db
+						.select('array_parameter_1338')
+						.columns(['id'])
+						.where(rangeOverlaps('tags', param(['a', null]))),
+				];
+				const between = (lower: string[], upper: string[]) => {
+					const intent = {
+						type: 'select',
+						from: 'array_parameter_1338',
+						select: { type: 'fields', fields: ['id'] },
+						where: {
+							kind: 'range',
+							field: 'tags',
+							operator: 'between',
+							value: { lower, upper },
+						},
+					} as QueryIntent;
+					return adapter.compile(planQuery(intent, arraySchema.model), {
+						model: arraySchema.model,
+					});
+				};
+				const lower = between(['a', null], ['z', 'z']);
+				const upper = between(['a', ''], ['z', null]);
+				for (const [index, query] of projected.entries())
+					expect([query.dump().sql, query.dump().params]).toStrictEqual([
+						`SELECT array_parameter_1338.id, ${index === 0 ? `tags = ${check(1, 'operator')}` : `${check(1, 'operator')} = tags`} AS matches FROM array_parameter_1338 ORDER BY array_parameter_1338.id ASC`,
+						[['a', null]],
+					]);
+				for (const [index, query] of filtered.entries())
+					expect([query.dump().sql, query.dump().params]).toStrictEqual([
+						`SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE ${index === 0 ? `array_parameter_1338.tags = ${check(1, 'operator')}` : `${check(1, 'operator')} = array_parameter_1338.tags`} ORDER BY array_parameter_1338.id ASC`,
+						[['a', null]],
+					]);
+				for (const [index, query] of range.entries())
+					expect([query.dump().sql, query.dump().params]).toStrictEqual([
+						`SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE array_parameter_1338.tags ${index === 0 ? '@>' : '&&'} ${check(1, 'range')}`,
+						[['a', null]],
+					]);
+				expect([lower.sql, lower.parameters]).toStrictEqual([
+					`SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE array_parameter_1338.tags BETWEEN ${check(1, 'between')} AND $2`,
+					[
+						['a', null],
+						['z', 'z'],
+					],
+				]);
+				expect([upper.sql, upper.parameters]).toStrictEqual([
+					`SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE array_parameter_1338.tags BETWEEN $1 AND ${check(2, 'between')}`,
+					[
+						['a', ''],
+						['z', null],
+					],
+				]);
+				for (const setting of ['on', 'off'] as const) {
+					await client.query(`SET array_nulls = ${setting}`);
+					if (setting === 'off') {
+						for (const query of [...projected, ...filtered, ...range])
+							await expect(query.all()).rejects.toMatchObject({
+								code: '22P02',
+							});
+						await expect(adapter.execute(lower)).rejects.toMatchObject({
+							code: '22P02',
+						});
+						await expect(adapter.execute(upper)).rejects.toMatchObject({
+							code: '22P02',
+						});
+					} else {
+						for (const query of projected)
+							expect(await query.all()).toStrictEqual([
+								{ id: 1, matches: true },
+								{ id: 2, matches: false },
+							]);
+						for (const query of filtered)
+							expect(await query.all()).toStrictEqual([{ id: 1 }]);
+						expect(await range[0]!.all()).toStrictEqual([]);
+						expect(await range[1]!.all()).toStrictEqual([{ id: 1 }, { id: 2 }]);
+						expect(await adapter.execute(lower)).toStrictEqual([{ id: 1 }]);
+						expect(await adapter.execute(upper)).toStrictEqual([
+							{ id: 1 },
+							{ id: 2 },
+						]);
+					}
+					expect(
+						(
+							await client.query(
+								'SELECT tags::text AS text, tags[2] IS NULL AS is_null FROM array_parameter_1338 WHERE id = 1',
+							)
+						).rows,
+					).toStrictEqual([{ text: '{a,NULL}', is_null: true }]);
+				}
+			} finally {
+				await client.query(
+					'RESET array_nulls; RESET plan_cache_mode; DROP TABLE IF EXISTS pg_temp.array_parameter_1338',
+				);
+				client.release();
+			}
+		},
+	);
 });
 
 type Rows = Record<string, unknown>[];

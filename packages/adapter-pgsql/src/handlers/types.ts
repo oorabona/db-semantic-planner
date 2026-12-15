@@ -24,6 +24,8 @@ import {
 	relationBinding,
 	relationBindingFor,
 } from '../binding-registry.js';
+import { isKnownNativeArrayType } from '../column-array-null-guard.js';
+import { batchTransportType, renderColumnDbType } from '../db-type.js';
 import type { DeclaredNameResolver } from '../declared-name-resolver.js';
 import type {
 	AliasColumnAuthority,
@@ -175,6 +177,32 @@ export interface CompilerContext {
  * Expressions receive addressed declared names and query scope/bindings instead.
  */
 export type ExpressionCompilerContext = Omit<CompilerContext, never>;
+
+/** Native-array authority carried by a visible modeled or CTE column. */
+export function expressionNativeArrayType(
+	column: string,
+	ctx: ExpressionCompilerContext,
+): string | undefined {
+	const binding = currentExpressionBinding(ctx);
+	const output =
+		binding.outputs?.get(queryLocal(column)) ??
+		binding.outputsByLogicalKey?.get(column);
+	const source = output?.source;
+	const table =
+		source?.kind === 'modelColumn'
+			? source.table
+			: binding.kind === 'declared-table'
+				? binding.logicalTable
+				: undefined;
+	const name = source?.kind === 'modelColumn' ? source.column : column;
+	const metadata =
+		table === undefined
+			? undefined
+			: ctx.model?.getTable(table)?.columns.find((item) => item.name === name);
+	if (metadata?.originalDbType === undefined) return undefined;
+	const type = renderColumnDbType(metadata, ctx.schema);
+	return isKnownNativeArrayType(type) ? batchTransportType(type) : undefined;
+}
 
 /**
  * Resolve the current relation once, before an expression reaches the AST

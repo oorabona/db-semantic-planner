@@ -1198,7 +1198,7 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 				sql: compiled.sql,
 				parameters: compiled.parameters,
 				execute<T = unknown>(): Promise<T[]> {
-					return adapter?.executeRaw<T>(compiled.sql, compiled.parameters);
+					return adapter?.execute(compiled) as Promise<T[]>;
 				},
 			};
 		},

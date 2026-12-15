@@ -16,6 +16,7 @@ import { funcCall, sqlColumnRef } from '../ast-helpers.js';
 import {
 	batchMutationLabel,
 	guardColumnArrayNulls,
+	isKnownNativeArrayType,
 } from '../column-array-null-guard.js';
 import {
 	inferPgArrayType,
@@ -35,6 +36,7 @@ import {
 	type MutationColumnMetadata,
 	type MutationTableMetadata,
 	mutationColumnType,
+	mutationColumnWitness,
 	valueToNode,
 } from './mutation-compiler.js';
 
@@ -215,6 +217,7 @@ export function buildOnConflictClause(
 						state,
 						mutationColumnType(config.columnTypes, col),
 						true,
+						mutationColumnWitness(config.columnTypes, col),
 					),
 				},
 			};
@@ -265,7 +268,14 @@ export function compileUpsert(
 	// Build VALUES lists
 	const valuesList: Node[] = config.values.map((row) => ({
 		List: {
-			items: row.map((val) => valueToParam(state, val)),
+			items: row.map((val, index) =>
+				valueToParam(
+					state,
+					val,
+					mutationColumnType(config.columnTypes, dbColumns[index]!),
+					mutationColumnWitness(config.columnTypes, dbColumns[index]!),
+				),
+			),
 		},
 	}));
 
@@ -400,10 +410,19 @@ export function compileUnnestUpsert(
 /**
  * Convert value to a parameter reference.
  */
-function valueToParam(state: CompilerState, value?: unknown): Node {
+function valueToParam(
+	state: CompilerState,
+	value?: unknown,
+	dbType?: string,
+	typeWitness?: MutationColumnMetadata['typeWitness'],
+): Node {
 	if (isCompiledMutationValue(value)) return value.compile(state);
 	if (value === null) return { A_Const: { isnull: true } };
-	state.parameters.push(unwrapParamIntent(value) ?? null);
+	const bound = unwrapParamIntent(value) ?? null;
+	if (Array.isArray(bound) && dbType && isKnownNativeArrayType(dbType)) {
+		return valueToNode(bound, state, dbType, true, typeWitness);
+	}
+	state.parameters.push(bound);
 	state.paramIndex++;
 
 	return {

@@ -8,6 +8,7 @@ import { plan as nativePlan, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
 import {
 	and,
 	any,
+	cast,
 	createOrm,
 	eq,
 	exists,
@@ -145,6 +146,132 @@ function hitCounters() {
 		expect(stats.templates - before.templates).toBe(0);
 	};
 }
+
+describe('captured compiled parameters', () => {
+	it('captures a top-level plain-object parameter without reading its accessor', async () => {
+		const { orm, pool } = captureReadFixture();
+		let reads = 0;
+		const value = Object.defineProperty(
+			{ nested: { tag: 'saved' } },
+			'ignored',
+			{
+				enumerable: false,
+				get() {
+					reads++;
+					return 'unchanged';
+				},
+			},
+		);
+		const result = orm.selectExpression(cast(param(value), 'jsonb'));
+		expect(reads).toBe(0);
+		value.nested.tag = 'edited';
+		await result.execute();
+		expect(reads).toBe(0);
+		expect(pool.query).toHaveBeenLastCalledWith('SELECT CAST($1 AS jsonb)', [
+			{ nested: { tag: 'saved' } },
+		]);
+	});
+
+	it('detaches mutable native array leaves from both published and original values', async () => {
+		const { orm, pool } = captureReadFixture();
+		const original = [
+			Buffer.from('abc'),
+			new Date('2025-01-02T00:00:00.000Z'),
+			Uint8Array.of(1, 2),
+			{ tag: 'saved' },
+		];
+		const result = orm.selectExpression(cast(param(original), 'text[]'));
+		const published = result.parameters[0] as unknown[];
+		(original[0] as Buffer)[0] = 120;
+		(original[1] as Date).setUTCDate(3);
+		(original[2] as Uint8Array)[0] = 9;
+		(original[3] as { tag: string }).tag = 'changed';
+		(published[0] as Buffer)[1] = 120;
+		(published[1] as Date).setUTCDate(4);
+		(published[2] as Uint8Array)[1] = 9;
+		(published[3] as { tag: string }).tag = 'published';
+		Object.defineProperty(published, 0, {
+			get: () => {
+				throw new Error('published leaf read');
+			},
+		});
+		expect(Object.isFrozen(result.parameters)).toBe(true);
+		await result.execute();
+		expect(pool.query).toHaveBeenLastCalledWith('SELECT CAST($1 AS text[])', [
+			[
+				Buffer.from('abc'),
+				new Date('2025-01-02T00:00:00.000Z'),
+				Uint8Array.of(1, 2),
+				{ tag: 'saved' },
+			],
+		]);
+	});
+
+	it('reuses typed ANY templates only for the same null-position guard', async () => {
+		const { orm, pool } = captureReadFixture();
+		const read = (values: (number | null)[]) =>
+			orm.select('symbols').columns(['id']).where(any('id', values));
+		const plain = read([1, 2]);
+		const sparse = read([1, null]);
+		const moved = read([null, 1]);
+		const undefinedLeaf = read([1, undefined] as unknown as (number | null)[]);
+		const hole = [1, 2];
+		Reflect.deleteProperty(hole, '1');
+		const sparseHole = read(hole);
+		const plainSql =
+			'SELECT symbols.id FROM symbols WHERE symbols.id = ANY (CAST($1 AS int4[]))';
+		const atTwo =
+			"SELECT symbols.id FROM symbols WHERE symbols.id = ANY (CAST((SELECT CAST($1 AS int4[]) WHERE CASE WHEN NOT ((CAST($1 AS int4[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('any: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS int4[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS int4[]))";
+		const atOne =
+			"SELECT symbols.id FROM symbols WHERE symbols.id = ANY (CAST((SELECT CAST($1 AS int4[]) WHERE CASE WHEN NOT ((CAST($1 AS int4[]))[1] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('any: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS int4[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS int4[]))";
+		expect(plain.dump()).toMatchObject({ sql: plainSql, params: [[1, 2]] });
+		expect(sparse.dump()).toMatchObject({ sql: atTwo, params: [[1, null]] });
+		expect(moved.dump()).toMatchObject({ sql: atOne, params: [[null, 1]] });
+		expect(undefinedLeaf.dump()).toMatchObject({
+			sql: atTwo,
+			params: [[1, undefined]],
+		});
+		expect(sparseHole.dump()).toMatchObject({
+			sql: atTwo,
+			params: [hole],
+		});
+		await plain.all();
+		await sparse.all();
+		await moved.all();
+		await undefinedLeaf.all();
+		await sparseHole.all();
+		await read([6, 7]).all();
+		await read([2, null]).all();
+		await read([null, 2]).all();
+		const plainHit = hitCounters();
+		await read([9, 8, 7]).all();
+		plainHit();
+		expect(pool.query).toHaveBeenLastCalledWith(plainSql, [[9, 8, 7]]);
+		const sparseHit = hitCounters();
+		await read([3, null]).all();
+		sparseHit();
+		expect(pool.query).toHaveBeenLastCalledWith(atTwo, [[3, null]]);
+		const movedHit = hitCounters();
+		await read([null, 4]).all();
+		movedHit();
+		expect(pool.query).toHaveBeenLastCalledWith(atOne, [[null, 4]]);
+	});
+
+	it('executes a selectExpression from its compile-time array value', async () => {
+		const { orm, pool } = captureReadFixture();
+		const input = ['a', 'b'];
+		const result = orm.selectExpression(cast(param(input), 'text[]'));
+		expect(result.sql).toBe('SELECT CAST($1 AS text[])');
+		expect(result.parameters).toStrictEqual([['a', 'b']]);
+		(result.parameters[0] as unknown[])[1] = null;
+		input[0] = 'changed';
+
+		await result.execute();
+		expect(pool.query).toHaveBeenLastCalledWith('SELECT CAST($1 AS text[])', [
+			['a', 'b'],
+		]);
+	});
+});
 
 describe('owned compiled reads', () => {
 	it('a hit restores a truncated label to its logical key', async () => {
@@ -312,7 +439,10 @@ describe('owned compiled reads', () => {
 			'SELECT files.id FROM files WHERE files.id = ANY (CAST($1 AS int4[]))',
 			[[7]],
 		);
-		expect(vi.mocked(pool.query).mock.lastCall?.[1]?.[0]).toBe(branded);
+		expect(vi.mocked(pool.query).mock.lastCall?.[1]?.[0]).toStrictEqual(
+			branded,
+		);
+		expect(vi.mocked(pool.query).mock.lastCall?.[1]?.[0]).not.toBe(branded);
 		expect(read(branded).dump().meta?.compileCache).toEqual({
 			state: 'bypassed',
 			reason: 'construct',
@@ -517,8 +647,11 @@ describe('owned compiled reads', () => {
 			const values = expected?.[1] as unknown as unknown[];
 			const actualValues = actual?.[1] as unknown as unknown[];
 			expect(actualValues).toHaveLength(values.length);
-			for (const [index, value] of values.entries())
-				expect(Object.is(actualValues[index], value)).toBe(true);
+			for (const [index, value] of values.entries()) {
+				expect(actualValues[index]).toStrictEqual(value);
+				if (value !== null && typeof value === 'object')
+					expect(actualValues[index]).not.toBe(value);
+			}
 		};
 		for (const [left, right] of [
 			[2, 7],
@@ -599,8 +732,14 @@ describe('owned compiled reads', () => {
 			[-0, NaN],
 			[null, true, false],
 		]) {
+			if (values[0] === null) {
+				await typedAny(orm, [null, 0, 0]).all();
+				await typedAny(orm, [null, 1, 1]).all();
+			}
 			await check(typedAny(control, values), typedAny(orm, values));
-			expect(vi.mocked(pool.query).mock.lastCall?.[1]?.[0]).toBe(values);
+			expect(vi.mocked(pool.query).mock.lastCall?.[1]?.[0]).toStrictEqual(
+				values,
+			);
 		}
 	});
 
@@ -1400,7 +1539,8 @@ describe('owned compiled reads', () => {
 			string,
 			unknown[],
 		];
-		expect(call[1][0]).toBe(node.values);
+		expect(call[1][0]).toStrictEqual(node.values);
+		expect(call[1][0]).not.toBe(node.values);
 	});
 
 	it('preserves explicit mutation preview model and schema fallback', () => {

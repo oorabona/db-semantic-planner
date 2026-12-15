@@ -699,7 +699,7 @@ describe('mutation enumerable own keys contract', () => {
 				0,
 			);
 			expect({ sql: arrays.sql, params: arrays.parameters }).toEqual({
-				sql: `INSERT INTO t (id, tags) VALUES ($1, $2), ($3, $4)${tail}`,
+				sql: `INSERT INTO t (id, tags) VALUES ($1, CAST($2 AS text[])), ($3, CAST($4 AS text[]))${tail}`,
 				params: [1, ['a'], 2, ['b']],
 			});
 			const nulls = compile(

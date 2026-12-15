@@ -75,6 +75,7 @@ import {
 	batchTransportType,
 	canonicalDbTypeParts,
 	dbTypeCastTarget,
+	isPgBuiltInTypeName,
 	quoteTypeIdentifier,
 	renderColumnDbType,
 	splitDbType,
@@ -452,6 +453,17 @@ function getColumnTypes(
 				logicalColumn: col,
 				physicalName,
 				databaseType: castTarget,
+				...(authored !== undefined &&
+					columnIR.originalDbTypeSchema === undefined &&
+					!isPgBuiltInTypeName(authored) &&
+					splitDbType(authored).isArray &&
+					splitQualifiedIdentifier(splitDbType(authored).base) === null && {
+						typeWitness: {
+							table: declaredMutationTable(deps, tableName),
+							column: physicalName,
+							...(targetSchema !== undefined && { schema: targetSchema }),
+						},
+					}),
 				...(arrayBase !== undefined && { arrayBase }),
 			};
 		}

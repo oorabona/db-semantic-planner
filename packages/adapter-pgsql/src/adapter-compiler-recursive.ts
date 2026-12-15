@@ -52,6 +52,7 @@ import {
 	sourceClassifier,
 	withBindingName,
 } from './binding-registry.js';
+import { guardColumnArrayNulls } from './column-array-null-guard.js';
 import { buildCustomFnFilter } from './compiler.js';
 import { inferPgArrayType, stripArraySuffix } from './compiler-utils.js';
 import { deparseQuoted } from './deparse.js';
@@ -1052,6 +1053,7 @@ function buildUnnestCte(
 	state: ReturnType<typeof createCompilerState>,
 ): Node {
 	const columns = Object.keys(cte.columns);
+	const nativeArrays: (readonly unknown[])[] = [];
 	const hasIndex = cte.indexColumn !== undefined;
 	const indexCol = cte.indexColumn ?? 'ordinality';
 
@@ -1076,6 +1078,7 @@ function buildUnnestCte(
 				: colArray,
 		);
 		state.paramIndex++;
+		nativeArrays.push(state.parameters.at(-1) as readonly unknown[]);
 		return createTypeCastParamRef(state.paramIndex, pgBaseType, true);
 	});
 
@@ -1114,9 +1117,15 @@ function buildUnnestCte(
 		});
 	}
 
+	const guard = guardColumnArrayNulls(
+		nativeArrays,
+		unnestArgs,
+		() => `fromUnnest ${cte.name}`,
+	);
 	const cteSelectStmt: SelectStmt = {
 		targetList: targets,
 		fromClause: [rangeFunc],
+		...(guard !== undefined && { whereClause: guard }),
 	};
 
 	return {

@@ -829,7 +829,7 @@ describe('filter operands and object filters (ADR 0011 delivery 2)', () => {
 			[[1, 2]],
 		]);
 		expect(sqlOf(where(inArray('id', [null])))).toEqual([
-			'SELECT posts.id FROM posts WHERE posts.id = ANY ($1)',
+			"SELECT posts.id FROM posts WHERE posts.id = ANY (COALESCE((WITH bound_array_type AS (SELECT posts.id = ANY ($1)) SELECT $1 WHERE CASE WHEN NOT (($1)[1] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('inArray: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END), NULL))",
 			[[null]],
 		]);
 		expect(sqlOf(where({ id: { $in: [1, 2] } }))).toEqual([
