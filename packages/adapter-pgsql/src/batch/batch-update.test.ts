@@ -60,6 +60,37 @@ function makeOrm() {
 // SC-05: Basic batch update
 // ---------------------------------------------------------------------------
 describe('SC-05: basic batch update', () => {
+	it('counts the inferred JSON array against the final bind limit', {
+		timeout: 20_000,
+	}, () => {
+		const adapter = createPgCompileOnlyAdapter({
+			model: schema({ docs: { id: 'integer', doc: 'json' } }).model,
+		});
+		const compile = (length: number) =>
+			adapter.compileBatchUpdate({
+				type: 'batchUpdate',
+				table: 'docs',
+				matchColumns: ['id'],
+				updates: [{ id: 1, doc: '{ "n": 2 }' }],
+				where: {
+					kind: 'or',
+					conditions: Array.from({ length }, (_, value) => ({
+						kind: 'comparison',
+						field: 'id',
+						operator: 'eq',
+						value: { kind: 'param', value },
+					})),
+				},
+			});
+		const admitted = compile(65_533);
+		expect(admitted.parameters).toHaveLength(65_535);
+		expect(admitted.parameters.slice(-2)).toStrictEqual([[1], ['{ "n": 2 }']]);
+		expect(admitted.sql).toContain('ARRAY[(NULL::"docs").doc] ELSE $65535 END');
+		expect(() => compile(65_534)).toThrow(
+			'Invalid ParamRef: ParamRef.number exceeds maximum (65535), got: 65536',
+		);
+	});
+
 	it('generates correct SQL for two rows', () => {
 		const adapter = createBatchAdapter();
 		const result = adapter.compileBatchUpdate({

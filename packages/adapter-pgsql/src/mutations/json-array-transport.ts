@@ -15,6 +15,7 @@ import {
 	typeCast,
 } from '../ast-helpers.js';
 import type { CompilerState } from '../handlers/types.js';
+import { createParamRef } from '../param-ref.js';
 import { queryLocal, type SqlIdentifier } from '../sql-identifier.js';
 
 /** Use destination inference only when a column contains authored JSON text. */
@@ -71,7 +72,7 @@ export function inferJsonArrayType(
 	return ifElse(
 		booleanConstNode(false),
 		{ A_ArrayExpr: { elements: [field] } },
-		{ ParamRef: { number: parameter } },
+		createParamRef(parameter),
 	);
 }
 
@@ -117,6 +118,20 @@ export function jsonArraySource(
 	const visit = (node: unknown): void => {
 		if (!node || typeof node !== 'object') return;
 		if ('sval' in node && typeof node.sval === 'string') used.add(node.sval);
+		if (
+			'RawSQL' in node &&
+			node.RawSQL &&
+			typeof node.RawSQL === 'object' &&
+			'sql' in node.RawSQL &&
+			typeof node.RawSQL.sql === 'string'
+		) {
+			// An opaque fragment may reference a column absent from the model.
+			// Conservatively reserve its identifier spellings even inside literals.
+			for (const [word] of node.RawSQL.sql
+				.toLowerCase()
+				.matchAll(/[a-z_][a-z0-9_]*/g))
+				used.add(word);
+		}
 		for (const child of Object.values(node)) visit(child);
 	};
 	for (const expression of expressions) visit(expression);

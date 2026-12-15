@@ -238,10 +238,14 @@ declare the desired type.
 
 Qualify the table's schema if a same-named type takes precedence over its row
 type, including for a table named `text`. These inferred arrays use unnamed
-statements so PostgreSQL resolves the destination on every parse. Each column
+statements so PostgreSQL resolves the destination on every parse. When you run
+SQL exported by `dump()` yourself, reparse it if the destination can resolve
+to a different type, for example after a `search_path` change. Each column
 has a single bound array. PostgreSQL limits the total Bind message to about
 1 GiB, including array and protocol overhead. Split oversized writes into
-smaller batches.
+smaller batches. PostgreSQL's rendered-value size limits also apply when
+it renders normalized JSONB. An explicit `dbType: 'pg_catalog.jsonb'` keeps
+large compact JSONB values on the original transport.
 
 ---
 

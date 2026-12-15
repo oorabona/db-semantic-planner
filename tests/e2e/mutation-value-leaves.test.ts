@@ -137,6 +137,9 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 		},
 		integer: { id: { type: 'integer', primaryKey: true }, doc: 'json' },
 		text: { id: { type: 'integer', primaryKey: true }, doc: 'json' },
+		feed: { id: { type: 'integer', primaryKey: true }, label: 'text' },
+		archive: { id: { type: 'integer', primaryKey: true }, label: 'text' },
+		keyed: { k: 'jsonb', doc: 'json' },
 		t: {
 			id: { type: 'integer', primaryKey: true },
 			a: { type: 'json', nullable: true },
@@ -188,6 +191,9 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 			CREATE TABLE ${scope}.converted (id int PRIMARY KEY, doc jsonb, note text);
 			CREATE TABLE ${scope}."integer" (id int PRIMARY KEY, doc json);
 			CREATE TABLE ${scope}."text" (id int PRIMARY KEY, doc json);
+			CREATE TABLE ${scope}.feed (id int PRIMARY KEY, label text);
+			CREATE TABLE ${scope}.archive (id int PRIMARY KEY, label text);
+			CREATE TABLE ${scope}.keyed (k jsonb PRIMARY KEY, doc json);
 			CREATE TABLE ${scope}.t (id int PRIMARY KEY, a json, b json, note text, untouched text, dbsp_value1 text DEFAULT 'target');`);
 	});
 	afterAll(async () => {
@@ -196,7 +202,7 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 	beforeEach(async () => {
 		client = await pool.connect();
 		await client.query(
-			`TRUNCATE ${scope}.docs, ${scope}.converted, ${scope}."integer", ${scope}."text", ${scope}.t`,
+			`TRUNCATE ${scope}.docs, ${scope}.converted, ${scope}."integer", ${scope}."text", ${scope}.t, ${scope}.feed, ${scope}.archive, ${scope}.keyed`,
 		);
 	});
 	afterEach(() => {
@@ -216,6 +222,23 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 			{ id: 2, doc: second },
 		]);
 		expect(query).toHaveBeenCalledWith(insert('docs'), [ids, inputDocuments]);
+		await client.query(`TRUNCATE ${scope}.docs`);
+		await database()
+			.insert('docs')
+			.values(
+				ids.map((id) => ({ id, doc: id === 2 ? { generated: true } : first })),
+			)
+			.execute();
+		expect(
+			(
+				await client.query(
+					`SELECT id, doc::text FROM ${scope}.docs WHERE id <= 2 ORDER BY id`,
+				)
+			).rows,
+		).toStrictEqual([
+			{ id: 1, doc: first },
+			{ id: 2, doc: '{"generated": true}' },
+		]);
 	});
 
 	it('keeps normalized JSONB storage without a second bound document array', async () => {
@@ -318,6 +341,20 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 				`INSERT INTO ${scope}.${table} (id, doc) VALUES (1, '{}'), (2, '{}')`,
 			);
 		const query = vi.spyOn(client, 'query');
+		await expect(
+			database()
+				.update('docs')
+				.batchSet('id', [{ id: 1, doc: escaped }])
+				.set({ note: rawSql('jsonb_typeof(t.doc)') })
+				.execute(),
+		).rejects.toMatchObject({
+			code: '22P05',
+			where: expect.not.stringContaining('unnamed portal parameter'),
+		});
+		expect(
+			(await client.query(`SELECT doc::text FROM ${scope}.docs WHERE id = 1`))
+				.rows,
+		).toStrictEqual([{ doc: '{}' }]);
 		await database()
 			.update('docs')
 			.batchSet('id', [
@@ -396,6 +433,22 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 		);
 		expect(updateCall?.[0]).toContain(sqlType(0, 'x40'));
 		expect(updateCall?.[0]).toContain(sqlType(0, 'x80'));
+		await client.query(
+			`INSERT INTO ${scope}.feed (id, label) VALUES (1, 'source')`,
+		);
+		const writer = database();
+		const nested = writer
+			.from(writer.tables.feed)
+			.columns([raw('dbsp_value1', 'picked')])
+			.limit(1);
+		await writer
+			.update('t')
+			.batchSet('id', [{ id: 1, a: first }])
+			.set({ note: nested })
+			.execute();
+		expect(
+			(await client.query(`SELECT note FROM ${scope}.t WHERE id = 1`)).rows,
+		).toStrictEqual([{ note: 'target' }]);
 	});
 
 	it('qualifies shadowed row types and quotes an unqualified integer row type', async () => {
@@ -430,6 +483,8 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 	});
 
 	it('carries unnamed execution through SDK reconstruction for different destinations', async () => {
+		client.release(true);
+		client = await pool.connect();
 		const adapter = createPgAdapter(client, {
 			borrowedClient: true,
 			model: definition.model,
@@ -453,20 +508,24 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 			`CREATE SCHEMA ${alt}; CREATE TABLE ${alt}.docs (id int PRIMARY KEY, doc jsonb, note text)`,
 		);
 		try {
-			await client.query(`SET search_path = ${scope}, public`);
-			await adapter.execute(rebuilt);
-			await client.query('TRUNCATE docs');
-			await adapter.execute(patched);
-			expect(
-				(await client.query('SELECT doc::text FROM docs WHERE id = 1')).rows,
-			).toStrictEqual([{ doc: first }]);
-			await client.query(`SET search_path = ${alt}, public`);
-			await adapter.execute(rebuilt);
-			await client.query('TRUNCATE docs');
-			await adapter.execute(patched);
-			expect(
-				(await client.query('SELECT doc::text FROM docs WHERE id = 1')).rows,
-			).toStrictEqual([{ doc: '{"dupe": 2}' }]);
+			for (const statement of [rebuilt, patched]) {
+				// Consecutive uses of the same SQL cross the registry's admission
+				// threshold without evicting each other's one-slot candidate.
+				for (const [schemaName, doc] of [
+					[scope, first],
+					[alt, '{"dupe": 2}'],
+					[scope, first],
+				]) {
+					await client.query(
+						`SET search_path = ${schemaName}, public; TRUNCATE docs`,
+					);
+					await adapter.execute(statement);
+					expect(
+						(await client.query('SELECT doc::text FROM docs WHERE id = 1'))
+							.rows,
+					).toStrictEqual([{ doc }]);
+				}
+			}
 			const unchanged = createOrm({ schema: definition, adapter });
 			await unchanged.insert('docs').values({ id: 60, doc: '{}' }).execute();
 			await unchanged.insert('docs').values({ id: 61, doc: '{}' }).execute();
@@ -474,7 +533,7 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 				query.mock.calls.filter(
 					([body]) => body === compiled.sql || body === patched.sql,
 				),
-			).toHaveLength(4);
+			).toHaveLength(6);
 			expect(query).toHaveBeenCalledWith(
 				expect.objectContaining({
 					text: 'INSERT INTO docs (id, doc) VALUES ($1, $2)',
@@ -594,6 +653,60 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 		}
 	});
 
+	it('keeps an NQL mutation CTE unnamed after a later write policy shifts the parameters', async () => {
+		client.release(true);
+		client = await pool.connect();
+		await client.query(
+			`INSERT INTO ${scope}.feed VALUES (1, 'keep'), (2, 'drop')`,
+		);
+		const literalRows = ids
+			.map((id) => `(id = ${id}, doc = '${first}')`)
+			.join(', ');
+		const parsed = compileNql(
+			`insert into docs values ${literalRows} | select id | bind written
+insert into archive from feed where id in (written) | select id`,
+			definition.model,
+		);
+		expect(parsed.errors).toStrictEqual([]);
+		const adapter = createPgAdapter(client, {
+			borrowedClient: true,
+			model: definition.model,
+			schemaName: scope,
+			preparedStatements: { maxStatements: 1 },
+		});
+		const compiled = adapter.compile(parsed.ast!, {
+			defaultFilters: { feed: eq('label', 'keep') },
+		});
+		const sql = vi.spyOn(client, 'query');
+		expect(compiled.parameters).toStrictEqual([
+			ids,
+			Array<string>(51).fill(first),
+			'keep',
+		]);
+		for (let attempt = 0; attempt < 2; attempt++) {
+			await expect(adapter.execute(compiled)).resolves.toStrictEqual([
+				{ id: 1 },
+			]);
+			expect(
+				(await client.query(`SELECT doc::text FROM ${scope}.docs WHERE id = 1`))
+					.rows,
+			).toStrictEqual([{ doc: first }]);
+			await client.query(`TRUNCATE ${scope}.docs, ${scope}.archive`);
+		}
+		expect(
+			sql.mock.calls.filter(([body]) => body === compiled.sql),
+		).toHaveLength(2);
+		const unchanged = createOrm({ schema: definition, adapter });
+		await unchanged.insert('converted').values({ id: 1, doc: '{}' }).execute();
+		await unchanged.insert('converted').values({ id: 2, doc: '{}' }).execute();
+		expect(sql).toHaveBeenCalledWith(
+			expect.objectContaining({
+				text: `INSERT INTO ${scope}.converted (id, doc) VALUES ($1, $2)`,
+				name: expect.stringMatching(/^dbsp_ps_/),
+			}),
+		);
+	});
+
 	it('keeps checked updates and returning-star fields without exposing the private source', async () => {
 		await client.query(
 			`INSERT INTO ${scope}.docs (id, doc, untouched) VALUES (1, '{}', 'open'), (2, '{}', 'keep')`,
@@ -653,6 +766,30 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 			{ id: 1, doc: escaped },
 			{ id: 2, doc: '{}' },
 		]);
+		await client.query(
+			`INSERT INTO ${scope}.keyed (k, doc) VALUES ('{"k": 2}', '{}')`,
+		);
+		await expect(
+			database()
+				.update('keyed')
+				.batchSet(
+					'k',
+					[
+						{ k: ' { "k": 1, "k": 2 } ', doc: first },
+						{ k: '{"k":2}', doc: second },
+					],
+					{ duplicateMatchCheck: true },
+				)
+				.execute(),
+		).rejects.toMatchObject({
+			code: '22P02',
+			message: expect.stringContaining(
+				'updated rows match more than one batch row',
+			),
+		});
+		expect(
+			(await client.query(`SELECT doc::text FROM ${scope}.keyed`)).rows,
+		).toStrictEqual([{ doc: '{}' }]);
 	});
 
 	it('keeps SQL NULL distinct and retains the decoded-array guard', async () => {
