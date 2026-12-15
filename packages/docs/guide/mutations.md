@@ -767,14 +767,13 @@ if (
 
 PostgreSQL compares a `numeric` column with the exact decimal input sent for a
 JavaScript number. Matches that depended on rounding through `float8` disappear.
-To compare deliberately at double precision, cast the column and the bound
-operand explicitly:
+To compare deliberately at double precision, bind `[0.1]` as `$1` and cast
+both operands in SQL.
 
-```typescript
-await orm.raw(
-  'SELECT id FROM measurements WHERE CAST(amount AS double precision) = ANY(CAST($1 AS double precision[]))',
-  [[0.1]],
-);
+```sql
+SELECT id
+FROM measurements
+WHERE amount::double precision = ANY($1::double precision[]);
 ```
 
 For narrow integer columns, every member of an inferred array must fit the
