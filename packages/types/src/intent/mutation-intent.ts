@@ -63,8 +63,10 @@ export interface InsertFromIntent {
 	readonly sourceQuery?: QueryIntent | undefined;
 
 	/**
-	 * Optional target column names. If omitted, use the names from a resolvable
-	 * `sourceQuery` projection or copy the source columns by position.
+	 * Optional target column names. When omitted, the PostgreSQL NQL bundle
+	 * compiler pairs direct model table columns by logical name. Bound sources
+	 * can infer names from a resolved `sourceQuery` projection. The standalone
+	 * PostgreSQL compiler still uses position for direct copies without a list.
 	 */
 	readonly columns?: readonly string[] | undefined;
 

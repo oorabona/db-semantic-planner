@@ -95,7 +95,7 @@ describe('ReplEngine', () => {
 			const write =
 				'insert into target_rows from source_rows | select id | bind copied\ncopied | select id';
 			const writeSql =
-				'WITH copied AS (INSERT INTO target_rows SELECT * FROM source_rows RETURNING target_rows.id AS id) SELECT copied.id FROM copied';
+				'WITH copied AS (INSERT INTO target_rows (id) SELECT id AS id FROM source_rows RETURNING target_rows.id AS id) SELECT copied.id FROM copied';
 			const read = 'source_rows | select id';
 			const readSql = 'SELECT source_rows.id FROM source_rows';
 			const shadowedWrite =
