@@ -101,7 +101,22 @@ const namingRuntime = [
 	'identityNaming',
 	'getNamingPluginForDbCasing',
 ];
-const internalRuntimeBrands = ['OUTER_REF_BRAND'];
+const internalRuntimeBrands = [
+	'CAPTURED_ARRAY_SOURCE',
+	'FIELD_REF_INTENT_IDENTITY',
+	'FLUENT_BATCH_ROW_IDENTITY',
+	'NQL_EXPRESSION_IDENTITY',
+	'OUTER_REF_BRAND',
+	'PARAM_EXPRESSION_IDENTITY',
+	'PARAM_INTENT_IDENTITY',
+	'SQL_RAW_MARKER',
+	'SUBQUERY_EXPRESSION_BRAND',
+	'brandIssuedValue',
+	'inheritValueMarks',
+	'isIssuedValue',
+	'issueValue',
+	'issuedValueMark',
+];
 const internalNames = [
 	...namingRuntime,
 	...internalRuntimeBrands,

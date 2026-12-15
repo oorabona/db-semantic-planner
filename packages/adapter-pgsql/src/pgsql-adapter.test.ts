@@ -551,7 +551,7 @@ describe('owned compiled reads', () => {
 		await read(variant).all();
 		expect(pool.query).toHaveBeenLastCalledWith(
 			'SELECT files.id FROM files WHERE files.id = ANY (CAST($1 AS int4[]))',
-			[[2]],
+			[[1]],
 		);
 		expect(read(variant).dump().meta?.compileCache).toEqual({
 			state: 'bypassed',

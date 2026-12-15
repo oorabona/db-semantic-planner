@@ -1,4 +1,9 @@
-import { brandValue, EXPRESSION_BRAND, PREDICATE_BRAND } from '@dbsp/types';
+import { EXPRESSION_BRAND, PREDICATE_BRAND } from '@dbsp/types';
+import {
+	brandIssuedValue,
+	issueValue,
+	PARAM_EXPRESSION_IDENTITY,
+} from '@dbsp/types/internal';
 /**
  * @module expressions
  * Dialect-agnostic expression primitives for custom operators, functions, and type casts.
@@ -99,8 +104,10 @@ export class ExpressionRef {
 	readonly intent: ExpressionIntent;
 
 	constructor(intent: ExpressionIntent) {
-		brandValue(this, EXPRESSION_BRAND, true);
+		brandIssuedValue(this, EXPRESSION_BRAND, true);
 		this.intent = Object.freeze(intent);
+		if (Object.getOwnPropertyDescriptor(intent, 'kind')?.value === 'param')
+			issueValue(this, PARAM_EXPRESSION_IDENTITY);
 	}
 
 	/**
@@ -221,7 +228,7 @@ class ExpressionPredicateRef extends ExpressionRef {
 
 	constructor(intent: StandaloneWhereExpressionIntent) {
 		super(Object.freeze(intent));
-		brandValue(this, PREDICATE_BRAND, PREDICATE_REF_DISCRIMINATOR);
+		brandIssuedValue(this, PREDICATE_BRAND, PREDICATE_REF_DISCRIMINATOR);
 		Object.freeze(this);
 	}
 
@@ -244,7 +251,7 @@ class WhereOnlyPredicateRef {
 	declare readonly [PREDICATE_BRAND]: typeof PREDICATE_REF_DISCRIMINATOR;
 
 	constructor(readonly intent: WhereIntent) {
-		brandValue(this, PREDICATE_BRAND, PREDICATE_REF_DISCRIMINATOR);
+		brandIssuedValue(this, PREDICATE_BRAND, PREDICATE_REF_DISCRIMINATOR);
 		if (intent.kind === 'and' || intent.kind === 'or') {
 			Object.freeze(intent.conditions);
 		}

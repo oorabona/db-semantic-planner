@@ -12,8 +12,12 @@ import {
 	type ParamIntent,
 } from '@dbsp/types';
 import {
+	CAPTURED_ARRAY_SOURCE,
 	createNqlBindingRef,
 	explainUnsupportedNqlBindingIncludeHop,
+	FIELD_REF_INTENT_IDENTITY,
+	issueValue,
+	PARAM_INTENT_IDENTITY,
 } from '@dbsp/types/internal';
 import { NqlErrorCodes, NqlSemanticException } from '../errors/types.js';
 import type {
@@ -59,11 +63,13 @@ function assertParamNameAllowed(
 	}
 }
 
-function assertParamValueAllowed(
+function captureParamValue(
 	name: string,
 	value: unknown,
+	readAccessors: boolean,
 	enclosing: readonly unknown[][] = [],
-): void {
+	snapshots?: WeakMap<unknown[], unknown[]>,
+): unknown {
 	if (value === undefined) {
 		throw new NqlSemanticException(
 			NqlErrorCodes.SEM_INVALID_SYNTAX,
@@ -83,11 +89,34 @@ function assertParamValueAllowed(
 				`Named parameter :${name} contains a cycle`,
 			);
 		}
+		const snapshot = snapshots?.get(value);
+		if (snapshot !== undefined) return snapshot;
 		const path = [...enclosing, value];
-		for (let i = 0; i < value.length; i++) {
-			assertParamValueAllowed(`${name}[${i}]`, value[i], path);
+		const length = readAccessors
+			? value.length
+			: (Object.getOwnPropertyDescriptor(value, 'length')?.value as number);
+		const captured = readAccessors ? new Array<unknown>(length) : value;
+		for (let i = 0; i < length; i++) {
+			const indexName = `${name}[${i}]`;
+			if (readAccessors) {
+				captured[i] = captureParamValue(
+					indexName,
+					value[i],
+					true,
+					path,
+					snapshots,
+				);
+			} else {
+				const descriptor = Object.getOwnPropertyDescriptor(value, i);
+				if (descriptor && 'value' in descriptor)
+					captureParamValue(indexName, descriptor.value, false, path);
+			}
 		}
+		if (!readAccessors) return value;
+		snapshots?.set(value, captured);
+		return issueValue(captured, CAPTURED_ARRAY_SOURCE, value);
 	}
+	return value;
 }
 
 /**
@@ -99,8 +128,23 @@ export function validateParamsMap(
 ): void {
 	for (const key of Object.getOwnPropertyNames(params)) {
 		assertParamNameAllowed(key, ctx);
-		assertParamValueAllowed(key, params[key]);
+		const descriptor = Object.getOwnPropertyDescriptor(params, key);
+		if (descriptor && 'value' in descriptor)
+			captureParamValue(key, descriptor.value, false);
 	}
+}
+
+export function captureParamsMap(
+	params: Readonly<Record<string, unknown>>,
+	ctx: Pick<CompilerContext, 'allowInternalParams'>,
+): Readonly<Record<string, unknown>> {
+	const captured: Record<string, unknown> = Object.create(null);
+	const snapshots = new WeakMap<unknown[], unknown[]>();
+	for (const key of Object.getOwnPropertyNames(params)) {
+		assertParamNameAllowed(key, ctx);
+		captured[key] = captureParamValue(key, params[key], true, [], snapshots);
+	}
+	return captured;
 }
 
 /**
@@ -117,9 +161,10 @@ export function resolveNamedParam(
 			`Named parameter :${name} is not bound`,
 		);
 	}
-	const value = ctx.params[name];
-	assertParamValueAllowed(name, value);
-	return { kind: 'param', value };
+	return issueValue(
+		{ kind: 'param', value: ctx.params[name] },
+		PARAM_INTENT_IDENTITY,
+	);
 }
 
 function resolveNamedParamValue(ctx: CompilerContext, name: string): unknown {
@@ -708,11 +753,14 @@ export function resolveFilterValue(
 			if (ctx.currentRelationTarget && !column.includes('.')) {
 				ctx.validator?.validateColumn(ctx.currentRelationTarget, column);
 			}
-			return {
-				kind: 'fieldRef',
-				column,
-				scope: 'inner',
-			} satisfies FieldRef;
+			return issueValue(
+				{
+					kind: 'fieldRef',
+					column,
+					scope: 'inner',
+				} satisfies FieldRef,
+				FIELD_REF_INTENT_IDENTITY,
+			);
 		}
 		// outer alias-prefixed: e.g., "x.col" when outerAliases includes "x"
 		const firstSegment = segments[0];
@@ -727,23 +775,29 @@ export function resolveFilterValue(
 			if (ctx.currentFromTable && !column.includes('.')) {
 				ctx.validator?.validateColumn(ctx.currentFromTable, column);
 			}
-			return {
-				kind: 'fieldRef',
-				column,
-				scope: 'outer',
-				alias: firstSegment,
-			} satisfies FieldRef;
+			return issueValue(
+				{
+					kind: 'fieldRef',
+					column,
+					scope: 'outer',
+					alias: firstSegment,
+				} satisfies FieldRef,
+				FIELD_REF_INTENT_IDENTITY,
+			);
 		}
 		// bare column in aliased context → outer scope reference to root table
 		const bareColumn = segments.join('.');
 		if (ctx.currentFromTable && !bareColumn.includes('.')) {
 			ctx.validator?.validateColumn(ctx.currentFromTable, bareColumn);
 		}
-		return {
-			kind: 'fieldRef',
-			column: bareColumn,
-			scope: 'outer',
-		} satisfies FieldRef;
+		return issueValue(
+			{
+				kind: 'fieldRef',
+				column: bareColumn,
+				scope: 'outer',
+			} satisfies FieldRef,
+			FIELD_REF_INTENT_IDENTITY,
+		);
 	}
 
 	// Non-path expressions (literals, functions, etc.) → standard value

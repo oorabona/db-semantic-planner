@@ -93,7 +93,7 @@ Every argument belongs to one of four classes, recorded per argument in the appe
    - the schema `ref()` marker (`REF_BRAND`, `schema.ts:654`). On the right of a filter its `target` resolves to a
      column, as today (`resolved-conditions.ts:56`, `:1102`; `eq('users.id', ref('filter.id'))` gives `ON users.id =
      filter.id`, `batch-values.test.ts:222`). `param(ref(...))` stays opaque;
-   - the result of `outerRef(column)`, a plain `{ kind: 'ref', column, outer: true }`. It keeps its `outer` marker
+   - the result of `outerRef(column)`, a marked `{ kind: 'ref', column, outer: true }`. It keeps its `outer` marker
      until core's scope resolver binds it, and is never bound as a parameter.
 
    A `QueryBuilder` or `SubqueryBuilder` in a leaf becomes a scalar subquery expression. Its filter policy has three
@@ -102,7 +102,12 @@ Every argument belongs to one of four classes, recorded per argument in the appe
    - its own registered policy;
    - an explicit opt-out.
 
-   An expression object is never bound as a parameter.
+   The factory or builder constructor registers the identity in the shared
+   brand registry. In a mixed value position, an application record with
+   the same keys binds whole as data. Use `param(value)` to bind a value and
+   `outerRef(column)` to refer to an enclosing scope. In the typed
+   `kind: 'function'` form, compiler-issued arguments retain their meaning
+   and plain documents bind whole. Use `fn()` for public expression objects.
 2. **A plain value follows the position.**
    - **Reference position:**
      - a string is a column;

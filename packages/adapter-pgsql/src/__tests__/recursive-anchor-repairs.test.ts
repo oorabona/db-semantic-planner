@@ -33,7 +33,12 @@ import {
 } from '@dbsp/core';
 import type { RecursiveIntent, WhereIntent } from '@dbsp/types';
 import { NotYetSupportedError } from '@dbsp/types';
-import { markNqlTrustedRelationFilter } from '@dbsp/types/internal';
+import {
+	FIELD_REF_INTENT_IDENTITY,
+	issueValue,
+	markNqlTrustedRelationFilter,
+	PARAM_INTENT_IDENTITY,
+} from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
@@ -209,7 +214,13 @@ describe('#891 recursive anchor review repairs', () => {
 		],
 		[
 			'field reference',
-			eq('score', { kind: 'fieldRef', column: 'id', scope: 'inner' }),
+			eq(
+				'score',
+				issueValue(
+					{ kind: 'fieldRef', column: 'id', scope: 'inner' },
+					FIELD_REF_INTENT_IDENTITY,
+				),
+			),
 			'__n.score = __n.id',
 			[],
 		],
@@ -481,12 +492,18 @@ describe('#891 recursive anchor review repairs', () => {
 	function namedOuter(alias: string) {
 		return exists('posts', {
 			where: exists('comments', {
-				where: eq('score', {
-					kind: 'fieldRef',
-					column: 'id',
-					scope: 'outer',
-					alias,
-				}),
+				where: eq(
+					'score',
+					issueValue(
+						{
+							kind: 'fieldRef',
+							column: 'id',
+							scope: 'outer',
+							alias,
+						},
+						FIELD_REF_INTENT_IDENTITY,
+					),
+				),
 			}),
 		});
 	}
@@ -958,7 +975,7 @@ describe('start.where resolves through core (#891 slice 4)', () => {
 		],
 		[
 			'ParamIntent',
-			eq('id', { kind: 'param', value: 3 }),
+			eq('id', issueValue({ kind: 'param', value: 3 }, PARAM_INTENT_IDENTITY)),
 			'__n.id = CAST($1 AS int4)',
 			[3],
 		],
@@ -988,11 +1005,11 @@ describe('start.where resolves through core (#891 slice 4)', () => {
 			[pr],
 		],
 		[
-			'paramintent-nested',
+			'plain param-shaped document',
 			'eq',
 			eq('data', { kind: 'param', value: { kind: 'param', value: 'payload' } }),
 			'__n.data = CAST($1 AS jsonb)',
-			[{ kind: 'param', value: 'payload' }],
+			[{ kind: 'param', value: { kind: 'param', value: 'payload' } }],
 		],
 		[
 			'param-wrapper',

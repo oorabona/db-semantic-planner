@@ -491,6 +491,82 @@ describe('includes via relation paths in SELECT', () => {
 });
 
 describe('binding-final query sources', () => {
+	it('reports an invalid named getter at compilation, even when used', () => {
+		let reads = 0;
+		const compiler = new NqlCompiler(
+			{
+				params: {
+					get id() {
+						reads++;
+						return Number.NaN;
+					},
+				},
+			},
+			schema,
+		);
+		expect(reads).toBe(0);
+		expect(() =>
+			compiler.compile(parseProgram('users | where id = :id')),
+		).toThrow('Named parameter :id must be a finite number');
+		expect(reads).toBe(1);
+	});
+
+	it('captures a shared initial array slot once across its appearances', () => {
+		let observed = 0;
+		const slot = Object.defineProperty([0], '0', { get: () => ++observed });
+		const compiler = new NqlCompiler(
+			{ params: { input: [slot, slot] } },
+			schema,
+		);
+		const report = compiler.compile(parseProgram('users | where id = :input'));
+		expect(report.query?.where).toEqual({
+			kind: 'comparison',
+			field: 'id',
+			operator: 'eq',
+			value: { kind: 'param', value: [[1], [1]] },
+		});
+		expect(observed).toBe(1);
+	});
+
+	it('captures each initial value afresh after a failed compile', () => {
+		let observed = 0;
+		let limit = Number.NaN;
+		const options = {
+			params: {
+				get id() {
+					return ++observed;
+				},
+				get unused() {
+					return limit;
+				},
+			},
+		};
+		const compiler = new NqlCompiler(options, schema);
+		const program = parseProgram('users | where id = :id | select id');
+		expect(observed).toBe(0);
+		expect(() => compiler.compile(program)).toThrow(
+			'Named parameter :unused must be a finite number',
+		);
+		expect(observed).toBe(1);
+		limit = 8;
+		expect(compiler.compile(program).query?.where).toEqual({
+			kind: 'comparison',
+			field: 'id',
+			operator: 'eq',
+			value: { kind: 'param', value: 2 },
+		});
+		expect(compiler.compile(program).query?.where).toEqual({
+			kind: 'comparison',
+			field: 'id',
+			operator: 'eq',
+			value: { kind: 'param', value: 3 },
+		});
+		expect(observed).toBe(3);
+		expect(
+			() => new NqlCompiler({ params: { unused: Number.NaN } }, schema),
+		).toThrow('Named parameter :unused must be a finite number');
+	});
+
 	it('does not leak virtual binding tables across successful compile calls on a reused compiler', () => {
 		const compiler = new NqlCompiler(undefined, schema);
 

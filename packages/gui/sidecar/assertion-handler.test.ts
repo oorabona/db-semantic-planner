@@ -374,6 +374,11 @@ describe('handleRunAssertions', () => {
 
 const mutationCases: [string, string, unknown[]][] = [
 	[
+		"update users set name = 'x' where some(posts as p, p.id = id)",
+		'UPDATE users SET name = $1 WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.user_id AND posts_exists_0.id = users.id)',
+		['x'],
+	],
+	[
 		"insert into users set id = 1, name = 'x'",
 		'INSERT INTO users (id, name) VALUES ($1, $2)',
 		[1, 'x'],
@@ -399,9 +404,13 @@ describe('handleRunAssertions — mutations', () => {
 	it.each(mutationCases)(
 		"compiles the NQL mutation %s with the connection's model",
 		async (nql, sql, params) => {
-			const { schema } = await import('@dbsp/core');
+			const { ref, schema } = await import('@dbsp/core');
 			const model = schema({
 				users: { id: { type: 'integer', primaryKey: true }, name: 'string' },
+				posts: {
+					id: { type: 'integer', primaryKey: true },
+					user_id: ref('users', { as: 'author', inverse: 'posts' }),
+				},
 			}).model;
 			const result = await handleRunAssertions(
 				{

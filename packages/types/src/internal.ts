@@ -15,6 +15,12 @@ import type {
 	NqlBindingRelationType,
 	RelationIR,
 } from './model-ir.js';
+import {
+	inheritValueMarks,
+	isIssuedValue,
+	issuedValueMark,
+	issueValue,
+} from './value-brands.js';
 
 // Internal-only build utilities (NOT part of public API)
 export type { IntentBuilder, Mutable } from './builders.js';
@@ -22,7 +28,22 @@ export {
 	belongsToManyTraversalRefusal,
 	dropsJoinIncludeData,
 } from './intent/join-include.js';
-export { OUTER_REF_BRAND } from './value-brands.js';
+export {
+	brandIssuedValue,
+	CAPTURED_ARRAY_SOURCE,
+	FIELD_REF_INTENT_IDENTITY,
+	FLUENT_BATCH_ROW_IDENTITY,
+	inheritValueMarks,
+	isIssuedValue,
+	issuedValueMark,
+	issueValue,
+	NQL_EXPRESSION_IDENTITY,
+	OUTER_REF_BRAND,
+	PARAM_EXPRESSION_IDENTITY,
+	PARAM_INTENT_IDENTITY,
+	SQL_RAW_MARKER,
+	SUBQUERY_EXPRESSION_BRAND,
+} from './value-brands.js';
 
 /** @internal Minimal relation shape needed to validate NQL binding include hops. */
 export interface NqlBindingIncludeRelationShape {
@@ -122,7 +143,7 @@ export const NQL_INTERNAL_COMPILER_OPTIONS: unique symbol = Symbol(
 	'@dbsp/nql/internalCompilerOptions',
 );
 
-const NQL_BINDING_REF = Symbol('@dbsp/nql/bindingRef');
+const NQL_BINDING_REF = Symbol.for('@dbsp/nql/bindingRef');
 const NQL_TRUSTED_RELATION_FILTER = Symbol('@dbsp/nql/trustedRelationFilter');
 
 /**
@@ -143,23 +164,12 @@ export function createNqlBindingRef(name: string): NqlBindingRef {
 		value: true,
 		enumerable: false,
 	});
-	return ref as NqlBindingRef;
+	return issueValue(ref as NqlBindingRef, NQL_BINDING_REF);
 }
 
 /** @internal */
 export function isNqlBindingRef(value: unknown): value is NqlBindingRef {
-	if (value === null || typeof value !== 'object') {
-		return false;
-	}
-	const record = value as {
-		readonly name?: unknown;
-		readonly [NQL_BINDING_REF]?: unknown;
-	};
-	return (
-		Object.hasOwn(record, NQL_BINDING_REF) &&
-		record[NQL_BINDING_REF] === true &&
-		typeof record.name === 'string'
-	);
+	return issuedValueMark(value, NQL_BINDING_REF) === true;
 }
 
 /** @internal */
@@ -616,18 +626,41 @@ function snapshotPlanningValue<T>(
 		unknown
 	>;
 	seen.set(value, copy);
+	const kind = Array.isArray(value)
+		? undefined
+		: Object.getOwnPropertyDescriptor(value, 'kind')?.value;
+	const copyMixed = (operand: unknown) =>
+		isIssuedValue(operand) ? snapshotPlanningValue(operand, seen) : operand;
 	for (const key of Reflect.ownKeys(value)) {
 		const descriptor = Object.getOwnPropertyDescriptor(value, key);
 		if (!descriptor || !('value' in descriptor) || key === 'length') continue;
+		const child: unknown = descriptor.value;
+		let snapshot: unknown;
+		if (
+			typeof key === 'symbol' ||
+			key === 'value' ||
+			key === 'values' ||
+			key === 'pattern' ||
+			key === 'key'
+		) {
+			snapshot = child;
+		} else if (
+			((kind === 'function' && key === 'args') ||
+				(kind === 'aggregate' && key === 'extraArgs')) &&
+			Array.isArray(child)
+		) {
+			snapshot = Object.freeze(child.map(copyMixed));
+		} else if (kind === 'arithmetic' && (key === 'left' || key === 'right')) {
+			snapshot = copyMixed(child);
+		} else {
+			snapshot = snapshotPlanningValue(child, seen);
+		}
 		Object.defineProperty(copy, key, {
 			enumerable: descriptor.enumerable === true,
-			value:
-				typeof key === 'symbol' || key === 'value' || key === 'values'
-					? descriptor.value
-					: snapshotPlanningValue(descriptor.value, seen),
+			value: snapshot,
 		});
 	}
-	return Object.freeze(copy) as T;
+	return Object.freeze(inheritValueMarks(value, copy)) as T;
 }
 
 export function markPlannedReport<T extends import('./planner.js').PlanReport>(

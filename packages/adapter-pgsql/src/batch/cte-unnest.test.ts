@@ -3009,7 +3009,7 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 								{
 									kind: 'function',
 									name: 'lower',
-									args: [{ kind: 'column', column: 'name' }],
+									args: ['name'],
 								},
 							],
 						},

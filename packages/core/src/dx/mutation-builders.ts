@@ -6,6 +6,14 @@
 
 import { isParamIntent } from '@dbsp/types';
 import {
+	FLUENT_BATCH_ROW_IDENTITY,
+	inheritValueMarks,
+	isIssuedValue,
+	issuedValueMark,
+	issueValue,
+	PARAM_INTENT_IDENTITY,
+} from '@dbsp/types/internal';
+import {
 	type Adapter,
 	type CompiledQuery,
 	type CompileOptions,
@@ -36,10 +44,8 @@ import { type BatchValuesRef, isBatchValuesRef } from './batch-values.js';
 import { andWhere } from './builder-utils.js';
 import {
 	assertValidMarkedMutationBuilder,
-	coerceInitialMutationValue,
 	coerceValue,
-	DeferredMutationValue,
-	leafKind,
+	paramWrapperValue,
 } from './coerce.js';
 import {
 	ExecutionError,
@@ -72,6 +78,14 @@ import {
 	runOnErrorHooks,
 	withReentrancyGuard,
 } from './hooks.js';
+import {
+	assertNqlHookCell,
+	captureNqlHookValue,
+	copyHookDocument,
+	copyNqlCaptures,
+	markNqlCapture,
+	observedMutationRow,
+} from './mutation-capture.js';
 import type { WhereFilter } from './object-filter.js';
 import { readCondition } from './read-condition.js';
 import type { RefDefinition } from './schema.js';
@@ -160,32 +174,32 @@ type MutationReturningRow<T, K extends MutationKey<T>> = T extends object
 type MutationWhereCondition = WhereIntent | PredicateRef;
 
 /**
- * Coerce the values of one mutation payload as value leaves (ADR 0011): a
- * `ColumnRef`, a `SubqueryExpression`, a select query builder or a
- * `subquery(table)` builder becomes an `ExpressionRef` (a builder keeps its
- * filter policy), any other builder and an unfinished `caseWhen()` are
- * refused, a `sql()` marker is kept, and plain values are returned unchanged. The
- * result is always a new object holding the given keys.
+ * Snapshot the row container and retain its unread slots. Issued builders
+ * whose role is already known can be refused at the acceptance boundary.
  */
 function coerceMutationValues<T extends object>(
 	data: T,
 	helper: 'insert' | 'update' | 'upsert',
 	keys: Iterable<string> = Object.keys(data),
-	initialValues = false,
+	deferExpressions = false,
 ): T {
-	const row = data as Record<string, unknown>;
-	const entries: [string, unknown][] = [];
+	const output: Record<string, unknown> = {};
 	for (const key of keys) {
-		const value = row[key];
-		const leaf = initialValues
-			? coerceInitialMutationValue(value, helper)
-			: isSqlRaw(value)
-				? value
-				: coerceValue(value, helper, 'mutation value');
-		entries.push([key, leaf]);
+		const descriptor = Object.getOwnPropertyDescriptor(data, key);
+		if (!descriptor) continue;
+		if ('value' in descriptor && isIssuedValue(descriptor.value)) {
+			if (deferExpressions)
+				assertValidMarkedMutationBuilder(descriptor.value, helper);
+			else if (!isSqlRaw(descriptor.value))
+				descriptor.value = coerceValue(
+					descriptor.value,
+					helper,
+					'mutation value',
+				);
+		}
+		Object.defineProperty(output, key, descriptor);
 	}
-	// Always a new object: the builder never holds the caller's row (#648).
-	return Object.fromEntries(entries) as T;
+	return output as T;
 }
 
 function toWhereIntent(condition: MutationWhereCondition): WhereIntent {
@@ -634,13 +648,24 @@ async function runMutationWithHooksInner<
 			store.afterMutationObservers.length > 0 ||
 			store.afterMutation.length > 0
 		) {
+			const written = writtenValuesOf(executedIntent);
+			const observed =
+				written === undefined
+					? executedIntent
+					: withWrittenValues(
+							executedIntent,
+							Array.isArray(written)
+								? written.map(observedMutationRow)
+								: observedMutationRow(written as Record<string, unknown>),
+							opts.nql === true,
+						);
 			const { cardinality: executedCardinality, data: executedData } =
-				extractMutationIntentData(executedIntent);
+				extractMutationIntentData(observed);
 			const correlationId = acceptance.correlationId();
 			const afterCtx: MutationHookContext = Object.freeze({
 				table: executedIntent.table,
 				operation: executedIntent.type as MutationOperation,
-				intent: executedIntent,
+				intent: observed,
 				cardinality: executedCardinality,
 				...(executedData !== undefined ? { data: executedData } : {}),
 				...(opts.schemaName !== undefined
@@ -748,43 +773,41 @@ function writtenValuesOf(intent: MutationIntent): WrittenValues | undefined {
 	}
 }
 
-/** Keep matching cells shared while copying their row containers. */
-function copyCell(cell: unknown, preserveDescriptors: boolean): unknown {
-	if (DeferredMutationValue.is(cell)) cell = cell.resolve(preserveDescriptors);
-	if (preserveDescriptors) return cell;
-	return isPlainParamCell(cell) ? { ...(cell as object) } : cell;
-}
-
-/** A `{ kind: 'param', value }` document (an NQL cell), not a branded DX expression. */
-function isPlainParamCell(cell: unknown): boolean {
-	return (
-		isParamIntent(cell) &&
-		[Object.prototype, null].includes(Object.getPrototypeOf(cell))
-	);
-}
-
 function copyRow(
 	row: Record<string, unknown>,
-	preserveDescriptors = false,
+	copies?: WeakMap<object, object>,
 ): Record<string, unknown> {
-	// Own data properties, so a column named `__proto__` stays a column.
-	return Object.fromEntries(
-		Object.keys(row).map((key) => [
-			key,
-			copyCell(row[key], preserveDescriptors),
-		]),
+	const descriptors = Object.getOwnPropertyDescriptors(row);
+	for (const descriptor of Object.values(descriptors)) {
+		if (
+			'value' in descriptor &&
+			(copies ||
+				issuedValueMark(descriptor.value, PARAM_INTENT_IDENTITY) === true)
+		)
+			descriptor.value = copyHookDocument(
+				descriptor.value,
+				copies ?? new WeakMap(),
+			);
+	}
+	const copy: Record<string, unknown> = Object.create(
+		Object.getPrototypeOf(row),
+		descriptors,
 	);
+	copyNqlCaptures(row, copy);
+	if (issuedValueMark(row, FLUENT_BATCH_ROW_IDENTITY) === true)
+		issueValue(copy, FLUENT_BATCH_ROW_IDENTITY);
+	return copy;
 }
 
 function copyWrittenValues(
 	values: WrittenValues,
-	preserveDescriptors = false,
+	copies?: WeakMap<object, object>,
 ): WrittenValues {
 	return Array.isArray(values)
 		? (values as readonly Record<string, unknown>[]).map((row) =>
-				copyRow(row, preserveDescriptors),
+				copyRow(row, copies),
 			)
-		: copyRow(values as Record<string, unknown>, preserveDescriptors);
+		: copyRow(values as Record<string, unknown>, copies);
 }
 
 /** The intent with its written-values member replaced (an NQL upsert keeps one row object for both branches). */
@@ -828,84 +851,78 @@ function withWrittenValues(
 
 function sameCell(a: unknown, b: unknown): boolean {
 	if (Object.is(a, b)) return true;
+	if (
+		issuedValueMark(a, PARAM_INTENT_IDENTITY) !== true ||
+		issuedValueMark(b, PARAM_INTENT_IDENTITY) !== true
+	)
+		return false;
+	const left = Object.getOwnPropertyDescriptor(a as object, 'value');
+	const right = Object.getOwnPropertyDescriptor(b as object, 'value');
 	return (
-		isParamIntent(a) &&
-		isParamIntent(b) &&
-		Object.is((a as { value: unknown }).value, (b as { value: unknown }).value)
+		left !== undefined &&
+		right !== undefined &&
+		'value' in left &&
+		'value' in right &&
+		Object.is(left.value, right.value)
 	);
 }
 
-/** The NQL named-parameter rule (`@dbsp/nql` `assertParamValueAllowed`), for a cell a hook changed. */
-function assertNqlCellValue(
-	operation: string,
-	column: string,
-	value: unknown,
-	enclosing: readonly unknown[][] = [],
-): void {
-	if (value === undefined) {
-		throw new InvalidOperationError(
-			operation,
-			`beforeMutation value for column '${column}' must not be undefined; use null to bind SQL NULL`,
-		);
-	}
-	if (typeof value === 'number' && !Number.isFinite(value)) {
-		throw new InvalidOperationError(
-			operation,
-			`beforeMutation value for column '${column}' must be a finite number`,
-		);
-	}
-	if (Array.isArray(value)) {
-		if (enclosing.includes(value)) {
-			throw new InvalidOperationError(
-				operation,
-				`beforeMutation value for column '${column}' contains a cycle`,
-			);
-		}
-		const path = [...enclosing, value];
-		for (let i = 0; i < value.length; i++)
-			assertNqlCellValue(operation, `${column}[${i}]`, value[i], path);
-	}
-}
-
-/** `leafKind` words for a plain value an NQL hook may write. */
-const NQL_PLAIN_KINDS = new Set([
-	'null',
-	'a string',
-	'a number',
-	'a boolean',
-	'a bigint',
-	'an array',
-	'a Date',
-	'a plain object',
-]);
-
-function assertNqlCells(
+function prepareNqlHookRows(
 	operation: string,
 	rows: readonly Record<string, unknown>[],
 	previous: readonly Record<string, unknown>[] | undefined,
-): void {
-	rows.forEach((row, index) => {
+): Record<string, unknown>[] {
+	return rows.map((row, index) => {
 		const before = previous?.[index];
+		const descriptors = Object.getOwnPropertyDescriptors(row);
+		let normalized = false;
 		for (const column of Object.keys(row)) {
-			const cell = row[column];
-			if (before && column in before && sameCell(cell, before[column]))
+			const descriptor = descriptors[column];
+			if (!descriptor) continue;
+			if (!('value' in descriptor)) {
+				markNqlCapture(row, column);
 				continue;
-			const kind = leafKind(cell);
-			if (
-				!isParamIntent(cell) &&
-				!NQL_PLAIN_KINDS.has(kind) &&
-				kind !== 'undefined'
-			)
-				throw new InvalidOperationError(
-					operation,
-					`beforeMutation value for column '${column}' is ${kind}; an NQL mutation's hook data must be a plain value or a param cell`,
+			}
+			let cell = descriptor.value;
+			const prior = before && Object.getOwnPropertyDescriptor(before, column);
+			if (prior && 'value' in prior && sameCell(cell, prior.value)) continue;
+			const explicit =
+				issuedValueMark(cell, PARAM_INTENT_IDENTITY) === true
+					? undefined
+					: paramWrapperValue(cell);
+			if (explicit !== undefined) {
+				cell = issueValue(
+					{ kind: 'param', value: explicit.value },
+					PARAM_INTENT_IDENTITY,
 				);
-			assertNqlCellValue(
+				descriptor.value = cell;
+				normalized = true;
+			}
+			const parameter = issuedValueMark(cell, PARAM_INTENT_IDENTITY) === true;
+			if (!parameter) assertNqlHookCell(operation, column, cell);
+			const parameterValue =
+				parameter && cell !== null && typeof cell === 'object'
+					? Object.getOwnPropertyDescriptor(cell, 'value')
+					: undefined;
+			if (parameterValue && !('value' in parameterValue)) {
+				markNqlCapture(row, column);
+				continue;
+			}
+			captureNqlHookValue(
 				operation,
 				column,
-				isParamIntent(cell) ? (cell as { value: unknown }).value : cell,
+				parameter ? parameterValue?.value : cell,
+				true,
+				() => markNqlCapture(row, column),
 			);
 		}
+		if (!normalized) return row;
+		const copy: Record<string, unknown> = Object.create(
+			Object.getPrototypeOf(row),
+			descriptors,
+		);
+		copyNqlCaptures(row, copy);
+		return inheritValueMarks(row, copy);
 	});
 }
 
@@ -945,9 +962,7 @@ function createMutationHookAcceptance(
 		intent.matchInput === true;
 	let accepted: WrittenValues | undefined = (() => {
 		const values = writtenValuesOf(intent);
-		return values === undefined
-			? undefined
-			: copyWrittenValues(values, matchInput);
+		return values === undefined ? undefined : copyWrittenValues(values);
 	})();
 	let correlationId: string | undefined;
 
@@ -962,7 +977,7 @@ function createMutationHookAcceptance(
 				? fixedIntent
 				: withWrittenValues(
 						intent,
-						copyWrittenValues(accepted, matchInput),
+						copyWrittenValues(accepted, new WeakMap()),
 						ctx.nql,
 					);
 		const { cardinality, data } = extractMutationIntentData(view);
@@ -1001,25 +1016,25 @@ function createMutationHookAcceptance(
 						if (!ctx.nql && !matchInput)
 							return coerceMutationValues(row, op, rowKeys[index]);
 						// Check the accepted copy so a row accessor is read just once.
-						const copied = copyRow(row, matchInput);
+						const copied = copyRow(row);
 						if (matchInput) {
-							for (const cell of Object.values(copied))
-								assertValidMarkedMutationBuilder(cell, op);
+							for (const descriptor of Object.values(
+								Object.getOwnPropertyDescriptors(copied),
+							))
+								if ('value' in descriptor)
+									assertValidMarkedMutationBuilder(descriptor.value, op);
 						}
 						return copied;
 					},
 				);
-				if (ctx.nql)
-					assertNqlCells(
-						op,
-						coerced,
-						accepted as readonly Record<string, unknown>[] | undefined,
-					);
-				rows = coerced;
-				return copyWrittenValues(
-					rows as readonly Record<string, unknown>[],
-					matchInput,
-				);
+				rows = ctx.nql
+					? prepareNqlHookRows(
+							op,
+							coerced,
+							accepted as readonly Record<string, unknown>[] | undefined,
+						)
+					: coerced;
+				return copyWrittenValues(rows as readonly Record<string, unknown>[]);
 			}
 			case 'update': {
 				assertMutationObjectPayload('update', data);
@@ -1032,16 +1047,14 @@ function createMutationHookAcceptance(
 					Object.keys(data),
 				);
 				const coerced = ctx.nql
-					? copyRow(data)
+					? prepareNqlHookRows(
+							'update',
+							[copyRow(data)],
+							accepted === undefined
+								? undefined
+								: [accepted as Record<string, unknown>],
+						)[0]!
 					: coerceMutationValues(data, 'update');
-				if (ctx.nql)
-					assertNqlCells(
-						'update',
-						[coerced],
-						accepted === undefined
-							? undefined
-							: [accepted as Record<string, unknown>],
-					);
 				return copyWrittenValues(coerced);
 			}
 			case 'batchUpdate': {
@@ -1060,16 +1073,27 @@ function createMutationHookAcceptance(
 					},
 				);
 				assertMutationPayloadColumns('update', ctx.model, ctx.table, columns);
+				const fluent =
+					issuedValueMark(intent.updates[0], FLUENT_BATCH_ROW_IDENTITY) ===
+					true;
 				const batchRows = (data as readonly Record<string, unknown>[]).map(
-					(row) => copyRow(row),
+					(row) => {
+						const copy = copyRow(row);
+						for (const descriptor of Object.values(
+							Object.getOwnPropertyDescriptors(copy),
+						))
+							if ('value' in descriptor)
+								assertValidMarkedMutationBuilder(descriptor.value, 'update');
+						return fluent ? issueValue(copy, FLUENT_BATCH_ROW_IDENTITY) : copy;
+					},
 				);
-				if (ctx.nql)
-					assertNqlCells(
-						'update',
-						batchRows,
-						accepted as readonly Record<string, unknown>[] | undefined,
-					);
-				return batchRows;
+				return ctx.nql
+					? prepareNqlHookRows(
+							'update',
+							batchRows,
+							accepted as readonly Record<string, unknown>[] | undefined,
+						)
+					: batchRows;
 			}
 			default:
 				return refuseKey('data');
@@ -1142,13 +1166,15 @@ function copyReturning<
 }
 
 function copyLimit(limit: unknown): unknown {
-	return isPlainParamCell(limit) ? { ...(limit as object) } : limit;
+	if (issuedValueMark(limit, PARAM_INTENT_IDENTITY) === true)
+		return copyHookDocument(limit, new WeakMap());
+	return isParamIntent(limit) ? { ...limit } : limit;
 }
 
 function copyRows(
 	rows: readonly Record<string, unknown>[] | undefined,
 ): Record<string, unknown>[] | undefined {
-	return rows?.map((row) => ({ ...row }));
+	return rows?.map((row) => copyRow(row));
 }
 
 /**
@@ -1160,21 +1186,20 @@ function copyRows(
  */
 export function copyMutationIntent<TIntent extends MutationIntent>(
 	intent: TIntent,
+	copyDocuments = false,
 ): TIntent {
 	const base = intent as MutationIntent;
+	const documents = copyDocuments ? new WeakMap<object, object>() : undefined;
+	const copyDataRow = (row: Record<string, unknown>) => copyRow(row, documents);
 	switch (base.type) {
 		case 'insert':
 			return {
 				...base,
-				values: base.values.map((row) =>
-					copyRow(row, base.matchInput === true),
-				),
+				values: base.values.map(copyDataRow),
 				...copyReturning(base),
 			} as unknown as TIntent;
 		case 'upsert': {
-			const values = base.values.map((row) =>
-				copyRow(row, base.matchInput === true),
-			);
+			const values = base.values.map(copyDataRow);
 			const sharedRow =
 				base.action.type === 'doUpdate' &&
 				base.values.length === 1 &&
@@ -1186,7 +1211,7 @@ export function copyMutationIntent<TIntent extends MutationIntent>(
 							...(base.action.set !== undefined && {
 								set: sharedRow
 									? (values[0] as Record<string, unknown>)
-									: copyRow(base.action.set),
+									: copyDataRow(base.action.set),
 							}),
 						}
 					: { ...base.action };
@@ -1205,16 +1230,16 @@ export function copyMutationIntent<TIntent extends MutationIntent>(
 		case 'update':
 			return {
 				...base,
-				set: copyRow(base.set),
+				set: copyDataRow(base.set),
 				...copyReturning(base),
 			} as unknown as TIntent;
 		case 'batchUpdate':
 			return {
 				...base,
 				matchColumns: [...base.matchColumns],
-				updates: base.updates.map((row) => copyRow(row)),
+				updates: base.updates.map(copyDataRow),
 				...(base.scalarSet !== undefined && {
-					scalarSet: copyRow(base.scalarSet),
+					scalarSet: copyDataRow(base.scalarSet),
 				}),
 				...copyReturning(base),
 			} as unknown as TIntent;
@@ -1262,7 +1287,7 @@ export function copyMutationIntent<TIntent extends MutationIntent>(
 						? {
 								...base.action,
 								...(base.action.set !== undefined && {
-									set: copyRow(base.action.set),
+									set: copyDataRow(base.action.set),
 								}),
 							}
 						: { ...base.action },
@@ -1327,6 +1352,7 @@ abstract class MutationBuilderBase<
 		this.inTransaction = opts.inTransaction;
 		this.issueBatchRead = opts.issueBatchRead;
 		this.cteChain = opts.cteChain;
+		issueValue(this, NON_SUBQUERY_BUILDER_BRAND);
 	}
 
 	/** Label used in ExecutionError messages (e.g. 'insert', 'update'). */
@@ -1400,10 +1426,17 @@ abstract class MutationBuilderBase<
 			}),
 		};
 
+		const hasConflictAssignment =
+			intent.type === 'upsert_select' &&
+			intent.action.type === 'doUpdate' &&
+			intent.action.set !== undefined;
 		return {
 			sql: compiled.sql,
 			parameters: compiled.parameters,
-			intent,
+			intent:
+				hasConflictAssignment || writtenValuesOf(intent) !== undefined
+					? copyMutationIntent(intent, true)
+					: intent,
 			meta,
 		};
 	}
@@ -1792,13 +1825,15 @@ export class UpdateBuilder<
 		},
 	) {
 		super(opts);
-		this.setData = { ...(opts.set ?? {}) };
+		this.setData = copyRow(opts.set ?? {});
 		this.whereIntent = opts.where;
 		this.allowAllFlag = opts.allowAll ?? false;
 		this.batchMatchColumns = opts.batchMatchColumns && [
 			...opts.batchMatchColumns,
 		];
-		this.batchData = copyRows(opts.batchData);
+		this.batchData = copyRows(opts.batchData)?.map((row) =>
+			issueValue(row, FLUENT_BATCH_ROW_IDENTITY),
+		);
 	}
 
 	/**
@@ -1819,7 +1854,16 @@ export class UpdateBuilder<
 		return this.keepingDuplicateMatchCheck(
 			new UpdateBuilder<TRow, TResult>({
 				...this.baseOpts,
-				set: coerceMutationValues({ ...this.setData, ...data }, 'update'),
+				set: coerceMutationValues(
+					Object.defineProperties(
+						{},
+						{
+							...Object.getOwnPropertyDescriptors(this.setData),
+							...Object.getOwnPropertyDescriptors(data),
+						},
+					),
+					'update',
+				),
 				where: this.whereIntent,
 				allowAll: this.allowAllFlag,
 				returning: this.returningColumns,

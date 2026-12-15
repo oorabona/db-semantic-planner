@@ -885,10 +885,12 @@ describe('expression-constructor leaf refusals (ADR 0011)', () => {
 		},
 	);
 
-	it('R3 structural builder objects: refused by name in fn(), never compiled (ADR 0011 delivery 5)', () => {
+	it('fn() refuses unissued builder-shaped arguments as plain objects', () => {
+		const message =
+			'Invalid fn: a plain object is not an expression argument; use literal(null), param(value) or an expression';
 		expectInvalid(
 			() => fn('abs', { buildIntent: () => bodyIntent } as never),
-			`Invalid fn: ${NOT_A_SUBQUERY}`,
+			message,
 		);
 		expectInvalid(
 			() =>
@@ -896,7 +898,7 @@ describe('expression-constructor leaf refusals (ADR 0011)', () => {
 					buildIntent: () => bodyIntent,
 					buildSubqueryIntent: () => bodyIntent,
 				} as never),
-			`Invalid fn: ${NOT_A_SUBQUERY}`,
+			message,
 		);
 	});
 

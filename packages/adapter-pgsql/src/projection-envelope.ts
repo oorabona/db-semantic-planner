@@ -23,6 +23,7 @@ import {
 	truncateIdentifier,
 } from './column-metadata.js';
 import {
+	compiledCaptureFor,
 	detachedPublishedParameters,
 	rememberCompiledCapture,
 } from './compiled-parameter-capture.js';
@@ -321,7 +322,7 @@ export function fromCompiledQuery<T = unknown>(
 	const ast = compiledStatementAsts.get(compiled);
 	return makeEnvelope<T>({
 		sql: compiled.sql,
-		parameters: compiled.parameters,
+		parameters: compiledCaptureFor(compiled) ?? compiled.parameters,
 		...(ast !== undefined ? { ast } : {}),
 		...(requiresUnnamedCompiledQuery(compiled) && {
 			requiresUnnamedExecution: true,
@@ -787,6 +788,7 @@ export function expressionColumn(
 
 export function finalizeEnvelope<T = unknown>(
 	env: ProjectionEnvelope,
+	mode: 'read' | 'write' = 'read',
 ): CompiledQuery<T> {
 	if (env.projection.kind === 'dropped') {
 		if (env.projection.hadConvertibleSource) {
@@ -801,7 +803,7 @@ export function finalizeEnvelope<T = unknown>(
 			hydrationPlan?: PlanReport;
 		} = {
 			sql: env.sql,
-			parameters: detachedPublishedParameters(env.parameters),
+			parameters: detachedPublishedParameters(env.parameters, mode === 'write'),
 			parameterSources: env.parameters,
 			columnMetadata: new Map<string, CompiledColumnMetadata>(),
 			...(env.projection.outputKeyMap !== undefined && {
@@ -850,7 +852,7 @@ export function finalizeEnvelope<T = unknown>(
 		hydrationPlan?: PlanReport;
 	} = {
 		sql: env.sql,
-		parameters: detachedPublishedParameters(env.parameters),
+		parameters: detachedPublishedParameters(env.parameters, mode === 'write'),
 		parameterSources: env.parameters,
 		columnMetadata,
 		outputKeyMap,

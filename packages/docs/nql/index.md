@@ -181,6 +181,12 @@ const query = adapter.compile(compiled.ast, { model: db.model });
 
 Resolution uses own properties on the params object. `{ p: null }` binds SQL `NULL`; a missing `p` fails compilation; `{ p: undefined }`, `NaN`, and `Infinity` are rejected. `Date` and `BigInt` values are passed through to the adapter. Parameter names `__proto__`, `constructor`, and `prototype` are rejected.
 
+A reusable compiler captures its parameter values afresh on each
+`compile()` call. Invalid values already visible without a getter are
+refused at construction. An invalid value revealed by a getter is
+reported by `compile()`. Each occurrence of a parameter binds the
+value captured and validated for that compilation.
+
 When using the TypeScript `orm.nql` template tag, every non-raw interpolation is converted to an internal generated parameter named `:__p0`, `:__p1`, and so on. Numbering counts bound interpolations only, in template order. `nqlRaw()` fragments do not allocate a generated parameter and do not shift the mapping.
 
 ```typescript

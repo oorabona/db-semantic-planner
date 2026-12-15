@@ -4,6 +4,7 @@ import {
 	type WhereIntent,
 } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
+import { outerRef } from './dx/subquery-builder.js';
 import {
 	resolveConditionContext,
 	resolveSelectWhere,
@@ -112,7 +113,7 @@ describe('contextual ON resolution', () => {
 				kind: 'comparison',
 				field: 'id',
 				operator: 'eq',
-				value: { kind: 'ref', column: 'id', outer: true },
+				value: outerRef('id'),
 			},
 			root,
 			[root, joined],

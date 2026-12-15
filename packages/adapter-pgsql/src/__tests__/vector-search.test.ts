@@ -13,6 +13,7 @@
 
 import { createOrm, exprRef, op, schema } from '@dbsp/core';
 import type { WhereComparisonIntent } from '@dbsp/types';
+import { FIELD_REF_INTENT_IDENTITY, issueValue } from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
 import {
 	cosineDistance,
@@ -172,7 +173,10 @@ describe('self-join: find-duplicates pattern', () => {
 		kind: 'comparison',
 		field: 'embeddings.id',
 		operator: 'lt',
-		value: { kind: 'fieldRef', column: 'id', scope: 'outer' },
+		value: issueValue(
+			{ kind: 'fieldRef', column: 'id', scope: 'outer' },
+			FIELD_REF_INTENT_IDENTITY,
+		),
 	};
 
 	it('generates INNER JOIN embeddings AS e2 with ON embeddings.id < e2.id', () => {

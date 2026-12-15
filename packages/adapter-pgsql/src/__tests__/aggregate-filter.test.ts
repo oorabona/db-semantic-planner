@@ -15,6 +15,7 @@ import {
 	isNull,
 	none,
 	outerRef,
+	param,
 	plan,
 	rangeContains,
 	rangeOverlaps,
@@ -25,6 +26,7 @@ import {
 	subquery,
 } from '@dbsp/core';
 import type { QueryIntent, WhereIntent } from '@dbsp/types';
+import { issueValue, NQL_EXPRESSION_IDENTITY } from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
 import { eqExpr, sqlColumnRef } from '../ast-helpers.js';
 import {
@@ -601,13 +603,19 @@ describe('an aggregate inside an expression keeps its FILTER (#1003, #891 slice 
 		);
 		return { sql: result.sql, params: result.parameters };
 	};
-	const counted = {
-		kind: 'aggregate',
-		function: 'count',
-		field: '*',
-		filter: eq('score', 1),
-	};
-	const zero = { kind: 'literal', value: 0 };
+	const counted = issueValue(
+		{
+			kind: 'aggregate',
+			function: 'count',
+			field: '*',
+			filter: eq('score', 1),
+		},
+		NQL_EXPRESSION_IDENTITY,
+	);
+	const zero = issueValue(
+		{ kind: 'literal', value: 0 },
+		NQL_EXPRESSION_IDENTITY,
+	);
 
 	it('AC8 sql: a function argument', () => {
 		expect(
@@ -629,7 +637,10 @@ describe('an aggregate inside an expression keeps its FILTER (#1003, #891 slice 
 				kind: 'arithmetic',
 				op: '+',
 				left: counted,
-				right: { kind: 'literal', value: 1 },
+				right: issueValue(
+					{ kind: 'literal', value: 1 },
+					NQL_EXPRESSION_IDENTITY,
+				),
 				as: 'n',
 			}),
 		).toEqual({
@@ -637,13 +648,64 @@ describe('an aggregate inside an expression keeps its FILTER (#1003, #891 slice 
 			params: [1, 1],
 		});
 	});
+	it.each([
+		[
+			{ kind: 'param', value: 2, kept: true },
+			{ kind: 'param', value: 2, kept: true },
+		],
+		[param(2), 2],
+	])(
+		'binds typed arithmetic value operands with issued identity',
+		(operand, bound) => {
+			expect(
+				compileColumn('posts', {
+					kind: 'arithmetic',
+					op: '+',
+					left: 'score',
+					right: operand,
+					as: 'n',
+				}),
+			).toEqual({
+				sql: 'SELECT posts.score + $1 AS n FROM posts',
+				params: [bound],
+			});
+		},
+	);
+	it.each([
+		[
+			{ kind: 'param', value: ',', kept: true },
+			{ kind: 'param', value: ',', kept: true },
+		],
+		[param(','), ','],
+	])(
+		'binds typed aggregate extra arguments with issued identity',
+		(operand, bound) => {
+			expect(
+				compileColumn('posts', {
+					kind: 'aggregate',
+					function: 'count',
+					extraArgs: [operand],
+					as: 'n',
+				}),
+			).toEqual({
+				sql: 'SELECT count($1) AS n FROM posts',
+				params: [bound],
+			});
+		},
+	);
 
 	it('AC8 distinct: a DISTINCT aggregate in a function argument', () => {
 		expect(
 			compileColumn('posts', {
 				kind: 'function',
 				name: 'coalesce',
-				args: [{ ...counted, distinct: true, field: 'score' }, zero],
+				args: [
+					issueValue(
+						{ ...counted, distinct: true, field: 'score' },
+						NQL_EXPRESSION_IDENTITY,
+					),
+					zero,
+				],
 				as: 'n',
 			}),
 		).toEqual({

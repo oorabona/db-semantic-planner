@@ -129,7 +129,7 @@ export interface CompilerContext {
 		NqlBindingRelationFilterMetadata
 	>;
 	/** BATCH-001: Named parameters for ANY(:param) expressions */
-	readonly params: Readonly<Record<string, unknown>>;
+	params: Readonly<Record<string, unknown>>;
 	/** Maximum number of items allowed in an ANY(:param) array. Resolved by constructor (never undefined). */
 	readonly maxAnyItems: number;
 	/** Permit a where-less update/delete to compile to an unfiltered, all-rows mutation. Default false — a where-less mutation throws unless this is set. */

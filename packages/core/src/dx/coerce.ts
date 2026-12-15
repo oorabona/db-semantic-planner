@@ -24,7 +24,15 @@
 
 import { isProxy } from 'node:util/types';
 import { EXPRESSION_BRAND, NotYetSupportedError, REF_BRAND } from '@dbsp/types';
-import { OUTER_REF_BRAND } from '@dbsp/types/internal';
+import {
+	isIssuedValue,
+	issuedValueMark,
+	OUTER_REF_BRAND,
+	PARAM_EXPRESSION_IDENTITY,
+	PARAM_INTENT_IDENTITY,
+	SQL_RAW_MARKER,
+	SUBQUERY_EXPRESSION_BRAND,
+} from '@dbsp/types/internal';
 import type {
 	ExpressionIntent,
 	LiteralExpressionIntent,
@@ -35,25 +43,26 @@ import type {
 	SubqueryRefIntent,
 } from '../intent-ast.js';
 import { forEachTypedFunctionArgs } from '../path-ref-scan.js';
-import { CaseBuilder } from './case-when-builder.js';
+import type { CaseBuilder } from './case-when-builder.js';
 import { getColumnName, isRelationPathColumn } from './column-utils.js';
 import { InvalidOperationError } from './errors.js';
 import { ExpressionRef } from './expressions.js';
-import { isSqlRaw, SQL_RAW_MARKER } from './filters.js';
+import { isSqlRaw } from './filters.js';
 import type { QueryBuilder } from './query-builder-types.js';
 import type { RefDefinition } from './schema.js';
 import {
 	hasSubqueryExpressionBrand,
 	isSubqueryExpression,
-	SubqueryBuilder,
+	type SubqueryBuilder,
 	SubqueryExpression,
 } from './subquery-builder.js';
 import {
+	BRAND,
 	CALLBACK_SCOPE,
 	NON_SUBQUERY_BUILDER_BRAND,
 	SELECT_BUILDER_BRAND,
 } from './symbols.js';
-import { type ColumnRef, hasColumnRefBrand, isColumnRef } from './table-ref.js';
+import { type ColumnRef, isColumnRef } from './table-ref.js';
 import type { ExpressionSpec } from './types.js';
 
 /**
@@ -97,61 +106,83 @@ export type ReadProperty = (object: object, key: PropertyKey) => unknown;
 
 function isBrandedExpression(
 	leaf: object,
-	read: ReadProperty = Reflect.get,
 ): leaf is { readonly intent: ExpressionIntent } {
-	return (
-		EXPRESSION_BRAND in leaf &&
-		read(leaf, EXPRESSION_BRAND) === true &&
-		'intent' in leaf
-	);
+	return issuedValueMark(leaf, EXPRESSION_BRAND) === true;
 }
 
-const DEFER_INITIAL_MUTATION_VALUE = Symbol();
+const RESERVED_MARKS = [
+	[EXPRESSION_BRAND, true],
+	[REF_BRAND, 'ref'],
+	[OUTER_REF_BRAND, true],
+	[BRAND, 'ColumnRef'],
+	[SUBQUERY_EXPRESSION_BRAND, true],
+	[SELECT_BUILDER_BRAND, true],
+	[NON_SUBQUERY_BUILDER_BRAND, true],
+	[SQL_RAW_MARKER, true],
+] as const;
+const canDetectProxy = Function.prototype.toString
+	.call(isProxy)
+	.includes('[native code]');
 
-/** Detect a Proxy before reflecting on it or following its prototype. */
-function isProxyBackedValue(leaf: object): boolean {
-	for (
-		let value: object | null = leaf;
-		value !== null && value !== Object.prototype;
-		value = Object.getPrototypeOf(value)
-	) {
-		if (isProxy(value)) return true;
-	}
-	return false;
-}
-
-/** Use the ordinary classifier without invoking getters while the mode is undecided. */
-function findPropertyDescriptor(
+/** Detect reserved data descriptors without reading application properties. */
+export function hasReservedValueMark(
 	leaf: object,
-	key: PropertyKey,
-): PropertyDescriptor | undefined {
+	carrier: 'value' | 'parameter-wrapper' | 'native-scalar' = 'value',
+): boolean {
+	if (!canDetectProxy) return false;
+	// Descriptor checks only diagnose incompatible values. They cannot grant identity.
 	for (
 		let source: object | null = leaf;
 		source !== null;
 		source = Object.getPrototypeOf(source)
 	) {
-		const descriptor = Object.getOwnPropertyDescriptor(source, key);
-		if (descriptor !== undefined) return descriptor;
+		if (isProxy(source)) return false;
+		for (const [brand, marker] of RESERVED_MARKS) {
+			const descriptor = Object.getOwnPropertyDescriptor(source, brand);
+			if (descriptor === undefined) continue;
+			const matches = 'value' in descriptor && descriptor.value === marker;
+			if (
+				carrier === 'parameter-wrapper' &&
+				source === leaf &&
+				brand === EXPRESSION_BRAND &&
+				matches
+			)
+				continue;
+			if (matches || carrier !== 'value') return true;
+		}
 	}
-	return undefined;
+	return false;
 }
 
-function readInitialProperty(leaf: object, key: PropertyKey): unknown {
-	if (!(key in leaf)) return undefined;
-	const descriptor = findPropertyDescriptor(leaf, key);
-	if (descriptor?.get !== undefined) throw DEFER_INITIAL_MUTATION_VALUE;
-	return descriptor?.value;
+export function assertCompatibleValue(leaf: unknown, helper: string): void {
+	if (
+		leaf !== null &&
+		typeof leaf === 'object' &&
+		!isIssuedValue(leaf) &&
+		hasReservedValueMark(leaf)
+	)
+		throw new InvalidOperationError(
+			helper,
+			'value was issued without a compatible DBSP brand; recreate it with this package version',
+		);
 }
 
-function isOuterRef(leaf: object, read: ReadProperty = Reflect.get): boolean {
-	return read(leaf, 'kind') === 'ref' && read(leaf, 'outer') === true;
+function isOuterRef(leaf: object): boolean {
+	return issuedValueMark(leaf, OUTER_REF_BRAND) === true;
 }
 
 function isSelectBuilder(
 	leaf: object,
-	read: ReadProperty = Reflect.get,
 ): leaf is { buildSubqueryIntent(): QueryIntent } {
-	return read(leaf, SELECT_BUILDER_BRAND) === true;
+	return issuedValueMark(leaf, SELECT_BUILDER_BRAND) === true;
+}
+
+function isSubqueryBuilder(leaf: object): leaf is SubqueryBuilder {
+	return issuedValueMark(leaf, BRAND) === 'SubqueryBuilder';
+}
+
+function isCaseBuilder(leaf: object): leaf is CaseBuilder {
+	return issuedValueMark(leaf, BRAND) === 'CaseBuilder';
 }
 
 /**
@@ -162,35 +193,19 @@ export function isSubqueryLeafBuilder(leaf: unknown): boolean {
 	return (
 		typeof leaf === 'object' &&
 		leaf !== null &&
-		(leaf instanceof SubqueryBuilder || isSelectBuilder(leaf))
+		(isSubqueryBuilder(leaf) || isSelectBuilder(leaf))
 	);
 }
 
 /**
- * Any other builder: a branded set-operation, CTE, recursive, NQL or mutation
- * builder, or any other object exposing `buildIntent` or `buildSubqueryIntent`.
+ * A library-issued set-operation, CTE, recursive, NQL or mutation builder.
  */
-function isNonSubqueryBuilder(
-	leaf: object,
-	read: ReadProperty = Reflect.get,
-): boolean {
-	if (leaf instanceof SubqueryBuilder || isSelectBuilder(leaf, read))
-		return false;
-	return isNonSubqueryBuilderShape(leaf, read);
-}
-
-function isNonSubqueryBuilderShape(leaf: object, read: ReadProperty): boolean {
-	if (read(leaf, NON_SUBQUERY_BUILDER_BRAND) === true) return true;
-	const structuralBuilder =
-		typeof read(leaf, 'buildIntent') === 'function' ||
-		typeof read(leaf, 'buildSubqueryIntent') === 'function';
-	if (structuralBuilder && read === readInitialProperty)
-		throw DEFER_INITIAL_MUTATION_VALUE;
-	return structuralBuilder;
+function isNonSubqueryBuilder(leaf: object): boolean {
+	return issuedValueMark(leaf, NON_SUBQUERY_BUILDER_BRAND) === true;
 }
 
 /**
- * Convert a subquery-shaped argument to a `SubqueryExpression` (ADR 0011):
+ * Convert a library-issued subquery argument to a `SubqueryExpression` (ADR 0011):
  * - a `SubqueryExpression` is returned unchanged;
  * - a `subquery(table)` builder is built without a policy of its own, so its
  *   body inherits the filters in force where it is planned;
@@ -199,9 +214,8 @@ function isNonSubqueryBuilderShape(leaf: object, read: ReadProperty): boolean {
  *   without default filters.
  *
  * @returns `undefined` when the value is not a builder or a subquery
- * @throws InvalidOperationError for any other builder (set operation, CTE,
- *   recursive, NQL, insert, update, upsert, delete) and for an object exposing
- *   `buildIntent` or `buildSubqueryIntent`
+ * @throws InvalidOperationError for an issued builder that cannot become a
+ *   scalar subquery, or a recognizable mark from an incompatible registry.
  */
 export function toSubqueryExpression(
 	leaf: unknown,
@@ -209,24 +223,23 @@ export function toSubqueryExpression(
 	read: ReadProperty = Reflect.get,
 ): SubqueryExpression | undefined {
 	if (typeof leaf !== 'object' || leaf === null) return undefined;
+	if (!isIssuedValue(leaf)) {
+		assertCompatibleValue(leaf, helper);
+		return undefined;
+	}
 	if (hasSubqueryExpressionBrand(leaf, read)) return leaf;
-	if (leaf instanceof SubqueryBuilder) {
+	if (isSubqueryBuilder(leaf)) {
 		const build = read(leaf, 'build') as typeof leaf.build;
 		return Reflect.apply(build, leaf, []);
 	}
-	if (isSelectBuilder(leaf, read)) {
+	if (isSelectBuilder(leaf)) {
 		const build = read(
 			leaf,
 			'buildSubqueryIntent',
 		) as typeof leaf.buildSubqueryIntent;
 		return new SubqueryExpression(Reflect.apply(build, leaf, []));
 	}
-	// Descriptor-based initial reads can reuse the select checks above.
-	if (
-		read === readInitialProperty
-			? isNonSubqueryBuilderShape(leaf, read)
-			: isNonSubqueryBuilder(leaf, read)
-	)
+	if (isNonSubqueryBuilder(leaf))
 		throw new InvalidOperationError(helper, NOT_A_SUBQUERY);
 	return undefined;
 }
@@ -283,14 +296,18 @@ export function coerceReference(
 	if (leaf === null) return refuse(helper, 'null');
 	if (Array.isArray(leaf) || leaf instanceof Date)
 		return { kind: 'param', value: leaf } satisfies ParamExpressionIntent;
-	if (isBrandedExpression(leaf, read))
+	if (!isIssuedValue(leaf)) {
+		assertCompatibleValue(leaf, helper);
+		return refuse(helper, 'a plain object');
+	}
+	if (isBrandedExpression(leaf))
 		return read(leaf, 'intent') as ExpressionIntent;
 	if (hasSubqueryExpressionBrand(leaf, read))
 		return {
 			kind: 'subquery',
 			query: read(leaf, 'intent') as QueryIntent,
 		} satisfies SubqueryExpressionIntent;
-	if (hasColumnRefBrand(leaf, read)) {
+	if (isColumnRef(leaf)) {
 		if (read(leaf, CALLBACK_SCOPE) !== undefined)
 			throw new NotYetSupportedError(
 				'a callback-scoped ColumnRef',
@@ -308,12 +325,12 @@ export function coerceReference(
 			column: getColumnName(leaf, read),
 		} satisfies RefExpressionIntent;
 	}
-	if (REF_BRAND in leaf)
+	if (issuedValueMark(leaf, REF_BRAND) === 'ref')
 		return {
 			kind: 'ref',
 			column: read(leaf, 'target') as string,
 		} satisfies RefExpressionIntent;
-	if (isOuterRef(leaf, read))
+	if (isOuterRef(leaf))
 		throw new NotYetSupportedError('outerRef()', position, 1029);
 	const subquery = toSubqueryExpression(leaf, helper, read);
 	if (subquery !== undefined)
@@ -321,12 +338,12 @@ export function coerceReference(
 			kind: 'subquery',
 			query: read(subquery, 'intent') as QueryIntent,
 		} satisfies SubqueryExpressionIntent;
-	if (SQL_RAW_MARKER in leaf && read(leaf, SQL_RAW_MARKER) === true)
+	if (isSqlRaw(leaf))
 		throw new InvalidOperationError(
 			helper,
 			'sql() is only accepted in set(), values(), doUpdate() and batchSet().set(); use literal(), param() or an expression here',
 		);
-	if (leaf instanceof CaseBuilder)
+	if (isCaseBuilder(leaf))
 		throw new InvalidOperationError(helper, UNFINISHED_CASE);
 	return refuse(helper, 'a plain object');
 }
@@ -365,10 +382,7 @@ const UNFINISHED_CASE =
 	'caseWhen() is unfinished; complete it with .else(value) before using it as a value';
 
 function isParamExpression(leaf: object): boolean {
-	return (
-		isBrandedExpression(leaf) &&
-		(leaf.intent as { kind?: unknown }).kind === 'param'
-	);
+	return issuedValueMark(leaf, PARAM_EXPRESSION_IDENTITY) === true;
 }
 
 /**
@@ -376,14 +390,9 @@ function isParamExpression(leaf: object): boolean {
  *
  * Plain values (strings, numbers, booleans, `bigint`, arrays, `Date`, plain
  * objects), `null` and `undefined` are returned unchanged: they are bound.
- * In a filter operand, core still reads the intent shapes
- * `{ kind: 'param', value }`, `{ kind: 'fieldRef', … }` and
- * `{ kind: 'ref', column }` structurally; wrap such an object in `param()` to
- * bind it as data. In a mutation value (`set()`, `values()`, `doUpdate()`,
- * `batchSet().set()`) only branded expressions, schema `ref()` and the
- * `outerRef()` shape are read structurally, and a plain `ParamIntent`-shaped
- * object is unwrapped one level as before (`param(obj)` binds such an object
- * as opaque data); every other plain object is bound.
+ * Mixed predicate and mutation operands recognize expressions by issued
+ * identity. Application objects bind as data, including plain records with
+ * expression-like keys. The position's transport checks still apply.
  * `ExpressionRef`s, branded specs, schema `ref()` and `outerRef()` are
  * returned unchanged; core compiles them. A `ColumnRef`, a bare
  * `SubqueryExpression`, a select query builder and a `subquery(table)` builder
@@ -405,14 +414,17 @@ export function coerceValue(
 	read: ReadProperty = Reflect.get,
 ): unknown {
 	if (typeof leaf !== 'object' || leaf === null) return leaf;
-	if (Array.isArray(leaf) || leaf instanceof Date) return leaf;
+	if (!isIssuedValue(leaf)) {
+		assertCompatibleValue(leaf, helper);
+		return leaf;
+	}
 	if (
-		isBrandedExpression(leaf, read) ||
-		REF_BRAND in leaf ||
-		isOuterRef(leaf, read)
+		isBrandedExpression(leaf) ||
+		issuedValueMark(leaf, REF_BRAND) === 'ref' ||
+		isOuterRef(leaf)
 	)
 		return leaf;
-	if (hasColumnRefBrand(leaf, read))
+	if (isColumnRef(leaf))
 		return new ExpressionRef(coerceReference(leaf, helper, position, read));
 	const subquery = toSubqueryExpression(leaf, helper, read);
 	if (subquery !== undefined)
@@ -420,81 +432,38 @@ export function coerceValue(
 			kind: 'subquery',
 			query: read(subquery, 'intent') as QueryIntent,
 		} satisfies SubqueryExpressionIntent);
-	if (SQL_RAW_MARKER in leaf && read(leaf, SQL_RAW_MARKER) === true)
+	if (isSqlRaw(leaf))
 		return coerceReference(leaf, helper, EXPRESSION_ARGUMENT, read);
-	if (leaf instanceof CaseBuilder)
+	if (isCaseBuilder(leaf))
 		throw new InvalidOperationError(helper, UNFINISHED_CASE);
 	return leaf;
 }
 
-/** A values() cell that can only be classified once the final mode is known. */
-export class DeferredMutationValue {
-	readonly #value: object;
-	readonly #helper: string;
-
-	constructor(value: object, helper: string) {
-		this.#value = value;
-		this.#helper = helper;
-	}
-
-	static is(value: unknown): value is DeferredMutationValue {
-		return typeof value === 'object' && value !== null && #value in value;
-	}
-
-	resolve(matchInput: boolean): unknown {
-		if (matchInput || isSqlRaw(this.#value)) return this.#value;
-		return coerceValue(this.#value, this.#helper, 'mutation value');
-	}
-}
-
-function assertMarkedBuilder(
-	leaf: object,
-	helper: string,
-	read: ReadProperty,
-): void {
-	if (
-		read(leaf, NON_SUBQUERY_BUILDER_BRAND) === true &&
-		!isSelectBuilder(leaf, read) &&
-		!(leaf instanceof SubqueryBuilder)
-	)
-		throw new InvalidOperationError(helper, NOT_A_SUBQUERY);
-}
-
-/** Reject an identified invalid builder without classifying application data by shape. */
+/** Reject a known builder before hooks without reading any value properties. */
 export function assertValidMarkedMutationBuilder(
 	leaf: unknown,
 	helper: string,
-	read: ReadProperty = (value, key) =>
-		key in value ? findPropertyDescriptor(value, key)?.value : undefined,
 ): void {
-	if (typeof leaf === 'object' && leaf !== null && !isProxyBackedValue(leaf))
-		assertMarkedBuilder(leaf, helper, read);
-}
-
-export function coerceInitialMutationValue(
-	leaf: unknown,
-	helper: string,
-): unknown {
-	if (typeof leaf !== 'object' || leaf === null) return leaf;
-	if (isProxyBackedValue(leaf)) return new DeferredMutationValue(leaf, helper);
-	try {
-		assertMarkedBuilder(leaf, helper, readInitialProperty);
-		if (readInitialProperty(leaf, SQL_RAW_MARKER) === true) return leaf;
-		return coerceValue(leaf, helper, 'mutation value', readInitialProperty);
-	} catch (error) {
-		if (error !== DEFER_INITIAL_MUTATION_VALUE) throw error;
-		return new DeferredMutationValue(leaf, helper);
-	}
+	if (!leaf || typeof leaf !== 'object') return;
+	if (isNonSubqueryBuilder(leaf))
+		throw new InvalidOperationError(helper, NOT_A_SUBQUERY);
+	if (isCaseBuilder(leaf))
+		throw new InvalidOperationError(helper, UNFINISHED_CASE);
 }
 
 function expressionKind(leaf: object): string | undefined {
+	if (!isIssuedValue(leaf)) return undefined;
 	if (isBrandedExpression(leaf)) return 'an expression';
-	if (hasColumnRefBrand(leaf, Reflect.get)) return 'a ColumnRef';
+	if (isColumnRef(leaf)) return 'a ColumnRef';
 	if (hasSubqueryExpressionBrand(leaf, Reflect.get))
 		return 'a SubqueryExpression';
-	if (REF_BRAND in leaf) return 'ref()';
+	if (issuedValueMark(leaf, REF_BRAND) === 'ref') return 'ref()';
 	if (isOuterRef(leaf)) return 'outerRef()';
-	if (leaf instanceof SubqueryBuilder || isSelectBuilder(leaf))
+	if (
+		isSubqueryBuilder(leaf) ||
+		isSelectBuilder(leaf) ||
+		isNonSubqueryBuilder(leaf)
+	)
 		return 'a query builder';
 	return undefined;
 }
@@ -510,9 +479,9 @@ export function leafKind(leaf: unknown): string {
 	const kind = expressionKind(leaf);
 	if (kind !== undefined) return kind;
 	if (Array.isArray(leaf)) return 'an array';
-	if (leaf instanceof Date) return 'a Date';
+	if (canDetectProxy && !isProxy(leaf) && leaf instanceof Date) return 'a Date';
 	if (isSqlRaw(leaf)) return 'a sql() marker';
-	if (leaf instanceof CaseBuilder) return 'an unfinished caseWhen()';
+	if (isCaseBuilder(leaf)) return 'an unfinished caseWhen()';
 	return 'a plain object';
 }
 
@@ -528,12 +497,12 @@ const TYPED_FUNCTION_GUIDANCE = 'build the call with fn(name, ...args)';
  */
 function typedFunctionObjectKind(arg: unknown): string | undefined {
 	if (typeof arg !== 'object' || arg === null) return undefined;
-	if (Array.isArray(arg) || arg instanceof Date) return undefined;
+	if (!isIssuedValue(arg)) return undefined;
 	const kind = expressionKind(arg);
 	if (kind !== undefined) return kind;
 	if (isNonSubqueryBuilder(arg)) return 'a query builder';
 	if (isSqlRaw(arg)) return 'a sql() marker';
-	if (arg instanceof CaseBuilder) return 'an unfinished caseWhen()';
+	if (isCaseBuilder(arg)) return 'an unfinished caseWhen()';
 	return undefined;
 }
 
@@ -549,6 +518,7 @@ function typedFunctionObjectKind(arg: unknown): string | undefined {
 export function refuseTypedFunctionArguments(args: unknown): void {
 	if (!Array.isArray(args)) return;
 	for (const arg of args) {
+		assertCompatibleValue(arg, TYPED_FUNCTION);
 		const kind = typedFunctionObjectKind(arg);
 		if (kind !== undefined)
 			throw new InvalidOperationError(
@@ -594,39 +564,15 @@ export function isValueExpression(
 	leaf: unknown,
 	form?: 'explicit' | 'explicit-except-own-brand',
 ): boolean {
-	if (typeof leaf !== 'object' || leaf === null) return false;
-	if (form === undefined)
-		return isBrandedExpression(leaf) || REF_BRAND in leaf || isOuterRef(leaf);
-
-	// Matching callers have already ruled out proxies in the prototype chain.
-	let markerAccessor = false;
-	const readMarker: ReadProperty = (object, key) => {
-		const descriptor = Object.getOwnPropertyDescriptor(object, key);
-		if (descriptor === undefined) return undefined;
-		if (Object.hasOwn(descriptor, 'value')) return descriptor.value;
-		markerAccessor = true;
-		return undefined;
-	};
-	for (
-		let source: object | null = leaf;
-		source !== null;
-		source = Object.getPrototypeOf(source)
-	) {
-		const branded = readMarker(source, EXPRESSION_BRAND) === true;
-		if (
-			(branded && (form !== 'explicit-except-own-brand' || source !== leaf)) ||
-			hasColumnRefBrand(source, readMarker) ||
-			hasSubqueryExpressionBrand(source, readMarker) ||
-			Object.hasOwn(source, REF_BRAND) ||
-			Object.hasOwn(source, OUTER_REF_BRAND) ||
-			Object.hasOwn(source, NON_SUBQUERY_BUILDER_BRAND) ||
-			isSelectBuilder(source, readMarker) ||
-			readMarker(source, SQL_RAW_MARKER) === true ||
-			markerAccessor
-		)
-			return true;
-	}
-	return leaf instanceof SubqueryBuilder || leaf instanceof CaseBuilder;
+	if (leaf === null || typeof leaf !== 'object' || !isIssuedValue(leaf))
+		return false;
+	if (form === 'explicit-except-own-brand' && isBrandedExpression(leaf))
+		return false;
+	return form === 'explicit'
+		? isReferenceObject(leaf)
+		: isBrandedExpression(leaf) ||
+				issuedValueMark(leaf, REF_BRAND) === 'ref' ||
+				isOuterRef(leaf);
 }
 
 /**
@@ -636,6 +582,8 @@ export function paramWrapperValue(
 	leaf: unknown,
 ): { readonly value: unknown } | undefined {
 	if (typeof leaf !== 'object' || leaf === null) return undefined;
+	if (issuedValueMark(leaf, PARAM_INTENT_IDENTITY) === true)
+		return { value: (leaf as { value: unknown }).value };
 	if (!isParamExpression(leaf)) return undefined;
 	return { value: (leaf as { intent: { value: unknown } }).intent.value };
 }
@@ -647,9 +595,12 @@ function coerceUncarriedValue(
 	issue: number,
 ): void {
 	if (typeof leaf !== 'object' || leaf === null) return;
-	if (Array.isArray(leaf) || leaf instanceof Date) return;
+	if (!isIssuedValue(leaf)) {
+		assertCompatibleValue(leaf, helper);
+		return;
+	}
 	if (isSqlRaw(leaf)) coerceReference(leaf, helper);
-	if (leaf instanceof CaseBuilder)
+	if (isCaseBuilder(leaf))
 		throw new InvalidOperationError(helper, UNFINISHED_CASE);
 	if (isNonSubqueryBuilder(leaf))
 		throw new InvalidOperationError(helper, NOT_A_SUBQUERY);
@@ -669,7 +620,12 @@ function coerceUncarriedValue(
  *   included
  */
 export function coerceListElement(leaf: unknown, helper: string): unknown {
-	if (typeof leaf === 'object' && leaf !== null && isParamExpression(leaf))
+	if (
+		typeof leaf === 'object' &&
+		leaf !== null &&
+		(issuedValueMark(leaf, PARAM_INTENT_IDENTITY) === true ||
+			isParamExpression(leaf))
+	)
 		return leaf;
 	coerceUncarriedValue(leaf, helper, 'list element', 1064);
 	return leaf;
@@ -699,17 +655,18 @@ export function coerceLikePattern<T>(leaf: T, helper: string): T {
  * record or options object a helper reads by its keys.
  */
 export function isReferenceObject(leaf: unknown): boolean {
-	if (typeof leaf !== 'object' || leaf === null) return false;
+	if (typeof leaf !== 'object' || leaf === null || !isIssuedValue(leaf))
+		return false;
 	return (
 		isBrandedExpression(leaf) ||
 		isColumnRef(leaf) ||
 		isSubqueryExpression(leaf) ||
-		REF_BRAND in leaf ||
+		issuedValueMark(leaf, REF_BRAND) === 'ref' ||
 		isOuterRef(leaf) ||
 		isSubqueryLeafBuilder(leaf) ||
 		isNonSubqueryBuilder(leaf) ||
 		isSqlRaw(leaf) ||
-		leaf instanceof CaseBuilder
+		isCaseBuilder(leaf)
 	);
 }
 
@@ -766,7 +723,7 @@ export function coerceColumnName(
 			helper,
 			'sql() is only accepted in set(), values(), doUpdate() and batchSet().set(); use literal(), param() or an expression here',
 		);
-	if (leaf instanceof CaseBuilder)
+	if (isCaseBuilder(leaf))
 		throw new InvalidOperationError(helper, UNFINISHED_CASE);
 	if (typeof leaf === 'object' && isNonSubqueryBuilder(leaf))
 		throw new InvalidOperationError(helper, NOT_A_SUBQUERY);

@@ -8,6 +8,7 @@
  * `adapter.compileSetOperation()` so that `@dbsp/core` remains DB-agnostic.
  */
 
+import { issueValue } from '@dbsp/types/internal';
 import {
 	type Adapter,
 	type CompiledQuery,
@@ -157,6 +158,7 @@ export class SetOperationBuilderImpl<TResult = unknown>
 		this.adapter = adapter;
 		this.schemaName = schemaName;
 		this.hooks = hooks;
+		issueValue(this, NON_SUBQUERY_BUILDER_BRAND);
 	}
 
 	union(other: QueryBuilder<TResult>): SetOperationBuilder<TResult> {

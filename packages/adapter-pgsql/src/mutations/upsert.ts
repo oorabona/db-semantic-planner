@@ -26,7 +26,7 @@ import {
 	validateBatchCardinality,
 } from '../compiler-utils.js';
 import type { CompilerContext, CompilerState } from '../handlers/types.js';
-import { unwrapParamIntent } from '../param-intent.js';
+import { unwrapIssuedParamIntent } from '../param-intent.js';
 import { createTypeCastParamRef } from '../param-ref.js';
 import { queryLocal, type SqlIdentifier } from '../sql-identifier.js';
 import {
@@ -437,7 +437,7 @@ function valueToParam(
 ): Node {
 	if (isCompiledMutationValue(value)) return value.compile(state);
 	if (value === null) return { A_Const: { isnull: true } };
-	const bound = unwrapParamIntent(value) ?? null;
+	const bound = unwrapIssuedParamIntent(value) ?? null;
 	if (Array.isArray(bound) && dbType && isKnownNativeArrayType(dbType)) {
 		return valueToNode(bound, state, dbType, true, typeWitness);
 	}

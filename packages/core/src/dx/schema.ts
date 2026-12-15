@@ -1,9 +1,5 @@
-import {
-	brandValue,
-	NotYetSupportedError,
-	RangeAllocator,
-	REF_BRAND,
-} from '@dbsp/types';
+import { NotYetSupportedError, RangeAllocator, REF_BRAND } from '@dbsp/types';
+import { brandIssuedValue } from '@dbsp/types/internal';
 import { copyDefaultFilters, getDefaultFilter } from '../default-filter-map.js';
 /**
  * ARCH-005: Unified Schema API
@@ -675,7 +671,7 @@ export function ref<
 	const TTarget extends string,
 	const TOptions extends RefOptions = Record<string, never>,
 >(target: TTarget, options?: TOptions): RefDefinition<TTarget, TOptions> {
-	return brandValue(
+	return brandIssuedValue(
 		{
 			target,
 			options: options ? normalizeRefOptions(options) : ({} as TOptions),

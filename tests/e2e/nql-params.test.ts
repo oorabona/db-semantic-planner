@@ -3,8 +3,14 @@
  */
 
 import { createPgAdapter } from '@dbsp/adapter-pgsql';
-import { createHookManager, createOrm, nqlRaw } from '@dbsp/core';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+	createHookManager,
+	createOrm,
+	type MutationHookContext,
+	nqlRaw,
+	schema,
+} from '@dbsp/core';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
 	blogSchema,
 	closeTestDb,
@@ -25,6 +31,76 @@ describe('FEAT-134 NQL params E2E', () => {
 		await createBlogSchema(SCHEMA);
 		await seedBlogData(SCHEMA);
 	});
+
+	it.each(['invalid', 'throws', 'replaced'] as const)(
+		'handles a deferred NQL assignment getter at transport: %s',
+		async (mode) => {
+			const client = await (await getTestPool()).connect();
+			const submit = vi.spyOn(client, 'query');
+			try {
+				await client.query(
+					'CREATE TEMP TABLE nql_transport_slots (id int PRIMARY KEY, title text)',
+				);
+				const getter = vi.fn(() => {
+					if (mode === 'throws') throw new Error('test getter failed');
+					return Number.NaN;
+				});
+				const onHookError = vi.fn(() => 'continue' as const);
+				const hooks = createHookManager()
+					.beforeMutation(<T>(context: MutationHookContext<T>) => {
+						const row = { ...(context.data as object) };
+						Object.defineProperty(row, 'title', {
+							enumerable: true,
+							configurable: true,
+							get: getter,
+						});
+						return { ...context, data: row as T };
+					})
+					.beforeMutation((context) => {
+						expect(getter).not.toHaveBeenCalled();
+						if (mode === 'replaced')
+							Object.defineProperty(context.data, 'title', {
+								enumerable: true,
+								value: 'replacement',
+							});
+					});
+				const orm = createOrm({
+					schema: schema({
+						nql_transport_slots: {
+							id: { type: 'integer', primaryKey: true },
+							title: 'text',
+						},
+					}),
+					adapter: createPgAdapter(client, { borrowedClient: true }),
+					hooks,
+					onHookError,
+				});
+				const write = orm.nql`insert into nql_transport_slots set id = ${1}, title = ${'initial'}`;
+				if (mode === 'replaced') await write.run();
+				else await expect(write.run()).rejects.toThrow(/column 'title'/);
+
+				expect(onHookError).not.toHaveBeenCalled();
+				expect(getter).toHaveBeenCalledTimes(mode === 'replaced' ? 0 : 1);
+				const writes = submit.mock.calls.filter(([statement]) =>
+					(typeof statement === 'string'
+						? statement
+						: (statement as { text: string }).text
+					).startsWith('INSERT'),
+				);
+				expect(writes).toHaveLength(mode === 'replaced' ? 1 : 0);
+				const { rows } = await client.query(
+					'SELECT title FROM nql_transport_slots WHERE id = 1',
+				);
+				expect(rows).toEqual(
+					mode === 'replaced' ? [{ title: 'replacement' }] : [],
+				);
+			} finally {
+				submit.mockRestore();
+				await client.query('DROP TABLE IF EXISTS pg_temp.nql_transport_slots');
+				client.release();
+			}
+		},
+	);
 
 	afterAll(async () => {
 		await dropBlogSchema(SCHEMA);

@@ -8,6 +8,7 @@
  * @since DX-040
  */
 
+import { issueValue } from '@dbsp/types/internal';
 import type { ModelIR } from '../model-ir.js';
 import { emitWarning, type WarningCategory } from './logger.js';
 import {
@@ -146,9 +147,13 @@ export function createColumnRef(
 				);
 			}
 			// The spread drops the non-enumerable callback scope; carry it over.
-			return withCallbackScope(
-				{ ...this, _alias: alias },
-				(this as { readonly [CALLBACK_SCOPE]?: object })[CALLBACK_SCOPE],
+			return issueValue(
+				withCallbackScope(
+					{ ...this, _alias: alias },
+					(this as { readonly [CALLBACK_SCOPE]?: object })[CALLBACK_SCOPE],
+				),
+				BRAND,
+				'ColumnRef',
 			);
 		},
 	};
@@ -161,7 +166,7 @@ export function createColumnRef(
 			columnRef[RELATION_FROM_TABLE] = fromTable;
 	}
 
-	return withCallbackScope(columnRef, scope);
+	return issueValue(withCallbackScope(columnRef, scope), BRAND, 'ColumnRef');
 }
 
 /**

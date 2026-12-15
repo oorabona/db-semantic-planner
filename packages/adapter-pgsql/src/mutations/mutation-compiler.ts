@@ -16,6 +16,7 @@ import {
 	type MutationReturningItem,
 	type ParamIntent,
 } from '@dbsp/types';
+import { issuedValueMark, PARAM_INTENT_IDENTITY } from '@dbsp/types/internal';
 import type { Node } from '@pgsql/types';
 import {
 	coalesceExpr,
@@ -54,7 +55,11 @@ import type {
 	CompilerState,
 	InsertStmtNode,
 } from '../handlers/types.js';
-import { normalizeParamIntent, unwrapParamIntent } from '../param-intent.js';
+import {
+	CAPTURED_PARAM,
+	unwrapIssuedParamIntent,
+	unwrapParamIntent,
+} from '../param-intent.js';
 import { createTypeCastParamRef } from '../param-ref.js';
 import { deparse } from '../pgsql-deparser.js';
 import { queryLocal, type SqlIdentifier } from '../sql-identifier.js';
@@ -216,13 +221,7 @@ export interface CompiledMutationValue {
 export function isCompiledMutationValue(
 	value: unknown,
 ): value is CompiledMutationValue {
-	return (
-		typeof value === 'object' &&
-		value !== null &&
-		(value as { [COMPILED_MUTATION_VALUE]?: unknown })[
-			COMPILED_MUTATION_VALUE
-		] === true
-	);
+	return issuedValueMark(value, COMPILED_MUTATION_VALUE) === true;
 }
 
 export interface MutationTableMetadata {
@@ -1204,9 +1203,11 @@ export function valueToNode(
 	typeWitness?: MutationColumnMetadata['typeWitness'],
 ): Node {
 	if (isCompiledMutationValue(value)) return value.compile(state);
-	const normalizedValue = normalizeParamIntent(value);
-	const isParam = isParamIntent(normalizedValue);
-	const boundValue = unwrapParamIntent(normalizedValue);
+	const boundValue = unwrapIssuedParamIntent(value);
+	const isParam =
+		boundValue !== value ||
+		issuedValueMark(value, PARAM_INTENT_IDENTITY) === true ||
+		issuedValueMark(value, CAPTURED_PARAM) === true;
 	if (boundValue === null || boundValue === undefined) {
 		if (forceParam || isParam) {
 			state.parameters.push(boundValue ?? null);

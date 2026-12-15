@@ -171,6 +171,19 @@ describe('nql-executor', () => {
 		});
 
 		describe('mutation queries', () => {
+			it('preserves the outer column in a correlated NQL update', async () => {
+				const result = await compileNqlToSql(
+					"update users set name = 'x' where some(posts as p, p.id = id)",
+					testModel,
+					{ dbCasing: 'snake_case' },
+				);
+				expect(result.intentType).toBe('update');
+				expect(result.sql).toBe(
+					'UPDATE users SET name = $1 WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.user_id AND posts_exists_0.id = users.id)',
+				);
+				expect(result.params).toEqual(['x']);
+			});
+
 			it('passes the model to snake_case mutation compilation', async () => {
 				const result = await compileNqlToSql(
 					"insert into users set name = 'Ada', email = 'ada@example.test'",

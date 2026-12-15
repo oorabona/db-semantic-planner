@@ -120,8 +120,12 @@ A `ColumnRef` value resolves like `exprRef('table.column')`. Inside a subquery o
 subquery's row, not the outer one: write `outerRef('column')` to compare with the enclosing row. A table the
 query cannot see is refused when the query is planned.
 
-A plain object shaped like a parameter, `{ kind: 'param', value }`, binds `value`. To bind such an object as data,
-wrap it in `param()`.
+A plain object used as a comparison operand binds as a whole document,
+including `{ kind: 'param', value }` and reference-shaped data. Use the
+library's `param()` and reference factories for their SQL roles.
+List elements follow the same admission rule in `inArray`, `$in`, `any`
+and typed `in` and `any` intents. A list carrier refuses an issued
+expression it cannot support.
 
 A query builder (`orm.select(...)`, `subquery('t').select('col')`) is a scalar subquery: `eq('id', builder)`,
 `{ id: builder }` and `{ id: { $gt: builder } }` compare with `(SELECT …)`, the object-filter operators compiling as

@@ -28,6 +28,7 @@ import {
 	subquery,
 	type WhereIntent,
 } from '@dbsp/core';
+import { issueValue, NQL_EXPRESSION_IDENTITY } from '@dbsp/types/internal';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
 	closeTestDb,
@@ -381,13 +382,16 @@ describe('HAVING, CASE WHEN and FILTER roots select the rows a hand-written quer
 							kind: 'function',
 							name: 'coalesce',
 							args: [
-								{
-									kind: 'aggregate',
-									function: 'count',
-									field: '*',
-									filter: eq('score', 1),
-								},
-								{ kind: 'literal', value: 0 },
+								issueValue(
+									{
+										kind: 'aggregate',
+										function: 'count',
+										field: '*',
+										filter: eq('score', 1),
+									},
+									NQL_EXPRESSION_IDENTITY,
+								),
+								0,
 							],
 							as: 'n',
 						},
@@ -403,6 +407,7 @@ describe('HAVING, CASE WHEN and FILTER roots select the rows a hand-written quer
 		expect(compiled.sql).toBe(
 			`SELECT COALESCE(count(*) FILTER (WHERE posts.score = $1), $2) AS n FROM ${SCHEMA_5C}.posts`,
 		);
+		expect(compiled.parameters).toEqual([1, 0]);
 		const rows = (
 			await (await getTestPool()).query(compiled.sql, [...compiled.parameters])
 		).rows;

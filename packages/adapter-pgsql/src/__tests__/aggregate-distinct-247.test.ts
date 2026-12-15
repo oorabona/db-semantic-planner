@@ -27,6 +27,7 @@ import {
 } from '@dbsp/core';
 import { stringAgg } from '@dbsp/core/internal';
 import type { ExpressionIntent, QueryIntent } from '@dbsp/types';
+import { issueValue, NQL_EXPRESSION_IDENTITY } from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
@@ -364,12 +365,15 @@ describe('#247 aggregate DISTINCT', () => {
 							kind: 'function',
 							name: 'round',
 							args: [
-								{
-									kind: 'aggregate',
-									function: 'sum',
-									field: 'amount',
-									distinct: true,
-								},
+								issueValue(
+									{
+										kind: 'aggregate',
+										function: 'sum',
+										field: 'amount',
+										distinct: true,
+									},
+									NQL_EXPRESSION_IDENTITY,
+								),
 							],
 							as: 'total',
 						},

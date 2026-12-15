@@ -16,6 +16,7 @@ import {
 	eq,
 	exists,
 	exprRef,
+	fn,
 	gt,
 	InvalidOperationError,
 	isDeleteIntent,
@@ -50,6 +51,8 @@ import type {
 import { EXPRESSION_BRAND, NQL_SELECT_SCALAR_FUNCTIONS } from '@dbsp/types';
 import {
 	createNqlBindingRef,
+	issueValue,
+	NQL_EXPRESSION_IDENTITY,
 	NQL_SELECT_WINDOW_FUNCTIONS,
 } from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
@@ -4400,6 +4403,7 @@ describe('typed function intent arguments (#1116)', () => {
 	};
 	const CASE = () =>
 		caseWhen(eq(T.posts.author.name, 'x'), literal(1)).else(literal(0));
+	const compilerCase = () => issueValue(CASE().intent, NQL_EXPRESSION_IDENTITY);
 
 	it('AC-A1 / expression', () => {
 		expect(
@@ -4450,7 +4454,7 @@ describe('typed function intent arguments (#1116)', () => {
 				[EXPRESSION_BRAND]: true,
 				intent: { kind: 'ref', column: 'title' },
 			}),
-		).toThrowError(refusal('an expression'));
+		).toThrowError('without a compatible DBSP brand');
 	});
 	it('AC-A1 / other builder', () => {
 		expect(inColumns(orm.update('posts').set({ title: 'x' }))).toThrowError(
@@ -4548,7 +4552,7 @@ describe('typed function intent arguments (#1116)', () => {
 			kind: 'comparison',
 			column: 'title',
 			operator: '=',
-			value: { kind: 'function', name: 'upper', args: [T.posts.title] },
+			value: tf('upper', [T.posts.title]),
 		} as never);
 		expect(() =>
 			orm.select('posts').columns(['id']).where(comparison.eq(true)).dump(),
@@ -4576,7 +4580,7 @@ describe('typed function intent arguments (#1116)', () => {
 					'id',
 					orm
 						.select('posts')
-						.columns([tf('coalesce', [CASE().intent]).as('v')])
+						.columns([tf('coalesce', [compilerCase()]).as('v')])
 						.limit(1)
 						.asExpr('w'),
 				])
@@ -4592,7 +4596,7 @@ describe('typed function intent arguments (#1116)', () => {
 					orm
 						.select('posts')
 						.columns(['id'])
-						.where(op('=', tf('upper', [CASE().intent]), param('X')))
+						.where(op('=', tf('upper', [compilerCase()]), param('X')))
 						.limit(1)
 						.asExpr('w'),
 				])
@@ -4607,7 +4611,10 @@ describe('typed function intent arguments (#1116)', () => {
 				.where(
 					some(T.users.posts, (p) =>
 						tf('coalesce', [
-							caseWhen(eq(p.title!, 'x'), literal(1)).else(literal(0)).intent,
+							issueValue(
+								caseWhen(eq(p.title!, 'x'), literal(1)).else(literal(0)).intent,
+								NQL_EXPRESSION_IDENTITY,
+							),
 						]).eq(1),
 					),
 				)
@@ -4616,13 +4623,12 @@ describe('typed function intent arguments (#1116)', () => {
 	});
 
 	it('AC-A4 / root record', () => {
+		const document = CASE().intent;
 		expect(
-			dumped(
-				orm.select('posts').columns([tf('coalesce', [CASE().intent]).as('v')]),
-			),
+			dumped(orm.select('posts').columns([tf('coalesce', [document]).as('v')])),
 		).toEqual({
-			sql: 'SELECT COALESCE(CASE WHEN EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts.user_id = users_exists_0.id AND users_exists_0.name = $1) THEN $2 ELSE $3 END) AS v FROM posts',
-			params: ['x', 1, 0],
+			sql: 'SELECT COALESCE($1) AS v FROM posts',
+			params: [document],
 		});
 	});
 	it('AC-A4 / plain args', () => {
@@ -4641,7 +4647,10 @@ describe('typed function intent arguments (#1116)', () => {
 					.select('posts')
 					.columns([tf('coalesce', [{ kind: 'literal', value: 'x' }]).as('v')]),
 			),
-		).toEqual({ sql: 'SELECT COALESCE($1) AS v FROM posts', params: ['x'] });
+		).toEqual({
+			sql: 'SELECT COALESCE($1) AS v FROM posts',
+			params: [{ kind: 'literal', value: 'x' }],
+		});
 	});
 	it('AC-A4 / data args', () => {
 		const stored = tf('coalesce', [exprRef('title')]).intent;
@@ -4697,7 +4706,41 @@ describe('typed function intent arguments (#1116)', () => {
 					.select('posts')
 					.columns([tf('coalesce', [{ kind: 'param', value: title }]).as('v')]),
 			),
-		).toEqual({ sql: 'SELECT COALESCE($1) AS v FROM posts', params: [title] });
+		).toEqual({
+			sql: 'SELECT COALESCE($1) AS v FROM posts',
+			params: [{ kind: 'param', value: title }],
+		});
+	});
+	it('binds a raw parameter document in a typed function condition', () => {
+		const argument = { kind: 'param', value: 'X', kept: true };
+		expect(
+			dumped(
+				orm
+					.select('posts')
+					.columns(['id'])
+					.where(op('=', tf('lower', [argument]), param('x'))),
+			),
+		).toEqual({
+			sql: 'SELECT posts.id FROM posts WHERE lower($1) = $2',
+			params: [argument, 'x'],
+		});
+	});
+	it.each([
+		['fn argument', fn('lower', exprRef('title')).as('v')],
+		[
+			'customFn child',
+			new ExpressionRef({
+				kind: 'customFn',
+				name: 'lower',
+				args: [{ kind: 'ref', column: 'title' }],
+				as: 'v',
+			}),
+		],
+	] as const)('compiles a typed %s', (_form, expression) => {
+		expect(dumped(orm.select('posts').columns([expression]))).toEqual({
+			sql: 'SELECT lower(title) AS v FROM posts',
+			params: [],
+		});
 	});
 	it('AC-A4 / no args', () => {
 		expect(

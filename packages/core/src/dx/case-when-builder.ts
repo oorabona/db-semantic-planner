@@ -3,8 +3,10 @@ import type {
 	ExpressionIntent,
 	WhereIntent,
 } from '@dbsp/types';
+import { issueValue } from '@dbsp/types/internal';
 import { coerceReference, type ReferenceLeaf } from './coerce.js';
 import { ExpressionRef } from './expressions.js';
+import { BRAND } from './symbols.js';
 
 /**
  * A CASE result: a reference leaf (a string is a column, a finite number or
@@ -33,6 +35,7 @@ export class CaseBuilder {
 		}>,
 	) {
 		this.branches = branches;
+		issueValue(this, BRAND, 'CaseBuilder');
 	}
 
 	when(condition: WhereIntent, thenValue: CaseValue): CaseBuilder {

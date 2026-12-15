@@ -1475,6 +1475,7 @@ describe('root WHERE resolved parameters and EXISTS projections (#891 slice 4)',
 			name: 'text',
 			score: 'integer',
 			data: { type: 'json', dbType: 'jsonb' },
+			period: { type: 'daterange' },
 			parentId: ref('categories', {
 				nullable: true,
 				as: 'parent',
@@ -1492,6 +1493,224 @@ describe('root WHERE resolved parameters and EXISTS projections (#891 slice 4)',
 	const select = (condition: string) =>
 		`SELECT categories.* FROM categories WHERE ${condition}`;
 	const pr = { paramIndex: 7, value: 'payload' };
+	const rawTextOperand = { kind: 'param', value: 'x', tag: 'kept' } as const;
+	const rawOuter = { kind: 'ref', column: 'id', outer: true };
+	it.each([
+		rawTextOperand,
+		{ kind: 'ref', column: 'data' },
+		{ kind: 'fieldRef', column: 'data', scope: 'inner' },
+	])('binds a raw $kind in a comparable value slot', (object) => {
+		const compiled = where(eq('data', object));
+		expect(compiled.sql).toBe(select('categories.data = CAST($1 AS jsonb)'));
+		expect(compiled.params).toEqual([object]);
+	});
+	it('distinguishes plain and factory operands of a typed comparison', () => {
+		const doc = { kind: 'ref', column: 'data' };
+		const condition = (value: unknown) =>
+			new ExpressionRef({
+				kind: 'comparison',
+				column: 'data',
+				operator: '=',
+				value,
+			}).eq(true);
+		const plain = where(condition(doc));
+		expect(plain.sql).toBe(select('(categories.data = $1) = $2'));
+		expect(plain.params).toEqual([doc, true]);
+		const reference = where(condition(exprRef('data')));
+		expect(reference.sql).toBe(
+			select('(categories.data = categories.data) = $1'),
+		);
+		expect(reference.params).toEqual([true]);
+	});
+	it('keeps plain JSON containment data and unwraps a factory parameter', () => {
+		const condition = (value: unknown) =>
+			where({ kind: 'jsonContains', field: 'data', value, reversed: false });
+		const plain = condition(rawTextOperand);
+		const factory = condition(param('x'));
+		expect(plain.sql).toBe(select('categories.data @> $1'));
+		expect(factory.sql).toBe(select('categories.data @> $1'));
+		expect(plain.params).toEqual([rawTextOperand]);
+		expect(factory.params).toEqual(['x']);
+	});
+	it('binds raw BETWEEN bounds intact and unwraps a factory parameter', () => {
+		const compiled = where({
+			kind: 'range',
+			field: 'name',
+			operator: 'between',
+			value: { lower: rawTextOperand, upper: param('z') } as never,
+		});
+		expect(compiled.sql).toBe(select('categories.name BETWEEN $1 AND $2'));
+		expect(compiled.params).toEqual([rawTextOperand, 'z']);
+	});
+	it('binds raw range constructor bounds intact and unwraps the factory parameter', () => {
+		const compiled = where(periodRange(rawTextOperand, param('2026-03-01')));
+		expect(compiled.sql).toBe(
+			select("categories.period && daterange($1, $2, '[)')"),
+		);
+		expect(compiled.params).toEqual([rawTextOperand, '2026-03-01']);
+	});
+	function periodRange(lower: unknown, upper: unknown): WhereIntent {
+		return {
+			kind: 'range',
+			field: 'period',
+			operator: 'overlaps',
+			value: { lower, upper } as never,
+		};
+	}
+	describe.each([
+		['IN', (body: ReturnType<typeof subquery>) => inSubquery('id', body)],
+		['rawExists', (body: ReturnType<typeof subquery>) => rawExists(body)],
+	] as const)('include subquery %s', (label, condition) => {
+		const include = (predicate: WhereIntent) =>
+			orm
+				.select('categories')
+				.include('parent', {
+					join: 'left',
+					where: condition(
+						subquery('categories').select('id').where(predicate),
+					),
+				})
+				.dump();
+		it('keeps a document with a nested plain reference opaque', () => {
+			const document = { reference: rawOuter };
+			const compiled = include(eq('data', document));
+			expect(compiled.params).toEqual([document]);
+		});
+		it('refuses correlated references including a bound of a range constructor', () => {
+			const expected = new RegExp(`correlated ${label}`);
+			expect(() => include(eq('id', outerRef('id')))).toThrow(expected);
+			expect(() => include(periodRange(outerRef('id'), '2026-03-01'))).toThrow(
+				expected,
+			);
+			expect(include(periodRange('2026-02-01', '2026-03-01')).params).toEqual([
+				'2026-02-01',
+				'2026-03-01',
+			]);
+		});
+	});
+	describe.each([
+		['inArray', (values: unknown[]) => where(inArray('data', values))],
+		[
+			'$in',
+			(values: unknown[]) =>
+				orm
+					.select('categories')
+					.where({ data: { $in: values } } as never)
+					.dump(),
+		],
+		['any', (values: unknown[]) => where(any('data', values))],
+		[
+			'manual IN',
+			(values: unknown[]) => where({ kind: 'in', field: 'data', values }),
+		],
+		[
+			'manual ANY',
+			(values: unknown[]) => where({ kind: 'any', field: 'data', values }),
+		],
+	] as const)('%s list element admission', (_entry, compile) => {
+		it.each([
+			['plain parameter shape', rawTextOperand, [rawTextOperand]],
+			['plain reference shape', rawOuter, [rawOuter]],
+			['factory parameter', param({ kept: true }), [{ kept: true }]],
+		])('binds a %s', (_shape, element, expected) => {
+			expect(compile([element]).params).toEqual([expected]);
+		});
+		it('refuses a factory outer reference', () => {
+			expect(() => compile([outerRef('id')])).toThrow(/list element/);
+		});
+	});
+	it.each([
+		[
+			'$in element',
+			() =>
+				orm
+					.select('categories')
+					.where({ data: { $in: [param([1, 2])] } } as never)
+					.dump(),
+			[[1, 2]],
+		],
+		[
+			'manual IN element',
+			() => where({ kind: 'in', field: 'data', values: [param([1, 2])] }),
+			[[1, 2]],
+		],
+		['ANY element', () => where(any('data', [param([1, 2])])), [[[1, 2]]]],
+		[
+			'manual ANY whole list',
+			() =>
+				where({ kind: 'any', field: 'data', values: param([1, 2]) as never }),
+			[[1, 2]],
+		],
+	] as const)(
+		'binds a factory array in a %s position',
+		(_position, compile, expected) => {
+			expect(compile().params).toEqual(expected);
+		},
+	);
+	it.each([
+		['LIKE', { kind: 'like', field: 'name', pattern: rawTextOperand }],
+		[
+			'JSON existence',
+			{ kind: 'jsonExists', field: 'data', key: rawTextOperand },
+		],
+	] as const)('binds the whole raw %s operand', (_label, condition) => {
+		const compiled = where(condition);
+		expect(compiled.sql).toBe(
+			select(
+				condition.kind === 'like'
+					? 'categories.name LIKE $1'
+					: 'categories.data ? $1',
+			),
+		);
+		expect(compiled.params).toEqual([rawTextOperand]);
+	});
+
+	it('keeps the factory parameter payload opaque in helper and manual lists', () => {
+		const wrapped = param(outerRef('id'));
+		for (const condition of [
+			inArray('data', [wrapped]),
+			any('data', [wrapped]),
+			{ kind: 'in', field: 'data', values: [wrapped] },
+			{ kind: 'any', field: 'data', values: [wrapped] },
+		] satisfies WhereIntent[]) {
+			expect(where(condition).params).toEqual([[rawOuter]]);
+		}
+	});
+
+	it('refuses a real schema reference in helper and manual lists', () => {
+		const reference = ref('categories');
+		for (const condition of [
+			() => inArray('data', [reference]),
+			() => any('data', [reference]),
+			() => ({ kind: 'in', field: 'data', values: [reference] }) as const,
+			() => ({ kind: 'any', field: 'data', values: [reference] }) as const,
+		]) {
+			expect(() => where(condition())).toThrow(/list element/);
+		}
+	});
+
+	it('retains the whole typed ANY parameter and the manual ANY element shape', () => {
+		const wholeList: WhereIntent = {
+			kind: 'any',
+			field: 'id',
+			values: { kind: 'param', value: [1, 2] },
+		};
+		const oneElement: WhereIntent = {
+			kind: 'any',
+			field: 'id',
+			values: [param([1, 2])],
+		};
+		for (const [condition, parameters] of [
+			[wholeList, [[1, 2]]],
+			[oneElement, [[[1, 2]]]],
+		] as const) {
+			const compiled = where(condition);
+			expect(compiled.sql).toBe(
+				select('categories.id = ANY (CAST($1 AS int4[]))'),
+			);
+			expect(compiled.params).toEqual(parameters);
+		}
+	});
 	for (const [key, name, condition, sql, params] of [
 		[
 			'paramref-root',
@@ -1510,8 +1729,8 @@ describe('root WHERE resolved parameters and EXISTS projections (#891 slice 4)',
 		[
 			'paramintent-nested',
 			'eq',
-			eq('data', { kind: 'param', value: { kind: 'param', value: 'payload' } }),
-			'categories.data = CAST($1 AS jsonb)',
+			eq('data', param({ kind: 'param', value: 'payload' })),
+			'categories.data = $1',
 			[{ kind: 'param', value: 'payload' }],
 		],
 		[

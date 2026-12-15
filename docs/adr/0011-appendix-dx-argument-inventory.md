@@ -3,6 +3,9 @@
 
 Probes compiled SQL through `packages/*/dist` with the compile-only adapter. The dist contains `planInScope`, so it includes #1041.
 
+The tables are the historical inventory at that commit. For current
+admission of expressions and data, see [ADR 0011](0011-one-value-expression-rule.md).
+
 **Evidence**
 - Probe scripts: probe e1 to probe e19 (#1045 inventory). They share one harness.
 - Typecheck matrix: probe ts (#1045 inventory), tsc 6.0.3 against the dist `.d.ts`.

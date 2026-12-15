@@ -1,5 +1,7 @@
 /* biome-ignore-all lint/style/noNonNullAssertion: Builder internals use non-null assertions on validated state */
+
 import type { Mutable } from '@dbsp/types/internal';
+import { issueValue } from '@dbsp/types/internal';
 import { type Adapter, type Dump, executeCompiledQuery } from '../adapter.js';
 import { copyDefaultFilters, getDefaultFilter } from '../default-filter-map.js';
 import {
@@ -183,6 +185,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		this.ctx = ctx;
 		this.from = from;
 		this.relationHints = relationHints;
+		issueValue(this, SELECT_BUILDER_BRAND);
 	}
 
 	include(
@@ -620,6 +623,11 @@ export class QueryBuilderImpl<TResult = unknown>
 			for (const [field, dir] of Object.entries(
 				fieldOrRecordOrSpecs as OrderByRecord,
 			)) {
+				if (dir !== 'asc' && dir !== 'desc')
+					throw new InvalidOperationError(
+						'orderBy',
+						`direction for '${field}' must be 'asc' or 'desc'`,
+					);
 				builder.orderByIntents.push({ field, direction: dir });
 			}
 			return builder;

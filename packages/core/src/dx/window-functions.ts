@@ -1,4 +1,5 @@
-import { brandValue, EXPRESSION_BRAND } from '@dbsp/types';
+import { EXPRESSION_BRAND } from '@dbsp/types';
+import { brandIssuedValue } from '@dbsp/types/internal';
 /**
  * @module window-functions
  * Fluent builders for SQL window functions (ROW_NUMBER, RANK, SUM OVER, etc.).
@@ -169,7 +170,7 @@ export class WindowBuilder {
 	 * columns(['id', rowNumber().orderBy('date').as('rn')])
 	 */
 	as(alias: string): ExpressionSpec {
-		return brandValue(
+		return brandIssuedValue(
 			{
 				intent: this.toWindowIntent(alias),
 			},

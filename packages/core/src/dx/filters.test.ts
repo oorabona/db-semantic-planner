@@ -1027,9 +1027,10 @@ describe('sql() — raw SQL set expression', () => {
 			expect(isSqlRaw(fake)).toBe(false);
 		});
 
-		it('returns true for object with correct marker', () => {
+		it('distinguishes a factory result from an application marker', () => {
 			const expr = { [SQL_RAW_MARKER]: true as const, sql: 'now()' };
-			expect(isSqlRaw(expr)).toBe(true);
+			expect(isSqlRaw(expr)).toBe(false);
+			expect(isSqlRaw(sql('now()'))).toBe(true);
 		});
 	});
 });
@@ -1163,15 +1164,18 @@ describe('filter operand refusals (ADR 0011 delivery 2)', () => {
 		},
 	);
 
-	it('R3 structural builder objects as a comparison value: refused by name (ADR 0011 delivery 5)', () => {
-		expectInvalid(
-			() => eq('id', { buildIntent: () => bodyIntent }),
-			`Invalid eq: ${NOT_A_SUBQUERY}`,
-		);
-		expectInvalid(
-			() => eq('id', { buildSubqueryIntent: () => bodyIntent }),
-			`Invalid eq: ${NOT_A_SUBQUERY}`,
-		);
+	it('preserves unissued builder-shaped comparison data', () => {
+		for (const value of [
+			{ buildIntent: () => bodyIntent },
+			{ buildSubqueryIntent: () => bodyIntent },
+		]) {
+			expect(eq('id', value)).toEqual({
+				kind: 'comparison',
+				field: 'id',
+				operator: 'eq',
+				value,
+			});
+		}
 	});
 
 	it('R4 select builder in a list element: still not yet supported (#1064)', () => {

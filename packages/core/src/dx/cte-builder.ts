@@ -26,6 +26,7 @@ import type {
 	SimpleCteIntent,
 	UnnestCteIntent,
 } from '@dbsp/types';
+import { issueValue } from '@dbsp/types/internal';
 import { executeCompiledQuery } from '../adapter.js';
 import { isBoundPayload } from '../intent-payload.js';
 import { requireAdapter as requireAdapterUtil } from './builder-utils.js';
@@ -243,6 +244,7 @@ export class CteBuilder<
 		this.cteName = name;
 		this.context = { adapter, schemaName, model, select, mutate };
 		this.previous = previous;
+		issueValue(this, NON_SUBQUERY_BUILDER_BRAND);
 	}
 
 	/**
@@ -524,6 +526,7 @@ export class CteQueryBuilder<TResult = unknown> {
 		this.adapter = adapter;
 		this.schemaName = schemaName;
 		this.model = model;
+		issueValue(this, NON_SUBQUERY_BUILDER_BRAND);
 	}
 
 	/**

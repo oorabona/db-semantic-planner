@@ -9,6 +9,8 @@ import { createMockAdapter } from '../test-utils.js';
 
 const NOT_A_SUBQUERY =
 	'this builder is not a subquery; use orm.select(...), subquery(table) or a SubqueryExpression';
+const EXPECTED_SUBQUERY =
+	'expected orm.select(...), subquery(table) or a SubqueryExpression';
 const sessionsIntent: QueryIntent = {
 	type: 'select',
 	from: 'sessions',
@@ -62,16 +64,16 @@ describe('rawExists', () => {
 		);
 	});
 
-	it('R2 refuses a structural { buildIntent } object by name, never compiling it (ADR 0011 delivery 5)', () => {
+	it('refuses unissued builder-shaped objects as plain data', () => {
 		expect(() =>
 			rawExists({ buildIntent: () => sessionsIntent } as never),
-		).toThrow(new InvalidOperationError('rawExists', NOT_A_SUBQUERY));
+		).toThrow(new InvalidOperationError('rawExists', EXPECTED_SUBQUERY));
 		expect(() =>
 			rawExists({
 				buildIntent: () => sessionsIntent,
 				build: () => sessionsIntent,
 			} as never),
-		).toThrow(new InvalidOperationError('rawExists', NOT_A_SUBQUERY));
+		).toThrow(new InvalidOperationError('rawExists', EXPECTED_SUBQUERY));
 	});
 });
 
@@ -102,10 +104,10 @@ describe('rawNotExists', () => {
 		expect(rawNotExists(sq).subquery).toBe(sessionsIntent);
 	});
 
-	it('R2 refuses a structural { buildIntent } object by name (ADR 0011 delivery 5)', () => {
+	it('refuses an unissued builder-shaped object as plain data', () => {
 		expect(() =>
 			rawNotExists({ buildIntent: () => sessionsIntent } as never),
-		).toThrow(new InvalidOperationError('rawNotExists', NOT_A_SUBQUERY));
+		).toThrow(new InvalidOperationError('rawNotExists', EXPECTED_SUBQUERY));
 	});
 });
 

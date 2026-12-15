@@ -23,6 +23,7 @@ import type {
 	UpsertIntent,
 	WhereIntent,
 } from '@dbsp/types';
+import { issueValue, PARAM_INTENT_IDENTITY } from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
 import {
 	createPgCompileOnlyAdapter,
@@ -48,6 +49,9 @@ const testSchema = schema({
 	docs: { id: { type: 'integer', primaryKey: true }, doc: 'json' },
 });
 
+const nqlParameter = (value: unknown) =>
+	issueValue({ kind: 'param' as const, value }, PARAM_INTENT_IDENTITY);
+
 describe('default filters on compiled NQL write sources', () => {
 	const adapter = createPgCompileOnlyAdapter({ dbCasing: 'snake_case' });
 	const options = { model: testSchema.model };
@@ -58,7 +62,7 @@ describe('default filters on compiled NQL write sources', () => {
 			kind: 'comparison',
 			field: 'id',
 			operator: 'eq',
-			value: { kind: 'param', value },
+			value: nqlParameter(value),
 		})),
 	});
 
@@ -1217,8 +1221,8 @@ describe('NQL bind CTE identifier injection defense', () => {
 				...(program.mutation as InsertIntent),
 				// Interpolated NQL values arrive as param intents, which keep VALUES.
 				values: Array.from({ length: count }, (_, id) => ({
-					id: { kind: 'param', value: id },
-					name: { kind: 'param', value: 'x' },
+					id: nqlParameter(id),
+					name: nqlParameter('x'),
 				})),
 			},
 		});
@@ -1269,7 +1273,7 @@ describe('NQL bind CTE identifier injection defense', () => {
 							kind: 'comparison',
 							field: 'id',
 							operator: 'eq',
-							value: { kind: 'param', value },
+							value: nqlParameter(value),
 						})),
 					},
 				});
@@ -1303,8 +1307,8 @@ describe('NQL bind CTE identifier injection defense', () => {
 			mutation: {
 				...(program.mutation as UpsertIntent),
 				values: Array.from({ length: 32_767 }, (_, id) => ({
-					id: { kind: 'param', value: id },
-					name: { kind: 'param', value: 'x' },
+					id: nqlParameter(id),
+					name: nqlParameter('x'),
 				})),
 				action: { type: 'doNothing' },
 			},

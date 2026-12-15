@@ -6,6 +6,7 @@
  * Produces CoalesceExpr nodes.
  */
 
+import { issuedValueMark, NQL_EXPRESSION_IDENTITY } from '@dbsp/types/internal';
 import type { CoalesceExpr, Node } from '@pgsql/types';
 import {
 	commonKnownArrayType,
@@ -35,21 +36,18 @@ function buildValueNode(
 		return expressionColumnRef(value, ctx);
 	}
 
-	// If it's a decision with type 'column'
-	if (typeof value === 'object' && value !== null && 'type' in value) {
-		const decision = value as Decision;
-		if (decision.type === 'column' && decision.column) {
-			return expressionColumnRef(decision.column, ctx);
+	if (typeof value === 'object' && value !== null) {
+		if (ctx.compileNqlSelectExpression)
+			return ctx.compileNqlSelectExpression(
+				value,
+				ctx as CompilerContext,
+				state,
+			);
+		if ('type' in value) {
+			const decision = value as Decision;
+			if (decision.type === 'column' && decision.column)
+				return expressionColumnRef(decision.column, ctx);
 		}
-	}
-
-	if (
-		typeof value === 'object' &&
-		value !== null &&
-		'kind' in value &&
-		ctx.compileNqlSelectExpression
-	) {
-		return ctx.compileNqlSelectExpression(value, ctx as CompilerContext, state);
 	}
 
 	// Otherwise, parameterize it
@@ -101,6 +99,8 @@ export const coalesceHandler: ExpressionHandler = {
 						? value
 						: value &&
 								typeof value === 'object' &&
+								(!ctx.compileNqlSelectExpression ||
+									issuedValueMark(value, NQL_EXPRESSION_IDENTITY) === true) &&
 								'column' in value &&
 								typeof value.column === 'string'
 							? value.column

@@ -17,8 +17,13 @@ import {
 } from '@dbsp/types';
 import {
 	belongsToManyTraversalRefusal,
+	FIELD_REF_INTENT_IDENTITY,
 	getTrustedNqlRelationFilterFields,
+	inheritValueMarks,
 	isFieldRef,
+	issuedValueMark,
+	NQL_EXPRESSION_IDENTITY,
+	OUTER_REF_BRAND,
 	resolveDeclaredRelationKeys,
 	resolveDeclaredRelationPath,
 	resolveIncludeRelationName,
@@ -31,7 +36,7 @@ import {
 } from './dx/coerce.js';
 import { relationJoinHops } from './dx/relation-join-path.js';
 import { isBoundPayload } from './intent-payload.js';
-import { containsOriginRefs, isIntentRecord } from './path-ref-scan.js';
+import { containsOriginRefs } from './path-ref-scan.js';
 import {
 	type HavingAggregate,
 	type OriginFrame,
@@ -44,11 +49,11 @@ import { escapeDiagnosticText } from './transition/diagnostic-text.js';
 
 /** An outerRef() operand: a SubqueryRefIntent or an outer FieldRef. */
 function isOuterRef(value: unknown): boolean {
-	if (!value || typeof value !== 'object') return false;
-	const node = value as Record<string, unknown>;
 	return (
-		(node.kind === 'ref' && node.outer === true) ||
-		(isFieldRef(node) && node.scope === 'outer')
+		issuedValueMark(value, OUTER_REF_BRAND) === true ||
+		(issuedValueMark(value, FIELD_REF_INTENT_IDENTITY) === true &&
+			isFieldRef(value) &&
+			value.scope === 'outer')
 	);
 }
 
@@ -129,7 +134,7 @@ function copyNode(
 				: { ...descriptor, configurable: true },
 		);
 	}
-	return copy;
+	return inheritValueMarks(value, copy);
 }
 
 /**
@@ -281,12 +286,14 @@ function conditionRefs(node: Record<string, unknown>): string[] {
 	if (
 		value &&
 		typeof value === 'object' &&
-		REF_BRAND in value &&
+		issuedValueMark(value, REF_BRAND) === 'ref' &&
 		typeof (value as { target?: unknown }).target === 'string'
 	)
 		names.push((value as unknown as { target: string }).target);
 	const intent =
-		value && typeof value === 'object' ? dataValue(value, 'intent') : undefined;
+		issuedValueMark(value, EXPRESSION_BRAND) === true
+			? dataValue(value as object, 'intent')
+			: undefined;
 	if (intent && typeof intent === 'object') walk(intent);
 	if (node.kind === 'expression') walk(dataValue(node, 'expr'));
 	return names;
@@ -336,9 +343,7 @@ function assertSupportedIncludeWhere(
 				for (const [key, child] of Object.entries(record)) {
 					// Branded expression values contain intent; literal/parameter data does not.
 					const expressionValue =
-						child !== null &&
-						typeof child === 'object' &&
-						EXPRESSION_BRAND in child;
+						issuedValueMark(child, EXPRESSION_BRAND) === true;
 					if (
 						key === 'values' ||
 						(key === 'value' &&
@@ -1214,12 +1219,11 @@ export function resolveReportIncludes(
 		if (isCall) callDepth++;
 		for (const [key, child] of Object.entries(node)) {
 			if (isBoundPayload(node, key, child)) continue;
-			// A typed function's arguments other than intent records are data its
-			// compiler binds or refuses whole (#1116): they are not entered.
+			// Follow compiler-issued function arguments; application arguments bind whole.
 			if (node.kind === 'function' && key === 'args') {
 				if (Array.isArray(child))
 					child.forEach((arg, index) => {
-						if (isIntentRecord(arg))
+						if (issuedValueMark(arg, NQL_EXPRESSION_IDENTITY) === true)
 							inspect(
 								arg,
 								`${intentPath}.args[${index}]`,

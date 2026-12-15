@@ -16,6 +16,7 @@ import {
 	not,
 	op,
 	or,
+	outerRef,
 	param,
 	rawExists,
 	ref,
@@ -109,10 +110,7 @@ it.each([
 		{ kind },
 		"expected a condition intent built with condition helpers, for example isNull('deletedAt')",
 	]),
-	[
-		eq('id', { kind: 'ref', column: 'id', outer: true }),
-		'outerRef() requires an enclosing query range.',
-	],
+	[eq('id', outerRef('id')), 'outerRef() requires an enclosing query range.'],
 	[not(or(isNull('deletedAt'), isNull('absent'))), "invalid column 'absent'"],
 ])(
 	'refuses unsupported default filter %j at schema construction',
