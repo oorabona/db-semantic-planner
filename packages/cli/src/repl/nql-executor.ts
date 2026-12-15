@@ -237,15 +237,19 @@ export async function compileNqlToSql(
 				: undefined;
 		const result =
 			read?.compiled ?? adapter.compile(compiled, { ...options, model });
-		const localCteNames = new Set(
-			compiled.cteQuery?.ctes.map((cte) => cte.name),
-		);
-		// Local CTEs with the same name replace earlier program bindings in SQL.
-		const hasWrites =
-			compiled.mutation !== undefined ||
-			[...(compiled.mutationBindings?.keys() ?? [])].some(
-				(name) => !localCteNames.has(name),
+		let hasWrites = compiled.mutation !== undefined;
+		if (!hasWrites && compiled.mutationBindings?.size) {
+			// Local CTEs with the same name replace earlier program bindings in SQL.
+			const localCteNames = new Set(
+				compiled.cteQuery?.ctes.map((cte) => cte.name),
 			);
+			for (const name of compiled.mutationBindings.keys()) {
+				if (!localCteNames.has(name)) {
+					hasWrites = true;
+					break;
+				}
+			}
+		}
 		const intentType = compiled.setOperation ? 'setOperation' : 'query';
 		const summary = extractIntentSummary(
 			compiled.cteQuery

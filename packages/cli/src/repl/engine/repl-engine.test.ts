@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { schema } from '@dbsp/core';
 import { describe, expect, it, vi } from 'vitest';
 import { executeBatch } from '../batch.js';
@@ -98,14 +101,25 @@ describe('ReplEngine', () => {
 				'insert into target_rows from source_rows | select id | bind copied\nwith copied as (source_rows | select id) copied | select id';
 			const shadowedWriteSql =
 				'WITH copied AS (SELECT source_rows.id FROM source_rows) SELECT copied.id FROM copied';
+			const explainedWriteSql = `EXPLAIN ${writeSql}`;
+			const commentBang = `${write} # confirm later!`;
 
 			if (mode === 'batch') {
 				const result = await executeBatch({
 					...options,
-					queries: [write, `${write}!`, read, shadowedWrite],
+					queries: [
+						write,
+						commentBang,
+						`${write}!`,
+						read,
+						shadowedWrite,
+						'.explain on',
+						`${write}!`,
+					],
 					format: 'json',
 				});
 				expect.soft(result.results).toMatchObject([
+					{ success: true, type: 'mutation', sql: writeSql },
 					{ success: true, type: 'mutation', sql: writeSql },
 					{ success: true, type: 'mutation', sql: writeSql, dbSuccess: true },
 					{ success: true, type: 'query', sql: readSql, dbSuccess: true },
@@ -115,7 +129,54 @@ describe('ReplEngine', () => {
 						sql: shadowedWriteSql,
 						dbSuccess: true,
 					},
+					{ success: true, type: 'command' },
+					{
+						success: true,
+						type: 'mutation',
+						sql: explainedWriteSql,
+						dbSuccess: true,
+					},
 				]);
+				expect.soft(executeRaw.mock.calls).toStrictEqual([
+					[writeSql, []],
+					[readSql, []],
+					[shadowedWriteSql, []],
+					[explainedWriteSql, []],
+				]);
+				executeRaw.mockClear();
+				const preview = await executeBatch({
+					schema: loaded,
+					schemaPath: options.schemaPath,
+					queries: [`${write}!`],
+					format: 'json',
+				});
+				expect
+					.soft(preview.results[0]?.output)
+					.toContain('[MUTATION - COMPILE-ONLY]');
+				expect.soft(executeRaw).not.toHaveBeenCalled();
+
+				const directory = await mkdtemp(
+					join(tmpdir(), 'dbsp-repl-confirmation-'),
+				);
+				try {
+					const assertFile = join(directory, 'confirmation.assert.dbsp');
+					await writeFile(assertFile, '--- query: 0\ndb.success: true\n');
+					await expect
+						.soft(
+							executeBatch({
+								...options,
+								queries: [write],
+								format: 'json',
+								assertFile,
+							}),
+						)
+						.rejects.toThrow(
+							'Database assertions require execution. Add ! to confirm mutation in query 0.',
+						);
+					expect(executeRaw).not.toHaveBeenCalled();
+				} finally {
+					await rm(directory, { recursive: true, force: true });
+				}
 			} else {
 				const engine = new ReplEngine({ ...options, initialExecMode: true });
 				await engine.init();
@@ -128,19 +189,23 @@ describe('ReplEngine', () => {
 							result: expect.objectContaining({ sql: writeSql }),
 						}),
 					);
+					await engine.submit(commentBang);
 					expect.soft(executeRaw).not.toHaveBeenCalled();
 					await engine.submit(`${write}!`);
 					await engine.submit(read);
 					await engine.submit(shadowedWrite);
+					await engine.submit('.explain on');
+					await engine.submit(`${write}!`);
 				} finally {
 					await engine.destroy();
 				}
+				expect(executeRaw.mock.calls).toStrictEqual([
+					[writeSql, []],
+					[readSql, []],
+					[shadowedWriteSql, []],
+					[explainedWriteSql, []],
+				]);
 			}
-			expect(executeRaw.mock.calls).toStrictEqual([
-				[writeSql, []],
-				[readSql, []],
-				[shadowedWriteSql, []],
-			]);
 		},
 	);
 

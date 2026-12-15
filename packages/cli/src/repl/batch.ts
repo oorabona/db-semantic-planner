@@ -11,6 +11,8 @@ import { isOverallSuccess } from '@dbsp/core/internal';
 import type { LoadedSchema } from '@dbsp/types';
 import {
 	parseAssertionFile,
+	requiresDatabase,
+	resolveQueryIndex,
 	validateAssertionBlocks,
 } from './assertion-parser.js';
 import { type AssertionSummary, runAssertions } from './assertion-runner.js';
@@ -47,6 +49,8 @@ export interface BatchResult {
 	params?: readonly unknown[];
 	error?: string;
 	type: 'command' | 'query' | 'mutation';
+	/** Execution of the composed NQL statement is awaiting a trailing bang. */
+	requiresConfirmation?: true;
 	/** Row count from DB execution (for db.* assertions) */
 	rowCount?: number;
 	/** Column names from DB result (for db.column.exists) */
@@ -133,6 +137,9 @@ export function mapEventsToBatchResult(
 			sql: qr.sql,
 			params: qr.params,
 			type: resultType,
+			...(qr.requiresConfirmation && {
+				requiresConfirmation: qr.requiresConfirmation,
+			}),
 			...(qr.intent && { intent: qr.intent }),
 		};
 
@@ -338,6 +345,22 @@ export async function executeBatch(
 			if (q.length > 0 && !q.startsWith('#')) {
 				executableResults.push(result);
 				executableQueries.push(result.query);
+			}
+		}
+		if (
+			hasDb &&
+			executableResults.some((result) => result.requiresConfirmation)
+		) {
+			for (const block of assertionBlocks) {
+				const index = resolveQueryIndex(block, executableQueries);
+				if (
+					executableResults[index]?.requiresConfirmation &&
+					block.assertions.some((assertion) => requiresDatabase(assertion.type))
+				) {
+					throw new Error(
+						`Database assertions require execution. Add ! to confirm mutation in query ${index}.`,
+					);
+				}
 			}
 		}
 		assertionSummary = runAssertions(

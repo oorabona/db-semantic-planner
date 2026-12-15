@@ -6,6 +6,7 @@
  */
 
 import type { ModelIR } from '@dbsp/core';
+import { NqlLexer } from '@dbsp/nql';
 import { getResolvedIncludeNode } from '@dbsp/types/internal';
 import {
 	config as appConfig,
@@ -691,11 +692,14 @@ export class ReplEngine {
 		}
 
 		try {
-			// Strip trailing ! (bang suffix = execute mutation) before compilation
-			// Must verify the ! is outside string literals (odd number of unescaped quotes = inside string)
 			const trimmed = content.trim();
+			// A terminal bang must be outside NQL strings and comments.
 			const hasBangSuffix =
-				trimmed.endsWith('!') && !isInsideStringLiteral(trimmed);
+				trimmed.endsWith('!') &&
+				!isInsideStringLiteral(trimmed) &&
+				NqlLexer.tokenize(trimmed).errors.some(
+					({ offset }) => offset === trimmed.length - 1,
+				);
 			const nqlContent = hasBangSuffix ? trimmed.slice(0, -1).trim() : content;
 
 			const result = await compileNqlToSql(nqlContent, this.model, {
@@ -703,23 +707,25 @@ export class ReplEngine {
 				...(this.state.dbCasing ? { dbCasing: this.state.dbCasing } : {}),
 			});
 
-			const isMutation =
-				result.hasWrites === true ||
-				(result.intentType !== 'query' && result.intentType !== 'setOperation');
+			const endsWithRead =
+				result.intentType === 'query' || result.intentType === 'setOperation';
+			const isMutation = result.hasWrites === true || !endsWithRead;
 			const isDryRun = isMutation && !hasBangSuffix;
 
-			// Apply EXPLAIN prefix if explainMode is on (queries only)
-			const finalSql =
-				!isMutation && this.state.explainMode
-					? `EXPLAIN ${result.sql}`
-					: result.sql;
+			const explain = endsWithRead && this.state.explainMode;
+			const finalSql = explain ? `EXPLAIN ${result.sql}` : result.sql;
 
-			// Build plan info
-			const planInfo = isMutation
-				? isDryRun
-					? 'DRY-RUN (add ! to execute)'
-					: 'EXECUTED'
-				: '';
+			let planInfo = '';
+			if (isDryRun) planInfo = 'DRY-RUN (add ! to execute)';
+			else if (isMutation) {
+				planInfo = 'COMPILE-ONLY';
+				if (
+					this.dbConnection &&
+					this.shouldExecuteQuery(isMutation, isDryRun)
+				) {
+					planInfo = explain ? 'EXPLAIN' : 'SUBMITTED';
+				}
+			}
 
 			const queryResult = this.buildQueryResult(
 				result,
@@ -777,7 +783,10 @@ export class ReplEngine {
 			sql: finalSql,
 			params: nqlResult.params,
 			intent: nqlResult.intent,
-			...(nqlResult.hasWrites && { hasWrites: nqlResult.hasWrites }),
+			...(nqlResult.hasWrites && {
+				hasWrites: nqlResult.hasWrites,
+				...(isDryRun && { requiresConfirmation: true }),
+			}),
 			plan: {
 				strategy: isMutation
 					? `${nqlResult.hasWrites ? 'MUTATION' : nqlResult.intentType.toUpperCase()} - ${planInfo}`
