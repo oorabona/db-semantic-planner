@@ -100,7 +100,7 @@
 			"position": "relation-every",
 			"kind": "range-contains-point",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.period @> CASE WHEN false THEN pg_catalog.lower(posts_exists_0.period) ELSE $1 END)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(posts_exists_0.period)], $1) IS NULL ELSE posts_exists_0.period @> $1 END)))",
 			"params": ["2026-01-15"],
 			"error": null
 		},
@@ -108,7 +108,7 @@
 			"position": "relation-every",
 			"kind": "range-contains-point",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.period @> CASE WHEN false THEN pg_catalog.lower(posts_exists_0.period) ELSE $1 END AND posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(posts_exists_0.period)], $1) IS NULL ELSE posts_exists_0.period @> $1 END AND posts_exists_0.score = $2)))",
 			"params": ["2026-01-15", 13],
 			"error": null
 		},
@@ -116,7 +116,7 @@
 			"position": "relation-every",
 			"kind": "range-contains-point",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.period @> CASE WHEN false THEN pg_catalog.lower(posts_exists_0.period) ELSE $1 END OR posts_exists_0.score = $2)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(posts_exists_0.period)], $1) IS NULL ELSE posts_exists_0.period @> $1 END OR posts_exists_0.score = $2)))",
 			"params": ["2026-01-15", 13],
 			"error": null
 		},
@@ -124,7 +124,7 @@
 			"position": "relation-every",
 			"kind": "range-contains-point",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (posts_exists_0.period @> CASE WHEN false THEN pg_catalog.lower(posts_exists_0.period) ELSE $1 END))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (NOT (CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(posts_exists_0.period)], $1) IS NULL ELSE posts_exists_0.period @> $1 END))))",
 			"params": ["2026-01-15"],
 			"error": null
 		},
@@ -132,7 +132,7 @@
 			"position": "relation-every",
 			"kind": "range-contains-point",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1 AND (NOT (posts_exists_0.period @> CASE WHEN false THEN pg_catalog.lower(posts_exists_0.period) ELSE $2 END) OR posts_exists_0.score = $3))))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (posts_exists_0.score = $1 AND (NOT (CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(posts_exists_0.period)], $2) IS NULL ELSE posts_exists_0.period @> $2 END) OR posts_exists_0.score = $3))))",
 			"params": [13, "2026-01-15", 17],
 			"error": null
 		},

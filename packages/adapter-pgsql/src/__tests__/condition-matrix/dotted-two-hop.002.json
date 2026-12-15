@@ -100,7 +100,7 @@
 			"position": "dotted-two-hop",
 			"kind": "range-contains-point",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.period @> CASE WHEN false THEN pg_catalog.lower(comments_exists_1.period) ELSE $1 END))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(comments_exists_1.period)], $1) IS NULL ELSE comments_exists_1.period @> $1 END))",
 			"params": ["2026-01-15"],
 			"error": null
 		},
@@ -108,7 +108,7 @@
 			"position": "dotted-two-hop",
 			"kind": "range-contains-point",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.period @> CASE WHEN false THEN pg_catalog.lower(comments_exists_1.period) ELSE $1 END)) AND EXISTS (SELECT 1 FROM posts AS posts_exists_2 WHERE users.id = posts_exists_2.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_3 WHERE posts_exists_2.id = comments_exists_3.\"postId\" AND comments_exists_3.score = $2))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(comments_exists_1.period)], $1) IS NULL ELSE comments_exists_1.period @> $1 END)) AND EXISTS (SELECT 1 FROM posts AS posts_exists_2 WHERE users.id = posts_exists_2.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_3 WHERE posts_exists_2.id = comments_exists_3.\"postId\" AND comments_exists_3.score = $2))",
 			"params": ["2026-01-15", 13],
 			"error": null
 		},
@@ -116,7 +116,7 @@
 			"position": "dotted-two-hop",
 			"kind": "range-contains-point",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.period @> CASE WHEN false THEN pg_catalog.lower(comments_exists_1.period) ELSE $1 END)) OR EXISTS (SELECT 1 FROM posts AS posts_exists_2 WHERE users.id = posts_exists_2.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_3 WHERE posts_exists_2.id = comments_exists_3.\"postId\" AND comments_exists_3.score = $2))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(comments_exists_1.period)], $1) IS NULL ELSE comments_exists_1.period @> $1 END)) OR EXISTS (SELECT 1 FROM posts AS posts_exists_2 WHERE users.id = posts_exists_2.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_3 WHERE posts_exists_2.id = comments_exists_3.\"postId\" AND comments_exists_3.score = $2))",
 			"params": ["2026-01-15", 13],
 			"error": null
 		},
@@ -124,7 +124,7 @@
 			"position": "dotted-two-hop",
 			"kind": "range-contains-point",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.period @> CASE WHEN false THEN pg_catalog.lower(comments_exists_1.period) ELSE $1 END)))",
+			"sql": "SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(comments_exists_1.period)], $1) IS NULL ELSE comments_exists_1.period @> $1 END)))",
 			"params": ["2026-01-15"],
 			"error": null
 		},
@@ -132,7 +132,7 @@
 			"position": "dotted-two-hop",
 			"kind": "range-contains-point",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) AND (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_2 WHERE users.id = posts_exists_2.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_3 WHERE posts_exists_2.id = comments_exists_3.\"postId\" AND comments_exists_3.period @> CASE WHEN false THEN pg_catalog.lower(comments_exists_3.period) ELSE $2 END))) OR EXISTS (SELECT 1 FROM posts AS posts_exists_4 WHERE users.id = posts_exists_4.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_5 WHERE posts_exists_4.id = comments_exists_5.\"postId\" AND comments_exists_5.score = $3)))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.\"postId\" AND comments_exists_1.score = $1)) AND (NOT (EXISTS (SELECT 1 FROM posts AS posts_exists_2 WHERE users.id = posts_exists_2.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_3 WHERE posts_exists_2.id = comments_exists_3.\"postId\" AND CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(comments_exists_3.period)], $2) IS NULL ELSE comments_exists_3.period @> $2 END))) OR EXISTS (SELECT 1 FROM posts AS posts_exists_4 WHERE users.id = posts_exists_4.\"authorId\" AND EXISTS (SELECT 1 FROM comments AS comments_exists_5 WHERE posts_exists_4.id = comments_exists_5.\"postId\" AND comments_exists_5.score = $3)))",
 			"params": [13, "2026-01-15", 17],
 			"error": null
 		},

@@ -1043,7 +1043,7 @@ describe('HAVING, CASE WHEN and aggregate FILTER resolve through the root resolv
 		});
 		expect(flag(rangeContains('posts.period', '2024-01-05'))).toEqual({
 			sql: wrapped(
-				'posts_exists_0.period @> CASE WHEN false THEN pg_catalog.lower(posts_exists_0.period) ELSE $1 END',
+				'CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(posts_exists_0.period)], $1) IS NULL ELSE posts_exists_0.period @> $1 END',
 			),
 			params: ['2024-01-05'],
 		});

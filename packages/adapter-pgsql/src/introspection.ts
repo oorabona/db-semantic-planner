@@ -122,6 +122,7 @@ interface RawFormattedColumnType {
 	db_type: string;
 	/** nspname of the column type's own namespace (pg_type.typnamespace). */
 	type_schema: string;
+	is_composite: boolean;
 }
 
 interface RawLogicalIdentity {
@@ -135,6 +136,7 @@ interface RawLogicalIdentity {
 interface FormattedColumnType {
 	dbType: string;
 	typeSchema: string;
+	isComposite: boolean;
 }
 
 interface RawPrimaryKey {
@@ -763,7 +765,8 @@ async function queryAllCatalogs(
 				`SELECT c.relname AS table_name,
 			        a.attname AS column_name,
 			        format_type(a.atttypid, a.atttypmod) AS db_type,
-			        tn.nspname AS type_schema
+			        tn.nspname AS type_schema,
+			        t.typtype = 'c' AS is_composite
 			 FROM pg_catalog.pg_attribute a
 			 JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
 			 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -776,6 +779,7 @@ async function queryAllCatalogs(
 			   AND (
 			     a.atttypmod <> -1
 			     OR t.typcategory = 'A'
+			     OR t.typtype = 'c'
 			     OR t.typnamespace <> 'pg_catalog'::regnamespace
 			   )`,
 				[schema],
@@ -1210,6 +1214,7 @@ function buildFormattedColumnTypeMap(
 		result.set(columnTypeMapKey(row.table_name, row.column_name), {
 			dbType: stripDbTypeSchema(row.db_type),
 			typeSchema: row.type_schema,
+			isComposite: row.is_composite === true,
 		});
 	}
 	return result;
@@ -1351,7 +1356,7 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 			formattedType?.dbType ?? quoteTypeIdentifier(col.udt_name);
 		const originalDbTypeSchema =
 			formattedType?.typeSchema !== undefined &&
-			formattedType.typeSchema !== 'pg_catalog'
+			(formattedType.typeSchema !== 'pg_catalog' || formattedType.isComposite)
 				? formattedType.typeSchema
 				: undefined;
 		// For a domain, the UDT fields identify the underlying type. Capture
@@ -1384,11 +1389,20 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 			// adds is search_path-relative, so originalDbType is stored bare and the
 			// catalog schema/scope are stored structurally.
 			originalDbType,
+			...(formattedType?.isComposite
+				? {
+						originalDbTypeKind: 'composite' as const,
+						originalCompositeColumnSchema: ctx.schema,
+					}
+				: {}),
 			...(originalDbTypeSchema !== undefined
 				? {
 						originalDbTypeSchema,
 						originalDbTypeSchemaScope:
-							originalDbTypeSchema === ctx.schema ? 'target' : 'absolute',
+							originalDbTypeSchema === ctx.schema &&
+							originalDbTypeSchema !== 'pg_catalog'
+								? 'target'
+								: 'absolute',
 					}
 				: {}),
 			...(uniqueConstraintName !== undefined

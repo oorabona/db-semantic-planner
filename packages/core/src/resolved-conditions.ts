@@ -1721,13 +1721,18 @@ export function resolveConditionContext(
 					side === undefined || side === null
 						? parameter(null)
 						: rhs(side, 'none');
+				const operand = parameter(node.value);
 				return {
 					kind: 'range',
 					left: left(),
 					operator: node.operator,
 					operandRole:
 						node.operandRole ??
-						(node.operator === 'contains' ? 'element' : 'range'),
+						(Array.isArray(operand.value)
+							? 'array'
+							: node.operator === 'contains'
+								? 'element'
+								: 'range'),
 					value:
 						rangeValue !== undefined
 							? {
@@ -1741,7 +1746,7 @@ export function resolveConditionContext(
 										| '()'
 										| '(]',
 								}
-							: parameter(node.value),
+							: operand,
 				};
 			}
 			case 'jsonContains':

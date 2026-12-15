@@ -219,6 +219,12 @@ export interface ColumnIR {
 	 */
 	readonly originalDbType?: string;
 
+	/** Positive evidence that the column's own PostgreSQL type is a named composite. */
+	readonly originalDbTypeKind?: 'composite';
+
+	/** Physical schema in which introspection observed the composite column. */
+	readonly originalCompositeColumnSchema?: string;
+
 	/** Non-enumerable transport metadata for an introspected `pg_catalog` type. */
 	readonly originalPgCatalogTypeName?: string;
 

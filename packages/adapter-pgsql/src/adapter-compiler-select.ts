@@ -1119,15 +1119,25 @@ export function compileSelectEnvelope<T = unknown>(
 		error.name = 'InvalidResolvedJoinsError';
 		throw error;
 	}
-	const batchValuesSource = plan.intent?.batchValuesSource;
+	const executable = plan.executableIntent ?? plan.intent;
+	const batchValuesSource = executable?.batchValuesSource;
+	const batchBindings = [];
+	if (batchValuesSource !== undefined)
+		batchBindings.push(
+			batchValuesBinding(batchValuesSource.alias, batchValuesSource),
+		);
+	for (const join of plan.execution?.joins ?? []) {
+		if (join.kind !== 'values') continue;
+		const batch = executable?.joins?.[join.intentIndex]?.batchValues;
+		if (!batch)
+			throw new Error(`Join ${join.intentPath} has no values payload`);
+		batchBindings.push(batchValuesBinding(join.range.alias, batch));
+	}
 	const compilerScope =
-		batchValuesSource === undefined
+		batchBindings.length === 0
 			? deps.scope
 			: queryScope(
-					[
-						...(deps.scope?.bindings.values() ?? []),
-						batchValuesBinding(batchValuesSource.alias, batchValuesSource),
-					],
+					[...(deps.scope?.bindings.values() ?? []), ...batchBindings],
 					deps.scope,
 				);
 	const compilerOptions: CompilerOptions = {
@@ -1175,9 +1185,7 @@ export function compileSelectEnvelope<T = unknown>(
 	// occurrence that core resolved; plan.intent retains the original submitted
 	// intent (observable via dump()). All SQL-generation paths below use execIntent so
 	// that compiled SQL matches plan.decisions and core's per-occurrence resolutions.
-	const execIntent = deduplicateRootProjection(
-		plan.executableIntent ?? plan.intent,
-	);
+	const execIntent = deduplicateRootProjection(executable);
 	let hydrationPlan: PlanReport | undefined;
 	// planForCompilation: a view of the plan where .intent is the executable intent.
 	// Condition extraction still consumes executable WHERE until PR 3.

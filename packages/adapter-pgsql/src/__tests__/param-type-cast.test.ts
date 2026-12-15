@@ -1,6 +1,6 @@
 /**
- * PostgreSQL infers ordinary comparison types. Opaque declared types supply
- * their exact type for comparison operands where the type is not established.
+ * PostgreSQL infers comparison inputs from their columns, including unmarked
+ * custom type declarations.
  */
 
 import { createOrm, eq, inArray, not } from '@dbsp/core';
@@ -263,7 +263,7 @@ describe('comparison parameter type authority', () => {
 		]);
 	});
 
-	it('keeps target schema verbatim for target-scoped custom type casts', () => {
+	it('infers the parameter type from a target-scoped custom column', () => {
 		const result = compileSelect(
 			'events',
 			[
@@ -282,7 +282,7 @@ describe('comparison parameter type authority', () => {
 		);
 
 		expect(result).toEqual({
-			sql: 'SELECT events.* FROM "tenantOne".events WHERE events.state = CAST($1 AS "tenantOne".status)',
+			sql: 'SELECT events.* FROM "tenantOne".events WHERE events.state = CASE WHEN false THEN events.state ELSE $1 END',
 			params: ['active'],
 		});
 	});
@@ -329,10 +329,8 @@ describe('native list parameter type authority', () => {
 	});
 });
 
-describe('PARAM-TYPE-CAST [P0-T1]: originalDbType from introspection flows to compiled SQL CAST', () => {
-	it('vector column — introspected originalDbType produces CAST($1 AS vector)', () => {
-		// Simulates: buildTableIR sets col.originalDbType = col.udt_name ('vector')
-		// A parameterized WHERE clause against that column should emit CAST
+describe('comparisons against introspected database types', () => {
+	it('lets PostgreSQL infer a vector parameter type', () => {
 		const result = compileSelect(
 			'embeddings',
 			[
@@ -347,7 +345,7 @@ describe('PARAM-TYPE-CAST [P0-T1]: originalDbType from introspection flows to co
 			'[0.1,0.2,0.3]',
 		);
 		expect(result).toEqual({
-			sql: 'SELECT embeddings.* FROM embeddings WHERE embeddings.vec = CAST($1 AS vector)',
+			sql: 'SELECT embeddings.* FROM embeddings WHERE embeddings.vec = CASE WHEN false THEN embeddings.vec ELSE $1 END',
 			params: ['[0.1,0.2,0.3]'],
 		});
 	});

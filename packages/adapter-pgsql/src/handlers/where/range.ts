@@ -10,6 +10,7 @@ import { guardInferredArrayValue } from '../../column-array-null-guard.js';
 import { recordTemplateParameter } from '../../compiler-template.js';
 import { createParamRef } from '../../param-ref.js';
 import type { CompilerState } from '../types.js';
+import { compileNull } from './null.js';
 
 /** Bind a range operand with its authored role and PostgreSQL context. */
 export function compileRangeParameter(
@@ -23,33 +24,47 @@ export function compileRangeParameter(
 	const paramIdx = ++state.paramIndex;
 	recordTemplateParameter(value, state.parameters.length);
 	state.parameters.push(value);
-	let rexpr = createParamRef(paramIdx);
-	if (arrayType !== undefined)
-		rexpr = guardInferredArrayValue(value, rexpr, arrayType, 'range');
-	else if (element) {
-		// The unreachable branch supplies the actual range subtype at parse time
-		// without evaluating the range again or replacing a NULL parameter.
-		rexpr = {
-			CaseExpr: {
-				args: [
-					{
-						CaseWhen: {
-							expr: booleanConstNode(false),
-							result: funcCall(['pg_catalog', 'lower'], [columnNode]),
-						},
-					},
-				],
-				defresult: rexpr,
-			},
-		};
-	}
-
-	return {
+	const param = createParamRef(paramIdx);
+	const predicate: Node = {
 		A_Expr: {
 			kind: 'AEXPR_OP',
 			name: [{ String: { sval: pgOp } }],
 			lexpr: columnNode,
-			rexpr,
+			rexpr:
+				arrayType === undefined
+					? param
+					: guardInferredArrayValue(value, param, arrayType, 'range'),
+		},
+	};
+	if (!element || arrayType !== undefined) return predicate;
+	// The parser binds the exact range subtype, including domains, in the dead
+	// branch. The planner can still use the containment operator as an index condition.
+	return {
+		CaseExpr: {
+			args: [
+				{
+					CaseWhen: {
+						expr: booleanConstNode(false),
+						result: compileNull(
+							funcCall(
+								['pg_catalog', 'array_position'],
+								[
+									{
+										A_ArrayExpr: {
+											elements: [
+												funcCall(['pg_catalog', 'lower'], [columnNode]),
+											],
+										},
+									},
+									param,
+								],
+							),
+							true,
+						),
+					},
+				},
+			],
+			defresult: predicate,
 		},
 	};
 }

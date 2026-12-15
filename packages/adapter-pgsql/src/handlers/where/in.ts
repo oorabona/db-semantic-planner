@@ -17,9 +17,13 @@ import {
 	guardInferredArrayValue,
 	isKnownNativeArrayType,
 } from '../../column-array-null-guard.js';
-import { createParamRef, createTypeCastParamRef } from '../../param-ref.js';
+import { createParamRef } from '../../param-ref.js';
 import { commonTableExpression } from '../../statement-ast.js';
 import type { CompilerState } from '../types.js';
+import {
+	type ComparisonParameterType,
+	comparisonParameter,
+} from './comparison.js';
 
 export function checkedArrayOperand(
 	columnNode: Node,
@@ -31,12 +35,9 @@ export function checkedArrayOperand(
 ): Node {
 	const guard = guardColumnArrayNulls([values], [paramNode], () => operation);
 	if (guard === undefined) return paramNode;
-	const paramRef =
-		'TypeCast' in paramNode ? (paramNode.TypeCast.arg ?? paramNode) : paramNode;
 	const typeWitness =
-		'TypeCast' in paramNode
-			? undefined
-			: commonTableExpression(
+		'ParamRef' in paramNode
+			? commonTableExpression(
 					'bound_array_type',
 					selectStmt({
 						targetList: [
@@ -45,12 +46,13 @@ export function checkedArrayOperand(
 									kind,
 									name: [{ String: { sval: operator } }],
 									lexpr: columnNode,
-									rexpr: paramRef,
+									rexpr: paramNode,
 								},
 							}),
 						],
 					}),
-				);
+				)
+			: undefined;
 	const subquery: Node = {
 		SubLink: {
 			subLinkType: 'EXPR_SUBLINK',
@@ -110,16 +112,14 @@ export function compileInValues(
 	negated: boolean,
 	columnType: string | undefined,
 	supportsArrays: boolean,
-	declaredType?: string,
+	type?: ComparisonParameterType,
 ): Node {
 	if (!values.length) return booleanConstNode(negated);
 	if (!supportsArrays)
 		return createLiteralInListExpr(column, state, values, negated, columnType);
 	const index = ++state.paramIndex;
 	state.parameters.push(values);
-	const param = declaredType
-		? createTypeCastParamRef(index, declaredType, true)
-		: createParamRef(index);
+	const param = comparisonParameter(column, index, type, true);
 	const operator = negated ? '<>' : '=';
 	const kind = negated ? 'AEXPR_OP_ALL' : 'AEXPR_OP_ANY';
 	return {

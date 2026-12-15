@@ -706,6 +706,8 @@ const columnFields = {
 	nullable: 'preserve',
 	default: 'preserve',
 	originalDbType: 'preserve',
+	originalDbTypeKind: 'omit',
+	originalCompositeColumnSchema: 'omit',
 	originalPgCatalogTypeName: 'omit',
 	originalDbTypeSchema: 'preserve',
 	originalDbTypeSchemaScope: 'preserve',

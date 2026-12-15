@@ -24,13 +24,15 @@ import {
 	eq,
 	exprRef,
 	fn,
-	InvalidOperationError,
+	gt,
 	inArray,
 	inSubquery,
+	InvalidOperationError,
 	like,
 	literal,
 	ModelIRImpl,
 	type MutationHookContext,
+	neq,
 	not,
 	op,
 	outerRef,
@@ -163,19 +165,33 @@ describe('PostgreSQL parameter type authority (#1401)', () => {
 			wide_value: amount,
 			status: { type: 'text', dbType: 'pg_temp.probe_status' },
 			opaque_span: 'numrange',
+			opaque_multi: { type: 'text', dbType: 'pg_temp.probe_multi' },
 		},
 		probe_destination: { id, amount },
-		probe_compounds: { id, pair: { type: 'text', dbType: 'pg_temp.pre_pair' } },
+		probe_domains: {
+			id,
+			amount: { type: 'decimal', dbType: 'pg_temp.amount_2' },
+		},
+		probe_compounds: {
+			id,
+			pair: {
+				type: 'text',
+				dbType: 'pg_temp.pre_pair',
+				dbTypeKind: 'composite',
+			},
+		},
+		probe_catalog: { id, pair: { type: 'text', dbType: 'pg_catalog.pg_enum' } },
 		probe_serial: {
 			id: {
 				type: 'bigint',
-				dbType: 'bigserial',
+				dbType: '"bigserial"',
 				js: 'number',
 				primaryKey: true,
 			},
 			small: { type: 'integer', dbType: 'serial2' },
 		},
 		probe_text_destination: { id, value: 'text' },
+		probe_json_destination: { id, value: 'json' },
 		probe_short_destination: {
 			id,
 			value: { type: 'text', dbType: 'varchar(3)' },
@@ -189,6 +205,24 @@ describe('PostgreSQL parameter type authority (#1401)', () => {
 				preparedStatements,
 			}),
 		});
+
+	function preparedSubmission(
+		calls: readonly (readonly unknown[])[],
+		sql: string,
+	) {
+		return calls
+			.map(([request]) => request)
+			.find(
+				(request): request is { name: string; values: unknown } =>
+					typeof request === 'object' &&
+					request !== null &&
+					'text' in request &&
+					request.text === sql &&
+					'name' in request &&
+					typeof request.name === 'string' &&
+					'values' in request,
+			);
+	}
 
 	async function withFixture(
 		run: (
@@ -207,14 +241,18 @@ describe('PostgreSQL parameter type authority (#1401)', () => {
 					(1, 0.1, ARRAY['exact'], '[1,8)', 0.1, 3000000000),
 					(2, 0.10000000000000000001, ARRAY['NULL'], '[9,11)', 0.10000001, 3000000000.1);
 				CREATE TYPE pg_temp.probe_status AS ENUM ('exact', 'NULL');
-				CREATE TYPE pg_temp.probe_span AS RANGE (subtype = int4);
+				CREATE DOMAIN pg_temp.positive_int AS int4 CHECK (VALUE > 0);
+				CREATE TYPE pg_temp.probe_span AS RANGE
+					(subtype = pg_temp.positive_int, multirange_type_name = pg_temp.probe_multi);
 				ALTER TABLE probe_items ADD COLUMN status pg_temp.probe_status,
-					ADD COLUMN opaque_span pg_temp.probe_span;
+					ADD COLUMN opaque_span pg_temp.probe_span, ADD COLUMN opaque_multi pg_temp.probe_multi;
 				UPDATE probe_items SET status = CASE id WHEN 1 THEN 'exact' ELSE 'NULL' END::pg_temp.probe_status,
-					opaque_span = span::text::pg_temp.probe_span;
+					opaque_span = span::text::pg_temp.probe_span,
+					opaque_multi = pg_temp.probe_multi(span::text::pg_temp.probe_span);
 				CREATE TEMP TABLE probe_destination (id int4 PRIMARY KEY, amount numeric);
 				CREATE TEMP TABLE probe_serial (id bigserial PRIMARY KEY, small serial2);
 				CREATE TEMP TABLE probe_text_destination (id int4 PRIMARY KEY, value text);
+				CREATE TEMP TABLE probe_json_destination (id int4 PRIMARY KEY, value json);
 				CREATE TEMP TABLE probe_short_destination (id int4 PRIMARY KEY, value varchar(3));
 			`);
 			await run(fixtureOrm(client), client);
@@ -265,6 +303,84 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 		});
 	});
 
+	it('does not round a numeric domain operand before reading or writing from a CTE', async () => {
+		await withFixture(async (_, client) => {
+			await client.query(`
+				CREATE DOMAIN pg_temp.amount_2 AS numeric(5,2);
+				CREATE TEMP TABLE probe_domains (id int4, amount pg_temp.amount_2);
+				INSERT INTO probe_domains VALUES (1, 0.10), (2, 0.11);
+			`);
+			const orm = fixtureOrm(client, true);
+			const source = orm
+				.withCte('cells')
+				.as(orm.select('probe_domains').columns(['id', 'amount']));
+			const where = any('amount', [0.104]);
+			const read = source.query((db) =>
+				db.select('cells').columns(['id']).where(where),
+			);
+			const write = source.query((db) =>
+				db
+					.insert('probe_destination')
+					.from('cells', { columns: ['id', 'amount'] })
+					.where(where)
+					.returning(['id']),
+			);
+			const scalar = source.query((db) =>
+				db.select('cells').columns(['id']).where(eq('amount', 0.104)),
+			);
+			const cte =
+				'WITH cells AS (SELECT probe_domains.id, probe_domains.amount FROM probe_domains)';
+			const predicate =
+				'cells.amount = ANY (CASE WHEN false THEN ARRAY[CASE WHEN false THEN cells.amount ELSE NULL END] ELSE $1 END)';
+			expect
+				.soft([read.dump().sql, read.dump().params])
+				.toStrictEqual([
+					`${cte} SELECT cells.id FROM cells WHERE ${predicate}`,
+					[[0.104]],
+				]);
+			expect
+				.soft([write.dump().sql, write.dump().parameters])
+				.toStrictEqual([
+					`INSERT INTO probe_destination (id, amount) ${cte} SELECT cells.id, cells.amount FROM cells WHERE ${predicate} RETURNING probe_destination.id AS id`,
+					[[0.104]],
+				]);
+			expect
+				.soft([scalar.dump().sql, scalar.dump().params])
+				.toStrictEqual([
+					`${cte} SELECT cells.id FROM cells WHERE cells.amount = CASE WHEN false THEN cells.amount ELSE $1 END`,
+					[0.104],
+				]);
+			await expect.soft(read.all()).resolves.toStrictEqual([]);
+			await expect.soft(scalar.all()).resolves.toStrictEqual([]);
+			const send = vi.spyOn(client, 'query');
+			await expect.soft(write.execute()).resolves.toStrictEqual([]);
+			expect
+				.soft(
+					(await client.query('SELECT id, amount::text FROM probe_destination'))
+						.rows,
+				)
+				.toStrictEqual([]);
+			await client.query('TRUNCATE probe_destination');
+			await expect.soft(write.execute()).resolves.toStrictEqual([]);
+			const named = preparedSubmission(send.mock.calls, write.dump().sql);
+			expect
+				.soft(named)
+				.toMatchObject({ name: expect.any(String), values: [[0.104]] });
+			expect(
+				(
+					await client.query(
+						'SELECT parameter_types::text AS types FROM pg_prepared_statements WHERE name = $1',
+						[named?.name],
+					)
+				).rows,
+			).toStrictEqual([{ types: '{numeric[]}' }]);
+			expect(
+				(await client.query('SELECT id, amount::text FROM probe_destination'))
+					.rows,
+			).toStrictEqual([]);
+		});
+	});
+
 	it('keeps array and scalar containment distinct through NQL and fluent ORM', async () => {
 		await withFixture(async (orm, client) => {
 			const queries = [
@@ -272,6 +388,15 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 				orm
 					.select('probe_items')
 					.where(rangeContains('tags', param(['exact'])))
+					.columns(['id']),
+				orm
+					.select('probe_items')
+					.where({
+						kind: 'range',
+						field: 'tags',
+						operator: 'contains',
+						value: param(['exact']) as never,
+					})
 					.columns(['id']),
 				orm.nql`probe_items | where span contains ${4} | select id`,
 				orm
@@ -283,23 +408,63 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 					.select('probe_items')
 					.where(rangeContains('opaque_span', 4))
 					.columns(['id']),
+				orm
+					.select('probe_items')
+					.where(rangeContains('opaque_multi', 4))
+					.columns(['id']),
 			];
 			for (const query of queries)
 				await expect.soft(query.all()).resolves.toStrictEqual([{ id: 1 }]);
+			await client.query("UPDATE probe_items SET span = '[2,5)' WHERE id = 2");
+			const closedLower = orm.nql`probe_items | where span contains [1,5) | select id | order by id`;
+			const openLower = orm.nql`probe_items | where span contains (1,5) | select id | order by id`;
+			expect.soft(closedLower.dump()).toMatchObject({ params: ['[1,5)'] });
+			expect.soft(openLower.dump()).toMatchObject({ params: ['(1,5)'] });
+			await expect.soft(closedLower.all()).resolves.toStrictEqual([{ id: 1 }]);
+			await expect
+				.soft(openLower.all())
+				.resolves.toStrictEqual([{ id: 1 }, { id: 2 }]);
+			const constructed = orm
+				.select('probe_items')
+				.where(rangeContains('span', [1, 5], 'int4range'))
+				.columns(['id']);
+			const authoredCast = orm
+				.select('probe_items')
+				.where(rangeContains('span', cast(param('[1,5)'), 'int4range')))
+				.columns(['id']);
+			for (const query of [constructed, authoredCast])
+				await expect.soft(query.all()).resolves.toStrictEqual([{ id: 1 }]);
+			const renamed = orm
+				.withCte('spans')
+				.as(
+					orm
+						.select('probe_items')
+						.columns(['id', exprRef('opaque_span').as('span')]),
+				)
+				.query((db) =>
+					db.select('spans').columns(['id']).where(rangeContains('span', 4)),
+				);
+			await expect.soft(renamed.all()).resolves.toStrictEqual([{ id: 1 }]);
 			const computed = orm
 				.withCte('computed')
 				.as(
 					orm
 						.select('probe_items')
-						.columns([cast(param(['exact']), 'text[]').as('tags')])
-						.where(eq('id', 1)),
+						.columns(['id', array(ref('id')).as('tags')]),
 				)
 				.query((db) =>
-					db.select('computed').where(rangeContains('tags', param(['exact']))),
+					db
+						.select('computed')
+						.columns(['id'])
+						.where(rangeContains('tags', param(['1']))),
 				);
-			await expect
-				.soft(computed.all())
-				.resolves.toStrictEqual([{ tags: ['exact'] }]);
+			expect
+				.soft([computed.dump().sql, computed.dump().params])
+				.toStrictEqual([
+					'WITH computed AS (SELECT probe_items.id, ARRAY[id] AS tags FROM probe_items) SELECT computed.id FROM computed WHERE computed.tags @> $1',
+					[['1']],
+				]);
+			await expect.soft(computed.all()).resolves.toStrictEqual([{ id: 1 }]);
 			const guarded = orm
 				.withCte('computed')
 				.as(
@@ -360,7 +525,7 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 			expect([plan, ...(plan.Plans ?? [])]).toContainEqual(
 				expect.objectContaining({
 					'Index Name': 'probe_opaque_span_gist',
-					'Index Cond': '(opaque_span @> 4)',
+					'Index Cond': "(opaque_span @> '4'::positive_int)",
 				}),
 			);
 		});
@@ -371,17 +536,48 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 			const projection = orm
 				.select('probe_items')
 				.columns([
+					'id',
 					param(7).as('bare'),
 					caseWhen(eq('id', 1), param(7)).else(param(8)).as('choice'),
 					cast(param(7), 'int4').as('typed'),
 				])
-				.where(eq('id', 1));
+				.orderBy('id');
 			expect(await projection.all()).toStrictEqual([
-				{ bare: '7', choice: '7', typed: 7 },
+				{ id: 1, bare: '7', choice: '7', typed: 7 },
+				{ id: 2, bare: '7', choice: '8', typed: 7 },
 			]);
-			expect(
-				await orm.raw('SELECT COALESCE($1, $2) AS fallback', [7, 8]),
-			).toStrictEqual([{ fallback: '7' }]);
+			const coalesce = orm.nql`probe_items | where id = 1 | select coalesce(${null}, ${8}) as fallback`;
+			await expect(coalesce.all()).resolves.toStrictEqual([{ fallback: '8' }]);
+		});
+	});
+
+	it('keeps HAVING and both empty list polarities in PostgreSQL', async () => {
+		await withFixture(async (orm, client) => {
+			await client.query(`
+				INSERT INTO probe_items (id, amount) VALUES (3, 0.1);
+			`);
+			const grouped = orm
+				.select('probe_items')
+				.columns(['amount'])
+				.groupBy(['amount'])
+				.count('id', 'n')
+				.having(gt('n', 1));
+			expect
+				.soft([grouped.dump().sql, grouped.dump().params])
+				.toStrictEqual([
+					'SELECT probe_items.amount, count(probe_items.id) AS n FROM probe_items GROUP BY probe_items.amount HAVING count(probe_items.id) > $1',
+					[1],
+				]);
+			await expect
+				.soft(grouped.all())
+				.resolves.toStrictEqual([{ amount: '0.1', n: '2' }]);
+			const ids = orm.select('probe_items').columns(['id']).orderBy('id');
+			await expect
+				.soft(ids.where(inArray('id', [])).all())
+				.resolves.toStrictEqual([]);
+			await expect(
+				ids.where(not(inArray('id', []))).all(),
+			).resolves.toStrictEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
 		});
 	});
 
@@ -399,6 +595,12 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 					message: expect.stringContaining("CTE 'cells' has no columns"),
 				});
 			}
+			const duplicateIndex = orm
+				.withCte('cells')
+				.fromUnnest({ id: [1] }, { id: 'int4' })
+				.withIndex('id')
+				.query((db) => db.select('cells'));
+			await expect.soft(duplicateIndex.all()).rejects.toThrow(/duplicate.*id/i);
 			const write = empty()
 				.withCte('valid')
 				.fromUnnest(
@@ -487,17 +689,84 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 			expect
 				.soft([cte.dump().sql, cte.dump().params])
 				.toStrictEqual([
-					'WITH cells AS (SELECT t.id AS id, t.pair AS pair FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_temp.pre_pair[])) AS pair) AS t) SELECT cells.id FROM cells WHERE cells.pair = ANY (CAST($3 AS pg_temp.pre_pair[]))',
+					'WITH cells AS (SELECT t.id AS id, t.pair AS pair FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_temp.pre_pair[])) AS pair) AS t) SELECT cells.id FROM cells WHERE cells.pair = ANY (CASE WHEN false THEN ARRAY[CASE WHEN false THEN cells.pair ELSE NULL END] ELSE $3 END)',
 					[[1, 2], ['(7,blue)', '(7,red)'], ['(7,blue)']],
 				]);
 			expect
 				.soft([standalone.dump().sql, standalone.dump().params])
 				.toStrictEqual([
-					'SELECT batch.id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_temp.pre_pair[])) AS pair) AS batch WHERE batch.pair = ANY (CAST($3 AS pg_temp.pre_pair[]))',
+					'SELECT batch.id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_temp.pre_pair[])) AS pair) AS batch WHERE batch.pair = ANY (CASE WHEN false THEN ARRAY[CASE WHEN false THEN batch.pair ELSE NULL END] ELSE $3 END)',
 					[[1, 2], ['(7,blue)', '(7,red)'], ['(7,blue)']],
 				]);
 			await expect.soft(cte.all()).resolves.toStrictEqual(rows);
 			await expect.soft(standalone.all()).resolves.toStrictEqual(rows);
+			const homonym = orm
+				.withCte('cells')
+				.as(
+					orm
+						.select('probe_compounds')
+						.columns([
+							'id',
+							exprRef('pair').as('compound'),
+							cast('id', 'text').as('pair'),
+						]),
+				)
+				.query((db) =>
+					db
+						.select('cells')
+						.columns(['id'])
+						.where(any('pair', ['1'])),
+				);
+			expect
+				.soft([homonym.dump().sql, homonym.dump().params])
+				.toStrictEqual([
+					'WITH cells AS (SELECT probe_compounds.id, pair AS compound, CAST(id AS text) AS pair FROM probe_compounds) SELECT cells.id FROM cells WHERE cells.pair = ANY ($1)',
+					[['1']],
+				]);
+			await expect.soft(homonym.all()).resolves.toStrictEqual(rows);
+			// A VALUES alias can have the same spelling as a declared table.
+			const joined = orm
+				.select('probe_items')
+				.join(
+					batchValues(
+						[
+							[1, 2],
+							['blue', 'red'],
+						],
+						['id', 'pair'],
+						['int4', 'text'],
+						{ alias: 'probe_compounds' },
+					),
+					{ on: eq('probe_items.id', exprRef('probe_compounds.id')) },
+				)
+				.columns(['id'])
+				.where(any('probe_compounds.pair', ['blue']));
+			expect
+				.soft([joined.dump().sql, joined.dump().params])
+				.toStrictEqual([
+					'SELECT probe_items.id FROM probe_items JOIN (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id, pg_catalog.unnest(CAST($3 AS text[])) AS pair) AS probe_compounds ON probe_items.id = probe_compounds.id WHERE probe_compounds.pair = ANY ($1)',
+					[['blue'], [1, 2], ['blue', 'red']],
+				]);
+			await expect.soft(joined.all()).resolves.toStrictEqual(rows);
+			const joinedComposite = orm
+				.select('probe_items')
+				.join(
+					batchValues(
+						[data.id, data.pair],
+						['id', 'pair'],
+						['int4', 'pg_temp.pre_pair'],
+					),
+					{ on: eq('probe_items.id', exprRef('batch.id')) },
+				)
+				.columns(['id'])
+				.where(any('batch.pair', ['(7,blue)']));
+			expect
+				.soft([joinedComposite.dump().sql, joinedComposite.dump().params])
+				.toStrictEqual([
+					'SELECT probe_items.id FROM probe_items JOIN (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id, pg_catalog.unnest(CAST($3 AS pg_temp.pre_pair[])) AS pair) AS batch ON probe_items.id = batch.id WHERE batch.pair = ANY (CASE WHEN false THEN ARRAY[CASE WHEN false THEN batch.pair ELSE NULL END] ELSE $1 END)',
+					[['(7,blue)'], [1, 2], ['(7,blue)', '(7,red)']],
+				]);
+			await expect.soft(joinedComposite.all()).resolves.toStrictEqual(rows);
 			const scalar = selectIds().where(eq('pair', '(7,blue)'));
 			expect
 				.soft([scalar.dump().sql, scalar.dump().params])
@@ -506,6 +775,14 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 					['(7,blue)'],
 				]);
 			await expect.soft(scalar.all()).resolves.toStrictEqual(rows);
+			const different = selectIds().where(neq('pair', '(7,blue)'));
+			expect
+				.soft([different.dump().sql, different.dump().params])
+				.toStrictEqual([
+					left + 'probe_compounds.pair <> CAST($1 AS pg_temp.pre_pair)',
+					['(7,blue)'],
+				]);
+			await expect.soft(different.all()).resolves.toStrictEqual([{ id: 2 }]);
 			const numeric = orm
 				.select('probe_items')
 				.columns(['id'])
@@ -517,6 +794,242 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 					[0.1],
 				]);
 			await expect(numeric.all()).resolves.toStrictEqual(rows);
+		});
+	});
+
+	it('lets PostgreSQL infer an enum that the model declares', async () => {
+		await withFixture(async (_, client) => {
+			const model = new ModelIRImpl(
+				new Map(definition.model.tables),
+				new Map(definition.model.relations),
+				new Map([
+					[
+						'probe_status',
+						{
+							name: 'probe_status',
+							schema: 'pg_temp',
+							values: ['exact', 'NULL'],
+						},
+					],
+				]),
+			);
+			const orm = createOrm({
+				model,
+				adapter: createPgAdapter(client, { borrowedClient: true }),
+			});
+			const query = orm
+				.select('probe_items')
+				.columns(['id'])
+				.where(any('status', ['exact']));
+			expect
+				.soft([query.dump().sql, query.dump().params])
+				.toStrictEqual([
+					'SELECT probe_items.id FROM probe_items WHERE probe_items.status = ANY ($1)',
+					[['exact']],
+				]);
+			await expect(query.all()).resolves.toStrictEqual([{ id: 1 }]);
+		});
+	});
+
+	it('infers an unmarked PostgreSQL catalog row type', async () => {
+		await withFixture(async (orm, client) => {
+			await client.query(`
+				CREATE TEMP TABLE probe_catalog (id int4, pair pg_catalog.pg_enum);
+				INSERT INTO probe_catalog VALUES (1, '(1,2,1,blue)'), (2, '(1,2,1,red)');
+			`);
+			const query = orm
+				.select('probe_catalog')
+				.columns(['id'])
+				.where(any('pair', ['(1,2,1,blue)']));
+			expect
+				.soft([query.dump().sql, query.dump().params])
+				.toStrictEqual([
+					'SELECT probe_catalog.id FROM probe_catalog WHERE probe_catalog.pair = ANY (CASE WHEN false THEN ARRAY[CASE WHEN false THEN probe_catalog.pair ELSE NULL END] ELSE $1 END)',
+					[['(1,2,1,blue)']],
+				]);
+			await expect(query.all()).resolves.toStrictEqual([{ id: 1 }]);
+		});
+	});
+
+	it.each(['force_custom_plan', 'force_generic_plan'] as const)(
+		'uses the concrete inferred composite array with a nullable bind under %s',
+		async (planMode) => {
+			await withFixture(async (_, client) => {
+				await client.query(`
+					CREATE TEMP TABLE probe_catalog (id int4, pair pg_catalog.pg_enum);
+					INSERT INTO probe_catalog VALUES (1, '(1,2,1,blue)'), (2, '(1,2,1,red)');
+					SET plan_cache_mode = ${planMode};
+					SET array_nulls = on;
+				`);
+				const query = fixtureOrm(client, true)
+					.select('probe_catalog')
+					.columns(['id'])
+					.where(any('pair', ['(1,2,1,blue)', null]));
+				const sql = query.dump().sql;
+				expect
+					.soft(sql)
+					.toContain(
+						'(CASE WHEN false THEN ARRAY[CASE WHEN false THEN probe_catalog.pair ELSE NULL END] ELSE $1 END)[2] IS DISTINCT FROM NULL',
+					);
+				const send = vi.spyOn(client, 'query');
+				for (const _ of [1, 2])
+					await expect.soft(query.all()).resolves.toStrictEqual([{ id: 1 }]);
+				const named = preparedSubmission(send.mock.calls, sql);
+				expect.soft(named).toMatchObject({ name: expect.any(String) });
+				expect
+					.soft(
+						(
+							await client.query(
+								'SELECT parameter_types::text AS types FROM pg_prepared_statements WHERE name = $1',
+								[named?.name],
+							)
+						).rows,
+					)
+					.toStrictEqual([{ types: '{pg_enum[]}' }]);
+				await client.query('SET array_nulls = off');
+				await expect(query.all()).rejects.toMatchObject({
+					code: '22P02',
+					message: 'malformed record literal: "NULL"',
+				});
+			});
+		},
+	);
+
+	it('refuses an incomplete composite assertion before execution', async () => {
+		await withFixture(async (_, client) => {
+			const adapter = createPgAdapter(client, { borrowedClient: true });
+			const execute = vi.spyOn(adapter, 'execute');
+			for (const dbType of [undefined, 'pg_enum', 'pg_catalog.pg_enum[]']) {
+				const declared = schema({
+					probe_items: {
+						id,
+						tags: {
+							type: 'text',
+							...(dbType !== undefined && { dbType }),
+							dbTypeKind: 'composite',
+						},
+					},
+				});
+				const invalid = createOrm({ schema: declared, adapter })
+					.select('probe_items')
+					.columns(['id'])
+					.where(any('tags', ['exact']));
+				await expect.soft(invalid.all()).rejects.toMatchObject({
+					name: 'InvalidOperationError',
+					operation: 'comparison',
+				});
+			}
+			expect(execute).not.toHaveBeenCalled();
+		});
+	});
+
+	it('uses the actual catalog kind and drops the composite proof on schema retarget', async () => {
+		await withFixture(async (_, client) => {
+			await client.query(`
+				CREATE TYPE pg_temp.pre_pair AS (n int4, label text);
+				CREATE DOMAIN pg_temp.pair_domain AS pg_temp.pre_pair;
+				CREATE TEMP TABLE probe_kinds (
+					id int4 PRIMARY KEY, pair pg_temp.pre_pair,
+					catalog pg_catalog.pg_enum, wrapped pg_temp.pair_domain
+				);
+				INSERT INTO probe_kinds VALUES
+					(1, '(7,blue)', '(1,2,1,blue)', '(7,blue)'),
+					(2, '(7,red)', '(1,2,1,red)', '(7,red)');
+				CREATE SCHEMA dbsp_probe_retarget_1401;
+				CREATE DOMAIN dbsp_probe_retarget_1401.pre_pair AS numeric(5,2);
+				CREATE TABLE dbsp_probe_retarget_1401.probe_kinds (
+					id int4 PRIMARY KEY, pair dbsp_probe_retarget_1401.pre_pair
+				);
+				INSERT INTO dbsp_probe_retarget_1401.probe_kinds VALUES (1, 0.10), (2, 0.11);
+			`);
+			try {
+				const adapter = createPgAdapter(client, { borrowedClient: true });
+				const [{ schema_name: temporary }] = (
+					await client.query(
+						'SELECT nspname AS schema_name FROM pg_namespace WHERE oid = pg_my_temp_schema()',
+					)
+				).rows;
+				const model = await adapter.introspect({ schema: temporary });
+				const columns = model.getTable('probe_kinds')?.columns;
+				expect
+					.soft(columns?.find((col) => col.name === 'pair')?.originalDbTypeKind)
+					.toBe('composite');
+				expect
+					.soft(
+						columns?.find((col) => col.name === 'catalog')?.originalDbTypeKind,
+					)
+					.toBe('composite');
+				expect
+					.soft(
+						columns?.find((col) => col.name === 'wrapped')?.originalDbTypeKind,
+					)
+					.toBeUndefined();
+				const orm = createOrm({ model, adapter });
+				const table = orm
+					.withSchema(temporary)
+					.select('probe_kinds')
+					.columns(['id']);
+				const from = `SELECT probe_kinds.id FROM ${temporary}.probe_kinds WHERE `;
+				for (const [field, bind, operand] of [
+					['pair', '(7,blue)', `CAST($1 AS "${temporary}".pre_pair[])`],
+					['catalog', '(1,2,1,blue)', 'CAST($1 AS pg_catalog.pg_enum[])'],
+					[
+						'wrapped',
+						'(7,blue)',
+						'CASE WHEN false THEN ARRAY[CASE WHEN false THEN probe_kinds.wrapped ELSE NULL END] ELSE $1 END',
+					],
+				] as const) {
+					const query = table.where(any(field, [bind]));
+					expect
+						.soft([query.dump().sql, query.dump().params])
+						.toStrictEqual([
+							`${from}probe_kinds.${field} = ANY (${operand})`,
+							[[bind]],
+						]);
+					await expect.soft(query.all()).resolves.toStrictEqual([{ id: 1 }]);
+				}
+				const retargeted = orm
+					.withSchema('dbsp_probe_retarget_1401')
+					.select('probe_kinds')
+					.columns(['id'])
+					.where(any('pair', [0.104]));
+				expect
+					.soft([retargeted.dump().sql, retargeted.dump().params])
+					.toStrictEqual([
+						'SELECT probe_kinds.id FROM dbsp_probe_retarget_1401.probe_kinds WHERE probe_kinds.pair = ANY (CASE WHEN false THEN ARRAY[CASE WHEN false THEN probe_kinds.pair ELSE NULL END] ELSE $1 END)',
+						[[0.104]],
+					]);
+				await expect(retargeted.all()).resolves.toStrictEqual([]);
+			} finally {
+				await client.query('DROP SCHEMA dbsp_probe_retarget_1401 CASCADE');
+			}
+		});
+	});
+
+	it('preserves exact numeric cells through a public NQL runtime binding', async () => {
+		await withFixture(async (_, client) => {
+			const orm = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(client, {
+					borrowedClient: true,
+					managedTransactions: true,
+				}),
+			});
+			const send = vi.spyOn(client, 'query');
+			const copy = orm.nql`probe_items | where id = 2 | select id, amount | bind snapshot
+update probe_items set amount = ${9} where id = 2 | select id | bind updated
+insert into probe_destination from snapshot | select id`;
+			await expect.soft(copy.all()).resolves.toStrictEqual([{ id: 2 }]);
+			expect
+				.soft(send)
+				.toHaveBeenCalledWith(
+					'WITH __dbsp_write_source_1(id, amount) AS (SELECT NULL::integer AS id, NULL::pg_catalog.numeric AS amount WHERE false UNION ALL VALUES (CAST($1 AS integer), CAST($2 AS pg_catalog.numeric))) INSERT INTO probe_destination (id, amount) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.amount AS amount FROM __dbsp_write_source_1 RETURNING probe_destination.id AS id',
+					[2, '0.10000000000000000001'],
+				);
+			expect(
+				(await client.query('SELECT id, amount::text FROM probe_destination'))
+					.rows,
+			).toStrictEqual([{ id: 2, amount: '0.10000000000000000001' }]);
 		});
 	});
 
@@ -547,22 +1060,18 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 					);
 				const dump = query.dump();
 				expect.soft(dump.sql).toContain('statuses.status = ANY ($2)');
-				const named = {
-					name: 'probe_status_filter',
-					text: dump.sql,
-					values: [...dump.params],
-				};
+				const send = vi.spyOn(client, 'query');
 				await client.query('SET array_nulls = on');
 				await expect.soft(query.all()).resolves.toStrictEqual([{ id: 1 }]);
-				expect
-					.soft((await client.query(named)).rows)
-					.toStrictEqual([{ id: 1 }]);
+				await expect.soft(query.all()).resolves.toStrictEqual([{ id: 1 }]);
+				const sent = preparedSubmission(send.mock.calls, dump.sql);
+				expect(sent).toMatchObject({ name: expect.any(String) });
 				expect
 					.soft(
 						(
 							await client.query(
 								'SELECT parameter_types::text AS types FROM pg_prepared_statements WHERE name = $1',
-								[named.name],
+								[sent?.name],
 							)
 						).rows,
 					)
@@ -586,9 +1095,14 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 						: undefined;
 				if (cells?.kind !== 'unnestCte' || !cells.types || !cells.columns.value)
 					throw new Error('Expected the issued typed CTE');
+				const value = cells.columns.value[0];
+				if (Array.isArray(value)) {
+					receipts.push(['nested', Reflect.set(value, 0, 'hook content')]);
+					return ctx;
+				}
 				receipts.push([
 					cells.types.value,
-					cells.columns.value[0],
+					value,
 					Reflect.set(cells.types, 'value', 'text'),
 					Reflect.set(cells.columns.value, 0, 'hook replacement'),
 				]);
@@ -615,6 +1129,8 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 			await expect
 				.soft(read.all())
 				.resolves.toStrictEqual([{ id: 4, value: 'ori' }]);
+			Reflect.deleteProperty(columns, 'added');
+			source.fromUnnest(columns, types);
 			await write.execute();
 			expect
 				.soft(receipts)
@@ -626,14 +1142,33 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 				)
 				.toStrictEqual([{ id: 4, value: 'ori' }]);
 
-			Reflect.deleteProperty(columns, 'added');
-			source.fromUnnest(columns, types);
 			await expect
 				.soft(source.query((db) => db.select('cells')).all())
 				.resolves.toStrictEqual([{ id: 4, value: 'replacement' }]);
 			await expect(read.all()).resolves.toStrictEqual([
 				{ id: 4, value: 'ori' },
 			]);
+
+			await orm
+				.withCte('cells')
+				.fromUnnest(
+					{ id: [5], value: [['original']] },
+					{ id: 'int4', value: 'json' },
+				)
+				.query((db) =>
+					db
+						.insert('probe_json_destination')
+						.from('cells', { columns: ['id', 'value'] }),
+				)
+				.execute();
+			expect(receipts).toStrictEqual([
+				['varchar(3)', 'original', false, false],
+				['nested', true],
+			]);
+			expect(
+				(await client.query('SELECT id, value FROM probe_json_destination'))
+					.rows,
+			).toStrictEqual([{ id: 5, value: ['hook content'] }]);
 		});
 	});
 
@@ -670,18 +1205,25 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 		await withFixture(async (orm) => {
 			const rows = await orm
 				.withCte('cells')
-				.fromUnnest({ ordinality: [17, 19] }, { ordinality: 'int4' })
+				.fromUnnest(
+					{ ordinality: [17, 19], dbsp_ordinal_1: ['x', 'y'] },
+					{ ordinality: 'int4', dbsp_ordinal_1: 'text' },
+				)
 				.withIndex('idx')
 				.query((db) =>
 					db
 						.select('cells')
-						.columns(['ordinality', cast('idx', 'int4').as('idx')])
+						.columns([
+							'ordinality',
+							'dbsp_ordinal_1',
+							cast('idx', 'int4').as('idx'),
+						])
 						.orderBy('idx'),
 				)
 				.all();
 			expect(rows).toStrictEqual([
-				{ ordinality: 17, idx: 0 },
-				{ ordinality: 19, idx: 1 },
+				{ ordinality: 17, dbsp_ordinal_1: 'x', idx: 0 },
+				{ ordinality: 19, dbsp_ordinal_1: 'y', idx: 1 },
 			]);
 		});
 	});
@@ -721,7 +1263,10 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 	});
 
 	it('refuses missing or nontransportable CTE declarations before writing', async () => {
-		await withFixture(async (orm, client) => {
+		await withFixture(async (_, client) => {
+			const adapter = createPgAdapter(client, { borrowedClient: true });
+			const orm = createOrm({ schema: definition, adapter });
+			const execute = vi.spyOn(adapter, 'execute');
 			const untyped = orm
 				.withCte('cells')
 				.fromUnnest({ id: [1], value: ['x'] })
@@ -732,33 +1277,39 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 				);
 			await expect.soft(untyped.execute()).rejects.toMatchObject({
 				name: 'MissingParameterTypeError',
+				operation: 'fromUnnest cells',
 				column: 'id',
 			});
-			const missing = orm
-				.withCte('cells')
-				.fromUnnest({ id: [1], value: ['x'] }, { id: 'int4' })
-				.query((db) =>
-					db
-						.insert('probe_text_destination')
-						.from('cells', { columns: ['id', 'value'] }),
-				);
-			await expect.soft(missing.execute()).rejects.toMatchObject({
-				name: 'MissingParameterTypeError',
-				column: 'value',
-			});
+			for (const types of [{ id: 'int4' }, { id: 'int4', value: '  ' }]) {
+				const missing = orm
+					.withCte('cells')
+					.fromUnnest({ id: [1], value: ['x'] }, types)
+					.query((db) =>
+						db
+							.insert('probe_text_destination')
+							.from('cells', { columns: ['id', 'value'] }),
+					);
+				await expect.soft(missing.execute()).rejects.toMatchObject({
+					name: 'MissingParameterTypeError',
+					operation: 'fromUnnest cells',
+					column: 'value',
+				});
+			}
 			const nested = orm
 				.withCte('cells')
 				.fromUnnest(
-					{ id: [1], value: [['x', 'y']] },
+					{
+						id: [1, 2],
+						value: [
+							['x', 'y'],
+							['z', 'w'],
+						],
+					},
 					{ id: 'int4', value: 'text' },
 				)
-				.query((db) =>
-					db
-						.insert('probe_text_destination')
-						.from('cells', { columns: ['id', 'value'] }),
-				);
+				.query((db) => db.select('cells'));
 			await expect
-				.soft(nested.execute())
+				.soft(nested.all())
 				.rejects.toThrow("column 'value' has an array cell");
 			const box = orm
 				.withCte('cells')
@@ -766,7 +1317,10 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 				.query((db) => db.select('cells'));
 			await expect
 				.soft(box.all())
-				.rejects.toThrow("column 'value' uses a non-comma array delimiter");
+				.rejects.toThrow(
+					"fromUnnest cells: column 'value' uses a non-comma array delimiter. Use a typed SQL source with individual cells.",
+				);
+			expect(execute).not.toHaveBeenCalled();
 			expect(
 				(await client.query('SELECT * FROM probe_text_destination')).rows,
 			).toStrictEqual([]);
@@ -774,7 +1328,9 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 	});
 
 	it('requires the declaration in both batch read positions and applies an authored modifier', async () => {
-		await withFixture(async (orm, client) => {
+		await withFixture(async (_, client) => {
+			const adapter = createPgAdapter(client, { borrowedClient: true });
+			const orm = createOrm({ schema: definition, adapter });
 			const batch = batchValues(
 				[[1], ['longer']],
 				['id', 'value'],
@@ -786,6 +1342,7 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 			await expect
 				.soft(orm.from(batch).all())
 				.resolves.toStrictEqual([{ id: 1, value: 'lon' }]);
+			const execute = vi.spyOn(adapter, 'execute');
 
 			const absent = { ...batch };
 			Reflect.deleteProperty(absent, 'types');
@@ -810,6 +1367,7 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 			await expect
 				.soft(orm.insert('probe_short_destination').from(batch).execute())
 				.rejects.toThrow('whose length would shorten');
+			expect(execute).not.toHaveBeenCalled();
 			expect(
 				(await client.query('SELECT id, value FROM probe_short_destination'))
 					.rows,
@@ -3447,7 +4005,7 @@ saved | select id, boxes`;
 					.withSchema('pg_temp')
 					.update('array_parameter_1338')
 					.where(eq('id', 1))
-					.set({ tags: cast(param(['a', null]), 'text[]') as never });
+					.set({ tags: cast(param(['casted', null]), 'text[]') as never });
 				expect(membership.dump()).toMatchObject({
 					sql: anySql,
 					params: [['a', null]],
@@ -3484,7 +4042,7 @@ saved | select id, boxes`;
 					castedUpdate.dump().parameters,
 				]).toStrictEqual([
 					"UPDATE pg_temp.array_parameter_1338 SET tags = CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array cast: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS text[]) ELSE NULL END WHERE array_parameter_1338.id = $2",
-					[['a', null], 1],
+					[['casted', null], 1],
 				]);
 				await client.query('SET enable_seqscan = off');
 				const indexedPlan = await client.query({
@@ -3521,7 +4079,7 @@ saved | select id, boxes`;
 							code: '22P02',
 						});
 						expect((await stored()).rows).toStrictEqual([
-							{ text: '{a,NULL}', is_null: true },
+							{ text: '{casted,NULL}', is_null: true },
 						]);
 					} else {
 						expect(await membership.all()).toStrictEqual([{ id: 1 }]);
@@ -3533,9 +4091,12 @@ saved | select id, boxes`;
 							{ label: 'NULL' },
 						]);
 						await update.execute();
-						await castedUpdate.execute();
 						expect((await stored()).rows).toStrictEqual([
 							{ text: '{a,NULL}', is_null: true },
+						]);
+						await castedUpdate.execute();
+						expect((await stored()).rows).toStrictEqual([
+							{ text: '{casted,NULL}', is_null: true },
 						]);
 					}
 					expect((await client.query('SHOW array_nulls')).rows).toStrictEqual([

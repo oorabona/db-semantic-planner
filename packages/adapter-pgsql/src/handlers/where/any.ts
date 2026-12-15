@@ -1,18 +1,19 @@
 import type { Node } from '@pgsql/types';
 import { recordTemplateParameter } from '../../compiler-template.js';
-import { createParamRef, createTypeCastParamRef } from '../../param-ref.js';
 import type { CompilerState } from '../types.js';
+import {
+	type ComparisonParameterType,
+	comparisonParameter,
+} from './comparison.js';
 import { checkedArrayOperand } from './in.js';
 
 export function anyOperand(
 	column: Node,
 	values: unknown[],
 	number: number,
-	provenType?: string,
+	type?: ComparisonParameterType,
 ): Node {
-	const param = provenType
-		? createTypeCastParamRef(number, provenType, true)
-		: createParamRef(number);
+	const param = comparisonParameter(column, number, type, true);
 	return checkedArrayOperand(column, values, param, '=', 'AEXPR_OP_ANY', 'any');
 }
 
@@ -21,7 +22,7 @@ export function compileAny(
 	column: Node,
 	values: unknown[],
 	state: CompilerState,
-	provenType?: string,
+	type?: ComparisonParameterType,
 ): Node {
 	recordTemplateParameter(values, state.parameters.length);
 	state.parameters.push(values);
@@ -30,7 +31,7 @@ export function compileAny(
 			kind: 'AEXPR_OP_ANY',
 			name: [{ String: { sval: '=' } }],
 			lexpr: column,
-			rexpr: anyOperand(column, values, ++state.paramIndex, provenType),
+			rexpr: anyOperand(column, values, ++state.paramIndex, type),
 		},
 	};
 }

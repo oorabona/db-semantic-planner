@@ -430,13 +430,13 @@ describe('range helper leaves and range values (ADR 0011 delivery 6)', () => {
 	it('AC9 scalar containment uses range context and a string tuple constructs a range', () => {
 		expect(out(q().where(rangeContains('span', 3)).dump())).toEqual([
 			where(
-				'posts.span @> CASE WHEN false THEN pg_catalog.lower(posts.span) ELSE $1 END',
+				'CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(posts.span)], $1) IS NULL ELSE posts.span @> $1 END',
 			),
 			[3],
 		]);
 		expect(out(q().where(rangeContains('span', '[1,5)')).dump())).toEqual([
 			where(
-				'posts.span @> CASE WHEN false THEN pg_catalog.lower(posts.span) ELSE $1 END',
+				'CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(posts.span)], $1) IS NULL ELSE posts.span @> $1 END',
 			),
 			['[1,5)'],
 		]);
@@ -461,7 +461,7 @@ describe('range helper leaves and range values (ADR 0011 delivery 6)', () => {
 			),
 		).toEqual([
 			where(
-				'posts.span @> CASE WHEN false THEN pg_catalog.lower(posts.span) ELSE $1 END',
+				'CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(posts.span)], $1) IS NULL ELSE posts.span @> $1 END',
 			),
 			[3],
 		]);
@@ -473,7 +473,7 @@ describe('range helper leaves and range values (ADR 0011 delivery 6)', () => {
 			),
 		).toEqual([
 			where(
-				'posts.span @> CASE WHEN false THEN pg_catalog.lower(posts.span) ELSE $1 END',
+				'CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(posts.span)], $1) IS NULL ELSE posts.span @> $1 END',
 			),
 			['[1,5)'],
 		]);
@@ -485,7 +485,7 @@ describe('range helper leaves and range values (ADR 0011 delivery 6)', () => {
 			),
 		).toEqual([
 			where(
-				'posts.span @> CASE WHEN false THEN pg_catalog.lower(posts.span) ELSE $1 END',
+				'CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(posts.span)], $1) IS NULL ELSE posts.span @> $1 END',
 			),
 			[{ lower: 1, upper: 5 }],
 		]);
@@ -495,7 +495,7 @@ describe('range helper leaves and range values (ADR 0011 delivery 6)', () => {
 			.dump();
 		expect(dated.sql).toBe(
 			where(
-				'posts.period @> CASE WHEN false THEN pg_catalog.lower(posts.period) ELSE $1 END',
+				'CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(posts.period)], $1) IS NULL ELSE posts.period @> $1 END',
 			),
 		);
 		expect(dated.params[0]).toStrictEqual(d);

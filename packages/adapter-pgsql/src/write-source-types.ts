@@ -309,7 +309,9 @@ export function typeRecursiveWriteSources(
 						number !== undefined &&
 						Array.isArray(values) &&
 						projectedUuid(source, column) === true && {
-							rexpr: anyOperand(lexpr, values, number, 'pg_catalog.uuid'),
+							rexpr: anyOperand(lexpr, values, number, {
+								cast: 'pg_catalog.uuid',
+							}),
 						}),
 				},
 			};

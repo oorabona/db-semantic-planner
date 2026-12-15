@@ -1485,7 +1485,8 @@ priceTiers | where quantityRange contains 25
 ```sql
 SELECT price_tiers.*
 FROM ch4_scheduling.price_tiers
-WHERE price_tiers.quantity_range @> CASE WHEN false THEN pg_catalog.lower(price_tiers.quantity_range) ELSE $1 END
+WHERE CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(price_tiers.quantity_range)], $1) IS NULL
+           ELSE price_tiers.quantity_range @> $1 END
 -- params: [25]
 ```
 </details>

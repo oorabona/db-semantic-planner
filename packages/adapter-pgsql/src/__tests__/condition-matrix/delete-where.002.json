@@ -100,7 +100,7 @@
 			"position": "delete-where",
 			"kind": "range-contains-point",
 			"shape": "leaf",
-			"sql": "DELETE FROM users WHERE users.period @> CASE WHEN false THEN pg_catalog.lower(users.period) ELSE $1 END",
+			"sql": "DELETE FROM users WHERE CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(users.period)], $1) IS NULL ELSE users.period @> $1 END",
 			"params": ["2026-01-15"],
 			"error": null
 		},
@@ -108,7 +108,7 @@
 			"position": "delete-where",
 			"kind": "range-contains-point",
 			"shape": "and",
-			"sql": "DELETE FROM users WHERE users.period @> CASE WHEN false THEN pg_catalog.lower(users.period) ELSE $1 END AND users.score = $2",
+			"sql": "DELETE FROM users WHERE CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(users.period)], $1) IS NULL ELSE users.period @> $1 END AND users.score = $2",
 			"params": ["2026-01-15", 13],
 			"error": null
 		},
@@ -116,7 +116,7 @@
 			"position": "delete-where",
 			"kind": "range-contains-point",
 			"shape": "or",
-			"sql": "DELETE FROM users WHERE users.period @> CASE WHEN false THEN pg_catalog.lower(users.period) ELSE $1 END OR users.score = $2",
+			"sql": "DELETE FROM users WHERE CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(users.period)], $1) IS NULL ELSE users.period @> $1 END OR users.score = $2",
 			"params": ["2026-01-15", 13],
 			"error": null
 		},
@@ -124,7 +124,7 @@
 			"position": "delete-where",
 			"kind": "range-contains-point",
 			"shape": "not",
-			"sql": "DELETE FROM users WHERE NOT (users.period @> CASE WHEN false THEN pg_catalog.lower(users.period) ELSE $1 END)",
+			"sql": "DELETE FROM users WHERE NOT (CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(users.period)], $1) IS NULL ELSE users.period @> $1 END)",
 			"params": ["2026-01-15"],
 			"error": null
 		},
@@ -132,7 +132,7 @@
 			"position": "delete-where",
 			"kind": "range-contains-point",
 			"shape": "two-level",
-			"sql": "DELETE FROM users WHERE users.score = $1 AND (NOT (users.period @> CASE WHEN false THEN pg_catalog.lower(users.period) ELSE $2 END) OR users.score = $3)",
+			"sql": "DELETE FROM users WHERE users.score = $1 AND (NOT (CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(users.period)], $2) IS NULL ELSE users.period @> $2 END) OR users.score = $3)",
 			"params": [13, "2026-01-15", 17],
 			"error": null
 		},

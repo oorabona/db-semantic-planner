@@ -92,6 +92,7 @@ import {
 	dbTypeCastTarget,
 	isPgSerialPseudoType,
 	nonCommaDelimiterType,
+	normalizeIdentifierForComparison,
 	quoteTypeIdentifier,
 	renderColumnDbType,
 	splitDbType,
@@ -441,11 +442,8 @@ function catalogTypeFromDeclaration(declaration: string): string {
 }
 
 function mutationArrayBase(declaration: string, fromDsl: boolean): string {
-	if (isPgSerialPseudoType(declaration))
-		return (
-			SERIAL_TRANSPORT_TYPES.get(declaration.trim().toLowerCase()) ??
-			declaration
-		);
+	const serialType = serialTransportType(declaration);
+	if (serialType !== undefined) return serialType;
 	const bounded = batchTransportType(declaration);
 	const split = splitDbType(bounded);
 	if (fromDsl && bounded === declaration)
@@ -2602,6 +2600,13 @@ const SERIAL_TRANSPORT_TYPES = new Map([
 	['serial8', 'pg_catalog.int8'],
 ]);
 
+function serialTransportType(declaration: string): string | undefined {
+	if (!isPgSerialPseudoType(declaration)) return undefined;
+	return SERIAL_TRANSPORT_TYPES.get(
+		normalizeIdentifierForComparison(splitDbType(declaration).base),
+	);
+}
+
 function compileMatchInput(
 	intent: InsertIntent | UpsertIntent,
 	columns: readonly string[],
@@ -2745,8 +2750,7 @@ function compileMatchInput(
 			),
 		);
 		const transportType =
-			SERIAL_TRANSPORT_TYPES.get(declared.toLowerCase()) ??
-			batchTransportType(declared);
+			serialTransportType(declared) ?? batchTransportType(declared);
 		// Types inferred from the model denote the built-ins. An authored type
 		// spelling keeps its declared address and length-safe transport cast.
 		const elementType =

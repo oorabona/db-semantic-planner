@@ -563,7 +563,7 @@ describe('raw aggregate FILTER resolves through the root resolver (#891 slice 3)
 			),
 		).toEqual({
 			sql: counted(
-				'users.period @> CASE WHEN false THEN pg_catalog.lower(users.period) ELSE $1 END',
+				'CASE WHEN false THEN pg_catalog.array_position(ARRAY[pg_catalog.lower(users.period)], $1) IS NULL ELSE users.period @> $1 END',
 			),
 			params: ['2024-01-05'],
 		});

@@ -190,8 +190,8 @@ function isRangeValueShape(
 
 /**
  * The object form: a `RangeValue`, a scalar, or an expression operand. An
- * expression operand compiles to the tuple form's predicate; `param(v)` with a
- * primitive or `Date` `v` is unwrapped so it gets the plain `v`'s cast.
+ * expression operand compiles to the tuple form's predicate. Primitive and
+ * `Date` parameters take the same path as the corresponding plain values.
  */
 function objectForm(
 	column: unknown,
@@ -262,9 +262,8 @@ export function rangeOverlaps(
 ): WhereRangeIntent;
 
 /**
- * Range OVERLAPS — expression operand: `column && <expression>`. A `param()`
- * operand stays bound as data. PostgreSQL determines the type from the range
- * column for a point and from the operator for an array.
+ * Range OVERLAPS — expression operand: `column && <expression>`. Supply a
+ * compatible range expression or bind an array for an array column.
  */
 export function rangeOverlaps(
 	column: ReferenceLeaf,
@@ -322,8 +321,8 @@ export function rangeContains(
 ): WhereRangeIntent;
 
 /**
- * Range CONTAINS — expression operand: `column @> <expression>`. A `param()`
- * operand is bound with the cast its value gets, as a `WhereRangeIntent`.
+ * Range CONTAINS — expression operand: `column @> <expression>`. Bound scalar
+ * points use the range's subtype. Bound arrays use the array column's type.
  */
 export function rangeContains(
 	column: ReferenceLeaf,
@@ -382,9 +381,8 @@ export function rangeContainedBy(
 ): WhereRangeIntent;
 
 /**
- * Range CONTAINED BY — expression operand: `column <@ <expression>`. A
- * `param()` operand is bound with the cast its value gets, as a
- * `WhereRangeIntent`.
+ * Range CONTAINED BY — expression operand: `column <@ <expression>`. Supply
+ * a compatible range expression or bind an array for an array column.
  */
 export function rangeContainedBy(
 	column: ReferenceLeaf,

@@ -1,3 +1,4 @@
+import { InvalidOperationError } from '@dbsp/core';
 import { escapeDiagnosticText, validateTypeName } from '@dbsp/core/internal';
 import type {
 	ResolvedColumnOperand,
@@ -44,6 +45,7 @@ import {
 	dbTypeCastTarget,
 	isPgBuiltInTypeName,
 	normalizeIdentifierForComparison,
+	quoteTypeIdentifier,
 	renderColumnDbType,
 	splitDbType,
 	splitQualifiedIdentifier,
@@ -59,6 +61,8 @@ import type { CompilerContext, CompilerState } from './handlers/types.js';
 import { compileAny } from './handlers/where/any.js';
 import {
 	aggregateResultPgType,
+	type ComparisonParameterType,
+	comparisonParameter,
 	compileComparison,
 } from './handlers/where/comparison.js';
 import { compileInValues } from './handlers/where/in.js';
@@ -71,8 +75,9 @@ import {
 	resolveAddressedColumn,
 	resolveAddressedColumnMetadata,
 } from './handlers/where/utils.js';
+import { hasCatalogArrayTypeName } from './mutations/catalog-array-type-names.js';
 import { unwrapIssuedParamIntent } from './param-intent.js';
-import { createParamRef, createTypeCastParamRef } from './param-ref.js';
+import { createParamRef } from './param-ref.js';
 import { renumberParamRefsInAst } from './param-renumber.js';
 import { queryLocal, resolveDeclaredIdentifier } from './sql-identifier.js';
 import { validateIdentifier } from './validate.js';
@@ -277,13 +282,13 @@ function columnType(
 		: dbTypeCastTarget(type);
 }
 
-/** A named opaque type can be needed to bind a composite instead of record. */
-function declaredOpaqueType(
-	operand: ResolvedLeftOperand | undefined,
+/** Use concrete casts only for an exact, proven composite declaration. */
+function comparisonType(
+	operand: ResolvedLeftOperand,
 	ctx: CompilerContext,
 	state: CompilerState,
-): string | undefined {
-	if (operand === undefined || operand.kind === 'aggregate') return undefined;
+): ComparisonParameterType | undefined {
+	if (operand.kind === 'aggregate') return undefined;
 	const { binding, identifier } = address(operand, ctx);
 	const output =
 		binding.outputs?.get(identifier) ??
@@ -292,31 +297,79 @@ function declaredOpaqueType(
 	const col =
 		source?.kind === 'modelColumn'
 			? resolveAddressedColumnMetadata(source.table, source.column, ctx, state)
-			: resolveAddressedColumnMetadata(
-					binding.logicalTable,
-					operand.column,
-					ctx,
-					state,
-				);
+			: output === undefined && operand.range.source === 'declared'
+				? resolveAddressedColumnMetadata(
+						binding.logicalTable,
+						operand.column,
+						ctx,
+						state,
+					)
+				: undefined;
 	const declared =
 		source?.kind === 'expression' && source.declaredType !== undefined
 			? source.declaredType
-			: col?.originalDbType && !col.originalPgCatalogTypeName
-				? renderColumnDbType(col, ctx.schema, { qualifyTargetPublic: true })
-				: undefined;
-	if (declared === undefined) return undefined;
-	const { base, isArray } = splitDbType(declared);
+			: col?.originalPgCatalogTypeName
+				? `pg_catalog.${quoteTypeIdentifier(col.originalPgCatalogTypeName)}`
+				: col?.originalDbType
+					? renderColumnDbType(col, ctx.schema, { qualifyTargetPublic: true })
+					: undefined;
+	const provenComposite = col?.originalDbTypeKind === 'composite';
+	if (declared === undefined && !provenComposite) return undefined;
+	const { base, isArray, modifier } = splitDbType(declared ?? '');
 	const qualified = splitQualifiedIdentifier(base);
+	if (provenComposite) {
+		if (!declared || !qualified || isArray || modifier !== undefined)
+			throw invalidCompositeDeclaration(operand.column);
+		try {
+			validateDbType(declared);
+		} catch {
+			throw invalidCompositeDeclaration(operand.column);
+		}
+		// The catalog observation describes the original physical column.
+		// A reused model can describe a different table in the current schema.
+		if (
+			col.originalCompositeColumnSchema === undefined ||
+			col.originalCompositeColumnSchema === ctx.schema
+		)
+			return { cast: base };
+	}
 	const schema =
 		qualified && normalizeIdentifierForComparison(qualified.schema);
-	if (isArray || schema === 'pg_catalog' || isPgBuiltInTypeName(base))
-		return undefined;
 	const name = normalizeIdentifierForComparison(qualified?.name ?? base);
+	if (
+		isArray ||
+		col?.type === 'uuid' ||
+		isPgBuiltInTypeName(base) ||
+		(schema === 'pg_catalog' &&
+			(isPgBuiltInTypeName(name) || hasCatalogArrayTypeName(name)))
+	)
+		return undefined;
 	const enumType = ctx.model?.enums?.get(name);
 	const originalSchema = col?.originalDbTypeSchema ?? (schema || undefined);
 	if (enumType !== undefined && enumType.schema === originalSchema)
 		return undefined;
-	return splitDbType(validateDbType(declared)).base;
+	return { inferFromColumn: true };
+}
+
+function invalidCompositeDeclaration(column: string): InvalidOperationError {
+	return new InvalidOperationError(
+		'comparison',
+		`column '${column}' declares a composite without a qualified scalar dbType`,
+	);
+}
+
+function comparisonParamRef(
+	index: number,
+	left: ResolvedLeftOperand | undefined,
+	ctx: CompilerContext,
+	state: CompilerState,
+): Node {
+	if (left === undefined || left.kind === 'aggregate')
+		return createParamRef(index);
+	const type = comparisonType(left, ctx, state);
+	return type === undefined
+		? createParamRef(index)
+		: comparisonParameter(column(left, ctx), index, type);
 }
 
 function resolvedKnownArrayType(
@@ -458,8 +511,7 @@ function parameter(
 			nativeArrayType,
 			'comparison',
 		);
-	const opaqueType = declaredOpaqueType(left, ctx, state);
-	return opaqueType ? createTypeCastParamRef(index, opaqueType) : param;
+	return comparisonParamRef(index, left, ctx, state);
 }
 function rhs(
 	value: ResolvedRhs,
@@ -477,13 +529,8 @@ function rhs(
 			? leftType(left, ctx, state)
 			: undefined;
 	const compiled = compileResolvedExpressionUnchecked(value, ctx, state);
-	if (value.kind === 'parameter' && 'ParamRef' in compiled) {
-		const opaqueType = declaredOpaqueType(left, ctx, state);
-		if (opaqueType)
-			return createTypeCastParamRef(compiled.ParamRef.number!, opaqueType);
-	}
-	return value.kind === 'parameter' &&
-		nativeArrayType !== undefined &&
+	if (value.kind !== 'parameter' || !('ParamRef' in compiled)) return compiled;
+	return nativeArrayType !== undefined &&
 		isKnownNativeArrayType(nativeArrayType)
 		? guardInferredArrayValue(
 				value.value,
@@ -491,7 +538,7 @@ function rhs(
 				nativeArrayType,
 				'comparison',
 			)
-		: compiled;
+		: comparisonParamRef(compiled.ParamRef.number!, left, ctx, state);
 }
 function comparison(
 	operator: string,
@@ -511,11 +558,7 @@ function comparison(
 		if (nullResult) return nullResult;
 	}
 	if (operator === 'like' || operator === 'ilike')
-		return compileLike(
-			left,
-			rhs(right, ctx, state, operand),
-			operator === 'ilike',
-		);
+		return compileLike(left, rhs(right, ctx, state), operator === 'ilike');
 	const rightNode = rhs(right, ctx, state, operand);
 	return compileComparison(
 		op(operator),
@@ -975,10 +1018,10 @@ function compileResolvedConditionUnchecked(
 				Array.isArray(tree.values.value) ? tree.values.value : [],
 				state,
 				writeSourceType === 'pg_catalog.uuid'
-					? writeSourceType
+					? { cast: writeSourceType }
 					: writeSourceType === 'deferred'
 						? undefined
-						: declaredOpaqueType(tree.left, ctx, state),
+						: comparisonType(tree.left, ctx, state),
 			);
 			return writeSourceType === 'deferred'
 				? Object.assign(node, { deferredWriteSourceUuid: true })
@@ -1018,7 +1061,7 @@ function compileResolvedConditionUnchecked(
 					? leftType(tree.left, ctx, state)
 					: undefined,
 				supportsDialectCapability(ctx.dialectCapabilities, 'supportsArrayType'),
-				declaredOpaqueType(tree.left, ctx, state),
+				comparisonType(tree.left, ctx, state),
 			);
 		}
 		case 'range': {
