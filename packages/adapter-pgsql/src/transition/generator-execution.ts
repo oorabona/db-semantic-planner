@@ -554,6 +554,10 @@ export async function executeGeneratorPlan(input: {
 	readonly indexOperations?: PgGeneratorIndexOperations;
 	/** Include unexecuted late work after an earlier adoption committed. */
 	readonly reportAdoptionPartial?: true;
+	readonly adoptionPositionProof?: 'if-complete' | 'required';
+	readonly verifyAdoptionController?: (
+		executor: TransitionJournalQueryable,
+	) => Promise<boolean>;
 	/** @deprecated Compatibility shim for old direct fixtures. */
 	readonly accepts?: readonly string[];
 	readonly replaces?: readonly string[];
@@ -1334,6 +1338,12 @@ export async function executeGeneratorPlan(input: {
 					approval,
 					executionId,
 					step,
+					...(input.adoptionPositionProof === undefined
+						? {}
+						: { positionProof: input.adoptionPositionProof }),
+					...(lifecycle.kind === 'adoption' && input.verifyAdoptionController
+						? { controllerMatches: input.verifyAdoptionController }
+						: {}),
 					home: home(address),
 					address,
 					declaration: step.expectedDeclaration,

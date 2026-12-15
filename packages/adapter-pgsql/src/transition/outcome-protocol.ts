@@ -1033,6 +1033,10 @@ export interface PgOutcomeTransactionalRequest extends PgOutcomeClaimRequest {
 		executor: TransitionJournalQueryable,
 		plan: OutcomeClaimPlan,
 	) => Promise<OutcomeVacancy>;
+	/** Verify operation-specific admission before writing a claim or reservation. */
+	readonly verifyBeforeClaim?: (
+		executor: TransitionJournalQueryable,
+	) => Promise<OutcomeProtocolRefusal | undefined>;
 	/** Re-check operation-specific live facts after the claim/reservation opens. */
 	readonly verifyLiveAdmission?: (
 		executor: TransitionJournalQueryable,
@@ -2431,6 +2435,12 @@ async function runPgTransactionalOutcomeOnSession(
 			if (ownsTransaction) await executor.query('ROLLBACK');
 			begun = false;
 			return integrity;
+		}
+		const beforeClaim = await request.verifyBeforeClaim?.(executor);
+		if (beforeClaim) {
+			if (ownsTransaction) await rollback(executor);
+			begun = false;
+			return beforeClaim;
 		}
 		const target = targetForPlan(request.plan);
 		const { admission } = await admitPgOutcomeClaim(executor, request);

@@ -29,6 +29,7 @@ import {
 	PgCommitAcknowledgementAmbiguousError,
 	type PgLockedRun,
 	type PgOutcomeTransactionalRequest,
+	readPgOutcomeSessionCompromise,
 	rollbackPgOutcomeGroup,
 } from './outcome-protocol.js';
 
@@ -129,7 +130,7 @@ export async function readDropController(
 	const {
 		rows: [row],
 	} = await executor.query(
-		'SELECT rolname::pg_catalog.text AS name, oid::pg_catalog.text AS oid FROM pg_catalog.pg_roles WHERE rolname = current_user',
+		'SELECT rolname::pg_catalog.text AS name, oid::pg_catalog.text AS oid FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) current_user',
 	);
 	if (
 		typeof row?.name !== 'string' ||
@@ -162,48 +163,67 @@ function tableAddress(database: string, schema: string, name: string) {
 	};
 }
 
+async function withLockedLedgerProof<T>(
+	client: TransitionJournalQueryable,
+	schema: string,
+	read: () => Promise<T>,
+): Promise<T> {
+	await beginPgOutcome(
+		client,
+		undefined,
+		'BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY',
+	);
+	let result: T;
+	try {
+		await client.query('SET LOCAL search_path TO pg_catalog, pg_temp');
+		const lock = await acquirePgLedgerLocks(client, [schemaHome(schema)]);
+		if (lock.kind !== 'acquired')
+			throw new Error(pgLedgerLockFailureDetail(lock));
+		result = await read();
+	} finally {
+		await rollbackPgOutcomeGroup(client);
+	}
+	const compromised = readPgOutcomeSessionCompromise(client);
+	if (compromised) throw compromised;
+	return result;
+}
+
 export async function guardConvergeAdoptionControllers(
 	client: TransitionJournalQueryable,
 	database: string,
 	schema: string,
-	tables: Iterable<string>,
-	code: 'adoption-refused' | 'unmanaged-parent' = 'adoption-refused',
+	tables: readonly string[],
 ): Promise<Controller> {
-	await beginPgOutcome(
-		client,
-		undefined,
-		'BEGIN ISOLATION LEVEL READ COMMITTED',
-	);
 	try {
-		const lock = await acquirePgLedgerLocks(client, [schemaHome(schema)]);
-		if (lock.kind !== 'acquired')
-			throw new PgColumnDropRefusal(code, pgLedgerLockFailureDetail(lock));
-		const expected = await readDropController(client, code);
-		for (const name of tables) {
-			const chain = await readPgLedgerAddressChain(
-				client,
-				schemaHome(schema),
-				tableAddress(database, schema, name),
-			);
-			const state = projectLedgerChain(chain);
-			const member = chain.terminalMember;
-			if (
-				state.kind !== 'projected-ledger-chain' ||
-				(state.stableState === 'managed' &&
-					(member?.controller !== expected.name ||
-						member.controllerOid !== expected.oid))
-			)
-				throw new PgColumnDropRefusal(
-					code,
-					`converge refuses work on ${escapeDiagnosticText(name)}: the ledger controller does not match the calling role`,
+		return await withLockedLedgerProof(client, schema, async () => {
+			const expected = await readDropController(client, 'adoption-refused');
+			for (const name of tables) {
+				const chain = await readPgLedgerAddressChain(
+					client,
+					schemaHome(schema),
+					tableAddress(database, schema, name),
 				);
-		}
-		await commitPgOutcome(client);
-		return expected;
+				const state = projectLedgerChain(chain);
+				const member = chain.terminalMember;
+				if (
+					state.kind !== 'projected-ledger-chain' ||
+					(state.stableState === 'managed' &&
+						(member?.controller !== expected.name ||
+							member.controllerOid !== expected.oid))
+				)
+					throw new PgColumnDropRefusal(
+						'adoption-refused',
+						`converge refuses work on ${escapeDiagnosticText(name)}: the ledger controller does not match the calling role`,
+					);
+			}
+			return expected;
+		});
 	} catch (error) {
-		if (!(error instanceof PgCommitAcknowledgementAmbiguousError))
-			await rollbackPgOutcomeGroup(client);
-		throw error;
+		if (error instanceof PgColumnDropRefusal) throw error;
+		throw new PgColumnDropRefusal(
+			'adoption-refused',
+			`converge could not verify the adoption controller: ${error instanceof Error ? error.message : String(error)}`,
+		);
 	}
 }
 
@@ -299,6 +319,8 @@ interface DropEvidence {
 	readonly tableEvent: string;
 }
 
+type AddressChain = Awaited<ReturnType<typeof readPgLedgerAddressChain>>;
+
 interface PlannedDrop extends ColumnPair {
 	readonly address: NonNullable<NormalizedManagedStep['address']>;
 	readonly change: SchemaChange;
@@ -326,9 +348,9 @@ async function proveDrop(
 	change: SchemaChange,
 	controller: Controller,
 	facts: ColumnFacts,
+	parentChain: AddressChain,
 ): Promise<DropEvidence> {
 	const home = schemaHome(parent.schema);
-	const parentChain = await readPgLedgerAddressChain(client, home, parent);
 	const state = projectLedgerChain(parentChain);
 	const terminal = parentChain.terminalMember;
 	const recorded = terminal?.catalogueIdentity?.value as
@@ -345,7 +367,7 @@ async function proveDrop(
 		throw dropRefusal(
 			pair,
 			'unmanaged-parent',
-			'the live parent is not managed by the calling controller',
+			'the live parent is not managed by the calling ledger controller',
 			change,
 		);
 	if (!facts.alterable)
@@ -452,100 +474,89 @@ export async function planConvergeColumnDrops(input: {
 	const modelTables = new Map(
 		[...input.model.tables.values()].map((table) => [table.name, table]),
 	);
-	const selected: {
-		pair: ColumnPair;
-		facts: ColumnFacts;
-		change: SchemaChange;
-	}[] = [];
-	for (const [key, pair] of [...input.permissions].sort(([left], [right]) =>
-		left < right ? -1 : left > right ? 1 : 0,
-	)) {
-		const change = drops.get(key);
-		let facts: ColumnFacts | undefined;
-		try {
-			facts = await readColumnFacts(input.client, input.schema, pair);
-		} catch (error) {
-			throw dropRefusal(
-				pair,
-				'execution-refused',
-				error instanceof Error
-					? error.message
-					: 'unavailable column catalogue evidence',
-				change,
-			);
-		}
-		if (!facts || facts.position === null) {
-			if (change)
-				throw dropRefusal(
-					pair,
-					'unmanaged-object',
-					'the compared column is no longer live',
-					change,
-				);
-			continue;
-		}
-		if (!change)
-			throw dropRefusal(
-				pair,
-				'unmanaged-object',
-				'the live column was not visible to convergence comparison',
-			);
-		if (modelTables.get(pair.table)?.columns.length === 0)
-			throw dropRefusal(
-				pair,
-				'unsupported-change',
-				'the target model would leave a zero-column table',
-				change,
-			);
-		selected.push({ pair, facts, change });
-	}
-	const first = selected[0];
-	if (!first) return [];
-	let controller: Controller;
 	try {
-		controller = await guardConvergeAdoptionControllers(
-			input.client,
-			input.database,
-			input.schema,
-			new Set(selected.map(({ pair }) => pair.table)),
-			'unmanaged-parent',
-		);
+		return await withLockedLedgerProof(input.client, input.schema, async () => {
+			const result: PlannedDrop[] = [];
+			const parents = new Map<string, AddressChain>();
+			let controller: Controller | undefined;
+			for (const [key, pair] of [...input.permissions].sort(
+				([left], [right]) => (left < right ? -1 : left > right ? 1 : 0),
+			)) {
+				const change = drops.get(key);
+				try {
+					const facts = await readColumnFacts(input.client, input.schema, pair);
+					if (!facts || facts.position === null) {
+						if (change)
+							throw dropRefusal(
+								pair,
+								'unmanaged-object',
+								'the compared column is no longer live',
+								change,
+							);
+						continue;
+					}
+					if (!change)
+						throw dropRefusal(
+							pair,
+							'unmanaged-object',
+							'the live column was not visible to convergence comparison',
+						);
+					if (modelTables.get(pair.table)?.columns.length === 0)
+						throw dropRefusal(
+							pair,
+							'unsupported-change',
+							'the target model would leave a zero-column table',
+							change,
+						);
+					const parent = tableAddress(input.database, input.schema, pair.table);
+					const address = {
+						...parent,
+						kind: 'column' as const,
+						name: pair.column,
+						parent,
+					};
+					controller ??= await readDropController(input.client);
+					let parentChain = parents.get(pair.table);
+					if (!parentChain) {
+						parentChain = await readPgLedgerAddressChain(
+							input.client,
+							schemaHome(input.schema),
+							parent,
+						);
+						parents.set(pair.table, parentChain);
+					}
+					const evidence = await proveDrop(
+						input.client,
+						parent,
+						pair,
+						address,
+						change,
+						controller,
+						facts,
+						parentChain,
+					);
+					result.push({ ...pair, address, change, evidence });
+				} catch (error) {
+					if (error instanceof PgColumnDropRefusal) throw error;
+					throw dropRefusal(
+						pair,
+						'execution-refused',
+						error instanceof Error
+							? error.message
+							: 'unavailable column drop evidence',
+						change,
+					);
+				}
+			}
+			return result;
+		});
 	} catch (error) {
-		if (
-			error instanceof PgColumnDropRefusal ||
-			error instanceof PgCommitAcknowledgementAmbiguousError
-		)
-			throw error;
-		throw dropRefusal(
-			first.pair,
+		if (error instanceof PgColumnDropRefusal) throw error;
+		throw new PgColumnDropRefusal(
 			'execution-refused',
-			error instanceof Error
-				? error.message
-				: 'unavailable ledger controller evidence',
-			first.change,
+			`converge could not read column drop evidence: ${error instanceof Error ? error.message : String(error)}`,
 		);
 	}
-	const result: PlannedDrop[] = [];
-	for (const { pair, facts, change } of selected) {
-		const parent = tableAddress(input.database, input.schema, pair.table);
-		const address = {
-			...parent,
-			kind: 'column' as const,
-			name: pair.column,
-			parent,
-		};
-		const evidence = await proveDrop(
-			input.client,
-			parent,
-			pair,
-			address,
-			change,
-			controller,
-			facts,
-		);
-		result.push({ ...pair, address, change, evidence });
-	}
-	return result;
 }
 
 export function createConvergeColumnDropManifest(
@@ -638,6 +649,7 @@ export async function executeConvergeColumnDrop(input: {
 		'BEGIN ISOLATION LEVEL READ COMMITTED',
 	);
 	try {
+		await client.query('SET LOCAL search_path TO pg_catalog, pg_temp');
 		const lock = await acquirePgLedgerLocks(client, [home]);
 		if (lock.kind !== 'acquired')
 			throw new Error(pgLedgerLockFailureDetail(lock));
@@ -664,6 +676,7 @@ export async function executeConvergeColumnDrop(input: {
 			drop.change,
 			controller,
 			facts,
+			await readPgLedgerAddressChain(client, home, parent),
 		);
 		if (
 			current.oid !== drop.evidence.oid ||

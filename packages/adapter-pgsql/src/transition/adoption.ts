@@ -68,6 +68,10 @@ export interface PgPersistedDeclaredAdoptionInput
 	readonly executionId: string;
 	/** Exact digest-covered step; adoption never constructs a standalone plan. */
 	readonly step: NormalizedManagedStep;
+	readonly positionProof?: 'if-complete' | 'required';
+	readonly controllerMatches?: (
+		executor: TransitionJournalQueryable,
+	) => Promise<boolean>;
 	/** Test-only admitted-path observation; absent from normal callers. */
 	readonly observer?: PgOutcomeCheckpointObserver;
 }
@@ -77,6 +81,7 @@ async function observeAdoptedShape(
 	address: LedgerAddress,
 	declaration: LedgerPayload,
 	expectedOid: string | undefined,
+	positionProof: PgPersistedDeclaredAdoptionInput['positionProof'],
 ): Promise<LedgerPayload> {
 	const declared = declaration.value;
 	if (
@@ -108,14 +113,15 @@ async function observeAdoptedShape(
 	});
 	const shape = declared.shape;
 	const actual = new Set(columnPositions.map(({ name }) => name));
-	if (
-		shape === null ||
-		typeof shape !== 'object' ||
-		!('columns' in shape) ||
-		!Array.isArray(shape.columns) ||
-		actual.size !== shape.columns.length ||
-		!shape.columns.every((column) => actual.has(column?.name))
-	)
+	const provesPositions =
+		positionProof !== undefined &&
+		shape !== null &&
+		typeof shape === 'object' &&
+		'columns' in shape &&
+		Array.isArray(shape.columns) &&
+		actual.size === shape.columns.length &&
+		shape.columns.every((column) => actual.has(column?.name));
+	if (positionProof === 'required' && !provesPositions)
 		throw new Error(
 			'table adoption could not prove the declared column positions',
 		);
@@ -124,7 +130,7 @@ async function observeAdoptedShape(
 		name: address.name,
 		shape,
 		columnPositions,
-		verifiedColumnPositions: columnPositions,
+		...(provesPositions ? { verifiedColumnPositions: columnPositions } : {}),
 	};
 	return { ...declaration, value, digest: canonicalJsonDigest(value) };
 }
@@ -228,14 +234,27 @@ export async function executePgDeclaredAdoption(
 		const executionId = input.executionId;
 		const claimId = outcomeClaimId(executionId, plannedClaimKey, input.address);
 		const relation =
-			input.address.kind === 'table'
+			input.address.kind === 'table' && input.positionProof !== undefined
 				? pgLockRelationForAddress(input.address)
 				: undefined;
 		const expectedOid = (
 			input.expectedCatalogueIdentity.value as { readonly oid?: string }
 		).oid;
+		const controllerMatches = input.controllerMatches;
+		const controllerChanged = `declared adoption for ${input.address.name} refuses a changed calling controller`;
 		const outcomeRequest: PgOutcomeTransactionalRequest = {
 			...(relation === undefined ? {} : { readCommitted: true }),
+			...(controllerMatches === undefined
+				? {}
+				: {
+						verifyBeforeClaim: async (executor) =>
+							(await controllerMatches(executor))
+								? undefined
+								: {
+										kind: 'outcome-protocol-refused',
+										reason: controllerChanged,
+									},
+					}),
 			plan: {
 				claimId,
 				claimSpecies: 'adoption',
@@ -303,13 +322,18 @@ export async function executePgDeclaredAdoption(
 					};
 				return undefined;
 			},
-			readBack: (executor) =>
-				observeAdoptedShape(
+			readBack: async (executor) => {
+				const observed = await observeAdoptedShape(
 					executor,
 					input.address,
 					input.declaration,
 					expectedOid,
-				),
+					input.positionProof,
+				);
+				if (controllerMatches && !(await controllerMatches(executor)))
+					throw new Error(controllerChanged);
+				return observed;
+			},
 			recordCatalogueIdentity: true,
 			...(input.observer === undefined ? {} : { observer: input.observer }),
 		};

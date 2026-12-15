@@ -386,6 +386,9 @@ from verification through the drop. If that exclusion lapses after the once step
 reverify the source and copied values before retrying. A committed once step keeps its record.
 PostgreSQL removes the column and its values from the table's logical schema.
 
+An `after-generated-ddl` assert also runs both inspections and any repair before
+the opted-in drops. Its SQL must work on later calls once the old column is gone.
+
 ### Re-adopting a table with an older ledger record
 
 If `unmanaged-object` says the table record predates positional proof, verify the live table
@@ -495,8 +498,9 @@ await convergePg(pool, createPgPhysicalModel({ mode: 'logical', model, schema: '
   `'unhealthy'`, converge runs `apply`, inspects again, and records the run only if the database is
   now healthy; otherwise it refuses `application-step-failed`. A check inspects an assert only when
   nothing else is pending (see below).
-- `phase: 'before-generated-ddl'` runs before converge's first generated DDL change,
-  `'after-generated-ddl'` after the last one. Steps run in the order given within a phase.
+- `phase: 'before-generated-ddl'` runs before converge's first generated DDL change.
+  `'after-generated-ddl'` runs after ordinary DDL and before [opted-in column removals](#removing-a-column).
+  Steps run in the order given within a phase.
 - Each step runs in one transaction on converge's connection: its admission, `inspect`, `apply`,
   re-inspection and ledger record commit or roll back together. An `assert` inspected during
   planning is inspected there in a separate read-only transaction that is rolled back; if the plan

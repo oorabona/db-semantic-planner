@@ -2405,6 +2405,8 @@ export function physicalConvergeOptions(
 	physical: PgPhysicalModel,
 	options: ConvergePgOptions | ConvergePgCheckOptions,
 ): ConvergePgOptions | ConvergePgCheckOptions {
+	const { allowDropColumns, requireAdoptionController, ...optionValues } =
+		options;
 	validateLogicalExternalIndexes(physical, options.externalIndexes);
 	let validatedSteps: readonly PgConvergeApplicationStep[];
 	try {
@@ -2468,13 +2470,11 @@ export function physicalConvergeOptions(
 		};
 	});
 	return {
-		...options,
-		...(Object.hasOwn(options, 'allowDropColumns')
-			? { allowDropColumns: options.allowDropColumns }
-			: {}),
-		...(Object.hasOwn(options, 'requireAdoptionController')
-			? { requireAdoptionController: options.requireAdoptionController }
-			: {}),
+		...optionValues,
+		...(allowDropColumns === undefined ? {} : { allowDropColumns }),
+		...(requireAdoptionController === undefined
+			? {}
+			: { requireAdoptionController }),
 		...(externalIndexes === undefined ? {} : { externalIndexes }),
 		...(steps === undefined ? {} : { steps }),
 		schema: physical.schema,
@@ -2651,9 +2651,7 @@ export async function convergePgPhysical(
 	let dropPermissions: ReturnType<typeof resolveColumnDropPermissions>;
 	try {
 		dropPermissions = resolveColumnDropPermissions(
-			Object.hasOwn(options, 'allowDropColumns')
-				? options.allowDropColumns
-				: undefined,
+			options.allowDropColumns,
 			model,
 		);
 	} catch (error) {
@@ -2806,16 +2804,20 @@ export async function convergePgPhysical(
 				);
 		}
 		const database = await databaseId(client);
-		const adoptionController = requireAdoptionController
-			? await guardConvergeAdoptionControllers(
-					client,
-					database,
-					schema,
-					[...model.tables.values()]
-						.filter((table) => table.adopt === true)
-						.map((table) => table.name),
-				)
-			: undefined;
+		const guardedTables = requireAdoptionController
+			? [...model.tables.values()]
+					.filter((table) => table.adopt === true)
+					.map((table) => table.name)
+			: [];
+		const adoptionController =
+			guardedTables.length === 0
+				? undefined
+				: await guardConvergeAdoptionControllers(
+						client,
+						database,
+						schema,
+						guardedTables,
+					);
 		const standingAdoptionRelations =
 			initialization === 'adopt-existing'
 				? await declaredRelationNames(
@@ -3671,6 +3673,16 @@ export async function convergePgPhysical(
 			schema,
 			run: lockedRun,
 			runId: run.runId,
+			adoptionPositionProof: adoptionController ? 'required' : 'if-complete',
+			...(adoptionController
+				? {
+						verifyAdoptionController: async (executor) =>
+							sameDropController(
+								adoptionController,
+								await readDropController(executor, 'adoption-refused'),
+							),
+					}
+				: {}),
 			...(late.entries.length > 0 ? { reportAdoptionPartial: true } : {}),
 			recordAttempt: async () => undefined,
 			// D4: a plan holding index removals accepts its own destructive steps.
@@ -3725,13 +3737,8 @@ export async function convergePgPhysical(
 					declaredSequenceNames,
 					...(ownershipMask === undefined ? {} : { ownership: ownershipMask }),
 				});
-				return (
-					!compared.changes.some((change) => change.table === address.name) &&
-					(!adoptionController ||
-						sameDropController(
-							adoptionController,
-							await readDropController(executor, 'adoption-refused'),
-						))
+				return !compared.changes.some(
+					(change) => change.table === address.name,
 				);
 			},
 			...(atomicCreationGroup.length === 0 ? {} : { atomicCreationGroup }),
@@ -3844,10 +3851,6 @@ export async function convergePgPhysical(
 			outcome.detail,
 		);
 	} catch (error) {
-		if (!check && error instanceof PgCommitAcknowledgementAmbiguousError) {
-			destroyReason = 'converge received a transport-ambiguous outcome';
-			return { kind: 'transport-ambiguous', detail: error.message };
-		}
 		if (error instanceof PgColumnDropRefusal)
 			throw refusal(
 				error.code,
