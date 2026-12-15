@@ -632,7 +632,7 @@ describe('introspect', () => {
 			}));
 		expect(formatTypeCalls).toEqual([
 			{
-				sql: "SELECT c.relname AS table_name, a.attname AS column_name, format_type(a.atttypid, a.atttypmod) AS db_type, tn.nspname AS type_schema FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_type t ON t.oid = a.atttypid JOIN pg_catalog.pg_namespace tn ON tn.oid = t.typnamespace WHERE n.nspname = $1 AND c.relkind IN ('r','p','v','m','f') AND a.attnum > 0 AND NOT a.attisdropped AND ( a.atttypmod <> -1 OR t.typcategory = 'A' OR t.typnamespace <> 'pg_catalog'::regnamespace )",
+				sql: "SELECT c.relname AS table_name, a.attname AS column_name, format_type(a.atttypid, a.atttypmod) AS db_type, tn.nspname AS type_schema, t.typtype = 'c' AS is_composite FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_type t ON t.oid = a.atttypid JOIN pg_catalog.pg_namespace tn ON tn.oid = t.typnamespace WHERE n.nspname = $1 AND c.relkind IN ('r','p','v','m','f') AND a.attnum > 0 AND NOT a.attisdropped AND ( a.atttypmod <> -1 OR t.typcategory = 'A' OR t.typtype = 'c' OR t.typnamespace <> 'pg_catalog'::regnamespace )",
 				params: ['tenant_1'],
 			},
 		]);
