@@ -902,20 +902,20 @@ describe('#891 slice 5a: batchSet guards and insert/upsert-from WHERE resolve th
 		const adapter = createPgCompileOnlyAdapter({ model: db.model });
 		const orm = createOrm({ schema: db, adapter, suppressDxWarnings: true });
 		const cte =
-			'WITH subset AS (SELECT "blogPosts".id, "blogPosts".title FROM "blogPosts" WHERE "blogPosts".published = $1)';
-		// A plain column of the binding keeps today's SQL (bound-source-plain-column).
+			'WITH __dbsp_write_source_1 AS (SELECT "blogPosts".id, "blogPosts".title FROM "blogPosts" WHERE "blogPosts".published = $1)';
+		// The plain column refers to the same binding as the write source.
 		expect(
 			orm.nql`blogPosts | where published = false | select id, title | bind subset
 insert into archivedPosts from subset where title = 'x'`.dump(),
 		).toMatchObject({
-			sql: `${cte} INSERT INTO "archivedPosts" (id, title) SELECT subset.id AS id, subset.title AS title FROM subset WHERE subset.title = $2`,
+			sql: `${cte} INSERT INTO "archivedPosts" (id, title) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.title AS title FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.title = $2`,
 			parameters: [false, 'x'],
 		});
 		expect(
 			orm.nql`blogPosts | where published = false | select id, title | bind subset
 upsert into archivedPosts on id from subset where title = 'x'`.dump(),
 		).toMatchObject({
-			sql: `${cte} INSERT INTO "archivedPosts" (id, title) SELECT subset.id AS id, subset.title AS title FROM subset WHERE subset.title = $2 ON CONFLICT (id) DO UPDATE SET title = excluded.title`,
+			sql: `${cte} INSERT INTO "archivedPosts" (id, title) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.title AS title FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.title = $2 ON CONFLICT (id) DO UPDATE SET title = excluded.title`,
 			parameters: [false, 'x'],
 		});
 		// A dotted qualifier naming a table absent from the statement is refused

@@ -898,7 +898,7 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 				},
 			).sql,
 		).toBe(
-			'WITH ids AS (SELECT posts.id, 1, 2 FROM posts) INSERT INTO things (id) SELECT ids.id AS id FROM ids',
+			'WITH __dbsp_write_source_1 AS (SELECT posts.id, 1, 2 FROM posts) INSERT INTO things (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1',
 		);
 	});
 	it('names nameless projections when a visible CTE is not read', () => {

@@ -33,6 +33,8 @@ export type ProjectionEnvelope<T = unknown> = {
 	readonly ast?: Node;
 	readonly requiresUnnamedExecution?: true;
 	readonly projection: ProjectionState;
+	/** Proven catalog UUID outputs when the effective source differs from model provenance. */
+	readonly effectiveUuidOutputs?: ReadonlySet<string>;
 	readonly hydrationPlan?: PlanReport;
 	readonly __resultType?: T;
 };
@@ -134,6 +136,7 @@ type EnvelopeFields = {
 	readonly ast?: Node;
 	readonly requiresUnnamedExecution?: true;
 	readonly projection: ProjectionState;
+	readonly effectiveUuidOutputs?: ReadonlySet<string>;
 	readonly hydrationPlan?: PlanReport;
 };
 
@@ -229,6 +232,9 @@ function makeEnvelope<T = unknown>(
 		...(fields.ast !== undefined ? { ast: fields.ast } : {}),
 		...(fields.requiresUnnamedExecution && { requiresUnnamedExecution: true }),
 		projection: fields.projection,
+		...(fields.effectiveUuidOutputs !== undefined && {
+			effectiveUuidOutputs: fields.effectiveUuidOutputs,
+		}),
 		...(fields.hydrationPlan !== undefined
 			? { hydrationPlan: fields.hydrationPlan }
 			: {}),
@@ -562,6 +568,7 @@ export function projectNamedFields<T = unknown>(
 
 	const hydrationPlan = projectedHydrationPlan(source, options);
 	const outputs = new Map<string, OutputProjection>();
+	const effectiveUuidOutputs = source.effectiveUuidOutputs;
 	for (const selection of options.selections) {
 		const sourceOutput = source.projection.outputs.get(selection.inputKey);
 		setProjectedOutput(
@@ -588,6 +595,13 @@ export function projectNamedFields<T = unknown>(
 		parameters: options.parameters,
 		...(options.ast !== undefined ? { ast: options.ast } : {}),
 		projection: { kind: 'known', outputs },
+		...(effectiveUuidOutputs !== undefined && {
+			effectiveUuidOutputs: new Set(
+				options.selections
+					.filter(({ inputKey }) => effectiveUuidOutputs.has(inputKey))
+					.map(({ outputKey }) => outputKey),
+			),
+		}),
 		...(hydrationPlan !== undefined ? { hydrationPlan } : {}),
 	});
 }
@@ -626,6 +640,9 @@ export function preserveOneToOne<T = unknown>(
 			requiresUnnamedExecution: true,
 		}),
 		projection: source.projection,
+		...(source.effectiveUuidOutputs !== undefined && {
+			effectiveUuidOutputs: source.effectiveUuidOutputs,
+		}),
 		...(hydrationPlan !== undefined ? { hydrationPlan } : {}),
 	});
 }

@@ -133,7 +133,6 @@ import { unwrapParamIntent } from './param-intent.js';
 import {
 	finalizeEnvelope,
 	fromAstProjection,
-	type OutputProjection,
 	type ProjectionEnvelope,
 	preserveOneToOne,
 } from './projection-envelope.js';
@@ -155,6 +154,8 @@ import {
 	withLeadingCtes,
 } from './statement-ast.js';
 import { validateIdentifier } from './validate.js';
+import { privatelyNameWriteSources } from './write-source-names.js';
+import { writeSourceUuidType } from './write-source-types.js';
 
 export const POSTGRESQL_PARAMETER_LIMIT = 65_535;
 export const HETEROGENEOUS_INSERT_CELL_LIMIT = 2 * POSTGRESQL_PARAMETER_LIMIT;
@@ -198,11 +199,8 @@ function assertParameterLimit(
 // Internal helpers
 // ============================================================================
 
-type SourceCteFragment = {
+type SourceCteFragment = ProjectionEnvelope & {
 	readonly ast: Node;
-	readonly parameters: readonly unknown[];
-	/** The CTE's output columns, when its projection is known. */
-	readonly outputs?: ReadonlyMap<string, OutputProjection>;
 };
 
 function compileSourceQueryCte(
@@ -219,11 +217,8 @@ function compileSourceQueryCte(
 	});
 	const source = compileSelectEnvelope(sourcePlan, options, deps);
 	return {
+		...source,
 		ast: requireStatementAst(source, `the source query '${sourceName}'`),
-		parameters: source.parameters,
-		...(source.projection.kind === 'known' && {
-			outputs: source.projection.outputs,
-		}),
 	};
 }
 
@@ -264,6 +259,7 @@ function prependSourceCte(
 	query: ProjectionEnvelope,
 	sourceName: string,
 	sourceCte: SourceCteFragment | undefined,
+	deps: AdapterCompilerDeps,
 ): CompiledQuery {
 	if (sourceCte === undefined) {
 		return finalizeEnvelope(query);
@@ -272,13 +268,17 @@ function prependSourceCte(
 	validateIdentifier(sourceCteName, 'alias');
 	// The source query is a CTE in the mutation's own WITH; the mutation's
 	// parameters follow the source's, shifted in the tree (ADR 0012).
-	const ast = withLeadingCtes(
+	const definition = commonTableExpression(sourceCteName, sourceCte.ast);
+	const combined = withLeadingCtes(
 		shiftParameters(
 			requireStatementAst(query, `the mutation reading '${sourceName}'`),
 			sourceCte.parameters.length,
 		),
-		[commonTableExpression(sourceCteName, sourceCte.ast)],
+		[definition],
 	);
+	const ast = deps.deferWriteSourceNaming
+		? combined
+		: privatelyNameWriteSources(combined, new Map([[definition, sourceName]]));
 	return finalizeEnvelope(
 		preserveOneToOne(query, {
 			sql: deparseQuoted(ast),
@@ -1054,7 +1054,11 @@ function bindingInsertColumns(
 		return undefined;
 	const outputs =
 		sourceCte !== undefined
-			? [...(sourceCte.outputs?.values() ?? [])].map((output) => ({
+			? [
+					...(sourceCte.projection.kind === 'known'
+						? sourceCte.projection.outputs.values()
+						: []),
+				].map((output) => ({
 					logicalKey: output.logicalKey,
 					outputKey: queryLocal(output.outputKey),
 					source: output.source,
@@ -1114,10 +1118,12 @@ export function compileInsertFrom(
 	);
 	const state = createCompilerState();
 	// The source CTE is a local source of the WHERE, as in its compile context.
-	const whereCompiler = resolvedMutationWhere(intent.where, intent.source, {
-		...deps,
-		...(bindingNames !== undefined && { bindingNames }),
-	});
+	const whereCompiler = resolvedWriteSourceWhere(
+		intent,
+		deps,
+		bindingNames,
+		sourceCte,
+	);
 
 	const sourceBinding = mutationBinding(
 		{ ...deps, ...(bindingNames !== undefined && { bindingNames }) },
@@ -1178,6 +1184,7 @@ export function compileInsertFrom(
 		compileMutationEnvelope(ast, intent.table, state, options, deps),
 		intent.source,
 		sourceCte,
+		deps,
 	);
 }
 
@@ -1190,6 +1197,7 @@ function resolvedMutationWhere(
 	where: WhereIntent | undefined,
 	table: string,
 	deps: AdapterCompilerDeps,
+	sourceProjection?: ProjectionEnvelope,
 ): ((ctx: CompilerContext, state: CompilerState) => Node) | undefined {
 	if (!where) return undefined;
 	const allocator = new RangeAllocator();
@@ -1216,7 +1224,49 @@ function resolvedMutationWhere(
 			`Internal error: the mutation WHERE on '${table}' resolved to nothing.`,
 		);
 	}
-	return (ctx, state) => compileResolvedCondition(resolved, ctx, state);
+	return (ctx, state) =>
+		compileResolvedCondition(
+			resolved,
+			sourceProjection === undefined && !deps.deferWriteSourceTypes
+				? ctx
+				: {
+						...ctx,
+						writeSourceAnyType: (operand) =>
+							operand.range !== root
+								? undefined
+								: deps.deferWriteSourceTypes
+									? 'deferred'
+									: writeSourceUuidType(
+											sourceProjection,
+											operand.column,
+											deps.model,
+										),
+					},
+			state,
+		);
+}
+
+function resolvedWriteSourceWhere(
+	intent: InsertFromIntent | UpsertFromIntent,
+	deps: AdapterCompilerDeps,
+	bindingNames: AdapterCompilerDeps['bindingNames'],
+	sourceCte: SourceCteFragment | undefined,
+) {
+	const projection =
+		intent.sourceQuery === undefined
+			? undefined
+			: (sourceCte ?? deps.relationTargetProjections?.get(intent.source));
+	return resolvedMutationWhere(
+		intent.where,
+		intent.source,
+		{
+			...deps,
+			deferWriteSourceTypes:
+				intent.sourceQuery !== undefined && deps.deferWriteSourceTypes === true,
+			...(bindingNames !== undefined && { bindingNames }),
+		},
+		projection,
+	);
 }
 
 /** Compile a scan's policy against the physical source of an NQL write. */
@@ -1873,10 +1923,12 @@ export function compileUpsertFrom(
 	);
 	const state = createCompilerState();
 	// The source CTE is a local source of the WHERE, as in its compile context.
-	const whereCompiler = resolvedMutationWhere(intent.where, intent.source, {
-		...deps,
-		...(bindingNames !== undefined && { bindingNames }),
-	});
+	const whereCompiler = resolvedWriteSourceWhere(
+		intent,
+		deps,
+		bindingNames,
+		sourceCte,
+	);
 
 	if (intent.columns !== undefined && intent.columns.length === 0)
 		throw new InvalidOperationError(
@@ -1959,6 +2011,7 @@ export function compileUpsertFrom(
 		compileMutationEnvelope(ast, intent.table, state, options, deps),
 		intent.source,
 		sourceCte,
+		deps,
 	);
 }
 
