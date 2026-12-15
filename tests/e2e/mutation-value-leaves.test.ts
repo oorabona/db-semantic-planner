@@ -113,6 +113,8 @@ const db = schema({
 });
 
 describe('known native array parameters (#1338)', () => {
+	// The public row type remains scalar; these tests exercise explicit database array types.
+	const nativeArray = (value: unknown[]): string => value as unknown as string;
 	it('uses the physical array type when search_path shadows a shape-only enum', async () => {
 		const client = await (await getTestPool()).connect();
 		const physical = 'array_guard_1338_physical';
@@ -146,11 +148,11 @@ describe('known native array parameters (#1338)', () => {
 				const update = db
 					.update('records')
 					.where(eq('id', 1))
-					.set({ tags: ['red', null] });
+					.set({ tags: nativeArray(['red', null]) });
 				const nativeUpdate = db
 					.update('records')
 					.where(eq('id', 1))
-					.set({ native: ['red', null] });
+					.set({ native: nativeArray(['red', null]) });
 				expect([update.dump().sql, update.dump().parameters]).toStrictEqual([
 					`UPDATE ${physical}.records SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::${physical}.records).tags, $1)) SELECT CASE WHEN CASE WHEN NOT (($1)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END) WHERE records.id = $2`,
 					[['red', null], 1],
@@ -202,7 +204,7 @@ describe('known native array parameters (#1338)', () => {
 			await db
 				.update('records')
 				.where(eq('id', 1))
-				.set({ tags: ['red', null] })
+				.set({ tags: nativeArray(['red', null]) })
 				.execute();
 			await client.query('RESET ROLE');
 			expect((await stored()).rows).toStrictEqual([
@@ -455,13 +457,16 @@ saved | select id, tags`;
 				await db
 					.update('records')
 					.where(eq('id', 1))
-					.set({ scalar: ['a', null], shadow: ['a', null] })
+					.set({
+						scalar: nativeArray(['a', null]),
+						shadow: nativeArray(['a', null]),
+					})
 					.execute();
 				for (const column of ['native', 'element'] as const) {
-					const update = db
-						.update('records')
-						.where(eq('id', 1))
-						.set({ [column]: ['a', null, 'NULL'] });
+					const value = nativeArray(['a', null, 'NULL']);
+					const payload =
+						column === 'native' ? { native: value } : { element: value };
+					const update = db.update('records').where(eq('id', 1)).set(payload);
 					const type =
 						column === 'native'
 							? 'pg_catalog._text'
@@ -520,7 +525,7 @@ saved | select id, tags`;
 			const insert = () =>
 				db
 					.insert('array_parameter_1338')
-					.values({ id: 1, label: 'input', tags: ['a', 'b'] });
+					.values({ id: 1, label: 'input', tags: nativeArray(['a', 'b']) });
 			for (const setting of ['off', 'on'] as const) {
 				await client.query(`SET array_nulls = ${setting}`);
 				if (setting === 'off') {
@@ -597,7 +602,7 @@ saved | select id, tags`;
 			const update = db
 				.update('records')
 				.where(eq('id', 1))
-				.set({ tags: input });
+				.set({ tags: nativeArray(input) });
 			expect([update.dump().sql, update.dump().parameters]).toStrictEqual([
 				`UPDATE ${scope}.records SET tags = CAST($1 AS text[]) WHERE records.id = $2`,
 				[['a', 'b'], 1],
@@ -663,11 +668,19 @@ saved | select id, tags`;
 			const boxes = db.nql`box_source_1338 | select id, boxes | bind saved
 update native_1338 set id = 1 where id = 1 | select id | bind written
 saved | select id, boxes`;
-			expect([program.dump().sql, program.dump().params]).toStrictEqual([
+			const programDump = program.dump();
+			const boxesDump = boxes.dump();
+			expect([
+				programDump.sql,
+				'params' in programDump ? programDump.params : programDump.parameters,
+			]).toStrictEqual([
 				'WITH saved(id, tags) AS (SELECT NULL::integer AS id, NULL::array_guard_1338_rebind.text_element_1338[] AS tags WHERE false) SELECT saved.id, saved.tags FROM saved',
 				[],
 			]);
-			expect([boxes.dump().sql, boxes.dump().params]).toStrictEqual([
+			expect([
+				boxesDump.sql,
+				'params' in boxesDump ? boxesDump.params : boxesDump.parameters,
+			]).toStrictEqual([
 				'WITH saved(id, boxes) AS (SELECT NULL::integer AS id, NULL::box[] AS boxes WHERE false) SELECT saved.id, saved.boxes FROM saved',
 				[],
 			]);
@@ -694,7 +707,7 @@ saved | select id, boxes`;
 						db
 							.update('native_1338')
 							.where(eq('id', 1))
-							.set({ tags: ['a', null] })
+							.set({ tags: nativeArray(['a', null]) })
 							.execute(),
 					).rejects.toMatchObject({ code: '22P02' });
 				}
@@ -762,12 +775,18 @@ saved | select id, boxes`;
 					);
 				for (const setting of ['off', 'on'] as const) {
 					await client.query(`SET array_nulls = ${setting}`);
-					for (const [index, db] of [declared, introspected].entries()) {
+					for (const [index, db] of [
+						declared,
+						introspected as unknown as typeof declared,
+					].entries()) {
 						expect(
 							db
 								.update('records')
 								.where(eq('id', 1))
-								.set({ tags: ['a', null], scalar: ['a', null] })
+								.set({
+									tags: nativeArray(['a', null]),
+									scalar: nativeArray(['a', null]),
+								})
 								.dump(),
 						).toMatchObject({
 							sql: `UPDATE ${scope}.records SET tags = $1,scalar = $2 WHERE records.id = ${index === 0 ? '$3' : 'CAST($3 AS int4)'}`,
@@ -776,12 +795,15 @@ saved | select id, boxes`;
 						await db
 							.update('records')
 							.where(eq('id', 1))
-							.set({ tags: ['a', null], scalar: ['a', null] })
+							.set({
+								tags: nativeArray(['a', null]),
+								scalar: nativeArray(['a', null]),
+							})
 							.execute();
 						const nativeWrite = db
 							.update('records')
 							.where(eq('id', 1))
-							.set({ native: ['a', null] });
+							.set({ native: nativeArray(['a', null]) });
 						if (setting === 'off')
 							await expect(nativeWrite.execute()).rejects.toMatchObject({
 								code: '22P02',
@@ -828,10 +850,10 @@ saved | select id, boxes`;
 				});
 				const insert = db
 					.insert('array_parameter_1338')
-					.values({ id: 2, label: 'new', tags: ['a', null] });
+					.values({ id: 2, label: 'new', tags: nativeArray(['a', null]) });
 				const upsert = db
 					.upsert('array_parameter_1338')
-					.values({ id: 1, label: 'changed', tags: ['a', null] })
+					.values({ id: 1, label: 'changed', tags: nativeArray(['a', null]) })
 					.onConflict(['id'])
 					.doUpdate();
 				const guardedTags =
@@ -906,18 +928,29 @@ saved | select id, boxes`;
 				});
 				const guarded = db
 					.upsert('array_parameter_1338')
-					.values({ id: 1, label: 'candidate', tags: ['new', 'old'] })
+					.values({
+						id: 1,
+						label: 'candidate',
+						tags: nativeArray(['new', 'old']),
+					})
 					.onConflict(['id'])
-					.doUpdate({ tags: ['foo', null] });
+					.doUpdate({ tags: nativeArray(['foo', null]) });
 				const skipped = db
 					.upsert('array_parameter_1338')
-					.values({ id: 1, label: 'candidate', tags: ['new', 'old'] })
+					.values({
+						id: 1,
+						label: 'candidate',
+						tags: nativeArray(['new', 'old']),
+					})
 					.onConflict(['id'])
-					.doUpdate({ tags: ['foo', null] }, eq('label', 'nobody'));
+					.doUpdate(
+						{ tags: nativeArray(['foo', null]) },
+						eq('label', 'nobody'),
+					);
 				const tooLong = db
 					.update('array_parameter_1338')
 					.where(eq('id', 1))
-					.set({ tags: ['four', 'ok'] });
+					.set({ tags: nativeArray(['four', 'ok']) });
 				const guardedSet =
 					"CASE WHEN CASE WHEN NOT ((CAST($4 AS varchar[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($4 AS varchar[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($4 AS varchar[]) ELSE NULL END";
 				expect([guarded.dump().sql, guarded.dump().parameters]).toStrictEqual([
@@ -1028,7 +1061,7 @@ saved | select id, boxes`;
 				const update = db
 					.update('array_parameter_1338')
 					.where(eq('id', 1))
-					.set({ tags: ['a', null] });
+					.set({ tags: nativeArray(['a', null]) });
 				expect(membership.dump()).toMatchObject({
 					sql: anySql,
 					params: [['a', null]],
@@ -1323,7 +1356,7 @@ saved | select id, boxes`;
 					const update = db
 						.update('array_parameter_1338')
 						.where(eq('id', 1))
-						.set({ tags: values as string[] });
+						.set({ tags: nativeArray(values as unknown[]) });
 					const expectedSql = `UPDATE array_parameter_1338 SET tags = CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))${subscript} IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS text[]) ELSE NULL END WHERE array_parameter_1338.id = $2`;
 					expect([update.dump().sql, update.dump().parameters]).toStrictEqual([
 						expectedSql,
@@ -1354,7 +1387,7 @@ saved | select id, boxes`;
 				const denseUpdate = db
 					.update('array_parameter_1338')
 					.where(eq('id', 1))
-					.set({ tags: dense as unknown as string[] });
+					.set({ tags: nativeArray(dense) });
 				expect([
 					denseUpdate.dump().sql,
 					denseUpdate.dump().parameters,
@@ -1388,7 +1421,7 @@ saved | select id, boxes`;
 					const update = db
 						.update('array_parameter_1338')
 						.where(eq('id', 1))
-						.set({ tags: values as string[] });
+						.set({ tags: nativeArray(values) });
 					expect(update.dump().sql).toBe(setSql);
 					await client.query('SET array_nulls = on');
 					await update.execute();
@@ -1420,7 +1453,7 @@ saved | select id, boxes`;
 					const invalid = db
 						.update('array_parameter_1338')
 						.where(eq('id', 1))
-						.set({ tags: values as string[] });
+						.set({ tags: nativeArray(values as unknown[]) });
 					expect([invalid.dump().sql, invalid.dump().parameters]).toStrictEqual(
 						[
 							'UPDATE array_parameter_1338 SET tags = CAST($1 AS text[]) WHERE array_parameter_1338.id = $2',
@@ -1482,7 +1515,7 @@ saved | select id, boxes`;
 					[['a', 'b'], 1],
 				]);
 				expect(Object.isFrozen(update.parameters)).toBe(true);
-				(update.parameters[0] as string[])[1] = null;
+				(update.parameters[0] as (string | null)[])[1] = null;
 				original[0] = 'changed';
 				await adapter.execute(update);
 				const stored = () =>
@@ -1684,7 +1717,10 @@ saved | select id, boxes`;
 						.columns(['id'])
 						.where(rangeOverlaps('tags', param(['a', null]))),
 				];
-				const between = (lower: string[], upper: string[]) => {
+				const between = (
+					lower: (string | null)[],
+					upper: (string | null)[],
+				) => {
 					const intent = {
 						type: 'select',
 						from: 'array_parameter_1338',
