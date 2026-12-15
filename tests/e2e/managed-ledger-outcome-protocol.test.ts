@@ -44,7 +44,7 @@ const schemas: string[] = [];
 async function runAdmitted(
 	executor: pg.Pool | pg.PoolClient,
 	request: PgOutcomeTransactionalRequest,
-	withinScope?: readonly ResourceSelector[],
+	approval?: { readonly withinScope?: readonly ResourceSelector[] },
 ) {
 	const classification =
 		request.plan.claimKind === 'retire-intent' ? 'removal' : 'non-destructive';
@@ -97,18 +97,16 @@ async function runAdmitted(
 		run: lockPgJournalRun(mintDurablyLoadedRun(persisted.run)),
 		approval: {
 			approvals:
-				withinScope === undefined
+				approval === undefined
 					? []
-					: [{ class: `destructive-plan-accepted:${planDigest}`, withinScope }],
+					: [{ class: `destructive-plan-accepted:${planDigest}`, ...approval }],
 		},
 		manifest: manifest.manifest,
 		recomputedPlanDigest: planDigest,
 		operation: {
 			kind: 'single-outcome',
 			request,
-			...(withinScope === undefined
-				? {}
-				: { requireDestructiveApproval: true }),
+			...(approval === undefined ? {} : { requireDestructiveApproval: true }),
 		},
 	});
 }
@@ -205,13 +203,19 @@ afterEach(async () => {
 describe('managed ledger outcome protocol (SC-32, SC-40…42)', {
 	concurrent: false,
 }, () => {
-	it.each(['canonical parent', 'implicit schema', 'root table'] as const)(
+	it.each([
+		'canonical parent',
+		'implicit schema',
+		'root table',
+		'root table by schema',
+	] as const)(
 		'executes a retirement with an approval for the %s',
 		async (approval) => {
 			const { pool, schema } = await fixture();
 			const parent = address(schema, 'scoped_retirement');
 			const relation = `${quoteIdent(schema)}."scoped_retirement"`;
-			const root = approval === 'root table';
+			const root =
+				approval === 'root table' || approval === 'root table by schema';
 			const column = { ...parent, kind: 'column', name: 'obsolete', parent };
 			const target = root ? parent : column;
 			const effect = (claimKind: 'intent' | 'retire-intent', sql: string) =>
@@ -261,39 +265,62 @@ describe('managed ledger outcome protocol (SC-32, SC-40…42)', {
 				),
 				resolution: { eventId: 'target-absent', eventKind: 'absent' },
 			};
+			const canonicalParent = approval === 'canonical parent';
+			const rootByName = approval === 'root table';
 			const selector: ResourceSelector = root
-				? { kind: 'table', schema, name: parent.name }
+				? {
+						schema,
+						...(rootByName ? { kind: 'table', name: parent.name } : {}),
+					}
 				: {
 						kind: 'column',
 						name: 'obsolete',
-						...(approval === 'canonical parent' ? { schema } : {}),
-						within:
-							approval === 'canonical parent'
-								? canonicalResourceParent(parent)
-								: parent,
+						...(canonicalParent ? { schema } : {}),
+						within: canonicalParent ? canonicalResourceParent(parent) : parent,
 					};
-			if (approval === 'canonical parent') {
-				for (const scope of [
-					[],
-					[{ kind: 'column', schema, name: 'obsolete' }],
-					[{ ...selector, schema: 'other_schema' }],
-					[{ ...selector, within: { ...parent, schema: 'other_schema' } }],
-				]) {
-					await expect(
-						runAdmitted(pool, retirement, scope),
-					).resolves.toStrictEqual({
-						kind: 'outcome-protocol-refused',
-						reason:
-							'admitted operation refuses destructive approval outside its scope or trust root',
-					});
-				}
+			const refusedApprovals: Array<{
+				readonly withinScope?: readonly ResourceSelector[];
+			}> = [];
+			if (canonicalParent)
+				refusedApprovals.push(
+					{},
+					{ withinScope: [] },
+					{ withinScope: [{ kind: 'column', schema, name: 'obsolete' }] },
+					{ withinScope: [{ ...selector, schema: 'other_schema' }] },
+					{
+						withinScope: [
+							{ ...selector, within: { ...parent, schema: 'other_schema' } },
+						],
+					},
+					{
+						withinScope: [
+							{ ...selector, within: { ...parent, name: 'other_table' } },
+						],
+					},
+				);
+			if (rootByName)
+				refusedApprovals.push({
+					withinScope: [{ ...selector, name: 'other_table' }],
+				});
+			for (const refused of refusedApprovals) {
+				await expect(
+					runAdmitted(pool, retirement, refused),
+				).resolves.toStrictEqual({
+					kind: 'outcome-protocol-refused',
+					reason:
+						'admitted operation refuses destructive approval outside its scope or trust root',
+				});
+			}
+			if (refusedApprovals.length > 0) {
 				await expect(
 					pool.query(`SELECT * FROM ${relation}`),
 				).resolves.toMatchObject({
-					rows: [{ id: 7, obsolete: 42 }],
+					rows: root ? [{ id: 7 }] : [{ id: 7, obsolete: 42 }],
 				});
 			}
-			const result = await runAdmitted(pool, retirement, [selector]);
+			const result = await runAdmitted(pool, retirement, {
+				withinScope: [selector],
+			});
 			expect(result, JSON.stringify(result)).toMatchObject({
 				kind: 'executed-outcome-claim',
 			});
