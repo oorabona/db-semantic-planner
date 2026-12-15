@@ -1681,11 +1681,22 @@ console.log(archivedDrafts.parameters);
 
 `insert into … from <binding>` and `upsert into … on … from <binding>` insert the columns the binding projects, by name (a binding without `select` projects every column of its table, and a column it repeats is inserted once); the target's other columns take their defaults, and a projected column the target table does not have is refused by name before SQL runs.
 
-In `insert into … from <binding>` and `upsert into … on … from <binding>`, an `ANY` predicate on an output of the explicit source binding uses `pg_catalog.uuid[]` when the output's native PostgreSQL UUID type is known. PostgreSQL compares UUID values and rejects entries that it cannot read as UUIDs. A positional copy or an unqualified UUID declaration without confirmed catalog identity keeps its original comparison rules.
+In `insert into … from <binding>` and `upsert into … on … from <binding>`, an `ANY` predicate on an output of the explicit source binding uses `pg_catalog.uuid[]` when the output's native PostgreSQL UUID type is known. PostgreSQL compares UUID values and rejects entries that it cannot read as UUIDs. Direct table sources use the table's predicate rules.
 
 Use structured query references when a predicate or projection needs a binding. When the renamed source is visible, the adapter refuses opaque SQL fragments because their relation references are unavailable to the compiler. To read a physical relation, express that read directly against the source table.
 
-`insert into … from <table>` copies the source columns by position. For a direct source within the bind limit, the output SQL puts the table's default filter first in the source `WHERE` and conjoins the supplied condition. The `LIMIT` applies to the rows selected by the combined predicate. A visible CTE can shadow an unqualified source name. Reads introduced by NQL mutation conditions, including relation predicates and subqueries, are unfiltered. A supplied read builder retains its own filter policy.
+The TypeScript tag and PostgreSQL NQL bundle compiler now map a direct `insert into … from <table>` by exact logical column names. Both tables must be in the model and have the same nonempty set of column names. The compiler emits an explicit target list and source projection using each table's physical names. PostgreSQL applies its type, identity and generated-column assignment rules to the projected values.
+
+To migrate an intentional positional copy, project a binding with aliases for the intended target columns. The following binding preserves that mapping for `source_data (id, a uuid, b int)` and `destination_data (id, b uuid, a int)`.
+
+```nql
+source_data | select id, a as b, b as a | bind copy_source
+insert into destination_data from copy_source
+```
+
+Use the same binding form to select a subset of columns and let PostgreSQL supply omitted target values.
+
+For a direct source within the bind limit, the output SQL puts the table's default filter first in the source `WHERE` and conjoins the supplied condition. The `LIMIT` applies to the rows selected by the combined predicate. A visible CTE can shadow an unqualified source name. The direct projection still uses the model's column names, so PostgreSQL rejects a missing name in the CTE's output. Use a binding with an explicit projection to copy intentionally from that CTE. Reads introduced by NQL mutation conditions, including relation predicates and subqueries, are unfiltered. A supplied read builder retains its own filter policy.
 
 If the source filter takes an otherwise admissible statement over PostgreSQL's 65,535 bind parameters, compilation refuses it. A statement that already exceeds that limit can retain its original SQL and parameters in `.dump()` for compatibility.
 

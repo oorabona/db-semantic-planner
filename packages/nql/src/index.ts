@@ -50,6 +50,7 @@ export {
 } from './compiler/index.js';
 // Re-export error types
 export {
+	isNqlInsertFromTableMissing,
 	isNqlNotYetSupportedError,
 	type NqlError,
 	type NqlNotYetSupportedError,

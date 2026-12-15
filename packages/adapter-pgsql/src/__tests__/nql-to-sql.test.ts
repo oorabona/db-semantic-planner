@@ -40,7 +40,7 @@ import {
 	sql,
 	subquery,
 } from '@dbsp/core';
-import { compile } from '@dbsp/nql';
+import { compile, isNqlInsertFromTableMissing } from '@dbsp/nql';
 import type {
 	CompiledNqlQuery,
 	InsertFromIntent,
@@ -95,6 +95,219 @@ const testSchema = schema({
 	},
 });
 
+describe('direct NQL insert-from bundle compilation', () => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	const definition = schema({
+		seed: { id, score: 'integer' },
+		sink: { id, score: 'integer' },
+		shorter: { id, label: 'integer' },
+	});
+	const adapter = createPgCompileOnlyAdapter({ model: definition.model });
+	const mutation = {
+		type: 'insert_from',
+		table: 'sink',
+		source: 'seed',
+	} as const;
+	const select = (from: string, ...fields: string[]): QueryIntent => ({
+		type: 'select',
+		from,
+		select: { type: 'fields', fields },
+	});
+
+	it('refuses missing model entries independently of NQL text validation', () => {
+		const cases = [
+			{
+				bundle: { mutation: { ...mutation, source: 'ghost' } },
+				reason: /source 'ghost'.*model/,
+			},
+			{
+				bundle: { mutation: { ...mutation, table: 'ghost' } },
+				reason: /target 'ghost'.*model/,
+			},
+			{
+				bundle: {
+					mutation: { ...mutation, table: 'ghost' },
+					bindings: new Map([['ghost', select('seed', 'id')]]),
+				},
+				reason: /target 'ghost'.*model/,
+			},
+		];
+		for (const { bundle, reason } of cases) {
+			expect.soft(() => adapter.compile(bundle)).toThrow(InvalidOperationError);
+			expect.soft(() => adapter.compile(bundle)).toThrow(reason);
+		}
+	});
+
+	it('reports a direct missing table without reclassifying unknown tables in reads', () => {
+		const direct = compile('insert into sink from ghost', definition.model);
+		expect(direct.success).toBe(false);
+		expect(direct.errors.find(isNqlInsertFromTableMissing)?.message).toBe(
+			"source 'ghost' is missing from the model",
+		);
+
+		const orm = createOrm({ schema: definition, adapter });
+		for (const [source, query] of [
+			['ghost | select id', orm.nql`ghost | select id`],
+			[
+				'insert into sink from seed where id in (ghost | select id)',
+				orm.nql`insert into sink from seed where id in (ghost | select id)`,
+			],
+		] as const) {
+			const read = compile(source, definition.model);
+			expect(read.success).toBe(false);
+			expect(read.errors.some(isNqlInsertFromTableMissing)).toBe(false);
+			expect(() => query.dump()).toThrow(
+				"NQL compilation failed: Table 'ghost' does not exist in the schema",
+			);
+		}
+	});
+
+	it('rejects an empty explicit list for a direct NQL insert-from bundle', () => {
+		const compileBundle = () =>
+			adapter.compile({ mutation: { ...mutation, columns: [] } });
+		expect.soft(compileBundle).toThrow(InvalidOperationError);
+		expect.soft(compileBundle).toThrow(/empty.*column list/);
+	});
+
+	it('direct NQL bundle insert-from refuses a source known only to a later recursive CTE', () => {
+		const earlier = { ...mutation, source: 'only_cte', returning: ['id'] };
+		const bundle: CompiledNqlQuery = {
+			bindings: new Map([['written', select('seed', 'id')]]),
+			mutationBindings: new Map([['written', earlier]]),
+			cteQuery: {
+				kind: 'cteQuery',
+				ctes: [
+					{
+						kind: 'rawCte',
+						name: 'only_cte',
+						base: select('seed', 'id'),
+						step: select('only_cte', 'id'),
+						unionAll: false,
+					},
+				],
+				query: select('written', 'id'),
+			},
+		};
+		expect.soft(() => adapter.compile(bundle)).toThrow(InvalidOperationError);
+		expect
+			.soft(() => adapter.compile(bundle))
+			.toThrow(/source 'only_cte'.*model/);
+		const projected = adapter.compile({
+			...bundle,
+			mutationBindings: new Map([['written', { ...earlier, columns: ['id'] }]]),
+		});
+		expect([projected.sql, projected.parameters]).toStrictEqual([
+			'WITH RECURSIVE written AS (INSERT INTO sink (id) SELECT only_cte.id AS id FROM only_cte RETURNING sink.id AS id), only_cte AS (SELECT seed.id FROM seed UNION SELECT only_cte.id FROM only_cte) SELECT written.id FROM written',
+			[],
+		]);
+	});
+
+	it('uses an explicit list without requiring matches for unselected columns', () => {
+		const compiled = adapter.compile({
+			mutation: { ...mutation, table: 'shorter', columns: ['id'] },
+		});
+		expect([compiled.sql, compiled.parameters]).toStrictEqual([
+			'INSERT INTO shorter (id) SELECT seed.id AS id FROM seed',
+			[],
+		]);
+	});
+
+	it('keeps inferred columns local to the bundle and quotes declared names', () => {
+		const model = schema({
+			seed: { id, select: 'integer', camelName: 'integer' },
+			sink: { camelName: 'integer', select: 'integer', id },
+		}).model;
+		const adapter = createPgCompileOnlyAdapter({ model });
+		const compiled = adapter.compile({ mutation });
+		expect
+			.soft([compiled.sql, compiled.parameters])
+			.toStrictEqual([
+				'INSERT INTO sink ("camelName", "select", id) SELECT seed."camelName" AS "camelName", seed."select" AS "select", seed.id AS id FROM seed',
+				[],
+			]);
+		const positional = adapter.compileInsertFrom(mutation);
+		expect([positional.sql, positional.parameters]).toStrictEqual([
+			'INSERT INTO sink SELECT * FROM seed',
+			[],
+		]);
+	});
+
+	it('keeps the existing insert semantics of read and runtime bindings without a sourceQuery', () => {
+		const cases = [
+			{
+				bindings: { bindings: new Map([['seed', select('shorter', 'id')]]) },
+				sql: 'WITH seed AS (SELECT shorter.id FROM shorter) INSERT INTO sink SELECT * FROM seed',
+				params: [],
+			},
+			{
+				bindings: {
+					runtimeBindings: new Map([
+						[
+							'seed',
+							{
+								columns: ['id'],
+								rows: [{ id: 7 }],
+								columnTypes: { id: { kind: 'column', type: 'integer' } },
+							},
+						],
+					]),
+				} satisfies Partial<CompiledNqlQuery>,
+				sql: 'WITH seed(id) AS (SELECT NULL::integer AS id WHERE false UNION ALL VALUES (CAST($1 AS integer))) INSERT INTO sink SELECT * FROM seed',
+				params: [7],
+			},
+		];
+		for (const { bindings, sql, params } of cases) {
+			for (const explicit of [mutation, { ...mutation, columns: [] }]) {
+				const compiled = adapter.compile({ ...bindings, mutation: explicit });
+				expect([compiled.sql, compiled.parameters]).toStrictEqual([
+					sql,
+					params,
+				]);
+			}
+		}
+	});
+
+	it('preserves empty, inferred and unresolved sourceQuery projections', () => {
+		const reordered = {
+			...mutation,
+			source: 'picked',
+			sourceQuery: select('seed', 'score', 'id'),
+		};
+		const inferred = adapter.compile({ mutation: reordered });
+		expect([inferred.sql, inferred.parameters]).toStrictEqual([
+			'WITH __dbsp_write_source_1 AS (SELECT seed.score, seed.id FROM seed) INSERT INTO sink (score, id) SELECT __dbsp_write_source_1.score AS score, __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1',
+			[],
+		]);
+		const empty = adapter.compile({ mutation: { ...reordered, columns: [] } });
+		expect([empty.sql, empty.parameters]).toStrictEqual([
+			'WITH __dbsp_write_source_1 AS (SELECT seed.score, seed.id FROM seed) INSERT INTO sink SELECT * FROM __dbsp_write_source_1',
+			[],
+		]);
+
+		for (const [projection, sql] of [
+			[
+				'score + 10',
+				'WITH __dbsp_write_source_1 AS (SELECT seed.score + $1 FROM seed) INSERT INTO sink SELECT * FROM __dbsp_write_source_1',
+			],
+			[
+				'id, score + 10',
+				'WITH __dbsp_write_source_1 AS (SELECT seed.id, seed.score + $1 FROM seed) INSERT INTO sink (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1',
+			],
+		]) {
+			const sourceQuery = compile(
+				`seed | select ${projection}`,
+				definition.model,
+			).ast?.query;
+			if (!sourceQuery)
+				throw new Error(`Fixture did not compile: ${projection}`);
+			const compiled = adapter.compile({
+				mutation: { ...mutation, source: 'picked', sourceQuery },
+			});
+			expect([compiled.sql, compiled.parameters]).toStrictEqual([sql, [10]]);
+		}
+	});
+});
+
 describe('NQL physical write sources with default filters', () => {
 	const definition = schema(
 		{
@@ -111,13 +324,13 @@ describe('NQL physical write sources with default filters', () => {
 		const query =
 			orm.nql`insert into archive from posts where id >= ${1} limit ${3}`.dump();
 		expect(query).toMatchObject({
-			sql: 'INSERT INTO archive SELECT * FROM posts WHERE posts.score = $1 AND posts.id >= $2 LIMIT $3',
+			sql: 'INSERT INTO archive (id, score) SELECT posts.id AS id, posts.score AS score FROM posts WHERE posts.score = $1 AND posts.id >= $2 LIMIT $3',
 			parameters: [0, 1, 3],
 		});
 		const disjunction =
 			orm.nql`insert into archive from posts where id = ${1} or id = ${2} limit ${3}`.dump();
 		expect(disjunction).toMatchObject({
-			sql: 'INSERT INTO archive SELECT * FROM posts WHERE posts.score = $1 AND (posts.id = $2 OR posts.id = $3) LIMIT $4',
+			sql: 'INSERT INTO archive (id, score) SELECT posts.id AS id, posts.score AS score FROM posts WHERE posts.score = $1 AND (posts.id = $2 OR posts.id = $3) LIMIT $4',
 			parameters: [0, 1, 2, 3],
 		});
 	});
@@ -194,7 +407,7 @@ insert into kv_sink from r where key = ANY(${[uuid]})`.dump();
 				if (!('parameters' in table))
 					throw new Error('Expected a mutation dump');
 				expect([table.sql, table.parameters]).toStrictEqual([
-					`INSERT INTO kv_sink SELECT * FROM kv_source WHERE kv_source.key = ANY (CAST($1 AS ${tableCast}[]))`,
+					`INSERT INTO kv_sink (id, key) SELECT kv_source.id AS id, kv_source.key AS key FROM kv_source WHERE kv_source.key = ANY (CAST($1 AS ${tableCast}[]))`,
 					[[uuid]],
 				]);
 			}
@@ -260,6 +473,12 @@ insert into sink from picked where key not in (${[uuid]})`.dump(),
 		const dump = query.dump();
 		if (!('intent' in dump)) throw new Error('Expected a mutation dump');
 		expect(dump.intent).toStrictEqual(insert);
+		expect(query.dump()).toMatchObject({
+			intent: insert,
+			sql: dump.sql,
+			parameters: dump.parameters,
+		});
+		expect(query.toIntentIR()).toStrictEqual(insert);
 		const lowLevelInsert = adapter.compileInsertFrom(insert, options);
 		expect({
 			sql: lowLevelInsert.sql,
@@ -3333,14 +3552,19 @@ draft_posts | where id in (comments | select postId) | select id`.dump();
 	});
 
 	it('schema-scoped insert-from real table source stays schema-qualified', () => {
+		const { model } = schema({
+			posts: { id: 'integer', title: 'text' },
+			archivedPosts: { title: 'text', id: 'integer' },
+		});
 		const { sql } = boundBundleToSQL(
 			'insert into archivedPosts from posts',
-			mutationSchema.model,
+			model,
 			'tenant_bound',
 		);
 
-		expect(sql).toContain('insert into tenant_bound."archivedposts"');
-		expect(sql).toContain('from tenant_bound.posts');
+		expect(sql).toBe(
+			'insert into tenant_bound."archivedposts" (title, id) select tenant_bound.posts.title as title, tenant_bound.posts.id as id from tenant_bound.posts',
+		);
 	});
 
 	it('direct schema-scoped compileInsertFrom emits the sourceQuery CTE before using the bound source', () => {

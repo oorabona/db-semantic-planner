@@ -1940,6 +1940,62 @@ type NqlPolicyWrite = {
 	readonly offset: number;
 };
 
+function inferNqlInsertFromColumns(
+	intent: InsertFromIntent,
+	model: ModelIR,
+	bindingNames: BindingNameRegistry | undefined,
+): InsertFromIntent {
+	if (
+		intent.sourceQuery !== undefined ||
+		hasBindingName(bindingNames, intent.source) ||
+		(intent.columns !== undefined && intent.columns.length > 0)
+	) {
+		return intent;
+	}
+	if (intent.columns !== undefined) {
+		throw new InvalidOperationError('insert_from', 'empty target column list');
+	}
+
+	const target = model.getTable(intent.table);
+	const source = model.getTable(intent.source);
+	if (!target || !source) {
+		const role = target ? 'source' : 'target';
+		const name = target ? intent.source : intent.table;
+		throw new InvalidOperationError(
+			'insert_from',
+			`${role} '${name}' is missing from the model`,
+		);
+	}
+
+	const columns = target.columns.map(({ name }) => name);
+	const targetNames = new Set(columns);
+	const sourceNames = new Set(source.columns.map(({ name }) => name));
+	const sourceOnly = [...sourceNames].filter((name) => !targetNames.has(name));
+	const targetOnly = columns.filter((name) => !sourceNames.has(name));
+	if (sourceOnly.length > 0 || targetOnly.length > 0) {
+		const sides = [];
+		if (sourceOnly.length > 0)
+			sides.push(
+				`source-only columns in '${intent.source}': ${sourceOnly.map((name) => `'${name}'`).join(', ')}`,
+			);
+		if (targetOnly.length > 0)
+			sides.push(
+				`target-only columns in '${intent.table}': ${targetOnly.map((name) => `'${name}'`).join(', ')}`,
+			);
+		throw new InvalidOperationError(
+			'insert_from',
+			`${sides.join('; ')}. Use a binding with an explicit projection.`,
+		);
+	}
+	if (columns.length === 0) {
+		throw new InvalidOperationError(
+			'insert_from',
+			`source '${intent.source}' and target '${intent.table}' have no columns in the model`,
+		);
+	}
+	return { ...intent, columns };
+}
+
 function isNqlPolicyWrite(
 	mutation: CompiledNqlQuery['mutation'],
 	deps: AdapterCompilerDeps,
@@ -3709,9 +3765,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		// source policy after the existing validation and parameter budgets.
 		if (options?.defaultFilters)
 			options = { ...options, defaultFilters: undefined };
-		const mutation = bundle.mutation;
+		let mutation = bundle.mutation;
 		if (mutation === undefined) {
 			throw new Error('NQL bundle did not contain a mutation intent.');
+		}
+		if (mutation.type === 'insert_from') {
+			mutation = inferNqlInsertFromColumns(mutation, model, bindingNames);
 		}
 		const deps = this.buildCompileDeps(
 			options,

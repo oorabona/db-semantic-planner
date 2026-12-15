@@ -169,12 +169,22 @@ function compileInsertFrom(
 	fns: CompilerFns,
 	bindings?: Map<string, QueryIntent>,
 ): InsertFromIntent {
-	// Validate target table unconditionally
-	ctx.validator?.validateTable(insertFrom.table);
 	const sourceQuery = bindings?.get(insertFrom.source);
-	// Validate source table only when it is not already a bound/known reference
-	if (!sourceQuery) {
-		ctx.validator?.validateTable(insertFrom.source);
+	const validator = ctx.validator;
+	if (validator) {
+		if (sourceQuery) {
+			validator.validateTable(insertFrom.table);
+		} else {
+			const missingTarget = !validator.hasModelTable(insertFrom.table);
+			if (missingTarget || !validator.hasModelTable(insertFrom.source)) {
+				const role = missingTarget ? 'target' : 'source';
+				const name = missingTarget ? insertFrom.table : insertFrom.source;
+				throw new NqlSemanticException(
+					NqlErrorCodes.SEM_INSERT_FROM_TABLE_MISSING,
+					`${role} '${name}' is missing from the model`,
+				);
+			}
+		}
 	}
 	ctx.currentFromTable = insertFrom.source;
 
