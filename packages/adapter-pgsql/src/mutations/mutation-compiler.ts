@@ -41,6 +41,7 @@ import {
 	guardColumnArrayNulls,
 	isKnownNativeArrayType,
 } from '../column-array-null-guard.js';
+import { hasCustomPostgresSerializer } from '../compiled-parameter-capture.js';
 import {
 	inferPgArrayType,
 	parseRawExpression,
@@ -175,6 +176,8 @@ export interface MutationColumnAddress {
 
 export interface MutationColumnMetadata extends MutationColumnAddress {
 	readonly databaseType: string;
+	/** An unqualified array declaration without a physical scope cannot type a bind. */
+	readonly arrayValueTypeProven?: false;
 	readonly typeWitness?: {
 		readonly table: SqlIdentifier;
 		readonly column: SqlIdentifier;
@@ -236,6 +239,17 @@ export function mutationColumnType(
 		);
 	}
 	return typeof metadata === 'string' ? metadata : metadata?.databaseType;
+}
+
+/** Use only physically established types to cast direct array values. */
+export function mutationColumnValueType(
+	columnTypes: MutationColumnTypes | undefined,
+	physicalName: SqlIdentifier,
+): string | undefined {
+	const metadata = columnTypes?.[physicalName];
+	return typeof metadata === 'object' && metadata.arrayValueTypeProven === false
+		? undefined
+		: mutationColumnType(columnTypes, physicalName);
 }
 
 export function mutationColumnWitness(
@@ -386,7 +400,7 @@ export function compileInsert(
 		row.map((val, i) => {
 			const colName = columns[i];
 			const dbType = colName
-				? mutationColumnType(columnTypes, colName)
+				? mutationColumnValueType(columnTypes, colName)
 				: undefined;
 			return val === DEFAULT_INSERT_CELL
 				? { SetToDefault: {} }
@@ -533,7 +547,7 @@ export function compileUpdate(
 			value: assignmentToNode(
 				value,
 				state,
-				mutationColumnType(columnTypes, column),
+				mutationColumnValueType(columnTypes, column),
 				mutationColumnWitness(columnTypes, column),
 			),
 		}));
@@ -680,7 +694,7 @@ export function compileUnnestUpdateParts(
 			value: assignmentToNode(
 				value,
 				state,
-				mutationColumnType(columnTypes, column),
+				mutationColumnValueType(columnTypes, column),
 				mutationColumnWitness(columnTypes, column),
 			),
 		})),
@@ -1139,6 +1153,7 @@ export function valueToNode(
 	const paramRef: Node = { ParamRef: { number: state.paramIndex } };
 	if (
 		Array.isArray(boundValue) &&
+		!hasCustomPostgresSerializer(boundValue) &&
 		dbType !== undefined &&
 		isKnownNativeArrayType(dbType)
 	) {

@@ -210,7 +210,7 @@ describe('SC-06: mixed scalar + array SET', () => {
 			.dump();
 
 		expect(result.sql).toBe(
-			'UPDATE calls SET callee_id = t.callee_id,tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::calls).tags, $3)) SELECT $3) FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS callee_id) AS t WHERE calls.id = t.id',
+			'UPDATE calls SET callee_id = t.callee_id,tags = $3 FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS callee_id) AS t WHERE calls.id = t.id',
 		);
 		expect(result.parameters).toEqual([[10], [42], ['a', 'b']]);
 	});

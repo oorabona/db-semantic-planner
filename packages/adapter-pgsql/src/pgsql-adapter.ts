@@ -127,7 +127,12 @@ import {
 	guardTypedArrayValue,
 	isKnownNativeArrayType,
 } from './column-array-null-guard.js';
-import { captureParameter } from './compiled-parameter-capture.js';
+import {
+	captureParameter,
+	compiledCaptureFor,
+	detachedPublishedParameters,
+	rememberCompiledCapture,
+} from './compiled-parameter-capture.js';
 import {
 	bindReadTemplate,
 	type CapturedCompiler,
@@ -909,7 +914,9 @@ function cloneReplayableParameterValue(
 		if (Object.getPrototypeOf(value) !== Buffer.prototype)
 			throw new TypeError('custom Buffer is not replayable');
 		consumeReplayableParameterSnapshotBuffer(value, budget);
-		return Buffer.from(value);
+		const copy = Buffer.allocUnsafeSlow(value.length);
+		value.copy(copy);
+		return copy;
 	}
 
 	active.add(value);
@@ -1855,11 +1862,15 @@ function guardCompiledQuery<T>(
 	assertCompiledQuery(query);
 	const executing = context === 'execute' || context === 'stream';
 	if (!executing && !compiledParameters.has(query)) {
-		const seen = new WeakMap<object, unknown>();
-		compiledParameters.set(
-			query,
-			query.parameters.map((value) => captureParameter(value, seen)),
-		);
+		const captured = compiledCaptureFor(query);
+		if (captured !== undefined) compiledParameters.set(query, captured);
+		else {
+			const seen = new WeakMap<object, unknown>();
+			compiledParameters.set(
+				query,
+				query.parameters.map((value) => captureParameter(value, seen)),
+			);
+		}
 	}
 	const parameters = parametersForExecution(query);
 	const found = findNqlBindingRefMarker(
@@ -4152,26 +4163,32 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			compileNestedSelect: nestedSelectCompiler(options, deps),
 		} as CompilerContext;
 		const node = compileResolvedExpression(resolved, ctx, state);
+		// Keep PostgreSQL's implicit cast output name when the array guard adds
+		// a CASE around a top-level cast.
+		const projected =
+			expr.kind === 'cast' && 'CaseExpr' in node
+				? runtimeBindingCast(node, expr.typeName)
+				: node;
 		// The expression's alias (`.as()`, `.asExpr()`) names the result column.
 		const alias = (expr as { readonly as?: unknown }).as;
 		const ast = selectStmt({
 			targetList: [
 				{
 					ResTarget: {
-						val: node,
+						val: projected,
 						...(typeof alias === 'string' && alias !== '' && { name: alias }),
 					},
 				},
 			],
 		});
 		const sql = deparseQuoted(ast);
-		return guardCompiledQuery(
-			projectionlessCompiledQuery(
-				{ sql, parameters: state.parameters },
-				'fromless-select-expression',
-			),
-			'select expression',
+		const published = detachedPublishedParameters(state.parameters);
+		const compiled = projectionlessCompiledQuery<T>(
+			{ sql, parameters: published, parameterSources: state.parameters },
+			'fromless-select-expression',
 		);
+		rememberCompiledCapture(compiled, published);
+		return guardCompiledQuery(compiled, 'select expression');
 	}
 
 	/**

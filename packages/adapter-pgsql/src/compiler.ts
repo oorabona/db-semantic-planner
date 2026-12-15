@@ -64,7 +64,10 @@ import {
 	sourceClassifier,
 	tableBindingFor,
 } from './binding-registry.js';
-import { guardInferredArrayValue } from './column-array-null-guard.js';
+import {
+	commonKnownArrayType,
+	guardInferredArrayValue,
+} from './column-array-null-guard.js';
 import { compileCondition } from './condition-compiler.js';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
 import { deparseQuoted } from './deparse.js';
@@ -1927,8 +1930,8 @@ export class PlanCompiler {
 			...whenClauses.map((branch) => (branch as { result?: unknown }).result),
 			expr.else,
 		];
-		const nativeType = branchValues
-			.map((value) => {
+		const nativeType = commonKnownArrayType(
+			branchValues.map((value) => {
 				if (
 					!value ||
 					typeof value !== 'object' ||
@@ -1939,8 +1942,8 @@ export class PlanCompiler {
 				)
 					return undefined;
 				return expressionNativeArrayType(value.column, ctx);
-			})
-			.find((type) => type !== undefined);
+			}),
+		);
 		const guardedBranch = (node: Node): Node =>
 			nativeType !== undefined && 'ParamRef' in node
 				? guardInferredArrayValue(

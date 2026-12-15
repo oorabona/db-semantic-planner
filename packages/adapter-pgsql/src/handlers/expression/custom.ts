@@ -30,10 +30,12 @@ import {
 	typeCast,
 } from '../../ast-helpers.js';
 import {
+	commonKnownArrayType,
 	guardInferredArrayValue,
 	guardTypedArrayValue,
 	isKnownNativeArrayType,
 } from '../../column-array-null-guard.js';
+import { arrayAssignmentBaseType } from '../../db-type.js';
 import { createParamRef } from '../../param-ref.js';
 import { resolveVisibleRelationAlias } from '../../relation-alias.js';
 import { escapeDiagnosticText, validateIdentifier } from '../../validate.js';
@@ -176,12 +178,16 @@ export function compileExpressionIntent(
 						? expressionWholeRowRef(leftColumn.slice(0, -2), ctx, true)
 						: compileExpressionIntent(i.left, ctx, state);
 			const rightNode = compileExpressionIntent(i.right, ctx, state);
-			const nativeType =
-				i.left.kind === 'ref'
-					? expressionNativeArrayType(i.left.column, ctx)
-					: i.right.kind === 'ref'
-						? expressionNativeArrayType(i.right.column, ctx)
+			const operandType = (operand: ExpressionIntent) =>
+				operand.kind === 'ref'
+					? expressionNativeArrayType(operand.column, ctx)
+					: operand.kind === 'cast' && isKnownNativeArrayType(operand.typeName)
+						? arrayAssignmentBaseType(operand.typeName)
 						: undefined;
+			const nativeType = commonKnownArrayType([
+				operandType(i.left),
+				operandType(i.right),
+			]);
 			const guardOperand = (node: Node): Node =>
 				nativeType !== undefined && 'ParamRef' in node
 					? guardInferredArrayValue(
@@ -365,13 +371,13 @@ export function compileExpressionIntent(
 			const elements = ae.elements.map((el) =>
 				compileExpressionIntent(el, ctx, state),
 			);
-			const nativeType = ae.elements
-				.map((element) =>
+			const nativeType = commonKnownArrayType(
+				ae.elements.map((element) =>
 					element.kind === 'cast' && isKnownNativeArrayType(element.typeName)
 						? element.typeName
 						: undefined,
-				)
-				.find((type) => type !== undefined);
+				),
+			);
 			if (nativeType !== undefined) {
 				for (let index = 0; index < elements.length; index++) {
 					const node = elements[index]!;
@@ -444,11 +450,11 @@ export function compileExpressionIntent(
 			if (!caseIntent.when || caseIntent.when.length === 0) {
 				throw new Error('CASE expression requires at least one WHEN clause');
 			}
-			const nativeType = [
-				...caseIntent.when.map((branch) => branch.result),
-				caseIntent.else,
-			]
-				.map((value) => {
+			const nativeType = commonKnownArrayType(
+				[
+					...caseIntent.when.map((branch) => branch.result),
+					caseIntent.else,
+				].map((value) => {
 					if (
 						!value ||
 						typeof value !== 'object' ||
@@ -459,8 +465,8 @@ export function compileExpressionIntent(
 					)
 						return undefined;
 					return expressionNativeArrayType(value.column, ctx);
-				})
-				.find((type) => type !== undefined);
+				}),
+			);
 			const guardedBranch = (node: Node): Node =>
 				nativeType !== undefined && 'ParamRef' in node
 					? guardInferredArrayValue(

@@ -17,6 +17,61 @@ const COMPILED_QUERY_ASSERTION_MESSAGE =
 
 const compiledQueryRegistry = new WeakSet<object>();
 const rebuildRefusals = new WeakMap<CompiledQuery, string>();
+const parameterSources = new WeakMap<CompiledQuery, readonly unknown[]>();
+const objectSourceTokens = new WeakMap<object, object>();
+
+function sourceToken(value: unknown): unknown {
+	if (
+		value === null ||
+		(typeof value !== 'object' && typeof value !== 'function')
+	)
+		return value;
+	let token = objectSourceTokens.get(value);
+	if (token === undefined) {
+		token = {};
+		objectSourceTokens.set(value, token);
+	}
+	return token;
+}
+
+/** Compare bind positions without retaining mutable caller values. */
+export function compiledParameterHasSource(
+	query: CompiledQuery,
+	index: number,
+	value: unknown,
+): boolean {
+	const sources = parameterSources.get(query);
+	return sources === undefined
+		? Object.is(query.parameters[index], value)
+		: Object.is(sources[index], sourceToken(value));
+}
+
+/** Compare two compiled binds whose public parameter copies are detached. */
+export function compiledParametersHaveSameSources(
+	left: CompiledQuery,
+	right: CompiledQuery,
+	index: number,
+): boolean {
+	const leftSources = parameterSources.get(left);
+	const rightSources = parameterSources.get(right);
+	return leftSources !== undefined && rightSources !== undefined
+		? Object.is(leftSources[index], rightSources[index])
+		: Object.is(left.parameters[index], right.parameters[index]);
+}
+
+function recordParameterSources(
+	query: CompiledQuery,
+	fields: {
+		parameters: readonly unknown[];
+		parameterSources?: readonly unknown[];
+	},
+): void {
+	if (fields.parameterSources !== undefined) {
+		if (fields.parameterSources.length !== fields.parameters.length)
+			throw new Error('parameterSources length must match parameters length');
+		parameterSources.set(query, fields.parameterSources.map(sourceToken));
+	}
+}
 
 /** Record an adapter execution restriction for a query with private state. */
 export function preventCompiledQueryRebuild(
@@ -30,6 +85,8 @@ export function preventCompiledQueryRebuild(
 export function compiledQueryFromProjection<T>(fields: {
 	sql: string;
 	parameters: readonly unknown[];
+	/** Original bind identities, recorded privately when parameters are published as copies. */
+	parameterSources?: readonly unknown[];
 	columnMetadata: ReadonlyMap<string, CompiledColumnMetadata>;
 	outputKeyMap?: ReadonlyMap<string, string>;
 	/** Required for hydratable includes: carries adapter-resolved includePayloads.
@@ -49,6 +106,7 @@ export function compiledQueryFromProjection<T>(fields: {
 			: {}),
 	});
 	compiledQueryRegistry.add(query);
+	recordParameterSources(query as CompiledQuery<T>, fields);
 	return query as CompiledQuery<T>;
 }
 
@@ -57,7 +115,11 @@ export function compiledQueryFromProjection<T>(fields: {
  * columnMetadata because no projection-derived read provenance exists.
  */
 export function projectionlessCompiledQuery<T>(
-	fields: { sql: string; parameters: readonly unknown[] },
+	fields: {
+		sql: string;
+		parameters: readonly unknown[];
+		parameterSources?: readonly unknown[];
+	},
 	reason: string,
 ): CompiledQuery<T> {
 	if (reason.trim().length === 0) {
@@ -68,6 +130,7 @@ export function projectionlessCompiledQuery<T>(
 		parameters: Object.freeze([...fields.parameters]),
 	});
 	compiledQueryRegistry.add(query);
+	recordParameterSources(query as CompiledQuery<T>, fields);
 	return query as CompiledQuery<T>;
 }
 

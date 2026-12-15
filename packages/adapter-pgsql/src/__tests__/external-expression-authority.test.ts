@@ -65,7 +65,7 @@ describe('external expression authority', () => {
 		});
 	}
 	it.each(['object', 'cyclic'] as const)(
-		'binds an opaque %s LAG default',
+		'publishes a detached opaque %s LAG default',
 		(shape) => {
 			const payload: {
 				field: string;
@@ -106,7 +106,7 @@ describe('external expression authority', () => {
 				'SELECT lag(users.id, $1, $2) OVER (ORDER BY users.id ASC) AS previous FROM users',
 			);
 			expect(compiled.parameters).toEqual([1, payload]);
-			expect(compiled.parameters[1]).toBe(payload);
+			expect(Object.is(compiled.parameters[1], payload)).toBe(false);
 		},
 	);
 	it('preserves main refusal of cyclic non-payload projection metadata', () => {

@@ -7,7 +7,10 @@
  */
 
 import type { CoalesceExpr, Node } from '@pgsql/types';
-import { guardInferredArrayValue } from '../../column-array-null-guard.js';
+import {
+	commonKnownArrayType,
+	guardInferredArrayValue,
+} from '../../column-array-null-guard.js';
 import { unwrapParamIntent } from '../../param-intent.js';
 import type {
 	CompilerContext,
@@ -91,8 +94,8 @@ export const coalesceHandler: ExpressionHandler = {
 		if (defaultValue !== undefined) {
 			argNodes.push(buildValueNode(defaultValue, ctx, state));
 		}
-		const nativeType = [column, ...(args ?? []), defaultValue]
-			.map((value) => {
+		const nativeType = commonKnownArrayType(
+			[column, ...(args ?? []), defaultValue].map((value) => {
 				const name =
 					typeof value === 'string'
 						? value
@@ -105,8 +108,8 @@ export const coalesceHandler: ExpressionHandler = {
 				return name === undefined
 					? undefined
 					: expressionNativeArrayType(name, ctx);
-			})
-			.find((type) => type !== undefined);
+			}),
+		);
 		if (nativeType !== undefined) {
 			for (let index = 0; index < argNodes.length; index++) {
 				const node = argNodes[index]!;

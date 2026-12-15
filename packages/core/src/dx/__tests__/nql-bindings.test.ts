@@ -2107,7 +2107,7 @@ posts | where profile in (touched) | select profile`.all();
 		]);
 	});
 
-	it('isolates plain mutation RETURNING snapshots while preserving custom scalar instances', async () => {
+	it('isolates plain mutation RETURNING snapshots while preserving custom scalar conversion', async () => {
 		class V extends Array<number> {
 			constructor(values: readonly number[]) {
 				super();
@@ -2176,12 +2176,12 @@ touched | select profile, embedding, embedding2`.all();
 		expect(parameters[0]).toBe(
 			'{"status":"original","details":{"archived":false}}',
 		);
-		expect(parameters[1]).toBe(returnedEmbedding);
 		expect(parameters[1]).toBeInstanceOf(CustomVectorScalar);
 		expect((parameters[1] as CustomVectorScalar).toPostgres()).toBe(
 			'[0.1,0.2,0.3]',
 		);
-		expect(parameters[2]).toBe(returnedEmbedding2);
+		expect(parameters[2]).toStrictEqual(returnedEmbedding2);
+		expect(Object.is(parameters[2], returnedEmbedding2)).toBe(false);
 		expect(parameters[2]).toBeInstanceOf(V);
 		expect(Object.getPrototypeOf(parameters[2])).toBe(V.prototype);
 		expect(Object.getPrototypeOf(parameters[2])).not.toBe(Array.prototype);

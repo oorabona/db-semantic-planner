@@ -8,6 +8,10 @@ import type {
 	PlanReport,
 	QueryIntent,
 } from '@dbsp/types';
+import {
+	compiledParameterHasSource,
+	compiledParametersHaveSameSources,
+} from '@dbsp/types/adapter-sdk';
 import type { ModelIR } from '../model-ir.js';
 import { makeReadTemplate, type ReadShape } from './compile-cache-key.js';
 import {
@@ -185,8 +189,8 @@ function mismatch(
 	if (actual.sql !== expected.sql) return 'sql';
 	if (actual.parameters.length !== expected.parameters.length)
 		return 'parameters.length';
-	for (const [index, value] of actual.parameters.entries()) {
-		if (!Object.is(value, expected.parameters[index]))
+	for (const index of actual.parameters.keys()) {
+		if (!compiledParametersHaveSameSources(actual, expected, index))
 			return `parameters[${index}]`;
 	}
 	return metadataDifference(actual, expected);
@@ -224,7 +228,7 @@ function detach(
 				offset < 0 ||
 				offset >= query.parameters.length ||
 				seen.has(offset) ||
-				!Object.is(fresh.query.parameters[offset], values[slot])
+				!compiledParameterHasSource(fresh.query, offset, values[slot])
 			)
 				return;
 			seen.add(offset);

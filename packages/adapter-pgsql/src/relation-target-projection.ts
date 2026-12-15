@@ -100,6 +100,7 @@ export function queryScopeForBindingProjections(
 	relationTargetProjections?: RelationTargetProjectionRegistry,
 ): QueryScope | undefined {
 	if (bindingNames === undefined) return undefined;
+	const earlier = new Map<string, RelationBindingOutput>();
 	return queryScope(
 		[...bindingNames].map((name) => {
 			const qualifier = queryLocal(name);
@@ -119,9 +120,22 @@ export function queryScopeForBindingProjections(
 				envelope.projection.outputs.size > 0
 					? new Map<SqlIdentifier, RelationBindingOutput>(
 							[...envelope.projection.outputs.values()].map((output, index) => {
-								const nativeArrayType = castNativeArrayType(
-									alignedTargets?.[index]?.ResTarget?.val,
-								);
+								const target = alignedTargets?.[index]?.ResTarget?.val;
+								const fields = (
+									target as
+										| {
+												ColumnRef?: {
+													fields?: { String?: { sval?: string } }[];
+												};
+										  }
+										| undefined
+								)?.ColumnRef?.fields?.map((field) => field.String?.sval);
+								const inherited =
+									fields?.length === 2 && fields[0] && fields[1]
+										? earlier.get(`${fields[0]}.${fields[1]}`)?.nativeArrayType
+										: undefined;
+								const nativeArrayType =
+									castNativeArrayType(target) ?? inherited;
 								return [
 									queryLocal(output.outputKey),
 									{
@@ -136,6 +150,9 @@ export function queryScopeForBindingProjections(
 							}),
 						)
 					: undefined;
+			if (outputs)
+				for (const [key, output] of outputs)
+					earlier.set(`${name}.${identifierText(key)}`, output);
 			return relationBinding({
 				qualifier,
 				kind: 'cte-bind',

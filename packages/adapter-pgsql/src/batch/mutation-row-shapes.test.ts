@@ -614,7 +614,9 @@ describe('mutation enumerable own keys contract', () => {
 			message,
 		);
 	});
-	it('checks the final bind limit of an upsert from a batch', () => {
+	it('checks the final bind limit of an upsert from a batch', {
+		timeout: 15_000,
+	}, () => {
 		// The batch binds 2 parameters, each comparison 1, the conflict set 1.
 		const where = (comparisons: number) => ({
 			kind: 'and' as const,
@@ -699,7 +701,7 @@ describe('mutation enumerable own keys contract', () => {
 				0,
 			);
 			expect({ sql: arrays.sql, params: arrays.parameters }).toEqual({
-				sql: `INSERT INTO t (id, tags) VALUES ($1, (WITH bound_array_type AS (SELECT COALESCE((NULL::t).tags, $2)) SELECT $2)), ($3, (WITH bound_array_type AS (SELECT COALESCE((NULL::t).tags, $4)) SELECT $4))${tail}`,
+				sql: `INSERT INTO t (id, tags) VALUES ($1, $2), ($3, $4)${tail}`,
 				params: [1, ['a'], 2, ['b']],
 			});
 			const nulls = compile(

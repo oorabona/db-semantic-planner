@@ -25,7 +25,7 @@ import {
 	relationBindingFor,
 } from '../binding-registry.js';
 import { isKnownNativeArrayType } from '../column-array-null-guard.js';
-import { batchTransportType, renderColumnDbType } from '../db-type.js';
+import { arrayAssignmentBaseType, renderColumnDbType } from '../db-type.js';
 import type { DeclaredNameResolver } from '../declared-name-resolver.js';
 import type {
 	AliasColumnAuthority,
@@ -183,10 +183,15 @@ export function expressionNativeArrayType(
 	column: string,
 	ctx: ExpressionCompilerContext,
 ): string | undefined {
-	const binding = currentExpressionBinding(ctx);
+	const dot = column.indexOf('.');
+	const binding =
+		dot < 0
+			? currentExpressionBinding(ctx)
+			: expressionRelationBinding(column.slice(0, dot), ctx);
+	const nameInBinding = dot < 0 ? column : column.slice(dot + 1);
 	const output =
-		binding.outputs?.get(queryLocal(column)) ??
-		binding.outputsByLogicalKey?.get(column);
+		binding.outputs?.get(queryLocal(nameInBinding)) ??
+		binding.outputsByLogicalKey?.get(nameInBinding);
 	if (output?.nativeArrayType !== undefined) return output.nativeArrayType;
 	const source = output?.source;
 	const table =
@@ -195,14 +200,16 @@ export function expressionNativeArrayType(
 			: binding.kind === 'declared-table'
 				? binding.logicalTable
 				: undefined;
-	const name = source?.kind === 'modelColumn' ? source.column : column;
+	const name = source?.kind === 'modelColumn' ? source.column : nameInBinding;
 	const metadata =
 		table === undefined
 			? undefined
 			: ctx.model?.getTable(table)?.columns.find((item) => item.name === name);
 	if (metadata?.originalDbType === undefined) return undefined;
 	const type = renderColumnDbType(metadata, ctx.schema);
-	return isKnownNativeArrayType(type) ? batchTransportType(type) : undefined;
+	return isKnownNativeArrayType(type)
+		? arrayAssignmentBaseType(type)
+		: undefined;
 }
 
 /**

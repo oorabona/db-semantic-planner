@@ -707,7 +707,8 @@ describe('filter operands and object filters (ADR 0011 delivery 2)', () => {
 		expect(byDate.sql).toBe(
 			'SELECT posts.id FROM posts WHERE posts.title = $1',
 		);
-		expect(byDate.params[0]).toBe(day);
+		expect(byDate.params[0]).toStrictEqual(day);
+		expect(Object.is(byDate.params[0], day)).toBe(false);
 		expect(sqlOf(where(eq('data', [1, 2])))).toEqual([
 			'SELECT posts.id FROM posts WHERE posts.data = $1',
 			[[1, 2]],
@@ -1580,7 +1581,8 @@ describe('subquery fields and selectExpression leaves (ADR 0011 delivery 6)', ()
 		const d = new Date('2024-01-01T00:00:00Z');
 		const dated = sel(d);
 		expect(dated[0]).toBe('SELECT $1');
-		expect((dated[1] as unknown[])[0]).toBe(d);
+		expect((dated[1] as unknown[])[0]).toStrictEqual(d);
+		expect(Object.is((dated[1] as unknown[])[0], d)).toBe(false);
 		expect(sel(subquery('posts').count())).toEqual([
 			'SELECT (SELECT count(*) FROM posts)',
 			[],

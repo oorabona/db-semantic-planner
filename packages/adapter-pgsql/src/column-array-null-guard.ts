@@ -14,12 +14,14 @@ import {
 	sqlRangeVar,
 	sqlResTarget,
 	stringConstNode,
-	stringNode,
 	typeCast,
 } from './ast-helpers.js';
-import { capturedGuardArray } from './compiled-parameter-capture.js';
 import {
-	batchTransportType,
+	capturedGuardArray,
+	hasCustomPostgresSerializer,
+} from './compiled-parameter-capture.js';
+import {
+	arrayAssignmentBaseType,
 	canonicalDbTypeParts,
 	normalizeIdentifierForComparison,
 	splitDbType,
@@ -108,11 +110,9 @@ function decodedArray(cast: Node): Node {
 		const name = typeName?.names?.[0];
 		if (arg && name && 'String' in name && name.String.sval !== undefined) {
 			const type = canonicalDbTypeParts(name.String.sval, 'cast');
-			// Decode through the unbounded base type before the projection cast
-			// applies a width modifier to the result.
+			// INTERVAL also accepts a field range without parentheses.
 			if (type.modifier !== undefined || type.base.startsWith('interval ')) {
-				const transport = batchTransportType(name.String.sval);
-				return transport === name.String.sval ? cast : typeCast(arg, transport);
+				return arg;
 			}
 		}
 	}
@@ -120,41 +120,31 @@ function decodedArray(cast: Node): Node {
 }
 
 function corruptedBitmapCell(array: Node, mask: string, rank: number): Node {
-	const from: Node = {
-		RangeFunction: {
-			functions: [
-				{ List: { items: [funcCall(['pg_catalog', 'unnest'], [array])] } },
-			],
-			ordinality: true,
-			alias: {
-				aliasname: 'bound_cells',
-				colnames: [stringNode(value), stringNode(position)],
-			},
+	const cells: Node = {
+		RangeSubselect: {
+			subquery: selectStmt({
+				targetList: [
+					sqlResTarget(funcCall(['pg_catalog', 'unnest'], [array]), value),
+					sqlResTarget(
+						rank === 1
+							? funcCall(
+									['pg_catalog', 'generate_subscripts'],
+									[array, integerNode(1)],
+								)
+							: funcCall(
+									['pg_catalog', 'generate_series'],
+									[
+										integerNode(1),
+										funcCall(['pg_catalog', 'cardinality'], [array]),
+									],
+								),
+						position,
+					),
+				],
+			}),
+			alias: { aliasname: 'bound_cells' },
 		},
 	};
-	const cells: Node =
-		rank === 1
-			? {
-					RangeSubselect: {
-						subquery: selectStmt({
-							targetList: [
-								sqlResTarget(
-									funcCall(['pg_catalog', 'unnest'], [array]),
-									value,
-								),
-								sqlResTarget(
-									funcCall(
-										['pg_catalog', 'generate_subscripts'],
-										[array, integerNode(1)],
-									),
-									position,
-								),
-							],
-						}),
-						alias: { aliasname: 'bound_cells' },
-					},
-				}
-			: from;
 	const intended = funcCall(
 		['pg_catalog', 'get_bit'],
 		[
@@ -272,6 +262,7 @@ export function guardColumnArrayNulls(
 	const guards: Node[] = [];
 	let label: string | undefined;
 	for (const [index, values] of arrays.entries()) {
+		if (hasCustomPostgresSerializer(values as object)) continue;
 		const positions = nullPositions(capturedGuardArray(values as unknown[]));
 		if (positions === undefined) continue;
 		label ??= describe();
@@ -292,6 +283,20 @@ export function isKnownNativeArrayType(type: string): boolean {
 	);
 }
 
+/** A sibling gives a bind type only when every known array type agrees. */
+export function commonKnownArrayType(
+	types: readonly (string | undefined)[],
+): string | undefined {
+	const known = types.filter(
+		(type): type is string =>
+			type !== undefined && isKnownNativeArrayType(type),
+	);
+	const first = known[0];
+	return first !== undefined && known.every((type) => type === first)
+		? first
+		: undefined;
+}
+
 /** Keep the existing typed value while checking its bound null leaves. */
 export function guardTypedArrayValue(
 	value: unknown,
@@ -299,7 +304,16 @@ export function guardTypedArrayValue(
 	label: string,
 ): Node {
 	if (!Array.isArray(value)) return cast;
-	const check = guardColumnArrayNulls([value], [cast], () => label);
+	let checkCast = cast;
+	if ('TypeCast' in cast) {
+		const { typeName, arg } = cast.TypeCast;
+		const name = typeName?.names?.[0];
+		if (arg && name && 'String' in name && name.String.sval !== undefined) {
+			const baseType = arrayAssignmentBaseType(name.String.sval);
+			if (baseType !== name.String.sval) checkCast = typeCast(arg, baseType);
+		}
+	}
+	const check = guardColumnArrayNulls([value], [checkCast], () => label);
 	if (check === undefined) return cast;
 	return {
 		CaseExpr: {
@@ -316,7 +330,7 @@ export function guardInferredArrayValue(
 	type: string,
 	label: string,
 ): Node {
-	if (!Array.isArray(value)) return param;
+	if (!Array.isArray(value) || hasCustomPostgresSerializer(value)) return param;
 	const typed = typeCast(param, type);
 	const check = guardColumnArrayNulls([value], [typed], () => label);
 	if (check === undefined) return param;

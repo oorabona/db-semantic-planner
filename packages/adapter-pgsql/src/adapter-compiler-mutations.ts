@@ -62,7 +62,10 @@ import {
 	sourceClassifier,
 	withBindingName,
 } from './binding-registry.js';
-import { batchMutationLabel } from './column-array-null-guard.js';
+import {
+	batchMutationLabel,
+	isKnownNativeArrayType,
+} from './column-array-null-guard.js';
 import { buildCustomFnFilter, renumberParamRefsInAst } from './compiler.js';
 import {
 	inferPgArrayType,
@@ -72,6 +75,7 @@ import {
 	validateBatchCardinality,
 } from './compiler-utils.js';
 import {
+	arrayAssignmentBaseType,
 	batchTransportType,
 	canonicalDbTypeParts,
 	dbTypeCastTarget,
@@ -455,7 +459,7 @@ function getColumnTypes(
 						)
 					: columnIR.type;
 			const transportType = splitDbType(renderedType).isArray
-				? batchTransportType(renderedType)
+				? arrayAssignmentBaseType(renderedType)
 				: dbTypeCastTarget(renderedType);
 			const castTarget =
 				columnIR.originalDbTypeSchema === 'pg_catalog' &&
@@ -475,12 +479,19 @@ function getColumnTypes(
 			// in that same SQL namespace after looking up the logical model column.
 			const physicalName = declaredMutationColumn(deps, tableName, col);
 			const arrayBase = insertArrayBase(authored, castTarget, columnIR.type);
+			const unprovenArrayType =
+				isKnownNativeArrayType(castTarget) &&
+				targetSchema === undefined &&
+				columnIR.originalDbTypeSchema === undefined &&
+				splitQualifiedIdentifier(splitDbType(renderedType).base) === null;
 			result[physicalName] = {
 				logicalTable: tableName,
 				logicalColumn: col,
 				physicalName,
 				databaseType: castTarget,
+				...(unprovenArrayType && { arrayValueTypeProven: false }),
 				...(authored !== undefined &&
+					targetSchema !== undefined &&
 					columnIR.originalDbTypeSchema === undefined &&
 					splitDbType(authored).isArray &&
 					splitQualifiedIdentifier(splitDbType(authored).base) === null &&

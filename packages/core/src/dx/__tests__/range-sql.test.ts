@@ -146,7 +146,8 @@ describe('range helper leaves and range values (ADR 0011 delivery 6)', () => {
 			.where(rangeOverlaps('period', [d, '2024-02-01']))
 			.dump();
 		expect(dated.sql).toBe(where('posts.period && daterange($1, $2)'));
-		expect(dated.params[0]).toBe(d);
+		expect(dated.params[0]).toStrictEqual(d);
+		expect(Object.is(dated.params[0], d)).toBe(false);
 		expect(dated.params[1]).toBe('2024-02-01');
 	});
 
@@ -208,7 +209,8 @@ describe('range helper leaves and range values (ADR 0011 delivery 6)', () => {
 			.dump();
 		expect(dated.sql).toBe(where("posts.period && daterange($1, $2, '[)')"));
 		expect(dated.params).toEqual([d, null]);
-		expect(dated.params[0]).toBe(d);
+		expect(dated.params[0]).toStrictEqual(d);
+		expect(Object.is(dated.params[0], d)).toBe(false);
 		expect(
 			out(
 				q()
@@ -476,7 +478,8 @@ describe('range helper leaves and range values (ADR 0011 delivery 6)', () => {
 			.where(rangeContains('period', param(d)))
 			.dump();
 		expect(dated.sql).toBe(where('posts.period @> CAST($1 AS date)'));
-		expect(dated.params[0]).toBe(d);
+		expect(dated.params[0]).toStrictEqual(d);
+		expect(Object.is(dated.params[0], d)).toBe(false);
 		expect(
 			out(
 				q()

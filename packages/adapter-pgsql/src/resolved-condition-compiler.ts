@@ -33,6 +33,7 @@ import {
 	sourceBindingFor,
 } from './binding-registry.js';
 import {
+	commonKnownArrayType,
 	guardInferredArrayValue,
 	guardTypedArrayValue,
 	isKnownNativeArrayType,
@@ -40,6 +41,7 @@ import {
 import { recordTemplateParameter } from './compiler-template.js';
 import { mapModelIRTypeToPgBase } from './compiler-utils.js';
 import {
+	arrayAssignmentBaseType,
 	dbTypeCastTarget,
 	isPgBuiltInTypeName,
 	renderColumnDbType,
@@ -262,14 +264,26 @@ function columnType(
 		if (sourced?.originalDbType) {
 			const type = renderColumnDbType(sourced, ctx.schema).trim();
 			validateDbType(type);
-			if (isKnownNativeArrayType(type)) return dbTypeCastTarget(type);
+			if (isKnownNativeArrayType(type)) return arrayAssignmentBaseType(type);
 		}
 	}
 	const col = metadata(operand, ctx, state);
 	if (!col?.originalDbType) return undefined;
 	const type = renderColumnDbType(col, ctx.schema).trim();
 	validateDbType(type);
-	return dbTypeCastTarget(type);
+	return isKnownNativeArrayType(type)
+		? arrayAssignmentBaseType(type)
+		: dbTypeCastTarget(type);
+}
+
+function resolvedKnownArrayType(
+	expr: ResolvedExpression,
+	ctx: CompilerContext,
+	state: CompilerState,
+): string | undefined {
+	if (expr.kind === 'cast')
+		return isKnownNativeArrayType(expr.typeName) ? expr.typeName : undefined;
+	return expr.kind === 'ref' ? columnType(expr.operand, ctx, state) : undefined;
 }
 const BUILT_IN_RANGE_TYPES = new Set([
 	'int4range',
@@ -441,6 +455,7 @@ function comparison(
 	ctx: CompilerContext,
 	state: CompilerState,
 	operand?: ResolvedLeftOperand,
+	arrayType?: string,
 ): Node {
 	if (right.kind === 'parameter' && 'bound' in right && !right.bound) {
 		const nullResult = compileLiteralNullComparison(
@@ -456,7 +471,17 @@ function comparison(
 			rhs(right, ctx, state, operand),
 			operator === 'ilike',
 		);
-	return compileComparison(op(operator), left, rhs(right, ctx, state, operand));
+	const rightNode = rhs(right, ctx, state, operand);
+	return compileComparison(
+		op(operator),
+		left,
+		arrayType !== undefined &&
+			right.kind === 'parameter' &&
+			Array.isArray(right.value) &&
+			'ParamRef' in rightNode
+			? guardInferredArrayValue(right.value, rightNode, arrayType, 'comparison')
+			: rightNode,
+	);
 }
 function from(range: ResolvedRange, ctx: CompilerContext): Node {
 	const local = sourceBindingFor(ctx.scope, queryLocal(range.table));
@@ -620,13 +645,13 @@ function compileResolvedExpressionUnchecked(
 			return { ColumnRef: { fields: [{ A_Star: {} }] } };
 		case 'array': {
 			const elements = expr.elements.map(compile);
-			const type = expr.elements
-				.map((element) =>
+			const type = commonKnownArrayType(
+				expr.elements.map((element) =>
 					element.kind === 'cast' && isKnownNativeArrayType(element.typeName)
 						? element.typeName
 						: undefined,
-				)
-				.find((candidate) => candidate !== undefined);
+				),
+			);
 			return {
 				A_ArrayExpr: {
 					elements:
@@ -701,13 +726,11 @@ function compileResolvedExpressionUnchecked(
 					expr.syntax === 'unary' ? { allowWords: ['NOT'] } : undefined,
 				);
 			const nodes = expr.operands.map(compile);
-			const nativeType = expr.operands
-				.map((operand) =>
-					operand.kind === 'ref'
-						? columnType(operand.operand, ctx, state)
-						: undefined,
-				)
-				.find((type) => type !== undefined && isKnownNativeArrayType(type));
+			const nativeType = commonKnownArrayType(
+				expr.operands.map((operand) =>
+					resolvedKnownArrayType(operand, ctx, state),
+				),
+			);
 			if (nativeType !== undefined) {
 				for (let index = 0; index < nodes.length; index++) {
 					const node = nodes[index]!;
@@ -735,15 +758,9 @@ function compileResolvedExpressionUnchecked(
 			const args = expr.args.map(compile);
 			const nativeType =
 				expr.name.toLowerCase() === 'coalesce'
-					? expr.args
-							.map((arg) =>
-								arg.kind === 'ref'
-									? columnType(arg.operand, ctx, state)
-									: undefined,
-							)
-							.find(
-								(type) => type !== undefined && isKnownNativeArrayType(type),
-							)
+					? commonKnownArrayType(
+							expr.args.map((arg) => resolvedKnownArrayType(arg, ctx, state)),
+						)
 					: undefined;
 			if (nativeType !== undefined) {
 				for (let index = 0; index < args.length; index++) {
@@ -781,16 +798,14 @@ function compileResolvedExpressionUnchecked(
 			if (!expr.branches.length)
 				throw new Error('CASE expression requires at least one WHEN clause');
 			{
-				const nativeType = [
-					...expr.branches.map((branch) => branch.result),
-					expr.fallback,
-				]
-					.map((value) =>
-						value?.kind === 'ref'
-							? columnType(value.operand, ctx, state)
-							: undefined,
-					)
-					.find((type) => type !== undefined && isKnownNativeArrayType(type));
+				const nativeType = commonKnownArrayType(
+					[...expr.branches.map((branch) => branch.result), expr.fallback].map(
+						(value) =>
+							value === undefined
+								? undefined
+								: resolvedKnownArrayType(value, ctx, state),
+					),
+				);
 				const guardBranch = (value: ResolvedExpression): Node => {
 					const node = compile(value);
 					return nativeType !== undefined && 'ParamRef' in node
@@ -1073,6 +1088,13 @@ function compileResolvedConditionUnchecked(
 			);
 		case 'expression': {
 			if (tree.comparison) assertComparisonOperator(tree.comparison.operator);
+			const arrayType =
+				tree.expression.kind === 'cast' &&
+				isKnownNativeArrayType(tree.expression.typeName)
+					? arrayAssignmentBaseType(tree.expression.typeName)
+					: tree.expression.kind === 'ref'
+						? columnType(tree.expression.operand, ctx, state)
+						: undefined;
 			const left = compileResolvedExpressionUnchecked(
 				tree.expression,
 				ctx,
@@ -1085,6 +1107,8 @@ function compileResolvedConditionUnchecked(
 						tree.comparison.right,
 						ctx,
 						state,
+						undefined,
+						arrayType,
 					)
 				: left;
 		}

@@ -117,6 +117,19 @@ const db = schema({
 describe('known native array parameters (#1338)', () => {
 	// The public row type remains scalar; these tests exercise explicit database array types.
 	const nativeArray = (value: unknown[]): string => value as unknown as string;
+	it('keeps the NQL ARRAY constructor syntax bound tracked in #1398', () => {
+		const result = compileNql(
+			'array_parameter_1338 | select ARRAY[tags,tags] as nested',
+			arraySchema.model,
+		);
+		expect(result.success).toBe(false);
+		expect(result.ast).toBeUndefined();
+		expect(result.errors).toMatchObject([
+			{ code: 'ERR-PARSE-001' },
+			{ code: 'ERR-PARSE-001' },
+			{ code: 'ERR-PARSE-001' },
+		]);
+	});
 	it.each(['force_generic_plan', 'force_custom_plan'] as const)(
 		'keeps physical text array authority under a shadowing search path with %s',
 		async (plan) => {
@@ -174,6 +187,62 @@ describe('known native array parameters (#1338)', () => {
 			} finally {
 				await client.query(
 					`RESET array_nulls; RESET plan_cache_mode; RESET search_path; DROP SCHEMA IF EXISTS ${physical} CASCADE; DROP SCHEMA IF EXISTS ${shadow} CASCADE`,
+				);
+				client.release();
+			}
+		},
+	);
+
+	it.each(['force_generic_plan', 'force_custom_plan'] as const)(
+		'keeps unqualified assignment behavior when a row type is shadowed with %s',
+		async (plan) => {
+			const client = await (await getTestPool()).connect();
+			const suffix = plan === 'force_generic_plan' ? 'generic' : 'custom';
+			const typeSchema = `array_guard_1338_type_${suffix}`;
+			const tableSchema = `array_guard_1338_table_${suffix}`;
+			try {
+				await client.query(
+					`CREATE SCHEMA ${typeSchema}; CREATE SCHEMA ${tableSchema}; CREATE DOMAIN ${typeSchema}.items AS text; CREATE TABLE ${tableSchema}.items (id integer PRIMARY KEY, tags text[]); INSERT INTO ${tableSchema}.items VALUES (1, ARRAY['old','keep']); SET search_path TO ${typeSchema}, ${tableSchema}, pg_catalog`,
+				);
+				await client.query(`SET plan_cache_mode = ${plan}`);
+				const model = schema({
+					items: {
+						id: { type: 'integer', primaryKey: true },
+						tags: { type: 'text', dbType: 'text[]' },
+					},
+				});
+				const db = createOrm({
+					schema: model,
+					adapter: createPgAdapter(client, {
+						borrowedClient: true,
+						model: model.model,
+						preparedStatements: true,
+					}),
+				});
+				const stored = () =>
+					client.query(
+						`SELECT tags::text AS text, tags[2] IS NULL AS is_null FROM ${tableSchema}.items WHERE id = 1`,
+					);
+				for (const setting of ['off', 'on'] as const) {
+					await client.query(`SET array_nulls = ${setting}`);
+					const write = db
+						.update('items')
+						.where(eq('id', 1))
+						.set({ tags: nativeArray(['a', null]) });
+					expect([write.dump().sql, write.dump().parameters]).toStrictEqual([
+						'UPDATE items SET tags = $1 WHERE items.id = $2',
+						[['a', null], 1],
+					]);
+					await write.execute();
+					expect((await stored()).rows).toStrictEqual([
+						setting === 'off'
+							? { text: '{a,"NULL"}', is_null: false }
+							: { text: '{a,NULL}', is_null: true },
+					]);
+				}
+			} finally {
+				await client.query(
+					`RESET array_nulls; RESET plan_cache_mode; RESET search_path; DROP SCHEMA IF EXISTS ${typeSchema} CASCADE; DROP SCHEMA IF EXISTS ${tableSchema} CASCADE`,
 				);
 				client.release();
 			}
@@ -271,7 +340,9 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 			const namesakeDump = namesake.dump();
 			expect([
 				namesakeDump.sql,
-				'params' in namesakeDump ? namesakeDump.params : namesakeDump.parameters,
+				'params' in namesakeDump
+					? namesakeDump.params
+					: namesakeDump.parameters,
 			]).toStrictEqual([
 				`WITH records AS (SELECT records.id, records.id AS tags FROM ${physical}.records) UPDATE ${physical}.records SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::${physical}.records).tags, $1)) SELECT CASE WHEN CASE WHEN NOT (($1)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END) WHERE records.id = $2 RETURNING records.id AS id, records.tags AS tags`,
 				[['red', null], 1],
@@ -379,12 +450,63 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 			tags: { type: 'text', dbType: 'text[]' },
 		},
 	});
+	it.each(['force_generic_plan', 'force_custom_plan'] as const)(
+		'keeps physical fixed-character array comparison typing with %s',
+		async (plan) => {
+			const client = await (await getTestPool()).connect();
+			try {
+				await client.query(
+					"CREATE TEMP TABLE array_parameter_1338_fixed (id integer PRIMARY KEY, fixed character(3)[]); INSERT INTO array_parameter_1338_fixed VALUES (1, ARRAY['a',NULL]::character(3)[]) ",
+				);
+				await client.query(`SET plan_cache_mode = ${plan}`);
+				const model = schema({
+					array_parameter_1338_fixed: {
+						id: { type: 'integer', primaryKey: true },
+						fixed: { type: 'text', dbType: 'character(3)[]' },
+					},
+				});
+				const db = createOrm({
+					schema: model,
+					adapter: createPgAdapter(client, {
+						borrowedClient: true,
+						preparedStatements: true,
+					}),
+				});
+				const query = db
+					.select('array_parameter_1338_fixed')
+					.columns(['id'])
+					.where(eq('fixed', param(['a', null])));
+				expect([query.dump().sql, query.dump().params]).toStrictEqual([
+					"SELECT array_parameter_1338_fixed.id FROM array_parameter_1338_fixed WHERE array_parameter_1338_fixed.fixed = CASE WHEN CASE WHEN NOT ((CAST($1 AS pg_catalog.bpchar[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('comparison: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_catalog.bpchar[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END",
+					[['a', null]],
+				]);
+				for (const setting of ['on', 'off'] as const) {
+					await client.query(`SET array_nulls = ${setting}`);
+					if (setting === 'off')
+						await expect(query.all()).rejects.toMatchObject({ code: '22P02' });
+					else expect(await query.all()).toStrictEqual([{ id: 1 }]);
+					expect(
+						(
+							await client.query(
+								'SELECT fixed::text AS text, fixed[2] IS NULL AS is_null FROM array_parameter_1338_fixed',
+							)
+						).rows,
+					).toStrictEqual([{ text: '{"a  ",NULL}', is_null: true }]);
+				}
+			} finally {
+				await client.query(
+					'RESET array_nulls; RESET plan_cache_mode; DROP TABLE IF EXISTS pg_temp.array_parameter_1338_fixed',
+				);
+				client.release();
+			}
+		},
+	);
 	const anySql =
 		"SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE array_parameter_1338.label = ANY (CAST((SELECT CAST($1 AS text[]) WHERE CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('any: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS text[]))";
 	const cteSql =
 		"WITH src AS (SELECT t.label AS label FROM unnest(CAST($1 AS text[])) AS t(label) WHERE CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('fromUnnest src: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) SELECT src.* FROM src";
 	const setSql =
-		"UPDATE array_parameter_1338 SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::array_parameter_1338).tags, $1)) SELECT CASE WHEN CASE WHEN NOT (($1)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END) WHERE array_parameter_1338.id = $2";
+		"UPDATE pg_temp.array_parameter_1338 SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $1)) SELECT CASE WHEN CASE WHEN NOT (($1)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END) WHERE array_parameter_1338.id = $2";
 	const inSql =
 		"SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE array_parameter_1338.label = ANY (COALESCE((WITH bound_array_type AS (SELECT array_parameter_1338.label = ANY ($1)) SELECT $1 WHERE CASE WHEN NOT (($1)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('inArray: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END), NULL)) ORDER BY array_parameter_1338.id ASC";
 	const notInSql =
@@ -546,6 +668,78 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 	);
 
 	it.each(['force_generic_plan', 'force_custom_plan'] as const)(
+		'keeps scalar-domain array parameters inferred by a comparison with %s',
+		async (plan) => {
+			const client = await (await getTestPool()).connect();
+			const scope =
+				plan === 'force_generic_plan'
+					? 'array_guard_1338_domain_generic'
+					: 'array_guard_1338_domain_custom';
+			try {
+				await client.query(
+					`CREATE SCHEMA ${scope}; CREATE DOMAIN ${scope}.label_domain AS text CHECK (VALUE <> 'bad'); CREATE TABLE ${scope}.records (id integer PRIMARY KEY, label ${scope}.label_domain); INSERT INTO ${scope}.records VALUES (1,'a')`,
+				);
+				await client.query(`SET plan_cache_mode = ${plan}`);
+				const model = schema({
+					records: { id: { type: 'integer', primaryKey: true }, label: 'text' },
+				});
+				const db = createOrm({
+					schema: model,
+					adapter: createPgAdapter(client, {
+						borrowedClient: true,
+						preparedStatements: true,
+					}),
+				}).withSchema(scope);
+				const accepted = db
+					.select('records')
+					.columns(['id'])
+					.where(inArray('label', ['a', null]));
+				const forbidden = db
+					.select('records')
+					.columns(['id'])
+					.where(inArray('label', ['bad', null]));
+				const expectedSql = `SELECT records.id FROM ${scope}.records WHERE records.label = ANY (COALESCE((WITH bound_array_type AS (SELECT records.label = ANY ($1)) SELECT $1 WHERE CASE WHEN NOT (($1)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('inArray: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END), NULL))`;
+				expect([accepted.dump().sql, accepted.dump().params]).toStrictEqual([
+					expectedSql,
+					[['a', null]],
+				]);
+				expect([forbidden.dump().sql, forbidden.dump().params]).toStrictEqual([
+					expectedSql,
+					[['bad', null]],
+				]);
+				for (const setting of ['on', 'off'] as const) {
+					await client.query(`SET array_nulls = ${setting}`);
+					if (setting === 'off')
+						await expect(accepted.all()).rejects.toMatchObject({
+							code: '22P02',
+						});
+					else {
+						expect(await accepted.all()).toStrictEqual([{ id: 1 }]);
+						expect(await forbidden.all()).toStrictEqual([]);
+					}
+					expect(
+						(
+							await client.query(
+								`SELECT label::text AS label FROM ${scope}.records`,
+							)
+						).rows,
+					).toStrictEqual([{ label: 'a' }]);
+				}
+				const prepared = await client.query(
+					'SELECT parameter_types::text AS types FROM pg_prepared_statements WHERE statement = $1',
+					[expectedSql],
+				);
+				expect(prepared.rows).toStrictEqual([{ types: '{text[]}' }]);
+			} finally {
+				await client.query(
+					`RESET array_nulls; RESET plan_cache_mode; DROP SCHEMA IF EXISTS ${scope} CASCADE`,
+				);
+				client.release();
+			}
+		},
+	);
+
+	it.each(['force_generic_plan', 'force_custom_plan'] as const)(
 		'sends named ANY, CTE, and SET statements under both array settings with %s',
 		async (plan) => {
 			const client = await (await getTestPool()).connect();
@@ -571,6 +765,7 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 					.fromUnnest({ label: ['a', null] })
 					.query((scope) => scope.select('src'));
 				const update = db
+					.withSchema('pg_temp')
 					.update('array_parameter_1338')
 					.where(eq('id', 1))
 					.set({ tags: nativeArray(['a', null]) });
@@ -659,7 +854,8 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 						cast(param(source), 'text[]').intent,
 					);
 					expect(compiled.sql).toBe('SELECT CAST($1 AS text[])');
-					expect(compiled.parameters[0]).toBe(source);
+					expect(compiled.parameters[0]).toStrictEqual(['a', 'b']);
+					expect(Object.is(compiled.parameters[0], source)).toBe(false);
 					expect(reads).toBe(1);
 					(compiled.parameters[0] as unknown[])[0] = 'changed';
 					expect(await adapter.execute(compiled)).toStrictEqual([
@@ -723,16 +919,27 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 					const jsonQuery = adapter.compileSelectExpression(
 						cast(param(json), 'jsonb[]').intent,
 					);
-					expect([jsonQuery.sql, jsonQuery.parameters]).toStrictEqual([
-						'SELECT CAST($1 AS jsonb[])',
-						[json],
-					]);
+					expect(jsonQuery.sql).toBe('SELECT CAST($1 AS jsonb[])');
+					expect(jsonQuery.parameters).toHaveLength(1);
+					const publishedJson = jsonQuery.parameters[0] as unknown[];
+					expect(Object.is(publishedJson, json)).toBe(false);
+					expect(Object.is(publishedJson[0], document)).toBe(false);
+					expect(
+						Object.is(
+							(publishedJson[0] as typeof document).toJSON,
+							document.toJSON,
+						),
+					).toBe(true);
+					expect(publishedJson[1]).toStrictEqual({ value: 'keep' });
+					expect(documentCalls).toBe(1);
+					documentState.set(document, 'changed after compilation');
 					(jsonQuery.parameters[0] as { value?: string }[])[1]!.value =
 						'changed';
 					expect(await adapter.execute(jsonQuery)).toStrictEqual([
 						{ jsonb: [{ value: 'good' }, { value: 'keep' }] },
 					]);
 					expect(documentCalls).toBe(1);
+					documentState.set(document, 'good');
 					const nested = { inner: document, other: 'keep' };
 					const nestedQuery = adapter.compileSelectExpression(
 						cast(param(nested), 'jsonb').intent,
@@ -749,6 +956,38 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 					expect(await adapter.execute(primitiveQuery)).toStrictEqual([
 						{ jsonb: 'good' },
 					]);
+					const keyed = [
+						{
+							child: {
+								toJSON(key: string) {
+									return key;
+								},
+							},
+						},
+						null,
+					];
+					const keyedQuery = adapter.compileSelectExpression(
+						cast(param(keyed), 'jsonb[]').intent,
+					);
+					expect(keyedQuery.sql).toBe(
+						"SELECT CAST(CASE WHEN CASE WHEN NOT ((CAST($1 AS jsonb[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array cast: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS jsonb[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS jsonb[]) ELSE NULL END AS jsonb[])",
+					);
+					expect(keyedQuery.parameters).toHaveLength(1);
+					const publishedKeyed = keyedQuery.parameters[0] as typeof keyed;
+					expect(Object.is(publishedKeyed, keyed)).toBe(false);
+					expect(Object.is(publishedKeyed[0], keyed[0])).toBe(false);
+					expect(Object.is(publishedKeyed[0]!.child, keyed[0]!.child)).toBe(
+						false,
+					);
+					expect(publishedKeyed[1]).toBeNull();
+					if (setting === 'off')
+						await expect(adapter.execute(keyedQuery)).rejects.toMatchObject({
+							code: '22P02',
+						});
+					else
+						expect(await adapter.execute(keyedQuery)).toStrictEqual([
+							{ jsonb: [{ child: 'child' }, null] },
+						]);
 					const syntax = adapter.compileSelectExpression(
 						cast(param('{a,NULL}'), 'text[]').intent,
 					);
@@ -815,6 +1054,21 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 							.columns(['id'])
 							.where(eq('tags', param(['a', null]))),
 					);
+				const projectedAgain = db
+					.withCte('selected')
+					.as(
+						db
+							.select('array_parameter_1338')
+							.columns(['id', cast(exprRef('tags'), 'text[]').as('tags')]),
+					)
+					.withCte('second')
+					.as((q) => q.select('selected').columns(['id', 'tags']))
+					.query((q) =>
+						q
+							.select('second')
+							.columns(['id'])
+							.where(eq('tags', param(['a', null]))),
+					);
 				expect([modeled.dump().sql, modeled.dump().params]).toStrictEqual([
 					"WITH selected AS (SELECT array_parameter_1338.id, array_parameter_1338.tags FROM array_parameter_1338) SELECT selected.id FROM selected WHERE selected.tags = CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('comparison: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END",
 					[['a', null]],
@@ -826,9 +1080,16 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 					"WITH selected AS (SELECT array_parameter_1338.id, CAST(tags AS text[]) AS tags FROM array_parameter_1338) SELECT selected.id FROM selected WHERE selected.tags = CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('comparison: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END",
 					[['a', null]],
 				]);
+				expect([
+					projectedAgain.dump().sql,
+					projectedAgain.dump().params,
+				]).toStrictEqual([
+					"WITH selected AS (SELECT array_parameter_1338.id, CAST(tags AS text[]) AS tags FROM array_parameter_1338), second AS (SELECT selected.id, selected.tags FROM selected) SELECT second.id FROM second WHERE second.tags = CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('comparison: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END",
+					[['a', null]],
+				]);
 				for (const setting of ['on', 'off'] as const) {
 					await client.query(`SET array_nulls = ${setting}`);
-					for (const query of [modeled, explicitlyCast]) {
+					for (const query of [modeled, explicitlyCast, projectedAgain]) {
 						if (setting === 'off') {
 							await expect(query.all()).rejects.toMatchObject({
 								code: '22P02',
@@ -955,9 +1216,9 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 				cast(param(['secret_second', null]), 'text[]').intent,
 			);
 			const firstSql =
-				"SELECT CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[1] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array cast: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS text[]) ELSE NULL END";
+				"SELECT CAST(CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[1] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array cast: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS text[]) ELSE NULL END AS text[])";
 			const secondSql =
-				"SELECT CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array cast: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS text[]) ELSE NULL END";
+				"SELECT CAST(CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array cast: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS text[]) ELSE NULL END AS text[])";
 			expect([first.sql, first.parameters]).toStrictEqual([
 				firstSql,
 				[[null, 'secret_first']],
@@ -971,7 +1232,11 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 					await adapter.execute(compiled);
 					throw new Error('expected 22P02');
 				} catch (error) {
-					expect(error).toMatchObject({ code: '22P02' });
+					expect(error).toMatchObject({
+						code: '22P02',
+						detail: undefined,
+						hint: undefined,
+					});
 					expect(String(error)).not.toMatch(/secret_first|secret_second/);
 				}
 				expect(compiled.sql).not.toMatch(/secret_first|secret_second/);
@@ -1152,7 +1417,7 @@ saved | select id, tags`;
 				const db = createOrm({
 					schema: model,
 					adapter,
-				});
+				}).withSchema('pg_temp');
 				const stored = () =>
 					client.query(
 						'SELECT chars::text AS chars, chars[2] IS NULL AS chars_null, bits::text AS bits, bits[2] IS NULL AS bits_null FROM array_width_1338 WHERE id = 1',
@@ -1168,11 +1433,11 @@ saved | select id, tags`;
 						.where(eq('id', 1))
 						.set({ bits: nativeArray(['101', null, '010']) });
 					expect([chars.dump().sql, chars.dump().parameters]).toStrictEqual([
-						"UPDATE array_width_1338 SET chars = CASE WHEN CASE WHEN NOT ((CAST($1 AS pg_catalog.bpchar[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_catalog.bpchar[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS pg_catalog.bpchar[]) ELSE NULL END WHERE array_width_1338.id = $2",
+						"UPDATE pg_temp.array_width_1338 SET chars = CASE WHEN CASE WHEN NOT ((CAST($1 AS pg_catalog.bpchar[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_catalog.bpchar[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS pg_catalog.bpchar[]) ELSE NULL END WHERE array_width_1338.id = $2",
 						[['foo', null, 'bar'], 1],
 					]);
 					expect([bits.dump().sql, bits.dump().parameters]).toStrictEqual([
-						"UPDATE array_width_1338 SET bits = CASE WHEN CASE WHEN NOT ((CAST($1 AS pg_catalog.bit[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_catalog.bit[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS pg_catalog.bit[]) ELSE NULL END WHERE array_width_1338.id = $2",
+						"UPDATE pg_temp.array_width_1338 SET bits = CASE WHEN CASE WHEN NOT ((CAST($1 AS pg_catalog.bit[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_catalog.bit[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS pg_catalog.bit[]) ELSE NULL END WHERE array_width_1338.id = $2",
 						[['101', null, '010'], 1],
 					]);
 					if (setting === 'off') {
@@ -1327,7 +1592,7 @@ saved | select id, tags`;
 				schema: arraySchema,
 				adapter: createPgAdapter(client, { borrowedClient: true }),
 				hooks,
-			});
+			}).withSchema('pg_temp');
 			const insert = () =>
 				db
 					.insert('array_parameter_1338')
@@ -1360,7 +1625,7 @@ saved | select id, tags`;
 			}
 			expect(receipts).toStrictEqual(['insert', 'insert']);
 			const guardedInsert =
-				"INSERT INTO array_parameter_1338 (id, label, tags) VALUES ($1, $2, (WITH bound_array_type AS (SELECT COALESCE((NULL::array_parameter_1338).tags, $3)) SELECT CASE WHEN CASE WHEN NOT (($3)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($3)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $3 ELSE NULL END))";
+				"INSERT INTO pg_temp.array_parameter_1338 (id, label, tags) VALUES ($1, $2, (WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $3)) SELECT CASE WHEN CASE WHEN NOT (($3)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($3)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $3 ELSE NULL END))";
 			expect(
 				sends.mock.calls.filter(
 					(call) =>
@@ -1439,6 +1704,29 @@ saved | select id, tags`;
 					)
 				).rows,
 			).toStrictEqual([{ text: '{a,b}', is_null: false }]);
+			sends.mockClear();
+			const refused = db
+				.update('records')
+				.where(eq('id', 1))
+				.set({ tags: nativeArray(['c', null]) });
+			const refusedSql = `UPDATE ${scope}.records SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::${scope}.records).tags, $1)) SELECT CASE WHEN CASE WHEN NOT (($1)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END) WHERE records.id = $2`;
+			expect([refused.dump().sql, refused.dump().parameters]).toStrictEqual([
+				refusedSql,
+				[['c', null], 1],
+			]);
+			await expect(refused.execute()).rejects.toMatchObject({ code: '22P02' });
+			expect(sends.mock.calls).toHaveLength(1);
+			expect(sends.mock.calls[0]?.slice(0, 2)).toStrictEqual([
+				refusedSql,
+				[['c', null], 1],
+			]);
+			expect(
+				(
+					await pool.query(
+						`SELECT tags::text AS text, tags[2] IS NULL AS is_null FROM ${scope}.records WHERE id = 1`,
+					)
+				).rows,
+			).toStrictEqual([{ text: '{a,b}', is_null: false }]);
 		} finally {
 			sends?.mockRestore();
 			held?.release();
@@ -1490,8 +1778,11 @@ update native_1338 set id = 1 where id = 1 | select id | bind written
 saved | select id, boxes`;
 			const writtenArray = db.nql`update source_1338 set id = 1 where id = 1 | select id, tags | bind saved
 saved | select id, tags`;
+			const writtenBoxes = db.nql`update box_source_1338 set id = 1 where id = 1 | select id, boxes | bind saved
+saved | select id, boxes`;
 			const programDump = program.dump();
 			const boxesDump = boxes.dump();
+			const writtenBoxesDump = writtenBoxes.dump();
 			expect([
 				programDump.sql,
 				'params' in programDump ? programDump.params : programDump.parameters,
@@ -1502,6 +1793,15 @@ saved | select id, tags`;
 			expect([
 				boxesDump.sql,
 				'params' in boxesDump ? boxesDump.params : boxesDump.parameters,
+			]).toStrictEqual([
+				'WITH saved(id, boxes) AS (SELECT NULL::integer AS id, NULL::box[] AS boxes WHERE false) SELECT saved.id, saved.boxes FROM saved',
+				[],
+			]);
+			expect([
+				writtenBoxesDump.sql,
+				'params' in writtenBoxesDump
+					? writtenBoxesDump.params
+					: writtenBoxesDump.parameters,
 			]).toStrictEqual([
 				'WITH saved(id, boxes) AS (SELECT NULL::integer AS id, NULL::box[] AS boxes WHERE false) SELECT saved.id, saved.boxes FROM saved',
 				[],
@@ -1533,6 +1833,14 @@ saved | select id, tags`;
 					expect(await boxes.all()).toStrictEqual([
 						{ id: 1, boxes: '{(1,1),(0,0);NULL}' },
 					]);
+				if (setting === 'off')
+					await expect(writtenBoxes.all()).rejects.toMatchObject({
+						code: '22P02',
+					});
+				else
+					expect(await writtenBoxes.all()).toStrictEqual([
+						{ id: 1, boxes: '{(1,1),(0,0);NULL}' },
+					]);
 				if (setting === 'off') {
 					await expect(
 						db
@@ -1555,8 +1863,10 @@ saved | select id, tags`;
 				[reboundTagsSql, [1, '[0:2]={a,NULL,"NULL"}']],
 				[reboundTagsSql, [1, '[0:2]={a,NULL,"NULL"}']],
 				[reboundBoxesSql, [1, '{(1,1),(0,0);NULL}']],
+				[reboundBoxesSql, [1, '{(1,1),(0,0);NULL}']],
 				[reboundTagsSql, [1, '[0:2]={a,NULL,"NULL"}']],
 				[reboundTagsSql, [1, '[0:2]={a,NULL,"NULL"}']],
+				[reboundBoxesSql, [1, '{(1,1),(0,0);NULL}']],
 				[reboundBoxesSql, [1, '{(1,1),(0,0);NULL}']],
 			]);
 		} finally {
@@ -1681,7 +1991,7 @@ saved | select id, tags`;
 						borrowedClient: true,
 						preparedStatements: true,
 					}),
-				});
+				}).withSchema('pg_temp');
 				const insert = db
 					.insert('array_parameter_1338')
 					.values({ id: 2, label: 'new', tags: nativeArray(['a', null]) });
@@ -1690,15 +2000,27 @@ saved | select id, tags`;
 					.values({ id: 1, label: 'changed', tags: nativeArray(['a', null]) })
 					.onConflict(['id'])
 					.doUpdate();
+				const upsertMissing = db
+					.upsert('array_parameter_1338')
+					.values({ id: 3, label: 'missing', tags: nativeArray(['b', null]) })
+					.onConflict(['id'])
+					.doUpdate();
 				const guardedTags =
-					"(WITH bound_array_type AS (SELECT COALESCE((NULL::array_parameter_1338).tags, $3)) SELECT CASE WHEN CASE WHEN NOT (($3)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($3)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $3 ELSE NULL END)";
+					"(WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $3)) SELECT CASE WHEN CASE WHEN NOT (($3)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($3)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $3 ELSE NULL END)";
 				expect([insert.dump().sql, insert.dump().parameters]).toStrictEqual([
-					`INSERT INTO array_parameter_1338 (id, label, tags) VALUES ($1, $2, ${guardedTags})`,
+					`INSERT INTO pg_temp.array_parameter_1338 (id, label, tags) VALUES ($1, $2, ${guardedTags})`,
 					[2, 'new', ['a', null]],
 				]);
 				expect([upsert.dump().sql, upsert.dump().parameters]).toStrictEqual([
-					`INSERT INTO array_parameter_1338 (id, label, tags) VALUES ($1, $2, ${guardedTags}) ON CONFLICT (id) DO UPDATE SET label = excluded.label, tags = excluded.tags`,
+					`INSERT INTO pg_temp.array_parameter_1338 (id, label, tags) VALUES ($1, $2, ${guardedTags}) ON CONFLICT (id) DO UPDATE SET label = excluded.label, tags = excluded.tags`,
 					[1, 'changed', ['a', null]],
+				]);
+				expect([
+					upsertMissing.dump().sql,
+					upsertMissing.dump().parameters,
+				]).toStrictEqual([
+					`INSERT INTO pg_temp.array_parameter_1338 (id, label, tags) VALUES ($1, $2, ${guardedTags}) ON CONFLICT (id) DO UPDATE SET label = excluded.label, tags = excluded.tags`,
+					[3, 'missing', ['b', null]],
 				]);
 				const saved = () =>
 					client.query(
@@ -1713,15 +2035,20 @@ saved | select id, tags`;
 						await expect(upsert.execute()).rejects.toMatchObject({
 							code: '22P02',
 						});
+						await expect(upsertMissing.execute()).rejects.toMatchObject({
+							code: '22P02',
+						});
 						expect((await saved()).rows).toStrictEqual([
 							{ id: 1, label: 'old', text: '{saved,NULL}', is_null: true },
 						]);
 					} else {
 						await insert.execute();
 						await upsert.execute();
+						await upsertMissing.execute();
 						expect((await saved()).rows).toStrictEqual([
 							{ id: 1, label: 'changed', text: '{a,NULL}', is_null: true },
 							{ id: 2, label: 'new', text: '{a,NULL}', is_null: true },
+							{ id: 3, label: 'missing', text: '{b,NULL}', is_null: true },
 						]);
 					}
 				}
@@ -1760,7 +2087,7 @@ saved | select id, tags`;
 				const db = createOrm({
 					schema: model,
 					adapter,
-				});
+				}).withSchema('pg_temp');
 				const guarded = db
 					.upsert('array_parameter_1338')
 					.values({
@@ -1778,7 +2105,7 @@ saved | select id, tags`;
 						tags: nativeArray(['new', 'old']),
 					})
 					.onConflict(['id'])
-					.doUpdate({ tags: param(['foo', null]) as never });
+					.doUpdate({ tags: param(['bar', null]) as never });
 				const skipped = db
 					.upsert('array_parameter_1338')
 					.values({
@@ -1810,30 +2137,30 @@ saved | select id, tags`;
 				const guardedSet =
 					"CASE WHEN CASE WHEN NOT ((CAST($4 AS pg_catalog.varchar[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($4 AS pg_catalog.varchar[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($4 AS pg_catalog.varchar[]) ELSE NULL END";
 				expect([guarded.dump().sql, guarded.dump().parameters]).toStrictEqual([
-					`INSERT INTO array_parameter_1338 (id, label, tags) VALUES ($1, $2, CAST($3 AS pg_catalog.varchar[])) ON CONFLICT (id) DO UPDATE SET tags = ${guardedSet}`,
+					`INSERT INTO pg_temp.array_parameter_1338 (id, label, tags) VALUES ($1, $2, CAST($3 AS pg_catalog.varchar[])) ON CONFLICT (id) DO UPDATE SET tags = ${guardedSet}`,
 					[1, 'candidate', ['new', 'old'], ['foo', null]],
 				]);
 				expect([
 					guardedWrapped.dump().sql,
 					guardedWrapped.dump().parameters,
 				]).toStrictEqual([
-					`INSERT INTO array_parameter_1338 (id, label, tags) VALUES ($1, $2, CAST($3 AS pg_catalog.varchar[])) ON CONFLICT (id) DO UPDATE SET tags = ${guardedSet}`,
-					[1, 'candidate', ['new', 'old'], ['foo', null]],
+					`INSERT INTO pg_temp.array_parameter_1338 (id, label, tags) VALUES ($1, $2, CAST($3 AS pg_catalog.varchar[])) ON CONFLICT (id) DO UPDATE SET tags = ${guardedSet}`,
+					[1, 'candidate', ['new', 'old'], ['bar', null]],
 				]);
 				expect([skipped.dump().sql, skipped.dump().parameters]).toStrictEqual([
-					`INSERT INTO array_parameter_1338 (id, label, tags) VALUES ($1, $2, CAST($3 AS pg_catalog.varchar[])) ON CONFLICT (id) DO UPDATE SET tags = ${guardedSet} WHERE array_parameter_1338.label = $5`,
+					`INSERT INTO pg_temp.array_parameter_1338 (id, label, tags) VALUES ($1, $2, CAST($3 AS pg_catalog.varchar[])) ON CONFLICT (id) DO UPDATE SET tags = ${guardedSet} WHERE array_parameter_1338.label = $5`,
 					[1, 'candidate', ['new', 'old'], ['foo', null], 'nobody'],
 				]);
 				expect([tooLong.dump().sql, tooLong.dump().parameters]).toStrictEqual([
-					'UPDATE array_parameter_1338 SET tags = CAST($1 AS pg_catalog.varchar[]) WHERE array_parameter_1338.id = $2',
+					'UPDATE pg_temp.array_parameter_1338 SET tags = CAST($1 AS pg_catalog.varchar[]) WHERE array_parameter_1338.id = $2',
 					[['four', 'ok'], 1],
 				]);
 				expect([mixed.dump().sql, mixed.dump().parameters]).toStrictEqual([
-					"UPDATE array_parameter_1338 SET tags = CASE WHEN CASE WHEN NOT ((CAST($1 AS pg_catalog.varchar[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_catalog.varchar[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS pg_catalog.varchar[]) ELSE NULL END WHERE array_parameter_1338.id = $2",
+					"UPDATE pg_temp.array_parameter_1338 SET tags = CASE WHEN CASE WHEN NOT ((CAST($1 AS pg_catalog.varchar[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_catalog.varchar[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS pg_catalog.varchar[]) ELSE NULL END WHERE array_parameter_1338.id = $2",
 					[['four', null], 1],
 				]);
 				expect([projection.sql, projection.parameters]).toStrictEqual([
-					"SELECT CASE WHEN CASE WHEN NOT ((CAST($1 AS pg_catalog.varchar[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array cast: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_catalog.varchar[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS varchar(3)[]) ELSE NULL END",
+					"SELECT CAST(CASE WHEN CASE WHEN NOT ((CAST($1 AS pg_catalog.varchar[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array cast: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_catalog.varchar[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS varchar(3)[]) ELSE NULL END AS varchar(3)[])",
 					[['four', null]],
 				]);
 				const stored = () =>
@@ -1864,12 +2191,15 @@ saved | select id, tags`;
 						]);
 					} else {
 						await guarded.execute();
-						await guardedWrapped.execute();
-						expect(await adapter.execute(projection)).toStrictEqual([
-							{ case: ['fou', null] },
-						]);
 						expect((await stored()).rows).toStrictEqual([
 							{ label: 'old', text: '{foo,NULL}', is_null: true },
+						]);
+						await guardedWrapped.execute();
+						expect(await adapter.execute(projection)).toStrictEqual([
+							{ varchar: ['fou', null] },
+						]);
+						expect((await stored()).rows).toStrictEqual([
+							{ label: 'old', text: '{bar,NULL}', is_null: true },
 						]);
 						await expect(tooLong.execute()).rejects.toMatchObject({
 							code: '22001',
@@ -1878,13 +2208,71 @@ saved | select id, tags`;
 							code: '22001',
 						});
 						expect((await stored()).rows).toStrictEqual([
-							{ label: 'old', text: '{foo,NULL}', is_null: true },
+							{ label: 'old', text: '{bar,NULL}', is_null: true },
 						]);
 					}
 				}
 			} finally {
 				await client.query(
 					'RESET array_nulls; RESET plan_cache_mode; DROP TABLE IF EXISTS pg_temp.array_parameter_1338',
+				);
+				client.release();
+			}
+		},
+	);
+
+	it.each(['force_generic_plan', 'force_custom_plan'] as const)(
+		'applies numeric array precision only at the destination with %s',
+		async (plan) => {
+			const client = await (await getTestPool()).connect();
+			try {
+				await client.query(
+					'CREATE TEMP TABLE array_parameter_1338_numeric (id integer PRIMARY KEY, amounts pg_catalog.numeric(5,2)[]); INSERT INTO array_parameter_1338_numeric VALUES (1, ARRAY[1.00,2.00])',
+				);
+				await client.query(`SET plan_cache_mode = ${plan}`);
+				const model = schema({
+					array_parameter_1338_numeric: {
+						id: { type: 'integer', primaryKey: true },
+						amounts: { type: 'text', dbType: 'pg_catalog.numeric(5,2)[]' },
+					},
+				});
+				const db = createOrm({
+					schema: model,
+					adapter: createPgAdapter(client, {
+						borrowedClient: true,
+						preparedStatements: true,
+					}),
+				});
+				const write = db
+					.update('array_parameter_1338_numeric')
+					.where(eq('id', 1))
+					.set({ amounts: nativeArray(['1.235', null]) });
+				expect([write.dump().sql, write.dump().parameters]).toStrictEqual([
+					"UPDATE array_parameter_1338_numeric SET amounts = CASE WHEN CASE WHEN NOT ((CAST($1 AS pg_catalog.numeric[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_catalog.numeric[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS pg_catalog.numeric[]) ELSE NULL END WHERE array_parameter_1338_numeric.id = $2",
+					[['1.235', null], 1],
+				]);
+				for (const setting of ['off', 'on'] as const) {
+					await client.query(`SET array_nulls = ${setting}`);
+					if (setting === 'off')
+						await expect(write.execute()).rejects.toMatchObject({
+							code: '22P02',
+						});
+					else await write.execute();
+					expect(
+						(
+							await client.query(
+								'SELECT amounts::text AS text, amounts[2] IS NULL AS is_null FROM array_parameter_1338_numeric',
+							)
+						).rows,
+					).toStrictEqual([
+						setting === 'off'
+							? { text: '{1.00,2.00}', is_null: false }
+							: { text: '{1.24,NULL}', is_null: true },
+					]);
+				}
+			} finally {
+				await client.query(
+					'RESET array_nulls; RESET plan_cache_mode; DROP TABLE IF EXISTS pg_temp.array_parameter_1338_numeric',
 				);
 				client.release();
 			}
@@ -1906,7 +2294,7 @@ saved | select id, tags`;
 						borrowedClient: true,
 						preparedStatements: true,
 					}),
-				});
+				}).withSchema('pg_temp');
 				const batch = db
 					.update('array_parameter_1338')
 					.batchSet('id', [{ id: 1, label: 'batch' }] as never)
@@ -1922,12 +2310,12 @@ saved | select id, tags`;
 					.onConflict(['id'])
 					.doUpdate({ tags: nativeArray(['b', null]) });
 				expect([batch.dump().sql, batch.dump().parameters]).toStrictEqual([
-					"UPDATE array_parameter_1338 SET label = t.label,tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::array_parameter_1338).tags, $3)) SELECT CASE WHEN CASE WHEN NOT (($3)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($3)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $3 ELSE NULL END) FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS label) AS t WHERE array_parameter_1338.id = t.id",
+					"UPDATE pg_temp.array_parameter_1338 SET label = t.label,tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $3)) SELECT CASE WHEN CASE WHEN NOT (($3)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($3)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $3 ELSE NULL END) FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS label) AS t WHERE array_parameter_1338.id = t.id",
 					[[1], ['batch'], ['a', null]],
 				]);
 				expect([conflict.dump().sql, conflict.dump().parameters]).toStrictEqual(
 					[
-						"INSERT INTO array_parameter_1338 (id, label) SELECT batch.id, batch.label FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS label) AS batch ON CONFLICT (id) DO UPDATE SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::array_parameter_1338).tags, $3)) SELECT CASE WHEN CASE WHEN NOT (($3)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($3)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $3 ELSE NULL END)",
+						"INSERT INTO pg_temp.array_parameter_1338 (id, label) SELECT batch.id, batch.label FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS label) AS batch ON CONFLICT (id) DO UPDATE SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $3)) SELECT CASE WHEN CASE WHEN NOT (($3)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($3)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $3 ELSE NULL END)",
 						[[1], ['source'], ['b', null]],
 					],
 				);
@@ -2033,6 +2421,9 @@ saved | select id, tags`;
 		async (plan) => {
 			const client = await (await getTestPool()).connect();
 			try {
+				await client.query(
+					'CREATE TEMP TABLE array_parameter_1338 (id integer PRIMARY KEY)',
+				);
 				await client.query(`SET plan_cache_mode = ${plan}`);
 				const db = createOrm({
 					schema: arraySchema,
@@ -2046,6 +2437,18 @@ saved | select id, tags`;
 					.fromUnnest({ id: [1, 2, 3], label: ['a', null, 'NULL'] })
 					.withIndex('ordinal')
 					.query((scope) => scope.select('src'));
+				const prefixed = db
+					.withCte('chosen')
+					.as(
+						db
+							.select('array_parameter_1338')
+							.columns(['id'])
+							.where(eq('id', 1)),
+					)
+					.withCte('src')
+					.fromUnnest({ id: [1, 2, 3], label: ['a', null, 'NULL'] })
+					.withIndex('ordinal')
+					.query((scope) => scope.select('src'));
 				expect([query.dump().sql, query.dump().params]).toStrictEqual([
 					"WITH src AS (SELECT t.id AS id, t.label AS label, t.ordinality - 1 AS ordinal FROM unnest(CAST($1 AS int4[]), CAST($2 AS text[])) WITH ORDINALITY AS t(id, label, ordinality) WHERE CASE WHEN NOT ((CAST($2 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('fromUnnest src: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($2 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) SELECT src.* FROM src",
 					[
@@ -2053,12 +2456,24 @@ saved | select id, tags`;
 						['a', null, 'NULL'],
 					],
 				]);
+				expect([prefixed.dump().sql, prefixed.dump().params]).toStrictEqual([
+					"WITH chosen AS (SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE array_parameter_1338.id = $1), src AS (SELECT t.id AS id, t.label AS label, t.ordinality - 1 AS ordinal FROM unnest(CAST($2 AS int4[]), CAST($3 AS text[])) WITH ORDINALITY AS t(id, label, ordinality) WHERE CASE WHEN NOT ((CAST($3 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('fromUnnest src: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($3 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) SELECT src.* FROM src",
+					[1, [1, 2, 3], ['a', null, 'NULL']],
+				]);
 				for (const setting of ['on', 'off'] as const) {
 					await client.query(`SET array_nulls = ${setting}`);
 					if (setting === 'off') {
 						await expect(query.all()).rejects.toMatchObject({ code: '22P02' });
+						await expect(prefixed.all()).rejects.toMatchObject({
+							code: '22P02',
+						});
 					} else {
 						expect(await query.all()).toStrictEqual([
+							{ id: 1, label: 'a', ordinal: '0' },
+							{ id: 2, label: null, ordinal: '1' },
+							{ id: 3, label: 'NULL', ordinal: '2' },
+						]);
+						expect(await prefixed.all()).toStrictEqual([
 							{ id: 1, label: 'a', ordinal: '0' },
 							{ id: 2, label: null, ordinal: '1' },
 							{ id: 3, label: 'NULL', ordinal: '2' },
@@ -2066,7 +2481,9 @@ saved | select id, tags`;
 					}
 				}
 			} finally {
-				await client.query('RESET array_nulls; RESET plan_cache_mode');
+				await client.query(
+					'RESET array_nulls; RESET plan_cache_mode; DROP TABLE IF EXISTS pg_temp.array_parameter_1338',
+				);
 				client.release();
 			}
 		},
@@ -2127,9 +2544,15 @@ saved | select id, tags`;
 							.where(eq('id', 1)),
 					);
 				const update = db
+					.withSchema('pg_temp')
 					.update('array_parameter_1338')
 					.where(eq('id', 1))
 					.set({ tags: nativeArray(['a', null]) });
+				const castedUpdate = db
+					.withSchema('pg_temp')
+					.update('array_parameter_1338')
+					.where(eq('id', 1))
+					.set({ tags: cast(param(['a', null]), 'text[]') as never });
 				expect(membership.dump()).toMatchObject({
 					sql: anySql,
 					params: [['a', null]],
@@ -2161,6 +2584,13 @@ saved | select id, tags`;
 					sql: setSql,
 					parameters: [['a', null], 1],
 				});
+				expect([
+					castedUpdate.dump().sql,
+					castedUpdate.dump().parameters,
+				]).toStrictEqual([
+					"UPDATE pg_temp.array_parameter_1338 SET tags = CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array cast: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS text[]) ELSE NULL END WHERE array_parameter_1338.id = $2",
+					[['a', null], 1],
+				]);
 				await client.query('SET enable_seqscan = off');
 				const indexedPlan = await client.query({
 					text: `EXPLAIN ${anySql}`,
@@ -2192,6 +2622,9 @@ saved | select id, tags`;
 						await expect(update.execute()).rejects.toMatchObject({
 							code: '22P02',
 						});
+						await expect(castedUpdate.execute()).rejects.toMatchObject({
+							code: '22P02',
+						});
 						expect((await stored()).rows).toStrictEqual([
 							{ text: '{a,NULL}', is_null: true },
 						]);
@@ -2205,6 +2638,7 @@ saved | select id, tags`;
 							{ label: 'NULL' },
 						]);
 						await update.execute();
+						await castedUpdate.execute();
 						expect((await stored()).rows).toStrictEqual([
 							{ text: '{a,NULL}', is_null: true },
 						]);
@@ -2263,6 +2697,9 @@ saved | select id, tags`;
 				const casedElse = compile(
 					'array_parameter_1338 | select id, case when id = 2 then tags else :fallback end as v | order by id',
 				);
+				const casedElseUnused = compile(
+					'array_parameter_1338 | where id = 2 | select id, case when id = 2 then tags else :fallback end as v',
+				);
 				const lagged = compile(
 					'array_parameter_1338 | select id, lag(tags, 1, :fallback) over (order by id) as v | order by id',
 				);
@@ -2303,6 +2740,12 @@ saved | select id, tags`;
 					`SELECT ${table}.id, CASE WHEN ${table}.id = $1 THEN ${table}.tags ELSE ${check(2, 'case')} END AS v FROM ${table} ORDER BY ${table}.id ASC`,
 					[2, ['a', null, 'NULL']],
 				]);
+				expect([casedElseUnused.sql, casedElseUnused.parameters]).toStrictEqual(
+					[
+						`SELECT ${table}.id, CASE WHEN ${table}.id = $1 THEN ${table}.tags ELSE ${check(2, 'case')} END AS v FROM ${table} WHERE ${table}.id = $3`,
+						[2, ['a', null, 'NULL'], 2],
+					],
+				);
 				for (const [compiled, label] of [
 					[lagged, 'lag'],
 					[led, 'lead'],
@@ -2347,6 +2790,9 @@ saved | select id, tags`;
 					expect(await scalarConstructed.all()).toStrictEqual([
 						{ v: ['a', null] },
 						{ v: ['a', null] },
+					]);
+					expect(await adapter.execute(casedElseUnused)).toStrictEqual([
+						{ id: 2, v: ['saved', null] },
 					]);
 					if (setting === 'off') {
 						for (const compiled of [coalesced, cased, casedElse, lagged, led])
@@ -2461,6 +2907,110 @@ saved | select id, tags`;
 	);
 
 	it.each(['force_generic_plan', 'force_custom_plan'] as const)(
+		'leaves mixed array expression parameters untyped with %s named plans',
+		async (plan) => {
+			const client = await (await getTestPool()).connect();
+			try {
+				await client.query(
+					'CREATE TEMP TABLE array_mixed_1338 (id integer PRIMARY KEY, smalls smallint[], ints integer[])',
+				);
+				await client.query(
+					'INSERT INTO array_mixed_1338 VALUES (1, ARRAY[1,2]::smallint[], NULL), (2, NULL, ARRAY[3,4]::integer[])',
+				);
+				await client.query(`SET plan_cache_mode = ${plan}`);
+				const model = schema({
+					array_mixed_1338: {
+						id: { type: 'integer', primaryKey: true },
+						smalls: { type: 'text', dbType: 'smallint[]', nullable: true },
+						ints: { type: 'text', dbType: 'integer[]', nullable: true },
+					},
+				});
+				const adapter = createPgAdapter(client, {
+					borrowedClient: true,
+					preparedStatements: true,
+				});
+				const compile = (source: string) => {
+					const parsed = compileNql(source, model.model, undefined, {
+						params: { fallback: [40000, null] },
+					});
+					if (!parsed.success || !parsed.ast)
+						throw new Error(JSON.stringify(parsed.errors));
+					return adapter.compile(parsed.ast, { model: model.model });
+				};
+				const coalesced = compile(
+					'array_mixed_1338 | select id, coalesce(smalls, ints, :fallback) as v | order by id',
+				);
+				const cased = compile(
+					'array_mixed_1338 | select id, case when id = 1 then smalls when id = 2 then ints else :fallback end as v | order by id',
+				);
+				const constructed = createOrm({
+					schema: model,
+					adapter,
+				}).selectExpression(
+					array(
+						cast(param([1, 2]), 'smallint[]'),
+						cast(param([3, 4]), 'integer[]'),
+						param([40000, null]),
+					).as('v'),
+				);
+				expect([coalesced.sql, coalesced.parameters]).toStrictEqual([
+					'SELECT array_mixed_1338.id, COALESCE(array_mixed_1338.smalls, array_mixed_1338.ints, $1) AS v FROM array_mixed_1338 ORDER BY array_mixed_1338.id ASC',
+					[[40000, null]],
+				]);
+				expect([cased.sql, cased.parameters]).toStrictEqual([
+					'SELECT array_mixed_1338.id, CASE WHEN array_mixed_1338.id = $1 THEN array_mixed_1338.smalls WHEN array_mixed_1338.id = $2 THEN array_mixed_1338.ints ELSE $3 END AS v FROM array_mixed_1338 ORDER BY array_mixed_1338.id ASC',
+					[1, 2, [40000, null]],
+				]);
+				expect([constructed.sql, constructed.parameters]).toStrictEqual([
+					'SELECT ARRAY[CAST($1 AS smallint[]), CAST($2 AS integer[]), $3] AS v',
+					[
+						[1, 2],
+						[3, 4],
+						[40000, null],
+					],
+				]);
+				for (const setting of ['on', 'off'] as const) {
+					await client.query(`SET array_nulls = ${setting}`);
+					if (setting === 'off') {
+						await expect(adapter.execute(coalesced)).rejects.toMatchObject({
+							code: '22P02',
+						});
+						await expect(adapter.execute(cased)).rejects.toMatchObject({
+							code: '22P02',
+						});
+						await expect(constructed.execute()).rejects.toMatchObject({
+							code: '22P02',
+						});
+					} else {
+						expect(await adapter.execute(coalesced)).toStrictEqual([
+							{ id: 1, v: [1, 2] },
+							{ id: 2, v: [3, 4] },
+						]);
+						expect(await adapter.execute(cased)).toStrictEqual([
+							{ id: 1, v: [1, 2] },
+							{ id: 2, v: [3, 4] },
+						]);
+						expect(await constructed.execute()).toStrictEqual([
+							{
+								v: [
+									[1, 2],
+									[3, 4],
+									[40000, null],
+								],
+							},
+						]);
+					}
+				}
+			} finally {
+				await client.query(
+					'RESET array_nulls; RESET plan_cache_mode; DROP TABLE IF EXISTS pg_temp.array_mixed_1338',
+				);
+				client.release();
+			}
+		},
+	);
+
+	it.each(['force_generic_plan', 'force_custom_plan'] as const)(
 		'checks rectangular native array ranks with %s named plans',
 		async (plan) => {
 			const client = await (await getTestPool()).connect();
@@ -2478,7 +3028,7 @@ saved | select id, tags`;
 						borrowedClient: true,
 						preparedStatements: true,
 					}),
-				});
+				}).withSchema('pg_temp');
 				const coordinates = [
 					{ rank: 2, subscript: '[1][2]', text: '{{a,NULL}}' },
 					{ rank: 3, subscript: '[1][1][2]', text: '{{{a,NULL}}}' },
@@ -2497,7 +3047,7 @@ saved | select id, tags`;
 						.update('array_parameter_1338')
 						.where(eq('id', 1))
 						.set({ tags: nativeArray(values as unknown[]) });
-					const expectedSql = `UPDATE array_parameter_1338 SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::array_parameter_1338).tags, $1)) SELECT CASE WHEN CASE WHEN NOT (($1)${subscript} IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END) WHERE array_parameter_1338.id = $2`;
+					const expectedSql = `UPDATE pg_temp.array_parameter_1338 SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $1)) SELECT CASE WHEN CASE WHEN NOT (($1)${subscript} IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END) WHERE array_parameter_1338.id = $2`;
 					expect([update.dump().sql, update.dump().parameters]).toStrictEqual([
 						expectedSql,
 						[values, 1],
@@ -2532,7 +3082,7 @@ saved | select id, tags`;
 					denseUpdate.dump().sql,
 					denseUpdate.dump().parameters,
 				]).toStrictEqual([
-					"UPDATE array_parameter_1338 SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::array_parameter_1338).tags, $1)) SELECT CASE WHEN CASE WHEN NOT (EXISTS (SELECT 1 FROM pg_catalog.unnest($1) WITH ORDINALITY AS bound_cells(value, position) WHERE pg_catalog.get_bit('x5'::pg_catalog.varbit, CAST(position AS pg_catalog.int4) OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END) WHERE array_parameter_1338.id = $2",
+					"UPDATE pg_temp.array_parameter_1338 SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $1)) SELECT CASE WHEN CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT pg_catalog.unnest($1) AS value, pg_catalog.generate_series(1, pg_catalog.cardinality($1)) AS position) AS bound_cells WHERE pg_catalog.get_bit('x5'::pg_catalog.varbit, CAST(position AS pg_catalog.int4) OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END) WHERE array_parameter_1338.id = $2",
 					[dense, 1],
 				]);
 				await client.query('SET array_nulls = on');
@@ -2567,7 +3117,7 @@ saved | select id, tags`;
 					laterUpdate.dump().sql,
 					laterUpdate.dump().parameters,
 				]).toStrictEqual([
-					"UPDATE array_parameter_1338 SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::array_parameter_1338).tags, $1)) SELECT CASE WHEN CASE WHEN NOT (($1)[2][2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END) WHERE array_parameter_1338.id = $2",
+					"UPDATE pg_temp.array_parameter_1338 SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $1)) SELECT CASE WHEN CASE WHEN NOT (($1)[2][2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END) WHERE array_parameter_1338.id = $2",
 					[later, 1],
 				]);
 				await client.query('SET array_nulls = on');
@@ -2629,14 +3179,34 @@ saved | select id, tags`;
 						.update('array_parameter_1338')
 						.where(eq('id', 1))
 						.set({ tags: nativeArray(values as unknown[]) });
+					const pruned =
+						code === '22P02'
+							? db
+									.update('array_parameter_1338')
+									.where(eq('id', 999))
+									.set({ tags: nativeArray(values as unknown as unknown[]) })
+							: undefined;
 					expect([invalid.dump().sql, invalid.dump().parameters]).toStrictEqual(
 						[
-							'UPDATE array_parameter_1338 SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::array_parameter_1338).tags, $1)) SELECT $1) WHERE array_parameter_1338.id = $2',
+							'UPDATE pg_temp.array_parameter_1338 SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $1)) SELECT $1) WHERE array_parameter_1338.id = $2',
 							[values, 1],
 						],
 					);
 					for (const setting of ['on', 'off'] as const) {
 						await client.query(`SET array_nulls = ${setting}`);
+						if (pruned) {
+							expect([
+								pruned.dump().sql,
+								pruned.dump().parameters,
+							]).toStrictEqual([
+								'UPDATE pg_temp.array_parameter_1338 SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $1)) SELECT $1) WHERE array_parameter_1338.id = $2',
+								[values, 999],
+							]);
+							await expect(pruned.execute()).rejects.toMatchObject({
+								code: '22P02',
+								message: 'malformed array literal: "{{"a",NULL},{"b"}}"',
+							});
+						}
 						await expect(invalid.execute()).rejects.toMatchObject(
 							code === '22P02'
 								? {
@@ -2699,7 +3269,7 @@ END $$; CREATE DOMAIN pg_temp.toggled_text_1338 AS text CHECK (pg_temp.array_tog
 					expr: { kind: 'param', value: values },
 				});
 				expect([query.sql, query.parameters]).toStrictEqual([
-					"SELECT CASE WHEN CASE WHEN NOT (EXISTS (SELECT 1 FROM pg_catalog.unnest(CAST($1 AS pg_temp.toggled_text_1338[])) WITH ORDINALITY AS bound_cells(value, position) WHERE pg_catalog.get_bit('x50'::pg_catalog.varbit, CAST(position AS pg_catalog.int4) OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('array cast: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_temp.toggled_text_1338[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS pg_temp.toggled_text_1338[]) ELSE NULL END",
+					"SELECT CAST(CASE WHEN CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_temp.toggled_text_1338[])) AS value, pg_catalog.generate_series(1, pg_catalog.cardinality(CAST($1 AS pg_temp.toggled_text_1338[]))) AS position) AS bound_cells WHERE pg_catalog.get_bit('x50'::pg_catalog.varbit, CAST(position AS pg_catalog.int4) OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('array cast: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_temp.toggled_text_1338[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS pg_temp.toggled_text_1338[]) ELSE NULL END AS pg_temp.toggled_text_1338[])",
 					[values],
 				]);
 				await expect(adapter.execute(query)).rejects.toMatchObject({
@@ -2744,10 +3314,10 @@ END $$; CREATE DOMAIN pg_temp.toggled_text_1338 AS text CHECK (pg_temp.array_tog
 						set: { tags: original },
 						where: eq('id', 1),
 					},
-					{ model: arraySchema.model },
+					{ model: arraySchema.model, schemaName: 'pg_temp' },
 				);
 				expect([update.sql, update.parameters]).toStrictEqual([
-					'UPDATE array_parameter_1338 SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::array_parameter_1338).tags, $1)) SELECT $1) WHERE array_parameter_1338.id = $2',
+					'UPDATE pg_temp.array_parameter_1338 SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $1)) SELECT $1) WHERE array_parameter_1338.id = $2',
 					[['a', 'b'], 1],
 				]);
 				expect(Object.isFrozen(update.parameters)).toBe(true);
@@ -2769,7 +3339,7 @@ END $$; CREATE DOMAIN pg_temp.toggled_text_1338 AS text CHECK (pg_temp.array_tog
 						set: { tags: nullable },
 						where: eq('id', 1),
 					},
-					{ model: arraySchema.model },
+					{ model: arraySchema.model, schemaName: 'pg_temp' },
 				);
 				expect([guarded.sql, guarded.parameters]).toStrictEqual([
 					setSql,
@@ -2800,17 +3370,45 @@ END $$; CREATE DOMAIN pg_temp.toggled_text_1338 AS text CHECK (pg_temp.array_tog
 				const fromOrm = db.selectExpression(cast(param(['m', 'n']), 'text[]'));
 				(fromOrm.parameters[0] as unknown[])[1] = null;
 				expect(await fromOrm.execute()).toStrictEqual([{ text: ['m', 'n'] }]);
+				const nullableExpression = ['m', null];
 				const withNull = db.selectExpression(
-					cast(param(['m', null]), 'text[]'),
+					cast(param(nullableExpression), 'text[]'),
 				);
 				expect([withNull.sql, withNull.parameters]).toStrictEqual([
-					"SELECT CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array cast: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS text[]) ELSE NULL END",
+					"SELECT CAST(CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array cast: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS text[]) ELSE NULL END AS text[])",
 					[['m', null]],
 				]);
 				(withNull.parameters[0] as unknown[])[1] = 'published';
+				nullableExpression[0] = 'changed';
 				await expect(withNull.execute()).rejects.toMatchObject({
 					code: '22P02',
 				});
+				const directNullableSource = ['q', null];
+				const directNullable = adapter.compileSelectExpression(
+					cast(param(directNullableSource), 'text[]').intent,
+					{ model: arraySchema.model },
+				);
+				expect([directNullable.sql, directNullable.parameters]).toStrictEqual([
+					"SELECT CAST(CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array cast: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS text[]) ELSE NULL END AS text[])",
+					[['q', null]],
+				]);
+				(directNullable.parameters[0] as unknown[])[1] = 'published';
+				directNullableSource[0] = 'changed';
+				await expect(adapter.execute(directNullable)).rejects.toMatchObject({
+					code: '22P02',
+				});
+				await expect(
+					(async () => {
+						for await (const _row of adapter.stream(directNullable)) {
+						}
+					})(),
+				).rejects.toMatchObject({ code: '22P02' });
+				await client.query('SET array_nulls = on');
+				expect(await withNull.execute()).toStrictEqual([{ text: ['m', null] }]);
+				expect(await adapter.execute(directNullable)).toStrictEqual([
+					{ text: ['q', null] },
+				]);
+				await client.query('SET array_nulls = off');
 				const ordinary = adapter.compile(
 					planQuery(
 						{
@@ -2893,6 +3491,7 @@ END $$; CREATE DOMAIN pg_temp.toggled_text_1338 AS text CHECK (pg_temp.array_tog
 				const firstNull = [values[1]!, values[0]!];
 				const positiveFirst = compile(false, firstNull);
 				const negativeDirect = compile(true, firstNull, true);
+				const negativeDirectSecond = compile(true, values, true);
 				const check = (number: number) =>
 					`CASE WHEN CASE WHEN NOT ((CAST($${number} AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('in list: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($${number} AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $${number} ELSE NULL END`;
 				expect([positive.sql, positive.parameters]).toStrictEqual([
@@ -2911,6 +3510,13 @@ END $$; CREATE DOMAIN pg_temp.toggled_text_1338 AS text CHECK (pg_temp.array_tog
 					`SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE array_parameter_1338.tags NOT IN (${check(1)}, $2)`,
 					firstNull,
 				]);
+				expect([
+					negativeDirectSecond.sql,
+					negativeDirectSecond.parameters,
+				]).toStrictEqual([
+					`SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE array_parameter_1338.tags NOT IN ($1, ${check(2)})`,
+					values,
+				]);
 				for (const setting of ['on', 'off'] as const) {
 					await client.query(`SET array_nulls = ${setting}`);
 					if (setting === 'off') {
@@ -2928,6 +3534,9 @@ END $$; CREATE DOMAIN pg_temp.toggled_text_1338 AS text CHECK (pg_temp.array_tog
 								code: '22P02',
 							},
 						);
+						await expect(
+							adapter.execute(negativeDirectSecond),
+						).rejects.toMatchObject({ code: '22P02' });
 					} else {
 						expect(await adapter.execute(positive)).toStrictEqual([
 							{ id: 1 },
@@ -2939,6 +3548,9 @@ END $$; CREATE DOMAIN pg_temp.toggled_text_1338 AS text CHECK (pg_temp.array_tog
 							{ id: 2 },
 						]);
 						expect(await adapter.execute(negativeDirect)).toStrictEqual([]);
+						expect(await adapter.execute(negativeDirectSecond)).toStrictEqual(
+							[],
+						);
 					}
 					expect(
 						(
@@ -2991,6 +3603,28 @@ END $$; CREATE DOMAIN pg_temp.toggled_text_1338 AS text CHECK (pg_temp.array_tog
 							op('=', param(['a', null]), exprRef('tags')).as('matches'),
 						])
 						.orderBy('id'),
+					db
+						.select('array_parameter_1338')
+						.columns([
+							'id',
+							op(
+								'=',
+								exprRef('array_parameter_1338.tags'),
+								param(['a', null]),
+							).as('matches'),
+						])
+						.orderBy('id'),
+					db
+						.select('array_parameter_1338')
+						.columns([
+							'id',
+							op(
+								'=',
+								param(['a', null]),
+								exprRef('array_parameter_1338.tags'),
+							).as('matches'),
+						])
+						.orderBy('id'),
 				];
 				const filtered = [
 					db
@@ -3004,6 +3638,16 @@ END $$; CREATE DOMAIN pg_temp.toggled_text_1338 AS text CHECK (pg_temp.array_tog
 						.where(op('=', param(['a', null]), exprRef('tags')))
 						.orderBy('id'),
 				];
+				const castCompared = db
+					.select('array_parameter_1338')
+					.columns(['id'])
+					.where(cast(exprRef('tags'), 'text[]').eq(param(['a', null])))
+					.orderBy('id');
+				const directCompared = db
+					.select('array_parameter_1338')
+					.columns(['id'])
+					.where(eq('tags', param(['a', null])))
+					.orderBy('id');
 				const range = [
 					db
 						.select('array_parameter_1338')
@@ -3041,7 +3685,7 @@ END $$; CREATE DOMAIN pg_temp.toggled_text_1338 AS text CHECK (pg_temp.array_tog
 				const upper = between(['a', ''], ['z', null]);
 				for (const [index, query] of projected.entries())
 					expect([query.dump().sql, query.dump().params]).toStrictEqual([
-						`SELECT array_parameter_1338.id, ${index === 0 ? `tags = ${check(1, 'operator')}` : `${check(1, 'operator')} = tags`} AS matches FROM array_parameter_1338 ORDER BY array_parameter_1338.id ASC`,
+						`SELECT array_parameter_1338.id, ${index % 2 === 0 ? `${index > 1 ? 'array_parameter_1338.' : ''}tags = ${check(1, 'operator')}` : `${check(1, 'operator')} = ${index > 1 ? 'array_parameter_1338.' : ''}tags`} AS matches FROM array_parameter_1338 ORDER BY array_parameter_1338.id ASC`,
 						[['a', null]],
 					]);
 				for (const [index, query] of filtered.entries())
@@ -3049,6 +3693,20 @@ END $$; CREATE DOMAIN pg_temp.toggled_text_1338 AS text CHECK (pg_temp.array_tog
 						`SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE ${index === 0 ? `array_parameter_1338.tags = ${check(1, 'operator')}` : `${check(1, 'operator')} = array_parameter_1338.tags`} ORDER BY array_parameter_1338.id ASC`,
 						[['a', null]],
 					]);
+				expect([
+					castCompared.dump().sql,
+					castCompared.dump().params,
+				]).toStrictEqual([
+					`SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE CAST(array_parameter_1338.tags AS text[]) = ${check(1, 'comparison')} ORDER BY array_parameter_1338.id ASC`,
+					[['a', null]],
+				]);
+				expect([
+					directCompared.dump().sql,
+					directCompared.dump().params,
+				]).toStrictEqual([
+					`SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE array_parameter_1338.tags = ${check(1, 'comparison')} ORDER BY array_parameter_1338.id ASC`,
+					[['a', null]],
+				]);
 				for (const [index, query] of range.entries())
 					expect([query.dump().sql, query.dump().params]).toStrictEqual([
 						`SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE array_parameter_1338.tags ${['@>', '&&', '<@'][index]} ${check(1, 'range')}`,
@@ -3071,7 +3729,13 @@ END $$; CREATE DOMAIN pg_temp.toggled_text_1338 AS text CHECK (pg_temp.array_tog
 				for (const setting of ['on', 'off'] as const) {
 					await client.query(`SET array_nulls = ${setting}`);
 					if (setting === 'off') {
-						for (const query of [...projected, ...filtered, ...range])
+						for (const query of [
+							...projected,
+							...filtered,
+							castCompared,
+							directCompared,
+							...range,
+						])
 							await expect(query.all()).rejects.toMatchObject({
 								code: '22P02',
 							});
@@ -3089,6 +3753,8 @@ END $$; CREATE DOMAIN pg_temp.toggled_text_1338 AS text CHECK (pg_temp.array_tog
 							]);
 						for (const query of filtered)
 							expect(await query.all()).toStrictEqual([{ id: 1 }]);
+						expect(await castCompared.all()).toStrictEqual([{ id: 1 }]);
+						expect(await directCompared.all()).toStrictEqual([{ id: 1 }]);
 						expect(await range[0]!.all()).toStrictEqual([]);
 						expect(await range[1]!.all()).toStrictEqual([{ id: 1 }, { id: 2 }]);
 						expect(await range[2]!.all()).toStrictEqual([]);
@@ -11991,7 +12657,7 @@ describe('a composite batch column (#1225)', () => {
 			[
 				[
 					['(7,8)', null],
-					['(9,10)', '(11,12)'],
+					[null, '(11,12)'],
 				],
 				[1, 2],
 			],
@@ -12001,11 +12667,11 @@ describe('a composite batch column (#1225)', () => {
 		);
 		const read = orm.from(source).orderBy('batch.ord');
 		expect([read.dump().sql, read.dump().params]).toStrictEqual([
-			"SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS r1225.int_pair[])) AS pairs, pg_catalog.unnest(CAST($2 AS integer[])) AS id, pg_catalog.unnest(ARRAY(SELECT g FROM pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS r1225.int_pair[])), pg_catalog.cardinality(CAST($2 AS integer[])))) AS g ORDER BY g)) AS ord WHERE CASE WHEN NOT ((CAST($1 AS r1225.int_pair[]))[1][2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS r1225.int_pair[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS batch ORDER BY batch.ord ASC",
+			"SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS r1225.int_pair[])) AS pairs, pg_catalog.unnest(CAST($2 AS integer[])) AS id, pg_catalog.unnest(ARRAY(SELECT g FROM pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS r1225.int_pair[])), pg_catalog.cardinality(CAST($2 AS integer[])))) AS g ORDER BY g)) AS ord WHERE CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT pg_catalog.unnest(CAST($1 AS r1225.int_pair[])) AS value, pg_catalog.generate_series(1, pg_catalog.cardinality(CAST($1 AS r1225.int_pair[]))) AS position) AS bound_cells WHERE pg_catalog.get_bit('x6'::pg_catalog.varbit, CAST(position AS pg_catalog.int4) OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS r1225.int_pair[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS batch ORDER BY batch.ord ASC",
 			[
 				[
 					['(7,8)', null],
-					['(9,10)', '(11,12)'],
+					[null, '(11,12)'],
 				],
 				[1, 2],
 			],
@@ -12019,8 +12685,51 @@ describe('a composite batch column (#1225)', () => {
 					expect(await read.all()).toStrictEqual([
 						{ pairs: '(7,8)', id: 1, ord: '1' },
 						{ pairs: null, id: 2, ord: '2' },
-						{ pairs: '(9,10)', id: null, ord: '3' },
+						{ pairs: null, id: null, ord: '3' },
 						{ pairs: '(11,12)', id: null, ord: '4' },
+					]);
+			}
+		} finally {
+			await pool.query('RESET array_nulls');
+		}
+	});
+
+	it('guards a two-by-three native text batch parameter', async () => {
+		const source = batchValues(
+			[
+				[
+					['a', 'b', 'c'],
+					[null, null, 'f'],
+				],
+				[1, 2],
+			],
+			['tags', 'id'],
+			['text[]', 'integer'],
+		);
+		const read = orm.from(source);
+		expect([read.dump().sql, read.dump().params]).toStrictEqual([
+			"SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS text[])) AS tags, pg_catalog.unnest(CAST($2 AS integer[])) AS id WHERE CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT pg_catalog.unnest(CAST($1 AS text[])) AS value, pg_catalog.generate_series(1, pg_catalog.cardinality(CAST($1 AS text[]))) AS position) AS bound_cells WHERE pg_catalog.get_bit('x18'::pg_catalog.varbit, CAST(position AS pg_catalog.int4) OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS batch",
+			[
+				[
+					['a', 'b', 'c'],
+					[null, null, 'f'],
+				],
+				[1, 2],
+			],
+		]);
+		try {
+			for (const setting of ['off', 'on'] as const) {
+				await pool.query(`SET array_nulls = ${setting}`);
+				if (setting === 'off')
+					await expect(read.all()).rejects.toMatchObject({ code: '22P02' });
+				else
+					expect(await read.all()).toStrictEqual([
+						{ tags: 'a', id: 1 },
+						{ tags: 'b', id: 2 },
+						{ tags: 'c', id: null },
+						{ tags: null, id: null },
+						{ tags: null, id: null },
+						{ tags: 'f', id: null },
 					]);
 			}
 		} finally {

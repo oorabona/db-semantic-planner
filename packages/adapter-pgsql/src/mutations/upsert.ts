@@ -35,7 +35,7 @@ import {
 	type MutationColumnAddress,
 	type MutationColumnMetadata,
 	type MutationTableMetadata,
-	mutationColumnType,
+	mutationColumnValueType,
 	mutationColumnWitness,
 	valueToNode,
 } from './mutation-compiler.js';
@@ -215,7 +215,7 @@ export function buildOnConflictClause(
 					val: valueToNode(
 						config.updateValues.get(col),
 						state,
-						mutationColumnType(config.columnTypes, col),
+						mutationColumnValueType(config.columnTypes, col),
 						true,
 						mutationColumnWitness(config.columnTypes, col),
 					),
@@ -272,7 +272,7 @@ export function compileUpsert(
 				valueToParam(
 					state,
 					val,
-					mutationColumnType(config.columnTypes, dbColumns[index]!),
+					mutationColumnValueType(config.columnTypes, dbColumns[index]!),
 					mutationColumnWitness(config.columnTypes, dbColumns[index]!),
 				),
 			),

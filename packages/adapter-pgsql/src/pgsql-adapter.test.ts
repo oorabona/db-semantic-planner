@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm';
 import { plan as nativePlan, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
 /**
  * PgAdapter Unit Tests
@@ -8,6 +9,7 @@ import { plan as nativePlan, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
 import {
 	and,
 	any,
+	array,
 	cast,
 	createOrm,
 	eq,
@@ -148,6 +150,66 @@ function hitCounters() {
 }
 
 describe('captured compiled parameters', () => {
+	it('binds two observations of the same getter array at their own positions', async () => {
+		const { orm, pool } = captureReadFixture();
+		let reads = 0;
+		const input: (string | null)[] = ['a', null];
+		Object.defineProperty(input, 1, {
+			configurable: true,
+			enumerable: true,
+			get() {
+				return reads++ === 0 ? null : 'b';
+			},
+		});
+		const query = orm.selectExpression(
+			array(cast(param(input), 'text[]'), cast(param(input), 'text[]')),
+		);
+		expect([query.sql, query.parameters.length, reads]).toStrictEqual([
+			"SELECT ARRAY[CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array cast: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS text[]) ELSE NULL END, CAST($2 AS text[])]",
+			2,
+			2,
+		]);
+		await query.execute();
+		const sent = vi.mocked(pool.query).mock.lastCall;
+		expect(sent?.[0]).toBe(query.sql);
+		expect((sent as unknown[])[1]).toStrictEqual([
+			['a', null],
+			['a', 'b'],
+		]);
+	});
+
+	it('captures cross-realm dates, shared views, JSON and accessor values', async () => {
+		const { orm, pool } = captureReadFixture();
+		const date = runInNewContext(
+			"new Date('2025-01-02T00:00:00.000Z')",
+		) as Date;
+		const shared = runInNewContext(
+			'new Uint8Array(new SharedArrayBuffer(2))',
+		) as Uint8Array;
+		shared.set([10, 0]);
+		const plain = runInNewContext("({tag: 'saved'})") as { tag: string };
+		let getterValue = 'saved';
+		const getter = Object.defineProperty({}, 'tag', {
+			enumerable: true,
+			get: () => getterValue,
+		});
+		const result = orm.selectExpression(
+			cast(param([date, shared, plain, getter]), 'text[]'),
+		);
+		date.setUTCFullYear(2028);
+		shared[0] = 20;
+		plain.tag = 'changed';
+		getterValue = 'changed';
+		await result.execute();
+		const sent = vi.mocked(pool.query).mock.lastCall;
+		expect(sent?.[0]).toBe('SELECT CAST($1 AS text[])');
+		const leaves = ((sent as unknown[])[1] as unknown[][])[0]!;
+		expect(leaves[0]).toStrictEqual(new Date('2025-01-02T00:00:00.000Z'));
+		expect(Array.from(leaves[1] as Uint8Array)).toStrictEqual([10, 0]);
+		expect(JSON.stringify(leaves[2])).toBe('{"tag":"saved"}');
+		expect(JSON.stringify(leaves[3])).toBe('{"tag":"saved"}');
+	});
+
 	it('captures a top-level plain-object parameter without reading its accessor', async () => {
 		const { orm, pool } = captureReadFixture();
 		let reads = 0;
@@ -167,9 +229,11 @@ describe('captured compiled parameters', () => {
 		value.nested.tag = 'edited';
 		await result.execute();
 		expect(reads).toBe(0);
-		expect(pool.query).toHaveBeenLastCalledWith('SELECT CAST($1 AS jsonb)', [
-			{ nested: { tag: 'saved' } },
-		]);
+		const sent = vi.mocked(pool.query).mock.lastCall;
+		expect(sent?.[0]).toBe('SELECT CAST($1 AS jsonb)');
+		expect(JSON.stringify(((sent as unknown[])[1] as unknown[])[0])).toBe(
+			'{"nested":{"tag":"saved"}}',
+		);
 	});
 
 	it('detaches mutable native array leaves from both published and original values', async () => {
@@ -185,6 +249,7 @@ describe('captured compiled parameters', () => {
 		];
 		const result = orm.selectExpression(cast(param(original), 'text[]'));
 		const published = result.parameters[0] as unknown[];
+		const publishedBuffer = published[0] as Buffer;
 		(original[0] as Buffer)[0] = 120;
 		(original[1] as Date).setUTCDate(3);
 		(original[2] as Uint8Array)[0] = 9;
@@ -202,15 +267,19 @@ describe('captured compiled parameters', () => {
 		});
 		expect(Object.isFrozen(result.parameters)).toBe(true);
 		await result.execute();
-		expect(pool.query).toHaveBeenLastCalledWith('SELECT CAST($1 AS text[])', [
-			[
-				Buffer.from('abc'),
-				new Date('2025-01-02T00:00:00.000Z'),
-				Uint8Array.of(1, 2),
-				{ tag: 'saved' },
-				Uint8Array.of(5, 6),
-			],
+		const sent = vi.mocked(pool.query).mock.lastCall;
+		expect(sent?.[0]).toBe('SELECT CAST($1 AS text[])');
+		const sentArray = ((sent as unknown[])[1] as unknown[][])[0]!;
+		expect(
+			Object.is(publishedBuffer.buffer, (sentArray[0] as Buffer).buffer),
+		).toBe(false);
+		expect(sentArray.slice(0, 3)).toStrictEqual([
+			Buffer.from('abc'),
+			new Date('2025-01-02T00:00:00.000Z'),
+			Uint8Array.of(1, 2),
 		]);
+		expect(JSON.stringify(sentArray[3])).toBe('{"tag":"saved"}');
+		expect(sentArray[4]).toStrictEqual(Uint8Array.of(5, 6));
 	});
 
 	it('reuses typed ANY templates only for the same null-position guard', async () => {
@@ -221,7 +290,7 @@ describe('captured compiled parameters', () => {
 		const sparse = read([1, null]);
 		const sparseFresh = sparse.dump();
 		const sparseRepeat = sparse.dump();
-		expect(sparseRepeat.params[0]).toBe(sparseFresh.params[0]);
+		expect(sparseRepeat.params[0]).toStrictEqual(sparseFresh.params[0]);
 		const moved = read([null, 1]);
 		const undefinedLeaf = read([1, undefined] as unknown as (number | null)[]);
 		const hole = [1, 2];
@@ -258,6 +327,16 @@ describe('captured compiled parameters', () => {
 		await read([3, null]).all();
 		sparseHit();
 		expect(pool.query).toHaveBeenLastCalledWith(atTwo, [[3, null]]);
+		const hitValues = [5, null] as (number | null)[];
+		const hitQuery = read(hitValues);
+		const publishedHit = hitQuery.dump();
+		const secondHit = hitCounters();
+		await hitQuery.all();
+		secondHit();
+		hitValues[0] = 6;
+		(publishedHit.params[0] as (number | string | null)[])[1] = 'published';
+		await hitQuery.all();
+		expect(pool.query).toHaveBeenLastCalledWith(atTwo, [[5, null]]);
 		const movedHit = hitCounters();
 		await read([null, 4]).all();
 		movedHit();
