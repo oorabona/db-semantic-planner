@@ -243,6 +243,9 @@ can cause `54000` and abort a batch that the previous transport accepted.
 Write the generated value in a separate batch with `dbType: 'pg_catalog.jsonb'`
 to keep the previous transport and leave the authored strings in the inferred
 batch. PostgreSQL can also exhaust its per-value rendering limit near 1 GiB.
+For physical `text`, the textual envelope can also hit the per-value limit
+before the direct assignment would. Use explicit `dbType: 'pg_catalog.jsonb'`
+for such a value.
 
 For generated JSON and normalized text, PostgreSQL populates a record to
 produce the assignment value. A domain on another field can check a synthesized

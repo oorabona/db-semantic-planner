@@ -63,16 +63,16 @@ describe('SC-05: basic batch update', () => {
 	it('counts the inferred JSON array against the final bind limit', {
 		timeout: 20_000,
 	}, () => {
-		const adapter = createPgCompileOnlyAdapter({
-			model: schema({ docs: { id: 'integer', doc: 'json' } }).model,
+		const model = schema({ docs: { id: 'integer', doc: 'json' } });
+		const orm = createOrm({
+			schema: model,
+			adapter: createPgCompileOnlyAdapter(),
 		});
 		const compile = (length: number) =>
-			adapter.compileBatchUpdate({
-				type: 'batchUpdate',
-				table: 'docs',
-				matchColumns: ['id'],
-				updates: [{ id: 1, doc: '{ "n": 2 }' }],
-				where: {
+			orm
+				.update('docs')
+				.batchSet('id', [{ id: 1, doc: '{ "n": 2 }' }])
+				.where({
 					kind: 'or',
 					conditions: Array.from({ length }, (_, value) => ({
 						kind: 'comparison',
@@ -80,8 +80,8 @@ describe('SC-05: basic batch update', () => {
 						operator: 'eq',
 						value: { kind: 'param', value },
 					})),
-				},
-			});
+				})
+				.dump();
 		const admitted = compile(65_533);
 		expect(admitted.parameters).toHaveLength(65_535);
 		expect(admitted.parameters.slice(-2)).toStrictEqual([[1], ['{ "n": 2 }']]);

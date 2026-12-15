@@ -37,7 +37,9 @@ import {
 	type UpdateConfig,
 	type UpsertConfig,
 } from '../mutations/index.js';
+import { compileUnnestInsert } from '../mutations/mutation-compiler.js';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
+import { deparse } from '../pgsql-deparser.js';
 import { createPgPhysicalModel } from '../physical-model/index.js';
 import { queryLocal } from '../sql-identifier.js';
 
@@ -1036,6 +1038,45 @@ describe('Mutation Compiler', () => {
 	});
 
 	describe('compileInsert', () => {
+		it('keeps literal dots in the schema and relation of the inferred row type', () => {
+			const state = createState();
+			const table = queryLocal('json.docs');
+			const column = queryLocal('doc');
+			const node = compileUnnestInsert(
+				{
+					table,
+					columns: [column],
+					values: [[' {"n": 1, "n": 2} ']],
+					columnTypes: {
+						doc: {
+							logicalTable: 'docs',
+							logicalColumn: 'doc',
+							physicalName: column,
+							databaseType: 'jsonb',
+							implicitJson: true,
+						},
+					},
+				},
+				createContext('docs', 'tenant.app'),
+				state,
+			);
+			const refusal = `(pg_catalog.jsonb_populate_record(NULL::"tenant.app"."json.docs", '[]'::pg_catalog.jsonb)).doc`;
+			expect(deparse(node)).toBe(
+				[
+					'INSERT INTO "tenant.app"."json.docs" (doc) SELECT',
+					"CASE WHEN 'jsonb'::pg_catalog.regtype OPERATOR(pg_catalog.<>) 'pg_catalog.jsonb'::pg_catalog.regtype",
+					`THEN ${refusal}`,
+					"WHEN pg_catalog.pg_typeof(dbsp_array.dbsp_value0) OPERATOR(pg_catalog.=) 'pg_catalog.jsonb'::pg_catalog.regtype THEN dbsp_array.dbsp_value0",
+					"WHEN pg_catalog.pg_typeof(dbsp_array.dbsp_value0) OPERATOR(pg_catalog.=) 'pg_catalog.json'::pg_catalog.regtype THEN dbsp_array.dbsp_value0",
+					"WHEN pg_catalog.pg_typeof(dbsp_array.dbsp_value0) OPERATOR(pg_catalog.=) 'pg_catalog.text'::pg_catalog.regtype",
+					`THEN CASE WHEN dbsp_array.dbsp_value0 IS NULL THEN dbsp_array.dbsp_value0 ELSE (pg_catalog.json_populate_record(NULL::"tenant.app"."json.docs", pg_catalog.json_build_object('doc', CAST(CAST(CAST(dbsp_array.dbsp_value0 AS pg_catalog.text) AS pg_catalog.jsonb) AS pg_catalog.text)))).doc END`,
+					`ELSE ${refusal} END AS doc`,
+					'FROM (SELECT pg_catalog.unnest(CASE WHEN false THEN ARRAY[(NULL::"tenant.app"."json.docs").doc] ELSE $1 END) AS dbsp_value0) AS dbsp_array',
+				].join(' '),
+			);
+			expect(state.parameters).toStrictEqual([[' {"n": 1, "n": 2} ']]);
+		});
+
 		it('should compile basic INSERT statement', () => {
 			const ctx = createContext('users');
 			const state = createState();
