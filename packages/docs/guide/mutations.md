@@ -331,12 +331,25 @@ also applies to explicit conflict SET assignments when the insert uses
 `.from(batch)`. Match keys and `batchValues()` write sources have separate
 carrier checks.
 
+For an ordinary PostgreSQL JSON assignment, `values()`, `set()` and
+`doUpdate()` refuse `Set`, `Map`, `WeakSet` and `WeakMap` values when the
+compiler can inspect them without triggering a Proxy trap and finds no
+serializer. The check uses the JSON column definition below and covers
+the value inside an explicit `param()`, including collections from another
+JavaScript realm. Ordinary documents, class instances with enumerable own
+fields, and values with `toJSON` or `toPostgres` keep their usual encoding.
+Pass `[...value]` for a `Set`, `Object.fromEntries(value)` or `[...value]`
+for a `Map`, and the original JSON data for a weak collection. The compiler
+names the column before submitting the statement, including when a `BEFORE`
+trigger would rewrite the value or `ON CONFLICT DO NOTHING` would skip the row.
+
 ### JSON arrays
 
 A JavaScript array written to a json column is bound as the text `JSON.stringify(value)` returns, bare or in
 `param()`, in `values()`, `set()`, `doUpdate()`, batch inserts and upserts, `batchSet().set()` and NQL tag mutations;
 a `batchSet()` row cell takes a bare array only (a `param()` cell is refused, as every expression cell is). A json column here is one whose logical type is `json` or `jsonb` and whose
-declared type is the catalog type: no `dbType`, or `json`/`jsonb` (unquoted, any case, optionally in `pg_catalog`). So
+declared type is the catalog type: no `dbType`, or `json`/`jsonb`, optionally in `pg_catalog`. Unquoted names ignore
+case. Quoted names must match the catalog spelling exactly. So
 `[]` is stored as `[]` and `[1, 2]` as `[1, 2]`. In ordinary mutations, `undefined`, `NaN` and `Infinity` elements become
 `null` and a `Date` its ISO string, as `JSON.stringify` does; an NQL interpolation keeps NQL's parameter checks, which
 refuse `undefined` and non-finite numbers at the top level and inside nested arrays. A string is bound as given (jsonb

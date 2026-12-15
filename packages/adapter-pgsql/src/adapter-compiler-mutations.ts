@@ -562,28 +562,69 @@ function getColumnTypes(
 type MutationValuePosition = 'SET' | 'DO UPDATE SET' | 'VALUES';
 
 /**
- * The JSON text to bind for a JavaScript array written to a json/jsonb column
- * of one statement's table (#1135): a bare array, a public `param(array)` or
- * the structural `{ kind: 'param', value: array }`, unwrapped once. Undefined
- * when the value is no array, the column is unknown, or the column keeps a
- * JavaScript array; a column the json predicate refuses throws.
+ * Prepare JSON array bind text and register scalar objects for validation.
+ * Accepted scalar objects retain the driver's existing binding behavior.
  */
-type JsonArrayWriter = (column: string, value: unknown) => string | undefined;
+type JsonAssignmentWriter = (
+	column: string,
+	value: unknown,
+) => string | undefined;
 
-function jsonArrayWriter(
+const collectionProbeKey = {};
+const weakCollectionConversion =
+	'Pass the original data as a plain JSON value.';
+const jsonCollectionBrands = [
+	{
+		name: 'Set',
+		has: Set.prototype.has,
+		conversion: 'Pass [...value] as JSON data.',
+	},
+	{
+		name: 'Map',
+		has: Map.prototype.has,
+		conversion: 'Pass Object.fromEntries(value) or [...value] as JSON data.',
+	},
+	{
+		name: 'WeakSet',
+		has: WeakSet.prototype.has,
+		conversion: weakCollectionConversion,
+	},
+	{
+		name: 'WeakMap',
+		has: WeakMap.prototype.has,
+		conversion: weakCollectionConversion,
+	},
+] as const;
+
+function jsonCollectionBrand(value: object) {
+	for (const brand of jsonCollectionBrands) {
+		try {
+			// The intrinsic throws when the receiver lacks its collection slot.
+			brand.has.call(value, collectionProbeKey);
+		} catch {
+			continue;
+		}
+		return brand;
+	}
+}
+
+function jsonAssignmentWriter(
 	deps: AdapterCompilerDeps,
 	table: string,
 	operation: 'insert' | 'update' | 'upsert',
-): JsonArrayWriter {
+) {
 	const columns = new Map(
 		(deps.model.getTable(table)?.columns ?? []).map((c) => [c.name, c]),
 	);
 	const dispositions = new Map<string, JsonArrayDisposition>();
-	return (column, value) => {
+	const objects = new Map<object, string>();
+	const write: JsonAssignmentWriter = (column, value) => {
 		// A bare array is the value itself, whatever own properties it has;
 		// only a non-array is unwrapped as a param() intent.
-		const array = Array.isArray(value) ? value : unwrapIssuedParamIntent(value);
-		if (!Array.isArray(array)) return undefined;
+		const payload = Array.isArray(value)
+			? value
+			: unwrapIssuedParamIntent(value);
+		if (payload === null || typeof payload !== 'object') return undefined;
 		const columnIR = columns.get(column);
 		if (columnIR === undefined) return undefined;
 		let disposition = dispositions.get(column);
@@ -592,9 +633,47 @@ function jsonArrayWriter(
 			dispositions.set(column, disposition);
 		}
 		if (disposition.kind === 'keep') return undefined;
-		if (disposition.kind === 'refuse')
-			return refuseJsonArray(column, disposition.declared, operation);
-		return serialiseJsonArray(array, column, operation);
+		if (Array.isArray(payload)) {
+			if (disposition.kind === 'refuse')
+				return refuseJsonArray(column, disposition.declared, operation);
+			return serialiseJsonArray(payload, column, operation);
+		}
+		if (
+			disposition.kind === 'serialise' &&
+			canDetectProxy &&
+			!objects.has(payload)
+		)
+			objects.set(payload, column);
+		return undefined;
+	};
+	return {
+		write,
+		validate() {
+			// Capturing a later cell can change the serializer on an earlier object.
+			// Inspect the captured references after compiling the statement, without
+			// rereading cells or calling the serializers the driver will use.
+			for (const [payload, column] of objects) {
+				const brand = jsonCollectionBrand(payload);
+				if (
+					brand === undefined ||
+					!isOrdinaryMatchObject(payload, false) ||
+					['toJSON', 'toPostgres'].some((key) => {
+						const descriptor = findValueDescriptor(payload, key);
+						return (
+							descriptor !== undefined &&
+							(Object.hasOwn(descriptor, 'value')
+								? typeof descriptor.value === 'function'
+								: typeof descriptor.get === 'function')
+						);
+					})
+				)
+					continue;
+				throw new InvalidOperationError(
+					operation,
+					`column '${column}' requires JSON data. ${brand.name} has no JSON representation. ${brand.conversion}`,
+				);
+			}
+		},
 	};
 }
 
@@ -609,7 +688,8 @@ type MutationValuePreparer = ((
 	column: string,
 ) => unknown) & {
 	readonly jsonArrayInValues: () => boolean;
-	readonly writeJsonArray: JsonArrayWriter;
+	readonly writeJsonAssignment: JsonAssignmentWriter;
+	readonly validateJsonAssignments: () => void;
 	readonly cell: (
 		row: Readonly<Record<string, unknown>>,
 		position: MutationValuePosition,
@@ -648,7 +728,8 @@ function mutationValuePreparer(
 	table: string,
 	operation: 'insert' | 'update' | 'upsert',
 ): MutationValuePreparer {
-	const writeJsonArray = jsonArrayWriter(deps, table, operation);
+	const { write: writeJsonAssignment, validate: validateJsonAssignments } =
+		jsonAssignmentWriter(deps, table, operation);
 	let jsonArrayInValues = false;
 	const valueScope = () => {
 		const allocator = new RangeAllocator();
@@ -696,7 +777,7 @@ function mutationValuePreparer(
 				intent === undefined
 					? leaf
 					: issueValue({ kind: 'param', value: intent.value }, CAPTURED_PARAM);
-			const json = writeJsonArray(column, scalar);
+			const json = writeJsonAssignment(column, scalar);
 			if (json === undefined) return scalar;
 			if (position === 'VALUES') jsonArrayInValues = true;
 			return json;
@@ -728,7 +809,8 @@ function mutationValuePreparer(
 	const capturedRows = new WeakMap<object, Map<string, unknown>>();
 	return Object.assign(prepare, {
 		jsonArrayInValues: () => jsonArrayInValues,
-		writeJsonArray,
+		writeJsonAssignment,
+		validateJsonAssignments,
 		cell(
 			row: Readonly<Record<string, unknown>>,
 			position: MutationValuePosition,
@@ -1128,6 +1210,7 @@ export function compileInsert(
 	const ast = useUnnest
 		? compileUnnestInsertMutation(config, ctx, state)
 		: compileInsertMutation(config, ctx, state);
+	prepare.validateJsonAssignments();
 	if (!useUnnest) assertParameterLimit('insert', state.parameters.length);
 	return compileMutationQuery(ast, intent.table, state, options, deps);
 }
@@ -1469,6 +1552,7 @@ export function compileUpdate(
 	};
 
 	const ast = compileUpdateMutation(config, ctx, state);
+	prepare.validateJsonAssignments();
 	return compileMutationQuery(ast, intent.table, state, options, deps);
 }
 
@@ -1566,7 +1650,7 @@ export function compileBatchUpdate(
 			const read = readMutationCell(row, col, 'update', false);
 			const cell =
 				Array.isArray(read) && !matchColumnSet.has(col)
-					? (prepare.writeJsonArray(col, read) ?? read)
+					? (prepare.writeJsonAssignment(col, read) ?? read)
 					: !matchColumnSet.has(col) &&
 							issuedValueMark(row, FLUENT_BATCH_ROW_IDENTITY) === true
 						? fluentBatchAssignment(read)
@@ -1659,6 +1743,7 @@ export function compileBatchUpdate(
 	};
 
 	const { statement, check } = compileUnnestUpdateMutation(config, ctx, state);
+	prepare.validateJsonAssignments();
 	if (intent.duplicateMatchCheck !== true)
 		return compileMutationQuery(statement, intent.table, state, options, deps);
 	// The projection is the UPDATE's own; the executed statement wraps it.
@@ -2004,6 +2089,7 @@ export function compileUpsert(
 	const ast = useUnnest
 		? compileUnnestUpsertMutation(config, ctx, state)
 		: compileUpsertMutation(config, ctx, state);
+	prepare.validateJsonAssignments();
 	assertParameterLimit('upsert', state.parameters.length);
 	return compileMutationQuery(ast, intent.table, state, options, deps);
 }
@@ -3314,8 +3400,10 @@ function compileSelectMutation(
 		declaredMutationColumn(deps, intent.table, column),
 	);
 	let onConflictClause: OnConflictClause | undefined;
+	let validateJsonAssignments: (() => void) | undefined;
 	if (intent.type === 'upsert_select') {
 		const prepare = mutationValuePreparer(deps, intent.table, 'upsert');
+		validateJsonAssignments = prepare.validateJsonAssignments;
 		const conflictSet = prepareConflictSet(intent.action, prepare);
 		const config: UpsertConfig = {
 			table,
@@ -3368,6 +3456,7 @@ function compileSelectMutation(
 		},
 	} as Node;
 	state.parameters.splice(0, 0, ...source.parameters);
+	validateJsonAssignments?.();
 	assertParameterLimit(operation, state.parameters.length);
 	return compileMutationQuery(ast, intent.table, state, options, deps);
 }

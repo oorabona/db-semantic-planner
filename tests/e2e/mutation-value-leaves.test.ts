@@ -14406,42 +14406,51 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			]);
 		});
 
-		it('keeps a native Proxy prototype opaque through write admission', async () => {
-			const reflection = vi.fn();
-			const prototype = new Proxy(
-				{},
-				{
-					getOwnPropertyDescriptor(target, key) {
-						reflection('getOwnPropertyDescriptor', key);
-						return Reflect.getOwnPropertyDescriptor(target, key);
+		it.each(['document', 'collection'] as const)(
+			'keeps a native Proxy prototype opaque through write admission for a %s',
+			async (kind) => {
+				const reflection = vi.fn();
+				const prototype = new Proxy(
+					{},
+					{
+						getOwnPropertyDescriptor(target, key) {
+							reflection('getOwnPropertyDescriptor', key);
+							return Reflect.getOwnPropertyDescriptor(target, key);
+						},
+						getPrototypeOf(target) {
+							reflection('getPrototypeOf');
+							return Reflect.getPrototypeOf(target);
+						},
+						ownKeys(target) {
+							reflection('ownKeys');
+							return Reflect.ownKeys(target);
+						},
 					},
-					getPrototypeOf(target) {
-						reflection('getPrototypeOf');
-						return Reflect.getPrototypeOf(target);
+				);
+				const target = kind === 'document' ? {} : new Set([1, 2]);
+				const document = Object.assign(
+					Object.setPrototypeOf(target, prototype),
+					{
+						kind: 'param',
+						value: 7,
 					},
-					ownKeys(target) {
-						reflection('ownKeys');
-						return Reflect.ownKeys(target);
-					},
-				},
-			);
-			const document = Object.assign(Object.create(prototype), {
-				kind: 'param',
-				value: 7,
-			});
-			const beforeSubmission = vi.fn(() => reflection.mock.calls.slice());
-			await withBorrowedWriter(beforeSubmission, async (writer) => {
-				const write = writer.insert('posts').values({ id: 1, meta: document });
-				expect(write.dump().parameters[1] === document).toBe(true);
-				expect(reflection).not.toHaveBeenCalled();
-				await write.execute();
-			});
-			expect(beforeSubmission).toHaveBeenCalledOnce();
-			expect(beforeSubmission.mock.results[0]?.value).toEqual([]);
-			expect(await query(`SELECT meta FROM ${posts} WHERE id = 1`)).toEqual([
-				{ meta: { kind: 'param', value: 7 } },
-			]);
-		});
+				);
+				const beforeSubmission = vi.fn(() => reflection.mock.calls.slice());
+				await withBorrowedWriter(beforeSubmission, async (writer) => {
+					const write = writer
+						.insert('posts')
+						.values({ id: 1, meta: document });
+					expect(write.dump().parameters[1] === document).toBe(true);
+					expect(reflection).not.toHaveBeenCalled();
+					await write.execute();
+				});
+				expect(beforeSubmission).toHaveBeenCalledOnce();
+				expect(beforeSubmission.mock.results[0]?.value).toEqual([]);
+				expect(await query(`SELECT meta FROM ${posts} WHERE id = 1`)).toEqual([
+					{ meta: { kind: 'param', value: 7 } },
+				]);
+			},
+		);
 
 		it('does not read an enumerable symbol getter while capturing JSON data', async () => {
 			const read = vi.fn(() => {
@@ -15268,7 +15277,555 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			},
 		);
 
-		it('keeps BEFORE trigger rewrites and the skipped-conflict upsert', async () => {
+		describe.each([
+			{ table: 'posts', column: 'meta', type: 'jsonb' },
+			{ table: 'ev2', column: 'j', type: 'json' },
+		] as const)(
+			'unsupported collections in $type assignments',
+			({ table, column }) => {
+				const kinds = {
+					Set: () => new Set([1, 2]),
+					Map: () => new Map([['kept', 1]]),
+				} as const;
+				it.each([
+					...(['values', 'set', 'doUpdate'] as const).flatMap((path) =>
+						(['Set', 'Map'] as const).map((kind) => ({
+							path,
+							kind,
+							label: kind,
+							value: kinds[kind],
+						})),
+					),
+					...(
+						[
+							{
+								label: 'foreign Set',
+								kind: 'Set',
+								value: () => runInNewContext('new Set([1, 2])'),
+							},
+							{
+								label: 'WeakSet',
+								kind: 'WeakSet',
+								value: () => new WeakSet([{}]),
+							},
+							{
+								label: 'WeakMap',
+								kind: 'WeakMap',
+								value: () => new WeakMap([[{}, 42]]),
+							},
+						] as const
+					).flatMap(({ label, kind, value }) => [
+						{ path: 'values', label, kind, value },
+						{
+							path: 'values',
+							label: `param(${label})`,
+							kind,
+							value: () => param(value()),
+						},
+					]),
+					...(['Set', 'Map'] as const).map((kind) => ({
+						path: 'values',
+						label: `param(${kind})`,
+						kind,
+						value: () => param(kinds[kind]()),
+					})),
+					{
+						path: 'set',
+						label: 'param(Map)',
+						kind: 'Map',
+						value: () => param(kinds.Map()),
+					},
+					{
+						path: 'doUpdate',
+						label: 'param(Map)',
+						kind: 'Map',
+						value: () => param(kinds.Map()),
+					},
+					{
+						path: 'values',
+						label: 'Set without a prototype',
+						kind: 'Set',
+						value: () => Object.setPrototypeOf(new Set([1, 2]), null),
+					},
+					{
+						path: 'values',
+						label: 'Set with throwing brand-property getters',
+						kind: 'Set',
+						value: () => {
+							const get = () => {
+								throw new Error('Brand check read a caller property');
+							};
+							return Object.defineProperties(new Set([1, 2]), {
+								constructor: { get },
+								has: { get },
+								[Symbol.toStringTag]: { get },
+							});
+						},
+					},
+					{
+						path: 'upsert values',
+						label: 'Set',
+						kind: 'Set',
+						value: kinds.Set,
+					},
+					{
+						path: 'set',
+						label: 'Set with a setter-only toJSON',
+						kind: 'Set',
+						value: () =>
+							Object.defineProperty(new Set([1, 2]), 'toJSON', {
+								set() {
+									throw new Error('Setter called');
+								},
+							}),
+					},
+					{
+						path: 'values',
+						label: 'Map with a noncallable toPostgres',
+						kind: 'Map',
+						value: () =>
+							Object.assign(new Map([['kept', 1]]), { toPostgres: false }),
+					},
+				])(
+					'refuses $label in $path before submission',
+					async ({ path, value, kind }) => {
+						const qualified = `${SCHEMA}.${table}`;
+						const conversion = {
+							Set: 'Pass [...value] as JSON data.',
+							Map: 'Pass Object.fromEntries(value) or [...value] as JSON data.',
+							WeakSet: 'Pass the original data as a plain JSON value.',
+							WeakMap: 'Pass the original data as a plain JSON value.',
+						}[kind];
+						const message = `column '${column}' requires JSON data. ${kind} has no JSON representation. ${conversion}`;
+						await query(
+							`INSERT INTO ${qualified} (id, ${column}) VALUES (1, '{"previous":true}')`,
+						);
+						const client = await (await getTestPool()).connect();
+						const adapter = createPgAdapter(client, {
+							model: db.model,
+							schemaName: SCHEMA,
+							borrowedClient: true,
+						});
+						const execute = vi.spyOn(adapter, 'execute');
+						const sent = vi.spyOn(client, 'query');
+						try {
+							const writer = createOrm({ schema: db, adapter });
+							const assignment = { [column]: value() };
+							const write =
+								path === 'values'
+									? writer
+											.insert(table)
+											.values({ id: 2, ...assignment } as never)
+									: path === 'upsert values'
+										? writer
+												.upsert(table)
+												.values({ id: 2, ...assignment } as never)
+												.onConflict(['id'])
+												.doUpdate()
+										: path === 'set'
+											? writer
+													.update(table)
+													.where(eq('id', 1))
+													.set(assignment as never)
+											: writer
+													.upsert(table)
+													.values({ id: 1 })
+													.onConflict(['id'])
+													.doUpdate(assignment as never);
+							const [result] = await Promise.allSettled([write.execute()]);
+							expect(
+								await query(
+									`SELECT id, ${column} AS doc FROM ${qualified} ORDER BY id`,
+								),
+							).toEqual([{ id: 1, doc: { previous: true } }]);
+							expect(result).toMatchObject({
+								status: 'rejected',
+								reason: {
+									name: 'InvalidOperationError',
+									message: expect.stringContaining(message),
+								},
+							});
+							expect(() => write.dump()).toThrow(message);
+							expect(execute).not.toHaveBeenCalled();
+							expect(sent).not.toHaveBeenCalled();
+						} finally {
+							execute.mockRestore();
+							sent.mockRestore();
+							client.release();
+						}
+					},
+				);
+			},
+		);
+
+		it('preserves documents independently of realm, constructor, and collection-like metadata', async () => {
+			class Document {
+				kept = true;
+			}
+			const foreign = runInNewContext(
+				'delete Object.prototype.constructor; ({ kept: true })',
+			);
+			const tagged = { [Symbol.toStringTag]: 'Set', kept: true };
+			const customPrototype = Object.assign(Object.create(Set.prototype), {
+				kept: true,
+			});
+			await orm
+				.insert('ev2')
+				.values([
+					{ id: 1, j: foreign },
+					{ id: 2, j: param(foreign) },
+					{ id: 3, j: new Document() as never },
+					{ id: 4, j: param(new Document()) as never },
+					{ id: 5, j: tagged },
+					{ id: 6, j: customPrototype },
+				])
+				.execute();
+			expect(
+				await query(`SELECT id, j AS doc FROM ${SCHEMA}.ev2 ORDER BY id`),
+			).toEqual([
+				{ id: 1, doc: { kept: true } },
+				{ id: 2, doc: { kept: true } },
+				{ id: 3, doc: { kept: true } },
+				{ id: 4, doc: { kept: true } },
+				{ id: 5, doc: { kept: true } },
+				{ id: 6, doc: { kept: true } },
+			]);
+		});
+
+		it.each(['values', 'later VALUES row', 'set', 'doUpdate'] as const)(
+			'refuses a JSON collection whose serializer is removed during %s compilation',
+			async (path) => {
+				await query(
+					`INSERT INTO ${SCHEMA}.ev2 (id, j) VALUES (1, '{"previous":true}')`,
+				);
+				const client = await (await getTestPool()).connect();
+				const adapter = createPgAdapter(client, {
+					model: db.model,
+					schemaName: SCHEMA,
+					borrowedClient: true,
+				});
+				const execute = vi.spyOn(adapter, 'execute');
+				const sent = vi.spyOn(client, 'query');
+				try {
+					const writer = createOrm({ schema: db, adapter });
+					const collection = new Set([1, 2]);
+					const serialize = vi.fn(() => [...collection]);
+					Object.defineProperty(collection, 'toJSON', {
+						value: serialize,
+						configurable: true,
+					});
+					const capture = vi.fn(() => {
+						Reflect.deleteProperty(collection, 'toJSON');
+						return true;
+					});
+					const assignment = {
+						j: collection as never,
+						j2: {
+							get kept() {
+								return capture();
+							},
+						},
+					};
+					const write =
+						path === 'values'
+							? writer.insert('ev2').values({ id: 2, ...assignment })
+							: path === 'later VALUES row'
+								? writer.insert('ev2').values([
+										{ id: 2, j: assignment.j, j2: null },
+										{ id: 3, j: null, j2: assignment.j2 },
+									])
+								: path === 'set'
+									? writer.update('ev2').where(eq('id', 1)).set(assignment)
+									: writer
+											.upsert('ev2')
+											.values({ id: 1 })
+											.onConflict(['id'])
+											.doUpdate(assignment);
+					const [result] = await Promise.allSettled([write.execute()]);
+					expect(
+						await query(
+							`SELECT id, j::jsonb AS doc FROM ${SCHEMA}.ev2 ORDER BY id`,
+						),
+					).toEqual([{ id: 1, doc: { previous: true } }]);
+					expect(result).toMatchObject({
+						status: 'rejected',
+						reason: {
+							name: 'InvalidOperationError',
+							message: expect.stringContaining("column 'j' requires JSON data"),
+						},
+					});
+					expect(capture).toHaveBeenCalledTimes(1);
+					expect(serialize).not.toHaveBeenCalled();
+					expect(execute).not.toHaveBeenCalled();
+					expect(sent).not.toHaveBeenCalled();
+				} finally {
+					execute.mockRestore();
+					sent.mockRestore();
+					client.release();
+				}
+			},
+		);
+
+		it('uses a serializer installed during capture of a later VALUES row', async () => {
+			const collection = new Set([1, 2]);
+			const serialize = vi.fn(function (this: Set<number>) {
+				return [...this];
+			});
+			const capture = vi.fn(() => {
+				Object.defineProperty(collection, 'toJSON', { value: serialize });
+				return true;
+			});
+			await orm
+				.insert('ev2')
+				.values([
+					{ id: 1, j: collection as never, j2: null },
+					{
+						id: 2,
+						j: null,
+						j2: {
+							get kept() {
+								return capture();
+							},
+						},
+					},
+				])
+				.execute();
+			expect(capture).toHaveBeenCalledOnce();
+			expect(serialize).toHaveBeenCalledOnce();
+			expect(serialize.mock.contexts[0]).toBe(collection);
+			expect(
+				await query(
+					`SELECT id, j AS doc, j2 AS details FROM ${SCHEMA}.ev2 ORDER BY id`,
+				),
+			).toEqual([
+				{ id: 1, doc: [1, 2], details: null },
+				{ id: 2, doc: null, details: { kept: true } },
+			]);
+		});
+
+		it('writes supported JSON values with their existing representations', async () => {
+			const json = vi.fn(function (this: JsonDocument) {
+				return { json: this.payload };
+			});
+			const postgres = vi.fn(function (this: PgDocument) {
+				return { postgres: this.payload };
+			});
+			const resolveJson = vi.fn(function (this: JsonDocument) {
+				return json;
+			});
+			const resolvePostgres = vi.fn(function (this: PgDocument) {
+				return postgres;
+			});
+			class JsonDocument extends Set<number> {
+				readonly payload = 42;
+				get toJSON() {
+					return resolveJson.call(this);
+				}
+			}
+			class PgDocument extends Map<string, number> {
+				readonly payload = 87;
+				get toPostgres() {
+					return resolvePostgres.call(this);
+				}
+			}
+			class MethodJsonDocument extends Set<number> {
+				toJSON() {
+					return { method: 'json' };
+				}
+			}
+			class MethodPgDocument extends Map<string, number> {
+				toPostgres() {
+					return { method: 'pg' };
+				}
+			}
+			const jsonDocument = new JsonDocument();
+			const pgDocument = new PgDocument();
+			const write = orm.insert('ev2').values([
+				{ id: 1, j: { kept: true } },
+				{ id: 2, j: {} },
+				{ id: 3, j: [1, 2] },
+				{ id: 4, j: null },
+				{ id: 5, j: jsonDocument as never },
+				{ id: 6, j: param(pgDocument) as never },
+				{ id: 7, j: JSON.stringify([...new Map([['kept', 1]])]) },
+				{ id: 8, j: new MethodJsonDocument() as never },
+				{ id: 9, j: new MethodPgDocument() as never },
+				{ id: 10, j: { nested: new Set([1, 2]) } as never },
+				{ id: 11, j: cast(param(new Set([1, 2])), 'json') },
+				{ id: 12, j: [...new Set([1, 2])] },
+				{ id: 13, j: Object.fromEntries(new Map([['kept', 1]])) },
+				{ id: 14, j: [...new Map([['kept', 1]])] },
+			]);
+			write.dump();
+			expect(resolveJson).not.toHaveBeenCalled();
+			expect(resolvePostgres).not.toHaveBeenCalled();
+			await write.execute();
+			expect(resolveJson).toHaveBeenCalledOnce();
+			expect(resolveJson.mock.contexts[0]).toBe(jsonDocument);
+			expect(json).toHaveBeenCalledOnce();
+			expect(json.mock.contexts[0]).toBe(jsonDocument);
+			expect(resolvePostgres.mock.calls).toEqual([[], []]);
+			expect(
+				resolvePostgres.mock.contexts.every(
+					(receiver) => receiver === pgDocument,
+				),
+			).toBe(true);
+			expect(postgres).toHaveBeenCalledOnce();
+			expect(postgres.mock.contexts[0]).toBe(pgDocument);
+			expect(
+				await query(
+					`SELECT id, j AS doc, j IS NULL AS is_null FROM ${SCHEMA}.ev2 ORDER BY id`,
+				),
+			).toEqual([
+				{ id: 1, doc: { kept: true }, is_null: false },
+				{ id: 2, doc: {}, is_null: false },
+				{ id: 3, doc: [1, 2], is_null: false },
+				{ id: 4, doc: null, is_null: true },
+				{ id: 5, doc: { json: 42 }, is_null: false },
+				{ id: 6, doc: { postgres: 87 }, is_null: false },
+				{ id: 7, doc: [['kept', 1]], is_null: false },
+				{ id: 8, doc: { method: 'json' }, is_null: false },
+				{ id: 9, doc: { method: 'pg' }, is_null: false },
+				{ id: 10, doc: { nested: {} }, is_null: false },
+				{ id: 11, doc: {}, is_null: false },
+				{ id: 12, doc: [1, 2], is_null: false },
+				{ id: 13, doc: { kept: 1 }, is_null: false },
+				{ id: 14, doc: [['kept', 1]], is_null: false },
+			]);
+		});
+
+		it.each([
+			'batch SET',
+			'batch conflict SET',
+			'CTE conflict SET',
+			'NQL',
+		] as const)(
+			'refuses unsupported JSON data before execution in %s',
+			async (path) => {
+				await seed();
+				const client = await (await getTestPool()).connect();
+				const adapter = createPgAdapter(client, {
+					model: db.model,
+					schemaName: SCHEMA,
+					borrowedClient: true,
+				});
+				const execute = vi.spyOn(adapter, 'execute');
+				const sent = vi.spyOn(client, 'query');
+				try {
+					const writer = createOrm({ schema: db, adapter });
+					const collection = new Set([1, 2]) as never;
+					const error = "column 'meta' requires JSON data";
+					if (path === 'NQL') {
+						const tagged = writer.nql`insert into posts set id = ${2}, meta = ${collection}`;
+						const intent = tagged.toIntentIR();
+						if (intent.type !== 'insert')
+							throw new Error('Expected an insert intent');
+						const cell = intent.values?.[0]?.meta;
+						if (typeof cell !== 'object' || cell === null || !('value' in cell))
+							throw new Error('Expected a parameter cell for meta');
+						expect(cell).toMatchObject({ kind: 'param' });
+						expect(cell.value).toBe(collection);
+						expect(() => tagged.dump()).toThrow(error);
+						await expect(tagged.run()).rejects.toThrow(error);
+					} else {
+						const build = {
+							'batch SET': () =>
+								writer
+									.update('posts')
+									.batchSet('id', [{ id: 1, title: 'changed' }])
+									.set({ meta: collection }),
+							'batch conflict SET': () =>
+								writer
+									.upsert('posts')
+									.from(
+										batchValues(
+											[[1], [proposed]],
+											['id', 'meta'],
+											['int4', 'jsonb'],
+										),
+									)
+									.onConflict(['id'])
+									.doUpdate({ meta: collection }),
+							'CTE conflict SET': () =>
+								writer
+									.withCte('selected')
+									.as(writer.select('posts').columns(['id', 'meta']))
+									.query((scope) =>
+										scope
+											.upsert('posts')
+											.from('selected', { columns: ['id', 'meta'] })
+											.onConflict(['id'])
+											.doUpdate({ meta: collection }),
+									),
+						};
+						const write = build[path]();
+						expect(() => write.dump()).toThrow(error);
+						await expect(write.execute()).rejects.toThrow(error);
+					}
+					expect(execute).not.toHaveBeenCalled();
+					expect(sent).not.toHaveBeenCalled();
+				} finally {
+					execute.mockRestore();
+					sent.mockRestore();
+					client.release();
+				}
+			},
+		);
+
+		it('checks the JSON value accepted by mutation hooks', async () => {
+			await seed();
+			const client = await (await getTestPool()).connect();
+			const adapter = createPgAdapter(client, {
+				model: db.model,
+				schemaName: SCHEMA,
+				borrowedClient: true,
+			});
+			const execute = vi.spyOn(adapter, 'execute');
+			const sent = vi.spyOn(client, 'query');
+			const collection = new Map([['kept', 1]]);
+			const hook = vi.fn((ctx: MutationHookContext) => {
+				const row = ctx.data as { meta: unknown };
+				row.meta = row.meta === collection ? { kept: true } : collection;
+				return undefined;
+			});
+			const writer = createOrm({
+				schema: db,
+				adapter,
+				hooks: createHookManager().beforeMutation(hook),
+			});
+			try {
+				await writer
+					.update('posts')
+					.where(eq('id', 1))
+					.set({ meta: collection as never })
+					.execute();
+				expect(await stored()).toEqual([
+					{ doc: '{"kept": true}', is_null: false },
+				]);
+				expect(hook).toHaveBeenCalledOnce();
+				execute.mockClear();
+				sent.mockClear();
+				await expect(
+					writer
+						.update('posts')
+						.where(eq('id', 1))
+						.set({ meta: { proposed: true } })
+						.execute(),
+				).rejects.toThrow("column 'meta' requires JSON data");
+				expect(hook).toHaveBeenCalledTimes(2);
+				expect(execute).not.toHaveBeenCalled();
+				expect(sent).not.toHaveBeenCalled();
+				expect(await stored()).toEqual([
+					{ doc: '{"kept": true}', is_null: false },
+				]);
+			} finally {
+				execute.mockRestore();
+				sent.mockRestore();
+				client.release();
+			}
+		});
+
+		it('allows valid trigger writes and refuses unsupported assignments before rewrite or skip', async () => {
 			const client = await (await getTestPool()).connect();
 			try {
 				await client.query(`
@@ -15293,23 +15850,24 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					id: { type: 'integer', primaryKey: true },
 					doc: 'jsonb',
 				} as const;
+				const adapter = createPgAdapter(client, { borrowedClient: true });
 				const borrowed = createOrm({
 					schema: schema({
 						dbsp_1291_trigger: columns,
 						dbsp_1291_conflict: columns,
 					}),
-					adapter: createPgAdapter(client, { borrowedClient: true }),
+					adapter,
 				});
 				for (const { id, insertValue, updateValue } of [
 					{
 						id: 1,
-						insertValue: new Set([1]),
-						updateValue: new Map([['value', 2]]),
+						insertValue: {},
+						updateValue: {},
 					},
 					{
 						id: 2,
-						insertValue: param(new Set([1])),
-						updateValue: param(new Map([['value', 2]])),
+						insertValue: param({}),
+						updateValue: param({}),
 					},
 				]) {
 					const expected = [{ id, doc: { supplied_by_trigger: true } }];
@@ -15352,7 +15910,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 							{ id: 1, doc: { proposed: true } },
 						])
 						.onConflict(['id'])
-						.doUpdate({ doc: param(new Set([1])) as never })
+						.doUpdate({ doc: param({}) })
 						.returning(['id', 'doc'])
 						.execute(),
 				).toEqual([{ id: 2, doc: { inserted: true } }]);
@@ -15366,6 +15924,82 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					{ id: 1, doc: '{"existing": true}' },
 					{ id: 2, doc: '{"inserted": true}' },
 				]);
+				const execute = vi.spyOn(adapter, 'execute');
+				const send = vi.spyOn(client, 'query');
+				try {
+					const value = new Set([1]) as never;
+					expect(
+						await borrowed
+							.upsert('dbsp_1291_conflict')
+							.values({ id: 1, doc: {} })
+							.onConflict(['id'])
+							.doNothing()
+							.returning(['id'])
+							.execute(),
+					).toEqual([]);
+					expect(
+						submittedWrites(send.mock.calls, 'INSERT INTO dbsp_1291_conflict '),
+					).toHaveLength(1);
+					execute.mockClear();
+					send.mockClear();
+					const rejected = [
+						borrowed.insert('dbsp_1291_trigger').values({ id: 3, doc: value }),
+						borrowed
+							.update('dbsp_1291_trigger')
+							.where(eq('id', 1))
+							.set({ doc: value }),
+						borrowed
+							.upsert('dbsp_1291_conflict')
+							.values([
+								{ id: 3, doc: { inserted: true } },
+								{ id: 1, doc: { proposed: true } },
+							])
+							.onConflict(['id'])
+							.doUpdate({ doc: value }),
+						borrowed
+							.upsert('dbsp_1291_conflict')
+							.values({ id: 1, doc: value })
+							.onConflict(['id'])
+							.doNothing(),
+					];
+					const messages = [];
+					for (const write of rejected) {
+						const message = await write.execute().then(
+							() => null,
+							(error: Error) => error.message,
+						);
+						messages.push(message);
+					}
+					expect(messages).toEqual([
+						expect.stringContaining(
+							"Invalid insert: column 'doc' requires JSON data",
+						),
+						expect.stringContaining(
+							"Invalid update: column 'doc' requires JSON data",
+						),
+						expect.stringContaining(
+							"Invalid upsert: column 'doc' requires JSON data",
+						),
+						expect.stringContaining(
+							"Invalid upsert: column 'doc' requires JSON data",
+						),
+					]);
+					expect(execute).not.toHaveBeenCalled();
+					expect(send).not.toHaveBeenCalled();
+					expect(
+						(
+							await client.query(
+								'SELECT id, doc FROM dbsp_1291_conflict ORDER BY id',
+							)
+						).rows,
+					).toEqual([
+						{ id: 1, doc: { existing: true } },
+						{ id: 2, doc: { inserted: true } },
+					]);
+				} finally {
+					execute.mockRestore();
+					send.mockRestore();
+				}
 			} finally {
 				await client.query(
 					'DROP TABLE IF EXISTS dbsp_1291_trigger, dbsp_1291_conflict',
