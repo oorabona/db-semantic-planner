@@ -62,13 +62,14 @@ describe('ReplEngine', () => {
 		'requires bang confirmation for a composed NQL write in %s mode',
 		async (mode) => {
 			const definition = {
+				copied: { id: { type: 'integer', primaryKey: true } },
 				source_rows: { id: { type: 'integer', primaryKey: true } },
 				target_rows: { id: { type: 'integer', primaryKey: true } },
 			} as const;
 			const loaded = {
 				definition,
 				model: schema(definition).model,
-				tableNames: ['source_rows', 'target_rows'],
+				tableNames: ['copied', 'source_rows', 'target_rows'],
 			};
 			const executeRaw = vi.fn<DbConnection['executeRaw']>().mockResolvedValue({
 				rows: [{ id: 1 }],
@@ -160,20 +161,63 @@ describe('ReplEngine', () => {
 				);
 				try {
 					const assertFile = join(directory, 'confirmation.assert.dbsp');
-					await writeFile(assertFile, '--- query: 0\ndb.success: true\n');
-					await expect
-						.soft(
-							executeBatch({
-								...options,
-								queries: [write],
-								format: 'json',
-								assertFile,
-							}),
-						)
-						.rejects.toThrow(
-							'Database assertions require execution. Add ! to confirm mutation in query 0.',
-						);
-					expect(executeRaw).not.toHaveBeenCalled();
+					const batchOptions = {
+						...options,
+						format: 'json' as const,
+						assertFile,
+					};
+					await writeFile(assertFile, '--- query: 1\ndb.success: true\n');
+					const withPreview = await executeBatch({
+						...batchOptions,
+						queries: [`${write}!`, write, read],
+					});
+					expect(withPreview.results).toMatchObject([
+						{ dbSuccess: true, sql: writeSql },
+						{ requiresConfirmation: true, sql: writeSql },
+						{ dbSuccess: true, sql: readSql },
+					]);
+					expect(withPreview.assertionSummary).toMatchObject({
+						failed: 1,
+						results: [
+							{
+								queryIndex: 1,
+								assertions: [
+									{
+										type: 'db.success',
+										passed: false,
+										message:
+											'Database assertions require execution. Add ! to confirm this mutation.',
+									},
+								],
+							},
+						],
+					});
+					expect(executeRaw.mock.calls).toStrictEqual([
+						[writeSql, []],
+						[readSql, []],
+					]);
+					executeRaw.mockClear();
+
+					await writeFile(
+						assertFile,
+						'--- match: copied | select id\ndb.success: true\n',
+					);
+					const [bindingLine, finalRead] = write.split('\n') as [
+						string,
+						string,
+					];
+					const withContinuation = await executeBatch({
+						...batchOptions,
+						queries: [`${bindingLine} \\`, finalRead, finalRead],
+					});
+					expect(withContinuation.assertionSummary).toMatchObject({
+						passed: 1,
+						failed: 0,
+						results: [{ queryIndex: 1 }],
+					});
+					expect(executeRaw.mock.calls).toStrictEqual([
+						['SELECT copied.id FROM copied', []],
+					]);
 				} finally {
 					await rm(directory, { recursive: true, force: true });
 				}

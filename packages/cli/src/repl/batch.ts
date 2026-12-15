@@ -11,8 +11,6 @@ import { isOverallSuccess } from '@dbsp/core/internal';
 import type { LoadedSchema } from '@dbsp/types';
 import {
 	parseAssertionFile,
-	requiresDatabase,
-	resolveQueryIndex,
 	validateAssertionBlocks,
 } from './assertion-parser.js';
 import { type AssertionSummary, runAssertions } from './assertion-runner.js';
@@ -239,6 +237,7 @@ export async function executeBatch(
 
 	// Parse assertion file if provided
 	let assertionBlocks: Parameters<typeof runAssertions>[0] | undefined;
+	let assertionQueries: string[] = [];
 	if (assertFile) {
 		let assertContent: string;
 		try {
@@ -270,11 +269,11 @@ export async function executeBatch(
 		// Pass `queries` raw so the helper handles all three cases in one place; an
 		// upstream pre-filter would defeat the flush semantics for the comment-inside-
 		// continuation edge case (engine flushes; pre-filter silently merges).
-		const preExecExecutableQueries = coalesceContinuations(queries);
+		assertionQueries = coalesceContinuations(queries);
 		const validationErrors = validateAssertionBlocks(
 			parseResult.blocks,
-			preExecExecutableQueries.length,
-			preExecExecutableQueries,
+			assertionQueries.length,
+			assertionQueries,
 		);
 		if (validationErrors.length > 0) {
 			await engine.destroy();
@@ -337,36 +336,18 @@ export async function executeBatch(
 	if (assertionBlocks) {
 		const hasDb = !!databaseUrl;
 		const executableResults: BatchResult[] = [];
-		const executableQueries: string[] = [];
-		// Results no longer map 1:1 with queries (continuation lines are skipped),
-		// so filter by result.query directly rather than by queries[i] index.
+		// A continuation's result carries its final input line for display.
+		// Resolve selectors against the same whole submissions as validation.
 		for (const result of results) {
 			const q = result.query.trim();
 			if (q.length > 0 && !q.startsWith('#')) {
 				executableResults.push(result);
-				executableQueries.push(result.query);
-			}
-		}
-		if (
-			hasDb &&
-			executableResults.some((result) => result.requiresConfirmation)
-		) {
-			for (const block of assertionBlocks) {
-				const index = resolveQueryIndex(block, executableQueries);
-				if (
-					executableResults[index]?.requiresConfirmation &&
-					block.assertions.some((assertion) => requiresDatabase(assertion.type))
-				) {
-					throw new Error(
-						`Database assertions require execution. Add ! to confirm mutation in query ${index}.`,
-					);
-				}
 			}
 		}
 		assertionSummary = runAssertions(
 			assertionBlocks,
 			executableResults,
-			executableQueries,
+			assertionQueries,
 			hasDb,
 		);
 	}

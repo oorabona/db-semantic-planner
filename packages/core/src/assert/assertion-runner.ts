@@ -134,6 +134,16 @@ function runSingleAssertion(
 			skipReason: 'No database connection (dry-run mode)',
 		};
 	}
+	if (type.startsWith('db.') && result.requiresConfirmation) {
+		return {
+			type,
+			expected: value,
+			actual: undefined,
+			passed: false,
+			message:
+				'Database assertions require execution. Add ! to confirm this mutation.',
+		};
+	}
 
 	switch (type) {
 		// Output assertions
