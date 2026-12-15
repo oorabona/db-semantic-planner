@@ -6,7 +6,11 @@ import type {
 	PlanReport,
 } from '@dbsp/types';
 import { NotYetSupportedError, resolveOutputReadHandling } from '@dbsp/types';
-import { compiledQueryFromProjection } from '@dbsp/types/adapter-sdk';
+import {
+	compiledQueryFromProjection,
+	requiresUnnamedCompiledQuery,
+	requireUnnamedCompiledQuery,
+} from '@dbsp/types/adapter-sdk';
 import type {
 	CompiledColumnMetadata,
 	OutputSource,
@@ -31,6 +35,7 @@ export type ProjectionEnvelope<T = unknown> = {
 	readonly sql: string;
 	readonly parameters: readonly unknown[];
 	readonly ast?: Node;
+	readonly requiresUnnamedExecution?: true;
 	readonly projection: ProjectionState;
 	/** Proven catalog UUID outputs when the effective source differs from model provenance. */
 	readonly effectiveUuidOutputs?: ReadonlySet<string>;
@@ -65,6 +70,7 @@ export type FromAstProjectionOptions = {
 	readonly sql: string;
 	readonly parameters: readonly unknown[];
 	readonly ast: Node;
+	readonly requiresUnnamedExecution?: true;
 	readonly rootTable: string;
 	readonly model: ModelIR | undefined;
 	readonly declaredNames?: DeclaredNameResolver;
@@ -117,6 +123,7 @@ export type PreserveOneToOneOptions = {
 	readonly sql: string;
 	readonly parameters: readonly unknown[];
 	readonly ast?: Node;
+	readonly requiresUnnamedExecution?: true;
 	readonly hydrationPlan?: PlanReport;
 	readonly preserveHydrationPlan?: boolean;
 };
@@ -132,6 +139,7 @@ type EnvelopeFields = {
 	readonly sql: string;
 	readonly parameters: readonly unknown[];
 	readonly ast?: Node;
+	readonly requiresUnnamedExecution?: true;
 	readonly projection: ProjectionState;
 	readonly effectiveUuidOutputs?: ReadonlySet<string>;
 	readonly hydrationPlan?: PlanReport;
@@ -227,6 +235,7 @@ function makeEnvelope<T = unknown>(
 		sql: fields.sql,
 		parameters: fields.parameters,
 		...(fields.ast !== undefined ? { ast: fields.ast } : {}),
+		...(fields.requiresUnnamedExecution && { requiresUnnamedExecution: true }),
 		projection: fields.projection,
 		...(fields.effectiveUuidOutputs !== undefined && {
 			effectiveUuidOutputs: fields.effectiveUuidOutputs,
@@ -314,6 +323,9 @@ export function fromCompiledQuery<T = unknown>(
 		sql: compiled.sql,
 		parameters: compiled.parameters,
 		...(ast !== undefined ? { ast } : {}),
+		...(requiresUnnamedCompiledQuery(compiled) && {
+			requiresUnnamedExecution: true,
+		}),
 		projection: { kind: 'known', outputs },
 		...(compiled.hydrationPlan !== undefined
 			? { hydrationPlan: compiled.hydrationPlan }
@@ -370,6 +382,7 @@ export function fromAstProjection<T = unknown>(
 		sql: options.sql,
 		parameters: options.parameters,
 		ast: options.ast,
+		...(options.requiresUnnamedExecution && { requiresUnnamedExecution: true }),
 		projection: { kind: 'known', outputs },
 		...(options.hydrationPlan !== undefined
 			? { hydrationPlan: options.hydrationPlan }
@@ -628,6 +641,10 @@ export function preserveOneToOne<T = unknown>(
 		sql: options.sql,
 		parameters: options.parameters,
 		...(options.ast !== undefined ? { ast: options.ast } : {}),
+		...((source.requiresUnnamedExecution ||
+			options.requiresUnnamedExecution) && {
+			requiresUnnamedExecution: true,
+		}),
 		projection: source.projection,
 		...(source.effectiveUuidOutputs !== undefined && {
 			effectiveUuidOutputs: source.effectiveUuidOutputs,
@@ -801,6 +818,7 @@ export function finalizeEnvelope<T = unknown>(
 			projectionOutputMaps.set(compiled, env.projection.outputKeyMap);
 		}
 		if (env.ast !== undefined) compiledStatementAsts.set(compiled, env.ast);
+		if (env.requiresUnnamedExecution) requireUnnamedCompiledQuery(compiled);
 		return compiled;
 	}
 
@@ -845,6 +863,7 @@ export function finalizeEnvelope<T = unknown>(
 	rememberCompiledCapture(compiled, fields.parameters);
 	projectionOutputMaps.set(compiled, outputKeyMap);
 	if (env.ast !== undefined) compiledStatementAsts.set(compiled, env.ast);
+	if (env.requiresUnnamedExecution) requireUnnamedCompiledQuery(compiled);
 	return compiled;
 }
 

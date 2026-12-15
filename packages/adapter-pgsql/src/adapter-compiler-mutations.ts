@@ -240,6 +240,7 @@ function compileMutationEnvelope(
 		ast,
 		rootTable,
 		model: deps.model,
+		...(state.requiresUnnamedExecution && { requiresUnnamedExecution: true }),
 		...(deps.declaredNames !== undefined && {
 			declaredNames: deps.declaredNames,
 		}),
@@ -502,6 +503,7 @@ function getColumnTypes(
 							...(targetSchema !== undefined && { schema: targetSchema }),
 						},
 					}),
+				...(columnIR.type === 'json' && !authored && { implicitJson: true }),
 				...(arrayBase !== undefined && { arrayBase }),
 			};
 		}
@@ -1473,11 +1475,12 @@ export function compileBatchUpdate(
 
 	const matchColumnSet = new Set(matchColumns);
 	const prepare = mutationValuePreparer(deps, intent.table, 'update');
+	const serializedArrays = new Map<number, Uint8Array>();
 	// Build the row-major values matrix: each cell is read once, checked, and
 	// that same value is transposed. A bare array in a json assignment column
 	// is transposed as its JSON text (#1135, D3).
 	const values = intent.updates.map((row, index) =>
-		allColumns.map((col) => {
+		allColumns.map((col, columnIndex) => {
 			if (!rowKeys[index]?.has(col)) return null;
 			const read = row[col];
 			const cell =
@@ -1491,6 +1494,20 @@ export function compileBatchUpdate(
 					cell,
 				),
 			);
+			if (
+				Array.isArray(read) &&
+				typeof cell === 'string' &&
+				columnTypes?.[declaredMutationColumn(deps, intent.table, col)]
+					?.implicitJson
+			) {
+				let positions = serializedArrays.get(columnIndex);
+				if (positions === undefined) {
+					positions = new Uint8Array(Math.ceil(intent.updates.length / 8));
+					serializedArrays.set(columnIndex, positions);
+				}
+				const offset = index >>> 3;
+				positions[offset] = positions[offset]! | (0x80 >>> (index & 7));
+			}
 			return cell ?? null;
 		}),
 	);
@@ -1536,6 +1553,8 @@ export function compileBatchUpdate(
 			declaredMutationColumn(deps, intent.table, column),
 		),
 		columnArrays,
+		...(serializedArrays.size > 0 && { serializedArrays }),
+		...(intent.duplicateMatchCheck === true && { duplicateMatchCheck: true }),
 		...(scalarSet && {
 			scalarSet: scalarSet.map(({ column, value }) => ({
 				column: declaredMutationColumn(deps, intent.table, column),

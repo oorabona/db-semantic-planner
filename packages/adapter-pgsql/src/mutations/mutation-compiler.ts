@@ -19,7 +19,6 @@ import {
 import type { Node } from '@pgsql/types';
 import {
 	coalesceExpr,
-	funcCall,
 	nullConstNode,
 	type SqlDeleteOptions,
 	type SqlInsertOptions,
@@ -62,6 +61,13 @@ import { queryLocal, type SqlIdentifier } from '../sql-identifier.js';
 import { commonTableExpression } from '../statement-ast.js';
 import { unnestRange } from '../unnest-range.js';
 import type { DuplicateMatchCheckParts } from './duplicate-match-check.js';
+import {
+	arrayInsertionSelect,
+	authoredJsonPositions,
+	inferJsonArrayType,
+	type JsonInputColumn,
+	jsonArraySource,
+} from './json-array-transport.js';
 
 // ============================================================================
 // Shared Helpers
@@ -183,6 +189,7 @@ export interface MutationColumnMetadata extends MutationColumnAddress {
 		readonly column: SqlIdentifier;
 		readonly schema?: string;
 	};
+	readonly implicitJson?: true;
 	/**
 	 * The element type of an INSERT/UPSERT `unnest` array cast when it differs
 	 * from what `databaseType` maps to (a physical `timestamp` or `json`, the
@@ -473,7 +480,7 @@ export function compileUnnestInsert(
 	const columnArrays = transposeToColumnArrays(columns, values);
 
 	// Build SELECT target list: unnest($N::type[]) AS "col"
-	const unnestArgs = columns.map((col, i) => {
+	const transport: JsonInputColumn[] = columns.map((col, i) => {
 		// columnArrays[i] is always defined (transposeToColumnArrays maps over columns),
 		// but TypeScript doesn't know that — use a safe fallback.
 		const colArray: unknown[] = columnArrays[i] ?? [];
@@ -490,22 +497,33 @@ export function compileUnnestInsert(
 		state.paramIndex++;
 		const paramIdx = state.paramIndex;
 
-		return createTypeCastParamRef(paramIdx, pgBaseType, true);
+		const metadata = columnTypes?.[col];
+		const json =
+			typeof metadata === 'object' && metadata.implicitJson
+				? authoredJsonPositions(colArray, undefined)
+				: undefined;
+		return {
+			name: col,
+			array:
+				json === undefined
+					? createTypeCastParamRef(paramIdx, pgBaseType, true)
+					: inferJsonArrayType(paramIdx, dbTable, col, ctx.schema, state),
+			...(json !== undefined && { json }),
+		};
 	});
-	const targetList = columns.map((col, i) =>
-		sqlResTarget(funcCall('unnest', [unnestArgs[i]!]), col),
-	);
 
 	// Build the SELECT statement for INSERT ... SELECT (no op field = SETOP_NONE by default)
-	const arrayGuard = guardColumnArrayNulls(columnArrays, unnestArgs, () =>
-		batchMutationLabel('insert into', dbTable, ctx.schema),
+	const arrayGuard = guardColumnArrayNulls(
+		columnArrays,
+		transport.map(({ array }) => array),
+		() => batchMutationLabel('insert into', dbTable, ctx.schema),
 	);
-	const selectQuery: Node = {
-		SelectStmt: {
-			targetList,
-			...(arrayGuard && { whereClause: arrayGuard }),
-		},
-	};
+	const selectQuery = arrayInsertionSelect(
+		transport,
+		arrayGuard,
+		dbTable,
+		ctx.schema,
+	);
 
 	// Build RETURNING clause if specified
 	const returningExprs = buildReturningExprs(
@@ -598,6 +616,9 @@ export interface BatchUpdateConfig {
 	allColumns: SqlIdentifier[];
 	/** Column-major arrays: [[match_vals...], [update_vals...], ...] */
 	columnArrays: unknown[][];
+	/** MSB-first row positions serialized from JavaScript arrays, by column. */
+	serializedArrays?: ReadonlyMap<number, Uint8Array>;
+	duplicateMatchCheck?: true;
 	/** Optional scalar SET assignments applied to all rows */
 	scalarSet?: { column: SqlIdentifier; value: unknown }[];
 	/** Columns to return (RETURNING clause) */
@@ -651,10 +672,8 @@ export function compileUnnestUpdateParts(
 		sourceAlias = `t${index}`;
 	const dbMatchColumns = matchColumns;
 	const dbAllColumns = allColumns;
-	const updateColumns = dbAllColumns.filter((c) => !dbMatchColumns.includes(c));
-
 	// Build unnest arguments: CAST($N AS type[]) for each column
-	const unnestArgs: Node[] = dbAllColumns.map((col, i) => {
+	const transport: JsonInputColumn[] = dbAllColumns.map((col, i) => {
 		const colArray: unknown[] = columnArrays[i] ?? [];
 		const sampleValue = colArray.find((v) => v !== null && v !== undefined);
 		const pgArrayType = inferPgArrayType(col, columnTypes, sampleValue);
@@ -665,39 +684,83 @@ export function compileUnnestUpdateParts(
 		state.paramIndex++;
 		const paramIdx = state.paramIndex;
 
-		return createTypeCastParamRef(paramIdx, pgBaseType, true);
+		const metadata = columnTypes?.[col];
+		const json =
+			typeof metadata === 'object' &&
+			metadata.implicitJson &&
+			!dbMatchColumns.includes(col)
+				? authoredJsonPositions(colArray, config.serializedArrays?.get(i))
+				: undefined;
+		return {
+			name: col,
+			array:
+				json === undefined
+					? createTypeCastParamRef(paramIdx, pgBaseType, true)
+					: inferJsonArrayType(paramIdx, dbTable, col, ctx.schema, state),
+			...(json !== undefined && { json }),
+		};
 	});
-
-	// Build: FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS "col1", ...) AS t
-	const rangeFunction = unnestRange(
-		sourceAlias,
-		dbAllColumns.map((name, index) => ({
-			name,
-			array: unnestArgs[index] as Node,
-		})),
-		undefined,
-		guardColumnArrayNulls(columnArrays, unnestArgs, () =>
-			batchMutationLabel('update', dbTable, ctx.schema),
-		),
+	const unnestArgs = transport.map(({ array }) => array);
+	const arrayGuard = guardColumnArrayNulls(columnArrays, unnestArgs, () =>
+		batchMutationLabel('update', dbTable, ctx.schema),
 	);
 
 	// Build SET clause: update cols = t."col", scalar cols = $N
-	const setClause: Array<{ column: SqlIdentifier; value: Node }> = [
-		// Array-sourced update columns: "col" = t."col"
-		...updateColumns.map((col) => ({
-			column: col,
-			value: sqlColumnRef(col, queryLocal(sourceAlias)),
-		})),
-		// Scalar SET from scalarSet (e.g. .set({ confidence: 0.85 }))
-		...(config.scalarSet ?? []).map(({ column, value }) => ({
-			column,
-			value: assignmentToNode(
-				value,
-				state,
-				mutationColumnValueType(columnTypes, column),
-				mutationColumnWitness(columnTypes, column),
-			),
-		})),
+	const scalarSet = (config.scalarSet ?? []).map(({ column, value }) => ({
+		column,
+		value: assignmentToNode(
+			value,
+			state,
+			mutationColumnValueType(columnTypes, column),
+			mutationColumnWitness(columnTypes, column),
+		),
+	}));
+	const source = queryLocal(sourceAlias);
+	const lexical = transport.some(({ json }) => json !== undefined)
+		? jsonArraySource(
+				transport,
+				arrayGuard,
+				dbTable,
+				ctx.schema,
+				[dbTable, source, ...dbAllColumns],
+				[
+					...scalarSet.map(({ column, value }) => sqlResTarget(value, column)),
+					...(config.whereGuard ? [config.whereGuard] : []),
+				],
+			)
+		: undefined;
+	const from: Node[] =
+		lexical === undefined
+			? [unnestRange(sourceAlias, transport, undefined, arrayGuard)]
+			: [
+					lexical.range,
+					{
+						RangeSubselect: {
+							lateral: true,
+							subquery: selectStmt({
+								targetList: transport.map(({ name }, index) =>
+									sqlResTarget(lexical.typedValue(index), name),
+								),
+							}),
+							alias: { aliasname: source },
+						},
+					},
+				];
+	const setClause = [
+		...transport.flatMap(({ name, json }, index) =>
+			dbMatchColumns.includes(name)
+				? []
+				: [
+						{
+							column: name,
+							value:
+								json === undefined || lexical === undefined
+									? sqlColumnRef(name, source)
+									: lexical.assignment(index),
+						},
+					],
+		),
+		...scalarSet,
 	];
 
 	// Build WHERE: "table"."match_col" = t."match_col" [AND ...]
@@ -742,11 +805,23 @@ export function compileUnnestUpdateParts(
 	const options: SqlUpdateOptions = {
 		table: dbTable,
 		set: setClause,
-		from: [rangeFunction],
+		from,
 		where: whereClause,
 	};
 	if (ctx.schema) options.schema = queryLocal(ctx.schema);
-	if (returningExprs) options.returning = returningExprs;
+	if (returningExprs) {
+		options.returning =
+			lexical === undefined || config.duplicateMatchCheck
+				? returningExprs
+				: returningExprs.flatMap((item, index) =>
+						config.returning?.[index] === '*'
+							? [
+									sqlResTarget(sqlColumnRefStar(dbTable)),
+									sqlResTarget(sqlColumnRefStar(source)),
+								]
+							: [item],
+					);
+	}
 
 	return {
 		statement: sqlUpdateStmt(options),

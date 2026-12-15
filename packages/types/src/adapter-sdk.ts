@@ -73,6 +73,18 @@ function recordParameterSources(
 	}
 }
 
+const unnamedQueries = new WeakSet<CompiledQuery>();
+
+/** Use a fresh Parse when the query's parameter types depend on the session. */
+export function requireUnnamedCompiledQuery(query: CompiledQuery): void {
+	assertCompiledQuery(query);
+	unnamedQueries.add(query);
+}
+
+export function requiresUnnamedCompiledQuery(query: CompiledQuery): boolean {
+	return unnamedQueries.has(query);
+}
+
 /** Record an adapter execution restriction for a query with private state. */
 export function preventCompiledQueryRebuild(
 	query: CompiledQuery,
@@ -154,7 +166,9 @@ export function rebuildCompiledQuery<T>(
 			: {}),
 	});
 	compiledQueryRegistry.add(query);
-	return query as CompiledQuery<T>;
+	const rebuilt = query as CompiledQuery<T>;
+	if (unnamedQueries.has(prior)) unnamedQueries.add(rebuilt);
+	return rebuilt;
 }
 
 export function isCompiledQuery(x: unknown): boolean {

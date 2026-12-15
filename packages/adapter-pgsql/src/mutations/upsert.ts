@@ -12,7 +12,7 @@
 import { InvalidOperationError } from '@dbsp/core';
 import type { MutationReturningItem, WhereIntent } from '@dbsp/types';
 import type { InferClause, Node, OnConflictClause } from '@pgsql/types';
-import { funcCall, sqlColumnRef } from '../ast-helpers.js';
+import { sqlColumnRef } from '../ast-helpers.js';
 import {
 	batchMutationLabel,
 	guardColumnArrayNulls,
@@ -29,6 +29,12 @@ import type { CompilerContext, CompilerState } from '../handlers/types.js';
 import { unwrapParamIntent } from '../param-intent.js';
 import { createTypeCastParamRef } from '../param-ref.js';
 import { queryLocal, type SqlIdentifier } from '../sql-identifier.js';
+import {
+	arrayInsertionSelect,
+	authoredJsonPositions,
+	inferJsonArrayType,
+	type JsonInputColumn,
+} from './json-array-transport.js';
 import {
 	buildReturningExprs,
 	isCompiledMutationValue,
@@ -340,7 +346,7 @@ export function compileUnnestUpsert(
 	const columnArrays = transposeToColumnArrays(columns, values);
 
 	// Build SELECT target list: unnest($N::type[]) AS "col"
-	const unnestArgs = columns.map((col, i) => {
+	const transport: JsonInputColumn[] = columns.map((col, i) => {
 		const colArray: unknown[] = columnArrays[i] ?? [];
 
 		// Find a non-null sample value for runtime type fallback
@@ -355,22 +361,35 @@ export function compileUnnestUpsert(
 		state.paramIndex++;
 		const paramIdx = state.paramIndex;
 
-		return createTypeCastParamRef(paramIdx, pgBaseType, true);
+		const metadata = columnTypes?.[col];
+		const json =
+			config.conflictAction === 'nothing' &&
+			typeof metadata === 'object' &&
+			metadata.implicitJson
+				? authoredJsonPositions(colArray, undefined)
+				: undefined;
+		return {
+			name: col,
+			array:
+				json === undefined
+					? createTypeCastParamRef(paramIdx, pgBaseType, true)
+					: inferJsonArrayType(paramIdx, dbTable, col, ctx.schema, state),
+			...(json !== undefined && { json }),
+		};
 	});
-	const targetList: Node[] = columns.map((col, i) => ({
-		ResTarget: { name: col, val: funcCall('unnest', [unnestArgs[i]!]) },
-	}));
 
 	// Build the SELECT statement for INSERT ... SELECT
-	const arrayGuard = guardColumnArrayNulls(columnArrays, unnestArgs, () =>
-		batchMutationLabel('upsert into', dbTable, ctx.schema),
+	const arrayGuard = guardColumnArrayNulls(
+		columnArrays,
+		transport.map(({ array }) => array),
+		() => batchMutationLabel('upsert into', dbTable, ctx.schema),
 	);
-	const selectQuery: Node = {
-		SelectStmt: {
-			targetList,
-			...(arrayGuard && { whereClause: arrayGuard }),
-		},
-	};
+	const selectQuery = arrayInsertionSelect(
+		transport,
+		arrayGuard,
+		dbTable,
+		ctx.schema,
+	);
 
 	// Build ON CONFLICT clause (same as VALUES path)
 	const onConflict = buildOnConflictClause(config, state);

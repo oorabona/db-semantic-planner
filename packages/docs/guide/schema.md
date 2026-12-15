@@ -91,7 +91,7 @@ const db = schema({
 | `'timestamp'` | `timestamptz` | |
 | `'date'` | `date` | |
 | `'time'` | `time` | |
-| `'json'` | `json` | |
+| `'json'` | `jsonb` | Set `dbType: 'pg_catalog.json'` to create a `json` column. |
 | `'jsonb'` | `jsonb` | |
 
 Use `{ type: 'text', nullable: true }` for nullable columns.
