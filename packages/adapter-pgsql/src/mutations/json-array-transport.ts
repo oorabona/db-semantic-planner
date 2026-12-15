@@ -1,6 +1,5 @@
 import type { Node } from '@pgsql/types';
 import {
-	andExpr,
 	binaryExpr,
 	booleanConstNode,
 	funcCall,
@@ -23,31 +22,120 @@ export function authoredJsonPositions(
 	values: readonly unknown[],
 	serializedArrays: ReadonlySet<number> | undefined,
 ): { generatedMask?: string } | undefined {
-	let hasAuthored = false;
+	const isAuthored = (cell: unknown, index: number) =>
+		typeof cell === 'string' && !serializedArrays?.has(index);
+	if (!values.some(isAuthored)) return undefined;
 	let mask: Buffer | undefined;
 	for (const [index, cell] of values.entries()) {
-		if (cell == null) continue;
-		if (typeof cell === 'string' && !serializedArrays?.has(index)) {
-			hasAuthored = true;
-			continue;
-		}
+		if (cell == null || isAuthored(cell, index)) continue;
 		mask ??= Buffer.alloc(Math.ceil(values.length / 8));
 		const offset = index >>> 3;
 		mask[offset] = mask[offset]! | (0x80 >>> (index & 7));
 	}
-	if (!hasAuthored) return undefined;
 	return mask === undefined
 		? {}
 		: { generatedMask: `x${mask.toString('hex')}` };
 }
 
+function reserveOpaqueIdentifiers(sql: string, used: Set<string>): void {
+	for (const [word] of sql.toLowerCase().matchAll(/[a-z_][a-z0-9_]*/g))
+		used.add(word);
+	for (const [, body] of sql.matchAll(/\bU&"((?:""|[^"])*)"/gi)) {
+		// A generated name fits within PostgreSQL's 63-byte identifier limit.
+		// Examining the first 8 input characters per byte covers either escape
+		// form, even when the fragment uses a custom UESCAPE delimiter.
+		const prefix = body!.slice(0, 63 * 8);
+		const delimiters = new Set(
+			Array.from(
+				prefix.matchAll(
+					/([^0-9a-fA-F\s'"+])(?=\+[0-9a-fA-F]{6}|[0-9a-fA-F]{4})/g,
+				),
+				([, delimiter]) => delimiter!,
+			),
+		);
+		for (const delimiter of delimiters) {
+			const escaped = delimiter.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+			const pattern = new RegExp(
+				`${escaped}(?:(${escaped})|\\+([0-9a-fA-F]{6})|([0-9a-fA-F]{4}))`,
+				'g',
+			);
+			used.add(
+				prefix.replace(
+					pattern,
+					(
+						match,
+						doubled: string | undefined,
+						long: string | undefined,
+						short: string | undefined,
+					) => {
+						if (doubled !== undefined) return doubled;
+						const code = Number.parseInt(long ?? short!, 16);
+						return code > 0x7f ? match : String.fromCharCode(code);
+					},
+				),
+			);
+		}
+	}
+}
+
 function ifElse(condition: Node, result: Node, otherwise: Node): Node {
+	return choose([[condition, result]], otherwise);
+}
+
+function choose(
+	arms: readonly (readonly [Node, Node])[],
+	otherwise: Node,
+): Node {
 	return {
 		CaseExpr: {
-			args: [{ CaseWhen: { expr: condition, result } }],
+			args: arms.map(([expr, result]) => ({ CaseWhen: { expr, result } })),
 			defresult: otherwise,
 		},
 	};
+}
+
+function targetRow(table: SqlIdentifier, schema: string | undefined): Node {
+	// Quote type identifiers even when DML can leave the same names bare.
+	const rowType = (schema ? [schema, table] : [table])
+		.map((part) => `"${part.replace(/"/g, '""')}"`)
+		.join('.');
+	return typeCast(nullConstNode(), rowType);
+}
+
+function fieldOf(row: Node, column: SqlIdentifier): Node {
+	return { A_Indirection: { arg: row, indirection: [stringNode(column)] } };
+}
+
+function pgType(name: string): Node {
+	return typeCast(stringConstNode(name), 'pg_catalog.regtype');
+}
+
+function pgEqual(left: Node, right: Node): Node {
+	return binaryExpr(['pg_catalog', '='], left, right);
+}
+
+function hasType(value: Node, type: 'json' | 'jsonb' | 'text'): Node {
+	return pgEqual(
+		funcCall(['pg_catalog', 'pg_typeof'], [value]),
+		pgType(`pg_catalog.${type}`),
+	);
+}
+
+function nativeJsonb(text: Node): Node {
+	return typeCast(text, 'pg_catalog.jsonb');
+}
+
+function authoredPosition(mask: string, position: Node): Node {
+	return pgEqual(
+		funcCall(
+			['pg_catalog', 'get_bit'],
+			[
+				typeCast(stringConstNode(mask), 'pg_catalog.varbit'),
+				binaryExpr(['pg_catalog', '-'], position, integerNode(1)),
+			],
+		),
+		integerNode(0),
+	);
 }
 
 export function inferJsonArrayType(
@@ -58,20 +146,9 @@ export function inferJsonArrayType(
 	state: CompilerState,
 ): Node {
 	state.requiresUnnamedExecution = true;
-	// This is a declared relation name in type position. Quoting even simple
-	// spellings prevents type keywords such as integer from becoming built-ins.
-	const rowType = (schema ? [schema, table] : [table])
-		.map((part) => `"${part.replace(/"/g, '""')}"`)
-		.join('.');
-	const field: Node = {
-		A_Indirection: {
-			arg: typeCast(nullConstNode(), rowType),
-			indirection: [stringNode(column)],
-		},
-	};
 	return ifElse(
 		booleanConstNode(false),
-		{ A_ArrayExpr: { elements: [field] } },
+		{ A_ArrayExpr: { elements: [fieldOf(targetRow(table, schema), column)] } },
 		createParamRef(parameter),
 	);
 }
@@ -85,6 +162,8 @@ export type JsonInputColumn = {
 export function arrayInsertionSelect(
 	columns: readonly JsonInputColumn[],
 	where: Node | undefined,
+	table: SqlIdentifier,
+	schema: string | undefined,
 ): Node {
 	if (!columns.some(({ json }) => json !== undefined)) {
 		return selectStmt({
@@ -94,7 +173,7 @@ export function arrayInsertionSelect(
 			...(where && { where }),
 		});
 	}
-	const source = jsonArraySource(columns, where, []);
+	const source = jsonArraySource(columns, where, table, schema, []);
 	return selectStmt({
 		targetList: columns.map(({ name }, index) =>
 			sqlResTarget(source.assignment(index), name),
@@ -107,11 +186,13 @@ export function arrayInsertionSelect(
 export function jsonArraySource(
 	columns: readonly JsonInputColumn[],
 	where: Node | undefined,
+	table: SqlIdentifier,
+	schema: string | undefined,
 	reservedNames: readonly string[],
 	expressions: readonly Node[] = [],
 ): {
 	range: Node;
-	value: (index: number) => Node;
+	typedValue: (index: number) => Node;
 	assignment: (index: number) => Node;
 } {
 	const used = new Set(reservedNames);
@@ -127,10 +208,7 @@ export function jsonArraySource(
 		) {
 			// An opaque fragment may reference a column absent from the model.
 			// Conservatively reserve its identifier spellings even inside literals.
-			for (const [word] of node.RawSQL.sql
-				.toLowerCase()
-				.matchAll(/[a-z_][a-z0-9_]*/g))
-				used.add(word);
+			reserveOpaqueIdentifiers(node.RawSQL.sql, used);
 		}
 		for (const child of Object.values(node)) visit(child);
 	};
@@ -173,53 +251,84 @@ export function jsonArraySource(
 	const value = (index: number) => sqlColumnRef(names[index]!, input);
 	return {
 		range,
-		value,
+		typedValue(index) {
+			const raw = value(index);
+			if (columns[index]!.json === undefined) return raw;
+			// Polymorphic conversion returns native JSONB without rendering an
+			// existing JSONB value or requiring an application reverse cast.
+			return typeCast(
+				ifElse(
+					hasType(raw, 'text'),
+					nativeJsonb(typeCast(raw, 'pg_catalog.text')),
+					funcCall(['pg_catalog', 'to_jsonb'], [raw]),
+				),
+				'jsonb',
+			);
+		},
 		assignment(index) {
 			const column = columns[index]!;
 			if (column.json === undefined) return value(index);
 			const raw = value(index);
-			const physicalType = funcCall(['pg_catalog', 'pg_typeof'], [raw]);
-			const typeIs = (type: 'json' | 'jsonb') =>
-				binaryExpr(
-					['pg_catalog', '='],
-					physicalType,
-					typeCast(stringConstNode(`pg_catalog.${type}`), 'pg_catalog.regtype'),
-				);
 			const { generatedMask } = column.json;
-			const authored =
+			const text = typeCast(raw, 'pg_catalog.text');
+			const normalized = nativeJsonb(text);
+			const isNull: Node = { NullTest: { arg: raw, nulltesttype: 'IS_NULL' } };
+			const row = targetRow(table, schema);
+			const key = stringConstNode(column.name);
+			const populate = (format: 'json' | 'jsonb', object: Node) =>
+				fieldOf(
+					funcCall(['pg_catalog', `${format}_populate_record`], [row, object]),
+					column.name,
+				);
+			// An array is invalid input to record population. Reject inferred
+			// application types before any assignment cast can change the value.
+			const refusal = populate('jsonb', nativeJsonb(stringConstNode('[]')));
+			const jsonAssignment =
 				generatedMask === undefined
-					? typeIs('json')
-					: andExpr(
-							typeIs('json'),
-							binaryExpr(
-								['pg_catalog', '='],
+					? raw
+					: ifElse(
+							orExpr(
+								isNull,
+								pgEqual(text, stringConstNode('null')),
+								authoredPosition(generatedMask, sqlColumnRef(ordinal, input)),
+							),
+							raw,
+							populate(
+								'jsonb',
 								funcCall(
-									['pg_catalog', 'get_bit'],
-									[
-										typeCast(
-											stringConstNode(generatedMask),
-											'pg_catalog.varbit',
-										),
-										binaryExpr(
-											['pg_catalog', '-'],
-											sqlColumnRef(ordinal, input),
-											integerNode(1),
-										),
-									],
+									['pg_catalog', 'jsonb_build_object'],
+									[key, normalized],
 								),
-								integerNode(0),
 							),
 						);
-			const text = typeCast(raw, 'pg_catalog.text');
-			// JSONB values are already canonical after Bind. Other destinations
-			// and generated cells retain the historical JSONB normalization.
-			return ifElse(
-				orExpr(typeIs('jsonb'), authored),
-				funcCall(['pg_catalog', 'to_json'], [raw]),
-				funcCall(
-					['pg_catalog', 'to_json'],
-					[typeCast(text, 'pg_catalog.jsonb')],
-				),
+			return choose(
+				[
+					[
+						binaryExpr(
+							['pg_catalog', '<>'],
+							pgType('jsonb'),
+							pgType('pg_catalog.jsonb'),
+						),
+						refusal,
+					],
+					[hasType(raw, 'jsonb'), raw],
+					[hasType(raw, 'json'), jsonAssignment],
+					[
+						hasType(raw, 'text'),
+						ifElse(
+							isNull,
+							raw,
+							populate(
+								'json',
+								funcCall(
+									['pg_catalog', 'json_build_object'],
+									[key, typeCast(normalized, 'pg_catalog.text')],
+								),
+							),
+						),
+					],
+				],
+				refusal,
 			);
 		},
 	};

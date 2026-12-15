@@ -374,7 +374,12 @@ export function compileUnnestUpsert(
 		transport.map(({ array }) => array),
 		() => batchMutationLabel('upsert into', dbTable, ctx.schema),
 	);
-	const selectQuery = arrayInsertionSelect(transport, arrayGuard);
+	const selectQuery = arrayInsertionSelect(
+		transport,
+		arrayGuard,
+		dbTable,
+		ctx.schema,
+	);
 
 	// Build ON CONFLICT clause (same as VALUES path)
 	const onConflict = buildOnConflictClause(config, state);

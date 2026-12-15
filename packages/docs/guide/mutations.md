@@ -217,8 +217,8 @@ the column-array strategy refuses the same batch.
 `batchSet()`, column-array inserts and column-array upserts with `DO NOTHING`
 preserve the supplied JSON text, including whitespace and duplicate keys, when
 the model declares `json` without a physical override and the destination is a
-PostgreSQL `json` column. A physical `jsonb` column still uses JSONB input
-validation and storage. Expressions that read the `batchSet()` source, such as
+PostgreSQL `json` column. A physical `jsonb` column still validates at Bind
+and stores the binary datum directly. Expressions that read the `batchSet()` source, such as
 `jsonb_typeof(t.doc)`, still read a JSONB value. PostgreSQL `json` can store
 escaped `\u0000` when the write uses no expression that requires a JSONB
 conversion. An NQL program that binds and rematerializes the returned document
@@ -228,13 +228,29 @@ next statement needs no document.
 Text-dependent expression indexes, constraints and triggers see the exact
 document. A text-based conflict can now insert a distinct document with
 `DO NOTHING`, and a check requiring normalized text can reject it with `23514`.
-An application type that accepts assignment from `jsonb` but lacks a cast
-from `json` can raise `42804`. Where both casts exist, PostgreSQL can use the
-cast from `json`. The destination's own input parser can also reject the
-document at bind time. Declare `dbType: 'pg_catalog.jsonb'` to keep the
-original JSONB transport. A custom type named `jsonb` can shadow the native
-source type and cause `42846`. Use an explicit schema-qualified `dbType` to
-declare the desired type.
+Inferred arrays support physical `json`, `jsonb`, and `text`. An unsupported
+application scalar can reject the input at Bind, for example with enum
+`22P02`, or fail with `22023` at assignment. An implicit array mismatch can
+fail with `42804` at Parse. Declare the actual array type and use its supported
+VALUES or SET path. Declare `dbType: 'pg_catalog.jsonb'` to keep the previous
+JSONB transport and assignment cast. A custom type named `jsonb` can shadow
+the native type and cause `42846` in the update projection or `22023` at
+assignment. Declare a schema-qualified `dbType` to select the desired type.
+
+Generated values in mixed batches to native `json` retain JSONB normalization.
+Near PostgreSQL's JSONB size limit of about 256 MiB, the binary record envelope
+can cause `54000` and abort a batch that the previous transport accepted.
+Write the generated value in a separate batch with `dbType: 'pg_catalog.jsonb'`
+to keep the previous transport and leave the authored strings in the inferred
+batch. PostgreSQL can also exhaust its per-value rendering limit near 1 GiB.
+
+For generated JSON and normalized text, PostgreSQL populates a record to
+produce the assignment value. A domain on another field can check a synthesized
+NULL, which may raise `23502`, `23514`, or `42501` for a check function.
+Domain functions can also have their usual side effects. An explicit
+`dbType: 'pg_catalog.json'` preserves authored JSON or
+`dbType: 'pg_catalog.jsonb'` retains the historical normalization without
+record population. The SQL performs no direct catalogue read.
 
 Qualify the table's schema if a same-named type takes precedence over its row
 type, including for a table named `text`. These inferred arrays use unnamed
@@ -243,9 +259,8 @@ SQL exported by `dump()` yourself, reparse it if the destination can resolve
 to a different type, for example after a `search_path` change. Each column
 has a single bound array. PostgreSQL limits the total Bind message to about
 1 GiB, including array and protocol overhead. Split oversized writes into
-smaller batches. PostgreSQL's rendered-value size limits also apply when
-it renders normalized JSONB. An explicit `dbType: 'pg_catalog.jsonb'` keeps
-large compact JSONB values on the original transport.
+smaller batches. A result projection or expression that renders JSONB is
+subject to PostgreSQL's rendered-value size limit.
 
 ---
 

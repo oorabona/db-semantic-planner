@@ -1387,14 +1387,6 @@ export function compileBatchUpdate(
 				Array.isArray(read) && !matchColumnSet.has(col)
 					? (prepare.writeJsonArray(col, read) ?? read)
 					: read;
-			if (Array.isArray(read) && typeof cell === 'string') {
-				let positions = serializedArrays.get(columnIndex);
-				if (positions === undefined) {
-					positions = new Set();
-					serializedArrays.set(columnIndex, positions);
-				}
-				positions.add(index);
-			}
 			assertBatchCell(cell, col, index, matchColumnSet.has(col), () =>
 				unnestElementType(
 					declaredMutationColumn(deps, intent.table, col),
@@ -1402,6 +1394,19 @@ export function compileBatchUpdate(
 					cell,
 				),
 			);
+			if (
+				Array.isArray(read) &&
+				typeof cell === 'string' &&
+				columnTypes?.[declaredMutationColumn(deps, intent.table, col)]
+					?.implicitJson
+			) {
+				let positions = serializedArrays.get(columnIndex);
+				if (positions === undefined) {
+					positions = new Set();
+					serializedArrays.set(columnIndex, positions);
+				}
+				positions.add(index);
+			}
 			return cell ?? null;
 		}),
 	);

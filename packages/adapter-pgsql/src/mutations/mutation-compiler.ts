@@ -477,7 +477,12 @@ export function compileUnnestInsert(
 		transport.map(({ array }) => array),
 		() => batchMutationLabel('insert into', dbTable, ctx.schema),
 	);
-	const selectQuery = arrayInsertionSelect(transport, arrayGuard);
+	const selectQuery = arrayInsertionSelect(
+		transport,
+		arrayGuard,
+		dbTable,
+		ctx.schema,
+	);
 
 	// Build RETURNING clause if specified
 	const returningExprs = buildReturningExprs(
@@ -671,6 +676,8 @@ export function compileUnnestUpdateParts(
 		? jsonArraySource(
 				transport,
 				arrayGuard,
+				dbTable,
+				ctx.schema,
 				[dbTable, source, ...dbAllColumns],
 				[
 					...scalarSet.map(({ column, value }) => sqlResTarget(value, column)),
@@ -687,13 +694,9 @@ export function compileUnnestUpdateParts(
 						RangeSubselect: {
 							lateral: true,
 							subquery: selectStmt({
-								targetList: transport.map(({ name, json }, index) => {
-									const value = lexical.value(index);
-									return sqlResTarget(
-										json === undefined ? value : typeCast(value, 'jsonb'),
-										name,
-									);
-								}),
+								targetList: transport.map(({ name }, index) =>
+									sqlResTarget(lexical.typedValue(index), name),
+								),
 							}),
 							alias: { aliasname: source },
 						},
