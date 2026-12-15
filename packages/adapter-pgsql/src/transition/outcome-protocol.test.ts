@@ -958,6 +958,50 @@ describe('PostgreSQL outcome protocol compositions', () => {
 		});
 	});
 
+	it('checks a transactional retirement approval against the exact column', () => {
+		const planDigest = 'column-retirement-plan';
+		const column = {
+			...address,
+			kind: 'column' as const,
+			name: 'obsolete',
+			parent: address,
+		};
+		const claim = request('column-retire');
+		const operation = {
+			kind: 'single-outcome' as const,
+			requireDestructiveApproval: true as const,
+			request: {
+				...claim,
+				plan: {
+					...claim.plan,
+					address: column,
+					claimSpecies: 'sql-bearing' as const,
+					claimKind: 'retire-intent' as const,
+				},
+				resolution: { eventId: 'column-absent', eventKind: 'absent' as const },
+			},
+		};
+		const verdict = (name: string) =>
+			checkApprovalScope({
+				run: lockedRun('column-retirement-run', planDigest),
+				operation,
+				approval: {
+					approvals: [
+						{
+							class: `destructive-plan-accepted:${planDigest}`,
+							withinScope: [{ kind: 'column', name, within: address }],
+						},
+					],
+				},
+			});
+		expect(verdict('another')).toStrictEqual({
+			kind: 'outcome-protocol-refused',
+			reason:
+				'admitted operation refuses destructive approval outside its scope or trust root',
+		});
+		expect(verdict('obsolete')).not.toHaveProperty('kind');
+	});
+
 	it('refuses a destructive grant whose trust root differs from the declared policy root', () => {
 		const planDigest = 'trust-root-bound-plan';
 		const operation = {

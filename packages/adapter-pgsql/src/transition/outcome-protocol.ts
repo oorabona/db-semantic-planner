@@ -431,6 +431,8 @@ export interface PgOutcomeExecutionRequest {
  */
 export interface PgSingleAdmittedOperation {
 	readonly kind: 'single-outcome';
+	/** Use the address and digest approval gate for a transactional retirement. */
+	readonly requireDestructiveApproval?: true;
 	readonly request:
 		| PgOutcomeTransactionalRequest
 		| PgOutcomeNonTransactionalRequest;
@@ -2936,21 +2938,27 @@ export function checkApprovalScope(input: {
 }): ApprovalScopeVerdict | OutcomeProtocolRefusal {
 	const subject = operationApprovalSubject(input.operation);
 	if ('kind' in subject) return subject;
-	if (input.operation.kind === 'destructive-outcome') {
+	if (
+		input.operation.kind === 'destructive-outcome' ||
+		(input.operation.kind === 'single-outcome' &&
+			input.operation.requireDestructiveApproval === true)
+	) {
 		const destructiveAcceptances = input.approval.approvals.filter(
 			(grant) =>
 				grant.class === `destructive-plan-accepted:${input.run.planDigest}`,
 		);
 		if (destructiveAcceptances.length === 0)
 			return refusal('operator acceptance is absent');
+		const resource =
+			input.operation.kind === 'single-outcome' && subject.address.parent
+				? { ...subject.address, qualifiedBy: [subject.address.parent.name] }
+				: subject.address;
 		const accepted = destructiveAcceptances.some((grant) => {
 			const scope = grant.withinScope;
 			const inScope =
 				scope === undefined ||
 				scope.length === 0 ||
-				scope.some((selector) =>
-					selectorMatchesResource(selector, subject.address),
-				);
+				scope.some((selector) => selectorMatchesResource(selector, resource));
 			const expectedRoot = input.approval.declaredTrustRoot;
 			const trustRootChecked =
 				expectedRoot === undefined

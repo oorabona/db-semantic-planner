@@ -908,9 +908,13 @@ describe('convergePg', () => {
 					apply,
 				},
 			] as const;
-			for (const options of [{}, { allowDropColumns: [] }, grant(name)]) {
+			for (const options of [
+				{ allowDropColumns: undefined },
+				{ allowDropColumns: [] },
+				grant(name),
+			]) {
 				const detail =
-					'allowDropColumns' in options && options.allowDropColumns.length > 0
+					options.allowDropColumns?.length === 1
 						? 'converge refuses change drop_column'
 						: 'converge refuses change drop_column, drop_column';
 				for (const mode of ['check', 'apply'] as const) {
@@ -1193,6 +1197,106 @@ describe('convergePg', () => {
 					kind: 'applied',
 					applied: ['create_table'],
 				});
+			} finally {
+				await watched.end();
+			}
+		});
+
+		it('keeps an absent permission inert for a quoted deployment role', async () => {
+			const pool = await getTestPool();
+			const name = 'late_drop_inert_case';
+			const live = 'late_drop_live_case';
+			const role = `"${schema}_Quoted"`;
+			const lowercase = `"${schema}_quoted"`;
+			const desired = physical([table(name, false), table(live)]);
+			await pool.query(
+				`CREATE ROLE ${lowercase}; CREATE ROLE ${role} SUPERUSER`,
+			);
+			let changedRole = false;
+			const watched = interceptingPool(async (_sql, run) => {
+				if (!changedRole) {
+					await run(`SET ROLE ${role}`);
+					changedRole = true;
+				}
+				return undefined;
+			});
+			try {
+				await expect(
+					convergePhysicalPg(watched, desired, grant(name)),
+				).resolves.toStrictEqual({
+					kind: 'applied',
+					applied: ['create_table', 'create_table'],
+				});
+				expect(changedRole).toBe(true);
+				const address = await tableAddress(pool, name);
+				const chain = await readPgLedgerAddressChain(pool, ledgerHome, address);
+				expect(chain.terminalMember).toMatchObject({
+					eventKind: 'observed',
+					controller: `${schema}_Quoted`,
+				});
+				await pool.query(
+					`INSERT INTO "${schema}"."${live}" VALUES (1, 'source')`,
+				);
+				await expect(
+					convergePhysicalPg(
+						watched,
+						physical([table(live, false)]),
+						grant(live),
+					),
+				).rejects.toMatchObject({
+					refusal: 'unmanaged-parent',
+					detail: expect.stringContaining('ledger role spelling'),
+				});
+				expect(
+					(await pool.query(`SELECT * FROM "${schema}"."${live}"`)).rows,
+				).toStrictEqual([{ id: 1, nickname: 'source' }]);
+			} finally {
+				await watched.end();
+				await pool.query(
+					`DROP TABLE IF EXISTS "${schema}"."${name}", "${schema}"."${live}"; DROP ROLE ${role}; DROP ROLE ${lowercase}`,
+				);
+			}
+		});
+
+		it('refuses unavailable controller evidence before backfill', async () => {
+			const pool = await getTestPool();
+			const name = 'late_drop_controller_unavailable';
+			await convergePhysicalPg(pool, physical([table(name)]));
+			const desired = physical([table(name, false)]);
+			const log: string[] = [];
+			const watched = interceptingPool(async (sql) => {
+				if (
+					sql.includes('FROM pg_catalog.pg_roles WHERE rolname = current_user')
+				)
+					throw new Error('injected unavailable controller evidence');
+				return undefined;
+			}, log);
+			try {
+				const refused = {
+					refusal: 'execution-refused',
+					detail: `converge refuses drop_column ${name}.nickname: injected unavailable controller evidence`,
+				};
+				const apply = vi.fn(async () => {});
+				const options = {
+					...grant(name),
+					steps: [
+						{
+							kind: 'once',
+							phase: 'after-generated-ddl',
+							id: 'controller-evidence-backfill',
+							digest: 'v1',
+							apply,
+						},
+					] as const,
+				};
+				await expect(
+					convergePhysicalPg(watched, desired, { ...options, mode: 'check' }),
+				).rejects.toMatchObject(refused);
+				await expect(
+					convergePhysicalPg(watched, desired, options),
+				).rejects.toMatchObject(refused);
+				expect(apply).not.toHaveBeenCalled();
+				expect(log.some((sql) => sql.includes(' DROP COLUMN '))).toBe(false);
 			} finally {
 				await watched.end();
 			}
@@ -1515,6 +1619,155 @@ describe('convergePg', () => {
 			expect(apply).toHaveBeenCalledOnce();
 		});
 
+		it('requires recorded slots for previously created columns', async () => {
+			const pool = await getTestPool();
+			const name = 'late_drop_created_slot';
+			const relation = `"${schema}"."${name}"`;
+			const event = `"${schema}_created_slot"`;
+			const old = table(name);
+			const extra = { name: 'other', type: 'integer', nullable: true } as const;
+			await pool.query(`
+				CREATE FUNCTION "${schema}".position_created_slot() RETURNS event_trigger
+				LANGUAGE plpgsql AS $$ BEGIN
+					IF EXISTS (SELECT 1 FROM pg_event_trigger_ddl_commands()
+						WHERE object_identity = '${schema}.${name}') THEN
+						ALTER TABLE ${relation} DROP COLUMN nickname;
+						ALTER TABLE ${relation} ADD COLUMN nickname integer;
+					END IF;
+				END $$;
+				CREATE EVENT TRIGGER ${event} ON ddl_command_end WHEN TAG IN ('CREATE TABLE')
+				EXECUTE FUNCTION "${schema}".position_created_slot()
+			`);
+			try {
+				await convergePhysicalPg(
+					pool,
+					physical([
+						{
+							...old,
+							columns: [
+								old.columns[0]!,
+								extra,
+								{ name: 'nickname', type: 'integer', nullable: true },
+							],
+						},
+					]),
+				);
+			} finally {
+				await pool.query(`DROP EVENT TRIGGER IF EXISTS ${event}`);
+			}
+			const target = physical([
+				{
+					...table(name, false),
+					columns: [...table(name, false).columns, extra],
+				},
+			]);
+			await pool.query(
+				`INSERT INTO ${relation}(id, nickname, other) VALUES (1, 21, 47)`,
+			);
+			const address = await tableAddress(pool, name);
+			const chain = await readPgLedgerAddressChain(pool, ledgerHome, address);
+			expect(chain.terminalMember?.observed?.value).toMatchObject({
+				verifiedColumnPositions: [
+					{ name: 'id', position: 1 },
+					{ name: 'other', position: 2 },
+					{ name: 'nickname', position: 4 },
+				],
+			});
+			await expect(
+				convergePhysicalPg(pool, target, { ...grant(name), mode: 'check' }),
+			).resolves.toMatchObject({
+				kind: 'would-apply',
+				steps: [{ kind: 'drop_column', column: 'nickname' }],
+			});
+			await pool.query(`
+				ALTER TABLE ${relation} RENAME COLUMN nickname TO saved;
+				ALTER TABLE ${relation} RENAME COLUMN other TO nickname;
+				ALTER TABLE ${relation} RENAME COLUMN saved TO other
+			`);
+			await expect(
+				convergePhysicalPg(pool, target, grant(name)),
+			).rejects.toMatchObject({
+				refusal: 'unmanaged-object',
+				detail: expect.stringContaining('does not match a recorded slot'),
+			});
+			expect(
+				(await pool.query(`SELECT id, nickname, other FROM ${relation}`)).rows,
+			).toStrictEqual([{ id: 1, nickname: 47, other: 21 }]);
+			const legacy = {
+				...(chain.terminalMember!.observed!.value as Record<string, unknown>),
+			};
+			delete legacy.verifiedColumnPositions;
+			await rewriteLedger(
+				schema,
+				'UPDATE $EVENT SET observed = $1, observed_digest = $2 WHERE event_id = $3',
+				[legacy, canonicalJsonDigest(legacy), chain.terminalMember!.eventId],
+			);
+			await expect(
+				convergePhysicalPg(pool, target, grant(name)),
+			).rejects.toMatchObject({
+				refusal: 'unmanaged-object',
+				detail: expect.stringContaining('predates recorded column positions'),
+			});
+		});
+
+		it('keeps the original source after backfill failure and refuses a changed slot', async () => {
+			const pool = await getTestPool();
+			const name = 'late_drop_callback_failure';
+			const relation = `"${schema}"."${name}"`;
+			await convergePhysicalPg(pool, physical([table(name)]));
+			await pool.query(`INSERT INTO ${relation} VALUES (1, 'original')`);
+			const desired = physical([table(name, false)]);
+			const options = (
+				id: string,
+				apply: (tx: PgApplicationStepTx) => Promise<void>,
+			) => ({
+				...grant(name),
+				steps: [
+					{
+						kind: 'once',
+						phase: 'after-generated-ddl',
+						id,
+						digest: 'v1',
+						apply,
+					},
+				] as const,
+			});
+			await expect(
+				convergePhysicalPg(
+					pool,
+					desired,
+					options('late-drop-rollback', async (tx) => {
+						await tx.query(`UPDATE ${relation} SET nickname = 'changed'`);
+						throw new Error('injected backfill failure');
+					}),
+				),
+			).rejects.toMatchObject({
+				refusal: 'application-step-failed',
+				detail: expect.stringContaining('injected backfill failure'),
+			});
+			expect(
+				(await pool.query(`SELECT * FROM ${relation}`)).rows,
+			).toStrictEqual([{ id: 1, nickname: 'original' }]);
+			await expect(
+				convergePhysicalPg(
+					pool,
+					desired,
+					options('late-drop-replaced', async (tx) => {
+						await tx.query(
+							`ALTER TABLE ${relation} DROP COLUMN nickname, ADD COLUMN nickname varchar`,
+						);
+						await tx.query(`UPDATE ${relation} SET nickname = 'replacement'`);
+					}),
+				),
+			).rejects.toMatchObject({
+				refusal: 'execution-refused',
+				detail: expect.stringContaining('does not match a recorded slot'),
+			});
+			expect(
+				(await pool.query(`SELECT * FROM ${relation}`)).rows,
+			).toStrictEqual([{ id: 1, nickname: 'replacement' }]);
+		});
+
 		it('keeps already committed drops and retries after a late refusal', async () => {
 			const pool = await getTestPool();
 			const name = 'late_drop_partial_retry';
@@ -1780,9 +2033,9 @@ describe('convergePg', () => {
 				await expect(
 					convergePhysicalPg(pool, desired, { ...options, mode: 'check' }),
 				).rejects.toMatchObject(blocked);
-				await expect(
-					convergePhysicalPg(pool, desired, {
-						...options,
+				// The API accepts own options whether or not they are enumerable.
+				const guardedApply = Object.defineProperty(
+					{
 						steps: [
 							{
 								kind: 'once',
@@ -1790,9 +2043,14 @@ describe('convergePg', () => {
 								id: 'must-not-run-after-race',
 								digest: 'v1',
 								apply: pending,
-							},
+							} as const,
 						],
-					}),
+					},
+					'requireAdoptionController',
+					{ value: true },
+				);
+				await expect(
+					convergePhysicalPg(pool, desired, guardedApply),
 				).rejects.toMatchObject(blocked);
 				expect(pending).not.toHaveBeenCalled();
 				expect(
@@ -1847,6 +2105,65 @@ describe('convergePg', () => {
 			} finally {
 				await competitor.end();
 				await pool.query(`DROP ROLE ${quoteIdent(role)}`);
+			}
+		});
+
+		it('keeps pending drops and refuses to attest an incomplete adoption observation', async () => {
+			const pool = await getTestPool();
+			const adopted = 'late_drop_a_first_adoption';
+			const failed = 'late_drop_b_second_adoption';
+			const source = 'late_drop_adoption_pending_drop';
+			const relation = `"${schema}"."${source}"`;
+			await convergePhysicalPg(pool, physical([table(source)]));
+			await pool.query(`
+				CREATE TABLE "${schema}"."${adopted}" (id integer primary key);
+				CREATE TABLE "${schema}"."${failed}" (id integer primary key);
+				INSERT INTO ${relation} VALUES (1, 'source')`);
+			const desired = physical([
+				{ ...table(adopted, false), adopt: true },
+				{ ...table(failed, false), adopt: true },
+				table(source, false),
+			]);
+			const missing = vi.fn();
+			const watched = interceptingPool(async (sql, _run, params) => {
+				if (
+					sql.includes('col.attnum::pg_catalog.int4 AS position') &&
+					params?.[1] === failed
+				) {
+					missing();
+					return { rows: [] } as unknown as pg.QueryResult;
+				}
+				return undefined;
+			});
+			try {
+				await expect(
+					convergePhysicalPg(watched, desired, grant(source)),
+				).resolves.toStrictEqual({
+					kind: 'partially-applied',
+					completedStepKeys: ['converge:0:adoption'],
+					notStartedStepKeys: ['converge:1:adoption', 'converge:2'],
+					detail: expect.stringContaining(
+						'could not prove the declared column positions',
+					),
+				});
+				expect(missing).toHaveBeenCalledOnce();
+				const first = await readPgLedgerAddressChain(
+					pool,
+					ledgerHome,
+					await tableAddress(pool, adopted),
+				);
+				const second = await readPgLedgerAddressChain(
+					pool,
+					ledgerHome,
+					await tableAddress(pool, failed),
+				);
+				expect(first.terminalMember).toMatchObject({ eventKind: 'adopt' });
+				expect(second.events).toStrictEqual([]);
+				expect(
+					(await pool.query(`SELECT * FROM ${relation}`)).rows,
+				).toStrictEqual([{ id: 1, nickname: 'source' }]);
+			} finally {
+				await watched.end();
 			}
 		});
 
@@ -1999,6 +2316,28 @@ describe('convergePg', () => {
 					refusal: 'unmanaged-parent',
 					detail: expect.stringContaining('ALTER TABLE'),
 				});
+				expect(apply).not.toHaveBeenCalled();
+				expect(
+					(await root.query(`SELECT * FROM managed.${name}`)).rows,
+				).toStrictEqual([{ id: 1, nickname: 'original', counter: null }]);
+				expect(await ledgerRowCounts(root, 'managed')).toStrictEqual(before);
+				await root.query(`REVOKE SELECT, UPDATE ON managed.${name} FROM ${quoteIdent(role)};
+					GRANT SELECT (id, counter), UPDATE (id, counter) ON managed.${name} TO ${quoteIdent(role)}`);
+				const hidden = {
+					refusal: 'unmanaged-object',
+					detail: expect.stringContaining(
+						'was not visible to convergence comparison',
+					),
+				};
+				await expect(
+					convergePhysicalPg(deployment, desired, {
+						...options,
+						mode: 'check',
+					}),
+				).rejects.toMatchObject(hidden);
+				await expect(
+					convergePhysicalPg(deployment, desired, options),
+				).rejects.toMatchObject(hidden);
 				expect(apply).not.toHaveBeenCalled();
 				expect(
 					(await root.query(`SELECT * FROM managed.${name}`)).rows,

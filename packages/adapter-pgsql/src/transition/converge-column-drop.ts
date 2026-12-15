@@ -77,7 +77,7 @@ export function resolveColumnDropPermissions(
 	const tables = new Map(
 		[...model.tables.values()].map((table) => [table.name, table]),
 	);
-	for (const entry of value as readonly unknown[]) {
+	for (const [position, entry] of (value as readonly unknown[]).entries()) {
 		const pair = entry as Partial<ColumnPair> | undefined;
 		const table = pair?.table;
 		const column = pair?.column;
@@ -88,7 +88,7 @@ export function resolveColumnDropPermissions(
 		)
 			throw new PgColumnDropRefusal(
 				'invalid-options',
-				'converge allowDropColumns requires table and column strings',
+				`converge allowDropColumns[${position}] requires table and column strings`,
 			);
 		const label = escapeDiagnosticText(`${table}.${column}`);
 		try {
@@ -452,8 +452,11 @@ export async function planConvergeColumnDrops(input: {
 	const modelTables = new Map(
 		[...input.model.tables.values()].map((table) => [table.name, table]),
 	);
-	const result: PlannedDrop[] = [];
-	let controller: Controller | undefined;
+	const selected: {
+		pair: ColumnPair;
+		facts: ColumnFacts;
+		change: SchemaChange;
+	}[] = [];
 	for (const [key, pair] of [...input.permissions].sort(([left], [right]) =>
 		left < right ? -1 : left > right ? 1 : 0,
 	)) {
@@ -494,6 +497,36 @@ export async function planConvergeColumnDrops(input: {
 				'the target model would leave a zero-column table',
 				change,
 			);
+		selected.push({ pair, facts, change });
+	}
+	const first = selected[0];
+	if (!first) return [];
+	let controller: Controller;
+	try {
+		controller = await guardConvergeAdoptionControllers(
+			input.client,
+			input.database,
+			input.schema,
+			new Set(selected.map(({ pair }) => pair.table)),
+			'unmanaged-parent',
+		);
+	} catch (error) {
+		if (
+			error instanceof PgColumnDropRefusal ||
+			error instanceof PgCommitAcknowledgementAmbiguousError
+		)
+			throw error;
+		throw dropRefusal(
+			first.pair,
+			'execution-refused',
+			error instanceof Error
+				? error.message
+				: 'unavailable ledger controller evidence',
+			first.change,
+		);
+	}
+	const result: PlannedDrop[] = [];
+	for (const { pair, facts, change } of selected) {
 		const parent = tableAddress(input.database, input.schema, pair.table);
 		const address = {
 			...parent,
@@ -501,7 +534,6 @@ export async function planConvergeColumnDrops(input: {
 			name: pair.column,
 			parent,
 		};
-		controller ??= await readDropController(input.client);
 		const evidence = await proveDrop(
 			input.client,
 			parent,
@@ -663,6 +695,9 @@ export async function executeConvergeColumnDrop(input: {
 				approval,
 				operation: {
 					kind: 'single-outcome',
+					...(resolution === 'absent'
+						? { requireDestructiveApproval: true }
+						: {}),
 					request: {
 						plan: {
 							claimId,

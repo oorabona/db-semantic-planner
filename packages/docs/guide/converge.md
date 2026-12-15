@@ -367,12 +367,10 @@ Remove the column from the model and list its exact physical table and column na
 `allowDropColumns`. Apply and check accept the same option. An omitted or empty list leaves
 column removals refused as `unsupported-change`.
 
-```typescript
-// doctest: skip — newPhysical is the model without files.dirty_at
-const options = { allowDropColumns: [{ table: 'files', column: 'dirty_at' }] };
-const preview = await convergePg(pool, newPhysical, { ...options, mode: 'check' });
-await convergePg(pool, newPhysical, { ...options, mode: 'apply' });
-```
+For example, build `newPhysical` without `files.dirty_at` and set
+`const options = { allowDropColumns: [{ table: 'files', column: 'dirty_at' }] }`.
+Preview with `convergePg(pool, newPhysical, { ...options, mode: 'check' })`, then use
+`convergePg(pool, newPhysical, { ...options, mode: 'apply' })` to apply the change.
 
 The ledger must prove the live table and the column's PostgreSQL attribute number. The calling
 role must be the table's recorded controller and have PostgreSQL authority to alter it. The table
@@ -404,21 +402,14 @@ including any external indexes or application-owned surfaces.
 4. Apply the guarded old model. Confirm the ledger records the new position proof and the
    deployment role, then preview and apply the new model using `allowDropColumns`.
 
-```typescript
-// doctest: skip — oldPhysical and oldOptions describe the verified deployment
-const recovery = {
-  ...oldOptions,
-  requireAdoptionController: true,
-  initialize: 'never',
-} as const;
-await convergePg(pool, oldPhysical, { ...recovery, mode: 'check' });
-// After release and verification of the second preview:
-await convergePg(pool, oldPhysical, { ...recovery, mode: 'apply' });
-```
+Use `convergePg(pool, oldPhysical, { ...oldOptions, requireAdoptionController: true, initialize: 'never', mode: 'check' })`
+for both previews. After release and verification of the second preview, call
+`convergePg(pool, oldPhysical, { ...oldOptions, requireAdoptionController: true, initialize: 'never', mode: 'apply' })`.
 
 If another role claims the table between preview and apply, the guarded call refuses
 `adoption-refused` before running any step. If recovery is interrupted, check the ledger
-and live identity before resuming the release or re-adoption.
+and live identity before resuming the release or re-adoption. Verify the column names and
+values again if there was any lapse in excluding DDL that could change the column identities.
 
 ## Results
 
@@ -629,7 +620,7 @@ refusal, or a `partially-applied` or `transport-ambiguous` result.
 
 | `refusal` | Meaning |
 |---|---|
-| `invalid-options` | The options object has an own key, enumerable or not, outside `mode`, `initialize`, `externalIndexes`, `steps` and `existingTableIndexes` (for example `schema`, `dbCasing` or a misspelled `stepz`; the target schema and casing come from the physical model), or `mode` is not `'apply'`, `'check'` or absent, `initialize` is not `'never'`, `'pristine'`, `'adopt-existing'` or absent, `existingTableIndexes` is not `'refuse'`, `'build-in-transaction'` or absent, a step is malformed (duplicate or empty `id`, empty `digest`, unknown `phase`, `scope` other than `'schema'`, a timeout that is not a whole number of milliseconds from 1 to 2147483647, or a missing `inspect` or `apply`), `owns` is malformed, duplicated, undeclared, in the wrong phase, reserves a foreign-key unique key, or runs a CHECK owner before another column-type owner for the same table, or `externalIndexes` is malformed, duplicated, names an undeclared table, or names a declared index. |
+| `invalid-options` | The options object has an own key, enumerable or not, outside `mode`, `initialize`, `externalIndexes`, `allowDropColumns`, `requireAdoptionController`, `steps` and `existingTableIndexes` (for example `schema`, `dbCasing` or a misspelled `stepz`; the target schema and casing come from the physical model), or `mode` is not `'apply'`, `'check'` or absent, `initialize` is not `'never'`, `'pristine'`, `'adopt-existing'` or absent, `existingTableIndexes` is not `'refuse'`, `'build-in-transaction'` or absent, a step is malformed (duplicate or empty `id`, empty `digest`, unknown `phase`, `scope` other than `'schema'`, a timeout that is not a whole number of milliseconds from 1 to 2147483647, or a missing `inspect` or `apply`), `owns` is malformed, duplicated, undeclared, in the wrong phase, reserves a foreign-key unique key, or runs a CHECK owner before another column-type owner for the same table, or `externalIndexes` is malformed, duplicated, names an undeclared table, or names a declared index. The same refusal covers invalid [column permissions](#removing-a-column) and invalid `requireAdoptionController` values. That option accepts `true` with `initialize: 'never'` or no explicit initialization. |
 | `application-step-changed` | A `once` step already recorded under its `id` is declared with another `digest`. Give the changed step a new `id`. |
 | `application-step-failed` | A step's `inspect` or `apply` threw, owned CHECK state rendering failed, an `assert` stayed unhealthy after `apply`, or a step timed out. It names the step and carries the original rendering error as `cause`; failed rendering-scope cleanup destroys the session. During planning only that scope is rolled back and no step ran; during execution the step transaction is rolled back and not recorded. |
 | `ledger-absent` | The schema has no ledger and `initialize` is `'never'`, or the call is a check: pass `initialize`, or run `runPgReinitializePreflight`. |

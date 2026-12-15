@@ -106,10 +106,23 @@ async function observeAdoptedShape(
 			throw new Error('table adoption could not read column positions');
 		return { name, position };
 	});
+	const shape = declared.shape;
+	const actual = new Set(columnPositions.map(({ name }) => name));
+	if (
+		shape === null ||
+		typeof shape !== 'object' ||
+		!('columns' in shape) ||
+		!Array.isArray(shape.columns) ||
+		actual.size !== shape.columns.length ||
+		!shape.columns.every((column) => actual.has(column?.name))
+	)
+		throw new Error(
+			'table adoption could not prove the declared column positions',
+		);
 	const value = {
 		kind: 'table',
 		name: address.name,
-		shape: declared.shape,
+		shape,
 		columnPositions,
 		verifiedColumnPositions: columnPositions,
 	};

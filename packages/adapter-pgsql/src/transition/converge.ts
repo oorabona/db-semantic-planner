@@ -2469,6 +2469,12 @@ export function physicalConvergeOptions(
 	});
 	return {
 		...options,
+		...(Object.hasOwn(options, 'allowDropColumns')
+			? { allowDropColumns: options.allowDropColumns }
+			: {}),
+		...(Object.hasOwn(options, 'requireAdoptionController')
+			? { requireAdoptionController: options.requireAdoptionController }
+			: {}),
 		...(externalIndexes === undefined ? {} : { externalIndexes }),
 		...(steps === undefined ? {} : { steps }),
 		schema: physical.schema,
@@ -3020,15 +3026,6 @@ export async function convergePgPhysical(
 						]),
 			];
 			throw refusal('unsupported-change', rejected, details.join('; '));
-		}
-		if (dropPermissions.size > 0) {
-			await guardConvergeAdoptionControllers(
-				client,
-				database,
-				schema,
-				new Set([...dropPermissions.values()].map(({ table }) => table)),
-				'unmanaged-parent',
-			);
 		}
 		const columnDrops = await planConvergeColumnDrops({
 			client,
@@ -3674,6 +3671,7 @@ export async function convergePgPhysical(
 			schema,
 			run: lockedRun,
 			runId: run.runId,
+			...(late.entries.length > 0 ? { reportAdoptionPartial: true } : {}),
 			recordAttempt: async () => undefined,
 			// D4: a plan holding index removals accepts its own destructive steps.
 			...(indexPlan.removals.size === 0
