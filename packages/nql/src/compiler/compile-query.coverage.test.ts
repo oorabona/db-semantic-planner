@@ -491,20 +491,110 @@ describe('includes via relation paths in SELECT', () => {
 });
 
 describe('binding-final query sources', () => {
+	const cyclic: unknown[] = [];
+	cyclic.push(cyclic);
 	it.each([
 		{ input: Array(1), diagnostic: 'must not be undefined' },
+		{ input: [Number.NaN], diagnostic: 'must be a finite number' },
 		{
 			input: Object.setPrototypeOf(Array(1), { 0: Number.NaN }),
 			diagnostic: 'must be a finite number',
 		},
+		{ input: cyclic, diagnostic: 'contains a cycle' },
 	])(
-		'rejects a visibly invalid array slot during construction: $diagnostic',
+		'rejects an invalid initial array slot at compile time: $diagnostic',
 		({ input, diagnostic }) => {
-			expect(() => new NqlCompiler({ params: { input } }, schema)).toThrow(
+			const compiler = new NqlCompiler({ params: { input } }, schema);
+			expect(() => compiler.compile(parseProgram('users | select id'))).toThrow(
 				`Named parameter :input[0] ${diagnostic}`,
 			);
 		},
 	);
+
+	it.each([
+		{ mode: 'grow', ids: [0], expected: [42, 7] },
+		{ mode: 'shrink', ids: [0, 7], expected: [42] },
+	])(
+		'retains existing traversal while an indexed read can $mode the array',
+		({ mode, ids, expected }) => {
+			let reads = 0;
+			Object.defineProperty(ids, '0', {
+				get() {
+					reads++;
+					if (mode === 'grow') ids.push(7);
+					else ids.length = 1;
+					return 42;
+				},
+			});
+			const compiler = new NqlCompiler({ params: { ids } }, schema);
+			expect(reads).toBe(0);
+			expect(
+				compiler.compile(parseProgram('users | where id = ANY(:ids)')).query
+					?.where,
+			).toEqual({
+				kind: 'any',
+				field: 'id',
+				values: { kind: 'param', value: expected },
+			});
+			expect(reads).toBe(1);
+		},
+	);
+
+	it('recaptures a completed array when a later parameter failed compilation', () => {
+		let reads = 0;
+		let unused = Number.NaN;
+		const ids = Object.defineProperty([0], '0', {
+			get: () => (++reads === 1 ? 42 : 87),
+		});
+		const compiler = new NqlCompiler(
+			{
+				params: {
+					ids,
+					get unused() {
+						return unused;
+					},
+				},
+			},
+			schema,
+		);
+		const program = parseProgram('users | where id = ANY(:ids)');
+		expect(() => compiler.compile(program)).toThrow(
+			'Named parameter :unused must be a finite number',
+		);
+		expect(reads).toBe(1);
+		unused = 0;
+		expect(compiler.compile(program).query?.where).toEqual({
+			kind: 'any',
+			field: 'id',
+			values: { kind: 'param', value: [87] },
+		});
+		expect(reads).toBe(2);
+	});
+
+	it('diagnoses a nested indexed read without coercing the thrown value', () => {
+		const thrown = {
+			[Symbol.toPrimitive]() {
+				throw new Error('unexpected coercion');
+			},
+		};
+		const nested = Object.defineProperty([0, 0], '1', {
+			get() {
+				throw thrown;
+			},
+		});
+		const result = compile('users | where id = ANY(:ids)', schema, undefined, {
+			params: { ids: [nested] },
+		});
+		expect(result).toMatchObject({
+			success: false,
+			errors: [
+				{
+					code: 'ERR-SEM-007',
+					message: 'Named parameter :ids[0][1] could not be read',
+				},
+			],
+		});
+	});
 
 	it('defers a getter inherited by an initial array parameter', () => {
 		let reads = 0;

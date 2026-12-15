@@ -63,35 +63,7 @@ function assertParamNameAllowed(
 	}
 }
 
-function arrayIndexDescriptor(
-	array: unknown[],
-	index: number,
-): PropertyDescriptor | null | undefined {
-	const own = Object.getOwnPropertyDescriptor(array, index);
-	if (own !== undefined) return own;
-
-	const visited = new Set<object>([array]);
-	for (
-		let prototype: object | null = Object.getPrototypeOf(array);
-		prototype !== null;
-		prototype = Object.getPrototypeOf(prototype)
-	) {
-		// A cyclic prototype reported by a Proxy is inconclusive at construction.
-		if (visited.has(prototype)) return null;
-		visited.add(prototype);
-		const descriptor = Object.getOwnPropertyDescriptor(prototype, index);
-		if (descriptor !== undefined) return descriptor;
-	}
-	return undefined;
-}
-
-function captureParamValue(
-	name: string,
-	value: unknown,
-	readAccessors: boolean,
-	enclosing: readonly unknown[][] = [],
-	snapshots?: WeakMap<unknown[], unknown[]>,
-): unknown {
+function validateScalarParamValue(name: string, value: unknown): void {
 	if (value === undefined) {
 		throw new NqlSemanticException(
 			NqlErrorCodes.SEM_INVALID_SYNTAX,
@@ -104,50 +76,47 @@ function captureParamValue(
 			`Named parameter :${name} must be a finite number`,
 		);
 	}
-	if (Array.isArray(value)) {
-		if (enclosing.includes(value)) {
-			throw new NqlSemanticException(
-				NqlErrorCodes.SEM_INVALID_SYNTAX,
-				`Named parameter :${name} contains a cycle`,
-			);
-		}
-		const snapshot = snapshots?.get(value);
-		if (snapshot !== undefined) return snapshot;
-		const path = [...enclosing, value];
-		const length = readAccessors
-			? value.length
-			: (Object.getOwnPropertyDescriptor(value, 'length')?.value as number);
-		const captured = readAccessors ? new Array<unknown>(length) : value;
-		for (let i = 0; i < length; i++) {
-			const indexName = `${name}[${i}]`;
-			if (readAccessors) {
-				captured[i] = captureParamValue(
-					indexName,
-					value[i],
-					true,
-					path,
-					snapshots,
-				);
-			} else {
-				const descriptor = arrayIndexDescriptor(value, i);
-				if (descriptor === undefined) {
-					// An index with no descriptor can still be supplied by has or get.
-					if (!(i in value) && value[i] === undefined)
-						captureParamValue(indexName, undefined, false, path);
-				} else if (descriptor !== null && 'value' in descriptor) {
-					captureParamValue(indexName, descriptor.value, false, path);
-				}
-			}
-		}
-		if (!readAccessors) return value;
-		snapshots?.set(value, captured);
-		return issueValue(captured, CAPTURED_ARRAY_SOURCE, value);
+}
+
+function captureParamValue(
+	name: string,
+	value: unknown,
+	snapshots: WeakMap<unknown[], unknown[]>,
+	enclosing: readonly unknown[][] = [],
+): unknown {
+	validateScalarParamValue(name, value);
+	if (!Array.isArray(value)) return value;
+	if (enclosing.includes(value)) {
+		throw new NqlSemanticException(
+			NqlErrorCodes.SEM_INVALID_SYNTAX,
+			`Named parameter :${name} contains a cycle`,
+		);
 	}
-	return value;
+	const snapshot = snapshots.get(value);
+	if (snapshot !== undefined) return snapshot;
+	const path = [...enclosing, value];
+	const captured: unknown[] = [];
+	for (let index = 0; index < value.length; index++) {
+		const indexName = `${name}[${index}]`;
+		let element: unknown;
+		try {
+			element = value[index];
+		} catch (cause) {
+			const error = new NqlSemanticException(
+				NqlErrorCodes.SEM_INVALID_SYNTAX,
+				`Named parameter :${indexName} could not be read`,
+			);
+			error.cause = cause;
+			throw error;
+		}
+		captured.push(captureParamValue(indexName, element, snapshots, path));
+	}
+	snapshots.set(value, captured);
+	return issueValue(captured, CAPTURED_ARRAY_SOURCE, value);
 }
 
 /**
- * Validate all caller-supplied params keys before compilation.
+ * Check parameter names and visible scalar values before compilation.
  */
 export function validateParamsMap(
 	params: Readonly<Record<string, unknown>>,
@@ -157,7 +126,7 @@ export function validateParamsMap(
 		assertParamNameAllowed(key, ctx);
 		const descriptor = Object.getOwnPropertyDescriptor(params, key);
 		if (descriptor && 'value' in descriptor)
-			captureParamValue(key, descriptor.value, false);
+			validateScalarParamValue(key, descriptor.value);
 	}
 }
 
@@ -169,7 +138,7 @@ export function captureParamsMap(
 	const snapshots = new WeakMap<unknown[], unknown[]>();
 	for (const key of Object.getOwnPropertyNames(params)) {
 		assertParamNameAllowed(key, ctx);
-		captured[key] = captureParamValue(key, params[key], true, [], snapshots);
+		captured[key] = captureParamValue(key, params[key], snapshots);
 	}
 	return captured;
 }

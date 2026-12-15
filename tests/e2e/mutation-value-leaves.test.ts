@@ -11669,10 +11669,17 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 	describe.each(['array proxy', 'proxy prototype'] as const)(
 		'virtual NQL index through %s',
 		(form) => {
-			function ids() {
+			function ids(
+				read = (): unknown => 42,
+				traps: Pick<
+					ProxyHandler<unknown[]>,
+					'has' | 'getOwnPropertyDescriptor'
+				> = {},
+			) {
 				const handler: ProxyHandler<unknown[]> = {
+					...traps,
 					get(target, key, receiver) {
-						return key === '0' ? 42 : Reflect.get(target, key, receiver);
+						return key === '0' ? read() : Reflect.get(target, key, receiver);
 					},
 				};
 				return form === 'array proxy'
@@ -11682,6 +11689,177 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 							new Proxy(Array.prototype, handler),
 						);
 			}
+
+			it('binds each retained compilation of a changing virtual index', async () => {
+				const { ast } = parseNql('posts | where id = ANY(:ids) | select id');
+				if (!ast) throw new Error('Expected a parsed NQL program');
+				const read = vi.fn().mockReturnValueOnce(42).mockReturnValue(87);
+				const compiler = new NqlCompiler(
+					{ params: { ids: ids(read) } },
+					db.model,
+				);
+				const readsAtConstruction = read.mock.calls.length;
+				const first = compiler.compile(ast);
+				const readsAfterFirst = read.mock.calls.length;
+				const second = compiler.compile(ast);
+				const adapter = createPgAdapter(await getTestPool(), {
+					model: db.model,
+					schemaName: SCHEMA,
+				});
+				const firstQuery = adapter.compile(first, { model: db.model });
+				const secondQuery = adapter.compile(second, { model: db.model });
+				expect(firstQuery.parameters).toEqual([[42]]);
+				expect(secondQuery.parameters).toEqual([[87]]);
+				await orm
+					.insert('posts')
+					.values([{ id: 42 }, { id: 87 }])
+					.execute();
+				expect(await adapter.execute(firstQuery)).toEqual([{ id: 42 }]);
+				expect(await adapter.execute(secondQuery)).toEqual([{ id: 87 }]);
+				expect([
+					readsAtConstruction,
+					readsAfterFirst,
+					read.mock.calls.length,
+				]).toEqual([0, 1, 2]);
+			});
+
+			it('submits the first read of a changing virtual index and stores it', async () => {
+				const read = vi.fn().mockReturnValueOnce(42).mockReturnValue(87);
+				const client = await (await getTestPool()).connect();
+				const sent = vi.spyOn(client, 'query');
+				try {
+					const writer = createOrm({
+						schema: db,
+						adapter: createPgAdapter(client, {
+							model: db.model,
+							schemaName: SCHEMA,
+							borrowedClient: true,
+						}),
+					});
+					const array = ids(read);
+					await writer.nql`insert into posts set id = ${1}, meta = ${array}`.run();
+					expect(
+						submittedWrites(sent.mock.calls, `INSERT INTO ${SCHEMA}.posts `),
+					).toEqual([
+						{
+							sql: `INSERT INTO ${SCHEMA}.posts (id, meta) VALUES ($1, $2)`,
+							parameters: [1, '[42]'],
+						},
+					]);
+					expect(read).toHaveBeenCalledOnce();
+				} finally {
+					sent.mockRestore();
+					client.release();
+				}
+				expect(
+					await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+				).toEqual([{ meta: [42] }]);
+			});
+
+			it.each(['has', 'getOwnPropertyDescriptor'] as const)(
+				'ignores the virtual index %s trap and binds 42',
+				async (trap) => {
+					const reject = vi.fn((target: unknown[], key: PropertyKey) => {
+						if (key === '0') throw new Error(`${trap} unavailable`);
+						return Reflect[trap](target, key);
+					});
+					const read = vi.fn(() => 42);
+					const array = ids(read, { [trap]: reject });
+					const tagged = orm.nql`posts | where id = ANY(${array}) | select id`;
+					await orm
+						.insert('posts')
+						.values([{ id: 42 }, { id: 87 }])
+						.execute();
+					expect(await tagged.all()).toEqual([{ id: 42 }]);
+					expect(read).toHaveBeenCalledOnce();
+					expect(reject.mock.calls.filter(([, key]) => key === '0')).toEqual(
+						[],
+					);
+				},
+			);
+
+			it.each([
+				{
+					label: 'undefined',
+					read: () => undefined,
+					diagnostic: 'must not be undefined',
+				},
+				{
+					label: 'NaN',
+					read: () => Number.NaN,
+					diagnostic: 'must be a finite number',
+				},
+				{
+					label: 'throw',
+					read: () => {
+						throw new Error('index unavailable');
+					},
+					diagnostic: 'could not be read',
+				},
+			])(
+				'refuses the first virtual index $label before SQL and recaptures on retry',
+				async ({ read: firstRead, diagnostic }) => {
+					const { ast } = parseNql('posts | where id = ANY(:ids) | select id');
+					if (!ast) throw new Error('Expected a parsed NQL program');
+					const read = vi
+						.fn<() => unknown>(() => 42)
+						.mockImplementationOnce(firstRead);
+					const compiler = new NqlCompiler(
+						{ params: { ids: ids(read) } },
+						db.model,
+					);
+					expect(read).not.toHaveBeenCalled();
+					expect(() => compiler.compile(ast)).toThrow(
+						`Named parameter :ids[0] ${diagnostic}`,
+					);
+					expect(read).toHaveBeenCalledOnce();
+					const adapter = createPgAdapter(await getTestPool(), {
+						model: db.model,
+						schemaName: SCHEMA,
+					});
+					expect(
+						adapter.compile(compiler.compile(ast), { model: db.model })
+							.parameters,
+					).toEqual([[42]]);
+					expect(read).toHaveBeenCalledTimes(2);
+
+					const taggedRead = vi.fn(firstRead);
+					const array = ids(taggedRead);
+					const client = await (await getTestPool()).connect();
+					const sent = vi.spyOn(client, 'query');
+					try {
+						const writer = createOrm({
+							schema: db,
+							adapter: createPgAdapter(client, {
+								model: db.model,
+								schemaName: SCHEMA,
+								borrowedClient: true,
+							}),
+						});
+						const predicate = writer.nql`posts | where id = ANY(${array}) | select id`;
+						const insert = writer.nql`insert into posts set id = ${1}, meta = ${array}`;
+						expect(() => predicate.toIntentIR()).toThrow(
+							`Named parameter :__p0[0] ${diagnostic}`,
+						);
+						expect(() => insert.toIntentIR()).toThrow(
+							`Named parameter :__p1[0] ${diagnostic}`,
+						);
+						await expect(insert.run()).rejects.toThrow(
+							`Named parameter :__p1[0] ${diagnostic}`,
+						);
+						expect(taggedRead).toHaveBeenCalledTimes(3);
+						expect(
+							submittedWrites(sent.mock.calls, `INSERT INTO ${SCHEMA}.posts `),
+						).toEqual([]);
+					} finally {
+						sent.mockRestore();
+						client.release();
+					}
+					expect(
+						await query(`SELECT meta FROM ${SCHEMA}.posts WHERE id = 1`),
+					).toEqual([]);
+				},
+			);
 
 			it('binds the virtual index in a named predicate', async () => {
 				const { ast } = parseNql('posts | where id = ANY(:ids) | select id');
