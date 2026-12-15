@@ -440,7 +440,8 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 		const nested = writer
 			.from(writer.tables.feed)
 			.columns([raw('dbsp_value1', 'picked')])
-			.limit(1);
+			.limit(1)
+			.asExpr('picked');
 		await writer
 			.update('t')
 			.batchSet('id', [{ id: 1, a: first }])
