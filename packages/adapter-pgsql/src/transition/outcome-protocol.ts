@@ -29,7 +29,11 @@ import type {
 	OutcomeRecoveryClassification,
 	OutcomeRecoveryReadBack,
 } from '@dbsp/types';
-import { refusalFor, sameLedgerAddress } from '@dbsp/types';
+import {
+	canonicalResourceParent,
+	refusalFor,
+	sameLedgerAddress,
+} from '@dbsp/types';
 import type {
 	LedgerReservationRow,
 	OutcomeIndeterminateRecoveryEvidence,
@@ -2959,19 +2963,24 @@ export function checkApprovalScope(input: {
 		);
 		if (destructiveAcceptances.length === 0)
 			return refusal('operator acceptance is absent');
-		const exactRetirement = input.operation.kind === 'single-outcome';
+		const exactColumnRetirement =
+			input.operation.kind === 'single-outcome' &&
+			input.operation.request.plan.claimKind === 'retire-intent' &&
+			subject.address.kind === 'column';
+		const parent = subject.address.parent;
 		const accepted = destructiveAcceptances.some((grant) => {
 			const scope = grant.withinScope;
-			const inScope = exactRetirement
+			const inScope = exactColumnRetirement
 				? scope?.some(
 						(selector) =>
 							selector.kind === subject.address.kind &&
 							selector.name === subject.address.name &&
-							selector.schema === subject.address.schema &&
-							subject.address.parent !== undefined &&
+							parent !== undefined &&
 							selector.within !== undefined &&
-							canonicalJson(selector.within) ===
-								canonicalJson(subject.address.parent),
+							(selector.schema ?? selector.within.schema) ===
+								subject.address.schema &&
+							canonicalJson(canonicalResourceParent(selector.within)) ===
+								canonicalJson(canonicalResourceParent(parent)),
 					)
 				: scope === undefined ||
 					scope.length === 0 ||

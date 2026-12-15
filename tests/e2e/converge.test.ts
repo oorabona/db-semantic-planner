@@ -2639,7 +2639,10 @@ describe('convergePg', () => {
 					verifiedShape = true;
 				if (
 					verifiedShape &&
-					sql === `LOCK TABLE ONLY ${relation} IN SHARE UPDATE EXCLUSIVE MODE`
+					(sql ===
+						`LOCK TABLE ONLY ${relation} IN SHARE UPDATE EXCLUSIVE MODE` ||
+						(sql.includes('col.attnum::pg_catalog.int4 AS position') &&
+							params?.[1] === name))
 				) {
 					await outside.query('BEGIN');
 					try {
@@ -2675,7 +2678,7 @@ describe('convergePg', () => {
 						requireAdoptionController: true,
 					}),
 				).resolves.toStrictEqual({ kind: 'applied', applied: ['adopt_table'] });
-				expect(attempted).toStrictEqual(['55P03']);
+				expect(attempted).toStrictEqual(['55P03', '55P03']);
 				const chain = await readPgLedgerAddressChain(
 					pool,
 					ledgerHome,
