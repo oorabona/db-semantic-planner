@@ -1681,7 +1681,7 @@ console.log(archivedDrafts.parameters);
 
 `insert into … from <binding>` and `upsert into … on … from <binding>` insert the columns the binding projects, by name (a binding without `select` projects every column of its table, and a column it repeats is inserted once); the target's other columns take their defaults, and a projected column the target table does not have is refused by name before SQL runs.
 
-An `ANY` predicate on a source output with a known native PostgreSQL UUID type binds its list as `pg_catalog.uuid[]`. PostgreSQL compares UUID values and rejects entries that it cannot read as UUIDs. An unqualified UUID declaration without confirmed catalog identity keeps its original comparison rules.
+In `insert into … from <binding>` and `upsert into … on … from <binding>`, an `ANY` predicate on an output of the explicit source binding uses `pg_catalog.uuid[]` when the output's native PostgreSQL UUID type is known. PostgreSQL compares UUID values and rejects entries that it cannot read as UUIDs. A positional copy or an unqualified UUID declaration without confirmed catalog identity keeps its original comparison rules.
 
 Use structured query references when a predicate or projection needs a binding. When the renamed source is visible, the adapter refuses opaque SQL fragments because their relation references are unavailable to the compiler. To read a physical relation, express that read directly against the source table.
 

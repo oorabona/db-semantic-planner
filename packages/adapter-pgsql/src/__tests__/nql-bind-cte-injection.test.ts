@@ -82,6 +82,16 @@ describe('default filters on compiled NQL write sources', () => {
 			"Invalid insert_from: insert_from: the NQL statement's default filters exceed PostgreSQL limit 65535",
 		);
 		expect(adapter.compile(bundle, options).sql).toMatch(/LIMIT \$65535$/);
+	});
+
+	it('preserves the original wire-limit diagnostics for direct sources', {
+		timeout: 15_000,
+	}, () => {
+		const mutation = {
+			type: 'insert_from',
+			table: 'archivedItems',
+			source: 'items',
+		} as const;
 		const comparisonsOnly = {
 			mutation: { ...mutation, where: comparisons(65_535) },
 		};
@@ -109,10 +119,15 @@ describe('default filters on compiled NQL write sources', () => {
 		expect(admittedGap.parameters).toHaveLength(65_536);
 		expect(admittedGap.sql).toMatch(/LIMIT \$65536$/);
 		expect(() => adapter.compile(gap, policy)).not.toThrow();
+	});
 
+	it('preserves the wire-limit gap for an independently compiled source', {
+		timeout: 15_000,
+	}, () => {
 		const sourceQueryGap: CompiledNqlQuery = {
 			mutation: {
-				...mutation,
+				type: 'insert_from',
+				table: 'archivedItems',
 				source: 'captured',
 				sourceQuery: {
 					type: 'select',
@@ -934,6 +949,26 @@ describe('NQL bind CTE identifier injection defense', () => {
 					['picked', seed],
 				]),
 				mutation: { ...write, sourceQuery: seed },
+			},
+			{
+				bindings: new Map([
+					['picked', seed],
+					['copied', seed],
+				]),
+				mutationBindings: new Map([
+					['copied', { ...write, sourceQuery: seed, returning: ['id'] }],
+				]),
+				cteQuery: {
+					kind: 'cteQuery' as const,
+					ctes: [
+						{
+							kind: 'simpleCte' as const,
+							name: '__dbsp_write_source_1',
+							query: seed,
+						},
+					],
+					query: read('copied'),
+				},
 			},
 		]) {
 			expect

@@ -2080,7 +2080,7 @@ describe('insert-from and upsert-from a binding (#1139)', () => {
 	});
 
 	it('names an aliased expression column of the binding', () => {
-		const sql = adapter.compileInsertFrom({
+		const compiled = adapter.compileInsertFrom({
 			type: 'insert_from',
 			table: 'archived_users',
 			source: 'ids',
@@ -2100,10 +2100,11 @@ describe('insert-from and upsert-from a binding (#1139)', () => {
 					],
 				},
 			},
-		}).sql;
-		expect(sql.slice(sql.indexOf('INSERT'))).toBe(
-			'INSERT INTO archived_users (id, name) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.name AS name FROM __dbsp_write_source_1',
-		);
+		});
+		expect([compiled.sql, compiled.parameters]).toStrictEqual([
+			'WITH __dbsp_write_source_1 AS (SELECT users.id, lower(users.name) AS name FROM users) INSERT INTO archived_users (id, name) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.name AS name FROM __dbsp_write_source_1',
+			[],
+		]);
 	});
 
 	it('refuses a binding column the target does not have', () => {

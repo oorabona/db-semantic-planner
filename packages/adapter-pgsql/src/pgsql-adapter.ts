@@ -221,6 +221,7 @@ import {
 	isCatalogUuidColumn,
 	isCatalogUuidDeclaration,
 	typeRecursiveWriteSources,
+	writeSourceUuidOutputs,
 } from './write-source-types.js';
 
 // ============================================================================
@@ -3853,7 +3854,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const bindingProjections = new Map<string, ProjectionEnvelope>();
 		const selectedSources = new Set<string>();
 		const fallbackSources = new Map<number, string>();
-		const materializedTypes = new Map<string, ReadonlySet<string>>();
+		const knownSourceTypes = new Map<string, ReadonlySet<string>>();
 		const writeSources: NqlWriteSourceContext = {
 			record(name, fallback) {
 				if (fallback) fallbackSources.set(ctes.length, name);
@@ -3916,7 +3917,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					effectiveUuidOutputs:
 						compiledRuntimeBinding.materializedUuidOutputs ?? new Set(),
 				});
-				materializedTypes.set(
+				knownSourceTypes.set(
 					emittedBindName(queryLocal(name)),
 					compiledRuntimeBinding.materializedUuidOutputs ?? new Set(),
 				);
@@ -3983,6 +3984,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							}),
 						})
 					: compiled;
+			if (writeSources.deferTypes && bindingBundle.mutation !== undefined)
+				knownSourceTypes.set(
+					cteName,
+					writeSourceUuidOutputs(bindingProjection, model),
+				);
 			ctes.push(
 				commonTableExpression(
 					cteName,
@@ -4077,7 +4083,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			'the filtered NQL statement',
 		);
 		const typedAst = writeSources.deferTypes
-			? typeRecursiveWriteSources(filteredAst, deps, materializedTypes)
+			? typeRecursiveWriteSources(filteredAst, deps, knownSourceTypes)
 			: filteredAst;
 		const ast = privatelyNameWriteSources(
 			typedAst,
