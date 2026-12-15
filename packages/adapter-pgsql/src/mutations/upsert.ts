@@ -349,11 +349,7 @@ export function compileUnnestUpsert(
 	const transport: JsonInputColumn[] = columns.map((col, i) => {
 		const colArray: unknown[] = columnArrays[i] ?? [];
 
-		// Find a non-null sample value for runtime type fallback
-		const sampleValue = colArray.find((v) => v !== null && v !== undefined);
-
-		// Strip trailing [] to get base type
-		const pgArrayType = inferPgArrayType(col, columnTypes, sampleValue);
+		const pgArrayType = inferPgArrayType(col, columnTypes, 'upsert');
 		const pgBaseType = stripArraySuffix(pgArrayType);
 
 		// Add array parameter and get its 1-based index

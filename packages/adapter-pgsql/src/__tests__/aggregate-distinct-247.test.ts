@@ -445,7 +445,7 @@ describe('#1015 builder aggregates keep string columns()', () => {
 			.having(gt('n', 2))
 			.dump();
 		expect(dump.sql).toBe(
-			'SELECT tool_metrics.session_id, count(DISTINCT tool_metrics.tokens_saved) AS n FROM tool_metrics GROUP BY tool_metrics.id, tool_metrics.session_id HAVING count(DISTINCT tool_metrics.tokens_saved) > CAST($1 AS bigint)',
+			'SELECT tool_metrics.session_id, count(DISTINCT tool_metrics.tokens_saved) AS n FROM tool_metrics GROUP BY tool_metrics.id, tool_metrics.session_id HAVING count(DISTINCT tool_metrics.tokens_saved) > $1',
 		);
 		expect(dump.params).toEqual([2]);
 	});

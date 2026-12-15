@@ -8,6 +8,7 @@ import { lowerResolvedIncludes } from './resolved-include-decisions.js';
 
 import { countDistinctRelationPathsByName } from '@dbsp/core/internal';
 import type {
+	BatchValuesJoinPayload,
 	CompiledQuery,
 	CompileOptions,
 	JoinIntent,
@@ -50,7 +51,7 @@ import {
 	type PrecompiledJoinDecision,
 	type SimplifiedPlanReport,
 } from './compiler.js';
-import { inferPgArrayType, stripArraySuffix } from './compiler-utils.js';
+import { requireParameterType, stripArraySuffix } from './compiler-utils.js';
 import { validateDbType } from './db-type.js';
 import { declaredColumnName } from './declared-name-resolver.js';
 import { type CompilerContext, createCompilerState } from './handlers/types.js';
@@ -156,21 +157,34 @@ function deduplicateRootProjection(
 /** Establish the output authority of an unnest() range at the point it enters. */
 function batchValuesBinding(
 	alias: string,
-	columns: readonly string[],
+	batch: BatchValuesJoinPayload,
 ): ReturnType<typeof relationBinding> {
+	const columns = batch.ordinality ? [...batch.columns, 'ord'] : batch.columns;
 	return relationBinding({
 		qualifier: queryLocal(alias),
 		kind: 'batch-values',
 		outputs: new Map(
-			columns.map((column) => [
-				queryLocal(column),
-				{
-					outputKey: queryLocal(column),
-					logicalKey: column,
-					source: { kind: 'expression', reason: 'BatchValues output' },
-					shape: { kind: 'scalar', cardinality: 'one' },
-				},
-			]),
+			columns.map((column, index) => {
+				const declaration =
+					index < batch.columns.length
+						? batch.types?.[index]?.trim()
+						: undefined;
+				return [
+					queryLocal(column),
+					{
+						outputKey: queryLocal(column),
+						logicalKey: column,
+						source: {
+							kind: 'expression',
+							reason: 'BatchValues output',
+							...(declaration && {
+								declaredType: stripArraySuffix(declaration).trimEnd(),
+							}),
+						},
+						shape: { kind: 'scalar', cardinality: 'one' },
+					},
+				];
+			}),
 		),
 	});
 }
@@ -271,39 +285,17 @@ function buildBatchValuesRangeFn(
 	let paramIdx = startParamIndex - 1;
 	const effectiveAlias = aliasOverride ?? bv.alias;
 
-	// Compile-time revalidation: covers the forged-ref vector where a
-	// BatchValuesRef is constructed directly without going through batchValues().
-	for (let ci = 0; ci < bv.columns.length; ci++) {
-		const rawType = bv.types[ci];
-		if (rawType) assertSafeTypeName(rawType, ci);
-	}
-
 	const unnestArgs: Node[] = bv.columns.map((col, i) => {
 		const colArray: unknown[] = (bv.data[i] as unknown[]) ?? [];
-
-		let pgBaseType: string;
-		if (bv.types[i]) {
-			// Explicit type provided by caller: preserve faithfully — do NOT route
-			// through mapToPgBaseType() which normalises numeric→float8, varchar→text,
-			// etc.  Only strip a single trailing "[]" the user may have written (the
-			// cast layer appends exactly one "[]" via createTypeCastParamRef isArray=true),
-			// so "int4[]" → base "int4" → emits CAST($N AS int4[]) not int4[][].
-			const rawType = bv.types[i] as string;
-			pgBaseType = rawType.endsWith('[]') ? rawType.slice(0, -2) : rawType;
-		} else {
-			// No explicit type: infer from the schema or sample value (existing behavior).
-			const sampleValue = colArray.find((v) => v !== null && v !== undefined);
-			const pgArrayType = inferPgArrayType(col, {}, sampleValue);
-			pgBaseType = stripArraySuffix(pgArrayType);
-		}
+		const type = requireParameterType('batchValues', col, bv.types?.[i]);
+		assertSafeTypeName(type, i);
+		const pgBaseType = stripArraySuffix(type).trimEnd();
 
 		// A JavaScript array cell of a declared json/jsonb column is one JSON
 		// value: bind its JSON text in a new array, the caller's arrays are
 		// frozen (#1130).
 		params.push(
-			bv.types[i] !== undefined &&
-				bv.types[i] !== '' &&
-				isCatalogJsonTypeName(pgBaseType)
+			isCatalogJsonTypeName(pgBaseType)
 				? colArray.map((cell) =>
 						Array.isArray(cell)
 							? serialiseJsonArray(cell, col, 'batchValues')
@@ -377,13 +369,7 @@ function compileJoinIntents(
 		if (join.kind === 'values') {
 			const bv = joins[join.intentIndex]?.batchValues;
 			if (!bv) throw new Error(`Join ${join.intentPath} has no values payload`);
-			joinBindings.set(
-				range.alias,
-				batchValuesBinding(range.alias, [
-					...bv.columns,
-					...(bv.ordinality ? ['ord'] : []),
-				]),
-			);
+			joinBindings.set(range.alias, batchValuesBinding(range.alias, bv));
 		} else {
 			const source = tableBindingFor(deps.scope, queryLocal(range.table));
 			joinBindings.set(
@@ -753,7 +739,6 @@ function applyJoinHydrationPrefixes(decisions: PlanDecision[]): void {
 
 /**
  * Enrich range operator decisions with `dataType` from the model.
- * PostgreSQL requires explicit type casts for range parameters (contains/containedBy/overlaps).
  * Mutates `allDecisions` in place.
  */
 function enrichRangeDecisions(
@@ -1141,10 +1126,7 @@ export function compileSelectEnvelope<T = unknown>(
 			: queryScope(
 					[
 						...(deps.scope?.bindings.values() ?? []),
-						batchValuesBinding(batchValuesSource.alias, [
-							...batchValuesSource.columns,
-							...(batchValuesSource.ordinality ? ['ord'] : []),
-						]),
+						batchValuesBinding(batchValuesSource.alias, batchValuesSource),
 					],
 					deps.scope,
 				);
@@ -1346,7 +1328,6 @@ export function compileSelectEnvelope<T = unknown>(
 		];
 
 		// Enrich range operator decisions with dataType from model
-		// (PostgreSQL requires explicit type casts for range parameters).
 		// Use deps.model as fallback so ORM queries through deps also get enriched.
 		const rangeModel = deps.model;
 		enrichRangeDecisions(allDecisions, rangeModel, plan.rootTable);

@@ -197,8 +197,9 @@ describe('BATCH-INSERT-NULLABLE-INT: schema-driven int4[] for nullable integer c
 
 		const { sql } = adapter.compileInsert(intent, UNNEST_OPTIONS);
 
-		// originalDbType='integer' → mapToPgBaseType('integer') → int4
-		expect(sql).toContain('int4[]');
+		expect(sql).toContain(
+			'unnest(CAST($3 AS integer[])) AS enclosing_symbol_id',
+		);
 		expect(sql).not.toContain('text[]');
 	});
 
@@ -294,7 +295,7 @@ describe('BATCH-INSERT-NULLABLE-INT: schema-driven int4[] for nullable integer c
 		);
 
 		expect(result.sql).toBe(
-			'INSERT INTO flags (bits) SELECT unnest(CAST($1 AS bit varying[])) AS bits',
+			'INSERT INTO flags (bits) SELECT unnest(CAST($1 AS pg_catalog.bit[])) AS bits',
 		);
 		expect(result.parameters).toEqual([['10101010', '11110000']]);
 		expect(result.columnMetadata?.size).toBe(0);

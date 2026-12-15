@@ -38,14 +38,15 @@ const ORDINAL = queryLocal('g');
  * ordinality column numbers the rows of the longest array from 1, as a bigint
  * like `WITH ORDINALITY`. A composite element stays one column, whereas
  * `FROM unnest(a1, a2) AS alias(c1, c2)` expands it into its attributes and
- * shifts the names of the columns after it. The ordinal is itself an unnested
- * array, so a generic plan estimates it as it estimates the other columns.
+ * shifts the names of the columns after it. Batch callers use an unnested
+ * ordinal array for generic plan estimates. A CTE can project the series directly.
  */
 export function unnestRange(
 	alias: string,
 	columns: readonly UnnestRangeColumn[],
 	ordinalityColumn?: string,
 	where?: Node,
+	ordinalStrategy: 'array' | 'series' = 'array',
 ): Node {
 	const targets: Node[] = columns.map((column) =>
 		sqlResTarget(
@@ -57,38 +58,39 @@ export function unnestRange(
 		const cardinalities = columns.map((column) =>
 			catalogCall('cardinality', [structuredClone(column.array)]),
 		);
-		const series = {
-			RangeFunction: {
-				functions: [
-					{
-						List: {
-							items: [
-								catalogCall('generate_series', [
-									typeCast(integerNode(1), 'bigint'),
-									{
-										MinMaxExpr: { op: 'IS_GREATEST', args: cardinalities },
-									} as Node,
-								]),
-							],
+		const ordinalSeries = catalogCall('generate_series', [
+			typeCast(integerNode(1), 'bigint'),
+			{ MinMaxExpr: { op: 'IS_GREATEST', args: cardinalities } } as Node,
+		]);
+		if (ordinalStrategy === 'series') {
+			targets.push(sqlResTarget(ordinalSeries, queryLocal(ordinalityColumn)));
+		} else {
+			const series = {
+				RangeFunction: {
+					functions: [
+						{
+							List: {
+								items: [ordinalSeries],
+							},
 						},
-					},
-				],
-				alias: { aliasname: 'g' },
-			},
-		} as Node;
-		const ordinals = selectStmt({
-			targetList: [sqlResTarget(sqlColumnRef(ORDINAL))],
-			from: [series],
-			orderBy: [sortBy(sqlColumnRef(ORDINAL))],
-		});
-		targets.push(
-			sqlResTarget(
-				catalogCall('unnest', [
-					{ SubLink: { subLinkType: 'ARRAY_SUBLINK', subselect: ordinals } },
-				]),
-				queryLocal(ordinalityColumn),
-			),
-		);
+					],
+					alias: { aliasname: 'g' },
+				},
+			} as Node;
+			const ordinals = selectStmt({
+				targetList: [sqlResTarget(sqlColumnRef(ORDINAL))],
+				from: [series],
+				orderBy: [sortBy(sqlColumnRef(ORDINAL))],
+			});
+			targets.push(
+				sqlResTarget(
+					catalogCall('unnest', [
+						{ SubLink: { subLinkType: 'ARRAY_SUBLINK', subselect: ordinals } },
+					]),
+					queryLocal(ordinalityColumn),
+				),
+			);
+		}
 	}
 	return {
 		RangeSubselect: {

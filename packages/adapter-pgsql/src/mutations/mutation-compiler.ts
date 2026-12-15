@@ -488,11 +488,7 @@ export function compileUnnestInsert(
 		// but TypeScript doesn't know that — use a safe fallback.
 		const colArray: unknown[] = columnArrays[i] ?? [];
 
-		// Find a non-null sample value for runtime type fallback
-		const sampleValue = colArray.find((v) => v !== null && v !== undefined);
-
-		// Strip the trailing [] to get base type (inferPgArrayType returns e.g. "int4[]")
-		const pgArrayType = inferPgArrayType(col, columnTypes, sampleValue);
+		const pgArrayType = inferPgArrayType(col, columnTypes, 'insert');
 		const pgBaseType = stripArraySuffix(pgArrayType);
 
 		// Add array parameter and get its 1-based index
@@ -678,8 +674,7 @@ export function compileUnnestUpdateParts(
 	// Build unnest arguments: CAST($N AS type[]) for each column
 	const transport: JsonInputColumn[] = dbAllColumns.map((col, i) => {
 		const colArray: unknown[] = columnArrays[i] ?? [];
-		const sampleValue = colArray.find((v) => v !== null && v !== undefined);
-		const pgArrayType = inferPgArrayType(col, columnTypes, sampleValue);
+		const pgArrayType = inferPgArrayType(col, columnTypes, 'batchSet');
 		// pgArrayType is already "type[]"; strip [] to get base type for createTypeCastParamRef
 		const pgBaseType = stripArraySuffix(pgArrayType);
 
@@ -1129,20 +1124,6 @@ export function compileUpsertFrom(
 // Helpers
 // ============================================================================
 
-/**
- * Convert a JavaScript value to an AST node.
- * Uses parameters for actual values.
- */
-/** PostgreSQL range types that require explicit type-cast on parameter binding */
-export const RANGE_TYPES = new Set([
-	'daterange',
-	'tsrange',
-	'tstzrange',
-	'int4range',
-	'int8range',
-	'numrange',
-]);
-
 function physicallyTypedArrayValue(
 	boundValue: unknown[],
 	paramRef: Node,
@@ -1211,13 +1192,7 @@ export function valueToNode(
 		if (forceParam || isParam) {
 			state.parameters.push(boundValue ?? null);
 			state.paramIndex++;
-			return dbType && RANGE_TYPES.has(dbType)
-				? typeCast({ ParamRef: { number: state.paramIndex } }, dbType)
-				: {
-						ParamRef: {
-							number: state.paramIndex,
-						},
-					};
+			return { ParamRef: { number: state.paramIndex } };
 		}
 		return { A_Const: { isnull: true } };
 	}
@@ -1249,11 +1224,6 @@ export function valueToNode(
 			};
 		}
 		return cast;
-	}
-
-	// Range types require explicit cast ($N::int4range) for PostgreSQL to parse the literal
-	if (dbType && RANGE_TYPES.has(dbType)) {
-		return typeCast(paramRef, dbType);
 	}
 
 	return paramRef;

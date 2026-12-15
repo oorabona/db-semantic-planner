@@ -139,18 +139,16 @@ describe('orm.from() table-ref API', () => {
 		const dump = query.dump();
 		const rows = (await query.all()) as Array<{ id: number }>;
 
-		expect(dump.sql).toContain('CAST($1 AS integer[])');
-		expect(dump.sql).not.toContain('text[]');
+		expect(dump.sql).toBe(
+			`SELECT posts.id FROM ${SCHEMA}.posts WHERE posts.id = ANY ($1) ORDER BY posts.id ASC`,
+		);
 		expect(dump.params).toEqual([ids]);
 		expect(rows.map((row) => row.id)).toEqual([1, 2]);
 	});
 
 	it('executes any("id", string ids) on a manually defined schema without dbType', async () => {
 		const adapter = await getTestAdapter();
-		// A hand-written schema declares `type` but NOT `dbType`, so no originalDbType is
-		// populated — the array element type must come from the declared ColumnType.
-		// Before the fix this emitted CAST($1 AS text[]) → "operator does not exist:
-		// integer = text" against the integer posts.id column.
+		// PostgreSQL gets the integer array type from the physical column.
 		const manualSchema = schema({
 			posts: { id: { type: 'integer', primaryKey: true } },
 		});
@@ -166,8 +164,9 @@ describe('orm.from() table-ref API', () => {
 		const dump = query.dump();
 		const rows = (await query.all()) as Array<{ id: number }>;
 
-		expect(dump.sql).toContain('CAST($1 AS int4[])');
-		expect(dump.sql).not.toContain('text[]');
+		expect(dump.sql).toBe(
+			`SELECT posts.id FROM ${SCHEMA}.posts WHERE posts.id = ANY ($1) ORDER BY posts.id ASC`,
+		);
 		expect(dump.params).toEqual([ids]);
 		expect(rows.map((row) => row.id)).toEqual([1, 2]);
 	});

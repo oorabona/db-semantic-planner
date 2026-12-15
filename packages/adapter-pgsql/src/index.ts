@@ -13,6 +13,7 @@ export {
 } from './assert-field.js';
 // AST Helpers — public API (internal helpers remain in ./ast-helpers.js)
 export { normalizeSQL } from './ast-helpers.js';
+export { MissingParameterTypeError } from './compiler-utils.js';
 // PostgreSQL type spelling/canonicalization boundary.
 export { dbTypesEqual } from './db-type.js';
 // DDL Generation

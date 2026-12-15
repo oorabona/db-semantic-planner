@@ -427,13 +427,17 @@ describe('range helper leaves and range values (ADR 0011 delivery 6)', () => {
 		});
 	});
 
-	it('AC9 unchanged range forms: scalar, range literal and string tuple', () => {
+	it('AC9 scalar containment uses range context and a string tuple constructs a range', () => {
 		expect(out(q().where(rangeContains('span', 3)).dump())).toEqual([
-			where('posts.span @> CAST($1 AS integer)'),
+			where(
+				'posts.span @> CASE WHEN false THEN pg_catalog.lower(posts.span) ELSE $1 END',
+			),
 			[3],
 		]);
 		expect(out(q().where(rangeContains('span', '[1,5)')).dump())).toEqual([
-			where('posts.span @> CAST($1 AS int4range)'),
+			where(
+				'posts.span @> CASE WHEN false THEN pg_catalog.lower(posts.span) ELSE $1 END',
+			),
 			['[1,5)'],
 		]);
 		expect(
@@ -448,21 +452,31 @@ describe('range helper leaves and range values (ADR 0011 delivery 6)', () => {
 		]);
 	});
 
-	it('AC10 scalar range operand: param() takes its value cast, expressions inline', () => {
+	it('AC10 scalar range operand: param() uses the physical subtype and expressions inline', () => {
 		expect(
 			out(
 				q()
 					.where(rangeContains('span', param(3)))
 					.dump(),
 			),
-		).toEqual([where('posts.span @> CAST($1 AS integer)'), [3]]);
+		).toEqual([
+			where(
+				'posts.span @> CASE WHEN false THEN pg_catalog.lower(posts.span) ELSE $1 END',
+			),
+			[3],
+		]);
 		expect(
 			out(
 				q()
 					.where(rangeContains('span', param('[1,5)')))
 					.dump(),
 			),
-		).toEqual([where('posts.span @> CAST($1 AS int4range)'), ['[1,5)']]);
+		).toEqual([
+			where(
+				'posts.span @> CASE WHEN false THEN pg_catalog.lower(posts.span) ELSE $1 END',
+			),
+			['[1,5)'],
+		]);
 		expect(
 			out(
 				q()
@@ -470,14 +484,20 @@ describe('range helper leaves and range values (ADR 0011 delivery 6)', () => {
 					.dump(),
 			),
 		).toEqual([
-			where('posts.span @> CAST($1 AS int4range)'),
+			where(
+				'posts.span @> CASE WHEN false THEN pg_catalog.lower(posts.span) ELSE $1 END',
+			),
 			[{ lower: 1, upper: 5 }],
 		]);
 		const d = new Date('2024-01-01T00:00:00Z');
 		const dated = q()
 			.where(rangeContains('period', param(d)))
 			.dump();
-		expect(dated.sql).toBe(where('posts.period @> CAST($1 AS date)'));
+		expect(dated.sql).toBe(
+			where(
+				'posts.period @> CASE WHEN false THEN pg_catalog.lower(posts.period) ELSE $1 END',
+			),
+		);
 		expect(dated.params[0]).toStrictEqual(d);
 		expect(Object.is(dated.params[0], d)).toBe(false);
 		expect(

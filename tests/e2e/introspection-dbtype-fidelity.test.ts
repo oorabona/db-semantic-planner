@@ -266,7 +266,7 @@ DROP TYPE IF EXISTS "${TENANT_SCHEMA}"."status" CASCADE;`,
 		).toEqual([createEnum, createTable]);
 	});
 
-	it('emits a truncation-safe CAST for a bounded introspected type in WHERE', async () => {
+	it('uses the bounded column’s comparison context without truncating the parameter', async () => {
 		const adapter = await createPgsqlAdapterForSchema(SCHEMA);
 		const schema = await getSchemaFromDb(adapter, { schema: SCHEMA });
 		const orm = createOrm({ schema, adapter });
@@ -274,7 +274,7 @@ DROP TYPE IF EXISTS "${TENANT_SCHEMA}"."status" CASCADE;`,
 
 		// varchar(120) must cast to the unbounded base, never the length-bounded type.
 		expect(dump.sql).toBe(
-			`SELECT fidelity.* FROM ${SCHEMA}.fidelity WHERE fidelity.name = CAST($1 AS varchar)`,
+			`SELECT fidelity.* FROM ${SCHEMA}.fidelity WHERE fidelity.name = $1`,
 		);
 		expect(dump.params).toEqual(['x']);
 	});

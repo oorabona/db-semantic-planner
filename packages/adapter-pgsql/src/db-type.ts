@@ -476,6 +476,22 @@ export function isPgSerialPseudoType(type: string): boolean {
 	);
 }
 
+/** Array element types the driver's comma-delimited array input cannot carry. */
+export function nonCommaDelimiterType(
+	databaseType: string,
+): string | undefined {
+	const { base } = splitDbType(databaseType);
+	const qualified = splitQualifiedIdentifier(base);
+	const name = normalizeIdentifierForComparison(qualified?.name ?? base);
+	const schema = qualified
+		? normalizeIdentifierForComparison(qualified.schema)
+		: undefined;
+	if (name === 'geometry' || name === 'geography') return name;
+	if (name === 'box' && (schema === undefined || schema === 'pg_catalog'))
+		return name;
+	return undefined;
+}
+
 /**
  * A type's canonical base, modifier and array flag, as PostgreSQL resolves
  * it: an unquoted keyword is folded to its canonical name (`int4` and

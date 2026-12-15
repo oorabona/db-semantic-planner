@@ -202,8 +202,10 @@ function objectForm(
 ): PredicateExpressionRef | WhereRangeIntent {
 	const coerced = coerceValue(operand, helper, 'expression argument');
 	let value: unknown = coerced;
+	let arrayOperand = false;
 	if (isValueExpression(coerced)) {
 		const wrapped = paramWrapperValue(coerced);
+		arrayOperand = Array.isArray(wrapped?.value);
 		const unwrap =
 			wrapped !== undefined &&
 			(wrapped.value === null ||
@@ -221,6 +223,7 @@ function objectForm(
 		kind: 'range',
 		field: rangeField(column),
 		operator,
+		...(arrayOperand && { operandRole: 'array' as const }),
 		value: (isRangeValueShape(value)
 			? rangeValueOperand(value, helper)
 			: value) as RangeOperand,
@@ -260,7 +263,8 @@ export function rangeOverlaps(
 
 /**
  * Range OVERLAPS — expression operand: `column && <expression>`. A `param()`
- * operand is bound with the cast its value gets, as a `WhereRangeIntent`.
+ * operand stays bound as data. PostgreSQL determines the type from the range
+ * column for a point and from the operator for an array.
  */
 export function rangeOverlaps(
 	column: ReferenceLeaf,

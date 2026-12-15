@@ -394,7 +394,7 @@ describe('query naming syntax tripwire for literal member and call forms', () =>
 					.having(gt('postCount', 10))
 					.dump().sql,
 			).toBe(
-				'SELECT posts.published, count(posts.id) AS "postCount" FROM posts GROUP BY posts.published HAVING count(posts.id) > CAST($1 AS bigint)',
+				'SELECT posts.published, count(posts.id) AS "postCount" FROM posts GROUP BY posts.published HAVING count(posts.id) > $1',
 			);
 		},
 	);
@@ -417,7 +417,7 @@ describe('query naming syntax tripwire for literal member and call forms', () =>
 		expect(dump.params).toEqual([10]);
 	});
 
-	it('casts HAVING operands to aggregate result types', () => {
+	it('lets PostgreSQL use aggregate result types for HAVING operands', () => {
 		const declared = schema({ posts: { id: 'uuid', amount: 'decimal' } }).model;
 		const table = declared.getTable('posts');
 		if (!table) throw new Error('posts table missing from test schema');
@@ -450,7 +450,9 @@ describe('query naming syntax tripwire for literal member and call forms', () =>
 			.count('id', 'postCount')
 			.having(gt('postCount', 10))
 			.dump().sql;
-		expect(countSql).toContain('HAVING count(posts.id) > CAST($1 AS bigint)');
+		expect(countSql).toContain(
+			'SELECT posts.amount, count(posts.id) AS "postCount" FROM posts GROUP BY posts.amount HAVING count(posts.id) > $1',
+		);
 
 		const sumSql = orm
 			.select('posts')
@@ -458,7 +460,9 @@ describe('query naming syntax tripwire for literal member and call forms', () =>
 			.sum('amount', 'totalAmount')
 			.having(gt('totalAmount', 10))
 			.dump().sql;
-		expect(sumSql).toContain('HAVING sum(posts.amount) > CAST($1 AS numeric)');
+		expect(sumSql).toContain(
+			'SELECT posts.id, sum(posts.amount) AS "totalAmount" FROM posts GROUP BY posts.id HAVING sum(posts.amount) > $1',
+		);
 
 		const minSql = orm
 			.select('posts')
@@ -466,7 +470,7 @@ describe('query naming syntax tripwire for literal member and call forms', () =>
 			.min('id', 'minimumId')
 			.having(gt('minimumId', '00000000-0000-0000-0000-000000000001'))
 			.dump().sql;
-		expect(minSql).toContain('HAVING min(posts.id) > CAST($1 AS uuid)');
+		expect(minSql).toContain('HAVING min(posts.id) > $1');
 	});
 
 	it('refuses a HAVING operand that is not a declared column or aggregate alias', () => {

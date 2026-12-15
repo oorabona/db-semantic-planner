@@ -247,7 +247,7 @@ for (const kind of ['rawExists', 'rawNotExists'] as const) {
 			])
 			.dump();
 		expect(result.sql).toBe(
-			`SELECT count(*) FILTER (WHERE ${kind === 'rawNotExists' ? 'NOT (' : ''}EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = ANY (CAST($1 AS int4[])))${kind === 'rawNotExists' ? ')' : ''}) AS n FROM users`,
+			`SELECT count(*) FILTER (WHERE ${kind === 'rawNotExists' ? 'NOT (' : ''}EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = ANY ($1))${kind === 'rawNotExists' ? ')' : ''}) AS n FROM users`,
 		);
 		expect(result.params).toEqual([[]]);
 	});

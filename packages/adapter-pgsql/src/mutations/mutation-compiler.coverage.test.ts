@@ -17,7 +17,6 @@ import {
 	compileInsertFrom,
 	compileUpdate,
 	compileUpsertFrom,
-	RANGE_TYPES,
 } from './mutation-compiler.js';
 
 describe('mutation-compiler - coverage', () => {
@@ -52,22 +51,6 @@ describe('mutation-compiler - coverage', () => {
 	beforeEach(() => {
 		state.parameters = [];
 		state.paramIndex = 0;
-	});
-
-	describe('RANGE_TYPES', () => {
-		it('includes all PostgreSQL range types', () => {
-			expect(RANGE_TYPES.has('daterange')).toBe(true);
-			expect(RANGE_TYPES.has('tsrange')).toBe(true);
-			expect(RANGE_TYPES.has('tstzrange')).toBe(true);
-			expect(RANGE_TYPES.has('int4range')).toBe(true);
-			expect(RANGE_TYPES.has('int8range')).toBe(true);
-			expect(RANGE_TYPES.has('numrange')).toBe(true);
-		});
-
-		it('does not include non-range types', () => {
-			expect(RANGE_TYPES.has('integer')).toBe(false);
-			expect(RANGE_TYPES.has('text')).toBe(false);
-		});
 	});
 
 	describe('buildReturningExprs', () => {

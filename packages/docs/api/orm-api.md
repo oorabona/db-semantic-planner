@@ -1464,19 +1464,17 @@ generateSeries(0, 50, 5)     // generate_series(0, 50, 5) — with step
 nextval('order_id_seq')      // nextval('order_id_seq')
 ```
 
-### Automatic Parameter Type Casting
+### PostgreSQL Parameter Types
 
-When the adapter has access to ModelIR column types (via `originalDbType` from introspection), it automatically adds explicit type casts to query parameters:
+PostgreSQL infers ordinary comparison and assignment types from context:
 
 ```sql
--- Without casting (ambiguous for nullable columns)
 WHERE enclosing_symbol_id = $1
-
--- With casting (explicit, no type inference errors)
-WHERE enclosing_symbol_id = CAST($1 AS integer)
 ```
 
-This is transparent — no code changes needed. The adapter resolves types from the schema and applies casts where needed.
+When a generated source such as `unnest` requires a type, the adapter uses the ModelIR or the caller's declaration. The compiler raises `MissingParameterTypeError` when a required column type is absent. Supply explicit types for `batchValues` and `fromUnnest`. A `fromUnnest` source requires at least one declared column. Empty column arrays produce zero rows. Use `cast()` to declare the type of an expression explicitly.
+
+An opaque database type can require a concrete bind type. A composite column, for example, needs its named type for scalar equality and its named array type for `ANY`, `IN`, and `NOT IN`. The adapter uses the type declared for that column or its direct source.
 
 ## 9. Naming Conventions
 

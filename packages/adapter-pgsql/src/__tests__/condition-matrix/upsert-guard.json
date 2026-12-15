@@ -620,7 +620,7 @@
 			"position": "upsert-guard",
 			"kind": "any",
 			"shape": "leaf",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = ANY (CAST($4 AS int4[]))",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = ANY ($4)",
 			"params": [1, 43, 47, [3, 5]],
 			"error": null
 		},
@@ -628,7 +628,7 @@
 			"position": "upsert-guard",
 			"kind": "any",
 			"shape": "and",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = ANY (CAST($4 AS int4[])) AND users.score = $5",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = ANY ($4) AND users.score = $5",
 			"params": [1, 43, 47, [3, 5], 13],
 			"error": null
 		},
@@ -636,7 +636,7 @@
 			"position": "upsert-guard",
 			"kind": "any",
 			"shape": "or",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = ANY (CAST($4 AS int4[])) OR users.score = $5",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = ANY ($4) OR users.score = $5",
 			"params": [1, 43, 47, [3, 5], 13],
 			"error": null
 		},
@@ -644,7 +644,7 @@
 			"position": "upsert-guard",
 			"kind": "any",
 			"shape": "not",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (users.score = ANY (CAST($4 AS int4[])))",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (users.score = ANY ($4))",
 			"params": [1, 43, 47, [3, 5]],
 			"error": null
 		},
@@ -652,7 +652,7 @@
 			"position": "upsert-guard",
 			"kind": "any",
 			"shape": "two-level",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = $4 AND (NOT (users.score = ANY (CAST($5 AS int4[]))) OR users.score = $6)",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = $4 AND (NOT (users.score = ANY ($5)) OR users.score = $6)",
 			"params": [1, 43, 47, 13, [3, 5], 17],
 			"error": null
 		},
@@ -660,7 +660,7 @@
 			"position": "upsert-guard",
 			"kind": "any-empty",
 			"shape": "leaf",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = ANY (CAST($4 AS int4[]))",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = ANY ($4)",
 			"params": [1, 43, 47, []],
 			"error": null
 		},
@@ -668,7 +668,7 @@
 			"position": "upsert-guard",
 			"kind": "any-empty",
 			"shape": "and",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = ANY (CAST($4 AS int4[])) AND users.score = $5",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = ANY ($4) AND users.score = $5",
 			"params": [1, 43, 47, [], 13],
 			"error": null
 		},
@@ -676,7 +676,7 @@
 			"position": "upsert-guard",
 			"kind": "any-empty",
 			"shape": "or",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = ANY (CAST($4 AS int4[])) OR users.score = $5",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = ANY ($4) OR users.score = $5",
 			"params": [1, 43, 47, [], 13],
 			"error": null
 		},
@@ -684,7 +684,7 @@
 			"position": "upsert-guard",
 			"kind": "any-empty",
 			"shape": "not",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (users.score = ANY (CAST($4 AS int4[])))",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (users.score = ANY ($4))",
 			"params": [1, 43, 47, []],
 			"error": null
 		},
@@ -692,7 +692,7 @@
 			"position": "upsert-guard",
 			"kind": "any-empty",
 			"shape": "two-level",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = $4 AND (NOT (users.score = ANY (CAST($5 AS int4[]))) OR users.score = $6)",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = $4 AND (NOT (users.score = ANY ($5)) OR users.score = $6)",
 			"params": [1, 43, 47, 13, [], 17],
 			"error": null
 		},

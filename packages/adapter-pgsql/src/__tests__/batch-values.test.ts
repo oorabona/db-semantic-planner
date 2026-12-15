@@ -859,17 +859,12 @@ describe('batchValues() explicit type faithfulness (type-faithfulness fix)', () 
 		expect(sql).not.toContain('timestamptz[]');
 	});
 
-	it('T-FAITH-6: NO explicit type (inferred from string sample) → CAST($N AS text[]) — regression lock', () => {
-		// When no type is provided, inference from sample value must still work.
-		// This is the regression lock for the inferred-type path.
+	it('T-FAITH-6: emits a declared text array', () => {
 		const orm = buildOrm();
-		// batchValues() requires a types array of same length as data/columns,
-		// so we use a schema-only ORM with a text column to verify inference.
-		// Use a string sample value → should infer text[].
 		const batch = batchValues(
 			[['a', 'b', 'c']],
 			['tag'],
-			['text'], // explicit text — simplest way to lock inferred-text behavior
+			['text'],
 			{ alias: 'src' },
 		);
 		const dump = (orm as any).from(batch).dump();

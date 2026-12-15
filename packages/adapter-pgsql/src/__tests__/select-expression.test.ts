@@ -604,7 +604,7 @@ describe('filter operands and object filters (ADR 0011 delivery 2)', () => {
 	it('AC2h outerRef right of expression: a projected subquery over a CTE keeps its correlation', () => {
 		const dump = orm
 			.withCte('chain')
-			.fromUnnest({ id: [1, 2] })
+			.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 			.query(
 				orm.select('posts').columns([
 					'id',
@@ -616,7 +616,7 @@ describe('filter operands and object filters (ADR 0011 delivery 2)', () => {
 			)
 			.dump();
 		expect(sqlOf(dump)).toEqual([
-			'WITH chain AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT posts.id, (SELECT count(*) FROM chain WHERE chain.id = posts.id) AS n FROM posts',
+			'WITH chain AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.id, (SELECT count(*) FROM chain WHERE chain.id = posts.id) AS n FROM posts',
 			[[1, 2]],
 		]);
 	});
@@ -741,7 +741,7 @@ describe('filter operands and object filters (ADR 0011 delivery 2)', () => {
 		expect((viaIn.params[0] as unknown[])[0]).toBe(inner);
 		const viaAny = where(any('id', [param(inner)]));
 		expect(viaAny.sql).toBe(
-			'SELECT posts.id FROM posts WHERE posts.id = ANY (CAST($1 AS int4[]))',
+			'SELECT posts.id FROM posts WHERE posts.id = ANY ($1)',
 		);
 		expect((viaAny.params[0] as unknown[])[0]).toBe(inner);
 	});
@@ -774,21 +774,21 @@ describe('filter operands and object filters (ADR 0011 delivery 2)', () => {
 
 	it('AC6 any param root: param() elements bind their values in a root WHERE (#1011)', () => {
 		expect(sqlOf(where(any('id', [param(1), param(2)])))).toEqual([
-			'SELECT posts.id FROM posts WHERE posts.id = ANY (CAST($1 AS int4[]))',
+			'SELECT posts.id FROM posts WHERE posts.id = ANY ($1)',
 			[[1, 2]],
 		]);
 	});
 
 	it('AC6 any param having: param() elements bind their values in HAVING', () => {
 		expect(sqlOf(having(any('id', [param(1), param(2)])))).toEqual([
-			'SELECT posts.id FROM posts GROUP BY posts.id, posts.score HAVING posts.id = ANY (CAST($1 AS int4[]))',
+			'SELECT posts.id FROM posts GROUP BY posts.id, posts.score HAVING posts.id = ANY ($1)',
 			[[1, 2]],
 		]);
 	});
 
 	it('AC6 any param case: param() elements bind their values in CASE WHEN', () => {
 		expect(sqlOf(inCase(any('id', [param(1), param(2)])))).toEqual([
-			"SELECT CASE WHEN posts.id = ANY (CAST($1 AS int4[])) THEN 'y' ELSE 'n' END AS r FROM posts",
+			"SELECT CASE WHEN posts.id = ANY ($1) THEN 'y' ELSE 'n' END AS r FROM posts",
 			[[1, 2]],
 		]);
 	});
@@ -800,7 +800,7 @@ describe('filter operands and object filters (ADR 0011 delivery 2)', () => {
 			.where(any('id', [param(1), param(2)]))
 			.dump();
 		expect([update.sql, update.parameters]).toEqual([
-			'UPDATE posts SET score = $1 WHERE posts.id = ANY (CAST($2 AS int4[]))',
+			'UPDATE posts SET score = $1 WHERE posts.id = ANY ($2)',
 			[1, [1, 2]],
 		]);
 		const remove = orm
@@ -808,18 +808,18 @@ describe('filter operands and object filters (ADR 0011 delivery 2)', () => {
 			.where(any('id', [param(1), param(2)]))
 			.dump();
 		expect([remove.sql, remove.parameters]).toEqual([
-			'DELETE FROM posts WHERE posts.id = ANY (CAST($1 AS int4[]))',
+			'DELETE FROM posts WHERE posts.id = ANY ($1)',
 			[[1, 2]],
 		]);
 	});
 
 	it('AC6 any plain and JSON object: plain elements and param-shaped data stay as given', () => {
 		expect(sqlOf(where(any('id', [1, 2])))).toEqual([
-			'SELECT posts.id FROM posts WHERE posts.id = ANY (CAST($1 AS int4[]))',
+			'SELECT posts.id FROM posts WHERE posts.id = ANY ($1)',
 			[[1, 2]],
 		]);
 		expect(sqlOf(where(any('data', [{ kind: 'param', value: 'x' }])))).toEqual([
-			'SELECT posts.id FROM posts WHERE posts.data = ANY (CAST($1 AS jsonb[]))',
+			'SELECT posts.id FROM posts WHERE posts.data = ANY ($1)',
 			[[{ kind: 'param', value: 'x' }]],
 		]);
 	});

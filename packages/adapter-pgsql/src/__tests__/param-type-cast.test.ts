@@ -1,12 +1,6 @@
 /**
- * PARAM-TYPE-CAST: Explicit parameter type casting in WHERE comparisons.
- *
- * When originalDbType is set on a column (populated by introspection), WHERE
- * comparisons emit CAST($N AS type) to eliminate PostgreSQL type inference
- * ambiguity for nullable columns.
- *
- * Regression: pg driver sends parameters without explicit type OIDs; PostgreSQL
- * may infer $1 as text instead of integer for nullable columns, causing runtime errors.
+ * PostgreSQL infers ordinary comparison types. Opaque declared types supply
+ * their exact type for comparison operands where the type is not established.
  */
 
 import { createOrm, eq, inArray, not } from '@dbsp/core';
@@ -88,8 +82,8 @@ function compileSelect(
 	return { sql, params };
 }
 
-describe('PARAM-TYPE-CAST: comparison handler emits CAST when originalDbType set', () => {
-	it('casts integer column via originalDbType', () => {
+describe('comparison parameter type authority', () => {
+	it('infers the integer comparison from the column', () => {
 		const result = compileSelect(
 			'items',
 			[
@@ -104,12 +98,12 @@ describe('PARAM-TYPE-CAST: comparison handler emits CAST when originalDbType set
 			42,
 		);
 		expect(result).toEqual({
-			sql: 'SELECT items.* FROM items WHERE items.id = CAST($1 AS integer)',
+			sql: 'SELECT items.* FROM items WHERE items.id = $1',
 			params: [42],
 		});
 	});
 
-	it('casts nullable integer column (primary use-case for this feature)', () => {
+	it('infers the type from a nullable integer column', () => {
 		const result = compileSelect(
 			'orders',
 			[
@@ -124,12 +118,12 @@ describe('PARAM-TYPE-CAST: comparison handler emits CAST when originalDbType set
 			99,
 		);
 		expect(result).toEqual({
-			sql: 'SELECT orders.* FROM orders WHERE orders.user_id = CAST($1 AS integer)',
+			sql: 'SELECT orders.* FROM orders WHERE orders.user_id = $1',
 			params: [99],
 		});
 	});
 
-	it('casts uuid column via originalDbType', () => {
+	it('infers the type from a UUID column', () => {
 		const result = compileSelect(
 			'sessions',
 			[
@@ -144,12 +138,12 @@ describe('PARAM-TYPE-CAST: comparison handler emits CAST when originalDbType set
 			'abc-123',
 		);
 		expect(result).toEqual({
-			sql: 'SELECT sessions.* FROM sessions WHERE sessions.user_id = CAST($1 AS uuid)',
+			sql: 'SELECT sessions.* FROM sessions WHERE sessions.user_id = $1',
 			params: ['abc-123'],
 		});
 	});
 
-	it('casts timestamptz column via originalDbType', () => {
+	it('infers the type from a timestamptz column', () => {
 		const date = new Date('2024-01-01');
 		const result = compileSelect(
 			'events',
@@ -165,12 +159,12 @@ describe('PARAM-TYPE-CAST: comparison handler emits CAST when originalDbType set
 			date,
 		);
 		expect(result).toEqual({
-			sql: 'SELECT events.* FROM events WHERE events.created_at = CAST($1 AS timestamptz)',
+			sql: 'SELECT events.* FROM events WHERE events.created_at = $1',
 			params: [date],
 		});
 	});
 
-	it('casts boolean column via originalDbType', () => {
+	it('infers the type from a boolean column', () => {
 		const result = compileSelect(
 			'users',
 			[
@@ -185,7 +179,7 @@ describe('PARAM-TYPE-CAST: comparison handler emits CAST when originalDbType set
 			true,
 		);
 		expect(result).toEqual({
-			sql: 'SELECT users.* FROM users WHERE users.active = CAST($1 AS bool)',
+			sql: 'SELECT users.* FROM users WHERE users.active = $1',
 			params: [true],
 		});
 	});
@@ -251,19 +245,19 @@ describe('PARAM-TYPE-CAST: comparison handler emits CAST when originalDbType set
 			),
 		).toEqual([
 			{
-				sql: 'SELECT products.* FROM products WHERE products.name = CAST($1 AS varchar)',
+				sql: 'SELECT products.* FROM products WHERE products.name = $1',
 				params: ['widget'],
 			},
 			{
-				sql: 'SELECT products.* FROM products WHERE products.price = CAST($1 AS numeric)',
+				sql: 'SELECT products.* FROM products WHERE products.price = $1',
 				params: [12.34],
 			},
 			{
-				sql: 'SELECT products.* FROM products WHERE products.created_at = CAST($1 AS timestamp with time zone)',
+				sql: 'SELECT products.* FROM products WHERE products.created_at = $1',
 				params: ['2024-01-01T00:00:00.000Z'],
 			},
 			{
-				sql: 'SELECT products.* FROM products WHERE products.count = CAST($1 AS integer)',
+				sql: 'SELECT products.* FROM products WHERE products.count = $1',
 				params: [7],
 			},
 		]);
@@ -294,8 +288,8 @@ describe('PARAM-TYPE-CAST: comparison handler emits CAST when originalDbType set
 	});
 });
 
-describe('PARAM-TYPE-CAST: IN handler emits CAST when originalDbType set', () => {
-	it('casts integer IN list', () => {
+describe('native list parameter type authority', () => {
+	it('infers the integer IN list type', () => {
 		const { sql, params } = ormFor('items', [
 			{ name: 'status', type: 'number', originalDbType: 'integer' },
 		])
@@ -303,12 +297,12 @@ describe('PARAM-TYPE-CAST: IN handler emits CAST when originalDbType set', () =>
 			.where(inArray('status', [1, 2, 3]))
 			.dump();
 		expect({ sql, params }).toEqual({
-			sql: 'SELECT items.* FROM items WHERE items.status = ANY (CAST($1 AS integer[]))',
+			sql: 'SELECT items.* FROM items WHERE items.status = ANY ($1)',
 			params: [[1, 2, 3]],
 		});
 	});
 
-	it('casts uuid IN list via originalDbType', () => {
+	it('infers the UUID IN list type', () => {
 		const { sql, params } = ormFor('users', [
 			{ name: 'role_id', type: 'uuid', originalDbType: 'uuid' },
 		])
@@ -316,12 +310,12 @@ describe('PARAM-TYPE-CAST: IN handler emits CAST when originalDbType set', () =>
 			.where(inArray('role_id', ['aaa', 'bbb']))
 			.dump();
 		expect({ sql, params }).toEqual({
-			sql: 'SELECT users.* FROM users WHERE users.role_id = ANY (CAST($1 AS uuid[]))',
+			sql: 'SELECT users.* FROM users WHERE users.role_id = ANY ($1)',
 			params: [['aaa', 'bbb']],
 		});
 	});
 
-	it('casts integer NOT IN list', () => {
+	it('infers the integer NOT IN list type', () => {
 		const { sql, params } = ormFor('orders', [
 			{ name: 'state', type: 'number', originalDbType: 'integer' },
 		])
@@ -329,7 +323,7 @@ describe('PARAM-TYPE-CAST: IN handler emits CAST when originalDbType set', () =>
 			.where(not(inArray('state', [0, 9])))
 			.dump();
 		expect({ sql, params }).toEqual({
-			sql: 'SELECT orders.* FROM orders WHERE NOT (orders.state = ANY (CAST($1 AS integer[])))',
+			sql: 'SELECT orders.* FROM orders WHERE NOT (orders.state = ANY ($1))',
 			params: [[0, 9]],
 		});
 	});
@@ -358,7 +352,7 @@ describe('PARAM-TYPE-CAST [P0-T1]: originalDbType from introspection flows to co
 		});
 	});
 
-	it('jsonb column — introspected originalDbType produces CAST($1 AS jsonb)', () => {
+	it('infers the type from the introspected jsonb column', () => {
 		const result = compileSelect(
 			'events',
 			[
@@ -373,7 +367,7 @@ describe('PARAM-TYPE-CAST [P0-T1]: originalDbType from introspection flows to co
 			'{"key":"val"}',
 		);
 		expect(result).toEqual({
-			sql: 'SELECT events.* FROM events WHERE events.payload = CAST($1 AS jsonb)',
+			sql: 'SELECT events.* FROM events WHERE events.payload = $1',
 			params: ['{"key":"val"}'],
 		});
 	});

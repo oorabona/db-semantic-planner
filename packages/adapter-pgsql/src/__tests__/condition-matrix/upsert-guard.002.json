@@ -100,7 +100,7 @@
 			"position": "upsert-guard",
 			"kind": "range-contains-point",
 			"shape": "leaf",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.period @> CAST($4 AS date)",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.period @> CASE WHEN false THEN pg_catalog.lower(users.period) ELSE $4 END",
 			"params": [1, 43, 47, "2026-01-15"],
 			"error": null
 		},
@@ -108,7 +108,7 @@
 			"position": "upsert-guard",
 			"kind": "range-contains-point",
 			"shape": "and",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.period @> CAST($4 AS date) AND users.score = $5",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.period @> CASE WHEN false THEN pg_catalog.lower(users.period) ELSE $4 END AND users.score = $5",
 			"params": [1, 43, 47, "2026-01-15", 13],
 			"error": null
 		},
@@ -116,7 +116,7 @@
 			"position": "upsert-guard",
 			"kind": "range-contains-point",
 			"shape": "or",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.period @> CAST($4 AS date) OR users.score = $5",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.period @> CASE WHEN false THEN pg_catalog.lower(users.period) ELSE $4 END OR users.score = $5",
 			"params": [1, 43, 47, "2026-01-15", 13],
 			"error": null
 		},
@@ -124,7 +124,7 @@
 			"position": "upsert-guard",
 			"kind": "range-contains-point",
 			"shape": "not",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (users.period @> CAST($4 AS date))",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE NOT (users.period @> CASE WHEN false THEN pg_catalog.lower(users.period) ELSE $4 END)",
 			"params": [1, 43, 47, "2026-01-15"],
 			"error": null
 		},
@@ -132,7 +132,7 @@
 			"position": "upsert-guard",
 			"kind": "range-contains-point",
 			"shape": "two-level",
-			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = $4 AND (NOT (users.period @> CAST($5 AS date)) OR users.score = $6)",
+			"sql": "INSERT INTO users (id, score) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET score = $3 WHERE users.score = $4 AND (NOT (users.period @> CASE WHEN false THEN pg_catalog.lower(users.period) ELSE $5 END) OR users.score = $6)",
 			"params": [1, 43, 47, 13, "2026-01-15", 17],
 			"error": null
 		},

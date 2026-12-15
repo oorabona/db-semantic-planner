@@ -114,14 +114,14 @@ describe('default filters in composed reads', () => {
 		const build = (o: typeof orm) =>
 			o
 				.withCte('lookups')
-				.fromUnnest({ id: [1] })
+				.fromUnnest({ id: [1] }, { id: 'int4' })
 				.query(o.select('nodes').join('parent'));
 		expect(dumped(build(orm))).toEqual({
-			sql: 'WITH lookups AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT nodes.* FROM nodes JOIN nodes AS parent ON nodes."parentId" = parent.id AND parent.hidden IS NULL WHERE nodes.hidden IS NULL',
+			sql: 'WITH lookups AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT nodes.* FROM nodes JOIN nodes AS parent ON nodes."parentId" = parent.id AND parent.hidden IS NULL WHERE nodes.hidden IS NULL',
 			params: [[1]],
 		});
 		expect(dumped(build(orm.withoutDefaultFilters()))).toEqual({
-			sql: 'WITH lookups AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT nodes.* FROM nodes JOIN nodes AS parent ON nodes."parentId" = parent.id',
+			sql: 'WITH lookups AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT nodes.* FROM nodes JOIN nodes AS parent ON nodes."parentId" = parent.id',
 			params: [[1]],
 		});
 	});
@@ -290,14 +290,17 @@ function shadowedCte() {
 		(body: ReturnType<typeof local.select>) =>
 			o
 				.withCte('users')
-				.fromUnnest(withActive ? { id: [1], active: [false] } : { id: [1] })
+				.fromUnnest(withActive ? { id: [1], active: [false] } : { id: [1] }, {
+					id: 'int4',
+					...(withActive ? { active: 'bool' } : {}),
+				})
 				.query(body);
 	return { local, query: under(local), under };
 }
 const USERS_CTE =
-	'WITH users AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id))';
+	'WITH users AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t)';
 const USERS_ACTIVE_CTE =
-	'WITH users AS (SELECT t.id AS id, t.active AS active FROM unnest(CAST($1 AS int4[]), CAST($2 AS bool[])) AS t(id, active))';
+	'WITH users AS (SELECT t.id AS id, t.active AS active FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS bool[])) AS active) AS t)';
 
 describe('a name reads the visible CTE of that name', () => {
 	it('does not filter an explicit join to a CTE-shadowed table', () => {
@@ -455,7 +458,7 @@ describe('a name reads the visible CTE of that name', () => {
 			dumped(
 				local
 					.withCte('ids')
-					.fromUnnest({ id: [1] })
+					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.query(
 						local
 							.from(batchValues([[2]], ['id'], ['int4'], { alias: 'users' }))
@@ -463,7 +466,7 @@ describe('a name reads the visible CTE of that name', () => {
 					),
 			),
 		).toEqual({
-			sql: 'WITH ids AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT users.* FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id) AS users WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE users_sq.active = $3)',
+			sql: 'WITH ids AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT users.* FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id) AS users WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE users_sq.active = $3)',
 			params: [[1], [2], true],
 		});
 	});
@@ -538,7 +541,10 @@ describe('a name reads the visible CTE of that name', () => {
 		const include = (body: Parameters<typeof inSubquery>[1]) =>
 			local
 				.withCte('users')
-				.fromUnnest({ id: [1], active: [false] })
+				.fromUnnest(
+					{ id: [1], active: [false] },
+					{ id: 'int4', active: 'bool' },
+				)
 				.query(
 					local.select('notes').include('post', {
 						join: 'left',
@@ -623,7 +629,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 	const filtered = createOrm({ schema: tables, adapter });
 	const off = filtered.withoutDefaultFilters();
 	const W =
-		'WITH w AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id))';
+		'WITH w AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t)';
 	const pathBody = () =>
 		rawExists(
 			subquery('entries').select('id').where(eq('entries.group.owner.id', 1)),
@@ -634,7 +640,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 	) =>
 		filtered
 			.withCte(name)
-			.fromUnnest({ id: [1] })
+			.fromUnnest({ id: [1] }, { id: 'int4' })
 			.query(
 				filtered
 					.select(name as never)
@@ -700,7 +706,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 
 	it('filters under a CTE named like an unrelated model table', () => {
 		expect(dumped(underCte(pathBody(), 'staging'))).toEqual({
-			sql: `WITH staging AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT staging.id FROM staging WHERE ${PATH_EXISTS('$3 AND users_exists_1.id = $2')}`,
+			sql: `WITH staging AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT staging.id FROM staging WHERE ${PATH_EXISTS('$3 AND users_exists_1.id = $2')}`,
 			params: [[1], 1, 7],
 		});
 	});
@@ -727,7 +733,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 		) =>
 			typed
 				.withCte('w')
-				.fromUnnest({ id: [1] })
+				.fromUnnest({ id: [1] }, { id: 'int4' })
 				.query(
 					typed
 						.select('w' as never)
@@ -804,7 +810,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 		const under = (body: ReturnType<typeof from>) =>
 			filtered
 				.withCte('w')
-				.fromUnnest({ id: [1] })
+				.fromUnnest({ id: [1] }, { id: 'int4' })
 				.query(body);
 		expect(
 			dumped(
@@ -825,7 +831,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 			dumped(
 				filtered
 					.withCte('users')
-					.fromUnnest({ id: [1] })
+					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.query(
 						filtered
 							.select('users')
@@ -834,7 +840,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 					),
 			),
 		).toEqual({
-			sql: 'WITH users AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT users.id, (SELECT count(*) FROM users AS users_1) AS n FROM users ORDER BY (SELECT count(*) FROM users AS users_2) ASC',
+			sql: 'WITH users AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT users.id, (SELECT count(*) FROM users AS users_1) AS n FROM users ORDER BY (SELECT count(*) FROM users AS users_2) ASC',
 			params: [[1]],
 		});
 	});
@@ -869,7 +875,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 		it('filters an intent that carries no policy with the compile options', () => {
 			const issued = off
 				.withCte('w')
-				.fromUnnest({ id: [1] })
+				.fromUnnest({ id: [1] }, { id: 'int4' })
 				.query(off.select('w' as never))
 				.buildIntent();
 			// A copy has no issuer: only the compile options can filter it.
@@ -927,7 +933,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 		const joined = () =>
 			filtered
 				.withCte('users')
-				.fromUnnest({ id: [1] })
+				.fromUnnest({ id: [1] }, { id: 'int4' })
 				.query(
 					filtered.select('entries').join('users', {
 						as: 'u',
@@ -942,7 +948,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 				{ model: tables.model },
 			);
 			expect([renamed.sql, renamed.parameters]).toEqual([
-				'WITH ids AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT entries.* FROM entries JOIN users AS u ON entries."userId" = u.id AND u.id = $2',
+				'WITH ids AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT entries.* FROM entries JOIN users AS u ON entries."userId" = u.id AND u.id = $2',
 				[[1], 7],
 			]);
 			const bare = adapter.compileCteQuery(
@@ -957,7 +963,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 		it('drops the root filter when the root becomes a CTE', () => {
 			const issued = filtered
 				.withCte('ids')
-				.fromUnnest({ id: [1] })
+				.fromUnnest({ id: [1] }, { id: 'int4' })
 				.query(filtered.select('users'))
 				.buildIntent();
 			const compiled = adapter.compileCteQuery(
@@ -965,7 +971,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 				{ model: tables.model },
 			);
 			expect([compiled.sql, compiled.parameters]).toEqual([
-				'WITH users AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT users.* FROM users',
+				'WITH users AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT users.* FROM users',
 				[[1]],
 			]);
 		});
@@ -995,14 +1001,17 @@ describe('a table whose physical name a CTE captures (#1184)', () => {
 		"Declared table 'userProfiles' emits as 'user_profiles', which is shadowed by bind or CTE 'user_profiles' in scope.",
 	);
 	const CTE =
-		'WITH user_profiles AS (SELECT t.id AS id, t.active AS active FROM unnest(CAST($1 AS int4[]), CAST($2 AS bool[])) AS t(id, active))';
+		'WITH user_profiles AS (SELECT t.id AS id, t.active AS active FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS bool[])) AS active) AS t)';
 	describe.each([false, true])('with a default filter: %s', (withFilter) => {
 		const base = createOrm({ schema: tables(withFilter), adapter: snake });
 		const forms = (o: typeof base) => {
 			const under = (body: ReturnType<typeof o.select>) =>
 				o
 					.withCte('user_profiles')
-					.fromUnnest({ id: [1], active: [false] })
+					.fromUnnest(
+						{ id: [1], active: [false] },
+						{ id: 'int4', active: 'bool' },
+					)
 					.query(body);
 			return {
 				body: () =>
@@ -1085,7 +1094,10 @@ describe('a table whose physical name a CTE captures (#1184)', () => {
 				const under = (body: ReturnType<typeof o.select>) =>
 					o
 						.withCte('user_profiles')
-						.fromUnnest({ id: [1], active: [false] })
+						.fromUnnest(
+							{ id: [1], active: [false] },
+							{ id: 'int4', active: 'bool' },
+						)
 						.query(body);
 				expect(() => under(o.select('userProfiles')).dump()).toThrowError(
 					refusal,
@@ -1141,18 +1153,22 @@ describe('an issued query keeps what its builder decided (#1153)', () => {
 		{ defaultFilters: { users: eq('active', true) } },
 	);
 	const local = createOrm({ schema: tables, adapter });
-	const IDS = 'AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id))';
+	const IDS =
+		'AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t)';
 
 	it('plans an include on a CTE root with the strategy the planner decides', () => {
 		expect(
 			dumped(
 				local
 					.withCte('nodes')
-					.fromUnnest({ id: [1], parentId: [1] })
+					.fromUnnest(
+						{ id: [1], parentId: [1] },
+						{ id: 'int4', parentId: 'int4' },
+					)
 					.query(local.select('nodes').include('parent')),
 			),
 		).toEqual({
-			sql: 'WITH nodes AS (SELECT t.id AS id, t."parentId" AS "parentId" FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS t(id, "parentId")) SELECT nodes.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', __t__.id, \'parentId\', __t__."parentId") ORDER BY __t__.id ASC NULLS LAST) FROM nodes AS __t__ WHERE __t__.id = nodes."parentId"), \'[]\'::json) AS parent_json FROM nodes',
+			sql: 'WITH nodes AS (SELECT t.id AS id, t."parentId" AS "parentId" FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS "parentId") AS t) SELECT nodes.*, COALESCE((SELECT json_agg(jsonb_build_object(\'id\', __t__.id, \'parentId\', __t__."parentId") ORDER BY __t__.id ASC NULLS LAST) FROM nodes AS __t__ WHERE __t__.id = nodes."parentId"), \'[]\'::json) AS parent_json FROM nodes',
 			params: [[1], [1]],
 		});
 	});
@@ -1160,7 +1176,7 @@ describe('an issued query keeps what its builder decided (#1153)', () => {
 	it('keeps the include strategy of its plan options when compiled under another CTE', () => {
 		const issued = local
 			.withCte('ids')
-			.fromUnnest({ id: [1] })
+			.fromUnnest({ id: [1] }, { id: 'int4' })
 			.query(
 				local
 					.select('posts')
@@ -1183,7 +1199,7 @@ describe('an issued query keeps what its builder decided (#1153)', () => {
 			dumped(
 				local
 					.withCte('ids')
-					.fromUnnest({ id: [1] })
+					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.query(
 						local
 							.from(
@@ -1223,7 +1239,7 @@ describe('an issued query keeps what its builder decided (#1153)', () => {
 			dumped(
 				scored
 					.withCte('ids')
-					.fromUnnest({ id: [1] })
+					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.query(scored.select('users').where(filter)),
 			),
 		).toEqual({
@@ -1249,7 +1265,7 @@ describe('an issued query keeps what its builder decided (#1153)', () => {
 
 		const issued = local
 			.withCte('ids')
-			.fromUnnest({ id: [1] })
+			.fromUnnest({ id: [1] }, { id: 'int4' })
 			.query(leaf())
 			.buildIntent();
 		const inScope = calls(issued.query);
@@ -1262,7 +1278,7 @@ describe('an issued query keeps what its builder decided (#1153)', () => {
 		try {
 			local
 				.withCte('ids')
-				.fromUnnest({ id: [1] })
+				.fromUnnest({ id: [1] }, { id: 'int4' })
 				.query(local.select('posts').forUpdate())
 				.dump();
 			expect(warn.mock.calls).toEqual([
@@ -1376,11 +1392,11 @@ describe('a qualifier that names a CTE shadowing a filtered table (#1153)', () =
 			dumped(
 				local
 					.withCte('categories')
-					.fromUnnest({ id: [1] })
+					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.query(local.select('categories').columns(['id']).where(qualified())),
 			),
 		).toEqual({
-			sql: 'WITH categories AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT categories.id FROM categories WHERE categories.id = (SELECT max(categories_1.id) FROM categories AS categories_1 WHERE categories_1.id = $2)',
+			sql: 'WITH categories AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT categories.id FROM categories WHERE categories.id = (SELECT max(categories_1.id) FROM categories AS categories_1 WHERE categories_1.id = $2)',
 			params: [[1], 2],
 		});
 	});

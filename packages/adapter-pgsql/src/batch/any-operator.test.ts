@@ -76,47 +76,47 @@ function nqlToSQLWithParams(
 // ---------------------------------------------------------------------------
 describe('ANY() operator — BATCH-001 Block 1', () => {
 	describe('SC-08: integer array', () => {
-		it('compiles any("id", [1,2,3]) to col = ANY($1::int4[])', () => {
+		it('binds integers with the type inferred from the column', () => {
 			const result = intentToSQL('symbols', any('id', [1, 2, 3]));
 
-			// pgsql-deparser emits CAST() form; both forms are semantically equivalent
-			// and accepted by PostgreSQL: col = ANY($1::int4[]) ≡ col = ANY(CAST($1 AS int4[]))
-			expect(result.sql).toMatch(/symbols\.id\s*=\s*any\s*\(/i);
-			expect(result.sql).toMatch(/int4\[\]/i);
+			expect(result.sql).toBe(
+				'select symbols.* from symbols where symbols.id = any ($1)',
+			);
 			expect(result.params[0]).toEqual([1, 2, 3]);
 		});
 	});
 
 	describe('SC-09: text array', () => {
-		it('compiles any("name", ["alice","bob"]) to col = ANY($1::text[])', () => {
+		it('binds strings with the type inferred from the column', () => {
 			const result = intentToSQL('symbols', any('name', ['alice', 'bob']));
 
-			expect(result.sql).toMatch(/symbols\.name\s*=\s*any\s*\(/i);
-			expect(result.sql).toMatch(/text\[\]/i);
+			expect(result.sql).toBe(
+				'select symbols.* from symbols where symbols.name = any ($1)',
+			);
 			expect(result.params[0]).toEqual(['alice', 'bob']);
 		});
 	});
 
 	describe('SC-10: empty array', () => {
-		it('compiles any("name", []) to col = ANY($1::text[]) with empty array param', () => {
-			// No sample available — falls back to text type
-			// PostgreSQL handles empty ANY() correctly: returns 0 rows
+		it('leaves the empty array type to PostgreSQL too', () => {
 			const result = intentToSQL('symbols', any('name', []));
 
-			expect(result.sql).toMatch(/symbols\.name\s*=\s*any\s*\(/i);
-			expect(result.sql).toMatch(/text\[\]/i);
+			expect(result.sql).toBe(
+				'select symbols.* from symbols where symbols.name = any ($1)',
+			);
 			expect(result.params[0]).toEqual([]);
 		});
 	});
 
 	describe('SC-11: NQL ANY syntax', () => {
-		it('parses "symbols | where id = ANY(:ids)" and compiles to col = ANY($1::int4[])', () => {
+		it('binds the NQL array with the type inferred from the column', () => {
 			const result = nqlToSQLWithParams('symbols | where id = ANY(:ids)', {
 				ids: [1, 2, 3],
 			});
 
-			expect(result.sql).toMatch(/id\s*=\s*any\s*\(/i);
-			expect(result.sql).toMatch(/int4\[\]/i);
+			expect(result.sql).toBe(
+				'select symbols.* from symbols where symbols.id = any ($1)',
+			);
 			expect(result.params[0]).toEqual([1, 2, 3]);
 		});
 	});

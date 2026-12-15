@@ -462,7 +462,7 @@ describe('#891 recursive anchor review repairs', () => {
 		[
 			'empty ANY',
 			(field: string) => any(field, []),
-			'__n.score = ANY (CAST($1 AS int4[]))',
+			'__n.score = ANY ($1)',
 			[[]],
 		],
 		[
@@ -547,7 +547,7 @@ for (const kind of ['rawExists', 'rawNotExists'] as const) {
 				},
 				adjacency,
 			);
-			const condition = `${kind === 'rawNotExists' ? 'NOT (' : ''}EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = ANY (CAST($1 AS int4[])))${kind === 'rawNotExists' ? ')' : ''}`;
+			const condition = `${kind === 'rawNotExists' ? 'NOT (' : ''}EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = ANY ($1))${kind === 'rawNotExists' ? ')' : ''}`;
 			expect(result.sql).toBe(
 				adjacency
 					? edgeSql(condition).replace(
@@ -966,24 +966,19 @@ describe('start.where resolves through core (#891 slice 4)', () => {
 		expect(result.parameters).toEqual(['x']);
 	});
 	for (const [name, where, anchor, params] of [
-		['eq', eq('id', 1), '__n.id = CAST($1 AS int4)', [1]],
-		[
-			'in',
-			inArray('id', [1, 2]),
-			'__n.id = ANY (CAST($1 AS int4[]))',
-			[[1, 2]],
-		],
+		['eq', eq('id', 1), '__n.id = $1', [1]],
+		['in', inArray('id', [1, 2]), '__n.id = ANY ($1)', [[1, 2]]],
 		[
 			'ParamIntent',
 			eq('id', issueValue({ kind: 'param', value: 3 }, PARAM_INTENT_IDENTITY)),
-			'__n.id = CAST($1 AS int4)',
+			'__n.id = $1',
 			[3],
 		],
 		['param() wrapper', eq('id', param(3)), '__n.id = $1', [3]],
 		[
 			'any param() elements',
 			any('id', [param(1), param(2)]),
-			'__n.id = ANY (CAST($1 AS int4[]))',
+			'__n.id = ANY ($1)',
 			[[1, 2]],
 		],
 	] as const) {
@@ -997,18 +992,12 @@ describe('start.where resolves through core (#891 slice 4)', () => {
 	}
 	const pr = { paramIndex: 7, value: 'payload' };
 	for (const [key, name, where, anchor, params] of [
-		[
-			'paramref-anchor',
-			'eq',
-			eq('data', pr),
-			'__n.data = CAST($1 AS jsonb)',
-			[pr],
-		],
+		['paramref-anchor', 'eq', eq('data', pr), '__n.data = $1', [pr]],
 		[
 			'plain param-shaped document',
 			'eq',
 			eq('data', { kind: 'param', value: { kind: 'param', value: 'payload' } }),
-			'__n.data = CAST($1 AS jsonb)',
+			'__n.data = $1',
 			[{ kind: 'param', value: { kind: 'param', value: 'payload' } }],
 		],
 		[

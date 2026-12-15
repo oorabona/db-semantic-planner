@@ -150,6 +150,731 @@ const db = schema({
 	},
 });
 
+describe('PostgreSQL parameter type authority (#1401)', () => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	const amount = { type: 'decimal', dbType: 'pg_catalog.numeric' } as const;
+	const definition = schema({
+		probe_items: {
+			id,
+			amount,
+			tags: { type: 'text', dbType: 'pg_catalog.text[]' },
+			span: 'int4range',
+			real_value: { type: 'decimal', dbType: 'real' },
+			wide_value: amount,
+			status: { type: 'text', dbType: 'pg_temp.probe_status' },
+			opaque_span: 'numrange',
+		},
+		probe_destination: { id, amount },
+		probe_compounds: { id, pair: { type: 'text', dbType: 'pg_temp.pre_pair' } },
+		probe_serial: {
+			id: {
+				type: 'bigint',
+				dbType: 'bigserial',
+				js: 'number',
+				primaryKey: true,
+			},
+			small: { type: 'integer', dbType: 'serial2' },
+		},
+		probe_text_destination: { id, value: 'text' },
+		probe_short_destination: {
+			id,
+			value: { type: 'text', dbType: 'varchar(3)' },
+		},
+	});
+	const fixtureOrm = (client: PoolClient, preparedStatements = false) =>
+		createOrm({
+			schema: definition,
+			adapter: createPgAdapter(client, {
+				borrowedClient: true,
+				preparedStatements,
+			}),
+		});
+
+	async function withFixture(
+		run: (
+			orm: ReturnType<typeof fixtureOrm>,
+			client: PoolClient,
+		) => Promise<void>,
+	) {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query(`
+				CREATE TEMP TABLE probe_items (
+					id int4 PRIMARY KEY, amount numeric, tags text[], span int4range,
+					real_value real, wide_value numeric
+				);
+				INSERT INTO probe_items VALUES
+					(1, 0.1, ARRAY['exact'], '[1,8)', 0.1, 3000000000),
+					(2, 0.10000000000000000001, ARRAY['NULL'], '[9,11)', 0.10000001, 3000000000.1);
+				CREATE TYPE pg_temp.probe_status AS ENUM ('exact', 'NULL');
+				CREATE TYPE pg_temp.probe_span AS RANGE (subtype = int4);
+				ALTER TABLE probe_items ADD COLUMN status pg_temp.probe_status,
+					ADD COLUMN opaque_span pg_temp.probe_span;
+				UPDATE probe_items SET status = CASE id WHEN 1 THEN 'exact' ELSE 'NULL' END::pg_temp.probe_status,
+					opaque_span = span::text::pg_temp.probe_span;
+				CREATE TEMP TABLE probe_destination (id int4 PRIMARY KEY, amount numeric);
+				CREATE TEMP TABLE probe_serial (id bigserial PRIMARY KEY, small serial2);
+				CREATE TEMP TABLE probe_text_destination (id int4 PRIMARY KEY, value text);
+				CREATE TEMP TABLE probe_short_destination (id int4 PRIMARY KEY, value varchar(3));
+			`);
+			await run(fixtureOrm(client), client);
+		} finally {
+			client.release(true);
+		}
+	}
+
+	it('writes only the exact numeric row through NQL and fluent CTE insert-from', async () => {
+		await withFixture(async (orm, client) => {
+			const nql = orm.nql`probe_items | select id, amount | bind picked
+insert into probe_destination from picked where amount = ANY(${[0.1]}) | select id`;
+			const fluent = orm
+				.withCte('picked')
+				.as(orm.select('probe_items').columns(['id', 'amount']))
+				.query((db) =>
+					db
+						.insert('probe_destination')
+						.from('picked', { columns: ['id', 'amount'] })
+						.where(any('amount', [0.1]))
+						.returning(['id']),
+				);
+			const nqlDump = nql.dump();
+			expect.soft(nqlDump).toMatchObject({
+				sql: 'WITH __dbsp_write_source_1 AS (SELECT probe_items.id, probe_items.amount FROM probe_items) INSERT INTO probe_destination (id, amount) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.amount AS amount FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.amount = ANY ($1) RETURNING probe_destination.id AS id',
+				parameters: [[0.1]],
+			});
+			const fluentDump = fluent.dump();
+			expect
+				.soft([fluentDump.sql, fluentDump.parameters])
+				.toStrictEqual([
+					'INSERT INTO probe_destination (id, amount) WITH picked AS (SELECT probe_items.id, probe_items.amount FROM probe_items) SELECT picked.id, picked.amount FROM picked WHERE picked.amount = ANY ($1) RETURNING probe_destination.id AS id',
+					[[0.1]],
+				]);
+			for (const execute of [() => nql.all(), () => fluent.execute()]) {
+				await client.query('TRUNCATE probe_destination');
+				await expect.soft(execute()).resolves.toStrictEqual([{ id: 1 }]);
+				expect
+					.soft(
+						(
+							await client.query(
+								'SELECT id, amount::text FROM probe_destination ORDER BY id',
+							)
+						).rows,
+					)
+					.toStrictEqual([{ id: 1, amount: '0.1' }]);
+			}
+		});
+	});
+
+	it('keeps array and scalar containment distinct through NQL and fluent ORM', async () => {
+		await withFixture(async (orm, client) => {
+			const queries = [
+				orm.nql`probe_items | where tags contains ${['exact']} | select id`,
+				orm
+					.select('probe_items')
+					.where(rangeContains('tags', param(['exact'])))
+					.columns(['id']),
+				orm.nql`probe_items | where span contains ${4} | select id`,
+				orm
+					.select('probe_items')
+					.where(rangeContains('span', 4))
+					.columns(['id']),
+				orm.nql`probe_items | where span contains (1,5] | select id`,
+				orm
+					.select('probe_items')
+					.where(rangeContains('opaque_span', 4))
+					.columns(['id']),
+			];
+			for (const query of queries)
+				await expect.soft(query.all()).resolves.toStrictEqual([{ id: 1 }]);
+			const computed = orm
+				.withCte('computed')
+				.as(
+					orm
+						.select('probe_items')
+						.columns([cast(param(['exact']), 'text[]').as('tags')])
+						.where(eq('id', 1)),
+				)
+				.query((db) =>
+					db.select('computed').where(rangeContains('tags', param(['exact']))),
+				);
+			await expect
+				.soft(computed.all())
+				.resolves.toStrictEqual([{ tags: ['exact'] }]);
+			const guarded = orm
+				.withCte('computed')
+				.as(
+					orm
+						.select('probe_items')
+						.columns([cast(param(['NULL']), 'text[]').as('tags')])
+						.where(eq('id', 1)),
+				)
+				.query((db) =>
+					db.select('computed').where(rangeContains('tags', param([null]))),
+				);
+			await expect.soft(guarded.all()).resolves.toStrictEqual([]);
+			await client.query('SET array_nulls = off');
+			try {
+				await expect.soft(guarded.all()).rejects.toMatchObject({
+					code: '22P02',
+					message: expect.stringContaining('array_nulls must be on'),
+				});
+			} finally {
+				await client.query('RESET array_nulls');
+			}
+			await expect
+				.soft(
+					orm.nql`probe_items | where span contains ${'[1,5)'} | select id`.all(),
+				)
+				.rejects.toMatchObject({ code: '22P02' });
+			await expect
+				.soft(
+					orm
+						.select('probe_items')
+						.where(rangeContains('span', param(null)))
+						.all(),
+				)
+				.resolves.toStrictEqual([]);
+		});
+	});
+
+	it('keeps an indexed scalar comparison on the physical range subtype', async () => {
+		await withFixture(async (orm, client) => {
+			await client.query(`
+				INSERT INTO probe_items (id, opaque_span)
+				SELECT n, int4range(n * 5, n * 5 + 2)::text::pg_temp.probe_span
+				FROM generate_series(3, 4096) AS n;
+				CREATE INDEX probe_opaque_span_gist ON probe_items USING gist (opaque_span);
+				ANALYZE probe_items;
+			`);
+			const query = orm
+				.select('probe_items')
+				.columns(['id'])
+				.where(rangeContains('opaque_span', 4));
+			const dump = query.dump();
+			await expect.soft(query.all()).resolves.toStrictEqual([{ id: 1 }]);
+			const explain = await client.query(`EXPLAIN (FORMAT JSON) ${dump.sql}`, [
+				...dump.params,
+			]);
+			expect(explain.rows).toHaveLength(1);
+			const [{ Plan: plan }] = explain.rows[0]!['QUERY PLAN'];
+			expect([plan, ...(plan.Plans ?? [])]).toContainEqual(
+				expect.objectContaining({
+					'Index Name': 'probe_opaque_span_gist',
+					'Index Cond': '(opaque_span @> 4)',
+				}),
+			);
+		});
+	});
+
+	it('lets unknown projection inputs resolve to text and respects an authored cast', async () => {
+		await withFixture(async (orm) => {
+			const projection = orm
+				.select('probe_items')
+				.columns([
+					param(7).as('bare'),
+					caseWhen(eq('id', 1), param(7)).else(param(8)).as('choice'),
+					cast(param(7), 'int4').as('typed'),
+				])
+				.where(eq('id', 1));
+			expect(await projection.all()).toStrictEqual([
+				{ bare: '7', choice: '7', typed: 7 },
+			]);
+			expect(
+				await orm.raw('SELECT COALESCE($1, $2) AS fallback', [7, 8]),
+			).toStrictEqual([{ fallback: '7' }]);
+		});
+	});
+
+	it('refuses zero-column fromUnnest sources before any driver call (#1401 gap)', async () => {
+		await withFixture(async (_, client) => {
+			const adapter = createPgAdapter(client, { borrowedClient: true });
+			const orm = createOrm({ schema: definition, adapter });
+			const execute = vi.spyOn(adapter, 'execute');
+			const send = vi.spyOn(client, 'query');
+			const empty = () => orm.withCte('cells').fromUnnest({}, {});
+			for (const source of [empty(), empty().withIndex('pos')]) {
+				const read = source.query((db) => db.select('cells'));
+				await expect.soft(read.all()).rejects.toMatchObject({
+					name: 'InvalidOperationError',
+					message: expect.stringContaining("CTE 'cells' has no columns"),
+				});
+			}
+			const write = empty()
+				.withCte('valid')
+				.fromUnnest(
+					{ id: [1], value: ['valid'] },
+					{ id: 'int4', value: 'text' },
+				)
+				.query((db) =>
+					db
+						.insert('probe_text_destination')
+						.from('valid', { columns: ['id', 'value'] }),
+				);
+			await expect.soft(write.execute()).rejects.toMatchObject({
+				name: 'InvalidOperationError',
+				message: expect.stringContaining("CTE 'cells' has no columns"),
+			});
+			expect.soft(execute).not.toHaveBeenCalled();
+			expect.soft(send).not.toHaveBeenCalled();
+
+			const zeroRows = orm
+				.withCte('cells')
+				.fromUnnest({ id: [] }, { id: 'int4' })
+				.withIndex('pos')
+				.query((db) => db.select('cells'));
+			await expect(zeroRows.all()).resolves.toStrictEqual([]);
+			expect(execute).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	it('binds the declared composite in native lists and scalar equality (#1401 gap)', async () => {
+		await withFixture(async (orm, client) => {
+			await client.query(`
+				CREATE TYPE pg_temp.pre_pair AS (n int4, label text);
+				CREATE TEMP TABLE probe_compounds (id int4 PRIMARY KEY, pair pg_temp.pre_pair);
+				INSERT INTO probe_compounds VALUES (1, '(7,blue)'), (2, '(7,red)');
+			`);
+			const arrayBind = [['(7,blue)']];
+			const where = any('pair', ['(7,blue)']);
+			const fields = ['id'] as const;
+			const left = 'SELECT probe_compounds.id FROM probe_compounds WHERE ';
+			const anySql =
+				'probe_compounds.pair = ANY (CAST($1 AS pg_temp.pre_pair[]))';
+			const selectIds = () =>
+				orm.select('probe_compounds').columns([...fields]);
+			const onCte = (source: ReturnType<typeof orm.withCte>) =>
+				source.query((db) => db.select('cells').columns(['id']).where(where));
+			const rows = [{ id: 1 }];
+			const arrayCases = [
+				[selectIds().where(where), left + anySql, rows],
+				[selectIds().where(inArray('pair', ['(7,blue)'])), left + anySql, rows],
+				[
+					selectIds().where(not(inArray('pair', ['(7,blue)']))),
+					left + `NOT (${anySql})`,
+					[{ id: 2 }],
+				],
+				[
+					onCte(
+						orm
+							.withCte('cells')
+							.as(orm.select('probe_compounds').columns(['id', 'pair'])),
+					),
+					'WITH cells AS (SELECT probe_compounds.id, probe_compounds.pair FROM probe_compounds) SELECT cells.id FROM cells WHERE cells.pair = ANY (CAST($1 AS pg_temp.pre_pair[]))',
+					rows,
+				],
+			] as const;
+			for (const [query, sql, expected] of arrayCases) {
+				const dump = query.dump();
+				expect.soft([dump.sql, dump.params]).toStrictEqual([sql, arrayBind]);
+				await expect.soft(query.all()).resolves.toStrictEqual(expected);
+			}
+			const data = { id: [1, 2], pair: ['(7,blue)', '(7,red)'] };
+			const cte = onCte(
+				orm
+					.withCte('cells')
+					.fromUnnest(data, { id: 'int4', pair: 'pg_temp.pre_pair' }),
+			);
+			const standalone = orm
+				.from(
+					batchValues(
+						[data.id, data.pair],
+						['id', 'pair'],
+						['int4', 'pg_temp.pre_pair'],
+					),
+				)
+				.columns(['id'])
+				.where(where);
+			expect
+				.soft([cte.dump().sql, cte.dump().params])
+				.toStrictEqual([
+					'WITH cells AS (SELECT t.id AS id, t.pair AS pair FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_temp.pre_pair[])) AS pair) AS t) SELECT cells.id FROM cells WHERE cells.pair = ANY (CAST($3 AS pg_temp.pre_pair[]))',
+					[[1, 2], ['(7,blue)', '(7,red)'], ['(7,blue)']],
+				]);
+			expect
+				.soft([standalone.dump().sql, standalone.dump().params])
+				.toStrictEqual([
+					'SELECT batch.id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_temp.pre_pair[])) AS pair) AS batch WHERE batch.pair = ANY (CAST($3 AS pg_temp.pre_pair[]))',
+					[[1, 2], ['(7,blue)', '(7,red)'], ['(7,blue)']],
+				]);
+			await expect.soft(cte.all()).resolves.toStrictEqual(rows);
+			await expect.soft(standalone.all()).resolves.toStrictEqual(rows);
+			const scalar = selectIds().where(eq('pair', '(7,blue)'));
+			expect
+				.soft([scalar.dump().sql, scalar.dump().params])
+				.toStrictEqual([
+					left + 'probe_compounds.pair = CAST($1 AS pg_temp.pre_pair)',
+					['(7,blue)'],
+				]);
+			await expect.soft(scalar.all()).resolves.toStrictEqual(rows);
+			const numeric = orm
+				.select('probe_items')
+				.columns(['id'])
+				.where(eq('amount', 0.1));
+			expect
+				.soft([numeric.dump().sql, numeric.dump().params])
+				.toStrictEqual([
+					'SELECT probe_items.id FROM probe_items WHERE probe_items.amount = $1',
+					[0.1],
+				]);
+			await expect(numeric.all()).resolves.toStrictEqual(rows);
+		});
+	});
+
+	it.each(['force_custom_plan', 'force_generic_plan'] as const)(
+		'guards the inferred enum array with %s',
+		async (planMode) => {
+			await withFixture(async (_, client) => {
+				await client.query(`SET plan_cache_mode = ${planMode}`);
+				const orm = fixtureOrm(client, true);
+				const query = orm
+					.withCte('statuses')
+					.as(
+						orm
+							.select('probe_items')
+							.columns([
+								'id',
+								caseWhen(eq('id', 1), exprRef('status'))
+									.else(exprRef('status'))
+									.as('status'),
+							]),
+					)
+					.query((db) =>
+						db
+							.select('statuses')
+							.where(any('status', ['exact', null]))
+							.columns(['id'])
+							.orderBy('id'),
+					);
+				const dump = query.dump();
+				expect.soft(dump.sql).toContain('statuses.status = ANY ($2)');
+				const named = {
+					name: 'probe_status_filter',
+					text: dump.sql,
+					values: [...dump.params],
+				};
+				await client.query('SET array_nulls = on');
+				await expect.soft(query.all()).resolves.toStrictEqual([{ id: 1 }]);
+				expect
+					.soft((await client.query(named)).rows)
+					.toStrictEqual([{ id: 1 }]);
+				expect
+					.soft(
+						(
+							await client.query(
+								'SELECT parameter_types::text AS types FROM pg_prepared_statements WHERE name = $1',
+								[named.name],
+							)
+						).rows,
+					)
+					.toStrictEqual([{ types: '{integer,probe_status[]}' }]);
+				await client.query('SET array_nulls = off');
+				await expect(query.all()).rejects.toMatchObject({
+					code: '22P02',
+					message: expect.stringContaining('array_nulls must be on'),
+				});
+			});
+		},
+	);
+
+	it('captures a CTE’s declared type and outer cells before composition and hooks', async () => {
+		await withFixture(async (_, client) => {
+			const receipts: unknown[] = [];
+			const hooks = createHookManager().beforeMutation((ctx) => {
+				const cells =
+					ctx.intent.type === 'insert_select'
+						? ctx.intent.ctes?.[0]
+						: undefined;
+				if (cells?.kind !== 'unnestCte' || !cells.types || !cells.columns.value)
+					throw new Error('Expected the issued typed CTE');
+				receipts.push([
+					cells.types.value,
+					cells.columns.value[0],
+					Reflect.set(cells.types, 'value', 'text'),
+					Reflect.set(cells.columns.value, 0, 'hook replacement'),
+				]);
+				return ctx;
+			});
+			const orm = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(client, { borrowedClient: true }),
+				hooks,
+			});
+			const columns = { id: [4], value: ['original'] };
+			const types = { id: 'int4', value: 'varchar(3)' };
+			const source = orm.withCte('cells').fromUnnest(columns, types);
+			columns.value[0] = 'replacement';
+			types.value = 'text';
+			Reflect.set(columns, 'added', ['new column']);
+
+			const read = source.query((db) => db.select('cells'));
+			const write = source.query((db) =>
+				db
+					.insert('probe_text_destination')
+					.from('cells', { columns: ['id', 'value'] }),
+			);
+			await expect
+				.soft(read.all())
+				.resolves.toStrictEqual([{ id: 4, value: 'ori' }]);
+			await write.execute();
+			expect
+				.soft(receipts)
+				.toStrictEqual([['varchar(3)', 'original', false, false]]);
+			expect
+				.soft(
+					(await client.query('SELECT id, value FROM probe_text_destination'))
+						.rows,
+				)
+				.toStrictEqual([{ id: 4, value: 'ori' }]);
+
+			Reflect.deleteProperty(columns, 'added');
+			source.fromUnnest(columns, types);
+			await expect
+				.soft(source.query((db) => db.select('cells')).all())
+				.resolves.toStrictEqual([{ id: 4, value: 'replacement' }]);
+			await expect(read.all()).resolves.toStrictEqual([
+				{ id: 4, value: 'ori' },
+			]);
+		});
+	});
+
+	it('uses the PostgreSQL real and numeric types through an untyped CTE projection', async () => {
+		await withFixture(async (orm) => {
+			const cte = orm
+				.withCte('projected')
+				.as(
+					orm.select('probe_items').columns(['id', 'real_value', 'wide_value']),
+				);
+			for (const [field, value] of [
+				['real_value', 0.1],
+				['wide_value', 3000000000],
+			] as const) {
+				const query = cte.query((db) =>
+					db
+						.select('projected')
+						.where(any(field, [value]))
+						.columns(['id']),
+				);
+				const dump = query.dump();
+				expect
+					.soft([dump.sql, dump.params])
+					.toStrictEqual([
+						`WITH projected AS (SELECT probe_items.id, probe_items.real_value, probe_items.wide_value FROM probe_items) SELECT projected.id FROM projected WHERE projected.${field} = ANY ($1)`,
+						[[value]],
+					]);
+				await expect.soft(query.all()).resolves.toStrictEqual([{ id: 1 }]);
+			}
+		});
+	});
+
+	it('keeps a data column named ordinality separate from the zero-based public index', async () => {
+		await withFixture(async (orm) => {
+			const rows = await orm
+				.withCte('cells')
+				.fromUnnest({ ordinality: [17, 19] }, { ordinality: 'int4' })
+				.withIndex('idx')
+				.query((db) =>
+					db
+						.select('cells')
+						.columns(['ordinality', cast('idx', 'int4').as('idx')])
+						.orderBy('idx'),
+				)
+				.all();
+			expect(rows).toStrictEqual([
+				{ ordinality: 17, idx: 0 },
+				{ ordinality: 19, idx: 1 },
+			]);
+		});
+	});
+
+	it('keeps typed JSON and a composite as single CTE cells', async () => {
+		await withFixture(async (orm, client) => {
+			await client.query('CREATE TYPE pg_temp.probe_pair AS (a int4, b int4)');
+			const rows = await orm
+				.withCte('cells')
+				.fromUnnest(
+					{ id: [11, 12], cell: [[1, 2], []], pair: ['(7,8)', '(9,10)'] },
+					{
+						id: 'integer',
+						cell: '  pg_catalog.json []  ',
+						pair: 'pg_temp.probe_pair',
+					},
+				)
+				.withIndex('idx')
+				.query((db) =>
+					db
+						.select('cells')
+						.columns([
+							'id',
+							'cell',
+							cast('pair', 'text').as('pair'),
+							cast(fn('pg_typeof', ref('cell')), 'text').as('type'),
+							cast('idx', 'int4').as('idx'),
+						])
+						.orderBy('id'),
+				)
+				.all();
+			expect(rows).toStrictEqual([
+				{ id: 11, cell: [1, 2], pair: '(7,8)', type: 'json', idx: 0 },
+				{ id: 12, cell: [], pair: '(9,10)', type: 'json', idx: 1 },
+			]);
+		});
+	});
+
+	it('refuses missing or nontransportable CTE declarations before writing', async () => {
+		await withFixture(async (orm, client) => {
+			const untyped = orm
+				.withCte('cells')
+				.fromUnnest({ id: [1], value: ['x'] })
+				.query((db) =>
+					db
+						.insert('probe_text_destination')
+						.from('cells', { columns: ['id', 'value'] }),
+				);
+			await expect.soft(untyped.execute()).rejects.toMatchObject({
+				name: 'MissingParameterTypeError',
+				column: 'id',
+			});
+			const missing = orm
+				.withCte('cells')
+				.fromUnnest({ id: [1], value: ['x'] }, { id: 'int4' })
+				.query((db) =>
+					db
+						.insert('probe_text_destination')
+						.from('cells', { columns: ['id', 'value'] }),
+				);
+			await expect.soft(missing.execute()).rejects.toMatchObject({
+				name: 'MissingParameterTypeError',
+				column: 'value',
+			});
+			const nested = orm
+				.withCte('cells')
+				.fromUnnest(
+					{ id: [1], value: [['x', 'y']] },
+					{ id: 'int4', value: 'text' },
+				)
+				.query((db) =>
+					db
+						.insert('probe_text_destination')
+						.from('cells', { columns: ['id', 'value'] }),
+				);
+			await expect
+				.soft(nested.execute())
+				.rejects.toThrow("column 'value' has an array cell");
+			const box = orm
+				.withCte('cells')
+				.fromUnnest({ value: ['(1,1),(0,0)', '(3,3),(2,2)'] }, { value: 'box' })
+				.query((db) => db.select('cells'));
+			await expect
+				.soft(box.all())
+				.rejects.toThrow("column 'value' uses a non-comma array delimiter");
+			expect(
+				(await client.query('SELECT * FROM probe_text_destination')).rows,
+			).toStrictEqual([]);
+		});
+	});
+
+	it('requires the declaration in both batch read positions and applies an authored modifier', async () => {
+		await withFixture(async (orm, client) => {
+			const batch = batchValues(
+				[[1], ['longer']],
+				['id', 'value'],
+				['int4', 'varchar(3)'],
+			);
+			expect(() => batchValues([[1]], ['id'], [])).toThrow(
+				'must have the same length',
+			);
+			await expect
+				.soft(orm.from(batch).all())
+				.resolves.toStrictEqual([{ id: 1, value: 'lon' }]);
+
+			const absent = { ...batch };
+			Reflect.deleteProperty(absent, 'types');
+			for (const [source, column] of [
+				[absent, 'id'],
+				[{ ...batch, types: ['int4'] }, 'value'],
+				[{ ...batch, types: ['int4', '   '] }, 'value'],
+			] as const) {
+				for (const query of [
+					orm.from(source),
+					orm
+						.select('probe_items')
+						.join(source, { on: eq('probe_items.id', exprRef('batch.id')) }),
+				]) {
+					await expect.soft(query.all()).rejects.toMatchObject({
+						name: 'MissingParameterTypeError',
+						operation: 'batchValues',
+						column,
+					});
+				}
+			}
+			await expect
+				.soft(orm.insert('probe_short_destination').from(batch).execute())
+				.rejects.toThrow('whose length would shorten');
+			expect(
+				(await client.query('SELECT id, value FROM probe_short_destination'))
+					.rows,
+			).toStrictEqual([]);
+		});
+	});
+
+	it('uses the physical numeric type for a decimal model without a database type', async () => {
+		await withFixture(async (_, client) => {
+			const orm = createOrm({
+				schema: schema({ probe_items: { id, amount: 'decimal' } }),
+				adapter: createPgAdapter(client, { borrowedClient: true }),
+			});
+			const selectIds = () =>
+				orm.select('probe_items').columns(['id']).orderBy('id');
+			await expect
+				.soft(selectIds().where(eq('amount', 0.1)).all())
+				.resolves.toStrictEqual([{ id: 1 }]);
+			await expect
+				.soft(
+					selectIds()
+						.where(any('amount', [0.1]))
+						.all(),
+				)
+				.resolves.toStrictEqual([{ id: 1 }]);
+			await expect(
+				selectIds()
+					.where(inArray('amount', [0.1]))
+					.all(),
+			).resolves.toStrictEqual([{ id: 1 }]);
+		});
+	});
+
+	it('uses the bigint storage width for a bigserial column in ordinary batch inserts', async () => {
+		await withFixture(async (orm, client) => {
+			const rows = Array.from({ length: 51 }, (_, index) => ({
+				id: 3_000_000_000 + index,
+				small: 31_000 + index,
+			}));
+			const write = orm.insert('probe_serial').values(rows);
+			expect
+				.soft(write.dump().sql)
+				.toBe(
+					'INSERT INTO probe_serial (id, small) SELECT unnest(CAST($1 AS pg_catalog.int8[])) AS id, unnest(CAST($2 AS pg_catalog.int2[])) AS small',
+				);
+			await write.execute();
+			expect(
+				(
+					await client.query(
+						'SELECT count(*)::int AS count, min(id)::text AS first, max(id)::text AS last, min(small) AS small_first, max(small) AS small_last FROM probe_serial',
+					)
+				).rows,
+			).toStrictEqual([
+				{
+					count: 51,
+					first: '3000000000',
+					last: '3000000050',
+					small_first: 31000,
+					small_last: 31050,
+				},
+			]);
+		});
+	});
+});
+
 describe('known native array parameters (#1338)', () => {
 	// The public row type remains scalar; these tests exercise explicit database array types.
 	const nativeArray = (value: unknown[]): string => value as unknown as string;
@@ -412,7 +1137,7 @@ describe('known native array parameters (#1338)', () => {
 						.where(eq('id', 1))
 						.set({ tags: nativeArray(['red', null]) } as never);
 					expect([write.dump().sql, write.dump().parameters]).toStrictEqual([
-						`UPDATE public.${table} SET tags = CASE WHEN CASE WHEN NOT ((CAST($1 AS "public".${type}[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS "public".${type}[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS "public".${type}[]) ELSE NULL END WHERE ${table}.id = CAST($2 AS int4)`,
+						`UPDATE public.${table} SET tags = CASE WHEN CASE WHEN NOT ((CAST($1 AS "public".${type}[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS "public".${type}[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($1 AS "public".${type}[]) ELSE NULL END WHERE ${table}.id = $2`,
 						[['red', null], 1],
 					]);
 					if (setting === 'off') {
@@ -632,9 +1357,9 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 		},
 	);
 	const anySql =
-		"SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE array_parameter_1338.label = ANY (CAST((SELECT CAST($1 AS text[]) WHERE CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('any: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS text[]))";
+		"SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE array_parameter_1338.label = ANY (COALESCE((WITH bound_array_type AS (SELECT array_parameter_1338.label = ANY ($1)) SELECT $1 WHERE CASE WHEN NOT (($1)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('any: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END), NULL))";
 	const cteSql =
-		"WITH src AS (SELECT t.label AS label FROM unnest(CAST($1 AS text[])) AS t(label) WHERE CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('fromUnnest src: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) SELECT src.* FROM src";
+		"WITH src AS (SELECT t.label AS label FROM (SELECT pg_catalog.unnest(CAST($1 AS text[])) AS label WHERE CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('fromUnnest src: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS t) SELECT src.* FROM src";
 	const setSql =
 		"UPDATE pg_temp.array_parameter_1338 SET tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $1)) SELECT CASE WHEN CASE WHEN NOT (($1)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END) WHERE array_parameter_1338.id = $2";
 	const inSql =
@@ -892,7 +1617,7 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 					.where(any('label', ['a', null]));
 				const source = db
 					.withCte('src')
-					.fromUnnest({ label: ['a', null] })
+					.fromUnnest({ label: ['a', null] }, { label: 'text' })
 					.query((scope) => scope.select('src'));
 				const update = db
 					.withSchema('pg_temp')
@@ -1301,7 +2026,7 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 				model: arraySchema.model,
 			});
 			expect([read.sql, read.parameters]).toStrictEqual([
-				'SELECT array_parameter_1338.* FROM array_parameter_1338 WHERE array_parameter_1338.id = ANY (CAST($1 AS int4[]))',
+				'SELECT array_parameter_1338.* FROM array_parameter_1338 WHERE array_parameter_1338.id = ANY ($1)',
 				[[1, 2]],
 			]);
 			const client = await pool.connect();
@@ -1333,14 +2058,14 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 				[read.sql, [[1, 2]]],
 				[
 					{
-						name: 'dbsp_ps_14ca992d85559ea5d05f874fd6c37b4a',
+						name: 'dbsp_ps_35fc41428c778c2ad2ffc1d4a1ee9c4b',
 						text: read.sql,
 						values: [[1, 2]],
 					},
 				],
 				[
 					{
-						name: 'dbsp_ps_14ca992d85559ea5d05f874fd6c37b4a',
+						name: 'dbsp_ps_35fc41428c778c2ad2ffc1d4a1ee9c4b',
 						text: read.sql,
 						values: [[1, 2]],
 					},
@@ -1444,7 +2169,7 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 				.where(any('label', ['a', 'b']))
 				.orderBy('id');
 			expect([query.dump().sql, query.dump().params]).toStrictEqual([
-				'SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE array_parameter_1338.label = ANY (CAST($1 AS text[])) ORDER BY array_parameter_1338.id ASC',
+				'SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE array_parameter_1338.label = ANY ($1) ORDER BY array_parameter_1338.id ASC',
 				[['a', 'b']],
 			]);
 			const rows: unknown[] = [];
@@ -2077,10 +2802,10 @@ saved | select id, boxes`;
 					);
 				for (const setting of ['off', 'on'] as const) {
 					await client.query(`SET array_nulls = ${setting}`);
-					for (const [index, db] of [
+					for (const db of [
 						declared,
 						introspected as unknown as typeof declared,
-					].entries()) {
+					]) {
 						await client.query(
 							`UPDATE ${scope}.records SET tags = ARRAY['old','saved'], scalar = 'old', native = ARRAY['old','saved'] WHERE id = 1`,
 						);
@@ -2094,7 +2819,7 @@ saved | select id, boxes`;
 								})
 								.dump(),
 						).toMatchObject({
-							sql: `UPDATE ${scope}.records SET tags = $1,scalar = $2 WHERE records.id = ${index === 0 ? '$3' : 'CAST($3 AS int4)'}`,
+							sql: `UPDATE ${scope}.records SET tags = $1,scalar = $2 WHERE records.id = $3`,
 							parameters: [['a', null], ['a', null], 1],
 						});
 						await db
@@ -2532,22 +3257,25 @@ saved | select id, boxes`;
 				const make = (second: string | null) =>
 					scoped
 						.withCte('cells')
-						.fromUnnest({
-							title: ['a', second],
-							meta: [{ nested: null }, { nested: 'ok' }],
-						})
+						.fromUnnest(
+							{
+								title: ['a', second],
+								meta: [{ nested: null }, { nested: 'ok' }],
+							},
+							{ title: 'text', meta: 'jsonb' },
+						)
 						.query((scope) => scope.select('cells'));
 				const guarded = make(null);
 				const jsonOnly = make('b');
 				expect([guarded.dump().sql, guarded.dump().params]).toStrictEqual([
-					"WITH cells AS (SELECT t.title AS title, t.meta AS meta FROM unnest(CAST($1 AS text[]), CAST($2 AS jsonb[])) AS t(title, meta) WHERE CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('fromUnnest cells: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) SELECT cells.* FROM cells",
+					"WITH cells AS (SELECT t.title AS title, t.meta AS meta FROM (SELECT pg_catalog.unnest(CAST($1 AS text[])) AS title, pg_catalog.unnest(CAST($2 AS jsonb[])) AS meta WHERE CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('fromUnnest cells: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS t) SELECT cells.* FROM cells",
 					[
 						['a', null],
 						[{ nested: null }, { nested: 'ok' }],
 					],
 				]);
 				expect([jsonOnly.dump().sql, jsonOnly.dump().params]).toStrictEqual([
-					'WITH cells AS (SELECT t.title AS title, t.meta AS meta FROM unnest(CAST($1 AS text[]), CAST($2 AS jsonb[])) AS t(title, meta)) SELECT cells.* FROM cells',
+					'WITH cells AS (SELECT t.title AS title, t.meta AS meta FROM (SELECT pg_catalog.unnest(CAST($1 AS text[])) AS title, pg_catalog.unnest(CAST($2 AS jsonb[])) AS meta) AS t) SELECT cells.* FROM cells',
 					[
 						['a', 'b'],
 						[{ nested: null }, { nested: 'ok' }],
@@ -2595,7 +3323,10 @@ saved | select id, boxes`;
 				});
 				const query = db
 					.withCte('src')
-					.fromUnnest({ id: [1, 2, 3], label: ['a', null, 'NULL'] })
+					.fromUnnest(
+						{ id: [1, 2, 3], label: ['a', null, 'NULL'] },
+						{ id: 'int4', label: 'text' },
+					)
 					.withIndex('ordinal')
 					.query((scope) => scope.select('src'));
 				const prefixed = db
@@ -2607,18 +3338,21 @@ saved | select id, boxes`;
 							.where(eq('id', 1)),
 					)
 					.withCte('src')
-					.fromUnnest({ id: [1, 2, 3], label: ['a', null, 'NULL'] })
+					.fromUnnest(
+						{ id: [1, 2, 3], label: ['a', null, 'NULL'] },
+						{ id: 'int4', label: 'text' },
+					)
 					.withIndex('ordinal')
 					.query((scope) => scope.select('src'));
 				expect([query.dump().sql, query.dump().params]).toStrictEqual([
-					"WITH src AS (SELECT t.id AS id, t.label AS label, t.ordinality - 1 AS ordinal FROM unnest(CAST($1 AS int4[]), CAST($2 AS text[])) WITH ORDINALITY AS t(id, label, ordinality) WHERE CASE WHEN NOT ((CAST($2 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('fromUnnest src: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($2 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) SELECT src.* FROM src",
+					"WITH src AS (SELECT t.id AS id, t.label AS label, t.ordinality - 1 AS ordinal FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS label, pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS int4[])), pg_catalog.cardinality(CAST($2 AS text[])))) AS ordinality WHERE CASE WHEN NOT ((CAST($2 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('fromUnnest src: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($2 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS t) SELECT src.* FROM src",
 					[
 						[1, 2, 3],
 						['a', null, 'NULL'],
 					],
 				]);
 				expect([prefixed.dump().sql, prefixed.dump().params]).toStrictEqual([
-					"WITH chosen AS (SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE array_parameter_1338.id = $1), src AS (SELECT t.id AS id, t.label AS label, t.ordinality - 1 AS ordinal FROM unnest(CAST($2 AS int4[]), CAST($3 AS text[])) WITH ORDINALITY AS t(id, label, ordinality) WHERE CASE WHEN NOT ((CAST($3 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('fromUnnest src: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($3 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) SELECT src.* FROM src",
+					"WITH chosen AS (SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE array_parameter_1338.id = $1), src AS (SELECT t.id AS id, t.label AS label, t.ordinality - 1 AS ordinal FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id, pg_catalog.unnest(CAST($3 AS text[])) AS label, pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($2 AS int4[])), pg_catalog.cardinality(CAST($3 AS text[])))) AS ordinality WHERE CASE WHEN NOT ((CAST($3 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('fromUnnest src: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($3 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS t) SELECT src.* FROM src",
 					[1, [1, 2, 3], ['a', null, 'NULL']],
 				]);
 				for (const setting of ['on', 'off'] as const) {
@@ -2693,11 +3427,11 @@ saved | select id, boxes`;
 					.orderBy('id');
 				const source = db
 					.withCte('src')
-					.fromUnnest({ label: ['a', null, 'NULL'] })
+					.fromUnnest({ label: ['a', null, 'NULL'] }, { label: 'text' })
 					.query((query) => query.select('src'));
 				const unusedSource = db
 					.withCte('src')
-					.fromUnnest({ label: ['a', null, 'NULL'] })
+					.fromUnnest({ label: ['a', null, 'NULL'] }, { label: 'text' })
 					.query((query) =>
 						query
 							.select('array_parameter_1338')
@@ -2738,7 +3472,7 @@ saved | select id, boxes`;
 					unusedSource.dump().sql,
 					unusedSource.dump().params,
 				]).toStrictEqual([
-					"WITH src AS (SELECT t.label AS label FROM unnest(CAST($1 AS text[])) AS t(label) WHERE CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('fromUnnest src: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE array_parameter_1338.id = $2",
+					"WITH src AS (SELECT t.label AS label FROM (SELECT pg_catalog.unnest(CAST($1 AS text[])) AS label WHERE CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('fromUnnest src: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS t) SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE array_parameter_1338.id = $2",
 					[['a', null, 'NULL'], 1],
 				]);
 				expect(update.dump()).toMatchObject({
@@ -15694,7 +16428,10 @@ src | select inner`.all(),
 		expect(
 			await orm
 				.withCte('u')
-				.fromUnnest({ k: [1, 2], meta: [[1, 2], []] })
+				.fromUnnest(
+					{ k: [1, 2], meta: [[1, 2], []] },
+					{ k: 'int4', meta: 'jsonb' },
+				)
 				.query(orm.select('u' as 'posts').columns(['k', 'meta'] as never))
 				.all(),
 		).toEqual([
@@ -16094,17 +16831,17 @@ copied | select id`;
 				sourceType: 'text',
 				shadowedType: 'pg_catalog.uuid',
 				value: 'a label',
-				expectedCast: 'text[]',
+				operand: '$1',
 			},
 			{
 				sourceType: 'pg_catalog.uuid',
 				shadowedType: 'text',
 				value: key1,
-				expectedCast: 'pg_catalog.uuid[]',
+				operand: 'CAST($1 AS pg_catalog.uuid[])',
 			},
 		])(
 			'uses the projected comparison type $sourceType from final recursive scope',
-			async ({ sourceType, shadowedType, value, expectedCast }) => {
+			async ({ sourceType, shadowedType, value, operand }) => {
 				await fixture.query(`
 				CREATE TEMP TABLE seed (id int4, key ${sourceType});
 				CREATE TEMP TABLE picked (id int4, key ${shadowedType});
@@ -16166,7 +16903,7 @@ copied | select id`;
 				expect
 					.soft([compiled.sql, compiled.parameters])
 					.toStrictEqual([
-						`WITH RECURSIVE __dbsp_write_source_1 AS (SELECT picked.id, picked.key FROM picked), picked AS (SELECT seed.id, seed.key FROM seed), logged AS (INSERT INTO audit (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($1 AS ${expectedCast})) RETURNING audit.id AS id), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk) SELECT logged.id FROM logged`,
+						`WITH RECURSIVE __dbsp_write_source_1 AS (SELECT picked.id, picked.key FROM picked), picked AS (SELECT seed.id, seed.key FROM seed), logged AS (INSERT INTO audit (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (${operand}) RETURNING audit.id AS id), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk) SELECT logged.id FROM logged`,
 						[[value]],
 					]);
 				await adapter.execute(compiled);
@@ -16241,7 +16978,7 @@ copied | select id`;
 			expect
 				.soft([compiled.sql, compiled.parameters])
 				.toStrictEqual([
-					'WITH RECURSIVE __dbsp_write_source_1 AS (SELECT author_cte.id, author_cte.email FROM author_cte), written AS (INSERT INTO audit (id, email) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.email AS email FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.email = ANY (CAST($1 AS text[])) RETURNING audit.id AS id), walk AS (SELECT users.id FROM users UNION SELECT walk.id FROM walk), author_cte AS (SELECT users_inner_0.* FROM users AS users_inner_0) SELECT posts.* FROM posts LEFT JOIN author_cte AS author_ref_0 ON posts.uid = author_ref_0.id',
+					'WITH RECURSIVE __dbsp_write_source_1 AS (SELECT author_cte.id, author_cte.email FROM author_cte), written AS (INSERT INTO audit (id, email) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.email AS email FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.email = ANY ($1) RETURNING audit.id AS id), walk AS (SELECT users.id FROM users UNION SELECT walk.id FROM walk), author_cte AS (SELECT users_inner_0.* FROM users AS users_inner_0) SELECT posts.* FROM posts LEFT JOIN author_cte AS author_ref_0 ON posts.uid = author_ref_0.id',
 					[['a@x']],
 				]);
 			await adapter.execute(compiled);
@@ -16574,7 +17311,7 @@ insert into narrow from written | select id`.all(),
 				const nativeCopy =
 					'WITH __dbsp_write_source_1 AS (SELECT items.id, items.key FROM type1214.items) INSERT INTO type1214.dest (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1';
 				const domainCopy =
-					'WITH __dbsp_write_source_1 AS (SELECT domain_src.id, domain_src.key FROM type1214.domain_src) INSERT INTO type1214.domain_dest (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($1 AS text[]))';
+					'WITH __dbsp_write_source_1 AS (SELECT domain_src.id, domain_src.key FROM type1214.domain_src) INSERT INTO type1214.domain_dest (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY ($1)';
 				const cases = [
 					{
 						label: 'scalar',
@@ -16618,7 +17355,7 @@ insert into dest from picked where key = ANY(${[]})`.dump(),
 					{
 						label: 'UUID-shaped text',
 						table: 'labels_dest',
-						sql: 'WITH __dbsp_write_source_1 AS (SELECT labels_src.id, labels_src.key FROM type1214.labels_src) INSERT INTO type1214.labels_dest (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($1 AS text[]))',
+						sql: 'WITH __dbsp_write_source_1 AS (SELECT labels_src.id, labels_src.key FROM type1214.labels_src) INSERT INTO type1214.labels_dest (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY ($1)',
 						parameters: [[key1]],
 						rows: [{ id: 1, key: key1 }],
 						dump: declared.nql`labels_src | select id, key | bind picked
@@ -16643,11 +17380,12 @@ insert into domain_dest from picked where key = ANY(${['label']})`.dump(),
 insert into domain_dest from picked where key = ANY(${[key1]})`.dump(),
 					},
 					{
-						label: 'ambiguous domain preserves integer array width',
+						label: 'natively inferred smallint rejects an out-of-range element',
 						table: 'small_dest',
-						sql: 'WITH __dbsp_write_source_1 AS (SELECT small_src.id, small_src.key FROM type1214.small_src) INSERT INTO type1214.small_dest (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($1 AS int4[]))',
+						sql: 'WITH __dbsp_write_source_1 AS (SELECT small_src.id, small_src.key FROM type1214.small_src) INSERT INTO type1214.small_dest (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY ($1)',
 						parameters: [[1, 40000]],
-						rows: [{ id: 1, key: 1 }],
+						rows: [],
+						error: '22003',
 						dump: declared.nql`small_src | select id, key | bind picked
 insert into small_dest from picked where key = ANY(${[1, 40000]})`.dump(),
 					},
@@ -16683,9 +17421,9 @@ insert into small_dest from picked where key = ANY(${[1, 40000]})`.dump(),
 insert into dest from picked where key = ANY(${[key1]})`.dump(),
 					},
 					{
-						label: 'source read and independent relations keep their casts',
+						label: 'only the proved UUID write predicate has a cast',
 						table: 'dest',
-						sql: 'WITH __dbsp_write_source_1 AS (SELECT items.id, items.key FROM type1214.items WHERE items.key = ANY (CAST($1 AS uuid[]))) INSERT INTO type1214.dest (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($2 AS pg_catalog.uuid[])) AND __dbsp_write_source_1.id = ANY (SELECT other_subq_0.id FROM type1214.other AS other_subq_0 WHERE other_subq_0.key = ANY (CAST($3 AS uuid[]))) AND __dbsp_write_source_1.id = ANY (SELECT labels_src_subq_1.id FROM type1214.labels_src AS labels_src_subq_1 WHERE labels_src_subq_1.key = ANY (CAST($4 AS text[])))',
+						sql: 'WITH __dbsp_write_source_1 AS (SELECT items.id, items.key FROM type1214.items WHERE items.key = ANY ($1)) INSERT INTO type1214.dest (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($2 AS pg_catalog.uuid[])) AND __dbsp_write_source_1.id = ANY (SELECT other_subq_0.id FROM type1214.other AS other_subq_0 WHERE other_subq_0.key = ANY ($3)) AND __dbsp_write_source_1.id = ANY (SELECT labels_src_subq_1.id FROM type1214.labels_src AS labels_src_subq_1 WHERE labels_src_subq_1.key = ANY ($4))',
 						parameters: [[key1], [key1], [key1], [key1]],
 						rows: [{ id: 1, key: key1 }],
 						dump: introspected.nql`items | where key = ANY(${[key1]}) | select id, key | bind picked
@@ -16708,14 +17446,16 @@ insert into dest from picked where key = ANY(${[key1]}) and id in (other | where
 						await fixture.query('INSERT INTO type1214.dest VALUES (1, $1)', [
 							key2,
 						]);
-					await expect
-						.soft(
-							entry.conflict
-								? adapter.execute(entry.dump)
-								: fixture.query(entry.dump.sql, [...entry.dump.parameters]),
-							entry.label,
-						)
-						.resolves.toBeDefined();
+					const execute = entry.conflict
+						? adapter.execute(entry.dump)
+						: fixture.query(entry.dump.sql, [...entry.dump.parameters]);
+					if (entry.error) {
+						await expect
+							.soft(execute, entry.label)
+							.rejects.toMatchObject({ code: entry.error });
+					} else {
+						await expect.soft(execute, entry.label).resolves.toBeDefined();
+					}
 					expect
 						.soft(
 							(
@@ -16794,7 +17534,7 @@ copied | select id`,
 			).toStrictEqual([{ id: 1, key: key1 }]);
 		});
 
-		it('types a UUID output forwarded by the recursive step from its anchor', async () => {
+		it('types a guarded nullable UUID bind forwarded by a recursive step (#1401)', async () => {
 			await fixture.query(
 				'CREATE TEMP TABLE audit (id int4, key text); CREATE TEMP TABLE walk (id int4, key text)',
 			);
@@ -16827,7 +17567,7 @@ copied | select id`,
 							table: 'audit',
 							source: 'observed',
 							sourceQuery: observed,
-							where: any('key', [key1]),
+							where: any('key', [key1, null]),
 							returning: ['id'],
 						},
 					],
@@ -16849,13 +17589,30 @@ copied | select id`,
 			expect
 				.soft([compiled.sql, compiled.parameters])
 				.toStrictEqual([
-					'WITH RECURSIVE __dbsp_write_source_1 AS (SELECT walk.id, walk.key FROM walk), written AS (INSERT INTO audit (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($1 AS pg_catalog.uuid[])) RETURNING audit.id AS id), walk AS (SELECT posts.id, posts.key FROM posts UNION SELECT walk.id, walk.key FROM walk) SELECT written.id FROM written',
-					[[key1]],
+					"WITH RECURSIVE __dbsp_write_source_1 AS (SELECT walk.id, walk.key FROM walk), written AS (INSERT INTO audit (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST((SELECT CAST($1 AS pg_catalog.uuid[]) WHERE CASE WHEN NOT ((CAST($1 AS pg_catalog.uuid[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('any: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS pg_catalog.uuid[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS pg_catalog.uuid[])) RETURNING audit.id AS id), walk AS (SELECT posts.id, posts.key FROM posts UNION SELECT walk.id, walk.key FROM walk) SELECT written.id FROM written",
+					[[key1, null]],
 				]);
-			await adapter.execute(compiled);
-			expect(
-				(await fixture.query('SELECT id, key FROM audit')).rows,
-			).toStrictEqual([{ id: 1, key: key1 }]);
+			const client = await fixture.connect();
+			try {
+				await client.query('SET array_nulls = on');
+				await client.query(compiled.sql, [...compiled.parameters]);
+				expect
+					.soft((await client.query('SELECT id, key FROM audit')).rows)
+					.toStrictEqual([{ id: 1, key: key1 }]);
+				await client.query('TRUNCATE audit; SET array_nulls = off');
+				await expect
+					.soft(client.query(compiled.sql, [...compiled.parameters]))
+					.rejects.toMatchObject({ code: '22P02' });
+				expect(
+					(await client.query('SELECT id, key FROM audit')).rows,
+				).toStrictEqual([]);
+			} finally {
+				try {
+					await client.query('RESET array_nulls');
+				} finally {
+					client.release();
+				}
+			}
 		});
 
 		describe.each([
@@ -16879,8 +17636,7 @@ copied | select id`,
 				upsert: true,
 			},
 			{
-				label:
-					'keeps the historical comparison when the permuted UUID lacks catalog identity',
+				label: 'lets PostgreSQL infer the permuted UUID without catalog proof',
 				anchor: ['id', 'key', 'alt'],
 				step: ['id', 'alt', 'key'],
 				terms:
@@ -16890,7 +17646,7 @@ copied | select id`,
 				ambiguousAlt: true,
 			},
 			{
-				label: 'keeps the historical comparison with an anchor wildcard',
+				label: 'lets PostgreSQL infer the UUID with an anchor wildcard',
 				anchor: ['*'],
 				step: ['id', 'key', 'alt'],
 				terms:
@@ -16899,7 +17655,7 @@ copied | select id`,
 				expectedKey: key1,
 			},
 			{
-				label: 'keeps the historical comparison with a recursive step wildcard',
+				label: 'lets PostgreSQL infer the UUID with a recursive step wildcard',
 				anchor: ['id', 'key', 'alt'],
 				step: ['*'],
 				terms:
@@ -16922,7 +17678,6 @@ copied | select id`,
 					select: { type: 'fields', fields },
 				});
 				const observed = read('walk', ['id', 'key']);
-				const value = legacy ? `urn:uuid:${expectedKey}` : expectedKey;
 				const renamedStep: QueryIntent = {
 					type: 'select',
 					from: 'walk',
@@ -16950,7 +17705,7 @@ copied | select id`,
 								table: 'audit',
 								source: 'observed',
 								sourceQuery: observed,
-								where: any('key', [value]),
+								where: any('key', [expectedKey]),
 								returning: ['id'],
 							},
 						],
@@ -16974,10 +17729,10 @@ copied | select id`,
 					const conflict = upsert
 						? ' ON CONFLICT (id) DO UPDATE SET key = excluded.key'
 						: '';
-					const cast = legacy ? 'text[]' : 'pg_catalog.uuid[]';
+					const operand = legacy ? '$1' : 'CAST($1 AS pg_catalog.uuid[])';
 					expect([compiled.sql, compiled.parameters]).toStrictEqual([
-						`WITH RECURSIVE __dbsp_write_source_1 AS (SELECT walk.id, walk.key FROM walk), written AS (INSERT INTO audit (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($1 AS ${cast}))${conflict} RETURNING audit.id AS id), walk AS (${terms}) SELECT written.id FROM written`,
-						[[value]],
+						`WITH RECURSIVE __dbsp_write_source_1 AS (SELECT walk.id, walk.key FROM walk), written AS (INSERT INTO audit (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (${operand})${conflict} RETURNING audit.id AS id), walk AS (${terms}) SELECT written.id FROM written`,
+						[[expectedKey]],
 					]);
 				});
 
@@ -16995,37 +17750,10 @@ copied | select id`,
 						await fixture.query('INSERT INTO audit VALUES (1, $1)', [key9]);
 					}
 					const compiled = createPgAdapter(fixture, { model }).compile(bundle);
-					// The application operator accepts the URN with the historical cast.
-					const client = await fixture.connect();
-					try {
-						if (legacy) {
-							await client.query(`
-						CREATE SCHEMA nql_recursive_uuid_policy;
-						CREATE FUNCTION nql_recursive_uuid_policy.uuid_eq_urn(pg_catalog.uuid, pg_catalog.text) RETURNS boolean
-							LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT 'urn:uuid:' || $1::pg_catalog.text = $2 $$;
-						CREATE OPERATOR nql_recursive_uuid_policy.=
-							(LEFTARG = pg_catalog.uuid, RIGHTARG = pg_catalog.text, FUNCTION = nql_recursive_uuid_policy.uuid_eq_urn);
-						SET search_path TO nql_recursive_uuid_policy, pg_catalog
-					`);
-						}
-						await expect
-							.soft(client.query(compiled.sql, [...compiled.parameters]))
-							.resolves.toBeDefined();
-						expect(
-							(await client.query('SELECT id, key FROM audit ORDER BY id'))
-								.rows,
-						).toStrictEqual([{ id: 1, key: expectedKey }]);
-					} finally {
-						try {
-							if (legacy) {
-								await client.query(
-									'RESET search_path; DROP SCHEMA IF EXISTS nql_recursive_uuid_policy CASCADE',
-								);
-							}
-						} finally {
-							client.release();
-						}
-					}
+					await fixture.query(compiled.sql, [...compiled.parameters]);
+					expect(
+						(await fixture.query('SELECT id, key FROM audit ORDER BY id')).rows,
+					).toStrictEqual([{ id: 1, key: expectedKey }]);
 				});
 			},
 		);
@@ -17123,7 +17851,7 @@ copied | select id`,
 			expect
 				.soft([compiled.sql, compiled.parameters])
 				.toStrictEqual([
-					'WITH RECURSIVE __dbsp_write_source_1 AS (SELECT walk.id, walk.key, walk.label FROM walk), native_written AS (INSERT INTO audit (id, key, label) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key, __dbsp_write_source_1.label AS label FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($1 AS pg_catalog.uuid[])) AND __dbsp_write_source_1.label = ANY (CAST($2 AS text[])) RETURNING audit.id AS id), __dbsp_write_source_2 AS (SELECT other_walk.id, other_walk.key FROM other_walk), text_written AS (INSERT INTO word_audit (id, key) SELECT __dbsp_write_source_2.id AS id, __dbsp_write_source_2.key AS key FROM __dbsp_write_source_2 WHERE __dbsp_write_source_2.key = ANY (CAST($3 AS text[])) RETURNING word_audit.id AS id), walk AS (SELECT seed.id, seed.key, seed.label FROM seed UNION SELECT walk.id, walk.key, walk.label FROM walk), other_walk AS (SELECT words.id, words.key FROM words) SELECT text_written.id FROM text_written',
+					'WITH RECURSIVE __dbsp_write_source_1 AS (SELECT walk.id, walk.key, walk.label FROM walk), native_written AS (INSERT INTO audit (id, key, label) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key, __dbsp_write_source_1.label AS label FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($1 AS pg_catalog.uuid[])) AND __dbsp_write_source_1.label = ANY ($2) RETURNING audit.id AS id), __dbsp_write_source_2 AS (SELECT other_walk.id, other_walk.key FROM other_walk), text_written AS (INSERT INTO word_audit (id, key) SELECT __dbsp_write_source_2.id AS id, __dbsp_write_source_2.key AS key FROM __dbsp_write_source_2 WHERE __dbsp_write_source_2.key = ANY ($3) RETURNING word_audit.id AS id), walk AS (SELECT seed.id, seed.key, seed.label FROM seed UNION SELECT walk.id, walk.key, walk.label FROM walk), other_walk AS (SELECT words.id, words.key FROM words) SELECT text_written.id FROM text_written',
 					[[key1], ['selected'], ['word']],
 				]);
 			await adapter.execute(compiled);
@@ -19054,7 +19782,7 @@ insert into archivedItems from narrow where id in (archived_items | select id)`;
 			}));
 	});
 
-	it('nql: types native UUID lists and preserves the snapshot-domain comparison', async () => {
+	it('nql: types proven UUID lists and infers snapshot comparison types', async () => {
 		const pool = new Pool({
 			connectionString: process.env.DATABASE_URL,
 			max: 1,
@@ -19135,11 +19863,11 @@ insert into destination from picked where key = ANY(${[urn]}) | select id`;
 			expect
 				.soft([legacyDump.sql, legacyDump.parameters])
 				.toStrictEqual([
-					'WITH __dbsp_write_source_1 AS (SELECT items.id, items.key FROM nql_write_uuid_data.items) INSERT INTO nql_write_uuid_data.destination (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($1 AS text[])) RETURNING destination.id AS id',
+					'WITH __dbsp_write_source_1 AS (SELECT items.id, items.key FROM nql_write_uuid_data.items) INSERT INTO nql_write_uuid_data.destination (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY ($1) RETURNING destination.id AS id',
 					[[urn]],
 				]);
-			await expect.soft(legacy.all()).resolves.toStrictEqual([{ id: 1 }]);
-			expect.soft(await destination()).toStrictEqual([{ id: 1, key: uuid }]);
+			await expect.soft(legacy.all()).rejects.toMatchObject({ code: '22P02' });
+			expect.soft(await destination()).toStrictEqual([]);
 
 			await pool.query('TRUNCATE nql_write_uuid_data.destination');
 			await pool.query('SET search_path TO nql_write_uuid_policy, pg_catalog');
@@ -19216,7 +19944,7 @@ insert into destination from picked where not (key = ANY(${[null]})) | select id
 							type: 'insert_from',
 							table: 'positional',
 							source: 'picked',
-							where: any('key', [urn]),
+							where: any('key', [uuid]),
 							returning: ['id'],
 						},
 					],
@@ -19236,8 +19964,8 @@ insert into destination from picked where not (key = ANY(${[null]})) | select id
 			expect
 				.soft([copied.sql, copied.parameters])
 				.toStrictEqual([
-					'WITH __dbsp_write_source_1 AS (SELECT items.id, items.key FROM nql_write_uuid_data.items), copied AS (INSERT INTO nql_write_uuid_data.positional SELECT * FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($1 AS text[])) RETURNING positional.id AS id) INSERT INTO nql_write_uuid_data.destination (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1',
-					[[urn]],
+					'WITH __dbsp_write_source_1 AS (SELECT items.id, items.key FROM nql_write_uuid_data.items), copied AS (INSERT INTO nql_write_uuid_data.positional SELECT * FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY ($1) RETURNING positional.id AS id) INSERT INTO nql_write_uuid_data.destination (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1',
+					[[uuid]],
 				]);
 			await adapter.execute(copied);
 			expect.soft(await destination()).toStrictEqual([{ id: 1, key: uuid }]);
@@ -19268,7 +19996,7 @@ insert into domain_out from picked where key = ANY(${[uuid]})`;
 			expect
 				.soft([domainDump.sql, domainDump.parameters])
 				.toStrictEqual([
-					'WITH __dbsp_write_source_1 AS (SELECT domain_in.id, domain_in.key FROM nql_write_uuid_data.domain_in) INSERT INTO nql_write_uuid_data.domain_out (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($1 AS text[]))',
+					'WITH __dbsp_write_source_1 AS (SELECT domain_in.id, domain_in.key FROM nql_write_uuid_data.domain_in) INSERT INTO nql_write_uuid_data.domain_out (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY ($1)',
 					[[uuid]],
 				]);
 			await domainCopy.run();
@@ -19322,7 +20050,7 @@ insert into snapshot_out from r where key = ANY(${[uuid]})`.dump();
 			if (!('parameters' in preview))
 				throw new Error('Expected a mutation dump');
 			expect([preview.sql, preview.parameters]).toStrictEqual([
-				'WITH __dbsp_write_source_1(id, key) AS (SELECT NULL::int4 AS id, NULL::uuid AS key WHERE false) INSERT INTO nql_write_uuid_data.snapshot_out (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($1 AS text[]))',
+				'WITH __dbsp_write_source_1(id, key) AS (SELECT NULL::int4 AS id, NULL::uuid AS key WHERE false) INSERT INTO nql_write_uuid_data.snapshot_out (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY ($1)',
 				[[uuid]],
 			]);
 			const client = await pool.connect();
@@ -19348,7 +20076,7 @@ insert into destination from snapshot where key = ANY(${[uuid]}) | select id`;
 update items set key = ${previous} where id = 1 | select id | bind updated
 insert into snapshot_out from snapshot where key = ANY(${[uuid]}) | select id`,
 						capture:
-							'WITH __dbsp_write_source_1(id, key) AS (SELECT NULL::int4 AS id, NULL::uuid AS key WHERE false UNION ALL VALUES (CAST($1 AS int4), CAST($2 AS uuid))) INSERT INTO nql_write_uuid_data.snapshot_out (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($3 AS text[])) RETURNING snapshot_out.id AS id',
+							'WITH __dbsp_write_source_1(id, key) AS (SELECT NULL::int4 AS id, NULL::uuid AS key WHERE false UNION ALL VALUES (CAST($1 AS int4), CAST($2 AS uuid))) INSERT INTO nql_write_uuid_data.snapshot_out (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY ($3) RETURNING snapshot_out.id AS id',
 						table: 'snapshot_out',
 						row: { id: 1, key: uuid },
 					},
@@ -19358,7 +20086,7 @@ update items set key = ${previous} where id = 1 | select id | bind updated
 snapshot | select id, key as forwarded_key | bind forwarded
 insert into forwarded_text from forwarded where forwarded_key = ANY(${[uuid]}) | select id`,
 						capture:
-							'WITH snapshot(id, key) AS (SELECT NULL::int4 AS id, NULL::uuid AS key WHERE false UNION ALL VALUES (CAST($1 AS int4), CAST($2 AS uuid))), __dbsp_write_source_1 AS (SELECT snapshot.id, snapshot.key AS forwarded_key FROM snapshot) INSERT INTO nql_write_uuid_data.forwarded_text (id, forwarded_key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.forwarded_key AS forwarded_key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.forwarded_key = ANY (CAST($3 AS text[])) RETURNING forwarded_text.id AS id',
+							'WITH snapshot(id, key) AS (SELECT NULL::int4 AS id, NULL::uuid AS key WHERE false UNION ALL VALUES (CAST($1 AS int4), CAST($2 AS uuid))), __dbsp_write_source_1 AS (SELECT snapshot.id, snapshot.key AS forwarded_key FROM snapshot) INSERT INTO nql_write_uuid_data.forwarded_text (id, forwarded_key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.forwarded_key AS forwarded_key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.forwarded_key = ANY ($3) RETURNING forwarded_text.id AS id',
 						table: 'forwarded_text',
 						row: { id: 1, forwarded_key: uuid },
 					},
@@ -19376,14 +20104,9 @@ insert into forwarded_text from forwarded where forwarded_key = ANY(${[uuid]}) |
 							[uuid],
 						);
 						sent.mockClear();
-						if (shadowed)
-							await expect
-								.soft(entry.write.all())
-								.resolves.toStrictEqual([{ id: 1 }]);
-						else
-							await expect
-								.soft(entry.write.all())
-								.rejects.toMatchObject({ code: '42883' });
+						await expect
+							.soft(entry.write.all())
+							.resolves.toStrictEqual([{ id: 1 }]);
 						expect
 							.soft(sent)
 							.toHaveBeenCalledWith(entry.capture, [1, uuid, [uuid]]);
@@ -19395,7 +20118,7 @@ insert into forwarded_text from forwarded where forwarded_key = ANY(${[uuid]}) |
 									)
 								).rows,
 							)
-							.toStrictEqual(shadowed ? [entry.row] : []);
+							.toStrictEqual([entry.row]);
 						expect
 							.soft(
 								(
@@ -19404,7 +20127,7 @@ insert into forwarded_text from forwarded where forwarded_key = ANY(${[uuid]}) |
 									)
 								).rows,
 							)
-							.toStrictEqual([{ key: shadowed ? previous : uuid }]);
+							.toStrictEqual([{ key: previous }]);
 					}
 				}
 			} finally {
@@ -21175,7 +21898,10 @@ describe('from(): a CTE source (#1212)', () => {
 			}) as any;
 			const upsert = orm
 				.withCte('posts')
-				.fromUnnest({ id: [1, 2], score: [2, 3], title: ['a', 'b'] })
+				.fromUnnest(
+					{ id: [1, 2], score: [2, 3], title: ['a', 'b'] },
+					{ id: 'int4', score: 'int4', title: 'text' },
+				)
 				.query((db: any) =>
 					db
 						.upsert('archive')
@@ -21184,7 +21910,7 @@ describe('from(): a CTE source (#1212)', () => {
 						.doUpdate({ score: 9 }, rawExists(subquery('posts').select('id'))),
 				);
 			expect(upsert.dump().sql).toBe(
-				'INSERT INTO archive (id, score, title) WITH posts AS (SELECT t.id AS id, t.score AS score, t.title AS title FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[]), CAST($3 AS text[])) AS t(id, score, title)) SELECT posts.id, posts.score, posts.title FROM posts ON CONFLICT (id) DO UPDATE SET score = $4 WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq)',
+				'INSERT INTO archive (id, score, title) WITH posts AS (SELECT t.id AS id, t.score AS score, t.title AS title FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score, pg_catalog.unnest(CAST($3 AS text[])) AS title) AS t) SELECT posts.id, posts.score, posts.title FROM posts ON CONFLICT (id) DO UPDATE SET score = $4 WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq)',
 			);
 			await upsert.execute();
 		} finally {

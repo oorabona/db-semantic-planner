@@ -1099,29 +1099,37 @@ describe('CteBuilder — error branches', () => {
 	it('should throw InvalidOperationError when fromUnnest receives arrays of unequal length', () => {
 		const builder = new CteBuilder('my_cte');
 		expect(() =>
-			builder.fromUnnest({
-				id: [1, 2, 3],
-				name: ['a', 'b'], // shorter
-			}),
+			builder.fromUnnest(
+				{
+					id: [1, 2, 3],
+					name: ['a', 'b'], // shorter
+				},
+				{ id: 'int4', name: 'text' },
+			),
 		).toThrow(InvalidOperationError);
 		expect(() =>
-			builder.fromUnnest({
-				id: [1, 2, 3],
-				name: ['a', 'b'],
-			}),
+			builder.fromUnnest(
+				{
+					id: [1, 2, 3],
+					name: ['a', 'b'],
+				},
+				{ id: 'int4', name: 'text' },
+			),
 		).toThrow('Array length mismatch');
 	});
 
 	it('should not throw when fromUnnest receives a single column (length check skipped)', () => {
 		const builder = new CteBuilder('my_cte');
-		expect(() => builder.fromUnnest({ id: [1, 2, 3] })).not.toThrow();
+		expect(() =>
+			builder.fromUnnest({ id: [1, 2, 3] }, { id: 'int4' }),
+		).not.toThrow();
 	});
 
 	it('should include indexColumn in CTE intent when withIndex is called', () => {
 		const adapter = createMockAdapter();
 		const orm = createOrm({ schema: testSchema, adapter });
 		const builder = new CteBuilder('my_cte')
-			.fromUnnest({ id: [1, 2] })
+			.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 			.withIndex('idx');
 		const cteQueryBuilder = builder.query(orm.select('users'));
 		const intent = cteQueryBuilder.buildIntent();
@@ -1131,7 +1139,10 @@ describe('CteBuilder — error branches', () => {
 	it('should omit indexColumn from CTE intent when withIndex is not called', () => {
 		const adapter = createMockAdapter();
 		const orm = createOrm({ schema: testSchema, adapter });
-		const builder = new CteBuilder('my_cte').fromUnnest({ id: [1, 2] });
+		const builder = new CteBuilder('my_cte').fromUnnest(
+			{ id: [1, 2] },
+			{ id: 'int4' },
+		);
 		const cteQueryBuilder = builder.query(orm.select('users'));
 		const intent = cteQueryBuilder.buildIntent();
 		expect(firstCteRecord(intent).indexColumn).toBeUndefined();
@@ -1140,7 +1151,10 @@ describe('CteBuilder — error branches', () => {
 	it('should include correct CTE name in the intent', () => {
 		const adapter = createMockAdapter();
 		const orm = createOrm({ schema: testSchema, adapter });
-		const builder = new CteBuilder('batch_data').fromUnnest({ id: [1] });
+		const builder = new CteBuilder('batch_data').fromUnnest(
+			{ id: [1] },
+			{ id: 'int4' },
+		);
 		const cteQueryBuilder = builder.query(orm.select('users'));
 		const intent = cteQueryBuilder.buildIntent();
 		expect(firstCteRecord(intent).name).toBe('batch_data');

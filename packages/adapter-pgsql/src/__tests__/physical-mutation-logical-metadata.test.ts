@@ -16,7 +16,7 @@ describe('mutation logical metadata with physical identifiers', () => {
 	});
 	const eventId = '00000000-0000-0000-0000-000000000001';
 
-	it('uses declared UUID types for every mutation configuration carrying columns', () => {
+	it('uses a declared UUID type for array transport and context for scalar assignments', () => {
 		const cases = [
 			[
 				'insert values',
@@ -78,15 +78,15 @@ describe('mutation logical metadata with physical identifiers', () => {
 
 		for (const [name, result] of cases) {
 			const sql = typeof result === 'string' ? result : result.sql;
-			const cast =
-				name === 'insert values' || name === 'scalar update'
-					? 'CAST($1 AS daterange)'
-					: name === 'batch scalar set'
-						? 'CAST($2 AS daterange)'
-						: name === 'unnest update'
-							? 'CAST($1 AS uuid[])'
+			const fragment =
+				name === 'insert values'
+					? '(event_range) VALUES ($1)'
+					: name === 'scalar update'
+						? 'SET event_range = $1'
+						: name === 'batch scalar set'
+							? 'event_range = $2'
 							: 'CAST($1 AS uuid[])';
-			expect(sql, name).toContain(cast);
+			expect(sql, name).toContain(fragment);
 		}
 	});
 });

@@ -22,7 +22,12 @@ export type OutputSource =
 			readonly column: string;
 			readonly js?: ColumnJsReadType;
 	  }
-	| { readonly kind: 'expression'; readonly reason: string }
+	| {
+			readonly kind: 'expression';
+			readonly reason: string;
+			/** Exact PostgreSQL element type of a declared column-array source. */
+			readonly declaredType?: string;
+	  }
 	| { readonly kind: 'ambiguous'; readonly reason: string }
 	| { readonly kind: 'unresolved'; readonly reason: string };
 

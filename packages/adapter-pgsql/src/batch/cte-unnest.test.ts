@@ -61,15 +61,18 @@ function makeOrm() {
 // ---------------------------------------------------------------------------
 // SC-14: CTE with unnest + WITH ORDINALITY index
 // ---------------------------------------------------------------------------
-describe('SC-14: CTE with unnest + WITH ORDINALITY index', () => {
-	it('generates WITH clause with ORDINALITY', () => {
+describe('SC-14: CTE with unnest and an index', () => {
+	it('generates a zero-based ordinal from the typed arrays', () => {
 		const orm = makeOrm();
 		const result = orm
 			.withCte('lookups')
-			.fromUnnest({
-				parent_file_id: [1, 2, 3],
-				parent_name: ['Foo', 'Bar', 'Baz'],
-			})
+			.fromUnnest(
+				{
+					parent_file_id: [1, 2, 3],
+					parent_name: ['Foo', 'Bar', 'Baz'],
+				},
+				{ parent_file_id: 'int4', parent_name: 'text' },
+			)
 			.withIndex('idx')
 			.query(orm.select('symbols'))
 			.dump();
@@ -77,7 +80,7 @@ describe('SC-14: CTE with unnest + WITH ORDINALITY index', () => {
 		expect(result.sql).toContain('WITH');
 		expect(result.sql).toContain('lookups');
 		expect(result.sql).toContain('unnest');
-		expect(result.sql).toContain('ORDINALITY');
+		expect(result.sql).toContain('pg_catalog.generate_series');
 		expect(result.sql).toContain('idx');
 	});
 
@@ -85,10 +88,13 @@ describe('SC-14: CTE with unnest + WITH ORDINALITY index', () => {
 		const orm = makeOrm();
 		const result = orm
 			.withCte('lookups')
-			.fromUnnest({
-				parent_file_id: [1, 2, 3],
-				parent_name: ['Foo', 'Bar', 'Baz'],
-			})
+			.fromUnnest(
+				{
+					parent_file_id: [1, 2, 3],
+					parent_name: ['Foo', 'Bar', 'Baz'],
+				},
+				{ parent_file_id: 'int4', parent_name: 'text' },
+			)
 			.withIndex('idx')
 			.query(orm.select('symbols'))
 			.dump();
@@ -101,10 +107,13 @@ describe('SC-14: CTE with unnest + WITH ORDINALITY index', () => {
 		const orm = makeOrm();
 		const result = orm
 			.withCte('lookups')
-			.fromUnnest({
-				parent_file_id: [1, 2, 3],
-				parent_name: ['Foo', 'Bar', 'Baz'],
-			})
+			.fromUnnest(
+				{
+					parent_file_id: [1, 2, 3],
+					parent_name: ['Foo', 'Bar', 'Baz'],
+				},
+				{ parent_file_id: 'int4', parent_name: 'text' },
+			)
 			.withIndex('idx')
 			.query(orm.select('symbols'))
 			.dump();
@@ -119,7 +128,10 @@ describe('SC-14: CTE with unnest + WITH ORDINALITY index', () => {
 		const literalShaped = { kind: 'literal', value: 'x' };
 		const result = orm
 			.withCte('lookups')
-			.fromUnnest({ payload: [paramShaped, literalShaped] })
+			.fromUnnest(
+				{ payload: [paramShaped, literalShaped] },
+				{ payload: 'jsonb' },
+			)
 			.query(orm.select('symbols'))
 			.dump();
 
@@ -131,7 +143,7 @@ describe('SC-14: CTE with unnest + WITH ORDINALITY index', () => {
 		const orm = makeOrm();
 		const result = orm
 			.withCte('lookups')
-			.fromUnnest({ id: [10, 20] })
+			.fromUnnest({ id: [10, 20] }, { id: 'int4' })
 			.withIndex('idx')
 			.query(orm.select('symbols'))
 			.dump();
@@ -164,6 +176,7 @@ describe('SC-14c: an unnest CTE after a parameterised CTE (ADR 0012)', () => {
 						kind: 'unnestCte',
 						name: 'lookups',
 						columns: { callee_id: [1, 2] },
+						types: { callee_id: 'int4' },
 					},
 				],
 				query: orm
@@ -179,7 +192,7 @@ describe('SC-14c: an unnest CTE after a parameterised CTE (ADR 0012)', () => {
 		);
 
 		expect(compiled.sql).toBe(
-			"WITH active_symbols AS (SELECT symbols.* FROM symbols WHERE symbols.active = $1), lookups AS (SELECT t.callee_id AS callee_id FROM unnest(CAST($2 AS int4[])) AS t(callee_id)) SELECT calls.id, concat('Price: $1', kind) AS label FROM calls WHERE calls.kind = $3",
+			"WITH active_symbols AS (SELECT symbols.* FROM symbols WHERE symbols.active = $1), lookups AS (SELECT t.callee_id AS callee_id FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS callee_id) AS t) SELECT calls.id, concat('Price: $1', kind) AS label FROM calls WHERE calls.kind = $3",
 		);
 		expect(compiled.parameters).toEqual([true, [1, 2], 'call']);
 	});
@@ -358,7 +371,7 @@ describe('SC-14b: a scalar body on a CTE is a nested select (#1040)', () => {
 	const dump = (o: Orm, body: SubqueryExpression) => {
 		const d = o
 			.withCte('recent_items')
-			.fromUnnest({ id: [1, 2] })
+			.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 			.query(o.select('users').columns(['id', body.asExpr('v')]))
 			.dump();
 		return { sql: d.sql, params: d.params };
@@ -388,7 +401,7 @@ describe('SC-14b: a scalar body on a CTE is a nested select (#1040)', () => {
 		'R7 local-subtree: a model-table body below the CTE body is a nested select (%s)',
 		(name, o) => {
 			expect(dump(o, onCte(count('items')))).toEqual({
-				sql: `WITH recent_items AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT users.id, (SELECT (SELECT count(*) FROM items) AS n FROM recent_items LIMIT 1) AS v FROM users${rootFilter(name)}`,
+				sql: `WITH recent_items AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT users.id, (SELECT (SELECT count(*) FROM items) AS n FROM recent_items LIMIT 1) AS v FROM users${rootFilter(name)}`,
 				params: [[1, 2]],
 			});
 		},
@@ -486,12 +499,12 @@ describe('SC-14b: a scalar body on a CTE is a nested select (#1040)', () => {
 	});
 	it('AC7 local-filtered-descendant: a descendant scanning a filtered table carries its filter', () => {
 		expect(dump(ormOf(), onCte(count('items'))).sql).toBe(
-			'WITH recent_items AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT users.id, (SELECT (SELECT count(*) FROM items) AS n FROM recent_items LIMIT 1) AS v FROM users',
+			'WITH recent_items AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT users.id, (SELECT (SELECT count(*) FROM items) AS n FROM recent_items LIMIT 1) AS v FROM users',
 		);
 		expect(
 			dump(ormOf({ items: isNull('deletedAt') }), onCte(count('items'))),
 		).toEqual({
-			sql: 'WITH recent_items AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT users.id, (SELECT (SELECT count(*) FROM items WHERE items."deletedAt" IS NULL) AS n FROM recent_items LIMIT 1) AS v FROM users',
+			sql: 'WITH recent_items AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT users.id, (SELECT (SELECT count(*) FROM items WHERE items."deletedAt" IS NULL) AS n FROM recent_items LIMIT 1) AS v FROM users',
 			params: [[1, 2]],
 		});
 	});
@@ -503,7 +516,7 @@ describe('SC-14b: a scalar body on a CTE is a nested select (#1040)', () => {
 			}
 		).buildSubqueryIntent();
 		expect(dump(o, onCte(issued))).toEqual({
-			sql: 'WITH recent_items AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT users.id, (SELECT (SELECT count(items.id) AS n FROM items WHERE items."deletedAt" IS NULL) AS n FROM recent_items LIMIT 1) AS v FROM users',
+			sql: 'WITH recent_items AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT users.id, (SELECT (SELECT count(items.id) AS n FROM items WHERE items."deletedAt" IS NULL) AS n FROM recent_items LIMIT 1) AS v FROM users',
 			params: [[1, 2]],
 		});
 	});
@@ -514,7 +527,7 @@ describe('SC-14b: a scalar body on a CTE is a nested select (#1040)', () => {
 			}
 		).buildSubqueryIntent();
 		expect(dump(o, onCte(issued)).sql).toBe(
-			`WITH recent_items AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT users.id, (SELECT (SELECT count(items.id) AS n FROM items) AS n FROM recent_items LIMIT 1) AS v FROM users${rootFilter(name)}`,
+			`WITH recent_items AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT users.id, (SELECT (SELECT count(items.id) AS n FROM items) AS n FROM recent_items LIMIT 1) AS v FROM users${rootFilter(name)}`,
 		);
 	});
 });
@@ -527,7 +540,7 @@ describe('SC-15: CTE joined with outer query', () => {
 		const orm = makeOrm();
 		const result = orm
 			.withCte('lookups')
-			.fromUnnest({ id: [1, 2, 3] })
+			.fromUnnest({ id: [1, 2, 3] }, { id: 'int4' })
 			.query(orm.select('symbols'))
 			.dump();
 
@@ -540,7 +553,7 @@ describe('SC-15: CTE joined with outer query', () => {
 		const orm = makeOrm();
 		const result = orm
 			.withCte('lookups')
-			.fromUnnest({ id: [1, 2, 3] })
+			.fromUnnest({ id: [1, 2, 3] }, { id: 'int4' })
 			.query(orm.select('symbols').where(eq('active', true)))
 			.dump();
 
@@ -560,6 +573,7 @@ describe('SC-15: CTE joined with outer query', () => {
 					kind: 'unnestCte',
 					name: 'data',
 					columns: { id: [1, 2], name: ['a', 'b'] },
+					types: { id: 'int4', name: 'text' },
 				},
 			],
 			query: {
@@ -585,7 +599,7 @@ describe('SC-15: CTE joined with outer query', () => {
 		const cteOrm = orm as any;
 		const result = cteOrm
 			.withCte('activeUsers')
-			.fromUnnest({ id: [1, 2] })
+			.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 			.query(cteOrm.select('activeUsers'))
 			.dump();
 
@@ -603,7 +617,7 @@ describe('SC-15: CTE joined with outer query', () => {
 		const cteOrm = orm as any;
 		const result = cteOrm
 			.withCte('activeUsers')
-			.fromUnnest({ id: [1, 2] })
+			.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 			.query(
 				cteOrm
 					.select('symbols')
@@ -628,7 +642,10 @@ describe('SC-16: CTE without index (no WITH ORDINALITY)', () => {
 		const orm = makeOrm();
 		const result = orm
 			.withCte('data')
-			.fromUnnest({ id: [1, 2], name: ['a', 'b'] })
+			.fromUnnest(
+				{ id: [1, 2], name: ['a', 'b'] },
+				{ id: 'int4', name: 'text' },
+			)
 			.query(orm.select('symbols'))
 			.dump();
 
@@ -644,7 +661,7 @@ describe('SC-16: CTE without index (no WITH ORDINALITY)', () => {
 		const orm = makeOrm();
 		const result = orm
 			.withCte('ids')
-			.fromUnnest({ id: [10, 20, 30] })
+			.fromUnnest({ id: [10, 20, 30] }, { id: 'int4' })
 			.query(orm.select('symbols'))
 			.dump();
 
@@ -662,7 +679,7 @@ describe('type inference in CTE columns', () => {
 		const orm = makeOrm();
 		const result = orm
 			.withCte('nums')
-			.fromUnnest({ n: [1, 2, 3] })
+			.fromUnnest({ n: [1, 2, 3] }, { n: 'int4' })
 			.query(orm.select('symbols'))
 			.dump();
 
@@ -673,7 +690,7 @@ describe('type inference in CTE columns', () => {
 		const orm = makeOrm();
 		const result = orm
 			.withCte('strs')
-			.fromUnnest({ s: ['a', 'b'] })
+			.fromUnnest({ s: ['a', 'b'] }, { s: 'text' })
 			.query(orm.select('symbols'))
 			.dump();
 
@@ -684,7 +701,7 @@ describe('type inference in CTE columns', () => {
 		const orm = makeOrm();
 		const result = orm
 			.withCte('flags')
-			.fromUnnest({ flag: [true, false] })
+			.fromUnnest({ flag: [true, false] }, { flag: 'bool' })
 			.query(orm.select('symbols'))
 			.dump();
 
@@ -695,7 +712,7 @@ describe('type inference in CTE columns', () => {
 		const orm = makeOrm();
 		const result = orm
 			.withCte('scores')
-			.fromUnnest({ score: [1.5, 2.7] })
+			.fromUnnest({ score: [1.5, 2.7] }, { score: 'float8' })
 			.query(orm.select('symbols'))
 			.dump();
 
@@ -717,7 +734,12 @@ describe('error cases', () => {
 	it('throws on array length mismatch in fromUnnest', () => {
 		const orm = makeOrm();
 		expect(() => {
-			orm.withCte('data').fromUnnest({ id: [1, 2, 3], name: ['a', 'b'] }); // length mismatch
+			orm
+				.withCte('data')
+				.fromUnnest(
+					{ id: [1, 2, 3], name: ['a', 'b'] },
+					{ id: 'int4', name: 'text' },
+				); // length mismatch
 		}).toThrow(InvalidOperationError);
 	});
 
@@ -726,7 +748,7 @@ describe('error cases', () => {
 		// Empty arrays are valid — results in zero rows from CTE
 		const result = orm
 			.withCte('empty')
-			.fromUnnest({ id: [], name: [] })
+			.fromUnnest({ id: [], name: [] }, { id: 'text', name: 'text' })
 			.query(orm.select('symbols'))
 			.dump();
 
@@ -739,7 +761,7 @@ describe('error cases', () => {
 		// Single column — no mismatch possible
 		const result = orm
 			.withCte('single')
-			.fromUnnest({ id: [1, 2, 3] })
+			.fromUnnest({ id: [1, 2, 3] }, { id: 'int4' })
 			.query(orm.select('symbols'))
 			.dump();
 
@@ -772,7 +794,7 @@ describe('Gap 5: CTE outer query with JOINs', () => {
 
 		const result = (orm as any)
 			.withCte('lookups')
-			.fromUnnest({ file_id: [1, 2, 3] })
+			.fromUnnest({ file_id: [1, 2, 3] }, { file_id: 'int4' })
 			.query(orm.select('symbols').join('file'))
 			.dump();
 
@@ -794,7 +816,7 @@ describe('Gap 5: CTE outer query with JOINs', () => {
 
 		const result = (orm as any)
 			.withCte('batch')
-			.fromUnnest({ file_id: [10, 20] })
+			.fromUnnest({ file_id: [10, 20] }, { file_id: 'int4' })
 			.query(orm.select('symbols').join('file').where(eq('id', 99)))
 			.dump();
 
@@ -911,7 +933,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 			limit: 1,
 		} as QueryIntent).asExpr('v');
 	const recent = (ids: number[] = [1]) =>
-		o.withCte('recent').fromUnnest({ id: ids });
+		o.withCte('recent').fromUnnest({ id: ids }, { id: 'int4' });
 	const cases: [
 		string,
 		() => { dump(): { sql: string; params: readonly unknown[] } },
@@ -929,7 +951,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 						]),
 				),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT recent.id, (SELECT count(*) FROM recent AS recent_1 WHERE recent_1.id > $2) AS n FROM recent',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT recent.id, (SELECT count(*) FROM recent AS recent_1 WHERE recent_1.id > $2) AS n FROM recent',
 				params: [[1], 1],
 			},
 		],
@@ -945,7 +967,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 						]),
 				),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT recent.id, (SELECT count(*) FROM recent AS recent_1 WHERE recent_1.id > $2) AS n FROM recent',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT recent.id, (SELECT count(*) FROM recent AS recent_1 WHERE recent_1.id > $2) AS n FROM recent',
 				params: [[1], 1],
 			},
 		],
@@ -965,7 +987,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 					]),
 				),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT recent.id, (SELECT recent_1.id FROM recent AS recent_1 WHERE recent_1.id > $2 ORDER BY recent_1.id DESC LIMIT 1) AS top FROM recent',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT recent.id, (SELECT recent_1.id FROM recent AS recent_1 WHERE recent_1.id > $2 ORDER BY recent_1.id DESC LIMIT 1) AS top FROM recent',
 				params: [[1, 2], 0],
 			},
 		],
@@ -984,7 +1006,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 					]),
 				),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT recent.id, (SELECT recent_1.id AS v FROM recent AS recent_1 WHERE recent_1.id > $2 LIMIT 1) AS v FROM recent',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT recent.id, (SELECT recent_1.id AS v FROM recent AS recent_1 WHERE recent_1.id > $2 LIMIT 1) AS v FROM recent',
 				params: [[1], 0],
 			},
 		],
@@ -1003,7 +1025,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 					]),
 				),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT recent.id, (SELECT recent_1.id FROM recent AS recent_1 ORDER BY recent_1.id DESC LIMIT 1) AS v FROM recent',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT recent.id, (SELECT recent_1.id FROM recent AS recent_1 ORDER BY recent_1.id DESC LIMIT 1) AS v FROM recent',
 				params: [[1]],
 			},
 		],
@@ -1022,7 +1044,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 					]),
 				),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT recent.id, (SELECT recent_1.* FROM recent AS recent_1 WHERE recent_1.id > $2 LIMIT 1) AS v FROM recent',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT recent.id, (SELECT recent_1.* FROM recent AS recent_1 WHERE recent_1.id > $2 LIMIT 1) AS v FROM recent',
 				params: [[1, 2], 1],
 			},
 		],
@@ -1043,7 +1065,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 					]),
 				),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT recent.id, (SELECT recent_1.id FROM recent AS recent_1 GROUP BY recent_1.id HAVING recent_1.id > $2 LIMIT 1) AS v FROM recent',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT recent.id, (SELECT recent_1.id FROM recent AS recent_1 GROUP BY recent_1.id HAVING recent_1.id > $2 LIMIT 1) AS v FROM recent',
 				params: [[1, 2], 0],
 			},
 		],
@@ -1052,7 +1074,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 			() =>
 				oc
 					.withCte('recent')
-					.fromUnnest({ id: [1] })
+					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.query(
 						oc.select('recent' as 'users').columns([
 							subquery('recent')
@@ -1062,7 +1084,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 						]),
 					),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT (SELECT count(*) FROM recent AS recent_2 WHERE EXISTS (SELECT recent_1_sq.score FROM t1.recent_1 AS recent_1_sq)) AS n FROM recent',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT (SELECT count(*) FROM recent AS recent_2 WHERE EXISTS (SELECT recent_1_sq.score FROM t1.recent_1 AS recent_1_sq)) AS n FROM recent',
 			},
 		],
 		[
@@ -1070,7 +1092,10 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 			() =>
 				o
 					.withCte('posts')
-					.fromUnnest({ id: [1], authorId: [1] })
+					.fromUnnest(
+						{ id: [1], authorId: [1] },
+						{ id: 'int4', authorId: 'int4' },
+					)
 					.query(
 						o
 							.select('users')
@@ -1079,7 +1104,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 							]),
 					),
 			{
-				sql: 'WITH posts AS (SELECT t.id AS id, t."authorId" AS "authorId" FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS t(id, "authorId")) SELECT (SELECT count(*) FROM posts WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts."authorId" = users_exists_0.id)) AS n FROM users',
+				sql: 'WITH posts AS (SELECT t.id AS id, t."authorId" AS "authorId" FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS "authorId") AS t) SELECT (SELECT count(*) FROM posts WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts."authorId" = users_exists_0.id)) AS n FROM users',
 				params: [[1], [1]],
 			},
 		],
@@ -1088,7 +1113,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 			() =>
 				o
 					.withCte('posts')
-					.fromUnnest({ id: [1] })
+					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.query(
 						o
 							.select('users')
@@ -1106,7 +1131,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 			() =>
 				of
 					.withCte('posts')
-					.fromUnnest({ id: [1], score: [5] })
+					.fromUnnest({ id: [1], score: [5] }, { id: 'int4', score: 'int4' })
 					.query(
 						of
 							.select('users')
@@ -1115,7 +1140,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 							]),
 					),
 			{
-				sql: 'WITH posts AS (SELECT t.id AS id, t.score AS score FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS t(id, score)) SELECT (SELECT posts.id FROM posts LIMIT 1) AS v FROM users',
+				sql: 'WITH posts AS (SELECT t.id AS id, t.score AS score FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score) AS t) SELECT (SELECT posts.id FROM posts LIMIT 1) AS v FROM users',
 				params: [[1], [5]],
 			},
 		],
@@ -1124,7 +1149,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 			() =>
 				of
 					.withCte('posts')
-					.fromUnnest({ id: [1] })
+					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.query(
 						of
 							.select('users')
@@ -1133,7 +1158,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 							]),
 					),
 			{
-				sql: 'WITH posts AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT (SELECT posts.id FROM posts LIMIT 1) AS v FROM users',
+				sql: 'WITH posts AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT (SELECT posts.id FROM posts LIMIT 1) AS v FROM users',
 				params: [[1]],
 			},
 		],
@@ -1142,7 +1167,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 			() =>
 				of
 					.withCte('posts')
-					.fromUnnest({ id: [1], score: [5] })
+					.fromUnnest({ id: [1], score: [5] }, { id: 'int4', score: 'int4' })
 					.query(
 						of.select('users').columns([
 							of
@@ -1153,7 +1178,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 						]),
 					),
 			{
-				sql: 'WITH posts AS (SELECT t.id AS id, t.score AS score FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS t(id, score)) SELECT (SELECT count(*) AS n FROM posts WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq)) AS n FROM users',
+				sql: 'WITH posts AS (SELECT t.id AS id, t.score AS score FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score) AS t) SELECT (SELECT count(*) AS n FROM posts WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq)) AS n FROM users',
 				params: [[1], [5]],
 			},
 		],
@@ -1162,7 +1187,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 			() =>
 				of
 					.withCte('posts')
-					.fromUnnest({ id: [1], score: [5] })
+					.fromUnnest({ id: [1], score: [5] }, { id: 'int4', score: 'int4' })
 					.query(
 						of.select('users').columns([
 							of
@@ -1173,7 +1198,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 						]),
 					),
 			{
-				sql: 'WITH posts AS (SELECT t.id AS id, t.score AS score FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS t(id, score)) SELECT (SELECT count(*) AS n FROM posts WHERE posts.id = ANY (SELECT posts_subq_0.id FROM posts AS posts_subq_0)) AS n FROM users',
+				sql: 'WITH posts AS (SELECT t.id AS id, t.score AS score FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score) AS t) SELECT (SELECT count(*) AS n FROM posts WHERE posts.id = ANY (SELECT posts_subq_0.id FROM posts AS posts_subq_0)) AS n FROM users',
 				params: [[1], [5]],
 			},
 		],
@@ -1182,14 +1207,14 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 			() =>
 				of
 					.withCte('posts')
-					.fromUnnest({ id: [1], score: [5] })
+					.fromUnnest({ id: [1], score: [5] }, { id: 'int4', score: 'int4' })
 					.query(
 						of
 							.select('users')
 							.where(rawExists(of.select('posts').columns(['id']))),
 					),
 			{
-				sql: 'WITH posts AS (SELECT t.id AS id, t.score AS score FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS t(id, score)) SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq)',
+				sql: 'WITH posts AS (SELECT t.id AS id, t.score AS score FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score) AS t) SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq)',
 				params: [[1], [5]],
 			},
 		],
@@ -1198,7 +1223,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 			() =>
 				recent([1, 2]).query(o.select('posts').columns(['id', star('recent')])),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT posts.id, (SELECT recent.* FROM recent LIMIT 1) AS v FROM posts',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.id, (SELECT recent.* FROM recent LIMIT 1) AS v FROM posts',
 			},
 		],
 		[
@@ -1206,10 +1231,10 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 			() =>
 				o
 					.withCte('recent')
-					.fromUnnest({ id: [1], name: ['a'] })
+					.fromUnnest({ id: [1], name: ['a'] }, { id: 'int4', name: 'text' })
 					.query(o.select('posts').columns(['id', star('recent')])),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id, t.name AS name FROM unnest(CAST($1 AS int4[]), CAST($2 AS text[])) AS t(id, name)) SELECT posts.id, (SELECT recent.* FROM recent LIMIT 1) AS v FROM posts',
+				sql: 'WITH recent AS (SELECT t.id AS id, t.name AS name FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS name) AS t) SELECT posts.id, (SELECT recent.* FROM recent LIMIT 1) AS v FROM posts',
 			},
 		],
 		[
@@ -1217,7 +1242,7 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 			() =>
 				o
 					.withCte('recent')
-					.fromUnnest({ id: [1], name: ['a'] })
+					.fromUnnest({ id: [1], name: ['a'] }, { id: 'int4', name: 'text' })
 					.query(
 						o.select('posts').columns([
 							new SubqueryExpression({
@@ -1239,21 +1264,24 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 	});
 });
 
-describe('fromUnnest() binds array cells of an inferred jsonb column as JSON text (#1130)', () => {
+describe('fromUnnest() binds array cells of a declared jsonb column as JSON text (#1130)', () => {
 	const unnest = (meta: unknown[]) => {
 		const orm = makeOrm();
 		return orm
 			.withCte('lookups')
-			.fromUnnest({ k: Array.from(meta, (_, i) => i + 1), meta })
+			.fromUnnest(
+				{ k: Array.from(meta, (_, i) => i + 1), meta },
+				{ k: 'int4', meta: 'jsonb' },
+			)
 			.query(orm.select('symbols'));
 	};
 
-	it('serialises array cells of an inferred jsonb column', () => {
+	it('serialises array cells of a declared jsonb column', () => {
 		const meta = [[1, 2], []];
 		const builder = unnest(meta);
 		const first = builder.dump();
 		expect(first.sql).toBe(
-			'WITH lookups AS (SELECT t.k AS k, t.meta AS meta FROM unnest(CAST($1 AS int4[]), CAST($2 AS jsonb[])) AS t(k, meta)) SELECT symbols.* FROM symbols',
+			'WITH lookups AS (SELECT t.k AS k, t.meta AS meta FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS k, pg_catalog.unnest(CAST($2 AS jsonb[])) AS meta) AS t) SELECT symbols.* FROM symbols',
 		);
 		expect(first.params[1]).toEqual(['[1,2]', '[]']);
 		const second = builder.dump();
@@ -1265,9 +1293,7 @@ describe('fromUnnest() binds array cells of an inferred jsonb column as JSON tex
 			{ a: 1 },
 			'[1,2]',
 		]);
-		const text = unnest(['a', [1, 2]]).dump();
-		expect(text.sql).toBe(first.sql.replace('jsonb[]', 'text[]'));
-		expect(text.params[1]).toEqual(['a', [1, 2]]);
+		expect(unnest(['"a"', [1, 2]]).dump().params[1]).toEqual(['"a"', '[1,2]']);
 		const paramShaped = { kind: 'param', value: [1, 2] };
 		expect(unnest([paramShaped, [3]]).dump().params[1]).toEqual([
 			paramShaped,
@@ -1404,7 +1430,7 @@ describe('a query body CTE (#1190)', () => {
 	it('mixes an unnest CTE and a query body', () => {
 		const built = orm
 			.withCte('ids')
-			.fromUnnest({ id: [1, 2] })
+			.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 			.withCte('picked')
 			.as(
 				orm
@@ -1414,7 +1440,7 @@ describe('a query body CTE (#1190)', () => {
 			)
 			.query((db) => db.select('picked'));
 		expect(dumped(built)).toEqual({
-			sql: 'WITH ids AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)), picked AS (SELECT posts.id FROM posts JOIN ids AS i ON posts.id = i.id WHERE posts.score = $2) SELECT picked.* FROM picked',
+			sql: 'WITH ids AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t), picked AS (SELECT posts.id FROM posts JOIN ids AS i ON posts.id = i.id WHERE posts.score = $2) SELECT picked.* FROM picked',
 			params: [[1, 2], 0],
 		});
 	});
@@ -1491,10 +1517,10 @@ describe('a query body CTE (#1190)', () => {
 			.withCte('a')
 			.as(orm2.select('users').columns(['id']))
 			.withCte('users')
-			.fromUnnest({ id: [9] })
+			.fromUnnest({ id: [9] }, { id: 'int4' })
 			.query((db) => db.select('users'));
 		expect(dumped(built)).toEqual({
-			sql: 'WITH a AS (SELECT users.id FROM users WHERE users.score = $1), users AS (SELECT t.id AS id FROM unnest(CAST($2 AS int4[])) AS t(id)) SELECT users.* FROM users',
+			sql: 'WITH a AS (SELECT users.id FROM users WHERE users.score = $1), users AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id) AS t) SELECT users.* FROM users',
 			params: [1, [9]],
 		});
 	});
@@ -1502,7 +1528,7 @@ describe('a query body CTE (#1190)', () => {
 	it('exposes the CTEs in call order in the intent', () => {
 		const { intent } = orm
 			.withCte('ids')
-			.fromUnnest({ id: [1] })
+			.fromUnnest({ id: [1] }, { id: 'int4' })
 			.withCte('picked')
 			.as(orm.select('posts').columns(['id']))
 			.query((db) => db.select('picked'))
@@ -1553,16 +1579,16 @@ describe('a query body CTE (#1190)', () => {
 		expect(names(base.query((db) => db.select('a')))).toEqual(['a']);
 		expect(names(next.query((db) => db.select('b')))).toEqual(['a', 'b']);
 
-		const u = orm.withCte('u').fromUnnest({ id: [1] });
+		const u = orm.withCte('u').fromUnnest({ id: [1] }, { id: 'int4' });
 		const q1 = u.query((db) => db.select('u'));
-		u.fromUnnest({ id: [2] });
+		u.fromUnnest({ id: [2] }, { id: 'int4' });
 		const q2 = u.query((db) => db.select('u'));
 		expect(q1.dump().params).toEqual([[1]]);
 		expect(q2.dump().params).toEqual([[2]]);
 
-		const p = orm.withCte('p').fromUnnest({ id: [1] });
+		const p = orm.withCte('p').fromUnnest({ id: [1] }, { id: 'int4' });
 		const n = p.withCte('n').as(orm.select('posts').columns(['id']));
-		p.fromUnnest({ id: [2] });
+		p.fromUnnest({ id: [2] }, { id: 'int4' });
 		expect(n.query((db) => db.select('n')).dump().params).toEqual([[1], 0]);
 	});
 
@@ -1594,7 +1620,7 @@ describe('a query body CTE (#1190)', () => {
 
 	it('filters a scalar body under a root on the CTE (#1121), plain and callback forms', () => {
 		const expected = {
-			sql: 'WITH recent AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT recent.id, (SELECT count(*) FROM posts WHERE posts.score = $2 AND posts.score > $3) AS n FROM recent',
+			sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT recent.id, (SELECT count(*) FROM posts WHERE posts.score = $2 AND posts.score > $3) AS n FROM recent',
 			params: [[1, 2], 0, -1],
 		};
 		const scalar = subquery('posts').where(gt('score', -1)).count().asExpr('n');
@@ -1602,7 +1628,7 @@ describe('a query body CTE (#1190)', () => {
 			dumped(
 				orm
 					.withCte('recent')
-					.fromUnnest({ id: [1, 2] })
+					.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 					.query(orm.select('recent' as never).columns(['id', scalar])),
 			),
 		).toEqual(expected);
@@ -1610,7 +1636,7 @@ describe('a query body CTE (#1190)', () => {
 			dumped(
 				orm
 					.withCte('recent')
-					.fromUnnest({ id: [1, 2] })
+					.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 					.query((db) => db.select('recent').columns(['id', scalar])),
 			),
 		).toEqual(expected);
@@ -1624,7 +1650,7 @@ describe('a query body CTE (#1190)', () => {
 			thrown(() =>
 				orm
 					.withCte('ids')
-					.fromUnnest({ id: [1] })
+					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.withCte('ids'),
 			),
 		).toEqual(refusal('withCte', "CTE 'ids' is already defined in this WITH"));
@@ -1636,7 +1662,7 @@ describe('a query body CTE (#1190)', () => {
 			thrown(() =>
 				orm
 					.withCte('x')
-					.fromUnnest({ id: [1] })
+					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.as(orm.select('posts')),
 			),
 		).toEqual(second);
@@ -1645,7 +1671,7 @@ describe('a query body CTE (#1190)', () => {
 				orm
 					.withCte('x')
 					.as(orm.select('posts'))
-					.fromUnnest({ id: [1] }),
+					.fromUnnest({ id: [1] }, { id: 'int4' }),
 			),
 		).toEqual(second);
 		expect(
@@ -1657,12 +1683,12 @@ describe('a query body CTE (#1190)', () => {
 			dumped(
 				orm
 					.withCte('a')
-					.fromUnnest({ id: [1] })
-					.fromUnnest({ id: [2] })
+					.fromUnnest({ id: [1] }, { id: 'int4' })
+					.fromUnnest({ id: [2] }, { id: 'int4' })
 					.query((db) => db.select('a')),
 			),
 		).toEqual({
-			sql: 'WITH a AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT a.* FROM a',
+			sql: 'WITH a AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT a.* FROM a',
 			params: [[2]],
 		});
 	});
@@ -1687,7 +1713,7 @@ describe('a query body CTE (#1190)', () => {
 				() =>
 					orm
 						.withCte('z')
-						.fromUnnest({ id: [1] })
+						.fromUnnest({ id: [1] }, { id: 'int4' })
 						.query(orm.select('posts')),
 			],
 			[
@@ -1721,7 +1747,7 @@ describe('a query body CTE (#1190)', () => {
 		expect(
 			thrown(() =>
 				link.as((db) => {
-					link.fromUnnest({ id: [1] });
+					link.fromUnnest({ id: [1] }, { id: 'int4' });
 					return db.select('posts');
 				}),
 			),
@@ -1754,11 +1780,11 @@ describe('a query body CTE (#1190)', () => {
 				orm
 					.withCte('a')
 					.withIndex('i')
-					.fromUnnest({ v: [5] })
+					.fromUnnest({ v: [5] }, { v: 'int4' })
 					.query((db) => db.select('a')),
 			),
 		).toEqual({
-			sql: 'WITH a AS (SELECT t.v AS v, t.ordinality - 1 AS i FROM unnest(CAST($1 AS int4[])) WITH ORDINALITY AS t(v, ordinality)) SELECT a.* FROM a',
+			sql: 'WITH a AS (SELECT t.v AS v, t.ordinality - 1 AS i FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS v, pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS int4[])))) AS ordinality) AS t) SELECT a.* FROM a',
 			params: [[5]],
 		});
 	});
@@ -1817,11 +1843,11 @@ describe('a query body CTE (#1190)', () => {
 			dumped(
 				orm
 					.withCte('posts')
-					.fromUnnest({ id: [1] })
+					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.query((db) => db.select('posts')),
 			),
 		).toEqual({
-			sql: 'WITH posts AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT posts.* FROM posts',
+			sql: 'WITH posts AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.* FROM posts',
 			params: [[1]],
 		});
 	});
@@ -1934,7 +1960,7 @@ describe('a query body CTE (#1190)', () => {
 		expect(
 			orm
 				.withCte('u')
-				.fromUnnest({ id: [1] })
+				.fromUnnest({ id: [1] }, { id: 'int4' })
 				.query(foreign.select('posts') as never)
 				.dump().params,
 		).toEqual([[1], 99]);
@@ -1951,7 +1977,7 @@ describe('a query body CTE (#1190)', () => {
 			() =>
 				orm
 					.withCte('z')
-					.fromUnnest({ id: [1] })
+					.fromUnnest({ id: [1] }, { id: 'int4' })
 					.query(orm.select('posts')),
 			() =>
 				orm.recursive('r', {
@@ -1974,7 +2000,7 @@ describe('a query body CTE (#1190)', () => {
 		expect(
 			orm
 				.withCte('u')
-				.fromUnnest({ id: [1] })
+				.fromUnnest({ id: [1] }, { id: 'int4' })
 				.query(orm.from(orm.batchValues([[7]], ['id'], ['int4'])) as never)
 				.dump().params,
 		).toEqual([[1], [7]]);
@@ -2011,7 +2037,7 @@ describe('a query body CTE (#1190)', () => {
 				.forUpdate();
 		const historic = orm
 			.withCte('x')
-			.fromUnnest({ id: [1] })
+			.fromUnnest({ id: [1] }, { id: 'int4' })
 			.query(orm.select('x' as never).forUpdate());
 		for (const run of [
 			() =>
@@ -2057,11 +2083,11 @@ describe('a query body CTE (#1190)', () => {
 					.withCte('a')
 					.as(orm2.select('users').columns(['id']).forUpdate())
 					.withCte('users')
-					.fromUnnest({ id: [9] })
+					.fromUnnest({ id: [9] }, { id: 'int4' })
 					.query((db) => db.select('a')),
 			),
 		).toEqual({
-			sql: 'WITH a AS (SELECT users.id FROM users WHERE users.score = $1 FOR UPDATE), users AS (SELECT t.id AS id FROM unnest(CAST($2 AS int4[])) AS t(id)) SELECT a.* FROM a',
+			sql: 'WITH a AS (SELECT users.id FROM users WHERE users.score = $1 FOR UPDATE), users AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id) AS t) SELECT a.* FROM a',
 			params: [1, [9]],
 		});
 	});
@@ -2302,13 +2328,16 @@ describe('a chain ending with an insert (#1212)', () => {
 			sqlOf(
 				orm
 					.withCte('a')
-					.fromUnnest({ id: [1], authorId: [8] })
+					.fromUnnest(
+						{ id: [1], authorId: [8] },
+						{ id: 'int4', authorId: 'int4' },
+					)
 					.query((db) =>
 						db.insert('archive').from('a', { columns: ['id', 'authorId'] }),
 					),
 			),
 		).toEqual({
-			sql: 'INSERT INTO archive (id, "authorId") WITH a AS (SELECT t.id AS id, t."authorId" AS "authorId" FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS t(id, "authorId")) SELECT a.id, a."authorId" FROM a',
+			sql: 'INSERT INTO archive (id, "authorId") WITH a AS (SELECT t.id AS id, t."authorId" AS "authorId" FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS "authorId") AS t) SELECT a.id, a."authorId" FROM a',
 			parameters: [[1], [8]],
 		});
 		expect(
@@ -2325,7 +2354,7 @@ describe('a chain ending with an insert (#1212)', () => {
 		expect(
 			orm
 				.withCte('a')
-				.fromUnnest({ id: [1], title: ['x'] })
+				.fromUnnest({ id: [1], title: ['x'] }, { id: 'int4', title: 'text' })
 				.withCte('c')
 				.as((db) =>
 					db
@@ -2338,7 +2367,7 @@ describe('a chain ending with an insert (#1212)', () => {
 				)
 				.dump().sql,
 		).toBe(
-			'INSERT INTO archive (id, "postId") WITH a AS (SELECT t.id AS id, t.title AS title FROM unnest(CAST($1 AS int4[]), CAST($2 AS text[])) AS t(id, title)), c AS (SELECT a.id, n."postId" AS "postId" FROM a JOIN notes AS n ON a.id = n."postId") SELECT c.id, c."postId" FROM c',
+			'INSERT INTO archive (id, "postId") WITH a AS (SELECT t.id AS id, t.title AS title FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS title) AS t), c AS (SELECT a.id, n."postId" AS "postId" FROM a JOIN notes AS n ON a.id = n."postId") SELECT c.id, c."postId" FROM c',
 		);
 	});
 
@@ -2347,13 +2376,16 @@ describe('a chain ending with an insert (#1212)', () => {
 		expect(
 			snake
 				.withCte('a')
-				.fromUnnest({ id: [1], authorId: [8] })
+				.fromUnnest(
+					{ id: [1], authorId: [8] },
+					{ id: 'int4', authorId: 'int4' },
+				)
 				.query((db) =>
 					db.insert('archive').from('a', { columns: ['id', 'authorId'] }),
 				)
 				.dump().sql,
 		).toBe(
-			'INSERT INTO archive (id, author_id) WITH a AS (SELECT t.id AS id, t."authorId" AS "authorId" FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS t(id, "authorId")) SELECT a.id, a."authorId" FROM a',
+			'INSERT INTO archive (id, author_id) WITH a AS (SELECT t.id AS id, t."authorId" AS "authorId" FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS "authorId") AS t) SELECT a.id, a."authorId" FROM a',
 		);
 		expect(
 			snake
@@ -2391,7 +2423,7 @@ describe('a chain ending with an insert (#1212)', () => {
 		let calls = 0;
 		const mixed = orm
 			.withCte('seed')
-			.fromUnnest({ id: ids, score: [5, 6] })
+			.fromUnnest({ id: ids, score: [5, 6] }, { id: 'int4', score: 'int4' })
 			.withCte('recent')
 			.as((db) => db.select('posts').columns(['id']))
 			.query((db) => {
@@ -2416,17 +2448,12 @@ describe('a chain ending with an insert (#1212)', () => {
 		);
 		const firstIds = named(first, 'seed').columns?.id;
 		expect(firstIds).not.toBe(ids);
-		expect(firstIds).not.toBe(named(second, 'seed').columns?.id);
+		expect(firstIds).toBe(named(second, 'seed').columns?.id);
 		expect(Object.isFrozen(firstIds)).toBe(true);
 		expect(first.parameters[0]).toEqual([1, 2]);
-		expect(second.parameters[0]).toEqual([9, 2]);
+		expect(second.parameters[0]).toEqual([1, 2]);
 		ids.push(3);
-		expect(thrown(() => mixed.dump())).toEqual(
-			refusal(
-				'insert',
-				"insert_select CTE 'seed' has columns of unequal length (3, 2)",
-			),
-		);
+		expect(mixed.dump().parameters[0]).toEqual([1, 2]);
 
 		// A builder captured in a call that returns a read compiles on its own.
 		let captured: unknown;
@@ -2600,7 +2627,9 @@ describe('a chain ending with an insert (#1212)', () => {
 		).toThrow(
 			"Local relation 'recent' does not project expression column 'authorId'.",
 		);
-		const a = orm.withCte('a').fromUnnest({ id: [1], title: ['x'] });
+		const a = orm
+			.withCte('a')
+			.fromUnnest({ id: [1], title: ['x'] }, { id: 'int4', title: 'text' });
 		expect(() =>
 			a
 				.withCte('c')
@@ -2675,11 +2704,11 @@ describe('a chain ending with an insert (#1212)', () => {
 				.withCte('a')
 				.as(orm.select('posts').columns(['id']).forUpdate())
 				.withCte('posts')
-				.fromUnnest({ id: [9] })
+				.fromUnnest({ id: [9] }, { id: 'int4' })
 				.query((db) => db.insert('archive').from('a', { columns: ['id'] }))
 				.dump().sql,
 		).toBe(
-			'INSERT INTO archive (id) WITH a AS (SELECT posts.id FROM posts FOR UPDATE), posts AS (SELECT t.id AS id FROM unnest(CAST($1 AS int4[])) AS t(id)) SELECT a.id FROM a',
+			'INSERT INTO archive (id) WITH a AS (SELECT posts.id FROM posts FOR UPDATE), posts AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT a.id FROM a',
 		);
 	});
 
@@ -2698,7 +2727,10 @@ describe('a chain ending with an insert (#1212)', () => {
 		expect(
 			orm
 				.withCte('posts')
-				.fromUnnest({ id: [1], score: [2], title: ['a'] })
+				.fromUnnest(
+					{ id: [1], score: [2], title: ['a'] },
+					{ id: 'int4', score: 'int4', title: 'text' },
+				)
 				.query((db) =>
 					db
 						.upsert('archive')
@@ -2708,7 +2740,7 @@ describe('a chain ending with an insert (#1212)', () => {
 				)
 				.dump().sql,
 		).toBe(
-			'INSERT INTO archive (id, score, title) WITH posts AS (SELECT t.id AS id, t.score AS score, t.title AS title FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[]), CAST($3 AS text[])) AS t(id, score, title)) SELECT posts.id, posts.score, posts.title FROM posts ON CONFLICT (id) DO UPDATE SET score = $4 WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq)',
+			'INSERT INTO archive (id, score, title) WITH posts AS (SELECT t.id AS id, t.score AS score, t.title AS title FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score, pg_catalog.unnest(CAST($3 AS text[])) AS title) AS t) SELECT posts.id, posts.score, posts.title FROM posts ON CONFLICT (id) DO UPDATE SET score = $4 WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq)',
 		);
 	});
 });
@@ -2743,7 +2775,10 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 	});
 	const adapter = createPgCompileOnlyAdapter();
 	const orm = createOrm({ schema: db, adapter, suppressDxWarnings: true });
-	const unnestA = () => orm.withCte('a').fromUnnest({ id: [1], title: ['x'] });
+	const unnestA = () =>
+		orm
+			.withCte('a')
+			.fromUnnest({ id: [1], title: ['x'] }, { id: 'int4', title: 'text' });
 	const lowerName = () => fn('lower', exprRef('users.name'));
 	const lowerBody = (q: typeof orm) =>
 		q.select('users').columns(['id', lowerName()]);

@@ -53,7 +53,7 @@ describe('FIX-250: dotted relation WHERE with any()/inArray()', () => {
 			.dump();
 
 		expect(ws(dump.sql)).toEqual(
-			'SELECT symbols.id, file.id AS "file.id", file.project_id AS "file.project_id", file.id AS __dbsp_presence_file FROM symbols JOIN files AS file ON symbols.file_id = file.id WHERE EXISTS (SELECT 1 FROM files AS files_exists_1 WHERE symbols.file_id = files_exists_1.id AND files_exists_1.project_id = ANY (CAST($1 AS int4[])))',
+			'SELECT symbols.id, file.id AS "file.id", file.project_id AS "file.project_id", file.id AS __dbsp_presence_file FROM symbols JOIN files AS file ON symbols.file_id = file.id WHERE EXISTS (SELECT 1 FROM files AS files_exists_1 WHERE symbols.file_id = files_exists_1.id AND files_exists_1.project_id = ANY ($1))',
 		);
 		expect(dump.params).toEqual([[1, 2, 3]]);
 	});
@@ -82,7 +82,7 @@ describe('FIX-250: dotted relation WHERE with any()/inArray()', () => {
 			.dump();
 
 		expect(ws(dump.sql)).toEqual(
-			'SELECT symbols.id FROM symbols WHERE EXISTS (SELECT 1 FROM files AS files_exists_0 WHERE symbols.file_id = files_exists_0.id AND files_exists_0.project_id = ANY (CAST($1 AS int4[])))',
+			'SELECT symbols.id FROM symbols WHERE EXISTS (SELECT 1 FROM files AS files_exists_0 WHERE symbols.file_id = files_exists_0.id AND files_exists_0.project_id = ANY ($1))',
 		);
 		expect(dump.params).toEqual([[1, 2, 3]]);
 	});
@@ -96,7 +96,7 @@ describe('FIX-250: dotted relation WHERE with any()/inArray()', () => {
 			.dump();
 
 		expect(ws(dump.sql)).toEqual(
-			'SELECT symbols.id FROM symbols WHERE symbols.file_id = ANY (CAST($1 AS int4[]))',
+			'SELECT symbols.id FROM symbols WHERE symbols.file_id = ANY ($1)',
 		);
 		expect(dump.params).toEqual([[1, 2, 3]]);
 	});
@@ -126,7 +126,7 @@ describe('FIX-347: any() array casts use resolved column DB type', () => {
 			.dump();
 
 		expect(ws(dump.sql)).toEqual(
-			'SELECT symbols.id FROM symbols WHERE symbols.id = ANY (CAST($1 AS integer[]))',
+			'SELECT symbols.id FROM symbols WHERE symbols.id = ANY ($1)',
 		);
 		expect(dump.params).toEqual([['1', '2']]);
 	});
@@ -140,7 +140,7 @@ describe('FIX-347: any() array casts use resolved column DB type', () => {
 			.dump();
 
 		expect(ws(dump.sql)).toEqual(
-			'SELECT symbols.id FROM symbols WHERE symbols.id = ANY (CAST($1 AS integer[]))',
+			'SELECT symbols.id FROM symbols WHERE symbols.id = ANY ($1)',
 		);
 		expect(dump.params).toEqual([[]]);
 	});
@@ -155,7 +155,7 @@ describe('FIX-347: any() array casts use resolved column DB type', () => {
 			.dump();
 
 		expect(ws(dump.sql)).toEqual(
-			"SELECT symbols.id FROM symbols WHERE symbols.id = ANY (CAST((SELECT CAST($1 AS integer[]) WHERE CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS value, pg_catalog.generate_subscripts(CAST($1 AS integer[]), 1) AS position) AS bound_cells WHERE pg_catalog.get_bit('xA'::pg_catalog.varbit, position OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('any: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS integer[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS integer[]))",
+			"SELECT symbols.id FROM symbols WHERE symbols.id = ANY (COALESCE((WITH bound_array_type AS (SELECT symbols.id = ANY ($1)) SELECT $1 WHERE CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT pg_catalog.unnest($1) AS value, pg_catalog.generate_subscripts($1, 1) AS position) AS bound_cells WHERE pg_catalog.get_bit('xA'::pg_catalog.varbit, position OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('any: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END), NULL))",
 		);
 		expect(dump.params).toEqual([values]);
 	});
@@ -169,7 +169,7 @@ describe('FIX-347: any() array casts use resolved column DB type', () => {
 			.dump();
 
 		expect(ws(dump.sql)).toEqual(
-			'SELECT symbols.name FROM symbols WHERE symbols.name = ANY (CAST($1 AS text[]))',
+			'SELECT symbols.name FROM symbols WHERE symbols.name = ANY ($1)',
 		);
 		expect(dump.params).toEqual([['alpha', 'beta']]);
 	});
@@ -183,7 +183,7 @@ describe('FIX-347: any() array casts use resolved column DB type', () => {
 			.dump();
 
 		expect(ws(dump.sql)).toEqual(
-			'SELECT symbols.id FROM symbols WHERE EXISTS (SELECT 1 FROM files AS files_exists_0 WHERE symbols.file_id = files_exists_0.id AND files_exists_0.project_id = ANY (CAST($1 AS integer[])))',
+			'SELECT symbols.id FROM symbols WHERE EXISTS (SELECT 1 FROM files AS files_exists_0 WHERE symbols.file_id = files_exists_0.id AND files_exists_0.project_id = ANY ($1))',
 		);
 		expect(dump.params).toEqual([['1']]);
 	});
@@ -243,7 +243,7 @@ describe('FIX-347: any() casts by the declared column type when dbType is absent
 			.columns(['id'])
 			.dump();
 		expect(ws(dump.sql)).toEqual(
-			'SELECT rows.id FROM rows WHERE rows.id = ANY (CAST($1 AS int4[]))',
+			'SELECT rows.id FROM rows WHERE rows.id = ANY ($1)',
 		);
 		expect(dump.params).toEqual([['1', '2']]);
 	});
@@ -255,7 +255,7 @@ describe('FIX-347: any() casts by the declared column type when dbType is absent
 			.columns(['id'])
 			.dump();
 		expect(ws(dump.sql)).toEqual(
-			'SELECT rows.id FROM rows WHERE rows.big = ANY (CAST($1 AS int8[]))',
+			'SELECT rows.id FROM rows WHERE rows.big = ANY ($1)',
 		);
 	});
 
@@ -266,7 +266,7 @@ describe('FIX-347: any() casts by the declared column type when dbType is absent
 			.columns(['id'])
 			.dump();
 		expect(ws(dump.sql)).toEqual(
-			'SELECT rows.id FROM rows WHERE rows.label = ANY (CAST($1 AS text[]))',
+			'SELECT rows.id FROM rows WHERE rows.label = ANY ($1)',
 		);
 	});
 });

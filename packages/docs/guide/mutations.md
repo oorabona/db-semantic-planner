@@ -760,8 +760,26 @@ if (
 
 - **The read.** `.where()` keeps the source rows it matches; successive calls combine with AND. The batch is read as the same `orm.from(batch)` read would be: a subquery in `.where()` keeps its table's default filter. Query hooks (`beforeQuery`) do not run for this embedded read.
 - **Conflicts.** `.onConflict()`, `.onConflictConstraint()`, `.doUpdate(set?, where?)` and `.doNothing()` work as with `.values()`, and the conflict action follows the mutation contract (no ambient default filter). `doUpdate()` without a set assigns, from `excluded`, the inserted columns that are not conflict columns, or every inserted column under a constraint target, the primary key included.
-- **Limits.** `maxBatchSize` refuses a batch with more rows than the limit, as it refuses more `.values()` rows, and is refused with a CTE source, whose rows are not known when it compiles. An unnest CTE's column type is inferred from its first non-null value (an integer gives `int4`, another number `float8`, a bigint `int8`, a string `text`, a boolean `bool`, an object `jsonb`, an empty or all-null column `text`), and PostgreSQL then assigns it to the target column: it refuses a value with no assignment conversion (`text` into `integer`) and applies one that exists (`float8` into `integer` rounds); give the CTE a typed body instead. A batch with no rows, arrays of unequal length, an array cell outside a json/jsonb column (an array cell gives one JSON value only there), a `box`/`geometry`/`geography` column, a binary cell outside a `bytea` column, or a cell that customises its serialisation is refused; use `.values()` for those. A batch aliased like a model table is refused: give it another alias.
-- **Hooks.** `beforeMutation` hooks see `operation: 'insert_select'` or `'upsert_select'` with no rewritable `data`, under the hook contract of every mutation. With a CTE source, the intent's `ctes` list, each CTE and each unnest CTE's arrays are frozen copies taken when the statement is issued; the cells themselves (a JSON object) are not copied.
+- **Limits.** `maxBatchSize` applies to batch and `.values()` sources. A CTE source does not have a known row count during compilation and cannot use this option. For `.fromUnnest(columns, types)`, declare the PostgreSQL type of each source column. PostgreSQL then applies the target's assignment conversions. Use `json` or `jsonb` for JSON array cells in `fromUnnest`. Use a typed SQL source with individual values for native array cells or types with non-comma array delimiters such as `box`. Direct batch writes reject empty batches, unequal array lengths, non-JSON array cells, non-comma delimiter types, binary cells outside `bytea`, and cells that customize serialization. Use `.values()` for those cases. Give the batch an alias distinct from model table names.
+- **Hooks.** A typed `fromUnnest` call captures the column names, outer arrays and type declarations together. `beforeMutation` observes an `insert_select` or `upsert_select` intent with read-only CTE declarations and outer arrays. Nested cell objects retain their original references.
+
+### Numeric comparisons
+
+PostgreSQL compares a `numeric` column with the exact decimal input sent for a
+JavaScript number. Matches that depended on rounding through `float8` disappear.
+To compare deliberately at double precision, cast the column and the bound
+operand explicitly:
+
+```typescript
+await orm.raw(
+  'SELECT id FROM measurements WHERE CAST(amount AS double precision) = ANY(CAST($1 AS double precision[]))',
+  [[0.1]],
+);
+```
+
+For narrow integer columns, every member of an inferred array must fit the
+column's PostgreSQL type. Filter out invalid members or write a comparison
+with a wider, explicitly chosen type.
 
 ## Safety Rules
 

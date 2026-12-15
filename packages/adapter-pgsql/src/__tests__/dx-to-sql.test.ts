@@ -396,7 +396,7 @@ describe('mutation where() calls combine with AND (#1063)', () => {
 			.where(or(isNull('name'), isDistinctFrom('kind', 'fn')))
 			.dump();
 		expect(ws(dump.sql)).toEqual(
-			'UPDATE symbols SET exported = $1 WHERE symbols.id = ANY (CAST($2 AS int4[])) AND (symbols.name IS NULL OR symbols.kind IS DISTINCT FROM $3)',
+			'UPDATE symbols SET exported = $1 WHERE symbols.id = ANY ($2) AND (symbols.name IS NULL OR symbols.kind IS DISTINCT FROM $3)',
 		);
 		expect(dump.parameters).toEqual([true, [1, 2], 'fn']);
 	});

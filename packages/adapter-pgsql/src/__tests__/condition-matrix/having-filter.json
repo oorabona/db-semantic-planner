@@ -620,7 +620,7 @@
 			"position": "having-filter",
 			"kind": "any",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE users.score = ANY (CAST($1 AS int4[]))) > $2",
+			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE users.score = ANY ($1)) > $2",
 			"params": [[3, 5], 19],
 			"error": null
 		},
@@ -628,7 +628,7 @@
 			"position": "having-filter",
 			"kind": "any",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE users.score = ANY (CAST($1 AS int4[])) AND users.score = $2) > $3",
+			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE users.score = ANY ($1) AND users.score = $2) > $3",
 			"params": [[3, 5], 13, 19],
 			"error": null
 		},
@@ -636,7 +636,7 @@
 			"position": "having-filter",
 			"kind": "any",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE users.score = ANY (CAST($1 AS int4[])) OR users.score = $2) > $3",
+			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE users.score = ANY ($1) OR users.score = $2) > $3",
 			"params": [[3, 5], 13, 19],
 			"error": null
 		},
@@ -644,7 +644,7 @@
 			"position": "having-filter",
 			"kind": "any",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE NOT (users.score = ANY (CAST($1 AS int4[])))) > $2",
+			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE NOT (users.score = ANY ($1))) > $2",
 			"params": [[3, 5], 19],
 			"error": null
 		},
@@ -652,7 +652,7 @@
 			"position": "having-filter",
 			"kind": "any",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE users.score = $1 AND (NOT (users.score = ANY (CAST($2 AS int4[]))) OR users.score = $3)) > $4",
+			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE users.score = $1 AND (NOT (users.score = ANY ($2)) OR users.score = $3)) > $4",
 			"params": [13, [3, 5], 17, 19],
 			"error": null
 		},
@@ -660,7 +660,7 @@
 			"position": "having-filter",
 			"kind": "any-empty",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE users.score = ANY (CAST($1 AS int4[]))) > $2",
+			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE users.score = ANY ($1)) > $2",
 			"params": [[], 19],
 			"error": null
 		},
@@ -668,7 +668,7 @@
 			"position": "having-filter",
 			"kind": "any-empty",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE users.score = ANY (CAST($1 AS int4[])) AND users.score = $2) > $3",
+			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE users.score = ANY ($1) AND users.score = $2) > $3",
 			"params": [[], 13, 19],
 			"error": null
 		},
@@ -676,7 +676,7 @@
 			"position": "having-filter",
 			"kind": "any-empty",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE users.score = ANY (CAST($1 AS int4[])) OR users.score = $2) > $3",
+			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE users.score = ANY ($1) OR users.score = $2) > $3",
 			"params": [[], 13, 19],
 			"error": null
 		},
@@ -684,7 +684,7 @@
 			"position": "having-filter",
 			"kind": "any-empty",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE NOT (users.score = ANY (CAST($1 AS int4[])))) > $2",
+			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE NOT (users.score = ANY ($1))) > $2",
 			"params": [[], 19],
 			"error": null
 		},
@@ -692,7 +692,7 @@
 			"position": "having-filter",
 			"kind": "any-empty",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE users.score = $1 AND (NOT (users.score = ANY (CAST($2 AS int4[]))) OR users.score = $3)) > $4",
+			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE users.score = $1 AND (NOT (users.score = ANY ($2)) OR users.score = $3)) > $4",
 			"params": [13, [], 17, 19],
 			"error": null
 		},

@@ -199,7 +199,9 @@ orm
   one; a CTE read is typed `unknown`, and `query<T>((db) => …)` gives the final result its type. A plain builder
   must be rooted on a model table (a name that is not one is refused): read a CTE through the callback. A plain
   builder on a table that an earlier unnest CTE of the same name shadows reads that CTE. A CTE may also take an unnest source,
-  `.fromUnnest({ col: [...] })`, and the two kinds mix in one chain.
+  `.fromUnnest({ col: [...] }, { col: 'int4' })`, and the two kinds mix in one chain.
+  Declare a PostgreSQL element type for each column, even when its array is empty.
+  `withIndex()` numbers the source rows from zero.
 - **Reading a CTE.** A body reads the CTEs declared before it, by name: in `db.select`, in a join with an `on`
   condition (`.join('raw', { as: 'r', on: … })`) and in a scalar subquery (`subquery('raw').count()`). A body does
   not see its own name or a later CTE's name: such a name reads the declared table of that name, and is refused when

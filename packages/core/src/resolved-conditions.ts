@@ -1465,14 +1465,6 @@ export function resolveConditionContext(
 			bound: authored !== undefined,
 		};
 	};
-	const rangeParameter = (value: unknown): ResolvedParameter => {
-		const authored = parameter(value, 'range');
-		if (authored.bound) return authored;
-		if (typeof value === 'string' && /^\[.*,.*[)\]]$/.test(value))
-			return authored;
-		return { ...authored, cast: 'range-element' };
-	};
-
 	const listParameter = (
 		raw: unknown,
 		cast: 'any-array' | 'column-array',
@@ -1733,6 +1725,9 @@ export function resolveConditionContext(
 					kind: 'range',
 					left: left(),
 					operator: node.operator,
+					operandRole:
+						node.operandRole ??
+						(node.operator === 'contains' ? 'element' : 'range'),
 					value:
 						rangeValue !== undefined
 							? {
@@ -1746,11 +1741,7 @@ export function resolveConditionContext(
 										| '()'
 										| '(]',
 								}
-							: node.operator === 'between'
-								? parameter(node.value)
-								: mode?.include
-									? { ...rangeParameter(node.value), cast: 'none' }
-									: rangeParameter(node.value),
+							: parameter(node.value),
 				};
 			}
 			case 'jsonContains':

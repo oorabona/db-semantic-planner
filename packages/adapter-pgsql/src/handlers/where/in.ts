@@ -21,14 +21,15 @@ import { createParamRef, createTypeCastParamRef } from '../../param-ref.js';
 import { commonTableExpression } from '../../statement-ast.js';
 import type { CompilerState } from '../types.js';
 
-function checkedArrayOperand(
+export function checkedArrayOperand(
 	columnNode: Node,
 	values: unknown[],
 	paramNode: Node,
 	operator: '=' | '<>',
 	kind: 'AEXPR_OP_ANY' | 'AEXPR_OP_ALL',
+	operation = 'inArray',
 ): Node {
-	const guard = guardColumnArrayNulls([values], [paramNode], () => 'inArray');
+	const guard = guardColumnArrayNulls([values], [paramNode], () => operation);
 	if (guard === undefined) return paramNode;
 	const paramRef =
 		'TypeCast' in paramNode ? (paramNode.TypeCast.arg ?? paramNode) : paramNode;
@@ -73,68 +74,6 @@ function checkedArrayOperand(
 }
 
 /**
- * Create IN expression using = ANY($N)
- * Uses AEXPR_OP_ANY to avoid pg-deparse quoting "any" as an identifier
- */
-function createInExpr(
-	columnNode: Node,
-	state: CompilerState,
-	values: unknown[],
-	columnType?: string,
-): Node {
-	state.paramIndex++;
-	state.parameters.push(values);
-	const paramNode = columnType
-		? createTypeCastParamRef(state.paramIndex, columnType, true)
-		: createParamRef(state.paramIndex);
-	return {
-		A_Expr: {
-			kind: 'AEXPR_OP_ANY',
-			name: [{ String: { sval: '=' } }],
-			lexpr: columnNode,
-			rexpr: checkedArrayOperand(
-				columnNode,
-				values,
-				paramNode,
-				'=',
-				'AEXPR_OP_ANY',
-			),
-		},
-	};
-}
-
-/**
- * Create NOT IN expression using <> ALL($N)
- * Uses AEXPR_OP_ALL to avoid pg-deparse quoting "all" as an identifier
- */
-function createNotInExpr(
-	columnNode: Node,
-	state: CompilerState,
-	values: unknown[],
-	columnType?: string,
-): Node {
-	state.paramIndex++;
-	state.parameters.push(values);
-	const paramNode = columnType
-		? createTypeCastParamRef(state.paramIndex, columnType, true)
-		: createParamRef(state.paramIndex);
-	return {
-		A_Expr: {
-			kind: 'AEXPR_OP_ALL',
-			name: [{ String: { sval: '<>' } }],
-			lexpr: columnNode,
-			rexpr: checkedArrayOperand(
-				columnNode,
-				values,
-				paramNode,
-				'<>',
-				'AEXPR_OP_ALL',
-			),
-		},
-	};
-}
-
-/**
  * Create portable IN/NOT IN expression using one parameter per list item.
  * Used when the target dialect does not support native array parameters.
  */
@@ -171,11 +110,24 @@ export function compileInValues(
 	negated: boolean,
 	columnType: string | undefined,
 	supportsArrays: boolean,
+	declaredType?: string,
 ): Node {
 	if (!values.length) return booleanConstNode(negated);
 	if (!supportsArrays)
 		return createLiteralInListExpr(column, state, values, negated, columnType);
-	return negated
-		? createNotInExpr(column, state, values, columnType)
-		: createInExpr(column, state, values, columnType);
+	const index = ++state.paramIndex;
+	state.parameters.push(values);
+	const param = declaredType
+		? createTypeCastParamRef(index, declaredType, true)
+		: createParamRef(index);
+	const operator = negated ? '<>' : '=';
+	const kind = negated ? 'AEXPR_OP_ALL' : 'AEXPR_OP_ANY';
+	return {
+		A_Expr: {
+			kind,
+			name: [{ String: { sval: operator } }],
+			lexpr: column,
+			rexpr: checkedArrayOperand(column, values, param, operator, kind),
+		},
+	};
 }

@@ -205,6 +205,7 @@ export type ResolvedCondition =
 			readonly kind: 'range';
 			readonly left: ResolvedColumnOperand;
 			readonly operator: RangeOperator;
+			readonly operandRole?: 'array' | 'range' | 'element';
 			/**
 			 * A scalar or range-literal operand is one parameter. A `RangeValue`
 			 * (`{ lower, upper, bounds }`) is a range constructor call named after

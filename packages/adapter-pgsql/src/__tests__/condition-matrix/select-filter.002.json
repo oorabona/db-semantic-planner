@@ -100,7 +100,7 @@
 			"position": "select-filter",
 			"kind": "range-contains-point",
 			"shape": "leaf",
-			"sql": "SELECT count(*) FILTER (WHERE users.period @> CAST($1 AS date)) AS n FROM users",
+			"sql": "SELECT count(*) FILTER (WHERE users.period @> CASE WHEN false THEN pg_catalog.lower(users.period) ELSE $1 END) AS n FROM users",
 			"params": ["2026-01-15"],
 			"error": null
 		},
@@ -108,7 +108,7 @@
 			"position": "select-filter",
 			"kind": "range-contains-point",
 			"shape": "and",
-			"sql": "SELECT count(*) FILTER (WHERE users.period @> CAST($1 AS date) AND users.score = $2) AS n FROM users",
+			"sql": "SELECT count(*) FILTER (WHERE users.period @> CASE WHEN false THEN pg_catalog.lower(users.period) ELSE $1 END AND users.score = $2) AS n FROM users",
 			"params": ["2026-01-15", 13],
 			"error": null
 		},
@@ -116,7 +116,7 @@
 			"position": "select-filter",
 			"kind": "range-contains-point",
 			"shape": "or",
-			"sql": "SELECT count(*) FILTER (WHERE users.period @> CAST($1 AS date) OR users.score = $2) AS n FROM users",
+			"sql": "SELECT count(*) FILTER (WHERE users.period @> CASE WHEN false THEN pg_catalog.lower(users.period) ELSE $1 END OR users.score = $2) AS n FROM users",
 			"params": ["2026-01-15", 13],
 			"error": null
 		},
@@ -124,7 +124,7 @@
 			"position": "select-filter",
 			"kind": "range-contains-point",
 			"shape": "not",
-			"sql": "SELECT count(*) FILTER (WHERE NOT (users.period @> CAST($1 AS date))) AS n FROM users",
+			"sql": "SELECT count(*) FILTER (WHERE NOT (users.period @> CASE WHEN false THEN pg_catalog.lower(users.period) ELSE $1 END)) AS n FROM users",
 			"params": ["2026-01-15"],
 			"error": null
 		},
@@ -132,7 +132,7 @@
 			"position": "select-filter",
 			"kind": "range-contains-point",
 			"shape": "two-level",
-			"sql": "SELECT count(*) FILTER (WHERE users.score = $1 AND (NOT (users.period @> CAST($2 AS date)) OR users.score = $3)) AS n FROM users",
+			"sql": "SELECT count(*) FILTER (WHERE users.score = $1 AND (NOT (users.period @> CASE WHEN false THEN pg_catalog.lower(users.period) ELSE $2 END) OR users.score = $3)) AS n FROM users",
 			"params": [13, "2026-01-15", 17],
 			"error": null
 		},

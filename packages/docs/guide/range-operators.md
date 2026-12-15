@@ -85,8 +85,12 @@ compiles to the column's range constructor with its bounds as the third argument
 - In a schema default filter, a bound may only read the filtered table: a subquery or another table's column is
   refused, as it is on the right of `eq`.
 
-`rangeContains` also takes a scalar element (`rangeContains('validity', '2024-06-15')`, cast to the element type)
-or an expression operand (`rangeContains('span', exprRef('score'))` gives `span @> score`).
+`rangeContains` also takes a scalar element, such as `rangeContains('validity', '2024-06-15')`.
+PostgreSQL gets the element type from the actual range column.
+An expression operand keeps its type. For example, `rangeContains('span', exprRef('score'))` gives `span @> score`.
+Use `rangeContains('span', cast(param(value), 'int4range'))` to bind a string containing a whole range.
+NQL's structural `where span contains [1,5)` expresses a range. Interpolated strings in
+a scalar containment position are bound as elements. An explicit array binding keeps its array overload.
 
 ---
 

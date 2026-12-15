@@ -323,6 +323,13 @@ function compileRange(
 		kind: 'range',
 		field,
 		operator: rangeExpr.operator,
+		operandRole: rangeExpr.range
+			? 'range'
+			: Array.isArray(paramValue(rangeValue))
+				? 'array'
+				: rangeExpr.operator === 'contains'
+					? 'element'
+					: 'range',
 		value: rangeValue as WhereRangeIntent['value'],
 	};
 	return result;

@@ -1,22 +1,16 @@
 /**
- * S-2: originalDbType + CAST round-trip (E2E with real PostgreSQL)
+ * S-2: originalDbType round-trip and contextual comparison (E2E with PostgreSQL)
  * S-3: SET DEFAULT FK round-trip (E2E with real PostgreSQL)
  *
  * These tests prove that the mock-based coverage in param-type-cast.test.ts and
  * the introspection unit tests actually match real PostgreSQL behaviour:
  *
- * originalDbType round-trip: introspect() sets originalDbType from udt_name
- *      ('int4') for a plain integer column (no type modifier), and the compiler
- *      emits CAST($1 AS int4) when querying nullable integer columns. Typmod-bearing
- *      types instead get the faithful format_type value (varchar(120), ...) (#261).
+ * Introspection records the original type ('int4' for a plain integer).
+ * Types with modifiers retain format_type (e.g. varchar(120), #261).
+ * PostgreSQL uses column context for comparison binds.
  *
  * S-3: introspect() correctly maps PostgreSQL's "SET DEFAULT" delete_rule to the
  *      OnDeleteAction 'SET DEFAULT' — proving mapDeleteRule() is not mock-only.
- *
- * Regression gate for the originalDbType round-trip:
- *   Break the format_type-sourced originalDbType in buildTableIR → this test
- *   fails because the column loses its originalDbType → no CAST in SQL.
- *   Restore → test passes.
  */
 
 import {
@@ -125,7 +119,7 @@ describe('S-2: originalDbType + CAST round-trip (real PostgreSQL)', () => {
 		expect(col?.originalDbType).not.toBe('INT4');
 	});
 
-	it('compiled SQL contains CAST($1 AS int4) for nullable integer WHERE clause', async () => {
+	it('infers a nullable integer comparison type from the introspected column', async () => {
 		const pool = await getTestPool();
 		const model = await introspect(pool, { schema: S2_SCHEMA });
 
@@ -142,16 +136,13 @@ describe('S-2: originalDbType + CAST round-trip (real PostgreSQL)', () => {
 			.where(eq('fk_id', 42))
 			.dump();
 
-		// The key assertion: originalDbType ('int4') propagated through to the WHERE
-		// compilation, producing an explicit CAST to avoid pg type ambiguity.
-		// If originalDbType was not set by introspection, this becomes plain $1.
-		expect(dump.sql).toContain('CAST($1 AS int4)');
+		expect(dump.sql).toBe(
+			`SELECT items.* FROM ${S2_SCHEMA}.items WHERE items.fk_id = $1`,
+		);
 		expect(dump.params).toEqual([42]);
 	});
 
-	it('regression gate: without originalDbType the CAST is absent (validates gate)', async () => {
-		// Simulate a manually-constructed schema without originalDbType (e.g. code-first schema).
-		// This proves that the CAST above comes from introspection, not some global default.
+	it('leaves the comparison untyped with a code-first model', async () => {
 		const { schema: schemaFn } = await import('@dbsp/core');
 		const manualSchema = schemaFn({
 			items: {
@@ -167,8 +158,7 @@ describe('S-2: originalDbType + CAST round-trip (real PostgreSQL)', () => {
 
 		const dump = orm.select('items').where(eq('fk_id', 42)).dump();
 
-		// Manual schema has no originalDbType → no CAST emitted.
-		expect(dump.sql).not.toContain('CAST($1');
+		expect(dump.sql).toBe('SELECT items.* FROM items WHERE items.fk_id = $1');
 		expect(dump.params).toEqual([42]);
 	});
 
@@ -198,7 +188,6 @@ describe('S-2: originalDbType + CAST round-trip (real PostgreSQL)', () => {
 		// Pass model (IntrospectedModelIR extends ModelIR) directly.
 		const orm = createOrm({ model, adapter });
 
-		// The query uses CAST($1 AS int4) in WHERE — must succeed against real PG.
 		const rows = await orm
 			.withSchema(S2_SCHEMA)
 			.select('items')

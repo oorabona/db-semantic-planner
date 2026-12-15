@@ -1370,7 +1370,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 				base()
 					.onConflict(['id'])
 					.doUpdate({ period: '[2024-01-01,2024-02-01)' }),
-				' ON CONFLICT (id) DO UPDATE SET period = CAST($5 AS daterange)',
+				' ON CONFLICT (id) DO UPDATE SET period = $5',
 				[...P, 't', '[2024-01-01,2024-02-01)'],
 			],
 			[
@@ -1569,7 +1569,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		let captured: { execute(): Promise<unknown> } | undefined;
 		recorded
 			.withCte('c')
-			.fromUnnest({ id: [1], score: [2] })
+			.fromUnnest({ id: [1], score: [2] }, { id: 'int4', score: 'int4' })
 			.query((db: any) => {
 				captured = db.insert('archive').from('c', { columns: ['id', 'score'] });
 				return db.select('c');
@@ -1587,7 +1587,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		]);
 		expect(sent).toEqual([
 			{
-				sql: 'INSERT INTO archive (id, score) WITH c AS (SELECT t.id AS id, t.score AS score FROM unnest(CAST($1 AS int4[]), CAST($2 AS int4[])) AS t(id, score)) SELECT c.id, c.score FROM c',
+				sql: 'INSERT INTO archive (id, score) WITH c AS (SELECT t.id AS id, t.score AS score FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score) AS t) SELECT c.id, c.score FROM c',
 				params: [[1], [2]],
 			},
 		]);
@@ -1604,7 +1604,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 		);
 		await waiting.orm
 			.withCte('c')
-			.fromUnnest({ id: ids, score: [2] })
+			.fromUnnest({ id: ids, score: [2] }, { id: 'int4', score: 'int4' })
 			.query((db: any) =>
 				db.insert('archive').from('c', { columns: ['id', 'score'] }),
 			)
@@ -1618,6 +1618,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 					kind: 'unnestCte',
 					name: 'c',
 					columns: { id: [9], score: [9] },
+					types: { id: 'int4', score: 'int4' },
 				};
 			},
 			(intent) => {
@@ -1637,7 +1638,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			await expect(
 				editing.orm
 					.withCte('c')
-					.fromUnnest({ id: [1], score: [2] })
+					.fromUnnest({ id: [1], score: [2] }, { id: 'int4', score: 'int4' })
 					.query((db: any) =>
 						db.insert('archive').from('c', { columns: ['id', 'score'] }),
 					)

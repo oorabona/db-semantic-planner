@@ -562,7 +562,9 @@ describe('raw aggregate FILTER resolves through the root resolver (#891 slice 3)
 				v.db.model,
 			),
 		).toEqual({
-			sql: counted('users.period @> CAST($1 AS date)'),
+			sql: counted(
+				'users.period @> CASE WHEN false THEN pg_catalog.lower(users.period) ELSE $1 END',
+			),
 			params: ['2024-01-05'],
 		});
 		expect(

@@ -147,6 +147,7 @@ export type CteSelectFactory = (name: string) => QueryBuilder<unknown>;
 type UnnestSource = {
 	readonly kind: 'unnest';
 	readonly columns: Record<string, readonly unknown[]>;
+	readonly types?: Readonly<Record<string, string>>;
 };
 type QuerySource = {
 	readonly kind: 'query';
@@ -252,8 +253,12 @@ export class CteBuilder<
 	 * same length. A second call replaces the first.
 	 *
 	 * @param columns - A record of column name → array of values.
+	 * @param types - PostgreSQL element types keyed by column name.
 	 */
-	fromUnnest(columns: Record<string, readonly unknown[]>): this {
+	fromUnnest(
+		columns: Record<string, readonly unknown[]>,
+		types?: Readonly<Record<string, string>>,
+	): this {
 		if (this.source?.kind === 'query')
 			refuse(`CTE '${this.cteName}' already has a source`);
 		const lengths = Object.values(columns).map((arr) => arr.length);
@@ -263,12 +268,16 @@ export class CteBuilder<
 				`Array length mismatch in CTE unnest columns: lengths are [${lengths.join(', ')}]`,
 			);
 		}
-		this.source = { kind: 'unnest', columns };
+		this.source = {
+			kind: 'unnest',
+			columns: types === undefined ? columns : copyUnnestColumns(columns),
+			...(types !== undefined && { types: Object.freeze({ ...types }) }),
+		};
 		return this;
 	}
 
 	/**
-	 * Add a 0-based ordinality index column (uses WITH ORDINALITY). Applies
+	 * Add a 0-based ordinality index column. Applies
 	 * only to a CTE from `fromUnnest()`.
 	 *
 	 * @param columnName - The name of the index column in the CTE.
@@ -610,11 +619,20 @@ export class CteQueryBuilder<TResult = unknown> {
 	}
 }
 
+function copyUnnestColumns(columns: Record<string, readonly unknown[]>) {
+	return Object.freeze(
+		Object.fromEntries(
+			Object.entries(columns).map(([name, values]) => [
+				name,
+				Array.isArray(values) ? Object.freeze([...values]) : values,
+			]),
+		),
+	);
+}
+
 /**
- * Issue a chain's declarations: each body with the names of the CTEs
- * declared before it. A mutation's issuance (`copyArrays`) copies and
- * freezes each unnest CTE's arrays, so a later change to the caller's arrays
- * does not reach a statement already issued (#1212); a read keeps them.
+ * Issue each CTE with its visible predecessors. Typed sources already own
+ * their outer arrays. Preserve the mutation snapshot for untyped sources.
  */
 function issueDeclarations(
 	declarations: readonly CteDeclaration[],
@@ -630,19 +648,13 @@ function issueDeclarations(
 			ctes.push({
 				kind: 'unnestCte',
 				name: declaration.name,
-				columns: copyArrays
-					? Object.freeze(
-							Object.fromEntries(
-								Object.entries(declaration.source.columns).map(
-									// A non-array reaches the adapter, which refuses it by name.
-									([column, values]) => [
-										column,
-										Array.isArray(values) ? Object.freeze([...values]) : values,
-									],
-								),
-							),
-						)
-					: declaration.source.columns,
+				columns:
+					copyArrays && declaration.source.types === undefined
+						? copyUnnestColumns(declaration.source.columns)
+						: declaration.source.columns,
+				...(declaration.source.types !== undefined && {
+					types: declaration.source.types,
+				}),
 				...(declaration.indexColumn !== undefined && {
 					indexColumn: declaration.indexColumn,
 				}),
