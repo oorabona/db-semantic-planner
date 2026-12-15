@@ -1,10 +1,15 @@
-const guardedArrays = new WeakMap<unknown[], unknown[][]>();
+let guardedArrays = new WeakMap<unknown[], unknown[][]>();
 const capturedJsonWrappers = new WeakSet<object>();
 const jsonWrapperSources = new WeakMap<object, object>();
 const pendingSnapshots = new WeakMap<readonly unknown[], readonly unknown[]>();
 const compiledSnapshots = new WeakMap<object, readonly unknown[]>();
 const objectTag = (value: object): string =>
 	Object.prototype.toString.call(value);
+
+/** Discard observations abandoned by an earlier failed compilation. */
+export function beginGuardCapture(): void {
+	guardedArrays = new WeakMap<unknown[], unknown[][]>();
+}
 
 export function hasCustomPostgresSerializer(value: object): boolean {
 	for (

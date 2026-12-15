@@ -1098,12 +1098,16 @@ function compileResolvedConditionUnchecked(
 			);
 		case 'expression': {
 			if (tree.comparison) assertComparisonOperator(tree.comparison.operator);
+			const referenceType =
+				tree.expression.kind === 'ref'
+					? columnType(tree.expression.operand, ctx, state)
+					: undefined;
 			const arrayType =
 				tree.expression.kind === 'cast' &&
 				isKnownNativeArrayType(tree.expression.typeName)
 					? arrayAssignmentBaseType(tree.expression.typeName)
-					: tree.expression.kind === 'ref'
-						? columnType(tree.expression.operand, ctx, state)
+					: referenceType !== undefined && isKnownNativeArrayType(referenceType)
+						? referenceType
 						: undefined;
 			const left = compileResolvedExpressionUnchecked(
 				tree.expression,

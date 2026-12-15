@@ -283,7 +283,7 @@ describe('captured compiled parameters', () => {
 	});
 
 	it('reuses typed ANY templates only for the same null-position guard', async () => {
-		const { orm, pool } = captureReadFixture();
+		const { orm, pool, adapter } = captureReadFixture();
 		const read = (values: (number | null)[]) =>
 			orm.select('symbols').columns(['id']).where(any('id', values));
 		const plain = read([1, 2]);
@@ -330,12 +330,31 @@ describe('captured compiled parameters', () => {
 		const hitValues = [5, null] as (number | null)[];
 		const hitQuery = read(hitValues);
 		const publishedHit = hitQuery.dump();
+		const underlyingExecute = adapter.execute.bind(adapter);
+		const observedQueries: Parameters<typeof adapter.execute>[0][] = [];
+		const executeSpy = vi
+			.spyOn(adapter, 'execute')
+			.mockImplementation((compiled) => {
+				if (compiled.sql === atTwo) {
+					if (observedQueries.length === 0) {
+						expect(compiled.parameters).toStrictEqual([[5, null]]);
+						const published = compiled.parameters[0] as unknown[];
+						expect(Object.is(published, hitValues)).toBe(false);
+						published[0] = 900;
+					}
+					observedQueries.push(compiled);
+				}
+				return underlyingExecute(compiled);
+			});
 		const secondHit = hitCounters();
 		await hitQuery.all();
 		secondHit();
+		expect(pool.query).toHaveBeenLastCalledWith(atTwo, [[5, null]]);
 		hitValues[0] = 6;
 		(publishedHit.params[0] as (number | string | null)[])[1] = 'published';
 		await hitQuery.all();
+		expect(observedQueries).toHaveLength(2);
+		executeSpy.mockRestore();
 		expect(pool.query).toHaveBeenLastCalledWith(atTwo, [[5, null]]);
 		const movedHit = hitCounters();
 		await read([null, 4]).all();
@@ -343,6 +362,23 @@ describe('captured compiled parameters', () => {
 		expect(pool.query).toHaveBeenLastCalledWith(atOne, [[null, 4]]);
 		await undefinedLeaf.all();
 		await sparseHole.all();
+		const pinnedQuery = vi.fn(async () => ({
+			rows: [],
+			rowCount: 0,
+			command: 'SELECT',
+			fields: [],
+			oid: 0,
+		}));
+		vi.mocked(pool.connect as () => Promise<PoolClient>).mockResolvedValue({
+			query: pinnedQuery,
+			release: vi.fn(),
+			on: vi.fn(),
+			removeListener: vi.fn(),
+		} as unknown as PoolClient);
+		await adapter.withPinnedConnection(async (pinned) => {
+			await pinned.execute(observedQueries[0]!);
+		});
+		expect(pinnedQuery).toHaveBeenCalledWith(atTwo, [[5, null]]);
 	});
 
 	it('executes a selectExpression from its compile-time array value', async () => {

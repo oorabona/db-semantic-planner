@@ -57,7 +57,7 @@ import {
 } from 'vitest';
 import {
 	createPgAdapter,
-	type PgAdapter,
+	PgAdapter,
 	PgTransactionAbortedError,
 } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
 import {
@@ -118,6 +118,100 @@ const db = schema({
 describe('known native array parameters (#1338)', () => {
 	// The public row type remains scalar; these tests exercise explicit database array types.
 	const nativeArray = (value: unknown[]): string => value as unknown as string;
+	it.each(['force_generic_plan', 'force_custom_plan'] as const)(
+		'discards an abandoned guard observation after a failed compile with %s',
+		async (plan) => {
+			const client = await (await getTestPool()).connect();
+			try {
+				await client.query(`SET plan_cache_mode = ${plan}`);
+				const adapter = createPgAdapter(client, {
+					borrowedClient: true,
+					preparedStatements: true,
+					model: arraySchema.model,
+				});
+				for (const setting of ['on', 'off'] as const) {
+					await client.query(`SET array_nulls = ${setting}`);
+					const source = ['a', null] as (string | null)[];
+					const first = {
+						kind: 'cast' as const,
+						typeName: 'text[]',
+						expr: { kind: 'param' as const, value: source },
+					};
+					expect(() =>
+						adapter.compileSelectExpression({
+							kind: 'array',
+							elements: [
+								first,
+								{
+									kind: 'cast',
+									typeName: 123,
+									expr: { kind: 'param', value: 1 },
+								},
+							],
+						} as never),
+					).toThrow('cast(): typeName must be a plain string, got number.');
+					source[1] = 'b';
+					const compiled = adapter.compileSelectExpression(first);
+					expect([compiled.sql, compiled.parameters]).toStrictEqual([
+						'SELECT CAST($1 AS text[])',
+						[['a', 'b']],
+					]);
+					expect(await adapter.execute(compiled)).toStrictEqual([
+						{ text: ['a', 'b'] },
+					]);
+					expect(await adapter.execute(compiled)).toStrictEqual([
+						{ text: ['a', 'b'] },
+					]);
+				}
+			} finally {
+				await client.query('RESET array_nulls; RESET plan_cache_mode');
+				client.release();
+			}
+		},
+	);
+	it.each(['force_generic_plan', 'force_custom_plan'] as const)(
+		'keeps scalar expression comparisons outside the array guard with %s',
+		async (plan) => {
+			const client = await (await getTestPool()).connect();
+			try {
+				await client.query(
+					`CREATE TEMP TABLE array_parameter_1338 (id integer PRIMARY KEY, label text, tags text[]); INSERT INTO array_parameter_1338 VALUES (1, '{"a",NULL}', ARRAY['old','saved'])`,
+				);
+				await client.query(`SET plan_cache_mode = ${plan}`);
+				const db = createOrm({
+					schema: schema({
+						array_parameter_1338: {
+							id: { type: 'integer', primaryKey: true },
+							label: { type: 'text', dbType: 'text' },
+							tags: { type: 'text', dbType: 'text[]' },
+						},
+					}),
+					adapter: createPgAdapter(client, {
+						borrowedClient: true,
+						preparedStatements: true,
+					}),
+				});
+				const read = db
+					.select('array_parameter_1338')
+					.columns(['id'])
+					.where(exprRef('label').eq(param(['a', null])));
+				expect([read.dump().sql, read.dump().params]).toStrictEqual([
+					'SELECT array_parameter_1338.id FROM array_parameter_1338 WHERE array_parameter_1338.label = $1',
+					[['a', null]],
+				]);
+				for (const setting of ['on', 'off'] as const) {
+					await client.query(`SET array_nulls = ${setting}`);
+					expect(await read.all()).toStrictEqual([{ id: 1 }]);
+					expect(await read.all()).toStrictEqual([{ id: 1 }]);
+				}
+			} finally {
+				await client.query(
+					'RESET array_nulls; RESET plan_cache_mode; DROP TABLE IF EXISTS pg_temp.array_parameter_1338',
+				);
+				client.release();
+			}
+		},
+	);
 	it('keeps the NQL ARRAY constructor syntax bound tracked in #1398', () => {
 		const result = compileNql(
 			'array_parameter_1338 | select ARRAY[tags,tags] as nested',
@@ -791,9 +885,33 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 					] as const) {
 						const start = sends.mock.calls.length;
 						for (let repeat = 0; repeat < 2; repeat++) {
+							if (sql === setSql)
+								await client.query(
+									"UPDATE array_parameter_1338 SET tags = ARRAY['old','saved'] WHERE id = 1",
+								);
 							if (setting === 'off')
 								await expect(run()).rejects.toMatchObject({ code: '22P02' });
-							else await run();
+							else {
+								const result = await run();
+								if (sql === anySql) expect(result).toStrictEqual([{ id: 1 }]);
+								if (sql === cteSql)
+									expect(result).toStrictEqual([
+										{ label: 'a' },
+										{ label: null },
+									]);
+							}
+							if (sql === setSql)
+								expect(
+									(
+										await client.query(
+											'SELECT tags::text AS text, tags[2] IS NULL AS is_null FROM array_parameter_1338 WHERE id = 1',
+										)
+									).rows,
+								).toStrictEqual([
+									setting === 'on'
+										? { text: '{a,NULL}', is_null: true }
+										: { text: '{old,saved}', is_null: false },
+								]);
 						}
 						const sent = sends.mock.calls
 							.slice(start)
@@ -816,7 +934,11 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 								'SELECT tags::text AS text, tags[2] IS NULL AS is_null FROM array_parameter_1338 WHERE id = 1',
 							)
 						).rows,
-					).toStrictEqual([{ text: '{a,NULL}', is_null: true }]);
+					).toStrictEqual([
+						setting === 'on'
+							? { text: '{a,NULL}', is_null: true }
+							: { text: '{old,saved}', is_null: false },
+					]);
 				}
 			} finally {
 				sends?.mockRestore();
@@ -1924,6 +2046,9 @@ saved | select id, boxes`;
 						declared,
 						introspected as unknown as typeof declared,
 					].entries()) {
+						await client.query(
+							`UPDATE ${scope}.records SET tags = ARRAY['old','saved'], scalar = 'old', native = ARRAY['old','saved'] WHERE id = 1`,
+						);
 						expect(
 							db
 								.update('records')

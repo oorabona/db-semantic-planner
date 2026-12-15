@@ -229,7 +229,11 @@ type RowToColumnRefs<TTable extends string, TRow> = {
 export interface SelectExpressionResult {
 	/** Compiled SQL string (e.g. `SELECT nextval('my_seq')`) */
 	readonly sql: string;
-	/** Bound parameters (if any) */
+	/**
+	 * Parameters exposed for inspection. PostgreSQL execution uses the values
+	 * captured when SQL was compiled; editing this list or its nested values does
+	 * not change execute(). Compile a new expression to send different values.
+	 */
 	readonly parameters: readonly unknown[];
 	/**
 	 * Execute the expression against the database.

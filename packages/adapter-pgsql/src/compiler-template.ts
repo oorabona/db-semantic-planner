@@ -6,6 +6,7 @@ import {
 	rebuildCompiledQuery,
 } from '@dbsp/types/adapter-sdk';
 import {
+	beginGuardCapture,
 	detachedPublishedParameters,
 	rememberCompiledCapture,
 } from './compiled-parameter-capture.js';
@@ -64,6 +65,7 @@ export function bindReadTemplate(
 	template: CompiledReadTemplate,
 	values: readonly unknown[],
 ): CompiledQuery {
+	beginGuardCapture();
 	const parameters = new Array<unknown>(template.parameterCount);
 	for (const [slot, positions] of template.positions.entries()) {
 		for (const index of positions) parameters[index] = values[slot];

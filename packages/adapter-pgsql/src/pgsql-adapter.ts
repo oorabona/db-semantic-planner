@@ -128,6 +128,7 @@ import {
 	isKnownNativeArrayType,
 } from './column-array-null-guard.js';
 import {
+	beginGuardCapture,
 	captureParameter,
 	compiledCaptureFor,
 	detachedPublishedParameters,
@@ -4226,6 +4227,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		plan: PlanReport | CompiledNqlQuery,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
+		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		if (isCompiledNqlQuery(plan)) {
 			return this.compileNqlBundle<T>(plan, options, model);
@@ -4256,6 +4258,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		expr: ExpressionIntent,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
+		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		const deps = this.buildCompileDeps(options, model);
 		// Core resolves the whole expression: a FROM-less SELECT has no row, so
@@ -4319,6 +4322,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 *   (binary cells only in bytea); VALUES otherwise.
 	 */
 	compileInsert(intent: InsertIntent, options?: CompileOptions): CompiledQuery {
+		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		const rowShape = inspectMutationRows(intent.values ?? [], {
 			operation: 'insert',
@@ -4354,6 +4358,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		intent: InsertFromIntent,
 		options?: CompileOptions,
 	): CompiledQuery {
+		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		this.assertDeclaredMutationReferences(
 			intent.table,
@@ -4388,6 +4393,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 * Compile an update intent to executable SQL.
 	 */
 	compileUpdate(intent: UpdateIntent, options?: CompileOptions): CompiledQuery {
+		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		this.assertDeclaredMutationReferences(
 			intent.table,
@@ -4423,6 +4429,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		intent: BatchUpdateIntent,
 		options?: CompileOptions,
 	): CompiledQuery {
+		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		return guardCompiledQuery(
 			compileBatchUpdateImpl(
@@ -4438,6 +4445,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 * Compile a delete intent to executable SQL.
 	 */
 	compileDelete(intent: DeleteIntent, options?: CompileOptions): CompiledQuery {
+		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		this.assertDeclaredMutationReferences(
 			intent.table,
@@ -4457,6 +4465,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 * Compile an upsert intent to executable SQL (DX-026).
 	 */
 	compileUpsert(intent: UpsertIntent, options?: CompileOptions): CompiledQuery {
+		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		const rowShape = inspectMutationRows(intent.values ?? [], {
 			operation: 'upsert',
@@ -4501,6 +4510,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		intent: UpsertFromIntent,
 		options?: CompileOptions,
 	): CompiledQuery {
+		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		this.assertDeclaredMutationReferences(
 			intent.table,
@@ -4543,6 +4553,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		intent: InsertSelectIntent,
 		options?: CompileOptions,
 	): CompiledQuery {
+		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		const deps = this.buildCompileDeps(options, model);
 		const prepared = prepareBatchSelect('insert', intent, options, deps);
@@ -4571,6 +4582,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		intent: UpsertSelectIntent,
 		options?: CompileOptions,
 	): CompiledQuery {
+		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		const deps = this.buildCompileDeps(options, model);
 		const prepared = prepareBatchSelect('upsert', intent, options, deps);
@@ -4604,6 +4616,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		model: ModelIR,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
+		beginGuardCapture();
 		const compileOptions: CompileOptions = { ...options, model };
 		return guardCompiledQuery(
 			compileRecursiveImpl<T>(
@@ -4627,6 +4640,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		intent: CteQueryIntent,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
+		beginGuardCapture();
 		const model = this.requireCompileModel(options);
 		return guardCompiledQuery(
 			compileCteQueryImpl<T>(
@@ -4646,6 +4660,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		model: ModelIR,
 		options?: CompileOptions,
 	): CompiledQuery<T> {
+		beginGuardCapture();
 		return guardCompiledQuery(
 			this.compileSetOperationWithBindings<T>(intent, model, options),
 			'set operation',
