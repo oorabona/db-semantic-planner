@@ -70,6 +70,10 @@ export interface CompilerContext {
 		state: CompilerState,
 	) => Node;
 	readonly directRootWhere?: boolean;
+	/** Comparison type for an ANY operand on an explicit write-source range. */
+	readonly writeSourceAnyType?: (
+		operand: import('@dbsp/types').ResolvedColumnOperand,
+	) => 'pg_catalog.uuid' | 'deferred' | undefined;
 	readonly position?: import('../condition-context.js').ConditionPosition;
 	/** Addressed authority for model-backed identifiers. */
 	readonly declaredNames?: DeclaredNameResolver;

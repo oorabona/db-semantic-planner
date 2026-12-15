@@ -213,6 +213,16 @@ import {
 	transactionTimeoutStatements,
 } from './transaction-timeouts.js';
 import { validateIdentifier } from './validate.js';
+import {
+	privatelyNameWriteSources,
+	writeSourceDefinitions,
+} from './write-source-names.js';
+import {
+	isCatalogUuidColumn,
+	isCatalogUuidDeclaration,
+	typeRecursiveWriteSources,
+	writeSourceUuidOutputs,
+} from './write-source-types.js';
 
 // ============================================================================
 // Internal types
@@ -1877,6 +1887,11 @@ function shadowingLocalCteNames(bundle: CompiledNqlQuery): readonly string[] {
 	return bundle.cteQuery?.ctes.map((cte) => cte.name) ?? [];
 }
 
+type NqlWriteSourceContext = {
+	record(name: string, fallback: boolean): void;
+	readonly deferTypes: boolean;
+};
+
 function removeShadowedNqlBindingNames(
 	bindingNames: readonly string[],
 	localCteNames: readonly string[],
@@ -2364,7 +2379,11 @@ function resolveRuntimeBindingCteColumnTypes(
 	});
 }
 
-type RuntimeBindingCte = { cte: Node; parameters: readonly unknown[] };
+type RuntimeBindingCte = {
+	cte: Node;
+	parameters: readonly unknown[];
+	materializedUuidOutputs?: ReadonlySet<string>;
+};
 
 /** A cast to a validated PostgreSQL type text, emitted verbatim. */
 function runtimeBindingCast(arg: Node, pgType: string): Node {
@@ -2496,15 +2515,20 @@ function compileNqlRuntimeBindingCteWithPgTypes(
 		}),
 		whereClause: falseConstant,
 	};
-	return runtimeBindingCteNode(
-		name,
-		binding,
-		parameterOffset,
-		cteName,
-		cteColumns,
-		anchor,
-		pgTypes,
-	);
+	return {
+		...runtimeBindingCteNode(
+			name,
+			binding,
+			parameterOffset,
+			cteName,
+			cteColumns,
+			anchor,
+			pgTypes,
+		),
+		materializedUuidOutputs: new Set(
+			cteColumns.filter((_, index) => isCatalogUuidDeclaration(pgTypes[index])),
+		),
+	};
 }
 
 function compileNqlRuntimeBindingCte(
@@ -2657,15 +2681,35 @@ function compileNqlRuntimeBindingCte(
 					sourceTable,
 					schemaName,
 				);
-	return runtimeBindingCteNode(
-		name,
-		binding,
-		parameterOffset,
-		cteName,
-		emittedColumnNames,
-		anchor,
-		columnTypes,
-	);
+	const physicalAnchor =
+		sourceBinding === undefined && schemaName !== undefined
+			? model?.getTable(sourceTable)
+			: undefined;
+	return {
+		...runtimeBindingCteNode(
+			name,
+			binding,
+			parameterOffset,
+			cteName,
+			emittedColumnNames,
+			anchor,
+			columnTypes,
+		),
+		...(physicalAnchor && {
+			materializedUuidOutputs: new Set(
+				emittedColumnNames.filter(
+					(_, index) =>
+						isCatalogUuidColumn(
+							physicalAnchor.columns.find(
+								({ name }) => name === sourceColumnFor(binding.columns[index]!),
+							),
+						) &&
+						(binding.rows.length === 0 ||
+							isCatalogUuidDeclaration(columnTypes[index])),
+				),
+			),
+		}),
+	};
 }
 
 export function createNqlBindingSelectPlan(
@@ -3611,6 +3655,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		model: ModelIR,
 		bindingNames?: BindingNameRegistry,
 		bindingProjections?: NqlBindingProjectionRegistry,
+		writeSources?: NqlWriteSourceContext,
 	): CompiledQuery {
 		// Compile the original mutation first. Bundle assembly applies an eligible
 		// source policy after the existing validation and parameter budgets.
@@ -3635,13 +3680,27 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					`Declared table '${mutation.table}' emits as '${emittedTable}', which is shadowed by bind or CTE '${emittedTable}' in scope.`,
 				);
 			}
+			if (mutation.sourceQuery !== undefined) {
+				writeSources?.record(
+					mutation.source,
+					!hasBindingName(bindingNames, mutation.source),
+				);
+			}
 		}
+		const mutationDeps =
+			writeSources === undefined
+				? deps
+				: {
+						...deps,
+						deferWriteSourceNaming: true,
+						deferWriteSourceTypes: writeSources.deferTypes,
+					};
 
 		switch (mutation.type) {
 			case 'insert':
 				return compileInsertImpl(mutation, options, deps);
 			case 'insert_from':
-				return compileInsertFromImpl(mutation, options, deps);
+				return compileInsertFromImpl(mutation, options, mutationDeps);
 			case 'update':
 				return compileUpdateImpl(mutation, options, deps);
 			case 'delete':
@@ -3649,7 +3708,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			case 'upsert':
 				return compileUpsertImpl(mutation, options, deps);
 			case 'upsert_from':
-				return compileUpsertFromImpl(mutation, options, deps);
+				return compileUpsertFromImpl(mutation, options, mutationDeps);
 		}
 		throw new Error(
 			`Unsupported NQL mutation type: ${(mutation as { type: string }).type}`,
@@ -3664,6 +3723,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		bindingProjections?: NqlBindingProjectionRegistry,
 		/** The program's final query, whose output names become the row keys. */
 		exposesNames = false,
+		writeSources?: NqlWriteSourceContext,
 	): ProjectionEnvelope<T> {
 		if (bundle.query !== undefined) {
 			const deps = this.buildCompileDeps(
@@ -3764,6 +3824,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						model,
 						bindingNames,
 						bindingProjections,
+						writeSources,
 					),
 					'NQL mutation',
 				),
@@ -3791,6 +3852,17 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const bindingNames =
 			bindingNamesInOrder.length > 0 ? new Set(bindingNamesInOrder) : undefined;
 		const bindingProjections = new Map<string, ProjectionEnvelope>();
+		const selectedSources = new Set<string>();
+		const fallbackSources = new Map<number, string>();
+		const knownSourceTypes = new Map<string, ReadonlySet<string>>();
+		const writeSources: NqlWriteSourceContext = {
+			record(name, fallback) {
+				if (fallback) fallbackSources.set(ctes.length, name);
+				else selectedSources.add(name);
+			},
+			deferTypes:
+				bundle.cteQuery?.ctes.some(({ kind }) => kind === 'rawCte') === true,
+		};
 
 		for (const name of bindingNamesInOrder) {
 			const runtimeBinding = bundle.runtimeBindings?.get(name);
@@ -3834,15 +3906,20 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				);
 				ctes.push(compiledRuntimeBinding.cte);
 				parameters.push(...compiledRuntimeBinding.parameters);
-				bindingProjections.set(
-					name,
-					fromOutputDescriptors({
+				bindingProjections.set(name, {
+					...fromOutputDescriptors({
 						sql: '',
 						parameters: [],
 						columns: runtimeBinding.columns,
 						...(declaredOutputs !== undefined && { declaredOutputs }),
 						emittedOutputKeys: physicalOutputKeys,
 					}),
+					effectiveUuidOutputs:
+						compiledRuntimeBinding.materializedUuidOutputs ?? new Set(),
+				});
+				knownSourceTypes.set(
+					emittedBindName(queryLocal(name)),
+					compiledRuntimeBinding.materializedUuidOutputs ?? new Set(),
 				);
 				continue;
 			}
@@ -3864,6 +3941,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				model,
 				new Set(bindingProjections.keys()),
 				bindingProjections,
+				false,
+				writeSources,
 			);
 			if (isNqlPolicyWrite(bindingBundle.mutation, deps))
 				writes.set(ctes.length, {
@@ -3905,6 +3984,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							}),
 						})
 					: compiled;
+			if (writeSources.deferTypes && bindingBundle.mutation !== undefined)
+				knownSourceTypes.set(
+					cteName,
+					writeSourceUuidOutputs(bindingProjection, model),
+				);
 			ctes.push(
 				commonTableExpression(
 					cteName,
@@ -3915,7 +3999,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				),
 			);
 			parameters.push(...compiled.parameters);
-			bindingProjections.set(name, bindingProjection);
+			const effectiveUuidOutputs = compiled.effectiveUuidOutputs;
+			bindingProjections.set(
+				name,
+				effectiveUuidOutputs === undefined
+					? bindingProjection
+					: { ...bindingProjection, effectiveUuidOutputs },
+			);
 		}
 
 		const leafBundle: CompiledNqlQuery = {
@@ -3935,6 +4025,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			bindingNames,
 			bindingProjections,
 			true,
+			writeSources,
 		);
 		// The binding CTEs' parameters precede the final statement's: the composed
 		// statement is the one the driver numbers on 16 bits (#1156).
@@ -3977,13 +4068,38 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				mutation: leafBundle.mutation,
 				offset: parameters.length,
 			});
-		return applyNqlWriteSourceFilters(
+		const filtered = applyNqlWriteSourceFilters(
 			original,
 			compiledEnvelope,
 			ctes,
 			writes,
 			bindingNamesInOrder,
 			deps,
+		);
+		if (selectedSources.size === 0 && fallbackSources.size === 0)
+			return filtered;
+		const filteredAst = requireStatementAst(
+			fromCompiledQuery(filtered),
+			'the filtered NQL statement',
+		);
+		const typedAst = writeSources.deferTypes
+			? typeRecursiveWriteSources(filteredAst, deps, knownSourceTypes)
+			: filteredAst;
+		const ast = privatelyNameWriteSources(
+			typedAst,
+			writeSourceDefinitions(
+				typedAst,
+				bindingNamesInOrder,
+				selectedSources,
+				fallbackSources,
+			),
+		);
+		return finalizeEnvelope<T>(
+			preserveOneToOne<T>(envelope, {
+				sql: deparseQuoted(ast),
+				parameters: filtered.parameters,
+				ast,
+			}),
 		);
 	}
 
