@@ -474,6 +474,8 @@ export function expressionColumnRefStar(
  * Mutable state maintained during compilation.
  */
 export interface CompilerState {
+	/** The statement resolves some parameter types in PostgreSQL at Parse. */
+	requiresUnnamedExecution?: true;
 	/** Addressed metadata shared across contexts for this compilation. */
 	addressedColumns?: Map<
 		string,

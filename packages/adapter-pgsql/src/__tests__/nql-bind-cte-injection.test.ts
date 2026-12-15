@@ -45,6 +45,7 @@ const testSchema = schema({
 		title: 'string',
 		displayName: 'string',
 	},
+	docs: { id: { type: 'integer', primaryKey: true }, doc: 'json' },
 });
 
 describe('default filters on compiled NQL write sources', () => {
@@ -1238,6 +1239,59 @@ describe('NQL bind CTE identifier injection defense', () => {
 		expect(atLimit.error).toBeUndefined();
 		expect(atLimit.params).toHaveLength(65_535);
 	});
+
+	it.each(['leaf', 'binding'] as const)(
+		'counts one inferred JSON parameter in an NQL mutation %s at the wire limit',
+		{ timeout: 45_000 },
+		(form) => {
+			const document = ' { "n": 1, "n": 2 } ';
+			const rows = Array.from(
+				{ length: 51 },
+				(_, index) => `(id = ${index + 1}, doc = '${document}')`,
+			);
+			const insert = `insert into docs values ${rows.join(', ')}`;
+			const mutation =
+				form === 'leaf'
+					? insert
+					: `${insert} | select id | bind written\nwritten | where id > 0 and id < 60 | select id`;
+			const program = compileNqlBundle(
+				`items | where id > 1 | select id | bind ids\n${mutation}`,
+			);
+			const ids = program.bindings?.get('ids')!;
+			const prefix = form === 'leaf' ? 65_533 : 65_531;
+			const shape = (count: number): CompiledNqlQuery => {
+				const bindings = new Map(program.bindings);
+				bindings.set('ids', {
+					...ids,
+					where: {
+						kind: 'or',
+						conditions: Array.from({ length: count }, (_, value) => ({
+							kind: 'comparison',
+							field: 'id',
+							operator: 'eq',
+							value: { kind: 'param', value },
+						})),
+					},
+				});
+				return { ...program, bindings };
+			};
+			const admitted = tryCompileNqlBundle(shape(prefix));
+			expect(admitted.error).toBeUndefined();
+			expect(admitted.params).toHaveLength(65_535);
+			expect(admitted.params?.[prefix]).toStrictEqual(
+				Array.from({ length: 51 }, (_, index) => index + 1),
+			);
+			expect(admitted.params?.[prefix + 1]).toStrictEqual(
+				Array<string>(51).fill(document),
+			);
+			expect(admitted.sql).toContain(
+				`ARRAY[(NULL::"docs").doc] ELSE $${prefix + 2} END`,
+			);
+			expect(String(tryCompileNqlBundle(shape(prefix + 1)).error)).toContain(
+				'requires 65536 parameters',
+			);
+		},
+	);
 
 	it('refuses a final upsert or query whose bindings push it past the parameter limit (#1156)', () => {
 		const program = compileNqlBundle(

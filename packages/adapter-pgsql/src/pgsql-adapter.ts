@@ -71,6 +71,7 @@ import { convertBigintJsReadValue } from '@dbsp/types';
 import {
 	assertCompiledQuery,
 	projectionlessCompiledQuery,
+	requiresUnnamedCompiledQuery,
 } from '@dbsp/types/adapter-sdk';
 import type { ConnectionAvailability } from '@dbsp/types/internal';
 import {
@@ -2066,7 +2067,14 @@ function applyNqlWriteSourceFilters<T>(
 	parameters.push(...original.parameters.slice(consumed));
 	return guardCompiledQuery(
 		finalizeEnvelope<T>(
-			preserveOneToOne<T>(leaf, { sql: deparseQuoted(ast), parameters, ast }),
+			preserveOneToOne<T>(leaf, {
+				sql: deparseQuoted(ast),
+				parameters,
+				ast,
+				...(requiresUnnamedCompiledQuery(original) && {
+					requiresUnnamedExecution: true,
+				}),
+			}),
 		),
 		'NQL bundle',
 	);
@@ -3844,6 +3852,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const parameters: unknown[] = [];
 		const deps = this.buildCompileDeps(options, model);
 		const writes = new Map<number, NqlPolicyWrite>();
+		let bindingRequiresUnnamed = false;
 		const localCteNames = shadowingLocalCteNames(bundle);
 		const bindingNamesInOrder = removeShadowedNqlBindingNames(
 			orderedNqlBindingNames(bundle),
@@ -3944,6 +3953,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				false,
 				writeSources,
 			);
+			bindingRequiresUnnamed ||= compiled.requiresUnnamedExecution === true;
 			if (isNqlPolicyWrite(bindingBundle.mutation, deps))
 				writes.set(ctes.length, {
 					mutation: bindingBundle.mutation,
@@ -4052,6 +4062,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				sql: deparseQuoted(ast),
 				parameters: [...parameters, ...compiledEnvelope.parameters],
 				ast,
+				...(bindingRequiresUnnamed && { requiresUnnamedExecution: true }),
 			});
 		}
 		const original = guardCompiledQuery(
@@ -4726,7 +4737,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const result = await this.executeQueryProtectingOpenTransaction<
 			Record<string, unknown>
 		>(guardedQuery.sql, guardedQuery.parameters, {
-			prepareEligible: matchInput === undefined,
+			prepareEligible:
+				matchInput === undefined && !requiresUnnamedCompiledQuery(guardedQuery),
 		});
 		const metadata = queryResultMetadata(result);
 		// A checked batch update without RETURNING selects an empty list, one
