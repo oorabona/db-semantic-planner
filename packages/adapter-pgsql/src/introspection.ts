@@ -1352,11 +1352,16 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 		const formattedType = ctx.formattedColumnTypes.get(
 			columnTypeMapKey(tableName, col.column_name),
 		);
+		// Catalog composites enter this query for proof of their type kind.
+		// Keep their existing schema-comparison spelling from the UDT inventory.
+		const catalogComposite =
+			formattedType?.isComposite && formattedType.typeSchema === 'pg_catalog';
 		const originalDbType =
-			formattedType?.dbType ?? quoteTypeIdentifier(col.udt_name);
+			(catalogComposite ? undefined : formattedType?.dbType) ??
+			quoteTypeIdentifier(col.udt_name);
 		const originalDbTypeSchema =
 			formattedType?.typeSchema !== undefined &&
-			(formattedType.typeSchema !== 'pg_catalog' || formattedType.isComposite)
+			formattedType.typeSchema !== 'pg_catalog'
 				? formattedType.typeSchema
 				: undefined;
 		// For a domain, the UDT fields identify the underlying type. Capture
@@ -1389,20 +1394,11 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 			// adds is search_path-relative, so originalDbType is stored bare and the
 			// catalog schema/scope are stored structurally.
 			originalDbType,
-			...(formattedType?.isComposite
-				? {
-						originalDbTypeKind: 'composite' as const,
-						originalCompositeColumnSchema: ctx.schema,
-					}
-				: {}),
 			...(originalDbTypeSchema !== undefined
 				? {
 						originalDbTypeSchema,
 						originalDbTypeSchemaScope:
-							originalDbTypeSchema === ctx.schema &&
-							originalDbTypeSchema !== 'pg_catalog'
-								? 'target'
-								: 'absolute',
+							originalDbTypeSchema === ctx.schema ? 'target' : 'absolute',
 					}
 				: {}),
 			...(uniqueConstraintName !== undefined
@@ -1418,6 +1414,11 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 		if (originalPgCatalogTypeName !== undefined)
 			Object.defineProperty(column, 'originalPgCatalogTypeName', {
 				value: originalPgCatalogTypeName,
+			});
+		if (formattedType?.isComposite)
+			Object.defineProperties(column, {
+				originalDbTypeKind: { value: 'composite' },
+				originalCompositeColumnSchema: { value: ctx.schema },
 			});
 		return column;
 	});

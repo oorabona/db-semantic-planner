@@ -1468,7 +1468,8 @@ function buildRegularColumn(
 		col.js = def.js;
 	}
 	if (def.dbType?.trim()) col.originalDbType = def.dbType.trim();
-	if (def.dbTypeKind === 'composite') col.originalDbTypeKind = def.dbTypeKind;
+	if (def.dbTypeKind === 'composite')
+		Object.defineProperty(col, 'originalDbTypeKind', { value: def.dbTypeKind });
 	if (def.unique) col.unique = def.unique;
 	if (def.autoIncrement) col.autoIncrement = def.autoIncrement;
 	if (def.default !== undefined) col.default = def.default;
