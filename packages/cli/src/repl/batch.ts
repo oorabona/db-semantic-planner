@@ -107,11 +107,12 @@ export function mapEventsToBatchResult(
 			};
 		}
 
-		// Determine type from intent
+		// A composed statement can write while its final intent reads rows.
 		const resultType: 'query' | 'mutation' =
-			qr.intent &&
-			qr.intent.type !== 'query' &&
-			qr.intent.type !== 'setOperation'
+			qr.hasWrites ||
+			(qr.intent &&
+				qr.intent.type !== 'query' &&
+				qr.intent.type !== 'setOperation')
 				? 'mutation'
 				: 'query';
 

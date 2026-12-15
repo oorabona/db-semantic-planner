@@ -704,7 +704,8 @@ export class ReplEngine {
 			});
 
 			const isMutation =
-				result.intentType !== 'query' && result.intentType !== 'setOperation';
+				result.hasWrites === true ||
+				(result.intentType !== 'query' && result.intentType !== 'setOperation');
 			const isDryRun = isMutation && !hasBangSuffix;
 
 			// Apply EXPLAIN prefix if explainMode is on (queries only)
@@ -776,9 +777,10 @@ export class ReplEngine {
 			sql: finalSql,
 			params: nqlResult.params,
 			intent: nqlResult.intent,
+			...(nqlResult.hasWrites && { hasWrites: nqlResult.hasWrites }),
 			plan: {
 				strategy: isMutation
-					? `${nqlResult.intentType.toUpperCase()} - ${planInfo}`
+					? `${nqlResult.hasWrites ? 'MUTATION' : nqlResult.intentType.toUpperCase()} - ${planInfo}`
 					: 'NQL v2',
 				rootTable: pr?.rootTable ?? '',
 				tables: [

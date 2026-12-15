@@ -1,6 +1,14 @@
-import { describe, expect, it } from 'vitest';
+import { schema } from '@dbsp/core';
+import { describe, expect, it, vi } from 'vitest';
+import { executeBatch } from '../batch.js';
+import { createDbConnection, type DbConnection } from '../db-connection.js';
 import type { EngineEvent } from './engine-types.js';
 import { isInsideStringLiteral, ReplEngine } from './repl-engine.js';
+
+vi.mock('../db-connection.js', async (importOriginal) => ({
+	...(await importOriginal<typeof import('../db-connection.js')>()),
+	createDbConnection: vi.fn(),
+}));
 
 /**
  * Minimal schema for testing (no DB needed).
@@ -46,6 +54,95 @@ describe('ReplEngine', () => {
 		engine.on((e) => events.push(e));
 		return events;
 	}
+
+	it.each(['interactive', 'batch'] as const)(
+		'requires bang confirmation for a composed NQL write in %s mode',
+		async (mode) => {
+			const definition = {
+				source_rows: { id: { type: 'integer', primaryKey: true } },
+				target_rows: { id: { type: 'integer', primaryKey: true } },
+			} as const;
+			const loaded = {
+				definition,
+				model: schema(definition).model,
+				tableNames: ['source_rows', 'target_rows'],
+			};
+			const executeRaw = vi.fn<DbConnection['executeRaw']>().mockResolvedValue({
+				rows: [{ id: 1 }],
+				columns: ['id'],
+				rowCount: 1,
+				executionTimeMs: 1,
+			});
+			vi.mocked(createDbConnection).mockResolvedValue({
+				executeRaw,
+				ping: vi.fn().mockResolvedValue(true),
+				close: vi.fn().mockResolvedValue(undefined),
+				getPool: vi.fn(),
+				beginTransaction: vi.fn(),
+				commitTransaction: vi.fn(),
+				rollbackTransaction: vi.fn(),
+				inTransaction: false,
+			});
+			const options = {
+				schema: loaded,
+				schemaPath: 'repl-test.schema.ts',
+				databaseUrl: 'postgres://localhost/repl-confirmation',
+			};
+			const write =
+				'insert into target_rows from source_rows | select id | bind copied\ncopied | select id';
+			const writeSql =
+				'WITH copied AS (INSERT INTO target_rows SELECT * FROM source_rows RETURNING target_rows.id AS id) SELECT copied.id FROM copied';
+			const read = 'source_rows | select id';
+			const readSql = 'SELECT source_rows.id FROM source_rows';
+			const shadowedWrite =
+				'insert into target_rows from source_rows | select id | bind copied\nwith copied as (source_rows | select id) copied | select id';
+			const shadowedWriteSql =
+				'WITH copied AS (SELECT source_rows.id FROM source_rows) SELECT copied.id FROM copied';
+
+			if (mode === 'batch') {
+				const result = await executeBatch({
+					...options,
+					queries: [write, `${write}!`, read, shadowedWrite],
+					format: 'json',
+				});
+				expect.soft(result.results).toMatchObject([
+					{ success: true, type: 'mutation', sql: writeSql },
+					{ success: true, type: 'mutation', sql: writeSql, dbSuccess: true },
+					{ success: true, type: 'query', sql: readSql, dbSuccess: true },
+					{
+						success: true,
+						type: 'query',
+						sql: shadowedWriteSql,
+						dbSuccess: true,
+					},
+				]);
+			} else {
+				const engine = new ReplEngine({ ...options, initialExecMode: true });
+				await engine.init();
+				try {
+					const events = collectEvents(engine);
+					await engine.submit(write);
+					expect(events).toContainEqual(
+						expect.objectContaining({
+							type: 'query-result',
+							result: expect.objectContaining({ sql: writeSql }),
+						}),
+					);
+					expect.soft(executeRaw).not.toHaveBeenCalled();
+					await engine.submit(`${write}!`);
+					await engine.submit(read);
+					await engine.submit(shadowedWrite);
+				} finally {
+					await engine.destroy();
+				}
+			}
+			expect(executeRaw.mock.calls).toStrictEqual([
+				[writeSql, []],
+				[readSql, []],
+				[shadowedWriteSql, []],
+			]);
+		},
+	);
 
 	it('starts with default state', () => {
 		const engine = createEngine();

@@ -153,6 +153,8 @@ export interface NqlCompileOnlyResult {
 		| 'delete'
 		| 'upsert'
 		| 'setOperation';
+	/** The composed statement writes even when its final intent reads rows. */
+	hasWrites?: true;
 	/** Intent summary for assertions */
 	intent: IntentSummary;
 	/** Full plan report (only for queries — mutations don't have one) */
@@ -235,6 +237,15 @@ export async function compileNqlToSql(
 				: undefined;
 		const result =
 			read?.compiled ?? adapter.compile(compiled, { ...options, model });
+		const localCteNames = new Set(
+			compiled.cteQuery?.ctes.map((cte) => cte.name),
+		);
+		// Local CTEs with the same name replace earlier program bindings in SQL.
+		const hasWrites =
+			compiled.mutation !== undefined ||
+			[...(compiled.mutationBindings?.keys() ?? [])].some(
+				(name) => !localCteNames.has(name),
+			);
 		const intentType = compiled.setOperation ? 'setOperation' : 'query';
 		const summary = extractIntentSummary(
 			compiled.cteQuery
@@ -249,6 +260,7 @@ export async function compileNqlToSql(
 			sql: result.sql,
 			params: result.parameters,
 			intentType,
+			...(hasWrites && { hasWrites }),
 			intent: summary,
 			...(read
 				? { planReport: read.planReport }
