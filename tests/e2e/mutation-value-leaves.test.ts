@@ -14406,42 +14406,51 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			]);
 		});
 
-		it('keeps a native Proxy prototype opaque through write admission', async () => {
-			const reflection = vi.fn();
-			const prototype = new Proxy(
-				{},
-				{
-					getOwnPropertyDescriptor(target, key) {
-						reflection('getOwnPropertyDescriptor', key);
-						return Reflect.getOwnPropertyDescriptor(target, key);
+		it.each(['document', 'collection'] as const)(
+			'keeps a native Proxy prototype opaque through write admission for a %s',
+			async (kind) => {
+				const reflection = vi.fn();
+				const prototype = new Proxy(
+					{},
+					{
+						getOwnPropertyDescriptor(target, key) {
+							reflection('getOwnPropertyDescriptor', key);
+							return Reflect.getOwnPropertyDescriptor(target, key);
+						},
+						getPrototypeOf(target) {
+							reflection('getPrototypeOf');
+							return Reflect.getPrototypeOf(target);
+						},
+						ownKeys(target) {
+							reflection('ownKeys');
+							return Reflect.ownKeys(target);
+						},
 					},
-					getPrototypeOf(target) {
-						reflection('getPrototypeOf');
-						return Reflect.getPrototypeOf(target);
+				);
+				const target = kind === 'document' ? {} : new Set([1, 2]);
+				const document = Object.assign(
+					Object.setPrototypeOf(target, prototype),
+					{
+						kind: 'param',
+						value: 7,
 					},
-					ownKeys(target) {
-						reflection('ownKeys');
-						return Reflect.ownKeys(target);
-					},
-				},
-			);
-			const document = Object.assign(Object.create(prototype), {
-				kind: 'param',
-				value: 7,
-			});
-			const beforeSubmission = vi.fn(() => reflection.mock.calls.slice());
-			await withBorrowedWriter(beforeSubmission, async (writer) => {
-				const write = writer.insert('posts').values({ id: 1, meta: document });
-				expect(write.dump().parameters[1] === document).toBe(true);
-				expect(reflection).not.toHaveBeenCalled();
-				await write.execute();
-			});
-			expect(beforeSubmission).toHaveBeenCalledOnce();
-			expect(beforeSubmission.mock.results[0]?.value).toEqual([]);
-			expect(await query(`SELECT meta FROM ${posts} WHERE id = 1`)).toEqual([
-				{ meta: { kind: 'param', value: 7 } },
-			]);
-		});
+				);
+				const beforeSubmission = vi.fn(() => reflection.mock.calls.slice());
+				await withBorrowedWriter(beforeSubmission, async (writer) => {
+					const write = writer
+						.insert('posts')
+						.values({ id: 1, meta: document });
+					expect(write.dump().parameters[1] === document).toBe(true);
+					expect(reflection).not.toHaveBeenCalled();
+					await write.execute();
+				});
+				expect(beforeSubmission).toHaveBeenCalledOnce();
+				expect(beforeSubmission.mock.results[0]?.value).toEqual([]);
+				expect(await query(`SELECT meta FROM ${posts} WHERE id = 1`)).toEqual([
+					{ meta: { kind: 'param', value: 7 } },
+				]);
+			},
+		);
 
 		it('does not read an enumerable symbol getter while capturing JSON data', async () => {
 			const read = vi.fn(() => {
@@ -15339,6 +15348,27 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 						value: () => Object.setPrototypeOf(new Set([1, 2]), null),
 					},
 					{
+						path: 'values',
+						label: 'Set with throwing brand-property getters',
+						kind: 'Set',
+						value: () => {
+							const get = () => {
+								throw new Error('Brand check read a caller property');
+							};
+							return Object.defineProperties(new Set([1, 2]), {
+								constructor: { get },
+								has: { get },
+								[Symbol.toStringTag]: { get },
+							});
+						},
+					},
+					{
+						path: 'upsert values',
+						label: 'Set',
+						kind: 'Set',
+						value: kinds.Set,
+					},
+					{
 						path: 'set',
 						label: 'Set with a setter-only toJSON',
 						kind: 'Set',
@@ -15386,16 +15416,22 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 									? writer
 											.insert(table)
 											.values({ id: 2, ...assignment } as never)
-									: path === 'set'
+									: path === 'upsert values'
 										? writer
-												.update(table)
-												.where(eq('id', 1))
-												.set(assignment as never)
-										: writer
 												.upsert(table)
-												.values({ id: 1 })
+												.values({ id: 2, ...assignment } as never)
 												.onConflict(['id'])
-												.doUpdate(assignment as never);
+												.doUpdate()
+										: path === 'set'
+											? writer
+													.update(table)
+													.where(eq('id', 1))
+													.set(assignment as never)
+											: writer
+													.upsert(table)
+													.values({ id: 1 })
+													.onConflict(['id'])
+													.doUpdate(assignment as never);
 							const [result] = await Promise.allSettled([write.execute()]);
 							expect(
 								await query(
@@ -15456,7 +15492,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			]);
 		});
 
-		it.each(['values', 'set', 'doUpdate'] as const)(
+		it.each(['values', 'later VALUES row', 'set', 'doUpdate'] as const)(
 			'refuses a JSON collection whose serializer is removed during %s compilation',
 			async (path) => {
 				await query(
@@ -15493,13 +15529,18 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					const write =
 						path === 'values'
 							? writer.insert('ev2').values({ id: 2, ...assignment })
-							: path === 'set'
-								? writer.update('ev2').where(eq('id', 1)).set(assignment)
-								: writer
-										.upsert('ev2')
-										.values({ id: 1 })
-										.onConflict(['id'])
-										.doUpdate(assignment);
+							: path === 'later VALUES row'
+								? writer.insert('ev2').values([
+										{ id: 2, j: assignment.j, j2: null },
+										{ id: 3, j: null, j2: assignment.j2 },
+									])
+								: path === 'set'
+									? writer.update('ev2').where(eq('id', 1)).set(assignment)
+									: writer
+											.upsert('ev2')
+											.values({ id: 1 })
+											.onConflict(['id'])
+											.doUpdate(assignment);
 					const [result] = await Promise.allSettled([write.execute()]);
 					expect(
 						await query(
@@ -15524,6 +15565,43 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				}
 			},
 		);
+
+		it('uses a serializer installed during capture of a later VALUES row', async () => {
+			const collection = new Set([1, 2]);
+			const serialize = vi.fn(function (this: Set<number>) {
+				return [...this];
+			});
+			const capture = vi.fn(() => {
+				Object.defineProperty(collection, 'toJSON', { value: serialize });
+				return true;
+			});
+			await orm
+				.insert('ev2')
+				.values([
+					{ id: 1, j: collection as never, j2: null },
+					{
+						id: 2,
+						j: null,
+						j2: {
+							get kept() {
+								return capture();
+							},
+						},
+					},
+				])
+				.execute();
+			expect(capture).toHaveBeenCalledOnce();
+			expect(serialize).toHaveBeenCalledOnce();
+			expect(serialize.mock.contexts[0]).toBe(collection);
+			expect(
+				await query(
+					`SELECT id, j AS doc, j2 AS details FROM ${SCHEMA}.ev2 ORDER BY id`,
+				),
+			).toEqual([
+				{ id: 1, doc: [1, 2], details: null },
+				{ id: 2, doc: null, details: { kept: true } },
+			]);
+		});
 
 		it('writes supported JSON values with their existing representations', async () => {
 			const json = vi.fn(function (this: JsonDocument) {
@@ -15550,18 +15628,15 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					return resolvePostgres.call(this);
 				}
 			}
-			class MethodJsonDocument {
+			class MethodJsonDocument extends Set<number> {
 				toJSON() {
 					return { method: 'json' };
 				}
 			}
-			class MethodPgDocument {
+			class MethodPgDocument extends Map<string, number> {
 				toPostgres() {
 					return { method: 'pg' };
 				}
-			}
-			class NestedDocument {
-				readonly kept = 23;
 			}
 			const jsonDocument = new JsonDocument();
 			const pgDocument = new PgDocument();
@@ -15573,12 +15648,13 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				{ id: 5, j: jsonDocument as never },
 				{ id: 6, j: param(pgDocument) as never },
 				{ id: 7, j: JSON.stringify([...new Map([['kept', 1]])]) },
-				{ id: 8, j: new MethodJsonDocument() },
-				{ id: 9, j: new MethodPgDocument() },
-				{ id: 10, j: { nested: new NestedDocument() } },
-				{ id: 11, j: cast(param(new NestedDocument()), 'json') },
+				{ id: 8, j: new MethodJsonDocument() as never },
+				{ id: 9, j: new MethodPgDocument() as never },
+				{ id: 10, j: { nested: new Set([1, 2]) } as never },
+				{ id: 11, j: cast(param(new Set([1, 2])), 'json') },
 				{ id: 12, j: [...new Set([1, 2])] },
 				{ id: 13, j: Object.fromEntries(new Map([['kept', 1]])) },
+				{ id: 14, j: [...new Map([['kept', 1]])] },
 			]);
 			write.dump();
 			expect(resolveJson).not.toHaveBeenCalled();
@@ -15610,10 +15686,11 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				{ id: 7, doc: [['kept', 1]], is_null: false },
 				{ id: 8, doc: { method: 'json' }, is_null: false },
 				{ id: 9, doc: { method: 'pg' }, is_null: false },
-				{ id: 10, doc: { nested: { kept: 23 } }, is_null: false },
-				{ id: 11, doc: { kept: 23 }, is_null: false },
+				{ id: 10, doc: { nested: {} }, is_null: false },
+				{ id: 11, doc: {}, is_null: false },
 				{ id: 12, doc: [1, 2], is_null: false },
 				{ id: 13, doc: { kept: 1 }, is_null: false },
+				{ id: 14, doc: [['kept', 1]], is_null: false },
 			]);
 		});
 

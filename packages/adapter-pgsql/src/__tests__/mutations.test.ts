@@ -2739,6 +2739,26 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 					collection,
 				),
 			).toThrow("column 'v' requires JSON data");
+			expect(() =>
+				insertParams(
+					{
+						type: 'jsonb',
+						originalDbType: 'jsonb',
+						originalDbTypeSchema: 'pg_catalog',
+					},
+					collection,
+				),
+			).toThrow("column 'v' requires JSON data");
+			expect(
+				insertParams(
+					{
+						type: 'jsonb',
+						originalDbType: 'jsonb',
+						originalDbTypeSchema: 'app',
+					},
+					collection,
+				),
+			).toEqual([1, collection]);
 			expect(
 				insertParams(
 					{ type: 'jsonb', originalDbType: 'app.document' },

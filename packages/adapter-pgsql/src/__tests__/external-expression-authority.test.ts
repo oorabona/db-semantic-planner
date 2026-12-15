@@ -265,21 +265,25 @@ describe('loaded-copy report authority', () => {
 			const proxiedPrototype = Object.create(new Proxy({}, handler), {
 				kept: { value: true, enumerable: true },
 			});
+			const collection = new Set([1, 2]);
 			const compiled = adapter.compileInsert({
 				type: 'insert',
 				table: 'documents',
-				values: [issued, wrapper, document, proxiedPrototype].map((doc) => ({
-					doc,
-				})),
+				values: [issued, wrapper, document, proxiedPrototype, collection].map(
+					(doc) => ({
+						doc,
+					}),
+				),
 			});
 			expect(compiled.sql).toBe(
-				'INSERT INTO documents (doc) VALUES ($1), ($2), ($3), ($4)',
+				'INSERT INTO documents (doc) VALUES ($1), ($2), ($3), ($4), ($5)',
 			);
-			expect(compiled.parameters).toHaveLength(4);
+			expect(compiled.parameters).toHaveLength(5);
 			expect(compiled.parameters[0]).toBe('issued scalar');
 			expect(compiled.parameters[1] === wrapper).toBe(true);
 			expect(compiled.parameters[2] === document).toBe(true);
 			expect(compiled.parameters[3] === proxiedPrototype).toBe(true);
+			expect(compiled.parameters[4]).toBe(collection);
 
 			const bulk = adapter.compileInsert({
 				type: 'insert',
