@@ -5,6 +5,7 @@
  * Focus: error branches and edge cases only.
  */
 
+import { param } from '@dbsp/core';
 import { describe, expect, it, vi } from 'vitest';
 import { makeCtx } from '../../__tests__/helpers/test-context.js';
 import type { Decision } from '../types.js';
@@ -86,6 +87,26 @@ describe('rawHandler errors', () => {
 // ============================================================================
 
 describe('sqlFunctionHandler errors', () => {
+	it('binds raw documents whole and unwraps only issued parameter arguments', () => {
+		const state = createCompilerState();
+		const document = { kind: 'param', value: { nested: 1 }, kept: true };
+		const decision = {
+			type: 'sqlFunction',
+			function: 'jsonb_build_array',
+			args: [document, param(document)],
+		} as unknown as Decision;
+		expect(sqlFunctionHandler.compile(decision, makeCtx(), state)).toEqual({
+			FuncCall: {
+				funcname: [{ String: { sval: 'jsonb_build_array' } }],
+				args: [{ ParamRef: { number: 1 } }, { ParamRef: { number: 2 } }],
+			},
+		});
+		expect(state.parameters).toEqual([
+			{ kind: 'param', value: { nested: 1 }, kept: true },
+			{ kind: 'param', value: { nested: 1 }, kept: true },
+		]);
+	});
+
 	const ctx = makeCtx();
 
 	it('throws when function name is missing', () => {

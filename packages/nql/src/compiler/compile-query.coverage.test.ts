@@ -491,6 +491,37 @@ describe('includes via relation paths in SELECT', () => {
 });
 
 describe('binding-final query sources', () => {
+	it.each([
+		{ input: Array(1), diagnostic: 'must not be undefined' },
+		{
+			input: Object.setPrototypeOf(Array(1), { 0: Number.NaN }),
+			diagnostic: 'must be a finite number',
+		},
+	])(
+		'rejects a visibly invalid array slot during construction: $diagnostic',
+		({ input, diagnostic }) => {
+			expect(() => new NqlCompiler({ params: { input } }, schema)).toThrow(
+				`Named parameter :input[0] ${diagnostic}`,
+			);
+		},
+	);
+
+	it('defers a getter inherited by an initial array parameter', () => {
+		let reads = 0;
+		const input = Object.setPrototypeOf(Array(1), {
+			get 0() {
+				reads++;
+				return Number.NaN;
+			},
+		});
+		const compiler = new NqlCompiler({ params: { input } }, schema);
+		expect(reads).toBe(0);
+		expect(() => compiler.compile(parseProgram('users | select id'))).toThrow(
+			'Named parameter :input[0] must be a finite number',
+		);
+		expect(reads).toBe(1);
+	});
+
 	it('reports an invalid named getter at compilation, even when used', () => {
 		let reads = 0;
 		const compiler = new NqlCompiler(
@@ -580,6 +611,7 @@ describe('binding-final query sources', () => {
 			operator: 'eq',
 			value: { kind: 'param', value: 2 },
 		});
+		expect(unusedReads).toBe(2);
 		expect(compiler.compile(program).query?.where).toEqual({
 			kind: 'comparison',
 			field: 'id',

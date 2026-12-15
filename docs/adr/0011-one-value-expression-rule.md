@@ -135,12 +135,11 @@ Every argument belongs to one of four classes, recorded per argument in the appe
        - `gt`, `gte`, `lt`, `lte`, `like` and `ilike` refuse a raw `null` ("cannot compare with literal null");
        - `update.set` inlines `NULL` and `doUpdate` binds it, with the same result;
        - only `param(null)` and the positions that bind a null today bind it.
-3. **Explicit markers override the position in every A and B leaf.** Class D surfaces keep their own contracts:
-   `batchSet` row cells are plain values, and NQL is out of scope. An expression, `param()`, `sql()` or `outerRef()`
-   cell, and a plain document shaped like a `param()` or `outerRef()` intent, is refused by name (#1089): a DX object
-   in a cell never produced valid data (PostgreSQL rejected it, or its internal JSON was stored), and a plain document
-   of one of those shapes, which a batch could store, is read as a marker by the single-row path (`set()` unwraps a
-   param-shaped record), so it is refused to remove that divergence; pass `JSON.stringify(document)` for JSON data.
+3. **Explicit markers override the position in every A and B leaf.** Class D surfaces keep their carrier rules.
+   `batchSet()` accepts plain values in row cells and refuses an issued expression, `param()`, `sql()` or
+   `outerRef()` by name. A plain parameter-shaped or outer-reference-shaped document binds whole in an
+   assignment when the carrier accepts it. Match keys and `batchValues()` write-source cells still refuse
+   these shapes. See [the mutation guide](../../packages/docs/guide/mutations.md#values) for carrier details.
    - `param(v)` always binds v, except that an array `v` assigned directly to a json/jsonb column binds its JSON text
      (#1135); a parameter inside an expression binds v unchanged;
    - `literal(v)` always inlines v, a string `literal()` in a CASE result included;

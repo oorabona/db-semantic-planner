@@ -6,6 +6,7 @@
  * Focus: parameter defaults, count(*) special case, frame specs, PARTITION BY, ORDER BY combinations
  */
 
+import { param } from '@dbsp/core';
 import { describe, expect, it } from 'vitest';
 import { identityNaming } from '../../naming-plugin.js';
 import type { CompilerContext, Decision } from '../types.js';
@@ -304,13 +305,13 @@ describe('lagHandler', () => {
 		expect(state.parameters).toContain(100);
 	});
 
-	it('unwraps ParamIntent default values before binding', () => {
+	it('unwraps issued parameter defaults before binding', () => {
 		const state = createCompilerState();
 		const decision = {
 			type: 'lag',
 			column: 'price',
 			args: [1],
-			value: { kind: 'param', value: -1 },
+			value: param(-1),
 		} as unknown as Decision;
 		lagHandler.compile(decision, ctx, state);
 		expect(state.parameters).toEqual([1, -1]);
@@ -394,13 +395,13 @@ describe('leadHandler', () => {
 		expect(state.parameters).toContain(999);
 	});
 
-	it('unwraps ParamIntent default values before binding', () => {
+	it('unwraps issued parameter defaults before binding', () => {
 		const state = createCompilerState();
 		const decision = {
 			type: 'lead',
 			column: 'price',
 			args: [1],
-			value: { kind: 'param', value: 0 },
+			value: param(0),
 		} as unknown as Decision;
 		leadHandler.compile(decision, ctx, state);
 		expect(state.parameters).toEqual([1, 0]);
@@ -633,7 +634,7 @@ describe('genericWindowHandler', () => {
 			function: 'lead',
 			column: 'score',
 			args: [{ kind: 'param', value: 1 }],
-			value: { kind: 'param', value: 0 },
+			value: param(0),
 		} as unknown as Decision;
 		const result = genericWindowHandler.compile(decision, ctx, state);
 		expect(result.FuncCall?.args).toHaveLength(3); // column + offset + default

@@ -20,6 +20,38 @@ function external(): { -readonly [K in keyof PlanReport]: PlanReport[K] } {
 }
 
 describe('external expression authority', () => {
+	it.each(['lag', 'lead'] as const)(
+		'binds a raw %s default document whole',
+		(name) => {
+			const report = external();
+			report.intent = {
+				...report.intent!,
+				select: {
+					type: 'expressions',
+					columns: [
+						{
+							kind: 'window',
+							function: name,
+							field: 'id',
+							alias: 'previous',
+							offset: 1,
+							defaultValue: { kind: 'param', value: 7, kept: true },
+							over: { orderBy: [{ field: 'id', direction: 'asc' }] },
+						},
+					],
+				},
+			};
+			const compiled = adapter.compile(plan(report.intent!, model));
+			expect(compiled.sql).toBe(
+				`SELECT ${name}(users.id, $1, $2) OVER (ORDER BY users.id ASC) AS previous FROM users`,
+			);
+			expect(compiled.parameters).toEqual([
+				1,
+				{ kind: 'param', value: 7, kept: true },
+			]);
+		},
+	);
+
 	for (const slot of ['intent', 'executableIntent'] as const) {
 		it.each<ExpressionIntent>([
 			{

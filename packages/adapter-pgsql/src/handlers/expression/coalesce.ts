@@ -12,7 +12,7 @@ import {
 	commonKnownArrayType,
 	guardInferredArrayValue,
 } from '../../column-array-null-guard.js';
-import { unwrapParamIntent } from '../../param-intent.js';
+import { unwrapIssuedParamIntent } from '../../param-intent.js';
 import type {
 	CompilerContext,
 	CompilerState,
@@ -51,7 +51,7 @@ function buildValueNode(
 	}
 
 	// Otherwise, parameterize it
-	return bindParameter(unwrapParamIntent(value), state);
+	return bindParameter(unwrapIssuedParamIntent(value), state);
 }
 
 /**
@@ -162,7 +162,7 @@ export const nullIfHandler: ExpressionHandler = {
 
 		const colRef = expressionColumnRef(column, ctx);
 
-		const valueRef = bindParameter(unwrapParamIntent(value), state);
+		const valueRef = bindParameter(unwrapIssuedParamIntent(value), state);
 
 		return {
 			NullIfExpr: {

@@ -63,6 +63,28 @@ function assertParamNameAllowed(
 	}
 }
 
+function arrayIndexDescriptor(
+	array: unknown[],
+	index: number,
+): PropertyDescriptor | null | undefined {
+	const own = Object.getOwnPropertyDescriptor(array, index);
+	if (own !== undefined) return own;
+
+	const visited = new Set<object>([array]);
+	for (
+		let prototype: object | null = Object.getPrototypeOf(array);
+		prototype !== null;
+		prototype = Object.getPrototypeOf(prototype)
+	) {
+		// A cyclic prototype reported by a Proxy is inconclusive at construction.
+		if (visited.has(prototype)) return null;
+		visited.add(prototype);
+		const descriptor = Object.getOwnPropertyDescriptor(prototype, index);
+		if (descriptor !== undefined) return descriptor;
+	}
+	return undefined;
+}
+
 function captureParamValue(
 	name: string,
 	value: unknown,
@@ -107,9 +129,12 @@ function captureParamValue(
 					snapshots,
 				);
 			} else {
-				const descriptor = Object.getOwnPropertyDescriptor(value, i);
-				if (descriptor && 'value' in descriptor)
-					captureParamValue(indexName, descriptor.value, false, path);
+				const descriptor = arrayIndexDescriptor(value, i);
+				if (
+					descriptor === undefined ||
+					(descriptor !== null && 'value' in descriptor)
+				)
+					captureParamValue(indexName, descriptor?.value, false, path);
 			}
 		}
 		if (!readAccessors) return value;

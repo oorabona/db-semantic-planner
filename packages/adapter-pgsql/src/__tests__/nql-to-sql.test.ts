@@ -4737,6 +4737,15 @@ describe('typed function intent arguments (#1116)', () => {
 			params: [argument, 'x'],
 		});
 	});
+	it('binds a scalar-valued parameter document in a typed function projection', () => {
+		const argument = { kind: 'param', value: 'X', kept: true };
+		expect(
+			dumped(orm.select('posts').columns([tf('lower', [argument]).as('v')])),
+		).toEqual({
+			sql: 'SELECT lower($1) AS v FROM posts',
+			params: [{ kind: 'param', value: 'X', kept: true }],
+		});
+	});
 	it.each([
 		['fn argument', fn('lower', exprRef('title')).as('v')],
 		[
