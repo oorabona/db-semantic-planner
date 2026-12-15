@@ -1672,7 +1672,6 @@ export function resolveConditionContext(
 					kind: 'comparison',
 					left: leftOperand(),
 					operator: node.operator,
-					// A param() wrapper compared with an aggregate keeps the aggregate's cast.
 					right: rhs(node.value, node.jsonPath ? 'none' : 'column-db-type'),
 					...(node.jsonPath && {
 						jsonPath: node.jsonPath.map((v) => parameter(v)),

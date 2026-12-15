@@ -1723,9 +1723,7 @@ describe('root WHERE resolved parameters and EXISTS projections (#891 slice 4)',
 			[oneElement, [[[1, 2]]]],
 		] as const) {
 			const compiled = where(condition);
-			expect(compiled.sql).toBe(
-				select('categories.id = ANY ($1)'),
-			);
+			expect(compiled.sql).toBe(select('categories.id = ANY ($1)'));
 			expect(compiled.params).toEqual(parameters);
 		}
 	});

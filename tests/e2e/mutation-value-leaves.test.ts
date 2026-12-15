@@ -13400,7 +13400,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					model: db.model,
 				});
 				expect(compiled.sql).toBe(
-					`SELECT posts.id FROM ${SCHEMA}.posts WHERE posts.id = ANY (CAST($1 AS int4[]))`,
+					`SELECT posts.id FROM ${SCHEMA}.posts WHERE posts.id = ANY ($1)`,
 				);
 				expect(compiled.parameters).toEqual([[42]]);
 				await orm
@@ -13413,7 +13413,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			it('binds the virtual index in a tagged predicate', async () => {
 				const query = orm.nql`posts | where id = ANY(${ids()}) | select id`;
 				expect(query.dump()).toMatchObject({
-					sql: `SELECT posts.id FROM ${SCHEMA}.posts WHERE posts.id = ANY (CAST($1 AS int4[]))`,
+					sql: `SELECT posts.id FROM ${SCHEMA}.posts WHERE posts.id = ANY ($1)`,
 					params: [[42]],
 				});
 				await orm
