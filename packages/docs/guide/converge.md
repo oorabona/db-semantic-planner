@@ -361,12 +361,66 @@ refused with the reason above.
 Converge never plans the removal of an index the comparison accepts: an index the model implies as a
 foreign key's automatic index, or an index that became a constraint's index.
 
+## Removing a column
+
+Remove the column from the model and list its exact physical table and column names in
+`allowDropColumns`. Apply and check accept the same option. An omitted or empty list leaves
+column removals refused as `unsupported-change`.
+
+For example, build `newPhysical` without `files.dirty_at` and set
+`const options = { allowDropColumns: [{ table: 'files', column: 'dirty_at' }] }`.
+Preview with `convergePg(pool, newPhysical, { ...options, mode: 'check' })`, then use
+`convergePg(pool, newPhysical, { ...options, mode: 'apply' })` to apply the change.
+
+The ledger must prove the live table and the column's PostgreSQL attribute number. The calling
+role must be the table's recorded controller and have PostgreSQL authority to alter it and to
+take an `ACCESS EXCLUSIVE` lock. The table
+must be standalone and keep at least one user column. Converge refuses separately identifiable
+dependencies, such as a view, an index or an owned sequence, and enabled event triggers that
+could run for the drop. Remove such dependencies in a prior operation. Migrate whole-row
+consumers and replication subscribers that use the old field before applying.
+
+Check lists the removal after the ordinary generated work and the application steps. Apply uses
+the same order, so an `after-generated-ddl` once step can read the old column and populate any
+new columns. Exclude writes to the old field and DDL that could change its identity or meaning
+from verification through the drop. If that exclusion lapses after the once step commits,
+reverify the source and copied values before retrying. A committed once step keeps its record.
+PostgreSQL removes the column and its values from the table's logical schema.
+
+An `after-generated-ddl` assert also runs both inspections and any repair before
+the opted-in drops. Its SQL must work on later calls once the old column is gone.
+
+### Re-adopting a table with an older ledger record
+
+If `unmanaged-object` says the table record predates positional proof, verify the live table
+identity, column names and data against the old model as the deployment role. Pause other
+schema management during the recovery. Prepare `oldPhysical` with the old column still
+declared and mark only the target table `adopt: true`. Keep the old comparison options,
+including any external indexes or application-owned surfaces.
+
+1. Preview the old model with the options below and confirm there is no unrelated work.
+2. Release the target table's existing managed address with `releasePgManagedAddress` or
+   `dbsp release`.
+3. Rerun the preview. The only generated step should be adoption of the target table.
+   Verify any application work is safe and check for unrelated index maintenance.
+4. Apply the guarded old model. Confirm the ledger records the new position proof and the
+   deployment role, then preview and apply the new model using `allowDropColumns`.
+
+Use `convergePg(pool, oldPhysical, { ...oldOptions, requireAdoptionController: true, initialize: 'never', mode: 'check' })`
+for both previews. After release and verification of the second preview, call
+`convergePg(pool, oldPhysical, { ...oldOptions, requireAdoptionController: true, initialize: 'never', mode: 'apply' })`.
+
+If another role claims the table between preview and apply, the guarded call refuses
+`adoption-refused` before running any step. If recovery is interrupted, check the ledger
+and live identity before resuming the release or re-adoption. Verify the column names and
+values again if there was any lapse in excluding DDL that could change the column identities.
+
 ## Results
 
 | `result.kind` | Meaning |
 |---|---|
 | `no-drift` | Nothing to apply for the declared tables, sequences and enums, every `once` [application step](#application-steps) recorded, and every `assert` healthy. It describes the plan: index re-records, if any, are reported separately in `ledgerMaintenance`. |
-| `applied` | Every planned step committed; `applied` lists their change kinds (`adopt_table`, `adopt_sequence` and `adopt_index` for adoptions, `drop_index` for a removal), followed by `application-step:<id>` for each application step that recorded a run. It names no re-record. |
+| `applied` | Every planned step committed. `applied` lists the ordinary generated and adoption change kinds, followed by `application-step:<id>` for each application step that recorded a run and then a `drop_column` entry for each opted-in removal. It names no re-record. |
 | `partially-applied` | The steps in `completedStepKeys` committed; those in `notStartedStepKeys` did not commit (a step whose transaction rolled back is listed there too). `detail` says why. Both lists cover generated and adoption steps only, not re-records: `before-generated-ddl` application steps that already ran stay committed and are not listed. |
 | `transport-ambiguous` | The connection was lost while a COMMIT was in flight. The next call observes whichever state PostgreSQL holds. |
 
@@ -445,8 +499,9 @@ await convergePg(pool, createPgPhysicalModel({ mode: 'logical', model, schema: '
   `'unhealthy'`, converge runs `apply`, inspects again, and records the run only if the database is
   now healthy; otherwise it refuses `application-step-failed`. A check inspects an assert only when
   nothing else is pending (see below).
-- `phase: 'before-generated-ddl'` runs before converge's first generated DDL change,
-  `'after-generated-ddl'` after the last one. Steps run in the order given within a phase.
+- `phase: 'before-generated-ddl'` runs before converge's first generated DDL change.
+  `'after-generated-ddl'` runs after ordinary DDL and before [opted-in column removals](#removing-a-column).
+  Steps run in the order given within a phase.
 - Each step runs in one transaction on converge's connection: its admission, `inspect`, `apply`,
   re-inspection and ledger record commit or roll back together. An `assert` inspected during
   planning is inspected there in a separate read-only transaction that is rolled back; if the plan
@@ -570,7 +625,7 @@ refusal, or a `partially-applied` or `transport-ambiguous` result.
 
 | `refusal` | Meaning |
 |---|---|
-| `invalid-options` | The options object has an own key, enumerable or not, outside `mode`, `initialize`, `externalIndexes`, `steps` and `existingTableIndexes` (for example `schema`, `dbCasing` or a misspelled `stepz`; the target schema and casing come from the physical model), or `mode` is not `'apply'`, `'check'` or absent, `initialize` is not `'never'`, `'pristine'`, `'adopt-existing'` or absent, `existingTableIndexes` is not `'refuse'`, `'build-in-transaction'` or absent, a step is malformed (duplicate or empty `id`, empty `digest`, unknown `phase`, `scope` other than `'schema'`, a timeout that is not a whole number of milliseconds from 1 to 2147483647, or a missing `inspect` or `apply`), `owns` is malformed, duplicated, undeclared, in the wrong phase, reserves a foreign-key unique key, or runs a CHECK owner before another column-type owner for the same table, or `externalIndexes` is malformed, duplicated, names an undeclared table, or names a declared index. |
+| `invalid-options` | The options object has an own key, enumerable or not, outside `mode`, `initialize`, `externalIndexes`, `allowDropColumns`, `requireAdoptionController`, `steps` and `existingTableIndexes` (for example `schema`, `dbCasing` or a misspelled `stepz`; the target schema and casing come from the physical model), or `mode` is not `'apply'`, `'check'` or absent, `initialize` is not `'never'`, `'pristine'`, `'adopt-existing'` or absent, `existingTableIndexes` is not `'refuse'`, `'build-in-transaction'` or absent, a step is malformed (duplicate or empty `id`, empty `digest`, unknown `phase`, `scope` other than `'schema'`, a timeout that is not a whole number of milliseconds from 1 to 2147483647, or a missing `inspect` or `apply`), `owns` is malformed, duplicated, undeclared, in the wrong phase, reserves a foreign-key unique key, or runs a CHECK owner before another column-type owner for the same table, or `externalIndexes` is malformed, duplicated, names an undeclared table, or names a declared index. The same refusal covers invalid [column permissions](#removing-a-column) and invalid `requireAdoptionController` values. That option accepts `true` with `initialize: 'never'` or no explicit initialization. |
 | `application-step-changed` | A `once` step already recorded under its `id` is declared with another `digest`. Give the changed step a new `id`. |
 | `application-step-failed` | A step's `inspect` or `apply` threw, owned CHECK state rendering failed, an `assert` stayed unhealthy after `apply`, or a step timed out. It names the step and carries the original rendering error as `cause`; failed rendering-scope cleanup destroys the session. During planning only that scope is rolled back and no step ran; during execution the step transaction is rolled back and not recorded. |
 | `ledger-absent` | The schema has no ledger and `initialize` is `'never'`, or the call is a check: pass `initialize`, or run `runPgReinitializePreflight`. |

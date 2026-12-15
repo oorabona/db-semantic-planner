@@ -17,6 +17,7 @@ import type { ScopedApprovalSet } from '@dbsp/types/internal';
 import { readPgCatalogueIdentity } from './catalogue-identity.js';
 import { readPgLedgerAddressChain } from './chain-reader.js';
 import type { TransitionJournalQueryable } from './journal.js';
+import { lockPgRelation, pgLockRelationForAddress } from './lock-relation.js';
 import {
 	executePgAdmittedOperation,
 	type PgLockedRun,
@@ -67,6 +68,10 @@ export interface PgPersistedDeclaredAdoptionInput
 	readonly executionId: string;
 	/** Exact digest-covered step; adoption never constructs a standalone plan. */
 	readonly step: NormalizedManagedStep;
+	readonly positionProof?: 'if-complete' | 'required';
+	readonly controllerMatches?: (
+		executor: TransitionJournalQueryable,
+	) => Promise<boolean>;
 	/** Test-only admitted-path observation; absent from normal callers. */
 	readonly observer?: PgOutcomeCheckpointObserver;
 }
@@ -75,6 +80,8 @@ async function observeAdoptedShape(
 	executor: TransitionJournalQueryable,
 	address: LedgerAddress,
 	declaration: LedgerPayload,
+	expectedOid: string | undefined,
+	positionProof: PgPersistedDeclaredAdoptionInput['positionProof'],
 ): Promise<LedgerPayload> {
 	const declared = declaration.value;
 	if (
@@ -89,20 +96,41 @@ async function observeAdoptedShape(
 		 FROM pg_catalog.pg_namespace ns
 		 JOIN pg_catalog.pg_class rel ON rel.relnamespace = ns.oid
 		 JOIN pg_catalog.pg_attribute col ON col.attrelid = rel.oid
-		 WHERE ns.nspname = $1 AND rel.relname = $2 AND col.attnum > 0 AND NOT col.attisdropped
+		 WHERE ns.nspname = $1 AND rel.relname = $2 AND rel.oid = $3::pg_catalog.oid
+		   AND col.attnum > 0 AND NOT col.attisdropped
 		 ORDER BY col.attnum`,
-		[address.schema, address.name],
+		[address.schema, address.name, expectedOid],
 	);
 	const columnPositions = rows.map(({ name, position }) => {
-		if (typeof name !== 'string' || typeof position !== 'number')
+		if (
+			typeof name !== 'string' ||
+			typeof position !== 'number' ||
+			!Number.isInteger(position) ||
+			position <= 0
+		)
 			throw new Error('table adoption could not read column positions');
 		return { name, position };
 	});
+	const shape = declared.shape;
+	const actual = new Set(columnPositions.map(({ name }) => name));
+	const provesPositions =
+		positionProof !== undefined &&
+		shape !== null &&
+		typeof shape === 'object' &&
+		'columns' in shape &&
+		Array.isArray(shape.columns) &&
+		actual.size === shape.columns.length &&
+		shape.columns.every((column) => actual.has(column?.name));
+	if (positionProof === 'required' && !provesPositions)
+		throw new Error(
+			'table adoption could not prove the declared column positions',
+		);
 	const value = {
 		kind: 'table',
 		name: address.name,
-		shape: declared.shape,
+		shape,
 		columnPositions,
+		...(provesPositions ? { verifiedColumnPositions: columnPositions } : {}),
 	};
 	return { ...declaration, value, digest: canonicalJsonDigest(value) };
 }
@@ -205,7 +233,28 @@ export async function executePgDeclaredAdoption(
 		if (preflight.outcome !== 'ready') return preflight;
 		const executionId = input.executionId;
 		const claimId = outcomeClaimId(executionId, plannedClaimKey, input.address);
+		const relation =
+			input.address.kind === 'table' && input.positionProof !== undefined
+				? pgLockRelationForAddress(input.address)
+				: undefined;
+		const expectedOid = (
+			input.expectedCatalogueIdentity.value as { readonly oid?: string }
+		).oid;
+		const controllerMatches = input.controllerMatches;
+		const controllerChanged = `declared adoption for ${input.address.name} refuses a changed calling controller`;
 		const outcomeRequest: PgOutcomeTransactionalRequest = {
+			...(relation === undefined ? {} : { readCommitted: true }),
+			...(controllerMatches === undefined
+				? {}
+				: {
+						verifyBeforeClaim: async (executor) =>
+							(await controllerMatches(executor))
+								? undefined
+								: {
+										kind: 'outcome-protocol-refused',
+										reason: controllerChanged,
+									},
+					}),
 			plan: {
 				claimId,
 				claimSpecies: 'adoption',
@@ -238,6 +287,18 @@ export async function executePgDeclaredAdoption(
 				eventKind: 'adopt',
 			},
 			verifyLiveAdmission: async (executor) => {
+				if (relation) {
+					await lockPgRelation(executor, relation);
+					const held = await executor.query(
+						"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks WHERE locktype = 'relation' AND relation = $1::pg_catalog.oid AND pid = pg_catalog.pg_backend_pid() AND mode = 'ShareUpdateExclusiveLock' AND granted) AS locked",
+						[expectedOid],
+					);
+					if (held.rows[0]?.locked !== true)
+						return {
+							kind: 'outcome-protocol-refused',
+							reason: `declared adoption for ${input.address.name} refuses a changed table lock identity`,
+						};
+				}
 				if (!(await input.shapeMatches(executor)))
 					return {
 						kind: 'outcome-protocol-refused',
@@ -261,8 +322,18 @@ export async function executePgDeclaredAdoption(
 					};
 				return undefined;
 			},
-			readBack: (executor) =>
-				observeAdoptedShape(executor, input.address, input.declaration),
+			readBack: async (executor) => {
+				const observed = await observeAdoptedShape(
+					executor,
+					input.address,
+					input.declaration,
+					expectedOid,
+					input.positionProof,
+				);
+				if (controllerMatches && !(await controllerMatches(executor)))
+					throw new Error(controllerChanged);
+				return observed;
+			},
 			recordCatalogueIdentity: true,
 			...(input.observer === undefined ? {} : { observer: input.observer }),
 		};

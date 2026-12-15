@@ -1160,6 +1160,7 @@ describe('generator execution fixture shim', () => {
 							{
 								relation_kind: 'r',
 								column_name: 'id',
+								column_position: 1,
 								column_type: 'integer',
 								column_type_schema: 'pg_catalog',
 								is_not_null: true,
@@ -1201,6 +1202,7 @@ describe('generator execution fixture shim', () => {
 							{
 								relation_kind: 'r',
 								column_name: 'id',
+								column_position: 1,
 								column_type: 'integer',
 								column_type_schema: 'pg_catalog',
 								is_not_null: true,
@@ -1570,6 +1572,7 @@ describe('generator execution fixture shim', () => {
 							{
 								relation_kind: 'r',
 								column_name: 'id',
+								column_position: 1,
 								column_type: 'integer',
 								column_type_schema: 'pg_catalog',
 								is_not_null: true,

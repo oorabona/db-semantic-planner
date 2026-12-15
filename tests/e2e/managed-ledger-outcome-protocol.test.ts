@@ -18,10 +18,12 @@ import {
 	transitionPlanDigest,
 	validateNormalizedManagedStepManifest,
 } from '@dbsp/core/internal';
-import type {
-	LedgerAddress,
-	OutcomeClaimPlan,
-	ProvenPlanShape,
+import {
+	canonicalResourceParent,
+	type LedgerAddress,
+	type OutcomeClaimPlan,
+	type ProvenPlanShape,
+	type ResourceSelector,
 } from '@dbsp/types';
 import type { LedgerReservationRow } from '@dbsp/types/internal';
 import pg from 'pg';
@@ -42,6 +44,7 @@ const schemas: string[] = [];
 async function runAdmitted(
 	executor: pg.Pool | pg.PoolClient,
 	request: PgOutcomeTransactionalRequest,
+	approval?: { readonly withinScope?: readonly ResourceSelector[] },
 ) {
 	const classification =
 		request.plan.claimKind === 'retire-intent' ? 'removal' : 'non-destructive';
@@ -92,10 +95,19 @@ async function runAdmitted(
 	});
 	return executePgAdmittedOperation(executor, {
 		run: lockPgJournalRun(mintDurablyLoadedRun(persisted.run)),
-		approval: { approvals: [] },
+		approval: {
+			approvals:
+				approval === undefined
+					? []
+					: [{ class: `destructive-plan-accepted:${planDigest}`, ...approval }],
+		},
 		manifest: manifest.manifest,
 		recomputedPlanDigest: planDigest,
-		operation: { kind: 'single-outcome', request },
+		operation: {
+			kind: 'single-outcome',
+			request,
+			...(approval === undefined ? {} : { requireDestructiveApproval: true }),
+		},
 	});
 }
 
@@ -191,6 +203,151 @@ afterEach(async () => {
 describe('managed ledger outcome protocol (SC-32, SC-40…42)', {
 	concurrent: false,
 }, () => {
+	it.each([
+		'canonical parent',
+		'implicit schema',
+		'root table',
+		'root table by schema',
+	] as const)(
+		'executes a retirement with an approval for the %s',
+		async (approval) => {
+			const { pool, schema } = await fixture();
+			const parent = address(schema, 'scoped_retirement');
+			const relation = `${quoteIdent(schema)}."scoped_retirement"`;
+			const root =
+				approval === 'root table' || approval === 'root table by schema';
+			const column = { ...parent, kind: 'column', name: 'obsolete', parent };
+			const target = root ? parent : column;
+			const effect = (claimKind: 'intent' | 'retire-intent', sql: string) =>
+				fixtureOutcomeClaim({
+					claimId: claimKind,
+					address: target,
+					claimKind,
+					requiresVacancy: false,
+					statements: [sql],
+					reservations: [
+						{
+							address: target,
+							claimKind,
+							executionId: `${schema}:${claimKind}`,
+							rootClaimId: claimKind,
+							homeLedger: { scope: 'schema', schema },
+						},
+					],
+				});
+			if (!root) await pool.query(`CREATE TABLE ${relation} (id integer)`);
+			const creation = await runAdmitted(pool, {
+				...effect(
+					'intent',
+					root
+						? `CREATE TABLE ${relation} (id integer)`
+						: `ALTER TABLE ${relation} ADD COLUMN obsolete integer`,
+				),
+				resolution: { eventId: 'target-observed', eventKind: 'observed' },
+				recordCatalogueIdentity: true,
+				readBack: async () => ({
+					value: { name: target.name },
+					digest: 'target-shape',
+				}),
+			});
+			expect(creation, JSON.stringify(creation)).toMatchObject({
+				kind: 'executed-outcome-claim',
+			});
+			await pool.query(
+				`INSERT INTO ${relation} VALUES ${root ? '(7)' : '(7, 42)'}`,
+			);
+			const retirement: PgOutcomeTransactionalRequest = {
+				...effect(
+					'retire-intent',
+					root
+						? `DROP TABLE ${relation} RESTRICT`
+						: `ALTER TABLE ONLY ${relation} DROP COLUMN obsolete RESTRICT`,
+				),
+				resolution: { eventId: 'target-absent', eventKind: 'absent' },
+			};
+			const canonicalParent = approval === 'canonical parent';
+			const rootByName = approval === 'root table';
+			const selector: ResourceSelector = root
+				? {
+						schema,
+						...(rootByName ? { kind: 'table', name: parent.name } : {}),
+					}
+				: {
+						kind: 'column',
+						name: 'obsolete',
+						...(canonicalParent ? { schema } : {}),
+						within: canonicalParent ? canonicalResourceParent(parent) : parent,
+					};
+			const refusedApprovals: Array<{
+				readonly withinScope?: readonly ResourceSelector[];
+			}> = [];
+			if (canonicalParent)
+				refusedApprovals.push(
+					{},
+					{ withinScope: [] },
+					{ withinScope: [{ kind: 'column', schema, name: 'obsolete' }] },
+					{ withinScope: [{ ...selector, schema: 'other_schema' }] },
+					{
+						withinScope: [
+							{ ...selector, within: { ...parent, schema: 'other_schema' } },
+						],
+					},
+					{
+						withinScope: [
+							{ ...selector, within: { ...parent, name: 'other_table' } },
+						],
+					},
+				);
+			if (rootByName)
+				refusedApprovals.push({
+					withinScope: [{ ...selector, name: 'other_table' }],
+				});
+			for (const refused of refusedApprovals) {
+				await expect(
+					runAdmitted(pool, retirement, refused),
+				).resolves.toStrictEqual({
+					kind: 'outcome-protocol-refused',
+					reason:
+						'admitted operation refuses destructive approval outside its scope or trust root',
+				});
+			}
+			if (refusedApprovals.length > 0) {
+				await expect(
+					pool.query(`SELECT * FROM ${relation}`),
+				).resolves.toMatchObject({
+					rows: root ? [{ id: 7 }] : [{ id: 7, obsolete: 42 }],
+				});
+			}
+			const result = await runAdmitted(pool, retirement, {
+				withinScope: [selector],
+			});
+			expect(result, JSON.stringify(result)).toMatchObject({
+				kind: 'executed-outcome-claim',
+			});
+			if (root) {
+				await expect(
+					pool.query(`SELECT * FROM ${relation}`),
+				).rejects.toMatchObject({
+					code: '42P01',
+				});
+			} else {
+				await expect(
+					pool.query(`SELECT * FROM ${relation}`),
+				).resolves.toMatchObject({
+					rows: [{ id: 7 }],
+				});
+				await expect(
+					pool.query(`SELECT obsolete FROM ${relation}`),
+				).rejects.toMatchObject({ code: '42703' });
+			}
+			const ledger = await pool.query(
+				`SELECT event_kind FROM ${quoteIdent(schema)}.dbsp_ledger_event WHERE event_id = $1`,
+				['target-absent'],
+			);
+			expect(ledger.rows).toStrictEqual([{ event_kind: 'absent' }]);
+		},
+	);
+
 	it('extends one address through two completed execution-scoped lifecycles', async () => {
 		const { pool, schema } = await fixture();
 		const value = address(schema, 'twice_mutated');

@@ -68,6 +68,17 @@ import {
 import { readPgCatalogueIdentity } from './catalogue-identity.js';
 import { readPgLedgerAddressChain } from './chain-reader.js';
 import {
+	columnDropKey,
+	createConvergeColumnDropManifest,
+	executeConvergeColumnDrop,
+	guardConvergeAdoptionControllers,
+	PgColumnDropRefusal,
+	planConvergeColumnDrops,
+	readDropController,
+	resolveColumnDropPermissions,
+	sameDropController,
+} from './converge-column-drop.js';
+import {
 	compareIndexEntries,
 	convergeIndexOperations,
 	planConvergeIndexWork,
@@ -415,9 +426,17 @@ export interface ConvergePgBaseOptions {
 		readonly table: string;
 		readonly name: string;
 	}[];
+	/** Exact physical columns authorized for retirement after the application steps. */
+	readonly allowDropColumns?: readonly {
+		readonly table: string;
+		readonly column: string;
+	}[];
+	/** Protect explicit table adoption with the initial session controller. */
+	readonly requireAdoptionController?: true;
 	/**
 	 * Transactional application-owned schema work. Recorded runs append
-	 * `application-step:<id>` to `applied`, after generated change kinds.
+	 * `application-step:<id>` to `applied`, after ordinary changes and before
+	 * opted-in column removals.
 	 * The transaction facade rejects leading transaction-control keywords; it is
 	 * a correctness guard, not a security boundary for code in this process.
 	 */
@@ -2387,6 +2406,14 @@ export function physicalConvergeOptions(
 	physical: PgPhysicalModel,
 	options: ConvergePgOptions | ConvergePgCheckOptions,
 ): ConvergePgOptions | ConvergePgCheckOptions {
+	const {
+		mode,
+		initialize,
+		existingTableIndexes,
+		allowDropColumns,
+		requireAdoptionController,
+		...optionValues
+	} = options;
 	validateLogicalExternalIndexes(physical, options.externalIndexes);
 	let validatedSteps: readonly PgConvergeApplicationStep[];
 	try {
@@ -2449,17 +2476,29 @@ export function physicalConvergeOptions(
 			},
 		};
 	});
-	return {
-		...options,
+	const converted = {
+		...optionValues,
+		...(initialize === undefined ? {} : { initialize }),
+		...(existingTableIndexes === undefined ? {} : { existingTableIndexes }),
+		...(allowDropColumns === undefined ? {} : { allowDropColumns }),
+		...(requireAdoptionController === undefined
+			? {}
+			: { requireAdoptionController }),
 		...(externalIndexes === undefined ? {} : { externalIndexes }),
 		...(steps === undefined ? {} : { steps }),
 		schema: physical.schema,
-		dbCasing: 'preserve',
+		dbCasing: 'preserve' as const,
 		fkAutoIndex: physical.fkAutoIndex,
 		declaredSequenceNames: declaredSequenceNamesFromInventory(
 			physical.inventory,
 		),
 	};
+	return mode === 'check'
+		? { ...converted, mode }
+		: {
+				...converted,
+				...(mode === undefined ? {} : { mode }),
+			};
 }
 
 /**
@@ -2616,6 +2655,25 @@ export async function convergePgPhysical(
 	const schema = physical.schema;
 	const model = physical.model;
 	validateDeclarationModel(physical.model);
+	const requireAdoptionController = options.requireAdoptionController;
+	if (
+		requireAdoptionController !== undefined &&
+		(requireAdoptionController !== true || initialization !== 'never')
+	)
+		throw invalidOptions(
+			"converge requireAdoptionController must be true and requires initialize: 'never'",
+		);
+	let dropPermissions: ReturnType<typeof resolveColumnDropPermissions>;
+	try {
+		dropPermissions = resolveColumnDropPermissions(
+			options.allowDropColumns,
+			model,
+		);
+	} catch (error) {
+		if (error instanceof PgColumnDropRefusal)
+			throw refusal(error.code, [], error.message);
+		throw error;
+	}
 	const externalIndexes = validateExternalIndexes(model, options);
 	const applicationOwnership = validateApplicationOwnership(
 		model,
@@ -2761,6 +2819,20 @@ export async function convergePgPhysical(
 				);
 		}
 		const database = await databaseId(client);
+		const guardedTables = requireAdoptionController
+			? [...model.tables.values()]
+					.filter((table) => table.adopt === true)
+					.map((table) => table.name)
+			: [];
+		const adoptionController =
+			guardedTables.length === 0
+				? undefined
+				: await guardConvergeAdoptionControllers(
+						client,
+						database,
+						schema,
+						guardedTables,
+					);
 		const standingAdoptionRelations =
 			initialization === 'adopt-existing'
 				? await declaredRelationNames(
@@ -2932,6 +3004,11 @@ export async function convergePgPhysical(
 		});
 		const rejected = diff.changes.filter(
 			(change) =>
+				!(
+					change.kind === 'drop_column' &&
+					change.column !== undefined &&
+					dropPermissions.has(columnDropKey(change.table, change.column))
+				) &&
 				!additiveChange(
 					change,
 					database,
@@ -2967,6 +3044,14 @@ export async function convergePgPhysical(
 			];
 			throw refusal('unsupported-change', rejected, details.join('; '));
 		}
+		const columnDrops = await planConvergeColumnDrops({
+			client,
+			database,
+			schema,
+			model,
+			permissions: dropPermissions,
+			changes: diff.changes,
+		});
 		await assertNullableColumnChanges(
 			client,
 			schema,
@@ -3160,6 +3245,7 @@ export async function convergePgPhysical(
 		// A foreign key on an existing table is added NOT VALID, then validated in its own step.
 		const additionOf = new Map<SchemaChange, SchemaChange>();
 		const splitChanges = diff.changes.flatMap((change): SchemaChange[] => {
+			if (change.kind === 'drop_column') return [];
 			if (
 				change.kind !== 'add_foreign_key' ||
 				createdTableNames.has(change.table)
@@ -3394,6 +3480,10 @@ export async function convergePgPhysical(
 		]);
 		if (!manifest.ok)
 			throw new Error(`converge manifest is invalid: ${manifest.detail}`);
+		const late = createConvergeColumnDropManifest(
+			columnDrops,
+			manifest.manifest.steps.length,
+		);
 		const atomicCreationGroup = assembled
 			.filter(({ change }) => atomicCreationChanges.has(change))
 			.map(({ step }) => step.stepKey);
@@ -3421,6 +3511,15 @@ export async function convergePgPhysical(
 			database,
 			schema,
 			steps: manifest.manifest.steps,
+			...(late.entries.length === 0
+				? {}
+				: {
+						columnDrops: late.entries.map(({ drop, record, step }) => ({
+							evidence: drop.evidence,
+							record,
+							step,
+						})),
+					}),
 			applicationSteps: applicationSteps.map((step) => ({
 				kind: step.kind,
 				id: step.id,
@@ -3459,6 +3558,16 @@ export async function convergePgPhysical(
 					...plannedApplicationSteps.filter(
 						(step) =>
 							phaseByApplicationStepId.get(step.id) === 'after-generated-ddl',
+					),
+					...projectCheckedPlan(
+						late.entries.map(({ step }, index) => ({
+							...step,
+							order: manifest.manifest.steps.length + index,
+							dependencyOrder: [],
+						})),
+						new Map(
+							late.entries.map(({ drop, step }) => [step.stepKey, drop.change]),
+						),
 					),
 				],
 				...checkMaintenance,
@@ -3550,6 +3659,18 @@ export async function convergePgPhysical(
 		// a managed table. Recheck before any generated statement can reach it.
 		if (appliedApplicationSteps.length > 0)
 			await assertNullableColumnChanges(client, schema, diff.changes);
+		if (
+			adoptionController &&
+			!sameDropController(
+				adoptionController,
+				await readDropController(client, 'adoption-refused'),
+			)
+		)
+			throw refusal(
+				'adoption-refused',
+				[],
+				'converge refuses adoption because the calling controller changed',
+			);
 		const run: TransitionRunMetadata = {
 			runId: `dbsp-converge-${randomUUID()}`,
 			planDigest,
@@ -3559,13 +3680,25 @@ export async function convergePgPhysical(
 			startedAt: new Date().toISOString(),
 			replayability: 'replayable',
 		};
+		const lockedRun = mintPgConvergeLockedRun(client, run);
 		const outcome = await executeGeneratorPlan({
 			pool: client,
 			manifest: executable.manifest,
 			planDigest,
 			schema,
-			run: mintPgConvergeLockedRun(client, run),
+			run: lockedRun,
 			runId: run.runId,
+			adoptionPositionProof: adoptionController ? 'required' : 'if-complete',
+			...(adoptionController
+				? {
+						verifyAdoptionController: async (executor) =>
+							sameDropController(
+								adoptionController,
+								await readDropController(executor, 'adoption-refused'),
+							),
+					}
+				: {}),
+			...(late.entries.length > 0 ? { reportAdoptionPartial: true } : {}),
 			recordAttempt: async () => undefined,
 			// D4: a plan holding index removals accepts its own destructive steps.
 			...(indexPlan.removals.size === 0
@@ -3655,6 +3788,42 @@ export async function convergePgPhysical(
 				throw error;
 			}
 		if (outcome.outcome === 'completed') {
+			const completedDrops: string[] = [];
+			for (const [index, entry] of late.entries.entries()) {
+				try {
+					await executeConvergeColumnDrop({
+						client,
+						run: lockedRun,
+						manifest: late.manifest,
+						planDigest,
+						entry,
+					});
+					completedDrops.push(entry.step.stepKey);
+				} catch (error) {
+					if (error instanceof PgCommitAcknowledgementAmbiguousError) {
+						destroyReason = 'converge received a transport-ambiguous outcome';
+						return { kind: 'transport-ambiguous', detail: error.message };
+					}
+					const detail = `drop_column ${escapeDiagnosticText(entry.drop.table)}.${escapeDiagnosticText(entry.drop.column)}: ${error instanceof Error ? error.message : String(error)}`;
+					const completedStepKeys = [
+						...manifest.manifest.steps.map((step) => step.stepKey),
+						...completedDrops,
+					];
+					if (completedStepKeys.length === 0)
+						throw refusal('execution-refused', [entry.drop.change], detail, {
+							cause: error,
+						});
+					return {
+						kind: 'partially-applied',
+						completedStepKeys,
+						notStartedStepKeys: late.entries
+							.slice(index)
+							.map(({ step }) => step.stepKey),
+						detail,
+						...maintenanceOf(rerecordedBy(reRecordKeys)),
+					};
+				}
+			}
 			const applied = [
 				...adoptionSteps.map((step) =>
 					step.lifecycle?.kind === 'sequence-adoption'
@@ -3664,6 +3833,7 @@ export async function convergePgPhysical(
 				...indexAdoptionSteps.map(() => 'adopt_index'),
 				...orderedChanges.map((change) => change.kind),
 				...appliedApplicationSteps,
+				...completedDrops.map(() => 'drop_column'),
 			];
 			const maintenance = maintenanceOf(rerecordedBy(reRecordKeys));
 			// A call whose only work was re-records changed no schema.
@@ -3677,9 +3847,10 @@ export async function convergePgPhysical(
 				completedStepKeys: outcome.completedStepKeys.filter(
 					(key) => !reRecordKeys.has(key),
 				),
-				notStartedStepKeys: outcome.notStartedStepKeys.filter(
-					(key) => !reRecordKeys.has(key),
-				),
+				notStartedStepKeys: [
+					...outcome.notStartedStepKeys.filter((key) => !reRecordKeys.has(key)),
+					...late.entries.map(({ step }) => step.stepKey),
+				],
 				detail: outcome.detail,
 				...maintenanceOf(rerecordedBy(new Set(outcome.completedStepKeys))),
 			};
@@ -3694,6 +3865,14 @@ export async function convergePgPhysical(
 			diff.changes,
 			outcome.detail,
 		);
+	} catch (error) {
+		if (error instanceof PgColumnDropRefusal)
+			throw refusal(
+				error.code,
+				error.change ? [error.change] : [],
+				error.message,
+			);
+		throw error;
 	} finally {
 		const compromised = readPgOutcomeSessionCompromise(client);
 		lockedConvergeClients.delete(client);

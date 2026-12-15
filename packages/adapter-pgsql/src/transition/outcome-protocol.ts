@@ -29,7 +29,11 @@ import type {
 	OutcomeRecoveryClassification,
 	OutcomeRecoveryReadBack,
 } from '@dbsp/types';
-import { refusalFor, sameLedgerAddress } from '@dbsp/types';
+import {
+	canonicalResourceParent,
+	refusalFor,
+	sameLedgerAddress,
+} from '@dbsp/types';
 import type {
 	LedgerReservationRow,
 	OutcomeIndeterminateRecoveryEvidence,
@@ -431,6 +435,8 @@ export interface PgOutcomeExecutionRequest {
  */
 export interface PgSingleAdmittedOperation {
 	readonly kind: 'single-outcome';
+	/** Use the address and digest approval gate for a transactional retirement. */
+	readonly requireDestructiveApproval?: true;
 	readonly request:
 		| PgOutcomeTransactionalRequest
 		| PgOutcomeNonTransactionalRequest;
@@ -1014,6 +1020,8 @@ export async function resolvePgDestructiveOutcome(
 
 export interface PgOutcomeTransactionalRequest extends PgOutcomeClaimRequest {
 	readonly resolution: PgOutcomeResolution;
+	/** Use fresh catalogue snapshots after taking a relation lock. */
+	readonly readCommitted?: true;
 	/** Core has already opened the segment transaction; never nest BEGIN. */
 	readonly transactionOpen?: boolean;
 	/**
@@ -1029,6 +1037,10 @@ export interface PgOutcomeTransactionalRequest extends PgOutcomeClaimRequest {
 		executor: TransitionJournalQueryable,
 		plan: OutcomeClaimPlan,
 	) => Promise<OutcomeVacancy>;
+	/** Verify operation-specific admission before writing a claim or reservation. */
+	readonly verifyBeforeClaim?: (
+		executor: TransitionJournalQueryable,
+	) => Promise<OutcomeProtocolRefusal | undefined>;
 	/** Re-check operation-specific live facts after the claim/reservation opens. */
 	readonly verifyLiveAdmission?: (
 		executor: TransitionJournalQueryable,
@@ -2392,7 +2404,13 @@ async function runPgTransactionalOutcomeOnSession(
 	const ownsTransaction = !request.transactionOpen;
 	try {
 		if (ownsTransaction) {
-			await begin(executor, request.lockTimeoutMs);
+			await begin(
+				executor,
+				request.lockTimeoutMs,
+				request.readCommitted
+					? 'BEGIN ISOLATION LEVEL READ COMMITTED'
+					: undefined,
+			);
 			begun = true;
 		}
 		const lock = await acquirePgLedgerLocks(executor, homesFor(request));
@@ -2421,6 +2439,12 @@ async function runPgTransactionalOutcomeOnSession(
 			if (ownsTransaction) await executor.query('ROLLBACK');
 			begun = false;
 			return integrity;
+		}
+		const beforeClaim = await request.verifyBeforeClaim?.(executor);
+		if (beforeClaim) {
+			if (ownsTransaction) await rollback(executor);
+			begun = false;
+			return beforeClaim;
 		}
 		const target = targetForPlan(request.plan);
 		const { admission } = await admitPgOutcomeClaim(executor, request);
@@ -2928,21 +2952,41 @@ export function checkApprovalScope(input: {
 }): ApprovalScopeVerdict | OutcomeProtocolRefusal {
 	const subject = operationApprovalSubject(input.operation);
 	if ('kind' in subject) return subject;
-	if (input.operation.kind === 'destructive-outcome') {
+	if (
+		input.operation.kind === 'destructive-outcome' ||
+		(input.operation.kind === 'single-outcome' &&
+			input.operation.requireDestructiveApproval === true)
+	) {
 		const destructiveAcceptances = input.approval.approvals.filter(
 			(grant) =>
 				grant.class === `destructive-plan-accepted:${input.run.planDigest}`,
 		);
 		if (destructiveAcceptances.length === 0)
 			return refusal('operator acceptance is absent');
+		const exactColumnRetirement =
+			input.operation.kind === 'single-outcome' &&
+			input.operation.request.plan.claimKind === 'retire-intent' &&
+			subject.address.kind === 'column';
+		const parent = subject.address.parent;
 		const accepted = destructiveAcceptances.some((grant) => {
 			const scope = grant.withinScope;
-			const inScope =
-				scope === undefined ||
-				scope.length === 0 ||
-				scope.some((selector) =>
-					selectorMatchesResource(selector, subject.address),
-				);
+			const inScope = exactColumnRetirement
+				? scope?.some(
+						(selector) =>
+							selector.kind === subject.address.kind &&
+							selector.name === subject.address.name &&
+							parent !== undefined &&
+							selector.within !== undefined &&
+							(selector.schema ?? selector.within.schema) ===
+								subject.address.schema &&
+							canonicalJson(canonicalResourceParent(selector.within)) ===
+								canonicalJson(canonicalResourceParent(parent)),
+					)
+				: scope === undefined ||
+					scope.length === 0 ||
+					scope.some((selector) =>
+						selectorMatchesResource(selector, subject.address),
+					);
 			const expectedRoot = input.approval.declaredTrustRoot;
 			const trustRootChecked =
 				expectedRoot === undefined

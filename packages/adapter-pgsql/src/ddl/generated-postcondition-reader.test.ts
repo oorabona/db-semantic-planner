@@ -177,6 +177,7 @@ describe('generated postcondition reader', () => {
 			{
 				kind: 'table',
 				projection: {
+					columnPositions: [{ name: 'id', position: 1 }],
 					columns: [
 						{
 							name: 'id',

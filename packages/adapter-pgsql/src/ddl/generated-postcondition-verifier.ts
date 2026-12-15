@@ -596,6 +596,10 @@ type LiveTableColumnProjection = TableColumnProjection & {
 
 type TableProjection = {
 	readonly columns: readonly TableColumnProjection[];
+	readonly columnPositions: readonly {
+		readonly name: string;
+		readonly position: number;
+	}[];
 };
 
 type GeneratedColumnProjection = Omit<TableColumnProjection, 'name'>;
@@ -1773,7 +1777,7 @@ async function verifyTableStructure(input: {
 		const verify = async () => {
 			const rows = (
 				await session.query(
-					`${TABLE_COLUMN_PROJECTION_SELECT} WHERE relation.oid = $1::pg_catalog.oid ORDER BY attribute.attnum`,
+					`${TABLE_COLUMN_PROJECTION_SELECT.replace('SELECT ', 'SELECT attribute.attnum::pg_catalog.int4 AS column_position, ')} WHERE relation.oid = $1::pg_catalog.oid ORDER BY attribute.attnum`,
 					[input.target.relationOid],
 				)
 			).rows;
@@ -1832,6 +1836,18 @@ async function verifyTableStructure(input: {
 			return {
 				kind: 'table' as const,
 				projection: {
+					columnPositions: columnRows.map((row, index) => {
+						const position = row.column_position;
+						if (
+							typeof position !== 'number' ||
+							!Number.isInteger(position) ||
+							position <= 0
+						)
+							throw new Error(
+								'generated table verifier could not read column positions',
+							);
+						return { name: live[index]!.name, position };
+					}),
 					columns: live.map((column) => ({
 						name: column.name,
 						type: column.type,

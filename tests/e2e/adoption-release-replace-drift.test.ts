@@ -957,19 +957,13 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 		});
 
 		it('refuses converge adoption when its foreign key stops being enforced before the claimed check', async () => {
-			const calibration = unique('unit13');
-			const { pool, schemas: names } = await fixture(
-				unique('unit13'),
-				calibration,
-			);
+			const { pool, schemas: names } = await fixture(unique('unit13'));
 			const schema = names[0]!;
 			const schemaFile = await adoptionForeignKeySchemaFile({
 				childHasForeignKey: true,
 			});
 			const model = await declaredModel(schemaFile);
-			const foreignKeyRead = (text: string) =>
-				text.includes("c.contype = 'f'") && text.includes('AS not_valid');
-			/** Runs converge with `before` called ahead of each foreign-key catalogue read. */
+			/** Change the foreign key after planning and before the adoption locks the relation. */
 			const converge = (target: string, before: () => Promise<void>) => {
 				const intercept = <T extends object>(executor: T): T =>
 					new Proxy(executor, {
@@ -980,7 +974,10 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 										typeof args[0] === 'string'
 											? args[0]
 											: (args[0] as { text?: string } | undefined)?.text;
-									if (text !== undefined && foreignKeyRead(text))
+									if (
+										text ===
+										`LOCK TABLE ONLY "${target}"."orders" IN SHARE UPDATE EXCLUSIVE MODE`
+									)
 										await before();
 									return (
 										object as unknown as {
@@ -998,22 +995,13 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 				return convergePg(intercept(pool), model, { schema: target });
 			};
 
-			// Calibration on an identical schema: the last read is the claimed admission check.
-			await foreignKeyTables(calibration, 'valid');
-			let reads = 0;
-			await expect(
-				converge(calibration, async () => {
-					reads += 1;
-				}),
-			).resolves.toMatchObject({ kind: 'applied' });
-			expect(reads).toBeGreaterThanOrEqual(2);
-
 			await foreignKeyTables(schema, 'valid');
 			let seen = 0;
 			const refused = await converge(schema, async () => {
 				seen += 1;
-				if (seen === reads) await switchToNotEnforced(schema);
+				await switchToNotEnforced(schema);
 			}).catch((error: unknown) => error);
+			expect(seen).toBe(1);
 			expect(refused).toMatchObject({ refusal: 'adoption-refused' });
 			// Planning would refuse with the diagnostic among its changes; the claimed check refuses with the plan's.
 			expect(

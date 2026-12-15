@@ -552,6 +552,12 @@ export async function executeGeneratorPlan(input: {
 	 * claim, checks, DDL, read-back and terminal commit or roll back together.
 	 */
 	readonly indexOperations?: PgGeneratorIndexOperations;
+	/** Include unexecuted late work after an earlier adoption committed. */
+	readonly reportAdoptionPartial?: true;
+	readonly adoptionPositionProof?: 'if-complete' | 'required';
+	readonly verifyAdoptionController?: (
+		executor: TransitionJournalQueryable,
+	) => Promise<boolean>;
 	/** @deprecated Compatibility shim for old direct fixtures. */
 	readonly accepts?: readonly string[];
 	readonly replaces?: readonly string[];
@@ -1332,6 +1338,12 @@ export async function executeGeneratorPlan(input: {
 					approval,
 					executionId,
 					step,
+					...(input.adoptionPositionProof === undefined
+						? {}
+						: { positionProof: input.adoptionPositionProof }),
+					...(lifecycle.kind === 'adoption' && input.verifyAdoptionController
+						? { controllerMatches: input.verifyAdoptionController }
+						: {}),
 					home: home(address),
 					address,
 					declaration: step.expectedDeclaration,
@@ -1353,10 +1365,12 @@ export async function executeGeneratorPlan(input: {
 					completedStepKeys.push(step.stepKey);
 					continue;
 				}
-				if (adopted.outcome === 'adoption-refused')
-					return { outcome: 'adoption-refused', detail: adopted.detail };
 				if (adopted.outcome === 'recovery-required') return adopted;
 				if (adopted.outcome === 'transport-ambiguous') return adopted;
+				if (input.reportAdoptionPartial && completedStepKeys.length > 0)
+					return partial(adopted.detail);
+				if (adopted.outcome === 'adoption-refused')
+					return { outcome: 'adoption-refused', detail: adopted.detail };
 				return { outcome: 'execution-failed', detail: adopted.detail };
 			}
 			if (step.lifecycle?.kind === 'index-adoption') {
