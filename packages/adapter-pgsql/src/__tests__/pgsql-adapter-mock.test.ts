@@ -5338,39 +5338,61 @@ describe('PgAdapter.stream — borrowed client contract', () => {
 		expect(client.release).not.toHaveBeenCalled();
 	});
 
-	it('surfaces a FETCH PostgreSQL error after recovering its stream savepoint', async () => {
-		const fetchError = Object.assign(new Error('division by zero'), {
-			code: '22012',
-		});
-		const query = vi.fn(async (input: MockQueryInput) => {
-			const sql = queryText(input);
-			if (/^FETCH /.test(sql)) throw fetchError;
-			return { rows: [], rowCount: 0 } satisfies MockQueryResult;
-		});
-		const client = { query, release: vi.fn() } as unknown as PoolClient;
-		const adapter = createPgAdapter(client, {
-			borrowedClient: true,
-			managedTransactions: true,
-		});
+	it.each([
+		{ recovery: 'succeeds on the first attempt', failFirstRollback: false },
+		{ recovery: 'retries a failed first rollback', failFirstRollback: true },
+	])(
+		'surfaces a FETCH PostgreSQL error when stream recovery $recovery',
+		async ({ failFirstRollback }) => {
+			const fetchError = Object.assign(new Error('division by zero'), {
+				code: '22012',
+			});
+			const rollbackError = new Error('first rollback failed');
+			let firstRollback = true;
+			const query = vi.fn(async (input: MockQueryInput) => {
+				const sql = queryText(input);
+				if (/^FETCH /.test(sql)) throw fetchError;
+				if (sql.startsWith('ROLLBACK TO SAVEPOINT ') && firstRollback) {
+					firstRollback = false;
+					if (failFirstRollback) throw rollbackError;
+				}
+				return { rows: [], rowCount: 0 } satisfies MockQueryResult;
+			});
+			const client = { query, release: vi.fn() } as unknown as PoolClient;
+			const adapter = createPgAdapter(client, {
+				borrowedClient: true,
+				managedTransactions: true,
+			});
 
-		const iter = adapter.stream(testQuery('SELECT 1 / 0'));
-		const error = await captureRejection(() => iter.next());
+			const iter = adapter.stream(testQuery('SELECT 1 / 0'));
+			const error = await captureRejection(() => iter.next());
 
-		expect(error).toBe(fetchError);
-		const calls = queryCalls(query);
-		const savepoint = /^SAVEPOINT (dbsp_savepoint_\w+)$/.exec(
-			calls[0] ?? '',
-		)?.[1];
-		expect(savepoint).toBeDefined();
-		expect(calls).toEqual([
-			`SAVEPOINT ${savepoint}`,
-			expect.stringMatching(/^DECLARE /),
-			expect.stringMatching(/^FETCH FORWARD 100 FROM /),
-			`ROLLBACK TO SAVEPOINT ${savepoint}`,
-			`RELEASE SAVEPOINT ${savepoint}`,
-		]);
-		expect(client.release).not.toHaveBeenCalled();
-	});
+			if (failFirstRollback) {
+				expectCleanupFailure(
+					error,
+					fetchError,
+					rollbackError,
+					/rollback failed after FETCH failed/,
+				);
+			} else {
+				expect(error).toBe(fetchError);
+			}
+			const calls = queryCalls(query);
+			const savepoint = /^SAVEPOINT (dbsp_savepoint_\w+)$/.exec(
+				calls[0] ?? '',
+			)?.[1];
+			expect(savepoint).toBeDefined();
+			expect(calls).toEqual([
+				`SAVEPOINT ${savepoint}`,
+				expect.stringMatching(/^DECLARE /),
+				expect.stringMatching(/^FETCH FORWARD 100 FROM /),
+				`ROLLBACK TO SAVEPOINT ${savepoint}`,
+				...(failFirstRollback ? [`ROLLBACK TO SAVEPOINT ${savepoint}`] : []),
+				`RELEASE SAVEPOINT ${savepoint}`,
+			]);
+			expect(client.release).not.toHaveBeenCalled();
+		},
+	);
 
 	it('opens a transaction for a managed borrowed client when none is active', async () => {
 		const rows: Record<string, unknown>[] = [{ id: 2 }];

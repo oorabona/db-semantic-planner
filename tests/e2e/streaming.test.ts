@@ -320,6 +320,17 @@ describe('STREAMING-001: Cursor/Streaming Support', () => {
 						await parent.executeRaw(
 							`CREATE TABLE ${witness} AS SELECT 42 AS value`,
 						);
+						const parentRows = parent.streamRaw?.<{ id: number }>(
+							'SELECT id FROM generate_series(1, 3) AS s(id)',
+							[],
+							{ chunkSize: 1 },
+						);
+						if (parentRows === undefined)
+							throw new Error('Expected raw streaming support');
+						await expect(parentRows.next()).resolves.toEqual({
+							done: false,
+							value: { id: 1 },
+						});
 						const childFailure = await parent
 							.transaction(async (child) => {
 								const streamRaw = child.streamRaw?.bind(child);
@@ -363,6 +374,14 @@ describe('STREAMING-001: Cursor/Streaming Support', () => {
 						await expect(
 							parent.executeRaw('SELECT 1 AS alive'),
 						).resolves.toEqual([{ alive: 1 }]);
+						await expect(parentRows.next()).resolves.toEqual({
+							done: false,
+							value: { id: 2 },
+						});
+						await expect(parentRows.return?.()).resolves.toEqual({
+							done: true,
+							value: undefined,
+						});
 						await expect(
 							parent.executeRaw('SELECT name FROM pg_cursors'),
 						).resolves.toEqual([]);
