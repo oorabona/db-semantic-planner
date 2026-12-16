@@ -378,6 +378,7 @@ type DbspScopeState = {
 	children: DbspScopeChildren;
 	closing: boolean;
 	streamFailureRecovery: (() => Promise<void>) | undefined;
+	streamRecoveryStarted: boolean;
 };
 
 type DbspScopeChildren = {
@@ -1500,6 +1501,7 @@ function createScopeState(
 		},
 		closing: false,
 		streamFailureRecovery: undefined,
+		streamRecoveryStarted: false,
 	};
 }
 
@@ -5233,10 +5235,14 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		chunkSize: number,
 		mapRows: StreamRowMapper<T>,
 		allowedScopeToken?: DbspScopeToken,
-		recoverBeforeCloseOnError?: () => Promise<void>,
+		recoverFromFetchFailure?: () => Promise<void>,
 	): AsyncIterableIterator<T> {
 		// Generate unique cursor name
 		const cursorName = generateCursorName();
+		const scope = this.findClientScope(
+			client,
+			allowedScopeToken ?? this.scopeToken,
+		)?.state;
 
 		// Declare cursor
 		await this.executeConnectionStatement(
@@ -5284,46 +5290,50 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			streamError = error;
 			throw error;
 		} finally {
-			// A failed FETCH can leave PostgreSQL requiring recovery before CLOSE.
-			// Row conversion happens after a successful FETCH, with the cursor still usable.
+			// Rolling back the transaction or savepoint also closes its cursor.
+			// A conversion error after a successful FETCH still needs an explicit CLOSE.
 			if (
 				fetching &&
 				streamError !== undefined &&
-				recoverBeforeCloseOnError !== undefined
+				recoverFromFetchFailure !== undefined &&
+				!scope?.streamRecoveryStarted
 			) {
+				// Mark the scope before queuing rollback so another cursor cannot
+				// queue CLOSE behind it. The owning scope handles rollback failures.
+				if (scope !== undefined) scope.streamRecoveryStarted = true;
 				try {
-					await recoverBeforeCloseOnError();
+					await recoverFromFetchFailure();
 				} catch (cleanupErr) {
 					raise(
 						createCleanupFailureError(
-							'PostgreSQL stream cleanup failed: rollback before CLOSE cursor failed after the stream failed',
+							'PostgreSQL stream cleanup failed: rollback failed after FETCH failed',
 							streamError,
 							cleanupErr,
 						),
 					);
 				}
-			}
-			// Always close the cursor
-			try {
-				await this.executeConnectionStatement(
-					client,
-					`CLOSE ${cursorName}`,
-					undefined,
-					{
-						...(allowedScopeToken !== undefined && { allowedScopeToken }),
-						allowPoisonedScope: true,
-					},
-				);
-			} catch (cleanupErr) {
-				if (streamError !== undefined) {
-					raise(addCleanupErrorToOriginal(streamError, cleanupErr));
+			} else if (!scope?.streamRecoveryStarted) {
+				try {
+					await this.executeConnectionStatement(
+						client,
+						`CLOSE ${cursorName}`,
+						undefined,
+						{
+							...(allowedScopeToken !== undefined && { allowedScopeToken }),
+							allowPoisonedScope: true,
+						},
+					);
+				} catch (cleanupErr) {
+					if (streamError !== undefined) {
+						raise(addCleanupErrorToOriginal(streamError, cleanupErr));
+					}
+					raise(
+						createCleanupOnlyError(
+							'PostgreSQL stream cleanup failed: CLOSE cursor failed',
+							cleanupErr,
+						),
+					);
 				}
-				raise(
-					createCleanupOnlyError(
-						'PostgreSQL stream cleanup failed: CLOSE cursor failed',
-						cleanupErr,
-					),
-				);
 			}
 		}
 	}

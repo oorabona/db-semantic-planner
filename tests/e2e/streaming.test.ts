@@ -13,6 +13,7 @@ import {
 	closeTestDb,
 	createBlogSchema,
 	dropBlogSchema,
+	getPgsqlAdapter,
 	getTestAdapter,
 	getTestPool,
 	seedBlogData,
@@ -295,6 +296,107 @@ describe('STREAMING-001: Cursor/Streaming Support', () => {
 
 			expect(rows).toEqual([{ name: 'Alice Johnson' }]);
 		});
+
+		it.each([
+			{
+				issue: 1436,
+				sibling: false,
+				scenario: 'after a nested cursor FETCH fails',
+			},
+			{
+				issue: 1448,
+				sibling: true,
+				scenario: 'when a sibling cursor returns after recovery',
+			},
+		])(
+			'preserves the parent transaction $scenario (#$issue)',
+			async ({ issue, sibling }) => {
+				const adapter = await getPgsqlAdapter();
+				const observer = await (await getTestPool()).connect();
+				const witness = `"${SCHEMA}"."cursor_recovery_${issue}"`;
+
+				try {
+					const failure = await adapter.transaction(async (parent) => {
+						await parent.executeRaw(
+							`CREATE TABLE ${witness} AS SELECT 42 AS value`,
+						);
+						const parentRows = parent.streamRaw?.<{ id: number }>(
+							'SELECT id FROM generate_series(1, 3) AS s(id)',
+							[],
+							{ chunkSize: 1 },
+						);
+						if (parentRows === undefined)
+							throw new Error('Expected raw streaming support');
+						await expect(parentRows.next()).resolves.toEqual({
+							done: false,
+							value: { id: 1 },
+						});
+						const childFailure = await parent
+							.transaction(async (child) => {
+								const streamRaw = child.streamRaw?.bind(child);
+								if (streamRaw === undefined)
+									throw new Error('Expected raw streaming support');
+								const other = sibling
+									? streamRaw<{ id: number }>(
+											'SELECT id FROM generate_series(1, 2) AS s(id)',
+											[],
+											{ chunkSize: 1 },
+										)
+									: undefined;
+								if (other !== undefined) {
+									await expect(other.next()).resolves.toEqual({
+										done: false,
+										value: { id: 1 },
+									});
+								}
+								const rows = streamRaw<{ value: number }>(
+									'SELECT 1 / (id - 2) AS value FROM generate_series(1, 2) AS s(id)',
+									[],
+									{ chunkSize: 1 },
+								);
+								await expect(rows.next()).resolves.toEqual({
+									done: false,
+									value: { value: -1 },
+								});
+								try {
+									await rows.next();
+								} finally {
+									if (other !== undefined) {
+										await expect(other.return?.()).resolves.toEqual({
+											done: true,
+											value: undefined,
+										});
+									}
+								}
+							})
+							.catch((error: unknown) => error);
+
+						await expect(
+							parent.executeRaw('SELECT 1 AS alive'),
+						).resolves.toEqual([{ alive: 1 }]);
+						await expect(parentRows.next()).resolves.toEqual({
+							done: false,
+							value: { id: 2 },
+						});
+						await expect(parentRows.return?.()).resolves.toEqual({
+							done: true,
+							value: undefined,
+						});
+						await expect(
+							parent.executeRaw('SELECT name FROM pg_cursors'),
+						).resolves.toEqual([]);
+						return childFailure;
+					});
+
+					expect(failure).toMatchObject({ code: '22012' });
+					expect(
+						(await observer.query(`SELECT value FROM ${witness}`)).rows,
+					).toEqual([{ value: 42 }]);
+				} finally {
+					observer.release();
+				}
+			},
+		);
 	});
 
 	describe('Scenario 8: Streaming transaction begin options', () => {
