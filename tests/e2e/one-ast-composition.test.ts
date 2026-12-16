@@ -759,18 +759,27 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			if (body?.kind !== 'simpleCte')
 				throw new Error('Expected the issued CTE body.');
 			const adapter = await getTestAdapter();
-			const compiled = adapter.compile(
-				{
-					bindings: new Map([['body', body.query]]),
-					query: {
-						type: 'select',
-						from: 'body',
-						select: { type: 'fields', fields: ['description'] },
-						orderBy: [{ field: 'description', direction: 'asc' }],
-					},
+			const program: CompiledNqlQuery = {
+				bindings: new Map([['body', body.query]]),
+				query: {
+					type: 'select',
+					from: 'body',
+					select: { type: 'fields', fields: ['description'] },
+					orderBy: [{ field: 'description', direction: 'asc' }],
 				},
-				{ model: labels.model, schemaName: SCHEMA },
+			};
+			expect(() =>
+				adapter.compile(program, {
+					model: labels.model,
+					schemaName: 'pg_temp',
+				}),
+			).toThrow(
+				'the issued builder schema scope must match the statement schema scope',
 			);
+			const compiled = adapter.compile(program, {
+				model: labels.model,
+				schemaName: SCHEMA,
+			});
 			expect(await adapter.execute(compiled)).toStrictEqual([
 				{ description: 'description-8' },
 				{ description: 'description-9' },
@@ -971,6 +980,29 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					{ id: 2, v: ['red', 'green'] },
 					{ id: 3, v: ['fallback', null] },
 				]);
+				const consumingOrm = createOrm({ schema: consumer, adapter });
+				const matching = adapter.compile(
+					{
+						bindings: new Map([['bound_arrays', source.intent.query]]),
+						query: {
+							type: 'select',
+							from: 'read_arrays',
+							select: { type: 'fields', fields: ['id'] },
+							where: rawExists(
+								consumingOrm
+									.select('bound_arrays')
+									.where(eq('tags', param(['blue', null]))),
+							),
+							orderBy: [{ field: 'id', direction: 'asc' }],
+						},
+					},
+					{ model: consumer.model },
+				);
+				expect(await adapter.execute(matching)).toStrictEqual([
+					{ id: 1 },
+					{ id: 2 },
+					{ id: 3 },
+				]);
 				await client.query('SET LOCAL array_nulls = off');
 				await expect(adapter.execute(compiled)).rejects.toThrow(
 					'coalesce: SQL NULL cells were bound as text; array_nulls must be on; array length 2',
@@ -978,11 +1010,59 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			});
 		});
 
+		it('uses the projected declaration for a local range constructor (#1441)', async () => {
+			await withBorrowed(async (client, adapter) => {
+				await client.query(`
+					CREATE TEMP TABLE range_items (id int4, span daterange) ON COMMIT DROP;
+					INSERT INTO range_items VALUES
+						(1, '[2026-01-03,2026-01-08)'), (2, '[2026-03-03,2026-03-08)');
+				`);
+				const definition = (dbType: string) =>
+					schema({
+						range_items: { id, span: { type: 'text', dbType } },
+					});
+				const producer = createOrm({
+					schema: definition('daterange'),
+					adapter: compileOnly(),
+				});
+				const source = producer
+					.select('range_items')
+					.columns(['span'])
+					.asExpr('read');
+				if (source.intent.kind !== 'subquery')
+					throw new Error('Expected the issued range.');
+				const compiled = adapter.compile(
+					{
+						bindings: new Map([['bound_ranges', source.intent.query]]),
+						query: {
+							type: 'select',
+							from: 'bound_ranges',
+							select: { type: 'fields', fields: ['span'] },
+							where: rangeOverlaps('span', {
+								lower: '2026-01-05',
+								upper: '2026-01-06',
+							}),
+						},
+					},
+					{ model: definition('tsrange').model },
+				);
+				expect
+					.soft([compiled.sql, compiled.parameters])
+					.toStrictEqual([
+						"WITH bound_ranges AS (SELECT range_items.span FROM range_items) SELECT bound_ranges.span FROM bound_ranges WHERE bound_ranges.span && daterange($1, $2, '[)')",
+						['2026-01-05', '2026-01-06'],
+					]);
+				expect(await adapter.execute(compiled)).toStrictEqual([
+					{ span: '[2026-01-03,2026-01-08)' },
+				]);
+			});
+		});
+
 		it('uses the producer type for an issued write source ANY predicate (#1441)', async () => {
 			await withBorrowed(async (client, adapter) => {
 				await client.query(`
 					CREATE TEMP TABLE write_items (id int4, title text) ON COMMIT DROP;
-					CREATE TEMP TABLE write_target (id int4, title text) ON COMMIT DROP;
+					CREATE TEMP TABLE write_target (id int4 PRIMARY KEY, title text) ON COMMIT DROP;
 					INSERT INTO write_items VALUES (1, 'warm'), (2, 'cool');
 				`);
 				const producer = createOrm({
@@ -1026,6 +1106,65 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					(await client.query('SELECT id, title FROM write_target ORDER BY id'))
 						.rows,
 				).toStrictEqual([{ id: 1, title: 'warm' }]);
+				const source = read.intent.query;
+				const ids = (from: string): QueryIntent => ({
+					type: 'select',
+					from,
+					select: { type: 'fields', fields: ['id'] },
+				});
+				for (const type of ['insert_from', 'upsert_from'] as const) {
+					for (const forward of [false, true]) {
+						await client.query('DELETE FROM write_target');
+						if (type === 'upsert_from')
+							await client.query("INSERT INTO write_target VALUES (1, 'old')");
+						const bindings = new Map([['written', source]]);
+						if (forward) bindings.set('bridge', source);
+						const mutation = {
+							table: 'write_target',
+							source: 'bridge',
+							sourceQuery: source,
+							columns: ['id', 'title'],
+							where: any('title', ['warm']),
+							returning: ['id'],
+						};
+						const compiled = adapter.compile(
+							{
+								bindings,
+								mutationBindings: new Map([
+									[
+										'written',
+										type === 'insert_from'
+											? { ...mutation, type }
+											: { ...mutation, type, conflictColumns: ['id'] },
+									],
+								]),
+								cteQuery: {
+									kind: 'cteQuery',
+									ctes: [
+										{
+											kind: 'rawCte',
+											name: 'walk',
+											base: ids('write_items'),
+											step: ids('walk'),
+											unionAll: false,
+										},
+									],
+									query: ids('written'),
+								},
+							},
+							{ model: consumer.model },
+						);
+						expect.soft(compiled.parameters).toStrictEqual([['warm']]);
+						expect(await adapter.execute(compiled)).toStrictEqual([{ id: 1 }]);
+						expect(
+							(
+								await client.query(
+									'SELECT id, title FROM write_target ORDER BY id',
+								)
+							).rows,
+						).toStrictEqual([{ id: 1, title: 'warm' }]);
+					}
+				}
 			});
 		});
 
