@@ -5,7 +5,7 @@ import {
 	OUTER_REF_BRAND,
 	SUBQUERY_EXPRESSION_BRAND,
 } from '@dbsp/types/internal';
-import { BRAND } from './symbols.js';
+import { BRAND, RAW_SUBQUERY_WHERE } from './symbols.js';
 /**
  * @module subquery-builder
  * Subquery builder for scalar subquery expressions in WHERE clauses.
@@ -223,7 +223,7 @@ export class SubqueryBuilder {
 			...(this._where && { where: this._where }),
 		};
 
-		return new SubqueryExpression(intent);
+		return new SubqueryExpression(issueValue(intent, RAW_SUBQUERY_WHERE));
 	}
 
 	/**

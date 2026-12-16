@@ -205,6 +205,11 @@ export const SELECT_BUILDER_BRAND: unique symbol = Symbol.for(
 	'dbsp:select-builder',
 );
 
+/** A subquery intent built before any default filter was applied. */
+export const RAW_SUBQUERY_WHERE: unique symbol = Symbol.for(
+	'dbsp:brand:raw-subquery-where:v1',
+);
+
 /**
  * Brand of every other builder (set operations, CTE, recursive, NQL, insert,
  * update, upsert, delete), set on its prototype. Passed as a scalar leaf or as

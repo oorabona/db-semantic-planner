@@ -106,6 +106,7 @@ import {
 import {
 	CALLBACK_SCOPE,
 	COLUMN_META,
+	RAW_SUBQUERY_WHERE,
 	SELECT_BUILDER_BRAND,
 	TABLE_META,
 } from './symbols.js';
@@ -1425,7 +1426,7 @@ export class QueryBuilderImpl<TResult = unknown>
 	/** @internal Raw bodies resolve all scans using their issuing builder's policy. */
 	buildSubqueryIntent(): QueryIntent {
 		return registerRelationalReadPolicy(
-			this.buildIntent(false),
+			issueValue(this.buildIntent(false), RAW_SUBQUERY_WHERE),
 			issuingReadContext(this.ctx.model, this.ctx.schemaName, this.ctx.adapter),
 			this.skipDefaultFilters ? undefined : this.ctx.defaultFilters,
 		);
