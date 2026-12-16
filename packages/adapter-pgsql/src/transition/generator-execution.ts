@@ -42,6 +42,7 @@ import {
 	modelForDeclaredAdoption,
 } from '../ddl/live-diff.js';
 import { pgDeclaredSequenceAdoptionDeclaration } from '../ddl/managed-step-manifest.js';
+import { readPgIndexInventory } from '../introspection.js';
 import {
 	executePgDeclaredAdoption,
 	preflightPgDeclaredAdoption,
@@ -604,6 +605,14 @@ export async function executeGeneratorPlan(input: {
 		transactionOpen = false,
 	) => {
 		const rootClaimId = outcomeClaimId(executionId, plannedClaimKey, address);
+		const declared = step.expectedDeclaration;
+		const automatic =
+			address.kind === 'index' &&
+			(
+				declared?.value as
+					| { declaration?: { automaticForeignKeyIndex?: unknown } }
+					| undefined
+			)?.declaration?.automaticForeignKeyIndex === true;
 		const claim = {
 			claimId: rootClaimId,
 			claimSpecies: 'sql-bearing' as const,
@@ -615,6 +624,7 @@ export async function executeGeneratorPlan(input: {
 			claimKind: step.claimKind,
 			statementBundle: step.statementBundle,
 			requiresVacancy: step.requiresVacancy,
+			...(automatic ? { declared } : {}),
 		};
 		return {
 			request: {
@@ -1044,7 +1054,44 @@ export async function executeGeneratorPlan(input: {
 					return refuse(
 						`index removal for ${escapeDiagnosticText(address.name)} refuses: the index is absent`,
 					);
-				const recheck = await input.indexOperations!.recheckRemoval(
+				const reviewed = step.expectedCatalogueIdentity;
+				if (reviewed?.format === 2) {
+					const schema = address.schema;
+					if (
+						schema === undefined ||
+						reviewed.engine !== 'postgresql' ||
+						reviewed.value.oid !== admittedOid ||
+						reviewed.value.tableOid !== begun.parentOid
+					)
+						return refuse(
+							`index removal for ${escapeDiagnosticText(address.name)} refuses: reviewed catalogue identity changed`,
+						);
+					// PostgreSQL cannot LOCK TABLE an index. COMMENT takes a
+					// ShareUpdateExclusiveLock on the index until this transaction
+					// drops it or rolls back all effects, including the comment.
+					await session.query(
+						`COMMENT ON INDEX ${quote(schema)}.${quote(address.name)} IS NULL`,
+					);
+					const held = await session.query(
+						"SELECT EXISTS (SELECT FROM pg_catalog.pg_locks WHERE locktype = 'relation' AND relation = $1::pg_catalog.oid AND pid = pg_catalog.pg_backend_pid() AND mode = 'ShareUpdateExclusiveLock' AND granted) AS locked",
+						[admittedOid],
+					);
+					const current = (
+						await readPgIndexInventory(session, schema, admittedOid)
+					).indexes.get(address.name);
+					if (
+						held.rows[0]?.locked !== true ||
+						!current?.restorable ||
+						current.oid !== admittedOid ||
+						current.tableOid !== begun.parentOid ||
+						current.definition !== reviewed.value.definition ||
+						current.tablespace !== reviewed.value.tablespace
+					)
+						return refuse(
+							`index removal for ${escapeDiagnosticText(address.name)} refuses: reviewed index definition or dependencies changed`,
+						);
+				}
+				const recheck = await input.indexOperations?.recheckRemoval(
 					session,
 					step,
 				);
@@ -1469,7 +1516,8 @@ export async function executeGeneratorPlan(input: {
 			}
 			if (
 				step.classification === 'removal' &&
-				input.indexOperations &&
+				(input.indexOperations ||
+					step.expectedCatalogueIdentity?.format === 2) &&
 				address.kind === 'index'
 			) {
 				const removed = await executeTransactionalIndexRemoval(

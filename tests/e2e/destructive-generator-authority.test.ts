@@ -13,6 +13,7 @@ import {
 	DBSP_LEDGER_MARKER_TABLE,
 	DBSP_TRANSITION_JOURNAL_TABLE,
 	readPgCatalogueIdentity,
+	readPgLedgerAddressChain,
 	readPgRemovalEffectsClosure,
 	runPgReinitializePreflight,
 } from '@dbsp/adapter-pgsql';
@@ -39,7 +40,7 @@ import type {
 	LedgerReservationRow,
 } from '@dbsp/types/internal';
 import pg from 'pg';
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	runApply,
 	runNoArgumentApply,
@@ -55,6 +56,36 @@ import { dropSchema, getTestPool } from './testkit/index.js';
 
 const schemas: string[] = [];
 const schemaFiles: string[] = [];
+
+let afterIndexRemovalRecheck: (() => Promise<void>) | undefined;
+vi.mock('@dbsp/adapter-pgsql/internal', async (importOriginal) => {
+	const actual =
+		await importOriginal<typeof import('@dbsp/adapter-pgsql/internal')>();
+	return {
+		...actual,
+		executeGeneratorPlan: (
+			input: Parameters<typeof actual.executeGeneratorPlan>[0],
+		) => {
+			const recheck = afterIndexRemovalRecheck;
+			return actual.executeGeneratorPlan(
+				recheck === undefined
+					? input
+					: {
+							...input,
+							indexOperations: {
+								proveAdoption: () => {
+									throw new Error('Unexpected index adoption');
+								},
+								recheckRemoval: async () => {
+									await recheck();
+									return undefined;
+								},
+							},
+						},
+			);
+		},
+	};
+});
 
 function isNormalizedManagedStep(
 	step: ProvenPlanStep,
@@ -566,6 +597,206 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				`SELECT event_kind FROM ${quote(schema)}.dbsp_ledger_event WHERE address_name = 'id' ORDER BY recorded_at DESC LIMIT 1`,
 			),
 		).resolves.toMatchObject({ rows: [{ event_kind: 'absent' }] });
+	});
+
+	describe('P01 protected lookup removal', () => {
+		it('R3 leaves the approved old lookup intact if the CLI cannot create its replacement', async () => {
+			const { schema, database: databaseId } = await fixture();
+			const pool = await getTestPool();
+			const namespace = quote(schema);
+			const lookup = 'idx_children_parent_id';
+			const replacement = 'idx_children_parent_id_fk';
+			await pool.query(`
+				CREATE TABLE ${namespace}.parents (id integer CONSTRAINT pk_parents PRIMARY KEY);
+				CREATE TABLE ${namespace}.children (id integer CONSTRAINT pk_children PRIMARY KEY,
+					parent_id integer NOT NULL CONSTRAINT fk_children_parent_id REFERENCES ${namespace}.parents(id));
+				CREATE INDEX ${lookup} ON ${namespace}.children(parent_id) WHERE parent_id > 0;
+			`);
+			const parent = tableAddress(schema, databaseId, 'children');
+			const address = {
+				...parent,
+				kind: 'index' as const,
+				name: lookup,
+				parent,
+			};
+			await adopt(parent);
+			await adopt(address);
+			const read = () =>
+				pool.query('SELECT to_regclass($1)::oid::text AS oid', [
+					`${namespace}.${lookup}`,
+				]);
+			const oid = (await read()).rows[0]!.oid;
+			expect(oid).toEqual(expect.any(String));
+			const observation = (
+				await pool.query(
+					`SELECT i.indexrelid::text AS oid, i.indrelid::text AS "tableOid",
+				        pg_get_indexdef(i.indexrelid) AS definition, t.spcname AS tablespace
+				 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+				 JOIN pg_database d ON d.datname = current_database()
+				 JOIN pg_tablespace t ON t.oid = COALESCE(NULLIF(c.reltablespace, 0), d.dattablespace)
+				 WHERE i.indexrelid = $1::regclass`,
+					[`${namespace}.${lookup}`],
+				)
+			).rows[0]!;
+			const path = `${process.cwd()}/.unit11-${randomUUID()}.mjs`;
+			schemaFiles.push(path);
+			await writeFile(
+				path,
+				`
+				import { ref, schema } from '@dbsp/core';
+				const id = { type: 'integer', primaryKey: true };
+				export default schema({ parents: { id }, children: { id, parent_id: ref('parents', { nullable: false }) } });
+			`,
+			);
+			const applied = await runNoArgumentApply(
+				{ db: process.env.DATABASE_URL!, schemaFile: path, schema, yes: true },
+				async () => true,
+				async (runId, options) => {
+					await pool.query(
+						`CREATE TABLE ${namespace}.${replacement} (marker integer)`,
+					);
+					return runApply(
+						runId,
+						{
+							...options,
+							accept: [`destructive-plan-accepted:${options.planDigest}`],
+						},
+						pool,
+					);
+				},
+			);
+			const plan = applied.plan.plan as GeneratorDurablePlan;
+			expect(plan.generator.changes.map(({ kind }) => kind)).toEqual([
+				'create_index',
+				'drop_index',
+			]);
+			expect(applied.plan.sql?.split('\n')).toContain(
+				`-- Before dropping ${namespace}.${quote(lookup)}, verify the reviewed index observation ${JSON.stringify(observation)} and that its dependencies still permit removal.`,
+			);
+			expect(applied.outcome).toBe('execution-failed');
+			await expect(read()).resolves.toMatchObject({ rows: [{ oid }] });
+			await expect(
+				readPgLedgerAddressChain(pool, { scope: 'schema', schema }, address),
+			).resolves.toMatchObject({ terminalMember: { eventKind: 'adopt' } });
+		});
+
+		it.each([false, true])(
+			'A15 verifies same-OID definition under lock (changed: %s)',
+			async (changed) => {
+				const { schema, database: databaseId } = await fixture();
+				const pool = await getTestPool();
+				const qualified = (name: string) => `${quote(schema)}.${quote(name)}`;
+				await pool.query(`
+				CREATE TABLE ${qualified('parents')} (id integer CONSTRAINT pk_parents PRIMARY KEY);
+				CREATE TABLE ${qualified('children')} (id integer CONSTRAINT pk_children PRIMARY KEY,
+					parent_id integer NOT NULL CONSTRAINT fk_children_parent_id REFERENCES ${qualified('parents')}(id));
+				CREATE INDEX idx_children_parent_id ON ${qualified('children')}(parent_id);
+				CREATE INDEX aaa_full ON ${qualified('children')}(parent_id);
+			`);
+				const parent = tableAddress(schema, databaseId, 'children');
+				await adopt(parent);
+				await adopt({ ...parent, kind: 'index', name: 'aaa_full', parent });
+				const read = async () =>
+					(
+						await pool.query(
+							'SELECT to_regclass($1)::oid::text AS surplus, to_regclass($2)::oid::text AS automatic',
+							[qualified('aaa_full'), qualified('idx_children_parent_id')],
+						)
+					).rows[0];
+				const before = await read();
+				const path = `${process.cwd()}/.unit11-${randomUUID()}.mjs`;
+				schemaFiles.push(path);
+				await writeFile(
+					path,
+					`
+				import { ref, schema } from '@dbsp/core';
+				const id = { type: 'integer', primaryKey: true };
+				export default schema({ parents: { id }, children: { id, parent_id: ref('parents', { nullable: false }) } });
+			`,
+				);
+				let contenderBlocked = false;
+				if (!changed) {
+					afterIndexRemovalRecheck = async () => {
+						const contender = await pool.connect();
+						try {
+							await contender.query("BEGIN; SET LOCAL lock_timeout = '100ms'");
+							await expect(
+								contender.query(
+									`ALTER INDEX ${qualified('aaa_full')} SET (fillfactor = 70)`,
+								),
+							).rejects.toMatchObject({ code: '55P03' });
+							await contender.query(
+								"ROLLBACK; BEGIN; SET LOCAL lock_timeout = '100ms'",
+							);
+							await expect(
+								contender.query(
+									`ALTER TABLE ${qualified('children')} ADD COLUMN concurrent integer`,
+								),
+							).rejects.toMatchObject({ code: '55P03' });
+							contenderBlocked = true;
+						} finally {
+							await contender.query('ROLLBACK');
+							contender.release();
+						}
+					};
+				}
+				let outcome: Awaited<ReturnType<typeof runNoArgumentApply>>;
+				try {
+					outcome = await runNoArgumentApply(
+						{
+							db: process.env.DATABASE_URL!,
+							schemaFile: path,
+							schema,
+							yes: true,
+						},
+						async () => true,
+						async (runId, options) => {
+							if (changed) {
+								await pool.query(
+									`ALTER INDEX ${qualified('aaa_full')} SET (fillfactor = 70)`,
+								);
+								expect(await read()).toEqual(before);
+							}
+							return runApply(
+								runId,
+								{
+									...options,
+									accept: [`destructive-plan-accepted:${options.planDigest}`],
+								},
+								pool,
+							);
+						},
+					);
+				} finally {
+					afterIndexRemovalRecheck = undefined;
+				}
+				if (changed) {
+					expect(outcome).toMatchObject({
+						outcome: 'execution-failed',
+						result: {
+							result: {
+								detail: expect.stringContaining('reviewed index definition'),
+							},
+						},
+					});
+					expect(await read()).toEqual(before);
+				} else {
+					expect(outcome.outcome).toBe('completed');
+					expect(contenderBlocked).toBe(true);
+					expect(await read()).toEqual({
+						automatic: before.automatic,
+						surplus: null,
+					});
+					await expect(
+						readPgLedgerAddressChain(
+							pool,
+							{ scope: 'schema', schema },
+							{ ...parent, kind: 'index', name: 'aaa_full', parent },
+						),
+					).resolves.toMatchObject({ terminalMember: { eventKind: 'absent' } });
+				}
+			},
+		);
 	});
 
 	it('OBL-RUN6: a public caller cannot forge the private generator-removal bridge', async () => {

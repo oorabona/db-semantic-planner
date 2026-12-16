@@ -27,6 +27,7 @@ export {
 	pgDeclaredSequenceAdoptionDeclaration,
 } from './ddl/managed-step-manifest.js';
 export {
+	formatPgIndexRemovalPrecondition,
 	generateDownSQL,
 	generateMigrationSQL,
 	type MigrationSQLOptions,

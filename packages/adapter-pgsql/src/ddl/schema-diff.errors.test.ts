@@ -191,7 +191,9 @@ describe('compareSchemata — edge cases', () => {
 			]);
 
 			const diff = compareSchemata(schema, db);
-			expect(diff.changes).toHaveLength(0);
+			expect(
+				diff.changes.filter((change) => change.kind !== 'create_index'),
+			).toHaveLength(0);
 		});
 
 		it('should produce no change when both have null default', () => {
@@ -209,7 +211,9 @@ describe('compareSchemata — edge cases', () => {
 			]);
 
 			const diff = compareSchemata(schema, db);
-			expect(diff.changes).toHaveLength(0);
+			expect(
+				diff.changes.filter((change) => change.kind !== 'create_index'),
+			).toHaveLength(0);
 		});
 
 		it('should treat null and undefined defaults as equivalent (both normalize to undefined)', () => {
@@ -300,7 +304,7 @@ describe('compareSchemata — edge cases', () => {
 			]);
 
 			const diff = compareSchemata(schema, db);
-			expect(diff.changes).toHaveLength(0);
+			expect(diff.changes.map(({ kind }) => kind)).toEqual(['create_index']);
 		});
 
 		it('should produce alter_foreign_key when schema has RESTRICT and db has SET NULL', () => {
@@ -359,7 +363,7 @@ describe('compareSchemata — edge cases', () => {
 			]);
 
 			const diff = compareSchemata(schema, db);
-			expect(diff.changes).toHaveLength(0);
+			expect(diff.changes.map(({ kind }) => kind)).toEqual(['create_index']);
 		});
 	});
 

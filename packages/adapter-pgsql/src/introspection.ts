@@ -41,6 +41,12 @@ import {
 } from './db-type.js';
 import { generatedSequenceDefaultQuery } from './ddl/generated-sequence-default.js';
 import { normalizeSequenceInteger } from './ddl/generated-source-normalizers.js';
+import {
+	type PgIndexFact,
+	type PgIndexInventory,
+	pgIndexAddressKey,
+	pgIndexInventory,
+} from './physical-model/automatic-indexes.js';
 import { makeObjectName } from './physical-model/index.js';
 import {
 	DBSP_META_SCHEMA,
@@ -255,6 +261,140 @@ interface RawUniqueColumn {
 	constraint_name: string;
 }
 
+type RawIndexOccupant = {
+	name: string;
+	oid: string;
+	table_name: string | null;
+	table_oid: string | null;
+	definition: string | null;
+	predicate: string | null;
+	predicate_tree?: string | null;
+	key_column: string | null;
+	tablespace: string;
+	automatic: boolean;
+	restorable: boolean;
+	dependency_columns: string[];
+	partition_lookup_columns: string[];
+};
+
+type RawIndexCatalogueRow = (RawIndex | { index_name: null }) & {
+	namespace_occupant?: RawIndexOccupant | null;
+};
+
+const indexInventoryQuery = (oneIndex = false) => `
+		WITH occupant AS (
+			SELECT c.relname AS name, c.oid::text AS oid, t.relname AS table_name,
+			       t.oid::text AS table_oid, pg_catalog.pg_get_indexdef(i.indexrelid) AS definition,
+			       a.attname AS key_column, ts.spcname AS tablespace,
+			       pg_catalog.pg_get_expr(i.indpred, i.indrelid, false) AS predicate,
+			       i.indisvalid AND i.indisready AND i.indislive
+			           AND am.amname = 'btree' AND i.indnkeyatts = 1 AND i.indnatts = 1
+			           AND i.indcollation[0] = a.attcollation AND i.indoption[0] = 0
+			           AND op.opcdefault AND i.indexprs IS NULL AS simple,
+			       i.indisunique, i.indpred, c.reloptions,
+			       c.relkind, i.indisreplident,
+			       ARRAY(
+			           SELECT DISTINCT col.attname::text
+			           FROM pg_catalog.pg_depend dep
+			           JOIN pg_catalog.pg_attribute col
+			             ON col.attrelid = dep.refobjid AND col.attnum = dep.refobjsubid
+			           WHERE dep.classid = 'pg_catalog.pg_class'::regclass
+			             AND dep.refclassid = 'pg_catalog.pg_class'::regclass
+			             AND dep.objid = i.indexrelid AND dep.refobjid = t.oid
+			       ) AS dependency_columns,
+			       CASE WHEN c.relkind = 'p' THEN ARRAY(
+			           WITH RECURSIVE descendants(relation) AS (
+			               SELECT h.inhrelid FROM pg_catalog.pg_inherits h WHERE h.inhparent = c.oid
+			               UNION ALL
+			               SELECT h.inhrelid FROM pg_catalog.pg_inherits h
+			               JOIN descendants p ON p.relation = h.inhparent
+			           )
+			           SELECT DISTINCT col.attname::text
+			           FROM descendants p
+			           JOIN pg_catalog.pg_index child ON child.indrelid = p.relation
+			           JOIN pg_catalog.pg_attribute col
+			             ON col.attrelid = child.indrelid AND col.attnum = child.indkey[0]
+			           JOIN pg_catalog.pg_class child_index ON child_index.oid = child.indexrelid
+			           JOIN pg_catalog.pg_am child_method ON child_method.oid = child_index.relam
+			           WHERE child.indisvalid AND child.indislive AND NOT child.indisunique
+			             AND child_method.amname = 'btree' AND child.indnkeyatts = 1 AND child.indnatts = 1
+			             AND child.indexprs IS NULL AND child.indpred IS NULL
+			             AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits linked WHERE linked.inhrelid = child.indexrelid)
+			       ) ELSE ARRAY[]::text[] END AS partition_lookup_columns,
+			       EXISTS (SELECT FROM pg_catalog.pg_inherits h WHERE h.inhrelid = c.oid) AS attached,
+			       EXISTS (SELECT FROM pg_catalog.pg_constraint k WHERE k.conindid = c.oid) AS constrained
+			FROM pg_catalog.pg_class c
+			JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+			JOIN pg_catalog.pg_database d ON d.datname = pg_catalog.current_database()
+			JOIN pg_catalog.pg_tablespace ts ON ts.oid = COALESCE(NULLIF(c.reltablespace, 0), d.dattablespace)
+			LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
+			LEFT JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
+			LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam
+			LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = i.indkey[0]
+			LEFT JOIN pg_catalog.pg_opclass op ON op.oid = i.indclass[0]
+			WHERE n.nspname = $1
+			${oneIndex ? 'AND c.oid = $2::pg_catalog.oid' : ''}
+		)
+		SELECT name, oid, table_name, table_oid, definition, predicate, indpred::text AS predicate_tree, key_column, tablespace,
+		       COALESCE(simple AND NOT indisunique AND indpred IS NULL
+		           AND reloptions IS NULL, false) AS automatic,
+		       COALESCE(simple AND relkind = 'i' AND NOT indisreplident
+		           AND NOT attached AND NOT constrained, false) AS restorable,
+		       dependency_columns, partition_lookup_columns
+		FROM occupant
+	`;
+
+function buildIndexInventory(
+	schema: string,
+	rows: readonly RawIndexOccupant[],
+): PgIndexInventory {
+	const names = new Set<string>();
+	const indexes = new Map<string, PgIndexFact>();
+	const partitionLookupKeys = new Set<string>();
+	for (const row of rows) {
+		names.add(row.name);
+		for (const column of row.partition_lookup_columns)
+			partitionLookupKeys.add(pgIndexAddressKey(row.name, column));
+		if (!row.table_name || !row.table_oid || !row.definition) continue;
+		indexes.set(row.name, {
+			schema,
+			table: row.table_name,
+			name: row.name,
+			oid: row.oid,
+			tableOid: row.table_oid,
+			definition: row.definition,
+			predicate: row.predicate,
+			...(typeof row.predicate_tree === 'string'
+				? { predicateTree: row.predicate_tree }
+				: {}),
+			keyColumn: row.key_column,
+			tablespace: row.tablespace,
+			automatic: row.automatic,
+			restorable: row.restorable,
+			dependencyColumns: row.dependency_columns,
+		});
+	}
+	return { schema, names, indexes, partitionLookupKeys };
+}
+
+/** Observe namespace occupants and deciding removal facts on a leased session. */
+export async function readPgIndexInventory(
+	executor: {
+		query(
+			sql: string,
+			parameters?: readonly unknown[],
+		): Promise<{ readonly rows: readonly Record<string, unknown>[] }>;
+	},
+	schema: string,
+	indexOid?: string,
+): Promise<PgIndexInventory> {
+	const read = await executor.query(
+		indexInventoryQuery(indexOid !== undefined),
+		indexOid === undefined ? [schema] : [schema, indexOid],
+	);
+	return buildIndexInventory(schema, read.rows as readonly RawIndexOccupant[]);
+}
+
 interface RawPartition {
 	table_name: string;
 	strategy: string;
@@ -358,6 +498,7 @@ interface CatalogResults {
 	pks: RawPrimaryKey[];
 	fks: RawForeignKey[];
 	indexes: RawIndex[];
+	indexInventory: PgIndexInventory;
 	uniqueColumns: RawUniqueColumn[];
 	enums: Array<{ name: string; schema: string; values: string[] }>;
 	comments: Array<{
@@ -539,10 +680,12 @@ async function queryAllCatalogs(
 			//   - INCLUDE columns (PG11+): indkey positions > indnkeyatts
 			//   - Expression index entries: attnum = 0 in indkey → pg_get_expr(indexprs)
 			//   - Per-column operator classes: pg_opclass join on indclass, non-default only
-			pool.query<RawIndex>(
-				`SELECT
+			pool.query<RawIndexCatalogueRow>(
+				`WITH described AS (
+			 SELECT
 			   i.relname AS index_name,
 			   t.relname AS table_name,
+			   i.oid::text AS index_oid,
 			   -- Key columns (attnum != 0 means real column, within key positions)
 			   array_agg(a.attname::text ORDER BY k.n)
 			     FILTER (WHERE k.n <= ix.indnkeyatts AND k.attnum != 0) AS columns,
@@ -589,10 +732,14 @@ async function queryAllCatalogs(
 			     WHERE c.conindid = i.oid
 			       AND c.contype = 'u'
 			   )
-			 GROUP BY i.relname, t.relname, ix.indisunique, ix.indisvalid,
+			 GROUP BY i.oid, t.oid, i.relname, t.relname, ix.indisunique, ix.indisvalid,
 			          ix.indisready, am.amname,
 			          ix.indpred, ix.indrelid, ix.indexprs, i.reloptions
-			 ORDER BY t.relname, i.relname`,
+			 )
+			 SELECT described.*, pg_catalog.to_jsonb(namespace) AS namespace_occupant
+			 FROM (${indexInventoryQuery()}) namespace
+			 LEFT JOIN described ON described.index_oid = namespace.oid
+			 ORDER BY described.table_name, described.index_name`,
 				[schema],
 			),
 		() =>
@@ -814,7 +961,7 @@ async function queryAllCatalogs(
 		QueryResult<RawColumn>,
 		QueryResult<RawPrimaryKey>,
 		QueryResult<RawForeignKey>,
-		QueryResult<RawIndex>,
+		QueryResult<RawIndexCatalogueRow>,
 		QueryResult<RawUniqueColumn>,
 		QueryResult<{ name: string; schema: string; values: string[] }>,
 		QueryResult<{
@@ -855,7 +1002,13 @@ async function queryAllCatalogs(
 		columns: columnsResult.rows,
 		pks: pksResult.rows,
 		fks: fksResult.rows,
-		indexes: indexesResult.rows,
+		indexes: indexesResult.rows.filter(
+			(row): row is RawIndex => row.index_name !== null,
+		),
+		indexInventory: buildIndexInventory(
+			schema,
+			indexesResult.rows.flatMap((row) => row.namespace_occupant ?? []),
+		),
 		uniqueColumns: uniqueColumnsResult.rows,
 		enums: enumsResult.rows,
 		comments: commentsResult.rows,
@@ -1693,6 +1846,7 @@ export async function introspectWithExecutor(
 	return Object.assign(modelIR, {
 		// Beside the IR, as an own enumerable field, so a spread of the result keeps it.
 		foreignKeyFacts: liveForeignKeyFacts(raw.fks, schema),
+		[pgIndexInventory]: raw.indexInventory,
 		hierarchies,
 		introspectedAt: new Date(),
 		warnings,

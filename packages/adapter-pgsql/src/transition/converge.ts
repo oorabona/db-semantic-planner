@@ -44,7 +44,11 @@ import {
 	createPgDeclaredSequenceAdoptionStep,
 	createPgIndexAdoptionStep,
 } from '../ddl/managed-step-manifest.js';
-import { generateMigrationSQL, getPhase } from '../ddl/migration-sql.js';
+import {
+	generateMigrationSQL,
+	getPhase,
+	indexReplacementPairs,
+} from '../ddl/migration-sql.js';
 import {
 	isLocalReference,
 	type SchemaDiffMatches,
@@ -85,6 +89,7 @@ import {
 	planConvergeIndexWork,
 	planDeclaredIndexAdoptions,
 	readStaleIndexCandidates,
+	recordedAdoptionIndexes,
 	removalKey,
 } from './converge-index-plan.js';
 import { classifyPgDatabaseWritability } from './database-writability.js';
@@ -987,6 +992,8 @@ async function compareConvergeMaskedSchema(input: {
 	readonly externalIndexes: ReadonlySet<string>;
 	readonly ownership?: ResolvedOwnershipMask;
 	readonly declaredSequenceNames: ReadonlyMap<string, string>;
+	readonly tolerateAdoptedLookups?: ReadonlySet<string>;
+	readonly withdrawnIndexNames?: ReadonlySet<string>;
 }) {
 	return comparePgDeclaredAdoptionSchema({
 		executor: input.executor,
@@ -999,6 +1006,12 @@ async function compareConvergeMaskedSchema(input: {
 			? {}
 			: { ownershipMask: input.ownership }),
 		declaredSequenceNames: input.declaredSequenceNames,
+		...(input.tolerateAdoptedLookups === undefined
+			? {}
+			: { tolerateAdoptedLookups: input.tolerateAdoptedLookups }),
+		...(input.withdrawnIndexNames === undefined
+			? {}
+			: { withdrawnIndexNames: input.withdrawnIndexNames }),
 	});
 }
 
@@ -2151,12 +2164,17 @@ function uncoveredExistingFkColumns(
 function uncoveredFreshFkColumns(
 	changes: readonly SchemaChange[],
 	model: ModelIR,
-	fkAutoIndex: boolean,
 ): readonly { readonly table: string; readonly column: string }[] {
-	const created = new Set(
-		changes.flatMap((change) =>
-			change.kind === 'create_table' ? [change.table] : [],
-		),
+	const automatic = new Set(
+		changes.flatMap((change) => {
+			if (
+				change.kind !== 'create_index' ||
+				change.meta?.automaticForeignKeyIndex !== true
+			)
+				return [];
+			const index = change.meta.index as IndexIR;
+			return [pgsqlSurfaceKey(change.table, index.columns[0]!)];
+		}),
 	);
 	return changes.flatMap((change) => {
 		if (change.kind !== 'create_table') return [];
@@ -2171,11 +2189,7 @@ function uncoveredFreshFkColumns(
 			const column = foreignKey.columns[0];
 			return foreignKey.columns.length === 1 &&
 				column !== undefined &&
-				// Toward an existing table, a carried name counts only when the index is rendered.
-				(foreignKey.autoIndexName === undefined ||
-					(!fkAutoIndex &&
-						foreignKey.references.schema === undefined &&
-						!created.has(foreignKey.references.table))) &&
+				!automatic.has(pgsqlSurfaceKey(table.name, column)) &&
 				!hasDeclaredFkIndexAdmission(table, column)
 				? [{ table: change.table, column }]
 				: [];
@@ -2852,14 +2866,44 @@ export async function convergePgPhysical(
 						),
 					)
 				: undefined;
+		const toleratedLookups = new Set(standingAdoptionRelations?.tables ?? []);
+		const withdrawnIndexes = new Set<string>();
+		for (const table of model.tables.values()) {
+			if (table.adopt === true) toleratedLookups.add(table.name);
+			if (!table.foreignKeys.some((fk) => fk.columns.length === 1)) continue;
+			const recorded = await recordedAdoptionIndexes(client, schema, {
+				scope: 'schema',
+				engine: 'postgresql',
+				kind: 'table',
+				database,
+				schema,
+				name: table.name,
+			});
+			if (recorded === undefined) continue;
+			toleratedLookups.add(table.name);
+			for (const index of recorded.flat())
+				if (index.name)
+					withdrawnIndexes.add(pgsqlSurfaceKey(table.name, index.name));
+		}
 		const compared = await compareConvergeMaskedSchema({
 			executor: client,
 			physical,
 			externalIndexes,
 			declaredSequenceNames,
+			tolerateAdoptedLookups: toleratedLookups,
+			withdrawnIndexNames: withdrawnIndexes,
 			...(ownershipMask === undefined ? {} : { ownership: ownershipMask }),
 		});
 		const diff = compared;
+		const implicitRemoval = diff.changes.find(
+			(change) => typeof change.meta?.lookupDependentColumnRemoval === 'string',
+		);
+		if (implicitRemoval)
+			throw refusal(
+				'unsupported-change',
+				[implicitRemoval],
+				'converge refuses a column removal while replacing an index that depends on the column',
+			);
 		const adoptionSteps: NormalizedManagedStep[] = [];
 		for (const table of model.tables.values()) {
 			const physicalName = table.name;
@@ -3119,11 +3163,7 @@ export async function convergePgPhysical(
 				model,
 			),
 		);
-		const uncoveredFkColumns = uncoveredFreshFkColumns(
-			diff.changes,
-			model,
-			physical.fkAutoIndex,
-		);
+		const uncoveredFkColumns = uncoveredFreshFkColumns(diff.changes, model);
 		if (uncoveredFkColumns.length > 0) {
 			const tables = new Set(uncoveredFkColumns.map(({ table }) => table));
 			throw refusal(
@@ -3254,8 +3294,18 @@ export async function convergePgPhysical(
 				: { kind: 'no-drift', applied: [], ...maintenanceOf([]) };
 		// A foreign key on an existing table is added NOT VALID, then validated in its own step.
 		const additionOf = new Map<SchemaChange, SchemaChange>();
+		const automaticCreations = new Map<string, SchemaChange[]>();
 		const splitChanges = diff.changes.flatMap((change): SchemaChange[] => {
 			if (change.kind === 'drop_column') return [];
+			if (
+				change.kind === 'create_index' &&
+				change.meta?.automaticForeignKeyIndex === true
+			) {
+				const indexes = automaticCreations.get(change.table) ?? [];
+				indexes.push(change);
+				automaticCreations.set(change.table, indexes);
+				return [];
+			}
 			if (
 				change.kind !== 'add_foreign_key' ||
 				createdTableNames.has(change.table)
@@ -3279,9 +3329,22 @@ export async function convergePgPhysical(
 			if (uniqueIndex) fkUniqueIndexes.set(addition, uniqueIndex);
 			return [addition, validation];
 		});
-		const phaseOrderedChanges = [...splitChanges].sort(
-			(left, right) => getPhase(left.kind) - getPhase(right.kind),
+		const replacementOf = new Map(
+			[...indexReplacementPairs(splitChanges)].flatMap(([creation, drops]) =>
+				drops.map((drop) => [drop, creation] as const),
+			),
 		);
+		const phase = (change: SchemaChange) =>
+			replacementOf.has(change)
+				? getPhase('create_index') + 0.5
+				: getPhase(change.kind);
+		const phaseOrderedChanges = splitChanges
+			.filter(
+				(change) =>
+					change.meta?.lookupReplacement === undefined ||
+					replacementOf.has(change),
+			)
+			.sort((left, right) => phase(left) - phase(right));
 		const atomicCreationChanges = new Set(
 			phaseOrderedChanges.filter((change) => {
 				if (change.kind === 'create_table') return true;
@@ -3443,6 +3506,15 @@ export async function convergePgPhysical(
 				dependencies.add(additionKey);
 			}
 			const removal = indexPlan.removals.get(change);
+			const replacement = replacementOf.get(change);
+			if (replacement !== undefined) {
+				const key = createIndexStepKeys.get(replacement);
+				if (key === undefined)
+					throw new Error(
+						'converge planned a lookup removal without its replacement',
+					);
+				dependencies.add(key);
+			}
 			if (removal?.adoption !== undefined) {
 				const adoptionKey = indexAdoptionStepKeys.get(
 					removalKey(removal.table, removal.name),
@@ -3464,12 +3536,20 @@ export async function convergePgPhysical(
 						})()
 					: change;
 			const statements = generateMigrationSQL(
-				{ ...diff, changes: [renderedChange] },
+				{
+					...diff,
+					changes: [
+						renderedChange,
+						...(change.kind === 'create_table'
+							? (automaticCreations.get(change.table) ?? [])
+							: []),
+					],
+				},
 				{
 					includeDestructive: change.kind === 'drop_index',
 					schemaName: schema,
 					fkAutoIndex: physical.fkAutoIndex,
-					fkAutoIndexCoverage: model,
+					separateIndexReplacementSteps: true,
 				},
 			);
 			const step = createPgGeneratedManagedStep({

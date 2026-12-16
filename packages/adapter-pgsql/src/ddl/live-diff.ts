@@ -23,6 +23,7 @@ import {
 	isExpressionCanonicalizationInfrastructureUnavailableError,
 	PlannedSchemaStagingError,
 } from '../expression-canonicalizer.js';
+import { isEngineCanonicalIndex } from '../expression-provenance.js';
 import type {
 	IntrospectionOptions,
 	SchemaScopeOptions,
@@ -30,13 +31,21 @@ import type {
 import { pgLiveForeignKeyFacts } from '../introspection.js';
 import { createPgAdapter, type PgAdapter } from '../pgsql-adapter.js';
 import {
+	observedPgIndexes,
+	type PgIndexFact,
+	pgIndexAddressKey,
+	pgIndexInventory,
+} from '../physical-model/automatic-indexes.js';
+import {
 	createPgPhysicalModel,
 	type PgPhysicalModel,
+	recordedIndexSpellings,
 } from '../physical-model/index.js';
 import {
 	declaredSequenceNamesFromInventory,
 	LegacySequenceNameError,
 } from '../sequence-name.js';
+import { pgLedgerEventTable } from '../transition/chain-reader.js';
 import { escapeDiagnosticText } from '../validate.js';
 import { generateDownSQL, generateMigrationSQL } from './migration-sql.js';
 import {
@@ -54,6 +63,8 @@ import {
 export interface ComparePgDatabaseSchemaOptions
 	extends CompareSchemataOptions,
 		SchemaScopeOptions {
+	/** Include durable index authorship when planning managed execution. */
+	readonly respectIndexLedger?: boolean;
 	/**
 	 * Whether to canonicalise PostgreSQL CHECK constraint expressions, column defaults, and predicates on column-keyed
 	 * partial indexes before comparing. Defaults to `true`. Expression-keyed
@@ -108,6 +119,8 @@ export interface ComparePgDeclaredAdoptionSchemaInput {
 	readonly ownershipMask?: PgsqlDeclaredAdoptionOwnershipMask;
 	/** Internal physical-to-authored sequence provenance for legacy-name refusal. */
 	readonly declaredSequenceNames?: ReadonlyMap<string, string>;
+	readonly tolerateAdoptedLookups?: ReadonlySet<string>;
+	readonly withdrawnIndexNames?: ReadonlySet<string>;
 }
 
 /** Internal converge-only declaration mask; public database comparison is unchanged. */
@@ -174,7 +187,7 @@ function indexNameForChange(change: SchemaChange): string | undefined {
 
 /** Stable physical [table, name] key shared by converge's index masks. */
 export function pgsqlSurfaceKey(table: string, name: string): string {
-	return JSON.stringify([table, name]);
+	return pgIndexAddressKey(table, name);
 }
 
 /**
@@ -314,10 +327,106 @@ function applyOwnedColumnTypeMask(
 	}
 }
 
+export async function lookupIndexHistory(
+	executor: PgAdoptionComparisonExecutor,
+	schema: string,
+	model: ModelIR,
+) {
+	const managed = new Set<string>();
+	const authored = new Set<string>();
+	const activeAutomatic = new Set<string>();
+	const tables = [...model.tables.values()].flatMap((table) =>
+		table.foreignKeys.some((fk) => fk.columns.length === 1) ? [table.name] : [],
+	);
+	if (tables.length === 0) return { managed, authored };
+	const ledger = pgLedgerEventTable({ scope: 'schema', schema });
+	const present = await executor.query(
+		'SELECT pg_catalog.to_regclass($1) IS NOT NULL AS present',
+		[ledger],
+	);
+	if (present.rows[0]?.present !== true) return { managed, authored };
+	const history = await executor.query(
+		`WITH successful AS (
+		  SELECT claim.*
+		  FROM ${ledger} claim
+		  WHERE claim.address_engine = 'postgresql'
+		    AND claim.address_database = pg_catalog.current_database()
+		    AND claim.address_schema = $1
+		    AND claim.event_kind IN ('intent', 'adopt-intent')
+		    AND ((claim.address_kind = 'index' AND claim.address_parent ->> 'name' = ANY($2::text[]))
+		      OR (claim.address_kind = 'table' AND claim.event_kind = 'adopt-intent' AND claim.address_name = ANY($2::text[])))
+		    AND EXISTS (
+		      SELECT FROM ${ledger} recorded
+		      WHERE recorded.root_claim_id = claim.event_id
+		        AND recorded.address_engine = claim.address_engine AND recorded.address_database = claim.address_database
+		        AND recorded.address_schema = claim.address_schema AND recorded.address_kind = claim.address_kind
+		        AND recorded.address_name = claim.address_name
+		        AND recorded.address_parent IS NOT DISTINCT FROM claim.address_parent
+		        AND recorded.event_kind IN ('observed', 'adopt', 'resolved')
+		    )
+		), active_automatic AS (
+		  SELECT claim.event_id
+		  FROM successful claim
+		  JOIN ${ledger} recorded ON recorded.root_claim_id = claim.event_id
+		    AND recorded.address_engine = claim.address_engine AND recorded.address_database = claim.address_database
+		    AND recorded.address_schema = claim.address_schema AND recorded.address_kind = claim.address_kind
+		    AND recorded.address_name = claim.address_name AND recorded.address_parent IS NOT DISTINCT FROM claim.address_parent
+		  JOIN pg_catalog.pg_namespace ns ON ns.nspname = claim.address_schema
+		  JOIN pg_catalog.pg_class live_index ON live_index.relnamespace = ns.oid AND live_index.relname = claim.address_name
+		  JOIN pg_catalog.pg_index index_info ON index_info.indexrelid = live_index.oid
+		  JOIN pg_catalog.pg_class owning_table ON owning_table.oid = index_info.indrelid
+		    AND owning_table.relnamespace = ns.oid AND owning_table.relname = claim.address_parent ->> 'name'
+		  WHERE claim.address_kind = 'index'
+		    AND claim.declared #> '{declaration,automaticForeignKeyIndex}' = 'true'::jsonb
+		    AND recorded.event_kind IN ('observed', 'resolved')
+		    AND recorded.catalogue_identity ->> 'engine' = 'postgresql'
+		    AND recorded.catalogue_identity ->> 'format' = '1'
+		    AND recorded.catalogue_identity #>> '{value,oid}' = live_index.oid::text
+		    AND NOT EXISTS (SELECT FROM ${ledger} successor WHERE successor.predecessor = recorded.event_id)
+		)
+		SELECT address_parent ->> 'name' AS table_name, address_name AS index_name,
+		       bool_or(event_kind = 'adopt-intent' OR
+		               declared #> '{declaration,automaticForeignKeyIndex}' IS DISTINCT FROM 'true'::jsonb) AS authored,
+		       bool_or(event_id IN (SELECT event_id FROM active_automatic)) AS active_automatic,
+		       NULL::jsonb AS adopted_shape
+		FROM successful WHERE address_kind = 'index'
+		GROUP BY address_parent ->> 'name', address_name
+		UNION ALL
+		SELECT address_name, NULL::text, true, false, declared -> 'shape'
+		FROM successful WHERE address_kind = 'table'`,
+		[schema, tables],
+	);
+	for (const row of history.rows) {
+		if (typeof row.table_name !== 'string') continue;
+		if (row.index_name === null) {
+			const shape = row.adopted_shape as TableIR | undefined;
+			if (typeof shape?.name !== 'string' || !Array.isArray(shape.indexes))
+				continue;
+			for (const index of shape.indexes) {
+				if (!Array.isArray(index?.columns)) continue;
+				for (const { name } of recordedIndexSpellings(
+					shape.name,
+					row.table_name,
+					index,
+					true,
+				))
+					authored.add(pgIndexAddressKey(row.table_name, name));
+			}
+			continue;
+		}
+		if (typeof row.index_name !== 'string') continue;
+		const key = pgIndexAddressKey(row.table_name, row.index_name);
+		managed.add(key);
+		if (row.authored === true) authored.add(key);
+		if (row.active_automatic === true) activeAutomatic.add(key);
+	}
+	for (const key of activeAutomatic) authored.delete(key);
+	return { managed, authored };
+}
+
 /**
- * PostgreSQL-aware comparison used to admit a declared table adoption. A
- * claimed session remains pinned by constructing a borrowed, transaction-aware
- * adapter from that exact executor.
+ * PostgreSQL-aware comparison for declared adoption. A borrowed adapter keeps
+ * the comparison on the executor holding the adoption locks.
  */
 export async function comparePgDeclaredAdoptionSchema(
 	input: ComparePgDeclaredAdoptionSchemaInput,
@@ -360,6 +469,12 @@ export async function comparePgDeclaredAdoptionSchema(
 		input.declaredSequenceNames ??
 		declaredSequenceNamesFromInventory(physicalDesired.inventory);
 	const declaredTables = new Set(desired.tables.keys());
+	const tolerateAdoptedLookups = input.tolerateAdoptedLookups ?? declaredTables;
+	const history = await lookupIndexHistory(
+		input.executor,
+		input.schema,
+		desired,
+	);
 	const declaredSequences = new Set(desired.sequences?.keys() ?? []);
 	const legacyRawSequencePhysicalNames = new Map(
 		[...declaredSequenceNames].flatMap(([physicalName, authoredName]) =>
@@ -434,6 +549,14 @@ export async function comparePgDeclaredAdoptionSchema(
 			schema: input.schema,
 			ignoreUnmanagedExtensions: true,
 			declaredSequenceNames,
+			physicalIndexModel: physicalDesired,
+			skipExistingFkIndexCreates: true,
+			tolerateAdoptedLookups,
+			withdrawnIndexNames: new Set([
+				...history.authored,
+				...(input.withdrawnIndexNames ?? []),
+			]),
+			managedIndexNames: history.managed,
 		},
 	);
 	const masked: SchemaDiff = {
@@ -614,15 +737,33 @@ export async function comparePgDatabaseSchema(
 	options?: ComparePgDatabaseSchemaOptions,
 ): Promise<SchemaDiff> {
 	const physicalDesired =
-		options?.dbCasing === undefined
+		options?.physicalIndexModel ??
+		(options?.dbCasing === undefined
 			? undefined
 			: createPgPhysicalModel({
 					mode: 'logical',
 					model: desired,
 					schema: options.schema ?? 'public',
 					dbCasing: options.dbCasing,
-				});
-	const desiredModel = physicalDesired?.model ?? desired;
+				}));
+	const desiredModel =
+		options?.physicalIndexModel === undefined
+			? (physicalDesired?.model ?? desired)
+			: desired;
+	const managedHistory = options?.respectIndexLedger
+		? await lookupIndexHistory(
+				{
+					query: async (sql, parameters) => ({
+						rows: await adapter.executeRaw<Record<string, unknown>>(
+							sql,
+							parameters,
+						),
+					}),
+				},
+				options.schema ?? 'public',
+				desiredModel,
+			)
+		: undefined;
 	const declaredSequenceNames =
 		options?.declaredSequenceNames ??
 		(physicalDesired === undefined
@@ -646,7 +787,7 @@ export async function comparePgDatabaseSchema(
 	// Introspection is already in PostgreSQL spelling.  Route it through the
 	// physical authority to claim its names without applying a naming plugin.
 	const dbModel =
-		physicalDesired === undefined
+		options?.dbCasing === undefined
 			? rawDatabaseModel
 			: createPgPhysicalModel({
 					mode: 'physical',
@@ -665,6 +806,7 @@ export async function comparePgDatabaseSchema(
 					const { dbCasing: _dbCasing, ...remaining } = options ?? {};
 					return remaining;
 				})();
+	const desiredIndexObservation = observedPgIndexes(desiredModel);
 	const canonicalModels = useCanonicalizer
 		? await canonicalizeLiveExpressions(
 				adapter,
@@ -684,6 +826,11 @@ export async function comparePgDatabaseSchema(
 				indexPredicateOutcomes: [],
 			};
 	const desiredForCompare = canonicalModels.desired;
+	if (desiredIndexObservation && desiredForCompare !== desiredModel) {
+		Object.assign(desiredForCompare, {
+			[pgIndexInventory]: desiredIndexObservation,
+		});
+	}
 	const dbModelForCompare = canonicalModels.database;
 	if (options?.requireExpressionCanonicalization) {
 		if (useCanonicalizer) {
@@ -718,6 +865,30 @@ export async function comparePgDatabaseSchema(
 					compareCheckConstraints,
 			}),
 			liveForeignKeyFacts,
+			...(options?.skipExistingFkIndexCreates === undefined
+				? {}
+				: { skipExistingFkIndexCreates: options.skipExistingFkIndexCreates }),
+			...(options?.tolerateAdoptedLookups === undefined
+				? {}
+				: { tolerateAdoptedLookups: options.tolerateAdoptedLookups }),
+			...(options?.withdrawnIndexNames === undefined &&
+			managedHistory === undefined
+				? {}
+				: {
+						withdrawnIndexNames: new Set([
+							...(managedHistory?.authored ?? []),
+							...(options?.withdrawnIndexNames ?? []),
+						]),
+					}),
+			...(options?.managedIndexNames === undefined
+				? {}
+				: { managedIndexNames: options.managedIndexNames }),
+			...(physicalDesired === undefined
+				? {}
+				: { physicalIndexModel: physicalDesired }),
+			...(observedPgIndexes(rawDatabaseModel) === undefined
+				? {}
+				: { observedIndexInventory: observedPgIndexes(rawDatabaseModel)! }),
 		});
 	} catch (error) {
 		if (
@@ -735,6 +906,7 @@ export async function comparePgDatabaseSchema(
 	assertNoRejectedIndexPredicates(
 		canonicalModels.indexPredicateOutcomes ?? [],
 		diff,
+		options?.requireExpressionCanonicalization === true,
 	);
 
 	if (useCanonicalizer) {
@@ -791,6 +963,7 @@ export async function comparePgDatabaseSchema(
 			hasDestructive: changes.some((change) => change.destructive),
 		};
 	}
+	diff = await verifyProtectedIndexPredicates(adapter, diff);
 	canonicalDesiredModels.set(diff, desiredForCompare);
 
 	if (options?.previouslyAppliedDiff !== undefined) {
@@ -809,6 +982,69 @@ export async function comparePgDatabaseSchema(
 	}
 
 	return diff;
+}
+
+/** Prove that canonical deparsing used the same stored predicate as the inventory. */
+async function verifyProtectedIndexPredicates(
+	adapter: PgAdapter,
+	diff: SchemaDiff,
+): Promise<SchemaDiff> {
+	const candidates = new Map<
+		SchemaChange,
+		{ fact: PgIndexFact; where: string }
+	>();
+	for (const change of diff.changes) {
+		if (change.meta?.protectedIndexRemoval !== true) continue;
+		const fact = change.meta.observedIndex as PgIndexFact | undefined;
+		const index = change.meta.index as IndexIR | undefined;
+		if (
+			fact?.restorable &&
+			fact.predicateTree !== undefined &&
+			isEngineCanonicalIndex(index) &&
+			index.where !== fact.predicate
+		) {
+			candidates.set(change, { fact, where: index.where });
+		}
+	}
+	if (candidates.size === 0) return diff;
+	const oids = [...candidates.values()].map(({ fact }) => fact.oid);
+	const observations = await adapter.withScratchScope(async (scratch) => {
+		await scratch.executeRaw('SET LOCAL search_path TO pg_catalog');
+		return scratch.executeRaw<{
+			oid: string;
+			tableOid: string;
+			predicateTree: string;
+			predicate: string;
+		}>(
+			`SELECT indexrelid::text AS oid, indrelid::text AS "tableOid",
+			        indpred::text AS "predicateTree", pg_get_expr(indpred, indrelid, false) AS predicate
+			   FROM pg_catalog.pg_index
+			  WHERE indexrelid = ANY($1::oid[]) AND indpred IS NOT NULL`,
+			[oids],
+		);
+	});
+	const byOid = new Map(
+		observations.map((observation) => [observation.oid, observation]),
+	);
+	return {
+		...diff,
+		changes: diff.changes.map((change) => {
+			const candidate = candidates.get(change);
+			if (candidate === undefined) return change;
+			const { fact, where } = candidate;
+			const observed = byOid.get(fact.oid);
+			if (
+				observed?.tableOid !== fact.tableOid ||
+				observed.predicateTree !== fact.predicateTree ||
+				observed.predicate !== where
+			)
+				return change;
+			return {
+				...change,
+				meta: { ...change.meta, observedIndex: { ...fact, predicate: where } },
+			};
+		}),
+	};
 }
 
 function assertStrictDefaultCanonicalization(
@@ -1167,8 +1403,23 @@ function assertNoRejectedIndexPredicates(
 		readonly reason?: unknown;
 	}[],
 	diff: SchemaDiff,
+	strict: boolean,
 ): void {
-	const rejected = outcomes.filter((outcome) => outcome.status === 'rejected');
+	const rejected = outcomes.filter(
+		(outcome) =>
+			outcome.status === 'rejected' &&
+			(strict ||
+				!(
+					outcome.side === 'database' &&
+					diff.changes.some(
+						(change) =>
+							change.kind === 'drop_index' &&
+							change.table === outcome.table &&
+							change.meta?.protectedIndexRemoval === true &&
+							(change.meta.index as IndexIR).name === outcome.index,
+					)
+				)),
+	);
 	if (rejected.length === 0) return;
 
 	throw new IndexPredicateCanonicalizationError(
@@ -1264,9 +1515,19 @@ function hasEmittedPredicateBearingCreateIndex(
 			? {}
 			: { dialectCapabilities: options.dialectCapabilities }),
 	};
+	const inspected = {
+		...diff,
+		changes: diff.changes.filter(
+			(change) =>
+				change.meta?.protectedIndexRemoval !== true &&
+				change.meta?.unsafePartitionIndexCreation !== true &&
+				change.meta?.lookupDependentColumnRemoval === undefined &&
+				change.meta?.lookupReplacementNameConflict !== true,
+		),
+	};
 	return [
-		...generateMigrationSQL(diff, migrationOptions),
-		...generateDownSQL(diff, migrationOptions),
+		...generateMigrationSQL(inspected, migrationOptions),
+		...generateDownSQL(inspected, migrationOptions),
 	].some((statement) =>
 		/\bCREATE\s+(?:UNIQUE\s+)?INDEX\b[\s\S]*\bWHERE\b/iu.test(statement),
 	);

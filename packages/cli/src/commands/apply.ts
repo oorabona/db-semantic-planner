@@ -55,6 +55,7 @@ import {
 	decodeGeneratorPlanMaterial,
 	type GeneratorDurablePlan,
 	persistedLifecycleDirectiveError,
+	refuseAdoptionCombination,
 	runGeneratorPlan,
 } from './generator-plan.js';
 import {
@@ -1144,6 +1145,7 @@ export async function runNoArgumentApply(
 		...(options.schema === undefined ? {} : { schema: options.schema }),
 		dryRun: options.dryRun === true,
 		format: options.format === 'json' ? 'json' : 'sql',
+		routeExplicitAdoption: true,
 	});
 	// The transition planner intentionally has no removal mapping.  The live
 	// schema differ is therefore only a bridge for that exact unsupported
@@ -1155,14 +1157,29 @@ export async function runNoArgumentApply(
 		plan.assessment.decision === 'blocked' &&
 		plan.assessment.reasons.length === 1 &&
 		plan.assessment.reasons[0]?.code === 'unsupported-transition';
-	const effectivePlan = isUnsupportedRemoval
-		? await runGeneratorPlan({
-				db: options.db,
-				schemaFile: options.schemaFile,
-				...(options.schema === undefined ? {} : { schema: options.schema }),
-				dryRun: options.dryRun === true,
-			})
-		: plan;
+	const useGenerator =
+		isUnsupportedRemoval ||
+		(plan.pendingExplicitAdoption === true && plan.proveKind === 'no-drift');
+	const effectivePlan =
+		plan.pendingExplicitAdoption === true &&
+		(plan.proveKind === 'proven' ||
+			plan.pendingAdoptionIdentityTransition !== undefined)
+			? refuseAdoptionCombination(
+					plan.pendingAdoptionIdentityTransition ??
+						plan.plan?.steps[0]?.operation.operationKind.name ??
+						'a proven transition',
+				)
+			: useGenerator
+				? await runGeneratorPlan({
+						db: options.db,
+						schemaFile: options.schemaFile,
+						...(options.schema === undefined ? {} : { schema: options.schema }),
+						dryRun: options.dryRun === true,
+						...(plan.pendingExplicitAdoption === true
+							? { routingPendingAdoption: true }
+							: {}),
+					})
+				: plan;
 	if (options.dryRun === true)
 		return {
 			outcome: 'dry-run',
@@ -1212,7 +1229,7 @@ export async function runNoArgumentApply(
 		...recordedRunOptions,
 		planDigest: effectivePlan.planDigest,
 	};
-	const result = isUnsupportedRemoval
+	const result = useGenerator
 		? await justPersistedGeneratorRemovalContext.run(
 				mintJustPersistedGeneratorRemovalCapability(runId),
 				() => execute(runId, executeOptions),
@@ -1395,6 +1412,7 @@ async function runApplyInternal(
 						planDigest: actualDigest,
 						schema: recordedSchema,
 						dbCasing: material.dbCasing,
+						adoptionPositionProof: 'if-complete',
 						approval: { approvals: policy.accepts },
 						recordAttempt: async (executionId) => {
 							const journalLease =

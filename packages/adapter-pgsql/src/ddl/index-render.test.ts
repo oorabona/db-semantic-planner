@@ -217,12 +217,26 @@ function createTableWithFkDiff(table: TableIR): SchemaDiff {
 				details: 'create table',
 				meta: { table },
 			},
+			{
+				kind: 'create_index',
+				table: table.name,
+				destructive: false,
+				details: 'automatic lookup',
+				meta: {
+					index: {
+						name: 'idx_posts_user_id',
+						columns: ['user_id'],
+						unique: false,
+					},
+					automaticForeignKeyIndex: true,
+				},
+			},
 		],
 		hasDestructive: false,
 		summary: {
 			tables: { added: 1, dropped: 0 },
 			columns: { added: 0, dropped: 0, altered: 0 },
-			indexes: { added: 0, dropped: 0 },
+			indexes: { added: 1, dropped: 0 },
 			constraints: { added: 1, dropped: 0, altered: 0 },
 		},
 	};

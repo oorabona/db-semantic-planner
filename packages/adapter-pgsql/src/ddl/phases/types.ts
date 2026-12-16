@@ -8,6 +8,7 @@
  */
 
 import type { DialectCapabilities, ModelIR, TableIR } from '@dbsp/types';
+import type { PgAutomaticIndex } from '../../physical-model/automatic-indexes.js';
 
 /**
  * Resolved context passed to every DDL generation phase.
@@ -20,6 +21,7 @@ export type PhaseContext = {
 	readonly schemaName: string | undefined;
 	readonly caps: DialectCapabilities | undefined;
 	readonly fkAutoIndex: boolean;
+	readonly automaticIndexes?: readonly PgAutomaticIndex[];
 	readonly includeDropStatements: boolean;
 };
 

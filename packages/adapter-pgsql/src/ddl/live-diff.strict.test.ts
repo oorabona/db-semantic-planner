@@ -1,10 +1,16 @@
 import { ModelIRImpl } from '@dbsp/core';
 import type { ColumnIR, EnumIR, ModelIR, TableIR } from '@dbsp/types';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+	type EngineCanonicalExpression,
+	markEngineCanonicalIndex,
+} from '../expression-provenance.js';
 import type { PgAdapter } from '../pgsql-adapter.js';
+import { pgIndexInventory } from '../physical-model/automatic-indexes.js';
 import { createPgPhysicalModel } from '../physical-model/index.js';
 import { declaredSequenceNamesFromInventory } from '../sequence-name.js';
 import type { CheckConstraintNewEnumValueError as CheckConstraintNewEnumValueErrorType } from './live-diff.js';
+import { generateDownSQL, generateMigrationSQL } from './migration-sql.js';
 import {
 	ExpressionCanonicalizationUnavailableError,
 	type SchemaDiff,
@@ -385,6 +391,129 @@ describe('comparePgDatabaseSchema strict expression canonicalization', () => {
 			surfaces: ['desired.users.INDEX(idx_users_active_email).WHERE'],
 		});
 	});
+
+	it.each(['unavailable', 'rejected', 'changed'] as const)(
+		'keeps the affected lookup diagnostic while withholding destructive SQL for a %s predicate',
+		async (status) => {
+			const parents = makeTable({ name: 'parents', primaryKey: 'id' });
+			const children = makeTable({
+				name: 'children',
+				columns: [makeCol('parent_id')],
+			});
+			const name = 'idx_children_parent_id';
+			const predicate = '(parent_id > 0)';
+			const prior = Object.assign(
+				makeModel([
+					parents,
+					{
+						...children,
+						indexes: [{ name, columns: ['parent_id'], where: predicate }],
+					},
+				]),
+				{
+					[pgIndexInventory]: {
+						schema: 'public',
+						names: new Set(['parents', 'children', name]),
+						partitionLookupKeys: new Set(),
+						indexes: new Map([
+							[
+								name,
+								{
+									name,
+									table: 'children',
+									schema: 'public',
+									oid: '12345',
+									tableOid: '12344',
+									definition:
+										'CREATE INDEX idx_children_parent_id ON public.children USING btree (parent_id) WHERE (parent_id > 0)',
+									predicate,
+									keyColumn: 'parent_id',
+									tablespace: 'pg_default',
+									dependencyColumns: ['parent_id'],
+									automatic: false,
+									restorable: true,
+								},
+							],
+						]),
+					},
+				},
+			);
+			const desired = makeModel([
+				parents,
+				{
+					...children,
+					foreignKeys: [
+						{
+							columns: ['parent_id'],
+							references: { table: 'parents', columns: ['id'] },
+						},
+					],
+				},
+			]);
+			const readBack =
+				status === 'changed'
+					? makeModel([
+							parents,
+							{
+								...children,
+								indexes: [
+									markEngineCanonicalIndex({
+										name,
+										columns: ['parent_id'],
+										where: '(parent_id > 1)' as EngineCanonicalExpression,
+									}),
+								],
+							},
+						])
+					: prior;
+			mockCanonicalizeExpressionSurfaces.mockResolvedValue({
+				desired,
+				database: readBack,
+				defaultOutcomes: [],
+				indexPredicateOutcomes: [
+					{
+						side: 'database',
+						table: 'children',
+						index: name,
+						status: status === 'changed' ? 'canonicalised' : status,
+						comparison: 'raw',
+						reason: new Error('injected predicate canonicalization failure'),
+					},
+				],
+			});
+			const diff = await comparePgDatabaseSchema(makeAdapter(prior), desired);
+			expect(diff.changes).toContainEqual(
+				expect.objectContaining({
+					kind: 'drop_index',
+					destructive: true,
+					meta: expect.objectContaining({
+						index: expect.objectContaining({ name }),
+					}),
+				}),
+			);
+			expect(
+				generateMigrationSQL(diff, { includeDestructive: false }),
+			).toContain(
+				'CREATE INDEX "idx_children_parent_id_fk" ON "public"."children" ("parent_id");',
+			);
+			expect(() => generateMigrationSQL(diff)).toThrow(
+				`Cannot remove index ${name}`,
+			);
+			expect(() => generateDownSQL(diff)).toThrow(
+				`Cannot remove index ${name}`,
+			);
+			if (status === 'changed') return;
+			await expect(
+				comparePgDatabaseSchema(makeAdapter(prior), desired, {
+					requireExpressionCanonicalization: true,
+				}),
+			).rejects.toBeInstanceOf(
+				status === 'unavailable'
+					? ExpressionCanonicalizationUnavailableError
+					: IndexPredicateCanonicalizationError,
+			);
+		},
+	);
 
 	it('refuses a rejected partial-index predicate before emitting a migration', async () => {
 		const desired = makeModel([

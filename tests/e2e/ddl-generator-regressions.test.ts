@@ -4,11 +4,18 @@ import { randomUUID } from 'node:crypto';
 import {
 	camelCaseNaming,
 	createPgGeneratedManagedStep,
+	createPgPhysicalModel,
 	derivePgCapabilitiesForVersion,
+	generateDDL as generatePhysicalDDL,
 	readGeneratedPostcondition,
 	withGeneratedPostconditionSession,
 } from '@dbsp/adapter-pgsql';
-import { generateDDL } from '@dbsp/adapter-pgsql/internal';
+import {
+	compareSchemata,
+	generateDDL,
+	generateDownSQL,
+	generateMigrationSQL,
+} from '@dbsp/adapter-pgsql/internal';
 import { ModelIRImpl, schema } from '@dbsp/core';
 import type { TableIR } from '@dbsp/types';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -39,6 +46,253 @@ afterAll(async () => {
 });
 
 describe('PostgreSQL DDL generator restored guarantees', () => {
+	describe('P01 automatic foreign-key index namespace', () => {
+		const pk = { name: 'id', type: 'integer', nullable: false } as const;
+		const intColumn = (name: string) => ({ ...pk, name });
+		const table = (name: string, input: Partial<TableIR> = {}): TableIR => ({
+			name,
+			columns: [pk],
+			primaryKey: 'id',
+			foreignKeys: [],
+			indexes: [],
+			...input,
+		});
+		const fk = (column: string, target: string) => ({
+			columns: [column],
+			references: { table: target, columns: ['id'] },
+		});
+		const model = (...tables: TableIR[]) =>
+			new ModelIRImpl(
+				new Map(tables.map((item) => [item.name, item])),
+				new Map(),
+			);
+
+		async function checkIndexes(
+			render: (target: string) => readonly string[],
+			expected: readonly {
+				table_name: string;
+				index_name: string;
+				key: string;
+				second_key?: string;
+			}[],
+		) {
+			const target = `p01_ddl_${randomUUID().replaceAll('-', '')}`;
+			await createSchema(target);
+			try {
+				await executeDdl(render(target));
+				const pool = await getTestPool();
+				const { rows } = await pool.query(
+					`
+					SELECT t.relname AS table_name, c.relname AS index_name,
+					       pg_catalog.pg_get_indexdef(c.oid, 1, false) AS key,
+					       CASE WHEN i.indnkeyatts > 1 THEN pg_catalog.pg_get_indexdef(c.oid, 2, false) END AS second_key
+					FROM pg_catalog.pg_index i
+					JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
+					JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+					JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+					WHERE n.nspname = $1 AND NOT i.indisprimary
+					ORDER BY t.relname, c.relname
+				`,
+					[target],
+				);
+				expect(rows).toEqual(
+					expected.map((index) => ({ second_key: null, ...index })),
+				);
+			} finally {
+				await dropSchema(target);
+			}
+		}
+
+		it('A6 allocates raw migration indexes in the full namespace (#1380)', async () => {
+			const desired = model(
+				table('parents', {
+					indexes: [{ name: 'idx_children_parent_id', columns: ['id'] }],
+				}),
+				table('children', {
+					columns: [pk, intColumn('parent_id')],
+					foreignKeys: [fk('parent_id', 'parents')],
+					indexes: [
+						{
+							name: 'children_partial',
+							columns: ['parent_id'],
+							where: 'parent_id > 0',
+						},
+					],
+				}),
+			);
+			await checkIndexes(
+				(schemaName) =>
+					generateMigrationSQL(
+						compareSchemata(desired, model(), { schema: schemaName }),
+						{ schemaName },
+					),
+				[
+					{
+						table_name: 'children',
+						index_name: 'children_partial',
+						key: 'parent_id',
+					},
+					{
+						table_name: 'children',
+						index_name: 'idx_children_parent_id_fk',
+						key: 'parent_id',
+					},
+					{
+						table_name: 'parents',
+						index_name: 'idx_children_parent_id',
+						key: 'id',
+					},
+				],
+			);
+			await checkIndexes(
+				(schemaName) => {
+					const diff = compareSchemata(desired, model(), {
+						schema: schemaName,
+					});
+					const options = { schemaName, fkAutoIndex: false };
+					const down = generateDownSQL(diff, options).filter((sql) =>
+						sql.startsWith('DROP INDEX'),
+					);
+					expect(down).toEqual([
+						`DROP INDEX IF EXISTS "${schemaName}"."idx_children_parent_id";`,
+						`DROP INDEX IF EXISTS "${schemaName}"."children_partial";`,
+					]);
+					return generateMigrationSQL(diff, options);
+				},
+				[
+					{
+						table_name: 'children',
+						index_name: 'children_partial',
+						key: 'parent_id',
+					},
+					{
+						table_name: 'parents',
+						index_name: 'idx_children_parent_id',
+						key: 'id',
+					},
+				],
+			);
+		});
+
+		it('A7 gives truncation collisions distinct physical addresses in FK order (#1379)', async () => {
+			const first = `${'x'.repeat(50)}a`;
+			const second = `${'x'.repeat(50)}b`;
+			const desired = model(
+				table('parents'),
+				table('children', {
+					columns: [pk, intColumn(first), intColumn(second)],
+					foreignKeys: [fk(first, 'parents'), fk(second, 'parents')],
+				}),
+			);
+			await checkIndexes(
+				(schema) =>
+					generatePhysicalDDL(
+						createPgPhysicalModel({
+							mode: 'logical',
+							model: desired,
+							schema,
+						}),
+					),
+				[
+					{
+						table_name: 'children',
+						index_name: `idx_children_${'x'.repeat(47)}_fk`,
+						key: second,
+					},
+					{
+						table_name: 'children',
+						index_name: `idx_children_${'x'.repeat(50)}`,
+						key: first,
+					},
+				],
+			);
+		});
+
+		it.each(['posts', 'users'] as const)(
+			'A8 gives the explicit claim on %s precedence (#1387)',
+			async (owner) => {
+				const partial = {
+					name: 'idx_posts_user_id',
+					columns: ['id'],
+					where: 'id > 0',
+				};
+				const desired = model(
+					table('users', { indexes: owner === 'users' ? [partial] : [] }),
+					table('posts', {
+						columns: [pk, intColumn('user_id')],
+						foreignKeys: [fk('user_id', 'users')],
+						indexes:
+							owner === 'posts'
+								? [{ ...partial, columns: ['id', 'user_id'] }]
+								: [],
+					}),
+				);
+				const explicit = {
+					table_name: owner,
+					index_name: 'idx_posts_user_id',
+					key: 'id',
+					...(owner === 'posts' ? { second_key: 'user_id' } : {}),
+				};
+				const automatic = {
+					table_name: 'posts',
+					index_name: 'idx_posts_user_id_fk',
+					key: 'user_id',
+				};
+				await checkIndexes(
+					(schema) =>
+						generatePhysicalDDL(
+							createPgPhysicalModel({
+								mode: 'logical',
+								model: desired,
+								schema,
+							}),
+						),
+					owner === 'posts' ? [explicit, automatic] : [automatic, explicit],
+				);
+			},
+		);
+
+		it('keeps the physical and logical namespaces distinct after casing and truncation', async () => {
+			const name = 'customerOrderFulfillmentItemArchive';
+			const column = 'primaryParentEntity';
+			const authored =
+				'idx_customerOrderFulfillmentItemArchive_primaryParentEntity_fk';
+			const declaration = model(
+				table('parents'),
+				table(name, {
+					columns: [pk, intColumn(column)],
+					foreignKeys: [fk(column, 'parents')],
+					indexes: [{ name: authored, columns: ['id'], where: 'id > 0' }],
+				}),
+			);
+			await checkIndexes(
+				(schemaName) =>
+					generatePhysicalDDL(
+						createPgPhysicalModel({
+							mode: 'logical',
+							model: declaration,
+							schema: schemaName,
+							dbCasing: 'snake_case',
+						}),
+					),
+				[
+					{
+						table_name: 'customer_order_fulfillment_item_archive',
+						index_name:
+							'idx_customer_order_fulfillment_item_archive_primary_parent__fk1',
+						key: 'primary_parent_entity',
+					},
+					{
+						table_name: 'customer_order_fulfillment_item_archive',
+						index_name:
+							'idx_customer_order_fulfillment_item_archive_primary_parent_enti',
+						key: 'id',
+					},
+				],
+			);
+		});
+	});
+
 	it('executes permissive and restrictive policies with valid PostgreSQL clause ordering', async () => {
 		const schemaName = `policy_order_${randomUUID().replaceAll('-', '')}`;
 		await createSchema(schemaName);

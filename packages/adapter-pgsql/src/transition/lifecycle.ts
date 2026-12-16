@@ -30,7 +30,16 @@ import type {
 	TransitionRunAuthorization,
 } from '@dbsp/types/internal';
 import type { Pool } from 'pg';
+import { lookupIndexHistory } from '../ddl/live-diff.js';
+import { readPgIndexInventory } from '../introspection.js';
+import {
+	applyPgAutomaticIndexProjection,
+	observedPgIndexes,
+	type PgAutomaticIndex,
+	type PgIndexInventory,
+} from '../physical-model/automatic-indexes.js';
 import type { PgPhysicalModel } from '../physical-model/index.js';
+import { resolvePgAutomaticIndexes } from '../physical-model/index.js';
 import { DBSP_META_SCHEMA, DBSP_TRANSITION_RUN_TABLE } from './constants.js';
 import {
 	createPgExecutionContract,
@@ -64,6 +73,8 @@ export type PgLiveSchemaReader = (
 export interface PlanPgTransitionRunOptions {
 	/** False proves and binds a durable plan but leaves no journal record. */
 	readonly persist?: boolean;
+	/** Routing inspection leaves even a previously absent journal untouched. */
+	readonly inspectOnly?: boolean;
 	/** Lets a caller prepare an inspection view before durable persistence. */
 	readonly beforePersist?: (
 		plan: InProcessProvenPlan,
@@ -214,16 +225,20 @@ export async function planPgTransitionRun(
 	} finally {
 		await targetLease.release();
 	}
-	const journalLease = await acquireTransitionLease(
-		createPgTransitionLessor(pool),
-	);
-	try {
-		await ensureTransitionJournal(journalLease.session);
-	} finally {
-		await journalLease.release();
+	if (!options.inspectOnly) {
+		const journalLease = await acquireTransitionLease(
+			createPgTransitionLessor(pool),
+		);
+		try {
+			await ensureTransitionJournal(journalLease.session);
+		} finally {
+			await journalLease.release();
+		}
 	}
 	const introspectionLease = await acquirePgTransitionClient(pool);
 	let current: ModelIR;
+	let inventory: PgIndexInventory | undefined;
+	let authored: ReadonlySet<string>;
 	try {
 		const observed = await readPgExecutionTargetFromClient(
 			introspectionLease.client as unknown as TransitionSessionClient,
@@ -241,6 +256,23 @@ export async function planPgTransitionRun(
 			introspectionLease.client as unknown as TransitionSessionClient,
 			schema,
 		);
+		inventory = observedPgIndexes(current);
+		if (
+			!inventory &&
+			physical.fkAutoIndex &&
+			[...physical.model.tables.values()].some((table) =>
+				table.foreignKeys.some((key) => key.columns.length === 1),
+			)
+		) {
+			inventory = await readPgIndexInventory(introspectionLease.client, schema);
+		}
+		authored = (
+			await lookupIndexHistory(
+				introspectionLease.client,
+				schema,
+				physical.model,
+			)
+		).authored;
 	} finally {
 		introspectionLease.release();
 	}
@@ -251,9 +283,19 @@ export async function planPgTransitionRun(
 		targetIdentity,
 	);
 	const registry = createPackRegistry([createPgTransitionPack()]);
+	const automatic = resolvePgAutomaticIndexes(physical.model, current, {
+		physicalIndexModel: physical,
+		withdrawnIndexNames: authored,
+		...(inventory === undefined ? {} : { observedIndexInventory: inventory }),
+	});
 	const compare = createComparator(registry).compare(
-		physical.model,
-		current,
+		transitionIndexView(physical.model, automatic),
+		transitionIndexView(
+			current,
+			[],
+			false,
+			inventory === undefined ? [] : automatic,
+		),
 		equivalenceContext(context),
 	);
 	const prove = await createProver(registry).prove(
@@ -283,11 +325,14 @@ export async function planPgTransitionRun(
 	}
 	const durablePlan = bindDeclarationSet(
 		bindExecutionContract(prove.plan, executionContract),
-		declarationSetFromModel(physical.model, {
-			engine: context.engine,
-			database: context.databaseId,
-			schema,
-		}),
+		declarationSetFromModel(
+			transitionIndexView(physical.model, automatic, true),
+			{
+				engine: context.engine,
+				database: context.databaseId,
+				schema,
+			},
+		),
 	);
 	const run = createTransitionRunMetadata(durablePlan);
 	const proofContext = prove.plan.observations.find(
@@ -298,7 +343,7 @@ export async function planPgTransitionRun(
 			'internal error: minted proven plan has no evidence observation context',
 		);
 	await options.beforePersist?.(durablePlan, proofContext);
-	if (options.persist !== false)
+	if (options.persist !== false && !options.inspectOnly)
 		try {
 			const persistLease = await acquireTransitionLease(
 				createPgTransitionLessor(pool),
@@ -326,6 +371,43 @@ export async function planPgTransitionRun(
 		plan: durablePlan,
 		run,
 		proofContext,
+	};
+}
+
+function transitionIndexView(
+	model: ModelIR,
+	automatic: readonly PgAutomaticIndex[],
+	forDeclaration = false,
+	observed: readonly PgAutomaticIndex[] = [],
+): ModelIR {
+	const tables = new Map(model.tables);
+	applyPgAutomaticIndexProjection(tables, forDeclaration ? automatic : []);
+	if (!forDeclaration) {
+		for (const { table: name, index } of automatic) {
+			const table = tables.get(name)!;
+			tables.set(name, { ...table, indexes: [...table.indexes, index] });
+		}
+		for (const { table: name, index, retained } of observed) {
+			if (!retained) continue;
+			const table = tables.get(name)!;
+			tables.set(name, {
+				...table,
+				indexes: table.indexes.map((item) =>
+					item.name !== index.name
+						? item
+						: { ...item, valid: true, ready: true },
+				),
+			});
+		}
+	}
+	return {
+		...model,
+		tables,
+		getTable: (name) => tables.get(name),
+		getRelation: (name) => model.getRelation(name),
+		getRelationsFrom: (name) => model.getRelationsFrom(name),
+		getRelationsTo: (name) => model.getRelationsTo(name),
+		isAmbiguous: (source, target) => model.isAmbiguous(source, target),
 	};
 }
 

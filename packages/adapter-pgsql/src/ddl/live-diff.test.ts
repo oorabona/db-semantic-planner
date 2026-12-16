@@ -648,7 +648,13 @@ describe('comparePgDatabaseSchema', () => {
 				desired,
 			),
 		).resolves.toMatchObject({
-			changes: [expect.objectContaining({ kind: 'drop_foreign_key' })],
+			changes: [
+				expect.objectContaining({ kind: 'drop_foreign_key' }),
+				expect.objectContaining({
+					kind: 'create_index',
+					meta: expect.objectContaining({ automaticForeignKeyIndex: true }),
+				}),
+			],
 		});
 	});
 

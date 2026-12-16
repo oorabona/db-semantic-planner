@@ -575,7 +575,7 @@ describe('createPgPhysicalModel', () => {
 		).toThrow(PgPhysicalModelInputError);
 	});
 
-	it('refuses PostgreSQL namespace collisions', () => {
+	it('allocates a suffix when an authored index claims the automatic stem', () => {
 		const source = model([
 			{
 				...orderItems,
@@ -588,14 +588,15 @@ describe('createPgPhysicalModel', () => {
 				indexes: [],
 			},
 		]);
-		expect(() =>
-			createPgPhysicalModel({
-				mode: 'logical',
-				model: source,
-				schema: 'app',
-				dbCasing: 'snake_case',
-			}),
-		).toThrow(PgPhysicalNameCollisionError);
+		const physical = createPgPhysicalModel({
+			mode: 'logical',
+			model: source,
+			schema: 'app',
+			dbCasing: 'snake_case',
+		});
+		expect(physical.automaticIndexes.map(({ index }) => index.name)).toEqual([
+			'idx_order_items_owner_id_fk',
+		]);
 	});
 
 	it('accepts a policy name reused by a CHECK on its table', () => {

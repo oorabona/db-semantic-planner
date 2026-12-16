@@ -20,7 +20,11 @@ import type {
 	TableIR,
 } from '@dbsp/types';
 import { renderCheckConstraintClause } from '../check-expression.js';
-import { isEngineCanonicalCheck } from '../expression-provenance.js';
+import {
+	isEngineCanonicalCheck,
+	isEngineCanonicalIndex,
+} from '../expression-provenance.js';
+import type { PgIndexFact } from '../physical-model/automatic-indexes.js';
 import {
 	createPgPhysicalModel,
 	pgForeignKeyName,
@@ -37,11 +41,7 @@ import {
 	validateIdentifier,
 	validateSqlExpression,
 } from '../validate.js';
-import {
-	assertPartitionStrategy,
-	generateCreateIndex,
-} from './ddl-generator.js';
-import { shouldEmitAutoFkIndex } from './fk-index-coverage.js';
+import { assertPartitionStrategy } from './ddl-generator.js';
 import {
 	assertNonZeroSequenceIncrement,
 	normalizeOptionalBoolean,
@@ -67,6 +67,7 @@ import { renderPolicyClauses } from './policy-clauses.js';
 import { escapeCanonicalSqlLiterals } from './rendered-sql.js';
 import {
 	collectReferencedKeyRemovalConflicts,
+	indexComparisonKey,
 	isManagedIndex,
 	ReferencedKeyRemovalError,
 	type SchemaChange,
@@ -182,35 +183,6 @@ function requiredPhysicalIndexName(
 	const name = physical.model.getTable(table)?.indexes[0]?.name;
 	if (name === undefined)
 		throw new Error(`physical index name is missing for ${table}`);
-	return name;
-}
-
-function requiredAutoFkIndexName(
-	table: TableIR,
-	foreignKeyIndex: number,
-	schemaName: string | undefined,
-): string {
-	const carried = table.foreignKeys[foreignKeyIndex]?.autoIndexName;
-	if (carried !== undefined) return carried;
-	// Raw diffs render each declared index independently under its default
-	// name. Reserve those names when allocating the automatic index.
-	const physical = createPgPhysicalModel({
-		mode: 'logical',
-		schema: schemaName ?? 'public',
-		model: physicalizeNameTable({
-			...table,
-			indexes: table.indexes.map((index) => ({
-				...index,
-				name: requiredPhysicalIndexName(index, table.name, schemaName),
-			})),
-		}),
-	});
-	const name = physical.model.getTable(table.name)?.foreignKeys[foreignKeyIndex]
-		?.autoIndexName;
-	if (name === undefined)
-		throw new Error(
-			`physical automatic foreign-key index name is missing from the model for table ${table.name}`,
-		);
 	return name;
 }
 
@@ -360,7 +332,7 @@ export interface MigrationSQLOptions {
 	readonly schemaName?: string;
 	/** Whether to include destructive changes (drops) */
 	readonly includeDestructive?: boolean;
-	/** Automatically create indexes on FK columns for new tables (default: true) */
+	/** Include materialized automatic FK index changes (default: true). */
 	readonly fkAutoIndex?: boolean;
 	/**
 	 * Declared model whose FK-index coverage controls automatic index emission.
@@ -368,6 +340,8 @@ export interface MigrationSQLOptions {
 	 * declaration-level decision to emit an automatic FK index.
 	 */
 	readonly fkAutoIndexCoverage?: ModelIR;
+	/** The managed runner enforces the prerequisite between its own steps. */
+	readonly separateIndexReplacementSteps?: boolean;
 	/** Dialect capabilities — unsupported index features throw during migration SQL generation */
 	readonly dialectCapabilities?: DialectCapabilities;
 }
@@ -484,6 +458,90 @@ function isValidateConstraintSupported(
 	return true;
 }
 
+/** Match a dependent removal to the same creation regardless of phase ordering. */
+export function indexReplacementPairs(
+	changes: readonly SchemaChange[],
+): Map<SchemaChange, SchemaChange[]> {
+	const keyOf = (table: string, index: IndexIR) =>
+		JSON.stringify([table, index.name, indexComparisonKey(index)]);
+	const creates = new Map<string, SchemaChange>();
+	for (const change of changes) {
+		const index = change.meta?.index as IndexIR | undefined;
+		if (change.kind === 'create_index' && index !== undefined)
+			creates.set(keyOf(change.table, index), change);
+	}
+	const pairs = new Map<SchemaChange, SchemaChange[]>();
+	for (const change of changes) {
+		const replacement = change.meta?.lookupReplacement as IndexIR | undefined;
+		if (change.kind !== 'drop_index' || !replacement) continue;
+		const create = creates.get(keyOf(change.table, replacement));
+		if (!create) continue;
+		const drops = pairs.get(create) ?? [];
+		drops.push(change);
+		pairs.set(create, drops);
+	}
+	return pairs;
+}
+
+function checkedIndexSchema(
+	change: SchemaChange,
+	rendered: string | undefined,
+): string | undefined {
+	const fact = change.meta?.observedIndex as PgIndexFact | undefined;
+	const index = change.meta?.index as IndexIR | undefined;
+	const name = index?.name ?? change.table;
+	if (
+		change.meta?.protectedIndexRemoval === true &&
+		(!fact?.restorable ||
+			index === undefined ||
+			fact.table !== change.table ||
+			fact.name !== index.name ||
+			!isManagedIndex(change.table, index) ||
+			(index.where !== undefined &&
+				(!isEngineCanonicalIndex(index) || index.where !== fact.predicate)))
+	)
+		throw new Error(
+			`Cannot remove index ${escapeDiagnosticText(name)}: its live definition and dependencies must prove that it can be restored`,
+		);
+	const observed =
+		fact?.schema ?? (change.meta?.indexSchema as string | undefined);
+	if (observed !== undefined && rendered !== undefined && observed !== rendered)
+		throw new Error(
+			`Cannot render index ${escapeDiagnosticText(name)} in a schema different from its observation`,
+		);
+	return observed ?? rendered;
+}
+
+export function formatPgIndexRemovalPrecondition(
+	schema: string,
+	name: string,
+	observation: Pick<
+		PgIndexFact,
+		'oid' | 'tableOid' | 'definition' | 'tablespace'
+	>,
+): string {
+	const address = `${quoteCatalogIdentifier(schema)}.${quoteCatalogIdentifier(name)}`;
+	const { oid, tableOid, definition, tablespace } = observation;
+	return `-- Before dropping ${escapeDiagnosticText(address)}, verify the reviewed index observation ${JSON.stringify({ oid, tableOid, definition, tablespace })} and that its dependencies still permit removal.`;
+}
+
+function replacementSQL(
+	create: SchemaChange,
+	drops: readonly SchemaChange[],
+	schema: string | undefined,
+	context: IndexCapabilityContext | undefined,
+	direction: 'up' | 'down',
+): string {
+	const observedSchema = checkedIndexSchema(drops[0]!, schema);
+	const ordered = direction === 'up' ? [create, ...drops] : [...drops, create];
+	const statements = ordered.map((change) =>
+		direction === 'up'
+			? changeToUpSQL(change, observedSchema, context)
+			: changeToDownSQL(change, observedSchema, context).sql,
+	);
+	return buildDoBlock(`BEGIN\n${statements.join('\n')}\nEND;`);
+}
+
 function changesAppliedByUp(
 	diff: SchemaDiff,
 	options?: MigrationSQLOptions,
@@ -494,9 +552,38 @@ function changesAppliedByUp(
 		: diff.changes.filter((c) => !c.destructive);
 
 	const caps = options?.dialectCapabilities;
-	const supportedChanges = caps
-		? filteredChanges.filter((c) => isChangeSupported(c, caps))
-		: filteredChanges;
+	const supportedChanges = (
+		caps
+			? filteredChanges.filter((c) => isChangeSupported(c, caps))
+			: filteredChanges
+	).filter(
+		(change) =>
+			options?.fkAutoIndex !== false ||
+			change.meta?.automaticForeignKeyIndex !== true,
+	);
+	const implicitRemoval = supportedChanges.find(
+		(change) => typeof change.meta?.lookupDependentColumnRemoval === 'string',
+	);
+	if (implicitRemoval)
+		throw new Error(
+			`Cannot drop column ${escapeDiagnosticText(implicitRemoval.column!)} while replacing index ${escapeDiagnosticText(implicitRemoval.meta!.lookupDependentColumnRemoval as string)}; apply the index change first`,
+		);
+	const partition = supportedChanges.find(
+		(change) => change.meta?.unsafePartitionIndexCreation === true,
+	);
+	if (partition)
+		throw new Error(
+			`Cannot create automatic index on existing partitioned table ${escapeDiagnosticText(partition.table)}: it could attach a pre-existing partition index`,
+		);
+	const nameConflict = supportedChanges.find(
+		(change) => change.meta?.lookupReplacementNameConflict === true,
+	);
+	if (nameConflict) {
+		const index = nameConflict.meta!.index as IndexIR;
+		throw new Error(
+			`Cannot replace index ${escapeDiagnosticText(requiredPhysicalIndexName(index, nameConflict.table, options?.schemaName))} at its existing address while changing lookup coverage; apply the distinct lookup first`,
+		);
+	}
 	const conflict = supportedChanges.find(
 		(change) => change.meta?.indexNameInUse === true,
 	);
@@ -511,7 +598,14 @@ function changesAppliedByUp(
 			`Cannot add partial index ${escapeDiagnosticText(name)} on ${escapeDiagnosticText(conflict.table)}: an index of that name already exists; give the new partial index a distinct name`,
 		);
 	}
-	return supportedChanges;
+	if (options?.separateIndexReplacementSteps) return supportedChanges;
+	const pairedDrops = new Set(
+		[...indexReplacementPairs(supportedChanges).values()].flat(),
+	);
+	return supportedChanges.filter(
+		(change) =>
+			change.meta?.lookupReplacement === undefined || pairedDrops.has(change),
+	);
 }
 
 function indexContextFromOptions(
@@ -549,93 +643,16 @@ function buildCreateIndexSpec(
 		include: idx.include,
 		nullsNotDistinct: idx.nullsNotDistinct,
 		with: idx.with,
+		tablespace:
+			change.meta?.protectedIndexRemoval === true
+				? (change.meta.observedIndex as PgIndexFact | undefined)?.tablespace
+				: undefined,
 		where: idx.where,
 		whereSource: idx,
 		// A migration must surface an existing conflicting index instead of
 		// silently accepting drift between the model and database.
 		ifNotExists: false,
 	};
-}
-
-function buildFkAutoIndexSpec(
-	table: TableIR,
-	fkCol: string,
-	schemaName: string | undefined,
-	name: string,
-): IndexRenderSpec {
-	return {
-		name,
-		table: table.name,
-		schema: schemaName,
-		unique: false,
-		keys: [{ column: fkCol }],
-		// A migration must surface an existing conflicting index instead of
-		// silently accepting drift between the model and database.
-		ifNotExists: false,
-	};
-}
-
-function buildFkAutoIndexFromSpec(spec: IndexRenderSpec): IndexIR {
-	const fkColumn = spec.keys[0]?.column;
-	if (fkColumn === undefined) {
-		throw new Error('FK auto-index spec must have one column key');
-	}
-	return {
-		name: spec.name,
-		columns: [fkColumn],
-		unique: false,
-	};
-}
-
-export function collectFkAutoIndexSpecs(
-	changes: readonly SchemaChange[],
-	schemaName: string | undefined,
-	fkAutoIndexCoverage?: ModelIR,
-): IndexRenderSpec[] {
-	const specs: IndexRenderSpec[] = [];
-	for (const change of changes) {
-		if (change.kind !== 'create_table') continue;
-		const table = change.meta?.table as TableIR | undefined;
-		if (!table) continue;
-		const coverageTable = fkAutoIndexCoverage?.getTable(table.name) ?? table;
-		for (const [foreignKeyIndex, fk] of table.foreignKeys.entries()) {
-			const fkCol = fk.columns[0];
-			if (
-				fk.columns.length === 1 &&
-				fkCol &&
-				shouldEmitAutoFkIndex(coverageTable, fkCol)
-			) {
-				specs.push(
-					buildFkAutoIndexSpec(
-						table,
-						fkCol,
-						schemaName,
-						requiredAutoFkIndexName(table, foreignKeyIndex, schemaName),
-					),
-				);
-			}
-		}
-	}
-	return specs;
-}
-
-function collectUpCreateIndexSpecs(
-	changes: readonly SchemaChange[],
-	schemaName: string | undefined,
-	fkAutoIndex: boolean,
-	fkAutoIndexCoverage?: ModelIR,
-): IndexRenderSpec[] {
-	const specs = changes.flatMap((change) =>
-		change.kind === 'create_index'
-			? (buildCreateIndexSpec(change, schemaName) ?? [])
-			: [],
-	);
-	if (fkAutoIndex) {
-		specs.push(
-			...collectFkAutoIndexSpecs(changes, schemaName, fkAutoIndexCoverage),
-		);
-	}
-	return specs;
 }
 
 // ============================================================================
@@ -674,13 +691,16 @@ export function generateMigrationSQL(
 	if (referencedKeyConflicts.length > 0)
 		throw new ReferencedKeyRemovalError(referencedKeyConflicts);
 	const indexContext = indexContextFromOptions(options);
-	const createIndexSpecs = collectUpCreateIndexSpecs(
-		changes,
-		schemaName,
-		options?.fkAutoIndex !== false,
-		options?.fkAutoIndexCoverage,
+	const createIndexSpecs = changes.flatMap((change) =>
+		change.kind === 'create_index'
+			? (buildCreateIndexSpec(change, schemaName) ?? [])
+			: [],
 	);
 	assertCreateIndexesSupported(createIndexSpecs, indexContext);
+	const paired = options?.separateIndexReplacementSteps
+		? new Map<SchemaChange, SchemaChange[]>()
+		: indexReplacementPairs(changes);
+	const pairedDrops = new Set([...paired.values()].flat());
 
 	// Group changes by phase for topological ordering
 	const phases: SchemaChange[][] = [
@@ -715,33 +735,35 @@ export function generateMigrationSQL(
 	const scope = createSchemaScopeAccumulator();
 	for (const phase of phases) {
 		for (const change of phase) {
-			const sql = changeToUpSQL(change, schemaName, indexContext);
+			if (pairedDrops.has(change)) continue;
+			const drops = paired.get(change);
+			const sql =
+				drops === undefined
+					? changeToUpSQL(change, schemaName, indexContext)
+					: replacementSQL(change, drops, schemaName, indexContext, 'up');
 			if (sql) {
-				statements.push(sql);
+				const preconditions = options?.separateIndexReplacementSteps
+					? []
+					: (drops ?? [change]).flatMap((drop) => {
+							if (drop.meta?.protectedIndexRemoval !== true) return [];
+							const fact = drop.meta.observedIndex as PgIndexFact | undefined;
+							return fact === undefined
+								? []
+								: [
+										formatPgIndexRemovalPrecondition(
+											fact.schema,
+											fact.name,
+											fact,
+										),
+									];
+						});
+				statements.push([...preconditions, sql].join('\n'));
 				collectChangeScopeEvidence(change, scope);
 			}
 		}
 	}
 	assertSchemaName(scope, schemaName, MIGRATION_SCHEMA_SCOPE_SUBJECT);
 
-	// FK auto-indexes for new tables with a single-column FK and no covering key.
-	if (options?.fkAutoIndex !== false) {
-		for (const spec of collectFkAutoIndexSpecs(
-			changes,
-			schemaName,
-			options?.fkAutoIndexCoverage,
-		)) {
-			statements.push(
-				generateCreateIndex(
-					spec.table,
-					buildFkAutoIndexFromSpec(spec),
-					schemaName,
-					indexContext,
-					spec.ifNotExists,
-				),
-			);
-		}
-	}
 	return statements;
 }
 
@@ -973,16 +995,25 @@ function upCreateIndex(
 	context?: IndexCapabilityContext,
 ): string | undefined {
 	const idx = change.meta?.index as IndexIR | undefined;
-	const spec = buildCreateIndexSpec(change, schemaName);
+	const spec = buildCreateIndexSpec(
+		change,
+		checkedIndexSchema(change, schemaName),
+	);
 	return idx && spec ? `${renderCreateIndex(spec, context)};` : undefined;
 }
 
 function upDropIndex(
 	change: SchemaChange,
 	schemaName?: string,
+	context?: IndexCapabilityContext,
 ): string | undefined {
 	const idx = change.meta?.index as IndexIR;
 	if (!idx) return undefined;
+	schemaName = checkedIndexSchema(change, schemaName);
+	if (change.meta?.protectedIndexRemoval === true) {
+		const inverse = buildCreateIndexSpec(change, schemaName);
+		if (inverse !== undefined) renderCreateIndex(inverse, context);
+	}
 	const indexName = quoteCatalogIdentifier(
 		requiredPhysicalIndexName(idx, change.table, schemaName),
 	);
@@ -1210,7 +1241,7 @@ function changeToUpSQL(
 		case 'create_index':
 			return upCreateIndex(change, schemaName, indexContext);
 		case 'drop_index':
-			return upDropIndex(change, schemaName);
+			return upDropIndex(change, schemaName, indexContext);
 		case 'add_check_constraint':
 			return upAddCheckConstraint(change, schemaName);
 		case 'validate_constraint':
@@ -1526,6 +1557,7 @@ function changeToDownSQL(
 		}
 
 		case 'create_index': {
+			schemaName = checkedIndexSchema(change, schemaName);
 			const idx = change.meta?.index as IndexIR | undefined;
 			if (!idx) return { sql: undefined, destructive: true };
 			const indexName = quoteIdent(
@@ -1549,6 +1581,7 @@ function changeToDownSQL(
 					destructive: true,
 				};
 			}
+			schemaName = checkedIndexSchema(change, schemaName);
 			if (!isManagedIndex(change.table, idx)) {
 				const indexName =
 					typeof idx.name === 'string' ? idx.name : '<unnamed index>';
@@ -1964,6 +1997,10 @@ export function generateDownMigrationSQL(
 	// is emitted UP as drop-then-create, so its DOWN must DROP the new policy before
 	// re-CREATE-ing the old one — reverse only that phase so DROP precedes CREATE.
 	const policyPhase = getPhase('create_policy');
+	const paired = includeDestructive
+		? indexReplacementPairs(changes)
+		: new Map<SchemaChange, SchemaChange[]>();
+	const pairedDrops = new Set([...paired.values()].flat());
 	const statements: string[] = [];
 	const scope = createSchemaScopeAccumulator();
 	let destructive = false;
@@ -1971,7 +2008,21 @@ export function generateDownMigrationSQL(
 		const phaseChanges =
 			i === policyPhase ? [...phases[i]!].reverse() : phases[i]!;
 		for (const change of phaseChanges) {
-			const down = changeToDownSQL(change, schemaName, indexContext);
+			if (pairedDrops.has(change)) continue;
+			const drops = paired.get(change);
+			const down =
+				drops === undefined
+					? changeToDownSQL(change, schemaName, indexContext)
+					: {
+							sql: replacementSQL(
+								change,
+								drops,
+								schemaName,
+								indexContext,
+								'down',
+							),
+							destructive: true,
+						};
 			if (!includeDestructive && down.destructive) continue;
 			destructive = down.destructive || destructive;
 			if (down.sql) {

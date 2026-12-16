@@ -1,6 +1,7 @@
 /** Public physical-model DDL facade.  The rendering engines remain ModelIR-only. */
 
 import type { PgAdapter } from '../pgsql-adapter.js';
+import { withPgAutomaticIndexEntries } from '../physical-model/automatic-indexes.js';
 import type { PgPhysicalModel } from '../physical-model/index.js';
 import { declaredSequenceNamesFromInventory } from '../sequence-name.js';
 import {
@@ -25,22 +26,29 @@ import {
 export interface GenerateDDLOptions
 	extends Omit<
 		InternalGenerateDDLOptions,
-		'schemaName' | 'naming' | 'fkAutoIndex'
+		'schemaName' | 'naming' | 'fkAutoIndex' | 'automaticIndexes'
 	> {}
 export interface CompareSchemataOptions
 	extends Omit<
 		InternalCompareSchemataOptions,
-		'schema' | 'dbCasing' | 'declaredSequenceNames'
+		'schema' | 'dbCasing' | 'declaredSequenceNames' | 'physicalIndexModel'
 	> {}
 export interface ComparePgDatabaseSchemaOptions
 	extends Omit<
 		InternalComparePgsqlDatabaseSchemaOptions,
-		'schema' | 'dbCasing' | 'declaredSequenceNames'
+		| 'schema'
+		| 'dbCasing'
+		| 'declaredSequenceNames'
+		| 'physicalIndexModel'
+		| 'respectIndexLedger'
 	> {}
 export interface MigrationSQLOptions
 	extends Omit<
 		InternalMigrationSQLOptions,
-		'schemaName' | 'fkAutoIndex' | 'fkAutoIndexCoverage'
+		| 'schemaName'
+		| 'fkAutoIndex'
+		| 'fkAutoIndexCoverage'
+		| 'separateIndexReplacementSteps'
 	> {}
 
 export interface PgSchemaDiff extends SchemaDiff {
@@ -72,11 +80,16 @@ function publicMigrationOptions(
 ): MigrationSQLOptions {
 	// JavaScript callers can still supply the internal coverage model. It must
 	// not cross the public physical-model boundary, which has one authority.
-	const { fkAutoIndexCoverage: ignoredCoverage, ...publicOptions } = (options ??
-		{}) as MigrationSQLOptions & {
+	const {
+		fkAutoIndexCoverage: ignoredCoverage,
+		separateIndexReplacementSteps: ignoredExecution,
+		...publicOptions
+	} = (options ?? {}) as MigrationSQLOptions & {
 		readonly fkAutoIndexCoverage?: unknown;
+		readonly separateIndexReplacementSteps?: unknown;
 	};
 	void ignoredCoverage;
+	void ignoredExecution;
 	return publicOptions;
 }
 
@@ -88,6 +101,7 @@ export function generateDDL(
 		...options,
 		schemaName: physical.schema,
 		fkAutoIndex: physical.fkAutoIndex,
+		automaticIndexes: physical.automaticIndexes,
 	});
 }
 
@@ -102,13 +116,18 @@ export function compareSchemata(
 			database.schema,
 		);
 	return stamp(
-		compareSchemataForModel(desired.model, database.model, {
-			...options,
-			schema: desired.schema,
-			declaredSequenceNames: declaredSequenceNamesFromInventory(
-				desired.inventory,
-			),
-		}),
+		compareSchemataForModel(
+			desired.model,
+			withPgAutomaticIndexEntries(database.model, database.automaticIndexes),
+			{
+				...options,
+				schema: desired.schema,
+				physicalIndexModel: desired,
+				declaredSequenceNames: declaredSequenceNamesFromInventory(
+					desired.inventory,
+				),
+			},
+		),
 		desired,
 	);
 }
@@ -122,6 +141,7 @@ export async function comparePgDatabaseSchema(
 		await comparePgsqlDatabaseSchemaForModel(adapter, desired.model, {
 			...options,
 			schema: desired.schema,
+			physicalIndexModel: desired,
 			declaredSequenceNames: declaredSequenceNamesFromInventory(
 				desired.inventory,
 			),

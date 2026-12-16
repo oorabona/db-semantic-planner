@@ -327,7 +327,17 @@ function exactDeclaration(value: Record<string, unknown>): void {
 			return;
 		}
 		case 'index': {
-			exactKeys(value, ['canonicalFormVersion', 'kind', 'index']);
+			exactKeys(value, [
+				'canonicalFormVersion',
+				'kind',
+				'index',
+				'automaticForeignKeyIndex',
+			]);
+			if (
+				value.automaticForeignKeyIndex !== undefined &&
+				value.automaticForeignKeyIndex !== true
+			)
+				refuse('declaration shape');
 			if (!record(value.index)) refuse('declaration shape');
 			const index = value.index;
 			exactKeys(index, [
