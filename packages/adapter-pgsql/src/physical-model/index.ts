@@ -1066,7 +1066,7 @@ function readOnlyMap<K, V>(source: ReadonlyMap<K, V>): ReadonlyMap<K, V> {
 	let facade: ReadonlyMap<K, V>;
 	facade = Object.freeze(
 		new Proxy(values, {
-			get(target, property) {
+			get(target, property, receiver) {
 				if (property === 'set' || property === 'delete' || property === 'clear')
 					return () => {
 						throw new TypeError('PgPhysicalModel collections are read-only');
@@ -1079,6 +1079,10 @@ function readOnlyMap<K, V>(source: ReadonlyMap<K, V>): ReadonlyMap<K, V> {
 						target.forEach((value, key) => {
 							callback.call(thisArg, value, key, facade);
 						});
+				// Native collection methods need their internal slots. Object methods
+				// such as valueOf must keep the public receiver.
+				if (!Object.hasOwn(Map.prototype, property))
+					return Reflect.get(target, property, receiver);
 				const value = Reflect.get(target, property, target);
 				return typeof value === 'function' ? value.bind(target) : value;
 			},
@@ -1092,7 +1096,7 @@ function readOnlySet<T>(source: ReadonlySet<T>): ReadonlySet<T> {
 	let facade: ReadonlySet<T>;
 	facade = Object.freeze(
 		new Proxy(values, {
-			get(target, property) {
+			get(target, property, receiver) {
 				if (property === 'add' || property === 'delete' || property === 'clear')
 					return () => {
 						throw new TypeError('PgPhysicalModel collections are read-only');
@@ -1105,6 +1109,8 @@ function readOnlySet<T>(source: ReadonlySet<T>): ReadonlySet<T> {
 						target.forEach((value, key) => {
 							callback.call(thisArg, value, key, facade);
 						});
+				if (!Object.hasOwn(Set.prototype, property))
+					return Reflect.get(target, property, receiver);
 				const value = Reflect.get(target, property, target);
 				return typeof value === 'function' ? value.bind(target) : value;
 			},

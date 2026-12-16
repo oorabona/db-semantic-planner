@@ -109,7 +109,7 @@ function admitPhysicalModel(physical: PgPhysicalModel): PgPhysicalModel {
 	const snapshot = resolvePgMigrationSnapshot(physical, schema);
 	if (!snapshot)
 		throw invalidInput(
-			'migration program.physical must preserve the snapshot from createPgPhysicalModel',
+			'migration program.physical must preserve the snapshot from createPgPhysicalModel in this adapter instance',
 		);
 	return snapshot;
 }

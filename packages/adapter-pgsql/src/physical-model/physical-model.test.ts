@@ -432,6 +432,10 @@ describe('createPgPhysicalModel', () => {
 			},
 		});
 		const table = physical.model.getTable('widgets')!;
+		expect(physical.model.tables.valueOf()).toBe(physical.model.tables);
+		expect(physical.model.externalTables!.valueOf()).toBe(
+			physical.model.externalTables,
+		);
 		expect(() =>
 			(physical.model.tables as Map<string, TableIR>).set('other', table),
 		).toThrow('collections are read-only');

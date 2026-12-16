@@ -200,6 +200,28 @@ describe('public migratePg', () => {
 		}
 	});
 
+	it('refuses a model created by another loaded adapter instance before connecting', async () => {
+		const original = physicalWithUsers();
+		vi.resetModules();
+		const { createPgPhysicalModel: peerFactory } = await import(
+			'../physical-model/index.js'
+		);
+		expect(peerFactory).not.toBe(createPgPhysicalModel);
+		const peer = peerFactory({
+			mode: 'physical',
+			schema: original.schema,
+			model: original.model,
+		});
+		for (const physical of [peer, { ...peer }]) {
+			await expectInvalidOptionsBeforeConnection(
+				poolThatMustNotConnect(),
+				{ physical },
+				{ mode: 'check' },
+				'migration program.physical must preserve the snapshot from createPgPhysicalModel in this adapter instance',
+			);
+		}
+	});
+
 	it('refuses an unrenderable physical snapshot schema before connecting', async () => {
 		await expectInvalidOptionsBeforeConnection(poolThatMustNotConnect(), {
 			physical: physicalWithUsers('$user'),

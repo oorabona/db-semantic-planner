@@ -1011,6 +1011,7 @@ describe('PostgreSQL schema migration', () => {
 				{ physical: mutable },
 				{ mode: 'check' },
 			);
+			let collectionWriteFailure: unknown;
 			try {
 				await Promise.race([
 					reachedConnection,
@@ -1020,10 +1021,17 @@ describe('PostgreSQL schema migration', () => {
 				]);
 				mutable.schema = other;
 				mutable.model = before.model;
+				try {
+					const tables = after.model.tables.valueOf() as Map<string, TableIR>;
+					tables.set('widget', before.model.getTable('widget')!);
+				} catch (error) {
+					collectionWriteFailure = error;
+				}
 			} finally {
 				resume();
 			}
 			await expect(check).resolves.toMatchObject(expected);
+			expect(collectionWriteFailure).toBeInstanceOf(TypeError);
 			const changedByGetter = { ...after };
 			await expect(
 				migratePg(
@@ -9000,7 +9008,7 @@ describe('PostgreSQL schema migration', () => {
 				).rejects.toMatchObject({
 					refusal: 'invalid-options',
 					detail:
-						'migration program.physical must preserve the snapshot from createPgPhysicalModel',
+						'migration program.physical must preserve the snapshot from createPgPhysicalModel in this adapter instance',
 				});
 				const compared = await comparePhysicalDatabaseSchema(
 					createPgAdapter(pool),
