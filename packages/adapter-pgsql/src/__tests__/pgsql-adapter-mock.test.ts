@@ -5338,53 +5338,61 @@ describe('PgAdapter.stream — borrowed client contract', () => {
 		expect(client.release).not.toHaveBeenCalled();
 	});
 
-	it('surfaces a FETCH PostgreSQL error when CLOSE then fails with 25P02', async () => {
-		const fetchError = Object.assign(new Error('division by zero'), {
-			code: '22012',
-		});
-		const closeError = Object.assign(
-			new Error('current transaction is aborted'),
-			{ code: '25P02' },
-		);
-		const query = vi.fn(async (input: MockQueryInput) => {
-			const sql = queryText(input);
-			if (/^FETCH /.test(sql)) throw fetchError;
-			if (/^CLOSE /.test(sql)) throw closeError;
-			return { rows: [], rowCount: 0 } satisfies MockQueryResult;
-		});
-		const client = { query, release: vi.fn() } as unknown as PoolClient;
-		const adapter = createPgAdapter(client, {
-			borrowedClient: true,
-			managedTransactions: true,
-		});
+	it.each([
+		{ recovery: 'succeeds on the first attempt', failFirstRollback: false },
+		{ recovery: 'retries a failed first rollback', failFirstRollback: true },
+	])(
+		'surfaces a FETCH PostgreSQL error when stream recovery $recovery',
+		async ({ failFirstRollback }) => {
+			const fetchError = Object.assign(new Error('division by zero'), {
+				code: '22012',
+			});
+			const rollbackError = new Error('first rollback failed');
+			let firstRollback = true;
+			const query = vi.fn(async (input: MockQueryInput) => {
+				const sql = queryText(input);
+				if (/^FETCH /.test(sql)) throw fetchError;
+				if (sql.startsWith('ROLLBACK TO SAVEPOINT ') && firstRollback) {
+					firstRollback = false;
+					if (failFirstRollback) throw rollbackError;
+				}
+				return { rows: [], rowCount: 0 } satisfies MockQueryResult;
+			});
+			const client = { query, release: vi.fn() } as unknown as PoolClient;
+			const adapter = createPgAdapter(client, {
+				borrowedClient: true,
+				managedTransactions: true,
+			});
 
-		const iter = adapter.stream(testQuery('SELECT 1 / 0'));
-		const error = await captureRejection(() => iter.next());
+			const iter = adapter.stream(testQuery('SELECT 1 / 0'));
+			const error = await captureRejection(() => iter.next());
 
-		expect(error).toBe(fetchError);
-		expect((error as { readonly cleanupError?: unknown }).cleanupError).toBe(
-			closeError,
-		);
-		expect(error).not.toBeInstanceOf(PgTransactionAbortedError);
-		const calls = queryCalls(query);
-		const fetchIndex = calls.findIndex((sql) => /^FETCH /.test(sql));
-		const closeIndex = calls.findIndex((sql) => /^CLOSE /.test(sql));
-		const rollbackIndex = calls.findIndex((sql) =>
-			/^ROLLBACK TO SAVEPOINT /.test(sql),
-		);
-		expect(fetchIndex).toBeGreaterThan(-1);
-		expect(rollbackIndex).toBeGreaterThan(fetchIndex);
-		expect(closeIndex).toBeGreaterThan(rollbackIndex);
-		expect(calls).toEqual([
-			expect.stringMatching(/^SAVEPOINT dbsp_savepoint_/),
-			expect.stringMatching(/^DECLARE /),
-			expect.stringMatching(/^FETCH FORWARD 100 FROM /),
-			expect.stringMatching(/^ROLLBACK TO SAVEPOINT dbsp_savepoint_/),
-			expect.stringMatching(/^CLOSE /),
-			expect.stringMatching(/^RELEASE SAVEPOINT dbsp_savepoint_/),
-		]);
-		expect(client.release).not.toHaveBeenCalled();
-	});
+			if (failFirstRollback) {
+				expectCleanupFailure(
+					error,
+					fetchError,
+					rollbackError,
+					/rollback failed after FETCH failed/,
+				);
+			} else {
+				expect(error).toBe(fetchError);
+			}
+			const calls = queryCalls(query);
+			const savepoint = /^SAVEPOINT (dbsp_savepoint_\w+)$/.exec(
+				calls[0] ?? '',
+			)?.[1];
+			expect(savepoint).toBeDefined();
+			expect(calls).toEqual([
+				`SAVEPOINT ${savepoint}`,
+				expect.stringMatching(/^DECLARE /),
+				expect.stringMatching(/^FETCH FORWARD 100 FROM /),
+				`ROLLBACK TO SAVEPOINT ${savepoint}`,
+				...(failFirstRollback ? [`ROLLBACK TO SAVEPOINT ${savepoint}`] : []),
+				`RELEASE SAVEPOINT ${savepoint}`,
+			]);
+			expect(client.release).not.toHaveBeenCalled();
+		},
+	);
 
 	it('opens a transaction for a managed borrowed client when none is active', async () => {
 		const rows: Record<string, unknown>[] = [{ id: 2 }];
