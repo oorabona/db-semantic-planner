@@ -45,7 +45,12 @@ export function isDeclaredNamedForeignKeyRelation(
 		typeof relation.foreignKey === 'string'
 			? [relation.foreignKey]
 			: relation.foreignKey;
-	if (!columns?.length || source === target) return false;
+	const referenceKey =
+		relation.type === 'belongsTo' ? relation.targetKey : relation.sourceKey;
+	const referenced =
+		typeof referenceKey === 'string' ? [referenceKey] : referenceKey;
+	if (!columns?.length || !referenced?.length || source === target)
+		return false;
 	const candidates = model
 		.getTable(source)
 		?.foreignKeys.filter(
@@ -53,7 +58,9 @@ export function isDeclaredNamedForeignKeyRelation(
 				fk.references.schema === undefined &&
 				fk.references.table === target &&
 				fk.columns.length === columns.length &&
-				fk.columns.every((column, i) => column === columns[i]),
+				fk.columns.every((column, i) => column === columns[i]) &&
+				fk.references.columns.length === referenced.length &&
+				fk.references.columns.every((column, i) => column === referenced[i]),
 		);
 	return (
 		candidates?.length === 1 &&

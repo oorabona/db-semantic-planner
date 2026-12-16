@@ -1435,15 +1435,20 @@ function compareForeignKeys(
 		if (!dbFKMap.has(key)) {
 			if (
 				named !== undefined &&
-				[...dbFKMap].some(
-					([oldKey, old]) =>
-						!schemaFKMap.has(oldKey) &&
-						((old.facts?.name ??
-							readForeignKeyName(old.fk)?.name ??
-							old.fk.name) === named ||
-							(old.fk.columns.length === fk.columns.length &&
-								old.fk.columns.every((column, i) => column === fk.columns[i]))),
-				)
+				[...dbFKMap].some(([oldKey, old]) => {
+					if (schemaFKMap.has(oldKey)) return false;
+					const oldAddress =
+						old.facts?.name ??
+						readForeignKeyName(old.fk)?.name ??
+						old.fk.name ??
+						pgForeignKeyName(schema.name, old.fk.columns);
+					return (
+						oldAddress === named ||
+						oldAddress === fk.name ||
+						(old.fk.columns.length === fk.columns.length &&
+							old.fk.columns.every((column, i) => column === fk.columns[i]))
+					);
+				})
 			)
 				refuseReplacement();
 			changes.push({

@@ -896,6 +896,7 @@ export function schemaToModelIR(
 		tables,
 		refsByTable,
 		tableNames,
+		definition,
 		constraints,
 	);
 
@@ -1832,6 +1833,7 @@ function buildRelations(
 	tables: readonly TableIR[],
 	refsByTable: Map<string, CollectedRef[]>,
 	tableNames: string[],
+	definition: SchemaDefinition,
 	constraints?: SchemaConstraints,
 ): RelationIR[] {
 	const relations: RelationIR[] = [];
@@ -1975,7 +1977,7 @@ function buildRelations(
 		}
 	}
 
-	addConstraintRelations(relations, tablesByName, constraints);
+	addConstraintRelations(relations, tablesByName, definition, constraints);
 
 	return relations;
 }
@@ -2002,9 +2004,35 @@ function deriveCompositeConstraintRelationName(
 	return deriveLocalRelation(fkColumn, options);
 }
 
+function allocateConstraintRelationName(
+	table: TableIR,
+	base: string,
+	explicit: boolean,
+	relationKeys: ReadonlySet<string>,
+): string {
+	const unavailable = (name: string) =>
+		relationKeys.has(relationKey(table.name, name)) ||
+		table.columns.some((column) => column.name === name) ||
+		name === '*' ||
+		name === '_type' ||
+		name === 'prototype' ||
+		Object.hasOwn(Object.prototype, name);
+	if (!unavailable(base)) return base;
+	if (explicit)
+		throw new SchemaValidationError(
+			`Duplicate relation name '${base}'`,
+			table.name,
+		);
+	let name = `${base}_ref`;
+	for (let suffix = 2; unavailable(name); suffix++)
+		name = `${base}_ref${suffix}`;
+	return name;
+}
+
 function addConstraintRelations(
 	relations: RelationIR[],
 	tablesByName: ReadonlyMap<string, TableIR>,
+	definition: SchemaDefinition,
 	constraints?: SchemaConstraints,
 ): void {
 	if (!constraints) return;
@@ -2019,7 +2047,8 @@ function addConstraintRelations(
 
 		for (const fkRef of foreignKeys) {
 			if (hasExternalSchema(fkRef.options.schema)) continue;
-			if (!tablesByName.has(fkRef.target)) continue;
+			const target = tablesByName.get(fkRef.target);
+			if (!target) continue;
 
 			const columns = fkRef.options.columns;
 			if (!columns?.length) continue;
@@ -2043,14 +2072,32 @@ function addConstraintRelations(
 			}
 			const foreignKey = column?.name ?? [...columns];
 			const referencedKey = [...references];
-			const belongsToName = deriveCompositeConstraintRelationName(
+			const localBase = deriveCompositeConstraintRelationName(
 				// biome-ignore lint/style/noNonNullAssertion: the nonempty column vector was checked above
 				columns[0]!,
 				fkRef.options,
 			);
-			const inverseName = fkRef.options.inverse ?? tableName;
+			const namedSingleton = singleton && fkRef.options.name !== undefined;
+			const belongsToName = namedSingleton
+				? allocateConstraintRelationName(
+						table,
+						localBase,
+						fkRef.options.as !== undefined,
+						relationKeys,
+					)
+				: localBase;
+			const inverseBase =
+				fkRef.options.inverse ??
+				(namedSingleton ? `${belongsToName}_${tableName}` : tableName);
+			const columnDef = column && definition[tableName]?.[column.name];
+			const explicitPrimaryKey =
+				columnDef !== undefined &&
+				(isRef(columnDef)
+					? columnDef.options.isPrimaryKey
+					: typeof columnDef === 'object' && columnDef.primaryKey);
 			const isUnique = column
-				? table.primaryKey === column.name || column.unique === true
+				? (explicitPrimaryKey && table.primaryKey === column.name) ||
+					column.unique === true
 				: fkRef.options.unique === true;
 			const inverseType: RelationType = isUnique ? 'hasOne' : 'hasMany';
 			const inverseCardinality = isUnique ? 'one' : 'many';
@@ -2071,6 +2118,14 @@ function addConstraintRelations(
 				joinDefault: 'auto',
 			});
 
+			const inverseName = namedSingleton
+				? allocateConstraintRelationName(
+						target,
+						inverseBase,
+						fkRef.options.inverse !== undefined,
+						relationKeys,
+					)
+				: inverseBase;
 			pushRelationIfAbsent(relations, relationKeys, {
 				name: inverseName,
 				type: inverseType,
