@@ -171,6 +171,57 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 		});
 	}
 
+	it('refuses an invalid declared parent index until its child is attached (#1431)', async () => {
+		const events = table(
+			'events',
+			[column('id', 'integer'), column('category', 'integer')],
+			{
+				partition: { strategy: 'RANGE', columns: ['id'] },
+				indexes: [{ name: 'declared_category', columns: ['category'] }],
+			},
+		);
+		const desired = createPgPhysicalModel({
+			mode: 'logical',
+			schema: SCHEMA,
+			model: new ModelIRImpl(
+				new Map([[events.name, events]]),
+				new Map(),
+				undefined,
+				undefined,
+				undefined,
+				['events_p0'],
+			),
+		});
+		const pool = await getTestPool();
+		await pool.query(`CREATE TABLE "${SCHEMA}".events (id integer NOT NULL, category integer NOT NULL) PARTITION BY RANGE (id);
+CREATE TABLE "${SCHEMA}".events_p0 PARTITION OF "${SCHEMA}".events FOR VALUES FROM (0) TO (100);
+CREATE INDEX declared_category ON ONLY "${SCHEMA}".events (category);`);
+		const facts = async () =>
+			(
+				await pool.query(
+					`SELECT i.indisvalid AS valid, i.indisready AS ready,
+			        (SELECT count(*)::int FROM pg_inherits h WHERE h.inhparent = i.indexrelid) AS children
+			   FROM pg_index i WHERE i.indexrelid = $1::regclass`,
+					[`"${SCHEMA}"."declared_category"`],
+				)
+			).rows;
+		expect(await facts()).toEqual([{ valid: false, ready: true, children: 0 }]);
+		await expect(comparePhysicalDatabase(adapter, desired)).rejects.toThrow(
+			`Declared index "${SCHEMA}"."declared_category" on "${SCHEMA}"."events" is invalid. Repair it before comparing again. A partitioned index needs a valid attached index on every partition.`,
+		);
+		expect(await facts()).toEqual([{ valid: false, ready: true, children: 0 }]);
+		await pool.query(`CREATE INDEX declared_category_p0 ON "${SCHEMA}".events_p0 (category);
+ALTER INDEX "${SCHEMA}".declared_category ATTACH PARTITION "${SCHEMA}".declared_category_p0;`);
+		expect(await facts()).toEqual([{ valid: true, ready: true, children: 1 }]);
+		expect(
+			generatePhysicalMigrationSQL(
+				await comparePhysicalDatabase(adapter, desired, {
+					ignoreUnmanagedExtensions: true,
+				}),
+			),
+		).toEqual([]);
+	});
+
 	describe('P01 automatic foreign-key index identity', () => {
 		const parents = table('parents', [column('id', 'integer')], {
 			primaryKey: 'id',
