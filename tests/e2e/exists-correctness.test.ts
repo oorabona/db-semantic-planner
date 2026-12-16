@@ -38,6 +38,8 @@ import {
 	not,
 	notExists,
 	or,
+	ref,
+	schema,
 	some,
 	star,
 	subquery,
@@ -47,6 +49,7 @@ import {
 	closeTestDb,
 	createExistsCorrectnessSchema,
 	dropExistsCorrectnessSchema,
+	execInSchema,
 	existsCorrectnessModel,
 	getTestAdapter,
 	getTestPool,
@@ -173,6 +176,109 @@ describe('Case 3: inSubquery and not(inSubquery) produce correct complementary s
 		// Dave and Eve have no published posts → they are NOT IN the author set.
 		// Bug: if polarity of the NOT inversion is wrong, returns Alice/Bob/Carol instead.
 		expect(sortedNames(rows)).toEqual(['Dave', 'Eve']);
+	});
+});
+
+describe('IN rewrite with a foreign key to a non-primary key (#1484)', () => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	const model = schema({
+		targets: { id, externalId: { type: 'integer', unique: true } },
+		scores: {
+			id,
+			targetId: ref('targets', {
+				references: ['externalId'],
+				as: 'target',
+				inverse: 'scores',
+			}),
+		},
+		aligned_scores: {
+			id,
+			targetId: ref('targets', { as: 'target', inverse: 'alignedScores' }),
+		},
+	});
+
+	beforeAll(async () => {
+		await execInSchema(
+			SCHEMA,
+			`
+				CREATE TABLE targets (id integer PRIMARY KEY, external_id integer UNIQUE NOT NULL);
+				CREATE TABLE scores (id integer PRIMARY KEY, target_id integer NOT NULL REFERENCES targets(external_id));
+				CREATE TABLE aligned_scores (id integer PRIMARY KEY, target_id integer NOT NULL REFERENCES targets(id));
+				INSERT INTO targets VALUES (1, 2), (2, 3);
+				INSERT INTO scores VALUES (1, 2);
+				INSERT INTO aligned_scores VALUES (1, 2);
+			`,
+		);
+	});
+
+	it.each([
+		{
+			polarity: 'positive',
+			negated: false,
+			expected: [{ id: 2 }],
+			sql: 'SELECT targets.id FROM exists_correctness_e2e.targets WHERE targets.id = ANY (SELECT scores_subq_0.target_id FROM exists_correctness_e2e.scores AS scores_subq_0) ORDER BY targets.id ASC',
+		},
+		{
+			polarity: 'negative',
+			negated: true,
+			expected: [{ id: 1 }],
+			sql: 'SELECT targets.id FROM exists_correctness_e2e.targets WHERE NOT (targets.id = ANY (SELECT scores_subq_0.target_id FROM exists_correctness_e2e.scores AS scores_subq_0)) ORDER BY targets.id ASC',
+		},
+	])(
+		'retains the $polarity comparison with the authored left key',
+		async ({ negated, expected, sql }) => {
+			const orm = createOrm({
+				schema: model,
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			const filter = inSubquery('id', subquery('scores').select('targetId'));
+			const query = orm
+				.select('targets')
+				.columns(['id'])
+				.where(negated ? not(filter) : filter)
+				.orderBy('id');
+			await expect(query.all()).resolves.toEqual(expected);
+			expect(query.dump()).toMatchObject({ sql, params: [] });
+		},
+	);
+
+	it('keeps the existing rewrite when both columns agree with the relation', async () => {
+		const orm = createOrm({
+			schema: model,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const selected = subquery('aligned_scores').select('targetId');
+		const positive = orm
+			.select('targets')
+			.columns(['id'])
+			.where(inSubquery('id', selected))
+			.orderBy('id');
+		const negative = orm
+			.select('targets')
+			.columns(['id'])
+			.where(not(inSubquery('id', selected)))
+			.orderBy('id');
+		expect(positive.dump()).toMatchObject({
+			sql: 'SELECT targets.id FROM exists_correctness_e2e.targets WHERE EXISTS (SELECT 1 FROM exists_correctness_e2e.aligned_scores AS aligned_scores_exists_0 WHERE targets.id = aligned_scores_exists_0.target_id) ORDER BY targets.id ASC',
+			params: [],
+		});
+		expect(negative.dump()).toMatchObject({
+			sql: 'SELECT targets.id FROM exists_correctness_e2e.targets WHERE NOT (EXISTS (SELECT 1 FROM exists_correctness_e2e.aligned_scores AS aligned_scores_exists_0 WHERE targets.id = aligned_scores_exists_0.target_id)) ORDER BY targets.id ASC',
+			params: [],
+		});
+		await expect(positive.all()).resolves.toEqual([{ id: 2 }]);
+		await expect(negative.all()).resolves.toEqual([{ id: 1 }]);
+
+		const explicitlyNonPrimary = orm
+			.select('targets')
+			.columns(['id'])
+			.where(inSubquery('externalId', subquery('scores').select('targetId')))
+			.orderBy('id');
+		expect(explicitlyNonPrimary.dump()).toMatchObject({
+			sql: 'SELECT targets.id FROM exists_correctness_e2e.targets WHERE targets.external_id = ANY (SELECT scores_subq_0.target_id FROM exists_correctness_e2e.scores AS scores_subq_0) ORDER BY targets.id ASC',
+			params: [],
+		});
+		await expect(explicitlyNonPrimary.all()).resolves.toEqual([{ id: 1 }]);
 	});
 });
 

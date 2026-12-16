@@ -956,29 +956,25 @@ function optimizeInToExists(
 			)
 				return where;
 
-			// Look for a relation from sourceTable to subquery's table
-			// where the FK column matches the subquery's selected column
-			const relationsFrom = model.getRelationsFrom(sourceTable);
 			const sourceTableIR = model.getTable(sourceTable);
 			const sourcePkColumns = toColumnList(sourceTableIR?.primaryKey);
 			if (sourcePkColumns.length > 1) return where;
 			const sourcePk = sourcePkColumns[0] ?? 'id';
+			if (inWhere.field !== sourcePk) return where;
 
 			let matchedRelation: string | undefined;
 
-			for (const rel of relationsFrom) {
-				if (rel.target !== inWhere.subquery.from) continue;
+			for (const rel of model.getRelationsFrom(sourceTable)) {
+				if (rel.type !== 'hasMany' || rel.target !== sq.from) continue;
 				const fkColumns = toColumnList(rel.foreignKey);
-				if (fkColumns.length !== 1) continue;
-				// biome-ignore lint/style/noNonNullAssertion: fkColumns.length === 1 guaranteed by the continue guard above
-				const fk = fkColumns[0]!;
-
-				// hasMany: outer.pk IN (SELECT fk FROM target WHERE ...)
-				// The subquery selects the FK column, outer field is PK
+				const sourceKeys = toColumnList(rel.sourceKey ?? sourcePk);
+				// EXISTS compares the relation's key pair. A foreign key may
+				// reference a different unique key on the parent table.
 				if (
-					rel.type === 'hasMany' &&
-					fk === subColumn &&
-					inWhere.field === sourcePk
+					fkColumns.length === 1 &&
+					fkColumns[0] === subColumn &&
+					sourceKeys.length === 1 &&
+					sourceKeys[0] === inWhere.field
 				) {
 					matchedRelation = rel.name;
 					break;
