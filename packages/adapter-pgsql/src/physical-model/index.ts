@@ -260,7 +260,7 @@ export function pgUniqueConstraintName(table: string, column: string): string {
 	return makeObjectName(table, column, 'key');
 }
 
-function pgIndexName(
+export function pgIndexName(
 	table: string,
 	columns: readonly string[],
 	declaredName: string | undefined,

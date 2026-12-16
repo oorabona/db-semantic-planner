@@ -45,10 +45,10 @@ import {
 	pgIndexAddressKey,
 } from '../physical-model/automatic-indexes.js';
 import {
-	createPgPhysicalModel,
 	logicalIndexSources,
 	type PgPhysicalModel,
 	pgForeignKeyName,
+	pgIndexName,
 	pgPrimaryKeyName,
 	resolvePgAutomaticIndexes,
 } from '../physical-model/index.js';
@@ -1953,41 +1953,7 @@ function isAutoUniqueIndex(
 }
 
 function indexReplacementKey(tableName: string, idx: IndexIR): string {
-	if (idx.name !== undefined) return idx.name;
-	const tables = new Map([
-		[
-			tableName,
-			{
-				name: tableName,
-				columns: idx.columns.map((name) => ({
-					name,
-					type: 'string' as const,
-					nullable: true,
-				})),
-				foreignKeys: [],
-				indexes: [idx],
-			},
-		],
-	]);
-	const physical = createPgPhysicalModel({
-		mode: 'logical',
-		schema: 'public',
-		model: {
-			tables,
-			relations: new Map(),
-			getTable: (name) => tables.get(name),
-			getRelation: () => undefined,
-			getRelationsFrom: () => [],
-			getRelationsTo: () => [],
-			isAmbiguous: () => ({ ambiguous: false, options: [] }),
-		},
-	});
-	const name = physical.model.getTable(tableName)?.indexes[0]?.name;
-	if (name === undefined)
-		throw new Error(
-			`physical index name is missing from the model for table ${tableName}`,
-		);
-	return name;
+	return idx.name ?? pgIndexName(tableName, idx.columns, undefined);
 }
 
 function formatIndexTargets(idx: IndexIR): string {

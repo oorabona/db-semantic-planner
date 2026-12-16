@@ -247,6 +247,46 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			expect((await changes(declaration)).changes).toEqual([]);
 		});
 
+		it.each([
+			{
+				case: 'repeated index keys',
+				columnName: 'parent_id',
+				keys: ['parent_id', 'parent_id'],
+				indexName: 'idx_children_parent_id_parent_id',
+			},
+			{
+				case: 'a quoted column name',
+				columnName: 'parent-id',
+				keys: ['parent-id'],
+				indexName: 'idx_children_parent-id',
+			},
+		])('matches an unnamed physical index with $case', async (fixture) => {
+			const { columnName, keys, indexName } = fixture;
+			const indexKeys = keys.map((key) => `"${key}"`).join(', ');
+			await execute([
+				`CREATE TABLE ${qualified('children')} ("${columnName}" integer NOT NULL);`,
+				`CREATE INDEX "${indexName}" ON ${qualified('children')} (${indexKeys});`,
+			]);
+			const declaration = model([
+				table('children', [column(columnName, 'integer')], {
+					indexes: [{ columns: keys }],
+				}),
+			]);
+			const observed = await adapter.introspect({ schema: SCHEMA });
+			const physical = (input: ModelIR) =>
+				createPgPhysicalModel({
+					mode: 'physical',
+					schema: SCHEMA,
+					model: input,
+				});
+			expect(await indexOid(indexName)).not.toBeNull();
+			expect(
+				comparePhysicalSchemata(physical(declaration), physical(observed))
+					.changes,
+			).toEqual([]);
+			expect((await changes(declaration)).changes).toEqual([]);
+		});
+
 		it('reserves the backing sequence name in an ordinary raw migration', async () => {
 			const sequenceOwner = table(
 				'idx_parent',
