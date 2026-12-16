@@ -105,9 +105,14 @@ describe('physical star and include transport collisions', () => {
 				await expect(read().all()).rejects.toThrow(
 					/duplicate public key "__dbsp_presence_related"/,
 				);
-				await expect(read().stream({ chunkSize: 1 }).next()).rejects.toThrow(
-					/duplicate public key "__dbsp_presence_related"/,
-				);
+				const stream = read().stream({ chunkSize: 1 });
+				try {
+					await expect(stream.next()).rejects.toThrow(
+						/duplicate public key "__dbsp_presence_related"/,
+					);
+				} finally {
+					await stream.return?.();
+				}
 			}
 		} finally {
 			await pool.query(

@@ -7,7 +7,7 @@ import {
 	projectionlessCompiledQuery,
 	rebuildCompiledQuery,
 } from '@dbsp/types/adapter-sdk';
-import { Pool, type PoolClient } from 'pg';
+import { defaults, Pool, type PoolClient } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
 	closeTestDb,
@@ -273,11 +273,14 @@ describe('adapter prepared statements', () => {
 			[{ v: 17 }],
 		);
 		const raw = adapter.streamRaw('SELECT 9 AS v, 17 AS v');
-		await expect(raw.next()).resolves.toEqual({
-			done: false,
-			value: { v: 17 },
-		});
-		await raw.return?.();
+		try {
+			await expect(raw.next()).resolves.toEqual({
+				done: false,
+				value: { v: 17 },
+			});
+		} finally {
+			await raw.return?.();
+		}
 		const multi = compiled('SELECT 9 AS v, 17 AS v; SELECT 24 AS tail', []);
 		await expect(adapter.execute(multi)).resolves.toEqual([{ tail: 24 }]);
 		await expect(
@@ -309,6 +312,61 @@ describe('adapter prepared statements', () => {
 		}
 	});
 
+	it('refuses duplicate public keys after a successful named submission', async () => {
+		const pool = new Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+		});
+		const client = await pool.connect();
+		const submissions = vi.spyOn(client, 'query');
+		client.release();
+		try {
+			const text = 'SELECT $1::integer AS value, 17 AS value';
+			const query = compiled(text, [9]);
+			const adapter = createPgAdapter(pool, { preparedStatements: true });
+			for (let attempt = 0; attempt < 3; attempt++)
+				await expect(adapter.execute(query)).rejects.toThrow(
+					/statement executed.*duplicate public key "value"/,
+				);
+			expect(
+				submissions.mock.calls
+					.map(([input]) => input)
+					.filter(
+						(input) =>
+							typeof input === 'object' &&
+							input !== null &&
+							'text' in input &&
+							input.text === text &&
+							'name' in input &&
+							input.name === preparedName(text) &&
+							'rowMode' in input &&
+							input.rowMode === 'array',
+					),
+			).toHaveLength(2);
+		} finally {
+			submissions.mockRestore();
+			await pool.end();
+		}
+	});
+
+	it('uses the selected client when binary mode comes from pg defaults (#1478)', async () => {
+		const previous = defaults.binary;
+		defaults.binary = true;
+		const pool = new Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+		});
+		try {
+			const query = compiled('SELECT $1::int4 AS value', [17]);
+			await expect(createPgAdapter(pool).execute(query)).resolves.toEqual([
+				{ value: 17 },
+			]);
+		} finally {
+			await pool.end();
+			defaults.binary = previous;
+		}
+	});
+
 	it('preserves the binary parser of the selected client on named submission and reuse', async () => {
 		const options = {
 			connectionString: process.env.DATABASE_URL,
@@ -329,8 +387,13 @@ describe('adapter prepared statements', () => {
 			client.setTypeParser(
 				23,
 				'binary',
-				(value) => (value as unknown as Buffer).readInt32BE(0) + 10,
+				(value) => (value as unknown as Buffer).readInt32BE(0) + 20,
 			);
+			client.setTypeParser(23, 'text', (value) => Number(value) + 10);
+			await expect(adapter.execute(query)).resolves.toEqual([{ value: 37 }]);
+			await expect(
+				adapter.execute(compiled('SELECT 17::int4 AS value', [])),
+			).resolves.toEqual([{ value: 27 }]);
 			const borrowed = createPgAdapter(client, {
 				borrowedClient: true,
 				preparedStatements: true,
@@ -340,7 +403,7 @@ describe('adapter prepared statements', () => {
 				expect(selected).toBe(client);
 				for (let execution = 0; execution < 3; execution++)
 					await expect(borrowed.execute(query)).resolves.toEqual([
-						{ value: 27 },
+						{ value: 37 },
 					]);
 			} finally {
 				selected.release();
@@ -354,25 +417,28 @@ describe('adapter prepared statements', () => {
 					? [input]
 					: [];
 			});
+			const unnamed = expect.objectContaining({
+				text,
+				values: [17],
+				rowMode: 'array',
+			});
+			const named = expect.objectContaining({
+				name: preparedName(text),
+				text,
+				values: [17],
+				rowMode: 'array',
+			});
 			expect(submissions).toEqual([
-				...Array.from({ length: 2 }, () => [
-					expect.objectContaining({ text, values: [17], rowMode: 'array' }),
-					expect.objectContaining({
-						name: preparedName(text),
-						text,
-						values: [17],
-						rowMode: 'array',
-					}),
-					expect.objectContaining({
-						name: preparedName(text),
-						text,
-						values: [17],
-						rowMode: 'array',
-					}),
-				]).flat(),
+				unnamed,
+				named,
+				named,
+				named,
+				unnamed,
+				named,
+				named,
 			]);
 			expect(submissions[0]).not.toHaveProperty('name');
-			expect(submissions[3]).not.toHaveProperty('name');
+			expect(submissions[4]).not.toHaveProperty('name');
 		} finally {
 			querySpy.mockRestore();
 			await pool.end();
@@ -1223,7 +1289,10 @@ describe('adapter prepared statements', () => {
 			expect(exited, stderr).toEqual({ kind: 'exit', code: 0, signal: null });
 			expect(stdout.trim()).toBe(
 				dropSocket
-					? 'named-query-rejected:unknown\nreplacement:[{"value":7}]'
+					? `pending-submission:${JSON.stringify({
+							name: preparedName('SELECT pg_sleep(30) WHERE $1::boolean'),
+							rowMode: 'array',
+						})}\nnamed-query-rejected:unknown\nreplacement:[{"value":7}]`
 					: 'named-query-rejected:57P01',
 			);
 			expect(stderr).not.toMatch(/Unhandled 'error'|unhandled error event/i);

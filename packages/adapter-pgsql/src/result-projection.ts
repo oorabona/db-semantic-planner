@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { type CompiledQuery, convertBigintJsReadValue } from '@dbsp/types';
 import type { CompiledColumnMetadata } from '@dbsp/types/internal';
 import type { FieldDef } from 'pg';
+import { truncateIdentifier } from './column-metadata.js';
 import { decodedJsonKind } from './json-array-cells.js';
 
 export type ResultSlot = {
@@ -188,22 +189,67 @@ function associateTargets(
 			'the description has a different width than the compiled targets',
 		);
 
-	// Any distribution of the flexible cells among the open ranges is possible.
-	// Enumerate positions a target can occupy, rather than enumerating partitions.
+	const matches = (target: ResultTarget, index: number) =>
+		'range' in target ||
+		!suppliesNames ||
+		target.name === undefined ||
+		truncateIdentifier(target.name, 63) === fields[index]?.name;
+	// Prefix and suffix reachability preserve the order of every target. A named
+	// fixed target can therefore anchor the widths of its neighboring stars.
+	const forward = Array.from({ length: targets.length + 1 }, () =>
+		Array<boolean>(fields.length + 1).fill(false),
+	);
+	forward[0]![0] = true;
+	for (let targetIndex = 0; targetIndex < targets.length; targetIndex++) {
+		const target = targets[targetIndex]!;
+		let rangeStarted = false;
+		for (let fieldIndex = 0; fieldIndex <= fields.length; fieldIndex++) {
+			rangeStarted ||= forward[targetIndex]![fieldIndex]!;
+			forward[targetIndex + 1]![fieldIndex] =
+				'range' in target
+					? rangeStarted
+					: fieldIndex > 0 &&
+						forward[targetIndex]![fieldIndex - 1]! &&
+						matches(target, fieldIndex - 1);
+		}
+	}
+	if (!forward[targets.length]![fields.length])
+		throw layoutError('the description does not match the compiled targets');
+	const backward = Array.from({ length: targets.length + 1 }, () =>
+		Array<boolean>(fields.length + 1).fill(false),
+	);
+	backward[targets.length]![fields.length] = true;
+	for (let targetIndex = targets.length - 1; targetIndex >= 0; targetIndex--) {
+		const target = targets[targetIndex]!;
+		let rangeEnds = false;
+		for (let fieldIndex = fields.length; fieldIndex >= 0; fieldIndex--) {
+			rangeEnds ||= backward[targetIndex + 1]![fieldIndex]!;
+			backward[targetIndex]![fieldIndex] =
+				'range' in target
+					? rangeEnds
+					: fieldIndex < fields.length &&
+						backward[targetIndex + 1]![fieldIndex + 1]! &&
+						matches(target, fieldIndex);
+		}
+	}
 	const possible = fields.map((): BoundSlot[] => []);
-	let fixedBefore = 0;
-	let rangesBefore = 0;
-	for (const target of targets) {
+	for (let targetIndex = 0; targetIndex < targets.length; targetIndex++) {
+		const target = targets[targetIndex]!;
 		if ('range' in target) {
 			const declared = new Map(target.range.map((slot) => [slot.name, slot]));
 			const modes = new Map(
 				target.range.map(({ conversion }) => [conversion?.js, conversion]),
 			);
-			for (
-				let index = fixedBefore;
-				index < fixedBefore + flexibleWidth;
-				index++
-			) {
+			let canStart = false;
+			const canEnd = Array<boolean>(fields.length + 1).fill(false);
+			let endExists = false;
+			for (let index = fields.length; index >= 0; index--) {
+				endExists ||= backward[targetIndex + 1]![index]!;
+				canEnd[index] = endExists;
+			}
+			for (let index = 0; index < fields.length; index++) {
+				canStart ||= forward[targetIndex]![index]!;
+				if (!canStart || !canEnd[index + 1]) continue;
 				const field = fields[index]!;
 				if (suppliesNames) {
 					addAlternative(
@@ -217,11 +263,14 @@ function associateTargets(
 						addAlternative(possible[index]!, { key: field.name, conversion });
 				}
 			}
-			rangesBefore++;
 		} else {
-			const first = fixedBefore + (rangesBefore === ranges ? flexibleWidth : 0);
-			const last = fixedBefore + (rangesBefore > 0 ? flexibleWidth : 0);
-			for (let index = first; index <= last; index++) {
+			for (let index = 0; index < fields.length; index++) {
+				if (
+					!forward[targetIndex]![index] ||
+					!backward[targetIndex + 1]![index + 1] ||
+					!matches(target, index)
+				)
+					continue;
 				const field = fields[index]!;
 				addAlternative(
 					possible[index]!,
@@ -230,7 +279,6 @@ function associateTargets(
 						: { key: field.name, conversion: target.conversion },
 				);
 			}
-			fixedBefore++;
 		}
 	}
 	return possible;

@@ -823,6 +823,15 @@ export function foldPositionalUnion<T = unknown>(
 	options: DropPositionalUnionOptions,
 ): ProjectionEnvelope<T> {
 	let local: ProjectionState | undefined;
+	const projections = branches.map(
+		(branch) => branch.resultProjection ?? { targets: [{ range: [] }] },
+	);
+	const sameRecursiveLayout =
+		options.reason === 'raw-recursive-cte-positional-merge' &&
+		projections.every(
+			(projection) =>
+				JSON.stringify(projection) === JSON.stringify(projections[0]),
+		);
 	return makeEnvelope<T>({
 		sql: options.sql,
 		parameters: options.parameters,
@@ -831,11 +840,9 @@ export function foldPositionalUnion<T = unknown>(
 			local ??= foldLocalProjection(branches, options.reason);
 			return local;
 		},
-		resultProjection: {
-			branches: branches.map(
-				(branch) => branch.resultProjection ?? { targets: [{ range: [] }] },
-			),
-		},
+		resultProjection: sameRecursiveLayout
+			? projections[0]!
+			: { branches: projections },
 		...(branches.some((branch) => branch.requiresUnnamedExecution) && {
 			requiresUnnamedExecution: true,
 		}),
@@ -971,9 +978,25 @@ function inspectionTargets(
 	if ('targets' in projection) return projection.targets;
 	const fixed = fixedResultSlots(projection);
 	if (fixed !== undefined) return fixed;
-	return inspectionTargets(projection.branches[0]).map((target) => {
+	const branches = projection.branches.map(inspectionTargets);
+	const left = branches[0] ?? [];
+	return left.map((target, index) => {
 		if ('range' in target)
 			return { range: target.range.map(({ conversion, ...slot }) => slot) };
+		const aligned = branches.every((branch) => {
+			const candidate = branch[index];
+			if (candidate === undefined || 'range' in candidate) return false;
+			const prefix = branch
+				.slice(0, index + 1)
+				.every((item) => !('range' in item));
+			const suffix =
+				branch.length === left.length &&
+				branch.slice(index).every((item) => !('range' in item));
+			return (
+				(prefix || suffix) && candidate.conversion?.js === target.conversion?.js
+			);
+		});
+		if (aligned) return target;
 		const { conversion, ...slot } = target;
 		return slot;
 	});

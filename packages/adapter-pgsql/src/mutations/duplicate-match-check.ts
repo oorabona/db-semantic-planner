@@ -95,7 +95,7 @@ function aliasRange(node: Node, alias: SqlIdentifier): Node {
 export function wrapWithDuplicateMatchCheck(
 	update: Node,
 	parts: DuplicateMatchCheckParts,
-): Node {
+): { readonly statement: Node; readonly resultTargets: readonly Node[] } {
 	const statement = (
 		update as { UpdateStmt: { returningClause?: { exprs?: Node[] } } }
 	).UpdateStmt;
@@ -111,6 +111,7 @@ export function wrapWithDuplicateMatchCheck(
 
 	const inner: Node[] = [];
 	const outer: Node[] = [];
+	const resultTargets: Node[] = [];
 	(statement.returningClause?.exprs ?? []).forEach((target, index) => {
 		if (isStarTarget(target)) {
 			// The caller's star is the target's columns then the batch source's,
@@ -141,12 +142,16 @@ export function wrapWithDuplicateMatchCheck(
 					},
 				} as unknown as Node),
 			);
+			resultTargets.push(sqlResTarget(sqlColumnRefStar(parts.target)));
 			parts.sourceColumns.forEach((column, position) => {
 				const hidden = queryLocal(`dbsp_s${index}_${position}`);
 				inner.push(
 					sqlResTarget(sqlColumnRef(column, parts.sourceAlias), hidden),
 				);
 				outer.push(sqlResTarget(sqlColumnRef(hidden, cte), column));
+				resultTargets.push(
+					sqlResTarget(sqlColumnRef(column, parts.sourceAlias), column),
+				);
 			});
 			return;
 		}
@@ -154,12 +159,14 @@ export function wrapWithDuplicateMatchCheck(
 			.ResTarget;
 		const hidden = queryLocal(`dbsp_i${index}`);
 		inner.push(sqlResTarget(item.val, hidden));
-		outer.push(
-			sqlResTarget(
-				sqlColumnRef(hidden, cte),
-				item.name === undefined ? undefined : queryLocal(item.name),
-			),
+		const resultTarget = sqlResTarget(
+			sqlColumnRef(hidden, cte),
+			item.name === undefined ? undefined : queryLocal(item.name),
 		);
+		outer.push(resultTarget);
+		// Keep the original value's declared read type. The wrapper only moves
+		// this position through a private CTE column.
+		resultTargets.push(target);
 	});
 
 	for (const key of keys) {
@@ -254,5 +261,5 @@ export function wrapWithDuplicateMatchCheck(
 			} as unknown as Node),
 		],
 	};
-	return checked as unknown as Node;
+	return { statement: checked as unknown as Node, resultTargets };
 }

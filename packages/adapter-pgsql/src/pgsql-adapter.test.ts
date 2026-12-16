@@ -573,9 +573,12 @@ describe('owned compiled reads', () => {
 		const sql =
 			'SELECT DISTINCT calls.caller_id FROM calls JOIN files AS "callerFile" ON calls.caller_file_id = "callerFile".id WHERE calls.callee_id = ANY ($1) AND "callerFile".project_id = $2';
 		const result = (row: { caller_id: number }) =>
-			({ rows: [row], rowCount: 1 }) as unknown as Awaited<
-				ReturnType<Pool['query']>
-			>;
+			({
+				rows: [[row.caller_id]],
+				rowCount: 1,
+				fields: [{ name: 'caller_id' }],
+			}) as unknown as Awaited<ReturnType<Pool['query']>>;
+		vi.mocked(pool.query).mockResolvedValue(emptyDescription(['caller_id']));
 		vi.mocked(pool.query)
 			.mockResolvedValueOnce(result({ caller_id: 8 }))
 			.mockResolvedValueOnce(result({ caller_id: 12 }));
@@ -1197,7 +1200,13 @@ describe('owned compiled reads', () => {
 		const counts = observeCompileCache();
 		const before = counts.captures;
 		const pool = createMockPool();
-		vi.mocked(pool.query).mockResolvedValue(emptyDescription(['id']));
+		vi.mocked(pool.query).mockImplementation(async (statement) =>
+			emptyDescription([
+				submittedConfig(statement).text.startsWith('SELECT EXISTS')
+					? 'exists'
+					: 'id',
+			]),
+		);
 		const adapter = createPgAdapter(pool, { model: source });
 		const first = createOrm({ model: source, adapter });
 		const disabled = createOrm({ model: source, adapter, compileCache: false });

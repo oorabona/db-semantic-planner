@@ -10,13 +10,29 @@ const pool = new Pool({
 });
 pool.on('error', () => {});
 const dropSocket = process.env.DBSP_DROP_SOCKET === 'true';
+const pendingSql = 'SELECT pg_sleep(30) WHERE $1::boolean';
 if (dropSocket) {
 	pool.once('connect', (client) => {
+		const monitored = client as unknown as {
+			query: (...args: unknown[]) => unknown;
+			connection: { stream: { destroy(): void } };
+		};
+		const originalQuery = monitored.query;
+		monitored.query = function (...args) {
+			const input = args[0] as
+				| { text?: string; name?: string; rowMode?: string; values?: unknown[] }
+				| undefined;
+			if (input?.text === pendingSql && input.values?.[0] === true)
+				console.log(
+					`pending-submission:${JSON.stringify({
+						name: input.name ?? null,
+						rowMode: input.rowMode ?? null,
+					})}`,
+				);
+			return originalQuery.apply(this, args);
+		};
 		process.once('message', () => {
-			const transport = client as unknown as {
-				connection: { stream: { destroy(): void } };
-			};
-			transport.connection.stream.destroy();
+			monitored.connection.stream.destroy();
 		});
 	});
 }
@@ -24,7 +40,7 @@ const adapter = createPgAdapter(pool, { preparedStatements: true });
 const compiled = (value: boolean) =>
 	projectionlessCompiledQuery(
 		{
-			sql: 'SELECT pg_sleep(30) WHERE $1::boolean',
+			sql: pendingSql,
 			parameters: [value],
 		},
 		'prepared-statements-transport-child',

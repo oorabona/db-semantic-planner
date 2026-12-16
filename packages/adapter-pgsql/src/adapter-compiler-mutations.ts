@@ -81,6 +81,7 @@ import {
 	batchMutationLabel,
 	isKnownNativeArrayType,
 } from './column-array-null-guard.js';
+import { buildResultTargets } from './column-metadata.js';
 import { buildCustomFnFilter, renumberParamRefsInAst } from './compiler.js';
 import {
 	inferPgArrayType,
@@ -1821,17 +1822,32 @@ export function compileBatchUpdate(
 	prepare.validateJsonAssignments();
 	if (intent.duplicateMatchCheck !== true)
 		return compileMutationQuery(statement, intent.table, state, deps);
-	// The projection is the UPDATE's own; the executed statement wraps it.
+	// The wrapper changes the result list: its public star contains the target
+	// columns and then the explicit batch-source columns.
 	const update = compileMutationEnvelope(statement, intent.table, state, deps);
 	const checked = wrapWithDuplicateMatchCheck(statement, {
 		...check,
 		logicalTable: intent.table,
 	});
+	const resultAst = {
+		UpdateStmt: {
+			...(statement as { UpdateStmt: object }).UpdateStmt,
+			returningClause: { exprs: checked.resultTargets },
+		},
+	} as Node;
 	const compiled = finalizeEnvelope(
 		preserveOneToOne(update, {
-			sql: deparseQuoted(checked),
+			sql: deparseQuoted(checked.statement),
 			parameters: update.parameters,
-			ast: checked,
+			ast: checked.statement,
+			resultProjection: {
+				targets: buildResultTargets(
+					resultAst,
+					intent.table,
+					deps.model,
+					deps.declaredNames,
+				),
+			},
 		}),
 		'write',
 	);

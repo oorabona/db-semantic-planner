@@ -488,9 +488,11 @@ export function rootProjectionLabels(
 						? expr.alias
 						: expr.kind === 'ref'
 							? expr.column.split('.').at(-1)
-							: expr.kind === 'star'
-								? '*'
-								: undefined;
+							: expr.kind === 'cast' && expr.expr.kind === 'ref'
+								? expr.expr.column.split('.').at(-1)
+								: expr.kind === 'star'
+									? '*'
+									: undefined;
 		if (key === '*') return fields(['*']);
 		if (!key) return [];
 		return [

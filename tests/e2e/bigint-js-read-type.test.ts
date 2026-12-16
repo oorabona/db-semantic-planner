@@ -16,6 +16,7 @@ import {
 	star,
 } from '@dbsp/core';
 import { observeCompileCache } from '@dbsp/core/internal';
+import { compile as compileNql } from '@dbsp/nql';
 import { rebuildCompiledQuery } from '@dbsp/types/adapter-sdk';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -106,6 +107,110 @@ describe('#310 bigint js read type e2e', () => {
 		).resolves.toEqual([{ observedAt: 9007199254740993n, observed_at: 17 }]);
 	});
 
+	it('keeps physical star order through an NQL binding (#1478)', async () => {
+		const pool = await getTestPool();
+		const db = schema({
+			star_readings: {
+				id: 'integer',
+				observedAt: { type: 'bigint', js: 'bigint' },
+			},
+		});
+		const adapter = createPgAdapter(pool, {
+			dbCasing: 'snake_case',
+			schemaName: SCHEMA,
+		});
+		const orm = createOrm({ schema: db, adapter });
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.star_readings (observed_at bigint, id int4 PRIMARY KEY);
+			INSERT INTO ${SCHEMA}.star_readings VALUES (42, 1);
+		`);
+		try {
+			await expect(
+				orm.nql`star_readings | select * | bind rr
+rr | select *`.all(),
+			).resolves.toEqual([{ observedAt: 42n, id: 1 }]);
+		} finally {
+			await pool.query(`DROP TABLE ${SCHEMA}.star_readings`);
+		}
+	});
+
+	it('keeps a recursive physical star conversion (#1478)', async () => {
+		const pool = await getTestPool();
+		const db = schema({
+			star_readings: {
+				id: 'integer',
+				observedAt: { type: 'bigint', js: 'bigint' },
+			},
+		});
+		const adapter = createPgAdapter(pool, {
+			dbCasing: 'snake_case',
+			schemaName: SCHEMA,
+		});
+		const orm = createOrm({ schema: db, adapter });
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.star_readings (observed_at bigint, id int4 PRIMARY KEY);
+			INSERT INTO ${SCHEMA}.star_readings VALUES (42, 1);
+		`);
+		try {
+			const chain = orm
+				.recursive('chain', {
+					base: orm.select('star_readings').columns(['*']),
+					step: (orm as any).select('chain').columns(['*']).where(eq('id', -1)),
+				})
+				.columns(['*']);
+			await expect(chain.all()).resolves.toEqual([{ observedAt: 42n, id: 1 }]);
+		} finally {
+			await pool.query(`DROP TABLE ${SCHEMA}.star_readings`);
+		}
+	});
+
+	it('anchors joined stars around a fixed CTE target (#1478)', async () => {
+		const pool = await getTestPool();
+		const db = schema({
+			star_readings: {
+				id: 'integer',
+				observedAt: { type: 'bigint', js: 'bigint' },
+			},
+			star_other: { k: 'integer', payload: 'text' },
+		});
+		const adapter = createPgAdapter(pool, {
+			dbCasing: 'snake_case',
+			schemaName: SCHEMA,
+		});
+		const orm = createOrm({ schema: db, adapter });
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.star_readings (observed_at bigint, id int4 PRIMARY KEY);
+			INSERT INTO ${SCHEMA}.star_readings VALUES (42, 1);
+			CREATE TABLE ${SCHEMA}.star_other (k int4, payload text);
+			INSERT INTO ${SCHEMA}.star_other VALUES (1, 'right');
+		`);
+		try {
+			const read = orm
+				.withCte('relay')
+				.as(
+					orm.select('star_readings').columns(['*', literal(77).as('trailer')]),
+				)
+				.query((q) =>
+					q
+						.select('relay')
+						.join('star_other', {
+							on: eq('relay.id', exprRef('star_other.k')),
+						})
+						.columns([star()]),
+				);
+			expect(read.dump().sql).toBe(
+				`WITH relay AS (SELECT star_readings.*, 77 AS trailer FROM ${SCHEMA}.star_readings) SELECT * FROM relay JOIN ${SCHEMA}.star_other AS star_other ON relay.id = star_other.k`,
+			);
+			await expect(read.all()).resolves.toEqual([
+				{ observedAt: 42n, id: 1, trailer: 77, k: 1, payload: 'right' },
+			]);
+		} finally {
+			await pool.query(
+				`DROP TABLE ${SCHEMA}.star_other, ${SCHEMA}.star_readings`,
+			);
+		}
+	});
+
 	it('keeps fields added to a physical star beside a following fixed target', async () => {
 		const pool = await getTestPool();
 		const db = schema({
@@ -124,17 +229,33 @@ describe('#310 bigint js read type e2e', () => {
 			const read = orm
 				.select('star_readings')
 				.columns(['*', literal(7).as('trailer')]);
+			expect(read.dump().sql).toBe(
+				`SELECT star_readings.*, 7 AS trailer FROM ${SCHEMA}.star_readings`,
+			);
 			const result = [
 				{ id: 1, extra: 'user extra', amount: 9007199254740993n, trailer: 7 },
 			];
 			await expect(read.all()).resolves.toEqual(result);
-			await expect(
-				orm
-					.withCte('relay')
-					.as(read)
-					.query((q) => q.select('relay').columns(['*']))
-					.all(),
-			).resolves.toEqual(result);
+			const relay = orm
+				.withCte('relay')
+				.as(read)
+				.query((q) => q.select('relay').columns(['*']));
+			expect(relay.dump().sql).toBe(
+				`WITH relay AS (SELECT star_readings.*, 7 AS trailer FROM ${SCHEMA}.star_readings) SELECT relay.* FROM relay`,
+			);
+			await expect(relay.all()).resolves.toEqual(result);
+			const reordered = orm
+				.withCte('relay')
+				.as(read)
+				.query((q) =>
+					q.select('relay').columns([literal(17).as('lead'), 'amount']),
+				);
+			expect(reordered.dump().sql).toBe(
+				`WITH relay AS (SELECT star_readings.*, 7 AS trailer FROM ${SCHEMA}.star_readings) SELECT 17 AS lead, relay.amount FROM relay`,
+			);
+			await expect(reordered.all()).resolves.toEqual([
+				{ lead: 17, amount: 9007199254740993n },
+			]);
 		} finally {
 			await pool.query(`DROP TABLE ${SCHEMA}.star_readings`);
 		}
@@ -150,12 +271,13 @@ describe('#310 bigint js read type e2e', () => {
 			INSERT INTO ${SCHEMA}.star_empty DEFAULT VALUES;
 		`);
 		try {
-			await expect(
-				orm
-					.select('star_empty')
-					.columns(['*', literal(17).as('tail')])
-					.all(),
-			).resolves.toEqual([{ tail: 17 }]);
+			const read = orm
+				.select('star_empty')
+				.columns(['*', literal(17).as('tail')]);
+			expect(read.dump().sql).toBe(
+				`SELECT star_empty.*, 17 AS tail FROM ${SCHEMA}.star_empty`,
+			);
+			await expect(read.all()).resolves.toEqual([{ tail: 17 }]);
 		} finally {
 			await pool.query(`DROP TABLE ${SCHEMA}.star_empty`);
 		}
@@ -311,6 +433,7 @@ describe('#310 bigint js read type e2e', () => {
 
 	it('checks the actual result description on a warm cache hit', async () => {
 		const pool = await getTestPool();
+		const submissions = vi.spyOn(pool, 'query');
 		const db = schema({
 			cacheReadings: {
 				id: { type: 'integer', primaryKey: true },
@@ -369,23 +492,62 @@ describe('#310 bigint js read type e2e', () => {
 			await expect(read(1).all()).resolves.toEqual([
 				{ id: 1, observedAt: 9007199254740993n },
 			]);
+			const expectedSql = read(1).dump().sql;
+			submissions.mockClear();
 			await pool.query(
 				`ALTER TABLE ${SCHEMA}.cache_readings ADD COLUMN "observedAt" bigint DEFAULT 0`,
 			);
-			const hits = observeCompileCache().hits;
+			const cacheBefore = { ...observeCompileCache() };
 			await expect(read(1).all()).rejects.toThrow(
 				/duplicate public key "observedAt"/,
 			);
-			expect(observeCompileCache().hits).toBe(hits + 1);
+			const submittedRead = submissions.mock.calls.filter(
+				([input]) =>
+					typeof input === 'object' &&
+					input !== null &&
+					'text' in input &&
+					input.text === expectedSql,
+			);
+			expect(submittedRead).toHaveLength(1);
+			expect(submittedRead[0]?.[0]).toMatchObject({
+				text: expectedSql,
+				values: [1],
+				rowMode: 'array',
+			});
+			const cacheAfter = observeCompileCache();
+			expect(cacheAfter.hits - cacheBefore.hits).toBe(1);
+			expect(cacheAfter.compiles - cacheBefore.compiles).toBe(
+				process.env.DBSP_COMPILE_CACHE_RECEIPTS ? 1 : 0,
+			);
 			const cold = freshOrm()
 				.select('cacheReadings')
 				.where(eq('id', 1))
 				.columns(['*']);
-			expect(cold.dump().sql).toBe(read(1).dump().sql);
+			expect(read(1).dump().sql).toBe(expectedSql);
+			expect(cold.dump().sql).toBe(expectedSql);
 			await expect(cold.all()).rejects.toThrow(
 				/duplicate public key "observedAt"/,
 			);
+			const readSubmissions = submissions.mock.calls
+				.map(([input]) => input)
+				.filter(
+					(input) =>
+						typeof input === 'object' &&
+						input !== null &&
+						'text' in input &&
+						input.text === expectedSql,
+				);
+			expect(readSubmissions).toHaveLength(2);
+			for (const submission of readSubmissions) {
+				expect(submission).toMatchObject({
+					text: expectedSql,
+					values: [1],
+					rowMode: 'array',
+				});
+				expect(submission).not.toHaveProperty('name');
+			}
 		} finally {
+			submissions.mockRestore();
 			await pool.query(`DROP TABLE ${SCHEMA}.cache_readings`);
 		}
 	});
@@ -413,9 +575,24 @@ describe('#310 bigint js read type e2e', () => {
 				.where(eq('id', 1))
 				.set({ observedAt: 9n })
 				.returning(['*'] as never);
-			await expect(update.execute()).rejects.toThrow(
-				/statement executed.*duplicate public key "observedAt"/,
-			);
+			const submitted = vi.spyOn(pool, 'query');
+			try {
+				await expect(update.execute()).rejects.toThrow(
+					/statement executed.*duplicate public key "observedAt"/,
+				);
+				const updateSql = update.dump().sql;
+				expect(
+					submitted.mock.calls.filter(
+						([input]) =>
+							typeof input === 'object' &&
+							input !== null &&
+							'text' in input &&
+							input.text === updateSql,
+					),
+				).toHaveLength(1);
+			} finally {
+				submitted.mockRestore();
+			}
 			expect(
 				(
 					await pool.query(
@@ -423,16 +600,44 @@ describe('#310 bigint js read type e2e', () => {
 					)
 				).rows,
 			).toEqual([{ observed_at: '9', observedAt: '0' }]);
-			await expect(
-				orm.transaction((tx) =>
-					tx
-						.update('returningReadings')
-						.where(eq('id', 1))
-						.set({ observedAt: 10n })
-						.returning(['*'] as never)
-						.execute(),
-				),
-			).rejects.toThrow(/duplicate public key "observedAt"/);
+			const client = await pool.connect();
+			const clientQueries = vi.spyOn(client, 'query');
+			try {
+				const borrowed = createOrm({
+					schema: db,
+					adapter: createPgAdapter(client, {
+						borrowedClient: true,
+						managedTransactions: true,
+						dbCasing: 'snake_case',
+						schemaName: SCHEMA,
+					}),
+				});
+				await expect(
+					borrowed.transaction((tx) =>
+						tx
+							.update('returningReadings')
+							.where(eq('id', 1))
+							.set({ observedAt: 10n })
+							.returning(['*'] as never)
+							.execute(),
+					),
+				).rejects.toThrow(
+					/statement executed.*duplicate public key "observedAt"/,
+				);
+				expect(
+					clientQueries.mock.calls.filter(
+						([input]) =>
+							typeof input === 'object' &&
+							input !== null &&
+							'text' in input &&
+							typeof input.text === 'string' &&
+							input.text.startsWith('UPDATE '),
+					),
+				).toHaveLength(1);
+			} finally {
+				clientQueries.mockRestore();
+				client.release();
+			}
 			expect(
 				(
 					await pool.query(
@@ -467,6 +672,13 @@ describe('#310 bigint js read type e2e', () => {
 
 		expect(topLevel).toHaveLength(1);
 		expect(topLevel[0]?.observedAt).toBe(WRITTEN_BIGINT);
+		await expect(
+			orm
+				.select('readings')
+				.where(eq('id', 1))
+				.columns([cast(exprRef('observedAt'), 'text')])
+				.all(),
+		).resolves.toEqual([{ observedAt: '9007199254740993' }]);
 
 		const included = (await orm
 			.select('accounts')
@@ -703,6 +915,64 @@ describe('#310 bigint js read type e2e', () => {
 		expect(await chain.all()).toEqual([{ observedAt: 9007199254740993n }]);
 	});
 
+	it('keeps converted and driver-owned values through NQL CTE and set leaves', async () => {
+		const adapter = await getTestAdapter();
+		const orm = createOrm({ schema: bigintReadSchema, adapter }).withSchema(
+			SCHEMA,
+		);
+		const cte = orm.nql`with relay as (readings | where id = 1 | select observedAt, 17 as trailer)
+relay | select trailer, observedAt`;
+		await expect(cte.all()).resolves.toEqual([
+			{ trailer: 17, observedAt: 9007199254740993n },
+		]);
+		const set = orm.nql`readings | where id = 1 | select observedAt, 17 as trailer
+| union all (readings | where id = 1 | select observedAt, 17 as trailer)`;
+		await expect(set.all()).resolves.toEqual([
+			{ observedAt: 9007199254740993n, trailer: 17 },
+			{ observedAt: 9007199254740993n, trailer: 17 },
+		]);
+	});
+
+	it('keeps NQL RETURNING types after a filtered write source rewrite', async () => {
+		const pool = await getTestPool();
+		const db = schema({
+			metric_feed: {
+				id: { type: 'integer', primaryKey: true },
+				observedAt: { type: 'bigint', js: 'bigint' },
+				label: 'text',
+			},
+			metric_archive: {
+				id: { type: 'integer', primaryKey: true },
+				observedAt: { type: 'bigint', js: 'bigint' },
+				label: 'text',
+			},
+		});
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.metric_feed (id int4 PRIMARY KEY, "observedAt" bigint, label text);
+			INSERT INTO ${SCHEMA}.metric_feed VALUES (1, 9007199254740993, 'keep'), (2, 42, 'drop');
+			CREATE TABLE ${SCHEMA}.metric_archive (id int4 PRIMARY KEY, "observedAt" bigint, label text);
+		`);
+		try {
+			const parsed = compileNql(
+				'insert into metric_archive from metric_feed | select id, observedAt, label',
+				db.model,
+			);
+			expect(parsed.errors).toEqual([]);
+			const adapter = createPgAdapter(pool, { schemaName: SCHEMA });
+			const compiled = adapter.compile(parsed.ast!, {
+				model: db.model,
+				defaultFilters: { metric_feed: eq('label', 'keep') },
+			});
+			await expect(adapter.execute(compiled)).resolves.toEqual([
+				{ id: 1, observedAt: 9007199254740993n, label: 'keep' },
+			]);
+		} finally {
+			await pool.query(
+				`DROP TABLE ${SCHEMA}.metric_archive, ${SCHEMA}.metric_feed`,
+			);
+		}
+	});
+
 	it('throws when js:number would lose bigint precision', async () => {
 		const adapter = await getTestAdapter();
 		const orm = createOrm({ schema: bigintReadSchema, adapter }).withSchema(
@@ -794,28 +1064,53 @@ describe('#310 bigint js read type e2e', () => {
 			}),
 		});
 		const accounts = sql.ref(`${SCHEMA}.accounts`);
-		const persisted = sql`SELECT name FROM ${accounts} WHERE id = 43`;
+		const persisted = sql`SELECT id, name FROM ${accounts} WHERE id IN (43, 45) ORDER BY id`;
 		const failure = /duplicate public key "int4"/;
 		try {
-			await sql`INSERT INTO ${accounts} VALUES (43, 'initial')`.execute(pool);
+			await sql`INSERT INTO ${accounts} VALUES (43, 'initial'), (45, 'initial')`.execute(
+				pool,
+			);
 			const conflicting = (root: typeof orm, id: number) =>
 				root
 					.select('readings')
 					.where(eq('id', id))
 					.columns([cast(literal(1), 'integer'), cast(literal(2), 'integer')])
 					.stream({ chunkSize: 1 });
-			for (const id of [1, 0])
-				await expect(conflicting(orm, id).next()).rejects.toThrow(failure);
+			const refuse = async (stream: ReturnType<typeof conflicting>) => {
+				try {
+					await expect(stream.next()).rejects.toThrow(failure);
+				} finally {
+					await stream.return?.();
+				}
+			};
+			const [{ pid }] = (
+				await oneConnection.query<{ pid: number }>(
+					'SELECT pg_backend_pid()::int AS pid',
+				)
+			).rows;
+			for (const id of [1, 0]) {
+				await refuse(conflicting(orm, id));
+				const [{ state }] = (
+					await pool.query<{ state: string }>(
+						'SELECT state FROM pg_stat_activity WHERE pid = $1',
+						[pid],
+					)
+				).rows;
+				expect(state).toBe('idle');
+			}
 			const unique = orm
 				.select('readings')
 				.where(eq('id', 1))
 				.columns(['observedAt'])
 				.stream();
-			await expect(unique.next()).resolves.toEqual({
-				done: false,
-				value: { observedAt: 9007199254740993n },
-			});
-			await unique.return?.();
+			try {
+				await expect(unique.next()).resolves.toEqual({
+					done: false,
+					value: { observedAt: 9007199254740993n },
+				});
+			} finally {
+				await unique.return?.();
+			}
 
 			await orm.transaction(async (tx) => {
 				await tx
@@ -823,20 +1118,24 @@ describe('#310 bigint js read type e2e', () => {
 					.where(eq('id', 43))
 					.set({ name: 'before' })
 					.execute();
-				await expect(conflicting(tx, 1).next()).rejects.toThrow(failure);
+				await refuse(conflicting(tx, 1));
 				await expect(tx.raw('SELECT name FROM pg_cursors')).resolves.toEqual(
 					[],
 				);
 				expect((await persisted.execute(pool)).rows).toEqual([
-					{ name: 'initial' },
+					{ id: 43, name: 'initial' },
+					{ id: 45, name: 'initial' },
 				]);
 				await tx
 					.update('accounts')
-					.where(eq('id', 43))
+					.where(eq('id', 45))
 					.set({ name: 'after' })
 					.execute();
 			});
-			expect((await persisted.execute(pool)).rows).toEqual([{ name: 'after' }]);
+			expect((await persisted.execute(pool)).rows).toEqual([
+				{ id: 43, name: 'before' },
+				{ id: 45, name: 'after' },
+			]);
 			await expect(
 				orm.transaction(async (tx) => {
 					await tx
@@ -847,10 +1146,13 @@ describe('#310 bigint js read type e2e', () => {
 					await conflicting(tx, 1).next();
 				}),
 			).rejects.toThrow(failure);
-			expect((await persisted.execute(pool)).rows).toEqual([{ name: 'after' }]);
+			expect((await persisted.execute(pool)).rows).toEqual([
+				{ id: 43, name: 'before' },
+				{ id: 45, name: 'after' },
+			]);
 		} finally {
 			await oneConnection.end();
-			await sql`DELETE FROM ${accounts} WHERE id = 43`.execute(pool);
+			await sql`DELETE FROM ${accounts} WHERE id IN (43, 45)`.execute(pool);
 		}
 	});
 

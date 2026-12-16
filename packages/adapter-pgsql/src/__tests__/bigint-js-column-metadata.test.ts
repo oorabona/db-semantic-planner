@@ -1384,30 +1384,44 @@ describe('characterisation: read types through positional merges over local rela
 	});
 
 	it('uses the full alias for a conversion both set operation branches agree on', () => {
-		const long = 'a'.repeat(64);
+		const prefix = 'a'.repeat(63);
+		const first = `${prefix}a`;
+		const second = `${prefix}b`;
 		const branch = {
 			type: 'select',
 			from: 'users',
-			select: columns({
-				kind: 'columnAlias',
-				column: 'observedAt',
-				alias: long,
-			}),
-		};
-		expect(
-			metadata(
-				adapter.compileSetOperation(
-					{
-						kind: 'setOperation',
-						op: 'union',
-						all: true,
-						left: branch,
-						right: branch,
-					} as never,
-					db.model,
-				),
+			select: columns(
+				{
+					kind: 'columnAlias',
+					column: 'observedAt',
+					alias: first,
+				},
+				{
+					kind: 'columnAlias',
+					column: 'amount',
+					alias: second,
+				},
+				{ kind: 'function', name: 'now', args: [] },
 			),
-		).toEqual([[long, { table: 'users', column: 'observedAt', js: 'bigint' }]]);
+		};
+		const compiled = adapter.compileSetOperation(
+			{
+				kind: 'setOperation',
+				op: 'union',
+				all: true,
+				left: branch,
+				right: branch,
+			} as never,
+			db.model,
+		);
+		expect(metadata(compiled)).toEqual([
+			[first, { table: 'users', column: 'observedAt', js: 'bigint' }],
+			[second, { table: 'users', column: 'amount', js: 'bigint' }],
+		]);
+		expect([...(compiled.outputKeyMap ?? [])]).toEqual([
+			[first, first],
+			[second, second],
+		]);
 	});
 
 	it('converts a typed body through a recursive CTE over its target alone', () => {

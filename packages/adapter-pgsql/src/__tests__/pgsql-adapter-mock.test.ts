@@ -4198,10 +4198,10 @@ describe('PgAdapter.execute — row transformation', () => {
 			});
 
 			await expect(adapter.execute(query)).rejects.toThrow(
-				/Recompile through the PostgreSQL adapter/,
+				/Recompile through the PostgreSQL adapter or use a projectionless query with explicit aliases and conversions/,
 			);
 			expect(() => adapter.stream(query)).toThrow(
-				/Recompile through the PostgreSQL adapter/,
+				/Recompile through the PostgreSQL adapter or use a projectionless query with explicit aliases and conversions/,
 			);
 			expect(pool.query).not.toHaveBeenCalled();
 			expect(pool.connect).not.toHaveBeenCalled();

@@ -22663,8 +22663,11 @@ describe('NQL projection identifiers before SQL submission', () => {
 				],
 			] as const) {
 				const report = await check(source);
+				expect(report.execution).toEqual({
+					status: 'fulfilled',
+					value: expected,
+				});
 				expect(report).toMatchObject({
-					execution: { status: 'fulfilled', value: expected },
 					writes: 1,
 					marker: 'after',
 				});
@@ -22697,6 +22700,70 @@ describe('NQL projection identifiers before SQL submission', () => {
 		await withObservedProjection(async (check) => {
 			const result = await check(
 				`projection_roots | select id, other | bind saved\nsaved | select id as ${first}, other as ${second}`,
+			);
+			expect(result).toEqual({
+				execution: {
+					status: 'rejected',
+					reason: expect.objectContaining({
+						message: expect.stringContaining('63-byte identifier truncation'),
+					}),
+				},
+				hooks: ['beforeQuery'],
+				selects: 0,
+				writes: 0,
+				marker: 'before',
+			});
+		});
+	});
+
+	it('refuses colliding NQL aliases in a set read using an earlier binding (#1478)', async () => {
+		await withObservedProjection(async (check) => {
+			const read = `saved | select id as ${first}, other as ${second}`;
+			const result = await check(
+				`projection_roots | select id, other | bind saved\n${read} | union all (${read})`,
+			);
+			expect(result).toEqual({
+				execution: {
+					status: 'rejected',
+					reason: expect.objectContaining({
+						message: expect.stringContaining('63-byte identifier truncation'),
+					}),
+				},
+				hooks: ['beforeQuery'],
+				selects: 0,
+				writes: 0,
+				marker: 'before',
+			});
+		});
+	});
+
+	it('keeps full NQL aliases in a set read independent of an earlier binding', async () => {
+		await withObservedProjection(async (check) => {
+			const read = `projection_roots | select id as ${first}, other as ${second}`;
+			const rows = [
+				{ [first]: 1, [second]: 'other value' },
+				{ [first]: 1, [second]: 'other value' },
+			];
+			expect(
+				await check(
+					`projection_roots | select id | bind saved\n${read} | union all (${read})`,
+				),
+			).toEqual({
+				execution: { status: 'fulfilled', value: rows },
+				hooks: ['beforeQuery', ['afterQuery', rows]],
+				selects: 1,
+				writes: 0,
+				marker: 'before',
+			});
+		});
+	});
+
+	it('refuses colliding NQL aliases in a WITH read using an earlier binding (#1478)', async () => {
+		await withObservedProjection(async (check) => {
+			const result = await check(
+				`projection_roots | select id, other | bind saved
+with wrapped as (saved | select id as ${first}, other as ${second})
+wrapped | select ${first}, ${second}`,
 			);
 			expect(result).toEqual({
 				execution: {
@@ -22955,11 +23022,25 @@ describe('batchSet duplicate match check on PostgreSQL (#1178)', () => {
 						.update('accumulators')
 						.batchSet('k', [{ k: 1, v: 7 }], { duplicateMatchCheck })
 						.set({ k: 9 });
-				await expect(
-					update()
-						.returning(['*'] as never)
-						.execute(),
-				).rejects.toThrow(/statement executed.*duplicate public key "k"/);
+				const returningStar = update().returning(['*'] as never);
+				const starSql = returningStar.dump().sql;
+				const submissions = vi.spyOn(pool, 'query');
+				try {
+					await expect(returningStar.execute()).rejects.toThrow(
+						/statement executed.*duplicate public key "k"/,
+					);
+					expect(
+						submissions.mock.calls.filter(
+							([input]) =>
+								typeof input === 'object' &&
+								input !== null &&
+								'text' in input &&
+								input.text === starSql,
+						),
+					).toHaveLength(1);
+				} finally {
+					submissions.mockRestore();
+				}
 				expect(
 					await q(`SELECT id, k, v FROM ${DM_SCHEMA}.accumulators`),
 				).toEqual([{ id: 1, k: 9, v: 7 }]);

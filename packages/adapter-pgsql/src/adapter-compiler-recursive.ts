@@ -490,7 +490,6 @@ function projectCteQueryEnvelope<T = unknown>(
 			sql,
 			parameters,
 			...(ast !== undefined ? { ast } : {}),
-			...(resultProjection !== undefined && { resultProjection }),
 			...(hydrationPlan !== undefined ? { hydrationPlan } : {}),
 			preserveHydrationPlan: false,
 		});

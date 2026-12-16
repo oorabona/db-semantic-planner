@@ -150,8 +150,16 @@ describe('projection envelope', () => {
 
 	it('leaves duplicate star labels out of the inspection map and binds distinct aliases by position', () => {
 		const model = schema({
-			leftRows: { id: 'integer', leftValue: 'text' },
-			rightRows: { id: 'integer', rightValue: 'text' },
+			leftRows: {
+				id: 'integer',
+				sequence: { type: 'bigint', js: 'bigint' },
+				leftValue: 'text',
+			},
+			rightRows: {
+				id: 'integer',
+				sequence: { type: 'bigint', js: 'bigint' },
+				rightValue: 'text',
+			},
 		}).model;
 		const physical = createPgPhysicalModel({
 			mode: 'logical',
@@ -204,6 +212,8 @@ describe('projection envelope', () => {
 		});
 		const compiled = finalizeEnvelope(duplicatedStars);
 		expect(compiled.outputKeyMap?.has('id')).toBe(false);
+		expect(compiled.outputKeyMap?.has('sequence')).toBe(false);
+		expect(compiled.columnMetadata?.has('sequence')).toBe(false);
 		expect(compiled.outputKeyMap?.get('leftValue')).toBe('leftValue');
 		expect(compiled.outputKeyMap?.get('rightValue')).toBe('rightValue');
 
@@ -628,6 +638,50 @@ describe('projection envelope', () => {
 
 		expect(preserved.projection).toBe(source.projection);
 		expect(compiled.columnMetadata?.get('sequence')).toEqual({
+			table: 'events',
+			column: 'sequence',
+			js: 'bigint',
+		});
+	});
+
+	it('keeps an aligned fixed conversion before differing open ranges (#1478)', () => {
+		const source = fromModelColumns({
+			sql: 'SELECT sequence FROM events',
+			parameters: [],
+			table: 'events',
+			columns: ['sequence'],
+			model: testSchema.model,
+			declaredNames: resolverFor(testSchema.model),
+		});
+		const head = {
+			name: 'head',
+			key: 'head',
+			conversion: {
+				table: 'events',
+				column: 'sequence',
+				js: 'bigint' as const,
+			},
+		};
+		const left = preserveOneToOne(source, {
+			sql: 'SELECT sequence AS head, events.* FROM events',
+			parameters: [],
+			resultProjection: {
+				targets: [head, { range: [{ name: 'sequence', key: 'sequence' }] }],
+			},
+		});
+		const right = preserveOneToOne(source, {
+			sql: 'SELECT sequence AS head, other.* FROM other',
+			parameters: [],
+			resultProjection: { targets: [head, { range: [] }] },
+		});
+		const compiled = finalizeEnvelope(
+			foldPositionalUnion([left, right], {
+				sql: 'SELECT sequence AS head, events.* FROM events UNION ALL SELECT sequence AS head, other.* FROM other',
+				parameters: [],
+				reason: 'set-operation-positional-merge',
+			}),
+		);
+		expect(compiled.columnMetadata?.get('head')).toEqual({
 			table: 'events',
 			column: 'sequence',
 			js: 'bigint',

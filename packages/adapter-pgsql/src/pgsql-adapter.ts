@@ -89,6 +89,7 @@ import type {
 	QueryResult,
 	QueryResultRow,
 } from 'pg';
+import { defaults as pgDefaults } from 'pg';
 
 import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
 import {
@@ -1915,6 +1916,24 @@ function orderedNqlBindingNames(bundle: CompiledNqlQuery): string[] {
 		}
 	}
 	return names;
+}
+
+function statementReadsNqlBinding(
+	statement: Node | undefined,
+	bindings: readonly string[],
+): boolean {
+	if (statement === undefined || bindings.length === 0) return false;
+	const emitted = new Set<string>(
+		bindings.map((name) => emittedBindName(queryLocal(name))),
+	);
+	const visitsBinding = (node: unknown): boolean => {
+		if (node === null || typeof node !== 'object') return false;
+		if (Array.isArray(node)) return node.some(visitsBinding);
+		const range = (node as { RangeVar?: { relname?: string } }).RangeVar;
+		if (range?.relname !== undefined && emitted.has(range.relname)) return true;
+		return Object.values(node).some(visitsBinding);
+	};
+	return visitsBinding(statement);
 }
 
 function shadowingLocalCteNames(bundle: CompiledNqlQuery): readonly string[] {
@@ -4174,19 +4193,29 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					: undefined;
 			const bindingProjection =
 				outputSchema?.declaredOutputs !== undefined
-					? fromOutputDescriptors({
-							sql: compiled.sql,
-							parameters: compiled.parameters,
-							...(compiled.ast !== undefined && { ast: compiled.ast }),
-							columns: outputSchema.columns,
-							declaredOutputs: outputSchema.declaredOutputs,
-							...(emittedBindingOutputKeys !== undefined && {
-								emittedOutputKeys: emittedBindingOutputKeys,
+					? preserveOneToOne(
+							fromOutputDescriptors({
+								sql: compiled.sql,
+								parameters: compiled.parameters,
+								...(compiled.ast !== undefined && { ast: compiled.ast }),
+								columns: outputSchema.columns,
+								declaredOutputs: outputSchema.declaredOutputs,
+								...(emittedBindingOutputKeys !== undefined && {
+									emittedOutputKeys: emittedBindingOutputKeys,
+								}),
+								...(compiled.hydrationPlan !== undefined && {
+									hydrationPlan: compiled.hydrationPlan,
+								}),
 							}),
-							...(compiled.hydrationPlan !== undefined && {
-								hydrationPlan: compiled.hydrationPlan,
-							}),
-						})
+							{
+								sql: compiled.sql,
+								parameters: compiled.parameters,
+								...(compiled.ast !== undefined && { ast: compiled.ast }),
+								...(compiled.resultProjection !== undefined && {
+									resultProjection: compiled.resultProjection,
+								}),
+							},
+						)
 					: compiled;
 			if (
 				writeSources.recursiveNames !== undefined &&
@@ -4235,7 +4264,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		);
 		// Read statements compiled with their own CTEs or set operands return
 		// directly. A plain query bundle can represent a materialized snapshot.
-		if (leafBundle.mutation !== undefined || leafBundle.query !== undefined)
+		if (
+			leafBundle.mutation !== undefined ||
+			leafBundle.query !== undefined ||
+			(statementReadsNqlBinding(compiledEnvelope.ast, bindingNamesInOrder) &&
+				(leafBundle.cteQuery !== undefined ||
+					leafBundle.setOperation !== undefined))
+		)
 			assertNqlProjectionNames(compiledEnvelope.resultProjection);
 		// The binding CTEs' parameters precede the final statement's: the composed
 		// statement is the one the driver numbers on 16 bits (#1156).
@@ -8103,6 +8138,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				| undefined;
 			if (
 				poolOptions?.binary !== true &&
+				pgDefaults.binary !== true &&
 				poolOptions?.Client === undefined &&
 				poolOptions?.onConnect === undefined
 			)

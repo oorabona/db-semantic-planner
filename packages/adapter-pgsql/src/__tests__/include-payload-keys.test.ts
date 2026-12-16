@@ -366,6 +366,13 @@ it('907 defers unnamed root keys and refuses a declared star conflict', () => {
 	expect(() =>
 		orm.select('roots').columns([star()]).include('now').dump(),
 	).toThrow("Include payload '$' has conflicting public key 'now'");
+	expect(() =>
+		orm
+			.select('roots')
+			.columns([cast(exprRef('now'), 'text')])
+			.include('now')
+			.dump(),
+	).toThrow("Include payload '$' has conflicting public key 'now'");
 	expect(
 		orm
 			.select('roots')
@@ -593,14 +600,16 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 		names: readonly string[],
 		key: string,
 	) => {
+		const submissions = query.mock.calls.length;
 		query.mockResolvedValueOnce({
 			rows: [],
 			rowCount: 0,
 			fields: names.map((name) => ({ name })),
 		});
 		await expect(execute()).rejects.toThrow(
-			`duplicate public key ${JSON.stringify(key)}`,
+			`PostgreSQL statement executed, but its result projection cannot be decoded: duplicate public key ${JSON.stringify(key)}`,
 		);
+		expect(query.mock.calls.length).toBe(submissions + 1);
 		expect(query.mock.lastCall?.[0]).toMatchObject({ rowMode: 'array' });
 	};
 	const nql = (source: string) =>
@@ -962,6 +971,9 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 				.columns(cols as never)
 				.dump().sql;
 		expect(sql(['id', literal(1)])).toBe('SELECT posts.id, 1 FROM posts');
+		expect(sql([cast(literal(1), 'integer')])).toBe(
+			'SELECT CAST(1 AS integer) FROM posts',
+		);
 		expect(sql(['id', cast(literal(1), 'integer'), literal(2)])).toBe(
 			'SELECT posts.id, CAST(1 AS integer), 2 FROM posts',
 		);
