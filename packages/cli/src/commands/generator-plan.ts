@@ -687,7 +687,9 @@ export async function runGeneratorPlan(input: {
 						((change.kind === 'alter_column_nullable' &&
 							change.meta?.nullable === false) ||
 							change.kind === 'add_check_constraint' ||
-							change.kind === 'validate_constraint' ||
+							(change.kind === 'validate_constraint' &&
+								// Foreign-key validation on the adopted table is admission drift.
+								!(change.meta?.fk && adoptionMismatches.has(change.table))) ||
 							(change.kind === 'create_index' &&
 								(change.meta?.index as { unique?: boolean })?.unique ===
 									true))),

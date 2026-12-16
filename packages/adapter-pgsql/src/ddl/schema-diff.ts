@@ -644,7 +644,8 @@ function annotateLookupDependentColumnRemovals(
 	changes: readonly SchemaChange[],
 ): readonly SchemaChange[] {
 	const dependsOn = new Map<string, string>();
-	const delayedNames = new Set<string>();
+	// An index name occupies the PostgreSQL schema namespace across tables.
+	const delayedIndexNames = new Set<string>();
 	for (const change of changes) {
 		if (
 			change.kind !== 'drop_index' ||
@@ -653,13 +654,7 @@ function annotateLookupDependentColumnRemovals(
 			continue;
 		const observed = change.meta.observedIndex as PgIndexFact | undefined;
 		const index = indexForChange(change);
-		if (index)
-			delayedNames.add(
-				pgIndexAddressKey(
-					change.table,
-					indexReplacementKey(change.table, index),
-				),
-			);
+		if (index) delayedIndexNames.add(indexReplacementKey(change.table, index));
 		if (!observed) continue;
 		for (const column of observed.dependencyColumns)
 			dependsOn.set(pgIndexAddressKey(observed.table, column), observed.name);
@@ -669,12 +664,7 @@ function annotateLookupDependentColumnRemovals(
 			const index = indexForChange(change);
 			if (
 				index &&
-				delayedNames.has(
-					pgIndexAddressKey(
-						change.table,
-						indexReplacementKey(change.table, index),
-					),
-				)
+				delayedIndexNames.has(indexReplacementKey(change.table, index))
 			)
 				return {
 					...change,

@@ -723,6 +723,37 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			expect(await indexOid('idx_children_parent_id_fk')).toBeNull();
 		});
 
+		it('refuses reuse of a protected lookup name on another table in the same schema', async () => {
+			const other = table('aaa_other', [column('id', 'integer')]);
+			await execute([
+				...generatePhysicalDDL(desired(childrenWithFk, false)),
+				`CREATE TABLE ${qualified('aaa_other')} (id integer NOT NULL);`,
+				`CREATE INDEX "${lookupName}" ON ${qualified('children')} (parent_id) WHERE parent_id > 0;`,
+			]);
+			const original = await indexOid(lookupName);
+			expect(original).not.toBeNull();
+			const next = model([
+				{ ...other, indexes: [{ name: lookupName, columns: ['id'] }] },
+				parents,
+				childrenWithFk,
+			]);
+			const plan = await changes(next);
+			const options = { schemaName: SCHEMA };
+			expect(() => generateMigrationSQL(plan, options)).toThrow(
+				'apply the distinct lookup first',
+			);
+			expect(() =>
+				generateMigrationSQL(plan, { ...options, includeDestructive: false }),
+			).toThrow('apply the distinct lookup first');
+			expect(await indexOid(lookupName)).toBe(original);
+			expect(await indexOid('idx_children_parent_id_fk')).toBeNull();
+
+			const lookupOnly = await changes(model([other, parents, childrenWithFk]));
+			await execute(generateMigrationSQL(lookupOnly, options));
+			await execute(generateMigrationSQL(await changes(next), options));
+			expect((await changes(next)).changes).toEqual([]);
+		});
+
 		it('preserves ordinary removal of an independent hash index on a foreign-key column', async () => {
 			const named = desired(childrenWithFk, false);
 			await execute([
