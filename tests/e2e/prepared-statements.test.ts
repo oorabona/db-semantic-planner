@@ -269,6 +269,15 @@ describe('adapter prepared statements', () => {
 		await expect(
 			adapter.execute(compiled('SELECT 9 AS v, 17 AS v', [])),
 		).rejects.toThrow(/statement executed.*duplicate public key "v"/);
+		await expect(adapter.executeRaw('SELECT 9 AS v, 17 AS v')).resolves.toEqual(
+			[{ v: 17 }],
+		);
+		const raw = adapter.streamRaw('SELECT 9 AS v, 17 AS v');
+		await expect(raw.next()).resolves.toEqual({
+			done: false,
+			value: { v: 17 },
+		});
+		await raw.return?.();
 		const multi = compiled('SELECT 9 AS v, 17 AS v; SELECT 24 AS tail', []);
 		await expect(adapter.execute(multi)).resolves.toEqual([{ tail: 24 }]);
 		await expect(

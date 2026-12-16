@@ -140,6 +140,27 @@ describe('#310 bigint js read type e2e', () => {
 		}
 	});
 
+	it('keeps the fixed tail after an actual zero-column star', async () => {
+		const pool = await getTestPool();
+		const db = schema({ star_empty: { id: 'integer' } });
+		const adapter = createPgAdapter(pool, { schemaName: SCHEMA });
+		const orm = createOrm({ schema: db, adapter });
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.star_empty ();
+			INSERT INTO ${SCHEMA}.star_empty DEFAULT VALUES;
+		`);
+		try {
+			await expect(
+				orm
+					.select('star_empty')
+					.columns(['*', literal(17).as('tail')])
+					.all(),
+			).resolves.toEqual([{ tail: 17 }]);
+		} finally {
+			await pool.query(`DROP TABLE ${SCHEMA}.star_empty`);
+		}
+	});
+
 	it('uses the recursive star’s returned columns when checking collisions', async () => {
 		const pool = await getTestPool();
 		const db = schema({
@@ -1348,6 +1369,12 @@ b | select id, author.amount`.all()
 				.columns([cast(literal(1), 'integer'), cast(literal(2), 'integer')])
 				.all(),
 		).rejects.toThrow(/duplicate public key "int4"/);
+		await expect(
+			orm
+				.select('users')
+				.columns([cast(literal(1), 'integer')])
+				.all(),
+		).resolves.toEqual([{ int4: 1 }]);
 	});
 
 	it('rejects a collision between a batch star and a server-named array (#1147)', async () => {

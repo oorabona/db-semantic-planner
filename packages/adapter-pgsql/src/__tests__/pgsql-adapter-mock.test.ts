@@ -45,6 +45,7 @@ import {
 	resolveTransactionBeginOptions,
 } from '../pgsql-adapter.js';
 import * as resolvedConditions from '../resolved-condition-compiler.js';
+import { encodeResultProjection } from '../result-projection.js';
 import { withMockDriverRows } from './pg-driver-fixture.js';
 
 const createPgAdapter = withMockDriverRows(createAdapter);
@@ -4015,6 +4016,34 @@ describe('PgAdapter.executeDDL — success path', () => {
 // ---------------------------------------------------------------------------
 
 describe('PgAdapter.execute — row transformation', () => {
+	it('refuses invalid projection records before submitting a write', async () => {
+		const pool = makePool();
+		const adapter = createPgAdapter(pool);
+		const sql = 'UPDATE records SET changed = true';
+		const valid = encodeResultProjection(sql, { targets: [] });
+		const records = [
+			'this is not JSON',
+			valid.replace('"version":1', '"version":0'),
+			encodeResultProjection('UPDATE records SET changed = false', {
+				targets: [],
+			}),
+			valid.replace('"targets":[]', '"targets":[{"range":{}}]'),
+		];
+		for (const resultProjection of records) {
+			const query = compiledQueryFromProjection({
+				sql,
+				parameters: [],
+				columnMetadata: new Map(),
+				resultProjection,
+			});
+			await expect(adapter.execute(query)).rejects.toThrow(
+				/Invalid PostgreSQL result projection/,
+			);
+		}
+		expect(pool.query).not.toHaveBeenCalled();
+		expect(pool.connect).not.toHaveBeenCalled();
+	});
+
 	it('passes through rows unchanged with preserve naming (default)', async () => {
 		const pool = makePool({ rows: [{ user_id: 1, full_name: 'Alice' }] });
 		const adapter = createPgAdapter(pool);
