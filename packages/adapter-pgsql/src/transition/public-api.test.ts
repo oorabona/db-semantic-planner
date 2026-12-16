@@ -447,13 +447,7 @@ describe('public migratePg', () => {
 				return allowEventTriggers();
 			},
 		};
-		const error = new Error('test pool reached');
-		const connect = vi.fn().mockRejectedValue(error);
-		await expect(
-			migratePg({ connect } as unknown as Pool, program, options),
-		).rejects.toBe(error);
-		expect(connect).toHaveBeenCalledOnce();
-		for (const getter of [
+		const getters = [
 			physical,
 			externalIndexes,
 			existingTableIndexes,
@@ -463,8 +457,17 @@ describe('public migratePg', () => {
 			initialize,
 			allowDropColumns,
 			allowEventTriggers,
-		])
-			expect(getter).toHaveBeenCalledOnce();
+		];
+		const error = new Error('test pool reached');
+		const connect = vi.fn(async () => {
+			for (const getter of getters) expect(getter).toHaveBeenCalledOnce();
+			throw error;
+		});
+		await expect(
+			migratePg({ connect } as unknown as Pool, program, options),
+		).rejects.toBe(error);
+		expect(connect).toHaveBeenCalledOnce();
+		for (const getter of getters) expect(getter).toHaveBeenCalledOnce();
 	});
 
 	it('rejects options and program with the wrong argument shape', async () => {
