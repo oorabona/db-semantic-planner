@@ -22,6 +22,31 @@ export type ResultProjection =
 	| { readonly targets: readonly ResultTarget[] }
 	| { readonly branches: readonly ResultProjection[] };
 
+/** A compiler-owned output sequence whose positions need no server expansion. */
+export function fixedResultSlots(
+	projection: ResultProjection,
+): readonly ResultSlot[] | undefined {
+	if ('targets' in projection)
+		return projection.targets.every(
+			(target): target is ResultSlot => !('range' in target),
+		)
+			? projection.targets
+			: undefined;
+	const [left, ...right] = projection.branches.map(fixedResultSlots);
+	if (
+		left === undefined ||
+		!right.every((branch) => branch?.length === left.length)
+	)
+		return undefined;
+	return left.map((target, index) => {
+		const { conversion, ...slot } = target;
+		return conversion === undefined ||
+			right.every((branch) => branch?.[index]?.conversion?.js === conversion.js)
+			? target
+			: slot;
+	});
+}
+
 function statementDigest(sql: string): string {
 	return createHash('sha256').update(sql).digest('hex');
 }

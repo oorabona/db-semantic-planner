@@ -682,6 +682,27 @@ describe('#310 bigint js read type e2e', () => {
 		expect(await chain.all()).toEqual([{ observedAt: WRITTEN_BIGINT }]);
 	});
 
+	it('keeps the merged public key and read type in a recursive wildcard (#1470)', async () => {
+		const adapter = await getTestAdapter();
+		const orm = createOrm({ schema: bigintReadSchema, adapter }).withSchema(
+			SCHEMA,
+		);
+		const chain = orm
+			.recursive('chain', {
+				base: orm.select('readings').columns(['observedAt']).where(eq('id', 1)),
+				// The recursive name is defined by this CTE and is not in the model.
+				step: (orm as any)
+					.select('chain')
+					.columns(['observedAt'])
+					.where(eq('observedAt', 0n)),
+			})
+			.columns(['*']);
+		expect(chain.dump().sql).toBe(
+			`WITH RECURSIVE chain AS (SELECT readings.observed_at FROM ${SCHEMA}.readings WHERE readings.id = $1 UNION ALL SELECT chain.observed_at FROM chain WHERE chain.observed_at = $2) SELECT chain.* FROM chain`,
+		);
+		expect(await chain.all()).toEqual([{ observedAt: 9007199254740993n }]);
+	});
+
 	it('throws when js:number would lose bigint precision', async () => {
 		const adapter = await getTestAdapter();
 		const orm = createOrm({ schema: bigintReadSchema, adapter }).withSchema(

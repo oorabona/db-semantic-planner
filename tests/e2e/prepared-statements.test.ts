@@ -1063,7 +1063,16 @@ describe('adapter prepared statements', () => {
 		);
 	});
 
-	it('rejects a pending named pool query after backend termination without terminating the child process', async () => {
+	it.each(['backend termination', 'binary socket disconnect'] as const)(
+		'rejects a pending named pool query after %s without terminating the child process',
+		checkPendingNamedPoolQuery,
+		60_000,
+	);
+
+	async function checkPendingNamedPoolQuery(
+		failure: 'backend termination' | 'binary socket disconnect',
+	) {
+		const dropSocket = failure === 'binary socket disconnect';
 		const applicationName = `dbsp-prepared-${randomUUID()}`;
 		const readinessMarker = 'ready-for-termination';
 		// Keep all child phases inside this test's explicit 60s Vitest timeout.
@@ -1077,6 +1086,7 @@ describe('adapter prepared statements', () => {
 				env: {
 					...process.env,
 					DBSP_APPLICATION_NAME: applicationName,
+					DBSP_DROP_SOCKET: String(dropSocket),
 				},
 				execArgv: ['--import', 'tsx'],
 				stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
@@ -1199,15 +1209,23 @@ describe('adapter prepared statements', () => {
 				})(),
 			);
 			expect(pid).toBeTypeOf('number');
-			await pool.query('SELECT pg_catalog.pg_terminate_backend($1::int)', [
-				pid,
-			]);
+			if (dropSocket) {
+				child.send('drop socket');
+			} else {
+				await pool.query('SELECT pg_catalog.pg_terminate_backend($1::int)', [
+					pid,
+				]);
+			}
 			const exited = await waitForChildClose(
 				'child close after backend termination',
 			);
 			stdout = stdout.replace(`${readinessMarker}\n`, '');
-			expect(exited).toEqual({ kind: 'exit', code: 0, signal: null });
-			expect(stdout.trim()).toBe('named-query-rejected:57P01');
+			expect(exited, stderr).toEqual({ kind: 'exit', code: 0, signal: null });
+			expect(stdout.trim()).toBe(
+				dropSocket
+					? 'named-query-rejected:unknown\nreplacement:[{"value":7}]'
+					: 'named-query-rejected:57P01',
+			);
 			expect(stderr).not.toMatch(/Unhandled 'error'|unhandled error event/i);
 		} catch (error) {
 			testFailure = error;
@@ -1232,5 +1250,5 @@ describe('adapter prepared statements', () => {
 			throw testFailure;
 		}
 		if (cleanupFailure !== undefined) throw cleanupFailure;
-	}, 60_000);
+	}
 });

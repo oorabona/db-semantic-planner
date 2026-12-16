@@ -11,10 +11,11 @@ import {
 	declaredColumnName,
 	declaredTableName,
 } from './declared-name-resolver.js';
-import type {
-	ResultProjection,
-	ResultSlot,
-	ResultTarget,
+import {
+	fixedResultSlots,
+	type ResultProjection,
+	type ResultSlot,
+	type ResultTarget,
 } from './result-projection.js';
 import { stableJson } from './transition/stable-json.js';
 
@@ -740,7 +741,8 @@ function rangesForResult(
 				? local.get(variable.relname)
 				: undefined;
 		const projection =
-			binding && 'targets' in binding ? binding.targets : undefined;
+			binding &&
+			('targets' in binding ? binding.targets : fixedResultSlots(binding));
 		const declaredTable = target
 			? rootTable
 			: binding ||

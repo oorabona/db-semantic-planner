@@ -31,6 +31,7 @@ import {
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
 import {
 	encodeResultProjection,
+	fixedResultSlots,
 	type ResultProjection,
 	type ResultSlot,
 	type ResultTarget,
@@ -968,26 +969,9 @@ function inspectionTargets(
 ): readonly ResultTarget[] {
 	if (projection === undefined) return [];
 	if ('targets' in projection) return projection.targets;
-	const [left = [], ...right] = projection.branches.map(inspectionTargets);
-	const compatibleWidth =
-		left.every((target) => !('range' in target)) &&
-		right.every(
-			(branch) =>
-				branch.length === left.length &&
-				branch.every((target) => !('range' in target)),
-		);
-	return left.map((target, index) => {
-		if (
-			!('range' in target) &&
-			target.conversion !== undefined &&
-			compatibleWidth &&
-			right.every(
-				(branch) =>
-					(branch[index] as ResultSlot | undefined)?.conversion?.js ===
-					target.conversion?.js,
-			)
-		)
-			return target;
+	const fixed = fixedResultSlots(projection);
+	if (fixed !== undefined) return fixed;
+	return inspectionTargets(projection.branches[0]).map((target) => {
 		if ('range' in target)
 			return { range: target.range.map(({ conversion, ...slot }) => slot) };
 		const { conversion, ...slot } = target;

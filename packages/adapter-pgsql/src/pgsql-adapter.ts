@@ -8110,6 +8110,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			// A binary pool needs access to the chosen physical client's parser.
 			// Prepared-statement replay remains governed by the caller's ownership.
 			const client = await executor.connect();
+			// While checked out, pg rejects the active query and emits a client
+			// error on transport failure. A normal pool.query handles that event.
+			const onTransportError = () => {};
+			client.on('error', onTransportError);
 			let releaseError: Error | boolean | undefined;
 			try {
 				return await submitOnClient(client);
@@ -8117,6 +8121,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				releaseError = error instanceof Error ? error : true;
 				throw error;
 			} finally {
+				client.removeListener('error', onTransportError);
 				client.release(releaseError);
 			}
 		};
