@@ -5,10 +5,14 @@
  */
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { migratePgInternal } from '@dbsp/adapter-pgsql/internal';
+import {
+	generateMigrationSQL,
+	migratePgInternal,
+} from '@dbsp/adapter-pgsql/internal';
 import { ModelIRImpl } from '@dbsp/core';
 import type { ForeignKeyIR, TableIR } from '@dbsp/types';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { runGeneratorPlan } from '../../packages/cli/src/commands/generator-plan.js';
 import {
 	connect,
 	disconnect,
@@ -16,6 +20,15 @@ import {
 import { parsePostgresUrl } from '../../packages/gui/sidecar/profile-resolver.js';
 import { handleSchemaDiff } from '../../packages/gui/sidecar/schema-diff-handler.js';
 import { CliFixtures, executeCli, quoteIdent } from './testkit/cli.js';
+
+vi.mock('@dbsp/adapter-pgsql/internal', async (importOriginal) => {
+	const actual =
+		await importOriginal<typeof import('@dbsp/adapter-pgsql/internal')>();
+	return {
+		...actual,
+		generateMigrationSQL: vi.fn(actual.generateMigrationSQL),
+	};
+});
 
 const fixtures = new CliFixtures('fk_live');
 afterEach(() => fixtures.cleanup());
@@ -346,15 +359,13 @@ describe('live foreign-key facts through the CLI', {
 	it('refuses a named logical FK replacement before generating a plan even when the live name matches', async () => {
 		const prepared = await recordedNotValid();
 		const before = await foreignKeys(prepared);
-		await writeFile(
-			prepared.schemaFile,
-			`
+		const declaration = (onDelete: 'CASCADE' | 'NO ACTION') => `
 import { ref, schema } from '@dbsp/core';
 export default schema({
   fk_parent: { id: { type: 'integer', primaryKey: true } },
   fk_child: {
     id: { type: 'integer', primaryKey: true },
-    parent_id: ref('fk_parent', { name: '${DECLARED}', nullable: true, onDelete: 'CASCADE' }),
+    parent_id: ref('fk_parent', { name: '${DECLARED}', nullable: true, onDelete: '${onDelete}' }),
     other_id: { type: 'integer', nullable: true },
     sibling: { type: 'integer', nullable: true },
   },
@@ -364,8 +375,31 @@ export default schema({
     { columns: ['other_id'], name: 'fk_child_other_id_index' },
   ] },
 });
-`,
-			'utf8',
+`;
+		await writeFile(prepared.schemaFile, declaration('CASCADE'), 'utf8');
+		const render = vi.mocked(generateMigrationSQL);
+		render.mockClear();
+		const planning = {
+			db: prepared.databaseUrl,
+			schema: prepared.schema,
+			dryRun: true,
+		};
+		await expect(
+			runGeneratorPlan({ ...planning, schemaFile: prepared.schemaFile }),
+		).rejects.toThrow(
+			`Named foreign key replacement is not supported on fk_child: "${DECLARED}"`,
+		);
+		expect(render).not.toHaveBeenCalled();
+		const controlPath = join(prepared.directory, 'control.ts');
+		await writeFile(controlPath, declaration('NO ACTION'), 'utf8');
+		await runGeneratorPlan({ ...planning, schemaFile: controlPath });
+		expect(render).toHaveBeenCalledWith(
+			expect.objectContaining({
+				changes: expect.arrayContaining([
+					expect.objectContaining({ kind: 'add_column', column: 'sibling' }),
+				]),
+			}),
+			expect.anything(),
 		);
 		const applied = apply(prepared);
 		expect(applied.status, applied.output).toBe(29);

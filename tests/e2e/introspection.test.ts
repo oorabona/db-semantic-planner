@@ -174,7 +174,10 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			// author_id should be a ref definition (using actual DB column name)
 			const authorIdDef = posts!.author_id;
 			expect(authorIdDef !== undefined && isRef(authorIdDef)).toBe(true);
-			expect(authorIdDef).toMatchObject({ target: 'authors' });
+			expect(authorIdDef).toMatchObject({
+				target: 'authors',
+				options: { name: 'posts_author_id_fkey' },
+			});
 		});
 
 		it('can be used to create an ORM instance', async () => {
