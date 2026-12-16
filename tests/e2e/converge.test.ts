@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto';
 import {
 	appendIntentJournal,
 	comparePgDatabaseSchema as comparePhysicalDatabaseSchema,
-	convergePg as convergePhysicalPg,
 	createPgAdapter,
 	createPgGeneratedManagedStep,
 	createPgPhysicalModel,
@@ -12,19 +11,22 @@ import {
 	generateDDL,
 	generateDownSQL,
 	generateMigrationSQL,
+	type MigratePgOptions,
+	migratePg,
 	PG_LEDGER_SHAPE_VERSION,
 	type PgApplicationStepTx,
 	readPgLedgerAddressChain,
 	reconcilePgTransitionRun,
 	releasePgManagedAddress,
+	withPgTransitionRunLock,
 } from '@dbsp/adapter-pgsql';
 import {
 	appendPgLedgerClaim,
 	comparePgDatabaseSchema,
-	convergePg,
 	executeGeneratorPlan,
 	lockPgJournalRun,
-	PgConvergeRefusalError,
+	migratePgInternal,
+	PgMigrateRefusalError,
 	planPgTransitionRun,
 	provePgIndexDefinition,
 	readStaleIndexCandidates,
@@ -80,7 +82,7 @@ async function applicationCallbackCause(
 		detail: expectedDetail,
 	});
 	const refusal: unknown = await result.catch((error: unknown) => error);
-	expect(refusal).toBeInstanceOf(PgConvergeRefusalError);
+	expect(refusal).toBeInstanceOf(PgMigrateRefusalError);
 	const wrapper = (refusal as Error).cause as Error;
 	expect(wrapper).toBeInstanceOf(Error);
 	expect(wrapper.constructor.name).toBe('PgApplicationStepError');
@@ -324,7 +326,7 @@ function invalidIndexDetail(
 	tableName: string,
 	index: string,
 ): string {
-	return `converge refuses invalid index "${index}" on "${tableName}": it is not valid (indisvalid, indisready or indislive is false); when no CREATE INDEX, REINDEX or DROP INDEX CONCURRENTLY of it is in progress (pg_stat_progress_create_index shows builds and reindexes; a concurrent drop shows as a session waiting in pg_stat_activity, visible in full only to a role allowed to see other sessions, otherwise ask the operator who runs maintenance), fix what made its build fail (duplicate keys for a unique index), run DROP INDEX "${target}"."${index}" (it takes ACCESS EXCLUSIVE on the table), then run converge again, with existingTableIndexes: 'build-in-transaction' when the declared index must be rebuilt`;
+	return `converge refuses invalid index "${index}" on "${tableName}": it is not valid (indisvalid, indisready or indislive is false); when no CREATE INDEX, REINDEX or DROP INDEX CONCURRENTLY of it is in progress (pg_stat_progress_create_index shows builds and reindexes; a concurrent drop shows as a session waiting in pg_stat_activity, visible in full only to a role allowed to see other sessions, otherwise ask the operator who runs maintenance), fix what made its build fail (duplicate keys for a unique index), run DROP INDEX "${target}"."${index}" (it takes ACCESS EXCLUSIVE on the table), then run migratePg with mode: 'apply' and program.existingTableIndexes set to 'build-in-transaction' when the declared index must be rebuilt`;
 }
 
 /** A fresh schema for one index scenario; dropped with the suite. */
@@ -488,7 +490,7 @@ async function prePortSymbols(
 	await pool.query(createSyntheticSql(target));
 	await pool.query(createBodyHashSql(target));
 	await expect(
-		convergePg(pool, model([symbolsTable([synthetic, bodyHash])]), {
+		migratePgInternal(pool, model([symbolsTable([synthetic, bodyHash])]), {
 			schema: target,
 			initialize: 'adopt-existing',
 		}),
@@ -520,7 +522,7 @@ async function adoptedSymbolsWith(
 			await pool.query(
 				`CREATE INDEX ${index.name} ON "${target}".symbols (${index.columns.join(', ')})`,
 			);
-	await convergePg(pool, model([symbolsTable([...indexes])]), {
+	await migratePgInternal(pool, model([symbolsTable([...indexes])]), {
 		schema: target,
 		initialize: 'adopt-existing',
 	});
@@ -554,7 +556,7 @@ async function createdSymbols(
 	const target = await indexSchema();
 	const pool = await getTestPool();
 	await expect(
-		convergePg(pool, model([symbolsTable(indexes)]), {
+		migratePgInternal(pool, model([symbolsTable(indexes)]), {
 			schema: target,
 			initialize: 'pristine',
 		}),
@@ -648,7 +650,7 @@ function rewriteRemovalLedger(target: string, sql: string, params: unknown[]) {
 	return rewriteLedger(target, sql, params, removalPool);
 }
 
-describe('convergePg', () => {
+describe('PostgreSQL schema migration', () => {
 	beforeAll(async () => {
 		await createSchema(schema);
 		await createSchema(typesSchema);
@@ -667,9 +669,15 @@ describe('convergePg', () => {
 		removalUrl = url.toString();
 		removalPool = new pg.Pool({ connectionString: removalUrl });
 		await removalPool.query(`CREATE SCHEMA ${quoteIdent(schema)}`);
-		await convergePhysicalPg(
+		await migratePg(
 			removalPool,
-			createPgPhysicalModel({ mode: 'logical', model: model([]), schema }),
+			{
+				physical: createPgPhysicalModel({
+					mode: 'logical',
+					model: model([]),
+					schema,
+				}),
+			},
 			{
 				initialize: 'pristine',
 			},
@@ -696,6 +704,448 @@ describe('convergePg', () => {
 			}
 		}
 	});
+
+	it('applies a migration program with a cased model, an external index, and a once step (#1432)', async () => {
+		const publicPackage = await import('@dbsp/adapter-pgsql');
+		const internalPackage = await import('@dbsp/adapter-pgsql/internal');
+		expect(publicPackage).not.toHaveProperty('convergePg');
+		expect(publicPackage).not.toHaveProperty('migratePgInternal');
+		expect(internalPackage).not.toHaveProperty('convergePg');
+		expect(publicPackage.PgMigrateRefusalError).toBe(
+			internalPackage.PgMigrateRefusalError,
+		);
+		const pool = await getTestPool();
+		const target = `${schema}_migrate_program`;
+		await createSchema(target);
+		try {
+			const items: TableIR = {
+				name: 'itemRecords',
+				columns: [
+					{ name: 'id', type: 'integer', nullable: false },
+					{ name: 'itemLabel', type: 'text', nullable: false },
+				],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [{ name: 'managed_label', columns: ['itemLabel'] }],
+			};
+			const desired = (tables: readonly TableIR[]) =>
+				createPgPhysicalModel({
+					mode: 'logical',
+					model: model(tables),
+					schema: target,
+					dbCasing: 'snake_case',
+				});
+			const apply = vi.fn(async (tx: PgApplicationStepTx) => {
+				const current = await tx.query('SELECT current_schema() AS schema');
+				expect(current.rows).toEqual([{ schema: target }]);
+				await tx.query('CREATE INDEX external_item ON item_records (id)');
+			});
+			const inheritedSchema = vi.fn(() => 'public');
+			const program = {
+				physical: desired([items]),
+				externalIndexes: [{ table: 'itemRecords', name: 'external_item' }],
+				steps: [
+					{
+						kind: 'once',
+						id: 'create-external-index',
+						digest: 'v1',
+						phase: 'after-generated-ddl',
+						apply,
+					},
+				] as const,
+			};
+			Object.setPrototypeOf(
+				program,
+				Object.defineProperty({}, 'schema', {
+					get: inheritedSchema,
+					enumerable: true,
+				}),
+			);
+			for (const initialize of ['pristine', 'adopt-existing'] as const) {
+				await expect(
+					migratePg(pool, program, { mode: 'check', initialize }),
+				).rejects.toMatchObject({
+					refusal: 'ledger-absent',
+				});
+				expect(await ledgerRowCounts(pool, target)).toEqual(new Map());
+			}
+			await expect(
+				migratePg(pool, program, { initialize: 'pristine' }),
+			).resolves.toMatchObject({ kind: 'applied' });
+			expect(apply).toHaveBeenCalledOnce();
+			expect(inheritedSchema).not.toHaveBeenCalled();
+			const catalogue = () =>
+				pool.query(
+					`SELECT c.relname, c.oid::text AS oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+				 WHERE n.nspname = $1 AND c.relname IN ('item_records', 'external_item', 'managed_label') ORDER BY c.relname`,
+					[target],
+				);
+			const installed = (await catalogue()).rows;
+			expect(installed.map(({ relname }) => relname)).toEqual([
+				'external_item',
+				'item_records',
+				'managed_label',
+			]);
+			await expect(
+				pool.query(
+					`SELECT DISTINCT address_kind, address_name FROM "${target}".dbsp_ledger_event
+				 WHERE address_name IN ('external_item', 'create-external-index')`,
+				),
+			).resolves.toMatchObject({
+				rows: [
+					{
+						address_kind: 'application-step',
+						address_name: 'create-external-index',
+					},
+				],
+			});
+			const recorded = await ledgerRowCounts(pool, target);
+			await expect(
+				migratePg(pool, program, { mode: 'check' }),
+			).resolves.toMatchObject({ kind: 'no-drift' });
+			expect((await catalogue()).rows).toEqual(installed);
+			expect(await ledgerRowCounts(pool, target)).toEqual(recorded);
+			expect(apply).toHaveBeenCalledOnce();
+
+			const expanded = {
+				...program,
+				physical: desired([
+					items,
+					{ ...items, name: 'anotherItem', indexes: [] },
+				]),
+			};
+			const relay = (options: Pick<MigratePgOptions, 'initialize'>) =>
+				migratePg(pool, expanded, options);
+			const check = { mode: 'check', initialize: 'never' } as const;
+			const inheritedCheck = new (class {
+				get mode() {
+					return 'check' as const;
+				}
+			})();
+			const hiddenCheck = Object.defineProperty(
+				{ mode: 'check' as const },
+				'mode',
+				{
+					enumerable: false,
+				},
+			);
+			const addition = () =>
+				pool.query('SELECT to_regclass($1)::text AS relation', [
+					`${target}.another_item`,
+				]);
+			for (const result of [
+				() => relay(check),
+				() => migratePg(pool, expanded, inheritedCheck),
+				() => migratePg(pool, expanded, hiddenCheck),
+			]) {
+				await expect(result()).resolves.toMatchObject({ kind: 'would-apply' });
+				await expect(addition()).resolves.toMatchObject({
+					rows: [{ relation: null }],
+				});
+			}
+			await expect(migratePg(pool, expanded, undefined)).resolves.toMatchObject(
+				{ kind: 'applied' },
+			);
+			await expect(addition()).resolves.toMatchObject({
+				rows: [{ relation: `${target}.another_item` }],
+			});
+			expect(apply).toHaveBeenCalledOnce();
+		} finally {
+			await dropSchema(target);
+		}
+	});
+
+	it('honors inherited external index names and step ownership in a live program (#1357)', async () => {
+		const pool = await getTestPool();
+		const target = `${schema}_migrate_owns`;
+		await createSchema(target);
+		try {
+			const widget: TableIR = {
+				name: 'widget',
+				columns: [
+					{ name: 'id', type: 'integer', nullable: false },
+					{ name: 'note', type: 'text', nullable: true },
+				],
+				primaryKey: 'id',
+				foreignKeys: [],
+				indexes: [],
+			};
+			const desired = (declaration: TableIR) =>
+				createPgPhysicalModel({
+					mode: 'logical',
+					model: model([declaration]),
+					schema: target,
+				});
+			await migratePg(
+				pool,
+				{ physical: desired(widget) },
+				{ initialize: 'pristine' },
+			);
+			await pool.query(
+				`CREATE INDEX "ExternalItem" ON "${target}".widget (id)`,
+			);
+			const externalOid = () =>
+				pool.query('SELECT to_regclass($1)::oid::text AS oid', [
+					`${target}."ExternalItem"`,
+				]);
+			const before = (await externalOid()).rows;
+			expect(before[0]?.oid).not.toBeNull();
+			const tableName = vi
+				.fn()
+				.mockReturnValueOnce('widget')
+				.mockReturnValue('differentWidget');
+			const indexName = vi.fn(() => 'ExternalItem');
+			const externalIndex = new (class {
+				get table() {
+					return tableName();
+				}
+				get name() {
+					return indexName();
+				}
+			})();
+			const apply = vi.fn(async () => {});
+			const step = new (class {
+				readonly kind = 'assert' as const;
+				readonly id = 'own-note-index';
+				readonly digest = 'v1';
+				readonly phase = 'after-generated-ddl' as const;
+				readonly inspect = () => 'unhealthy' as const;
+				readonly apply = apply;
+				get owns() {
+					return { indexes: [{ table: 'widget', name: 'assert_owned_index' }] };
+				}
+			})();
+			await expect(
+				migratePg(
+					pool,
+					{
+						physical: desired({
+							...widget,
+							indexes: [
+								{ name: 'assert_owned_index', columns: ['note', 'id'] },
+							],
+						}),
+						externalIndexes: [externalIndex],
+						steps: [step],
+					},
+					{ mode: 'check' },
+				),
+			).resolves.toMatchObject({
+				kind: 'would-apply',
+				steps: [
+					{ kind: 'application-step', id: 'own-note-index', step: 'assert' },
+				],
+			});
+			expect((await externalOid()).rows).toEqual(before);
+			expect(tableName).toHaveBeenCalledOnce();
+			expect(indexName).toHaveBeenCalledOnce();
+			expect(apply).not.toHaveBeenCalled();
+		} finally {
+			await dropSchema(target);
+		}
+	});
+
+	it('keeps the admitted schema and declaration when the caller edits its copy (#1487)', async () => {
+		const pool = await getTestPool();
+		const target = `${schema}_migrate_first`;
+		const other = `${schema}_migrate_second`;
+		await createSchema(target);
+		await createSchema(other);
+		try {
+			function desired(schema: string, withNote: boolean) {
+				const columns = [
+					{ name: 'id', type: 'integer', nullable: false } as const,
+				];
+				return createPgPhysicalModel({
+					mode: 'logical',
+					schema,
+					model: model([
+						{
+							name: 'widget',
+							columns: withNote
+								? [...columns, { name: 'note', type: 'text', nullable: true }]
+								: columns,
+							primaryKey: 'id',
+							foreignKeys: [],
+							indexes: [],
+						},
+					]),
+				});
+			}
+			const before = desired(target, false);
+			const after = desired(target, true);
+			const otherModel = desired(other, true);
+			await migratePg(pool, { physical: before }, { initialize: 'pristine' });
+			await migratePg(
+				pool,
+				{ physical: otherModel },
+				{ initialize: 'pristine' },
+			);
+			const expected = {
+				kind: 'would-apply',
+				steps: [
+					expect.objectContaining({
+						kind: 'add_column',
+						table: 'widget',
+						column: 'note',
+					}),
+				],
+			};
+			const mutable = { ...after };
+			let connected!: () => void;
+			let resume!: () => void;
+			const reachedConnection = new Promise<void>((resolve) => {
+				connected = resolve;
+			});
+			const continueConnection = new Promise<void>((resolve) => {
+				resume = resolve;
+			});
+			const delayed = {
+				connect: async () => {
+					connected();
+					await continueConnection;
+					return pool.connect();
+				},
+			} as unknown as pg.Pool;
+			const check = migratePg(
+				delayed,
+				{ physical: mutable },
+				{ mode: 'check' },
+			);
+			let collectionWriteFailure: unknown;
+			try {
+				await Promise.race([
+					reachedConnection,
+					check.then(() => {
+						throw new Error('check completed before acquiring its client');
+					}),
+				]);
+				mutable.schema = other;
+				mutable.model = before.model;
+				try {
+					const tables = after.model.tables.valueOf() as Map<string, TableIR>;
+					tables.set('widget', before.model.getTable('widget')!);
+				} catch (error) {
+					collectionWriteFailure = error;
+				}
+			} finally {
+				resume();
+			}
+			await expect(check).resolves.toMatchObject(expected);
+			expect(collectionWriteFailure).toBeInstanceOf(TypeError);
+			const changedByGetter = { ...after };
+			await expect(
+				migratePg(
+					pool,
+					{ physical: changedByGetter },
+					{
+						get mode() {
+							changedByGetter.schema = other;
+							changedByGetter.model = before.model;
+							return 'check' as const;
+						},
+					},
+				),
+			).resolves.toMatchObject(expected);
+			await expect(
+				pool.query(
+					"SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'widget' AND column_name = 'note'",
+					[target],
+				),
+			).resolves.toMatchObject({ rows: [] });
+		} finally {
+			await dropSchema(other);
+			await dropSchema(target);
+		}
+	});
+
+	it.skipIf(
+		['getOrInsert', 'getOrInsertComputed'].some(
+			(name) => typeof Reflect.get(Map.prototype, name) !== 'function',
+		),
+	)(
+		'keeps no-drift when Node 26 Map insertions target an admitted model (#1487)',
+		async () => {
+			const pool = await getTestPool();
+			const target = `${schema}_migrate_native_map`;
+			await createSchema(target);
+			try {
+				const widget: TableIR = {
+					name: 'widget',
+					columns: [{ name: 'id', type: 'integer', nullable: false }],
+					primaryKey: 'id',
+					foreignKeys: [],
+					indexes: [],
+				};
+				const physical = () =>
+					createPgPhysicalModel({
+						mode: 'logical',
+						schema: target,
+						model: model([widget]),
+					});
+				await migratePg(
+					pool,
+					{ physical: physical() },
+					{ initialize: 'pristine' },
+				);
+				for (const name of ['getOrInsert', 'getOrInsertComputed'] as const) {
+					const admitted = physical();
+					let connected!: () => void;
+					let resume!: () => void;
+					const reachedConnection = new Promise<void>((resolve) => {
+						connected = resolve;
+					});
+					const continueConnection = new Promise<void>((resolve) => {
+						resume = resolve;
+					});
+					const delayed = {
+						connect: async () => {
+							connected();
+							await continueConnection;
+							return pool.connect();
+						},
+					} as unknown as pg.Pool;
+					const check = migratePg(
+						delayed,
+						{ physical: admitted },
+						{ mode: 'check' },
+					);
+					let exposed: unknown;
+					let prototypeError: unknown;
+					try {
+						await reachedConnection;
+						const view = admitted.model.tables;
+						const native = Reflect.get(Map.prototype, name) as (
+							...args: unknown[]
+						) => unknown;
+						const args =
+							name === 'getOrInsert'
+								? ['intruder', { ...widget, name: 'intruder' }]
+								: ['intruder', () => ({ ...widget, name: 'intruder' })];
+						exposed = Reflect.get(view, name);
+						try {
+							if (typeof exposed === 'function')
+								Reflect.apply(exposed, view, args);
+						} catch {
+							// The facade may refuse a method even if a future runtime supplies it.
+						}
+						try {
+							Reflect.apply(native, view, args);
+						} catch (error) {
+							prototypeError = error;
+						}
+					} finally {
+						resume();
+					}
+					await expect(check).resolves.toEqual({ kind: 'no-drift' });
+					expect(exposed).toBeUndefined();
+					expect(prototypeError).toBeInstanceOf(TypeError);
+				}
+			} finally {
+				await dropSchema(target);
+			}
+		},
+	);
 
 	describe('opted-in column removal', () => {
 		const physical = (tables: readonly TableIR[], target = schema) =>
@@ -727,10 +1177,13 @@ describe('convergePg', () => {
 			await pool.query(
 				`CREATE TABLE "${schema}"."${unmanaged}" (id integer primary key, nickname text)`,
 			);
-			await convergePhysicalPg(
-				pool,
-				physical([table(added, false), table(replaced), table(recreated)]),
-			);
+			await migratePg(pool, {
+				physical: physical([
+					table(added, false),
+					table(replaced),
+					table(recreated),
+				]),
+			});
 			await pool.query(`
 				ALTER TABLE "${schema}"."${added}" ADD COLUMN nickname text;
 				ALTER TABLE "${schema}"."${replaced}" DROP COLUMN nickname, ADD COLUMN nickname text;
@@ -748,13 +1201,17 @@ describe('convergePg', () => {
 				);
 				const desired = physical([table(name, false)]);
 				await expect(
-					convergePhysicalPg(pool, desired, { ...grant(name), mode: 'check' }),
+					migratePg(
+						pool,
+						{ physical: desired },
+						{ ...grant(name), mode: 'check' },
+					),
 				).rejects.toMatchObject({
 					refusal: code,
 					detail: expect.stringContaining(name),
 				});
 				await expect(
-					convergePhysicalPg(pool, desired, grant(name)),
+					migratePg(pool, { physical: desired }, grant(name)),
 				).rejects.toMatchObject({ refusal: code });
 				expect(
 					(await pool.query(`SELECT * FROM "${schema}"."${name}"`)).rows,
@@ -795,7 +1252,10 @@ describe('convergePg', () => {
 				const index = `${name}_external`;
 				await pool.query(`CREATE INDEX "${index}" ON ${relation}(other)`);
 				const masks = { externalIndexes: [{ table: name, name: index }] };
-				await convergePhysicalPg(pool, old, masks);
+				await migratePg(pool, {
+					physical: old,
+					externalIndexes: masks.externalIndexes,
+				});
 				await pool.query(
 					`INSERT INTO ${relation}(id, nickname, other) VALUES (1, 'source', 'other')`,
 				);
@@ -824,7 +1284,7 @@ describe('convergePg', () => {
 				const expected = {
 					refusal: 'unmanaged-object',
 					detail: expect.stringContaining(
-						`converge refuses drop_column ${name}.nickname: the table observation ${reason}. Verify the old declaration and values, release the table, mark only it adopt: true, then use convergePg(pool, oldPhysical, { ...oldOptions, requireAdoptionController: true, initialize: 'never', mode: 'apply' })`,
+						`converge refuses drop_column ${name}.nickname: the table observation ${reason}. Verify the old declaration and values, release the table, mark only it adopt: true, then use migratePg(pool, { ...oldProgram, physical: oldPhysical, requireAdoptionController: true }, { ...oldOptions, initialize: 'never', mode: 'apply' })`,
 					),
 				};
 				const legacyChain = await readPgLedgerAddressChain(
@@ -834,11 +1294,11 @@ describe('convergePg', () => {
 				);
 				if (permute) {
 					await expect(
-						convergePhysicalPg(pool, target, {
-							...masks,
-							...grant(name),
-							mode: 'check',
-						}),
+						migratePg(
+							pool,
+							{ physical: target, externalIndexes: masks.externalIndexes },
+							{ ...grant(name), mode: 'check' },
+						),
 					).rejects.toMatchObject(expected);
 					await pool.query(`
 						ALTER TABLE ${relation} RENAME COLUMN nickname TO intermediate;
@@ -846,14 +1306,18 @@ describe('convergePg', () => {
 						ALTER TABLE ${relation} RENAME COLUMN intermediate TO other`);
 				}
 				await expect(
-					convergePhysicalPg(pool, target, {
-						...masks,
-						...grant(name),
-						mode: 'check',
-					}),
+					migratePg(
+						pool,
+						{ physical: target, externalIndexes: masks.externalIndexes },
+						{ ...grant(name), mode: 'check' },
+					),
 				).rejects.toMatchObject(expected);
 				await expect(
-					convergePhysicalPg(pool, target, { ...masks, ...grant(name) }),
+					migratePg(
+						pool,
+						{ physical: target, externalIndexes: masks.externalIndexes },
+						{ ...grant(name) },
+					),
 				).rejects.toMatchObject(expected);
 				expect(
 					(await pool.query(`SELECT id, nickname, other FROM ${relation}`))
@@ -877,17 +1341,30 @@ describe('convergePg', () => {
 					}),
 				).resolves.toStrictEqual({ outcome: 'released' });
 				const recovery = { ...masks, requireAdoptionController: true } as const;
-				const recoveryCheck = await convergePhysicalPg(pool, old, {
-					...recovery,
-					mode: 'check',
-				});
+				const recoveryCheck = await migratePg(
+					pool,
+					{
+						physical: old,
+						requireAdoptionController: recovery.requireAdoptionController,
+						externalIndexes: recovery.externalIndexes,
+					},
+					{ mode: 'check', initialize: 'never' },
+				);
 				expect(recoveryCheck).toMatchObject({
 					kind: 'would-apply',
 					steps: [{ kind: 'adopt_table', address: { name } }],
 				});
 				expect(recoveryCheck).not.toHaveProperty('ledgerMaintenance');
 				await expect(
-					convergePhysicalPg(pool, old, recovery),
+					migratePg(
+						pool,
+						{
+							physical: old,
+							requireAdoptionController: recovery.requireAdoptionController,
+							externalIndexes: recovery.externalIndexes,
+						},
+						{ initialize: 'never' },
+					),
 				).resolves.toStrictEqual({
 					kind: 'applied',
 					applied: ['adopt_table'],
@@ -909,7 +1386,11 @@ describe('convergePg', () => {
 					(await pool.query(`SELECT nickname FROM ${relation}`)).rows,
 				).toStrictEqual([{ nickname: 'source' }]);
 				await expect(
-					convergePhysicalPg(pool, target, { ...masks, ...grant(name) }),
+					migratePg(
+						pool,
+						{ physical: target, externalIndexes: masks.externalIndexes },
+						{ ...grant(name) },
+					),
 				).resolves.toStrictEqual({
 					kind: 'applied',
 					applied: ['drop_column'],
@@ -966,7 +1447,7 @@ describe('convergePg', () => {
 				],
 			] as const) {
 				await expect(
-					convergePhysicalPg(pool, desired, { allowDropColumns } as never),
+					migratePg(pool, { physical: desired }, { allowDropColumns } as never),
 				).rejects.toMatchObject({
 					refusal: 'invalid-options',
 					detail,
@@ -974,12 +1455,16 @@ describe('convergePg', () => {
 				expect(connect).not.toHaveBeenCalled();
 			}
 			await expect(
-				convergePhysicalPg(pool, desired, {
-					allowDropColumns: [
-						...grant(name).allowDropColumns,
-						...grant('late_drop_other').allowDropColumns,
-					],
-				}),
+				migratePg(
+					pool,
+					{ physical: desired },
+					{
+						allowDropColumns: [
+							...grant(name).allowDropColumns,
+							...grant('late_drop_other').allowDropColumns,
+						],
+					},
+				),
 			).rejects.toThrow('test connection boundary');
 			expect(connect).toHaveBeenCalledOnce();
 		});
@@ -1007,13 +1492,24 @@ describe('convergePg', () => {
 					{ value: 'adopt-existing' },
 				),
 			]) {
-				await expect(
-					convergePhysicalPg(pool, desired, invalid as never),
-				).rejects.toMatchObject({
-					refusal: 'invalid-options',
-					detail:
-						"converge requireAdoptionController must be true and requires initialize: 'never'",
-				});
+				for (const mode of ['check', 'apply'] as const) {
+					await expect(
+						migratePg(
+							pool,
+							{
+								physical: desired,
+								requireAdoptionController: invalid.requireAdoptionController,
+							} as never,
+							Object.defineProperty({ mode }, 'initialize', {
+								value: invalid.initialize,
+							}),
+						),
+					).rejects.toMatchObject({
+						refusal: 'invalid-options',
+						detail:
+							"converge requireAdoptionController must be true and requires initialize: 'never'",
+					});
+				}
 			}
 			expect(connect).not.toHaveBeenCalled();
 		});
@@ -1023,10 +1519,9 @@ describe('convergePg', () => {
 			const name = 'late_drop_unlisted';
 			const old = table(name);
 			const extra = { name: 'other', type: 'string', nullable: true } as const;
-			await convergePhysicalPg(
-				pool,
-				physical([{ ...old, columns: [...old.columns, extra] }]),
-			);
+			await migratePg(pool, {
+				physical: physical([{ ...old, columns: [...old.columns, extra] }]),
+			});
 			await pool.query(
 				`INSERT INTO "${schema}"."${name}" VALUES (1, 'source', 'other')`,
 			);
@@ -1054,11 +1549,14 @@ describe('convergePg', () => {
 						: 'converge refuses change drop_column, drop_column';
 				for (const mode of ['check', 'apply'] as const) {
 					await expect(
-						convergePhysicalPg(pool, target, {
-							...options,
-							steps,
-							mode,
-						} as never),
+						migratePg(
+							pool,
+							{ physical: target, steps },
+							{
+								...options,
+								mode,
+							},
+						),
 					).rejects.toMatchObject({
 						refusal: 'unsupported-change',
 						detail,
@@ -1094,7 +1592,7 @@ describe('convergePg', () => {
 				const pool = removalPool;
 				const name = `late_drop_dep_${kind}`;
 				const relation = `"${schema}"."${name}"`;
-				await convergePhysicalPg(pool, physical([table(name)]));
+				await migratePg(pool, { physical: physical([table(name)]) });
 				await pool.query(`INSERT INTO ${relation} VALUES (1, 'original')`);
 				await pool.query(
 					ddl
@@ -1123,10 +1621,18 @@ describe('convergePg', () => {
 					detail: expect.stringContaining(`late_drop_${kind}_dependency`),
 				};
 				await expect(
-					convergePhysicalPg(pool, desired, { ...options, mode: 'check' }),
+					migratePg(
+						pool,
+						{ physical: desired, steps: options.steps },
+						{ allowDropColumns: options.allowDropColumns, mode: 'check' },
+					),
 				).rejects.toMatchObject(refused);
 				await expect(
-					convergePhysicalPg(pool, desired, options),
+					migratePg(
+						pool,
+						{ physical: desired, steps: options.steps },
+						{ allowDropColumns: options.allowDropColumns },
+					),
 				).rejects.toMatchObject(refused);
 				expect(apply).not.toHaveBeenCalled();
 				expect(
@@ -1181,12 +1687,11 @@ describe('convergePg', () => {
 				await pool.query(
 					`CREATE TABLE ${relation} (id integer primary key, ${ddl})`,
 				);
-				await convergePhysicalPg(
-					pool,
-					physical([
+				await migratePg(pool, {
+					physical: physical([
 						{ ...kept, columns: [...kept.columns, ...originals], adopt: true },
 					]),
-				);
+				});
 				await pool.query(
 					kind === 'target'
 						? `INSERT INTO ${relation}(id) VALUES (1)`
@@ -1217,10 +1722,18 @@ describe('convergePg', () => {
 					] as const,
 				};
 				await expect(
-					convergePhysicalPg(pool, target, { ...options, mode: 'check' }),
+					migratePg(
+						pool,
+						{ physical: target, steps: options.steps },
+						{ allowDropColumns: options.allowDropColumns, mode: 'check' },
+					),
 				).rejects.toMatchObject(blocked);
 				await expect(
-					convergePhysicalPg(pool, target, options),
+					migratePg(
+						pool,
+						{ physical: target, steps: options.steps },
+						{ allowDropColumns: options.allowDropColumns },
+					),
 				).rejects.toMatchObject(blocked);
 				expect(apply).not.toHaveBeenCalled();
 				expect(
@@ -1241,7 +1754,7 @@ describe('convergePg', () => {
 				const relation = `"${schema}"."${name}"`;
 				const event = `"${schema}_late_event"`;
 				const desired = physical([table(name, false)]);
-				await convergePhysicalPg(pool, physical([table(name)]));
+				await migratePg(pool, { physical: physical([table(name)]) });
 				await pool.query(`INSERT INTO ${relation} VALUES (1, 'source')`);
 				const log: string[] = [];
 				let seamReached = false;
@@ -1278,7 +1791,7 @@ describe('convergePg', () => {
 								? `${schema}_late_event`
 								: 'injected unavailable dependency catalogue';
 					await expect(
-						convergePhysicalPg(watched, desired, grant(name)),
+						migratePg(watched, { physical: desired }, grant(name)),
 					).rejects.toMatchObject({
 						refusal: 'execution-refused',
 						detail: expect.stringContaining(detail),
@@ -1310,9 +1823,8 @@ describe('convergePg', () => {
 			const name = 'late_drop_local_metadata';
 			const relation = `"${schema}"."${name}"`;
 			const old = table(name, false);
-			await convergePhysicalPg(
-				pool,
-				physical([
+			await migratePg(pool, {
+				physical: physical([
 					{
 						...old,
 						columns: [
@@ -1326,7 +1838,7 @@ describe('convergePg', () => {
 						],
 					},
 				]),
-			);
+			});
 			await pool.query(`
 				INSERT INTO ${relation} (id) VALUES (1);
 				COMMENT ON COLUMN ${relation}.nickname IS 'local attribute';
@@ -1334,13 +1846,17 @@ describe('convergePg', () => {
 				ANALYZE ${relation}`);
 			const desired = physical([old]);
 			await expect(
-				convergePhysicalPg(pool, desired, { ...grant(name), mode: 'check' }),
+				migratePg(
+					pool,
+					{ physical: desired },
+					{ ...grant(name), mode: 'check' },
+				),
 			).resolves.toMatchObject({
 				kind: 'would-apply',
 				steps: [{ kind: 'drop_column', column: 'nickname' }],
 			});
 			await expect(
-				convergePhysicalPg(pool, desired, grant(name)),
+				migratePg(pool, { physical: desired }, grant(name)),
 			).resolves.toStrictEqual({ kind: 'applied', applied: ['drop_column'] });
 			expect(
 				(await pool.query(`SELECT * FROM ${relation}`)).rows,
@@ -1359,7 +1875,7 @@ describe('convergePg', () => {
 					kind === 'managed'
 						? { ...table(name), indexes: [indexDefinition] }
 						: table(name);
-				await convergePhysicalPg(pool, physical([old]));
+				await migratePg(pool, { physical: physical([old]) });
 				if (kind === 'external')
 					await pool.query(`CREATE INDEX "${index}" ON ${relation} (nickname)`);
 				const options =
@@ -1371,13 +1887,31 @@ describe('convergePg', () => {
 						: grant(name);
 				const desired = physical([table(name, false)]);
 				await expect(
-					convergePhysicalPg(pool, desired, { ...options, mode: 'check' }),
+					migratePg(
+						pool,
+						{
+							physical: desired,
+							...('externalIndexes' in options
+								? { externalIndexes: options.externalIndexes }
+								: {}),
+						},
+						{ allowDropColumns: options.allowDropColumns, mode: 'check' },
+					),
 				).rejects.toMatchObject({
 					refusal: 'unsupported-change',
 					detail: expect.stringContaining(index),
 				});
 				await expect(
-					convergePhysicalPg(pool, desired, options),
+					migratePg(
+						pool,
+						{
+							physical: desired,
+							...('externalIndexes' in options
+								? { externalIndexes: options.externalIndexes }
+								: {}),
+						},
+						{ allowDropColumns: options.allowDropColumns },
+					),
 				).rejects.toMatchObject({
 					refusal: 'unsupported-change',
 					detail: expect.stringContaining(index),
@@ -1402,7 +1936,7 @@ describe('convergePg', () => {
 				indexes: [],
 				foreignKeys: [],
 			};
-			await convergePhysicalPg(pool, physical([current]));
+			await migratePg(pool, { physical: physical([current]) });
 			await pool.query(`INSERT INTO ${relation} VALUES (47)`);
 			const target = physical([{ ...current, columns: [] }]);
 			const options = grant(name, 'source');
@@ -1411,10 +1945,10 @@ describe('convergePg', () => {
 				detail: `converge refuses drop_column ${name}.source: the target model would leave a zero-column table`,
 			};
 			await expect(
-				convergePhysicalPg(pool, target, { ...options, mode: 'check' }),
+				migratePg(pool, { physical: target }, { ...options, mode: 'check' }),
 			).rejects.toMatchObject(refuses);
 			await expect(
-				convergePhysicalPg(pool, target, options),
+				migratePg(pool, { physical: target }, options),
 			).rejects.toMatchObject(refuses);
 			const withReplacement = physical([
 				{
@@ -1438,7 +1972,11 @@ describe('convergePg', () => {
 				] as const,
 			};
 			await expect(
-				convergePhysicalPg(pool, withReplacement, lateOptions),
+				migratePg(
+					pool,
+					{ physical: withReplacement, steps: lateOptions.steps },
+					{ allowDropColumns: lateOptions.allowDropColumns },
+				),
 			).resolves.toStrictEqual({
 				kind: 'partially-applied',
 				completedStepKeys: ['converge:0'],
@@ -1462,7 +2000,7 @@ describe('convergePg', () => {
 			}, log);
 			try {
 				await expect(
-					convergePhysicalPg(watched, desired, grant(name)),
+					migratePg(watched, { physical: desired }, grant(name)),
 				).rejects.toMatchObject({
 					refusal: 'execution-refused',
 					detail: `converge refuses drop_column ${name}.nickname: injected unavailable catalogue evidence`,
@@ -1474,14 +2012,22 @@ describe('convergePg', () => {
 							sql.startsWith(`CREATE TABLE "${schema}"."${name}"`),
 					),
 				).toBe(false);
-				const withoutGrant = await convergePhysicalPg(pool, desired, {
-					mode: 'check',
-				});
+				const withoutGrant = await migratePg(
+					pool,
+					{ physical: desired },
+					{
+						mode: 'check',
+					},
+				);
 				await expect(
-					convergePhysicalPg(pool, desired, { ...grant(name), mode: 'check' }),
+					migratePg(
+						pool,
+						{ physical: desired },
+						{ ...grant(name), mode: 'check' },
+					),
 				).resolves.toStrictEqual(withoutGrant);
 				await expect(
-					convergePhysicalPg(pool, desired, grant(name)),
+					migratePg(pool, { physical: desired }, grant(name)),
 				).resolves.toStrictEqual({
 					kind: 'applied',
 					applied: ['create_table'],
@@ -1511,7 +2057,7 @@ describe('convergePg', () => {
 			});
 			try {
 				await expect(
-					convergePhysicalPg(watched, desired, grant(name)),
+					migratePg(watched, { physical: desired }, grant(name)),
 				).resolves.toStrictEqual({
 					kind: 'applied',
 					applied: ['create_table', 'create_table'],
@@ -1524,18 +2070,19 @@ describe('convergePg', () => {
 					controller: `${schema}_Quoted`,
 				});
 				await expect(
-					convergePhysicalPg(watched, desired, {
-						mode: 'check',
-						requireAdoptionController: true,
-					}),
+					migratePg(
+						watched,
+						{ physical: desired, requireAdoptionController: true },
+						{ mode: 'check' },
+					),
 				).resolves.toStrictEqual({ kind: 'no-drift' });
 				await pool.query(
 					`INSERT INTO "${schema}"."${live}" VALUES (1, 'source')`,
 				);
 				await expect(
-					convergePhysicalPg(
+					migratePg(
 						watched,
-						physical([table(live, false)]),
+						{ physical: physical([table(live, false)]) },
 						grant(live),
 					),
 				).rejects.toMatchObject({
@@ -1556,7 +2103,7 @@ describe('convergePg', () => {
 		it('refuses unavailable controller evidence before backfill', async () => {
 			const pool = removalPool;
 			const name = 'late_drop_controller_unavailable';
-			await convergePhysicalPg(pool, physical([table(name)]));
+			await migratePg(pool, { physical: physical([table(name)]) });
 			const desired = physical([table(name, false)]);
 			const log: string[] = [];
 			const watched = watchRemovalPool(async (sql) => {
@@ -1587,10 +2134,18 @@ describe('convergePg', () => {
 					] as const,
 				};
 				await expect(
-					convergePhysicalPg(watched, desired, { ...options, mode: 'check' }),
+					migratePg(
+						watched,
+						{ physical: desired, steps: options.steps },
+						{ allowDropColumns: options.allowDropColumns, mode: 'check' },
+					),
 				).rejects.toMatchObject(refused);
 				await expect(
-					convergePhysicalPg(watched, desired, options),
+					migratePg(
+						watched,
+						{ physical: desired, steps: options.steps },
+						{ allowDropColumns: options.allowDropColumns },
+					),
 				).rejects.toMatchObject(refused);
 				expect(apply).not.toHaveBeenCalled();
 				expect(log.some((sql) => sql.includes(' DROP COLUMN '))).toBe(false);
@@ -1606,7 +2161,7 @@ describe('convergePg', () => {
 			const event = `"${schema}_drop_guard"`;
 			const rewriteEvent = `"${schema}_rewrite_guard"`;
 			const desired = physical([table(name, false)]);
-			await convergePhysicalPg(pool, physical([table(name)]));
+			await migratePg(pool, { physical: physical([table(name)]) });
 			await pool.query(`
 				INSERT INTO ${relation} VALUES (1, 'source');
 				CREATE FUNCTION "${schema}".drop_event_guard() RETURNS event_trigger
@@ -1623,13 +2178,17 @@ describe('convergePg', () => {
 					await pool.query(`CREATE EVENT TRIGGER ${event} ON ${point} WHEN TAG IN ('ALTER TABLE')
 						EXECUTE FUNCTION "${schema}".drop_event_guard()`);
 					await expect(
-						convergePhysicalPg(pool, desired, {
-							...grant(name),
-							mode: 'check',
-						}),
+						migratePg(
+							pool,
+							{ physical: desired },
+							{
+								...grant(name),
+								mode: 'check',
+							},
+						),
 					).rejects.toMatchObject(refused);
 					await expect(
-						convergePhysicalPg(pool, desired, grant(name)),
+						migratePg(pool, { physical: desired }, grant(name)),
 					).rejects.toMatchObject(refused);
 					await pool.query(`DROP EVENT TRIGGER ${event}`);
 				}
@@ -1641,7 +2200,7 @@ describe('convergePg', () => {
 					CREATE EVENT TRIGGER ${rewriteEvent}
 					ON table_rewrite WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION "${schema}".drop_event_guard()`);
 				await expect(
-					convergePhysicalPg(pool, desired, grant(name)),
+					migratePg(pool, { physical: desired }, grant(name)),
 				).resolves.toStrictEqual({ kind: 'applied', applied: ['drop_column'] });
 			} finally {
 				await pool.query(
@@ -1659,7 +2218,7 @@ describe('convergePg', () => {
 				const audit = 'public.named_drop_event_log';
 				const handler = 'public.record_named_drop_event()';
 				const desired = physical([table(name, false)]);
-				await convergePhysicalPg(pool, physical([table(name)]));
+				await migratePg(pool, { physical: physical([table(name)]) });
 				await pool.query(`
 					INSERT INTO ${relation} VALUES (1, 'source');
 					CREATE TABLE ${audit} (name text);
@@ -1702,14 +2261,18 @@ describe('convergePg', () => {
 						try {
 							await latin1ClientPool.query("SET client_encoding TO 'LATIN1'");
 							await expect(
-								convergePhysicalPg(latin1ClientPool, desired, {
-									...options,
-									mode: 'check',
-								}),
+								migratePg(
+									latin1ClientPool,
+									{ physical: desired },
+									{
+										...options,
+										mode: 'check',
+									},
+								),
 							).rejects.toMatchObject(expected);
 							await latin1ClientPool.query("SET client_encoding TO 'LATIN1'");
 							await expect(
-								convergePhysicalPg(latin1ClientPool, desired, options),
+								migratePg(latin1ClientPool, { physical: desired }, options),
 							).rejects.toMatchObject(expected);
 						} finally {
 							await latin1ClientPool.end();
@@ -1722,7 +2285,11 @@ describe('convergePg', () => {
 						).toStrictEqual([]);
 					} else {
 						await expect(
-							convergePhysicalPg(pool, desired, { ...options, mode: 'check' }),
+							migratePg(
+								pool,
+								{ physical: desired },
+								{ ...options, mode: 'check' },
+							),
 						).resolves.toMatchObject({
 							kind: 'would-apply',
 							steps: [{ kind: 'drop_column', table: name, column: 'nickname' }],
@@ -1731,7 +2298,7 @@ describe('convergePg', () => {
 							(await pool.query(`SELECT * FROM ${audit}`)).rows,
 						).toStrictEqual([]);
 						await expect(
-							convergePhysicalPg(pool, desired, options),
+							migratePg(pool, { physical: desired }, options),
 						).resolves.toStrictEqual({
 							kind: 'applied',
 							applied: ['drop_column'],
@@ -1773,9 +2340,13 @@ describe('convergePg', () => {
 			const relation = `"${schema}"."${name}"`;
 			try {
 				await pool.query(`CREATE SCHEMA "${schema}"`);
-				await convergePhysicalPg(pool, physical([table(name)]), {
-					initialize: 'pristine',
-				});
+				await migratePg(
+					pool,
+					{ physical: physical([table(name)]) },
+					{
+						initialize: 'pristine',
+					},
+				);
 				await pool.query(`
 					INSERT INTO ${relation} VALUES (1, 'source');
 					CREATE FUNCTION public.latin1_drop_event() RETURNS event_trigger
@@ -1789,13 +2360,13 @@ describe('convergePg', () => {
 					allowEventTriggers: ['événement', 'absent_🚀'],
 				};
 				await expect(
-					convergePhysicalPg(pool, desired, { ...options, mode: 'check' }),
+					migratePg(pool, { physical: desired }, { ...options, mode: 'check' }),
 				).resolves.toMatchObject({
 					kind: 'would-apply',
 					steps: [{ kind: 'drop_column', table: name, column: 'nickname' }],
 				});
 				await expect(
-					convergePhysicalPg(pool, desired, options),
+					migratePg(pool, { physical: desired }, options),
 				).resolves.toStrictEqual({ kind: 'applied', applied: ['drop_column'] });
 				expect(
 					(await pool.query(`SELECT * FROM ${relation}`)).rows,
@@ -1811,7 +2382,7 @@ describe('convergePg', () => {
 			const name = 'late_drop_new_event';
 			const relation = `"${schema}"."${name}"`;
 			const desired = physical([table(name, false)]);
-			await convergePhysicalPg(pool, physical([table(name)]));
+			await migratePg(pool, { physical: physical([table(name)]) });
 			await pool.query(`
 				INSERT INTO ${relation} VALUES (1, 'source');
 				CREATE FUNCTION public.late_drop_event() RETURNS event_trigger
@@ -1832,10 +2403,14 @@ describe('convergePg', () => {
 			}, log);
 			try {
 				await expect(
-					convergePhysicalPg(watched, desired, {
-						...grant(name),
-						allowEventTriggers: ['named_existing_event'],
-					}),
+					migratePg(
+						watched,
+						{ physical: desired },
+						{
+							...grant(name),
+							allowEventTriggers: ['named_existing_event'],
+						},
+					),
 				).rejects.toMatchObject({
 					refusal: 'execution-refused',
 					detail: `drop_column ${name}.nickname: converge refuses drop_column ${name}.nickname: event trigger unlisted_late_event can run for the drop`,
@@ -1881,7 +2456,7 @@ describe('convergePg', () => {
 					],
 				] as const) {
 					await expect(
-						convergePhysicalPg(pool, desired, {
+						migratePg(pool, { physical: desired }, {
 							mode,
 							allowEventTriggers,
 						} as never),
@@ -1897,7 +2472,7 @@ describe('convergePg', () => {
 			const relation = `"${schema}"."${name}"`;
 			const type = `"${schema}".late_drop_typed_relation`;
 			const desired = physical([table(name, false)]);
-			await convergePhysicalPg(pool, physical([table(name)]));
+			await migratePg(pool, { physical: physical([table(name)]) });
 			await pool.query(`INSERT INTO ${relation} VALUES (1, 'original');
 				ALTER TABLE ${relation} ALTER COLUMN nickname TYPE text;
 				CREATE TYPE ${type} AS (id integer, nickname text);
@@ -1907,10 +2482,14 @@ describe('convergePg', () => {
 				detail: expect.stringContaining('standalone'),
 			};
 			await expect(
-				convergePhysicalPg(pool, desired, { ...grant(name), mode: 'check' }),
+				migratePg(
+					pool,
+					{ physical: desired },
+					{ ...grant(name), mode: 'check' },
+				),
 			).rejects.toMatchObject(refuse);
 			await expect(
-				convergePhysicalPg(pool, desired, grant(name)),
+				migratePg(pool, { physical: desired }, grant(name)),
 			).rejects.toMatchObject(refuse);
 			expect(
 				(await pool.query(`SELECT * FROM ${relation}`)).rows,
@@ -1921,7 +2500,7 @@ describe('convergePg', () => {
 			const pool = removalPool;
 			const name = 'late_drop_index_race';
 			const relation = `"${schema}"."${name}"`;
-			await convergePhysicalPg(pool, physical([table(name)]));
+			await migratePg(pool, { physical: physical([table(name)]) });
 			await pool.query(`INSERT INTO ${relation} VALUES (1, 'original')`);
 			const log: string[] = [];
 			let added = false;
@@ -1939,9 +2518,9 @@ describe('convergePg', () => {
 			}, log);
 			try {
 				await expect(
-					convergePhysicalPg(
+					migratePg(
 						watched,
-						physical([table(name, false)]),
+						{ physical: physical([table(name, false)]) },
 						grant(name),
 					),
 				).rejects.toMatchObject({
@@ -1977,7 +2556,7 @@ describe('convergePg', () => {
 				const pool = removalPool;
 				const name = `late_drop_${fault.replace('-', '_')}`;
 				const relation = `"${schema}"."${name}"`;
-				await convergePhysicalPg(pool, physical([table(name)]));
+				await migratePg(pool, { physical: physical([table(name)]) });
 				await pool.query(`INSERT INTO ${relation} VALUES (1, 'original')`);
 				const parent = await tableAddress(pool, name);
 				const column = {
@@ -2011,9 +2590,9 @@ describe('convergePg', () => {
 				});
 				try {
 					await expect(
-						convergePhysicalPg(
+						migratePg(
 							watched,
-							physical([table(name, false)]),
+							{ physical: physical([table(name, false)]) },
 							grant(name),
 						),
 					).rejects.toMatchObject({
@@ -2032,9 +2611,9 @@ describe('convergePg', () => {
 						await readPgLedgerAddressChain(pool, ledgerHome, column),
 					).toStrictEqual(before);
 					await expect(
-						convergePhysicalPg(
+						migratePg(
 							pool,
-							physical([table(name, false)]),
+							{ physical: physical([table(name, false)]) },
 							grant(name),
 						),
 					).resolves.toStrictEqual({
@@ -2064,7 +2643,7 @@ describe('convergePg', () => {
 				});
 			const name = 'late_drop_pending_permissions';
 			const desired = physical([table(name, false)]);
-			await convergePhysicalPg(pool, physical([table(name)]));
+			await migratePg(pool, { physical: physical([table(name)]) });
 			for (const [initial, replacement, expected] of [
 				['excluded', 'nickname', 'unsupported-change'],
 				['nickname', 'excluded', 'drop_column'],
@@ -2073,10 +2652,14 @@ describe('convergePg', () => {
 				const delayed = mutateBeforeConnectionReturns(() => {
 					options.allowDropColumns[0]!.column = replacement;
 				});
-				const checked = convergePhysicalPg(delayed, desired, {
-					...options,
-					mode: 'check',
-				});
+				const checked = migratePg(
+					delayed,
+					{ physical: desired },
+					{
+						...options,
+						mode: 'check',
+					},
+				);
 				if (expected === 'unsupported-change')
 					await expect(checked).rejects.toMatchObject({ refusal: expected });
 				else
@@ -2087,9 +2670,8 @@ describe('convergePg', () => {
 			}
 			const two = 'late_drop_pending_append';
 			const initial = table(two);
-			await convergePhysicalPg(
-				pool,
-				physical([
+			await migratePg(pool, {
+				physical: physical([
 					{
 						...initial,
 						columns: [
@@ -2098,16 +2680,20 @@ describe('convergePg', () => {
 						],
 					},
 				]),
-			);
+			});
 			const single = grant(two);
 			const appended = mutateBeforeConnectionReturns(() => {
 				single.allowDropColumns.push({ table: two, column: 'other' });
 			});
 			await expect(
-				convergePhysicalPg(appended, physical([table(two, false)]), {
-					...single,
-					mode: 'check',
-				}),
+				migratePg(
+					appended,
+					{ physical: physical([table(two, false)]) },
+					{
+						...single,
+						mode: 'check',
+					},
+				),
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				changes: [{ kind: 'drop_column', table: two, column: 'other' }],
@@ -2117,24 +2703,27 @@ describe('convergePg', () => {
 		it('does not inspect an assertion in a drop-only preview', async () => {
 			const pool = removalPool;
 			const name = 'late_drop_assert_check';
-			await convergePhysicalPg(pool, physical([table(name)]));
+			await migratePg(pool, { physical: physical([table(name)]) });
 			const inspect = vi.fn(async () => 'unhealthy' as const);
 			const apply = vi.fn(async () => {});
 			await expect(
-				convergePhysicalPg(pool, physical([table(name, false)]), {
-					...grant(name),
-					mode: 'check',
-					steps: [
-						{
-							kind: 'assert',
-							phase: 'after-generated-ddl',
-							id: 'preview-drop-only',
-							digest: 'v1',
-							inspect,
-							apply,
-						},
-					],
-				}),
+				migratePg(
+					pool,
+					{
+						physical: physical([table(name, false)]),
+						steps: [
+							{
+								kind: 'assert',
+								phase: 'after-generated-ddl',
+								id: 'preview-drop-only',
+								digest: 'v1',
+								inspect,
+								apply,
+							},
+						],
+					},
+					{ ...grant(name), mode: 'check' },
+				),
 			).resolves.toMatchObject({
 				kind: 'would-apply',
 				steps: [
@@ -2154,7 +2743,7 @@ describe('convergePg', () => {
 			const pool = removalPool;
 			const name = 'late_drop_asserting';
 			const relation = `"${schema}"."${name}"`;
-			await convergePhysicalPg(pool, physical([table(name)]));
+			await migratePg(pool, { physical: physical([table(name)]) });
 			await pool.query(`INSERT INTO ${relation} VALUES (1, 'source')`);
 			const kept = table(name, false);
 			const desired = physical([
@@ -2198,7 +2787,11 @@ describe('convergePg', () => {
 				] as const,
 			};
 			await expect(
-				convergePhysicalPg(pool, desired, { ...options, mode: 'check' }),
+				migratePg(
+					pool,
+					{ physical: desired, steps: options.steps },
+					{ allowDropColumns: options.allowDropColumns, mode: 'check' },
+				),
 			).resolves.toMatchObject({
 				kind: 'would-apply',
 				steps: [
@@ -2214,7 +2807,11 @@ describe('convergePg', () => {
 			expect(inspect).not.toHaveBeenCalled();
 			expect(apply).not.toHaveBeenCalled();
 			await expect(
-				convergePhysicalPg(pool, desired, options),
+				migratePg(
+					pool,
+					{ physical: desired, steps: options.steps },
+					{ allowDropColumns: options.allowDropColumns },
+				),
 			).resolves.toStrictEqual({
 				kind: 'applied',
 				applied: [
@@ -2228,7 +2825,11 @@ describe('convergePg', () => {
 				['id', 'nickname', 'copy'],
 			]);
 			await expect(
-				convergePhysicalPg(pool, desired, options),
+				migratePg(
+					pool,
+					{ physical: desired, steps: options.steps },
+					{ allowDropColumns: options.allowDropColumns },
+				),
 			).resolves.toStrictEqual({ kind: 'no-drift', applied: [] });
 			expect(inspections).toStrictEqual([
 				['id', 'nickname', 'copy'],
@@ -2259,9 +2860,8 @@ describe('convergePg', () => {
 				EXECUTE FUNCTION "${schema}".position_created_slot()
 			`);
 			try {
-				await convergePhysicalPg(
-					pool,
-					physical([
+				await migratePg(pool, {
+					physical: physical([
 						{
 							...old,
 							columns: [
@@ -2271,7 +2871,7 @@ describe('convergePg', () => {
 							],
 						},
 					]),
-				);
+				});
 			} finally {
 				await pool.query(`DROP EVENT TRIGGER IF EXISTS ${event}`);
 			}
@@ -2294,7 +2894,11 @@ describe('convergePg', () => {
 				],
 			});
 			await expect(
-				convergePhysicalPg(pool, target, { ...grant(name), mode: 'check' }),
+				migratePg(
+					pool,
+					{ physical: target },
+					{ ...grant(name), mode: 'check' },
+				),
 			).resolves.toMatchObject({
 				kind: 'would-apply',
 				steps: [{ kind: 'drop_column', column: 'nickname' }],
@@ -2305,7 +2909,7 @@ describe('convergePg', () => {
 				ALTER TABLE ${relation} RENAME COLUMN saved TO other
 			`);
 			await expect(
-				convergePhysicalPg(pool, target, grant(name)),
+				migratePg(pool, { physical: target }, grant(name)),
 			).rejects.toMatchObject({
 				refusal: 'unmanaged-object',
 				detail: expect.stringContaining('does not match a recorded slot'),
@@ -2323,7 +2927,7 @@ describe('convergePg', () => {
 				[legacy, canonicalJsonDigest(legacy), chain.terminalMember!.eventId],
 			);
 			await expect(
-				convergePhysicalPg(pool, target, grant(name)),
+				migratePg(pool, { physical: target }, grant(name)),
 			).rejects.toMatchObject({
 				refusal: 'unmanaged-object',
 				detail: expect.stringContaining('predates recorded column positions'),
@@ -2334,14 +2938,14 @@ describe('convergePg', () => {
 			const pool = removalPool;
 			const name = 'late_drop_callback_failure';
 			const relation = `"${schema}"."${name}"`;
-			await convergePhysicalPg(pool, physical([table(name)]));
+			await migratePg(pool, { physical: physical([table(name)]) });
 			await pool.query(`INSERT INTO ${relation} VALUES (1, 'original')`);
 			const desired = physical([table(name, false)]);
-			const options = (
+			const program = (
 				id: string,
 				apply: (tx: PgApplicationStepTx) => Promise<void>,
 			) => ({
-				...grant(name),
+				physical: desired,
 				steps: [
 					{
 						kind: 'once',
@@ -2353,13 +2957,13 @@ describe('convergePg', () => {
 				] as const,
 			});
 			await expect(
-				convergePhysicalPg(
+				migratePg(
 					pool,
-					desired,
-					options('late-drop-rollback', async (tx) => {
+					program('late-drop-rollback', async (tx) => {
 						await tx.query(`UPDATE ${relation} SET nickname = 'changed'`);
 						throw new Error('injected backfill failure');
 					}),
+					grant(name),
 				),
 			).rejects.toMatchObject({
 				refusal: 'application-step-failed',
@@ -2369,15 +2973,15 @@ describe('convergePg', () => {
 				(await pool.query(`SELECT * FROM ${relation}`)).rows,
 			).toStrictEqual([{ id: 1, nickname: 'original' }]);
 			await expect(
-				convergePhysicalPg(
+				migratePg(
 					pool,
-					desired,
-					options('late-drop-replaced', async (tx) => {
+					program('late-drop-replaced', async (tx) => {
 						await tx.query(
 							`ALTER TABLE ${relation} DROP COLUMN nickname, ADD COLUMN nickname varchar`,
 						);
 						await tx.query(`UPDATE ${relation} SET nickname = 'replacement'`);
 					}),
+					grant(name),
 				),
 			).rejects.toMatchObject({
 				refusal: 'execution-refused',
@@ -2400,34 +3004,40 @@ describe('convergePg', () => {
 					dbCasing: 'snake_case',
 				});
 			const kept = table(name, false).columns;
-			await convergePhysicalPg(
-				pool,
-				cased([...kept, { name: 'dirtyAt', type: 'integer', nullable: true }]),
-			);
+			await migratePg(pool, {
+				physical: cased([
+					...kept,
+					{ name: 'dirtyAt', type: 'integer', nullable: true },
+				]),
+			});
 			await pool.query(`INSERT INTO "${schema}"."${target}" VALUES (1, 21)`);
 			await expect(
-				convergePhysicalPg(pool, cased(kept), grant(name, 'dirtyAt')),
+				migratePg(pool, { physical: cased(kept) }, grant(name, 'dirtyAt')),
 			).rejects.toMatchObject({
 				refusal: 'invalid-options',
 				detail: expect.stringContaining(name),
 			});
 			await expect(
-				convergePhysicalPg(pool, cased(kept), grant(target, 'dirtyAt')),
+				migratePg(pool, { physical: cased(kept) }, grant(target, 'dirtyAt')),
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				detail: 'converge refuses change drop_column',
 			});
 			const allowed = grant(target, 'dirty_at');
 			await expect(
-				convergePhysicalPg(pool, cased(kept), { ...allowed, mode: 'check' }),
+				migratePg(
+					pool,
+					{ physical: cased(kept) },
+					{ ...allowed, mode: 'check' },
+				),
 			).resolves.toMatchObject({
 				kind: 'would-apply',
 				steps: [{ kind: 'drop_column', table: target, column: 'dirty_at' }],
 			});
 			await expect(
-				convergePhysicalPg(
+				migratePg(
 					pool,
-					cased(kept),
+					{ physical: cased(kept) },
 					new (class {
 						get allowDropColumns() {
 							return allowed.allowDropColumns;
@@ -2446,7 +3056,7 @@ describe('convergePg', () => {
 				const pool = removalPool;
 				const name = `late_drop_${fault.replaceAll('-', '_')}`;
 				const relation = `"${schema}"."${name}"`;
-				await convergePhysicalPg(pool, physical([table(name)]));
+				await migratePg(pool, { physical: physical([table(name)]) });
 				await pool.query(`INSERT INTO ${relation} VALUES (1, 'source')`);
 				const desired = physical([table(name, false)]);
 				const apply = vi.fn(async () => {});
@@ -2483,7 +3093,11 @@ describe('convergePg', () => {
 					released,
 				);
 				try {
-					const result = convergePhysicalPg(watched, desired, options);
+					const result = migratePg(
+						watched,
+						{ physical: desired, steps: options.steps },
+						{ allowDropColumns: options.allowDropColumns },
+					);
 					if (fault === 'refused')
 						await expect(result).rejects.toMatchObject({
 							refusal: 'execution-refused',
@@ -2520,7 +3134,11 @@ describe('convergePg', () => {
 						chain.events.filter(({ eventKind }) => eventKind === 'absent'),
 					).toHaveLength(committed ? 1 : 0);
 					await expect(
-						convergePhysicalPg(pool, desired, options),
+						migratePg(
+							pool,
+							{ physical: desired, steps: options.steps },
+							{ allowDropColumns: options.allowDropColumns },
+						),
 					).resolves.toStrictEqual(
 						committed
 							? { kind: 'no-drift', applied: [] }
@@ -2551,22 +3169,20 @@ describe('convergePg', () => {
 				type: 'integer',
 				nullable: false,
 			} as const;
-			await convergePhysicalPg(
-				pool,
-				physical([{ ...base, columns: [...base.columns, column] }]),
-			);
+			await migratePg(pool, {
+				physical: physical([{ ...base, columns: [...base.columns, column] }]),
+			});
 			const relation = `"${schema}"."${name}"`;
 			await pool.query(`INSERT INTO ${relation} VALUES (1, 21)`);
 			await expect(
-				convergePhysicalPg(
-					pool,
-					physical([
+				migratePg(pool, {
+					physical: physical([
 						{
 							...base,
 							columns: [...base.columns, { ...column, nullable: true }],
 						},
 					]),
-				),
+				}),
 			).resolves.toStrictEqual({
 				kind: 'applied',
 				applied: ['alter_column_nullable'],
@@ -2585,13 +3201,17 @@ describe('convergePg', () => {
 				detail: expect.stringContaining('independent ledger history'),
 			};
 			await expect(
-				convergePhysicalPg(pool, physical([base]), {
-					...grant(name),
-					mode: 'check',
-				}),
+				migratePg(
+					pool,
+					{ physical: physical([base]) },
+					{
+						...grant(name),
+						mode: 'check',
+					},
+				),
 			).rejects.toMatchObject(expected);
 			await expect(
-				convergePhysicalPg(pool, physical([base]), grant(name)),
+				migratePg(pool, { physical: physical([base]) }, grant(name)),
 			).rejects.toMatchObject(expected);
 			expect(
 				await readPgLedgerAddressChain(pool, ledgerHome, address),
@@ -2603,7 +3223,7 @@ describe('convergePg', () => {
 				releasePgManagedAddress({ executor: pool, home: ledgerHome, address }),
 			).resolves.toStrictEqual({ outcome: 'released' });
 			await expect(
-				convergePhysicalPg(pool, physical([base]), grant(name)),
+				migratePg(pool, { physical: physical([base]) }, grant(name)),
 			).rejects.toMatchObject(expected);
 		});
 
@@ -2619,19 +3239,28 @@ describe('convergePg', () => {
 			);
 			try {
 				await expect(
-					convergePhysicalPg(pool, desired, { ...grant(name), mode: 'check' }),
+					migratePg(
+						pool,
+						{ physical: desired },
+						{ ...grant(name), mode: 'check' },
+					),
 				).rejects.toMatchObject({ refusal: 'ledger-absent' });
 				await expect(
-					convergePhysicalPg(pool, desired, {
+					migratePg(pool, {
+						physical: desired,
 						requireAdoptionController: true,
 					}),
 				).rejects.toMatchObject({ refusal: 'ledger-absent' });
 				expect(await ledgerRowCounts(pool, target)).toEqual(new Map());
 				await expect(
-					convergePhysicalPg(pool, desired, {
-						...grant(name),
-						initialize: 'adopt-existing',
-					}),
+					migratePg(
+						pool,
+						{ physical: desired },
+						{
+							...grant(name),
+							initialize: 'adopt-existing',
+						},
+					),
 				).rejects.toMatchObject({
 					refusal: 'adoption-refused',
 					detail: expect.stringContaining('live shape mismatch'),
@@ -2644,7 +3273,11 @@ describe('convergePg', () => {
 				);
 				expect(chain.events).toStrictEqual([]);
 				await expect(
-					convergePhysicalPg(pool, desired, { ...grant(name), mode: 'check' }),
+					migratePg(
+						pool,
+						{ physical: desired },
+						{ ...grant(name), mode: 'check' },
+					),
 				).rejects.toMatchObject({
 					refusal: 'adoption-refused',
 					detail: expect.stringContaining('live shape mismatch'),
@@ -2661,7 +3294,7 @@ describe('convergePg', () => {
 			const pool = removalPool;
 			const name = 'late_drop_lock_timeout';
 			const relation = `"${schema}"."${name}"`;
-			await convergePhysicalPg(pool, physical([table(name)]));
+			await migratePg(pool, { physical: physical([table(name)]) });
 			await pool.query(`INSERT INTO ${relation} VALUES (1, 'source')`);
 			const observed = vi.fn();
 			const counts = await ledgerRowCounts(pool);
@@ -2679,9 +3312,9 @@ describe('convergePg', () => {
 			}, log);
 			try {
 				await expect(
-					convergePhysicalPg(
+					migratePg(
 						watched,
-						physical([table(name, false)]),
+						{ physical: physical([table(name, false)]) },
 						grant(name),
 					),
 				).rejects.toMatchObject({
@@ -2717,7 +3350,7 @@ describe('convergePg', () => {
 			const other = `${schema}_other_controller`;
 			await pool.query(`CREATE ROLE ${quoteIdent(other)}`);
 			try {
-				await convergePhysicalPg(pool, physical([table(name)]));
+				await migratePg(pool, { physical: physical([table(name)]) });
 				const relation = `"${schema}"."${name}"`;
 				await pool.query(`INSERT INTO ${relation} VALUES (1, 'source')`);
 				const registered = (
@@ -2748,10 +3381,14 @@ describe('convergePg', () => {
 						detail: expect.stringContaining('ledger controller'),
 					};
 					await expect(
-						convergePhysicalPg(pool, target, { ...grant(name), mode: 'check' }),
+						migratePg(
+							pool,
+							{ physical: target },
+							{ ...grant(name), mode: 'check' },
+						),
 					).rejects.toMatchObject(expected);
 					await expect(
-						convergePhysicalPg(pool, target, grant(name)),
+						migratePg(pool, { physical: target }, grant(name)),
 					).rejects.toMatchObject(expected);
 				}
 				expect(
@@ -2783,7 +3420,7 @@ describe('convergePg', () => {
 				],
 			} as const;
 			await expect(
-				convergePhysicalPg(pool, initial, adopted),
+				migratePg(pool, { physical: initial, steps: adopted.steps }),
 			).resolves.toStrictEqual({ kind: 'applied', applied: ['adopt_table'] });
 			const chain = await readPgLedgerAddressChain(
 				pool,
@@ -2797,7 +3434,11 @@ describe('convergePg', () => {
 				],
 			});
 			await expect(
-				convergePhysicalPg(pool, physical([table(name, false)]), grant(name)),
+				migratePg(
+					pool,
+					{ physical: physical([table(name, false)]) },
+					grant(name),
+				),
 			).resolves.toStrictEqual({ kind: 'applied', applied: ['drop_column'] });
 			expect(
 				(await pool.query(`SELECT * FROM ${relation}`)).rows,
@@ -2826,8 +3467,10 @@ describe('convergePg', () => {
 				if (kind === 'partitioned_parent') {
 					await pool.query(`CREATE TABLE ${relation} (id integer NOT NULL, nickname integer) PARTITION BY RANGE (id);
 						CREATE TABLE ${other} PARTITION OF ${relation} FOR VALUES FROM (0) TO (10)`);
-					await convergePhysicalPg(pool, physical([{ ...base, adopt: true }]));
-				} else await convergePhysicalPg(pool, physical([base]));
+					await migratePg(pool, {
+						physical: physical([{ ...base, adopt: true }]),
+					});
+				} else await migratePg(pool, { physical: physical([base]) });
 				await pool.query(`INSERT INTO ${relation} VALUES (1, 21)`);
 				if (kind === 'inherited')
 					await pool.query(`CREATE TABLE ${other} () INHERITS (${relation})`);
@@ -2840,10 +3483,14 @@ describe('convergePg', () => {
 					detail: expect.stringContaining('standalone untyped'),
 				};
 				await expect(
-					convergePhysicalPg(pool, target, { ...grant(name), mode: 'check' }),
+					migratePg(
+						pool,
+						{ physical: target },
+						{ ...grant(name), mode: 'check' },
+					),
 				).rejects.toMatchObject(expected);
 				await expect(
-					convergePhysicalPg(pool, target, grant(name)),
+					migratePg(pool, { physical: target }, grant(name)),
 				).rejects.toMatchObject(expected);
 				expect(
 					(await pool.query(`SELECT * FROM ${relation}`)).rows,
@@ -2915,7 +3562,8 @@ describe('convergePg', () => {
 					},
 				]);
 				await expect(
-					convergePhysicalPg(watched, desired, {
+					migratePg(watched, {
+						physical: desired,
 						requireAdoptionController: true,
 					}),
 				).resolves.toStrictEqual({ kind: 'applied', applied: ['adopt_table'] });
@@ -2959,7 +3607,7 @@ describe('convergePg', () => {
 				},
 			]);
 			await expect(
-				convergePhysicalPg(pool, target, { mode: 'check' }),
+				migratePg(pool, { physical: target }, { mode: 'check' }),
 			).resolves.toMatchObject({
 				kind: 'would-apply',
 				steps: [{ kind: 'adopt_table' }],
@@ -2980,12 +3628,12 @@ describe('convergePg', () => {
 				return undefined;
 			}, log);
 			try {
-				await expect(convergePhysicalPg(watched, target)).rejects.toMatchObject(
-					{
-						refusal: 'adoption-refused',
-						detail: expect.stringContaining('live shape mismatch'),
-					},
-				);
+				await expect(
+					migratePg(watched, { physical: target }),
+				).rejects.toMatchObject({
+					refusal: 'adoption-refused',
+					detail: expect.stringContaining('live shape mismatch'),
+				});
 				expect(changed).toBe(true);
 				const chain = await readPgLedgerAddressChain(
 					pool,
@@ -2997,7 +3645,11 @@ describe('convergePg', () => {
 				).toBe(false);
 				expect(chain.terminalMember?.observed).toBeUndefined();
 				await expect(
-					convergePhysicalPg(pool, physical([table(name, false)]), grant(name)),
+					migratePg(
+						pool,
+						{ physical: physical([table(name, false)]) },
+						grant(name),
+					),
 				).rejects.toMatchObject({ refusal: 'unmanaged-parent' });
 				expect(
 					await readPgLedgerAddressChain(
@@ -3028,10 +3680,12 @@ describe('convergePg', () => {
 					],
 				};
 			};
-			await convergePhysicalPg(
-				pool,
-				physical([current(first, 'z_source'), current(second, 'a_source')]),
-			);
+			await migratePg(pool, {
+				physical: physical([
+					current(first, 'z_source'),
+					current(second, 'a_source'),
+				]),
+			});
 			const target = physical([
 				current(first, 'counter'),
 				table(second, false),
@@ -3040,10 +3694,14 @@ describe('convergePg', () => {
 				{ table: second, column: 'a_source' },
 				{ table: first, column: 'z_source' },
 			];
-			const checked = await convergePhysicalPg(pool, target, {
-				allowDropColumns: allowed,
-				mode: 'check',
-			});
+			const checked = await migratePg(
+				pool,
+				{ physical: target },
+				{
+					allowDropColumns: allowed,
+					mode: 'check',
+				},
+			);
 			expect(checked).toMatchObject({
 				kind: 'would-apply',
 				steps: [
@@ -3053,18 +3711,26 @@ describe('convergePg', () => {
 				],
 			});
 			await expect(
-				convergePhysicalPg(pool, target, {
-					allowDropColumns: [...allowed].reverse(),
-					mode: 'check',
-				}),
+				migratePg(
+					pool,
+					{ physical: target },
+					{
+						allowDropColumns: [...allowed].reverse(),
+						mode: 'check',
+					},
+				),
 			).resolves.toStrictEqual(checked);
 			await pool.query(
 				`ALTER TABLE "${schema}"."${first}" DROP COLUMN z_source`,
 			);
-			const other = await convergePhysicalPg(pool, target, {
-				allowDropColumns: allowed,
-				mode: 'check',
-			});
+			const other = await migratePg(
+				pool,
+				{ physical: target },
+				{
+					allowDropColumns: allowed,
+					mode: 'check',
+				},
+			);
 			expect(other).toMatchObject({
 				kind: 'would-apply',
 				steps: [
@@ -3078,10 +3744,14 @@ describe('convergePg', () => {
 			await pool.query(
 				`ALTER TABLE "${schema}"."${second}" DROP COLUMN a_source`,
 			);
-			const inert = await convergePhysicalPg(pool, target, {
-				allowDropColumns: allowed,
-				mode: 'check',
-			});
+			const inert = await migratePg(
+				pool,
+				{ physical: target },
+				{
+					allowDropColumns: allowed,
+					mode: 'check',
+				},
+			);
 			expect(inert).toMatchObject({
 				kind: 'would-apply',
 				steps: [{ kind: 'add_column', table: first, column: 'counter' }],
@@ -3103,9 +3773,8 @@ describe('convergePg', () => {
 			};
 			const relation = `"${schema}"."${source}"`;
 			const original = table(source);
-			await convergePhysicalPg(
-				pool,
-				physical([
+			await migratePg(pool, {
+				physical: physical([
 					{
 						...original,
 						columns: [
@@ -3115,7 +3784,7 @@ describe('convergePg', () => {
 					},
 					indexedTable,
 				]),
-			);
+			});
 			const parent = await tableAddress(pool, indexed);
 			const indexAddress = {
 				...parent,
@@ -3163,7 +3832,7 @@ describe('convergePg', () => {
 			};
 			try {
 				await expect(
-					convergePhysicalPg(watched, target, options),
+					migratePg(watched, { physical: target }, options),
 				).resolves.toStrictEqual({
 					kind: 'partially-applied',
 					completedStepKeys: ['converge:0:adoption', 'converge:1'],
@@ -3203,10 +3872,14 @@ describe('convergePg', () => {
 				).toStrictEqual([
 					{ id: 1, nickname: 'source', other: 21, counter: null },
 				]);
-				const recheck = await convergePhysicalPg(pool, target, {
-					...options,
-					mode: 'check',
-				});
+				const recheck = await migratePg(
+					pool,
+					{ physical: target },
+					{
+						...options,
+						mode: 'check',
+					},
+				);
 				expect(recheck).toMatchObject({
 					kind: 'would-apply',
 					steps: [
@@ -3225,9 +3898,8 @@ describe('convergePg', () => {
 			const name = 'late_drop_partial_retry';
 			const relation = `"${schema}"."${name}"`;
 			const old = table(name);
-			await convergePhysicalPg(
-				pool,
-				physical([
+			await migratePg(pool, {
+				physical: physical([
 					{
 						...old,
 						columns: [
@@ -3236,7 +3908,7 @@ describe('convergePg', () => {
 						],
 					},
 				]),
-			);
+			});
 			await pool.query(`INSERT INTO ${relation} VALUES (1, 'source', 'other')`);
 			const desired = physical([table(name, false)]);
 			const apply = vi.fn(async () => {});
@@ -3255,10 +3927,11 @@ describe('convergePg', () => {
 					},
 				] as const,
 			};
-			const checked = await convergePhysicalPg(pool, desired, {
-				...options,
-				mode: 'check',
-			});
+			const checked = await migratePg(
+				pool,
+				{ physical: desired, steps: options.steps },
+				{ allowDropColumns: options.allowDropColumns, mode: 'check' },
+			);
 			expect(checked).toMatchObject({
 				kind: 'would-apply',
 				steps: [
@@ -3267,11 +3940,14 @@ describe('convergePg', () => {
 					{ kind: 'drop_column', column: 'other' },
 				],
 			});
-			const reverse = await convergePhysicalPg(pool, desired, {
-				...options,
-				mode: 'check',
-				allowDropColumns: [...options.allowDropColumns].reverse(),
-			});
+			const reverse = await migratePg(
+				pool,
+				{ physical: desired, steps: options.steps },
+				{
+					mode: 'check',
+					allowDropColumns: [...options.allowDropColumns].reverse(),
+				},
+			);
 			expect(reverse).toStrictEqual(checked);
 			const watched = watchRemovalPool(async (sql) => {
 				if (sql === `ALTER TABLE ONLY ${relation} DROP COLUMN "other" RESTRICT`)
@@ -3280,7 +3956,11 @@ describe('convergePg', () => {
 			});
 			try {
 				await expect(
-					convergePhysicalPg(watched, desired, options),
+					migratePg(
+						watched,
+						{ physical: desired, steps: options.steps },
+						{ allowDropColumns: options.allowDropColumns },
+					),
 				).resolves.toStrictEqual({
 					kind: 'partially-applied',
 					completedStepKeys: ['converge:0'],
@@ -3291,7 +3971,11 @@ describe('convergePg', () => {
 					(await pool.query(`SELECT * FROM ${relation}`)).rows,
 				).toStrictEqual([{ id: 1, other: 'other' }]);
 				await expect(
-					convergePhysicalPg(pool, desired, options),
+					migratePg(
+						pool,
+						{ physical: desired, steps: options.steps },
+						{ allowDropColumns: options.allowDropColumns },
+					),
 				).resolves.toStrictEqual({ kind: 'applied', applied: ['drop_column'] });
 				expect(apply).toHaveBeenCalledOnce();
 				expect(
@@ -3307,9 +3991,8 @@ describe('convergePg', () => {
 			const name = 'late_drop_files';
 			const relation = `"${schema}"."${name}"`;
 			const base = table(name, false);
-			await convergePhysicalPg(
-				pool,
-				physical([
+			await migratePg(pool, {
+				physical: physical([
 					{
 						...base,
 						columns: [
@@ -3322,7 +4005,7 @@ describe('convergePg', () => {
 						],
 					},
 				]),
-			);
+			});
 			await pool.query(
 				`INSERT INTO ${relation} VALUES (1, '2026-12-01T10:00:00Z'::timestamptz), (2, NULL)`,
 			);
@@ -3360,7 +4043,7 @@ describe('convergePg', () => {
 				] as const,
 			};
 			await expect(
-				convergePhysicalPg(pool, desired, { steps: options.steps }),
+				migratePg(pool, { physical: desired, steps: options.steps }),
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				detail: 'converge refuses change drop_column',
@@ -3370,7 +4053,14 @@ describe('convergePg', () => {
 				'mode',
 				{ enumerable: false },
 			);
-			const preview = await convergePhysicalPg(pool, desired, checkOptions);
+			const preview = await migratePg(
+				pool,
+				{ physical: desired, steps: checkOptions.steps },
+				{
+					mode: checkOptions.mode,
+					allowDropColumns: checkOptions.allowDropColumns,
+				},
+			);
 			expect(preview.kind).toBe('would-apply');
 			if (preview.kind !== 'would-apply')
 				throw new Error('expected change plan');
@@ -3401,7 +4091,11 @@ describe('convergePg', () => {
 				{ id: 2, dirty_at: null },
 			]);
 			await expect(
-				convergePhysicalPg(pool, desired, options),
+				migratePg(
+					pool,
+					{ physical: desired, steps: options.steps },
+					{ allowDropColumns: options.allowDropColumns },
+				),
 			).resolves.toStrictEqual({
 				kind: 'applied',
 				applied: [
@@ -3435,10 +4129,18 @@ describe('convergePg', () => {
 				stableState: 'absent',
 			});
 			await expect(
-				convergePhysicalPg(pool, desired, options),
+				migratePg(
+					pool,
+					{ physical: desired, steps: options.steps },
+					{ allowDropColumns: options.allowDropColumns },
+				),
 			).resolves.toStrictEqual({ kind: 'no-drift', applied: [] });
 			await expect(
-				convergePhysicalPg(pool, desired, { ...options, mode: 'check' }),
+				migratePg(
+					pool,
+					{ physical: desired, steps: options.steps },
+					{ allowDropColumns: options.allowDropColumns, mode: 'check' },
+				),
 			).resolves.toStrictEqual({ kind: 'no-drift' });
 			expect(apply).toHaveBeenCalledTimes(1);
 			expect(
@@ -3466,26 +4168,29 @@ describe('convergePg', () => {
 				`CREATE ROLE ${quoteIdent(role)} LOGIN SUPERUSER PASSWORD 'readoption-fixture'`,
 			);
 			try {
-				await convergePhysicalPg(
-					pool,
-					physical([table(name), table(unrelated), table(managed)]),
-				);
+				await migratePg(pool, {
+					physical: physical([table(name), table(unrelated), table(managed)]),
+				});
 				await pool.query(`INSERT INTO ${relation} VALUES (1, 'original')`);
 				const row = (
 					await pool.query(`SELECT tableoid::text AS oid, * FROM ${relation}`)
 				).rows[0];
 				const shorter = physical([table(name, false)]);
 				await expect(
-					convergePhysicalPg(competitor, shorter, {
-						...grant(name),
-						mode: 'check',
-					}),
+					migratePg(
+						competitor,
+						{ physical: shorter },
+						{
+							...grant(name),
+							mode: 'check',
+						},
+					),
 				).rejects.toMatchObject({
 					refusal: 'unmanaged-parent',
 					detail: expect.stringContaining('ledger controller'),
 				});
 				await expect(
-					convergePhysicalPg(competitor, shorter, grant(name)),
+					migratePg(competitor, { physical: shorter }, grant(name)),
 				).rejects.toMatchObject({
 					refusal: 'unmanaged-parent',
 					detail: expect.stringContaining('ledger controller'),
@@ -3498,13 +4203,23 @@ describe('convergePg', () => {
 					}),
 				).resolves.toStrictEqual({ outcome: 'released' });
 				await expect(
-					convergePhysicalPg(pool, desired, { ...options, mode: 'check' }),
+					migratePg(
+						pool,
+						{
+							physical: desired,
+							requireAdoptionController: options.requireAdoptionController,
+						},
+						{ mode: 'check' },
+					),
 				).resolves.toMatchObject({
 					kind: 'would-apply',
 					steps: [{ kind: 'adopt_table' }],
 				});
 				expect(
-					await convergePhysicalPg(competitor, desired, options),
+					await migratePg(competitor, {
+						physical: desired,
+						requireAdoptionController: options.requireAdoptionController,
+					}),
 				).toStrictEqual({ kind: 'applied', applied: ['adopt_table'] });
 				const adopted = await readPgLedgerAddressChain(
 					pool,
@@ -3522,17 +4237,18 @@ describe('convergePg', () => {
 				};
 				const before = await ledgerRowCounts(pool);
 				const inherited = new (class {
+					readonly physical = desired;
 					get requireAdoptionController() {
 						return true as const;
 					}
-					readonly mode = 'check' as const;
 				})();
 				await expect(
-					convergePhysicalPg(pool, desired, inherited),
+					migratePg(pool, inherited, { mode: 'check' }),
 				).rejects.toMatchObject(blocked);
-				// The API accepts own options whether or not they are enumerable.
+				// A program can supply a non-enumerable controller policy.
 				const guardedApply = Object.defineProperty(
 					{
+						physical: desired,
 						steps: [
 							{
 								kind: 'once',
@@ -3546,9 +4262,9 @@ describe('convergePg', () => {
 					'requireAdoptionController',
 					{ value: true },
 				);
-				await expect(
-					convergePhysicalPg(pool, desired, guardedApply),
-				).rejects.toMatchObject(blocked);
+				await expect(migratePg(pool, guardedApply)).rejects.toMatchObject(
+					blocked,
+				);
 				expect(pending).not.toHaveBeenCalled();
 				expect(await ledgerRowCounts(pool)).toStrictEqual(before);
 				expect(
@@ -3558,7 +4274,9 @@ describe('convergePg', () => {
 					(await pool.query(`SELECT tableoid::text AS oid, * FROM ${relation}`))
 						.rows,
 				).toStrictEqual([row]);
-				await expect(convergePhysicalPg(pool, desired)).resolves.toStrictEqual({
+				await expect(
+					migratePg(pool, { physical: desired }),
+				).resolves.toStrictEqual({
 					kind: 'no-drift',
 					applied: [],
 				});
@@ -3579,7 +4297,10 @@ describe('convergePg', () => {
 					otherAddress,
 				);
 				await expect(
-					convergePhysicalPg(pool, physical([table(unrelated)]), options),
+					migratePg(pool, {
+						physical: physical([table(unrelated)]),
+						requireAdoptionController: options.requireAdoptionController,
+					}),
 				).rejects.toMatchObject({ refusal: 'unmanaged-object' });
 				expect(
 					await readPgLedgerAddressChain(pool, ledgerHome, otherAddress),
@@ -3597,7 +4318,10 @@ describe('convergePg', () => {
 				try {
 					const guarded = physical([{ ...table(unrelated), adopt: true }]);
 					await expect(
-						convergePhysicalPg(watched, guarded, options),
+						migratePg(watched, {
+							physical: guarded,
+							requireAdoptionController: options.requireAdoptionController,
+						}),
 					).resolves.toStrictEqual({
 						kind: 'applied',
 						applied: ['adopt_table'],
@@ -3628,7 +4352,7 @@ describe('convergePg', () => {
 			const failed = 'late_drop_b_second_adoption';
 			const source = 'late_drop_adoption_pending_drop';
 			const relation = `"${schema}"."${source}"`;
-			await convergePhysicalPg(pool, physical([table(source)]));
+			await migratePg(pool, { physical: physical([table(source)]) });
 			await pool.query(`
 				CREATE TABLE "${schema}"."${adopted}" (id integer primary key);
 				CREATE TABLE "${schema}"."${failed}" (id integer primary key);
@@ -3651,10 +4375,11 @@ describe('convergePg', () => {
 			});
 			try {
 				await expect(
-					convergePhysicalPg(watched, desired, {
-						...grant(source),
-						requireAdoptionController: true,
-					}),
+					migratePg(
+						watched,
+						{ physical: desired, requireAdoptionController: true },
+						{ ...grant(source) },
+					),
 				).resolves.toStrictEqual({
 					kind: 'partially-applied',
 					completedStepKeys: ['converge:0:adoption'],
@@ -3704,7 +4429,7 @@ describe('convergePg', () => {
 			const home = { scope: 'schema' as const, schema };
 			await pool.query(`CREATE ROLE ${quoteIdent(role)} SUPERUSER`);
 			try {
-				await convergePhysicalPg(pool, physical([table(name)]));
+				await migratePg(pool, { physical: physical([table(name)]) });
 				await pool.query(
 					`INSERT INTO "${schema}"."${name}" VALUES (1, 'original')`,
 				);
@@ -3719,7 +4444,8 @@ describe('convergePg', () => {
 					).toStrictEqual([{ name: role }]);
 				});
 				await expect(
-					convergePhysicalPg(pool, desired, {
+					migratePg(pool, {
+						physical: desired,
 						requireAdoptionController: true,
 						steps: [
 							{
@@ -3766,13 +4492,10 @@ describe('convergePg', () => {
 			});
 			try {
 				await expect(
-					convergePhysicalPg(
-						watched,
-						physical([{ ...table(name, false), adopt: true }]),
-						{
-							requireAdoptionController: true,
-						},
-					),
+					migratePg(watched, {
+						physical: physical([{ ...table(name, false), adopt: true }]),
+						requireAdoptionController: true,
+					}),
 				).rejects.toMatchObject({
 					refusal: 'adoption-refused',
 					detail: expect.stringContaining('changed calling controller'),
@@ -3823,13 +4546,10 @@ describe('convergePg', () => {
 				});
 				try {
 					await expect(
-						convergePhysicalPg(
-							watched,
-							physical([{ ...table(name, false), adopt: true }]),
-							{
-								requireAdoptionController: true,
-							},
-						),
+						migratePg(watched, {
+							physical: physical([{ ...table(name, false), adopt: true }]),
+							requireAdoptionController: true,
+						}),
 					).rejects.toMatchObject({
 						refusal: 'adoption-refused',
 						detail: expect.stringContaining('changed calling controller'),
@@ -3877,9 +4597,9 @@ describe('convergePg', () => {
 						{ name: 'counter', type: 'integer', nullable: true },
 					],
 				} satisfies TableIR;
-				await convergePhysicalPg(
+				await migratePg(
 					deployment,
-					physical([withCounter], 'managed'),
+					{ physical: physical([withCounter], 'managed') },
 					{ initialize: 'pristine' },
 				);
 				await root.query(
@@ -3926,16 +4646,21 @@ describe('convergePg', () => {
 				};
 				const before = await ledgerRowCounts(root, 'managed');
 				await expect(
-					convergePhysicalPg(deployment, desired, {
-						...options,
-						mode: 'check',
-					}),
+					migratePg(
+						deployment,
+						{ physical: desired, steps: options.steps },
+						{ allowDropColumns: options.allowDropColumns, mode: 'check' },
+					),
 				).rejects.toMatchObject({
 					refusal: 'unmanaged-parent',
 					detail: expect.stringContaining('ALTER TABLE'),
 				});
 				await expect(
-					convergePhysicalPg(deployment, desired, options),
+					migratePg(
+						deployment,
+						{ physical: desired, steps: options.steps },
+						{ allowDropColumns: options.allowDropColumns },
+					),
 				).rejects.toMatchObject({
 					refusal: 'unmanaged-parent',
 					detail: expect.stringContaining('ALTER TABLE'),
@@ -3962,7 +4687,7 @@ describe('convergePg', () => {
 					'managed',
 				);
 				await expect(
-					convergePhysicalPg(deployment, partiallyDeclared),
+					migratePg(deployment, { physical: partiallyDeclared }),
 				).resolves.toStrictEqual({ kind: 'applied', applied: ['adopt_table'] });
 				const adopted = await readPgLedgerAddressChain(
 					root,
@@ -3995,13 +4720,18 @@ describe('convergePg', () => {
 					),
 				};
 				await expect(
-					convergePhysicalPg(deployment, desired, {
-						...options,
-						mode: 'check',
-					}),
+					migratePg(
+						deployment,
+						{ physical: desired, steps: options.steps },
+						{ allowDropColumns: options.allowDropColumns, mode: 'check' },
+					),
 				).rejects.toMatchObject(hidden);
 				await expect(
-					convergePhysicalPg(deployment, desired, options),
+					migratePg(
+						deployment,
+						{ physical: desired, steps: options.steps },
+						{ allowDropColumns: options.allowDropColumns },
+					),
 				).rejects.toMatchObject(hidden);
 				expect(apply).not.toHaveBeenCalled();
 				expect(
@@ -4042,13 +4772,18 @@ describe('convergePg', () => {
 					),
 				};
 				await expect(
-					convergePhysicalPg(deployment, desired, {
-						...options,
-						mode: 'check',
-					}),
+					migratePg(
+						deployment,
+						{ physical: desired, steps: options.steps },
+						{ allowDropColumns: options.allowDropColumns, mode: 'check' },
+					),
 				).rejects.toMatchObject(noLock);
 				await expect(
-					convergePhysicalPg(deployment, desired, options),
+					migratePg(
+						deployment,
+						{ physical: desired, steps: options.steps },
+						{ allowDropColumns: options.allowDropColumns },
+					),
 				).rejects.toMatchObject(noLock);
 				expect(apply).not.toHaveBeenCalled();
 				expect(
@@ -4109,33 +4844,33 @@ describe('convergePg', () => {
 		const ledgerBefore = await ledgerRowCounts(pool);
 		const otherLedgerBefore = await ledgerRowCounts(pool, typesSchema);
 		for (const [options, key] of [
-			[{ mode: 'check', schema: typesSchema, steps }, 'schema'],
-			[{ initialize: 'adopt-existing', schema: typesSchema, steps }, 'schema'],
-			[
-				{ initialize: 'adopt-existing', dbCasing: 'snake_case', steps },
-				'dbCasing',
-			],
+			[{ mode: 'check', schema: typesSchema }, 'schema'],
+			[{ initialize: 'adopt-existing', schema: typesSchema }, 'schema'],
+			[{ initialize: 'adopt-existing', dbCasing: 'snake_case' }, 'dbCasing'],
 			[{ mode: 'check', stepz: steps }, 'stepz'],
 			[{ initialize: 'adopt-existing', stepz: steps }, 'stepz'],
 		] as const)
-			expect(() =>
-				Reflect.apply(convergePhysicalPg, undefined, [pool, physical, options]),
-			).toThrow(
-				expect.objectContaining({
-					refusal: 'invalid-options',
-					detail: `converge refuses unknown option "${key}"; the published options are mode, initialize, externalIndexes, allowDropColumns, allowEventTriggers, requireAdoptionController, steps, existingTableIndexes, and the target schema and casing come from the physical model`,
-				}),
-			);
+			await expect(
+				Reflect.apply(migratePg, undefined, [
+					pool,
+					{ physical, steps },
+					options,
+				]),
+			).rejects.toMatchObject({
+				refusal: 'invalid-options',
+				detail: `migration refuses unknown options key "${key}"; the published keys are mode, initialize, allowDropColumns, allowEventTriggers`,
+			});
 		expect(apply).not.toHaveBeenCalled();
 		await expect(relations()).resolves.toMatchObject({ rows: [] });
 		expect(await ledgerRowCounts(pool)).toEqual(ledgerBefore);
 		expect(await ledgerRowCounts(pool, typesSchema)).toEqual(otherLedgerBefore);
 
 		await expect(
-			convergePhysicalPg(pool, physical, {
-				initialize: 'adopt-existing',
-				steps,
-			}),
+			migratePg(
+				pool,
+				{ physical: physical, steps },
+				{ initialize: 'adopt-existing' },
+			),
 		).resolves.toMatchObject({
 			kind: 'applied',
 			applied: ['create_table', 'application-step:options-schema-step'],
@@ -4274,14 +5009,14 @@ describe('convergePg', () => {
 			details: `Change nullable of "${column}" from ${from} to ${!from}`,
 		});
 		const protectedChange = (...names: string[]) => ({
-			name: 'PgConvergeRefusalError',
+			name: 'PgMigrateRefusalError',
 			refusal: 'unsupported-change',
 			detail:
 				'converge refuses change alter_column_nullable on protected or inherited columns',
 			changes: names.map((name) => change(name)),
 		});
 		const unrecorded = (name: string) => ({
-			name: 'PgConvergeRefusalError',
+			name: 'PgMigrateRefusalError',
 			refusal: 'unmanaged-object',
 			changes: [change(name)],
 		});
@@ -4290,14 +5025,14 @@ describe('convergePg', () => {
 			expected: object,
 		) => {
 			await expect(
-				convergePhysicalPg(observedPool, desired, { mode: 'check' }),
+				migratePg(observedPool, { physical: desired }, { mode: 'check' }),
 			).rejects.toMatchObject(expected);
 			await expect(
-				convergePhysicalPg(observedPool, desired),
+				migratePg(observedPool, { physical: desired }),
 			).rejects.toMatchObject(expected);
 		};
 		try {
-			await convergePhysicalPg(pool, required);
+			await migratePg(pool, { physical: required });
 			await pool.query(
 				`CREATE TABLE "${typesSchema}"."${table}" (note integer PRIMARY KEY)`,
 			);
@@ -4309,7 +5044,7 @@ describe('convergePg', () => {
 			);
 			const ledgerBefore = await ledgerRowCounts(pool);
 			await expect(
-				convergePhysicalPg(observedPool, relaxed, { mode: 'check' }),
+				migratePg(observedPool, { physical: relaxed }, { mode: 'check' }),
 			).resolves.toMatchObject({
 				kind: 'would-apply',
 				steps: [change('note')],
@@ -4354,7 +5089,7 @@ describe('convergePg', () => {
 				},
 			};
 			const ownerRefused = {
-				name: 'PgConvergeRefusalError',
+				name: 'PgMigrateRefusalError',
 				refusal: 'unsupported-change',
 				detail:
 					'converge refuses change alter_column_nullable while an application step owns the column type',
@@ -4366,10 +5101,14 @@ describe('convergePg', () => {
 			] as const) {
 				const steps = [{ ...typeOwner, phase }];
 				await expect(
-					convergePhysicalPg(observedPool, ownedType, { mode: 'check', steps }),
+					migratePg(
+						observedPool,
+						{ physical: ownedType, steps },
+						{ mode: 'check' },
+					),
 				).rejects.toMatchObject(ownerRefused);
 				await expect(
-					convergePhysicalPg(observedPool, ownedType, { steps }),
+					migratePg(observedPool, { physical: ownedType, steps }),
 				).rejects.toMatchObject(ownerRefused);
 			}
 			expect(inspectType).not.toHaveBeenCalled();
@@ -4389,7 +5128,9 @@ describe('convergePg', () => {
 			});
 			const freeTable = 'nullable_free_items';
 			const newTable = 'nullable_pending';
-			await convergePg(pool, model([free(freeTable, false)]), { schema });
+			await migratePgInternal(pool, model([free(freeTable, false)]), {
+				schema,
+			});
 			const acrossTables = createPgPhysicalModel({
 				mode: 'logical',
 				schema,
@@ -4419,7 +5160,7 @@ describe('convergePg', () => {
 				),
 			];
 			await expect(
-				convergePhysicalPg(observedPool, relaxed, { steps }),
+				migratePg(observedPool, { physical: relaxed, steps }),
 			).rejects.toMatchObject(protectedChange('note'));
 			await expect(catalog()).resolves.toMatchObject({ rows: before });
 			expect(alters()).toEqual([]);
@@ -4430,7 +5171,7 @@ describe('convergePg', () => {
 				`UPDATE ${target} SET note = 'filled' WHERE id = 1`,
 			);
 			await expect(
-				convergePhysicalPg(observedPool, relaxed, { steps: [backfill] }),
+				migratePg(observedPool, { physical: relaxed, steps: [backfill] }),
 			).resolves.toEqual({
 				kind: 'applied',
 				applied: [
@@ -4452,12 +5193,14 @@ describe('convergePg', () => {
 					{ id: 2, note: null },
 				],
 			});
-			await expect(convergePhysicalPg(observedPool, relaxed)).resolves.toEqual({
+			await expect(
+				migratePg(observedPool, { physical: relaxed }),
+			).resolves.toEqual({
 				kind: 'no-drift',
 				applied: [],
 			});
 			await assertRefused(required, {
-				name: 'PgConvergeRefusalError',
+				name: 'PgMigrateRefusalError',
 				refusal: 'unsupported-change',
 				changes: [change('note', true)],
 			});
@@ -4510,11 +5253,10 @@ describe('convergePg', () => {
 				apply: vi.fn(),
 			};
 			await expect(
-				convergePhysicalPg(
-					observedPool,
-					scopedModel(['note', 'domain_note'], withOutside),
-					{ steps: [otherOwner] },
-				),
+				migratePg(observedPool, {
+					physical: scopedModel(['note', 'domain_note'], withOutside),
+					steps: [otherOwner],
+				}),
 			).resolves.toEqual({
 				kind: 'applied',
 				applied: ['alter_column_nullable'],
@@ -4575,7 +5317,7 @@ describe('convergePg', () => {
 			ALTER TABLE "${schema}"."${partition}" ALTER COLUMN local SET NOT NULL;
 		`);
 		await expect(
-			convergePg(
+			migratePgInternal(
 				pool,
 				model([
 					table(ordinaryParent),
@@ -4625,28 +5367,31 @@ describe('convergePg', () => {
 			[legacyValue, canonicalJsonDigest(legacyValue), legacy],
 		);
 		await expect(
-			convergePg(pool, model([table(legacy, 'local')]), {
+			migratePgInternal(pool, model([table(legacy, 'local')]), {
 				schema,
 				mode: 'check',
 			}),
 		).rejects.toMatchObject({
-			name: 'PgConvergeRefusalError',
+			name: 'PgMigrateRefusalError',
 			refusal: 'unmanaged-object',
 			changes: [
 				{ kind: 'alter_column_nullable', table: legacy, column: 'local' },
 			],
 		});
 		await expect(
-			convergePg(pool, model([table(legacy, 'id')]), { schema }),
+			migratePgInternal(pool, model([table(legacy, 'id')]), { schema }),
 		).resolves.toEqual({
 			kind: 'applied',
 			applied: ['alter_column_nullable'],
 		});
 		for (const name of [ordinaryParent, ordinaryChild, partition]) {
 			await expect(
-				convergePg(pool, model([table(name, 'id')]), { schema, mode: 'check' }),
+				migratePgInternal(pool, model([table(name, 'id')]), {
+					schema,
+					mode: 'check',
+				}),
 			).rejects.toMatchObject({
-				name: 'PgConvergeRefusalError',
+				name: 'PgMigrateRefusalError',
 				refusal: 'unsupported-change',
 				changes: [{ kind: 'alter_column_nullable', table: name, column: 'id' }],
 			});
@@ -4656,7 +5401,7 @@ describe('convergePg', () => {
 			await adapter.introspect({ schema })
 		).tables.get(partitionParent)!;
 		await expect(
-			convergePg(
+			migratePgInternal(
 				pool,
 				model([
 					{
@@ -4669,7 +5414,7 @@ describe('convergePg', () => {
 				{ schema, mode: 'check' },
 			),
 		).rejects.toMatchObject({
-			name: 'PgConvergeRefusalError',
+			name: 'PgMigrateRefusalError',
 			refusal: 'unsupported-change',
 			detail:
 				'converge refuses change alter_column_nullable on protected or inherited columns',
@@ -4680,32 +5425,34 @@ describe('convergePg', () => {
 		await pool.query(`ALTER TABLE "${schema}"."${adopted}" DROP COLUMN id;
 			ALTER TABLE "${schema}"."${adopted}" ADD COLUMN id integer NOT NULL`);
 		await expect(
-			convergePg(pool, model([reverseOrder(adopted, 'id')]), {
+			migratePgInternal(pool, model([reverseOrder(adopted, 'id')]), {
 				schema,
 				mode: 'check',
 			}),
 		).rejects.toMatchObject({
-			name: 'PgConvergeRefusalError',
+			name: 'PgMigrateRefusalError',
 			refusal: 'unmanaged-object',
 			changes: [
 				{ kind: 'alter_column_nullable', table: adopted, column: 'id' },
 			],
 		});
 		await expect(
-			convergePg(pool, model([reverseOrder(adopted, 'local')]), { schema }),
+			migratePgInternal(pool, model([reverseOrder(adopted, 'local')]), {
+				schema,
+			}),
 		).resolves.toEqual({
 			kind: 'applied',
 			applied: ['alter_column_nullable'],
 		});
 		const relaxedPartition = model([table(partition, 'local')]);
 		await expect(
-			convergePg(pool, relaxedPartition, { schema }),
+			migratePgInternal(pool, relaxedPartition, { schema }),
 		).resolves.toEqual({
 			kind: 'applied',
 			applied: ['alter_column_nullable'],
 		});
 		await expect(
-			convergePg(pool, relaxedPartition, { schema }),
+			migratePgInternal(pool, relaxedPartition, { schema }),
 		).resolves.toEqual({ kind: 'no-drift', applied: [] });
 		const nullability = (name: string) =>
 			pool.query(
@@ -4734,9 +5481,9 @@ describe('convergePg', () => {
 			`ALTER TABLE "${schema}"."${partition}" ALTER COLUMN local SET NOT NULL`,
 		);
 		await expect(
-			convergePg(pool, relaxedPartition, { schema, mode: 'check' }),
+			migratePgInternal(pool, relaxedPartition, { schema, mode: 'check' }),
 		).rejects.toMatchObject({
-			name: 'PgConvergeRefusalError',
+			name: 'PgMigrateRefusalError',
 			refusal: 'unmanaged-object',
 			changes: [
 				{ kind: 'alter_column_nullable', table: partition, column: 'local' },
@@ -4751,22 +5498,22 @@ describe('convergePg', () => {
 			CREATE TABLE "${schema}"."${localChild}" (id integer NOT NULL) INHERITS ("${schema}"."${localParent}");
 		`);
 		await expect(
-			convergePg(pool, model([table(localParent)]), { schema }),
+			migratePgInternal(pool, model([table(localParent)]), { schema }),
 		).resolves.toMatchObject({ kind: 'applied', applied: ['adopt_table'] });
 		await expect(
-			convergePg(pool, model([table(localChild)]), { schema }),
+			migratePgInternal(pool, model([table(localChild)]), { schema }),
 		).resolves.toMatchObject({
 			kind: 'applied',
 			applied: ['adopt_table'],
 		});
 		await expect(
-			convergePg(pool, model([table(localChild, 'id')]), { schema }),
+			migratePgInternal(pool, model([table(localChild, 'id')]), { schema }),
 		).resolves.toMatchObject({
 			kind: 'applied',
 			applied: ['alter_column_nullable'],
 		});
 		await expect(
-			convergePg(pool, model([table(localParent, 'id')]), { schema }),
+			migratePgInternal(pool, model([table(localParent, 'id')]), { schema }),
 		).resolves.toMatchObject({
 			kind: 'applied',
 			applied: ['alter_column_nullable'],
@@ -4801,12 +5548,12 @@ describe('convergePg', () => {
 			).rows[0]?.oid,
 		);
 		await expect(
-			convergePg(pool, model([legacyTable(name, false)]), { schema }),
+			migratePgInternal(pool, model([legacyTable(name, false)]), { schema }),
 		).rejects.toMatchObject({
 			refusal: 'unmanaged-object',
 		});
 		await expect(
-			convergePg(pool, model([legacyTable(name)]), { schema }),
+			migratePgInternal(pool, model([legacyTable(name)]), { schema }),
 		).resolves.toMatchObject({
 			kind: 'applied',
 		});
@@ -4819,7 +5566,7 @@ describe('convergePg', () => {
 			]),
 		).resolves.toMatchObject({ rows: [{ oid }] });
 		await expect(
-			convergePg(pool, model([legacyTable(name)]), { schema }),
+			migratePgInternal(pool, model([legacyTable(name)]), { schema }),
 		).resolves.toEqual({
 			kind: 'no-drift',
 			applied: [],
@@ -4862,7 +5609,10 @@ describe('convergePg', () => {
 		const relationsBefore = await relationCount();
 		const ledgerBefore = await ledgerRowCounts(pool);
 
-		const checked = await convergePg(pool, desired, { schema, mode: 'check' });
+		const checked = await migratePgInternal(pool, desired, {
+			schema,
+			mode: 'check',
+		});
 		expect(checked.kind).toBe('would-apply');
 		if (checked.kind !== 'would-apply') return;
 		expect(checked.steps.map(({ kind }) => kind)).toEqual([
@@ -4879,13 +5629,13 @@ describe('convergePg', () => {
 		expect(await relationCount()).toBe(relationsBefore);
 		expect(await ledgerRowCounts(pool)).toEqual(ledgerBefore);
 
-		const applied = await convergePg(pool, desired, { schema });
+		const applied = await migratePgInternal(pool, desired, { schema });
 		expect(applied).toMatchObject({
 			kind: 'applied',
 			applied: checked.steps.map(({ kind }) => kind),
 		});
 		await expect(
-			convergePg(pool, desired, { schema, mode: 'check' }),
+			migratePgInternal(pool, desired, { schema, mode: 'check' }),
 		).resolves.toEqual({ kind: 'no-drift' });
 	});
 
@@ -4940,7 +5690,7 @@ describe('convergePg', () => {
 				},
 			},
 		];
-		const first = await convergePg(pool, desired, {
+		const first = await migratePgInternal(pool, desired, {
 			schema,
 			initialize: 'pristine',
 			steps,
@@ -4959,13 +5709,13 @@ describe('convergePg', () => {
 			),
 		).toMatchObject({ rows: [{ count: '1' }] });
 		const rowsBefore = await ledgerRowCounts(pool);
-		await expect(convergePg(pool, desired, { schema, steps })).resolves.toEqual(
-			{ kind: 'no-drift', applied: [] },
-		);
+		await expect(
+			migratePgInternal(pool, desired, { schema, steps }),
+		).resolves.toEqual({ kind: 'no-drift', applied: [] });
 		expect(await ledgerRowCounts(pool)).toEqual(rowsBefore);
 		await pool.query(`DROP FUNCTION "${schema}"."${functionName}"()`);
 		await expect(
-			convergePg(pool, desired, { schema, mode: 'check', steps }),
+			migratePgInternal(pool, desired, { schema, mode: 'check', steps }),
 		).resolves.toMatchObject({
 			kind: 'would-apply',
 			steps: [
@@ -4978,7 +5728,7 @@ describe('convergePg', () => {
 			],
 		});
 		await expect(
-			convergePg(pool, desired, { schema, steps }),
+			migratePgInternal(pool, desired, { schema, steps }),
 		).resolves.toMatchObject({
 			kind: 'applied',
 			applied: [`application-step:${name}-state-check`],
@@ -5041,7 +5791,7 @@ describe('convergePg', () => {
 				client.release();
 			}
 			await expect(
-				convergePg(dedicatedPool, model([table('widgets', false)]), {
+				migratePgInternal(dedicatedPool, model([table('widgets', false)]), {
 					schema: targetSchema,
 					steps,
 				}),
@@ -5110,7 +5860,7 @@ describe('convergePg', () => {
 				writeAdoptionFile: async () => {},
 			});
 			await expect(
-				convergePg(dedicatedPool, model([]), {
+				migratePgInternal(dedicatedPool, model([]), {
 					schema: targetSchema,
 					steps: [
 						{
@@ -5209,12 +5959,12 @@ describe('convergePg', () => {
 		];
 		await createSchema(freshSchema);
 		try {
-			await convergePg(pool, model([]), {
+			await migratePgInternal(pool, model([]), {
 				schema: freshSchema,
 				initialize: 'pristine',
 			});
 			await expect(
-				convergePg(pool, desired, {
+				migratePgInternal(pool, desired, {
 					schema: freshSchema,
 					mode: 'check',
 					steps,
@@ -5232,13 +5982,13 @@ describe('convergePg', () => {
 				],
 			});
 			await expect(
-				convergePg(pool, desired, { schema: freshSchema, steps }),
+				migratePgInternal(pool, desired, { schema: freshSchema, steps }),
 			).resolves.toMatchObject({
 				kind: 'applied',
 				applied: ['create_table', 'application-step:widgets-function'],
 			});
 			await expect(
-				convergePg(pool, desired, {
+				migratePgInternal(pool, desired, {
 					schema: freshSchema,
 					mode: 'check',
 					steps,
@@ -5246,7 +5996,7 @@ describe('convergePg', () => {
 			).resolves.toEqual({ kind: 'no-drift' });
 			await pool.query(`DROP FUNCTION "${freshSchema}"."${functionName}"()`);
 			await expect(
-				convergePg(pool, desired, {
+				migratePgInternal(pool, desired, {
 					schema: freshSchema,
 					mode: 'check',
 					steps,
@@ -5305,14 +6055,14 @@ describe('convergePg', () => {
 				apply: async (tx: PgApplicationStepTx) => createFunction(tx, 2),
 			},
 		];
-		await convergePg(pool, model([]), {
+		await migratePgInternal(pool, model([]), {
 			schema,
 			initialize: 'pristine',
 			steps,
 		});
 		await pool.query(`DROP FUNCTION "${schema}"."${functionName}"()`);
 		await expect(
-			convergePg(pool, model([]), { schema, steps }),
+			migratePgInternal(pool, model([]), { schema, steps }),
 		).resolves.toEqual({
 			kind: 'applied',
 			applied: [
@@ -5330,7 +6080,7 @@ describe('convergePg', () => {
 			model: model([]),
 			schema,
 		});
-		await convergePhysicalPg(pool, physical, { initialize: 'pristine' });
+		await migratePg(pool, { physical }, { initialize: 'pristine' });
 		const before = await ledgerRowCounts(pool);
 		const thrown = new ApplicationCallbackError('inspection failed');
 		const steps = [
@@ -5347,8 +6097,8 @@ describe('convergePg', () => {
 		];
 		for (const check of [false, true]) {
 			const result = check
-				? convergePhysicalPg(pool, physical, { mode: 'check', steps })
-				: convergePhysicalPg(pool, physical, { steps });
+				? migratePg(pool, { physical: physical, steps }, { mode: 'check' })
+				: migratePg(pool, { physical: physical, steps });
 			const cause = await applicationCallbackCause(
 				result,
 				`application step ${id}: inspection failed`,
@@ -5368,7 +6118,7 @@ describe('convergePg', () => {
 			model: model([]),
 			schema,
 		});
-		await convergePhysicalPg(pool, physical, { initialize: 'pristine' });
+		await migratePg(pool, { physical }, { initialize: 'pristine' });
 		const before = await ledgerRowCounts(pool);
 		const thrown = new ApplicationCallbackError('backfill failed');
 		const failed = {
@@ -5380,7 +6130,7 @@ describe('convergePg', () => {
 				throw thrown;
 			},
 		};
-		const result = convergePhysicalPg(pool, physical, { steps: [failed] });
+		const result = migratePg(pool, { physical: physical, steps: [failed] });
 		const cause = await applicationCallbackCause(
 			result,
 			`application step ${id}: backfill failed`,
@@ -5390,7 +6140,7 @@ describe('convergePg', () => {
 		expect(cause).toHaveProperty('diagnostic', 'callback detail');
 		expect(await ledgerRowCounts(pool)).toEqual(before);
 		await expect(
-			convergePg(pool, model([]), {
+			migratePgInternal(pool, model([]), {
 				schema,
 				steps: [{ ...failed, apply: async () => undefined }],
 			}),
@@ -5412,13 +6162,15 @@ describe('convergePg', () => {
 					model: model([table('widgets', false)]),
 					schema: target,
 				});
-				await convergePhysicalPg(
+				await migratePg(
 					pool,
-					createPgPhysicalModel({
-						mode: 'logical',
-						model: model([]),
-						schema: target,
-					}),
+					{
+						physical: createPgPhysicalModel({
+							mode: 'logical',
+							model: model([]),
+							schema: target,
+						}),
+					},
 					{ initialize: 'pristine' },
 				);
 				const nested = Object.assign(new Error('driver message'), {
@@ -5431,7 +6183,8 @@ describe('convergePg', () => {
 								cause: nested,
 							});
 				let inspections = 0;
-				const result = convergePhysicalPg(pool, desired, {
+				const result = migratePg(pool, {
+					physical: desired,
 					steps: [
 						{
 							kind: 'assert',
@@ -5503,20 +6256,24 @@ describe('convergePg', () => {
 					model: model([table('widgets', false)]),
 					schema: target,
 				});
-				const result = convergePhysicalPg(pool, desired, {
-					initialize: 'pristine',
-					steps: [
-						{
-							kind: 'once',
-							id: 'rejected_value',
-							digest: 'v1',
-							phase: 'after-generated-ddl',
-							apply: () => {
-								throw thrown;
+				const result = migratePg(
+					pool,
+					{
+						physical: desired,
+						steps: [
+							{
+								kind: 'once',
+								id: 'rejected_value',
+								digest: 'v1',
+								phase: 'after-generated-ddl',
+								apply: () => {
+									throw thrown;
+								},
 							},
-						},
-					],
-				});
+						],
+					},
+					{ initialize: 'pristine' },
+				);
 				const value = await applicationCallbackCause(
 					result,
 					`application step rejected_value: ${detail}`,
@@ -5546,19 +6303,19 @@ describe('convergePg', () => {
 			phase: 'after-generated-ddl' as const,
 			apply: async () => undefined,
 		};
-		await convergePg(pool, model([]), {
+		await migratePgInternal(pool, model([]), {
 			schema,
 			initialize: 'pristine',
 			steps: [completed],
 		});
 		for (const check of [false, true]) {
 			const result = check
-				? convergePg(pool, model([]), {
+				? migratePgInternal(pool, model([]), {
 						schema,
 						mode: 'check',
 						steps: [{ ...completed, digest: 'v2' }],
 					})
-				: convergePg(pool, model([]), {
+				: migratePgInternal(pool, model([]), {
 						schema,
 						steps: [{ ...completed, digest: 'v2' }],
 					});
@@ -5573,7 +6330,7 @@ describe('convergePg', () => {
 		const pool = await getTestPool();
 		const id = `assert-once-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
 		let healthy = false;
-		await convergePg(pool, model([]), {
+		await migratePgInternal(pool, model([]), {
 			schema,
 			steps: [
 				{
@@ -5589,7 +6346,7 @@ describe('convergePg', () => {
 			],
 		});
 		await expect(
-			convergePg(pool, model([]), {
+			migratePgInternal(pool, model([]), {
 				schema,
 				steps: [
 					{
@@ -5612,7 +6369,7 @@ describe('convergePg', () => {
 				await before.query<{ readonly search_path: string }>('SHOW search_path')
 			).rows[0]?.search_path;
 			before.release();
-			await convergePg(pool, model([]), {
+			await migratePgInternal(pool, model([]), {
 				schema,
 				steps: [
 					{
@@ -5638,10 +6395,13 @@ describe('convergePg', () => {
 	it('does not record an assert that remains unhealthy after apply', async () => {
 		const pool = await getTestPool();
 		const id = `assert-failure-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
-		await convergePg(pool, model([]), { schema, initialize: 'pristine' });
+		await migratePgInternal(pool, model([]), {
+			schema,
+			initialize: 'pristine',
+		});
 		const before = await ledgerRowCounts(pool);
 		await expect(
-			convergePg(pool, model([]), {
+			migratePgInternal(pool, model([]), {
 				schema,
 				steps: [
 					{
@@ -5674,7 +6434,7 @@ describe('convergePg', () => {
 				)
 			).rows[0]?.relation;
 		await expect(
-			convergePg(pool, model([table(name, false)]), {
+			migratePgInternal(pool, model([table(name, false)]), {
 				schema,
 				initialize: 'pristine',
 				steps: [
@@ -5707,10 +6467,13 @@ describe('convergePg', () => {
 	it('rolls back a statement-timed-out application step without recording it', async () => {
 		const pool = await getTestPool();
 		const id = `timeout-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
-		await convergePg(pool, model([]), { schema, initialize: 'pristine' });
+		await migratePgInternal(pool, model([]), {
+			schema,
+			initialize: 'pristine',
+		});
 		const before = await ledgerRowCounts(pool);
 		let driverError: unknown;
-		const result = convergePg(pool, model([]), {
+		const result = migratePgInternal(pool, model([]), {
 			schema,
 			steps: [
 				{
@@ -5730,7 +6493,7 @@ describe('convergePg', () => {
 				},
 			],
 		});
-		await expect(result).rejects.toBeInstanceOf(PgConvergeRefusalError);
+		await expect(result).rejects.toBeInstanceOf(PgMigrateRefusalError);
 		expect(driverError).toBeInstanceOf(Error);
 		const cause = await applicationCallbackCause(
 			result,
@@ -5744,10 +6507,13 @@ describe('convergePg', () => {
 	it('refuses a multi-statement application callback without recording its step', async () => {
 		const pool = await getTestPool();
 		const id = `multi-statement-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
-		await convergePg(pool, model([]), { schema, initialize: 'pristine' });
+		await migratePgInternal(pool, model([]), {
+			schema,
+			initialize: 'pristine',
+		});
 		const before = await ledgerRowCounts(pool);
 		await expect(
-			convergePg(pool, model([]), {
+			migratePgInternal(pool, model([]), {
 				schema,
 				steps: [
 					{
@@ -5771,10 +6537,13 @@ describe('convergePg', () => {
 	it('bounds planning inspections with the application-step statement timeout', async () => {
 		const pool = await getTestPool();
 		const id = `inspect-timeout-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
-		await convergePg(pool, model([]), { schema, initialize: 'pristine' });
+		await migratePgInternal(pool, model([]), {
+			schema,
+			initialize: 'pristine',
+		});
 		const before = await ledgerRowCounts(pool);
 		await expect(
-			convergePg(pool, model([]), {
+			migratePgInternal(pool, model([]), {
 				schema,
 				mode: 'check',
 				steps: [
@@ -5819,14 +6588,14 @@ describe('convergePg', () => {
 				apply: async () => undefined,
 			},
 		];
-		await convergePg(pool, model([]), {
+		await migratePgInternal(pool, model([]), {
 			schema,
 			initialize: 'pristine',
 			steps,
 		});
 		const before = await ledgerRowCounts(pool);
 		await expect(
-			convergePg(pool, model([]), { schema, mode: 'check', steps }),
+			migratePgInternal(pool, model([]), { schema, mode: 'check', steps }),
 		).resolves.toEqual({ kind: 'no-drift' });
 		expect(await ledgerRowCounts(pool)).toEqual(before);
 	});
@@ -5839,7 +6608,7 @@ describe('convergePg', () => {
 		});
 		try {
 			await expect(
-				convergePg(readOnlyPool, model([]), { schema, mode: 'check' }),
+				migratePgInternal(readOnlyPool, model([]), { schema, mode: 'check' }),
 			).rejects.toMatchObject({ refusal: 'database-read-only' });
 		} finally {
 			await readOnlyPool.end();
@@ -5860,13 +6629,13 @@ describe('convergePg', () => {
 				.rows[0]?.oid,
 		);
 		await expect(
-			convergePg(pool, model([], [{ name }]), { schema }),
+			migratePgInternal(pool, model([], [{ name }]), { schema }),
 		).rejects.toMatchObject({
 			refusal: 'unmanaged-object',
 			detail: `converge refuses unmanaged live sequence ${name}`,
 		});
 		await expect(
-			convergePg(pool, model([], [declared]), { schema }),
+			migratePgInternal(pool, model([], [declared]), { schema }),
 		).resolves.toEqual({
 			kind: 'applied',
 			applied: ['adopt_sequence'],
@@ -5881,14 +6650,14 @@ describe('convergePg', () => {
 			pool.query(`SELECT nextval('"${schema}"."${name}"')::text AS value`),
 		).resolves.toMatchObject({ rows: [{ value: '4' }] });
 		await expect(
-			convergePg(pool, model([], [declared]), { schema }),
+			migratePgInternal(pool, model([], [declared]), { schema }),
 		).resolves.toEqual({
 			kind: 'no-drift',
 			applied: [],
 		});
 		await pool.query(`ALTER SEQUENCE "${schema}"."${name}" CACHE 2`);
 		await expect(
-			convergePg(pool, model([], [declared]), { schema }),
+			migratePgInternal(pool, model([], [declared]), { schema }),
 		).resolves.toEqual({
 			kind: 'no-drift',
 			applied: [],
@@ -5902,9 +6671,13 @@ describe('convergePg', () => {
 			`CREATE SEQUENCE "${schema}"."${incrementName}" INCREMENT BY 2`,
 		);
 		await expect(
-			convergePg(pool, model([], [{ name: incrementName, adopt: true }]), {
-				schema,
-			}),
+			migratePgInternal(
+				pool,
+				model([], [{ name: incrementName, adopt: true }]),
+				{
+					schema,
+				},
+			),
 		).rejects.toMatchObject({ refusal: 'adoption-refused' });
 		await expect(
 			managed(address(await database(), 'sequence', incrementName)),
@@ -5915,7 +6688,7 @@ describe('convergePg', () => {
 			`CREATE TABLE "${schema}"."sequence_adoption_owner" ("id" integer); CREATE SEQUENCE "${schema}"."${ownedName}" OWNED BY "${schema}"."sequence_adoption_owner"."id"`,
 		);
 		await expect(
-			convergePg(pool, model([], [{ name: ownedName, adopt: true }]), {
+			migratePgInternal(pool, model([], [{ name: ownedName, adopt: true }]), {
 				schema,
 			}),
 		).rejects.toMatchObject({ refusal: 'adoption-refused' });
@@ -5934,9 +6707,13 @@ describe('convergePg', () => {
 			.at(-1)!
 			.replaceAll('"', '');
 		await expect(
-			convergePg(pool, model([], [{ name: identityName, adopt: true }]), {
-				schema,
-			}),
+			migratePgInternal(
+				pool,
+				model([], [{ name: identityName, adopt: true }]),
+				{
+					schema,
+				},
+			),
 		).rejects.toMatchObject({ refusal: 'adoption-refused' });
 	});
 
@@ -5947,7 +6724,7 @@ describe('convergePg', () => {
 		const physicalName = 'camel_case_sequence';
 		await pool.query(`CREATE SEQUENCE "${schema}"."${physicalName}"`);
 		await expect(
-			convergePg(pool, model([], [{ name: logicalName, adopt: true }]), {
+			migratePgInternal(pool, model([], [{ name: logicalName, adopt: true }]), {
 				schema,
 				dbCasing: 'snake_case',
 			}),
@@ -5956,7 +6733,7 @@ describe('convergePg', () => {
 			managed(address(databaseId, 'sequence', physicalName)),
 		).resolves.toBe(true);
 		await expect(
-			convergePg(pool, model([], [{ name: logicalName }]), {
+			migratePgInternal(pool, model([], [{ name: logicalName }]), {
 				schema,
 				dbCasing: 'snake_case',
 			}),
@@ -5971,20 +6748,24 @@ describe('convergePg', () => {
 		);
 		const desired = model(adoptedProjectTables());
 
-		await expect(convergePg(pool, desired, { schema })).resolves.toEqual({
-			kind: 'applied',
-			applied: ['adopt_table', 'adopt_table'],
-		});
+		await expect(migratePgInternal(pool, desired, { schema })).resolves.toEqual(
+			{
+				kind: 'applied',
+				applied: ['adopt_table', 'adopt_table'],
+			},
+		);
 		await expect(
 			managed(address(databaseId, 'table', 'projects')),
 		).resolves.toBe(true);
 		await expect(
 			managed(address(databaseId, 'table', 'project_state')),
 		).resolves.toBe(true);
-		await expect(convergePg(pool, desired, { schema })).resolves.toEqual({
-			kind: 'no-drift',
-			applied: [],
-		});
+		await expect(migratePgInternal(pool, desired, { schema })).resolves.toEqual(
+			{
+				kind: 'no-drift',
+				applied: [],
+			},
+		);
 	});
 
 	it('refuses a dropped and recreated managed declared adoption during planning', async () => {
@@ -5997,7 +6778,7 @@ describe('convergePg', () => {
 			`CREATE INDEX "${name}_code_index" ON "${schema}"."${name}" ("code")`,
 		);
 		await expect(
-			convergePg(pool, model([legacyTable(name)]), { schema }),
+			migratePgInternal(pool, model([legacyTable(name)]), { schema }),
 		).resolves.toMatchObject({ kind: 'applied' });
 		await pool.query(`DROP TABLE "${schema}"."${name}"`);
 		await pool.query(
@@ -6009,7 +6790,7 @@ describe('convergePg', () => {
 
 		for (let attempt = 0; attempt < 2; attempt += 1)
 			await expect(
-				convergePg(pool, model([legacyTable(name)]), { schema }),
+				migratePgInternal(pool, model([legacyTable(name)]), { schema }),
 			).rejects.toMatchObject({ refusal: 'adoption-refused' });
 	});
 
@@ -6017,7 +6798,7 @@ describe('convergePg', () => {
 		const pool = await getTestPool();
 		const name = 'legacy_absent';
 		await expect(
-			convergePg(pool, model([legacyTable(name)]), { schema }),
+			migratePgInternal(pool, model([legacyTable(name)]), { schema }),
 		).rejects.toMatchObject({
 			refusal: 'adoption-refused',
 		});
@@ -6039,7 +6820,7 @@ describe('convergePg', () => {
 			`CREATE TABLE "${schema}"."${name}" ("id" integer NOT NULL PRIMARY KEY)`,
 		);
 		await expect(
-			convergePg(pool, model([legacyTable(name)]), { schema }),
+			migratePgInternal(pool, model([legacyTable(name)]), { schema }),
 		).rejects.toMatchObject({
 			refusal: 'adoption-refused',
 		});
@@ -6075,7 +6856,7 @@ describe('convergePg', () => {
 			indexes: [],
 		};
 		await expect(
-			convergePg(pool, model([desired]), { schema }),
+			migratePgInternal(pool, model([desired]), { schema }),
 		).resolves.toMatchObject({ kind: 'applied' });
 		await expect(managed(address(databaseId, 'table', name))).resolves.toBe(
 			true,
@@ -6107,7 +6888,9 @@ describe('convergePg', () => {
 			},
 		]);
 
-		await expect(convergePg(pool, desired, { schema })).resolves.toMatchObject({
+		await expect(
+			migratePgInternal(pool, desired, { schema }),
+		).resolves.toMatchObject({
 			kind: 'applied',
 		});
 		await expect(
@@ -6127,10 +6910,12 @@ describe('convergePg', () => {
 				},
 			],
 		});
-		await expect(convergePg(pool, desired, { schema })).resolves.toEqual({
-			kind: 'no-drift',
-			applied: [],
-		});
+		await expect(migratePgInternal(pool, desired, { schema })).resolves.toEqual(
+			{
+				kind: 'no-drift',
+				applied: [],
+			},
+		);
 	});
 
 	it('masks a caller-named external index while adopting', async () => {
@@ -6145,7 +6930,7 @@ describe('convergePg', () => {
 		);
 		const desired = { ...legacyTable(name), indexes: [] };
 		await expect(
-			convergePg(pool, model([desired]), {
+			migratePgInternal(pool, model([desired]), {
 				schema,
 				externalIndexes: [{ table: name, name: `${name}_extra_index` }],
 			}),
@@ -6165,7 +6950,7 @@ describe('convergePg', () => {
 			`CREATE INDEX "legacy_orders_code_index" ON "${schema}"."legacy_orders" ("code")`,
 		);
 		await expect(
-			convergePg(pool, model([legacyTable('legacyOrders')]), {
+			migratePgInternal(pool, model([legacyTable('legacyOrders')]), {
 				schema,
 				dbCasing: 'snake_case',
 			}),
@@ -6182,7 +6967,7 @@ describe('convergePg', () => {
 		);
 		const desired = { ...legacyTable('legacyShipments'), indexes: [] };
 		await expect(
-			convergePg(pool, model([desired]), {
+			migratePgInternal(pool, model([desired]), {
 				schema,
 				dbCasing: 'snake_case',
 			}),
@@ -6211,7 +6996,9 @@ describe('convergePg', () => {
 			]),
 		).resolves.toMatchObject({ rows: [{ relation: null }] });
 
-		await expect(convergePg(pool, desired, { schema })).resolves.toMatchObject({
+		await expect(
+			migratePgInternal(pool, desired, { schema }),
+		).resolves.toMatchObject({
 			kind: 'applied',
 		});
 		const root = address(databaseId, 'table', 'first_fixture');
@@ -6255,8 +7042,10 @@ describe('convergePg', () => {
 			`CREATE VIEW "${schema}"."atomic_collision" AS SELECT 1 AS one`,
 		);
 
-		await expect(convergePg(pool, desired, { schema })).rejects.toMatchObject({
-			name: 'PgConvergeRefusalError',
+		await expect(
+			migratePgInternal(pool, desired, { schema }),
+		).rejects.toMatchObject({
+			name: 'PgMigrateRefusalError',
 			refusal: 'execution-refused',
 			message: expect.stringContaining('already exists'),
 		});
@@ -6274,10 +7063,12 @@ describe('convergePg', () => {
 		).resolves.toMatchObject({ rows: [{ count: 0 }] });
 
 		await pool.query(`DROP VIEW "${schema}"."atomic_collision"`);
-		await expect(convergePg(pool, desired, { schema })).resolves.toEqual({
-			kind: 'applied',
-			applied: ['create_table', 'create_index'],
-		});
+		await expect(migratePgInternal(pool, desired, { schema })).resolves.toEqual(
+			{
+				kind: 'applied',
+				applied: ['create_table', 'create_index'],
+			},
+		);
 		await expect(
 			pool.query('SELECT pg_catalog.to_regclass($1) IS NOT NULL AS exists', [
 				`${schema}.atomic_parent`,
@@ -6292,93 +7083,125 @@ describe('convergePg', () => {
 		await expect(managed(index)).resolves.toBe(true);
 	});
 
-	it('requires reconciliation of a seeded predecessor claim before convergence', async () => {
-		const pool = await getTestPool();
-		const databaseId = await database();
-		const runId = `converge-predecessor-${randomUUID()}`;
-		const claimId = `${runId}:claim`;
-		const plannedClaimKey = 'converge-predecessor:0';
-		const openAddress = address(
-			databaseId,
-			'table',
-			'predecessor_gate_fixture',
-		);
-		const plan = {
-			observations: [],
-			claims: [],
-			assumptions: [],
-			preconditions: [],
-			segments: [],
-			steps: [
-				{
+	it.each([1, 2])(
+		'requires reconciliation of %i seeded predecessor claims before convergence',
+		async (count) => {
+			const pool = await getTestPool();
+			const databaseId = await database();
+			const runIds = Array.from(
+				{ length: count },
+				(_, ordinal) =>
+					`converge-predecessor-${count}-${ordinal}-${randomUUID()}`,
+			);
+			for (const [ordinal, runId] of runIds.entries()) {
+				const claimId = `${runId}:claim`;
+				const plannedClaimKey = 'converge-predecessor:0';
+				const openAddress = address(
+					databaseId,
+					'table',
+					`predecessor_gate_fixture_${count}_${ordinal}`,
+				);
+				const plan = {
+					observations: [],
+					claims: [],
+					assumptions: [],
+					preconditions: [],
+					segments: [],
+					steps: [
+						{
+							address: openAddress,
+							plannedClaimKeys: [plannedClaimKey],
+						},
+					],
+					postconditions: [],
+				} as unknown as ProvenPlanShape;
+				const run: TransitionRunMetadata = {
+					runId,
+					planDigest: transitionPlanDigest(plan),
+					targetContextDigest: 'converge-predecessor-e2e',
+					databaseId,
+					coreVersion: 'converge-predecessor-e2e',
+					startedAt: new Date().toISOString(),
+					replayability: 'replayable',
+				};
+				const operation: PhysicalOperation = {
+					ref: 'postgresql:converge-predecessor-e2e',
+					operationKind: {
+						artifact: { id: semanticArtifactId('dbsp.e2e'), version: '1' },
+						name: 'ConvergePredecessorE2e',
+					},
+					payload: {},
+				};
+				const reservation: LedgerReservationRow = {
 					address: openAddress,
-					plannedClaimKeys: [plannedClaimKey],
-				},
-			],
-			postconditions: [],
-		} as unknown as ProvenPlanShape;
-		const run: TransitionRunMetadata = {
-			runId,
-			planDigest: transitionPlanDigest(plan),
-			targetContextDigest: 'converge-predecessor-e2e',
-			databaseId,
-			coreVersion: 'converge-predecessor-e2e',
-			startedAt: new Date().toISOString(),
-			replayability: 'replayable',
-		};
-		const operation: PhysicalOperation = {
-			ref: 'postgresql:converge-predecessor-e2e',
-			operationKind: {
-				artifact: { id: semanticArtifactId('dbsp.e2e'), version: '1' },
-				name: 'ConvergePredecessorE2e',
-			},
-			payload: {},
-		};
-		const reservation: LedgerReservationRow = {
-			address: openAddress,
-			claimKind: 'intent',
-			executionId: runId,
-			rootClaimId: claimId,
-			homeLedger: { scope: 'schema', schema },
-		};
+					claimKind: 'intent',
+					executionId: runId,
+					rootClaimId: claimId,
+					homeLedger: { scope: 'schema', schema },
+				};
 
-		await createPgTransitionRunPersister(pool).persist(run, plan);
-		await appendIntentJournal(pool, {
-			runId,
-			run,
-			stepId: plannedClaimKey,
-			operation,
-			recordedAt: new Date().toISOString(),
-		});
-		await appendPgLedgerClaim(
-			pool,
-			{ scope: 'schema', schema },
-			{
-				eventId: claimId,
-				eventKind: 'intent',
-				address: openAddress,
-				executionId: runId,
-				rootClaimId: claimId,
-				plannedClaimKey,
-			},
-			[reservation],
-		);
+				await createPgTransitionRunPersister(pool).persist(run, plan);
+				await appendIntentJournal(pool, {
+					runId,
+					run,
+					stepId: plannedClaimKey,
+					operation,
+					recordedAt: new Date().toISOString(),
+				});
+				await appendPgLedgerClaim(
+					pool,
+					{ scope: 'schema', schema },
+					{
+						eventId: claimId,
+						eventKind: 'intent',
+						address: openAddress,
+						executionId: runId,
+						rootClaimId: claimId,
+						plannedClaimKey,
+					},
+					[reservation],
+				);
+			}
 
-		await expect(convergePg(pool, model([]), { schema })).rejects.toMatchObject(
-			{
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				model: model([]),
+				schema,
+			});
+			const checkWithLocks = async (ordinal: number): Promise<void> => {
+				if (ordinal === runIds.length) {
+					const listed = runIds.map((id) => `run ${id}`).join(', ');
+					await expect(migratePg(pool, { physical })).rejects.toMatchObject({
+						refusal: 'busy',
+						busyRunIds: runIds,
+						detail: `converge found live ledger reservations; ${listed} ${count === 1 ? 'is' : 'are'} still executing; retry the same migration after ${count === 1 ? 'it finishes' : 'they finish'}`,
+					});
+					return;
+				}
+				await expect(
+					withPgTransitionRunLock(pool, runIds[ordinal]!, () =>
+						checkWithLocks(ordinal + 1),
+					),
+				).resolves.toMatchObject({ kind: 'acquired' });
+			};
+			await checkWithLocks(0);
+			await expect(migratePg(pool, { physical })).rejects.toMatchObject({
 				refusal: 'recovery-required',
-				runIds: [runId],
-			},
-		);
-		await expect(reconcilePgTransitionRun(pool, runId)).resolves.toMatchObject({
-			kind: 'completed',
-			runId,
-		});
-		await expect(convergePg(pool, model([]), { schema })).resolves.toEqual({
-			kind: 'no-drift',
-			applied: [],
-		});
-	});
+				runIds,
+			});
+			for (const runId of runIds)
+				await expect(
+					reconcilePgTransitionRun(pool, runId),
+				).resolves.toMatchObject({
+					kind: 'completed',
+					runId,
+				});
+			await expect(migratePg(pool, { physical })).resolves.toEqual({
+				kind: 'no-drift',
+				applied: [],
+			});
+		},
+	);
 
 	it('creates a domain column after validating the ledger on the step session', async () => {
 		const dedicatedPool = new pg.Pool({
@@ -6406,7 +7229,7 @@ describe('convergePg', () => {
 			]);
 
 			await expect(
-				convergePg(dedicatedPool, desired, { schema }),
+				migratePgInternal(dedicatedPool, desired, { schema }),
 			).resolves.toMatchObject({ kind: 'applied' });
 			await expect(
 				dedicatedPool.query(
@@ -6436,7 +7259,7 @@ describe('convergePg', () => {
 				`CREATE TYPE "${schema}"."${typeName}" AS ENUM ('calm', 'busy')`,
 			);
 			await expect(
-				convergePg(dedicatedPool, desired, { schema }),
+				migratePgInternal(dedicatedPool, desired, { schema }),
 			).resolves.toMatchObject({
 				kind: 'applied',
 			});
@@ -6444,7 +7267,7 @@ describe('convergePg', () => {
 			const tableAddress = address(databaseId, 'table', name);
 			await expect(managed(tableAddress)).resolves.toBe(true);
 			await expect(
-				convergePg(dedicatedPool, desired, { schema }),
+				migratePgInternal(dedicatedPool, desired, { schema }),
 			).resolves.toEqual({
 				kind: 'no-drift',
 				applied: [],
@@ -6473,12 +7296,12 @@ describe('convergePg', () => {
 				`CREATE TYPE "${schema}"."${typeName}" AS ENUM ('calm', 'busy')`,
 			);
 			await expect(
-				convergePg(dedicatedPool, desired, { schema }),
+				migratePgInternal(dedicatedPool, desired, { schema }),
 			).resolves.toMatchObject({
 				kind: 'applied',
 			});
 			await expect(
-				convergePg(dedicatedPool, desired, { schema }),
+				migratePgInternal(dedicatedPool, desired, { schema }),
 			).resolves.toEqual({
 				kind: 'no-drift',
 				applied: [],
@@ -6510,10 +7333,10 @@ describe('convergePg', () => {
 				`CREATE TYPE "${schema}"."mood_819" AS ENUM ('calm', 'busy')`,
 			);
 			await expect(
-				convergePg(dedicatedPool, desired, { schema }),
+				migratePgInternal(dedicatedPool, desired, { schema }),
 			).resolves.toMatchObject({ kind: 'applied' });
 			await expect(
-				convergePg(dedicatedPool, desired, { schema }),
+				migratePgInternal(dedicatedPool, desired, { schema }),
 			).resolves.toEqual({ kind: 'no-drift', applied: [] });
 		} finally {
 			await dedicatedPool.end();
@@ -6538,10 +7361,14 @@ describe('convergePg', () => {
 		await pool.query(
 			`CREATE TYPE "${schema}"."${typeName}" AS ENUM ('calm', 'busy')`,
 		);
-		await expect(convergePg(pool, initial, { schema })).resolves.toMatchObject({
+		await expect(
+			migratePgInternal(pool, initial, { schema }),
+		).resolves.toMatchObject({
 			kind: 'applied',
 		});
-		await expect(convergePg(pool, desired, { schema })).rejects.toMatchObject({
+		await expect(
+			migratePgInternal(pool, desired, { schema }),
+		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 		});
 		await expect(
@@ -6580,10 +7407,10 @@ describe('convergePg', () => {
 				`CREATE TYPE "${mixedSchema}"."mood_819" AS ENUM ('calm', 'busy')`,
 			);
 			await expect(
-				convergePg(dedicatedPool, desired, { schema: mixedSchema }),
+				migratePgInternal(dedicatedPool, desired, { schema: mixedSchema }),
 			).resolves.toMatchObject({ kind: 'applied' });
 			await expect(
-				convergePg(dedicatedPool, desired, { schema: mixedSchema }),
+				migratePgInternal(dedicatedPool, desired, { schema: mixedSchema }),
 			).resolves.toEqual({ kind: 'no-drift', applied: [] });
 			const { changes } = await comparePgDatabaseSchema(
 				createPgAdapter(dedicatedPool),
@@ -6660,13 +7487,17 @@ describe('convergePg', () => {
 			[{ name: 'fresh_sequence' }],
 		);
 
-		await expect(convergePg(pool, desired, { schema })).resolves.toMatchObject({
+		await expect(
+			migratePgInternal(pool, desired, { schema }),
+		).resolves.toMatchObject({
 			kind: 'applied',
 		});
-		await expect(convergePg(pool, desired, { schema })).resolves.toEqual({
-			kind: 'no-drift',
-			applied: [],
-		});
+		await expect(migratePgInternal(pool, desired, { schema })).resolves.toEqual(
+			{
+				kind: 'no-drift',
+				applied: [],
+			},
+		);
 		const users = address(databaseId, 'table', 'fresh_users');
 		const posts = address(databaseId, 'table', 'fresh_posts');
 		await expect(
@@ -6693,10 +7524,10 @@ describe('convergePg', () => {
 		const desired = model([], [{ name: 'orderNumberSeq' }]);
 
 		await expect(
-			convergePg(pool, desired, { schema, dbCasing: 'snake_case' }),
+			migratePgInternal(pool, desired, { schema, dbCasing: 'snake_case' }),
 		).resolves.toMatchObject({ kind: 'applied' });
 		await expect(
-			convergePg(pool, desired, { schema, dbCasing: 'snake_case' }),
+			migratePgInternal(pool, desired, { schema, dbCasing: 'snake_case' }),
 		).resolves.toEqual({ kind: 'no-drift', applied: [] });
 		await expect(
 			pool.query('SELECT pg_catalog.to_regclass($1) AS relation', [
@@ -6716,15 +7547,14 @@ describe('convergePg', () => {
 		await pool.query(`CREATE SEQUENCE "${schema}"."invoiceNumberSeq"`);
 
 		await expect(
-			convergePhysicalPg(
-				pool,
-				createPgPhysicalModel({
+			migratePg(pool, {
+				physical: createPgPhysicalModel({
 					mode: 'logical',
 					model: desired,
 					schema,
 					dbCasing: 'snake_case',
 				}),
-			),
+			}),
 		).rejects.toThrow(
 			`ALTER SEQUENCE "${schema}"."invoiceNumberSeq" RENAME TO "invoice_number_seq"`,
 		);
@@ -6790,12 +7620,12 @@ describe('convergePg', () => {
 				},
 			]);
 
-			await expect(convergePg(pool, desired, { schema })).rejects.toMatchObject(
-				{
-					refusal: 'unsupported-change',
-					detail: expect.stringContaining('partial_unique_parent(external_id)'),
-				},
-			);
+			await expect(
+				migratePgInternal(pool, desired, { schema }),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: expect.stringContaining('partial_unique_parent(external_id)'),
+			});
 			for (const tableName of ['partial_unique_parent', 'partial_unique_child'])
 				await expect(
 					pool.query('SELECT pg_catalog.to_regclass($1) AS relation', [
@@ -6809,7 +7639,9 @@ describe('convergePg', () => {
 		const pool = await getTestPool();
 		await pool.query(`CREATE SEQUENCE "${schema}"."undeclared_sequence"`);
 
-		await expect(convergePg(pool, model([]), { schema })).resolves.toEqual({
+		await expect(
+			migratePgInternal(pool, model([]), { schema }),
+		).resolves.toEqual({
 			kind: 'no-drift',
 			applied: [],
 		});
@@ -6828,7 +7660,9 @@ describe('convergePg', () => {
 		);
 
 		await expect(
-			convergePg(pool, model([table('enum_scope_items', false)]), { schema }),
+			migratePgInternal(pool, model([table('enum_scope_items', false)]), {
+				schema,
+			}),
 		).resolves.toMatchObject({ kind: 'applied' });
 		await expect(
 			managed(address(databaseId, 'table', 'enum_scope_items')),
@@ -6847,7 +7681,9 @@ describe('convergePg', () => {
 			rows: [{ enumlabel: 'calm' }, { enumlabel: 'busy' }],
 		});
 		await expect(
-			convergePg(pool, model([table('enum_scope_items', false)]), { schema }),
+			migratePgInternal(pool, model([table('enum_scope_items', false)]), {
+				schema,
+			}),
 		).resolves.toEqual({ kind: 'no-drift', applied: [] });
 	});
 
@@ -6858,7 +7694,7 @@ describe('convergePg', () => {
 		);
 
 		await expect(
-			convergePg(
+			migratePgInternal(
 				pool,
 				model([], [], [{ name: 'declared_mood', values: ['calm'] }]),
 				{ schema },
@@ -6903,7 +7739,9 @@ describe('convergePg', () => {
 			},
 		]);
 
-		await expect(convergePg(pool, desired, { schema })).resolves.toMatchObject({
+		await expect(
+			migratePgInternal(pool, desired, { schema }),
+		).resolves.toMatchObject({
 			kind: 'applied',
 		});
 		for (const [tableName, indexName] of [
@@ -6961,7 +7799,7 @@ describe('convergePg', () => {
 			],
 		});
 		await expect(
-			convergePg(pool, model([parent, child(true)]), { schema }),
+			migratePgInternal(pool, model([parent, child(true)]), { schema }),
 		).resolves.toMatchObject({ kind: 'applied' });
 		await expect(
 			pool.query(
@@ -6971,7 +7809,10 @@ describe('convergePg', () => {
 		).resolves.toMatchObject({ rows: [{ convalidated: false }] });
 
 		const valid = model([parent, child(false)]);
-		const checked = await convergePg(pool, valid, { schema, mode: 'check' });
+		const checked = await migratePgInternal(pool, valid, {
+			schema,
+			mode: 'check',
+		});
 		expect(checked).toMatchObject({
 			kind: 'would-apply',
 			steps: [{ kind: 'validate_constraint' }],
@@ -6979,7 +7820,7 @@ describe('convergePg', () => {
 		expect(
 			(checked as { readonly steps: readonly unknown[] }).steps,
 		).toHaveLength(1);
-		await expect(convergePg(pool, valid, { schema })).resolves.toEqual({
+		await expect(migratePgInternal(pool, valid, { schema })).resolves.toEqual({
 			kind: 'applied',
 			applied: ['validate_constraint'],
 		});
@@ -6990,7 +7831,7 @@ describe('convergePg', () => {
 			),
 		).resolves.toMatchObject({ rows: [{ convalidated: true }] });
 		await expect(
-			convergePg(pool, valid, { schema, mode: 'check' }),
+			migratePgInternal(pool, valid, { schema, mode: 'check' }),
 		).resolves.toEqual({ kind: 'no-drift' });
 	});
 
@@ -7023,7 +7864,7 @@ describe('convergePg', () => {
 		};
 		const desired = [parent, declaredFirst, declaredSecond];
 		await expect(
-			convergePg(pool, model(desired), { schema }),
+			migratePgInternal(pool, model(desired), { schema }),
 		).resolves.toMatchObject({ kind: 'applied' });
 		// Live names chosen so that table order and name order disagree with comparison order.
 		for (const [tableName, generated, name] of [
@@ -7038,7 +7879,7 @@ describe('convergePg', () => {
 			`converge refuses foreign key ${name} on ${tableName}: it is NOT ENFORCED; remove the rows that break it, then run ALTER TABLE "${schema}"."${tableName}" ALTER CONSTRAINT "${name}" ENFORCED`;
 
 		await expect(
-			convergePg(pool, model(desired), { schema }),
+			migratePgInternal(pool, model(desired), { schema }),
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail: [
@@ -7069,13 +7910,13 @@ describe('convergePg', () => {
 			],
 		};
 		await expect(
-			convergePg(pool, model([parent, child]), { schema }),
+			migratePgInternal(pool, model([parent, child]), { schema }),
 		).resolves.toMatchObject({ kind: 'applied' });
 		await pool.query(
 			`ALTER TABLE "${schema}"."enforce_first_child" ALTER CONSTRAINT "fk_enforce_first_child_parent_id" NOT ENFORCED; CREATE TABLE "${schema}"."enforce_adopt_mismatch" ("id" integer NOT NULL PRIMARY KEY)`,
 		);
 		await expect(
-			convergePg(
+			migratePgInternal(
 				pool,
 				model([parent, child, legacyTable('enforce_adopt_mismatch')]),
 				{ schema },
@@ -7118,7 +7959,7 @@ describe('convergePg', () => {
 				schema: target,
 			});
 			await expect(
-				convergePhysicalPg(pool, physical, { initialize: 'pristine' }),
+				migratePg(pool, { physical }, { initialize: 'pristine' }),
 			).resolves.toMatchObject({ kind: 'applied' });
 			const orm = createOrm({
 				schema: desired,
@@ -7131,9 +7972,9 @@ describe('convergePg', () => {
 				);
 			const before = (await lookupIndexes()).rows;
 			await expect(
-				convergePhysicalPg(pool, physical, { mode: 'check' }),
+				migratePg(pool, { physical }, { mode: 'check' }),
 			).resolves.toEqual({ kind: 'no-drift' });
-			await expect(convergePhysicalPg(pool, physical)).resolves.toEqual({
+			await expect(migratePg(pool, { physical })).resolves.toEqual({
 				kind: 'no-drift',
 				applied: [],
 			});
@@ -7200,7 +8041,7 @@ describe('convergePg', () => {
 		const autoIndexName = physical.model.getTable(
 			'fk_auto_index_default_child',
 		)!.foreignKeys[0]!.autoIndexName!;
-		await expect(convergePhysicalPg(pool, physical)).resolves.toMatchObject({
+		await expect(migratePg(pool, { physical })).resolves.toMatchObject({
 			kind: 'applied',
 		});
 		await expect(
@@ -7211,7 +8052,7 @@ describe('convergePg', () => {
 			rows: [{ relation: `${schema}.${autoIndexName}` }],
 		});
 		await expect(
-			convergePhysicalPg(pool, physical, { mode: 'check' }),
+			migratePg(pool, { physical }, { mode: 'check' }),
 		).resolves.toEqual({ kind: 'no-drift' });
 	});
 
@@ -7234,9 +8075,13 @@ describe('convergePg', () => {
 					model: desired,
 					schema: target,
 				});
-			await convergePhysicalPg(pool, physical(defineSchema(tables).model), {
-				initialize: 'pristine',
-			});
+			await migratePg(
+				pool,
+				{ physical: physical(defineSchema(tables).model) },
+				{
+					initialize: 'pristine',
+				},
+			);
 			const indexes = async () =>
 				(
 					await pool.query(
@@ -7278,7 +8123,8 @@ describe('convergePg', () => {
 			expect(() => generateDownSQL(collision)).toThrow(collisionMessage);
 			for (const name of [undefined, 'idx_children_parent_id']) {
 				await expect(
-					convergePhysicalPg(pool, withPartialIndex(name), {
+					migratePg(pool, {
+						physical: withPartialIndex(name),
 						existingTableIndexes: 'build-in-transaction',
 					}),
 				).rejects.toMatchObject({
@@ -7299,7 +8145,8 @@ describe('convergePg', () => {
 				`DROP INDEX IF EXISTS "${target}"."idx_children_parent_id_active";`,
 			]);
 			await expect(
-				convergePhysicalPg(pool, desired, {
+				migratePg(pool, {
+					physical: desired,
 					existingTableIndexes: 'build-in-transaction',
 				}),
 			).resolves.toMatchObject({
@@ -7314,7 +8161,7 @@ describe('convergePg', () => {
 				},
 			]);
 			await expect(
-				convergePhysicalPg(pool, desired, { mode: 'check' }),
+				migratePg(pool, { physical: desired }, { mode: 'check' }),
 			).resolves.toEqual({ kind: 'no-drift' });
 			const childModel = defineSchema(tables, {
 				children: {
@@ -7346,7 +8193,7 @@ describe('convergePg', () => {
 				]),
 			});
 			await expect(
-				convergePhysicalPg(pool, newTableCollision, { mode: 'check' }),
+				migratePg(pool, { physical: newTableCollision }, { mode: 'check' }),
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				detail:
@@ -7398,10 +8245,10 @@ describe('convergePg', () => {
 				]),
 			});
 			await expect(
-				convergePhysicalPg(pool, physical, { initialize: 'adopt-existing' }),
+				migratePg(pool, { physical }, { initialize: 'adopt-existing' }),
 			).resolves.toMatchObject({ kind: 'applied' });
 			await expect(
-				convergePhysicalPg(pool, physical, { mode: 'check' }),
+				migratePg(pool, { physical }, { mode: 'check' }),
 			).resolves.toEqual({ kind: 'no-drift' });
 		} finally {
 			await dropSchema(adoptionSchema);
@@ -7431,7 +8278,7 @@ describe('convergePg', () => {
 		]);
 
 		await expect(
-			convergePg(pool, desired, { schema, fkAutoIndex: false }),
+			migratePgInternal(pool, desired, { schema, fkAutoIndex: false }),
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail: expect.stringContaining(
@@ -7493,7 +8340,7 @@ describe('convergePg', () => {
 			]);
 
 		await expect(
-			convergePg(pool, desired(), { schema, fkAutoIndex: false }),
+			migratePgInternal(pool, desired(), { schema, fkAutoIndex: false }),
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail: expect.stringContaining(
@@ -7501,7 +8348,7 @@ describe('convergePg', () => {
 			),
 		});
 		await expect(
-			convergePg(
+			migratePgInternal(
 				pool,
 				desired([
 					{ name: `${unindexedChild}_parent_id_index`, columns: ['parent_id'] },
@@ -7510,7 +8357,7 @@ describe('convergePg', () => {
 			),
 		).resolves.toMatchObject({ kind: 'applied' });
 		await expect(
-			convergePg(
+			migratePgInternal(
 				pool,
 				desired([
 					{ name: `${unindexedChild}_parent_id_index`, columns: ['parent_id'] },
@@ -7536,13 +8383,17 @@ describe('convergePg', () => {
 		const prefix = 'fk_coverage_converge';
 		const desired = fkCoverageModel(prefix);
 
-		await expect(convergePg(pool, desired, { schema })).resolves.toMatchObject({
+		await expect(
+			migratePgInternal(pool, desired, { schema }),
+		).resolves.toMatchObject({
 			kind: 'applied',
 		});
-		await expect(convergePg(pool, desired, { schema })).resolves.toEqual({
-			kind: 'no-drift',
-			applied: [],
-		});
+		await expect(migratePgInternal(pool, desired, { schema })).resolves.toEqual(
+			{
+				kind: 'no-drift',
+				applied: [],
+			},
+		);
 		for (const [tableName, indexes] of [
 			[`${prefix}_projects`, [`pk_${prefix}_projects`]],
 			[`${prefix}_project_state`, [`pk_${prefix}_project_state`]],
@@ -7565,7 +8416,9 @@ describe('convergePg', () => {
 	it('admits a new-table child that targets an existing managed table', async () => {
 		const pool = await getTestPool();
 		await expect(
-			convergePg(pool, model([table('managed_parent', false)]), { schema }),
+			migratePgInternal(pool, model([table('managed_parent', false)]), {
+				schema,
+			}),
 		).resolves.toMatchObject({ kind: 'applied' });
 		const desired = model([
 			table('managed_parent', false),
@@ -7589,15 +8442,17 @@ describe('convergePg', () => {
 				],
 			},
 		]);
-		await expect(convergePg(pool, desired, { schema })).resolves.toEqual({
-			kind: 'applied',
-			applied: [
-				'create_table',
-				'create_index',
-				'add_foreign_key',
-				'add_check_constraint',
-			],
-		});
+		await expect(migratePgInternal(pool, desired, { schema })).resolves.toEqual(
+			{
+				kind: 'applied',
+				applied: [
+					'create_table',
+					'create_index',
+					'add_foreign_key',
+					'add_check_constraint',
+				],
+			},
+		);
 		await expect(
 			pool.query(
 				'SELECT convalidated FROM pg_catalog.pg_constraint WHERE conrelid = $1::regclass AND contype = $2',
@@ -7610,7 +8465,9 @@ describe('convergePg', () => {
 		const pool = await getTestPool();
 		await pool.query(`CREATE SEQUENCE "${schema}"."unmanaged_sequence"`);
 		await expect(
-			convergePg(pool, model([], [{ name: 'unmanaged_sequence' }]), { schema }),
+			migratePgInternal(pool, model([], [{ name: 'unmanaged_sequence' }]), {
+				schema,
+			}),
 		).rejects.toMatchObject({ refusal: 'unmanaged-object' });
 	});
 
@@ -7618,10 +8475,12 @@ describe('convergePg', () => {
 		const pool = await getTestPool();
 		const databaseId = await database();
 		await expect(
-			convergePg(pool, model([table('add_column_fixture', false)]), { schema }),
+			migratePgInternal(pool, model([table('add_column_fixture', false)]), {
+				schema,
+			}),
 		).resolves.toMatchObject({ kind: 'applied' });
 		await expect(
-			convergePg(pool, model([table('add_column_fixture')]), { schema }),
+			migratePgInternal(pool, model([table('add_column_fixture')]), { schema }),
 		).resolves.toMatchObject({ kind: 'applied' });
 		await expect(
 			pool.query(
@@ -7688,7 +8547,7 @@ describe('convergePg', () => {
 					fkAutoIndex: false,
 				});
 				await expect(
-					convergePhysicalPg(pool, disabled, { initialize: 'pristine' }),
+					migratePg(pool, { physical: disabled }, { initialize: 'pristine' }),
 				).rejects.toMatchObject({
 					refusal: 'unsupported-change',
 					detail: expect.stringContaining('children.parent_id'),
@@ -7701,7 +8560,9 @@ describe('convergePg', () => {
 						)
 					).rows,
 				).toEqual([{ parent: null, child: null }]);
-				await expect(convergePhysicalPg(pool, enabled)).resolves.toMatchObject({
+				await expect(
+					migratePg(pool, { physical: enabled }),
+				).resolves.toMatchObject({
 					kind: 'applied',
 				});
 				expect(
@@ -7733,7 +8594,7 @@ describe('convergePg', () => {
 					],
 				};
 				const declaration = model([parents, indexed]);
-				await convergePg(
+				await migratePgInternal(
 					pool,
 					model([parents, { ...indexed, foreignKeys: [] }]),
 					{
@@ -7742,7 +8603,7 @@ describe('convergePg', () => {
 					},
 				);
 				await expect(
-					convergePg(pool, declaration, { schema: target }),
+					migratePgInternal(pool, declaration, { schema: target }),
 				).resolves.toMatchObject({
 					kind: 'applied',
 					applied: expect.arrayContaining(['add_foreign_key']),
@@ -7757,7 +8618,10 @@ describe('convergePg', () => {
 					rows: [{ name: `${target}.child_partial` }],
 				});
 				await expect(
-					convergePg(pool, declaration, { schema: target, mode: 'check' }),
+					migratePgInternal(pool, declaration, {
+						schema: target,
+						mode: 'check',
+					}),
 				).resolves.toEqual({ kind: 'no-drift' });
 			} finally {
 				await dropSchema(target);
@@ -7770,20 +8634,26 @@ describe('convergePg', () => {
 			await createSchema(target);
 			try {
 				const declaration = model([parents, children]);
-				await convergePg(pool, declaration, {
+				await migratePgInternal(pool, declaration, {
 					schema: target,
 					initialize: 'pristine',
 				});
 				await pool.query(`DROP INDEX "${target}".idx_children_parent_id`);
 				await expect(
-					convergePg(pool, declaration, { schema: target, mode: 'check' }),
+					migratePgInternal(pool, declaration, {
+						schema: target,
+						mode: 'check',
+					}),
 				).resolves.toEqual({ kind: 'no-drift' });
 				for (const settings of [
 					{},
 					{ existingTableIndexes: 'build-in-transaction' } as const,
 				]) {
 					await expect(
-						convergePg(pool, declaration, { schema: target, ...settings }),
+						migratePgInternal(pool, declaration, {
+							schema: target,
+							...settings,
+						}),
 					).resolves.toEqual({ kind: 'no-drift', applied: [] });
 				}
 				await expect(
@@ -7835,7 +8705,7 @@ describe('convergePg', () => {
 					]);
 				const oid = (await read()).rows[0]!.oid;
 				await expect(
-					convergePg(pool, declared, {
+					migratePgInternal(pool, declared, {
 						schema: target,
 						initialize: 'adopt-existing',
 						fkAutoIndex: false,
@@ -7849,7 +8719,7 @@ describe('convergePg', () => {
 				).resolves.toMatchObject({ rows: [{ count: 0 }] });
 				for (const fkAutoIndex of [true, false]) {
 					await expect(
-						convergePg(pool, declared, { schema: target, fkAutoIndex }),
+						migratePgInternal(pool, declared, { schema: target, fkAutoIndex }),
 					).resolves.toEqual({ kind: 'no-drift', applied: [] });
 				}
 			} finally {
@@ -7863,7 +8733,7 @@ describe('convergePg', () => {
 			await createSchema(target);
 			try {
 				const declaration = model([parents, children]);
-				await convergePg(pool, model([parents]), {
+				await migratePgInternal(pool, model([parents]), {
 					schema: target,
 					initialize: 'pristine',
 				});
@@ -7875,7 +8745,7 @@ describe('convergePg', () => {
 					[`${target}.idx_children_parent_id`],
 				);
 				await expect(
-					convergePg(pool, declaration, { schema: target }),
+					migratePgInternal(pool, declaration, { schema: target }),
 				).resolves.toMatchObject({ kind: 'applied' });
 				await expect(
 					pool.query(
@@ -7927,7 +8797,7 @@ describe('convergePg', () => {
 						)
 					).rows;
 				await expect(
-					convergePg(pool, model([parents, authored]), {
+					migratePgInternal(pool, model([parents, authored]), {
 						schema: target,
 						initialize: 'pristine',
 					}),
@@ -7942,7 +8812,7 @@ describe('convergePg', () => {
 					{ name: 'idx_children_parent_id', kind: 'observed' },
 				]);
 				await expect(
-					convergePg(pool, model([parents, children]), {
+					migratePgInternal(pool, model([parents, children]), {
 						schema: target,
 					}),
 				).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
@@ -7957,7 +8827,7 @@ describe('convergePg', () => {
 					{ name: 'idx_children_parent_id', kind: 'retire-intent' },
 				]);
 				await expect(
-					convergePg(pool, model([parents, children]), {
+					migratePgInternal(pool, model([parents, children]), {
 						schema: target,
 						mode: 'check',
 					}),
@@ -8170,8 +9040,11 @@ describe('convergePg', () => {
 						.getTable('children')!
 						.foreignKeys.map((fk) => fk.autoIndexName),
 				).toEqual(['idx_children_parent_id']);
-				for (const statement of generateDDL(initial))
-					await pool.query(statement);
+				await migratePg(
+					pool,
+					{ physical: initial },
+					{ mode: 'apply', initialize: 'pristine' },
+				);
 				await expect(
 					pool.query(
 						`SELECT i.relname AS lookup FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid
@@ -8198,6 +9071,52 @@ describe('convergePg', () => {
 								: 'idx_children_parent_id_fk1',
 					})),
 				);
+				for (const snapshot of [withOldCarrier, { ...withOldCarrier }]) {
+					await expect(
+						migratePg(pool, { physical: snapshot }, { mode: 'check' }),
+					).rejects.toMatchObject({
+						refusal: 'unmanaged-object',
+						changes: [
+							{
+								kind: 'drop_index',
+								table: 'children',
+								index: 'idx_children_parent_id',
+							},
+						],
+						detail:
+							'converge refuses drop_index idx_children_parent_id on children: dbsp does not manage it',
+					});
+				}
+				const {
+					mode,
+					schema: rebuiltSchema,
+					fkAutoIndex,
+					automaticIndexes,
+					model: rebuiltModel,
+					inventory,
+					claims,
+				} = withOldCarrier;
+				await expect(
+					migratePg(
+						pool,
+						{
+							physical: {
+								mode,
+								schema: rebuiltSchema,
+								fkAutoIndex,
+								automaticIndexes,
+								model: rebuiltModel,
+								inventory,
+								claims,
+							},
+						},
+						{ mode: 'check' },
+					),
+				).rejects.toMatchObject({
+					refusal: 'invalid-options',
+					detail:
+						'migration program.physical must preserve the snapshot from createPgPhysicalModel in this adapter instance',
+				});
 				const compared = await comparePhysicalDatabaseSchema(
 					createPgAdapter(pool),
 					withOldCarrier,
@@ -8237,7 +9156,7 @@ describe('convergePg', () => {
 					};
 					const name = `${target}.idx_children_parent_id`;
 					await expect(
-						convergePg(pool, model([parents, authored]), {
+						migratePgInternal(pool, model([parents, authored]), {
 							schema: target,
 							initialize: 'pristine',
 						}),
@@ -8255,7 +9174,9 @@ describe('convergePg', () => {
 						const newOid = (await read()).rows[0]!.oid;
 						expect(newOid).not.toBe(initial);
 						await expect(
-							convergePg(pool, model([parents, children]), { schema: target }),
+							migratePgInternal(pool, model([parents, children]), {
+								schema: target,
+							}),
 						).rejects.toMatchObject({
 							refusal: 'unmanaged-object',
 							detail: expect.stringContaining('stale'),
@@ -8266,7 +9187,9 @@ describe('convergePg', () => {
 						return;
 					}
 					await expect(
-						convergePg(pool, model([parents, children]), { schema: target }),
+						migratePgInternal(pool, model([parents, children]), {
+							schema: target,
+						}),
 					).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
 					await expect(read()).resolves.toMatchObject({
 						rows: [{ oid: null }],
@@ -8333,7 +9256,7 @@ describe('convergePg', () => {
 				schema: target,
 			});
 			await expect(
-				convergePhysicalPg(pool, initial, { initialize: 'pristine' }),
+				migratePg(pool, { physical: initial }, { initialize: 'pristine' }),
 			).resolves.toMatchObject({ kind: 'applied' });
 			const observed = await createPgAdapter(pool).introspect({
 				schema: source,
@@ -8347,7 +9270,9 @@ describe('convergePg', () => {
 				model: observed,
 				schema: target,
 			});
-			await expect(convergePhysicalPg(pool, desired)).resolves.toMatchObject({
+			await expect(
+				migratePg(pool, { physical: desired }),
+			).resolves.toMatchObject({
 				kind: 'applied',
 			});
 			const result = await pool.query(
@@ -8368,21 +9293,27 @@ describe('convergePg', () => {
 		const name = 'external_index_no_drift_fixture';
 		const index = 'idx_external_index_no_drift';
 		const desired = model([table(name, false)]);
-		await expect(convergePg(pool, desired, { schema })).resolves.toMatchObject({
+		await expect(
+			migratePgInternal(pool, desired, { schema }),
+		).resolves.toMatchObject({
 			kind: 'applied',
 		});
 		await pool.query(
 			`CREATE INDEX "${index}" ON "${schema}"."${name}" ("id") WHERE "id" > 0`,
 		);
 
-		await expect(convergePg(pool, desired, { schema })).rejects.toMatchObject({
+		await expect(
+			migratePgInternal(pool, desired, { schema }),
+		).rejects.toMatchObject({
 			refusal: 'unmanaged-object',
 		});
 		const externalOptions = {
 			schema,
 			externalIndexes: [{ table: name, name: index }],
 		};
-		await expect(convergePg(pool, desired, externalOptions)).resolves.toEqual({
+		await expect(
+			migratePgInternal(pool, desired, externalOptions),
+		).resolves.toEqual({
 			kind: 'no-drift',
 			applied: [],
 		});
@@ -8408,7 +9339,9 @@ describe('convergePg', () => {
 				],
 			},
 		]);
-		await expect(convergePg(pool, desired, { schema })).resolves.toMatchObject({
+		await expect(
+			migratePgInternal(pool, desired, { schema }),
+		).resolves.toMatchObject({
 			kind: 'applied',
 		});
 		await pool.query(
@@ -8416,7 +9349,7 @@ describe('convergePg', () => {
 		);
 
 		await expect(
-			convergePg(pool, desired, { schema, mode: 'check' }),
+			migratePgInternal(pool, desired, { schema, mode: 'check' }),
 		).rejects.toMatchObject({
 			refusal: 'unmanaged-object',
 			changes: [
@@ -8432,7 +9365,7 @@ describe('convergePg', () => {
 			externalIndexes: [{ table: name, name: manualIndex }],
 		};
 		await expect(
-			convergePg(pool, desired, manualExternal),
+			migratePgInternal(pool, desired, manualExternal),
 		).resolves.toMatchObject({ kind: 'no-drift' });
 
 		await pool.query(
@@ -8456,7 +9389,7 @@ describe('convergePg', () => {
 			]),
 		);
 		await expect(
-			convergePg(pool, desired, manualExternal),
+			migratePgInternal(pool, desired, manualExternal),
 		).rejects.toMatchObject({
 			refusal: 'unmanaged-object',
 			changes: [
@@ -8467,7 +9400,7 @@ describe('convergePg', () => {
 			],
 		});
 		await expect(
-			convergePg(pool, desired, {
+			migratePgInternal(pool, desired, {
 				...manualExternal,
 				externalIndexes: [
 					{ table: name, name: manualIndex },
@@ -8496,14 +9429,17 @@ describe('convergePg', () => {
 			indexes: [],
 		};
 		await expect(
-			convergePg(pool, model([serialTable]), { schema }),
+			migratePgInternal(pool, model([serialTable]), { schema }),
 		).resolves.toMatchObject({ kind: 'applied' });
 
 		const warning = vi.fn();
 		setLogger({ warn: warning });
 		try {
 			await expect(
-				convergePg(pool, model([serialTable]), { schema, mode: 'check' }),
+				migratePgInternal(pool, model([serialTable]), {
+					schema,
+					mode: 'check',
+				}),
 			).resolves.toMatchObject({ kind: 'no-drift' });
 			expect(warning).not.toHaveBeenCalled();
 
@@ -8525,7 +9461,7 @@ describe('convergePg', () => {
 			await createSchema(pristineSchema);
 			try {
 				await expect(
-					convergePg(pool, model([defaultedTable]), {
+					migratePgInternal(pool, model([defaultedTable]), {
 						schema: pristineSchema,
 						initialize: 'pristine',
 					}),
@@ -8544,7 +9480,7 @@ describe('convergePg', () => {
 		const name = 'external_index_add_column_fixture';
 		const index = 'idx_external_index_add_column';
 		await expect(
-			convergePg(pool, model([table(name, false)]), { schema }),
+			migratePgInternal(pool, model([table(name, false)]), { schema }),
 		).resolves.toMatchObject({ kind: 'applied' });
 		await pool.query(
 			`CREATE INDEX "${index}" ON "${schema}"."${name}" ("id") WHERE "id" > 0`,
@@ -8555,7 +9491,7 @@ describe('convergePg', () => {
 		};
 
 		await expect(
-			convergePg(pool, model([table(name)]), externalOptions),
+			migratePgInternal(pool, model([table(name)]), externalOptions),
 		).resolves.toEqual({ kind: 'applied', applied: ['add_column'] });
 		await expect(
 			pool.query(
@@ -8571,7 +9507,9 @@ describe('convergePg', () => {
 		const external = 'idx_external_index_named';
 		const remaining = 'idx_external_index_remaining';
 		const desired = model([table(name, false)]);
-		await expect(convergePg(pool, desired, { schema })).resolves.toMatchObject({
+		await expect(
+			migratePgInternal(pool, desired, { schema }),
+		).resolves.toMatchObject({
 			kind: 'applied',
 		});
 		for (const index of [external, remaining]) {
@@ -8585,7 +9523,7 @@ describe('convergePg', () => {
 		};
 
 		await expect(
-			convergePg(pool, desired, externalOptions),
+			migratePgInternal(pool, desired, externalOptions),
 		).rejects.toMatchObject({
 			refusal: 'unmanaged-object',
 			changes: [expect.objectContaining({ kind: 'drop_index' })],
@@ -8608,14 +9546,16 @@ describe('convergePg', () => {
 		const name = 'defaulted_domain_fixture';
 		try {
 			await expect(
-				convergePg(dedicatedPool, model([table(name, false)]), { schema }),
+				migratePgInternal(dedicatedPool, model([table(name, false)]), {
+					schema,
+				}),
 			).resolves.toMatchObject({ kind: 'applied' });
 			await dedicatedPool.query(
 				`INSERT INTO "${schema}"."${name}" ("id") VALUES (1)`,
 			);
 
 			await expect(
-				convergePg(
+				migratePgInternal(
 					dedicatedPool,
 					model([
 						{
@@ -8690,11 +9630,11 @@ describe('convergePg', () => {
 		] satisfies TableIR['columns'];
 
 		await expect(
-			convergePg(pool, model([table(name, false)]), { schema }),
+			migratePgInternal(pool, model([table(name, false)]), { schema }),
 		).resolves.toMatchObject({ kind: 'applied' });
 		await pool.query(`INSERT INTO "${schema}"."${name}" ("id") VALUES (1)`);
 		await expect(
-			convergePg(
+			migratePgInternal(
 				pool,
 				model([
 					{
@@ -8761,7 +9701,7 @@ describe('convergePg', () => {
 				managed(address(databaseId, 'column', column.name, root)),
 			).resolves.toBe(true);
 		await expect(
-			convergePg(
+			migratePgInternal(
 				pool,
 				model([
 					{
@@ -8788,10 +9728,12 @@ describe('convergePg', () => {
 				],
 			},
 		]);
-		await expect(convergePg(pool, relaxed, { schema })).resolves.toEqual({
-			kind: 'applied',
-			applied: ['alter_column_nullable'],
-		});
+		await expect(migratePgInternal(pool, relaxed, { schema })).resolves.toEqual(
+			{
+				kind: 'applied',
+				applied: ['alter_column_nullable'],
+			},
+		);
 		await expect(
 			pool.query(
 				`UPDATE "${schema}"."${name}" SET is_primary = NULL WHERE id = 1 RETURNING is_primary`,
@@ -8819,11 +9761,11 @@ describe('convergePg', () => {
 		const name = 'escaped_default_fixture';
 		const value = "O'Reilly\\backslash";
 		await expect(
-			convergePg(pool, model([table(name, false)]), { schema }),
+			migratePgInternal(pool, model([table(name, false)]), { schema }),
 		).resolves.toMatchObject({ kind: 'applied' });
 		await pool.query(`INSERT INTO "${schema}"."${name}" ("id") VALUES (1)`);
 		await expect(
-			convergePg(
+			migratePgInternal(
 				pool,
 				model([
 					{
@@ -8869,10 +9811,10 @@ describe('convergePg', () => {
 			const pool = await getTestPool();
 			const name = `refused_${column.name}_fixture`;
 			await expect(
-				convergePg(pool, model([table(name, false)]), { schema }),
+				migratePgInternal(pool, model([table(name, false)]), { schema }),
 			).resolves.toMatchObject({ kind: 'applied' });
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						{
@@ -8885,7 +9827,7 @@ describe('convergePg', () => {
 					]),
 					{ schema },
 				),
-			).rejects.toBeInstanceOf(PgConvergeRefusalError);
+			).rejects.toBeInstanceOf(PgMigrateRefusalError);
 			await expect(
 				pool.query(
 					'SELECT count(*)::text AS count FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 AND column_name = $3',
@@ -8902,9 +9844,9 @@ describe('convergePg', () => {
 		const desired = model(names.map((name) => table(name)));
 		await pool.query(`CREATE TABLE "${schema}"."resume_two" ("other" integer)`);
 
-		await expect(convergePg(pool, desired, { schema })).rejects.toBeInstanceOf(
-			PgConvergeRefusalError,
-		);
+		await expect(
+			migratePgInternal(pool, desired, { schema }),
+		).rejects.toBeInstanceOf(PgMigrateRefusalError);
 		for (const name of ['resume_one', 'resume_three'])
 			await expect(
 				pool.query('SELECT pg_catalog.to_regclass($1) AS relation', [
@@ -8917,7 +9859,9 @@ describe('convergePg', () => {
 			]),
 		).resolves.toMatchObject({ rows: [{ exists: true }] });
 		await pool.query(`DROP TABLE "${schema}"."resume_two"`);
-		await expect(convergePg(pool, desired, { schema })).resolves.toMatchObject({
+		await expect(
+			migratePgInternal(pool, desired, { schema }),
+		).resolves.toMatchObject({
 			kind: 'applied',
 		});
 		for (const name of names) {
@@ -8949,7 +9893,7 @@ describe('convergePg', () => {
 			const before = await relationCount();
 
 			await expect(
-				convergePg(pool, model([]), { schema: absentLedgerSchema }),
+				migratePgInternal(pool, model([]), { schema: absentLedgerSchema }),
 			).rejects.toMatchObject({
 				refusal: 'ledger-absent',
 			});
@@ -8959,14 +9903,14 @@ describe('convergePg', () => {
 		}
 	});
 
-	it('initializes a fresh schema through convergePg, then reports no drift', async () => {
+	it('initializes a fresh schema through migratePgInternal, then reports no drift', async () => {
 		const initializedSchema = `converge_pristine_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
 		const pool = await getTestPool();
 		const name = 'fresh_items';
 		await createSchema(initializedSchema);
 		try {
 			await expect(
-				convergePg(pool, model([table(name)]), {
+				migratePgInternal(pool, model([table(name)]), {
 					schema: initializedSchema,
 					initialize: 'pristine',
 				}),
@@ -8977,7 +9921,7 @@ describe('convergePg', () => {
 				]),
 			).resolves.toMatchObject({ rows: [{ relation: expect.any(String) }] });
 			await expect(
-				convergePg(pool, model([table(name)]), {
+				migratePgInternal(pool, model([table(name)]), {
 					schema: initializedSchema,
 					initialize: 'pristine',
 				}),
@@ -9008,7 +9952,7 @@ describe('convergePg', () => {
 				[{ name: sequence }],
 			);
 			await expect(
-				convergePg(pool, firstModel, {
+				migratePgInternal(pool, firstModel, {
 					schema: initializedSchema,
 					initialize: 'adopt-existing',
 				}),
@@ -9022,7 +9966,7 @@ describe('convergePg', () => {
 				),
 			).resolves.toMatchObject({ rows: [{ code: '7' }] });
 			await expect(
-				convergePg(pool, firstModel, {
+				migratePgInternal(pool, firstModel, {
 					schema: initializedSchema,
 					initialize: 'adopt-existing',
 				}),
@@ -9033,7 +9977,7 @@ describe('convergePg', () => {
 				legacyTable(second, false),
 			]);
 			await expect(
-				convergePg(pool, expanded, {
+				migratePgInternal(pool, expanded, {
 					schema: initializedSchema,
 					initialize: 'adopt-existing',
 				}),
@@ -9061,13 +10005,13 @@ describe('convergePg', () => {
 			const desired = model([legacyTable(name, false)]);
 			const settle = async (initialize: 'never' | 'adopt-existing') => {
 				try {
-					return await convergePg(pool, desired, {
+					return await migratePgInternal(pool, desired, {
 						schema: initializedSchema,
 						mode: 'check',
 						initialize,
 					});
 				} catch (error) {
-					if (!(error instanceof PgConvergeRefusalError)) throw error;
+					if (!(error instanceof PgMigrateRefusalError)) throw error;
 					return { refusal: error.refusal };
 				}
 			};
@@ -9115,7 +10059,7 @@ describe('convergePg', () => {
 			);
 			const adoptedModel = model([legacyTable(adopted)]);
 			await expect(
-				convergePg(pool, adoptedModel, {
+				migratePgInternal(pool, adoptedModel, {
 					schema: initializedSchema,
 					initialize: 'adopt-existing',
 				}),
@@ -9124,14 +10068,14 @@ describe('convergePg', () => {
 				applied: ['adopt_table', 'adopt_index'],
 			});
 			await expect(
-				convergePg(pool, adoptedModel, {
+				migratePgInternal(pool, adoptedModel, {
 					schema: initializedSchema,
 					initialize: 'adopt-existing',
 				}),
 			).resolves.toEqual({ kind: 'no-drift', applied: [] });
 
 			const adoptedEvolved = model([evolve(adopted, 'nickname')]);
-			const standingCheck = await convergePg(pool, adoptedEvolved, {
+			const standingCheck = await migratePgInternal(pool, adoptedEvolved, {
 				schema: initializedSchema,
 				initialize: 'adopt-existing',
 				mode: 'check',
@@ -9145,13 +10089,13 @@ describe('convergePg', () => {
 					'add_column',
 				]);
 			await expect(
-				convergePg(pool, adoptedEvolved, {
+				migratePgInternal(pool, adoptedEvolved, {
 					schema: initializedSchema,
 					initialize: 'adopt-existing',
 				}),
 			).resolves.toEqual({ kind: 'applied', applied: ['add_column'] });
 			await expect(
-				convergePg(pool, adoptedEvolved, {
+				migratePgInternal(pool, adoptedEvolved, {
 					schema: initializedSchema,
 					initialize: 'adopt-existing',
 				}),
@@ -9159,13 +10103,13 @@ describe('convergePg', () => {
 
 			const createdModel = model([legacyTable(created)]);
 			await expect(
-				convergePg(pool, createdModel, {
+				migratePgInternal(pool, createdModel, {
 					schema: initializedSchema,
 					initialize: 'adopt-existing',
 				}),
 			).resolves.toMatchObject({ kind: 'applied' });
 			const createdEvolved = model([evolve(created, 'description')]);
-			const explicitCheck = await convergePg(pool, createdEvolved, {
+			const explicitCheck = await migratePgInternal(pool, createdEvolved, {
 				schema: initializedSchema,
 				mode: 'check',
 				initialize: 'never',
@@ -9179,13 +10123,13 @@ describe('convergePg', () => {
 					'add_column',
 				]);
 			await expect(
-				convergePg(pool, createdEvolved, {
+				migratePgInternal(pool, createdEvolved, {
 					schema: initializedSchema,
 					initialize: 'never',
 				}),
 			).resolves.toEqual({ kind: 'applied', applied: ['add_column'] });
 			await expect(
-				convergePg(pool, createdEvolved, {
+				migratePgInternal(pool, createdEvolved, {
 					schema: initializedSchema,
 					initialize: 'never',
 				}),
@@ -9205,7 +10149,7 @@ describe('convergePg', () => {
 				`CREATE TABLE "${initializedSchema}"."${name}" ("id" integer NOT NULL PRIMARY KEY, "code" integer NOT NULL); CREATE INDEX "${name}_code_index" ON "${initializedSchema}"."${name}" ("code")`,
 			);
 			await expect(
-				convergePg(pool, model([legacyTable(name, false)]), {
+				migratePgInternal(pool, model([legacyTable(name, false)]), {
 					schema: initializedSchema,
 					initialize: 'pristine',
 				}),
@@ -9222,7 +10166,7 @@ describe('convergePg', () => {
 				]),
 			).resolves.toMatchObject({ rows: [{ relation: null }] });
 			await expect(
-				convergePg(pool, model([legacyTable(name, false)]), {
+				migratePgInternal(pool, model([legacyTable(name, false)]), {
 					schema: initializedSchema,
 				}),
 			).rejects.toMatchObject({ refusal: 'ledger-absent' });
@@ -9242,7 +10186,7 @@ describe('convergePg', () => {
 				`CREATE TABLE "${initializedSchema}"."${first}" ("id" integer NOT NULL PRIMARY KEY, "code" integer NOT NULL); CREATE INDEX "${first}_code_index" ON "${initializedSchema}"."${first}" ("code")`,
 			);
 			await expect(
-				convergePg(pool, model([legacyTable(first, false)]), {
+				migratePgInternal(pool, model([legacyTable(first, false)]), {
 					schema: initializedSchema,
 					initialize: 'adopt-existing',
 				}),
@@ -9251,7 +10195,7 @@ describe('convergePg', () => {
 				`CREATE TABLE "${initializedSchema}"."${second}" ("id" integer NOT NULL PRIMARY KEY, "code" integer NOT NULL); CREATE INDEX "${second}_code_index" ON "${initializedSchema}"."${second}" ("code")`,
 			);
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([legacyTable(first, false), legacyTable(second, false)]),
 					{
@@ -9273,7 +10217,7 @@ describe('convergePg', () => {
 		try {
 			const settled = await Promise.allSettled(
 				Array.from({ length: 3 }, () =>
-					convergePg(pool, model([table(name)]), {
+					migratePgInternal(pool, model([table(name)]), {
 						schema: initializedSchema,
 						initialize: 'pristine',
 					}),
@@ -9284,11 +10228,11 @@ describe('convergePg', () => {
 					expect(['applied', 'no-drift']).toContain(outcome.value.kind);
 					continue;
 				}
-				if (!(outcome.reason instanceof PgConvergeRefusalError))
+				if (!(outcome.reason instanceof PgMigrateRefusalError))
 					throw outcome.reason;
 				expect(outcome.reason.refusal).toBe('busy');
 			}
-			const followUp = await convergePg(pool, model([table(name)]), {
+			const followUp = await migratePgInternal(pool, model([table(name)]), {
 				schema: initializedSchema,
 				initialize: 'pristine',
 			});
@@ -9304,7 +10248,7 @@ describe('convergePg', () => {
 					applied: ['create_table'],
 				});
 			await expect(
-				convergePg(pool, model([table(name)]), {
+				migratePgInternal(pool, model([table(name)]), {
 					schema: initializedSchema,
 					initialize: 'pristine',
 				}),
@@ -9329,7 +10273,7 @@ describe('convergePg', () => {
 				`CREATE TABLE "${initializedSchema}"."${name}" ("id" integer NOT NULL PRIMARY KEY, "code" integer NOT NULL, "extra" text NOT NULL); CREATE INDEX "${name}_code_index" ON "${initializedSchema}"."${name}" ("code"); INSERT INTO "${initializedSchema}"."${name}" VALUES (1, 7, 'preserve')`,
 			);
 			await expect(
-				convergePg(pool, model([legacyTable(name, false)]), {
+				migratePgInternal(pool, model([legacyTable(name, false)]), {
 					schema: initializedSchema,
 					initialize: 'adopt-existing',
 				}),
@@ -9363,7 +10307,7 @@ describe('convergePg', () => {
 		const name = 'declared_absent';
 		await createSchema(initializedSchema);
 		try {
-			const result = await convergePg(pool, model([legacyTable(name)]), {
+			const result = await migratePgInternal(pool, model([legacyTable(name)]), {
 				schema: initializedSchema,
 				initialize: 'adopt-existing',
 			});
@@ -9395,7 +10339,7 @@ describe('convergePg', () => {
 				[PG_LEDGER_SHAPE_VERSION + 1],
 			);
 			await expect(
-				convergePg(pool, model([]), {
+				migratePgInternal(pool, model([]), {
 					schema: initializedSchema,
 					initialize: 'adopt-existing',
 				}),
@@ -9423,11 +10367,11 @@ describe('convergePg', () => {
 			).rows[0]?.exists;
 		try {
 			expect(await schemaExists()).toBe(false);
-			const failure = await convergePg(pool, model([]), {
+			const failure = await migratePgInternal(pool, model([]), {
 				schema: absentSchema,
 				initialize: 'pristine',
 			}).catch((error: unknown) => error);
-			if (!(failure instanceof PgConvergeRefusalError)) throw failure;
+			if (!(failure instanceof PgMigrateRefusalError)) throw failure;
 			expect(failure).toMatchObject({
 				refusal: 'initialization-refused',
 				initialization: { home: { scope: 'schema', schema: absentSchema } },
@@ -9483,12 +10427,14 @@ describe('convergePg', () => {
 			},
 		};
 
-		await convergePg(pool, initial, { schema });
-		await expect(convergePg(pool, desired, { schema })).rejects.toMatchObject({
+		await migratePgInternal(pool, initial, { schema });
+		await expect(
+			migratePgInternal(pool, desired, { schema }),
+		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 		});
 		await expect(
-			convergePg(pool, desired, { schema, steps: [step] }),
+			migratePgInternal(pool, desired, { schema, steps: [step] }),
 		).resolves.toMatchObject({
 			kind: 'applied',
 			applied: [`application-step:${step.id}`],
@@ -9502,7 +10448,7 @@ describe('convergePg', () => {
 			rows: [{ definition: 'CHECK ((score > 10))' }],
 		});
 		await expect(
-			convergePg(pool, desired, { schema, steps: [step] }),
+			migratePgInternal(pool, desired, { schema, steps: [step] }),
 		).resolves.toEqual({
 			kind: 'no-drift',
 			applied: [],
@@ -9540,18 +10486,18 @@ describe('convergePg', () => {
 				);
 			},
 		};
-		await convergePg(pool, desired, { schema });
+		await migratePgInternal(pool, desired, { schema });
 		await pool.query(
 			`ALTER TABLE "${schema}"."${name}" ALTER COLUMN score TYPE bigint`,
 		);
 		await expect(
-			convergePg(pool, desired, { schema, steps: [step] }),
+			migratePgInternal(pool, desired, { schema, steps: [step] }),
 		).resolves.toMatchObject({
 			kind: 'applied',
 			applied: [`application-step:${step.id}`],
 		});
 		await expect(
-			convergePg(pool, desired, { schema, steps: [step] }),
+			migratePgInternal(pool, desired, { schema, steps: [step] }),
 		).resolves.toEqual({
 			kind: 'no-drift',
 			applied: [],
@@ -9566,7 +10512,7 @@ describe('convergePg', () => {
 			},
 		]);
 		await expect(
-			convergePg(pool, defaultChanged, { schema, steps: [step] }),
+			migratePgInternal(pool, defaultChanged, { schema, steps: [step] }),
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			changes: expect.arrayContaining([
@@ -9619,7 +10565,7 @@ describe('convergePg', () => {
 		await createSchema(freshSchema);
 		try {
 			await expect(
-				convergePg(pool, desired, {
+				migratePgInternal(pool, desired, {
 					schema: freshSchema,
 					initialize: 'pristine',
 					steps: [step],
@@ -9635,7 +10581,10 @@ describe('convergePg', () => {
 				),
 			).resolves.toMatchObject({ rows: [{ exists: true }] });
 			await expect(
-				convergePg(pool, desired, { schema: freshSchema, steps: [step] }),
+				migratePgInternal(pool, desired, {
+					schema: freshSchema,
+					steps: [step],
+				}),
 			).resolves.toEqual({ kind: 'no-drift', applied: [] });
 		} finally {
 			await dropSchema(freshSchema);
@@ -9666,13 +10615,13 @@ describe('convergePg', () => {
 			inspect: async () => 'healthy' as const,
 			apply: async () => undefined,
 		};
-		await convergePg(pool, desired, { schema });
+		await migratePgInternal(pool, desired, { schema });
 		await pool.query(`DROP INDEX "${schema}"."${indexName}"`);
 		await pool.query(
 			`CREATE INDEX "${indexName}" ON "${schema}"."${name}" (a, b)`,
 		);
 		await expect(
-			convergePg(pool, desired, { schema, steps: [step] }),
+			migratePgInternal(pool, desired, { schema, steps: [step] }),
 		).resolves.toEqual({
 			kind: 'no-drift',
 			applied: [],
@@ -9681,7 +10630,7 @@ describe('convergePg', () => {
 			`CREATE INDEX "${indexName}_unowned" ON "${schema}"."${name}" (a)`,
 		);
 		await expect(
-			convergePg(pool, desired, { schema, steps: [step] }),
+			migratePgInternal(pool, desired, { schema, steps: [step] }),
 		).rejects.toMatchObject({
 			refusal: 'unmanaged-object',
 			changes: expect.arrayContaining([
@@ -9710,7 +10659,7 @@ describe('convergePg', () => {
 			inspect: async () => 'unhealthy' as const,
 			apply: async () => undefined,
 		};
-		await convergePg(pool, desired, { schema });
+		await migratePgInternal(pool, desired, { schema });
 		await pool.query(
 			`ALTER TABLE "${schema}"."${name}" DROP CONSTRAINT "${checkName}"`,
 		);
@@ -9718,18 +10667,18 @@ describe('convergePg', () => {
 			...base,
 			owns: { checks: [{ table: name, name: checkName }] },
 		};
-		const ownedCheck = await convergePg(pool, desired, {
+		const ownedCheck = await migratePgInternal(pool, desired, {
 			schema,
 			mode: 'check',
 			steps: [owned],
 		});
 		expect(ownedCheck).toMatchObject({ kind: 'would-apply' });
-		const withoutOwns = await convergePg(pool, model([]), {
+		const withoutOwns = await migratePgInternal(pool, model([]), {
 			schema,
 			mode: 'check',
 			steps: [base],
 		});
-		const withoutOwnsAgain = await convergePg(pool, model([]), {
+		const withoutOwnsAgain = await migratePgInternal(pool, model([]), {
 			schema,
 			mode: 'check',
 			steps: [{ ...base }],
@@ -9754,13 +10703,13 @@ describe('convergePg', () => {
 				indexes: [{ name: indexName, columns: ['score'] }],
 			},
 		]);
-		await convergePg(pool, indexed, { schema });
+		await migratePgInternal(pool, indexed, { schema });
 		const indexStep = {
 			...base,
 			id: `${name}-index-assert`,
 			owns: { indexes: [{ table: indexedName, name: indexName }] },
 		};
-		const withEmptyChecks = await convergePg(pool, indexed, {
+		const withEmptyChecks = await migratePgInternal(pool, indexed, {
 			schema,
 			mode: 'check',
 			steps: [
@@ -9770,7 +10719,7 @@ describe('convergePg', () => {
 				},
 			],
 		});
-		const withIndexesOnly = await convergePg(pool, indexed, {
+		const withIndexesOnly = await migratePgInternal(pool, indexed, {
 			schema,
 			mode: 'check',
 			steps: [indexStep],
@@ -9781,7 +10730,7 @@ describe('convergePg', () => {
 		)
 			throw new Error('expected canonical ownership check plans');
 		expect(withEmptyChecks.planDigest).toBe(withIndexesOnly.planDigest);
-		const withoutIndexOwnership = await convergePg(pool, indexed, {
+		const withoutIndexOwnership = await migratePgInternal(pool, indexed, {
 			schema,
 			mode: 'check',
 			steps: [{ ...base, id: indexStep.id }],
@@ -9792,7 +10741,7 @@ describe('convergePg', () => {
 			withoutIndexOwnership.planDigest,
 		);
 		await expect(
-			convergePg(pool, desired, {
+			migratePgInternal(pool, desired, {
 				schema,
 				mode: 'check',
 				steps: [
@@ -9830,7 +10779,7 @@ describe('convergePg', () => {
 				await pool.query(
 					`CREATE TABLE "${adoptionSchema}"."${name}" (score integer NOT NULL PRIMARY KEY, CONSTRAINT "${name}_owned" CHECK (score > 0), CONSTRAINT "${name}_unowned" CHECK (${unownedExpression}))`,
 				);
-				return await convergePg(pool, makeAdoption(name), {
+				return await migratePgInternal(pool, makeAdoption(name), {
 					schema: adoptionSchema,
 					initialize: 'adopt-existing',
 					steps: [
@@ -9920,7 +10869,7 @@ describe('convergePg', () => {
 		await createSchema(freshSchema);
 		try {
 			await expect(
-				convergePg(pool, desired, {
+				migratePgInternal(pool, desired, {
 					schema: freshSchema,
 					initialize: 'pristine',
 					dbCasing: 'snake_case',
@@ -9928,7 +10877,7 @@ describe('convergePg', () => {
 				}),
 			).resolves.toMatchObject({ kind: 'applied' });
 			await expect(
-				convergePg(pool, desired, {
+				migratePgInternal(pool, desired, {
 					schema: freshSchema,
 					dbCasing: 'snake_case',
 					steps: [{ ...step, inspect: async () => 'healthy' as const }],
@@ -9985,7 +10934,7 @@ describe('convergePg', () => {
 			},
 		];
 		await expect(
-			convergePg(pool, desired, {
+			migratePgInternal(pool, desired, {
 				schema,
 				initialize: 'pristine',
 				steps,
@@ -10003,12 +10952,12 @@ describe('convergePg', () => {
 				state: 'healthy',
 			}),
 		]);
-		await expect(convergePg(pool, desired, { schema, steps })).resolves.toEqual(
-			{
-				kind: 'no-drift',
-				applied: [],
-			},
-		);
+		await expect(
+			migratePgInternal(pool, desired, { schema, steps }),
+		).resolves.toEqual({
+			kind: 'no-drift',
+			applied: [],
+		});
 		await pool.query(
 			`ALTER TABLE "${schema}"."${name}" DROP CONSTRAINT "${checkName}"`,
 		);
@@ -10016,17 +10965,17 @@ describe('convergePg', () => {
 			`ALTER TABLE "${schema}"."${name}" ADD CONSTRAINT "${checkName}" CHECK (score > 1)`,
 		);
 		await expect(
-			convergePg(pool, desired, { schema, steps }),
+			migratePgInternal(pool, desired, { schema, steps }),
 		).resolves.toMatchObject({
 			kind: 'applied',
 			applied: [`application-step:${id}`],
 		});
-		await expect(convergePg(pool, desired, { schema, steps })).resolves.toEqual(
-			{
-				kind: 'no-drift',
-				applied: [],
-			},
-		);
+		await expect(
+			migratePgInternal(pool, desired, { schema, steps }),
+		).resolves.toEqual({
+			kind: 'no-drift',
+			applied: [],
+		});
 	});
 
 	it('renders an owned enum CHECK in its target schema rather than the pool search_path', async () => {
@@ -10090,13 +11039,16 @@ describe('convergePg', () => {
 				`CREATE TYPE "${targetSchema}".status AS ENUM ('queued', 'done')`,
 			);
 			await expect(
-				convergePg(dedicatedPool, desired, {
+				migratePgInternal(dedicatedPool, desired, {
 					schema: targetSchema,
 					steps,
 				}),
 			).resolves.toMatchObject({ kind: 'applied' });
 			await expect(
-				convergePg(dedicatedPool, desired, { schema: targetSchema, steps }),
+				migratePgInternal(dedicatedPool, desired, {
+					schema: targetSchema,
+					steps,
+				}),
 			).resolves.toEqual({ kind: 'no-drift', applied: [] });
 		} finally {
 			try {
@@ -10151,14 +11103,14 @@ describe('convergePg', () => {
 		await createSchema(freshSchema);
 		try {
 			await expect(
-				convergePg(pool, desired, {
+				migratePgInternal(pool, desired, {
 					schema: freshSchema,
 					initialize: 'pristine',
 					steps,
 				}),
 			).resolves.toMatchObject({ kind: 'applied' });
 			await expect(
-				convergePg(pool, desired, { schema: freshSchema, steps }),
+				migratePgInternal(pool, desired, { schema: freshSchema, steps }),
 			).resolves.toEqual({ kind: 'no-drift', applied: [] });
 		} finally {
 			await dropSchema(freshSchema);
@@ -10202,7 +11154,11 @@ describe('convergePg', () => {
 				},
 			},
 		];
-		await convergePg(pool, desired, { schema, initialize: 'pristine', steps });
+		await migratePgInternal(pool, desired, {
+			schema,
+			initialize: 'pristine',
+			steps,
+		});
 		await pool.query(
 			`ALTER TABLE "${schema}"."${name}" DROP CONSTRAINT "${checkName}"`,
 		);
@@ -10212,7 +11168,7 @@ describe('convergePg', () => {
 			[schema, name, checkName],
 		);
 		await expect(
-			convergePg(pool, desired, { schema, mode: 'check', steps }),
+			migratePgInternal(pool, desired, { schema, mode: 'check', steps }),
 		).resolves.toMatchObject({
 			kind: 'would-apply',
 			steps: [
@@ -10273,7 +11229,11 @@ describe('convergePg', () => {
 				},
 			},
 		];
-		await convergePg(pool, desired, { schema, initialize: 'pristine', steps });
+		await migratePgInternal(pool, desired, {
+			schema,
+			initialize: 'pristine',
+			steps,
+		});
 		for (const [state, sql] of [
 			[
 				'absent',
@@ -10291,7 +11251,7 @@ describe('convergePg', () => {
 			await pool.query(sql);
 			observed.length = 0;
 			await expect(
-				convergePg(pool, desired, { schema, steps }),
+				migratePgInternal(pool, desired, { schema, steps }),
 			).resolves.toMatchObject({
 				kind: 'applied',
 			});
@@ -10336,7 +11296,7 @@ describe('convergePg', () => {
 		];
 		observed.length = 0;
 		await expect(
-			convergePg(pool, unrenderableDesired, {
+			migratePgInternal(pool, unrenderableDesired, {
 				schema,
 				steps: unrenderableSteps,
 			}),
@@ -10397,14 +11357,18 @@ describe('convergePg', () => {
 			},
 		];
 
-		await convergePg(pool, desired, { schema, initialize: 'pristine', steps });
+		await migratePgInternal(pool, desired, {
+			schema,
+			initialize: 'pristine',
+			steps,
+		});
 		observed.length = 0;
 		repairs = 0;
 		await pool.query(
 			`ALTER TABLE "${schema}"."${projects}" DROP CONSTRAINT positive`,
 		);
 		await expect(
-			convergePg(pool, desired, { schema, steps }),
+			migratePgInternal(pool, desired, { schema, steps }),
 		).resolves.toMatchObject({ kind: 'applied' });
 		expect(observed).toContainEqual(['absent', 'healthy']);
 		expect(observed).toContainEqual(['healthy', 'healthy']);
@@ -10461,7 +11425,7 @@ describe('convergePg', () => {
 		await createSchema(freshSchema);
 		try {
 			await expect(
-				convergePg(pool, desired, {
+				migratePgInternal(pool, desired, {
 					schema: freshSchema,
 					initialize: 'pristine',
 					dbCasing: 'snake_case',
@@ -10479,7 +11443,7 @@ describe('convergePg', () => {
 				`ALTER TABLE "${freshSchema}".user_profiles DROP CONSTRAINT score_is_valid`,
 			);
 			await expect(
-				convergePg(pool, desired, {
+				migratePgInternal(pool, desired, {
 					schema: freshSchema,
 					dbCasing: 'snake_case',
 					steps,
@@ -10531,14 +11495,14 @@ describe('convergePg', () => {
 		];
 		await createSchema(targetSchema);
 		try {
-			await convergePg(pool, desired, {
+			await migratePgInternal(pool, desired, {
 				schema: targetSchema,
 				initialize: 'pristine',
 				steps,
 			});
 			renderedSchema = undefined;
 			await expect(
-				convergePg(pool, desired, { schema: targetSchema, steps }),
+				migratePgInternal(pool, desired, { schema: targetSchema, steps }),
 			).resolves.toEqual({ kind: 'no-drift', applied: [] });
 			expect(renderedSchema).toBe(targetSchema);
 		} finally {
@@ -10603,9 +11567,9 @@ describe('convergePg', () => {
 			},
 		];
 		try {
-			await convergePg(pool, base, { schema, initialize: 'pristine' });
+			await migratePgInternal(pool, base, { schema, initialize: 'pristine' });
 			await expect(
-				convergePg(pool, desired, { schema, steps }),
+				migratePgInternal(pool, desired, { schema, steps }),
 			).rejects.toMatchObject({
 				refusal: 'application-step-failed',
 				changes: expect.any(Array),
@@ -10643,7 +11607,7 @@ describe('convergePg', () => {
 			const pool = await getTestPool();
 			const before = await eventCount(target);
 			const oid = await liveIndexOid(target, synthetic.name);
-			const checked = await convergePg(pool, withoutSynthetic(), {
+			const checked = await migratePgInternal(pool, withoutSynthetic(), {
 				schema: target,
 				mode: 'check',
 			});
@@ -10662,7 +11626,7 @@ describe('convergePg', () => {
 			expect(await liveIndexOid(target, synthetic.name)).toBe(oid);
 
 			await expect(
-				convergePg(pool, withoutSynthetic(), { schema: target }),
+				migratePgInternal(pool, withoutSynthetic(), { schema: target }),
 			).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
 			expect(await liveIndexOid(target, synthetic.name)).toBeNull();
 			expect(await liveIndexOid(target, bodyHash.name)).not.toBeNull();
@@ -10677,10 +11641,13 @@ describe('convergePg', () => {
 			expect(retire?.at).toBe(absent?.at);
 
 			await expect(
-				convergePg(pool, withoutSynthetic(), { schema: target, mode: 'check' }),
+				migratePgInternal(pool, withoutSynthetic(), {
+					schema: target,
+					mode: 'check',
+				}),
 			).resolves.toEqual({ kind: 'no-drift' });
 			await expect(
-				convergePg(pool, withoutSynthetic(), { schema: target }),
+				migratePgInternal(pool, withoutSynthetic(), { schema: target }),
 			).resolves.toEqual({ kind: 'no-drift', applied: [] });
 		});
 
@@ -10688,7 +11655,7 @@ describe('convergePg', () => {
 			const target = await createdSymbols();
 			const pool = await getTestPool();
 			await expect(
-				convergePg(pool, withoutSynthetic(), {
+				migratePgInternal(pool, withoutSynthetic(), {
 					schema: target,
 					initialize: 'adopt-existing',
 				}),
@@ -10704,7 +11671,7 @@ describe('convergePg', () => {
 			try {
 				const started = Date.now();
 				await expect(
-					convergePg(pool, withoutSynthetic(), { schema: target }),
+					migratePgInternal(pool, withoutSynthetic(), { schema: target }),
 				).rejects.toMatchObject({ refusal: 'execution-refused' });
 				const elapsed = Date.now() - started;
 				expect(elapsed).toBeGreaterThanOrEqual(4500);
@@ -10717,14 +11684,14 @@ describe('convergePg', () => {
 			expect(await indexEvents(target, synthetic.name)).toEqual(before);
 			expect(await reservationCount(target)).toBe(0);
 			await expect(
-				convergePg(pool, withoutSynthetic(), { schema: target }),
+				migratePgInternal(pool, withoutSynthetic(), { schema: target }),
 			).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
 		}, 60_000);
 
 		it('keeps a committed index record when the removal after it times out', async () => {
 			const target = await prePortSymbols();
 			const pool = await getTestPool();
-			const checked = await convergePg(pool, withoutSynthetic(), {
+			const checked = await migratePgInternal(pool, withoutSynthetic(), {
 				schema: target,
 				mode: 'check',
 			});
@@ -10735,7 +11702,9 @@ describe('convergePg', () => {
 			const holder = await holdSymbols(target);
 			let result: unknown;
 			try {
-				result = await convergePg(pool, withoutSynthetic(), { schema: target });
+				result = await migratePgInternal(pool, withoutSynthetic(), {
+					schema: target,
+				});
 			} finally {
 				await holder.query('ROLLBACK');
 				await holder.end();
@@ -10752,7 +11721,7 @@ describe('convergePg', () => {
 			).toEqual(['adopt-intent', 'adopt']);
 			expect(await reservationCount(target)).toBe(0);
 			await expect(
-				convergePg(pool, withoutSynthetic(), { schema: target }),
+				migratePgInternal(pool, withoutSynthetic(), { schema: target }),
 			).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
 		}, 60_000);
 
@@ -10763,7 +11732,7 @@ describe('convergePg', () => {
 			await pool.query(createSyntheticSql(target));
 			await pool.query(createBodyHashSql(target));
 			await expect(
-				convergePg(pool, withBoth(), {
+				migratePgInternal(pool, withBoth(), {
 					schema: target,
 					initialize: 'adopt-existing',
 				}),
@@ -10808,7 +11777,7 @@ describe('convergePg', () => {
 				});
 			}
 			await expect(
-				convergePg(pool, withBoth(), {
+				migratePgInternal(pool, withBoth(), {
 					schema: target,
 					initialize: 'adopt-existing',
 				}),
@@ -10823,7 +11792,7 @@ describe('convergePg', () => {
 			await pool.query(createBodyHashSql(target));
 			await runPreflight([target], { writeAdoptionFile: async () => {} });
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([symbolsTable([synthetic, bodyHash], { adopt: true })]),
 					{ schema: target },
@@ -10838,7 +11807,7 @@ describe('convergePg', () => {
 			const target = await prePortSymbols();
 			const pool = await getTestPool();
 			const before = await eventCount(target);
-			const checked = await convergePg(pool, withBoth(), {
+			const checked = await migratePgInternal(pool, withBoth(), {
 				schema: target,
 				mode: 'check',
 			});
@@ -10857,7 +11826,7 @@ describe('convergePg', () => {
 			if (checked.kind === 'would-apply') expect(checked.steps).toHaveLength(1);
 			expect(await eventCount(target)).toBe(before);
 			await expect(
-				convergePg(pool, withBoth(), { schema: target }),
+				migratePgInternal(pool, withBoth(), { schema: target }),
 			).resolves.toEqual({ kind: 'applied', applied: ['adopt_index'] });
 			const events = await indexEvents(target, synthetic.name);
 			expect(events.map((event) => event.event_kind)).toEqual([
@@ -10868,14 +11837,14 @@ describe('convergePg', () => {
 				await liveIndexOid(target, synthetic.name),
 			);
 			await expect(
-				convergePg(pool, withBoth(), { schema: target }),
+				migratePgInternal(pool, withBoth(), { schema: target }),
 			).resolves.toEqual({ kind: 'no-drift', applied: [] });
 		});
 
 		it('backfills then drops an undeclared index of an install adopted before index records, in one call', async () => {
 			const target = await prePortSymbols();
 			const pool = await getTestPool();
-			const checked = await convergePg(pool, withoutSynthetic(), {
+			const checked = await migratePgInternal(pool, withoutSynthetic(), {
 				schema: target,
 				mode: 'check',
 			});
@@ -10891,14 +11860,14 @@ describe('convergePg', () => {
 			}[];
 			expect(drop!.dependencyOrder).toContain(adopt!.stepKey);
 			await expect(
-				convergePg(pool, withoutSynthetic(), { schema: target }),
+				migratePgInternal(pool, withoutSynthetic(), { schema: target }),
 			).resolves.toEqual({
 				kind: 'applied',
 				applied: ['adopt_index', 'drop_index'],
 			});
 			expect(await liveIndexOid(target, synthetic.name)).toBeNull();
 			await expect(
-				convergePg(pool, withoutSynthetic(), { schema: target }),
+				migratePgInternal(pool, withoutSynthetic(), { schema: target }),
 			).resolves.toEqual({ kind: 'no-drift', applied: [] });
 		});
 
@@ -10913,10 +11882,14 @@ describe('convergePg', () => {
 				`CREATE INDEX idx_symbols_quiet ON "${target}".symbols (title)`,
 			);
 			await expect(
-				convergePg(pool, model([symbolsTable([synthetic, bodyHash, quiet])]), {
-					schema: target,
-					initialize: 'adopt-existing',
-				}),
+				migratePgInternal(
+					pool,
+					model([symbolsTable([synthetic, bodyHash, quiet])]),
+					{
+						schema: target,
+						initialize: 'adopt-existing',
+					},
+				),
 			).resolves.toMatchObject({ kind: 'applied' });
 			await deleteIndexChain(target, synthetic.name);
 			await pool.query(
@@ -10946,7 +11919,7 @@ describe('convergePg', () => {
 					],
 				}),
 			]);
-			const checked = await convergePg(pool, desired, {
+			const checked = await migratePgInternal(pool, desired, {
 				schema: target,
 				initialize: 'adopt-existing',
 				mode: 'check',
@@ -10968,7 +11941,7 @@ describe('convergePg', () => {
 			]);
 			expect(steps[1]!.dependencyOrder).toContain(steps[0]!.stepKey);
 			await expect(
-				convergePg(pool, desired, {
+				migratePgInternal(pool, desired, {
 					schema: target,
 					initialize: 'adopt-existing',
 				}),
@@ -10988,7 +11961,7 @@ describe('convergePg', () => {
 			const target = await prePortSymbols();
 			const pool = await getTestPool();
 			await expect(
-				convergePg(pool, withBoth(), {
+				migratePgInternal(pool, withBoth(), {
 					schema: target,
 					steps: [
 						beforeDdl(
@@ -11014,14 +11987,14 @@ describe('convergePg', () => {
 			const recreated = await liveIndexOid(target, synthetic.name);
 			expect(recreated).not.toBe(original);
 			await expect(
-				convergePg(pool, withBoth(), { schema: target }),
+				migratePgInternal(pool, withBoth(), { schema: target }),
 			).resolves.toEqual({ kind: 'applied', applied: ['adopt_index'] });
 			expect(
 				(await indexEvents(target, synthetic.name))[1]!.catalogue_identity
 					?.value.oid,
 			).toBe(recreated);
 			await expect(
-				convergePg(pool, withoutSynthetic(), { schema: target }),
+				migratePgInternal(pool, withoutSynthetic(), { schema: target }),
 			).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
 		});
 
@@ -11032,7 +12005,7 @@ describe('convergePg', () => {
 				`UPDATE pg_catalog.pg_index SET indisvalid = false WHERE indexrelid = '"${target}".${synthetic.name}'::regclass`,
 			);
 			await expect(
-				convergePg(pool, withoutSynthetic(), { schema: target }),
+				migratePgInternal(pool, withoutSynthetic(), { schema: target }),
 			).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
 		});
 
@@ -11041,7 +12014,7 @@ describe('convergePg', () => {
 			const pool = await getTestPool();
 			await deleteIndexChain(target, bodyHash.name);
 			await expect(
-				convergePg(pool, withBoth(), { schema: target }),
+				migratePgInternal(pool, withBoth(), { schema: target }),
 			).resolves.toEqual({ kind: 'applied', applied: ['adopt_index'] });
 		});
 
@@ -11051,7 +12024,7 @@ describe('convergePg', () => {
 			const before = await indexEvents(target, synthetic.name);
 			const original = await liveIndexOid(target, synthetic.name);
 			await expect(
-				convergePg(pool, withoutSynthetic(), {
+				migratePgInternal(pool, withoutSynthetic(), {
 					schema: target,
 					steps: [
 						beforeDdl(
@@ -11075,7 +12048,7 @@ describe('convergePg', () => {
 			const before = await indexEvents(target, synthetic.name);
 			const original = await liveIndexOid(target, synthetic.name);
 			await expect(
-				convergePg(pool, withoutSynthetic(), {
+				migratePgInternal(pool, withoutSynthetic(), {
 					schema: target,
 					steps: [
 						beforeDdl(
@@ -11111,11 +12084,11 @@ describe('convergePg', () => {
 						indexes,
 					},
 				]);
-			await convergePg(pool, parentOnly([parentCode]), {
+			await migratePgInternal(pool, parentOnly([parentCode]), {
 				schema: target,
 				initialize: 'pristine',
 			});
-			const refusal = await convergePg(pool, parentOnly([]), {
+			const refusal = await migratePgInternal(pool, parentOnly([]), {
 				schema: target,
 				steps: [
 					beforeDdl(
@@ -11145,7 +12118,7 @@ describe('convergePg', () => {
 			);
 			try {
 				await expect(
-					convergePg(pool, withoutSynthetic(), { schema: target }),
+					migratePgInternal(pool, withoutSynthetic(), { schema: target }),
 				).rejects.toMatchObject({ refusal: 'execution-refused' });
 			} finally {
 				await pool.query(`DROP EVENT TRIGGER "${trigger}"`);
@@ -11164,7 +12137,9 @@ describe('convergePg', () => {
 			const target = await createdSymbols([bodyHash, unique]);
 			const pool = await getTestPool();
 			await expect(
-				convergePg(pool, model([symbolsTable([bodyHash])]), { schema: target }),
+				migratePgInternal(pool, model([symbolsTable([bodyHash])]), {
+					schema: target,
+				}),
 			).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
 			expect(await liveIndexOid(target, unique.name)).toBeNull();
 		});
@@ -11201,7 +12176,7 @@ describe('convergePg', () => {
 			const first = { name: 'a_parent_code', columns: ['code'], unique: true };
 			const second = { name: 'z_parent_code', columns: ['code'], unique: true };
 			await expect(
-				convergePg(pool, model([parent([first, second]), child]), {
+				migratePgInternal(pool, model([parent([first, second]), child]), {
 					schema: target,
 					initialize: 'pristine',
 				}),
@@ -11214,7 +12189,9 @@ describe('convergePg', () => {
 			).rows[0]!.index;
 			expect(referenced).toContain(first.name);
 			await expect(
-				convergePg(pool, model([parent([first]), child]), { schema: target }),
+				migratePgInternal(pool, model([parent([first]), child]), {
+					schema: target,
+				}),
 			).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
 			expect(await liveIndexOid(target, second.name)).toBeNull();
 			expect(await liveIndexOid(target, first.name)).not.toBeNull();
@@ -11226,11 +12203,11 @@ describe('convergePg', () => {
 			await pool.query(`DROP INDEX "${target}".${bodyHash.name}`);
 			const declaredOnly = model([symbolsTable([synthetic])]);
 			await expect(
-				convergePg(pool, declaredOnly, { schema: target }),
+				migratePgInternal(pool, declaredOnly, { schema: target }),
 			).resolves.toEqual({ kind: 'applied', applied: ['adopt_index'] });
 			expect(await indexEvents(target, bodyHash.name)).toEqual([]);
 			await expect(
-				convergePg(pool, declaredOnly, { schema: target }),
+				migratePgInternal(pool, declaredOnly, { schema: target }),
 			).resolves.toEqual({ kind: 'no-drift', applied: [] });
 		});
 
@@ -11239,7 +12216,9 @@ describe('convergePg', () => {
 			const pool = await getTestPool();
 			await pool.query(`DROP INDEX "${target}".${bodyHash.name}`);
 			await expect(
-				convergePg(pool, model([symbolsTable([bodyHash])]), { schema: target }),
+				migratePgInternal(pool, model([symbolsTable([bodyHash])]), {
+					schema: target,
+				}),
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				detail: 'converge refuses change create_index',
@@ -11258,7 +12237,7 @@ describe('convergePg', () => {
 				apply: async () => undefined,
 			};
 			await expect(
-				convergePg(pool, withBoth(), {
+				migratePgInternal(pool, withBoth(), {
 					schema: target,
 					mode: 'check',
 					steps: [assert],
@@ -11286,13 +12265,13 @@ describe('convergePg', () => {
 				`CREATE INDEX ${first.name} ON "${target}".symbols (file_id); CREATE INDEX ${second.name} ON "${target}".symbols (body_hash)`,
 			);
 			const desired = model([symbolsTable([second, first])]);
-			await convergePg(pool, desired, {
+			await migratePgInternal(pool, desired, {
 				schema: target,
 				initialize: 'adopt-existing',
 			});
 			await deleteIndexChain(target, first.name);
 			await deleteIndexChain(target, second.name);
-			const result = await convergePg(pool, desired, {
+			const result = await migratePgInternal(pool, desired, {
 				schema: target,
 				steps: [
 					beforeDdl('drop-second', `DROP INDEX "${target}".${second.name}`),
@@ -11316,7 +12295,7 @@ describe('convergePg', () => {
 			await pool.query(`CREATE INDEX hand_made ON "${target}".symbols (title)`);
 			for (const mode of ['check', 'apply'] as const)
 				await expect(
-					convergePg(pool, model([symbolsTable([bodyHash])]), {
+					migratePgInternal(pool, model([symbolsTable([bodyHash])]), {
 						schema: target,
 						mode: mode as never,
 					}),
@@ -11345,21 +12324,25 @@ describe('convergePg', () => {
 			};
 			const matched = await changed();
 			await expect(
-				convergePg(pool, model([symbolsTable([otherSynthetic, bodyHash])]), {
-					schema: matched,
-				}),
+				migratePgInternal(
+					pool,
+					model([symbolsTable([otherSynthetic, bodyHash])]),
+					{
+						schema: matched,
+					},
+				),
 			).resolves.toEqual({ kind: 'applied', applied: ['adopt_index'] });
 
 			const drifted = await changed();
 			await expect(
-				convergePg(pool, withBoth(), { schema: drifted }),
+				migratePgInternal(pool, withBoth(), { schema: drifted }),
 			).rejects.toMatchObject({ refusal: 'unsupported-change' });
 			expect(await indexEvents(drifted, synthetic.name)).toEqual([]);
 
 			const removed = await changed();
 			for (const mode of ['check', 'apply'] as const)
 				await expect(
-					convergePg(pool, withoutSynthetic(), {
+					migratePgInternal(pool, withoutSynthetic(), {
 						schema: removed,
 						mode: mode as never,
 					}),
@@ -11379,7 +12362,7 @@ describe('convergePg', () => {
 			await pool.query(
 				`CREATE INDEX ${titled.name} ON "${target}".symbols (title)`,
 			);
-			await convergePg(pool, model([symbolsTable([titled])]), {
+			await migratePgInternal(pool, model([symbolsTable([titled])]), {
 				schema: target,
 				initialize: 'adopt-existing',
 			});
@@ -11389,7 +12372,7 @@ describe('convergePg', () => {
 				`CREATE INDEX ${titled.name} ON "${target}".symbols (title COLLATE "C")`,
 			);
 			await expect(
-				convergePg(pool, model([symbolsTable([])]), { schema: target }),
+				migratePgInternal(pool, model([symbolsTable([])]), { schema: target }),
 			).rejects.toMatchObject({
 				refusal: 'unmanaged-object',
 				detail: expect.stringContaining('its definition differs'),
@@ -11412,7 +12395,7 @@ describe('convergePg', () => {
 			await pool.query(
 				`CREATE INDEX ${trigram.name} ON "${target}".symbols USING gist (title gist_trgm_ops)`,
 			);
-			await convergePg(pool, model([symbolsTable([trigram])]), {
+			await migratePgInternal(pool, model([symbolsTable([trigram])]), {
 				schema: target,
 				initialize: 'adopt-existing',
 			});
@@ -11422,7 +12405,7 @@ describe('convergePg', () => {
 				`CREATE INDEX ${trigram.name} ON "${target}".symbols USING gist (title gist_trgm_ops(siglen=32))`,
 			);
 			await expect(
-				convergePg(pool, model([symbolsTable([])]), { schema: target }),
+				migratePgInternal(pool, model([symbolsTable([])]), { schema: target }),
 			).rejects.toMatchObject({
 				refusal: 'unmanaged-object',
 				detail: expect.stringContaining('its definition differs'),
@@ -11439,7 +12422,7 @@ describe('convergePg', () => {
 				await pool.query(
 					`CREATE INDEX a_ix ON "${target}".symbols (file_id); CREATE INDEX z_ix ON "${target}".symbols (body_hash)`,
 				);
-				await convergePg(pool, model([symbolsTable([first, second])]), {
+				await migratePgInternal(pool, model([symbolsTable([first, second])]), {
 					schema: target,
 					initialize: 'adopt-existing',
 				});
@@ -11452,7 +12435,7 @@ describe('convergePg', () => {
 			};
 			const declared = await swapped();
 			await expect(
-				convergePg(pool, model([symbolsTable([first, second])]), {
+				migratePgInternal(pool, model([symbolsTable([first, second])]), {
 					schema: declared,
 				}),
 			).resolves.toEqual({ kind: 'no-drift', applied: [] });
@@ -11460,7 +12443,7 @@ describe('convergePg', () => {
 
 			const removed = await swapped();
 			await expect(
-				convergePg(pool, model([symbolsTable([])]), { schema: removed }),
+				migratePgInternal(pool, model([symbolsTable([])]), { schema: removed }),
 			).rejects.toMatchObject({
 				refusal: 'unmanaged-object',
 				detail:
@@ -11485,7 +12468,7 @@ describe('convergePg', () => {
 				await pool.query(
 					`CREATE UNIQUE INDEX ${unique.name} ON "${target}".symbols (title)`,
 				);
-				await convergePg(pool, model([symbolsTable([unique])]), {
+				await migratePgInternal(pool, model([symbolsTable([unique])]), {
 					schema: target,
 					initialize: 'adopt-existing',
 				});
@@ -11505,7 +12488,7 @@ describe('convergePg', () => {
 			const events = await eventCount(declared);
 			for (const options of [{ mode: 'check' as const }, {}])
 				await expect(
-					Reflect.apply(convergePg, undefined, [
+					Reflect.apply(migratePgInternal, undefined, [
 						pool,
 						model([symbolsTable([unique])]),
 						{ schema: declared, ...options },
@@ -11519,7 +12502,7 @@ describe('convergePg', () => {
 
 			const removed = await invalid();
 			await expect(
-				convergePg(pool, model([symbolsTable([])]), { schema: removed }),
+				migratePgInternal(pool, model([symbolsTable([])]), { schema: removed }),
 			).rejects.toMatchObject({
 				refusal: 'unmanaged-object',
 				detail: expect.stringContaining(
@@ -11533,7 +12516,7 @@ describe('convergePg', () => {
 			const pool = await getTestPool();
 			await pool.query(`CREATE INDEX hand_made ON "${target}".symbols (title)`);
 			await expect(
-				convergePg(pool, withBoth(), { schema: target }),
+				migratePgInternal(pool, withBoth(), { schema: target }),
 			).rejects.toMatchObject({
 				refusal: 'unmanaged-object',
 				detail: expect.stringContaining(
@@ -11552,7 +12535,7 @@ describe('convergePg', () => {
 			);
 			await pool.query(`CREATE INDEX hand_made ON "${target}".symbols (title)`);
 			await expect(
-				convergePg(pool, withBoth(), { schema: target }),
+				migratePgInternal(pool, withBoth(), { schema: target }),
 			).rejects.toMatchObject({
 				refusal: 'unmanaged-object',
 				detail: expect.stringContaining('holds an unnamed index entry'),
@@ -11563,7 +12546,7 @@ describe('convergePg', () => {
 			const pool = await getTestPool();
 			const released = async () => {
 				const target = await prePortSymbols();
-				await convergePg(pool, withBoth(), { schema: target });
+				await migratePgInternal(pool, withBoth(), { schema: target });
 				const databaseId = await database();
 				await expect(
 					releasePgManagedAddress({
@@ -11590,7 +12573,7 @@ describe('convergePg', () => {
 			};
 			const removed = await released();
 			await expect(
-				convergePg(pool, withoutSynthetic(), { schema: removed }),
+				migratePgInternal(pool, withoutSynthetic(), { schema: removed }),
 			).rejects.toMatchObject({
 				refusal: 'unmanaged-object',
 				detail: expect.stringContaining('its ledger record was released'),
@@ -11599,7 +12582,7 @@ describe('convergePg', () => {
 
 			const declared = await released();
 			await expect(
-				convergePg(pool, withBoth(), { schema: declared }),
+				migratePgInternal(pool, withBoth(), { schema: declared }),
 			).resolves.toEqual({ kind: 'no-drift', applied: [] });
 		});
 
@@ -11643,13 +12626,13 @@ describe('convergePg', () => {
 		it('refuses to drop a unique index a declared foreign key references', async () => {
 			const target = await indexSchema();
 			const pool = await getTestPool();
-			await convergePg(pool, fkModel([parentCode]), {
+			await migratePgInternal(pool, fkModel([parentCode]), {
 				schema: target,
 				initialize: 'pristine',
 			});
 			for (const mode of ['check', 'apply'] as const)
 				await expect(
-					convergePg(pool, fkModel([]), {
+					migratePgInternal(pool, fkModel([]), {
 						schema: target,
 						mode: mode as never,
 					}),
@@ -11666,7 +12649,7 @@ describe('convergePg', () => {
 				`CREATE TABLE "${target}".parent (id integer NOT NULL PRIMARY KEY, code integer NOT NULL); CREATE UNIQUE INDEX ${parentCode.name} ON "${target}".parent (code); CREATE TABLE "${target}".child (id integer NOT NULL PRIMARY KEY, parent_code integer, CONSTRAINT fk_child_parent_code FOREIGN KEY (parent_code) REFERENCES "${target}".parent (code)); CREATE INDEX idx_child_parent_code ON "${target}".child (parent_code)`,
 			);
 			await expect(
-				convergePg(pool, fkModel([parentCode]), {
+				migratePgInternal(pool, fkModel([parentCode]), {
 					schema: target,
 					initialize: 'adopt-existing',
 				}),
@@ -11682,7 +12665,7 @@ describe('convergePg', () => {
 				`ALTER INDEX "${target}".${parentCode.name} SET (fillfactor = 70)`,
 			);
 			await expect(
-				convergePg(pool, fkModel([]), { schema: target }),
+				migratePgInternal(pool, fkModel([]), { schema: target }),
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				detail: expect.stringContaining(
@@ -11695,7 +12678,7 @@ describe('convergePg', () => {
 			const target = await adoptedFkTables();
 			const pool = await getTestPool();
 			await expect(
-				convergePg(pool, fkModel([parentCode]), { schema: target }),
+				migratePgInternal(pool, fkModel([parentCode]), { schema: target }),
 			).resolves.toEqual({ kind: 'applied', applied: ['adopt_index'] });
 		});
 
@@ -11715,7 +12698,7 @@ describe('convergePg', () => {
 						indexes,
 					},
 				]);
-			await convergePg(pool, parentOnly([parentCode]), {
+			await migratePgInternal(pool, parentOnly([parentCode]), {
 				schema: target,
 				initialize: 'pristine',
 			});
@@ -11724,7 +12707,7 @@ describe('convergePg', () => {
 			);
 			for (const mode of ['check', 'apply'] as const)
 				await expect(
-					convergePg(pool, parentOnly([]), {
+					migratePgInternal(pool, parentOnly([]), {
 						schema: target,
 						mode: mode as never,
 					}),
@@ -11743,7 +12726,9 @@ describe('convergePg', () => {
 			const kept = await liveIndexOid(target, 'z_ix');
 			expect(kept).not.toBeNull();
 			await expect(
-				convergePg(pool, model([symbolsTable([second])]), { schema: target }),
+				migratePgInternal(pool, model([symbolsTable([second])]), {
+					schema: target,
+				}),
 			).resolves.toEqual({
 				kind: 'applied',
 				applied: ['drop_index'],
@@ -11768,7 +12753,7 @@ describe('convergePg', () => {
 			});
 			const unnamed = { columns: [column] };
 			const twin = { name: 'zz_twin', columns: [column] };
-			await convergePg(pool, model([longTable([unnamed, twin])]), {
+			await migratePgInternal(pool, model([longTable([unnamed, twin])]), {
 				schema: target,
 				initialize: 'pristine',
 			});
@@ -11780,7 +12765,9 @@ describe('convergePg', () => {
 			).rows[0]!.name;
 			expect(Buffer.byteLength(truncated)).toBe(63);
 			await expect(
-				convergePg(pool, model([longTable([unnamed])]), { schema: target }),
+				migratePgInternal(pool, model([longTable([unnamed])]), {
+					schema: target,
+				}),
 			).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
 			expect(await liveIndexOid(target, truncated)).not.toBeNull();
 			expect(await liveIndexOid(target, 'zz_twin')).toBeNull();
@@ -11792,7 +12779,7 @@ describe('convergePg', () => {
 			const target = await createdSymbols([original, other]);
 			const pool = await getTestPool();
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([symbolsTable([{ name: 'z_ix', columns: ['file_id'] }])]),
 					{
@@ -11809,7 +12796,7 @@ describe('convergePg', () => {
 			const target = await createdSymbols([first, second]);
 			const pool = await getTestPool();
 			await expect(
-				convergePg(pool, model([symbolsTable([first])]), {
+				migratePgInternal(pool, model([symbolsTable([first])]), {
 					schema: target,
 					steps: [beforeDdl('drop-kept', `DROP INDEX "${target}".a_ix`)],
 				}),
@@ -11821,7 +12808,7 @@ describe('convergePg', () => {
 			const pool = await getTestPool();
 			const owned = await prePortSymbols();
 			await expect(
-				convergePg(pool, withBoth(), {
+				migratePgInternal(pool, withBoth(), {
 					schema: owned,
 					steps: [
 						{
@@ -11840,7 +12827,7 @@ describe('convergePg', () => {
 
 			const external = await prePortSymbols();
 			await expect(
-				convergePg(pool, withoutSynthetic(), {
+				migratePgInternal(pool, withoutSynthetic(), {
 					schema: external,
 					externalIndexes: [{ table: 'symbols', name: synthetic.name }],
 				}),
@@ -11858,7 +12845,7 @@ describe('convergePg', () => {
 			);
 			const oid = await liveIndexOid(target, synthetic.name);
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						symbolsTable([
@@ -11883,7 +12870,7 @@ describe('convergePg', () => {
 			await pool.query(createSymbolsSql(target));
 			await pool.query(createBodyHashSql(target));
 			await expect(
-				convergePg(pool, model([symbolsTable([])]), { schema: target }),
+				migratePgInternal(pool, model([symbolsTable([])]), { schema: target }),
 			).rejects.toMatchObject({
 				refusal: 'unmanaged-object',
 				detail: `converge refuses drop_index ${bodyHash.name} on symbols: dbsp does not manage table symbols`,
@@ -11897,19 +12884,21 @@ describe('convergePg', () => {
 			const recorded = await indexSchema();
 			await pool.query(createSymbolsSql(recorded));
 			await pool.query(`CREATE INDEX a_ix ON "${recorded}".symbols (file_id)`);
-			await convergePg(pool, model([symbolsTable([live])]), {
+			await migratePgInternal(pool, model([symbolsTable([live])]), {
 				schema: recorded,
 				initialize: 'adopt-existing',
 			});
 			await deleteIndexChain(recorded, 'a_ix');
 			await expect(
-				convergePg(pool, model([symbolsTable([renamed])]), {
+				migratePgInternal(pool, model([symbolsTable([renamed])]), {
 					schema: recorded,
 				}),
 			).resolves.toEqual({ kind: 'no-drift', applied: [] });
 			expect(await indexEvents(recorded, 'a_ix')).toEqual([]);
 			await expect(
-				convergePg(pool, model([symbolsTable([])]), { schema: recorded }),
+				migratePgInternal(pool, model([symbolsTable([])]), {
+					schema: recorded,
+				}),
 			).resolves.toEqual({
 				kind: 'applied',
 				applied: ['adopt_index', 'drop_index'],
@@ -11917,18 +12906,20 @@ describe('convergePg', () => {
 
 			const handMade = await indexSchema();
 			await pool.query(createSymbolsSql(handMade));
-			await convergePg(pool, model([symbolsTable([])]), {
+			await migratePgInternal(pool, model([symbolsTable([])]), {
 				schema: handMade,
 				initialize: 'adopt-existing',
 			});
 			await pool.query(`CREATE INDEX a_ix ON "${handMade}".symbols (file_id)`);
 			await expect(
-				convergePg(pool, model([symbolsTable([renamed])]), {
+				migratePgInternal(pool, model([symbolsTable([renamed])]), {
 					schema: handMade,
 				}),
 			).resolves.toEqual({ kind: 'no-drift', applied: [] });
 			await expect(
-				convergePg(pool, model([symbolsTable([])]), { schema: handMade }),
+				migratePgInternal(pool, model([symbolsTable([])]), {
+					schema: handMade,
+				}),
 			).rejects.toMatchObject({
 				refusal: 'unmanaged-object',
 				detail: expect.stringContaining('it is not named in the declaration'),
@@ -11941,7 +12932,7 @@ describe('convergePg', () => {
 			await pool.query(createSymbolsSql(target));
 			await pool.query(createSyntheticSql(target));
 			await expect(
-				convergePg(pool, model([symbolsTable([])]), {
+				migratePgInternal(pool, model([symbolsTable([])]), {
 					schema: target,
 					initialize: 'adopt-existing',
 				}),
@@ -11979,12 +12970,16 @@ describe('convergePg', () => {
 			});
 			const kIndex = { name: 'idx_events_k', columns: ['k'] };
 			const leafIndex = { name: 'events_low_k_idx', columns: ['k'] };
-			await convergePg(pool, model([parent([kIndex]), leaf([leafIndex])]), {
-				schema: target,
-				initialize: 'adopt-existing',
-			});
+			await migratePgInternal(
+				pool,
+				model([parent([kIndex]), leaf([leafIndex])]),
+				{
+					schema: target,
+					initialize: 'adopt-existing',
+				},
+			);
 			await expect(
-				convergePg(pool, model([parent([]), leaf([leafIndex])]), {
+				migratePgInternal(pool, model([parent([]), leaf([leafIndex])]), {
 					schema: target,
 				}),
 			).rejects.toMatchObject({
@@ -11994,7 +12989,7 @@ describe('convergePg', () => {
 			});
 			for (const mode of ['check', 'apply'] as const)
 				await expect(
-					convergePg(pool, model([parent([kIndex]), leaf([])]), {
+					migratePgInternal(pool, model([parent([kIndex]), leaf([])]), {
 						schema: target,
 						mode: mode as never,
 					}),
@@ -12017,7 +13012,7 @@ describe('convergePg', () => {
 				`ALTER TABLE "${planned}".symbols REPLICA IDENTITY USING INDEX ${identity.name}`,
 			);
 			await expect(
-				convergePg(pool, model([symbolsTable([bodyHash])]), {
+				migratePgInternal(pool, model([symbolsTable([bodyHash])]), {
 					schema: planned,
 				}),
 			).rejects.toMatchObject({
@@ -12028,7 +13023,7 @@ describe('convergePg', () => {
 
 			const late = await createdSymbols([bodyHash, identity]);
 			await expect(
-				convergePg(pool, model([symbolsTable([bodyHash])]), {
+				migratePgInternal(pool, model([symbolsTable([bodyHash])]), {
 					schema: late,
 					steps: [
 						beforeDdl(
@@ -12050,7 +13045,9 @@ describe('convergePg', () => {
 				`UPDATE pg_catalog.pg_index SET indisvalid = false WHERE indexrelid = '"${twins}".a_ix'::regclass`,
 			);
 			await expect(
-				convergePg(pool, model([symbolsTable([first])]), { schema: twins }),
+				migratePgInternal(pool, model([symbolsTable([first])]), {
+					schema: twins,
+				}),
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				detail: invalidIndexDetail(twins, 'symbols', 'a_ix'),
@@ -12063,7 +13060,7 @@ describe('convergePg', () => {
 				`UPDATE pg_catalog.pg_index SET indisvalid = false WHERE indexrelid = '"${siblings}".w_ix'::regclass`,
 			);
 			await expect(
-				convergePg(pool, model([symbolsTable([synthetic, quiet])]), {
+				migratePgInternal(pool, model([symbolsTable([synthetic, quiet])]), {
 					schema: siblings,
 				}),
 			).rejects.toMatchObject({
@@ -12077,7 +13074,7 @@ describe('convergePg', () => {
 				`UPDATE pg_catalog.pg_index SET indisvalid = false WHERE indexrelid = '"${owned}".w_ix'::regclass`,
 			);
 			await expect(
-				convergePg(pool, model([symbolsTable([synthetic, quiet])]), {
+				migratePgInternal(pool, model([symbolsTable([synthetic, quiet])]), {
 					schema: owned,
 					steps: [
 						{
@@ -12116,7 +13113,7 @@ describe('convergePg', () => {
 			await pool.query(
 				`CREATE INDEX ${flagged.name} ON "${target}".symbols (file_id) WHERE old_flag`,
 			);
-			await convergePg(pool, model([withFlag([flagged])]), {
+			await migratePgInternal(pool, model([withFlag([flagged])]), {
 				schema: target,
 				initialize: 'adopt-existing',
 			});
@@ -12127,7 +13124,7 @@ describe('convergePg', () => {
 				`CREATE INDEX ${flagged.name} ON "${target}".symbols (file_id) WHERE body_hash IS NULL`,
 			);
 			await expect(
-				convergePg(pool, model([symbolsTable([])]), { schema: target }),
+				migratePgInternal(pool, model([symbolsTable([])]), { schema: target }),
 			).rejects.toMatchObject({
 				refusal: 'unmanaged-object',
 				detail: expect.stringContaining(
@@ -12163,7 +13160,7 @@ describe('convergePg', () => {
 				}),
 			).resolves.toMatchObject({ outcome: 'released' });
 			await expect(
-				convergePg(pool, withoutSynthetic(), { schema: target }),
+				migratePgInternal(pool, withoutSynthetic(), { schema: target }),
 			).rejects.toMatchObject({
 				refusal: 'unmanaged-object',
 				detail: expect.stringContaining('its ledger record was released'),
@@ -12182,24 +13179,24 @@ describe('convergePg', () => {
 				apply: async () => undefined,
 			});
 			const dropped = await prePortSymbols();
-			await convergePg(pool, withBoth(), {
+			await migratePgInternal(pool, withBoth(), {
 				schema: dropped,
 				steps: [owner(dropped)],
 			});
 			await expect(
-				convergePg(pool, withoutSynthetic(), { schema: dropped }),
+				migratePgInternal(pool, withoutSynthetic(), { schema: dropped }),
 			).resolves.toEqual({
 				kind: 'applied',
 				applied: ['adopt_index', 'drop_index'],
 			});
 
 			const kept = await prePortSymbols();
-			await convergePg(pool, withBoth(), {
+			await migratePgInternal(pool, withBoth(), {
 				schema: kept,
 				steps: [owner(kept)],
 			});
 			await expect(
-				convergePg(pool, withoutSynthetic(), {
+				migratePgInternal(pool, withoutSynthetic(), {
 					schema: kept,
 					externalIndexes: [{ table: 'symbols', name: synthetic.name }],
 				}),
@@ -12218,7 +13215,7 @@ describe('convergePg', () => {
 			);
 			await deleteIndexChain(target, synthetic.name);
 			await expect(
-				convergePg(pool, withoutSynthetic(), { schema: target }),
+				migratePgInternal(pool, withoutSynthetic(), { schema: target }),
 			).rejects.toMatchObject({
 				refusal: 'unmanaged-object',
 				detail: expect.stringContaining('it is not named in the declaration'),
@@ -12241,7 +13238,7 @@ describe('convergePg', () => {
 			);
 			const oid = await liveIndexOid(target, titled.name);
 			for (const mode of ['check', 'apply'] as const) {
-				const refused = await convergePg(
+				const refused = await migratePgInternal(
 					pool,
 					model([symbolsTable([titled])]),
 					{ schema: target, mode: mode as never },
@@ -12249,7 +13246,7 @@ describe('convergePg', () => {
 					() => undefined,
 					(error: unknown) => error,
 				);
-				expect(refused).toBeInstanceOf(PgConvergeRefusalError);
+				expect(refused).toBeInstanceOf(PgMigrateRefusalError);
 				expect(refused).toMatchObject(
 					refusalFor(titled.name, 'a key collation'),
 				);
@@ -12268,7 +13265,7 @@ describe('convergePg', () => {
 				],
 			);
 			await expect(
-				convergePg(pool, model([symbolsTable([late, early])]), {
+				migratePgInternal(pool, model([symbolsTable([late, early])]), {
 					schema: ordered,
 					mode: 'check',
 				}),
@@ -12295,7 +13292,7 @@ describe('convergePg', () => {
 			const watched = interceptingPool(async () => undefined, log);
 			try {
 				await expect(
-					convergePg(
+					migratePgInternal(
 						watched,
 						model([
 							{
@@ -12358,7 +13355,7 @@ describe('convergePg', () => {
 			);
 			for (const mode of ['check', 'apply'] as const)
 				await expect(
-					convergePg(pool, model([symbolsTable([trigram])]), {
+					migratePgInternal(pool, model([symbolsTable([trigram])]), {
 						schema: target,
 						mode: mode as never,
 					}),
@@ -12380,7 +13377,7 @@ describe('convergePg', () => {
 			};
 			for (const mode of ['check', 'apply'] as const)
 				await expect(
-					convergePg(pool, model([symbolsTable([declared])]), {
+					migratePgInternal(pool, model([symbolsTable([declared])]), {
 						schema: target,
 						mode: mode as never,
 					}),
@@ -12407,22 +13404,26 @@ describe('convergePg', () => {
 			const desired = model([symbolsTable([titled])]);
 			for (let attempt = 0; attempt < 2; attempt++)
 				await expect(
-					convergePg(pool, desired, {
+					migratePgInternal(pool, desired, {
 						schema: target,
 						initialize: 'adopt-existing',
 					}),
 				).rejects.toMatchObject(refusal);
 			await expect(
-				convergePg(pool, desired, {
+				migratePgInternal(pool, desired, {
 					schema: target,
 					initialize: 'adopt-existing',
 					mode: 'check',
 				}),
 			).rejects.toMatchObject(refusal);
 			await expect(
-				convergePg(pool, model([symbolsTable([titled], { adopt: true })]), {
-					schema: target,
-				}),
+				migratePgInternal(
+					pool,
+					model([symbolsTable([titled], { adopt: true })]),
+					{
+						schema: target,
+					},
+				),
 			).rejects.toMatchObject(refusal);
 			expect(await eventCount(target)).toBe(0);
 			expect(await reservationCount(target)).toBe(0);
@@ -12434,14 +13435,14 @@ describe('convergePg', () => {
 				`CREATE INDEX ${titled.name} ON "${mixed}".symbols (title COLLATE "C" DESC)`,
 			);
 			await expect(
-				convergePg(pool, desired, {
+				migratePgInternal(pool, desired, {
 					schema: mixed,
 					initialize: 'adopt-existing',
 				}),
 			).resolves.toEqual({ kind: 'applied', applied: ['adopt_table'] });
 			expect(await indexEvents(mixed, titled.name)).toEqual([]);
 			await expect(
-				convergePg(pool, desired, { schema: mixed, mode: 'check' }),
+				migratePgInternal(pool, desired, { schema: mixed, mode: 'check' }),
 			).resolves.toEqual({ kind: 'no-drift' });
 		});
 
@@ -12457,7 +13458,7 @@ describe('convergePg', () => {
 			const watched = interceptingPool(async () => undefined, log);
 			try {
 				await expect(
-					convergePg(watched, model([symbolsTable([titled])]), {
+					migratePgInternal(watched, model([symbolsTable([titled])]), {
 						schema: target,
 						mode: 'check',
 						steps: [
@@ -12502,9 +13503,13 @@ describe('convergePg', () => {
 				]),
 				schema: target,
 			});
-			const refused = await convergePhysicalPg(pool, physical, {
-				mode: 'check',
-			}).then(
+			const refused = await migratePg(
+				pool,
+				{ physical },
+				{
+					mode: 'check',
+				},
+			).then(
 				() => undefined,
 				(error: unknown) => error as { refusal?: string; detail?: string },
 			);
@@ -12525,7 +13530,7 @@ describe('convergePg', () => {
 			await pool.query(
 				`CREATE UNIQUE INDEX ${identity.name} ON "${target}".symbols (file_id); ALTER TABLE "${target}".symbols REPLICA IDENTITY USING INDEX ${identity.name}`,
 			);
-			const checked = await convergePg(
+			const checked = await migratePgInternal(
 				pool,
 				model([symbolsTable([identity])]),
 				{ schema: target, mode: 'check' },
@@ -12538,13 +13543,13 @@ describe('convergePg', () => {
 		it('does not take over an index recreated over an absent record', async () => {
 			const target = await createdSymbols();
 			const pool = await getTestPool();
-			await convergePg(pool, withoutSynthetic(), { schema: target });
+			await migratePgInternal(pool, withoutSynthetic(), { schema: target });
 			await pool.query(createSyntheticSql(target));
 			await expect(
-				convergePg(pool, withBoth(), { schema: target }),
+				migratePgInternal(pool, withBoth(), { schema: target }),
 			).resolves.toEqual({ kind: 'no-drift', applied: [] });
 			await expect(
-				convergePg(pool, withoutSynthetic(), { schema: target }),
+				migratePgInternal(pool, withoutSynthetic(), { schema: target }),
 			).rejects.toMatchObject({ refusal: 'unmanaged-object' });
 		});
 
@@ -12569,7 +13574,7 @@ describe('convergePg', () => {
 				return undefined;
 			});
 			try {
-				const refused = await convergePg(
+				const refused = await migratePgInternal(
 					stepPool,
 					model([symbolsTable([synthetic, bodyHash])]),
 					{ schema: stepped, steps: [beforeDdl('noop', 'SELECT 1')] },
@@ -12600,9 +13605,13 @@ describe('convergePg', () => {
 			});
 			try {
 				await expect(
-					convergePg(indexPool, model([symbolsTable([synthetic, bodyHash])]), {
-						schema: backfill,
-					}),
+					migratePgInternal(
+						indexPool,
+						model([symbolsTable([synthetic, bodyHash])]),
+						{
+							schema: backfill,
+						},
+					),
 				).rejects.toMatchObject({
 					refusal: 'execution-refused',
 					detail: expected(backfill),
@@ -12628,7 +13637,9 @@ describe('convergePg', () => {
 			});
 			try {
 				await expect(
-					convergePg(removalPool, withoutSynthetic(), { schema: removed }),
+					migratePgInternal(removalPool, withoutSynthetic(), {
+						schema: removed,
+					}),
 				).rejects.toMatchObject({
 					refusal: 'execution-refused',
 					detail: expected(removed),
@@ -12697,7 +13708,7 @@ describe('convergePg', () => {
 			);
 			try {
 				await expect(
-					convergePg(pool, withoutSynthetic(), { schema: target }),
+					migratePgInternal(pool, withoutSynthetic(), { schema: target }),
 				).resolves.toMatchObject({ kind: 'transport-ambiguous' });
 				expect(released.some((error) => error instanceof Error)).toBe(true);
 			} finally {
@@ -12725,7 +13736,7 @@ describe('convergePg', () => {
 			);
 			try {
 				await expect(
-					convergePg(pool, withBoth(), { schema: target }),
+					migratePgInternal(pool, withBoth(), { schema: target }),
 				).resolves.toMatchObject({ kind: 'transport-ambiguous' });
 				expect(released.some((error) => error instanceof Error)).toBe(true);
 			} finally {
@@ -12746,7 +13757,7 @@ describe('convergePg', () => {
 			);
 			try {
 				await expect(
-					convergePg(pool, withoutSynthetic(), { schema: target }),
+					migratePgInternal(pool, withoutSynthetic(), { schema: target }),
 				).rejects.toMatchObject({
 					refusal: 'execution-refused',
 					detail: expect.stringContaining('survived its DROP'),
@@ -12772,7 +13783,7 @@ describe('convergePg', () => {
 			});
 			try {
 				await expect(
-					convergePg(pool, withoutSynthetic(), { schema: target }),
+					migratePgInternal(pool, withoutSynthetic(), { schema: target }),
 				).rejects.toMatchObject({
 					refusal: 'execution-refused',
 					detail: expect.stringContaining('another relation holds its name'),
@@ -12797,7 +13808,7 @@ describe('convergePg', () => {
 			});
 			try {
 				await expect(
-					convergePg(pool, withoutSynthetic(), { schema: target }),
+					migratePgInternal(pool, withoutSynthetic(), { schema: target }),
 				).rejects.toMatchObject({ refusal: 'execution-refused' });
 			} finally {
 				await pool.end();
@@ -12824,8 +13835,8 @@ describe('convergePg', () => {
 			});
 			try {
 				await expect(
-					convergePg(pool, withBoth(), { schema: target }),
-				).rejects.toBeInstanceOf(PgConvergeRefusalError);
+					migratePgInternal(pool, withBoth(), { schema: target }),
+				).rejects.toBeInstanceOf(PgMigrateRefusalError);
 			} finally {
 				await pool.end();
 			}
@@ -12840,7 +13851,7 @@ describe('convergePg', () => {
 			const pool = interceptingPool(async () => undefined, log);
 			try {
 				await expect(
-					convergePg(pool, withBoth(), { schema: target }),
+					migratePgInternal(pool, withBoth(), { schema: target }),
 				).resolves.toEqual({ kind: 'applied', applied: ['adopt_index'] });
 			} finally {
 				await pool.end();
@@ -13053,7 +14064,10 @@ describe('convergePg', () => {
 						names.map((name) => indexEvents(target, name)),
 					);
 					const checked = await watching((watched) =>
-						convergePg(watched, desired, { schema: target, mode: 'check' }),
+						migratePgInternal(watched, desired, {
+							schema: target,
+							mode: 'check',
+						}),
 					);
 					expect(checked.result).toEqual({
 						kind: 'no-drift',
@@ -13067,7 +14081,7 @@ describe('convergePg', () => {
 						await Promise.all(names.map((name) => indexEvents(target, name))),
 					).toEqual(before);
 					await expect(
-						convergePg(pool, desired, { schema: target }),
+						migratePgInternal(pool, desired, { schema: target }),
 					).resolves.toEqual({
 						kind: 'no-drift',
 						applied: [],
@@ -13094,10 +14108,10 @@ describe('convergePg', () => {
 					}
 					expect(await indexEvents(target, 'symbols_pkey')).toEqual([]);
 					await expect(
-						convergePg(pool, desired, { schema: target, mode: 'check' }),
+						migratePgInternal(pool, desired, { schema: target, mode: 'check' }),
 					).resolves.toEqual({ kind: 'no-drift' });
 					await expect(
-						convergePg(pool, desired, { schema: target }),
+						migratePgInternal(pool, desired, { schema: target }),
 					).resolves.toEqual({ kind: 'no-drift', applied: [] });
 				},
 			);
@@ -13107,7 +14121,9 @@ describe('convergePg', () => {
 				const pool = await getTestPool();
 				await reindex(target, titled.name);
 				await expect(
-					convergePg(pool, model([symbolsTable([titled])]), { schema: target }),
+					migratePgInternal(pool, model([symbolsTable([titled])]), {
+						schema: target,
+					}),
 				).resolves.toEqual({
 					kind: 'no-drift',
 					applied: [],
@@ -13139,14 +14155,14 @@ describe('convergePg', () => {
 				const target = await indexSchema();
 				const archive = symbolsTable([archiveTitle], { name: 'archive' });
 				const desired = model([symbolsTable([titled]), archive]);
-				await convergePg(pool, desired, {
+				await migratePgInternal(pool, desired, {
 					schema: target,
 					initialize: 'pristine',
 				});
 				await reindex(target, titled.name);
 				await reindex(target, archiveTitle.name);
 				await expect(
-					convergePg(pool, desired, { schema: target, mode: 'check' }),
+					migratePgInternal(pool, desired, { schema: target, mode: 'check' }),
 				).resolves.toEqual({
 					kind: 'no-drift',
 					ledgerMaintenance: {
@@ -13157,7 +14173,7 @@ describe('convergePg', () => {
 					},
 				});
 				await expect(
-					convergePg(pool, desired, { schema: target }),
+					migratePgInternal(pool, desired, { schema: target }),
 				).resolves.toEqual({
 					kind: 'no-drift',
 					applied: [],
@@ -13185,7 +14201,10 @@ describe('convergePg', () => {
 				await reindex(casedTarget, '"idx_symbols_Zed"');
 				await reindex(casedTarget, 'idx_symbols_aaa');
 				await expect(
-					convergePg(pool, casedModel, { schema: casedTarget, mode: 'check' }),
+					migratePgInternal(pool, casedModel, {
+						schema: casedTarget,
+						mode: 'check',
+					}),
 				).resolves.toEqual({
 					kind: 'no-drift',
 					ledgerMaintenance: {
@@ -13196,7 +14215,7 @@ describe('convergePg', () => {
 					},
 				});
 				await expect(
-					convergePg(pool, casedModel, { schema: casedTarget }),
+					migratePgInternal(pool, casedModel, { schema: casedTarget }),
 				).resolves.toEqual({
 					kind: 'no-drift',
 					applied: [],
@@ -13209,14 +14228,14 @@ describe('convergePg', () => {
 				const target = await indexSchema();
 				const archive = symbolsTable([archiveTitle], { name: 'archive' });
 				const desired = model([symbolsTable([titled]), archive]);
-				await convergePg(pool, desired, {
+				await migratePgInternal(pool, desired, {
 					schema: target,
 					initialize: 'pristine',
 				});
 				await deleteIndexChain(target, titled.name);
 				await reindex(target, archiveTitle.name);
 				await expect(
-					convergePg(pool, desired, { schema: target }),
+					migratePgInternal(pool, desired, { schema: target }),
 				).resolves.toEqual({
 					kind: 'applied',
 					applied: ['adopt_index'],
@@ -13244,14 +14263,14 @@ describe('convergePg', () => {
 				);
 				const before = await indexEvents(target, titled.name);
 				await expect(
-					convergePg(pool, desired, {
+					migratePgInternal(pool, desired, {
 						schema: target,
 						initialize: 'adopt-existing',
 					}),
 				).resolves.toEqual({ kind: 'applied', applied: ['adopt_table'] });
 				expect(await indexEvents(target, titled.name)).toEqual(before);
 				await expect(
-					convergePg(pool, desired, { schema: target }),
+					migratePgInternal(pool, desired, { schema: target }),
 				).resolves.toEqual({
 					kind: 'no-drift',
 					applied: [],
@@ -13265,16 +14284,19 @@ describe('convergePg', () => {
 				const withoutTitled = model([symbolsTable([bodyHash])]);
 				const absentBefore = await indexEvents(absent, titled.name);
 				await pool.query(`DROP INDEX "${absent}".${titled.name}`);
-				// No output of convergePg can show an undeclared absent candidate,
+				// No output of migratePgInternal can show an undeclared absent candidate,
 				// so the candidate query itself must not return it.
 				await expect(
 					readStaleIndexCandidates(pool, await database(), absent, ['symbols']),
 				).resolves.toEqual([]);
 				await expect(
-					convergePg(pool, withoutTitled, { schema: absent, mode: 'check' }),
+					migratePgInternal(pool, withoutTitled, {
+						schema: absent,
+						mode: 'check',
+					}),
 				).resolves.toEqual({ kind: 'no-drift' });
 				await expect(
-					convergePg(pool, withoutTitled, { schema: absent }),
+					migratePgInternal(pool, withoutTitled, { schema: absent }),
 				).resolves.toEqual({ kind: 'no-drift', applied: [] });
 				expect(await indexEvents(absent, titled.name)).toEqual(absentBefore);
 
@@ -13288,10 +14310,10 @@ describe('convergePg', () => {
 				await reindex(noOid, titled.name);
 				const noOidBefore = await indexEvents(noOid, titled.name);
 				await expect(
-					convergePg(pool, desired, { schema: noOid, mode: 'check' }),
+					migratePgInternal(pool, desired, { schema: noOid, mode: 'check' }),
 				).resolves.toEqual({ kind: 'no-drift' });
 				await expect(
-					convergePg(pool, desired, { schema: noOid }),
+					migratePgInternal(pool, desired, { schema: noOid }),
 				).resolves.toEqual({ kind: 'no-drift', applied: [] });
 				expect(await indexEvents(noOid, titled.name)).toEqual(noOidBefore);
 			});
@@ -13301,10 +14323,10 @@ describe('convergePg', () => {
 				const pool = await getTestPool();
 				const desired = model([symbolsTable([titled])]);
 				await reindex(target, titled.name);
-				await convergePg(pool, desired, { schema: target });
+				await migratePgInternal(pool, desired, { schema: target });
 				await reindex(target, titled.name);
 				await expect(
-					convergePg(pool, desired, { schema: target }),
+					migratePgInternal(pool, desired, { schema: target }),
 				).resolves.toEqual({
 					kind: 'no-drift',
 					applied: [],
@@ -13326,11 +14348,11 @@ describe('convergePg', () => {
 
 				const backfilled = await prePortSymbols();
 				await expect(
-					convergePg(pool, withBoth(), { schema: backfilled }),
+					migratePgInternal(pool, withBoth(), { schema: backfilled }),
 				).resolves.toEqual({ kind: 'applied', applied: ['adopt_index'] });
 				await reindex(backfilled, synthetic.name);
 				await expect(
-					convergePg(pool, withBoth(), { schema: backfilled }),
+					migratePgInternal(pool, withBoth(), { schema: backfilled }),
 				).resolves.toEqual({
 					kind: 'no-drift',
 					applied: [],
@@ -13350,7 +14372,7 @@ describe('convergePg', () => {
 				await reindex(target, titled.name);
 				const inspect = vi.fn(async () => 'healthy' as const);
 				await expect(
-					convergePg(pool, model([symbolsTable([titled])]), {
+					migratePgInternal(pool, model([symbolsTable([titled])]), {
 						schema: target,
 						mode: 'check',
 						steps: [
@@ -13378,19 +14400,19 @@ describe('convergePg', () => {
 					symbolsTable([titled, bodyHash]),
 					symbolsTable([archiveTitle], { name: 'archive' }),
 				]);
-				await convergePg(pool, desired, { schema: plain });
+				await migratePgInternal(pool, desired, { schema: plain });
 				const oid = await liveIndexOid(plain, titled.name);
 				await pool.query(`REINDEX INDEX "${plain}".${titled.name}`);
 				expect(await liveIndexOid(plain, titled.name)).toBe(oid);
 				const checked = await watching((watched) =>
-					convergePg(watched, desired, { schema: plain, mode: 'check' }),
+					migratePgInternal(watched, desired, { schema: plain, mode: 'check' }),
 				);
 				expect(checked.result).toEqual({ kind: 'no-drift' });
 				expect(
 					checked.log.filter((sql) => /AS recorded_oid FROM/u.test(sql)),
 				).toHaveLength(1);
 				await expect(
-					convergePg(pool, desired, { schema: plain }),
+					migratePgInternal(pool, desired, { schema: plain }),
 				).resolves.toEqual({ kind: 'no-drift', applied: [] });
 
 				const target = await createdSymbols([titled]);
@@ -13407,12 +14429,12 @@ describe('convergePg', () => {
 						],
 					}),
 				]);
-				const first = await convergePg(pool, noted, {
+				const first = await migratePgInternal(pool, noted, {
 					schema: target,
 					mode: 'check',
 				});
 				await reindex(target, titled.name);
-				const second = await convergePg(pool, noted, {
+				const second = await migratePgInternal(pool, noted, {
 					schema: target,
 					mode: 'check',
 				});
@@ -13426,7 +14448,7 @@ describe('convergePg', () => {
 					second.kind === 'would-apply' && second.planDigest,
 				);
 				await expect(
-					convergePg(pool, noted, { schema: target }),
+					migratePgInternal(pool, noted, { schema: target }),
 				).resolves.toEqual({
 					kind: 'applied',
 					applied: ['add_column'],
@@ -13481,7 +14503,7 @@ describe('convergePg', () => {
 						await pool.query(
 							`CREATE INDEX idx_symbols_title_trgm ON "${target}".symbols USING gist (title gist_trgm_ops)`,
 						);
-						await convergePg(
+						await migratePgInternal(
 							pool,
 							model([
 								symbolsTable([
@@ -13508,15 +14530,18 @@ describe('convergePg', () => {
 						before.at(-1)?.catalogue_identity?.value.oid,
 					);
 					const checked = await watching((watched) =>
-						convergePg(watched, desired, { schema: target, mode: 'check' }),
+						migratePgInternal(watched, desired, {
+							schema: target,
+							mode: 'check',
+						}),
 					);
 					expect(checked.result).toEqual({
 						kind: 'no-drift',
 						ledgerMaintenance: { staleIndexRecords: [entry(declared.name)] },
 					});
 					expect(proves(checked.log)).toBe(false);
-					const applied = convergePg(pool, desired, { schema: target });
-					await expect(applied).rejects.toBeInstanceOf(PgConvergeRefusalError);
+					const applied = migratePgInternal(pool, desired, { schema: target });
+					await expect(applied).rejects.toBeInstanceOf(PgMigrateRefusalError);
 					await expect(applied).rejects.toMatchObject({
 						refusal: 'unsupported-change',
 						detail: `converge refuses index ${declared.name} on symbols: its live definition differs from its declaration in ${what}; recreate it as declared`,
@@ -13539,9 +14564,13 @@ describe('convergePg', () => {
 					names.map((name) => indexEvents(target, name)),
 				);
 				await expect(
-					convergePg(pool, model([symbolsTable([zeta, bodyHash, titled])]), {
-						schema: target,
-					}),
+					migratePgInternal(
+						pool,
+						model([symbolsTable([zeta, bodyHash, titled])]),
+						{
+							schema: target,
+						},
+					),
 				).rejects.toMatchObject({
 					refusal: 'unsupported-change',
 					detail: `converge refuses index ${zeta.name} on symbols: its live definition differs from its declaration in a key collation; recreate it as declared`,
@@ -13560,7 +14589,9 @@ describe('convergePg', () => {
 				);
 				const before = await indexEvents(target, titled.name);
 				await expect(
-					convergePg(pool, model([symbolsTable([titled])]), { schema: target }),
+					migratePgInternal(pool, model([symbolsTable([titled])]), {
+						schema: target,
+					}),
 				).rejects.toMatchObject({
 					refusal: 'unsupported-change',
 					detail: `converge refuses index ${titled.name} on symbols: its live definition differs from its declaration in a key collation; recreate it as declared`,
@@ -13587,12 +14618,12 @@ describe('convergePg', () => {
 						const run = await watching(async (watched) => {
 							try {
 								if (mode === 'check')
-									await convergePg(watched, withoutSynthetic(), {
+									await migratePgInternal(watched, withoutSynthetic(), {
 										schema: target,
 										mode,
 									});
 								else
-									await convergePg(watched, withoutSynthetic(), {
+									await migratePgInternal(watched, withoutSynthetic(), {
 										schema: target,
 									});
 								return undefined;
@@ -13600,7 +14631,7 @@ describe('convergePg', () => {
 								return error;
 							}
 						});
-						expect(run.result, mode).toBeInstanceOf(PgConvergeRefusalError);
+						expect(run.result, mode).toBeInstanceOf(PgMigrateRefusalError);
 						expect(run.result, mode).toMatchObject({
 							refusal: 'unmanaged-object',
 							detail: `converge refuses drop_index ${synthetic.name} on symbols: dbsp does not manage it: its recorded identity is stale (the index was reindexed); declare the index again, converge, then remove the declaration`,
@@ -13645,7 +14676,7 @@ describe('convergePg', () => {
 						await rewriteLedger(target, ledgerRewrite);
 					const before = await indexEvents(target, titled.name);
 					await expect(
-						convergePg(pool, model([symbolsTable([declared])]), {
+						migratePgInternal(pool, model([symbolsTable([declared])]), {
 							schema: target,
 						}),
 					).resolves.toEqual({
@@ -13670,9 +14701,13 @@ describe('convergePg', () => {
 					`UPDATE pg_catalog.pg_index SET indisvalid = false WHERE indexrelid = '"${target}".${titled.name}'::regclass`,
 				);
 				const before = await indexEvents(target, titled.name);
-				const error = await convergePg(pool, model([symbolsTable([titled])]), {
-					schema: target,
-				}).then(
+				const error = await migratePgInternal(
+					pool,
+					model([symbolsTable([titled])]),
+					{
+						schema: target,
+					},
+				).then(
 					(result) => result,
 					(caught: unknown) => caught,
 				);
@@ -13684,7 +14719,7 @@ describe('convergePg', () => {
 				expect(await indexEvents(target, titled.name)).toEqual(before);
 				await pool.query(`DROP INDEX "${target}"."${titled.name}"`);
 				await expect(
-					convergePg(pool, model([symbolsTable([titled])]), {
+					migratePgInternal(pool, model([symbolsTable([titled])]), {
 						schema: target,
 						existingTableIndexes: 'build-in-transaction',
 					}),
@@ -13693,7 +14728,7 @@ describe('convergePg', () => {
 					applied: ['create_index'],
 				});
 				await expect(
-					convergePg(pool, model([symbolsTable([titled])]), {
+					migratePgInternal(pool, model([symbolsTable([titled])]), {
 						schema: target,
 						mode: 'check',
 					}),
@@ -13754,13 +14789,13 @@ describe('convergePg', () => {
 				const desired = model([symbolsTable([titled, declared])]);
 				const before = await indexEvents(target, duplicated);
 				await expect(
-					convergePg(pool, desired, { schema: target, mode: 'check' }),
+					migratePgInternal(pool, desired, { schema: target, mode: 'check' }),
 				).resolves.toEqual({
 					kind: 'no-drift',
 					ledgerMaintenance: { staleIndexRecords: [entry(duplicated)] },
 				});
 				await expect(
-					convergePg(pool, desired, { schema: target }),
+					migratePgInternal(pool, desired, { schema: target }),
 				).resolves.toEqual({
 					kind: 'no-drift',
 					applied: [],
@@ -13781,10 +14816,14 @@ describe('convergePg', () => {
 				const pool = await getTestPool();
 				const target = await indexSchema();
 				const archive = symbolsTable([archiveTitle], { name: 'archive' });
-				await convergePg(pool, model([symbolsTable([titled]), archive]), {
-					schema: target,
-					initialize: 'pristine',
-				});
+				await migratePgInternal(
+					pool,
+					model([symbolsTable([titled]), archive]),
+					{
+						schema: target,
+						initialize: 'pristine',
+					},
+				);
 				await reindex(target, titled.name);
 				const noted = model([
 					symbolsTable([titled]),
@@ -13823,7 +14862,7 @@ describe('convergePg', () => {
 				try {
 					const started = Date.now();
 					await expect(
-						convergePg(locking, noted, { schema: target }),
+						migratePgInternal(locking, noted, { schema: target }),
 					).rejects.toMatchObject({
 						refusal: 'execution-refused',
 						detail: expect.stringContaining('lock timeout'),
@@ -13845,12 +14884,12 @@ describe('convergePg', () => {
 					await locking.end();
 				}
 				await expect(
-					convergePg(pool, noted, { schema: target, mode: 'check' }),
+					migratePgInternal(pool, noted, { schema: target, mode: 'check' }),
 				).resolves.toMatchObject({
 					ledgerMaintenance: { staleIndexRecords: [entry(titled.name)] },
 				});
 				await expect(
-					convergePg(pool, noted, { schema: target }),
+					migratePgInternal(pool, noted, { schema: target }),
 				).resolves.toEqual({
 					kind: 'applied',
 					applied: ['add_column'],
@@ -13867,7 +14906,7 @@ describe('convergePg', () => {
 				const target = await indexSchema();
 				const archive = symbolsTable([archiveTitle], { name: 'archive' });
 				const desired = model([symbolsTable([titled, bodyHash]), archive]);
-				await convergePg(pool, desired, {
+				await migratePgInternal(pool, desired, {
 					schema: target,
 					initialize: 'pristine',
 				});
@@ -13896,7 +14935,7 @@ describe('convergePg', () => {
 				});
 				try {
 					await expect(
-						convergePg(locking, desired, { schema: target }),
+						migratePgInternal(locking, desired, { schema: target }),
 					).resolves.toEqual({
 						kind: 'partially-applied',
 						completedStepKeys: [],
@@ -13939,14 +14978,14 @@ describe('convergePg', () => {
 					apply: async () => undefined,
 				};
 				await expect(
-					convergePg(pool, model([symbolsTable([titled])]), {
+					migratePgInternal(pool, model([symbolsTable([titled])]), {
 						schema: owned,
 						mode: 'check',
 						steps: [owner],
 					}),
 				).resolves.not.toHaveProperty('ledgerMaintenance');
 				await expect(
-					convergePg(pool, model([symbolsTable([titled])]), {
+					migratePgInternal(pool, model([symbolsTable([titled])]), {
 						schema: owned,
 						steps: [owner],
 					}),
@@ -13958,14 +14997,14 @@ describe('convergePg', () => {
 				const externalBefore = await indexEvents(external, titled.name);
 				const externalIndexes = [{ table: 'symbols', name: titled.name }];
 				await expect(
-					convergePg(pool, model([symbolsTable([bodyHash])]), {
+					migratePgInternal(pool, model([symbolsTable([bodyHash])]), {
 						schema: external,
 						mode: 'check',
 						externalIndexes,
 					}),
 				).resolves.not.toHaveProperty('ledgerMaintenance');
 				await expect(
-					convergePg(pool, model([symbolsTable([bodyHash])]), {
+					migratePgInternal(pool, model([symbolsTable([bodyHash])]), {
 						schema: external,
 						externalIndexes,
 					}),
@@ -13992,7 +15031,7 @@ describe('convergePg', () => {
 				});
 				try {
 					await expect(
-						convergePg(altering, model([symbolsTable([titled])]), {
+						migratePgInternal(altering, model([symbolsTable([titled])]), {
 							schema: target,
 						}),
 					).rejects.toMatchObject({
@@ -14061,7 +15100,7 @@ describe('convergePg', () => {
 			const target = await indexSchema();
 			const pool = await getTestPool();
 			await expect(
-				convergePg(pool, model(tables), {
+				migratePgInternal(pool, model(tables), {
 					schema: target,
 					initialize: 'pristine',
 				}),
@@ -14071,7 +15110,7 @@ describe('convergePg', () => {
 
 		async function refusalOf(
 			call: Promise<unknown>,
-		): Promise<PgConvergeRefusalError> {
+		): Promise<PgMigrateRefusalError> {
 			const outcome = await call.then(
 				(result) => ({ result }),
 				(error: unknown) => ({ error }),
@@ -14080,8 +15119,8 @@ describe('convergePg', () => {
 				throw new Error(
 					`expected a refusal, got ${JSON.stringify(outcome.result)}`,
 				);
-			expect(outcome.error).toBeInstanceOf(PgConvergeRefusalError);
-			return outcome.error as PgConvergeRefusalError;
+			expect(outcome.error).toBeInstanceOf(PgMigrateRefusalError);
+			return outcome.error as PgMigrateRefusalError;
 		}
 
 		async function foreignKeys(target: string): Promise<
@@ -14170,28 +15209,46 @@ describe('convergePg', () => {
 			(result as { readonly steps: readonly PlannedStep[] }).steps;
 
 		it('I1 / no option: refuses an index on an existing table and adds nothing', async () => {
-			const target = await managedTables([parentTable()]);
+			const retainedIndex = {
+				name: 'parent_retained_index',
+				columns: ['id'],
+			};
+			const target = await managedTables([parentTable([retainedIndex])]);
 			const pool = await getTestPool();
+			const retainedOid = await liveIndexOid(target, retainedIndex.name);
+			expect(retainedOid).not.toBeNull();
 			await pool.query(`INSERT INTO "${target}".parent VALUES (1, 'a')`);
 			const desired = model([
 				{
 					...parentTable([
+						retainedIndex,
 						{
-							name: 'parent_extra_index',
-							columns: ['extra'],
-							where: 'extra IS NOT NULL',
+							name: 'parent_code_index',
+							columns: ['code'],
 						},
 					]),
 					columns: [...parentTable().columns, intColumn('extra', true)],
 				},
 			]);
-			for (const options of [{}, { existingTableIndexes: 'refuse' as const }])
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				model: desired,
+				schema: target,
+			});
+			for (const options of [{}, { existingTableIndexes: 'refuse' as const }]) {
 				await expect(
-					convergePg(pool, desired, { schema: target, ...options }),
+					migratePg(pool, { physical, ...options }),
 				).rejects.toMatchObject({
 					refusal: 'unsupported-change',
 					detail: 'converge refuses change create_index',
 				});
+				await expect(
+					liveIndexOid(target, 'parent_code_index'),
+				).resolves.toBeNull();
+				await expect(liveIndexOid(target, retainedIndex.name)).resolves.toBe(
+					retainedOid,
+				);
+			}
 			expect(
 				(
 					await pool.query(
@@ -14227,7 +15284,10 @@ describe('convergePg', () => {
 			expect(checked.kind).toBe('would-apply');
 			expect(stepKinds(checked)).toEqual(['add_column', 'create_index']);
 			await expect(
-				convergePhysicalPg(pool, physical, buildOption),
+				migratePg(pool, {
+					physical: physical,
+					existingTableIndexes: buildOption.existingTableIndexes,
+				}),
 			).resolves.toEqual({
 				kind: 'applied',
 				applied: ['add_column', 'create_index'],
@@ -14242,17 +15302,21 @@ describe('convergePg', () => {
 				projectsManaged(target, 'index', 'parent_extra_index', 'parent'),
 			).resolves.toBe(true);
 			await expect(
-				convergePhysicalPg(pool, physical, { mode: 'check' }),
+				migratePg(pool, { physical }, { mode: 'check' }),
 			).resolves.toEqual({ kind: 'no-drift' });
 
 			async function convertPhysicalCheck(
 				currentPool: pg.Pool,
 				snapshot: typeof physical,
 			) {
-				return convergePhysicalPg(currentPool, snapshot, {
-					mode: 'check',
-					...buildOption,
-				});
+				return migratePg(
+					currentPool,
+					{
+						physical: snapshot,
+						existingTableIndexes: buildOption.existingTableIndexes,
+					},
+					{ mode: 'check' },
+				);
 			}
 		});
 
@@ -14269,7 +15333,7 @@ describe('convergePg', () => {
 			]);
 			for (let attempt = 0; attempt < 2; attempt += 1) {
 				const error = await refusalOf(
-					convergePg(pool, desired, { schema: target, ...buildOption }),
+					migratePgInternal(pool, desired, { schema: target, ...buildOption }),
 				);
 				expect(error.refusal).toBe('execution-refused');
 				expect(error.detail).toContain('could not create unique index');
@@ -14286,7 +15350,7 @@ describe('convergePg', () => {
 			const pool = await getTestPool();
 			const before = await liveIndexOid(target, 'parent_code_index');
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						parentTable([
@@ -14317,7 +15381,7 @@ describe('convergePg', () => {
 			const target = await managedTables([partitioned]);
 			const pool = await getTestPool();
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						{
@@ -14341,7 +15405,7 @@ describe('convergePg', () => {
 			const target = await managedTables([parentTable()]);
 			const pool = await getTestPool();
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						parentTable([
@@ -14383,7 +15447,7 @@ describe('convergePg', () => {
 			const before = await liveIndexOid(target, 'a_ix');
 			const events = await eventCount(target);
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([users([{ name: 'b_ix', columns: ['login'], unique: true }])]),
 					{ schema: target, ...buildOption },
@@ -14402,7 +15466,7 @@ describe('convergePg', () => {
 				parentTable([{ name: 'parent_code_index', columns: ['code'] }]),
 			]);
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						users([
@@ -14433,7 +15497,7 @@ describe('convergePg', () => {
 			const zBefore = await liveIndexOid(twinSchema, 'z_ix');
 			expect(zBefore).not.toBeNull();
 			await expect(
-				convergePg(pool, model(twins), {
+				migratePgInternal(pool, model(twins), {
 					schema: twinSchema,
 					...buildOption,
 				}),
@@ -14444,17 +15508,26 @@ describe('convergePg', () => {
 			expect(await liveIndexOid(twinSchema, 'a_ix')).not.toBeNull();
 			await expect(liveIndexOid(twinSchema, 'z_ix')).resolves.toBe(zBefore);
 			await expect(
-				convergePg(pool, model(twins), { schema: twinSchema, mode: 'check' }),
+				migratePgInternal(pool, model(twins), {
+					schema: twinSchema,
+					mode: 'check',
+				}),
 			).resolves.toEqual({ kind: 'no-drift' });
 			await pool.query(`DROP INDEX "${twinSchema}".a_ix, "${twinSchema}".z_ix`);
 			await expect(
-				convergePg(pool, model(twins), { schema: twinSchema, ...buildOption }),
+				migratePgInternal(pool, model(twins), {
+					schema: twinSchema,
+					...buildOption,
+				}),
 			).resolves.toEqual({
 				kind: 'applied',
 				applied: ['create_index', 'create_index'],
 			});
 			await expect(
-				convergePg(pool, model(twins), { schema: twinSchema, mode: 'check' }),
+				migratePgInternal(pool, model(twins), {
+					schema: twinSchema,
+					mode: 'check',
+				}),
 			).resolves.toEqual({ kind: 'no-drift' });
 		});
 		it('I6 refuses a conflicting index definition at an occupied address', async () => {
@@ -14476,7 +15549,7 @@ describe('convergePg', () => {
 			]);
 			const choiceBefore = await liveIndexOid(choice, 'ix_choice');
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						parentTable(),
@@ -14501,7 +15574,7 @@ describe('convergePg', () => {
 				`CREATE TABLE "${elsewhere}".undeclared (id integer); CREATE INDEX parent_extra_index ON "${elsewhere}".undeclared (id)`,
 			);
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						{
@@ -14539,7 +15612,7 @@ describe('convergePg', () => {
 				parentTable(),
 				childTable([fkTo('parent_id', 'parent')]),
 			]);
-			const checked = await convergePg(pool, desired, {
+			const checked = await migratePgInternal(pool, desired, {
 				schema: target,
 				mode: 'check',
 			});
@@ -14550,7 +15623,7 @@ describe('convergePg', () => {
 			]);
 			expect(steps[1]?.dependencyOrder).toEqual([steps[0]?.stepKey]);
 			await expect(
-				convergePg(pool, desired, { schema: target }),
+				migratePgInternal(pool, desired, { schema: target }),
 			).resolves.toEqual({
 				kind: 'applied',
 				applied: ['add_foreign_key', 'validate_constraint'],
@@ -14558,7 +15631,7 @@ describe('convergePg', () => {
 			const [constraint] = await foreignKeys(target);
 			expect(constraint).toMatchObject({ table: 'child', valid: true });
 			await expect(
-				convergePg(pool, desired, { schema: target, mode: 'check' }),
+				migratePgInternal(pool, desired, { schema: target, mode: 'check' }),
 			).resolves.toEqual({ kind: 'no-drift' });
 		});
 
@@ -14572,7 +15645,7 @@ describe('convergePg', () => {
 				parentTable(),
 				childTable([fkTo('parent_id', 'parent')]),
 			]);
-			const result = await convergePg(pool, desired, { schema: target });
+			const result = await migratePgInternal(pool, desired, { schema: target });
 			expect(result).toMatchObject({
 				kind: 'partially-applied',
 				completedStepKeys: ['converge:0'],
@@ -14589,18 +15662,21 @@ describe('convergePg', () => {
 			).rejects.toMatchObject({ code: '23503' });
 			expect(
 				stepKinds(
-					await convergePg(pool, desired, { schema: target, mode: 'check' }),
+					await migratePgInternal(pool, desired, {
+						schema: target,
+						mode: 'check',
+					}),
 				),
 			).toEqual(['validate_constraint']);
 			await pool.query(`DELETE FROM "${target}".child WHERE parent_id = 99`);
 			await expect(
-				convergePg(pool, desired, { schema: target }),
+				migratePgInternal(pool, desired, { schema: target }),
 			).resolves.toEqual({
 				kind: 'applied',
 				applied: ['validate_constraint'],
 			});
 			await expect(
-				convergePg(pool, desired, { schema: target, mode: 'check' }),
+				migratePgInternal(pool, desired, { schema: target, mode: 'check' }),
 			).resolves.toEqual({ kind: 'no-drift' });
 		});
 
@@ -14610,23 +15686,25 @@ describe('convergePg', () => {
 			const target = `${schema}_ordinary_partial`;
 			const pool = removalPool;
 			await pool.query(`CREATE SCHEMA ${quoteIdent(target)}`);
-			await convergePhysicalPg(
+			await migratePg(
 				pool,
-				createPgPhysicalModel({
-					mode: 'logical',
-					schema: target,
-					model: model([
-						parentTable(),
-						childTable(),
-						{
-							...current,
-							columns: [
-								...current.columns,
-								{ name: 'other', type: 'integer', nullable: true },
-							],
-						},
-					]),
-				}),
+				{
+					physical: createPgPhysicalModel({
+						mode: 'logical',
+						schema: target,
+						model: model([
+							parentTable(),
+							childTable(),
+							{
+								...current,
+								columns: [
+									...current.columns,
+									{ name: 'other', type: 'integer', nullable: true },
+								],
+							},
+						]),
+					}),
+				},
 				{ initialize: 'pristine' },
 			);
 			await pool.query(`INSERT INTO "${target}".parent VALUES (1, 'a');
@@ -14647,10 +15725,14 @@ describe('convergePg', () => {
 					{ table: retained, column: 'other' },
 				],
 			};
-			const preview = await convergePhysicalPg(pool, desired, {
-				...options,
-				mode: 'check',
-			});
+			const preview = await migratePg(
+				pool,
+				{ physical: desired },
+				{
+					...options,
+					mode: 'check',
+				},
+			);
 			expect(preview.kind).toBe('would-apply');
 			if (preview.kind !== 'would-apply')
 				throw new Error('expected change plan');
@@ -14661,7 +15743,7 @@ describe('convergePg', () => {
 				'drop_column',
 			]);
 			await expect(
-				convergePhysicalPg(pool, desired, options),
+				migratePg(pool, { physical: desired }, options),
 			).resolves.toMatchObject({
 				kind: 'partially-applied',
 				completedStepKeys: ['converge:0'],
@@ -14692,7 +15774,7 @@ describe('convergePg', () => {
 				childTable([fkTo('parent_id', 'parent')]),
 				{ ...other, foreignKeys: [fkTo('parent_id', 'parent')] },
 			]);
-			const checked = await convergePg(pool, desired, {
+			const checked = await migratePgInternal(pool, desired, {
 				schema: target,
 				mode: 'check',
 			});
@@ -14703,7 +15785,7 @@ describe('convergePg', () => {
 				'validate_constraint',
 			]);
 			await expect(
-				convergePg(pool, desired, { schema: target }),
+				migratePgInternal(pool, desired, { schema: target }),
 			).resolves.toMatchObject({
 				kind: 'partially-applied',
 				completedStepKeys: ['converge:0', 'converge:1'],
@@ -14719,7 +15801,7 @@ describe('convergePg', () => {
 			const target = await managedTables([parentTable(), childTable([], [])]);
 			const pool = await getTestPool();
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([parentTable(), childTable([fkTo('parent_id', 'parent')], [])]),
 					{ schema: target },
@@ -14746,7 +15828,7 @@ describe('convergePg', () => {
 			]);
 			const pool = await getTestPool();
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						parentTable(),
@@ -14774,7 +15856,7 @@ describe('convergePg', () => {
 				apply: async () => undefined,
 			};
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						parentTable(),
@@ -14795,7 +15877,7 @@ describe('convergePg', () => {
 			const target = await managedTables([parentTable()]);
 			const pool = await getTestPool();
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([parentTable(), childTable([fkTo('parent_id', 'parent')], [])]),
 					{ schema: target },
@@ -14823,7 +15905,7 @@ describe('convergePg', () => {
 				childTable([fkTo('parent_id', 'parent', { notValid: true })]),
 			]);
 			await expect(
-				convergePg(pool, desired, { schema: target }),
+				migratePgInternal(pool, desired, { schema: target }),
 			).resolves.toEqual({
 				kind: 'applied',
 				applied: ['add_foreign_key'],
@@ -14832,7 +15914,7 @@ describe('convergePg', () => {
 				{ table: 'child', name: 'fk_child_parent_id', valid: false },
 			]);
 			await expect(
-				convergePg(pool, desired, { schema: target, mode: 'check' }),
+				migratePgInternal(pool, desired, { schema: target, mode: 'check' }),
 			).resolves.toEqual({ kind: 'no-drift' });
 		});
 
@@ -14888,22 +15970,23 @@ describe('convergePg', () => {
 			};
 			const target = await indexSchema();
 			await expect(
-				convergePhysicalPg(
+				migratePg(
 					pool,
-					physical(target, [
-						{
-							name: 'fk_x',
-							columns: ['a'],
-							references: { table: 'parent', columns: ['id'] },
-						},
-					]),
+					{
+						physical: physical(target, [
+							{
+								name: 'fk_x',
+								columns: ['a'],
+								references: { table: 'parent', columns: ['id'] },
+							},
+						]),
+					},
 					{ initialize: 'pristine' },
 				),
 			).resolves.toMatchObject({ kind: 'applied' });
 			await expect(
-				convergePhysicalPg(
-					pool,
-					physical(target, [
+				migratePg(pool, {
+					physical: physical(target, [
 						{
 							name: 'fk_y',
 							columns: ['a'],
@@ -14916,7 +15999,7 @@ describe('convergePg', () => {
 							notValid: true,
 						},
 					]),
-				),
+				}),
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				detail:
@@ -14931,7 +16014,7 @@ describe('convergePg', () => {
 			const target = await managedTables([parentTable(), childTable()]);
 			const pool = await getTestPool();
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						parentTable(),
@@ -14946,11 +16029,14 @@ describe('convergePg', () => {
 			]);
 			expect(
 				stepKinds(
-					await convergePg(pool, desired, { schema: target, mode: 'check' }),
+					await migratePgInternal(pool, desired, {
+						schema: target,
+						mode: 'check',
+					}),
 				),
 			).toEqual(['validate_constraint']);
 			await expect(
-				convergePg(pool, desired, { schema: target }),
+				migratePgInternal(pool, desired, { schema: target }),
 			).resolves.toEqual({
 				kind: 'applied',
 				applied: ['validate_constraint'],
@@ -14959,7 +16045,7 @@ describe('convergePg', () => {
 				{ table: 'child', name: 'fk_child_parent_id', valid: true },
 			]);
 			await expect(
-				convergePg(pool, desired, { schema: target, mode: 'check' }),
+				migratePgInternal(pool, desired, { schema: target, mode: 'check' }),
 			).resolves.toEqual({ kind: 'no-drift' });
 		});
 
@@ -14978,7 +16064,10 @@ describe('convergePg', () => {
 				childTable([fkTo('parent_id', 'owners')]),
 			]);
 			const steps = plannedSteps(
-				await convergePg(pool, desired, { schema: target, mode: 'check' }),
+				await migratePgInternal(pool, desired, {
+					schema: target,
+					mode: 'check',
+				}),
 			);
 			expect(steps.map(({ kind }) => kind)).toEqual([
 				'create_table',
@@ -14988,7 +16077,7 @@ describe('convergePg', () => {
 			expect(steps[1]?.dependencyOrder).toEqual([steps[0]?.stepKey]);
 			expect(steps[2]?.dependencyOrder).toEqual([steps[1]?.stepKey]);
 			await expect(
-				convergePg(pool, desired, { schema: target }),
+				migratePgInternal(pool, desired, { schema: target }),
 			).resolves.toEqual({
 				kind: 'applied',
 				applied: ['create_table', 'add_foreign_key', 'validate_constraint'],
@@ -15017,7 +16106,10 @@ describe('convergePg', () => {
 				]),
 			]);
 			const steps = plannedSteps(
-				await convergePg(pool, desired, { schema: target, mode: 'check' }),
+				await migratePgInternal(pool, desired, {
+					schema: target,
+					mode: 'check',
+				}),
 			);
 			expect(steps.map(({ kind }) => kind)).toEqual([
 				'create_table',
@@ -15034,7 +16126,7 @@ describe('convergePg', () => {
 			const target = await managedTables([parentTable(), childTable()]);
 			const pool = await getTestPool();
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						parentTable(),
@@ -15075,7 +16167,7 @@ describe('convergePg', () => {
 				},
 			]);
 			const steps = plannedSteps(
-				await convergePg(pool, desired, {
+				await migratePgInternal(pool, desired, {
 					schema: target,
 					mode: 'check',
 					...buildOption,
@@ -15094,7 +16186,7 @@ describe('convergePg', () => {
 				`CREATE VIEW "${failing}".child_parent_code_index AS SELECT 1 AS one`,
 			);
 			await expect(
-				convergePg(pool, desired, { schema: failing, ...buildOption }),
+				migratePgInternal(pool, desired, { schema: failing, ...buildOption }),
 			).resolves.toMatchObject({
 				kind: 'partially-applied',
 				completedStepKeys: ['converge:0'],
@@ -15104,7 +16196,7 @@ describe('convergePg', () => {
 			).resolves.not.toBeNull();
 			await expect(liveIndexOid(failing, 'child')).resolves.toBeNull();
 			await expect(
-				convergePg(pool, desired, { schema: target, ...buildOption }),
+				migratePgInternal(pool, desired, { schema: target, ...buildOption }),
 			).resolves.toEqual({
 				kind: 'applied',
 				applied: [
@@ -15157,7 +16249,7 @@ describe('convergePg', () => {
 					columns: [intColumn('id'), textColumn('parent_code', true)],
 				},
 			]);
-			const checked = await convergePg(pool, desired, {
+			const checked = await migratePgInternal(pool, desired, {
 				schema: target,
 				mode: 'check',
 				...buildOption,
@@ -15186,7 +16278,7 @@ describe('convergePg', () => {
 				`CREATE VIEW "${failing}".child_parent_code_index AS SELECT 1 AS one`,
 			);
 			await expect(
-				convergePg(pool, desired, { schema: failing, ...buildOption }),
+				migratePgInternal(pool, desired, { schema: failing, ...buildOption }),
 			).resolves.toMatchObject({
 				kind: 'partially-applied',
 				completedStepKeys: ['converge:0', 'converge:1', 'converge:2'],
@@ -15207,7 +16299,7 @@ describe('convergePg', () => {
 				liveIndexOid(failing, 'parent_code_unique'),
 			).resolves.not.toBeNull();
 			await expect(
-				convergePg(pool, desired, { schema: target, ...buildOption }),
+				migratePgInternal(pool, desired, { schema: target, ...buildOption }),
 			).resolves.toMatchObject({ kind: 'applied' });
 		});
 
@@ -15232,11 +16324,14 @@ describe('convergePg', () => {
 			]);
 			expect(
 				stepKinds(
-					await convergePg(pool, desired, { schema: target, mode: 'check' }),
+					await migratePgInternal(pool, desired, {
+						schema: target,
+						mode: 'check',
+					}),
 				),
 			).toEqual(['create_table', 'create_index', 'add_column']);
 			await expect(
-				convergePg(pool, desired, { schema: target }),
+				migratePgInternal(pool, desired, { schema: target }),
 			).rejects.toMatchObject({
 				refusal: 'execution-refused',
 				message: expect.stringContaining('already exists'),
@@ -15258,7 +16353,9 @@ describe('convergePg', () => {
 				indexes: [],
 			};
 			await expect(
-				convergePg(pool, model([parentTable(), partition]), { schema: target }),
+				migratePgInternal(pool, model([parentTable(), partition]), {
+					schema: target,
+				}),
 			).resolves.toMatchObject({ kind: 'applied' });
 			const { adopt: _adopt, ...managedPartition } = partition;
 			const leafIndex = [
@@ -15266,14 +16363,14 @@ describe('convergePg', () => {
 			];
 			// A partition is not partitioned: its index alone is built.
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([parentTable(), { ...managedPartition, indexes: leafIndex }]),
 					{ schema: target, ...buildOption },
 				),
 			).resolves.toEqual({ kind: 'applied', applied: ['create_index'] });
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						parentTable(),
@@ -15312,7 +16409,7 @@ describe('convergePg', () => {
 			const target = await managedTables([parentTable(), partitionedEvents()]);
 			const pool = await getTestPool();
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						parentTable(),
@@ -15331,7 +16428,7 @@ describe('convergePg', () => {
 			const target = await managedTables([partitionedEvents(), childTable()]);
 			const pool = await getTestPool();
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						partitionedEvents(),
@@ -15350,7 +16447,7 @@ describe('convergePg', () => {
 			const target = await managedTables([childTable()]);
 			const pool = await getTestPool();
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						partitionedEvents(),
@@ -15370,7 +16467,7 @@ describe('convergePg', () => {
 			const target = await managedTables([parentTable()]);
 			const pool = await getTestPool();
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						parentTable(),
@@ -15397,14 +16494,16 @@ describe('convergePg', () => {
 			};
 			const target = await managedTables([childTable()]);
 			await expect(
-				convergePg(pool, model([childTable([remote])]), { schema: target }),
+				migratePgInternal(pool, model([childTable([remote])]), {
+					schema: target,
+				}),
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				detail:
 					'converge refuses add_foreign_key fk_child_parent_id on child: it references a table in another schema',
 			});
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						childTable(),
@@ -15423,7 +16522,7 @@ describe('convergePg', () => {
 			});
 			// A local table of the same name created by the call does not stand for the remote one.
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						childTable(),
@@ -15467,7 +16566,7 @@ describe('convergePg', () => {
 			};
 			const events = await eventCount(target);
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([legacy, childTable([fkTo('parent_id', 'legacy')])]),
 					{
@@ -15480,7 +16579,7 @@ describe('convergePg', () => {
 					'converge refuses add_foreign_key fk_child_parent_id on child: it references legacy, which this call adopts',
 			});
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						legacy,
@@ -15500,7 +16599,9 @@ describe('convergePg', () => {
 			});
 			expect(await eventCount(target)).toBe(events);
 			await expect(
-				convergePg(pool, model([legacy, childTable()]), { schema: target }),
+				migratePgInternal(pool, model([legacy, childTable()]), {
+					schema: target,
+				}),
 			).resolves.toEqual({ kind: 'applied', applied: ['adopt_table'] });
 		});
 
@@ -15511,9 +16612,13 @@ describe('convergePg', () => {
 				`CREATE TABLE "${target}".legacy (id integer PRIMARY KEY)`,
 			);
 			await expect(
-				convergePg(pool, model([childTable([fkTo('parent_id', 'legacy')])]), {
-					schema: target,
-				}),
+				migratePgInternal(
+					pool,
+					model([childTable([fkTo('parent_id', 'legacy')])]),
+					{
+						schema: target,
+					},
+				),
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				detail: 'converge refuses change add_foreign_key',
@@ -15526,7 +16631,7 @@ describe('convergePg', () => {
 				indexes: [],
 			};
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([legacy, childTable([fkTo('parent_id', 'legacy')])]),
 					{
@@ -15570,7 +16675,7 @@ describe('convergePg', () => {
 				},
 			]);
 			const steps = plannedSteps(
-				await convergePg(pool, desired, {
+				await migratePgInternal(pool, desired, {
 					schema: target,
 					mode: 'check',
 					...buildOption,
@@ -15584,7 +16689,7 @@ describe('convergePg', () => {
 			]);
 			expect(steps[2]?.dependencyOrder).toEqual([steps[0]?.stepKey]);
 			await expect(
-				convergePg(pool, desired, { schema: target, ...buildOption }),
+				migratePgInternal(pool, desired, { schema: target, ...buildOption }),
 			).resolves.toEqual({
 				kind: 'applied',
 				applied: [
@@ -15610,7 +16715,7 @@ describe('convergePg', () => {
 			const target = await managedTables([childTable()]);
 			const pool = await getTestPool();
 			await pool.query(`INSERT INTO "${target}".child VALUES (1, 5)`);
-			const result = await convergePg(
+			const result = await migratePgInternal(
 				pool,
 				model([owners, childTable([fkTo('parent_id', 'owners')])]),
 				{ schema: target },
@@ -15633,7 +16738,7 @@ describe('convergePg', () => {
 				`ALTER TABLE "${target}".child ADD CONSTRAINT fk_child_parent_id FOREIGN KEY (parent_id) REFERENCES "${target}".parent (id) NOT VALID`,
 			);
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([parentTable(), childTable([fkTo('parent_id', 'parent')])]),
 					{
@@ -15658,7 +16763,7 @@ describe('convergePg', () => {
 				childTable([fkTo('parent_id', 'parent', { notValid: true })]),
 			]);
 			await expect(
-				convergePg(pool, notValid, { schema: target }),
+				migratePgInternal(pool, notValid, { schema: target }),
 			).resolves.toEqual({
 				kind: 'applied',
 				applied: ['add_foreign_key'],
@@ -15667,7 +16772,7 @@ describe('convergePg', () => {
 				`ALTER TABLE "${target}".child DROP CONSTRAINT fk_child_parent_id; ALTER TABLE "${target}".child ADD CONSTRAINT fk_child_parent_id FOREIGN KEY (parent_id) REFERENCES "${target}".parent (id) NOT VALID`,
 			);
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([parentTable(), childTable([fkTo('parent_id', 'parent')])]),
 					{
@@ -15691,7 +16796,7 @@ describe('convergePg', () => {
 			]);
 			const pool = await getTestPool();
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						parentTable(),
@@ -15716,7 +16821,7 @@ describe('convergePg', () => {
 			]);
 			const pool = await getTestPool();
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						partitionedEvents(),
@@ -15748,7 +16853,7 @@ describe('convergePg', () => {
 			const target = await managedTables([checked(true)]);
 			const pool = await getTestPool();
 			await expect(
-				convergePg(pool, model([checked(false)]), { schema: target }),
+				migratePgInternal(pool, model([checked(false)]), { schema: target }),
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				detail: 'converge refuses change validate_constraint',
@@ -15781,7 +16886,10 @@ describe('convergePg', () => {
 			])
 				await invalidate(target, index!);
 			await expect(
-				convergePg(pool, model(tables), { schema: target, mode: 'check' }),
+				migratePgInternal(pool, model(tables), {
+					schema: target,
+					mode: 'check',
+				}),
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				detail: [
@@ -15801,7 +16909,9 @@ describe('convergePg', () => {
 			const pool = await getTestPool();
 			await invalidate(target, 'parent_code_index');
 			await expect(
-				convergePg(pool, model([tables[0]!, childTable()]), { schema: target }),
+				migratePgInternal(pool, model([tables[0]!, childTable()]), {
+					schema: target,
+				}),
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				detail: invalidIndexDetail(target, 'parent', 'parent_code_index'),
@@ -15810,7 +16920,7 @@ describe('convergePg', () => {
 				`CREATE TABLE "${target}".legacy (id integer PRIMARY KEY, extra integer)`,
 			);
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						...tables,
@@ -15828,17 +16938,23 @@ describe('convergePg', () => {
 			).rejects.toMatchObject({ refusal: 'adoption-refused' });
 		});
 
-		it('B7 / repair: the stated DROP INDEX then a converge with the option converges again', async () => {
+		it('B7 / repair: the stated DROP INDEX then an apply with the option converges again', async () => {
 			const tables = [
 				parentTable([{ name: 'parent_code_index', columns: ['code'] }]),
 			];
 			const target = await managedTables(tables);
 			const pool = await getTestPool();
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				model: model(tables),
+				schema: target,
+			});
 			const before = await liveIndexOid(target, 'parent_code_index');
 			const chainBefore = await indexEvents(target, 'parent_code_index');
 			await invalidate(target, 'parent_code_index');
-			const error = await refusalOf(
-				convergePg(pool, model(tables), { schema: target }),
+			const error = await refusalOf(migratePg(pool, { physical }));
+			expect(error.detail).toBe(
+				invalidIndexDetail(target, 'parent', 'parent_code_index'),
 			);
 			const statement = /run (DROP INDEX "[^"]+"\."[^"]+")/.exec(
 				String(error.detail),
@@ -15846,7 +16962,20 @@ describe('convergePg', () => {
 			expect(statement).toBe(`DROP INDEX "${target}"."parent_code_index"`);
 			await pool.query(statement!);
 			await expect(
-				convergePg(pool, model(tables), { schema: target, ...buildOption }),
+				migratePg(pool, { physical }, { mode: 'check' }),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: 'converge refuses change create_index',
+			});
+			await expect(
+				migratePg(
+					pool,
+					{
+						physical,
+						existingTableIndexes: 'build-in-transaction',
+					},
+					{ mode: 'apply' },
+				),
 			).resolves.toEqual({ kind: 'applied', applied: ['create_index'] });
 			const after = await liveIndexOid(target, 'parent_code_index');
 			expect(after).not.toBe(before);
@@ -15858,7 +16987,7 @@ describe('convergePg', () => {
 				catalogue_identity: { value: { oid: after } },
 			});
 			await expect(
-				convergePg(pool, model(tables), { schema: target, mode: 'check' }),
+				migratePg(pool, { physical }, { mode: 'check' }),
 			).resolves.toEqual({ kind: 'no-drift' });
 		});
 
@@ -15884,16 +17013,29 @@ describe('convergePg', () => {
 			const target = await managedTables([keyed]);
 			const pool = await getTestPool();
 			await expect(
-				convergePg(pool, model([keyed]), { schema: target, mode: 'check' }),
+				migratePgInternal(pool, model([keyed]), {
+					schema: target,
+					mode: 'check',
+				}),
 			).resolves.toEqual({ kind: 'no-drift' });
 			const before = await liveIndexOid(target, 'keyed_code_group');
 			await invalidate(target, 'keyed_code_group');
 			const error = await refusalOf(
-				convergePg(pool, model([keyed]), { schema: target, mode: 'check' }),
+				migratePg(
+					pool,
+					{
+						physical: createPgPhysicalModel({
+							mode: 'logical',
+							schema: target,
+							model: model([keyed]),
+						}),
+					},
+					{ mode: 'check' },
+				),
 			);
 			expect(error).toMatchObject({
 				refusal: 'unsupported-change',
-				detail: `converge refuses invalid index "keyed_code_group" on "keyed": it is not valid (indisvalid, indisready or indislive is false); when no CREATE INDEX, REINDEX or DROP INDEX CONCURRENTLY of it is in progress (pg_stat_progress_create_index shows builds and reindexes; a concurrent drop shows as a session waiting in pg_stat_activity, visible in full only to a role allowed to see other sessions, otherwise ask the operator who runs maintenance), fix what made its build fail (duplicate keys for a unique index), run REINDEX INDEX "${target}"."keyed_code_group" (it blocks writes to the table, and new queries can wait for it, while it runs), then run converge again; converge does not rebuild an index on an expression on an existing table`,
+				detail: `converge refuses invalid index "keyed_code_group" on "keyed": it is not valid (indisvalid, indisready or indislive is false); when no CREATE INDEX, REINDEX or DROP INDEX CONCURRENTLY of it is in progress (pg_stat_progress_create_index shows builds and reindexes; a concurrent drop shows as a session waiting in pg_stat_activity, visible in full only to a role allowed to see other sessions, otherwise ask the operator who runs maintenance), fix what made its build fail (duplicate keys for a unique index), run REINDEX INDEX "${target}"."keyed_code_group" (it blocks writes to the table, and new queries can wait for it, while it runs), then call migratePg again; converge does not rebuild an index on an expression on an existing table`,
 			});
 			const statement = /run (REINDEX INDEX "[^"]+"\."[^"]+")/.exec(
 				String(error.detail),
@@ -15904,7 +17046,10 @@ describe('convergePg', () => {
 				before,
 			);
 			await expect(
-				convergePg(pool, model([keyed]), { schema: target, mode: 'check' }),
+				migratePgInternal(pool, model([keyed]), {
+					schema: target,
+					mode: 'check',
+				}),
 			).resolves.toEqual({ kind: 'no-drift' });
 		});
 
@@ -15914,7 +17059,7 @@ describe('convergePg', () => {
 			await pool.query(`CREATE INDEX a_ix ON "${target}".parent (code)`);
 			await invalidate(target, 'a_ix');
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([parentTable([{ name: 'z_ix', columns: ['code'] }])]),
 					{ schema: target, mode: 'check' },
@@ -15931,7 +17076,7 @@ describe('convergePg', () => {
 			await pool.query(`CREATE INDEX a_ix ON "${target}".parent (code)`);
 			await invalidate(target, 'a_ix');
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([parentTable([{ name: 'z_ix', columns: ['code'] }])]),
 					{
@@ -15964,7 +17109,7 @@ describe('convergePg', () => {
 			const target = await indexSchema();
 			const pool = await getTestPool();
 			await expect(
-				convergePg(pool, model(tables), {
+				migratePgInternal(pool, model(tables), {
 					schema: target,
 					initialize: 'pristine',
 				}),
@@ -15976,7 +17121,10 @@ describe('convergePg', () => {
 			const strayOid = await liveIndexOid(target, 'stray_parent_id');
 			expect(strayOid).not.toBeNull();
 			await expect(
-				convergePg(pool, model(tables), { schema: target, mode: 'check' }),
+				migratePgInternal(pool, model(tables), {
+					schema: target,
+					mode: 'check',
+				}),
 			).rejects.toMatchObject({
 				refusal: 'unmanaged-object',
 				detail:
@@ -16000,12 +17148,16 @@ describe('convergePg', () => {
 				indexes: [{ name: 'legacy_code_index', columns: ['code'] }],
 			};
 			await expect(
-				convergePg(pool, model([childTable(), { ...legacy, adopt: true }]), {
-					schema: target,
-				}),
+				migratePgInternal(
+					pool,
+					model([childTable(), { ...legacy, adopt: true }]),
+					{
+						schema: target,
+					},
+				),
 			).resolves.toMatchObject({ kind: 'applied', applied: ['adopt_table'] });
 			await expect(
-				convergePg(pool, model([childTable(), legacy]), {
+				migratePgInternal(pool, model([childTable(), legacy]), {
 					schema: target,
 					mode: 'check',
 				}),
@@ -16023,7 +17175,7 @@ describe('convergePg', () => {
 			);
 			await invalidate(target, 'legacy_code_index');
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						childTable(),
@@ -16064,11 +17216,21 @@ describe('convergePg', () => {
 			});
 			try {
 				await expect(
-					convergePg(pool, model(tables), { schema: target, mode: 'check' }),
+					migratePg(
+						pool,
+						{
+							physical: createPgPhysicalModel({
+								mode: 'logical',
+								schema: target,
+								model: model(tables),
+							}),
+						},
+						{ mode: 'check' },
+					),
 				).rejects.toMatchObject({
 					refusal: 'unsupported-change',
 					detail:
-						'converge refuses invalid index "parent_code_index" on "parent": it was not valid when compared and is gone or replaced now; run converge again before any repair',
+						'converge refuses invalid index "parent_code_index" on "parent": it was not valid when compared and is gone or replaced now; call migratePg again before any repair',
 				});
 				expect(dropped).toBe(true);
 			} finally {
@@ -16100,7 +17262,9 @@ describe('convergePg', () => {
 			const childBase = { ...child, foreignKeys: [] };
 			const inline = await managedTables([uniqueColumn, childBase]);
 			await expect(
-				convergePg(pool, model([uniqueColumn, child]), { schema: inline }),
+				migratePgInternal(pool, model([uniqueColumn, child]), {
+					schema: inline,
+				}),
 			).resolves.toEqual({
 				kind: 'applied',
 				applied: ['add_foreign_key', 'validate_constraint'],
@@ -16116,7 +17280,7 @@ describe('convergePg', () => {
 				const tables = [parentTable([index]), childBase];
 				const target = await managedTables(tables);
 				await expect(
-					convergePg(pool, model([parentTable([index]), child]), {
+					migratePgInternal(pool, model([parentTable([index]), child]), {
 						schema: target,
 					}),
 				).rejects.toMatchObject({
@@ -16145,7 +17309,7 @@ describe('convergePg', () => {
 			});
 			const target = await managedTables([pair, holder([])]);
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						pair,
@@ -16178,12 +17342,16 @@ describe('convergePg', () => {
 				indexes: [],
 			};
 			await expect(
-				convergePg(pool, model([childTable(), { ...leaf, adopt: true }]), {
-					schema: target,
-				}),
+				migratePgInternal(
+					pool,
+					model([childTable(), { ...leaf, adopt: true }]),
+					{
+						schema: target,
+					},
+				),
 			).resolves.toMatchObject({ kind: 'applied' });
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						childTable([fkTo('parent_id', 'measures_low', { notValid: true })]),
@@ -16193,7 +17361,7 @@ describe('convergePg', () => {
 				),
 			).resolves.toEqual({ kind: 'applied', applied: ['add_foreign_key'] });
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([childTable([fkTo('parent_id', 'measures_low')]), leaf]),
 					{ schema: target },
@@ -16212,7 +17380,10 @@ describe('convergePg', () => {
 				[target, 'parent_code_index'],
 			);
 			await expect(
-				convergePg(pool, model(tables), { schema: target, mode: 'check' }),
+				migratePgInternal(pool, model(tables), {
+					schema: target,
+					mode: 'check',
+				}),
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				detail: invalidIndexDetail(target, 'parent', 'parent_code_index'),
@@ -16245,10 +17416,10 @@ describe('convergePg', () => {
 			}, log);
 			try {
 				await expect(
-					convergePg(pool, declared, { schema: target, mode: 'check' }),
+					migratePgInternal(pool, declared, { schema: target, mode: 'check' }),
 				).rejects.toMatchObject({
 					refusal: 'unsupported-change',
-					detail: `${invalidIndexDetail(target, 'parent', 'idx_other')}; converge refuses invalid index "ix""quoted" on "parent": it is not valid (indisvalid, indisready or indislive is false); when no CREATE INDEX, REINDEX or DROP INDEX CONCURRENTLY of it is in progress (pg_stat_progress_create_index shows builds and reindexes; a concurrent drop shows as a session waiting in pg_stat_activity, visible in full only to a role allowed to see other sessions, otherwise ask the operator who runs maintenance), fix what made its build fail (duplicate keys for a unique index), run DROP INDEX "${target}"."ix""quoted" (it takes ACCESS EXCLUSIVE on the table), then run converge again, with existingTableIndexes: 'build-in-transaction' when the declared index must be rebuilt`,
+					detail: `${invalidIndexDetail(target, 'parent', 'idx_other')}; converge refuses invalid index "ix""quoted" on "parent": it is not valid (indisvalid, indisready or indislive is false); when no CREATE INDEX, REINDEX or DROP INDEX CONCURRENTLY of it is in progress (pg_stat_progress_create_index shows builds and reindexes; a concurrent drop shows as a session waiting in pg_stat_activity, visible in full only to a role allowed to see other sessions, otherwise ask the operator who runs maintenance), fix what made its build fail (duplicate keys for a unique index), run DROP INDEX "${target}"."ix""quoted" (it takes ACCESS EXCLUSIVE on the table), then run migratePg with mode: 'apply' and program.existingTableIndexes set to 'build-in-transaction' when the declared index must be rebuilt`,
 				});
 				expect(
 					log.filter(
@@ -16286,11 +17457,14 @@ describe('convergePg', () => {
 			});
 			try {
 				await expect(
-					convergePg(pool, model(tables), { schema: target, mode: 'check' }),
+					migratePgInternal(pool, model(tables), {
+						schema: target,
+						mode: 'check',
+					}),
 				).rejects.toMatchObject({
 					refusal: 'unsupported-change',
 					detail:
-						'converge refuses invalid index "parent_code_index" on "parent": it was not valid when compared and is gone or replaced now; run converge again before any repair',
+						'converge refuses invalid index "parent_code_index" on "parent": it was not valid when compared and is gone or replaced now; call migratePg again before any repair',
 				});
 				expect(replaced).toBe(true);
 			} finally {
@@ -16318,14 +17492,14 @@ describe('convergePg', () => {
 				 ALTER INDEX "${target}".events_kind ATTACH PARTITION "${target}".events_mid_kind`,
 			);
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([parentTable(), { ...partitioned, adopt: true }]),
 					{ schema: target },
 				),
 			).resolves.toMatchObject({ kind: 'applied' });
 			await expect(
-				convergePg(pool, model([parentTable(), partitioned]), {
+				migratePgInternal(pool, model([parentTable(), partitioned]), {
 					schema: target,
 					mode: 'check',
 				}),
@@ -16347,7 +17521,7 @@ describe('convergePg', () => {
 			const target = await managedTables([parentTable(), twoColumns([])]);
 			const pool = await getTestPool();
 			const error = await refusalOf(
-				convergePg(
+				migratePgInternal(
 					pool,
 					model([
 						parentTable(),
@@ -16394,11 +17568,14 @@ describe('convergePg', () => {
 			});
 			try {
 				await expect(
-					convergePg(pool, model(tables), { schema: target, mode: 'check' }),
+					migratePgInternal(pool, model(tables), {
+						schema: target,
+						mode: 'check',
+					}),
 				).rejects.toMatchObject({
 					refusal: 'unsupported-change',
 					detail:
-						'converge refuses invalid index "parent_code_index" on "parent": it was not valid when compared and is gone or replaced now; run converge again before any repair',
+						'converge refuses invalid index "parent_code_index" on "parent": it was not valid when compared and is gone or replaced now; call migratePg again before any repair',
 				});
 				expect(moved).toBe(true);
 			} finally {
@@ -16449,7 +17626,7 @@ describe('convergePg', () => {
 					...shape,
 				};
 				const target = await managedTables([parentTable(), base]);
-				const call = convergePg(
+				const call = migratePgInternal(
 					pool,
 					model([
 						parentTable(),
@@ -16489,7 +17666,10 @@ describe('convergePg', () => {
 			await invalidate(target, 'legacy_code_index');
 			expect(await liveIndexOid(target, 'legacy')).not.toBe(before);
 			const error = await refusalOf(
-				convergePg(pool, model([legacy]), { schema: target, mode: 'check' }),
+				migratePgInternal(pool, model([legacy]), {
+					schema: target,
+					mode: 'check',
+				}),
 			);
 			expect(error.refusal).toBe('unmanaged-object');
 			expect(error.detail).not.toContain('converge refuses invalid index');
@@ -16511,9 +17691,13 @@ describe('convergePg', () => {
 				indexes: [],
 			};
 			await expect(
-				convergePg(pool, model([parentTable(), { ...leaf, adopt: true }]), {
-					schema: target,
-				}),
+				migratePgInternal(
+					pool,
+					model([parentTable(), { ...leaf, adopt: true }]),
+					{
+						schema: target,
+					},
+				),
 			).resolves.toEqual({ kind: 'applied', applied: ['adopt_table'] });
 			await pool.query(
 				`CREATE INDEX events_kind ON ONLY "${parentSchema}".events (kind);
@@ -16526,7 +17710,7 @@ describe('convergePg', () => {
 				indexes: [{ name: 'events_low_kind', columns: ['kind'] }],
 			};
 			await expect(
-				convergePg(pool, model([parentTable(), declaredLeaf]), {
+				migratePgInternal(pool, model([parentTable(), declaredLeaf]), {
 					schema: target,
 					mode: 'check',
 				}),
@@ -16541,7 +17725,7 @@ describe('convergePg', () => {
 			await expect(
 				projectsManaged(target, 'index', 'events_low_kind', 'events_low'),
 			).resolves.toBe(false);
-			const next = await convergePg(
+			const next = await migratePgInternal(
 				pool,
 				model([parentTable(), declaredLeaf]),
 				{
@@ -16561,7 +17745,7 @@ describe('convergePg', () => {
 			});
 			expect(stepKinds(next)).toHaveLength(1);
 			await expect(
-				convergePg(pool, model([parentTable(), declaredLeaf]), {
+				migratePgInternal(pool, model([parentTable(), declaredLeaf]), {
 					schema: target,
 				}),
 			).resolves.toEqual({ kind: 'applied', applied: ['adopt_index'] });
@@ -16569,7 +17753,7 @@ describe('convergePg', () => {
 				projectsManaged(target, 'index', 'events_low_kind', 'events_low'),
 			).resolves.toBe(true);
 			await expect(
-				convergePg(pool, model([parentTable(), declaredLeaf]), {
+				migratePgInternal(pool, model([parentTable(), declaredLeaf]), {
 					schema: target,
 					mode: 'check',
 				}),
@@ -16591,7 +17775,7 @@ describe('convergePg', () => {
 				`CREATE TABLE "${target}".events_low PARTITION OF "${target}".events FOR VALUES FROM (0) TO (100); CREATE INDEX events_kind_index ON ONLY "${target}".events (kind)`,
 			);
 			const error = await refusalOf(
-				convergePg(pool, model([partitioned]), {
+				migratePgInternal(pool, model([partitioned]), {
 					schema: target,
 					mode: 'check',
 				}),
@@ -16603,7 +17787,7 @@ describe('convergePg', () => {
 			await pool.query(
 				`CREATE INDEX events_low_kind ON "${target}".events_low (kind); ALTER INDEX "${target}"."events_kind_index" ATTACH PARTITION "${target}"."events_low_kind"`,
 			);
-			const next = await convergePg(pool, model([partitioned]), {
+			const next = await migratePgInternal(pool, model([partitioned]), {
 				schema: target,
 				mode: 'check',
 			});
@@ -16622,13 +17806,13 @@ describe('convergePg', () => {
 				projectsManaged(target, 'index', 'events_kind_index', 'events'),
 			).resolves.toBe(false);
 			await expect(
-				convergePg(pool, model([partitioned]), { schema: target }),
+				migratePgInternal(pool, model([partitioned]), { schema: target }),
 			).resolves.toEqual({ kind: 'applied', applied: ['adopt_index'] });
 			await expect(
 				projectsManaged(target, 'index', 'events_kind_index', 'events'),
 			).resolves.toBe(true);
 			await expect(
-				convergePg(pool, model([partitioned]), {
+				migratePgInternal(pool, model([partitioned]), {
 					schema: target,
 					mode: 'check',
 				}),
@@ -16656,12 +17840,14 @@ describe('convergePg', () => {
 				indexes: [{ name: 'events_low_kind', columns: ['kind'] }],
 			};
 			await expect(
-				convergePg(pool, model([parentTable(), leaf]), { schema: target }),
+				migratePgInternal(pool, model([parentTable(), leaf]), {
+					schema: target,
+				}),
 			).resolves.toMatchObject({ kind: 'applied' });
 			const { adopt: _adopt, ...managedLeaf } = leaf;
 			await invalidate(target, 'events_low_kind');
 			const error = await refusalOf(
-				convergePg(pool, model([parentTable(), managedLeaf]), {
+				migratePgInternal(pool, model([parentTable(), managedLeaf]), {
 					schema: target,
 					mode: 'check',
 				}),
@@ -16674,17 +17860,21 @@ describe('convergePg', () => {
 			await pool.query(
 				`ALTER INDEX "${parentSchema}"."events_kind" ATTACH PARTITION "${target}"."events_low_kind"`,
 			);
-			const next = await convergePg(pool, model([parentTable(), managedLeaf]), {
-				schema: target,
-				mode: 'check',
-			});
+			const next = await migratePgInternal(
+				pool,
+				model([parentTable(), managedLeaf]),
+				{
+					schema: target,
+					mode: 'check',
+				},
+			);
 			// The leaf's record was made when the table was adopted; REINDEX keeps its OID.
 			expect(next).toEqual({ kind: 'no-drift' });
 			await expect(
 				projectsManaged(target, 'index', 'events_low_kind', 'events_low'),
 			).resolves.toBe(true);
 			await expect(
-				convergePg(pool, model([parentTable(), managedLeaf]), {
+				migratePgInternal(pool, model([parentTable(), managedLeaf]), {
 					schema: target,
 					mode: 'check',
 				}),

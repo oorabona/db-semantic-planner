@@ -44,7 +44,7 @@ import {
 	type PgApplicationStepTx,
 	planPgApplicationSteps,
 	runPgApplicationSteps,
-	validatePgConvergeApplicationSteps,
+	validatePgMigrateApplicationSteps,
 } from './application-step.js';
 import {
 	PgCommitAcknowledgementAmbiguousError,
@@ -186,10 +186,10 @@ describe('converge application steps', () => {
 		],
 	])('rejects invalid declarations before connection work', (steps) => {
 		if (steps === undefined) {
-			expect(validatePgConvergeApplicationSteps(steps)).toEqual([]);
+			expect(validatePgMigrateApplicationSteps(steps)).toEqual([]);
 			return;
 		}
-		expect(() => validatePgConvergeApplicationSteps(steps)).toThrow();
+		expect(() => validatePgMigrateApplicationSteps(steps)).toThrow();
 	});
 
 	it.each([
@@ -260,7 +260,7 @@ describe('converge application steps', () => {
 			phase: 'after-generated-ddl',
 			apply,
 		};
-		expect(validatePgConvergeApplicationSteps([step])).toEqual([
+		expect(validatePgMigrateApplicationSteps([step])).toEqual([
 			expect.objectContaining({ id: 'read-once' }),
 		]);
 		expect(idReads).toBe(1);
@@ -270,7 +270,7 @@ describe('converge application steps', () => {
 		'refuses an out-of-range application-step timeout: %s',
 		(timeout) => {
 			expect(() =>
-				validatePgConvergeApplicationSteps([
+				validatePgMigrateApplicationSteps([
 					{
 						kind: 'once',
 						id: 'one',
@@ -286,7 +286,7 @@ describe('converge application steps', () => {
 
 	it('accepts PostgreSQL’s maximum application-step timeout', () => {
 		expect(
-			validatePgConvergeApplicationSteps([
+			validatePgMigrateApplicationSteps([
 				{
 					kind: 'once',
 					id: 'one',
@@ -310,7 +310,7 @@ describe('converge application steps', () => {
 			inspect: async () => 'healthy' as const,
 			apply,
 		};
-		const validated = validatePgConvergeApplicationSteps([assertion]);
+		const validated = validatePgMigrateApplicationSteps([assertion]);
 		expect(validated).toEqual([
 			expect.objectContaining({ owns: assertion.owns }),
 		]);
@@ -327,7 +327,7 @@ describe('converge application steps', () => {
 		assertion.owns.checks.push({ table: 'projects', name: 'later' });
 		expect(checks).toEqual([{ table: 'projects', name: 'project_state' }]);
 		expect(() =>
-			validatePgConvergeApplicationSteps([
+			validatePgMigrateApplicationSteps([
 				{
 					...assertion,
 					owns: { checks: [{ table: 'projects', name: 'x', extra: true }] },
@@ -335,7 +335,7 @@ describe('converge application steps', () => {
 			]),
 		).toThrow('owns.checks entries');
 		expect(() =>
-			validatePgConvergeApplicationSteps([
+			validatePgMigrateApplicationSteps([
 				{
 					kind: 'once',
 					id: 'once-owned',
@@ -358,7 +358,7 @@ describe('converge application steps', () => {
 			},
 		};
 		const owns = { indexes: [entry] };
-		const [validated] = validatePgConvergeApplicationSteps([
+		const [validated] = validatePgMigrateApplicationSteps([
 			{
 				kind: 'assert',
 				id: 'read-owned-name-once',
@@ -393,7 +393,7 @@ describe('converge application steps', () => {
 		],
 	] as const)('refuses %s', (_case, makeOwns) => {
 		expect(() =>
-			validatePgConvergeApplicationSteps([
+			validatePgMigrateApplicationSteps([
 				{
 					kind: 'assert',
 					id: 'invalid-owned-keys',
@@ -409,7 +409,7 @@ describe('converge application steps', () => {
 
 	it('treats an own undefined ownership list as absent', () => {
 		expect(
-			validatePgConvergeApplicationSteps([
+			validatePgMigrateApplicationSteps([
 				{
 					kind: 'assert',
 					id: 'undefined-owned-checks',

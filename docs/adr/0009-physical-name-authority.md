@@ -5,6 +5,9 @@
 Accepted (2026-09-30). It records the decision on #784, which also settles #762 and #318. "Deliveries" gives
 the state of each part.
 
+The current startup entry `migratePg(pool, program, options)` admits one physical model
+from the program. See the [startup migration guide](https://oorabona.github.io/db-semantic-planner/guide/migrate).
+
 ## Context
 
 A logical model reaches PostgreSQL through many independent identifier transformations: DDL generation,

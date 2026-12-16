@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import {
-	PgConvergeRefusalError,
+	PgMigrateRefusalError,
 	runPgReinitializePreflight,
 } from '@dbsp/adapter-pgsql';
-import { convergePg } from '@dbsp/adapter-pgsql/internal';
+import { migratePgInternal } from '@dbsp/adapter-pgsql/internal';
 import type { ModelIR } from '@dbsp/core';
 import pg from 'pg';
 import { expect, it } from 'vitest';
@@ -249,13 +249,13 @@ describeWithE2eCapabilities(
 					'the topology must still be a physical streaming standby',
 				).toBe(true);
 				await expect(
-					convergePg(
+					migratePgInternal(
 						topology.standbyPool,
 						tableModel(unique('standby_converge')),
 						{ schema },
 					),
 				).rejects.toMatchObject({
-					name: PgConvergeRefusalError.name,
+					name: PgMigrateRefusalError.name,
 					refusal: 'database-read-only',
 				});
 				await expectReadOnlyCommandOutcomes(
@@ -296,11 +296,11 @@ describeWithE2eCapabilities(
 				}
 				const missingTable = unique('session_converge');
 				await expect(
-					convergePg(pool, tableModel(missingTable), {
+					migratePgInternal(pool, tableModel(missingTable), {
 						schema: sessionSchema,
 					}),
 				).rejects.toMatchObject({
-					name: PgConvergeRefusalError.name,
+					name: PgMigrateRefusalError.name,
 					refusal: 'database-read-only',
 				});
 				const absentTable = await pool.query<{ table_name: string | null }>(
@@ -314,19 +314,23 @@ describeWithE2eCapabilities(
 				);
 				expect(ledgerRows.rows[0]?.count).toBe(0);
 				await expect(
-					convergePg(pool, enumModel(sessionSchema, ['active']), {
+					migratePgInternal(pool, enumModel(sessionSchema, ['active']), {
 						schema: sessionSchema,
 					}),
 				).rejects.toMatchObject({
-					name: PgConvergeRefusalError.name,
+					name: PgMigrateRefusalError.name,
 					refusal: 'database-read-only',
 				});
 				await expect(
-					convergePg(pool, canonicalDefaultTableModel(canonicalDefaultTable), {
-						schema: sessionSchema,
-					}),
+					migratePgInternal(
+						pool,
+						canonicalDefaultTableModel(canonicalDefaultTable),
+						{
+							schema: sessionSchema,
+						},
+					),
 				).rejects.toMatchObject({
-					name: PgConvergeRefusalError.name,
+					name: PgMigrateRefusalError.name,
 					refusal: 'database-read-only',
 				});
 				await expectReadOnlyCommandOutcomes(pool, sessionRun, sessionSchema);

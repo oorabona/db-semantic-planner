@@ -17,9 +17,8 @@ alone when declared `notValid: true`); the converge
 guide carries the rule. Still in force: every step is transactional, converge runs are not
 journaled, and CHECK constraints on existing tables stay refused.
 
-ADR 0009 supersedes the call shape given here: `convergePg(pool, physical, options)` takes a
-`PgPhysicalModel`, which carries the schema, the naming choice and `fkAutoIndex`, instead of a
-`ModelIR` with per-call `schema` and `dbCasing`.
+ADR 0009 establishes the physical model as the schema and naming authority. The current call is
+`migratePg(pool, program, options)`. See the [startup migration guide](https://oorabona.github.io/db-semantic-planner/guide/migrate).
 
 ## Context
 

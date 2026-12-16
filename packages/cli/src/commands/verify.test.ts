@@ -170,7 +170,10 @@ describe('verify command live diff integration', () => {
 			expect.objectContaining({
 				schema: 'tenant_1',
 				model: expect.objectContaining({
-					tables: expect.any(Map),
+					tables: expect.objectContaining({
+						size: 2,
+						get: expect.any(Function),
+					}),
 				}),
 			}),
 			expect.any(Object),

@@ -5,9 +5,10 @@
 Accepted (2026-09-29). It records the decision taken on #837. The check mode, `initialize` and
 application steps and ownership are shipped; "Deliveries" gives the state of each part.
 
-ADR 0009 supersedes the call shape given here: `convergePg(pool, physical, options)` takes a
-`PgPhysicalModel`, which carries the schema, the naming choice and `fkAutoIndex`; `options` no longer
-holds `schema` or `dbCasing`.
+ADR 0009 establishes the physical model as the schema and naming authority. The current
+`migratePg(pool, program, options)` call carries that model and application steps in the program.
+This M3 decision supersedes the earlier decision on composition in delivery 5.
+See the [startup migration guide](https://oorabona.github.io/db-semantic-planner/guide/migrate).
 
 ## Context
 

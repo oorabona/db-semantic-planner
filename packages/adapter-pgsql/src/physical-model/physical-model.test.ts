@@ -1,6 +1,6 @@
 import { declarationSetFromModel } from '@dbsp/core/internal';
 import type { ModelIR, TableIR } from '@dbsp/types';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
 	compareSchemata,
 	generateDDL,
@@ -432,24 +432,77 @@ describe('createPgPhysicalModel', () => {
 			},
 		});
 		const table = physical.model.getTable('widgets')!;
+		expect(Object.getPrototypeOf(physical.model.tables)).toBe(Object.prototype);
+		expect(Object.getPrototypeOf(physical.model.externalTables)).toBe(
+			Object.prototype,
+		);
+		expect(physical.model.tables).not.toBeInstanceOf(Map);
+		expect(physical.model.externalTables).not.toBeInstanceOf(Set);
+		expect(physical.model.tables.valueOf()).toBe(physical.model.tables);
+		expect(physical.model.externalTables!.valueOf()).toBe(
+			physical.model.externalTables,
+		);
 		expect(() =>
 			(physical.model.tables as Map<string, TableIR>).set('other', table),
-		).toThrow('collections are read-only');
+		).toThrow(TypeError);
 		expect(() =>
 			(physical.model.externalTables as Set<string>).add('other'),
-		).toThrow('collections are read-only');
-		physical.model.tables.forEach((_, __, collection) => {
-			expect(collection).toBe(physical.model.tables);
-			expect(() => (collection as Map<string, TableIR>).clear()).toThrow(
-				'collections are read-only',
-			);
-		});
-		physical.model.externalTables?.forEach((_, __, collection) => {
-			expect(collection).toBe(physical.model.externalTables);
-			expect(() => (collection as Set<string>).clear()).toThrow(
-				'collections are read-only',
-			);
-		});
+		).toThrow(TypeError);
+		expect(() =>
+			Map.prototype.set.call(physical.model.tables, 'other', table),
+		).toThrow(TypeError);
+		expect(() =>
+			Set.prototype.add.call(physical.model.externalTables, 'other'),
+		).toThrow(TypeError);
+		for (const method of ['getOrInsert', 'getOrInsertComputed']) {
+			const native = Reflect.get(Map.prototype, method) as
+				| ((...args: unknown[]) => unknown)
+				| undefined;
+			if (native === undefined) continue;
+			expect(Reflect.get(physical.model.tables, method)).toBeUndefined();
+			expect(() =>
+				native.call(
+					physical.model.tables,
+					'other',
+					method === 'getOrInsert' ? table : () => table,
+				),
+			).toThrow(TypeError);
+		}
+		expect([...physical.model.tables.keys()]).toEqual(['widgets']);
+		expect([...physical.model.externalTables!]).toEqual(['outside']);
+		const union = Reflect.get(physical.model.externalTables!, 'union') as
+			| ((other: ReadonlySet<string>) => Set<string>)
+			| undefined;
+		expect(typeof union).toBe(typeof Reflect.get(Set.prototype, 'union'));
+		if (union !== undefined)
+			expect(union(new Set(['other']))).toEqual(new Set(['outside', 'other']));
+		expect([...physical.model.externalTables!]).toEqual(['outside']);
+		const mapEach = vi.fn(
+			(_: TableIR, __: string, collection: ReadonlyMap<string, TableIR>) => {
+				expect(collection).toBe(physical.model.tables);
+				expect(() => (collection as Map<string, TableIR>).clear()).toThrow(
+					TypeError,
+				);
+			},
+		);
+		physical.model.tables.forEach(mapEach);
+		expect(mapEach).toHaveBeenCalledExactlyOnceWith(
+			table,
+			'widgets',
+			physical.model.tables,
+		);
+		const setEach = vi.fn(
+			(_: string, __: string, collection: ReadonlySet<string>) => {
+				expect(collection).toBe(physical.model.externalTables);
+				expect(() => (collection as Set<string>).clear()).toThrow(TypeError);
+			},
+		);
+		physical.model.externalTables?.forEach(setEach);
+		expect(setEach).toHaveBeenCalledExactlyOnceWith(
+			'outside',
+			'outside',
+			physical.model.externalTables,
+		);
 		expect(physical.model.tables.get('widgets')).toBe(table);
 		expect([...(physical.model.externalTables ?? [])]).toEqual(['outside']);
 		expect(physical.model.getTable('widgets')).toBe(table);

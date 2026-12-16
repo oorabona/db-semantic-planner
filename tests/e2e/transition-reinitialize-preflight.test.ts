@@ -16,7 +16,7 @@ import {
 	ensureTransitionJournal,
 	PG_LEDGER_SHAPE_VERSION,
 } from '@dbsp/adapter-pgsql';
-import { convergePg } from '@dbsp/adapter-pgsql/internal';
+import { migratePgInternal } from '@dbsp/adapter-pgsql/internal';
 import type { ModelIR } from '@dbsp/types';
 import type { ReinitializePreflightReport } from '@dbsp/types/internal';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -1177,7 +1177,7 @@ describe('SC-15b #837 converge initialization lineage refusal', () => {
 			);
 
 		await expect(
-			convergePg(pool, emptyModel, { schema, initialize: 'pristine' }),
+			migratePgInternal(pool, emptyModel, { schema, initialize: 'pristine' }),
 		).rejects.toMatchObject({
 			refusal: 'initialization-refused',
 			initialization: {
@@ -1192,7 +1192,7 @@ describe('SC-15b #837 converge initialization lineage refusal', () => {
 			]),
 		).resolves.toMatchObject({ rows: [{ relation: null }] });
 		await expect(
-			convergePg(pool, emptyModel, { schema, initialize: 'pristine' }),
+			migratePgInternal(pool, emptyModel, { schema, initialize: 'pristine' }),
 		).rejects.toMatchObject({
 			refusal: 'initialization-refused',
 			initialization: {
@@ -1255,7 +1255,7 @@ describe('SC-15b #837 converge initialization lineage refusal', () => {
 				),
 			).resolves.toMatchObject({ rows: [{ locked: true }] });
 			await expect(
-				convergePg(pool, desired, { schema, initialize: 'pristine' }),
+				migratePgInternal(pool, desired, { schema, initialize: 'pristine' }),
 			).rejects.toMatchObject({ refusal: 'busy' });
 			await expect(
 				pool.query('SELECT pg_catalog.to_regclass($1) AS relation', [
@@ -1267,7 +1267,7 @@ describe('SC-15b #837 converge initialization lineage refusal', () => {
 			holder.release();
 		}
 		await expect(
-			convergePg(pool, desired, { schema, initialize: 'pristine' }),
+			migratePgInternal(pool, desired, { schema, initialize: 'pristine' }),
 		).resolves.toMatchObject({ kind: 'applied' });
 	});
 });

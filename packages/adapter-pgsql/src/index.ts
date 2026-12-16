@@ -232,22 +232,22 @@ export {
 export type {
 	PgApplicationStepOwnedState,
 	PgApplicationStepTx,
-	PgConvergeApplicationStep,
-	PgConvergeAssertStep,
-	PgConvergeOnceStep,
+	PgMigrateApplicationStep,
+	PgMigrateAssertStep,
+	PgMigrateOnceStep,
 	PgOwnedCheckState,
 } from './transition/application-step.js';
 // Startup convergence
 export {
-	type PgConvergeCheckLedgerMaintenance,
-	type PgConvergeCheckResult,
-	type PgConvergeInitializationFailure,
-	type PgConvergeLedgerMaintenance,
-	type PgConvergePlannedStep,
-	type PgConvergeRefusal,
-	type PgConvergeRefusalChange,
-	PgConvergeRefusalError,
-	type PgConvergeResult,
+	type PgMigrateCheckLedgerMaintenance,
+	type PgMigrateCheckResult,
+	type PgMigrateInitializationFailure,
+	type PgMigrateLedgerMaintenance,
+	type PgMigratePlannedStep,
+	type PgMigrateRefusal,
+	type PgMigrateRefusalChange,
+	PgMigrateRefusalError,
+	type PgMigrateResult,
 } from './transition/converge.js';
 // ADR-0003 transition planner pack
 export {
@@ -413,10 +413,9 @@ export {
 	withPgTransitionRunLock,
 } from './transition/index.js';
 export {
-	type ConvergePgBaseOptions,
-	type ConvergePgCheckOptions,
-	type ConvergePgOptions,
-	convergePg,
+	type MigratePgOptions,
+	migratePg,
+	type PgMigrateProgram,
 } from './transition/public-api.js';
 // Durable transition recovery. This is the supported non-CLI reconciliation API.
 export {

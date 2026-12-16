@@ -1,15 +1,15 @@
-/** Execute the deliberately narrow PostgreSQL convergence entry point: additions, adoptions and managed index removals. */
+/** Run the PostgreSQL startup migration program from a schema file. */
 
-import type { PgPhysicalModel } from '@dbsp/adapter-pgsql';
 import {
-	type ConvergePgOptions,
-	convergePg,
 	createPgPhysicalModel,
 	escapeDiagnosticText,
-	type PgConvergeLedgerMaintenance,
-	type PgConvergeRefusal,
-	PgConvergeRefusalError,
-	type PgConvergeResult,
+	migratePg,
+	type PgMigrateLedgerMaintenance,
+	type PgMigrateProgram,
+	type PgMigrateRefusal,
+	PgMigrateRefusalError,
+	type PgMigrateResult,
+	type PgPhysicalModel,
 } from '@dbsp/adapter-pgsql';
 import { Command } from 'commander';
 import type { Pool } from 'pg';
@@ -49,7 +49,7 @@ export const MIGRATE_OUTCOME_CONTRACT = [
 	[
 		'invalid-options',
 		70,
-		'an --external-index or --format value is malformed, or convergePg refused its options',
+		'an --external-index or --format value is malformed, or migratePg refused its arguments',
 	],
 	['ledger-absent', 71, 'convergence ledger is not initialized'],
 	['incompatible-ledger', 72, 'ledger version is unsupported'],
@@ -91,24 +91,23 @@ const refusalOutcomes = {
 	'application-step-failed': 'migrate-failed',
 	// dbsp migrate never supplies initialize, but preserve the closed converge map.
 	'initialization-refused': 'migrate-failed',
-} as const satisfies Record<PgConvergeRefusal, MigrateOutcome>;
+} as const satisfies Record<PgMigrateRefusal, MigrateOutcome>;
 
-type ExternalIndex = NonNullable<ConvergePgOptions['externalIndexes']>[number];
+type ExternalIndex = NonNullable<PgMigrateProgram['externalIndexes']>[number];
 
 export interface MigrateDeps {
 	readonly loadSchema: (path: string) => Promise<LoadedSchema>;
 	readonly createDbConnection: (db: string) => Promise<{ readonly pool: Pool }>;
-	readonly converge: (
+	readonly migrate: (
 		pool: Pool,
-		model: PgPhysicalModel,
-		options: ConvergePgOptions,
-	) => Promise<PgConvergeResult>;
+		program: PgMigrateProgram,
+	) => Promise<PgMigrateResult>;
 }
 
 const defaultMigrateDeps: MigrateDeps = {
 	loadSchema,
 	createDbConnection,
-	converge: convergePg,
+	migrate: migratePg,
 };
 
 export interface MigrateResult {
@@ -118,7 +117,7 @@ export interface MigrateResult {
 	readonly schemaFile: string;
 	readonly applied?: readonly string[];
 	/** Index records re-recorded or left unproved beside the plan (apply only). */
-	readonly ledgerMaintenance?: PgConvergeLedgerMaintenance;
+	readonly ledgerMaintenance?: PgMigrateLedgerMaintenance;
 	readonly completedStepKeys?: readonly string[];
 	readonly notStartedStepKeys?: readonly string[];
 	readonly detail?: string;
@@ -133,7 +132,7 @@ export interface MigrateResult {
 	readonly executionIds?: readonly string[];
 	readonly error?: string;
 	readonly cleanupError?: string;
-	readonly result?: PgConvergeResult;
+	readonly result?: PgMigrateResult;
 }
 
 function resolvedDeps(overrides?: Partial<MigrateDeps>): MigrateDeps {
@@ -162,7 +161,7 @@ function parseExternalIndexes(
 }
 
 function resultForConverge(
-	result: PgConvergeResult,
+	result: PgMigrateResult,
 	schema: string,
 	schemaFile: string,
 ): MigrateResult {
@@ -206,7 +205,7 @@ function resultForConverge(
 }
 
 function refusalResult(
-	error: PgConvergeRefusalError,
+	error: PgMigrateRefusalError,
 	schema: string,
 	schemaFile: string,
 ): MigrateResult {
@@ -292,15 +291,16 @@ export async function runMigrate(
 		return failureResult('migrate-failed', error, schema, schemaPath);
 	}
 	let result: MigrateResult;
-	let convergeResult: PgConvergeResult | undefined;
+	let convergeResult: PgMigrateResult | undefined;
 	try {
-		convergeResult = await deps.converge(pool, physical, {
+		convergeResult = await deps.migrate(pool, {
+			physical,
 			...(externalIndexes === undefined ? {} : { externalIndexes }),
 		});
 		result = resultForConverge(convergeResult, schema, schemaPath);
 	} catch (error) {
 		result =
-			error instanceof PgConvergeRefusalError
+			error instanceof PgMigrateRefusalError
 				? refusalResult(error, schema, schemaPath)
 				: failureResult('migrate-failed', error, schema, schemaPath);
 	}
@@ -353,9 +353,9 @@ function redactDiagnostic(value: string, db: string): string {
 }
 
 function redactedMaintenance(
-	maintenance: PgConvergeLedgerMaintenance,
+	maintenance: PgMigrateLedgerMaintenance,
 	db: string,
-): PgConvergeLedgerMaintenance {
+): PgMigrateLedgerMaintenance {
 	return {
 		...maintenance,
 		unprovedIndexes: maintenance.unprovedIndexes.map((entry) => ({
@@ -366,9 +366,9 @@ function redactedMaintenance(
 }
 
 function redactedConvergeResult(
-	result: PgConvergeResult,
+	result: PgMigrateResult,
 	db: string,
-): PgConvergeResult {
+): PgMigrateResult {
 	const detailed =
 		result.kind === 'partially-applied' || result.kind === 'transport-ambiguous'
 			? { ...result, detail: redactDiagnostic(result.detail, db) }
@@ -384,7 +384,7 @@ function redactedConvergeResult(
 
 /** The text lines of the index records an apply re-recorded or left unproved. */
 function maintenanceLines(
-	maintenance: PgConvergeLedgerMaintenance | undefined,
+	maintenance: PgMigrateLedgerMaintenance | undefined,
 	diagnostic: (value: string) => string,
 ): readonly string[] {
 	if (maintenance === undefined) return [];

@@ -528,7 +528,7 @@ export async function runGeneratorPlan(input: {
 	for (const sequence of loaded.model.sequences?.values() ?? []) {
 		if (sequence.adopt === true)
 			throw new Error(
-				`generator planning refuses sequence adoption for ${sequence.name}: sequence adoption is available through convergePg / dbsp migrate`,
+				`generator planning refuses sequence adoption for ${sequence.name}: sequence adoption is available through migratePg / dbsp migrate`,
 			);
 	}
 	const schema = input.schema ?? 'public';

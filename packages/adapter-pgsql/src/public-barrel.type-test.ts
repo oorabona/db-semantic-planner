@@ -1,14 +1,85 @@
 // These execution primitives are deliberately reachable only through the
 // internal subpath (or the admitted-operation façade), never the public API.
 import type {
+	MigratePgOptions,
 	PgCompileOnlyAdapterOptions,
-	PgConvergeRefusalChange,
+	PgMigrateApplicationStep,
+	PgMigrateAssertStep,
+	PgMigrateCheckLedgerMaintenance,
+	PgMigrateCheckResult,
+	PgMigrateInitializationFailure,
+	PgMigrateLedgerMaintenance,
+	PgMigrateOnceStep,
+	PgMigratePlannedStep,
+	PgMigrateProgram,
+	PgMigrateRefusal,
+	PgMigrateRefusalChange,
+	PgMigrateResult,
 } from '@dbsp/adapter-pgsql';
+import {
+	type MigratePgInternalBaseOptions,
+	type MigratePgInternalCheckOptions,
+	type MigratePgInternalOptions,
+	migratePgInternal,
+} from '@dbsp/adapter-pgsql/internal';
+
+export type PublishedMigrationTypes = {
+	readonly options: MigratePgOptions;
+	readonly program: PgMigrateProgram;
+	readonly apply: PgMigrateResult;
+	readonly check: PgMigrateCheckResult;
+	readonly applyMaintenance: PgMigrateLedgerMaintenance;
+	readonly checkMaintenance: PgMigrateCheckLedgerMaintenance;
+	readonly initializationFailure: PgMigrateInitializationFailure;
+	readonly plannedStep: PgMigratePlannedStep;
+	readonly applicationStep: PgMigrateApplicationStep;
+	readonly assertStep: PgMigrateAssertStep;
+	readonly onceStep: PgMigrateOnceStep;
+	readonly refusal: PgMigrateRefusal;
+	readonly refusalChange: PgMigrateRefusalChange;
+	readonly internalBaseOptions: MigratePgInternalBaseOptions;
+	readonly internalCheckOptions: MigratePgInternalCheckOptions;
+};
+
+// biome-ignore format: the expected error must stay on the line after the directive
+// @ts-expect-error The old public base options were replaced by MigratePgOptions.
+export type RemovedPublicConvergePgBaseOptions = import('@dbsp/adapter-pgsql').ConvergePgBaseOptions;
+// biome-ignore format: the expected error must stay on the line after the directive
+// @ts-expect-error The old public apply options were replaced by MigratePgOptions.
+export type RemovedPublicConvergePgOptions = import('@dbsp/adapter-pgsql').ConvergePgOptions;
+// biome-ignore format: the expected error must stay on the line after the directive
+// @ts-expect-error The old public check options were replaced by MigratePgOptions.
+export type RemovedPublicConvergePgCheckOptions = import('@dbsp/adapter-pgsql').ConvergePgCheckOptions;
+
+// @ts-expect-error raw migration entry is only published through /internal
+import { migratePgInternal as publicMigratePgInternal } from '@dbsp/adapter-pgsql';
+
+void publicMigratePgInternal;
+
+function verifyReadonlyArguments(
+	program: PgMigrateProgram,
+	options: MigratePgOptions,
+) {
+	// @ts-expect-error an admitted program cannot be retargeted through its published type
+	program.physical = { ...program.physical };
+	// @ts-expect-error an admitted mode cannot be changed through its published type
+	options.mode = 'apply';
+}
+void verifyReadonlyArguments;
+
+function runInternalMigration(
+	pool: Parameters<typeof migratePgInternal>[0],
+	model: PgMigrateProgram['physical']['model'],
+) {
+	const options: MigratePgInternalOptions = { schema: 'internal_target' };
+	return migratePgInternal(pool, model, options);
+}
+void runInternalMigration;
 
 const compileOnlyOptions: PgCompileOnlyAdapterOptions = {};
 void compileOnlyOptions;
 
-const refusalChange: PgConvergeRefusalChange = {
+const refusalChange: PgMigrateRefusalChange = {
 	kind: 'drop_index',
 	table: 'users',
 	details: 'Drop index users_email_index',

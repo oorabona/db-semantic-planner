@@ -5,7 +5,7 @@
  */
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { convergePg } from '@dbsp/adapter-pgsql/internal';
+import { migratePgInternal } from '@dbsp/adapter-pgsql/internal';
 import { ModelIRImpl } from '@dbsp/core';
 import type { ForeignKeyIR, TableIR } from '@dbsp/types';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -244,7 +244,7 @@ describe('live foreign-key facts through the CLI', {
 		migrate(prepared);
 
 		await expect(
-			convergePg(prepared.pool, modelOf(tables(prepared.schema)), {
+			migratePgInternal(prepared.pool, modelOf(tables(prepared.schema)), {
 				schema: prepared.schema,
 				mode: 'check',
 			}),
@@ -662,7 +662,7 @@ export default schema(
 			expect(verifiedResult.status, verifiedResult.output).toBe(0);
 			expect(verified(verifiedResult)).toMatchObject({ valid: true });
 			await expect(
-				convergePg(prepared.pool, modelOf(declared), {
+				migratePgInternal(prepared.pool, modelOf(declared), {
 					schema: prepared.schema,
 					mode: 'check',
 				}),

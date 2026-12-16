@@ -458,7 +458,7 @@ async function proveDrop(
 		throw dropRefusal(
 			pair,
 			'unmanaged-object',
-			`${reason}. Verify the old declaration and values, release the table, mark only it adopt: true, then use convergePg(pool, oldPhysical, { ...oldOptions, requireAdoptionController: true, initialize: 'never', mode: 'apply' })`,
+			`${reason}. Verify the old declaration and values, release the table, mark only it adopt: true, then use migratePg(pool, { ...oldProgram, physical: oldPhysical, requireAdoptionController: true }, { ...oldOptions, initialize: 'never', mode: 'apply' })`,
 			change,
 		);
 	}

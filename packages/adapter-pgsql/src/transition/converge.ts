@@ -63,11 +63,11 @@ import { escapeDiagnosticText } from '../validate.js';
 import {
 	PgApplicationStepError,
 	type PgApplicationStepResolvedOwnedCheck,
-	type PgConvergeApplicationStep,
-	type PgConvergeAssertOwnership,
+	type PgMigrateApplicationStep,
+	type PgMigrateAssertOwnership,
 	planPgApplicationSteps,
 	runPgApplicationSteps,
-	validatePgConvergeApplicationSteps,
+	validatePgMigrateApplicationSteps,
 } from './application-step.js';
 import { readPgCatalogueIdentity } from './catalogue-identity.js';
 import { readPgLedgerAddressChain } from './chain-reader.js';
@@ -112,11 +112,11 @@ import {
 import {
 	type PgLedgerScopeCurrency,
 	readPgLedgerScopeCurrency,
-	runPgConvergeInitializationPreflight,
+	runPgMigrateInitializationPreflight,
 } from './reinitialize-preflight.js';
 import { pgDeclaredSequenceAdoptionShapeMatches } from './sequence-adoption.js';
 
-export type PgConvergeRefusal =
+export type PgMigrateRefusal =
 	| 'invalid-options'
 	| 'unsupported-change'
 	| 'unmanaged-object'
@@ -134,14 +134,14 @@ export type PgConvergeRefusal =
 	| 'application-step-failed'
 	| 'initialization-refused';
 
-export interface PgConvergeInitializationFailure {
+export interface PgMigrateInitializationFailure {
 	readonly home: LedgerHome;
 	readonly code: string;
 	readonly step: string;
 	readonly detail: string;
 }
 
-export type PgConvergeRefusalChange = Pick<
+export type PgMigrateRefusalChange = Pick<
 	SchemaChange,
 	'kind' | 'table' | 'column' | 'details'
 > & {
@@ -158,19 +158,19 @@ export type PgConvergeRefusalChange = Pick<
  * managed DDL. An execution refusal may follow a rolled-back transactional DDL
  * attempt, and comparison may use rollback-only scratch DDL.
  */
-export class PgConvergeRefusalError extends Error {
+export class PgMigrateRefusalError extends Error {
 	constructor(
-		readonly refusal: PgConvergeRefusal,
-		readonly changes: readonly PgConvergeRefusalChange[],
+		readonly refusal: PgMigrateRefusal,
+		readonly changes: readonly PgMigrateRefusalChange[],
 		readonly detail?: string,
 		readonly runIds?: readonly string[],
 		readonly executionIds?: readonly string[],
 		readonly busyRunIds?: readonly string[],
-		readonly initialization?: PgConvergeInitializationFailure,
+		readonly initialization?: PgMigrateInitializationFailure,
 		options?: ErrorOptions,
 	) {
 		super(detail ?? `converge refuses ${refusal}`, options);
-		this.name = 'PgConvergeRefusalError';
+		this.name = 'PgMigrateRefusalError';
 	}
 }
 
@@ -266,7 +266,7 @@ async function refuseForLiveReservations(
 		...(busyRunIds.length === 0
 			? []
 			: [
-					`${runList(busyRunIds)} ${busyRunIds.length === 1 ? 'is' : 'are'} still executing; call convergePg again after ${busyRunIds.length === 1 ? 'it finishes' : 'they finish'}`,
+					`${runList(busyRunIds)} ${busyRunIds.length === 1 ? 'is' : 'are'} still executing; retry the same migration after ${busyRunIds.length === 1 ? 'it finishes' : 'they finish'}`,
 				]),
 		...(recoverableRunIds.length === 0
 			? []
@@ -284,7 +284,7 @@ async function refuseForLiveReservations(
 					`journal attribution for ${executionList(unreadableJournalAttributionExecutionIds)} could not be read (SQLSTATE 42501); the journal owner must resolve it`,
 				]),
 	].join('; ');
-	throw new PgConvergeRefusalError(
+	throw new PgMigrateRefusalError(
 		recoverableRunIds.length === 0 &&
 			unmappedExecutionIds.length === 0 &&
 			unreadableJournalAttributionExecutionIds.length === 0
@@ -303,7 +303,7 @@ async function refuseForLiveReservations(
  * went stale (after `REINDEX … CONCURRENTLY`) and were re-recorded, and those
  * it did not re-record, with the reason. Present only when a list is non-empty.
  */
-export interface PgConvergeLedgerMaintenance {
+export interface PgMigrateLedgerMaintenance {
 	readonly rerecordedIndexes: readonly {
 		readonly table: string;
 		readonly index: string;
@@ -316,34 +316,34 @@ export interface PgConvergeLedgerMaintenance {
 }
 
 /** The stale index records a check found; apply would try to re-record them. */
-export interface PgConvergeCheckLedgerMaintenance {
+export interface PgMigrateCheckLedgerMaintenance {
 	readonly staleIndexRecords: readonly {
 		readonly table: string;
 		readonly index: string;
 	}[];
 }
 
-export type PgConvergeResult =
+export type PgMigrateResult =
 	| {
 			readonly kind: 'no-drift';
 			readonly applied: readonly string[];
-			readonly ledgerMaintenance?: PgConvergeLedgerMaintenance;
+			readonly ledgerMaintenance?: PgMigrateLedgerMaintenance;
 	  }
 	| {
 			readonly kind: 'applied';
 			readonly applied: readonly string[];
-			readonly ledgerMaintenance?: PgConvergeLedgerMaintenance;
+			readonly ledgerMaintenance?: PgMigrateLedgerMaintenance;
 	  }
 	| {
 			readonly kind: 'partially-applied';
 			readonly completedStepKeys: readonly string[];
 			readonly notStartedStepKeys: readonly string[];
 			readonly detail: string;
-			readonly ledgerMaintenance?: PgConvergeLedgerMaintenance;
+			readonly ledgerMaintenance?: PgMigrateLedgerMaintenance;
 	  }
 	| { readonly kind: 'transport-ambiguous'; readonly detail: string };
 
-export type PgConvergePlannedStep =
+export type PgMigratePlannedStep =
 	| {
 			readonly stepKey: string;
 			readonly order: number;
@@ -391,19 +391,19 @@ export type PgConvergePlannedStep =
 			readonly address?: never;
 	  };
 
-export type PgConvergeCheckResult =
+export type PgMigrateCheckResult =
 	| {
 			readonly kind: 'no-drift';
-			readonly ledgerMaintenance?: PgConvergeCheckLedgerMaintenance;
+			readonly ledgerMaintenance?: PgMigrateCheckLedgerMaintenance;
 	  }
 	| {
 			readonly kind: 'would-apply';
 			readonly planDigest: string;
-			readonly steps: readonly PgConvergePlannedStep[];
-			readonly ledgerMaintenance?: PgConvergeCheckLedgerMaintenance;
+			readonly steps: readonly PgMigratePlannedStep[];
+			readonly ledgerMaintenance?: PgMigrateCheckLedgerMaintenance;
 	  };
 
-export interface ConvergePgBaseOptions {
+export interface MigratePgInternalBaseOptions {
 	readonly schema?: string;
 	readonly dbCasing?: DbCasing;
 	/** Internal physical-model rendering choice; public callers cannot override it. */
@@ -448,7 +448,7 @@ export interface ConvergePgBaseOptions {
 	 * The transaction facade rejects leading transaction-control keywords; it is
 	 * a correctness guard, not a security boundary for code in this process.
 	 */
-	readonly steps?: readonly PgConvergeApplicationStep[];
+	readonly steps?: readonly PgMigrateApplicationStep[];
 	/**
 	 * Whether converge builds a declared index that is missing on a table that
 	 * already exists. `refuse` (the default) refuses its `create_index`
@@ -458,16 +458,17 @@ export interface ConvergePgBaseOptions {
 	 * whole build. An index on a partitioned table, an index on an expression,
 	 * and an index the same call would build while it drops another index of
 	 * that table stay refused. See
-	 * {@link https://oorabona.github.io/db-semantic-planner/guide/converge#indexes-and-foreign-keys-on-existing-tables | the converge guide}.
+	 * {@link https://oorabona.github.io/db-semantic-planner/guide/migrate#indexes-and-foreign-keys-on-existing-tables | the migration guide}.
 	 */
 	readonly existingTableIndexes?: 'refuse' | 'build-in-transaction';
 }
 
-export interface ConvergePgOptions extends ConvergePgBaseOptions {
+export interface MigratePgInternalOptions extends MigratePgInternalBaseOptions {
 	readonly mode?: 'apply';
 }
 
-export interface ConvergePgCheckOptions extends ConvergePgBaseOptions {
+export interface MigratePgInternalCheckOptions
+	extends MigratePgInternalBaseOptions {
 	readonly mode: 'check';
 }
 
@@ -486,12 +487,12 @@ function addressHome(address: LedgerAddress): LedgerHome {
 }
 
 function refusal(
-	kind: PgConvergeRefusal,
+	kind: PgMigrateRefusal,
 	changes: readonly SchemaChange[],
 	detail: string,
 	options?: ErrorOptions,
-): PgConvergeRefusalError {
-	return new PgConvergeRefusalError(
+): PgMigrateRefusalError {
+	return new PgMigrateRefusalError(
 		kind,
 		changes.map((change) => ({
 			kind: change.kind,
@@ -577,8 +578,8 @@ function pgErrorCode(error: unknown): string | undefined {
 	return typeof code === 'string' ? code : undefined;
 }
 
-function invalidOptions(detail: string): PgConvergeRefusalError {
-	return new PgConvergeRefusalError('invalid-options', [], detail);
+function invalidOptions(detail: string): PgMigrateRefusalError {
+	return new PgMigrateRefusalError('invalid-options', [], detail);
 }
 
 const APPLICATION_STEP_DOLLAR_USER_SCHEMA_MESSAGE =
@@ -589,8 +590,8 @@ function initializationFailure(
 	code: string,
 	step: string,
 	detail: string,
-): PgConvergeRefusalError {
-	return new PgConvergeRefusalError(
+): PgMigrateRefusalError {
+	return new PgMigrateRefusalError(
 		'initialization-refused',
 		[],
 		`converge initialization refuses ${home.scope === 'database' ? 'database' : home.schema}: ${detail}`,
@@ -602,14 +603,14 @@ function initializationFailure(
 }
 
 function reportInitializationFailure(
-	report: Awaited<ReturnType<typeof runPgConvergeInitializationPreflight>>,
-): PgConvergeRefusalError | undefined {
+	report: Awaited<ReturnType<typeof runPgMigrateInitializationPreflight>>,
+): PgMigrateRefusalError | undefined {
 	const failed = report.scopes.find((scope) => scope.outcome === 'failed');
 	if (failed) {
 		const code = failed.refusal?.code ?? 'reinitialize-preflight-failed';
 		const detail = failed.refusal?.detail ?? failed.reason.message;
 		if (code === 'reinitialize-preflight-advisory-lock')
-			return new PgConvergeRefusalError('busy', [], detail);
+			return new PgMigrateRefusalError('busy', [], detail);
 		return initializationFailure(
 			failed.ledger,
 			code,
@@ -673,7 +674,7 @@ type ResolvedOwnershipMask = Readonly<{
 
 type ResolvedApplicationOwnership = Readonly<{
 	mask: ResolvedOwnershipMask;
-	canonical: PgConvergeAssertOwnership;
+	canonical: PgMigrateAssertOwnership;
 	checks: readonly PgApplicationStepResolvedOwnedCheck[];
 }>;
 
@@ -694,7 +695,7 @@ function sortedOwnershipEntries(
 
 function validateApplicationOwnership(
 	model: ModelIR,
-	steps: readonly PgConvergeApplicationStep[],
+	steps: readonly PgMigrateApplicationStep[],
 	schema: string,
 ): ReadonlyMap<string, ResolvedApplicationOwnership> {
 	const resolved = new Map<string, ResolvedApplicationOwnership>();
@@ -909,7 +910,7 @@ function validateApplicationOwnership(
 		for (const check of resolvedChecks)
 			if (!earlierCheckOwners.has(check.physicalTable))
 				earlierCheckOwners.set(check.physicalTable, { id: step.id, rank });
-		const canonical: PgConvergeAssertOwnership = {
+		const canonical: PgMigrateAssertOwnership = {
 			...(checks.length === 0
 				? {}
 				: { checks: sortedOwnershipEntries(checks) }),
@@ -935,7 +936,7 @@ function validateApplicationOwnership(
 /** Validate logical option entries and produce physical keys for diff matching. */
 function validateExternalIndexes(
 	model: ModelIR,
-	options: ConvergePgBaseOptions,
+	options: MigratePgInternalBaseOptions,
 ): ReadonlySet<string> {
 	const supplied = options.externalIndexes;
 	if (supplied === undefined) return new Set();
@@ -1280,7 +1281,7 @@ function parentAddress(address: LedgerAddress): LedgerAddress | undefined {
 	};
 }
 
-function mintPgConvergeLockedRun(
+function mintPgMigrateLockedRun(
 	client: PoolClient,
 	run: TransitionRunMetadata,
 ): PgLockedRun {
@@ -1931,7 +1932,7 @@ async function assertPairedIndexesValid(input: {
 		const head = `converge refuses invalid index ${quoted(index)} on ${quoted(table)}: `;
 		const fact = facts.get(index);
 		if (!fact || fact.table_name !== table || (fact.valid && fact.ready))
-			return `${head}it was not valid when compared and is gone or replaced now; run converge again before any repair`;
+			return `${head}it was not valid when compared and is gone or replaced now; call migratePg again before any repair`;
 		const self = `${quoted(fact.schema)}.${quoted(index)}`;
 		if (fact.relkind === 'I')
 			return `${head}it is not valid; every partition, at every level, needs a valid attached index: attach one with ALTER INDEX ${self} ATTACH PARTITION "<partition schema>"."<partition index>", rebuild an attached one that is not valid with REINDEX INDEX, and repair a partitioned one below the same way first; converge does not build an index on an existing partitioned table`;
@@ -1940,8 +1941,8 @@ async function assertPairedIndexesValid(input: {
 		const situation = `${head}it is not valid (indisvalid, indisready or indislive is false); when no CREATE INDEX, REINDEX or DROP INDEX CONCURRENTLY of it is in progress (pg_stat_progress_create_index shows builds and reindexes; a concurrent drop shows as a session waiting in pg_stat_activity, visible in full only to a role allowed to see other sessions, otherwise ask the operator who runs maintenance), fix what made its build fail (duplicate keys for a unique index), `;
 		// Converge cannot rebuild an index on an expression on an existing table (K1).
 		return expression
-			? `${situation}run REINDEX INDEX ${self} (it blocks writes to the table, and new queries can wait for it, while it runs), then run converge again; converge does not rebuild an index on an expression on an existing table`
-			: `${situation}run DROP INDEX ${self} (it takes ACCESS EXCLUSIVE on the table), then run converge again, with existingTableIndexes: 'build-in-transaction' when the declared index must be rebuilt`;
+			? `${situation}run REINDEX INDEX ${self} (it blocks writes to the table, and new queries can wait for it, while it runs), then call migratePg again; converge does not rebuild an index on an expression on an existing table`
+			: `${situation}run DROP INDEX ${self} (it takes ACCESS EXCLUSIVE on the table), then run migratePg with mode: 'apply' and program.existingTableIndexes set to 'build-in-transaction' when the declared index must be rebuilt`;
 	});
 	throw refusal('unsupported-change', [], entries.join('; '));
 }
@@ -2200,7 +2201,7 @@ function uncoveredFreshFkColumns(
 function projectCheckedPlan(
 	steps: readonly NormalizedManagedStep[],
 	changesByStepKey: ReadonlyMap<string, SchemaChange>,
-): readonly PgConvergePlannedStep[] {
+): readonly PgMigratePlannedStep[] {
 	return steps.map((step) => {
 		if (step.address === undefined)
 			throw new Error(
@@ -2244,12 +2245,12 @@ function projectCheckedPlan(
 type ValidatedConvergeOptions = Readonly<{
 	check: boolean;
 	initialization: 'never' | 'pristine' | 'adopt-existing';
-	applicationSteps: readonly PgConvergeApplicationStep[];
+	applicationSteps: readonly PgMigrateApplicationStep[];
 	existingTableIndexes: boolean;
 }>;
 
 function validateConvergeOptions(
-	options: ConvergePgOptions | ConvergePgCheckOptions,
+	options: MigratePgInternalOptions | MigratePgInternalCheckOptions,
 ): ValidatedConvergeOptions {
 	const mode: unknown = options.mode;
 	if (mode !== undefined && mode !== 'apply' && mode !== 'check')
@@ -2273,9 +2274,9 @@ function validateConvergeOptions(
 		throw invalidOptions(
 			'converge existingTableIndexes must be refuse or build-in-transaction',
 		);
-	let applicationSteps: readonly PgConvergeApplicationStep[];
+	let applicationSteps: readonly PgMigrateApplicationStep[];
 	try {
-		applicationSteps = validatePgConvergeApplicationSteps(options.steps);
+		applicationSteps = validatePgMigrateApplicationSteps(options.steps);
 	} catch (error) {
 		throw invalidOptions(
 			error instanceof PgApplicationStepError
@@ -2299,12 +2300,12 @@ function validateConvergeOptions(
 }
 
 function rejectApplicationStepsOnDollarUserSchema(
-	options: ConvergePgOptions | ConvergePgCheckOptions,
+	options: MigratePgInternalOptions | MigratePgInternalCheckOptions,
 ): void {
 	if (options.schema !== '$user') return;
-	let applicationSteps: readonly PgConvergeApplicationStep[];
+	let applicationSteps: readonly PgMigrateApplicationStep[];
 	try {
-		applicationSteps = validatePgConvergeApplicationSteps(options.steps);
+		applicationSteps = validatePgMigrateApplicationSteps(options.steps);
 	} catch (error) {
 		throw invalidOptions(
 			error instanceof PgApplicationStepError
@@ -2326,7 +2327,7 @@ function physicalTable(physical: PgPhysicalModel, table: string): string {
 
 function validateLogicalOwnership(
 	physical: PgPhysicalModel,
-	steps: readonly PgConvergeApplicationStep[],
+	steps: readonly PgMigrateApplicationStep[],
 ): void {
 	const tables = new Set(
 		physical.inventory.entries.flatMap((entry) =>
@@ -2380,10 +2381,10 @@ function validateLogicalOwnership(
 	}
 }
 
-function validateLogicalExternalIndexes(
+function resolveLogicalExternalIndexes(
 	physical: PgPhysicalModel,
-	externalIndexes: ConvergePgBaseOptions['externalIndexes'],
-): void {
+	externalIndexes: MigratePgInternalBaseOptions['externalIndexes'],
+): MigratePgInternalBaseOptions['externalIndexes'] {
 	if (externalIndexes === undefined) return;
 	if (!Array.isArray(externalIndexes))
 		throw invalidOptions('converge externalIndexes must be an array');
@@ -2394,25 +2395,28 @@ function validateLogicalExternalIndexes(
 				: [],
 		),
 	);
+	const resolved: { table: string; name: string }[] = [];
 	for (const [position, entry] of externalIndexes.entries()) {
 		const label = `externalIndexes[${position}]`;
+		if (entry === null || typeof entry !== 'object' || Array.isArray(entry))
+			throw invalidOptions(
+				`converge ${label} must be an object with non-empty string table and name fields`,
+			);
+		const { table, name } = entry;
 		if (
-			entry === null ||
-			typeof entry !== 'object' ||
-			Array.isArray(entry) ||
-			typeof entry.table !== 'string' ||
-			entry.table.length === 0 ||
-			typeof entry.name !== 'string' ||
-			entry.name.length === 0
+			typeof table !== 'string' ||
+			table.length === 0 ||
+			typeof name !== 'string' ||
+			name.length === 0
 		)
 			throw invalidOptions(
 				`converge ${label} must be an object with non-empty string table and name fields`,
 			);
-		if (!declaredTables.has(entry.table))
-			throw invalidOptions(
-				`converge ${label} names undeclared table ${entry.table}`,
-			);
+		if (!declaredTables.has(table))
+			throw invalidOptions(`converge ${label} names undeclared table ${table}`);
+		resolved.push({ table: physicalTable(physical, table), name });
 	}
+	return resolved;
 }
 
 /**
@@ -2421,8 +2425,8 @@ function validateLogicalExternalIndexes(
  */
 export function physicalConvergeOptions(
 	physical: PgPhysicalModel,
-	options: ConvergePgOptions | ConvergePgCheckOptions,
-): ConvergePgOptions | ConvergePgCheckOptions {
+	options: MigratePgInternalOptions | MigratePgInternalCheckOptions,
+): MigratePgInternalOptions | MigratePgInternalCheckOptions {
 	const {
 		mode,
 		initialize,
@@ -2430,12 +2434,17 @@ export function physicalConvergeOptions(
 		allowDropColumns,
 		allowEventTriggers,
 		requireAdoptionController,
+		externalIndexes: declaredExternalIndexes,
+		steps: declaredSteps,
 		...optionValues
 	} = options;
-	validateLogicalExternalIndexes(physical, options.externalIndexes);
-	let validatedSteps: readonly PgConvergeApplicationStep[];
+	const externalIndexes = resolveLogicalExternalIndexes(
+		physical,
+		declaredExternalIndexes,
+	);
+	let validatedSteps: readonly PgMigrateApplicationStep[];
 	try {
-		validatedSteps = validatePgConvergeApplicationSteps(options.steps);
+		validatedSteps = validatePgMigrateApplicationSteps(declaredSteps);
 	} catch (error) {
 		throw invalidOptions(
 			error instanceof PgApplicationStepError
@@ -2443,13 +2452,9 @@ export function physicalConvergeOptions(
 				: 'converge steps are invalid',
 		);
 	}
-	if (validatedSteps.length > 0 && options.schema === '$user')
+	if (validatedSteps.length > 0 && physical.schema === '$user')
 		throw invalidOptions(APPLICATION_STEP_DOLLAR_USER_SCHEMA_MESSAGE);
 	validateLogicalOwnership(physical, validatedSteps);
-	const externalIndexes = options.externalIndexes?.map((entry) => ({
-		...entry,
-		table: physicalTable(physical, entry.table),
-	}));
 	const steps = validatedSteps.map((step) => {
 		if (step.kind !== 'assert' || step.owns === undefined) return step;
 		const owns = step.owns;
@@ -2613,21 +2618,21 @@ export function physicalConvergeOptions(
  * Index records that went stale after `REINDEX … CONCURRENTLY` are reported in
  * `ledgerMaintenance`; the rule is in the converge guide, "Concurrent reindex".
  */
-export function convergePg(
+export function migratePgInternal(
 	pool: Pool,
 	model: ModelIR,
-	options?: ConvergePgOptions,
-): Promise<PgConvergeResult>;
-export function convergePg(
+	options?: MigratePgInternalOptions,
+): Promise<PgMigrateResult>;
+export function migratePgInternal(
 	pool: Pool,
 	model: ModelIR,
-	options: ConvergePgCheckOptions,
-): Promise<PgConvergeCheckResult>;
-export async function convergePg(
+	options: MigratePgInternalCheckOptions,
+): Promise<PgMigrateCheckResult>;
+export async function migratePgInternal(
 	pool: Pool,
 	model: ModelIR,
-	options: ConvergePgOptions | ConvergePgCheckOptions = {},
-): Promise<PgConvergeResult | PgConvergeCheckResult> {
+	options: MigratePgInternalOptions | MigratePgInternalCheckOptions = {},
+): Promise<PgMigrateResult | PgMigrateCheckResult> {
 	rejectApplicationStepsOnDollarUserSchema(options);
 	const physical = createPgPhysicalModel({
 		mode: 'logical',
@@ -2645,29 +2650,29 @@ export async function convergePg(
 
 /**
  * Executes converge from an already-created physical-name snapshot, with the
- * contract of {@link convergePg}, including its index records and removals.
+ * contract of {@link migratePgInternal}, including its index records and removals.
  * A declared index's physical name is its `name` in the snapshot.
  */
 export function convergePgPhysical(
 	pool: Pool,
 	physical: PgPhysicalModel,
-	options?: ConvergePgOptions,
-): Promise<PgConvergeResult>;
+	options?: MigratePgInternalOptions,
+): Promise<PgMigrateResult>;
 export function convergePgPhysical(
 	pool: Pool,
 	physical: PgPhysicalModel,
-	options: ConvergePgCheckOptions,
-): Promise<PgConvergeCheckResult>;
+	options: MigratePgInternalCheckOptions,
+): Promise<PgMigrateCheckResult>;
 export function convergePgPhysical(
 	pool: Pool,
 	physical: PgPhysicalModel,
-	options: ConvergePgOptions | ConvergePgCheckOptions,
-): Promise<PgConvergeResult | PgConvergeCheckResult>;
+	options: MigratePgInternalOptions | MigratePgInternalCheckOptions,
+): Promise<PgMigrateResult | PgMigrateCheckResult>;
 export async function convergePgPhysical(
 	pool: Pool,
 	physical: PgPhysicalModel,
-	options: ConvergePgOptions | ConvergePgCheckOptions = {},
-): Promise<PgConvergeResult | PgConvergeCheckResult> {
+	options: MigratePgInternalOptions | MigratePgInternalCheckOptions = {},
+): Promise<PgMigrateResult | PgMigrateCheckResult> {
 	const resolved = validateConvergeOptions(options);
 	const { check, initialization, applicationSteps, existingTableIndexes } =
 		resolved;
@@ -2749,7 +2754,7 @@ export async function convergePgPhysical(
 			);
 		}
 		if (initializationCurrency?.kind === 'absent') {
-			const report = await runPgConvergeInitializationPreflight({
+			const report = await runPgMigrateInitializationPreflight({
 				pool,
 				schema,
 				...(initialization === 'pristine'
@@ -2782,7 +2787,7 @@ export async function convergePgPhysical(
 		const lock = await acquirePgLedgerSessionLock(client, schemaHome(schema));
 		destroyReason = undefined;
 		if (lock.kind === 'busy')
-			throw new PgConvergeRefusalError(
+			throw new PgMigrateRefusalError(
 				'busy',
 				[],
 				'converge schema ledger lock is busy',
@@ -2793,7 +2798,7 @@ export async function convergePgPhysical(
 			await ensurePgLedgerStorageVersion(client);
 		} catch (error) {
 			if (error instanceof PgLedgerStorageUnsupportedError)
-				throw new PgConvergeRefusalError(
+				throw new PgMigrateRefusalError(
 					'unsupported-server',
 					[],
 					`converge refuses unsupported PostgreSQL server version: ${error.message}`,
@@ -2805,13 +2810,13 @@ export async function convergePgPhysical(
 			schemaHome(schema),
 		);
 		if (currency.kind === 'absent')
-			throw new PgConvergeRefusalError(
+			throw new PgMigrateRefusalError(
 				'ledger-absent',
 				[],
 				`converge requires a current schema ledger for ${schema}; pass initialize: 'pristine' or 'adopt-existing' in apply mode, or run runPgReinitializePreflight`,
 			);
 		if (currency.kind === 'not-current')
-			throw new PgConvergeRefusalError(
+			throw new PgMigrateRefusalError(
 				'incompatible-ledger',
 				[],
 				`converge requires a current schema ledger for ${schema}; ledger currency failed ${currency.reason}`,
@@ -2821,7 +2826,7 @@ export async function convergePgPhysical(
 		});
 		const writability = await classifyPgDatabaseWritability(client);
 		if (writability.kind === 'database-read-only')
-			throw new PgConvergeRefusalError(
+			throw new PgMigrateRefusalError(
 				'database-read-only',
 				[],
 				writability.detail,
@@ -3770,7 +3775,7 @@ export async function convergePgPhysical(
 			startedAt: new Date().toISOString(),
 			replayability: 'replayable',
 		};
-		const lockedRun = mintPgConvergeLockedRun(client, run);
+		const lockedRun = mintPgMigrateLockedRun(client, run);
 		const outcome = await executeGeneratorPlan({
 			pool: client,
 			manifest: executable.manifest,

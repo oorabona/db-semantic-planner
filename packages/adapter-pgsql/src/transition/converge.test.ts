@@ -16,6 +16,7 @@ import type {
 	executeGeneratorPlan,
 	GeneratorExecutionResult,
 } from './generator-execution.js';
+import { migratePg } from './public-api.js';
 
 const mocks = vi.hoisted(() => {
 	const introspect = vi.fn<(...args: unknown[]) => Promise<unknown>>(
@@ -237,7 +238,7 @@ vi.mock('./reinitialize-preflight.js', async (importOriginal) => ({
 	...(await importOriginal<typeof import('./reinitialize-preflight.js')>()),
 	readPgLedgerScopeCurrency: (...args: unknown[]) =>
 		forward(mocks.currency, args),
-	runPgConvergeInitializationPreflight: (...args: unknown[]) =>
+	runPgMigrateInitializationPreflight: (...args: unknown[]) =>
 		forward(mocks.preflight, args),
 }));
 vi.mock('./sequence-adoption.js', () => ({
@@ -246,13 +247,13 @@ vi.mock('./sequence-adoption.js', () => ({
 }));
 
 import {
-	type ConvergePgCheckOptions,
-	type ConvergePgOptions,
-	convergePg,
 	convergePgPhysical,
-	type PgConvergeCheckResult,
-	PgConvergeRefusalError,
-	type PgConvergeResult,
+	type MigratePgInternalCheckOptions,
+	type MigratePgInternalOptions,
+	migratePgInternal,
+	type PgMigrateCheckResult,
+	PgMigrateRefusalError,
+	type PgMigrateResult,
 } from './converge.js';
 import { rollbackPgOutcomeGroup } from './outcome-protocol.js';
 
@@ -640,7 +641,7 @@ async function expectRefusal(
 	input: Record<string, unknown>,
 	refusal: string,
 	testClient = client(),
-	options?: ConvergePgOptions | ConvergePgCheckOptions,
+	options?: MigratePgInternalOptions | MigratePgInternalCheckOptions,
 ) {
 	const indexName = (
 		input.meta as { readonly index?: { readonly name?: unknown } } | undefined
@@ -654,10 +655,10 @@ async function expectRefusal(
 	);
 	const convergence =
 		options?.mode === 'check'
-			? convergePg(poolFor(testClient), emptyModel(), options)
-			: convergePg(poolFor(testClient), emptyModel(), options);
+			? migratePgInternal(poolFor(testClient), emptyModel(), options)
+			: migratePgInternal(poolFor(testClient), emptyModel(), options);
 	await expect(convergence).rejects.toMatchObject({
-		name: 'PgConvergeRefusalError',
+		name: 'PgMigrateRefusalError',
 		refusal,
 		...(isIndexChange
 			? { changes: [expect.objectContaining({ index: indexName })] }
@@ -716,7 +717,9 @@ async function expectAdmittedAddColumn(
 		terminalMember: { catalogueIdentity },
 	} as never);
 
-	await expect(convergePg(poolFor(testClient), emptyModel())).resolves.toEqual({
+	await expect(
+		migratePgInternal(poolFor(testClient), emptyModel()),
+	).resolves.toEqual({
 		kind: 'applied',
 		applied: ['add_column'],
 	});
@@ -751,17 +754,17 @@ afterEach(() => {
 	mocks.introspect.mockResolvedValue(emptyModel());
 });
 
-describe('convergePg refusal boundary', () => {
+describe('migratePgInternal refusal boundary', () => {
 	it('selects its result overload from the converge mode', async () => {
-		const applyOptions: ConvergePgOptions = { mode: 'apply' };
-		const checkOptions: ConvergePgCheckOptions = { mode: 'check' };
+		const applyOptions: MigratePgInternalOptions = { mode: 'apply' };
+		const checkOptions: MigratePgInternalCheckOptions = { mode: 'check' };
 		mocks.compare.mockResolvedValue({ changes: [] });
-		const applyResult: Promise<PgConvergeResult> = convergePg(
+		const applyResult: Promise<PgMigrateResult> = migratePgInternal(
 			poolFor(),
 			emptyModel(),
 			applyOptions,
 		);
-		const checkResult: Promise<PgConvergeCheckResult> = convergePg(
+		const checkResult: Promise<PgMigrateCheckResult> = migratePgInternal(
 			poolFor(),
 			emptyModel(),
 			checkOptions,
@@ -799,10 +802,10 @@ describe('convergePg refusal boundary', () => {
 		async ({ mode, model }) => {
 			const pool = poolFor();
 			const error = await Promise.resolve(
-				Reflect.apply(convergePg, undefined, [pool, model, { mode }]),
+				Reflect.apply(migratePgInternal, undefined, [pool, model, { mode }]),
 			).catch((caught: unknown) => caught);
 
-			expect(error).toBeInstanceOf(PgConvergeRefusalError);
+			expect(error).toBeInstanceOf(PgMigrateRefusalError);
 			expect(error).toMatchObject({
 				refusal: 'invalid-options',
 				message: 'converge mode must be apply or check',
@@ -820,14 +823,14 @@ describe('convergePg refusal boundary', () => {
 		};
 		const pool = poolFor();
 		const error = await Promise.resolve(
-			Reflect.apply(convergePg, undefined, [
+			Reflect.apply(migratePgInternal, undefined, [
 				pool,
 				invalidModel,
 				{ mode: 'preview' },
 			]),
 		).catch((caught: unknown) => caught);
 
-		expect(error).toBeInstanceOf(PgConvergeRefusalError);
+		expect(error).toBeInstanceOf(PgMigrateRefusalError);
 		expect(error).toMatchObject({
 			refusal: 'invalid-options',
 			message: 'converge mode must be apply or check',
@@ -838,7 +841,7 @@ describe('convergePg refusal boundary', () => {
 	it('refuses application steps targeting schema $user before connecting', async () => {
 		const pool = poolFor();
 		await expect(
-			convergePg(pool, emptyModel(), {
+			migratePgInternal(pool, emptyModel(), {
 				schema: '$user',
 				steps: [
 					{
@@ -858,7 +861,7 @@ describe('convergePg refusal boundary', () => {
 	});
 
 	it('keeps the shape of refusals constructed without error options', () => {
-		const error = new PgConvergeRefusalError('invalid-options', []);
+		const error = new PgMigrateRefusalError('invalid-options', []);
 		expect(Object.hasOwn(error, 'cause')).toBe(false);
 	});
 
@@ -896,7 +899,7 @@ describe('convergePg refusal boundary', () => {
 		mocks.compare.mockResolvedValue({ changes: [] });
 		mockManagedObjectsWithUnmanagedApplicationSteps();
 		try {
-			const error = await convergePg(
+			const error = await migratePgInternal(
 				poolFor(),
 				modelWithTables([
 					{
@@ -967,7 +970,7 @@ describe('convergePg refusal boundary', () => {
 		mocks.compare.mockResolvedValue({ changes: [] });
 		mockManagedObjectsWithUnmanagedApplicationSteps();
 		try {
-			const error = await convergePg(
+			const error = await migratePgInternal(
 				poolFor(),
 				modelWithTables([
 					{
@@ -1007,7 +1010,7 @@ describe('convergePg refusal boundary', () => {
 		mocks.compare.mockResolvedValue({ changes: [] });
 		mockManagedObjectsWithUnmanagedApplicationSteps();
 		const originalError = new Error('callback rejected');
-		const error = await convergePg(poolFor(), emptyModel(), {
+		const error = await migratePgInternal(poolFor(), emptyModel(), {
 			steps: [
 				{
 					kind: 'assert',
@@ -1075,7 +1078,7 @@ describe('convergePg refusal boundary', () => {
 		mockManagedObjectsWithUnmanagedApplicationSteps();
 		const connection = client();
 		try {
-			const error = await convergePg(
+			const error = await migratePgInternal(
 				poolFor(connection),
 				modelWithTables([
 					{
@@ -1116,7 +1119,7 @@ describe('convergePg refusal boundary', () => {
 	it('refuses a renderer-invalid schema before application step handling', async () => {
 		mocks.compare.mockResolvedValue({ changes: [] });
 		await expect(
-			convergePg(poolFor(), emptyModel(), {
+			migratePgInternal(poolFor(), emptyModel(), {
 				mode: 'check',
 				schema: '$user',
 			}),
@@ -1131,7 +1134,7 @@ describe('convergePg refusal boundary', () => {
 			},
 		};
 		await expect(
-			Reflect.apply(convergePg, undefined, [
+			Reflect.apply(migratePgInternal, undefined, [
 				pool,
 				emptyModel(),
 				{ steps: [step] },
@@ -1170,7 +1173,7 @@ describe('convergePg refusal boundary', () => {
 	])('refuses invalid application steps before connecting', async (step) => {
 		const pool = poolFor();
 		await expect(
-			Reflect.apply(convergePg, undefined, [
+			Reflect.apply(migratePgInternal, undefined, [
 				pool,
 				emptyModel(),
 				{ steps: [step] },
@@ -1361,7 +1364,11 @@ describe('convergePg refusal boundary', () => {
 		async (_case, model, step, detail) => {
 			const pool = poolFor();
 			await expect(
-				Reflect.apply(convergePg, undefined, [pool, model, { steps: [step] }]),
+				Reflect.apply(migratePgInternal, undefined, [
+					pool,
+					model,
+					{ steps: [step] },
+				]),
 			).rejects.toMatchObject({
 				refusal: 'invalid-options',
 				detail: expect.stringContaining(detail),
@@ -1391,7 +1398,7 @@ describe('convergePg refusal boundary', () => {
 		async (_case, makeOwns) => {
 			const pool = poolFor();
 			await expect(
-				Reflect.apply(convergePg, undefined, [
+				Reflect.apply(migratePgInternal, undefined, [
 					pool,
 					modelWithTable('projects'),
 					{
@@ -1425,7 +1432,7 @@ describe('convergePg refusal boundary', () => {
 			},
 		]);
 		await expect(
-			convergePg(pool, model, {
+			migratePgInternal(pool, model, {
 				steps: [
 					{
 						kind: 'assert',
@@ -1463,7 +1470,7 @@ describe('convergePg refusal boundary', () => {
 			},
 		]);
 		await expect(
-			convergePg(pool, model, {
+			migratePgInternal(pool, model, {
 				schema: '$user',
 				steps: [
 					{
@@ -1507,7 +1514,7 @@ describe('convergePg refusal boundary', () => {
 			},
 		]);
 		await expect(
-			convergePg(pool, model, {
+			migratePgInternal(pool, model, {
 				schema: '$user',
 				steps: [
 					{
@@ -1562,7 +1569,7 @@ describe('convergePg refusal boundary', () => {
 		mocks.introspect.mockResolvedValue(declared);
 		mockManagedObjectsWithUnmanagedApplicationSteps();
 		await expect(
-			convergePg(pool, declared, {
+			migratePgInternal(pool, declared, {
 				steps: [
 					{
 						kind: 'assert',
@@ -1586,7 +1593,7 @@ describe('convergePg refusal boundary', () => {
 		async (referenceSchema) => {
 			const pool = poolFor();
 			await expect(
-				convergePg(
+				migratePgInternal(
 					pool,
 					modelWithTables([
 						{
@@ -1661,7 +1668,7 @@ describe('convergePg refusal boundary', () => {
 		]);
 		mocks.introspect.mockResolvedValue(declared);
 		mockManagedObjectsWithUnmanagedApplicationSteps();
-		const result = await convergePg(poolFor(), declared, {
+		const result = await migratePgInternal(poolFor(), declared, {
 			mode: 'check',
 			steps: [
 				{
@@ -1745,7 +1752,7 @@ describe('convergePg refusal boundary', () => {
 		mocks.introspect.mockResolvedValue(declared);
 		mockManagedObjectsWithUnmanagedApplicationSteps();
 		let nameReads = 0;
-		const result = await Reflect.apply(convergePg, undefined, [
+		const result = await Reflect.apply(migratePgInternal, undefined, [
 			poolFor(),
 			declared,
 			{
@@ -1791,7 +1798,7 @@ describe('convergePg refusal boundary', () => {
 		const apply = vi.fn(async () => undefined);
 
 		await expect(
-			convergePg(poolFor(), emptyModel(), {
+			migratePgInternal(poolFor(), emptyModel(), {
 				mode: 'check',
 				steps: [
 					{
@@ -1822,7 +1829,7 @@ describe('convergePg refusal boundary', () => {
 		mocks.compare.mockResolvedValue({ changes: [] });
 		const callbackClient = client();
 		await expect(
-			convergePg(poolFor(callbackClient), emptyModel(), {
+			migratePgInternal(poolFor(callbackClient), emptyModel(), {
 				mode: 'check',
 				steps: [
 					{
@@ -1845,7 +1852,7 @@ describe('convergePg refusal boundary', () => {
 
 		const untouchedClient = client();
 		await expect(
-			convergePg(poolFor(untouchedClient), emptyModel()),
+			migratePgInternal(poolFor(untouchedClient), emptyModel()),
 		).resolves.toMatchObject({ kind: 'no-drift' });
 		expect(untouchedClient.release).toHaveBeenCalledWith(undefined);
 	});
@@ -1855,7 +1862,7 @@ describe('convergePg refusal boundary', () => {
 		async (initialize) => {
 			const pool = poolFor();
 			const error = await Promise.resolve(
-				Reflect.apply(convergePg, undefined, [
+				Reflect.apply(migratePgInternal, undefined, [
 					pool,
 					emptyModel(),
 					{ initialize },
@@ -1875,7 +1882,7 @@ describe('convergePg refusal boundary', () => {
 		for (const existingTableIndexes of ['sometimes', null]) {
 			const pool = poolFor();
 			const error = await Promise.resolve(
-				Reflect.apply(convergePg, undefined, [
+				Reflect.apply(migratePgInternal, undefined, [
 					pool,
 					emptyModel(),
 					{ existingTableIndexes },
@@ -1912,7 +1919,7 @@ describe('convergePg refusal boundary', () => {
 		} as never);
 
 		await expect(
-			convergePg(poolFor(), emptyModel(), { initialize: 'pristine' }),
+			migratePgInternal(poolFor(), emptyModel(), { initialize: 'pristine' }),
 		).rejects.toMatchObject({
 			refusal: 'initialization-refused',
 			initialization: {
@@ -1953,7 +1960,7 @@ describe('convergePg refusal boundary', () => {
 		} as never);
 
 		await expect(
-			convergePg(poolFor(), emptyModel(), { initialize: 'pristine' }),
+			migratePgInternal(poolFor(), emptyModel(), { initialize: 'pristine' }),
 		).rejects.toMatchObject({
 			refusal: 'initialization-refused',
 			initialization: {
@@ -1985,7 +1992,7 @@ describe('convergePg refusal boundary', () => {
 		} as never);
 
 		await expect(
-			convergePg(poolFor(), emptyModel(), { initialize: 'pristine' }),
+			migratePgInternal(poolFor(), emptyModel(), { initialize: 'pristine' }),
 		).rejects.toMatchObject({ refusal: 'busy', detail: 'locked' });
 	});
 
@@ -1995,7 +2002,7 @@ describe('convergePg refusal boundary', () => {
 		mocks.preflight.mockRejectedValue(rejected);
 
 		await expect(
-			convergePg(poolFor(), emptyModel(), { initialize: 'pristine' }),
+			migratePgInternal(poolFor(), emptyModel(), { initialize: 'pristine' }),
 		).rejects.toBe(rejected);
 	});
 
@@ -2003,7 +2010,7 @@ describe('convergePg refusal boundary', () => {
 		mocks.currency.mockResolvedValue({ kind: 'absent' });
 		mocks.compare.mockResolvedValue({ changes: [] });
 		await expect(
-			convergePg(poolFor(), emptyModel(), {
+			migratePgInternal(poolFor(), emptyModel(), {
 				mode: 'check',
 				initialize: 'pristine',
 			}),
@@ -2015,13 +2022,13 @@ describe('convergePg refusal boundary', () => {
 			reason: 'marker',
 		} as never);
 		await expect(
-			convergePg(poolFor(), emptyModel(), { initialize: 'pristine' }),
+			migratePgInternal(poolFor(), emptyModel(), { initialize: 'pristine' }),
 		).rejects.toMatchObject({ refusal: 'incompatible-ledger' });
 		expect(mocks.preflight).not.toHaveBeenCalled();
 
 		mocks.currency.mockResolvedValue({ kind: 'absent' });
 		await expect(
-			convergePg(poolFor(), emptyModel(), { initialize: 'never' }),
+			migratePgInternal(poolFor(), emptyModel(), { initialize: 'never' }),
 		).rejects.toMatchObject({ refusal: 'ledger-absent' });
 		expect(mocks.preflight).not.toHaveBeenCalled();
 	});
@@ -2068,7 +2075,7 @@ describe('convergePg refusal boundary', () => {
 		mocks.chain.mockResolvedValue({ events: [] });
 
 		const checkedClient = client();
-		const checked = await convergePg(
+		const checked = await migratePgInternal(
 			poolFor(checkedClient),
 			modelWithTables([adopted, created]),
 			{ mode: 'check' },
@@ -2099,7 +2106,7 @@ describe('convergePg refusal boundary', () => {
 			return { outcome: 'completed' };
 		});
 		await expect(
-			convergePg(poolFor(), modelWithTables([adopted, created])),
+			migratePgInternal(poolFor(), modelWithTables([adopted, created])),
 		).resolves.toEqual({
 			kind: 'applied',
 			applied: ['adopt_table', 'create_table', 'create_index'],
@@ -2199,7 +2206,7 @@ describe('convergePg refusal boundary', () => {
 		} as unknown as PoolClient;
 
 		await expect(
-			convergePg(poolFor(partitionedOther), modelWithTables([users])),
+			migratePgInternal(poolFor(partitionedOther), modelWithTables([users])),
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail:
@@ -2267,7 +2274,7 @@ describe('convergePg refusal boundary', () => {
 		} as unknown as PoolClient;
 
 		await expect(
-			convergePg(poolFor(leafClient), modelWithTables([leaf, parent])),
+			migratePgInternal(poolFor(leafClient), modelWithTables([leaf, parent])),
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail:
@@ -2307,7 +2314,7 @@ describe('convergePg refusal boundary', () => {
 		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 		mockManagedObjects();
 
-		const checked = await convergePg(
+		const checked = await migratePgInternal(
 			poolFor(),
 			modelWithTables([parent, users]),
 			{ mode: 'check' },
@@ -2318,7 +2325,7 @@ describe('convergePg refusal boundary', () => {
 			return { outcome: 'completed' };
 		});
 		await expect(
-			convergePg(poolFor(), modelWithTables([parent, users])),
+			migratePgInternal(poolFor(), modelWithTables([parent, users])),
 		).resolves.toEqual({
 			kind: 'applied',
 			applied: ['add_foreign_key', 'validate_constraint'],
@@ -2378,7 +2385,7 @@ describe('convergePg refusal boundary', () => {
 				indexes: [],
 			},
 		]);
-		await expect(convergePg(poolFor(), desired)).rejects.toMatchObject({
+		await expect(migratePgInternal(poolFor(), desired)).rejects.toMatchObject({
 			refusal: 'adoption-refused',
 			changes: [expect.objectContaining({ kind: 'add_column' })],
 		});
@@ -2409,10 +2416,10 @@ describe('convergePg refusal boundary', () => {
 			},
 		]);
 		await expect(
-			convergePg(poolFor(testClient), desired, { initialize: 'never' }),
+			migratePgInternal(poolFor(testClient), desired, { initialize: 'never' }),
 		).rejects.toMatchObject({ refusal: 'concurrent-drift' });
 		await expect(
-			convergePg(poolFor(testClient), desired, {
+			migratePgInternal(poolFor(testClient), desired, {
 				initialize: 'adopt-existing',
 			}),
 		).rejects.toMatchObject({ refusal: 'concurrent-drift' });
@@ -2452,7 +2459,7 @@ describe('convergePg refusal boundary', () => {
 		);
 
 		await expect(
-			convergePg(poolFor(), modelWithTables([table])),
+			migratePgInternal(poolFor(), modelWithTables([table])),
 		).resolves.toEqual({ kind: 'applied', applied: ['add_column'] });
 		expect(mocks.execute).toHaveBeenCalledTimes(1);
 	});
@@ -2464,7 +2471,7 @@ describe('convergePg refusal boundary', () => {
 		mocks.compare.mockResolvedValue({ changes: [] });
 
 		await expect(
-			convergePg(poolFor(), {
+			migratePgInternal(poolFor(), {
 				...emptyModel(),
 				sequences: new Map([[sequence.name, sequence]]),
 			}),
@@ -2484,7 +2491,7 @@ describe('convergePg refusal boundary', () => {
 			],
 		});
 		await expect(
-			convergePg(poolFor(), {
+			migratePgInternal(poolFor(), {
 				...emptyModel(),
 				sequences: new Map([[sequence.name, sequence]]),
 			}),
@@ -2502,7 +2509,7 @@ describe('convergePg refusal boundary', () => {
 		mocks.compare.mockResolvedValue({ changes: [] });
 
 		await expect(
-			convergePg(
+			migratePgInternal(
 				poolFor(),
 				{
 					...emptyModel(),
@@ -2554,7 +2561,7 @@ describe('convergePg refusal boundary', () => {
 		});
 
 		await expect(
-			convergePg(
+			migratePgInternal(
 				poolFor(),
 				{
 					...emptyModel(),
@@ -2586,7 +2593,7 @@ describe('convergePg refusal boundary', () => {
 		]);
 
 		await expect(
-			convergePg(poolFor(testClient), desired),
+			migratePgInternal(poolFor(testClient), desired),
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail: expect.stringContaining('replace for legacy_replace'),
@@ -2612,7 +2619,7 @@ describe('convergePg refusal boundary', () => {
 			},
 		]);
 
-		await expect(convergePg(poolFor(), desired)).rejects.toMatchObject({
+		await expect(migratePgInternal(poolFor(), desired)).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail: expect.stringContaining('readdress for legacy_readdress'),
 		});
@@ -2653,7 +2660,7 @@ describe('convergePg refusal boundary', () => {
 			return { outcome: 'completed' };
 		});
 
-		await expect(convergePg(poolFor(), desired)).resolves.toEqual({
+		await expect(migratePgInternal(poolFor(), desired)).resolves.toEqual({
 			kind: 'applied',
 			applied: ['adopt_table', 'adopt_table'],
 		});
@@ -2665,7 +2672,7 @@ describe('convergePg refusal boundary', () => {
 	it('continues unchanged when its ledger home has no live reservation', async () => {
 		mocks.compare.mockResolvedValue({ changes: [] });
 
-		await expect(convergePg(poolFor(), emptyModel())).resolves.toEqual({
+		await expect(migratePgInternal(poolFor(), emptyModel())).resolves.toEqual({
 			kind: 'no-drift',
 			applied: [],
 		});
@@ -2679,7 +2686,9 @@ describe('convergePg refusal boundary', () => {
 			detail: 'target session is read-only',
 		});
 
-		await expect(convergePg(poolFor(), emptyModel())).rejects.toMatchObject({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel()),
+		).rejects.toMatchObject({
 			refusal: 'database-read-only',
 			detail: 'target session is read-only',
 		});
@@ -2693,11 +2702,11 @@ describe('convergePg refusal boundary', () => {
 			detail: 'PostgreSQL writability could not be read',
 		});
 
-		const error = await convergePg(poolFor(), emptyModel()).catch(
+		const error = await migratePgInternal(poolFor(), emptyModel()).catch(
 			(caught: unknown) => caught,
 		);
 		expect(error).toBeInstanceOf(Error);
-		expect(error).not.toBeInstanceOf(PgConvergeRefusalError);
+		expect(error).not.toBeInstanceOf(PgMigrateRefusalError);
 		expect((error as Error).message).toBe(
 			'PostgreSQL writability could not be read',
 		);
@@ -2708,7 +2717,7 @@ describe('convergePg refusal boundary', () => {
 	it('returns no-drift after a writable matching comparison', async () => {
 		mocks.compare.mockResolvedValue({ changes: [] });
 
-		await expect(convergePg(poolFor(), emptyModel())).resolves.toEqual({
+		await expect(migratePgInternal(poolFor(), emptyModel())).resolves.toEqual({
 			kind: 'no-drift',
 			applied: [],
 		});
@@ -2732,15 +2741,20 @@ describe('convergePg refusal boundary', () => {
 		]);
 		mocks.runIds.mockResolvedValue(new Map([['execution:open', ['run:held']]]));
 
+		const physical = physicalModel.createPgPhysicalModel({
+			mode: 'logical',
+			schema: 'public',
+			model: emptyModel(),
+		});
 		await expect(
-			convergePg(poolFor(testClient), emptyModel()),
+			migratePg(poolFor(testClient), { physical }),
 		).rejects.toMatchObject({
 			refusal: 'busy',
 			runIds: [],
 			executionIds: [],
 			busyRunIds: ['run:held'],
 			detail:
-				'converge found live ledger reservations; run run:held is still executing; call convergePg again after it finishes',
+				'converge found live ledger reservations; run run:held is still executing; retry the same migration after it finishes',
 		});
 		expect(mocks.compare).not.toHaveBeenCalled();
 		expect(mocks.execute).not.toHaveBeenCalled();
@@ -2771,7 +2785,7 @@ describe('convergePg refusal boundary', () => {
 			new Map([['execution:open', ['run:recover']]]),
 		);
 
-		const refusal = convergePg(poolFor(testClient), emptyModel());
+		const refusal = migratePgInternal(poolFor(testClient), emptyModel());
 		await expect(refusal).rejects.toMatchObject({
 			refusal: 'recovery-required',
 			runIds: ['run:recover'],
@@ -2779,10 +2793,10 @@ describe('convergePg refusal boundary', () => {
 			busyRunIds: [],
 		});
 		const error = await refusal.catch((caught: unknown) => caught);
-		expect((error as PgConvergeRefusalError).detail).toContain(
+		expect((error as PgMigrateRefusalError).detail).toContain(
 			'dbsp reconcile --db <database> <run-id>',
 		);
-		expect((error as PgConvergeRefusalError).detail).not.toContain(
+		expect((error as PgMigrateRefusalError).detail).not.toContain(
 			'dbsp reconcile run:recover',
 		);
 		expect(mocks.compare).not.toHaveBeenCalled();
@@ -2823,14 +2837,14 @@ describe('convergePg refusal boundary', () => {
 		);
 
 		await expect(
-			convergePg(poolFor(testClient), emptyModel()),
+			migratePgInternal(poolFor(testClient), emptyModel()),
 		).rejects.toMatchObject({
 			refusal: 'recovery-required',
 			runIds: ['run:free'],
 			busyRunIds: ['run:held'],
 			executionIds: ['execution:unmapped'],
 			detail:
-				'converge found live ledger reservations; run run:held is still executing; call convergePg again after it finishes; reconcile run run:free: call reconcilePgTransitionRun(pool, runId) or run `dbsp reconcile --db <database> <run-id>` once per run; no journal run is recorded for execution execution:unmapped; the ledger owner must resolve it',
+				'converge found live ledger reservations; run run:held is still executing; retry the same migration after it finishes; reconcile run run:free: call reconcilePgTransitionRun(pool, runId) or run `dbsp reconcile --db <database> <run-id>` once per run; no journal run is recorded for execution execution:unmapped; the ledger owner must resolve it',
 		});
 		expect(probes).toBe(2);
 		expect(
@@ -2862,7 +2876,7 @@ describe('convergePg refusal boundary', () => {
 		);
 
 		await expect(
-			convergePg(poolFor(testClient), emptyModel()),
+			migratePgInternal(poolFor(testClient), emptyModel()),
 		).rejects.toMatchObject({
 			refusal: 'recovery-required',
 			runIds: ['run:recover'],
@@ -2892,9 +2906,9 @@ describe('convergePg refusal boundary', () => {
 			new Map([['execution:open', ['run:indeterminate']]]),
 		);
 
-		await expect(convergePg(poolFor(testClient), emptyModel())).rejects.toThrow(
-			'predecessor lock acquisition is indeterminate',
-		);
+		await expect(
+			migratePgInternal(poolFor(testClient), emptyModel()),
+		).rejects.toThrow('predecessor lock acquisition is indeterminate');
 		expect(testClient.release).toHaveBeenCalledWith(expect.any(Error));
 		expect(
 			(testClient.query as ReturnType<typeof vi.fn>).mock.calls.some(([sql]) =>
@@ -2918,7 +2932,7 @@ describe('convergePg refusal boundary', () => {
 		]);
 
 		await expect(
-			convergePg(poolFor(testClient), emptyModel()),
+			migratePgInternal(poolFor(testClient), emptyModel()),
 		).rejects.toMatchObject({
 			refusal: 'recovery-required',
 			runIds: [],
@@ -2943,7 +2957,7 @@ describe('convergePg refusal boundary', () => {
 			Object.assign(new Error('lookup failed'), { code: '42501' }),
 		);
 
-		const refusal = convergePg(poolFor(), emptyModel());
+		const refusal = migratePgInternal(poolFor(), emptyModel());
 		await expect(refusal).rejects.toMatchObject({
 			refusal: 'recovery-required',
 			runIds: [],
@@ -2953,7 +2967,7 @@ describe('convergePg refusal boundary', () => {
 				'converge found live ledger reservations; journal attribution for execution execution:one, execution execution:two could not be read (SQLSTATE 42501); the journal owner must resolve it',
 		});
 		const error = await refusal.catch((caught: unknown) => caught);
-		expect((error as PgConvergeRefusalError).detail).not.toContain(
+		expect((error as PgMigrateRefusalError).detail).not.toContain(
 			'no journal run is recorded',
 		);
 	});
@@ -2966,7 +2980,9 @@ describe('convergePg refusal boundary', () => {
 			Object.assign(new Error('lookup failed'), { code: '42P01' }),
 		);
 
-		await expect(convergePg(poolFor(), emptyModel())).rejects.toMatchObject({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel()),
+		).rejects.toMatchObject({
 			refusal: 'recovery-required',
 			runIds: [],
 			executionIds: ['execution:one'],
@@ -2996,11 +3012,12 @@ describe('convergePg refusal boundary', () => {
 		]);
 		mocks.runIds.mockResolvedValue(new Map([['execution:mapped', [runId]]]));
 
-		const error = await convergePg(poolFor(testClient), emptyModel()).catch(
-			(caught: unknown) => caught,
-		);
-		expect(error).toBeInstanceOf(PgConvergeRefusalError);
-		const refusal = error as PgConvergeRefusalError;
+		const error = await migratePgInternal(
+			poolFor(testClient),
+			emptyModel(),
+		).catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(PgMigrateRefusalError);
+		const refusal = error as PgMigrateRefusalError;
 		expect(refusal).toMatchObject({
 			refusal: 'recovery-required',
 			runIds: [runId],
@@ -3022,9 +3039,9 @@ describe('convergePg refusal boundary', () => {
 		]);
 		mocks.runIds.mockRejectedValue(failure);
 
-		await expect(convergePg(poolFor(testClient), emptyModel())).rejects.toBe(
-			failure,
-		);
+		await expect(
+			migratePgInternal(poolFor(testClient), emptyModel()),
+		).rejects.toBe(failure);
 		expect(testClient.release).toHaveBeenCalledWith(expect.any(Error));
 	});
 
@@ -3032,7 +3049,7 @@ describe('convergePg refusal boundary', () => {
 		mocks.introspect.mockResolvedValue(modelWithSequences(['live_sequence']));
 		compareIntrospectedSchema();
 
-		await expect(convergePg(poolFor(), emptyModel())).resolves.toEqual({
+		await expect(migratePgInternal(poolFor(), emptyModel())).resolves.toEqual({
 			kind: 'no-drift',
 			applied: [],
 		});
@@ -3050,7 +3067,7 @@ describe('convergePg refusal boundary', () => {
 			},
 		);
 
-		await expect(convergePg(poolFor(), emptyModel())).resolves.toEqual({
+		await expect(migratePgInternal(poolFor(), emptyModel())).resolves.toEqual({
 			kind: 'no-drift',
 			applied: [],
 		});
@@ -3065,7 +3082,7 @@ describe('convergePg refusal boundary', () => {
 		);
 
 		await expect(
-			convergePg(poolFor(), modelWithSequences(['declared_sequence'])),
+			migratePgInternal(poolFor(), modelWithSequences(['declared_sequence'])),
 		).resolves.toEqual({
 			kind: 'applied',
 			applied: ['create_sequence'],
@@ -3077,7 +3094,7 @@ describe('convergePg refusal boundary', () => {
 		mocks.introspect.mockResolvedValue(modelWithSequences(['live_sequence']));
 		compareIntrospectedSchema();
 
-		await expect(convergePg(poolFor(), emptyModel())).resolves.toEqual({
+		await expect(migratePgInternal(poolFor(), emptyModel())).resolves.toEqual({
 			kind: 'no-drift',
 			applied: [],
 		});
@@ -3088,7 +3105,7 @@ describe('convergePg refusal boundary', () => {
 		mocks.currency.mockResolvedValue({ kind: 'absent' });
 
 		await expect(
-			convergePg(poolFor(testClient), emptyModel()),
+			migratePgInternal(poolFor(testClient), emptyModel()),
 		).rejects.toMatchObject({
 			refusal: 'ledger-absent',
 		});
@@ -3110,7 +3127,9 @@ describe('convergePg refusal boundary', () => {
 			reason: 'lineage',
 		} as never);
 
-		await expect(convergePg(poolFor(), emptyModel())).rejects.toMatchObject({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel()),
+		).rejects.toMatchObject({
 			refusal: 'incompatible-ledger',
 			detail: expect.stringContaining('lineage'),
 		});
@@ -3121,7 +3140,7 @@ describe('convergePg refusal boundary', () => {
 		mocks.lock.mockResolvedValue({ kind: 'busy' });
 
 		await expect(
-			convergePg(poolFor(testClient), emptyModel()),
+			migratePgInternal(poolFor(testClient), emptyModel()),
 		).rejects.toMatchObject({
 			refusal: 'busy',
 		});
@@ -3133,9 +3152,9 @@ describe('convergePg refusal boundary', () => {
 		const testClient = client();
 		mocks.lock.mockRejectedValue(new Error('ledger lock response lost'));
 
-		await expect(convergePg(poolFor(testClient), emptyModel())).rejects.toThrow(
-			'ledger lock response lost',
-		);
+		await expect(
+			migratePgInternal(poolFor(testClient), emptyModel()),
+		).rejects.toThrow('ledger lock response lost');
 		expect(testClient.release).toHaveBeenCalledWith(
 			expect.objectContaining({
 				message: 'converge could not determine ledger lock acquisition',
@@ -3179,7 +3198,7 @@ describe('convergePg refusal boundary', () => {
 				indexes: [],
 			},
 		]);
-		await expect(convergePg(poolFor(), desired)).resolves.toEqual({
+		await expect(migratePgInternal(poolFor(), desired)).resolves.toEqual({
 			kind: 'applied',
 			applied: ['alter_column_nullable'],
 		});
@@ -3321,13 +3340,13 @@ describe('convergePg refusal boundary', () => {
 
 		let thrown: unknown;
 		try {
-			await convergePg(poolFor(testClient), emptyModel());
+			await migratePgInternal(poolFor(testClient), emptyModel());
 		} catch (error) {
 			thrown = error;
 		}
 
 		expect(thrown).toBeInstanceOf(Error);
-		expect(thrown).not.toBeInstanceOf(PgConvergeRefusalError);
+		expect(thrown).not.toBeInstanceOf(PgMigrateRefusalError);
 		expect((thrown as Error).message).toContain('Unsafe database type name');
 		expect(testClient.query).not.toHaveBeenCalledWith(
 			typeClassificationQuery,
@@ -3509,7 +3528,9 @@ describe('convergePg refusal boundary', () => {
 			],
 		});
 
-		await expect(convergePg(poolFor(), emptyModel())).rejects.toMatchObject({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel()),
+		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 		});
 		expect(mocks.execute).not.toHaveBeenCalled();
@@ -3531,7 +3552,9 @@ describe('convergePg refusal boundary', () => {
 				},
 			],
 		});
-		await expect(convergePg(poolFor(), emptyModel())).rejects.toMatchObject({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel()),
+		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 		});
 	});
@@ -3572,7 +3595,7 @@ describe('convergePg refusal boundary', () => {
 		mockManagedObjects();
 
 		await expect(
-			convergePg(poolFor(), modelWithTables([users, newTable])),
+			migratePgInternal(poolFor(), modelWithTables([users, newTable])),
 		).resolves.toMatchObject({ kind: 'applied' });
 		const executionInput = mocks.execute.mock.calls[0]?.[0] as {
 			readonly atomicCreationGroup?: readonly string[];
@@ -3626,7 +3649,7 @@ describe('convergePg refusal boundary', () => {
 		mockManagedObjects();
 
 		await expect(
-			convergePg(poolFor(), modelWithTables([users, newTable])),
+			migratePgInternal(poolFor(), modelWithTables([users, newTable])),
 		).resolves.toMatchObject({ kind: 'applied' });
 		const executionInput = mocks.execute.mock.calls[0]?.[0] as {
 			readonly atomicCreationGroup?: readonly string[];
@@ -3671,7 +3694,7 @@ describe('convergePg refusal boundary', () => {
 		mockManagedObjects();
 
 		await expect(
-			convergePg(poolFor(), modelWithTables([users, newTable]), {
+			migratePgInternal(poolFor(), modelWithTables([users, newTable]), {
 				fkAutoIndex: false,
 			}),
 		).rejects.toMatchObject({
@@ -3716,7 +3739,7 @@ describe('convergePg refusal boundary', () => {
 		mockManagedObjects();
 
 		await expect(
-			convergePg(poolFor(), modelWithTables([owners, users])),
+			migratePgInternal(poolFor(), modelWithTables([owners, users])),
 		).resolves.toMatchObject({ kind: 'applied' });
 		const executionInput = mocks.execute.mock.calls[0]?.[0] as {
 			readonly atomicCreationGroup?: readonly string[];
@@ -3771,7 +3794,10 @@ describe('convergePg refusal boundary', () => {
 		mockManagedObjects();
 
 		await expect(
-			convergePg(poolFor(clientWithIndexFacts(['idx_users_email'])), desired),
+			migratePgInternal(
+				poolFor(clientWithIndexFacts(['idx_users_email'])),
+				desired,
+			),
 		).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
 		const removal = mocks.execute.mock.calls[0]![0];
 		expect(removal.approval).toEqual({
@@ -3788,7 +3814,7 @@ describe('convergePg refusal boundary', () => {
 			],
 		});
 		await expect(
-			convergePg(poolFor(clientWithIndexFacts([])), desired),
+			migratePgInternal(poolFor(clientWithIndexFacts([])), desired),
 		).resolves.toEqual({ kind: 'applied', applied: ['add_column'] });
 		expect(mocks.execute.mock.calls[0]![0].approval).toBeUndefined();
 	});
@@ -3809,9 +3835,13 @@ describe('convergePg refusal boundary', () => {
 		mockManagedObjects();
 
 		await expect(
-			convergePg(poolFor(clientWithIndexFacts(['idx_users_email'])), desired, {
-				mode: 'check',
-			}),
+			migratePgInternal(
+				poolFor(clientWithIndexFacts(['idx_users_email'])),
+				desired,
+				{
+					mode: 'check',
+				},
+			),
 		).resolves.toMatchObject({
 			kind: 'would-apply',
 			steps: [
@@ -3837,7 +3867,7 @@ describe('convergePg refusal boundary', () => {
 				},
 			],
 		});
-		const refused = convergePg(poolFor(), emptyModel());
+		const refused = migratePgInternal(poolFor(), emptyModel());
 		await expect(refused).rejects.toMatchObject({
 			refusal: 'unmanaged-object',
 			changes: [
@@ -3863,13 +3893,13 @@ describe('convergePg refusal boundary', () => {
 		});
 		mocks.compare.mockResolvedValue({ changes: [externalDrop] });
 
-		await expect(convergePg(poolFor(), desired)).rejects.toMatchObject({
+		await expect(migratePgInternal(poolFor(), desired)).rejects.toMatchObject({
 			refusal: 'unmanaged-object',
 		});
 
 		mockManagedObjects();
 		await expect(
-			convergePg(poolFor(), desired, {
+			migratePgInternal(poolFor(), desired, {
 				externalIndexes: [{ table: 'users', name: 'idx_users_external' }],
 			}),
 		).resolves.toEqual({ kind: 'no-drift', applied: [] });
@@ -3895,7 +3925,7 @@ describe('convergePg refusal boundary', () => {
 		mockManagedObjects();
 
 		await expect(
-			convergePg(poolFor(), desired, {
+			migratePgInternal(poolFor(), desired, {
 				externalIndexes: [{ table: 'users', name: 'idx_users_external' }],
 			}),
 		).resolves.toEqual({ kind: 'applied', applied: ['add_column'] });
@@ -3921,7 +3951,7 @@ describe('convergePg refusal boundary', () => {
 		});
 
 		await expect(
-			convergePg(poolFor(), desired, {
+			migratePgInternal(poolFor(), desired, {
 				externalIndexes: [{ table: 'users', name: 'idx_users_external' }],
 			}),
 		).rejects.toMatchObject({
@@ -3950,7 +3980,7 @@ describe('convergePg refusal boundary', () => {
 			const pool = poolFor(testClient);
 
 			await expect(
-				convergePg(pool, desired, { externalIndexes }),
+				migratePgInternal(pool, desired, { externalIndexes }),
 			).rejects.toMatchObject({
 				refusal: 'invalid-options',
 				detail: expect.stringContaining('externalIndexes[0]'),
@@ -3975,7 +4005,7 @@ describe('convergePg refusal boundary', () => {
 		const pool = poolFor(testClient);
 
 		await expect(
-			convergePg(pool, desired, {
+			migratePgInternal(pool, desired, {
 				externalIndexes: [{ table: 'users', name: 'idx_shared' }],
 			}),
 		).rejects.toMatchObject({ refusal: 'invalid-options' });
@@ -3992,7 +4022,7 @@ describe('convergePg refusal boundary', () => {
 		const pool = poolFor(testClient);
 
 		await expect(
-			convergePg(pool, desired, {
+			migratePgInternal(pool, desired, {
 				externalIndexes: [
 					{ table: 'users', name: 'x' },
 					{ table: 'orders', name: 'x' },
@@ -4023,7 +4053,7 @@ describe('convergePg refusal boundary', () => {
 			const pool = poolFor(testClient);
 
 			await expect(
-				convergePg(pool, modelWithTable('users'), {
+				migratePgInternal(pool, modelWithTable('users'), {
 					externalIndexes: externalIndexes as never,
 				}),
 			).rejects.toMatchObject({ refusal: 'invalid-options' });
@@ -4038,7 +4068,7 @@ describe('convergePg refusal boundary', () => {
 		mockManagedObjects();
 
 		await expect(
-			convergePg(poolFor(), modelWithTable('users'), {
+			migratePgInternal(poolFor(), modelWithTable('users'), {
 				externalIndexes: [{ table: 'users', name: 'idx_users_absent' }],
 			}),
 		).resolves.toEqual({ kind: 'no-drift', applied: [] });
@@ -4058,7 +4088,7 @@ describe('convergePg refusal boundary', () => {
 		mockManagedObjects();
 
 		await expect(
-			convergePg(poolFor(), modelWithTable('userProfiles'), {
+			migratePgInternal(poolFor(), modelWithTable('userProfiles'), {
 				dbCasing: 'snake_case',
 				externalIndexes: [
 					{ table: 'userProfiles', name: 'idx_user_profiles_external' },
@@ -4073,7 +4103,7 @@ describe('convergePg refusal boundary', () => {
 		});
 
 		await expect(
-			convergePg(poolFor(), emptyModel(), { fkAutoIndex: false }),
+			migratePgInternal(poolFor(), emptyModel(), { fkAutoIndex: false }),
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail: expect.stringContaining(
@@ -4136,7 +4166,9 @@ describe('convergePg refusal boundary', () => {
 		});
 		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 
-		await expect(convergePg(poolFor(), emptyModel())).resolves.toMatchObject({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel()),
+		).resolves.toMatchObject({
 			kind: 'applied',
 		});
 	});
@@ -4164,7 +4196,9 @@ describe('convergePg refusal boundary', () => {
 
 			mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 
-			await expect(convergePg(poolFor(), emptyModel())).resolves.toMatchObject({
+			await expect(
+				migratePgInternal(poolFor(), emptyModel()),
+			).resolves.toMatchObject({
 				kind: 'applied',
 			});
 		},
@@ -4185,7 +4219,7 @@ describe('convergePg refusal boundary', () => {
 		});
 
 		await expect(
-			convergePg(poolFor(), emptyModel(), { fkAutoIndex: false }),
+			migratePgInternal(poolFor(), emptyModel(), { fkAutoIndex: false }),
 		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail: expect.stringContaining(
@@ -4200,7 +4234,9 @@ describe('convergePg refusal boundary', () => {
 		});
 		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 
-		await expect(convergePg(poolFor(), emptyModel())).resolves.toMatchObject({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel()),
+		).resolves.toMatchObject({
 			kind: 'applied',
 		});
 		expect(mocks.generate).toHaveBeenCalledWith(
@@ -4221,7 +4257,9 @@ describe('convergePg refusal boundary', () => {
 		});
 		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 
-		await expect(convergePg(poolFor(), emptyModel())).resolves.toMatchObject({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel()),
+		).resolves.toMatchObject({
 			kind: 'applied',
 		});
 		const plan = mocks.execute.mock.calls[0]?.[0] as {
@@ -4257,7 +4295,7 @@ describe('convergePg refusal boundary', () => {
 		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 
 		await expect(
-			convergePg(poolFor(), modelWithSequences(['orderNumber']), {
+			migratePgInternal(poolFor(), modelWithSequences(['orderNumber']), {
 				dbCasing: 'snake_case',
 			}),
 		).resolves.toMatchObject({ kind: 'applied' });
@@ -4276,7 +4314,7 @@ describe('convergePg refusal boundary', () => {
 			};
 
 			await expect(
-				convergePg(poolFor(), model, { dbCasing: 'snake_case' }),
+				migratePgInternal(poolFor(), model, { dbCasing: 'snake_case' }),
 			).rejects.toBeInstanceOf(SequenceNameMapKeyMismatchError);
 			expect(mocks.compare).not.toHaveBeenCalled();
 		},
@@ -4288,7 +4326,7 @@ describe('convergePg refusal boundary', () => {
 			sequences: new Map([['order_sequence', { name: 'actual_sequence' }]]),
 		};
 
-		await expect(convergePg(poolFor(), model)).rejects.toBeInstanceOf(
+		await expect(migratePgInternal(poolFor(), model)).rejects.toBeInstanceOf(
 			SequenceNameMapKeyMismatchError,
 		);
 		expect(mocks.compare).not.toHaveBeenCalled();
@@ -4309,7 +4347,7 @@ describe('convergePg refusal boundary', () => {
 			mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 
 			await expect(
-				convergePg(poolFor(), modelWithSequences([name]), { dbCasing }),
+				migratePgInternal(poolFor(), modelWithSequences([name]), { dbCasing }),
 			).resolves.toMatchObject({ kind: 'applied' });
 		},
 	);
@@ -4341,7 +4379,7 @@ describe('convergePg refusal boundary', () => {
 		);
 
 		await expect(
-			convergePg(poolFor(testClient), emptyModel()),
+			migratePgInternal(poolFor(testClient), emptyModel()),
 		).rejects.toMatchObject({
 			refusal: 'unsupported-server',
 			detail: expect.stringContaining('140000'),
@@ -4366,8 +4404,8 @@ describe('convergePg refusal boundary', () => {
 			catalogueIdentity: { value: { oid: '1' } },
 		});
 		await expect(
-			convergePg(poolFor(), model, { dbCasing: 'snake_case' }),
-		).rejects.toBeInstanceOf(PgConvergeRefusalError);
+			migratePgInternal(poolFor(), model, { dbCasing: 'snake_case' }),
+		).rejects.toBeInstanceOf(PgMigrateRefusalError);
 		expect(mocks.identity.mock.calls[0]?.[1]).toMatchObject({
 			name: 'user_profile',
 		});
@@ -4402,7 +4440,9 @@ describe('convergePg refusal boundary', () => {
 			},
 		});
 
-		await expect(convergePg(poolFor(), emptyModel())).rejects.toMatchObject({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel()),
+		).rejects.toMatchObject({
 			refusal: 'unmanaged-parent',
 		});
 		expect(mocks.chain).toHaveBeenCalledWith(
@@ -4422,7 +4462,7 @@ describe('convergePg refusal boundary', () => {
 	it('returns no-drift only after ownership inspection', async () => {
 		mocks.compare.mockResolvedValue({ changes: [] });
 		mocks.identity.mockResolvedValue(undefined);
-		await expect(convergePg(poolFor(), emptyModel())).resolves.toEqual({
+		await expect(migratePgInternal(poolFor(), emptyModel())).resolves.toEqual({
 			kind: 'no-drift',
 			applied: [],
 		});
@@ -4466,7 +4506,9 @@ describe('convergePg refusal boundary', () => {
 		mocks.compare.mockResolvedValue({ changes: [] });
 		mocks.identity.mockResolvedValue(undefined);
 
-		await expect(convergePg(poolFor(testClient), model)).rejects.toMatchObject({
+		await expect(
+			migratePgInternal(poolFor(testClient), model),
+		).rejects.toMatchObject({
 			refusal: 'concurrent-drift',
 			detail: expect.stringContaining('users'),
 		});
@@ -4489,7 +4531,7 @@ describe('convergePg refusal boundary', () => {
 		mocks.compare.mockResolvedValue({ changes: [] });
 		mocks.identity.mockResolvedValue(undefined);
 
-		await expect(convergePg(poolFor(), model)).rejects.toMatchObject({
+		await expect(migratePgInternal(poolFor(), model)).rejects.toMatchObject({
 			refusal: 'concurrent-drift',
 			detail: expect.stringContaining('missing_sequence'),
 		});
@@ -4552,7 +4594,7 @@ describe('convergePg refusal boundary', () => {
 		} as never);
 
 		await expect(
-			convergePg(poolFor(), model, { dbCasing: 'snake_case' }),
+			migratePgInternal(poolFor(), model, { dbCasing: 'snake_case' }),
 		).resolves.toEqual({ kind: 'no-drift', applied: [] });
 		expect(mocks.introspect).toHaveBeenCalledWith({
 			schema: 'public',
@@ -4569,7 +4611,7 @@ describe('convergePg refusal boundary', () => {
 			},
 		);
 
-		await expect(convergePg(poolFor(), emptyModel())).resolves.toEqual({
+		await expect(migratePgInternal(poolFor(), emptyModel())).resolves.toEqual({
 			kind: 'no-drift',
 			applied: [],
 		});
@@ -4602,7 +4644,7 @@ describe('convergePg refusal boundary', () => {
 			}),
 		);
 
-		await expect(convergePg(poolFor(), emptyModel())).resolves.toEqual({
+		await expect(migratePgInternal(poolFor(), emptyModel())).resolves.toEqual({
 			kind: 'applied',
 			applied: ['create_table', 'create_table', 'create_table'],
 		});
@@ -4690,7 +4732,9 @@ describe('convergePg refusal boundary', () => {
 		mocks.compare.mockResolvedValue({ changes });
 		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 
-		await expect(convergePg(poolFor(), emptyModel())).resolves.toMatchObject({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel()),
+		).resolves.toMatchObject({
 			kind: 'applied',
 		});
 		expect(mocks.execute.mock.calls[0]?.[0]).toMatchObject({
@@ -4787,7 +4831,7 @@ describe('convergePg refusal boundary', () => {
 		mocks.compare.mockResolvedValue({ changes });
 		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 
-		await expect(convergePg(poolFor(), emptyModel())).resolves.toEqual({
+		await expect(migratePgInternal(poolFor(), emptyModel())).resolves.toEqual({
 			kind: 'applied',
 			applied: [
 				'create_table',
@@ -4828,7 +4872,9 @@ describe('convergePg refusal boundary', () => {
 		});
 		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 
-		await expect(convergePg(poolFor(), emptyModel())).resolves.toMatchObject({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel()),
+		).resolves.toMatchObject({
 			kind: 'applied',
 		});
 	});
@@ -4845,7 +4891,9 @@ describe('convergePg refusal boundary', () => {
 		});
 		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 
-		await expect(convergePg(poolFor(), emptyModel())).resolves.toMatchObject({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel()),
+		).resolves.toMatchObject({
 			kind: 'applied',
 		});
 		const executionInput = mocks.execute.mock.calls[0]?.[0];
@@ -4903,7 +4951,9 @@ describe('convergePg refusal boundary', () => {
 				changes: freshForeignKeyChanges(['a', 'a'], options),
 			});
 
-			await expect(convergePg(poolFor(), emptyModel())).rejects.toMatchObject({
+			await expect(
+				migratePgInternal(poolFor(), emptyModel()),
+			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 			});
 			expect(mocks.execute).not.toHaveBeenCalled();
@@ -4932,7 +4982,9 @@ describe('convergePg refusal boundary', () => {
 			],
 		});
 
-		await expect(convergePg(poolFor(), emptyModel())).rejects.toMatchObject({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel()),
+		).rejects.toMatchObject({
 			refusal: 'unsupported-change',
 			detail: expect.stringContaining('users'),
 		});
@@ -4968,7 +5020,9 @@ describe('convergePg refusal boundary', () => {
 		});
 		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 
-		await expect(convergePg(poolFor(), emptyModel())).resolves.toMatchObject({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel()),
+		).resolves.toMatchObject({
 			kind: 'applied',
 		});
 	});
@@ -4995,7 +5049,7 @@ describe('convergePg refusal boundary', () => {
 			],
 		});
 
-		await expect(convergePg(poolFor(), emptyModel())).rejects.toThrow(
+		await expect(migratePgInternal(poolFor(), emptyModel())).rejects.toThrow(
 			'generator planning refuses add_check_constraint: missing typed check',
 		);
 		expect(mocks.execute).not.toHaveBeenCalled();
@@ -5082,7 +5136,9 @@ describe('convergePg refusal boundary', () => {
 			];
 			mocks.compare.mockResolvedValue({ changes });
 
-			await expect(convergePg(poolFor(), emptyModel())).rejects.toMatchObject({
+			await expect(
+				migratePgInternal(poolFor(), emptyModel()),
+			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				detail: expect.stringContaining('fk_child_table_parent_external_id'),
 			});
@@ -5159,7 +5215,9 @@ describe('convergePg refusal boundary', () => {
 		mocks.compare.mockResolvedValue({ changes });
 		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
 
-		await expect(convergePg(poolFor(), emptyModel())).resolves.toMatchObject({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel()),
+		).resolves.toMatchObject({
 			kind: 'applied',
 		});
 	});
@@ -5177,7 +5235,7 @@ describe('convergePg refusal boundary', () => {
 			notStartedStepKeys: ['converge:1'],
 		});
 
-		await expect(convergePg(poolFor(), emptyModel())).resolves.toEqual({
+		await expect(migratePgInternal(poolFor(), emptyModel())).resolves.toEqual({
 			kind: 'partially-applied',
 			detail: 'second step failed',
 			completedStepKeys: ['converge:0'],
@@ -5191,7 +5249,7 @@ describe('convergePg refusal boundary', () => {
 		mocks.unlock.mockResolvedValue(false);
 
 		await expect(
-			convergePg(poolFor(testClient), emptyModel()),
+			migratePgInternal(poolFor(testClient), emptyModel()),
 		).resolves.toEqual({ kind: 'no-drift', applied: [] });
 		expect(testClient.release).toHaveBeenCalledWith(
 			expect.objectContaining({
@@ -5213,7 +5271,7 @@ describe('convergePg refusal boundary', () => {
 		});
 
 		await expect(
-			convergePg(poolFor(testClient), emptyModel()),
+			migratePgInternal(poolFor(testClient), emptyModel()),
 		).resolves.toEqual({
 			kind: 'transport-ambiguous',
 			detail: 'terminal commit acknowledgement was lost',
@@ -5237,7 +5295,9 @@ describe('convergePg refusal boundary', () => {
 			detail: 'claim needs reconciliation',
 		});
 
-		await expect(convergePg(poolFor(), emptyModel())).rejects.toMatchObject({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel()),
+		).rejects.toMatchObject({
 			refusal: 'execution-refused',
 			detail: 'claim needs reconciliation',
 		});
@@ -5254,7 +5314,9 @@ describe('convergePg refusal boundary', () => {
 			detail: 'the executor detail',
 		});
 
-		await expect(convergePg(poolFor(), emptyModel())).rejects.toMatchObject({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel()),
+		).rejects.toMatchObject({
 			refusal: 'execution-refused',
 			detail: 'the executor detail',
 		});
@@ -5268,7 +5330,7 @@ describe('convergePg refusal boundary', () => {
 				stepFor(input),
 		);
 		await expect(
-			convergePg(poolFor(), modelWithSequences(['declared_sequence'])),
+			migratePgInternal(poolFor(), modelWithSequences(['declared_sequence'])),
 		).resolves.toMatchObject({
 			kind: 'applied',
 		});
@@ -5297,7 +5359,9 @@ describe('convergePg refusal boundary', () => {
 		};
 		mocks.compare.mockResolvedValue({ changes: [addColumn, createTable] });
 		mocks.createStep.mockImplementation(createPgGeneratedManagedStep);
-		await expect(convergePg(poolFor(), emptyModel())).resolves.toMatchObject({
+		await expect(
+			migratePgInternal(poolFor(), emptyModel()),
+		).resolves.toMatchObject({
 			kind: 'applied',
 		});
 		expect(mocks.execute.mock.calls[0]?.[0]).toMatchObject({
@@ -5328,7 +5392,7 @@ describe('convergePg refusal boundary', () => {
 		);
 		await rollbackPgOutcomeGroup(testClient);
 		mocks.compare.mockResolvedValue({ changes: [] });
-		await convergePg(poolFor(testClient), emptyModel());
+		await migratePgInternal(poolFor(testClient), emptyModel());
 		expect(mocks.unlock).not.toHaveBeenCalled();
 		expect(testClient.release).toHaveBeenCalledWith(
 			expect.objectContaining({ message: 'rollback rejected' }),

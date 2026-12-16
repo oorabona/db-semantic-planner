@@ -260,7 +260,7 @@ export interface SchemaExtras {
 	extensions?: string[];
 	/**
 	 * Sequences to create (CREATE SEQUENCE), or, with `adopt: true`, an existing standalone
-	 * sequence for `convergePg` to take into management. Key = sequence name
+	 * sequence for `migratePg` to take into management. Key = sequence name
 	 */
 	sequences?: Record<
 		string,

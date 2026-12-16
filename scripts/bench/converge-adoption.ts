@@ -6,7 +6,7 @@
  *
  * This is deliberately not part of a test suite. Cleanup drops each generated
  * target schema CASCADE, which removes its schema-scoped ledger home and all
- * ledger rows. convergePg stores schema ledgers in their target schemas, so it
+ * ledger rows. migratePg stores schema ledgers in their target schemas, so it
  * creates no benchmark-specific rows in the database-scoped dbsp_meta schema.
  */
 
@@ -14,7 +14,7 @@ import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import {
-	convergePg,
+	migratePg,
 	createPgPhysicalModel,
 	generateDDL,
 	type PgPhysicalModel,
@@ -240,7 +240,8 @@ async function timedConverge(
 ): Promise<TimedRun> {
 	await resetStatementStats(pool);
 	const startedAt = performance.now();
-	const result = await convergePg(pool, physical, {
+	const result = await migratePg(pool, { physical }, {
+		mode: 'apply',
 		...(caseName === 'fresh'
 			? { initialize: 'pristine' as const }
 			: caseName === 'adopt'
