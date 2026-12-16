@@ -19,6 +19,7 @@ import { generateRlsPhase } from '../ddl/phases/rls.js';
 import { generateSequencesPhase } from '../ddl/phases/sequences.js';
 import { generateTablesPhase } from '../ddl/phases/tables.js';
 import type { PhaseContext } from '../ddl/phases/types.js';
+import { allocatePgAutomaticIndexes } from '../physical-model/automatic-indexes.js';
 
 // ---------------------------------------------------------------------------
 // Minimal ModelIR factory
@@ -55,6 +56,11 @@ function makeCtx(overrides: Partial<PhaseContext> = {}): PhaseContext {
 		caps: undefined,
 		fkAutoIndex: true,
 		includeDropStatements: false,
+		automaticIndexes: allocatePgAutomaticIndexes({
+			enabled: overrides.fkAutoIndex ?? true,
+			desired: new Map(overrides.tables?.map((table) => [table.name, table])),
+			occupied: new Set(),
+		}),
 		...overrides,
 	};
 }

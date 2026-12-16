@@ -255,7 +255,13 @@ export async function planPgTransitionRun(
 			schema,
 		);
 		inventory = observedPgIndexes(current);
-		if (!inventory && physical.automaticIndexes.length > 0) {
+		if (
+			!inventory &&
+			physical.fkAutoIndex &&
+			[...physical.model.tables.values()].some((table) =>
+				table.foreignKeys.some((key) => key.columns.length === 1),
+			)
+		) {
 			inventory = await readPgIndexInventory(introspectionLease.client, schema);
 		}
 	} finally {

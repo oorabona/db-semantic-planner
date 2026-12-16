@@ -7884,6 +7884,36 @@ describe('convergePg', () => {
 				await dropSchema(target);
 			}
 		});
+
+		it('A12 a historically authored full lookup still reaches index removal admission', async () => {
+			const pool = await getTestPool();
+			const target = `${schema}_p01_authored`;
+			await createSchema(target);
+			try {
+				const authored = {
+					...children,
+					indexes: [{ name: 'idx_children_parent_id', columns: ['parent_id'] }],
+				};
+				const name = `${target}.idx_children_parent_id`;
+				await expect(
+					convergePg(pool, model([parents, authored]), {
+						schema: target,
+						initialize: 'pristine',
+					}),
+				).resolves.toMatchObject({ kind: 'applied' });
+				const read = () =>
+					pool.query('SELECT to_regclass($1)::oid::text AS oid', [name]);
+				await expect(read()).resolves.toMatchObject({
+					rows: [{ oid: expect.any(String) }],
+				});
+				await expect(
+					convergePg(pool, model([parents, children]), { schema: target }),
+				).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
+				await expect(read()).resolves.toMatchObject({ rows: [{ oid: null }] });
+			} finally {
+				await dropSchema(target);
+			}
+		});
 	});
 
 	it('plans no schema drift when introspection adds transport provenance', async () => {

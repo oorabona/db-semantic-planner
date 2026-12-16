@@ -679,6 +679,7 @@ export async function runGeneratorPlan(input: {
 			const incompatible = executableDiff.changes.find(
 				(change) =>
 					change.kind === 'alter_enum_add_value' ||
+					change.kind === 'readdress_table' ||
 					(!fresh.has(change.table) &&
 						((change.kind === 'alter_column_nullable' &&
 							change.meta?.nullable === false) ||
@@ -782,7 +783,7 @@ export async function runGeneratorPlan(input: {
 							{
 								includeDestructive: true,
 								schemaName: schema,
-								fkAutoIndex: diff.physical.fkAutoIndex,
+								fkAutoIndex: physical.fkAutoIndex,
 								separateIndexReplacementSteps: true,
 							},
 						),

@@ -549,6 +549,13 @@ function changesAppliedByUp(
 			options?.fkAutoIndex !== false ||
 			change.meta?.automaticForeignKeyIndex !== true,
 	);
+	const implicitRemoval = supportedChanges.find(
+		(change) => typeof change.meta?.lookupDependentColumnRemoval === 'string',
+	);
+	if (implicitRemoval)
+		throw new Error(
+			`Cannot drop column ${escapeDiagnosticText(implicitRemoval.column!)} while replacing index ${escapeDiagnosticText(implicitRemoval.meta!.lookupDependentColumnRemoval as string)}; apply the index change first`,
+		);
 	const conflict = supportedChanges.find(
 		(change) => change.meta?.indexNameInUse === true,
 	);

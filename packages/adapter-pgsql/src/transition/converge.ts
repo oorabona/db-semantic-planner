@@ -2895,6 +2895,15 @@ export async function convergePgPhysical(
 			...(ownershipMask === undefined ? {} : { ownership: ownershipMask }),
 		});
 		const diff = compared;
+		const implicitRemoval = diff.changes.find(
+			(change) => typeof change.meta?.lookupDependentColumnRemoval === 'string',
+		);
+		if (implicitRemoval)
+			throw refusal(
+				'unsupported-change',
+				[implicitRemoval],
+				'converge refuses a column removal while replacing an index that depends on the column',
+			);
 		const adoptionSteps: NormalizedManagedStep[] = [];
 		for (const table of model.tables.values()) {
 			const physicalName = table.name;

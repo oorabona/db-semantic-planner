@@ -21,12 +21,14 @@ export interface PgIndexFact {
 	readonly tablespace: string;
 	readonly automatic: boolean;
 	readonly restorable: boolean;
+	readonly dependencyColumns: readonly string[];
 }
 
 export interface PgIndexInventory {
 	readonly schema: string;
 	readonly names: ReadonlySet<string>;
 	readonly indexes: ReadonlyMap<string, PgIndexFact>;
+	readonly partitionLookupKeys: ReadonlySet<string>;
 }
 
 export const pgIndexInventory = Symbol('PostgreSQL index inventory');
@@ -289,4 +291,25 @@ export function applyPgAutomaticIndexProjection(
 			}),
 		);
 	}
+}
+
+export function withPgAutomaticIndexEntries(
+	model: ModelIR,
+	indexes: readonly PgAutomaticIndex[],
+): ModelIR {
+	if (indexes.length === 0) return model;
+	const tables = new Map(model.tables);
+	for (const { table: name, index } of indexes) {
+		const table = tables.get(name)!;
+		tables.set(name, { ...table, indexes: [...table.indexes, index] });
+	}
+	return {
+		...model,
+		tables,
+		getTable: (name) => tables.get(name),
+		getRelation: (name) => model.getRelation(name),
+		getRelationsFrom: (name) => model.getRelationsFrom(name),
+		getRelationsTo: (name) => model.getRelationsTo(name),
+		isAmbiguous: (source, target) => model.isAmbiguous(source, target),
+	};
 }

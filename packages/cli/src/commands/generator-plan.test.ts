@@ -16,13 +16,13 @@ vi.mock('@dbsp/adapter-pgsql', async (importOriginal) => ({
 	...(await importOriginal<typeof import('@dbsp/adapter-pgsql')>()),
 	comparePgDatabaseSchema: generator.comparePgDatabaseSchema,
 	createPgAdapter: generator.createPgAdapter,
-	generateMigrationSQL: generator.generateMigrationSQL,
 	readPgCatalogueIdentity: generator.readPgCatalogueIdentity,
 }));
 
 vi.mock('@dbsp/adapter-pgsql/internal', async (importOriginal) => ({
 	...(await importOriginal<typeof import('@dbsp/adapter-pgsql/internal')>()),
 	comparePgDeclaredAdoptionSchema: generator.comparePgDeclaredAdoptionSchema,
+	generateMigrationSQL: generator.generateMigrationSQL,
 }));
 
 vi.mock('../utils/db-utils.js', () => ({

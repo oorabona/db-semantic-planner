@@ -46,6 +46,7 @@ import {
 } from '../physical-model/automatic-indexes.js';
 import {
 	createPgPhysicalModel,
+	logicalIndexSources,
 	type PgPhysicalModel,
 	pgForeignKeyName,
 	pgPrimaryKeyName,
@@ -344,8 +345,9 @@ export function compareSchemata(
 		}
 	}
 	const namespace = options?.observedIndexInventory ?? observedPgIndexes(db);
+	const logicalSources = logicalIndexSources(options?.physicalIndexModel);
 	const automaticByTable = groupFacts(
-		resolvePgAutomaticIndexes(schema, db, options),
+		resolvePgAutomaticIndexes(schema, db, options, logicalSources),
 		(index) => index.table,
 	);
 	const schemaTables = new Map(schema.tables);
@@ -590,6 +592,7 @@ export function compareSchemata(
 			options?.tolerateAdoptedLookups?.has(name) ?? false,
 			options?.withdrawnIndexNames,
 			options?.managedIndexNames,
+			logicalSources.get(name),
 		);
 		if (supportsCheckConstraints) {
 			compareCheckConstraints(schemaTable, dbTable, changes);
@@ -626,10 +629,8 @@ export function compareSchemata(
 		...change,
 		destructive: change.destructive,
 	}));
-	const annotatedChanges = annotateReferencedKeyRemovals(
-		classifiedChanges,
-		db,
-		options?.schema,
+	const annotatedChanges = annotateLookupDependentColumnRemovals(
+		annotateReferencedKeyRemovals(classifiedChanges, db, options?.schema),
 	);
 	return {
 		changes: annotatePartialIndexNameConflicts(annotatedChanges, dbTables),
@@ -637,6 +638,36 @@ export function compareSchemata(
 		summary: buildSummary(annotatedChanges),
 		matches: { foreignKeys: fkMatches, indexes: indexMatches },
 	};
+}
+
+function annotateLookupDependentColumnRemovals(
+	changes: readonly SchemaChange[],
+): readonly SchemaChange[] {
+	const dependsOn = new Map<string, string>();
+	for (const change of changes) {
+		if (
+			change.kind !== 'drop_index' ||
+			change.meta?.lookupReplacement === undefined
+		)
+			continue;
+		const observed = change.meta.observedIndex as PgIndexFact | undefined;
+		if (!observed) continue;
+		for (const column of observed.dependencyColumns)
+			dependsOn.set(pgIndexAddressKey(observed.table, column), observed.name);
+	}
+	return changes.map((change) => {
+		if (change.kind !== 'drop_column' || change.column === undefined)
+			return change;
+		const lookup = dependsOn.get(
+			pgIndexAddressKey(change.table, change.column),
+		);
+		return lookup === undefined
+			? change
+			: {
+					...change,
+					meta: { ...change.meta, lookupDependentColumnRemoval: lookup },
+				};
+	});
 }
 
 export function partialIndexAdditionNames(
@@ -694,7 +725,11 @@ export function annotatePartialIndexNameConflicts(
 			const index = indexForChange(change);
 			if (index) {
 				const name = indexReplacementKey(change.table, index);
-				if (!liveNames.get(name)?.blocksDropIndex) releases.set(name, change);
+				if (
+					!liveNames.get(name)?.blocksDropIndex &&
+					change.meta?.protectsAutomaticIndexAddress !== true
+				)
+					releases.set(name, change);
 			}
 		} else if (change.kind === 'drop_primary_key') {
 			const name =
@@ -1541,6 +1576,7 @@ function compareIndexes(
 	tolerateLookup: boolean,
 	withdrawn: ReadonlySet<string> | undefined,
 	managed: ReadonlySet<string> | undefined,
+	logical: TableIR | undefined,
 ): void {
 	const retained = new Set(
 		automatic.filter((item) => item.retained).map((item) => item.index.name),
@@ -1550,6 +1586,25 @@ function compareIndexes(
 			fk.columns.length === 1 ? fk.columns : [],
 		),
 	);
+	const logicalColumns = new Map(
+		schema.foreignKeys.flatMap((fk, ordinal) => {
+			const [column] = fk.columns;
+			const [authored] = logical?.foreignKeys[ordinal]?.columns ?? [];
+			return fk.columns.length === 1 &&
+				column !== undefined &&
+				authored !== undefined
+				? [[column, authored] as const]
+				: [];
+		}),
+	);
+	const automaticName = (column: string, name: string) =>
+		isPgAutomaticIndexName(schema.name, column, name) ||
+		(logical !== undefined &&
+			isPgAutomaticIndexName(
+				logical.name,
+				logicalColumns.get(column) ?? column,
+				name,
+			));
 	const unmatchedDbIndexes = db.indexes.map((index) => ({
 		index,
 		matched: index.name !== undefined && retained.has(index.name),
@@ -1654,14 +1709,18 @@ function compareIndexes(
 			continue;
 		const fact =
 			idx.name === undefined ? undefined : namespace?.indexes.get(idx.name);
-		const column = [...fkColumns].find(
-			(candidate) =>
-				(idx.columns.length === 1 &&
-					idx.columns[0] === candidate &&
-					idx.unique !== true) ||
-				(idx.name !== undefined &&
-					isPgAutomaticIndexName(schema.name, candidate, idx.name)),
-		);
+		const key = idx.columns[0];
+		const keyLookup =
+			idx.columns.length === 1 &&
+			key !== undefined &&
+			fkColumns.has(key) &&
+			idx.unique !== true;
+		const column = keyLookup
+			? key
+			: [...fkColumns].find(
+					(candidate) =>
+						idx.name !== undefined && automaticName(candidate, idx.name),
+				);
 		if (
 			tolerateLookup &&
 			column !== undefined &&
@@ -1737,7 +1796,11 @@ function compareIndexes(
 				createAutomaticIndexChange(
 					item,
 					namespace?.schema,
-					db.partition !== undefined,
+					db.partition !== undefined &&
+						(!namespace ||
+							namespace.partitionLookupKeys.has(
+								pgIndexAddressKey(item.table, item.column),
+							)),
 				),
 			);
 	}
@@ -1754,6 +1817,16 @@ function compareIndexes(
 					? {}
 					: {
 							protectedIndexRemoval: true,
+							...(drop.index.name !== undefined &&
+							drop.index.columns[0] === drop.lookupColumn &&
+							automaticName(drop.lookupColumn, drop.index.name) &&
+							!withdrawn?.has(
+								pgIndexAddressKey(schema.name, drop.index.name),
+							) &&
+							isPlainFkLookup(drop.index, drop.lookupColumn) &&
+							(!namespace || drop.observed?.automatic === true)
+								? { protectsAutomaticIndexAddress: true }
+								: {}),
 							...(drop.observed === undefined
 								? {}
 								: { observedIndex: drop.observed }),

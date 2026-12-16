@@ -321,11 +321,6 @@ function applyOwnedColumnTypeMask(
 	}
 }
 
-/**
- * PostgreSQL-aware comparison used to admit a declared table adoption. A
- * claimed session remains pinned by constructing a borrowed, transaction-aware
- * adapter from that exact executor.
- */
 async function lookupIndexHistory(
 	executor: PgAdoptionComparisonExecutor,
 	schema: string,
@@ -341,15 +336,24 @@ async function lookupIndexHistory(
 	);
 	if (present.rows[0]?.present !== true) return { managed, authored };
 	const history = await executor.query(
-		`SELECT address_parent ->> 'name' AS table_name, address_name AS index_name,
-		        bool_or(event_kind = 'adopt-intent' OR
-		                declared #> '{declaration,automaticForeignKeyIndex}' IS DISTINCT FROM 'true'::jsonb) AS authored
-		 FROM ${ledger}
-		 WHERE address_engine = 'postgresql' AND address_database = pg_catalog.current_database()
-		   AND address_schema = $1 AND address_kind = 'index'
-		   AND address_parent ->> 'name' = ANY($2::text[])
-		   AND event_kind IN ('intent', 'adopt-intent')
-		 GROUP BY address_parent ->> 'name', address_name`,
+		`SELECT claim.address_parent ->> 'name' AS table_name, claim.address_name AS index_name,
+		        bool_or(claim.event_kind = 'adopt-intent' OR
+		                claim.declared #> '{declaration,automaticForeignKeyIndex}' IS DISTINCT FROM 'true'::jsonb) AS authored
+		 FROM ${ledger} claim
+		 JOIN ${ledger} recorded ON recorded.root_claim_id = claim.event_id
+		   AND recorded.address_kind = 'index' AND recorded.address_name = claim.address_name
+		   AND recorded.address_parent = claim.address_parent
+		   AND recorded.event_kind IN ('observed', 'adopt', 'resolved')
+		 JOIN pg_catalog.pg_namespace ns ON ns.nspname = claim.address_schema
+		 JOIN pg_catalog.pg_class i ON i.relnamespace = ns.oid AND i.relname = claim.address_name
+		   AND i.oid::text = recorded.catalogue_identity #>> '{value,oid}'
+		 JOIN pg_catalog.pg_index ix ON ix.indexrelid = i.oid
+		 JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid AND t.relname = claim.address_parent ->> 'name'
+		 WHERE claim.address_engine = 'postgresql' AND claim.address_database = pg_catalog.current_database()
+		   AND claim.address_schema = $1 AND claim.address_kind = 'index'
+		   AND claim.address_parent ->> 'name' = ANY($2::text[])
+		   AND claim.event_kind IN ('intent', 'adopt-intent')
+		 GROUP BY claim.address_parent ->> 'name', claim.address_name`,
 		[schema, tables],
 	);
 	for (const row of history.rows) {
@@ -363,6 +367,10 @@ async function lookupIndexHistory(
 	return { managed, authored };
 }
 
+/**
+ * PostgreSQL-aware comparison for declared adoption. A borrowed adapter keeps
+ * the comparison on the executor holding the adoption locks.
+ */
 export async function comparePgDeclaredAdoptionSchema(
 	input: ComparePgDeclaredAdoptionSchemaInput,
 ): Promise<SchemaDiff> {
@@ -408,10 +416,10 @@ export async function comparePgDeclaredAdoptionSchema(
 	const history = await lookupIndexHistory(
 		input.executor,
 		input.schema,
-		[...tolerateAdoptedLookups].filter((table) =>
-			desired.tables
-				.get(table)
-				?.foreignKeys.some((fk) => fk.columns.length === 1),
+		[...desired.tables.values()].flatMap((table) =>
+			table.foreignKeys.some((fk) => fk.columns.length === 1)
+				? [table.name]
+				: [],
 		),
 	);
 	const declaredSequences = new Set(desired.sequences?.keys() ?? []);
@@ -1366,7 +1374,8 @@ function hasEmittedPredicateBearingCreateIndex(
 		changes: diff.changes.filter(
 			(change) =>
 				change.meta?.protectedIndexRemoval !== true &&
-				change.meta?.unsafePartitionIndexCreation !== true,
+				change.meta?.unsafePartitionIndexCreation !== true &&
+				change.meta?.lookupDependentColumnRemoval === undefined,
 		),
 	};
 	return [

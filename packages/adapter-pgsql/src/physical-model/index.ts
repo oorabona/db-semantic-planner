@@ -120,11 +120,14 @@ export class PgPhysicalModelInputError extends Error {
 	}
 }
 
+const physicalIndexInputs = Symbol('PostgreSQL index allocation inputs');
+
 export interface PgPhysicalModel {
 	readonly mode: 'logical' | 'physical';
 	readonly schema: string;
 	readonly fkAutoIndex: boolean;
 	readonly automaticIndexes: readonly PgAutomaticIndex[];
+	readonly [physicalIndexInputs]?: ReadonlyMap<string, TableIR>;
 	readonly model: ModelIR;
 	readonly inventory: PhysicalNameInventory;
 	readonly claims: readonly PgPhysicalNameClaim[];
@@ -140,9 +143,11 @@ export function resolvePgAutomaticIndexes(
 		readonly withdrawnIndexNames?: ReadonlySet<string>;
 		readonly skipExistingFkIndexCreates?: boolean;
 	},
+	authored = logicalIndexSources(options?.physicalIndexModel),
 ): readonly PgAutomaticIndex[] {
 	const physical = options?.physicalIndexModel;
-	const tables = physical?.model.tables ?? desired.tables;
+	const tables =
+		physical?.[physicalIndexInputs] ?? physical?.model.tables ?? desired.tables;
 	if (
 		physical?.fkAutoIndex === false ||
 		![...tables.values()].some((table) =>
@@ -171,40 +176,19 @@ export function resolvePgAutomaticIndexes(
 			)
 			.map((claim) => claim.physicalName),
 	);
-	const authored = new Map<string, TableIR>();
-	const logicalTables = new Map<string, string>();
-	const logicalColumns = new Map<string, Map<string, string>>();
-	for (const { logical, physical: name } of physical?.inventory.entries ?? []) {
-		if (logical.kind === 'table') logicalTables.set(name, logical.name);
-		if (logical.kind === 'column') {
-			const columns =
-				logicalColumns.get(logical.table) ?? new Map<string, string>();
-			columns.set(name, logical.name);
-			logicalColumns.set(logical.table, columns);
-		}
-	}
 	for (const table of tables.values()) {
-		const logicalName = logicalTables.get(table.name);
-		if (logicalName) {
-			const columns = logicalColumns.get(logicalName);
-			authored.set(table.name, {
-				...table,
-				name: logicalName,
-				foreignKeys: table.foreignKeys.map((fk) => ({
-					...fk,
-					columns: fk.columns.map((column) => columns?.get(column) ?? column),
-				})),
-			});
-		}
 		names.add(table.name);
 		if (table.primaryKey !== undefined)
 			names.add(table.primaryKeyName ?? pgPrimaryKeyName(table.name));
-		for (const col of table.columns)
+		for (const col of table.columns) {
 			if (col.unique)
 				names.add(
 					col.uniqueConstraintName ??
 						pgUniqueConstraintName(table.name, col.name),
 				);
+			if (col.autoIncrement || col.identity)
+				names.add(makeObjectName(table.name, col.name, 'seq'));
+		}
 		for (const index of table.indexes)
 			names.add(
 				index.name ??
@@ -228,6 +212,35 @@ export function resolvePgAutomaticIndexes(
 			? {}
 			: { skipExistingCreates: options.skipExistingFkIndexCreates }),
 	});
+}
+
+export function logicalIndexSources(physical: PgPhysicalModel | undefined) {
+	const logicalTables = new Map<string, string>();
+	const logicalColumns = new Map<string, Map<string, string>>();
+	for (const { logical, physical: name } of physical?.inventory.entries ?? []) {
+		if (logical.kind === 'table') logicalTables.set(name, logical.name);
+		if (logical.kind === 'column') {
+			const columns =
+				logicalColumns.get(logical.table) ?? new Map<string, string>();
+			columns.set(name, logical.name);
+			logicalColumns.set(logical.table, columns);
+		}
+	}
+	const authored = new Map<string, TableIR>();
+	for (const table of physical?.model.tables.values() ?? []) {
+		const name = logicalTables.get(table.name);
+		if (name === undefined) continue;
+		const columns = logicalColumns.get(name);
+		authored.set(table.name, {
+			...table,
+			name,
+			foreignKeys: table.foreignKeys.map((fk) => ({
+				...fk,
+				columns: fk.columns.map((column) => columns?.get(column) ?? column),
+			})),
+		});
+	}
+	return authored;
 }
 
 /** The only PostgreSQL templates for dbsp-selected constraint names. */
@@ -632,6 +645,7 @@ export function createPgPhysicalModel(
 		);
 	}
 
+	const indexInputTables = readOnlyMap(new Map(tables));
 	const observed = observedPgIndexes(input.model);
 	const automaticIndexes =
 		observed === undefined
@@ -699,6 +713,7 @@ export function createPgPhysicalModel(
 		schema: input.schema,
 		fkAutoIndex,
 		automaticIndexes: Object.freeze(automaticIndexes),
+		[physicalIndexInputs]: indexInputTables,
 		model: copiedModel,
 		inventory,
 		claims: Object.freeze(claims.values),

@@ -194,6 +194,52 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			return rows[0]!.oid;
 		}
 
+		it('keeps the automatic lookup when comparing equivalent physical snapshots', () => {
+			const physical = desired(childrenWithFk);
+			const rehydrated = createPgPhysicalModel({
+				mode: 'physical',
+				schema: SCHEMA,
+				model: model([...physical.model.tables.values()]),
+			});
+			expect(comparePhysicalSchemata(physical, physical).changes).toEqual([]);
+			expect(comparePhysicalSchemata(physical, rehydrated).changes).toEqual([]);
+		});
+
+		it('reserves the backing sequence name in an ordinary raw migration', async () => {
+			const sequenceOwner = table(
+				'idx_parent',
+				[column('id', 'integer', { autoIncrement: true })],
+				{ primaryKey: 'id' },
+			);
+			const lookupOwner = table('parent', [column('id_seq', 'integer')], {
+				foreignKeys: [
+					{
+						columns: ['id_seq'],
+						references: { table: 'idx_parent', columns: ['id'] },
+					},
+				],
+			});
+			const diff = compareSchemata(
+				model([sequenceOwner, lookupOwner]),
+				model([]),
+			);
+			const up = generateMigrationSQL(diff, { schemaName: SCHEMA });
+			expect(up).toContain(
+				`CREATE INDEX "idx_parent_id_seq_fk" ON ${qualified('parent')} ("id_seq");`,
+			);
+			await execute(up);
+			const pool = await getTestPool();
+			await expect(
+				pool.query('SELECT pg_get_serial_sequence($1, $2) AS sequence', [
+					qualified('idx_parent'),
+					'id',
+				]),
+			).resolves.toMatchObject({
+				rows: [{ sequence: `${SCHEMA}.idx_parent_id_seq` }],
+			});
+			expect(await indexOid('idx_parent_id_seq_fk')).not.toBeNull();
+		});
+
 		it('A1 drops only the surplus declared-shaped index and keeps the automatic OID (#1382)', async () => {
 			const physical = desired(childrenWithFk);
 			await execute(generatePhysicalDDL(physical));
@@ -386,27 +432,102 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			);
 		});
 
+		it('keeps the canonical OID when fresh allocation would project a suffix onto that table', async () => {
+			const referencing = (name: string, key: string) =>
+				table(name, [column(key, 'integer')], {
+					foreignKeys: [
+						{
+							columns: [key],
+							references: { table: 'parents', columns: ['id'] },
+						},
+					],
+				});
+			const original = referencing('order_items', 'parent_id');
+			const newTable = referencing('order', 'items_parent_id');
+			const physical = (...tables: TableIR[]) =>
+				createPgPhysicalModel({
+					mode: 'logical',
+					schema: SCHEMA,
+					model: model([parents, ...tables]),
+				});
+			await execute(generatePhysicalDDL(physical(original)));
+			await execute([
+				`CREATE INDEX "idx_order_items_parent_id_fk" ON ${qualified('order_items')} ("parent_id");`,
+			]);
+			const oid = await indexOid('idx_order_items_parent_id');
+			expect(oid).not.toBeNull();
+			const requested = physical(newTable, original);
+			const up = generatePhysicalMigrationSQL(
+				await comparePhysicalDatabase(adapter, requested),
+			);
+			expect(up).toContain(
+				`DROP INDEX IF EXISTS ${qualified('idx_order_items_parent_id_fk')};`,
+			);
+			expect(up).toContain(
+				`CREATE INDEX "idx_order_items_parent_id_fk1" ON ${qualified('order')} ("items_parent_id");`,
+			);
+			await execute(up);
+			expect(await indexOid('idx_order_items_parent_id')).toBe(oid);
+			expect(
+				(await comparePhysicalDatabase(adapter, requested)).changes,
+			).toEqual([]);
+		});
+
 		it('R4 refuses to attach a pre-existing partition index to a new automatic parent', async () => {
 			await execute([
 				`CREATE TABLE ${qualified('parents')} (id integer PRIMARY KEY);`,
 				`CREATE TABLE ${qualified('children')} (id integer, parent_id integer REFERENCES ${qualified('parents')}(id)) PARTITION BY RANGE (id);`,
+			]);
+			const snapshot = async () => {
+				const current = await adapter.introspect({ schema: SCHEMA });
+				return createPgPhysicalModel({
+					mode: 'physical',
+					schema: SCHEMA,
+					model: model([...current.tables.values()]),
+				});
+			};
+			const empty = await comparePhysicalDatabase(adapter, await snapshot());
+			await execute(generatePhysicalMigrationSQL(empty));
+			expect(await indexOid(lookupName)).not.toBeNull();
+			await execute(generatePhysicalDownSQL(empty));
+			expect(await indexOid(lookupName)).toBeNull();
+			await execute([
 				`CREATE TABLE ${qualified('children_first')} PARTITION OF ${qualified('children')} FOR VALUES FROM (0) TO (100);`,
 				`CREATE INDEX "existing_child_lookup" ON ${qualified('children_first')} ("parent_id");`,
 			]);
 			const oid = await indexOid('existing_child_lookup');
 			expect(oid).not.toBeNull();
-			const current = await adapter.introspect({ schema: SCHEMA });
-			const physical = createPgPhysicalModel({
-				mode: 'physical',
-				schema: SCHEMA,
-				model: model([...current.tables.values()]),
-			});
-			const diff = await comparePhysicalDatabase(adapter, physical);
+			const diff = await comparePhysicalDatabase(adapter, await snapshot());
 			expect(() => generatePhysicalMigrationSQL(diff)).toThrow(
 				'existing partitioned table children',
 			);
 			expect(await indexOid('existing_child_lookup')).toBe(oid);
 			expect(await indexOid(lookupName)).toBeNull();
+		});
+
+		it('R6 refuses a column removal that could implicitly remove a lookup before its replacement', async () => {
+			await execute([
+				...generatePhysicalDDL(desired(childrenWithFk, false)),
+				`ALTER TABLE ${qualified('children')} ADD COLUMN hidden integer;`,
+				`CREATE INDEX by_parent ON ${qualified('children')} (parent_id) WHERE hidden IS NOT NULL;`,
+			]);
+			const before = await indexOid('by_parent');
+			expect(before).not.toBeNull();
+			const diff = await comparePhysicalDatabase(
+				adapter,
+				desired(childrenWithFk),
+			);
+			expect(() => generatePhysicalMigrationSQL(diff)).toThrow(
+				'Cannot drop column hidden while replacing index by_parent',
+			);
+			expect(() => generatePhysicalDownSQL(diff)).toThrow(
+				'Cannot drop column hidden while replacing index by_parent',
+			);
+			await execute(
+				generatePhysicalMigrationSQL(diff, { includeDestructive: false }),
+			);
+			expect(await indexOid('by_parent')).toBe(before);
+			expect(await indexOid(lookupName)).not.toBeNull();
 		});
 
 		it('R3 rejects a same-address partial lookup as the automatic index', async () => {

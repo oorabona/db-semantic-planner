@@ -1,6 +1,7 @@
 /** Public physical-model DDL facade.  The rendering engines remain ModelIR-only. */
 
 import type { PgAdapter } from '../pgsql-adapter.js';
+import { withPgAutomaticIndexEntries } from '../physical-model/automatic-indexes.js';
 import type { PgPhysicalModel } from '../physical-model/index.js';
 import { declaredSequenceNamesFromInventory } from '../sequence-name.js';
 import {
@@ -111,14 +112,18 @@ export function compareSchemata(
 			database.schema,
 		);
 	return stamp(
-		compareSchemataForModel(desired.model, database.model, {
-			...options,
-			schema: desired.schema,
-			physicalIndexModel: desired,
-			declaredSequenceNames: declaredSequenceNamesFromInventory(
-				desired.inventory,
-			),
-		}),
+		compareSchemataForModel(
+			desired.model,
+			withPgAutomaticIndexEntries(database.model, database.automaticIndexes),
+			{
+				...options,
+				schema: desired.schema,
+				physicalIndexModel: desired,
+				declaredSequenceNames: declaredSequenceNamesFromInventory(
+					desired.inventory,
+				),
+			},
+		),
 		desired,
 	);
 }
