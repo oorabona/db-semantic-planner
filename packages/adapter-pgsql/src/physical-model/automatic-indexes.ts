@@ -1,0 +1,292 @@
+import type { IndexIR, ModelIR, TableIR } from '@dbsp/types';
+import { shouldEmitAutoFkIndex } from '../ddl/fk-index-coverage.js';
+
+export interface PgAutomaticIndex {
+	readonly table: string;
+	readonly column: string;
+	readonly foreignKey: number;
+	readonly logicalName: string;
+	readonly index: IndexIR & { readonly name: string };
+	readonly retained: boolean;
+}
+
+export interface PgIndexFact {
+	readonly schema: string;
+	readonly table: string;
+	readonly name: string;
+	readonly oid: string;
+	readonly tableOid: string;
+	readonly definition: string;
+	readonly keyColumn: string | null;
+	readonly tablespace: string;
+	readonly automatic: boolean;
+	readonly restorable: boolean;
+}
+
+export interface PgIndexInventory {
+	readonly schema: string;
+	readonly names: ReadonlySet<string>;
+	readonly indexes: ReadonlyMap<string, PgIndexFact>;
+}
+
+export const pgIndexInventory = Symbol('PostgreSQL index inventory');
+
+export function pgIndexAddressKey(table: string, name: string): string {
+	return JSON.stringify([table, name]);
+}
+
+export function observedPgIndexes(
+	model: ModelIR,
+): PgIndexInventory | undefined {
+	return (model as ModelIR & { [pgIndexInventory]?: PgIndexInventory })[
+		pgIndexInventory
+	];
+}
+
+export function truncatePgIdentifier(value: string, maximum = 63): string {
+	let bytes = 0;
+	let result = '';
+	for (const character of value) {
+		bytes += Buffer.byteLength(character);
+		if (bytes > maximum) break;
+		result += character;
+	}
+	return result;
+}
+
+function stem(table: string, column: string): string {
+	return `idx_${table}_${column}`;
+}
+
+function suffix(ordinal: number): string {
+	return ordinal < 0 ? '' : `_fk${ordinal || ''}`;
+}
+
+function spelledName(base: string, ending: string): string {
+	return truncatePgIdentifier(base, 63 - ending.length) + ending;
+}
+
+function nameOrdinal(base: string, name: string): number | undefined {
+	if (name === spelledName(base, '')) return -1;
+	const ending = /_fk(?:[1-9][0-9]*)?$/.exec(name)?.[0];
+	if (ending === undefined || name !== spelledName(base, ending)) return;
+	const ordinal = Number(ending.slice(3));
+	return Number.isSafeInteger(ordinal) ? ordinal : undefined;
+}
+
+export function isPgAutomaticIndexName(
+	table: string,
+	column: string,
+	name: string,
+): boolean {
+	return nameOrdinal(stem(table, column), name) !== undefined;
+}
+
+export function isPlainFkLookup(index: IndexIR, column: string): boolean {
+	return (
+		index.columns.length === 1 &&
+		index.columns[0] === column &&
+		index.unique !== true &&
+		index.valid !== false &&
+		index.ready !== false &&
+		(index.method === undefined || index.method === 'btree') &&
+		index.where === undefined &&
+		!index.expressions?.length &&
+		!index.include?.length &&
+		Object.keys(index.opclass ?? {}).length === 0 &&
+		Object.keys(index.with ?? {}).length === 0
+	);
+}
+
+interface AutomaticIndexRequest {
+	readonly table: TableIR;
+	readonly position: number;
+	readonly column: string;
+	readonly physicalStem: string;
+	readonly logicalStem: string;
+	readonly carried: string | undefined;
+}
+
+export interface PgAutomaticIndexOptions {
+	readonly enabled: boolean;
+	readonly desired: ReadonlyMap<string, TableIR>;
+	readonly authored?: ReadonlyMap<string, TableIR>;
+	readonly occupied: ReadonlySet<string>;
+	readonly observed?: ReadonlyMap<string, TableIR>;
+	readonly facts?: PgIndexInventory;
+	readonly withdrawn?: ReadonlySet<string>;
+	readonly skipExistingCreates?: boolean;
+}
+
+export function allocatePgAutomaticIndexes(
+	options: PgAutomaticIndexOptions,
+): readonly PgAutomaticIndex[] {
+	if (!options.enabled) return [];
+	const requests: AutomaticIndexRequest[] = [];
+	for (const table of options.desired.values()) {
+		const authored = options.authored?.get(table.name) ?? table;
+		const seen = new Set<string>();
+		const carriedByColumn = new Map<string, Set<string>>();
+		for (const fk of table.foreignKeys) {
+			const [column] = fk.columns;
+			if (fk.columns.length !== 1 || column === undefined || !fk.autoIndexName)
+				continue;
+			const candidates = carriedByColumn.get(column) ?? new Set<string>();
+			candidates.add(fk.autoIndexName);
+			carriedByColumn.set(column, candidates);
+		}
+		for (const [position, fk] of table.foreignKeys.entries()) {
+			const [column] = fk.columns;
+			if (fk.columns.length !== 1 || column === undefined || seen.has(column))
+				continue;
+			seen.add(column);
+			requests.push({
+				table,
+				position,
+				column,
+				physicalStem: stem(table.name, column),
+				logicalStem: stem(
+					authored.name,
+					authored.foreignKeys[position]?.columns[0] ?? column,
+				),
+				carried:
+					carriedByColumn.get(column)?.size === 1
+						? carriedByColumn.get(column)?.values().next().value
+						: undefined,
+			});
+		}
+	}
+	const reserved = new Set(options.occupied);
+	const occupied = new Set([...reserved, ...(options.facts?.names ?? [])]);
+	const lookups = new Map<string, string[]>();
+	for (const table of options.observed?.values() ?? []) {
+		occupied.add(table.name);
+		for (const index of table.indexes) {
+			const { name } = index;
+			if (!name) continue;
+			occupied.add(name);
+			const column = index.columns[0];
+			if (column === undefined || !isPlainFkLookup(index, column)) continue;
+			const fact = options.facts?.indexes.get(name);
+			if (
+				options.facts &&
+				(!fact?.automatic ||
+					fact.table !== table.name ||
+					fact.keyColumn !== column)
+			)
+				continue;
+			if (options.withdrawn?.has(pgIndexAddressKey(table.name, name))) continue;
+			const key = pgIndexAddressKey(table.name, column);
+			const candidates = lookups.get(key) ?? [];
+			candidates.push(name);
+			lookups.set(key, candidates);
+		}
+	}
+	const result = new Map<AutomaticIndexRequest, PgAutomaticIndex>();
+	function claim(
+		request: AutomaticIndexRequest,
+		name: string,
+		retained: boolean,
+	) {
+		const { table, position, column, physicalStem, logicalStem } = request;
+		const ordinal =
+			nameOrdinal(physicalStem, name) ?? nameOrdinal(logicalStem, name);
+		reserved.add(name);
+		occupied.add(name);
+		result.set(
+			request,
+			Object.freeze({
+				table: table.name,
+				column,
+				foreignKey: position,
+				logicalName:
+					ordinal === undefined ? name : logicalStem + suffix(ordinal),
+				index: Object.freeze({
+					name,
+					columns: Object.freeze([column]),
+					unique: false,
+				}),
+				retained,
+			}),
+		);
+	}
+	// Reserve every retained address before a new request can take it.
+	for (const request of requests) {
+		const { table, column, carried, physicalStem, logicalStem } = request;
+		const candidates = (
+			lookups.get(pgIndexAddressKey(table.name, column)) ?? []
+		).flatMap((name) => {
+			if (reserved.has(name)) return [];
+			const physical = nameOrdinal(physicalStem, name);
+			const legacy = nameOrdinal(logicalStem, name);
+			if (name === carried) return [{ name, priority: 0, ordinal: 0 }];
+			if (physical !== undefined)
+				return [{ name, priority: 1, ordinal: physical }];
+			if (legacy !== undefined) return [{ name, priority: 2, ordinal: legacy }];
+			return [];
+		});
+		candidates.sort(
+			(left, right) =>
+				left.priority - right.priority ||
+				left.ordinal - right.ordinal ||
+				(left.name < right.name ? -1 : Number(left.name > right.name)),
+		);
+		if (candidates[0]) claim(request, candidates[0].name, true);
+	}
+	const nextOrdinal = new Map<string, number>();
+	for (const request of requests) {
+		const { table, column, carried, physicalStem } = request;
+		if (result.has(request) || !shouldEmitAutoFkIndex(table, column)) continue;
+		if (options.skipExistingCreates && options.observed?.has(table.name))
+			continue;
+		if (carried && !occupied.has(carried)) {
+			claim(request, carried, false);
+			continue;
+		}
+		const reservationKey = spelledName(physicalStem, '');
+		let ordinal = nextOrdinal.get(reservationKey) ?? -1;
+		let candidate: string;
+		do candidate = spelledName(physicalStem, suffix(ordinal++));
+		while (occupied.has(candidate));
+		nextOrdinal.set(reservationKey, ordinal);
+		claim(request, candidate, false);
+	}
+	return requests.flatMap((request) => result.get(request) ?? []);
+}
+
+export function applyPgAutomaticIndexProjection(
+	tables: Map<string, TableIR>,
+	indexes: readonly PgAutomaticIndex[],
+): void {
+	const byTable = new Map<string, Map<number, string>>();
+	for (const entry of indexes) {
+		const positions = byTable.get(entry.table) ?? new Map<number, string>();
+		positions.set(entry.foreignKey, entry.index.name);
+		byTable.set(entry.table, positions);
+	}
+	for (const [name, table] of tables) {
+		const positions = byTable.get(table.name);
+		if (
+			!positions &&
+			table.foreignKeys.every((fk) => fk.autoIndexName === undefined)
+		)
+			continue;
+		tables.set(
+			name,
+			Object.freeze({
+				...table,
+				foreignKeys: Object.freeze(
+					table.foreignKeys.map(
+						({ autoIndexName: _prior, ...fk }, position) => {
+							const autoIndexName = positions?.get(position);
+							return Object.freeze({
+								...fk,
+								...(autoIndexName === undefined ? {} : { autoIndexName }),
+							});
+						},
+					),
+				),
+			}),
+		);
+	}
+}

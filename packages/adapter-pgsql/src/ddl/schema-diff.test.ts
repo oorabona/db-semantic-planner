@@ -63,6 +63,12 @@ function makeModel(tables: TableIR[], externalTables?: Iterable<string>) {
 	);
 }
 
+function withoutAutomaticCreations(changes: readonly SchemaChange[]) {
+	return changes.filter(
+		(change) => change.meta?.automaticForeignKeyIndex !== true,
+	);
+}
+
 function changeKinds(changes: readonly SchemaChange[]) {
 	return changes.map((c) => c.kind);
 }
@@ -1110,7 +1116,7 @@ describe('compareSchemata', () => {
 
 			const diff = compareSchemata(schema, db);
 
-			expect(diff.changes).toHaveLength(1);
+			expect(withoutAutomaticCreations(diff.changes)).toHaveLength(1);
 			expect(diff.changes[0]!.kind).toBe('add_foreign_key');
 			expect(diff.summary.constraints.added).toBe(1);
 		});
@@ -1173,7 +1179,7 @@ describe('compareSchemata', () => {
 
 			const diff = compareSchemata(schema, db);
 
-			expect(diff.changes).toHaveLength(1);
+			expect(withoutAutomaticCreations(diff.changes)).toHaveLength(1);
 			expect(diff.changes[0]!.kind).toBe('alter_foreign_key');
 			expect(diff.summary.constraints.altered).toBe(1);
 		});
@@ -1211,10 +1217,9 @@ describe('compareSchemata', () => {
 
 			const diff = compareSchemata(schema, db);
 
-			expect(changeKinds(diff.changes).sort()).toEqual([
-				'add_foreign_key',
-				'drop_foreign_key',
-			]);
+			expect(
+				changeKinds(withoutAutomaticCreations(diff.changes)).sort(),
+			).toEqual(['add_foreign_key', 'drop_foreign_key']);
 			expect(
 				diff.changes.filter((c) => c.kind === 'alter_foreign_key'),
 			).toHaveLength(0);
@@ -1403,7 +1408,7 @@ describe('compareSchemata', () => {
 			]);
 		});
 
-		it('spends an automatic FK-index exemption on an unrecreatable duplicate', () => {
+		it('reserves the allocated automatic FK index before reporting a surplus duplicate', () => {
 			const fk: ForeignKeyIR = {
 				columns: ['user_id'],
 				references: { table: 'users', columns: ['id'] },
@@ -1437,7 +1442,7 @@ describe('compareSchemata', () => {
 					primaryKey: 'id',
 					foreignKeys: [fk],
 					indexes: [
-						{ name: 'a_valid', columns: ['user_id'] },
+						{ name: 'idx_posts_user_id', columns: ['user_id'] },
 						{ name: 'z-invalid', columns: ['user_id'] },
 					],
 				}),
@@ -1455,9 +1460,9 @@ describe('compareSchemata', () => {
 				expect.objectContaining({
 					kind: 'drop_index',
 					table: 'posts',
-					destructive: false,
+					destructive: true,
 					meta: expect.objectContaining({
-						index: expect.objectContaining({ name: 'a_valid' }),
+						index: expect.objectContaining({ name: 'z-invalid' }),
 					}),
 				}),
 			]);
@@ -2511,7 +2516,7 @@ describe('compareSchemata', () => {
 
 			const diff = compareSchemata(schema, db);
 
-			expect(diff.changes).toHaveLength(0);
+			expect(withoutAutomaticCreations(diff.changes)).toHaveLength(0);
 		});
 
 		it('treats an omitted predicate on an implicit unique index as absent', () => {
@@ -2662,7 +2667,7 @@ describe('compareSchemata', () => {
 
 			const diff = compareSchemata(schema, db);
 
-			expect(diff.changes).toHaveLength(0);
+			expect(withoutAutomaticCreations(diff.changes)).toHaveLength(0);
 		});
 
 		it('should still flag genuinely different defaults', () => {
@@ -2806,7 +2811,7 @@ describe('compareSchemata', () => {
 
 			const diff = compareSnakeCase(schema, db);
 
-			expect(diff.changes).toHaveLength(0);
+			expect(changeKinds(diff.changes)).toEqual(['create_index']);
 		});
 
 		it('should match camelCase CHECK constraint names to snake_case DB names', () => {
@@ -3074,7 +3079,7 @@ describe('compareSchemata', () => {
 
 			const diff = compareSnakeCase(schema, db);
 
-			expect(diff.changes).toHaveLength(0);
+			expect(changeKinds(diff.changes)).toEqual(['create_index']);
 		});
 
 		it('should diff when only referenced physical schema casing differs', () => {
@@ -3113,10 +3118,9 @@ describe('compareSchemata', () => {
 
 			const diff = compareSnakeCase(schema, db);
 
-			expect(changeKinds(diff.changes).sort()).toEqual([
-				'add_foreign_key',
-				'drop_foreign_key',
-			]);
+			expect(
+				changeKinds(withoutAutomaticCreations(diff.changes)).sort(),
+			).toEqual(['add_foreign_key', 'drop_foreign_key']);
 		});
 
 		it('should match camelCase index columns to snake_case DB', () => {
@@ -4482,7 +4486,7 @@ describe('FK enhancements — compareForeignKeys', () => {
 			makeModel([usersTable, schema]),
 			makeModel([usersTable, db]),
 		);
-		expect(diff.changes).toHaveLength(0);
+		expect(withoutAutomaticCreations(diff.changes)).toHaveLength(0);
 		expect(
 			diff.changes.filter((c) => c.kind === 'alter_foreign_key'),
 		).toHaveLength(0);
@@ -5607,9 +5611,12 @@ describe('live foreign-key facts and matches', () => {
 				fact('b', 'b_fk'),
 			],
 		});
-		expect(diff.changes.map((change) => [change.kind, change.table])).toEqual([
-			['validate_constraint', 'a'],
-		]);
+		expect(
+			withoutAutomaticCreations(diff.changes).map((change) => [
+				change.kind,
+				change.table,
+			]),
+		).toEqual([['validate_constraint', 'a']]);
 	});
 
 	it('attaches the retained occurrence fact when two live foreign keys share one key', () => {
@@ -5639,9 +5646,9 @@ describe('live foreign-key facts and matches', () => {
 		expect(diff.matches?.foreignKeys.map((pair) => pair.liveFacts)).toEqual([
 			fact('child', 'z_fk', { notValid: true }),
 		]);
-		expect(diff.changes.map((change) => change.kind)).toEqual([
-			'validate_constraint',
-		]);
+		expect(
+			withoutAutomaticCreations(diff.changes).map((change) => change.kind),
+		).toEqual(['validate_constraint']);
 		expect(() =>
 			compareSchemata(declared, live, {
 				schema: 'app',
@@ -5723,7 +5730,7 @@ describe('live foreign-key facts and matches', () => {
 		const second: IndexIR = { name: 'declared_second', columns: ['c'] };
 		const liveOne: IndexIR = { name: 'live_one', columns: ['c'] };
 		const liveTwo: IndexIR = { name: 'live_two', columns: ['c'] };
-		const autoP: IndexIR = { name: 'live_auto_p', columns: ['p'] };
+		const autoP: IndexIR = { name: 'idx_child_p', columns: ['p'] };
 		const diff = compareSchemata(
 			makeModel([
 				parent,
@@ -5754,7 +5761,9 @@ describe('live foreign-key facts and matches', () => {
 				{ table: 'child', declared: second, live: liveTwo },
 			],
 		});
-		expect(changeKinds(diff.changes)).toEqual(['add_foreign_key']);
+		expect(changeKinds(withoutAutomaticCreations(diff.changes))).toEqual([
+			'add_foreign_key',
+		]);
 	});
 
 	it('pairs a declared index with the auto-unique live index it consumes', () => {
@@ -5814,7 +5823,9 @@ describe('live foreign-key facts and matches', () => {
 				makeModel([parent, table({ table: 'parent', columns: ['id'] })]),
 				schema === undefined ? {} : { schema },
 			);
-			expect(changeKinds(diff.changes)).toEqual(expected);
+			expect(changeKinds(withoutAutomaticCreations(diff.changes))).toEqual(
+				expected,
+			);
 		});
 
 	it('emits only the alter when a NOT VALID foreign key also changes its actions, live and model-to-model', () => {
@@ -5834,15 +5845,21 @@ describe('live foreign-key facts and matches', () => {
 				foreignKeys: [toParent({ name: 'child_fk', notValid: true })],
 			}),
 		]);
-		expect(changeKinds(compareSchemata(declared, live).changes)).toEqual([
-			'alter_foreign_key',
-		]);
 		expect(
 			changeKinds(
-				compareSchemata(declared, live, {
-					schema: 'app',
-					liveForeignKeyFacts: [fact('child', 'child_fk', { notValid: true })],
-				}).changes,
+				withoutAutomaticCreations(compareSchemata(declared, live).changes),
+			),
+		).toEqual(['alter_foreign_key']);
+		expect(
+			changeKinds(
+				withoutAutomaticCreations(
+					compareSchemata(declared, live, {
+						schema: 'app',
+						liveForeignKeyFacts: [
+							fact('child', 'child_fk', { notValid: true }),
+						],
+					}).changes,
+				),
 			),
 		).toEqual(['alter_foreign_key']);
 	});
@@ -5870,7 +5887,7 @@ describe('live foreign-key facts and matches', () => {
 				fact('child', 'child_fk', { notValid: true, notEnforced: true }),
 			],
 		});
-		expect(diff.changes).toEqual([
+		expect(withoutAutomaticCreations(diff.changes)).toEqual([
 			{
 				kind: 'foreign_key_not_enforced',
 				table: 'child',
@@ -5901,7 +5918,7 @@ describe('live foreign-key facts and matches', () => {
 			schema: 'app',
 			liveForeignKeyFacts: [fact('child', 'renamed "fk', { notValid: true })],
 		});
-		expect(diff.changes).toEqual([
+		expect(withoutAutomaticCreations(diff.changes)).toEqual([
 			{
 				kind: 'foreign_key_name_mismatch',
 				table: 'child',

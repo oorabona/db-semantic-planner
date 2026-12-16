@@ -18,7 +18,7 @@ import {
 	executeGeneratorPlan,
 	lockPgJournalRun,
 } from '@dbsp/adapter-pgsql/internal';
-import { schema } from '@dbsp/core';
+import { ref, schema } from '@dbsp/core';
 import { mintDurablyLoadedRun, projectLedgerChain } from '@dbsp/core/internal';
 import type { LedgerAddress, LedgerPayload } from '@dbsp/types';
 import { REFUSAL_VOCABULARY } from '@dbsp/types/internal';
@@ -834,6 +834,360 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 				`SELECT count(*)::int AS count FROM ${quote(schema)}.dbsp_ledger_event WHERE address_name = 'orders' AND event_kind = 'adopt'`,
 			),
 		).resolves.toMatchObject({ rows: [{ count: 0 }] });
+	});
+
+	describe('P01 explicit adoption routing and ownership', () => {
+		async function countAdoptions(pool: pg.Pool, namespace: string) {
+			const read = await pool.query(
+				`SELECT count(*)::int AS count FROM ${namespace}.dbsp_ledger_event WHERE address_kind = 'table' AND address_name = 'orders' AND event_kind = 'adopt'`,
+			);
+			return read.rows[0]!.count;
+		}
+
+		it.each([
+			'canonical lookup',
+			'external lookup',
+			'changed after preflight',
+		] as const)(
+			'A16 admits explicit adoption before an independent table creation (%s)',
+			async (kind) => {
+				const {
+					pool,
+					schemas: [target],
+				} = await fixture();
+				const namespace = quote(target!);
+				const lookup =
+					kind === 'canonical lookup'
+						? 'idx_orders_customer_id'
+						: 'by_customer';
+				await pool.query(`
+					CREATE TABLE ${namespace}.customers (id integer CONSTRAINT pk_customers PRIMARY KEY);
+					CREATE TABLE ${namespace}.orders (id integer CONSTRAINT pk_orders PRIMARY KEY,
+						customer_id integer NOT NULL CONSTRAINT fk_orders_customer_id REFERENCES ${namespace}.customers (id));
+					CREATE INDEX ${lookup} ON ${namespace}.orders(customer_id);
+				`);
+				const file = `${process.cwd()}/.unit13-${unique('adoption_sequence')}.mjs`;
+				schemaFiles.push(file);
+				await writeFile(
+					file,
+					`
+					import { ref, schema } from '@dbsp/core';
+					const id = { type: 'integer', primaryKey: true };
+					export default schema({
+						customers: { id },
+						orders: { id, customer_id: ref('customers', { nullable: false }) },
+						marker: { id },
+					}, { orders: { adopt: true } });
+				`,
+				);
+				const read = async () =>
+					(
+						await pool.query(
+							'SELECT to_regclass($1)::oid::text AS lookup, to_regclass($2)::oid::text AS marker',
+							[`${namespace}.${lookup}`, `${namespace}.marker`],
+						)
+					).rows[0]!;
+				const starting = await read();
+				expect(starting.lookup).not.toBeNull();
+				expect(starting.marker).toBeNull();
+				let reached = false;
+				reviewedRunObserver = async (point) => {
+					if (reached) return;
+					if (kind === 'changed after preflight') {
+						if (point !== 'post-lock-integrity-before-append') return;
+						reached = true;
+						await pool.query(
+							`ALTER TABLE ${namespace}.orders DROP CONSTRAINT fk_orders_customer_id`,
+						);
+						return;
+					}
+					if (point !== 'ddl-completed-before-read-back') return;
+					reached = true;
+					const contender = await pool.connect();
+					try {
+						await contender.query("BEGIN; SET LOCAL lock_timeout = '100ms'");
+						await expect(
+							contender.query(
+								`ALTER TABLE ${namespace}.orders DROP CONSTRAINT fk_orders_customer_id`,
+							),
+						).rejects.toMatchObject({ code: '55P03' });
+					} finally {
+						await contender.query('ROLLBACK');
+						contender.release();
+					}
+				};
+				try {
+					const applied = await runNoArgumentApply(
+						{
+							db: process.env.DATABASE_URL!,
+							schemaFile: file,
+							schema: target!,
+							yes: true,
+						},
+						async () => true,
+						(runId, options) => runApply(runId, options, pool),
+					);
+					expect(reached).toBe(true);
+					if (kind === 'changed after preflight') {
+						expect(applied.outcome).toBe('adoption-refused');
+						expect(await read()).toEqual(starting);
+						await expect(countAdoptions(pool, namespace)).resolves.toBe(0);
+					} else {
+						expect(applied.outcome).toBe('completed');
+						expect(await read()).toEqual({
+							lookup: starting.lookup,
+							marker: expect.any(String),
+						});
+						await expect(countAdoptions(pool, namespace)).resolves.toBe(1);
+						await expect(
+							pool.query(
+								`SELECT count(*)::int AS count FROM ${namespace}.dbsp_ledger_event WHERE address_kind = 'index'`,
+							),
+						).resolves.toMatchObject({ rows: [{ count: 0 }] });
+					}
+				} finally {
+					reviewedRunObserver = undefined;
+				}
+			},
+		);
+
+		it('A10 recognizes a withdrawn authored canonical address from a CLI adoption in snake case', async () => {
+			const {
+				pool,
+				schemas: [target],
+			} = await fixture();
+			const namespace = quote(target!);
+			await pool.query(`
+				CREATE TABLE ${namespace}.parents (id integer CONSTRAINT pk_parents PRIMARY KEY);
+				CREATE TABLE ${namespace}.orders (id integer CONSTRAINT pk_orders PRIMARY KEY,
+					parent_id integer NOT NULL CONSTRAINT fk_orders_parent_id REFERENCES ${namespace}.parents (id));
+				CREATE INDEX idx_orders_parent_id ON ${namespace}.orders (parent_id);
+			`);
+			const file = `${process.cwd()}/.unit13-${unique('adoption_casing')}.mjs`;
+			schemaFiles.push(file);
+			await writeFile(
+				file,
+				`
+				import { ref, schema } from '@dbsp/core';
+				export const dbCasing = 'snake_case';
+				const id = { type: 'integer', primaryKey: true };
+				export default schema({
+					parents: { id },
+					orders: { id, parentId: ref('parents', { nullable: false }) },
+				}, {
+					parents: { adopt: true },
+					orders: { adopt: true, indexes: [{ name: 'idxOrdersParentId', columns: ['parentId'] }] },
+				});
+			`,
+			);
+			await expect(
+				runNoArgumentApply(
+					{
+						db: process.env.DATABASE_URL!,
+						schemaFile: file,
+						schema: target!,
+						yes: true,
+					},
+					async () => true,
+					(runId, options) => runApply(runId, options, pool),
+				),
+			).resolves.toMatchObject({ outcome: 'completed' });
+			const id = { type: 'integer', primaryKey: true } as const;
+			const withdrawn = schema({
+				parents: { id },
+				orders: { id, parentId: ref('parents', { nullable: false }) },
+			});
+			await expect(
+				convergePg(pool, withdrawn.model, {
+					schema: target!,
+					dbCasing: 'snake_case',
+				}),
+			).resolves.toMatchObject({
+				kind: 'applied',
+				applied: ['adopt_index', 'drop_index'],
+			});
+			await expect(
+				pool.query('SELECT to_regclass($1)::oid::text AS oid', [
+					`${namespace}.idx_orders_parent_id`,
+				]),
+			).resolves.toMatchObject({ rows: [{ oid: null }] });
+		});
+
+		it.each([
+			'online',
+			'online with a missing lookup',
+			'transactional',
+			'generator fallback',
+		] as const)(
+			'R5 refuses the %s combination before changing the journal, ledger or catalogue',
+			async (kind) => {
+				const {
+					pool,
+					database: databaseId,
+					schemas: [target],
+				} = await fixture();
+				const namespace = target!;
+				const qualified = (name: string) =>
+					`${quote(namespace)}.${quote(name)}`;
+				const online =
+					kind === 'online' || kind === 'online with a missing lookup';
+				await pool.query(`
+					CREATE TABLE ${qualified('parents')} (id integer CONSTRAINT pk_parents PRIMARY KEY, code integer);
+					CREATE TABLE ${qualified('external')} (id integer CONSTRAINT pk_external PRIMARY KEY
+						${kind === 'online with a missing lookup' ? `, parent_id integer NOT NULL CONSTRAINT fk_external_parent_id REFERENCES ${qualified('parents')}(id)` : ''});
+				`);
+				await adopt(address(namespace, databaseId, 'parents'));
+				// The setup claim boots a journal. Exercise a fresh transition
+				// journal while retaining the current schema ledger and table claim.
+				await pool.query(`
+					DROP TABLE dbsp_meta.dbsp_transition_run, dbsp_meta.dbsp_transition_run_plan,
+						dbsp_meta.dbsp_transition_journal, dbsp_meta.dbsp_transition_authorization
+				`);
+				const file = `${process.cwd()}/.unit13-${unique('adoption_conflict')}.mjs`;
+				schemaFiles.push(file);
+				const observed = await createPgAdapter(pool).introspect({
+					schema: namespace,
+				});
+				const declarations = [...observed.tables.values()].map((table) =>
+					table.name === 'external'
+						? { ...table, adopt: true }
+						: online
+							? {
+									...table,
+									indexes: [
+										{
+											name: 'parents_code_idx',
+											columns: ['code'],
+											unique: true,
+										},
+									],
+								}
+							: {
+									...table,
+									columns: table.columns.map((column) =>
+										column.name === 'code'
+											? { ...column, nullable: false }
+											: column,
+									),
+								},
+				);
+				if (kind === 'generator fallback')
+					declarations.push({
+						name: 'marker',
+						primaryKey: 'id',
+						columns: [{ name: 'id', type: 'integer', nullable: false }],
+						indexes: [],
+						foreignKeys: [],
+					});
+				const source = (tables: typeof declarations) => `
+					import { ModelIRImpl, schema } from '@dbsp/core';
+					export default {
+						...schema({}),
+						model: new ModelIRImpl(new Map(${JSON.stringify(tables.map((table) => [table.name, table]))}), new Map()),
+					};
+				`;
+				await writeFile(file, source(declarations));
+				const catalogue = () =>
+					pool.query(
+						`
+					SELECT pg_catalog.to_regclass('dbsp_meta.dbsp_transition_run')::text AS journal,
+					       pg_catalog.to_regclass($1)::text AS lookup,
+					       pg_catalog.to_regclass($2)::text AS marker,
+					       a.attnotnull AS not_null
+					FROM pg_catalog.pg_attribute a
+					WHERE a.attrelid = $3::regclass AND a.attname = 'code'
+				`,
+						[
+							qualified('parents_code_idx'),
+							qualified('marker'),
+							qualified('parents'),
+						],
+					);
+				const untouched = [
+					{ journal: null, lookup: null, marker: null, not_null: false },
+				];
+				expect((await catalogue()).rows).toEqual(untouched);
+				const result = await runNoArgumentApply({
+					db: process.env.DATABASE_URL!,
+					schemaFile: file,
+					schema: namespace,
+					yes: true,
+					...(kind === 'generator fallback'
+						? {}
+						: {
+								accept: [
+									'operation-pack-semantics',
+									'external-ddl-exclusion',
+									...(online ? ['non-transactional-segment'] : []),
+								],
+							}),
+				});
+				expect(result).toMatchObject({
+					outcome: 'not-executable',
+					runId: null,
+					plan: {
+						assessment: {
+							reasons: [
+								expect.objectContaining({
+									detail: expect.stringContaining(
+										'Cannot combine pending explicit adoption',
+									),
+								}),
+							],
+						},
+					},
+				});
+				expect((await catalogue()).rows).toEqual(untouched);
+				expect(await ledgerIsManaged(namespace, databaseId, 'external')).toBe(
+					false,
+				);
+				if (kind === 'online') {
+					const standalone = `${process.cwd()}/.unit13-${unique('online_only')}.mjs`;
+					schemaFiles.push(standalone);
+					await writeFile(
+						standalone,
+						source(
+							declarations.map((table) =>
+								table.name === 'external' ? { ...table, adopt: false } : table,
+							),
+						),
+					);
+					const options = {
+						db: process.env.DATABASE_URL!,
+						schemaFile: standalone,
+						schema: namespace,
+						yes: true,
+					};
+					const accepted = [
+						'operation-pack-semantics',
+						'external-ddl-exclusion',
+						'non-transactional-segment',
+					];
+					const onlineOnly = await runNoArgumentApply({
+						...options,
+						accept: accepted,
+					});
+					expect(onlineOnly.outcome).toBe('completed');
+					expect(onlineOnly.plan.sql).toBe(
+						[
+							'-- dbsp transition plan view; apply accepts a persisted run id, never this SQL.',
+							`CREATE UNIQUE INDEX CONCURRENTLY "parents_code_idx" ON ${qualified('parents')} ("code");`,
+						].join('\n'),
+					);
+					await expect(
+						pool.query(
+							'SELECT indisvalid, indisready FROM pg_catalog.pg_index WHERE indexrelid = $1::regclass',
+							[qualified('parents_code_idx')],
+						),
+					).resolves.toMatchObject({
+						rows: [{ indisvalid: true, indisready: true }],
+					});
+					expect(await ledgerIsManaged(namespace, databaseId, 'external')).toBe(
+						false,
+					);
+				}
+			},
+		);
 	});
 
 	describe('live foreign-key state of a declared adoption', () => {

@@ -30,6 +30,10 @@ import type {
 import { pgLiveForeignKeyFacts } from '../introspection.js';
 import { createPgAdapter, type PgAdapter } from '../pgsql-adapter.js';
 import {
+	observedPgIndexes,
+	pgIndexAddressKey,
+} from '../physical-model/automatic-indexes.js';
+import {
 	createPgPhysicalModel,
 	type PgPhysicalModel,
 } from '../physical-model/index.js';
@@ -37,6 +41,7 @@ import {
 	declaredSequenceNamesFromInventory,
 	LegacySequenceNameError,
 } from '../sequence-name.js';
+import { pgLedgerEventTable } from '../transition/chain-reader.js';
 import { escapeDiagnosticText } from '../validate.js';
 import { generateDownSQL, generateMigrationSQL } from './migration-sql.js';
 import {
@@ -108,6 +113,8 @@ export interface ComparePgDeclaredAdoptionSchemaInput {
 	readonly ownershipMask?: PgsqlDeclaredAdoptionOwnershipMask;
 	/** Internal physical-to-authored sequence provenance for legacy-name refusal. */
 	readonly declaredSequenceNames?: ReadonlyMap<string, string>;
+	readonly tolerateAdoptedLookups?: ReadonlySet<string>;
+	readonly withdrawnIndexNames?: ReadonlySet<string>;
 }
 
 /** Internal converge-only declaration mask; public database comparison is unchanged. */
@@ -174,7 +181,7 @@ function indexNameForChange(change: SchemaChange): string | undefined {
 
 /** Stable physical [table, name] key shared by converge's index masks. */
 export function pgsqlSurfaceKey(table: string, name: string): string {
-	return JSON.stringify([table, name]);
+	return pgIndexAddressKey(table, name);
 }
 
 /**
@@ -319,6 +326,43 @@ function applyOwnedColumnTypeMask(
  * claimed session remains pinned by constructing a borrowed, transaction-aware
  * adapter from that exact executor.
  */
+async function lookupIndexHistory(
+	executor: PgAdoptionComparisonExecutor,
+	schema: string,
+	tables: readonly string[],
+) {
+	const managed = new Set<string>();
+	const authored = new Set<string>();
+	if (tables.length === 0) return { managed, authored };
+	const ledger = pgLedgerEventTable({ scope: 'schema', schema });
+	const present = await executor.query(
+		'SELECT pg_catalog.to_regclass($1) IS NOT NULL AS present',
+		[ledger],
+	);
+	if (present.rows[0]?.present !== true) return { managed, authored };
+	const history = await executor.query(
+		`SELECT address_parent ->> 'name' AS table_name, address_name AS index_name,
+		        bool_or(event_kind = 'adopt-intent' OR
+		                declared #> '{declaration,automaticForeignKeyIndex}' IS DISTINCT FROM 'true'::jsonb) AS authored
+		 FROM ${ledger}
+		 WHERE address_engine = 'postgresql' AND address_database = pg_catalog.current_database()
+		   AND address_schema = $1 AND address_kind = 'index'
+		   AND address_parent ->> 'name' = ANY($2::text[])
+		   AND event_kind IN ('intent', 'adopt-intent')
+		 GROUP BY address_parent ->> 'name', address_name`,
+		[schema, tables],
+	);
+	for (const row of history.rows) {
+		const key = pgIndexAddressKey(
+			String(row.table_name),
+			String(row.index_name),
+		);
+		managed.add(key);
+		if (row.authored === true) authored.add(key);
+	}
+	return { managed, authored };
+}
+
 export async function comparePgDeclaredAdoptionSchema(
 	input: ComparePgDeclaredAdoptionSchemaInput,
 ): Promise<SchemaDiff> {
@@ -360,6 +404,16 @@ export async function comparePgDeclaredAdoptionSchema(
 		input.declaredSequenceNames ??
 		declaredSequenceNamesFromInventory(physicalDesired.inventory);
 	const declaredTables = new Set(desired.tables.keys());
+	const tolerateAdoptedLookups = input.tolerateAdoptedLookups ?? declaredTables;
+	const history = await lookupIndexHistory(
+		input.executor,
+		input.schema,
+		[...tolerateAdoptedLookups].filter((table) =>
+			desired.tables
+				.get(table)
+				?.foreignKeys.some((fk) => fk.columns.length === 1),
+		),
+	);
 	const declaredSequences = new Set(desired.sequences?.keys() ?? []);
 	const legacyRawSequencePhysicalNames = new Map(
 		[...declaredSequenceNames].flatMap(([physicalName, authoredName]) =>
@@ -434,6 +488,14 @@ export async function comparePgDeclaredAdoptionSchema(
 			schema: input.schema,
 			ignoreUnmanagedExtensions: true,
 			declaredSequenceNames,
+			physicalIndexModel: physicalDesired,
+			skipExistingFkIndexCreates: true,
+			tolerateAdoptedLookups,
+			withdrawnIndexNames: new Set([
+				...history.authored,
+				...(input.withdrawnIndexNames ?? []),
+			]),
+			managedIndexNames: history.managed,
 		},
 	);
 	const masked: SchemaDiff = {
@@ -614,15 +676,19 @@ export async function comparePgDatabaseSchema(
 	options?: ComparePgDatabaseSchemaOptions,
 ): Promise<SchemaDiff> {
 	const physicalDesired =
-		options?.dbCasing === undefined
+		options?.physicalIndexModel ??
+		(options?.dbCasing === undefined
 			? undefined
 			: createPgPhysicalModel({
 					mode: 'logical',
 					model: desired,
 					schema: options.schema ?? 'public',
 					dbCasing: options.dbCasing,
-				});
-	const desiredModel = physicalDesired?.model ?? desired;
+				}));
+	const desiredModel =
+		options?.physicalIndexModel === undefined
+			? (physicalDesired?.model ?? desired)
+			: desired;
 	const declaredSequenceNames =
 		options?.declaredSequenceNames ??
 		(physicalDesired === undefined
@@ -646,7 +712,7 @@ export async function comparePgDatabaseSchema(
 	// Introspection is already in PostgreSQL spelling.  Route it through the
 	// physical authority to claim its names without applying a naming plugin.
 	const dbModel =
-		physicalDesired === undefined
+		options?.dbCasing === undefined
 			? rawDatabaseModel
 			: createPgPhysicalModel({
 					mode: 'physical',
@@ -718,6 +784,24 @@ export async function comparePgDatabaseSchema(
 					compareCheckConstraints,
 			}),
 			liveForeignKeyFacts,
+			...(options?.skipExistingFkIndexCreates === undefined
+				? {}
+				: { skipExistingFkIndexCreates: options.skipExistingFkIndexCreates }),
+			...(options?.tolerateAdoptedLookups === undefined
+				? {}
+				: { tolerateAdoptedLookups: options.tolerateAdoptedLookups }),
+			...(options?.withdrawnIndexNames === undefined
+				? {}
+				: { withdrawnIndexNames: options.withdrawnIndexNames }),
+			...(options?.managedIndexNames === undefined
+				? {}
+				: { managedIndexNames: options.managedIndexNames }),
+			...(physicalDesired === undefined
+				? {}
+				: { physicalIndexModel: physicalDesired }),
+			...(observedPgIndexes(rawDatabaseModel) === undefined
+				? {}
+				: { observedIndexInventory: observedPgIndexes(rawDatabaseModel)! }),
 		});
 	} catch (error) {
 		if (
@@ -1168,7 +1252,20 @@ function assertNoRejectedIndexPredicates(
 	}[],
 	diff: SchemaDiff,
 ): void {
-	const rejected = outcomes.filter((outcome) => outcome.status === 'rejected');
+	const rejected = outcomes.filter(
+		(outcome) =>
+			outcome.status === 'rejected' &&
+			!(
+				outcome.side === 'database' &&
+				diff.changes.some(
+					(change) =>
+						change.kind === 'drop_index' &&
+						change.table === outcome.table &&
+						change.meta?.protectedIndexRemoval === true &&
+						(change.meta.index as IndexIR).name === outcome.index,
+				)
+			),
+	);
 	if (rejected.length === 0) return;
 
 	throw new IndexPredicateCanonicalizationError(
@@ -1264,9 +1361,17 @@ function hasEmittedPredicateBearingCreateIndex(
 			? {}
 			: { dialectCapabilities: options.dialectCapabilities }),
 	};
+	const inspected = {
+		...diff,
+		changes: diff.changes.filter(
+			(change) =>
+				change.meta?.protectedIndexRemoval !== true &&
+				change.meta?.unsafePartitionIndexCreation !== true,
+		),
+	};
 	return [
-		...generateMigrationSQL(diff, migrationOptions),
-		...generateDownSQL(diff, migrationOptions),
+		...generateMigrationSQL(inspected, migrationOptions),
+		...generateDownSQL(inspected, migrationOptions),
 	].some((statement) =>
 		/\bCREATE\s+(?:UNIQUE\s+)?INDEX\b[\s\S]*\bWHERE\b/iu.test(statement),
 	);

@@ -43,6 +43,7 @@ import {
 	type SchemaChange,
 	type SchemaDiff,
 } from '../ddl/schema-diff.js';
+import { recordedIndexSpellings } from '../physical-model/index.js';
 import { readPgCatalogueIdentity } from './catalogue-identity.js';
 import {
 	pgLedgerEventTable,
@@ -379,11 +380,11 @@ async function liveIndexFacts(
 }
 
 /** The declaration the terminal `adopt` of a table chain resolved, when any. */
-async function recordedAdoptionIndexes(
+export async function recordedAdoptionIndexes(
 	executor: Queryable,
 	schema: string,
 	table: LedgerAddress,
-): Promise<readonly IndexIR[] | undefined> {
+): Promise<readonly (readonly IndexIR[])[] | undefined> {
 	const chain = await readPgLedgerAddressChain(executor, home(schema), table);
 	const terminal = chain.terminalMember;
 	if (terminal?.eventKind !== 'adopt' || terminal.predecessor === undefined)
@@ -396,12 +397,28 @@ async function recordedAdoptionIndexes(
 	const value = intent?.declared?.value as
 		| {
 				readonly kind?: unknown;
-				readonly shape?: { readonly indexes?: unknown };
+				readonly shape?: {
+					readonly name?: unknown;
+					readonly indexes?: unknown;
+				};
 		  }
 		| undefined;
-	if (value?.kind !== 'table' || !Array.isArray(value.shape?.indexes))
+	if (
+		value?.kind !== 'table' ||
+		typeof value.shape?.name !== 'string' ||
+		!Array.isArray(value.shape.indexes)
+	)
 		return undefined;
-	return value.shape.indexes as readonly IndexIR[];
+	const live = await readPgCatalogueIdentity(executor, table);
+	if (
+		live?.catalogueIdentity === undefined ||
+		!isDeepStrictEqual(terminal.catalogueIdentity, live.catalogueIdentity)
+	)
+		return undefined;
+	const logicalTable = value.shape.name;
+	return (value.shape.indexes as readonly IndexIR[]).map((index) =>
+		recordedIndexSpellings(logicalTable, table.name, index),
+	);
 }
 
 function proofReason(proof: PgIndexDefinitionProof): string | undefined {
@@ -555,13 +572,23 @@ export async function planConvergeIndexWork(input: {
 			);
 			if (recorded === undefined) throw unmanaged();
 			if (!facts.usable) throw unmanaged(REASON.invalid);
-			const entry = recorded.find((candidate) => candidate.name === name);
+			const live = await factsOf(table);
+			const candidates = recorded.flatMap((spellings) => {
+				const present = spellings.filter(
+					(candidate) =>
+						candidate.name !== undefined && live.has(candidate.name),
+				);
+				if (present.some((candidate) => candidate.name !== name)) return [];
+				return present;
+			});
+			const entries = new Map(
+				candidates.map((candidate) => [canonicalJson(candidate), candidate]),
+			);
+			const entry =
+				entries.size === 1 ? entries.values().next().value : undefined;
 			if (!entry)
 				throw unmanaged(
-					recorded.some(
-						(candidate) =>
-							typeof candidate.name !== 'string' || candidate.name.length === 0,
-					)
+					recorded.some((spellings) => spellings.length === 0)
 						? REASON.unnamed
 						: REASON.notNamed,
 				);

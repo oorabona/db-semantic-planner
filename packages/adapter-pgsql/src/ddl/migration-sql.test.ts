@@ -2936,12 +2936,13 @@ describe('generateDownSQL', () => {
 				'CREATE TABLE "app"."parents" (\n  "external_id" VARCHAR(255) NOT NULL\n);',
 				'CREATE TABLE "app"."children" (\n  "parent_external_id" VARCHAR(255) NOT NULL\n);',
 				'CREATE UNIQUE INDEX "parents_external_id_unique" ON "app"."parents" ("external_id");',
-				'ALTER TABLE "app"."children" ADD CONSTRAINT "fk_children_parent_external_id" FOREIGN KEY ("parent_external_id") REFERENCES "app"."parents" ("external_id");',
 				'CREATE INDEX "idx_children_parent_external_id" ON "app"."children" ("parent_external_id");',
+				'ALTER TABLE "app"."children" ADD CONSTRAINT "fk_children_parent_external_id" FOREIGN KEY ("parent_external_id") REFERENCES "app"."parents" ("external_id");',
 			]);
 			expect(generateDownSQL(diff, { schemaName: 'app' })).toEqual([
 				'ALTER TABLE "app"."children" DROP CONSTRAINT IF EXISTS "fk_children_parent_external_id" CASCADE;',
 				'DROP INDEX IF EXISTS "app"."parents_external_id_unique";',
+				'DROP INDEX IF EXISTS "app"."idx_children_parent_external_id";',
 				'DROP TABLE IF EXISTS "app"."parents" CASCADE;',
 				'DROP TABLE IF EXISTS "app"."children" CASCADE;',
 			]);
@@ -3887,7 +3888,7 @@ describe('FK enhancements — migration SQL', () => {
 		expect(sql[0]).not.toContain('DEFERRABLE');
 	});
 
-	it('should generate FK auto-index for new tables', () => {
+	it('renders the materialized FK auto-index for a new table', () => {
 		const table = makeTable('orders', [
 			makeCol({ name: 'user_id', type: 'integer' }),
 		]);
@@ -3895,19 +3896,18 @@ describe('FK enhancements — migration SQL', () => {
 			...table,
 			foreignKeys: [baseFk],
 		};
-		const diff = makeDiff([
-			{
-				kind: 'create_table',
-				table: 'orders',
-				destructive: false,
-				details: '',
-				meta: { table: tableWithFk },
-			},
-		]);
+		const users = {
+			...makeTable('users', [makeCol({ name: 'id', type: 'integer' })]),
+			primaryKey: 'id',
+		};
+		const diff = compareSchemata(
+			makeModel([users, tableWithFk]),
+			makeModel([users]),
+		);
 		const sql = generateMigrationSQL(diff);
-		expect(
-			sql.some((s) => s.includes('CREATE INDEX') && s.includes('"user_id"')),
-		).toBe(true);
+		expect(sql).toContain(
+			'CREATE INDEX "idx_orders_user_id" ON "orders" ("user_id");',
+		);
 	});
 
 	it('should use the same database-form FK auto-index name as generateDDL', () => {
@@ -5767,6 +5767,7 @@ describe('NOT VALID / VALIDATE CONSTRAINT', () => {
 			expect(validate).toBeDefined();
 			expect(validate?.table).toBe('posts');
 			expect(generateMigrationSQL(diff)).toEqual([
+				'CREATE INDEX "idx_posts_user_id" ON "posts" ("user_id");',
 				'ALTER TABLE "posts" VALIDATE CONSTRAINT "fk_posts_user_id";',
 			]);
 		});

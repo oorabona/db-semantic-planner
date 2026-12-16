@@ -30,6 +30,7 @@ export type IndexRenderSpec = {
 	readonly include?: readonly string[] | undefined;
 	readonly nullsNotDistinct?: boolean | undefined;
 	readonly with?: Readonly<Record<string, unknown>> | undefined;
+	readonly tablespace?: string | undefined;
 	readonly where?: string | undefined;
 	/** The in-process index value that owns a deparsed `where` predicate. */
 	readonly whereSource?: IndexIR | undefined;
@@ -291,6 +292,9 @@ export function renderCreateIndex(
 			})
 			.join(', ');
 		parts.push(`WITH (${withParams})`);
+	}
+	if (spec.tablespace !== undefined) {
+		parts.push(`TABLESPACE ${quoteIdent(spec.tablespace, 'alias')}`);
 	}
 	const where = spec.where;
 	if (where !== undefined) {

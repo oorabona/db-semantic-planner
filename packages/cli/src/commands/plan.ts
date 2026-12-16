@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 /**
  * dbsp plan — prove a transition and, unless previewing, retain it for a later
  * apply command.  This command intentionally stops before execution.
@@ -16,7 +17,9 @@ import {
 	PgExecutionContractDerivationError,
 	type PgPhysicalModel,
 	pgTargetIdentityMismatch,
+	readPgCatalogueIdentity,
 	readPgExecutionTargetFromClient,
+	readPgLedgerAddressChain,
 	readPgObservationContextFromLessor,
 } from '@dbsp/adapter-pgsql';
 import {
@@ -36,11 +39,13 @@ import {
 	declarationSetFromModel,
 	type InProcessProvenPlan,
 	type PackRegistry,
+	projectLedgerChain,
 	validateDeclarationModel,
 } from '@dbsp/core/internal';
 import type {
 	CompareOutcome,
 	ExecutionContract,
+	LedgerAddress,
 	ModelIR,
 	ObservationContext,
 	PlanAssessment,
@@ -63,6 +68,7 @@ export interface PlanOptions {
 	readonly schema?: string;
 	readonly dryRun?: boolean;
 	readonly format?: PlanFormat;
+	readonly routeExplicitAdoption?: boolean;
 }
 
 export interface PlanResult {
@@ -75,6 +81,59 @@ export interface PlanResult {
 	readonly planDigest: string | null;
 	readonly plan?: InProcessProvenPlan;
 	readonly sql?: string;
+	readonly pendingExplicitAdoption?: true;
+}
+
+async function hasPendingTableAdoption(
+	pool: Pool,
+	physical: PgPhysicalModel,
+): Promise<boolean> {
+	const selected = [...physical.model.tables.values()].filter(
+		(table) => table.adopt === true,
+	);
+	if (selected.length === 0) return false;
+	const {
+		rows: [db],
+	} = await pool.query<{ database: string }>(
+		'SELECT pg_catalog.current_database() AS database',
+	);
+	if (!db)
+		throw new Error('Cannot identify the database for explicit adoption');
+	for (const table of selected) {
+		const address: LedgerAddress = {
+			scope: 'schema',
+			engine: 'postgresql',
+			database: db.database,
+			schema: physical.schema,
+			kind: 'table',
+			name: table.name,
+		};
+		const chain = await readPgLedgerAddressChain(
+			pool,
+			{ scope: 'schema', schema: physical.schema },
+			address,
+		).catch((error: unknown) => {
+			if ((error as { code?: string }).code === '42P01') return undefined;
+			throw error;
+		});
+		if (!chain) return true;
+		const ledger = projectLedgerChain(chain);
+		if (
+			ledger.kind !== 'projected-ledger-chain' ||
+			ledger.stableState !== 'managed'
+		)
+			return true;
+		const current = await readPgCatalogueIdentity(pool, address);
+		if (
+			!current ||
+			!isDeepStrictEqual(
+				current.catalogueIdentity,
+				chain.terminalMember?.catalogueIdentity,
+			)
+		)
+			return true;
+	}
+	return false;
 }
 
 /**
@@ -463,6 +522,9 @@ export async function runPlan(
 	let failed = false;
 	try {
 		if (overrides === undefined) {
+			const pending =
+				options.routeExplicitAdoption === true &&
+				(await hasPendingTableAdoption(pool, physical));
 			const lifecycle = await planPhysicalPgTransitionRun(
 				physical,
 				async (client: TransitionSessionClient, schema: string | undefined) =>
@@ -471,7 +533,8 @@ export async function runPlan(
 					}).introspect(schema === undefined ? {} : { schema }),
 				pool,
 				{
-					persist: options.dryRun !== true,
+					persist: options.dryRun !== true && !pending,
+					...(pending ? { inspectOnly: true } : {}),
 					beforePersist: async (plan, proofContext) => {
 						renderedSql = deps.createPlanner().render(plan, proofContext);
 					},
@@ -484,11 +547,13 @@ export async function runPlan(
 					compareKind: lifecycle.compare.kind,
 					proveKind: 'proven',
 					assessment: lifecycle.assessment,
-					persisted: options.dryRun !== true,
-					runId: options.dryRun === true ? null : lifecycle.run.runId,
+					persisted: options.dryRun !== true && !pending,
+					runId:
+						options.dryRun === true || pending ? null : lifecycle.run.runId,
 					planDigest: lifecycle.run.planDigest,
 					plan: lifecycle.plan,
 					sql: renderedSql,
+					...(pending ? { pendingExplicitAdoption: true } : {}),
 				};
 			} else {
 				result = {
@@ -498,6 +563,7 @@ export async function runPlan(
 					persisted: false,
 					runId: null,
 					planDigest: null,
+					...(pending ? { pendingExplicitAdoption: true } : {}),
 				};
 			}
 		} else {

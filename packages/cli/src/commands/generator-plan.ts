@@ -18,7 +18,6 @@ import {
 	createPgTransitionLessor,
 	createPgTransitionRunPersister,
 	generatedPostconditionForChange,
-	generateMigrationSQL,
 	ReferencedKeyRemovalError,
 	readPgCatalogueIdentity,
 	readPgLedgerAddressChain,
@@ -491,6 +490,7 @@ export async function runGeneratorPlan(input: {
 	readonly schemaFile: string;
 	readonly schema?: string;
 	readonly dryRun?: boolean;
+	readonly routingPendingAdoption?: boolean;
 }): Promise<PlanResult> {
 	const loaded = await loadSchema(input.schemaFile);
 	for (const sequence of loaded.model.sequences?.values() ?? []) {
@@ -670,6 +670,26 @@ export async function runGeneratorPlan(input: {
 					),
 			),
 		};
+		if (input.routingPendingAdoption) {
+			const fresh = new Set(
+				executableDiff.changes.flatMap((change) =>
+					change.kind === 'create_table' ? [change.table] : [],
+				),
+			);
+			const incompatible = executableDiff.changes.find(
+				(change) =>
+					change.kind === 'alter_enum_add_value' ||
+					(!fresh.has(change.table) &&
+						((change.kind === 'alter_column_nullable' &&
+							change.meta?.nullable === false) ||
+							change.kind === 'add_check_constraint' ||
+							change.kind === 'validate_constraint' ||
+							(change.kind === 'create_index' &&
+								(change.meta?.index as { unique?: boolean })?.unique ===
+									true))),
+			);
+			if (incompatible) return refuseAdoptionCombination(incompatible.details);
+		}
 		// A blocking foreign-key state refuses the plan with its repair. A table under a reviewed replacement never
 		// carries one here: a diagnosed foreign key is declared, and its replacement was refused at planning.
 		const blocking = executableDiff.changes.find(
@@ -707,9 +727,30 @@ export async function runGeneratorPlan(input: {
 					`generator planning refuses validate_constraint for foreign key ${address.name} on ${change.table}: dbsp does not manage it`,
 				);
 		}
-		const phaseOrderedChanges = [...executableDiff.changes].sort(
-			(left, right) =>
-				getGeneratorPhase(left.kind) - getGeneratorPhase(right.kind),
+		const freshTableNames = new Set(
+			executableDiff.changes.flatMap((change) =>
+				change.kind === 'create_table' ? [change.table] : [],
+			),
+		);
+		const automaticByTable = new Map<string, SchemaDiff['changes'][number][]>();
+		const standaloneChanges = executableDiff.changes.filter((change) => {
+			if (
+				change.kind !== 'create_index' ||
+				change.meta?.automaticForeignKeyIndex !== true ||
+				!freshTableNames.has(change.table)
+			)
+				return true;
+			const indexes = automaticByTable.get(change.table) ?? [];
+			indexes.push(change);
+			automaticByTable.set(change.table, indexes);
+			return false;
+		});
+		const phase = (change: SchemaDiff['changes'][number]) =>
+			change.meta?.lookupReplacement === undefined
+				? getGeneratorPhase(change.kind)
+				: getGeneratorPhase('create_index') + 0.5;
+		const phaseOrderedChanges = [...standaloneChanges].sort(
+			(left, right) => phase(left) - phase(right),
 		);
 		const referencedKeyConflicts =
 			collectReferencedKeyRemovalConflicts(phaseOrderedChanges);
@@ -728,9 +769,22 @@ export async function runGeneratorPlan(input: {
 							schema,
 							change.meta.readdress as TableReaddressDeclaration,
 						)
-					: generateMigrationSQL(
-							{ ...executableDiff, physical: diff.physical, changes: [change] },
-							{ includeDestructive: true },
+					: generateMigrationSQLForPhysicalDiff(
+							{
+								...executableDiff,
+								changes: [
+									change,
+									...(change.kind === 'create_table'
+										? (automaticByTable.get(change.table) ?? [])
+										: []),
+								],
+							},
+							{
+								includeDestructive: true,
+								schemaName: schema,
+								fkAutoIndex: diff.physical.fkAutoIndex,
+								separateIndexReplacementSteps: true,
+							},
 						),
 			...(change.kind === 'readdress_table' && change.meta?.readdress
 				? { readdress: change.meta.readdress as TableReaddressDeclaration }
@@ -973,10 +1027,16 @@ export async function runGeneratorPlan(input: {
 				},
 			});
 		}
-		const steps = linearizeGeneratedManagedStepDependencies([
-			...ordinarySteps,
-			...lifecycleSteps,
-		]);
+		const isAdoption = (step: NormalizedManagedStep) =>
+			step.lifecycle?.kind === 'adoption' ||
+			step.lifecycle?.kind === 'adoption-refused';
+		const steps = linearizeGeneratedManagedStepDependencies(
+			[
+				...lifecycleSteps.filter(isAdoption),
+				...ordinarySteps,
+				...lifecycleSteps.filter((step) => !isAdoption(step)),
+			].map((step, order) => ({ ...step, order })),
+		);
 		const plan = asDurableGeneratorPlan(material, steps);
 		const planDigest = transitionPlanDigest(
 			plan as unknown as InProcessProvenPlan,
@@ -1023,4 +1083,27 @@ export async function runGeneratorPlan(input: {
 	} finally {
 		await pool.end();
 	}
+}
+
+export function refuseAdoptionCombination(operation: string): PlanResult {
+	return {
+		compareKind: 'unsupported',
+		proveKind: 'blocked',
+		assessment: {
+			...assessment(),
+			decision: 'blocked',
+			assurance: 'unproven',
+			reasons: [
+				{
+					code: 'unsupported-transition',
+					detail: `Cannot combine pending explicit adoption with ${operation}: apply the adoption and the transition separately to retain the transition approval and execution contract`,
+					scope: [],
+					changes: [],
+				},
+			],
+		},
+		persisted: false,
+		runId: null,
+		planDigest: null,
+	};
 }

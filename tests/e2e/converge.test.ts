@@ -7635,6 +7635,257 @@ describe('convergePg', () => {
 		).resolves.toBe(true);
 	});
 
+	describe('P01 physical automatic foreign-key index plans', () => {
+		const parents = table('parents', false);
+		const children: TableIR = {
+			...table('children', false),
+			columns: [
+				{ name: 'id', type: 'integer', nullable: false },
+				{ name: 'parent_id', type: 'integer', nullable: false },
+			],
+			foreignKeys: [
+				{
+					columns: ['parent_id'],
+					references: { table: 'parents', columns: ['id'] },
+				},
+			],
+		};
+
+		it('A9 ignores a carried name when automatic allocation is disabled (#1286)', async () => {
+			const pool = await getTestPool();
+			const target = `${schema}_p01_disabled`;
+			await createSchema(target);
+			try {
+				const enabled = createPgPhysicalModel({
+					mode: 'logical',
+					model: model([parents, children]),
+					schema: target,
+				});
+				expect(
+					enabled.model.getTable('children')?.foreignKeys[0]?.autoIndexName,
+				).toBe('idx_children_parent_id');
+				const disabled = createPgPhysicalModel({
+					mode: 'physical',
+					model: enabled.model,
+					schema: target,
+					fkAutoIndex: false,
+				});
+				await expect(
+					convergePhysicalPg(pool, disabled, { initialize: 'pristine' }),
+				).rejects.toMatchObject({
+					refusal: 'unsupported-change',
+					detail: expect.stringContaining('children.parent_id'),
+				});
+				expect(
+					(
+						await pool.query(
+							'SELECT pg_catalog.to_regclass($1)::text AS parent, pg_catalog.to_regclass($2)::text AS child',
+							[`${target}.parents`, `${target}.children`],
+						)
+					).rows,
+				).toEqual([{ parent: null, child: null }]);
+				await expect(convergePhysicalPg(pool, enabled)).resolves.toMatchObject({
+					kind: 'applied',
+				});
+				expect(
+					(
+						await pool.query(
+							'SELECT pg_get_indexdef($1::regclass, 1, false) AS key',
+							[`${target}.idx_children_parent_id`],
+						)
+					).rows,
+				).toEqual([{ key: 'parent_id' }]);
+			} finally {
+				await dropSchema(target);
+			}
+		});
+
+		it('A12 retires the authored partial and preserves the suffix OID without adopting it', async () => {
+			const pool = await getTestPool();
+			const target = `${schema}_p01_retire`;
+			await createSchema(target);
+			try {
+				const authored = {
+					...children,
+					indexes: [
+						{
+							name: 'idx_children_parent_id',
+							columns: ['parent_id'],
+							where: 'parent_id > 0',
+						},
+					],
+				};
+				const read = async () =>
+					(
+						await pool.query(
+							'SELECT to_regclass($1)::oid::text AS partial, to_regclass($2)::oid::text AS automatic',
+							[
+								`${target}.idx_children_parent_id`,
+								`${target}.idx_children_parent_id_fk`,
+							],
+						)
+					).rows[0]!;
+				const indexEvents = async () =>
+					(
+						await pool.query(
+							`SELECT DISTINCT address_name AS name, event_kind AS kind
+					 FROM "${target}".dbsp_ledger_event WHERE address_kind = 'index'
+					 ORDER BY name, kind`,
+						)
+					).rows;
+				await expect(
+					convergePg(pool, model([parents, authored]), {
+						schema: target,
+						initialize: 'pristine',
+					}),
+				).resolves.toMatchObject({ kind: 'applied' });
+				const before = await read();
+				expect(before).toEqual({
+					partial: expect.any(String),
+					automatic: expect.any(String),
+				});
+				expect(await indexEvents()).toEqual([
+					{ name: 'idx_children_parent_id', kind: 'intent' },
+					{ name: 'idx_children_parent_id', kind: 'observed' },
+				]);
+				await expect(
+					convergePg(pool, model([parents, children]), {
+						schema: target,
+					}),
+				).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
+				expect(await read()).toEqual({
+					partial: null,
+					automatic: before.automatic,
+				});
+				expect(await indexEvents()).toEqual([
+					{ name: 'idx_children_parent_id', kind: 'absent' },
+					{ name: 'idx_children_parent_id', kind: 'intent' },
+					{ name: 'idx_children_parent_id', kind: 'observed' },
+					{ name: 'idx_children_parent_id', kind: 'retire-intent' },
+				]);
+				await expect(
+					convergePg(pool, model([parents, children]), {
+						schema: target,
+						mode: 'check',
+					}),
+				).resolves.toEqual({ kind: 'no-drift' });
+			} finally {
+				await dropSchema(target);
+			}
+		});
+
+		it('A13 compares an automatic index exactly like its authored counterpart (#1427)', async () => {
+			const pool = await getTestPool();
+			const target = `${schema}_p01_plan`;
+			await createSchema(target);
+			try {
+				const initial = createPgPhysicalModel({
+					mode: 'logical',
+					model: model([parents, children]),
+					schema: target,
+				});
+				for (const statement of generateDDL(initial))
+					await pool.query(statement);
+				await pool.query(
+					`ALTER INDEX "${target}".idx_children_parent_id RENAME TO idx_children_parent_id_fk`,
+				);
+				await pool.query(
+					`ALTER TABLE "${target}".parents ADD COLUMN code integer`,
+				);
+				const withoutCompatibilityCarriers = (snapshot: ModelIR) =>
+					model(
+						[...snapshot.tables.values()].map((item) => ({
+							...item,
+							primaryKeyName: `pk_${item.name}`,
+							foreignKeys: item.foreignKeys.map((fk) => ({
+								...fk,
+								name: 'fk_children_parent_id',
+							})),
+						})),
+					);
+				const existing = withoutCompatibilityCarriers(
+					await createPgAdapter(pool).introspect({ schema: target }),
+				);
+				const desired = (authored: boolean) =>
+					createPgPhysicalModel({
+						mode: 'physical',
+						schema: target,
+						model: model(
+							[...existing.tables.values()].map((item) =>
+								item.name === 'children' && !authored
+									? { ...item, indexes: [] }
+									: item,
+							),
+						),
+					});
+				const read = async (
+					client: Parameters<Parameters<typeof planPgTransitionRun>[1]>[0],
+				) =>
+					withoutCompatibilityCarriers(
+						await createPgAdapter(client as unknown as pg.PoolClient, {
+							borrowedClient: true,
+						}).introspect({ schema: target }),
+					);
+				expect(
+					(
+						await planPgTransitionRun(desired(true), read, pool, {
+							persist: false,
+						})
+					).kind,
+				).toBe('no-drift');
+				expect(
+					(
+						await planPgTransitionRun(desired(false), read, pool, {
+							persist: false,
+						})
+					).kind,
+				).toBe('no-drift');
+				const automatic = desired(false);
+				expect(
+					automatic.model.getTable('children')?.foreignKeys[0]?.autoIndexName,
+				).toBe('idx_children_parent_id');
+				const withUnique = createPgPhysicalModel({
+					mode: 'physical',
+					schema: target,
+					model: model(
+						[...automatic.model.tables.values()].map((item) =>
+							item.name === 'parents'
+								? {
+										...item,
+										indexes: [
+											{
+												name: 'parents_code_idx',
+												unique: true,
+												columns: ['code'],
+											},
+										],
+									}
+								: item,
+						),
+					),
+				});
+				const proven = await planPgTransitionRun(withUnique, read, pool, {
+					persist: false,
+				});
+				expect(proven.kind).toBe('proven');
+				if (proven.kind !== 'proven')
+					throw new Error(
+						'Expected the independent unique-index transition to prove',
+					);
+				expect(
+					proven.plan.declarations?.declarations
+						.filter(
+							({ address }) =>
+								address.kind === 'index' && address.parent?.name === 'children',
+						)
+						.map(({ address }) => address.name),
+				).toEqual(['idx_children_parent_id_fk']);
+			} finally {
+				await dropSchema(target);
+			}
+		});
+	});
+
 	it('plans no schema drift when introspection adds transport provenance', async () => {
 		const pool = await getTestPool();
 		const source = `${schema}_catalogue_plan`;

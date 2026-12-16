@@ -12,6 +12,7 @@ import type {
 import { canonicalResourceParent } from '@dbsp/types';
 import { splitCheckConstraintState } from '../check-expression.js';
 import { renderColumnDbType } from '../db-type.js';
+import type { PgIndexFact } from '../physical-model/automatic-indexes.js';
 import { decideColumnEmission } from './column-emission-decision.js';
 import {
 	classifyGeneratedMutation,
@@ -205,6 +206,7 @@ type V3CheckDeclaration = {
 type V3IndexDeclaration = {
 	readonly kind: 'index';
 	readonly index: GeneratedIndexDeclaration;
+	readonly automaticForeignKeyIndex?: true;
 };
 /** Enum names live only in TargetBinding; labels are the declaration. */
 type V3EnumDeclaration = {
@@ -748,6 +750,9 @@ function generatedPostconditionForChangeUnchecked(input: {
 		return v3Payload({
 			canonicalFormVersion: 1,
 			kind: 'index',
+			...(change.meta?.automaticForeignKeyIndex === true
+				? { automaticForeignKeyIndex: true as const }
+				: {}),
 			index: {
 				method: index.method ?? 'btree',
 				unique: index.unique === true,
@@ -1174,6 +1179,20 @@ export function createPgGeneratedManagedStep(input: {
 		change: input.change,
 		schema: input.schema,
 	});
+	const observed = input.change.meta?.observedIndex as PgIndexFact | undefined;
+	const expectedCatalogueIdentity: CatalogueIdentity | undefined =
+		input.change.meta?.protectedIndexRemoval === true && observed !== undefined
+			? {
+					engine: 'postgresql',
+					format: 2,
+					value: {
+						oid: observed.oid,
+						tableOid: observed.tableOid,
+						definition: observed.definition,
+						tablespace: observed.tablespace,
+					},
+				}
+			: undefined;
 	return {
 		stepKey: input.stepKey,
 		order: input.order,
@@ -1188,6 +1207,9 @@ export function createPgGeneratedManagedStep(input: {
 		classification,
 		requiresVacancy: createsAddress(input.change),
 		...(expectedDeclaration === undefined ? {} : { expectedDeclaration }),
+		...(expectedCatalogueIdentity === undefined
+			? {}
+			: { expectedCatalogueIdentity }),
 		replayPolicy: classification === 'removal' ? 'fresh-live-only' : 'recorded',
 	};
 }

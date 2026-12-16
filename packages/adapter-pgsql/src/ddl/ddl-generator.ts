@@ -17,6 +17,7 @@ import type {
 	TableIR,
 } from '@dbsp/types';
 import type { NamingPlugin } from '../naming-plugin.js';
+import type { PgAutomaticIndex } from '../physical-model/automatic-indexes.js';
 import {
 	createPgPhysicalModel,
 	pgForeignKeyName,
@@ -24,7 +25,6 @@ import {
 } from '../physical-model/index.js';
 import { getPostgresqlCapabilitiesTargetVersion } from '../postgresql-capabilities.js';
 import { validateIdentifier, validateSqlExpression } from '../validate.js';
-import { shouldEmitAutoFkIndex } from './fk-index-coverage.js';
 import { normalizeOptionalBoolean } from './generated-source-normalizers.js';
 import {
 	assertCreateIndexesSupported,
@@ -74,6 +74,7 @@ export interface GenerateDDLOptions {
 	 * @default true
 	 */
 	readonly fkAutoIndex?: boolean;
+	readonly automaticIndexes?: readonly PgAutomaticIndex[];
 	/** Naming plugin for logical-model callers. Physical models omit this option. */
 	readonly naming?: NamingPlugin;
 	/** Dialect capabilities — unsupported index features throw during DDL generation */
@@ -145,14 +146,7 @@ export function generateDDL(
 					(column) =>
 						column.unique === true && column.uniqueConstraintName === undefined,
 				) ||
-				table.foreignKeys.some(
-					(fk) =>
-						fk.name === undefined ||
-						(fk.columns.length === 1 &&
-							shouldEmitAutoFkIndex(table, fk.columns[0]!) &&
-							renderOptions.fkAutoIndex !== false &&
-							fk.autoIndexName === undefined),
-				) ||
+				table.foreignKeys.some((fk) => fk.name === undefined) ||
 				table.indexes.some((index) => index.name === undefined),
 	);
 	if (naming !== undefined || needsPhysicalNames) {
@@ -171,6 +165,7 @@ export function generateDDL(
 				? {}
 				: { schemaName: renderOptions.schemaName }),
 			fkAutoIndex: physical.fkAutoIndex,
+			automaticIndexes: physical.automaticIndexes,
 		});
 	}
 	const {
@@ -181,6 +176,15 @@ export function generateDDL(
 	} = renderOptions;
 
 	const tables = Array.from(schema.tables.values());
+	const automaticIndexes =
+		renderOptions.automaticIndexes ??
+		(resolvedFkAutoIndex
+			? createPgPhysicalModel({
+					mode: 'physical',
+					model: schema,
+					schema: schemaName ?? 'public',
+				}).automaticIndexes
+			: []);
 	const scope = collectModelScopeEvidence(schema, {
 		includeEnums: sup(caps, caps?.supportsDDLEnumTypes),
 	});
@@ -192,10 +196,11 @@ export function generateDDL(
 		schemaName,
 		caps,
 		fkAutoIndex: resolvedFkAutoIndex,
+		automaticIndexes,
 		includeDropStatements,
 	};
 	assertCreateIndexesSupported(
-		collectGeneratedCreateIndexSpecs(tables, schemaName, resolvedFkAutoIndex),
+		collectGeneratedCreateIndexSpecs(tables, schemaName, automaticIndexes),
 		indexContextFromCaps(caps),
 	);
 
@@ -282,41 +287,18 @@ function requiredPhysicalIndexName(idx: IndexIR, tableName: string): string {
 function collectGeneratedCreateIndexSpecs(
 	tables: readonly TableIR[],
 	schemaName: string | undefined,
-	fkAutoIndex: boolean,
+	automaticIndexes: readonly PgAutomaticIndex[],
 ): IndexRenderSpec[] {
-	const specs: IndexRenderSpec[] = [];
-	for (const table of tables) {
-		for (const idx of table.indexes) {
-			specs.push(buildIndexRenderSpec(table.name, idx, schemaName));
-		}
-		if (!fkAutoIndex) continue;
-		for (const fk of table.foreignKeys) {
-			const fkCol = fk.columns[0];
-			if (
-				fk.columns.length === 1 &&
-				fkCol &&
-				shouldEmitAutoFkIndex(table, fkCol)
-			) {
-				const autoIndexName = fk.autoIndexName;
-				if (autoIndexName === undefined)
-					throw new Error(
-						'physical automatic foreign-key index name is missing from the model',
-					);
-				specs.push(
-					buildIndexRenderSpec(
-						table.name,
-						{
-							name: autoIndexName,
-							columns: [fkCol],
-							unique: false,
-						},
-						schemaName,
-					),
-				);
-			}
-		}
-	}
-	return specs;
+	return [
+		...tables.flatMap((table) =>
+			table.indexes.map((index) =>
+				buildIndexRenderSpec(table.name, index, schemaName),
+			),
+		),
+		...automaticIndexes.map(({ table, index }) =>
+			buildIndexRenderSpec(table, index, schemaName),
+		),
+	];
 }
 
 function indexContextFromCaps(
