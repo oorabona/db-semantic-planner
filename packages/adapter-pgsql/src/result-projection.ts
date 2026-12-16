@@ -17,6 +17,13 @@ export type ResultRange = {
 	readonly range: readonly (ResultSlot & { readonly name: string })[];
 	/** Physical source identity; only RowDescription establishes its actual width. */
 	readonly physicalTable?: string;
+	/** Public path for server-owned columns of an open local range. */
+	readonly publicPrefix?: string;
+	/** Two occurrences of one local source return the same number of fields. */
+	readonly sourceWidthKey?: string;
+	/** Nested local include assembled from all server positions in this range. */
+	readonly nestedPublicKey?: string;
+	readonly presenceName?: string;
 };
 
 export type ResultTarget = ResultSlot | ResultRange;
@@ -94,6 +101,14 @@ function isProjection(value: unknown): value is ResultProjection {
 				isRecord(target) && Array.isArray(target.range)
 					? (target.physicalTable === undefined ||
 							typeof target.physicalTable === 'string') &&
+						(target.publicPrefix === undefined ||
+							typeof target.publicPrefix === 'string') &&
+						(target.sourceWidthKey === undefined ||
+							typeof target.sourceWidthKey === 'string') &&
+						(target.nestedPublicKey === undefined ||
+							typeof target.nestedPublicKey === 'string') &&
+						(target.presenceName === undefined ||
+							typeof target.presenceName === 'string') &&
 						target.range.every(
 							(slot: unknown) => isSlot(slot) && typeof slot.name === 'string',
 						)
@@ -148,6 +163,17 @@ function describeSlot(
 	field: FieldDef,
 ): BoundSlot {
 	return { key: slot?.key ?? field.name, conversion: slot?.conversion };
+}
+
+function describeRangeSlot(
+	range: ResultRange,
+	declared: ReadonlyMap<string, ResultSlot>,
+	field: FieldDef,
+): BoundSlot {
+	const slot = declared.get(field.name);
+	return slot === undefined
+		? { key: `${range.publicPrefix ?? ''}${field.name}`, conversion: undefined }
+		: describeSlot(slot, field);
 }
 
 function addAlternative(alternatives: BoundSlot[], slot: BoundSlot): void {
@@ -215,10 +241,37 @@ function associateTargets(
 				const run = runs[targetIndex]!;
 				for (let index = run.start; index < run.end; index++)
 					bound[index]!.push(
-						describeSlot(declared.get(fields[index]!.name), fields[index]!),
+						describeRangeSlot(target, declared, fields[index]!),
 					);
 			}
 			return bound;
+		}
+	}
+	if (
+		suppliesNames &&
+		targets.length > 1 &&
+		targets.every(
+			(target): target is ResultRange =>
+				'range' in target &&
+				target.sourceWidthKey !== undefined &&
+				target.sourceWidthKey === (targets[0] as ResultRange).sourceWidthKey,
+		) &&
+		fields.length % targets.length === 0
+	) {
+		const width = fields.length / targets.length;
+		const names = fields.slice(0, width).map((field) => field.name);
+		if (
+			targets.every((_, index) =>
+				fields
+					.slice(index * width, (index + 1) * width)
+					.every((field, offset) => field.name === names[offset]),
+			)
+		) {
+			return fields.map((field, index) => {
+				const target = targets[Math.floor(index / width)]!;
+				const declared = new Map(target.range.map((slot) => [slot.name, slot]));
+				return [describeRangeSlot(target, declared, field)];
+			});
 		}
 	}
 	if (ranges === 0) {
@@ -305,7 +358,7 @@ function associateTargets(
 				if (suppliesNames) {
 					addAlternative(
 						possible[index]!,
-						describeSlot(declared.get(field.name), field),
+						describeRangeSlot(target, declared, field),
 					);
 				} else {
 					// The description of a set operation supplies the left names only.

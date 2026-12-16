@@ -43,6 +43,7 @@ import {
 } from './binding-registry.js';
 import {
 	commonKnownArrayType,
+	guardArrayFamilyResult,
 	guardInferredArrayValue,
 	guardTypedArrayValue,
 	isKnownNativeArrayType,
@@ -365,12 +366,9 @@ function columnType(
 	if (output?.nativeArrayType !== undefined) return output.nativeArrayType;
 	const source = output?.source;
 	if (source?.kind === 'modelColumn') {
-		const sourced = resolveAddressedColumnMetadata(
-			source.table,
-			source.column,
-			ctx,
-			state,
-		);
+		const sourced =
+			output?.producerColumn ??
+			resolveAddressedColumnMetadata(source.table, source.column, ctx, state);
 		if (sourced?.originalDbType) {
 			const type = renderColumnDbType(sourced, ctx.schema).trim();
 			validateDbType(type);
@@ -400,7 +398,8 @@ function comparisonType(
 	const source = output?.source;
 	const col =
 		source?.kind === 'modelColumn'
-			? resolveAddressedColumnMetadata(source.table, source.column, ctx, state)
+			? (output?.producerColumn ??
+				resolveAddressedColumnMetadata(source.table, source.column, ctx, state))
 			: output === undefined &&
 					(operand.range.source === 'declared' ||
 						binding.pendingOutputNames !== undefined)
@@ -646,7 +645,7 @@ function comparison(
 	if (operator === 'like' || operator === 'ilike')
 		return compileLike(left, rhs(right, ctx, state), operator === 'ilike');
 	const rightNode = rhs(right, ctx, state, operand);
-	return compileComparison(
+	const result = compileComparison(
 		op(operator),
 		left,
 		arrayType !== undefined &&
@@ -656,6 +655,30 @@ function comparison(
 			? guardInferredArrayValue(right.value, rightNode, arrayType, 'comparison')
 			: rightNode,
 	);
+	if (
+		operand !== undefined &&
+		operand.kind !== 'aggregate' &&
+		right.kind === 'parameter' &&
+		Array.isArray(right.value) &&
+		'ParamRef' in rightNode
+	) {
+		const { binding, identifier } = address(operand, ctx);
+		const output =
+			binding.outputs?.get(identifier) ??
+			binding.outputsByLogicalKey?.get(operand.column);
+		if (
+			output?.arrayFamily === true &&
+			columnType(operand, ctx, state) === undefined
+		)
+			return guardArrayFamilyResult(
+				right.value,
+				rightNode,
+				left,
+				result,
+				'comparison',
+			);
+	}
+	return result;
 }
 function from(range: ResolvedRange, ctx: CompilerContext): Node {
 	const local = sourceBindingFor(ctx.scope, queryLocal(range.table));

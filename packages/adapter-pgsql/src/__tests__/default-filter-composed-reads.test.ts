@@ -493,7 +493,7 @@ describe('a name reads the visible CTE of that name', () => {
 		},
 	);
 
-	it('keeps the SQL of an opted-out cte or lateral include of the shadowed target', () => {
+	it('uses the visible CTE for an opted-out lateral include of the shadowed target', () => {
 		const { local, under } = shadowedCte();
 		const off = local.withoutDefaultFilters().withSchema('probe');
 		const body = (strategy: 'cte' | 'lateral') =>
@@ -511,7 +511,7 @@ describe('a name reads the visible CTE of that name', () => {
 			params: [[1], [false]],
 		});
 		expect(dumped(body('lateral'))).toEqual({
-			sql: `${USERS_ACTIVE_CTE} SELECT posts.*, users_lat_0.id AS "author.id", users_lat_0.active AS "author.active", users_lat_0.__dbsp_presence_author AS __dbsp_presence_author FROM probe.posts LEFT JOIN LATERAL (SELECT users_inner_0.id, users_inner_0.active, users_inner_0.id AS __dbsp_presence_author FROM probe.users AS users_inner_0 WHERE users_inner_0.id = posts."authorId") AS users_lat_0 ON true`,
+			sql: `${USERS_ACTIVE_CTE} SELECT posts.*, users_lat_0.id AS "author.id", users_lat_0.active AS "author.active", users_lat_0.__dbsp_presence_author AS __dbsp_presence_author FROM probe.posts LEFT JOIN LATERAL (SELECT users_inner_0.id, users_inner_0.active, users_inner_0.id AS __dbsp_presence_author FROM users AS users_inner_0 WHERE users_inner_0.id = posts."authorId") AS users_lat_0 ON true`,
 			params: [[1], [false]],
 		});
 	});

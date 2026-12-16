@@ -1324,30 +1324,31 @@ describe('characterisation: read types through positional merges over local rela
 	const TYPED_BODY = 'x AS (SELECT users.id, users.amount AS total FROM users)';
 	const AMOUNT = ['total', { table: 'users', column: 'amount', js: 'bigint' }];
 
-	it("reads an anchor's unaliased expression after an aligned recursive merge", () => {
-		const compiled = cteQuery(
-			[
-				walk(
-					{
-						type: 'select',
-						from: 'users',
-						select: columns(
-							{ kind: 'column', column: 'id' },
-							lower({ kind: 'column', column: 'name' }),
-						),
-					},
-					{
-						type: 'select',
-						from: 'walk',
-						select: columns(ref_('walk.id'), lower(ref_('walk.lower'))),
-						where: where('id', 'eq', 0),
-					},
-				),
-			],
-			readWalk('lower'),
-		);
-		expect(compiled.sql).toBe(
-			'WITH RECURSIVE walk AS (SELECT users.id, lower(users.name) FROM users UNION ALL SELECT walk.id, lower(walk.lower) FROM walk WHERE walk.id = $1) SELECT walk.lower FROM walk',
+	it("requires an alias before a recursive step reads an anchor's expression", () => {
+		expect(() =>
+			cteQuery(
+				[
+					walk(
+						{
+							type: 'select',
+							from: 'users',
+							select: columns(
+								{ kind: 'column', column: 'id' },
+								lower({ kind: 'column', column: 'name' }),
+							),
+						},
+						{
+							type: 'select',
+							from: 'walk',
+							select: columns(ref_('walk.id'), lower(ref_('walk.lower'))),
+							where: where('id', 'eq', 0),
+						},
+					),
+				],
+				readWalk('lower'),
+			),
+		).toThrow(
+			"Local relation 'walk' does not project expression column 'lower'.",
 		);
 	});
 
@@ -1463,7 +1464,7 @@ describe('characterisation: read types through positional merges over local rela
 		expect(metadata(compiled)).toEqual([AMOUNT]);
 	});
 
-	it("keeps a typed body's recursive target untyped beside an unnamed function (#1237)", () => {
+	it("keeps a typed body's recursive target beside an unnamed function (#1237)", () => {
 		const lit = lower({ kind: 'literal', value: 'X' });
 		const compiled = cteQuery(
 			[
@@ -1484,10 +1485,10 @@ describe('characterisation: read types through positional merges over local rela
 			],
 			readWalk('total'),
 		);
-		expect(metadata(compiled)).toEqual([]);
+		expect(metadata(compiled)).toEqual([AMOUNT]);
 	});
 
-	it("keeps a typed body's recursive star untyped (#1237)", () => {
+	it("keeps a typed body's recursive star typed (#1237)", () => {
 		const compiled = cteQuery(
 			[
 				...typedBody(),
@@ -1503,7 +1504,7 @@ describe('characterisation: read types through positional merges over local rela
 			],
 			readWalk('total'),
 		);
-		expect(metadata(compiled)).toEqual([]);
+		expect(metadata(compiled)).toEqual([AMOUNT]);
 	});
 
 	it('keeps an agreed fixed read type beside an unnamed expression in a set operation', () => {
@@ -1546,52 +1547,57 @@ describe('characterisation: read types through positional merges over local rela
 		expect(metadata(compiled)).toEqual([AMOUNT]);
 	});
 
-	it('drops a read type after a star over a body with two unnamed targets (#1237)', () => {
-		const compiled = cteQuery(
-			[
-				{
-					kind: 'simpleCte',
-					name: 'c',
-					query: {
-						type: 'select',
-						from: 'users',
-						select: columns(lower({ kind: 'column', column: 'name' }), {
-							kind: 'function',
-							name: 'upper',
-							args: ['name'],
-						}),
-					},
-				},
-				walk(
+	it('requires aliases before a recursive step reads two computed outputs (#1237)', () => {
+		expect(() =>
+			cteQuery(
+				[
 					{
-						type: 'select',
-						from: 'c',
-						select: columns(
-							{ kind: 'column', column: '*' },
-							ref_('u.amount', 'total'),
-						),
-						joins: [
-							{ table: 'users', alias: 'u', type: 'inner', on: eq('u.id', 1) },
-						],
+						kind: 'simpleCte',
+						name: 'c',
+						query: {
+							type: 'select',
+							from: 'users',
+							select: columns(lower({ kind: 'column', column: 'name' }), {
+								kind: 'function',
+								name: 'upper',
+								args: ['name'],
+							}),
+						},
 					},
-					{
-						type: 'select',
-						from: 'walk',
-						select: columns(
-							ref_('walk.lower'),
-							ref_('walk.upper'),
-							ref_('walk.total'),
-						),
-						where: where('total', 'eq', 0),
-					},
-				),
-			],
-			readWalk('total'),
+					walk(
+						{
+							type: 'select',
+							from: 'c',
+							select: columns(
+								{ kind: 'column', column: '*' },
+								ref_('u.amount', 'total'),
+							),
+							joins: [
+								{
+									table: 'users',
+									alias: 'u',
+									type: 'inner',
+									on: eq('u.id', 1),
+								},
+							],
+						},
+						{
+							type: 'select',
+							from: 'walk',
+							select: columns(
+								ref_('walk.lower'),
+								ref_('walk.upper'),
+								ref_('walk.total'),
+							),
+							where: where('total', 'eq', 0),
+						},
+					),
+				],
+				readWalk('total'),
+			),
+		).toThrow(
+			"Local relation 'walk' does not project expression column 'lower'.",
 		);
-		expect(compiled.sql).toBe(
-			'WITH RECURSIVE c AS (SELECT lower(users.name), upper(users.name) FROM users), walk AS (SELECT c.*, u.amount AS total FROM c JOIN users AS u ON u.id = $1 UNION ALL SELECT walk.lower, walk.upper, walk.total FROM walk WHERE walk.total = $2) SELECT walk.total FROM walk',
-		);
-		expect(metadata(compiled)).toEqual([]);
 	});
 
 	it('drops a read type after a star over a batch of values (#1237)', () => {
@@ -1667,48 +1673,51 @@ describe('characterisation: read types through positional merges over local rela
 		expect(metadata(compiled)).toEqual([]);
 	});
 
-	it('keeps a recursive step with reordered columns untyped', () => {
-		const compiled = cteQuery(
-			[
-				walk(
-					{
-						type: 'select',
-						from: 'users',
-						select: columns(
-							{ kind: 'column', column: 'amount', as: 'a' },
-							{ kind: 'column', column: 'amount', as: 'b' },
-							lower({ kind: 'column', column: 'name' }),
-							{ kind: 'column', column: 'id', as: 'depth' },
-						),
-						where: where('id', 'eq', 1),
-					},
-					{
-						type: 'select',
-						from: 'walk',
-						select: columns(
-							ref_('walk.b', 'a'),
-							ref_('u.other', 'b'),
-							lower(ref_('walk.lower')),
-							ref_('u.nextId', 'depth'),
-						),
-						joins: [
-							{
-								table: 'users',
-								alias: 'u',
-								type: 'inner',
-								on: eq('u.id', exprRef('walk.depth')),
-							},
-						],
-					},
-					{ maxDepth: 3 },
-				),
-			],
-			readWalk('a', 'b'),
+	it('requires an alias before a reordered recursive step reads an expression', () => {
+		expect(() =>
+			cteQuery(
+				[
+					walk(
+						{
+							type: 'select',
+							from: 'users',
+							select: columns(
+								{ kind: 'column', column: 'amount', as: 'a' },
+								{ kind: 'column', column: 'amount', as: 'b' },
+								lower({ kind: 'column', column: 'name' }),
+								{ kind: 'column', column: 'id', as: 'depth' },
+							),
+							where: where('id', 'eq', 1),
+						},
+						{
+							type: 'select',
+							from: 'walk',
+							select: columns(
+								ref_('walk.b', 'a'),
+								ref_('u.other', 'b'),
+								lower(ref_('walk.lower')),
+								ref_('u.nextId', 'depth'),
+							),
+							joins: [
+								{
+									table: 'users',
+									alias: 'u',
+									type: 'inner',
+									on: eq('u.id', exprRef('walk.depth')),
+								},
+							],
+						},
+						{ maxDepth: 3 },
+					),
+				],
+				readWalk('a', 'b'),
+			),
+		).toThrow(
+			"Local relation 'walk' does not project expression column 'lower'.",
 		);
-		expect(metadata(compiled)).toEqual([]);
 	});
 
-	it("drops a typed body's read type beside a declared table's star (#1237)", () => {
+	it("keeps a typed body's read type beside a declared table's star (#1237)", () => {
 		const compiled = cteQuery(
 			[
 				...typedBody(),
@@ -1742,6 +1751,6 @@ describe('characterisation: read types through positional merges over local rela
 		expect(compiled.sql).toBe(
 			`WITH RECURSIVE ${TYPED_BODY}, walk AS (SELECT articles.*, read.total FROM articles JOIN x AS read ON articles."authorId" = read.id UNION ALL SELECT walk.* FROM walk WHERE walk.id = $1) SELECT walk.id, walk.total FROM walk`,
 		);
-		expect(metadata(compiled)).toEqual([]);
+		expect(metadata(compiled)).toEqual([AMOUNT]);
 	});
 });

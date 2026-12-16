@@ -342,6 +342,43 @@ export function guardInferredArrayValue(
 	};
 }
 
+/**
+ * Check a bound array in PostgreSQL's own expression type. The witness assigns
+ * the parameter's type before its subscript is parsed; no branch type is cast.
+ * The check wraps the result, so a preceding non-null COALESCE arm cannot skip it.
+ */
+export function guardArrayFamilyResult(
+	value: unknown,
+	param: Node,
+	witness: Node,
+	result: Node,
+	label: string,
+): Node {
+	if (!Array.isArray(value) || hasCustomPostgresSerializer(value))
+		return result;
+	const check = guardColumnArrayNulls([value], [param], () => label);
+	if (check === undefined) return result;
+	const typedWitness = {
+		CoalesceExpr: { args: [witness, param] },
+	} as Node;
+	return {
+		CaseExpr: {
+			args: [
+				{
+					CaseWhen: {
+						expr: orExpr(
+							{ NullTest: { arg: typedWitness, nulltesttype: 'IS_NULL' } },
+							check,
+						),
+						result,
+					},
+				},
+			],
+			defresult: nullConstNode(),
+		},
+	};
+}
+
 export function batchMutationLabel(
 	operation: 'insert into' | 'upsert into' | 'update',
 	table: SqlIdentifier,

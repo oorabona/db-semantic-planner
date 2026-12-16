@@ -154,24 +154,54 @@ export const joinIncludeHandler: IncludeHandler = {
 		}
 
 		// Build the JOIN (LEFT or INNER based on decision.joinType)
-		const targetBinding = relationBinding({
-			qualifier: queryLocal(targetAlias),
-			kind: 'declared-table',
-			logicalTable: targetTable,
-		});
+		const targetBinding = relationBinding(
+			target.cteName === undefined
+				? {
+						qualifier: queryLocal(targetAlias),
+						kind: 'declared-table',
+						logicalTable: targetTable,
+					}
+				: {
+						qualifier: queryLocal(targetAlias),
+						kind: 'join-alias',
+						...(target.outputs !== undefined && {
+							outputs: new Map(
+								[...target.outputs].map(([key, output]) => [
+									queryLocal(key),
+									output,
+								]),
+							),
+						}),
+						...(target.openOutputs && { openOutputs: true }),
+						...(target.openPhysicalRow && { openPhysicalRow: true }),
+						...(target.hasUnnamed && { hasUnnamed: true }),
+						...(target.ambiguousOutputs && {
+							ambiguousOutputs: target.ambiguousOutputs,
+						}),
+						...(target.pendingOutputNames && {
+							pendingOutputNames: target.pendingOutputNames,
+						}),
+					},
+		);
 		const scopedCtx: CompilerContext = {
 			...ctx,
 			scope: queryScope(
 				[
-					...((
-						ctx.scope ??
-						queryScopeForBindingProjections(
-							ctx.bindingNames,
-							ctx.relationTargetProjections,
-						)
-					)?.bindings.values() ?? []),
-					...(relationBindingFor(ctx.scope, targetBinding.qualifier) ===
-					undefined
+					...[
+						...((
+							ctx.scope ??
+							queryScopeForBindingProjections(
+								ctx.bindingNames,
+								ctx.relationTargetProjections,
+							)
+						)?.bindings.values() ?? []),
+					].filter(
+						(binding) =>
+							target.cteName === undefined ||
+							binding.qualifier !== targetBinding.qualifier,
+					),
+					...(target.cteName !== undefined ||
+					relationBindingFor(ctx.scope, targetBinding.qualifier) === undefined
 						? [targetBinding]
 						: []),
 				],
@@ -211,6 +241,12 @@ export const joinIncludeHandler: IncludeHandler = {
 				targets.push(sqlResTarget(sqlColumnRefStar(queryLocal(targetAlias))));
 			} else {
 				for (const col of columns) {
+					if (col === '*') {
+						targets.push(
+							sqlResTarget(sqlColumnRefStar(queryLocal(targetAlias))),
+						);
+						continue;
+					}
 					const outputAlias =
 						columnAliases?.[col] ?? `${hydrationPrefix}.${col}`;
 					targets.push(
@@ -227,15 +263,17 @@ export const joinIncludeHandler: IncludeHandler = {
 			targets.splice(
 				0,
 				targets.length,
-				...decision.payloadShape.columns.map((column) =>
-					sqlResTarget(
-						sqlColumnRef(
-							queryLocal(column.physicalName),
-							queryLocal(targetAlias),
-						),
-						queryLocal(column.outputLabel),
-					),
-				),
+				...(target.openOutputs
+					? [sqlResTarget(sqlColumnRefStar(queryLocal(targetAlias)))]
+					: decision.payloadShape.columns.map((column) =>
+							sqlResTarget(
+								sqlColumnRef(
+									queryLocal(column.physicalName),
+									queryLocal(targetAlias),
+								),
+								queryLocal(column.outputLabel),
+							),
+						)),
 			);
 		}
 		const presence = decision.payloadShape?.presence;

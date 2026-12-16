@@ -724,6 +724,7 @@ export type SqlJsonAggOptions = {
 		nulls: 'FIRST' | 'LAST' | 'DEFAULT';
 	}[];
 	columnValueOverrides?: ReadonlyMap<string, Node>;
+	wholeRowOverlay?: true;
 	orderBy?: readonly SqlIdentifier[];
 	orderByFallback?: boolean;
 };
@@ -781,12 +782,28 @@ export function sqlJsonAggSubquery(
 			FuncCall: {
 				funcname: [stringNode('to_jsonb')],
 				args: [
-					{ ColumnRef: { fields: [stringNode(identifierText(innerAlias))] } },
+					options?.wholeRowOverlay
+						? sqlColumnRefStar(innerAlias)
+						: {
+								ColumnRef: { fields: [stringNode(identifierText(innerAlias))] },
+							},
 				],
 			} as FuncCall,
 		};
 	}
-	if (options?.childNodes?.length) {
+	if (options?.wholeRowOverlay) {
+		const args: Node[] = [];
+		for (const [key, value] of options.columnValueOverrides ?? [])
+			args.push(stringConstNode(key), value);
+		for (const child of options.childNodes ?? [])
+			args.push(stringConstNode(identifierText(child.key)), child.node);
+		row = {
+			FuncCall: {
+				funcname: [stringNode('jsonb_build_array')],
+				args: [row, jsonObjectChunks(args)],
+			} as FuncCall,
+		};
+	} else if (options?.childNodes?.length) {
 		const args: Node[] = [];
 		for (const child of options.childNodes) {
 			args.push(stringConstNode(identifierText(child.key)), child.node);

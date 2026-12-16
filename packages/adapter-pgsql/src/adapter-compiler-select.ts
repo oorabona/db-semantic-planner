@@ -76,6 +76,7 @@ import {
 import { MAX_DEPTH_LIMIT } from './recursive/cte-compiler.js';
 import {
 	assertProjectedJsonContainerCanBeAggregated,
+	requireRelationTargetColumn,
 	resolveRelationTarget,
 } from './relation-target-projection.js';
 import {
@@ -649,6 +650,7 @@ function injectAndValidateRelationColumns(
 	enrichedUnifiedDecisions: PlanDecision[],
 	relationColumnsMap: Map<string, RelationColumnEntry[]>,
 	model: import('@dbsp/types').ModelIR | undefined,
+	deps: AdapterCompilerDeps,
 ): void {
 	if (relationColumnsMap.size === 0) return;
 
@@ -689,6 +691,18 @@ function injectAndValidateRelationColumns(
 				(d.columns as string[])[0] === '*'
 			)
 		) {
+			const local = resolveRelationTarget(queryLocal(d.targetTable), deps);
+			if (local.cteName !== undefined) {
+				for (const column of d.columns)
+					if (column !== '*')
+						requireRelationTargetColumn(
+							local,
+							queryLocal(column),
+							'selected column',
+							d.relationName,
+						);
+				continue;
+			}
 			const targetTable = model.getTable(d.targetTable as string);
 			if (targetTable) {
 				const validColumnNames = new Set(
@@ -893,6 +907,17 @@ function buildTrustedRelationColumnOutputDescriptor(
 	const shape = trustedRelationColumnShape(trusted.cardinality);
 	if (shape === undefined) return undefined;
 	const sourceTable = trusted.hops.at(-1)?.target ?? trusted.targetTable;
+	const local = resolveRelationTarget(queryLocal(sourceTable), deps);
+	const projected =
+		local.outputs?.get(trusted.selectedColumn) ??
+		local.outputsByLogicalKey?.get(trusted.selectedColumn);
+	if (projected !== undefined && trusted.cardinality === 'one') {
+		return {
+			...projected,
+			outputKey: decision.alias ?? projected.outputKey,
+			logicalKey: decision.alias ?? projected.logicalKey,
+		};
+	}
 	const table = model?.getTable(sourceTable);
 	const column = table?.columns.find(
 		(candidate) =>
@@ -994,7 +1019,7 @@ function buildPhysicalRelationColumnOutputDescriptor(
 					(descriptor.source.kind === 'modelColumn'
 						? descriptor.source.column
 						: decision.column),
-				shape: { kind: 'scalar', cardinality: 'one' },
+				shape: descriptor.shape,
 			};
 		}
 	}
@@ -1248,6 +1273,7 @@ export function compileSelectEnvelope<T = unknown>(
 				enrichedUnifiedDecisions,
 				relationColumnsMap,
 				deps.model,
+				deps,
 			);
 		}
 
@@ -1414,6 +1440,7 @@ export function compileSelectEnvelope<T = unknown>(
 		sql: result.sql,
 		parameters: result.parameters,
 		ast: result.ast,
+		targetRecords: result.targetRecords,
 		rootTable: plan.rootTable,
 		model: resolvedModelForCompiler,
 		...(deps.relationTargetProjections !== undefined && {

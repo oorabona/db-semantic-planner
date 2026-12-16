@@ -2933,7 +2933,7 @@ related_categories | select ancestorName, descendantName`,
 		expect(result.ast?.bindingOutputSchemas?.has('all_users')).not.toBe(true);
 	});
 
-	it('inherits SELECT * output schema through binding chains and rejects unknown columns', () => {
+	it('leaves a physical SELECT * binding open until PostgreSQL resolves its columns', () => {
 		const result = compile(
 			'users | select * | bind A\nA | select foo | bind B\nB | select bar',
 			schema,
@@ -2941,7 +2941,7 @@ related_categories | select ancestorName, descendantName`,
 
 		expect(result.success).toBe(false);
 		expect(result.errors[0]?.message).toMatch(
-			/Column 'foo' is not projected by NQL binding 'A'/,
+			/Column 'bar' is not projected by NQL binding 'B'/,
 		);
 	});
 

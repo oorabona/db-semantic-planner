@@ -208,16 +208,33 @@ export function expressionNativeArrayType(
 					: undefined;
 	const name = source?.kind === 'modelColumn' ? source.column : nameInBinding;
 	const metadata =
-		table === undefined
+		output?.producerColumn ??
+		(table === undefined
 			? undefined
 			: (ctx.typeLookupModel ?? ctx.model)
 					?.getTable(table)
-					?.columns.find((item) => item.name === name);
+					?.columns.find((item) => item.name === name));
 	if (metadata?.originalDbType === undefined) return undefined;
 	const type = renderColumnDbType(metadata, ctx.schema);
 	return isKnownNativeArrayType(type)
 		? arrayAssignmentBaseType(type)
 		: undefined;
+}
+
+export function expressionHasArrayFamily(
+	column: string,
+	ctx: ExpressionCompilerContext,
+): boolean {
+	const dot = column.indexOf('.');
+	const binding =
+		dot < 0
+			? currentExpressionBinding(ctx)
+			: expressionRelationBinding(column.slice(0, dot), ctx);
+	const name = dot < 0 ? column : column.slice(dot + 1);
+	const output =
+		binding.outputs?.get(queryLocal(name)) ??
+		binding.outputsByLogicalKey?.get(name);
+	return binding.kind !== 'declared-table' && output?.arrayFamily === true;
 }
 
 /**
@@ -261,13 +278,18 @@ export function expressionColumnIdentifier(
 	const output =
 		binding.outputs?.get(queryLocal(column)) ??
 		binding.outputsByLogicalKey?.get(column);
+	if (binding.ambiguousOutputs?.has(column))
+		throw new Error(
+			`Local relation '${binding.qualifier}' has ambiguous output '${column}'. Select distinct aliases.`,
+		);
+	requirePendingOutputName(binding, column);
 	// A raw/legacy CTE can enter scope without an output list.  Its columns are
 	// still query-local SQL vocabulary; only a known list authorizes rejection.
 	if (binding.outputs === undefined) {
-		requirePendingOutputName(binding, column);
 		return queryLocal(column);
 	}
 	if (output === undefined) {
+		if (binding.openOutputs) return queryLocal(column);
 		throw new Error(
 			`Local relation '${binding.qualifier}' does not project expression column '${column}'.`,
 		);
@@ -370,6 +392,12 @@ function resolvedExpressionRelationBinding(
 		return relationBinding({
 			qualifier: identifier,
 			kind: 'join-alias',
+			...(aliasAuthority.openOutputs && { openOutputs: true }),
+			...(aliasAuthority.openPhysicalRow && { openPhysicalRow: true }),
+			...(aliasAuthority.hasUnnamed && { hasUnnamed: true }),
+			...(aliasAuthority.ambiguousOutputs && {
+				ambiguousOutputs: aliasAuthority.ambiguousOutputs,
+			}),
 			outputs: new Map(
 				[...aliasAuthority.outputs].map(([key, output]) => [
 					queryLocal(key),

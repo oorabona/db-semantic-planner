@@ -78,6 +78,10 @@ function buildLateralSubquery(
 	ctx: CompilerContext,
 	state: CompilerState,
 ): Node {
+	const localTarget = resolveRelationTarget(
+		queryLocal(targetTable),
+		ctx,
+	).cteName;
 	// Build the correlation condition
 	// LATERAL can reference outer columns directly
 	let whereClause = buildKeyCorrelation(
@@ -115,16 +119,19 @@ function buildLateralSubquery(
 		targetList,
 		fromClause: [
 			sqlRangeVar(
-				resolveDeclaredIdentifier(
-					ctx.declaredNames,
-					ctx.dbCasing ?? 'preserve',
-					{
-						kind: 'table',
-						table: targetTable,
-					},
-				),
+				localTarget ??
+					resolveDeclaredIdentifier(
+						ctx.declaredNames,
+						ctx.dbCasing ?? 'preserve',
+						{
+							kind: 'table',
+							table: targetTable,
+						},
+					),
 				queryLocal(innerAlias),
-				ctx.schema === undefined ? undefined : queryLocal(ctx.schema),
+				localTarget !== undefined || ctx.schema === undefined
+					? undefined
+					: queryLocal(ctx.schema),
 			),
 		],
 		whereClause,
@@ -185,22 +192,24 @@ function compileLateralCascade(
 	state: CompilerState,
 ): { joins: Node[]; targets: Node[]; lateralAlias: string } {
 	const targetTable = decision.targetTable ?? decision.relation;
-	const columns = decision.payloadShape
-		? [
-				...new Set([
-					...decision.payloadShape.columns.map((c) => c.logicalName),
-					...(decision.children ?? []).flatMap((child) =>
-						toColumnList(child.sourceColumn),
-					),
-				]),
-			]
-		: decision.columns;
-	const limit = typeof decision.limit === 'number' ? decision.limit : undefined;
-
 	if (!targetTable) {
 		throw new Error('LATERAL include requires targetTable');
 	}
 	const target = resolveRelationTarget(queryLocal(targetTable), ctx);
+	const columns = target.openOutputs
+		? ['*']
+		: decision.payloadShape
+			? [
+					...new Set([
+						...decision.payloadShape.columns.map((c) => c.logicalName),
+						...(decision.children ?? []).flatMap((child) =>
+							toColumnList(child.sourceColumn),
+						),
+					]),
+				]
+			: decision.columns;
+	const limit = typeof decision.limit === 'number' ? decision.limit : undefined;
+
 	requireRelationTargetColumns(
 		target,
 		toColumnList(targetColumn).map(queryLocal),
@@ -284,20 +293,22 @@ function compileLateralCascade(
 	const joins: Node[] = [join];
 
 	// Build outer SELECT targets referencing the lateral alias
-	const targets: Node[] = decision.payloadShape
-		? decision.payloadShape.columns.map((column) =>
-				sqlResTarget(
-					sqlColumnRef(
-						queryLocal(column.physicalName),
-						queryLocal(lateralAlias),
+	const targets: Node[] = target.openOutputs
+		? [sqlResTarget(sqlColumnRefStar(queryLocal(lateralAlias)))]
+		: decision.payloadShape
+			? decision.payloadShape.columns.map((column) =>
+					sqlResTarget(
+						sqlColumnRef(
+							queryLocal(column.physicalName),
+							queryLocal(lateralAlias),
+						),
+						queryLocal(column.outputLabel),
 					),
-					queryLocal(column.outputLabel),
-				),
-			)
-		: buildLateralTargets(columns, lateralAlias, scopedCtx);
+				)
+			: buildLateralTargets(columns, lateralAlias, scopedCtx);
 
 	const presence = decision.payloadShape?.presence;
-	if (presence)
+	if (presence && !target.openOutputs)
 		targets.push(
 			sqlResTarget(
 				sqlColumnRef(

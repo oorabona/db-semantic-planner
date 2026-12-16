@@ -355,12 +355,20 @@ function compileJsonAggRecursive(
 		queryLocal(targetTable),
 		innerCtx,
 	);
+	const wholeRowOverlay =
+		resolvedTarget.openPhysicalRow === true &&
+		decision.payloadShape !== undefined &&
+		(decision.columns === undefined ||
+			decision.columns.length === 0 ||
+			decision.columns.includes('*'));
 	const shape = jsonAggContainerShape(decision.relationType);
-	let columns = decision.payloadShape
-		? decision.payloadShape.columns.map((column) =>
-				queryLocal(column.publicKey),
-			)
-		: resolveJsonAggProjection(decision, targetTable, innerCtx, shape);
+	let columns = wholeRowOverlay
+		? undefined
+		: decision.payloadShape
+			? decision.payloadShape.columns.map((column) =>
+					queryLocal(column.publicKey),
+				)
+			: resolveJsonAggProjection(decision, targetTable, innerCtx, shape);
 	let columnValueOverrides = decision.payloadShape
 		? new Map(
 				decision.payloadShape.columns.map((column) => [
@@ -431,6 +439,7 @@ function compileJsonAggRecursive(
 			: undefined,
 		{
 			...(childNodes && { childNodes }),
+			...(wholeRowOverlay && { wholeRowOverlay: true }),
 			innerAlias: queryLocal(innerAlias),
 			...(limit !== undefined && { limit }),
 			...(columns && { columns }),

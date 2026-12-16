@@ -10,6 +10,7 @@ import { issuedValueMark, NQL_EXPRESSION_IDENTITY } from '@dbsp/types/internal';
 import type { CoalesceExpr, Node } from '@pgsql/types';
 import {
 	commonKnownArrayType,
+	guardArrayFamilyResult,
 	guardInferredArrayValue,
 } from '../../column-array-null-guard.js';
 import { unwrapIssuedParamIntent } from '../../param-intent.js';
@@ -20,7 +21,11 @@ import type {
 	ExpressionCompilerContext,
 	ExpressionHandler,
 } from '../types.js';
-import { expressionColumnRef, expressionNativeArrayType } from '../types.js';
+import {
+	expressionColumnRef,
+	expressionHasArrayFamily,
+	expressionNativeArrayType,
+} from '../types.js';
 import { bindParameter } from './param-value.js';
 
 /**
@@ -75,40 +80,43 @@ export const coalesceHandler: ExpressionHandler = {
 
 		// Build argument list
 		const argNodes: Node[] = [];
+		const inputs: unknown[] = [];
 
 		// If column is specified, add it first
 		if (column) {
 			argNodes.push(expressionColumnRef(column, ctx));
+			inputs.push(column);
 		}
 
 		// Add args array if present
 		if (args && Array.isArray(args)) {
 			for (const arg of args) {
 				argNodes.push(buildValueNode(arg, ctx, state));
+				inputs.push(arg);
 			}
 		}
 
 		// Add default value if present
 		if (defaultValue !== undefined) {
 			argNodes.push(buildValueNode(defaultValue, ctx, state));
+			inputs.push(defaultValue);
 		}
+		const names = inputs.map((value) =>
+			typeof value === 'string'
+				? value
+				: value &&
+						typeof value === 'object' &&
+						(!ctx.compileNqlSelectExpression ||
+							issuedValueMark(value, NQL_EXPRESSION_IDENTITY) === true) &&
+						'column' in value &&
+						typeof value.column === 'string'
+					? value.column
+					: undefined,
+		);
 		const nativeType = commonKnownArrayType(
-			[column, ...(args ?? []), defaultValue].map((value) => {
-				const name =
-					typeof value === 'string'
-						? value
-						: value &&
-								typeof value === 'object' &&
-								(!ctx.compileNqlSelectExpression ||
-									issuedValueMark(value, NQL_EXPRESSION_IDENTITY) === true) &&
-								'column' in value &&
-								typeof value.column === 'string'
-							? value.column
-							: undefined;
-				return name === undefined
-					? undefined
-					: expressionNativeArrayType(name, ctx);
-			}),
+			names.map((name) =>
+				name === undefined ? undefined : expressionNativeArrayType(name, ctx),
+			),
 		);
 		if (nativeType !== undefined) {
 			for (let index = 0; index < argNodes.length; index++) {
@@ -130,8 +138,25 @@ export const coalesceHandler: ExpressionHandler = {
 		const coalesceExpr: CoalesceExpr = {
 			args: argNodes,
 		};
-
-		return { CoalesceExpr: coalesceExpr };
+		let result: Node = { CoalesceExpr: coalesceExpr };
+		if (nativeType === undefined) {
+			const familyIndex = names.findIndex(
+				(name) => name !== undefined && expressionHasArrayFamily(name, ctx),
+			);
+			const witness = argNodes[familyIndex];
+			if (witness !== undefined)
+				for (const node of argNodes) {
+					if (!('ParamRef' in node)) continue;
+					result = guardArrayFamilyResult(
+						state.parameters[node.ParamRef.number! - 1],
+						node,
+						witness,
+						result,
+						'coalesce',
+					);
+				}
+		}
+		return result;
 	},
 };
 

@@ -36,6 +36,7 @@ import type {
 	AdapterLogger,
 	AdapterStreamOptions,
 	BatchUpdateIntent,
+	ColumnIR,
 	ColumnType,
 	CompiledNqlQuery,
 	CompiledQuery,
@@ -60,7 +61,6 @@ import type {
 	PlanReport,
 	QueryIntent,
 	RecursivePlanReport,
-	SelectIntent,
 	SetOperationIntent,
 	TableIR,
 	TransactionBeginOptions,
@@ -109,6 +109,7 @@ import {
 	validateMutationRowCount,
 } from './adapter-compiler-mutations.js';
 import {
+	compileCteQueryEnvelope,
 	compileCteQuery as compileCteQueryImpl,
 	compileRecursive as compileRecursiveImpl,
 	explicitCteOutputNames,
@@ -154,6 +155,7 @@ import {
 import {
 	dbTypeCastTarget,
 	renderColumnDbType,
+	splitQualifiedIdentifier,
 	validateDbType,
 } from './db-type.js';
 import type { GenerateDDLOptions } from './ddl/index.js';
@@ -184,6 +186,10 @@ import {
 	matchInputResultFor,
 	requireMatchInputArrayTerminal,
 } from './mutations/insert-match-input.js';
+import {
+	normalizeOpenLocalFlatPayloads,
+	normalizeOpenLocalJsonPayloads,
+} from './open-local-json-payload.js';
 import { createParamRef } from './param-ref.js';
 import type { PgPhysicalModel } from './physical-model/index.js';
 import {
@@ -201,11 +207,8 @@ import {
 	fromCompiledQuery,
 	fromOutputDescriptors,
 	type ProjectionEnvelope,
-	type ProjectNamedFieldsExpression,
-	type ProjectNamedFieldsSelection,
 	preserveOneToOne,
 	projectNamedFields,
-	sourceOutputKey,
 } from './projection-envelope.js';
 import { MAX_DEPTH_LIMIT } from './recursive/cte-compiler.js';
 import { queryScopeForBindingProjections } from './relation-target-projection.js';
@@ -254,8 +257,6 @@ import {
 import {
 	isCatalogUuidColumn,
 	isCatalogUuidDeclaration,
-	typeRecursiveWriteSources,
-	writeSourceUuidOutputs,
 } from './write-source-types.js';
 
 // ============================================================================
@@ -2541,6 +2542,66 @@ function resolveRuntimeBindingCteColumnTypes(
 	});
 }
 
+/** A typed runtime binding's cast, rather than a same-named declaration, owns its output. */
+function materializedRuntimeOutputDescriptors(
+	name: string,
+	binding: NqlRuntimeBinding,
+	declaredOutputs: readonly OutputDescriptor[] | undefined,
+	model: ModelIR,
+	schemaName: string | undefined,
+):
+	| readonly (OutputDescriptor & { readonly producerColumn?: ColumnIR })[]
+	| undefined {
+	if (binding.columnTypes === undefined) return declaredOutputs;
+	return binding.columns.map(
+		(column): OutputDescriptor & { readonly producerColumn?: ColumnIR } => {
+			const info = binding.columnTypes?.[column];
+			if (info === undefined)
+				throw new Error(
+					`NQL runtime binding '${name}' is missing type info for projected column '${column}'.`,
+				);
+			const castType = resolvePgTypeForColumnTypeInfo(
+				name,
+				column,
+				info,
+				schemaName,
+			);
+			const matches =
+				declaredOutputs?.filter((entry) => entry.outputKey === column) ?? [];
+			const declared = matches.length === 1 ? matches[0] : undefined;
+			if (
+				info.kind === 'column' &&
+				declared?.source.kind === 'modelColumn' &&
+				declared.shape.kind === 'scalar'
+			) {
+				const source = declared.source;
+				const sourceColumn = model
+					.getTable(source.table)
+					?.columns.find((candidate) => candidate.name === source.column);
+				const defaultType = mapRuntimeBindingColumnType(info.type);
+				const actualOriginal = info.originalDbType ?? defaultType;
+				const declaredOriginal = sourceColumn?.originalDbType ?? defaultType;
+				if (
+					(splitQualifiedIdentifier(castType) !== null ||
+						castType === 'bigint') &&
+					sourceColumn?.type === info.type &&
+					actualOriginal === declaredOriginal
+				)
+					return { ...declared, producerColumn: sourceColumn };
+			}
+			return {
+				outputKey: column,
+				source: {
+					kind: 'expression',
+					reason: 'runtime binding materialization cast',
+					declaredType: castType,
+				},
+				shape: { kind: 'scalar', cardinality: 'one' },
+			};
+		},
+	);
+}
+
 type RuntimeBindingCte = {
 	cte: Node;
 	parameters: readonly unknown[];
@@ -2909,197 +2970,6 @@ type NqlBindingProjectionRegistry = ReadonlyMap<string, ProjectionEnvelope>;
 const COMPILE_MODEL_REQUIRED =
 	'PgAdapter compilation requires a ModelIR; pass { model } to the adapter or to the compile options.';
 
-/**
- * A binding projection has two namespaces. Its input may be a declared model
- * column, but every output alias is SQL-local and is therefore emitted exactly
- * as authored. The input label comes from `sourceOutputKey`.
- */
-function nqlBindingLocalOutputKey(name: string): string {
-	return name;
-}
-
-function addNqlBindingSelection(
-	selections: ProjectNamedFieldsSelection[],
-	inputKey: string,
-	outputKey: string,
-): void {
-	selections.push({ inputKey, outputKey });
-}
-
-function addNqlBindingExpression(
-	expressions: ProjectNamedFieldsExpression[],
-	outputKey: string | undefined,
-	reason: string,
-): void {
-	if (outputKey === undefined) return;
-	expressions.push({ outputKey, reason });
-}
-
-function addNqlBindingStarSelections(
-	source: ProjectionEnvelope,
-	selections: ProjectNamedFieldsSelection[],
-): void {
-	if (source.projection.kind === 'dropped') return;
-	for (const outputKey of source.projection.outputs.keys()) {
-		addNqlBindingSelection(selections, outputKey, outputKey);
-	}
-}
-
-function nqlBindingAliasOutputKey(value: unknown): string | undefined {
-	return typeof value === 'string'
-		? nqlBindingLocalOutputKey(value)
-		: undefined;
-}
-
-function nqlBindingExpressionOutputKey(
-	expr: ExpressionIntent,
-): string | undefined {
-	const record = expr as unknown as Record<string, unknown>;
-	return nqlBindingAliasOutputKey(record.as ?? record.alias);
-}
-
-function buildNqlBindingProjectionShape(
-	source: ProjectionEnvelope,
-	select: SelectIntent | undefined,
-): {
-	selections: ProjectNamedFieldsSelection[];
-	expressions: ProjectNamedFieldsExpression[];
-	preserveOneToOne: boolean;
-} {
-	if (
-		!select ||
-		typeof select !== 'object' ||
-		!('type' in select) ||
-		select.type === 'all'
-	) {
-		return { selections: [], expressions: [], preserveOneToOne: true };
-	}
-
-	const selections: ProjectNamedFieldsSelection[] = [];
-	const expressions: ProjectNamedFieldsExpression[] = [];
-
-	if (select.type === 'fields') {
-		for (const field of select.fields) {
-			if (field === '*') {
-				addNqlBindingStarSelections(source, selections);
-				continue;
-			}
-			const outputKey = sourceOutputKey(source, field);
-			addNqlBindingSelection(selections, outputKey, outputKey);
-		}
-		return { selections, expressions, preserveOneToOne: false };
-	}
-
-	if (select.type === 'aggregate') {
-		for (const field of select.fields ?? []) {
-			const outputKey = sourceOutputKey(source, field);
-			addNqlBindingSelection(selections, outputKey, outputKey);
-		}
-		for (const aggregate of select.aggregates) {
-			addNqlBindingExpression(
-				expressions,
-				nqlBindingAliasOutputKey(aggregate.as),
-				'aggregate projection has no raw column provenance',
-			);
-		}
-		return { selections, expressions, preserveOneToOne: false };
-	}
-
-	for (const expr of select.columns) {
-		const record = expr as unknown as Record<string, unknown>;
-		switch (expr.kind) {
-			case 'column': {
-				const column = record.column;
-				if (column === '*') {
-					addNqlBindingStarSelections(source, selections);
-					break;
-				}
-				if (typeof column !== 'string') {
-					addNqlBindingExpression(
-						expressions,
-						nqlBindingExpressionOutputKey(expr),
-						'column projection could not be resolved',
-					);
-					break;
-				}
-				addNqlBindingSelection(
-					selections,
-					sourceOutputKey(source, column),
-					nqlBindingAliasOutputKey(record.as) ??
-						sourceOutputKey(source, column),
-				);
-				break;
-			}
-			case 'columnAlias': {
-				const column = record.column;
-				const alias = record.alias;
-				if (typeof column !== 'string' || typeof alias !== 'string') {
-					addNqlBindingExpression(
-						expressions,
-						nqlBindingExpressionOutputKey(expr),
-						'column alias projection could not be resolved',
-					);
-					break;
-				}
-				addNqlBindingSelection(
-					selections,
-					sourceOutputKey(source, column),
-					nqlBindingLocalOutputKey(alias),
-				);
-				break;
-			}
-			default:
-				addNqlBindingExpression(
-					expressions,
-					nqlBindingExpressionOutputKey(expr),
-					'expression projection has no raw column provenance',
-				);
-				break;
-		}
-	}
-
-	return { selections, expressions, preserveOneToOne: false };
-}
-
-function projectNqlBindingQueryEnvelope<T = unknown>(
-	source: ProjectionEnvelope<T>,
-	query: QueryIntent,
-	sql: string,
-	parameters: readonly unknown[],
-	hydrationPlan: PlanReport | undefined,
-	ast: Node | undefined,
-	resultProjection: ProjectionEnvelope['resultProjection'],
-): ProjectionEnvelope<T> {
-	const shape = buildNqlBindingProjectionShape(source, query.select);
-
-	if (shape.preserveOneToOne) {
-		return preserveOneToOne(source, {
-			sql,
-			parameters,
-			...(ast !== undefined ? { ast } : {}),
-			...(resultProjection !== undefined && { resultProjection }),
-			...(hydrationPlan !== undefined ? { hydrationPlan } : {}),
-			preserveHydrationPlan: false,
-		});
-	}
-	return projectNamedFields(source, {
-		sql,
-		parameters,
-		...(ast !== undefined ? { ast } : {}),
-		...(resultProjection !== undefined && { resultProjection }),
-		selections: shape.selections,
-		expressions: shape.expressions,
-		...(hydrationPlan !== undefined ? { hydrationPlan } : {}),
-		preserveHydrationPlan: false,
-	});
-}
-
-function getNqlBindingProjection(
-	registry: NqlBindingProjectionRegistry | undefined,
-	name: string,
-): ProjectionEnvelope | undefined {
-	return registry?.get(name);
-}
 // ============================================================================
 // Options
 // ============================================================================
@@ -3981,39 +3851,17 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 									{ classifySource },
 								)));
 			const compiled = compileSelectEnvelope<T>(planReport, options, deps);
-			const registeredSource = getNqlBindingProjection(
-				bindingProjections,
-				bundle.query.from,
-			);
-			return registeredSource
-				? projectNqlBindingQueryEnvelope<T>(
-						registeredSource as ProjectionEnvelope<T>,
-						bundle.query,
-						compiled.sql,
-						compiled.parameters,
-						compiled.hydrationPlan,
-						compiled.ast,
-						compiled.resultProjection,
-					)
-				: compiled;
+			return compiled;
 		}
 		if (bundle.cteQuery !== undefined) {
-			return fromCompiledQuery<T>(
-				guardCompiledQuery(
-					compileCteQueryImpl<T>(
-						bundle.cteQuery,
-						options,
-						this.buildCompileDeps(
-							options,
-							model,
-							bindingNames,
-							bindingProjections,
-						),
-						bindingProjections,
-					),
-					'NQL CTE query',
-				),
+			const compiled = compileCteQueryEnvelope<T>(
+				bundle.cteQuery,
+				options,
+				this.buildCompileDeps(options, model, bindingNames, bindingProjections),
+				bindingProjections,
 			);
+			guardCompiledQuery(finalizeEnvelope<T>(compiled), 'NQL CTE query');
+			return compiled;
 		}
 		if (bundle.setOperation !== undefined) {
 			return fromCompiledQuery<T>(
@@ -4051,6 +3899,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		bundle: CompiledNqlQuery,
 		options: CompileOptions | undefined,
 		model: ModelIR,
+		resolvedLocalProjections?: ReadonlyMap<string, ProjectionEnvelope>,
 	): CompiledQuery<T> {
 		// Binding CTEs and the final statement form one tree (ADR 0012): each
 		// binding body compiled from $1 is shifted after the bindings before it.
@@ -4064,24 +3913,137 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			orderedNqlBindingNames(bundle),
 			localCteNames,
 		);
+		const recursiveSourceNames = new Set([
+			...bindingNamesInOrder,
+			...localCteNames,
+		]);
+		const plannedLeaf = bundle.cteQuery?.ctes.some(
+			({ kind }) => kind === 'rawCte',
+		)
+			? getRelationalReadPolicy(bundle.cteQuery.query)?.planIn?.(
+					sourceClassifier(recursiveSourceNames, undefined),
+				)
+			: undefined;
+		const generatedCteNames = new Set(
+			plannedLeaf?.execution?.includes.flatMap((include) =>
+				include.cteRange === undefined ? [] : [include.cteRange.alias],
+			) ?? [],
+		);
+		for (const name of generatedCteNames) recursiveSourceNames.add(name);
 		const bindingNames =
 			bindingNamesInOrder.length > 0 ? new Set(bindingNamesInOrder) : undefined;
-		const bindingProjections = new Map<string, ProjectionEnvelope>();
+		const bindingProjections = new Map<string, ProjectionEnvelope>(
+			resolvedLocalProjections,
+		);
 		const selectedSources = new Set<string>();
 		const fallbackSources = new Map<number, string>();
-		const knownSourceTypes = new Map<string, ReadonlySet<string>>();
 		const writeSources: NqlWriteSourceContext = {
 			record(name, fallback) {
 				if (fallback) fallbackSources.set(ctes.length, name);
 				else selectedSources.add(name);
 			},
 			...(bundle.cteQuery?.ctes.some(({ kind }) => kind === 'rawCte') && {
-				recursiveNames: new Set([...bindingNamesInOrder, ...localCteNames]),
+				recursiveNames: recursiveSourceNames,
 				pendingOutputNames: recursiveOutputNames(bundle, bindingNamesInOrder),
 			}),
 		};
+		const forwardReads = new Map<string, QueryIntent>([
+			...[...(bundle.bindings ?? [])].filter(
+				([name]) =>
+					!bundle.mutationBindings?.has(name) &&
+					!bundle.runtimeBindings?.has(name),
+			),
+			...(bundle.cteQuery?.ctes.flatMap((cte) =>
+				cte.kind === 'simpleCte' ? [[cte.name, cte.query] as const] : [],
+			) ?? []),
+		]);
+		const rawCteNames = new Set(
+			bundle.cteQuery?.ctes.flatMap((cte) =>
+				cte.kind === 'rawCte' ? [cte.name] : [],
+			) ?? [],
+		);
+		const previewing = new Set<string>();
+		const previewed = new Set<string>();
+		const builtBindings = new Set<string>();
+		const previewForwardRead = (name: string): void => {
+			if (
+				writeSources.recursiveNames === undefined ||
+				previewed.has(name) ||
+				builtBindings.has(name)
+			)
+				return;
+			const query = forwardReads.get(name);
+			if (query === undefined) return;
+			if (
+				(rawCteNames.has(query.from) || generatedCteNames.has(query.from)) &&
+				!resolvedLocalProjections?.has(query.from)
+			)
+				return;
+			if (previewing.has(name))
+				throw new Error(
+					`Recursive binding '${name}' has an insoluble producer dependency.`,
+				);
+			previewing.add(name);
+			try {
+				previewForwardRead(query.from);
+				const compiled = this.compileNqlBundleLeafEnvelope(
+					{ query },
+					options,
+					model,
+					writeSources.recursiveNames,
+					bindingProjections,
+					writeSources,
+				);
+				const explicit =
+					writeSources.pendingOutputNames?.get(name) ?? new Set<string>();
+				const sourcePending =
+					bindingProjections.get(query.from)?.pendingOutputNames !== undefined;
+				// The compiled records establish the labels of direct field reads.
+				// An expression list can still contain unaliased outputs that a
+				// forward consumer must not address before the body is emitted.
+				const provisional =
+					query.select?.type === 'expressions' &&
+					(sourcePending ||
+						writeSources.pendingOutputNames?.has(name) === true);
+				bindingProjections.set(name, {
+					...(provisional
+						? projectNamedFields(compiled, {
+								sql: compiled.sql,
+								parameters: compiled.parameters,
+								...(compiled.ast !== undefined && { ast: compiled.ast }),
+								selections: [...explicit].map((key) => ({
+									inputKey: key,
+									outputKey: key,
+								})),
+								...(compiled.resultProjection !== undefined && {
+									resultProjection: compiled.resultProjection,
+								}),
+							})
+						: compiled),
+					...(bindingProjections.get(query.from)?.sourceTypeUnresolved && {
+						sourceTypeUnresolved: true,
+					}),
+					...(provisional
+						? {
+								pendingOutputNames: explicit,
+							}
+						: {}),
+				});
+				previewed.add(name);
+			} finally {
+				previewing.delete(name);
+			}
+		};
 
 		for (const name of bindingNamesInOrder) {
+			previewForwardRead(bundle.bindings?.get(name)?.from ?? '');
+			const mutation = bundle.mutationBindings?.get(name);
+			previewForwardRead(
+				mutation && 'source' in mutation && typeof mutation.source === 'string'
+					? mutation.source
+					: '',
+			);
+			if (previewed.has(name)) bindingProjections.delete(name);
 			const runtimeBinding = bundle.runtimeBindings?.get(name);
 			if (runtimeBinding !== undefined) {
 				// Every runtime binding is compiled against the CTEs already
@@ -4096,6 +4058,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				const declaredOutputs =
 					runtimeBinding.declaredOutputs ??
 					bundle.bindingOutputSchemas?.get(name)?.declaredOutputs;
+				const materializedOutputs = materializedRuntimeOutputDescriptors(
+					name,
+					runtimeBinding,
+					declaredOutputs,
+					model,
+					deps.schemaName,
+				);
 				const materializedRuntimeBinding =
 					declaredOutputs !== undefined &&
 					runtimeBinding.declaredOutputs === undefined
@@ -4128,16 +4097,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						sql: '',
 						parameters: [],
 						columns: runtimeBinding.columns,
-						...(declaredOutputs !== undefined && { declaredOutputs }),
+						...(materializedOutputs !== undefined && {
+							declaredOutputs: materializedOutputs,
+						}),
 						emittedOutputKeys: physicalOutputKeys,
 					}),
 					effectiveUuidOutputs:
 						compiledRuntimeBinding.materializedUuidOutputs ?? new Set(),
 				});
-				knownSourceTypes.set(
-					emittedBindName(queryLocal(name)),
-					compiledRuntimeBinding.materializedUuidOutputs ?? new Set(),
-				);
+				builtBindings.add(name);
 				continue;
 			}
 
@@ -4172,59 +4140,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					offset: parameters.length,
 				});
 			assertRelationalOutput(compiled.hydrationPlan, 'Relational bodies');
-			const outputSchema = bundle.bindingOutputSchemas?.get(name);
-			const compiledBindingOutputs =
-				compiled.projection.kind === 'known'
-					? compiled.projection.outputs
-					: undefined;
-			const emittedBindingOutputKeys =
-				outputSchema?.declaredOutputs !== undefined &&
-				compiledBindingOutputs !== undefined
-					? new Map(
-							outputSchema.columns.map((column) => {
-								const output =
-									compiledBindingOutputs.get(column) ??
-									[...compiledBindingOutputs.values()].find(
-										(candidate) => candidate.logicalKey === column,
-									);
-								return [column, output?.outputKey ?? column] as const;
-							}),
-						)
-					: undefined;
-			const bindingProjection =
-				outputSchema?.declaredOutputs !== undefined
-					? preserveOneToOne(
-							fromOutputDescriptors({
-								sql: compiled.sql,
-								parameters: compiled.parameters,
-								...(compiled.ast !== undefined && { ast: compiled.ast }),
-								columns: outputSchema.columns,
-								declaredOutputs: outputSchema.declaredOutputs,
-								...(emittedBindingOutputKeys !== undefined && {
-									emittedOutputKeys: emittedBindingOutputKeys,
-								}),
-								...(compiled.hydrationPlan !== undefined && {
-									hydrationPlan: compiled.hydrationPlan,
-								}),
-							}),
-							{
-								sql: compiled.sql,
-								parameters: compiled.parameters,
-								...(compiled.ast !== undefined && { ast: compiled.ast }),
-								...(compiled.resultProjection !== undefined && {
-									resultProjection: compiled.resultProjection,
-								}),
-							},
-						)
+			const bindingProjection: ProjectionEnvelope =
+				((rawCteNames.has(queryIntent.from) ||
+					generatedCteNames.has(queryIntent.from)) &&
+					!resolvedLocalProjections?.has(queryIntent.from)) ||
+				bindingProjections.get(queryIntent.from)?.sourceTypeUnresolved
+					? { ...compiled, sourceTypeUnresolved: true }
 					: compiled;
-			if (
-				writeSources.recursiveNames !== undefined &&
-				bindingBundle.mutation !== undefined
-			)
-				knownSourceTypes.set(
-					cteName,
-					writeSourceUuidOutputs(bindingProjection, model),
-				);
 			ctes.push(
 				commonTableExpression(
 					cteName,
@@ -4242,6 +4164,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					? bindingProjection
 					: { ...bindingProjection, effectiveUuidOutputs },
 			);
+			builtBindings.add(name);
 		}
 
 		const leafBundle: CompiledNqlQuery = {
@@ -4262,6 +4185,19 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			bindingProjections,
 			writeSources,
 		);
+		if (
+			resolvedLocalProjections === undefined &&
+			rawCteNames.size > 0 &&
+			(selectedSources.size > 0 || fallbackSources.size > 0)
+		) {
+			const complete = compiledEnvelope.localCteProjections;
+			if (complete === undefined)
+				throw new Error('Expected completed recursive CTE projections.');
+			const local = new Map(
+				[...complete].filter(([name]) => localCteNames.includes(name)),
+			);
+			return this.compileNqlBundle(bundle, options, model, local);
+		}
 		// Read statements compiled with their own CTEs or set operands return
 		// directly. A plain query bundle can represent a materialized snapshot.
 		if (
@@ -4330,19 +4266,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			fromCompiledQuery(filtered),
 			'the filtered NQL statement',
 		);
-		const typedAst =
-			writeSources.recursiveNames !== undefined
-				? typeRecursiveWriteSources(
-						filteredAst,
-						deps,
-						knownSourceTypes,
-						filtered.parameters,
-					)
-				: filteredAst;
 		const ast = privatelyNameWriteSources(
-			typedAst,
+			filteredAst,
 			writeSourceDefinitions(
-				typedAst,
+				filteredAst,
 				bindingNamesInOrder,
 				selectedSources,
 				fallbackSources,
@@ -4919,21 +4846,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								{ classifySource },
 							);
 			const compiled = compileSelectEnvelope(planReport, options, deps);
-			const registeredSource = getNqlBindingProjection(
-				bindingProjections,
-				query.from,
-			);
-			return registeredSource
-				? projectNqlBindingQueryEnvelope(
-						registeredSource,
-						query,
-						compiled.sql,
-						compiled.parameters,
-						compiled.hydrationPlan,
-						compiled.ast,
-						compiled.resultProjection,
-					)
-				: compiled;
+			return compiled;
 		};
 		const envelope = compileSetOperationEnvelopeImpl(intent, compileFn);
 		return guardCompiledQuery(finalizeEnvelope<T>(envelope), 'set operation');
@@ -5021,6 +4934,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				? []
 				: result.rows.map((row) => materializeResultRow(row, slots));
 		}
+		normalizeOpenLocalJsonPayloads(rows, guardedQuery.hydrationPlan);
+		normalizeOpenLocalFlatPayloads(rows, projection);
 		return {
 			rows,
 			rowCount,
@@ -5079,7 +4994,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				positional: true,
 				read: ({ fields, rows }: QueryResult<unknown[]>) => {
 					const slots = bindResultProjection(projection, fields);
-					return rows.map((row) => materializeResultRow(row, slots) as T);
+					const values = rows.map(
+						(row) => materializeResultRow(row, slots) as T,
+					);
+					normalizeOpenLocalJsonPayloads(values, guardedQuery.hydrationPlan);
+					normalizeOpenLocalFlatPayloads(values, projection);
+					return values;
 				},
 			},
 			'stream',

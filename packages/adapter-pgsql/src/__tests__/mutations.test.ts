@@ -2221,15 +2221,16 @@ insert into narrow from b`.dump().sql;
 			);
 		});
 
-		it('inserts the columns of a binding without a projection', () => {
-			const sql = nqlOrm('preserve').nql`src | where id > 0 | bind b
-insert into dst from b`.dump().sql;
-			expect(insertTail(sql)).toBe(
-				'INSERT INTO dst (id, "createdAt", "authorId") SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1."createdAt" AS "createdAt", __dbsp_write_source_1."authorId" AS "authorId" FROM __dbsp_write_source_1',
+		it('refuses inferred write columns for an open binding', () => {
+			expect(() =>
+				nqlOrm('preserve').nql`src | where id > 0 | bind b
+insert into dst from b`.dump(),
+			).toThrow(
+				"insert-from source 'b' has an open star; provide explicit columns before writing",
 			);
 			expect(
 				() =>
-					nqlOrm('preserve').nql`src | bind b
+					nqlOrm('preserve').nql`src | select id, createdAt, authorId | bind b
 upsert into narrow on id from b`.dump().sql,
 			).toThrow(
 				"Invalid upsert: upsert-from source 'b' projects 'authorId', which table 'narrow' does not have",

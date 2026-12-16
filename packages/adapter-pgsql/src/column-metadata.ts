@@ -24,12 +24,6 @@ type ProjectionSource = {
 	readonly column: ColumnIR;
 };
 
-type ProjectionCandidate = {
-	readonly projection: ColumnMetadataProjection;
-	/** True when the compiler emitted this output label in the target list. */
-	readonly explicitOutputLabel: boolean;
-};
-
 export type ColumnMetadataProjection =
 	| {
 			readonly kind: 'modelColumn';
@@ -337,105 +331,6 @@ function projectionForSource(
 	};
 }
 
-function addCandidate(
-	candidates: Map<string, ProjectionCandidate[]>,
-	outputKey: string,
-	projection: ColumnMetadataProjection,
-	explicitOutputLabel = true,
-): void {
-	const entries = candidates.get(outputKey) ?? [];
-	entries.push({ projection, explicitOutputLabel });
-	candidates.set(outputKey, entries);
-}
-
-function addColumnCandidate(
-	candidates: Map<string, ProjectionCandidate[]>,
-	outputKey: string,
-	source: ProjectionSource | 'ambiguous' | undefined,
-	logicalKey: string,
-): void {
-	if (source === 'ambiguous') {
-		addCandidate(candidates, outputKey, {
-			kind: 'ambiguous',
-			logicalKey,
-			reason: 'projection column resolved to multiple visible model columns',
-		});
-		return;
-	}
-	if (source === undefined) {
-		addCandidate(candidates, outputKey, {
-			kind: 'unresolved',
-			logicalKey,
-			reason: 'projection column could not be resolved to a model column',
-		});
-		return;
-	}
-	addCandidate(candidates, outputKey, projectionForSource(source, logicalKey));
-}
-
-function expandStar(
-	candidates: Map<string, ProjectionCandidate[]>,
-	qualifier: string | undefined,
-	ctx: AliasContext,
-	model: ModelIR,
-	declaredNames: DeclaredNameResolver | undefined,
-): void {
-	const tableNames = qualifier
-		? [...new Set([ctx.aliases.get(qualifier)].filter(Boolean) as string[])]
-		: ctx.visibleTables;
-	for (const tableName of tableNames) {
-		const table = model.getTable(tableName);
-		if (!table) continue;
-		for (const column of table.columns) {
-			addCandidate(
-				candidates,
-				declaredColumnName(declaredNames, tableName, column.name),
-				projectionForSource({ table: tableName, column }),
-				false,
-			);
-		}
-	}
-}
-
-/** PostgreSQL's established labels for lowered SELECT expressions. */
-function legacyLocalOutputLabel(value: unknown): string | undefined {
-	if (!value || typeof value !== 'object') return undefined;
-	const node = value as Record<string, unknown>;
-	if (typeof node.as === 'string') return node.as;
-	switch (node.kind) {
-		case 'column':
-			return node.column as string;
-		case 'window':
-		case 'columnAlias':
-			return node.alias as string;
-		case 'ref':
-			return (node.column as string).split('.').at(-1);
-		case 'star':
-			return '*';
-		case 'function':
-		case 'customFn':
-			return (node.name as string).split('.').at(-1);
-		case 'aggregate':
-			return node.function as string;
-		case 'coalesce':
-			return 'coalesce';
-		case 'case':
-			return 'case';
-		case 'cast':
-			return legacyLocalOutputLabel(node.expr);
-	}
-
-	const fields = columnRefFields(value);
-	if (fields) return stringField(fields.at(-1));
-	const call = node.FuncCall as { funcname?: unknown[] } | undefined;
-	if (call) return stringField(call.funcname?.at(-1));
-	const cast = node.TypeCast as { arg?: unknown } | undefined;
-	if (cast) return legacyLocalOutputLabel(cast.arg);
-	if (node.CoalesceExpr) return 'coalesce';
-	if (node.CaseExpr) return 'case';
-	return undefined;
-}
-
 /** Aggregate equality ignores alias syntax but retains the final output key. */
 export function aggregateProjectionIdentity(aggregate: {
 	readonly as?: string;
@@ -513,111 +408,6 @@ export function rootProjectionLabels(
 	});
 }
 
-function addTargetCandidates(
-	target: unknown,
-	candidates: Map<string, ProjectionCandidate[]>,
-	ctx: AliasContext,
-	model: ModelIR,
-	declaredNames: DeclaredNameResolver | undefined,
-): void {
-	const resTarget = (
-		target as { ResTarget?: { val?: unknown; name?: unknown } }
-	).ResTarget;
-	const value = resTarget ? resTarget.val : target;
-	const outputAlias =
-		typeof resTarget?.name === 'string' ? resTarget.name : undefined;
-	const fields = columnRefFields(value);
-	if (!fields) {
-		const label = outputAlias ?? legacyLocalOutputLabel(value);
-		if (label) {
-			addCandidate(candidates, label, {
-				kind: 'expression',
-				logicalKey: label,
-				reason: 'projection expression has no model column provenance',
-			});
-		}
-		return;
-	}
-
-	const last = fields[fields.length - 1];
-	if (isStarField(last)) {
-		const qualifier =
-			fields.length >= 2 ? stringField(fields[fields.length - 2]) : undefined;
-		if (outputAlias) {
-			addCandidate(candidates, outputAlias, {
-				kind: 'expression',
-				logicalKey: outputAlias,
-				reason: 'aliased star projection has no single model column provenance',
-			});
-			return;
-		}
-		expandStar(candidates, qualifier, ctx, model, declaredNames);
-		return;
-	}
-
-	const dbColumn = stringField(last);
-	if (!dbColumn) {
-		if (outputAlias) {
-			addCandidate(candidates, outputAlias, {
-				kind: 'unresolved',
-				logicalKey: outputAlias,
-				reason: 'projection column reference could not be read',
-			});
-		}
-		return;
-	}
-	const qualifier =
-		fields.length >= 2 ? stringField(fields[fields.length - 2]) : undefined;
-	const source = qualifier
-		? resolveQualifiedColumn(qualifier, dbColumn, ctx, model, declaredNames)
-		: resolveUnqualifiedColumn(dbColumn, ctx, model, declaredNames);
-	addColumnCandidate(
-		candidates,
-		outputAlias ?? dbColumn,
-		source,
-		outputAlias ??
-			(source && source !== 'ambiguous' ? source.column.name : dbColumn),
-	);
-}
-
-function finalizeProjections(
-	candidates: ReadonlyMap<string, readonly ProjectionCandidate[]>,
-): ReadonlyMap<string, ColumnMetadataProjection> | undefined {
-	const projections = new Map<string, ColumnMetadataProjection>();
-	const candidatesByReturnedName = new Map<
-		string,
-		{ label: string; candidate: ProjectionCandidate }[]
-	>();
-	for (const [label, entries] of candidates) {
-		const returnedName = truncateIdentifier(label, 63);
-		const returnedEntries = candidatesByReturnedName.get(returnedName) ?? [];
-		returnedEntries.push(...entries.map((candidate) => ({ label, candidate })));
-		candidatesByReturnedName.set(returnedName, returnedEntries);
-	}
-	for (const [outputKey, returnedEntries] of candidatesByReturnedName) {
-		const explicitEntries = returnedEntries.filter(
-			({ candidate }) => candidate.explicitOutputLabel,
-		);
-		if (returnedEntries.length > 1 && explicitEntries.length > 0) {
-			const labels = [...new Set(returnedEntries.map(({ label }) => label))];
-			if (labels.length > 1) {
-				throw new Error(
-					`Projection output labels '${labels[0]}' and '${labels[1]}' collide after PostgreSQL's 63-byte identifier truncation ('${outputKey}').`,
-				);
-			}
-			throw new Error(
-				`Projection output label '${labels[0]}' is produced by multiple candidates and cannot be returned losslessly.`,
-			);
-		}
-		// PostgreSQL can expand two stars to the same returned key. Preserve the
-		// SQL and leave only that ambiguous key unmapped.
-		if (returnedEntries.length !== 1) continue;
-		const entry = returnedEntries[0]?.candidate.projection;
-		if (entry) projections.set(outputKey, entry);
-	}
-	return projections.size > 0 ? projections : undefined;
-}
-
 export function truncateIdentifier(
 	identifier: string,
 	maxBytes: number,
@@ -656,24 +446,6 @@ function targetListForAst(ast: Node): readonly unknown[] | undefined {
 	return Array.isArray(targetList) ? targetList : undefined;
 }
 
-/** Temporary compile-time local relation shape. P03 (#1223) removes this producer. */
-export function buildLocalColumnProjections(
-	ast: Node,
-	rootTable: string,
-	model: ModelIR | undefined,
-	declaredNames?: DeclaredNameResolver,
-): ReadonlyMap<string, ColumnMetadataProjection> | undefined {
-	const candidates = new Map<string, ProjectionCandidate[]>();
-	if (!model || !hasTableMap(model)) return undefined;
-	const targets = targetListForAst(ast);
-	if (!targets) return undefined;
-	const ctx = buildAliasContext(ast, rootTable, model, declaredNames);
-	for (const target of targets) {
-		addTargetCandidates(target, candidates, ctx, model, declaredNames);
-	}
-	return finalizeProjections(candidates);
-}
-
 function slotForColumn(
 	name: string,
 	key: string,
@@ -696,7 +468,7 @@ type RangeProjection = {
 	readonly targets: readonly ResultTarget[];
 };
 
-function physicalRange(
+export function physicalResultRange(
 	tableName: string | undefined,
 	model: ModelIR | undefined,
 	declaredNames: DeclaredNameResolver | undefined,
@@ -756,7 +528,9 @@ function rangesForResult(
 			qualifier,
 			targets: variable.alias?.colnames?.length
 				? [{ range: [] }]
-				: (projection ?? [physicalRange(declaredTable, model, declaredNames)]),
+				: (projection ?? [
+						physicalResultRange(declaredTable, model, declaredNames),
+					]),
 		});
 	};
 	const visit = (node: Node) => {

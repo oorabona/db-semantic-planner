@@ -74,6 +74,8 @@ through the ORM return model columns under their logical keys (`parentId`).
 A standalone final NQL read preserves full public aliases, even if PostgreSQL truncates both to the same identifier. Use distinct identifiers within PostgreSQL's 63-byte limit for read bindings, final reads that consume an earlier binding, and mutation `RETURNING` results. NQL refuses collisions after truncation before submitting the affected statement.
 The direct `compile()` and adapter `compile()` path refuses those colliding identifiers for a simple read because its query bundle also represents a read used as a binding. A standalone composed `WITH` or set read may preserve both full public aliases.
 
+A local CTE or read binding exposes the columns its SQL actually emits. Give a computed expression an alias before referring to that output from a later query or a relation include; a final read can use the label PostgreSQL returns. A root physical `SELECT * | bind b` keeps the server's open column list, so an unknown column name is left to PostgreSQL. A relation wildcard such as `author.* | flat | bind b` still requires a statically enumerable binding schema and is refused. When a local include relays a physical star, its undeclared columns remain available at runtime under the server's names; TypeScript describes only the model's declared columns.
+
 ### ORM default filters
 
 `orm.nql` applies schema `defaultFilters` to physical table reads, including roots, relation includes and predicates, joins, subqueries, read bindings, CTE bodies and set-operation leaves. An insert or upsert applies the filter of its unambiguous physical source within PostgreSQL's bind limit. A visible CTE can shadow an unqualified source name. Mutation targets and reads introduced by NQL mutation conditions, including relation predicates and subqueries, are unfiltered. A supplied read builder retains its own filter policy. Use `orm.withoutDefaultFilters().nql` to opt out.
@@ -1694,7 +1696,7 @@ console.log(archivedDrafts.sql);
 console.log(archivedDrafts.parameters);
 ```
 
-`insert into … from <binding>` and `upsert into … on … from <binding>` insert the columns the binding projects, by name (a binding without `select` projects every column of its table, and a column it repeats is inserted once); the target's other columns take their defaults, and a projected column the target table does not have is refused by name before SQL runs.
+`insert into … from <binding>` and `upsert into … on … from <binding>` insert the binding's named, closed output columns by name; a repeated column is inserted once. Select the intended columns before binding a physical `*`: an open star may contain server columns absent from the model, so the adapter cannot infer a complete write column list. Give computed expressions an alias before inferring write columns. The target's other columns take their defaults, and a projected column the target table does not have is refused by name before SQL runs.
 
 In `insert into … from <binding>` and `upsert into … on … from <binding>`, an `ANY` predicate on an output of the explicit source binding uses `pg_catalog.uuid[]` when the output's native PostgreSQL UUID type is known. PostgreSQL compares UUID values and rejects entries that it cannot read as UUIDs. Direct table sources use the table's predicate rules.
 

@@ -266,6 +266,24 @@ export function resolveIncludePayloadShapes(
 			);
 		stripJoinColumnsForAggregation(d, intent, flatPaths.has(path));
 		let requested = d.columns;
+		const wildcard =
+			!d.emptyProjection &&
+			(requested === undefined ||
+				requested.length === 0 ||
+				requested.includes('*'));
+		if (strategy === 'json_agg' && wildcard && target.hasUnnamed)
+			throw new Error(
+				`Include payload '${path}' cannot enumerate an unnamed expression. Select a closed, explicitly aliased list.`,
+			);
+		if (
+			strategy === 'json_agg' &&
+			wildcard &&
+			target.openOutputs &&
+			!target.openPhysicalRow
+		)
+			throw new Error(
+				`Include payload '${path}' cannot enumerate a mixed or multi-range open star. Select a closed, explicitly aliased list.`,
+			);
 		if (d.emptyProjection) requested = [];
 		else if (
 			!requested ||

@@ -1045,6 +1045,7 @@ describe('PgAdapter - Coverage Tests', () => {
 					type: 'insert_from',
 					table: 'archive',
 					source: 'src',
+					columns: ['id', 'name', 'cost$1'],
 					sourceQuery: {
 						type: 'select',
 						from: 'items',

@@ -732,7 +732,7 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 				[selectIds().where(inArray('pair', ['(7,blue)'])), left + anySql, rows],
 				[
 					selectIds().where(not(inArray('pair', ['(7,blue)']))),
-					left + `NOT (${anySql})`,
+					`${left}NOT (${anySql})`,
 					[{ id: 2 }],
 				],
 				[
@@ -875,7 +875,7 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 			expect
 				.soft([scalar.dump().sql, scalar.dump().params])
 				.toStrictEqual([
-					left + 'probe_compounds.pair = CAST($1 AS pg_temp.pre_pair)',
+					`${left}probe_compounds.pair = CAST($1 AS pg_temp.pre_pair)`,
 					['(7,blue)'],
 				]);
 			await expect.soft(scalar.all()).resolves.toStrictEqual(rows);
@@ -883,7 +883,7 @@ insert into probe_destination from picked where amount = ANY(${[0.1]}) | select 
 			expect
 				.soft([different.dump().sql, different.dump().params])
 				.toStrictEqual([
-					left + 'probe_compounds.pair <> CAST($1 AS pg_temp.pre_pair)',
+					`${left}probe_compounds.pair <> CAST($1 AS pg_temp.pre_pair)`,
 					['(7,blue)'],
 				]);
 			await expect.soft(different.all()).resolves.toStrictEqual([{ id: 2 }]);
@@ -1720,6 +1720,835 @@ insert into probe_destination from snapshot | select id`;
 				},
 			]);
 		});
+	});
+
+	it('uses a runtime binding materialization cast over stale read metadata (#1513)', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			const model = schema({ origin: { v: { type: 'bigint', js: 'bigint' } } });
+			const adapter = createPgAdapter(client, { borrowedClient: true });
+			const declaredOutputs = [
+				{
+					outputKey: 'v',
+					source: {
+						kind: 'modelColumn',
+						table: 'origin',
+						column: 'v',
+						js: 'bigint',
+					},
+					shape: { kind: 'scalar', cardinality: 'one' },
+				},
+			];
+			const read = (type: 'text' | 'bigint', value: string) =>
+				adapter.compile(
+					{
+						runtimeBindings: new Map([
+							[
+								'b',
+								{
+									columns: ['v'],
+									rows: [{ v: value }],
+									columnTypes: {
+										v: { kind: 'column', type, originalDbType: type },
+									},
+									declaredOutputs,
+								},
+							],
+						]),
+						query: {
+							type: 'select',
+							from: 'b',
+							select: { type: 'fields', fields: ['v'] },
+						},
+					} as never,
+					{ model: model.model },
+				);
+			const text = read('text', 'warm');
+			expect({ sql: text.sql, parameters: text.parameters }).toStrictEqual({
+				sql: 'WITH b(v) AS (SELECT NULL::text AS v WHERE false UNION ALL VALUES (CAST($1 AS text))) SELECT b.v FROM b',
+				parameters: ['warm'],
+			});
+			await expect(adapter.execute(text)).resolves.toStrictEqual([
+				{ v: 'warm' },
+			]);
+			const bigint = read('bigint', '9007199254740993');
+			await expect(adapter.execute(bigint)).resolves.toStrictEqual([
+				{ v: 9007199254740993n },
+			]);
+		} finally {
+			client.release();
+		}
+	});
+
+	it('uses the issued source type for ordinary insert-from and upsert-from predicates (#1507)', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			const uuid = '11111111-1111-4111-8111-111111111111';
+			await client.query(`
+				CREATE TEMP TABLE p03_text_source (id int4 PRIMARY KEY, title text);
+				CREATE TEMP TABLE p03_text_sink (id int4 PRIMARY KEY, title text);
+				CREATE TEMP TABLE p03_uuid_source (id int4 PRIMARY KEY, title uuid);
+				CREATE TEMP TABLE p03_uuid_sink (id int4 PRIMARY KEY, title uuid);
+				INSERT INTO p03_text_source VALUES (1, 'warm');
+				INSERT INTO p03_uuid_source VALUES (2, '${uuid}');
+			`);
+			const id = { type: 'integer', primaryKey: true } as const;
+			const text = { id, title: 'text' } as const;
+			const uuidColumn = {
+				id,
+				title: { type: 'uuid', dbType: 'pg_catalog.uuid' },
+			} as const;
+			const sourceModel = schema({
+				p03_text_source: text,
+				p03_uuid_source: uuidColumn,
+			});
+			const consumerModel = schema({
+				p03_text_source: uuidColumn,
+				p03_text_sink: text,
+				p03_uuid_source: text,
+				p03_uuid_sink: uuidColumn,
+			});
+			const issuer = createOrm({
+				schema: sourceModel,
+				adapter: createPgCompileOnlyAdapter(),
+			});
+			const adapter = createPgAdapter(client, { borrowedClient: true });
+			for (const operation of ['insert', 'upsert'] as const) {
+				for (const kind of ['text', 'uuid'] as const) {
+					const source =
+						kind === 'text' ? 'p03_text_source' : 'p03_uuid_source';
+					const sink = kind === 'text' ? 'p03_text_sink' : 'p03_uuid_sink';
+					const value = kind === 'text' ? 'warm' : uuid;
+					const read = issuer
+						.select(source)
+						.columns(['id', 'title'])
+						.asExpr('read').intent;
+					if (read.kind !== 'subquery')
+						throw new Error('Expected an issued read');
+					const intent = {
+						type: operation === 'insert' ? 'insert_from' : 'upsert_from',
+						table: sink,
+						source: 'p03_bridge',
+						sourceQuery: read.query,
+						columns: ['id', 'title'],
+						where: any('title', [value]),
+						...(operation === 'upsert' && { conflictColumns: ['id'] }),
+					};
+					const compiled =
+						operation === 'insert'
+							? adapter.compileInsertFrom(intent as never, {
+									model: consumerModel.model,
+								})
+							: adapter.compileUpsertFrom(intent as never, {
+									model: consumerModel.model,
+								});
+					const caseKey = `${operation}:${kind}` as const;
+					const expected = {
+						'insert:text': {
+							sql: 'WITH __dbsp_write_source_1 AS (SELECT p03_text_source.id, p03_text_source.title FROM p03_text_source) INSERT INTO p03_text_sink (id, title) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.title AS title FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.title = ANY ($1)',
+							parameters: [['warm']],
+							rows: [{ id: 1, title: 'warm' }],
+						},
+						'upsert:text': {
+							sql: 'WITH __dbsp_write_source_1 AS (SELECT p03_text_source.id, p03_text_source.title FROM p03_text_source) INSERT INTO p03_text_sink (id, title) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.title AS title FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.title = ANY ($1) ON CONFLICT (id) DO UPDATE SET title = excluded.title',
+							parameters: [['warm']],
+							rows: [{ id: 1, title: 'warm' }],
+						},
+						'insert:uuid': {
+							sql: 'WITH __dbsp_write_source_1 AS (SELECT p03_uuid_source.id, p03_uuid_source.title FROM p03_uuid_source) INSERT INTO p03_uuid_sink (id, title) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.title AS title FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.title = ANY (CAST($1 AS pg_catalog.uuid[]))',
+							parameters: [['11111111-1111-4111-8111-111111111111']],
+							rows: [{ id: 2, title: '11111111-1111-4111-8111-111111111111' }],
+						},
+						'upsert:uuid': {
+							sql: 'WITH __dbsp_write_source_1 AS (SELECT p03_uuid_source.id, p03_uuid_source.title FROM p03_uuid_source) INSERT INTO p03_uuid_sink (id, title) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.title AS title FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.title = ANY (CAST($1 AS pg_catalog.uuid[])) ON CONFLICT (id) DO UPDATE SET title = excluded.title',
+							parameters: [['11111111-1111-4111-8111-111111111111']],
+							rows: [{ id: 2, title: '11111111-1111-4111-8111-111111111111' }],
+						},
+					}[caseKey];
+					expect({
+						sql: compiled.sql,
+						parameters: compiled.parameters,
+					}).toStrictEqual({
+						sql: expected.sql,
+						parameters: expected.parameters,
+					});
+					await adapter.execute(compiled);
+					expect(
+						(await client.query(`SELECT id, title FROM ${sink}`)).rows,
+					).toEqual(expected.rows);
+				}
+			}
+		} finally {
+			client.release();
+		}
+	});
+
+	it('uses the final producer type in deferred insert-from and upsert-from (#1463)', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query(`
+				CREATE TEMP TABLE seed (id int4, token text);
+				CREATE TEMP TABLE fallback_rows (id int4, token uuid);
+				CREATE TEMP TABLE audit (id int4 PRIMARY KEY, token text);
+				INSERT INTO seed VALUES (1, 'warm'), (2, 'cool');
+				INSERT INTO fallback_rows VALUES (3, '00000000-0000-0000-0000-000000000003');
+			`);
+			const id = { type: 'integer', primaryKey: true } as const;
+			const text = { id, token: { type: 'text', dbType: 'text' } } as const;
+			const uuid = {
+				id,
+				token: { type: 'uuid', dbType: 'pg_catalog.uuid' },
+			} as const;
+			const issuer = createOrm({
+				schema: schema({ seed: text }),
+				adapter: createPgCompileOnlyAdapter(),
+			});
+			const consumerModel = schema({
+				seed: uuid,
+				fallback_rows: uuid,
+				later: uuid,
+				audit: text,
+			});
+			const consumer = createOrm({
+				schema: consumerModel,
+				adapter: createPgCompileOnlyAdapter(),
+			});
+			const readIds = (from: string): QueryIntent => ({
+				type: 'select',
+				from,
+				select: { type: 'fields', fields: ['id'] },
+			});
+			const source = issuer
+				.select('seed')
+				.columns([exprRef('id').as('id'), exprRef('token').as('token')])
+				.asExpr('read').intent;
+			const fallback = consumer
+				.select('fallback_rows')
+				.columns(['id', 'token'])
+				.asExpr('read').intent;
+			if (source.kind !== 'subquery' || fallback.kind !== 'subquery')
+				throw new Error('Expected issued reads');
+			const adapter = createPgAdapter(client, { borrowedClient: true });
+			const cases = [
+				{
+					type: 'insert_from',
+					layout: 'binding',
+					sql: 'WITH RECURSIVE written AS (INSERT INTO audit (id, token) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.token AS token FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.token = ANY ($1) RETURNING audit.id AS id), __dbsp_write_source_1 AS (SELECT id AS id, token AS token FROM seed), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk) SELECT written.id FROM written',
+				},
+				{
+					type: 'insert_from',
+					layout: 'cte',
+					sql: 'WITH RECURSIVE written AS (INSERT INTO audit (id, token) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.token AS token FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.token = ANY ($1) RETURNING audit.id AS id), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk), __dbsp_write_source_1 AS (SELECT id AS id, token AS token FROM seed) SELECT written.id FROM written',
+				},
+				{
+					type: 'upsert_from',
+					layout: 'binding',
+					sql: 'WITH RECURSIVE written AS (INSERT INTO audit (id, token) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.token AS token FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.token = ANY ($1) ON CONFLICT (id) DO UPDATE SET token = excluded.token RETURNING audit.id AS id), __dbsp_write_source_1 AS (SELECT id AS id, token AS token FROM seed), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk) SELECT written.id FROM written',
+				},
+				{
+					type: 'upsert_from',
+					layout: 'cte',
+					sql: 'WITH RECURSIVE written AS (INSERT INTO audit (id, token) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.token AS token FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.token = ANY ($1) ON CONFLICT (id) DO UPDATE SET token = excluded.token RETURNING audit.id AS id), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk), __dbsp_write_source_1 AS (SELECT id AS id, token AS token FROM seed) SELECT written.id FROM written',
+				},
+			] as const;
+			for (const entry of cases) {
+				await client.query('TRUNCATE audit');
+				if (entry.type === 'upsert_from')
+					await client.query("INSERT INTO audit VALUES (1, 'old')");
+				const ctes = [
+					{
+						kind: 'rawCte',
+						name: 'walk',
+						base: readIds('seed'),
+						step: readIds('walk'),
+						unionAll: false,
+					},
+					...(entry.layout === 'cte'
+						? [{ kind: 'simpleCte', name: 'later', query: source.query }]
+						: []),
+				];
+				const bundle = {
+					bindings: new Map([
+						['written', readIds('audit')],
+						...(entry.layout === 'binding'
+							? [['later', source.query] as const]
+							: []),
+					]),
+					mutationBindings: new Map([
+						[
+							'written',
+							{
+								type: entry.type,
+								table: 'audit',
+								source: 'later',
+								sourceQuery: fallback.query,
+								columns: ['id', 'token'],
+								conflictColumns: ['id'],
+								returning: ['id'],
+								where: any('token', ['warm']),
+							},
+						],
+					]),
+					cteQuery: { kind: 'cteQuery', ctes, query: readIds('written') },
+				};
+				const compiled = adapter.compile(bundle as never, {
+					model: consumerModel.model,
+				});
+				expect({
+					sql: compiled.sql,
+					parameters: compiled.parameters,
+				}).toStrictEqual({
+					sql: entry.sql,
+					parameters: [['warm']],
+				});
+				await expect(adapter.execute(compiled)).resolves.toEqual([{ id: 1 }]);
+				expect(
+					(await client.query('SELECT id, token FROM audit')).rows,
+				).toEqual([{ id: 1, token: 'warm' }]);
+			}
+		} finally {
+			await client.query(
+				'DROP TABLE IF EXISTS pg_temp.audit, pg_temp.fallback_rows, pg_temp.seed',
+			);
+			client.release();
+		}
+	});
+
+	it('uses the final producer composite for a deferred scalar comparison (#1508)', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query(`
+				CREATE TYPE pg_temp.pm_blue AS (a int4, b numeric);
+				CREATE TYPE pg_temp.pm_red AS (a int4, b numeric(3,0));
+				CREATE TEMP TABLE seed (id int4, pair pg_temp.pm_blue);
+				CREATE TEMP TABLE red_seed (id int4, pair pg_temp.pm_red);
+				CREATE TEMP TABLE audit (id int4 PRIMARY KEY, pair pg_temp.pm_blue);
+				CREATE TEMP TABLE audit_red (id int4 PRIMARY KEY, pair pg_temp.pm_red);
+				INSERT INTO seed VALUES (1, ROW(7, 1.4)::pg_temp.pm_blue);
+				INSERT INTO red_seed VALUES (2, ROW(7, 1)::pg_temp.pm_red);
+			`);
+			const id = { type: 'integer', primaryKey: true } as const;
+			const bluePair = {
+				type: 'text',
+				dbType: 'pg_temp.pm_blue',
+				dbTypeKind: 'composite',
+			} as const;
+			const redPair = {
+				type: 'text',
+				dbType: 'pg_temp.pm_red',
+				dbTypeKind: 'composite',
+			} as const;
+			const blue = createOrm({
+				schema: schema({ seed: { id, pair: bluePair } }),
+				adapter: createPgCompileOnlyAdapter(),
+			});
+			const red = createOrm({
+				schema: schema({ red_seed: { id, pair: redPair } }),
+				adapter: createPgCompileOnlyAdapter(),
+			});
+			const consumerModel = schema({
+				seed: { id, pair: redPair },
+				red_seed: { id, pair: redPair },
+				later: { id, pair: redPair },
+				audit: { id, pair: bluePair },
+				audit_red: { id, pair: redPair },
+			});
+			const source = blue
+				.select('seed')
+				.columns([exprRef('id').as('id'), exprRef('pair').as('pair')])
+				.asExpr('read').intent;
+			const redSource = red
+				.select('red_seed')
+				.columns([exprRef('id').as('id'), exprRef('pair').as('pair')])
+				.asExpr('read').intent;
+			if (source.kind !== 'subquery' || redSource.kind !== 'subquery')
+				throw new Error('Expected issued reads');
+			const readIds = (from: string): QueryIntent => ({
+				type: 'select',
+				from,
+				select: { type: 'fields', fields: ['id'] },
+			});
+			const fallback = redSource.query;
+			const cases = [
+				{
+					target: 'audit',
+					producer: source.query,
+					expectedId: 1,
+					sql: 'WITH RECURSIVE written AS (INSERT INTO audit (id, pair) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.pair AS pair FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.pair = CAST($1 AS pg_temp.pm_blue) RETURNING audit.id AS id), __dbsp_write_source_1 AS (SELECT id AS id, pair AS pair FROM seed), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk) SELECT written.id FROM written',
+					stored: [{ id: 1, pair: '(7,1.4)' }],
+				},
+				{
+					target: 'audit_red',
+					producer: redSource.query,
+					expectedId: 2,
+					sql: 'WITH RECURSIVE written AS (INSERT INTO audit_red (id, pair) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.pair AS pair FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.pair = CAST($1 AS pg_temp.pm_red) RETURNING audit_red.id AS id), __dbsp_write_source_1 AS (SELECT id AS id, pair AS pair FROM red_seed), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk) SELECT written.id FROM written',
+					stored: [{ id: 2, pair: '(7,1)' }],
+				},
+			] as const;
+			const adapter = createPgAdapter(client, { borrowedClient: true });
+			for (const entry of cases) {
+				const bundle = {
+					bindings: new Map([
+						['written', readIds(entry.target)],
+						['later', entry.producer],
+					]),
+					mutationBindings: new Map([
+						[
+							'written',
+							{
+								type: 'insert_from',
+								table: entry.target,
+								source: 'later',
+								sourceQuery: fallback,
+								columns: ['id', 'pair'],
+								returning: ['id'],
+								where: eq('pair', '(7,1.4)'),
+							},
+						],
+					]),
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: [
+							{
+								kind: 'rawCte',
+								name: 'walk',
+								base: readIds('seed'),
+								step: readIds('walk'),
+								unionAll: false,
+							},
+						],
+						query: readIds('written'),
+					},
+				};
+				const compiled = adapter.compile(bundle as never, {
+					model: consumerModel.model,
+				});
+				expect({
+					sql: compiled.sql,
+					parameters: compiled.parameters,
+				}).toStrictEqual({
+					sql: entry.sql,
+					parameters: ['(7,1.4)'],
+				});
+				await expect(adapter.execute(compiled)).resolves.toEqual([
+					{ id: entry.expectedId },
+				]);
+				expect(
+					(
+						await client.query(
+							`SELECT id, pair::text AS pair FROM ${entry.target}`,
+						)
+					).rows,
+				).toEqual(entry.stored);
+			}
+			await client.query('TRUNCATE audit');
+			const walkRelay = createOrm({
+				schema: schema({ walk: { id, pair: redPair } }),
+				adapter: createPgCompileOnlyAdapter(),
+			})
+				.select('walk')
+				.columns([exprRef('id').as('id'), exprRef('pair').as('pair')])
+				.asExpr('read').intent;
+			if (walkRelay.kind !== 'subquery')
+				throw new Error('Expected issued walk read');
+			const walkRead = walkRelay.query;
+			const recursiveBundle = {
+				bindings: new Map([
+					['written', readIds('audit')],
+					['later', walkRead],
+				]),
+				mutationBindings: new Map([
+					[
+						'written',
+						{
+							type: 'insert_from',
+							table: 'audit',
+							source: 'later',
+							sourceQuery: fallback,
+							columns: ['id', 'pair'],
+							returning: ['id'],
+							where: eq('pair', '(7,1.4)'),
+						},
+					],
+				]),
+				cteQuery: {
+					kind: 'cteQuery',
+					ctes: [
+						{
+							kind: 'rawCte',
+							name: 'walk',
+							base: source.query,
+							step: source.query,
+							unionAll: false,
+						},
+					],
+					query: readIds('written'),
+				},
+			};
+			const recursiveModel = schema({
+				seed: { id, pair: bluePair },
+				red_seed: { id, pair: redPair },
+				walk: { id, pair: redPair },
+				later: { id, pair: redPair },
+				audit: { id, pair: bluePair },
+			});
+			const recursive = adapter.compile(recursiveBundle as never, {
+				model: recursiveModel.model,
+			});
+			expect({
+				sql: recursive.sql,
+				parameters: recursive.parameters,
+			}).toStrictEqual({
+				sql: 'WITH RECURSIVE written AS (INSERT INTO audit (id, pair) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.pair AS pair FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.pair = CAST($1 AS pg_temp.pm_blue) RETURNING audit.id AS id), __dbsp_write_source_1 AS (SELECT id AS id, pair AS pair FROM walk), walk AS (SELECT id AS id, pair AS pair FROM seed UNION SELECT id AS id, pair AS pair FROM seed) SELECT written.id FROM written',
+				parameters: ['(7,1.4)'],
+			});
+			await expect(adapter.execute(recursive)).resolves.toEqual([{ id: 1 }]);
+			expect(
+				(await client.query('SELECT id, pair::text AS pair FROM audit')).rows,
+			).toEqual([{ id: 1, pair: '(7,1.4)' }]);
+		} finally {
+			await client.query(
+				'DROP TABLE IF EXISTS pg_temp.audit_red, pg_temp.audit, pg_temp.red_seed, pg_temp.seed; DROP TYPE IF EXISTS pg_temp.pm_blue, pg_temp.pm_red',
+			);
+			client.release();
+		}
+	});
+
+	it('refuses an inferred write with an unnamed source position before inserting (#1525)', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query(`
+				CREATE TEMP TABLE users (id int4 PRIMARY KEY, name text);
+				CREATE TEMP TABLE sink (id int4 PRIMARY KEY, lower text);
+				INSERT INTO users VALUES (1, 'ADA');
+			`);
+			const model = schema({
+				users: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+				sink: { id: { type: 'integer', primaryKey: true }, lower: 'text' },
+			}).model;
+			const adapter = createPgAdapter(client, { borrowedClient: true });
+			let refusal: unknown;
+			try {
+				const compiled = adapter.compileInsertFrom(
+					{
+						type: 'insert_from',
+						table: 'sink',
+						source: 'b',
+						sourceQuery: {
+							type: 'select',
+							from: 'users',
+							select: {
+								type: 'expressions',
+								columns: [
+									{ kind: 'column', column: 'id' },
+									{ kind: 'function', name: 'lower', args: ['name'] },
+								],
+							},
+						},
+					} as never,
+					{ model },
+				);
+				await adapter.execute(compiled);
+			} catch (error) {
+				refusal = error;
+			}
+			expect((await client.query('SELECT id, lower FROM sink')).rows).toEqual(
+				[],
+			);
+			expect(String(refusal)).toMatch(/unnamed.*alias/i);
+		} finally {
+			await client.query('DROP TABLE IF EXISTS pg_temp.sink, pg_temp.users');
+			client.release();
+		}
+	});
+
+	it('refuses inferred write columns from an open physical star (#1525)', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query(`
+				CREATE TEMP TABLE users (id int4 PRIMARY KEY, name text, extra text);
+				CREATE TEMP TABLE sink (id int4 PRIMARY KEY, name text, extra text);
+				INSERT INTO users VALUES (1, 'ADA', 'server-extra');
+			`);
+			const model = schema({
+				users: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+				sink: { id: { type: 'integer', primaryKey: true }, name: 'text' },
+			}).model;
+			const adapter = createPgAdapter(client, { borrowedClient: true });
+			let refusal: unknown;
+			try {
+				const compiled = adapter.compileInsertFrom(
+					{
+						type: 'insert_from',
+						table: 'sink',
+						source: 'b',
+						sourceQuery: {
+							type: 'select',
+							from: 'users',
+							select: { type: 'all' },
+						},
+					} as never,
+					{ model },
+				);
+				await adapter.execute(compiled);
+			} catch (error) {
+				refusal = error;
+			}
+			expect(
+				(await client.query('SELECT id, name, extra FROM sink')).rows,
+			).toEqual([]);
+			expect(String(refusal)).toMatch(
+				/open.*star|star.*open|complete.*source/i,
+			);
+		} finally {
+			await client.query('DROP TABLE IF EXISTS pg_temp.sink, pg_temp.users');
+			client.release();
+		}
+	});
+
+	it('guards array null cells through a merged local array family (#1458)', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query(`
+				CREATE TEMP TABLE p03_ta (id int4, tags text[], reserve text[]);
+				CREATE TEMP TABLE p03_tb (id int4, tags text[], reserve text[]);
+				INSERT INTO p03_ta VALUES (1, ARRAY['blue', NULL], NULL);
+				INSERT INTO p03_tb VALUES (2, NULL, NULL);
+			`);
+			const cols = {
+				id,
+				tags: { type: 'text', dbType: 'TEXT[]' },
+				reserve: { type: 'text', dbType: 'text[]' },
+			} as const;
+			const definition = schema({ p03_ta: cols, p03_tb: cols, merged: cols });
+			const issuer = createOrm({
+				schema: definition,
+				adapter: createPgCompileOnlyAdapter(),
+			});
+			const read = (table: 'p03_ta' | 'p03_tb') => {
+				const issued = issuer
+					.select(table)
+					.columns(['id', 'tags', 'reserve'])
+					.asExpr('read').intent;
+				if (issued.kind !== 'subquery') throw new Error('Expected a subquery');
+				return issued.query;
+			};
+			const parsed = compileNql(
+				'merged | select id, coalesce(tags, reserve, :fallback) as v | order by id',
+				definition.model,
+				undefined,
+				{ params: { fallback: ['fallback', null] } },
+			);
+			if (!parsed.success || parsed.ast?.query === undefined)
+				throw new Error(JSON.stringify(parsed.errors));
+			const adapter = createPgAdapter(client, { borrowedClient: true });
+			const compiled = adapter.compile(
+				{
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: [
+							{
+								kind: 'rawCte',
+								name: 'merged',
+								base: read('p03_ta'),
+								step: read('p03_tb'),
+								unionAll: true,
+							},
+						],
+						query: parsed.ast.query,
+					},
+				},
+				{ model: definition.model },
+			);
+			expect([compiled.sql, compiled.parameters]).toStrictEqual([
+				"WITH RECURSIVE merged AS (SELECT p03_ta.id, p03_ta.tags, p03_ta.reserve FROM p03_ta UNION ALL SELECT p03_tb.id, p03_tb.tags, p03_tb.reserve FROM p03_tb) SELECT merged.id, CASE WHEN COALESCE(merged.tags, $1) IS NULL OR CASE WHEN NOT (($1)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('coalesce: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN COALESCE(merged.tags, merged.reserve, $1) ELSE NULL END AS v FROM merged ORDER BY merged.id ASC",
+				[['fallback', null]],
+			]);
+			await client.query('SET array_nulls=on');
+			await expect(adapter.execute(compiled)).resolves.toStrictEqual([
+				{ id: 1, v: ['blue', null] },
+				{ id: 2, v: ['fallback', null] },
+			]);
+			await client.query('DELETE FROM p03_tb; SET array_nulls=off');
+			await expect(adapter.execute(compiled)).rejects.toMatchObject({
+				code: '22P02',
+			});
+			const predicate = compileNql(
+				'merged | where tags = :expected | select id',
+				definition.model,
+				undefined,
+				{ params: { expected: ['blue', null] } },
+			);
+			if (!predicate.success || predicate.ast?.query === undefined)
+				throw new Error(JSON.stringify(predicate.errors));
+			const conditioned = adapter.compile(
+				{
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: [
+							{
+								kind: 'rawCte',
+								name: 'merged',
+								base: read('p03_ta'),
+								step: read('p03_tb'),
+								unionAll: true,
+							},
+						],
+						query: predicate.ast.query,
+					},
+				},
+				{ model: definition.model },
+			);
+			expect([conditioned.sql, conditioned.parameters]).toStrictEqual([
+				"WITH RECURSIVE merged AS (SELECT p03_ta.id, p03_ta.tags, p03_ta.reserve FROM p03_ta UNION ALL SELECT p03_tb.id, p03_tb.tags, p03_tb.reserve FROM p03_tb) SELECT merged.id FROM merged WHERE CASE WHEN COALESCE(merged.tags, $1) IS NULL OR CASE WHEN NOT (($1)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('comparison: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN merged.tags = $1 ELSE NULL END",
+				[['blue', null]],
+			]);
+			await expect(adapter.execute(conditioned)).rejects.toMatchObject({
+				code: '22P02',
+			});
+			await client.query('SET array_nulls=on');
+			await expect(adapter.execute(conditioned)).resolves.toStrictEqual([
+				{ id: 1 },
+			]);
+		} finally {
+			await client.query('RESET array_nulls');
+			client.release(true);
+		}
+	});
+
+	it('carries a typed runtime array binding to its consumer (#1460)', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			const definition = schema({
+				merged: { id, tags: { type: 'text', dbType: 'text[]' } },
+			});
+			const parsed = compileNql(
+				'merged | select id, coalesce(tags, :fallback) as v',
+				definition.model,
+				undefined,
+				{ params: { fallback: ['fallback', null] } },
+			);
+			if (!parsed.success || parsed.ast?.query === undefined)
+				throw new Error(JSON.stringify(parsed.errors));
+			const adapter = createPgAdapter(client, { borrowedClient: true });
+			const compiled = adapter.compile(
+				{
+					runtimeBindings: new Map([
+						[
+							'merged',
+							{
+								columns: ['id', 'tags'],
+								rows: [{ id: 1, tags: null }],
+								columnTypes: {
+									id: {
+										kind: 'column',
+										type: 'integer',
+										originalDbType: 'integer',
+									},
+									tags: {
+										kind: 'column',
+										type: 'text',
+										originalDbType: 'text[]',
+									},
+								},
+							},
+						],
+					]),
+					query: parsed.ast.query,
+				},
+				{ model: definition.model },
+			);
+			expect([compiled.sql, compiled.parameters]).toStrictEqual([
+				"WITH merged(id, tags) AS (SELECT NULL::integer AS id, NULL::text[] AS tags WHERE false UNION ALL VALUES (CAST($1 AS integer), CAST($2 AS text[]))) SELECT merged.id, CASE WHEN COALESCE(merged.tags, $3) IS NULL OR CASE WHEN NOT (($3)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('coalesce: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($3)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN COALESCE(merged.tags, $3) ELSE NULL END AS v FROM merged",
+				[1, null, ['fallback', null]],
+			]);
+			await client.query('SET array_nulls=on');
+			await expect(adapter.execute(compiled)).resolves.toStrictEqual([
+				{ id: 1, v: ['fallback', null] },
+			]);
+			await client.query('SET array_nulls=off');
+			await expect(adapter.execute(compiled)).rejects.toMatchObject({
+				code: '22P02',
+			});
+		} finally {
+			await client.query('RESET array_nulls');
+			client.release(true);
+		}
+	});
+
+	it('leaves positional array widening to PostgreSQL (#1462)', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query(`
+				CREATE TEMP TABLE p03_small_arm (id int4, tags int2[]);
+				CREATE TEMP TABLE p03_wide_arm (id int4, tags int4[]);
+				INSERT INTO p03_small_arm VALUES (1, ARRAY[1, NULL]::int2[]), (2, NULL);
+				INSERT INTO p03_wide_arm VALUES (3, ARRAY[65536]);
+			`);
+			const definition = schema({
+				p03_small_arm: { id, tags: { type: 'integer', dbType: 'int2[]' } },
+				p03_wide_arm: { id, tags: { type: 'integer', dbType: 'int4[]' } },
+				merged: { id, tags: { type: 'integer', dbType: 'int2[]' } },
+			});
+			const issuer = createOrm({
+				schema: definition,
+				adapter: createPgCompileOnlyAdapter(),
+			});
+			const base = issuer
+				.select('p03_small_arm')
+				.columns(['id', 'tags'])
+				.asExpr('read').intent;
+			const step = issuer
+				.select('p03_wide_arm')
+				.columns(['id', fn('array_append', exprRef('tags'), 100).as('tags')])
+				.asExpr('read').intent;
+			if (base.kind !== 'subquery' || step.kind !== 'subquery')
+				throw new Error('Expected subqueries');
+			const parsed = compileNql(
+				'merged | select id, coalesce(tags, :fallback) as v | order by id',
+				definition.model,
+				undefined,
+				{ params: { fallback: [65536, null] } },
+			);
+			if (!parsed.success || parsed.ast?.query === undefined)
+				throw new Error(JSON.stringify(parsed.errors));
+			const adapter = createPgAdapter(client, { borrowedClient: true });
+			const compiled = adapter.compile(
+				{
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: [
+							{
+								kind: 'rawCte',
+								name: 'merged',
+								base: base.query,
+								step: step.query,
+								unionAll: true,
+							},
+						],
+						query: parsed.ast.query,
+					},
+				},
+				{ model: definition.model },
+			);
+			expect([compiled.sql, compiled.parameters]).toStrictEqual([
+				'WITH RECURSIVE merged AS (SELECT p03_small_arm.id, p03_small_arm.tags FROM p03_small_arm UNION ALL SELECT p03_wide_arm.id, array_append(tags, 100) AS tags FROM p03_wide_arm) SELECT merged.id, COALESCE(merged.tags, $1) AS v FROM merged ORDER BY merged.id ASC',
+				[[65536, null]],
+			]);
+			await client.query('SET array_nulls=on');
+			await expect(adapter.execute(compiled)).resolves.toStrictEqual([
+				{ id: 1, v: [1, null] },
+				{ id: 2, v: [65536, null] },
+				{ id: 3, v: [65536, 100] },
+			]);
+			await client.query('SET array_nulls=off');
+			await expect(adapter.execute(compiled)).rejects.toMatchObject({
+				code: '22P02',
+			});
+		} finally {
+			await client.query('RESET array_nulls');
+			client.release(true);
+		}
 	});
 });
 
@@ -19132,7 +19961,7 @@ copied | select id`,
 				step: ['id', 'alt', 'key'],
 				terms:
 					'SELECT seed.id, seed.key, seed.alt FROM seed UNION SELECT walk.id, walk.alt, walk.key FROM walk',
-				legacy: false,
+				operand: 'CAST($1 AS pg_catalog.uuid[])',
 				expectedKey: key2,
 			},
 			{
@@ -19141,7 +19970,7 @@ copied | select id`,
 				step: ['id', 'alt', 'key'],
 				terms:
 					'SELECT seed.id, seed.key, seed.alt FROM seed UNION SELECT walk.id, walk.alt AS moved_key, walk.key AS moved_alt FROM walk',
-				legacy: false,
+				operand: 'CAST($1 AS pg_catalog.uuid[])',
 				expectedKey: key2,
 				upsert: true,
 			},
@@ -19151,7 +19980,7 @@ copied | select id`,
 				step: ['id', 'alt', 'key'],
 				terms:
 					'SELECT seed.id, seed.key, seed.alt FROM seed UNION SELECT walk.id, walk.alt, walk.key FROM walk',
-				legacy: true,
+				operand: '$1',
 				expectedKey: key2,
 				ambiguousAlt: true,
 			},
@@ -19161,7 +19990,7 @@ copied | select id`,
 				step: ['id', 'key', 'alt'],
 				terms:
 					'SELECT seed.* FROM seed UNION SELECT walk.id, walk.key, walk.alt FROM walk',
-				legacy: true,
+				operand: '$1',
 				expectedKey: key1,
 			},
 			{
@@ -19170,12 +19999,12 @@ copied | select id`,
 				step: ['*'],
 				terms:
 					'SELECT seed.id, seed.key, seed.alt FROM seed UNION SELECT walk.* FROM walk',
-				legacy: true,
+				operand: 'CAST($1 AS pg_catalog.uuid[])',
 				expectedKey: key1,
 			},
 		])(
 			'recursive write source $label',
-			({ anchor, step, terms, legacy, expectedKey, upsert, ambiguousAlt }) => {
+			({ anchor, step, terms, operand, expectedKey, upsert, ambiguousAlt }) => {
 				const uuid = { type: 'uuid', dbType: 'pg_catalog.uuid' } as const;
 				const model = schema({
 					seed: { id, key: uuid, alt: ambiguousAlt ? 'uuid' : uuid },
@@ -19239,7 +20068,6 @@ copied | select id`,
 					const conflict = upsert
 						? ' ON CONFLICT (id) DO UPDATE SET key = excluded.key'
 						: '';
-					const operand = legacy ? '$1' : 'CAST($1 AS pg_catalog.uuid[])';
 					expect([compiled.sql, compiled.parameters]).toStrictEqual([
 						`WITH RECURSIVE __dbsp_write_source_1 AS (SELECT walk.id, walk.key FROM walk), written AS (INSERT INTO audit (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (${operand})${conflict} RETURNING audit.id AS id), walk AS (${terms}) SELECT written.id FROM written`,
 						[[expectedKey]],
@@ -19469,20 +20297,19 @@ copied | select id`,
 				select: { type: 'expressions', columns },
 			});
 			const direct = { table: 'sink', source: 'sink' };
+			expect(() =>
+				adapter.compileInsertFrom({
+					type: 'insert_from',
+					...direct,
+					sourceQuery: read(calculated),
+				}),
+			).toThrow('has an unnamed result position');
 			const cases = [
 				{
 					compiled: adapter.compileInsertFrom({
 						type: 'insert_from',
 						...direct,
-						sourceQuery: read(calculated),
-					}),
-					sql: 'WITH __dbsp_write_source_1 AS (SELECT posts.score + $1 FROM posts WHERE posts.id = $2) INSERT INTO sink SELECT * FROM __dbsp_write_source_1',
-					rows: [{ id: 10, score: 77, extra: 99 }],
-				},
-				{
-					compiled: adapter.compileInsertFrom({
-						type: 'insert_from',
-						...direct,
+						columns: ['id'],
 						sourceQuery: read(chosen('id'), calculated),
 					}),
 					sql: 'WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score + $1 FROM posts WHERE posts.id = $2) INSERT INTO sink (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1',
@@ -19492,6 +20319,7 @@ copied | select id`,
 					compiled: adapter.compileUpsertFrom({
 						type: 'upsert_from',
 						...direct,
+						columns: ['id', 'score'],
 						sourceQuery: read(chosen('id'), chosen('score'), calculated),
 						conflictColumns: ['id'],
 					}),
@@ -19516,17 +20344,17 @@ copied | select id`,
 
 		it('keeps names referenced by a source condition in their original scope', async () => {
 			const db = fixtureOrm();
-			const shadowed = db.nql`posts | where id > ${1} | bind posts
+			const shadowed = db.nql`posts | where id > ${1} | select id, score, key, uid | bind posts
 insert into archive from posts where score in (posts | where score = ${0} | select id)`;
 			const dump = shadowed.dump();
 			if (!('parameters' in dump)) throw new Error('Expected a mutation dump');
 			expect([dump.sql, dump.parameters]).toStrictEqual([
-				'WITH __dbsp_write_source_1 AS (SELECT posts.* FROM posts WHERE posts.id > $1) INSERT INTO archive (id, score, key, uid) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score, __dbsp_write_source_1.key AS key, __dbsp_write_source_1.uid AS uid FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.score = ANY (SELECT posts_subq_0.id FROM __dbsp_write_source_1 AS posts_subq_0 WHERE posts_subq_0.score = $2)',
+				'WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score, posts.key, posts.uid FROM posts WHERE posts.id > $1) INSERT INTO archive (id, score, key, uid) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score, __dbsp_write_source_1.key AS key, __dbsp_write_source_1.uid AS uid FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.score = ANY (SELECT posts_subq_0.id FROM __dbsp_write_source_1 AS posts_subq_0 WHERE posts_subq_0.score = $2)',
 				[1, 0],
 			]);
 			await shadowed.run();
 			expect(await archived()).toStrictEqual([]);
-			await db.nql`posts | where id > ${1} | bind src
+			await db.nql`posts | where id > ${1} | select id, score, key, uid | bind src
 insert into archive from src where score in (posts | where score = ${0} | select id)`.run();
 			expect(await archived()).toStrictEqual([second]);
 		});
@@ -19611,7 +20439,7 @@ insert into archive from src where score in (posts | where score = ${0} | select
 
 		it('preserves the limit and output columns of read bindings used for writes', async () => {
 			const db = fixtureOrm();
-			const limited = db.nql`posts | order by id desc | limit 1 | bind src
+			const limited = db.nql`posts | order by id desc | limit 1 | select id, score, key, uid | bind src
 insert into archive from src where score = ${0}`;
 			const limitedDump = limited.dump();
 			if (!('parameters' in limitedDump))
@@ -19619,13 +20447,13 @@ insert into archive from src where score = ${0}`;
 			expect
 				.soft([limitedDump.sql, limitedDump.parameters])
 				.toStrictEqual([
-					'WITH __dbsp_write_source_1 AS (SELECT posts.* FROM posts ORDER BY posts.id DESC LIMIT 1) INSERT INTO archive (id, score, key, uid) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score, __dbsp_write_source_1.key AS key, __dbsp_write_source_1.uid AS uid FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.score = $1',
+					'WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score, posts.key, posts.uid FROM posts ORDER BY posts.id DESC LIMIT 1) INSERT INTO archive (id, score, key, uid) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score, __dbsp_write_source_1.key AS key, __dbsp_write_source_1.uid AS uid FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.score = $1',
 					[0],
 				]);
 			await limited.run();
 			expect(await archived()).toStrictEqual([]);
 			const scoped = fixtureOrm({ posts: eq('score', 0) });
-			const filtered = scoped.nql`posts | order by id desc | limit 1 | bind src
+			const filtered = scoped.nql`posts | order by id desc | limit 1 | select id, score, key, uid | bind src
 insert into archive from src where id = 1`;
 			const filteredDump = filtered.dump();
 			if (!('parameters' in filteredDump))
@@ -19633,7 +20461,7 @@ insert into archive from src where id = 1`;
 			expect
 				.soft([filteredDump.sql, filteredDump.parameters])
 				.toStrictEqual([
-					'WITH __dbsp_write_source_1 AS (SELECT posts.* FROM posts WHERE posts.score = $1 ORDER BY posts.id DESC LIMIT 1) INSERT INTO archive (id, score, key, uid) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score, __dbsp_write_source_1.key AS key, __dbsp_write_source_1.uid AS uid FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.id = $2',
+					'WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score, posts.key, posts.uid FROM posts WHERE posts.score = $1 ORDER BY posts.id DESC LIMIT 1) INSERT INTO archive (id, score, key, uid) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score, __dbsp_write_source_1.key AS key, __dbsp_write_source_1.uid AS uid FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.id = $2',
 					[0, 1],
 				]);
 			await filtered.run();
@@ -20407,7 +21235,7 @@ insert into archive from src where author.email = ${'b@x'}`.run(),
 			});
 			for (const write of [
 				db.nql`insert into bookarch from bookings where period overlaps [2024-01-16,2024-01-20)`,
-				db.nql`bookings | bind src
+				db.nql`bookings | select id, period | bind src
 insert into bookarch from src where period overlaps [2024-01-16,2024-01-20)`,
 			]) {
 				await fixture.query('TRUNCATE bookarch');
@@ -21033,7 +21861,7 @@ insert into shadow_sink from picked`.run();
 							'copied',
 							{
 								type: 'insert_from',
-								table: 'narrow',
+								table: 'shadow_sink',
 								source: 'source_rows',
 								sourceQuery: picked,
 							},
@@ -21056,19 +21884,20 @@ insert into shadow_sink from picked`.run();
 				expect
 					.soft([compiled.sql, compiled.parameters])
 					.toStrictEqual([
-						'WITH RECURSIVE __dbsp_write_source_1 AS (SELECT shadow_seed.id FROM shadow_seed), first_copy AS (INSERT INTO narrow (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1), written AS (INSERT INTO shadow_sink (id, __dbsp_write_source_2) SELECT id AS id, __dbsp_write_source_2 AS __dbsp_write_source_2 FROM __dbsp_write_source_2 AS __dbsp_copy_source RETURNING shadow_sink.id AS id), __dbsp_write_source_2 AS (SELECT shadow_seed.id FROM shadow_seed), copied AS (INSERT INTO narrow (id) SELECT __dbsp_write_source_2.id AS id FROM __dbsp_write_source_2), walk AS (SELECT shadow_seed.id FROM shadow_seed UNION SELECT walk.id FROM walk) SELECT written.id FROM written',
+						'WITH RECURSIVE __dbsp_write_source_1 AS (SELECT shadow_seed.id FROM shadow_seed), first_copy AS (INSERT INTO narrow (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1), written AS (INSERT INTO shadow_sink (id) SELECT __dbsp_write_source_2.id AS id FROM __dbsp_write_source_2 RETURNING shadow_sink.id AS id), __dbsp_write_source_2 AS (SELECT shadow_seed.id FROM shadow_seed), copied AS (INSERT INTO shadow_sink (id) SELECT __dbsp_write_source_2.id AS id FROM __dbsp_write_source_2), walk AS (SELECT shadow_seed.id FROM shadow_seed UNION SELECT walk.id FROM walk) SELECT written.id FROM written',
 						[],
 					]);
-				await expect
-					.soft(adapter.execute(compiled))
-					.rejects.toMatchObject({ code: '42703' });
+				expect(await adapter.execute(compiled)).toStrictEqual([{ id: 5 }]);
 				expect(
 					(
 						await client.query(
 							'SELECT id, __dbsp_write_source_2 FROM shadow_sink',
 						)
 					).rows,
-				).toStrictEqual([]);
+				).toStrictEqual([
+					{ id: 5, __dbsp_write_source_2: null },
+					{ id: 5, __dbsp_write_source_2: null },
+				]);
 			}));
 
 		it.each(['final', 'intermediate'] as const)(
@@ -21477,7 +22306,7 @@ insert into destination from picked where not (key = ANY(${[null]})) | select id
 			expect
 				.soft([copied.sql, copied.parameters])
 				.toStrictEqual([
-					'WITH __dbsp_write_source_1 AS (SELECT items.id, items.key FROM nql_write_uuid_data.items), copied AS (INSERT INTO nql_write_uuid_data.positional SELECT * FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY ($1) RETURNING positional.id AS id) INSERT INTO nql_write_uuid_data.destination (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1',
+					'WITH __dbsp_write_source_1 AS (SELECT items.id, items.key FROM nql_write_uuid_data.items), copied AS (INSERT INTO nql_write_uuid_data.positional (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY ($1) RETURNING positional.id AS id) INSERT INTO nql_write_uuid_data.destination (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1',
 					[[uuid]],
 				]);
 			await adapter.execute(copied);
@@ -24204,39 +25033,40 @@ describe('characterisation: from(): a source query with an unaliased expression 
 		await closeTestDb();
 	});
 
-	it('stores the column the database names the expression', async () => {
+	it('requires an alias before inferring write columns from an expression', async () => {
 		const pool = await getTestPool();
 		const adapter = createPgAdapter(pool, {
 			model: sourceDb.model,
 			schemaName: SOURCE_SCHEMA,
 		});
-		const compiled = adapter.compileInsertFrom(
-			{
-				type: 'insert_from',
-				table: 'sink',
-				source: 'b',
-				sourceQuery: {
-					type: 'select',
-					from: 'users',
-					select: {
-						type: 'expressions',
-						columns: [
-							{ kind: 'column', column: 'id' },
-							{
-								kind: 'function',
-								name: 'lower',
-								args: ['name'],
-							},
-						],
+		expect(() =>
+			adapter.compileInsertFrom(
+				{
+					type: 'insert_from',
+					table: 'sink',
+					source: 'b',
+					sourceQuery: {
+						type: 'select',
+						from: 'users',
+						select: {
+							type: 'expressions',
+							columns: [
+								{ kind: 'column', column: 'id' },
+								{
+									kind: 'function',
+									name: 'lower',
+									args: ['name'],
+								},
+							],
+						},
 					},
-				},
-			} as never,
-			{ model: sourceDb.model, schemaName: SOURCE_SCHEMA },
-		);
-		await adapter.execute(compiled);
+				} as never,
+				{ model: sourceDb.model, schemaName: SOURCE_SCHEMA },
+			),
+		).toThrow('has an unnamed result position');
 		expect(
 			(await pool.query(`SELECT id, lower FROM ${SOURCE_SCHEMA}.sink`)).rows,
-		).toEqual([{ id: 1, lower: 'ada' }]);
+		).toEqual([]);
 	});
 });
 

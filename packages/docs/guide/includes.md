@@ -214,7 +214,7 @@ and `lateral` limit rows per parent. Refusals identify the full nested include p
 
 ## Include payload keys
 
-Each include column uses its explicit alias, or its declared model name when no alias is supplied. Physical database names never become payload keys: `dbCasing` affects SQL references only. This includes aliases that happen to equal a physical name and bigint read conversions, which run under the public key.
+Each modeled include column uses its explicit alias, or its declared model name when no alias is supplied. `dbCasing` affects SQL references, while known columns keep their public keys and read conversions. A local CTE that relays a physical `SELECT *` also exposes columns absent from the model: a nested `author.*` include keeps their PostgreSQL JSON keys and values, and `author.* | flat` keeps every returned position under `author.<server name>` with the driver's value. The TypeScript result type declares only modeled columns. PostgreSQL JSON represents an undeclared bigint as a JSON number and an undeclared timestamp as text; use an explicit modeled selection when their read conversion matters.
 
 A relation uses the requested include name at every depth. For example, `include('posts', { include: [{ relation: 'comments' }] })` returns `posts[].comments`, even when the model resolves that child to a relation named `post_comments`.
 
@@ -222,7 +222,7 @@ NQL's unaliased `relation.column` label is a default flat label, not an explicit
 
 PostgreSQL supplies the labels of unnamed root expressions and expanded stars. If a returned root key would be overwritten by a nested include, hydration refuses the row before changing it, including when a JSON include precedes a join include. Give the root expression a distinct alias or select the root fields explicitly. Exact duplicate aggregate requests emit one SQL target. Each hydration pass stages its conversions and child reads before changing a row.
 
-Compilation resolves statically known include keys before generating SQL. Exact duplicate source/key requests deduplicate; two different owners of one public key fail with the payload path and key. Terminals that hydrate includes check server-named root expressions and expanded stars against include keys before changing a row. A wildcard include over a target whose columns cannot be enumerated also fails.
+Compilation resolves statically known include keys before generating SQL. Exact duplicate source/key requests deduplicate; two different owners of one public key fail with the payload path and key. Terminals that hydrate includes check server-named root expressions and expanded stars against include keys before changing a row. A pure physical-star local include preserves the server's full row; it refuses a returned row when a physical field and a requested child or alias claim the same public key. A wildcard JSON include over a mixed star and another target, multiple open ranges, or an unnamed expression refuses because its keys cannot be enumerated safely. Alias the expression or select an explicit closed column list.
 
 Scalar expression projections retain join include payloads. Expression projections containing a call in `NQL_SELECT_AGGREGATE_FUNCTIONS`, including nested calls, are aggregation. Join includes are refused when aggregation, `groupBy` or `DISTINCT` would drop their data; use `.join()` for relational columns, grouping or ordering.
 

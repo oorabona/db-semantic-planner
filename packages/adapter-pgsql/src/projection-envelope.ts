@@ -1,4 +1,5 @@
 import type {
+	ColumnIR,
 	CompiledQuery,
 	ModelIR,
 	OutputDescriptor,
@@ -16,8 +17,8 @@ import type {
 	OutputSource,
 } from '@dbsp/types/internal';
 import type { Node } from '@pgsql/types';
+import { isKnownNativeArrayType } from './column-array-null-guard.js';
 import {
-	buildLocalColumnProjections,
 	buildModelColumnProjections,
 	buildResultTargets,
 	type ColumnMetadataProjection,
@@ -28,6 +29,7 @@ import {
 	detachedPublishedParameters,
 	rememberCompiledCapture,
 } from './compiled-parameter-capture.js';
+import { renderColumnDbType } from './db-type.js';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
 import {
 	encodeResultProjection,
@@ -48,6 +50,12 @@ export type ProjectionEnvelope<T = unknown> = {
 	readonly requiresUnnamedExecution?: true;
 	readonly projection: ProjectionState;
 	readonly resultProjection?: ResultProjection;
+	/** Completed local CTE projections retained only inside the adapter compiler. */
+	readonly localCteProjections?: ReadonlyMap<string, ProjectionEnvelope>;
+	/** Explicit names available before a forward producer is emitted. */
+	readonly pendingOutputNames?: ReadonlySet<string>;
+	/** A recursive source lacks a completed issuing target record at this boundary. */
+	readonly sourceTypeUnresolved?: true;
 	/** Proven catalog UUID outputs when the effective source differs from model provenance. */
 	readonly effectiveUuidOutputs?: ReadonlySet<string>;
 	readonly hydrationPlan?: PlanReport;
@@ -58,6 +66,9 @@ export type ProjectionState =
 	| {
 			readonly kind: 'known';
 			readonly outputs: ReadonlyMap<string, OutputProjection>;
+			readonly open?: boolean;
+			readonly hasUnnamed?: true;
+			readonly ambiguousOutputs?: ReadonlySet<string>;
 	  }
 	| {
 			readonly kind: 'dropped';
@@ -69,6 +80,12 @@ export type ProjectionState =
 
 export type OutputProjection = OutputDescriptor & {
 	readonly logicalKey: string;
+	/** The issuing declaration, captured before another model can name this output. */
+	readonly producerColumn?: ColumnIR;
+	/** Agreed scalar read conversion without an exact common producer type. */
+	readonly agreedConversion?: CompiledColumnMetadata;
+	/** Every proven producer is an array, even when its exact SQL type is unknown. */
+	readonly arrayFamily?: true;
 };
 export type { OutputDescriptor, OutputValueShape } from '@dbsp/types';
 export type { OutputSource } from '@dbsp/types/internal';
@@ -87,6 +104,17 @@ export type FromAstProjectionOptions = {
 	readonly declaredNames?: DeclaredNameResolver;
 	readonly hydrationPlan?: PlanReport;
 	readonly localSources?: ReadonlyMap<string, ProjectionEnvelope>;
+	readonly targetRecords?: readonly {
+		readonly descriptor?: OutputDescriptor & {
+			readonly producerColumn?: ColumnIR;
+			readonly agreedConversion?: CompiledColumnMetadata;
+		};
+		readonly unnamed?: true;
+		readonly transportName?: string;
+		readonly star?: ResultProjection;
+		readonly starOutputs?: ReadonlyMap<string, OutputDescriptor>;
+		readonly starOpen?: true;
+	}[];
 };
 
 export type FromModelColumnsOptions = {
@@ -211,8 +239,40 @@ function descriptor(
 	source: OutputSource,
 	shape: OutputValueShape,
 	logicalKey = outputKey,
+	producerColumn?: ColumnIR,
+	arrayFamily?: true,
+	agreedConversion?: CompiledColumnMetadata,
 ): OutputProjection {
-	return { outputKey, logicalKey, source, shape };
+	return {
+		outputKey,
+		logicalKey,
+		source,
+		shape,
+		...(producerColumn !== undefined && { producerColumn }),
+		...(arrayFamily && { arrayFamily: true }),
+		...(agreedConversion !== undefined && { agreedConversion }),
+	};
+}
+
+function provenArrayFamily(
+	output: OutputDescriptor & {
+		readonly producerColumn?: ColumnIR;
+		readonly arrayFamily?: true;
+	},
+): true | undefined {
+	if (output.arrayFamily) return true;
+	if (
+		output.producerColumn !== undefined &&
+		isKnownNativeArrayType(renderColumnDbType(output.producerColumn))
+	)
+		return true;
+	if (
+		output.source.kind === 'expression' &&
+		output.source.declaredType !== undefined &&
+		isKnownNativeArrayType(output.source.declaredType)
+	)
+		return true;
+	return undefined;
 }
 
 function resultSlotForOutput(output: OutputProjection): ResultSlot {
@@ -220,13 +280,17 @@ function resultSlotForOutput(output: OutputProjection): ResultSlot {
 	return {
 		name: output.outputKey,
 		key: output.logicalKey,
-		...(handling.kind === 'scalarConvert' && {
-			conversion: {
-				table: handling.table,
-				column: handling.column,
-				js: handling.js,
-			},
+		...(output.agreedConversion !== undefined && {
+			conversion: output.agreedConversion,
 		}),
+		...(output.agreedConversion === undefined &&
+			handling.kind === 'scalarConvert' && {
+				conversion: {
+					table: handling.table,
+					column: handling.column,
+					js: handling.js,
+				},
+			}),
 	};
 }
 
@@ -245,6 +309,12 @@ function descriptorForSource(
 			`projection output '${outputKey}' has no scalar model column shape`,
 		),
 		logicalKey,
+		undefined,
+		source.kind === 'expression' &&
+			source.declaredType !== undefined &&
+			isKnownNativeArrayType(source.declaredType)
+			? true
+			: undefined,
 	);
 }
 
@@ -253,7 +323,15 @@ function withOutputKey(
 	outputKey: string,
 	logicalKey = outputKey === output.outputKey ? output.logicalKey : outputKey,
 ): OutputProjection {
-	return descriptor(outputKey, output.source, output.shape, logicalKey);
+	return descriptor(
+		outputKey,
+		output.source,
+		output.shape,
+		logicalKey,
+		output.producerColumn,
+		provenArrayFamily(output),
+		output.agreedConversion,
+	);
 }
 
 function makeEnvelope<T = unknown>(
@@ -376,7 +454,11 @@ export function fromCompiledQuery<T = unknown>(
 function hasConvertibleModelColumn(projection: ProjectionState): boolean {
 	if (projection.kind === 'dropped') return projection.hadConvertibleSource;
 	for (const output of projection.outputs.values()) {
-		if (resolveOutputReadHandling(output).kind !== 'none') return true;
+		if (
+			output.agreedConversion !== undefined ||
+			resolveOutputReadHandling(output).kind !== 'none'
+		)
+			return true;
 	}
 	return false;
 }
@@ -393,6 +475,44 @@ function projectedHydrationPlan(
 	return source.hydrationPlan;
 }
 
+function planAfterAdapterHydration(
+	plan: PlanReport | undefined,
+	targets: readonly ResultTarget[] | undefined,
+): PlanReport | undefined {
+	if (plan === undefined || targets === undefined) return plan;
+	const paths = new Set(
+		targets.flatMap((target) =>
+			'range' in target &&
+			target.nestedPublicKey !== undefined &&
+			target.publicPrefix !== undefined
+				? [target.publicPrefix.slice(0, -1)]
+				: [],
+		),
+	);
+	if (paths.size === 0) return plan;
+	const sanitize = (
+		shape: NonNullable<PlanReport['includePayloads']>[number],
+	) => {
+		if (!paths.has(shape.path)) return shape;
+		const { presence: _presence, ...rest } = shape;
+		return { ...rest, columns: [], children: [] };
+	};
+	return {
+		...plan,
+		...(plan.includePayloads && {
+			includePayloads: plan.includePayloads.map(sanitize),
+		}),
+		...(plan.includePayloadsByNodeId && {
+			includePayloadsByNodeId: Object.fromEntries(
+				Object.entries(plan.includePayloadsByNodeId).map(([id, shape]) => [
+					id,
+					sanitize(shape),
+				]),
+			),
+		}),
+	};
+}
+
 export function fromAstProjection<T = unknown>(
 	options: FromAstProjectionOptions,
 ): ProjectionEnvelope<T> {
@@ -405,6 +525,43 @@ export function fromAstProjection<T = unknown>(
 				] as const,
 		),
 	);
+	const singleStar =
+		options.targetRecords?.length === 1
+			? options.targetRecords[0]?.star
+			: undefined;
+	const recordedTargets = options.targetRecords?.map((record) =>
+		record.star && 'targets' in record.star
+			? record.star.targets
+			: record.descriptor !== undefined
+				? [
+						resultSlotForOutput(
+							outputDescriptorWithEmittedKey(record.descriptor),
+						),
+					]
+				: record.unnamed
+					? [{}]
+					: record.transportName !== undefined
+						? [{ name: record.transportName, key: record.transportName }]
+						: undefined,
+	);
+	const completeRecordedTargets =
+		recordedTargets?.length &&
+		recordedTargets.every((targets) => targets !== undefined)
+			? (recordedTargets.flat() as readonly ResultTarget[])
+			: undefined;
+	const resultTargets =
+		completeRecordedTargets ??
+		buildResultTargets(
+			options.ast,
+			options.rootTable,
+			options.model,
+			options.declaredNames,
+			local,
+		);
+	const alignedRecords =
+		resultTargets.length === options.targetRecords?.length
+			? options.targetRecords
+			: undefined;
 	let localProjection: ProjectionState | undefined;
 	return makeEnvelope<T>({
 		sql: options.sql,
@@ -412,30 +569,88 @@ export function fromAstProjection<T = unknown>(
 		ast: options.ast,
 		...(options.requiresUnnamedExecution && { requiresUnnamedExecution: true }),
 		get projection() {
+			if (localProjection !== undefined) return localProjection;
+			const emitted = new Map<string, OutputProjection>();
+			for (const record of options.targetRecords ?? []) {
+				for (const [key, output] of record.starOutputs ?? [])
+					emitted.set(key, outputDescriptorWithEmittedKey(output));
+				if (record.descriptor !== undefined)
+					emitted.set(
+						record.descriptor.outputKey,
+						outputDescriptorWithEmittedKey(record.descriptor),
+					);
+				else if (record.transportName !== undefined)
+					emitted.set(
+						record.transportName,
+						descriptorForSource(
+							record.transportName,
+							{
+								kind: 'unresolved',
+								reason: 'emitted target has no proven source',
+							},
+							record.transportName,
+						),
+					);
+			}
+			const names = new Map<string, number>();
+			for (const target of completeRecordedTargets ?? resultTargets)
+				for (const slot of 'range' in target ? target.range : [target])
+					if (slot.name !== undefined) {
+						const name = truncateIdentifier(slot.name, 63);
+						names.set(name, (names.get(name) ?? 0) + 1);
+					}
+			for (const key of emitted.keys())
+				if ((names.get(truncateIdentifier(key, 63)) ?? 0) > 1)
+					emitted.delete(key);
+			const ambiguousOutputs = new Set(
+				[...names].filter(([, count]) => count > 1).map(([name]) => name),
+			);
 			localProjection ??= {
 				kind: 'known',
-				outputs: outputMapFromColumnProjections(
-					buildLocalColumnProjections(
-						options.ast,
-						options.rootTable,
-						options.model,
-						options.declaredNames,
-					),
-				),
+				outputs: emitted,
+				...(ambiguousOutputs.size > 0 && { ambiguousOutputs }),
+				...(options.targetRecords?.some((record) => record.starOpen) && {
+					open: true,
+				}),
+				...(options.targetRecords?.some((record) => record.unnamed) && {
+					hasUnnamed: true,
+				}),
 			};
 			return localProjection;
 		},
-		resultProjection: {
-			targets: buildResultTargets(
-				options.ast,
-				options.rootTable,
-				options.model,
-				options.declaredNames,
-				local,
-			),
-		},
+		resultProjection:
+			singleStar ??
+			(completeRecordedTargets !== undefined
+				? { targets: completeRecordedTargets }
+				: {
+						targets: resultTargets.map((target, index) => {
+							const record = alignedRecords?.[index];
+							if (
+								record?.star &&
+								'targets' in record.star &&
+								record.star.targets.length === 1
+							)
+								return record.star.targets[0]!;
+							if (record?.transportName !== undefined)
+								return {
+									name: record.transportName,
+									key: record.transportName,
+								};
+							const descriptor = record?.descriptor;
+							return descriptor === undefined
+								? target
+								: resultSlotForOutput(
+										outputDescriptorWithEmittedKey(descriptor),
+									);
+						}),
+					}),
 		...(options.hydrationPlan !== undefined
-			? { hydrationPlan: options.hydrationPlan }
+			? {
+					hydrationPlan: planAfterAdapterHydration(
+						options.hydrationPlan,
+						completeRecordedTargets ?? resultTargets,
+					)!,
+				}
 			: {}),
 	});
 }
@@ -462,7 +677,11 @@ export function fromModelColumns<T = unknown>(
 }
 
 function outputDescriptorWithEmittedKey(
-	output: OutputDescriptor,
+	output: OutputDescriptor & {
+		readonly producerColumn?: ColumnIR;
+		readonly arrayFamily?: true;
+		readonly agreedConversion?: CompiledColumnMetadata;
+	},
 	emittedKey?: string,
 	logicalKey?: string,
 ): OutputProjection {
@@ -473,6 +692,9 @@ function outputDescriptorWithEmittedKey(
 		logicalKey ??
 			(output as OutputDescriptor & { logicalKey?: string }).logicalKey ??
 			output.outputKey,
+		output.producerColumn,
+		provenArrayFamily(output),
+		output.agreedConversion,
 	);
 }
 
@@ -601,6 +823,11 @@ export function supplementOutputDescriptors<T = unknown>(
 					: {
 							kind: 'known',
 							outputs: new Map([...local.outputs, ...additions]),
+							...(local.open && { open: true }),
+							...(local.hasUnnamed && { hasUnnamed: true }),
+							...(local.ambiguousOutputs && {
+								ambiguousOutputs: local.ambiguousOutputs,
+							}),
 						};
 			return projection;
 		},
@@ -616,7 +843,9 @@ export function supplementOutputDescriptors<T = unknown>(
 					const addition = additions.get(target.name);
 					return addition === undefined
 						? target
-						: resultSlotForOutput(addition);
+						: resolveOutputReadHandling(addition).kind === 'nestedTransform'
+							? target
+							: resultSlotForOutput(addition);
 				}),
 			},
 		}),
@@ -777,6 +1006,19 @@ function positionalOutputs(
 ): readonly OutputProjection[] | undefined {
 	if (branch.projection.kind !== 'known') return undefined;
 	const outputs = [...branch.projection.outputs.values()];
+	const fixed =
+		branch.resultProjection === undefined
+			? undefined
+			: fixedResultSlots(branch.resultProjection);
+	if (
+		fixed?.length === outputs.length &&
+		fixed.every(
+			(slot, index) =>
+				slot.name !== undefined &&
+				truncateIdentifier(slot.name, 63) === outputs[index]?.outputKey,
+		)
+	)
+		return outputs;
 	const select = (
 		branch.ast as
 			| { SelectStmt?: { targetList?: unknown[]; op?: string } }
@@ -838,7 +1080,11 @@ export function foldPositionalUnion<T = unknown>(
 		parameters: options.parameters,
 		...(options.ast !== undefined && { ast: options.ast }),
 		get projection() {
-			local ??= foldLocalProjection(branches, options.reason);
+			local ??= foldLocalProjection(
+				branches,
+				options.reason,
+				sameRecursiveLayout ? projections[0] : undefined,
+			);
 			return local;
 		},
 		resultProjection:
@@ -899,16 +1145,129 @@ function commonPhysicalStarProjection(
 	};
 }
 
+function sameExactAuthority(
+	left: OutputProjection,
+	right: OutputProjection,
+): boolean {
+	if (left.source.kind === 'modelColumn')
+		return (
+			right.source.kind === 'modelColumn' &&
+			left.source.table === right.source.table &&
+			left.source.column === right.source.column &&
+			left.producerColumn?.type === right.producerColumn?.type &&
+			left.producerColumn?.originalDbType ===
+				right.producerColumn?.originalDbType
+		);
+	if (
+		left.source.kind === 'expression' &&
+		left.source.declaredType !== undefined
+	)
+		return (
+			right.source.kind === 'expression' &&
+			right.source.declaredType === left.source.declaredType
+		);
+	return false;
+}
+
+function provenCatalogUuid(output: OutputProjection): boolean {
+	if (output.source.kind === 'expression')
+		return output.source.declaredType?.toLowerCase() === 'pg_catalog.uuid';
+	if (output.source.kind !== 'modelColumn') return false;
+	return (
+		output.producerColumn?.originalPgCatalogTypeName === 'uuid' ||
+		output.producerColumn?.originalDbType?.toLowerCase() === 'pg_catalog.uuid'
+	);
+}
+
+function mergedOutput(
+	left: OutputProjection,
+	others: readonly OutputProjection[],
+): OutputProjection {
+	const sameAuthority = others.every((right) =>
+		sameExactAuthority(left, right),
+	);
+	const firstConversion = resultSlotForOutput(left).conversion;
+	const sameReadConversion =
+		firstConversion !== undefined &&
+		others.every(
+			(right) =>
+				resultSlotForOutput(right).conversion?.js === firstConversion.js,
+		);
+	const firstHandling = resolveOutputReadHandling(left);
+	const sameHandling = others.every(
+		(right) =>
+			JSON.stringify(resolveOutputReadHandling(right)) ===
+			JSON.stringify(firstHandling),
+	);
+	if (sameAuthority && sameHandling) return left;
+	if ([left, ...others].every(provenCatalogUuid))
+		return descriptor(
+			left.outputKey,
+			{
+				kind: 'expression',
+				reason: 'all positional branches have the catalog UUID type',
+				declaredType: 'pg_catalog.uuid',
+			},
+			scalarOneShape,
+			left.logicalKey,
+			undefined,
+			undefined,
+			sameReadConversion ? firstConversion : undefined,
+		);
+	return descriptor(
+		left.outputKey,
+		{
+			kind: 'expression',
+			reason: 'positional branches have no common proven declaration',
+		},
+		sameReadConversion ? scalarOneShape : unknownShape('positional merge'),
+		left.logicalKey,
+		undefined,
+		[left, ...others].every((output) => provenArrayFamily(output))
+			? true
+			: undefined,
+		sameReadConversion ? firstConversion : undefined,
+	);
+}
+
 function foldLocalProjection(
 	branches: readonly ProjectionEnvelope<unknown>[],
 	reason: ProjectionDropReason,
+	sharedLayout?: ResultProjection,
 ): ProjectionState {
 	const lists = branches.map(positionalOutputs);
 	const first = lists[0];
 	if (
 		first === undefined ||
 		lists.some((list) => list === undefined || list.length !== first.length)
-	)
+	) {
+		if (sharedLayout !== undefined && 'targets' in sharedLayout) {
+			const outputs = new Map<string, OutputProjection>();
+			for (const target of sharedLayout.targets) {
+				if ('range' in target || target.name === undefined) continue;
+				const aligned = branches.map((branch) =>
+					branch.projection.kind === 'known'
+						? branch.projection.outputs.get(target.name!)
+						: undefined,
+				);
+				const left = aligned[0];
+				if (
+					left === undefined ||
+					aligned.some((output) => output === undefined)
+				)
+					continue;
+				outputs.set(
+					target.name,
+					mergedOutput(left, aligned.slice(1) as OutputProjection[]),
+				);
+			}
+			if (outputs.size > 0)
+				return {
+					kind: 'known',
+					outputs,
+					open: sharedLayout.targets.some((target) => 'range' in target),
+				};
+		}
 		return {
 			kind: 'dropped',
 			reason,
@@ -916,35 +1275,17 @@ function foldLocalProjection(
 				hasConvertibleModelColumn(branch.projection),
 			),
 		};
+	}
 	const outputs = new Map<string, OutputProjection>();
 	first.forEach((left, index) => {
-		const handlings = lists.map((list) =>
-			resolveOutputReadHandling(
-				(list as readonly OutputProjection[])[index] as OutputProjection,
-			),
-		);
-		const agree =
-			handlings[0]?.kind === 'scalarConvert' &&
-			handlings.every(
-				(h) =>
-					h.kind === 'scalarConvert' &&
-					h.js === (handlings[0] as { js: unknown }).js,
-			);
-		const allNone = handlings.every((h) => h.kind === 'none');
 		outputs.set(
 			left.outputKey,
-			agree || allNone
-				? left
-				: descriptor(
-						left.outputKey,
-						{
-							kind: 'expression',
-							reason:
-								'branches of a positional merge disagree on the read type',
-						},
-						unknownShape('positional merge'),
-						left.logicalKey,
-					),
+			mergedOutput(
+				left,
+				lists
+					.slice(1)
+					.map((list) => (list as readonly OutputProjection[])[index]!),
+			),
 		);
 	});
 	return { kind: 'known', outputs };

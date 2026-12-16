@@ -166,7 +166,7 @@ function validateSelectPathExpression(
 		ctx.currentFromTable,
 		segments.slice(0, -1),
 	);
-	if (targetTable) {
+	if (targetTable && !ctx.validator.isKnownCteTable(targetTable)) {
 		ctx.validator.validateColumn(targetTable, segments[segments.length - 1]!);
 	}
 }
@@ -764,7 +764,7 @@ function compileMultiSegmentPath(
 				ctx.currentFromTable,
 				segments.slice(0, -1),
 			);
-		if (targetTable) {
+		if (targetTable && !ctx.validator.isKnownCteTable(targetTable)) {
 			ctx.validator.validateColumn(targetTable, column);
 		}
 	}
