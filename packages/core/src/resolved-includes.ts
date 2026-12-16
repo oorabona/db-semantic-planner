@@ -983,14 +983,16 @@ export function resolveReportIncludes(
 			...(nested && { rootScopeReserved: true }),
 		},
 	);
-	const rootFilterIntent = getDefaultFilter(
-		options.defaultFilters,
-		rootRange.table,
-	);
+	// Expression bodies arrive with an authored WHERE. The root builder may
+	// have already prepended its default filter before planning.
+	const rootFilterIntent = nested
+		? undefined
+		: getDefaultFilter(options.defaultFilters, rootRange.table);
 	const alreadyApplied =
-		intent.where === rootFilterIntent ||
-		(intent.where?.kind === 'and' &&
-			intent.where.conditions[0] === rootFilterIntent);
+		rootFilterIntent !== undefined &&
+		(intent.where === rootFilterIntent ||
+			(intent.where?.kind === 'and' &&
+				intent.where.conditions[0] === rootFilterIntent));
 	if (rootDefaultFilter && !alreadyApplied)
 		where = where
 			? { kind: 'and', conditions: [rootDefaultFilter, where] }

@@ -1,3 +1,4 @@
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
 import {
 	and,
 	caseWhen,
@@ -107,6 +108,85 @@ async function makeOrm() {
 }
 
 describe('default filters on physical read scans', () => {
+	it('keeps an authored occurrence of a volatile default in a nested SELECT (#1479)', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query('BEGIN');
+			await client.query(`
+				CREATE TABLE default_filter_scans_e2e.targets (id integer PRIMARY KEY, score integer);
+				CREATE TABLE default_filter_scans_e2e.scores (id integer PRIMARY KEY, score integer);
+				INSERT INTO default_filter_scans_e2e.targets VALUES (1, 1);
+				INSERT INTO default_filter_scans_e2e.scores VALUES (1, 1);
+			`);
+			const id = { type: 'integer', primaryKey: true } as const;
+			const shared = eq('score', fn('round', fn('random')));
+			const orm = createOrm({
+				schema: schema(
+					{
+						targets: { id, score: 'integer' },
+						scores: { id, score: 'integer' },
+					},
+					undefined,
+					{ defaultFilters: { scores: shared } },
+				),
+				adapter: createPgAdapter(client, { borrowedClient: true }),
+			}).withSchema(SCHEMA);
+			const read = () => orm.select('targets').columns(['id']);
+			const scores = () => orm.select('scores').columns(['score']);
+			const comparison = read().where(eq('score', scores().where(shared)));
+			await client.query('SELECT setseed(0.42)');
+			await expect(comparison.all()).resolves.toEqual([]);
+			expect(comparison.dump()).toMatchObject({
+				sql: 'SELECT targets.id FROM default_filter_scans_e2e.targets WHERE targets.score = (SELECT scores.score FROM default_filter_scans_e2e.scores WHERE scores.score = round(random()) AND scores.score = round(random()))',
+				params: [],
+			});
+
+			const projection = orm
+				.select('targets')
+				.columns([scores().where(shared).asExpr('value')]);
+			await client.query('SELECT setseed(0.42)');
+			await expect(projection.all()).resolves.toEqual([{ value: null }]);
+			expect(projection.dump()).toMatchObject({
+				sql: 'SELECT (SELECT scores.score FROM default_filter_scans_e2e.scores WHERE scores.score = round(random()) AND scores.score = round(random())) AS value FROM default_filter_scans_e2e.targets',
+				params: [],
+			});
+
+			const grouped = read().where(
+				eq('score', scores().where(and(shared, eq('id', 1)))),
+			);
+			await client.query('SELECT setseed(0.42)');
+			await expect(grouped.all()).resolves.toEqual([]);
+			expect(grouped.dump()).toMatchObject({
+				sql: 'SELECT targets.id FROM default_filter_scans_e2e.targets WHERE targets.score = (SELECT scores.score FROM default_filter_scans_e2e.scores WHERE scores.score = round(random()) AND scores.score = round(random()) AND scores.id = $1)',
+				params: [1],
+			});
+
+			const optedOut = orm
+				.withoutDefaultFilters()
+				.select('scores')
+				.columns(['score'])
+				.where(shared);
+			for (const control of [
+				read().where(eq('score', scores())),
+				read().where(eq('score', optedOut)),
+				orm.select('scores').columns(['id']),
+			]) {
+				await client.query('SELECT setseed(0.42)');
+				await expect(control.all()).resolves.toEqual([{ id: 1 }]);
+			}
+			await client.query('SELECT setseed(0.42)');
+			await expect(
+				orm.select('scores').columns(['id']).where(shared).all(),
+			).resolves.toEqual([]);
+		} finally {
+			try {
+				await client.query('ROLLBACK');
+			} finally {
+				client.release();
+			}
+		}
+	});
+
 	it('filters a relation read whose target table names a binding the final statement does not emit (#1194)', async () => {
 		const orm = await makeOrm();
 		// User 4 is already visible: the update changes nothing. Its result is bound as `users` and the
