@@ -18,6 +18,9 @@ The program carries the physical model, external indexes, application steps and 
 Run options choose the mode, initialization and approvals for one invocation. The physical model
 supplies the target schema and naming for the whole call. Use `createPgPhysicalModel` from the
 same adapter instance as `migratePg` so the migration can keep the factory's index allocation.
+The model's collection views expose reads such as `get`, `has`, and `entries`, but are ordinary
+objects rather than native `Map` or `Set` instances. To make a mutable copy of a map view, use
+`new Map(view.entries())`.
 
 ## When
 
