@@ -72,7 +72,8 @@ export function bindReadTemplate(
 	}
 	if (
 		template.columnMetadata === undefined &&
-		template.outputKeyMap === undefined
+		template.outputKeyMap === undefined &&
+		template.resultProjection === undefined
 	) {
 		const published = detachedPublishedParameters(parameters);
 		const query = projectionlessCompiledQuery(
@@ -91,6 +92,9 @@ export function bindReadTemplate(
 		sql: template.sql,
 		parameters: published,
 		parameterSources: parameters,
+		...(template.resultProjection !== undefined && {
+			resultProjection: template.resultProjection,
+		}),
 		columnMetadata: new Map(
 			template.columnMetadata?.map(([key, metadata]) => {
 				const descriptors = Object.getOwnPropertyDescriptors(metadata);

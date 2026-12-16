@@ -34,6 +34,7 @@ import {
 	type MutationHookContext,
 	neq,
 	not,
+	nqlRaw,
 	op,
 	outerRef,
 	POSTGRESQL_CAPABILITIES,
@@ -87,6 +88,37 @@ import {
 import { sql } from './testkit/sql.js';
 
 const SCHEMA = 'mutation_value_leaves_e2e';
+
+function submittedSql(statement: unknown): string | undefined {
+	if (typeof statement === 'string') return statement;
+	if (
+		statement &&
+		typeof statement === 'object' &&
+		'text' in statement &&
+		typeof statement.text === 'string'
+	)
+		return statement.text;
+	return undefined;
+}
+
+// These receipts compare the statement, binds and prepared name. The
+// prepared-statements suite also checks the actual driver row mode.
+function statementCalls(calls: readonly (readonly unknown[])[]): unknown[][] {
+	return calls.map((call) => {
+		const [statement, ...rest] = call;
+		if (!statement || typeof statement !== 'object' || !('text' in statement))
+			return [...call];
+		const { text, values, name } = statement as {
+			text: string;
+			values?: unknown;
+			name?: string;
+		};
+		const trailing = rest.slice(rest[0] === undefined ? 1 : 0);
+		return name === undefined
+			? [text, values, ...trailing]
+			: [{ text, values, name }, ...trailing];
+	});
+}
 
 function submittedWrites(
 	calls: readonly (readonly unknown[])[],
@@ -1182,11 +1214,11 @@ update probe_items set amount = ${9} where id = 2 | select id | bind updated
 insert into probe_destination from snapshot | select id`;
 			await expect.soft(copy.all()).resolves.toStrictEqual([{ id: 2 }]);
 			expect
-				.soft(send)
-				.toHaveBeenCalledWith(
+				.soft(statementCalls(send.mock.calls))
+				.toContainEqual([
 					'WITH __dbsp_write_source_1(id, amount) AS (SELECT NULL::integer AS id, NULL::pg_catalog.numeric AS amount WHERE false UNION ALL VALUES (CAST($1 AS integer), CAST($2 AS pg_catalog.numeric))) INSERT INTO probe_destination (id, amount) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.amount AS amount FROM __dbsp_write_source_1 RETURNING probe_destination.id AS id',
 					[2, '0.10000000000000000001'],
-				);
+				]);
 			expect(
 				(await client.query('SELECT id, amount::text FROM probe_destination'))
 					.rows,
@@ -2459,7 +2491,7 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 						[source.dump().sql, () => source.all()],
 						[setSql, () => update.execute()],
 					] as const) {
-						const start = sends.mock.calls.length;
+						const start = statementCalls(sends.mock.calls).length;
 						for (let repeat = 0; repeat < 2; repeat++) {
 							if (sql === setSql)
 								await client.query(
@@ -2489,7 +2521,7 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 										: { text: '{old,saved}', is_null: false },
 								]);
 						}
-						const sent = sends.mock.calls
+						const sent = statementCalls(sends.mock.calls)
 							.slice(start)
 							.filter((call: unknown[]) => {
 								const first = call[0];
@@ -2862,7 +2894,7 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 				]);
 			});
 			expect(
-				sends.mock.calls.filter(([argument]: unknown[]) =>
+				statementCalls(sends.mock.calls).filter(([argument]: unknown[]) =>
 					typeof argument === 'string'
 						? argument === read.sql
 						: typeof argument === 'object' &&
@@ -2941,7 +2973,7 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 				expect(compiled.sql).not.toMatch(/secret_first|secret_second/);
 			}
 			expect(
-				sends.mock.calls.filter(
+				statementCalls(sends.mock.calls).filter(
 					(call) =>
 						typeof call[0] === 'object' ||
 						(typeof call[0] === 'string' && call[0].startsWith('SELECT')),
@@ -3074,7 +3106,7 @@ saved | select id, tags`;
 			const reboundSql =
 				"WITH saved(id, tags) AS (SELECT NULL::integer AS id, NULL::text[] AS tags WHERE false UNION ALL VALUES (CAST($1 AS integer), CASE WHEN CASE WHEN NOT ((CAST($2 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('NQL binding saved.tags: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($2 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN CAST($2 AS text[]) ELSE NULL END)) SELECT saved.id, saved.tags FROM saved";
 			expect(
-				sends.mock.calls.filter(
+				statementCalls(sends.mock.calls).filter(
 					(call: unknown[]) =>
 						typeof call[0] === 'string' && call[0].includes('saved'),
 				),
@@ -3326,7 +3358,7 @@ saved | select id, tags`;
 			const guardedInsert =
 				"INSERT INTO pg_temp.array_parameter_1338 (id, label, tags) VALUES ($1, $2, (WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $3)) SELECT CASE WHEN CASE WHEN NOT (($3)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($3)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $3 ELSE NULL END))";
 			expect(
-				sends.mock.calls.filter(
+				statementCalls(sends.mock.calls).filter(
 					(call) =>
 						typeof call[0] === 'string' && call[0].startsWith('INSERT INTO'),
 				),
@@ -3390,12 +3422,12 @@ saved | select id, tags`;
 			held.release();
 			held = undefined;
 			await pending;
-			expect(sends.mock.calls).toHaveLength(1);
-			expect(sends.mock.calls[0]?.slice(0, 2)).toStrictEqual([
+			expect(statementCalls(sends.mock.calls)).toHaveLength(1);
+			expect(statementCalls(sends.mock.calls)[0]?.slice(0, 2)).toStrictEqual([
 				compiledBeforeMutation.sql,
 				[['a', 'b'], 1],
 			]);
-			expect(sends.mock.calls[0]?.[2]).toBeTypeOf('function');
+			expect(statementCalls(sends.mock.calls)[0]?.[2]).toBeTypeOf('function');
 			expect(
 				(
 					await pool.query(
@@ -3414,8 +3446,8 @@ saved | select id, tags`;
 				[['c', null], 1],
 			]);
 			await expect(refused.execute()).rejects.toMatchObject({ code: '22P02' });
-			expect(sends.mock.calls).toHaveLength(1);
-			expect(sends.mock.calls[0]?.slice(0, 2)).toStrictEqual([
+			expect(statementCalls(sends.mock.calls)).toHaveLength(1);
+			expect(statementCalls(sends.mock.calls)[0]?.slice(0, 2)).toStrictEqual([
 				refusedSql,
 				[['c', null], 1],
 			]);
@@ -3554,7 +3586,7 @@ saved | select id, boxes`;
 			const reboundBoxesSql =
 				'WITH saved(id, boxes) AS (SELECT NULL::integer AS id, NULL::box[] AS boxes WHERE false UNION ALL VALUES (CAST($1 AS integer), CAST($2 AS box[]))) SELECT saved.id, saved.boxes FROM saved';
 			expect(
-				sends.mock.calls.filter(
+				statementCalls(sends.mock.calls).filter(
 					(call: unknown[]) =>
 						typeof call[0] === 'string' && call[0].includes('saved'),
 				),
@@ -5662,7 +5694,10 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 			{ id: 1, doc: first },
 			{ id: 2, doc: second },
 		]);
-		expect(query).toHaveBeenCalledWith(insert('docs'), [ids, inputDocuments]);
+		expect(statementCalls(query.mock.calls)).toContainEqual([
+			insert('docs'),
+			[ids, inputDocuments],
+		]);
 		await client.query(`TRUNCATE ${scope}.docs`);
 		await database()
 			.insert('docs')
@@ -5692,9 +5727,9 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 			{ id: 1, doc: '{"dupe": 2}' },
 			{ id: 2, doc: '{"dupe": 4}' },
 		]);
-		expect(query).toHaveBeenCalledWith(insert('converted'), [
-			ids,
-			inputDocuments,
+		expect(statementCalls(query.mock.calls)).toContainEqual([
+			insert('converted'),
+			[ids, inputDocuments],
 		]);
 	});
 
@@ -5716,7 +5751,7 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 			const conflict = operation === 'insert' ? '' : ' ON CONFLICT DO NOTHING';
 			expect(
 				sentJsonDocuments(
-					query.mock.calls as unknown[][],
+					statementCalls(query.mock.calls) as unknown[][],
 					`${mixedInsert('x7fffffffffffe0')}${conflict}`,
 				),
 			).toStrictEqual([
@@ -5761,10 +5796,10 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 							.values(rows)
 							.returning(['id'])
 							.execute();
-						expect(query).toHaveBeenCalledWith(
+						expect(statementCalls(query.mock.calls)).toContainEqual([
 							`${insert('converted')} RETURNING converted.id AS id`,
 							[ids, [document, ...Array<string>(50).fill('{}')]],
-						);
+						]);
 						break;
 					case 'upsert':
 						await writer
@@ -5774,10 +5809,10 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 							.doNothing()
 							.returning(['id'])
 							.execute();
-						expect(query).toHaveBeenCalledWith(
+						expect(statementCalls(query.mock.calls)).toContainEqual([
 							`${insert('converted')} ON CONFLICT DO NOTHING RETURNING converted.id AS id`,
 							[ids, [document, ...Array<string>(50).fill('{}')]],
-						);
+						]);
 						break;
 					case 'batchSet':
 						await client.query(
@@ -5789,10 +5824,10 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 							.set({ note: rawSql('jsonb_typeof(t.doc)') })
 							.returning(['id'])
 							.execute();
-						expect(query).toHaveBeenCalledWith(
+						expect(statementCalls(query.mock.calls)).toContainEqual([
 							`${update('converted', ',note = jsonb_typeof(t.doc)')} RETURNING converted.id AS id`,
 							[[1], [document]],
-						);
+						]);
 						break;
 				}
 				expect(
@@ -5893,10 +5928,10 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 			{ id: 2, doc: second },
 			{ id: 3, doc: first },
 		]);
-		expect(query).toHaveBeenCalledWith(
+		expect(statementCalls(query.mock.calls)).toContainEqual([
 			`${insert('docs')} ON CONFLICT DO NOTHING`,
 			[ids, inputDocuments],
-		);
+		]);
 		await client.query(`TRUNCATE ${scope}.docs`);
 		await database()
 			.upsert('docs')
@@ -5921,7 +5956,7 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 		]);
 		expect(
 			sentJsonDocuments(
-				query.mock.calls as unknown[][],
+				statementCalls(query.mock.calls) as unknown[][],
 				`${mixedInsert('x40000000000000')} ON CONFLICT DO NOTHING`,
 			),
 		).toStrictEqual([
@@ -5949,7 +5984,7 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 			{ id: 2, doc: '{"dupe": 4}' },
 		]);
 		expect(
-			query.mock.calls.find(
+			statementCalls(query.mock.calls).find(
 				([body]) =>
 					typeof body === 'string' &&
 					body.includes('ON CONFLICT (id) DO UPDATE'),
@@ -5992,10 +6027,10 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 			{ id: 2, doc: '{"dupe": 4}' },
 			{ id: 3, doc: '{"dupe": 2}' },
 		]);
-		expect(query).toHaveBeenCalledWith(
+		expect(statementCalls(query.mock.calls)).toContainEqual([
 			`${insert('converted')} ON CONFLICT DO NOTHING`,
 			[ids, inputDocuments],
-		);
+		]);
 	});
 
 	it('keeps typed source expressions and stores exact batchSet documents', async () => {
@@ -6018,13 +6053,13 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 			{ id: 1, doc: first, note: 'object' },
 			{ id: 2, doc: second, note: 'object' },
 		]);
-		expect(query).toHaveBeenCalledWith(
+		expect(statementCalls(query.mock.calls)).toContainEqual([
 			update('docs', ',note = jsonb_typeof(t.doc)'),
 			[
 				[1, 2],
 				[first, second],
 			],
-		);
+		]);
 	});
 
 	it('accepts native JSON input in a filtered write and still validates JSONB at Bind', async () => {
@@ -6072,15 +6107,13 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 			code: '22P05',
 			where: expect.stringContaining('unnamed portal parameter'),
 		});
-		expect(query).toHaveBeenCalledWith(update('docs', '', true), [
-			1,
-			[1, 2],
-			[escaped, escaped],
+		expect(statementCalls(query.mock.calls)).toContainEqual([
+			update('docs', '', true),
+			[1, [1, 2], [escaped, escaped]],
 		]);
-		expect(query).toHaveBeenCalledWith(update('converted', '', true), [
-			1,
-			[2],
-			[escaped],
+		expect(statementCalls(query.mock.calls)).toContainEqual([
+			update('converted', '', true),
+			[1, [2], [escaped]],
 		]);
 	});
 
@@ -6093,7 +6126,7 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 		const query = vi.spyOn(client, 'query');
 		for (const duplicateMatchCheck of [false, true]) {
 			query.mockClear();
-			await database()
+			const execution = database()
 				.update('t')
 				.batchSet(
 					'id',
@@ -6106,7 +6139,8 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 				.set({ note: rawSql("concat(dbsp_value1, ':', row_to_json(t1))") })
 				.returning(['*'] as never)
 				.execute();
-			const writes = query.mock.calls
+			await expect(execution).rejects.toThrow(/duplicate public key "id"/);
+			const writes = statementCalls(query.mock.calls)
 				.map(([body], index) => ({ body, index }))
 				.filter(
 					({ body }) =>
@@ -6286,7 +6320,7 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 		}
 	});
 
-	it('carries unnamed execution through SDK reconstruction for different destinations', async () => {
+	it('carries unnamed execution through same-SQL SDK reconstruction for different destinations', async () => {
 		client.release(true);
 		client = await pool.connect();
 		const adapter = createPgAdapter(client, {
@@ -6302,17 +6336,22 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 			values: ids.map((id) => ({ id, doc: first })),
 		});
 		const rebuilt = rebuildCompiledQuery(compiled, compiled);
-		const patched = rebuildCompiledQuery(rebuilt, {
-			...rebuilt,
-			sql: `${rebuilt.sql} /* rebuilt */`,
-		});
+		expect(() =>
+			rebuildCompiledQuery(rebuilt, {
+				...rebuilt,
+				sql: `${rebuilt.sql} /* rebuilt */`,
+			}),
+		).toThrow(/requires recompiling/);
 		const query = vi.spyOn(client, 'query');
 		const alt = `${scope}_alt`;
 		await client.query(
 			`CREATE SCHEMA ${alt}; CREATE TABLE ${alt}.docs (id int PRIMARY KEY, doc jsonb, note text)`,
 		);
 		try {
-			for (const statement of [rebuilt, patched]) {
+			for (const statement of [
+				rebuilt,
+				rebuildCompiledQuery(rebuilt, rebuilt),
+			]) {
 				// Consecutive uses of the same SQL cross the registry's admission
 				// threshold without evicting each other's one-slot candidate.
 				for (const [schemaName, doc] of [
@@ -6331,8 +6370,8 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 				}
 			}
 			expect(
-				query.mock.calls.filter(
-					([body]) => body === compiled.sql || body === patched.sql,
+				statementCalls(query.mock.calls).filter(
+					([body]) => body === compiled.sql,
 				),
 			).toHaveLength(6);
 			const unchanged = createOrm({ schema: definition, adapter });
@@ -6358,7 +6397,9 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 					).toStrictEqual([{ doc }]);
 				}
 				expect(
-					query.mock.calls.filter(([body]) => body === dumped.sql),
+					statementCalls(query.mock.calls).filter(
+						([body]) => body === dumped.sql,
+					),
 				).toHaveLength(3);
 			}
 			for (const duplicateMatchCheck of [false, true]) {
@@ -6380,7 +6421,9 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 				await client.query(`SET search_path = ${scope}, public`);
 				await filtered.execute();
 				expect(
-					query.mock.calls.filter(([body]) => body === filtered.dump().sql),
+					statementCalls(query.mock.calls).filter(
+						([body]) => body === filtered.dump().sql,
+					),
 				).toHaveLength(3);
 			}
 			const scalar = adapter.compileInsert({
@@ -6430,7 +6473,7 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 			await expect(run('doc')).rejects.toMatchObject({ code: '22P05' });
 			expect(
 				[...observers.values()].some((query) =>
-					query.mock.calls.some(
+					statementCalls(query.mock.calls).some(
 						([body]) =>
 							typeof body === 'string' &&
 							/WITH written\(doc\).*CAST\(\$1 AS jsonb\)/.test(body),
@@ -6450,21 +6493,21 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 			}
 			const materializedIds = [...observers.values()].flatMap((query) =>
 				query.mock.calls
-					.map(([body]): string | { text: string } => body)
-					.map((body) => (typeof body === 'string' ? body : body.text))
-					.filter((sql) => sql.startsWith('WITH written(id)')),
+					.map(([body]) => submittedSql(body))
+					.filter(
+						(sql): sql is string =>
+							sql?.startsWith('WITH written(id)') === true,
+					),
 			);
 			expect(materializedIds).toHaveLength(2);
 			for (const sql of materializedIds) {
 				expect(sql).toMatch(/CAST\(\$1 AS (?:int4|integer)\)/);
 			}
 			const taggedWrites = [...observers.values()].flatMap((query) =>
-				query.mock.calls
-					.map(([body]): string | { text: string } => body)
+				statementCalls(query.mock.calls)
+					.map(([body]) => body)
 					.filter((body) =>
-						(typeof body === 'string' ? body : (body?.text ?? '')).startsWith(
-							`INSERT INTO ${scope}.docs`,
-						),
+						submittedSql(body)?.startsWith(`INSERT INTO ${scope}.docs`),
 					),
 			);
 			expect(taggedWrites).toHaveLength(3);
@@ -6491,7 +6534,7 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 					}),
 				);
 			}
-			const driverCalls = read.mock.calls;
+			const driverCalls = statementCalls(read.mock.calls);
 			const callIndex = driverCalls.findIndex(
 				([body]) => body === compiled.sql,
 			);
@@ -6603,7 +6646,7 @@ insert into archive from feed where id in (written) | select id`,
 			await client.query(`TRUNCATE ${scope}.docs, ${scope}.archive`);
 		}
 		expect(
-			sql.mock.calls.filter(([body]) => body === compiled.sql),
+			statementCalls(sql.mock.calls).filter(([body]) => body === compiled.sql),
 		).toHaveLength(2);
 		const unchanged = createOrm({ schema: definition, adapter });
 		await unchanged.insert('converted').values({ id: 1, doc: '{}' }).execute();
@@ -6616,7 +6659,7 @@ insert into archive from feed where id in (written) | select id`,
 		);
 	});
 
-	it('keeps checked updates and returning-star fields without exposing the private source', async () => {
+	it('checks returned positions without publishing duplicate batch source fields', async () => {
 		await client.query(
 			`INSERT INTO ${scope}.docs (id, doc, untouched) VALUES (1, '{}', 'open'), (2, '{}', 'keep')`,
 		);
@@ -6624,14 +6667,15 @@ insert into archive from feed where id in (written) | select id`,
 		for (const checked of [false, true]) {
 			query.mockClear();
 			const document = checked ? second : first;
-			await database()
+			const execution = database()
 				.update('docs')
 				.batchSet('id', [{ id: 1, doc: document }], {
 					duplicateMatchCheck: checked,
 				})
 				.returning(['*'] as never)
 				.execute();
-			const writes = query.mock.calls
+			await expect(execution).rejects.toThrow(/duplicate public key "id"/);
+			const writes = statementCalls(query.mock.calls)
 				.map(([body], index) => ({ body, index }))
 				.filter(
 					({ body }) =>
@@ -6822,7 +6866,9 @@ insert into archive from feed where id in (written) | select id`,
 				.batchSet('id', [{ id: 1, doc: escaped }])
 				.execute();
 			expect(
-				query.mock.calls.map(([body]) => String(body).split(' ')[0]),
+				statementCalls(query.mock.calls).map(
+					([body]) => String(body).split(' ')[0],
+				),
 			).toStrictEqual([
 				'SAVEPOINT',
 				'INSERT',
@@ -6877,7 +6923,7 @@ insert into archive from feed where id in (written) | select id`,
 			const query = vi.spyOn(client, 'query');
 			await writer.insert('changed').values(input).execute();
 			expect(
-				query.mock.calls.some(
+				statementCalls(query.mock.calls).some(
 					([body]) =>
 						typeof body === 'string' &&
 						body.includes(`(NULL::"${scope}"."changed").doc`),
@@ -6942,7 +6988,7 @@ insert into archive from feed where id in (written) | select id`,
 			await writer.insert('text_docs').values(rows).execute();
 			expect(await stored()).toStrictEqual(expected);
 			expect(
-				query.mock.calls.find(
+				statementCalls(query.mock.calls).find(
 					([body]) =>
 						typeof body === 'string' &&
 						body.startsWith(`INSERT INTO ${scope}.text_docs`),
@@ -7405,9 +7451,9 @@ insert into archive from feed where id in (written) | select id`,
 		const query = vi.spyOn(client, 'query');
 		await write.execute();
 		expect(receipts).toBe(1);
-		expect(query).toHaveBeenCalledWith(insert('docs'), [
-			ids,
-			Array<string>(51).fill(' {"city":"Évry","slash":"\\u005c"} '),
+		expect(statementCalls(query.mock.calls)).toContainEqual([
+			insert('docs'),
+			[ids, Array<string>(51).fill(' {"city":"Évry","slash":"\\u005c"} ')],
 		]);
 		expect(
 			(await client.query(`SELECT doc::text FROM ${scope}.docs WHERE id = 1`))
@@ -12706,7 +12752,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				expect(afterConstruction).toBe(0);
 				expect(beforeTransport).toHaveBeenCalledExactlyOnceWith(0);
 				expect(read).toHaveBeenCalledOnce();
-				const submitted = sent.mock.calls
+				const submitted = statementCalls(sent.mock.calls)
 					.filter(
 						([statement]) =>
 							typeof statement === 'string' && statement.startsWith('INSERT'),
@@ -13110,7 +13156,10 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				expect(toJSON).toHaveBeenCalledOnce();
 				const parameter = shape === 'array' ? '[2]' : { payload: 1 };
 				expect(
-					submittedWrites(sent.mock.calls, `INSERT INTO ${SCHEMA}.posts `),
+					submittedWrites(
+						statementCalls(sent.mock.calls),
+						`INSERT INTO ${SCHEMA}.posts `,
+					),
 				).toEqual([
 					{
 						sql: `INSERT INTO ${SCHEMA}.posts (id, meta) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET id = $3, meta = $4`,
@@ -13207,7 +13256,10 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			});
 			await hooked.nql`upsert into posts on id set id = ${1}, meta = ${{ initial: true }}`.run();
 			expect(
-				submittedWrites(sent.mock.calls, `INSERT INTO ${SCHEMA}.posts `),
+				submittedWrites(
+					statementCalls(sent.mock.calls),
+					`INSERT INTO ${SCHEMA}.posts `,
+				),
 			).toEqual([
 				{
 					sql: `INSERT INTO ${SCHEMA}.posts (id, meta) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET id = $3, meta = $4`,
@@ -13300,7 +13352,10 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					expect(read).not.toHaveBeenCalled();
 					await insert.run();
 					expect(
-						submittedWrites(sent.mock.calls, `INSERT INTO ${SCHEMA}.posts `),
+						submittedWrites(
+							statementCalls(sent.mock.calls),
+							`INSERT INTO ${SCHEMA}.posts `,
+						),
 					).toEqual([
 						{
 							sql: `INSERT INTO ${SCHEMA}.posts (id, meta) VALUES ($1, $2)`,
@@ -13799,7 +13854,10 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				} else {
 					await write.run();
 					expect(
-						submittedWrites(sent.mock.calls, `INSERT INTO ${SCHEMA}.posts `),
+						submittedWrites(
+							statementCalls(sent.mock.calls),
+							`INSERT INTO ${SCHEMA}.posts `,
+						),
 					).toEqual([
 						{
 							sql: `INSERT INTO ${SCHEMA}.posts (id, meta) VALUES ($1, $2)`,
@@ -13835,11 +13893,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 			const client = await (await getTestPool()).connect();
 			const query = client.query;
 			const send = vi.spyOn(client, 'query').mockImplementation((...args) => {
-				const [statement] = args;
-				if (
-					typeof statement === 'string' &&
-					statement.startsWith(`INSERT INTO ${posts} `)
-				)
+				if (submittedSql(args[0])?.startsWith(`INSERT INTO ${posts} `))
 					beforeInsert();
 				return Reflect.apply(query, client, args);
 			});
@@ -17240,10 +17294,10 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					const sent = vi.spyOn(client, 'query');
 					try {
 						await expect(read.limit(0).all()).resolves.toStrictEqual([]);
-						expect(sent).toHaveBeenLastCalledWith(
+						expect(statementCalls(sent.mock.calls).at(-1)).toEqual([
 							"SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($1 AS text[])) AS v WHERE CASE WHEN NOT ((CAST($1 AS text[]))[100000] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('batch batch: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS batch LIMIT 0",
 							[cells],
-						);
+						]);
 					} finally {
 						sent.mockRestore();
 					}
@@ -17357,7 +17411,10 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					]);
 				}
 				for (const { sql } of [limited, pruned]) {
-					const sends = query.mock.calls.flatMap(([input, values]) => {
+					const sends = statementCalls(query.mock.calls).flatMap<{
+						name: string | undefined;
+						values: unknown;
+					}>(([input, values]) => {
 						if (typeof input === 'string')
 							return input === sql ? [{ name: undefined, values }] : [];
 						const request = input as {
@@ -18675,7 +18732,7 @@ insert into archive from picked where id > 1 | select id, score | bind written
 insert into narrow from written | select id`.all(),
 				).resolves.toStrictEqual([{ id: 2 }]);
 				expect
-					.soft(sent.mock.calls)
+					.soft(statementCalls(sent.mock.calls))
 					.toStrictEqual([
 						['BEGIN'],
 						[
@@ -19807,7 +19864,7 @@ upsert into archive on id from posts`.dump();
 						"Opaque SQL can see the write source binding 'posts'. Use a structured reference or read the source table directly.",
 					);
 				expect
-					.soft(sent.mock.calls)
+					.soft(statementCalls(sent.mock.calls))
 					.toStrictEqual([
 						['BEGIN'],
 						['INSERT INTO archive (id) VALUES ($1)', [42]],
@@ -20121,7 +20178,7 @@ insert into narrow from picked`;
 						"Opaque SQL can see the write source binding 'picked'. Use a structured reference or read the source table directly.",
 					);
 				expect
-					.soft(sent.mock.calls)
+					.soft(statementCalls(sent.mock.calls))
 					.toStrictEqual([
 						['BEGIN'],
 						[
@@ -20209,12 +20266,13 @@ insert into narrow from __dbsp_write_source_1`;
 			client.release();
 			try {
 				await expect.soft(write.run()).rejects.toThrow(collision);
-				const sql = sent.mock.calls.map(([input]: readonly unknown[]) =>
-					typeof input === 'string'
-						? input
-						: input && typeof input === 'object' && 'text' in input
-							? input.text
-							: undefined,
+				const sql = statementCalls(sent.mock.calls).map(
+					([input]: readonly unknown[]) =>
+						typeof input === 'string'
+							? input
+							: input && typeof input === 'object' && 'text' in input
+								? input.text
+								: undefined,
 				);
 				expect
 					.soft(sql)
@@ -20244,7 +20302,9 @@ insert into narrow from __dbsp_write_source_1`;
 				await db.nql`posts | select id, score | bind src
 upsert into archive on id from src`.run();
 				expect
-					.soft(inline.mock.calls.map((call) => call.slice(0, 2)))
+					.soft(
+						statementCalls(inline.mock.calls).map((call) => call.slice(0, 2)),
+					)
 					.toStrictEqual([
 						[
 							'WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts WHERE posts.score = $1) INSERT INTO archive (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 ON CONFLICT (id) DO UPDATE SET score = excluded.score',
@@ -20271,7 +20331,7 @@ update posts set key = ${key9} where id = 1 | select id | bind updated
 insert into archive from src where key = ${key1} | select id`.all(),
 				).resolves.toStrictEqual([{ id: 1 }]);
 				expect
-					.soft(sent.mock.calls)
+					.soft(statementCalls(sent.mock.calls))
 					.toStrictEqual([
 						['BEGIN'],
 						[
@@ -21145,7 +21205,7 @@ insert into archive from copy_mismatch where id in (first_write)`.run(),
 					.rejects.toThrow(InvalidOperationError);
 				expect
 					.soft(
-						sent.mock.calls.filter(
+						statementCalls(sent.mock.calls).filter(
 							([query]) =>
 								typeof query === 'string' && query.startsWith('INSERT INTO '),
 						),
@@ -21516,11 +21576,11 @@ update items set key = ${previous} where id = 1 | select id | bind updated
 insert into destination from snapshot where key = ANY(${[uuid]}) | select id`;
 				await expect.soft(native.all()).resolves.toStrictEqual([{ id: 1 }]);
 				expect
-					.soft(sent)
-					.toHaveBeenCalledWith(
+					.soft(statementCalls(sent.mock.calls))
+					.toContainEqual([
 						'WITH __dbsp_write_source_1(id, key) AS (SELECT NULL::integer AS id, NULL::pg_catalog.uuid AS key WHERE false UNION ALL VALUES (CAST($1 AS integer), CAST($2 AS pg_catalog.uuid))) INSERT INTO nql_write_uuid_data.destination (id, key) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.key AS key FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.key = ANY (CAST($3 AS pg_catalog.uuid[])) RETURNING destination.id AS id',
 						[1, uuid, [uuid]],
-					);
+					]);
 				expect.soft(await destination()).toStrictEqual([{ id: 1, key: uuid }]);
 
 				const cases = [
@@ -21561,8 +21621,8 @@ insert into forwarded_text from forwarded where forwarded_key = ANY(${[uuid]}) |
 							.soft(entry.write.all())
 							.resolves.toStrictEqual([{ id: 1 }]);
 						expect
-							.soft(sent)
-							.toHaveBeenCalledWith(entry.capture, [1, uuid, [uuid]]);
+							.soft(statementCalls(sent.mock.calls))
+							.toContainEqual([entry.capture, [1, uuid, [uuid]]]);
 						expect
 							.soft(
 								(
@@ -22480,6 +22540,324 @@ const dmCasedDb = schema({
 	dmCased: dmKeyed('numeric'),
 } as const);
 
+describe('NQL projection identifiers before SQL submission', () => {
+	const prefix = 'x'.repeat(63);
+	const first = `${prefix}a`;
+	const second = `${prefix}b`;
+	const projectionSchema = schema({
+		projection_roots: {
+			id: { type: 'integer', primaryKey: true },
+			mark: 'text',
+			other: 'text',
+			observed: { type: 'bigint', js: 'bigint' },
+			[prefix]: 'text',
+		},
+	});
+
+	async function withObservedProjection(
+		observe: (
+			check: (source: string) => Promise<{
+				execution: PromiseSettledResult<unknown>;
+				hooks: unknown[];
+				selects: number;
+				writes: number;
+				marker: unknown;
+			}>,
+		) => Promise<void>,
+	) {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query(`
+				CREATE TEMP TABLE projection_roots (id int4, mark text, other text, observed bigint, "${prefix}" text);
+				INSERT INTO projection_roots VALUES (1, 'before', 'other value', 9007199254740993, 'named value');
+			`);
+			const events: unknown[] = [];
+			const hooks = createHookManager()
+				.beforeQuery(() => {
+					events.push('beforeQuery');
+				})
+				.observeAfterQuery((_, rows) => {
+					events.push(['afterQuery', rows]);
+				})
+				.beforeMutation(() => {
+					events.push('beforeMutation');
+				})
+				.afterMutation((_, rows) => {
+					events.push(['afterMutation', rows]);
+					return rows;
+				});
+			const adapter = createPgAdapter(client, {
+				borrowedClient: true,
+				managedTransactions: true,
+			});
+			const orm = createOrm({
+				schema: projectionSchema,
+				adapter,
+				hooks,
+				suppressDxWarnings: true,
+			});
+			const spy = vi.spyOn(client, 'query');
+			try {
+				await observe(async (source) => {
+					await client.query("UPDATE projection_roots SET mark = 'before'");
+					spy.mockClear();
+					events.length = 0;
+					const [execution] = await Promise.allSettled([
+						orm.nql`${nqlRaw(source)}`.all(),
+					]);
+					const selects = statementCalls(spy.mock.calls).filter(
+						([statement]) =>
+							typeof statement === 'string' &&
+							/^(SELECT|WITH) /.test(statement),
+					).length;
+					const writes = submittedWrites(
+						spy.mock.calls,
+						'UPDATE projection_roots',
+					).length;
+					const marker = (
+						await client.query('SELECT mark FROM projection_roots')
+					).rows[0]?.mark;
+					return { execution, hooks: [...events], selects, writes, marker };
+				});
+			} finally {
+				spy.mockRestore();
+			}
+		} finally {
+			try {
+				await client.query('DROP TABLE IF EXISTS pg_temp.projection_roots');
+			} finally {
+				client.release();
+			}
+		}
+	}
+
+	it('refuses colliding NQL RETURNING identifiers before final and bound writes', async () => {
+		await withObservedProjection(async (check) => {
+			const update =
+				"update projection_roots set mark = 'after' where id = 1 | select";
+			const multibyte = 'é'.repeat(32);
+			for (const source of [
+				`${update} ${prefix}, id as ${first}`,
+				`${update} ${prefix}, id as ${first} | bind touched\ntouched | select ${first}`,
+				`${update} id as ${first}, observed as ${second}`,
+				`${update} id as ${first}, observed as ${second} | bind touched\ntouched | select ${first}`,
+				`${update} id as "${multibyte}a", observed as "${multibyte}b"`,
+			]) {
+				expect(await check(source)).toEqual({
+					execution: {
+						status: 'rejected',
+						reason: expect.objectContaining({
+							message: expect.stringContaining('63-byte identifier truncation'),
+						}),
+					},
+					hooks: ['beforeMutation'],
+					selects: 0,
+					writes: 0,
+					marker: 'before',
+				});
+			}
+			const rows = [{ key: 1, result: 9007199254740993n }];
+			for (const [source, expected] of [
+				[`${update} id as key, observed as result`, rows],
+				[
+					`${update} id as key, observed as result | bind touched\ntouched | select key`,
+					[{ key: 1 }],
+				],
+			] as const) {
+				const report = await check(source);
+				expect(report.execution).toEqual({
+					status: 'fulfilled',
+					value: expected,
+				});
+				expect(report).toMatchObject({
+					writes: 1,
+					marker: 'after',
+				});
+				expect(report.hooks.slice(0, 2)).toEqual([
+					'beforeMutation',
+					['afterMutation', rows],
+				]);
+			}
+		});
+	});
+
+	it('keeps full NQL aliases in a standalone final read when the server labels coincide', async () => {
+		await withObservedProjection(async (check) => {
+			const rows = [{ [first]: 1, [second]: 'other value' }];
+			expect(
+				await check(
+					`projection_roots | select id as ${first}, other as ${second}`,
+				),
+			).toEqual({
+				execution: { status: 'fulfilled', value: rows },
+				hooks: ['beforeQuery', ['afterQuery', rows]],
+				selects: 1,
+				writes: 0,
+				marker: 'before',
+			});
+		});
+	});
+
+	it('refuses colliding NQL aliases in a final read using an earlier read binding', async () => {
+		await withObservedProjection(async (check) => {
+			const result = await check(
+				`projection_roots | select id, other | bind saved\nsaved | select id as ${first}, other as ${second}`,
+			);
+			expect(result).toEqual({
+				execution: {
+					status: 'rejected',
+					reason: expect.objectContaining({
+						message: expect.stringContaining('63-byte identifier truncation'),
+					}),
+				},
+				hooks: ['beforeQuery'],
+				selects: 0,
+				writes: 0,
+				marker: 'before',
+			});
+		});
+	});
+
+	it('refuses colliding NQL aliases in a set read using an earlier binding (#1478)', async () => {
+		await withObservedProjection(async (check) => {
+			const read = `saved | select id as ${first}, other as ${second}`;
+			const result = await check(
+				`projection_roots | select id, other | bind saved\n${read} | union all (${read})`,
+			);
+			expect(result).toEqual({
+				execution: {
+					status: 'rejected',
+					reason: expect.objectContaining({
+						message: expect.stringContaining('63-byte identifier truncation'),
+					}),
+				},
+				hooks: ['beforeQuery'],
+				selects: 0,
+				writes: 0,
+				marker: 'before',
+			});
+		});
+	});
+
+	it('keeps full NQL aliases in a set read independent of an earlier binding', async () => {
+		await withObservedProjection(async (check) => {
+			const read = `projection_roots | select id as ${first}, other as ${second}`;
+			const rows = [
+				{ [first]: 1, [second]: 'other value' },
+				{ [first]: 1, [second]: 'other value' },
+			];
+			expect(
+				await check(
+					`projection_roots | select id | bind saved\n${read} | union all (${read})`,
+				),
+			).toEqual({
+				execution: { status: 'fulfilled', value: rows },
+				hooks: ['beforeQuery', ['afterQuery', rows]],
+				selects: 1,
+				writes: 0,
+				marker: 'before',
+			});
+		});
+	});
+
+	it('refuses colliding NQL aliases in a WITH read using an earlier binding (#1478)', async () => {
+		await withObservedProjection(async (check) => {
+			const result = await check(
+				`projection_roots | select id, other | bind saved
+with wrapped as (saved | select id as ${first}, other as ${second})
+wrapped | select ${first}, ${second}`,
+			);
+			expect(result).toEqual({
+				execution: {
+					status: 'rejected',
+					reason: expect.objectContaining({
+						message: expect.stringContaining('63-byte identifier truncation'),
+					}),
+				},
+				hooks: ['beforeQuery'],
+				selects: 0,
+				writes: 0,
+				marker: 'before',
+			});
+		});
+	});
+
+	it.each(['final read', 'snapshot'] as const)(
+		'refuses colliding NQL aliases in a %s using an earlier mutation binding',
+		(kind) =>
+			withObservedProjection(async (check) => {
+				const firstWrite =
+					"update projection_roots set mark = 'after' where id = 1 | select id, other | bind saved";
+				const read = `saved | select id as ${first}, other as ${second}`;
+				const statements =
+					kind === 'final read'
+						? [firstWrite, read]
+						: [
+								firstWrite,
+								`${read} | bind snapshot`,
+								"update projection_roots set mark = 'later' where id = 1 | select id | bind updated",
+								`snapshot | select ${first}, ${second}`,
+							];
+				expect(await check(statements.join('\n'))).toEqual({
+					execution: {
+						status: 'rejected',
+						reason: expect.objectContaining({
+							message: expect.stringContaining('63-byte identifier truncation'),
+						}),
+					},
+					hooks: [
+						'beforeMutation',
+						['afterMutation', [{ id: 1, other: 'other value' }]],
+						'beforeQuery',
+					],
+					selects: 0,
+					writes: 1,
+					marker: 'before',
+				});
+			}),
+	);
+
+	it('refuses colliding NQL read identifiers before submitting a snapshot used later', async () => {
+		await withObservedProjection(async (check) => {
+			const read = (a: string, b: string) =>
+				`projection_roots | select id as ${a}, other as ${b}`;
+			const snapshot = (a: string, b: string) =>
+				[
+					`${read(a, b)} | bind saved`,
+					"update projection_roots set mark = 'after' where id = 1 | select id | bind updated",
+					`saved | select ${a}, ${b}`,
+				].join('\n');
+			expect(await check(snapshot(first, second))).toEqual({
+				execution: {
+					status: 'rejected',
+					reason: expect.objectContaining({
+						message: expect.stringContaining('63-byte identifier truncation'),
+					}),
+				},
+				hooks: ['beforeQuery'],
+				selects: 0,
+				writes: 0,
+				marker: 'before',
+			});
+			const rows = [{ item_key: 1, item_value: 'other value' }];
+			expect(await check(snapshot('item_key', 'item_value'))).toEqual({
+				execution: { status: 'fulfilled', value: rows },
+				hooks: [
+					'beforeQuery',
+					['afterQuery', rows],
+					'beforeMutation',
+					['afterMutation', [{ id: 1 }]],
+					'beforeQuery',
+					['afterQuery', rows],
+				],
+				selects: 2,
+				writes: 1,
+				marker: 'after',
+			});
+		});
+	});
+});
+
 describe('batchSet duplicate match check on PostgreSQL (#1178)', () => {
 	const ON = { duplicateMatchCheck: true } as const;
 	const REFUSAL =
@@ -22621,6 +22999,65 @@ describe('batchSet duplicate match check on PostgreSQL (#1178)', () => {
 		await pool.query(`DROP ROLE IF EXISTS ${DM_ROLE}`);
 		await closeTestDb();
 	});
+
+	it.each([false, true])(
+		'refuses a batchSet returning star with a duplicate public key (#1429, checked=%s)',
+		async (duplicateMatchCheck) => {
+			const db = schema({
+				accumulators: {
+					id: { type: 'integer', primaryKey: true },
+					k: 'integer',
+					v: 'integer',
+				},
+			});
+			await pool.query(`
+			CREATE TABLE ${DM_SCHEMA}.accumulators (id int4, k int4, v int4);
+			INSERT INTO ${DM_SCHEMA}.accumulators VALUES (1, 1, 0)
+		`);
+			try {
+				const store = createOrm({
+					schema: db,
+					adapter: createPgAdapter(pool, { schemaName: DM_SCHEMA }),
+				});
+				const update = () =>
+					store
+						.update('accumulators')
+						.batchSet('k', [{ k: 1, v: 7 }], { duplicateMatchCheck })
+						.set({ k: 9 });
+				const returningStar = update().returning(['*'] as never);
+				const starSql = returningStar.dump().sql;
+				const submissions = vi.spyOn(pool, 'query');
+				try {
+					await expect(returningStar.execute()).rejects.toThrow(
+						/statement executed.*duplicate public key "k"/,
+					);
+					expect(
+						submissions.mock.calls.filter(([input]) => {
+							const request: unknown = input;
+							return (
+								request === starSql ||
+								(typeof request === 'object' &&
+									request !== null &&
+									'text' in request &&
+									request.text === starSql)
+							);
+						}),
+					).toHaveLength(1);
+				} finally {
+					submissions.mockRestore();
+				}
+				expect(
+					await q(`SELECT id, k, v FROM ${DM_SCHEMA}.accumulators`),
+				).toEqual([{ id: 1, k: 9, v: 7 }]);
+				await pool.query(`UPDATE ${DM_SCHEMA}.accumulators SET k = 1, v = 0`);
+				await expect(
+					update().returning(['id', 'k']).execute(),
+				).resolves.toEqual([{ id: 1, k: 9 }]);
+			} finally {
+				await pool.query(`DROP TABLE ${DM_SCHEMA}.accumulators`);
+			}
+		},
+	);
 
 	it('batchSet: two batch rows updating one row are refused by PostgreSQL', async () => {
 		const s = DM_SCHEMA;
@@ -23085,12 +23522,12 @@ describe('batchSet duplicate match check on PostgreSQL (#1178)', () => {
 		).toBe(1);
 		expect(await table('dm_rw')).toEqual([{ k: '101', v: 5 }]);
 
-		// RETURNING *: the objects of today's statement, also when the key is rewritten.
+		// The explicitly selected target fields retain the rewritten key.
 		const byId = (rows: unknown) =>
 			Object.fromEntries(
 				(rows as { id: number }[]).map((row) => [row.id, row]),
 			);
-		const star = async (
+		const returningTarget = async (
 			build: (options?: {
 				duplicateMatchCheck: boolean;
 			}) => ReturnType<typeof batch>,
@@ -23099,7 +23536,7 @@ describe('batchSet duplicate match check on PostgreSQL (#1178)', () => {
 			await seed();
 			return byId(
 				await build(options)
-					.returning(['*'] as never)
+					.returning(['id', 'k', 'v', 'note'] as never)
 					.execute(),
 			);
 		};
@@ -23111,20 +23548,19 @@ describe('batchSet duplicate match check on PostgreSQL (#1178)', () => {
 			1: { id: 1, k: '1', v: 7, note: 'x' },
 			2: { id: 2, k: '2', v: 8, note: 'y' },
 		};
-		expect(await star((o) => batch(orm, 'dm_num', plainRows, o))).toEqual(
-			expected,
-		);
-		expect(await star((o) => batch(orm, 'dm_num', plainRows, o), ON)).toEqual(
-			expected,
-		);
-		// The batch key, not the written 9.
-		const rewrittenRow = { 1: { id: 1, k: '1', v: 7, note: 'x' } };
-		expect(await star((o) => rewritten([{ k: '1', v: 7 }], o))).toEqual(
-			rewrittenRow,
-		);
-		expect(await star((o) => rewritten([{ k: '1', v: 7 }], o), ON)).toEqual(
-			rewrittenRow,
-		);
+		expect(
+			await returningTarget((o) => batch(orm, 'dm_num', plainRows, o)),
+		).toEqual(expected);
+		expect(
+			await returningTarget((o) => batch(orm, 'dm_num', plainRows, o), ON),
+		).toEqual(expected);
+		const rewrittenRow = { 1: { id: 1, k: '9', v: 7, note: 'x' } };
+		expect(
+			await returningTarget((o) => rewritten([{ k: '1', v: 7 }], o)),
+		).toEqual(rewrittenRow);
+		expect(
+			await returningTarget((o) => rewritten([{ k: '1', v: 7 }], o), ON),
+		).toEqual(rewrittenRow);
 	});
 });
 
@@ -24089,7 +24525,7 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 			try {
 				const query = vi.spyOn(client, 'query');
 				await run(typmodOrm(client), client, () =>
-					query.mock.calls.flatMap(([input]) => {
+					statementCalls(query.mock.calls).flatMap(([input]) => {
 						const request = input as { text?: string; name?: string } | string;
 						if (typeof request === 'string') {
 							return request.startsWith('INSERT INTO ') ? [undefined] : [];

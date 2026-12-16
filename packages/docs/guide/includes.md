@@ -220,9 +220,9 @@ A relation uses the requested include name at every depth. For example, `include
 
 NQL's unaliased `relation.column` label is a default flat label, not an explicit alias. Flat SQL keeps that label; nested JSON uses the column's declared name. An explicit `as` supplies the public column key.
 
-Every root SELECT label owns its key, including function labels and expanded stars. Use `.as(...)` for expressions whose returned label cannot be established. Exact duplicate aggregate requests emit one SQL target. Hydration stages all conversions and child reads before changing each row; a conversion failure leaves that row unchanged.
+PostgreSQL supplies the labels of unnamed root expressions and expanded stars. If a returned root key would be overwritten by a nested include, hydration refuses the row before changing it, including when a JSON include precedes a join include. Give the root expression a distinct alias or select the root fields explicitly. Exact duplicate aggregate requests emit one SQL target. Each hydration pass stages its conversions and child reads before changing a row.
 
-Compilation resolves these keys before generating SQL. Exact duplicate source/key requests deduplicate; two different owners of one public key fail with the payload path and key. A wildcard include over a target whose columns cannot be enumerated also fails.
+Compilation resolves statically known include keys before generating SQL. Exact duplicate source/key requests deduplicate; two different owners of one public key fail with the payload path and key. Terminals that hydrate includes check server-named root expressions and expanded stars against include keys before changing a row. A wildcard include over a target whose columns cannot be enumerated also fails.
 
 Scalar expression projections retain join include payloads. Expression projections containing a call in `NQL_SELECT_AGGREGATE_FUNCTIONS`, including nested calls, are aggregation. Join includes are refused when aggregation, `groupBy` or `DISTINCT` would drop their data; use `.join()` for relational columns, grouping or ordering.
 

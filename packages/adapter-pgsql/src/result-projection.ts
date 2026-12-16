@@ -1,0 +1,430 @@
+import { createHash } from 'node:crypto';
+import { type CompiledQuery, convertBigintJsReadValue } from '@dbsp/types';
+import type { CompiledColumnMetadata } from '@dbsp/types/internal';
+import type { FieldDef } from 'pg';
+import { truncateIdentifier } from './column-metadata.js';
+import { decodedJsonKind } from './json-array-cells.js';
+
+export type ResultSlot = {
+	/** Identifier already emitted by the compiler, for compile-time inspection. */
+	readonly name?: string;
+	readonly key?: string;
+	readonly conversion?: CompiledColumnMetadata;
+};
+
+/** A star with declarations within its range and a server-determined width. */
+export type ResultRange = {
+	readonly range: readonly (ResultSlot & { readonly name: string })[];
+	/** Physical source identity; only RowDescription establishes its actual width. */
+	readonly physicalTable?: string;
+};
+
+export type ResultTarget = ResultSlot | ResultRange;
+
+export type ResultProjection =
+	| { readonly targets: readonly ResultTarget[] }
+	| { readonly branches: readonly ResultProjection[] };
+
+/** A compiler-owned output sequence whose positions need no server expansion. */
+export function fixedResultSlots(
+	projection: ResultProjection,
+): readonly ResultSlot[] | undefined {
+	if ('targets' in projection)
+		return projection.targets.every(
+			(target): target is ResultSlot => !('range' in target),
+		)
+			? projection.targets
+			: undefined;
+	const [left, ...right] = projection.branches.map(fixedResultSlots);
+	if (
+		left === undefined ||
+		!right.every((branch) => branch?.length === left.length)
+	)
+		return undefined;
+	return left.map((target, index) => {
+		const { conversion, ...slot } = target;
+		return conversion === undefined ||
+			right.every((branch) => branch?.[index]?.conversion?.js === conversion.js)
+			? target
+			: slot;
+	});
+}
+
+function statementDigest(sql: string): string {
+	return createHash('sha256').update(sql).digest('hex');
+}
+
+export function encodeResultProjection(
+	sql: string,
+	projection: ResultProjection,
+): string {
+	return JSON.stringify({
+		version: 1,
+		statement: statementDigest(sql),
+		projection,
+	});
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isSlot(value: unknown): value is ResultSlot {
+	if (!isRecord(value) || 'range' in value) return false;
+	if (value.name !== undefined && typeof value.name !== 'string') return false;
+	if (value.key !== undefined && typeof value.key !== 'string') return false;
+	const conversion = value.conversion;
+	return (
+		conversion === undefined ||
+		(isRecord(conversion) &&
+			typeof conversion.table === 'string' &&
+			typeof conversion.column === 'string' &&
+			(conversion.js === 'number' ||
+				conversion.js === 'bigint' ||
+				conversion.js === 'string'))
+	);
+}
+
+function isProjection(value: unknown): value is ResultProjection {
+	if (!isRecord(value)) return false;
+	if (Array.isArray(value.targets)) {
+		return (
+			value.branches === undefined &&
+			value.targets.every((target: unknown) =>
+				isRecord(target) && Array.isArray(target.range)
+					? (target.physicalTable === undefined ||
+							typeof target.physicalTable === 'string') &&
+						target.range.every(
+							(slot: unknown) => isSlot(slot) && typeof slot.name === 'string',
+						)
+					: isSlot(target),
+			)
+		);
+	}
+	return (
+		value.targets === undefined &&
+		Array.isArray(value.branches) &&
+		value.branches.length > 0 &&
+		value.branches.every(isProjection)
+	);
+}
+
+export function resultProjectionFor(
+	query: CompiledQuery,
+): ResultProjection | undefined {
+	if (query.resultProjection === undefined) {
+		if (query.columnMetadata?.size || query.outputKeyMap?.size) {
+			throw new Error(
+				'PostgreSQL requires an ordered result projection to use compiled output metadata. Recompile through the PostgreSQL adapter or use a projectionless query with explicit aliases and conversions.',
+			);
+		}
+		return undefined;
+	}
+	try {
+		const parsed: unknown = JSON.parse(query.resultProjection);
+		if (
+			isRecord(parsed) &&
+			parsed.version === 1 &&
+			parsed.statement === statementDigest(query.sql) &&
+			isProjection(parsed.projection)
+		) {
+			return parsed.projection;
+		}
+	} catch {
+		// Treat malformed or excessively nested records as invalid.
+	}
+	throw new Error(
+		'Invalid PostgreSQL result projection. Recompile the query before execution.',
+	);
+}
+
+type BoundSlot = {
+	readonly key: string;
+	readonly conversion: CompiledColumnMetadata | undefined;
+};
+
+function describeSlot(
+	slot: ResultSlot | undefined,
+	field: FieldDef,
+): BoundSlot {
+	return { key: slot?.key ?? field.name, conversion: slot?.conversion };
+}
+
+function addAlternative(alternatives: BoundSlot[], slot: BoundSlot): void {
+	if (
+		!alternatives.some(
+			(previous) =>
+				previous.key === slot.key &&
+				previous.conversion?.js === slot.conversion?.js,
+		)
+	) {
+		alternatives.push(slot);
+	}
+}
+
+function layoutError(reason: string): Error {
+	return new Error(
+		`PostgreSQL statement executed, but its result projection cannot be decoded: ${reason}.`,
+	);
+}
+
+export function requireResultFields(fields: readonly FieldDef[]): void {
+	if (!Array.isArray(fields))
+		throw layoutError('the driver did not return a result description');
+}
+
+export function requireResultRowWidth(
+	row: readonly unknown[],
+	width: number,
+): void {
+	if (!Array.isArray(row) || row.length !== width)
+		throw layoutError('a row does not match the width of its description');
+}
+
+function associateTargets(
+	targets: readonly ResultTarget[],
+	fields: readonly FieldDef[],
+	suppliesNames: boolean,
+): BoundSlot[][] {
+	const ranges = targets.filter((target) => 'range' in target).length;
+	const flexibleWidth = fields.length - (targets.length - ranges);
+	if (flexibleWidth < 0 || (ranges === 0 && flexibleWidth !== 0))
+		throw layoutError(
+			'the description has a different width than the compiled targets',
+		);
+	// An unqualified star over physical relations returns each relation's
+	// columns as a consecutive run. Distinct nonzero table IDs in the server
+	// description prove the boundaries without guessing the physical columns.
+	if (
+		suppliesNames &&
+		targets.length > 1 &&
+		targets.every((target) => 'range' in target && target.physicalTable) &&
+		fields.every((field) => field.tableID > 0)
+	) {
+		const runs: Array<{ start: number; end: number }> = [];
+		for (const [index, field] of fields.entries()) {
+			if (index === 0 || field.tableID !== fields[index - 1]!.tableID)
+				runs.push({ start: index, end: index + 1 });
+			else runs.at(-1)!.end = index + 1;
+		}
+		if (runs.length === targets.length) {
+			const bound = fields.map((): BoundSlot[] => []);
+			for (const [targetIndex, target] of targets.entries()) {
+				if (!('range' in target)) continue;
+				const declared = new Map(target.range.map((slot) => [slot.name, slot]));
+				const run = runs[targetIndex]!;
+				for (let index = run.start; index < run.end; index++)
+					bound[index]!.push(
+						describeSlot(declared.get(fields[index]!.name), fields[index]!),
+					);
+			}
+			return bound;
+		}
+	}
+	if (ranges === 0) {
+		return fields.map((field, index) => {
+			const target = targets[index] as ResultSlot;
+			if (
+				suppliesNames &&
+				target.name !== undefined &&
+				truncateIdentifier(target.name, 63) !== field.name
+			)
+				throw layoutError(
+					'the description does not match the compiled targets',
+				);
+			return [
+				suppliesNames
+					? describeSlot(target, field)
+					: { key: field.name, conversion: target.conversion },
+			];
+		});
+	}
+
+	const matches = (target: ResultTarget, index: number) =>
+		'range' in target ||
+		!suppliesNames ||
+		target.name === undefined ||
+		truncateIdentifier(target.name, 63) === fields[index]?.name;
+	// Prefix and suffix reachability preserve the order of every target. A named
+	// fixed target can therefore anchor the widths of its neighboring stars.
+	const forward = Array.from({ length: targets.length + 1 }, () =>
+		Array<boolean>(fields.length + 1).fill(false),
+	);
+	forward[0]![0] = true;
+	for (let targetIndex = 0; targetIndex < targets.length; targetIndex++) {
+		const target = targets[targetIndex]!;
+		let rangeStarted = false;
+		for (let fieldIndex = 0; fieldIndex <= fields.length; fieldIndex++) {
+			rangeStarted ||= forward[targetIndex]![fieldIndex]!;
+			forward[targetIndex + 1]![fieldIndex] =
+				'range' in target
+					? rangeStarted
+					: fieldIndex > 0 &&
+						forward[targetIndex]![fieldIndex - 1]! &&
+						matches(target, fieldIndex - 1);
+		}
+	}
+	if (!forward[targets.length]![fields.length])
+		throw layoutError('the description does not match the compiled targets');
+	const backward = Array.from({ length: targets.length + 1 }, () =>
+		Array<boolean>(fields.length + 1).fill(false),
+	);
+	backward[targets.length]![fields.length] = true;
+	for (let targetIndex = targets.length - 1; targetIndex >= 0; targetIndex--) {
+		const target = targets[targetIndex]!;
+		let rangeEnds = false;
+		for (let fieldIndex = fields.length; fieldIndex >= 0; fieldIndex--) {
+			rangeEnds ||= backward[targetIndex + 1]![fieldIndex]!;
+			backward[targetIndex]![fieldIndex] =
+				'range' in target
+					? rangeEnds
+					: fieldIndex < fields.length &&
+						backward[targetIndex + 1]![fieldIndex + 1]! &&
+						matches(target, fieldIndex);
+		}
+	}
+	const possible = fields.map((): BoundSlot[] => []);
+	for (let targetIndex = 0; targetIndex < targets.length; targetIndex++) {
+		const target = targets[targetIndex]!;
+		if ('range' in target) {
+			const declared = new Map(target.range.map((slot) => [slot.name, slot]));
+			const modes = new Map(
+				target.range.map(({ conversion }) => [conversion?.js, conversion]),
+			);
+			let canStart = false;
+			const canEnd = Array<boolean>(fields.length + 1).fill(false);
+			let endExists = false;
+			for (let index = fields.length; index >= 0; index--) {
+				endExists ||= backward[targetIndex + 1]![index]!;
+				canEnd[index] = endExists;
+			}
+			for (let index = 0; index < fields.length; index++) {
+				canStart ||= forward[targetIndex]![index]!;
+				if (!canStart || !canEnd[index + 1]) continue;
+				const field = fields[index]!;
+				if (suppliesNames) {
+					addAlternative(
+						possible[index]!,
+						describeSlot(declared.get(field.name), field),
+					);
+				} else {
+					// The description of a set operation supplies the left names only.
+					addAlternative(possible[index]!, describeSlot(undefined, field));
+					for (const conversion of modes.values())
+						addAlternative(possible[index]!, { key: field.name, conversion });
+				}
+			}
+		} else {
+			for (let index = 0; index < fields.length; index++) {
+				if (
+					!forward[targetIndex]![index] ||
+					!backward[targetIndex + 1]![index + 1] ||
+					!matches(target, index)
+				)
+					continue;
+				const field = fields[index]!;
+				addAlternative(
+					possible[index]!,
+					suppliesNames
+						? describeSlot(target, field)
+						: { key: field.name, conversion: target.conversion },
+				);
+			}
+		}
+	}
+	return possible;
+}
+
+function associateProjection(
+	projection: ResultProjection,
+	fields: readonly FieldDef[],
+	suppliesNames: boolean,
+): BoundSlot[][] {
+	if ('targets' in projection)
+		return associateTargets(projection.targets, fields, suppliesNames);
+
+	const [first, ...others] = projection.branches;
+	if (first === undefined)
+		throw layoutError('the set operation has no first branch');
+	const left = associateProjection(first, fields, suppliesNames);
+	const right = others.map((branch) =>
+		associateProjection(branch, fields, false),
+	);
+	return left.map((choices, index) => {
+		const merged: BoundSlot[] = [];
+		for (const choice of choices) {
+			const conversion = choice.conversion;
+			if (
+				conversion !== undefined &&
+				right.every((branch) =>
+					branch[index]!.some((slot) => slot.conversion?.js === conversion.js),
+				)
+			) {
+				addAlternative(merged, choice);
+			}
+			if (
+				conversion === undefined ||
+				right.some((branch) =>
+					branch[index]!.some((slot) => slot.conversion?.js !== conversion.js),
+				)
+			) {
+				addAlternative(merged, { key: choice.key, conversion: undefined });
+			}
+		}
+		return merged;
+	});
+}
+
+export function bindResultProjection(
+	projection: ResultProjection | undefined,
+	fields: readonly FieldDef[],
+): readonly BoundSlot[] {
+	requireResultFields(fields);
+	const seen = new Set<string>();
+	const possible =
+		projection === undefined
+			? fields.map((field) => [describeSlot(undefined, field)])
+			: associateProjection(projection, fields, true);
+	return possible.map((choices, index) => {
+		const [slot] = choices;
+		if (slot === undefined || choices.length !== 1)
+			throw layoutError(
+				`the position of ${JSON.stringify(fields[index]!.name)} is ambiguous; select or alias the affected columns explicitly`,
+			);
+		if (seen.has(slot.key))
+			throw layoutError(`duplicate public key ${JSON.stringify(slot.key)}`);
+		seen.add(slot.key);
+		return slot;
+	});
+}
+
+export function materializeResultRow(
+	row: readonly unknown[],
+	slots: readonly BoundSlot[],
+): Record<string, unknown> {
+	requireResultRowWidth(row, slots.length);
+	return Object.fromEntries(
+		slots.map(({ key, conversion }, index) => [
+			key,
+			conversion === undefined
+				? row[index]
+				: convertBigintJsReadValue(row[index], conversion.js, {
+						table: conversion.table,
+						column: conversion.column,
+						outputKey: key,
+					}),
+		]),
+	);
+}
+
+export function resultJsonColumns(
+	slots: readonly BoundSlot[],
+	fields: readonly FieldDef[],
+) {
+	const columns: Record<string, 'json' | 'jsonArray'> = Object.create(null);
+	for (const [index, slot] of slots.entries()) {
+		const kind = decodedJsonKind(fields[index]!.dataTypeID);
+		if (kind !== undefined) columns[slot.key] = kind;
+	}
+	return columns;
+}

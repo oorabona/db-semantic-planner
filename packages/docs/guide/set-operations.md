@@ -160,7 +160,7 @@ arm(true)
 ```
 
 - **Keys.** A key names an output of the **first** query, as PostgreSQL resolves it. A name that query writes is used as PostgreSQL returns it: an alias (`.as('rank')`), cut to 63 bytes as PostgreSQL cuts identifiers, or a column it selects. Otherwise a key may be the result key of exactly one such output: under `dbCasing: 'snake_case'`, a first query that selects `file_path` accepts `orderBy('filePath')` and emits `ORDER BY file_path`. A column reached only through `*`, an expression without an alias, or a name only a later arm uses is refused with `Cannot order a set operation by '<key>': select it there by name or give it an alias.` The later arms line up by position: their own aliases do not matter.
-- **Ambiguity.** A name the first query writes twice is refused while the query compiles (`conflicting public key`). Two different written names can still share one result key, such as `file_path` and an alias `"filePath"` under `dbCasing: 'snake_case'`: a key equal to one of these written names orders by that name. A collision that remains in the SQL, such as a written name also returned by an expression without an alias or by a column a `*` returns that the schema does not declare, is refused by PostgreSQL itself with `ORDER BY "<name>" is ambiguous`.
+- **Ambiguity.** The compiler refuses some known duplicate public keys, and the adapter checks every returned public key after execution. PostgreSQL rejects an ambiguous SQL ordering reference with `ORDER BY "<name>" is ambiguous`. A successful statement can return positions with the same SQL label when each position has a distinct public key. If two returned positions claim one public key, the adapter refuses the result.
 - **Calls.** `orderBy` appends keys on each call; a second `limit` or `offset` replaces the first. Each call returns a new builder.
 - **Chaining.** Combining an ordered or capped set operation again keeps its tail inside it: `(a UNION ALL b ORDER BY id LIMIT 2) UNION ALL c`.
 - **Adapters.** The three methods need an adapter whose capabilities declare `supportsSetOperationTail`; the PostgreSQL adapter does. With another adapter they throw instead of losing the tail.
@@ -202,7 +202,7 @@ Set operation results have no `plan` in their `Dump` (it is `undefined`). Guard 
 
 A column declared with a `js` read type (`{ type: 'bigint', js: 'bigint' }`) is converted in the result only when every branch returns, at that position, a column with the same `js` read type. Two `observedAt` branches of `UNION` come back as `bigint`. When the branches disagree — another `js` read type, or a column with none — the result carries the driver's value unconverted: for a PostgreSQL `bigint`, a string such as `'9007199254740993'`.
 
-A branch whose result columns cannot be matched one to one with its SELECT targets — a `*` target, an unaliased computed column, or a branch over an NQL binding that lists a computed column before a plain one — still refuses a `js` read type with a `NotYetSupportedError` naming #352.
+An unaliased computed expression occupies one position and uses the server's result label in the first branch. If a branch expands a `*` and the result description cannot establish a position's public key or conversion, select or alias the affected fields explicitly.
 
 ### Locking clauses and set operations
 

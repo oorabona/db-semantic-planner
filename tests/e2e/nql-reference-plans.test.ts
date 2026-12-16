@@ -18,6 +18,7 @@ import {
 	isUpsertIntent,
 	POSTGRESQL_CAPABILITIES,
 	plan,
+	schema,
 } from '@dbsp/core';
 import { compile } from '@dbsp/nql';
 import { describe, expect, it } from 'vitest';
@@ -25,6 +26,40 @@ import { createPgCompileOnlyAdapter } from '../../packages/adapter-pgsql/src/pgs
 
 const ROOT_DIR = resolve(import.meta.dirname, '../..');
 const DOC_PATH = resolve(ROOT_DIR, 'packages/docs/nql/index.md');
+
+it('distinguishes direct simple and composed NQL alias collisions (#1478)', () => {
+	const model = schema({ roots: { id: 'integer', other: 'text' } }).model;
+	const prefix = 'x'.repeat(63);
+	const first = `${prefix}a`;
+	const second = `${prefix}b`;
+	const columns = `id as ${first}, other as ${second}`;
+	const adapter = createPgCompileOnlyAdapter();
+	const simple = compile(`roots | select ${columns}`, model);
+	const simpleBundle = simple.ast;
+	if (!simple.success || !simpleBundle?.query)
+		throw new Error('Expected a simple NQL query');
+	expect(() => adapter.compile(simpleBundle, { model })).toThrow(
+		/63-byte identifier truncation/,
+	);
+
+	const composed = [
+		`with relay as (roots | select id, other)\nrelay | select ${columns}`,
+		`roots | select ${columns} | union all (roots | select ${columns})`,
+	];
+	for (const source of composed) {
+		const parsed = compile(source, model);
+		if (!parsed.success)
+			throw new Error(parsed.errors.map((error) => error.message).join(', '));
+		const result = parsed.ast
+			? adapter.compile(parsed.ast, { model })
+			: undefined;
+		expect(result).toBeDefined();
+		expect([...(result?.outputKeyMap ?? [])]).toEqual([
+			[first, first],
+			[second, second],
+		]);
+	}
+});
 
 // ---------------------------------------------------------------------------
 // All schemas used in the reference document

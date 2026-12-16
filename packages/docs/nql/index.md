@@ -71,6 +71,9 @@ The result tables below summarize executed results. Their column headers are the
 columns appear under their database names (`parent_id`) and written aliases as written (`userCount`). Queries run
 through the ORM return model columns under their logical keys (`parentId`).
 
+A standalone final NQL read preserves full public aliases, even if PostgreSQL truncates both to the same identifier. Use distinct identifiers within PostgreSQL's 63-byte limit for read bindings, final reads that consume an earlier binding, and mutation `RETURNING` results. NQL refuses collisions after truncation before submitting the affected statement.
+The direct `compile()` and adapter `compile()` path refuses those colliding identifiers for a simple read because its query bundle also represents a read used as a binding. A standalone composed `WITH` or set read may preserve both full public aliases.
+
 ### ORM default filters
 
 `orm.nql` applies schema `defaultFilters` to physical table reads, including roots, relation includes and predicates, joins, subqueries, read bindings, CTE bodies and set-operation leaves. An insert or upsert applies the filter of its unambiguous physical source within PostgreSQL's bind limit. A visible CTE can shadow an unqualified source name. Mutation targets and reads introduced by NQL mutation conditions, including relation predicates and subqueries, are unfiltered. A supplied read builder retains its own filter policy. Use `orm.withoutDefaultFilters().nql` to opt out.

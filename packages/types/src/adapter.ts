@@ -146,16 +146,12 @@ export interface CompiledQuery<T = unknown> {
 	 * again to send different values.
 	 */
 	readonly parameters: readonly unknown[];
+	/** Compile-time metadata for named outputs with declared conversions. */
 	readonly columnMetadata?: ReadonlyMap<string, CompiledColumnMetadata>;
-	/**
-	 * Maps the identifier PostgreSQL returns for each projected output (including
-	 * its 63-byte identifier truncation) to the logical result key.
-	 *
-	 * This is intentionally projection-owned rather than a database-casing
-	 * conversion: aliases and declared physical identifiers need not be
-	 * reversible through a naming convention.
-	 */
+	/** Maps compiler-known output identifiers to their public keys for inspection. */
 	readonly outputKeyMap?: ReadonlyMap<string, string>;
+	/** Opaque result projection owned by the compiling and executing adapter. */
+	readonly resultProjection?: string;
 	/** Required for hydratable includes: carries adapter-resolved includePayloads.
 	 * Hydration without this shape throws MissingIncludePayloadShapeError.
 	 */
@@ -1012,6 +1008,7 @@ interface CompiledReadTemplate {
 		| readonly (readonly [string, CompiledColumnMetadata])[]
 		| undefined;
 	readonly outputKeyMap: readonly (readonly [string, string])[] | undefined;
+	readonly resultProjection?: string;
 	readonly parameterCount: number;
 	readonly positions: readonly (readonly number[])[];
 }

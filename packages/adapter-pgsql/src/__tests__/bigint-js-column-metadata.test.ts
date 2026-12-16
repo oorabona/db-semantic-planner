@@ -17,12 +17,11 @@ import type {
 	QueryIntent,
 	TableIR,
 } from '@dbsp/types';
-import { NotYetSupportedError } from '@dbsp/types';
 import { issueValue, NQL_EXPRESSION_IDENTITY } from '@dbsp/types/internal';
 import { describe, expect, it } from 'vitest';
 import {
-	buildCompiledColumnProjections,
 	buildModelColumnProjections,
+	buildResultTargets,
 } from '../column-metadata.js';
 import { createDeclaredNameResolver } from '../declared-name-resolver.js';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
@@ -459,7 +458,7 @@ describe('bigint js column metadata provenance', () => {
 	});
 
 	it('does not resolve WITH CTE names through shadowed model tables', () => {
-		const projections = buildCompiledColumnProjections(
+		const targets = buildResultTargets(
 			{
 				SelectStmt: {
 					targetList: [
@@ -523,11 +522,7 @@ describe('bigint js column metadata provenance', () => {
 			resolverFor(testSchema.model),
 		);
 
-		expect(projections?.get('sequence')).toEqual({
-			kind: 'unresolved',
-			logicalKey: 'sequence',
-			reason: 'projection column could not be resolved to a model column',
-		});
+		expect(targets).toEqual([{ name: 'sequence', key: 'sequence' }]);
 	});
 
 	it('does not re-resolve a shadowing CTE as a same-named model table', () => {
@@ -1005,15 +1000,11 @@ e | select sequence + 1 as nextSequence`);
 		},
 	);
 
-	it('keeps the refusal when a branch lists its outputs in another order than its targets (#352)', () => {
-		// The binding leaf records `sequence` before the expression `a`, while its
-		// SQL returns `a` first: positions cannot be trusted, so nothing converts.
-		expect(
-			() =>
-				compileNqlToPg(`events | select sequence, legacySequence | bind e
-events | select sequence, legacySequence | union (e | select legacySequence * 2 as a, sequence)`)
-					.compiled,
-		).toThrow(new NotYetSupportedError('`js` read type', 'set operation', 352));
+	it('uses target order when an NQL binding branch puts a computed target first', () => {
+		const { compiled } =
+			compileNqlToPg(`events | select sequence, legacySequence | bind e
+events | select sequence, legacySequence | union (e | select legacySequence * 2 as a, sequence)`);
+		expect(compiled.columnMetadata?.size).toBe(0);
 	});
 
 	it('pairs branch outputs by position, not by key (#352)', () => {
@@ -1087,23 +1078,38 @@ events | select sequence, legacySequence | union (e | select legacySequence * 2 
 		],
 		['both branches', { type: 'all' }, { type: 'all' }],
 	] as const)(
-		'keeps the refusal when %s has a * target (#352)',
-		(_label, left, right) => {
+		'keeps only established star conversions when %s has a star target',
+		(label, left, right) => {
 			const adapter = createPgCompileOnlyAdapter();
 
-			expect(() =>
-				adapter.compileSetOperation(
-					{
-						kind: 'setOperation',
-						op: 'union',
-						all: false,
-						left: { type: 'select', from: 'events', select: left as never },
-						right: { type: 'select', from: 'events', select: right as never },
-					},
-					testSchema.model,
-				),
-			).toThrow(
-				new NotYetSupportedError('`js` read type', 'set operation', 352),
+			const compiled = adapter.compileSetOperation(
+				{
+					kind: 'setOperation',
+					op: 'union',
+					all: false,
+					left: { type: 'select', from: 'events', select: left as never },
+					right: { type: 'select', from: 'events', select: right as never },
+				},
+				testSchema.model,
+			);
+			expect(compiled.resultProjection).toBeDefined();
+			expect([...(compiled.columnMetadata ?? [])]).toEqual(
+				label === 'both branches'
+					? [
+							[
+								'sequence',
+								{ table: 'events', column: 'sequence', js: 'bigint' },
+							],
+							[
+								'safeSequence',
+								{ table: 'events', column: 'safeSequence', js: 'number' },
+							],
+							[
+								'stringSequence',
+								{ table: 'events', column: 'stringSequence', js: 'string' },
+							],
+						]
+					: [],
 			);
 		},
 	);
@@ -1112,42 +1118,39 @@ events | select sequence, legacySequence | union (e | select legacySequence * 2 
 		['reads the CTE', 'event_chain', 'sequence'],
 		['reads another relation', 'users', 'name'],
 	])(
-		'keeps the refusal for a raw recursive CTE whose base has a * target when the outer query %s (#352)',
+		'keeps a raw recursive CTE with a star untyped when the outer query %s',
 		(_label, from, field) => {
 			const adapter = createPgCompileOnlyAdapter();
 
-			expect(() =>
-				adapter.compileCteQuery(
-					{
-						kind: 'cteQuery',
-						ctes: [
-							{
-								kind: 'rawCte',
-								name: 'event_chain',
-								base: {
-									type: 'select',
-									from: 'events',
-									select: { type: 'all' },
-								},
-								step: {
-									type: 'select',
-									from: 'event_chain',
-									select: { type: 'all' },
-								},
-								unionAll: true,
+			const compiled = adapter.compileCteQuery(
+				{
+					kind: 'cteQuery',
+					ctes: [
+						{
+							kind: 'rawCte',
+							name: 'event_chain',
+							base: {
+								type: 'select',
+								from: 'events',
+								select: { type: 'all' },
 							},
-						],
-						query: {
-							type: 'select',
-							from,
-							select: { type: 'fields', fields: [field] },
+							step: {
+								type: 'select',
+								from: 'event_chain',
+								select: { type: 'all' },
+							},
+							unionAll: true,
 						},
+					],
+					query: {
+						type: 'select',
+						from,
+						select: { type: 'fields', fields: [field] },
 					},
-					{ model: testSchema.model },
-				),
-			).toThrow(
-				new NotYetSupportedError('`js` read type', 'raw recursive CTE', 352),
+				},
+				{ model: testSchema.model },
 			);
+			expect(compiled.columnMetadata?.size).toBe(0);
 		},
 	);
 
@@ -1397,32 +1400,44 @@ describe('characterisation: read types through positional merges over local rela
 		]);
 	});
 
-	it('converts two 64-byte aliases a set operation aligns, under the 63-byte key', () => {
-		const long = 'a'.repeat(64);
+	it('uses the full alias for a conversion both set operation branches agree on', () => {
+		const prefix = 'a'.repeat(63);
+		const first = `${prefix}a`;
+		const second = `${prefix}b`;
 		const branch = {
 			type: 'select',
 			from: 'users',
-			select: columns({
-				kind: 'columnAlias',
-				column: 'observedAt',
-				alias: long,
-			}),
-		};
-		expect(
-			metadata(
-				adapter.compileSetOperation(
-					{
-						kind: 'setOperation',
-						op: 'union',
-						all: true,
-						left: branch,
-						right: branch,
-					} as never,
-					db.model,
-				),
+			select: columns(
+				{
+					kind: 'columnAlias',
+					column: 'observedAt',
+					alias: first,
+				},
+				{
+					kind: 'columnAlias',
+					column: 'amount',
+					alias: second,
+				},
+				{ kind: 'function', name: 'now', args: [] },
 			),
-		).toEqual([
-			['a'.repeat(63), { table: 'users', column: 'observedAt', js: 'bigint' }],
+		};
+		const compiled = adapter.compileSetOperation(
+			{
+				kind: 'setOperation',
+				op: 'union',
+				all: true,
+				left: branch,
+				right: branch,
+			} as never,
+			db.model,
+		);
+		expect(metadata(compiled)).toEqual([
+			[first, { table: 'users', column: 'observedAt', js: 'bigint' }],
+			[second, { table: 'users', column: 'amount', js: 'bigint' }],
+		]);
+		expect([...(compiled.outputKeyMap ?? [])]).toEqual([
+			[first, first],
+			[second, second],
 		]);
 	});
 
@@ -1448,65 +1463,59 @@ describe('characterisation: read types through positional merges over local rela
 		expect(metadata(compiled)).toEqual([AMOUNT]);
 	});
 
-	it("refuses a typed body's read type through a recursive CTE over a target and a function (#1237)", () => {
+	it("keeps a typed body's recursive target untyped beside an unnamed function (#1237)", () => {
 		const lit = lower({ kind: 'literal', value: 'X' });
-		expect(() =>
-			cteQuery(
-				[
-					...typedBody(),
-					walk(
-						{
-							type: 'select',
-							from: 'x',
-							select: columns(ref_('x.total'), lit),
-						},
-						{
-							type: 'select',
-							from: 'walk',
-							select: columns(ref_('walk.total'), lit),
-							where: where('total', 'eq', 0),
-						},
-					),
-				],
-				readWalk('total'),
-			),
-		).toThrow(
-			'`js` read type in a raw recursive CTE is not supported yet (#352).',
+		const compiled = cteQuery(
+			[
+				...typedBody(),
+				walk(
+					{
+						type: 'select',
+						from: 'x',
+						select: columns(ref_('x.total'), lit),
+					},
+					{
+						type: 'select',
+						from: 'walk',
+						select: columns(ref_('walk.total'), lit),
+						where: where('total', 'eq', 0),
+					},
+				),
+			],
+			readWalk('total'),
 		);
+		expect(metadata(compiled)).toEqual([]);
 	});
 
-	it("refuses a typed body's read type through a recursive CTE over its star (#1237)", () => {
-		expect(() =>
-			cteQuery(
-				[
-					...typedBody(),
-					walk(
-						{ type: 'select', from: 'x', select: { type: 'all' } },
-						{
-							type: 'select',
-							from: 'walk',
-							select: { type: 'all' },
-							where: where('total', 'eq', 0),
-						},
-					),
-				],
-				readWalk('total'),
-			),
-		).toThrow(
-			'`js` read type in a raw recursive CTE is not supported yet (#352).',
+	it("keeps a typed body's recursive star untyped (#1237)", () => {
+		const compiled = cteQuery(
+			[
+				...typedBody(),
+				walk(
+					{ type: 'select', from: 'x', select: { type: 'all' } },
+					{
+						type: 'select',
+						from: 'walk',
+						select: { type: 'all' },
+						where: where('total', 'eq', 0),
+					},
+				),
+			],
+			readWalk('total'),
 		);
+		expect(metadata(compiled)).toEqual([]);
 	});
 
-	it('refuses a read type in a set operation whose leftmost leaf has an unnamed expression (#1237)', () => {
+	it('keeps an agreed fixed read type beside an unnamed expression in a set operation', () => {
 		const result = compileNql(
 			"posts | select id, amount | bind b\nb | select amount as seen, lower('X') | union (b | select amount as seen, lower('Y'))",
 			db.model,
 		);
 		if (!result.success || !result.ast)
 			throw new Error(result.errors[0]?.message);
-		expect(() => adapter.compile(result.ast!, { model: db.model })).toThrow(
-			'`js` read type in a set operation is not supported yet (#352).',
-		);
+		expect(metadata(adapter.compile(result.ast, { model: db.model }))).toEqual([
+			['seen', { table: 'posts', column: 'amount', js: 'bigint' }],
+		]);
 	});
 
 	it('converts a joined anchor column through a recursive CTE without a star', () => {
@@ -1658,48 +1667,45 @@ describe('characterisation: read types through positional merges over local rela
 		expect(metadata(compiled)).toEqual([]);
 	});
 
-	it('refuses a read type in a recursive step that moves a column', () => {
-		expect(() =>
-			cteQuery(
-				[
-					walk(
-						{
-							type: 'select',
-							from: 'users',
-							select: columns(
-								{ kind: 'column', column: 'amount', as: 'a' },
-								{ kind: 'column', column: 'amount', as: 'b' },
-								lower({ kind: 'column', column: 'name' }),
-								{ kind: 'column', column: 'id', as: 'depth' },
-							),
-							where: where('id', 'eq', 1),
-						},
-						{
-							type: 'select',
-							from: 'walk',
-							select: columns(
-								ref_('walk.b', 'a'),
-								ref_('u.other', 'b'),
-								lower(ref_('walk.lower')),
-								ref_('u.nextId', 'depth'),
-							),
-							joins: [
-								{
-									table: 'users',
-									alias: 'u',
-									type: 'inner',
-									on: eq('u.id', exprRef('walk.depth')),
-								},
-							],
-						},
-						{ maxDepth: 3 },
-					),
-				],
-				readWalk('a', 'b'),
-			),
-		).toThrow(
-			'`js` read type in a raw recursive CTE is not supported yet (#352).',
+	it('keeps a recursive step with reordered columns untyped', () => {
+		const compiled = cteQuery(
+			[
+				walk(
+					{
+						type: 'select',
+						from: 'users',
+						select: columns(
+							{ kind: 'column', column: 'amount', as: 'a' },
+							{ kind: 'column', column: 'amount', as: 'b' },
+							lower({ kind: 'column', column: 'name' }),
+							{ kind: 'column', column: 'id', as: 'depth' },
+						),
+						where: where('id', 'eq', 1),
+					},
+					{
+						type: 'select',
+						from: 'walk',
+						select: columns(
+							ref_('walk.b', 'a'),
+							ref_('u.other', 'b'),
+							lower(ref_('walk.lower')),
+							ref_('u.nextId', 'depth'),
+						),
+						joins: [
+							{
+								table: 'users',
+								alias: 'u',
+								type: 'inner',
+								on: eq('u.id', exprRef('walk.depth')),
+							},
+						],
+					},
+					{ maxDepth: 3 },
+				),
+			],
+			readWalk('a', 'b'),
 		);
+		expect(metadata(compiled)).toEqual([]);
 	});
 
 	it("drops a typed body's read type beside a declared table's star (#1237)", () => {

@@ -124,6 +124,60 @@ describe('#891 adjacency recursion and public CTE includes', () => {
 		);
 	});
 
+	it('executes standalone recursion with a converted column and separate depth', async () => {
+		const pool = await getTestPool();
+		const table = sql.ref(`${SCHEMA}.tallies`);
+		await sql`CREATE TABLE ${table} (id int4, parent_id int4, tally bigint)`.execute(
+			pool,
+		);
+		await sql`INSERT INTO ${table} VALUES (1, NULL, 9007199254740993), (2, 1, 42)`.execute(
+			pool,
+		);
+		const tallySchema = schema({
+			tallies: {
+				id: { type: 'integer', primaryKey: true },
+				parent_id: ref('tallies', {
+					roles: { parent: 'parent', children: 'children' },
+					nullable: true,
+				}),
+				tally: { type: 'bigint', js: 'bigint' },
+			},
+		});
+		const adapter = createPgAdapter(pool, { model: tallySchema.model });
+		const intent: RecursiveIntent = {
+			type: 'recursive',
+			cteName: 'tree',
+			start: {
+				from: 'tallies',
+				nodeIdExpr: { kind: 'column', name: 'id' },
+				select: ['tally'],
+				where: eq('id', 1),
+			},
+			traversal: {
+				kind: 'adjacency',
+				nodeTable: 'tallies',
+				nodeId: 'id',
+				parentId: 'parent_id',
+				direction: 'descendants',
+			},
+			maxDepth: 10,
+			track: { depth: { as: 'depth' } },
+		};
+		const compiled = adapter.compileRecursive(
+			planRecursive(intent, tallySchema.model),
+			tallySchema.model,
+			{ schemaName: SCHEMA },
+		);
+		const rows = await adapter.execute(compiled);
+		expect(rows).toEqual(
+			expect.arrayContaining([
+				{ id: 1, tally: 9007199254740993n, depth: 1 },
+				{ id: 2, tally: 42n, depth: 2 },
+			]),
+		);
+		expect(rows).toHaveLength(2);
+	});
+
 	it('executes the public recursive children include through the main CTE statement', async () => {
 		const adapter = createPgAdapter(await getTestPool(), { model: db.model });
 		const orm = createOrm({ schema: db, adapter }).withSchema(SCHEMA);

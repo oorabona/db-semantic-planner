@@ -1629,6 +1629,23 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 				"Declared column 'tags.tags.*' is absent from the physical model.",
 			);
 		});
+		it.each(configs)(
+			'T2 joined-qualified-star-field-refused (%s)',
+			(_name, o) => {
+				expect(() =>
+					o
+						.select('posts')
+						.join('users', {
+							as: 'joined',
+							on: eq('posts.user_id', exprRef('joined.id')),
+						})
+						.columns([exprRef('joined.*')])
+						.dump(),
+				).toThrow(
+					"Declared column 'users.*' is absent from the physical model.",
+				);
+			},
+		);
 		it.each(configs)('T2 star-one-column (%s)', (_name, o) => {
 			expect(projected(o, fields('singles', '*'))).toEqual({
 				sql: 'SELECT users.id, (SELECT singles.* FROM singles) AS v FROM users',

@@ -482,6 +482,7 @@ function projectCteQueryEnvelope<T = unknown>(
 	parameters: readonly unknown[],
 	hydrationPlan: PlanReport | undefined,
 	ast: Node | undefined,
+	resultProjection: ProjectionEnvelope['resultProjection'],
 ): ProjectionEnvelope<T> {
 	const shape = buildCteProjectionShape(source, query.select, query.from);
 	if (shape.preserveOneToOne) {
@@ -497,6 +498,15 @@ function projectCteQueryEnvelope<T = unknown>(
 		sql,
 		parameters,
 		...(ast !== undefined ? { ast } : {}),
+		...(resultProjection !== undefined && {
+			resultProjection:
+				!query.existsWrap &&
+				query.select?.type === 'fields' &&
+				query.select.fields.length === 1 &&
+				query.select.fields[0] === '*'
+					? (source.resultProjection ?? resultProjection)
+					: resultProjection,
+		}),
 		selections: shape.selections,
 		expressions: shape.expressions,
 		...(hydrationPlan !== undefined ? { hydrationPlan } : {}),
@@ -520,7 +530,10 @@ function compileQueryEnvelope(
 		registeredSource !== undefined,
 	);
 	checkPlan?.(report, cteName);
-	const compiled = compileSelectEnvelope(report, options, readDeps);
+	const compiled = compileSelectEnvelope(report, options, {
+		...readDeps,
+		relationTargetProjections: registry,
+	});
 	if (registeredSource) {
 		return projectCteQueryEnvelope(
 			registeredSource,
@@ -529,6 +542,7 @@ function compileQueryEnvelope(
 			compiled.parameters,
 			compiled.hydrationPlan,
 			compiled.ast,
+			compiled.resultProjection,
 		);
 	}
 	return compiled;
@@ -549,6 +563,7 @@ function rehomeQueryEnvelope(
 		parameters,
 		compiled.hydrationPlan,
 		ast,
+		compiled.resultProjection,
 	);
 }
 
@@ -1026,9 +1041,6 @@ export function compileCteQueryEnvelope<T = unknown>(
 				cteProjectionByName,
 				pendingNames,
 			);
-			// Keep positional-UNION result metadata fail-closed even though the
-			// separate binding projection below retains local output labels.
-			finalizeEnvelope(rawCte.projection);
 			cteNodes.push(shiftParameters(rawCte.ast, allCteParams.length));
 			allCteParams.push(...rawCte.params);
 			cteProjectionByName.set(emittedCteName, rawCte.bindingProjection);
@@ -1089,16 +1101,10 @@ export function compileCteQueryEnvelope<T = unknown>(
 		outerRegisteredSource !== undefined,
 	);
 	checkPlan?.(outerPlan, undefined);
-	const outerCompiled = compileSelectEnvelope(
-		outerPlan,
-		options,
-		{
-			...outerDeps,
-			relationTargetProjections: cteProjectionByName,
-		},
-		undefined,
-		true,
-	);
+	const outerCompiled = compileSelectEnvelope(outerPlan, options, {
+		...outerDeps,
+		relationTargetProjections: cteProjectionByName,
+	});
 
 	// 3. Shift the outer query's parameters after the CTEs' and attach the CTEs
 	const ast = withLeadingCtes(
@@ -1119,6 +1125,7 @@ export function compileCteQueryEnvelope<T = unknown>(
 				parameters,
 				outerCompiled.hydrationPlan,
 				ast,
+				outerCompiled.resultProjection,
 			)
 		: preserveOneToOne<T>(outerCompiled, { sql, parameters, ast });
 }

@@ -30,10 +30,13 @@ import {
 import type { Dump, WhereIntent } from '@dbsp/types';
 import { describe, expect, expectTypeOf, it } from 'vitest';
 import {
-	createPgAdapter,
+	createPgAdapter as createAdapter,
 	createPgCompileOnlyAdapter,
 } from '../pgsql-adapter.js';
+import { withMockDriverRows } from './pg-driver-fixture.js';
 import { builtShape, parsedShape } from './statement-shape.js';
+
+const createPgAdapter = withMockDriverRows(createAdapter);
 
 // ---------------------------------------------------------------------------
 // Schema
@@ -1517,7 +1520,9 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 		});
 		await query(connected as unknown as Orm).all();
 		expect(calls).toHaveLength(1);
-		expect(calls[0]).toEqual([sql, [1, 3, 7]]);
+		expect(calls[0]).toEqual([
+			{ text: sql, values: [1, 3, 7], rowMode: 'array' },
+		]);
 	});
 	it('keeps issued builders in the outer query', () => {
 		expect(

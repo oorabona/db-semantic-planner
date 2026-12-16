@@ -10,9 +10,12 @@ import {
 import type { Pool } from 'pg';
 import { expect, it, vi } from 'vitest';
 import {
-	createPgAdapter,
+	createPgAdapter as createAdapter,
 	createPgCompileOnlyAdapter,
 } from '../pgsql-adapter.js';
+import { driverQueryText, withMockDriverRows } from './pg-driver-fixture.js';
+
+const createPgAdapter = withMockDriverRows(createAdapter);
 
 const db = schema({
 	files: { id: { type: 'integer', primaryKey: true }, path: 'string' },
@@ -119,11 +122,10 @@ const cteRead =
 it.each([nestedRead, programRead])(
 	'hydrates final read all() and first(): %s',
 	async (text) => {
-		const query = vi.fn(async (sql: string) => ({
-			rows:
-				sql.startsWith('SELECT') || sql.startsWith('WITH')
-					? [{ id: 1, posts_json: '[{"title":"First"}]' }]
-					: [{ id: 3 }],
+		const query = vi.fn(async (input: string | { text: string }) => ({
+			rows: /^(SELECT|WITH)/.test(driverQueryText(input))
+				? [{ id: 1, posts_json: '[{"title":"First"}]' }]
+				: [{ id: 3 }],
 		}));
 		const client = { query, release: vi.fn() };
 		const pool = {
@@ -145,8 +147,8 @@ it.each([nestedRead, programRead])(
 );
 
 it('run discards program read rows without parsing JSON', async () => {
-	const query = vi.fn(async (sql: string) => ({
-		rows: sql.startsWith('SELECT')
+	const query = vi.fn(async (input: string | { text: string }) => ({
+		rows: driverQueryText(input).startsWith('SELECT')
 			? [{ id: 1, posts_json: 'invalid JSON' }]
 			: [{ id: 3 }],
 	}));
@@ -206,19 +208,18 @@ for (const strategy of ['join', 'lateral', 'json_agg', 'cte'] as const) {
 			`insert into users set id = 3, name = 'New' | select id | bind created\n${read}`,
 		]) {
 			it(`hydrates requested shape ${strategy} flat=${flat}: ${text}`, async () => {
-				const query = vi.fn(async (sql: string) => ({
-					rows:
-						sql.startsWith('SELECT') || sql.startsWith('WITH')
-							? [
-									strategy === 'json_agg'
-										? { id: 10, author_json: '[{"name":"Ada"}]' }
-										: {
-												id: 10,
-												'author.name': 'Ada',
-												...(!flat ? { __dbsp_presence_author: 1 } : {}),
-											},
-								]
-							: [{ id: 3 }],
+				const query = vi.fn(async (input: string | { text: string }) => ({
+					rows: /^(SELECT|WITH)/.test(driverQueryText(input))
+						? [
+								strategy === 'json_agg'
+									? { id: 10, author_json: '[{"name":"Ada"}]' }
+									: {
+											id: 10,
+											'author.name': 'Ada',
+											...(!flat ? { __dbsp_presence_author: 1 } : {}),
+										},
+							]
+						: [{ id: 3 }],
 				}));
 				const pool = {
 					query,
@@ -318,8 +319,8 @@ it('refuses left branch before compiling the right subtree', () => {
 it.each([nestedRead, programRead])(
 	'malformed JSON throws a named read error: %s',
 	async (text) => {
-		const query = vi.fn(async (sql: string) => ({
-			rows: sql.startsWith('SELECT')
+		const query = vi.fn(async (input: string | { text: string }) => ({
+			rows: driverQueryText(input).startsWith('SELECT')
 				? [{ id: 1, posts_json: 'invalid' }]
 				: [{ id: 3 }],
 		}));
@@ -423,8 +424,10 @@ for (const relations of [
 			const raw = Object.fromEntries(
 				shapes.map((shape) => [shape.outputLabel, '[{"id":2}]']),
 			);
-			const query = vi.fn(async (sql: string) => ({
-				rows: sql.startsWith('SELECT') ? [{ id: 1, ...raw }] : [{ id: 3 }],
+			const query = vi.fn(async (input: string | { text: string }) => ({
+				rows: driverQueryText(input).startsWith('SELECT')
+					? [{ id: 1, ...raw }]
+					: [{ id: 3 }],
 			}));
 			const pool = {
 				query,

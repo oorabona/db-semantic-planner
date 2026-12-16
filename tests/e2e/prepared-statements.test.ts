@@ -2,8 +2,12 @@ import { fork } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { createPgAdapter, PgAdapter } from '@dbsp/adapter-pgsql';
-import { projectionlessCompiledQuery } from '@dbsp/types/adapter-sdk';
-import { Pool, type PoolClient } from 'pg';
+import {
+	compiledQueryFromProjection,
+	projectionlessCompiledQuery,
+	rebuildCompiledQuery,
+} from '@dbsp/types/adapter-sdk';
+import { defaults, Pool, type PoolClient } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
 	closeTestDb,
@@ -75,6 +79,8 @@ function isNamedQuery(
 		'name' in argument &&
 		'text' in argument &&
 		'values' in argument &&
+		'rowMode' in argument &&
+		argument.rowMode === 'array' &&
 		argument.name === name &&
 		argument.text === sql &&
 		hasValues(argument.values, values)
@@ -98,13 +104,18 @@ function expectNamedReplayThenUnnamed(
 	let namedObserved = false;
 	let unnamedObservedAfterNamed = false;
 
-	for (const [argument, parameters] of targetCalls) {
+	for (const [argument] of targetCalls) {
 		if (isNamedQuery(argument, name, sql, values)) {
 			namedObserved = true;
 		} else if (
 			namedObserved &&
-			argument === sql &&
-			hasValues(parameters, values)
+			typeof argument === 'object' &&
+			argument !== null &&
+			!('name' in argument) &&
+			'rowMode' in argument &&
+			argument.rowMode === 'array' &&
+			'values' in argument &&
+			hasValues(argument.values, values)
 		) {
 			unnamedObservedAfterNamed = true;
 		}
@@ -250,6 +261,236 @@ describe('adapter prepared statements', () => {
 			expect(await preparedCount(client)).toBe(0);
 		} finally {
 			await close();
+		}
+	});
+
+	it('decodes projectionless results and keeps the SDK rebuild contract', async () => {
+		const adapter = createPgAdapter(await getTestPool());
+		await expect(
+			adapter.execute(compiled('SELECT 9 AS v, 17 AS v', [])),
+		).rejects.toThrow(/statement executed.*duplicate public key "v"/);
+		await expect(adapter.executeRaw('SELECT 9 AS v, 17 AS v')).resolves.toEqual(
+			[{ v: 17 }],
+		);
+		const raw = adapter.streamRaw('SELECT 9 AS v, 17 AS v');
+		try {
+			await expect(raw.next()).resolves.toEqual({
+				done: false,
+				value: { v: 17 },
+			});
+		} finally {
+			await raw.return?.();
+		}
+		const multi = compiled('SELECT 9 AS v, 17 AS v; SELECT 24 AS tail', []);
+		await expect(adapter.execute(multi)).resolves.toEqual([{ tail: 24 }]);
+		await expect(
+			adapter.transaction((tx) => tx.execute(multi)),
+		).rejects.toThrow(/multi-command raw call/);
+
+		const rebuilt = rebuildCompiledQuery(
+			compiled('SELECT $1::integer AS v', [23]),
+			{
+				sql: 'SELECT $1::integer + 1 AS v',
+				parameters: [23],
+			},
+		);
+		await expect(adapter.execute(rebuilt)).resolves.toEqual([{ v: 24 }]);
+		const mapping = new Map([['v', 'renamed']]);
+		const legacyMetadata = new Map([
+			['v', { table: 'legacy', column: 'v', js: 'bigint' as const }],
+		]);
+		const legacy = compiledQueryFromProjection({
+			sql: 'SELECT 9 AS v',
+			parameters: [],
+			columnMetadata: legacyMetadata,
+			outputKeyMap: mapping,
+		});
+		for (const sql of [legacy.sql, 'SELECT 17 AS v']) {
+			const query = rebuildCompiledQuery(legacy, { sql, parameters: [] });
+			expect(query.sql).toBe(sql);
+			expect(query.outputKeyMap).toEqual(mapping);
+			expect(query.columnMetadata).toEqual(legacyMetadata);
+			await expect(adapter.execute(query)).rejects.toThrow(
+				/Recompile through the PostgreSQL adapter/,
+			);
+		}
+	});
+
+	it('refuses duplicate public keys after a successful named submission', async () => {
+		const pool = new Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+		});
+		const client = await pool.connect();
+		const submissions = vi.spyOn(client, 'query');
+		client.release();
+		try {
+			const text = 'SELECT $1::integer AS value, 17 AS value';
+			const query = compiled(text, [9]);
+			const adapter = createPgAdapter(pool, { preparedStatements: true });
+			for (let attempt = 0; attempt < 3; attempt++)
+				await expect(adapter.execute(query)).rejects.toThrow(
+					/statement executed.*duplicate public key "value"/,
+				);
+			expect(
+				submissions.mock.calls
+					.map(([input]) => input)
+					.filter((input) => {
+						const request: unknown = input;
+						return (
+							typeof request === 'object' &&
+							request !== null &&
+							'text' in request &&
+							request.text === text &&
+							'name' in request &&
+							request.name === preparedName(text) &&
+							'rowMode' in request &&
+							request.rowMode === 'array'
+						);
+					}),
+			).toHaveLength(2);
+		} finally {
+			submissions.mockRestore();
+			await pool.end();
+		}
+	});
+
+	it('uses the selected client when binary mode comes from pg defaults (#1478)', async () => {
+		const previous = defaults.binary;
+		defaults.binary = true;
+		const pool = new Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+		});
+		try {
+			const query = compiled('SELECT $1::int4 AS value', [17]);
+			await expect(createPgAdapter(pool).execute(query)).resolves.toEqual([
+				{ value: 17 },
+			]);
+		} finally {
+			await pool.end();
+			defaults.binary = previous;
+		}
+	});
+
+	it('preserves the binary parser of the selected client on named submission and reuse', async () => {
+		const options = {
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+			binary: true,
+		};
+		const pool = new Pool(options);
+		const client = await pool.connect();
+		const querySpy = vi.spyOn(client, 'query');
+		client.release();
+		try {
+			const text = 'SELECT $1::int4 AS value';
+			const query = compiled(text, [17]);
+			const adapter = createPgAdapter(pool, { preparedStatements: true });
+			for (let execution = 0; execution < 3; execution++)
+				await expect(adapter.execute(query)).resolves.toEqual([{ value: 17 }]);
+
+			client.setTypeParser(
+				23,
+				'binary',
+				(value) => (value as unknown as Buffer).readInt32BE(0) + 20,
+			);
+			client.setTypeParser(23, 'text', (value) => Number(value) + 10);
+			const firstNamedWithSelectedParser = compiled(
+				'SELECT $1::int4 AS value /* selected parser */',
+				[7],
+			);
+			await expect(
+				adapter.execute(firstNamedWithSelectedParser),
+			).resolves.toEqual([{ value: 27 }]);
+			await expect(
+				adapter.execute(firstNamedWithSelectedParser),
+			).resolves.toEqual([{ value: 27 }]);
+			await expect(
+				adapter.execute(firstNamedWithSelectedParser),
+			).resolves.toEqual([{ value: 27 }]);
+			await expect(adapter.execute(query)).resolves.toEqual([{ value: 37 }]);
+			await expect(
+				adapter.execute(compiled('SELECT 17::int4 AS value', [])),
+			).resolves.toEqual([{ value: 27 }]);
+			const borrowed = createPgAdapter(client, {
+				borrowedClient: true,
+				preparedStatements: true,
+			});
+			const selected = await pool.connect();
+			try {
+				expect(selected).toBe(client);
+				for (let execution = 0; execution < 3; execution++)
+					await expect(borrowed.execute(query)).resolves.toEqual([
+						{ value: 37 },
+					]);
+			} finally {
+				selected.release();
+			}
+			const submissions = querySpy.mock.calls.flatMap((args) => {
+				const input: unknown = args[0];
+				return typeof input === 'object' &&
+					input !== null &&
+					'text' in input &&
+					input.text === text
+					? [input]
+					: [];
+			});
+			const selectedSql = firstNamedWithSelectedParser.sql;
+			const selectedSubmissions = querySpy.mock.calls.flatMap((args) => {
+				const input: unknown = args[0];
+				return typeof input === 'object' &&
+					input !== null &&
+					'text' in input &&
+					input.text === selectedSql
+					? [input]
+					: [];
+			});
+			expect(selectedSubmissions).toEqual([
+				expect.objectContaining({
+					text: selectedSql,
+					values: [7],
+					rowMode: 'array',
+				}),
+				expect.objectContaining({
+					name: preparedName(selectedSql),
+					text: selectedSql,
+					values: [7],
+					rowMode: 'array',
+				}),
+				expect.objectContaining({
+					name: preparedName(selectedSql),
+					text: selectedSql,
+					values: [7],
+					rowMode: 'array',
+				}),
+			]);
+			expect(selectedSubmissions[0]).not.toHaveProperty('name');
+			const unnamed = expect.objectContaining({
+				text,
+				values: [17],
+				rowMode: 'array',
+			});
+			const named = expect.objectContaining({
+				name: preparedName(text),
+				text,
+				values: [17],
+				rowMode: 'array',
+			});
+			expect(submissions).toEqual([
+				unnamed,
+				named,
+				named,
+				named,
+				unnamed,
+				named,
+				named,
+			]);
+			expect(submissions[0]).not.toHaveProperty('name');
+			expect(submissions[4]).not.toHaveProperty('name');
+		} finally {
+			querySpy.mockRestore();
+			await pool.end();
 		}
 	});
 
@@ -434,6 +675,56 @@ describe('adapter prepared statements', () => {
 		}
 	});
 
+	it('refuses duplicate public keys after a named result is replayed unnamed', async () => {
+		const pool = new Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+		});
+		const submitted: unknown[][] = [];
+		pool.on('connect', (client: PoolClient) => {
+			const query = client.query;
+			vi.spyOn(client, 'query').mockImplementation((...args) => {
+				submitted.push(args);
+				return Reflect.apply(query, client, args);
+			});
+		});
+		try {
+			const adapter = createPgAdapter(pool, {
+				preparedStatements: true,
+				replayInvalidatedPlans: true,
+			});
+			await adapter.withPinnedConnection(async (pinned) => {
+				const adapter = requirePgsqlAdapter(pinned);
+				const table = `"${SCHEMA}".invalidated_duplicate`;
+				const statement = `SELECT fields.*, $1::integer AS value FROM ${table} AS fields`;
+				const query = compiled(statement, [17]);
+				await adapter.executeDDL(`CREATE TABLE ${table} (id integer)`);
+				await adapter.executeRaw(`INSERT INTO ${table} VALUES (1)`);
+				await expect(adapter.execute(query)).resolves.toEqual([
+					{ id: 1, value: 17 },
+				]);
+				await expect(adapter.execute(query)).resolves.toEqual([
+					{ id: 1, value: 17 },
+				]);
+				await adapter.executeDDL(
+					`ALTER TABLE ${table} ADD COLUMN value integer DEFAULT 9`,
+				);
+				submitted.length = 0;
+				await expect(adapter.execute(query)).rejects.toThrow(
+					/duplicate public key "value"/,
+				);
+				expectNamedReplayThenUnnamed(
+					submitted,
+					preparedName(statement),
+					statement,
+					[17],
+				);
+			});
+		} finally {
+			await pool.end();
+		}
+	});
+
 	it('rejects after result-shape DDL invalidates a named plan without replay', async () => {
 		const pool = new Pool({
 			connectionString: process.env.DATABASE_URL,
@@ -557,15 +848,23 @@ describe('adapter prepared statements', () => {
 				const freshUnnamed = await adapter.executeRaw(sql, [1]);
 				const querySpy = vi.spyOn(client, 'query');
 				await expect(adapter.execute(query)).resolves.toEqual(freshUnnamed);
-				expect(querySpy).toHaveBeenCalledWith(sql, [1]);
-				expect(querySpy).not.toHaveBeenCalledWith({
-					name: `dbsp_ps_${createHash('sha256')
-						.update(sql)
-						.digest('hex')
-						.slice(0, 32)}`,
-					text: sql,
-					values: [1],
-				});
+				expect(querySpy).toHaveBeenCalledWith(
+					expect.objectContaining({
+						text: sql,
+						values: [1],
+						rowMode: 'array',
+					}),
+				);
+				expect(querySpy).not.toHaveBeenCalledWith(
+					expect.objectContaining({
+						name: `dbsp_ps_${createHash('sha256')
+							.update(sql)
+							.digest('hex')
+							.slice(0, 32)}`,
+						text: sql,
+						values: [1],
+					}),
+				);
 				querySpy.mockRestore();
 			} finally {
 				await client.query('ROLLBACK');
@@ -678,11 +977,14 @@ describe('adapter prepared statements', () => {
 				).toEqual([{ last_value: '1', is_called: true }]);
 				const querySpy = vi.spyOn(client, 'query');
 				await expect(adapter.execute(query)).resolves.toEqual([{ value: 0 }]);
-				expect(querySpy).toHaveBeenCalledWith({
-					name: `dbsp_ps_${createHash('sha256').update(sql).digest('hex').slice(0, 32)}`,
-					text: sql,
-					values: [0, code],
-				});
+				expect(querySpy).toHaveBeenCalledWith(
+					expect.objectContaining({
+						name: `dbsp_ps_${createHash('sha256').update(sql).digest('hex').slice(0, 32)}`,
+						text: sql,
+						values: [0, code],
+						rowMode: 'array',
+					}),
+				);
 				querySpy.mockRestore();
 				expect(await preparedCount(client, sql)).toBe(1);
 			} finally {
@@ -876,7 +1178,16 @@ describe('adapter prepared statements', () => {
 		);
 	});
 
-	it('rejects a pending named pool query after backend termination without terminating the child process', async () => {
+	it.each(['backend termination', 'binary socket disconnect'] as const)(
+		'rejects a pending named pool query after %s without terminating the child process',
+		checkPendingNamedPoolQuery,
+		60_000,
+	);
+
+	async function checkPendingNamedPoolQuery(
+		failure: 'backend termination' | 'binary socket disconnect',
+	) {
+		const dropSocket = failure === 'binary socket disconnect';
 		const applicationName = `dbsp-prepared-${randomUUID()}`;
 		const readinessMarker = 'ready-for-termination';
 		// Keep all child phases inside this test's explicit 60s Vitest timeout.
@@ -890,6 +1201,7 @@ describe('adapter prepared statements', () => {
 				env: {
 					...process.env,
 					DBSP_APPLICATION_NAME: applicationName,
+					DBSP_DROP_SOCKET: String(dropSocket),
 				},
 				execArgv: ['--import', 'tsx'],
 				stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
@@ -1012,15 +1324,26 @@ describe('adapter prepared statements', () => {
 				})(),
 			);
 			expect(pid).toBeTypeOf('number');
-			await pool.query('SELECT pg_catalog.pg_terminate_backend($1::int)', [
-				pid,
-			]);
+			if (dropSocket) {
+				child.send('drop socket');
+			} else {
+				await pool.query('SELECT pg_catalog.pg_terminate_backend($1::int)', [
+					pid,
+				]);
+			}
 			const exited = await waitForChildClose(
 				'child close after backend termination',
 			);
 			stdout = stdout.replace(`${readinessMarker}\n`, '');
-			expect(exited).toEqual({ kind: 'exit', code: 0, signal: null });
-			expect(stdout.trim()).toBe('named-query-rejected:57P01');
+			expect(exited, stderr).toEqual({ kind: 'exit', code: 0, signal: null });
+			expect(stdout.trim()).toBe(
+				dropSocket
+					? `pending-submission:${JSON.stringify({
+							name: preparedName('SELECT pg_sleep(30) WHERE $1::boolean'),
+							rowMode: 'array',
+						})}\nnamed-query-rejected:unknown\nreplacement:[{"value":7}]`
+					: 'named-query-rejected:57P01',
+			);
 			expect(stderr).not.toMatch(/Unhandled 'error'|unhandled error event/i);
 		} catch (error) {
 			testFailure = error;
@@ -1045,5 +1368,5 @@ describe('adapter prepared statements', () => {
 			throw testFailure;
 		}
 		if (cleanupFailure !== undefined) throw cleanupFailure;
-	}, 60_000);
+	}
 });

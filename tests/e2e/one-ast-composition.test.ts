@@ -608,10 +608,11 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 								{ id: 8, size_id: 9 },
 							]);
 							expect(submitted).toHaveBeenCalledWith(
-								expect.stringMatching(
-									/^UPDATE one_ast_composition_e2e.widgets /,
-								),
-								[9, 8],
+								expect.objectContaining({
+									text: `UPDATE ${SCHEMA}.widgets SET size_id = (SELECT widgets_1.id FROM ${SCHEMA}.widgets AS widgets_1 WHERE widgets_1.id = $1) WHERE widgets.id = $2 RETURNING widgets.id AS id, widgets.size_id AS size_id`,
+									values: [9, 8],
+									rowMode: 'array',
+								}),
 							);
 						} else {
 							await expect(candidate.execute()).rejects.toThrow(/schema scope/);
@@ -738,10 +739,11 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 						if (compatible) {
 							expect(await mutation.execute()).toStrictEqual([{ id: 8 }]);
 							expect(submitted).toHaveBeenCalledWith(
-								expect.stringContaining(
-									'INSERT INTO one_ast_composition_e2e.widget_archive',
-								),
-								[8],
+								expect.objectContaining({
+									text: `INSERT INTO ${SCHEMA}.widget_archive (id) WITH candidate AS (SELECT widgets.id FROM ${SCHEMA}.widgets WHERE widgets.id = $1) SELECT candidate.id FROM candidate RETURNING widget_archive.id AS id`,
+									values: [8],
+									rowMode: 'array',
+								}),
 							);
 						} else {
 							await expect(mutation.execute()).rejects.toThrow(/schema scope/);

@@ -147,6 +147,53 @@ function readRecursivePayload(
 	return roots;
 }
 
+/** Refuse a mixed include destination before either pass mutates a row. */
+export function assertMixedIncludeDestinations(
+	rows: readonly unknown[],
+	shapes: readonly IncludePayloadShape[],
+): void {
+	const hasFlatTransport = (
+		row: Record<string, unknown>,
+		shape: IncludePayloadShape,
+	): boolean =>
+		(shape.presence !== undefined &&
+			Object.hasOwn(row, shape.presence.outputLabel)) ||
+		shape.columns.some((column) => Object.hasOwn(row, column.outputLabel)) ||
+		shape.children.some((child) => hasFlatTransport(row, child));
+	const ownsFlatTransport = (
+		shape: IncludePayloadShape,
+		key: string,
+	): boolean =>
+		shape.presence?.outputLabel === key ||
+		shape.columns.some((column) => column.outputLabel === key) ||
+		shape.children.some((child) => ownsFlatTransport(child, key));
+	const ownsRootTransport = (
+		shape: IncludePayloadShape,
+		key: string,
+	): boolean =>
+		shape.strategy === 'json_agg' || shape.recursive
+			? shape.outputLabel === key
+			: ownsFlatTransport(shape, key);
+	for (const row of rows) {
+		if (!record(row)) continue;
+		for (const shape of shapes) {
+			if (
+				shape.outputMode === 'flat' ||
+				(shape.strategy !== 'join' && shape.strategy !== 'lateral') ||
+				!Object.hasOwn(row, shape.publicKey) ||
+				!hasFlatTransport(row, shape) ||
+				shapes.some((candidate) =>
+					ownsRootTransport(candidate, shape.publicKey),
+				)
+			)
+				continue;
+			throw new Error(
+				`Include hydration would overwrite public key ${JSON.stringify(shape.publicKey)}.`,
+			);
+		}
+	}
+}
+
 /** SQL has already chosen keys. Hydration reads exact owned labels only. */
 export function hydrateResolvedIncludes(
 	rows: readonly unknown[],
@@ -214,6 +261,13 @@ export function hydrateResolvedIncludes(
 			) {
 				const value = assembleFlat(row, shape, deletions);
 				if (value !== undefined) assignments.set(shape.publicKey, value);
+			}
+		}
+		for (const key of assignments.keys()) {
+			if (Object.hasOwn(row, key) && !deletions.has(key)) {
+				throw new Error(
+					`Include hydration would overwrite public key ${JSON.stringify(key)}.`,
+				);
 			}
 		}
 		for (const key of deletions) delete row[key];

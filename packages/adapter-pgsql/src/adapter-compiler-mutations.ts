@@ -81,6 +81,7 @@ import {
 	batchMutationLabel,
 	isKnownNativeArrayType,
 } from './column-array-null-guard.js';
+import { buildResultTargets } from './column-metadata.js';
 import { buildCustomFnFilter, renumberParamRefsInAst } from './compiler.js';
 import {
 	inferPgArrayType,
@@ -320,7 +321,6 @@ function compileMutationEnvelope(
 	ast: Node,
 	rootTable: string,
 	state: ReturnType<typeof createCompilerState>,
-	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
 ): ProjectionEnvelope {
 	const sql = deparseQuoted(ast);
@@ -341,11 +341,10 @@ function compileMutationQuery(
 	ast: Node,
 	rootTable: string,
 	state: ReturnType<typeof createCompilerState>,
-	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
 ): CompiledQuery {
 	return finalizeEnvelope(
-		compileMutationEnvelope(ast, rootTable, state, options, deps),
+		compileMutationEnvelope(ast, rootTable, state, deps),
 		'write',
 	);
 }
@@ -1232,7 +1231,7 @@ export function compileInsert(
 		});
 	validateMutationRowCount('insert', rows, options);
 	if (intent.matchInput === true)
-		return compileMatchInput(intent, columns, heterogeneous, options, deps);
+		return compileMatchInput(intent, columns, heterogeneous, deps);
 	if (
 		heterogeneous &&
 		rows.length > HETEROGENEOUS_INSERT_CELL_LIMIT / columns.length
@@ -1298,7 +1297,7 @@ export function compileInsert(
 		: compileInsertMutation(config, ctx, state);
 	prepare.validateJsonAssignments();
 	if (!useUnnest) assertParameterLimit('insert', state.parameters.length);
-	return compileMutationQuery(ast, intent.table, state, options, deps);
+	return compileMutationQuery(ast, intent.table, state, deps);
 }
 
 // ============================================================================
@@ -1467,7 +1466,7 @@ export function compileInsertFrom(
 	const ast = compileInsertFromMutation(config, ctx, state);
 
 	return prependSourceCte(
-		compileMutationEnvelope(ast, intent.table, state, options, deps),
+		compileMutationEnvelope(ast, intent.table, state, deps),
 		intent.source,
 		sourceCte,
 		deps,
@@ -1595,7 +1594,7 @@ export function compileNqlWriteSourcePolicy(
  */
 export function compileUpdate(
 	intent: UpdateIntent,
-	options: CompileOptions | undefined,
+	_options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
 ): CompiledQuery {
 	// schemaName precedence (options > adapter ctor) is resolved in PgAdapter.buildCompileDeps; deps.schemaName is authoritative here
@@ -1630,7 +1629,7 @@ export function compileUpdate(
 
 	const ast = compileUpdateMutation(config, ctx, state);
 	prepare.validateJsonAssignments();
-	return compileMutationQuery(ast, intent.table, state, options, deps);
+	return compileMutationQuery(ast, intent.table, state, deps);
 }
 
 // ============================================================================
@@ -1822,24 +1821,33 @@ export function compileBatchUpdate(
 	const { statement, check } = compileUnnestUpdateMutation(config, ctx, state);
 	prepare.validateJsonAssignments();
 	if (intent.duplicateMatchCheck !== true)
-		return compileMutationQuery(statement, intent.table, state, options, deps);
-	// The projection is the UPDATE's own; the executed statement wraps it.
-	const update = compileMutationEnvelope(
-		statement,
-		intent.table,
-		state,
-		options,
-		deps,
-	);
+		return compileMutationQuery(statement, intent.table, state, deps);
+	// The wrapper changes the result list: its public star contains the target
+	// columns and then the explicit batch-source columns.
+	const update = compileMutationEnvelope(statement, intent.table, state, deps);
 	const checked = wrapWithDuplicateMatchCheck(statement, {
 		...check,
 		logicalTable: intent.table,
 	});
+	const resultAst = {
+		UpdateStmt: {
+			...(statement as { UpdateStmt: object }).UpdateStmt,
+			returningClause: { exprs: checked.resultTargets },
+		},
+	} as Node;
 	const compiled = finalizeEnvelope(
 		preserveOneToOne(update, {
-			sql: deparseQuoted(checked),
+			sql: deparseQuoted(checked.statement),
 			parameters: update.parameters,
-			ast: checked,
+			ast: checked.statement,
+			resultProjection: {
+				targets: buildResultTargets(
+					resultAst,
+					intent.table,
+					deps.model,
+					deps.declaredNames,
+				),
+			},
 		}),
 		'write',
 	);
@@ -1869,7 +1877,7 @@ export function returnsRowsWithoutData(query: CompiledQuery): boolean {
  */
 export function compileDelete(
 	intent: DeleteIntent,
-	options: CompileOptions | undefined,
+	_options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
 ): CompiledQuery {
 	// schemaName precedence (options > adapter ctor) is resolved in PgAdapter.buildCompileDeps; deps.schemaName is authoritative here
@@ -1896,7 +1904,7 @@ export function compileDelete(
 	};
 
 	const ast = compileDeleteMutation(config, ctx, state);
-	return compileMutationQuery(ast, intent.table, state, options, deps);
+	return compileMutationQuery(ast, intent.table, state, deps);
 }
 
 // ============================================================================
@@ -2120,7 +2128,7 @@ export function compileUpsert(
 	validateMutationRowCount('upsert', rows, options);
 	const columns = [...inspectedColumns];
 	if (intent.matchInput === true)
-		return compileMatchInput(intent, columns, false, options, deps);
+		return compileMatchInput(intent, columns, false, deps);
 
 	// Explicit SET values apply only on conflict; INSERT rows retain their values().
 	const prepare = mutationValuePreparer(deps, intent.table, 'upsert');
@@ -2168,7 +2176,7 @@ export function compileUpsert(
 		: compileUpsertMutation(config, ctx, state);
 	prepare.validateJsonAssignments();
 	assertParameterLimit('upsert', state.parameters.length);
-	return compileMutationQuery(ast, intent.table, state, options, deps);
+	return compileMutationQuery(ast, intent.table, state, deps);
 }
 
 // ============================================================================
@@ -2279,7 +2287,7 @@ export function compileUpsertFrom(
 	const ast = compileUpsertFromMutation(config, ctx, state);
 
 	return prependSourceCte(
-		compileMutationEnvelope(ast, intent.table, state, options, deps),
+		compileMutationEnvelope(ast, intent.table, state, deps),
 		intent.source,
 		sourceCte,
 		deps,
@@ -2748,7 +2756,6 @@ function compileMatchInput(
 	intent: InsertIntent | UpsertIntent,
 	columns: readonly string[],
 	heterogeneous: boolean,
-	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
 ): CompiledQuery {
 	const { type, table, returning } = intent;
@@ -2944,7 +2951,6 @@ function compileMatchInput(
 		},
 		table,
 		state,
-		options,
 		deps,
 	);
 	const compiled = finalizeEnvelope(
@@ -3455,7 +3461,6 @@ function compileSelectMutation(
 			options,
 			withIssuedReadDeps(intent.select, deps),
 			undefined,
-			false,
 			() => batchMutationLabel(`${operation} into`, dbTable, ctx.schema),
 		);
 	const selectAst =
@@ -3527,7 +3532,7 @@ function compileSelectMutation(
 	state.parameters.splice(0, 0, ...source.parameters);
 	validateJsonAssignments?.();
 	assertParameterLimit(operation, state.parameters.length);
-	return compileMutationQuery(ast, intent.table, state, options, deps);
+	return compileMutationQuery(ast, intent.table, state, deps);
 }
 
 /** Compile an insert-select intent (Extracted body of PgAdapter.compileInsertSelect()). */

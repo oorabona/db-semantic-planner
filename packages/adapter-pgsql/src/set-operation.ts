@@ -35,7 +35,6 @@ export type SetOperationResult<T = unknown> = CompiledQuery<T>;
 /** Compiles one leaf of a set operation to an envelope carrying its tree. */
 export type SetOperationLeafCompiler = (
 	query: QueryIntent,
-	exposesNames: boolean,
 ) => ProjectionEnvelope;
 
 /**
@@ -43,20 +42,18 @@ export type SetOperationLeafCompiler = (
  *
  * The left operand is compiled and checked before the right one is compiled.
  * The outputs are folded by position (`foldPositionalUnion`): a `js` read
- * type is kept where every branch agrees on it. Only the leftmost leaf's
- * output names become the result's keys, so only that leaf is compiled with
- * `exposesNames`.
+ * type is kept where every branch agrees on it. The leftmost branch supplies
+ * the names of the combined result.
  */
 export function compileSetOperationEnvelope(
 	intent: SetOperationIntent,
 	compileLeaf: SetOperationLeafCompiler,
-	exposesNames = true,
 ): ProjectionEnvelope {
-	const left = compileLeafOrBranch(intent.left, compileLeaf, exposesNames);
+	const left = compileLeafOrBranch(intent.left, compileLeaf);
 
 	assertRelationalOutput(left.hydrationPlan, 'Set operations');
 
-	const right = compileLeafOrBranch(intent.right, compileLeaf, false);
+	const right = compileLeafOrBranch(intent.right, compileLeaf);
 
 	assertRelationalOutput(right.hydrationPlan, 'Set operations');
 
@@ -228,13 +225,20 @@ function publicKeyNames(
 	written: ReadonlySet<string>,
 ): ReadonlyMap<string, readonly string[]> {
 	const byKey = new Map<string, string[]>();
-	if (first.projection.kind !== 'known') return byKey;
-	for (const [name, output] of first.projection.outputs) {
-		const returned = truncateIdentifier(name, 63);
+	const projection = first.resultProjection;
+	if (projection === undefined || !('targets' in projection)) return byKey;
+	for (const target of projection.targets) {
+		if (
+			'range' in target ||
+			target.name === undefined ||
+			target.key === undefined
+		)
+			continue;
+		const returned = truncateIdentifier(target.name, 63);
 		if (!written.has(returned)) continue;
-		const names = byKey.get(output.logicalKey) ?? [];
+		const names = byKey.get(target.key) ?? [];
 		if (!names.includes(returned)) names.push(returned);
-		byKey.set(output.logicalKey, names);
+		byKey.set(target.key, names);
 	}
 	return byKey;
 }
@@ -244,10 +248,7 @@ function publicKeyNames(
  * writes in its SQL targets, an alias or a column reference. Nothing is read
  * through `*`, and no name the database would choose is predicted. A public
  * key maps to a written name through the compiled projection, when it maps
- * to exactly one. A name written twice is refused while the operands compile
- * (a conflicting public key); an ambiguity that remains in the SQL, such as a
- * written name also returned by an unaliased expression or by a `*`, is left
- * to PostgreSQL.
+ * to exactly one. An ambiguity in the resulting SQL is left to PostgreSQL.
  */
 function orderKey(
 	field: string,
@@ -268,14 +269,12 @@ function orderKey(
 function compileLeafOrBranch(
 	intent: QueryIntent | SetOperationIntent,
 	compileLeaf: SetOperationLeafCompiler,
-	exposesNames: boolean,
 ): ProjectionEnvelope {
 	if ('kind' in intent && intent.kind === 'setOperation') {
 		return compileSetOperationEnvelope(
 			intent as SetOperationIntent,
 			compileLeaf,
-			exposesNames,
 		);
 	}
-	return compileLeaf(intent as QueryIntent, exposesNames);
+	return compileLeaf(intent as QueryIntent);
 }

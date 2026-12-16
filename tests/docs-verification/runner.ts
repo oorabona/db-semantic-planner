@@ -196,9 +196,9 @@ const COMPILE_ONLY_SETUP = `
 // (#322). A fake that conflates the two is a fake that cannot exercise the check —
 // and it made every doctest look like it was passing a client.
 // biome-ignore lint/suspicious/noExplicitAny: doctest stub
-class __DoctestPoolClient { async query() { return { rows: [], rowCount: 0 }; } release() {} }
+class __DoctestPoolClient { async query() { return { fields: [], rows: [], rowCount: 0 }; } release() {} }
 // biome-ignore lint/suspicious/noExplicitAny: doctest stub
-class __DoctestPool { constructor(_: any) {} async query() { return { rows: [], rowCount: 0 }; } async connect() { return new __DoctestPoolClient(); } async end() {} }
+class __DoctestPool { constructor(_: any) {} async query() { return { fields: [], rows: [], rowCount: 0 }; } async connect() { return new __DoctestPoolClient(); } async end() {} }
 // Deterministic default DATABASE_URL for blocks that read the environment
 __doctestEnv.DATABASE_URL ||= 'postgres://doctest:doctest@localhost:5432/doctest';
 const __defaultOrm = __doctestCreateOrm({ schema: __defaultDb, adapter: __doctestCreatePgsqlCompileOnlyAdapter() });

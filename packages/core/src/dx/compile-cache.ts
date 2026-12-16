@@ -97,6 +97,8 @@ export function chargedReadEntry(
 	let bytes = entryBaseBytes + stringBytes(key);
 	if (!template) return bytes;
 	bytes += stringBytes(template.sql) + 16 * template.parameterCount;
+	if (template.resultProjection !== undefined)
+		bytes += stringBytes(template.resultProjection);
 	for (const [key, metadata] of template.columnMetadata ?? []) {
 		bytes += 64 + stringBytes(key);
 		for (const name of Object.getOwnPropertyNames(metadata)) {
@@ -164,6 +166,8 @@ function metadataDifference(
 	actual: CompiledQuery,
 	expected: CompiledQuery,
 ): string | undefined {
+	if (actual.resultProjection !== expected.resultProjection)
+		return 'resultProjection';
 	const column = mapDifference(
 		actual.columnMetadata,
 		expected.columnMetadata,
@@ -272,6 +276,9 @@ function detach(
 		return;
 	return Object.freeze({
 		sql: query.sql,
+		...(query.resultProjection !== undefined && {
+			resultProjection: query.resultProjection,
+		}),
 		columnMetadata: columnMetadata && Object.freeze(columnMetadata),
 		outputKeyMap:
 			outputKeyMap &&

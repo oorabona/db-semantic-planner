@@ -1096,9 +1096,7 @@ describe('batchSet duplicate match check (#1178)', () => {
 			);
 			expect(() =>
 				adapter().compileBatchUpdate({ ...intent, returning: ['*', 'id'] }),
-			).toThrow(
-				"Projection output label 'id' is produced by multiple candidates and cannot be returned losslessly.",
-			);
+			).toThrow('Duplicate projected output "id".');
 		}
 	});
 

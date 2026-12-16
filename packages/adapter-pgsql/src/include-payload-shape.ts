@@ -199,13 +199,16 @@ export function resolveIncludePayloadShapes(
 		} else byPath.set(path, d);
 	}
 	const rootColumns = () => {
-		const table = model?.getTable(plan.rootTable);
-		if (table) return table.columns.map((column) => column.name);
 		const target = resolveRelationTarget(queryLocal(plan.rootTable), deps);
 		if (target.outputs)
 			return [...target.outputs.values()].map(
 				(column) => column.logicalKey ?? identifierText(column.outputKey),
 			);
+		const table =
+			target.cteName === undefined
+				? model?.getTable(plan.rootTable)
+				: undefined;
+		if (table) return table.columns.map((column) => column.name);
 		if (byPath.size > 0)
 			throw new Error(
 				`Include payload '${byPath.keys().next().value!}' cannot establish root wildcard ownership for '${plan.rootTable}' without a compile model.`,
@@ -483,7 +486,11 @@ export function resolveIncludePayloadShapes(
 		? []
 		: resolveRootLabels(rootColumns);
 	const needsPresence = [...resolved.values()].some((shape) => shape.presence);
-	if (needsPresence && rootLabels.length > 0)
+	const select = plan.intent?.select;
+	const hasRootExpression =
+		select?.type === 'expressions' &&
+		select.columns.some(({ kind }) => kind !== 'relationColumn');
+	if (needsPresence && (rootLabels.length > 0 || hasRootExpression))
 		for (const label of emittedRootLabels()) usedLabels.add(label);
 	for (const shape of resolved.values()) {
 		if (!shape.presence) continue;
