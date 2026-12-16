@@ -2811,7 +2811,7 @@ describe('compareSchemata', () => {
 
 			const diff = compareSnakeCase(schema, db);
 
-			expect(changeKinds(diff.changes)).toEqual(['create_index']);
+			expect(diff.changes).toEqual([]);
 		});
 
 		it('should match camelCase CHECK constraint names to snake_case DB names', () => {
@@ -3079,7 +3079,7 @@ describe('compareSchemata', () => {
 
 			const diff = compareSnakeCase(schema, db);
 
-			expect(changeKinds(diff.changes)).toEqual(['create_index']);
+			expect(diff.changes).toEqual([]);
 		});
 
 		it('should diff when only referenced physical schema casing differs', () => {
