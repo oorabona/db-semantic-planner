@@ -1486,24 +1486,27 @@ describe('a query body CTE (#1190)', () => {
 		});
 	});
 
-	it("compiles every body under the chain's schema scope", () => {
+	it("requires an issued body to match the chain's schema scope", () => {
+		const scoped = orm.withSchema('tenant_1');
+		expect(() =>
+			orm
+				.withCte('a')
+				.as(scoped.select('posts').columns(['id']))
+				.query((db) => db.select('a'))
+				.dump(),
+		).toThrow(/schema scope/);
+		expect(() =>
+			scoped
+				.withCte('a')
+				.as(orm.select('posts').columns(['id']))
+				.query((db) => db.select('a'))
+				.dump(),
+		).toThrow(/schema scope/);
 		expect(
 			dumped(
-				orm
+				scoped
 					.withCte('a')
-					.as(orm.withSchema('tenant_1').select('posts').columns(['id']))
-					.query((db) => db.select('a')),
-			),
-		).toEqual({
-			sql: 'WITH a AS (SELECT posts.id FROM posts WHERE posts.score = $1) SELECT a.* FROM a',
-			params: [0],
-		});
-		expect(
-			dumped(
-				orm
-					.withSchema('tenant_1')
-					.withCte('a')
-					.as(orm.select('posts').columns(['id']))
+					.as(scoped.select('posts').columns(['id']))
 					.query((db) => db.select('a')),
 			),
 		).toEqual({
@@ -1958,12 +1961,13 @@ describe('a query body CTE (#1190)', () => {
 			params: [0],
 		});
 		expect(
-			orm
-				.withCte('u')
-				.fromUnnest({ id: [1] }, { id: 'int4' })
-				.query(foreign.select('posts') as never)
-				.dump().params,
-		).toEqual([[1], 99]);
+			thrown(() =>
+				orm
+					.withCte('u')
+					.fromUnnest({ id: [1] }, { id: 'int4' })
+					.query(foreign.select('posts') as never),
+			),
+		).toEqual(reason);
 	});
 
 	it('refuses a query callback that returns another builder kind', () => {

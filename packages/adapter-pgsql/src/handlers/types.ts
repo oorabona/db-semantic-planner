@@ -510,10 +510,10 @@ export function expressionColumnRefStar(
 export interface CompilerState {
 	/** The statement resolves some parameter types in PostgreSQL at Parse. */
 	requiresUnnamedExecution?: true;
-	/** Addressed metadata shared across contexts for this compilation. */
-	addressedColumns?: Map<
-		string,
-		Map<string, import('@dbsp/types').ColumnIR | undefined>
+	/** Addressed metadata shared within each model used by this compilation. */
+	addressedColumns?: WeakMap<
+		ModelIR,
+		Map<string, Map<string, import('@dbsp/types').ColumnIR>>
 	>;
 	/** Collected parameters in order */
 	parameters: unknown[];

@@ -341,14 +341,13 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 		return { sql: d.sql, params: d.params };
 	};
 	/** AC1's GROUP BY body: HAVING on an aggregate alias, only the aggregate projected. */
-	const grouped = (o: Orm) =>
-		body(
-			correlated(o)
-				.columns([])
-				.groupBy(['user_id'])
-				.count('id', 'n')
-				.having(gt('n', 1)),
-		);
+	const groupedQuery = (o: Orm) =>
+		correlated(o)
+			.columns([])
+			.groupBy(['user_id'])
+			.count('id', 'n')
+			.having(gt('n', 1));
+	const grouped = (o: Orm) => body(groupedQuery(o));
 	const groupedSql = (name: 'plain' | 'filtered') =>
 		`(SELECT count(posts.id) AS n FROM posts WHERE ${where(name)}posts.user_id = users.id GROUP BY posts.user_id HAVING count(posts.id) > $1)`;
 
@@ -921,20 +920,28 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 		});
 	});
 
-	describe('AC4e a body reads the schema the root reads', () => {
+	describe('a body and its containing statement share their configured schema', () => {
 		const tenant = (o: Orm) => o.withSchema('tenant_1');
+		const scoped = (o: Orm) => tenant(o) as unknown as Orm;
 		const tenantGrouped = (name: 'plain' | 'filtered') =>
 			groupedSql(name).replace('FROM posts', 'FROM tenant_1.posts');
 		it.each(configs)('AC4e schema-select (%s)', (name, o) => {
-			expect(projected(tenant(o) as unknown as Orm, grouped(o)).sql).toBe(
+			expect(
+				projected(scoped(o), issuedBody(groupedQuery(scoped(o)))).sql,
+			).toBe(
 				`SELECT users.id, ${tenantGrouped(name)} AS v FROM tenant_1.users`,
+			);
+			expect(() => projected(scoped(o), issuedBody(groupedQuery(o)))).toThrow(
+				/schema scope/,
 			);
 		});
 		it.each(configs)('AC4e schema-root-where (%s)', (name, o) => {
 			expect(
 				tenant(o)
 					.select('users')
-					.where(fn('abs', grouped(o).asExpr('v')).gt(0))
+					.where(
+						fn('abs', issuedBody(groupedQuery(scoped(o))).asExpr('v')).gt(0),
+					)
 					.dump().sql,
 			).toBe(
 				`SELECT users.* FROM tenant_1.users WHERE abs(${tenantGrouped(name)}) > $2`,
@@ -945,7 +952,11 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 				tenant(o)
 					.update('users')
 					.set({ bonus: 1 })
-					.where(fn('abs', grouped(plain).asExpr('v')).gt(0))
+					.where(
+						fn('abs', issuedBody(groupedQuery(scoped(plain))).asExpr('v')).gt(
+							0,
+						),
+					)
 					.dump().sql,
 			).toBe(
 				'UPDATE tenant_1.users SET bonus = $1 WHERE abs((SELECT count(posts.id) AS n FROM tenant_1.posts WHERE posts.user_id = users.id GROUP BY posts.user_id HAVING count(posts.id) > $2)) > $3',
@@ -956,11 +967,21 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 			['filtered', filteredDb, filtered],
 		] as const)('AC4e schema-recursive (%s)', (name, db, o) => {
 			expect(
-				recursiveSql(db, fn('abs', grouped(o).asExpr('v')).gt(0), 'tenant_1')
-					.sql,
+				recursiveSql(
+					db,
+					fn('abs', issuedBody(groupedQuery(scoped(o))).asExpr('v')).gt(0),
+					'tenant_1',
+				).sql,
 			).toBe(
 				`WITH RECURSIVE tree AS (SELECT __n.id AS id, 1 AS __depth, ARRAY[__n.id] AS __visited FROM tenant_1.users AS __n WHERE abs((SELECT count(posts.id) AS n FROM tenant_1.posts WHERE ${where(name)}posts.user_id = __n.id GROUP BY posts.user_id HAVING count(posts.id) > $1)) > $2 UNION ALL SELECT __n.id AS id, tree.__depth + 1 AS __depth, tree.__visited || __n.id AS __visited FROM tree JOIN tenant_1.users AS __n ON __n.bonus = tree.id WHERE tree.__depth < 2 AND __n.id <> ALL (tree.__visited)) SELECT tree.id AS id FROM tree`,
 			);
+			expect(() =>
+				recursiveSql(
+					db,
+					fn('abs', issuedBody(groupedQuery(o)).asExpr('v')).gt(0),
+					'tenant_1',
+				),
+			).toThrow(/schema scope/);
 		});
 	});
 

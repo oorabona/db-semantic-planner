@@ -31,7 +31,10 @@ import type {
 } from '@dbsp/types';
 import { issueValue } from '@dbsp/types/internal';
 import { executeCompiledQuery } from '../adapter.js';
-import { registerRelationalReadPolicy } from '../relational-read-plans.js';
+import {
+	issuingReadContext,
+	registerRelationalReadPolicy,
+} from '../relational-read-plans.js';
 import {
 	andWhere,
 	requireAdapter as requireAdapterUtil,
@@ -274,7 +277,7 @@ export class RawCteQueryBuilder<TResult = unknown> {
 		if (this.model !== undefined)
 			registerRelationalReadPolicy(
 				outerIntent,
-				this.model,
+				issuingReadContext(this.model, this.schemaName, this.adapter),
 				this.defaultFilters,
 			);
 

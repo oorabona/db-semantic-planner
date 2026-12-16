@@ -8,7 +8,10 @@ import {
 import { isPlannedReport, markPlannedReport } from '@dbsp/types/internal';
 import { andExpr } from './ast-helpers.js';
 import { assertRelationalOutput } from './relational-output.js';
-import { compileResolvedCondition } from './resolved-condition-compiler.js';
+import {
+	compileResolvedCondition,
+	withIssuedReadDeps,
+} from './resolved-condition-compiler.js';
 /**
  * Recursive CTE and unnest-CTE compilation.
  * Extracted from PgAdapter.compileRecursive(), compileCteQuery(),
@@ -465,13 +468,14 @@ function compileQueryEnvelope(
 	cteName?: string,
 ): ProjectionEnvelope {
 	const registeredSource = getRegisteredProjection(registry, query.from);
+	const readDeps = withIssuedReadDeps(query, deps);
 	const report = createPlanReportForCteQuery(
 		query,
-		deps,
+		readDeps,
 		registeredSource !== undefined,
 	);
 	checkPlan?.(report, cteName);
-	const compiled = compileSelectEnvelope(report, options, deps);
+	const compiled = compileSelectEnvelope(report, options, readDeps);
 	if (registeredSource) {
 		return projectCteQueryEnvelope(
 			registeredSource,
@@ -1016,9 +1020,10 @@ export function compileCteQueryEnvelope<T = unknown>(
 		cteProjectionByName,
 		intent.query.from,
 	);
+	const outerDeps = withIssuedReadDeps(intent.query, visibleCteDeps);
 	const outerPlan = createPlanReportForCteQuery(
 		intent.query,
-		visibleCteDeps,
+		outerDeps,
 		outerRegisteredSource !== undefined,
 	);
 	checkPlan?.(outerPlan, undefined);
@@ -1026,7 +1031,7 @@ export function compileCteQueryEnvelope<T = unknown>(
 		outerPlan,
 		options,
 		{
-			...visibleCteDeps,
+			...outerDeps,
 			relationTargetProjections: cteProjectionByName,
 		},
 		undefined,
@@ -1255,15 +1260,16 @@ function buildRawCte(
 
 	// Compile step (recursive) query
 	const stepQuery = cte.step as QueryIntent;
+	const issuedStepDeps = withIssuedReadDeps(stepQuery, scopedStepDeps);
 	const rawStepCompiled = compileSelectEnvelope(
 		createPlanReportForCteQuery(
 			stepQuery,
-			scopedStepDeps,
+			issuedStepDeps,
 			getRegisteredProjection(stepProjectionRegistry, stepQuery.from) !==
 				undefined,
 		),
 		options,
-		scopedStepDeps,
+		issuedStepDeps,
 	);
 
 	const baseAst = requireStatementAst(

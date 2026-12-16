@@ -158,6 +158,7 @@ import { resolveRelationTarget } from './relation-target-projection.js';
 import {
 	compileResolvedCondition,
 	compileResolvedExpression,
+	withIssuedReadDeps,
 } from './resolved-condition-compiler.js';
 import {
 	queryLocal,
@@ -231,11 +232,24 @@ function compileSourceQueryCte(
 ): SourceCteFragment {
 	// The CTE name is refused before anything is derived from the source.
 	validateIdentifier(emittedBindName(queryLocal(sourceName)), 'alias');
-	const model = deps.model;
-	const sourcePlan = planFn(sourceQuery, model, {
-		dialectCapabilities: deps.dialectCapabilities ?? POSTGRESQL_CAPABILITIES,
-	});
-	const source = compileSelectEnvelope(sourcePlan, options, deps);
+	const readDeps = withIssuedReadDeps(sourceQuery, deps);
+	const issued = issuedReadPlan(
+		sourceQuery,
+		readDeps.bindingNames,
+		readDeps.scope,
+		undefined,
+	);
+	const sourcePlan =
+		'report' in issued
+			? issued.report
+			: planFn(sourceQuery, readDeps.model, {
+					dialectCapabilities:
+						deps.dialectCapabilities ?? POSTGRESQL_CAPABILITIES,
+					...(issued.filters !== undefined && {
+						defaultFilters: issued.filters,
+					}),
+				});
+	const source = compileSelectEnvelope(sourcePlan, options, readDeps);
 	return {
 		...source,
 		ast: requireStatementAst(source, `the source query '${sourceName}'`),
@@ -2991,6 +3005,7 @@ export function prepareBatchSelect(
 	const fail = (text: string) => new InvalidOperationError(operation, text);
 	if (intent.ctes !== undefined)
 		return prepareCteSelect(operation, intent, options, deps);
+	const readDeps = withIssuedReadDeps(intent.select, deps);
 	const issued = issuedReadPlan(
 		intent.select,
 		deps.bindingNames,
@@ -3000,7 +3015,7 @@ export function prepareBatchSelect(
 	const report =
 		'report' in issued
 			? issued.report
-			: createPlanReportForQuery(intent.select, deps.model, issued.filters);
+			: createPlanReportForQuery(intent.select, readDeps.model, issued.filters);
 	const read = report.executableIntent ?? report.intent;
 	const bv = read?.batchValuesSource;
 	if (read === undefined || read.type !== 'select' || bv === undefined)
@@ -3384,7 +3399,7 @@ function compileSelectMutation(
 		compileSelectEnvelope(
 			prepared.report as PlanReport,
 			options,
-			deps,
+			withIssuedReadDeps(intent.select, deps),
 			undefined,
 			false,
 			() => batchMutationLabel(`${operation} into`, dbTable, ctx.schema),

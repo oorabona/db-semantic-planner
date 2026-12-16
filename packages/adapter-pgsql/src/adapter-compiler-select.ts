@@ -78,7 +78,11 @@ import {
 	assertProjectedJsonContainerCanBeAggregated,
 	resolveRelationTarget,
 } from './relation-target-projection.js';
-import { compileResolvedCondition } from './resolved-condition-compiler.js';
+import {
+	compileResolvedCondition,
+	withIssuedReadDeps,
+	withReadModel,
+} from './resolved-condition-compiler.js';
 import {
 	identifierText,
 	queryLocal,
@@ -1511,6 +1515,10 @@ export function nestedSelectCompiler(
 ): NonNullable<CompilerContext['compileNestedSelect']> {
 	return (select, parent) => {
 		const range = select.execution.rootRange;
+		const bodyDeps = withIssuedReadDeps(
+			select,
+			withReadModel(deps, parent.model),
+		);
 		// In a nested select, an outerRef names a range by its core alias; a root
 		// whose alias is its table name is emitted under its table identifier.
 		const enclosingQualifiers = new Map(parent.enclosingQualifiers ?? []);
@@ -1528,12 +1536,13 @@ export function nestedSelectCompiler(
 		enclosingQualifiers.set(
 			range.alias,
 			range.alias !== range.table ||
-				sourceClassifier(deps.bindingNames, deps.scope)(range.table) === 'local'
+				sourceClassifier(bodyDeps.bindingNames, bodyDeps.scope)(range.table) ===
+					'local'
 				? range.alias
 				: identifierText(
 						resolveDeclaredIdentifier(
-							deps.declaredNames,
-							deps.dbCasing ?? 'preserve',
+							bodyDeps.declaredNames,
+							bodyDeps.dbCasing ?? 'preserve',
 							{ kind: 'table', table: range.table },
 						),
 					),
@@ -1578,7 +1587,7 @@ export function nestedSelectCompiler(
 				},
 			}),
 			options,
-			deps,
+			bodyDeps,
 			{
 				...(range.alias !== range.table && { rootAlias: range.alias }),
 				enclosingRanges,

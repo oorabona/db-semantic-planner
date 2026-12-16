@@ -3,27 +3,43 @@
  * its grouping, and an orm.recursive depth guard cuts the walk where it says.
  */
 import {
+	createPgAdapter,
+	createPgCompileOnlyAdapter,
+} from '@dbsp/adapter-pgsql';
+import {
 	caseWhen,
 	cast,
 	createHookManager,
 	createOrm,
 	eq,
+	exists,
 	exprRef,
 	fn,
+	inSubquery,
 	isNull,
 	literal,
 	op,
+	outerRef,
 	param,
+	planRecursive,
+	type QueryHookContext,
+	rangeOverlaps,
+	rawExists,
 	ref,
 	schema,
+	subquery,
 } from '@dbsp/core';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { PoolClient } from 'pg';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { SQLITE_CAPABILITIES } from '../../packages/core/src/dialects/index.js';
+import { createMockAdapter } from '../../packages/core/src/dx/test-utils.js';
 import {
 	closeTestDb,
 	createSchema,
 	dropSchema,
 	execInSchema,
 	getTestAdapter,
+	getTestPool,
 } from './testkit/index.js';
 
 const SCHEMA = 'one_ast_composition_e2e';
@@ -62,7 +78,19 @@ beforeAll(async () => {
 		 CREATE TABLE nodes (id integer PRIMARY KEY, parent_id integer, hidden timestamp);
 		 INSERT INTO nodes (id, parent_id) VALUES
 		   (1, NULL), (2, 1), (3, 2), (4, 3), (5, 4), (6, 5);
-		 CREATE TABLE chain (id integer PRIMARY KEY, hidden timestamp);`,
+		 CREATE TABLE chain (id integer PRIMARY KEY, hidden timestamp);
+		 CREATE TABLE categories (id integer PRIMARY KEY, title text);
+		 INSERT INTO categories VALUES (1, 'warm'), (2, 'cool');
+		 CREATE TABLE widgets (id integer PRIMARY KEY, label text, description text, size_id integer, color_id integer);
+		 INSERT INTO widgets VALUES (8, 'label-8', 'description-8', 1, 2),
+		   (9, 'label-9', 'description-9', 2, 1);
+		 CREATE TABLE widget_edges (from_id integer PRIMARY KEY, to_id integer, note text);
+		 INSERT INTO widget_edges VALUES (9, 8, 'edge-8');
+		 CREATE TABLE widget_archive (id integer PRIMARY KEY);
+		 CREATE TABLE visible_categories (category_id integer PRIMARY KEY);
+		 INSERT INTO visible_categories VALUES (1);
+		 CREATE TABLE range_widgets (id integer PRIMARY KEY, period daterange);
+		 INSERT INTO range_widgets VALUES (8, daterange('2026-01-03', '2026-01-09'));`,
 	);
 });
 
@@ -72,6 +100,800 @@ afterAll(async () => {
 });
 
 describe('composed statements on PostgreSQL (ADR 0012)', () => {
+	describe('builder issuing context', () => {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const labels = schema({ widgets: { id, label: 'text' } });
+		const descriptions = schema({ widgets: { id, description: 'text' } });
+		const edges = schema({
+			widget_edges: { from_id: id, to_id: 'integer', note: 'text' },
+		});
+		const categoryModel = (column: 'size_id' | 'color_id') =>
+			schema({
+				widgets: {
+					id,
+					size_id:
+						column === 'size_id'
+							? ref('categories', { as: 'category' })
+							: 'integer',
+					color_id:
+						column === 'color_id'
+							? ref('categories', { as: 'category' })
+							: 'integer',
+				},
+				categories: { id, title: 'text' },
+			});
+		const compileOnly = () =>
+			createPgCompileOnlyAdapter({ dbCasing: 'snake_case' });
+
+		async function withBorrowed(
+			run: (
+				client: PoolClient,
+				adapter: ReturnType<typeof createPgAdapter>,
+			) => Promise<void>,
+		): Promise<void> {
+			const client = await (await getTestPool()).connect();
+			try {
+				await client.query('BEGIN');
+				await run(
+					client,
+					createPgAdapter(client, {
+						borrowedClient: true,
+						dbCasing: 'snake_case',
+					}),
+				);
+			} finally {
+				try {
+					await client.query('ROLLBACK');
+				} finally {
+					client.release();
+				}
+			}
+		}
+
+		it('refuses to assign the surrounding schema to an unqualified body (#1078)', async () => {
+			const target = createOrm({
+				schema: labels,
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			const source = createOrm({ schema: labels, adapter: compileOnly() });
+			const body = source.select('widgets').where(eq('id', -1));
+			expect(() =>
+				target.select('widgets').where(rawExists(body)).dump(),
+			).toThrow(/schema scope/);
+		});
+
+		it('compares constructor schemas with explicit builder scopes', async () => {
+			const definition = schema({ widgets: { id }, categories: { id } });
+			const root = createOrm({
+				schema: definition,
+				adapter: await getTestAdapter(),
+			});
+			const scoped = root.withSchema(SCHEMA);
+			const configured = (schemaName: string) =>
+				createOrm({
+					schema: definition,
+					adapter: createPgCompileOnlyAdapter({
+						schemaName,
+						dbCasing: 'snake_case',
+					}),
+				});
+			const condition = (source: typeof root) =>
+				rawExists(source.select('categories').where(eq('id', 1)));
+			const query = scoped
+				.select('widgets')
+				.columns(['id'])
+				.where(condition(configured(SCHEMA)))
+				.orderBy('id');
+			expect(query.dump()).toMatchObject({
+				sql: 'SELECT widgets.id FROM one_ast_composition_e2e.widgets WHERE EXISTS (SELECT 1 FROM one_ast_composition_e2e.categories AS categories_sq WHERE categories_sq.id = $1) ORDER BY widgets.id ASC',
+				params: [1],
+			});
+			expect(await query.all()).toStrictEqual([{ id: 8 }, { id: 9 }]);
+			expect(() =>
+				scoped
+					.select('widgets')
+					.where(condition(configured('pg_temp')))
+					.dump(),
+			).toThrow(/schema scope/);
+			expect(() =>
+				root
+					.select('widgets')
+					.where(condition(configured(SCHEMA)))
+					.dump(),
+			).toThrow(/schema scope/);
+		});
+
+		it('uses the configured scope after an empty preview override and refuses an invalid configured scope', () => {
+			const definition = schema({
+				widgets: { id, size_id: 'integer' },
+				categories: { id },
+			});
+			const configured = (schemaName: string) =>
+				createOrm({
+					schema: definition,
+					adapter: createPgCompileOnlyAdapter({ schemaName }),
+				});
+			const root = configured(SCHEMA);
+			const body = root.select('categories').columns(['id']).where(eq('id', 1));
+			const update = root
+				.update('widgets')
+				.set({ size_id: body.asExpr('new_size') })
+				.where(eq('id', 8));
+			expect(update.dump({ schemaName: '' })).toMatchObject({
+				sql: 'UPDATE one_ast_composition_e2e.widgets SET size_id = (SELECT categories.id FROM one_ast_composition_e2e.categories WHERE categories.id = $1) WHERE widgets.id = $2',
+				parameters: [1, 8],
+			});
+			expect(() =>
+				configured('').select('categories').columns(['id']).dump(),
+			).toThrow('PgPhysicalModel schema must be a non-empty string.');
+		});
+
+		it('uses the issuing relation in a JOIN predicate (#1388)', async () => {
+			const target = createOrm({
+				schema: categoryModel('size_id'),
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			const source = createOrm({
+				schema: categoryModel('color_id'),
+				adapter: compileOnly(),
+			}).withSchema(SCHEMA);
+			const body = source
+				.select('widgets')
+				.columns(['id'])
+				.where(exists('category', { where: eq('title', 'warm') }));
+			const query = target
+				.select('widgets')
+				.columns(['id'])
+				.join('categories', {
+					as: 'joined',
+					on: inSubquery('widgets.id', body),
+				});
+			expect(await query.all()).toStrictEqual([{ id: 9 }, { id: 9 }]);
+		});
+
+		it('uses the issuing relation in UPDATE SET and DELETE WHERE (#1388)', async () => {
+			await withBorrowed(async (client, adapter) => {
+				const target = createOrm({
+					schema: categoryModel('size_id'),
+					adapter,
+				}).withSchema(SCHEMA);
+				const source = createOrm({
+					schema: categoryModel('color_id'),
+					adapter: compileOnly(),
+				}).withSchema(SCHEMA);
+				const body = source
+					.select('widgets')
+					.columns(['id'])
+					.where(exists('category', { where: eq('title', 'warm') }));
+				const update = target
+					.update('widgets')
+					.set({ size_id: body.limit(1) })
+					.where(eq('id', 8))
+					.returning(['id', 'size_id']);
+				const deleteRows = target
+					.delete('widgets')
+					.where(inSubquery('id', body))
+					.returning(['id']);
+				const submitted = vi.spyOn(client, 'query');
+				try {
+					expect(await update.execute()).toStrictEqual([{ id: 8, size_id: 9 }]);
+					expect(await deleteRows.execute()).toStrictEqual([{ id: 9 }]);
+					const statements = submitted.mock.calls.map(
+						([request]: readonly unknown[]) =>
+							typeof request === 'string'
+								? request
+								: (request as { text: string }).text,
+					);
+					expect(statements).toEqual(
+						expect.arrayContaining([
+							expect.stringMatching(/^UPDATE /),
+							expect.stringMatching(/^DELETE /),
+						]),
+					);
+				} finally {
+					submitted.mockRestore();
+				}
+			});
+		});
+
+		it('renders a scalar field declared only by the issuing model (#963)', async () => {
+			const target = createOrm({
+				schema: labels,
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			const source = createOrm({
+				schema: descriptions,
+				adapter: compileOnly(),
+			}).withSchema(SCHEMA);
+			const body = source
+				.select('widgets')
+				.columns(['description'])
+				.where(eq('id', 9));
+			expect(
+				await target
+					.select('widgets')
+					.columns([body.asExpr('copy')])
+					.where(eq('id', 8))
+					.all(),
+			).toStrictEqual([{ copy: 'description-9' }]);
+			expect(await target.selectExpression(body).execute()).toStrictEqual([
+				{ description: 'description-9' },
+			]);
+		});
+
+		it('keeps operand type metadata from distinct declarations of the same table', async () => {
+			const outer = schema({ range_widgets: { id } });
+			const inner = schema({
+				range_widgets: { id, period: { type: 'daterange' } },
+			});
+			const target = createOrm({
+				schema: outer,
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			const source = createOrm({
+				schema: inner,
+				adapter: compileOnly(),
+			}).withSchema(SCHEMA);
+			const body = source
+				.select('range_widgets')
+				.where(
+					rangeOverlaps('period', { lower: '2026-01-05', upper: '2026-01-06' }),
+				);
+			const query = target
+				.select('range_widgets')
+				.columns(['id'])
+				.where(eq('id', 8))
+				.where(rawExists(body));
+			expect(query.dump()).toMatchObject({
+				sql: "SELECT range_widgets.id FROM one_ast_composition_e2e.range_widgets WHERE range_widgets.id = $1 AND EXISTS (SELECT 1 FROM one_ast_composition_e2e.range_widgets AS range_widgets_sq WHERE range_widgets_sq.period && daterange($2, $3, '[)'))",
+				params: [8, '2026-01-05', '2026-01-06'],
+			});
+			expect(await query.all()).toStrictEqual([{ id: 8 }]);
+		});
+
+		it('checks reduced fields and scalar star arity against the issuer', async () => {
+			const executing = await getTestAdapter();
+			const target = createOrm({
+				schema: labels,
+				adapter: executing,
+			}).withSchema(SCHEMA);
+			const idOnly = createOrm({
+				schema: schema({ widgets: { id } }),
+				adapter: executing,
+			}).withSchema(SCHEMA);
+			const source = createOrm({
+				schema: descriptions,
+				adapter: compileOnly(),
+			}).withSchema(SCHEMA);
+			const invalid = source.select('widgets').where(eq('label', 'label-9'));
+			expect(() =>
+				target.select('widgets').where(rawExists(invalid)).dump(),
+			).toThrow(
+				"Declared column 'widgets.label' is absent from the physical model.",
+			);
+			expect(() =>
+				idOnly.selectExpression(source.select('widgets').limit(1)),
+			).toThrow(
+				'scalar subquery body projects 2 columns; a scalar subquery yields one value.',
+			);
+		});
+
+		it('uses an issuer-only projection in a supported include filter', async () => {
+			const issuingModel = schema({ visible_categories: { category_id: id } });
+			const source = createOrm({
+				schema: issuingModel,
+				adapter: compileOnly(),
+			}).withSchema(SCHEMA);
+			const target = createOrm({
+				schema: categoryModel('size_id'),
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			const body = source.select('visible_categories').columns(['category_id']);
+			const query = target
+				.select('widgets')
+				.columns(['id'])
+				.where(eq('id', 8))
+				.include('category', {
+					join: 'left',
+					where: inSubquery('id', body),
+				});
+			expect(await query.all()).toStrictEqual([
+				{ id: 8, category: { id: 1, title: 'warm' } },
+			]);
+		});
+
+		it('uses the issuing model and scope in a FROM-less SELECT without compiler capture', async () => {
+			const executing = createPgAdapter(await getTestPool(), {
+				dbCasing: 'snake_case',
+				deriveFkColumnName: (table) => `${table}_id`,
+			});
+			const target = createOrm({
+				schema: labels,
+				adapter: executing,
+			}).withSchema(SCHEMA);
+			const issuer = createOrm({
+				schema: descriptions,
+				adapter: compileOnly(),
+			});
+			const scalar = (o: typeof issuer) =>
+				o.select('widgets').columns(['description']).where(eq('id', 9));
+			expect(
+				await target
+					.selectExpression(scalar(issuer.withSchema(SCHEMA)))
+					.execute(),
+			).toStrictEqual([{ description: 'description-9' }]);
+			expect(() => target.selectExpression(scalar(issuer))).toThrow(
+				/schema scope/,
+			);
+		});
+
+		it('checks the context of a builder below another issued scalar', async () => {
+			const target = createOrm({
+				schema: labels,
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			const issuer = createOrm({
+				schema: descriptions,
+				adapter: compileOnly(),
+			});
+			const query = (o: typeof issuer) => {
+				const inner = o
+					.select('widgets')
+					.columns(['description'])
+					.where(eq('id', 9));
+				const middle = target
+					.select('widgets')
+					.columns([inner.asExpr('description')])
+					.where(eq('id', 8));
+				return target
+					.select('widgets')
+					.columns([middle.asExpr('copy')])
+					.where(eq('id', 8));
+			};
+			expect(await query(issuer.withSchema(SCHEMA)).all()).toStrictEqual([
+				{ copy: 'description-9' },
+			]);
+			expect(() => query(issuer).dump()).toThrow(/schema scope/);
+		});
+
+		it('preserves the issuing context when the planner rewrites a scalar body', async () => {
+			const model = categoryModel('size_id');
+			const target = createOrm({
+				schema: model,
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			const issuer = createOrm({ schema: model, adapter: compileOnly() });
+			const body = (o: typeof issuer) =>
+				o
+					.select('categories')
+					.columns(['title'])
+					.where(
+						inSubquery(
+							'id',
+							subquery('widgets').select('size_id').where(eq('id', 8)),
+						),
+					)
+					.limit(1);
+			const control = target.selectExpression(body(issuer.withSchema(SCHEMA)));
+			expect(control).toMatchObject({
+				sql: 'SELECT (SELECT categories.title FROM one_ast_composition_e2e.categories WHERE EXISTS (SELECT 1 FROM one_ast_composition_e2e.widgets AS widgets_exists_0 WHERE categories.id = widgets_exists_0.size_id AND widgets_exists_0.id = $1) LIMIT 1)',
+				parameters: [8],
+			});
+			expect(await control.execute()).toStrictEqual([{ title: 'warm' }]);
+			expect(() => target.selectExpression(body(issuer))).toThrow(
+				/schema scope/,
+			);
+		});
+
+		it('keeps an outer reference on the containing model and local fields on the issuing model', async () => {
+			await withBorrowed(async (client, adapter) => {
+				await client.query(
+					'UPDATE one_ast_composition_e2e.widgets SET label = $1 WHERE id = $2',
+					['description-9', 8],
+				);
+				const target = createOrm({ schema: labels, adapter }).withSchema(
+					SCHEMA,
+				);
+				const source = createOrm({
+					schema: descriptions,
+					adapter: compileOnly(),
+				}).withSchema(SCHEMA);
+				const body = source
+					.select('widgets')
+					.columns(['description'])
+					.where(eq('description', outerRef('label')));
+				const query = target
+					.select('widgets')
+					.columns(['id', body.asExpr('copy')])
+					.orderBy('id');
+				expect(await query.all()).toStrictEqual([
+					{ id: 8, copy: 'description-9' },
+					{ id: 9, copy: null },
+				]);
+			});
+		});
+
+		it.each([true, false])(
+			'checks the body accepted by the update hook (matching scope: %s)',
+			async (compatible) => {
+				await withBorrowed(async (client, adapter) => {
+					const model = categoryModel('size_id');
+					const issuer = createOrm({ schema: model, adapter: compileOnly() });
+					const scopedIssuer = issuer.withSchema(SCHEMA);
+					const body = (source: typeof issuer) =>
+						source.select('widgets').columns(['id']).where(eq('id', 9));
+					const hook = vi.fn();
+					const target = createOrm({
+						schema: model,
+						adapter,
+						hooks: createHookManager().beforeMutation((context) => {
+							hook(context);
+							return {
+								...context,
+								data: { size_id: body(compatible ? scopedIssuer : issuer) },
+							} as typeof context;
+						}),
+					}).withSchema(SCHEMA);
+					const candidate = target
+						.update('widgets')
+						.set({ size_id: body(compatible ? issuer : scopedIssuer) })
+						.where(eq('id', 8))
+						.returning(['id', 'size_id']);
+					const submitted = vi.spyOn(client, 'query');
+					try {
+						if (compatible)
+							expect(await candidate.execute()).toStrictEqual([
+								{ id: 8, size_id: 9 },
+							]);
+						else {
+							await expect(candidate.execute()).rejects.toThrow(/schema scope/);
+							expect(submitted).not.toHaveBeenCalled();
+						}
+						expect(hook).toHaveBeenCalledTimes(1);
+					} finally {
+						submitted.mockRestore();
+					}
+				});
+			},
+		);
+
+		it.each([true, false])(
+			'checks the body accepted by the read hook (matching scope: %s)',
+			async (compatible) => {
+				await withBorrowed(async (client, adapter) => {
+					const issuer = createOrm({ schema: labels, adapter: compileOnly() });
+					const unqualified = rawExists(
+						issuer.select('widgets').where(eq('id', -1)),
+					);
+					const matching = rawExists(
+						issuer.withSchema(SCHEMA).select('widgets').where(eq('id', 8)),
+					);
+					const hook = vi.fn((context: QueryHookContext) => ({
+						...context,
+						intent: {
+							...context.intent,
+							where: compatible ? matching : unqualified,
+						},
+					}));
+					const target = createOrm({
+						schema: labels,
+						adapter,
+						hooks: createHookManager().beforeQuery(hook),
+					}).withSchema(SCHEMA);
+					const candidate = target
+						.select('widgets')
+						.columns(['id'])
+						.where(compatible ? unqualified : matching)
+						.where(eq('id', 8))
+						.orderBy('id');
+					const submitted = vi.spyOn(client, 'query');
+					try {
+						if (compatible) {
+							expect(await candidate.all()).toStrictEqual([
+								{ id: 8 },
+								{ id: 9 },
+							]);
+						} else {
+							await expect(candidate.all()).rejects.toThrow(/schema scope/);
+							expect(submitted).not.toHaveBeenCalled();
+						}
+						expect(hook).toHaveBeenCalledTimes(1);
+					} finally {
+						submitted.mockRestore();
+					}
+				});
+			},
+		);
+
+		it.each([true, false])(
+			'keeps policy only for an issued body retained by the hook (shallow copy: %s)',
+			async (shallow) => {
+				const tables = {
+					widgets: { id },
+					categories: { id, title: 'text' },
+				} as const;
+				const source = createOrm({
+					schema: schema(tables, undefined, {
+						defaultFilters: { categories: eq('title', 'visible') },
+					}),
+					adapter: compileOnly(),
+				}).withSchema(SCHEMA);
+				const hook = vi.fn((context: QueryHookContext) => ({
+					...context,
+					intent: shallow
+						? { ...context.intent }
+						: structuredClone(context.intent),
+				}));
+				const target = createOrm({
+					schema: schema(tables),
+					adapter: await getTestAdapter(),
+					hooks: createHookManager().beforeQuery(hook),
+				}).withSchema(SCHEMA);
+				const body = source.select('categories').where(eq('id', 1));
+				const rows = await target
+					.select('widgets')
+					.columns(['id'])
+					.where(eq('id', 8))
+					.where(rawExists(body))
+					.all();
+				expect(rows).toStrictEqual(shallow ? [] : [{ id: 8 }]);
+				expect(hook).toHaveBeenCalledTimes(1);
+			},
+		);
+
+		it('checks the CTE body of a chain that closes with an INSERT', async () => {
+			await withBorrowed(async (client, adapter) => {
+				const model = schema({ widgets: { id }, widget_archive: { id } });
+				const issuer = createOrm({ schema: model, adapter: compileOnly() });
+				const target = createOrm({ schema: model, adapter }).withSchema(SCHEMA);
+				const body = issuer
+					.select('widgets')
+					.columns(['id'])
+					.where(eq('id', 8));
+				const mutation = target
+					.withCte('candidate')
+					.as(body)
+					.query((db) =>
+						db.insert('widget_archive').from('candidate', { columns: ['id'] }),
+					);
+				const submitted = vi.spyOn(client, 'query');
+				try {
+					await expect(mutation.execute()).rejects.toThrow(/schema scope/);
+					expect(submitted).not.toHaveBeenCalled();
+				} finally {
+					submitted.mockRestore();
+				}
+			});
+		});
+
+		it('uses each recursive arm’s issuing model (#1134)', async () => {
+			const target = createOrm({
+				schema: labels,
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			const anchor = createOrm({
+				schema: descriptions,
+				adapter: compileOnly(),
+			}).withSchema(SCHEMA);
+			const step = createOrm({
+				schema: edges,
+				adapter: compileOnly(),
+			}).withSchema(SCHEMA);
+			const query = target
+				.recursive('tree', {
+					base: anchor
+						.select('widgets')
+						.columns(['id', 'description'])
+						.where(eq('id', 9)),
+					step: step
+						.select('widget_edges')
+						.columns([
+							exprRef('widget_edges.to_id').as('id'),
+							exprRef('widget_edges.note').as('description'),
+						])
+						.join('tree', {
+							on: eq('widget_edges.from_id', exprRef('tree.id')),
+						}),
+				})
+				.orderBy('id');
+			expect(await query.all()).toStrictEqual([
+				{ id: 8, description: 'edge-8' },
+				{ id: 9, description: 'description-9' },
+			]);
+		});
+
+		it('uses the issuing relation in a planned recursive start predicate', async () => {
+			await withBorrowed(async (_, adapter) => {
+				const model = categoryModel('size_id').model;
+				const source = createOrm({
+					schema: categoryModel('color_id'),
+					adapter: compileOnly(),
+				}).withSchema(SCHEMA);
+				const body = source
+					.select('widgets')
+					.columns(['id'])
+					.where(exists('category', { where: eq('title', 'warm') }));
+				const report = planRecursive(
+					{
+						type: 'recursive',
+						cteName: 'tree',
+						start: {
+							from: 'widgets',
+							nodeIdExpr: { kind: 'column', name: 'id' },
+							where: inSubquery('id', body),
+						},
+						traversal: {
+							kind: 'adjacency',
+							nodeTable: 'widgets',
+							nodeId: 'id',
+							parentId: 'size_id',
+							direction: 'descendants',
+						},
+						maxDepth: 1,
+					},
+					model,
+				);
+				const compiled = adapter.compileRecursive(report, model, {
+					schemaName: SCHEMA,
+				});
+				expect(await adapter.execute(compiled)).toStrictEqual([{ id: 9 }]);
+			});
+		});
+
+		it('compiles an issued binding under its own declared model', async () => {
+			const issuer = createOrm({
+				schema: descriptions,
+				adapter: compileOnly(),
+			}).withSchema(SCHEMA);
+			const { intent } = issuer
+				.withCte('body')
+				.as(issuer.select('widgets').columns(['description']))
+				.query((db) => db.select('body'))
+				.dump();
+			const body = intent.ctes[0];
+			if (body?.kind !== 'simpleCte')
+				throw new Error('Expected the issued CTE body.');
+			const adapter = await getTestAdapter();
+			const compiled = adapter.compile(
+				{
+					bindings: new Map([['body', body.query]]),
+					query: {
+						type: 'select',
+						from: 'body',
+						select: { type: 'fields', fields: ['description'] },
+						orderBy: [{ field: 'description', direction: 'asc' }],
+					},
+				},
+				{ model: labels.model, schemaName: SCHEMA },
+			);
+			expect(await adapter.execute(compiled)).toStrictEqual([
+				{ description: 'description-8' },
+				{ description: 'description-9' },
+			]);
+		});
+
+		it('refuses a foreign model in the direct CTE closer (#1270)', async () => {
+			const target = createOrm({
+				schema: labels,
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			const source = createOrm({
+				schema: descriptions,
+				adapter: compileOnly(),
+			}).withSchema(SCHEMA);
+			const chain = target
+				.withCte('body')
+				.as(target.select('widgets').columns(['id']));
+			expect(() =>
+				chain.query(source.select('widgets').columns(['id'])).dump(),
+			).toThrow(
+				"withCte() takes builders from an ORM on the chain's schema() model",
+			);
+		});
+
+		it('renders each UNION arm’s projected field using its own model (#1378)', async () => {
+			const executing = await getTestAdapter();
+			const arm = (column: string, adapter: typeof executing) =>
+				createOrm({
+					schema: schema({ widgets: { id, [column]: 'text' } }),
+					adapter,
+				})
+					.withSchema(SCHEMA)
+					.select('widgets')
+					.columns([column]);
+			const query = arm('label', executing)
+				.unionAll(arm('description', compileOnly()))
+				.orderBy('label');
+			expect(await query.all()).toStrictEqual([
+				{ label: 'description-8' },
+				{ label: 'description-9' },
+				{ label: 'label-8' },
+				{ label: 'label-9' },
+			]);
+		});
+
+		it('rejects a recursive include declared only by the right UNION arm', () => {
+			const left = createOrm({
+				schema: schema({ nodes: { id, parent_id: 'integer' } }),
+				adapter: compileOnly(),
+			}).withSchema(SCHEMA);
+			const right = createOrm({
+				schema: nodeRelations,
+				adapter: compileOnly(),
+			}).withSchema(SCHEMA);
+			const body = right.select('nodes').columns(['id']).include('children', {
+				recursive: true,
+				direction: 'descendants',
+			});
+			expect(() =>
+				left.select('nodes').columns(['id']).unionAll(body).dump(),
+			).toThrow('Recursive include option set operations is not supported');
+		});
+
+		it('refuses differing adapter casing even with the same model and schema (#1425)', async () => {
+			const model = schema({ nodes: { id, parentId: 'integer' } });
+			const target = createOrm({
+				schema: model,
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			const source = createOrm({
+				schema: model,
+				adapter: createPgCompileOnlyAdapter(),
+			}).withSchema(SCHEMA);
+			const body = source
+				.select('nodes')
+				.columns(['parentId'])
+				.where(eq('id', 2));
+			expect(() => target.selectExpression(body)).toThrow(/casing/);
+
+			const portable = createOrm({
+				schema: model,
+				adapter: createMockAdapter({
+					dialectCapabilities: SQLITE_CAPABILITIES,
+				}),
+			}).withSchema(SCHEMA);
+			const compatible = portable
+				.select('nodes')
+				.columns(['parentId'])
+				.where(eq('id', 2));
+			const scalar = target.selectExpression(compatible);
+			expect(scalar).toMatchObject({
+				sql: 'SELECT (SELECT nodes.parent_id FROM one_ast_composition_e2e.nodes WHERE nodes.id = $1)',
+				parameters: [2],
+			});
+			const rows = await scalar.execute<Record<string, unknown>>();
+			expect(rows.map((row) => Object.values(row))).toStrictEqual([[1]]);
+		});
+
+		it('keeps both unqualified scans on the executing connection search path', async () => {
+			await withBorrowed(async (client, adapter) => {
+				await client.query(`
+					CREATE TEMP TABLE widgets (id integer PRIMARY KEY) ON COMMIT DROP;
+					CREATE TEMP TABLE categories (id integer PRIMARY KEY) ON COMMIT DROP;
+					INSERT INTO pg_temp.widgets VALUES (82);
+					INSERT INTO pg_temp.categories VALUES (91);
+					SET LOCAL search_path TO pg_temp, one_ast_composition_e2e
+				`);
+				const definition = schema({ widgets: { id }, categories: { id } });
+				const target = createOrm({ schema: definition, adapter });
+				const source = createOrm({
+					schema: definition,
+					adapter: compileOnly(),
+				});
+				const body = source.select('categories').where(eq('id', 91));
+				const query = target
+					.select('widgets')
+					.columns(['id'])
+					.where(rawExists(body));
+				expect(query.dump()).toMatchObject({
+					sql: 'SELECT widgets.id FROM widgets WHERE EXISTS (SELECT 1 FROM categories AS categories_sq WHERE categories_sq.id = $1)',
+					params: [91],
+				});
+				expect(await query.all()).toStrictEqual([{ id: 82 }]);
+			});
+		});
+	});
+
 	it('AC8 real-db-union: A UNION ALL (B UNION C) keeps the duplicate the grouping keeps', async () => {
 		const adapter = await getTestAdapter();
 		const orm = createOrm({ schema: compositionSchema, adapter }).withSchema(

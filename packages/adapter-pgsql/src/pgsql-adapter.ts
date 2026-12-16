@@ -26,7 +26,10 @@ import type {
 	VacuumOptions,
 } from '@dbsp/core';
 import { InvalidOperationError, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
-import { inspectMutationRows } from '@dbsp/core/internal';
+import {
+	getRelationalReadPolicy,
+	inspectMutationRows,
+} from '@dbsp/core/internal';
 import type {
 	Adapter,
 	AdapterCapabilities,
@@ -198,7 +201,10 @@ import {
 } from './projection-envelope.js';
 import { MAX_DEPTH_LIMIT } from './recursive/cte-compiler.js';
 import { queryScopeForBindingProjections } from './relation-target-projection.js';
-import { compileResolvedExpression } from './resolved-condition-compiler.js';
+import {
+	compileResolvedExpression,
+	withIssuedReadDeps,
+} from './resolved-condition-compiler.js';
 import {
 	compileSetOperationEnvelope as compileSetOperationEnvelopeImpl,
 	type SetOperationLeafCompiler,
@@ -242,7 +248,6 @@ import {
 
 type StreamRowMapper<T> = (rows: Record<string, unknown>[]) => T[];
 
-const OWNED_COMPILER_MODEL = Symbol.for('@dbsp/ownedCompilerModel');
 const MAX_NQL_RUNTIME_BINDING_VALUES_PARAMETERS = 32_000;
 
 const PGSQL_CONNECTION_AVAILABLE: ConnectionAvailability = {
@@ -3836,11 +3841,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		writeSources?: NqlWriteSourceContext,
 	): ProjectionEnvelope<T> {
 		if (bundle.query !== undefined) {
-			const deps = this.buildCompileDeps(
-				options,
-				model,
-				bindingNames,
-				bindingProjections,
+			const deps = withIssuedReadDeps(
+				bundle.query,
+				this.buildCompileDeps(options, model, bindingNames, bindingProjections),
 			);
 			const queryFromBinding = hasBindingName(bindingNames, bundle.query.from);
 			const classifySource = sourceClassifier(bindingNames, deps.scope);
@@ -3850,27 +3853,39 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						(table) => !hasBindingName(bindingNames, table),
 					)
 				: undefined;
+			const issued = issuedReadPlan(
+				bundle.query,
+				bindingNames,
+				deps.scope,
+				scanFilters,
+			);
+			const suppliedPlan =
+				getRelationalReadPolicy(bundle.query) === undefined
+					? bundle.plan
+					: undefined;
 			const planReport =
-				bundle.plan ??
-				(queryFromBinding
-					? createNqlBindingSelectPlan(
-							bundle.query as QueryIntent,
-							deps.model,
-							scanFilters,
-							classifySource,
-						)
-					: planInScope(
-							bundle.query,
-							model,
-							{
-								...(scanFilters && {
-									defaultFilters: scanFilters,
-								}),
-								dialectCapabilities:
-									options?.dialectCapabilities ?? this.dialectCapabilities,
-							},
-							{ classifySource },
-						));
+				'report' in issued
+					? issued.report
+					: (suppliedPlan ??
+						(queryFromBinding
+							? createNqlBindingSelectPlan(
+									bundle.query as QueryIntent,
+									deps.model,
+									issued.filters,
+									classifySource,
+								)
+							: planInScope(
+									bundle.query,
+									deps.model,
+									{
+										...(issued.filters && {
+											defaultFilters: issued.filters,
+										}),
+										dialectCapabilities:
+											options?.dialectCapabilities ?? this.dialectCapabilities,
+									},
+									{ classifySource },
+								)));
 			const compiled = compileSelectEnvelope<T>(
 				planReport,
 				options,
@@ -4347,12 +4362,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		// the one a read compiles (default filters, a builder's own policy).
 		const resolved = resolveFromlessExpression(expr, model, {
 			defaultFilters: options?.defaultFilters,
-			useIssuerModels:
-				(
-					options as
-						| (CompileOptions & { [OWNED_COMPILER_MODEL]?: boolean })
-						| undefined
-				)?.[OWNED_COMPILER_MODEL] === true,
 		});
 		const state = createCompilerState();
 		const ctx = {
@@ -4757,15 +4766,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	): CompiledQuery<T> {
 		validateRecursiveSetOperation(intent, model, this.dialectCapabilities);
 		const compileFn: SetOperationLeafCompiler = (query, exposesNames) => {
-			const leafOptions: CompileOptions & { model: ModelIR } = {
-				...options,
-				model,
-			};
-			const deps = this.buildCompileDeps(
-				leafOptions,
-				model,
-				bindingNames,
-				bindingProjections,
+			const deps = withIssuedReadDeps(
+				query,
+				this.buildCompileDeps(options, model, bindingNames, bindingProjections),
 			);
 			const queryFromBinding = hasBindingName(bindingNames, query.from);
 			const classifySource = sourceClassifier(bindingNames, deps.scope);
@@ -4781,13 +4784,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					: queryFromBinding
 						? createNqlBindingSelectPlan(
 								query,
-								model,
+								deps.model,
 								issued.filters,
 								classifySource,
 							)
 						: planInScope(
 								query,
-								model,
+								deps.model,
 								{
 									...(issued.filters && {
 										defaultFilters: issued.filters,
@@ -4799,7 +4802,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							);
 			const compiled = compileSelectEnvelope(
 				planReport,
-				leafOptions,
+				options,
 				deps,
 				undefined,
 				exposesNames,

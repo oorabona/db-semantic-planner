@@ -1,4 +1,5 @@
 import { NotYetSupportedError, RangeAllocator } from '@dbsp/types';
+import { inheritValueMarks } from '@dbsp/types/internal';
 import { copyDefaultFilters, getDefaultFilter } from './default-filter-map.js';
 import {
 	CALLBACK_SCOPE,
@@ -289,8 +290,6 @@ export function plan(
 
 /** Where a query is planned: the local sources it can see, and for a nested body its enclosing query. */
 export interface PlanScope {
-	/** Captured ORM roots use the model of the builder that issued each body. */
-	readonly useIssuerModels?: boolean | undefined;
 	/** Whether a FROM name is a query-local source (an NQL binding or a CTE), which wins over a model table. */
 	readonly classifySource?:
 		| ((name: string) => ResolvedRange['source'])
@@ -417,7 +416,7 @@ export function planInScope(
 	// Build the post-optimization intent (used as executableIntent when optimization ran)
 	const plannedIntent: QueryIntent =
 		optimizedWhere !== undefined && optimizedWhere !== intent.where
-			? { ...intent, where: optimizedWhere }
+			? inheritValueMarks(intent, { ...intent, where: optimizedWhere })
 			: intent;
 
 	// Process where clause
@@ -521,7 +520,6 @@ export function planInScope(
 	let resolution: ReturnType<typeof resolveReportIncludes>;
 	try {
 		resolution = resolveReportIncludes(plannedIntent, state.decisions, model, {
-			useIssuerModels: scope.useIssuerModels,
 			whereReservedNames: opts.whereReservedNames,
 			defaultFilters: opts.defaultFilters,
 			classifySource: scope.classifySource,
@@ -2492,6 +2490,7 @@ export function validateRecursiveSetOperation(
 			return;
 		}
 		const query = node as QueryIntent;
+		const leafModel = getRelationalReadPolicy(query)?.model ?? model;
 		const includes = (
 			items: readonly IncludeIntent[],
 			source: string,
@@ -2499,7 +2498,7 @@ export function validateRecursiveSetOperation(
 		): void => {
 			for (const [index, include] of items.entries()) {
 				const relation = resolveIncludeRelationName(
-					model,
+					leafModel,
 					source,
 					include.via ?? include.relation,
 				);
@@ -2514,7 +2513,7 @@ export function validateRecursiveSetOperation(
 					query,
 					true,
 					false,
-					model,
+					leafModel,
 				);
 				includes(
 					include.include ?? [],
