@@ -431,6 +431,90 @@ describe('captured compiled parameters', () => {
 });
 
 describe('owned compiled reads', () => {
+	it('checks opaque projections at cache admission, during verification and against the entry budget', () => {
+		const { orm, adapter } = captureReadFixture();
+		const compiler = adapter.captureCompiler(() => cacheSchema.model);
+		if (!compiler)
+			throw new Error('Expected to capture the PostgreSQL compiler');
+		const options = { model: cacheSchema.model };
+		const plan = (intent: PlanReport['intent']) =>
+			nativePlan(intent, options.model, {
+				dialectCapabilities: POSTGRESQL_CAPABILITIES,
+			});
+		const compile = (report: PlanReport) => compiler.compile(report, options);
+		const builder = orm.select('files').columns(['id']).where(eq('id', 7));
+		const shape = (key: string) => ({
+			key,
+			values: [7],
+			family: 'comparison' as const,
+		});
+		const intent = builder.plan().intent;
+		type Cache = {
+			report(key: string): unknown;
+			read(
+				readShape: ReturnType<typeof shape>,
+				intent: PlanReport['intent'],
+				compiler: NonNullable<ReturnType<PgAdapter['captureCompiler']>>,
+				options: { model: typeof cacheSchema.model },
+				plan: (intent: PlanReport['intent']) => PlanReport,
+				freshCompile: typeof compile,
+			): unknown;
+		};
+		const cache = (
+			builder as unknown as {
+				ctx: { compilation: { cache: Cache } };
+			}
+		).ctx.compilation.cache;
+		const withRecord = (record: string) => ({
+			...compiler,
+			compileTemplate(...args: Parameters<typeof compiler.compileTemplate>) {
+				const result = compiler.compileTemplate(...args);
+				if (result)
+					return {
+						...result,
+						query: { ...result.query, resultProjection: record },
+					};
+				return undefined;
+			},
+		});
+		const read = (key: string, captured = compiler, fresh = compile) =>
+			cache.read(shape(key), intent, captured, options, plan, fresh);
+
+		const mismatched = withRecord('different adapter projection');
+		read('admission', mismatched);
+		read('admission', mismatched);
+		expect(cache.report('admission')).toEqual({
+			state: 'notReusable',
+			reason: 'mismatch',
+		});
+
+		const oversized = 'x'.repeat(65_536);
+		const withOversized = withRecord(oversized);
+		const oversizedFresh = (report: PlanReport) => ({
+			...compile(report),
+			resultProjection: oversized,
+		});
+		read('budget', withOversized, oversizedFresh);
+		read('budget', withOversized, oversizedFresh);
+		expect(cache.report('budget')).toEqual({
+			state: 'notReusable',
+			reason: 'size',
+		});
+
+		if (process.env.DBSP_COMPILE_CACHE_RECEIPTS) {
+			read('verification');
+			read('verification');
+			expect(cache.report('verification')).toEqual({ state: 'stored' });
+			const mismatchedFresh = (report: PlanReport) => ({
+				...compile(report),
+				resultProjection: 'different adapter projection',
+			});
+			expect(() => read('verification', compiler, mismatchedFresh)).toThrow(
+				/Compile cache verification failed.*at resultProjection/,
+			);
+		}
+	});
+
 	it('a hit restores a truncated label to its logical key', async () => {
 		const column =
 			'extremelyLongCamelCaseColumnNameThatExceedsPostgresqlIdentifierLimitByFar';

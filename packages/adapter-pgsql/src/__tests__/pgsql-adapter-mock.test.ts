@@ -5365,6 +5365,38 @@ describe('PgAdapter.stream — borrowed client contract', () => {
 		expect(client.release).not.toHaveBeenCalled();
 	});
 
+	it('keeps a description refusal and the cursor close error through rollback', async () => {
+		const cleanupError = new Error('cursor close failed');
+		const query = vi.fn(async (input: MockQueryInput) => {
+			const sql = queryText(input);
+			if (/^FETCH /.test(sql))
+				return {
+					rows: [],
+					rowCount: 0,
+					fields: [{ name: 'v' }, { name: 'v' }],
+				};
+			if (/^CLOSE /.test(sql)) throw cleanupError;
+			return { rows: [], rowCount: 0, fields: [] };
+		});
+		const client = { query, release: vi.fn() } as unknown as PoolClient;
+		const adapter = createPgAdapter(makePool({ rows: [] }, client));
+		const stream = adapter.stream(testQuery('SELECT 9 AS v, 17 AS v'));
+		const error = await captureRejection(() => stream.next());
+		expect(error).toMatchObject({
+			message: expect.stringContaining('duplicate public key "v"'),
+			cause: cleanupError,
+			cleanupError,
+		});
+		expect(queryCalls(query)).toEqual([
+			'BEGIN',
+			expect.stringMatching(/^DECLARE /),
+			expect.stringMatching(/^FETCH /),
+			expect.stringMatching(/^CLOSE /),
+			'ROLLBACK',
+		]);
+		expect(client.release).toHaveBeenCalledOnce();
+	});
+
 	it('surfaces savepoint rollback failure when managed borrowed stream setup fails', async () => {
 		const streamError = new Error('cursor declare failed');
 		const rollbackError = new Error('stream savepoint rollback failed');
