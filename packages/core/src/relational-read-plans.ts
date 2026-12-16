@@ -1,4 +1,5 @@
 import type {
+	DbCasing,
 	ModelIR,
 	PlanOptions,
 	PlanReport,
@@ -6,20 +7,48 @@ import type {
 	ResolvedRange,
 } from '@dbsp/types';
 import { issuedValueMark, issueValue } from '@dbsp/types/internal';
+import type { Adapter } from './adapter.js';
 
 /** Classify the name a FROM writes in the scope a query is compiled in. */
 export type SourceClassifier = (name: string) => ResolvedRange['source'];
+
+interface IssuingReadContext {
+	readonly model: ModelIR;
+	readonly schemaName: string | undefined;
+	readonly dbCasing: DbCasing | undefined;
+}
+
+type AdapterReadContext = Adapter & {
+	getSchemaName?(): string | undefined;
+	readonly dbCasing?: DbCasing;
+};
+
+/** Capture the physical configuration that the issuer uses at its root. */
+export function issuingReadContext(
+	model: ModelIR,
+	schemaName: string | undefined,
+	adapter: Adapter | undefined,
+): IssuingReadContext {
+	const readAdapter = adapter as AdapterReadContext | undefined;
+	return {
+		model,
+		schemaName: schemaName ?? readAdapter?.getSchemaName?.(),
+		dbCasing:
+			readAdapter?.dialectCapabilities?.name === 'postgresql'
+				? readAdapter.dbCasing
+				: undefined,
+	};
+}
 
 /**
  * What a builder registers on an intent it issues: its read policy, and how
  * to plan that intent in the scope it is finally compiled in.
  */
-export interface RelationalReadEntry {
+export interface RelationalReadEntry extends IssuingReadContext {
 	/** The plan made when the intent was issued. */
 	readonly report?: PlanReport;
 	/** The query-local names `report` was planned with. */
 	readonly localNames?: readonly string[];
-	readonly model: ModelIR;
 	/** The issuer's complete default filters; `undefined` after an opt-out. */
 	readonly filters: PlanOptions['defaultFilters'];
 	/**
@@ -32,10 +61,11 @@ export interface RelationalReadEntry {
 // Retain the plan issued with each builder's policy, including opted-out leaves.
 // These bodies are in-process intents; policy is not public intent syntax.
 const READ_POLICY = Symbol.for('dbsp:brand:relational-read-policy:v1');
+const OUTER_OPERAND_MODEL = Symbol.for('dbsp:brand:outer-operand-model:v1');
 
 export function registerRelationalReadPlan(
 	report: PlanReport,
-	model: ModelIR,
+	context: IssuingReadContext,
 	filters: PlanOptions['defaultFilters'],
 	localNames: readonly string[] = [],
 	planIn?: RelationalReadEntry['planIn'],
@@ -43,7 +73,7 @@ export function registerRelationalReadPlan(
 	issueValue(report.intent, READ_POLICY, {
 		report,
 		localNames,
-		model,
+		...context,
 		filters,
 		...(planIn && { planIn }),
 	} satisfies RelationalReadEntry);
@@ -61,21 +91,40 @@ export function getRelationalReadPlan(
 /** Associate a raw nested body with its issuer, including an explicit opt-out. */
 export function registerRelationalReadPolicy(
 	intent: QueryIntent,
-	model: ModelIR,
+	context: IssuingReadContext,
 	filters: PlanOptions['defaultFilters'],
 	planIn?: RelationalReadEntry['planIn'],
 ): QueryIntent {
 	issueValue(intent, READ_POLICY, {
-		model,
+		...context,
 		filters,
 		...(planIn && { planIn }),
 	} satisfies RelationalReadEntry);
 	return intent;
 }
 export function getRelationalReadPolicy(
-	intent: QueryIntent,
+	value: object,
 ): RelationalReadEntry | undefined {
-	return issuedValueMark(intent, READ_POLICY) as
-		| RelationalReadEntry
-		| undefined;
+	return issuedValueMark(value, READ_POLICY) as RelationalReadEntry | undefined;
+}
+
+/** Resolved bodies carry the issuing context when their intent has been lowered. */
+export function retainRelationalReadPolicy<T extends object>(
+	value: T,
+	policy: RelationalReadEntry | undefined,
+): T {
+	return policy === undefined ? value : issueValue(value, READ_POLICY, policy);
+}
+
+export function registerOuterOperandModel<T extends object>(
+	operand: T,
+	model: ModelIR | undefined,
+): T {
+	return model === undefined
+		? operand
+		: issueValue(operand, OUTER_OPERAND_MODEL, model);
+}
+
+export function getOuterOperandModel(operand: object): ModelIR | undefined {
+	return issuedValueMark(operand, OUTER_OPERAND_MODEL) as ModelIR | undefined;
 }

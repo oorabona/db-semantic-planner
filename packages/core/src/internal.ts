@@ -122,6 +122,7 @@ export {
 	validateResolvedIncludeStrategy,
 } from './planner.js';
 export {
+	getOuterOperandModel,
 	getRelationalReadPlan,
 	getRelationalReadPolicy,
 } from './relational-read-plans.js';

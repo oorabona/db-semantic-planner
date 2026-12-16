@@ -792,12 +792,12 @@ describe('FR-8: orm.recursive() — WITH RECURSIVE CTE', () => {
 
 	it('keeps its recursive source unqualified under a schema scope', () => {
 		const orm = buildOrm() as any;
+		const scoped = orm.withSchema('tenant_x');
 
-		const dump = orm
-			.withSchema('tenant_x')
+		const dump = scoped
 			.recursive('chain', {
-				base: orm.select('categories').where(eq('id', 1)),
-				step: orm.select('chain'),
+				base: scoped.select('categories').where(eq('id', 1)),
+				step: scoped.select('chain'),
 			})
 			.dump();
 
@@ -811,11 +811,31 @@ describe('FR-8: orm.recursive() — WITH RECURSIVE CTE', () => {
 		expect(dump.params).toEqual([1]);
 	});
 
-	it('keeps a physical table in the anchor and its own name in the step', () => {
+	it('checks the schema scope of each recursive arm', () => {
 		const orm = buildOrm() as any;
+		const scoped = orm.withSchema('tenant_x');
+		expect(() =>
+			scoped
+				.recursive('chain', {
+					base: orm.select('categories'),
+					step: scoped.select('chain'),
+				})
+				.dump(),
+		).toThrow(/schema scope/);
+		expect(() =>
+			scoped
+				.recursive('chain', {
+					base: scoped.select('categories'),
+					step: orm.select('chain'),
+				})
+				.dump(),
+		).toThrow(/schema scope/);
+	});
+
+	it('keeps a physical table in the anchor and its own name in the step', () => {
+		const orm = (buildOrm() as any).withSchema('tenant_x');
 
 		const dump = orm
-			.withSchema('tenant_x')
 			.recursive('chain', {
 				base: orm.select('chain'),
 				step: orm.select('chain'),

@@ -25,6 +25,7 @@ import {
 	validateIncludeStrategy,
 } from '../planner.js';
 import {
+	issuingReadContext,
 	registerRelationalReadPlan,
 	registerRelationalReadPolicy,
 	type SourceClassifier,
@@ -839,7 +840,6 @@ export class QueryBuilderImpl<TResult = unknown>
 		try {
 			return planInScope(intentWithHints, this.ctx.model, planOptions, {
 				classifySource,
-				useIssuerModels: !!this.ctx.compilation?.compiler,
 			});
 		} catch (error) {
 			if (error instanceof AmbiguousPlanError) {
@@ -1426,7 +1426,7 @@ export class QueryBuilderImpl<TResult = unknown>
 	buildSubqueryIntent(): QueryIntent {
 		return registerRelationalReadPolicy(
 			this.buildIntent(false),
-			this.ctx.model,
+			issuingReadContext(this.ctx.model, this.ctx.schemaName, this.ctx.adapter),
 			this.skipDefaultFilters ? undefined : this.ctx.defaultFilters,
 		);
 	}
@@ -1725,9 +1725,7 @@ export class QueryBuilderImpl<TResult = unknown>
 	): PlanReport {
 		planOptions = this.withDefaultFilterPlanOptions(planOptions);
 		try {
-			return planInScope(intent, this.ctx.model, planOptions, {
-				useIssuerModels: !!this.ctx.compilation?.compiler,
-			});
+			return planInScope(intent, this.ctx.model, planOptions, {});
 		} catch (error) {
 			if (error instanceof AmbiguousPlanError) {
 				return this.handleAmbiguity(error, intent, planOptions);
@@ -1770,9 +1768,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		};
 
 		// Re-plan with disambiguation
-		const result = planInScope(intent, this.ctx.model, planOptions, {
-			useIssuerModels: !!this.ctx.compilation?.compiler,
-		});
+		const result = planInScope(intent, this.ctx.model, planOptions, {});
 
 		// Add warning about automatic disambiguation.
 		// The chosen relation is the alphabetically-first name (deterministic
@@ -1883,6 +1879,11 @@ export class QueryBuilderImpl<TResult = unknown>
 		localSources: readonly string[] = bindings,
 	): QueryIntent {
 		const filters = this.withDefaultFilterPlanOptions({}).defaultFilters;
+		const context = issuingReadContext(
+			this.ctx.model,
+			this.ctx.schemaName,
+			this.ctx.adapter,
+		);
 		const planIn = (classifySource: SourceClassifier) =>
 			this.planWith(classifySource);
 		// A root that names no model table, or a VALUES occurrence, has no plan of
@@ -1893,13 +1894,13 @@ export class QueryBuilderImpl<TResult = unknown>
 		)
 			return registerRelationalReadPolicy(
 				this.buildIntent(false),
-				this.ctx.model,
+				context,
 				filters,
 				planIn,
 			);
 		return registerRelationalReadPlan(
 			this.plan(localSources),
-			this.ctx.model,
+			context,
 			filters,
 			localSources,
 			planIn,

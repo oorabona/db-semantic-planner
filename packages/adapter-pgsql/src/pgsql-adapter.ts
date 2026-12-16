@@ -26,7 +26,10 @@ import type {
 	VacuumOptions,
 } from '@dbsp/core';
 import { InvalidOperationError, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
-import { inspectMutationRows } from '@dbsp/core/internal';
+import {
+	getRelationalReadPolicy,
+	inspectMutationRows,
+} from '@dbsp/core/internal';
 import type {
 	Adapter,
 	AdapterCapabilities,
@@ -102,6 +105,8 @@ import {
 import {
 	compileCteQuery as compileCteQueryImpl,
 	compileRecursive as compileRecursiveImpl,
+	explicitCteOutputNames,
+	explicitSelectNames,
 	issuedReadPlan,
 } from './adapter-compiler-recursive.js';
 import {
@@ -198,7 +203,10 @@ import {
 } from './projection-envelope.js';
 import { MAX_DEPTH_LIMIT } from './recursive/cte-compiler.js';
 import { queryScopeForBindingProjections } from './relation-target-projection.js';
-import { compileResolvedExpression } from './resolved-condition-compiler.js';
+import {
+	compileResolvedExpression,
+	withIssuedReadDeps,
+} from './resolved-condition-compiler.js';
 import {
 	compileSetOperationEnvelope as compileSetOperationEnvelopeImpl,
 	type SetOperationLeafCompiler,
@@ -242,7 +250,6 @@ import {
 
 type StreamRowMapper<T> = (rows: Record<string, unknown>[]) => T[];
 
-const OWNED_COMPILER_MODEL = Symbol.for('@dbsp/ownedCompilerModel');
 const MAX_NQL_RUNTIME_BINDING_VALUES_PARAMETERS = 32_000;
 
 const PGSQL_CONNECTION_AVAILABLE: ConnectionAvailability = {
@@ -1899,8 +1906,35 @@ function shadowingLocalCteNames(bundle: CompiledNqlQuery): readonly string[] {
 
 type NqlWriteSourceContext = {
 	record(name: string, fallback: boolean): void;
-	readonly deferTypes: boolean;
+	readonly recursiveNames?: BindingNameRegistry;
+	readonly pendingOutputNames?: ReadonlyMap<string, ReadonlySet<string>>;
 };
+
+function recursiveOutputNames(
+	bundle: CompiledNqlQuery,
+	bindingNames: readonly string[],
+): ReadonlyMap<string, ReadonlySet<string>> {
+	const names = new Map<string, ReadonlySet<string>>();
+	for (const name of bindingNames) {
+		const runtime = bundle.runtimeBindings?.get(name);
+		const mutation = bundle.mutationBindings?.get(name);
+		if (runtime !== undefined) {
+			names.set(name, new Set(runtime.columns));
+		} else if (mutation !== undefined) {
+			const outputs =
+				'returningItems' in mutation ? mutation.returningItems : undefined;
+			names.set(name, new Set(outputs?.map((item) => item.output)));
+		} else {
+			names.set(name, explicitSelectNames(bundle.bindings?.get(name)));
+		}
+	}
+	for (const [name, outputs] of explicitCteOutputNames(
+		bundle.cteQuery?.ctes ?? [],
+	)) {
+		names.set(name, outputs);
+	}
+	return names;
+}
 
 function removeShadowedNqlBindingNames(
 	bindingNames: readonly string[],
@@ -3699,6 +3733,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		bindingNames?: BindingNameRegistry,
 		relationTargetProjections?: NqlBindingProjectionRegistry,
 		scope?: QueryScope,
+		pendingNames?: ReadonlyMap<string, ReadonlySet<string>>,
 	): AdapterCompilerDeps {
 		// Validate schemaName from CompileOptions before use — prevents SQL injection
 		// via direct callers of adapter.compile().  Empty string is treated as "no
@@ -3716,7 +3751,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const declaredNames = createDeclaredNameResolver(physicalModel);
 		const queryScope =
 			scope ??
-			queryScopeForBindingProjections(bindingNames, relationTargetProjections);
+			queryScopeForBindingProjections(
+				bindingNames,
+				relationTargetProjections,
+				pendingNames,
+			);
 		return {
 			...(options?.defaultFilters && {
 				defaultFilters: options.defaultFilters,
@@ -3777,6 +3816,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			bindingNames,
 			bindingProjections,
 		);
+		let sourceNames = bindingNames;
 		if (mutation.type === 'insert_from' || mutation.type === 'upsert_from') {
 			const declared = requireDeclaredNames(deps);
 			const emittedTable = inferColumns
@@ -3788,9 +3828,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				);
 			}
 			if (mutation.sourceQuery !== undefined) {
+				if (getRelationalReadPolicy(mutation.sourceQuery) !== undefined)
+					sourceNames = writeSources?.recursiveNames ?? bindingNames;
 				writeSources?.record(
 					mutation.source,
-					!hasBindingName(bindingNames, mutation.source),
+					!hasBindingName(sourceNames, mutation.source),
 				);
 			}
 		}
@@ -3798,9 +3840,18 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			writeSources === undefined
 				? deps
 				: {
-						...deps,
+						...(sourceNames === bindingNames
+							? deps
+							: this.buildCompileDeps(
+									options,
+									model,
+									sourceNames,
+									bindingProjections,
+									undefined,
+									writeSources.pendingOutputNames,
+								)),
 						deferWriteSourceNaming: true,
-						deferWriteSourceTypes: writeSources.deferTypes,
+						deferWriteSourceTypes: writeSources.recursiveNames !== undefined,
 					};
 
 		switch (mutation.type) {
@@ -3838,11 +3889,18 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		writeSources?: NqlWriteSourceContext,
 	): ProjectionEnvelope<T> {
 		if (bundle.query !== undefined) {
-			const deps = this.buildCompileDeps(
-				options,
-				model,
-				bindingNames,
-				bindingProjections,
+			const deps = withIssuedReadDeps(
+				bundle.query,
+				this.buildCompileDeps(
+					options,
+					model,
+					bindingNames,
+					bindingProjections,
+					undefined,
+					bindingNames === writeSources?.recursiveNames
+						? writeSources?.pendingOutputNames
+						: undefined,
+				),
 			);
 			const queryFromBinding = hasBindingName(bindingNames, bundle.query.from);
 			const classifySource = sourceClassifier(bindingNames, deps.scope);
@@ -3852,27 +3910,39 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						(table) => !hasBindingName(bindingNames, table),
 					)
 				: undefined;
+			const issued = issuedReadPlan(
+				bundle.query,
+				bindingNames,
+				deps.scope,
+				scanFilters,
+			);
+			const suppliedPlan =
+				getRelationalReadPolicy(bundle.query) === undefined
+					? bundle.plan
+					: undefined;
 			const planReport =
-				bundle.plan ??
-				(queryFromBinding
-					? createNqlBindingSelectPlan(
-							bundle.query as QueryIntent,
-							deps.model,
-							scanFilters,
-							classifySource,
-						)
-					: planInScope(
-							bundle.query,
-							model,
-							{
-								...(scanFilters && {
-									defaultFilters: scanFilters,
-								}),
-								dialectCapabilities:
-									options?.dialectCapabilities ?? this.dialectCapabilities,
-							},
-							{ classifySource },
-						));
+				'report' in issued
+					? issued.report
+					: (suppliedPlan ??
+						(queryFromBinding
+							? createNqlBindingSelectPlan(
+									bundle.query as QueryIntent,
+									deps.model,
+									issued.filters,
+									classifySource,
+								)
+							: planInScope(
+									bundle.query,
+									deps.model,
+									{
+										...(issued.filters && {
+											defaultFilters: issued.filters,
+										}),
+										dialectCapabilities:
+											options?.dialectCapabilities ?? this.dialectCapabilities,
+									},
+									{ classifySource },
+								)));
 			const compiled = compileSelectEnvelope<T>(
 				planReport,
 				options,
@@ -3973,8 +4043,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				if (fallback) fallbackSources.set(ctes.length, name);
 				else selectedSources.add(name);
 			},
-			deferTypes:
-				bundle.cteQuery?.ctes.some(({ kind }) => kind === 'rawCte') === true,
+			...(bundle.cteQuery?.ctes.some(({ kind }) => kind === 'rawCte') && {
+				recursiveNames: new Set([...bindingNamesInOrder, ...localCteNames]),
+				pendingOutputNames: recursiveOutputNames(bundle, bindingNamesInOrder),
+			}),
 		};
 
 		for (const name of bindingNamesInOrder) {
@@ -4048,11 +4120,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			const bindingBundle: CompiledNqlQuery = bundle.mutationBindings?.has(name)
 				? { mutation: bundle.mutationBindings.get(name)! }
 				: { query: queryIntent };
+			const issuedRead =
+				bindingBundle.query !== undefined &&
+				getRelationalReadPolicy(queryIntent) !== undefined;
 			const compiled = this.compileNqlBundleLeafEnvelope(
 				bindingBundle,
 				options,
 				model,
-				new Set(bindingProjections.keys()),
+				(issuedRead ? writeSources.recursiveNames : undefined) ??
+					new Set(bindingProjections.keys()),
 				bindingProjections,
 				false,
 				writeSources,
@@ -4099,7 +4175,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							}),
 						})
 					: compiled;
-			if (writeSources.deferTypes && bindingBundle.mutation !== undefined)
+			if (
+				writeSources.recursiveNames !== undefined &&
+				bindingBundle.mutation !== undefined
+			)
 				knownSourceTypes.set(
 					cteName,
 					writeSourceUuidOutputs(bindingProjection, model),
@@ -4200,14 +4279,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			fromCompiledQuery(filtered),
 			'the filtered NQL statement',
 		);
-		const typedAst = writeSources.deferTypes
-			? typeRecursiveWriteSources(
-					filteredAst,
-					deps,
-					knownSourceTypes,
-					filtered.parameters,
-				)
-			: filteredAst;
+		const typedAst =
+			writeSources.recursiveNames !== undefined
+				? typeRecursiveWriteSources(
+						filteredAst,
+						deps,
+						knownSourceTypes,
+						filtered.parameters,
+					)
+				: filteredAst;
 		const ast = privatelyNameWriteSources(
 			typedAst,
 			writeSourceDefinitions(
@@ -4349,12 +4429,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		// the one a read compiles (default filters, a builder's own policy).
 		const resolved = resolveFromlessExpression(expr, model, {
 			defaultFilters: options?.defaultFilters,
-			useIssuerModels:
-				(
-					options as
-						| (CompileOptions & { [OWNED_COMPILER_MODEL]?: boolean })
-						| undefined
-				)?.[OWNED_COMPILER_MODEL] === true,
 		});
 		const state = createCompilerState();
 		const ctx = {
@@ -4759,15 +4833,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	): CompiledQuery<T> {
 		validateRecursiveSetOperation(intent, model, this.dialectCapabilities);
 		const compileFn: SetOperationLeafCompiler = (query, exposesNames) => {
-			const leafOptions: CompileOptions & { model: ModelIR } = {
-				...options,
-				model,
-			};
-			const deps = this.buildCompileDeps(
-				leafOptions,
-				model,
-				bindingNames,
-				bindingProjections,
+			const deps = withIssuedReadDeps(
+				query,
+				this.buildCompileDeps(options, model, bindingNames, bindingProjections),
 			);
 			const queryFromBinding = hasBindingName(bindingNames, query.from);
 			const classifySource = sourceClassifier(bindingNames, deps.scope);
@@ -4783,13 +4851,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					: queryFromBinding
 						? createNqlBindingSelectPlan(
 								query,
-								model,
+								deps.model,
 								issued.filters,
 								classifySource,
 							)
 						: planInScope(
 								query,
-								model,
+								deps.model,
 								{
 									...(issued.filters && {
 										defaultFilters: issued.filters,
@@ -4801,7 +4869,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							);
 			const compiled = compileSelectEnvelope(
 				planReport,
-				leafOptions,
+				options,
 				deps,
 				undefined,
 				exposesNames,

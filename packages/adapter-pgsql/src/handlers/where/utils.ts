@@ -177,7 +177,9 @@ export function resolveAddressedColumnMetadata(
 	let columns = state.addressedColumns.get(logicalTable);
 	if (!columns) {
 		columns = new Map(
-			ctx.model?.getTable(logicalTable)?.columns.map((col) => [col.name, col]),
+			(ctx.typeLookupModel ?? ctx.model)
+				?.getTable(logicalTable)
+				?.columns.map((col) => [col.name, col]),
 		);
 		state.addressedColumns.set(logicalTable, columns);
 	}

@@ -19,15 +19,16 @@ import {
 	InvalidOperationError,
 	isSqlRaw,
 	POSTGRESQL_CAPABILITIES,
-	plan as planFn,
 } from '@dbsp/core';
 import {
 	assertCompatibleValue,
 	coerceValue,
+	getRelationalReadPolicy,
 	hasReservedValueMark,
 	inspectMutationRows,
 	isValueExpression,
 	leafKind,
+	planInScope,
 	readMutationCell,
 	requiresScalarDocumentTransport,
 	resolveReportIncludes,
@@ -71,6 +72,8 @@ import {
 	hasBindingName,
 	queryScope,
 	relationBinding,
+	requirePendingOutputName,
+	sourceBindingFor,
 	sourceClassifier,
 	withBindingName,
 } from './binding-registry.js';
@@ -154,10 +157,14 @@ import {
 	preserveOneToOne,
 } from './projection-envelope.js';
 import { MAX_DEPTH_LIMIT } from './recursive/cte-compiler.js';
-import { resolveRelationTarget } from './relation-target-projection.js';
+import {
+	queryScopeForBindingProjections,
+	resolveRelationTarget,
+} from './relation-target-projection.js';
 import {
 	compileResolvedCondition,
 	compileResolvedExpression,
+	withIssuedReadDeps,
 } from './resolved-condition-compiler.js';
 import {
 	queryLocal,
@@ -231,15 +238,82 @@ function compileSourceQueryCte(
 ): SourceCteFragment {
 	// The CTE name is refused before anything is derived from the source.
 	validateIdentifier(emittedBindName(queryLocal(sourceName)), 'alias');
-	const model = deps.model;
-	const sourcePlan = planFn(sourceQuery, model, {
-		dialectCapabilities: deps.dialectCapabilities ?? POSTGRESQL_CAPABILITIES,
-	});
-	const source = compileSelectEnvelope(sourcePlan, options, deps);
+	const issuedBody = getRelationalReadPolicy(sourceQuery) !== undefined;
+	let readDeps = withIssuedReadDeps(sourceQuery, deps);
+	const classifySource = sourceClassifier(
+		readDeps.bindingNames,
+		readDeps.scope,
+	);
+	if (
+		issuedBody &&
+		readDeps.schemaName !== undefined &&
+		classifySource(sourceQuery.from) === 'declared'
+	) {
+		const root = sourceQuery.from;
+		const qualifier = readDeps.declaredNames?.table(root);
+		const shadow =
+			qualifier === undefined
+				? undefined
+				: readDeps.scope?.sources.get(qualifier);
+		if (shadow !== undefined && qualifier !== undefined) {
+			// A qualified physical root can shadow a CTE qualifier while both
+			// remain available to FROM by their respective source names.
+			const binding = relationBinding({
+				qualifier: queryLocal(qualifier),
+				kind: 'declared-table',
+				logicalTable: root,
+			});
+			const scope = queryScope(
+				[
+					...[...(readDeps.scope?.bindings.values() ?? [])].filter(
+						(candidate) => candidate.qualifier !== qualifier,
+					),
+					binding,
+				],
+				readDeps.scope,
+			);
+			readDeps = { ...readDeps, scope };
+		}
+	}
+	const issued = issuedReadPlan(
+		sourceQuery,
+		readDeps.bindingNames,
+		readDeps.scope,
+		undefined,
+	);
+	const sourcePlan =
+		'report' in issued
+			? issued.report
+			: planInScope(
+					sourceQuery,
+					readDeps.model,
+					{
+						dialectCapabilities:
+							deps.dialectCapabilities ?? POSTGRESQL_CAPABILITIES,
+						...(issued.filters !== undefined && {
+							defaultFilters: issued.filters,
+						}),
+					},
+					issuedBody ? { classifySource } : {},
+				);
+	const source = compileSelectEnvelope(sourcePlan, options, readDeps);
 	return {
 		...source,
 		ast: requireStatementAst(source, `the source query '${sourceName}'`),
 	};
+}
+
+function withFallbackSource(
+	deps: AdapterCompilerDeps,
+	name: string,
+	source: SourceCteFragment | undefined,
+): AdapterCompilerDeps {
+	if (source === undefined) return deps;
+	const bindingNames = withBindingName(deps.bindingNames, queryLocal(name));
+	const projections = new Map(deps.relationTargetProjections);
+	projections.set(name, source);
+	const scope = queryScopeForBindingProjections(bindingNames, projections);
+	return { ...deps, bindingNames, ...(scope !== undefined && { scope }) };
 }
 
 function compileMutationEnvelope(
@@ -368,7 +442,16 @@ function mutationBinding(deps: AdapterCompilerDeps, table: string) {
 		(deps.declaredNames !== undefined &&
 			deps.declaredNames.table(table) === undefined)
 	) {
-		return relationBinding({ qualifier: queryLocal(table), kind: 'cte-bind' });
+		const qualifier = queryLocal(table);
+		const pendingOutputNames = sourceBindingFor(
+			deps.scope,
+			qualifier,
+		)?.pendingOutputNames;
+		return relationBinding({
+			qualifier,
+			kind: 'cte-bind',
+			...(pendingOutputNames !== undefined && { pendingOutputNames }),
+		});
 	}
 	return relationBinding({
 		qualifier: declaredMutationTable(deps, table),
@@ -383,7 +466,10 @@ function mutationSourceColumn(
 	logicalTable: string,
 	column: string,
 ): SqlIdentifier {
-	if (binding.kind !== 'declared-table') return queryLocal(column);
+	if (binding.kind !== 'declared-table') {
+		requirePendingOutputName(binding, column);
+		return queryLocal(column);
+	}
 	return declaredMutationColumn(deps, logicalTable, column);
 }
 
@@ -1299,21 +1385,12 @@ export function compileInsertFrom(
 		!hasBindingName(deps.bindingNames, intent.source)
 			? compileSourceQueryCte(intent.source, intent.sourceQuery, options, deps)
 			: undefined;
-	const bindingNames =
-		intent.sourceQuery !== undefined
-			? withBindingName(deps.bindingNames, queryLocal(intent.source))
-			: deps.bindingNames;
+	const sourceDeps = withFallbackSource(deps, intent.source, sourceCte);
+	const { bindingNames } = sourceDeps;
 
-	const ctx = mutationContext(
-		{ ...deps, ...(bindingNames !== undefined && { bindingNames }) },
-		intent.source,
-		MAX_DEPTH_LIMIT,
-	);
+	const ctx = mutationContext(sourceDeps, intent.source, MAX_DEPTH_LIMIT);
 	const state = createCompilerState();
-	const sourceBinding = mutationBinding(
-		{ ...deps, ...(bindingNames !== undefined && { bindingNames }) },
-		intent.source,
-	);
+	const sourceBinding = mutationBinding(sourceDeps, intent.source);
 	const bindingColumns = bindingInsertColumns(
 		intent,
 		deps,
@@ -2114,16 +2191,10 @@ export function compileUpsertFrom(
 		!hasBindingName(deps.bindingNames, intent.source)
 			? compileSourceQueryCte(intent.source, intent.sourceQuery, options, deps)
 			: undefined;
-	const bindingNames =
-		intent.sourceQuery !== undefined
-			? withBindingName(deps.bindingNames, queryLocal(intent.source))
-			: deps.bindingNames;
+	const sourceDeps = withFallbackSource(deps, intent.source, sourceCte);
+	const { bindingNames } = sourceDeps;
 
-	const ctx = mutationContext(
-		{ ...deps, ...(bindingNames !== undefined && { bindingNames }) },
-		intent.source,
-		MAX_DEPTH_LIMIT,
-	);
+	const ctx = mutationContext(sourceDeps, intent.source, MAX_DEPTH_LIMIT);
 	const state = createCompilerState();
 	// The source CTE is a local source of the WHERE, as in its compile context.
 	const whereCompiler = resolvedWriteSourceWhere(
@@ -2160,10 +2231,7 @@ export function compileUpsertFrom(
 		}
 	}
 
-	const sourceBinding = mutationBinding(
-		{ ...deps, ...(bindingNames !== undefined && { bindingNames }) },
-		intent.source,
-	);
+	const sourceBinding = mutationBinding(sourceDeps, intent.source);
 	const config: UpsertFromConfig = {
 		targetTable: declaredMutationTable(deps, intent.table),
 		targetTableMetadata: declaredMutationTableMetadata(deps, intent.table),
@@ -2991,6 +3059,7 @@ export function prepareBatchSelect(
 	const fail = (text: string) => new InvalidOperationError(operation, text);
 	if (intent.ctes !== undefined)
 		return prepareCteSelect(operation, intent, options, deps);
+	const readDeps = withIssuedReadDeps(intent.select, deps);
 	const issued = issuedReadPlan(
 		intent.select,
 		deps.bindingNames,
@@ -3000,7 +3069,7 @@ export function prepareBatchSelect(
 	const report =
 		'report' in issued
 			? issued.report
-			: createPlanReportForQuery(intent.select, deps.model, issued.filters);
+			: createPlanReportForQuery(intent.select, readDeps.model, issued.filters);
 	const read = report.executableIntent ?? report.intent;
 	const bv = read?.batchValuesSource;
 	if (read === undefined || read.type !== 'select' || bv === undefined)
@@ -3384,7 +3453,7 @@ function compileSelectMutation(
 		compileSelectEnvelope(
 			prepared.report as PlanReport,
 			options,
-			deps,
+			withIssuedReadDeps(intent.select, deps),
 			undefined,
 			false,
 			() => batchMutationLabel(`${operation} into`, dbTable, ctx.schema),

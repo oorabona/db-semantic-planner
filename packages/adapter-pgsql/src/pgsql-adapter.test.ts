@@ -1201,13 +1201,13 @@ describe('owned compiled reads', () => {
 			.columns([inner.asExpr('note')])
 			.dump();
 		expect(directScalar.sql).toBe(
-			'SELECT (SELECT posts_1.id FROM posts AS posts_1 WHERE EXISTS (SELECT 1 FROM authors AS authors_exists_0 WHERE posts_1.author_id = authors_exists_0.id AND authors_exists_0.name = $1) LIMIT 1) AS note FROM posts',
+			'SELECT (SELECT posts_1.id FROM posts AS posts_1 WHERE EXISTS (SELECT 1 FROM authors AS authors_exists_0 WHERE posts_1.backup_author_id = authors_exists_0.id AND authors_exists_0.name = $1) LIMIT 1) AS note FROM posts',
 		);
 		expect(directScalar.params).toEqual(['Alice']);
 		for (const [predicate, expectedSql] of [
 			[
 				inSubquery('id', inner),
-				'SELECT posts.* FROM posts WHERE posts.id = ANY (SELECT posts_subq_0.id FROM posts AS posts_subq_0 WHERE EXISTS (SELECT 1 FROM authors AS authors_exists_1 WHERE posts_subq_0.author_id = authors_exists_1.id AND authors_exists_1.name = $1) LIMIT 1)',
+				'SELECT posts.* FROM posts WHERE posts.id = ANY (SELECT posts_subq_0.id FROM posts AS posts_subq_0 WHERE EXISTS (SELECT 1 FROM authors AS authors_exists_1 WHERE posts_subq_0.backup_author_id = authors_exists_1.id AND authors_exists_1.name = $1) LIMIT 1)',
 			],
 			[
 				rawExists(
@@ -1216,7 +1216,7 @@ describe('owned compiled reads', () => {
 						.columns(['id'])
 						.where(eq('author.name', 'Alice')),
 				),
-				'SELECT posts.* FROM posts WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM authors AS authors_exists_0 WHERE posts_sq.author_id = authors_exists_0.id AND authors_exists_0.name = $1))',
+				'SELECT posts.* FROM posts WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM authors AS authors_exists_0 WHERE posts_sq.backup_author_id = authors_exists_0.id AND authors_exists_0.name = $1))',
 			],
 		] as const) {
 			const direct = directLeft.select('posts').where(predicate).dump();
@@ -1951,7 +1951,7 @@ describe('owned compiled reads', () => {
 		expect(
 			leftLive.selectExpression(liveBody.asExpr('parent_id')),
 		).toMatchObject({
-			sql: 'SELECT (SELECT parts.id FROM parts WHERE EXISTS (SELECT 1 FROM parents AS parents_exists_0 WHERE parts.primary_id = parents_exists_0.id AND parents_exists_0.name = $1) LIMIT 1) AS parent_id',
+			sql: 'SELECT (' + source + ') AS parent_id',
 			parameters: ['sam'],
 		});
 	});

@@ -430,7 +430,7 @@ console.log(params); // [7, 20]
   walk. Use `.columns(['id']).distinct()` to return each reached id once when the CTE includes depth or other path data.
 - **No adapter = runtime error.** Calling `.dump()` or `.all()` on a builder constructed without an adapter throws `InvalidOperationError`. Always obtain the builder via `orm.recursive()` (which has an adapter bound), not via `createRawCteBuilder()` directly unless you pass an adapter explicitly.
 - **A `js` read type is applied when base and step agree.** A column declared `{ type: 'bigint', js: 'bigint' }` is converted when the base and the step return, at that position, columns with the same `js` read type; a step that re-selects the CTE's own column at the same position agrees with the base. When they disagree, the column carries the driver's value unconverted (a string for a PostgreSQL `bigint`). A base or step whose result columns cannot be matched one to one with its SELECT targets — a `*` target, an unaliased computed column, or a step that lists a computed column before a plain one — still refuses a `js` read type with a `NotYetSupportedError` naming #352.
-- **Schema scoping is inherited.** If you obtained the ORM via `orm.withSchema('tenant_123')`, the recursive query will use `"tenant_123"."table"` in the base and step queries automatically.
+- **Schema scope and naming must match.** Use the same `withSchema('tenant_123')` scope for the `recursive()` call and its base and step builders. PostgreSQL adapters used by those builders must also agree on `dbCasing`. In that scope, declared tables are qualified as `tenant_123.table` and the recursive CTE's name stays unqualified.
 
 ## Recursive relation includes
 

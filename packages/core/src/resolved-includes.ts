@@ -383,7 +383,6 @@ export function resolveReportIncludes(
 	decisions: readonly PlanDecision[],
 	model: ModelIR | undefined,
 	options: {
-		useIssuerModels?: boolean | undefined;
 		defaultFilters?: Readonly<Record<string, WhereIntent>>;
 		skipRootDefaultFilter?: boolean;
 		whereReservedNames?: readonly string[];
@@ -435,7 +434,6 @@ export function resolveReportIncludes(
 	// Every resolution in a body reads the enclosing scopes core bound it in,
 	// with the names written in them: core alone binds the body's outerRefs.
 	const scopeMode = {
-		useIssuerModels: options.useIssuerModels,
 		...(nested && {
 			entryDepth: nested.entryDepth,
 			outerQualifiers: nested.qualifiers,

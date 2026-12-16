@@ -1486,24 +1486,27 @@ describe('a query body CTE (#1190)', () => {
 		});
 	});
 
-	it("compiles every body under the chain's schema scope", () => {
+	it("requires an issued body to match the chain's schema scope", () => {
+		const scoped = orm.withSchema('tenant_1');
+		expect(() =>
+			orm
+				.withCte('a')
+				.as(scoped.select('posts').columns(['id']))
+				.query((db) => db.select('a'))
+				.dump(),
+		).toThrow(/schema scope/);
+		expect(() =>
+			scoped
+				.withCte('a')
+				.as(orm.select('posts').columns(['id']))
+				.query((db) => db.select('a'))
+				.dump(),
+		).toThrow(/schema scope/);
 		expect(
 			dumped(
-				orm
+				scoped
 					.withCte('a')
-					.as(orm.withSchema('tenant_1').select('posts').columns(['id']))
-					.query((db) => db.select('a')),
-			),
-		).toEqual({
-			sql: 'WITH a AS (SELECT posts.id FROM posts WHERE posts.score = $1) SELECT a.* FROM a',
-			params: [0],
-		});
-		expect(
-			dumped(
-				orm
-					.withSchema('tenant_1')
-					.withCte('a')
-					.as(orm.select('posts').columns(['id']))
+					.as(scoped.select('posts').columns(['id']))
 					.query((db) => db.select('a')),
 			),
 		).toEqual({
@@ -1946,6 +1949,25 @@ describe('a query body CTE (#1190)', () => {
 			adapter: createPgCompileOnlyAdapter({ model: postsOnly.model }),
 			suppressDxWarnings: true,
 		});
+		const equalModel = ormOf(
+			schema(tables, undefined, {
+				defaultFilters: { posts: eq('score', 0) },
+			}),
+		);
+		const newChain = () =>
+			orm.withCte('a').as(orm.select('posts').columns(['id']));
+		const equalCloser = equalModel.select('posts').columns(['id']);
+		expect.soft(thrown(() => newChain().query(equalCloser))).toEqual(reason);
+		expect
+			.soft(thrown(() => newChain().query(() => equalCloser)))
+			.toEqual(reason);
+		const sharedCloser = sameModel.select('posts').columns(['id']);
+		const expected = {
+			sql: 'WITH a AS (SELECT posts.id FROM posts WHERE posts.score = $1) SELECT posts.id FROM posts WHERE posts.score = $2',
+			params: [0, 0],
+		};
+		expect(dumped(newChain().query(sharedCloser))).toEqual(expected);
+		expect(dumped(newChain().query(() => sharedCloser))).toEqual(expected);
 		expect(
 			dumped(
 				orm
@@ -1958,12 +1980,13 @@ describe('a query body CTE (#1190)', () => {
 			params: [0],
 		});
 		expect(
-			orm
-				.withCte('u')
-				.fromUnnest({ id: [1] }, { id: 'int4' })
-				.query(foreign.select('posts') as never)
-				.dump().params,
-		).toEqual([[1], 99]);
+			thrown(() =>
+				orm
+					.withCte('u')
+					.fromUnnest({ id: [1] }, { id: 'int4' })
+					.query(foreign.select('posts') as never),
+			),
+		).toEqual(reason);
 	});
 
 	it('refuses a query callback that returns another builder kind', () => {
@@ -1998,12 +2021,16 @@ describe('a query body CTE (#1190)', () => {
 				),
 			).toEqual(reason);
 		expect(
-			orm
-				.withCte('u')
-				.fromUnnest({ id: [1] }, { id: 'int4' })
-				.query(orm.from(orm.batchValues([[7]], ['id'], ['int4'])) as never)
-				.dump().params,
-		).toEqual([[1], [7]]);
+			dumped(
+				orm
+					.withCte('u')
+					.fromUnnest({ id: [1] }, { id: 'int4' })
+					.query(orm.from(orm.batchValues([[7]], ['id'], ['int4'])) as never),
+			),
+		).toEqual({
+			sql: 'WITH u AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT batch.* FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id) AS batch',
+			params: [[1], [7]],
+		});
 	});
 
 	it('does not read a bound value shaped like a locked query as a lock', () => {

@@ -1,6 +1,13 @@
 import { InvalidOperationError } from '@dbsp/core';
-import { escapeDiagnosticText, validateTypeName } from '@dbsp/core/internal';
+import {
+	escapeDiagnosticText,
+	getOuterOperandModel,
+	getRelationalReadPolicy,
+	validateTypeName,
+} from '@dbsp/core/internal';
 import type {
+	DbCasing,
+	ModelIR,
 	ResolvedColumnOperand,
 	ResolvedCondition,
 	ResolvedExpression,
@@ -13,6 +20,7 @@ import type {
 	ResolvedSubqueryBody,
 } from '@dbsp/types';
 import type { Node, SelectStmt } from '@pgsql/types';
+import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
 import {
 	andExpr,
 	binaryExpr,
@@ -51,6 +59,10 @@ import {
 	splitQualifiedIdentifier,
 	validateDbType,
 } from './db-type.js';
+import {
+	createDeclaredNameResolver,
+	getCachedPgPhysicalModel,
+} from './declared-name-resolver.js';
 import {
 	assertDialectCapability,
 	supportsDialectCapability,
@@ -208,6 +220,95 @@ function validateOperators(input: unknown): void {
 	}
 }
 
+function physicalReadAuthority(
+	model: ModelIR,
+	schemaName: string | undefined,
+	dbCasing: DbCasing,
+) {
+	const physicalModel = getCachedPgPhysicalModel(
+		model,
+		schemaName ?? 'public',
+		dbCasing,
+	);
+	return {
+		model,
+		physicalModel,
+		declaredNames: createDeclaredNameResolver(physicalModel),
+	};
+}
+
+function issuedReadAuthority(
+	value: object,
+	model: ModelIR | undefined,
+	schemaName: string | undefined,
+	dbCasing: DbCasing = 'preserve',
+) {
+	const issued = getRelationalReadPolicy(value);
+	if (issued === undefined) return undefined;
+	if (issued.schemaName !== schemaName)
+		throw new InvalidOperationError(
+			'query composition',
+			'the issued builder schema scope must match the statement schema scope',
+		);
+	if (issued.dbCasing !== undefined && issued.dbCasing !== dbCasing)
+		throw new InvalidOperationError(
+			'query composition',
+			'the issued builder adapter casing must match the statement adapter casing',
+		);
+	if (issued.model === model) return undefined;
+	return physicalReadAuthority(issued.model, schemaName, dbCasing);
+}
+
+export function withIssuedReadDeps(
+	value: object,
+	deps: AdapterCompilerDeps,
+): AdapterCompilerDeps {
+	const authority = issuedReadAuthority(
+		value,
+		deps.model,
+		deps.schemaName,
+		deps.dbCasing,
+	);
+	return authority === undefined
+		? deps
+		: {
+				...deps,
+				...authority,
+				typeLookupModel: deps.typeLookupModel ?? deps.model,
+			};
+}
+
+export function withReadModel(
+	deps: AdapterCompilerDeps,
+	model: ModelIR | undefined,
+): AdapterCompilerDeps {
+	return model === undefined || model === deps.model
+		? deps
+		: {
+				...deps,
+				typeLookupModel: deps.typeLookupModel ?? deps.model,
+				...physicalReadAuthority(
+					model,
+					deps.schemaName,
+					deps.dbCasing ?? 'preserve',
+				),
+			};
+}
+
+function operandContext(
+	operand: ResolvedColumnOperand,
+	ctx: CompilerContext,
+): CompilerContext {
+	const model =
+		operand.kind === 'outerRef' ? getOuterOperandModel(operand) : undefined;
+	return model === undefined || model === ctx.model
+		? ctx
+		: {
+				...ctx,
+				...physicalReadAuthority(model, ctx.schema, ctx.dbCasing ?? 'preserve'),
+			};
+}
+
 function address(
 	operand: ResolvedColumnOperand,
 	ctx: CompilerContext,
@@ -225,7 +326,7 @@ function address(
 				: operand.range.alias;
 	return resolveAddressedColumn(
 		{ ...operand, range: { ...operand.range, alias } },
-		ctx,
+		operandContext(operand, ctx),
 		correlationRelation,
 	);
 }
@@ -242,8 +343,11 @@ function metadata(
 	ctx: CompilerContext,
 	state: CompilerState,
 ) {
+	const { binding } = address(operand, ctx);
 	return resolveAddressedColumnMetadata(
-		address(operand, ctx).binding.logicalTable,
+		binding.pendingOutputNames === undefined
+			? binding.logicalTable
+			: operand.range.table,
 		operand.column,
 		ctx,
 		state,
@@ -297,9 +401,13 @@ function comparisonType(
 	const col =
 		source?.kind === 'modelColumn'
 			? resolveAddressedColumnMetadata(source.table, source.column, ctx, state)
-			: output === undefined && operand.range.source === 'declared'
+			: output === undefined &&
+					(operand.range.source === 'declared' ||
+						binding.pendingOutputNames !== undefined)
 				? resolveAddressedColumnMetadata(
-						binding.logicalTable,
+						binding.pendingOutputNames === undefined
+							? binding.logicalTable
+							: operand.range.table,
 						operand.column,
 						ctx,
 						state,
@@ -342,7 +450,7 @@ function comparisonType(
 			return { cast: base };
 	}
 	if (isArray || col?.type === 'uuid' || builtin) return undefined;
-	const enumType = ctx.model?.enums?.get(name);
+	const enumType = (ctx.typeLookupModel ?? ctx.model)?.enums?.get(name);
 	const originalSchema = col?.originalDbTypeSchema ?? (schema || undefined);
 	if (enumType !== undefined && enumType.schema === originalSchema)
 		return undefined;
@@ -604,6 +712,18 @@ function compileResolvedSubqueryBodyUnchecked(
 	ctx: CompilerContext,
 	state: CompilerState,
 ): Node {
+	const authority = issuedReadAuthority(
+		body,
+		ctx.model,
+		ctx.schema,
+		ctx.dbCasing,
+	);
+	if (authority !== undefined)
+		ctx = {
+			...ctx,
+			...authority,
+			typeLookupModel: ctx.typeLookupModel ?? ctx.model,
+		};
 	const selected =
 		body.use === 'in'
 			? [column(body.select, ctx)]

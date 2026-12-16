@@ -405,7 +405,10 @@ export class CteBuilder<
 				if (result.belongsToCteChain()) refuse(CLOSING_MUTATION_REASON);
 			}
 			builder = this.checkedBuilder(result, QUERY_CALLBACK_REASON);
-		} else builder = outer as QueryBuilderImpl<unknown>;
+		} else {
+			builder = outer as QueryBuilderImpl<unknown>;
+			this.checkSourceModel(builder);
+		}
 		return setReadHooks(
 			new CteQueryBuilder<TResult>(
 				declarations,
@@ -487,13 +490,17 @@ export class CteBuilder<
 			value.batchValuesSource !== undefined
 		)
 			refuse(reason);
+		this.checkSourceModel(value);
+		return value as QueryBuilderImpl<unknown>;
+	}
+
+	private checkSourceModel(value: QueryBuilderImpl<unknown>): void {
 		if (
 			this.context.model !== undefined &&
 			(value.ctx.compilation?.sourceModel ?? value.ctx.model) !==
 				(cteSourceModels.get(this) ?? this.context.model)
 		)
 			refuse(FOREIGN_MODEL_REASON);
-		return value as QueryBuilderImpl<unknown>;
 	}
 }
 

@@ -50,7 +50,11 @@ import {
 } from './dx/symbols.js';
 import { containsOriginRefs } from './path-ref-scan.js';
 import { planNestedSelect } from './planner.js';
-import { getRelationalReadPolicy } from './relational-read-plans.js';
+import {
+	getRelationalReadPolicy,
+	registerOuterOperandModel,
+	retainRelationalReadPolicy,
+} from './relational-read-plans.js';
 import { assertScalarBodyConstructs } from './scalar-body.js';
 
 import { escapeDiagnosticText } from './transition/diagnostic-text.js';
@@ -225,7 +229,6 @@ export function resolveFromlessExpression(
 	model: ModelIR,
 	options: {
 		readonly defaultFilters?: Readonly<Record<string, WhereIntent>> | undefined;
-		readonly useIssuerModels?: boolean | undefined;
 	} = {},
 ): ResolvedExpression {
 	const allocator = new RangeAllocator();
@@ -242,7 +245,6 @@ export function resolveFromlessExpression(
 		[],
 		{
 			label: 'selectExpression',
-			useIssuerModels: options.useIssuerModels,
 			...(options.defaultFilters && { defaultFilters: options.defaultFilters }),
 			unreadableRange: { id: root.id, refuse: refuseFromlessRead },
 		},
@@ -391,7 +393,6 @@ export function resolveConditionContext(
 	initialAliasCount = 0,
 	additionalOuterRanges: readonly ResolvedRange[] = [],
 	mode?: {
-		readonly useIssuerModels?: boolean | undefined;
 		readonly defaultFilters?: Readonly<Record<string, WhereIntent>> | undefined;
 		readonly rootDefaultFilter?: ResolvedCondition | undefined;
 		readonly subqueryRefusal?: string;
@@ -725,11 +726,14 @@ export function resolveConditionContext(
 			throw new Error(
 				`Declared column '${range.table}.${parts.join('.')}' is absent from the physical model.`,
 			);
-		return {
+		const operand: ResolvedColumnOperand = {
 			kind: outer ? 'outerRef' : 'column',
 			range,
 			column: parts.join('.'),
 		};
+		return outer
+			? registerOuterOperandModel(operand, modelFor(range))
+			: operand;
 	};
 	const pathFor = (
 		source: ResolvedRange,
@@ -800,10 +804,7 @@ export function resolveConditionContext(
 				"compileExpressionIntent: 'subquery' expression kind requires ctx.compileSubquery to be set. Use asExpr() in .columns(), .orderBy(), HAVING, CASE values or conditions, and FILTER conditions with a query compilation context.",
 			);
 		const issued = getRelationalReadPolicy(query);
-		const bodyModel =
-			mode?.useIssuerModels === true
-				? (issued?.model ?? modelFor())
-				: modelFor();
+		const bodyModel = issued?.model ?? modelFor();
 		if (!bodyModel) {
 			return {
 				kind: 'subquery',
@@ -826,7 +827,6 @@ export function resolveConditionContext(
 			bodyModel,
 			issued ? issued.filters : activeFilters,
 			{
-				useIssuerModels: mode?.useIssuerModels,
 				classifySource: mode?.classifySource,
 				nested: {
 					allocator,
@@ -840,7 +840,10 @@ export function resolveConditionContext(
 				},
 			},
 		);
-		return { kind: 'subquery', select };
+		return {
+			kind: 'subquery',
+			select,
+		};
 	};
 	function body<U extends 'exists' | 'in' | 'scalar'>(
 		query: QueryIntent,
@@ -874,10 +877,7 @@ export function resolveConditionContext(
 		if (subqueryRefusal && use !== 'in') throw new Error(subqueryRefusal);
 		const previousFilters = activeFilters;
 		const issued = getRelationalReadPolicy(query);
-		const bodyModel =
-			mode?.useIssuerModels === true
-				? (issued?.model ?? modelFor())
-				: modelFor();
+		const bodyModel = issued?.model ?? modelFor();
 		if (issued) activeFilters = issued.filters;
 		let alias: string;
 		const expressionPrior = expressionNext.get(query.from) ?? 0;
@@ -1040,7 +1040,10 @@ export function resolveConditionContext(
 							}),
 						};
 		activeFilters = previousFilters;
-		return result as Extract<ResolvedSubqueryBody, { use: U }>;
+		return retainRelationalReadPolicy(result, issued) as Extract<
+			ResolvedSubqueryBody,
+			{ use: U }
+		>;
 	}
 	const relation = (
 		node: WhereIntent,

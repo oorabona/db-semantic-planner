@@ -4,8 +4,6 @@ import type { ModelIR } from '../model-ir.js';
 import type { CapturedCompiler } from './compile-cache.js';
 import { cacheCounters } from './compile-cache-observation.js';
 
-const OWNED_COMPILER_MODEL = Symbol.for('@dbsp/ownedCompilerModel');
-
 const requiredMethods = [
 	'compile',
 	'compileInsert',
@@ -151,15 +149,8 @@ export function withCapturedCompiler<DB>(
 			compiler.compileCteQuery(intent, scope(options)),
 		compileSetOperation: (intent, model, options) =>
 			compiler.compileSetOperation(intent, model, scope(options)),
-		compileSelectExpression: (expr, options) => {
-			const ownedOptions: CompileOptions & {
-				readonly [OWNED_COMPILER_MODEL]: true;
-			} = {
-				...scope(options),
-				[OWNED_COMPILER_MODEL]: true,
-			};
-			return compiler.compileSelectExpression(expr, ownedOptions);
-		},
+		compileSelectExpression: (expr, options) =>
+			compiler.compileSelectExpression(expr, scope(options)),
 		createDump: (plan, query, meta) =>
 			compiler.createDump(
 				plan,

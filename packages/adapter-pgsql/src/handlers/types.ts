@@ -23,6 +23,7 @@ import {
 	type RelationBinding,
 	relationBinding,
 	relationBindingFor,
+	requirePendingOutputName,
 } from '../binding-registry.js';
 import { isKnownNativeArrayType } from '../column-array-null-guard.js';
 import { arrayAssignmentBaseType, renderColumnDbType } from '../db-type.js';
@@ -172,6 +173,7 @@ export interface CompilerContext {
 	 * Optional ModelIR for declarations that parameter transport or guards need.
 	 */
 	readonly model?: ModelIR;
+	readonly typeLookupModel?: ModelIR | undefined;
 }
 
 /**
@@ -201,12 +203,16 @@ export function expressionNativeArrayType(
 			? source.table
 			: binding.kind === 'declared-table'
 				? binding.logicalTable
-				: undefined;
+				: binding.pendingOutputNames !== undefined
+					? identifierText(binding.qualifier)
+					: undefined;
 	const name = source?.kind === 'modelColumn' ? source.column : nameInBinding;
 	const metadata =
 		table === undefined
 			? undefined
-			: ctx.model?.getTable(table)?.columns.find((item) => item.name === name);
+			: (ctx.typeLookupModel ?? ctx.model)
+					?.getTable(table)
+					?.columns.find((item) => item.name === name);
 	if (metadata?.originalDbType === undefined) return undefined;
 	const type = renderColumnDbType(metadata, ctx.schema);
 	return isKnownNativeArrayType(type)
@@ -257,7 +263,10 @@ export function expressionColumnIdentifier(
 		binding.outputsByLogicalKey?.get(column);
 	// A raw/legacy CTE can enter scope without an output list.  Its columns are
 	// still query-local SQL vocabulary; only a known list authorizes rejection.
-	if (binding.outputs === undefined) return queryLocal(column);
+	if (binding.outputs === undefined) {
+		requirePendingOutputName(binding, column);
+		return queryLocal(column);
+	}
 	if (output === undefined) {
 		throw new Error(
 			`Local relation '${binding.qualifier}' does not project expression column '${column}'.`,
