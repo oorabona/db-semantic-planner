@@ -926,10 +926,11 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 		const tenantGrouped = (name: 'plain' | 'filtered') =>
 			groupedSql(name).replace('FROM posts', 'FROM tenant_1.posts');
 		it.each(configs)('AC4e schema-select (%s)', (name, o) => {
-			expect(
-				projected(scoped(o), issuedBody(groupedQuery(scoped(o)))).sql,
-			).toBe(
-				`SELECT users.id, ${tenantGrouped(name)} AS v FROM tenant_1.users`,
+			expect(projected(scoped(o), issuedBody(groupedQuery(scoped(o))))).toEqual(
+				{
+					sql: `SELECT users.id, ${tenantGrouped(name)} AS v FROM tenant_1.users`,
+					params: [1],
+				},
 			);
 			expect(() => projected(scoped(o), issuedBody(groupedQuery(o)))).toThrow(
 				/schema scope/,
@@ -942,25 +943,24 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 					.where(
 						fn('abs', issuedBody(groupedQuery(scoped(o))).asExpr('v')).gt(0),
 					)
-					.dump().sql,
-			).toBe(
-				`SELECT users.* FROM tenant_1.users WHERE abs(${tenantGrouped(name)}) > $2`,
-			);
+					.dump(),
+			).toMatchObject({
+				sql: `SELECT users.* FROM tenant_1.users WHERE abs(${tenantGrouped(name)}) > $2`,
+				params: [1, 0],
+			});
 		});
 		it.each(configs)('AC4e schema-update-where (%s)', (_name, o) => {
-			expect(
+			const update = (source: Orm) =>
 				tenant(o)
 					.update('users')
 					.set({ bonus: 1 })
-					.where(
-						fn('abs', issuedBody(groupedQuery(scoped(plain))).asExpr('v')).gt(
-							0,
-						),
-					)
-					.dump().sql,
-			).toBe(
-				'UPDATE tenant_1.users SET bonus = $1 WHERE abs((SELECT count(posts.id) AS n FROM tenant_1.posts WHERE posts.user_id = users.id GROUP BY posts.user_id HAVING count(posts.id) > $2)) > $3',
-			);
+					.where(fn('abs', issuedBody(groupedQuery(source)).asExpr('v')).gt(0))
+					.dump();
+			expect(update(scoped(plain))).toMatchObject({
+				sql: 'UPDATE tenant_1.users SET bonus = $1 WHERE abs((SELECT count(posts.id) AS n FROM tenant_1.posts WHERE posts.user_id = users.id GROUP BY posts.user_id HAVING count(posts.id) > $2)) > $3',
+				parameters: [1, 1, 0],
+			});
+			expect(() => update(plain)).toThrow(/schema scope/);
 		});
 		it.each([
 			['plain', plainDb, plain],
@@ -971,10 +971,11 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 					db,
 					fn('abs', issuedBody(groupedQuery(scoped(o))).asExpr('v')).gt(0),
 					'tenant_1',
-				).sql,
-			).toBe(
-				`WITH RECURSIVE tree AS (SELECT __n.id AS id, 1 AS __depth, ARRAY[__n.id] AS __visited FROM tenant_1.users AS __n WHERE abs((SELECT count(posts.id) AS n FROM tenant_1.posts WHERE ${where(name)}posts.user_id = __n.id GROUP BY posts.user_id HAVING count(posts.id) > $1)) > $2 UNION ALL SELECT __n.id AS id, tree.__depth + 1 AS __depth, tree.__visited || __n.id AS __visited FROM tree JOIN tenant_1.users AS __n ON __n.bonus = tree.id WHERE tree.__depth < 2 AND __n.id <> ALL (tree.__visited)) SELECT tree.id AS id FROM tree`,
-			);
+				),
+			).toEqual({
+				sql: `WITH RECURSIVE tree AS (SELECT __n.id AS id, 1 AS __depth, ARRAY[__n.id] AS __visited FROM tenant_1.users AS __n WHERE abs((SELECT count(posts.id) AS n FROM tenant_1.posts WHERE ${where(name)}posts.user_id = __n.id GROUP BY posts.user_id HAVING count(posts.id) > $1)) > $2 UNION ALL SELECT __n.id AS id, tree.__depth + 1 AS __depth, tree.__visited || __n.id AS __visited FROM tree JOIN tenant_1.users AS __n ON __n.bonus = tree.id WHERE tree.__depth < 2 AND __n.id <> ALL (tree.__visited)) SELECT tree.id AS id FROM tree`,
+				params: [1, 0],
+			});
 			expect(() =>
 				recursiveSql(
 					db,
@@ -2518,6 +2519,14 @@ describe('builder leaves keep their filter policy (ADR 0011 delivery 5)', () => 
 			`SELECT users.id, ${OPT} + 1 AS v FROM users WHERE users."deletedAt" IS NULL`,
 			[],
 		]);
+		expect(
+			sqlOf(
+				p
+					.select('users')
+					.columns(['id', op('+', optout(), 1).as('v')])
+					.dump(),
+			),
+		).toEqual([`SELECT users.id, ${OPT} + 1 AS v FROM users`, []]);
 	});
 
 	it('AC1 subquery builder in op: the body inherits the enclosing filter', () => {

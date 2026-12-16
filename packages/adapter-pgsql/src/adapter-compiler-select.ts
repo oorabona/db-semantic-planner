@@ -1437,7 +1437,11 @@ export function compileSelectEnvelope<T = unknown>(
 		...(hydrationPlan ? { hydrationPlan } : {}),
 	});
 	return supplementOutputDescriptors(
-		resolveLocalOutputProducers(baseEnv, deps.scope?.sources),
+		resolveLocalOutputProducers(
+			baseEnv,
+			deps.scope?.sources,
+			deps.relationTargetProjections,
+		),
 		[
 			...buildJsonAggOutputDescriptors(
 				simplifiedPlan.decisions,

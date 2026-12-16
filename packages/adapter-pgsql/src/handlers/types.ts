@@ -27,7 +27,10 @@ import {
 import { isKnownNativeArrayType } from '../column-array-null-guard.js';
 import { arrayAssignmentBaseType, renderColumnDbType } from '../db-type.js';
 import type { DeclaredNameResolver } from '../declared-name-resolver.js';
-import { outputProducer } from '../projection-envelope.js';
+import {
+	forwardOutputProducer,
+	outputProducer,
+} from '../projection-envelope.js';
 import type {
 	AliasColumnAuthority,
 	RelationTargetProjectionRegistry,
@@ -195,7 +198,19 @@ export function expressionNativeArrayType(
 	const output =
 		binding.outputs?.get(queryLocal(nameInBinding)) ??
 		binding.outputsByLogicalKey?.get(nameInBinding);
-	const producer = outputProducer(output);
+	const qualifier = dot < 0 ? ctx.rootTable : column.slice(0, dot);
+	const localSource =
+		ctx.aliasColumnAuthorities?.get(qualifier)?.cteName ??
+		(binding.kind === 'cte-bind' ? qualifier : undefined);
+	const producer =
+		outputProducer(output) ??
+		(localSource !== undefined
+			? forwardOutputProducer(
+					ctx.relationTargetProjections,
+					localSource,
+					nameInBinding,
+				)
+			: undefined);
 	if (producer === undefined && output?.nativeArrayType !== undefined)
 		return output.nativeArrayType;
 	const table = binding.logicalTable;

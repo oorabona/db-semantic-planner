@@ -12,6 +12,7 @@ import {
 	fromAstProjection,
 	fromCompiledQuery,
 	fromModelColumns,
+	outputProducer,
 	preserveOneToOne,
 	projectNamedFields,
 	supplementOutputDescriptors,
@@ -120,7 +121,7 @@ describe('projection envelope', () => {
 			if (projection.kind !== 'known')
 				throw new Error('Expected the projected output label.');
 			expect(
-				projection.outputs.get('label')?.producer?.column.originalDbType,
+				outputProducer(projection.outputs.get('label'))?.column.originalDbType,
 			).toBe(expected);
 		}
 	});
@@ -377,19 +378,24 @@ describe('projection envelope', () => {
 	});
 
 	it('finalizeEnvelope routes descriptor handling through the neutral resolver', () => {
+		const { model } = schema({
+			events: {
+				sequence: { type: 'bigint', js: 'bigint', dbType: 'pg_catalog.int8' },
+			},
+		});
 		const source = fromModelColumns({
 			sql: 'SELECT sequence FROM events',
 			parameters: [],
 			table: 'events',
 			columns: ['sequence'],
-			model: testSchema.model,
-			declaredNames: resolverFor(testSchema.model),
+			model,
+			declaredNames: resolverFor(model),
 		});
 		expect(source.projection.kind).toBe('known');
 		if (source.projection.kind !== 'known') return;
 
 		const scalarDescriptor = source.projection.outputs.get('sequence');
-		expect(scalarDescriptor).toEqual({
+		expect(scalarDescriptor).toMatchObject({
 			outputKey: 'sequence',
 			logicalKey: 'sequence',
 			source: {
@@ -400,12 +406,10 @@ describe('projection envelope', () => {
 			},
 			shape: { kind: 'scalar', cardinality: 'one' },
 			producer: {
-				model: testSchema.model,
-				column: testSchema.model
-					.getTable('events')
-					?.columns.find(({ name }) => name === 'sequence'),
+				column: { name: 'sequence', originalDbType: 'pg_catalog.int8' },
 			},
 		});
+		expect(outputProducer(scalarDescriptor)?.model).toBe(model);
 		expect(resolveOutputReadHandling(scalarDescriptor!)).toEqual({
 			kind: 'scalarConvert',
 			table: 'events',

@@ -198,6 +198,7 @@ import {
 	type ProjectNamedFieldsSelection,
 	preserveOneToOne,
 	projectNamedFields,
+	registerRecursiveProducerNames,
 	sourceOutputKey,
 } from './projection-envelope.js';
 import { MAX_DEPTH_LIMIT } from './recursive/cte-compiler.js';
@@ -241,7 +242,7 @@ import {
 	isCatalogUuidDeclaration,
 	typeRecursiveWriteSources,
 	type WriteSourceUuidProofs,
-	writeSourceUuidProofs,
+	writeSourceUuidProof,
 } from './write-source-types.js';
 
 // ============================================================================
@@ -4002,6 +4003,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				recursiveNames: new Set([...bindingNamesInOrder, ...localCteNames]),
 			}),
 		};
+		if (writeSources.recursiveNames !== undefined)
+			registerRecursiveProducerNames(
+				bindingProjections,
+				writeSources.recursiveNames,
+			);
 
 		for (const name of bindingNamesInOrder) {
 			const runtimeBinding = bundle.runtimeBindings?.get(name);
@@ -4136,7 +4142,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				writeSources.recursiveNames !== undefined &&
 				(issuedRead || bindingBundle.mutation !== undefined)
 			)
-				knownSourceTypes.set(cteName, writeSourceUuidProofs(bindingProjection));
+				knownSourceTypes.set(cteName, (output) =>
+					writeSourceUuidProof(bindingProjection, output),
+				);
 			ctes.push(
 				commonTableExpression(
 					cteName,

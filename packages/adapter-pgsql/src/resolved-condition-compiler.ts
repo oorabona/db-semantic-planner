@@ -91,7 +91,10 @@ import { hasCatalogArrayTypeName } from './mutations/catalog-array-type-names.js
 import { unwrapIssuedParamIntent } from './param-intent.js';
 import { createParamRef } from './param-ref.js';
 import { renumberParamRefsInAst } from './param-renumber.js';
-import { outputProducer } from './projection-envelope.js';
+import {
+	forwardOutputProducer,
+	outputProducer,
+} from './projection-envelope.js';
 import { queryLocal, resolveDeclaredIdentifier } from './sql-identifier.js';
 import { validateIdentifier } from './validate.js';
 
@@ -334,12 +337,19 @@ function column(
 }
 function addressedOutput(operand: ResolvedColumnOperand, ctx: CompilerContext) {
 	const { binding, identifier } = address(operand, ctx);
-	return {
-		binding,
-		output:
-			binding.outputs?.get(identifier) ??
-			binding.outputsByLogicalKey?.get(operand.column),
-	};
+	const output =
+		binding.outputs?.get(identifier) ??
+		binding.outputsByLogicalKey?.get(operand.column);
+	const producer =
+		outputProducer(output) ??
+		(operand.range.source === 'local' && binding.kind !== 'declared-table'
+			? forwardOutputProducer(
+					ctx.relationTargetProjections,
+					operand.range.table,
+					identifier,
+				)
+			: undefined);
+	return { binding, output, producer };
 }
 
 function declaredMetadata(
@@ -361,9 +371,9 @@ function metadata(
 	ctx: CompilerContext,
 	state: CompilerState,
 ) {
-	const { binding, output } = addressedOutput(operand, ctx);
+	const { binding, producer } = addressedOutput(operand, ctx);
 	return (
-		outputProducer(output)?.column ??
+		producer?.column ??
 		declaredMetadata(binding.logicalTable, operand, ctx, state)
 	);
 }
@@ -373,8 +383,7 @@ function columnType(
 	ctx: CompilerContext,
 	state: CompilerState,
 ): string | undefined {
-	const { binding, output } = addressedOutput(operand, ctx);
-	const producer = outputProducer(output);
+	const { binding, output, producer } = addressedOutput(operand, ctx);
 	if (producer === undefined && output?.nativeArrayType !== undefined)
 		return output.nativeArrayType;
 	const col =
@@ -395,9 +404,8 @@ function comparisonType(
 	state: CompilerState,
 ): ComparisonParameterType | undefined {
 	if (operand.kind === 'aggregate') return undefined;
-	const { binding, output } = addressedOutput(operand, ctx);
+	const { binding, output, producer } = addressedOutput(operand, ctx);
 	const source = output?.source;
-	const producer = outputProducer(output);
 	const physicalContext = operandContext(operand, ctx);
 	const col =
 		producer?.column ??

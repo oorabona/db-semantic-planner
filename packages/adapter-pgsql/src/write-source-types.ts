@@ -55,22 +55,9 @@ export function writeSourceUuidProof(
 		: isCatalogUuidColumn(producer.column);
 }
 
-export function writeSourceUuidProofs(
-	source: ProjectionEnvelope,
-): ReadonlyMap<string, boolean> {
-	const outputs = new Map<string, boolean>();
-	if (source.projection.kind === 'known') {
-		for (const descriptor of source.projection.outputs.values()) {
-			const proof = writeSourceUuidProof(source, descriptor.outputKey);
-			if (proof !== undefined) outputs.set(descriptor.outputKey, proof);
-		}
-	}
-	return outputs;
-}
-
 export type WriteSourceUuidProofs =
 	| ReadonlySet<string>
-	| ReadonlyMap<string, boolean>;
+	| ((output: string) => boolean | undefined);
 
 type CteOutputAuthority = {
 	readonly cte: CommonTableExpr;
@@ -198,9 +185,10 @@ export function typeRecursiveWriteSources(
 	): boolean | undefined {
 		const known = definition.knownUuidOutputs;
 		if (known !== undefined) {
-			// A materialized binding's set is exhaustive. A declaration map
-			// records only the outputs whose producers were identified.
-			const proof = 'get' in known ? known.get(output) : known.has(output);
+			// Materialized bindings have an exhaustive set. For reads, resolve
+			// declared evidence after the referenced producer has been compiled.
+			const proof =
+				typeof known === 'function' ? known(output) : known.has(output);
 			if (proof !== undefined) return proof;
 		}
 		const cached = uuidProofs.get(definition)?.get(output);
