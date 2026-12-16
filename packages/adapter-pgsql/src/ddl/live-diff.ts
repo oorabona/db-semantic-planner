@@ -33,6 +33,7 @@ import { createPgAdapter, type PgAdapter } from '../pgsql-adapter.js';
 import {
 	observedPgIndexes,
 	type PgIndexFact,
+	type PgIndexInventory,
 	pgIndexAddressKey,
 	pgIndexInventory,
 } from '../physical-model/automatic-indexes.js';
@@ -47,7 +48,6 @@ import {
 } from '../sequence-name.js';
 import { pgLedgerEventTable } from '../transition/chain-reader.js';
 import { escapeDiagnosticText } from '../validate.js';
-import { quoteCatalogIdentifier } from './index-operations.js';
 import { generateDownSQL, generateMigrationSQL } from './migration-sql.js';
 import {
 	annotatePartialIndexNameConflicts,
@@ -551,8 +551,8 @@ export async function comparePgDeclaredAdoptionSchema(
 			return Reflect.get(target, property, receiver);
 		},
 	});
-	// Admission checks invalid matches under its own catalogue locks.
-	const compared = await compareLiveSchemata(
+	// Converge performs its own index admission checks after comparison.
+	const { diff: compared } = await compareLiveSchemata(
 		declarationScopedAdapter,
 		desired,
 		{
@@ -746,25 +746,31 @@ export async function comparePgDatabaseSchema(
 	desired: ModelIR,
 	options?: ComparePgDatabaseSchemaOptions,
 ): Promise<SchemaDiff> {
-	const diff = await compareLiveSchemata(adapter, desired, options);
+	const { diff, observedIndexInventory } = await compareLiveSchemata(
+		adapter,
+		desired,
+		options,
+	);
 	const match = diff.matches?.indexes.find(
 		({ live }) =>
 			live.name !== undefined && (live.valid === false || live.ready === false),
 	);
 	if (match?.live.name !== undefined) {
-		const schema = quoteCatalogIdentifier(options?.schema ?? 'public');
-		const index = escapeDiagnosticText(
-			`${schema}.${quoteCatalogIdentifier(match.live.name)}`,
-		);
-		const table = escapeDiagnosticText(
-			`${schema}.${quoteCatalogIdentifier(match.table)}`,
-		);
+		const schema = options?.schema ?? 'public';
+		const address = (name: string) =>
+			escapeDiagnosticText(
+				[schema, name]
+					.map((identifier) => `"${identifier.replaceAll('"', '""')}"`)
+					.join('.'),
+			);
+		const index = address(match.live.name);
+		const table = address(match.table);
 		const state = match.live.valid === false ? 'invalid' : 'not ready';
-		const partitionHint = canonicalDesiredModels
-			.get(diff)
-			?.tables.get(match.table)?.partition
-			? ' A partitioned index needs a valid attached index on every partition.'
-			: '';
+		const observed = observedIndexInventory?.indexes.get(match.live.name);
+		const partitionHint =
+			observed?.table === match.table && observed.partitioned
+				? ' A partitioned index needs a valid attached index on every partition.'
+				: '';
 		throw new Error(
 			`Declared index ${index} on ${table} is ${state}. Repair it before comparing again.${partitionHint}`,
 		);
@@ -776,7 +782,10 @@ async function compareLiveSchemata(
 	adapter: PgAdapter,
 	desired: ModelIR,
 	options?: ComparePgDatabaseSchemaOptions,
-): Promise<SchemaDiff> {
+): Promise<{
+	diff: SchemaDiff;
+	observedIndexInventory: PgIndexInventory | undefined;
+}> {
 	const physicalDesired =
 		options?.physicalIndexModel ??
 		(options?.dbCasing === undefined
@@ -1050,7 +1059,7 @@ async function compareLiveSchemata(
 		}
 	}
 
-	return diff;
+	return { diff, observedIndexInventory };
 }
 
 /** Prove that canonical deparsing used the same stored predicate as the inventory. */

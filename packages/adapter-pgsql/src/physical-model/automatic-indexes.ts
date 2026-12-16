@@ -23,6 +23,7 @@ export interface PgIndexFact {
 	readonly tablespace: string;
 	readonly automatic: boolean;
 	readonly restorable: boolean;
+	readonly partitioned?: true;
 	readonly dependencyColumns: readonly string[];
 }
 

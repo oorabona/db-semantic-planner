@@ -273,6 +273,7 @@ type RawIndexOccupant = {
 	tablespace: string;
 	automatic: boolean;
 	restorable: boolean;
+	partitioned?: boolean;
 	dependency_columns: string[];
 	partition_lookup_columns: string[];
 };
@@ -340,7 +341,7 @@ const indexInventoryQuery = (oneIndex = false) => `
 		           AND reloptions IS NULL, false) AS automatic,
 		       COALESCE(simple AND relkind = 'i' AND NOT indisreplident
 		           AND NOT attached AND NOT constrained, false) AS restorable,
-		       dependency_columns, partition_lookup_columns
+		       relkind = 'I' AS partitioned, dependency_columns, partition_lookup_columns
 		FROM occupant
 	`;
 
@@ -371,6 +372,7 @@ function buildIndexInventory(
 			tablespace: row.tablespace,
 			automatic: row.automatic,
 			restorable: row.restorable,
+			...(row.partitioned === true ? { partitioned: true as const } : {}),
 			dependencyColumns: row.dependency_columns,
 		});
 	}

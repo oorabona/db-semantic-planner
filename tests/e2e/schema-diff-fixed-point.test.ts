@@ -176,21 +176,25 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			'events',
 			[column('id', 'integer'), column('category', 'integer')],
 			{
-				partition: { strategy: 'RANGE', columns: ['id'] },
 				indexes: [{ name: 'declared_category', columns: ['category'] }],
 			},
 		);
-		const desired = createPgPhysicalModel({
-			mode: 'logical',
-			schema: SCHEMA,
-			model: new ModelIRImpl(
-				new Map([[events.name, events]]),
-				new Map(),
-				undefined,
-				undefined,
-				undefined,
-				['events_p0'],
-			),
+		const declaration = (table: TableIR) =>
+			createPgPhysicalModel({
+				mode: 'logical',
+				schema: SCHEMA,
+				model: new ModelIRImpl(
+					new Map([[table.name, table]]),
+					new Map(),
+					undefined,
+					undefined,
+					undefined,
+					['events_p0'],
+				),
+			});
+		const desired = declaration({
+			...events,
+			partition: { strategy: 'RANGE', columns: ['id'] },
 		});
 		const pool = await getTestPool();
 		await pool.query(`CREATE TABLE "${SCHEMA}".events (id integer NOT NULL, category integer NOT NULL) PARTITION BY RANGE (id);
@@ -206,9 +210,13 @@ CREATE INDEX declared_category ON ONLY "${SCHEMA}".events (category);`);
 				)
 			).rows;
 		expect(await facts()).toEqual([{ valid: false, ready: true, children: 0 }]);
+		const diagnosis = `Declared index "${SCHEMA}"."declared_category" on "${SCHEMA}"."events" is invalid. Repair it before comparing again. A partitioned index needs a valid attached index on every partition.`;
 		await expect(comparePhysicalDatabase(adapter, desired)).rejects.toThrow(
-			`Declared index "${SCHEMA}"."declared_category" on "${SCHEMA}"."events" is invalid. Repair it before comparing again. A partitioned index needs a valid attached index on every partition.`,
+			diagnosis,
 		);
+		await expect(
+			comparePhysicalDatabase(adapter, declaration(events)),
+		).rejects.toThrow(diagnosis);
 		expect(await facts()).toEqual([{ valid: false, ready: true, children: 0 }]);
 		await pool.query(`CREATE INDEX declared_category_p0 ON "${SCHEMA}".events_p0 (category);
 ALTER INDEX "${SCHEMA}".declared_category ATTACH PARTITION "${SCHEMA}".declared_category_p0;`);
