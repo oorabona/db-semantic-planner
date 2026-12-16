@@ -92,7 +92,7 @@ import { stableJson } from './transition/stable-json.js';
 import { unnestRange } from './unnest-range.js';
 
 /** Exact source/key duplicates have one SQL projection, including at the root. */
-function deduplicateRootProjection(
+export function deduplicateRootProjection(
 	intent: QueryIntent | undefined,
 ): QueryIntent | undefined {
 	const select = intent?.select;

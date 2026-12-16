@@ -10,6 +10,7 @@ import {
 	any,
 	caseWhen,
 	cast,
+	col,
 	createHookManager,
 	createOrm,
 	ExpressionRef,
@@ -32,7 +33,11 @@ import {
 	subquery,
 } from '@dbsp/core';
 import { compile as compileNql } from '@dbsp/nql';
-import type { CompiledNqlQuery, QueryIntent } from '@dbsp/types';
+import type {
+	CompiledNqlQuery,
+	CteQueryIntent,
+	QueryIntent,
+} from '@dbsp/types';
 import type { PoolClient } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { SQLITE_CAPABILITIES } from '../../packages/core/src/dialects/index.js';
@@ -925,6 +930,54 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			});
 		});
 
+		it('keeps enum comparison inference on the containing model', async () => {
+			await withBorrowed(async (client, adapter) => {
+				await client.query(`
+					CREATE TYPE ${SCHEMA}.stage AS ENUM ('ready', 'deleted');
+					CREATE TABLE ${SCHEMA}.jobs (id int4, stage ${SCHEMA}.stage);
+					INSERT INTO ${SCHEMA}.jobs VALUES (1, 'ready'), (2, 'deleted');
+				`);
+				const tables = {
+					jobs: { id, stage: { type: 'text', dbType: `${SCHEMA}.stage` } },
+				} as const;
+				const executingModel = Object.assign(schema(tables).model, {
+					enums: new Map([
+						[
+							'stage',
+							{ schema: SCHEMA, name: 'stage', values: ['ready', 'deleted'] },
+						],
+					]),
+				});
+				const issuer = createOrm({
+					schema: schema(tables),
+					adapter: compileOnly(),
+				}).withSchema(SCHEMA);
+				const issued = issuer
+					.select('jobs')
+					.columns(['id'])
+					.where(eq('stage', 'ready'))
+					.asExpr('read').intent;
+				if (issued.kind !== 'subquery')
+					throw new Error('Expected the issued read.');
+				const compiled = adapter.compile(
+					{
+						bindings: new Map([['early', issued.query]]),
+						query: {
+							type: 'select',
+							from: 'early',
+							select: { type: 'fields', fields: ['id'] },
+						},
+					},
+					{ model: executingModel, schemaName: SCHEMA },
+				);
+				expect(compiled.sql).toBe(
+					'WITH early AS (SELECT jobs.id FROM one_ast_composition_e2e.jobs WHERE jobs.stage = $1) SELECT early.id FROM early',
+				);
+				expect(compiled.parameters).toStrictEqual(['ready']);
+				expect(await adapter.execute(compiled)).toStrictEqual([{ id: 1 }]);
+			});
+		});
+
 		it.each(['immediate', 'deferred'] as const)(
 			'keeps main’s %s UUID proof on a conflicting issued source',
 			async (proof) => {
@@ -1117,12 +1170,26 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 							? [-1, ['fallback', null]]
 							: [['fallback', null]],
 					);
-					expect(compiled.sql).toContain(
-						arrayNullGuard(
-							layout === 'positional relay' ? '$2' : '$1',
-							'text[]',
-							'coalesce',
-						),
+					const earlySql = 'early AS (SELECT later.id, later.tags FROM later)';
+					const laterSql =
+						'later AS (SELECT id AS id, tags AS tags FROM visible_rows)';
+					const walkSql =
+						'walk AS (SELECT visible_rows.id FROM visible_rows UNION SELECT walk.id FROM walk)';
+					const mergeSql =
+						'merged AS (SELECT early.id, early.tags FROM early UNION ALL SELECT id AS id, tags AS tags FROM visible_rows WHERE visible_rows.id = $1)';
+					const expectedCtes = {
+						binding: [earlySql, laterSql, walkSql],
+						'final CTE': [earlySql, walkSql, laterSql],
+						'positional relay': [earlySql, walkSql, mergeSql, laterSql],
+					}[layout];
+					const relation = layout === 'positional relay' ? 'merged' : 'early';
+					const coalesceGuard = arrayNullGuard(
+						layout === 'positional relay' ? '$2' : '$1',
+						'text[]',
+						'coalesce',
+					);
+					expect(compiled.sql).toBe(
+						`WITH RECURSIVE ${expectedCtes.join(', ')} SELECT ${relation}.id, COALESCE(${relation}.tags, ${coalesceGuard}) AS v FROM ${relation} ORDER BY ${relation}.id ASC`,
 					);
 					expect(await adapter.execute(compiled)).toStrictEqual([
 						{ id: 1, v: ['blue', null] },
@@ -1145,10 +1212,14 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 									),
 								)
 							: [];
-					for (const query of equality) {
+					const equalityGuard = arrayNullGuard('$1', 'text[]', 'comparison');
+					const equalitySql = `early AS (SELECT later.id, later.tags FROM later WHERE later.tags = ${equalityGuard})`;
+					for (const [index, query] of equality.entries()) {
 						expect(query.parameters).toStrictEqual([['blue', null]]);
-						expect(query.sql).toContain(
-							arrayNullGuard('$1', 'text[]', 'comparison'),
+						const bindingSql =
+							index === 0 ? [equalitySql, laterSql] : [laterSql, equalitySql];
+						expect(query.sql).toBe(
+							`WITH RECURSIVE ${bindingSql.join(', ')}, ${walkSql} SELECT early.id FROM early`,
 						);
 						expect(await adapter.execute(query)).toStrictEqual([{ id: 1 }]);
 					}
@@ -1257,8 +1328,8 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 						{ model: definition.model },
 					);
 					expect(compiled.parameters).toStrictEqual([['fallback', null]]);
-					expect(compiled.sql).toContain(
-						arrayNullGuard('$1', guardType, 'coalesce'),
+					expect(compiled.sql).toBe(
+						`WITH RECURSIVE merged AS (SELECT review_left.id, review_left.tags FROM review_left UNION ALL SELECT review_right.id, review_right.tags FROM review_right) SELECT merged.id, COALESCE(merged.tags, ${arrayNullGuard('$1', guardType, 'coalesce')}) AS v FROM merged ORDER BY merged.id ASC`,
 					);
 					expect(await adapter.execute(compiled)).toStrictEqual([
 						{ id: 1, v: ['blue', null] },
@@ -1465,51 +1536,47 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			});
 		});
 
-		it('reads an explicit RETURNING alias from a later recursive binding (#1465)', async () => {
+		it('keeps final recursive names in a copied parent around an issued scalar (#1468)', async () => {
 			await withBorrowed(async (client, adapter) => {
 				await client.query(`
-					CREATE TEMP TABLE seed (id int4) ON COMMIT DROP;
-					CREATE TEMP TABLE audit (id int4 PRIMARY KEY) ON COMMIT DROP;
+					CREATE TABLE ${SCHEMA}.seed (id int4, value_key int4);
+					CREATE TABLE ${SCHEMA}.later (id int4, value_key int4);
+					INSERT INTO ${SCHEMA}.seed VALUES (1, 11);
+					INSERT INTO ${SCHEMA}.later VALUES (2, 22);
 				`);
-				const definition = schema({
-					audit: { id },
-					seed: { id },
-					written: { result: id },
-					seen: { result: id },
-				});
-				const orm = createOrm({ schema: definition, adapter: compileOnly() });
-				const reader = orm
-					.select('written')
-					.columns(['result'])
+				const cols = { id, valueKey: id };
+				const definition = schema({ seed: cols, later: cols });
+				const issuer = createOrm({
+					schema: definition,
+					adapter: compileOnly(),
+				}).withSchema(SCHEMA);
+				const scalar = issuer
+					.select('later')
+					.columns(['valueKey'])
+					.limit(1)
+					.asExpr('copy');
+				const parent = issuer
+					.select('seed')
+					.columns([scalar])
 					.asExpr('read').intent;
-				if (reader.kind !== 'subquery')
-					throw new Error('Expected the issued read.');
+				const later = issuer
+					.select('seed')
+					.columns([exprRef('valueKey').as('valueKey')])
+					.asExpr('read').intent;
+				if (parent.kind !== 'subquery' || later.kind !== 'subquery')
+					throw new Error('Expected the issued reads.');
 				const read = (from: string, field: string): QueryIntent => ({
 					type: 'select',
 					from,
 					select: { type: 'fields', fields: [field] },
 				});
-				const compiled = adapter.compile(
-					{
-						bindings: new Map([
-							['seen', reader.query],
-							['written', read('audit', 'id')],
-						]),
-						mutationBindings: new Map([
-							[
-								'written',
-								{
-									type: 'insert',
-									table: 'audit',
-									values: [{ id: 8 }],
-									returning: ['result'],
-									returningItems: [{ source: 'id', output: 'result' }],
-								},
-							],
-						]),
-						cteQuery: {
+				for (const first of [parent.query, { ...parent.query }]) {
+					const compiled = adapter.compileCteQuery(
+						{
 							kind: 'cteQuery',
 							ctes: [
+								{ kind: 'simpleCte', name: 'early', query: first },
+								{ kind: 'simpleCte', name: 'later', query: later.query },
 								{
 									kind: 'rawCte',
 									name: 'walk',
@@ -1518,18 +1585,321 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 									unionAll: false,
 								},
 							],
-							query: read('seen', 'result'),
+							query: read('early', 'copy'),
 						},
-					},
-					{ model: definition.model },
-				);
-				expect(compiled.sql).toBe(
-					'WITH RECURSIVE seen AS (SELECT written.result FROM written), written AS (INSERT INTO audit (id) VALUES ($1) RETURNING audit.id AS result), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk) SELECT seen.result FROM seen',
-				);
-				expect(compiled.parameters).toStrictEqual([8]);
-				expect(await adapter.execute(compiled)).toStrictEqual([{ result: 8 }]);
+						{ model: definition.model, schemaName: SCHEMA },
+					);
+					expect(compiled.sql).toBe(
+						'WITH RECURSIVE early AS (SELECT (SELECT later."valueKey" FROM later LIMIT 1) AS copy FROM one_ast_composition_e2e.seed), later AS (SELECT value_key AS "valueKey" FROM one_ast_composition_e2e.seed), walk AS (SELECT seed.id FROM one_ast_composition_e2e.seed UNION SELECT walk.id FROM walk) SELECT early.copy FROM early',
+					);
+					expect(compiled.parameters).toStrictEqual([]);
+					expect(await adapter.execute(compiled)).toStrictEqual([{ copy: 11 }]);
+				}
 			});
 		});
+
+		it.each([
+			{ layout: 'simple', params: [], rows: [{ valueKey: 11 }] },
+			{ layout: 'anchor', params: [], rows: [{ valueKey: 11 }] },
+			{ layout: 'step', params: [], rows: [{ valueKey: 1 }, { valueKey: 11 }] },
+			{ layout: 'positional producer', params: [-1], rows: [{ valueKey: 11 }] },
+			{
+				layout: 'unnest producer',
+				params: [[11]],
+				rows: [{ valueKey: 11, rowIndex: '0' }],
+			},
+			{
+				layout: 'aggregate alias (#1467)',
+				params: [],
+				rows: [{ valueKey: '1' }],
+			},
+			{
+				layout: 'retained duplicate alias (#1467)',
+				params: [],
+				rows: [{ valueKey: 11 }],
+			},
+		] as const)(
+			'uses the explicit SQL spelling in the forward $layout CTE layout',
+			async ({ layout, params, rows }) => {
+				await withBorrowed(async (client, adapter) => {
+					await client.query(`
+					CREATE TABLE ${SCHEMA}.seed (id int4, value_key int4);
+					CREATE TABLE ${SCHEMA}.later (id int4, value_key int4);
+					INSERT INTO ${SCHEMA}.seed VALUES (1, 11);
+					INSERT INTO ${SCHEMA}.later VALUES (2, 22);
+				`);
+					const fields = { id, valueKey: id, rowIndex: id };
+					const definition = schema({
+						seed: fields,
+						later: fields,
+						walk: fields,
+					});
+					const issuer = createOrm({
+						schema: definition,
+						adapter: compileOnly(),
+					}).withSchema(SCHEMA);
+					const issued = (
+						builder: ReturnType<typeof issuer.select>,
+					): QueryIntent => {
+						const body = builder.asExpr('read').intent;
+						if (body.kind !== 'subquery')
+							throw new Error('Expected the issued read.');
+						return body.query;
+					};
+					const read = (from: string, fields: string[]): QueryIntent => ({
+						type: 'select',
+						from,
+						select: { type: 'fields', fields },
+					});
+					const keys =
+						layout === 'unnest producer'
+							? ['valueKey', 'rowIndex']
+							: ['valueKey'];
+					const reader = issued(issuer.select('later').columns(keys));
+					const seed = issuer.select('seed');
+					const aliased = issued(
+						seed.columns([exprRef('valueKey').as('valueKey')]),
+					);
+					const simple = (name: string, query: QueryIntent) => ({
+						kind: 'simpleCte' as const,
+						name,
+						query,
+					});
+					const walk = {
+						kind: 'rawCte' as const,
+						name: 'walk',
+						base: read('seed', ['id']),
+						step: read('walk', ['id']),
+						unionAll: false,
+					};
+					const options = { model: definition.model, schemaName: SCHEMA };
+					const compile = (producer: QueryIntent) => {
+						const later = simple('later', producer);
+						return adapter.compileCteQuery(
+							{
+								kind: 'cteQuery',
+								ctes: [simple('early', reader), later, walk],
+								query: read('early', keys),
+							},
+							options,
+						);
+					};
+					let ctes: CteQueryIntent['ctes'];
+					let outer = read('early', keys);
+					let expectedSql: string;
+					const tail =
+						'walk AS (SELECT seed.id FROM one_ast_composition_e2e.seed UNION SELECT walk.id FROM walk) SELECT early."valueKey" FROM early';
+					switch (layout) {
+						case 'anchor':
+						case 'step': {
+							const anchor = layout === 'anchor';
+							ctes = [
+								{
+									...walk,
+									base: anchor
+										? reader
+										: issued(seed.columns([exprRef('id').as('valueKey')])),
+									step: anchor
+										? issued(issuer.select('walk').columns(keys))
+										: reader,
+								},
+								simple('later', aliased),
+							];
+							outer = {
+								...read('walk', keys),
+								orderBy: [{ field: 'valueKey', direction: 'asc' }],
+							};
+							const arms = anchor
+								? 'SELECT later."valueKey" FROM later UNION SELECT walk."valueKey" FROM walk'
+								: 'SELECT id AS "valueKey" FROM one_ast_composition_e2e.seed UNION SELECT later."valueKey" FROM later';
+							expectedSql =
+								'WITH RECURSIVE walk AS (' +
+								arms +
+								'), later AS (SELECT value_key AS "valueKey" FROM one_ast_composition_e2e.seed) SELECT walk."valueKey" FROM walk ORDER BY walk."valueKey" ASC';
+							break;
+						}
+						case 'positional producer':
+							ctes = [
+								simple('early', reader),
+								{
+									...walk,
+									name: 'later',
+									base: aliased,
+									step: issued(
+										seed
+											.where(eq('id', -1))
+											.columns([exprRef('valueKey').as('otherKey')]),
+									),
+								},
+							];
+							expectedSql =
+								'WITH RECURSIVE early AS (SELECT later."valueKey" FROM later), later AS (SELECT value_key AS "valueKey" FROM one_ast_composition_e2e.seed UNION SELECT value_key AS "otherKey" FROM one_ast_composition_e2e.seed WHERE seed.id = $1) SELECT early."valueKey" FROM early';
+							break;
+						case 'unnest producer':
+							ctes = [
+								simple('early', reader),
+								{
+									kind: 'unnestCte',
+									name: 'later',
+									columns: { valueKey: [11] },
+									types: { valueKey: 'int4' },
+									indexColumn: 'rowIndex',
+								},
+								walk,
+							];
+							expectedSql =
+								'WITH RECURSIVE early AS (SELECT later."valueKey", later."rowIndex" FROM later), later AS (SELECT t."valueKey" AS "valueKey", t.ordinality - 1 AS "rowIndex" FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS "valueKey", pg_catalog.generate_series(CAST(1 AS bigint), GREATEST(pg_catalog.cardinality(CAST($1 AS int4[])))) AS ordinality) AS t), walk AS (SELECT seed.id FROM one_ast_composition_e2e.seed UNION SELECT walk.id FROM walk) SELECT early."valueKey", early."rowIndex" FROM early';
+							break;
+						default: {
+							const aggregate = layout === 'aggregate alias (#1467)';
+							const duplicates = layout === 'retained duplicate alias (#1467)';
+							if (!aggregate) {
+								const unknown = duplicates
+									? issued(
+											seed.columns(['valueKey', col('valueKey', 'valueKey')]),
+										)
+									: issued(seed.columns([exprRef('valueKey')]));
+								const sent = vi.spyOn(client, 'query');
+								try {
+									expect(() => compile(unknown)).toThrow(
+										"The emitted name of recursive binding 'later.valueKey' is unavailable",
+									);
+									expect(sent).not.toHaveBeenCalled();
+								} finally {
+									sent.mockRestore();
+								}
+							}
+							const producer = aggregate
+								? issued(seed.count({ as: 'valueKey' }))
+								: duplicates
+									? issued(
+											seed.columns([col('valueKey', 'valueKey'), 'valueKey']),
+										)
+									: aliased;
+							ctes = [simple('early', reader), simple('later', producer), walk];
+							const output = aggregate
+								? 'count(*)'
+								: duplicates
+									? 'seed.value_key'
+									: 'value_key';
+							expectedSql =
+								'WITH RECURSIVE early AS (SELECT later."valueKey" FROM later), later AS (SELECT ' +
+								output +
+								' AS "valueKey" FROM one_ast_composition_e2e.seed), ' +
+								tail;
+						}
+					}
+					const compiled = adapter.compileCteQuery(
+						{ kind: 'cteQuery', ctes, query: outer },
+						options,
+					);
+					expect(compiled.sql).toBe(expectedSql);
+					expect(compiled.parameters).toStrictEqual(params);
+					expect(await adapter.execute(compiled)).toStrictEqual(rows);
+				});
+			},
+		);
+
+		it.each([
+			{
+				producer: 'RETURNING (#1465)',
+				sql: 'WITH RECURSIVE seen AS (SELECT written."valueKey" FROM written), written AS (INSERT INTO audit (id) VALUES ($1) RETURNING audit.id AS "valueKey"), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk) SELECT seen."valueKey" FROM seen',
+			},
+			{
+				producer: 'materialized',
+				sql: 'WITH RECURSIVE seen AS (SELECT written."valueKey" FROM written), written("valueKey") AS (SELECT NULL::integer AS "valueKey" WHERE false UNION ALL VALUES (CAST($1 AS integer))), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk) SELECT seen."valueKey" FROM seen',
+			},
+		] as const)(
+			'reads an explicit alias from a later $producer binding',
+			async ({ producer, sql }) => {
+				await withBorrowed(async (client, adapter) => {
+					await client.query(`
+					CREATE TEMP TABLE seed (id int4) ON COMMIT DROP;
+					CREATE TEMP TABLE audit (id int4 PRIMARY KEY) ON COMMIT DROP;
+				`);
+					const definition = schema({
+						audit: { id },
+						seed: { id },
+						written: { valueKey: id },
+						seen: { valueKey: id },
+					});
+					const orm = createOrm({ schema: definition, adapter: compileOnly() });
+					const reader = orm
+						.select('written')
+						.columns(['valueKey'])
+						.asExpr('read').intent;
+					if (reader.kind !== 'subquery')
+						throw new Error('Expected the issued read.');
+					const read = (from: string, field: string): QueryIntent => ({
+						type: 'select',
+						from,
+						select: { type: 'fields', fields: [field] },
+					});
+					const bindings = new Map([['seen', reader.query]]);
+					const source: CompiledNqlQuery =
+						producer === 'materialized'
+							? {
+									runtimeBindings: new Map([
+										[
+											'written',
+											{
+												columns: ['valueKey'],
+												rows: [{ valueKey: 8 }],
+												columnTypes: {
+													valueKey: {
+														kind: 'column',
+														type: 'integer',
+														originalDbType: 'integer',
+													},
+												},
+											},
+										],
+									]),
+								}
+							: {
+									mutationBindings: new Map([
+										[
+											'written',
+											{
+												type: 'insert',
+												table: 'audit',
+												values: [{ id: 8 }],
+												returning: ['valueKey'],
+												returningItems: [{ source: 'id', output: 'valueKey' }],
+											},
+										],
+									]),
+								};
+					if (producer !== 'materialized')
+						bindings.set('written', read('audit', 'id'));
+					const compiled = adapter.compile(
+						{
+							...source,
+							bindings,
+							cteQuery: {
+								kind: 'cteQuery',
+								ctes: [
+									{
+										kind: 'rawCte',
+										name: 'walk',
+										base: read('seed', 'id'),
+										step: read('walk', 'id'),
+										unionAll: false,
+									},
+								],
+								query: read('seen', 'valueKey'),
+							},
+						},
+						{ model: definition.model },
+					);
+					expect(compiled.sql).toBe(sql);
+					expect(compiled.parameters).toStrictEqual([8]);
+					expect(await adapter.execute(compiled)).toStrictEqual([
+						{ valueKey: 8 },
+					]);
+				});
+			},
+		);
 
 		it.each(['insert_from', 'upsert_from'] as const)(
 			'keeps main’s recursive %s array guard (#1453)',
@@ -1638,8 +2008,17 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 						}
 						const compiled = compile(later.query);
 						expect(compiled.parameters).toStrictEqual([['blue', null]]);
-						expect(compiled.sql).toContain(
-							arrayNullGuard('$1', 'text[]', 'comparison'),
+						const guard = arrayNullGuard('$1', 'text[]', 'comparison');
+						const conflict =
+							operation === 'upsert_from'
+								? ' ON CONFLICT (id) DO UPDATE SET tags = excluded.tags'
+								: '';
+						const write = `written AS (INSERT INTO array_audit (id, tags) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.tags AS tags FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.tags = ${guard}${conflict} RETURNING array_audit.id AS id)`;
+						const source =
+							'__dbsp_write_source_1 AS (SELECT id AS id, tags AS tags FROM array_seed)';
+						const ctes = forward ? [write, source] : [source, write];
+						expect(compiled.sql).toBe(
+							`WITH RECURSIVE ${ctes.join(', ')}, walk AS (SELECT array_seed.id FROM array_seed UNION SELECT walk.id FROM walk) SELECT written.id FROM written`,
 						);
 						await client.query('SET LOCAL array_nulls = off');
 						await expect(adapter.execute(compiled)).rejects.toMatchObject({
@@ -1741,6 +2120,21 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 							params: [2],
 						},
 						{
+							binding: 'bridge',
+							early: false,
+							recursive: true,
+							finalSource: true,
+							badProjection: true,
+							rows: [{ id: 2, title: 'local two' }],
+							params: [2],
+						},
+						{
+							binding: undefined,
+							early: false,
+							recursive: true,
+							badProjection: true,
+						},
+						{
 							binding: undefined,
 							early: false,
 							recursive: false,
@@ -1800,6 +2194,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 						incompatible,
 						filterId,
 						finalSource,
+						badProjection,
 					} of modes) {
 						await client.query('DELETE FROM scope_audit');
 						if (operation === 'upsert_from')
@@ -1817,7 +2212,9 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 						});
 						const scoped =
 							scopeName === undefined ? issuer : issuer.withSchema(scopeName);
-						const builder = scoped.select('eligibleItems').columns(cols);
+						const builder = scoped
+							.select('eligibleItems')
+							.columns(badProjection ? ['id', 'missingTitle'] : cols);
 						const source = (
 							optOut ? builder.withoutDefaultFilters() : builder
 						).asExpr('read');
@@ -1933,6 +2330,10 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 								.toThrow(
 									'the issued builder schema scope must match the statement schema scope',
 								);
+							continue;
+						}
+						if (badProjection && binding === undefined) {
+							expect.soft(compile).toThrow(/missingTitle/);
 							continue;
 						}
 						const compiled = compile();

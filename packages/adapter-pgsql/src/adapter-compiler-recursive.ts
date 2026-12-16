@@ -40,6 +40,7 @@ import type { Node, SelectStmt } from '@pgsql/types';
 import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
 import {
 	compileSelectEnvelope,
+	deduplicateRootProjection,
 	nestedSelectCompiler,
 } from './adapter-compiler-select.js';
 import {
@@ -136,9 +137,14 @@ function withBindingProjectionScope(
 export function explicitSelectNames(
 	query: QueryIntent | undefined,
 ): ReadonlySet<string> {
-	if (query?.select?.type !== 'expressions') return new Set();
+	const select = deduplicateRootProjection(query)?.select;
+	if (select?.type === 'aggregate')
+		return new Set(
+			select.aggregates.flatMap(({ as }) => (as === undefined ? [] : [as])),
+		);
+	if (select?.type !== 'expressions') return new Set();
 	return new Set(
-		query.select.columns.flatMap((column) => {
+		select.columns.flatMap((column) => {
 			const alias =
 				column.kind === 'columnAlias'
 					? column.alias
@@ -966,12 +972,8 @@ export function compileCteQueryEnvelope<T = unknown>(
 		deps.bindingNames,
 		cteProjectionByName,
 	);
-	const bodyScope = (name: string, query: QueryIntent): AdapterCompilerDeps => {
-		if (
-			pendingNames === undefined ||
-			getRelationalReadPolicy(query) === undefined
-		)
-			return visibleCteDeps;
+	const bodyScope = (name: string): AdapterCompilerDeps => {
+		if (pendingNames === undefined) return visibleCteDeps;
 		const names = new Set(visibleCteDeps.bindingNames);
 		for (const cteName of pendingNames.keys()) {
 			if (cteName !== name) names.add(cteName);
@@ -1009,16 +1011,16 @@ export function compileCteQueryEnvelope<T = unknown>(
 			);
 		} else if (cte.kind === 'rawCte') {
 			// Raw WITH RECURSIVE CTE: base UNION [ALL] step as one tree
-			const stepDeps = bodyScope(cte.name, cte.step);
+			const bodyDeps = bodyScope(cte.name);
 			const rawCteStepDeps = withBindingProjectionScope(
-				stepDeps,
-				withBindingName(stepDeps.bindingNames, queryLocal(cte.name)),
+				bodyDeps,
+				withBindingName(bodyDeps.bindingNames, queryLocal(cte.name)),
 				cteProjectionByName,
 				pendingNames,
 			);
 			const rawCte = buildRawCte(
 				cte,
-				bodyScope(cte.name, cte.base),
+				bodyDeps,
 				rawCteStepDeps,
 				options,
 				cteProjectionByName,
@@ -1036,7 +1038,7 @@ export function compileCteQueryEnvelope<T = unknown>(
 			const innerCompiled = compileQueryEnvelope(
 				innerCte.query,
 				options,
-				bodyScope(cte.name, innerCte.query),
+				bodyScope(cte.name),
 				cteProjectionByName,
 				checkPlan,
 				cte.name,
