@@ -17,6 +17,7 @@ export interface PgIndexFact {
 	readonly oid: string;
 	readonly tableOid: string;
 	readonly definition: string;
+	readonly predicate: string | null;
 	readonly keyColumn: string | null;
 	readonly tablespace: string;
 	readonly automatic: boolean;
@@ -106,7 +107,7 @@ interface AutomaticIndexRequest {
 	readonly column: string;
 	readonly physicalStem: string;
 	readonly logicalStem: string;
-	readonly carried: string | undefined;
+	readonly carried: ReadonlySet<string> | undefined;
 }
 
 export interface PgAutomaticIndexOptions {
@@ -125,8 +126,17 @@ export function allocatePgAutomaticIndexes(
 ): readonly PgAutomaticIndex[] {
 	if (!options.enabled) return [];
 	const requests: AutomaticIndexRequest[] = [];
+	const logicalNames = new Map<string, Set<string>>();
 	for (const table of options.desired.values()) {
 		const authored = options.authored?.get(table.name) ?? table;
+		logicalNames.set(
+			table.name,
+			new Set(
+				authored.indexes.map(
+					(index) => index.name ?? stem(authored.name, index.columns.join('_')),
+				),
+			),
+		);
 		const seen = new Set<string>();
 		const carriedByColumn = new Map<string, Set<string>>();
 		for (const fk of table.foreignKeys) {
@@ -151,10 +161,7 @@ export function allocatePgAutomaticIndexes(
 					authored.name,
 					authored.foreignKeys[position]?.columns[0] ?? column,
 				),
-				carried:
-					carriedByColumn.get(column)?.size === 1
-						? carriedByColumn.get(column)?.values().next().value
-						: undefined,
+				carried: carriedByColumn.get(column),
 			});
 		}
 	}
@@ -185,24 +192,29 @@ export function allocatePgAutomaticIndexes(
 		}
 	}
 	const result = new Map<AutomaticIndexRequest, PgAutomaticIndex>();
+	function logicalNameFor(request: AutomaticIndexRequest, name: string) {
+		const ordinal =
+			nameOrdinal(request.physicalStem, name) ??
+			nameOrdinal(request.logicalStem, name);
+		return ordinal === undefined ? name : request.logicalStem + suffix(ordinal);
+	}
 	function claim(
 		request: AutomaticIndexRequest,
 		name: string,
 		retained: boolean,
 	) {
-		const { table, position, column, physicalStem, logicalStem } = request;
-		const ordinal =
-			nameOrdinal(physicalStem, name) ?? nameOrdinal(logicalStem, name);
+		const { table, position, column } = request;
+		const logicalName = logicalNameFor(request, name);
 		reserved.add(name);
 		occupied.add(name);
+		logicalNames.get(table.name)!.add(logicalName);
 		result.set(
 			request,
 			Object.freeze({
 				table: table.name,
 				column,
 				foreignKey: position,
-				logicalName:
-					ordinal === undefined ? name : logicalStem + suffix(ordinal),
+				logicalName,
 				index: Object.freeze({
 					name,
 					columns: Object.freeze([column]),
@@ -221,19 +233,24 @@ export function allocatePgAutomaticIndexes(
 			if (reserved.has(name)) return [];
 			const physical = nameOrdinal(physicalStem, name);
 			const legacy = nameOrdinal(logicalStem, name);
-			if (name === carried) return [{ name, priority: 0, ordinal: 0 }];
 			if (physical !== undefined)
 				return [{ name, priority: 1, ordinal: physical }];
 			if (legacy !== undefined) return [{ name, priority: 2, ordinal: legacy }];
-			return [];
+			return carried?.has(name) ? [{ name, priority: 3, ordinal: 0 }] : [];
 		});
+		const validCarried = candidates.filter(({ name }) => carried?.has(name));
+		if (validCarried.length === 1) {
+			claim(request, validCarried[0]!.name, true);
+			continue;
+		}
 		candidates.sort(
 			(left, right) =>
 				left.priority - right.priority ||
 				left.ordinal - right.ordinal ||
 				(left.name < right.name ? -1 : Number(left.name > right.name)),
 		);
-		if (candidates[0]) claim(request, candidates[0].name, true);
+		if (candidates[0] && candidates[0].priority !== 3)
+			claim(request, candidates[0].name, true);
 	}
 	const nextOrdinal = new Map<string, number>();
 	for (const request of requests) {
@@ -241,17 +258,30 @@ export function allocatePgAutomaticIndexes(
 		if (result.has(request) || !shouldEmitAutoFkIndex(table, column)) continue;
 		if (options.skipExistingCreates && options.observed?.has(table.name))
 			continue;
-		if (carried && !occupied.has(carried)) {
-			claim(request, carried, false);
+		const takenLogical = logicalNames.get(table.name)!;
+		const preferred =
+			carried?.size === 1 ? carried.values().next().value : undefined;
+		if (
+			preferred &&
+			!occupied.has(preferred) &&
+			!takenLogical.has(logicalNameFor(request, preferred))
+		) {
+			claim(request, preferred, false);
 			continue;
 		}
 		const reservationKey = spelledName(physicalStem, '');
-		let ordinal = nextOrdinal.get(reservationKey) ?? -1;
-		let candidate: string;
-		do candidate = spelledName(physicalStem, suffix(ordinal++));
-		while (occupied.has(candidate));
-		nextOrdinal.set(reservationKey, ordinal);
-		claim(request, candidate, false);
+		let next = nextOrdinal.get(reservationKey) ?? -1;
+		for (let ordinal = next; ; ordinal += 1) {
+			const candidate = spelledName(physicalStem, suffix(ordinal));
+			if (occupied.has(candidate)) {
+				if (ordinal === next) next += 1;
+				continue;
+			}
+			if (takenLogical.has(logicalNameFor(request, candidate))) continue;
+			nextOrdinal.set(reservationKey, ordinal === next ? next + 1 : next);
+			claim(request, candidate, false);
+			break;
+		}
 	}
 	return requests.flatMap((request) => result.get(request) ?? []);
 }

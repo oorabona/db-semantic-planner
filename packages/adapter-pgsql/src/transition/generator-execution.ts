@@ -1077,7 +1077,7 @@ export async function executeGeneratorPlan(input: {
 						[admittedOid],
 					);
 					const current = (
-						await readPgIndexInventory(session, schema)
+						await readPgIndexInventory(session, schema, admittedOid)
 					).indexes.get(address.name);
 					if (
 						held.rows[0]?.locked !== true ||

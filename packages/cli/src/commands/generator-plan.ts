@@ -10,7 +10,6 @@ import { randomUUID } from 'node:crypto';
 import {
 	assertDeclarableChangeKind,
 	classifyGeneratedMutation,
-	comparePgDatabaseSchema,
 	compareSchemata,
 	createPgAdapter,
 	createPgGeneratedManagedStep,
@@ -27,6 +26,7 @@ import {
 import {
 	addressForChange,
 	collectReferencedKeyRemovalConflicts,
+	comparePgDatabaseSchema,
 	comparePgDeclaredAdoptionSchema,
 	createPgDeclaredAdoptionStep,
 	generateMigrationSQL as generateMigrationSQLForPhysicalDiff,
@@ -572,8 +572,11 @@ export async function runGeneratorPlan(input: {
 	try {
 		const diff = await comparePgDatabaseSchema(
 			createPgAdapter(pool),
-			physical,
+			physical.model,
 			{
+				schema,
+				physicalIndexModel: physical,
+				respectIndexLedger: true,
 				// `apply --schema` owns one schema. Extensions are database-scoped,
 				// so an extension not declared by this schema must not become a
 				// schema-plan removal merely because it is installed in the database.
@@ -672,11 +675,11 @@ export async function runGeneratorPlan(input: {
 		};
 		if (input.routingPendingAdoption) {
 			const fresh = new Set(
-				executableDiff.changes.flatMap((change) =>
+				diff.changes.flatMap((change) =>
 					change.kind === 'create_table' ? [change.table] : [],
 				),
 			);
-			const incompatible = executableDiff.changes.find(
+			const incompatible = diff.changes.find(
 				(change) =>
 					change.kind === 'alter_enum_add_value' ||
 					change.kind === 'readdress_table' ||
@@ -689,7 +692,13 @@ export async function runGeneratorPlan(input: {
 								(change.meta?.index as { unique?: boolean })?.unique ===
 									true))),
 			);
-			if (incompatible) return refuseAdoptionCombination(incompatible.details);
+			if (incompatible) {
+				const operation =
+					incompatible.kind === 'alter_column_nullable'
+						? `${incompatible.details} (requires external-ddl-exclusion)`
+						: incompatible.details;
+				return refuseAdoptionCombination(operation);
+			}
 		}
 		// A blocking foreign-key state refuses the plan with its repair. A table under a reviewed replacement never
 		// carries one here: a diagnosed foreign key is declared, and its replacement was refused at planning.

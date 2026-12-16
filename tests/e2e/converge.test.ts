@@ -7664,6 +7664,23 @@ describe('convergePg', () => {
 				expect(
 					enabled.model.getTable('children')?.foreignKeys[0]?.autoIndexName,
 				).toBe('idx_children_parent_id');
+				const carried = createPgPhysicalModel({
+					mode: 'physical',
+					schema: target,
+					model: model([
+						parents,
+						{
+							...children,
+							foreignKeys: children.foreignKeys.map((fk) => ({
+								...fk,
+								autoIndexName: 'idx_children_parent_id_fk',
+							})),
+						},
+					]),
+				});
+				expect(generateDDL(carried)).toContain(
+					`CREATE INDEX "idx_children_parent_id_fk" ON "${target}"."children" ("parent_id");`,
+				);
 				const disabled = createPgPhysicalModel({
 					mode: 'physical',
 					model: enabled.model,
@@ -7695,6 +7712,182 @@ describe('convergePg', () => {
 						)
 					).rows,
 				).toEqual([{ key: 'parent_id' }]);
+			} finally {
+				await dropSchema(target);
+			}
+		});
+
+		it('A11 admits an existing FK source with a declared partial and then reports no drift', async () => {
+			const pool = await getTestPool();
+			const target = `${schema}_p01_partial_source`;
+			await createSchema(target);
+			try {
+				const indexed = {
+					...children,
+					indexes: [
+						{
+							name: 'child_partial',
+							columns: ['parent_id'],
+							where: 'parent_id > 0',
+						},
+					],
+				};
+				const declaration = model([parents, indexed]);
+				await convergePg(
+					pool,
+					model([parents, { ...indexed, foreignKeys: [] }]),
+					{
+						schema: target,
+						initialize: 'pristine',
+					},
+				);
+				await expect(
+					convergePg(pool, declaration, { schema: target }),
+				).resolves.toMatchObject({
+					kind: 'applied',
+					applied: expect.arrayContaining(['add_foreign_key']),
+				});
+				await expect(
+					pool.query(
+						`SELECT indexrelid::regclass::text AS name
+					 FROM pg_index WHERE indrelid = $1::regclass AND NOT indisprimary`,
+						[`${target}.children`],
+					),
+				).resolves.toMatchObject({
+					rows: [{ name: `${target}.child_partial` }],
+				});
+				await expect(
+					convergePg(pool, declaration, { schema: target, mode: 'check' }),
+				).resolves.toEqual({ kind: 'no-drift' });
+			} finally {
+				await dropSchema(target);
+			}
+		});
+
+		it('A11 keeps a missing lookup on a retained table out of startup convergence', async () => {
+			const pool = await getTestPool();
+			const target = `${schema}_p01_no_lookup`;
+			await createSchema(target);
+			try {
+				const declaration = model([parents, children]);
+				await convergePg(pool, declaration, {
+					schema: target,
+					initialize: 'pristine',
+				});
+				await pool.query(`DROP INDEX "${target}".idx_children_parent_id`);
+				await expect(
+					convergePg(pool, declaration, { schema: target, mode: 'check' }),
+				).resolves.toEqual({ kind: 'no-drift' });
+				for (const settings of [
+					{},
+					{ existingTableIndexes: 'build-in-transaction' } as const,
+				]) {
+					await expect(
+						convergePg(pool, declaration, { schema: target, ...settings }),
+					).resolves.toEqual({ kind: 'no-drift', applied: [] });
+				}
+				await expect(
+					pool.query('SELECT to_regclass($1)::oid::text AS lookup', [
+						`${target}.idx_children_parent_id`,
+					]),
+				).resolves.toMatchObject({ rows: [{ lookup: null }] });
+			} finally {
+				await dropSchema(target);
+			}
+		});
+
+		it('A10 adopts a lookup matching its actual key, even when its name suggests a different FK', async () => {
+			const pool = await getTestPool();
+			const target = `${schema}_p01_adopt_lookup`;
+			await createSchema(target);
+			try {
+				const declared = model([
+					parents,
+					{
+						...children,
+						columns: [
+							...children.columns,
+							{ name: 'alternate_id', type: 'integer', nullable: false },
+						],
+						foreignKeys: [
+							...children.foreignKeys,
+							{
+								columns: ['alternate_id'],
+								references: { table: 'parents', columns: ['id'] },
+							},
+						],
+					},
+				]);
+				const physical = createPgPhysicalModel({
+					mode: 'logical',
+					model: declared,
+					schema: target,
+					fkAutoIndex: false,
+				});
+				for (const statement of generateDDL(physical))
+					await pool.query(statement);
+				await pool.query(
+					`CREATE INDEX idx_children_parent_id ON "${target}".children (alternate_id)`,
+				);
+				const read = () =>
+					pool.query('SELECT to_regclass($1)::oid::text AS oid', [
+						`${target}.idx_children_parent_id`,
+					]);
+				const oid = (await read()).rows[0]!.oid;
+				await expect(
+					convergePg(pool, declared, {
+						schema: target,
+						initialize: 'adopt-existing',
+						fkAutoIndex: false,
+					}),
+				).resolves.toMatchObject({ kind: 'applied' });
+				await expect(read()).resolves.toMatchObject({ rows: [{ oid }] });
+				await expect(
+					pool.query(
+						`SELECT count(*)::int AS count FROM "${target}".dbsp_ledger_event WHERE address_kind = 'index'`,
+					),
+				).resolves.toMatchObject({ rows: [{ count: 0 }] });
+				for (const fkAutoIndex of [true, false]) {
+					await expect(
+						convergePg(pool, declared, { schema: target, fkAutoIndex }),
+					).resolves.toEqual({ kind: 'no-drift', applied: [] });
+				}
+			} finally {
+				await dropSchema(target);
+			}
+		});
+
+		it('V2 allocates around a relation outside the declaration-scoped view', async () => {
+			const pool = await getTestPool();
+			const target = `${schema}_p01_outside_names`;
+			await createSchema(target);
+			try {
+				const declaration = model([parents, children]);
+				await convergePg(pool, model([parents]), {
+					schema: target,
+					initialize: 'pristine',
+				});
+				await pool.query(
+					`CREATE VIEW "${target}".idx_children_parent_id AS SELECT 1`,
+				);
+				const prior = await pool.query(
+					'SELECT to_regclass($1)::oid::text AS oid',
+					[`${target}.idx_children_parent_id`],
+				);
+				await expect(
+					convergePg(pool, declaration, { schema: target }),
+				).resolves.toMatchObject({ kind: 'applied' });
+				await expect(
+					pool.query(
+						`SELECT to_regclass($1)::oid::text AS oid, to_regclass($2)::oid::text AS automatic`,
+						[
+							`${target}.idx_children_parent_id`,
+							`${target}.idx_children_parent_id_fk`,
+						],
+					),
+				).resolves.toMatchObject({
+					rows: [{ oid: prior.rows[0]!.oid, automatic: expect.any(String) }],
+				});
 			} finally {
 				await dropSchema(target);
 			}
@@ -7841,6 +8034,24 @@ describe('convergePg', () => {
 					).kind,
 				).toBe('no-drift');
 				const automatic = desired(false);
+				const withoutFlags = async (client: Parameters<typeof read>[0]) => {
+					const current = await read(client);
+					return model(
+						[...current.tables.values()].map((item) => ({
+							...item,
+							indexes: item.indexes.map(
+								({ valid: _valid, ready: _ready, ...index }) => index,
+							),
+						})),
+					);
+				};
+				expect(
+					(
+						await planPgTransitionRun(automatic, withoutFlags, pool, {
+							persist: false,
+						})
+					).kind,
+				).toBe('no-drift');
 				expect(
 					automatic.model.getTable('children')?.foreignKeys[0]?.autoIndexName,
 				).toBe('idx_children_parent_id');
@@ -7880,40 +8091,185 @@ describe('convergePg', () => {
 						)
 						.map(({ address }) => address.name),
 				).toEqual(['idx_children_parent_id_fk']);
+				expect(proven.plan.declarations?.declarations).toContainEqual(
+					expect.objectContaining({
+						address: expect.objectContaining({
+							kind: 'constraint',
+							name: 'fk_children_parent_id',
+						}),
+						fragment: expect.objectContaining({
+							autoIndexName: 'idx_children_parent_id_fk',
+						}),
+					}),
+				);
+				await pool.query(`
+					CREATE INDEX children_covering ON "${target}".children (parent_id, id);
+					DROP INDEX "${target}".idx_children_parent_id_fk;
+					CREATE INDEX idx_children_parent_id_fk ON "${target}".children (parent_id DESC);
+				`);
+				const after = withoutCompatibilityCarriers(
+					await createPgAdapter(pool).introspect({ schema: target }),
+				);
+				const covered = createPgPhysicalModel({
+					mode: 'physical',
+					schema: target,
+					model: model(
+						[...after.tables.values()].map((item) => ({
+							...item,
+							indexes: item.indexes.filter(
+								(index) => index.name !== 'idx_children_parent_id_fk',
+							),
+						})),
+					),
+				});
+				expect(covered.automaticIndexes).toEqual([]);
+				const mismatch = await planPgTransitionRun(covered, read, pool, {
+					persist: false,
+				});
+				expect(mismatch.kind).not.toBe('no-drift');
 			} finally {
 				await dropSchema(target);
 			}
 		});
 
-		it('A12 a historically authored full lookup still reaches index removal admission', async () => {
+		it('A14 projects one address across two accepted foreign keys on the same column', async () => {
 			const pool = await getTestPool();
-			const target = `${schema}_p01_authored`;
+			const target = `${schema}_p01_shared_lookup`;
 			await createSchema(target);
 			try {
-				const authored = {
-					...children,
-					indexes: [{ name: 'idx_children_parent_id', columns: ['parent_id'] }],
-				};
-				const name = `${target}.idx_children_parent_id`;
-				await expect(
-					convergePg(pool, model([parents, authored]), {
+				const shared = [
+					{ ...children.foreignKeys[0]!, name: 'fk_parent_a' },
+					{
+						columns: ['parent_id'],
+						name: 'fk_parent_b',
+						references: { table: 'parents_b', columns: ['id'] },
+					},
+				];
+				const snapshot = (foreignKeys: TableIR['foreignKeys']) =>
+					createPgPhysicalModel({
+						mode: 'physical',
 						schema: target,
-						initialize: 'pristine',
-					}),
-				).resolves.toMatchObject({ kind: 'applied' });
-				const read = () =>
-					pool.query('SELECT to_regclass($1)::oid::text AS oid', [name]);
-				await expect(read()).resolves.toMatchObject({
-					rows: [{ oid: expect.any(String) }],
-				});
+						model: model([
+							{ ...parents, primaryKeyName: 'pk_parents' },
+							{ ...parents, name: 'parents_b', primaryKeyName: 'pk_parents_b' },
+							{ ...children, primaryKeyName: 'pk_children', foreignKeys },
+						]),
+					});
+				const initial = snapshot(shared);
+				const carried = initial.model.getTable('children')!.foreignKeys;
+				expect(carried.map((fk) => fk.autoIndexName)).toEqual([
+					'idx_children_parent_id',
+					undefined,
+				]);
+				expect(
+					snapshot(carried).automaticIndexes.map(({ index }) => index.name),
+				).toEqual(['idx_children_parent_id']);
+				const afterFirst = snapshot(carried.slice(1));
+				expect(
+					afterFirst.model
+						.getTable('children')!
+						.foreignKeys.map((fk) => fk.autoIndexName),
+				).toEqual(['idx_children_parent_id']);
+				for (const statement of generateDDL(initial))
+					await pool.query(statement);
 				await expect(
-					convergePg(pool, model([parents, children]), { schema: target }),
-				).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
-				await expect(read()).resolves.toMatchObject({ rows: [{ oid: null }] });
+					pool.query(
+						`SELECT i.relname AS lookup FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid
+					 WHERE x.indrelid = $1::regclass AND NOT x.indisprimary`,
+						[`${target}.children`],
+					),
+				).resolves.toMatchObject({
+					rows: [{ lookup: 'idx_children_parent_id' }],
+				});
+				await pool.query(`
+					ALTER INDEX "${target}".idx_children_parent_id RENAME TO idx_children_parent_id_fk;
+					CREATE INDEX idx_children_parent_id ON "${target}".children (parent_id);
+				`);
+				const retained = await pool.query(
+					'SELECT to_regclass($1)::oid::text AS oid',
+					[`${target}.idx_children_parent_id_fk`],
+				);
+				const withOldCarrier = snapshot(
+					shared.map((fk, ordinal) => ({
+						...fk,
+						autoIndexName:
+							ordinal === 0
+								? 'idx_children_parent_id_fk'
+								: 'idx_children_parent_id_fk1',
+					})),
+				);
+				const compared = await comparePhysicalDatabaseSchema(
+					createPgAdapter(pool),
+					withOldCarrier,
+				);
+				expect(generateMigrationSQL(compared)).toEqual([
+					`DROP INDEX IF EXISTS "${target}"."idx_children_parent_id";`,
+				]);
+				await pool.query(generateMigrationSQL(compared)[0]!);
+				await expect(
+					pool.query('SELECT to_regclass($1)::oid::text AS oid', [
+						`${target}.idx_children_parent_id_fk`,
+					]),
+				).resolves.toMatchObject({ rows: [{ oid: retained.rows[0]!.oid }] });
 			} finally {
 				await dropSchema(target);
 			}
 		});
+
+		it.each([false, true])(
+			'A12 a historically authored full lookup still reaches index removal admission (recreated: %s)',
+			async (recreated) => {
+				const pool = await getTestPool();
+				const target = `${schema}_p01_authored`;
+				await createSchema(target);
+				try {
+					const authored = {
+						...children,
+						indexes: [
+							{ name: 'idx_children_parent_id', columns: ['parent_id'] },
+						],
+					};
+					const name = `${target}.idx_children_parent_id`;
+					await expect(
+						convergePg(pool, model([parents, authored]), {
+							schema: target,
+							initialize: 'pristine',
+						}),
+					).resolves.toMatchObject({ kind: 'applied' });
+					const read = () =>
+						pool.query('SELECT to_regclass($1)::oid::text AS oid', [name]);
+					const initial = (await read()).rows[0]!.oid;
+					await expect(read()).resolves.toMatchObject({
+						rows: [{ oid: expect.any(String) }],
+					});
+					if (recreated) {
+						await pool.query(
+							`REINDEX INDEX CONCURRENTLY "${target}".idx_children_parent_id`,
+						);
+						const newOid = (await read()).rows[0]!.oid;
+						expect(newOid).not.toBe(initial);
+						await expect(
+							convergePg(pool, model([parents, children]), { schema: target }),
+						).rejects.toMatchObject({
+							refusal: 'unmanaged-object',
+							detail: expect.stringContaining('stale'),
+						});
+						await expect(read()).resolves.toMatchObject({
+							rows: [{ oid: newOid }],
+						});
+						return;
+					}
+					await expect(
+						convergePg(pool, model([parents, children]), { schema: target }),
+					).resolves.toEqual({ kind: 'applied', applied: ['drop_index'] });
+					await expect(read()).resolves.toMatchObject({
+						rows: [{ oid: null }],
+					});
+				} finally {
+					await dropSchema(target);
+				}
+			},
+		);
 	});
 
 	it('plans no schema drift when introspection adds transport provenance', async () => {

@@ -13,6 +13,7 @@ import {
 import {
 	compareSchemata,
 	generateDDL,
+	generateDownSQL,
 	generateMigrationSQL,
 } from '@dbsp/adapter-pgsql/internal';
 import { ModelIRImpl, schema } from '@dbsp/core';
@@ -72,6 +73,7 @@ describe('PostgreSQL DDL generator restored guarantees', () => {
 				table_name: string;
 				index_name: string;
 				key: string;
+				second_key?: string;
 			}[],
 		) {
 			const target = `p01_ddl_${randomUUID().replaceAll('-', '')}`;
@@ -82,7 +84,8 @@ describe('PostgreSQL DDL generator restored guarantees', () => {
 				const { rows } = await pool.query(
 					`
 					SELECT t.relname AS table_name, c.relname AS index_name,
-					       pg_catalog.pg_get_indexdef(c.oid, 1, false) AS key
+					       pg_catalog.pg_get_indexdef(c.oid, 1, false) AS key,
+					       CASE WHEN i.indnkeyatts > 1 THEN pg_catalog.pg_get_indexdef(c.oid, 2, false) END AS second_key
 					FROM pg_catalog.pg_index i
 					JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
 					JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
@@ -92,7 +95,9 @@ describe('PostgreSQL DDL generator restored guarantees', () => {
 				`,
 					[target],
 				);
-				expect(rows).toEqual(expected);
+				expect(rows).toEqual(
+					expected.map((index) => ({ second_key: null, ...index })),
+				);
 			} finally {
 				await dropSchema(target);
 			}
@@ -130,6 +135,34 @@ describe('PostgreSQL DDL generator restored guarantees', () => {
 					{
 						table_name: 'children',
 						index_name: 'idx_children_parent_id_fk',
+						key: 'parent_id',
+					},
+					{
+						table_name: 'parents',
+						index_name: 'idx_children_parent_id',
+						key: 'id',
+					},
+				],
+			);
+			await checkIndexes(
+				(schemaName) => {
+					const diff = compareSchemata(desired, model(), {
+						schema: schemaName,
+					});
+					const options = { schemaName, fkAutoIndex: false };
+					const down = generateDownSQL(diff, options).filter((sql) =>
+						sql.startsWith('DROP INDEX'),
+					);
+					expect(down).toEqual([
+						`DROP INDEX IF EXISTS "${schemaName}"."idx_children_parent_id";`,
+						`DROP INDEX IF EXISTS "${schemaName}"."children_partial";`,
+					]);
+					return generateMigrationSQL(diff, options);
+				},
+				[
+					{
+						table_name: 'children',
+						index_name: 'children_partial',
 						key: 'parent_id',
 					},
 					{
@@ -198,6 +231,7 @@ describe('PostgreSQL DDL generator restored guarantees', () => {
 					table_name: owner,
 					index_name: 'idx_posts_user_id',
 					key: 'id',
+					...(owner === 'posts' ? { second_key: 'user_id' } : {}),
 				};
 				const automatic = {
 					table_name: 'posts',
@@ -217,6 +251,46 @@ describe('PostgreSQL DDL generator restored guarantees', () => {
 				);
 			},
 		);
+
+		it('keeps the physical and logical namespaces distinct after casing and truncation', async () => {
+			const name = 'customerOrderFulfillmentItemArchive';
+			const column = 'primaryParentEntity';
+			const authored =
+				'idx_customerOrderFulfillmentItemArchive_primaryParentEntity_fk';
+			const declaration = model(
+				table('parents'),
+				table(name, {
+					columns: [pk, intColumn(column)],
+					foreignKeys: [fk(column, 'parents')],
+					indexes: [{ name: authored, columns: ['id'], where: 'id > 0' }],
+				}),
+			);
+			await checkIndexes(
+				(schemaName) =>
+					generatePhysicalDDL(
+						createPgPhysicalModel({
+							mode: 'logical',
+							model: declaration,
+							schema: schemaName,
+							dbCasing: 'snake_case',
+						}),
+					),
+				[
+					{
+						table_name: 'customer_order_fulfillment_item_archive',
+						index_name:
+							'idx_customer_order_fulfillment_item_archive_primary_parent__fk1',
+						key: 'primary_parent_entity',
+					},
+					{
+						table_name: 'customer_order_fulfillment_item_archive',
+						index_name:
+							'idx_customer_order_fulfillment_item_archive_primary_parent_enti',
+						key: 'id',
+					},
+				],
+			);
+		});
 	});
 
 	it('executes permissive and restrictive policies with valid PostgreSQL clause ordering', async () => {

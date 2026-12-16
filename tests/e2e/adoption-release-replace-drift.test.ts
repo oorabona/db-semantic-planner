@@ -846,7 +846,9 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 
 		it.each([
 			'canonical lookup',
+			'canonical lookup only',
 			'external lookup',
+			'no lookup',
 			'changed after preflight',
 		] as const)(
 			'A16 admits explicit adoption before an independent table creation (%s)',
@@ -856,16 +858,21 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 					schemas: [target],
 				} = await fixture();
 				const namespace = quote(target!);
+				const adoptionOnly =
+					kind === 'canonical lookup only' || kind === 'no lookup';
 				const lookup =
-					kind === 'canonical lookup'
+					kind === 'canonical lookup' || adoptionOnly
 						? 'idx_orders_customer_id'
 						: 'by_customer';
 				await pool.query(`
 					CREATE TABLE ${namespace}.customers (id integer CONSTRAINT pk_customers PRIMARY KEY);
 					CREATE TABLE ${namespace}.orders (id integer CONSTRAINT pk_orders PRIMARY KEY,
 						customer_id integer NOT NULL CONSTRAINT fk_orders_customer_id REFERENCES ${namespace}.customers (id));
-					CREATE INDEX ${lookup} ON ${namespace}.orders(customer_id);
+					${kind === 'no lookup' ? '' : `CREATE INDEX ${lookup} ON ${namespace}.orders(customer_id);`}
 				`);
+				if (kind === 'external lookup') {
+					await adopt(address(target!, await database(), 'customers'));
+				}
 				const file = `${process.cwd()}/.unit13-${unique('adoption_sequence')}.mjs`;
 				schemaFiles.push(file);
 				await writeFile(
@@ -876,7 +883,7 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 					export default schema({
 						customers: { id },
 						orders: { id, customer_id: ref('customers', { nullable: false }) },
-						marker: { id },
+						${adoptionOnly ? '' : 'marker: { id },'}
 					}, { orders: { adopt: true } });
 				`,
 				);
@@ -888,7 +895,8 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 						)
 					).rows[0]!;
 				const starting = await read();
-				expect(starting.lookup).not.toBeNull();
+				if (kind === 'no lookup') expect(starting.lookup).toBeNull();
+				else expect(starting.lookup).not.toBeNull();
 				expect(starting.marker).toBeNull();
 				let reached = false;
 				reviewedRunObserver = async (point) => {
@@ -936,14 +944,53 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 						expect(applied.outcome).toBe('completed');
 						expect(await read()).toEqual({
 							lookup: starting.lookup,
-							marker: expect.any(String),
+							marker: adoptionOnly ? null : expect.any(String),
 						});
+						const persisted = applied.plan.plan as GeneratorDurablePlan;
+						expect(persisted.generator.changes).toContainEqual(
+							expect.objectContaining({
+								kind: 'adopt_table',
+								table: 'orders',
+								statements: [],
+							}),
+						);
+						expect(
+							persisted.generator.changes.filter(
+								({ kind }) => kind === 'create_table',
+							),
+						).toEqual(
+							adoptionOnly
+								? []
+								: [
+										expect.objectContaining({
+											table: 'marker',
+											statements: [
+												`CREATE TABLE ${namespace}."marker" (\n  "id" INTEGER NOT NULL,\n  CONSTRAINT "pk_marker" PRIMARY KEY ("id")\n);`,
+											],
+										}),
+									],
+						);
+						await expect(
+							pool.query('SELECT run_id FROM dbsp_meta.dbsp_transition_run'),
+						).resolves.toMatchObject({ rows: [{ run_id: applied.runId }] });
 						await expect(countAdoptions(pool, namespace)).resolves.toBe(1);
 						await expect(
 							pool.query(
 								`SELECT count(*)::int AS count FROM ${namespace}.dbsp_ledger_event WHERE address_kind = 'index'`,
 							),
 						).resolves.toMatchObject({ rows: [{ count: 0 }] });
+						if (kind === 'external lookup') {
+							const { default: declared } = await import(file);
+							for (const fkAutoIndex of [true, false]) {
+								await expect(
+									convergePg(pool, declared.model, {
+										schema: target!,
+										fkAutoIndex,
+									}),
+								).resolves.toMatchObject({ kind: 'no-drift' });
+								expect((await read()).lookup).toBe(starting.lookup);
+							}
+						}
 					}
 				} finally {
 					reviewedRunObserver = undefined;
@@ -951,73 +998,234 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			},
 		);
 
-		it('A10 recognizes a withdrawn authored canonical address from a CLI adoption in snake case', async () => {
-			const {
-				pool,
-				schemas: [target],
-			} = await fixture();
-			const namespace = quote(target!);
-			await pool.query(`
+		it.each(['named', 'unnamed'] as const)(
+			'A10 recognizes a withdrawn authored canonical address from a CLI adoption in snake case (%s)',
+			async (kind) => {
+				const {
+					pool,
+					schemas: [target],
+				} = await fixture();
+				const namespace = quote(target!);
+				await pool.query(`
 				CREATE TABLE ${namespace}.parents (id integer CONSTRAINT pk_parents PRIMARY KEY);
 				CREATE TABLE ${namespace}.orders (id integer CONSTRAINT pk_orders PRIMARY KEY,
 					parent_id integer NOT NULL CONSTRAINT fk_orders_parent_id REFERENCES ${namespace}.parents (id));
 				CREATE INDEX idx_orders_parent_id ON ${namespace}.orders (parent_id);
 			`);
-			const file = `${process.cwd()}/.unit13-${unique('adoption_casing')}.mjs`;
-			schemaFiles.push(file);
-			await writeFile(
-				file,
-				`
-				import { ref, schema } from '@dbsp/core';
+				const file = `${process.cwd()}/.unit13-${unique('adoption_casing')}.mjs`;
+				schemaFiles.push(file);
+				await writeFile(
+					file,
+					`
+				import { ModelIRImpl, ref, schema } from '@dbsp/core';
 				export const dbCasing = 'snake_case';
 				const id = { type: 'integer', primaryKey: true };
-				export default schema({
+				const declared = schema({
 					parents: { id },
 					orders: { id, parentId: ref('parents', { nullable: false }) },
 				}, {
 					parents: { adopt: true },
-					orders: { adopt: true, indexes: [{ name: 'idxOrdersParentId', columns: ['parentId'] }] },
+					orders: { adopt: true, indexes: [{ ${kind === 'named' ? "name: 'idxOrdersParentId'," : ''} columns: ['parentId'] }] },
 				});
+				const tables = [...declared.model.tables].map(([name, table]) => [
+					name,
+					name === 'orders' ? { ...table, indexes: table.indexes.map(({ name, ...index }) => index) } : table,
+				]);
+				export default ${kind === 'named' ? 'declared' : '{ ...declared, model: new ModelIRImpl(new Map(tables), new Map()) }'};
 			`,
-			);
-			await expect(
-				runNoArgumentApply(
-					{
-						db: process.env.DATABASE_URL!,
-						schemaFile: file,
-						schema: target!,
-						yes: true,
-					},
-					async () => true,
-					(runId, options) => runApply(runId, options, pool),
-				),
-			).resolves.toMatchObject({ outcome: 'completed' });
-			const id = { type: 'integer', primaryKey: true } as const;
-			const withdrawn = schema({
-				parents: { id },
-				orders: { id, parentId: ref('parents', { nullable: false }) },
-			});
-			await expect(
-				convergePg(pool, withdrawn.model, {
+				);
+				await expect(
+					runNoArgumentApply(
+						{
+							db: process.env.DATABASE_URL!,
+							schemaFile: file,
+							schema: target!,
+							yes: true,
+						},
+						async () => true,
+						(runId, options) => runApply(runId, options, pool),
+					),
+				).resolves.toMatchObject({ outcome: 'completed' });
+				const id = { type: 'integer', primaryKey: true } as const;
+				const withdrawn = schema({
+					parents: { id },
+					orders: { id, parentId: ref('parents', { nullable: false }) },
+				});
+				const withdrawnFile = `${process.cwd()}/.unit13-${unique('adoption_withdrawal')}.mjs`;
+				schemaFiles.push(withdrawnFile);
+				await writeFile(
+					withdrawnFile,
+					`
+				import { ref, schema } from '@dbsp/core';
+				export const dbCasing = 'snake_case';
+				const id = { type: 'integer', primaryKey: true };
+				export default schema({ parents: { id }, orders: { id, parentId: ref('parents', { nullable: false }) } });
+			`,
+				);
+				const preview = await runNoArgumentApply({
+					db: process.env.DATABASE_URL!,
+					schemaFile: withdrawnFile,
 					schema: target!,
-					dbCasing: 'snake_case',
-				}),
-			).resolves.toMatchObject({
-				kind: 'applied',
-				applied: ['adopt_index', 'drop_index'],
-			});
-			await expect(
-				pool.query('SELECT to_regclass($1)::oid::text AS oid', [
-					`${namespace}.idx_orders_parent_id`,
-				]),
-			).resolves.toMatchObject({ rows: [{ oid: null }] });
-		});
+					dryRun: true,
+				});
+				expect(
+					(preview.plan.plan as GeneratorDurablePlan).generator.changes,
+				).toContainEqual(
+					expect.objectContaining({
+						kind: 'drop_index',
+						table: 'orders',
+						statements: [
+							`DROP INDEX IF EXISTS ${namespace}."idx_orders_parent_id";`,
+						],
+					}),
+				);
+				if (kind === 'unnamed') {
+					await expect(
+						convergePg(pool, withdrawn.model, {
+							schema: target!,
+							dbCasing: 'snake_case',
+						}),
+					).rejects.toMatchObject({ refusal: 'unmanaged-object' });
+					await expect(
+						pool.query('SELECT to_regclass($1)::oid::text AS oid', [
+							`${namespace}.idx_orders_parent_id`,
+						]),
+					).resolves.toMatchObject({ rows: [{ oid: expect.any(String) }] });
+					return;
+				}
+				await expect(
+					convergePg(pool, withdrawn.model, {
+						schema: target!,
+						dbCasing: 'snake_case',
+					}),
+				).resolves.toMatchObject({
+					kind: 'applied',
+					applied: ['adopt_index', 'drop_index'],
+				});
+				await expect(
+					pool.query('SELECT to_regclass($1)::oid::text AS oid', [
+						`${namespace}.idx_orders_parent_id`,
+					]),
+				).resolves.toMatchObject({ rows: [{ oid: null }] });
+			},
+		);
+
+		it.each(['fresh table', 'retained table'] as const)(
+			'A12 and A4 preserve CLI creation bundles and lookup provenance (%s)',
+			async (kind) => {
+				const {
+					pool,
+					database: databaseId,
+					schemas: [target],
+				} = await fixture();
+				const schemaName = target!;
+				const namespace = quote(schemaName);
+				const names = {
+					parents: `${namespace}.parents`,
+					orders: `${namespace}.orders`,
+					index: `${namespace}.idx_orders_parent_id`,
+				};
+				const retained = kind === 'retained table';
+				await pool.query(
+					`CREATE TABLE ${names.parents} (id integer CONSTRAINT pk_parents PRIMARY KEY)`,
+				);
+				await adopt(address(schemaName, databaseId, 'parents'));
+				if (retained) {
+					await pool.query(
+						`CREATE TABLE ${names.orders} (id integer CONSTRAINT pk_orders PRIMARY KEY, parent_id integer NOT NULL)`,
+					);
+					await adopt(address(schemaName, databaseId, 'orders'));
+				}
+				const file = `${process.cwd()}/.unit13-${unique('index_bundle')}.mjs`;
+				schemaFiles.push(file);
+				await writeFile(
+					file,
+					`
+					import { ref, schema } from '@dbsp/core';
+					const id = { type: 'integer', primaryKey: true };
+					export default schema({ parents: { id }, orders: { id, parent_id: ref('parents', { nullable: false }) } });
+				`,
+				);
+				const input = {
+					db: process.env.DATABASE_URL!,
+					schema: schemaName,
+					schemaFile: file,
+					yes: true,
+				};
+				const before = await pool.query(
+					'SELECT to_regclass($1)::oid::text AS oid',
+					[names.orders],
+				);
+				const applied = await runNoArgumentApply(
+					input,
+					async () => true,
+					async (runId, options) => {
+						if (!retained)
+							await pool.query(`CREATE TABLE ${names.index} (marker integer)`);
+						return runApply(runId, options, pool);
+					},
+				);
+				const planned = applied.plan.plan as GeneratorDurablePlan;
+				const parent = address(schemaName, databaseId, 'orders');
+				const chain = () =>
+					readPgLedgerAddressChain(
+						pool,
+						{ scope: 'schema', schema: schemaName },
+						{ ...parent, kind: 'index', parent, name: 'idx_orders_parent_id' },
+					);
+				if (!retained) {
+					expect(
+						planned.generator.changes.find(
+							({ kind }) => kind === 'create_table',
+						)?.statements,
+					).toContain(
+						`CREATE INDEX "idx_orders_parent_id" ON ${namespace}."orders" ("parent_id");`,
+					);
+					expect(applied.outcome).toBe('execution-failed');
+					await expect(
+						pool.query('SELECT to_regclass($1)::oid::text AS oid', [
+							names.orders,
+						]),
+					).resolves.toMatchObject({ rows: [{ oid: null }] });
+					await expect(chain()).resolves.toMatchObject({ events: [] });
+					return;
+				}
+				expect(applied.outcome).toBe('completed');
+				const sibling = await chain();
+				expect(sibling.events).toContainEqual(
+					expect.objectContaining({
+						eventKind: 'intent',
+						declared: expect.objectContaining({
+							value: expect.objectContaining({
+								declaration: expect.objectContaining({
+									automaticForeignKeyIndex: true,
+								}),
+							}),
+						}),
+					}),
+				);
+				const oid = sibling.terminalMember?.catalogueIdentity?.value.oid;
+				expect(oid).toEqual(expect.any(String));
+				await expect(runNoArgumentApply(input)).resolves.toMatchObject({
+					plan: { proveKind: 'no-drift' },
+				});
+				await expect(
+					pool.query(
+						'SELECT to_regclass($1)::oid::text AS orders, to_regclass($2)::oid::text AS lookup',
+						[names.orders, names.index],
+					),
+				).resolves.toMatchObject({
+					rows: [{ orders: before.rows[0]!.oid, lookup: oid }],
+				});
+			},
+		);
 
 		it.each([
 			'online',
 			'online with a missing lookup',
 			'transactional',
 			'generator fallback',
+			'generator fallback on an adopted table',
 		] as const)(
 			'R5 refuses the %s combination before changing the journal, ledger or catalogue',
 			async (kind) => {
@@ -1031,6 +1239,7 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 					`${quote(namespace)}.${quote(name)}`;
 				const online =
 					kind === 'online' || kind === 'online with a missing lookup';
+				const generatorFallback = kind.startsWith('generator fallback');
 				await pool.query(`
 					CREATE TABLE ${qualified('parents')} (id integer CONSTRAINT pk_parents PRIMARY KEY, code integer);
 					CREATE TABLE ${qualified('external')} (id integer CONSTRAINT pk_external PRIMARY KEY
@@ -1064,6 +1273,9 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 								}
 							: {
 									...table,
+									...(kind === 'generator fallback on an adopted table'
+										? { adopt: true }
+										: {}),
 									columns: table.columns.map((column) =>
 										column.name === 'code'
 											? { ...column, nullable: false }
@@ -1071,7 +1283,7 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 									),
 								},
 				);
-				if (kind === 'generator fallback')
+				if (generatorFallback)
 					declarations.push({
 						name: 'marker',
 						primaryKey: 'id',
@@ -1091,9 +1303,14 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 					pool.query(
 						`
 					SELECT pg_catalog.to_regclass('dbsp_meta.dbsp_transition_run')::text AS journal,
+					       pg_catalog.to_regclass('dbsp_meta.dbsp_transition_run_plan')::text AS plan,
+					       pg_catalog.to_regclass('dbsp_meta.dbsp_transition_journal')::text AS events,
+					       pg_catalog.to_regclass('dbsp_meta.dbsp_transition_authorization')::text AS authorization,
 					       pg_catalog.to_regclass($1)::text AS lookup,
 					       pg_catalog.to_regclass($2)::text AS marker,
-					       a.attnotnull AS not_null
+					       a.attnotnull AS not_null,
+					       (SELECT count(*)::int FROM ${quote(namespace)}.dbsp_ledger_event
+					         WHERE address_kind = 'table' AND address_name = 'external') AS adoption_events
 					FROM pg_catalog.pg_attribute a
 					WHERE a.attrelid = $3::regclass AND a.attname = 'code'
 				`,
@@ -1104,7 +1321,16 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 						],
 					);
 				const untouched = [
-					{ journal: null, lookup: null, marker: null, not_null: false },
+					{
+						journal: null,
+						plan: null,
+						events: null,
+						authorization: null,
+						lookup: null,
+						marker: null,
+						not_null: false,
+						adoption_events: 0,
+					},
 				];
 				expect((await catalogue()).rows).toEqual(untouched);
 				const result = await runNoArgumentApply({
@@ -1112,8 +1338,8 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 					schemaFile: file,
 					schema: namespace,
 					yes: true,
-					...(kind === 'generator fallback'
-						? {}
+					...(generatorFallback
+						? { accept: ['operation-pack-semantics'] }
 						: {
 								accept: [
 									'operation-pack-semantics',
@@ -1122,6 +1348,11 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 								],
 							}),
 				});
+				if (generatorFallback) {
+					expect(result.plan.assessment.reasons[0]?.detail).toContain(
+						'requires external-ddl-exclusion',
+					);
+				}
 				expect(result).toMatchObject({
 					outcome: 'not-executable',
 					runId: null,

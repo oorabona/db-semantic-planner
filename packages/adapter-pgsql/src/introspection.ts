@@ -267,6 +267,7 @@ type RawIndexOccupant = {
 	table_name: string | null;
 	table_oid: string | null;
 	definition: string | null;
+	predicate: string | null;
 	key_column: string | null;
 	tablespace: string;
 	automatic: boolean;
@@ -279,11 +280,12 @@ type RawIndexCatalogueRow = (RawIndex | { index_name: null }) & {
 	namespace_occupant?: RawIndexOccupant | null;
 };
 
-const INDEX_INVENTORY_QUERY = `
+const indexInventoryQuery = (oneIndex = false) => `
 		WITH occupant AS (
 			SELECT c.relname AS name, c.oid::text AS oid, t.relname AS table_name,
 			       t.oid::text AS table_oid, pg_catalog.pg_get_indexdef(i.indexrelid) AS definition,
 			       a.attname AS key_column, ts.spcname AS tablespace,
+			       pg_catalog.pg_get_expr(i.indpred, i.indrelid, false) AS predicate,
 			       i.indisvalid AND i.indisready AND i.indislive
 			           AND am.amname = 'btree' AND i.indnkeyatts = 1 AND i.indnatts = 1
 			           AND i.indcollation[0] = a.attcollation AND i.indoption[0] = 0
@@ -330,8 +332,9 @@ const INDEX_INVENTORY_QUERY = `
 			LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = i.indkey[0]
 			LEFT JOIN pg_catalog.pg_opclass op ON op.oid = i.indclass[0]
 			WHERE n.nspname = $1
+			${oneIndex ? 'AND c.oid = $2::pg_catalog.oid' : ''}
 		)
-		SELECT name, oid, table_name, table_oid, definition, key_column, tablespace,
+		SELECT name, oid, table_name, table_oid, definition, predicate, key_column, tablespace,
 		       COALESCE(simple AND NOT indisunique AND indpred IS NULL
 		           AND reloptions IS NULL, false) AS automatic,
 		       COALESCE(simple AND relkind = 'i' AND NOT indisreplident
@@ -359,6 +362,7 @@ function buildIndexInventory(
 			oid: row.oid,
 			tableOid: row.table_oid,
 			definition: row.definition,
+			predicate: row.predicate,
 			keyColumn: row.key_column,
 			tablespace: row.tablespace,
 			automatic: row.automatic,
@@ -378,8 +382,12 @@ export async function readPgIndexInventory(
 		): Promise<{ readonly rows: readonly Record<string, unknown>[] }>;
 	},
 	schema: string,
+	indexOid?: string,
 ): Promise<PgIndexInventory> {
-	const read = await executor.query(INDEX_INVENTORY_QUERY, [schema]);
+	const read = await executor.query(
+		indexInventoryQuery(indexOid !== undefined),
+		indexOid === undefined ? [schema] : [schema, indexOid],
+	);
 	return buildIndexInventory(schema, read.rows as readonly RawIndexOccupant[]);
 }
 
@@ -725,7 +733,7 @@ async function queryAllCatalogs(
 			          ix.indpred, ix.indrelid, ix.indexprs, i.reloptions
 			 )
 			 SELECT described.*, pg_catalog.to_jsonb(namespace) AS namespace_occupant
-			 FROM (${INDEX_INVENTORY_QUERY}) namespace
+			 FROM (${indexInventoryQuery()}) namespace
 			 LEFT JOIN described ON described.index_oid = namespace.oid
 			 ORDER BY described.table_name, described.index_name`,
 				[schema],

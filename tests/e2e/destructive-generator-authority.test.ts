@@ -600,6 +600,72 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 	});
 
 	describe('P01 protected lookup removal', () => {
+		it('R3 leaves the approved old lookup intact if the CLI cannot create its replacement', async () => {
+			const { schema, database: databaseId } = await fixture();
+			const pool = await getTestPool();
+			const namespace = quote(schema);
+			const lookup = 'idx_children_parent_id';
+			const replacement = 'idx_children_parent_id_fk';
+			await pool.query(`
+				CREATE TABLE ${namespace}.parents (id integer CONSTRAINT pk_parents PRIMARY KEY);
+				CREATE TABLE ${namespace}.children (id integer CONSTRAINT pk_children PRIMARY KEY,
+					parent_id integer NOT NULL CONSTRAINT fk_children_parent_id REFERENCES ${namespace}.parents(id));
+				CREATE INDEX ${lookup} ON ${namespace}.children(parent_id) WHERE parent_id > 0;
+			`);
+			const parent = tableAddress(schema, databaseId, 'children');
+			const address = {
+				...parent,
+				kind: 'index' as const,
+				name: lookup,
+				parent,
+			};
+			await adopt(parent);
+			await adopt(address);
+			const read = () =>
+				pool.query('SELECT to_regclass($1)::oid::text AS oid', [
+					`${namespace}.${lookup}`,
+				]);
+			const oid = (await read()).rows[0]!.oid;
+			expect(oid).toEqual(expect.any(String));
+			const path = `${process.cwd()}/.unit11-${randomUUID()}.mjs`;
+			schemaFiles.push(path);
+			await writeFile(
+				path,
+				`
+				import { ref, schema } from '@dbsp/core';
+				const id = { type: 'integer', primaryKey: true };
+				export default schema({ parents: { id }, children: { id, parent_id: ref('parents', { nullable: false }) } });
+			`,
+			);
+			const applied = await runNoArgumentApply(
+				{ db: process.env.DATABASE_URL!, schemaFile: path, schema, yes: true },
+				async () => true,
+				async (runId, options) => {
+					await pool.query(
+						`CREATE TABLE ${namespace}.${replacement} (marker integer)`,
+					);
+					return runApply(
+						runId,
+						{
+							...options,
+							accept: [`destructive-plan-accepted:${options.planDigest}`],
+						},
+						pool,
+					);
+				},
+			);
+			const plan = applied.plan.plan as GeneratorDurablePlan;
+			expect(plan.generator.changes.map(({ kind }) => kind)).toEqual([
+				'create_index',
+				'drop_index',
+			]);
+			expect(applied.outcome).toBe('execution-failed');
+			await expect(read()).resolves.toMatchObject({ rows: [{ oid }] });
+			await expect(
+				readPgLedgerAddressChain(pool, { scope: 'schema', schema }, address),
+			).resolves.toMatchObject({ terminalMember: { eventKind: 'adopt' } });
+		});
+
 		it.each([false, true])(
 			'A15 verifies same-OID definition under lock (changed: %s)',
 			async (changed) => {
@@ -643,6 +709,14 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 							await expect(
 								contender.query(
 									`ALTER INDEX ${qualified('aaa_full')} SET (fillfactor = 70)`,
+								),
+							).rejects.toMatchObject({ code: '55P03' });
+							await contender.query(
+								"ROLLBACK; BEGIN; SET LOCAL lock_timeout = '100ms'",
+							);
+							await expect(
+								contender.query(
+									`ALTER TABLE ${qualified('children')} ADD COLUMN concurrent integer`,
 								),
 							).rejects.toMatchObject({ code: '55P03' });
 							contenderBlocked = true;

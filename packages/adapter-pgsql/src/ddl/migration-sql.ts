@@ -462,21 +462,19 @@ function isValidateConstraintSupported(
 export function indexReplacementPairs(
 	changes: readonly SchemaChange[],
 ): Map<SchemaChange, SchemaChange[]> {
-	const creates = changes.filter((change) => change.kind === 'create_index');
+	const keyOf = (table: string, index: IndexIR) =>
+		JSON.stringify([table, index.name, indexComparisonKey(index)]);
+	const creates = new Map<string, SchemaChange>();
+	for (const change of changes) {
+		const index = change.meta?.index as IndexIR | undefined;
+		if (change.kind === 'create_index' && index !== undefined)
+			creates.set(keyOf(change.table, index), change);
+	}
 	const pairs = new Map<SchemaChange, SchemaChange[]>();
 	for (const change of changes) {
 		const replacement = change.meta?.lookupReplacement as IndexIR | undefined;
 		if (change.kind !== 'drop_index' || !replacement) continue;
-		const key = indexComparisonKey(replacement);
-		const create = creates.find((item) => {
-			const index = item.meta?.index as IndexIR | undefined;
-			return (
-				item.table === change.table &&
-				index !== undefined &&
-				index.name === replacement.name &&
-				indexComparisonKey(index) === key
-			);
-		});
+		const create = creates.get(keyOf(change.table, replacement));
 		if (!create) continue;
 		const drops = pairs.get(create) ?? [];
 		drops.push(change);
@@ -499,7 +497,8 @@ function checkedIndexSchema(
 			fact.table !== change.table ||
 			fact.name !== index.name ||
 			!isManagedIndex(change.table, index) ||
-			(index.where !== undefined && !isEngineCanonicalIndex(index)))
+			(index.where !== undefined &&
+				(!isEngineCanonicalIndex(index) || index.where !== fact.predicate)))
 	)
 		throw new Error(
 			`Cannot remove index ${escapeDiagnosticText(name)}: its live definition and dependencies must prove that it can be restored`,
@@ -556,6 +555,22 @@ function changesAppliedByUp(
 		throw new Error(
 			`Cannot drop column ${escapeDiagnosticText(implicitRemoval.column!)} while replacing index ${escapeDiagnosticText(implicitRemoval.meta!.lookupDependentColumnRemoval as string)}; apply the index change first`,
 		);
+	const partition = supportedChanges.find(
+		(change) => change.meta?.unsafePartitionIndexCreation === true,
+	);
+	if (partition)
+		throw new Error(
+			`Cannot create automatic index on existing partitioned table ${escapeDiagnosticText(partition.table)}: it could attach a pre-existing partition index`,
+		);
+	const nameConflict = supportedChanges.find(
+		(change) => change.meta?.lookupReplacementNameConflict === true,
+	);
+	if (nameConflict) {
+		const index = nameConflict.meta!.index as IndexIR;
+		throw new Error(
+			`Cannot replace index ${escapeDiagnosticText(requiredPhysicalIndexName(index, nameConflict.table, options?.schemaName))} at its existing address while changing lookup coverage; apply the distinct lookup first`,
+		);
+	}
 	const conflict = supportedChanges.find(
 		(change) => change.meta?.indexNameInUse === true,
 	);
@@ -951,10 +966,6 @@ function upCreateIndex(
 	schemaName?: string,
 	context?: IndexCapabilityContext,
 ): string | undefined {
-	if (change.meta?.unsafePartitionIndexCreation === true)
-		throw new Error(
-			`Cannot create automatic index on existing partitioned table ${escapeDiagnosticText(change.table)}: it could attach a pre-existing partition index`,
-		);
 	const idx = change.meta?.index as IndexIR | undefined;
 	const spec = buildCreateIndexSpec(
 		change,

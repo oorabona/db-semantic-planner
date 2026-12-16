@@ -14,13 +14,13 @@ const generator = vi.hoisted(() => ({
 
 vi.mock('@dbsp/adapter-pgsql', async (importOriginal) => ({
 	...(await importOriginal<typeof import('@dbsp/adapter-pgsql')>()),
-	comparePgDatabaseSchema: generator.comparePgDatabaseSchema,
 	createPgAdapter: generator.createPgAdapter,
 	readPgCatalogueIdentity: generator.readPgCatalogueIdentity,
 }));
 
 vi.mock('@dbsp/adapter-pgsql/internal', async (importOriginal) => ({
 	...(await importOriginal<typeof import('@dbsp/adapter-pgsql/internal')>()),
+	comparePgDatabaseSchema: generator.comparePgDatabaseSchema,
 	comparePgDeclaredAdoptionSchema: generator.comparePgDeclaredAdoptionSchema,
 	generateMigrationSQL: generator.generateMigrationSQL,
 }));

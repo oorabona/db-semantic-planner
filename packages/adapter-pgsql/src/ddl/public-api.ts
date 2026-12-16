@@ -36,7 +36,11 @@ export interface CompareSchemataOptions
 export interface ComparePgDatabaseSchemaOptions
 	extends Omit<
 		InternalComparePgsqlDatabaseSchemaOptions,
-		'schema' | 'dbCasing' | 'declaredSequenceNames' | 'physicalIndexModel'
+		| 'schema'
+		| 'dbCasing'
+		| 'declaredSequenceNames'
+		| 'physicalIndexModel'
+		| 'respectIndexLedger'
 	> {}
 export interface MigrationSQLOptions
 	extends Omit<

@@ -176,7 +176,7 @@ export function resolvePgAutomaticIndexes(
 			)
 			.map((claim) => claim.physicalName),
 	);
-	for (const table of tables.values()) {
+	for (const table of [...tables.values(), ...database.tables.values()]) {
 		names.add(table.name);
 		if (table.primaryKey !== undefined)
 			names.add(table.primaryKeyName ?? pgPrimaryKeyName(table.name));
@@ -189,6 +189,8 @@ export function resolvePgAutomaticIndexes(
 			if (col.autoIncrement || col.identity)
 				names.add(makeObjectName(table.name, col.name, 'seq'));
 		}
+	}
+	for (const table of tables.values()) {
 		for (const index of table.indexes)
 			names.add(
 				index.name ??
@@ -877,17 +879,24 @@ export function recordedIndexSpellings(
 	tableName: string,
 	table: string,
 	index: IndexIR,
+	includeUnnamed = false,
 ): readonly (IndexIR & { readonly name: string })[] {
 	const indexName = index.name;
-	if (indexName === undefined || indexName.length === 0) return [];
+	if (indexName === '' || (indexName === undefined && !includeUnnamed))
+		return [];
 	const results: (IndexIR & { readonly name: string })[] = [];
 	for (const casing of ['preserve', 'snake_case', 'camelCase'] as const) {
 		const naming = getNamingPluginForDbCasing(casing);
 		const map = (value: string) => truncateIdentifier(naming.toDatabase(value));
 		if (map(tableName) !== table) continue;
-		const name = map(indexName);
+		const columns = index.columns.map(map);
+		const name = pgIndexName(
+			table,
+			columns,
+			indexName === undefined ? undefined : map(indexName),
+		);
 		results.push({
-			...physicalizeIndex(index, index.columns.map(map), name, new Map(), map),
+			...physicalizeIndex(index, columns, name, new Map(), map),
 			name,
 		});
 	}

@@ -240,6 +240,37 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			expect(await indexOid('idx_parent_id_seq_fk')).not.toBeNull();
 		});
 
+		it('reserves an implicit UNIQUE address supplied only by the previous pure snapshot', async () => {
+			const occupied = table('idx_children', [
+				column('parent_id', 'integer', { unique: true }),
+			]);
+			await execute([
+				`CREATE TABLE ${qualified('idx_children')} (parent_id integer NOT NULL UNIQUE);`,
+			]);
+			const child = table('children', [column('parent_id_key', 'integer')], {
+				foreignKeys: [
+					{
+						columns: ['parent_id_key'],
+						references: { table: 'parents', columns: ['id'] },
+					},
+				],
+			});
+			const before = model([occupied]);
+			const after = {
+				...model([parents, child]),
+				externalTables: new Set(['idx_children']),
+			};
+			const up = generateMigrationSQL(compareSchemata(after, before), {
+				schemaName: SCHEMA,
+			});
+			expect(up).toContain(
+				`CREATE INDEX "idx_children_parent_id_key_fk" ON ${qualified('children')} ("parent_id_key");`,
+			);
+			await execute(up);
+			expect(await indexOid('idx_children_parent_id_key')).not.toBeNull();
+			expect(await indexOid('idx_children_parent_id_key_fk')).not.toBeNull();
+		});
+
 		it('A1 drops only the surplus declared-shaped index and keeps the automatic OID (#1382)', async () => {
 			const physical = desired(childrenWithFk);
 			await execute(generatePhysicalDDL(physical));
@@ -247,6 +278,35 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			expect(original).not.toBeNull();
 			await execute([
 				`CREATE INDEX "aaa_full" ON ${qualified('children')} ("parent_id");`,
+			]);
+			const pool = await getTestPool();
+			const definition = () =>
+				pool.query(
+					`SELECT pg_get_indexdef(c.oid) AS definition, t.spcname AS tablespace
+				 FROM pg_class c JOIN pg_database d ON d.datname = current_database()
+				 JOIN pg_tablespace t ON t.oid = COALESCE(NULLIF(c.reltablespace, 0), d.dattablespace)
+				 WHERE c.oid = $1::regclass`,
+					[qualified('aaa_full')],
+				);
+			const expected = [
+				{
+					definition: `CREATE INDEX aaa_full ON ${SCHEMA}.children USING btree (parent_id)`,
+					tablespace: 'pg_default',
+				},
+			];
+			await expect(definition()).resolves.toMatchObject({ rows: expected });
+			const withTwin = desired({
+				...childrenWithFk,
+				indexes: [{ name: 'aaa_full', columns: ['parent_id'] }],
+			});
+			const withoutDrift = await comparePhysicalDatabase(adapter, withTwin);
+			expect(withoutDrift.changes).toEqual([]);
+			expect(withoutDrift.matches?.indexes).toEqual([
+				{
+					table: 'children',
+					declared: expect.objectContaining({ name: 'aaa_full' }),
+					live: expect.objectContaining({ name: 'aaa_full' }),
+				},
 			]);
 			const diff = await comparePhysicalDatabase(adapter, physical);
 			expect(diff.changes).toEqual([
@@ -270,6 +330,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			await execute(generatePhysicalDownSQL(diff));
 			expect(await indexOid('aaa_full')).not.toBeNull();
 			expect(await indexOid(lookupName)).toBe(original);
+			await expect(definition()).resolves.toMatchObject({ rows: expected });
 		});
 
 		it('A4 builds and reverses the lookup for an FK added to an existing table (#1238)', async () => {
@@ -288,6 +349,9 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			).toEqual([]);
 			const down = generatePhysicalDownSQL(diff);
 			expect(down).toContain(`DROP INDEX IF EXISTS ${qualified(lookupName)};`);
+			expect(
+				generatePhysicalDownSQL(diff, { includeDestructive: false }),
+			).not.toContain(`DROP INDEX IF EXISTS ${qualified(lookupName)};`);
 			await execute(down);
 			expect(await indexOid(lookupName)).toBeNull();
 			expect(
@@ -317,6 +381,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 				false,
 			);
 			const partialOid = await indexOid('children_partial');
+			expect(partialOid).not.toBeNull();
 			const diff = await comparePhysicalDatabase(adapter, physical);
 			const up = generatePhysicalMigrationSQL(diff);
 			expect(up).toEqual([`DROP INDEX IF EXISTS ${qualified('by_parent')};`]);
@@ -509,25 +574,25 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			await execute([
 				...generatePhysicalDDL(desired(childrenWithFk, false)),
 				`ALTER TABLE ${qualified('children')} ADD COLUMN hidden integer;`,
-				`CREATE INDEX by_parent ON ${qualified('children')} (parent_id) WHERE hidden IS NOT NULL;`,
+				`CREATE INDEX ${lookupName} ON ${qualified('children')} (parent_id) WHERE hidden IS NOT NULL;`,
 			]);
-			const before = await indexOid('by_parent');
+			const before = await indexOid(lookupName);
 			expect(before).not.toBeNull();
 			const diff = await comparePhysicalDatabase(
 				adapter,
 				desired(childrenWithFk),
 			);
 			expect(() => generatePhysicalMigrationSQL(diff)).toThrow(
-				'Cannot drop column hidden while replacing index by_parent',
+				`Cannot drop column hidden while replacing index ${lookupName}`,
 			);
 			expect(() => generatePhysicalDownSQL(diff)).toThrow(
-				'Cannot drop column hidden while replacing index by_parent',
+				`Cannot drop column hidden while replacing index ${lookupName}`,
 			);
 			await execute(
 				generatePhysicalMigrationSQL(diff, { includeDestructive: false }),
 			);
-			expect(await indexOid('by_parent')).toBe(before);
-			expect(await indexOid(lookupName)).not.toBeNull();
+			expect(await indexOid(lookupName)).toBe(before);
+			expect(await indexOid('idx_children_parent_id_fk')).not.toBeNull();
 		});
 
 		it('R3 rejects a same-address partial lookup as the automatic index', async () => {
@@ -548,6 +613,47 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			await execute(sql);
 			expect(await indexOid(lookupName)).toBe(oldOid);
 			expect(await indexOid('idx_children_parent_id_fk')).not.toBeNull();
+		});
+
+		it('R3 refuses an address reuse if its protected removal must follow a distinct lookup', async () => {
+			const index = {
+				name: lookupName,
+				columns: ['parent_id'],
+				where: 'parent_id > 0',
+			};
+			await execute(
+				generatePhysicalDDL(
+					desired({ ...childrenWithFk, indexes: [index] }, false),
+				),
+			);
+			const original = await indexOid(lookupName);
+			const diff = await comparePhysicalDatabase(
+				adapter,
+				desired({
+					...childrenWithFk,
+					indexes: [{ ...index, where: 'parent_id > 1' }],
+				}),
+			);
+			expect(() => generatePhysicalMigrationSQL(diff)).toThrow(
+				'apply the distinct lookup first',
+			);
+			expect(await indexOid(lookupName)).toBe(original);
+			expect(await indexOid('idx_children_parent_id_fk')).toBeNull();
+		});
+
+		it('preserves ordinary removal of an independent hash index on a foreign-key column', async () => {
+			const named = desired(childrenWithFk, false);
+			await execute([
+				...generatePhysicalDDL(named),
+				`CREATE INDEX hash_lookup ON ${qualified('children')} USING hash (parent_id);`,
+			]);
+			const diff = await comparePhysicalDatabase(adapter, named);
+			const statements = generatePhysicalMigrationSQL(diff);
+			expect(statements).toEqual([
+				`DROP INDEX IF EXISTS ${qualified('hash_lookup')};`,
+			]);
+			await execute(statements);
+			expect(await indexOid('hash_lookup')).toBeNull();
 		});
 
 		it.each(['descending', 'replica identity'] as const)(
@@ -595,77 +701,268 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			},
 		);
 
-		it('R6 preserves lookup coverage when either half of a replacement fails', async () => {
-			await execute(
-				generatePhysicalDDL(
-					desired({
-						...childrenWithFk,
-						indexes: [{ name: 'by_parent', columns: ['parent_id'] }],
+		it('R4 keeps a pure snapshot diagnostic available without granting destructive SQL', () => {
+			const previous = model([
+				parents,
+				{
+					...childrenWithFk,
+					indexes: [{ name: 'by_parent', columns: ['parent_id'] }],
+				},
+			]);
+			const diff = compareSchemata(model([parents, childrenWithFk]), previous);
+			expect(diff.changes).toContainEqual(
+				expect.objectContaining({
+					kind: 'drop_index',
+					table: 'children',
+					destructive: true,
+					meta: expect.objectContaining({
+						index: expect.objectContaining({ name: 'by_parent' }),
 					}),
-				),
+				}),
 			);
-			const diff = await changes(model([parents, childrenWithFk]));
-			const original = await indexOid('by_parent');
-			expect(original).not.toBeNull();
-			expect(generateMigrationSQL(diff, { fkAutoIndex: false })).toEqual([]);
-			expect(() =>
-				generateMigrationSQL(diff, { schemaName: 'other_namespace' }),
-			).toThrow('different from its observation');
-			const up = generateMigrationSQL(diff);
-			const down = generateDownSQL(diff);
-			expect(up).toHaveLength(1);
-			expect(down).toHaveLength(1);
+			expect(() => generateMigrationSQL(diff)).toThrow(
+				'Cannot remove index by_parent',
+			);
+			expect(generateMigrationSQL(diff, { includeDestructive: false })).toEqual(
+				['CREATE INDEX "idx_children_parent_id" ON "children" ("parent_id");'],
+			);
+		});
+
+		it.each(['parent', 'attached'] as const)(
+			'R4 withholds destructive removal of a %s partition lookup',
+			async (kind) => {
+				await execute([
+					`CREATE TABLE ${qualified('parents')} (id integer PRIMARY KEY);`,
+					`CREATE TABLE ${qualified('children')} (id integer, parent_id integer REFERENCES ${qualified('parents')}(id)) PARTITION BY RANGE (id);`,
+					`CREATE TABLE ${qualified('children_first')} PARTITION OF ${qualified('children')} FOR VALUES FROM (0) TO (100);`,
+					`ALTER TABLE ${qualified('children_first')} ADD CONSTRAINT local_parent_id FOREIGN KEY (parent_id) REFERENCES ${qualified('parents')}(id);`,
+					`CREATE INDEX by_parent ON ${qualified('children')} (parent_id);`,
+				]);
+				const name =
+					kind === 'parent' ? 'by_parent' : 'children_first_parent_id_idx';
+				const owner = kind === 'parent' ? 'children' : 'children_first';
+				const original = await indexOid(name);
+				expect(original).not.toBeNull();
+				const observed = await adapter.introspect({ schema: SCHEMA });
+				const desiredShape = createPgPhysicalModel({
+					mode: 'physical',
+					schema: SCHEMA,
+					fkAutoIndex: false,
+					model: model(
+						[...observed.tables.values()].map((item) =>
+							item.name === owner ? { ...item, indexes: [] } : item,
+						),
+					),
+				});
+				const diff = await comparePhysicalDatabase(adapter, desiredShape);
+				expect(diff.changes).toContainEqual(
+					expect.objectContaining({
+						kind: 'drop_index',
+						table: owner,
+						destructive: true,
+					}),
+				);
+				expect(() => generatePhysicalMigrationSQL(diff)).toThrow(
+					`Cannot remove index ${name}`,
+				);
+				expect(await indexOid(name)).toBe(original);
+			},
+		);
+
+		it('R6 qualifies the default public catalogue even behind a shadow index', async () => {
 			const pool = await getTestPool();
 			const client = await pool.connect();
-			const shadow = `${SCHEMA}_shadow`;
+			const shadow = `${SCHEMA}_public_shadow`;
 			await createSchema(shadow);
+			const parent = table('p01_default_parent', [column('id', 'integer')], {
+				primaryKey: 'id',
+			});
+			const child = table(
+				'p01_default_child',
+				[column('parent_id', 'integer')],
+				{
+					foreignKeys: [
+						{
+							columns: ['parent_id'],
+							references: { table: parent.name, columns: ['id'] },
+						},
+					],
+				},
+			);
+			const declared = model([parent, child]);
 			try {
-				await client.query(`
-					CREATE TABLE "${shadow}".children (parent_id integer);
-					CREATE INDEX by_parent ON "${shadow}".children (parent_id);
-					SET search_path = "${shadow}", "${SCHEMA}";
-					CREATE TABLE ${qualified(lookupName)} (marker integer);
-				`);
-				const executeContinuing = async (statements: readonly string[]) => {
-					const errors: string[] = [];
-					for (const statement of statements) {
-						try {
-							await client.query(statement);
-						} catch (error) {
-							errors.push((error as { code: string }).code);
-						}
-					}
-					return errors;
-				};
-				const shadowLookup = () =>
-					client.query('SELECT to_regclass($1)::oid::text AS oid', [
-						`"${shadow}"."by_parent"`,
-					]);
-				const shadowOid = (await shadowLookup()).rows[0]!.oid;
-				expect(await executeContinuing(up)).toEqual(['42P07']);
-				expect(await indexOid('by_parent')).toBe(original);
-				await client.query(`DROP TABLE ${qualified(lookupName)}`);
-				expect(await executeContinuing(up)).toEqual([]);
-				expect(await indexOid('by_parent')).toBeNull();
-				const replacement = await indexOid(lookupName);
-				expect(replacement).not.toBeNull();
-				expect((await shadowLookup()).rows).toEqual([{ oid: shadowOid }]);
-				await client.query(
-					`CREATE TABLE ${qualified('by_parent')} (marker integer)`,
+				await execute(
+					generatePhysicalDDL(
+						createPgPhysicalModel({
+							mode: 'logical',
+							model: declared,
+							schema: 'public',
+						}),
+					),
 				);
-				expect(await executeContinuing(down)).toEqual(['42P07']);
-				expect(await indexOid(lookupName)).toBe(replacement);
-				await client.query(`DROP TABLE ${qualified('by_parent')}`);
-				expect(await executeContinuing(down)).toEqual([]);
-				expect(await indexOid(lookupName)).toBeNull();
-				expect(await indexOid('by_parent')).not.toBeNull();
-				expect((await shadowLookup()).rows).toEqual([{ oid: shadowOid }]);
+				await client.query(`
+					CREATE INDEX p01_default_surplus ON public.p01_default_child (parent_id);
+					CREATE TABLE "${shadow}".shadow (id integer);
+					CREATE INDEX p01_default_surplus ON "${shadow}".shadow (id);
+					SET search_path = "${shadow}", public;
+				`);
+				const diff = await comparePgDatabaseSchema(adapter, declared);
+				const intended = {
+					...diff,
+					changes: diff.changes.filter((change) => change.table === child.name),
+				};
+				const sql = generateMigrationSQL(intended);
+				expect(sql).toEqual([
+					'DROP INDEX IF EXISTS "public"."p01_default_surplus";',
+				]);
+				const read = () =>
+					client.query(
+						'SELECT to_regclass($1)::oid::text AS shadow, to_regclass($2)::oid::text AS surplus',
+						[`"${shadow}".p01_default_surplus`, 'public.p01_default_surplus'],
+					);
+				const original = (await read()).rows[0]!;
+				expect(original).toEqual({
+					shadow: expect.any(String),
+					surplus: expect.any(String),
+				});
+				await client.query(sql[0]!);
+				expect((await read()).rows).toEqual([
+					{ shadow: original.shadow, surplus: null },
+				]);
 			} finally {
 				await client.query('RESET search_path');
 				client.release();
+				await pool.query(
+					'DROP TABLE IF EXISTS public.p01_default_child; DROP TABLE IF EXISTS public.p01_default_parent;',
+				);
 				await dropSchema(shadow);
 			}
 		});
+
+		it.each(['automatic', 'authored'] as const)(
+			'R6 preserves lookup coverage when either half of an %s replacement fails',
+			async (kind) => {
+				const priorName = lookupName;
+				const replacementName = 'idx_children_parent_id_fk';
+				await execute(
+					generatePhysicalDDL(
+						desired(
+							{
+								...childrenWithFk,
+								indexes: [
+									{
+										name: priorName,
+										columns: ['parent_id'],
+										where: 'parent_id > 0',
+									},
+								],
+							},
+							false,
+						),
+					),
+				);
+				const source =
+					kind === 'authored'
+						? {
+								...childrenWithFk,
+								indexes: [{ name: replacementName, columns: ['parent_id'] }],
+							}
+						: childrenWithFk;
+				const diff = await changes(model([parents, source]));
+				const original = await indexOid(priorName);
+				expect(original).not.toBeNull();
+				const optedOut = generateMigrationSQL(diff, { fkAutoIndex: false });
+				if (kind === 'automatic') expect(optedOut).toEqual([]);
+				else expect(optedOut).toEqual(generateMigrationSQL(diff));
+				expect(() =>
+					generateMigrationSQL(diff, { schemaName: 'other_namespace' }),
+				).toThrow('different from its observation');
+				const up = generateMigrationSQL(diff);
+				const down = generateDownSQL(diff);
+				expect(up).toHaveLength(1);
+				expect(down).toHaveLength(1);
+				expect(
+					up[0]!.indexOf(`CREATE INDEX "${replacementName}"`),
+				).toBeGreaterThanOrEqual(0);
+				expect(
+					up[0]!.indexOf(`DROP INDEX IF EXISTS ${qualified(priorName)}`),
+				).toBeGreaterThan(up[0]!.indexOf(`CREATE INDEX "${replacementName}"`));
+				const safe = generateMigrationSQL(diff, { includeDestructive: false });
+				expect(safe).toEqual([
+					`CREATE INDEX "${replacementName}" ON ${qualified('children')} ("parent_id");`,
+				]);
+				await execute(safe);
+				const applied = {
+					...diff,
+					changes: diff.changes.filter((change) => !change.destructive),
+				};
+				const rollback = generateDownSQL(applied);
+				expect(rollback).toEqual([
+					`DROP INDEX IF EXISTS ${qualified(replacementName)};`,
+				]);
+				await execute(rollback);
+				expect(await indexOid(priorName)).toBe(original);
+				expect(await indexOid(replacementName)).toBeNull();
+				const pool = await getTestPool();
+				const client = await pool.connect();
+				const shadow = `${SCHEMA}_shadow`;
+				await createSchema(shadow);
+				try {
+					await client.query(`
+					CREATE TABLE "${shadow}".children (parent_id integer);
+					CREATE INDEX "${priorName}" ON "${shadow}".children (parent_id);
+					SET search_path = "${shadow}", "${SCHEMA}";
+					CREATE TABLE ${qualified(replacementName)} (marker integer);
+				`);
+					const executeContinuing = async (statements: readonly string[]) => {
+						const errors: string[] = [];
+						for (const statement of statements) {
+							try {
+								await client.query(statement);
+							} catch (error) {
+								errors.push((error as { code: string }).code);
+							}
+						}
+						return errors;
+					};
+					const shadowLookup = () =>
+						client.query('SELECT to_regclass($1)::oid::text AS oid', [
+							`"${shadow}"."${priorName}"`,
+						]);
+					const shadowOid = (await shadowLookup()).rows[0]!.oid;
+					expect(await executeContinuing(up)).toEqual(['42P07']);
+					expect(await indexOid(priorName)).toBe(original);
+					await client.query(`DROP TABLE ${qualified(replacementName)}`);
+					expect(await executeContinuing(up)).toEqual([]);
+					expect(await indexOid(priorName)).toBeNull();
+					const replacement = await indexOid(replacementName);
+					expect(replacement).not.toBeNull();
+					expect((await shadowLookup()).rows).toEqual([{ oid: shadowOid }]);
+					await client.query(
+						`CREATE TABLE ${qualified(priorName)} (marker integer)`,
+					);
+					expect(await executeContinuing(down)).toEqual(['42P07']);
+					expect(await indexOid(replacementName)).toBe(replacement);
+					await client.query(`DROP TABLE ${qualified(priorName)}`);
+					expect(await executeContinuing(down)).toEqual([]);
+					expect(await indexOid(replacementName)).toBeNull();
+					expect(await indexOid(priorName)).not.toBeNull();
+					await expect(
+						client.query(
+							'SELECT pg_get_expr(indpred, indrelid) AS predicate FROM pg_index WHERE indexrelid = $1::regclass',
+							[qualified(priorName)],
+						),
+					).resolves.toMatchObject({
+						rows: [{ predicate: '(parent_id > 0)' }],
+					});
+					expect((await shadowLookup()).rows).toEqual([{ oid: shadowOid }]);
+				} finally {
+					await client.query('RESET search_path');
+					client.release();
+					await dropSchema(shadow);
+				}
+			},
+		);
 	});
 
 	it.each([

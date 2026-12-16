@@ -30,6 +30,7 @@ import type {
 	TransitionRunAuthorization,
 } from '@dbsp/types/internal';
 import type { Pool } from 'pg';
+import { lookupIndexHistory } from '../ddl/live-diff.js';
 import { readPgIndexInventory } from '../introspection.js';
 import {
 	applyPgAutomaticIndexProjection,
@@ -237,6 +238,7 @@ export async function planPgTransitionRun(
 	const introspectionLease = await acquirePgTransitionClient(pool);
 	let current: ModelIR;
 	let inventory: PgIndexInventory | undefined;
+	let authored: ReadonlySet<string>;
 	try {
 		const observed = await readPgExecutionTargetFromClient(
 			introspectionLease.client as unknown as TransitionSessionClient,
@@ -264,6 +266,13 @@ export async function planPgTransitionRun(
 		) {
 			inventory = await readPgIndexInventory(introspectionLease.client, schema);
 		}
+		authored = (
+			await lookupIndexHistory(
+				introspectionLease.client,
+				schema,
+				physical.model,
+			)
+		).authored;
 	} finally {
 		introspectionLease.release();
 	}
@@ -276,11 +285,17 @@ export async function planPgTransitionRun(
 	const registry = createPackRegistry([createPgTransitionPack()]);
 	const automatic = resolvePgAutomaticIndexes(physical.model, current, {
 		physicalIndexModel: physical,
+		withdrawnIndexNames: authored,
 		...(inventory === undefined ? {} : { observedIndexInventory: inventory }),
 	});
 	const compare = createComparator(registry).compare(
 		transitionIndexView(physical.model, automatic),
-		transitionIndexView(current, []),
+		transitionIndexView(
+			current,
+			[],
+			false,
+			inventory === undefined ? [] : automatic,
+		),
 		equivalenceContext(context),
 	);
 	const prove = await createProver(registry).prove(
@@ -363,6 +378,7 @@ function transitionIndexView(
 	model: ModelIR,
 	automatic: readonly PgAutomaticIndex[],
 	forDeclaration = false,
+	observed: readonly PgAutomaticIndex[] = [],
 ): ModelIR {
 	const tables = new Map(model.tables);
 	applyPgAutomaticIndexProjection(tables, forDeclaration ? automatic : []);
@@ -370,6 +386,18 @@ function transitionIndexView(
 		for (const { table: name, index } of automatic) {
 			const table = tables.get(name)!;
 			tables.set(name, { ...table, indexes: [...table.indexes, index] });
+		}
+		for (const { table: name, index, retained } of observed) {
+			if (!retained) continue;
+			const table = tables.get(name)!;
+			tables.set(name, {
+				...table,
+				indexes: table.indexes.map((item) =>
+					item.name !== index.name
+						? item
+						: { ...item, valid: true, ready: true },
+				),
+			});
 		}
 	}
 	return {

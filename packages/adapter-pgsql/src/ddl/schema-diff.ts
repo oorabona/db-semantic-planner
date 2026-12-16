@@ -644,6 +644,7 @@ function annotateLookupDependentColumnRemovals(
 	changes: readonly SchemaChange[],
 ): readonly SchemaChange[] {
 	const dependsOn = new Map<string, string>();
+	const delayedNames = new Set<string>();
 	for (const change of changes) {
 		if (
 			change.kind !== 'drop_index' ||
@@ -651,11 +652,35 @@ function annotateLookupDependentColumnRemovals(
 		)
 			continue;
 		const observed = change.meta.observedIndex as PgIndexFact | undefined;
+		const index = indexForChange(change);
+		if (index)
+			delayedNames.add(
+				pgIndexAddressKey(
+					change.table,
+					indexReplacementKey(change.table, index),
+				),
+			);
 		if (!observed) continue;
 		for (const column of observed.dependencyColumns)
 			dependsOn.set(pgIndexAddressKey(observed.table, column), observed.name);
 	}
 	return changes.map((change) => {
+		if (change.kind === 'create_index') {
+			const index = indexForChange(change);
+			if (
+				index &&
+				delayedNames.has(
+					pgIndexAddressKey(
+						change.table,
+						indexReplacementKey(change.table, index),
+					),
+				)
+			)
+				return {
+					...change,
+					meta: { ...change.meta, lookupReplacementNameConflict: true },
+				};
+		}
 		if (change.kind !== 'drop_column' || change.column === undefined)
 			return change;
 		const lookup = dependsOn.get(
@@ -1714,7 +1739,8 @@ function compareIndexes(
 			idx.columns.length === 1 &&
 			key !== undefined &&
 			fkColumns.has(key) &&
-			idx.unique !== true;
+			indexComparisonKey(idx) ===
+				indexComparisonKey({ columns: [key], unique: false });
 		const column = keyLookup
 			? key
 			: [...fkColumns].find(
@@ -1765,7 +1791,7 @@ function compareIndexes(
 			if (drop.lookupColumn === undefined) return [];
 			const index = newCoverage.find(
 				(item) =>
-					item.name !== drop.index.name &&
+					indexReplacementKey(schema.name, item) !== drop.replacementKey &&
 					item.columns[0] === drop.lookupColumn &&
 					item.where === undefined &&
 					!item.expressions?.length &&
