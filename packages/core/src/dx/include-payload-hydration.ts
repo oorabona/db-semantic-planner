@@ -216,6 +216,13 @@ export function hydrateResolvedIncludes(
 				if (value !== undefined) assignments.set(shape.publicKey, value);
 			}
 		}
+		for (const key of assignments.keys()) {
+			if (Object.hasOwn(row, key) && !deletions.has(key)) {
+				throw new Error(
+					`Include hydration would overwrite public key ${JSON.stringify(key)}.`,
+				);
+			}
+		}
 		for (const key of deletions) delete row[key];
 		for (const [key, value] of assignments) setValue(row, key, value);
 	}

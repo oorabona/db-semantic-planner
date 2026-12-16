@@ -21,8 +21,12 @@ import {
 	unary,
 } from '@dbsp/core';
 import type { IncludeIntent, IncludePayloadShape } from '@dbsp/types';
-import { describe, expect, it } from 'vitest';
-import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
+import type { Pool } from 'pg';
+import { describe, expect, it, vi } from 'vitest';
+import {
+	createPgAdapter,
+	createPgCompileOnlyAdapter,
+} from '../pgsql-adapter.js';
 
 function payloadModel(toOne = false) {
 	return schema({
@@ -342,7 +346,7 @@ for (const strategy of ['json_agg', 'lateral', 'join'] as const)
 		);
 	});
 
-it('907 owns function labels, expands stars, and refuses unknown labels', () => {
+it('907 defers unnamed root keys and refuses a declared star conflict', () => {
 	const labelModel = schema({
 		roots: { id: { type: 'integer', primaryKey: true }, now: 'text' },
 		events: {
@@ -352,23 +356,23 @@ it('907 owns function labels, expands stars, and refuses unknown labels', () => 
 	}).model;
 	const adapter = createPgCompileOnlyAdapter({ model: labelModel });
 	const orm = createOrm({ model: labelModel, adapter });
-	expect(() =>
+	expect(
 		orm
 			.select('roots')
 			.columns([fn('now')])
 			.include('now')
-			.dump(),
-	).toThrow("Include payload '$' has conflicting public key 'now'");
+			.dump().sql,
+	).toMatch(/^SELECT now\(\), /);
 	expect(() =>
 		orm.select('roots').columns([star()]).include('now').dump(),
 	).toThrow("Include payload '$' has conflicting public key 'now'");
-	expect(() =>
+	expect(
 		orm
 			.select('roots')
 			.columns([literal(1)])
 			.include('now')
-			.dump(),
-	).toThrow('use .as(...)');
+			.dump().sql,
+	).toMatch(/^SELECT 1, /);
 	const report = orm
 		.select('roots')
 		.columns([fn('now').as('ts')])
@@ -499,8 +503,8 @@ it('907k resolves window and NQL scalar function labels', () => {
 		model: collisionModel,
 		adapter: createPgCompileOnlyAdapter({ model: collisionModel }),
 	});
-	expect(() => collisionOrm.nql`roots | select now(), now.*`.dump()).toThrow(
-		"Include payload '$' has conflicting public key 'now' (function:now and relation:now).",
+	expect(collisionOrm.nql`roots | select now(), now.*`.dump().sql).toMatch(
+		/^SELECT now\(\), /,
 	);
 });
 
@@ -518,17 +522,13 @@ it('907k diagnostics never expose bound values', () => {
 		}
 		throw new Error('Expected refusal');
 	};
-	const unlabeled = message(() =>
-		orm
-			.select('roots')
-			.columns([param(secret)])
-			.include('authors')
-			.dump(),
-	);
+	const unlabeled = orm
+		.select('roots')
+		.columns([param(secret)])
+		.include('authors')
+		.dump().sql;
 	expect(unlabeled).not.toContain(secret);
-	expect(unlabeled).toBe(
-		'Root projection expression param has no established output label; use .as(...).',
-	);
+	expect(unlabeled).toMatch(/^SELECT \$1, /);
 	const collision = message(() =>
 		orm
 			.select('roots')
@@ -581,13 +581,28 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 			meta: 'jsonb',
 		},
 	});
+	const query = vi.fn();
+	const pool = { query, connect: vi.fn() } as unknown as Pool;
 	const o = createOrm({
 		schema: db,
-		adapter: createPgCompileOnlyAdapter({ model: db.model }),
+		adapter: createPgAdapter(pool, { model: db.model }),
 		suppressDxWarnings: true,
 	});
-	const refusal = (name: string) =>
-		`Projection output label '${name}' is produced by multiple candidates and cannot be returned losslessly.`;
+	const refuseResult = async (
+		execute: () => Promise<unknown>,
+		names: readonly string[],
+		key: string,
+	) => {
+		query.mockResolvedValueOnce({
+			rows: [],
+			rowCount: 0,
+			fields: names.map((name) => ({ name })),
+		});
+		await expect(execute()).rejects.toThrow(
+			`duplicate public key ${JSON.stringify(key)}`,
+		);
+		expect(query.mock.lastCall?.[0]).toMatchObject({ rowMode: 'array' });
+	};
 	const nql = (source: string) =>
 		o.nql(
 			Object.assign([source], {
@@ -595,31 +610,35 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 			}) as unknown as TemplateStringsArray,
 		);
 
-	it('refuses two unaliased literals', () => {
-		expect(() =>
-			o
-				.select('posts')
-				.columns(['id', literal(1), literal(2)])
-				.dump(),
-		).toThrow(refusal('?column?'));
+	it('refuses two unaliased literals after inspecting the description', async () => {
+		const read = o.select('posts').columns(['id', literal(1), literal(2)]);
+		expect(read.dump().sql).toBe('SELECT posts.id, 1, 2 FROM posts');
+		await refuseResult(
+			() => read.all(),
+			['id', '?column?', '?column?'],
+			'?column?',
+		);
 	});
-	it('refuses an unaliased literal beside an alias it would collide with', () => {
-		expect(() =>
-			o
-				.select('posts')
-				.columns(['id', literal(1), literal('a').as('?column?')])
-				.dump(),
-		).toThrow(refusal('?column?'));
+	it('refuses an unaliased literal beside a competing public alias', async () => {
+		await refuseResult(
+			() =>
+				o
+					.select('posts')
+					.columns(['id', literal(1), literal('a').as('?column?')])
+					.all(),
+			['id', '?column?', '?column?'],
+			'?column?',
+		);
 	});
 	it.each([
 		[
 			'nql arithmetic',
-			() => nql('posts | select id, score + 1, score * 2').dump(),
+			() => nql('posts | select id, score + 1, score * 2').all(),
 			'?column?',
 		],
 		[
 			'nql jsonExtract',
-			() => nql("posts | select id, meta->'a', meta->'b'").dump(),
+			() => nql("posts | select id, meta->'a', meta->'b'").all(),
 			'?column?',
 		],
 		[
@@ -627,17 +646,17 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 			() =>
 				nql(
 					"posts | select id, json_path(meta, 'a'), json_path_text(meta, 'b')",
-				).dump(),
+				).all(),
 			'?column?',
 		],
-		['nql literals', () => nql('posts | select id, 1, 2').dump(), '?column?'],
+		['nql literals', () => nql('posts | select id, 1, 2').all(), '?column?'],
 		[
 			'params',
 			() =>
 				o
 					.select('posts')
 					.columns(['id', param(1), param(2)])
-					.dump(),
+					.all(),
 			'?column?',
 		],
 		[
@@ -650,7 +669,7 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 						op('+', exprRef('score'), literal(1)),
 						unary('-', exprRef('score')),
 					])
-					.dump(),
+					.all(),
 			'?column?',
 		],
 		[
@@ -663,7 +682,7 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 						unary('NOT', op('=', exprRef('score'), literal(1))),
 						literal(true),
 					])
-					.dump(),
+					.all(),
 			'?column?',
 		],
 		[
@@ -672,41 +691,49 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 				o
 					.select('posts')
 					.columns(['id', array(literal(1)), array(literal(2))])
-					.dump(),
+					.all(),
 			'array',
 		],
 	] as const)(
 		'refuses nameless projections PostgreSQL names alike: %s',
-		(_name, run, name) => {
-			expect(run).toThrow(refusal(name));
+		async (_name, run, name) => {
+			await refuseResult(run, ['id', name, name], name);
 		},
 	);
-	it('compares returned names after physical naming', () => {
+	it('compares public keys after physical naming', async () => {
 		const cased = schema({
 			posts: { id: { type: 'integer', primaryKey: true }, Array: 'text' },
 		});
 		const c = createOrm({
 			schema: cased,
-			adapter: createPgCompileOnlyAdapter({
+			adapter: createPgAdapter(pool, {
 				model: cased.model,
 				dbCasing: 'snake_case',
 			}),
 			suppressDxWarnings: true,
 		});
-		expect(() =>
+		query.mockResolvedValueOnce({
+			rows: [['root', [1]]],
+			rowCount: 1,
+			fields: [{ name: 'array' }, { name: 'array' }],
+		});
+		await expect(
 			c
 				.select('posts')
 				.columns(['Array', array(literal(1))])
-				.dump(),
-		).toThrow(refusal('array'));
+				.all(),
+		).resolves.toEqual([{ Array: 'root', array: [1] }]);
 	});
-	it("names a cast by its argument's strong name", () => {
-		expect(() =>
-			o
-				.select('posts')
-				.columns([cast(array(literal(1)), 'integer[]'), array(literal(2))])
-				.dump(),
-		).toThrow(refusal('array'));
+	it("accepts PostgreSQL's labels for casts without predicting them", async () => {
+		await refuseResult(
+			() =>
+				o
+					.select('posts')
+					.columns([cast(array(literal(1)), 'integer[]'), array(literal(2))])
+					.all(),
+			['array', 'array'],
+			'array',
+		);
 		const cased = schema({
 			posts: {
 				id: { type: 'integer', primaryKey: true },
@@ -716,18 +743,23 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 		});
 		const c = createOrm({
 			schema: cased,
-			adapter: createPgCompileOnlyAdapter({
+			adapter: createPgAdapter(pool, {
 				model: cased.model,
 				dbCasing: 'snake_case',
 			}),
 			suppressDxWarnings: true,
 		});
-		expect(() =>
+		query.mockResolvedValueOnce({
+			rows: [['root', 'text']],
+			rowCount: 1,
+			fields: [{ name: 'lower' }, { name: 'lower' }],
+		});
+		await expect(
 			c
 				.select('posts')
 				.columns(['Lower', cast(fn('lower', exprRef('title')), 'text')])
-				.dump(),
-		).toThrow(refusal('lower'));
+				.all(),
+		).resolves.toEqual([{ Lower: 'root', lower: 'text' }]);
 	});
 	it("keeps today's check over a query-local source", () => {
 		const local = schema({
@@ -798,7 +830,7 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 			`SELECT posts.id, 1, 2 FROM posts JOIN ${unnest} ON posts.id = batch.id`,
 		);
 	});
-	it('checks only the names that become row keys: the leftmost set-operation leaf, not the right one or a recursive anchor', () => {
+	it('checks the server description of a set operation and the outer recursive query', async () => {
 		const named = o
 			.select('posts')
 			.columns(['id', literal(3).as('low'), literal(4).as('high')]);
@@ -807,19 +839,24 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 		expect(named.unionAll(nameless()).dump().sql).toBe(
 			'SELECT posts.id, 3 AS low, 4 AS high FROM posts UNION ALL SELECT posts.id, 1, 2 FROM posts',
 		);
-		expect(() => nameless().unionAll(named).dump()).toThrow(
-			refusal('?column?'),
+		await refuseResult(
+			() => nameless().unionAll(named).all(),
+			['id', '?column?', '?column?'],
+			'?column?',
 		);
-		expect(() =>
-			nameless()
-				.union(named)
-				.union(
-					o
-						.select('posts')
-						.columns(['id', literal(5).as('low'), literal(6).as('high')]),
-				)
-				.dump(),
-		).toThrow(refusal('?column?'));
+		await refuseResult(
+			() =>
+				nameless()
+					.union(named)
+					.union(
+						o
+							.select('posts')
+							.columns(['id', literal(5).as('low'), literal(6).as('high')]),
+					)
+					.all(),
+			['id', '?column?', '?column?'],
+			'?column?',
+		);
 		expect(
 			o
 				.recursive('walk', {
@@ -854,12 +891,15 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 			'SELECT posts.id, 3 AS low, 4 AS high FROM posts UNION (SELECT posts.id, 1, 2 FROM posts UNION SELECT posts.id, 5 AS low, 6 AS high FROM posts)',
 		);
 	});
-	it('checks the final query of an NQL program with a binding', () => {
-		expect(() =>
-			nql(
-				'posts | select id | bind sel\nposts | where id in (sel) | select id, 1, 2',
-			).dump(),
-		).toThrow(refusal('?column?'));
+	it('checks the returned fields of an NQL program with a binding', async () => {
+		await refuseResult(
+			() =>
+				nql(
+					'posts | select id | bind sel\nposts | where id in (sel) | select id, 1, 2',
+				).all(),
+			['id', '?column?', '?column?'],
+			'?column?',
+		);
 		expect(
 			nql(
 				'posts | select id | bind sel\nposts | where id in (sel) | select id, 1 as a, 2 as b',
@@ -901,14 +941,17 @@ describe('returned-name collisions of nameless projections (#1075)', () => {
 			'WITH __dbsp_write_source_1 AS (SELECT posts.id, 1, 2 FROM posts) INSERT INTO things (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1',
 		);
 	});
-	it('names nameless projections when a visible CTE is not read', () => {
-		expect(() =>
-			o
-				.withCte('unused')
-				.fromUnnest({ id: [1] }, { id: 'int4' })
-				.query(o.select('posts').columns(['id', literal(1), literal(2)]))
-				.dump(),
-		).toThrow(refusal('?column?'));
+	it('checks the outer returned fields whether or not a visible CTE is read', async () => {
+		await refuseResult(
+			() =>
+				o
+					.withCte('unused')
+					.fromUnnest({ id: [1] }, { id: 'int4' })
+					.query(o.select('posts').columns(['id', literal(1), literal(2)]))
+					.all(),
+			['id', '?column?', '?column?'],
+			'?column?',
+		);
 	});
 	it('keeps one nameless projection, a cast of a constant beside it and identical expressions', () => {
 		const sql = (

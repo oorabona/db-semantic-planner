@@ -5,7 +5,7 @@ import type {
 	OutputValueShape,
 	PlanReport,
 } from '@dbsp/types';
-import { NotYetSupportedError, resolveOutputReadHandling } from '@dbsp/types';
+import { resolveOutputReadHandling } from '@dbsp/types';
 import {
 	compiledQueryFromProjection,
 	requiresUnnamedCompiledQuery,
@@ -17,8 +17,9 @@ import type {
 } from '@dbsp/types/internal';
 import type { Node } from '@pgsql/types';
 import {
-	buildCompiledColumnProjections,
+	buildLocalColumnProjections,
 	buildModelColumnProjections,
+	buildResultTargets,
 	type ColumnMetadataProjection,
 	truncateIdentifier,
 } from './column-metadata.js';
@@ -28,6 +29,13 @@ import {
 	rememberCompiledCapture,
 } from './compiled-parameter-capture.js';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
+import {
+	encodeResultProjection,
+	type ResultProjection,
+	type ResultSlot,
+	type ResultTarget,
+	resultProjectionFor,
+} from './result-projection.js';
 
 const projectionEnvelopeBrand: unique symbol = Symbol('projectionEnvelope');
 
@@ -38,6 +46,7 @@ export type ProjectionEnvelope<T = unknown> = {
 	readonly ast?: Node;
 	readonly requiresUnnamedExecution?: true;
 	readonly projection: ProjectionState;
+	readonly resultProjection?: ResultProjection;
 	/** Proven catalog UUID outputs when the effective source differs from model provenance. */
 	readonly effectiveUuidOutputs?: ReadonlySet<string>;
 	readonly hydrationPlan?: PlanReport;
@@ -76,8 +85,7 @@ export type FromAstProjectionOptions = {
 	readonly model: ModelIR | undefined;
 	readonly declaredNames?: DeclaredNameResolver;
 	readonly hydrationPlan?: PlanReport;
-	/** Name constant, parameter, operator and ARRAY targets as PostgreSQL does. */
-	readonly nameUnnamedTargets?: boolean;
+	readonly localSources?: ReadonlyMap<string, ProjectionEnvelope>;
 };
 
 export type FromModelColumnsOptions = {
@@ -118,6 +126,7 @@ export type ProjectNamedFieldsOptions = {
 	readonly expressions?: readonly ProjectNamedFieldsExpression[];
 	readonly hydrationPlan?: PlanReport;
 	readonly preserveHydrationPlan?: boolean;
+	readonly resultProjection?: ResultProjection;
 };
 
 export type PreserveOneToOneOptions = {
@@ -127,6 +136,7 @@ export type PreserveOneToOneOptions = {
 	readonly requiresUnnamedExecution?: true;
 	readonly hydrationPlan?: PlanReport;
 	readonly preserveHydrationPlan?: boolean;
+	readonly resultProjection?: ResultProjection;
 };
 
 export type DropPositionalUnionOptions = {
@@ -142,6 +152,7 @@ type EnvelopeFields = {
 	readonly ast?: Node;
 	readonly requiresUnnamedExecution?: true;
 	readonly projection: ProjectionState;
+	readonly resultProjection?: ResultProjection;
 	readonly effectiveUuidOutputs?: ReadonlySet<string>;
 	readonly hydrationPlan?: PlanReport;
 };
@@ -161,6 +172,7 @@ const projectionOutputMaps = new WeakMap<object, ReadonlyMap<string, string>>();
  * serialisation) carries no tree, and composing it is refused by name.
  */
 const compiledStatementAsts = new WeakMap<object, Node>();
+const compiledLocalProjections = new WeakMap<object, () => ProjectionState>();
 
 export function compiledStatementAst(query: CompiledQuery): Node | undefined {
 	return compiledStatementAsts.get(query);
@@ -202,6 +214,21 @@ function descriptor(
 	return { outputKey, logicalKey, source, shape };
 }
 
+function resultSlotForOutput(output: OutputProjection): ResultSlot {
+	const handling = resolveOutputReadHandling(output);
+	return {
+		name: output.outputKey,
+		key: output.logicalKey,
+		...(handling.kind === 'scalarConvert' && {
+			conversion: {
+				table: handling.table,
+				column: handling.column,
+				js: handling.js,
+			},
+		}),
+	};
+}
+
 function descriptorForSource(
 	outputKey: string,
 	source: OutputSource,
@@ -237,7 +264,12 @@ function makeEnvelope<T = unknown>(
 		parameters: fields.parameters,
 		...(fields.ast !== undefined ? { ast: fields.ast } : {}),
 		...(fields.requiresUnnamedExecution && { requiresUnnamedExecution: true }),
-		projection: fields.projection,
+		get projection() {
+			return fields.projection;
+		},
+		...(fields.resultProjection !== undefined && {
+			resultProjection: fields.resultProjection,
+		}),
 		...(fields.effectiveUuidOutputs !== undefined && {
 			effectiveUuidOutputs: fields.effectiveUuidOutputs,
 		}),
@@ -320,6 +352,7 @@ export function fromCompiledQuery<T = unknown>(
 		);
 	}
 	const ast = compiledStatementAsts.get(compiled);
+	const resultProjection = resultProjectionFor(compiled);
 	return makeEnvelope<T>({
 		sql: compiled.sql,
 		parameters: compiledCaptureFor(compiled) ?? compiled.parameters,
@@ -327,7 +360,12 @@ export function fromCompiledQuery<T = unknown>(
 		...(requiresUnnamedCompiledQuery(compiled) && {
 			requiresUnnamedExecution: true,
 		}),
-		projection: { kind: 'known', outputs },
+		get projection() {
+			return (
+				compiledLocalProjections.get(compiled)?.() ?? { kind: 'known', outputs }
+			);
+		},
+		...(resultProjection !== undefined && { resultProjection }),
 		...(compiled.hydrationPlan !== undefined
 			? { hydrationPlan: compiled.hydrationPlan }
 			: {}),
@@ -340,19 +378,6 @@ function hasConvertibleModelColumn(projection: ProjectionState): boolean {
 		if (resolveOutputReadHandling(output).kind !== 'none') return true;
 	}
 	return false;
-}
-
-/** A `js` read type through a positional merge is not realised yet (#352). */
-function droppedProjectionRefusal(
-	reason: ProjectionDropReason,
-): NotYetSupportedError {
-	return new NotYetSupportedError(
-		'`js` read type',
-		reason === 'set-operation-positional-merge'
-			? 'set operation'
-			: 'raw recursive CTE',
-		352,
-	);
 }
 
 function projectedHydrationPlan(
@@ -370,21 +395,44 @@ function projectedHydrationPlan(
 export function fromAstProjection<T = unknown>(
 	options: FromAstProjectionOptions,
 ): ProjectionEnvelope<T> {
-	const outputs = outputMapFromColumnProjections(
-		buildCompiledColumnProjections(
-			options.ast,
-			options.rootTable,
-			options.model,
-			options.declaredNames,
-			options.nameUnnamedTargets === true,
+	const local = new Map(
+		[...(options.localSources ?? [])].map(
+			([name, source]) =>
+				[
+					name,
+					source.resultProjection ?? { targets: [{ range: [] }] },
+				] as const,
 		),
 	);
+	let localProjection: ProjectionState | undefined;
 	return makeEnvelope<T>({
 		sql: options.sql,
 		parameters: options.parameters,
 		ast: options.ast,
 		...(options.requiresUnnamedExecution && { requiresUnnamedExecution: true }),
-		projection: { kind: 'known', outputs },
+		get projection() {
+			localProjection ??= {
+				kind: 'known',
+				outputs: outputMapFromColumnProjections(
+					buildLocalColumnProjections(
+						options.ast,
+						options.rootTable,
+						options.model,
+						options.declaredNames,
+					),
+				),
+			};
+			return localProjection;
+		},
+		resultProjection: {
+			targets: buildResultTargets(
+				options.ast,
+				options.rootTable,
+				options.model,
+				options.declaredNames,
+				local,
+			),
+		},
 		...(options.hydrationPlan !== undefined
 			? { hydrationPlan: options.hydrationPlan }
 			: {}),
@@ -394,19 +442,20 @@ export function fromAstProjection<T = unknown>(
 export function fromModelColumns<T = unknown>(
 	options: FromModelColumnsOptions,
 ): ProjectionEnvelope<T> {
+	const outputs = outputMapFromColumnProjections(
+		buildModelColumnProjections(
+			options.table,
+			options.columns,
+			options.model,
+			options.declaredNames,
+		),
+	);
 	return makeEnvelope<T>({
 		sql: options.sql,
 		parameters: options.parameters,
-		projection: {
-			kind: 'known',
-			outputs: outputMapFromColumnProjections(
-				buildModelColumnProjections(
-					options.table,
-					options.columns,
-					options.model,
-					options.declaredNames,
-				),
-			),
+		projection: { kind: 'known', outputs },
+		resultProjection: {
+			targets: [...outputs.values()].map(resultSlotForOutput),
 		},
 	});
 }
@@ -497,6 +546,9 @@ export function fromOutputDescriptors<T = unknown>(
 		parameters: options.parameters,
 		...(options.ast !== undefined && { ast: options.ast }),
 		projection: { kind: 'known', outputs },
+		resultProjection: {
+			targets: [...outputs.values()].map(resultSlotForOutput),
+		},
 		...(options.hydrationPlan !== undefined
 			? { hydrationPlan: options.hydrationPlan }
 			: {}),
@@ -507,15 +559,12 @@ export function supplementOutputDescriptors<T = unknown>(
 	source: ProjectionEnvelope<T>,
 	descriptors: readonly OutputDescriptor[],
 ): ProjectionEnvelope<T> {
-	if (source.projection.kind === 'dropped' || descriptors.length === 0) {
-		return source;
-	}
-
-	const outputs = new Map(source.projection.outputs);
+	if (descriptors.length === 0) return source;
+	const additions = new Map<string, OutputProjection>();
 	for (const output of descriptors) {
 		// This enriches an existing emitted output's provenance; it does not add a
 		// second target-list item and therefore cannot create a returned-label collision.
-		outputs.set(
+		additions.set(
 			output.outputKey,
 			descriptor(
 				output.outputKey,
@@ -526,12 +575,53 @@ export function supplementOutputDescriptors<T = unknown>(
 			),
 		);
 	}
+	const resultProjection = source.resultProjection;
+	const targets =
+		resultProjection && 'targets' in resultProjection
+			? resultProjection.targets
+			: undefined;
+	const counts = new Map<string, number>();
+	for (const target of targets ?? []) {
+		if (!('range' in target) && target.name !== undefined)
+			counts.set(target.name, (counts.get(target.name) ?? 0) + 1);
+	}
+	let projection: ProjectionState | undefined;
 
 	return makeEnvelope<T>({
 		sql: source.sql,
 		parameters: source.parameters,
 		...(source.ast !== undefined ? { ast: source.ast } : {}),
-		projection: { kind: 'known', outputs },
+		get projection() {
+			if (projection !== undefined) return projection;
+			const local = source.projection;
+			projection =
+				local.kind === 'dropped'
+					? local
+					: {
+							kind: 'known',
+							outputs: new Map([...local.outputs, ...additions]),
+						};
+			return projection;
+		},
+		...(targets !== undefined && {
+			resultProjection: {
+				targets: targets.map((target) => {
+					if (
+						'range' in target ||
+						target.name === undefined ||
+						counts.get(target.name) !== 1
+					)
+						return target;
+					const addition = additions.get(target.name);
+					return addition === undefined
+						? target
+						: resultSlotForOutput(addition);
+				}),
+			},
+		}),
+		...(targets === undefined &&
+			resultProjection !== undefined && { resultProjection }),
+		...(source.requiresUnnamedExecution && { requiresUnnamedExecution: true }),
 		...(source.hydrationPlan !== undefined
 			? { hydrationPlan: source.hydrationPlan }
 			: {}),
@@ -569,25 +659,27 @@ export function projectNamedFields<T = unknown>(
 			parameters: options.parameters,
 			...(options.ast !== undefined ? { ast: options.ast } : {}),
 			projection: source.projection,
+			...(options.resultProjection !== undefined && {
+				resultProjection: options.resultProjection,
+			}),
 			...(hydrationPlan !== undefined ? { hydrationPlan } : {}),
 		});
 	}
 
 	const hydrationPlan = projectedHydrationPlan(source, options);
 	const outputs = new Map<string, OutputProjection>();
+	const ordered: ResultSlot[] = [];
 	const effectiveUuidOutputs = source.effectiveUuidOutputs;
 	for (const selection of options.selections) {
 		const sourceOutput = source.projection.outputs.get(selection.inputKey);
-		setProjectedOutput(
-			outputs,
-			selection.outputKey,
-			sourceOutput
-				? withOutputKey(sourceOutput, selection.outputKey)
-				: descriptorForSource(selection.outputKey, {
-						kind: 'unresolved',
-						reason: `projection input '${selection.inputKey}' was not present in source`,
-					}),
-		);
+		const output = sourceOutput
+			? withOutputKey(sourceOutput, selection.outputKey)
+			: descriptorForSource(selection.outputKey, {
+					kind: 'unresolved',
+					reason: `projection input '${selection.inputKey}' was not present in source`,
+				});
+		setProjectedOutput(outputs, selection.outputKey, output);
+		ordered.push(resultSlotForOutput(output));
 	}
 	for (const expression of options.expressions ?? []) {
 		const [outputKey, output] = expressionColumn(
@@ -595,13 +687,33 @@ export function projectNamedFields<T = unknown>(
 			expression.reason,
 		);
 		setProjectedOutput(outputs, outputKey, output);
+		ordered.push(resultSlotForOutput(output));
 	}
+	const emitted = options.resultProjection;
+	const actual = emitted && 'targets' in emitted ? emitted.targets : undefined;
+	const counts = new Map<string, number>();
+	for (const target of actual ?? []) {
+		if (!('range' in target) && target.name !== undefined)
+			counts.set(target.name, (counts.get(target.name) ?? 0) + 1);
+	}
+	const targets =
+		actual?.map((target) => {
+			if (
+				'range' in target ||
+				target.name === undefined ||
+				counts.get(target.name) !== 1
+			)
+				return target;
+			const output = outputs.get(target.name);
+			return output === undefined ? target : resultSlotForOutput(output);
+		}) ?? ordered;
 
 	return makeEnvelope<T>({
 		sql: options.sql,
 		parameters: options.parameters,
 		...(options.ast !== undefined ? { ast: options.ast } : {}),
 		projection: { kind: 'known', outputs },
+		resultProjection: { targets },
 		...(effectiveUuidOutputs !== undefined && {
 			effectiveUuidOutputs: new Set(
 				options.selections
@@ -638,6 +750,7 @@ export function preserveOneToOne<T = unknown>(
 	options: PreserveOneToOneOptions,
 ): ProjectionEnvelope<T> {
 	const hydrationPlan = projectedHydrationPlan(source, options);
+	const resultProjection = options.resultProjection ?? source.resultProjection;
 	return makeEnvelope<T>({
 		sql: options.sql,
 		parameters: options.parameters,
@@ -646,7 +759,10 @@ export function preserveOneToOne<T = unknown>(
 			options.requiresUnnamedExecution) && {
 			requiresUnnamedExecution: true,
 		}),
-		projection: source.projection,
+		get projection() {
+			return source.projection;
+		},
+		...(resultProjection !== undefined && { resultProjection }),
 		...(source.effectiveUuidOutputs !== undefined && {
 			effectiveUuidOutputs: source.effectiveUuidOutputs,
 		}),
@@ -705,13 +821,43 @@ export function foldPositionalUnion<T = unknown>(
 	branches: readonly ProjectionEnvelope<unknown>[],
 	options: DropPositionalUnionOptions,
 ): ProjectionEnvelope<T> {
+	let local: ProjectionState | undefined;
+	return makeEnvelope<T>({
+		sql: options.sql,
+		parameters: options.parameters,
+		...(options.ast !== undefined && { ast: options.ast }),
+		get projection() {
+			local ??= foldLocalProjection(branches, options.reason);
+			return local;
+		},
+		resultProjection: {
+			branches: branches.map(
+				(branch) => branch.resultProjection ?? { targets: [{ range: [] }] },
+			),
+		},
+		...(branches.some((branch) => branch.requiresUnnamedExecution) && {
+			requiresUnnamedExecution: true,
+		}),
+	});
+}
+
+function foldLocalProjection(
+	branches: readonly ProjectionEnvelope<unknown>[],
+	reason: ProjectionDropReason,
+): ProjectionState {
 	const lists = branches.map(positionalOutputs);
 	const first = lists[0];
 	if (
 		first === undefined ||
 		lists.some((list) => list === undefined || list.length !== first.length)
 	)
-		return dropPositionalUnion<T>(branches, options);
+		return {
+			kind: 'dropped',
+			reason,
+			hadConvertibleSource: branches.some((branch) =>
+				hasConvertibleModelColumn(branch.projection),
+			),
+		};
 	const outputs = new Map<string, OutputProjection>();
 	first.forEach((left, index) => {
 		const handlings = lists.map((list) =>
@@ -743,37 +889,7 @@ export function foldPositionalUnion<T = unknown>(
 					),
 		);
 	});
-	return makeEnvelope<T>({
-		sql: options.sql,
-		parameters: options.parameters,
-		...(options.ast !== undefined ? { ast: options.ast } : {}),
-		projection: { kind: 'known', outputs },
-	});
-}
-
-export function dropPositionalUnion<T = unknown>(
-	branches: readonly ProjectionEnvelope<unknown>[],
-	options: DropPositionalUnionOptions,
-): ProjectionEnvelope<T> {
-	return makeEnvelope<T>({
-		sql: options.sql,
-		parameters: options.parameters,
-		...(options.ast !== undefined ? { ast: options.ast } : {}),
-		projection: {
-			kind: 'dropped',
-			reason: options.reason,
-			hadConvertibleSource: branches.some((branch) =>
-				hasConvertibleModelColumn(branch.projection),
-			),
-			...(branches[0]?.projection.kind === 'known'
-				? {
-						outputKeyMap: buildReturnedOutputKeyMap(
-							branches[0].projection.outputs,
-						),
-					}
-				: {}),
-		},
-	});
+	return { kind: 'known', outputs };
 }
 
 export function expressionColumn(
@@ -790,72 +906,49 @@ export function finalizeEnvelope<T = unknown>(
 	env: ProjectionEnvelope,
 	mode: 'read' | 'write' = 'read',
 ): CompiledQuery<T> {
-	if (env.projection.kind === 'dropped') {
-		if (env.projection.hadConvertibleSource) {
-			throw droppedProjectionRefusal(env.projection.reason);
-		}
-		const fields: {
-			sql: string;
-			parameters: readonly unknown[];
-			parameterSources: readonly unknown[];
-			columnMetadata: ReadonlyMap<string, CompiledColumnMetadata>;
-			outputKeyMap?: ReadonlyMap<string, string>;
-			hydrationPlan?: PlanReport;
-		} = {
-			sql: env.sql,
-			parameters: detachedPublishedParameters(env.parameters, mode === 'write'),
-			parameterSources: env.parameters,
-			columnMetadata: new Map<string, CompiledColumnMetadata>(),
-			...(env.projection.outputKeyMap !== undefined && {
-				outputKeyMap: env.projection.outputKeyMap,
-			}),
-			...(env.hydrationPlan !== undefined
-				? { hydrationPlan: env.hydrationPlan }
-				: {}),
-		};
-		const compiled: CompiledQueryWithHydrationPlan<T> =
-			compiledQueryFromProjection(fields);
-		rememberCompiledCapture(compiled, fields.parameters);
-		if (env.projection.outputKeyMap !== undefined) {
-			projectionOutputMaps.set(compiled, env.projection.outputKeyMap);
-		}
-		if (env.ast !== undefined) compiledStatementAsts.set(compiled, env.ast);
-		if (env.requiresUnnamedExecution) requireUnnamedCompiledQuery(compiled);
-		return compiled;
-	}
-
 	const columnMetadata = new Map<string, CompiledColumnMetadata>();
-	const outputKeyMap = buildReturnedOutputKeyMap(env.projection.outputs);
-	for (const [outputKey, descriptor] of env.projection.outputs) {
-		const returnedLabel = truncatePgIdentifier(outputKey);
-		const handling = resolveOutputReadHandling(descriptor);
-		switch (handling.kind) {
-			case 'scalarConvert':
-				columnMetadata.set(returnedLabel, {
-					table: handling.table,
-					column: handling.column,
-					js: handling.js,
-				});
-				break;
-			case 'nestedTransform':
-			case 'none':
-				break;
+	const outputKeyMap = new Map<string, string>();
+	const duplicateNames = new Set<string>();
+	const fixedKeysByName = new Map<string, Set<string>>();
+	const resultProjection = env.resultProjection;
+	for (const target of inspectionTargets(resultProjection)) {
+		if (
+			!('range' in target) &&
+			target.name !== undefined &&
+			target.key !== undefined
+		) {
+			const keys = fixedKeysByName.get(target.name) ?? new Set<string>();
+			if (keys.has(target.key))
+				throw new Error(
+					`Duplicate projected output ${JSON.stringify(target.key)}.`,
+				);
+			keys.add(target.key);
+			fixedKeysByName.set(target.name, keys);
+		}
+		for (const { name, key, conversion } of 'range' in target
+			? target.range
+			: [target]) {
+			if (name === undefined || duplicateNames.has(name)) continue;
+			if (outputKeyMap.has(name)) {
+				outputKeyMap.delete(name);
+				columnMetadata.delete(name);
+				duplicateNames.add(name);
+				continue;
+			}
+			outputKeyMap.set(name, key ?? name);
+			if (conversion !== undefined) columnMetadata.set(name, conversion);
 		}
 	}
 
-	const fields: {
-		sql: string;
-		parameters: readonly unknown[];
-		parameterSources: readonly unknown[];
-		columnMetadata: ReadonlyMap<string, CompiledColumnMetadata>;
-		outputKeyMap?: ReadonlyMap<string, string>;
-		hydrationPlan?: PlanReport;
-	} = {
+	const fields = {
 		sql: env.sql,
 		parameters: detachedPublishedParameters(env.parameters, mode === 'write'),
 		parameterSources: env.parameters,
 		columnMetadata,
 		outputKeyMap,
+		...(resultProjection !== undefined && {
+			resultProjection: encodeResultProjection(env.sql, resultProjection),
+		}),
 		...(env.hydrationPlan !== undefined
 			? { hydrationPlan: env.hydrationPlan }
 			: {}),
@@ -863,39 +956,59 @@ export function finalizeEnvelope<T = unknown>(
 	const compiled: CompiledQueryWithHydrationPlan<T> =
 		compiledQueryFromProjection(fields);
 	rememberCompiledCapture(compiled, fields.parameters);
+	compiledLocalProjections.set(compiled, () => env.projection);
 	projectionOutputMaps.set(compiled, outputKeyMap);
 	if (env.ast !== undefined) compiledStatementAsts.set(compiled, env.ast);
 	if (env.requiresUnnamedExecution) requireUnnamedCompiledQuery(compiled);
 	return compiled;
 }
 
-function buildReturnedOutputKeyMap(
-	outputs: ReadonlyMap<string, OutputProjection>,
-): ReadonlyMap<string, string> {
-	const outputKeyMap = new Map<string, string>();
-	for (const [outputKey, descriptor] of outputs) {
-		const returnedLabel = truncatePgIdentifier(outputKey);
-		const logicalKey = descriptor.logicalKey;
-		const priorLogicalKey = outputKeyMap.get(returnedLabel);
-		if (priorLogicalKey !== undefined) {
-			throw new Error(
-				`PostgreSQL projection outputs '${priorLogicalKey}' and '${logicalKey}' both return label '${returnedLabel}' after 63-byte identifier truncation.`,
-			);
-		}
-		outputKeyMap.set(returnedLabel, logicalKey);
-	}
-	return outputKeyMap;
+function inspectionTargets(
+	projection: ResultProjection | undefined,
+): readonly ResultTarget[] {
+	if (projection === undefined) return [];
+	if ('targets' in projection) return projection.targets;
+	const [left = [], ...right] = projection.branches.map(inspectionTargets);
+	const compatibleWidth =
+		left.every((target) => !('range' in target)) &&
+		right.every(
+			(branch) =>
+				branch.length === left.length &&
+				branch.every((target) => !('range' in target)),
+		);
+	return left.map((target, index) => {
+		if (
+			!('range' in target) &&
+			target.conversion !== undefined &&
+			compatibleWidth &&
+			right.every(
+				(branch) =>
+					(branch[index] as ResultSlot | undefined)?.conversion?.js ===
+					target.conversion?.js,
+			)
+		)
+			return target;
+		if ('range' in target)
+			return { range: target.range.map(({ conversion, ...slot }) => slot) };
+		const { conversion, ...slot } = target;
+		return slot;
+	});
 }
 
-/** PostgreSQL truncates even quoted identifiers to NAMEDATALEN - 1 bytes. */
-function truncatePgIdentifier(identifier: string): string {
-	let result = '';
-	let byteLength = 0;
-	for (const character of identifier) {
-		const width = Buffer.byteLength(character, 'utf8');
-		if (byteLength + width > 63) break;
-		result += character;
-		byteLength += width;
+/** A named NQL output can become a column of a later runtime binding. */
+export function assertNqlProjectionNames(
+	projection: ResultProjection | undefined,
+): void {
+	const written = new Map<string, string>();
+	for (const target of inspectionTargets(projection)) {
+		if ('range' in target || target.name === undefined) continue;
+		const emitted = truncateIdentifier(target.name, 63);
+		const previous = written.get(emitted);
+		if (previous !== undefined) {
+			throw new Error(
+				`NQL projection output labels ${JSON.stringify(previous)} and ${JSON.stringify(target.name)} collide after PostgreSQL's 63-byte identifier truncation.`,
+			);
+		}
+		written.set(emitted, target.name);
 	}
-	return result;
 }

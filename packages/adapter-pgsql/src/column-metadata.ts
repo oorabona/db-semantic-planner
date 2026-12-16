@@ -11,6 +11,11 @@ import {
 	declaredColumnName,
 	declaredTableName,
 } from './declared-name-resolver.js';
+import type {
+	ResultProjection,
+	ResultSlot,
+	ResultTarget,
+} from './result-projection.js';
 import { stableJson } from './transition/stable-json.js';
 
 type ProjectionSource = {
@@ -212,9 +217,10 @@ function buildAliasContext(
 	rootTable: string,
 	model: ModelIR,
 	declaredNames: DeclaredNameResolver | undefined,
+	localNames: Iterable<string> = [],
 ): AliasContext {
 	const tableLookup = recordTableLookup(model, declaredNames);
-	const cteNames = collectWithCteNames(ast);
+	const cteNames = new Set([...collectWithCteNames(ast), ...localNames]);
 	const aliases = new Map<string, string>();
 	const visibleTables: string[] = [];
 
@@ -234,8 +240,9 @@ function buildAliasContext(
 		);
 	}
 	if (
-		!hasSelectFromClause ||
-		rangeReferencesTable(fromClause, tableLookup, cteNames, rootTable)
+		model.getTable(rootTable) !== undefined &&
+		(!hasSelectFromClause ||
+			rangeReferencesTable(fromClause, tableLookup, cteNames, rootTable))
 	) {
 		addVisibleTable(aliases, visibleTables, rootTable, rootTable);
 		addVisibleTable(
@@ -390,9 +397,7 @@ function expandStar(
 }
 
 /** PostgreSQL's established labels for lowered SELECT expressions. */
-export function resolveProjectionOutputLabel(
-	value: unknown,
-): string | undefined {
+function legacyLocalOutputLabel(value: unknown): string | undefined {
 	if (!value || typeof value !== 'object') return undefined;
 	const node = value as Record<string, unknown>;
 	if (typeof node.as === 'string') return node.as;
@@ -416,7 +421,7 @@ export function resolveProjectionOutputLabel(
 		case 'case':
 			return 'case';
 		case 'cast':
-			return resolveProjectionOutputLabel(node.expr);
+			return legacyLocalOutputLabel(node.expr);
 	}
 
 	const fields = columnRefFields(value);
@@ -424,39 +429,9 @@ export function resolveProjectionOutputLabel(
 	const call = node.FuncCall as { funcname?: unknown[] } | undefined;
 	if (call) return stringField(call.funcname?.at(-1));
 	const cast = node.TypeCast as { arg?: unknown } | undefined;
-	if (cast) return resolveProjectionOutputLabel(cast.arg);
+	if (cast) return legacyLocalOutputLabel(cast.arg);
 	if (node.CoalesceExpr) return 'coalesce';
 	if (node.CaseExpr) return 'case';
-	return undefined;
-}
-
-/**
- * The name PostgreSQL gives a lowered target `resolveProjectionOutputLabel`
- * reads as nameless: a constant, a parameter or an operator expression is
- * `?column?` at the top of a target, `ARRAY[...]` is `array`, and a cast
- * passes `array` up while its weak arguments pass nothing (PostgreSQL then
- * names the cast by its type, which the adapter does not model).
- */
-/** Constant (`A_Const` and the bare value nodes), parameter and operator nodes. */
-const WEAK_TARGET_NODES = [
-	'A_Const',
-	'Integer',
-	'Float',
-	'Boolean',
-	'String',
-	'BitString',
-	'ParamRef',
-	'A_Expr',
-] as const;
-
-function postgresTargetName(value: unknown, top = true): string | undefined {
-	if (!value || typeof value !== 'object') return undefined;
-	const node = value as Record<string, unknown>;
-	if (node.A_ArrayExpr) return 'array';
-	const cast = node.TypeCast as { arg?: unknown } | undefined;
-	if (cast) return postgresTargetName(cast.arg, false);
-	if (top && WEAK_TARGET_NODES.some((kind) => node[kind] !== undefined))
-		return '?column?';
 	return undefined;
 }
 
@@ -469,12 +444,11 @@ export function aggregateProjectionIdentity(aggregate: {
 	return stableJson([source, as ?? aggregate.function]);
 }
 
-/** Root ownership uses the same label resolver as lowered SELECT candidates. */
+/** Root claims use only public keys fixed by the compiler. */
 export function rootProjectionLabels(
 	select: SelectIntent | undefined,
 	wildcard: () => readonly string[],
 	included: ReadonlySet<string>,
-	strict: boolean,
 ): readonly {
 	key: string;
 	owner: string | { identity: string; description: string };
@@ -504,16 +478,23 @@ export function rootProjectionLabels(
 	return select.columns.flatMap((expr) => {
 		if (expr.kind === 'relationColumn' && included.has(expr.relation))
 			return [];
-		const key = resolveProjectionOutputLabel(expr);
+		const key =
+			'as' in expr && typeof expr.as === 'string'
+				? expr.as
+				: expr.kind === 'column'
+					? expr.column
+					: expr.kind === 'columnAlias' || expr.kind === 'window'
+						? expr.alias
+						: expr.kind === 'ref'
+							? expr.column.split('.').at(-1)
+							: expr.kind === 'star'
+								? '*'
+								: undefined;
 		if (key === '*') return fields(['*']);
-		if (!key && !strict) return [];
-		if (!key)
-			throw new Error(
-				`Root projection expression ${expr.kind} has no established output label; use .as(...).`,
-			);
+		if (!key) return [];
 		return [
 			{
-				key: truncateIdentifier(key, 63),
+				key,
 				owner:
 					expr.kind === 'column' || expr.kind === 'columnAlias'
 						? `column:${expr.column}`
@@ -535,7 +516,6 @@ function addTargetCandidates(
 	ctx: AliasContext,
 	model: ModelIR,
 	declaredNames: DeclaredNameResolver | undefined,
-	nameUnnamedTargets: boolean,
 ): void {
 	const resTarget = (
 		target as { ResTarget?: { val?: unknown; name?: unknown } }
@@ -545,10 +525,7 @@ function addTargetCandidates(
 		typeof resTarget?.name === 'string' ? resTarget.name : undefined;
 	const fields = columnRefFields(value);
 	if (!fields) {
-		const label =
-			outputAlias ??
-			resolveProjectionOutputLabel(value) ??
-			(nameUnnamedTargets ? postgresTargetName(value) : undefined);
+		const label = outputAlias ?? legacyLocalOutputLabel(value);
 		if (label) {
 			addCandidate(candidates, label, {
 				kind: 'expression',
@@ -676,30 +653,229 @@ function targetListForAst(ast: Node): readonly unknown[] | undefined {
 	return Array.isArray(targetList) ? targetList : undefined;
 }
 
-/** Candidate collection shared by output validation and private label allocation. */
-function compiledProjectionCandidates(
+/** Temporary compile-time local relation shape. P03 (#1223) removes this producer. */
+export function buildLocalColumnProjections(
 	ast: Node,
 	rootTable: string,
 	model: ModelIR | undefined,
 	declaredNames?: DeclaredNameResolver,
-	nameUnnamedTargets = false,
-): Map<string, ProjectionCandidate[]> {
+): ReadonlyMap<string, ColumnMetadataProjection> | undefined {
 	const candidates = new Map<string, ProjectionCandidate[]>();
-	if (!model || !hasTableMap(model)) return candidates;
+	if (!model || !hasTableMap(model)) return undefined;
 	const targets = targetListForAst(ast);
-	if (!targets) return candidates;
+	if (!targets) return undefined;
 	const ctx = buildAliasContext(ast, rootTable, model, declaredNames);
 	for (const target of targets) {
-		addTargetCandidates(
-			target,
-			candidates,
-			ctx,
-			model,
-			declaredNames,
-			nameUnnamedTargets,
-		);
+		addTargetCandidates(target, candidates, ctx, model, declaredNames);
 	}
-	return candidates;
+	return finalizeProjections(candidates);
+}
+
+function slotForColumn(
+	name: string,
+	key: string,
+	source?: ProjectionSource,
+): ResultSlot & { name: string } {
+	const column = source?.column;
+	return {
+		name,
+		key,
+		...(source &&
+			column?.type === 'bigint' &&
+			column.js !== undefined && {
+				conversion: { table: source.table, column: column.name, js: column.js },
+			}),
+	};
+}
+
+type RangeProjection = {
+	readonly qualifier: string | undefined;
+	readonly targets: readonly ResultTarget[];
+};
+
+function physicalRange(
+	tableName: string | undefined,
+	model: ModelIR | undefined,
+	declaredNames: DeclaredNameResolver | undefined,
+): ResultTarget {
+	const table =
+		tableName === undefined ? undefined : model?.getTable(tableName);
+	return {
+		range:
+			table?.columns.map((column) =>
+				slotForColumn(
+					declaredColumnName(declaredNames, table.name, column.name),
+					column.name,
+					{ table: table.name, column },
+				),
+			) ?? [],
+	};
+}
+
+function rangesForResult(
+	ast: Node,
+	rootTable: string,
+	model: ModelIR | undefined,
+	declaredNames: DeclaredNameResolver | undefined,
+	local: ReadonlyMap<string, ResultProjection>,
+	ctx: AliasContext | undefined,
+): readonly RangeProjection[] {
+	type RangeName = {
+		relname: string;
+		schemaname?: string;
+		alias?: { aliasname: string; colnames?: readonly unknown[] };
+	};
+	const statement = ast as {
+		SelectStmt?: { fromClause?: Node[] };
+		InsertStmt?: { relation?: RangeName };
+		UpdateStmt?: { relation?: RangeName; fromClause?: Node[] };
+		DeleteStmt?: { relation?: RangeName; usingClause?: Node[] };
+	};
+	const ctes = collectWithCteNames(ast);
+	const all: RangeProjection[] = [];
+	const appendVariable = (variable: RangeName, target = false) => {
+		const qualifier = variable.alias?.aliasname ?? variable.relname;
+		const binding =
+			variable.schemaname === undefined
+				? local.get(variable.relname)
+				: undefined;
+		const projection =
+			binding && 'targets' in binding ? binding.targets : undefined;
+		const declaredTable = target
+			? rootTable
+			: binding ||
+					(variable.schemaname === undefined && ctes.has(variable.relname))
+				? undefined
+				: ctx?.aliases.get(qualifier);
+		all.push({
+			qualifier,
+			targets: variable.alias?.colnames?.length
+				? [{ range: [] }]
+				: (projection ?? [physicalRange(declaredTable, model, declaredNames)]),
+		});
+	};
+	const visit = (node: Node) => {
+		const range = node as {
+			RangeVar?: RangeName;
+			RangeSubselect?: {
+				alias?: { aliasname: string; colnames?: readonly unknown[] };
+				subquery?: Node;
+			};
+			JoinExpr?: {
+				larg?: Node;
+				rarg?: Node;
+				alias?: { aliasname: string };
+				usingClause?: readonly unknown[];
+				isNatural?: boolean;
+			};
+			RangeFunction?: { alias?: { aliasname: string } };
+		};
+		if (range.RangeVar) {
+			appendVariable(range.RangeVar);
+		} else if (range.RangeSubselect) {
+			const { alias, subquery } = range.RangeSubselect;
+			all.push({
+				qualifier: alias?.aliasname,
+				targets:
+					alias?.colnames?.length || subquery === undefined
+						? [{ range: [] }]
+						: buildResultTargets(
+								subquery,
+								rootTable,
+								model,
+								declaredNames,
+								local,
+							),
+			});
+		} else if (
+			range.JoinExpr &&
+			!range.JoinExpr.alias &&
+			!range.JoinExpr.usingClause?.length &&
+			!range.JoinExpr.isNatural
+		) {
+			if (range.JoinExpr.larg) visit(range.JoinExpr.larg);
+			if (range.JoinExpr.rarg) visit(range.JoinExpr.rarg);
+		} else {
+			all.push({
+				qualifier:
+					range.RangeFunction?.alias?.aliasname ??
+					range.JoinExpr?.alias?.aliasname,
+				targets: [{ range: [] }],
+			});
+		}
+	};
+	const relation =
+		statement.InsertStmt?.relation ??
+		statement.UpdateStmt?.relation ??
+		statement.DeleteStmt?.relation;
+	if (relation) appendVariable(relation, true);
+	for (const range of statement.SelectStmt?.fromClause ??
+		statement.UpdateStmt?.fromClause ??
+		statement.DeleteStmt?.usingClause ??
+		[]) {
+		visit(range);
+	}
+	return all;
+}
+
+/** Lowered targets in SQL order. Unnamed expressions occupy a slot without a name. */
+export function buildResultTargets(
+	ast: Node,
+	rootTable: string,
+	model: ModelIR | undefined,
+	declaredNames?: DeclaredNameResolver,
+	local: ReadonlyMap<string, ResultProjection> = new Map(),
+): readonly ResultTarget[] {
+	const targets = targetListForAst(ast);
+	if (!targets) return [];
+	const ctx =
+		model && hasTableMap(model)
+			? buildAliasContext(ast, rootTable, model, declaredNames, local.keys())
+			: undefined;
+	let ranges: readonly RangeProjection[] | undefined;
+	return targets.flatMap((target): readonly ResultTarget[] => {
+		const res = (target as { ResTarget?: { val?: unknown; name?: string } })
+			.ResTarget;
+		const fields = columnRefFields(res ? res.val : target);
+		const last = fields?.at(-1);
+		const qualifier = stringField(fields?.at(-2));
+		if (isStarField(last) && res?.name === undefined) {
+			ranges ??= rangesForResult(
+				ast,
+				rootTable,
+				model,
+				declaredNames,
+				local,
+				ctx,
+			);
+			const selected =
+				qualifier === undefined
+					? ranges
+					: ranges.filter((range) => range.qualifier === qualifier);
+			return selected.length === 0
+				? [{ range: [] }]
+				: selected.flatMap(({ targets }) => targets);
+		}
+		const column = stringField(last);
+		const name = res?.name ?? column;
+		if (name === undefined) return [{}];
+		const source =
+			!model || !ctx || column === undefined
+				? undefined
+				: qualifier === undefined
+					? resolveUnqualifiedColumn(column, ctx, model, declaredNames)
+					: resolveQualifiedColumn(
+							qualifier,
+							column,
+							ctx,
+							model,
+							declaredNames,
+						);
+		const declared = source === 'ambiguous' ? undefined : source;
+		return [
+			slotForColumn(name, res?.name ?? declared?.column.name ?? name, declared),
+		];
+	});
 }
 
 export function compiledProjectionLabels(
@@ -708,40 +884,24 @@ export function compiledProjectionLabels(
 	model: ModelIR | undefined,
 	declaredNames?: DeclaredNameResolver,
 ): ReadonlySet<string> {
-	return new Set(
-		[
-			...compiledProjectionCandidates(
-				ast,
-				rootTable,
-				model,
-				declaredNames,
-			).keys(),
-		].map((label) => truncateIdentifier(label, 63)),
-	);
-}
-
-/**
- * `nameUnnamedTargets` adds PostgreSQL's names for constant, parameter,
- * operator and ARRAY targets. A caller leaves it off when the query reads a
- * query-local source: `expandStar` expands such a star against the model
- * table of the same name (#1147), so the extra names would collide falsely.
- */
-export function buildCompiledColumnProjections(
-	ast: Node,
-	rootTable: string,
-	model: ModelIR | undefined,
-	declaredNames?: DeclaredNameResolver,
-	nameUnnamedTargets = false,
-): ReadonlyMap<string, ColumnMetadataProjection> | undefined {
-	return finalizeProjections(
-		compiledProjectionCandidates(
-			ast,
-			rootTable,
-			model,
-			declaredNames,
-			nameUnnamedTargets,
+	const targets = buildResultTargets(ast, rootTable, model, declaredNames);
+	const names = new Set(
+		targets.flatMap((target) =>
+			('range' in target ? target.range : [target]).flatMap(({ name }) =>
+				name === undefined ? [] : [truncateIdentifier(name, 63)],
+			),
 		),
 	);
+	// Keep private marker names clear of column references written in root
+	// targets, including references inside expressions with no emitted alias.
+	const reserveReferences = (node: unknown): void => {
+		if (typeof node !== 'object' || node === null) return;
+		const name = stringField(columnRefFields(node)?.at(-1));
+		if (name !== undefined) names.add(truncateIdentifier(name, 63));
+		for (const child of Object.values(node)) reserveReferences(child);
+	};
+	for (const target of targetListForAst(ast) ?? []) reserveReferences(target);
+	return names;
 }
 
 export function buildModelColumnProjections(

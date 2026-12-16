@@ -70,7 +70,6 @@ import type {
 	UpsertIntent,
 	UpsertSelectIntent,
 } from '@dbsp/types';
-import { convertBigintJsReadValue } from '@dbsp/types';
 import {
 	assertCompiledQuery,
 	projectionlessCompiledQuery,
@@ -83,7 +82,13 @@ import {
 	markPlannedReport,
 } from '@dbsp/types/internal';
 import type { Node, SelectStmt } from '@pgsql/types';
-import type { Pool, PoolClient, QueryResult, QueryResultRow } from 'pg';
+import type {
+	Pool,
+	PoolClient,
+	QueryConfig,
+	QueryResult,
+	QueryResultRow,
+} from 'pg';
 
 import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
 import {
@@ -172,7 +177,7 @@ import {
 	type IntrospectionOptions,
 	introspectWithExecutor as introspectDb,
 } from './introspection.js';
-import { decodedJsonKind, rebindReturnedCell } from './json-array-cells.js';
+import { rebindReturnedCell } from './json-array-cells.js';
 import {
 	decodeMatchInput,
 	matchInputResultFor,
@@ -190,10 +195,10 @@ import {
 	PreparedStatementRegistry,
 } from './prepared-statements.js';
 import {
+	assertNqlProjectionNames,
 	finalizeEnvelope,
 	fromCompiledQuery,
 	fromOutputDescriptors,
-	outputKeyMapFor,
 	type ProjectionEnvelope,
 	type ProjectNamedFieldsExpression,
 	type ProjectNamedFieldsSelection,
@@ -207,6 +212,14 @@ import {
 	compileResolvedExpression,
 	withIssuedReadDeps,
 } from './resolved-condition-compiler.js';
+import {
+	bindResultProjection,
+	materializeResultRow,
+	requireResultFields,
+	requireResultRowWidth,
+	resultJsonColumns,
+	resultProjectionFor,
+} from './result-projection.js';
 import {
 	compileSetOperationEnvelope as compileSetOperationEnvelopeImpl,
 	type SetOperationLeafCompiler,
@@ -248,7 +261,10 @@ import {
 // Internal types
 // ============================================================================
 
-type StreamRowMapper<T> = (rows: Record<string, unknown>[]) => T[];
+type StreamRowMapper<T> = {
+	readonly positional?: true;
+	readonly read: (result: QueryResult) => T[];
+};
 
 const MAX_NQL_RUNTIME_BINDING_VALUES_PARAMETERS = 32_000;
 
@@ -460,6 +476,7 @@ type StatementExecutionOptions = {
 	readonly protectBorrowedClientTransaction?: boolean;
 	/** Set only by execute()/executeWithMeta() for compiled parameterized SQL. */
 	readonly prepareEligible?: boolean;
+	readonly positional?: boolean;
 	readonly rawSqlStatement?: boolean;
 };
 
@@ -3032,6 +3049,7 @@ function projectNqlBindingQueryEnvelope<T = unknown>(
 	parameters: readonly unknown[],
 	hydrationPlan: PlanReport | undefined,
 	ast: Node | undefined,
+	resultProjection: ProjectionEnvelope['resultProjection'],
 ): ProjectionEnvelope<T> {
 	const shape = buildNqlBindingProjectionShape(source, query.select);
 
@@ -3040,6 +3058,7 @@ function projectNqlBindingQueryEnvelope<T = unknown>(
 			sql,
 			parameters,
 			...(ast !== undefined ? { ast } : {}),
+			...(resultProjection !== undefined && { resultProjection }),
 			...(hydrationPlan !== undefined ? { hydrationPlan } : {}),
 			preserveHydrationPlan: false,
 		});
@@ -3048,6 +3067,7 @@ function projectNqlBindingQueryEnvelope<T = unknown>(
 		sql,
 		parameters,
 		...(ast !== undefined ? { ast } : {}),
+		...(resultProjection !== undefined && { resultProjection }),
 		selections: shape.selections,
 		expressions: shape.expressions,
 		...(hydrationPlan !== undefined ? { hydrationPlan } : {}),
@@ -3884,8 +3904,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		model: ModelIR,
 		bindingNames?: BindingNameRegistry,
 		bindingProjections?: NqlBindingProjectionRegistry,
-		/** The program's final query, whose output names become the row keys. */
-		exposesNames = false,
 		writeSources?: NqlWriteSourceContext,
 	): ProjectionEnvelope<T> {
 		if (bundle.query !== undefined) {
@@ -3943,13 +3961,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 									},
 									{ classifySource },
 								)));
-			const compiled = compileSelectEnvelope<T>(
-				planReport,
-				options,
-				deps,
-				undefined,
-				exposesNames,
-			);
+			const compiled = compileSelectEnvelope<T>(planReport, options, deps);
 			const registeredSource = getNqlBindingProjection(
 				bindingProjections,
 				bundle.query.from,
@@ -3962,6 +3974,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						compiled.parameters,
 						compiled.hydrationPlan,
 						compiled.ast,
+						compiled.resultProjection,
 					)
 				: compiled;
 		}
@@ -4130,9 +4143,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				(issuedRead ? writeSources.recursiveNames : undefined) ??
 					new Set(bindingProjections.keys()),
 				bindingProjections,
-				false,
 				writeSources,
 			);
+			assertNqlProjectionNames(compiled.resultProjection);
 			bindingRequiresUnnamed ||= compiled.requiresUnnamedExecution === true;
 			if (isNqlPolicyWrite(bindingBundle.mutation, deps))
 				writes.set(ctes.length, {
@@ -4218,9 +4231,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			model,
 			bindingNames,
 			bindingProjections,
-			true,
 			writeSources,
 		);
+		// Read statements compiled with their own CTEs or set operands return
+		// directly. A plain query bundle can represent a materialized snapshot.
+		if (leafBundle.mutation !== undefined || leafBundle.query !== undefined)
+			assertNqlProjectionNames(compiledEnvelope.resultProjection);
 		// The binding CTEs' parameters precede the final statement's: the composed
 		// statement is the one the driver numbers on 16 bits (#1156).
 		const total = parameters.length + compiledEnvelope.parameters.length;
@@ -4832,7 +4848,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		bindingProjections?: NqlBindingProjectionRegistry,
 	): CompiledQuery<T> {
 		validateRecursiveSetOperation(intent, model, this.dialectCapabilities);
-		const compileFn: SetOperationLeafCompiler = (query, exposesNames) => {
+		const compileFn: SetOperationLeafCompiler = (query) => {
 			const deps = withIssuedReadDeps(
 				query,
 				this.buildCompileDeps(options, model, bindingNames, bindingProjections),
@@ -4867,13 +4883,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								},
 								{ classifySource },
 							);
-			const compiled = compileSelectEnvelope(
-				planReport,
-				options,
-				deps,
-				undefined,
-				exposesNames,
-			);
+			const compiled = compileSelectEnvelope(planReport, options, deps);
 			const registeredSource = getNqlBindingProjection(
 				bindingProjections,
 				query.from,
@@ -4886,6 +4896,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						compiled.parameters,
 						compiled.hydrationPlan,
 						compiled.ast,
+						compiled.resultProjection,
 					)
 				: compiled;
 		};
@@ -4915,7 +4926,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 
 	/**
 	 * Execute a query and return all results.
-	 * Result labels are mapped to their logical projection keys by the compiled query.
+	 * Map the returned positions to the public keys of the compiled result.
 	 */
 	async execute<T>(query: CompiledQuery<T>): Promise<T[]> {
 		const result = await this.executeWithMeta(query);
@@ -4924,7 +4935,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 
 	/**
 	 * Execute a query and return rows plus PostgreSQL result metadata.
-	 * Result labels are mapped to their logical projection keys by the compiled query.
+	 * Map the returned positions to the public keys of the compiled result.
 	 */
 	async executeWithMeta(query: CompiledQuery): Promise<{
 		readonly rows: readonly unknown[];
@@ -4934,103 +4945,53 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	}> {
 		this.requireConnection('execute');
 		const guardedQuery = guardCompiledQuery(query, 'execute');
+		const projection = resultProjectionFor(guardedQuery);
 		const matchInput = matchInputResultFor(guardedQuery);
-		const result = await this.executeQueryProtectingOpenTransaction<
-			Record<string, unknown>
-		>(guardedQuery.sql, parametersForExecution(guardedQuery), {
-			prepareEligible:
-				matchInput === undefined && !requiresUnnamedCompiledQuery(guardedQuery),
-		});
+		const result = await this.executeQueryProtectingOpenTransaction<unknown[]>(
+			guardedQuery.sql,
+			parametersForExecution(guardedQuery),
+			{
+				positional: true,
+				prepareEligible:
+					matchInput === undefined &&
+					!requiresUnnamedCompiledQuery(guardedQuery),
+			},
+		);
 		const metadata = queryResultMetadata(result);
+		requireResultFields(result.fields);
+		const fields =
+			matchInput === undefined ? result.fields : result.fields.slice(2);
+		const slots = bindResultProjection(projection, fields);
 		// A checked batch update without RETURNING selects an empty list, one
 		// row per updated row: those rows carry no data, only the count.
 		let rows: readonly unknown[];
 		let rowCount = metadata.rowCount ?? 0;
 		if (matchInput !== undefined) {
+			if (
+				result.fields[0]?.name !== matchInput.ordinal ||
+				result.fields[1]?.name !== matchInput.presence
+			)
+				throw new Error(
+					'returning({ matchInput }): missing ordinal or presence position',
+				);
+			for (const row of result.rows)
+				requireResultRowWidth(row, result.fields.length);
 			const aligned = decodeMatchInput(result.rows, matchInput);
-			rows = this.transformResultRows(aligned.rows, guardedQuery);
+			rows = aligned.rows.map((row) =>
+				row === null ? null : materializeResultRow(row, slots),
+			);
 			rowCount = aligned.rowCount;
 		} else {
 			rows = returnsRowsWithoutData(guardedQuery)
 				? []
-				: this.transformResultRows(result.rows, guardedQuery);
-		}
-		// Which returned columns the driver decoded from JSON, by the key each
-		// has in `rows`: a runtime binding sends those back as JSON text.
-		// A label can be `__proto__`: the record has no prototype and takes data
-		// properties. A result without field metadata reports nothing.
-		const decodedJsonColumns: Record<string, 'json' | 'jsonArray'> =
-			Object.create(null);
-		for (const field of result.fields ?? []) {
-			const kind = decodedJsonKind(field.dataTypeID);
-			if (kind !== undefined)
-				Object.defineProperty(
-					decodedJsonColumns,
-					outputKeyMapFor(guardedQuery)?.get(field.name) ?? field.name,
-					{ value: kind, enumerable: true, writable: true, configurable: true },
-				);
+				: result.rows.map((row) => materializeResultRow(row, slots));
 		}
 		return {
 			rows,
 			rowCount,
 			...(metadata.command !== undefined ? { command: metadata.command } : {}),
-			...(Array.isArray(result.fields) && { decodedJsonColumns }),
+			decodedJsonColumns: resultJsonColumns(slots, fields),
 		};
-	}
-
-	/**
-	 * Transform result rows through the projection's returned-label map.
-	 */
-	private transformResultRows(
-		rows: Record<string, unknown>[],
-		query: CompiledQuery,
-	): Record<string, unknown>[];
-	private transformResultRows(
-		rows: (Record<string, unknown> | null)[],
-		query: CompiledQuery,
-	): (Record<string, unknown> | null)[];
-	private transformResultRows(
-		rows: (Record<string, unknown> | null)[],
-		query: CompiledQuery,
-	): (Record<string, unknown> | null)[] {
-		// Resolve the lookup maps once per result batch, not once per cell.
-		const columnMetadata =
-			query.columnMetadata !== undefined && query.columnMetadata.size > 0
-				? query.columnMetadata
-				: undefined;
-		const keyMap = outputKeyMapFor(query);
-		const renames =
-			keyMap !== undefined && keyMap.size > 0 ? keyMap : undefined;
-		return rows.map((row) => {
-			if (row === null) return null;
-			const transformed: Record<string, unknown> = {};
-			for (const key of Object.keys(row)) {
-				const value = row[key];
-				const metadata = columnMetadata?.get(key);
-				const converted =
-					metadata !== undefined
-						? convertBigintJsReadValue(value, metadata.js, {
-								table: metadata.table,
-								column: metadata.column,
-								outputKey: key,
-							})
-						: value;
-				const modelKey = renames?.get(key) ?? key;
-				// A key Object.prototype already has (`__proto__`, `constructor`, …)
-				// is defined on the returned row instead of assigned, so the
-				// assignment never goes through the row's inherited property
-				// (#639); any other key is assigned.
-				if (Object.hasOwn(Object.prototype, modelKey))
-					Object.defineProperty(transformed, modelKey, {
-						value: converted,
-						enumerable: true,
-						writable: true,
-						configurable: true,
-					});
-				else transformed[modelKey] = converted;
-			}
-			return transformed;
-		});
 	}
 
 	/**
@@ -5074,11 +5035,18 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	): AsyncIterableIterator<T> {
 		const guardedQuery = guardCompiledQuery(query, 'stream');
 		requireMatchInputArrayTerminal(guardedQuery);
+		const projection = resultProjectionFor(guardedQuery);
 		return this.streamCursor<T>(
 			guardedQuery.sql,
 			parametersForExecution(guardedQuery),
 			options,
-			(rows) => this.transformResultRows(rows, guardedQuery) as T[],
+			{
+				positional: true,
+				read: ({ fields, rows }: QueryResult<unknown[]>) => {
+					const slots = bindResultProjection(projection, fields);
+					return rows.map((row) => materializeResultRow(row, slots) as T);
+				},
+			},
 			'stream',
 		);
 	}
@@ -5093,7 +5061,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			sql,
 			parameters,
 			options,
-			(rows) => rows as T[],
+			{ read: ({ rows }) => rows as T[] },
 			'streamRaw',
 		);
 	}
@@ -5302,17 +5270,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					undefined,
 					{
 						...(allowedScopeToken !== undefined && { allowedScopeToken }),
+						...(mapRows.positional && { positional: true }),
 					},
 				);
 				fetching = false;
 
-				if (result.rows.length === 0) {
-					break;
-				}
-
-				const transformedRows = mapRows(
-					result.rows as Record<string, unknown>[],
-				);
+				const transformedRows = mapRows.read(result);
 				for (const row of transformedRows) {
 					yield row as T;
 				}
@@ -7925,6 +7888,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				parameters,
 				options.prepareEligible ?? false,
 				this.ownsSerializedClientForPreparedStatementReplay(executor),
+				options.positional ?? false,
 			);
 			if (client) {
 				const session = transactionSessions.get(client);
@@ -8094,7 +8058,68 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		parameters: readonly unknown[] | undefined,
 		prepareEligible: boolean,
 		ownsSerializedClientForPreparedStatementReplay = false,
+		positional = false,
 	): Promise<MaybeMultipleQueryResults<T>> {
+		const submit = async (
+			values?: unknown[],
+			name?: string,
+		): Promise<MaybeMultipleQueryResults<T>> => {
+			if (!positional) {
+				if (name !== undefined)
+					return executor.query<T>({
+						name,
+						text: sql,
+						...(values !== undefined && { values }),
+					});
+				return values === undefined
+					? executor.query<T>(sql)
+					: executor.query<T>(sql, values);
+			}
+			const query: QueryConfig & { rowMode: 'array' } = {
+				text: sql,
+				rowMode: 'array',
+				...(name !== undefined && { name }),
+				...(values !== undefined && { values }),
+			};
+			const submitOnClient = (client: PoolClient) => {
+				if (typeof client.getTypeParser === 'function') {
+					query.types = {
+						getTypeParser(oid, format) {
+							const parser = client.getTypeParser(oid, format);
+							// pg normalizes binary input to a Buffer in object mode.
+							// Give the same input to the selected client's parser.
+							return format === 'binary'
+								? (value: string) =>
+										parser(Buffer.from(value) as unknown as string)
+								: parser;
+						},
+					};
+				}
+				return client.query<T>(query);
+			};
+			if (isPoolClientLike(executor)) return submitOnClient(executor);
+			const poolOptions = executor.options as
+				| (Pool['options'] & { binary?: boolean })
+				| undefined;
+			if (
+				poolOptions?.binary !== true &&
+				poolOptions?.Client === undefined &&
+				poolOptions?.onConnect === undefined
+			)
+				return executor.query<T>(query);
+			// A binary pool needs access to the chosen physical client's parser.
+			// Prepared-statement replay remains governed by the caller's ownership.
+			const client = await executor.connect();
+			let releaseError: Error | boolean | undefined;
+			try {
+				return await submitOnClient(client);
+			} catch (error) {
+				releaseError = error instanceof Error ? error : true;
+				throw error;
+			} finally {
+				client.release(releaseError);
+			}
+		};
 		if (
 			this.preparedStatementRegistry !== undefined &&
 			prepareEligible &&
@@ -8105,15 +8130,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				isPoolClientLike(executor) &&
 				isPreparedStatementQuarantined(executor, sql)
 			) {
-				return executor.query<T>(sql, [...parameters]) as Promise<
-					MaybeMultipleQueryResults<T>
-				>;
+				return submit([...parameters]);
 			}
 			const admission = this.preparedStatementRegistry.admit(sql);
 			if (admission === undefined) {
-				return executor.query<T>(sql, [...parameters]) as Promise<
-					MaybeMultipleQueryResults<T>
-				>;
+				return submit([...parameters]);
 			}
 			let parameterSnapshot: ReplayableParameterSnapshot | undefined;
 			let namedAttemptParameters: unknown[];
@@ -8138,11 +8159,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				throw error;
 			}
 			try {
-				const result = (await executor.query<T>({
-					name: admission.name,
-					text: sql,
-					values: namedAttemptParameters,
-				})) as MaybeMultipleQueryResults<T>;
+				const result = await submit(namedAttemptParameters, admission.name);
 				if (admission.reservation !== undefined)
 					this.preparedStatementRegistry.confirm(admission.reservation);
 				return result;
@@ -8218,10 +8235,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				}
 				if (retryUnnamed) {
 					try {
-						return (await executor.query<T>(
-							sql,
+						return await submit(
 							cloneReplayableParameterValues(parameterSnapshot!),
-						)) as MaybeMultipleQueryResults<T>;
+						);
 					} catch (replayError) {
 						throw new PgPreparedStatementReplayError(
 							admission.reservation?.fingerprint ??
@@ -8234,12 +8250,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				throw error;
 			}
 		}
-		if (parameters === undefined) {
-			return executor.query<T>(sql) as Promise<MaybeMultipleQueryResults<T>>;
-		}
-		return executor.query<T>(sql, [...parameters]) as Promise<
-			MaybeMultipleQueryResults<T>
-		>;
+		return submit(parameters === undefined ? undefined : [...parameters]);
 	}
 
 	private assertNoMultiCommandRawCall<T extends QueryResultRow>(

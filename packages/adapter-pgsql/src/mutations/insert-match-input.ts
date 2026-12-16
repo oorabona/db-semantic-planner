@@ -62,20 +62,17 @@ export function requireMatchInputArrayTerminal(query: CompiledQuery): void {
 }
 
 export function decodeMatchInput(
-	rows: readonly Record<string, unknown>[],
-	{ length, ordinal, presence, allowSkipped }: MatchInputResult,
-): { rows: (Record<string, unknown> | null)[]; rowCount: number } {
+	rows: readonly unknown[][],
+	{ length, allowSkipped }: MatchInputResult,
+): { rows: (unknown[] | null)[]; rowCount: number } {
 	if (rows.length !== length)
 		throw new Error(
 			`returning({ matchInput }): expected ${length} result rows, received ${rows.length}`,
 		);
-	const aligned = new Array<Record<string, unknown> | null>(length);
+	const aligned = new Array<unknown[] | null>(length);
 	let rowCount = 0;
-	for (const {
-		[ordinal]: inputOrdinal,
-		[presence]: inserted,
-		...row
-	} of rows) {
+	// The wrapper emits the two alignment columns before the public targets.
+	for (const [inputOrdinal, inserted, ...row] of rows) {
 		const position =
 			typeof inputOrdinal === 'number' ||
 			typeof inputOrdinal === 'bigint' ||

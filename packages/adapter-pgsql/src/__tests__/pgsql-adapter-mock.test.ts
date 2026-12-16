@@ -38,13 +38,16 @@ import {
 	PgTransactionTimeoutError,
 } from '../index.js';
 import {
-	createPgAdapter,
+	createPgAdapter as createAdapter,
 	createPgCompileOnlyAdapter,
 	PgAdapter,
 	type PgBorrowedClientAdapterOptions,
 	resolveTransactionBeginOptions,
 } from '../pgsql-adapter.js';
 import * as resolvedConditions from '../resolved-condition-compiler.js';
+import { withMockDriverRows } from './pg-driver-fixture.js';
+
+const createPgAdapter = withMockDriverRows(createAdapter);
 
 const TRANSACTION_CONTROL_BOUNDARY =
 	'Transaction control through raw SQL inside a scope dbsp is managing is unsupported. ' +
@@ -75,6 +78,7 @@ type MockQueryResult<T = unknown> = {
 	readonly rows: readonly T[];
 	readonly rowCount: number | null;
 	readonly command?: string;
+	readonly fields?: readonly { name: string }[];
 };
 
 function queryText(input: unknown): string {
@@ -109,8 +113,16 @@ function makeClient(
 			? vi
 					.fn()
 					.mockImplementation(
-						(input: MockQueryInput, parameters?: readonly unknown[]) =>
-							queryImpl(queryText(input), parameters),
+						(
+							input:
+								| MockQueryInput
+								| { text: string; values?: readonly unknown[] },
+							parameters?: readonly unknown[],
+						) =>
+							queryImpl(
+								queryText(input),
+								typeof input === 'string' ? parameters : input.values,
+							),
 					)
 			: vi.fn().mockResolvedValue({ rows: [], rowCount: 0 }),
 		release: vi.fn(),
@@ -118,7 +130,9 @@ function makeClient(
 }
 
 function makePool(
-	poolQueryResult: { rows: unknown[] } = { rows: [] },
+	poolQueryResult: { rows: unknown[]; fields?: readonly { name: string }[] } = {
+		rows: [],
+	},
 	client?: PoolClient,
 ): Pool {
 	const _client = client ?? makeClient();
@@ -2970,6 +2984,7 @@ describe('PgAdapter.transaction — borrowed client contract', () => {
 			rows: [],
 			rowCount: 0,
 			command: 'SAVEPOINT',
+			fields: [],
 		} satisfies MockQueryResult;
 		const query = vi.fn(async (input: MockQueryInput) => {
 			const sql = queryText(input);
@@ -4129,34 +4144,40 @@ describe('PgAdapter.execute — row transformation', () => {
 		});
 	});
 
-	it('hydrates a returned label renamed to __proto__ as an own data property', async () => {
-		const adapter = createPgAdapter(
-			makePool({ rows: [{ id: 7, sequence: '9007199254740993' }] }),
-		);
-		const query = compiledQueryFromProjection<Record<string, unknown>>({
-			sql: 'SELECT id, sequence FROM records',
-			parameters: [],
+	it.each([
+		{
 			columnMetadata: new Map([
-				['sequence', { table: 'records', column: 'sequence', js: 'bigint' }],
+				[
+					'sequence',
+					{ table: 'records', column: 'sequence', js: 'bigint' as const },
+				],
 			]),
-			outputKeyMap: new Map([
-				['id', 'recordId'],
-				['sequence', '__proto__'],
-			]),
-		});
+		},
+		{ outputKeyMap: new Map([['sequence', '__proto__']]) },
+	])(
+		'refuses legacy result maps before buffered or cursor submission (%j)',
+		async (metadata) => {
+			const pool = makePool({
+				rows: [{ id: 7, sequence: '9007199254740993' }],
+			});
+			const adapter = createPgAdapter(pool);
+			const query = compiledQueryFromProjection({
+				sql: 'SELECT id, sequence FROM records',
+				parameters: [],
+				columnMetadata: new Map(),
+				...metadata,
+			});
 
-		const [row] = await adapter.execute<Record<string, unknown>>(query);
-		expect(row).toBeDefined();
-		expect(Object.getPrototypeOf(row!)).toBe(Object.prototype);
-		expect(Object.keys(row!)).toEqual(['recordId', '__proto__']);
-		expect(Object.getOwnPropertyDescriptor(row!, '__proto__')).toEqual({
-			value: 9007199254740993n,
-			enumerable: true,
-			writable: true,
-			configurable: true,
-		});
-		expect(row!.recordId).toBe(7);
-	});
+			await expect(adapter.execute(query)).rejects.toThrow(
+				/Recompile through the PostgreSQL adapter/,
+			);
+			expect(() => adapter.stream(query)).toThrow(
+				/Recompile through the PostgreSQL adapter/,
+			);
+			expect(pool.query).not.toHaveBeenCalled();
+			expect(pool.connect).not.toHaveBeenCalled();
+		},
+	);
 
 	it('keeps a column whose name Object.prototype carries as an own data property', async () => {
 		const seen: unknown[] = [];
@@ -4230,33 +4251,38 @@ describe('PgAdapter.execute — row transformation', () => {
 		}
 	});
 
-	it('refuses compiler aliases that collide after PostgreSQL truncation', () => {
+	it('keeps the distinct compiler public keys for aliases sharing a server label', async () => {
 		const prefix = 'a'.repeat(63);
 		const model = schema({ records: { id: 'integer' } }).model;
-		const adapter = createPgCompileOnlyAdapter({ model });
-
-		expect(() =>
-			adapter.compile(
-				plan(
-					{
-						type: 'select',
-						from: 'records',
-						select: {
-							type: 'expressions',
-							columns: [
-								{ kind: 'column', column: 'id', as: `${prefix}one` },
-								{ kind: 'column', column: 'id', as: `${prefix}two` },
-							],
-						},
-					},
-					model,
-					{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
-				),
-				{ model },
-			),
-		).toThrow(
-			`Projection output labels '${prefix}one' and '${prefix}two' collide after PostgreSQL's 63-byte identifier truncation ('${prefix}')`,
+		const adapter = createPgAdapter(
+			makePool({
+				rows: [[9, 17]],
+				fields: [{ name: prefix }, { name: prefix }],
+			}),
+			{ model },
 		);
+
+		const compiled = adapter.compile(
+			plan(
+				{
+					type: 'select',
+					from: 'records',
+					select: {
+						type: 'expressions',
+						columns: [
+							{ kind: 'column', column: 'id', as: `${prefix}one` },
+							{ kind: 'column', column: 'id', as: `${prefix}two` },
+						],
+					},
+				},
+				model,
+				{ dialectCapabilities: POSTGRESQL_CAPABILITIES },
+			),
+			{ model },
+		);
+		expect(await adapter.execute(compiled)).toEqual([
+			{ [`${prefix}one`]: 9, [`${prefix}two`]: 17 },
+		]);
 	});
 
 	it('propagates pool.query rejection', async () => {
@@ -4276,6 +4302,7 @@ describe('PgAdapter.execute — row transformation', () => {
 			rows: [],
 			rowCount: 0,
 			command: 'COMMIT',
+			fields: [],
 		} satisfies MockQueryResult;
 		const client = {
 			query: vi.fn(async (input: MockQueryInput) => {
@@ -6092,7 +6119,7 @@ describe('PgAdapter [P2-T5]: withSchema preserves full config', () => {
 		const pool = makePool({
 			rows: [{ user_id: 42, full_name: 'Bob' }],
 		});
-		const adapter = new PgAdapter(pool, { dbCasing: 'snake_case' });
+		const adapter = createPgAdapter(pool, { dbCasing: 'snake_case' });
 		const scoped = adapter.withSchema('tenant_2') as PgAdapter;
 
 		const rows = await scoped.execute<Record<string, unknown>>(
@@ -6127,7 +6154,7 @@ describe('PgAdapter [P2-T5]: withSchema preserves full config', () => {
 		const pool = makePool({
 			rows: [{ order_id: 7 }],
 		});
-		const adapter = new PgAdapter(pool, {
+		const adapter = createPgAdapter(pool, {
 			deriveFkColumnName: customDerive,
 			dbCasing: 'snake_case',
 		});
@@ -6177,7 +6204,7 @@ describe('PgAdapter [P2-T5b]: transaction() preserves full config', () => {
 			}),
 		);
 		const pool = makePool({ rows: [] }, txClient);
-		const adapter = new PgAdapter(pool, { dbCasing: 'snake_case' });
+		const adapter = createPgAdapter(pool, { dbCasing: 'snake_case' });
 
 		let capturedRows: Record<string, unknown>[] = [];
 		await adapter.transaction(async (tx) => {

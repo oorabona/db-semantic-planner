@@ -1,5 +1,8 @@
 import { createPgAdapter } from '@dbsp/adapter-pgsql';
 import {
+	createHookManager,
+	createOrm,
+	eq,
 	POSTGRESQL_CAPABILITIES,
 	plan,
 	ResultHydrator,
@@ -7,7 +10,8 @@ import {
 	schema,
 } from '@dbsp/core';
 import type { IncludeIntent } from '@dbsp/types';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { projectionlessCompiledQuery } from '@dbsp/types/adapter-sdk';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { closeTestDb, getTestPool } from './testkit/index.js';
 
 // Orchestrator-owned PostgreSQL matrix. Do not run in the hermetic agent checks.
@@ -34,6 +38,157 @@ const model = schema({
 		amount: { type: 'bigint', js: 'bigint' },
 	},
 }).model;
+
+describe('physical star and include transport collisions', () => {
+	const scope = 'p07_include_transport';
+	const id = { type: 'integer', primaryKey: true } as const;
+	const schemaForCollision = schema({
+		roots: { id },
+		events: { id, rootId: ref('roots', { inverse: 'related', unique: true }) },
+	});
+
+	beforeAll(async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			DROP SCHEMA IF EXISTS ${scope} CASCADE;
+			CREATE SCHEMA ${scope};
+			CREATE TABLE ${scope}.roots (id integer PRIMARY KEY, related text);
+			CREATE TABLE ${scope}.events (id integer PRIMARY KEY, "rootId" integer UNIQUE REFERENCES ${scope}.roots);
+			INSERT INTO ${scope}.roots VALUES (1, 'root value');
+			INSERT INTO ${scope}.events VALUES (2, 1);
+		`);
+	});
+
+	afterAll(async () => {
+		await (await getTestPool()).query(`DROP SCHEMA IF EXISTS ${scope} CASCADE`);
+	});
+
+	it('refuses to replace a distinct scalar during include hydration (#1445)', async () => {
+		const after = vi.fn();
+		const hooks = createHookManager().observeAfterQuery(after);
+		const orm = createOrm({
+			schema: schemaForCollision,
+			adapter: createPgAdapter(await getTestPool()),
+			hooks,
+		}).withSchema(scope);
+		const read = () => orm.select('roots').include('related');
+		await expect(read().all()).rejects.toThrow(
+			/would overwrite public key "related"/,
+		);
+		expect(after).not.toHaveBeenCalled();
+		await expect(read().columns(['id']).all()).resolves.toEqual([
+			{ id: 1, related: { id: 2, rootId: 1 } },
+		]);
+		const rows = [];
+		for await (const row of read().stream({ chunkSize: 1 })) rows.push(row);
+		expect(rows).toEqual([
+			{ id: 1, related: 'root value', related_json: [{ id: 2, rootId: 1 }] },
+		]);
+	});
+
+	it('refuses a duplicate presence position in buffered and cursor results (#1446)', async () => {
+		const pool = await getTestPool();
+		await pool.query(
+			`ALTER TABLE ${scope}.roots ADD COLUMN __dbsp_presence_related integer DEFAULT 99`,
+		);
+		try {
+			const orm = createOrm({
+				schema: schemaForCollision,
+				adapter: createPgAdapter(pool),
+			}).withSchema(scope);
+			for (const value of [1, 0]) {
+				const read = () =>
+					orm
+						.select('roots')
+						.where(eq('id', value))
+						.include('related', { join: 'left' });
+				await expect(read().all()).rejects.toThrow(
+					/duplicate public key "__dbsp_presence_related"/,
+				);
+				await expect(read().stream({ chunkSize: 1 }).next()).rejects.toThrow(
+					/duplicate public key "__dbsp_presence_related"/,
+				);
+			}
+		} finally {
+			await pool.query(
+				`ALTER TABLE ${scope}.roots DROP COLUMN __dbsp_presence_related`,
+			);
+		}
+	});
+
+	it('checks the actual root key only when an include assigns a nested value', async () => {
+		const db = schema({
+			roots: { id },
+			events: { id, rootId: ref('roots', { inverse: 'now', unique: true }) },
+		});
+		const orm = createOrm({
+			schema: db,
+			adapter: createPgAdapter(await getTestPool()),
+		}).withSchema(scope);
+		const conflicting = orm.nql`roots | select now(), now.*`;
+		expect(conflicting.dump().sql).toContain('SELECT now()');
+		await expect(conflicting.all()).rejects.toThrow(
+			/would overwrite public key "now"/,
+		);
+		await expect(
+			orm.nql`roots | select now() as seen, now.*`.all(),
+		).resolves.toEqual([{ seen: expect.any(Date), now: { id: 2, rootId: 1 } }]);
+		await expect(
+			orm.nql`roots | select now(), now.id | flat`.all(),
+		).resolves.toEqual([{ now: expect.any(Date), 'now.id': 2 }]);
+		await expect(
+			orm.nql`roots | where id = 0 | select now(), now.*`.all(),
+		).resolves.toEqual([]);
+	});
+
+	it('accepts a consumed JSON transport under its own public key', async () => {
+		const adapter = createPgAdapter(await getTestPool());
+		const query = projectionlessCompiledQuery<Record<string, unknown>>(
+			{
+				sql: "SELECT jsonb_build_array(jsonb_build_object('amount', '9007199254740993')) AS author",
+				parameters: [],
+			},
+			'include-payload-key-test',
+		);
+		const rows = await adapter.execute(query);
+		expect(rows).toEqual([{ author: [{ amount: '9007199254740993' }] }]);
+		new ResultHydrator(model, 'roots').hydrateJsonAggIncludes(
+			rows,
+			{
+				...plan({ type: 'select', from: 'roots' }, model),
+				includePayloads: [
+					{
+						path: 'author',
+						publicKey: 'author',
+						strategy: 'json_agg',
+						outputMode: 'nested',
+						table: 'authors',
+						isToOne: true,
+						outputLabel: 'author',
+						children: [],
+						columns: [
+							{
+								logicalName: 'amount',
+								physicalName: 'amount',
+								publicKey: 'amount',
+								outputLabel: 'author.amount',
+								readHandling: {
+									kind: 'nestedTransform',
+									table: 'authors',
+									column: 'amount',
+									js: 'bigint',
+									outputKey: 'amount',
+								},
+							},
+						],
+					},
+				],
+			},
+			query,
+		);
+		expect(rows).toEqual([{ author: { amount: 9007199254740993n } }]);
+	});
+});
 
 beforeAll(async () => {
 	const pool = await getTestPool();

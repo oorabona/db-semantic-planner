@@ -45,12 +45,13 @@ import {
 	projectionlessCompiledQuery,
 	rebuildCompiledQuery,
 } from '@dbsp/types/adapter-sdk';
-import type { Pool, PoolClient } from 'pg';
+import type { Pool, PoolClient, QueryConfig } from 'pg';
 import { describe, expect, expectTypeOf, it, vi } from 'vitest';
+import { withMockDriverRows } from './__tests__/pg-driver-fixture.js';
 import {
-	createPgAdapter,
+	PgAdapter as AdapterClass,
+	createPgAdapter as createAdapter,
 	createPgCompileOnlyAdapter,
-	PgAdapter,
 	PgPreparedStatementReplayError,
 	PgTransactionAbortedError,
 } from './pgsql-adapter.js';
@@ -59,6 +60,10 @@ import {
 	derivePreparedStatementFingerprint,
 	derivePreparedStatementName,
 } from './prepared-statements.js';
+
+const createPgAdapter = withMockDriverRows(createAdapter);
+const PgAdapter = withMockDriverRows(AdapterClass);
+type PgAdapter = AdapterClass;
 
 // ============================================================================
 // Mock Pool
@@ -123,13 +128,35 @@ const cacheSchema = schema({
 	},
 });
 
-function captureReadFixture(rows: Record<string, unknown>[] = []) {
+function emptyDescription(
+	names: readonly string[],
+): Awaited<ReturnType<Pool['query']>> {
+	return {
+		rows: [],
+		rowCount: 0,
+		command: 'SELECT',
+		fields: names.map((name) => ({ name })),
+	} as unknown as Awaited<ReturnType<Pool['query']>>;
+}
+
+function positionalSubmission(text: unknown, values: unknown) {
+	return { text, values, rowMode: 'array' };
+}
+
+function submittedConfig(input: unknown): QueryConfig {
+	return input as QueryConfig;
+}
+
+function captureReadFixture(
+	rows: Record<string, unknown>[] = [],
+	names: readonly string[] = ['id'],
+) {
 	const pool = createMockPool();
 	vi.mocked(pool.query).mockResolvedValue({
 		rows,
 		rowCount: rows.length,
 		command: 'SELECT',
-		fields: [],
+		fields: names.map((name) => ({ name })),
 		oid: 0,
 	} as unknown as Awaited<ReturnType<Pool['query']>>);
 	const adapter = new PgAdapter(pool, { model: cacheSchema.model });
@@ -171,8 +198,8 @@ describe('captured compiled parameters', () => {
 		]);
 		await query.execute();
 		const sent = vi.mocked(pool.query).mock.lastCall;
-		expect(sent?.[0]).toBe(query.sql);
-		expect((sent as unknown[])[1]).toStrictEqual([
+		expect(submittedConfig(sent?.[0]).text).toBe(query.sql);
+		expect(submittedConfig(sent?.[0]).values).toStrictEqual([
 			['a', null],
 			['a', 'b'],
 		]);
@@ -202,8 +229,8 @@ describe('captured compiled parameters', () => {
 		getterValue = 'changed';
 		await result.execute();
 		const sent = vi.mocked(pool.query).mock.lastCall;
-		expect(sent?.[0]).toBe('SELECT CAST($1 AS text[])');
-		const leaves = ((sent as unknown[])[1] as unknown[][])[0]!;
+		expect(submittedConfig(sent?.[0]).text).toBe('SELECT CAST($1 AS text[])');
+		const leaves = submittedConfig(sent?.[0]).values![0] as unknown[];
 		expect(leaves[0]).toStrictEqual(new Date('2025-01-02T00:00:00.000Z'));
 		expect(Array.from(leaves[1] as Uint8Array)).toStrictEqual([10, 0]);
 		expect(JSON.stringify(leaves[2])).toBe('{"tag":"saved"}');
@@ -230,8 +257,8 @@ describe('captured compiled parameters', () => {
 		await result.execute();
 		expect(reads).toBe(0);
 		const sent = vi.mocked(pool.query).mock.lastCall;
-		expect(sent?.[0]).toBe('SELECT CAST($1 AS jsonb)');
-		expect(JSON.stringify(((sent as unknown[])[1] as unknown[])[0])).toBe(
+		expect(submittedConfig(sent?.[0]).text).toBe('SELECT CAST($1 AS jsonb)');
+		expect(JSON.stringify(submittedConfig(sent?.[0]).values![0])).toBe(
 			'{"nested":{"tag":"saved"}}',
 		);
 	});
@@ -268,8 +295,8 @@ describe('captured compiled parameters', () => {
 		expect(Object.isFrozen(result.parameters)).toBe(true);
 		await result.execute();
 		const sent = vi.mocked(pool.query).mock.lastCall;
-		expect(sent?.[0]).toBe('SELECT CAST($1 AS text[])');
-		const sentArray = ((sent as unknown[])[1] as unknown[][])[0]!;
+		expect(submittedConfig(sent?.[0]).text).toBe('SELECT CAST($1 AS text[])');
+		const sentArray = submittedConfig(sent?.[0]).values![0] as unknown[];
 		expect(
 			Object.is(publishedBuffer.buffer, (sentArray[0] as Buffer).buffer),
 		).toBe(false);
@@ -322,11 +349,15 @@ describe('captured compiled parameters', () => {
 		const plainHit = hitCounters();
 		await read([9, 8, 7]).all();
 		plainHit();
-		expect(pool.query).toHaveBeenLastCalledWith(plainSql, [[9, 8, 7]]);
+		expect(pool.query).toHaveBeenLastCalledWith(
+			positionalSubmission(plainSql, [[9, 8, 7]]),
+		);
 		const sparseHit = hitCounters();
 		await read([3, null]).all();
 		sparseHit();
-		expect(pool.query).toHaveBeenLastCalledWith(atTwo, [[3, null]]);
+		expect(pool.query).toHaveBeenLastCalledWith(
+			positionalSubmission(atTwo, [[3, null]]),
+		);
 		const hitValues = [5, null] as (number | null)[];
 		const hitQuery = read(hitValues);
 		const publishedHit = hitQuery.dump();
@@ -349,26 +380,26 @@ describe('captured compiled parameters', () => {
 		const secondHit = hitCounters();
 		await hitQuery.all();
 		secondHit();
-		expect(pool.query).toHaveBeenLastCalledWith(atTwo, [[5, null]]);
+		expect(pool.query).toHaveBeenLastCalledWith(
+			positionalSubmission(atTwo, [[5, null]]),
+		);
 		hitValues[0] = 6;
 		(publishedHit.params[0] as (number | string | null)[])[1] = 'published';
 		await hitQuery.all();
 		expect(observedQueries).toHaveLength(2);
 		executeSpy.mockRestore();
-		expect(pool.query).toHaveBeenLastCalledWith(atTwo, [[5, null]]);
+		expect(pool.query).toHaveBeenLastCalledWith(
+			positionalSubmission(atTwo, [[5, null]]),
+		);
 		const movedHit = hitCounters();
 		await read([null, 4]).all();
 		movedHit();
-		expect(pool.query).toHaveBeenLastCalledWith(atOne, [[null, 4]]);
+		expect(pool.query).toHaveBeenLastCalledWith(
+			positionalSubmission(atOne, [[null, 4]]),
+		);
 		await undefinedLeaf.all();
 		await sparseHole.all();
-		const pinnedQuery = vi.fn(async () => ({
-			rows: [],
-			rowCount: 0,
-			command: 'SELECT',
-			fields: [],
-			oid: 0,
-		}));
+		const pinnedQuery = vi.fn(async () => emptyDescription(['id']));
 		vi.mocked(pool.connect as () => Promise<PoolClient>).mockResolvedValue({
 			query: pinnedQuery,
 			release: vi.fn(),
@@ -378,7 +409,9 @@ describe('captured compiled parameters', () => {
 		await adapter.withPinnedConnection(async (pinned) => {
 			await pinned.execute(observedQueries[0]!);
 		});
-		expect(pinnedQuery).toHaveBeenCalledWith(atTwo, [[5, null]]);
+		expect(pinnedQuery).toHaveBeenCalledWith(
+			positionalSubmission(atTwo, [[5, null]]),
+		);
 	});
 
 	it('executes a selectExpression from its compile-time array value', async () => {
@@ -391,9 +424,9 @@ describe('captured compiled parameters', () => {
 		input[0] = 'changed';
 
 		await result.execute();
-		expect(pool.query).toHaveBeenLastCalledWith('SELECT CAST($1 AS text[])', [
-			['a', 'b'],
-		]);
+		expect(pool.query).toHaveBeenLastCalledWith(
+			positionalSubmission('SELECT CAST($1 AS text[])', [['a', 'b']]),
+		);
 	});
 });
 
@@ -426,16 +459,20 @@ describe('owned compiled reads', () => {
 		for (const id of [1, 2]) {
 			expect(await read(id)).toEqual([{ [column]: 'value' }]);
 			expect(pool.query).toHaveBeenLastCalledWith(
-				'SELECT records.extremely_long_camel_case_column_name_that_exceeds_postgresql_i FROM records WHERE records.id = $1',
-				[id],
+				positionalSubmission(
+					'SELECT records.extremely_long_camel_case_column_name_that_exceeds_postgresql_i FROM records WHERE records.id = $1',
+					[id],
+				),
 			);
 		}
 		const assertHit = hitCounters();
 		expect(await read(3)).toEqual([{ [column]: 'value' }]);
 		assertHit();
 		expect(pool.query).toHaveBeenLastCalledWith(
-			'SELECT records.extremely_long_camel_case_column_name_that_exceeds_postgresql_i FROM records WHERE records.id = $1',
-			[3],
+			positionalSubmission(
+				'SELECT records.extremely_long_camel_case_column_name_that_exceeds_postgresql_i FROM records WHERE records.id = $1',
+				[3],
+			),
 		);
 	});
 
@@ -473,9 +510,9 @@ describe('owned compiled reads', () => {
 			});
 		}
 		expect(vi.mocked(pool.query).mock.calls).toEqual([
-			[sql, [[3], 7]],
-			[sql, [[8], 7]],
-			[sql, [[12], 7]],
+			[positionalSubmission(sql, [[3], 7])],
+			[positionalSubmission(sql, [[8], 7])],
+			[positionalSubmission(sql, [[12], 7])],
 		]);
 		expect(stats.hits - hits).toBe(1);
 	});
@@ -508,33 +545,41 @@ describe('owned compiled reads', () => {
 			await read(project, path).all();
 			assertHit();
 			expect(vi.mocked(pool.query).mock.calls.length).toBe(calls + 1);
-			expect(pool.query).toHaveBeenLastCalledWith(query, [project, path]);
-			const [, values] = vi.mocked(pool.query).mock.lastCall as unknown as [
-				string,
-				unknown[],
-			];
+			expect(pool.query).toHaveBeenLastCalledWith(
+				positionalSubmission(query, [project, path]),
+			);
+			const values = submittedConfig(vi.mocked(pool.query).mock.lastCall?.[0])
+				.values!;
 			expect(Object.is(values[0], project)).toBe(true);
 			expect(Object.is(values[1], path)).toBe(true);
 		}
 		await read(1, null).all();
 		expect(pool.query).toHaveBeenLastCalledWith(
-			'SELECT files.id FROM files WHERE files.project_id = $1 AND files.path IS NULL ORDER BY files.path ASC NULLS FIRST LIMIT 1 OFFSET 5',
-			[1],
+			positionalSubmission(
+				'SELECT files.id FROM files WHERE files.project_id = $1 AND files.path IS NULL ORDER BY files.path ASC NULLS FIRST LIMIT 1 OFFSET 5',
+				[1],
+			),
 		);
 		await read(1, 'another').limit(2).all();
 		expect(pool.query).toHaveBeenLastCalledWith(
-			'SELECT files.id FROM files WHERE files.project_id = $1 AND files.path = $2 ORDER BY files.path ASC NULLS FIRST LIMIT 2 OFFSET 5',
-			[1, 'another'],
+			positionalSubmission(
+				'SELECT files.id FROM files WHERE files.project_id = $1 AND files.path = $2 ORDER BY files.path ASC NULLS FIRST LIMIT 2 OFFSET 5',
+				[1, 'another'],
+			),
 		);
 		await read(1, 'another').offset(6).all();
 		expect(pool.query).toHaveBeenLastCalledWith(
-			'SELECT files.id FROM files WHERE files.project_id = $1 AND files.path = $2 ORDER BY files.path ASC NULLS FIRST LIMIT 1 OFFSET 6',
-			[1, 'another'],
+			positionalSubmission(
+				'SELECT files.id FROM files WHERE files.project_id = $1 AND files.path = $2 ORDER BY files.path ASC NULLS FIRST LIMIT 1 OFFSET 6',
+				[1, 'another'],
+			),
 		);
 		await read(1, 'another', 'last').all();
 		expect(pool.query).toHaveBeenLastCalledWith(
-			'SELECT files.id FROM files WHERE files.project_id = $1 AND files.path = $2 ORDER BY files.path ASC NULLS LAST LIMIT 1 OFFSET 5',
-			[1, 'another'],
+			positionalSubmission(
+				'SELECT files.id FROM files WHERE files.project_id = $1 AND files.path = $2 ORDER BY files.path ASC NULLS LAST LIMIT 1 OFFSET 5',
+				[1, 'another'],
+			),
 		);
 	});
 
@@ -550,8 +595,10 @@ describe('owned compiled reads', () => {
 		const variant = Object.assign([1], { kind: 'param', value: [2] });
 		await read(variant).all();
 		expect(pool.query).toHaveBeenLastCalledWith(
-			'SELECT files.id FROM files WHERE files.id = ANY ($1)',
-			[[1]],
+			positionalSubmission(
+				'SELECT files.id FROM files WHERE files.id = ANY ($1)',
+				[[1]],
+			),
 		);
 		expect(read(variant).dump().meta?.compileCache).toEqual({
 			state: 'bypassed',
@@ -560,12 +607,14 @@ describe('owned compiled reads', () => {
 		const branded = brandValue([7], EXPRESSION_BRAND, true);
 		await read(branded).all();
 		expect(pool.query).toHaveBeenLastCalledWith(
-			'SELECT files.id FROM files WHERE files.id = ANY ($1)',
-			[[7]],
+			positionalSubmission(
+				'SELECT files.id FROM files WHERE files.id = ANY ($1)',
+				[[7]],
+			),
 		);
-		expect(vi.mocked(pool.query).mock.lastCall?.[1]?.[0]).toStrictEqual(
-			branded,
-		);
+		expect(
+			submittedConfig(vi.mocked(pool.query).mock.lastCall?.[0]).values?.[0],
+		).toStrictEqual(branded);
 		expect(vi.mocked(pool.query).mock.lastCall?.[1]?.[0]).not.toBe(branded);
 		expect(read(branded).dump().meta?.compileCache).toEqual({
 			state: 'bypassed',
@@ -609,10 +658,7 @@ describe('owned compiled reads', () => {
 			things: { id: { type: 'integer', primaryKey: true }, payload: 'jsonb' },
 		});
 		const pool = createMockPool();
-		vi.mocked(pool.query).mockResolvedValue({
-			rows: [],
-			rowCount: 0,
-		} as unknown as Awaited<ReturnType<Pool['query']>>);
+		vi.mocked(pool.query).mockResolvedValue(emptyDescription(['id']));
 		const adapter = createPgAdapter(pool, { model: db.model });
 		const orm = createOrm({ schema: db, adapter });
 		const control = createOrm({ schema: db, adapter, compileCache: false });
@@ -662,18 +708,20 @@ describe('owned compiled reads', () => {
 			reflection.mockClear();
 			await read(orm, condition).where(eq('id', 11)).all();
 			expect(pool.query).toHaveBeenLastCalledWith(
-				expectedJson + ' AND things.id = $3',
-				['color', 'blue', 11],
+				positionalSubmission(expectedJson + ' AND things.id = $3', [
+					'color',
+					'blue',
+					11,
+				]),
 			);
 			expect(get).toHaveBeenCalledTimes(expectedCalls);
 			expect(reflection).toHaveBeenCalledTimes(expectedReflection);
 			get.mockClear();
 			reflection.mockClear();
 			await read(orm, condition).all();
-			expect(pool.query).toHaveBeenLastCalledWith(expectedJson, [
-				'color',
-				'blue',
-			]);
+			expect(pool.query).toHaveBeenLastCalledWith(
+				positionalSubmission(expectedJson, ['color', 'blue']),
+			);
 			expect(read(orm, condition).dump().meta?.compileCache).toEqual({
 				state: 'bypassed',
 				reason: 'construct',
@@ -693,8 +741,10 @@ describe('owned compiled reads', () => {
 		const decorated = read(orm, { kind: 'and', conditions: remapped });
 		await decorated.all();
 		expect(pool.query).toHaveBeenLastCalledWith(
-			'SELECT things.id FROM things WHERE things.id = $1',
-			[16],
+			positionalSubmission(
+				'SELECT things.id FROM things WHERE things.id = $1',
+				[16],
+			),
 		);
 		expect(decorated.dump().meta?.compileCache).toEqual({
 			state: 'bypassed',
@@ -722,8 +772,10 @@ describe('owned compiled reads', () => {
 		for (const [condition, reason, value] of rejectionCases) {
 			await read(orm, condition).all();
 			expect(pool.query).toHaveBeenLastCalledWith(
-				'SELECT things.id FROM things WHERE things.id = $1',
-				[value ?? ('value' in condition && condition.value)],
+				positionalSubmission(
+					'SELECT things.id FROM things WHERE things.id = $1',
+					[value ?? ('value' in condition && condition.value)],
+				),
 			);
 			expect(read(orm, condition).dump().meta?.compileCache).toEqual({
 				state: 'bypassed',
@@ -733,7 +785,10 @@ describe('owned compiled reads', () => {
 	});
 
 	it('keeps repeated slots, alias identities and scalar classes equal to a fresh compile', async () => {
-		const { orm, pool, adapter } = captureReadFixture();
+		const { orm, pool, adapter } = captureReadFixture(
+			[],
+			['id', 'mtime_ns', 'ctime_ns'],
+		);
 		const control = createOrm({
 			schema: cacheSchema,
 			adapter,
@@ -767,9 +822,11 @@ describe('owned compiled reads', () => {
 			expect(vi.mocked(pool.query).mock.calls.length).toBe(calls + 1);
 			expect(actualRows).toEqual(expectedRows);
 			const actual = vi.mocked(pool.query).mock.lastCall;
-			expect(actual?.[0]).toBe(expected?.[0]);
-			const values = expected?.[1] as unknown as unknown[];
-			const actualValues = actual?.[1] as unknown as unknown[];
+			expect(submittedConfig(actual?.[0]).text).toBe(
+				submittedConfig(expected?.[0]).text,
+			);
+			const values = submittedConfig(expected?.[0]).values!;
+			const actualValues = submittedConfig(actual?.[0]).values!;
 			expect(actualValues).toHaveLength(values.length);
 			for (const [index, value] of values.entries()) {
 				expect(actualValues[index]).toStrictEqual(value);
@@ -800,6 +857,7 @@ describe('owned compiled reads', () => {
 				.join('file', { as: alias })
 				.columns(['id', relationColumn(alias, 'path', 'path')])
 				.where(eq('id', value));
+		vi.mocked(pool.query).mockResolvedValue(emptyDescription(['id', 'path']));
 		await joined(orm, 'writer', 1).all();
 		await joined(orm, 'writer', 2).all();
 		const stats = observeCompileCache();
@@ -819,6 +877,7 @@ describe('owned compiled reads', () => {
 			);
 		}
 		const aliasOnlyRoot = createOrm({ schema: cacheSchema, adapter });
+		vi.mocked(pool.query).mockResolvedValue(emptyDescription(['id']));
 		const aliasOnly = (alias: string, value: number) =>
 			aliasOnlyRoot
 				.select('symbols')
@@ -833,8 +892,10 @@ describe('owned compiled reads', () => {
 		expect(stats.hits).toBe(hitsBeforeAlias);
 		expect(vi.mocked(pool.query).mock.calls.length).toBe(callsBeforeAlias + 1);
 		expect(pool.query).toHaveBeenLastCalledWith(
-			'SELECT symbols.id FROM symbols JOIN files AS w2 ON symbols.file_id = w2.id WHERE symbols.id = $1',
-			[3],
+			positionalSubmission(
+				'SELECT symbols.id FROM symbols JOIN files AS w2 ON symbols.file_id = w2.id WHERE symbols.id = $1',
+				[3],
+			),
 		);
 		const typedAny = (root: typeof orm, values: readonly unknown[]) =>
 			root
@@ -846,6 +907,7 @@ describe('owned compiled reads', () => {
 						eq('caller_file_id', 7),
 					),
 				);
+		vi.mocked(pool.query).mockResolvedValue(emptyDescription(['callee_id']));
 		await typedAny(orm, [1]).all();
 		await typedAny(orm, [2]).all();
 		for (const values of [
@@ -861,9 +923,9 @@ describe('owned compiled reads', () => {
 				await typedAny(orm, [null, 1, 1]).all();
 			}
 			await check(typedAny(control, values), typedAny(orm, values));
-			expect(vi.mocked(pool.query).mock.lastCall?.[1]?.[0]).toStrictEqual(
-				values,
-			);
+			expect(
+				submittedConfig(vi.mocked(pool.query).mock.lastCall?.[0]).values?.[0],
+			).toStrictEqual(values);
 		}
 	});
 
@@ -919,7 +981,7 @@ describe('owned compiled reads', () => {
 
 	it('routes scoped reads to their own clients and compiler scope', async () => {
 		const { orm, pool } = captureReadFixture();
-		const query = vi.fn(async () => ({ rows: [], rowCount: 0 }));
+		const query = vi.fn(async () => emptyDescription(['id']));
 		const client = {
 			query,
 			release: vi.fn(),
@@ -953,7 +1015,11 @@ describe('owned compiled reads', () => {
 			await read(scoped, 7).all();
 		});
 		transactionHit();
-		expect(query.mock.calls).toEqual([['BEGIN'], [sql, [7]], ['COMMIT']]);
+		expect(query.mock.calls).toEqual([
+			['BEGIN'],
+			[positionalSubmission(sql, [7])],
+			['COMMIT'],
+		]);
 		query.mockClear();
 		const pinnedHit = hitCounters();
 		await orm.withPinnedConnection(async (scoped) => {
@@ -961,7 +1027,7 @@ describe('owned compiled reads', () => {
 			await read(scoped, 8).all();
 		});
 		pinnedHit();
-		expect(query.mock.calls).toEqual([[sql, [8]]]);
+		expect(query.mock.calls).toEqual([[positionalSubmission(sql, [8])]]);
 		expect(pool.query).toHaveBeenCalledTimes(2);
 		const scoped = orm.withSchema('alt');
 		expect(context(scoped)).toBe(compiler);
@@ -971,8 +1037,10 @@ describe('owned compiled reads', () => {
 		await read(scoped, 9).all();
 		expect(observeCompileCache().hits).toBe(unique);
 		expect(pool.query).toHaveBeenLastCalledWith(
-			'SELECT files.id FROM alt.files WHERE files.id = $1',
-			[9],
+			positionalSubmission(
+				'SELECT files.id FROM alt.files WHERE files.id = $1',
+				[9],
+			),
 		);
 		for (const [current, table] of [
 			[scoped, 'alt.files'],
@@ -1037,10 +1105,7 @@ describe('owned compiled reads', () => {
 		const counts = observeCompileCache();
 		const before = counts.captures;
 		const pool = createMockPool();
-		vi.mocked(pool.query).mockResolvedValue({
-			rows: [],
-			rowCount: 0,
-		} as unknown as Awaited<ReturnType<Pool['query']>>);
+		vi.mocked(pool.query).mockResolvedValue(emptyDescription(['id']));
 		const adapter = createPgAdapter(pool, { model: source });
 		const first = createOrm({ model: source, adapter });
 		const disabled = createOrm({ model: source, adapter, compileCache: false });
@@ -1054,8 +1119,7 @@ describe('owned compiled reads', () => {
 			for (const id of [1, 2]) {
 				await read(orm).where(eq('id', id)).all();
 				expect(pool.query).toHaveBeenLastCalledWith(
-					left + ' WHERE posts.id = $1',
-					[id],
+					positionalSubmission(left + ' WHERE posts.id = $1', [id]),
 				);
 			}
 		}
@@ -1076,19 +1140,16 @@ describe('owned compiled reads', () => {
 		await read(first).where(eq('id', 7)).all();
 		hit();
 		expect(pool.query).toHaveBeenLastCalledWith(
-			left + ' WHERE posts.id = $1',
-			[7],
+			positionalSubmission(left + ' WHERE posts.id = $1', [7]),
 		);
 		await read(first).where(eq('id', 8)).limit(2).all();
 		expect(pool.query).toHaveBeenLastCalledWith(
-			left + ' WHERE posts.id = $1 LIMIT 2',
-			[8],
+			positionalSubmission(left + ' WHERE posts.id = $1 LIMIT 2', [8]),
 		);
 		for (const orm of [disabled, otherRoot]) {
 			await read(orm).where(eq('id', 7)).all();
 			expect(pool.query).toHaveBeenLastCalledWith(
-				left + ' WHERE posts.id = $1',
-				[7],
+				positionalSubmission(left + ' WHERE posts.id = $1', [7]),
 			);
 		}
 		for (const orm of [first, disabled, otherRoot]) {
@@ -1099,8 +1160,10 @@ describe('owned compiled reads', () => {
 			});
 			await query.exists();
 			expect(pool.query).toHaveBeenLastCalledWith(
-				'SELECT EXISTS (SELECT 1 FROM posts JOIN authors AS author ON posts.author_id = author.id WHERE posts.id = $1 LIMIT 1) AS "exists"',
-				[7],
+				positionalSubmission(
+					'SELECT EXISTS (SELECT 1 FROM posts JOIN authors AS author ON posts.author_id = author.id WHERE posts.id = $1 LIMIT 1) AS "exists"',
+					[7],
+				),
 			);
 		}
 		expect(first.tables.posts).toHaveProperty('label');
@@ -1176,8 +1239,7 @@ describe('owned compiled reads', () => {
 		).not.toBe(snapshot);
 		await read(capturedRight).where(eq('id', 1)).all();
 		expect(pool.query).toHaveBeenLastCalledWith(
-			right + ' WHERE posts.id = $1',
-			[1],
+			positionalSubmission(right + ' WHERE posts.id = $1', [1]),
 		);
 		const rightAdapter = new PgAdapter(undefined, { model: rightModel });
 		vi.spyOn(rightAdapter, 'compile');
@@ -1247,8 +1309,7 @@ describe('owned compiled reads', () => {
 			});
 			await read(first).unionAll(read(other)).all();
 			expect(pool.query).toHaveBeenLastCalledWith(
-				`${left} UNION ALL ${right}`,
-				[],
+				positionalSubmission(`${left} UNION ALL ${right}`, []),
 			);
 		}
 		expect(replacement).not.toHaveBeenCalled();
@@ -1317,11 +1378,18 @@ describe('owned compiled reads', () => {
 				outputKeyMap: [['out', 'logical']],
 			}),
 		).toBe(362);
+		expect(
+			chargedReadEntry('key', {
+				sql: 'SELECT $1',
+				parameterCount: 1,
+				positions: [[0]],
+				columnMetadata: [['out', { table: 't', column: 'c', js: 'bigint' }]],
+				outputKeyMap: [['out', 'logical']],
+				resultProjection: 'opaque adapter value',
+			}),
+		).toBe(402);
 		const pool = createMockPool();
-		vi.mocked(pool.query).mockResolvedValue({
-			rows: [],
-			rowCount: 0,
-		} as unknown as Awaited<ReturnType<Pool['query']>>);
+		vi.mocked(pool.query).mockResolvedValue(emptyDescription(['id']));
 		const fixed = {
 			schema: cacheSchema,
 			adapter: new PgAdapter(pool, { model: cacheSchema.model }),
@@ -1393,6 +1461,20 @@ describe('owned compiled reads', () => {
 		const sample = createOrm(fixed);
 		await read(sample, 1).all();
 		await read(sample, 1).all();
+		const wideFields = [
+			'id',
+			'file_id',
+			'parent_id',
+			'kind',
+			'name',
+			'signature',
+			'start_line',
+			'end_line',
+			'start_col',
+			'end_col',
+			'file_path',
+		];
+		vi.mocked(pool.query).mockResolvedValueOnce(emptyDescription(wideFields));
 		await wide(sample).all();
 		const [point, seen] = inspect(sample).entries;
 		if (!point || !seen) throw new Error('Missing byte-budget fixture entry');
@@ -1408,7 +1490,10 @@ describe('owned compiled reads', () => {
 		await read(bounded, 1).all();
 		const stats = observeCompileCache();
 		const before = { ...stats };
-		for (let visit = 0; visit < 3; visit++) await wide(bounded).all();
+		for (let visit = 0; visit < 3; visit++) {
+			vi.mocked(pool.query).mockResolvedValueOnce(emptyDescription(wideFields));
+			await wide(bounded).all();
+		}
 		expect(stats.compiles - before.compiles).toBe(3);
 		expect(stats.templates - before.templates).toBe(1);
 		expect(wide(bounded).dump().meta?.compileCache).toEqual({
@@ -1428,10 +1513,7 @@ describe('owned compiled reads', () => {
 			},
 		});
 		const pool = createMockPool();
-		vi.mocked(pool.query).mockResolvedValue({
-			rows: [],
-			rowCount: 0,
-		} as unknown as Awaited<ReturnType<Pool['query']>>);
+		vi.mocked(pool.query).mockResolvedValue(emptyDescription(['id']));
 		const orm = createOrm({
 			schema: db,
 			adapter: createPgAdapter(pool, { model: db.model }),
@@ -1446,8 +1528,10 @@ describe('owned compiled reads', () => {
 		const attempts = { ...stats };
 		await read([1, 2]).all();
 		expect(pool.query).toHaveBeenLastCalledWith(
-			'SELECT things.id FROM things WHERE things.code = ANY ($1)',
-			[[1, 2]],
+			positionalSubmission(
+				'SELECT things.id FROM things WHERE things.code = ANY ($1)',
+				[[1, 2]],
+			),
 		);
 		expect(attempts.templates - before.templates).toBe(1);
 		expect(stats.templates).toBe(attempts.templates);
@@ -1463,10 +1547,9 @@ describe('owned compiled reads', () => {
 			buffer: Object.fromEntries(names.map((name) => [name, 'text' as const])),
 		});
 		const pool = createMockPool();
-		vi.mocked(pool.query).mockResolvedValue({
-			rows: [],
-			rowCount: 0,
-		} as unknown as Awaited<ReturnType<Pool['query']>>);
+		vi.mocked(pool.query).mockResolvedValue(
+			emptyDescription(names.map((name) => name.slice(0, 63))),
+		);
 		const orm = createOrm({
 			schema: db,
 			adapter: createPgAdapter(pool, { model: db.model }),
@@ -1506,7 +1589,22 @@ describe('owned compiled reads', () => {
 	});
 	it('reuses the compiled SQL of a repeated point read', async () => {
 		const { orm, pool, adapter } = captureReadFixture([
-			{ id: 8, mtime_ns: '10000000000001', ctime_ns: '10000000000002' },
+			{
+				id: 8,
+				project_id: 7,
+				path: 'lib/c.ts',
+				language: 'TypeScript',
+				hash: 'hash',
+				line_count: 7,
+				size: 12,
+				mtime_ns: '10000000000001',
+				ctime_ns: '10000000000002',
+				status: 'ok',
+				skip_reason: null,
+				dirty_at: null,
+				parser_model_version: null,
+				classified_max_file_size: null,
+			},
 		]);
 		const calls = vi.spyOn(adapter, 'executeWithMeta');
 		const read = (project: number, path: string) =>
@@ -1536,18 +1634,33 @@ describe('owned compiled reads', () => {
 		const row = await read(7, 'lib/c.ts');
 		assertHit();
 		expect(pool.query).toHaveBeenLastCalledWith(
-			'SELECT files.id, files.project_id, files.path, files.language, files.hash, files.line_count, files.size, files.mtime_ns, files.ctime_ns, files.status, files.skip_reason, files.dirty_at, files.parser_model_version, files.classified_max_file_size FROM files WHERE files.project_id = $1 AND files.path = $2 LIMIT 1',
-			[7, 'lib/c.ts'],
+			positionalSubmission(
+				'SELECT files.id, files.project_id, files.path, files.language, files.hash, files.line_count, files.size, files.mtime_ns, files.ctime_ns, files.status, files.skip_reason, files.dirty_at, files.parser_model_version, files.classified_max_file_size FROM files WHERE files.project_id = $1 AND files.path = $2 LIMIT 1',
+				[7, 'lib/c.ts'],
+			),
 		);
 		expect(row).toEqual({
 			id: 8,
+			project_id: 7,
+			path: 'lib/c.ts',
+			language: 'TypeScript',
+			hash: 'hash',
+			line_count: 7,
+			size: 12,
 			mtime_ns: 10000000000001n,
 			ctime_ns: 10000000000002n,
+			status: 'ok',
+			skip_reason: null,
+			dirty_at: null,
+			parser_model_version: null,
+			classified_max_file_size: null,
 		});
 		const fresh = calls.mock.calls[0]?.[0];
 		const hit = calls.mock.calls[2]?.[0];
 		expect(hit?.columnMetadata?.size).toBe(2);
 		expect(hit?.outputKeyMap?.size).toBe(14);
+		expect(hit?.resultProjection).toBeDefined();
+		expect(hit?.resultProjection).toBe(fresh?.resultProjection);
 		expect([...(hit?.columnMetadata ?? [])]).toEqual([
 			...(fresh?.columnMetadata ?? []),
 		]);
@@ -1557,7 +1670,34 @@ describe('owned compiled reads', () => {
 	});
 
 	it('reuses a joined point read with relation columns and ordering', async () => {
-		const { orm, pool } = captureReadFixture();
+		const { orm, pool } = captureReadFixture(
+			[],
+			[
+				'id',
+				'file_id',
+				'parent_id',
+				'kind',
+				'name',
+				'signature',
+				'start_line',
+				'end_line',
+				'start_col',
+				'end_col',
+				'body_hash',
+				'parameters_hash',
+				'doc_comment',
+				'type_annotation',
+				'exported',
+				'is_async',
+				'name_searchable',
+				'doc_searchable',
+				'llm_description',
+				'description_stale',
+				'file_path',
+				'file_language',
+				'file_hash',
+			],
+		);
 		const read = (
 			fileId: number,
 			name: string,
@@ -1602,21 +1742,36 @@ describe('owned compiled reads', () => {
 		await read(9, 'last');
 		assertHit();
 		expect(pool.query).toHaveBeenLastCalledWith(
-			`${prefix}symbols.start_line ASC, symbols.start_col ASC, symbols.id ASC LIMIT 1`,
-			[9, 'last'],
+			positionalSubmission(
+				`${prefix}symbols.start_line ASC, symbols.start_col ASC, symbols.id ASC LIMIT 1`,
+				[9, 'last'],
+			),
 		);
 		const stats = observeCompileCache();
 		const hits = stats.hits;
 		await read(9, 'last', 'desc');
 		expect(stats.hits).toBe(hits);
 		expect(pool.query).toHaveBeenLastCalledWith(
-			`${prefix}symbols.start_line DESC, symbols.start_col ASC, symbols.id ASC LIMIT 1`,
-			[9, 'last'],
+			positionalSubmission(
+				`${prefix}symbols.start_line DESC, symbols.start_col ASC, symbols.id ASC LIMIT 1`,
+				[9, 'last'],
+			),
 		);
 	});
 
 	it('rebinds an any array and a string slot', async () => {
-		const { orm, pool } = captureReadFixture();
+		const { orm, pool } = captureReadFixture(
+			[],
+			[
+				'callee_id',
+				'name',
+				'caller_file_id',
+				'file_project_id',
+				'file_path',
+				'call_line',
+				'edge_type',
+			],
+		);
 		const read = (
 			node: ReturnType<typeof any>,
 			project: number,
@@ -1653,15 +1808,15 @@ describe('owned compiled reads', () => {
 		await read(node, 3, 'jsx');
 		assertHit();
 		expect(pool.query).toHaveBeenLastCalledWith(
-			'SELECT calls.callee_id, caller.name AS name, calls.caller_file_id, "callerFile".project_id AS file_project_id, "callerFile".path AS file_path, calls.call_line, calls.edge_type FROM calls LEFT JOIN symbols AS caller ON calls.caller_id = caller.id JOIN files AS "callerFile" ON calls.caller_file_id = "callerFile".id WHERE calls.callee_id = ANY ($1) AND "callerFile".project_id = $2 AND (calls.reference_kind IS NULL OR calls.reference_kind <> $3) ORDER BY calls.callee_id ASC, "callerFile".path ASC, calls.call_line ASC',
-			[[4, 6], 3, 'jsx'],
+			positionalSubmission(
+				'SELECT calls.callee_id, caller.name AS name, calls.caller_file_id, "callerFile".project_id AS file_project_id, "callerFile".path AS file_path, calls.call_line, calls.edge_type FROM calls LEFT JOIN symbols AS caller ON calls.caller_id = caller.id JOIN files AS "callerFile" ON calls.caller_file_id = "callerFile".id WHERE calls.callee_id = ANY ($1) AND "callerFile".project_id = $2 AND (calls.reference_kind IS NULL OR calls.reference_kind <> $3) ORDER BY calls.callee_id ASC, "callerFile".path ASC, calls.call_line ASC',
+				[[4, 6], 3, 'jsx'],
+			),
 		);
-		const call = vi.mocked(pool.query).mock.lastCall as unknown as [
-			string,
-			unknown[],
-		];
-		expect(call[1][0]).toStrictEqual(node.values);
-		expect(call[1][0]).not.toBe(node.values);
+		const values = submittedConfig(vi.mocked(pool.query).mock.lastCall?.[0])
+			.values!;
+		expect(values[0]).toStrictEqual(node.values);
+		expect(values[0]).not.toBe(node.values);
 	});
 
 	it('preserves explicit mutation preview model and schema fallback', () => {
@@ -1854,6 +2009,15 @@ describe('owned compiled reads', () => {
 		setLogger(silentLogger);
 		try {
 			for (const [label, reason, make] of excluded) {
+				const names =
+					label === 'include'
+						? ['id', 'children_json']
+						: label === 'recursive include'
+							? ['id', 'parent_json']
+							: label === 'aggregate'
+								? ['id', 'count']
+								: ['id'];
+				vi.mocked(pool.query).mockResolvedValue(emptyDescription(names));
 				await make(control).all();
 				const expected = vi.mocked(pool.query).mock.lastCall;
 				const candidate = make(orm);
@@ -2001,8 +2165,10 @@ describe('owned compiled reads', () => {
 			await read(3).all();
 			assertHit();
 			expect(pool.query).toHaveBeenLastCalledWith(
-				'SELECT files.id FROM files WHERE files.id = ANY ($1)',
-				[[3]],
+				positionalSubmission(
+					'SELECT files.id FROM files WHERE files.id = ANY ($1)',
+					[[3]],
+				),
 			);
 			expect(read(4).limit(2).dump()).toMatchObject({
 				sql: 'SELECT files.id FROM files WHERE files.id = ANY ($1) LIMIT 2',
@@ -2028,8 +2194,10 @@ describe('owned compiled reads', () => {
 				);
 				await root.select('files').columns(['id']).where(eq('id', 7)).all();
 				expect(pool.query).toHaveBeenLastCalledWith(
-					'SELECT files.id FROM files WHERE files.id = $1',
-					[7],
+					positionalSubmission(
+						'SELECT files.id FROM files WHERE files.id = $1',
+						[7],
+					),
 				);
 			}
 		} finally {
@@ -2048,10 +2216,7 @@ describe('owned compiled reads', () => {
 			authors: { id: { type: 'integer', primaryKey: true } },
 		});
 		const pool = createMockPool();
-		vi.mocked(pool.query).mockResolvedValue({
-			rows: [],
-			rowCount: 0,
-		} as unknown as Awaited<ReturnType<Pool['query']>>);
+		vi.mocked(pool.query).mockResolvedValue(emptyDescription(['id']));
 		const model = db.model;
 		const relationship = model.getRelation('posts.author');
 		if (!relationship) throw new Error('Missing author relationship');
@@ -2142,10 +2307,12 @@ describe('owned compiled reads', () => {
 					await read(id).all();
 					expect(compile.mock.lastCall?.[1]?.model, label).toBe(source);
 					expect(pool.query, label).toHaveBeenLastCalledWith(
-						'SELECT posts.id FROM posts JOIN authors AS author ON posts."' +
-							key +
-							'" = author.id WHERE posts.id = $1',
-						[id],
+						positionalSubmission(
+							'SELECT posts.id FROM posts JOIN authors AS author ON posts."' +
+								key +
+								'" = author.id WHERE posts.id = $1',
+							[id],
+						),
 					);
 				}
 				expect(compile, label).toHaveBeenCalledTimes(3);
@@ -2264,11 +2431,23 @@ insert into audits set id = 2 | select id | bind written
 owners | where id in (src | select id) | select id`.all();
 		expect(query.mock.calls).toEqual([
 			['BEGIN'],
-			['SELECT owners.id FROM owners WHERE owners.id = $1', [1]],
-			['INSERT INTO audits (id) VALUES ($1) RETURNING audits.id AS id', [2]],
 			[
-				'WITH src(id) AS (SELECT NULL::integer AS id WHERE false UNION ALL VALUES (CAST($1 AS integer))) SELECT owners.id FROM owners WHERE owners.id = ANY (SELECT src_subq_0.id FROM src AS src_subq_0)',
-				[1],
+				positionalSubmission(
+					'SELECT owners.id FROM owners WHERE owners.id = $1',
+					[1],
+				),
+			],
+			[
+				positionalSubmission(
+					'INSERT INTO audits (id) VALUES ($1) RETURNING audits.id AS id',
+					[2],
+				),
+			],
+			[
+				positionalSubmission(
+					'WITH src(id) AS (SELECT NULL::integer AS id WHERE false UNION ALL VALUES (CAST($1 AS integer))) SELECT owners.id FROM owners WHERE owners.id = ANY (SELECT src_subq_0.id FROM src AS src_subq_0)',
+					[1],
+				),
 			],
 			['COMMIT'],
 		]);
@@ -3100,7 +3279,9 @@ describe('PgAdapter', () => {
 			expect(results).toEqual(mockRows);
 			expect(results).not.toHaveProperty('rowCount');
 			expect(results).not.toHaveProperty('command');
-			expect(pool.query).toHaveBeenCalledWith(query.sql, query.parameters);
+			expect(pool.query).toHaveBeenCalledWith(
+				positionalSubmission(query.sql, query.parameters),
+			);
 		});
 
 		it('uses a named config object only after the second eligible compiled execution', async () => {
@@ -3117,8 +3298,12 @@ describe('PgAdapter', () => {
 			await expect(adapter.execute(query)).resolves.toEqual([{ id: 7 }]);
 
 			expect(pool.connect).not.toHaveBeenCalled();
-			expect(pool.query).toHaveBeenNthCalledWith(1, query.sql, [7]);
+			expect(pool.query).toHaveBeenNthCalledWith(
+				1,
+				positionalSubmission(query.sql, [7]),
+			);
 			expect(pool.query).toHaveBeenNthCalledWith(2, {
+				rowMode: 'array',
 				name: expect.stringMatching(/^dbsp_ps_[0-9a-f]{32}$/),
 				text: query.sql,
 				values: [7],
@@ -3149,6 +3334,7 @@ describe('PgAdapter', () => {
 			await expect(adapter.execute(queryB)).resolves.toEqual([{ id: 8 }]);
 
 			expect(pool.query).toHaveBeenNthCalledWith(4, {
+				rowMode: 'array',
 				name: derivePreparedStatementName(sqlB),
 				text: sqlB,
 				values: [8],
@@ -3174,7 +3360,10 @@ describe('PgAdapter', () => {
 			await expect(serverAdapter.execute(queryB)).resolves.toEqual([{ id: 8 }]);
 			await expect(serverAdapter.execute(queryB)).resolves.toEqual([{ id: 8 }]);
 
-			expect(serverPool.query).toHaveBeenNthCalledWith(4, sqlB, [8]);
+			expect(serverPool.query).toHaveBeenNthCalledWith(
+				4,
+				positionalSubmission(sqlB, [8]),
+			);
 		});
 
 		it('aborts a reservation when named parameter iteration throws before submission', async () => {
@@ -3328,9 +3517,13 @@ describe('PgAdapter', () => {
 					) {
 						return Promise.reject({ code: '25P01', severity: 'ERROR' });
 					}
-					if (typeof statement === 'object' && statement.text === sqlA)
+					if (
+						typeof statement === 'object' &&
+						statement.text === sqlA &&
+						statement.name
+					)
 						return Promise.reject(error);
-					if (statement === sqlA)
+					if (submittedConfig(statement).text === sqlA)
 						return Promise.resolve({ rows: [{ id: 7 }], rowCount: 1 } as any);
 					return Promise.resolve({ rows: [{ id: 8 }], rowCount: 1 } as any);
 				});
@@ -3345,6 +3538,7 @@ describe('PgAdapter', () => {
 				await expect(adapter.execute(queryB)).resolves.toEqual([{ id: 8 }]);
 
 				expect(client.query).toHaveBeenNthCalledWith(8, {
+					rowMode: 'array',
 					name: derivePreparedStatementName(sqlB),
 					text: sqlB,
 					values: [8],
@@ -3368,9 +3562,13 @@ describe('PgAdapter', () => {
 				) {
 					return Promise.reject({ code: '25P01', severity: 'ERROR' });
 				}
-				if (typeof statement === 'object' && statement.text === sqlA)
+				if (
+					typeof statement === 'object' &&
+					statement.text === sqlA &&
+					statement.name
+				)
 					return Promise.reject(error);
-				if (statement === sqlA)
+				if (submittedConfig(statement).text === sqlA)
 					return Promise.resolve({ rows: [{ id: 7 }], rowCount: 1 } as any);
 				return Promise.resolve({ rows: [{ id: 8 }], rowCount: 1 } as any);
 			});
@@ -3384,7 +3582,10 @@ describe('PgAdapter', () => {
 			await expect(adapter.execute(queryB)).resolves.toEqual([{ id: 8 }]);
 			await expect(adapter.execute(queryB)).resolves.toEqual([{ id: 8 }]);
 
-			expect(client.query).toHaveBeenNthCalledWith(8, sqlB, [8]);
+			expect(client.query).toHaveBeenNthCalledWith(
+				8,
+				positionalSubmission(sqlB, [8]),
+			);
 		});
 
 		it.each(['EPIPE', 'EPERM'])(
@@ -3411,6 +3612,7 @@ describe('PgAdapter', () => {
 				await expect(adapter.execute(queryB)).resolves.toEqual([{ id: 8 }]);
 
 				expect(pool.query).toHaveBeenNthCalledWith(4, {
+					rowMode: 'array',
 					name: derivePreparedStatementName(sqlB),
 					text: sqlB,
 					values: [8],
@@ -3446,8 +3648,14 @@ describe('PgAdapter', () => {
 			await adapter.execute(query);
 			await adapter.execute(query);
 
-			expect(pool.query).toHaveBeenNthCalledWith(1, query.sql, []);
-			expect(pool.query).toHaveBeenNthCalledWith(2, query.sql, []);
+			expect(pool.query).toHaveBeenNthCalledWith(
+				1,
+				positionalSubmission(query.sql, []),
+			);
+			expect(pool.query).toHaveBeenNthCalledWith(
+				2,
+				positionalSubmission(query.sql, []),
+			);
 		});
 
 		it.each([
@@ -3496,12 +3704,19 @@ describe('PgAdapter', () => {
 				});
 
 				expect(client.query).toHaveBeenNthCalledWith(2, {
+					rowMode: 'array',
 					name: derivePreparedStatementName(sql),
 					text: sql,
 					values: [7],
 				});
-				expect(client.query).toHaveBeenNthCalledWith(3, sql, [7]);
-				expect(client.query).toHaveBeenNthCalledWith(4, sql, [7]);
+				expect(client.query).toHaveBeenNthCalledWith(
+					3,
+					positionalSubmission(sql, [7]),
+				);
+				expect(client.query).toHaveBeenNthCalledWith(
+					4,
+					positionalSubmission(sql, [7]),
+				);
 			},
 		);
 
@@ -3746,6 +3961,7 @@ describe('PgAdapter', () => {
 			});
 
 			expect(client.query).toHaveBeenNthCalledWith(2, {
+				rowMode: 'array',
 				name: derivePreparedStatementName(sql),
 				text: sql,
 				values: [
@@ -3754,13 +3970,17 @@ describe('PgAdapter', () => {
 					{ key: 'original' },
 				],
 			});
-			expect(client.query).toHaveBeenNthCalledWith(3, sql, [
-				Buffer.from([1, 2, 3]),
-				new Date('2026-08-24T12:00:00.000Z'),
-				{ key: 'original' },
-			]);
-			const replayValues = vi.mocked(client.query).mock
-				.calls[2]?.[1] as unknown as unknown[];
+			expect(client.query).toHaveBeenNthCalledWith(
+				3,
+				positionalSubmission(sql, [
+					Buffer.from([1, 2, 3]),
+					new Date('2026-08-24T12:00:00.000Z'),
+					{ key: 'original' },
+				]),
+			);
+			const replayValues = submittedConfig(
+				vi.mocked(client.query).mock.calls[2]?.[0],
+			).values!;
 			expect(replayValues[0]).not.toBe(bytes);
 			expect(replayValues[1]).not.toBe(timestamp);
 			expect(replayValues[2]).not.toBe(nested);
@@ -3801,8 +4021,9 @@ describe('PgAdapter', () => {
 					readonly values: unknown[];
 				}
 			).values;
-			const replayValues = vi.mocked(client.query).mock
-				.calls[2]?.[1] as unknown as unknown[];
+			const replayValues = submittedConfig(
+				vi.mocked(client.query).mock.calls[2]?.[0],
+			).values!;
 			for (const value of [namedValues[0], replayValues[0]]) {
 				expect(Object.hasOwn(value as object, '__proto__')).toBe(true);
 				expect(
@@ -3839,9 +4060,10 @@ describe('PgAdapter', () => {
 				await pinned.execute(query);
 				await expect(pinned.execute(query)).resolves.toEqual([{ id: 7 }]);
 			});
-			expect(client.query).toHaveBeenNthCalledWith(3, sql, [
-				new Date('2026-08-24T12:00:00.000Z'),
-			]);
+			expect(client.query).toHaveBeenNthCalledWith(
+				3,
+				positionalSubmission(sql, [new Date('2026-08-24T12:00:00.000Z')]),
+			);
 		});
 
 		it('declines a decorated Date', async () => {
@@ -3909,10 +4131,10 @@ describe('PgAdapter', () => {
 				).resolves.toEqual([{ id: 7 }]);
 			});
 
-			expect(client.query).toHaveBeenNthCalledWith(3, sql, [
-				[7],
-				Buffer.from([1, 2, 3]),
-			]);
+			expect(client.query).toHaveBeenNthCalledWith(
+				3,
+				positionalSubmission(sql, [[7], Buffer.from([1, 2, 3])]),
+			);
 		});
 
 		it('refuses an empty sparse array at its declared node limit without materializing its property table', async () => {
@@ -4075,7 +4297,10 @@ describe('PgAdapter', () => {
 				await expect(pinned.execute(query)).resolves.toEqual([{ id: 7 }]);
 			});
 
-			expect(client.query).toHaveBeenNthCalledWith(3, sql, [7]);
+			expect(client.query).toHaveBeenNthCalledWith(
+				3,
+				positionalSubmission(sql, [7]),
+			);
 		});
 
 		it('declines replay when the physical client was exposed by an earlier pinned scope', async () => {
@@ -4118,9 +4343,10 @@ describe('PgAdapter', () => {
 			).rejects.toBe(error);
 			expect(client.query).toHaveBeenCalledTimes(2);
 			expect(
-				vi
-					.mocked(client.query)
-					.mock.calls.filter(([statement]) => statement === sql),
+				vi.mocked(client.query).mock.calls.filter(([statement]) => {
+					const query = submittedConfig(statement);
+					return query.text === sql && query.name === undefined;
+				}),
 			).toHaveLength(1);
 			expect(() => retained!.getPoolInstance()).toThrow(
 				'This PostgreSQL pinned connection adapter belongs to a withPinnedConnection() scope that has ended.',
@@ -4167,9 +4393,10 @@ describe('PgAdapter', () => {
 				}),
 			).rejects.toBeInstanceOf(PgTransactionAbortedError);
 			expect(
-				vi
-					.mocked(client.query)
-					.mock.calls.filter(([statement]) => statement === sql),
+				vi.mocked(client.query).mock.calls.filter(([statement]) => {
+					const query = submittedConfig(statement);
+					return query.text === sql && query.name === undefined;
+				}),
 			).toHaveLength(1);
 		});
 
@@ -4214,8 +4441,9 @@ describe('PgAdapter', () => {
 			}
 
 			expect(inspectedBuffers).toHaveLength(0);
-			const replayBytes = vi.mocked(client.query).mock
-				.calls[2]?.[1] as unknown as unknown[];
+			const replayBytes = submittedConfig(
+				vi.mocked(client.query).mock.calls[2]?.[0],
+			).values!;
 			expect(Buffer.isBuffer(replayBytes[0])).toBe(true);
 			// Identity and bytes are compared directly: toEqual(), and not.toBe()
 			// when it prepares its message, walk the 262,144 elements one by one,
@@ -4611,7 +4839,10 @@ describe('PgAdapter', () => {
 				(recoveryError as Error & { cause: Error }).cause.message,
 			).toContain(secret);
 			expect(client.query).toHaveBeenCalledTimes(3);
-			expect(client.query).toHaveBeenNthCalledWith(3, sql, [secret]);
+			expect(client.query).toHaveBeenNthCalledWith(
+				3,
+				positionalSubmission(sql, [secret]),
+			);
 		});
 
 		it.each(['BEGIN', 'SET search_path TO public'])(
@@ -4646,7 +4877,7 @@ describe('PgAdapter', () => {
 					});
 				};
 				const query = vi.fn(
-					(statement: unknown, parameters?: unknown) =>
+					(statement: unknown) =>
 						new Promise((resolve, reject) => {
 							queue.push(async () => {
 								if (
@@ -4660,7 +4891,8 @@ describe('PgAdapter', () => {
 									typeof statement === 'object' &&
 									statement !== null &&
 									'text' in statement &&
-									statement.text === sql
+									statement.text === sql &&
+									'name' in statement
 								) {
 									namedAttempts++;
 									if (namedAttempts === 1) {
@@ -4679,7 +4911,7 @@ describe('PgAdapter', () => {
 									resolve({ rows: [], rowCount: null });
 									return;
 								}
-								if (statement === sql && parameters !== undefined) {
+								if (submittedConfig(statement).text === sql) {
 									resolve({ rows: [{ id: 7 }], rowCount: 1 });
 									return;
 								}
@@ -4697,13 +4929,15 @@ describe('PgAdapter', () => {
 				});
 				const compiled = testQuery(sql, [7]);
 				const unnamedCallCount = () =>
-					query.mock.calls.filter(
-						([statement, parameters]) =>
-							statement === sql &&
-							Array.isArray(parameters) &&
-							parameters.length === 1 &&
-							parameters[0] === 7,
-					).length;
+					query.mock.calls.filter(([statement]) => {
+						const query = submittedConfig(statement);
+						return (
+							query.text === sql &&
+							query.name === undefined &&
+							query.values?.length === 1 &&
+							query.values[0] === 7
+						);
+					}).length;
 
 				await expect(adapter.execute(compiled)).resolves.toEqual([{ id: 7 }]);
 				await expect(adapter.execute(compiled)).resolves.toEqual([{ id: 7 }]);
@@ -4782,8 +5016,12 @@ describe('PgAdapter', () => {
 					}),
 				).rejects.toBeInstanceOf(PgTransactionAbortedError);
 				expect(client.query).toHaveBeenCalledTimes(2);
-				expect(client.query).toHaveBeenNthCalledWith(1, sql, [7]);
+				expect(client.query).toHaveBeenNthCalledWith(
+					1,
+					positionalSubmission(sql, [7]),
+				);
 				expect(client.query).toHaveBeenNthCalledWith(2, {
+					rowMode: 'array',
 					name: derivePreparedStatementName(sql),
 					text: sql,
 					values: [7],
@@ -5050,8 +5288,11 @@ describe('PgAdapter', () => {
 				rows: [{ id: 1, full_name: 'Alice' }],
 				rowCount: 1,
 				command: 'UPDATE',
+				decodedJsonColumns: {},
 			});
-			expect(pool.query).toHaveBeenCalledWith(query.sql, query.parameters);
+			expect(pool.query).toHaveBeenCalledWith(
+				positionalSubmission(query.sql, query.parameters),
+			);
 		});
 
 		it('should normalize null rowCount to zero', async () => {
@@ -5071,6 +5312,7 @@ describe('PgAdapter', () => {
 				rows: [],
 				rowCount: 0,
 				command: 'UPDATE',
+				decodedJsonColumns: {},
 			});
 		});
 	});
@@ -5174,7 +5416,7 @@ describe('PgAdapter', () => {
 	});
 
 	describe('preparedStatements disabled', () => {
-		it('preserves each existing driver argument shape', async () => {
+		it('requests positional rows for compiled queries and preserves raw and DDL arguments', async () => {
 			const pool = createMockPool();
 			vi.mocked(pool.query).mockResolvedValue({ rows: [], rowCount: 0 } as any);
 			const adapter = createPgAdapter(pool, { preparedStatements: false });
@@ -5183,7 +5425,10 @@ describe('PgAdapter', () => {
 			await adapter.executeRaw('SELECT $1', [1]);
 			await adapter.executeDDL('CREATE TABLE disabled_path_test (id integer)');
 
-			expect(pool.query).toHaveBeenNthCalledWith(1, 'SELECT $1', [1]);
+			expect(pool.query).toHaveBeenNthCalledWith(
+				1,
+				positionalSubmission('SELECT $1', [1]),
+			);
 			expect(pool.query).toHaveBeenNthCalledWith(2, 'SELECT $1', [1]);
 			expect(pool.query).toHaveBeenNthCalledWith(
 				3,

@@ -33,9 +33,13 @@ import {
 import { introspect } from '../introspection.js';
 import { identityNaming } from '../naming-plugin.js';
 import {
-	createPgAdapter,
+	createPgAdapter as createAdapter,
 	createPgCompileOnlyAdapter,
 } from '../pgsql-adapter.js';
+import { withMockDriverRows } from './pg-driver-fixture.js';
+
+const createPgAdapter = withMockDriverRows(createAdapter);
+
 import {
 	appendPathColumn,
 	buildJsonPathColumn,

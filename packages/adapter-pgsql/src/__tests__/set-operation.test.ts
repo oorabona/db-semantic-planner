@@ -1085,7 +1085,7 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 		const setOperation = ast.setOperation as SetOperationIntent;
 		for (const [column, keys] of [
 			[{ kind: 'column', column: 'id' }, [['id', 'id']]],
-			[{ kind: 'ref', column: 'v.id' }, []],
+			[{ kind: 'ref', column: 'v.id' }, [['id', 'id']]],
 		] as const) {
 			const compiled = adapter.compile(
 				{

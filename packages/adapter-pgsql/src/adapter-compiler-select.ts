@@ -1103,8 +1103,6 @@ export function compileSelectEnvelope<T = unknown>(
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
 	nested?: NestedSelectScope,
-	/** The output names become the consumer's row keys (root, leftmost set-operation leaf, recursive outer query). */
-	exposesNames = false,
 	describeBatch?: () => string,
 ): ProjectionEnvelope<T> {
 	// Every route (direct compile, an NQL bundle's plan, internal callers)
@@ -1276,7 +1274,6 @@ export function compileSelectEnvelope<T = unknown>(
 					planForCompilation.intent?.select,
 					rootColumns,
 					includedRelations,
-					includedRelations.size > 0,
 				),
 			() => {
 				// Lower the root projection through the SQL compiler before allocating
@@ -1413,23 +1410,15 @@ export function compileSelectEnvelope<T = unknown>(
 				: (resolvedModelForCompiler?.getTable(plan.rootTable)?.columns.length ??
 						1),
 		);
-	const classifySource = sourceClassifier(deps.bindingNames, deps.scope);
-	// A CTE, a binding or a BatchValues source, at the root or in a join (#1147
-	// lifts this carve-out).
-	const readsLocalSource =
-		plan.intent?.batchValuesSource !== undefined ||
-		classifySource(plan.rootTable) === 'local' ||
-		(plan.execution?.joins ?? []).some(
-			(join) =>
-				join.kind === 'values' || classifySource(join.range.table) === 'local',
-		);
 	const baseEnv = fromAstProjection<T>({
 		sql: result.sql,
 		parameters: result.parameters,
 		ast: result.ast,
 		rootTable: plan.rootTable,
 		model: resolvedModelForCompiler,
-		nameUnnamedTargets: exposesNames && !readsLocalSource,
+		...(deps.relationTargetProjections !== undefined && {
+			localSources: deps.relationTargetProjections,
+		}),
 		...(deps.declaredNames !== undefined && {
 			declaredNames: deps.declaredNames,
 		}),
@@ -1460,9 +1449,7 @@ export function compileSelect<T = unknown>(
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
 ): CompiledQuery<T> {
-	return finalizeEnvelope(
-		compileSelectEnvelope(plan, options, deps, undefined, true),
-	);
+	return finalizeEnvelope(compileSelectEnvelope(plan, options, deps));
 }
 
 function payloadsByNodeId(

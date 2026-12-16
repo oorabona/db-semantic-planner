@@ -6,8 +6,12 @@ import { compiledQueryFromProjection } from '@dbsp/types/adapter-sdk';
 import { markNqlTrustedRelationFilter } from '@dbsp/types/internal';
 import type { Pool } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
-import { createPgAdapter } from '../pgsql-adapter.js';
+import { createPgAdapter as createAdapter } from '../pgsql-adapter.js';
+import { encodeResultProjection } from '../result-projection.js';
 import { stringMutationOrm } from '../test-compat/issue-441.js';
+import { withMockDriverRows } from './pg-driver-fixture.js';
+
+const createPgAdapter = withMockDriverRows(createAdapter);
 
 const ctx = {
 	table: 'events',
@@ -41,6 +45,7 @@ function makeStreamingPool(rows: Record<string, unknown>[]): Pool {
 				return {
 					rows: fetchCount === 1 ? rows : [],
 					rowCount: fetchCount === 1 ? rows.length : 0,
+					fields: Object.keys(rows[0] ?? {}).map((name) => ({ name })),
 				};
 			}
 			return { rows: [], rowCount: 0 };
@@ -266,7 +271,7 @@ describe('PgAdapter bigint cursor pagination', () => {
 			limit: 1,
 		});
 		expect(second.data).toEqual([{ sequence: high, label }]);
-		expect(query.mock.calls[1]?.[1]).toEqual([low, low, label]);
+		expect(query.mock.calls[1]?.[0].values).toEqual([low, low, label]);
 		expect(second.prevCursor).not.toBeNull();
 
 		const previous = await page().cursorPaginate({
@@ -275,12 +280,12 @@ describe('PgAdapter bigint cursor pagination', () => {
 			limit: 1,
 		});
 		expect(previous.data).toEqual([{ sequence: low, label }]);
-		expect(query.mock.calls[2]?.[1]).toEqual([high, high, label]);
+		expect(query.mock.calls[2]?.[0].values).toEqual([high, high, label]);
 	});
 });
 
 describe('PgAdapter bigint js result conversion', () => {
-	it('converts only keys present in compiled column metadata', async () => {
+	it('converts only the positions carrying a declared conversion', async () => {
 		const adapter = createPgAdapter(
 			makePool([
 				{
@@ -298,21 +303,37 @@ describe('PgAdapter bigint js result conversion', () => {
 			compiledQueryFromProjection({
 				sql: 'select',
 				parameters: [],
-				columnMetadata: new Map([
-					['sequence', { table: 'events', column: 'sequence', js: 'bigint' }],
-					[
-						'safeSequence',
-						{ table: 'events', column: 'safeSequence', js: 'number' },
+				columnMetadata: new Map(),
+				resultProjection: encodeResultProjection('select', {
+					targets: [
+						{
+							conversion: { table: 'events', column: 'sequence', js: 'bigint' },
+						},
+						{
+							conversion: {
+								table: 'events',
+								column: 'safeSequence',
+								js: 'number',
+							},
+						},
+						{
+							conversion: {
+								table: 'events',
+								column: 'stringSequence',
+								js: 'string',
+							},
+						},
+						{},
+						{
+							conversion: {
+								table: 'events',
+								column: 'nullableSequence',
+								js: 'bigint',
+							},
+						},
+						{},
 					],
-					[
-						'stringSequence',
-						{ table: 'events', column: 'stringSequence', js: 'string' },
-					],
-					[
-						'nullableSequence',
-						{ table: 'events', column: 'nullableSequence', js: 'bigint' },
-					],
-				]),
+				}),
 			}),
 		);
 
@@ -335,9 +356,13 @@ describe('PgAdapter bigint js result conversion', () => {
 			compiledQueryFromProjection({
 				sql: 'select',
 				parameters: [],
-				columnMetadata: new Map([
-					['metricId', { table: 'metrics', column: 'id', js: 'bigint' }],
-				]),
+				columnMetadata: new Map(),
+				resultProjection: encodeResultProjection('select', {
+					targets: [
+						{},
+						{ conversion: { table: 'metrics', column: 'id', js: 'bigint' } },
+					],
+				}),
 			}),
 		);
 
@@ -357,12 +382,18 @@ describe('PgAdapter bigint js result conversion', () => {
 				compiledQueryFromProjection({
 					sql: 'select',
 					parameters: [],
-					columnMetadata: new Map([
-						[
-							'safeSequence',
-							{ table: 'events', column: 'safeSequence', js: 'number' },
+					columnMetadata: new Map(),
+					resultProjection: encodeResultProjection('select', {
+						targets: [
+							{
+								conversion: {
+									table: 'events',
+									column: 'safeSequence',
+									js: 'number',
+								},
+							},
 						],
-					]),
+					}),
 				}),
 			),
 		).rejects.toThrow(/events\.safeSequence.*9007199254740992/);

@@ -1,19 +1,24 @@
 import { schema } from '@dbsp/core';
-import { NotYetSupportedError, resolveOutputReadHandling } from '@dbsp/types';
+import { resolveOutputReadHandling } from '@dbsp/types';
 import type { Node } from '@pgsql/types';
+import type { FieldDef } from 'pg';
 import { describe, expect, it } from 'vitest';
 import { createDeclaredNameResolver } from '../declared-name-resolver.js';
 import { createPgPhysicalModel } from '../physical-model/index.js';
 import {
-	dropPositionalUnion,
 	expressionColumn,
 	finalizeEnvelope,
+	foldPositionalUnion,
 	fromAstProjection,
 	fromModelColumns,
 	preserveOneToOne,
 	projectNamedFields,
 	supplementOutputDescriptors,
 } from '../projection-envelope.js';
+import {
+	bindResultProjection,
+	materializeResultRow,
+} from '../result-projection.js';
 
 const testSchema = schema({
 	events: {
@@ -67,6 +72,39 @@ function selectAst(targetList: readonly unknown[]): Node {
 }
 
 describe('projection envelope', () => {
+	it('requires the possible open-range associations to agree on the conversion', () => {
+		const fields = [
+			{ name: 'left_extra', tableID: 0, columnID: 0, dataTypeID: 23 },
+			{ name: 'amount', tableID: 0, columnID: 0, dataTypeID: 20 },
+			{ name: 'right_extra', tableID: 0, columnID: 0, dataTypeID: 23 },
+		] as FieldDef[];
+		const range = (table: string, js: 'bigint' | 'number') => ({
+			range: [
+				{
+					name: 'amount',
+					key: 'amount',
+					conversion: { table, column: 'amount', js },
+				},
+			],
+		});
+		const left = range('split_left', 'bigint');
+		const slots = bindResultProjection(
+			{ targets: [left, range('split_right', 'bigint')] },
+			fields,
+		);
+		expect(materializeResultRow([11, '42', 33], slots)).toEqual({
+			left_extra: 11,
+			amount: 42n,
+			right_extra: 33,
+		});
+		expect(() =>
+			bindResultProjection(
+				{ targets: [left, range('split_right', 'number')] },
+				fields,
+			),
+		).toThrow(/position of "amount" is ambiguous/);
+	});
+
 	it('keeps a declared snake_case projection at its declared logical key', () => {
 		const snakeSchema = schema({ events: { event_id: 'integer' } });
 		const env = fromAstProjection({
@@ -110,7 +148,7 @@ describe('projection envelope', () => {
 		expect(finalizeEnvelope(env).outputKeyMap?.get('user_id')).toBe('userId');
 	});
 
-	it('leaves duplicate star labels unmapped while refusing distinct truncation collisions', () => {
+	it('leaves duplicate star labels out of the inspection map and binds distinct aliases by position', () => {
 		const model = schema({
 			leftRows: { id: 'integer', leftValue: 'text' },
 			rightRows: { id: 'integer', rightValue: 'text' },
@@ -170,22 +208,26 @@ describe('projection envelope', () => {
 		expect(compiled.outputKeyMap?.get('rightValue')).toBe('rightValue');
 
 		const prefix = 'x'.repeat(63);
-		expect(() =>
-			fromAstProjection({
-				sql: 'SELECT id AS first, id AS second FROM events',
-				parameters: [],
-				ast: selectAst([
-					columnTarget('id', `${prefix}first`),
-					columnTarget('id', `${prefix}second`),
-				]),
-				rootTable: 'events',
-				model: testSchema.model,
-				declaredNames: resolverFor(testSchema.model),
-			}),
-		).toThrow(/63-byte identifier truncation/);
+		const aliases = fromAstProjection({
+			sql: `SELECT id AS "${prefix}first", id AS "${prefix}second" FROM events`,
+			parameters: [],
+			ast: selectAst([
+				columnTarget('id', `${prefix}first`),
+				columnTarget('id', `${prefix}second`),
+			]),
+			rootTable: 'events',
+			model: testSchema.model,
+			declaredNames: resolverFor(testSchema.model),
+		});
+		const fields = [{ name: prefix }, { name: prefix }] as FieldDef[];
+		const slots = bindResultProjection(aliases.resultProjection, fields);
+		expect(materializeResultRow([9, 17], slots)).toEqual({
+			[`${prefix}first`]: 9,
+			[`${prefix}second`]: 17,
+		});
 	});
 
-	it('refuses explicit outputs that collide with a star expansion in either order', () => {
+	it('refuses explicit outputs that collide with a returned star expansion in either order', () => {
 		const astFor = (targetList: readonly unknown[]): Node =>
 			({
 				SelectStmt: {
@@ -201,21 +243,29 @@ describe('projection envelope', () => {
 			},
 		};
 
-		for (const targetList of [
-			[columnTarget('id'), starTarget],
-			[starTarget, columnTarget('id')],
-		]) {
-			expect(() =>
-				fromAstProjection({
-					sql: 'SELECT id, events.* FROM events',
-					parameters: [],
-					ast: astFor(targetList),
-					rootTable: 'events',
-					model: testSchema.model,
-					declaredNames: resolverFor(testSchema.model),
-				}),
-			).toThrow(
-				"Projection output label 'id' is produced by multiple candidates and cannot be returned losslessly.",
+		for (const [targetList, names, sql] of [
+			[
+				[columnTarget('id'), starTarget],
+				['id', 'id', 'sequence'],
+				'SELECT id, events.* FROM events',
+			],
+			[
+				[starTarget, columnTarget('id')],
+				['id', 'sequence', 'id'],
+				'SELECT events.*, id FROM events',
+			],
+		] as const) {
+			const env = fromAstProjection({
+				sql,
+				parameters: [],
+				ast: astFor(targetList),
+				rootTable: 'events',
+				model: testSchema.model,
+				declaredNames: resolverFor(testSchema.model),
+			});
+			const fields = names.map((name) => ({ name })) as FieldDef[];
+			expect(() => bindResultProjection(env.resultProjection, fields)).toThrow(
+				'duplicate public key "id"',
 			);
 		}
 	});
@@ -286,7 +336,7 @@ describe('projection envelope', () => {
 		expect(compiled.columnMetadata?.has('label') ?? false).toBe(false);
 	});
 
-	it('refuses projected aliases that collide after PostgreSQL truncation', () => {
+	it('keeps projected aliases at their full lengths in the inspection map', () => {
 		const prefix = 'a'.repeat(63);
 		const source = fromModelColumns({
 			sql: 'SELECT id FROM events',
@@ -305,9 +355,10 @@ describe('projection envelope', () => {
 			],
 		});
 
-		expect(() => finalizeEnvelope(projected)).toThrow(
-			`PostgreSQL projection outputs '${prefix}one' and '${prefix}two' both return label '${prefix}'`,
-		);
+		expect([...finalizeEnvelope(projected).outputKeyMap!]).toEqual([
+			[`${prefix}one`, `${prefix}one`],
+			[`${prefix}two`, `${prefix}two`],
+		]);
 	});
 
 	it('refuses exact duplicate returned projection labels', () => {
@@ -480,7 +531,7 @@ describe('projection envelope', () => {
 		expect(finalizeEnvelope(projected).columnMetadata?.size).toBe(0);
 	});
 
-	it('dropPositionalUnion throws for convertible branches and finalizes metadata-free without one', () => {
+	it('decodes an agreed positional union and refuses a component of the wrong width', () => {
 		const convertible = fromModelColumns({
 			sql: 'SELECT sequence FROM events',
 			parameters: [],
@@ -498,24 +549,25 @@ describe('projection envelope', () => {
 			declaredNames: resolverFor(testSchema.model),
 		});
 
-		expect(() =>
-			finalizeEnvelope(
-				dropPositionalUnion([convertible], {
-					sql: '(SELECT sequence FROM events) UNION (SELECT sequence FROM events)',
-					parameters: [],
-					reason: 'set-operation-positional-merge',
-				}),
-			),
-		).toThrow(new NotYetSupportedError('`js` read type', 'set operation', 352));
+		const union = foldPositionalUnion([convertible, convertible], {
+			sql: '(SELECT sequence FROM events) UNION (SELECT sequence FROM events)',
+			parameters: [],
+			reason: 'set-operation-positional-merge',
+		});
+		const fields = [{ name: 'sequence' }] as FieldDef[];
+		const slots = bindResultProjection(union.resultProjection, fields);
+		expect(materializeResultRow(['9007199254740993'], slots)).toEqual({
+			sequence: 9007199254740993n,
+		});
 
-		const compiled = finalizeEnvelope(
-			dropPositionalUnion([nonConvertible], {
-				sql: '(SELECT legacySequence FROM events) UNION (SELECT label FROM events)',
-				parameters: [],
-				reason: 'set-operation-positional-merge',
-			}),
-		);
-		expect(compiled.columnMetadata?.size).toBe(0);
+		const invalid = foldPositionalUnion([convertible, nonConvertible], {
+			sql: '(SELECT sequence FROM events) UNION (SELECT legacySequence, label FROM events)',
+			parameters: [],
+			reason: 'set-operation-positional-merge',
+		});
+		expect(() =>
+			bindResultProjection(invalid.resultProjection, fields),
+		).toThrow('different width');
 	});
 
 	it('expressionColumn outputs are metadata-free', () => {
@@ -583,11 +635,14 @@ describe('projection envelope', () => {
 	});
 
 	it('supplements declared descriptor outputs alongside existing model columns', () => {
-		const source = fromModelColumns({
-			sql: 'SELECT sequence FROM events',
+		const source = fromAstProjection({
+			sql: 'SELECT sequence, legacySequence AS "safeSequence" FROM events',
 			parameters: [],
-			table: 'events',
-			columns: ['sequence'],
+			ast: selectAst([
+				columnTarget('sequence'),
+				columnTarget('legacySequence', 'safeSequence'),
+			]),
+			rootTable: 'events',
 			model: testSchema.model,
 			declaredNames: resolverFor(testSchema.model),
 		});

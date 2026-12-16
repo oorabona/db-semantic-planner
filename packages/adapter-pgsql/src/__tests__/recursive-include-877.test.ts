@@ -10,10 +10,13 @@ import type { ModelIR, QueryIntent } from '@dbsp/types';
 import type { Pool } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
 import {
-	createPgAdapter,
+	createPgAdapter as createAdapter,
 	createPgCompileOnlyAdapter,
 } from '../pgsql-adapter.js';
 import { asExternalReport } from './external-include-report.js';
+import { withMockDriverRows } from './pg-driver-fixture.js';
+
+const createPgAdapter = withMockDriverRows(createAdapter);
 
 const db = schema({
 	categories: {

@@ -101,6 +101,7 @@ export function compiledQueryFromProjection<T>(fields: {
 	parameterSources?: readonly unknown[];
 	columnMetadata: ReadonlyMap<string, CompiledColumnMetadata>;
 	outputKeyMap?: ReadonlyMap<string, string>;
+	resultProjection?: string;
 	/** Required for hydratable includes: carries adapter-resolved includePayloads.
 	 * Hydration without this shape throws MissingIncludePayloadShapeError.
 	 */
@@ -110,6 +111,9 @@ export function compiledQueryFromProjection<T>(fields: {
 		sql: fields.sql,
 		parameters: Object.freeze([...fields.parameters]),
 		columnMetadata: fields.columnMetadata,
+		...(fields.resultProjection !== undefined && {
+			resultProjection: fields.resultProjection,
+		}),
 		...(fields.outputKeyMap !== undefined
 			? { outputKeyMap: fields.outputKeyMap }
 			: {}),
@@ -152,9 +156,17 @@ export function rebuildCompiledQuery<T>(
 ): CompiledQuery<T> {
 	const refusal = rebuildRefusals.get(prior);
 	if (refusal !== undefined) throw new Error(refusal);
+	if (prior.resultProjection !== undefined && prior.sql !== patch.sql) {
+		throw new Error(
+			'Changing the SQL of a query with an adapter result projection requires recompiling the query.',
+		);
+	}
 	const query = Object.freeze({
 		sql: patch.sql,
 		parameters: Object.freeze([...patch.parameters]),
+		...(prior.resultProjection !== undefined && {
+			resultProjection: prior.resultProjection,
+		}),
 		...(prior.columnMetadata !== undefined
 			? { columnMetadata: prior.columnMetadata }
 			: {}),

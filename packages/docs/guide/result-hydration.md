@@ -55,7 +55,7 @@ Include payload keys are explicit aliases or declared model names. Physical data
 names affect SQL references only. JSON includes return nested payloads; join and
 lateral includes return transport columns that the compiled shape owns. A to-one join include with no selection or `select: { type: 'all' }` returns the whole related row with `"relation.column"` labels and declared public keys. Explicit field selection returns only those fields.
 
-For join and lateral flat hydration, the compiled shape records a private presence marker. It projects a non-null target key, or a constant within the joined target when there is no key. Hydration reads and removes that marker: only a null marker means a missing row. An existing row whose selected values are all null remains an object of nulls. The marker cannot collide with any emitted projection label, including unaliased column references and casts, or public payload keys. NQL `| flat` retains its flat rowset.
+For join and lateral flat hydration, the compiled shape records a private presence marker. It projects a non-null target key, or a constant within the joined target when there is no key. Hydration reads and removes the marker. Only a null marker means a missing row, so an existing row whose selected values are all null remains an object of nulls. A presence marker that shares a public key with another returned field is refused even when the result is empty. NQL `| flat` retains its flat rowset.
 
 Transport labels are at most 63 UTF-8 bytes. The compiled shape records the exact
 emitted labels and their public keys, including nested includes. Hydration reads
@@ -220,7 +220,9 @@ A relation uses the requested include name at every depth. For example, `include
 
 NQL's unaliased `relation.column` label is a default flat label, not an explicit alias. Flat SQL uses that label subject to the transport byte limit; nested JSON uses the column's declared name. The compiled shape records the emitted flat label. An explicit `as` supplies the public column key.
 
-Every root SELECT label owns its key, including function labels and expanded stars. Use `.as(...)` for expressions whose returned label cannot be established. Exact duplicate aggregate requests emit one SQL target. Hydration stages all conversions and child reads before changing each row; a conversion failure leaves that row unchanged.
+The PostgreSQL adapter reads compiled results by position. Declared keys and explicit aliases belong to their projected positions. Unnamed root expressions use PostgreSQL's returned labels, and expanded stars use the returned fields. The adapter rejects repeated public keys before returning rows, including when a result has no rows. If the executed statement is a mutation in autocommit, the write can already be committed.
+
+Hydration refuses to replace an existing root value with a distinct include payload before the row reaches result hooks. The consumed transport value can supply its own destination. Use `.as(...)` for an expression or select specific root fields when there is a conflict. Exact duplicate aggregate requests emit one SQL target. Hydration stages all conversions and child reads before changing each row.
 
 Compilation resolves these keys before generating SQL. Exact duplicate source/key requests deduplicate; two different owners of one public key fail with the payload path and key. A wildcard include over a target whose columns cannot be enumerated also fails.
 
