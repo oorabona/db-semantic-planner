@@ -1960,8 +1960,13 @@ describe('subquery leaves (ADR 0011 delivery 5)', () => {
 	});
 
 	it('AC6 rawExists SubqueryExpression: a SubqueryExpression is an EXISTS body', () => {
-		expect(sqlOf(users().where(rawExists(sqb().build())).dump())).toEqual([
-			`SELECT users.* ${ROOT} AND EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.user_id = users.id AND posts_sq."deletedAt" IS NULL)`,
+		const body = new SubqueryExpression({
+			type: 'select',
+			from: 'posts',
+			where: eq('user_id', outerRef('id')),
+		});
+		expect(sqlOf(users().where(rawExists(body)).dump())).toEqual([
+			`SELECT users.* ${ROOT} AND EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.user_id = users.id AND posts_sq."deletedAt" IS NULL)`,
 			[],
 		]);
 	});
@@ -1982,8 +1987,13 @@ describe('subquery leaves (ADR 0011 delivery 5)', () => {
 	});
 
 	it('AC6 rawNotExists SubqueryExpression: a SubqueryExpression is a NOT EXISTS body', () => {
-		expect(sqlOf(users().where(rawNotExists(sqb().build())).dump())).toEqual([
-			`SELECT users.* ${ROOT} AND NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.user_id = users.id AND posts_sq."deletedAt" IS NULL))`,
+		const body = new SubqueryExpression({
+			type: 'select',
+			from: 'posts',
+			where: eq('user_id', outerRef('id')),
+		});
+		expect(sqlOf(users().where(rawNotExists(body)).dump())).toEqual([
+			`SELECT users.* ${ROOT} AND NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.user_id = users.id AND posts_sq."deletedAt" IS NULL))`,
 			[],
 		]);
 	});
@@ -2309,10 +2319,18 @@ describe('FROM-less selectExpression resolved by core (#1002)', () => {
 	it('compiles CASE and FILTER bodies as planned filtered reads', () => {
 		expect(
 			sel(
-				cw(rawExists(subquery('posts').select('id').where(eq('title', 'x')))),
+				cw(
+					rawExists(
+						new SubqueryExpression({
+							type: 'select',
+							from: 'posts',
+							where: eq('title', 'x'),
+						}),
+					),
+				),
 			),
 		).toEqual([
-			'SELECT CASE WHEN EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.title = $1 AND posts_sq.score = $2) THEN 1 ELSE 0 END AS f',
+			'SELECT CASE WHEN EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.title = $1 AND posts_sq.score = $2) THEN 1 ELSE 0 END AS f',
 			['x', 0],
 		]);
 		expect(
@@ -2328,11 +2346,15 @@ describe('FROM-less selectExpression resolved by core (#1002)', () => {
 		expect(
 			sel(
 				fn('count', star())
-					.filter(rawExists(subquery('posts').select('id')))
+					.filter(
+						rawExists(
+							new SubqueryExpression({ type: 'select', from: 'posts' }),
+						),
+					)
 					.as('n'),
 			),
 		).toEqual([
-			'SELECT count(*) FILTER (WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1)) AS n',
+			'SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1)) AS n',
 			[0],
 		]);
 		expect(
@@ -2349,13 +2371,17 @@ describe('FROM-less selectExpression resolved by core (#1002)', () => {
 			sel(
 				fn(
 					'coalesce',
-					fn('count', star()).filter(rawExists(subquery('posts').select('id'))),
+					fn('count', star()).filter(
+						rawExists(
+							new SubqueryExpression({ type: 'select', from: 'posts' }),
+						),
+					),
 					literal(0),
 				).as('n'),
 			),
 		).toEqual([
 			// The quoted outer "coalesce" is #1109; this case pins the FILTER body.
-			'SELECT "coalesce"(count(*) FILTER (WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1)), 0) AS n',
+			'SELECT "coalesce"(count(*) FILTER (WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1)), 0) AS n',
 			[0],
 		]);
 		// An IN body nested in a predicate body reads the filters in force.
@@ -2363,14 +2389,16 @@ describe('FROM-less selectExpression resolved by core (#1002)', () => {
 			sel(
 				cw(
 					rawExists(
-						subquery('users')
-							.select('id')
-							.where(inSubquery('id', subquery('posts').select('authorId'))),
+						new SubqueryExpression({
+							type: 'select',
+							from: 'users',
+							where: inSubquery('id', subquery('posts').select('authorId')),
+						}),
 					),
 				),
 			),
 		).toEqual([
-			'SELECT CASE WHEN EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE users_sq.id = ANY (SELECT posts_subq_0."authorId" FROM posts AS posts_subq_0 WHERE posts_subq_0.score = $1)) THEN 1 ELSE 0 END AS f',
+			'SELECT CASE WHEN EXISTS (SELECT 1 FROM users AS users_sq WHERE users_sq.id = ANY (SELECT posts_subq_0."authorId" FROM posts AS posts_subq_0 WHERE posts_subq_0.score = $1)) THEN 1 ELSE 0 END AS f',
 			[0],
 		]);
 		// A builder's own policy wins over the filters in force.
@@ -2497,16 +2525,18 @@ describe('FROM-less selectExpression resolved by core (#1002)', () => {
 					.columns(['id'])
 					.where(
 						rawExists(
-							subquery('posts')
-								.select('id')
-								.where(eq('authorId', outerRef('id'))),
+							new SubqueryExpression({
+								type: 'select',
+								from: 'posts',
+								where: eq('authorId', outerRef('id')),
+							}),
 						),
 					)
 					.limit(1)
 					.asExpr('v'),
 			),
 		).toEqual([
-			'SELECT (SELECT users.id FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq."authorId" = users.id AND posts_sq.score = $1) LIMIT 1) AS v',
+			'SELECT (SELECT users.id FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq."authorId" = users.id AND posts_sq.score = $1) LIMIT 1) AS v',
 			[0],
 		]);
 	});
@@ -2514,9 +2544,13 @@ describe('FROM-less selectExpression resolved by core (#1002)', () => {
 	it('qualifies FROM-less bodies by schema and casing', () => {
 		const scoped = orm
 			.withSchema('t1')
-			.selectExpression(cw(rawExists(subquery('posts').select('id'))));
+			.selectExpression(
+				cw(
+					rawExists(new SubqueryExpression({ type: 'select', from: 'posts' })),
+				),
+			);
 		expect([scoped.sql, scoped.parameters]).toEqual([
-			'SELECT CASE WHEN EXISTS (SELECT posts_sq.id FROM t1.posts AS posts_sq WHERE posts_sq.score = $1) THEN 1 ELSE 0 END AS f',
+			'SELECT CASE WHEN EXISTS (SELECT 1 FROM t1.posts AS posts_sq WHERE posts_sq.score = $1) THEN 1 ELSE 0 END AS f',
 			[0],
 		]);
 		const plainDb = schema({
@@ -2548,9 +2582,14 @@ describe('FROM-less selectExpression resolved by core (#1002)', () => {
 			suppressDxWarnings: true,
 		});
 		const body = subquery('posts').select('authorId').where(eq('authorId', 1));
-		const predicate = snake.selectExpression(cw(rawExists(body)));
+		const existsBody = new SubqueryExpression({
+			type: 'select',
+			from: 'posts',
+			where: eq('authorId', 1),
+		});
+		const predicate = snake.selectExpression(cw(rawExists(existsBody)));
 		expect([predicate.sql, predicate.parameters]).toEqual([
-			'SELECT CASE WHEN EXISTS (SELECT posts_sq.author_id FROM posts AS posts_sq WHERE posts_sq.author_id = $1) THEN 1 ELSE 0 END AS f',
+			'SELECT CASE WHEN EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.author_id = $1) THEN 1 ELSE 0 END AS f',
 			[1],
 		]);
 		const scalar = snake.selectExpression(body.asExpr('a'));

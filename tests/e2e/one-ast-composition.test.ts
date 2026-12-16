@@ -7,6 +7,7 @@ import {
 	createPgCompileOnlyAdapter,
 } from '@dbsp/adapter-pgsql';
 import {
+	and,
 	any,
 	caseWhen,
 	cast,
@@ -18,10 +19,13 @@ import {
 	exists,
 	exprRef,
 	fn,
+	gt,
 	inSubquery,
 	isNull,
 	literal,
+	not,
 	op,
+	or,
 	outerRef,
 	param,
 	planRecursive,
@@ -29,7 +33,9 @@ import {
 	rangeOverlaps,
 	rawExists,
 	ref,
+	SubqueryExpression,
 	schema,
+	star,
 	subquery,
 } from '@dbsp/core';
 import { compile as compileNql } from '@dbsp/nql';
@@ -38,6 +44,7 @@ import type {
 	CteQueryIntent,
 	QueryIntent,
 } from '@dbsp/types';
+import { issueValue, PARAM_INTENT_IDENTITY } from '@dbsp/types/internal';
 import type { PoolClient } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { SQLITE_CAPABILITIES } from '../../packages/core/src/dialects/index.js';
@@ -98,6 +105,10 @@ beforeAll(async () => {
 		 CREATE TABLE widget_archive (id integer PRIMARY KEY);
 		 CREATE TABLE visible_categories (category_id integer PRIMARY KEY);
 		 INSERT INTO visible_categories VALUES (1);
+		 CREATE TABLE p05_targets (id integer PRIMARY KEY, score integer);
+		 CREATE TABLE p05_scores (id integer PRIMARY KEY, score integer);
+		 INSERT INTO p05_targets VALUES (1, 10), (2, 20), (3, NULL);
+		 INSERT INTO p05_scores VALUES (1, 10), (2, 20), (3, NULL);
 		 CREATE TABLE range_widgets (id integer PRIMARY KEY, period daterange);
 		 INSERT INTO range_widgets VALUES (8, daterange('2026-01-03', '2026-01-09'));
 		 CREATE TABLE casing_values (id integer PRIMARY KEY, value_key text, "valueKey" text);
@@ -111,6 +122,548 @@ afterAll(async () => {
 });
 
 describe('composed statements on PostgreSQL (ADR 0012)', () => {
+	describe('structural predicate subqueries', () => {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const score = { type: 'integer', nullable: true } as const;
+		const model = schema({
+			p05_targets: { id, score },
+			p05_scores: { id, score },
+		});
+		const readOrm = async () =>
+			createOrm({
+				schema: model,
+				adapter: createPgAdapter(await getTestPool()),
+			}).withSchema(SCHEMA);
+		const withRollback = async (
+			test: (client: PoolClient) => Promise<void>,
+		) => {
+			const client = await (await getTestPool()).connect();
+			try {
+				await client.query('BEGIN');
+				await test(client);
+			} finally {
+				try {
+					await client.query('ROLLBACK');
+				} finally {
+					client.release();
+				}
+			}
+		};
+		const sorted = (
+			direction: 'asc' | 'desc',
+			nulls: 'first' | 'last',
+			limit: QueryIntent['limit'] = 1,
+		) =>
+			new SubqueryExpression({
+				type: 'select',
+				from: 'p05_scores',
+				select: { type: 'fields', fields: ['score'] },
+				where: gt('id', 0),
+				orderBy: [{ field: 'score', direction, nulls }],
+				limit,
+			});
+
+		it('uses the requested NULL ordering to select the scalar and IN rows (#1143)', async () => {
+			const orm = await readOrm();
+			const read = () => orm.select('p05_targets').columns(['id']);
+			const scalar = read().where(
+				sorted('asc', 'first').toWhereIntent('score', 'eq'),
+			);
+			const membership = read().where(
+				inSubquery('score', sorted('desc', 'last')),
+			);
+			expect(scalar.dump()).toMatchObject({
+				sql: 'SELECT p05_targets.id FROM one_ast_composition_e2e.p05_targets WHERE p05_targets.score = (SELECT p05_scores_subq_0.score FROM one_ast_composition_e2e.p05_scores AS p05_scores_subq_0 WHERE p05_scores_subq_0.id > $1 ORDER BY p05_scores_subq_0.score ASC NULLS FIRST LIMIT 1)',
+				params: [0],
+			});
+			expect(membership.dump()).toMatchObject({
+				sql: 'SELECT p05_targets.id FROM one_ast_composition_e2e.p05_targets WHERE p05_targets.score = ANY (SELECT p05_scores_subq_0.score FROM one_ast_composition_e2e.p05_scores AS p05_scores_subq_0 WHERE p05_scores_subq_0.id > $1 ORDER BY p05_scores_subq_0.score DESC NULLS LAST LIMIT 1)',
+				params: [0],
+			});
+			await expect(scalar.all()).resolves.toEqual([]);
+			await expect(membership.all()).resolves.toEqual([{ id: 2 }]);
+		});
+
+		it('binds NQL and structural LIMIT values inside a predicate (#1477)', async () => {
+			const orm = await readOrm();
+			const nqlLimit = compileNql(
+				'p05_scores | limit :take',
+				model.model,
+				undefined,
+				{
+					params: { take: 1 },
+				},
+			).ast?.query?.limit;
+			expect(nqlLimit).toEqual({ kind: 'param', value: 1 });
+			const jsonLimit = JSON.parse(
+				JSON.stringify(nqlLimit),
+			) as QueryIntent['limit'];
+			const markedLimit = issueValue(
+				{ kind: 'param', value: 1 } as const,
+				PARAM_INTENT_IDENTITY,
+			);
+			for (const limit of [nqlLimit, markedLimit, jsonLimit]) {
+				const body = sorted('desc', 'last', limit);
+				for (const [predicate, sql] of [
+					[
+						body.toWhereIntent('score', 'eq'),
+						'SELECT p05_targets.id FROM one_ast_composition_e2e.p05_targets WHERE p05_targets.score = (SELECT p05_scores_subq_0.score FROM one_ast_composition_e2e.p05_scores AS p05_scores_subq_0 WHERE p05_scores_subq_0.id > $1 ORDER BY p05_scores_subq_0.score DESC NULLS LAST LIMIT $2)',
+					],
+					[
+						inSubquery('score', body),
+						'SELECT p05_targets.id FROM one_ast_composition_e2e.p05_targets WHERE p05_targets.score = ANY (SELECT p05_scores_subq_0.score FROM one_ast_composition_e2e.p05_scores AS p05_scores_subq_0 WHERE p05_scores_subq_0.id > $1 ORDER BY p05_scores_subq_0.score DESC NULLS LAST LIMIT $2)',
+					],
+				] as const) {
+					const query = orm
+						.select('p05_targets')
+						.columns(['id'])
+						.where(predicate);
+					const dumped = query.dump();
+					expect(dumped.params).toEqual([0, 1]);
+					expect(dumped.sql).toBe(sql);
+					await expect(query.all()).resolves.toEqual([{ id: 2 }]);
+				}
+			}
+		});
+
+		it('executes both qualified field projections with or without the legacy all key', async () => {
+			const orm = await readOrm();
+			for (const all of [{}, { all: true }]) {
+				const body = new SubqueryExpression({
+					type: 'select',
+					from: 'p05_scores',
+					select: { type: 'fields', fields: ['p05_scores.score'], ...all },
+					where: eq('score', 20),
+				});
+				for (const [where, sql] of [
+					[
+						body.toWhereIntent('score', 'eq'),
+						'SELECT p05_targets.id FROM one_ast_composition_e2e.p05_targets WHERE p05_targets.score = (SELECT p05_scores_subq_0.score FROM one_ast_composition_e2e.p05_scores AS p05_scores_subq_0 WHERE p05_scores_subq_0.score = $1)',
+					],
+					[
+						inSubquery('score', body),
+						'SELECT p05_targets.id FROM one_ast_composition_e2e.p05_targets WHERE p05_targets.score = ANY (SELECT p05_scores_subq_0.score FROM one_ast_composition_e2e.p05_scores AS p05_scores_subq_0 WHERE p05_scores_subq_0.score = $1)',
+					],
+				] as const) {
+					const query = orm.select('p05_targets').columns(['id']).where(where);
+					expect(query.dump()).toMatchObject({ sql, params: [20] });
+					await expect(query.all()).resolves.toStrictEqual([{ id: 2 }]);
+				}
+			}
+		});
+
+		it('keeps scalar COUNT star, qualified operands and DISTINCT semantics (#1174)', async () => {
+			await withRollback(async (client) => {
+				await client.query(
+					'INSERT INTO one_ast_composition_e2e.p05_targets VALUES (4, 3)',
+				);
+				const orm = createOrm({
+					schema: model,
+					adapter: createPgAdapter(client, { borrowedClient: true }),
+				}).withSchema(SCHEMA);
+				const read = () => orm.select('p05_targets').columns(['id']);
+				const count = (field?: string, distinct = false) =>
+					new SubqueryExpression({
+						type: 'select',
+						from: 'p05_scores',
+						select: {
+							type: 'aggregate',
+							aggregates: [
+								{
+									function: 'count',
+									...(field !== undefined && { field }),
+									distinct,
+								},
+							],
+						},
+					});
+				for (const field of [undefined, '*']) {
+					const query = read().where(count(field).toWhereIntent('score', 'eq'));
+					expect(query.dump()).toMatchObject({
+						sql: 'SELECT p05_targets.id FROM one_ast_composition_e2e.p05_targets WHERE p05_targets.score = (SELECT count(*) FROM one_ast_composition_e2e.p05_scores AS p05_scores_subq_0)',
+						params: [],
+					});
+					await expect(query.all()).resolves.toEqual([{ id: 4 }]);
+					await expect(
+						read().where(count(field, true).toWhereIntent('id', 'eq')).all(),
+					).rejects.toThrow('count(DISTINCT *) is not valid SQL');
+				}
+				const distinct = read().where(
+					count('score', true).toWhereIntent('id', 'eq'),
+				);
+				expect(distinct.dump()).toMatchObject({
+					sql: 'SELECT p05_targets.id FROM one_ast_composition_e2e.p05_targets WHERE p05_targets.id = (SELECT count(DISTINCT p05_scores_subq_0.score) FROM one_ast_composition_e2e.p05_scores AS p05_scores_subq_0)',
+					params: [],
+				});
+				await expect(distinct.all()).resolves.toEqual([{ id: 2 }]);
+				const maximum = subquery('p05_scores')
+					.where(eq('id', 2))
+					.max('p05_scores.score');
+				const qualified = read().where(maximum.toWhereIntent('score', 'eq'));
+				expect(qualified.dump()).toMatchObject({
+					sql: 'SELECT p05_targets.id FROM one_ast_composition_e2e.p05_targets WHERE p05_targets.score = (SELECT max(p05_scores_subq_0.score) FROM one_ast_composition_e2e.p05_scores AS p05_scores_subq_0 WHERE p05_scores_subq_0.id = $1)',
+					params: [2],
+				});
+				await expect(qualified.all()).resolves.toEqual([{ id: 2 }]);
+				const computed = read().where(
+					eq(
+						'score',
+						orm
+							.select('p05_scores')
+							.columns([literal(20).as('score')])
+							.where(eq('id', 2)),
+					),
+				);
+				expect(computed.dump()).toMatchObject({
+					sql: 'SELECT p05_targets.id FROM one_ast_composition_e2e.p05_targets WHERE p05_targets.score = (SELECT 20 AS score FROM one_ast_composition_e2e.p05_scores WHERE p05_scores.id = $1)',
+					params: [2],
+				});
+				await expect(computed.all()).resolves.toEqual([{ id: 2 }]);
+
+				await client.query(
+					'CREATE TABLE one_ast_composition_e2e.p05_values_one (v int); INSERT INTO one_ast_composition_e2e.p05_values_one VALUES (2);',
+				);
+				const oneColumn = createOrm({
+					schema: schema({
+						p05_targets: { id, score },
+						p05_values_one: { v: 'integer' },
+					}),
+					adapter: createPgAdapter(client, { borrowedClient: true }),
+				}).withSchema(SCHEMA);
+				const projectedCount = new SubqueryExpression({
+					type: 'select',
+					from: 'p05_values_one',
+					select: {
+						type: 'aggregate',
+						aggregates: [{ function: 'count' }],
+						...{ all: true },
+					},
+				});
+				const countQuery = oneColumn
+					.select('p05_targets')
+					.columns(['id'])
+					.where(projectedCount.toWhereIntent('id', 'eq'));
+				expect(countQuery.dump()).toMatchObject({
+					sql: 'SELECT p05_targets.id FROM one_ast_composition_e2e.p05_targets WHERE p05_targets.id = (SELECT count(*) FROM one_ast_composition_e2e.p05_values_one AS p05_values_one_subq_0)',
+					params: [],
+				});
+				await expect(countQuery.all()).resolves.toEqual([{ id: 1 }]);
+			});
+		});
+
+		it('tests filtered input in projection-free EXISTS and structural NOT EXISTS', async () => {
+			const orm = await readOrm();
+			const read = () =>
+				orm.select('p05_targets').columns(['id']).orderBy('id');
+			const positive = read().where(
+				rawExists(orm.select('p05_scores').where(eq('score', 10))),
+			);
+			const absent = {
+				type: 'select',
+				from: 'p05_scores',
+				where: eq('score', -1),
+			} as const;
+			const negative = read().where({ kind: 'rawNotExists', subquery: absent });
+			expect(positive.dump()).toMatchObject({
+				sql: 'SELECT p05_targets.id FROM one_ast_composition_e2e.p05_targets WHERE EXISTS (SELECT 1 FROM one_ast_composition_e2e.p05_scores AS p05_scores_sq WHERE p05_scores_sq.score = $1) ORDER BY p05_targets.id ASC',
+				params: [10],
+			});
+			expect(negative.dump()).toMatchObject({
+				sql: 'SELECT p05_targets.id FROM one_ast_composition_e2e.p05_targets WHERE NOT (EXISTS (SELECT 1 FROM one_ast_composition_e2e.p05_scores AS p05_scores_sq WHERE p05_scores_sq.score = $1)) ORDER BY p05_targets.id ASC',
+				params: [-1],
+			});
+			await expect(positive.all()).resolves.toEqual([
+				{ id: 1 },
+				{ id: 2 },
+				{ id: 3 },
+			]);
+			await expect(negative.all()).resolves.toEqual([
+				{ id: 1 },
+				{ id: 2 },
+				{ id: 3 },
+			]);
+			await expect(
+				read()
+					.where(rawExists(orm.select('p05_scores').where(absent.where)))
+					.all(),
+			).resolves.toEqual([]);
+		});
+
+		it('distinguishes filtered input and COUNT output in both EXISTS polarities', async () => {
+			const orm = await readOrm();
+			const empty = orm.select('p05_scores').where(or());
+			const read = () =>
+				orm.select('p05_targets').columns(['id']).orderBy('id');
+			const input = rawExists(empty);
+			const projected = (negated: boolean) =>
+				orm
+					.withCte('counted')
+					.as(empty.count())
+					.query((db) => {
+						const output = rawExists(db.select('counted'));
+						return db
+							.select('p05_targets')
+							.columns(['id'])
+							.orderBy('id')
+							.where(negated ? not(output) : output);
+					});
+			expect(projected(false).dump()).toMatchObject({
+				sql: 'WITH counted AS (SELECT count(*) FROM one_ast_composition_e2e.p05_scores WHERE false) SELECT p05_targets.id FROM one_ast_composition_e2e.p05_targets WHERE EXISTS (SELECT 1 FROM counted AS counted_sq) ORDER BY p05_targets.id ASC',
+				params: [],
+			});
+			await expect(read().where(input).all()).resolves.toEqual([]);
+			await expect(read().where(not(input)).all()).resolves.toEqual([
+				{ id: 1 },
+				{ id: 2 },
+				{ id: 3 },
+			]);
+			await expect(projected(false).all()).resolves.toEqual([
+				{ id: 1 },
+				{ id: 2 },
+				{ id: 3 },
+			]);
+			await expect(projected(true).all()).resolves.toEqual([]);
+
+			await withRollback(async (client) => {
+				const result = await client.query(`
+					UPDATE one_ast_composition_e2e.p05_targets AS t SET score = 99
+					WHERE EXISTS (
+						SELECT 1 FROM LATERAL (
+							SELECT count(*) FROM one_ast_composition_e2e.p05_scores AS s
+							WHERE s.score = t.score
+							HAVING count(*) > 0
+						) AS counted
+					)
+					RETURNING t.id
+				`);
+				expect(result.rows.sort((a, b) => a.id - b.id)).toStrictEqual([
+					{ id: 1 },
+					{ id: 2 },
+				]);
+			});
+		});
+
+		it('refuses invalid structural projections before reaching PostgreSQL (#1174)', async () => {
+			await withRollback(async (client) => {
+				const orm = createOrm({
+					schema: model,
+					adapter: createPgAdapter(client, { borrowedClient: true }),
+				}).withSchema(SCHEMA);
+				const query = vi.spyOn(client, 'query');
+				try {
+					const malformed = new SubqueryExpression({
+						type: 'select',
+						from: 'p05_scores',
+						select: { type: 'fields', fields: 'score' } as never,
+					});
+					for (const [where, expected] of [
+						[
+							subquery('p05_scores').max('*').toWhereIntent('score', 'eq'),
+							'star aggregate operand for a function other than COUNT',
+						],
+						[
+							subquery('p05_scores')
+								.count('p05_scores.*')
+								.toWhereIntent('score', 'eq'),
+							'qualified star aggregate operand',
+						],
+						[malformed.toWhereIntent('score', 'eq'), 'non-array fields list'],
+						[inSubquery('score', malformed), 'non-array fields list'],
+					] as const) {
+						await expect(
+							orm.select('p05_targets').where(where).all(),
+						).rejects.toThrow(expected);
+						expect(query).not.toHaveBeenCalled();
+					}
+				} finally {
+					query.mockRestore();
+				}
+			});
+		});
+
+		it.each(['#1010', '#1141'] as const)(
+			'refuses projected EXISTS before reaching the PostgreSQL client (%s)',
+			async (issue) => {
+				const client = await (await getTestPool()).connect();
+				try {
+					await client.query('BEGIN');
+					const orm = createOrm({
+						schema: model,
+						adapter: createPgAdapter(client, { borrowedClient: true }),
+					}).withSchema(SCHEMA);
+					const query = vi.spyOn(client, 'query');
+					const source = () => orm.select('p05_scores').where(or());
+					const diagnostic =
+						'An EXISTS or NOT EXISTS body cannot have an explicit projection. Remove it to test filtered source rows. To test rows produced by the projection, put it in a separate source and use a projection-free body to read it. Verify the matched rows before writing.';
+					const projections =
+						issue === '#1010'
+							? [
+									source().columns([fn('count', star()).as('n')]),
+									source().count(),
+									source().count().max('score'),
+									source().columns([fn('generate_series', 1, 0).as('n')]),
+									source().columns([fn('lower', literal('A')).as('n')]),
+									source().columns([literal(40).as('n')]),
+									source().coalesce(['score', 'id'], 'n'),
+								]
+							: [
+									source().columns(['id', 'score']),
+									source().columns(['score']),
+									source().columns([]),
+									new SubqueryExpression({
+										type: 'select',
+										from: 'p05_scores',
+										select: { type: 'all' } as NonNullable<
+											QueryIntent['select']
+										>,
+									}),
+									new SubqueryExpression({
+										type: 'select',
+										from: 'p05_scores',
+										select: { type: 'all', all: true } as NonNullable<
+											QueryIntent['select']
+										>,
+									}),
+									source().columns(['*']),
+								];
+					for (const projected of projections) {
+						const predicate = rawExists(projected);
+						for (const where of [
+							predicate,
+							not(predicate),
+							{ kind: 'rawNotExists', subquery: predicate.subquery } as const,
+						]) {
+							const read = orm.select('p05_targets').where(where);
+							await expect(read.all()).rejects.toThrow(diagnostic);
+							expect(() => read.dump()).toThrow(diagnostic);
+						}
+					}
+					if (issue === '#1010')
+						await expect(
+							orm
+								.update('p05_targets')
+								.set({ score: 99 })
+								.where(rawExists(source().count()))
+								.returning(['id'])
+								.execute(),
+						).rejects.toThrow(diagnostic);
+					expect(query).not.toHaveBeenCalled();
+				} finally {
+					vi.restoreAllMocks();
+					try {
+						await client.query('ROLLBACK');
+					} finally {
+						client.release();
+					}
+				}
+			},
+		);
+
+		it('checks the effective predicate of mutable and fixed reads after hook replacement', async () => {
+			const client = await (await getTestPool()).connect();
+			try {
+				const adapter = createPgAdapter(client, { borrowedClient: true });
+				const issuer = createOrm({ schema: model, adapter }).withSchema(SCHEMA);
+				const projected = rawExists(
+					issuer.select('p05_scores').columns(['score']).where(eq('score', 20)),
+				);
+				const noMatch = rawExists(
+					issuer.select('p05_scores').where(eq('score', -1)),
+				);
+				const match = rawExists(
+					issuer
+						.select('p05_scores')
+						.where(
+							and(eq('score', 20), eq('score', outerRef('p05_targets.score'))),
+						),
+				);
+				let replacement = projected;
+				const hook = vi.fn((context: QueryHookContext) => ({
+					...context,
+					intent: { ...context.intent, where: replacement },
+				}));
+				const after = vi.fn((context: QueryHookContext) => ({
+					sql: context.sql,
+					params: context.parameters,
+				}));
+				const orm = createOrm({
+					schema: model,
+					adapter,
+					hooks: createHookManager()
+						.beforeQuery(hook)
+						.afterQuery((context, rows) => {
+							after(context);
+							return rows;
+						}),
+				}).withSchema(SCHEMA);
+				const submitted = vi.spyOn(client, 'query');
+
+				await expect(
+					orm.select('p05_targets').where(noMatch).all(),
+				).rejects.toThrow(/EXISTS.*explicit projection/);
+				expect(hook).toHaveBeenCalledTimes(1);
+				expect(submitted).not.toHaveBeenCalled();
+
+				const source = () =>
+					orm.withCte('one_id').fromUnnest({ id: [1] }, { id: 'int4' });
+				const fixed = source().query((db) =>
+					db.select('p05_targets').columns(['id']).where(noMatch),
+				);
+				await expect(fixed.all()).resolves.toEqual([]);
+				expect(hook).toHaveBeenCalledTimes(2);
+				expect(submitted).toHaveBeenCalled();
+				expect(after.mock.results[0]?.value).toEqual({
+					sql: 'WITH one_id AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT p05_targets.id FROM one_ast_composition_e2e.p05_targets WHERE EXISTS (SELECT 1 FROM one_ast_composition_e2e.p05_scores AS p05_scores_sq WHERE p05_scores_sq.score = $2)',
+					params: [[1], -1],
+				});
+
+				replacement = match;
+				const mutable = orm
+					.select('p05_targets')
+					.columns(['id'])
+					.where(projected)
+					.orderBy('id');
+				await expect(mutable.all()).resolves.toEqual([{ id: 2 }]);
+				expect(hook).toHaveBeenCalledTimes(3);
+				expect(after.mock.results[1]?.value).toEqual({
+					sql: 'SELECT p05_targets.id FROM one_ast_composition_e2e.p05_targets WHERE EXISTS (SELECT 1 FROM one_ast_composition_e2e.p05_scores AS p05_scores_sq WHERE p05_scores_sq.score = $1 AND p05_scores_sq.score = p05_targets.score) ORDER BY p05_targets.id ASC',
+					params: [20],
+				});
+
+				submitted.mockClear();
+				const applicable = rawExists(
+					issuer.select('p05_scores').where(eq('score', 20)),
+				);
+				replacement = applicable;
+				const localControl = source().query((db) =>
+					db.select('one_id').columns(['id']).where(applicable),
+				);
+				await expect(localControl.all()).resolves.toStrictEqual([{ id: 1 }]);
+				expect(hook).toHaveBeenCalledTimes(4);
+				expect(submitted).toHaveBeenCalled();
+				submitted.mockClear();
+				const invalidFixed = source().query((db) =>
+					db.select('one_id').columns(['id']).where(projected),
+				);
+				await expect(invalidFixed.all()).rejects.toThrow(
+					/EXISTS.*explicit projection/,
+				);
+				expect(hook).toHaveBeenCalledTimes(5);
+				expect(submitted).not.toHaveBeenCalled();
+				const modeledInvalidFixed = source().query((db) =>
+					db.select('p05_targets').columns(['id']).where(projected),
+				);
+				await expect(modeledInvalidFixed.all()).rejects.toThrow(
+					/EXISTS.*explicit projection/,
+				);
+				expect(submitted).not.toHaveBeenCalled();
+			} finally {
+				vi.restoreAllMocks();
+				client.release();
+			}
+		});
+	});
+
 	describe('builder issuing context', () => {
 		const id = { type: 'integer', primaryKey: true } as const;
 		const labels = schema({ widgets: { id, label: 'text' } });

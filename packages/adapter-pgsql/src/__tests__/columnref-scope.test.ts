@@ -719,10 +719,18 @@ describe('Typed quantifiers and callback refs (#991, #1014)', () => {
 		expect(
 			writingsOrm
 				.select('users')
-				.where(rawExists(subquery('posts').select('id').where(replies())))
+				.where(
+					rawExists(
+						new SubqueryExpression({
+							type: 'select',
+							from: 'posts',
+							where: replies(),
+						}),
+					),
+				)
 				.dump().sql,
 		).toBe(
-			'SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.post_id AND comments_exists_0.body = $1))',
+			'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.post_id AND comments_exists_0.body = $1))',
 		);
 		expect(
 			writingsOrm
@@ -760,14 +768,16 @@ describe('Typed quantifiers and callback refs (#991, #1014)', () => {
 				.select('comments')
 				.where(
 					rawExists(
-						subquery('users')
-							.select('id')
-							.where(some(users.writings.replies, (r) => eq(r.body!, 'x'))),
+						new SubqueryExpression({
+							type: 'select',
+							from: 'users',
+							where: some(users.writings.replies, (r) => eq(r.body!, 'x')),
+						}),
 					),
 				)
 				.dump().sql,
 		).toBe(
-			'SELECT comments.* FROM comments WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users_sq.id = posts_exists_0.author_id AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.post_id AND comments_exists_1.body = $1)))',
+			'SELECT comments.* FROM comments WHERE EXISTS (SELECT 1 FROM users AS users_sq WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users_sq.id = posts_exists_0.author_id AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.post_id AND comments_exists_1.body = $1)))',
 		);
 	});
 
@@ -1235,10 +1245,16 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 	it('AC4 / rawExists (A5)', () => {
 		expectDump(
 			() =>
-				b
-					.select('nodes')
-					.where(rawExists(subquery('nodes').select('id').where(L()))),
-			'SELECT nodes.* FROM nodes WHERE EXISTS (SELECT nodes_sq.id FROM nodes AS nodes_sq WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes_sq.parent_id = nodes_exists_0.id AND nodes_exists_0.label = $1))',
+				b.select('nodes').where(
+					rawExists(
+						new SubqueryExpression({
+							type: 'select',
+							from: 'nodes',
+							where: L(),
+						}),
+					),
+				),
+			'SELECT nodes.* FROM nodes WHERE EXISTS (SELECT 1 FROM nodes AS nodes_sq WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes_sq.parent_id = nodes_exists_0.id AND nodes_exists_0.label = $1))',
 			['x'],
 		);
 	});
@@ -1271,16 +1287,16 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 	it('AC4 / outer-origin (E9)', () => {
 		expectDump(
 			() =>
-				d
-					.select('users')
-					.where(
-						rawExists(
-							subquery('comments')
-								.select('id')
-								.where(eq(users.writings.published, true)),
-						),
+				d.select('users').where(
+					rawExists(
+						new SubqueryExpression({
+							type: 'select',
+							from: 'comments',
+							where: eq(users.writings.published, true),
+						}),
 					),
-			'SELECT users.* FROM users WHERE EXISTS (SELECT comments_sq.id FROM comments AS comments_sq WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND posts_exists_0.published = $1))',
+				),
+			'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM comments AS comments_sq WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND posts_exists_0.published = $1))',
 			[true],
 		);
 	});
@@ -1291,13 +1307,15 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 				d.select('users').where(
 					exists('writings', {
 						where: rawExists(
-							subquery('comments')
-								.select('id')
-								.where(eq(users.writings.title, 'x')),
+							new SubqueryExpression({
+								type: 'select',
+								from: 'comments',
+								where: eq(users.writings.title, 'x'),
+							}),
 						),
 					}),
 				),
-			'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND EXISTS (SELECT comments_sq.id FROM comments AS comments_sq WHERE posts_exists_0.title = $1))',
+			'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND EXISTS (SELECT 1 FROM comments AS comments_sq WHERE posts_exists_0.title = $1))',
 			['x'],
 		);
 	});
@@ -1307,13 +1325,9 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 			() =>
 				b.select('nodes').where({
 					kind: 'rawNotExists',
-					subquery: subquery('nodes')
-						.select('id')
-						.where(L())
-						.build()
-						.toIntent(),
+					subquery: { type: 'select', from: 'nodes', where: L() },
 				}),
-			'SELECT nodes.* FROM nodes WHERE NOT (EXISTS (SELECT nodes_sq.id FROM nodes AS nodes_sq WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes_sq.parent_id = nodes_exists_0.id AND nodes_exists_0.label = $1)))',
+			'SELECT nodes.* FROM nodes WHERE NOT (EXISTS (SELECT 1 FROM nodes AS nodes_sq WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes_sq.parent_id = nodes_exists_0.id AND nodes_exists_0.label = $1)))',
 			['x'],
 		);
 	});
@@ -1434,17 +1448,17 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 					.withCte('recent')
 					.fromUnnest({ id: [1, 2] }, { id: 'int4' })
 					.query(
-						d
-							.select('posts')
-							.where(
-								rawExists(
-									subquery('recent')
-										.select('id')
-										.where(eq(posts.author.email, 'x')),
-								),
+						d.select('posts').where(
+							rawExists(
+								new SubqueryExpression({
+									type: 'select',
+									from: 'recent',
+									where: eq(posts.author.email, 'x'),
+								}),
 							),
+						),
 					),
-			'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.* FROM posts WHERE EXISTS (SELECT recent_sq.id FROM recent AS recent_sq WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts.author_id = users_exists_0.id AND users_exists_0.email = $2))',
+			'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT posts.* FROM posts WHERE EXISTS (SELECT 1 FROM recent AS recent_sq WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts.author_id = users_exists_0.id AND users_exists_0.email = $2))',
 			[[1, 2], 'x'],
 		);
 	});
@@ -1822,10 +1836,16 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 	it('AC8 / subquery-root (C2)', () => {
 		expectDump(
 			() =>
-				d
-					.select('users')
-					.where(rawExists(subquery('posts').select('id').where(q()))),
-			'SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.post_id AND comments_exists_0.body = $1))',
+				d.select('users').where(
+					rawExists(
+						new SubqueryExpression({
+							type: 'select',
+							from: 'posts',
+							where: q(),
+						}),
+					),
+				),
+			'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.post_id AND comments_exists_0.body = $1))',
 			['x'],
 		);
 	});
@@ -1869,12 +1889,14 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 			() =>
 				b.select('nodes').where(
 					rawExists(
-						subquery('nodes')
-							.select('id')
-							.where(some(nodes.children, (k: Any) => eq(k.label, 'x'))),
+						new SubqueryExpression({
+							type: 'select',
+							from: 'nodes',
+							where: some(nodes.children, (k: Any) => eq(k.label, 'x')),
+						}),
 					),
 				),
-			'SELECT nodes.* FROM nodes WHERE EXISTS (SELECT nodes_sq.id FROM nodes AS nodes_sq WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes_sq.id = nodes_exists_0.parent_id AND nodes_exists_0.label = $1))',
+			'SELECT nodes.* FROM nodes WHERE EXISTS (SELECT 1 FROM nodes AS nodes_sq WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes_sq.id = nodes_exists_0.parent_id AND nodes_exists_0.label = $1))',
 			['x'],
 		);
 	});
@@ -1921,13 +1943,15 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 				b.select('nodes').where(
 					some(nodes.children, (k: Any) =>
 						rawExists(
-							subquery('nodes')
-								.select('id')
-								.where(some(k.children, (g: Any) => eq(g.label, 'x'))),
+							new SubqueryExpression({
+								type: 'select',
+								from: 'nodes',
+								where: some(k.children, (g: Any) => eq(g.label, 'x')),
+							}),
 						),
 					),
 				),
-			'SELECT nodes.* FROM nodes WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes.id = nodes_exists_0.parent_id AND EXISTS (SELECT nodes_sq.id FROM nodes AS nodes_sq WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_1 WHERE nodes_exists_0.id = nodes_exists_1.parent_id AND nodes_exists_1.label = $1)))',
+			'SELECT nodes.* FROM nodes WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes.id = nodes_exists_0.parent_id AND EXISTS (SELECT 1 FROM nodes AS nodes_sq WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_1 WHERE nodes_exists_0.id = nodes_exists_1.parent_id AND nodes_exists_1.label = $1)))',
 			['x'],
 		);
 	});
@@ -1950,15 +1974,19 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 	it('AC10 / tableref-leaf-shared (V3)', () => {
 		expectDump(
 			() =>
-				b
-					.select('nodes')
-					.where(
-						and(
-							exists('children', { where: leaf }),
-							rawExists(subquery('nodes').select('id').where(leaf)),
+				b.select('nodes').where(
+					and(
+						exists('children', { where: leaf }),
+						rawExists(
+							new SubqueryExpression({
+								type: 'select',
+								from: 'nodes',
+								where: leaf,
+							}),
 						),
 					),
-			'SELECT nodes.* FROM nodes WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes.id = nodes_exists_0.parent_id AND EXISTS (SELECT 1 FROM nodes AS nodes_exists_1 WHERE nodes.parent_id = nodes_exists_1.id AND nodes_exists_1.label = $1)) AND EXISTS (SELECT nodes_sq.id FROM nodes AS nodes_sq WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_2 WHERE nodes_sq.parent_id = nodes_exists_2.id AND nodes_exists_2.label = $2))',
+				),
+			'SELECT nodes.* FROM nodes WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes.id = nodes_exists_0.parent_id AND EXISTS (SELECT 1 FROM nodes AS nodes_exists_1 WHERE nodes.parent_id = nodes_exists_1.id AND nodes_exists_1.label = $1)) AND EXISTS (SELECT 1 FROM nodes AS nodes_sq WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_2 WHERE nodes_sq.parent_id = nodes_exists_2.id AND nodes_exists_2.label = $2))',
 			['x', 'x'],
 		);
 	});
@@ -2751,7 +2779,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 			),
 		).toThrow(
 			new Error(
-				"exists('posts'): no relation 'posts' is declared on table 'users'. Use rawExists(subquery(...)) for an EXISTS over an undeclared or uncorrelated subquery.",
+				"exists('posts'): no relation 'posts' is declared on table 'users'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
 			),
 		);
 	});
@@ -2855,10 +2883,14 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 				bi.select('nodes').include('parent', {
 					join: 'left',
 					where: rawExists(
-						subquery('items').select('id').where(eq(bn.parent.label, 'x')),
+						new SubqueryExpression({
+							type: 'select',
+							from: 'items',
+							where: eq(bn.parent.label, 'x'),
+						}),
 					),
 				}),
-			'SELECT nodes.*, parent.id AS "parent.id", parent.label AS "parent.label", parent.parent_id AS "parent.parent_id", parent.id AS __dbsp_presence_parent FROM nodes LEFT JOIN nodes AS parent ON nodes.parent_id = parent.id WHERE EXISTS (SELECT items_sq.id FROM items AS items_sq WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_1 WHERE nodes.parent_id = nodes_exists_1.id AND nodes_exists_1.label = $1))',
+			'SELECT nodes.*, parent.id AS "parent.id", parent.label AS "parent.label", parent.parent_id AS "parent.parent_id", parent.id AS __dbsp_presence_parent FROM nodes LEFT JOIN nodes AS parent ON nodes.parent_id = parent.id WHERE EXISTS (SELECT 1 FROM items AS items_sq WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_1 WHERE nodes.parent_id = nodes_exists_1.id AND nodes_exists_1.label = $1))',
 			['x'],
 		);
 	});

@@ -13,9 +13,9 @@ import {
 	notExists,
 	rawExists,
 	ref,
+	SubqueryExpression,
 	schema,
 	some,
-	subquery,
 } from '@dbsp/core';
 import type { WhereIntent } from '@dbsp/types';
 import { describe, expect, it } from 'vitest';
@@ -502,15 +502,19 @@ describe('typed relation refs in mutation guard bodies (#991)', () => {
 	const { posts } = plainOrm.tables;
 	const ambiguousBody = () =>
 		rawExists(
-			subquery('users')
-				.select('id')
-				.where(some(plainOrm.tables.users.posts, () => and())),
+			new SubqueryExpression({
+				type: 'select',
+				from: 'users',
+				where: some(plainOrm.tables.users.posts, () => and()),
+			}),
 		);
 	const unambiguousBody = () =>
 		rawExists(
-			subquery('posts')
-				.select('id')
-				.where(some(posts.comments, () => and())),
+			new SubqueryExpression({
+				type: 'select',
+				from: 'posts',
+				where: some(posts.comments, () => and()),
+			}),
 		);
 	const topLevel = () =>
 		some(plainOrm.tables.users.posts, (p) => eq(p.published!, true));
@@ -543,7 +547,7 @@ describe('typed relation refs in mutation guard bodies (#991)', () => {
 	// root (users_sq), as an unaliased FROM users would in SQL.
 	it('AC46 mutation-guard-subquery-root-wins', () => {
 		expect(batchSet(ambiguousBody())).toBe(
-			'UPDATE users SET name = t.name FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS name) AS t WHERE users.id = t.id AND EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users_sq.id = posts_exists_0.user_id AND true))',
+			'UPDATE users SET name = t.name FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS name) AS t WHERE users.id = t.id AND EXISTS (SELECT 1 FROM users AS users_sq WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users_sq.id = posts_exists_0.user_id AND true))',
 		);
 		expect(
 			compileMutationWhere(
@@ -553,13 +557,13 @@ describe('typed relation refs in mutation guard bodies (#991)', () => {
 				ambiguousBody(),
 			),
 		).toBe(
-			'INSERT INTO users (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = $3 WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users_sq.id = posts_exists_0.user_id AND true))',
+			'INSERT INTO users (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = $3 WHERE EXISTS (SELECT 1 FROM users AS users_sq WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users_sq.id = posts_exists_0.user_id AND true))',
 		);
 	});
 
 	it('AC46 mutation-guard-unambiguous-body-kept', () => {
 		expect(batchSet(unambiguousBody())).toBe(
-			'UPDATE users SET name = t.name FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS name) AS t WHERE users.id = t.id AND EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.post_id AND true))',
+			'UPDATE users SET name = t.name FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS name) AS t WHERE users.id = t.id AND EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.post_id AND true))',
 		);
 		expect(
 			compileMutationWhere(
@@ -569,7 +573,7 @@ describe('typed relation refs in mutation guard bodies (#991)', () => {
 				unambiguousBody(),
 			),
 		).toBe(
-			'INSERT INTO users (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = $3 WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.post_id AND true))',
+			'INSERT INTO users (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = $3 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.post_id AND true))',
 		);
 	});
 
@@ -670,7 +674,7 @@ describe('#891 slice 5a: batchSet guards and insert/upsert-from WHERE resolve th
 	const nestedExists =
 		'EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.user_id AND EXISTS (SELECT 1 FROM comments AS comments_exists_1 WHERE posts_exists_0.id = comments_exists_1.post_id AND true))';
 	const noRelation = (relation: string, table: string) =>
-		`exists('${relation}'): no relation '${relation}' is declared on table '${table}'. Use rawExists(subquery(...)) for an EXISTS over an undeclared or uncorrelated subquery.`;
+		`exists('${relation}'): no relation '${relation}' is declared on table '${table}'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.`;
 
 	it.each([false, true])(
 		'AC1 batchset-quantifier-body: a quantifier inside a batchSet guard exists() body compiles (filtered: %s)',

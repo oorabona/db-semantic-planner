@@ -694,7 +694,7 @@ assignment rule, which drops excess trailing spaces and rejects values
 that exceed the length.
 
 ```typescript
-import { createOrm, eq, outerRef, rawExists, schema, subquery } from '@dbsp/core';
+import { createOrm, eq, outerRef, rawExists, schema } from '@dbsp/core';
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 
 const db = schema({
@@ -717,7 +717,7 @@ const batch = vectors.batchValues(
 // Upsert the batch rows whose symbol exists, on the composite key, returning the keys.
 const { sql } = vectors.upsert('embeddings')
   .from(batch)
-  .where(rawExists(subquery('symbols').select('id').where(eq('id', outerRef('batch.symbol_id')))))
+  .where(rawExists(vectors.withoutDefaultFilters().select('symbols').where(eq('id', outerRef('batch.symbol_id')))))
   .onConflict(['symbol_id', 'model', 'chunk_index'])
   .doUpdate()
   .returning(['symbol_id'])
@@ -725,11 +725,13 @@ const { sql } = vectors.upsert('embeddings')
 
 if (
   sql !==
-  'INSERT INTO embeddings (symbol_id, model, chunk_index, vector) SELECT batch.symbol_id, batch.model, batch.chunk_index, batch.vector FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS symbol_id, pg_catalog.unnest(CAST($2 AS text[])) AS model, pg_catalog.unnest(CAST($3 AS integer[])) AS chunk_index, pg_catalog.unnest(CAST($4 AS vector[])) AS vector) AS batch WHERE EXISTS (SELECT symbols_sq.id FROM symbols AS symbols_sq WHERE symbols_sq.id = batch.symbol_id) ON CONFLICT (symbol_id, model, chunk_index) DO UPDATE SET vector = excluded.vector RETURNING embeddings.symbol_id AS symbol_id'
+  'INSERT INTO embeddings (symbol_id, model, chunk_index, vector) SELECT batch.symbol_id, batch.model, batch.chunk_index, batch.vector FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS symbol_id, pg_catalog.unnest(CAST($2 AS text[])) AS model, pg_catalog.unnest(CAST($3 AS integer[])) AS chunk_index, pg_catalog.unnest(CAST($4 AS vector[])) AS vector) AS batch WHERE EXISTS (SELECT 1 FROM symbols AS symbols_sq WHERE symbols_sq.id = batch.symbol_id) ON CONFLICT (symbol_id, model, chunk_index) DO UPDATE SET vector = excluded.vector RETURNING embeddings.symbol_id AS symbol_id'
 ) {
   throw new Error('the batch upsert did not compile as documented');
 }
 ```
+
+For projected bodies in existing code, choose the [existence test you intend](./exists-vs-rawexists#migrate-a-projected-existence-body) and verify the affected rows before running the write.
 
 - **The source is a batch, or inside a `withCte` chain a CTE name of the chain, with `{ columns }`.** A table name, a table ref or a query passed to `.from()` is refused: a table or a query is not an insert source; name a query with `withCte(name).as(query)`. `.values()` and `.from()` cannot both be given.
 - **Columns.** The inserted columns are the batch's columns (plus `ord` with `{ ordinality: true }`), or the `columns` option of `.from(batch, { columns })`, in the order the INSERT lists them. A batch holds only the inserted columns, and each batch column's declared type matches its target column's type: aliases are equal (`integer`, `int4`, `pg_catalog.int4`), and a modifier, when the batch gives one, must be the target's (`vector` and `vector(3)` fit a `vector(3)` column, `vector(4)` does not). A bare `char` or `bit` means width 1, so it does not fit a `char(5)` or `bit(4)` column. A custom type is declared as the model renders it (schema-qualified when the model qualifies it). A target column of an array type is refused.

@@ -123,7 +123,7 @@ export function assertNoUnsupportedSubqueryModifiers(
 				semantic.push(
 					'empty fields list (IN subquery must project exactly one named column)',
 				);
-			} else if (select.fields.length > 1) {
+			} else if (Array.isArray(select.fields) && select.fields.length > 1) {
 				// Multi-field projection is silently truncated to fields[0] — the
 				// extra columns are dropped without error, producing incorrect SQL
 				// (the IN matches only the first column, silently ignoring the rest).
@@ -155,7 +155,7 @@ export function assertNoUnsupportedSubqueryModifiers(
 					aggregates?: readonly unknown[];
 			  }
 			| undefined;
-		if (select === undefined || select.type === 'all') {
+		if (select == null || select.type === 'all') {
 			// A comparison body with no projection has no meaning: it would compare
 			// against whatever the lowering projects in its place (the literal 1 on
 			// the resolved route), so it is a semantic refusal.
@@ -167,7 +167,7 @@ export function assertNoUnsupportedSubqueryModifiers(
 			notYet.push('expressions SELECT');
 		} else if (
 			select?.type === 'fields' &&
-			select.fields != null &&
+			Array.isArray(select.fields) &&
 			select.fields.length > 1
 		) {
 			// Multi-field projection is silently truncated to fields[0] —
@@ -197,7 +197,7 @@ export function assertNoUnsupportedSubqueryModifiers(
 			semantic.push(`empty aggregate list ${SCALAR_ONE_COLUMN}`);
 		} else if (
 			select?.type === 'aggregate' &&
-			select.fields != null &&
+			Array.isArray(select.fields) &&
 			select.fields.length > 0
 		) {
 			// The lowering projects the aggregate and drops the fields beside it.
@@ -206,9 +206,8 @@ export function assertNoUnsupportedSubqueryModifiers(
 			);
 		} else if (
 			select?.type === 'aggregate' &&
-			(select.aggregates as readonly { field?: unknown }[] | undefined)?.some(
-				(aggregate) => aggregate?.field === '',
-			)
+			Array.isArray(select.aggregates) &&
+			select.aggregates.some((aggregate) => aggregate?.field === '')
 		) {
 			// An empty operand would be lowered as `*`, another column set.
 			semantic.push(

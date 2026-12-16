@@ -8,8 +8,8 @@ import {
 	plan,
 	rawExists,
 	ref,
+	SubqueryExpression,
 	schema,
-	subquery,
 } from '@dbsp/core';
 import { resolveSelectWhere } from '@dbsp/core/internal';
 import {
@@ -133,16 +133,18 @@ describe('resolved root WHERE refusal proofs (#891)', () => {
 				and(
 					eq('caller.name', 'Ada'),
 					rawExists(
-						subquery('comments')
-							.select('id')
-							.where(eq('postId', outerRef('caller.id'))),
+						new SubqueryExpression({
+							type: 'select',
+							from: 'comments',
+							where: eq('postId', outerRef('caller.id')),
+						}),
 					),
 				),
 			)
 			.plan();
 		const compiled = adapter.compile(report, { model: poisoned });
 		expect(compiled.sql).toBe(
-			'SELECT calls.* FROM calls JOIN users AS caller ON calls."callerId" = caller.id WHERE caller.name = $1 AND EXISTS (SELECT comments_sq.id FROM comments AS comments_sq WHERE comments_sq."postId" = caller.id)',
+			'SELECT calls.* FROM calls JOIN users AS caller ON calls."callerId" = caller.id WHERE caller.name = $1 AND EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq."postId" = caller.id)',
 		);
 		expect(compiled.parameters).toEqual(['Ada']);
 		const lone = orm
@@ -185,15 +187,17 @@ describe('resolved root WHERE refusal proofs (#891)', () => {
 			.select('users')
 			.where(
 				rawExists(
-					subquery('calls')
-						.select('id')
-						.where(
-							rawExists(
-								subquery('comments')
-									.select('id')
-									.where(eq('postId', outerRef('id'))),
-							),
+					new SubqueryExpression({
+						type: 'select',
+						from: 'calls',
+						where: rawExists(
+							new SubqueryExpression({
+								type: 'select',
+								from: 'comments',
+								where: eq('postId', outerRef('id')),
+							}),
 						),
+					}),
 				),
 			)
 			.dump();
@@ -303,7 +307,7 @@ describe('resolved root WHERE refusal proofs (#891)', () => {
 			exists('calls'),
 			eq('calls.id', 7),
 			eq('id', outerRef('id')),
-			rawExists(subquery('comments').select('id')),
+			rawExists(new SubqueryExpression({ type: 'select', from: 'comments' })),
 		])
 			expect(() =>
 				adapter.compile({ ...plain, intent: { ...plain.intent!, where } }),

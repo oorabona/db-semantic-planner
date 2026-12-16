@@ -1,5 +1,9 @@
 // @ts-nocheck — coverage test: runtime assertions on AST nodes
-import { plan as nativePlan, POSTGRESQL_CAPABILITIES } from '@dbsp/core';
+import {
+	plan as nativePlan,
+	POSTGRESQL_CAPABILITIES,
+	SubqueryExpression,
+} from '@dbsp/core';
 /**
  * Coverage tests for pgsql-adapter.ts.
  *
@@ -26,7 +30,6 @@ import {
 	rawExists,
 	ref,
 	schema,
-	subquery,
 } from '@dbsp/core';
 import type { ModelIR, PlanReport } from '@dbsp/types';
 import { projectionlessCompiledQuery } from '@dbsp/types/adapter-sdk';
@@ -2727,7 +2730,9 @@ describe('compile without a model', () => {
 					type: 'update',
 					table: 'users',
 					set: { name: 'x' },
-					where: rawExists(subquery('posts').select('id')),
+					where: rawExists(
+						new SubqueryExpression({ type: 'select', from: 'posts' }),
+					),
 				}),
 		],
 		[

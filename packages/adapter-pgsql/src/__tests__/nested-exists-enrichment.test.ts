@@ -26,8 +26,8 @@ import {
 	plan,
 	rawExists,
 	ref,
+	SubqueryExpression,
 	schema,
-	subquery,
 } from '@dbsp/core';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
@@ -212,13 +212,15 @@ describe('rawExists + outerRef on the ORM path', () => {
 	it('rawExists + outerRef on ORM path keeps outer qualifier', () => {
 		const orm = buildOrm();
 		const correlated = rawExists(
-			subquery('posts')
-				.select('id')
-				.where(eq('author_id', outerRef('id') as any)),
+			new SubqueryExpression({
+				type: 'select',
+				from: 'posts',
+				where: eq('author_id', outerRef('id') as any),
+			}),
 		);
 		const result = (orm as any).select('users').where(correlated).dump();
 		expect(result.sql).toBe(
-			'SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.author_id = users.id)',
+			'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.author_id = users.id)',
 		);
 		expect(result.params).toEqual([]);
 	});

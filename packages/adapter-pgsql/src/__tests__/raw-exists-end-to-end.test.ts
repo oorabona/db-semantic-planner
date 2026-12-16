@@ -17,8 +17,8 @@ import {
 	or,
 	outerRef,
 	rawExists,
+	SubqueryExpression,
 	schema,
-	subquery,
 } from '@dbsp/core';
 import { rawNotExists } from '@dbsp/core/internal';
 import { describe, expect, it } from 'vitest';
@@ -66,7 +66,9 @@ describe('rawExists / rawNotExists — SELECT pipeline (L103 regression lock)', 
 		const orm = buildOrm();
 		const dump = (orm as any)
 			.select('communities')
-			.where(rawExists(subquery('files').select('id')))
+			.where(
+				rawExists(new SubqueryExpression({ type: 'select', from: 'files' })),
+			)
 			.dump();
 
 		const sql = ws(dump.sql);
@@ -85,7 +87,9 @@ describe('rawExists / rawNotExists — SELECT pipeline (L103 regression lock)', 
 		const orm = buildOrm();
 		const dump = (orm as any)
 			.select('communities')
-			.where(rawNotExists(subquery('files').select('id')))
+			.where(
+				rawNotExists(new SubqueryExpression({ type: 'select', from: 'files' })),
+			)
 			.dump();
 
 		const sql = ws(dump.sql);
@@ -104,14 +108,16 @@ describe('rawExists / rawNotExists — SELECT pipeline (L103 regression lock)', 
 				.select('communities')
 				.where(
 					rawExists(
-						subquery('files')
-							.where(eq('community_id', outerRef('id')))
-							.select('id'),
+						new SubqueryExpression({
+							type: 'select',
+							from: 'files',
+							where: eq('community_id', outerRef('id')),
+						}),
 					),
 				)
 				.dump().sql,
 		).toBe(
-			'SELECT communities.* FROM communities WHERE EXISTS (SELECT files_sq.id FROM files AS files_sq WHERE files_sq.community_id = communities.id)',
+			'SELECT communities.* FROM communities WHERE EXISTS (SELECT 1 FROM files AS files_sq WHERE files_sq.community_id = communities.id)',
 		);
 	});
 
@@ -123,7 +129,12 @@ describe('rawExists / rawNotExists — SELECT pipeline (L103 regression lock)', 
 		const orm = buildOrm();
 		const dump = (orm as any)
 			.select('communities')
-			.where(and(eq('name', 'acme'), rawExists(subquery('files').select('id'))))
+			.where(
+				and(
+					eq('name', 'acme'),
+					rawExists(new SubqueryExpression({ type: 'select', from: 'files' })),
+				),
+			)
 			.dump();
 
 		const sql = ws(dump.sql);
@@ -145,7 +156,9 @@ describe('rawExists / rawNotExists — SELECT pipeline (L103 regression lock)', 
 		expect(() => {
 			const dump = (orm as any)
 				.select('communities')
-				.where(rawExists(subquery('files').select('id')))
+				.where(
+					rawExists(new SubqueryExpression({ type: 'select', from: 'files' })),
+				)
 				.dump();
 
 			const sql = ws(dump.sql);
@@ -162,7 +175,13 @@ describe('rawExists / rawNotExists — SELECT pipeline (L103 regression lock)', 
 		const dump = (orm as any)
 			.select('communities')
 			.where(
-				rawExists(subquery('files').where(eq('community_id', 42)).select('id')),
+				rawExists(
+					new SubqueryExpression({
+						type: 'select',
+						from: 'files',
+						where: eq('community_id', 42),
+					}),
+				),
 			)
 			.dump();
 
@@ -181,7 +200,12 @@ describe('rawExists / rawNotExists — SELECT pipeline (L103 regression lock)', 
 		const orm = buildOrm();
 		const dump = (orm as any)
 			.select('communities')
-			.where(or(eq('id', 1), rawExists(subquery('files').select('id'))))
+			.where(
+				or(
+					eq('id', 1),
+					rawExists(new SubqueryExpression({ type: 'select', from: 'files' })),
+				),
+			)
 			.dump();
 
 		const sql = ws(dump.sql);
@@ -199,14 +223,18 @@ describe('rawExists / rawNotExists — SELECT pipeline (L103 regression lock)', 
 			.select('communities')
 			.where(
 				rawExists(
-					subquery('files')
-						.where(rawExists(subquery('files').select('id')))
-						.select('id'),
+					new SubqueryExpression({
+						type: 'select',
+						from: 'files',
+						where: rawExists(
+							new SubqueryExpression({ type: 'select', from: 'files' }),
+						),
+					}),
 				),
 			)
 			.dump();
 		expect(result.sql).toBe(
-			'SELECT communities.* FROM communities WHERE EXISTS (SELECT files_sq.id FROM files AS files_sq WHERE EXISTS (SELECT files_sq_1.id FROM files AS files_sq_1))',
+			'SELECT communities.* FROM communities WHERE EXISTS (SELECT 1 FROM files AS files_sq WHERE EXISTS (SELECT 1 FROM files AS files_sq_1))',
 		);
 		expect(result.params).toEqual([]);
 	});

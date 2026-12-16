@@ -133,6 +133,61 @@ function containsOuterReference(value: unknown, mixed = false): boolean {
 	});
 }
 
+/** Check the projection after the existing modifier and placement checks. */
+function assertPredicateProjection(
+	select: QueryIntent['select'],
+	use: 'exists' | 'in' | 'scalar',
+): void {
+	if (use === 'exists') {
+		if (select !== undefined)
+			throw new Error(
+				'An EXISTS or NOT EXISTS body cannot have an explicit projection. Remove it to test filtered source rows. To test rows produced by the projection, put it in a separate source and use a projection-free body to read it. Verify the matched rows before writing.',
+			);
+		return;
+	}
+
+	const label = use === 'in' ? 'IN' : 'scalar';
+	const oneColumn =
+		use === 'in'
+			? 'IN subquery must project exactly one named column'
+			: 'scalar subquery must project exactly one column — select one field or one aggregate';
+	const invalid = (reason: string) =>
+		new Error(
+			`${label} subquery with ${reason} (${oneColumn}) is not supported.`,
+		);
+	if (select?.type === 'fields') {
+		if (!Array.isArray(select.fields)) throw invalid('non-array fields list');
+		const field = select.fields[0];
+		if (typeof field !== 'string' || field.length === 0)
+			throw invalid('an empty or invalid field name');
+		if (field === '*' || field.endsWith('.*')) throw invalid("a '*' field");
+		return;
+	}
+	if (use === 'scalar' && select?.type === 'aggregate') {
+		const aggregate = Array.isArray(select.aggregates)
+			? select.aggregates[0]
+			: undefined;
+		if (
+			!aggregate ||
+			typeof aggregate.function !== 'string' ||
+			(select.fields !== undefined && !Array.isArray(select.fields))
+		)
+			throw invalid('an invalid aggregate projection');
+		const field = aggregate.field;
+		if (field !== undefined && typeof field !== 'string')
+			throw invalid('an invalid aggregate operand');
+		if (field?.endsWith('.*'))
+			throw invalid('a qualified star aggregate operand');
+		if (
+			(field === undefined || field === '*') &&
+			aggregate.function.toLowerCase() !== 'count'
+		)
+			throw invalid('a star aggregate operand for a function other than COUNT');
+		return;
+	}
+	throw invalid('an unrecognized projection kind');
+}
+
 /** One traversal, with one shared allocator and no reconstruction of ancestor name sets. */
 export function resolveSelectWhere(
 	where: WhereIntent | undefined,
@@ -747,7 +802,7 @@ export function resolveConditionContext(
 			);
 		if (!model)
 			throw new Error(
-				`${kind}('${segments.join('.')}'): cannot resolve relation '${segments.join('.')}' — no model configured. Use rawExists(subquery(...)) for an uncorrelated or undeclared subquery.`,
+				`${kind}('${segments.join('.')}'): cannot resolve relation '${segments.join('.')}' — no model configured. Use rawExists(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.`,
 			);
 		let table = source.table;
 		const names: string[] = [];
@@ -764,9 +819,9 @@ export function resolveConditionContext(
 				throw new Error(
 					kind === 'relationFilter'
 						? segments.length === 1
-							? `relationFilter('${segment}'): no relation '${segment}' declared on table '${table}'. Use rawExists(subquery(...)) for an uncorrelated or undeclared subquery.`
+							? `relationFilter('${segment}'): no relation '${segment}' declared on table '${table}'. Use rawExists(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.`
 							: `relationFilter(${JSON.stringify(segments)}): no relation '${segment}' declared on table '${table}'. Use rawExists(subquery(...)) for an uncorrelated or undeclared subquery.`
-						: `${kind}('${segments.join('.')}'): no relation '${segment}' is declared on table '${table}'. Use rawExists(subquery(...)) for an EXISTS over an undeclared or uncorrelated subquery.`,
+						: `${kind}('${segments.join('.')}'): no relation '${segment}' is declared on table '${table}'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.`,
 				);
 			if (rel.type === 'belongsToMany')
 				throw new NotYetSupportedError(
@@ -875,6 +930,7 @@ export function resolveConditionContext(
 				1079,
 			);
 		if (subqueryRefusal && use !== 'in') throw new Error(subqueryRefusal);
+		if (!isExpressionBody) assertPredicateProjection(query.select, use);
 		const previousFilters = activeFilters;
 		const issued = getRelationalReadPolicy(query);
 		const bodyModel = issued?.model ?? modelFor();
@@ -956,22 +1012,6 @@ export function resolveConditionContext(
 		} else if (select?.type === 'expressions' && use !== 'exists')
 			throw new Error('Resolved scalar subquery requires a single projection');
 		if (
-			select?.type === 'aggregate' &&
-			use === 'exists' &&
-			select.aggregates.length > 1
-		) {
-			projection = {
-				kind: 'list',
-				projections: select.aggregates.map((agg) => ({
-					kind: 'aggregate',
-					function: agg.function,
-					argument:
-						!agg.field || agg.field === '*' ? '*' : columnProjection(agg.field),
-					distinct: agg.distinct === true,
-				})),
-			};
-		}
-		if (
 			!isExpressionBody &&
 			use === 'scalar' &&
 			(!select || select.type === 'all')
@@ -986,9 +1026,7 @@ export function resolveConditionContext(
 					? { kind: 'ref', operand: columnProjection(o.field) }
 					: expression(o.expression, range, [range], innerEnclosing),
 			direction: o.direction ?? 'asc',
-			// Expression-body ORDER BY already emits explicit null placement. Legacy
-			// predicate-body ordering uses database defaults; preserve that output.
-			...(isExpressionBody && o.nulls && { nulls: o.nulls }),
+			...(o.nulls && { nulls: o.nulls }),
 		}));
 		activeNames.delete(range.alias);
 		if (isExpressionBody) expressionNext.set(query.from, expressionPrior);
@@ -998,13 +1036,24 @@ export function resolveConditionContext(
 			range,
 			bodyModel,
 		);
+		const limit = query.limit;
+		const resolvedLimit =
+			limit === undefined || typeof limit === 'number'
+				? limit
+				: !isExpressionBody && isParamIntent(limit)
+					? ({
+							kind: 'parameter',
+							value: limit.value,
+							cast: 'none',
+							bound: true,
+						} as const)
+					: parameter(limit);
 		const result: ResolvedSubqueryBody =
 			use === 'exists'
 				? {
 						use: 'exists',
 						range,
 						...(defaultFilter && { defaultFilter }),
-						...(select && { select: projection }),
 						...(where && { where }),
 					}
 				: use === 'in'
@@ -1018,12 +1067,7 @@ export function resolveConditionContext(
 									: columnProjection('*'),
 							orderBy,
 							...(where && { where }),
-							...(query.limit !== undefined && {
-								limit:
-									typeof query.limit === 'number'
-										? query.limit
-										: parameter(query.limit),
-							}),
+							...(resolvedLimit !== undefined && { limit: resolvedLimit }),
 						}
 					: {
 							use: 'scalar',
@@ -1032,12 +1076,7 @@ export function resolveConditionContext(
 							select: projection,
 							orderBy,
 							...(where && { where }),
-							...(query.limit !== undefined && {
-								limit:
-									typeof query.limit === 'number'
-										? query.limit
-										: parameter(query.limit),
-							}),
+							...(resolvedLimit !== undefined && { limit: resolvedLimit }),
 						};
 		activeFilters = previousFilters;
 		return retainRelationalReadPolicy(result, issued) as Extract<

@@ -8,8 +8,8 @@ import {
 	outerRef,
 	rawExists,
 	ref,
+	SubqueryExpression,
 	schema,
-	subquery,
 } from '@dbsp/core';
 import { expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
@@ -73,15 +73,17 @@ it('nested outerRef binds the nearest renamed include by its written qualifier',
 			exists('target', {
 				include: { callerFile: { join: 'left' } },
 				where: rawExists(
-					subquery('files')
-						.where(eq('id', outerRef('callerFile.id')))
-						.select('id'),
+					new SubqueryExpression({
+						type: 'select',
+						from: 'files',
+						where: eq('id', outerRef('callerFile.id')),
+					}),
 				),
 			}),
 		)
 		.dump().sql;
 	expect(sql).toBe(
-		'SELECT roots.* FROM roots JOIN files AS "callerFile" ON roots."fileId" = "callerFile".id WHERE EXISTS (SELECT 1 FROM targets AS targets_exists_1 LEFT JOIN files AS "callerFile_1" ON targets_exists_1."fileId" = "callerFile_1".id WHERE roots."targetId" = targets_exists_1.id AND EXISTS (SELECT files_sq.id FROM files AS files_sq WHERE files_sq.id = "callerFile_1".id))',
+		'SELECT roots.* FROM roots JOIN files AS "callerFile" ON roots."fileId" = "callerFile".id WHERE EXISTS (SELECT 1 FROM targets AS targets_exists_1 LEFT JOIN files AS "callerFile_1" ON targets_exists_1."fileId" = "callerFile_1".id WHERE roots."targetId" = targets_exists_1.id AND EXISTS (SELECT 1 FROM files AS files_sq WHERE files_sq.id = "callerFile_1".id))',
 	);
 });
 it('nested relation body binds a renamed include by its written qualifier', () => {
@@ -129,15 +131,17 @@ it('a written include key wins over the target emitted alias for columns and nes
 				where: and(
 					isNull('targets_exists_0.id'),
 					rawExists(
-						subquery('files')
-							.where(eq('id', outerRef('targets_exists_0.id')))
-							.select('id'),
+						new SubqueryExpression({
+							type: 'select',
+							from: 'files',
+							where: eq('id', outerRef('targets_exists_0.id')),
+						}),
 					),
 				),
 			}),
 		)
 		.dump().sql;
 	expect(sql).toBe(
-		'SELECT roots.* FROM roots WHERE EXISTS (SELECT 1 FROM targets AS targets_exists_0 LEFT JOIN files AS targets_exists_0_1 ON targets_exists_0."aliasFileId" = targets_exists_0_1.id WHERE roots."targetId" = targets_exists_0.id AND targets_exists_0_1.id IS NULL AND EXISTS (SELECT files_sq.id FROM files AS files_sq WHERE files_sq.id = targets_exists_0_1.id))',
+		'SELECT roots.* FROM roots WHERE EXISTS (SELECT 1 FROM targets AS targets_exists_0 LEFT JOIN files AS targets_exists_0_1 ON targets_exists_0."aliasFileId" = targets_exists_0_1.id WHERE roots."targetId" = targets_exists_0.id AND targets_exists_0_1.id IS NULL AND EXISTS (SELECT 1 FROM files AS files_sq WHERE files_sq.id = targets_exists_0_1.id))',
 	);
 });

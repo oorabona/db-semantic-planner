@@ -438,7 +438,7 @@
 			"position": "include-inner-where",
 			"kind": "rawExists",
 			"shape": "leaf",
-			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $2)",
+			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $2)",
 			"params": [31, 53],
 			"error": null
 		},
@@ -446,7 +446,7 @@
 			"position": "include-inner-where",
 			"kind": "rawExists",
 			"shape": "and",
-			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $2) AND post.score = $3",
+			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $2) AND post.score = $3",
 			"params": [31, 53, 13],
 			"error": null
 		},
@@ -454,7 +454,7 @@
 			"position": "include-inner-where",
 			"kind": "rawExists",
 			"shape": "or",
-			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $2) OR post.score = $3)",
+			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $2) OR post.score = $3)",
 			"params": [31, 53, 13],
 			"error": null
 		},
@@ -462,7 +462,7 @@
 			"position": "include-inner-where",
 			"kind": "rawExists",
 			"shape": "not",
-			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $2))",
+			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $2))",
 			"params": [31, 53],
 			"error": null
 		},
@@ -470,7 +470,7 @@
 			"position": "include-inner-where",
 			"kind": "rawExists",
 			"shape": "two-level",
-			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND post.score = $2 AND (NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $3)) OR post.score = $4)",
+			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND post.score = $2 AND (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $3)) OR post.score = $4)",
 			"params": [31, 13, 53, 17],
 			"error": null
 		},
@@ -478,7 +478,7 @@
 			"position": "include-inner-where",
 			"kind": "rawExists-like-escape",
 			"shape": "leaf",
-			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.name LIKE $2 ESCAPE $3)",
+			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.name LIKE $2 ESCAPE $3)",
 			"params": [31, "c!_%", "!"],
 			"error": null
 		},
@@ -486,7 +486,7 @@
 			"position": "include-inner-where",
 			"kind": "rawExists-like-escape",
 			"shape": "and",
-			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.name LIKE $2 ESCAPE $3) AND post.score = $4",
+			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.name LIKE $2 ESCAPE $3) AND post.score = $4",
 			"params": [31, "c!_%", "!", 13],
 			"error": null
 		},
@@ -494,7 +494,7 @@
 			"position": "include-inner-where",
 			"kind": "rawExists-like-escape",
 			"shape": "or",
-			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.name LIKE $2 ESCAPE $3) OR post.score = $4)",
+			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.name LIKE $2 ESCAPE $3) OR post.score = $4)",
 			"params": [31, "c!_%", "!", 13],
 			"error": null
 		},
@@ -502,7 +502,7 @@
 			"position": "include-inner-where",
 			"kind": "rawExists-like-escape",
 			"shape": "not",
-			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.name LIKE $2 ESCAPE $3))",
+			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.name LIKE $2 ESCAPE $3))",
 			"params": [31, "c!_%", "!"],
 			"error": null
 		},
@@ -510,7 +510,7 @@
 			"position": "include-inner-where",
 			"kind": "rawExists-like-escape",
 			"shape": "two-level",
-			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND post.score = $2 AND (NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.name LIKE $3 ESCAPE $4)) OR post.score = $5)",
+			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND post.score = $2 AND (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.name LIKE $3 ESCAPE $4)) OR post.score = $5)",
 			"params": [31, 13, "c!_%", "!", 17],
 			"error": null
 		},
@@ -518,7 +518,7 @@
 			"position": "include-inner-where",
 			"kind": "rawExists-range",
 			"shape": "leaf",
-			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.period && daterange($2, $3, '[)'))",
+			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.period && daterange($2, $3, '[)'))",
 			"params": [31, "2026-01-01", "2026-02-01"],
 			"error": null
 		},
@@ -526,7 +526,7 @@
 			"position": "include-inner-where",
 			"kind": "rawExists-range",
 			"shape": "and",
-			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.period && daterange($2, $3, '[)')) AND post.score = $4",
+			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.period && daterange($2, $3, '[)')) AND post.score = $4",
 			"params": [31, "2026-01-01", "2026-02-01", 13],
 			"error": null
 		},
@@ -534,7 +534,7 @@
 			"position": "include-inner-where",
 			"kind": "rawExists-range",
 			"shape": "or",
-			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.period && daterange($2, $3, '[)')) OR post.score = $4)",
+			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.period && daterange($2, $3, '[)')) OR post.score = $4)",
 			"params": [31, "2026-01-01", "2026-02-01", 13],
 			"error": null
 		},
@@ -542,7 +542,7 @@
 			"position": "include-inner-where",
 			"kind": "rawExists-range",
 			"shape": "not",
-			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.period && daterange($2, $3, '[)')))",
+			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.period && daterange($2, $3, '[)')))",
 			"params": [31, "2026-01-01", "2026-02-01"],
 			"error": null
 		},
@@ -550,7 +550,7 @@
 			"position": "include-inner-where",
 			"kind": "rawExists-range",
 			"shape": "two-level",
-			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND post.score = $2 AND (NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.period && daterange($3, $4, '[)'))) OR post.score = $5)",
+			"sql": "SELECT comments.*, post.id AS \"post.id\", post.name AS \"post.name\", post.score AS \"post.score\", post.period AS \"post.period\", post.data AS \"post.data\", post.\"authorId\" AS \"post.authorId\", post.id AS __dbsp_presence_post FROM comments JOIN posts AS post ON comments.\"postId\" = post.id WHERE comments.score = $1 AND post.score = $2 AND (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.period && daterange($3, $4, '[)'))) OR post.score = $5)",
 			"params": [31, 13, "2026-01-01", "2026-02-01", 17],
 			"error": null
 		},

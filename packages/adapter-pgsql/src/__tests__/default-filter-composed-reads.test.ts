@@ -14,6 +14,7 @@ import {
 	RawCteQueryBuilder,
 	rawExists,
 	ref,
+	SubqueryExpression,
 	schema,
 	some,
 	subquery,
@@ -236,7 +237,11 @@ describe('default filters in composed reads', () => {
 				base: o
 					.select('edges')
 					.columns(['id'])
-					.where(rawExists(subquery('nodes').select('id'))),
+					.where(
+						rawExists(
+							new SubqueryExpression({ type: 'select', from: 'nodes' }),
+						),
+					),
 				step: o.select('nodes').columns(['id']),
 			});
 		const inJoin = (o: typeof orm) =>
@@ -257,7 +262,7 @@ describe('default filters in composed reads', () => {
 			);
 		}
 		expect(dumped(inBody(orm.withSchema('probe')))).toEqual({
-			sql: 'WITH RECURSIVE nodes AS (SELECT edges.id FROM probe.edges WHERE EXISTS (SELECT nodes_sq.id FROM probe.nodes AS nodes_sq WHERE nodes_sq.hidden IS NULL) UNION ALL SELECT nodes.id FROM nodes) SELECT nodes.* FROM nodes',
+			sql: 'WITH RECURSIVE nodes AS (SELECT edges.id FROM probe.edges WHERE EXISTS (SELECT 1 FROM probe.nodes AS nodes_sq WHERE nodes_sq.hidden IS NULL) UNION ALL SELECT nodes.id FROM nodes) SELECT nodes.* FROM nodes',
 			params: [],
 		});
 		expect(dumped(inJoin(orm.withSchema('probe')))).toEqual({
@@ -401,13 +406,17 @@ describe('a name reads the visible CTE of that name', () => {
 						.columns(['id'])
 						.where(
 							rawExists(
-								subquery('posts').select('id').where(eq('author.id', 1)),
+								new SubqueryExpression({
+									type: 'select',
+									from: 'posts',
+									where: eq('author.id', 1),
+								}),
 							),
 						),
 				),
 			),
 		).toEqual({
-			sql: `${USERS_CTE} SELECT users.id FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts_sq."authorId" = users_exists_0.id AND users_exists_0.id = $2))`,
+			sql: `${USERS_CTE} SELECT users.id FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts_sq."authorId" = users_exists_0.id AND users_exists_0.id = $2))`,
 			params: [[1], 1],
 		});
 	});
@@ -462,11 +471,15 @@ describe('a name reads the visible CTE of that name', () => {
 					.query(
 						local
 							.from(batchValues([[2]], ['id'], ['int4'], { alias: 'users' }))
-							.where(rawExists(subquery('users').select('id'))),
+							.where(
+								rawExists(
+									new SubqueryExpression({ type: 'select', from: 'users' }),
+								),
+							),
 					),
 			),
 		).toEqual({
-			sql: 'WITH ids AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT users.* FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id) AS users WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE users_sq.active = $3)',
+			sql: 'WITH ids AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT users.* FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id) AS users WHERE EXISTS (SELECT 1 FROM users AS users_sq WHERE users_sq.active = $3)',
 			params: [[1], [2], true],
 		});
 	});
@@ -632,7 +645,11 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 		'WITH w AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t)';
 	const pathBody = () =>
 		rawExists(
-			subquery('entries').select('id').where(eq('entries.group.owner.id', 1)),
+			new SubqueryExpression({
+				type: 'select',
+				from: 'entries',
+				where: eq('entries.group.owner.id', 1),
+			}),
 		);
 	const underCte = (
 		where: Parameters<ReturnType<typeof filtered.select>['where']>[0],
@@ -663,7 +680,7 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 			maxDepth: 2,
 		});
 	const PATH_EXISTS = (qualifier: string) =>
-		`EXISTS (SELECT entries_sq.id FROM entries AS entries_sq WHERE EXISTS (SELECT 1 FROM groups AS groups_exists_0 WHERE entries_sq."groupId" = groups_exists_0.id AND EXISTS (SELECT 1 FROM users AS users_exists_1 WHERE groups_exists_0."ownerId" = users_exists_1.id AND users_exists_1.id = ${qualifier})))`;
+		`EXISTS (SELECT 1 FROM entries AS entries_sq WHERE EXISTS (SELECT 1 FROM groups AS groups_exists_0 WHERE entries_sq."groupId" = groups_exists_0.id AND EXISTS (SELECT 1 FROM users AS users_exists_1 WHERE groups_exists_0."ownerId" = users_exists_1.id AND users_exists_1.id = ${qualifier})))`;
 
 	it('filters a relation path that starts with the body range', () => {
 		expect(dumped(underCte(pathBody()))).toEqual({
@@ -677,16 +694,16 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 			dumped(
 				underCte(
 					rawExists(
-						subquery('entries')
-							.select('id')
-							.where(
-								exists('group', { include: { owner: { join: 'inner' } } }),
-							),
+						new SubqueryExpression({
+							type: 'select',
+							from: 'entries',
+							where: exists('group', { include: { owner: { join: 'inner' } } }),
+						}),
 					),
 				),
 			),
 		).toEqual({
-			sql: `${W} SELECT w.id FROM w WHERE EXISTS (SELECT entries_sq.id FROM entries AS entries_sq WHERE EXISTS (SELECT 1 FROM groups AS groups_exists_0 JOIN users AS owner ON groups_exists_0."ownerId" = owner.id AND owner.id = $2 WHERE entries_sq."groupId" = groups_exists_0.id))`,
+			sql: `${W} SELECT w.id FROM w WHERE EXISTS (SELECT 1 FROM entries AS entries_sq WHERE EXISTS (SELECT 1 FROM groups AS groups_exists_0 JOIN users AS owner ON groups_exists_0."ownerId" = owner.id AND owner.id = $2 WHERE entries_sq."groupId" = groups_exists_0.id))`,
 			params: [[1], 7],
 		});
 	});
@@ -695,11 +712,17 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 		expect(
 			dumped(
 				underCte(
-					rawExists(subquery('entries').select('id').where(exists('users'))),
+					rawExists(
+						new SubqueryExpression({
+							type: 'select',
+							from: 'entries',
+							where: exists('users'),
+						}),
+					),
 				),
 			),
 		).toEqual({
-			sql: `${W} SELECT w.id FROM w WHERE EXISTS (SELECT entries_sq.id FROM entries AS entries_sq WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE entries_sq."userId" = users_exists_0.id AND users_exists_0.id = $2))`,
+			sql: `${W} SELECT w.id FROM w WHERE EXISTS (SELECT 1 FROM entries AS entries_sq WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE entries_sq."userId" = users_exists_0.id AND users_exists_0.id = $2))`,
 			params: [[1], 7],
 		});
 	});
@@ -744,34 +767,38 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 			dumped(
 				under(
 					rawExists(
-						subquery('users')
-							.select('id')
-							.where(
-								rawExists(
-									subquery('categories')
-										.where(some(users.posts, (p) => eq(p.id!, 1)))
-										.select('id'),
-								),
+						new SubqueryExpression({
+							type: 'select',
+							from: 'users',
+							where: rawExists(
+								new SubqueryExpression({
+									type: 'select',
+									from: 'categories',
+									where: some(users.posts, (p) => eq(p.id!, 1)),
+								}),
 							),
+						}),
 					),
 				),
 			),
 		).toEqual({
-			sql: `${W} SELECT w.id FROM w WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE EXISTS (SELECT categories_sq.id FROM categories AS categories_sq WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users_sq.id = posts_exists_0."authorId" AND posts_exists_0.id = $3 AND posts_exists_0.id = $2)))`,
+			sql: `${W} SELECT w.id FROM w WHERE EXISTS (SELECT 1 FROM users AS users_sq WHERE EXISTS (SELECT 1 FROM categories AS categories_sq WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users_sq.id = posts_exists_0."authorId" AND posts_exists_0.id = $3 AND posts_exists_0.id = $2)))`,
 			params: [[1], 1, 7],
 		});
 		expect(
 			dumped(
 				under(
 					rawExists(
-						subquery('users')
-							.select('id')
-							.where(every(users.posts, () => and())),
+						new SubqueryExpression({
+							type: 'select',
+							from: 'users',
+							where: every(users.posts, () => and()),
+						}),
 					),
 				),
 			),
 		).toEqual({
-			sql: `${W} SELECT w.id FROM w WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE true)`,
+			sql: `${W} SELECT w.id FROM w WHERE EXISTS (SELECT 1 FROM users AS users_sq WHERE true)`,
 			params: [[1]],
 		});
 	});
@@ -786,11 +813,17 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 		expect(
 			dumped(
 				walk(filtered, 'w').where(
-					rawExists(subquery('entries').select('id').where(exists('users'))),
+					rawExists(
+						new SubqueryExpression({
+							type: 'select',
+							from: 'entries',
+							where: exists('users'),
+						}),
+					),
 				),
 			),
 		).toEqual({
-			sql: `${R} EXISTS (SELECT entries_sq.id FROM entries AS entries_sq WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE entries_sq."userId" = users_exists_0.id AND users_exists_0.id = $2))`,
+			sql: `${R} EXISTS (SELECT 1 FROM entries AS entries_sq WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE entries_sq."userId" = users_exists_0.id AND users_exists_0.id = $2))`,
 			params: [2, 7],
 		});
 	});
@@ -852,11 +885,15 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 		};
 		it('keeps an opted-out step unfiltered', () => {
 			const compiled = adapter.compileCteQuery(
-				walk(off, 'w', rawExists(subquery('users').select('id'))).buildIntent(),
+				walk(
+					off,
+					'w',
+					rawExists(new SubqueryExpression({ type: 'select', from: 'users' })),
+				).buildIntent(),
 				competing,
 			);
 			expect([compiled.sql, compiled.parameters]).toEqual([
-				'WITH RECURSIVE w AS (SELECT entries.id FROM entries UNION ALL SELECT w.id FROM w WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq) AND depth < $1) SELECT w.* FROM w',
+				'WITH RECURSIVE w AS (SELECT entries.id FROM entries UNION ALL SELECT w.id FROM w WHERE EXISTS (SELECT 1 FROM users AS users_sq) AND depth < $1) SELECT w.* FROM w',
 				[2],
 			]);
 		});
@@ -885,13 +922,15 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 					query: {
 						type: 'select',
 						from: 'w',
-						where: rawExists(subquery('users').select('id')),
+						where: rawExists(
+							new SubqueryExpression({ type: 'select', from: 'users' }),
+						),
 					},
 				},
 				competing,
 			);
 			expect([compiled.sql, compiled.parameters]).toEqual([
-				`${W} SELECT w.* FROM w WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE users_sq.id = $2)`,
+				`${W} SELECT w.* FROM w WHERE EXISTS (SELECT 1 FROM users AS users_sq WHERE users_sq.id = $2)`,
 				[[1], 7],
 			]);
 		});
@@ -900,13 +939,15 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 				dumped(
 					walk(filtered, 'w').where(
 						and(
-							rawExists(off.select('users').columns(['id'])),
-							rawExists(subquery('users').select('id')),
+							rawExists(off.select('users')),
+							rawExists(
+								new SubqueryExpression({ type: 'select', from: 'users' }),
+							),
 						),
 					),
 				),
 			).toEqual({
-				sql: 'WITH RECURSIVE w AS (SELECT entries.id FROM entries UNION ALL SELECT w.id FROM w WHERE depth < $1) SELECT w.* FROM w WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq) AND EXISTS (SELECT users_sq_1.id FROM users AS users_sq_1 WHERE users_sq_1.id = $2)',
+				sql: 'WITH RECURSIVE w AS (SELECT entries.id FROM entries UNION ALL SELECT w.id FROM w WHERE depth < $1) SELECT w.* FROM w WHERE EXISTS (SELECT 1 FROM users AS users_sq) AND EXISTS (SELECT 1 FROM users AS users_sq_1 WHERE users_sq_1.id = $2)',
 				params: [2, 7],
 			});
 		});
@@ -914,10 +955,14 @@ describe('default filters planned for reads under a CTE (#1153)', () => {
 			const leaf = (o: typeof filtered, id: number) =>
 				o
 					.from(batchValues([[id]], ['id'], ['int4'], { alias: 'b' }))
-					.where(rawExists(subquery('users').select('id')));
+					.where(
+						rawExists(
+							new SubqueryExpression({ type: 'select', from: 'users' }),
+						),
+					);
 			const union = leaf(filtered, 1).unionAll(leaf(off, 2));
 			const expected = [
-				'SELECT b.* FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS b WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE users_sq.id = $2) UNION ALL SELECT b.* FROM (SELECT pg_catalog.unnest(CAST($3 AS int4[])) AS id) AS b WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq)',
+				'SELECT b.* FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS b WHERE EXISTS (SELECT 1 FROM users AS users_sq WHERE users_sq.id = $2) UNION ALL SELECT b.* FROM (SELECT pg_catalog.unnest(CAST($3 AS int4[])) AS id) AS b WHERE EXISTS (SELECT 1 FROM users AS users_sq)',
 				[[1], 7, [2]],
 			];
 			const dump = union.dump();
@@ -1016,9 +1061,14 @@ describe('a table whose physical name a CTE captures (#1184)', () => {
 			return {
 				body: () =>
 					under(
-						o
-							.select('posts')
-							.where(rawExists(subquery('userProfiles').select('id'))),
+						o.select('posts').where(
+							rawExists(
+								new SubqueryExpression({
+									type: 'select',
+									from: 'userProfiles',
+								}),
+							),
+						),
 					),
 				explicitJoin: () =>
 					under(
@@ -1065,7 +1115,7 @@ describe('a table whose physical name a CTE captures (#1184)', () => {
 			const and = (text: string | undefined, glue: string) =>
 				text ? `${glue}${text}` : '';
 			expect(dumped(probe.body())).toEqual({
-				sql: `${CTE} SELECT posts.* FROM probe.posts WHERE EXISTS (SELECT "userProfiles_sq".id FROM probe.user_profiles AS "userProfiles_sq"${and(filterOn('"userProfiles_sq"'), ' WHERE ')})`,
+				sql: `${CTE} SELECT posts.* FROM probe.posts WHERE EXISTS (SELECT 1 FROM probe.user_profiles AS "userProfiles_sq"${and(filterOn('"userProfiles_sq"'), ' WHERE ')})`,
 				params,
 			});
 			expect(dumped(probe.explicitJoin())).toEqual({
@@ -1300,7 +1350,9 @@ describe('an issued query keeps what its builder decided (#1153)', () => {
 			})
 			.buildIntent().ctes[0]!;
 		const intent = new RawCteQueryBuilder('w', branches as never, adapter)
-			.where(rawExists(subquery('users').select('id')))
+			.where(
+				rawExists(new SubqueryExpression({ type: 'select', from: 'users' })),
+			)
 			.buildIntent();
 		expect(getRelationalReadPolicy(intent.query)).toBeUndefined();
 		const compiled = adapter.compileCteQuery(intent, {
@@ -1308,7 +1360,7 @@ describe('an issued query keeps what its builder decided (#1153)', () => {
 			defaultFilters: tables.defaultFilters,
 		});
 		expect([compiled.sql, compiled.parameters]).toEqual([
-			'WITH RECURSIVE w AS (SELECT posts.id FROM posts UNION ALL SELECT w.id FROM w WHERE depth < $1) SELECT w.* FROM w WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE users_sq.active = $2)',
+			'WITH RECURSIVE w AS (SELECT posts.id FROM posts UNION ALL SELECT w.id FROM w WHERE depth < $1) SELECT w.* FROM w WHERE EXISTS (SELECT 1 FROM users AS users_sq WHERE users_sq.active = $2)',
 			[2, true],
 		]);
 	});

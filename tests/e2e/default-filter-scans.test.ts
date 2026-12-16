@@ -302,7 +302,11 @@ p | select *, author.*`.all();
 			await value(
 				flag(
 					rawExists(
-						subquery('posts').select('id').where(eq('title', 'hidden')),
+						new SubqueryExpression({
+							type: 'select',
+							from: 'posts',
+							where: eq('title', 'hidden'),
+						}),
 					),
 				),
 			),
@@ -312,7 +316,11 @@ p | select *, author.*`.all();
 		expect(
 			await value(
 				fn('count', star())
-					.filter(rawExists(subquery('posts').select('id')))
+					.filter(
+						rawExists(
+							new SubqueryExpression({ type: 'select', from: 'posts' }),
+						),
+					)
 					.as('n'),
 			),
 		).toEqual(['1']);
@@ -673,9 +681,11 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 			bodyTable: 'users',
 			condition: (o) =>
 				rawExists(
-					subquery('categories')
-						.where(some(o.tables.users.posts, (p) => gt(p.id!, 0)))
-						.select('id'),
+					new SubqueryExpression({
+						type: 'select',
+						from: 'categories',
+						where: some(o.tables.users.posts, (p) => gt(p.id!, 0)),
+					}),
 				),
 		},
 	];
@@ -865,7 +875,11 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 							.columns(['id'])
 							.where(
 								rawExists(
-									subquery('posts').select('id').where(eq('author.id', 2)),
+									new SubqueryExpression({
+										type: 'select',
+										from: 'posts',
+										where: eq('author.id', 2),
+									}),
 								),
 							),
 					),
@@ -882,7 +896,11 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 						})
 						.where(
 							rawExists(
-								subquery('posts').select('id').where(eq('author.id', 2)),
+								new SubqueryExpression({
+									type: 'select',
+									from: 'posts',
+									where: eq('author.id', 2),
+								}),
 							),
 						)
 						.all(),

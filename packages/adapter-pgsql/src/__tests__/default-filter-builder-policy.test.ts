@@ -45,26 +45,18 @@ const orm = createOrm({ schema: db, adapter: createPgCompileOnlyAdapter() });
 
 describe('nested builder filter ownership', () => {
 	for (const [name, predicate, sql] of [
-		[
-			'rawExists',
-			rawExists,
-			'EXISTS (SELECT posts_sq.id FROM posts AS posts_sq)',
-		],
+		['rawExists', rawExists, 'EXISTS (SELECT 1 FROM posts AS posts_sq)'],
 		[
 			'rawNotExists',
 			rawNotExists,
-			'NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq))',
+			'NOT (EXISTS (SELECT 1 FROM posts AS posts_sq))',
 		],
 	] as const) {
 		it(`${name} preserves the nested opt-out`, () => {
 			expect(
 				orm
 					.select('users')
-					.where(
-						predicate(
-							orm.select('posts').columns(['id']).withoutDefaultFilters(),
-						),
-					)
+					.where(predicate(orm.select('posts').withoutDefaultFilters()))
 					.dump().sql,
 			).toBe(
 				`SELECT users.* FROM users WHERE users."deletedAt" IS NULL AND ${sql}`,
@@ -80,7 +72,7 @@ describe('nested builder filter ownership', () => {
 		] as const) {
 			it(`${name} owns its policy in ${position} in both directions`, () => {
 				for (const innerFiltered of [false, true]) {
-					const inner = orm.select('posts').columns(['id']);
+					const inner = orm.select('posts');
 					const condition = predicate(
 						innerFiltered ? inner : inner.withoutDefaultFilters(),
 					);
@@ -98,7 +90,7 @@ describe('nested builder filter ownership', () => {
 									: outer.columns([
 											fn('count', star()).filter(condition).as('visibleCount'),
 										]);
-					const existsSql = `EXISTS (SELECT posts_sq.id FROM posts AS posts_sq${innerFiltered ? ' WHERE posts_sq."deletedAt" IS NULL' : ''})`;
+					const existsSql = `EXISTS (SELECT 1 FROM posts AS posts_sq${innerFiltered ? ' WHERE posts_sq."deletedAt" IS NULL' : ''})`;
 					const predicateSql =
 						name === 'rawExists' ? existsSql : `NOT (${existsSql})`;
 					const caseSql = `CASE WHEN ${predicateSql} THEN 1 ELSE 0 END`;
@@ -124,14 +116,10 @@ describe('nested builder filter ownership', () => {
 			orm
 				.select('users')
 				.withoutDefaultFilters()
-				.where(
-					rawExists(
-						orm.select('posts').columns(['id']).where(exists('comments')),
-					),
-				)
+				.where(rawExists(orm.select('posts').where(exists('comments'))))
 				.dump().sql,
 		).toBe(
-			'SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0."postId" AND comments_exists_0."deletedAt" IS NULL) AND posts_sq."deletedAt" IS NULL)',
+			'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0."postId" AND comments_exists_0."deletedAt" IS NULL) AND posts_sq."deletedAt" IS NULL)',
 		);
 	});
 });

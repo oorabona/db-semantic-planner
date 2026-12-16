@@ -1078,13 +1078,20 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 					.query(
 						oc.select('recent' as 'users').columns([
 							subquery('recent')
-								.where(rawExists(subquery('recent_1').select('score')))
+								.where(
+									rawExists(
+										new SubqueryExpression({
+											type: 'select',
+											from: 'recent_1',
+										}),
+									),
+								)
 								.count()
 								.asExpr('n'),
 						]),
 					),
 			{
-				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT (SELECT count(*) FROM recent AS recent_2 WHERE EXISTS (SELECT recent_1_sq.score FROM t1.recent_1 AS recent_1_sq)) AS n FROM recent',
+				sql: 'WITH recent AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT (SELECT count(*) FROM recent AS recent_2 WHERE EXISTS (SELECT 1 FROM t1.recent_1 AS recent_1_sq)) AS n FROM recent',
 			},
 		],
 		[
@@ -1172,13 +1179,17 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 						of.select('users').columns([
 							of
 								.select('posts')
-								.where(rawExists(subquery('posts').select('id')))
+								.where(
+									rawExists(
+										new SubqueryExpression({ type: 'select', from: 'posts' }),
+									),
+								)
 								.count('*', 'n')
 								.asExpr('n'),
 						]),
 					),
 			{
-				sql: 'WITH posts AS (SELECT t.id AS id, t.score AS score FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score) AS t) SELECT (SELECT count(*) AS n FROM posts WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq)) AS n FROM users',
+				sql: 'WITH posts AS (SELECT t.id AS id, t.score AS score FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score) AS t) SELECT (SELECT count(*) AS n FROM posts WHERE EXISTS (SELECT 1 FROM posts AS posts_sq)) AS n FROM users',
 				params: [[1], [5]],
 			},
 		],
@@ -1208,13 +1219,9 @@ describe('SC-14c: a body on a local source reads its own range and its source (#
 				of
 					.withCte('posts')
 					.fromUnnest({ id: [1], score: [5] }, { id: 'int4', score: 'int4' })
-					.query(
-						of
-							.select('users')
-							.where(rawExists(of.select('posts').columns(['id']))),
-					),
+					.query(of.select('users').where(rawExists(of.select('posts')))),
 			{
-				sql: 'WITH posts AS (SELECT t.id AS id, t.score AS score FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score) AS t) SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq)',
+				sql: 'WITH posts AS (SELECT t.id AS id, t.score AS score FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score) AS t) SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq)',
 				params: [[1], [5]],
 			},
 		],
@@ -2215,14 +2222,18 @@ describe('a chain ending with an insert (#1212)', () => {
 						fOrm
 							.select('notes')
 							.columns(['id', 'title'])
-							.where(rawExists(subquery('posts').select('id'))),
+							.where(
+								rawExists(
+									new SubqueryExpression({ type: 'select', from: 'posts' }),
+								),
+							),
 					)
 					.query((db) =>
 						db.insert('archive').from('r', { columns: ['id', 'title'] }),
 					),
 			),
 		).toEqual({
-			sql: 'INSERT INTO archive (id, title) WITH r AS (SELECT notes.id, notes.title FROM notes WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1)) SELECT r.id, r.title FROM r',
+			sql: 'INSERT INTO archive (id, title) WITH r AS (SELECT notes.id, notes.title FROM notes WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1)) SELECT r.id, r.title FROM r',
 			parameters: [0],
 		});
 		// Two CTEs: the second body's parameters follow the first's.
@@ -2747,10 +2758,15 @@ describe('a chain ending with an insert (#1212)', () => {
 						.upsert('archive')
 						.from('recent', { columns: C })
 						.onConflict(['id'])
-						.doUpdate({ score: 9 }, rawExists(subquery('recent').select('id'))),
+						.doUpdate(
+							{ score: 9 },
+							rawExists(
+								new SubqueryExpression({ type: 'select', from: 'recent' }),
+							),
+						),
 				)
 				.dump(),
-		).toThrow("Declared column 'recent.id' is absent from the physical model.");
+		).toThrow("Declared table 'recent' is absent from the physical model.");
 		expect(
 			orm
 				.withCte('posts')
@@ -2763,11 +2779,16 @@ describe('a chain ending with an insert (#1212)', () => {
 						.upsert('archive')
 						.from('posts', { columns: C })
 						.onConflict(['id'])
-						.doUpdate({ score: 9 }, rawExists(subquery('posts').select('id'))),
+						.doUpdate(
+							{ score: 9 },
+							rawExists(
+								new SubqueryExpression({ type: 'select', from: 'posts' }),
+							),
+						),
 				)
 				.dump().sql,
 		).toBe(
-			'INSERT INTO archive (id, score, title) WITH posts AS (SELECT t.id AS id, t.score AS score, t.title AS title FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score, pg_catalog.unnest(CAST($3 AS text[])) AS title) AS t) SELECT posts.id, posts.score, posts.title FROM posts ON CONFLICT (id) DO UPDATE SET score = $4 WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq)',
+			'INSERT INTO archive (id, score, title) WITH posts AS (SELECT t.id AS id, t.score AS score, t.title AS title FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score, pg_catalog.unnest(CAST($3 AS text[])) AS title) AS t) SELECT posts.id, posts.score, posts.title FROM posts ON CONFLICT (id) DO UPDATE SET score = $4 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq)',
 		);
 	});
 });

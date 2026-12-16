@@ -15,8 +15,8 @@ import {
 	notExists,
 	rawExists,
 	ref,
+	SubqueryExpression,
 	schema,
-	subquery,
 } from '@dbsp/core';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
@@ -88,7 +88,11 @@ function makeCompoundActionWhere() {
 	return and(
 		like('chunk_text', '\\_archived%', { escape: '\\' }),
 		rawExists(
-			subquery('audit_log').select('id').where(eq('entity_type', 'embedding')),
+			new SubqueryExpression({
+				type: 'select',
+				from: 'audit_log',
+				where: eq('entity_type', 'embedding'),
+			}),
 		),
 	);
 }

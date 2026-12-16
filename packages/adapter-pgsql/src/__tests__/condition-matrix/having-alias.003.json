@@ -20,7 +20,7 @@
 			"position": "having-alias",
 			"kind": "rawNotExists",
 			"shape": "leaf",
-			"sql": "SELECT users.id, count(*) AS n FROM users GROUP BY users.id HAVING NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1))",
+			"sql": "SELECT users.id, count(*) AS n FROM users GROUP BY users.id HAVING NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1))",
 			"params": [53],
 			"error": null
 		},
@@ -28,7 +28,7 @@
 			"position": "having-alias",
 			"kind": "rawNotExists",
 			"shape": "and",
-			"sql": "SELECT users.id, count(*) AS n FROM users GROUP BY users.id HAVING NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1)) AND count(*) = $2",
+			"sql": "SELECT users.id, count(*) AS n FROM users GROUP BY users.id HAVING NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1)) AND count(*) = $2",
 			"params": [53, 13],
 			"error": null
 		},
@@ -36,7 +36,7 @@
 			"position": "having-alias",
 			"kind": "rawNotExists",
 			"shape": "or",
-			"sql": "SELECT users.id, count(*) AS n FROM users GROUP BY users.id HAVING NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1)) OR count(*) = $2",
+			"sql": "SELECT users.id, count(*) AS n FROM users GROUP BY users.id HAVING NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1)) OR count(*) = $2",
 			"params": [53, 13],
 			"error": null
 		},
@@ -44,7 +44,7 @@
 			"position": "having-alias",
 			"kind": "rawNotExists",
 			"shape": "not",
-			"sql": "SELECT users.id, count(*) AS n FROM users GROUP BY users.id HAVING NOT (NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1)))",
+			"sql": "SELECT users.id, count(*) AS n FROM users GROUP BY users.id HAVING NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1)))",
 			"params": [53],
 			"error": null
 		},
@@ -52,7 +52,7 @@
 			"position": "having-alias",
 			"kind": "rawNotExists",
 			"shape": "two-level",
-			"sql": "SELECT users.id, count(*) AS n FROM users GROUP BY users.id HAVING count(*) = $1 AND (NOT (NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $2))) OR count(*) = $3)",
+			"sql": "SELECT users.id, count(*) AS n FROM users GROUP BY users.id HAVING count(*) = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $2))) OR count(*) = $3)",
 			"params": [13, 53, 17],
 			"error": null
 		},

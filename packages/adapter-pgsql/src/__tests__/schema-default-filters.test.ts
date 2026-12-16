@@ -20,6 +20,7 @@ import {
 	param,
 	rawExists,
 	ref,
+	SubqueryExpression,
 	schema,
 	star,
 	subquery,
@@ -76,14 +77,14 @@ it.each([
 	],
 	[
 		exists('authored'),
-		"exists('authored'): no relation 'authored' is declared on table 'posts'. Use rawExists(subquery(...)) for an EXISTS over an undeclared or uncorrelated subquery.",
+		"exists('authored'): no relation 'authored' is declared on table 'posts'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
 	],
 	[
 		isNull('author.deletedAt'),
-		"exists('author'): no relation 'author' is declared on table 'posts'. Use rawExists(subquery(...)) for an EXISTS over an undeclared or uncorrelated subquery.",
+		"exists('author'): no relation 'author' is declared on table 'posts'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
 	],
 	[
-		rawExists(subquery('posts').select('id')),
+		rawExists(new SubqueryExpression({ type: 'select', from: 'posts' })),
 		"forbidden condition kind 'subquery'",
 	],
 	[

@@ -24,6 +24,7 @@ import {
 	param,
 	rawExists,
 	ref,
+	SubqueryExpression,
 	some,
 	sql,
 	star,
@@ -1018,9 +1019,11 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 				.columns(['id', 'score', 'span'])
 				.where(
 					rawExists(
-						subquery('posts')
-							.select('id')
-							.where(rangeOverlaps('span', { lower: bound, upper: 6 })),
+						new SubqueryExpression({
+							type: 'select',
+							from: 'posts',
+							where: rangeOverlaps('span', { lower: bound, upper: 6 }),
+						}),
 					),
 				);
 		expect(
@@ -1155,9 +1158,11 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 			.columns(['id', 'score', 'span'])
 			.where(
 				rawExists(
-					subquery('posts')
-						.select('id')
-						.where(rangeOverlaps('span', { lower: bound, upper: 6 })),
+					new SubqueryExpression({
+						type: 'select',
+						from: 'posts',
+						where: rangeOverlaps('span', { lower: bound, upper: 6 }),
+					}),
 				),
 			);
 		expect(form.recursive('tree', { base, step }).dump().params).toEqual([

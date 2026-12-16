@@ -1373,13 +1373,8 @@ describe('owned compiled reads', () => {
 				'SELECT posts.* FROM posts WHERE posts.id = ANY (SELECT posts_subq_0.id FROM posts AS posts_subq_0 WHERE EXISTS (SELECT 1 FROM authors AS authors_exists_1 WHERE posts_subq_0.backup_author_id = authors_exists_1.id AND authors_exists_1.name = $1) LIMIT 1)',
 			],
 			[
-				rawExists(
-					liveRight
-						.select('posts')
-						.columns(['id'])
-						.where(eq('author.name', 'Alice')),
-				),
-				'SELECT posts.* FROM posts WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM authors AS authors_exists_0 WHERE posts_sq.backup_author_id = authors_exists_0.id AND authors_exists_0.name = $1))',
+				rawExists(liveRight.select('posts').where(eq('author.name', 'Alice'))),
+				'SELECT posts.* FROM posts WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM authors AS authors_exists_0 WHERE posts_sq.backup_author_id = authors_exists_0.id AND authors_exists_0.name = $1))',
 			],
 		] as const) {
 			const direct = directLeft.select('posts').where(predicate).dump();

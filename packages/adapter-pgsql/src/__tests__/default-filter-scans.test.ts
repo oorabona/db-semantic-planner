@@ -1,4 +1,4 @@
-import type { QueryBuilder, SubqueryBuilder, WhereIntent } from '@dbsp/core';
+import type { QueryBuilder, WhereIntent } from '@dbsp/core';
 import {
 	caseWhen,
 	createOrm,
@@ -29,9 +29,9 @@ import {
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
-const rawNotExists = (q: SubqueryBuilder): WhereIntent => ({
+const rawNotExists = (q: SubqueryExpression): WhereIntent => ({
 	kind: 'rawNotExists',
-	subquery: q.build().toIntent(),
+	subquery: q.toIntent(),
 });
 const db = schema(
 	{
@@ -118,9 +118,15 @@ cases.tableJoin = (o) =>
 // field ref: use exprRef rather than schema ref
 for (const [name, f] of Object.entries({ rawExists, rawNotExists }))
 	cases[name] = (o) =>
-		o
-			.select('users')
-			.where(f(subquery('posts').select('id').where(eq('title', 'x'))));
+		o.select('users').where(
+			f(
+				new SubqueryExpression({
+					type: 'select',
+					from: 'posts',
+					where: eq('title', 'x'),
+				}),
+			),
+		);
 cases.inSubquery = (o) =>
 	o
 		.select('users')
@@ -412,16 +418,16 @@ describe('default filters on physical read scans', () => {
 		const filtered = build(orm).dump();
 		const unfiltered = build(orm).withoutDefaultFilters().dump();
 		expect({ sql: filtered.sql, params: filtered.params }).toEqual({
-			sql: 'SELECT users.* FROM users WHERE users."deletedAt" IS NULL AND EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.title = $1 AND posts_sq."deletedAt" IS NULL)',
+			sql: 'SELECT users.* FROM users WHERE users."deletedAt" IS NULL AND EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.title = $1 AND posts_sq."deletedAt" IS NULL)',
 			params: ['x'],
 		});
 		expect({ sql: unfiltered.sql, params: unfiltered.params }).toEqual({
-			sql: 'SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.title = $1)',
+			sql: 'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.title = $1)',
 			params: ['x'],
 		});
 		const view = build(orm.withoutDefaultFilters()).dump();
 		expect({ sql: view.sql, params: view.params }).toEqual({
-			sql: 'SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.title = $1)',
+			sql: 'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.title = $1)',
 			params: ['x'],
 		});
 	});
@@ -431,16 +437,16 @@ describe('default filters on physical read scans', () => {
 		const filtered = build(orm).dump();
 		const unfiltered = build(orm).withoutDefaultFilters().dump();
 		expect({ sql: filtered.sql, params: filtered.params }).toEqual({
-			sql: 'SELECT users.* FROM users WHERE users."deletedAt" IS NULL AND NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.title = $1 AND posts_sq."deletedAt" IS NULL))',
+			sql: 'SELECT users.* FROM users WHERE users."deletedAt" IS NULL AND NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.title = $1 AND posts_sq."deletedAt" IS NULL))',
 			params: ['x'],
 		});
 		expect({ sql: unfiltered.sql, params: unfiltered.params }).toEqual({
-			sql: 'SELECT users.* FROM users WHERE NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.title = $1))',
+			sql: 'SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.title = $1))',
 			params: ['x'],
 		});
 		const view = build(orm.withoutDefaultFilters()).dump();
 		expect({ sql: view.sql, params: view.params }).toEqual({
-			sql: 'SELECT users.* FROM users WHERE NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.title = $1))',
+			sql: 'SELECT users.* FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.title = $1))',
 			params: ['x'],
 		});
 	});
@@ -801,7 +807,9 @@ describe('default filters in SELECT expression conditions', () => {
 			o
 				.select('users')
 				.count()
-				.having(rawExists(subquery('posts').select('id'))),
+				.having(
+					rawExists(new SubqueryExpression({ type: 'select', from: 'posts' })),
+				),
 		casePredicate: (o: typeof orm) =>
 			o
 				.select('users')
@@ -825,12 +833,12 @@ describe('default filters in SELECT expression conditions', () => {
 	it('filters subquery scans in HAVING', () => {
 		const filtered = builds.having(orm).dump();
 		expect({ sql: filtered.sql, params: filtered.params }).toEqual({
-			sql: 'SELECT count(*) FROM users WHERE users."deletedAt" IS NULL HAVING EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq."deletedAt" IS NULL)',
+			sql: 'SELECT count(*) FROM users WHERE users."deletedAt" IS NULL HAVING EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq."deletedAt" IS NULL)',
 			params: [],
 		});
 		const unfiltered = builds.having(orm).withoutDefaultFilters().dump();
 		expect({ sql: unfiltered.sql, params: unfiltered.params }).toEqual({
-			sql: 'SELECT count(*) FROM users HAVING EXISTS (SELECT posts_sq.id FROM posts AS posts_sq)',
+			sql: 'SELECT count(*) FROM users HAVING EXISTS (SELECT 1 FROM posts AS posts_sq)',
 			params: [],
 		});
 	});
@@ -914,12 +922,7 @@ describe('selectExpression bodies and nested issued policies', () => {
 		suppressDxWarnings: true,
 	});
 	const outer = filtered.withoutDefaultFilters();
-	// rawExists() accepts an ORM builder at runtime, as its JSDoc example shows;
-	// its public type does not list QueryBuilder yet, hence the cast.
-	const issuedPosts = () =>
-		filtered.select('posts').columns(['id']) as unknown as Parameters<
-			typeof rawExists
-		>[0];
+	const issuedPosts = () => filtered.select('posts');
 	const nestedPolicyBody = () =>
 		subquery('users').where(rawExists(issuedPosts())).count().asExpr('n');
 
@@ -988,7 +991,7 @@ describe('selectExpression bodies and nested issued policies', () => {
 
 	it('applies a nested builder policy in the body WHERE without outer filters', () => {
 		expect(outer.selectExpression(nestedPolicyBody()).sql).toBe(
-			'SELECT (SELECT count(*) FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.deleted_at IS NULL)) AS n',
+			'SELECT (SELECT count(*) FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.deleted_at IS NULL)) AS n',
 		);
 	});
 
@@ -996,7 +999,7 @@ describe('selectExpression bodies and nested issued policies', () => {
 		expect(
 			outer.select('users').columns(['id', nestedPolicyBody()]).dump().sql,
 		).toBe(
-			'SELECT users.id, (SELECT count(*) FROM users AS users_1 WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.deleted_at IS NULL)) AS n FROM users',
+			'SELECT users.id, (SELECT count(*) FROM users AS users_1 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.deleted_at IS NULL)) AS n FROM users',
 		);
 	});
 
@@ -1011,7 +1014,7 @@ describe('selectExpression bodies and nested issued policies', () => {
 			limit: 1,
 		} as unknown as ConstructorParameters<typeof SubqueryExpression>[0]);
 		expect(outer.selectExpression(projecting).sql).toBe(
-			'SELECT (SELECT (SELECT count(*) FROM users AS users_1 WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.deleted_at IS NULL)) AS n FROM users LIMIT 1)',
+			'SELECT (SELECT (SELECT count(*) FROM users AS users_1 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.deleted_at IS NULL)) AS n FROM users LIMIT 1)',
 		);
 	});
 
@@ -1034,7 +1037,7 @@ describe('selectExpression bodies and nested issued policies', () => {
 					])
 					.dump().sql,
 			).toBe(
-				"SELECT (SELECT count(*) FROM users AS users_1 WHERE date_part('epoch', make_interval(secs => (SELECT count(*) FROM users AS users_2 WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.deleted_at IS NULL)))) > $1) AS m FROM users",
+				"SELECT (SELECT count(*) FROM users AS users_1 WHERE date_part('epoch', make_interval(secs => (SELECT count(*) FROM users AS users_2 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.deleted_at IS NULL)))) > $1) AS m FROM users",
 			);
 		});
 
@@ -1047,7 +1050,7 @@ describe('selectExpression bodies and nested issued policies', () => {
 					])
 					.dump().sql,
 			).toBe(
-				'SELECT make_interval(secs => (SELECT count(*) FROM users AS users_1 WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.deleted_at IS NULL))) AS iv FROM users',
+				'SELECT make_interval(secs => (SELECT count(*) FROM users AS users_1 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.deleted_at IS NULL))) AS iv FROM users',
 			);
 		});
 
@@ -1080,12 +1083,12 @@ describe('selectExpression bodies and nested issued policies', () => {
 		} as never).asExpr('n');
 		const dumped = outer.select('users').columns([scalar]).dump();
 		expect({ sql: dumped.sql, params: dumped.params }).toEqual({
-			sql: 'SELECT (SELECT count(*) FILTER (WHERE posts.score = $1) FROM posts WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.deleted_at IS NULL)) AS n FROM users',
+			sql: 'SELECT (SELECT count(*) FILTER (WHERE posts.score = $1) FROM posts WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.deleted_at IS NULL)) AS n FROM users',
 			params: [1],
 		});
 	});
 
-	it('compiles an aggregate FILTER in an EXISTS body, where only existence counts', () => {
+	it('refuses an aggregate projection with FILTER in an EXISTS body', () => {
 		const body = new SubqueryExpression({
 			type: 'select',
 			from: 'posts',
@@ -1094,9 +1097,9 @@ describe('selectExpression bodies and nested issued policies', () => {
 				aggregates: [{ function: 'count', field: '*', filter: eq('id', 1) }],
 			},
 		} as never);
-		expect(filtered.select('users').where(rawExists(body)).dump().sql).toBe(
-			'SELECT users.* FROM users WHERE EXISTS (SELECT count(*) FROM posts AS posts_sq WHERE posts_sq.deleted_at IS NULL)',
-		);
+		expect(() =>
+			filtered.select('users').where(rawExists(body)).dump(),
+		).toThrow(/EXISTS.*explicit projection/);
 	});
 
 	describe('an IN body carrying its own policy is not rewritten to EXISTS', () => {
@@ -1209,7 +1212,7 @@ describe('selectExpression bodies and nested issued policies', () => {
 				limit: 1,
 			}),
 		).toMatchObject({
-			sql: 'SELECT (SELECT lower(name) AS l FROM users AS users_1 WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.deleted_at IS NULL) LIMIT 1) AS v FROM users',
+			sql: 'SELECT (SELECT lower(name) AS l FROM users AS users_1 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.deleted_at IS NULL) LIMIT 1) AS v FROM users',
 			parameters: [],
 		});
 	});
@@ -1226,7 +1229,7 @@ describe('selectExpression bodies and nested issued policies', () => {
 				limit: 1,
 			}),
 		).toMatchObject({
-			sql: 'SELECT (SELECT users_1.id FROM users AS users_1 WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.deleted_at IS NULL) GROUP BY users_1.id HAVING users_1.id > $1 LIMIT 1) AS v FROM users',
+			sql: 'SELECT (SELECT users_1.id FROM users AS users_1 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.deleted_at IS NULL) GROUP BY users_1.id HAVING users_1.id > $1 LIMIT 1) AS v FROM users',
 			parameters: [0],
 		});
 	});

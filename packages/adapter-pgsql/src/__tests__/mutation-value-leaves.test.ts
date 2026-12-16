@@ -22,6 +22,7 @@ import {
 	param,
 	rawExists,
 	ref,
+	SubqueryExpression,
 	schema,
 	sql,
 	subquery,
@@ -1113,9 +1114,11 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 	const BODY = `SELECT batch.id, batch.score, batch.title FROM ${B}`;
 	const symbolExists = () =>
 		rawExists(
-			subquery('symbols')
-				.select('id')
-				.where(eq('id', outerRef('batch.symbol_id'))),
+			new SubqueryExpression({
+				type: 'select',
+				from: 'symbols',
+				where: eq('id', outerRef('batch.symbol_id')),
+			}),
 		);
 	const EMBEDDINGS_BODY =
 		'INSERT INTO embeddings (symbol_id, model, chunk_index, vector) SELECT batch.symbol_id, batch.model, batch.chunk_index, batch.vector FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS symbol_id, pg_catalog.unnest(CAST($2 AS text[])) AS model, pg_catalog.unnest(CAST($3 AS integer[])) AS chunk_index, pg_catalog.unnest(CAST($4 AS vector[])) AS vector) AS batch';
@@ -1130,7 +1133,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			.returning(['symbol_id'])
 			.dump();
 		expect(d.sql).toBe(
-			`${EMBEDDINGS_BODY} WHERE EXISTS (SELECT symbols_sq.id FROM symbols AS symbols_sq WHERE symbols_sq.id = batch.symbol_id) ON CONFLICT (symbol_id, model, chunk_index) DO UPDATE SET vector = excluded.vector RETURNING embeddings.symbol_id AS symbol_id`,
+			`${EMBEDDINGS_BODY} WHERE EXISTS (SELECT 1 FROM symbols AS symbols_sq WHERE symbols_sq.id = batch.symbol_id) ON CONFLICT (symbol_id, model, chunk_index) DO UPDATE SET vector = excluded.vector RETURNING embeddings.symbol_id AS symbol_id`,
 		);
 		expect(d.parameters).toEqual(batchParams);
 	});
@@ -1219,9 +1222,15 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 	it('from(): reads a condition subquery under its default filter', () => {
 		const ib = o.batchValues([[1, 2]], ['id'], ['integer']);
 		const condition = () =>
-			rawExists(subquery('posts').select('id').where(eq('score', 1)));
+			rawExists(
+				new SubqueryExpression({
+					type: 'select',
+					from: 'posts',
+					where: eq('score', 1),
+				}),
+			);
 		const sqlText =
-			'INSERT INTO archive (id) SELECT batch.id FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id) AS batch WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $2';
+			'INSERT INTO archive (id) SELECT batch.id FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id) AS batch WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $2';
 		const filtered = o.insert('archive').from(ib).where(condition()).dump();
 		expect([filtered.sql, filtered.parameters]).toEqual([
 			`${sqlText} AND posts_sq.score = $3)`,
@@ -1432,14 +1441,20 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 	});
 
 	it('from(): keeps the conflict action on the mutation contract', () => {
-		const head = `INSERT INTO archive (id, score, title) ${BODY} ON CONFLICT (id) DO UPDATE SET score = $4 WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $5`;
+		const head = `INSERT INTO archive (id, score, title) ${BODY} ON CONFLICT (id) DO UPDATE SET score = $4 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $5`;
 		const plain = o
 			.upsert('archive')
 			.from(ab)
 			.onConflict(['id'])
 			.doUpdate(
 				{ score: 9 },
-				rawExists(subquery('posts').select('id').where(eq('score', 1))),
+				rawExists(
+					new SubqueryExpression({
+						type: 'select',
+						from: 'posts',
+						where: eq('score', 1),
+					}),
+				),
 			)
 			.dump();
 		expect([plain.sql, plain.parameters]).toEqual([`${head})`, [...P, 9, 1]]);
@@ -1449,7 +1464,7 @@ describe('from(): insert and upsert from a batch (#1189)', () => {
 			.onConflict(['id'])
 			.doUpdate(
 				{ score: 9 },
-				rawExists(o.select('posts').columns(['id']).where(eq('score', 1))),
+				rawExists(o.select('posts').where(eq('score', 1))),
 			)
 			.dump();
 		expect([issued.sql, issued.parameters]).toEqual([

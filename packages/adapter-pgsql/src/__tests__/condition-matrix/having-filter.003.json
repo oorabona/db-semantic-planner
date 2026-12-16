@@ -20,7 +20,7 @@
 			"position": "having-filter",
 			"kind": "rawNotExists",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1))) > $2",
+			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1))) > $2",
 			"params": [53, 19],
 			"error": null
 		},
@@ -28,7 +28,7 @@
 			"position": "having-filter",
 			"kind": "rawNotExists",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1)) AND users.score = $2) > $3",
+			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1)) AND users.score = $2) > $3",
 			"params": [53, 13, 19],
 			"error": null
 		},
@@ -36,7 +36,7 @@
 			"position": "having-filter",
 			"kind": "rawNotExists",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1)) OR users.score = $2) > $3",
+			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1)) OR users.score = $2) > $3",
 			"params": [53, 13, 19],
 			"error": null
 		},
@@ -44,7 +44,7 @@
 			"position": "having-filter",
 			"kind": "rawNotExists",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE NOT (NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1)))) > $2",
+			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1)))) > $2",
 			"params": [53, 19],
 			"error": null
 		},
@@ -52,7 +52,7 @@
 			"position": "having-filter",
 			"kind": "rawNotExists",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE users.score = $1 AND (NOT (NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $2))) OR users.score = $3)) > $4",
+			"sql": "SELECT users.* FROM users GROUP BY users.id HAVING count(*) FILTER (WHERE users.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $2))) OR users.score = $3)) > $4",
 			"params": [13, 53, 17, 19],
 			"error": null
 		},

@@ -14,8 +14,8 @@ import {
 	param,
 	rawExists,
 	ref,
+	SubqueryExpression,
 	schema as schemaFn,
-	subquery,
 } from '@dbsp/core';
 
 import type { ColumnIR, ModelIR, TableIR } from '@dbsp/types';
@@ -3061,7 +3061,15 @@ describe('insert_select and upsert_select at the adapter (#1189)', () => {
 		const read = orm
 			.from(bb)
 			.columns(columns)
-			.where(rawExists(subquery('posts').select('id').where(eq('score', 1))))
+			.where(
+				rawExists(
+					new SubqueryExpression({
+						type: 'select',
+						from: 'posts',
+						where: eq('score', 1),
+					}),
+				),
+			)
 			.buildIntent(false);
 		const compiled = adapter.compileUpsertSelect(
 			{
@@ -3075,7 +3083,7 @@ describe('insert_select and upsert_select at the adapter (#1189)', () => {
 			{ model, defaultFilters: { posts: eq('score', 0) } },
 		);
 		expect([compiled.sql, compiled.parameters]).toEqual([
-			'INSERT INTO archive (id, score) SELECT batch.id, batch.score FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS integer[])) AS score) AS batch WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $3 AND posts_sq.score = $4) ON CONFLICT (id) DO NOTHING',
+			'INSERT INTO archive (id, score) SELECT batch.id, batch.score FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS integer[])) AS score) AS batch WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $3 AND posts_sq.score = $4) ON CONFLICT (id) DO NOTHING',
 			[[1, 2], [5, 6], 1, 0],
 		]);
 	});

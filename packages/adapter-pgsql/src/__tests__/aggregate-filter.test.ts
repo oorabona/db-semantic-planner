@@ -21,6 +21,7 @@ import {
 	rangeOverlaps,
 	rawExists,
 	ref,
+	SubqueryExpression,
 	schema,
 	some,
 	subquery,
@@ -354,7 +355,7 @@ describe('raw aggregate FILTER resolves through the root resolver (#891 slice 3)
 	const relationExists = (on: boolean) =>
 		`EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0."authorId"${deleted('posts_exists_0', on)} AND posts_exists_0.title = $1)`;
 	const rawBody = (on: boolean) =>
-		`EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.title = $1${deleted('posts_sq', on)})`;
+		`EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.title = $1${deleted('posts_sq', on)})`;
 	const reportFor = (v: Variant, select: QueryIntent['select']) =>
 		plan(
 			{ type: 'select', from: 'users', select } as QueryIntent,
@@ -418,7 +419,13 @@ describe('raw aggregate FILTER resolves through the root resolver (#891 slice 3)
 		{
 			name: 'rawExists()',
 			build: () =>
-				rawExists(subquery('posts').select('id').where(eq('title', 'x'))),
+				rawExists(
+					new SubqueryExpression({
+						type: 'select',
+						from: 'posts',
+						where: eq('title', 'x'),
+					}),
+				),
 			where: rawBody,
 			params: ['x'],
 		},
@@ -428,7 +435,6 @@ describe('raw aggregate FILTER resolves through the root resolver (#891 slice 3)
 				rawExists(
 					v.orm
 						.select('posts')
-						.columns(['id'])
 						.where(eq('title', 'x')) as unknown as Parameters<
 						typeof rawExists
 					>[0],
@@ -441,11 +447,7 @@ describe('raw aggregate FILTER resolves through the root resolver (#891 slice 3)
 			build: () =>
 				({
 					kind: 'rawNotExists',
-					subquery: subquery('posts')
-						.select('id')
-						.where(eq('title', 'x'))
-						.build()
-						.toIntent(),
+					subquery: { type: 'select', from: 'posts', where: eq('title', 'x') },
 				}) as WhereIntent,
 			where: (on) => `NOT (${rawBody(on)})`,
 			params: ['x'],
@@ -527,16 +529,18 @@ describe('raw aggregate FILTER resolves through the root resolver (#891 slice 3)
 					aggregateFilter(
 						v,
 						rawExists(
-							subquery('posts')
-								.select('id')
-								.where(eq('authorId', outerRef('id'))),
+							new SubqueryExpression({
+								type: 'select',
+								from: 'posts',
+								where: eq('authorId', outerRef('id')),
+							}),
 						),
 					),
 					v.db.model,
 				),
 			).toEqual({
 				sql: counted(
-					`EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq."authorId" = users.id${deleted('posts_sq', v.on)})`,
+					`EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq."authorId" = users.id${deleted('posts_sq', v.on)})`,
 				),
 				params: [],
 			});
