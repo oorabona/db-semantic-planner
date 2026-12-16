@@ -1,4 +1,5 @@
 import type {
+	ColumnIR,
 	CompiledQuery,
 	ModelIR,
 	OutputDescriptor,
@@ -16,6 +17,7 @@ import type {
 	OutputSource,
 } from '@dbsp/types/internal';
 import type { Node } from '@pgsql/types';
+import type { RelationBinding } from './binding-registry.js';
 import {
 	buildCompiledColumnProjections,
 	buildModelColumnProjections,
@@ -27,7 +29,9 @@ import {
 	detachedPublishedParameters,
 	rememberCompiledCapture,
 } from './compiled-parameter-capture.js';
+import { columnDbTypeSchemaIdentity } from './db-type.js';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
+import { queryLocal } from './sql-identifier.js';
 
 const projectionEnvelopeBrand: unique symbol = Symbol('projectionEnvelope');
 
@@ -59,7 +63,15 @@ export type ProjectionState =
 
 export type OutputProjection = OutputDescriptor & {
 	readonly logicalKey: string;
+	readonly producer?: { readonly model: ModelIR; readonly column: ColumnIR };
 };
+type OutputProducer = NonNullable<OutputProjection['producer']>;
+
+export function outputProducer(
+	output: OutputDescriptor | undefined,
+): OutputProducer | undefined {
+	return (output as OutputProjection | undefined)?.producer;
+}
 export type { OutputDescriptor, OutputValueShape } from '@dbsp/types';
 export type { OutputSource } from '@dbsp/types/internal';
 
@@ -152,6 +164,10 @@ type CompiledQueryWithHydrationPlan<T> = CompiledQuery<T> & {
 
 /** Supports source tests while @dbsp/types' checked-in SDK dist is intentionally stale. */
 const projectionOutputMaps = new WeakMap<object, ReadonlyMap<string, string>>();
+const compiledOutputProducers = new WeakMap<
+	object,
+	ReadonlyMap<string, OutputProducer>
+>();
 
 /**
  * The statement tree a finalized query was deparsed from. A compile entry that
@@ -225,7 +241,7 @@ function withOutputKey(
 	outputKey: string,
 	logicalKey = outputKey === output.outputKey ? output.logicalKey : outputKey,
 ): OutputProjection {
-	return descriptor(outputKey, output.source, output.shape, logicalKey);
+	return { ...output, outputKey, logicalKey };
 }
 
 function makeEnvelope<T = unknown>(
@@ -269,6 +285,7 @@ function outputFromColumnProjection(
 
 function outputMapFromColumnProjections(
 	projections: ReadonlyMap<string, ColumnMetadataProjection> | undefined,
+	model: ModelIR | undefined,
 ): ReadonlyMap<string, OutputProjection> {
 	const outputs = new Map<string, OutputProjection>();
 	if (!projections) return outputs;
@@ -276,14 +293,126 @@ function outputMapFromColumnProjections(
 		setProjectedOutput(
 			outputs,
 			outputKey,
-			descriptorForSource(
-				outputKey,
-				outputFromColumnProjection(projection),
-				projection.logicalKey,
+			withDeclaredOutputProducer(
+				descriptorForSource(
+					outputKey,
+					outputFromColumnProjection(projection),
+					projection.logicalKey,
+				),
+				model,
 			),
 		);
 	}
 	return outputs;
+}
+
+function withDeclaredOutputProducer(
+	output: OutputProjection,
+	model: ModelIR | undefined,
+): OutputProjection {
+	const { source } = output;
+	if (source.kind !== 'modelColumn' || model === undefined) return output;
+	const column = model
+		.getTable(source.table)
+		?.columns.find((entry) => entry.name === source.column);
+	return column === undefined
+		? output
+		: { ...output, producer: { model, column } };
+}
+
+/** Match producer declarations to the existing, unambiguous emitted labels. */
+export function inheritOutputProducers<T>(
+	target: ProjectionEnvelope<T>,
+	source: ProjectionEnvelope,
+): ProjectionEnvelope<T> {
+	if (target.projection.kind !== 'known' || source.projection.kind !== 'known')
+		return target;
+	const inputs = source.projection.outputs;
+	const outputs = new Map(target.projection.outputs);
+	for (const [label, output] of outputs) {
+		const producer = inputs.get(label)?.producer;
+		if (producer !== undefined && output.source.kind !== 'ambiguous')
+			outputs.set(label, { ...output, producer });
+	}
+	return { ...target, projection: { kind: 'known', outputs } };
+}
+
+/** A local range can share its label with a declared model table. */
+export function resolveLocalOutputProducers<T>(
+	envelope: ProjectionEnvelope<T>,
+	sources: ReadonlyMap<string, RelationBinding> | undefined,
+): ProjectionEnvelope<T> {
+	const ast = envelope.ast;
+	if (
+		sources === undefined ||
+		ast === undefined ||
+		!('SelectStmt' in ast) ||
+		envelope.projection.kind !== 'known'
+	)
+		return envelope;
+	const localRanges = new Map<string, RelationBinding>();
+	function visit(range: Node): void {
+		if ('JoinExpr' in range && range.JoinExpr.alias === undefined) {
+			if (range.JoinExpr.larg) visit(range.JoinExpr.larg);
+			if (range.JoinExpr.rarg) visit(range.JoinExpr.rarg);
+		} else if ('RangeVar' in range) {
+			const { relname, alias, schemaname } = range.RangeVar;
+			const source =
+				relname !== undefined && schemaname === undefined
+					? sources?.get(relname)
+					: undefined;
+			if (source && relname !== undefined)
+				localRanges.set(alias?.aliasname ?? relname, source);
+		}
+	}
+	for (const range of ast.SelectStmt.fromClause ?? []) visit(range);
+	if (localRanges.size === 0) return envelope;
+	const outputs = new Map(envelope.projection.outputs);
+	for (const target of ast.SelectStmt.targetList ?? []) {
+		if (
+			!('ResTarget' in target) ||
+			!target.ResTarget.val ||
+			!('ColumnRef' in target.ResTarget.val)
+		)
+			continue;
+		const fields = target.ResTarget.val.ColumnRef.fields ?? [];
+		const qualifier = fields.at(-2);
+		const local =
+			qualifier && 'String' in qualifier && qualifier.String.sval !== undefined
+				? localRanges.get(qualifier.String.sval)
+				: undefined;
+		const last = fields.at(-1);
+		if (last && 'String' in last && last.String.sval !== undefined && local) {
+			const input = last.String.sval;
+			const label = truncatePgIdentifier(target.ResTarget.name ?? input);
+			const output = outputs.get(label);
+			if (output !== undefined)
+				setLocalProducer(label, output, local.outputs?.get(queryLocal(input)));
+		} else if (last && 'A_Star' in last && local) {
+			for (const [label, output] of outputs) {
+				const input = local.outputs?.get(queryLocal(label));
+				if (
+					input !== undefined ||
+					(output.source.kind === 'modelColumn' &&
+						sources.has(output.source.table))
+				)
+					setLocalProducer(label, output, input);
+			}
+		}
+	}
+	function setLocalProducer(
+		label: string,
+		output: OutputProjection,
+		input: OutputDescriptor | undefined,
+	): void {
+		const { producer: _guess, ...existing } = output;
+		const producer = outputProducer(input);
+		outputs.set(
+			label,
+			producer === undefined ? existing : { ...existing, producer },
+		);
+	}
+	return { ...envelope, projection: { kind: 'known', outputs } };
 }
 
 export function fromCompiledQuery<T = unknown>(
@@ -318,6 +447,11 @@ export function fromCompiledQuery<T = unknown>(
 				outputKeyMapFor(compiled)?.get(outputKey) ?? entry.column,
 			),
 		);
+	}
+	for (const [outputKey, producer] of compiledOutputProducers.get(compiled) ??
+		[]) {
+		const output = outputs.get(outputKey);
+		if (output !== undefined) outputs.set(outputKey, { ...output, producer });
 	}
 	const ast = compiledStatementAsts.get(compiled);
 	return makeEnvelope<T>({
@@ -378,6 +512,7 @@ export function fromAstProjection<T = unknown>(
 			options.declaredNames,
 			options.nameUnnamedTargets === true,
 		),
+		options.model,
 	);
 	return makeEnvelope<T>({
 		sql: options.sql,
@@ -406,6 +541,7 @@ export function fromModelColumns<T = unknown>(
 					options.model,
 					options.declaredNames,
 				),
+				options.model,
 			),
 		},
 	});
@@ -416,14 +552,18 @@ function outputDescriptorWithEmittedKey(
 	emittedKey?: string,
 	logicalKey?: string,
 ): OutputProjection {
-	return descriptor(
-		emittedKey ?? output.outputKey,
-		output.source,
-		output.shape,
-		logicalKey ??
-			(output as OutputDescriptor & { logicalKey?: string }).logicalKey ??
-			output.outputKey,
-	);
+	const producer = outputProducer(output);
+	return {
+		...descriptor(
+			emittedKey ?? output.outputKey,
+			output.source,
+			output.shape,
+			logicalKey ??
+				(output as Partial<OutputProjection>).logicalKey ??
+				output.outputKey,
+		),
+		...(producer !== undefined && { producer }),
+	};
 }
 
 export function fromOutputDescriptors<T = unknown>(
@@ -515,16 +655,7 @@ export function supplementOutputDescriptors<T = unknown>(
 	for (const output of descriptors) {
 		// This enriches an existing emitted output's provenance; it does not add a
 		// second target-list item and therefore cannot create a returned-label collision.
-		outputs.set(
-			output.outputKey,
-			descriptor(
-				output.outputKey,
-				output.source,
-				output.shape,
-				(output as OutputDescriptor & { logicalKey?: string }).logicalKey ??
-					output.outputKey,
-			),
-		);
+		outputs.set(output.outputKey, outputDescriptorWithEmittedKey(output));
 	}
 
 	return makeEnvelope<T>({
@@ -696,6 +827,19 @@ function targetLabel(target: unknown): string | undefined {
 	return typeof last?.String?.sval === 'string' ? last.String.sval : undefined;
 }
 
+function sameProducerType(left: ColumnIR, right: ColumnIR): boolean {
+	return (
+		left === right ||
+		(left.originalDbType !== undefined &&
+			left.originalDbType === right.originalDbType &&
+			left.originalDbTypeKind === right.originalDbTypeKind &&
+			left.originalPgCatalogTypeName === right.originalPgCatalogTypeName &&
+			left.originalCompositeColumnSchema ===
+				right.originalCompositeColumnSchema &&
+			columnDbTypeSchemaIdentity(left) === columnDbTypeSchemaIdentity(right))
+	);
+}
+
 /**
  * The outputs of a positional merge (#352): position i keeps the leftmost
  * branch's key, and its read type when every branch reads the same `js`
@@ -727,10 +871,18 @@ export function foldPositionalUnion<T = unknown>(
 					h.js === (handlings[0] as { js: unknown }).js,
 			);
 		const allNone = handlings.every((h) => h.kind === 'none');
-		outputs.set(
-			left.outputKey,
+		const { producer, ...leftOutput } = left;
+		const producesSameType =
+			producer !== undefined &&
+			lists.every((list) => {
+				const column = list?.[index]?.producer?.column;
+				return (
+					column !== undefined && sameProducerType(producer.column, column)
+				);
+			});
+		const output =
 			agree || allNone
-				? left
+				? leftOutput
 				: descriptor(
 						left.outputKey,
 						{
@@ -740,7 +892,10 @@ export function foldPositionalUnion<T = unknown>(
 						},
 						unknownShape('positional merge'),
 						left.logicalKey,
-					),
+					);
+		outputs.set(
+			left.outputKey,
+			producesSameType ? { ...output, producer } : output,
 		);
 	});
 	return makeEnvelope<T>({
@@ -826,8 +981,11 @@ export function finalizeEnvelope<T = unknown>(
 
 	const columnMetadata = new Map<string, CompiledColumnMetadata>();
 	const outputKeyMap = buildReturnedOutputKeyMap(env.projection.outputs);
+	const producers = new Map<string, OutputProducer>();
 	for (const [outputKey, descriptor] of env.projection.outputs) {
 		const returnedLabel = truncatePgIdentifier(outputKey);
+		if (descriptor.producer !== undefined)
+			producers.set(returnedLabel, descriptor.producer);
 		const handling = resolveOutputReadHandling(descriptor);
 		switch (handling.kind) {
 			case 'scalarConvert':
@@ -864,6 +1022,7 @@ export function finalizeEnvelope<T = unknown>(
 		compiledQueryFromProjection(fields);
 	rememberCompiledCapture(compiled, fields.parameters);
 	projectionOutputMaps.set(compiled, outputKeyMap);
+	if (producers.size > 0) compiledOutputProducers.set(compiled, producers);
 	if (env.ast !== undefined) compiledStatementAsts.set(compiled, env.ast);
 	if (env.requiresUnnamedExecution) requireUnnamedCompiledQuery(compiled);
 	return compiled;

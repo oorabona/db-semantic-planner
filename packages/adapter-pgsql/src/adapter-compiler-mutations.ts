@@ -19,15 +19,16 @@ import {
 	InvalidOperationError,
 	isSqlRaw,
 	POSTGRESQL_CAPABILITIES,
-	plan as planFn,
 } from '@dbsp/core';
 import {
 	assertCompatibleValue,
 	coerceValue,
+	getRelationalReadPolicy,
 	hasReservedValueMark,
 	inspectMutationRows,
 	isValueExpression,
 	leafKind,
+	planInScope,
 	readMutationCell,
 	requiresScalarDocumentTransport,
 	resolveReportIncludes,
@@ -154,7 +155,10 @@ import {
 	preserveOneToOne,
 } from './projection-envelope.js';
 import { MAX_DEPTH_LIMIT } from './recursive/cte-compiler.js';
-import { resolveRelationTarget } from './relation-target-projection.js';
+import {
+	queryScopeForBindingProjections,
+	resolveRelationTarget,
+} from './relation-target-projection.js';
 import {
 	compileResolvedCondition,
 	compileResolvedExpression,
@@ -176,7 +180,7 @@ import {
 	isPrivateWriteSourceName,
 	privatelyNameWriteSources,
 } from './write-source-names.js';
-import { writeSourceUuidType } from './write-source-types.js';
+import { writeSourceUuidProof } from './write-source-types.js';
 
 export const POSTGRESQL_PARAMETER_LIMIT = 65_535;
 export const HETEROGENEOUS_INSERT_CELL_LIMIT = 2 * POSTGRESQL_PARAMETER_LIMIT;
@@ -232,7 +236,43 @@ function compileSourceQueryCte(
 ): SourceCteFragment {
 	// The CTE name is refused before anything is derived from the source.
 	validateIdentifier(emittedBindName(queryLocal(sourceName)), 'alias');
-	const readDeps = withIssuedReadDeps(sourceQuery, deps);
+	const issuedBody = getRelationalReadPolicy(sourceQuery) !== undefined;
+	let readDeps = withIssuedReadDeps(sourceQuery, deps);
+	const classifySource = sourceClassifier(
+		readDeps.bindingNames,
+		readDeps.scope,
+	);
+	if (
+		issuedBody &&
+		readDeps.schemaName !== undefined &&
+		classifySource(sourceQuery.from) === 'declared'
+	) {
+		const root = sourceQuery.from;
+		const qualifier = readDeps.declaredNames?.table(root);
+		const shadow =
+			qualifier === undefined
+				? undefined
+				: readDeps.scope?.sources.get(qualifier);
+		if (shadow !== undefined && qualifier !== undefined) {
+			// A qualified physical root can shadow a CTE qualifier while both
+			// remain available to FROM by their respective source names.
+			const binding = relationBinding({
+				qualifier: queryLocal(qualifier),
+				kind: 'declared-table',
+				logicalTable: root,
+			});
+			const scope = queryScope(
+				[
+					...[...(readDeps.scope?.bindings.values() ?? [])].filter(
+						(candidate) => candidate.qualifier !== qualifier,
+					),
+					binding,
+				],
+				readDeps.scope,
+			);
+			readDeps = { ...readDeps, scope };
+		}
+	}
 	const issued = issuedReadPlan(
 		sourceQuery,
 		readDeps.bindingNames,
@@ -242,18 +282,36 @@ function compileSourceQueryCte(
 	const sourcePlan =
 		'report' in issued
 			? issued.report
-			: planFn(sourceQuery, readDeps.model, {
-					dialectCapabilities:
-						deps.dialectCapabilities ?? POSTGRESQL_CAPABILITIES,
-					...(issued.filters !== undefined && {
-						defaultFilters: issued.filters,
-					}),
-				});
+			: planInScope(
+					sourceQuery,
+					readDeps.model,
+					{
+						dialectCapabilities:
+							deps.dialectCapabilities ?? POSTGRESQL_CAPABILITIES,
+						...(issued.filters !== undefined && {
+							defaultFilters: issued.filters,
+						}),
+					},
+					issuedBody ? { classifySource } : {},
+				);
 	const source = compileSelectEnvelope(sourcePlan, options, readDeps);
 	return {
 		...source,
 		ast: requireStatementAst(source, `the source query '${sourceName}'`),
 	};
+}
+
+function withFallbackSource(
+	deps: AdapterCompilerDeps,
+	name: string,
+	source: SourceCteFragment | undefined,
+): AdapterCompilerDeps {
+	if (source === undefined) return deps;
+	const bindingNames = withBindingName(deps.bindingNames, queryLocal(name));
+	const projections = new Map(deps.relationTargetProjections);
+	projections.set(name, source);
+	const scope = queryScopeForBindingProjections(bindingNames, projections);
+	return { ...deps, bindingNames, ...(scope !== undefined && { scope }) };
 }
 
 function compileMutationEnvelope(
@@ -1313,21 +1371,12 @@ export function compileInsertFrom(
 		!hasBindingName(deps.bindingNames, intent.source)
 			? compileSourceQueryCte(intent.source, intent.sourceQuery, options, deps)
 			: undefined;
-	const bindingNames =
-		intent.sourceQuery !== undefined
-			? withBindingName(deps.bindingNames, queryLocal(intent.source))
-			: deps.bindingNames;
+	const sourceDeps = withFallbackSource(deps, intent.source, sourceCte);
+	const { bindingNames } = sourceDeps;
 
-	const ctx = mutationContext(
-		{ ...deps, ...(bindingNames !== undefined && { bindingNames }) },
-		intent.source,
-		MAX_DEPTH_LIMIT,
-	);
+	const ctx = mutationContext(sourceDeps, intent.source, MAX_DEPTH_LIMIT);
 	const state = createCompilerState();
-	const sourceBinding = mutationBinding(
-		{ ...deps, ...(bindingNames !== undefined && { bindingNames }) },
-		intent.source,
-	);
+	const sourceBinding = mutationBinding(sourceDeps, intent.source);
 	const bindingColumns = bindingInsertColumns(
 		intent,
 		deps,
@@ -1456,16 +1505,17 @@ function resolvedMutationWhere(
 				? ctx
 				: {
 						...ctx,
-						writeSourceAnyType: (operand) =>
-							operand.range !== root
-								? undefined
-								: deps.deferWriteSourceTypes
-									? 'deferred'
-									: writeSourceUuidType(
-											sourceProjection,
-											operand.column,
-											deps.model,
-										),
+						writeSourceAnyType: (operand) => {
+							if (operand.range !== root) return undefined;
+							const proof = writeSourceUuidProof(
+								sourceProjection,
+								operand.column,
+							);
+							if (proof === true) return 'pg_catalog.uuid';
+							return proof === undefined && deps.deferWriteSourceTypes
+								? 'deferred'
+								: undefined;
+						},
 					},
 			state,
 		);
@@ -1478,17 +1528,24 @@ function resolvedWriteSourceWhere(
 	sourceCte: SourceCteFragment | undefined,
 	sourceAlias?: SqlIdentifier,
 ) {
-	const projection =
-		intent.sourceQuery === undefined
-			? undefined
-			: (sourceCte ?? deps.relationTargetProjections?.get(intent.source));
+	const { sourceQuery } = intent;
+	const deferTypes =
+		sourceQuery !== undefined && deps.deferWriteSourceTypes === true;
+	let projection: ProjectionEnvelope | undefined;
+	if (sourceQuery !== undefined) {
+		if (!deferTypes)
+			projection =
+				sourceCte ?? deps.relationTargetProjections?.get(intent.source);
+		// Only issued fallback bodies were planned against the final scope.
+		else if (getRelationalReadPolicy(sourceQuery) !== undefined)
+			projection = sourceCte;
+	}
 	return resolvedMutationWhere(
 		intent.where,
 		intent.source,
 		{
 			...deps,
-			deferWriteSourceTypes:
-				intent.sourceQuery !== undefined && deps.deferWriteSourceTypes === true,
+			deferWriteSourceTypes: deferTypes,
 			...(bindingNames !== undefined && { bindingNames }),
 		},
 		projection,
@@ -2128,16 +2185,10 @@ export function compileUpsertFrom(
 		!hasBindingName(deps.bindingNames, intent.source)
 			? compileSourceQueryCte(intent.source, intent.sourceQuery, options, deps)
 			: undefined;
-	const bindingNames =
-		intent.sourceQuery !== undefined
-			? withBindingName(deps.bindingNames, queryLocal(intent.source))
-			: deps.bindingNames;
+	const sourceDeps = withFallbackSource(deps, intent.source, sourceCte);
+	const { bindingNames } = sourceDeps;
 
-	const ctx = mutationContext(
-		{ ...deps, ...(bindingNames !== undefined && { bindingNames }) },
-		intent.source,
-		MAX_DEPTH_LIMIT,
-	);
+	const ctx = mutationContext(sourceDeps, intent.source, MAX_DEPTH_LIMIT);
 	const state = createCompilerState();
 	// The source CTE is a local source of the WHERE, as in its compile context.
 	const whereCompiler = resolvedWriteSourceWhere(
@@ -2174,10 +2225,7 @@ export function compileUpsertFrom(
 		}
 	}
 
-	const sourceBinding = mutationBinding(
-		{ ...deps, ...(bindingNames !== undefined && { bindingNames }) },
-		intent.source,
-	);
+	const sourceBinding = mutationBinding(sourceDeps, intent.source);
 	const config: UpsertFromConfig = {
 		targetTable: declaredMutationTable(deps, intent.table),
 		targetTableMetadata: declaredMutationTableMetadata(deps, intent.table),

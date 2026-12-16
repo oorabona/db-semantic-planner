@@ -7,6 +7,7 @@ import {
 	createPgCompileOnlyAdapter,
 } from '@dbsp/adapter-pgsql';
 import {
+	any,
 	caseWhen,
 	cast,
 	createHookManager,
@@ -29,6 +30,8 @@ import {
 	schema,
 	subquery,
 } from '@dbsp/core';
+import { compile as compileNql } from '@dbsp/nql';
+import type { CompiledNqlQuery, QueryIntent } from '@dbsp/types';
 import type { PoolClient } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { SQLITE_CAPABILITIES } from '../../packages/core/src/dialects/index.js';
@@ -90,7 +93,9 @@ beforeAll(async () => {
 		 CREATE TABLE visible_categories (category_id integer PRIMARY KEY);
 		 INSERT INTO visible_categories VALUES (1);
 		 CREATE TABLE range_widgets (id integer PRIMARY KEY, period daterange);
-		 INSERT INTO range_widgets VALUES (8, daterange('2026-01-03', '2026-01-09'));`,
+		 INSERT INTO range_widgets VALUES (8, daterange('2026-01-03', '2026-01-09'));
+		 CREATE TABLE casing_values (id integer PRIMARY KEY, value_key text, "valueKey" text);
+		 INSERT INTO casing_values VALUES (1, 'snake value', 'camel value');`,
 	);
 });
 
@@ -772,6 +777,504 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			]);
 		});
 
+		it.each(['binding', 'descriptors', 'alias', 'unnest'] as const)(
+			'uses the producing composite through %s (#1441)',
+			async (route) => {
+				await withBorrowed(async (client, adapter) => {
+					await client.query(`
+					CREATE TYPE pg_temp.exact_pair AS (n int4, amount numeric);
+					CREATE TYPE pg_temp.rounded_pair AS (n int4, amount numeric(3,0));
+					CREATE TEMP TABLE read_pairs (id int4, pair pg_temp.exact_pair) ON COMMIT DROP;
+					CREATE TEMP TABLE read_widgets (id int4) ON COMMIT DROP;
+					INSERT INTO read_pairs VALUES (1, '(7,1.4)'), (2, '(7,2.1)');
+					INSERT INTO read_widgets VALUES (8), (9);
+				`);
+					const definition = (dbType: string) =>
+						({
+							read_pairs: {
+								id,
+								pair: { type: 'text', dbType, dbTypeKind: 'composite' },
+							},
+							read_widgets: { id },
+							bound_pair: { pair: 'text' },
+						}) as const;
+					const producer = createOrm({
+						schema: schema(definition('pg_temp.exact_pair')),
+						adapter,
+					});
+					const consumerSchema = schema({
+						...definition('pg_temp.rounded_pair'),
+						aliased_pair: { projected_pair: 'text' },
+					});
+					const consumer = createOrm({ schema: consumerSchema, adapter });
+					if (route === 'alias' || route === 'unnest') {
+						const projected =
+							route === 'alias'
+								? producer
+										.withCte('read_body')
+										.as(producer.select('read_pairs').columns(['pair']))
+										.withCte('aliased_pair')
+										.as((db) =>
+											db
+												.select('read_body')
+												.columns([exprRef('pair').as('projected_pair')]),
+										)
+								: producer
+										.withCte('aliased_pair')
+										.fromUnnest(
+											{ projected_pair: ['(7,1.4)'] },
+											{ projected_pair: 'pg_temp.exact_pair' },
+										);
+						const query = projected.query(
+							producer
+								.select('read_widgets')
+								.columns(['id'])
+								.where(
+									rawExists(
+										consumer
+											.select('aliased_pair')
+											.where(eq('projected_pair', param('(7,1.4)'))),
+									),
+								)
+								.orderBy('id'),
+						);
+						expect(await query.all()).toStrictEqual([{ id: 8 }, { id: 9 }]);
+						return;
+					}
+					const { intent } = producer
+						.withCte('read_body')
+						.as(producer.select('read_pairs').columns(['pair']))
+						.query((db) => db.select('read_body'))
+						.dump();
+					const binding = intent.ctes[0];
+					if (binding?.kind !== 'simpleCte')
+						throw new Error('Expected the issued CTE body.');
+					const program: CompiledNqlQuery = {
+						bindings: new Map([['bound_pair', binding.query]]),
+						...(route === 'descriptors' && {
+							bindingOutputSchemas: new Map([
+								[
+									'bound_pair',
+									{
+										columns: ['pair'],
+										declaredOutputs: [
+											{
+												outputKey: 'pair',
+												source: {
+													kind: 'unresolved',
+													reason: 'Unresolved static lineage',
+												},
+												shape: {
+													kind: 'unknown',
+													reason: 'Unresolved static lineage',
+												},
+											},
+										],
+									},
+								],
+							]),
+						}),
+						query: {
+							type: 'select',
+							from: 'read_widgets',
+							select: { type: 'fields', fields: ['id'] },
+							where: rawExists(
+								consumer
+									.select('bound_pair')
+									.where(eq('pair', param('(7,1.4)'))),
+							),
+							orderBy: [{ field: 'id', direction: 'asc' }],
+						},
+					};
+					const compiled = adapter.compile(program, {
+						model: consumerSchema.model,
+					});
+					expect
+						.soft([compiled.sql, compiled.parameters])
+						.toStrictEqual([
+							'WITH bound_pair AS (SELECT read_pairs.pair FROM read_pairs) SELECT read_widgets.id FROM read_widgets WHERE EXISTS (SELECT 1 FROM bound_pair AS bound_pair_sq WHERE bound_pair_sq.pair = CAST($1 AS pg_temp.exact_pair)) ORDER BY read_widgets.id ASC',
+							['(7,1.4)'],
+						]);
+					expect(await adapter.execute(compiled)).toStrictEqual([
+						{ id: 8 },
+						{ id: 9 },
+					]);
+				});
+			},
+		);
+
+		it('guards SQL NULL cells using the issued array producer through static descriptors (#1441)', async () => {
+			await withBorrowed(async (client, adapter) => {
+				await client.query(`
+					CREATE TEMP TABLE read_arrays (id int4, tags text[]) ON COMMIT DROP;
+					INSERT INTO read_arrays VALUES
+						(1, ARRAY['blue', NULL]), (2, ARRAY['red', 'green']), (3, NULL);
+				`);
+				const definition = (dbType: string) =>
+					schema({
+						read_arrays: { id, tags: { type: 'text', dbType } },
+						bound_arrays: { id, tags: { type: 'text', dbType } },
+					});
+				const producer = createOrm({
+					schema: definition('text[]'),
+					adapter: compileOnly(),
+				});
+				const consumer = definition('int4[]');
+				const source = producer
+					.select('read_arrays')
+					.columns(['id', 'tags'])
+					.asExpr('read');
+				if (source.intent.kind !== 'subquery')
+					throw new Error('Expected the issued read.');
+				const parsed = compileNql(
+					'bound_arrays | select id, coalesce(tags, :fallback) as v | order by id',
+					consumer.model,
+					undefined,
+					{ params: { fallback: ['fallback', null] } },
+				);
+				if (!parsed.success || parsed.ast?.query === undefined)
+					throw new Error(JSON.stringify(parsed.errors));
+				const compiled = adapter.compile(
+					{
+						query: parsed.ast.query,
+						bindings: new Map([['bound_arrays', source.intent.query]]),
+						bindingOutputSchemas: new Map([
+							[
+								'bound_arrays',
+								{
+									columns: ['id', 'tags'],
+									declaredOutputs: ['tags', 'id'].map((outputKey) => ({
+										outputKey,
+										source: {
+											kind: 'unresolved',
+											reason: 'Unresolved static lineage',
+										},
+										shape: {
+											kind: 'unknown',
+											reason: 'Unresolved static lineage',
+										},
+									})),
+								},
+							],
+						]),
+					},
+					{ model: consumer.model },
+				);
+				expect
+					.soft([compiled.sql, compiled.parameters])
+					.toStrictEqual([
+						"WITH bound_arrays AS (SELECT read_arrays.id, read_arrays.tags FROM read_arrays) SELECT bound_arrays.id, COALESCE(bound_arrays.tags, CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('coalesce: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END) AS v FROM bound_arrays ORDER BY bound_arrays.id ASC",
+						[['fallback', null]],
+					]);
+				expect(await adapter.execute(compiled)).toStrictEqual([
+					{ id: 1, v: ['blue', null] },
+					{ id: 2, v: ['red', 'green'] },
+					{ id: 3, v: ['fallback', null] },
+				]);
+				await client.query('SET LOCAL array_nulls = off');
+				await expect(adapter.execute(compiled)).rejects.toThrow(
+					'coalesce: SQL NULL cells were bound as text; array_nulls must be on; array length 2',
+				);
+			});
+		});
+
+		it('uses the producer type for an issued write source ANY predicate (#1441)', async () => {
+			await withBorrowed(async (client, adapter) => {
+				await client.query(`
+					CREATE TEMP TABLE write_items (id int4, title text) ON COMMIT DROP;
+					CREATE TEMP TABLE write_target (id int4, title text) ON COMMIT DROP;
+					INSERT INTO write_items VALUES (1, 'warm'), (2, 'cool');
+				`);
+				const producer = createOrm({
+					schema: schema({ write_items: { id, title: 'text' } }),
+					adapter: compileOnly(),
+				});
+				const consumer = schema({
+					write_items: {
+						id,
+						title: { type: 'uuid', dbType: 'pg_catalog.uuid' },
+					},
+					write_target: { id, title: 'text' },
+				});
+				const read = producer
+					.select('write_items')
+					.columns(['id', 'title'])
+					.asExpr('read');
+				if (read.intent.kind !== 'subquery')
+					throw new Error('Expected the issued read.');
+				const compiled = adapter.compile(
+					{
+						mutation: {
+							type: 'insert_from',
+							table: 'write_target',
+							source: 'bridge',
+							sourceQuery: read.intent.query,
+							columns: ['id', 'title'],
+							where: any('title', ['warm']),
+						},
+					},
+					{ model: consumer.model },
+				);
+				expect
+					.soft([compiled.sql, compiled.parameters])
+					.toStrictEqual([
+						'WITH __dbsp_write_source_1 AS (SELECT write_items.id, write_items.title FROM write_items) INSERT INTO write_target (id, title) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.title AS title FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.title = ANY ($1)',
+						[['warm']],
+					]);
+				await adapter.execute(compiled);
+				expect(
+					(await client.query('SELECT id, title FROM write_target ORDER BY id'))
+						.rows,
+				).toStrictEqual([{ id: 1, title: 'warm' }]);
+			});
+		});
+
+		it.each(['insert_from', 'upsert_from'] as const)(
+			'uses the chosen %s source in final WITH scope (#1442)',
+			async (operation) => {
+				await withBorrowed(async (client, adapter) => {
+					await client.query(`
+					CREATE TEMP TABLE eligible_items (id int4, title text) ON COMMIT DROP;
+					CREATE TEMP TABLE scope_seeds (id int4, title text) ON COMMIT DROP;
+					CREATE TEMP TABLE scope_audit (id int4 PRIMARY KEY, title text) ON COMMIT DROP;
+					INSERT INTO eligible_items VALUES (8, 'physical'), (9, 'filtered physical');
+					INSERT INTO scope_seeds VALUES (1, 'local one'), (2, 'local two');
+				`);
+					const issuerSchema = schema(
+						{ eligibleItems: { id, title: 'text' } },
+						undefined,
+						{
+							defaultFilters: { eligibleItems: eq('id', 8) },
+						},
+					);
+					const consumerTables = {
+						scope_seeds: { id, title: 'text' },
+						scope_audit: { id, title: 'text' },
+					} as const;
+					const consumer = schema({
+						...consumerTables,
+						eligibleItems: { id, title: 'text' },
+					});
+					const consumerWithoutTitle = schema({
+						...consumerTables,
+						eligibleItems: { id },
+					});
+					const issuer = createOrm({
+						schema: issuerSchema,
+						adapter: compileOnly(),
+					});
+					const read = (from: string, fields: string[]): QueryIntent => ({
+						type: 'select',
+						from,
+						select: { type: 'fields', fields },
+					});
+					const ids = ['id'];
+					const cols = ['id', 'title'];
+					const local = [
+						{ id: 1, title: 'local one' },
+						{ id: 2, title: 'local two' },
+					];
+					const physical = [{ id: 8, title: 'physical' }];
+					const modes = [
+						{
+							binding: 'eligibleItems',
+							early: true,
+							recursive: false,
+							rows: local,
+							params: [],
+						},
+						{
+							binding: 'eligibleItems',
+							early: false,
+							recursive: true,
+							rows: local,
+							params: [],
+						},
+						{
+							binding: 'eligibleItems',
+							early: false,
+							recursive: false,
+							rows: physical,
+							params: [8],
+						},
+						{
+							binding: undefined,
+							early: false,
+							recursive: false,
+							rows: physical,
+							params: [8],
+						},
+						{
+							binding: 'bridge',
+							early: true,
+							recursive: false,
+							incompatible: true,
+							rows: [{ id: 2, title: 'local two' }],
+							params: ['local two'],
+						},
+						{
+							binding: undefined,
+							early: false,
+							recursive: false,
+							incompatible: true,
+						},
+						{
+							binding: undefined,
+							early: false,
+							recursive: false,
+							optOut: true,
+							rows: [...physical, { id: 9, title: 'filtered physical' }],
+							params: [],
+						},
+						{
+							binding: 'eligible_items',
+							early: true,
+							recursive: true,
+							refused: true,
+						},
+						{
+							binding: 'eligible_items',
+							early: false,
+							recursive: true,
+							refused: true,
+						},
+						{
+							binding: 'eligible_items',
+							early: false,
+							recursive: true,
+							schemaName: 'pg_temp',
+							rows: physical,
+							params: [8],
+						},
+						{
+							binding: undefined,
+							early: false,
+							recursive: false,
+							issuerOnly: true,
+							rows: physical,
+							params: [8],
+						},
+					];
+					for (const {
+						binding,
+						early,
+						recursive,
+						rows,
+						params,
+						optOut,
+						schemaName,
+						refused,
+						issuerOnly,
+						incompatible,
+					} of modes) {
+						await client.query('DELETE FROM scope_audit');
+						if (operation === 'upsert_from')
+							await client.query(
+								"INSERT INTO scope_audit VALUES (1, 'old'), (8, 'old')",
+							);
+						const scopeName = incompatible ? 'pg_temp' : schemaName;
+						const scoped =
+							scopeName === undefined ? issuer : issuer.withSchema(scopeName);
+						const builder = scoped.select('eligibleItems').columns(cols);
+						const source = (
+							optOut ? builder.withoutDefaultFilters() : builder
+						).asExpr('read');
+						if (source.intent.kind !== 'subquery')
+							throw new Error('Expected the issued read.');
+						const write: [string, QueryIntent] = [
+							'logged',
+							source.intent.query,
+						];
+						const inputs = new Map<string, QueryIntent>([write]);
+						if (binding !== undefined) {
+							const bindingRead: [string, QueryIntent] = [
+								binding,
+								read('scope_seeds', cols),
+							];
+							if (early) {
+								inputs.delete(write[0]);
+								inputs.set(...bindingRead);
+								inputs.set(...write);
+							} else inputs.set(...bindingRead);
+						}
+						const mutation = {
+							table: 'scope_audit',
+							source: 'bridge',
+							sourceQuery: source.intent.query,
+							columns: cols,
+							returning: ids,
+							...(incompatible && { where: eq('title', 'local two') }),
+						};
+						const program: CompiledNqlQuery = {
+							bindings: inputs,
+							mutationBindings: new Map([
+								[
+									'logged',
+									operation === 'insert_from'
+										? { ...mutation, type: 'insert_from' }
+										: {
+												...mutation,
+												type: 'upsert_from',
+												conflictColumns: ids,
+											},
+								],
+							]),
+							...(recursive
+								? {
+										cteQuery: {
+											kind: 'cteQuery',
+											ctes: [
+												{
+													kind: 'rawCte',
+													name: 'walk',
+													base: read('scope_seeds', ids),
+													step: read('walk', ids),
+													unionAll: false,
+												},
+											],
+											query: read('logged', ids),
+										},
+									}
+								: { query: read('logged', ids) }),
+						};
+						const compile = () =>
+							adapter.compile(program, {
+								model: (issuerOnly ? consumerWithoutTitle : consumer).model,
+								...(schemaName !== undefined && { schemaName }),
+							});
+						if (refused) {
+							expect
+								.soft(compile)
+								.toThrow(
+									"Declared table 'eligibleItems' emits as 'eligible_items', which is shadowed by bind or CTE 'eligible_items' in scope.",
+								);
+							continue;
+						}
+						if (incompatible && binding === undefined) {
+							expect
+								.soft(compile)
+								.toThrow(
+									'the issued builder schema scope must match the statement schema scope',
+								);
+							continue;
+						}
+						const compiled = compile();
+						expect.soft(compiled.parameters).toStrictEqual(params);
+						await adapter.execute(compiled);
+						expect
+							.soft(
+								(
+									await client.query(
+										"SELECT id, title FROM scope_audit WHERE title <> 'old' ORDER BY id",
+									)
+								).rows,
+							)
+							.toStrictEqual(rows);
+					}
+				});
+			},
+		);
+
 		it('refuses a foreign model in the direct CTE closer (#1270)', async () => {
 			const target = createOrm({
 				schema: labels,
@@ -831,38 +1334,56 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 		});
 
 		it('refuses differing adapter casing even with the same model and schema (#1425)', async () => {
-			const model = schema({ nodes: { id, parentId: 'integer' } });
-			const target = createOrm({
-				schema: model,
-				adapter: await getTestAdapter(),
-			}).withSchema(SCHEMA);
-			const source = createOrm({
-				schema: model,
-				adapter: createPgCompileOnlyAdapter(),
-			}).withSchema(SCHEMA);
-			const body = source
-				.select('nodes')
-				.columns(['parentId'])
-				.where(eq('id', 2));
-			expect(() => target.selectExpression(body)).toThrow(/casing/);
+			await withBorrowed(async (client, adapter) => {
+				const model = schema({ casing_values: { id, valueKey: 'text' } });
+				const source = createOrm({
+					schema: model,
+					adapter: compileOnly(),
+				}).withSchema(SCHEMA);
+				const compatible = createOrm({ schema: model, adapter }).withSchema(
+					SCHEMA,
+				);
+				const preserve = createOrm({
+					schema: model,
+					adapter: createPgAdapter(client, { borrowedClient: true }),
+				}).withSchema(SCHEMA);
+				const portable = createOrm({
+					schema: model,
+					adapter: createMockAdapter({
+						dialectCapabilities: SQLITE_CAPABILITIES,
+					}),
+				}).withSchema(SCHEMA);
+				const body = (issuer: typeof source) =>
+					issuer
+						.select('casing_values')
+						.columns(['valueKey'])
+						.where(eq('id', 1));
+				const select = (statement: typeof source, issuer: typeof source) =>
+					statement
+						.select('casing_values')
+						.columns([body(issuer).asExpr('copy')])
+						.where(eq('id', 1));
 
-			const portable = createOrm({
-				schema: model,
-				adapter: createMockAdapter({
-					dialectCapabilities: SQLITE_CAPABILITIES,
-				}),
-			}).withSchema(SCHEMA);
-			const compatible = portable
-				.select('nodes')
-				.columns(['parentId'])
-				.where(eq('id', 2));
-			const scalar = target.selectExpression(compatible);
-			expect(scalar).toMatchObject({
-				sql: 'SELECT (SELECT nodes.parent_id FROM one_ast_composition_e2e.nodes WHERE nodes.id = $1)',
-				parameters: [2],
+				const scalar = select(compatible, source);
+				expect(scalar.dump()).toMatchObject({
+					sql: 'SELECT (SELECT casing_values_1.value_key FROM one_ast_composition_e2e.casing_values AS casing_values_1 WHERE casing_values_1.id = $1) AS copy FROM one_ast_composition_e2e.casing_values WHERE casing_values.id = $2',
+					params: [1, 1],
+				});
+				expect(await scalar.all()).toStrictEqual([{ copy: 'snake value' }]);
+				expect(await select(compatible, portable).all()).toStrictEqual([
+					{ copy: 'snake value' },
+				]);
+
+				const submitted = vi.spyOn(client, 'query');
+				try {
+					await expect(select(preserve, source).all()).rejects.toThrow(
+						/casing/,
+					);
+					expect(submitted).not.toHaveBeenCalled();
+				} finally {
+					submitted.mockRestore();
+				}
 			});
-			const rows = await scalar.execute<Record<string, unknown>>();
-			expect(rows.map((row) => Object.values(row))).toStrictEqual([[1]]);
 		});
 
 		it('keeps both unqualified scans on the executing connection search path', async () => {

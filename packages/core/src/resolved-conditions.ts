@@ -842,7 +842,7 @@ export function resolveConditionContext(
 		);
 		return {
 			kind: 'subquery',
-			select: retainRelationalReadPolicy(select, issued),
+			select,
 		};
 	};
 	function body<U extends 'exists' | 'in' | 'scalar'>(

@@ -47,7 +47,8 @@ export function writeSourceDefinitions(
 	const definitions = new Map<Node, string>();
 	const ctes = statementFields(ast)?.withClause?.ctes ?? [];
 	for (const [position, cte] of ctes.entries()) {
-		const name = bindingNames[position];
+		const name =
+			'CommonTableExpr' in cte ? cte.CommonTableExpr.ctename : undefined;
 		if (name !== undefined && selected.has(name)) definitions.set(cte, name);
 		const fallback = fallbacks.get(position);
 		if (fallback === undefined) continue;

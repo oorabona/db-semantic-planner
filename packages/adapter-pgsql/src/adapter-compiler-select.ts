@@ -70,7 +70,9 @@ import { createTypeCastParamRef } from './param-ref.js';
 import {
 	finalizeEnvelope,
 	fromAstProjection,
+	type OutputProjection,
 	type ProjectionEnvelope,
+	resolveLocalOutputProducers,
 	supplementOutputDescriptors,
 } from './projection-envelope.js';
 import { MAX_DEPTH_LIMIT } from './recursive/cte-compiler.js';
@@ -882,7 +884,7 @@ function buildTrustedRelationColumnOutputDescriptor(
 	decision: PlanDecision,
 	model: ModelIR | undefined,
 	deps: AdapterCompilerDeps,
-): OutputDescriptor | undefined {
+): OutputProjection | undefined {
 	if (decision.type !== 'selectRelationColumn') return undefined;
 	const trusted = getTrustedNqlRelationFilterFields(decision);
 	if (trusted?.selectedColumn === undefined) return undefined;
@@ -896,7 +898,8 @@ function buildTrustedRelationColumnOutputDescriptor(
 			declaredColumnName(deps.declaredNames, sourceTable, candidate.name) ===
 				trusted.selectedColumn,
 	);
-	if (table === undefined || column === undefined) return undefined;
+	if (model === undefined || table === undefined || column === undefined)
+		return undefined;
 	const js = column.type === 'bigint' ? column.js : undefined;
 	return {
 		outputKey:
@@ -910,6 +913,7 @@ function buildTrustedRelationColumnOutputDescriptor(
 			...(js !== undefined ? { js } : {}),
 		},
 		shape,
+		...(shape.kind === 'scalar' && { producer: { model, column } }),
 	};
 }
 
@@ -960,7 +964,7 @@ function buildPhysicalRelationColumnOutputDescriptor(
 	rootTable: string,
 	model: ModelIR | undefined,
 	deps: AdapterCompilerDeps,
-): OutputDescriptor | undefined {
+): OutputProjection | undefined {
 	if (
 		decision.type !== 'selectRelationColumn' ||
 		decision.relation === undefined ||
@@ -1001,7 +1005,8 @@ function buildPhysicalRelationColumnOutputDescriptor(
 			declaredColumnName(deps.declaredNames, targetTable!, candidate.name) ===
 				decision.column,
 	);
-	if (table === undefined || column === undefined) return undefined;
+	if (model === undefined || table === undefined || column === undefined)
+		return undefined;
 
 	return {
 		outputKey:
@@ -1015,6 +1020,7 @@ function buildPhysicalRelationColumnOutputDescriptor(
 			...(column.js !== undefined ? { js: column.js } : {}),
 		},
 		shape: { kind: 'scalar', cardinality: 'one' },
+		producer: { model, column },
 	};
 }
 
@@ -1430,24 +1436,27 @@ export function compileSelectEnvelope<T = unknown>(
 		}),
 		...(hydrationPlan ? { hydrationPlan } : {}),
 	});
-	return supplementOutputDescriptors(baseEnv, [
-		...buildJsonAggOutputDescriptors(
-			simplifiedPlan.decisions,
-			resolvedModelForCompiler,
-			deps,
-		),
-		...buildPhysicalRelationColumnOutputDescriptors(
-			simplifiedPlan.decisions,
-			plan.rootTable,
-			resolvedModelForCompiler,
-			deps,
-		),
-		...buildTrustedRelationColumnOutputDescriptors(
-			simplifiedPlan.decisions,
-			resolvedModelForCompiler,
-			deps,
-		),
-	]);
+	return supplementOutputDescriptors(
+		resolveLocalOutputProducers(baseEnv, deps.scope?.sources),
+		[
+			...buildJsonAggOutputDescriptors(
+				simplifiedPlan.decisions,
+				resolvedModelForCompiler,
+				deps,
+			),
+			...buildPhysicalRelationColumnOutputDescriptors(
+				simplifiedPlan.decisions,
+				plan.rootTable,
+				resolvedModelForCompiler,
+				deps,
+			),
+			...buildTrustedRelationColumnOutputDescriptors(
+				simplifiedPlan.decisions,
+				resolvedModelForCompiler,
+				deps,
+			),
+		],
+	);
 }
 
 export function compileSelect<T = unknown>(
@@ -1516,7 +1525,7 @@ export function nestedSelectCompiler(
 	return (select, parent) => {
 		const range = select.execution.rootRange;
 		const bodyDeps = withIssuedReadDeps(
-			select,
+			select.intent,
 			withReadModel(deps, parent.model),
 		);
 		// In a nested select, an outerRef names a range by its core alias; a root

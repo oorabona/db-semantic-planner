@@ -27,6 +27,7 @@ import {
 import { isKnownNativeArrayType } from '../column-array-null-guard.js';
 import { arrayAssignmentBaseType, renderColumnDbType } from '../db-type.js';
 import type { DeclaredNameResolver } from '../declared-name-resolver.js';
+import { outputProducer } from '../projection-envelope.js';
 import type {
 	AliasColumnAuthority,
 	RelationTargetProjectionRegistry,
@@ -194,19 +195,17 @@ export function expressionNativeArrayType(
 	const output =
 		binding.outputs?.get(queryLocal(nameInBinding)) ??
 		binding.outputsByLogicalKey?.get(nameInBinding);
-	if (output?.nativeArrayType !== undefined) return output.nativeArrayType;
-	const source = output?.source;
-	const table =
-		source?.kind === 'modelColumn'
-			? source.table
-			: binding.kind === 'declared-table'
-				? binding.logicalTable
-				: undefined;
-	const name = source?.kind === 'modelColumn' ? source.column : nameInBinding;
+	const producer = outputProducer(output);
+	if (producer === undefined && output?.nativeArrayType !== undefined)
+		return output.nativeArrayType;
+	const table = binding.logicalTable;
 	const metadata =
-		table === undefined
+		producer?.column ??
+		(table === undefined
 			? undefined
-			: ctx.model?.getTable(table)?.columns.find((item) => item.name === name);
+			: ctx.model
+					?.getTable(table)
+					?.columns.find((item) => item.name === nameInBinding));
 	if (metadata?.originalDbType === undefined) return undefined;
 	const type = renderColumnDbType(metadata, ctx.schema);
 	return isKnownNativeArrayType(type)

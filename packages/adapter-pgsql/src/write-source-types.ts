@@ -1,4 +1,4 @@
-import type { ColumnIR, ModelIR } from '@dbsp/types';
+import type { ColumnIR } from '@dbsp/types';
 import type {
 	CommonTableExpr,
 	InsertStmt,
@@ -16,6 +16,7 @@ import {
 import { anyOperand } from './handlers/where/any.js';
 import { collectAndValidateParamRefs } from './param-ref.js';
 import {
+	outputProducer,
 	type ProjectionEnvelope,
 	sourceOutputKey,
 } from './projection-envelope.js';
@@ -40,52 +41,47 @@ export function isCatalogUuidColumn(column: ColumnIR | undefined): boolean {
 	);
 }
 
-export function writeSourceUuidType(
+export function writeSourceUuidProof(
 	source: ProjectionEnvelope | undefined,
 	column: string,
-	model: ModelIR,
-): 'pg_catalog.uuid' | undefined {
+): boolean | undefined {
 	if (source?.projection.kind !== 'known') return undefined;
 	const key = sourceOutputKey(source, column);
 	if (source.effectiveUuidOutputs !== undefined)
-		return source.effectiveUuidOutputs.has(key) ? 'pg_catalog.uuid' : undefined;
-	const descriptor = source.projection.outputs.get(key);
-	if (
-		descriptor?.shape.kind !== 'scalar' ||
-		descriptor.source.kind !== 'modelColumn'
-	)
-		return undefined;
-	const origin = descriptor.source;
-	const metadata = model
-		.getTable(origin.table)
-		?.columns.find((entry) => entry.name === origin.column);
-	return isCatalogUuidColumn(metadata) ? 'pg_catalog.uuid' : undefined;
+		return source.effectiveUuidOutputs.has(key);
+	const producer = outputProducer(source.projection.outputs.get(key));
+	return producer === undefined
+		? undefined
+		: isCatalogUuidColumn(producer.column);
 }
 
-export function writeSourceUuidOutputs(
+export function writeSourceUuidProofs(
 	source: ProjectionEnvelope,
-	model: ModelIR,
-): ReadonlySet<string> {
-	const outputs = new Set<string>();
+): ReadonlyMap<string, boolean> {
+	const outputs = new Map<string, boolean>();
 	if (source.projection.kind === 'known') {
 		for (const descriptor of source.projection.outputs.values()) {
-			if (writeSourceUuidType(source, descriptor.logicalKey, model))
-				outputs.add(descriptor.outputKey);
+			const proof = writeSourceUuidProof(source, descriptor.outputKey);
+			if (proof !== undefined) outputs.set(descriptor.outputKey, proof);
 		}
 	}
 	return outputs;
 }
 
+export type WriteSourceUuidProofs =
+	| ReadonlySet<string>
+	| ReadonlyMap<string, boolean>;
+
 type CteOutputAuthority = {
 	readonly cte: CommonTableExpr;
 	readonly inputs: ReadonlyMap<string, CteOutputAuthority>;
-	readonly knownUuidOutputs?: ReadonlySet<string>;
+	readonly knownUuidOutputs?: WriteSourceUuidProofs;
 };
 
 function cteOutputsInScope(
 	withClause: WithClause | undefined,
 	inherited: ReadonlyMap<string, CteOutputAuthority>,
-	knownTypes?: ReadonlyMap<string, ReadonlySet<string>>,
+	knownTypes?: ReadonlyMap<string, WriteSourceUuidProofs>,
 ): ReadonlyMap<string, CteOutputAuthority> {
 	if (!withClause?.ctes?.length) return inherited;
 	const visible = new Map(inherited);
@@ -164,7 +160,7 @@ function projectedColumn(
 export function typeRecursiveWriteSources(
 	ast: Node,
 	deps: AdapterCompilerDeps,
-	knownTypes: ReadonlyMap<string, ReadonlySet<string>>,
+	knownTypes: ReadonlyMap<string, WriteSourceUuidProofs>,
 	parameters: readonly unknown[],
 ): Node {
 	if (!('SelectStmt' in ast) || !ast.SelectStmt.withClause?.recursive)
@@ -200,8 +196,13 @@ export function typeRecursiveWriteSources(
 		definition: CteOutputAuthority,
 		output: string,
 	): boolean | undefined {
-		if (definition.knownUuidOutputs !== undefined)
-			return definition.knownUuidOutputs.has(output);
+		const known = definition.knownUuidOutputs;
+		if (known !== undefined) {
+			// A materialized binding's set is exhaustive. A declaration map
+			// records only the outputs whose producers were identified.
+			const proof = 'get' in known ? known.get(output) : known.has(output);
+			if (proof !== undefined) return proof;
+		}
 		const cached = uuidProofs.get(definition)?.get(output);
 		if (cached !== undefined) return cached;
 		if (activeProofs.has(definition)) return undefined;

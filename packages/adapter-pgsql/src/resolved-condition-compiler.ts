@@ -91,6 +91,7 @@ import { hasCatalogArrayTypeName } from './mutations/catalog-array-type-names.js
 import { unwrapIssuedParamIntent } from './param-intent.js';
 import { createParamRef } from './param-ref.js';
 import { renumberParamRefsInAst } from './param-renumber.js';
+import { outputProducer } from './projection-envelope.js';
 import { queryLocal, resolveDeclaredIdentifier } from './sql-identifier.js';
 import { validateIdentifier } from './validate.js';
 
@@ -331,43 +332,54 @@ function column(
 	const { binding, identifier } = address(operand, ctx, correlationRelation);
 	return sqlColumnRef(identifier, binding.qualifier);
 }
-function metadata(
+function addressedOutput(operand: ResolvedColumnOperand, ctx: CompilerContext) {
+	const { binding, identifier } = address(operand, ctx);
+	return {
+		binding,
+		output:
+			binding.outputs?.get(identifier) ??
+			binding.outputsByLogicalKey?.get(operand.column),
+	};
+}
+
+function declaredMetadata(
+	logicalTable: string | undefined,
 	operand: ResolvedColumnOperand,
 	ctx: CompilerContext,
 	state: CompilerState,
 ) {
 	return resolveAddressedColumnMetadata(
-		address(operand, ctx).binding.logicalTable,
+		logicalTable,
 		operand.column,
 		operandContext(operand, ctx),
 		state,
 	);
 }
+
+function metadata(
+	operand: ResolvedColumnOperand,
+	ctx: CompilerContext,
+	state: CompilerState,
+) {
+	const { binding, output } = addressedOutput(operand, ctx);
+	return (
+		outputProducer(output)?.column ??
+		declaredMetadata(binding.logicalTable, operand, ctx, state)
+	);
+}
+
 function columnType(
 	operand: ResolvedColumnOperand,
 	ctx: CompilerContext,
 	state: CompilerState,
 ): string | undefined {
-	const { binding, identifier } = address(operand, ctx);
-	const output =
-		binding.outputs?.get(identifier) ??
-		binding.outputsByLogicalKey?.get(operand.column);
-	if (output?.nativeArrayType !== undefined) return output.nativeArrayType;
-	const source = output?.source;
-	if (source?.kind === 'modelColumn') {
-		const sourced = resolveAddressedColumnMetadata(
-			source.table,
-			source.column,
-			ctx,
-			state,
-		);
-		if (sourced?.originalDbType) {
-			const type = renderColumnDbType(sourced, ctx.schema).trim();
-			validateDbType(type);
-			if (isKnownNativeArrayType(type)) return arrayAssignmentBaseType(type);
-		}
-	}
-	const col = metadata(operand, ctx, state);
+	const { binding, output } = addressedOutput(operand, ctx);
+	const producer = outputProducer(output);
+	if (producer === undefined && output?.nativeArrayType !== undefined)
+		return output.nativeArrayType;
+	const col =
+		producer?.column ??
+		declaredMetadata(binding.logicalTable, operand, ctx, state);
 	if (!col?.originalDbType) return undefined;
 	const type = renderColumnDbType(col, ctx.schema).trim();
 	validateDbType(type);
@@ -383,24 +395,19 @@ function comparisonType(
 	state: CompilerState,
 ): ComparisonParameterType | undefined {
 	if (operand.kind === 'aggregate') return undefined;
-	const { binding, identifier } = address(operand, ctx);
-	const output =
-		binding.outputs?.get(identifier) ??
-		binding.outputsByLogicalKey?.get(operand.column);
+	const { binding, output } = addressedOutput(operand, ctx);
 	const source = output?.source;
+	const producer = outputProducer(output);
+	const physicalContext = operandContext(operand, ctx);
 	const col =
-		source?.kind === 'modelColumn'
-			? resolveAddressedColumnMetadata(source.table, source.column, ctx, state)
-			: output === undefined && operand.range.source === 'declared'
-				? resolveAddressedColumnMetadata(
-						binding.logicalTable,
-						operand.column,
-						ctx,
-						state,
-					)
-				: undefined;
+		producer?.column ??
+		(output === undefined && operand.range.source === 'declared'
+			? declaredMetadata(binding.logicalTable, operand, physicalContext, state)
+			: undefined);
 	const declared =
-		source?.kind === 'expression' && source.declaredType !== undefined
+		producer === undefined &&
+		source?.kind === 'expression' &&
+		source.declaredType !== undefined
 			? source.declaredType
 			: col?.originalPgCatalogTypeName
 				? `pg_catalog.${quoteTypeIdentifier(col.originalPgCatalogTypeName)}`
@@ -436,7 +443,7 @@ function comparisonType(
 			return { cast: base };
 	}
 	if (isArray || col?.type === 'uuid' || builtin) return undefined;
-	const enumType = ctx.model?.enums?.get(name);
+	const enumType = (producer?.model ?? physicalContext.model)?.enums?.get(name);
 	const originalSchema = col?.originalDbTypeSchema ?? (schema || undefined);
 	if (enumType !== undefined && enumType.schema === originalSchema)
 		return undefined;

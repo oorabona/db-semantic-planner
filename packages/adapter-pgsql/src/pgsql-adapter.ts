@@ -191,6 +191,7 @@ import {
 	finalizeEnvelope,
 	fromCompiledQuery,
 	fromOutputDescriptors,
+	inheritOutputProducers,
 	outputKeyMapFor,
 	type ProjectionEnvelope,
 	type ProjectNamedFieldsExpression,
@@ -239,7 +240,8 @@ import {
 	isCatalogUuidColumn,
 	isCatalogUuidDeclaration,
 	typeRecursiveWriteSources,
-	writeSourceUuidOutputs,
+	type WriteSourceUuidProofs,
+	writeSourceUuidProofs,
 } from './write-source-types.js';
 
 // ============================================================================
@@ -1902,7 +1904,7 @@ function shadowingLocalCteNames(bundle: CompiledNqlQuery): readonly string[] {
 
 type NqlWriteSourceContext = {
 	record(name: string, fallback: boolean): void;
-	readonly deferTypes: boolean;
+	readonly recursiveNames?: BindingNameRegistry;
 };
 
 function removeShadowedNqlBindingNames(
@@ -3780,6 +3782,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			bindingNames,
 			bindingProjections,
 		);
+		let sourceNames = bindingNames;
 		if (mutation.type === 'insert_from' || mutation.type === 'upsert_from') {
 			const declared = requireDeclaredNames(deps);
 			const emittedTable = inferColumns
@@ -3791,9 +3794,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				);
 			}
 			if (mutation.sourceQuery !== undefined) {
+				if (getRelationalReadPolicy(mutation.sourceQuery) !== undefined)
+					sourceNames = writeSources?.recursiveNames ?? bindingNames;
 				writeSources?.record(
 					mutation.source,
-					!hasBindingName(bindingNames, mutation.source),
+					!hasBindingName(sourceNames, mutation.source),
 				);
 			}
 		}
@@ -3801,9 +3806,16 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			writeSources === undefined
 				? deps
 				: {
-						...deps,
+						...(sourceNames === bindingNames
+							? deps
+							: this.buildCompileDeps(
+									options,
+									model,
+									sourceNames,
+									bindingProjections,
+								)),
 						deferWriteSourceNaming: true,
-						deferWriteSourceTypes: writeSources.deferTypes,
+						deferWriteSourceTypes: writeSources.recursiveNames !== undefined,
 					};
 
 		switch (mutation.type) {
@@ -3980,14 +3992,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const bindingProjections = new Map<string, ProjectionEnvelope>();
 		const selectedSources = new Set<string>();
 		const fallbackSources = new Map<number, string>();
-		const knownSourceTypes = new Map<string, ReadonlySet<string>>();
+		const knownSourceTypes = new Map<string, WriteSourceUuidProofs>();
 		const writeSources: NqlWriteSourceContext = {
 			record(name, fallback) {
 				if (fallback) fallbackSources.set(ctes.length, name);
 				else selectedSources.add(name);
 			},
-			deferTypes:
-				bundle.cteQuery?.ctes.some(({ kind }) => kind === 'rawCte') === true,
+			...(bundle.cteQuery?.ctes.some(({ kind }) => kind === 'rawCte') && {
+				recursiveNames: new Set([...bindingNamesInOrder, ...localCteNames]),
+			}),
 		};
 
 		for (const name of bindingNamesInOrder) {
@@ -4061,11 +4074,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			const bindingBundle: CompiledNqlQuery = bundle.mutationBindings?.has(name)
 				? { mutation: bundle.mutationBindings.get(name)! }
 				: { query: queryIntent };
+			const issuedRead =
+				bindingBundle.query !== undefined &&
+				getRelationalReadPolicy(queryIntent) !== undefined;
 			const compiled = this.compileNqlBundleLeafEnvelope(
 				bindingBundle,
 				options,
 				model,
-				new Set(bindingProjections.keys()),
+				(issuedRead ? writeSources.recursiveNames : undefined) ??
+					new Set(bindingProjections.keys()),
 				bindingProjections,
 				false,
 				writeSources,
@@ -4098,25 +4115,28 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					: undefined;
 			const bindingProjection =
 				outputSchema?.declaredOutputs !== undefined
-					? fromOutputDescriptors({
-							sql: compiled.sql,
-							parameters: compiled.parameters,
-							...(compiled.ast !== undefined && { ast: compiled.ast }),
-							columns: outputSchema.columns,
-							declaredOutputs: outputSchema.declaredOutputs,
-							...(emittedBindingOutputKeys !== undefined && {
-								emittedOutputKeys: emittedBindingOutputKeys,
+					? inheritOutputProducers(
+							fromOutputDescriptors({
+								sql: compiled.sql,
+								parameters: compiled.parameters,
+								...(compiled.ast !== undefined && { ast: compiled.ast }),
+								columns: outputSchema.columns,
+								declaredOutputs: outputSchema.declaredOutputs,
+								...(emittedBindingOutputKeys !== undefined && {
+									emittedOutputKeys: emittedBindingOutputKeys,
+								}),
+								...(compiled.hydrationPlan !== undefined && {
+									hydrationPlan: compiled.hydrationPlan,
+								}),
 							}),
-							...(compiled.hydrationPlan !== undefined && {
-								hydrationPlan: compiled.hydrationPlan,
-							}),
-						})
+							compiled,
+						)
 					: compiled;
-			if (writeSources.deferTypes && bindingBundle.mutation !== undefined)
-				knownSourceTypes.set(
-					cteName,
-					writeSourceUuidOutputs(bindingProjection, model),
-				);
+			if (
+				writeSources.recursiveNames !== undefined &&
+				(issuedRead || bindingBundle.mutation !== undefined)
+			)
+				knownSourceTypes.set(cteName, writeSourceUuidProofs(bindingProjection));
 			ctes.push(
 				commonTableExpression(
 					cteName,
@@ -4213,14 +4233,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			fromCompiledQuery(filtered),
 			'the filtered NQL statement',
 		);
-		const typedAst = writeSources.deferTypes
-			? typeRecursiveWriteSources(
-					filteredAst,
-					deps,
-					knownSourceTypes,
-					filtered.parameters,
-				)
-			: filteredAst;
+		const typedAst =
+			writeSources.recursiveNames !== undefined
+				? typeRecursiveWriteSources(
+						filteredAst,
+						deps,
+						knownSourceTypes,
+						filtered.parameters,
+					)
+				: filteredAst;
 		const ast = privatelyNameWriteSources(
 			typedAst,
 			writeSourceDefinitions(
