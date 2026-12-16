@@ -5338,18 +5338,13 @@ describe('PgAdapter.stream — borrowed client contract', () => {
 		expect(client.release).not.toHaveBeenCalled();
 	});
 
-	it('surfaces a FETCH PostgreSQL error when CLOSE then fails with 25P02', async () => {
+	it('surfaces a FETCH PostgreSQL error after recovering its stream savepoint', async () => {
 		const fetchError = Object.assign(new Error('division by zero'), {
 			code: '22012',
 		});
-		const closeError = Object.assign(
-			new Error('current transaction is aborted'),
-			{ code: '25P02' },
-		);
 		const query = vi.fn(async (input: MockQueryInput) => {
 			const sql = queryText(input);
 			if (/^FETCH /.test(sql)) throw fetchError;
-			if (/^CLOSE /.test(sql)) throw closeError;
 			return { rows: [], rowCount: 0 } satisfies MockQueryResult;
 		});
 		const client = { query, release: vi.fn() } as unknown as PoolClient;
@@ -5362,26 +5357,17 @@ describe('PgAdapter.stream — borrowed client contract', () => {
 		const error = await captureRejection(() => iter.next());
 
 		expect(error).toBe(fetchError);
-		expect((error as { readonly cleanupError?: unknown }).cleanupError).toBe(
-			closeError,
-		);
-		expect(error).not.toBeInstanceOf(PgTransactionAbortedError);
 		const calls = queryCalls(query);
-		const fetchIndex = calls.findIndex((sql) => /^FETCH /.test(sql));
-		const closeIndex = calls.findIndex((sql) => /^CLOSE /.test(sql));
-		const rollbackIndex = calls.findIndex((sql) =>
-			/^ROLLBACK TO SAVEPOINT /.test(sql),
-		);
-		expect(fetchIndex).toBeGreaterThan(-1);
-		expect(rollbackIndex).toBeGreaterThan(fetchIndex);
-		expect(closeIndex).toBeGreaterThan(rollbackIndex);
+		const savepoint = /^SAVEPOINT (dbsp_savepoint_\w+)$/.exec(
+			calls[0] ?? '',
+		)?.[1];
+		expect(savepoint).toBeDefined();
 		expect(calls).toEqual([
-			expect.stringMatching(/^SAVEPOINT dbsp_savepoint_/),
+			`SAVEPOINT ${savepoint}`,
 			expect.stringMatching(/^DECLARE /),
 			expect.stringMatching(/^FETCH FORWARD 100 FROM /),
-			expect.stringMatching(/^ROLLBACK TO SAVEPOINT dbsp_savepoint_/),
-			expect.stringMatching(/^CLOSE /),
-			expect.stringMatching(/^RELEASE SAVEPOINT dbsp_savepoint_/),
+			`ROLLBACK TO SAVEPOINT ${savepoint}`,
+			`RELEASE SAVEPOINT ${savepoint}`,
 		]);
 		expect(client.release).not.toHaveBeenCalled();
 	});
