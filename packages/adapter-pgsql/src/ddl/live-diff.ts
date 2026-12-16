@@ -32,6 +32,7 @@ import { createPgAdapter, type PgAdapter } from '../pgsql-adapter.js';
 import {
 	observedPgIndexes,
 	pgIndexAddressKey,
+	pgIndexInventory,
 } from '../physical-model/automatic-indexes.js';
 import {
 	createPgPhysicalModel,
@@ -780,6 +781,7 @@ export async function comparePgDatabaseSchema(
 					const { dbCasing: _dbCasing, ...remaining } = options ?? {};
 					return remaining;
 				})();
+	const desiredIndexObservation = observedPgIndexes(desiredModel);
 	const canonicalModels = useCanonicalizer
 		? await canonicalizeLiveExpressions(
 				adapter,
@@ -799,6 +801,11 @@ export async function comparePgDatabaseSchema(
 				indexPredicateOutcomes: [],
 			};
 	const desiredForCompare = canonicalModels.desired;
+	if (desiredIndexObservation && desiredForCompare !== desiredModel) {
+		Object.assign(desiredForCompare, {
+			[pgIndexInventory]: desiredIndexObservation,
+		});
+	}
 	const dbModelForCompare = canonicalModels.database;
 	if (options?.requireExpressionCanonicalization) {
 		if (useCanonicalizer) {

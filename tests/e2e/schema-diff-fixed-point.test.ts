@@ -225,6 +225,22 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			]);
 		});
 
+		it('keeps a raw observation stable through partial index canonicalization', async () => {
+			await execute([
+				...generatePhysicalDDL(desired(childrenWithFk, false)),
+				`CREATE TABLE ${qualified('independent')} (id integer NOT NULL);`,
+				`CREATE INDEX independent_partial ON ${qualified('independent')} (id) WHERE id > 0;`,
+			]);
+			const observed = await adapter.introspect({ schema: SCHEMA });
+			expect(await indexOid(lookupName)).toBeNull();
+			expect((await changes(observed)).changes).toEqual([]);
+
+			const declaration = model([...observed.tables.values()]);
+			expect(generateMigrationSQL(await changes(declaration))).toEqual([
+				`CREATE INDEX "${lookupName}" ON ${qualified('children')} ("parent_id");`,
+			]);
+		});
+
 		it('keeps the canonical index OID for an unnamed raw declaration', async () => {
 			await execute([
 				...generatePhysicalDDL(desired(childrenWithFk, false)),
