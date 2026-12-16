@@ -35,6 +35,7 @@ import {
 	fn,
 	inSubquery,
 	like,
+	ModelIRImpl,
 	not,
 	notExists,
 	or,
@@ -49,7 +50,6 @@ import {
 	closeTestDb,
 	createExistsCorrectnessSchema,
 	dropExistsCorrectnessSchema,
-	execInSchema,
 	existsCorrectnessModel,
 	getTestAdapter,
 	getTestPool,
@@ -195,32 +195,47 @@ describe('IN rewrite with a foreign key to a non-primary key (#1484)', () => {
 			id,
 			targetId: ref('targets', { as: 'target', inverse: 'alignedScores' }),
 		},
+		compound_scores: {
+			id,
+			targetId: 'integer',
+			targetExternalId: { type: 'integer', nullable: true },
+		},
 	});
 
 	beforeAll(async () => {
-		await execInSchema(
-			SCHEMA,
-			`
-				CREATE TABLE targets (id integer PRIMARY KEY, external_id integer UNIQUE NOT NULL);
-				CREATE TABLE scores (id integer PRIMARY KEY, target_id integer NOT NULL REFERENCES targets(external_id));
-				CREATE TABLE aligned_scores (id integer PRIMARY KEY, target_id integer NOT NULL REFERENCES targets(id));
-				INSERT INTO targets VALUES (1, 2), (2, 3);
-				INSERT INTO scores VALUES (1, 2);
-				INSERT INTO aligned_scores VALUES (1, 2);
-			`,
-		);
+		await (await getTestPool()).query(`
+			CREATE TABLE ${SCHEMA}.targets (id integer PRIMARY KEY, external_id integer UNIQUE NOT NULL, UNIQUE (id, external_id));
+			CREATE TABLE ${SCHEMA}.scores (id integer PRIMARY KEY, target_id integer NOT NULL REFERENCES ${SCHEMA}.targets(external_id));
+			CREATE TABLE ${SCHEMA}.aligned_scores (id integer PRIMARY KEY, target_id integer NOT NULL REFERENCES ${SCHEMA}.targets(id));
+			CREATE TABLE ${SCHEMA}.compound_scores (
+				id integer PRIMARY KEY, target_id integer NOT NULL, target_external_id integer,
+				FOREIGN KEY (target_id, target_external_id) REFERENCES ${SCHEMA}.targets(id, external_id)
+			);
+			CREATE TABLE ${SCHEMA}.nodes (id integer PRIMARY KEY, external_id integer UNIQUE NOT NULL, parent_id integer NOT NULL REFERENCES ${SCHEMA}.nodes(id));
+			INSERT INTO ${SCHEMA}.targets VALUES (1, 2), (2, 3);
+			INSERT INTO ${SCHEMA}.scores VALUES (1, 2);
+			INSERT INTO ${SCHEMA}.aligned_scores VALUES (1, 2);
+			INSERT INTO ${SCHEMA}.compound_scores VALUES (1, 2, NULL);
+			INSERT INTO ${SCHEMA}.nodes VALUES (1, 1, 1), (2, 2, 1);
+		`);
 	});
 
 	it.each([
 		{
 			polarity: 'positive',
-			negated: false,
+			negated: undefined,
 			expected: [{ id: 2 }],
 			sql: 'SELECT targets.id FROM exists_correctness_e2e.targets WHERE targets.id = ANY (SELECT scores_subq_0.target_id FROM exists_correctness_e2e.scores AS scores_subq_0) ORDER BY targets.id ASC',
 		},
 		{
-			polarity: 'negative',
-			negated: true,
+			polarity: 'negative wrapper',
+			negated: 'wrapper',
+			expected: [{ id: 1 }],
+			sql: 'SELECT targets.id FROM exists_correctness_e2e.targets WHERE NOT (targets.id = ANY (SELECT scores_subq_0.target_id FROM exists_correctness_e2e.scores AS scores_subq_0)) ORDER BY targets.id ASC',
+		},
+		{
+			polarity: 'negative predicate',
+			negated: 'predicate',
 			expected: [{ id: 1 }],
 			sql: 'SELECT targets.id FROM exists_correctness_e2e.targets WHERE NOT (targets.id = ANY (SELECT scores_subq_0.target_id FROM exists_correctness_e2e.scores AS scores_subq_0)) ORDER BY targets.id ASC',
 		},
@@ -232,53 +247,149 @@ describe('IN rewrite with a foreign key to a non-primary key (#1484)', () => {
 				adapter: await getTestAdapter(),
 			}).withSchema(SCHEMA);
 			const filter = inSubquery('id', subquery('scores').select('targetId'));
+			const where =
+				negated === 'wrapper'
+					? not(filter)
+					: negated === 'predicate'
+						? { ...filter, not: true }
+						: filter;
 			const query = orm
 				.select('targets')
 				.columns(['id'])
-				.where(negated ? not(filter) : filter)
+				.where(where)
 				.orderBy('id');
 			await expect(query.all()).resolves.toEqual(expected);
 			expect(query.dump()).toMatchObject({ sql, params: [] });
 		},
 	);
 
-	it('keeps the existing rewrite when both columns agree with the relation', async () => {
+	it.each(['explicit key', 'primary-key fallback'] as const)(
+		'keeps the aligned rewrite with the %s',
+		async (key) => {
+			const relations = new Map(model.model.relations);
+			if (key === 'primary-key fallback') {
+				const path = 'targets.alignedScores';
+				const relation = relations.get(path);
+				if (!relation) throw new Error('Expected the aligned relation');
+				relations.set(path, { ...relation, sourceKey: undefined });
+			}
+			const orm = createOrm({
+				model: new ModelIRImpl(new Map(model.model.tables), relations),
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			const selected = subquery('aligned_scores').select('targetId');
+			const positive = orm
+				.select('targets')
+				.columns(['id'])
+				.where(inSubquery('id', selected))
+				.orderBy('id');
+			const negative = orm
+				.select('targets')
+				.columns(['id'])
+				.where(not(inSubquery('id', selected)))
+				.orderBy('id');
+			expect(positive.dump()).toMatchObject({
+				sql: 'SELECT targets.id FROM exists_correctness_e2e.targets WHERE EXISTS (SELECT 1 FROM exists_correctness_e2e.aligned_scores AS aligned_scores_exists_0 WHERE targets.id = aligned_scores_exists_0.target_id) ORDER BY targets.id ASC',
+				params: [],
+			});
+			expect(negative.dump()).toMatchObject({
+				sql: 'SELECT targets.id FROM exists_correctness_e2e.targets WHERE NOT (EXISTS (SELECT 1 FROM exists_correctness_e2e.aligned_scores AS aligned_scores_exists_0 WHERE targets.id = aligned_scores_exists_0.target_id)) ORDER BY targets.id ASC',
+				params: [],
+			});
+			await expect(positive.all()).resolves.toEqual([{ id: 2 }]);
+			await expect(negative.all()).resolves.toEqual([{ id: 1 }]);
+
+			const explicitlyNonPrimary = orm
+				.select('targets')
+				.columns(['id'])
+				.where(inSubquery('externalId', subquery('scores').select('targetId')))
+				.orderBy('id');
+			expect(explicitlyNonPrimary.dump()).toMatchObject({
+				sql: 'SELECT targets.id FROM exists_correctness_e2e.targets WHERE targets.external_id = ANY (SELECT scores_subq_0.target_id FROM exists_correctness_e2e.scores AS scores_subq_0) ORDER BY targets.id ASC',
+				params: [],
+			});
+			await expect(explicitlyNonPrimary.all()).resolves.toEqual([{ id: 1 }]);
+		},
+	);
+
+	it('keeps a single-column IN when the relation uses a compound key', async () => {
+		const relations = new Map(model.model.relations);
+		const aligned = relations.get('targets.alignedScores');
+		if (!aligned) throw new Error('Expected the aligned relation');
+		relations.set('targets.compoundScores', {
+			...aligned,
+			name: 'compoundScores',
+			target: 'compound_scores',
+			sourceKey: ['id', 'externalId'],
+			foreignKey: ['targetId', 'targetExternalId'],
+		});
 		const orm = createOrm({
-			schema: model,
+			model: new ModelIRImpl(new Map(model.model.tables), relations),
 			adapter: await getTestAdapter(),
 		}).withSchema(SCHEMA);
-		const selected = subquery('aligned_scores').select('targetId');
-		const positive = orm
-			.select('targets')
-			.columns(['id'])
-			.where(inSubquery('id', selected))
-			.orderBy('id');
-		const negative = orm
-			.select('targets')
-			.columns(['id'])
-			.where(not(inSubquery('id', selected)))
-			.orderBy('id');
+		const read = () => orm.select('targets').columns(['id']).orderBy('id');
+		const filter = inSubquery(
+			'id',
+			subquery('compound_scores').select('targetId'),
+		);
+		const positive = read().where(filter);
+		const negative = read().where({ ...filter, not: true });
 		expect(positive.dump()).toMatchObject({
-			sql: 'SELECT targets.id FROM exists_correctness_e2e.targets WHERE EXISTS (SELECT 1 FROM exists_correctness_e2e.aligned_scores AS aligned_scores_exists_0 WHERE targets.id = aligned_scores_exists_0.target_id) ORDER BY targets.id ASC',
+			sql: 'SELECT targets.id FROM exists_correctness_e2e.targets WHERE targets.id = ANY (SELECT compound_scores_subq_0.target_id FROM exists_correctness_e2e.compound_scores AS compound_scores_subq_0) ORDER BY targets.id ASC',
 			params: [],
 		});
 		expect(negative.dump()).toMatchObject({
-			sql: 'SELECT targets.id FROM exists_correctness_e2e.targets WHERE NOT (EXISTS (SELECT 1 FROM exists_correctness_e2e.aligned_scores AS aligned_scores_exists_0 WHERE targets.id = aligned_scores_exists_0.target_id)) ORDER BY targets.id ASC',
+			sql: 'SELECT targets.id FROM exists_correctness_e2e.targets WHERE NOT (targets.id = ANY (SELECT compound_scores_subq_0.target_id FROM exists_correctness_e2e.compound_scores AS compound_scores_subq_0)) ORDER BY targets.id ASC',
 			params: [],
 		});
 		await expect(positive.all()).resolves.toEqual([{ id: 2 }]);
 		await expect(negative.all()).resolves.toEqual([{ id: 1 }]);
+	});
 
-		const explicitlyNonPrimary = orm
-			.select('targets')
-			.columns(['id'])
-			.where(inSubquery('externalId', subquery('scores').select('targetId')))
-			.orderBy('id');
-		expect(explicitlyNonPrimary.dump()).toMatchObject({
-			sql: 'SELECT targets.id FROM exists_correctness_e2e.targets WHERE targets.external_id = ANY (SELECT scores_subq_0.target_id FROM exists_correctness_e2e.scores AS scores_subq_0) ORDER BY targets.id ASC',
-			params: [],
-		});
-		await expect(explicitlyNonPrimary.all()).resolves.toEqual([{ id: 1 }]);
+	it('keeps both predicates when a candidate ancestor would reverse the key pair', async () => {
+		const generated = schema({
+			nodes: {
+				id,
+				externalId: { type: 'integer', unique: true },
+				parentId: ref('nodes', {
+					roles: { parent: 'parent', children: 'children' },
+				}),
+			},
+		}).model;
+		const children = generated.getRelation('nodes.children');
+		const ancestors = generated.getRelation('nodes.ancestors');
+		if (!children || !ancestors)
+			throw new Error('Expected self-reference relations');
+		const childrenByExternal = {
+			...children,
+			name: 'childrenByExternal',
+			sourceKey: ['externalId'],
+		};
+		const adapter = await getTestAdapter();
+		for (const relations of [
+			new Map([['nodes.ancestors', ancestors]]),
+			new Map([
+				['nodes.childrenByExternal', childrenByExternal],
+				['nodes.ancestors', ancestors],
+			]),
+		]) {
+			const model = new ModelIRImpl(new Map(generated.tables), relations);
+			const orm = createOrm({ model, adapter }).withSchema(SCHEMA);
+			const read = () => orm.select('nodes').columns(['id']).orderBy('id');
+			const filter = inSubquery('id', subquery('nodes').select('parentId'));
+			const positive = read().where(filter);
+			const negative = read().where({ ...filter, not: true });
+			await expect(positive.all()).resolves.toEqual([{ id: 1 }]);
+			await expect(negative.all()).resolves.toEqual([{ id: 2 }]);
+			expect(positive.dump()).toMatchObject({
+				sql: 'SELECT nodes.id FROM exists_correctness_e2e.nodes WHERE nodes.id = ANY (SELECT nodes_subq_0.parent_id FROM exists_correctness_e2e.nodes AS nodes_subq_0) ORDER BY nodes.id ASC',
+				params: [],
+			});
+			expect(negative.dump()).toMatchObject({
+				sql: 'SELECT nodes.id FROM exists_correctness_e2e.nodes WHERE NOT (nodes.id = ANY (SELECT nodes_subq_0.parent_id FROM exists_correctness_e2e.nodes AS nodes_subq_0)) ORDER BY nodes.id ASC',
+				params: [],
+			});
+		}
 	});
 });
 
