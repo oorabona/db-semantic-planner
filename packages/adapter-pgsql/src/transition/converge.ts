@@ -266,7 +266,7 @@ async function refuseForLiveReservations(
 		...(busyRunIds.length === 0
 			? []
 			: [
-					`${runList(busyRunIds)} ${busyRunIds.length === 1 ? 'is' : 'are'} still executing; call migratePgInternal again after ${busyRunIds.length === 1 ? 'it finishes' : 'they finish'}`,
+					`${runList(busyRunIds)} ${busyRunIds.length === 1 ? 'is' : 'are'} still executing; retry the same migration after ${busyRunIds.length === 1 ? 'it finishes' : 'they finish'}`,
 				]),
 		...(recoverableRunIds.length === 0
 			? []

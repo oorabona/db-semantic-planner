@@ -16,6 +16,7 @@ import type {
 	executeGeneratorPlan,
 	GeneratorExecutionResult,
 } from './generator-execution.js';
+import { migratePg } from './public-api.js';
 
 const mocks = vi.hoisted(() => {
 	const introspect = vi.fn<(...args: unknown[]) => Promise<unknown>>(
@@ -2740,15 +2741,20 @@ describe('migratePgInternal refusal boundary', () => {
 		]);
 		mocks.runIds.mockResolvedValue(new Map([['execution:open', ['run:held']]]));
 
+		const physical = physicalModel.createPgPhysicalModel({
+			mode: 'logical',
+			schema: 'public',
+			model: emptyModel(),
+		});
 		await expect(
-			migratePgInternal(poolFor(testClient), emptyModel()),
+			migratePg(poolFor(testClient), { physical }),
 		).rejects.toMatchObject({
 			refusal: 'busy',
 			runIds: [],
 			executionIds: [],
 			busyRunIds: ['run:held'],
 			detail:
-				'converge found live ledger reservations; run run:held is still executing; call migratePgInternal again after it finishes',
+				'converge found live ledger reservations; run run:held is still executing; retry the same migration after it finishes',
 		});
 		expect(mocks.compare).not.toHaveBeenCalled();
 		expect(mocks.execute).not.toHaveBeenCalled();
@@ -2838,7 +2844,7 @@ describe('migratePgInternal refusal boundary', () => {
 			busyRunIds: ['run:held'],
 			executionIds: ['execution:unmapped'],
 			detail:
-				'converge found live ledger reservations; run run:held is still executing; call migratePgInternal again after it finishes; reconcile run run:free: call reconcilePgTransitionRun(pool, runId) or run `dbsp reconcile --db <database> <run-id>` once per run; no journal run is recorded for execution execution:unmapped; the ledger owner must resolve it',
+				'converge found live ledger reservations; run run:held is still executing; retry the same migration after it finishes; reconcile run run:free: call reconcilePgTransitionRun(pool, runId) or run `dbsp reconcile --db <database> <run-id>` once per run; no journal run is recorded for execution execution:unmapped; the ledger owner must resolve it',
 		});
 		expect(probes).toBe(2);
 		expect(

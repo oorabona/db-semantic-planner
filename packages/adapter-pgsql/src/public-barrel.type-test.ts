@@ -1,14 +1,45 @@
 // These execution primitives are deliberately reachable only through the
 // internal subpath (or the admitted-operation façade), never the public API.
 import type {
+	MigratePgOptions,
 	PgCompileOnlyAdapterOptions,
+	PgMigrateApplicationStep,
+	PgMigrateAssertStep,
+	PgMigrateCheckLedgerMaintenance,
+	PgMigrateCheckResult,
+	PgMigrateInitializationFailure,
+	PgMigrateLedgerMaintenance,
+	PgMigrateOnceStep,
+	PgMigratePlannedStep,
 	PgMigrateProgram,
+	PgMigrateRefusal,
 	PgMigrateRefusalChange,
+	PgMigrateResult,
 } from '@dbsp/adapter-pgsql';
 import {
+	type MigratePgInternalBaseOptions,
+	type MigratePgInternalCheckOptions,
 	type MigratePgInternalOptions,
 	migratePgInternal,
 } from '@dbsp/adapter-pgsql/internal';
+
+export type PublishedMigrationTypes = {
+	readonly options: MigratePgOptions;
+	readonly program: PgMigrateProgram;
+	readonly apply: PgMigrateResult;
+	readonly check: PgMigrateCheckResult;
+	readonly applyMaintenance: PgMigrateLedgerMaintenance;
+	readonly checkMaintenance: PgMigrateCheckLedgerMaintenance;
+	readonly initializationFailure: PgMigrateInitializationFailure;
+	readonly plannedStep: PgMigratePlannedStep;
+	readonly applicationStep: PgMigrateApplicationStep;
+	readonly assertStep: PgMigrateAssertStep;
+	readonly onceStep: PgMigrateOnceStep;
+	readonly refusal: PgMigrateRefusal;
+	readonly refusalChange: PgMigrateRefusalChange;
+	readonly internalBaseOptions: MigratePgInternalBaseOptions;
+	readonly internalCheckOptions: MigratePgInternalCheckOptions;
+};
 
 // biome-ignore format: the expected error must stay on the line after the directive
 // @ts-expect-error The old public base options were replaced by MigratePgOptions.

@@ -1,7 +1,6 @@
 import { ModelIRImpl } from '@dbsp/core';
 import type { Pool } from 'pg';
 import { describe, expect, expectTypeOf, it, vi } from 'vitest';
-import * as physicalModel from '../physical-model/index.js';
 import {
 	createPgPhysicalModel,
 	type PgPhysicalModel,
@@ -106,6 +105,10 @@ describe('public migratePg', () => {
 	it('infers apply and check from the options that establish a mode', () => {
 		const apply = (pool: Pool, program: PgMigrateProgram) =>
 			migratePg(pool, program);
+		const undefinedOptions = (pool: Pool, program: PgMigrateProgram) =>
+			migratePg(pool, program, undefined);
+		const explicitApply = (pool: Pool, program: PgMigrateProgram) =>
+			migratePg(pool, program, { mode: 'apply' });
 		const maybeApply = (
 			pool: Pool,
 			program: PgMigrateProgram,
@@ -120,6 +123,12 @@ describe('public migratePg', () => {
 		const reflected = (pool: Pool, program: PgMigrateProgram) =>
 			migratePg.apply(undefined, [pool, program, { mode: 'check' }]);
 		expectTypeOf(apply).returns.toEqualTypeOf<Promise<PgMigrateResult>>();
+		expectTypeOf(undefinedOptions).returns.toEqualTypeOf<
+			Promise<PgMigrateResult>
+		>();
+		expectTypeOf(explicitApply).returns.toEqualTypeOf<
+			Promise<PgMigrateResult>
+		>();
 		expectTypeOf(maybeApply).returns.toEqualTypeOf<Promise<PgMigrateResult>>();
 		expectTypeOf(check).returns.toEqualTypeOf<Promise<PgMigrateCheckResult>>();
 		expectTypeOf(bound).returns.returns.toEqualTypeOf<
@@ -150,21 +159,15 @@ describe('public migratePg', () => {
 		}
 	});
 
-	it('uses a coherent physical snapshot without recreating its catalog names', async () => {
+	it('accepts a factory model and a coherent physical copy', async () => {
 		const physical = physicalWithUsers();
-		const factory = vi.spyOn(physicalModel, 'createPgPhysicalModel');
-		try {
-			for (const snapshot of [physical, { ...physical }]) {
-				const fail = new Error('test pool reached after snapshot consumption');
-				const connect = vi.fn().mockRejectedValue(fail);
-				await expect(
-					migratePg({ connect } as unknown as Pool, { physical: snapshot }),
-				).rejects.toBe(fail);
-				expect(connect).toHaveBeenCalledTimes(1);
-			}
-			expect(factory).not.toHaveBeenCalled();
-		} finally {
-			factory.mockRestore();
+		for (const snapshot of [physical, { ...physical }]) {
+			const fail = new Error('test pool reached after snapshot consumption');
+			const connect = vi.fn().mockRejectedValue(fail);
+			await expect(
+				migratePg({ connect } as unknown as Pool, { physical: snapshot }),
+			).rejects.toBe(fail);
+			expect(connect).toHaveBeenCalledTimes(1);
 		}
 	});
 
@@ -185,6 +188,10 @@ describe('public migratePg', () => {
 			{ ...original, schema: retargeted.schema },
 			{ ...original, model: retargeted.model },
 			{ ...original, inventory: retargeted.inventory },
+			{ ...original, mode: 'logical' },
+			{ ...original, fkAutoIndex: false },
+			{ ...original, automaticIndexes: retargeted.automaticIndexes },
+			{ ...original, claims: retargeted.claims },
 			{ schema },
 		]) {
 			await expectInvalidOptionsBeforeConnection(poolThatMustNotConnect(), {
@@ -290,16 +297,23 @@ describe('public migratePg', () => {
 			[{ schema: 'public' }, '"schema"'],
 			[{ dbCasing: 'preserve' }, '"dbCasing"'],
 			[{ mode: 'check' }, '"mode"'],
-			[Object.defineProperty({}, 'hidden', { value: undefined }), '"hidden"'],
 			[{ [Symbol('program')]: true }, '"Symbol(program)"'],
 		] as const) {
 			await expectInvalidOptionsBeforeConnection(
 				poolThatMustNotConnect(),
-				program,
+				{ physical: physicalWithUsers(), ...program },
 				undefined,
 				`migration refuses unknown program key ${refused}${tail}`,
 			);
 		}
+		await expectInvalidOptionsBeforeConnection(
+			poolThatMustNotConnect(),
+			Object.defineProperty({ physical: physicalWithUsers() }, 'hidden', {
+				value: undefined,
+			}),
+			undefined,
+			`migration refuses unknown program key "hidden"${tail}`,
+		);
 	});
 
 	it('refuses a typed shared const or spread that carries an extra key', async () => {
@@ -324,13 +338,22 @@ describe('public migratePg', () => {
 		]);
 		const mode = vi.fn(() => 'check' as const);
 		const run = Object.defineProperty(
-			Object.create(Object.defineProperty({}, 'schema', { get: schema })),
+			Object.create(
+				Object.defineProperty({}, 'schema', { get: schema, enumerable: true }),
+			),
 			'mode',
 			{ get: mode },
 		);
-		const program = Object.defineProperty({ physical }, 'steps', {
-			get: steps,
-		});
+		const program = Object.defineProperty(
+			{
+				__proto__: { label: 'ignored' },
+				physical,
+			},
+			'steps',
+			{
+				get: steps,
+			},
+		);
 		const error = new Error('test pool reached');
 		const connect = vi.fn().mockRejectedValue(error);
 		await expect(
@@ -398,6 +421,22 @@ describe('public migratePg', () => {
 		expect(pool.connect).not.toHaveBeenCalled();
 	});
 
+	it('rejects with the original error if a program getter throws', async () => {
+		const pool = poolThatMustNotConnect();
+		const sentinel = new Error('could not read migration steps');
+		const program = Object.defineProperty(
+			{ physical: physicalWithUsers() },
+			'steps',
+			{
+				get() {
+					throw sentinel;
+				},
+			},
+		);
+		await expect(migratePg(pool, program)).rejects.toBe(sentinel);
+		expect(pool.connect).not.toHaveBeenCalled();
+	});
+
 	it.each([
 		['a null entry', [null]],
 		[
@@ -456,6 +495,16 @@ describe('public migratePg', () => {
 			undefined,
 			'converge steps are invalid',
 		);
+		const invalidOwner = { checks: 'invalid' };
+		for (const invalid of [
+			{ ...step, owns: invalidOwner },
+			Object.assign(Object.create({ owns: invalidOwner }), step),
+		]) {
+			await expectInvalidOptionsBeforeConnection(poolThatMustNotConnect(), {
+				physical: physicalWithUsers(),
+				steps: [invalid],
+			});
+		}
 		const onceWithOwner = Object.assign(
 			Object.create({
 				owns: { checks: [{ table: 'users', name: 'users_id_positive' }] },

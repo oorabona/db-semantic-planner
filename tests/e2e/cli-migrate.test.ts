@@ -18,6 +18,7 @@ function readOnlyDatabaseUrl(databaseUrl: string): string {
 
 function schemaSource(includeExtraIndex = false): string {
 	return `import { ModelIRImpl, schema } from '@dbsp/core';
+export const dbCasing = 'snake_case';
 const base = schema({});
 const parent = {
   name: 'cli_migrate_parent',
@@ -25,13 +26,13 @@ const parent = {
   primaryKey: 'id', foreignKeys: [], indexes: ${includeExtraIndex ? "[{ name: 'cli_migrate_parent_extra_index', columns: ['id'] }]" : '[]'},
 };
 const child = {
-  name: 'cli_migrate_child',
+  name: 'cliMigrateChild',
   columns: [{ name: 'id', type: 'integer', nullable: false }, { name: 'parent_id', type: 'integer', nullable: false }],
   primaryKey: 'id',
   foreignKeys: [{ columns: ['parent_id'], references: { table: 'cli_migrate_parent', columns: ['id'] } }],
   indexes: [{ name: 'cli_migrate_child_parent_id_index', columns: ['parent_id'] }],
 };
-export default { ...base, model: new ModelIRImpl(new Map([['cli_migrate_parent', parent], ['cli_migrate_child', child]]), new Map(), new Map()) };
+export default { ...base, model: new ModelIRImpl(new Map([['cli_migrate_parent', parent], ['cliMigrateChild', child]]), new Map(), new Map()) };
 `;
 }
 

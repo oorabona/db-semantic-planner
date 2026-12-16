@@ -18,7 +18,7 @@ guide carries the rule. Still in force: every step is transactional, converge ru
 journaled, and CHECK constraints on existing tables stay refused.
 
 ADR 0009 establishes the physical model as the schema and naming authority. The current call is
-`migratePg(pool, { physical, ...program }, options)`. See the [startup migration guide](https://oorabona.github.io/db-semantic-planner/guide/migrate).
+`migratePg(pool, program, options)`. See the [startup migration guide](https://oorabona.github.io/db-semantic-planner/guide/migrate).
 
 ## Context
 

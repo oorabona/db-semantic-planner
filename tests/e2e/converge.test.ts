@@ -18,6 +18,7 @@ import {
 	readPgLedgerAddressChain,
 	reconcilePgTransitionRun,
 	releasePgManagedAddress,
+	withPgTransitionRunLock,
 } from '@dbsp/adapter-pgsql';
 import {
 	appendPgLedgerClaim,
@@ -705,6 +706,13 @@ describe('PostgreSQL schema migration', () => {
 	});
 
 	it('applies a migration program with a cased model, an external index, and a once step (#1432)', async () => {
+		const publicPackage = await import('@dbsp/adapter-pgsql');
+		const internalPackage = await import('@dbsp/adapter-pgsql/internal');
+		expect(publicPackage).not.toHaveProperty('convergePg');
+		expect(internalPackage).not.toHaveProperty('convergePg');
+		expect(publicPackage.PgMigrateRefusalError).toBe(
+			internalPackage.PgMigrateRefusalError,
+		);
 		const pool = await getTestPool();
 		const target = `${schema}_migrate_program`;
 		await createSchema(target);
@@ -727,8 +735,11 @@ describe('PostgreSQL schema migration', () => {
 					dbCasing: 'snake_case',
 				});
 			const apply = vi.fn(async (tx: PgApplicationStepTx) => {
+				const current = await tx.query('SELECT current_schema() AS schema');
+				expect(current.rows).toEqual([{ schema: target }]);
 				await tx.query('CREATE INDEX external_item ON item_records (id)');
 			});
+			const inheritedSchema = vi.fn(() => 'public');
 			const program = {
 				physical: desired([items]),
 				externalIndexes: [{ table: 'itemRecords', name: 'external_item' }],
@@ -742,17 +753,26 @@ describe('PostgreSQL schema migration', () => {
 					},
 				] as const,
 			};
+			Object.setPrototypeOf(
+				program,
+				Object.defineProperty({}, 'schema', {
+					get: inheritedSchema,
+					enumerable: true,
+				}),
+			);
 			for (const initialize of ['pristine', 'adopt-existing'] as const) {
 				await expect(
 					migratePg(pool, program, { mode: 'check', initialize }),
 				).rejects.toMatchObject({
 					refusal: 'ledger-absent',
 				});
+				expect(await ledgerRowCounts(pool, target)).toEqual(new Map());
 			}
 			await expect(
 				migratePg(pool, program, { initialize: 'pristine' }),
 			).resolves.toMatchObject({ kind: 'applied' });
 			expect(apply).toHaveBeenCalledOnce();
+			expect(inheritedSchema).not.toHaveBeenCalled();
 			const catalogue = () =>
 				pool.query(
 					`SELECT c.relname, c.oid::text AS oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -796,16 +816,32 @@ describe('PostgreSQL schema migration', () => {
 			const relay = (options: Pick<MigratePgOptions, 'initialize'>) =>
 				migratePg(pool, expanded, options);
 			const check = { mode: 'check', initialize: 'never' } as const;
-			await expect(relay(check)).resolves.toMatchObject({
-				kind: 'would-apply',
-			});
+			const inheritedCheck = new (class {
+				get mode() {
+					return 'check' as const;
+				}
+			})();
+			const hiddenCheck = Object.defineProperty(
+				{ mode: 'check' as const },
+				'mode',
+				{
+					enumerable: false,
+				},
+			);
 			const addition = () =>
 				pool.query('SELECT to_regclass($1)::text AS relation', [
 					`${target}.another_item`,
 				]);
-			await expect(addition()).resolves.toMatchObject({
-				rows: [{ relation: null }],
-			});
+			for (const result of [
+				() => relay(check),
+				() => migratePg(pool, expanded, inheritedCheck),
+				() => migratePg(pool, expanded, hiddenCheck),
+			]) {
+				await expect(result()).resolves.toMatchObject({ kind: 'would-apply' });
+				await expect(addition()).resolves.toMatchObject({
+					rows: [{ relation: null }],
+				});
+			}
 			await expect(migratePg(pool, expanded, undefined)).resolves.toMatchObject(
 				{ kind: 'applied' },
 			);
@@ -844,10 +880,12 @@ describe('PostgreSQL schema migration', () => {
 				{ physical: desired(widget) },
 				{ initialize: 'pristine' },
 			);
-			await pool.query(`CREATE INDEX external_item ON "${target}".widget (id)`);
+			await pool.query(
+				`CREATE INDEX "ExternalItem" ON "${target}".widget (id)`,
+			);
 			const externalOid = () =>
 				pool.query('SELECT to_regclass($1)::oid::text AS oid', [
-					`${target}.external_item`,
+					`${target}."ExternalItem"`,
 				]);
 			const before = (await externalOid()).rows;
 			expect(before[0]?.oid).not.toBeNull();
@@ -855,7 +893,7 @@ describe('PostgreSQL schema migration', () => {
 				.fn()
 				.mockReturnValueOnce('widget')
 				.mockReturnValue('differentWidget');
-			const indexName = vi.fn(() => 'external_item');
+			const indexName = vi.fn(() => 'ExternalItem');
 			const externalIndex = new (class {
 				get table() {
 					return tableName();
@@ -1213,7 +1251,7 @@ describe('PostgreSQL schema migration', () => {
 						requireAdoptionController: recovery.requireAdoptionController,
 						externalIndexes: recovery.externalIndexes,
 					},
-					{ mode: 'check' },
+					{ mode: 'check', initialize: 'never' },
 				);
 				expect(recoveryCheck).toMatchObject({
 					kind: 'would-apply',
@@ -1221,11 +1259,15 @@ describe('PostgreSQL schema migration', () => {
 				});
 				expect(recoveryCheck).not.toHaveProperty('ledgerMaintenance');
 				await expect(
-					migratePg(pool, {
-						physical: old,
-						requireAdoptionController: recovery.requireAdoptionController,
-						externalIndexes: recovery.externalIndexes,
-					}),
+					migratePg(
+						pool,
+						{
+							physical: old,
+							requireAdoptionController: recovery.requireAdoptionController,
+							externalIndexes: recovery.externalIndexes,
+						},
+						{ initialize: 'never' },
+					),
 				).resolves.toStrictEqual({
 					kind: 'applied',
 					applied: ['adopt_table'],
@@ -7016,9 +7058,21 @@ describe('PostgreSQL schema migration', () => {
 			[reservation],
 		);
 
+		const physical = createPgPhysicalModel({
+			mode: 'logical',
+			model: model([]),
+			schema,
+		});
 		await expect(
-			migratePgInternal(pool, model([]), { schema }),
-		).rejects.toMatchObject({
+			withPgTransitionRunLock(pool, runId, async () => {
+				await expect(migratePg(pool, { physical })).rejects.toMatchObject({
+					refusal: 'busy',
+					busyRunIds: [runId],
+					detail: `converge found live ledger reservations; run ${runId} is still executing; retry the same migration after it finishes`,
+				});
+			}),
+		).resolves.toMatchObject({ kind: 'acquired' });
+		await expect(migratePg(pool, { physical })).rejects.toMatchObject({
 			refusal: 'recovery-required',
 			runIds: [runId],
 		});
@@ -7026,9 +7080,7 @@ describe('PostgreSQL schema migration', () => {
 			kind: 'completed',
 			runId,
 		});
-		await expect(
-			migratePgInternal(pool, model([]), { schema }),
-		).resolves.toEqual({
+		await expect(migratePg(pool, { physical })).resolves.toEqual({
 			kind: 'no-drift',
 			applied: [],
 		});
@@ -15049,9 +15101,8 @@ describe('PostgreSQL schema migration', () => {
 				{
 					...parentTable([
 						{
-							name: 'parent_extra_index',
-							columns: ['extra'],
-							where: 'extra IS NOT NULL',
+							name: 'parent_code_index',
+							columns: ['code'],
 						},
 					]),
 					columns: [...parentTable().columns, intColumn('extra', true)],
@@ -15062,13 +15113,17 @@ describe('PostgreSQL schema migration', () => {
 				model: desired,
 				schema: target,
 			});
-			for (const options of [{}, { existingTableIndexes: 'refuse' as const }])
+			for (const options of [{}, { existingTableIndexes: 'refuse' as const }]) {
 				await expect(
 					migratePg(pool, { physical, ...options }),
 				).rejects.toMatchObject({
 					refusal: 'unsupported-change',
 					detail: 'converge refuses change create_index',
 				});
+				await expect(
+					liveIndexOid(target, 'parent_code_index'),
+				).resolves.toBeNull();
+			}
 			expect(
 				(
 					await pool.query(
@@ -16764,11 +16819,17 @@ describe('PostgreSQL schema migration', () => {
 			];
 			const target = await managedTables(tables);
 			const pool = await getTestPool();
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				model: model(tables),
+				schema: target,
+			});
 			const before = await liveIndexOid(target, 'parent_code_index');
 			const chainBefore = await indexEvents(target, 'parent_code_index');
 			await invalidate(target, 'parent_code_index');
-			const error = await refusalOf(
-				migratePgInternal(pool, model(tables), { schema: target }),
+			const error = await refusalOf(migratePg(pool, { physical }));
+			expect(error.detail).toBe(
+				invalidIndexDetail(target, 'parent', 'parent_code_index'),
 			);
 			const statement = /run (DROP INDEX "[^"]+"\."[^"]+")/.exec(
 				String(error.detail),
@@ -16776,9 +16837,9 @@ describe('PostgreSQL schema migration', () => {
 			expect(statement).toBe(`DROP INDEX "${target}"."parent_code_index"`);
 			await pool.query(statement!);
 			await expect(
-				migratePgInternal(pool, model(tables), {
-					schema: target,
-					...buildOption,
+				migratePg(pool, {
+					physical,
+					existingTableIndexes: 'build-in-transaction',
 				}),
 			).resolves.toEqual({ kind: 'applied', applied: ['create_index'] });
 			const after = await liveIndexOid(target, 'parent_code_index');
@@ -16791,10 +16852,7 @@ describe('PostgreSQL schema migration', () => {
 				catalogue_identity: { value: { oid: after } },
 			});
 			await expect(
-				migratePgInternal(pool, model(tables), {
-					schema: target,
-					mode: 'check',
-				}),
+				migratePg(pool, { physical }, { mode: 'check' }),
 			).resolves.toEqual({ kind: 'no-drift' });
 		});
 

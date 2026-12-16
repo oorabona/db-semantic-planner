@@ -112,22 +112,22 @@ describe('dbsp migrate outcomes', () => {
 	);
 
 	it.each([
-		'invalid-options',
-		'unsupported-change',
-		'unmanaged-object',
-		'unmanaged-parent',
-		'concurrent-drift',
-		'ledger-absent',
-		'incompatible-ledger',
-		'unsupported-server',
-		'busy',
-		'recovery-required',
-		'database-read-only',
-		'execution-refused',
-		'adoption-refused',
-	] satisfies readonly PgMigrateRefusal[])(
+		['invalid-options', 70],
+		['unsupported-change', 74],
+		['unmanaged-object', 75],
+		['unmanaged-parent', 76],
+		['concurrent-drift', 77],
+		['ledger-absent', 71],
+		['incompatible-ledger', 72],
+		['unsupported-server', 73],
+		['busy', 21],
+		['recovery-required', 64],
+		['database-read-only', 34],
+		['execution-refused', 78],
+		['adoption-refused', 62],
+	] as const satisfies readonly (readonly [PgMigrateRefusal, number])[])(
 		'%s refusal maps exhaustively',
-		async (refusal) => {
+		async (refusal, exitCode) => {
 			const error = new PgMigrateRefusalError(
 				refusal,
 				[{ kind: 'create_index', table: 'accounts', details: 'unsafe' }],
@@ -141,7 +141,7 @@ describe('dbsp migrate outcomes', () => {
 				{ migrate: vi.fn().mockRejectedValue(error) },
 			);
 			expect(value.outcome).toBe(refusal);
-			expect(value.exitCode).toBe(exitCodeForMigrateOutcome(refusal));
+			expect(value.exitCode).toBe(exitCode);
 			expect(value.changes).toHaveLength(1);
 			expect(value.runIds).toEqual(['run:one']);
 		},
