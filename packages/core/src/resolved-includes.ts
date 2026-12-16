@@ -35,6 +35,7 @@ import {
 	refuseTypedFunctionOriginRef,
 } from './dx/coerce.js';
 import { relationJoinHops } from './dx/relation-join-path.js';
+import { RAW_SUBQUERY_WHERE } from './dx/symbols.js';
 import { isBoundPayload } from './intent-payload.js';
 import { containsOriginRefs } from './path-ref-scan.js';
 import {
@@ -983,13 +984,17 @@ export function resolveReportIncludes(
 			...(nested && { rootScopeReserved: true }),
 		},
 	);
-	// Expression bodies arrive with an authored WHERE. The root builder may
-	// have already prepended its default filter before planning.
-	const rootFilterIntent = nested
-		? undefined
-		: getDefaultFilter(options.defaultFilters, rootRange.table);
+	// Raw subquery builders issue their conditions before default filtering.
+	// Other intents may reuse an already filtered plan.
+	const authoredWhere =
+		nested !== undefined &&
+		issuedValueMark(intent, RAW_SUBQUERY_WHERE) === true;
+	const rootFilterIntent = getDefaultFilter(
+		options.defaultFilters,
+		rootRange.table,
+	);
 	const alreadyApplied =
-		rootFilterIntent !== undefined &&
+		!authoredWhere &&
 		(intent.where === rootFilterIntent ||
 			(intent.where?.kind === 'and' &&
 				intent.where.conditions[0] === rootFilterIntent));

@@ -119,17 +119,17 @@ describe('default filters on physical read scans', () => {
 				INSERT INTO default_filter_scans_e2e.scores VALUES (1, 1);
 			`);
 			const id = { type: 'integer', primaryKey: true } as const;
+			const tables = {
+				targets: { id, score: 'integer' },
+				scores: { id, score: 'integer' },
+			} as const;
 			const shared = eq('score', fn('round', fn('random')));
+			const adapter = createPgAdapter(client, { borrowedClient: true });
 			const orm = createOrm({
-				schema: schema(
-					{
-						targets: { id, score: 'integer' },
-						scores: { id, score: 'integer' },
-					},
-					undefined,
-					{ defaultFilters: { scores: shared } },
-				),
-				adapter: createPgAdapter(client, { borrowedClient: true }),
+				schema: schema(tables, undefined, {
+					defaultFilters: { scores: shared },
+				}),
+				adapter,
 			}).withSchema(SCHEMA);
 			const read = () => orm.select('targets').columns(['id']);
 			const scores = () => orm.select('scores').columns(['score']);
@@ -161,23 +161,80 @@ describe('default filters on physical read scans', () => {
 				params: [1],
 			});
 
+			const planned = new SubqueryExpression(scores().plan().intent!);
+			const reused = orm.select('targets').columns([planned.asExpr('value')]);
+			await client.query('SELECT setseed(0.42)');
+			await expect(reused.all()).resolves.toEqual([{ value: 1 }]);
+			expect(reused.dump()).toMatchObject({
+				sql: 'SELECT (SELECT scores.score FROM default_filter_scans_e2e.scores WHERE scores.score = round(random())) AS value FROM default_filter_scans_e2e.targets',
+				params: [],
+			});
+
+			const unissued = read().where(
+				eq('score', subquery('scores').select('score').where(shared)),
+			);
+			await client.query('SELECT setseed(0.42)');
+			await expect(unissued.all()).resolves.toEqual([]);
+			expect(unissued.dump()).toMatchObject({
+				sql: 'SELECT targets.id FROM default_filter_scans_e2e.targets WHERE targets.score = (SELECT scores.score FROM default_filter_scans_e2e.scores WHERE scores.score = round(random()) AND scores.score = round(random()))',
+				params: [],
+			});
+
 			const optedOut = orm
 				.withoutDefaultFilters()
 				.select('scores')
 				.columns(['score'])
 				.where(shared);
+			const rootWithWhere = orm.select('scores').columns(['id']).where(shared);
+			expect(rootWithWhere.dump()).toMatchObject({
+				sql: 'SELECT scores.id FROM default_filter_scans_e2e.scores WHERE scores.score = round(random()) AND scores.score = round(random())',
+				params: [],
+			});
+			await client.query('SELECT setseed(0.42)');
+			await expect(rootWithWhere.all()).resolves.toEqual([]);
+
+			const bound = gt('score', 0);
+			const boundOrm = createOrm({
+				schema: schema(tables, undefined, {
+					defaultFilters: { scores: bound },
+				}),
+				adapter,
+			}).withSchema(SCHEMA);
+			for (const [where, sql, params] of [
+				[
+					and(eq('id', 1), gt('score', -1)),
+					'SELECT targets.id FROM default_filter_scans_e2e.targets WHERE targets.score = (SELECT scores.score FROM default_filter_scans_e2e.scores WHERE scores.score > $1 AND scores.id = $2 AND scores.score > $3)',
+					[0, 1, -1],
+				],
+				[
+					and(bound, eq('id', 1)),
+					'SELECT targets.id FROM default_filter_scans_e2e.targets WHERE targets.score = (SELECT scores.score FROM default_filter_scans_e2e.scores WHERE scores.score > $1 AND scores.score > $2 AND scores.id = $3)',
+					[0, 0, 1],
+				],
+			] as const) {
+				const body = boundOrm.select('scores').columns(['score']).where(where);
+				const query = boundOrm
+					.select('targets')
+					.columns(['id'])
+					.where(eq('score', body));
+				expect(query.dump()).toMatchObject({ sql, params });
+				await expect(query.all()).resolves.toEqual([{ id: 1 }]);
+			}
+
+			await client.query(
+				'UPDATE default_filter_scans_e2e.scores SET score = 2; UPDATE default_filter_scans_e2e.targets SET score = 2;',
+			);
 			for (const control of [
 				read().where(eq('score', scores())),
 				read().where(eq('score', optedOut)),
-				orm.select('scores').columns(['id']),
 			]) {
+				expect(control.dump()).toMatchObject({
+					sql: 'SELECT targets.id FROM default_filter_scans_e2e.targets WHERE targets.score = (SELECT scores.score FROM default_filter_scans_e2e.scores WHERE scores.score = round(random()))',
+					params: [],
+				});
 				await client.query('SELECT setseed(0.42)');
-				await expect(control.all()).resolves.toEqual([{ id: 1 }]);
+				await expect(control.all()).resolves.toEqual([]);
 			}
-			await client.query('SELECT setseed(0.42)');
-			await expect(
-				orm.select('scores').columns(['id']).where(shared).all(),
-			).resolves.toEqual([]);
 		} finally {
 			try {
 				await client.query('ROLLBACK');
