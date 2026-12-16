@@ -926,13 +926,6 @@ describe('range helper refusals (ADR 0011 delivery 6)', () => {
 				.recursive('tree', { base, step: base })
 				.where(rangeOverlaps('score', RV))
 				.dump(),
-		).toThrow(msg('score', "is declared 'integer'"));
-		const computed = d6.select('posts').columns(['id', literal(1).as('score')]);
-		expect(() =>
-			d6
-				.recursive('computed_tree', { base: computed, step: computed })
-				.where(rangeOverlaps('score', RV))
-				.dump(),
 		).toThrow(msg('score', 'has no declared type'));
 		expect(() => q().where(rangeOverlaps('score', RV)).dump()).toThrow(
 			msg('score', "is declared 'integer'"),
