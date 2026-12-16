@@ -219,8 +219,10 @@ export function resolvePgAutomaticIndexes(
 export function logicalIndexSources(physical: PgPhysicalModel | undefined) {
 	const logicalTables = new Map<string, string>();
 	const logicalColumns = new Map<string, Map<string, string>>();
+	const logicalIndexes = new Map<string, string>();
 	for (const { logical, physical: name } of physical?.inventory.entries ?? []) {
 		if (logical.kind === 'table') logicalTables.set(name, logical.name);
+		if (logical.kind === 'index') logicalIndexes.set(name, logical.name);
 		if (logical.kind === 'column') {
 			const columns =
 				logicalColumns.get(logical.table) ?? new Map<string, string>();
@@ -236,6 +238,13 @@ export function logicalIndexSources(physical: PgPhysicalModel | undefined) {
 		authored.set(table.name, {
 			...table,
 			name,
+			indexes: table.indexes.map((index) => {
+				const logicalName =
+					index.name === undefined ? undefined : logicalIndexes.get(index.name);
+				return logicalName === undefined
+					? index
+					: { ...index, name: logicalName };
+			}),
 			foreignKeys: table.foreignKeys.map((fk) => ({
 				...fk,
 				columns: fk.columns.map((column) => columns?.get(column) ?? column),

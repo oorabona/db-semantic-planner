@@ -8201,6 +8201,7 @@ describe('convergePg', () => {
 				const compared = await comparePhysicalDatabaseSchema(
 					createPgAdapter(pool),
 					withOldCarrier,
+					{ ignoreUnmanagedExtensions: true },
 				);
 				expect(generateMigrationSQL(compared)).toEqual([
 					`DROP INDEX IF EXISTS "${target}"."idx_children_parent_id";`,
@@ -11728,20 +11729,22 @@ describe('convergePg', () => {
 				});
 		});
 
-		it('refuses a removal that targets a kept declaration through a structural twin', async () => {
+		it('drops a withdrawn twin and keeps the declared index at its address', async () => {
 			const first = { name: 'a_ix', columns: ['file_id'] };
 			const second = { name: 'z_ix', columns: ['file_id'] };
 			const target = await createdSymbols([first, second]);
 			const pool = await getTestPool();
+			expect(await liveIndexOid(target, 'a_ix')).not.toBeNull();
+			const kept = await liveIndexOid(target, 'z_ix');
+			expect(kept).not.toBeNull();
 			await expect(
 				convergePg(pool, model([symbolsTable([second])]), { schema: target }),
-			).rejects.toMatchObject({
-				refusal: 'unsupported-change',
-				detail:
-					'converge refuses drop_index z_ix on symbols: the model declares z_ix',
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['drop_index'],
 			});
-			expect(await liveIndexOid(target, 'a_ix')).not.toBeNull();
-			expect(await liveIndexOid(target, 'z_ix')).not.toBeNull();
+			expect(await liveIndexOid(target, 'a_ix')).toBeNull();
+			expect(await liveIndexOid(target, 'z_ix')).toBe(kept);
 		});
 
 		it('keeps an unnamed declared index under its truncated name while dropping its twin', async () => {
@@ -14412,9 +14415,8 @@ describe('convergePg', () => {
 			).resolves.toBeNull();
 		});
 
-		it('I6 / name already held: a declared index whose name a live index holds with another definition refuses', async () => {
+		it('I6 rebuilds a missing declared twin and retains the matching address', async () => {
 			const pool = await getTestPool();
-			// Twins: z_ix answers a_ix's declaration, so the comparison plans z_ix again.
 			const twins = [
 				parentTable([
 					{ name: 'a_ix', columns: ['code'] },
@@ -14424,20 +14426,22 @@ describe('convergePg', () => {
 			const twinSchema = await managedTables(twins);
 			await pool.query(`DROP INDEX "${twinSchema}".a_ix`);
 			const zBefore = await liveIndexOid(twinSchema, 'z_ix');
+			expect(zBefore).not.toBeNull();
 			await expect(
 				convergePg(pool, model(twins), {
 					schema: twinSchema,
 					...buildOption,
 				}),
-			).rejects.toMatchObject({
-				refusal: 'unsupported-change',
-				detail:
-					'converge refuses create_index z_ix on parent: a relation of that name already exists; drop it or rename the declaration first',
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['create_index'],
 			});
-			await expect(liveIndexOid(twinSchema, 'a_ix')).resolves.toBeNull();
+			expect(await liveIndexOid(twinSchema, 'a_ix')).not.toBeNull();
 			await expect(liveIndexOid(twinSchema, 'z_ix')).resolves.toBe(zBefore);
-			// The advised DROP INDEX lets converge build both twins.
-			await pool.query(`DROP INDEX "${twinSchema}".z_ix`);
+			await expect(
+				convergePg(pool, model(twins), { schema: twinSchema, mode: 'check' }),
+			).resolves.toEqual({ kind: 'no-drift' });
+			await pool.query(`DROP INDEX "${twinSchema}".a_ix, "${twinSchema}".z_ix`);
 			await expect(
 				convergePg(pool, model(twins), { schema: twinSchema, ...buildOption }),
 			).resolves.toEqual({
@@ -14447,7 +14451,9 @@ describe('convergePg', () => {
 			await expect(
 				convergePg(pool, model(twins), { schema: twinSchema, mode: 'check' }),
 			).resolves.toEqual({ kind: 'no-drift' });
-			// A redeclared index kept by the foreign-key exemption under its old definition.
+		});
+		it('I6 refuses a conflicting index definition at an occupied address', async () => {
+			const pool = await getTestPool();
 			const covered = (indexes: TableIR['indexes']): TableIR => ({
 				...childTable([fkTo('parent_id', 'parent')], indexes),
 				columns: [
@@ -14479,7 +14485,7 @@ describe('convergePg', () => {
 			).rejects.toMatchObject({
 				refusal: 'unsupported-change',
 				detail:
-					'converge refuses create_index ix_choice on child: a relation of that name already exists; drop it or rename the declaration first',
+					'converge refuses drop_index ix_choice on child: the model declares ix_choice',
 			});
 			await expect(liveIndexOid(choice, 'ix_choice')).resolves.toBe(
 				choiceBefore,
@@ -15935,7 +15941,7 @@ describe('convergePg', () => {
 			});
 		});
 
-		it('B11 / exempted index: an invalid index the comparison exempts does not refuse', async () => {
+		it('B11 reports a stray invalid lookup as an unmanaged index', async () => {
 			const tables = [
 				parentTable(),
 				{
@@ -15962,9 +15968,16 @@ describe('convergePg', () => {
 				`CREATE INDEX stray_parent_id ON "${target}".child (parent_id)`,
 			);
 			await invalidate(target, 'stray_parent_id');
+			const strayOid = await liveIndexOid(target, 'stray_parent_id');
+			expect(strayOid).not.toBeNull();
 			await expect(
 				convergePg(pool, model(tables), { schema: target, mode: 'check' }),
-			).resolves.toEqual({ kind: 'no-drift' });
+			).rejects.toMatchObject({
+				refusal: 'unmanaged-object',
+				detail:
+					'converge refuses drop_index stray_parent_id on child: dbsp does not manage it',
+			});
+			expect(await liveIndexOid(target, 'stray_parent_id')).toBe(strayOid);
 		});
 
 		it('B12 / adopted table: adopts a table with an invalid declared index, then refuses next call', async () => {

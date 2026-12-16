@@ -10,6 +10,7 @@ import {
 	generateDDL as generatePhysicalDDL,
 	generateDownSQL as generatePhysicalDownSQL,
 	generateMigrationSQL as generatePhysicalMigrationSQL,
+	type PgPhysicalModel,
 	ReferencedKeyRemovalError,
 } from '@dbsp/adapter-pgsql';
 import {
@@ -179,6 +180,10 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			});
 		const lookupName = 'idx_children_parent_id';
 		const qualified = (name: string) => `"${SCHEMA}"."${name}"`;
+		const comparePhysical = (input: PgPhysicalModel) =>
+			comparePhysicalDatabase(adapter, input, {
+				ignoreUnmanagedExtensions: true,
+			});
 
 		async function execute(statements: readonly string[]) {
 			const pool = await getTestPool();
@@ -218,7 +223,9 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			expect(comparePhysicalSchemata(snapshot, snapshot).changes).toEqual([]);
 			expect(
 				generatePhysicalMigrationSQL(
-					comparePhysicalSchemata(desired(childrenWithFk), snapshot),
+					comparePhysicalSchemata(desired(childrenWithFk), snapshot, {
+						ignoreUnmanagedExtensions: true,
+					}),
 				),
 			).toEqual([
 				`CREATE INDEX "${lookupName}" ON ${qualified('children')} ("parent_id");`,
@@ -297,8 +304,9 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 				});
 			expect(await indexOid(indexName)).not.toBeNull();
 			expect(
-				comparePhysicalSchemata(physical(declaration), physical(observed))
-					.changes,
+				comparePhysicalSchemata(physical(declaration), physical(observed), {
+					ignoreUnmanagedExtensions: true,
+				}).changes,
 			).toEqual([]);
 			expect((await changes(declaration)).changes).toEqual([]);
 		});
@@ -370,14 +378,49 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			expect(
 				declaration.automaticIndexes.map(({ index }) => index.name),
 			).toEqual(['idx_order_items_customer_id_fk']);
-			const diff = await comparePhysicalDatabase(adapter, declaration, {
-				ignoreUnmanagedExtensions: true,
-			});
+			const diff = await comparePhysical(declaration);
 			const up = generatePhysicalMigrationSQL(diff);
 			expect(up).toEqual([]);
 			await execute(up);
 			expect(await indexOid(declaredName)).toBe(declaredOid);
 			expect(await indexOid(existingLookup)).toBe(lookupOid);
+		});
+
+		it('reserves the authored index name when allocating a lookup against an empty database', async () => {
+			const tableName = `project${'a'.repeat(52)}`;
+			const columnName = 'customer_number';
+			const declaredName = `idx_${tableName}_${columnName}_fk`;
+			const expectedLookup = `idx_project${'a'.repeat(48)}_fk1`;
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				schema: SCHEMA,
+				model: model([
+					table('customers', [column('id', 'integer')], { primaryKey: 'id' }),
+					table(tableName, [column(columnName, 'integer')], {
+						foreignKeys: [
+							{
+								columns: [columnName],
+								references: { table: 'customers', columns: ['id'] },
+							},
+						],
+						indexes: [
+							{
+								name: declaredName,
+								columns: [columnName],
+								where: 'customer_number > 0',
+							},
+						],
+					}),
+				]),
+			});
+			const statement = `CREATE INDEX "${expectedLookup}" ON ${qualified(tableName)} ("customer_number");`;
+			expect(generatePhysicalDDL(physical)).toContain(statement);
+			const compare = () => comparePhysical(physical);
+			const migration = generatePhysicalMigrationSQL(await compare());
+			expect(migration).toContain(statement);
+			await execute(migration);
+			expect(await indexOid(expectedLookup)).not.toBeNull();
+			expect((await compare()).changes).toEqual([]);
 		});
 
 		it('reserves the backing sequence name in an ordinary raw migration', async () => {
@@ -474,7 +517,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 				...childrenWithFk,
 				indexes: [{ name: 'aaa_full', columns: ['parent_id'] }],
 			});
-			const withoutDrift = await comparePhysicalDatabase(adapter, withTwin);
+			const withoutDrift = await comparePhysical(withTwin);
 			expect(withoutDrift.changes).toEqual([]);
 			expect(withoutDrift.matches?.indexes).toEqual([
 				{
@@ -483,7 +526,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 					live: expect.objectContaining({ name: 'aaa_full' }),
 				},
 			]);
-			const diff = await comparePhysicalDatabase(adapter, physical);
+			const diff = await comparePhysical(physical);
 			expect(diff.changes).toEqual([
 				expect.objectContaining({
 					kind: 'drop_index',
@@ -499,9 +542,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			await execute(up);
 			expect(await indexOid('aaa_full')).toBeNull();
 			expect(await indexOid(lookupName)).toBe(original);
-			expect(
-				(await comparePhysicalDatabase(adapter, physical)).changes,
-			).toEqual([]);
+			expect((await comparePhysical(physical)).changes).toEqual([]);
 			await execute(generatePhysicalDownSQL(diff));
 			expect(await indexOid('aaa_full')).not.toBeNull();
 			expect(await indexOid(lookupName)).toBe(original);
@@ -511,7 +552,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 		it('A4 builds and reverses the lookup for an FK added to an existing table (#1238)', async () => {
 			await execute(generatePhysicalDDL(desired(children)));
 			const physical = desired(childrenWithFk);
-			const diff = await comparePhysicalDatabase(adapter, physical);
+			const diff = await comparePhysical(physical);
 			const up = generatePhysicalMigrationSQL(diff);
 			expect(up).toEqual([
 				`CREATE INDEX "${lookupName}" ON ${qualified('children')} ("parent_id");`,
@@ -519,9 +560,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			]);
 			await execute(up);
 			expect(await indexOid(lookupName)).not.toBeNull();
-			expect(
-				(await comparePhysicalDatabase(adapter, physical)).changes,
-			).toEqual([]);
+			expect((await comparePhysical(physical)).changes).toEqual([]);
 			const down = generatePhysicalDownSQL(diff);
 			expect(down).toContain(`DROP INDEX IF EXISTS ${qualified(lookupName)};`);
 			expect(
@@ -529,9 +568,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			).not.toContain(`DROP INDEX IF EXISTS ${qualified(lookupName)};`);
 			await execute(down);
 			expect(await indexOid(lookupName)).toBeNull();
-			expect(
-				(await comparePhysicalDatabase(adapter, desired(children))).changes,
-			).toEqual([]);
+			expect((await comparePhysical(desired(children))).changes).toEqual([]);
 		});
 
 		it('A2 removes an undeclared explicit lookup with automatic indexes disabled (#1382)', async () => {
@@ -557,15 +594,13 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			);
 			const partialOid = await indexOid('children_partial');
 			expect(partialOid).not.toBeNull();
-			const diff = await comparePhysicalDatabase(adapter, physical);
+			const diff = await comparePhysical(physical);
 			const up = generatePhysicalMigrationSQL(diff);
 			expect(up).toEqual([`DROP INDEX IF EXISTS ${qualified('by_parent')};`]);
 			await execute(up);
 			expect(await indexOid('by_parent')).toBeNull();
 			expect(await indexOid('children_partial')).toBe(partialOid);
-			expect(
-				(await comparePhysicalDatabase(adapter, physical)).changes,
-			).toEqual([]);
+			expect((await comparePhysical(physical)).changes).toEqual([]);
 		});
 
 		it('A3 keeps a recognized index beside a newly declared covering index (#1382)', async () => {
@@ -590,7 +625,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 					},
 				],
 			});
-			const diff = await comparePhysicalDatabase(adapter, physical);
+			const diff = await comparePhysical(physical);
 			const up = generatePhysicalMigrationSQL(diff);
 			expect(up).toEqual([
 				`CREATE INDEX "children_covering" ON ${qualified('children')} ("parent_id") INCLUDE ("id");`,
@@ -598,9 +633,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			await execute(up);
 			expect(await indexOid(lookupName)).toBe(oid);
 			expect(await indexOid('children_covering')).not.toBeNull();
-			expect(
-				(await comparePhysicalDatabase(adapter, physical)).changes,
-			).toEqual([]);
+			expect((await comparePhysical(physical)).changes).toEqual([]);
 		});
 
 		it('A5 keeps the legacy suffix OID when another table claims its stem (#1381)', async () => {
@@ -659,7 +692,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 					},
 				),
 			);
-			const diff = await comparePhysicalDatabase(adapter, next);
+			const diff = await comparePhysical(next);
 			const up = generatePhysicalMigrationSQL(diff);
 			expect(up).toContain(
 				`CREATE INDEX "idx_order_items_customer_id_fk1" ON ${qualified('order')} ("items_customer_id");`,
@@ -667,9 +700,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			await execute(up);
 			expect(await indexOid('idx_order_items_customer_id_fk')).toBe(original);
 			expect(await indexOid('idx_order_items_customer_id_fk1')).not.toBeNull();
-			expect((await comparePhysicalDatabase(adapter, next)).changes).toEqual(
-				[],
-			);
+			expect((await comparePhysical(next)).changes).toEqual([]);
 		});
 
 		it('keeps the canonical OID when fresh allocation would project a suffix onto that table', async () => {
@@ -697,9 +728,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			const oid = await indexOid('idx_order_items_parent_id');
 			expect(oid).not.toBeNull();
 			const requested = physical(newTable, original);
-			const up = generatePhysicalMigrationSQL(
-				await comparePhysicalDatabase(adapter, requested),
-			);
+			const up = generatePhysicalMigrationSQL(await comparePhysical(requested));
 			expect(up).toContain(
 				`DROP INDEX IF EXISTS ${qualified('idx_order_items_parent_id_fk')};`,
 			);
@@ -708,9 +737,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			);
 			await execute(up);
 			expect(await indexOid('idx_order_items_parent_id')).toBe(oid);
-			expect(
-				(await comparePhysicalDatabase(adapter, requested)).changes,
-			).toEqual([]);
+			expect((await comparePhysical(requested)).changes).toEqual([]);
 		});
 
 		it('R4 refuses to attach a pre-existing partition index to a new automatic parent', async () => {
@@ -726,7 +753,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 					model: model([...current.tables.values()]),
 				});
 			};
-			const empty = await comparePhysicalDatabase(adapter, await snapshot());
+			const empty = await comparePhysical(await snapshot());
 			await execute(generatePhysicalMigrationSQL(empty));
 			expect(await indexOid(lookupName)).not.toBeNull();
 			await execute(generatePhysicalDownSQL(empty));
@@ -737,7 +764,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			]);
 			const oid = await indexOid('existing_child_lookup');
 			expect(oid).not.toBeNull();
-			const diff = await comparePhysicalDatabase(adapter, await snapshot());
+			const diff = await comparePhysical(await snapshot());
 			expect(() => generatePhysicalMigrationSQL(diff)).toThrow(
 				'existing partitioned table children',
 			);
@@ -753,10 +780,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			]);
 			const before = await indexOid(lookupName);
 			expect(before).not.toBeNull();
-			const diff = await comparePhysicalDatabase(
-				adapter,
-				desired(childrenWithFk),
-			);
+			const diff = await comparePhysical(desired(childrenWithFk));
 			expect(() => generatePhysicalMigrationSQL(diff)).toThrow(
 				`Cannot drop column hidden while replacing index ${lookupName}`,
 			);
@@ -777,7 +801,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 				`CREATE INDEX "${lookupName}" ON ${qualified('children')} ("parent_id") WHERE parent_id > 0;`,
 			]);
 			const physical = desired(childrenWithFk);
-			const diff = await comparePhysicalDatabase(adapter, physical);
+			const diff = await comparePhysical(physical);
 			const sql = generatePhysicalMigrationSQL(diff, {
 				includeDestructive: false,
 			});
@@ -802,8 +826,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 				),
 			);
 			const original = await indexOid(lookupName);
-			const diff = await comparePhysicalDatabase(
-				adapter,
+			const diff = await comparePhysical(
 				desired({
 					...childrenWithFk,
 					indexes: [{ ...index, where: 'parent_id > 1' }],
@@ -853,7 +876,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 				...generatePhysicalDDL(named),
 				`CREATE INDEX hash_lookup ON ${qualified('children')} USING hash (parent_id);`,
 			]);
-			const diff = await comparePhysicalDatabase(adapter, named);
+			const diff = await comparePhysical(named);
 			const statements = generatePhysicalMigrationSQL(diff);
 			expect(statements).toEqual([
 				`DROP INDEX IF EXISTS ${qualified('hash_lookup')};`,
@@ -878,10 +901,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 						: []),
 				]);
 				const prior = await indexOid(lookupName);
-				const diff = await comparePhysicalDatabase(
-					adapter,
-					desired(childrenWithFk),
-				);
+				const diff = await comparePhysical(desired(childrenWithFk));
 				expect(diff.changes).toContainEqual(
 					expect.objectContaining({
 						kind: 'drop_index',
@@ -960,7 +980,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 						),
 					),
 				});
-				const diff = await comparePhysicalDatabase(adapter, desiredShape);
+				const diff = await comparePhysical(desiredShape);
 				expect(diff.changes).toContainEqual(
 					expect.objectContaining({
 						kind: 'drop_index',

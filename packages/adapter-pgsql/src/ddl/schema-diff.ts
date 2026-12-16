@@ -622,10 +622,22 @@ export function compareSchemata(
 		}
 	}
 
+	// Partial creations can contend with a retained lookup on another table.
+	const partialAdditions = new Set(partialIndexAdditionNames(changes).values());
+	const selectedChanges = changes.filter((change) => {
+		if (
+			change.kind !== 'drop_index' ||
+			change.meta?.protectsAutomaticIndexAddress !== true
+		)
+			return true;
+		const name = indexForChange(change)?.name;
+		return name === undefined || !partialAdditions.has(name);
+	});
+
 	// `destructive` is a compatibility projection for legacy renderers. It is
 	// deliberately not an authority input: generator orchestration classifies
 	// every mutation independently through its total classifier.
-	const classifiedChanges = changes.map((change) => ({
+	const classifiedChanges = selectedChanges.map((change) => ({
 		...change,
 		destructive: change.destructive,
 	}));
@@ -1752,9 +1764,19 @@ function compareIndexes(
 			allowedLookups.add(column);
 			continue;
 		}
+		const name = idx.name;
+		const protectsAutomaticAddress =
+			column !== undefined &&
+			name !== undefined &&
+			idx.columns[0] === column &&
+			automaticName(column, name) &&
+			!withdrawn?.has(pgIndexAddressKey(schema.name, name)) &&
+			isPlainFkLookup(idx, column) &&
+			(!namespace || (fact?.table === schema.name && fact.automatic));
 		pendingDrops.push({
 			index: idx,
 			replacementKey: indexReplacementKey(schema.name, idx),
+			protectsAutomaticAddress,
 			destructive:
 				column !== undefined ||
 				idx.unique === true ||
@@ -1832,14 +1854,7 @@ function compareIndexes(
 					? {}
 					: {
 							protectedIndexRemoval: true,
-							...(drop.index.name !== undefined &&
-							drop.index.columns[0] === drop.lookupColumn &&
-							automaticName(drop.lookupColumn, drop.index.name) &&
-							!withdrawn?.has(
-								pgIndexAddressKey(schema.name, drop.index.name),
-							) &&
-							isPlainFkLookup(drop.index, drop.lookupColumn) &&
-							(!namespace || drop.observed?.automatic === true)
+							...(drop.protectsAutomaticAddress
 								? { protectsAutomaticIndexAddress: true }
 								: {}),
 							...(drop.observed === undefined
@@ -1866,6 +1881,7 @@ interface PendingIndexCreate {
 interface PendingIndexDrop {
 	readonly lookupColumn?: string;
 	readonly observed?: PgIndexFact;
+	readonly protectsAutomaticAddress: boolean;
 	readonly index: IndexIR;
 	readonly replacementKey: string;
 	readonly destructive: boolean;
@@ -1889,7 +1905,11 @@ function markDestructiveReplacementCreates(
 	for (const drop of drops) {
 		if (!drop.destructive) continue;
 		const candidates = createsByReplacementKey.get(drop.replacementKey);
-		const replacementCreate = candidates?.find((create) => !create.destructive);
+		const replacementCreate = candidates?.find(
+			(create) =>
+				!create.destructive &&
+				(!drop.protectsAutomaticAddress || create.index.where === undefined),
+		);
 		if (replacementCreate !== undefined) {
 			replacementCreate.destructive = true;
 		}
