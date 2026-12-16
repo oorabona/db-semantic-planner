@@ -7,21 +7,22 @@ import {
 	type PgPhysicalModel,
 } from '../physical-model/index.js';
 import {
-	type PgConvergeCheckResult,
-	PgConvergeRefusalError,
-	type PgConvergeResult,
+	type PgMigrateCheckResult,
+	PgMigrateRefusalError,
+	type PgMigrateResult,
 } from './converge.js';
 import {
-	type ConvergePgCheckOptions,
-	type ConvergePgOptions,
-	convergePg,
-	convergePgOptionKeys,
+	type MigratePgOptions,
+	migratePg,
+	migratePgOptionKeys,
+	migratePgProgramKeys,
+	type PgMigrateProgram,
 } from './public-api.js';
 
-function physicalWithUsers() {
+function physicalWithUsers(schema = 'public') {
 	return createPgPhysicalModel({
-		mode: 'logical',
-		schema: 'public',
+		mode: 'physical',
+		schema,
 		model: new ModelIRImpl(
 			new Map([
 				[
@@ -45,28 +46,32 @@ function physicalWithUsers() {
 function poolThatMustNotConnect(): Pool {
 	return {
 		connect: vi.fn(() => {
-			throw new Error('converge must refuse before connecting');
+			throw new Error('migration must refuse before connecting');
 		}),
 	} as unknown as Pool;
 }
 
-function expectInvalidOptionsBeforeConnection(
+async function expectInvalidOptionsBeforeConnection(
 	pool: Pool,
-	physical: PgPhysicalModel,
-	options: unknown,
-): void {
-	let caught: unknown;
-	try {
-		Reflect.apply(convergePg, undefined, [pool, physical, options]);
-	} catch (error) {
-		caught = error;
-	}
-	expect(caught).toBeInstanceOf(PgConvergeRefusalError);
-	expect((caught as PgConvergeRefusalError).refusal).toBe('invalid-options');
+	program: unknown,
+	options?: unknown,
+	detail?: string,
+): Promise<void> {
+	const error = await Reflect.apply(migratePg, undefined, [
+		pool,
+		program,
+		options,
+	]).catch((cause: unknown) => cause);
+	expect(error).toBeInstanceOf(PgMigrateRefusalError);
+	expect(error).toMatchObject({
+		refusal: 'invalid-options',
+		changes: [],
+		...(detail === undefined ? {} : { detail }),
+	});
 	expect(pool.connect).not.toHaveBeenCalled();
 }
 
-function assertStep(owns: unknown): unknown {
+function assertStep(owns: unknown) {
 	return {
 		kind: 'assert',
 		id: 'assertion',
@@ -78,165 +83,162 @@ function assertStep(owns: unknown): unknown {
 	};
 }
 
-describe('public convergePg', () => {
-	it('accepts apply-or-check options and returns either result', () => {
-		const converge = (
+describe('public migratePg', () => {
+	it('keeps the result wide for a relay that has erased the mode', () => {
+		const relay = (
 			pool: Pool,
-			physical: PgPhysicalModel,
-			options: ConvergePgOptions | ConvergePgCheckOptions,
-		) => convergePg(pool, physical, options);
-		expectTypeOf(converge).returns.toEqualTypeOf<
-			Promise<PgConvergeResult | PgConvergeCheckResult>
+			program: PgMigrateProgram,
+			options: Pick<MigratePgOptions, 'initialize'>,
+		) => migratePg(pool, program, options);
+		const run = (
+			pool: Pool,
+			program: PgMigrateProgram,
+			options: MigratePgOptions,
+		) => migratePg(pool, program, options);
+		expectTypeOf(relay).returns.toEqualTypeOf<
+			Promise<PgMigrateResult | PgMigrateCheckResult>
 		>();
-		const apply = (pool: Pool, physical: PgPhysicalModel) =>
-			convergePg(pool, physical);
-		expectTypeOf(apply).returns.toEqualTypeOf<Promise<PgConvergeResult>>();
-		const check = (pool: Pool, physical: PgPhysicalModel) =>
-			convergePg(pool, physical, { mode: 'check' });
-		expectTypeOf(check).returns.toEqualTypeOf<Promise<PgConvergeCheckResult>>();
-		const boundCheck = (pool: Pool, physical: PgPhysicalModel) =>
-			convergePg.bind(undefined, pool, physical, { mode: 'check' });
-		expectTypeOf(boundCheck).returns.returns.toEqualTypeOf<
-			Promise<PgConvergeCheckResult>
+		expectTypeOf(run).returns.toEqualTypeOf<
+			Promise<PgMigrateResult | PgMigrateCheckResult>
+		>();
+	});
+
+	it('infers apply and check from the options that establish a mode', () => {
+		const apply = (pool: Pool, program: PgMigrateProgram) =>
+			migratePg(pool, program);
+		const maybeApply = (
+			pool: Pool,
+			program: PgMigrateProgram,
+			options: { mode: 'apply' } | undefined,
+		) => migratePg(pool, program, options);
+		const check = (pool: Pool, program: PgMigrateProgram) =>
+			migratePg(pool, program, { mode: 'check' });
+		const bound = (pool: Pool, program: PgMigrateProgram) =>
+			migratePg.bind(undefined, pool, program, { mode: 'check' });
+		const called = (pool: Pool, program: PgMigrateProgram) =>
+			migratePg.call(undefined, pool, program, { mode: 'check' });
+		const reflected = (pool: Pool, program: PgMigrateProgram) =>
+			migratePg.apply(undefined, [pool, program, { mode: 'check' }]);
+		expectTypeOf(apply).returns.toEqualTypeOf<Promise<PgMigrateResult>>();
+		expectTypeOf(maybeApply).returns.toEqualTypeOf<Promise<PgMigrateResult>>();
+		expectTypeOf(check).returns.toEqualTypeOf<Promise<PgMigrateCheckResult>>();
+		expectTypeOf(bound).returns.returns.toEqualTypeOf<
+			Promise<PgMigrateCheckResult>
+		>();
+		expectTypeOf(called).returns.toEqualTypeOf<Promise<PgMigrateCheckResult>>();
+		expectTypeOf(reflected).returns.toEqualTypeOf<
+			Promise<PgMigrateCheckResult>
 		>();
 		const maybeCheck = (
 			pool: Pool,
-			physical: PgPhysicalModel,
-			options: ConvergePgCheckOptions | undefined,
+			program: PgMigrateProgram,
+			options: { mode: 'check' } | undefined,
 		) =>
 			// @ts-expect-error absent check options must not silently run apply
-			convergePg(pool, physical, options);
+			migratePg(pool, program, options);
 		expectTypeOf(maybeCheck).toBeFunction();
 	});
 
-	it('rejects an unknown existingTableIndexes value before connecting', async () => {
+	it('rejects invalid existing-table index policies before connecting', async () => {
 		for (const existingTableIndexes of ['sometimes', null]) {
-			const pool = poolThatMustNotConnect();
-			const caught = await Promise.resolve()
-				.then(() =>
-					Reflect.apply(convergePg, undefined, [
-						pool,
-						physicalWithUsers(),
-						{ existingTableIndexes },
-					]),
-				)
-				.then(
-					() => undefined,
-					(error: unknown) => error,
-				);
-			expect(caught).toBeInstanceOf(PgConvergeRefusalError);
-			expect(caught).toMatchObject({
-				refusal: 'invalid-options',
-				detail:
-					'converge existingTableIndexes must be refuse or build-in-transaction',
-			});
-			expect(pool.connect).not.toHaveBeenCalled();
+			await expectInvalidOptionsBeforeConnection(
+				poolThatMustNotConnect(),
+				{ physical: physicalWithUsers(), existingTableIndexes },
+				undefined,
+				'converge existingTableIndexes must be refuse or build-in-transaction',
+			);
 		}
 	});
 
-	it('consumes a physical snapshot without recreating its catalog names', async () => {
-		const physical = createPgPhysicalModel({
-			mode: 'physical',
-			schema: 'public',
-			model: new ModelIRImpl(
-				new Map([
-					[
-						'widgets',
-						{
-							name: 'widgets',
-							columns: [{ name: 'id', type: 'integer', nullable: false }],
-							primaryKey: 'id',
-							primaryKeyName: 'widgets_catalog_pkey',
-							foreignKeys: [],
-							indexes: [],
-						},
-					],
-				]),
-				new Map(),
-			),
-		});
+	it('uses a coherent physical snapshot without recreating its catalog names', async () => {
+		const physical = physicalWithUsers();
 		const factory = vi.spyOn(physicalModel, 'createPgPhysicalModel');
-		const connect = vi.fn(() => {
-			throw new Error('test pool reached after snapshot consumption');
-		});
-
 		try {
-			await expect(
-				convergePg({ connect } as unknown as Pool, physical),
-			).rejects.toThrow('test pool reached after snapshot consumption');
+			for (const snapshot of [physical, { ...physical }]) {
+				const fail = new Error('test pool reached after snapshot consumption');
+				const connect = vi.fn().mockRejectedValue(fail);
+				await expect(
+					migratePg({ connect } as unknown as Pool, { physical: snapshot }),
+				).rejects.toBe(fail);
+				expect(connect).toHaveBeenCalledTimes(1);
+			}
 			expect(factory).not.toHaveBeenCalled();
-			expect(connect).toHaveBeenCalledTimes(1);
 		} finally {
 			factory.mockRestore();
 		}
 	});
 
-	it('refuses an unrenderable physical snapshot schema before connecting', () => {
-		const physical = createPgPhysicalModel({
-			mode: 'physical',
-			schema: '$user',
-			model: new ModelIRImpl(
-				new Map([
-					[
-						'users',
-						{
-							name: 'users',
-							columns: [],
-							foreignKeys: [],
-							indexes: [],
-						},
-					],
-				]),
-				new Map(),
-			),
-		});
-		const pool = poolThatMustNotConnect();
-
-		expectInvalidOptionsBeforeConnection(pool, physical, {});
+	it('refuses provenance-free and incoherent physical models before connecting', async () => {
+		const original = physicalWithUsers();
+		const {
+			mode,
+			schema,
+			fkAutoIndex,
+			automaticIndexes,
+			model,
+			inventory,
+			claims,
+		} = original;
+		const retargeted = physicalWithUsers('another_schema');
+		for (const physical of [
+			{ mode, schema, fkAutoIndex, automaticIndexes, model, inventory, claims },
+			{ ...original, schema: retargeted.schema },
+			{ ...original, model: retargeted.model },
+			{ ...original, inventory: retargeted.inventory },
+			{ schema },
+		]) {
+			await expectInvalidOptionsBeforeConnection(poolThatMustNotConnect(), {
+				physical,
+			});
+		}
 	});
 
-	it('escapes an invalid physical schema in the refusal detail', () => {
+	it('refuses an unrenderable physical snapshot schema before connecting', async () => {
+		await expectInvalidOptionsBeforeConnection(poolThatMustNotConnect(), {
+			physical: physicalWithUsers('$user'),
+		});
+	});
+
+	it('escapes an invalid physical schema in the refusal detail', async () => {
 		const physical = { ...physicalWithUsers(), schema: 'bad\nschema' };
 		const pool = poolThatMustNotConnect();
-
-		let caught: unknown;
-		try {
-			convergePg(pool, physical);
-		} catch (error) {
-			caught = error;
-		}
-		expect(caught).toMatchObject({
+		const error = await migratePg(pool, { physical }).catch(
+			(cause: unknown) => cause,
+		);
+		expect(error).toBeInstanceOf(PgMigrateRefusalError);
+		expect(error).toMatchObject({
 			refusal: 'invalid-options',
 			detail: expect.stringContaining('bad\\nschema'),
 		});
-		expect((caught as PgConvergeRefusalError).detail).not.toContain('\n');
+		expect((error as PgMigrateRefusalError).detail).not.toContain('\n');
 		expect(pool.connect).not.toHaveBeenCalled();
 	});
 
-	it('publishes exactly the option keys of the published types', () => {
-		expectTypeOf<(typeof convergePgOptionKeys)[number]>().toEqualTypeOf<
-			keyof ConvergePgOptions
+	it('publishes the closed program and run option keys', () => {
+		expectTypeOf<(typeof migratePgProgramKeys)[number]>().toEqualTypeOf<
+			keyof PgMigrateProgram
 		>();
-		expectTypeOf<(typeof convergePgOptionKeys)[number]>().toEqualTypeOf<
-			keyof ConvergePgCheckOptions
+		expectTypeOf<(typeof migratePgOptionKeys)[number]>().toEqualTypeOf<
+			keyof MigratePgOptions
 		>();
-		expect([...convergePgOptionKeys].sort()).toEqual([
-			'allowDropColumns',
-			'allowEventTriggers',
-			'existingTableIndexes',
+		expect(migratePgProgramKeys).toEqual([
+			'physical',
 			'externalIndexes',
-			'initialize',
-			'mode',
+			'existingTableIndexes',
 			'requireAdoptionController',
 			'steps',
 		]);
+		expect(migratePgOptionKeys).toEqual([
+			'mode',
+			'initialize',
+			'allowDropColumns',
+			'allowEventTriggers',
+		]);
 	});
 
-	it('refuses an own option outside the published types before connecting', () => {
-		const pool = poolThatMustNotConnect();
-		const step = assertStep(undefined);
+	it('refuses unknown own option keys with a bounded escaped detail', async () => {
 		const tail =
-			'; the published options are mode, initialize, externalIndexes, allowDropColumns, allowEventTriggers, requireAdoptionController, steps, existingTableIndexes, and the target schema and casing come from the physical model';
+			'; the published keys are mode, initialize, allowDropColumns, allowEventTriggers';
 		const shared = { mode: 'check', label: 'startup' } as const;
 		for (const [options, refused] of [
 			[{ schema: 'other' }, '"schema"'],
@@ -244,14 +246,14 @@ describe('public convergePg', () => {
 			[{ schema: undefined }, '"schema"'],
 			[{ dbCasing: 'snake_case' }, '"dbCasing"'],
 			[{ dbCasing: 'preserve' }, '"dbCasing"'],
-			[{ mode: 'check', stepz: [step] }, '"stepz"'],
+			[{ steps: [] }, '"steps"'],
+			[{ withoutSteps: true }, '"withoutSteps"'],
 			[{ fkAutoIndex: false }, '"fkAutoIndex"'],
 			[{ declaredSequenceNames: new Map() }, '"declaredSequenceNames"'],
 			[{ ...shared }, '"label"'],
 			[
 				Object.defineProperty({ mode: 'check' }, 'hidden', {
-					value: true,
-					enumerable: false,
+					value: undefined,
 				}),
 				'"hidden"',
 			],
@@ -259,10 +261,6 @@ describe('public convergePg', () => {
 			[{ schema: 'a', dbCasing: 'preserve' }, '"schema" and 1 more unknown'],
 			[{ 'bad\nkey"': true }, '"bad\\nkey\\""'],
 			[{ ['k'.repeat(70)]: true }, `"${'k'.repeat(64)}..."`],
-			[
-				Object.assign(() => undefined, { mode: 'check', label: 'startup' }),
-				'"length" and 2 more unknown',
-			],
 			[
 				{ mode: 'check', schema: 'a', dbCasing: 'preserve', label: 'x' },
 				'"schema" and 2 more unknown',
@@ -276,119 +274,134 @@ describe('public convergePg', () => {
 			[{ [`${'x'.repeat(63)}é`]: true }, `"${'x'.repeat(63)}e..."`],
 			[{ [`${'x'.repeat(63)}\n`]: true }, `"${'x'.repeat(63)}\\n"`],
 		] as const) {
-			let caught: unknown;
-			try {
-				Reflect.apply(convergePg, undefined, [
-					pool,
-					physicalWithUsers(),
-					options,
-				]);
-			} catch (error) {
-				caught = error;
-			}
-			expect(caught).toBeInstanceOf(PgConvergeRefusalError);
-			expect(caught).toMatchObject({
-				refusal: 'invalid-options',
-				changes: [],
-				detail: `converge refuses unknown option ${refused}${tail}`,
-			});
+			await expectInvalidOptionsBeforeConnection(
+				poolThatMustNotConnect(),
+				{ physical: physicalWithUsers() },
+				options,
+				`migration refuses unknown options key ${refused}${tail}`,
+			);
 		}
-		expect(pool.connect).not.toHaveBeenCalled();
 	});
 
-	it('refuses a typed shared const or spread that carries an extra key', () => {
-		const pool = poolThatMustNotConnect();
+	it('refuses unknown own program keys before evaluating the model', async () => {
+		const tail =
+			'; the published keys are physical, externalIndexes, existingTableIndexes, requireAdoptionController, steps';
+		for (const [program, refused] of [
+			[{ schema: 'public' }, '"schema"'],
+			[{ dbCasing: 'preserve' }, '"dbCasing"'],
+			[{ mode: 'check' }, '"mode"'],
+			[Object.defineProperty({}, 'hidden', { value: undefined }), '"hidden"'],
+			[{ [Symbol('program')]: true }, '"Symbol(program)"'],
+		] as const) {
+			await expectInvalidOptionsBeforeConnection(
+				poolThatMustNotConnect(),
+				program,
+				undefined,
+				`migration refuses unknown program key ${refused}${tail}`,
+			);
+		}
+	});
+
+	it('refuses a typed shared const or spread that carries an extra key', async () => {
 		const shared = { mode: 'check', label: 'startup' } as const;
 		const config = { schema: 'public', initialize: 'never' } as const;
-		const tail =
-			'; the published options are mode, initialize, externalIndexes, allowDropColumns, allowEventTriggers, requireAdoptionController, steps, existingTableIndexes, and the target schema and casing come from the physical model';
-		expect(() => convergePg(pool, physicalWithUsers(), shared)).toThrow(
-			expect.objectContaining({
-				refusal: 'invalid-options',
-				detail: `converge refuses unknown option "label"${tail}`,
-			}),
-		);
-		expect(() =>
-			convergePg(pool, physicalWithUsers(), { ...config, mode: 'apply' }),
-		).toThrow(
-			expect.objectContaining({
-				refusal: 'invalid-options',
-				detail: `converge refuses unknown option "schema"${tail}`,
-			}),
-		);
+		const program = { physical: physicalWithUsers() };
+		const pool = poolThatMustNotConnect();
+		await expect(migratePg(pool, program, shared)).rejects.toMatchObject({
+			refusal: 'invalid-options',
+		});
+		await expect(
+			migratePg(pool, program, { ...config, mode: 'apply' }),
+		).rejects.toMatchObject({ refusal: 'invalid-options' });
 		expect(pool.connect).not.toHaveBeenCalled();
 	});
 
-	it('reaches the pool with only published own options or none', async () => {
-		for (const options of [
-			undefined,
-			{},
-			{
-				mode: 'apply',
-				initialize: 'never',
-				externalIndexes: [],
-				steps: [],
-				existingTableIndexes: 'refuse',
-			},
-			Object.create({ schema: 'other', stepz: [] }),
-		]) {
-			const connect = vi.fn(() => {
-				throw new Error('test pool reached');
-			});
-			await expect(
-				Reflect.apply(convergePg, undefined, [
-					{ connect } as unknown as Pool,
-					physicalWithUsers(),
-					options,
-				]),
-			).rejects.toThrow('test pool reached');
-			expect(connect).toHaveBeenCalledTimes(1);
-		}
+	it('ignores unknown inherited keys and reads admitted program and run keys once', async () => {
+		const physical = physicalWithUsers();
+		const schema = vi.fn(() => '$user');
+		const steps = vi.fn(() => [
+			assertStep({ checks: [{ table: 'users', name: 'users_id_positive' }] }),
+		]);
+		const mode = vi.fn(() => 'check' as const);
+		const run = Object.defineProperty(
+			Object.create(Object.defineProperty({}, 'schema', { get: schema })),
+			'mode',
+			{ get: mode },
+		);
+		const program = Object.defineProperty({ physical }, 'steps', {
+			get: steps,
+		});
+		const error = new Error('test pool reached');
+		const connect = vi.fn().mockRejectedValue(error);
+		await expect(
+			migratePg({ connect } as unknown as Pool, program, run),
+		).rejects.toBe(error);
+		expect(connect).toHaveBeenCalledTimes(1);
+		expect(schema).not.toHaveBeenCalled();
+		expect(steps).toHaveBeenCalledTimes(1);
+		expect(mode).toHaveBeenCalledTimes(1);
 	});
 
-	it('refuses a non-string physical schema before connecting', () => {
+	it('rejects options and program with the wrong argument shape', async () => {
+		const physical = physicalWithUsers();
+		for (const input of [null, 42, [], () => undefined]) {
+			await expectInvalidOptionsBeforeConnection(
+				poolThatMustNotConnect(),
+				input,
+			);
+			await expectInvalidOptionsBeforeConnection(
+				poolThatMustNotConnect(),
+				{ physical },
+				input,
+			);
+		}
+		await expectInvalidOptionsBeforeConnection(
+			poolThatMustNotConnect(),
+			physical,
+		);
+		await expectInvalidOptionsBeforeConnection(poolThatMustNotConnect(), {});
+	});
+
+	it('refuses a non-string physical schema without coercing it', async () => {
 		const physical = {
 			...physicalWithUsers(),
-			schema: 42,
-		} as unknown as PgPhysicalModel;
-		const pool = poolThatMustNotConnect();
-
-		expectInvalidOptionsBeforeConnection(pool, physical, {});
+			schema: Object.create(null),
+		} as PgPhysicalModel;
+		await expectInvalidOptionsBeforeConnection(poolThatMustNotConnect(), {
+			physical,
+		});
 	});
 
-	it('refuses an undeclared external-index table before inventory resolution', () => {
-		const physical = createPgPhysicalModel({
-			mode: 'logical',
-			schema: 'public',
-			model: new ModelIRImpl(
-				new Map([
-					[
-						'users',
-						{
-							name: 'users',
-							columns: [],
-							foreignKeys: [],
-							indexes: [],
-						},
-					],
-				]),
-				new Map(),
-			),
-		});
-
-		expect(() =>
-			convergePg({} as Pool, physical, {
+	it('returns a rejected promise for an undeclared external-index table', async () => {
+		await expectInvalidOptionsBeforeConnection(
+			poolThatMustNotConnect(),
+			{
+				physical: physicalWithUsers(),
 				externalIndexes: [{ table: 'missing_table', name: 'operator_index' }],
-			}),
-		).toThrow(
+			},
+			undefined,
 			'converge externalIndexes[0] names undeclared table missing_table',
 		);
+	});
+
+	it('rejects with the original error if a mode getter throws', async () => {
+		const pool = poolThatMustNotConnect();
+		const sentinel = new Error('could not read migration mode');
+		const options = {
+			get mode(): 'check' {
+				throw sentinel;
+			},
+		};
+		await expect(
+			migratePg(pool, { physical: physicalWithUsers() }, options),
+		).rejects.toBe(sentinel);
+		expect(pool.connect).not.toHaveBeenCalled();
 	});
 
 	it.each([
 		['a null entry', [null]],
 		[
-			'an assert entry without its required fields',
+			'an assert without its required fields',
 			[
 				{
 					kind: 'assert',
@@ -396,39 +409,65 @@ describe('public convergePg', () => {
 				},
 			],
 		],
-	])('refuses steps containing %s before inventory resolution', (_, steps) => {
-		const pool = poolThatMustNotConnect();
-		expectInvalidOptionsBeforeConnection(pool, physicalWithUsers(), { steps });
-	});
-
-	it('refuses an assert owning a table the model does not declare before inventory resolution', () => {
-		const pool = poolThatMustNotConnect();
-		expectInvalidOptionsBeforeConnection(pool, physicalWithUsers(), {
-			steps: [
+		[
+			'an assert on an undeclared table',
+			[
 				assertStep({
 					checks: [{ table: 'missing_table', name: 'missing_check' }],
 				}),
 			],
-		});
-	});
-
-	it('refuses an assert owning an undeclared column before inventory resolution', () => {
-		const pool = poolThatMustNotConnect();
-		expectInvalidOptionsBeforeConnection(pool, physicalWithUsers(), {
-			steps: [
+		],
+		[
+			'an assert on an undeclared column',
+			[
 				assertStep({
 					columnTypes: [{ table: 'users', column: 'missing_column' }],
 				}),
 			],
-		});
-	});
+		],
+		[
+			'an assert on an undeclared CHECK',
+			[assertStep({ checks: [{ table: 'users', name: 'missing_check' }] })],
+		],
+	])(
+		'refuses step declarations containing %s before connecting',
+		async (_, steps) => {
+			await expectInvalidOptionsBeforeConnection(poolThatMustNotConnect(), {
+				physical: physicalWithUsers(),
+				steps,
+			});
+		},
+	);
 
-	it('refuses an assert owning an undeclared CHECK before inventory resolution', () => {
-		const pool = poolThatMustNotConnect();
-		expectInvalidOptionsBeforeConnection(pool, physicalWithUsers(), {
-			steps: [
-				assertStep({ checks: [{ table: 'users', name: 'missing_check' }] }),
-			],
-		});
+	it('validates inherited ownership and wraps failed reads of step fields', async () => {
+		const sentinel = new Error('ownership could not be read');
+		const { owns: _owns, ...step } = assertStep(undefined);
+		const inherited = Object.create(
+			Object.defineProperty({}, 'owns', {
+				get() {
+					throw sentinel;
+				},
+			}),
+		);
+		Object.assign(inherited, step);
+		await expectInvalidOptionsBeforeConnection(
+			poolThatMustNotConnect(),
+			{ physical: physicalWithUsers(), steps: [inherited] },
+			undefined,
+			'converge steps are invalid',
+		);
+		const onceWithOwner = Object.assign(
+			Object.create({
+				owns: { checks: [{ table: 'users', name: 'users_id_positive' }] },
+			}),
+			step,
+			{ kind: 'once' },
+		);
+		await expectInvalidOptionsBeforeConnection(
+			poolThatMustNotConnect(),
+			{ physical: physicalWithUsers(), steps: [onceWithOwner] },
+			undefined,
+			'converge once steps cannot declare owns',
+		);
 	});
 });

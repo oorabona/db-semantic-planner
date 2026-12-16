@@ -2,13 +2,37 @@
 // internal subpath (or the admitted-operation façade), never the public API.
 import type {
 	PgCompileOnlyAdapterOptions,
-	PgConvergeRefusalChange,
+	PgMigrateProgram,
+	PgMigrateRefusalChange,
 } from '@dbsp/adapter-pgsql';
+import {
+	type MigratePgInternalOptions,
+	migratePgInternal,
+} from '@dbsp/adapter-pgsql/internal';
+
+// biome-ignore format: the expected error must stay on the line after the directive
+// @ts-expect-error The old public base options were replaced by MigratePgOptions.
+export type RemovedPublicConvergePgBaseOptions = import('@dbsp/adapter-pgsql').ConvergePgBaseOptions;
+// biome-ignore format: the expected error must stay on the line after the directive
+// @ts-expect-error The old public apply options were replaced by MigratePgOptions.
+export type RemovedPublicConvergePgOptions = import('@dbsp/adapter-pgsql').ConvergePgOptions;
+// biome-ignore format: the expected error must stay on the line after the directive
+// @ts-expect-error The old public check options were replaced by MigratePgOptions.
+export type RemovedPublicConvergePgCheckOptions = import('@dbsp/adapter-pgsql').ConvergePgCheckOptions;
+
+function runInternalMigration(
+	pool: Parameters<typeof migratePgInternal>[0],
+	model: PgMigrateProgram['physical']['model'],
+) {
+	const options: MigratePgInternalOptions = { schema: 'internal_target' };
+	return migratePgInternal(pool, model, options);
+}
+void runInternalMigration;
 
 const compileOnlyOptions: PgCompileOnlyAdapterOptions = {};
 void compileOnlyOptions;
 
-const refusalChange: PgConvergeRefusalChange = {
+const refusalChange: PgMigrateRefusalChange = {
 	kind: 'drop_index',
 	table: 'users',
 	details: 'Drop index users_email_index',

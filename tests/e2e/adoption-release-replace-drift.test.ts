@@ -14,9 +14,9 @@ import {
 import {
 	appendPgLedgerResolution,
 	comparePgDatabaseSchema,
-	convergePg,
 	executeGeneratorPlan,
 	lockPgJournalRun,
+	migratePgInternal,
 } from '@dbsp/adapter-pgsql/internal';
 import { ref, schema } from '@dbsp/core';
 import { mintDurablyLoadedRun, projectLedgerChain } from '@dbsp/core/internal';
@@ -983,7 +983,7 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 							const { default: declared } = await import(file);
 							for (const fkAutoIndex of [true, false]) {
 								await expect(
-									convergePg(pool, declared.model, {
+									migratePgInternal(pool, declared.model, {
 										schema: target!,
 										fkAutoIndex,
 									}),
@@ -1081,7 +1081,7 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 				);
 				if (kind === 'unnamed') {
 					await expect(
-						convergePg(pool, withdrawn.model, {
+						migratePgInternal(pool, withdrawn.model, {
 							schema: target!,
 							dbCasing: 'snake_case',
 						}),
@@ -1094,7 +1094,7 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 					return;
 				}
 				await expect(
-					convergePg(pool, withdrawn.model, {
+					migratePgInternal(pool, withdrawn.model, {
 						schema: target!,
 						dbCasing: 'snake_case',
 					}),
@@ -1234,7 +1234,7 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			const authored = schema(tables, {
 				children: { indexes: [{ name: indexName, columns: ['parent_id'] }] },
 			});
-			await convergePg(pool, authored.model, {
+			await migratePgInternal(pool, authored.model, {
 				schema: namespace,
 				initialize: 'pristine',
 			});
@@ -1247,7 +1247,7 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			const initial = await oid();
 			expect(initial).not.toBeNull();
 			await expect(
-				convergePg(pool, schema(tables).model, { schema: namespace }),
+				migratePgInternal(pool, schema(tables).model, { schema: namespace }),
 			).resolves.toEqual({
 				kind: 'applied',
 				applied: ['drop_index'],
@@ -1574,7 +1574,7 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 					),
 				).resolves.toMatchObject({ outcome: 'adoption-refused' });
 				await expect(
-					convergePg(pool, await declaredModel(schemaFile), { schema }),
+					migratePgInternal(pool, await declaredModel(schemaFile), { schema }),
 				).rejects.toMatchObject({ refusal: 'adoption-refused' });
 				await expect(adoptEvents(schema, 'orders')).resolves.toBe(0);
 			},
@@ -1659,7 +1659,7 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 							return typeof value === 'function' ? value.bind(object) : value;
 						},
 					});
-				return convergePg(intercept(pool), model, { schema: target });
+				return migratePgInternal(intercept(pool), model, { schema: target });
 			};
 
 			await foreignKeyTables(schema, 'valid');

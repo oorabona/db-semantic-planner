@@ -113,7 +113,7 @@ export interface PgReinitializePreflightOptions {
 }
 
 /** Internal converge entry: it retains preflight's database effects but has no output side effect. */
-export interface PgConvergeInitializationPreflightOptions {
+export interface PgMigrateInitializationPreflightOptions {
 	readonly pool: PgReinitializePreflightPool;
 	readonly schema: string;
 	readonly pristineRelationNames?: readonly string[];
@@ -1223,8 +1223,8 @@ async function runPgReinitializePreflightInternal(
 	}
 }
 
-export function runPgConvergeInitializationPreflight(
-	options: PgConvergeInitializationPreflightOptions,
+export function runPgMigrateInitializationPreflight(
+	options: PgMigrateInitializationPreflightOptions,
 ): Promise<ConvergeInitializationScopeOnlyReport> {
 	return runPgReinitializePreflightInternal(
 		{

@@ -19,9 +19,9 @@ import {
 import {
 	comparePgDatabaseSchema,
 	compareSchemata,
-	convergePg,
 	generateDownSQL,
 	generateMigrationSQL,
+	migratePgInternal,
 } from '@dbsp/adapter-pgsql/internal';
 import { any, createOrm, ModelIRImpl, schema } from '@dbsp/core';
 import type {
@@ -431,7 +431,7 @@ export default { ...schema({}), model: new ModelIRImpl(
 			};
 			const pool = await getTestPool();
 			await expect(
-				convergePg(pool, model([parents, declared]), {
+				migratePgInternal(pool, model([parents, declared]), {
 					schema: SCHEMA,
 					initialize: 'pristine',
 				}),

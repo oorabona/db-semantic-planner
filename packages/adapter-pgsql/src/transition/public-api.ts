@@ -1,60 +1,62 @@
 import type { Pool } from 'pg';
-import type { PgPhysicalModel } from '../physical-model/index.js';
+import {
+	type PgPhysicalModel,
+	resolvePgMigrationSnapshot,
+} from '../physical-model/index.js';
 import { escapeDiagnosticText, validateIdentifier } from '../validate.js';
 import {
 	convergePgPhysical,
-	type ConvergePgOptions as InternalConvergePgOptions,
-	type PgConvergeCheckResult,
-	PgConvergeRefusalError,
-	type PgConvergeResult,
+	type MigratePgInternalBaseOptions,
+	type MigratePgInternalCheckOptions,
+	type MigratePgInternalOptions,
+	type PgMigrateCheckResult,
+	PgMigrateRefusalError,
+	type PgMigrateResult,
 	physicalConvergeOptions,
 } from './converge.js';
 
-export interface ConvergePgBaseOptions
-	extends Omit<
-		InternalConvergePgOptions,
-		'schema' | 'dbCasing' | 'mode' | 'declaredSequenceNames' | 'fkAutoIndex'
-	> {}
-export interface ConvergePgOptions extends ConvergePgBaseOptions {
-	readonly mode?: 'apply';
+export interface PgMigrateProgram
+	extends Pick<
+		MigratePgInternalBaseOptions,
+		| 'externalIndexes'
+		| 'existingTableIndexes'
+		| 'requireAdoptionController'
+		| 'steps'
+	> {
+	readonly physical: PgPhysicalModel;
 }
 
-export interface ConvergePgCheckOptions extends ConvergePgBaseOptions {
-	readonly mode: 'check';
+export interface MigratePgOptions
+	extends Pick<
+		MigratePgInternalBaseOptions,
+		'initialize' | 'allowDropColumns' | 'allowEventTriggers'
+	> {
+	readonly mode?: 'apply' | 'check';
 }
 
-/**
- * Every key of the published option types; a missing or extra entry is a type
- * error, so this list cannot drift from `ConvergePgOptions` and
- * `ConvergePgCheckOptions`.
- */
-const PUBLISHED_OPTION_KEYS: {
-	readonly [K in keyof ConvergePgOptions | keyof ConvergePgCheckOptions]-?: K;
-} = {
-	mode: 'mode',
-	initialize: 'initialize',
+const PROGRAM_KEYS = {
+	physical: 'physical',
 	externalIndexes: 'externalIndexes',
-	allowDropColumns: 'allowDropColumns',
-	allowEventTriggers: 'allowEventTriggers',
+	existingTableIndexes: 'existingTableIndexes',
 	requireAdoptionController: 'requireAdoptionController',
 	steps: 'steps',
-	existingTableIndexes: 'existingTableIndexes',
-};
-type PublishedOptionKey =
-	| keyof ConvergePgOptions
-	| keyof ConvergePgCheckOptions;
+} as const satisfies { [K in keyof PgMigrateProgram]-?: K };
 
-/** Exported for the test that compares it with the published types. */
-export const convergePgOptionKeys: readonly PublishedOptionKey[] =
-	Object.values(PUBLISHED_OPTION_KEYS);
-const publishedOptionKeys: ReadonlySet<PropertyKey> = new Set(
-	convergePgOptionKeys,
-);
+const OPTION_KEYS = {
+	mode: 'mode',
+	initialize: 'initialize',
+	allowDropColumns: 'allowDropColumns',
+	allowEventTriggers: 'allowEventTriggers',
+} as const satisfies { [K in keyof MigratePgOptions]-?: K };
+
+/** Exported for tests of the two published argument shapes. */
+export const migratePgProgramKeys = Object.values(PROGRAM_KEYS);
+export const migratePgOptionKeys = Object.values(OPTION_KEYS);
 
 /** Longest key text, in code points, a refusal quotes. */
 const MAX_QUOTED_KEY_LENGTH = 64;
 
-function quotedOptionKey(key: string | symbol): string {
+function quotedKey(key: string | symbol): string {
 	const codePoints = Array.from(String(key));
 	const bounded =
 		codePoints.length > MAX_QUOTED_KEY_LENGTH
@@ -63,85 +65,119 @@ function quotedOptionKey(key: string | symbol): string {
 	return `"${escapeDiagnosticText(bounded).replaceAll('"', '\\"')}"`;
 }
 
-/**
- * Refuses any own key, enumerable or not, string or symbol, outside the
- * published option types, such as `schema`, `dbCasing` or a misspelled key,
- * instead of ignoring it (#1355). The detail names the first such key.
- */
-function refuseUnpublishedOptionKeys(options: unknown): void {
-	if (
-		(typeof options !== 'object' && typeof options !== 'function') ||
-		options === null
-	)
-		return;
-	const unknown = Reflect.ownKeys(options).filter(
-		(key) => !publishedOptionKeys.has(key),
+function invalidInput(detail: string): PgMigrateRefusalError {
+	return new PgMigrateRefusalError('invalid-options', [], detail);
+}
+
+function validatePublishedKeys(
+	input: unknown,
+	argument: 'program' | 'options',
+	keys: readonly string[],
+): void {
+	if (input === null || typeof input !== 'object' || Array.isArray(input))
+		throw invalidInput(`migration ${argument} must be an object`);
+	const unknown = Reflect.ownKeys(input).filter(
+		(key) => typeof key !== 'string' || !keys.includes(key),
 	);
 	const first = unknown[0];
 	if (first === undefined) return;
 	const more =
 		unknown.length > 1 ? ` and ${unknown.length - 1} more unknown` : '';
-	throw new PgConvergeRefusalError(
-		'invalid-options',
-		[],
-		`converge refuses unknown option ${quotedOptionKey(first)}${more}; the published options are ${convergePgOptionKeys.join(', ')}, and the target schema and casing come from the physical model`,
+	throw invalidInput(
+		`migration refuses unknown ${argument} key ${quotedKey(first)}${more}; the published keys are ${keys.join(', ')}`,
 	);
 }
 
-/**
- * Converges a database to a physical model. The call is refused
- * `unsupported-change` when the live index of a declared name is valid, is not
- * owned by an assert, sits on a table that is managed or being adopted by the
- * call, and differs from its declaration only in a key collation, an operator
- * class of the same name, or operator-class parameters: in check and apply mode
- * for an index with no ledger event at its address, and in apply mode only for
- * a stale record (see the converge guide, "Concurrent reindex").
- *
- * Index records that went stale after `REINDEX … CONCURRENTLY` are reported in
- * `ledgerMaintenance`; the rule is in the converge guide, "Concurrent reindex".
- */
-export function convergePg(
-	pool: Pool,
-	physical: PgPhysicalModel,
-	options?: ConvergePgOptions,
-): Promise<PgConvergeResult>;
-export function convergePg(
-	pool: Pool,
-	physical: PgPhysicalModel,
-	options: ConvergePgCheckOptions,
-): Promise<PgConvergeCheckResult>;
-export function convergePg(
-	pool: Pool,
-	physical: PgPhysicalModel,
-	options: ConvergePgOptions | ConvergePgCheckOptions,
-): Promise<PgConvergeResult | PgConvergeCheckResult>;
-// Repeats the check signature last: `Parameters`, `ReturnType` and, under
-// `strictBindCallApply`, `call`, `apply` and a `bind` that presets arguments
-// read only the final overload, which was the check signature before the
-// union overload existed. A `bind` of `this` alone keeps every overload.
-export function convergePg(
-	pool: Pool,
-	physical: PgPhysicalModel,
-	options: ConvergePgCheckOptions,
-): Promise<PgConvergeCheckResult>;
-export function convergePg(
-	pool: Pool,
-	physical: PgPhysicalModel,
-	options: ConvergePgOptions | ConvergePgCheckOptions = {},
-): Promise<PgConvergeResult | PgConvergeCheckResult> {
+function admitPhysicalModel(physical: PgPhysicalModel): PgPhysicalModel {
+	if (
+		physical === null ||
+		typeof physical !== 'object' ||
+		Array.isArray(physical)
+	)
+		throw invalidInput('migration program.physical must be a physical model');
+	const schema = physical.schema;
 	try {
-		validateIdentifier(physical.schema, 'schema');
+		validateIdentifier(schema, 'schema');
 	} catch (error) {
-		throw new PgConvergeRefusalError(
-			'invalid-options',
-			[],
-			`converge refuses physical schema ${escapeDiagnosticText(String(physical.schema))}: ${escapeDiagnosticText(error instanceof Error ? error.message : String(error))}`,
+		const detail = error instanceof Error ? error.message : String(error);
+		const display =
+			typeof schema === 'string' ? ` ${escapeDiagnosticText(schema)}` : '';
+		throw invalidInput(
+			`migration refuses physical schema${display}: ${escapeDiagnosticText(detail)}`,
 		);
 	}
-	refuseUnpublishedOptionKeys(options);
+	const snapshot = resolvePgMigrationSnapshot(physical, schema);
+	if (!snapshot)
+		throw invalidInput(
+			'migration program.physical must preserve the snapshot from createPgPhysicalModel',
+		);
+	return snapshot;
+}
+
+/**
+ * Migrate the target of an admitted physical model. Index records made stale
+ * by `REINDEX … CONCURRENTLY` are reported in `ledgerMaintenance`. See the
+ * migration guide, "Concurrent reindex", for the index admission rules.
+ */
+export function migratePg(
+	pool: Pool,
+	program: PgMigrateProgram,
+	options?: MigratePgOptions & { readonly mode: 'apply' },
+): Promise<PgMigrateResult>;
+export function migratePg(
+	pool: Pool,
+	program: PgMigrateProgram,
+	options: MigratePgOptions & { readonly mode: 'check' },
+): Promise<PgMigrateCheckResult>;
+export function migratePg(
+	pool: Pool,
+	program: PgMigrateProgram,
+	options: MigratePgOptions,
+): Promise<PgMigrateResult | PgMigrateCheckResult>;
+// The final overload retains precise check results for bind, call and apply.
+export function migratePg(
+	pool: Pool,
+	program: PgMigrateProgram,
+	options: MigratePgOptions & { readonly mode: 'check' },
+): Promise<PgMigrateCheckResult>;
+export async function migratePg(
+	pool: Pool,
+	program: PgMigrateProgram,
+	options: MigratePgOptions = {},
+): Promise<PgMigrateResult | PgMigrateCheckResult> {
+	validatePublishedKeys(program, 'program', migratePgProgramKeys);
+	const physical = admitPhysicalModel(program.physical);
+	validatePublishedKeys(options, 'options', migratePgOptionKeys);
+	const {
+		externalIndexes,
+		existingTableIndexes,
+		requireAdoptionController,
+		steps,
+	} = program;
+	const { mode, initialize, allowDropColumns, allowEventTriggers } = options;
+	const admitted: MigratePgInternalBaseOptions = {
+		...(externalIndexes === undefined ? {} : { externalIndexes }),
+		...(existingTableIndexes === undefined ? {} : { existingTableIndexes }),
+		...(requireAdoptionController === undefined
+			? {}
+			: { requireAdoptionController }),
+		...(steps === undefined ? {} : { steps }),
+		...(initialize === undefined ? {} : { initialize }),
+		...(allowDropColumns === undefined ? {} : { allowDropColumns }),
+		...(allowEventTriggers === undefined ? {} : { allowEventTriggers }),
+	};
+	const internalOptions:
+		| MigratePgInternalOptions
+		| MigratePgInternalCheckOptions =
+		mode === 'check'
+			? { ...admitted, mode }
+			: {
+					...admitted,
+					...(mode === undefined ? {} : { mode }),
+				};
 	return convergePgPhysical(
 		pool,
 		physical,
-		physicalConvergeOptions(physical, options),
+		physicalConvergeOptions(physical, internalOptions),
 	);
 }

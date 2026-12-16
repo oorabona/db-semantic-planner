@@ -39,21 +39,21 @@ export {
 } from './ddl/schema-diff.js';
 export type {
 	PgApplicationStepTx,
-	PgConvergeApplicationStep,
-	PgConvergeAssertStep,
-	PgConvergeOnceStep,
+	PgMigrateApplicationStep,
+	PgMigrateAssertStep,
+	PgMigrateOnceStep,
 } from './transition/application-step.js';
 export {
-	type ConvergePgBaseOptions,
-	type ConvergePgCheckOptions,
-	type ConvergePgOptions,
-	convergePg,
-	type PgConvergeCheckResult,
-	type PgConvergeInitializationFailure,
-	type PgConvergePlannedStep,
-	type PgConvergeRefusalChange,
-	PgConvergeRefusalError,
-	type PgConvergeResult,
+	type MigratePgInternalBaseOptions,
+	type MigratePgInternalCheckOptions,
+	type MigratePgInternalOptions,
+	migratePgInternal,
+	type PgMigrateCheckResult,
+	type PgMigrateInitializationFailure,
+	type PgMigratePlannedStep,
+	type PgMigrateRefusalChange,
+	PgMigrateRefusalError,
+	type PgMigrateResult,
 } from './transition/converge.js';
 export { readStaleIndexCandidates } from './transition/converge-index-plan.js';
 export {

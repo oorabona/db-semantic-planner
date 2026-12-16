@@ -1,8 +1,8 @@
 import {
 	escapeDiagnosticText,
-	type PgConvergeRefusal,
-	PgConvergeRefusalError,
-	type PgConvergeResult,
+	type PgMigrateRefusal,
+	PgMigrateRefusalError,
+	type PgMigrateResult,
 } from '@dbsp/adapter-pgsql';
 import { ModelIRImpl } from '@dbsp/core';
 import pg from 'pg';
@@ -30,18 +30,18 @@ function dependencies(overrides: Partial<MigrateDeps> = {}) {
 		end,
 		loadSchema: vi.fn().mockResolvedValue(loaded),
 		createDbConnection: vi.fn().mockResolvedValue({ pool }),
-		converge: vi.fn(),
+		migrate: vi.fn(),
 		...overrides,
 	};
 }
 
 async function migrate(
-	result: PgConvergeResult,
+	result: PgMigrateResult,
 	overrides: Partial<MigrateDeps> = {},
 	options: Record<string, unknown> = {},
 ) {
 	const deps = dependencies({
-		converge: vi.fn().mockResolvedValue(result),
+		migrate: vi.fn().mockResolvedValue(result),
 		...overrides,
 	});
 	const value = await runMigrate('schema.ts', { db, ...options }, deps);
@@ -125,10 +125,10 @@ describe('dbsp migrate outcomes', () => {
 		'database-read-only',
 		'execution-refused',
 		'adoption-refused',
-	] satisfies readonly PgConvergeRefusal[])(
+	] satisfies readonly PgMigrateRefusal[])(
 		'%s refusal maps exhaustively',
 		async (refusal) => {
-			const error = new PgConvergeRefusalError(
+			const error = new PgMigrateRefusalError(
 				refusal,
 				[{ kind: 'create_index', table: 'accounts', details: 'unsafe' }],
 				'database detail',
@@ -138,7 +138,7 @@ describe('dbsp migrate outcomes', () => {
 			);
 			const { value } = await migrate(
 				{ kind: 'no-drift', applied: [] },
-				{ converge: vi.fn().mockRejectedValue(error) },
+				{ migrate: vi.fn().mockRejectedValue(error) },
 			);
 			expect(value.outcome).toBe(refusal);
 			expect(value.exitCode).toBe(exitCodeForMigrateOutcome(refusal));
@@ -149,7 +149,7 @@ describe('dbsp migrate outcomes', () => {
 
 	it('exits 75 for an index removal converge cannot prove it manages, keeping the raw index name', async () => {
 		const index = 'idx_accounts\nlegacy';
-		const error = new PgConvergeRefusalError(
+		const error = new PgMigrateRefusalError(
 			'unmanaged-object',
 			[
 				{
@@ -163,7 +163,7 @@ describe('dbsp migrate outcomes', () => {
 		);
 		const { value } = await migrate(
 			{ kind: 'no-drift', applied: [] },
-			{ converge: vi.fn().mockRejectedValue(error) },
+			{ migrate: vi.fn().mockRejectedValue(error) },
 		);
 		expect(value.outcome).toBe('unmanaged-object');
 		expect(value.exitCode).toBe(75);
@@ -173,7 +173,7 @@ describe('dbsp migrate outcomes', () => {
 	it('maps a non-refusal throw to migrate-failed and escapes its human text', async () => {
 		const { value } = await migrate(
 			{ kind: 'no-drift', applied: [] },
-			{ converge: vi.fn().mockRejectedValue(new Error('bad\nreply')) },
+			{ migrate: vi.fn().mockRejectedValue(new Error('bad\nreply')) },
 		);
 		expect(value).toMatchObject({ outcome: 'migrate-failed', exitCode: 29 });
 		expect(formatMigrateHuman(value, db)).toContain('bad\\nreply');
@@ -186,7 +186,7 @@ describe('dbsp migrate outcomes', () => {
 		const value = await runMigrate('schema.ts', { db }, deps);
 		expect(value).toMatchObject({ outcome: 'load-failed', exitCode: 27 });
 		expect(deps.createDbConnection).not.toHaveBeenCalled();
-		expect(deps.converge).not.toHaveBeenCalled();
+		expect(deps.migrate).not.toHaveBeenCalled();
 	});
 
 	it('refuses a physical-name collision before creating a database connection', async () => {
@@ -221,7 +221,7 @@ describe('dbsp migrate outcomes', () => {
 		expect(value).toMatchObject({ outcome: 'migrate-failed', exitCode: 29 });
 		expect(value.error).toContain('PostgreSQL physical name collision');
 		expect(deps.createDbConnection).not.toHaveBeenCalled();
-		expect(deps.converge).not.toHaveBeenCalled();
+		expect(deps.migrate).not.toHaveBeenCalled();
 	});
 
 	it.each(['missing', ':index', 'table:'])(
@@ -244,27 +244,24 @@ describe('dbsp migrate outcomes', () => {
 			loadSchema: vi
 				.fn()
 				.mockResolvedValue({ ...loaded, dbCasing: 'snake_case' }),
-			converge: vi.fn().mockResolvedValue({ kind: 'no-drift', applied: [] }),
+			migrate: vi.fn().mockResolvedValue({ kind: 'no-drift', applied: [] }),
 		});
 		await runMigrate(
 			'schema.ts',
 			{ db, schema: 'tenant', externalIndex: ['a:b:c'] },
 			deps,
 		);
-		expect(deps.converge).toHaveBeenCalledWith(
-			deps.pool,
-			expect.objectContaining({ schema: 'tenant' }),
-			{ externalIndexes: [{ table: 'a', name: 'b:c' }] },
-		);
+		expect(deps.migrate).toHaveBeenCalledWith(deps.pool, {
+			physical: expect.objectContaining({ schema: 'tenant' }),
+			externalIndexes: [{ table: 'a', name: 'b:c' }],
+		});
 	});
 
 	it('omits absent casing and external index keys', async () => {
 		const { deps } = await migrate({ kind: 'no-drift', applied: [] });
-		expect(deps.converge).toHaveBeenCalledWith(
-			deps.pool,
-			expect.objectContaining({ schema: 'public' }),
-			{},
-		);
+		expect(deps.migrate).toHaveBeenCalledWith(deps.pool, {
+			physical: expect.objectContaining({ schema: 'public' }),
+		});
 	});
 
 	it('ends the pool once after successful, refused, and thrown convergence', async () => {
@@ -276,15 +273,15 @@ describe('dbsp migrate outcomes', () => {
 		const refusal = await migrate(
 			{ kind: 'no-drift', applied: [] },
 			{
-				converge: vi
+				migrate: vi
 					.fn()
-					.mockRejectedValue(new PgConvergeRefusalError('busy', [])),
+					.mockRejectedValue(new PgMigrateRefusalError('busy', [])),
 			},
 		);
 		expect(refusal.deps.end).toHaveBeenCalledTimes(1);
 		const failed = await migrate(
 			{ kind: 'no-drift', applied: [] },
-			{ converge: vi.fn().mockRejectedValue(new Error('database rejected')) },
+			{ migrate: vi.fn().mockRejectedValue(new Error('database rejected')) },
 		);
 		expect(failed.deps.end).toHaveBeenCalledTimes(1);
 	});
@@ -296,7 +293,7 @@ describe('dbsp migrate outcomes', () => {
 			.mockRejectedValue(new Error('close failed'));
 		const deps = dependencies({
 			createDbConnection: vi.fn().mockResolvedValue({ pool }),
-			converge: vi
+			migrate: vi
 				.fn()
 				.mockResolvedValue({ kind: 'applied', applied: ['create-table'] }),
 		});
@@ -315,9 +312,9 @@ describe('dbsp migrate outcomes', () => {
 			{ db },
 			{
 				...deps,
-				converge: vi
+				migrate: vi
 					.fn()
-					.mockRejectedValue(new PgConvergeRefusalError('busy', [])),
+					.mockRejectedValue(new PgMigrateRefusalError('busy', [])),
 			},
 		);
 		expect(refused).toMatchObject({
@@ -354,7 +351,7 @@ describe('dbsp migrate outcomes', () => {
 		vi.spyOn(pool, 'end').mockRejectedValue(new Error('close failed'));
 		const deps = dependencies({
 			createDbConnection: vi.fn().mockResolvedValue({ pool }),
-			converge: vi
+			migrate: vi
 				.fn()
 				.mockResolvedValue({ kind: 'applied', applied: ['create\ntable'] }),
 		});
@@ -369,10 +366,10 @@ describe('dbsp migrate outcomes', () => {
 		const { value } = await migrate(
 			{ kind: 'no-drift', applied: [] },
 			{
-				converge: vi
+				migrate: vi
 					.fn()
 					.mockRejectedValue(
-						new PgConvergeRefusalError(
+						new PgMigrateRefusalError(
 							'recovery-required',
 							[],
 							'detail\nnext',
@@ -403,10 +400,10 @@ describe('dbsp migrate outcomes', () => {
 		const { value } = await migrate(
 			{ kind: 'no-drift', applied: [] },
 			{
-				converge: vi
+				migrate: vi
 					.fn()
 					.mockRejectedValue(
-						new PgConvergeRefusalError(
+						new PgMigrateRefusalError(
 							'recovery-required',
 							[],
 							detail,
@@ -433,10 +430,10 @@ describe('dbsp migrate outcomes', () => {
 		const { value } = await migrate(
 			{ kind: 'no-drift', applied: [] },
 			{
-				converge: vi
+				migrate: vi
 					.fn()
 					.mockRejectedValue(
-						new PgConvergeRefusalError(
+						new PgMigrateRefusalError(
 							'recovery-required',
 							[],
 							undefined,
@@ -463,10 +460,10 @@ describe('dbsp migrate outcomes', () => {
 		const { value } = await migrate(
 			{ kind: 'no-drift', applied: [] },
 			{
-				converge: vi
+				migrate: vi
 					.fn()
 					.mockRejectedValue(
-						new PgConvergeRefusalError(
+						new PgMigrateRefusalError(
 							'recovery-required',
 							[],
 							undefined,
@@ -588,7 +585,7 @@ describe('dbsp migrate outcomes', () => {
 			'Command-line syntax errors (an unknown option, a missing --db or schema file) exit 1 with { status, error } under --format json, as for every dbsp command.',
 		);
 		expect(help).toContain(
-			'invalid-options (70): an --external-index or --format value is malformed, or convergePg refused its options',
+			'invalid-options (70): an --external-index or --format value is malformed, or migratePg refused its arguments',
 		);
 	});
 
@@ -611,7 +608,7 @@ describe('dbsp migrate outcomes', () => {
 	it('redacts both URL and authority password from all renderer diagnostic fields', async () => {
 		const { value } = await migrate(
 			{ kind: 'no-drift', applied: [] },
-			{ converge: vi.fn().mockRejectedValue(new Error(`${db} top-secret`)) },
+			{ migrate: vi.fn().mockRejectedValue(new Error(`${db} top-secret`)) },
 		);
 		for (const rendered of [
 			JSON.stringify(formatMigrateJson(value, db)),
@@ -635,7 +632,7 @@ describe('dbsp migrate outcomes', () => {
 			{ db: queryDb },
 			dependencies({
 				createDbConnection: vi.fn().mockResolvedValue({ pool }),
-				converge: vi.fn().mockResolvedValue({
+				migrate: vi.fn().mockResolvedValue({
 					kind: 'transport-ambiguous',
 					detail: 'query secret query%20secret second',
 				}),
@@ -644,7 +641,7 @@ describe('dbsp migrate outcomes', () => {
 		const failed = await migrate(
 			{ kind: 'no-drift', applied: [] },
 			{
-				converge: vi
+				migrate: vi
 					.fn()
 					.mockRejectedValue(new Error('query secret query%20secret second')),
 			},
@@ -667,10 +664,10 @@ describe('dbsp migrate outcomes', () => {
 		const { value } = await migrate(
 			{ kind: 'no-drift', applied: [] },
 			{
-				converge: vi
+				migrate: vi
 					.fn()
 					.mockRejectedValue(
-						new PgConvergeRefusalError('unsupported-change', [
+						new PgMigrateRefusalError('unsupported-change', [
 							{ kind: 'create_index', table: 'accounts', details: 'unsafe' },
 						]),
 					),
@@ -812,7 +809,7 @@ describe('dbsp migrate ledger maintenance', () => {
 			{ db },
 			dependencies({
 				createDbConnection: vi.fn().mockResolvedValue({ pool }),
-				converge: vi.fn().mockResolvedValue({
+				migrate: vi.fn().mockResolvedValue({
 					kind: 'no-drift',
 					applied: [],
 					ledgerMaintenance: maintenance,
@@ -863,7 +860,7 @@ describe('dbsp migrate ledger maintenance', () => {
 			{ db },
 			dependencies({
 				createDbConnection: vi.fn().mockResolvedValue({ pool }),
-				converge: vi.fn().mockResolvedValue({
+				migrate: vi.fn().mockResolvedValue({
 					kind: 'no-drift',
 					applied: [],
 					ledgerMaintenance: leaking,

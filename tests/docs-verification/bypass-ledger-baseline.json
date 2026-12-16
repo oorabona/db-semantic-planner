@@ -72,6 +72,11 @@
 			"heuristic-fragment": 0
 		},
 		"packages/docs/guide/converge.md": {
+			"explicit-skip": 0,
+			"real-db-only": 0,
+			"heuristic-fragment": 0
+		},
+		"packages/docs/guide/migrate.md": {
 			"explicit-skip": 3,
 			"real-db-only": 2,
 			"heuristic-fragment": 0

@@ -121,6 +121,10 @@ export class PgPhysicalModelInputError extends Error {
 }
 
 const physicalIndexInputs = Symbol('PostgreSQL index allocation inputs');
+const physicalModelOrigins = new WeakMap<
+	ReadonlyMap<string, TableIR>,
+	PgPhysicalModel
+>();
 
 export interface PgPhysicalModel {
 	readonly mode: 'logical' | 'physical';
@@ -131,6 +135,29 @@ export interface PgPhysicalModel {
 	readonly model: ModelIR;
 	readonly inventory: PhysicalNameInventory;
 	readonly claims: readonly PgPhysicalNameClaim[];
+}
+
+/** Recover the immutable factory model from a coherent copy at migration admission. */
+export function resolvePgMigrationSnapshot(
+	physical: PgPhysicalModel,
+	admittedSchema: string,
+): PgPhysicalModel | undefined {
+	if (!Object.hasOwn(physical, physicalIndexInputs)) return undefined;
+	const inputs = physical[physicalIndexInputs];
+	const original =
+		inputs === undefined ? undefined : physicalModelOrigins.get(inputs);
+	if (
+		original === undefined ||
+		original.schema !== admittedSchema ||
+		original.mode !== physical.mode ||
+		original.fkAutoIndex !== physical.fkAutoIndex ||
+		original.automaticIndexes !== physical.automaticIndexes ||
+		original.model !== physical.model ||
+		original.inventory !== physical.inventory ||
+		original.claims !== physical.claims
+	)
+		return undefined;
+	return original;
 }
 
 /** Resolve the desired allocation against the namespace that will execute it. */
@@ -722,7 +749,7 @@ export function createPgPhysicalModel(
 		physical ? name : (value) => value,
 	);
 	const inventory = createPhysicalNameInventory(entries);
-	return Object.freeze({
+	const physicalModel: PgPhysicalModel = Object.freeze({
 		mode: input.mode,
 		schema: input.schema,
 		fkAutoIndex,
@@ -732,6 +759,8 @@ export function createPgPhysicalModel(
 		inventory,
 		claims: Object.freeze(claims.values),
 	});
+	physicalModelOrigins.set(indexInputTables, physicalModel);
+	return physicalModel;
 }
 
 const tableFields = {

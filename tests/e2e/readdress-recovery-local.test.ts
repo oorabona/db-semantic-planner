@@ -16,7 +16,7 @@ import {
 } from '@dbsp/adapter-pgsql';
 import {
 	appendPgLedgerResolution,
-	convergePg,
+	migratePgInternal,
 	recoverPgAdmittedReaddressPair,
 } from '@dbsp/adapter-pgsql/internal';
 import { projectLedgerChain, transitionPlanDigest } from '@dbsp/core/internal';
@@ -531,20 +531,24 @@ describe('unit 12 re-address recovery (SC-53…58)', {
 			getRelationsTo: () => [],
 			isAmbiguous: () => ({ ambiguous: false, options: [] }),
 		};
-		await expect(convergePg(pool, desired, { schema })).resolves.toMatchObject({
+		await expect(
+			migratePgInternal(pool, desired, { schema }),
+		).resolves.toMatchObject({
 			kind: 'applied',
 		});
 		await pool.query(
 			`REINDEX INDEX CONCURRENTLY ${quote(schema)}.${quote(index.name)}`,
 		);
-		await expect(convergePg(pool, desired, { schema })).resolves.toEqual({
-			kind: 'no-drift',
-			applied: [],
-			ledgerMaintenance: {
-				rerecordedIndexes: [{ table: 'source', index: index.name }],
-				unprovedIndexes: [],
+		await expect(migratePgInternal(pool, desired, { schema })).resolves.toEqual(
+			{
+				kind: 'no-drift',
+				applied: [],
+				ledgerMaintenance: {
+					rerecordedIndexes: [{ table: 'source', index: index.name }],
+					unprovedIndexes: [],
+				},
 			},
-		});
+		);
 		const chain = await readPgLedgerAddressChain(
 			pool,
 			{ scope: 'schema', schema },

@@ -31,7 +31,7 @@ import {
 	processReinitializePreflightScopes,
 	REINITIALIZE_PREFLIGHT_LOCK_TIMEOUT_SQL,
 	renderReinitializePreflightCreationGrantSql,
-	runPgConvergeInitializationPreflight,
+	runPgMigrateInitializationPreflight,
 	runPgReinitializePreflight,
 	selectReinitializeAdoptionCandidates,
 } from './reinitialize-preflight.js';
@@ -416,7 +416,7 @@ describe('reinitialize-preflight pure decisions', () => {
 				return { rows: [] };
 			return { rows: [] };
 		});
-		const report = await runPgConvergeInitializationPreflight({
+		const report = await runPgMigrateInitializationPreflight({
 			pool: { connect: async () => ({ query, release: vi.fn() }) },
 			schema: 'tenant_a',
 			pristineRelationNames: ['legacy_items'],
@@ -518,7 +518,7 @@ describe('reinitialize-preflight pure decisions', () => {
 		});
 		const connect = vi.fn(async () => ({ query, release: vi.fn() }));
 		const pool = { connect };
-		const report = await runPgConvergeInitializationPreflight({
+		const report = await runPgMigrateInitializationPreflight({
 			pool,
 			schema: 'tenant_a',
 		});
@@ -643,7 +643,7 @@ describe('reinitialize-preflight pure decisions', () => {
 		const connect = vi.fn(async () => ({ query, release: vi.fn() }));
 		const pool = { connect };
 
-		const convergence = await runPgConvergeInitializationPreflight({
+		const convergence = await runPgMigrateInitializationPreflight({
 			pool,
 			schema: 'tenant_a',
 		});
@@ -733,7 +733,7 @@ describe('reinitialize-preflight pure decisions', () => {
 			});
 			const connect = vi.fn(async () => ({ query, release: vi.fn() }));
 
-			const report = await runPgConvergeInitializationPreflight({
+			const report = await runPgMigrateInitializationPreflight({
 				pool: { connect },
 				schema: 'tenant_a',
 			});

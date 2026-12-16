@@ -38,7 +38,7 @@ export interface PgApplicationStepTx {
 	): Promise<{ readonly rows: readonly Row[] }>;
 }
 
-interface PgConvergeApplicationStepBase {
+interface PgMigrateApplicationStepBase {
 	readonly id: string;
 	readonly digest: string;
 	readonly scope?: 'schema';
@@ -47,12 +47,12 @@ interface PgConvergeApplicationStepBase {
 	readonly statementTimeoutMs?: number;
 }
 
-export interface PgConvergeOnceStep extends PgConvergeApplicationStepBase {
+export interface PgMigrateOnceStep extends PgMigrateApplicationStepBase {
 	readonly kind: 'once';
 	readonly apply: (tx: PgApplicationStepTx) => Promise<void> | void;
 }
 
-export interface PgConvergeAssertOwnership {
+export interface PgMigrateAssertOwnership {
 	readonly checks?: readonly {
 		readonly table: string;
 		readonly name: string;
@@ -88,10 +88,10 @@ export interface PgApplicationStepResolvedOwnedCheck {
 	readonly expression: string;
 }
 
-export interface PgConvergeAssertStep extends PgConvergeApplicationStepBase {
+export interface PgMigrateAssertStep extends PgMigrateApplicationStepBase {
 	readonly kind: 'assert';
 	/** Declaration surfaces maintained by this assertion rather than converge. */
-	readonly owns?: PgConvergeAssertOwnership;
+	readonly owns?: PgMigrateAssertOwnership;
 	readonly inspect: (
 		tx: PgApplicationStepTx,
 		owned: PgApplicationStepOwnedState,
@@ -102,11 +102,9 @@ export interface PgConvergeAssertStep extends PgConvergeApplicationStepBase {
 	) => Promise<void> | void;
 }
 
-export type PgConvergeApplicationStep =
-	| PgConvergeOnceStep
-	| PgConvergeAssertStep;
+export type PgMigrateApplicationStep = PgMigrateOnceStep | PgMigrateAssertStep;
 
-export type ValidatedPgConvergeApplicationStep = PgConvergeApplicationStep;
+export type ValidatedPgMigrateApplicationStep = PgMigrateApplicationStep;
 
 export type PgPlannedApplicationStep =
 	| {
@@ -146,7 +144,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return prototype === Object.prototype || prototype === null;
 }
 
-function validateOwns(owns: unknown): PgConvergeAssertOwnership {
+function validateOwns(owns: unknown): PgMigrateAssertOwnership {
 	if (!isPlainObject(owns))
 		throw new PgApplicationStepError(
 			'application-step-failed',
@@ -238,9 +236,9 @@ function validateOwns(owns: unknown): PgConvergeAssertOwnership {
 }
 
 /** Validate before a pool client is acquired; wording deliberately omits caller data. */
-export function validatePgConvergeApplicationSteps(
+export function validatePgMigrateApplicationSteps(
 	steps: unknown,
-): readonly ValidatedPgConvergeApplicationStep[] {
+): readonly ValidatedPgMigrateApplicationStep[] {
 	if (steps === undefined) return [];
 	if (!Array.isArray(steps))
 		throw new PgApplicationStepError(
@@ -266,7 +264,7 @@ export function validatePgConvergeApplicationSteps(
 		const statementTimeoutMs = step.statementTimeoutMs;
 		const apply = step.apply;
 		const inspect = step.inspect;
-		const hasOwns = Object.hasOwn(step, 'owns');
+		const hasOwns = 'owns' in step;
 		const owns = hasOwns ? step.owns : undefined;
 		if (kind !== 'once' && kind !== 'assert')
 			throw new PgApplicationStepError(
@@ -350,7 +348,7 @@ export function validatePgConvergeApplicationSteps(
 					...(statementTimeoutMs === undefined
 						? {}
 						: { statementTimeoutMs: statementTimeoutMs as number }),
-					apply: apply as PgConvergeOnceStep['apply'],
+					apply: apply as PgMigrateOnceStep['apply'],
 				}
 			: {
 					kind: 'assert',
@@ -365,8 +363,8 @@ export function validatePgConvergeApplicationSteps(
 						? {}
 						: { statementTimeoutMs: statementTimeoutMs as number }),
 					...(validatedOwns === undefined ? {} : { owns: validatedOwns }),
-					inspect: inspect as PgConvergeAssertStep['inspect'],
-					apply: apply as PgConvergeAssertStep['apply'],
+					inspect: inspect as PgMigrateAssertStep['inspect'],
+					apply: apply as PgMigrateAssertStep['apply'],
 				};
 	});
 }
@@ -386,7 +384,7 @@ function home(schema: string): LedgerHome {
 	return { scope: 'schema', schema };
 }
 
-function declaration(step: PgConvergeApplicationStep): LedgerPayload {
+function declaration(step: PgMigrateApplicationStep): LedgerPayload {
 	return {
 		value: { id: step.id, digest: step.digest, step: step.kind },
 		digest: step.digest,
@@ -395,7 +393,7 @@ function declaration(step: PgConvergeApplicationStep): LedgerPayload {
 
 function isRecordedOnce(
 	payload: LedgerPayload | undefined,
-	step: PgConvergeOnceStep,
+	step: PgMigrateOnceStep,
 ): boolean {
 	const value = payload?.value;
 	return Boolean(
@@ -573,7 +571,7 @@ async function admission(
 	client: PoolClient,
 	database: string,
 	schema: string,
-	step: PgConvergeApplicationStep,
+	step: PgMigrateApplicationStep,
 ) {
 	const stepAddress = address(database, schema, step.id);
 	const chain = await readPgLedgerAddressChain(
@@ -659,7 +657,7 @@ async function admission(
 }
 
 async function inspectPgApplicationStep(
-	step: PgConvergeAssertStep,
+	step: PgMigrateAssertStep,
 	client: PoolClient,
 	owned: PgApplicationStepOwnedState,
 	onCallback?: () => void,
@@ -681,7 +679,7 @@ async function inspectPgApplicationStep(
 
 function assertPgApplicationStepSessionHealthy(
 	client: PoolClient,
-	step: PgConvergeApplicationStep,
+	step: PgMigrateApplicationStep,
 ): void {
 	if (readPgOutcomeSessionCompromise(client))
 		throw new PgApplicationStepError(
@@ -730,7 +728,7 @@ function hasScratchCleanupFailure(error: unknown): boolean {
 async function renderPgApplicationStepOwnedChecks(
 	client: PoolClient,
 	schema: string,
-	step: PgConvergeAssertStep,
+	step: PgMigrateAssertStep,
 	checks: readonly PgApplicationStepResolvedOwnedCheck[],
 	configureScope: boolean,
 ): Promise<PgApplicationStepOwnedState> {
@@ -816,7 +814,7 @@ async function admitPgApplicationStepsDuringPlanning(
 		readonly database: string;
 		readonly schema: string;
 	},
-	steps: readonly PgConvergeApplicationStep[],
+	steps: readonly PgMigrateApplicationStep[],
 ): Promise<ReadonlySet<string>> {
 	let begun = false;
 	let completed = false;
@@ -855,7 +853,7 @@ async function inspectPgApplicationStepDuringPlanning(
 		>;
 		readonly onApplicationStepCallback?: () => void;
 	},
-	step: PgConvergeAssertStep,
+	step: PgMigrateAssertStep,
 ): Promise<'healthy' | 'unhealthy'> {
 	let begun = false;
 	let completed = false;
@@ -896,7 +894,7 @@ export async function planPgApplicationSteps(input: {
 	readonly client: PoolClient;
 	readonly database: string;
 	readonly schema: string;
-	readonly steps: readonly PgConvergeApplicationStep[];
+	readonly steps: readonly PgMigrateApplicationStep[];
 	readonly hasPendingGeneratedWork?: boolean;
 	readonly check?: boolean;
 	readonly ownedChecks?: ReadonlyMap<
@@ -955,8 +953,8 @@ export async function runPgApplicationSteps(input: {
 	readonly client: PoolClient;
 	readonly database: string;
 	readonly schema: string;
-	readonly phase: PgConvergeApplicationStep['phase'];
-	readonly steps: readonly PgConvergeApplicationStep[];
+	readonly phase: PgMigrateApplicationStep['phase'];
+	readonly steps: readonly PgMigrateApplicationStep[];
 	readonly ownedChecks?: ReadonlyMap<
 		string,
 		readonly PgApplicationStepResolvedOwnedCheck[]

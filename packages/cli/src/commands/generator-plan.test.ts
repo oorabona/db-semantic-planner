@@ -81,7 +81,7 @@ describe('generated managed-step dependencies', () => {
 				dryRun: true,
 			}),
 		).rejects.toThrow(
-			'sequence adoption is available through convergePg / dbsp migrate',
+			'sequence adoption is available through migratePg / dbsp migrate',
 		);
 		expect(generator.createDbConnection).not.toHaveBeenCalled();
 		expect(generator.comparePgDatabaseSchema).not.toHaveBeenCalled();

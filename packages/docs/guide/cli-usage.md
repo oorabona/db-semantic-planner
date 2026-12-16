@@ -7,10 +7,9 @@ title: CLI Usage
 `dbsp` reaches one managed DDL executor from two commands. The reviewed path is
 plan a change, then apply it: a no-argument `apply` creates, persists, and
 presents a fresh managed run, and an `apply <run-id>` executes exactly that
-replayable recorded run. `dbsp migrate` converges a schema file without review
-and admits only additions, declared adoptions, index records and the removal of
-indexes dbsp manages that the schema file no longer declares. There is no migration-file
-`apply` or `rollback` workflow.
+replayable recorded run. `dbsp migrate` applies supported startup changes from a schema file
+without review. These include additions, eligible columns becoming nullable, declared adoptions,
+and maintenance of managed indexes. There is no migration-file `apply` or `rollback` workflow.
 
 ## Managed workflow
 
@@ -22,7 +21,7 @@ indexes dbsp manages that the schema file no longer declares. There is no migrat
 | `dbsp reconcile <run-id>` | Classify a previously recorded run against live state. |
 | `dbsp release <address>` | Release managed authority when its safety checks permit it. |
 | `dbsp preflight --reinitialize` | Check and explicitly reinitialize a managed ledger when allowed. |
-| `dbsp migrate <schema-file>` | Converge the schema to the file without review, through `convergePg`. |
+| `dbsp migrate <schema-file>` | Apply startup schema changes without review through `migratePg`. |
 
 ```bash
 dbsp plan ./schema.ts --db "$DATABASE_URL" --schema "$DBSP_SCHEMA"
@@ -61,10 +60,9 @@ transition planning; commands do not remap declared names themselves.
 dbsp migrate ./schema.ts --db "$DATABASE_URL" --schema "$DBSP_SCHEMA" --format json
 ```
 
-`dbsp migrate` runs [`convergePg`](./converge.md) once: it creates what the
-schema file adds, adopts the tables and sequences it marks `adopt: true`, records
-the indexes of the tables it manages, drops an index it manages once the schema
-file stops declaring it, and refuses any other change before sending DDL. `dbsp plan` and `dbsp apply`
+`dbsp migrate` runs [`migratePg`](./migrate.md) once. The migration guide lists the
+changes it admits before sending DDL, including declared adoptions, additions,
+eligible columns becoming nullable and managed index maintenance. `dbsp plan` and `dbsp apply`
 adopt tables only; they refuse a sequence marked `adopt: true`. It asks for no confirmation and has no dry
 run; review a change with `dbsp plan` instead. The schema needs its ledger
 first, from `dbsp preflight --reinitialize`. Name each index you manage
