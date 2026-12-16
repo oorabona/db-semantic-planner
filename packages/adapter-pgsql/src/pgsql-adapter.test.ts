@@ -509,9 +509,17 @@ describe('owned compiled reads', () => {
 				...compile(report),
 				resultProjection: 'different adapter projection',
 			});
-			expect(() => read('verification', compiler, mismatchedFresh)).toThrow(
-				/Compile cache verification failed.*at resultProjection/,
-			);
+			// This deliberately rejected comparison is outside the verification receipt.
+			const counts = observeCompileCache();
+			const saved = { ...counts, verified: { ...counts.verified } };
+			try {
+				expect(() => read('verification', compiler, mismatchedFresh)).toThrow(
+					/Compile cache verification failed.*at resultProjection/,
+				);
+			} finally {
+				Object.assign(counts, saved);
+			}
+			expect(() => read('verification')).not.toThrow();
 		}
 	});
 
