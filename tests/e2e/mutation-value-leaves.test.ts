@@ -22605,9 +22605,10 @@ describe('NQL projection identifiers before SQL submission', () => {
 					const [execution] = await Promise.allSettled([
 						orm.nql`${nqlRaw(source)}`.all(),
 					]);
-					const selects = submittedWrites(
-						spy.mock.calls,
-						'SELECT projection_roots.',
+					const selects = statementCalls(spy.mock.calls).filter(
+						([statement]) =>
+							typeof statement === 'string' &&
+							/^(SELECT|WITH) /.test(statement),
 					).length;
 					const writes = submittedWrites(
 						spy.mock.calls,
@@ -22675,7 +22676,7 @@ describe('NQL projection identifiers before SQL submission', () => {
 		});
 	});
 
-	it('keeps full NQL aliases in a final read when the server labels coincide', async () => {
+	it('keeps full NQL aliases in a standalone final read when the server labels coincide', async () => {
 		await withObservedProjection(async (check) => {
 			const rows = [{ [first]: 1, [second]: 'other value' }];
 			expect(
@@ -22691,6 +22692,61 @@ describe('NQL projection identifiers before SQL submission', () => {
 			});
 		});
 	});
+
+	it('refuses colliding NQL aliases in a final read using an earlier read binding', async () => {
+		await withObservedProjection(async (check) => {
+			const result = await check(
+				`projection_roots | select id, other | bind saved\nsaved | select id as ${first}, other as ${second}`,
+			);
+			expect(result).toEqual({
+				execution: {
+					status: 'rejected',
+					reason: expect.objectContaining({
+						message: expect.stringContaining('63-byte identifier truncation'),
+					}),
+				},
+				hooks: ['beforeQuery'],
+				selects: 0,
+				writes: 0,
+				marker: 'before',
+			});
+		});
+	});
+
+	it.each(['final read', 'snapshot'] as const)(
+		'refuses colliding NQL aliases in a %s using an earlier mutation binding',
+		(kind) =>
+			withObservedProjection(async (check) => {
+				const firstWrite =
+					"update projection_roots set mark = 'after' where id = 1 | select id, other | bind saved";
+				const read = `saved | select id as ${first}, other as ${second}`;
+				const statements =
+					kind === 'final read'
+						? [firstWrite, read]
+						: [
+								firstWrite,
+								`${read} | bind snapshot`,
+								"update projection_roots set mark = 'later' where id = 1 | select id | bind updated",
+								`snapshot | select ${first}, ${second}`,
+							];
+				expect(await check(statements.join('\n'))).toEqual({
+					execution: {
+						status: 'rejected',
+						reason: expect.objectContaining({
+							message: expect.stringContaining('63-byte identifier truncation'),
+						}),
+					},
+					hooks: [
+						'beforeMutation',
+						['afterMutation', [{ id: 1, other: 'other value' }]],
+						'beforeQuery',
+					],
+					selects: 0,
+					writes: 1,
+					marker: 'before',
+				});
+			}),
+	);
 
 	it('refuses colliding NQL read identifiers before submitting a snapshot used later', async () => {
 		await withObservedProjection(async (check) => {
@@ -22725,7 +22781,7 @@ describe('NQL projection identifiers before SQL submission', () => {
 					'beforeQuery',
 					['afterQuery', rows],
 				],
-				selects: 1,
+				selects: 2,
 				writes: 1,
 				marker: 'after',
 			});

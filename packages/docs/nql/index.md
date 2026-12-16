@@ -71,7 +71,7 @@ The result tables below summarize executed results. Their column headers are the
 columns appear under their database names (`parent_id`) and written aliases as written (`userCount`). Queries run
 through the ORM return model columns under their logical keys (`parentId`).
 
-An NQL read returned directly to the caller preserves the full public aliases, even if PostgreSQL truncates both to the same identifier. Use distinct identifiers within PostgreSQL's 63-byte limit for a read bound for use by a later statement and for mutation `RETURNING` results. NQL refuses collisions after truncation on those paths before submitting the statement.
+A standalone final NQL read preserves full public aliases, even if PostgreSQL truncates both to the same identifier. Use distinct identifiers within PostgreSQL's 63-byte limit for read bindings, final reads that consume an earlier binding, and mutation `RETURNING` results. NQL refuses collisions after truncation before submitting the affected statement.
 
 ### ORM default filters
 
