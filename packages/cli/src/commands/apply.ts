@@ -1161,9 +1161,12 @@ export async function runNoArgumentApply(
 		isUnsupportedRemoval ||
 		(plan.pendingExplicitAdoption === true && plan.proveKind === 'no-drift');
 	const effectivePlan =
-		plan.pendingExplicitAdoption === true && plan.proveKind === 'proven'
+		plan.pendingExplicitAdoption === true &&
+		(plan.proveKind === 'proven' ||
+			plan.pendingAdoptionIdentityTransition !== undefined)
 			? refuseAdoptionCombination(
-					plan.plan?.steps[0]?.operation.operationKind.name ??
+					plan.pendingAdoptionIdentityTransition ??
+						plan.plan?.steps[0]?.operation.operationKind.name ??
 						'a proven transition',
 				)
 			: useGenerator

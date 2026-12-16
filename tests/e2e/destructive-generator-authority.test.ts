@@ -627,6 +627,17 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				]);
 			const oid = (await read()).rows[0]!.oid;
 			expect(oid).toEqual(expect.any(String));
+			const observation = (
+				await pool.query(
+					`SELECT i.indexrelid::text AS oid, i.indrelid::text AS "tableOid",
+				        pg_get_indexdef(i.indexrelid) AS definition, t.spcname AS tablespace
+				 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+				 JOIN pg_database d ON d.datname = current_database()
+				 JOIN pg_tablespace t ON t.oid = COALESCE(NULLIF(c.reltablespace, 0), d.dattablespace)
+				 WHERE i.indexrelid = $1::regclass`,
+					[`${namespace}.${lookup}`],
+				)
+			).rows[0]!;
 			const path = `${process.cwd()}/.unit11-${randomUUID()}.mjs`;
 			schemaFiles.push(path);
 			await writeFile(
@@ -659,6 +670,9 @@ describe('unit 11 destructive generator authority (SC-46…52)', {
 				'create_index',
 				'drop_index',
 			]);
+			expect(applied.plan.sql?.split('\n')).toContain(
+				`-- Before dropping ${namespace}.${quote(lookup)}, verify the reviewed index observation ${JSON.stringify(observation)} and that its dependencies still permit removal.`,
+			);
 			expect(applied.outcome).toBe('execution-failed');
 			await expect(read()).resolves.toMatchObject({ rows: [{ oid }] });
 			await expect(

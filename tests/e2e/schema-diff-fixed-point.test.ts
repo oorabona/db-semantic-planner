@@ -6,6 +6,7 @@
 import {
 	comparePgDatabaseSchema as comparePhysicalDatabase,
 	compareSchemata as comparePhysicalSchemata,
+	createPgAdapter,
 	createPgPhysicalModel,
 	generateDDL as generatePhysicalDDL,
 	generateDownSQL as generatePhysicalDownSQL,
@@ -180,6 +181,8 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			});
 		const lookupName = 'idx_children_parent_id';
 		const qualified = (name: string) => `"${SCHEMA}"."${name}"`;
+		const executableSql = (statement: string) =>
+			statement.replace(/^-- Before dropping [^\n]*\n/u, '');
 		const comparePhysical = (input: PgPhysicalModel) =>
 			comparePhysicalDatabase(adapter, input, {
 				ignoreUnmanagedExtensions: true,
@@ -263,7 +266,9 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 				{ ...childrenWithFk, indexes: [{ columns: ['parent_id'] }] },
 			]);
 			const up = generateMigrationSQL(await changes(declaration));
-			expect(up).toEqual([`DROP INDEX IF EXISTS ${qualified('aaa_full')};`]);
+			expect(up.map(executableSql)).toEqual([
+				`DROP INDEX IF EXISTS ${qualified('aaa_full')};`,
+			]);
 			await execute(up);
 			expect(await indexOid(lookupName)).toBe(canonical);
 			expect(await indexOid('aaa_full')).toBeNull();
@@ -500,8 +505,10 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			const pool = await getTestPool();
 			const definition = () =>
 				pool.query(
-					`SELECT pg_get_indexdef(c.oid) AS definition, t.spcname AS tablespace
-				 FROM pg_class c JOIN pg_database d ON d.datname = current_database()
+					`SELECT c.oid::text AS oid, i.indrelid::text AS "tableOid",
+				        pg_get_indexdef(c.oid) AS definition, t.spcname AS tablespace
+				 FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
+				 JOIN pg_database d ON d.datname = current_database()
 				 JOIN pg_tablespace t ON t.oid = COALESCE(NULLIF(c.reltablespace, 0), d.dattablespace)
 				 WHERE c.oid = $1::regclass`,
 					[qualified('aaa_full')],
@@ -513,6 +520,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 				},
 			];
 			await expect(definition()).resolves.toMatchObject({ rows: expected });
+			const observation = (await definition()).rows[0]!;
 			const withTwin = desired({
 				...childrenWithFk,
 				indexes: [{ name: 'aaa_full', columns: ['parent_id'] }],
@@ -538,7 +546,9 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 				generatePhysicalMigrationSQL(diff, { includeDestructive: false }),
 			).toEqual([]);
 			const up = generatePhysicalMigrationSQL(diff);
-			expect(up).toEqual([`DROP INDEX IF EXISTS ${qualified('aaa_full')};`]);
+			expect(up).toEqual([
+				`-- Before dropping ${qualified('aaa_full')}, verify the reviewed index observation ${JSON.stringify(observation)} and that its dependencies still permit removal.\nDROP INDEX IF EXISTS ${qualified('aaa_full')};`,
+			]);
 			await execute(up);
 			expect(await indexOid('aaa_full')).toBeNull();
 			expect(await indexOid(lookupName)).toBe(original);
@@ -596,7 +606,9 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			expect(partialOid).not.toBeNull();
 			const diff = await comparePhysical(physical);
 			const up = generatePhysicalMigrationSQL(diff);
-			expect(up).toEqual([`DROP INDEX IF EXISTS ${qualified('by_parent')};`]);
+			expect(up.map(executableSql)).toEqual([
+				`DROP INDEX IF EXISTS ${qualified('by_parent')};`,
+			]);
 			await execute(up);
 			expect(await indexOid('by_parent')).toBeNull();
 			expect(await indexOid('children_partial')).toBe(partialOid);
@@ -729,7 +741,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			expect(oid).not.toBeNull();
 			const requested = physical(newTable, original);
 			const up = generatePhysicalMigrationSQL(await comparePhysical(requested));
-			expect(up).toContain(
+			expect(up.map(executableSql)).toContain(
 				`DROP INDEX IF EXISTS ${qualified('idx_order_items_parent_id_fk')};`,
 			);
 			expect(up).toContain(
@@ -885,6 +897,53 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			expect(await indexOid('hash_lookup')).toBeNull();
 		});
 
+		it('restores a protected partial lookup with a search-path-visible predicate function', async () => {
+			const predicateFunction = qualified('is_positive');
+			await execute([
+				...generatePhysicalDDL(desired(childrenWithFk, false)),
+				`CREATE FUNCTION ${predicateFunction}(integer) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT $1 > 0';`,
+				`CREATE INDEX "${lookupName}" ON ${qualified('children')} (parent_id) WHERE ${predicateFunction}(parent_id);`,
+			]);
+			const pool = await getTestPool();
+			const lookupDefinition = async () =>
+				(
+					await pool.query<{ definition: string }>(
+						'SELECT pg_catalog.pg_get_indexdef(pg_catalog.to_regclass($1)) AS definition',
+						[qualified(lookupName)],
+					)
+				).rows[0]?.definition;
+			const original = await lookupDefinition();
+			expect(original).toContain(`${SCHEMA}.is_positive(parent_id)`);
+			const replacementName = 'idx_children_parent_id_fk';
+			const next = model([parents, childrenWithFk]);
+			const client = await pool.connect();
+			let diff: Awaited<ReturnType<typeof comparePgDatabaseSchema>>;
+			try {
+				await client.query('BEGIN');
+				await client.query(`SET LOCAL search_path TO "${SCHEMA}", public`);
+				const visible = createPgAdapter(client, {
+					borrowedClient: true,
+					managedTransactions: true,
+				});
+				diff = await comparePgDatabaseSchema(visible, next, {
+					schema: SCHEMA,
+					ignoreUnmanagedExtensions: true,
+				});
+			} finally {
+				await client.query('ROLLBACK');
+				client.release();
+			}
+			const up = generateMigrationSQL(diff);
+			const down = generateDownSQL(diff);
+			await execute(up);
+			expect(await indexOid(lookupName)).toBeNull();
+			expect(await indexOid(replacementName)).not.toBeNull();
+			expect((await changes(next)).changes).toEqual([]);
+			await execute(down);
+			expect(await lookupDefinition()).toBe(original);
+			expect(await indexOid(replacementName)).toBeNull();
+		});
+
 		it.each(['descending', 'replica identity'] as const)(
 			'R4 withholds destructive removal of the %s lookup while offering an independent create',
 			async (kind) => {
@@ -1038,7 +1097,7 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 					changes: diff.changes.filter((change) => change.table === child.name),
 				};
 				const sql = generateMigrationSQL(intended);
-				expect(sql).toEqual([
+				expect(sql.map(executableSql)).toEqual([
 					'DROP INDEX IF EXISTS "public"."p01_default_surplus";',
 				]);
 				const read = () =>

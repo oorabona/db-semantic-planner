@@ -8203,10 +8203,15 @@ describe('convergePg', () => {
 					withOldCarrier,
 					{ ignoreUnmanagedExtensions: true },
 				);
-				expect(generateMigrationSQL(compared)).toEqual([
+				const sql = generateMigrationSQL(compared);
+				expect(
+					sql.map((statement) =>
+						statement.replace(/^-- Before dropping [^\n]*\n/u, ''),
+					),
+				).toEqual([
 					`DROP INDEX IF EXISTS "${target}"."idx_children_parent_id";`,
 				]);
-				await pool.query(generateMigrationSQL(compared)[0]!);
+				await pool.query(sql[0]!);
 				await expect(
 					pool.query('SELECT to_regclass($1)::oid::text AS oid', [
 						`${target}.idx_children_parent_id_fk`,

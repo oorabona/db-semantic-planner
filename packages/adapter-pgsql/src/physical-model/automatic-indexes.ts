@@ -18,6 +18,7 @@ export interface PgIndexFact {
 	readonly tableOid: string;
 	readonly definition: string;
 	readonly predicate: string | null;
+	readonly predicateTree?: string;
 	readonly keyColumn: string | null;
 	readonly tablespace: string;
 	readonly automatic: boolean;

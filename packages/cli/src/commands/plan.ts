@@ -82,6 +82,29 @@ export interface PlanResult {
 	readonly plan?: InProcessProvenPlan;
 	readonly sql?: string;
 	readonly pendingExplicitAdoption?: true;
+	readonly pendingAdoptionIdentityTransition?: string;
+}
+
+function logicalIdentityTransition(
+	desired: ModelIR,
+	observed: ModelIR,
+): string | undefined {
+	for (const table of desired.tables.values()) {
+		const live = observed.getTable(table.name);
+		const name = escapeDiagnosticText(table.name);
+		if (!isDeepStrictEqual(table.logicalIdentity, live?.logicalIdentity))
+			return `a logical identity change on ${name}`;
+		for (const column of table.columns) {
+			const liveColumn = live?.columns.find(
+				(item) => item.name === column.name,
+			);
+			if (
+				!isDeepStrictEqual(column.logicalIdentity, liveColumn?.logicalIdentity)
+			)
+				return `a logical identity change on ${name}.${escapeDiagnosticText(column.name)}`;
+		}
+	}
+	return undefined;
 }
 
 async function hasPendingTableAdoption(
@@ -525,12 +548,23 @@ export async function runPlan(
 			const pending =
 				options.routeExplicitAdoption === true &&
 				(await hasPendingTableAdoption(pool, physical));
+			let pendingAdoptionIdentityTransition: string | undefined;
 			const lifecycle = await planPhysicalPgTransitionRun(
 				physical,
-				async (client: TransitionSessionClient, schema: string | undefined) =>
-					createPgAdapter(client as unknown as PoolClient, {
-						borrowedClient: true,
-					}).introspect(schema === undefined ? {} : { schema }),
+				async (client: TransitionSessionClient, schema: string | undefined) => {
+					const observed = await createPgAdapter(
+						client as unknown as PoolClient,
+						{
+							borrowedClient: true,
+						},
+					).introspect(schema === undefined ? {} : { schema });
+					if (pending)
+						pendingAdoptionIdentityTransition ??= logicalIdentityTransition(
+							physical.model,
+							observed,
+						);
+					return observed;
+				},
 				pool,
 				{
 					persist: options.dryRun !== true && !pending,
@@ -564,6 +598,9 @@ export async function runPlan(
 					runId: null,
 					planDigest: null,
 					...(pending ? { pendingExplicitAdoption: true } : {}),
+					...(pendingAdoptionIdentityTransition === undefined
+						? {}
+						: { pendingAdoptionIdentityTransition }),
 				};
 			}
 		} else {

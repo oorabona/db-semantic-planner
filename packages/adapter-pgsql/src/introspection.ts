@@ -268,6 +268,7 @@ type RawIndexOccupant = {
 	table_oid: string | null;
 	definition: string | null;
 	predicate: string | null;
+	predicate_tree?: string | null;
 	key_column: string | null;
 	tablespace: string;
 	automatic: boolean;
@@ -334,7 +335,7 @@ const indexInventoryQuery = (oneIndex = false) => `
 			WHERE n.nspname = $1
 			${oneIndex ? 'AND c.oid = $2::pg_catalog.oid' : ''}
 		)
-		SELECT name, oid, table_name, table_oid, definition, predicate, key_column, tablespace,
+		SELECT name, oid, table_name, table_oid, definition, predicate, indpred::text AS predicate_tree, key_column, tablespace,
 		       COALESCE(simple AND NOT indisunique AND indpred IS NULL
 		           AND reloptions IS NULL, false) AS automatic,
 		       COALESCE(simple AND relkind = 'i' AND NOT indisreplident
@@ -363,6 +364,9 @@ function buildIndexInventory(
 			tableOid: row.table_oid,
 			definition: row.definition,
 			predicate: row.predicate,
+			...(typeof row.predicate_tree === 'string'
+				? { predicateTree: row.predicate_tree }
+				: {}),
 			keyColumn: row.key_column,
 			tablespace: row.tablespace,
 			automatic: row.automatic,

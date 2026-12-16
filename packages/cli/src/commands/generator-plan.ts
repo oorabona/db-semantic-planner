@@ -29,6 +29,7 @@ import {
 	comparePgDatabaseSchema,
 	comparePgDeclaredAdoptionSchema,
 	createPgDeclaredAdoptionStep,
+	formatPgIndexRemovalPrecondition,
 	generateMigrationSQL as generateMigrationSQLForPhysicalDiff,
 	modelForDeclaredAdoption,
 	pgDeclaredAdoptionDeclaration,
@@ -448,6 +449,36 @@ function asDurableGeneratorPlan(
 	} as unknown as GeneratorDurablePlan;
 }
 
+function indexRemovalPrecondition(
+	step: NormalizedManagedStep,
+): readonly string[] {
+	const address = step.address;
+	const observation = step.expectedCatalogueIdentity;
+	if (
+		step.classification !== 'removal' ||
+		address?.kind !== 'index' ||
+		address.schema === undefined ||
+		observation?.format !== 2
+	)
+		return [];
+	const { oid, tableOid, definition, tablespace } = observation.value;
+	if (
+		typeof oid !== 'string' ||
+		typeof tableOid !== 'string' ||
+		typeof definition !== 'string' ||
+		typeof tablespace !== 'string'
+	)
+		return [];
+	return [
+		formatPgIndexRemovalPrecondition(address.schema, address.name, {
+			oid,
+			tableOid,
+			definition,
+			tablespace,
+		}),
+	];
+}
+
 function render(
 	plan: { readonly steps: readonly NormalizedManagedStep[] },
 	planDigest: string,
@@ -459,6 +490,7 @@ function render(
 		'-- dbsp schema-differ generator plan; apply by id executes this exact normalized manifest unless a removal requires fresh live planning.',
 		...plan.steps.flatMap((step) => [
 			`-- ${step.classification}: ${step.stepKey}`,
+			...indexRemovalPrecondition(step),
 			...step.statementBundle.statements.map((statement) =>
 				statement.sql.endsWith(';') ? statement.sql : `${statement.sql};`,
 			),

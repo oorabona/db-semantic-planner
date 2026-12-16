@@ -23,6 +23,7 @@ import {
 	isExpressionCanonicalizationInfrastructureUnavailableError,
 	PlannedSchemaStagingError,
 } from '../expression-canonicalizer.js';
+import { isEngineCanonicalIndex } from '../expression-provenance.js';
 import type {
 	IntrospectionOptions,
 	SchemaScopeOptions,
@@ -31,6 +32,7 @@ import { pgLiveForeignKeyFacts } from '../introspection.js';
 import { createPgAdapter, type PgAdapter } from '../pgsql-adapter.js';
 import {
 	observedPgIndexes,
+	type PgIndexFact,
 	pgIndexAddressKey,
 	pgIndexInventory,
 } from '../physical-model/automatic-indexes.js';
@@ -332,6 +334,7 @@ export async function lookupIndexHistory(
 ) {
 	const managed = new Set<string>();
 	const authored = new Set<string>();
+	const activeAutomatic = new Set<string>();
 	const tables = [...model.tables.values()].flatMap((table) =>
 		table.foreignKeys.some((fk) => fk.columns.length === 1) ? [table.name] : [],
 	);
@@ -361,15 +364,35 @@ export async function lookupIndexHistory(
 		        AND recorded.address_parent IS NOT DISTINCT FROM claim.address_parent
 		        AND recorded.event_kind IN ('observed', 'adopt', 'resolved')
 		    )
+		), active_automatic AS (
+		  SELECT claim.event_id
+		  FROM successful claim
+		  JOIN ${ledger} recorded ON recorded.root_claim_id = claim.event_id
+		    AND recorded.address_engine = claim.address_engine AND recorded.address_database = claim.address_database
+		    AND recorded.address_schema = claim.address_schema AND recorded.address_kind = claim.address_kind
+		    AND recorded.address_name = claim.address_name AND recorded.address_parent IS NOT DISTINCT FROM claim.address_parent
+		  JOIN pg_catalog.pg_namespace ns ON ns.nspname = claim.address_schema
+		  JOIN pg_catalog.pg_class live_index ON live_index.relnamespace = ns.oid AND live_index.relname = claim.address_name
+		  JOIN pg_catalog.pg_index index_info ON index_info.indexrelid = live_index.oid
+		  JOIN pg_catalog.pg_class owning_table ON owning_table.oid = index_info.indrelid
+		    AND owning_table.relnamespace = ns.oid AND owning_table.relname = claim.address_parent ->> 'name'
+		  WHERE claim.address_kind = 'index'
+		    AND claim.declared #> '{declaration,automaticForeignKeyIndex}' = 'true'::jsonb
+		    AND recorded.event_kind IN ('observed', 'resolved')
+		    AND recorded.catalogue_identity ->> 'engine' = 'postgresql'
+		    AND recorded.catalogue_identity ->> 'format' = '1'
+		    AND recorded.catalogue_identity #>> '{value,oid}' = live_index.oid::text
+		    AND NOT EXISTS (SELECT FROM ${ledger} successor WHERE successor.predecessor = recorded.event_id)
 		)
 		SELECT address_parent ->> 'name' AS table_name, address_name AS index_name,
 		       bool_or(event_kind = 'adopt-intent' OR
 		               declared #> '{declaration,automaticForeignKeyIndex}' IS DISTINCT FROM 'true'::jsonb) AS authored,
+		       bool_or(event_id IN (SELECT event_id FROM active_automatic)) AS active_automatic,
 		       NULL::jsonb AS adopted_shape
 		FROM successful WHERE address_kind = 'index'
 		GROUP BY address_parent ->> 'name', address_name
 		UNION ALL
-		SELECT address_name, NULL::text, true, declared -> 'shape'
+		SELECT address_name, NULL::text, true, false, declared -> 'shape'
 		FROM successful WHERE address_kind = 'table'`,
 		[schema, tables],
 	);
@@ -395,7 +418,9 @@ export async function lookupIndexHistory(
 		const key = pgIndexAddressKey(row.table_name, row.index_name);
 		managed.add(key);
 		if (row.authored === true) authored.add(key);
+		if (row.active_automatic === true) activeAutomatic.add(key);
 	}
+	for (const key of activeAutomatic) authored.delete(key);
 	return { managed, authored };
 }
 
@@ -938,6 +963,7 @@ export async function comparePgDatabaseSchema(
 			hasDestructive: changes.some((change) => change.destructive),
 		};
 	}
+	diff = await verifyProtectedIndexPredicates(adapter, diff);
 	canonicalDesiredModels.set(diff, desiredForCompare);
 
 	if (options?.previouslyAppliedDiff !== undefined) {
@@ -956,6 +982,69 @@ export async function comparePgDatabaseSchema(
 	}
 
 	return diff;
+}
+
+/** Prove that canonical deparsing used the same stored predicate as the inventory. */
+async function verifyProtectedIndexPredicates(
+	adapter: PgAdapter,
+	diff: SchemaDiff,
+): Promise<SchemaDiff> {
+	const candidates = new Map<
+		SchemaChange,
+		{ fact: PgIndexFact; where: string }
+	>();
+	for (const change of diff.changes) {
+		if (change.meta?.protectedIndexRemoval !== true) continue;
+		const fact = change.meta.observedIndex as PgIndexFact | undefined;
+		const index = change.meta.index as IndexIR | undefined;
+		if (
+			fact?.restorable &&
+			fact.predicateTree !== undefined &&
+			isEngineCanonicalIndex(index) &&
+			index.where !== fact.predicate
+		) {
+			candidates.set(change, { fact, where: index.where });
+		}
+	}
+	if (candidates.size === 0) return diff;
+	const oids = [...candidates.values()].map(({ fact }) => fact.oid);
+	const observations = await adapter.withScratchScope(async (scratch) => {
+		await scratch.executeRaw('SET LOCAL search_path TO pg_catalog');
+		return scratch.executeRaw<{
+			oid: string;
+			tableOid: string;
+			predicateTree: string;
+			predicate: string;
+		}>(
+			`SELECT indexrelid::text AS oid, indrelid::text AS "tableOid",
+			        indpred::text AS "predicateTree", pg_get_expr(indpred, indrelid, false) AS predicate
+			   FROM pg_catalog.pg_index
+			  WHERE indexrelid = ANY($1::oid[]) AND indpred IS NOT NULL`,
+			[oids],
+		);
+	});
+	const byOid = new Map(
+		observations.map((observation) => [observation.oid, observation]),
+	);
+	return {
+		...diff,
+		changes: diff.changes.map((change) => {
+			const candidate = candidates.get(change);
+			if (candidate === undefined) return change;
+			const { fact, where } = candidate;
+			const observed = byOid.get(fact.oid);
+			if (
+				observed?.tableOid !== fact.tableOid ||
+				observed.predicateTree !== fact.predicateTree ||
+				observed.predicate !== where
+			)
+				return change;
+			return {
+				...change,
+				meta: { ...change.meta, observedIndex: { ...fact, predicate: where } },
+			};
+		}),
+	};
 }
 
 function assertStrictDefaultCanonicalization(

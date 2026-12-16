@@ -1220,12 +1220,77 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 			},
 		);
 
+		it('keeps an automatic lookup that replaces a retired declaration at the same address', async () => {
+			const pool = await getTestPool();
+			const namespace = unique('unit13_retired_lookup');
+			await pool.query(`CREATE SCHEMA ${quote(namespace)}`);
+			schemas.push(namespace);
+			const id = { type: 'integer', primaryKey: true } as const;
+			const tables = {
+				parents: { id },
+				children: { id, parent_id: ref('parents', { nullable: false }) },
+			};
+			const indexName = 'idx_children_parent_id';
+			const authored = schema(tables, {
+				children: { indexes: [{ name: indexName, columns: ['parent_id'] }] },
+			});
+			await convergePg(pool, authored.model, {
+				schema: namespace,
+				initialize: 'pristine',
+			});
+			const oid = async () =>
+				(
+					await pool.query('SELECT to_regclass($1)::oid::text AS oid', [
+						`${quote(namespace)}.${quote(indexName)}`,
+					])
+				).rows[0]!.oid;
+			const initial = await oid();
+			expect(initial).not.toBeNull();
+			await expect(
+				convergePg(pool, schema(tables).model, { schema: namespace }),
+			).resolves.toEqual({
+				kind: 'applied',
+				applied: ['drop_index'],
+			});
+			expect(await oid()).toBeNull();
+
+			const file = `${process.cwd()}/.unit13-${unique('retired_lookup')}.mjs`;
+			schemaFiles.push(file);
+			await writeFile(
+				file,
+				`
+				import { ref, schema } from '@dbsp/core';
+				const id = { type: 'integer', primaryKey: true };
+				export default schema({ parents: { id }, children: { id, parent_id: ref('parents', { nullable: false }) } });
+			`,
+			);
+			const options = {
+				db: process.env.DATABASE_URL!,
+				schemaFile: file,
+				schema: namespace,
+				yes: true,
+			};
+			await expect(runNoArgumentApply(options)).resolves.toMatchObject({
+				outcome: 'completed',
+			});
+			const automatic = await oid();
+			expect(automatic).not.toBeNull();
+			expect(automatic).not.toBe(initial);
+			await expect(
+				runNoArgumentApply({ ...options, dryRun: true }),
+			).resolves.toMatchObject({
+				plan: { proveKind: 'no-drift' },
+			});
+			expect(await oid()).toBe(automatic);
+		});
+
 		it.each([
 			'online',
 			'online with a missing lookup',
 			'transactional',
 			'generator fallback',
 			'generator fallback on an adopted table',
+			'generator fallback with logical identity',
 		] as const)(
 			'R5 refuses the %s combination before changing the journal, ledger or catalogue',
 			async (kind) => {
@@ -1240,6 +1305,8 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 				const online =
 					kind === 'online' || kind === 'online with a missing lookup';
 				const generatorFallback = kind.startsWith('generator fallback');
+				const logicalIdentity =
+					kind === 'generator fallback with logical identity';
 				await pool.query(`
 					CREATE TABLE ${qualified('parents')} (id integer CONSTRAINT pk_parents PRIMARY KEY, code integer);
 					CREATE TABLE ${qualified('external')} (id integer CONSTRAINT pk_external PRIMARY KEY
@@ -1277,9 +1344,20 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 										? { adopt: true }
 										: {}),
 									columns: table.columns.map((column) =>
-										column.name === 'code'
-											? { ...column, nullable: false }
-											: column,
+										column.name !== 'code'
+											? column
+											: logicalIdentity
+												? {
+														...column,
+														logicalIdentity: {
+															id: 'logical.column.parents.code',
+															carrier: {
+																kind: 'postgresql-side-table',
+																authenticated: false,
+															},
+														},
+													}
+												: { ...column, nullable: false },
 									),
 								},
 				);
@@ -1306,6 +1384,7 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 					       pg_catalog.to_regclass('dbsp_meta.dbsp_transition_run_plan')::text AS plan,
 					       pg_catalog.to_regclass('dbsp_meta.dbsp_transition_journal')::text AS events,
 					       pg_catalog.to_regclass('dbsp_meta.dbsp_transition_authorization')::text AS authorization,
+					       pg_catalog.to_regclass('dbsp_meta.dbsp_logical_identity')::text AS identities,
 					       pg_catalog.to_regclass($1)::text AS lookup,
 					       pg_catalog.to_regclass($2)::text AS marker,
 					       a.attnotnull AS not_null,
@@ -1326,6 +1405,7 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 						plan: null,
 						events: null,
 						authorization: null,
+						identities: null,
 						lookup: null,
 						marker: null,
 						not_null: false,
@@ -1350,7 +1430,9 @@ describe('unit 13 adoption, release, replacement, and drift (SC-59…62)', {
 				});
 				if (generatorFallback) {
 					expect(result.plan.assessment.reasons[0]?.detail).toContain(
-						'requires external-ddl-exclusion',
+						logicalIdentity
+							? 'logical identity'
+							: 'requires external-ddl-exclusion',
 					);
 				}
 				expect(result).toMatchObject({

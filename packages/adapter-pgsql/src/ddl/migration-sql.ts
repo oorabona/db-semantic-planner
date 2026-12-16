@@ -512,6 +512,19 @@ function checkedIndexSchema(
 	return observed ?? rendered;
 }
 
+export function formatPgIndexRemovalPrecondition(
+	schema: string,
+	name: string,
+	observation: Pick<
+		PgIndexFact,
+		'oid' | 'tableOid' | 'definition' | 'tablespace'
+	>,
+): string {
+	const address = `${quoteCatalogIdentifier(schema)}.${quoteCatalogIdentifier(name)}`;
+	const { oid, tableOid, definition, tablespace } = observation;
+	return `-- Before dropping ${escapeDiagnosticText(address)}, verify the reviewed index observation ${JSON.stringify({ oid, tableOid, definition, tablespace })} and that its dependencies still permit removal.`;
+}
+
 function replacementSQL(
 	create: SchemaChange,
 	drops: readonly SchemaChange[],
@@ -729,7 +742,22 @@ export function generateMigrationSQL(
 					? changeToUpSQL(change, schemaName, indexContext)
 					: replacementSQL(change, drops, schemaName, indexContext, 'up');
 			if (sql) {
-				statements.push(sql);
+				const preconditions = options?.separateIndexReplacementSteps
+					? []
+					: (drops ?? [change]).flatMap((drop) => {
+							if (drop.meta?.protectedIndexRemoval !== true) return [];
+							const fact = drop.meta.observedIndex as PgIndexFact | undefined;
+							return fact === undefined
+								? []
+								: [
+										formatPgIndexRemovalPrecondition(
+											fact.schema,
+											fact.name,
+											fact,
+										),
+									];
+						});
+				statements.push([...preconditions, sql].join('\n'));
 				collectChangeScopeEvidence(change, scope);
 			}
 		}
