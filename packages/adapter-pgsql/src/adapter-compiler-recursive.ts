@@ -498,7 +498,14 @@ function projectCteQueryEnvelope<T = unknown>(
 		sql,
 		parameters,
 		...(ast !== undefined ? { ast } : {}),
-		...(resultProjection !== undefined && { resultProjection }),
+		...(resultProjection !== undefined && {
+			resultProjection:
+				query.select?.type === 'fields' &&
+				query.select.fields.length === 1 &&
+				query.select.fields[0] === '*'
+					? (source.resultProjection ?? resultProjection)
+					: resultProjection,
+		}),
 		selections: shape.selections,
 		expressions: shape.expressions,
 		...(hydrationPlan !== undefined ? { hydrationPlan } : {}),

@@ -704,6 +704,7 @@ function physicalRange(
 	const table =
 		tableName === undefined ? undefined : model?.getTable(tableName);
 	return {
+		...(table !== undefined && { physicalTable: table.name }),
 		range:
 			table?.columns.map((column) =>
 				slotForColumn(

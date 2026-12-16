@@ -89,7 +89,7 @@ import type {
 	QueryResult,
 	QueryResultRow,
 } from 'pg';
-import { defaults as pgDefaults } from 'pg';
+import pg from 'pg';
 
 import type { AdapterCompilerDeps } from './adapter-compiler-deps.js';
 import {
@@ -8138,7 +8138,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				| undefined;
 			if (
 				poolOptions?.binary !== true &&
-				pgDefaults.binary !== true &&
+				pg.defaults.binary !== true &&
 				poolOptions?.Client === undefined &&
 				poolOptions?.onConnect === undefined
 			)

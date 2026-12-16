@@ -826,12 +826,20 @@ export function foldPositionalUnion<T = unknown>(
 	const projections = branches.map(
 		(branch) => branch.resultProjection ?? { targets: [{ range: [] }] },
 	);
-	const sameRecursiveLayout =
-		options.reason === 'raw-recursive-cte-positional-merge' &&
+	const sameProvenLayout =
 		projections.every(
 			(projection) =>
 				JSON.stringify(projection) === JSON.stringify(projections[0]),
-		);
+		) &&
+		(options.reason === 'raw-recursive-cte-positional-merge' ||
+			projections.every(
+				(projection) =>
+					'targets' in projection &&
+					projection.targets.length > 0 &&
+					projection.targets.every(
+						(target) => 'range' in target && target.physicalTable !== undefined,
+					),
+			));
 	return makeEnvelope<T>({
 		sql: options.sql,
 		parameters: options.parameters,
@@ -840,7 +848,7 @@ export function foldPositionalUnion<T = unknown>(
 			local ??= foldLocalProjection(branches, options.reason);
 			return local;
 		},
-		resultProjection: sameRecursiveLayout
+		resultProjection: sameProvenLayout
 			? projections[0]!
 			: { branches: projections },
 		...(branches.some((branch) => branch.requiresUnnamedExecution) && {
@@ -984,14 +992,16 @@ function inspectionTargets(
 		if ('range' in target)
 			return { range: target.range.map(({ conversion, ...slot }) => slot) };
 		const aligned = branches.every((branch) => {
-			const candidate = branch[index];
-			if (candidate === undefined || 'range' in candidate) return false;
 			const prefix = branch
 				.slice(0, index + 1)
 				.every((item) => !('range' in item));
+			const suffixIndex = branch.length - (left.length - index);
 			const suffix =
-				branch.length === left.length &&
-				branch.slice(index).every((item) => !('range' in item));
+				left.slice(index).every((item) => !('range' in item)) &&
+				suffixIndex >= 0 &&
+				branch.slice(suffixIndex).every((item) => !('range' in item));
+			const candidate = branch[prefix ? index : suffixIndex];
+			if (candidate === undefined || 'range' in candidate) return false;
 			return (
 				(prefix || suffix) && candidate.conversion?.js === target.conversion?.js
 			);

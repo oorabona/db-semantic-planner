@@ -22639,6 +22639,8 @@ describe('NQL projection identifiers before SQL submission', () => {
 			for (const source of [
 				`${update} ${prefix}, id as ${first}`,
 				`${update} ${prefix}, id as ${first} | bind touched\ntouched | select ${first}`,
+				`${update} id as ${first}, observed as ${second}`,
+				`${update} id as ${first}, observed as ${second} | bind touched\ntouched | select ${first}`,
 				`${update} id as "${multibyte}a", observed as "${multibyte}b"`,
 			]) {
 				expect(await check(source)).toEqual({
@@ -23030,13 +23032,15 @@ describe('batchSet duplicate match check on PostgreSQL (#1178)', () => {
 						/statement executed.*duplicate public key "k"/,
 					);
 					expect(
-						submissions.mock.calls.filter(
-							([input]) =>
-								typeof input === 'object' &&
-								input !== null &&
-								'text' in input &&
-								input.text === starSql,
-						),
+						submissions.mock.calls.filter(([input]) => {
+							const request: unknown = input;
+							return (
+								typeof request === 'object' &&
+								request !== null &&
+								'text' in request &&
+								request.text === starSql
+							);
+						}),
 					).toHaveLength(1);
 				} finally {
 					submissions.mockRestore();

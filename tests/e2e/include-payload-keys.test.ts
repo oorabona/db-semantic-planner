@@ -79,6 +79,10 @@ describe('physical star and include transport collisions', () => {
 		await expect(read().columns(['id']).all()).resolves.toEqual([
 			{ id: 1, related: { id: 2, rootId: 1 } },
 		]);
+		expect(after).toHaveBeenCalledOnce();
+		expect(after.mock.calls[0]?.[1]).toEqual([
+			{ id: 1, related: { id: 2, rootId: 1 } },
+		]);
 		const rows = [];
 		for await (const row of read().stream({ chunkSize: 1 })) rows.push(row);
 		expect(rows).toEqual([
@@ -192,6 +196,60 @@ describe('physical star and include transport collisions', () => {
 			query,
 		);
 		expect(rows).toEqual([{ author: { amount: 9007199254740993n } }]);
+	});
+
+	it('leaves a mixed include row untouched when the later join pass refuses a root key (#1478)', async () => {
+		const adapter = createPgAdapter(await getTestPool());
+		const query = projectionlessCompiledQuery<Record<string, unknown>>(
+			{
+				sql: `SELECT '[{"id":2}]'::jsonb AS author_json, 'root'::text AS related, 7::int4 AS "related.id"`,
+				parameters: [],
+			},
+			'mixed-include-key-test',
+		);
+		const rows = await adapter.execute(query);
+		const original = [
+			{ author_json: [{ id: 2 }], related: 'root', 'related.id': 7 },
+		];
+		expect(rows).toEqual(original);
+		const report = {
+			...plan({ type: 'select', from: 'roots' }, model),
+			includePayloads: [
+				{
+					path: 'author',
+					publicKey: 'author',
+					strategy: 'json_agg',
+					outputMode: 'nested',
+					table: 'authors',
+					isToOne: true,
+					outputLabel: 'author_json',
+					children: [],
+					columns: [],
+				},
+				{
+					path: 'related',
+					publicKey: 'related',
+					strategy: 'join',
+					outputMode: 'nested',
+					table: 'authors',
+					isToOne: true,
+					outputLabel: 'related',
+					children: [],
+					columns: [
+						{
+							logicalName: 'id',
+							physicalName: 'id',
+							publicKey: 'id',
+							outputLabel: 'related.id',
+						},
+					],
+				},
+			],
+		} as never;
+		expect(() =>
+			new ResultHydrator(model, 'roots').hydrateIncludes(rows, report, query),
+		).toThrow(/would overwrite public key "related"/);
+		expect(rows).toEqual(original);
 	});
 });
 

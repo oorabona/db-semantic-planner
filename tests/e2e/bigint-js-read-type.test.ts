@@ -34,6 +34,18 @@ const SCHEMA = 'bigint_js_read_type_e2e';
 const WRITTEN_BIGINT = 9_007_199_254_740_993n;
 const OVERFLOW_NUMBER = 9_007_199_254_740_992n;
 
+function submittedQueryText(input: unknown): string | undefined {
+	if (typeof input === 'string') return input;
+	if (
+		typeof input === 'object' &&
+		input !== null &&
+		'text' in input &&
+		typeof input.text === 'string'
+	)
+		return input.text;
+	return undefined;
+}
+
 const bigintReadSchema = schema({
 	accounts: {
 		id: { type: 'integer', primaryKey: true },
@@ -207,6 +219,104 @@ rr | select *`.all(),
 		} finally {
 			await pool.query(
 				`DROP TABLE ${SCHEMA}.star_other, ${SCHEMA}.star_readings`,
+			);
+		}
+	});
+
+	it('uses server relation boundaries for an unqualified joined star (#1478)', async () => {
+		const pool = await getTestPool();
+		const db = schema({
+			star_roots: {
+				id: 'integer',
+				observedAt: { type: 'bigint', js: 'bigint' },
+			},
+			star_kids: { k: 'integer', payload: 'text' },
+		});
+		const adapter = createPgAdapter(pool, {
+			dbCasing: 'snake_case',
+			schemaName: SCHEMA,
+		});
+		const orm = createOrm({ schema: db, adapter });
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.star_roots (id int4, observed_at bigint);
+			INSERT INTO ${SCHEMA}.star_roots VALUES (1, 42);
+			CREATE TABLE ${SCHEMA}.star_kids (k int4, payload text);
+			INSERT INTO ${SCHEMA}.star_kids VALUES (1, 'right');
+		`);
+		try {
+			const read = orm
+				.select('star_roots')
+				.join('star_kids', {
+					on: eq('star_roots.id', exprRef('star_kids.k')),
+				})
+				.columns([star()]);
+			expect(read.dump().sql).toBe(
+				`SELECT * FROM ${SCHEMA}.star_roots JOIN ${SCHEMA}.star_kids AS star_kids ON star_roots.id = star_kids.k`,
+			);
+			await expect(read.all()).resolves.toEqual([
+				{ id: 1, observedAt: 42n, k: 1, payload: 'right' },
+			]);
+		} finally {
+			await pool.query(`DROP TABLE ${SCHEMA}.star_kids, ${SCHEMA}.star_roots`);
+		}
+	});
+
+	it('uses one physical layout for both stars of the same-table union (#1478)', async () => {
+		const adapter = await getTestAdapter();
+		const orm = createOrm({ schema: bigintReadSchema, adapter }).withSchema(
+			SCHEMA,
+		);
+		const arm = orm.select('readings').where(eq('id', 1)).columns(['*']);
+		const read = arm.unionAll(arm);
+		expect(read.dump().sql).toBe(
+			`SELECT readings.* FROM ${SCHEMA}.readings WHERE readings.id = $1 UNION ALL SELECT readings.* FROM ${SCHEMA}.readings WHERE readings.id = $2`,
+		);
+		await expect(read.all()).resolves.toEqual([
+			{ id: 1, accountId: 1, observedAt: WRITTEN_BIGINT, safeMetric: 42 },
+			{ id: 1, accountId: 1, observedAt: WRITTEN_BIGINT, safeMetric: 42 },
+		]);
+	});
+
+	it('retains the fixed converted suffix across unions with different star counts (#1478)', async () => {
+		const pool = await getTestPool();
+		const db = schema({
+			union_roots: { id: 'integer', amount: { type: 'bigint', js: 'bigint' } },
+			union_ids: { id: 'integer' },
+			union_metrics: { amount: { type: 'bigint', js: 'bigint' } },
+		});
+		const adapter = createPgAdapter(pool, { schemaName: SCHEMA });
+		const orm = createOrm({ schema: db, adapter });
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.union_roots (id int4, amount bigint);
+			INSERT INTO ${SCHEMA}.union_roots VALUES (1, 42);
+			CREATE TABLE ${SCHEMA}.union_ids (id int4);
+			INSERT INTO ${SCHEMA}.union_ids VALUES (2);
+			CREATE TABLE ${SCHEMA}.union_metrics (amount bigint);
+			INSERT INTO ${SCHEMA}.union_metrics VALUES (1);
+		`);
+		try {
+			const left = orm
+				.select('union_roots')
+				.columns([star(), exprRef('union_roots.amount').as('tail')]);
+			const right = orm
+				.select('union_ids')
+				.join('union_metrics', {
+					on: eq('union_ids.id', literal(2)),
+				})
+				.columns([star(), exprRef('union_metrics.amount').as('tail')]);
+			const read = left.unionAll(right as never);
+			const compiled = adapter.compileSetOperation(read.intent, db.model);
+			expect(compiled.columnMetadata?.get('tail')).toEqual({
+				table: 'union_roots',
+				column: 'amount',
+				js: 'bigint',
+			});
+			await expect(read.all()).rejects.toThrow(
+				/position of "amount" is ambiguous/,
+			);
+		} finally {
+			await pool.query(
+				`DROP TABLE ${SCHEMA}.union_metrics, ${SCHEMA}.union_ids, ${SCHEMA}.union_roots`,
 			);
 		}
 	});
@@ -502,11 +612,7 @@ rr | select *`.all(),
 				/duplicate public key "observedAt"/,
 			);
 			const submittedRead = submissions.mock.calls.filter(
-				([input]) =>
-					typeof input === 'object' &&
-					input !== null &&
-					'text' in input &&
-					input.text === expectedSql,
+				([input]) => submittedQueryText(input) === expectedSql,
 			);
 			expect(submittedRead).toHaveLength(1);
 			expect(submittedRead[0]?.[0]).toMatchObject({
@@ -530,13 +636,7 @@ rr | select *`.all(),
 			);
 			const readSubmissions = submissions.mock.calls
 				.map(([input]) => input)
-				.filter(
-					(input) =>
-						typeof input === 'object' &&
-						input !== null &&
-						'text' in input &&
-						input.text === expectedSql,
-				);
+				.filter((input) => submittedQueryText(input) === expectedSql);
 			expect(readSubmissions).toHaveLength(2);
 			for (const submission of readSubmissions) {
 				expect(submission).toMatchObject({
@@ -570,6 +670,10 @@ rr | select *`.all(),
 				schemaName: SCHEMA,
 			});
 			const orm = createOrm({ schema: db, adapter });
+			const submittedSql = (
+				calls: readonly (readonly unknown[])[],
+				sql: string,
+			) => calls.filter(([input]) => submittedQueryText(input) === sql);
 			const update = orm
 				.update('returningReadings')
 				.where(eq('id', 1))
@@ -581,15 +685,7 @@ rr | select *`.all(),
 					/statement executed.*duplicate public key "observedAt"/,
 				);
 				const updateSql = update.dump().sql;
-				expect(
-					submitted.mock.calls.filter(
-						([input]) =>
-							typeof input === 'object' &&
-							input !== null &&
-							'text' in input &&
-							input.text === updateSql,
-					),
-				).toHaveLength(1);
+				expect(submittedSql(submitted.mock.calls, updateSql)).toHaveLength(1);
 			} finally {
 				submitted.mockRestore();
 			}
@@ -625,13 +721,8 @@ rr | select *`.all(),
 					/statement executed.*duplicate public key "observedAt"/,
 				);
 				expect(
-					clientQueries.mock.calls.filter(
-						([input]) =>
-							typeof input === 'object' &&
-							input !== null &&
-							'text' in input &&
-							typeof input.text === 'string' &&
-							input.text.startsWith('UPDATE '),
+					clientQueries.mock.calls.filter(([input]) =>
+						submittedQueryText(input)?.startsWith('UPDATE '),
 					),
 				).toHaveLength(1);
 			} finally {
@@ -645,14 +736,22 @@ rr | select *`.all(),
 					)
 				).rows,
 			).toEqual([{ observed_at: '9', observedAt: '0' }]);
-			await expect(
-				orm
-					.update('returningReadings')
-					.where(eq('id', 0))
-					.set({ observedAt: 9n })
-					.returning(['*'] as never)
-					.execute(),
-			).rejects.toThrow(/duplicate public key "observedAt"/);
+			const emptyUpdate = orm
+				.update('returningReadings')
+				.where(eq('id', 0))
+				.set({ observedAt: 9n })
+				.returning(['*'] as never);
+			const emptySubmissions = vi.spyOn(pool, 'query');
+			try {
+				await expect(emptyUpdate.execute()).rejects.toThrow(
+					/statement executed.*duplicate public key "observedAt"/,
+				);
+				expect(
+					submittedSql(emptySubmissions.mock.calls, emptyUpdate.dump().sql),
+				).toHaveLength(1);
+			} finally {
+				emptySubmissions.mockRestore();
+			}
 		} finally {
 			await pool.query(`DROP TABLE ${SCHEMA}.returning_readings`);
 		}
@@ -863,10 +962,14 @@ rr | select *`.all(),
 		expect(disagree.dump().sql).toBe(
 			`SELECT readings.observed_at FROM ${SCHEMA}.readings WHERE readings.id = $1 UNION ALL SELECT readings.safe_metric FROM ${SCHEMA}.readings WHERE readings.id = $2`,
 		);
-		const rows = (await disagree.all()) as { observedAt: unknown }[];
-		expect(rows.map((row) => row.observedAt).sort()).toEqual([
-			'42',
-			WRITTEN_BIGINT.toString(),
+		const rows = (await disagree.all()) as unknown as { observedAt: string }[];
+		expect(
+			rows.sort((left, right) =>
+				left.observedAt.localeCompare(right.observedAt),
+			),
+		).toEqual([
+			{ observedAt: '42' },
+			{ observedAt: WRITTEN_BIGINT.toString() },
 		]);
 	});
 
@@ -913,6 +1016,66 @@ rr | select *`.all(),
 			`WITH RECURSIVE chain AS (SELECT readings.observed_at FROM ${SCHEMA}.readings WHERE readings.id = $1 UNION ALL SELECT chain.observed_at FROM chain WHERE chain.observed_at = $2) SELECT chain.* FROM chain`,
 		);
 		expect(await chain.all()).toEqual([{ observedAt: 9007199254740993n }]);
+	});
+
+	it('gives an explicit recursive CTE star the same keys as an implicit star (#1478)', async () => {
+		const pool = await getTestPool();
+		const db = schema({
+			star_readings: {
+				id: 'integer',
+				observedAt: { type: 'bigint', js: 'bigint' },
+			},
+		});
+		const adapter = createPgAdapter(pool, {
+			schemaName: SCHEMA,
+			dbCasing: 'snake_case',
+		});
+		await pool.query(`CREATE TABLE ${SCHEMA}.star_readings (id int4, observed_at bigint);
+			INSERT INTO ${SCHEMA}.star_readings VALUES (1, 42);`);
+		try {
+			const ctes = [
+				{
+					kind: 'rawCte',
+					name: 'chain',
+					unionAll: true,
+					base: {
+						type: 'select',
+						from: 'star_readings',
+						select: {
+							type: 'expressions',
+							columns: [
+								{ kind: 'column', column: '*' },
+								{ kind: 'ref', column: 'star_readings.observedAt', as: 'tail' },
+							],
+						},
+						where: eq('id', 1),
+					},
+					step: {
+						type: 'select',
+						from: 'chain',
+						select: { type: 'fields', fields: ['id', 'observedAt', 'tail'] },
+						where: eq('id', 0),
+					},
+				},
+			];
+			const compile = (select: { type: string; fields?: string[] }) =>
+				adapter.compileCteQuery(
+					{
+						kind: 'cteQuery',
+						ctes,
+						query: { type: 'select', from: 'chain', select },
+					} as never,
+					{ model: db.model, schemaName: SCHEMA },
+				);
+			const implicit = compile({ type: 'all' });
+			const explicit = compile({ type: 'fields', fields: ['*'] });
+			expect(explicit.sql).toBe(implicit.sql);
+			const expected = [{ id: 1, observedAt: 42n, tail: 42n }];
+			await expect(adapter.execute(implicit)).resolves.toEqual(expected);
+			await expect(adapter.execute(explicit)).resolves.toEqual(expected);
+		} finally {
+			await pool.query(`DROP TABLE ${SCHEMA}.star_readings`);
+		}
 	});
 
 	it('keeps converted and driver-owned values through NQL CTE and set leaves', async () => {
@@ -1076,26 +1239,31 @@ relay | select trailer, observedAt`;
 					.where(eq('id', id))
 					.columns([cast(literal(1), 'integer'), cast(literal(2), 'integer')])
 					.stream({ chunkSize: 1 });
-			const refuse = async (stream: ReturnType<typeof conflicting>) => {
+			const refuse = async (
+				stream: ReturnType<typeof conflicting>,
+				beforeReturn?: () => Promise<void>,
+			) => {
 				try {
 					await expect(stream.next()).rejects.toThrow(failure);
+					await beforeReturn?.();
 				} finally {
 					await stream.return?.();
 				}
 			};
-			const [{ pid }] = (
+			const pid = (
 				await oneConnection.query<{ pid: number }>(
 					'SELECT pg_backend_pid()::int AS pid',
 				)
-			).rows;
+			).rows[0]?.pid;
+			expect(pid).toEqual(expect.any(Number));
 			for (const id of [1, 0]) {
 				await refuse(conflicting(orm, id));
-				const [{ state }] = (
+				const state = (
 					await pool.query<{ state: string }>(
 						'SELECT state FROM pg_stat_activity WHERE pid = $1',
 						[pid],
 					)
-				).rows;
+				).rows[0]?.state;
 				expect(state).toBe('idle');
 			}
 			const unique = orm
@@ -1112,16 +1280,25 @@ relay | select trailer, observedAt`;
 				await unique.return?.();
 			}
 
+			const observedClient = await oneConnection.connect();
+			const cursorQueries = vi.spyOn(observedClient, 'query');
+			observedClient.release();
 			await orm.transaction(async (tx) => {
 				await tx
 					.update('accounts')
 					.where(eq('id', 43))
 					.set({ name: 'before' })
 					.execute();
-				await refuse(conflicting(tx, 1));
-				await expect(tx.raw('SELECT name FROM pg_cursors')).resolves.toEqual(
-					[],
-				);
+				await refuse(conflicting(tx, 1), async () => {
+					expect(
+						cursorQueries.mock.calls.some(([input]) =>
+							submittedQueryText(input)?.startsWith('FETCH '),
+						),
+					).toBe(true);
+					await expect(tx.raw('SELECT name FROM pg_cursors')).resolves.toEqual(
+						[],
+					);
+				});
 				expect((await persisted.execute(pool)).rows).toEqual([
 					{ id: 43, name: 'initial' },
 					{ id: 45, name: 'initial' },
@@ -1132,6 +1309,7 @@ relay | select trailer, observedAt`;
 					.set({ name: 'after' })
 					.execute();
 			});
+			cursorQueries.mockRestore();
 			expect((await persisted.execute(pool)).rows).toEqual([
 				{ id: 43, name: 'before' },
 				{ id: 45, name: 'after' },
@@ -1720,18 +1898,25 @@ b | select id, author.amount`.all()
 				.where(eq('id', id))
 				.columns(['observedAt', expression])
 				.stream({ chunkSize: 1 });
-			await expect(stream.next()).rejects.toThrow(
-				/duplicate public key "observedAt"/,
-			);
+			try {
+				await expect(stream.next()).rejects.toThrow(
+					/duplicate public key "observedAt"/,
+				);
+			} finally {
+				await stream.return?.();
+			}
 		}
 		const stream = orm
 			.select('users')
 			.columns(['observedAt', expression.as('caseValue')])
 			.stream({ chunkSize: 1 });
-		await expect(stream.next()).resolves.toEqual({
-			done: false,
-			value: { observedAt: 9007199254740993n, caseValue: '0' },
-		});
-		await stream.return?.();
+		try {
+			await expect(stream.next()).resolves.toEqual({
+				done: false,
+				value: { observedAt: 9007199254740993n, caseValue: '0' },
+			});
+		} finally {
+			await stream.return?.();
+		}
 	});
 });

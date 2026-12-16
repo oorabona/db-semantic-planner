@@ -296,16 +296,20 @@ describe('adapter prepared statements', () => {
 		);
 		await expect(adapter.execute(rebuilt)).resolves.toEqual([{ v: 24 }]);
 		const mapping = new Map([['v', 'renamed']]);
+		const legacyMetadata = new Map([
+			['v', { table: 'legacy', column: 'v', js: 'bigint' as const }],
+		]);
 		const legacy = compiledQueryFromProjection({
 			sql: 'SELECT 9 AS v',
 			parameters: [],
-			columnMetadata: new Map(),
+			columnMetadata: legacyMetadata,
 			outputKeyMap: mapping,
 		});
 		for (const sql of [legacy.sql, 'SELECT 17 AS v']) {
 			const query = rebuildCompiledQuery(legacy, { sql, parameters: [] });
 			expect(query.sql).toBe(sql);
 			expect(query.outputKeyMap).toEqual(mapping);
+			expect(query.columnMetadata).toEqual(legacyMetadata);
 			await expect(adapter.execute(query)).rejects.toThrow(
 				/Recompile through the PostgreSQL adapter/,
 			);
@@ -331,17 +335,19 @@ describe('adapter prepared statements', () => {
 			expect(
 				submissions.mock.calls
 					.map(([input]) => input)
-					.filter(
-						(input) =>
-							typeof input === 'object' &&
-							input !== null &&
-							'text' in input &&
-							input.text === text &&
-							'name' in input &&
-							input.name === preparedName(text) &&
-							'rowMode' in input &&
-							input.rowMode === 'array',
-					),
+					.filter((input) => {
+						const request: unknown = input;
+						return (
+							typeof request === 'object' &&
+							request !== null &&
+							'text' in request &&
+							request.text === text &&
+							'name' in request &&
+							request.name === preparedName(text) &&
+							'rowMode' in request &&
+							request.rowMode === 'array'
+						);
+					}),
 			).toHaveLength(2);
 		} finally {
 			submissions.mockRestore();
@@ -390,6 +396,16 @@ describe('adapter prepared statements', () => {
 				(value) => (value as unknown as Buffer).readInt32BE(0) + 20,
 			);
 			client.setTypeParser(23, 'text', (value) => Number(value) + 10);
+			const firstNamedWithSelectedParser = compiled(
+				'SELECT $1::int4 AS value /* selected parser */',
+				[7],
+			);
+			await expect(
+				adapter.execute(firstNamedWithSelectedParser),
+			).resolves.toEqual([{ value: 27 }]);
+			await expect(
+				adapter.execute(firstNamedWithSelectedParser),
+			).resolves.toEqual([{ value: 27 }]);
 			await expect(adapter.execute(query)).resolves.toEqual([{ value: 37 }]);
 			await expect(
 				adapter.execute(compiled('SELECT 17::int4 AS value', [])),

@@ -72,7 +72,7 @@ columns appear under their database names (`parent_id`) and written aliases as w
 through the ORM return model columns under their logical keys (`parentId`).
 
 A standalone final NQL read preserves full public aliases, even if PostgreSQL truncates both to the same identifier. Use distinct identifiers within PostgreSQL's 63-byte limit for read bindings, final reads that consume an earlier binding, and mutation `RETURNING` results. NQL refuses collisions after truncation before submitting the affected statement.
-The direct `compile()` and adapter `compile()` path refuses those colliding identifiers because its query bundle also represents a read used as a binding.
+The direct `compile()` and adapter `compile()` path refuses those colliding identifiers for a simple read because its query bundle also represents a read used as a binding. A standalone composed `WITH` or set read may preserve both full public aliases.
 
 ### ORM default filters
 

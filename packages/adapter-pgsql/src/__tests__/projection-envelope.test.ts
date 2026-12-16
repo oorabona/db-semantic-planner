@@ -217,6 +217,38 @@ describe('projection envelope', () => {
 		expect(compiled.outputKeyMap?.get('leftValue')).toBe('leftValue');
 		expect(compiled.outputKeyMap?.get('rightValue')).toBe('rightValue');
 
+		const unqualified = finalizeEnvelope(
+			fromAstProjection({
+				sql: 'SELECT * FROM leftRows JOIN rightRows ON true',
+				parameters: [],
+				ast: {
+					SelectStmt: {
+						targetList: [
+							{
+								ResTarget: {
+									val: {
+										ColumnRef: { fields: [{ A_Star: {} }] },
+									},
+								},
+							},
+						],
+						fromClause: [
+							{ RangeVar: { relname: 'leftRows' } },
+							{ RangeVar: { relname: 'rightRows' } },
+						],
+					},
+				} as Node,
+				rootTable: 'leftRows',
+				model,
+				declaredNames: createDeclaredNameResolver(physical),
+			}),
+		);
+		expect([...(unqualified.outputKeyMap ?? [])]).toEqual([
+			['leftValue', 'leftValue'],
+			['rightValue', 'rightValue'],
+		]);
+		expect([...(unqualified.columnMetadata ?? [])]).toEqual([]);
+
 		const prefix = 'x'.repeat(63);
 		const aliases = fromAstProjection({
 			sql: `SELECT id AS "${prefix}first", id AS "${prefix}second" FROM events`,

@@ -15,6 +15,8 @@ export type ResultSlot = {
 /** A star with declarations within its range and a server-determined width. */
 export type ResultRange = {
 	readonly range: readonly (ResultSlot & { readonly name: string })[];
+	/** Physical source identity; only RowDescription establishes its actual width. */
+	readonly physicalTable?: string;
 };
 
 export type ResultTarget = ResultSlot | ResultRange;
@@ -90,7 +92,9 @@ function isProjection(value: unknown): value is ResultProjection {
 			value.branches === undefined &&
 			value.targets.every((target: unknown) =>
 				isRecord(target) && Array.isArray(target.range)
-					? target.range.every(
+					? (target.physicalTable === undefined ||
+							typeof target.physicalTable === 'string') &&
+						target.range.every(
 							(slot: unknown) => isSlot(slot) && typeof slot.name === 'string',
 						)
 					: isSlot(target),
@@ -188,6 +192,53 @@ function associateTargets(
 		throw layoutError(
 			'the description has a different width than the compiled targets',
 		);
+	// An unqualified star over physical relations returns each relation's
+	// columns as a consecutive run. Distinct nonzero table IDs in the server
+	// description prove the boundaries without guessing the physical columns.
+	if (
+		suppliesNames &&
+		targets.length > 1 &&
+		targets.every((target) => 'range' in target && target.physicalTable) &&
+		fields.every((field) => field.tableID > 0)
+	) {
+		const runs: Array<{ start: number; end: number }> = [];
+		for (const [index, field] of fields.entries()) {
+			if (index === 0 || field.tableID !== fields[index - 1]!.tableID)
+				runs.push({ start: index, end: index + 1 });
+			else runs.at(-1)!.end = index + 1;
+		}
+		if (runs.length === targets.length) {
+			const bound = fields.map((): BoundSlot[] => []);
+			for (const [targetIndex, target] of targets.entries()) {
+				if (!('range' in target)) continue;
+				const declared = new Map(target.range.map((slot) => [slot.name, slot]));
+				const run = runs[targetIndex]!;
+				for (let index = run.start; index < run.end; index++)
+					bound[index]!.push(
+						describeSlot(declared.get(fields[index]!.name), fields[index]!),
+					);
+			}
+			return bound;
+		}
+	}
+	if (ranges === 0) {
+		return fields.map((field, index) => {
+			const target = targets[index] as ResultSlot;
+			if (
+				suppliesNames &&
+				target.name !== undefined &&
+				truncateIdentifier(target.name, 63) !== field.name
+			)
+				throw layoutError(
+					'the description does not match the compiled targets',
+				);
+			return [
+				suppliesNames
+					? describeSlot(target, field)
+					: { key: field.name, conversion: target.conversion },
+			];
+		});
+	}
 
 	const matches = (target: ResultTarget, index: number) =>
 		'range' in target ||
