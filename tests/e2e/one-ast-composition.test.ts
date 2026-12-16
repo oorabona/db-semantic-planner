@@ -7,10 +7,12 @@ import {
 	createPgCompileOnlyAdapter,
 } from '@dbsp/adapter-pgsql';
 import {
+	any,
 	caseWhen,
 	cast,
 	createHookManager,
 	createOrm,
+	ExpressionRef,
 	eq,
 	exists,
 	exprRef,
@@ -128,6 +130,14 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			});
 		const compileOnly = () =>
 			createPgCompileOnlyAdapter({ dbCasing: 'snake_case' });
+
+		function arrayNullGuard(
+			bind: string,
+			type: string,
+			operation: string,
+		): string {
+			return `CASE WHEN CASE WHEN NOT ((CAST(${bind} AS ${type}))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('${operation}: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST(${bind} AS ${type}))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN ${bind} ELSE NULL END`;
+		}
 
 		async function withBorrowed(
 			run: (
@@ -696,30 +706,48 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			},
 		);
 
-		it('checks the CTE body of a chain that closes with an INSERT', async () => {
-			await withBorrowed(async (client, adapter) => {
-				const model = schema({ widgets: { id }, widget_archive: { id } });
-				const issuer = createOrm({ schema: model, adapter: compileOnly() });
-				const target = createOrm({ schema: model, adapter }).withSchema(SCHEMA);
-				const body = issuer
-					.select('widgets')
-					.columns(['id'])
-					.where(eq('id', 8));
-				const mutation = target
-					.withCte('candidate')
-					.as(body)
-					.query((db) =>
-						db.insert('widget_archive').from('candidate', { columns: ['id'] }),
+		it.each([false, true])(
+			'checks the CTE body of a chain that closes with an INSERT (matching scope: %s)',
+			async (compatible) => {
+				await withBorrowed(async (client, adapter) => {
+					const model = schema({ widgets: { id }, widget_archive: { id } });
+					const issuer = createOrm({ schema: model, adapter: compileOnly() });
+					const target = createOrm({ schema: model, adapter }).withSchema(
+						SCHEMA,
 					);
-				const submitted = vi.spyOn(client, 'query');
-				try {
-					await expect(mutation.execute()).rejects.toThrow(/schema scope/);
-					expect(submitted).not.toHaveBeenCalled();
-				} finally {
-					submitted.mockRestore();
-				}
-			});
-		});
+					const body = (compatible ? issuer.withSchema(SCHEMA) : issuer)
+						.select('widgets')
+						.columns(['id'])
+						.where(eq('id', 8));
+					const mutation = target
+						.withCte('candidate')
+						.as(body)
+						.query((db) =>
+							db
+								.insert('widget_archive')
+								.from('candidate', { columns: ['id'] })
+								.returning(['id']),
+						);
+					const submitted = vi.spyOn(client, 'query');
+					try {
+						if (compatible) {
+							expect(await mutation.execute()).toStrictEqual([{ id: 8 }]);
+							expect(submitted).toHaveBeenCalledWith(
+								expect.stringContaining(
+									'INSERT INTO one_ast_composition_e2e.widget_archive',
+								),
+								[8],
+							);
+						} else {
+							await expect(mutation.execute()).rejects.toThrow(/schema scope/);
+							expect(submitted).not.toHaveBeenCalled();
+						}
+					} finally {
+						submitted.mockRestore();
+					}
+				});
+			},
+		);
 
 		it('uses each recursive arm’s issuing model (#1134)', async () => {
 			const target = createOrm({
@@ -836,6 +864,146 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			]);
 		});
 
+		it('keeps native array guards on the containing model of an issued read', async () => {
+			await withBorrowed(async (client, adapter) => {
+				await client.query(`
+					CREATE TEMP TABLE native_seed (id int4, tags text[]) ON COMMIT DROP;
+					INSERT INTO native_seed VALUES (1, NULL);
+				`);
+				const definition = schema({
+					native_seed: { id, tags: { type: 'text', dbType: 'text[]' } },
+				});
+				const issuer = createOrm({
+					schema: schema({
+						native_seed: { id, tags: { type: 'integer', dbType: 'int4[]' } },
+					}),
+					adapter: compileOnly(),
+				});
+				const parsed = compileNql(
+					'native_seed | select coalesce(tags, :fallback) as v',
+					definition.model,
+					undefined,
+					{ params: { fallback: ['fallback', null] } },
+				);
+				const selection = parsed.ast?.query?.select;
+				if (
+					selection?.type !== 'expressions' ||
+					selection.columns[0] === undefined
+				)
+					throw new Error(JSON.stringify(parsed.errors));
+				const issued = issuer
+					.select('native_seed')
+					.columns([new ExpressionRef(selection.columns[0])])
+					.asExpr('read').intent;
+				if (issued.kind !== 'subquery')
+					throw new Error('Expected the issued read.');
+				const compiled = adapter.compile(
+					{
+						bindings: new Map([['early', issued.query]]),
+						query: {
+							type: 'select',
+							from: 'early',
+							select: { type: 'fields', fields: ['v'] },
+						},
+					},
+					{ model: definition.model },
+				);
+				expect(compiled.sql).toContain(
+					arrayNullGuard('$1', 'text[]', 'coalesce'),
+				);
+				expect(compiled.parameters).toStrictEqual([['fallback', null]]);
+				expect(await adapter.execute(compiled)).toStrictEqual([
+					{ v: ['fallback', null] },
+				]);
+				await client.query('SET LOCAL array_nulls = off');
+				await expect(adapter.execute(compiled)).rejects.toMatchObject({
+					code: '22P02',
+					message: expect.stringContaining(
+						'coalesce: SQL NULL cells were bound as text; array_nulls must be on; array length 2',
+					),
+				});
+			});
+		});
+
+		it.each(['immediate', 'deferred'] as const)(
+			'keeps main’s %s UUID proof on a conflicting issued source',
+			async (proof) => {
+				await withBorrowed(async (client, adapter) => {
+					await client.query(`
+						CREATE TEMP TABLE token_seed (id int4, token text) ON COMMIT DROP;
+						CREATE TEMP TABLE token_audit (id int4 PRIMARY KEY, token text) ON COMMIT DROP;
+						INSERT INTO token_seed VALUES (3, 'warm'), (4, 'cool');
+					`);
+					const text = { id, token: { type: 'text', dbType: 'text' } } as const;
+					const definition = schema({
+						token_seed: text,
+						token_audit: text,
+						s: text,
+					});
+					const issuer = createOrm({
+						schema: schema({
+							token_seed: {
+								id,
+								token: { type: 'uuid', dbType: 'pg_catalog.uuid' },
+							},
+						}),
+						adapter: compileOnly(),
+					});
+					const source = issuer
+						.select('token_seed')
+						.columns(['id', 'token'])
+						.asExpr('read').intent;
+					if (source.kind !== 'subquery')
+						throw new Error('Expected the issued read.');
+					const read = (from: string): QueryIntent => ({
+						type: 'select',
+						from,
+						select: { type: 'fields', fields: ['id'] },
+					});
+					const mutation = {
+						type: 'insert_from' as const,
+						table: 'token_audit',
+						source: 's',
+						sourceQuery: source.query,
+						columns: ['id', 'token'],
+						returning: ['id'],
+						where: any('token', ['warm']),
+					};
+					const program: CompiledNqlQuery =
+						proof === 'immediate'
+							? { mutation }
+							: {
+									bindings: new Map([['written', read('token_audit')]]),
+									mutationBindings: new Map([['written', mutation]]),
+									cteQuery: {
+										kind: 'cteQuery',
+										ctes: [
+											{
+												kind: 'rawCte',
+												name: 'walk',
+												base: read('token_seed'),
+												step: read('walk'),
+												unionAll: false,
+											},
+										],
+										query: read('written'),
+									},
+								};
+					const compiled = adapter.compile(program, {
+						model: definition.model,
+					});
+					expect(compiled.sql).toContain(
+						'WHERE __dbsp_write_source_1.token = ANY ($1) RETURNING token_audit.id AS id',
+					);
+					expect(compiled.parameters).toStrictEqual([['warm']]);
+					expect(await adapter.execute(compiled)).toStrictEqual([{ id: 3 }]);
+					expect(
+						(await client.query('SELECT id, token FROM token_audit')).rows,
+					).toStrictEqual([{ id: 3, token: 'warm' }]);
+				});
+			},
+		);
+
 		it.each([
 			{ layout: 'binding', issue: '#1450' },
 			{ layout: 'final CTE', issue: '#1455' },
@@ -949,35 +1117,55 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 							? [-1, ['fallback', null]]
 							: [['fallback', null]],
 					);
+					expect(compiled.sql).toContain(
+						arrayNullGuard(
+							layout === 'positional relay' ? '$2' : '$1',
+							'text[]',
+							'coalesce',
+						),
+					);
 					expect(await adapter.execute(compiled)).toStrictEqual([
 						{ id: 1, v: ['blue', null] },
 						{ id: 2, v: ['fallback', null] },
 					]);
+					const first = ['early', earlierPredicate.intent.query] as const;
+					const second = ['later', later.intent.query] as const;
 					const equality =
 						layout === 'binding'
-							? adapter.compile(
-									{
-										bindings: new Map([
-											['early', earlierPredicate.intent.query],
-											['later', later.intent.query],
-										]),
-										cteQuery: { kind: 'cteQuery', ctes, query: ids('early') },
-									},
-									{ model: definition.model },
+							? [
+									[first, second],
+									[second, first],
+								].map((bindings) =>
+									adapter.compile(
+										{
+											bindings: new Map(bindings),
+											cteQuery: { kind: 'cteQuery', ctes, query: ids('early') },
+										},
+										{ model: definition.model },
+									),
 								)
-							: undefined;
-					if (equality !== undefined) {
-						expect(equality.parameters).toStrictEqual([['blue', null]]);
-						expect(await adapter.execute(equality)).toStrictEqual([{ id: 1 }]);
+							: [];
+					for (const query of equality) {
+						expect(query.parameters).toStrictEqual([['blue', null]]);
+						expect(query.sql).toContain(
+							arrayNullGuard('$1', 'text[]', 'comparison'),
+						);
+						expect(await adapter.execute(query)).toStrictEqual([{ id: 1 }]);
 					}
 					await client.query('SET LOCAL array_nulls = off');
-					await expect(adapter.execute(compiled)).rejects.toThrow(
-						'coalesce: SQL NULL cells were bound as text; array_nulls must be on; array length 2',
-					);
-					if (equality !== undefined) {
-						await expect(adapter.execute(equality)).rejects.toThrow(
-							'comparison: SQL NULL cells were bound as text; array_nulls must be on; array length 2',
-						);
+					await expect(adapter.execute(compiled)).rejects.toMatchObject({
+						code: '22P02',
+						message: expect.stringContaining(
+							'coalesce: SQL NULL cells were bound as text; array_nulls must be on; array length 2',
+						),
+					});
+					for (const query of equality) {
+						await expect(adapter.execute(query)).rejects.toMatchObject({
+							code: '22P02',
+							message: expect.stringContaining(
+								'comparison: SQL NULL cells were bound as text; array_nulls must be on; array length 2',
+							),
+						});
 					}
 				});
 			},
@@ -1069,119 +1257,211 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 						{ model: definition.model },
 					);
 					expect(compiled.parameters).toStrictEqual([['fallback', null]]);
-					expect(compiled.sql).toContain(`CAST($1 AS ${guardType})`);
+					expect(compiled.sql).toContain(
+						arrayNullGuard('$1', guardType, 'coalesce'),
+					);
 					expect(await adapter.execute(compiled)).toStrictEqual([
 						{ id: 1, v: ['blue', null] },
 						{ id: 2, v: ['fallback', null] },
 					]);
 					await client.query('SET LOCAL array_nulls = off');
-					await expect(adapter.execute(compiled)).rejects.toThrow(
-						'coalesce: SQL NULL cells were bound as text; array_nulls must be on; array length 2',
-					);
+					await expect(adapter.execute(compiled)).rejects.toMatchObject({
+						code: '22P02',
+						message: expect.stringContaining(
+							'coalesce: SQL NULL cells were bound as text; array_nulls must be on; array length 2',
+						),
+					});
 				});
 			},
 		);
 
-		it('refuses an unknown forward SQL spelling and accepts a declared alias (#1454, #1461)', async () => {
+		it.each([
+			{ explicit: false, scenario: 'rejects unknown aliases (#1454)' },
+			{ explicit: true, scenario: 'reads explicit SQL aliases (#1461)' },
+		])(
+			'$scenario in a forward recursive binding',
+			async ({ explicit: isExplicit }) => {
+				await withBorrowed(async (client, adapter) => {
+					await client.query(`
+					CREATE TEMP TABLE named_seed (id int4, value_key text, tags text[]) ON COMMIT DROP;
+					INSERT INTO named_seed VALUES (1, 'blue', ARRAY['blue']), (2, 'red', ARRAY['red']);
+				`);
+					const cols = {
+						id,
+						valueKey: 'text',
+						tags: { type: 'text', dbType: 'text[]' },
+					} as const;
+					const definition = schema({
+						named_seed: cols,
+						later: cols,
+						early: cols,
+					});
+					const issuer = createOrm({
+						schema: definition,
+						adapter: compileOnly(),
+					});
+					const candidate = (forward: boolean, predicate = false) => {
+						const select = issuer.select('later').columns(['id', 'valueKey']);
+						const early = (
+							predicate
+								? select
+										.columns(['id'])
+										.where(eq('tags', param(['blue', null])))
+								: select
+						).asExpr('read').intent;
+						const base = issuer.select('named_seed');
+						const later = (
+							isExplicit
+								? base.columns([
+										exprRef('id').as('id'),
+										exprRef('valueKey').as('valueKey'),
+									])
+								: base.columns([
+										exprRef('id').as('id'),
+										exprRef('valueKey'),
+										...(predicate ? [exprRef('tags')] : []),
+									])
+						).asExpr('read').intent;
+						if (early.kind !== 'subquery' || later.kind !== 'subquery')
+							throw new Error('Expected the issued reads.');
+						const bindings = new Map<string, QueryIntent>(
+							forward
+								? [
+										['early', early.query],
+										['later', later.query],
+									]
+								: [
+										['later', later.query],
+										['early', early.query],
+									],
+						);
+						const ids = (from: string): QueryIntent => ({
+							type: 'select',
+							from,
+							select: { type: 'fields', fields: ['id'] },
+						});
+						return adapter.compile(
+							{
+								bindings,
+								cteQuery: {
+									kind: 'cteQuery',
+									ctes: [
+										{
+											kind: 'rawCte',
+											name: 'walk',
+											base: ids('named_seed'),
+											step: ids('walk'),
+											unionAll: false,
+										},
+									],
+									query: {
+										type: 'select',
+										from: 'early',
+										select: {
+											type: 'fields',
+											fields: predicate ? ['id'] : ['id', 'valueKey'],
+										},
+										orderBy: [{ field: 'id', direction: 'asc' }],
+									},
+								},
+							},
+							{ model: definition.model },
+						);
+					};
+					let sql: string;
+					if (isExplicit) {
+						sql =
+							'WITH RECURSIVE early AS (SELECT later.id, later."valueKey" FROM later), later AS (SELECT id AS id, value_key AS "valueKey" FROM named_seed), walk AS (SELECT named_seed.id FROM named_seed UNION SELECT walk.id FROM walk) SELECT early.id, early."valueKey" FROM early ORDER BY early.id ASC';
+					} else {
+						const sent = vi.spyOn(client, 'query');
+						try {
+							expect(() => candidate(true)).toThrow(
+								"The emitted name of recursive binding 'later.valueKey' is unavailable",
+							);
+							expect(() => candidate(true, true)).toThrow(
+								"The emitted name of recursive binding 'later.tags' is unavailable",
+							);
+							expect(sent).not.toHaveBeenCalled();
+						} finally {
+							sent.mockRestore();
+						}
+						sql =
+							'WITH RECURSIVE later AS (SELECT id AS id, value_key FROM named_seed), early AS (SELECT later.id, later.value_key FROM later), walk AS (SELECT named_seed.id FROM named_seed UNION SELECT walk.id FROM walk) SELECT early.id, early.value_key FROM early ORDER BY early.id ASC';
+					}
+					const compiled = candidate(isExplicit);
+					expect(compiled.sql).toBe(sql);
+					expect(compiled.parameters).toStrictEqual([]);
+					expect(await adapter.execute(compiled)).toStrictEqual([
+						{ id: 1, valueKey: 'blue' },
+						{ id: 2, valueKey: 'red' },
+					]);
+				});
+			},
+		);
+
+		it('reads a later final CTE instead of its physical homonym (#1466)', async () => {
 			await withBorrowed(async (client, adapter) => {
 				await client.query(`
-					CREATE TEMP TABLE named_seed (id int4, value_key text) ON COMMIT DROP;
-					INSERT INTO named_seed VALUES (1, 'blue'), (2, 'red');
+					CREATE TABLE ${SCHEMA}.forward_seed (id int4);
+					CREATE TABLE ${SCHEMA}.later (id int4);
+					INSERT INTO ${SCHEMA}.forward_seed VALUES (1);
+					INSERT INTO ${SCHEMA}.later VALUES (2);
 				`);
-				const cols = { id, valueKey: 'text' } as const;
-				const definition = schema({
-					named_seed: cols,
-					later: cols,
-					early: cols,
-				});
+				const definition = schema({ forward_seed: { id }, later: { id } });
 				const issuer = createOrm({
 					schema: definition,
 					adapter: compileOnly(),
+				}).withSchema(SCHEMA);
+				const first = issuer
+					.select('later')
+					.columns(['id'])
+					.asExpr('read').intent;
+				const second = issuer
+					.select('forward_seed')
+					.columns([exprRef('id').as('id')])
+					.asExpr('read').intent;
+				if (first.kind !== 'subquery' || second.kind !== 'subquery')
+					throw new Error('Expected the issued reads.');
+				const read = (from: string): QueryIntent => ({
+					type: 'select',
+					from,
+					select: { type: 'fields', fields: ['id'] },
 				});
-				const candidate = (explicit: boolean, forward: boolean) => {
-					const early = issuer
-						.select('later')
-						.columns(['id', 'valueKey'])
-						.asExpr('read').intent;
-					const base = issuer.select('named_seed');
-					const later = (
-						explicit
-							? base.columns([
-									exprRef('id').as('id'),
-									exprRef('valueKey').as('valueKey'),
-								])
-							: base.columns([exprRef('id').as('id'), exprRef('valueKey')])
-					).asExpr('read').intent;
-					if (early.kind !== 'subquery' || later.kind !== 'subquery')
-						throw new Error('Expected the issued reads.');
-					const bindings = new Map<string, QueryIntent>(
-						forward
-							? [
-									['early', early.query],
-									['later', later.query],
-								]
-							: [
-									['later', later.query],
-									['early', early.query],
-								],
-					);
-					const ids = (from: string): QueryIntent => ({
-						type: 'select',
-						from,
-						select: { type: 'fields', fields: ['id'] },
-					});
-					return adapter.compile(
+				const compile = (recursive: boolean) =>
+					adapter.compileCteQuery(
 						{
-							bindings,
-							cteQuery: {
-								kind: 'cteQuery',
-								ctes: [
-									{
-										kind: 'rawCte',
-										name: 'walk',
-										base: ids('named_seed'),
-										step: ids('walk'),
-										unionAll: false,
-									},
-								],
-								query: {
-									type: 'select',
-									from: 'early',
-									select: { type: 'fields', fields: ['id', 'valueKey'] },
-									orderBy: [{ field: 'id', direction: 'asc' }],
-								},
-							},
+							kind: 'cteQuery',
+							ctes: [
+								{ kind: 'simpleCte', name: 'early', query: first.query },
+								{ kind: 'simpleCte', name: 'later', query: second.query },
+								...(recursive
+									? [
+											{
+												kind: 'rawCte' as const,
+												name: 'walk',
+												base: read('forward_seed'),
+												step: read('walk'),
+												unionAll: false,
+											},
+										]
+									: []),
+							],
+							query: read('early'),
 						},
-						{ model: definition.model },
+						{ model: definition.model, schemaName: SCHEMA },
 					);
-				};
-				const sent = vi.spyOn(client, 'query');
-				try {
-					expect(() => candidate(false, true)).toThrow(
-						"The emitted name of recursive binding 'later.valueKey' is unavailable",
-					);
-					expect(sent).not.toHaveBeenCalled();
-				} finally {
-					sent.mockRestore();
-				}
-				const ordered = candidate(false, false);
+				const ordered = compile(false);
 				expect(ordered.sql).toBe(
-					'WITH RECURSIVE later AS (SELECT id AS id, value_key FROM named_seed), early AS (SELECT later.id, later.value_key FROM later), walk AS (SELECT named_seed.id FROM named_seed UNION SELECT walk.id FROM walk) SELECT early.id, early.value_key FROM early ORDER BY early.id ASC',
+					'WITH early AS (SELECT later.id FROM one_ast_composition_e2e.later), later AS (SELECT id AS id FROM one_ast_composition_e2e.forward_seed) SELECT early.id FROM early',
 				);
 				expect(ordered.parameters).toStrictEqual([]);
-				expect(await adapter.execute(ordered)).toStrictEqual([
-					{ id: 1, valueKey: 'blue' },
-					{ id: 2, valueKey: 'red' },
-				]);
-				const explicit = candidate(true, true);
-				expect(explicit.sql).toBe(
-					'WITH RECURSIVE early AS (SELECT later.id, later."valueKey" FROM later), later AS (SELECT id AS id, value_key AS "valueKey" FROM named_seed), walk AS (SELECT named_seed.id FROM named_seed UNION SELECT walk.id FROM walk) SELECT early.id, early."valueKey" FROM early ORDER BY early.id ASC',
+				expect(await adapter.execute(ordered)).toStrictEqual([{ id: 2 }]);
+				const recursive = compile(true);
+				expect(recursive.sql).toBe(
+					'WITH RECURSIVE early AS (SELECT later.id FROM later), later AS (SELECT id AS id FROM one_ast_composition_e2e.forward_seed), walk AS (SELECT forward_seed.id FROM one_ast_composition_e2e.forward_seed UNION SELECT walk.id FROM walk) SELECT early.id FROM early',
 				);
-				expect(explicit.parameters).toStrictEqual([]);
-				expect(await adapter.execute(explicit)).toStrictEqual([
-					{ id: 1, valueKey: 'blue' },
-					{ id: 2, valueKey: 'red' },
-				]);
+				expect(recursive.parameters).toStrictEqual([]);
+				expect(await adapter.execute(recursive)).toStrictEqual([{ id: 1 }]);
 			});
 		});
 
@@ -1284,7 +1564,15 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 						.select('array_fallback')
 						.columns(['id', 'tags'])
 						.asExpr('read').intent;
-					if (later.kind !== 'subquery' || fallback.kind !== 'subquery')
+					const unknown = issuer
+						.select('array_seed')
+						.columns([exprRef('id').as('id'), exprRef('tags')])
+						.asExpr('read').intent;
+					if (
+						later.kind !== 'subquery' ||
+						fallback.kind !== 'subquery' ||
+						unknown.kind !== 'subquery'
+					)
 						throw new Error('Expected the issued sources.');
 					const ids = (from: string): QueryIntent => ({
 						type: 'select',
@@ -1298,9 +1586,9 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 								"INSERT INTO array_audit VALUES (1, ARRAY['old'])",
 							);
 						const written = ['written', ids('array_audit')] as const;
-						const selected = ['later', later.query] as const;
-						const compile = () =>
-							adapter.compile(
+						const compile = (producer: QueryIntent) => {
+							const selected = ['later', producer] as const;
+							return adapter.compile(
 								{
 									bindings: new Map(
 										forward ? [written, selected] : [selected, written],
@@ -1336,12 +1624,30 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 								},
 								{ model: definition.model },
 							);
-						const compiled = compile();
+						};
+						if (forward) {
+							const sent = vi.spyOn(client, 'query');
+							try {
+								expect(() => compile(unknown.query)).toThrow(
+									"The emitted name of recursive binding 'later.tags' is unavailable",
+								);
+								expect(sent).not.toHaveBeenCalled();
+							} finally {
+								sent.mockRestore();
+							}
+						}
+						const compiled = compile(later.query);
 						expect(compiled.parameters).toStrictEqual([['blue', null]]);
-						await client.query('SET LOCAL array_nulls = off');
-						await expect(adapter.execute(compiled)).rejects.toThrow(
-							'comparison: SQL NULL cells were bound as text; array_nulls must be on; array length 2',
+						expect(compiled.sql).toContain(
+							arrayNullGuard('$1', 'text[]', 'comparison'),
 						);
+						await client.query('SET LOCAL array_nulls = off');
+						await expect(adapter.execute(compiled)).rejects.toMatchObject({
+							code: '22P02',
+							message: expect.stringContaining(
+								'comparison: SQL NULL cells were bound as text; array_nulls must be on; array length 2',
+							),
+						});
 						await client.query('SET LOCAL array_nulls = on');
 						expect(await adapter.execute(compiled)).toStrictEqual([{ id: 1 }]);
 						expect(
@@ -1360,16 +1666,9 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					CREATE TEMP TABLE eligible_items (id int4, title text) ON COMMIT DROP;
 					CREATE TEMP TABLE scope_seeds (id int4, title text) ON COMMIT DROP;
 					CREATE TEMP TABLE scope_audit (id int4 PRIMARY KEY, title text) ON COMMIT DROP;
-					INSERT INTO eligible_items VALUES (8, 'physical'), (9, 'filtered physical');
+					INSERT INTO eligible_items VALUES (1, 'other physical'), (8, 'physical'), (9, 'filtered physical');
 					INSERT INTO scope_seeds VALUES (1, 'local one'), (2, 'local two');
 				`);
-					const issuerSchema = schema(
-						{ eligibleItems: { id, title: 'text' } },
-						undefined,
-						{
-							defaultFilters: { eligibleItems: eq('id', 8) },
-						},
-					);
 					const consumerTables = {
 						scope_seeds: { id, title: 'text' },
 						scope_audit: { id, title: 'text' },
@@ -1381,10 +1680,6 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					const consumerWithoutTitle = schema({
 						...consumerTables,
 						eligibleItems: { id },
-					});
-					const issuer = createOrm({
-						schema: issuerSchema,
-						adapter: compileOnly(),
 					});
 					const read = (from: string, fields: string[]): QueryIntent => ({
 						type: 'select',
@@ -1424,8 +1719,9 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 							binding: undefined,
 							early: false,
 							recursive: false,
-							rows: physical,
-							params: [8],
+							filterId: 1,
+							rows: [{ id: 1, title: 'other physical' }],
+							params: [1],
 						},
 						{
 							binding: 'bridge',
@@ -1434,6 +1730,15 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 							incompatible: true,
 							rows: [{ id: 2, title: 'local two' }],
 							params: ['local two'],
+						},
+						{
+							binding: 'bridge',
+							early: false,
+							recursive: true,
+							finalSource: true,
+							incompatible: true,
+							rows: [{ id: 2, title: 'local two' }],
+							params: [2],
 						},
 						{
 							binding: undefined,
@@ -1446,7 +1751,11 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 							early: false,
 							recursive: false,
 							optOut: true,
-							rows: [...physical, { id: 9, title: 'filtered physical' }],
+							rows: [
+								{ id: 1, title: 'other physical' },
+								...physical,
+								{ id: 9, title: 'filtered physical' },
+							],
 							params: [],
 						},
 						{
@@ -1489,6 +1798,8 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 						refused,
 						issuerOnly,
 						incompatible,
+						filterId,
+						finalSource,
 					} of modes) {
 						await client.query('DELETE FROM scope_audit');
 						if (operation === 'upsert_from')
@@ -1496,6 +1807,14 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 								"INSERT INTO scope_audit VALUES (1, 'old'), (8, 'old')",
 							);
 						const scopeName = incompatible ? 'pg_temp' : schemaName;
+						const issuer = createOrm({
+							schema: schema(
+								{ eligibleItems: { id, title: 'text' } },
+								undefined,
+								{ defaultFilters: { eligibleItems: eq('id', filterId ?? 8) } },
+							),
+							adapter: compileOnly(),
+						});
 						const scoped =
 							scopeName === undefined ? issuer : issuer.withSchema(scopeName);
 						const builder = scoped.select('eligibleItems').columns(cols);
@@ -1509,7 +1828,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 							source.intent.query,
 						];
 						const inputs = new Map<string, QueryIntent>([write]);
-						if (binding !== undefined) {
+						if (binding !== undefined && !finalSource) {
 							const bindingRead: [string, QueryIntent] = [
 								binding,
 								{
@@ -1537,8 +1856,31 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 							sourceQuery: source.intent.query,
 							columns: cols,
 							returning: ids,
-							...(incompatible && { where: eq('title', 'local two') }),
+							...(incompatible &&
+								!finalSource && { where: eq('title', 'local two') }),
 						};
+						const finalCtes = [];
+						if (finalSource) {
+							const localIssuer = createOrm({
+								schema: schema(
+									{ scope_seeds: { id, title: 'text' } },
+									undefined,
+									{ defaultFilters: { scope_seeds: eq('id', 2) } },
+								),
+								adapter: compileOnly(),
+							});
+							const body = localIssuer
+								.select('scope_seeds')
+								.columns([exprRef('id').as('id'), exprRef('title').as('title')])
+								.asExpr('read').intent;
+							if (body.kind !== 'subquery')
+								throw new Error('Expected the issued read.');
+							finalCtes.push({
+								kind: 'simpleCte' as const,
+								name: 'bridge',
+								query: body.query,
+							});
+						}
 						const program: CompiledNqlQuery = {
 							bindings: inputs,
 							mutationBindings: new Map([
@@ -1565,6 +1907,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 													step: read('walk', ids),
 													unionAll: false,
 												},
+												...finalCtes,
 											],
 											query: read('logged', ids),
 										},
@@ -1572,7 +1915,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 								: { query: read('logged', ids) }),
 						};
 						const compile = () =>
-							adapter.compile(program, {
+							adapter.compile<{ id: number }>(program, {
 								model: (issuerOnly ? consumerWithoutTitle : consumer).model,
 								...(schemaName !== undefined && { schemaName }),
 							});
@@ -1596,7 +1939,9 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 						expect.soft(compiled.parameters).toStrictEqual(params);
 						const expectedRows = rows ?? [];
 						expect
-							.soft(await adapter.execute(compiled))
+							.soft(
+								(await adapter.execute(compiled)).sort((a, b) => a.id - b.id),
+							)
 							.toStrictEqual(expectedRows.map(({ id }) => ({ id })));
 						const preexisting =
 							operation === 'upsert_from'

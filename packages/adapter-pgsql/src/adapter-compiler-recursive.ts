@@ -117,14 +117,53 @@ function withBindingProjectionScope(
 	deps: AdapterCompilerDeps,
 	bindingNames: AdapterCompilerDeps['bindingNames'],
 	projections: CteProjectionRegistry,
+	pendingNames?: ReadonlyMap<string, ReadonlySet<string>>,
 ): AdapterCompilerDeps {
-	const scope = queryScopeForBindingProjections(bindingNames, projections);
+	const scope = queryScopeForBindingProjections(
+		bindingNames,
+		projections,
+		pendingNames,
+	);
 	return {
 		...deps,
 		...(bindingNames !== undefined && { bindingNames }),
 		relationTargetProjections: projections,
 		...(scope !== undefined && { scope }),
 	};
+}
+
+/** An unbuilt SELECT proves only aliases it declares explicitly. */
+export function explicitSelectNames(
+	query: QueryIntent | undefined,
+): ReadonlySet<string> {
+	if (query?.select?.type !== 'expressions') return new Set();
+	return new Set(
+		query.select.columns.flatMap((column) => {
+			const alias =
+				column.kind === 'columnAlias'
+					? column.alias
+					: 'as' in column
+						? column.as
+						: undefined;
+			return alias === undefined ? [] : [alias];
+		}),
+	);
+}
+
+export function explicitCteOutputNames(
+	ctes: CteQueryIntent['ctes'],
+): ReadonlyMap<string, ReadonlySet<string>> {
+	return new Map(
+		ctes.map((cte) => [
+			cte.name,
+			cte.kind === 'unnestCte'
+				? new Set([
+						...Object.keys(cte.columns),
+						...(cte.indexColumn ? [cte.indexColumn] : []),
+					])
+				: explicitSelectNames(cte.kind === 'simpleCte' ? cte.query : cte.base),
+		]),
+	);
 }
 
 function getRegisteredProjection(
@@ -916,15 +955,34 @@ export function compileCteQueryEnvelope<T = unknown>(
 	const cteProjectionByName = new Map<string, ProjectionEnvelope>(
 		initialProjectionByName,
 	);
-	let isRecursive = false;
-	// CTE names share the binding-name registry because both are query-local
-	// relations that must not be schema-qualified. A CTE body may only refer to
-	// earlier declarations; the outer query may refer to every declaration.
+	const isRecursive = intent.ctes.some((cte) => cte.kind === 'rawCte');
+	const pendingNames = isRecursive
+		? explicitCteOutputNames(intent.ctes)
+		: undefined;
+	// Ordinary WITH only sees preceding declarations. The completed projections
+	// stay authoritative when WITH RECURSIVE also exposes later names.
 	let visibleCteDeps = withBindingProjectionScope(
 		deps,
 		deps.bindingNames,
 		cteProjectionByName,
 	);
+	const bodyScope = (name: string, query: QueryIntent): AdapterCompilerDeps => {
+		if (
+			pendingNames === undefined ||
+			getRelationalReadPolicy(query) === undefined
+		)
+			return visibleCteDeps;
+		const names = new Set(visibleCteDeps.bindingNames);
+		for (const cteName of pendingNames.keys()) {
+			if (cteName !== name) names.add(cteName);
+		}
+		return withBindingProjectionScope(
+			visibleCteDeps,
+			names,
+			cteProjectionByName,
+			pendingNames,
+		);
+	};
 
 	for (const cte of intent.ctes) {
 		validateIdentifier(cte.name, 'table');
@@ -951,18 +1009,20 @@ export function compileCteQueryEnvelope<T = unknown>(
 			);
 		} else if (cte.kind === 'rawCte') {
 			// Raw WITH RECURSIVE CTE: base UNION [ALL] step as one tree
-			isRecursive = true;
+			const stepDeps = bodyScope(cte.name, cte.step);
 			const rawCteStepDeps = withBindingProjectionScope(
-				visibleCteDeps,
-				withBindingName(visibleCteDeps.bindingNames, queryLocal(cte.name)),
+				stepDeps,
+				withBindingName(stepDeps.bindingNames, queryLocal(cte.name)),
 				cteProjectionByName,
+				pendingNames,
 			);
 			const rawCte = buildRawCte(
 				cte,
-				visibleCteDeps,
+				bodyScope(cte.name, cte.base),
 				rawCteStepDeps,
 				options,
 				cteProjectionByName,
+				pendingNames,
 			);
 			// Keep positional-UNION result metadata fail-closed even though the
 			// separate binding projection below retains local output labels.
@@ -976,7 +1036,7 @@ export function compileCteQueryEnvelope<T = unknown>(
 			const innerCompiled = compileQueryEnvelope(
 				innerCte.query,
 				options,
-				visibleCteDeps,
+				bodyScope(cte.name, innerCte.query),
 				cteProjectionByName,
 				checkPlan,
 				cte.name,
@@ -1220,6 +1280,7 @@ function buildRawCte(
 	stepDeps: AdapterCompilerDeps,
 	options: CompileOptions | undefined,
 	registry: CteProjectionRegistry,
+	pendingNames?: ReadonlyMap<string, ReadonlySet<string>>,
 ): {
 	ast: Node;
 	params: readonly unknown[];
@@ -1256,6 +1317,7 @@ function buildRawCte(
 		stepDeps,
 		stepDeps.bindingNames,
 		stepProjectionRegistry,
+		pendingNames,
 	);
 
 	// Compile step (recursive) query

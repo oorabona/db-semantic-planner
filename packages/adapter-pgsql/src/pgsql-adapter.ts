@@ -105,6 +105,8 @@ import {
 import {
 	compileCteQuery as compileCteQueryImpl,
 	compileRecursive as compileRecursiveImpl,
+	explicitCteOutputNames,
+	explicitSelectNames,
 	issuedReadPlan,
 } from './adapter-compiler-recursive.js';
 import {
@@ -1908,24 +1910,6 @@ type NqlWriteSourceContext = {
 	readonly pendingOutputNames?: ReadonlyMap<string, ReadonlySet<string>>;
 };
 
-/** An unbuilt SELECT proves only aliases it declares explicitly. */
-function explicitSelectNames(
-	query: QueryIntent | undefined,
-): ReadonlySet<string> {
-	if (query?.select?.type !== 'expressions') return new Set();
-	return new Set(
-		query.select.columns.flatMap((column) => {
-			const alias =
-				column.kind === 'columnAlias'
-					? column.alias
-					: 'as' in column
-						? column.as
-						: undefined;
-			return alias === undefined ? [] : [alias];
-		}),
-	);
-}
-
 function recursiveOutputNames(
 	bundle: CompiledNqlQuery,
 	bindingNames: readonly string[],
@@ -1944,16 +1928,10 @@ function recursiveOutputNames(
 			names.set(name, explicitSelectNames(bundle.bindings?.get(name)));
 		}
 	}
-	for (const cte of bundle.cteQuery?.ctes ?? []) {
-		names.set(
-			cte.name,
-			cte.kind === 'unnestCte'
-				? new Set([
-						...Object.keys(cte.columns),
-						...(cte.indexColumn ? [cte.indexColumn] : []),
-					])
-				: explicitSelectNames(cte.kind === 'simpleCte' ? cte.query : cte.base),
-		);
+	for (const [name, outputs] of explicitCteOutputNames(
+		bundle.cteQuery?.ctes ?? [],
+	)) {
+		names.set(name, outputs);
 	}
 	return names;
 }
