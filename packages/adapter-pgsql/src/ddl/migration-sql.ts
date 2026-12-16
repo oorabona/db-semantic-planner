@@ -24,7 +24,10 @@ import {
 	isEngineCanonicalCheck,
 	isEngineCanonicalIndex,
 } from '../expression-provenance.js';
-import type { PgIndexFact } from '../physical-model/automatic-indexes.js';
+import {
+	type PgIndexFact,
+	truncatePgIdentifier,
+} from '../physical-model/automatic-indexes.js';
 import {
 	createPgPhysicalModel,
 	pgForeignKeyName,
@@ -561,6 +564,12 @@ function changesAppliedByUp(
 			options?.fkAutoIndex !== false ||
 			change.meta?.automaticForeignKeyIndex !== true,
 	);
+	if (!includeDestructive)
+		assertNoRetainedLookupAddressReuse(
+			diff.changes,
+			supportedChanges,
+			options?.schemaName,
+		);
 	const implicitRemoval = supportedChanges.find(
 		(change) => typeof change.meta?.lookupDependentColumnRemoval === 'string',
 	);
@@ -606,6 +615,78 @@ function changesAppliedByUp(
 		(change) =>
 			change.meta?.lookupReplacement === undefined || pairedDrops.has(change),
 	);
+}
+
+function assertNoRetainedLookupAddressReuse(
+	allChanges: readonly SchemaChange[],
+	projected: readonly SchemaChange[],
+	schemaName: string | undefined,
+): void {
+	const retained = new Set<string>();
+	for (const change of allChanges) {
+		const lookup = change.meta?.retiredAutomaticLookup as
+			| { readonly schema?: string }
+			| undefined;
+		if (!lookup) continue;
+		const index = change.meta?.index as IndexIR | undefined;
+		if (
+			index?.name &&
+			(schemaName === undefined ||
+				lookup.schema === undefined ||
+				lookup.schema === schemaName)
+		)
+			retained.add(index.name);
+	}
+	if (retained.size === 0) return;
+	for (const change of projected) {
+		const name = claimedRelationNames(change, schemaName)
+			.map((claim) => truncatePgIdentifier(claim))
+			.find((claim) => retained.has(claim));
+		if (name !== undefined)
+			throw new Error(
+				`Cannot reuse relation name ${escapeDiagnosticText(name)} in a non-destructive migration while a retained foreign-key lookup holds it. Submit the foreign-key retirement and name reuse separately.`,
+			);
+	}
+}
+
+/** Names fixed by the emitted SQL. PostgreSQL allocates names for inline UNIQUE and identity columns. */
+function claimedRelationNames(
+	change: SchemaChange,
+	schemaName: string | undefined,
+): readonly string[] {
+	switch (change.kind) {
+		case 'create_table': {
+			const table = change.meta?.table as TableIR | undefined;
+			if (!table) return [];
+			return table.primaryKey === undefined
+				? [table.name]
+				: [table.name, table.primaryKeyName ?? pgPrimaryKeyName(table.name)];
+		}
+		case 'create_sequence': {
+			const sequence = change.meta?.sequence as SequenceIR | undefined;
+			return sequence ? [sequence.name] : [];
+		}
+		case 'create_index': {
+			const index = change.meta?.index as IndexIR | undefined;
+			return index
+				? [requiredPhysicalIndexName(index, change.table, schemaName)]
+				: [];
+		}
+		case 'add_primary_key':
+			return [
+				(change.meta?.name as string | undefined) ??
+					pgPrimaryKeyName(change.table),
+			];
+		case 'alter_column_unique':
+			return change.meta?.unique === true && change.column !== undefined
+				? [
+						(change.meta.constraintName as string | undefined) ??
+							pgUniqueConstraintName(change.table, change.column),
+					]
+				: [];
+		default:
+			return [];
+	}
 }
 
 function indexContextFromOptions(

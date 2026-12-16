@@ -330,21 +330,29 @@ function applyOwnedColumnTypeMask(
 export async function lookupIndexHistory(
 	executor: PgAdoptionComparisonExecutor,
 	schema: string,
-	model: ModelIR,
+	model: ModelIR | undefined,
+	retiringLookupTables: readonly string[] = [],
 ) {
 	const managed = new Set<string>();
 	const authored = new Set<string>();
 	const activeAutomatic = new Set<string>();
-	const tables = [...model.tables.values()].flatMap((table) =>
-		table.foreignKeys.some((fk) => fk.columns.length === 1) ? [table.name] : [],
-	);
-	if (tables.length === 0) return { managed, authored };
+	const tables = new Set(retiringLookupTables);
+	for (const table of model?.tables.values() ?? []) {
+		if (table.foreignKeys.some((fk) => fk.columns.length === 1))
+			tables.add(table.name);
+	}
+	if (tables.size === 0) return { managed, authored };
 	const ledger = pgLedgerEventTable({ scope: 'schema', schema });
 	const present = await executor.query(
-		'SELECT pg_catalog.to_regclass($1) IS NOT NULL AS present',
+		`SELECT pg_catalog.to_regclass($1) IS NOT NULL AS present,
+		        pg_catalog.has_table_privilege(pg_catalog.to_regclass($1), 'SELECT') AS readable`,
 		[ledger],
 	);
-	if (present.rows[0]?.present !== true) return { managed, authored };
+	if (
+		present.rows[0]?.present !== true ||
+		(model === undefined && present.rows[0]?.readable !== true)
+	)
+		return { managed, authored };
 	const history = await executor.query(
 		`WITH successful AS (
 		  SELECT claim.*
@@ -394,7 +402,7 @@ export async function lookupIndexHistory(
 		UNION ALL
 		SELECT address_name, NULL::text, true, false, declared -> 'shape'
 		FROM successful WHERE address_kind = 'table'`,
-		[schema, tables],
+		[schema, [...tables]],
 	);
 	for (const row of history.rows) {
 		if (typeof row.table_name !== 'string') continue;
@@ -750,20 +758,6 @@ export async function comparePgDatabaseSchema(
 		options?.physicalIndexModel === undefined
 			? (physicalDesired?.model ?? desired)
 			: desired;
-	const managedHistory = options?.respectIndexLedger
-		? await lookupIndexHistory(
-				{
-					query: async (sql, parameters) => ({
-						rows: await adapter.executeRaw<Record<string, unknown>>(
-							sql,
-							parameters,
-						),
-					}),
-				},
-				options.schema ?? 'public',
-				desiredModel,
-			)
-		: undefined;
 	const declaredSequenceNames =
 		options?.declaredSequenceNames ??
 		(physicalDesired === undefined
@@ -771,6 +765,36 @@ export async function comparePgDatabaseSchema(
 			: declaredSequenceNamesFromInventory(physicalDesired.inventory));
 	const rawDatabaseModel = await adapter.introspect(
 		toIntrospectionOptions(options),
+	);
+	const retiringLookupTables: string[] = [];
+	for (const [name, observed] of rawDatabaseModel.tables) {
+		const desiredTable = desiredModel.tables.get(name);
+		if (!desiredTable || observed.foreignKeys.length === 0) continue;
+		const desiredFkColumns = new Set(
+			desiredTable.foreignKeys.flatMap((fk) =>
+				fk.columns.length === 1 ? fk.columns : [],
+			),
+		);
+		if (
+			observed.foreignKeys.some(
+				(fk) =>
+					fk.columns.length === 1 && !desiredFkColumns.has(fk.columns[0]!),
+			)
+		)
+			retiringLookupTables.push(name);
+	}
+	const indexHistory = await lookupIndexHistory(
+		{
+			query: async (sql, parameters) => ({
+				rows: await adapter.executeRaw<Record<string, unknown>>(
+					sql,
+					parameters,
+				),
+			}),
+		},
+		options?.schema ?? 'public',
+		options?.respectIndexLedger ? desiredModel : undefined,
+		retiringLookupTables,
 	);
 	for (const [physicalName, authoredName] of declaredSequenceNames ?? []) {
 		if (
@@ -871,14 +895,18 @@ export async function comparePgDatabaseSchema(
 			...(options?.tolerateAdoptedLookups === undefined
 				? {}
 				: { tolerateAdoptedLookups: options.tolerateAdoptedLookups }),
-			...(options?.withdrawnIndexNames === undefined &&
-			managedHistory === undefined
-				? {}
-				: {
+			...(options?.respectIndexLedger
+				? {
 						withdrawnIndexNames: new Set([
-							...(managedHistory?.authored ?? []),
+							...indexHistory.authored,
 							...(options?.withdrawnIndexNames ?? []),
 						]),
+					}
+				: {
+						...(options?.withdrawnIndexNames === undefined
+							? {}
+							: { withdrawnIndexNames: options.withdrawnIndexNames }),
+						retiredLookupAuthorship: indexHistory.authored,
 					}),
 			...(options?.managedIndexNames === undefined
 				? {}

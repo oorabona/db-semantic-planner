@@ -199,6 +199,7 @@ export interface CompareSchemataOptions {
 	readonly skipExistingFkIndexCreates?: boolean;
 	readonly tolerateAdoptedLookups?: ReadonlySet<string>;
 	readonly withdrawnIndexNames?: ReadonlySet<string>;
+	readonly retiredLookupAuthorship?: ReadonlySet<string>;
 	readonly managedIndexNames?: ReadonlySet<string>;
 	/** Internal compatibility metadata; public physical-model comparison owns schema. */
 	readonly schema?: string;
@@ -593,6 +594,7 @@ export function compareSchemata(
 			options?.withdrawnIndexNames,
 			options?.managedIndexNames,
 			logicalSources.get(name),
+			options?.retiredLookupAuthorship,
 		);
 		if (supportsCheckConstraints) {
 			compareCheckConstraints(schemaTable, dbTable, changes);
@@ -633,25 +635,13 @@ export function compareSchemata(
 		const name = indexForChange(change)?.name;
 		return name === undefined || !partialAdditions.has(name);
 	});
-	const retiringLookupNames = new Set<string>();
-	for (const change of selectedChanges) {
-		if (change.meta?.retiredAutomaticLookup !== true) continue;
-		const index = indexForChange(change);
-		if (index)
-			retiringLookupNames.add(indexReplacementKey(change.table, index));
-	}
-
 	// `destructive` is a compatibility projection for legacy renderers. It is
 	// deliberately not an authority input: generator orchestration classifies
 	// every mutation independently through its total classifier.
-	const classifiedChanges = selectedChanges.map((change) => {
-		if (change.destructive || change.kind !== 'create_index') return change;
-		const index = indexForChange(change);
-		return index &&
-			retiringLookupNames.has(indexReplacementKey(change.table, index))
-			? { ...change, destructive: true }
-			: change;
-	});
+	const classifiedChanges = selectedChanges.map((change) => ({
+		...change,
+		destructive: change.destructive,
+	}));
 	const annotatedChanges = annotateLookupDependentColumnRemovals(
 		annotateReferencedKeyRemovals(classifiedChanges, db, options?.schema),
 	);
@@ -1615,6 +1605,7 @@ function compareIndexes(
 	withdrawn: ReadonlySet<string> | undefined,
 	managed: ReadonlySet<string> | undefined,
 	logical: TableIR | undefined,
+	retiredLookupAuthorship: ReadonlySet<string> | undefined,
 ): void {
 	const retained = new Set(
 		automatic.filter((item) => item.retained).map((item) => item.index.name),
@@ -1791,7 +1782,10 @@ function compareIndexes(
 					fact.keyColumn === key));
 		// Keep the lookup when the non-destructive projection keeps its live FK.
 		const retiredAutomaticLookup =
-			matchesAutomaticLookup && column === undefined;
+			matchesAutomaticLookup &&
+			liveFkColumns.has(key) &&
+			!fkColumns.has(key) &&
+			!retiredLookupAuthorship?.has(pgIndexAddressKey(schema.name, name));
 		pendingDrops.push({
 			index: idx,
 			replacementKey: indexReplacementKey(schema.name, idx),
@@ -1872,7 +1866,7 @@ function compareIndexes(
 			meta: {
 				index: drop.index,
 				...(drop.retiredAutomaticLookup
-					? { retiredAutomaticLookup: true }
+					? { retiredAutomaticLookup: { schema: drop.observed?.schema } }
 					: {}),
 				...(drop.lookupColumn === undefined
 					? {}
