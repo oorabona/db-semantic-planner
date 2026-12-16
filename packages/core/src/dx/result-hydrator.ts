@@ -25,7 +25,10 @@ import {
 	requireIncludePayloads,
 } from './hydration-utils.js';
 import type { RecursiveIncludeConfig } from './include-intent.js';
-import { hydrateResolvedIncludes } from './include-payload-hydration.js';
+import {
+	assertMixedIncludeDestinations,
+	hydrateResolvedIncludes,
+} from './include-payload-hydration.js';
 
 // ============================================================================
 // Helper Types
@@ -87,6 +90,11 @@ export class ResultHydrator<TResult = unknown> {
 			payloads.map((payload) => includeHydrationPass[payload.strategy]),
 		);
 		// Keep JSON hydration before join assembly for mixed payloads.
+		if (
+			passes.has('hydrateJsonAggIncludes') &&
+			passes.has('hydrateJoinIncludes')
+		)
+			assertMixedIncludeDestinations(results, payloads);
 		if (passes.has('hydrateJsonAggIncludes'))
 			this.hydrateJsonAggIncludes(results, planReport, query);
 		if (passes.has('hydrateJoinIncludes'))

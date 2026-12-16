@@ -826,20 +826,13 @@ export function foldPositionalUnion<T = unknown>(
 	const projections = branches.map(
 		(branch) => branch.resultProjection ?? { targets: [{ range: [] }] },
 	);
-	const sameProvenLayout =
+	const physicalStarLayout = commonPhysicalStarProjection(projections);
+	const sameRecursiveLayout =
+		options.reason === 'raw-recursive-cte-positional-merge' &&
 		projections.every(
 			(projection) =>
 				JSON.stringify(projection) === JSON.stringify(projections[0]),
-		) &&
-		(options.reason === 'raw-recursive-cte-positional-merge' ||
-			projections.every(
-				(projection) =>
-					'targets' in projection &&
-					projection.targets.length > 0 &&
-					projection.targets.every(
-						(target) => 'range' in target && target.physicalTable !== undefined,
-					),
-			));
+		);
 	return makeEnvelope<T>({
 		sql: options.sql,
 		parameters: options.parameters,
@@ -848,13 +841,62 @@ export function foldPositionalUnion<T = unknown>(
 			local ??= foldLocalProjection(branches, options.reason);
 			return local;
 		},
-		resultProjection: sameProvenLayout
-			? projections[0]!
-			: { branches: projections },
+		resultProjection:
+			physicalStarLayout ??
+			(sameRecursiveLayout ? projections[0]! : { branches: projections }),
 		...(branches.some((branch) => branch.requiresUnnamedExecution) && {
 			requiresUnnamedExecution: true,
 		}),
 	});
+}
+
+/** A physical star keeps its positions across branches of the same table. */
+function commonPhysicalStarProjection(
+	projections: readonly ResultProjection[],
+): ResultProjection | undefined {
+	const [first, ...others] = projections;
+	if (
+		first === undefined ||
+		!('targets' in first) ||
+		first.targets.length === 0 ||
+		!first.targets.every(
+			(target) => 'range' in target && target.physicalTable !== undefined,
+		)
+	)
+		return undefined;
+	const skeleton = (projection: ResultProjection) =>
+		JSON.stringify(projection, (key, value) =>
+			key === 'conversion' ? undefined : value,
+		);
+	const expected = skeleton(first);
+	if (!others.every((projection) => skeleton(projection) === expected))
+		return undefined;
+	return {
+		targets: first.targets.map((target, targetIndex) => {
+			if (!('range' in target)) return target;
+			return {
+				...target,
+				range: target.range.map((slot, slotIndex) => {
+					if (
+						others.every((projection) => {
+							const other =
+								'targets' in projection
+									? projection.targets[targetIndex]
+									: undefined;
+							return (
+								other !== undefined &&
+								'range' in other &&
+								other.range[slotIndex]?.conversion?.js === slot.conversion?.js
+							);
+						})
+					)
+						return slot;
+					const { conversion, ...withoutConversion } = slot;
+					return withoutConversion;
+				}),
+			};
+		}),
+	};
 }
 
 function foldLocalProjection(
@@ -986,27 +1028,37 @@ function inspectionTargets(
 	if ('targets' in projection) return projection.targets;
 	const fixed = fixedResultSlots(projection);
 	if (fixed !== undefined) return fixed;
-	const branches = projection.branches.map(inspectionTargets);
+	const leaves = (
+		item: ResultProjection,
+	): readonly (readonly ResultTarget[])[] =>
+		'targets' in item ? [item.targets] : item.branches.flatMap(leaves);
+	const branches = leaves(projection);
 	const left = branches[0] ?? [];
 	return left.map((target, index) => {
 		if ('range' in target)
 			return { range: target.range.map(({ conversion, ...slot }) => slot) };
-		const aligned = branches.every((branch) => {
-			const prefix = branch
-				.slice(0, index + 1)
-				.every((item) => !('range' in item));
-			const suffixIndex = branch.length - (left.length - index);
-			const suffix =
-				left.slice(index).every((item) => !('range' in item)) &&
-				suffixIndex >= 0 &&
-				branch.slice(suffixIndex).every((item) => !('range' in item));
-			const candidate = branch[prefix ? index : suffixIndex];
-			if (candidate === undefined || 'range' in candidate) return false;
-			return (
-				(prefix || suffix) && candidate.conversion?.js === target.conversion?.js
+		const prefix =
+			left.slice(0, index + 1).every((item) => !('range' in item)) &&
+			branches.every(
+				(branch) =>
+					branch.slice(0, index + 1).length === index + 1 &&
+					branch.slice(0, index + 1).every((item) => !('range' in item)) &&
+					!('range' in branch[index]!) &&
+					branch[index]!.conversion?.js === target.conversion?.js,
 			);
-		});
-		if (aligned) return target;
+		const suffix =
+			left.slice(index).every((item) => !('range' in item)) &&
+			branches.every((branch) => {
+				const suffixIndex = branch.length - (left.length - index);
+				const candidate = branch[suffixIndex];
+				if (candidate === undefined || 'range' in candidate) return false;
+				return (
+					suffixIndex >= 0 &&
+					branch.slice(suffixIndex).every((item) => !('range' in item)) &&
+					candidate.conversion?.js === target.conversion?.js
+				);
+			});
+		if (prefix || suffix) return target;
 		const { conversion, ...slot } = target;
 		return slot;
 	});

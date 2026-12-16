@@ -500,6 +500,7 @@ function projectCteQueryEnvelope<T = unknown>(
 		...(ast !== undefined ? { ast } : {}),
 		...(resultProjection !== undefined && {
 			resultProjection:
+				!query.existsWrap &&
 				query.select?.type === 'fields' &&
 				query.select.fields.length === 1 &&
 				query.select.fields[0] === '*'

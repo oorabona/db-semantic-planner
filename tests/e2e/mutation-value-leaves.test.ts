@@ -23035,10 +23035,11 @@ describe('batchSet duplicate match check on PostgreSQL (#1178)', () => {
 						submissions.mock.calls.filter(([input]) => {
 							const request: unknown = input;
 							return (
-								typeof request === 'object' &&
-								request !== null &&
-								'text' in request &&
-								request.text === starSql
+								request === starSql ||
+								(typeof request === 'object' &&
+									request !== null &&
+									'text' in request &&
+									request.text === starSql)
 							);
 						}),
 					).toHaveLength(1);

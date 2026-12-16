@@ -202,14 +202,18 @@ describe('physical star and include transport collisions', () => {
 		const adapter = createPgAdapter(await getTestPool());
 		const query = projectionlessCompiledQuery<Record<string, unknown>>(
 			{
-				sql: `SELECT '[{"id":2}]'::jsonb AS author_json, 'root'::text AS related, 7::int4 AS "related.id"`,
+				sql: `SELECT '[{"id":2,"related":"nested"}]'::jsonb AS author_json, 'root'::text AS related, 7::int4 AS "related.id"`,
 				parameters: [],
 			},
 			'mixed-include-key-test',
 		);
 		const rows = await adapter.execute(query);
 		const original = [
-			{ author_json: [{ id: 2 }], related: 'root', 'related.id': 7 },
+			{
+				author_json: [{ id: 2, related: 'nested' }],
+				related: 'root',
+				'related.id': 7,
+			},
 		];
 		expect(rows).toEqual(original);
 		const report = {
@@ -224,7 +228,14 @@ describe('physical star and include transport collisions', () => {
 					isToOne: true,
 					outputLabel: 'author_json',
 					children: [],
-					columns: [],
+					columns: [
+						{
+							logicalName: 'related',
+							physicalName: 'related',
+							publicKey: 'related',
+							outputLabel: 'related',
+						},
+					],
 				},
 				{
 					path: 'related',
@@ -250,6 +261,19 @@ describe('physical star and include transport collisions', () => {
 			new ResultHydrator(model, 'roots').hydrateIncludes(rows, report, query),
 		).toThrow(/would overwrite public key "related"/);
 		expect(rows).toEqual(original);
+		const jsonOnly = structuredClone(original);
+		new ResultHydrator(model, 'roots').hydrateJsonAggIncludes(
+			jsonOnly,
+			report,
+			query,
+		);
+		expect(jsonOnly).toEqual([
+			{
+				author: { id: 2, related: 'nested' },
+				related: 'root',
+				'related.id': 7,
+			},
+		]);
 	});
 });
 

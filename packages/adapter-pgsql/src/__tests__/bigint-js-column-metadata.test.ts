@@ -1078,8 +1078,8 @@ events | select sequence, legacySequence | union (e | select legacySequence * 2 
 		],
 		['both branches', { type: 'all' }, { type: 'all' }],
 	] as const)(
-		'defers conversion to the result description when %s has a star target',
-		(_label, left, right) => {
+		'keeps only established star conversions when %s has a star target',
+		(label, left, right) => {
 			const adapter = createPgCompileOnlyAdapter();
 
 			const compiled = adapter.compileSetOperation(
@@ -1093,7 +1093,24 @@ events | select sequence, legacySequence | union (e | select legacySequence * 2 
 				testSchema.model,
 			);
 			expect(compiled.resultProjection).toBeDefined();
-			expect(compiled.columnMetadata?.size).toBe(0);
+			expect([...(compiled.columnMetadata ?? [])]).toEqual(
+				label === 'both branches'
+					? [
+							[
+								'sequence',
+								{ table: 'events', column: 'sequence', js: 'bigint' },
+							],
+							[
+								'safeSequence',
+								{ table: 'events', column: 'safeSequence', js: 'number' },
+							],
+							[
+								'stringSequence',
+								{ table: 'events', column: 'stringSequence', js: 'string' },
+							],
+						]
+					: [],
+			);
 		},
 	);
 

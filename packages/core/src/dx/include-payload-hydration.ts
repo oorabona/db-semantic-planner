@@ -147,11 +147,10 @@ function readRecursivePayload(
 	return roots;
 }
 
-/** SQL has already chosen keys. Hydration reads exact owned labels only. */
-export function hydrateResolvedIncludes(
+/** Refuse a mixed include destination before either pass mutates a row. */
+export function assertMixedIncludeDestinations(
 	rows: readonly unknown[],
 	shapes: readonly IncludePayloadShape[],
-	strategy: 'json_agg' | 'flat',
 ): void {
 	const hasFlatTransport = (
 		row: Record<string, unknown>,
@@ -161,12 +160,46 @@ export function hydrateResolvedIncludes(
 			Object.hasOwn(row, shape.presence.outputLabel)) ||
 		shape.columns.some((column) => Object.hasOwn(row, column.outputLabel)) ||
 		shape.children.some((child) => hasFlatTransport(row, child));
-	const ownsTransport = (shape: IncludePayloadShape, key: string): boolean =>
-		((shape.strategy === 'json_agg' || shape.recursive) &&
-			shape.outputLabel === key) ||
+	const ownsFlatTransport = (
+		shape: IncludePayloadShape,
+		key: string,
+	): boolean =>
 		shape.presence?.outputLabel === key ||
 		shape.columns.some((column) => column.outputLabel === key) ||
-		shape.children.some((child) => ownsTransport(child, key));
+		shape.children.some((child) => ownsFlatTransport(child, key));
+	const ownsRootTransport = (
+		shape: IncludePayloadShape,
+		key: string,
+	): boolean =>
+		shape.strategy === 'json_agg' || shape.recursive
+			? shape.outputLabel === key
+			: ownsFlatTransport(shape, key);
+	for (const row of rows) {
+		if (!record(row)) continue;
+		for (const shape of shapes) {
+			if (
+				shape.outputMode === 'flat' ||
+				(shape.strategy !== 'join' && shape.strategy !== 'lateral') ||
+				!Object.hasOwn(row, shape.publicKey) ||
+				!hasFlatTransport(row, shape) ||
+				shapes.some((candidate) =>
+					ownsRootTransport(candidate, shape.publicKey),
+				)
+			)
+				continue;
+			throw new Error(
+				`Include hydration would overwrite public key ${JSON.stringify(shape.publicKey)}.`,
+			);
+		}
+	}
+}
+
+/** SQL has already chosen keys. Hydration reads exact owned labels only. */
+export function hydrateResolvedIncludes(
+	rows: readonly unknown[],
+	shapes: readonly IncludePayloadShape[],
+	strategy: 'json_agg' | 'flat',
+): void {
 	const assembleFlat = (
 		row: Record<string, unknown>,
 		shape: IncludePayloadShape,
@@ -203,23 +236,6 @@ export function hydrateResolvedIncludes(
 	};
 	for (const row of rows) {
 		if (!record(row)) continue;
-		// A mixed result hydrates JSON first. Check the flat pass's public-key
-		// refusals now, while the caller's row is still untouched.
-		if (strategy === 'json_agg') {
-			for (const shape of shapes) {
-				if (
-					shape.outputMode === 'flat' ||
-					(shape.strategy !== 'join' && shape.strategy !== 'lateral') ||
-					!hasFlatTransport(row, shape) ||
-					!Object.hasOwn(row, shape.publicKey) ||
-					shapes.some((candidate) => ownsTransport(candidate, shape.publicKey))
-				)
-					continue;
-				throw new Error(
-					`Include hydration would overwrite public key ${JSON.stringify(shape.publicKey)}.`,
-				);
-			}
-		}
 		const assignments = new Map<string, unknown>();
 		const deletions = new Set<string>();
 		for (const shape of shapes) {

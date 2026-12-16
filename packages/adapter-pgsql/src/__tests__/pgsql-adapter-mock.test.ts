@@ -4016,6 +4016,23 @@ describe('PgAdapter.executeDDL — success path', () => {
 // ---------------------------------------------------------------------------
 
 describe('PgAdapter.execute — row transformation', () => {
+	it('refuses a named fixed target when the result description names another column', async () => {
+		const sql = 'SELECT 42 AS expected';
+		const pool = makePool({ rows: [[42]], fields: [{ name: 'actual' }] });
+		const query = compiledQueryFromProjection({
+			sql,
+			parameters: [],
+			columnMetadata: new Map(),
+			resultProjection: encodeResultProjection(sql, {
+				targets: [{ name: 'expected', key: 'expected' }],
+			}),
+		});
+		await expect(createPgAdapter(pool).execute(query)).rejects.toThrow(
+			/description does not match the compiled targets/,
+		);
+		expect(pool.query).toHaveBeenCalledOnce();
+	});
+
 	it('refuses invalid projection records before submitting a write', async () => {
 		const pool = makePool();
 		const adapter = createPgAdapter(pool);

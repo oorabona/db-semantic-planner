@@ -406,6 +406,9 @@ describe('adapter prepared statements', () => {
 			await expect(
 				adapter.execute(firstNamedWithSelectedParser),
 			).resolves.toEqual([{ value: 27 }]);
+			await expect(
+				adapter.execute(firstNamedWithSelectedParser),
+			).resolves.toEqual([{ value: 27 }]);
 			await expect(adapter.execute(query)).resolves.toEqual([{ value: 37 }]);
 			await expect(
 				adapter.execute(compiled('SELECT 17::int4 AS value', [])),
@@ -433,6 +436,36 @@ describe('adapter prepared statements', () => {
 					? [input]
 					: [];
 			});
+			const selectedSql = firstNamedWithSelectedParser.sql;
+			const selectedSubmissions = querySpy.mock.calls.flatMap((args) => {
+				const input: unknown = args[0];
+				return typeof input === 'object' &&
+					input !== null &&
+					'text' in input &&
+					input.text === selectedSql
+					? [input]
+					: [];
+			});
+			expect(selectedSubmissions).toEqual([
+				expect.objectContaining({
+					text: selectedSql,
+					values: [7],
+					rowMode: 'array',
+				}),
+				expect.objectContaining({
+					name: preparedName(selectedSql),
+					text: selectedSql,
+					values: [7],
+					rowMode: 'array',
+				}),
+				expect.objectContaining({
+					name: preparedName(selectedSql),
+					text: selectedSql,
+					values: [7],
+					rowMode: 'array',
+				}),
+			]);
+			expect(selectedSubmissions[0]).not.toHaveProperty('name');
 			const unnamed = expect.objectContaining({
 				text,
 				values: [17],

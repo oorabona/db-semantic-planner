@@ -238,8 +238,8 @@ rr | select *`.all(),
 		});
 		const orm = createOrm({ schema: db, adapter });
 		await pool.query(`
-			CREATE TABLE ${SCHEMA}.star_roots (id int4, observed_at bigint);
-			INSERT INTO ${SCHEMA}.star_roots VALUES (1, 42);
+			CREATE TABLE ${SCHEMA}.star_roots (id int4, extra text, observed_at bigint);
+			INSERT INTO ${SCHEMA}.star_roots VALUES (1, 'extra', 42);
 			CREATE TABLE ${SCHEMA}.star_kids (k int4, payload text);
 			INSERT INTO ${SCHEMA}.star_kids VALUES (1, 'right');
 		`);
@@ -253,8 +253,21 @@ rr | select *`.all(),
 			expect(read.dump().sql).toBe(
 				`SELECT * FROM ${SCHEMA}.star_roots JOIN ${SCHEMA}.star_kids AS star_kids ON star_roots.id = star_kids.k`,
 			);
+			const compiled = adapter.compile(read.plan(), { model: db.model });
+			expect([...(compiled.columnMetadata ?? [])]).toEqual([
+				[
+					'observed_at',
+					{ table: 'star_roots', column: 'observedAt', js: 'bigint' },
+				],
+			]);
+			expect([...(compiled.outputKeyMap ?? [])]).toEqual([
+				['id', 'id'],
+				['observed_at', 'observedAt'],
+				['k', 'k'],
+				['payload', 'payload'],
+			]);
 			await expect(read.all()).resolves.toEqual([
-				{ id: 1, observedAt: 42n, k: 1, payload: 'right' },
+				{ id: 1, extra: 'extra', observedAt: 42n, k: 1, payload: 'right' },
 			]);
 		} finally {
 			await pool.query(`DROP TABLE ${SCHEMA}.star_kids, ${SCHEMA}.star_roots`);
@@ -274,6 +287,39 @@ rr | select *`.all(),
 		await expect(read.all()).resolves.toEqual([
 			{ id: 1, accountId: 1, observedAt: WRITTEN_BIGINT, safeMetric: 42 },
 			{ id: 1, accountId: 1, observedAt: WRITTEN_BIGINT, safeMetric: 42 },
+		]);
+	});
+
+	it('does not merge different read declarations for one physical union layout (#1478)', async () => {
+		const adapter = await getTestAdapter();
+		const stringReadSchema = schema({
+			accounts: { id: { type: 'integer', primaryKey: true }, name: 'string' },
+			readings: {
+				id: { type: 'integer', primaryKey: true },
+				accountId: ref('accounts'),
+				observedAt: { type: 'bigint', js: 'string' },
+				safeMetric: { type: 'bigint', js: 'number' },
+			},
+		});
+		const typed = createOrm({ schema: bigintReadSchema, adapter }).withSchema(
+			SCHEMA,
+		);
+		const string = createOrm({ schema: stringReadSchema, adapter }).withSchema(
+			SCHEMA,
+		);
+		const read = typed
+			.select('readings')
+			.where(eq('id', 1))
+			.columns(['*'])
+			.unionAll(
+				string.select('readings').where(eq('id', 1)).columns(['*']) as never,
+			);
+		expect(read.dump().sql).toBe(
+			`SELECT readings.* FROM ${SCHEMA}.readings WHERE readings.id = $1 UNION ALL SELECT readings.* FROM ${SCHEMA}.readings WHERE readings.id = $2`,
+		);
+		await expect(read.all()).resolves.toEqual([
+			{ id: 1, accountId: 1, observedAt: '9007199254740993', safeMetric: 42 },
+			{ id: 1, accountId: 1, observedAt: '9007199254740993', safeMetric: 42 },
 		]);
 	});
 
@@ -317,6 +363,88 @@ rr | select *`.all(),
 		} finally {
 			await pool.query(
 				`DROP TABLE ${SCHEMA}.union_metrics, ${SCHEMA}.union_ids, ${SCHEMA}.union_roots`,
+			);
+		}
+	});
+
+	it('keeps a fixed suffix only when a fully fixed union arm agrees (#1478)', async () => {
+		const pool = await getTestPool();
+		const db = schema({
+			union_roots: { id: 'integer', amount: { type: 'bigint', js: 'bigint' } },
+			union_fixed: {
+				id: 'integer',
+				legacy: 'bigint',
+				amount: { type: 'bigint', js: 'bigint' },
+			},
+		});
+		const adapter = createPgAdapter(pool, { schemaName: SCHEMA });
+		const orm = createOrm({ schema: db, adapter });
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.union_roots (id int4, amount bigint);
+			CREATE TABLE ${SCHEMA}.union_fixed (id int4, legacy bigint, amount bigint);
+			INSERT INTO ${SCHEMA}.union_roots VALUES (1, 42);
+			INSERT INTO ${SCHEMA}.union_fixed VALUES (2, 9, 1);
+		`);
+		try {
+			const left = orm
+				.select('union_roots')
+				.columns([star(), exprRef('union_roots.amount').as('tail')]);
+			for (const [last, expectedMetadata, expectedRows] of [
+				[
+					'amount',
+					{ table: 'union_roots', column: 'amount', js: 'bigint' },
+					[
+						{ id: 1, amount: '42', tail: 42n },
+						{ id: 2, amount: '9', tail: 1n },
+					],
+				],
+				[
+					'legacy',
+					undefined,
+					[
+						{ id: 1, amount: 42n, tail: '42' },
+						{ id: 2, amount: 1n, tail: '9' },
+					],
+				],
+			] as const) {
+				const right = orm
+					.select('union_fixed')
+					.columns([
+						exprRef('union_fixed.id'),
+						exprRef(`union_fixed.${last === 'amount' ? 'legacy' : 'amount'}`),
+						exprRef(`union_fixed.${last}`).as('suffix'),
+					]);
+				const read = left.unionAll(right as never);
+				const compiled = adapter.compileSetOperation(read.intent, db.model);
+				expect(compiled.columnMetadata?.get('tail')).toEqual(expectedMetadata);
+				await expect(read.all()).resolves.toEqual(expectedRows);
+				if (last === 'legacy') {
+					const third = orm
+						.select('union_fixed')
+						.columns([
+							exprRef('union_fixed.id'),
+							exprRef('union_fixed.amount'),
+							exprRef('union_fixed.amount').as('suffix'),
+						]);
+					const nested = read.unionAll(third as never);
+					expect(nested.dump().sql).toBe(
+						`(SELECT *, union_roots.amount AS tail FROM ${SCHEMA}.union_roots UNION ALL SELECT union_fixed.id, union_fixed.amount, union_fixed.legacy AS suffix FROM ${SCHEMA}.union_fixed) UNION ALL SELECT union_fixed.id, union_fixed.amount, union_fixed.amount AS suffix FROM ${SCHEMA}.union_fixed`,
+					);
+					expect(
+						adapter
+							.compileSetOperation(nested.intent, db.model)
+							.columnMetadata?.get('tail'),
+					).toBeUndefined();
+					await expect(nested.all()).resolves.toEqual([
+						{ id: 1, amount: 42n, tail: '42' },
+						{ id: 2, amount: 1n, tail: '9' },
+						{ id: 2, amount: 1n, tail: '1' },
+					]);
+				}
+			}
+		} finally {
+			await pool.query(
+				`DROP TABLE ${SCHEMA}.union_fixed, ${SCHEMA}.union_roots`,
 			);
 		}
 	});
@@ -1076,6 +1204,44 @@ rr | select *`.all(),
 		} finally {
 			await pool.query(`DROP TABLE ${SCHEMA}.star_readings`);
 		}
+	});
+
+	it('binds an EXISTS target instead of a CTE star source (#1478)', async () => {
+		const adapter = createPgAdapter(await getTestPool(), {
+			schemaName: SCHEMA,
+			dbCasing: 'snake_case',
+		});
+		const compiled = adapter.compileCteQuery(
+			{
+				kind: 'cteQuery',
+				ctes: [
+					{
+						kind: 'simpleCte',
+						name: 'read_source',
+						query: {
+							type: 'select',
+							from: 'readings',
+							select: { type: 'all' },
+							where: eq('id', 1),
+						},
+					},
+				],
+				query: {
+					type: 'select',
+					from: 'read_source',
+					select: { type: 'fields', fields: ['*'] },
+					existsWrap: true,
+				},
+			} as never,
+			{ model: bigintReadSchema.model, schemaName: SCHEMA },
+		);
+		expect(compiled.sql).toBe(
+			`WITH read_source AS (SELECT readings.* FROM ${SCHEMA}.readings WHERE readings.id = $1) SELECT EXISTS (SELECT 1 FROM read_source) AS "exists"`,
+		);
+		expect(compiled.parameters).toEqual([1]);
+		await expect(adapter.execute(compiled)).resolves.toEqual([
+			{ exists: true },
+		]);
 	});
 
 	it('keeps converted and driver-owned values through NQL CTE and set leaves', async () => {
