@@ -766,6 +766,12 @@ export async function comparePgDatabaseSchema(
 	const rawDatabaseModel = await adapter.introspect(
 		toIntrospectionOptions(options),
 	);
+	const observedIndexInventory = observedPgIndexes(rawDatabaseModel);
+	const observedLookupKeys = new Set<string>();
+	for (const fact of observedIndexInventory?.indexes.values() ?? []) {
+		if (fact.automatic && fact.keyColumn !== null)
+			observedLookupKeys.add(pgIndexAddressKey(fact.table, fact.keyColumn));
+	}
 	const retiringLookupTables: string[] = [];
 	for (const [name, observed] of rawDatabaseModel.tables) {
 		const desiredTable = desiredModel.tables.get(name);
@@ -778,7 +784,9 @@ export async function comparePgDatabaseSchema(
 		if (
 			observed.foreignKeys.some(
 				(fk) =>
-					fk.columns.length === 1 && !desiredFkColumns.has(fk.columns[0]!),
+					fk.columns.length === 1 &&
+					!desiredFkColumns.has(fk.columns[0]!) &&
+					observedLookupKeys.has(pgIndexAddressKey(name, fk.columns[0]!)),
 			)
 		)
 			retiringLookupTables.push(name);
@@ -914,9 +922,9 @@ export async function comparePgDatabaseSchema(
 			...(physicalDesired === undefined
 				? {}
 				: { physicalIndexModel: physicalDesired }),
-			...(observedPgIndexes(rawDatabaseModel) === undefined
+			...(observedIndexInventory === undefined
 				? {}
-				: { observedIndexInventory: observedPgIndexes(rawDatabaseModel)! }),
+				: { observedIndexInventory }),
 		});
 	} catch (error) {
 		if (
