@@ -16828,14 +16828,21 @@ describe('PostgreSQL schema migration', () => {
 			const before = await liveIndexOid(target, 'keyed_code_group');
 			await invalidate(target, 'keyed_code_group');
 			const error = await refusalOf(
-				migratePgInternal(pool, model([keyed]), {
-					schema: target,
-					mode: 'check',
-				}),
+				migratePg(
+					pool,
+					{
+						physical: createPgPhysicalModel({
+							mode: 'logical',
+							schema: target,
+							model: model([keyed]),
+						}),
+					},
+					{ mode: 'check' },
+				),
 			);
 			expect(error).toMatchObject({
 				refusal: 'unsupported-change',
-				detail: `converge refuses invalid index "keyed_code_group" on "keyed": it is not valid (indisvalid, indisready or indislive is false); when no CREATE INDEX, REINDEX or DROP INDEX CONCURRENTLY of it is in progress (pg_stat_progress_create_index shows builds and reindexes; a concurrent drop shows as a session waiting in pg_stat_activity, visible in full only to a role allowed to see other sessions, otherwise ask the operator who runs maintenance), fix what made its build fail (duplicate keys for a unique index), run REINDEX INDEX "${target}"."keyed_code_group" (it blocks writes to the table, and new queries can wait for it, while it runs), then run converge again; converge does not rebuild an index on an expression on an existing table`,
+				detail: `converge refuses invalid index "keyed_code_group" on "keyed": it is not valid (indisvalid, indisready or indislive is false); when no CREATE INDEX, REINDEX or DROP INDEX CONCURRENTLY of it is in progress (pg_stat_progress_create_index shows builds and reindexes; a concurrent drop shows as a session waiting in pg_stat_activity, visible in full only to a role allowed to see other sessions, otherwise ask the operator who runs maintenance), fix what made its build fail (duplicate keys for a unique index), run REINDEX INDEX "${target}"."keyed_code_group" (it blocks writes to the table, and new queries can wait for it, while it runs), then call migratePg again; converge does not rebuild an index on an expression on an existing table`,
 			});
 			const statement = /run (REINDEX INDEX "[^"]+"\."[^"]+")/.exec(
 				String(error.detail),
@@ -17016,14 +17023,21 @@ describe('PostgreSQL schema migration', () => {
 			});
 			try {
 				await expect(
-					migratePgInternal(pool, model(tables), {
-						schema: target,
-						mode: 'check',
-					}),
+					migratePg(
+						pool,
+						{
+							physical: createPgPhysicalModel({
+								mode: 'logical',
+								schema: target,
+								model: model(tables),
+							}),
+						},
+						{ mode: 'check' },
+					),
 				).rejects.toMatchObject({
 					refusal: 'unsupported-change',
 					detail:
-						'converge refuses invalid index "parent_code_index" on "parent": it was not valid when compared and is gone or replaced now; run converge again before any repair',
+						'converge refuses invalid index "parent_code_index" on "parent": it was not valid when compared and is gone or replaced now; call migratePg again before any repair',
 				});
 				expect(dropped).toBe(true);
 			} finally {
@@ -17257,7 +17271,7 @@ describe('PostgreSQL schema migration', () => {
 				).rejects.toMatchObject({
 					refusal: 'unsupported-change',
 					detail:
-						'converge refuses invalid index "parent_code_index" on "parent": it was not valid when compared and is gone or replaced now; run converge again before any repair',
+						'converge refuses invalid index "parent_code_index" on "parent": it was not valid when compared and is gone or replaced now; call migratePg again before any repair',
 				});
 				expect(replaced).toBe(true);
 			} finally {
@@ -17368,7 +17382,7 @@ describe('PostgreSQL schema migration', () => {
 				).rejects.toMatchObject({
 					refusal: 'unsupported-change',
 					detail:
-						'converge refuses invalid index "parent_code_index" on "parent": it was not valid when compared and is gone or replaced now; run converge again before any repair',
+						'converge refuses invalid index "parent_code_index" on "parent": it was not valid when compared and is gone or replaced now; call migratePg again before any repair',
 				});
 				expect(moved).toBe(true);
 			} finally {

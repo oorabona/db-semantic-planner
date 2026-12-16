@@ -1932,7 +1932,7 @@ async function assertPairedIndexesValid(input: {
 		const head = `converge refuses invalid index ${quoted(index)} on ${quoted(table)}: `;
 		const fact = facts.get(index);
 		if (!fact || fact.table_name !== table || (fact.valid && fact.ready))
-			return `${head}it was not valid when compared and is gone or replaced now; run converge again before any repair`;
+			return `${head}it was not valid when compared and is gone or replaced now; call migratePg again before any repair`;
 		const self = `${quoted(fact.schema)}.${quoted(index)}`;
 		if (fact.relkind === 'I')
 			return `${head}it is not valid; every partition, at every level, needs a valid attached index: attach one with ALTER INDEX ${self} ATTACH PARTITION "<partition schema>"."<partition index>", rebuild an attached one that is not valid with REINDEX INDEX, and repair a partitioned one below the same way first; converge does not build an index on an existing partitioned table`;
@@ -1941,7 +1941,7 @@ async function assertPairedIndexesValid(input: {
 		const situation = `${head}it is not valid (indisvalid, indisready or indislive is false); when no CREATE INDEX, REINDEX or DROP INDEX CONCURRENTLY of it is in progress (pg_stat_progress_create_index shows builds and reindexes; a concurrent drop shows as a session waiting in pg_stat_activity, visible in full only to a role allowed to see other sessions, otherwise ask the operator who runs maintenance), fix what made its build fail (duplicate keys for a unique index), `;
 		// Converge cannot rebuild an index on an expression on an existing table (K1).
 		return expression
-			? `${situation}run REINDEX INDEX ${self} (it blocks writes to the table, and new queries can wait for it, while it runs), then run converge again; converge does not rebuild an index on an expression on an existing table`
+			? `${situation}run REINDEX INDEX ${self} (it blocks writes to the table, and new queries can wait for it, while it runs), then call migratePg again; converge does not rebuild an index on an expression on an existing table`
 			: `${situation}run DROP INDEX ${self} (it takes ACCESS EXCLUSIVE on the table), then run migratePg again with program.existingTableIndexes set to 'build-in-transaction' when the declared index must be rebuilt`;
 	});
 	throw refusal('unsupported-change', [], entries.join('; '));
@@ -2452,7 +2452,7 @@ export function physicalConvergeOptions(
 				: 'converge steps are invalid',
 		);
 	}
-	if (validatedSteps.length > 0 && options.schema === '$user')
+	if (validatedSteps.length > 0 && physical.schema === '$user')
 		throw invalidOptions(APPLICATION_STEP_DOLLAR_USER_SCHEMA_MESSAGE);
 	validateLogicalOwnership(physical, validatedSteps);
 	const steps = validatedSteps.map((step) => {
