@@ -7,6 +7,7 @@
  * @module ddl/ddl-generator
  */
 
+import { readForeignKeyName } from '@dbsp/core/internal';
 import type {
 	ColumnIR,
 	DialectCapabilities,
@@ -26,6 +27,7 @@ import {
 import { getPostgresqlCapabilitiesTargetVersion } from '../postgresql-capabilities.js';
 import { validateIdentifier, validateSqlExpression } from '../validate.js';
 import { normalizeOptionalBoolean } from './generated-source-normalizers.js';
+import { quoteCatalogIdentifier } from './index-operations.js';
 import {
 	assertCreateIndexesSupported,
 	type IndexCapabilityContext,
@@ -482,9 +484,11 @@ export function generateAlterTableAddFK(
 	schemaName: string | undefined,
 ): string {
 	const qualifiedTable = qualifyTable(tableName, schemaName);
-	const constraintName = quoteIdentifier(
-		fk.name ?? pgForeignKeyName(tableName, fk.columns),
-	);
+	const explicit = readForeignKeyName(fk);
+	const constraintName =
+		explicit?.source === 'declaration'
+			? quoteCatalogIdentifier(explicit.name)
+			: quoteIdentifier(fk.name ?? pgForeignKeyName(tableName, fk.columns));
 
 	// Local columns
 	const fkCols = fk.columns.map((col) => quoteIdentifier(col)).join(', ');

@@ -9,6 +9,7 @@
 
 import {
 	assertDeclaredEnumMapIdentity,
+	readForeignKeyName,
 	validateSchemaIndexOptions,
 } from '@dbsp/core/internal';
 import type {
@@ -1414,8 +1415,37 @@ function compareForeignKeys(
 				);
 
 	// FKs in schema but not in DB → add
-	for (const [key, fk] of schemaFKMap) {
+	for (const [key, declaration] of schemaFKMap) {
+		const name = readForeignKeyName(declaration);
+		const named = name?.source === 'declaration' ? name.name : undefined;
+		const refuseReplacement = () => {
+			throw new Error(
+				`Named foreign key replacement is not supported on ${schema.name}: ${JSON.stringify(named)}`,
+			);
+		};
+		// A standalone operation on an existing table keeps the old migration
+		// address. The catalog name is used for fresh DDL and replacement admission.
+		const fk =
+			named === undefined
+				? declaration
+				: {
+						...declaration,
+						name: pgForeignKeyName(schema.name, declaration.columns),
+					};
 		if (!dbFKMap.has(key)) {
+			if (
+				named !== undefined &&
+				[...dbFKMap].some(
+					([oldKey, old]) =>
+						!schemaFKMap.has(oldKey) &&
+						((old.facts?.name ??
+							readForeignKeyName(old.fk)?.name ??
+							old.fk.name) === named ||
+							(old.fk.columns.length === fk.columns.length &&
+								old.fk.columns.every((column, i) => column === fk.columns[i]))),
+				)
+			)
+				refuseReplacement();
 			changes.push({
 				kind: 'add_foreign_key',
 				table: schema.name,
@@ -1442,6 +1472,7 @@ function compareForeignKeys(
 				schemaOnDelete !== dbOnDelete ||
 				schemaOnUpdate !== dbOnUpdate ||
 				schemaDeferred !== dbDeferred;
+			if (named !== undefined && alterNeeded) refuseReplacement();
 			const dbNotValid = facts?.notValid ?? dbFK.notValid ?? false;
 			const schemaNotValid = fk.notValid ?? false;
 			const validationNeeded = dbNotValid && !schemaNotValid && !alterNeeded;

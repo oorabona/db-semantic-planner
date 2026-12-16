@@ -4,6 +4,7 @@ import type { Mutable } from '@dbsp/types/internal';
 import { issueValue } from '@dbsp/types/internal';
 import { type Adapter, type Dump, executeCompiledQuery } from '../adapter.js';
 import { copyDefaultFilters, getDefaultFilter } from '../default-filter-map.js';
+import { isDeclaredNamedForeignKeyRelation } from '../foreign-key-name.js';
 import {
 	type AggregateIntent,
 	type ColumnExpressionIntent,
@@ -1740,7 +1741,20 @@ export class QueryBuilderImpl<TResult = unknown>
 		intent: QueryIntent,
 		basePlanOptions: PlanOptions = {},
 	): PlanReport {
-		if (this.getEffectiveStrictMode()) {
+		const candidates = this.ctx.model
+			.getRelationsFrom(error.sourceTable)
+			.filter(
+				(relation) =>
+					relation.target === error.targetTable &&
+					error.options.includes(relation.name),
+			);
+		if (
+			this.getEffectiveStrictMode() ||
+			(candidates.length > 1 &&
+				candidates.every((relation) =>
+					isDeclaredNamedForeignKeyRelation(this.ctx.model, relation),
+				))
+		) {
 			// Strict mode: convert to AmbiguousRelationError and throw
 			throw new AmbiguousRelationError(
 				error.sourceTable,

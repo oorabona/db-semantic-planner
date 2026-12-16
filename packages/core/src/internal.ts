@@ -82,6 +82,10 @@ export {
 export { compileNqlRead, createBindingFinalPlan } from './dx/nql.js';
 export { type RefDefinition, validateSchemaIndexOptions } from './dx/schema.js';
 export {
+	readForeignKeyName,
+	recordForeignKeyName,
+} from './foreign-key-name.js';
+export {
 	type CaseExpressionIntent,
 	type DeleteIntent,
 	isSubqueryRef,

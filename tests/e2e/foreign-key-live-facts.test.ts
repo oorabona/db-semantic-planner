@@ -343,6 +343,49 @@ describe('live foreign-key facts through the CLI', {
 		expect(check.rows).toEqual([{ count: 1 }]);
 	});
 
+	it('refuses a named logical FK replacement before generating a plan even when the live name matches', async () => {
+		const prepared = await recordedNotValid();
+		const before = await foreignKeys(prepared);
+		await writeFile(
+			prepared.schemaFile,
+			`
+import { ref, schema } from '@dbsp/core';
+export default schema({
+  fk_parent: { id: { type: 'integer', primaryKey: true } },
+  fk_child: {
+    id: { type: 'integer', primaryKey: true },
+    parent_id: ref('fk_parent', { name: '${DECLARED}', nullable: true, onDelete: 'CASCADE' }),
+    other_id: { type: 'integer', nullable: true },
+    sibling: { type: 'integer', nullable: true },
+  },
+}, {
+  fk_child: { indexes: [
+    { columns: ['parent_id'], name: 'fk_child_parent_id_index' },
+    { columns: ['other_id'], name: 'fk_child_other_id_index' },
+  ] },
+});
+`,
+			'utf8',
+		);
+		const applied = apply(prepared);
+		expect(applied.status, applied.output).toBe(29);
+		expect(json(applied)).toMatchObject({
+			outcome: 'apply-failed',
+			error: expect.stringMatching(
+				/replacement.*fk_child.*fk_fk_child_parent_id/i,
+			),
+		});
+		expect(await foreignKeys(prepared)).toEqual(before);
+		expect(
+			(
+				await prepared.pool.query(
+					'SELECT attname FROM pg_attribute WHERE attrelid = $1::regclass AND attname = $2',
+					[`${prepared.schema}.fk_child`, 'sibling'],
+				)
+			).rows,
+		).toEqual([]);
+	});
+
 	it('reports a NOT ENFORCED foreign key alone even when its action differs, with no GUI statement', async () => {
 		const prepared = await fixtures.prepared('');
 		await declare(prepared, [parentTable, childTable([toParent('parent_id')])]);

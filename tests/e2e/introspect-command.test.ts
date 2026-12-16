@@ -1,14 +1,24 @@
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
 	comparePgDatabaseSchema,
+	compareSchemata,
 	createPgPhysicalModel,
 	generateDDL,
+	generateDownSQL,
+	generateMigrationSQL,
 } from '@dbsp/adapter-pgsql';
-import { getSchemaFromDb, schema } from '@dbsp/core';
+import {
+	createOrm,
+	eq,
+	getSchemaFromDb,
+	ModelIRImpl,
+	schema,
+} from '@dbsp/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { introspectCommand } from '../../packages/cli/src/commands/introspect.js';
 import { loadSchema } from '../../packages/cli/src/utils/schema-loader.js';
@@ -42,6 +52,550 @@ afterEach(async () => {
 });
 
 describe('dbsp introspect', { concurrent: false }, () => {
+	async function exportCatalog(source: string, casing = 'preserve') {
+		const url = process.env.DATABASE_URL;
+		if (!url) throw new Error('DATABASE_URL is required for CLI E2E');
+		const directory = await mkdtemp(
+			join(repositoryRoot, '.dbsp-introspect-command-'),
+		);
+		directories.push(directory);
+		const output = join(directory, 'dbsp.schema.ts');
+		await introspectCommand.parseAsync(
+			[
+				'--db',
+				url,
+				'--schema-name',
+				source,
+				'--db-casing',
+				casing,
+				'--out',
+				output,
+			],
+			{ from: 'user' },
+		);
+		return { ...(await loadSchema(output)), output };
+	}
+
+	async function typecheckExport(output: string, consumer: string) {
+		const path = join(output, '../consumer.ts');
+		await writeFile(
+			path,
+			`import { dbSchema } from './dbsp.schema.js';\n${consumer}`,
+		);
+		execFileSync(
+			process.execPath,
+			[
+				join(repositoryRoot, 'node_modules/typescript/bin/tsc'),
+				'--ignoreConfig',
+				'--noEmit',
+				'--strict',
+				'--skipLibCheck',
+				'--target',
+				'ES2022',
+				'--module',
+				'NodeNext',
+				path,
+			],
+			{ encoding: 'utf8' },
+		);
+	}
+
+	async function emptySchema() {
+		const name = testSchema();
+		schemas.push(name);
+		await createSchema(name);
+		return name;
+	}
+
+	it('exports a singleton shared primary-key inverse and keeps hierarchical children as an array (#1359)', async () => {
+		const source = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".parents (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".child (id integer PRIMARY KEY REFERENCES "${source}".parents);
+			CREATE TABLE "${source}".nodes (id integer PRIMARY KEY, parent_id integer REFERENCES "${source}".nodes);
+			INSERT INTO "${source}".parents VALUES (1), (2);
+			INSERT INTO "${source}".child VALUES (1);
+			INSERT INTO "${source}".nodes VALUES (1, NULL), (2, 1), (3, 1);
+		`);
+		const loaded = await exportCatalog(source);
+		expect(loaded.model.getRelationsFrom('parents')).toEqual([
+			expect.objectContaining({
+				name: 'id_child',
+				type: 'hasOne',
+				target: 'child',
+			}),
+		]);
+		const adapter = await createPgsqlAdapterForSchema(source);
+		const orm = createOrm({ model: loaded.model, adapter }).withSchema(source);
+		expect(
+			await orm.select('parents').orderBy('id').include('id_child').execute(),
+		).toEqual([
+			{ id: 1, id_child: { id: 1 } },
+			{ id: 2, id_child: null },
+		]);
+		expect(
+			await orm
+				.select('nodes')
+				.where(eq('id', 1))
+				.include('children')
+				.execute(),
+		).toEqual([
+			{
+				id: 1,
+				parent_id: null,
+				children: [
+					{ id: 2, parent_id: 1 },
+					{ id: 3, parent_id: 1 },
+				],
+			},
+		]);
+		await typecheckExport(
+			loaded.output,
+			`
+const child = dbSchema.tables.parents.child._type;
+const children: readonly unknown[] = dbSchema.tables.nodes.children._type;
+type ChildIsSingleton = NonNullable<typeof child> extends readonly unknown[] ? false : true;
+const singleton: ChildIsSingleton = true;
+void children;
+void singleton;
+// @ts-expect-error The export exposes the real child accessor.
+void dbSchema.tables.parents.childs;
+`,
+		);
+	});
+
+	it('recreates a SERIAL foreign-key primary key, preserving deferred timing (#1367)', async () => {
+		const source = await emptySchema();
+		const target = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".parents (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".shared (
+				id integer NOT NULL,
+				parent_id SERIAL PRIMARY KEY REFERENCES "${source}".parents DEFERRABLE INITIALLY DEFERRED
+			);
+		`);
+		const loaded = await exportCatalog(source);
+		expect(loaded.model.getTable('shared')?.primaryKey).toBe('parent_id');
+		const desired = createPgPhysicalModel({
+			mode: 'logical',
+			model: loaded.model,
+			schema: target,
+		});
+		for (const statement of generateDDL(desired)) await pool.query(statement);
+		const facts = await pool.query(
+			`SELECT contype, pg_get_constraintdef(oid) AS definition FROM pg_constraint
+			 WHERE conrelid = $1::regclass AND contype IN ('p', 'f', 'u') ORDER BY contype`,
+			[`${target}.shared`],
+		);
+		expect(facts.rows).toEqual([
+			{
+				contype: 'f',
+				definition: `FOREIGN KEY (parent_id) REFERENCES ${target}.parents(id) DEFERRABLE INITIALLY DEFERRED`,
+			},
+			{ contype: 'p', definition: 'PRIMARY KEY (parent_id)' },
+		]);
+		expect(
+			(
+				await pool.query(
+					"SELECT pg_get_serial_sequence($1, 'parent_id') AS name",
+					[`${target}.shared`],
+				)
+			).rows,
+		).toEqual([{ name: `${target}.shared_parent_id_seq` }]);
+		const authored = await exportCatalog(source, 'snake_case');
+		await typecheckExport(
+			authored.output,
+			'void dbSchema.tables.shared.parent;',
+		);
+	});
+
+	it('keeps canonical navigations when two foreign keys target the same table (#1368)', async () => {
+		const source = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".parents (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".multi (
+				id integer PRIMARY KEY,
+				billed_to SERIAL REFERENCES "${source}".parents,
+				recipient integer REFERENCES "${source}".parents
+			);
+			INSERT INTO "${source}".parents VALUES (1), (2);
+			INSERT INTO "${source}".multi VALUES (3, 1, 2);
+			CREATE TABLE "${source}".owners (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".parent_with_owner (
+				id integer PRIMARY KEY, owner_registrations integer REFERENCES "${source}".owners
+			);
+			CREATE TABLE "${source}".registrations (
+				owner_id SERIAL REFERENCES "${source}".parent_with_owner
+			);
+			INSERT INTO "${source}".owners VALUES (4);
+			INSERT INTO "${source}".parent_with_owner VALUES (5, 4);
+			INSERT INTO "${source}".registrations VALUES (5), (5);
+		`);
+		const { model } = await exportCatalog(source);
+		const adapter = await createPgsqlAdapterForSchema(source);
+		const orm = createOrm({ model, adapter }).withSchema(source);
+		expect(() => orm.select('parents').include('multi').plan()).toThrow(
+			expect.objectContaining({
+				options: expect.arrayContaining(['billed_to_multi', 'recipient_multi']),
+			}),
+		);
+		expect(() => orm.select('multi').include('parents').plan()).toThrow(
+			expect.objectContaining({
+				options: expect.arrayContaining(['billed_to_ref', 'recipient_ref']),
+			}),
+		);
+		expect(
+			await orm
+				.select('multi')
+				.include('billed_to_ref')
+				.include('recipient_ref')
+				.execute(),
+		).toEqual([
+			{
+				id: 3,
+				billed_to: 1,
+				recipient: 2,
+				billed_to_ref: { id: 1 },
+				recipient_ref: { id: 2 },
+			},
+		]);
+		expect(model.getRelationsFrom('parent_with_owner')).toMatchObject([
+			{ name: 'owner_registrations_ref', type: 'belongsTo', target: 'owners' },
+			{
+				name: 'owner_registrations_ref2',
+				type: 'hasMany',
+				target: 'registrations',
+			},
+		]);
+		expect(
+			await orm
+				.select('parent_with_owner')
+				.include('owner_registrations_ref')
+				.include('owner_registrations_ref2')
+				.execute(),
+		).toEqual([
+			{
+				id: 5,
+				owner_registrations: 4,
+				owner_registrations_ref: { id: 4 },
+				owner_registrations_ref2: [{ owner_id: 5 }, { owner_id: 5 }],
+			},
+		]);
+	});
+
+	it('retains the exact quoted name in exported creation DDL and SQL', async () => {
+		const source = await emptySchema();
+		const ddlTarget = await emptySchema();
+		const migrationTarget = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".parent (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".child (
+				id integer PRIMARY KEY, parent_id integer,
+				CONSTRAINT "billing 'link""x" FOREIGN KEY (parent_id) REFERENCES "${source}".parent(id)
+			);
+		`);
+		const loaded = await exportCatalog(source);
+		expect(loaded.model.getTable('child')?.foreignKeys).toMatchObject([
+			{
+				name: 'billing \'link"x',
+				columns: ['parent_id'],
+				references: { table: 'parent', columns: ['id'] },
+			},
+		]);
+		const desired = (schema: string) =>
+			createPgPhysicalModel({
+				mode: 'logical',
+				model: loaded.model,
+				schema,
+				fkAutoIndex: false,
+			});
+		const empty = createPgPhysicalModel({
+			mode: 'physical',
+			model: new ModelIRImpl(new Map(), new Map()),
+			schema: migrationTarget,
+		});
+		const diff = compareSchemata(desired(migrationTarget), empty);
+		for (const [target, sql] of [
+			[ddlTarget, generateDDL(desired(ddlTarget))],
+			[migrationTarget, generateMigrationSQL(diff)],
+		] as const) {
+			for (const statement of sql) await pool.query(statement);
+			expect(
+				(
+					await pool.query(
+						`SELECT conname FROM pg_constraint WHERE conrelid = $1::regclass AND contype = 'f'`,
+						[`${target}.child`],
+					)
+				).rows,
+			).toEqual([{ conname: 'billing \'link"x' }]);
+		}
+		for (const statement of generateDownSQL(diff)) await pool.query(statement);
+		expect(
+			(
+				await pool.query('SELECT to_regclass($1) AS table_name', [
+					`${migrationTarget}.child`,
+				])
+			).rows,
+		).toEqual([{ table_name: null }]);
+	});
+
+	it('leaves the output file intact when an exported FK claims the fabricated PK address', async () => {
+		const source = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".parent (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".child (
+				id integer PRIMARY KEY, parent_id integer,
+				CONSTRAINT pk_child FOREIGN KEY (parent_id) REFERENCES "${source}".parent(id)
+			);
+		`);
+		const directory = await mkdtemp(
+			join(repositoryRoot, '.dbsp-introspect-command-'),
+		);
+		directories.push(directory);
+		const output = join(directory, 'dbsp.schema.ts');
+		await writeFile(output, 'sentinel\n');
+		const report = vi.spyOn(console, 'error');
+		const exit = vi.spyOn(process, 'exit').mockImplementation(() => {
+			throw new Error('introspect refused');
+		});
+		try {
+			await expect(
+				introspectCommand.parseAsync(
+					[
+						'--db',
+						process.env.DATABASE_URL!,
+						'--schema-name',
+						source,
+						'--db-casing',
+						'preserve',
+						'--out',
+						output,
+					],
+					{ from: 'user' },
+				),
+			).rejects.toThrow('introspect refused');
+			expect(exit).toHaveBeenCalledWith(1);
+			expect(report).toHaveBeenCalledWith(
+				expect.stringMatching(
+					/pk_child.*foreign key child\.parent_id.*primary key child/,
+				),
+			);
+			expect(await readFile(output, 'utf8')).toBe('sentinel\n');
+		} finally {
+			report.mockRestore();
+			exit.mockRestore();
+		}
+	});
+
+	it('reloads and recreates both named foreign keys sharing a column (#1360)', async () => {
+		const source = await emptySchema();
+		const target = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".parents (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".guardians (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".both (
+				id integer PRIMARY KEY REFERENCES "${source}".parents
+					ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
+					REFERENCES "${source}".guardians
+			);
+		`);
+		const loaded = await exportCatalog(source);
+		expect(loaded.model.getTable('both')?.foreignKeys).toMatchObject([
+			{
+				name: 'both_id_fkey',
+				columns: ['id'],
+				references: { table: 'parents', columns: ['id'] },
+				onDelete: 'CASCADE',
+				deferred: true,
+			},
+			{
+				name: 'both_id_fkey1',
+				columns: ['id'],
+				references: { table: 'guardians', columns: ['id'] },
+			},
+		]);
+		const model = createPgPhysicalModel({
+			mode: 'logical',
+			model: loaded.model,
+			schema: target,
+		});
+		for (const statement of generateDDL(model)) await pool.query(statement);
+		const facts = await pool.query(
+			`SELECT conname, confrelid = $2::regclass AS parent,
+			        confrelid = $3::regclass AS guardian,
+			        confdeltype, condeferred
+			   FROM pg_constraint WHERE conrelid = $1::regclass AND contype = 'f'
+			   ORDER BY conname`,
+			[`${target}.both`, `${target}.parents`, `${target}.guardians`],
+		);
+		expect(facts.rows).toEqual([
+			{
+				conname: 'both_id_fkey',
+				parent: true,
+				guardian: false,
+				confdeltype: 'c',
+				condeferred: true,
+			},
+			{
+				conname: 'both_id_fkey1',
+				parent: false,
+				guardian: true,
+				confdeltype: 'a',
+				condeferred: false,
+			},
+		]);
+		const adapter = await createPgsqlAdapterForSchema(source);
+		const observed = createPgPhysicalModel({
+			mode: 'physical',
+			model: await adapter.introspect({ schema: source }),
+			schema: source,
+			fkAutoIndex: false,
+		});
+		const sameSchema = createPgPhysicalModel({
+			mode: 'logical',
+			model: loaded.model,
+			schema: source,
+			fkAutoIndex: false,
+		});
+		expect(
+			compareSchemata(sameSchema, observed, { ignoreUnmanagedExtensions: true })
+				.changes,
+		).toEqual([]);
+	});
+
+	it('refuses exported named FK replacement before rendering SQL and preserves the CHECK', async () => {
+		const source = await emptySchema();
+		const target = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".parent (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".child (
+				id integer PRIMARY KEY, parent_id integer,
+				CONSTRAINT fk_child_parent_id FOREIGN KEY (parent_id)
+					REFERENCES "${source}".parent(id) ON DELETE CASCADE
+			);
+			CREATE TABLE "${target}".parent (id integer PRIMARY KEY);
+			CREATE TABLE "${target}".child (
+				id integer PRIMARY KEY, parent_id integer,
+				CONSTRAINT actual_fk FOREIGN KEY (parent_id)
+					REFERENCES "${target}".parent(id) ON DELETE RESTRICT,
+				CONSTRAINT fk_child_parent_id CHECK (id > 0)
+			);`);
+		const desired = createPgPhysicalModel({
+			mode: 'logical',
+			model: (await exportCatalog(source)).model,
+			schema: target,
+			fkAutoIndex: false,
+		});
+		const adapter = await createPgsqlAdapterForSchema(target);
+		const observed = createPgPhysicalModel({
+			mode: 'physical',
+			model: await adapter.introspect({ schema: target }),
+			schema: target,
+			fkAutoIndex: false,
+		});
+		const constraints = () =>
+			pool.query(
+				`SELECT oid::text, conname, pg_get_constraintdef(oid) AS definition
+			   FROM pg_constraint WHERE conrelid = $1::regclass AND contype IN ('f', 'c')
+			   ORDER BY conname`,
+				[`${target}.child`],
+			);
+		const before = await constraints();
+		expect(before.rows).toEqual([
+			{
+				oid: expect.any(String),
+				conname: 'actual_fk',
+				definition: `FOREIGN KEY (parent_id) REFERENCES ${target}.parent(id) ON DELETE RESTRICT`,
+			},
+			{
+				oid: expect.any(String),
+				conname: 'fk_child_parent_id',
+				definition: 'CHECK ((id > 0))',
+			},
+		]);
+		for (const render of [generateMigrationSQL, generateDownSQL]) {
+			expect(() =>
+				render(
+					compareSchemata(desired, observed, {
+						ignoreUnmanagedExtensions: true,
+					}),
+				),
+			).toThrow(/replacement.*fk_child_parent_id/i);
+		}
+		expect((await constraints()).rows).toEqual(before.rows);
+	});
+
+	it.each([
+		['physical', 'manual_fk'],
+		['logical', 'fk_child_parent_id'],
+	] as const)(
+		'still executes a legacy named FK replacement UP in %s mode',
+		async (mode, liveName) => {
+			const target = await emptySchema();
+			const pool = await getTestPool();
+			await pool.query(`
+			CREATE TABLE "${target}".parent (id integer PRIMARY KEY);
+			CREATE TABLE "${target}".child (
+				id integer PRIMARY KEY, parent_id integer,
+				CONSTRAINT "${liveName}" FOREIGN KEY (parent_id)
+					REFERENCES "${target}".parent(id) ON DELETE RESTRICT
+			);`);
+			const adapter = await createPgsqlAdapterForSchema(target);
+			const live = await adapter.introspect({ schema: target });
+			const tables = new Map(live.tables);
+			const child = live.getTable('child');
+			if (!child) throw new Error('missing child fixture');
+			tables.set('child', {
+				...child,
+				foreignKeys: [
+					{
+						name: 'manual_fk',
+						columns: ['parent_id'],
+						references: { table: 'parent', columns: ['id'] },
+						onDelete: 'CASCADE',
+					},
+				],
+			});
+			const physical = (model: typeof live | ModelIRImpl) =>
+				createPgPhysicalModel({
+					mode: 'physical',
+					model,
+					schema: target,
+					fkAutoIndex: false,
+				});
+			const desired = createPgPhysicalModel({
+				mode,
+				model: new ModelIRImpl(tables, new Map(), new Map()),
+				schema: target,
+				fkAutoIndex: false,
+			});
+			const up = generateMigrationSQL(
+				compareSchemata(desired, physical(live), {
+					ignoreUnmanagedExtensions: true,
+				}),
+			);
+			expect(up).toEqual([
+				`ALTER TABLE "${target}"."child" DROP CONSTRAINT IF EXISTS "${liveName}";\nALTER TABLE "${target}"."child" ADD CONSTRAINT "${liveName}" FOREIGN KEY ("parent_id") REFERENCES "${target}"."parent" ("id") ON DELETE CASCADE;`,
+			]);
+			for (const statement of up) await pool.query(statement);
+			expect(
+				(
+					await pool.query(
+						`SELECT conname, confdeltype FROM pg_constraint WHERE conrelid = $1::regclass AND contype = 'f'`,
+						[`${target}.child`],
+					)
+				).rows,
+			).toEqual([{ conname: liveName, confdeltype: 'c' }]);
+		},
+	);
+
 	it('writes a schema file from the live PostgreSQL fixture', async () => {
 		const databaseUrl = process.env.DATABASE_URL;
 		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
@@ -83,9 +637,15 @@ describe('dbsp introspect', { concurrent: false }, () => {
 		const generated = await readFile(outputPath, 'utf8');
 		expect(generated).toContain('authors: {');
 		expect(generated).toContain('posts: {');
-		expect(generated).toContain("authorId: ref('authors')");
 
 		const loaded = await loadSchema(outputPath);
+		expect(loaded.model.getTable('posts')?.foreignKeys).toMatchObject([
+			{
+				name: 'posts_author_id_fkey',
+				columns: ['authorId'],
+				references: { table: 'authors', columns: ['id'] },
+			},
+		]);
 		expect(loaded.model.getTable('authors')?.columns[0]).toMatchObject({
 			name: 'id',
 			autoIncrement: true,
@@ -132,13 +692,13 @@ describe('dbsp introspect', { concurrent: false }, () => {
 			`CREATE TABLE "${target}"."serial_child" (\n  "id" SERIAL,\n  "counter" BIGSERIAL,\n  "wide_id" BIGSERIAL,\n  "narrow_id" SERIAL,\n  CONSTRAINT "pk_serial_child" PRIMARY KEY ("id")\n);`,
 		]);
 		expect(ddl).toContain(
-			`ALTER TABLE "${target}"."serial_child" ADD CONSTRAINT "fk_serial_child_id" FOREIGN KEY ("id") REFERENCES "${target}"."authors" ("id") ON DELETE CASCADE ON UPDATE RESTRICT;`,
+			`ALTER TABLE "${target}"."serial_child" ADD CONSTRAINT "serial_child_id_fkey" FOREIGN KEY ("id") REFERENCES "${target}"."authors" ("id") ON DELETE CASCADE ON UPDATE RESTRICT;`,
 		);
 		expect(ddl).toContain(
-			`ALTER TABLE "${target}"."serial_child" ADD CONSTRAINT "fk_serial_child_wide_id" FOREIGN KEY ("wide_id") REFERENCES "${target}"."companies" ("id");`,
+			`ALTER TABLE "${target}"."serial_child" ADD CONSTRAINT "serial_child_wide_id_fkey" FOREIGN KEY ("wide_id") REFERENCES "${target}"."companies" ("id");`,
 		);
 		expect(ddl).toContain(
-			`ALTER TABLE "${target}"."serial_child" ADD CONSTRAINT "fk_serial_child_narrow_id" FOREIGN KEY ("narrow_id") REFERENCES "${target}"."serial_parent" ("id");`,
+			`ALTER TABLE "${target}"."serial_child" ADD CONSTRAINT "serial_child_narrow_id_fkey" FOREIGN KEY ("narrow_id") REFERENCES "${target}"."serial_parent" ("id");`,
 		);
 
 		schemas.push(target);

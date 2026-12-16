@@ -7,6 +7,7 @@
  * @module migration-sql
  */
 
+import { readForeignKeyName } from '@dbsp/core/internal';
 import type {
 	CheckConstraintIR,
 	ColumnIR,
@@ -1589,12 +1590,16 @@ function changeToDownSQL(
 		case 'add_foreign_key': {
 			const fk = change.meta?.fk as ForeignKeyIR | undefined;
 			if (!fk) return { sql: undefined, destructive: true };
-			const constraintName = quoteIdent(
-				requiredName(fk.name, `foreign key for ${change.table}`, () =>
-					pgForeignKeyName(change.table, fk.columns),
-				),
-				'alias',
-			);
+			const name = readForeignKeyName(fk);
+			const constraintName =
+				name?.source === 'declaration'
+					? quoteCatalogIdentifier(name.name)
+					: quoteIdent(
+							requiredName(fk.name, `foreign key for ${change.table}`, () =>
+								pgForeignKeyName(change.table, fk.columns),
+							),
+							'alias',
+						);
 			return {
 				sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${constraintName} CASCADE;`,
 				destructive: true,
@@ -2179,12 +2184,16 @@ function generateAddFKSQL(
 	schemaName?: string,
 ): string {
 	const qualTable = qualifyTable(tableName, schemaName);
-	const constraintName = quoteIdent(
-		requiredName(fk.name, `foreign key for ${tableName}`, () =>
-			pgForeignKeyName(tableName, fk.columns),
-		),
-		'alias',
-	);
+	const name = readForeignKeyName(fk);
+	const constraintName =
+		name?.source === 'declaration'
+			? quoteCatalogIdentifier(name.name)
+			: quoteIdent(
+					requiredName(fk.name, `foreign key for ${tableName}`, () =>
+						pgForeignKeyName(tableName, fk.columns),
+					),
+					'alias',
+				);
 	const fkCols = fk.columns.map((n) => quoteIdent(n, 'alias')).join(', ');
 	// Referenced table resolves to its declared schema, or the migration schema when absent.
 	const refTable = qualifyTable(

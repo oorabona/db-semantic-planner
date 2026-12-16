@@ -77,6 +77,8 @@ interface RefDefinition<
 
 /** Shape of ref options (structural, avoids importing RefOptions). */
 interface RefOptionsShape {
+	name?: string;
+	isPrimaryKey?: boolean;
 	as?: string;
 	inverse?: string;
 	type?: SchemaColumnType;
@@ -234,9 +236,14 @@ type GetRelationName<
 	TRef extends RefDefinition,
 > = TRef['options'] extends { as: infer A extends string }
 	? A
-	: TColName extends `${infer Base}Id`
-		? Base
-		: TColName;
+	: TRef['options'] extends {
+				name: string;
+				roles: { parent: infer Parent extends string };
+			}
+		? Parent
+		: TColName extends `${infer Base}Id`
+			? Base
+			: TColName;
 
 /**
  * Get the target table name from a ref.
@@ -289,32 +296,101 @@ type BuildLocalRelations<
 /**
  * Find inverse relations (hasMany/hasOne) from other tables pointing to this table.
  */
+type KeysReferencing<TTable extends TableDef, TTarget extends string> = {
+	[K in keyof TTable]: TTable[K] extends RefDefinition
+		? GetRefTarget<TTable[K]> extends TTarget
+			? K
+			: never
+		: never;
+}[keyof TTable];
+
+type InverseName<
+	TSource extends string,
+	TTarget extends string,
+	TTable extends TableDef,
+	K extends keyof TTable,
+	TOptions,
+> = TOptions extends {
+	name: string;
+	roles: { children: infer Children extends string };
+}
+	? Children
+	: TOptions extends { name: string }
+		?
+				| (Exclude<KeysReferencing<TTable, TTarget>, K> extends never
+						? TSource
+						: never)
+				| (TOptions extends { inverse: infer Inverse extends string }
+						? Inverse
+						: never)
+		: TOptions extends { inverse: infer Inverse extends string }
+			? Inverse
+			: TSource extends `${string}s`
+				? TSource
+				: `${TSource}s`;
+
+type ExplicitPrimaryKeyColumns<TTable extends TableDef> = {
+	[K in keyof TTable]: TTable[K] extends
+		| { primaryKey: true }
+		| { options: { isPrimaryKey: true } }
+		? K
+		: never;
+}[keyof TTable];
+
+type InverseIsOne<
+	TTable extends TableDef,
+	K extends keyof TTable,
+	TOptions,
+> = TOptions extends { roles: unknown }
+	? false
+	: TOptions extends { name: string; unique: true }
+		? true
+		: TOptions extends { isPrimaryKey: true }
+			? Exclude<ExplicitPrimaryKeyColumns<TTable>, K> extends never
+				? true
+				: false
+			: false;
+
+type InverseEntries<
+	TSource extends string,
+	TTarget extends string,
+	TTable extends TableDef,
+> = {
+	[K in KeysReferencing<TTable, TTarget>]: TTable[K] extends RefDefinition<
+		string,
+		infer TOptions
+	>
+		? {
+				name: InverseName<TSource, TTarget, TTable, K, TOptions>;
+				ref: InverseIsOne<TTable, K, TOptions> extends true
+					? RelationRef<
+							TSource,
+							InferRowType<TTable> | null,
+							'hasOne',
+							InferRowType<TTable>
+						>
+					: RelationRef<
+							TSource,
+							Array<InferRowType<TTable>>,
+							'hasMany',
+							InferRowType<TTable>
+						>;
+			}
+		: never;
+}[KeysReferencing<TTable, TTarget>];
+
+type AllInverseEntries<
+	TTarget extends string,
+	TSchema extends SchemaDefinition,
+> = {
+	[S in keyof TSchema & string]: InverseEntries<S, TTarget, TSchema[S]>;
+}[keyof TSchema & string];
+
 type FindInverseRelations<
 	TName extends string,
 	TSchema extends SchemaDefinition,
 > = {
-	[TTable in keyof TSchema as TTable extends string
-		? {
-				[K in keyof TSchema[TTable]]: TSchema[TTable][K] extends RefDefinition
-					? GetRefTarget<TSchema[TTable][K]> extends TName
-						? TSchema[TTable][K] extends {
-								options: { inverse: infer I extends string };
-							}
-							? I
-							: TTable extends `${string}s`
-								? TTable
-								: `${TTable & string}s`
-						: never
-					: never;
-			}[keyof TSchema[TTable]]
-		: never]: TTable extends string
-		? RelationRef<
-				TTable,
-				Array<InferRowType<TSchema[TTable]>>,
-				'hasMany',
-				InferRowType<TSchema[TTable]>
-			>
-		: never;
+	[E in AllInverseEntries<TName, TSchema> as E['name']]: E['ref'];
 };
 
 /**

@@ -37,6 +37,7 @@ export {
 	collectReferencedKeyRemovalConflicts,
 	compareSchemata,
 } from './ddl/schema-diff.js';
+export { assertPgExportedForeignKeyNames } from './physical-model/index.js';
 export type {
 	PgApplicationStepTx,
 	PgMigrateApplicationStep,

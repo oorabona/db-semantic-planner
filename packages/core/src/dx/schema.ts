@@ -21,6 +21,10 @@ import { copyDefaultFilters, getDefaultFilter } from '../default-filter-map.js';
 import type { WhereIntent } from '@dbsp/types';
 import type { Mutable } from '@dbsp/types/internal';
 import type { DbCasing } from '../adapter.js';
+import {
+	readForeignKeyName,
+	recordForeignKeyName,
+} from '../foreign-key-name.js';
 import { ModelIRImpl } from '../model-impl.js';
 import type {
 	CheckConstraintIR,
@@ -97,6 +101,12 @@ export interface SelfRefRoles {
  * Options for ref() foreign key declarations.
  */
 export interface RefOptions {
+	/** Physical constraint name carried by this declaration. */
+	name?: string;
+	/** Whether the foreign key is deferrable and initially deferred. */
+	deferred?: boolean;
+	/** Marks a column-level ref as an explicit primary key column. */
+	isPrimaryKey?: boolean;
 	/** Target schema name (omit for same-schema references) */
 	schema?: string;
 
@@ -635,6 +645,11 @@ function hasExternalSchema(schemaName: string | null | undefined): boolean {
 function normalizeRefOptions<TOptions extends RefOptions>(
 	options: TOptions,
 ): TOptions {
+	if (options.deferred !== undefined && typeof options.deferred !== 'boolean') {
+		throw new SchemaValidationError(
+			"Foreign key 'deferred' must be a boolean.",
+		);
+	}
 	const schemaName = normalizeReferenceSchema(options.schema);
 	if (schemaName === options.schema) return options;
 
@@ -1432,8 +1447,18 @@ function buildRefColumn(
 	};
 	if (columnDef.options.onDelete) fk.onDelete = columnDef.options.onDelete;
 	if (columnDef.options.onUpdate) fk.onUpdate = columnDef.options.onUpdate;
+	if (columnDef.options.deferred) fk.deferred = true;
 
-	return { col: col as ColumnIR, fk: fk as ForeignKeyIR };
+	return { col: col as ColumnIR, fk: nameForeignKey(fk, columnDef.options) };
+}
+
+function nameForeignKey(
+	fk: Mutable<ForeignKeyIR>,
+	{ name }: RefOptions,
+): ForeignKeyIR {
+	if (name === undefined) return fk;
+	fk.name = name;
+	return recordForeignKeyName(fk, { name, source: 'declaration' });
 }
 
 function validateAutoIncrementDefault(
@@ -1494,6 +1519,7 @@ function buildColumnsForTable(
 			const { col, fk } = buildRefColumn(columnName, columnDef, definition);
 			columns.push(col);
 			foreignKeys.push(fk);
+			if (columnDef.options.isPrimaryKey) primaryKey.push(columnName);
 		} else {
 			const { col, isPk } = buildRegularColumn(
 				tableName,
@@ -1648,6 +1674,12 @@ function buildTableConstraints(
 
 	if (tableConstraints.foreignKeys) {
 		for (const fkRef of tableConstraints.foreignKeys) {
+			if (fkRef.options.isPrimaryKey !== undefined) {
+				throw new SchemaValidationError(
+					"Table-level foreignKeys cannot use 'isPrimaryKey'.",
+					tableName,
+				);
+			}
 			if (fkRef.options.js !== undefined) {
 				throw new SchemaValidationError(
 					`Table-level foreignKeys cannot use 'js'; declare js on a column-level ref() instead.`,
@@ -1673,7 +1705,8 @@ function buildTableConstraints(
 			};
 			if (fkRef.options.onDelete) fk.onDelete = fkRef.options.onDelete;
 			if (fkRef.options.onUpdate) fk.onUpdate = fkRef.options.onUpdate;
-			extraForeignKeys.push(fk as ForeignKeyIR);
+			if (fkRef.options.deferred) fk.deferred = true;
+			extraForeignKeys.push(nameForeignKey(fk, fkRef.options));
 		}
 	}
 
@@ -1903,7 +1936,10 @@ function buildRelations(
 				});
 			} else {
 				// Standard relation - generate belongsTo and inverse hasMany/hasOne
-				const isUnique = ref.options.unique ?? false;
+				const isUnique =
+					ref.options.unique === true ||
+					(ref.options.isPrimaryKey === true &&
+						tablesByName.get(tableName)?.primaryKey === ref.columnName);
 
 				// 1. belongsTo from source to target
 				relations.push({
@@ -1939,7 +1975,7 @@ function buildRelations(
 		}
 	}
 
-	addCompositeConstraintRelations(relations, tableNames, constraints);
+	addConstraintRelations(relations, tablesByName, constraints);
 
 	return relations;
 }
@@ -1966,42 +2002,56 @@ function deriveCompositeConstraintRelationName(
 	return deriveLocalRelation(fkColumn, options);
 }
 
-function addCompositeConstraintRelations(
+function addConstraintRelations(
 	relations: RelationIR[],
-	tableNames: readonly string[],
+	tablesByName: ReadonlyMap<string, TableIR>,
 	constraints?: SchemaConstraints,
 ): void {
 	if (!constraints) return;
 
-	const tableSet = new Set(tableNames);
 	const relationKeys = new Set(
 		relations.map((relation) => relationKey(relation.source, relation.name)),
 	);
 
-	for (const tableName of tableNames) {
+	for (const [tableName, table] of tablesByName) {
 		const foreignKeys = constraints[tableName]?.foreignKeys;
 		if (!foreignKeys) continue;
 
 		for (const fkRef of foreignKeys) {
 			if (hasExternalSchema(fkRef.options.schema)) continue;
-			if (!tableSet.has(fkRef.target)) continue;
+			if (!tablesByName.has(fkRef.target)) continue;
 
 			const columns = fkRef.options.columns;
 			if (!columns?.length) continue;
 			const references = fkRef.options.references ?? ['id'];
 
-			// Column-level ref() already derives navigable single-column relations.
-			if (columns.length === 1 && references.length === 1) continue;
-
-			const foreignKey = [...columns];
+			const singleton = columns.length === 1 && references.length === 1;
+			const column = singleton
+				? table.columns.find(({ name }) => name === columns[0])
+				: undefined;
+			if (singleton && column === undefined) continue;
+			if (
+				column &&
+				fkRef.options.nullable !== undefined &&
+				fkRef.options.nullable !== column.nullable
+			) {
+				throw new SchemaValidationError(
+					`Foreign key nullability contradicts source column '${tableName}.${column.name}'.`,
+					tableName,
+					column.name,
+				);
+			}
+			const foreignKey = column?.name ?? [...columns];
 			const referencedKey = [...references];
 			const belongsToName = deriveCompositeConstraintRelationName(
-				// biome-ignore lint/style/noNonNullAssertion: foreignKey copies columns whose length is guaranteed >= 1 by the "if (!columns?.length) continue;" guard above
-				foreignKey[0]!,
+				// biome-ignore lint/style/noNonNullAssertion: the nonempty column vector was checked above
+				columns[0]!,
 				fkRef.options,
 			);
 			const inverseName = fkRef.options.inverse ?? tableName;
-			const isUnique = fkRef.options.unique ?? false;
+			const isUnique = column
+				? table.primaryKey === column.name || column.unique === true
+				: fkRef.options.unique === true;
 			const inverseType: RelationType = isUnique ? 'hasOne' : 'hasMany';
 			const inverseCardinality = isUnique ? 'one' : 'many';
 
@@ -2013,7 +2063,10 @@ function addCompositeConstraintRelations(
 				foreignKey,
 				targetKey: referencedKey,
 				cardinality: 'one',
-				optionality: fkRef.options.nullable ? 'optional' : 'required',
+				optionality:
+					(column?.nullable ?? fkRef.options.nullable)
+						? 'optional'
+						: 'required',
 				includeStrategy: 'auto',
 				joinDefault: 'auto',
 			});
@@ -2140,11 +2193,25 @@ export async function getSchemaFromDb<
 				unique: boolean;
 				onDelete?: OnDeleteAction;
 				onUpdate?: RefOptions['onUpdate'];
+				name?: string;
+				deferred?: boolean;
 			}
 		>
 	>();
-	const compositeExternalFkLookup = new Map<string, ForeignKeyIR[]>();
+	const tableLevelFkLookup = new Map<string, ForeignKeyIR[]>();
 	for (const table of model.tables.values()) {
+		const localSingletons = new Map<string, number>();
+		for (const fk of table.foreignKeys) {
+			const column = fk.columns[0];
+			if (
+				column !== undefined &&
+				fk.columns.length === 1 &&
+				fk.references.columns.length === 1 &&
+				!hasExternalSchema(fk.references.schema)
+			) {
+				localSingletons.set(column, (localSingletons.get(column) ?? 0) + 1);
+			}
+		}
 		const tableFks = new Map<
 			string,
 			{
@@ -2155,21 +2222,20 @@ export async function getSchemaFromDb<
 				unique: boolean;
 				onDelete?: OnDeleteAction;
 				onUpdate?: RefOptions['onUpdate'];
+				name?: string;
+				deferred?: boolean;
 			}
 		>();
 		for (const fk of table.foreignKeys) {
 			const externalSchema = normalizeReferenceSchema(fk.references.schema);
-			if (externalSchema !== undefined && fk.columns.length > 1) {
-				const tableCompositeFks =
-					compositeExternalFkLookup.get(table.name) ?? [];
-				tableCompositeFks.push({
-					...fk,
-					references: {
-						...fk.references,
-						schema: externalSchema,
-					},
-				});
-				compositeExternalFkLookup.set(table.name, tableCompositeFks);
+			const name = readForeignKeyName(fk)?.name ?? fk.name;
+			if (
+				(externalSchema !== undefined && fk.columns.length > 1) ||
+				(localSingletons.get(fk.columns[0] ?? '') ?? 0) > 1
+			) {
+				const tableFks = tableLevelFkLookup.get(table.name) ?? [];
+				tableFks.push(fk);
+				tableLevelFkLookup.set(table.name, tableFks);
 				continue;
 			}
 
@@ -2185,6 +2251,8 @@ export async function getSchemaFromDb<
 				...(externalSchema !== undefined ? { schema: externalSchema } : {}),
 				nullable: column?.nullable ?? true,
 				unique: column?.unique ?? false,
+				...(name === undefined ? {} : { name }),
+				...(fk.deferred ? { deferred: true } : {}),
 				...(fk.onDelete !== undefined ? { onDelete: fk.onDelete } : {}),
 				...(fk.onUpdate !== undefined ? { onUpdate: fk.onUpdate } : {}),
 			});
@@ -2199,8 +2267,8 @@ export async function getSchemaFromDb<
 	for (const table of model.tables.values()) {
 		const tableDef: TableDef = {};
 		const tableFks = fkLookup.get(table.name) ?? new Map();
-		const compositeExternalFks =
-			compositeExternalFkLookup.get(table.name) ?? [];
+		const tableLevelFks = tableLevelFkLookup.get(table.name) ?? [];
+		const promotedColumns = new Set(tableLevelFks.flatMap((fk) => fk.columns));
 
 		for (const column of table.columns) {
 			const fk = tableFks.get(column.name);
@@ -2221,6 +2289,8 @@ export async function getSchemaFromDb<
 					foreignKeys.push(
 						ref(fk.target, {
 							schema: fk.schema,
+							...(fk.name === undefined ? {} : { name: fk.name }),
+							...(fk.deferred ? { deferred: true } : {}),
 							columns: [column.name],
 							references: fk.refs,
 							...(fk.onDelete !== undefined ? { onDelete: fk.onDelete } : {}),
@@ -2236,6 +2306,8 @@ export async function getSchemaFromDb<
 				tableDef[column.name] = ref(fk.target, {
 					nullable: fk.nullable,
 					unique: fk.unique,
+					...(fk.name === undefined ? {} : { name: fk.name }),
+					...(fk.deferred ? { deferred: true } : {}),
 					...(!usesDefaultReferences ? { references: fk.refs } : {}),
 					...(fk.onDelete !== undefined && fk.onDelete !== 'NO ACTION'
 						? { onDelete: fk.onDelete }
@@ -2244,15 +2316,27 @@ export async function getSchemaFromDb<
 						? { onUpdate: fk.onUpdate }
 						: {}),
 				});
+			} else if (promotedColumns.has(column.name)) {
+				const keys =
+					typeof table.primaryKey === 'string'
+						? [table.primaryKey]
+						: table.primaryKey;
+				tableDef[column.name] = {
+					type: columnTypeToJsType(column.type),
+					nullable: column.nullable,
+					...(keys?.includes(column.name) ? { primaryKey: true } : {}),
+					...(column.unique ? { unique: true } : {}),
+					...(column.autoIncrement ? { autoIncrement: true } : {}),
+				};
 			} else {
 				// Regular column → JS type
 				tableDef[column.name] = columnTypeToJsType(column.type);
 			}
 		}
 
-		for (const fk of compositeExternalFks) {
-			const externalSchema = fk.references.schema;
-			if (externalSchema === undefined) continue;
+		for (const fk of tableLevelFks) {
+			const externalSchema = normalizeReferenceSchema(fk.references.schema);
+			const name = readForeignKeyName(fk)?.name ?? fk.name;
 			constraints[table.name] ??= {};
 			// biome-ignore lint/style/noNonNullAssertion: constraints entry is initialized above
 			const tableConstraints = constraints[table.name]!;
@@ -2260,7 +2344,9 @@ export async function getSchemaFromDb<
 			const foreignKeys = tableConstraints.foreignKeys;
 			foreignKeys.push(
 				ref(fk.references.table, {
-					schema: externalSchema,
+					...(externalSchema === undefined ? {} : { schema: externalSchema }),
+					...(name === undefined ? {} : { name }),
+					...(fk.deferred ? { deferred: true } : {}),
 					columns: fk.columns,
 					references: fk.references.columns,
 					...(fk.onDelete !== undefined ? { onDelete: fk.onDelete } : {}),

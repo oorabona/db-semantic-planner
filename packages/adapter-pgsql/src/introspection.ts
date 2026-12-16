@@ -12,6 +12,7 @@
  */
 
 import { ModelIRImpl } from '@dbsp/core';
+import { recordForeignKeyName } from '@dbsp/core/internal';
 import type {
 	CheckConstraintIR,
 	ColumnIR,
@@ -1191,6 +1192,7 @@ function buildPKMap(rows: RawPrimaryKey[]): Map<string, string[]> {
 
 /** FK entry used internally for relation/hierarchy inference. */
 interface FKEntry {
+	name: string;
 	source: string;
 	target: string;
 	targetSchema?: string;
@@ -1212,6 +1214,7 @@ function buildFKMap(rows: RawForeignKey[]): Map<string, FKEntry> {
 			existing.refs.push(fk.target_column);
 		} else {
 			result.set(key, {
+				name: fk.constraint_name,
 				source: fk.source_table,
 				target: fk.target_table,
 				targetSchema: fk.target_schema,
@@ -1587,7 +1590,7 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 		if (!isCrossSchema && !ctx.tableNames.includes(fk.target)) continue;
 		const onDelete = mapDeleteRule(fk.deleteRule);
 		const onUpdate = mapDeleteRule(fk.updateRule);
-		foreignKeys.push({
+		const entry: ForeignKeyIR = {
 			columns: fk.cols,
 			references: {
 				table: fk.target,
@@ -1597,7 +1600,10 @@ function buildTableIR(tableName: string, ctx: TableIRContext): TableIR {
 			...(onDelete !== 'NO ACTION' ? { onDelete } : {}),
 			...(onUpdate !== 'NO ACTION' ? { onUpdate } : {}),
 			...(fk.deferred ? { deferred: true } : {}),
-		});
+		};
+		foreignKeys.push(
+			recordForeignKeyName(entry, { name: fk.name, source: 'catalog' }),
+		);
 	}
 
 	if (!pkCols) {
