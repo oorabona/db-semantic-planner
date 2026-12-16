@@ -3,6 +3,8 @@
  * drift. These tests require the e2e PostgreSQL service.
  */
 
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import {
 	comparePgDatabaseSchema as comparePhysicalDatabase,
 	compareSchemata as comparePhysicalSchemata,
@@ -30,6 +32,12 @@ import type {
 	TableIR,
 } from '@dbsp/types';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import {
+	connect,
+	disconnect,
+} from '../../packages/gui/sidecar/connection-manager.js';
+import { parsePostgresUrl } from '../../packages/gui/sidecar/profile-resolver.js';
+import { handleSchemaDiff } from '../../packages/gui/sidecar/schema-diff-handler.js';
 import {
 	closeTestDb,
 	createPgsqlAdapterForSchema,
@@ -192,6 +200,119 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			const pool = await getTestPool();
 			for (const statement of statements) await pool.query(statement);
 		}
+
+		it('preserves the lookup of a foreign key retained by GUI Schema Apply (#1440)', async () => {
+			const target = qualified('children');
+			const receiver = table('receiver', [column('id', 'integer')], {
+				primaryKey: 'id',
+			});
+			const physical = (...tables: TableIR[]) =>
+				createPgPhysicalModel({
+					mode: 'logical',
+					schema: SCHEMA,
+					model: model([parents, ...tables]),
+				});
+			const manualLookup = 'children_manual_lookup';
+			await execute([
+				...generatePhysicalDDL(physical(childrenWithFk, receiver)),
+				`CREATE INDEX "${manualLookup}" ON ${target} ("parent_id");`,
+			]);
+			const pool = await getTestPool();
+			const foreignKeyOid = async () =>
+				(
+					await pool.query<{ oid: string }>(
+						`SELECT oid::text FROM pg_constraint WHERE conrelid = $1::regclass AND contype = 'f'`,
+						[target],
+					)
+				).rows[0]?.oid ?? null;
+			const priorFk = await foreignKeyOid();
+			const priorLookup = await indexOid(lookupName);
+			expect(priorFk).not.toBeNull();
+			expect(priorLookup).not.toBeNull();
+			expect(await indexOid(manualLookup)).not.toBeNull();
+			const schemaPath = await mkdtemp(
+				join(process.cwd(), '.dbsp-fk-retirement-'),
+			);
+			let connectionId: string | undefined;
+			try {
+				await writeFile(
+					join(schemaPath, 'dbsp.schema.js'),
+					`import { schema } from '@dbsp/core';
+export default schema({
+	parents: { id: { type: 'integer', primaryKey: true } },
+	children: {
+		id: { type: 'integer', primaryKey: true },
+		parent_id: { type: 'integer', nullable: false },
+		note: { type: 'text', nullable: true },
+	},
+	receiver: { id: { type: 'integer', primaryKey: true } },
+}, { receiver: { indexes: [{ name: '${lookupName}', columns: ['id'] }] } });`,
+				);
+				const parsed = parsePostgresUrl(process.env.DATABASE_URL!);
+				const connection = await connect({
+					host: parsed.host,
+					port: parsed.port,
+					database: parsed.database,
+					user: parsed.user,
+					password: parsed.password,
+					schema: SCHEMA,
+				});
+				connectionId = connection.connectionId;
+				const params = { connectionId, schemaPath };
+				const preview = await handleSchemaDiff(params);
+				expect(preview.upSQL).toEqual([
+					`DROP INDEX IF EXISTS ${qualified(manualLookup)};`,
+					`ALTER TABLE ${target} ADD COLUMN "note" TEXT;`,
+				]);
+				expect(preview.downSQL).toEqual([
+					`ALTER TABLE ${target} DROP COLUMN "note" CASCADE;`,
+					`CREATE INDEX "${manualLookup}" ON ${target} ("parent_id");`,
+				]);
+				await execute(preview.upSQL);
+				expect(await foreignKeyOid()).toBe(priorFk);
+				expect(await indexOid(lookupName)).toBe(priorLookup);
+				expect(await indexOid(manualLookup)).toBeNull();
+				const repeated = await handleSchemaDiff(params);
+				expect(repeated.upSQL).toEqual([]);
+				expect(repeated.downSQL).toEqual([]);
+
+				const diff = await comparePhysical(
+					physical(
+						{
+							...children,
+							columns: [
+								...children.columns,
+								column('note', 'text', { nullable: true }),
+							],
+						},
+						{
+							...receiver,
+							indexes: [{ name: lookupName, columns: ['id'] }],
+						},
+					),
+				);
+				const full = generatePhysicalMigrationSQL(diff);
+				expect(full).toEqual([
+					`ALTER TABLE ${target} DROP CONSTRAINT IF EXISTS "fk_children_parent_id";`,
+					`DROP INDEX IF EXISTS ${qualified(lookupName)};`,
+					`CREATE INDEX "${lookupName}" ON ${qualified('receiver')} ("id");`,
+				]);
+				await execute(full);
+				expect(await foreignKeyOid()).toBeNull();
+				const ownership = await pool.query(
+					`SELECT indrelid = $2::regclass AS on_receiver, indexrelid::text AS oid
+					   FROM pg_index WHERE indexrelid = $1::regclass`,
+					[qualified(lookupName), qualified('receiver')],
+				);
+				expect(ownership.rows).toEqual([
+					{ on_receiver: true, oid: expect.any(String) },
+				]);
+				expect(ownership.rows[0]?.oid).not.toBe(priorLookup);
+			} finally {
+				if (connectionId !== undefined) await disconnect(connectionId);
+				await rm(schemaPath, { recursive: true, force: true });
+			}
+		});
 
 		async function indexOid(name: string): Promise<string | null> {
 			const pool = await getTestPool();

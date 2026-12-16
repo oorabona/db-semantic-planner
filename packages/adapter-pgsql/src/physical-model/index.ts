@@ -238,6 +238,10 @@ export function logicalIndexSources(physical: PgPhysicalModel | undefined) {
 		authored.set(table.name, {
 			...table,
 			name,
+			columns: table.columns.map((column) => ({
+				...column,
+				name: columns?.get(column.name) ?? column.name,
+			})),
 			indexes: table.indexes.map((index) => {
 				const logicalName =
 					index.name === undefined ? undefined : logicalIndexes.get(index.name);

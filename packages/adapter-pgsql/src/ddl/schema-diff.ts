@@ -633,14 +633,25 @@ export function compareSchemata(
 		const name = indexForChange(change)?.name;
 		return name === undefined || !partialAdditions.has(name);
 	});
+	const retiringLookupNames = new Set<string>();
+	for (const change of selectedChanges) {
+		if (change.meta?.retiredAutomaticLookup !== true) continue;
+		const index = indexForChange(change);
+		if (index)
+			retiringLookupNames.add(indexReplacementKey(change.table, index));
+	}
 
 	// `destructive` is a compatibility projection for legacy renderers. It is
 	// deliberately not an authority input: generator orchestration classifies
 	// every mutation independently through its total classifier.
-	const classifiedChanges = selectedChanges.map((change) => ({
-		...change,
-		destructive: change.destructive,
-	}));
+	const classifiedChanges = selectedChanges.map((change) => {
+		if (change.destructive || change.kind !== 'create_index') return change;
+		const index = indexForChange(change);
+		return index &&
+			retiringLookupNames.has(indexReplacementKey(change.table, index))
+			? { ...change, destructive: true }
+			: change;
+	});
 	const annotatedChanges = annotateLookupDependentColumnRemovals(
 		annotateReferencedKeyRemovals(classifiedChanges, db, options?.schema),
 	);
@@ -1613,16 +1624,18 @@ function compareIndexes(
 			fk.columns.length === 1 ? fk.columns : [],
 		),
 	);
+	const liveFkColumns = new Set(
+		db.foreignKeys.flatMap((fk) => (fk.columns.length === 1 ? fk.columns : [])),
+	);
 	const logicalColumns = new Map(
-		schema.foreignKeys.flatMap((fk, ordinal) => {
-			const [column] = fk.columns;
-			const [authored] = logical?.foreignKeys[ordinal]?.columns ?? [];
-			return fk.columns.length === 1 &&
-				column !== undefined &&
-				authored !== undefined
-				? [[column, authored] as const]
-				: [];
-		}),
+		logical === undefined
+			? []
+			: schema.columns.flatMap((column, ordinal) => {
+					const authored = logical.columns[ordinal];
+					return authored === undefined
+						? []
+						: [[column.name, authored.name] as const];
+				}),
 	);
 	const automaticName = (column: string, name: string) =>
 		isPgAutomaticIndexName(schema.name, column, name) ||
@@ -1765,20 +1778,28 @@ function compareIndexes(
 			continue;
 		}
 		const name = idx.name;
-		const protectsAutomaticAddress =
-			column !== undefined &&
+		const matchesAutomaticLookup =
+			key !== undefined &&
 			name !== undefined &&
-			idx.columns[0] === column &&
-			automaticName(column, name) &&
+			(column === key || liveFkColumns.has(key)) &&
+			automaticName(key, name) &&
 			!withdrawn?.has(pgIndexAddressKey(schema.name, name)) &&
-			isPlainFkLookup(idx, column) &&
-			(!namespace || (fact?.table === schema.name && fact.automatic));
+			isPlainFkLookup(idx, key) &&
+			(!namespace ||
+				(fact?.table === schema.name &&
+					fact.automatic &&
+					fact.keyColumn === key));
+		// Keep the lookup when the non-destructive projection keeps its live FK.
+		const retiredAutomaticLookup =
+			matchesAutomaticLookup && column === undefined;
 		pendingDrops.push({
 			index: idx,
 			replacementKey: indexReplacementKey(schema.name, idx),
-			protectsAutomaticAddress,
+			protectsAutomaticAddress: matchesAutomaticLookup && column === key,
+			retiredAutomaticLookup,
 			destructive:
 				column !== undefined ||
+				retiredAutomaticLookup ||
 				idx.unique === true ||
 				!isManagedIndex(schema.name, idx),
 			details: `Drop index ${idx.name === undefined ? `on (${formatIndexTargets(idx)})` : escapeDiagnosticText(idx.name)}`,
@@ -1850,6 +1871,9 @@ function compareIndexes(
 			details: drop.details,
 			meta: {
 				index: drop.index,
+				...(drop.retiredAutomaticLookup
+					? { retiredAutomaticLookup: true }
+					: {}),
 				...(drop.lookupColumn === undefined
 					? {}
 					: {
@@ -1882,6 +1906,7 @@ interface PendingIndexDrop {
 	readonly lookupColumn?: string;
 	readonly observed?: PgIndexFact;
 	readonly protectsAutomaticAddress: boolean;
+	readonly retiredAutomaticLookup: boolean;
 	readonly index: IndexIR;
 	readonly replacementKey: string;
 	readonly destructive: boolean;
