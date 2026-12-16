@@ -965,20 +965,16 @@ function optimizeInToExists(
 			let matchedRelation: string | undefined;
 
 			for (const rel of model.getRelationsFrom(sourceTable)) {
-				if (rel.type !== 'hasMany' || rel.target !== sq.from) continue;
+				if (rel.type !== 'hasMany' || rel.recursive || rel.target !== sq.from)
+					continue;
+				// Compare the relation's direct endpoints in the authored order.
+				const sourceKeys = toColumnList(rel.sourceKey ?? sourcePk);
+				if (sourceKeys.length !== 1 || sourceKeys[0] !== inWhere.field)
+					continue;
 				const fkColumns = toColumnList(rel.foreignKey);
 				if (fkColumns.length !== 1 || fkColumns[0] !== subColumn) continue;
-				const sourceKeys = toColumnList(rel.sourceKey ?? sourcePk);
-				// An override can use a different key. Upward recursion also
-				// swaps the two columns when it emits the correlation.
-				if (
-					sourceKeys.length === 1 &&
-					sourceKeys[0] === inWhere.field &&
-					(rel.recursive?.direction !== 'up' || fkColumns[0] === sourceKeys[0])
-				) {
-					matchedRelation = rel.name;
-					break;
-				}
+				matchedRelation = rel.name;
+				break;
 			}
 
 			if (!matchedRelation) return where;

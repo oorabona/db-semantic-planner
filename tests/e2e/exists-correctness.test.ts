@@ -179,7 +179,7 @@ describe('Case 3: inSubquery and not(inSubquery) produce correct complementary s
 	});
 });
 
-describe('IN rewrite with a foreign key to a non-primary key (#1484)', () => {
+describe('IN rewrite requires a direct, ordered relation key pair (#1484, #1516)', () => {
 	const id = { type: 'integer', primaryKey: true } as const;
 	const model = schema({
 		targets: { id, externalId: { type: 'integer', unique: true } },
@@ -201,6 +201,15 @@ describe('IN rewrite with a foreign key to a non-primary key (#1484)', () => {
 			targetExternalId: { type: 'integer', nullable: true },
 		},
 	});
+	const selfReference = schema({
+		nodes: {
+			id,
+			externalId: { type: 'integer', unique: true },
+			parentId: ref('nodes', {
+				roles: { parent: 'parent', children: 'children' },
+			}),
+		},
+	}).model;
 
 	beforeAll(async () => {
 		await (await getTestPool()).query(`
@@ -347,17 +356,8 @@ describe('IN rewrite with a foreign key to a non-primary key (#1484)', () => {
 	});
 
 	it('keeps both predicates when a candidate ancestor would reverse the key pair', async () => {
-		const generated = schema({
-			nodes: {
-				id,
-				externalId: { type: 'integer', unique: true },
-				parentId: ref('nodes', {
-					roles: { parent: 'parent', children: 'children' },
-				}),
-			},
-		}).model;
-		const children = generated.getRelation('nodes.children');
-		const ancestors = generated.getRelation('nodes.ancestors');
+		const children = selfReference.getRelation('nodes.children');
+		const ancestors = selfReference.getRelation('nodes.ancestors');
 		if (!children || !ancestors)
 			throw new Error('Expected self-reference relations');
 		const childrenByExternal = {
@@ -373,7 +373,7 @@ describe('IN rewrite with a foreign key to a non-primary key (#1484)', () => {
 				['nodes.ancestors', ancestors],
 			]),
 		]) {
-			const model = new ModelIRImpl(new Map(generated.tables), relations);
+			const model = new ModelIRImpl(new Map(selfReference.tables), relations);
 			const orm = createOrm({ model, adapter }).withSchema(SCHEMA);
 			const read = () => orm.select('nodes').columns(['id']).orderBy('id');
 			const filter = inSubquery('id', subquery('nodes').select('parentId'));
@@ -390,6 +390,58 @@ describe('IN rewrite with a foreign key to a non-primary key (#1484)', () => {
 				params: [],
 			});
 		}
+	});
+
+	it('keeps the written IN when only a recursive descendant relation matches', async () => {
+		const descendants = selfReference.getRelation('nodes.descendants');
+		if (!descendants) throw new Error('Expected the descendants relation');
+		const orm = createOrm({
+			model: new ModelIRImpl(
+				new Map(selfReference.tables),
+				new Map([['nodes.descendants', descendants]]),
+			),
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const query = orm
+			.select('nodes')
+			.columns(['id'])
+			.where(inSubquery('id', subquery('nodes').select('parentId')))
+			.orderBy('id');
+		expect(query.dump()).toMatchObject({
+			sql: 'SELECT nodes.id FROM exists_correctness_e2e.nodes WHERE nodes.id = ANY (SELECT nodes_subq_0.parent_id FROM exists_correctness_e2e.nodes AS nodes_subq_0) ORDER BY nodes.id ASC',
+			params: [],
+		});
+		await expect(query.all()).resolves.toEqual([{ id: 1 }]);
+	});
+
+	it('keeps the written IN when its operands reverse a direct relation', async () => {
+		const children = selfReference.getRelation('nodes.children');
+		if (!children) throw new Error('Expected the children relation');
+		const orm = createOrm({
+			model: new ModelIRImpl(
+				new Map(selfReference.tables),
+				new Map([['nodes.children', children]]),
+			),
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const query = orm
+			.select('nodes')
+			.columns(['id'])
+			.where(
+				and(
+					eq('id', 2),
+					inSubquery(
+						'parentId',
+						subquery('nodes').select('id').where(eq('id', 1)),
+					),
+				),
+			)
+			.orderBy('id');
+		expect(query.dump()).toMatchObject({
+			sql: 'SELECT nodes.id FROM exists_correctness_e2e.nodes WHERE nodes.id = $1 AND nodes.parent_id = ANY (SELECT nodes_subq_0.id FROM exists_correctness_e2e.nodes AS nodes_subq_0 WHERE nodes_subq_0.id = $2) ORDER BY nodes.id ASC',
+			params: [2, 1],
+		});
+		await expect(query.all()).resolves.toEqual([{ id: 2 }]);
 	});
 });
 
