@@ -1157,7 +1157,7 @@ void dbSchema.tables.parents.childs;
 						ignoreUnmanagedExtensions: true,
 					}),
 				),
-			).toThrow(/replacement.*fk_child_parent_id/i);
+			).toThrow(/replacement.*actual_fk/i);
 		}
 		expect((await constraints()).rows).toEqual(before.rows);
 	});
@@ -1247,6 +1247,65 @@ void dbSchema.tables.parents.childs;
 		}
 		expect((await constraints()).rows).toEqual(before);
 	});
+
+	it.each(['table', 'column', 'partition'] as const)(
+		'refuses a named logical %s drop before rendering a possible cascading FK removal',
+		async (kind) => {
+			const target = await emptySchema();
+			const external = await emptySchema();
+			const pool = await getTestPool();
+			await pool.query(`
+				CREATE TABLE "${target}".stable (id integer PRIMARY KEY);
+				CREATE TABLE "${target}".child (
+					id integer PRIMARY KEY, stable_id integer NOT NULL,
+					CONSTRAINT stable_fk FOREIGN KEY (stable_id) REFERENCES "${target}".stable
+				)${kind === 'partition' ? ' PARTITION BY RANGE (id)' : ''};
+				CREATE TABLE "${target}".retired (id integer PRIMARY KEY, code integer UNIQUE NOT NULL);
+				CREATE TABLE "${external}".audit (
+					id integer PRIMARY KEY, retired_code integer REFERENCES "${target}".retired(code)
+				);
+			`);
+			const adapter = await createPgsqlAdapterForSchema(target);
+			const observed = createPgPhysicalModel({
+				mode: 'physical',
+				model: await adapter.introspect({ schema: target }),
+				schema: target,
+				fkAutoIndex: false,
+			});
+			const declaration = schema({
+				stable: { id: 'integer' },
+				child: {
+					id: 'integer',
+					stable_id: ref('stable', { name: 'stable_fk' }),
+				},
+				...(kind === 'table'
+					? {}
+					: {
+							retired: {
+								id: 'integer',
+								...(kind === 'partition'
+									? { code: { type: 'integer', unique: true } as const }
+									: {}),
+							},
+						}),
+			});
+			const desired = createPgPhysicalModel({
+				mode: 'logical',
+				model: declaration.model,
+				schema: target,
+				fkAutoIndex: false,
+			});
+			const render = vi.fn(generateMigrationSQL);
+			expect(() =>
+				render(
+					compareSchemata(desired, observed, {
+						ignoreUnmanagedExtensions: true,
+					}),
+				),
+			).toThrow(/Named foreign key plan cannot remove/);
+			expect(render).not.toHaveBeenCalled();
+		},
+	);
 
 	it.each([
 		[

@@ -420,6 +420,83 @@ export default schema({
 		).toEqual([]);
 	});
 
+	it('keeps the name mismatch diagnostic ahead of a named FK replacement', async () => {
+		const prepared = await recordedNotValid();
+		await sql(
+			prepared,
+			`ALTER TABLE ${child(prepared)} RENAME CONSTRAINT ${quoteIdent(DECLARED)} TO actual_fk`,
+		);
+		await writeFile(
+			prepared.schemaFile,
+			`
+import { ref, schema } from '@dbsp/core';
+export default schema({
+  fk_parent: { id: { type: 'integer', primaryKey: true } },
+  fk_child: {
+    id: { type: 'integer', primaryKey: true },
+    parent_id: ref('fk_parent', { name: '${DECLARED}', nullable: true, onDelete: 'CASCADE' }),
+    other_id: { type: 'integer', nullable: true },
+  },
+});
+`,
+		);
+		const result = verify(prepared);
+		expect(result.status, result.output).toBe(1);
+		expect(json(result)).toMatchObject({
+			valid: false,
+			issues: expect.arrayContaining([
+				{
+					severity: 'error',
+					type: 'fk_name_mismatch',
+					table: 'fk_child',
+					message: expect.stringContaining(
+						`RENAME CONSTRAINT "actual_fk" TO "${DECLARED}"`,
+					),
+				},
+			]),
+		});
+	});
+
+	it('reports a named logical FK removal as an unsupported migrate change', async () => {
+		const prepared = await recordedNotValid();
+		const before = await foreignKeys(prepared);
+		await writeFile(
+			prepared.schemaFile,
+			`
+import { ref, schema } from '@dbsp/core';
+export default schema({
+  fk_parent: { id: { type: 'integer', primaryKey: true } },
+  fk_child: {
+    id: { type: 'integer', primaryKey: true },
+    parent_id: { type: 'integer', nullable: true },
+    other_id: ref('fk_parent', { name: '${DECLARED_OTHER}', nullable: true }),
+  },
+});
+`,
+		);
+		const result = run(prepared, [
+			'migrate',
+			'./schema.ts',
+			'--db',
+			prepared.databaseUrl,
+			'--schema',
+			prepared.schema,
+			'--format',
+			'json',
+		]);
+		expect(result.status, result.output).toBe(74);
+		expect(json(result)).toMatchObject({
+			outcome: 'unsupported-change',
+			changes: [
+				expect.objectContaining({
+					table: 'fk_child',
+					kind: 'drop_foreign_key',
+				}),
+			],
+		});
+		expect(await foreignKeys(prepared)).toEqual(before);
+	});
+
 	it('reports a NOT ENFORCED foreign key alone even when its action differs, with no GUI statement', async () => {
 		const prepared = await fixtures.prepared('');
 		await declare(prepared, [parentTable, childTable([toParent('parent_id')])]);

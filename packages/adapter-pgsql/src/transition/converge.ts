@@ -51,6 +51,7 @@ import {
 } from '../ddl/migration-sql.js';
 import {
 	isLocalReference,
+	PgNamedForeignKeyPlanRefusal,
 	type SchemaDiffMatches,
 } from '../ddl/schema-diff.js';
 import { mapColumnType } from '../ddl/type-mapping.js';
@@ -996,24 +997,32 @@ async function compareConvergeMaskedSchema(input: {
 	readonly tolerateAdoptedLookups?: ReadonlySet<string>;
 	readonly withdrawnIndexNames?: ReadonlySet<string>;
 }) {
-	return comparePgDeclaredAdoptionSchema({
-		executor: input.executor,
-		model: input.model ?? input.physical.model,
-		schema: input.physical.schema,
-		dbCasing: 'preserve',
-		physical: input.physical,
-		externalIndexMask: input.externalIndexes,
-		...(input.ownership === undefined
-			? {}
-			: { ownershipMask: input.ownership }),
-		declaredSequenceNames: input.declaredSequenceNames,
-		...(input.tolerateAdoptedLookups === undefined
-			? {}
-			: { tolerateAdoptedLookups: input.tolerateAdoptedLookups }),
-		...(input.withdrawnIndexNames === undefined
-			? {}
-			: { withdrawnIndexNames: input.withdrawnIndexNames }),
-	});
+	try {
+		return await comparePgDeclaredAdoptionSchema({
+			executor: input.executor,
+			model: input.model ?? input.physical.model,
+			schema: input.physical.schema,
+			dbCasing: 'preserve',
+			physical: input.physical,
+			externalIndexMask: input.externalIndexes,
+			...(input.ownership === undefined
+				? {}
+				: { ownershipMask: input.ownership }),
+			declaredSequenceNames: input.declaredSequenceNames,
+			...(input.tolerateAdoptedLookups === undefined
+				? {}
+				: { tolerateAdoptedLookups: input.tolerateAdoptedLookups }),
+			...(input.withdrawnIndexNames === undefined
+				? {}
+				: { withdrawnIndexNames: input.withdrawnIndexNames }),
+		});
+	} catch (error) {
+		if (error instanceof PgNamedForeignKeyPlanRefusal)
+			throw refusal('unsupported-change', error.changes, error.message, {
+				cause: error,
+			});
+		throw error;
+	}
 }
 
 function startupSafeAddColumn(change: SchemaChange): boolean {

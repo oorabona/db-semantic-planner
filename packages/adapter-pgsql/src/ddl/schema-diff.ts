@@ -295,6 +295,16 @@ export class ReferencedKeyRemovalError extends Error {
 	}
 }
 
+export class PgNamedForeignKeyPlanRefusal extends Error {
+	constructor(
+		readonly changes: readonly SchemaChange[],
+		message: string,
+	) {
+		super(message);
+		this.name = 'PgNamedForeignKeyPlanRefusal';
+	}
+}
+
 // ============================================================================
 // Comparison Engine
 // ============================================================================
@@ -590,7 +600,6 @@ export function compareSchemata(
 			liveFactsByTable === undefined
 				? undefined
 				: (liveFactsByTable.get(name) ?? []),
-			namedLogicalPlan,
 		);
 		compareIndexes(
 			schemaTable,
@@ -624,18 +633,6 @@ export function compareSchemata(
 			!externalTables.has(name) &&
 			!readdressSources.has(name)
 		) {
-			if (namedLogicalPlan) {
-				for (const table of dbTables.values()) {
-					const fk = table.foreignKeys.find(
-						(fk) =>
-							table.name === name ||
-							(fk.references.table === name &&
-								(fk.references.schema === undefined ||
-									fk.references.schema === options?.schema)),
-					);
-					if (fk) refuseNamedForeignKeyChange('removal', table.name, fk);
-				}
-			}
 			changes.push({
 				kind: 'drop_table',
 				table: name,
@@ -644,6 +641,8 @@ export function compareSchemata(
 			});
 		}
 	}
+
+	if (namedLogicalPlan) assertNamedForeignKeyPlan(changes);
 
 	// Partial creations can contend with a retained lookup on another table.
 	const partialAdditions = new Set(partialIndexAdditionNames(changes).values());
@@ -1395,14 +1394,37 @@ function normalizePK(pk: string | readonly string[] | undefined): string[] {
 // Foreign Key Comparison
 // ============================================================================
 
-function refuseNamedForeignKeyChange(
-	operation: 'removal' | 'replacement',
-	table: string,
-	fk: ForeignKeyIR,
-	name = readForeignKeyName(fk)?.name ?? fk.name ?? fk.columns.join(', '),
-): never {
-	throw new Error(
-		`Named foreign key ${operation} is not supported on ${table}: ${JSON.stringify(name)}`,
+function assertNamedForeignKeyPlan(changes: readonly SchemaChange[]): void {
+	// A schema snapshot cannot see every inbound FK. The renderer uses CASCADE
+	// for table and column drops, so neither operation is safe on this path.
+	const rejected = changes.filter(
+		({ kind }) =>
+			kind === 'drop_foreign_key' ||
+			kind === 'alter_foreign_key' ||
+			kind === 'drop_table' ||
+			kind === 'drop_column',
+	);
+	const first = rejected[0];
+	if (!first) return;
+	const table = escapeDiagnosticText(first.table);
+	const fk = (first.meta?.oldFk ?? first.meta?.fk) as ForeignKeyIR | undefined;
+	if (fk) {
+		const name =
+			readForeignKeyName(fk)?.name ?? fk.name ?? fk.columns.join(', ');
+		const operation =
+			first.kind === 'alter_foreign_key' ? 'replacement' : 'removal';
+		throw new PgNamedForeignKeyPlanRefusal(
+			rejected,
+			`Named foreign key ${operation} is not supported on ${table}: ${JSON.stringify(name)}`,
+		);
+	}
+	const object =
+		first.column === undefined
+			? `table ${table}`
+			: `column ${table}.${escapeDiagnosticText(first.column)}`;
+	throw new PgNamedForeignKeyPlanRefusal(
+		rejected,
+		`Named foreign key plan cannot remove ${object} with CASCADE`,
 	);
 }
 
@@ -1418,7 +1440,6 @@ function compareForeignKeys(
 		liveFacts?: LiveForeignKeyFact;
 	}[],
 	liveFacts: readonly LiveForeignKeyFact[] | undefined,
-	namedLogicalPlan: boolean,
 ): void {
 	const dbFKs = db.foreignKeys;
 
@@ -1486,13 +1507,6 @@ function compareForeignKeys(
 				schemaOnDelete !== dbOnDelete ||
 				schemaOnUpdate !== dbOnUpdate ||
 				schemaDeferred !== dbDeferred;
-			if (namedLogicalPlan && alterNeeded)
-				refuseNamedForeignKeyChange(
-					'replacement',
-					schema.name,
-					dbFK,
-					named ?? facts?.name,
-				);
 			const dbNotValid = facts?.notValid ?? dbFK.notValid ?? false;
 			const schemaNotValid = fk.notValid ?? false;
 			const validationNeeded = dbNotValid && !schemaNotValid && !alterNeeded;
@@ -1551,10 +1565,8 @@ function compareForeignKeys(
 	}
 
 	// FKs in DB but not in schema → drop
-	for (const [key, { fk, facts }] of dbFKMap) {
+	for (const [key, { fk }] of dbFKMap) {
 		if (!schemaFKMap.has(key)) {
-			if (namedLogicalPlan)
-				refuseNamedForeignKeyChange('removal', schema.name, fk, facts?.name);
 			changes.push({
 				kind: 'drop_foreign_key',
 				table: schema.name,
