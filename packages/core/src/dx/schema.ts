@@ -139,7 +139,7 @@ export interface RefOptions {
 	roles?: SelfRefRoles;
 
 	/**
-	 * Source columns forming a composite FK (table-level `foreignKeys` only).
+	 * Source columns of a table-level foreign key.
 	 */
 	columns?: readonly string[];
 
@@ -148,7 +148,7 @@ export interface RefOptions {
 	 * - For column-level `ref()`: the target column on the referenced
 	 *   table. Defaults to `['id']` by convention; the actual target
 	 *   PK column is not auto-resolved. Length must be exactly 1.
-	 * - For table-level composite FKs: the list of target columns.
+	 * - For table-level FKs: the ordered list of target columns.
 	 */
 	references?: readonly string[];
 }
@@ -2268,7 +2268,14 @@ export async function getSchemaFromDb<
 		const tableDef: TableDef = {};
 		const tableFks = fkLookup.get(table.name) ?? new Map();
 		const tableLevelFks = tableLevelFkLookup.get(table.name) ?? [];
-		const promotedColumns = new Set(tableLevelFks.flatMap((fk) => fk.columns));
+		const promotedColumns = new Set(
+			tableLevelFks
+				.filter(
+					(fk) =>
+						fk.columns.length === 1 && !hasExternalSchema(fk.references.schema),
+				)
+				.flatMap((fk) => fk.columns),
+		);
 
 		for (const column of table.columns) {
 			const fk = tableFks.get(column.name);

@@ -70,6 +70,9 @@ const internalAdditions = [
 	'compileCacheVerificationReceipt',
 	'enableCompileCacheVerification',
 	'observeCompileCache',
+	// FK declaration and catalog provenance shared by the adapter and CLI.
+	'readForeignKeyName',
+	'recordForeignKeyName',
 ];
 // The scope a query is planned in: local sources and a body's enclosing query (#891 slice 5b).
 const internalTypeAdditions = ['PlanScope'];

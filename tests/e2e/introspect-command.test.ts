@@ -393,6 +393,68 @@ void dbSchema.tables.parents.childs;
 		}
 	});
 
+	it('validates UTF-8 byte length and refuses conflicting explicit and allocated FK addresses', async () => {
+		const target = await emptySchema();
+		const pool = await getTestPool();
+		const definition = (name: string) =>
+			({
+				parent: { id: 'integer' },
+				child: { id: 'integer', parent_id: ref('parent', { name }) },
+			}) as const;
+		const desired = (name: string) =>
+			createPgPhysicalModel({
+				mode: 'logical',
+				model: schema(definition(name)).model,
+				schema: target,
+				fkAutoIndex: false,
+			});
+		const valid = `${'é'.repeat(31)}x`;
+		for (const statement of generateDDL(desired(valid)))
+			await pool.query(statement);
+		expect(
+			(
+				await pool.query(
+					`SELECT conname, octet_length(conname) AS bytes FROM pg_constraint
+			 WHERE conrelid = $1::regclass AND contype = 'f'`,
+					[`${target}.child`],
+				)
+			).rows,
+		).toEqual([{ conname: valid, bytes: 63 }]);
+		for (const invalid of ['', '\0', 'é'.repeat(32)]) {
+			expect(() => desired(invalid)).toThrow(
+				'Invalid PostgreSQL catalog identifier',
+			);
+		}
+		const conflict = (name?: string) =>
+			schema(
+				{
+					parent: { id: 'integer' },
+					other: { id: 'integer' },
+					child: { id: 'integer', parent_id: 'integer' },
+				},
+				{
+					child: {
+						foreignKeys: [
+							ref('parent', {
+								columns: ['parent_id'],
+								...(name === undefined ? {} : { name }),
+							}),
+							ref('other', { columns: ['parent_id'] }),
+						],
+					},
+				},
+			);
+		for (const name of [undefined, 'fk_child_parent_id']) {
+			expect(() =>
+				createPgPhysicalModel({
+					mode: 'logical',
+					model: conflict(name).model,
+					schema: target,
+				}),
+			).toThrow(/fk_child_parent_id.*parent\.id.*other\.id/);
+		}
+	});
+
 	it('reloads and recreates both named foreign keys sharing a column (#1360)', async () => {
 		const source = await emptySchema();
 		const target = await emptySchema();
