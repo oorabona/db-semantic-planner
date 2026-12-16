@@ -1185,6 +1185,72 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			});
 		});
 
+		it('reads an explicit RETURNING alias from a later recursive binding (#1465)', async () => {
+			await withBorrowed(async (client, adapter) => {
+				await client.query(`
+					CREATE TEMP TABLE seed (id int4) ON COMMIT DROP;
+					CREATE TEMP TABLE audit (id int4 PRIMARY KEY) ON COMMIT DROP;
+				`);
+				const definition = schema({
+					audit: { id },
+					seed: { id },
+					written: { result: id },
+					seen: { result: id },
+				});
+				const orm = createOrm({ schema: definition, adapter: compileOnly() });
+				const reader = orm
+					.select('written')
+					.columns(['result'])
+					.asExpr('read').intent;
+				if (reader.kind !== 'subquery')
+					throw new Error('Expected the issued read.');
+				const read = (from: string, field: string): QueryIntent => ({
+					type: 'select',
+					from,
+					select: { type: 'fields', fields: [field] },
+				});
+				const compiled = adapter.compile(
+					{
+						bindings: new Map([
+							['seen', reader.query],
+							['written', read('audit', 'id')],
+						]),
+						mutationBindings: new Map([
+							[
+								'written',
+								{
+									type: 'insert',
+									table: 'audit',
+									values: [{ id: 8 }],
+									returning: ['result'],
+									returningItems: [{ source: 'id', output: 'result' }],
+								},
+							],
+						]),
+						cteQuery: {
+							kind: 'cteQuery',
+							ctes: [
+								{
+									kind: 'rawCte',
+									name: 'walk',
+									base: read('seed', 'id'),
+									step: read('walk', 'id'),
+									unionAll: false,
+								},
+							],
+							query: read('seen', 'result'),
+						},
+					},
+					{ model: definition.model },
+				);
+				expect(compiled.sql).toBe(
+					'WITH RECURSIVE seen AS (SELECT written.result FROM written), written AS (INSERT INTO audit (id) VALUES ($1) RETURNING audit.id AS result), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk) SELECT seen.result FROM seen',
+				);
+				expect(compiled.parameters).toStrictEqual([8]);
+				expect(await adapter.execute(compiled)).toStrictEqual([{ result: 8 }]);
+			});
+		});
+
 		it.each(['insert_from', 'upsert_from'] as const)(
 			'keeps main’s recursive %s array guard (#1453)',
 			async (operation) => {

@@ -1933,12 +1933,16 @@ function recursiveOutputNames(
 	const names = new Map<string, ReadonlySet<string>>();
 	for (const name of bindingNames) {
 		const runtime = bundle.runtimeBindings?.get(name);
-		names.set(
-			name,
-			runtime
-				? new Set(runtime.columns)
-				: explicitSelectNames(bundle.bindings?.get(name)),
-		);
+		const mutation = bundle.mutationBindings?.get(name);
+		if (runtime !== undefined) {
+			names.set(name, new Set(runtime.columns));
+		} else if (mutation !== undefined) {
+			const outputs =
+				'returningItems' in mutation ? mutation.returningItems : undefined;
+			names.set(name, new Set(outputs?.map((item) => item.output)));
+		} else {
+			names.set(name, explicitSelectNames(bundle.bindings?.get(name)));
+		}
 	}
 	for (const cte of bundle.cteQuery?.ctes ?? []) {
 		names.set(
