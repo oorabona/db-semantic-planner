@@ -380,7 +380,7 @@ void dbSchema.tables.parents.childs;
 		}
 	});
 
-	it('reserves the table shortcut when the catalog has FKs in both directions', async () => {
+	it('preserves the historical local alias when the catalog has FKs in both directions', async () => {
 		const source = await emptySchema();
 		const pool = await getTestPool();
 		await pool.query(`
@@ -397,16 +397,18 @@ void dbSchema.tables.parents.childs;
 		const { dbSchema } = await import(pathToFileURL(output).href);
 		const adapter = await createPgsqlAdapterForSchema(source);
 		const orm = createOrm({ model, adapter }).withSchema(source);
-		expect(dbSchema.tables.owner.thing).toBeUndefined();
+		expect(dbSchema.tables.owner.thing[RELATION_META]).toEqual({
+			target: 'thing',
+			type: 'belongsTo',
+		});
 		const owner = orm.select('owner').where(eq('id', 1));
-		expect(() => owner.include('thing').plan()).toThrow('Ambiguous relation');
 		expect(
-			await owner.include('thing_ref').include('owner_thing').execute(),
+			await owner.include('thing').include('owner_thing').execute(),
 		).toEqual([
 			{
 				id: 1,
 				thing_id: 20,
-				thing_ref: { id: 20, owner_id: 2 },
+				thing: { id: 20, owner_id: 2 },
 				owner_thing: [{ id: 10, owner_id: 1 }],
 			},
 		]);
@@ -475,87 +477,27 @@ void dbSchema.tables.parents.childs;
 		});
 	});
 
-	it('allocates separate navigations for authored named table-level FKs', async () => {
+	it('preserves the historical composite navigation alongside an unnamed singleton', async () => {
 		const target = await emptySchema();
 		const pool = await getTestPool();
 		const declaration = schema(
 			{
-				owner: { id: 'integer' },
-				links: { id: 'integer', owner: 'integer', backup_owner: 'integer' },
-			},
-			{
-				links: {
-					foreignKeys: [
-						ref('owner', { columns: ['owner'], name: 'primary_owner' }),
-						ref('owner', { columns: ['backup_owner'], name: 'other_owner' }),
-					],
+				parents: { id: 'integer', label: 'text' },
+				tenant_parents: {
+					id: { type: 'integer', primaryKey: true },
+					tenant_id: { type: 'integer', primaryKey: true },
+					label: 'text',
 				},
-			},
-		);
-		for (const statement of generateDDL(
-			createPgPhysicalModel({
-				mode: 'logical',
-				model: declaration.model,
-				schema: target,
-			}),
-		))
-			await pool.query(statement);
-		await pool.query(`
-			INSERT INTO "${target}".owner VALUES (1), (2);
-			INSERT INTO "${target}".links VALUES (3, 1, 2);
-		`);
-		const adapter = await createPgsqlAdapterForSchema(target);
-		const orm = createOrm({ model: declaration.model, adapter }).withSchema(
-			target,
-		);
-		expect(
-			await orm
-				.select('links')
-				.include('owner_ref')
-				.include('backup_owner_ref')
-				.execute(),
-		).toEqual([
-			{
-				id: 3,
-				owner: 1,
-				backup_owner: 2,
-				owner_ref: { id: 1 },
-				backup_owner_ref: { id: 2 },
-			},
-		]);
-		expect(
-			await orm
-				.select('owner')
-				.where(eq('id', 2))
-				.include('backup_owner_ref_links')
-				.execute(),
-		).toEqual([
-			{ id: 2, backup_owner_ref_links: [{ id: 3, owner: 1, backup_owner: 2 }] },
-		]);
-		expect(() => orm.select('owner').include('links').plan()).toThrow(
-			expect.objectContaining({
-				name: 'AmbiguousRelationError',
-				options: expect.arrayContaining([
-					'owner_ref_links',
-					'backup_owner_ref_links',
-				]),
-			}),
-		);
-	});
-
-	it('reserves an ambiguous table shortcut for authored named table-level FKs', async () => {
-		const target = await emptySchema();
-		const pool = await getTestPool();
-		const declaration = schema(
-			{
-				parents: { id: 'integer' },
-				child: { id: 'integer', parents_id: 'integer', backup_id: 'integer' },
+				child: { id: 'integer', parent_id: 'integer', tenant_id: 'integer' },
 			},
 			{
 				child: {
 					foreignKeys: [
-						ref('parents', { columns: ['parents_id'], name: 'primary_parent' }),
-						ref('parents', { columns: ['backup_id'], name: 'backup_parent' }),
+						ref('parents', { columns: ['parent_id'] }),
+						ref('tenant_parents', {
+							columns: ['parent_id', 'tenant_id'],
+							references: ['id', 'tenant_id'],
+						}),
 					],
 				},
 			},
@@ -569,65 +511,20 @@ void dbSchema.tables.parents.childs;
 		))
 			await pool.query(statement);
 		await pool.query(`
-			INSERT INTO "${target}".parents VALUES (1), (2);
-			INSERT INTO "${target}".child VALUES (3, 1, 2);
-		`);
-		expect(Reflect.get(declaration.tables.child, 'parents')).toBeUndefined();
-		const adapter = await createPgsqlAdapterForSchema(target);
-		const orm = createOrm({ model: declaration.model, adapter });
-		expect(() => orm.select('child').include('parents').plan()).toThrow(
-			expect.objectContaining({
-				options: expect.arrayContaining(['parents_ref', 'backup']),
-			}),
-		);
-		expect(
-			await orm.select('child').include('parents', { via: 'backup' }).execute(),
-		).toEqual([{ id: 3, parents_id: 1, backup_id: 2, backup: { id: 2 } }]);
-	});
-
-	it('preserves later legacy aliases when a named table constraint can use another name', async () => {
-		const target = await emptySchema();
-		const pool = await getTestPool();
-		const declaration = schema(
-			{
-				parents: { id: 'integer' },
-				child: { id: 'integer', parent_id: 'integer', backup_id: 'integer' },
-			},
-			{
-				child: {
-					foreignKeys: [
-						ref('parents', { columns: ['parent_id'], name: 'primary_parent' }),
-						ref('parents', { columns: ['backup_id'], as: 'parent' }),
-					],
-				},
-			},
-		);
-		for (const statement of generateDDL(
-			createPgPhysicalModel({
-				mode: 'logical',
-				model: declaration.model,
-				schema: target,
-			}),
-		))
-			await pool.query(statement);
-		await pool.query(`
-			INSERT INTO "${target}".parents VALUES (1), (2);
-			INSERT INTO "${target}".child VALUES (3, 1, 2);
+			INSERT INTO "${target}".parents VALUES (1, 'ordinary');
+			INSERT INTO "${target}".tenant_parents VALUES (1, 7, 'tenant');
+			INSERT INTO "${target}".child VALUES (4, 1, 7);
 		`);
 		const adapter = await createPgsqlAdapterForSchema(target);
 		const orm = createOrm({ model: declaration.model, adapter });
 		expect(await orm.select('child').include('parent').execute()).toEqual([
-			{ id: 3, parent_id: 1, backup_id: 2, parent: { id: 2 } },
+			{
+				id: 4,
+				parent_id: 1,
+				tenant_id: 7,
+				parent: { id: 1, tenant_id: 7, label: 'tenant' },
+			},
 		]);
-		expect(
-			await orm
-				.select('child')
-				.include('parents', { via: 'parent_ref' })
-				.execute(),
-		).toEqual([{ id: 3, parent_id: 1, backup_id: 2, parent_ref: { id: 1 } }]);
-		expect(
-			orm.select('child').include('parents').plan().warnings,
-		).toContainEqual(expect.objectContaining({ code: 'AMBIGUOUS_RELATION' }));
 	});
 
 	it('keeps canonical navigations when two foreign keys target the same table (#1368)', async () => {
@@ -1265,6 +1162,92 @@ void dbSchema.tables.parents.childs;
 		expect((await constraints()).rows).toEqual(before.rows);
 	});
 
+	it('refuses a named logical removal before rendering SQL for the retained CHECK', async () => {
+		const target = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${target}".parent (id integer PRIMARY KEY);
+			CREATE TABLE "${target}".other (id integer, group_id integer, PRIMARY KEY (id, group_id));
+			CREATE TABLE "${target}".links (
+				id integer PRIMARY KEY, a_b integer, a integer, b integer,
+				CONSTRAINT actual_fk FOREIGN KEY (a_b) REFERENCES "${target}".parent,
+				CONSTRAINT fk_links_a_b CHECK (id > 0)
+			);
+		`);
+		const adapter = await createPgsqlAdapterForSchema(target);
+		const observed = createPgPhysicalModel({
+			mode: 'physical',
+			model: await adapter.introspect({ schema: target }),
+			schema: target,
+			fkAutoIndex: false,
+		});
+		const declaration = schema(
+			{
+				parent: { id: 'integer' },
+				other: {
+					id: { type: 'integer', primaryKey: true },
+					group_id: { type: 'integer', primaryKey: true },
+				},
+				links: {
+					id: 'integer',
+					a_b: { type: 'integer', nullable: true },
+					a: { type: 'integer', nullable: true },
+					b: { type: 'integer', nullable: true },
+				},
+			},
+			{
+				links: {
+					foreignKeys: [
+						ref('other', {
+							name: 'new_fk',
+							columns: ['a', 'b'],
+							references: ['id', 'group_id'],
+						}),
+					],
+					checkConstraints: [{ name: 'fk_links_a_b', expression: '(id > 0)' }],
+				},
+			},
+		);
+		const desired = createPgPhysicalModel({
+			mode: 'logical',
+			model: declaration.model,
+			schema: target,
+			fkAutoIndex: false,
+		});
+		const constraints = () =>
+			pool.query(
+				`SELECT oid::text, conname, pg_get_constraintdef(oid) AS definition
+			 FROM pg_constraint WHERE conrelid = $1::regclass AND contype IN ('c', 'f')
+			 ORDER BY conname`,
+				[`${target}.links`],
+			);
+		const before = (await constraints()).rows;
+		expect(before).toEqual([
+			{
+				oid: expect.any(String),
+				conname: 'actual_fk',
+				definition: `FOREIGN KEY (a_b) REFERENCES ${target}.parent(id)`,
+			},
+			{
+				oid: expect.any(String),
+				conname: 'fk_links_a_b',
+				definition: 'CHECK ((id > 0))',
+			},
+		]);
+		for (const render of [generateMigrationSQL, generateDownSQL]) {
+			const renderer = vi.fn(render);
+			expect(() =>
+				renderer(
+					compareSchemata(desired, observed, {
+						ignoreUnmanagedExtensions: true,
+					}),
+				),
+			).toThrow(/removal.*links.*actual_fk/i);
+			expect(renderer).not.toHaveBeenCalled();
+		}
+		expect((await constraints()).rows).toEqual(before);
+	});
+
 	it.each([
 		[
 			'retiming to deferred',
@@ -1354,7 +1337,7 @@ void dbSchema.tables.parents.childs;
 					{ includeDestructive: false },
 				),
 			).toThrow(
-				`Named foreign key replacement is not supported on child: "${name}"`,
+				/Named foreign key (replacement|removal) is not supported on child:/,
 			);
 		},
 	);
@@ -1375,13 +1358,37 @@ void dbSchema.tables.parents.childs;
 		} as const;
 		const declaration = schema(columns, {
 			notes: {
-				foreignKeys: [ref('parent', { columns: ['parent_id'], unique: true })],
+				foreignKeys: [
+					ref('parent', {
+						columns: ['parent_id'],
+						unique: true,
+						name: 'notes_fk',
+						as: 'parent',
+						inverse: 'notes',
+					}),
+				],
 			},
 			unique_notes: {
-				foreignKeys: [ref('parent', { columns: ['parent_id'], unique: false })],
+				foreignKeys: [
+					ref('parent', {
+						columns: ['parent_id'],
+						unique: false,
+						name: 'unique_notes_fk',
+						as: 'parent',
+						inverse: 'unique_notes',
+					}),
+				],
 			},
 			shared_notes: {
-				foreignKeys: [ref('parent', { columns: ['parent_id'], unique: false })],
+				foreignKeys: [
+					ref('parent', {
+						columns: ['parent_id'],
+						unique: false,
+						name: 'shared_notes_fk',
+						as: 'parent',
+						inverse: 'shared_notes',
+					}),
+				],
 			},
 		});
 		expect(declaration.model.getRelationsFrom('parent')).toMatchObject([
@@ -1430,7 +1437,15 @@ void dbSchema.tables.parents.childs;
 			expect(() =>
 				schema(columns, {
 					[table]: {
-						foreignKeys: [ref('parent', { columns: ['parent_id'], nullable })],
+						foreignKeys: [
+							ref('parent', {
+								columns: ['parent_id'],
+								nullable,
+								name: 'named_fk',
+								as: 'parent',
+								inverse: table,
+							}),
+						],
 					},
 				}),
 			).toThrow(

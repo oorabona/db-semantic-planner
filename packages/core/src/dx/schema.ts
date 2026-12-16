@@ -1838,7 +1838,6 @@ function buildRelations(
 ): RelationIR[] {
 	const relations: RelationIR[] = [];
 	const tablesByName = new Map(tables.map((table) => [table.name, table]));
-	const namedShortcuts = ambiguousNamedShortcuts(tables, tablesByName);
 
 	for (const tableName of tableNames) {
 		const refs = refsByTable.get(tableName) || [];
@@ -1938,10 +1937,6 @@ function buildRelations(
 					},
 				});
 			} else {
-				if (ref.options.name !== undefined) {
-					assertNamedAlias(tableName, ref.localRelation, namedShortcuts);
-					assertNamedAlias(ref.target, ref.inverseRelation, namedShortcuts);
-				}
 				// Standard relation - generate belongsTo and inverse hasMany/hasOne
 				const isUnique =
 					ref.options.unique === true ||
@@ -1982,11 +1977,11 @@ function buildRelations(
 		}
 	}
 
-	addConstraintRelations(
+	addCompositeConstraintRelations(relations, tableNames, constraints);
+	addExportedSingletonRelations(
 		relations,
 		tablesByName,
 		definition,
-		namedShortcuts,
 		constraints,
 	);
 
@@ -1995,52 +1990,6 @@ function buildRelations(
 
 function relationKey(source: string, name: string): string {
 	return `${source}.${name}`;
-}
-
-function ambiguousNamedShortcuts(
-	tables: readonly TableIR[],
-	tablesByName: ReadonlyMap<string, TableIR>,
-): ReadonlySet<string> {
-	const groups = new Map<string, { count: number; allNamed: boolean }>();
-	for (const table of tables) {
-		for (const fk of table.foreignKeys) {
-			const target = fk.references.table;
-			if (
-				fk.references.schema !== undefined ||
-				target === table.name ||
-				!tablesByName.has(target)
-			)
-				continue;
-			const named = readForeignKeyName(fk)?.source === 'declaration';
-			for (const key of [
-				relationKey(table.name, target),
-				relationKey(target, table.name),
-			]) {
-				const group = groups.get(key);
-				if (group) {
-					group.count++;
-					group.allNamed &&= named;
-				} else groups.set(key, { count: 1, allNamed: named });
-			}
-		}
-	}
-	return new Set(
-		[...groups]
-			.filter(([, group]) => group.count > 1 && group.allNamed)
-			.map(([key]) => key),
-	);
-}
-
-function assertNamedAlias(
-	table: string,
-	alias: string,
-	namedShortcuts: ReadonlySet<string>,
-) {
-	if (namedShortcuts.has(relationKey(table, alias)))
-		throw new SchemaValidationError(
-			`Relation name '${alias}' is reserved for an ambiguous shortcut on '${table}'. Use a distinct as or inverse alias.`,
-			table,
-		);
 }
 
 function pushRelationIfAbsent(
@@ -2061,184 +2010,145 @@ function deriveCompositeConstraintRelationName(
 	return deriveLocalRelation(fkColumn, options);
 }
 
-function allocateConstraintRelationName(
-	table: TableIR,
-	base: string,
-	explicit: boolean,
-	relationKeys: ReadonlySet<string>,
-	namedShortcuts: ReadonlySet<string>,
-	explicitAliases: ReadonlySet<string>,
-): string {
-	if (explicit) assertNamedAlias(table.name, base, namedShortcuts);
-	const unavailable = (name: string) => {
-		const key = relationKey(table.name, name);
-		return (
-			relationKeys.has(key) ||
-			namedShortcuts.has(key) ||
-			(!explicit && explicitAliases.has(key)) ||
-			table.columns.some((column) => column.name === name) ||
-			name === '*' ||
-			name === '_type' ||
-			name === 'prototype' ||
-			Object.hasOwn(Object.prototype, name)
-		);
-	};
-	if (!unavailable(base)) return base;
-	if (explicit)
-		throw new SchemaValidationError(
-			`Duplicate relation name '${base}'`,
-			table.name,
-		);
-	let name = `${base}_ref`;
-	for (let suffix = 2; unavailable(name); suffix++)
-		name = `${base}_ref${suffix}`;
-	return name;
-}
-
-function addConstraintRelations(
+function addCompositeConstraintRelations(
 	relations: RelationIR[],
-	tablesByName: ReadonlyMap<string, TableIR>,
-	definition: SchemaDefinition,
-	namedShortcuts: ReadonlySet<string>,
+	tableNames: readonly string[],
 	constraints?: SchemaConstraints,
 ): void {
 	if (!constraints) return;
 
+	const tableSet = new Set(tableNames);
 	const relationKeys = new Set(
 		relations.map((relation) => relationKey(relation.source, relation.name)),
 	);
-	const explicitAliases = new Set<string>();
-	const pending = [];
-	for (const [tableName, table] of tablesByName) {
+
+	for (const tableName of tableNames) {
 		const foreignKeys = constraints[tableName]?.foreignKeys;
 		if (!foreignKeys) continue;
 
 		for (const fkRef of foreignKeys) {
 			if (hasExternalSchema(fkRef.options.schema)) continue;
-			const target = tablesByName.get(fkRef.target);
-			if (!target) continue;
+			if (!tableSet.has(fkRef.target)) continue;
 
 			const columns = fkRef.options.columns;
-			const firstColumn = columns?.[0];
-			if (!columns || firstColumn === undefined) continue;
+			if (!columns?.length) continue;
 			const references = fkRef.options.references ?? ['id'];
-			const singleton = columns.length === 1 && references.length === 1;
-			const namedSingleton = singleton && fkRef.options.name !== undefined;
-			if (namedSingleton) {
-				if (fkRef.options.as !== undefined)
-					explicitAliases.add(relationKey(tableName, fkRef.options.as));
-				if (fkRef.options.inverse !== undefined)
-					explicitAliases.add(relationKey(target.name, fkRef.options.inverse));
-			}
-			pending.push({
-				table,
-				target,
-				fkRef,
-				columns,
-				firstColumn,
-				references,
-				singleton,
-				namedSingleton,
+
+			// Column-level ref() already derives navigable single-column relations.
+			if (columns.length === 1 && references.length === 1) continue;
+
+			const foreignKey = [...columns];
+			const referencedKey = [...references];
+			const belongsToName = deriveCompositeConstraintRelationName(
+				// biome-ignore lint/style/noNonNullAssertion: foreignKey copies columns whose length is guaranteed >= 1 by the "if (!columns?.length) continue;" guard above
+				foreignKey[0]!,
+				fkRef.options,
+			);
+			const inverseName = fkRef.options.inverse ?? tableName;
+			const isUnique = fkRef.options.unique ?? false;
+			const inverseType: RelationType = isUnique ? 'hasOne' : 'hasMany';
+			const inverseCardinality = isUnique ? 'one' : 'many';
+
+			pushRelationIfAbsent(relations, relationKeys, {
+				name: belongsToName,
+				type: 'belongsTo',
+				source: tableName,
+				target: fkRef.target,
+				foreignKey,
+				targetKey: referencedKey,
+				cardinality: 'one',
+				optionality: fkRef.options.nullable ? 'optional' : 'required',
+				includeStrategy: 'auto',
+				joinDefault: 'auto',
+			});
+
+			pushRelationIfAbsent(relations, relationKeys, {
+				name: inverseName,
+				type: inverseType,
+				source: fkRef.target,
+				target: tableName,
+				foreignKey,
+				sourceKey: referencedKey,
+				cardinality: inverseCardinality,
+				optionality: 'optional',
+				includeStrategy: 'auto',
+				joinDefault: 'auto',
 			});
 		}
 	}
+}
 
-	// Legacy declarations keep their aliases when a new named FK can use a suffix.
-	pending.sort((a, b) => Number(a.namedSingleton) - Number(b.namedSingleton));
-	for (const {
-		table,
-		target,
-		fkRef,
-		columns,
-		firstColumn,
-		references,
-		singleton,
-		namedSingleton,
-	} of pending) {
-		const tableName = table.name;
-		const column = singleton
-			? table.columns.find(({ name }) => name === firstColumn)
-			: undefined;
-		if (singleton && column === undefined) continue;
-		if (
-			column &&
-			fkRef.options.nullable !== undefined &&
-			fkRef.options.nullable !== column.nullable
-		) {
-			throw new SchemaValidationError(
-				`Foreign key nullability contradicts source column '${tableName}.${column.name}'.`,
-				tableName,
-				column.name,
-			);
+function addExportedSingletonRelations(
+	relations: RelationIR[],
+	tablesByName: ReadonlyMap<string, TableIR>,
+	definition: SchemaDefinition,
+	constraints?: SchemaConstraints,
+): void {
+	if (!constraints) return;
+	const relationKeys = new Set(
+		relations.map((relation) => relationKey(relation.source, relation.name)),
+	);
+	for (const [tableName, table] of tablesByName) {
+		for (const { target, options } of constraints[tableName]?.foreignKeys ??
+			[]) {
+			const { as, inverse, columns, references = ['id'] } = options;
+			// A catalog export supplies both aliases. Leave historical table-level
+			// declarations to the composite relation builder.
+			if (
+				options.name === undefined ||
+				as === undefined ||
+				inverse === undefined ||
+				columns?.length !== 1 ||
+				references.length !== 1 ||
+				hasExternalSchema(options.schema) ||
+				!tablesByName.has(target)
+			)
+				continue;
+			const column = table.columns.find(({ name }) => name === columns[0]);
+			if (column === undefined) continue;
+			if (
+				options.nullable !== undefined &&
+				options.nullable !== column.nullable
+			)
+				throw new SchemaValidationError(
+					`Foreign key nullability contradicts source column '${tableName}.${column.name}'.`,
+					tableName,
+					column.name,
+				);
+			const columnDef = definition[tableName]?.[column.name];
+			const explicitPrimaryKey =
+				columnDef !== undefined &&
+				(isRef(columnDef)
+					? columnDef.options.isPrimaryKey
+					: typeof columnDef === 'object' && columnDef.primaryKey);
+			const isUnique =
+				(explicitPrimaryKey && table.primaryKey === column.name) ||
+				column.unique === true;
+			pushRelationIfAbsent(relations, relationKeys, {
+				name: as,
+				type: 'belongsTo',
+				source: tableName,
+				target,
+				foreignKey: column.name,
+				targetKey: [...references],
+				cardinality: 'one',
+				optionality: column.nullable ? 'optional' : 'required',
+				includeStrategy: 'auto',
+				joinDefault: 'auto',
+			});
+			pushRelationIfAbsent(relations, relationKeys, {
+				name: inverse,
+				type: isUnique ? 'hasOne' : 'hasMany',
+				source: target,
+				target: tableName,
+				foreignKey: column.name,
+				sourceKey: [...references],
+				cardinality: isUnique ? 'one' : 'many',
+				optionality: 'optional',
+				includeStrategy: 'auto',
+				joinDefault: 'auto',
+			});
 		}
-		const foreignKey = column?.name ?? [...columns];
-		const referencedKey = [...references];
-		const localBase = deriveCompositeConstraintRelationName(
-			firstColumn,
-			fkRef.options,
-		);
-		const belongsToName = namedSingleton
-			? allocateConstraintRelationName(
-					table,
-					localBase,
-					fkRef.options.as !== undefined,
-					relationKeys,
-					namedShortcuts,
-					explicitAliases,
-				)
-			: localBase;
-		const inverseBase =
-			fkRef.options.inverse ??
-			(namedSingleton ? `${belongsToName}_${tableName}` : tableName);
-		const columnDef = column && definition[tableName]?.[column.name];
-		const explicitPrimaryKey =
-			columnDef !== undefined &&
-			(isRef(columnDef)
-				? columnDef.options.isPrimaryKey
-				: typeof columnDef === 'object' && columnDef.primaryKey);
-		const isUnique = column
-			? (explicitPrimaryKey && table.primaryKey === column.name) ||
-				column.unique === true
-			: fkRef.options.unique === true;
-		const inverseType: RelationType = isUnique ? 'hasOne' : 'hasMany';
-		const inverseCardinality = isUnique ? 'one' : 'many';
-
-		pushRelationIfAbsent(relations, relationKeys, {
-			name: belongsToName,
-			type: 'belongsTo',
-			source: tableName,
-			target: fkRef.target,
-			foreignKey,
-			targetKey: referencedKey,
-			cardinality: 'one',
-			optionality:
-				(column?.nullable ?? fkRef.options.nullable) ? 'optional' : 'required',
-			includeStrategy: 'auto',
-			joinDefault: 'auto',
-		});
-
-		const inverseName = namedSingleton
-			? allocateConstraintRelationName(
-					target,
-					inverseBase,
-					fkRef.options.inverse !== undefined,
-					relationKeys,
-					namedShortcuts,
-					explicitAliases,
-				)
-			: inverseBase;
-		pushRelationIfAbsent(relations, relationKeys, {
-			name: inverseName,
-			type: inverseType,
-			source: fkRef.target,
-			target: tableName,
-			foreignKey,
-			sourceKey: referencedKey,
-			cardinality: inverseCardinality,
-			optionality: 'optional',
-			includeStrategy: 'auto',
-			joinDefault: 'auto',
-		});
 	}
 }
 

@@ -465,10 +465,7 @@ function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
 	}
 	for (const [source, targets] of pairs) {
 		for (const [target, count] of targets) {
-			if (
-				source !== target &&
-				count + (pairs.get(target)?.get(source) ?? 0) > 1
-			) {
+			if (source !== target && count > 1) {
 				used.get(source)?.add(generatedName(target, options));
 				used.get(target)?.add(generatedName(source, options));
 			}

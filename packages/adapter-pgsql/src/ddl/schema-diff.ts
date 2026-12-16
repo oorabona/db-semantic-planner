@@ -354,6 +354,13 @@ export function compareSchemata(
 	);
 	const schemaTables = new Map(schema.tables);
 	const dbTables = new Map(db.tables);
+	const namedLogicalPlan =
+		options?.physicalIndexModel?.mode !== 'physical' &&
+		[...schemaTables.values()].some((table) =>
+			table.foreignKeys.some(
+				(fk) => readForeignKeyName(fk)?.source === 'declaration',
+			),
+		);
 	const declaredReaddresses = new Map(
 		[...schema.tables]
 			.filter(([, table]) => table.readdress !== undefined)
@@ -583,6 +590,7 @@ export function compareSchemata(
 			liveFactsByTable === undefined
 				? undefined
 				: (liveFactsByTable.get(name) ?? []),
+			namedLogicalPlan,
 		);
 		compareIndexes(
 			schemaTable,
@@ -616,6 +624,18 @@ export function compareSchemata(
 			!externalTables.has(name) &&
 			!readdressSources.has(name)
 		) {
+			if (namedLogicalPlan) {
+				for (const table of dbTables.values()) {
+					const fk = table.foreignKeys.find(
+						(fk) =>
+							table.name === name ||
+							(fk.references.table === name &&
+								(fk.references.schema === undefined ||
+									fk.references.schema === options?.schema)),
+					);
+					if (fk) refuseNamedForeignKeyChange('removal', table.name, fk);
+				}
+			}
 			changes.push({
 				kind: 'drop_table',
 				table: name,
@@ -1375,6 +1395,17 @@ function normalizePK(pk: string | readonly string[] | undefined): string[] {
 // Foreign Key Comparison
 // ============================================================================
 
+function refuseNamedForeignKeyChange(
+	operation: 'removal' | 'replacement',
+	table: string,
+	fk: ForeignKeyIR,
+	name = readForeignKeyName(fk)?.name ?? fk.name ?? fk.columns.join(', '),
+): never {
+	throw new Error(
+		`Named foreign key ${operation} is not supported on ${table}: ${JSON.stringify(name)}`,
+	);
+}
+
 function compareForeignKeys(
 	schema: TableIR,
 	db: TableIR,
@@ -1387,6 +1418,7 @@ function compareForeignKeys(
 		liveFacts?: LiveForeignKeyFact;
 	}[],
 	liveFacts: readonly LiveForeignKeyFact[] | undefined,
+	namedLogicalPlan: boolean,
 ): void {
 	const dbFKs = db.foreignKeys;
 
@@ -1418,13 +1450,8 @@ function compareForeignKeys(
 	for (const [key, declaration] of schemaFKMap) {
 		const name = readForeignKeyName(declaration);
 		const named = name?.source === 'declaration' ? name.name : undefined;
-		const refuseReplacement = () => {
-			throw new Error(
-				`Named foreign key replacement is not supported on ${schema.name}: ${JSON.stringify(named)}`,
-			);
-		};
 		// A standalone operation on an existing table keeps the old migration
-		// address. The catalog name is used for fresh DDL and replacement admission.
+		// address. The catalog name is used for fresh DDL.
 		const fk =
 			named === undefined
 				? declaration
@@ -1433,24 +1460,6 @@ function compareForeignKeys(
 						name: pgForeignKeyName(schema.name, declaration.columns),
 					};
 		if (!dbFKMap.has(key)) {
-			if (
-				named !== undefined &&
-				[...dbFKMap].some(([oldKey, old]) => {
-					if (schemaFKMap.has(oldKey)) return false;
-					const oldAddress =
-						old.facts?.name ??
-						readForeignKeyName(old.fk)?.name ??
-						old.fk.name ??
-						pgForeignKeyName(schema.name, old.fk.columns);
-					return (
-						oldAddress === named ||
-						oldAddress === fk.name ||
-						(old.fk.columns.length === fk.columns.length &&
-							old.fk.columns.every((column, i) => column === fk.columns[i]))
-					);
-				})
-			)
-				refuseReplacement();
 			changes.push({
 				kind: 'add_foreign_key',
 				table: schema.name,
@@ -1477,7 +1486,13 @@ function compareForeignKeys(
 				schemaOnDelete !== dbOnDelete ||
 				schemaOnUpdate !== dbOnUpdate ||
 				schemaDeferred !== dbDeferred;
-			if (named !== undefined && alterNeeded) refuseReplacement();
+			if (namedLogicalPlan && alterNeeded)
+				refuseNamedForeignKeyChange(
+					'replacement',
+					schema.name,
+					dbFK,
+					named ?? facts?.name,
+				);
 			const dbNotValid = facts?.notValid ?? dbFK.notValid ?? false;
 			const schemaNotValid = fk.notValid ?? false;
 			const validationNeeded = dbNotValid && !schemaNotValid && !alterNeeded;
@@ -1536,8 +1551,10 @@ function compareForeignKeys(
 	}
 
 	// FKs in DB but not in schema → drop
-	for (const [key, { fk }] of dbFKMap) {
+	for (const [key, { fk, facts }] of dbFKMap) {
 		if (!schemaFKMap.has(key)) {
+			if (namedLogicalPlan)
+				refuseNamedForeignKeyChange('removal', schema.name, fk, facts?.name);
 			changes.push({
 				kind: 'drop_foreign_key',
 				table: schema.name,
