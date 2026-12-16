@@ -70,9 +70,7 @@ import { createTypeCastParamRef } from './param-ref.js';
 import {
 	finalizeEnvelope,
 	fromAstProjection,
-	type OutputProjection,
 	type ProjectionEnvelope,
-	resolveLocalOutputProducers,
 	supplementOutputDescriptors,
 } from './projection-envelope.js';
 import { MAX_DEPTH_LIMIT } from './recursive/cte-compiler.js';
@@ -391,6 +389,9 @@ function compileJoinIntents(
 						? {
 								kind: 'join-alias' as const,
 								...(source.outputs && { outputs: source.outputs }),
+								...(source.pendingOutputNames !== undefined && {
+									pendingOutputNames: source.pendingOutputNames,
+								}),
 							}
 						: {
 								kind: 'declared-table' as const,
@@ -412,6 +413,7 @@ function compileJoinIntents(
 				relationTargetProjections: deps.relationTargetProjections,
 			}),
 			...(deps.model !== undefined && { model: deps.model }),
+			typeLookupModel: deps.typeLookupModel,
 			...(deps.dialectCapabilities !== undefined && {
 				dialectCapabilities: deps.dialectCapabilities,
 			}),
@@ -884,7 +886,7 @@ function buildTrustedRelationColumnOutputDescriptor(
 	decision: PlanDecision,
 	model: ModelIR | undefined,
 	deps: AdapterCompilerDeps,
-): OutputProjection | undefined {
+): OutputDescriptor | undefined {
 	if (decision.type !== 'selectRelationColumn') return undefined;
 	const trusted = getTrustedNqlRelationFilterFields(decision);
 	if (trusted?.selectedColumn === undefined) return undefined;
@@ -898,8 +900,7 @@ function buildTrustedRelationColumnOutputDescriptor(
 			declaredColumnName(deps.declaredNames, sourceTable, candidate.name) ===
 				trusted.selectedColumn,
 	);
-	if (model === undefined || table === undefined || column === undefined)
-		return undefined;
+	if (table === undefined || column === undefined) return undefined;
 	const js = column.type === 'bigint' ? column.js : undefined;
 	return {
 		outputKey:
@@ -913,7 +914,6 @@ function buildTrustedRelationColumnOutputDescriptor(
 			...(js !== undefined ? { js } : {}),
 		},
 		shape,
-		...(shape.kind === 'scalar' && { producer: { model, column } }),
 	};
 }
 
@@ -964,7 +964,7 @@ function buildPhysicalRelationColumnOutputDescriptor(
 	rootTable: string,
 	model: ModelIR | undefined,
 	deps: AdapterCompilerDeps,
-): OutputProjection | undefined {
+): OutputDescriptor | undefined {
 	if (
 		decision.type !== 'selectRelationColumn' ||
 		decision.relation === undefined ||
@@ -1005,8 +1005,7 @@ function buildPhysicalRelationColumnOutputDescriptor(
 			declaredColumnName(deps.declaredNames, targetTable!, candidate.name) ===
 				decision.column,
 	);
-	if (model === undefined || table === undefined || column === undefined)
-		return undefined;
+	if (table === undefined || column === undefined) return undefined;
 
 	return {
 		outputKey:
@@ -1020,7 +1019,6 @@ function buildPhysicalRelationColumnOutputDescriptor(
 			...(column.js !== undefined ? { js: column.js } : {}),
 		},
 		shape: { kind: 'scalar', cardinality: 'one' },
-		producer: { model, column },
 	};
 }
 
@@ -1188,6 +1186,7 @@ export function compileSelectEnvelope<T = unknown>(
 		...(resolvedModelForCompiler != null && {
 			model: resolvedModelForCompiler,
 		}),
+		typeLookupModel: deps.typeLookupModel,
 		compileNestedSelect: nestedSelectCompiler(options, deps),
 	};
 
@@ -1436,31 +1435,24 @@ export function compileSelectEnvelope<T = unknown>(
 		}),
 		...(hydrationPlan ? { hydrationPlan } : {}),
 	});
-	return supplementOutputDescriptors(
-		resolveLocalOutputProducers(
-			baseEnv,
-			deps.scope?.sources,
-			deps.relationTargetProjections,
+	return supplementOutputDescriptors(baseEnv, [
+		...buildJsonAggOutputDescriptors(
+			simplifiedPlan.decisions,
+			resolvedModelForCompiler,
+			deps,
 		),
-		[
-			...buildJsonAggOutputDescriptors(
-				simplifiedPlan.decisions,
-				resolvedModelForCompiler,
-				deps,
-			),
-			...buildPhysicalRelationColumnOutputDescriptors(
-				simplifiedPlan.decisions,
-				plan.rootTable,
-				resolvedModelForCompiler,
-				deps,
-			),
-			...buildTrustedRelationColumnOutputDescriptors(
-				simplifiedPlan.decisions,
-				resolvedModelForCompiler,
-				deps,
-			),
-		],
-	);
+		...buildPhysicalRelationColumnOutputDescriptors(
+			simplifiedPlan.decisions,
+			plan.rootTable,
+			resolvedModelForCompiler,
+			deps,
+		),
+		...buildTrustedRelationColumnOutputDescriptors(
+			simplifiedPlan.decisions,
+			resolvedModelForCompiler,
+			deps,
+		),
+	]);
 }
 
 export function compileSelect<T = unknown>(

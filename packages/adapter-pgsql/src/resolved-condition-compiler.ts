@@ -91,10 +91,6 @@ import { hasCatalogArrayTypeName } from './mutations/catalog-array-type-names.js
 import { unwrapIssuedParamIntent } from './param-intent.js';
 import { createParamRef } from './param-ref.js';
 import { renumberParamRefsInAst } from './param-renumber.js';
-import {
-	forwardOutputProducer,
-	outputProducer,
-} from './projection-envelope.js';
 import { queryLocal, resolveDeclaredIdentifier } from './sql-identifier.js';
 import { validateIdentifier } from './validate.js';
 
@@ -273,7 +269,13 @@ export function withIssuedReadDeps(
 		deps.schemaName,
 		deps.dbCasing,
 	);
-	return authority === undefined ? deps : { ...deps, ...authority };
+	return authority === undefined
+		? deps
+		: {
+				...deps,
+				...authority,
+				typeLookupModel: deps.typeLookupModel ?? deps.model,
+			};
 }
 
 export function withReadModel(
@@ -284,6 +286,7 @@ export function withReadModel(
 		? deps
 		: {
 				...deps,
+				typeLookupModel: deps.typeLookupModel ?? deps.model,
 				...physicalReadAuthority(
 					model,
 					deps.schemaName,
@@ -335,60 +338,46 @@ function column(
 	const { binding, identifier } = address(operand, ctx, correlationRelation);
 	return sqlColumnRef(identifier, binding.qualifier);
 }
-function addressedOutput(operand: ResolvedColumnOperand, ctx: CompilerContext) {
-	const { binding, identifier } = address(operand, ctx);
-	const output =
-		binding.outputs?.get(identifier) ??
-		binding.outputsByLogicalKey?.get(operand.column);
-	const producer =
-		outputProducer(output) ??
-		(operand.range.source === 'local' && binding.kind !== 'declared-table'
-			? forwardOutputProducer(
-					ctx.relationTargetProjections,
-					operand.range.table,
-					identifier,
-				)
-			: undefined);
-	return { binding, output, producer };
-}
-
-function declaredMetadata(
-	logicalTable: string | undefined,
-	operand: ResolvedColumnOperand,
-	ctx: CompilerContext,
-	state: CompilerState,
-) {
-	return resolveAddressedColumnMetadata(
-		logicalTable,
-		operand.column,
-		operandContext(operand, ctx),
-		state,
-	);
-}
-
 function metadata(
 	operand: ResolvedColumnOperand,
 	ctx: CompilerContext,
 	state: CompilerState,
 ) {
-	const { binding, producer } = addressedOutput(operand, ctx);
-	return (
-		producer?.column ??
-		declaredMetadata(binding.logicalTable, operand, ctx, state)
+	const { binding } = address(operand, ctx);
+	return resolveAddressedColumnMetadata(
+		binding.pendingOutputNames === undefined
+			? binding.logicalTable
+			: operand.range.table,
+		operand.column,
+		ctx,
+		state,
 	);
 }
-
 function columnType(
 	operand: ResolvedColumnOperand,
 	ctx: CompilerContext,
 	state: CompilerState,
 ): string | undefined {
-	const { binding, output, producer } = addressedOutput(operand, ctx);
-	if (producer === undefined && output?.nativeArrayType !== undefined)
-		return output.nativeArrayType;
-	const col =
-		producer?.column ??
-		declaredMetadata(binding.logicalTable, operand, ctx, state);
+	const { binding, identifier } = address(operand, ctx);
+	const output =
+		binding.outputs?.get(identifier) ??
+		binding.outputsByLogicalKey?.get(operand.column);
+	if (output?.nativeArrayType !== undefined) return output.nativeArrayType;
+	const source = output?.source;
+	if (source?.kind === 'modelColumn') {
+		const sourced = resolveAddressedColumnMetadata(
+			source.table,
+			source.column,
+			ctx,
+			state,
+		);
+		if (sourced?.originalDbType) {
+			const type = renderColumnDbType(sourced, ctx.schema).trim();
+			validateDbType(type);
+			if (isKnownNativeArrayType(type)) return arrayAssignmentBaseType(type);
+		}
+	}
+	const col = metadata(operand, ctx, state);
 	if (!col?.originalDbType) return undefined;
 	const type = renderColumnDbType(col, ctx.schema).trim();
 	validateDbType(type);
@@ -404,18 +393,28 @@ function comparisonType(
 	state: CompilerState,
 ): ComparisonParameterType | undefined {
 	if (operand.kind === 'aggregate') return undefined;
-	const { binding, output, producer } = addressedOutput(operand, ctx);
+	const { binding, identifier } = address(operand, ctx);
+	const output =
+		binding.outputs?.get(identifier) ??
+		binding.outputsByLogicalKey?.get(operand.column);
 	const source = output?.source;
-	const physicalContext = operandContext(operand, ctx);
 	const col =
-		producer?.column ??
-		(output === undefined && operand.range.source === 'declared'
-			? declaredMetadata(binding.logicalTable, operand, physicalContext, state)
-			: undefined);
+		source?.kind === 'modelColumn'
+			? resolveAddressedColumnMetadata(source.table, source.column, ctx, state)
+			: output === undefined &&
+					(operand.range.source === 'declared' ||
+						binding.pendingOutputNames !== undefined)
+				? resolveAddressedColumnMetadata(
+						binding.pendingOutputNames === undefined
+							? binding.logicalTable
+							: operand.range.table,
+						operand.column,
+						ctx,
+						state,
+					)
+				: undefined;
 	const declared =
-		producer === undefined &&
-		source?.kind === 'expression' &&
-		source.declaredType !== undefined
+		source?.kind === 'expression' && source.declaredType !== undefined
 			? source.declaredType
 			: col?.originalPgCatalogTypeName
 				? `pg_catalog.${quoteTypeIdentifier(col.originalPgCatalogTypeName)}`
@@ -451,7 +450,7 @@ function comparisonType(
 			return { cast: base };
 	}
 	if (isArray || col?.type === 'uuid' || builtin) return undefined;
-	const enumType = (producer?.model ?? physicalContext.model)?.enums?.get(name);
+	const enumType = (ctx.typeLookupModel ?? ctx.model)?.enums?.get(name);
 	const originalSchema = col?.originalDbTypeSchema ?? (schema || undefined);
 	if (enumType !== undefined && enumType.schema === originalSchema)
 		return undefined;
@@ -719,7 +718,12 @@ function compileResolvedSubqueryBodyUnchecked(
 		ctx.schema,
 		ctx.dbCasing,
 	);
-	if (authority !== undefined) ctx = { ...ctx, ...authority };
+	if (authority !== undefined)
+		ctx = {
+			...ctx,
+			...authority,
+			typeLookupModel: ctx.typeLookupModel ?? ctx.model,
+		};
 	const selected =
 		body.use === 'in'
 			? [column(body.select, ctx)]

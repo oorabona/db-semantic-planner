@@ -72,6 +72,8 @@ import {
 	hasBindingName,
 	queryScope,
 	relationBinding,
+	requirePendingOutputName,
+	sourceBindingFor,
 	sourceClassifier,
 	withBindingName,
 } from './binding-registry.js';
@@ -180,7 +182,7 @@ import {
 	isPrivateWriteSourceName,
 	privatelyNameWriteSources,
 } from './write-source-names.js';
-import { writeSourceUuidProof } from './write-source-types.js';
+import { writeSourceUuidType } from './write-source-types.js';
 
 export const POSTGRESQL_PARAMETER_LIMIT = 65_535;
 export const HETEROGENEOUS_INSERT_CELL_LIMIT = 2 * POSTGRESQL_PARAMETER_LIMIT;
@@ -440,7 +442,16 @@ function mutationBinding(deps: AdapterCompilerDeps, table: string) {
 		(deps.declaredNames !== undefined &&
 			deps.declaredNames.table(table) === undefined)
 	) {
-		return relationBinding({ qualifier: queryLocal(table), kind: 'cte-bind' });
+		const qualifier = queryLocal(table);
+		const pendingOutputNames = sourceBindingFor(
+			deps.scope,
+			qualifier,
+		)?.pendingOutputNames;
+		return relationBinding({
+			qualifier,
+			kind: 'cte-bind',
+			...(pendingOutputNames !== undefined && { pendingOutputNames }),
+		});
 	}
 	return relationBinding({
 		qualifier: declaredMutationTable(deps, table),
@@ -455,7 +466,10 @@ function mutationSourceColumn(
 	logicalTable: string,
 	column: string,
 ): SqlIdentifier {
-	if (binding.kind !== 'declared-table') return queryLocal(column);
+	if (binding.kind !== 'declared-table') {
+		requirePendingOutputName(binding, column);
+		return queryLocal(column);
+	}
 	return declaredMutationColumn(deps, logicalTable, column);
 }
 
@@ -1505,17 +1519,16 @@ function resolvedMutationWhere(
 				? ctx
 				: {
 						...ctx,
-						writeSourceAnyType: (operand) => {
-							if (operand.range !== root) return undefined;
-							const proof = writeSourceUuidProof(
-								sourceProjection,
-								operand.column,
-							);
-							if (proof === true) return 'pg_catalog.uuid';
-							return proof === undefined && deps.deferWriteSourceTypes
-								? 'deferred'
-								: undefined;
-						},
+						writeSourceAnyType: (operand) =>
+							operand.range !== root
+								? undefined
+								: deps.deferWriteSourceTypes
+									? 'deferred'
+									: writeSourceUuidType(
+											sourceProjection,
+											operand.column,
+											deps.model,
+										),
 					},
 			state,
 		);
@@ -1528,24 +1541,17 @@ function resolvedWriteSourceWhere(
 	sourceCte: SourceCteFragment | undefined,
 	sourceAlias?: SqlIdentifier,
 ) {
-	const { sourceQuery } = intent;
-	const deferTypes =
-		sourceQuery !== undefined && deps.deferWriteSourceTypes === true;
-	let projection: ProjectionEnvelope | undefined;
-	if (sourceQuery !== undefined) {
-		if (!deferTypes)
-			projection =
-				sourceCte ?? deps.relationTargetProjections?.get(intent.source);
-		// Only issued fallback bodies were planned against the final scope.
-		else if (getRelationalReadPolicy(sourceQuery) !== undefined)
-			projection = sourceCte;
-	}
+	const projection =
+		intent.sourceQuery === undefined
+			? undefined
+			: (sourceCte ?? deps.relationTargetProjections?.get(intent.source));
 	return resolvedMutationWhere(
 		intent.where,
 		intent.source,
 		{
 			...deps,
-			deferWriteSourceTypes: deferTypes,
+			deferWriteSourceTypes:
+				intent.sourceQuery !== undefined && deps.deferWriteSourceTypes === true,
 			...(bindingNames !== undefined && { bindingNames }),
 		},
 		projection,

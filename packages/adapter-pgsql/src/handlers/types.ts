@@ -23,14 +23,11 @@ import {
 	type RelationBinding,
 	relationBinding,
 	relationBindingFor,
+	requirePendingOutputName,
 } from '../binding-registry.js';
 import { isKnownNativeArrayType } from '../column-array-null-guard.js';
 import { arrayAssignmentBaseType, renderColumnDbType } from '../db-type.js';
 import type { DeclaredNameResolver } from '../declared-name-resolver.js';
-import {
-	forwardOutputProducer,
-	outputProducer,
-} from '../projection-envelope.js';
 import type {
 	AliasColumnAuthority,
 	RelationTargetProjectionRegistry,
@@ -176,6 +173,7 @@ export interface CompilerContext {
 	 * Optional ModelIR for declarations that parameter transport or guards need.
 	 */
 	readonly model?: ModelIR;
+	readonly typeLookupModel?: ModelIR | undefined;
 }
 
 /**
@@ -198,29 +196,23 @@ export function expressionNativeArrayType(
 	const output =
 		binding.outputs?.get(queryLocal(nameInBinding)) ??
 		binding.outputsByLogicalKey?.get(nameInBinding);
-	const qualifier = dot < 0 ? ctx.rootTable : column.slice(0, dot);
-	const localSource =
-		ctx.aliasColumnAuthorities?.get(qualifier)?.cteName ??
-		(binding.kind === 'cte-bind' ? qualifier : undefined);
-	const producer =
-		outputProducer(output) ??
-		(localSource !== undefined
-			? forwardOutputProducer(
-					ctx.relationTargetProjections,
-					localSource,
-					nameInBinding,
-				)
-			: undefined);
-	if (producer === undefined && output?.nativeArrayType !== undefined)
-		return output.nativeArrayType;
-	const table = binding.logicalTable;
+	if (output?.nativeArrayType !== undefined) return output.nativeArrayType;
+	const source = output?.source;
+	const table =
+		source?.kind === 'modelColumn'
+			? source.table
+			: binding.kind === 'declared-table'
+				? binding.logicalTable
+				: binding.pendingOutputNames !== undefined
+					? identifierText(binding.qualifier)
+					: undefined;
+	const name = source?.kind === 'modelColumn' ? source.column : nameInBinding;
 	const metadata =
-		producer?.column ??
-		(table === undefined
+		table === undefined
 			? undefined
-			: ctx.model
+			: (ctx.typeLookupModel ?? ctx.model)
 					?.getTable(table)
-					?.columns.find((item) => item.name === nameInBinding));
+					?.columns.find((item) => item.name === name);
 	if (metadata?.originalDbType === undefined) return undefined;
 	const type = renderColumnDbType(metadata, ctx.schema);
 	return isKnownNativeArrayType(type)
@@ -271,7 +263,10 @@ export function expressionColumnIdentifier(
 		binding.outputsByLogicalKey?.get(column);
 	// A raw/legacy CTE can enter scope without an output list.  Its columns are
 	// still query-local SQL vocabulary; only a known list authorizes rejection.
-	if (binding.outputs === undefined) return queryLocal(column);
+	if (binding.outputs === undefined) {
+		requirePendingOutputName(binding, column);
+		return queryLocal(column);
+	}
 	if (output === undefined) {
 		throw new Error(
 			`Local relation '${binding.qualifier}' does not project expression column '${column}'.`,
@@ -524,10 +519,10 @@ export function expressionColumnRefStar(
 export interface CompilerState {
 	/** The statement resolves some parameter types in PostgreSQL at Parse. */
 	requiresUnnamedExecution?: true;
-	/** Addressed metadata shared within each model used by this compilation. */
-	addressedColumns?: WeakMap<
-		ModelIR,
-		Map<string, Map<string, import('@dbsp/types').ColumnIR>>
+	/** Addressed metadata shared across contexts for this compilation. */
+	addressedColumns?: Map<
+		string,
+		Map<string, import('@dbsp/types').ColumnIR | undefined>
 	>;
 	/** Collected parameters in order */
 	parameters: unknown[];

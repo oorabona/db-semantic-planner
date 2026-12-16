@@ -165,29 +165,23 @@ export function resolveAddressedColumn(
 	return { binding, identifier };
 }
 
-/** Index metadata once per model table, independently of identifier resolution. */
+/** Index metadata once per logical table, independently of identifier resolution. */
 export function resolveAddressedColumnMetadata(
 	logicalTable: string | undefined,
 	columnName: string,
 	ctx: CompilerContext,
 	state: CompilerState,
 ): import('@dbsp/types').ColumnIR | undefined {
-	const model = ctx.model;
-	if (model === undefined || logicalTable === undefined || columnName === '*')
-		return undefined;
-	state.addressedColumns ??= new WeakMap();
-	const byModel = state.addressedColumns;
-	let tables = byModel.get(model);
-	if (!tables) {
-		tables = new Map();
-		byModel.set(model, tables);
-	}
-	let columns = tables.get(logicalTable);
+	if (logicalTable === undefined || columnName === '*') return undefined;
+	if (!state.addressedColumns) state.addressedColumns = new Map();
+	let columns = state.addressedColumns.get(logicalTable);
 	if (!columns) {
 		columns = new Map(
-			model.getTable(logicalTable)?.columns.map((col) => [col.name, col]),
+			(ctx.typeLookupModel ?? ctx.model)
+				?.getTable(logicalTable)
+				?.columns.map((col) => [col.name, col]),
 		);
-		tables.set(logicalTable, columns);
+		state.addressedColumns.set(logicalTable, columns);
 	}
 	return columns.get(columnName);
 }

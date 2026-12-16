@@ -8,11 +8,8 @@ import {
 	dropPositionalUnion,
 	expressionColumn,
 	finalizeEnvelope,
-	foldPositionalUnion,
 	fromAstProjection,
-	fromCompiledQuery,
 	fromModelColumns,
-	outputProducer,
 	preserveOneToOne,
 	projectNamedFields,
 	supplementOutputDescriptors,
@@ -84,46 +81,6 @@ describe('projection envelope', () => {
 		const compiled = finalizeEnvelope(env);
 
 		expect(compiled.outputKeyMap?.get('event_id')).toBe('event_id');
-	});
-
-	it('keeps producer evidence through the compiled bridge only when positional types agree', () => {
-		const branch = (dbType: string, alias: string) => {
-			const model = schema({
-				events: { label: { type: 'text', dbType } },
-			}).model;
-			return fromAstProjection({
-				sql: '',
-				parameters: [],
-				ast: selectAst([columnTarget('label', alias)]),
-				rootTable: 'events',
-				model,
-				declaredNames: resolverFor(model),
-			});
-		};
-		const left = branch('varchar(4)', 'label');
-		const options = {
-			sql: '',
-			parameters: [],
-			reason: 'set-operation-positional-merge',
-		} as const;
-		for (const [type, expected] of [
-			['varchar(4)', 'varchar(4)'],
-			['varchar(8)', undefined],
-		] as const) {
-			const compiled = finalizeEnvelope(
-				foldPositionalUnion([left, branch(type, 'other')], options),
-			);
-			expect([...(compiled.outputKeyMap ?? [])]).toStrictEqual([
-				['label', 'label'],
-			]);
-			expect(compiled.columnMetadata?.size).toBe(0);
-			const { projection } = fromCompiledQuery(compiled);
-			if (projection.kind !== 'known')
-				throw new Error('Expected the projected output label.');
-			expect(
-				outputProducer(projection.outputs.get('label'))?.column.originalDbType,
-			).toBe(expected);
-		}
 	});
 
 	it('maps physical result labels through the declared output projection', () => {
@@ -378,24 +335,19 @@ describe('projection envelope', () => {
 	});
 
 	it('finalizeEnvelope routes descriptor handling through the neutral resolver', () => {
-		const { model } = schema({
-			events: {
-				sequence: { type: 'bigint', js: 'bigint', dbType: 'pg_catalog.int8' },
-			},
-		});
 		const source = fromModelColumns({
 			sql: 'SELECT sequence FROM events',
 			parameters: [],
 			table: 'events',
 			columns: ['sequence'],
-			model,
-			declaredNames: resolverFor(model),
+			model: testSchema.model,
+			declaredNames: resolverFor(testSchema.model),
 		});
 		expect(source.projection.kind).toBe('known');
 		if (source.projection.kind !== 'known') return;
 
 		const scalarDescriptor = source.projection.outputs.get('sequence');
-		expect(scalarDescriptor).toMatchObject({
+		expect(scalarDescriptor).toEqual({
 			outputKey: 'sequence',
 			logicalKey: 'sequence',
 			source: {
@@ -405,11 +357,7 @@ describe('projection envelope', () => {
 				js: 'bigint',
 			},
 			shape: { kind: 'scalar', cardinality: 'one' },
-			producer: {
-				column: { name: 'sequence', originalDbType: 'pg_catalog.int8' },
-			},
 		});
-		expect(outputProducer(scalarDescriptor)?.model).toBe(model);
 		expect(resolveOutputReadHandling(scalarDescriptor!)).toEqual({
 			kind: 'scalarConvert',
 			table: 'events',

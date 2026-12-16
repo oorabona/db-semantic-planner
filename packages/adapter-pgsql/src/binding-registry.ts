@@ -35,6 +35,8 @@ export type RelationBinding = {
 	readonly logicalTable?: string;
 	/** Present for local relations whose output list is known. */
 	readonly outputs?: ReadonlyMap<SqlIdentifier, RelationBindingOutput>;
+	/** Explicit names available before a recursive producer has been compiled. */
+	readonly pendingOutputNames?: ReadonlySet<string>;
 	/** Built together with `outputs`; callers never scan outputs by logical key. */
 	readonly outputsByLogicalKey?: ReadonlyMap<string, RelationBindingOutput>;
 };
@@ -84,6 +86,7 @@ export function relationBinding(binding: {
 	readonly kind: RelationBindingKind;
 	readonly logicalTable?: string;
 	readonly outputs?: ReadonlyMap<SqlIdentifier, RelationBindingOutput>;
+	readonly pendingOutputNames?: ReadonlySet<string>;
 }): RelationBinding {
 	if (binding.kind === 'declared-table' && binding.logicalTable === undefined) {
 		throw new Error(
@@ -100,6 +103,19 @@ export function relationBinding(binding: {
 		...binding,
 		outputsByLogicalKey: localOutputIndex(binding.outputs)!,
 	};
+}
+
+export function requirePendingOutputName(
+	binding: Pick<RelationBinding, 'qualifier' | 'pendingOutputNames'>,
+	column: string,
+): void {
+	if (
+		binding.pendingOutputNames !== undefined &&
+		!binding.pendingOutputNames.has(column)
+	)
+		throw new Error(
+			`The emitted name of recursive binding '${binding.qualifier}.${column}' is unavailable before its projection is built. Use an explicit output alias or put the producer first.`,
+		);
 }
 
 /** Construct a scope from already-authoritative relation bindings. */

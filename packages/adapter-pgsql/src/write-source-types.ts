@@ -1,4 +1,4 @@
-import type { ColumnIR } from '@dbsp/types';
+import type { ColumnIR, ModelIR } from '@dbsp/types';
 import type {
 	CommonTableExpr,
 	InsertStmt,
@@ -16,7 +16,6 @@ import {
 import { anyOperand } from './handlers/where/any.js';
 import { collectAndValidateParamRefs } from './param-ref.js';
 import {
-	outputProducer,
 	type ProjectionEnvelope,
 	sourceOutputKey,
 } from './projection-envelope.js';
@@ -41,34 +40,52 @@ export function isCatalogUuidColumn(column: ColumnIR | undefined): boolean {
 	);
 }
 
-export function writeSourceUuidProof(
+export function writeSourceUuidType(
 	source: ProjectionEnvelope | undefined,
 	column: string,
-): boolean | undefined {
+	model: ModelIR,
+): 'pg_catalog.uuid' | undefined {
 	if (source?.projection.kind !== 'known') return undefined;
 	const key = sourceOutputKey(source, column);
 	if (source.effectiveUuidOutputs !== undefined)
-		return source.effectiveUuidOutputs.has(key);
-	const producer = outputProducer(source.projection.outputs.get(key));
-	return producer === undefined
-		? undefined
-		: isCatalogUuidColumn(producer.column);
+		return source.effectiveUuidOutputs.has(key) ? 'pg_catalog.uuid' : undefined;
+	const descriptor = source.projection.outputs.get(key);
+	if (
+		descriptor?.shape.kind !== 'scalar' ||
+		descriptor.source.kind !== 'modelColumn'
+	)
+		return undefined;
+	const origin = descriptor.source;
+	const metadata = model
+		.getTable(origin.table)
+		?.columns.find((entry) => entry.name === origin.column);
+	return isCatalogUuidColumn(metadata) ? 'pg_catalog.uuid' : undefined;
 }
 
-export type WriteSourceUuidProofs =
-	| ReadonlySet<string>
-	| ((output: string) => boolean | undefined);
+export function writeSourceUuidOutputs(
+	source: ProjectionEnvelope,
+	model: ModelIR,
+): ReadonlySet<string> {
+	const outputs = new Set<string>();
+	if (source.projection.kind === 'known') {
+		for (const descriptor of source.projection.outputs.values()) {
+			if (writeSourceUuidType(source, descriptor.logicalKey, model))
+				outputs.add(descriptor.outputKey);
+		}
+	}
+	return outputs;
+}
 
 type CteOutputAuthority = {
 	readonly cte: CommonTableExpr;
 	readonly inputs: ReadonlyMap<string, CteOutputAuthority>;
-	readonly knownUuidOutputs?: WriteSourceUuidProofs;
+	readonly knownUuidOutputs?: ReadonlySet<string>;
 };
 
 function cteOutputsInScope(
 	withClause: WithClause | undefined,
 	inherited: ReadonlyMap<string, CteOutputAuthority>,
-	knownTypes?: ReadonlyMap<string, WriteSourceUuidProofs>,
+	knownTypes?: ReadonlyMap<string, ReadonlySet<string>>,
 ): ReadonlyMap<string, CteOutputAuthority> {
 	if (!withClause?.ctes?.length) return inherited;
 	const visible = new Map(inherited);
@@ -147,7 +164,7 @@ function projectedColumn(
 export function typeRecursiveWriteSources(
 	ast: Node,
 	deps: AdapterCompilerDeps,
-	knownTypes: ReadonlyMap<string, WriteSourceUuidProofs>,
+	knownTypes: ReadonlyMap<string, ReadonlySet<string>>,
 	parameters: readonly unknown[],
 ): Node {
 	if (!('SelectStmt' in ast) || !ast.SelectStmt.withClause?.recursive)
@@ -183,14 +200,8 @@ export function typeRecursiveWriteSources(
 		definition: CteOutputAuthority,
 		output: string,
 	): boolean | undefined {
-		const known = definition.knownUuidOutputs;
-		if (known !== undefined) {
-			// Materialized bindings have an exhaustive set. For reads, resolve
-			// declared evidence after the referenced producer has been compiled.
-			const proof =
-				typeof known === 'function' ? known(output) : known.has(output);
-			if (proof !== undefined) return proof;
-		}
+		if (definition.knownUuidOutputs !== undefined)
+			return definition.knownUuidOutputs.has(output);
 		const cached = uuidProofs.get(definition)?.get(output);
 		if (cached !== undefined) return cached;
 		if (activeProofs.has(definition)) return undefined;

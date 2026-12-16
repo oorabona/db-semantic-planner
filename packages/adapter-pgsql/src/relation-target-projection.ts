@@ -7,6 +7,7 @@ import {
 	queryScope,
 	type RelationBindingOutput,
 	relationBinding,
+	requirePendingOutputName,
 	tableBindingFor,
 } from './binding-registry.js';
 import { isKnownNativeArrayType } from './column-array-null-guard.js';
@@ -37,6 +38,7 @@ export type ResolvedRelationTarget = {
 	readonly cteName?: SqlIdentifier;
 	readonly logicalTable?: string;
 	readonly outputs?: ReadonlyMap<string, RelationBindingOutput>;
+	readonly pendingOutputNames?: ReadonlySet<string>;
 	/** Built when the local binding enters the scope; no reference path scans outputs. */
 	readonly outputsByLogicalKey?: ReadonlyMap<string, RelationBindingOutput>;
 };
@@ -98,6 +100,7 @@ function castNativeArrayType(node: Node | undefined): string | undefined {
 export function queryScopeForBindingProjections(
 	bindingNames: BindingNameRegistry | undefined,
 	relationTargetProjections?: RelationTargetProjectionRegistry,
+	pendingNames?: ReadonlyMap<string, ReadonlySet<string>>,
 ): QueryScope | undefined {
 	if (bindingNames === undefined) return undefined;
 	const earlier = new Map<string, RelationBindingOutput>();
@@ -105,6 +108,8 @@ export function queryScopeForBindingProjections(
 		[...bindingNames].map((name) => {
 			const qualifier = queryLocal(name);
 			const envelope = relationTargetProjections?.get(name);
+			const pendingOutputNames =
+				envelope === undefined ? pendingNames?.get(name) : undefined;
 			const targets = (
 				envelope?.ast as
 					| { SelectStmt?: { targetList?: { ResTarget?: { val?: Node } }[] } }
@@ -157,6 +162,7 @@ export function queryScopeForBindingProjections(
 				qualifier,
 				kind: 'cte-bind',
 				...(outputs && { outputs }),
+				...(pendingOutputNames !== undefined && { pendingOutputNames }),
 			});
 		}),
 	);
@@ -209,6 +215,9 @@ export function resolveRelationTarget(
 		...(binding.outputsByLogicalKey !== undefined && {
 			outputsByLogicalKey: binding.outputsByLogicalKey,
 		}),
+		...(binding.pendingOutputNames !== undefined && {
+			pendingOutputNames: binding.pendingOutputNames,
+		}),
 	};
 }
 
@@ -226,6 +235,15 @@ export function requireRelationTargetColumn(
 	const relation =
 		typeof purposeOrContext === 'string' ? purposeOrRelation : relationName;
 	const identifier = column;
+	requirePendingOutputName(
+		{
+			qualifier: target.cteName ?? target.target,
+			...(target.pendingOutputNames !== undefined && {
+				pendingOutputNames: target.pendingOutputNames,
+			}),
+		},
+		identifierText(identifier),
+	);
 	if (target.outputs === undefined) return undefined;
 	const descriptor =
 		target.outputs.get(identifierText(identifier)) ??
