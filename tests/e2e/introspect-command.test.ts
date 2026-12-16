@@ -17,6 +17,7 @@ import {
 	eq,
 	getSchemaFromDb,
 	ModelIRImpl,
+	ref,
 	schema,
 } from '@dbsp/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -530,6 +531,123 @@ void dbSchema.tables.parents.childs;
 			).toThrow(/replacement.*fk_child_parent_id/i);
 		}
 		expect((await constraints()).rows).toEqual(before.rows);
+	});
+
+	it.each([
+		['retiming', 'parent_id', 'parent', 'old_fk', true],
+		['the same address', 'other_id', 'other', 'old_fk', false],
+		['the same local vector', 'parent_id', 'other', 'new_fk', false],
+	] as const)(
+		'refuses a new logical FK replacement identified by %s before filtering SQL',
+		async (_label, column, table, name, deferred) => {
+			const target = await emptySchema();
+			const pool = await getTestPool();
+			await pool.query(`
+			CREATE TABLE "${target}".parent (id integer PRIMARY KEY);
+			CREATE TABLE "${target}".other (id integer PRIMARY KEY);
+			CREATE TABLE "${target}".child (
+				id integer PRIMARY KEY, parent_id integer, other_id integer,
+				CONSTRAINT old_fk FOREIGN KEY (parent_id) REFERENCES "${target}".parent
+			);
+		`);
+			const adapter = await createPgsqlAdapterForSchema(target);
+			const observed = createPgPhysicalModel({
+				mode: 'physical',
+				model: await adapter.introspect({ schema: target }),
+				schema: target,
+				fkAutoIndex: false,
+			});
+			const declaration = schema(
+				{
+					parent: { id: 'integer' },
+					other: { id: 'integer' },
+					child: {
+						id: 'integer',
+						parent_id: { type: 'integer', nullable: true },
+						other_id: { type: 'integer', nullable: true },
+					},
+				},
+				{
+					child: {
+						foreignKeys: [ref(table, { columns: [column], name, deferred })],
+					},
+				},
+			);
+			const desired = createPgPhysicalModel({
+				mode: 'logical',
+				model: declaration.model,
+				schema: target,
+				fkAutoIndex: false,
+			});
+			expect(() =>
+				generateMigrationSQL(
+					compareSchemata(desired, observed, {
+						ignoreUnmanagedExtensions: true,
+					}),
+					{ includeDestructive: false },
+				),
+			).toThrow(
+				`Named foreign key replacement is not supported on child: "${name}"`,
+			);
+		},
+	);
+
+	it('uses the ordinary source column for table-level FK nullability and uniqueness', async () => {
+		const target = await emptySchema();
+		const pool = await getTestPool();
+		const columns = {
+			parent: { id: 'integer' },
+			notes: { id: 'integer', parent_id: { type: 'integer', nullable: true } },
+			unique_notes: {
+				id: 'integer',
+				parent_id: { type: 'integer', unique: true },
+			},
+		} as const;
+		const declaration = schema(columns, {
+			notes: {
+				foreignKeys: [ref('parent', { columns: ['parent_id'], unique: true })],
+			},
+			unique_notes: {
+				foreignKeys: [ref('parent', { columns: ['parent_id'], unique: false })],
+			},
+		});
+		expect(declaration.model.getRelationsFrom('parent')).toMatchObject([
+			{ name: 'notes', type: 'hasMany', optionality: 'optional' },
+			{ name: 'unique_notes', type: 'hasOne', optionality: 'optional' },
+		]);
+		expect(declaration.model.getRelationsFrom('unique_notes')).toMatchObject([
+			{ name: 'parent', type: 'belongsTo', optionality: 'required' },
+		]);
+		for (const statement of generateDDL(
+			createPgPhysicalModel({
+				mode: 'logical',
+				model: declaration.model,
+				schema: target,
+			}),
+		))
+			await pool.query(statement);
+		await pool.query(
+			`INSERT INTO "${target}".notes (id, parent_id) VALUES (1, NULL)`,
+		);
+		const adapter = await createPgsqlAdapterForSchema(target);
+		const orm = createOrm({ schema: declaration, adapter }).withSchema(target);
+		expect(await orm.select('notes').include('parent').execute()).toEqual([
+			{ id: 1, parent_id: null, parent: null },
+		]);
+		for (const [table, nullable] of [
+			['notes', false],
+			['unique_notes', true],
+		] as const) {
+			expect(() =>
+				schema(columns, {
+					[table]: {
+						foreignKeys: [ref('parent', { columns: ['parent_id'], nullable })],
+					},
+				}),
+			).toThrow(
+				`Foreign key nullability contradicts source column '${table}.parent_id'.`,
+			);
+		}
 	});
 
 	it.each([
