@@ -199,6 +199,7 @@ export interface CompareSchemataOptions {
 	readonly skipExistingFkIndexCreates?: boolean;
 	readonly tolerateAdoptedLookups?: ReadonlySet<string>;
 	readonly withdrawnIndexNames?: ReadonlySet<string>;
+	readonly retiredLookupAuthorship?: ReadonlySet<string>;
 	readonly managedIndexNames?: ReadonlySet<string>;
 	/** Internal compatibility metadata; public physical-model comparison owns schema. */
 	readonly schema?: string;
@@ -593,6 +594,7 @@ export function compareSchemata(
 			options?.withdrawnIndexNames,
 			options?.managedIndexNames,
 			logicalSources.get(name),
+			options?.retiredLookupAuthorship,
 		);
 		if (supportsCheckConstraints) {
 			compareCheckConstraints(schemaTable, dbTable, changes);
@@ -633,7 +635,6 @@ export function compareSchemata(
 		const name = indexForChange(change)?.name;
 		return name === undefined || !partialAdditions.has(name);
 	});
-
 	// `destructive` is a compatibility projection for legacy renderers. It is
 	// deliberately not an authority input: generator orchestration classifies
 	// every mutation independently through its total classifier.
@@ -1604,6 +1605,7 @@ function compareIndexes(
 	withdrawn: ReadonlySet<string> | undefined,
 	managed: ReadonlySet<string> | undefined,
 	logical: TableIR | undefined,
+	retiredLookupAuthorship: ReadonlySet<string> | undefined,
 ): void {
 	const retained = new Set(
 		automatic.filter((item) => item.retained).map((item) => item.index.name),
@@ -1613,16 +1615,18 @@ function compareIndexes(
 			fk.columns.length === 1 ? fk.columns : [],
 		),
 	);
+	const liveFkColumns = new Set(
+		db.foreignKeys.flatMap((fk) => (fk.columns.length === 1 ? fk.columns : [])),
+	);
 	const logicalColumns = new Map(
-		schema.foreignKeys.flatMap((fk, ordinal) => {
-			const [column] = fk.columns;
-			const [authored] = logical?.foreignKeys[ordinal]?.columns ?? [];
-			return fk.columns.length === 1 &&
-				column !== undefined &&
-				authored !== undefined
-				? [[column, authored] as const]
-				: [];
-		}),
+		logical === undefined
+			? []
+			: schema.columns.flatMap((column, ordinal) => {
+					const authored = logical.columns[ordinal];
+					return authored === undefined
+						? []
+						: [[column.name, authored.name] as const];
+				}),
 	);
 	const automaticName = (column: string, name: string) =>
 		isPgAutomaticIndexName(schema.name, column, name) ||
@@ -1765,20 +1769,31 @@ function compareIndexes(
 			continue;
 		}
 		const name = idx.name;
-		const protectsAutomaticAddress =
-			column !== undefined &&
+		const matchesAutomaticLookup =
+			key !== undefined &&
 			name !== undefined &&
-			idx.columns[0] === column &&
-			automaticName(column, name) &&
+			(column === key || liveFkColumns.has(key)) &&
+			automaticName(key, name) &&
 			!withdrawn?.has(pgIndexAddressKey(schema.name, name)) &&
-			isPlainFkLookup(idx, column) &&
-			(!namespace || (fact?.table === schema.name && fact.automatic));
+			isPlainFkLookup(idx, key) &&
+			(!namespace ||
+				(fact?.table === schema.name &&
+					fact.automatic &&
+					fact.keyColumn === key));
+		// Keep the lookup when the non-destructive projection keeps its live FK.
+		const retiredAutomaticLookup =
+			matchesAutomaticLookup &&
+			liveFkColumns.has(key) &&
+			!fkColumns.has(key) &&
+			!retiredLookupAuthorship?.has(pgIndexAddressKey(schema.name, name));
 		pendingDrops.push({
 			index: idx,
 			replacementKey: indexReplacementKey(schema.name, idx),
-			protectsAutomaticAddress,
+			protectsAutomaticAddress: matchesAutomaticLookup && column === key,
+			retiredAutomaticLookup,
 			destructive:
 				column !== undefined ||
+				retiredAutomaticLookup ||
 				idx.unique === true ||
 				!isManagedIndex(schema.name, idx),
 			details: `Drop index ${idx.name === undefined ? `on (${formatIndexTargets(idx)})` : escapeDiagnosticText(idx.name)}`,
@@ -1850,6 +1865,9 @@ function compareIndexes(
 			details: drop.details,
 			meta: {
 				index: drop.index,
+				...(drop.retiredAutomaticLookup
+					? { retiredAutomaticLookup: { schema: drop.observed?.schema } }
+					: {}),
 				...(drop.lookupColumn === undefined
 					? {}
 					: {
@@ -1882,6 +1900,7 @@ interface PendingIndexDrop {
 	readonly lookupColumn?: string;
 	readonly observed?: PgIndexFact;
 	readonly protectsAutomaticAddress: boolean;
+	readonly retiredAutomaticLookup: boolean;
 	readonly index: IndexIR;
 	readonly replacementKey: string;
 	readonly destructive: boolean;
