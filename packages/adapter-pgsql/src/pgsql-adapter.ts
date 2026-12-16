@@ -5217,9 +5217,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		);
 
 		let streamError: unknown;
+		let fetching = false;
 		try {
 			// Fetch in batches
 			while (true) {
+				fetching = true;
 				const result = await this.executeConnectionStatement(
 					client,
 					`FETCH FORWARD ${chunkSize} FROM ${cursorName}`,
@@ -5228,6 +5230,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						...(allowedScopeToken !== undefined && { allowedScopeToken }),
 					},
 				);
+				fetching = false;
 
 				if (result.rows.length === 0) {
 					break;
@@ -5249,7 +5252,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			streamError = error;
 			throw error;
 		} finally {
+			// A failed FETCH can leave PostgreSQL requiring recovery before CLOSE.
+			// Row conversion happens after a successful FETCH, with the cursor still usable.
 			if (
+				fetching &&
 				streamError !== undefined &&
 				recoverBeforeCloseOnError !== undefined
 			) {

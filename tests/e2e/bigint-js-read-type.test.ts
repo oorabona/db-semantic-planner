@@ -11,6 +11,7 @@ import {
 	schema,
 } from '@dbsp/core';
 import { observeCompileCache } from '@dbsp/core/internal';
+import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createPgAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
 import {
@@ -318,6 +319,72 @@ describe('#310 bigint js read type e2e', () => {
 				.execute(),
 		).rejects.toThrow(RangeError);
 	});
+	it('commits writes before and after a caught stream conversion error (#1434)', async () => {
+		const pool = await getTestPool();
+		const orm = createOrm({
+			schema: bigintReadSchema,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const accounts = sql.ref(`${SCHEMA}.accounts`);
+		const selectAccounts = sql`
+			SELECT id, name FROM ${accounts}
+			WHERE id IN (${41}, ${42}) ORDER BY id
+		`;
+		await sql`
+			INSERT INTO ${accounts} (id, name)
+			VALUES (${41}, ${'initial'}), (${42}, ${'initial'})
+		`.execute(pool);
+
+		const verificationPool = new pg.Pool({ ...pool.options, max: 1 });
+		try {
+			await orm.transaction(async (tx) => {
+				await tx
+					.update('accounts')
+					.where(eq('id', 41))
+					.set({ name: 'before' })
+					.execute();
+
+				const rows = tx
+					.select('readings')
+					.columns(['id', 'safeMetric'])
+					.orderBy('id')
+					.stream({ chunkSize: 1 });
+				await expect(rows.next()).resolves.toEqual({
+					done: false,
+					value: { id: 1, safeMetric: 42 },
+				});
+				expect(await tx.raw('SELECT name FROM pg_cursors')).toHaveLength(1);
+				await expect(rows.next()).rejects.toThrow(RangeError);
+				expect(await tx.raw('SELECT name FROM pg_cursors')).toEqual([]);
+				await expect(rows.next()).resolves.toEqual({
+					done: true,
+					value: undefined,
+				});
+
+				await tx
+					.update('accounts')
+					.where(eq('id', 42))
+					.set({ name: 'after' })
+					.execute();
+
+				expect((await selectAccounts.execute(pool)).rows).toEqual([
+					{ id: 41, name: 'initial' },
+					{ id: 42, name: 'initial' },
+				]);
+			});
+
+			expect((await selectAccounts.execute(verificationPool)).rows).toEqual([
+				{ id: 41, name: 'before' },
+				{ id: 42, name: 'after' },
+			]);
+		} finally {
+			await verificationPool.end();
+			await sql`DELETE FROM ${accounts} WHERE id IN (${41}, ${42})`.execute(
+				pool,
+			);
+		}
+	});
+
 	it('keeps a bigint read type on an ordered, capped set operation (#271)', async () => {
 		const adapter = await getTestAdapter();
 		const orm = createOrm({ schema: bigintReadSchema, adapter }).withSchema(
