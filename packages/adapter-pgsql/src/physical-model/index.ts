@@ -194,8 +194,7 @@ export function resolvePgAutomaticIndexes(
 	for (const table of tables.values()) {
 		for (const index of table.indexes)
 			names.add(
-				index.name ??
-					truncateIdentifier(`idx_${table.name}_${index.columns.join('_')}`),
+				index.name ?? pgIndexName(table.name, index.columns, undefined),
 			);
 	}
 	for (const name of desired.sequences?.keys() ?? []) names.add(name);
@@ -471,25 +470,24 @@ export function createPgPhysicalModel(
 			const physicalColumns = index.columns.map(
 				(column) => columnNames.get(column) ?? name(column),
 			);
-			const logicalIndex = physical
-				? (index.name ?? `idx_${table.name}_${index.columns.join('_')}`)
-				: index.name;
+			const logicalIndex =
+				index.name ?? `idx_${table.name}_${index.columns.join('_')}`;
 			const named = index.name === undefined ? undefined : name(index.name);
 			const physicalIndex = physical
 				? pgIndexName(physicalTable, physicalColumns, named)
 				: named;
 			if (physicalIndex !== undefined) {
 				entries.push(
-					entry('index', tableSchema, table.name, logicalIndex!, physicalIndex),
-				);
-				claims.add(
-					'pg_class',
-					tableSchema,
-					undefined,
-					physicalIndex,
-					`declared index ${table.name}.${logicalIndex}`,
+					entry('index', tableSchema, table.name, logicalIndex, physicalIndex),
 				);
 			}
+			claims.add(
+				'pg_class',
+				tableSchema,
+				undefined,
+				physicalIndex ?? pgIndexName(physicalTable, physicalColumns, undefined),
+				`declared index ${table.name}.${logicalIndex}`,
+			);
 			return physicalizeIndex(
 				index,
 				physicalColumns,

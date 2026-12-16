@@ -303,6 +303,83 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			expect((await changes(declaration)).changes).toEqual([]);
 		});
 
+		const conflictingImplicitIndexModel = () =>
+			model([
+				table('customers', [column('id', 'integer')], { primaryKey: 'id' }),
+				table('order_items', [column('customer_id', 'integer')], {
+					indexes: [{ columns: ['customer_id'] }],
+				}),
+				table('order', [column('items_customer_id', 'integer')], {
+					foreignKeys: [
+						{
+							columns: ['items_customer_id'],
+							references: { table: 'customers', columns: ['id'] },
+						},
+					],
+				}),
+			]);
+
+		it('reserves an unnamed declaration across tables in both physical model modes', async () => {
+			const declaration = conflictingImplicitIndexModel();
+			const empty = createPgPhysicalModel({
+				mode: 'physical',
+				schema: SCHEMA,
+				model: model([]),
+			});
+			const expected = [
+				`CREATE INDEX "idx_order_items_customer_id" ON ${qualified('order_items')} ("customer_id");`,
+				`CREATE INDEX "idx_order_items_customer_id_fk" ON ${qualified('order')} ("items_customer_id");`,
+			];
+			for (const mode of ['logical', 'physical'] as const) {
+				const design = createPgPhysicalModel({
+					mode,
+					schema: SCHEMA,
+					model: declaration,
+				});
+				const up = generatePhysicalMigrationSQL(
+					comparePhysicalSchemata(design, empty),
+				);
+				expect(
+					up.filter((statement) => statement.startsWith('CREATE INDEX ')),
+				).toEqual(expected);
+				if (mode === 'physical') await execute(up);
+			}
+			expect(await indexOid('idx_order_items_customer_id')).not.toBeNull();
+			expect(await indexOid('idx_order_items_customer_id_fk')).not.toBeNull();
+		});
+
+		it('keeps the existing index name and OID when its definition matches', async () => {
+			const declaration = createPgPhysicalModel({
+				mode: 'physical',
+				schema: SCHEMA,
+				model: conflictingImplicitIndexModel(),
+			});
+			const declaredName = 'idx_order_items_customer_id';
+			const existingLookup = 'idx_order_items_customer_id_fk4';
+			await execute([
+				`CREATE TABLE ${qualified('customers')} (id integer PRIMARY KEY);`,
+				`CREATE TABLE ${qualified('order_items')} (customer_id integer NOT NULL);`,
+				`CREATE TABLE ${qualified('order')} (items_customer_id integer NOT NULL, CONSTRAINT fk_order_items_customer_id FOREIGN KEY (items_customer_id) REFERENCES ${qualified('customers')} (id));`,
+				`CREATE INDEX "${declaredName}" ON ${qualified('order_items')} (customer_id);`,
+				`CREATE INDEX "${existingLookup}" ON ${qualified('order')} (items_customer_id);`,
+			]);
+			const declaredOid = await indexOid(declaredName);
+			const lookupOid = await indexOid(existingLookup);
+			expect(declaredOid).not.toBeNull();
+			expect(lookupOid).not.toBeNull();
+			expect(
+				declaration.automaticIndexes.map(({ index }) => index.name),
+			).toEqual(['idx_order_items_customer_id_fk']);
+			const diff = await comparePhysicalDatabase(adapter, declaration, {
+				ignoreUnmanagedExtensions: true,
+			});
+			const up = generatePhysicalMigrationSQL(diff);
+			expect(up).toEqual([]);
+			await execute(up);
+			expect(await indexOid(declaredName)).toBe(declaredOid);
+			expect(await indexOid(existingLookup)).toBe(lookupOid);
+		});
+
 		it('reserves the backing sequence name in an ordinary raw migration', async () => {
 			const sequenceOwner = table(
 				'idx_parent',
