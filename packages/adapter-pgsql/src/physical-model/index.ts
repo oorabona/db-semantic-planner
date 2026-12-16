@@ -1060,62 +1060,70 @@ function createModel(
 	return Object.freeze(copied);
 }
 
-/** Map/Set objects cannot be frozen into immutability; expose mutation traps instead. */
+/** Expose only known collection reads; the mutable backing has no public receiver. */
 function readOnlyMap<K, V>(source: ReadonlyMap<K, V>): ReadonlyMap<K, V> {
 	const values = new Map(source);
 	let facade: ReadonlyMap<K, V>;
-	facade = Object.freeze(
-		new Proxy(values, {
-			get(target, property, receiver) {
-				if (property === 'set' || property === 'delete' || property === 'clear')
-					return () => {
-						throw new TypeError('PgPhysicalModel collections are read-only');
-					};
-				if (property === 'forEach')
-					return (
-						callback: (value: V, key: K, map: ReadonlyMap<K, V>) => void,
-						thisArg?: unknown,
-					) =>
-						target.forEach((value, key) => {
-							callback.call(thisArg, value, key, facade);
-						});
-				// Native collection methods need their internal slots. Object methods
-				// such as valueOf must keep the public receiver.
-				if (!Object.hasOwn(Map.prototype, property))
-					return Reflect.get(target, property, receiver);
-				const value = Reflect.get(target, property, target);
-				return typeof value === 'function' ? value.bind(target) : value;
-			},
-		}),
-	) as ReadonlyMap<K, V>;
+	facade = Object.freeze({
+		get size() {
+			return values.size;
+		},
+		get: (key: K) => values.get(key),
+		has: (key: K) => values.has(key),
+		keys: () => values.keys(),
+		values: () => values.values(),
+		entries: () => values.entries(),
+		[Symbol.iterator]: () => values[Symbol.iterator](),
+		forEach(
+			callback: (value: V, key: K, map: ReadonlyMap<K, V>) => void,
+			thisArg?: unknown,
+		) {
+			values.forEach((value, key) => {
+				callback.call(thisArg, value, key, facade);
+			});
+		},
+	});
 	return facade;
 }
 
 function readOnlySet<T>(source: ReadonlySet<T>): ReadonlySet<T> {
 	const values = new Set(source);
+	const setReadMethods = [
+		'union',
+		'intersection',
+		'difference',
+		'symmetricDifference',
+		'isSubsetOf',
+		'isSupersetOf',
+		'isDisjointFrom',
+	] as const;
 	let facade: ReadonlySet<T>;
-	facade = Object.freeze(
-		new Proxy(values, {
-			get(target, property, receiver) {
-				if (property === 'add' || property === 'delete' || property === 'clear')
-					return () => {
-						throw new TypeError('PgPhysicalModel collections are read-only');
-					};
-				if (property === 'forEach')
-					return (
-						callback: (value: T, key: T, set: ReadonlySet<T>) => void,
-						thisArg?: unknown,
-					) =>
-						target.forEach((value, key) => {
-							callback.call(thisArg, value, key, facade);
-						});
-				if (!Object.hasOwn(Set.prototype, property))
-					return Reflect.get(target, property, receiver);
-				const value = Reflect.get(target, property, target);
-				return typeof value === 'function' ? value.bind(target) : value;
-			},
-		}),
-	) as ReadonlySet<T>;
+	facade = Object.freeze({
+		get size() {
+			return values.size;
+		},
+		has: (value: T) => values.has(value),
+		keys: () => values.keys(),
+		values: () => values.values(),
+		entries: () => values.entries(),
+		[Symbol.iterator]: () => values[Symbol.iterator](),
+		...Object.fromEntries(
+			setReadMethods.flatMap((name) => {
+				const read = Reflect.get(values, name);
+				return typeof read === 'function'
+					? [[name, (...args: unknown[]) => Reflect.apply(read, values, args)]]
+					: [];
+			}),
+		),
+		forEach(
+			callback: (value: T, key: T, set: ReadonlySet<T>) => void,
+			thisArg?: unknown,
+		) {
+			values.forEach((value, key) => {
+				callback.call(thisArg, value, key, facade);
+			});
+		},
+	}) as ReadonlySet<T>;
 	return facade;
 }
 

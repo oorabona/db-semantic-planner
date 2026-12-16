@@ -1942,7 +1942,7 @@ async function assertPairedIndexesValid(input: {
 		// Converge cannot rebuild an index on an expression on an existing table (K1).
 		return expression
 			? `${situation}run REINDEX INDEX ${self} (it blocks writes to the table, and new queries can wait for it, while it runs), then call migratePg again; converge does not rebuild an index on an expression on an existing table`
-			: `${situation}run DROP INDEX ${self} (it takes ACCESS EXCLUSIVE on the table), then run migratePg again with program.existingTableIndexes set to 'build-in-transaction' when the declared index must be rebuilt`;
+			: `${situation}run DROP INDEX ${self} (it takes ACCESS EXCLUSIVE on the table), then run migratePg with mode: 'apply' and program.existingTableIndexes set to 'build-in-transaction' when the declared index must be rebuilt`;
 	});
 	throw refusal('unsupported-change', [], entries.join('; '));
 }

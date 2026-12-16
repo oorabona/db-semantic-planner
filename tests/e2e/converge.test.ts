@@ -326,7 +326,7 @@ function invalidIndexDetail(
 	tableName: string,
 	index: string,
 ): string {
-	return `converge refuses invalid index "${index}" on "${tableName}": it is not valid (indisvalid, indisready or indislive is false); when no CREATE INDEX, REINDEX or DROP INDEX CONCURRENTLY of it is in progress (pg_stat_progress_create_index shows builds and reindexes; a concurrent drop shows as a session waiting in pg_stat_activity, visible in full only to a role allowed to see other sessions, otherwise ask the operator who runs maintenance), fix what made its build fail (duplicate keys for a unique index), run DROP INDEX "${target}"."${index}" (it takes ACCESS EXCLUSIVE on the table), then run migratePg again with program.existingTableIndexes set to 'build-in-transaction' when the declared index must be rebuilt`;
+	return `converge refuses invalid index "${index}" on "${tableName}": it is not valid (indisvalid, indisready or indislive is false); when no CREATE INDEX, REINDEX or DROP INDEX CONCURRENTLY of it is in progress (pg_stat_progress_create_index shows builds and reindexes; a concurrent drop shows as a session waiting in pg_stat_activity, visible in full only to a role allowed to see other sessions, otherwise ask the operator who runs maintenance), fix what made its build fail (duplicate keys for a unique index), run DROP INDEX "${target}"."${index}" (it takes ACCESS EXCLUSIVE on the table), then run migratePg with mode: 'apply' and program.existingTableIndexes set to 'build-in-transaction' when the declared index must be rebuilt`;
 }
 
 /** A fresh schema for one index scenario; dropped with the suite. */
@@ -709,6 +709,7 @@ describe('PostgreSQL schema migration', () => {
 		const publicPackage = await import('@dbsp/adapter-pgsql');
 		const internalPackage = await import('@dbsp/adapter-pgsql/internal');
 		expect(publicPackage).not.toHaveProperty('convergePg');
+		expect(publicPackage).not.toHaveProperty('migratePgInternal');
 		expect(internalPackage).not.toHaveProperty('convergePg');
 		expect(publicPackage.PgMigrateRefusalError).toBe(
 			internalPackage.PgMigrateRefusalError,
@@ -1057,6 +1058,94 @@ describe('PostgreSQL schema migration', () => {
 			await dropSchema(target);
 		}
 	});
+
+	it.skipIf(
+		['getOrInsert', 'getOrInsertComputed'].some(
+			(name) => typeof Reflect.get(Map.prototype, name) !== 'function',
+		),
+	)(
+		'keeps no-drift when Node 26 Map insertions target an admitted model (#1487)',
+		async () => {
+			const pool = await getTestPool();
+			const target = `${schema}_migrate_native_map`;
+			await createSchema(target);
+			try {
+				const widget: TableIR = {
+					name: 'widget',
+					columns: [{ name: 'id', type: 'integer', nullable: false }],
+					primaryKey: 'id',
+					foreignKeys: [],
+					indexes: [],
+				};
+				const physical = () =>
+					createPgPhysicalModel({
+						mode: 'logical',
+						schema: target,
+						model: model([widget]),
+					});
+				await migratePg(
+					pool,
+					{ physical: physical() },
+					{ initialize: 'pristine' },
+				);
+				for (const name of ['getOrInsert', 'getOrInsertComputed'] as const) {
+					const admitted = physical();
+					let connected!: () => void;
+					let resume!: () => void;
+					const reachedConnection = new Promise<void>((resolve) => {
+						connected = resolve;
+					});
+					const continueConnection = new Promise<void>((resolve) => {
+						resume = resolve;
+					});
+					const delayed = {
+						connect: async () => {
+							connected();
+							await continueConnection;
+							return pool.connect();
+						},
+					} as unknown as pg.Pool;
+					const check = migratePg(
+						delayed,
+						{ physical: admitted },
+						{ mode: 'check' },
+					);
+					let exposed: unknown;
+					let prototypeError: unknown;
+					try {
+						await reachedConnection;
+						const view = admitted.model.tables;
+						const native = Reflect.get(Map.prototype, name) as (
+							...args: unknown[]
+						) => unknown;
+						const args =
+							name === 'getOrInsert'
+								? ['intruder', { ...widget, name: 'intruder' }]
+								: ['intruder', () => ({ ...widget, name: 'intruder' })];
+						exposed = Reflect.get(view, name);
+						try {
+							if (typeof exposed === 'function')
+								Reflect.apply(exposed, view, args);
+						} catch {
+							// The facade may refuse a method even if a future runtime supplies it.
+						}
+						try {
+							Reflect.apply(native, view, args);
+						} catch (error) {
+							prototypeError = error;
+						}
+					} finally {
+						resume();
+					}
+					await expect(check).resolves.toEqual({ kind: 'no-drift' });
+					expect(exposed).toBeUndefined();
+					expect(prototypeError).toBeInstanceOf(TypeError);
+				}
+			} finally {
+				await dropSchema(target);
+			}
+		},
+	);
 
 	describe('opted-in column removal', () => {
 		const physical = (tables: readonly TableIR[], target = schema) =>
@@ -6994,105 +7083,125 @@ describe('PostgreSQL schema migration', () => {
 		await expect(managed(index)).resolves.toBe(true);
 	});
 
-	it('requires reconciliation of a seeded predecessor claim before convergence', async () => {
-		const pool = await getTestPool();
-		const databaseId = await database();
-		const runId = `converge-predecessor-${randomUUID()}`;
-		const claimId = `${runId}:claim`;
-		const plannedClaimKey = 'converge-predecessor:0';
-		const openAddress = address(
-			databaseId,
-			'table',
-			'predecessor_gate_fixture',
-		);
-		const plan = {
-			observations: [],
-			claims: [],
-			assumptions: [],
-			preconditions: [],
-			segments: [],
-			steps: [
-				{
+	it.each([1, 2])(
+		'requires reconciliation of %i seeded predecessor claims before convergence',
+		async (count) => {
+			const pool = await getTestPool();
+			const databaseId = await database();
+			const runIds = Array.from(
+				{ length: count },
+				(_, ordinal) =>
+					`converge-predecessor-${count}-${ordinal}-${randomUUID()}`,
+			);
+			for (const [ordinal, runId] of runIds.entries()) {
+				const claimId = `${runId}:claim`;
+				const plannedClaimKey = 'converge-predecessor:0';
+				const openAddress = address(
+					databaseId,
+					'table',
+					`predecessor_gate_fixture_${count}_${ordinal}`,
+				);
+				const plan = {
+					observations: [],
+					claims: [],
+					assumptions: [],
+					preconditions: [],
+					segments: [],
+					steps: [
+						{
+							address: openAddress,
+							plannedClaimKeys: [plannedClaimKey],
+						},
+					],
+					postconditions: [],
+				} as unknown as ProvenPlanShape;
+				const run: TransitionRunMetadata = {
+					runId,
+					planDigest: transitionPlanDigest(plan),
+					targetContextDigest: 'converge-predecessor-e2e',
+					databaseId,
+					coreVersion: 'converge-predecessor-e2e',
+					startedAt: new Date().toISOString(),
+					replayability: 'replayable',
+				};
+				const operation: PhysicalOperation = {
+					ref: 'postgresql:converge-predecessor-e2e',
+					operationKind: {
+						artifact: { id: semanticArtifactId('dbsp.e2e'), version: '1' },
+						name: 'ConvergePredecessorE2e',
+					},
+					payload: {},
+				};
+				const reservation: LedgerReservationRow = {
 					address: openAddress,
-					plannedClaimKeys: [plannedClaimKey],
-				},
-			],
-			postconditions: [],
-		} as unknown as ProvenPlanShape;
-		const run: TransitionRunMetadata = {
-			runId,
-			planDigest: transitionPlanDigest(plan),
-			targetContextDigest: 'converge-predecessor-e2e',
-			databaseId,
-			coreVersion: 'converge-predecessor-e2e',
-			startedAt: new Date().toISOString(),
-			replayability: 'replayable',
-		};
-		const operation: PhysicalOperation = {
-			ref: 'postgresql:converge-predecessor-e2e',
-			operationKind: {
-				artifact: { id: semanticArtifactId('dbsp.e2e'), version: '1' },
-				name: 'ConvergePredecessorE2e',
-			},
-			payload: {},
-		};
-		const reservation: LedgerReservationRow = {
-			address: openAddress,
-			claimKind: 'intent',
-			executionId: runId,
-			rootClaimId: claimId,
-			homeLedger: { scope: 'schema', schema },
-		};
+					claimKind: 'intent',
+					executionId: runId,
+					rootClaimId: claimId,
+					homeLedger: { scope: 'schema', schema },
+				};
 
-		await createPgTransitionRunPersister(pool).persist(run, plan);
-		await appendIntentJournal(pool, {
-			runId,
-			run,
-			stepId: plannedClaimKey,
-			operation,
-			recordedAt: new Date().toISOString(),
-		});
-		await appendPgLedgerClaim(
-			pool,
-			{ scope: 'schema', schema },
-			{
-				eventId: claimId,
-				eventKind: 'intent',
-				address: openAddress,
-				executionId: runId,
-				rootClaimId: claimId,
-				plannedClaimKey,
-			},
-			[reservation],
-		);
-
-		const physical = createPgPhysicalModel({
-			mode: 'logical',
-			model: model([]),
-			schema,
-		});
-		await expect(
-			withPgTransitionRunLock(pool, runId, async () => {
-				await expect(migratePg(pool, { physical })).rejects.toMatchObject({
-					refusal: 'busy',
-					busyRunIds: [runId],
-					detail: `converge found live ledger reservations; run ${runId} is still executing; retry the same migration after it finishes`,
+				await createPgTransitionRunPersister(pool).persist(run, plan);
+				await appendIntentJournal(pool, {
+					runId,
+					run,
+					stepId: plannedClaimKey,
+					operation,
+					recordedAt: new Date().toISOString(),
 				});
-			}),
-		).resolves.toMatchObject({ kind: 'acquired' });
-		await expect(migratePg(pool, { physical })).rejects.toMatchObject({
-			refusal: 'recovery-required',
-			runIds: [runId],
-		});
-		await expect(reconcilePgTransitionRun(pool, runId)).resolves.toMatchObject({
-			kind: 'completed',
-			runId,
-		});
-		await expect(migratePg(pool, { physical })).resolves.toEqual({
-			kind: 'no-drift',
-			applied: [],
-		});
-	});
+				await appendPgLedgerClaim(
+					pool,
+					{ scope: 'schema', schema },
+					{
+						eventId: claimId,
+						eventKind: 'intent',
+						address: openAddress,
+						executionId: runId,
+						rootClaimId: claimId,
+						plannedClaimKey,
+					},
+					[reservation],
+				);
+			}
+
+			const physical = createPgPhysicalModel({
+				mode: 'logical',
+				model: model([]),
+				schema,
+			});
+			const checkWithLocks = async (ordinal: number): Promise<void> => {
+				if (ordinal === runIds.length) {
+					const listed = runIds.map((id) => `run ${id}`).join(', ');
+					await expect(migratePg(pool, { physical })).rejects.toMatchObject({
+						refusal: 'busy',
+						busyRunIds: runIds,
+						detail: `converge found live ledger reservations; ${listed} ${count === 1 ? 'is' : 'are'} still executing; retry the same migration after ${count === 1 ? 'it finishes' : 'they finish'}`,
+					});
+					return;
+				}
+				await expect(
+					withPgTransitionRunLock(pool, runIds[ordinal]!, () =>
+						checkWithLocks(ordinal + 1),
+					),
+				).resolves.toMatchObject({ kind: 'acquired' });
+			};
+			await checkWithLocks(0);
+			await expect(migratePg(pool, { physical })).rejects.toMatchObject({
+				refusal: 'recovery-required',
+				runIds,
+			});
+			for (const runId of runIds)
+				await expect(
+					reconcilePgTransitionRun(pool, runId),
+				).resolves.toMatchObject({
+					kind: 'completed',
+					runId,
+				});
+			await expect(migratePg(pool, { physical })).resolves.toEqual({
+				kind: 'no-drift',
+				applied: [],
+			});
+		},
+	);
 
 	it('creates a domain column after validating the ledger on the step session', async () => {
 		const dedicatedPool = new pg.Pool({
@@ -8962,24 +9071,22 @@ describe('PostgreSQL schema migration', () => {
 								: 'idx_children_parent_id_fk1',
 					})),
 				);
-				await expect(
-					migratePg(
-						pool,
-						{ physical: { ...withOldCarrier } },
-						{ mode: 'check' },
-					),
-				).rejects.toMatchObject({
-					refusal: 'unmanaged-object',
-					changes: [
-						{
-							kind: 'drop_index',
-							table: 'children',
-							index: 'idx_children_parent_id',
-						},
-					],
-					detail:
-						'converge refuses drop_index idx_children_parent_id on children: dbsp does not manage it',
-				});
+				for (const snapshot of [withOldCarrier, { ...withOldCarrier }]) {
+					await expect(
+						migratePg(pool, { physical: snapshot }, { mode: 'check' }),
+					).rejects.toMatchObject({
+						refusal: 'unmanaged-object',
+						changes: [
+							{
+								kind: 'drop_index',
+								table: 'children',
+								index: 'idx_children_parent_id',
+							},
+						],
+						detail:
+							'converge refuses drop_index idx_children_parent_id on children: dbsp does not manage it',
+					});
+				}
 				const {
 					mode,
 					schema: rebuiltSchema,
@@ -15102,12 +15209,19 @@ describe('PostgreSQL schema migration', () => {
 			(result as { readonly steps: readonly PlannedStep[] }).steps;
 
 		it('I1 / no option: refuses an index on an existing table and adds nothing', async () => {
-			const target = await managedTables([parentTable()]);
+			const retainedIndex = {
+				name: 'parent_retained_index',
+				columns: ['id'],
+			};
+			const target = await managedTables([parentTable([retainedIndex])]);
 			const pool = await getTestPool();
+			const retainedOid = await liveIndexOid(target, retainedIndex.name);
+			expect(retainedOid).not.toBeNull();
 			await pool.query(`INSERT INTO "${target}".parent VALUES (1, 'a')`);
 			const desired = model([
 				{
 					...parentTable([
+						retainedIndex,
 						{
 							name: 'parent_code_index',
 							columns: ['code'],
@@ -15131,6 +15245,9 @@ describe('PostgreSQL schema migration', () => {
 				await expect(
 					liveIndexOid(target, 'parent_code_index'),
 				).resolves.toBeNull();
+				await expect(liveIndexOid(target, retainedIndex.name)).resolves.toBe(
+					retainedOid,
+				);
 			}
 			expect(
 				(
@@ -16821,7 +16938,7 @@ describe('PostgreSQL schema migration', () => {
 			).rejects.toMatchObject({ refusal: 'adoption-refused' });
 		});
 
-		it('B7 / repair: the stated DROP INDEX then a converge with the option converges again', async () => {
+		it('B7 / repair: the stated DROP INDEX then an apply with the option converges again', async () => {
 			const tables = [
 				parentTable([{ name: 'parent_code_index', columns: ['code'] }]),
 			];
@@ -16845,10 +16962,20 @@ describe('PostgreSQL schema migration', () => {
 			expect(statement).toBe(`DROP INDEX "${target}"."parent_code_index"`);
 			await pool.query(statement!);
 			await expect(
-				migratePg(pool, {
-					physical,
-					existingTableIndexes: 'build-in-transaction',
-				}),
+				migratePg(pool, { physical }, { mode: 'check' }),
+			).rejects.toMatchObject({
+				refusal: 'unsupported-change',
+				detail: 'converge refuses change create_index',
+			});
+			await expect(
+				migratePg(
+					pool,
+					{
+						physical,
+						existingTableIndexes: 'build-in-transaction',
+					},
+					{ mode: 'apply' },
+				),
 			).resolves.toEqual({ kind: 'applied', applied: ['create_index'] });
 			const after = await liveIndexOid(target, 'parent_code_index');
 			expect(after).not.toBe(before);
@@ -17292,7 +17419,7 @@ describe('PostgreSQL schema migration', () => {
 					migratePgInternal(pool, declared, { schema: target, mode: 'check' }),
 				).rejects.toMatchObject({
 					refusal: 'unsupported-change',
-					detail: `${invalidIndexDetail(target, 'parent', 'idx_other')}; converge refuses invalid index "ix""quoted" on "parent": it is not valid (indisvalid, indisready or indislive is false); when no CREATE INDEX, REINDEX or DROP INDEX CONCURRENTLY of it is in progress (pg_stat_progress_create_index shows builds and reindexes; a concurrent drop shows as a session waiting in pg_stat_activity, visible in full only to a role allowed to see other sessions, otherwise ask the operator who runs maintenance), fix what made its build fail (duplicate keys for a unique index), run DROP INDEX "${target}"."ix""quoted" (it takes ACCESS EXCLUSIVE on the table), then run migratePg again with program.existingTableIndexes set to 'build-in-transaction' when the declared index must be rebuilt`,
+					detail: `${invalidIndexDetail(target, 'parent', 'idx_other')}; converge refuses invalid index "ix""quoted" on "parent": it is not valid (indisvalid, indisready or indislive is false); when no CREATE INDEX, REINDEX or DROP INDEX CONCURRENTLY of it is in progress (pg_stat_progress_create_index shows builds and reindexes; a concurrent drop shows as a session waiting in pg_stat_activity, visible in full only to a role allowed to see other sessions, otherwise ask the operator who runs maintenance), fix what made its build fail (duplicate keys for a unique index), run DROP INDEX "${target}"."ix""quoted" (it takes ACCESS EXCLUSIVE on the table), then run migratePg with mode: 'apply' and program.existingTableIndexes set to 'build-in-transaction' when the declared index must be rebuilt`,
 				});
 				expect(
 					log.filter(

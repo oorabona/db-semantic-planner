@@ -185,6 +185,7 @@ describe('public migratePg', () => {
 		const retargeted = physicalWithUsers('another_schema');
 		for (const physical of [
 			{ mode, schema, fkAutoIndex, automaticIndexes, model, inventory, claims },
+			Object.create(original),
 			{ ...original, schema: retargeted.schema },
 			{ ...original, model: retargeted.model },
 			{ ...original, inventory: retargeted.inventory },
@@ -286,6 +287,12 @@ describe('public migratePg', () => {
 				}),
 				'"hidden"',
 			],
+			[
+				Object.defineProperty({ mode: 'check' }, Symbol('hidden'), {
+					value: undefined,
+				}),
+				'"Symbol(hidden)"',
+			],
 			[{ [Symbol('tag')]: true }, '"Symbol(tag)"'],
 			[{ schema: 'a', dbCasing: 'preserve' }, '"schema" and 1 more unknown'],
 			[{ 'bad\nkey"': true }, '"bad\\nkey\\""'],
@@ -335,6 +342,18 @@ describe('public migratePg', () => {
 			}),
 			undefined,
 			`migration refuses unknown program key "hidden"${tail}`,
+		);
+		await expectInvalidOptionsBeforeConnection(
+			poolThatMustNotConnect(),
+			Object.defineProperty(
+				{ physical: physicalWithUsers() },
+				Symbol('hidden'),
+				{
+					value: undefined,
+				},
+			),
+			undefined,
+			`migration refuses unknown program key "Symbol(hidden)"${tail}`,
 		);
 	});
 
@@ -387,6 +406,67 @@ describe('public migratePg', () => {
 		expect(mode).toHaveBeenCalledTimes(1);
 	});
 
+	it('reads each admitted program and run option once before acquiring a client', async () => {
+		const physical = vi.fn(() => physicalWithUsers());
+		const externalIndexes = vi.fn(() => []);
+		const existingTableIndexes = vi.fn(() => 'refuse' as const);
+		const requireAdoptionController = vi.fn(() => true as const);
+		const steps = vi.fn(() => []);
+		const mode = vi.fn(() => 'check' as const);
+		const initialize = vi.fn(() => 'never' as const);
+		const allowDropColumns = vi.fn(() => []);
+		const allowEventTriggers = vi.fn(() => []);
+		const program: PgMigrateProgram = {
+			get physical() {
+				return physical();
+			},
+			get externalIndexes() {
+				return externalIndexes();
+			},
+			get existingTableIndexes() {
+				return existingTableIndexes();
+			},
+			get requireAdoptionController() {
+				return requireAdoptionController();
+			},
+			get steps() {
+				return steps();
+			},
+		};
+		const options: MigratePgOptions = {
+			get mode() {
+				return mode();
+			},
+			get initialize() {
+				return initialize();
+			},
+			get allowDropColumns() {
+				return allowDropColumns();
+			},
+			get allowEventTriggers() {
+				return allowEventTriggers();
+			},
+		};
+		const error = new Error('test pool reached');
+		const connect = vi.fn().mockRejectedValue(error);
+		await expect(
+			migratePg({ connect } as unknown as Pool, program, options),
+		).rejects.toBe(error);
+		expect(connect).toHaveBeenCalledOnce();
+		for (const getter of [
+			physical,
+			externalIndexes,
+			existingTableIndexes,
+			requireAdoptionController,
+			steps,
+			mode,
+			initialize,
+			allowDropColumns,
+			allowEventTriggers,
+		])
+			expect(getter).toHaveBeenCalledOnce();
+	});
+
 	it('rejects options and program with the wrong argument shape', async () => {
 		const physical = physicalWithUsers();
 		for (const input of [null, 42, [], () => undefined]) {
@@ -400,6 +480,10 @@ describe('public migratePg', () => {
 				input,
 			);
 		}
+		await expectInvalidOptionsBeforeConnection(
+			poolThatMustNotConnect(),
+			Object.assign([], { physical }),
+		);
 		await expectInvalidOptionsBeforeConnection(
 			poolThatMustNotConnect(),
 			physical,
@@ -522,10 +606,23 @@ describe('public migratePg', () => {
 			{ ...step, owns: invalidOwner },
 			Object.assign(Object.create({ owns: invalidOwner }), step),
 		]) {
-			await expectInvalidOptionsBeforeConnection(poolThatMustNotConnect(), {
-				physical: physicalWithUsers(),
-				steps: [invalid],
-			});
+			await expectInvalidOptionsBeforeConnection(
+				poolThatMustNotConnect(),
+				{ physical: physicalWithUsers(), steps: [invalid] },
+				undefined,
+				'converge assert owns.checks must be an array',
+			);
+		}
+		for (const invalid of [
+			{ ...step, owns: undefined },
+			Object.assign(Object.create({ owns: undefined }), step),
+		]) {
+			await expectInvalidOptionsBeforeConnection(
+				poolThatMustNotConnect(),
+				{ physical: physicalWithUsers(), steps: [invalid] },
+				undefined,
+				'converge assert owns must be a plain object',
+			);
 		}
 		const onceWithOwner = Object.assign(
 			Object.create({
@@ -540,5 +637,18 @@ describe('public migratePg', () => {
 			undefined,
 			'converge once steps cannot declare owns',
 		);
+		for (const once of [
+			{ ...onceWithOwner, owns: undefined },
+			Object.assign(Object.create({ owns: undefined }), {
+				...onceWithOwner,
+			}),
+		]) {
+			await expectInvalidOptionsBeforeConnection(
+				poolThatMustNotConnect(),
+				{ physical: physicalWithUsers(), steps: [once] },
+				undefined,
+				'converge once steps cannot declare owns',
+			);
+		}
 	});
 });

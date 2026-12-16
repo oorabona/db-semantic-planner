@@ -51,6 +51,22 @@ export type RemovedPublicConvergePgOptions = import('@dbsp/adapter-pgsql').Conve
 // @ts-expect-error The old public check options were replaced by MigratePgOptions.
 export type RemovedPublicConvergePgCheckOptions = import('@dbsp/adapter-pgsql').ConvergePgCheckOptions;
 
+// @ts-expect-error raw migration entry is only published through /internal
+import { migratePgInternal as publicMigratePgInternal } from '@dbsp/adapter-pgsql';
+
+void publicMigratePgInternal;
+
+function verifyReadonlyArguments(
+	program: PgMigrateProgram,
+	options: MigratePgOptions,
+) {
+	// @ts-expect-error an admitted program cannot be retargeted through its published type
+	program.physical = { ...program.physical };
+	// @ts-expect-error an admitted mode cannot be changed through its published type
+	options.mode = 'apply';
+}
+void verifyReadonlyArguments;
+
 function runInternalMigration(
 	pool: Parameters<typeof migratePgInternal>[0],
 	model: PgMigrateProgram['physical']['model'],
