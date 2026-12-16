@@ -1641,8 +1641,7 @@ function compareIndexes(
 	);
 	const exactMatches = new Map<IndexIR, IndexIR>();
 	for (const index of schema.indexes) {
-		if (index.name === undefined) continue;
-		const live = liveByName.get(index.name);
+		const live = liveByName.get(indexReplacementKey(schema.name, index));
 		if (
 			live &&
 			!live.matched &&

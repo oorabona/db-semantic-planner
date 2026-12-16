@@ -205,6 +205,48 @@ describe('#797 schema-diff fixed points (real PG)', () => {
 			expect(comparePhysicalSchemata(physical, rehydrated).changes).toEqual([]);
 		});
 
+		it('keeps PostgreSQL observations of a missing lookup free of index requirements', async () => {
+			await execute(generatePhysicalDDL(desired(childrenWithFk, false)));
+			const observed = await adapter.introspect({ schema: SCHEMA });
+			const snapshot = createPgPhysicalModel({
+				mode: 'physical',
+				schema: SCHEMA,
+				model: observed,
+			});
+			expect(snapshot.model.getTable('children')?.foreignKeys).toHaveLength(1);
+			expect(await indexOid(lookupName)).toBeNull();
+			expect(comparePhysicalSchemata(snapshot, snapshot).changes).toEqual([]);
+			expect(
+				generatePhysicalMigrationSQL(
+					comparePhysicalSchemata(desired(childrenWithFk), snapshot),
+				),
+			).toEqual([
+				`CREATE INDEX "${lookupName}" ON ${qualified('children')} ("parent_id");`,
+			]);
+		});
+
+		it('keeps the canonical index OID for an unnamed raw declaration', async () => {
+			await execute([
+				...generatePhysicalDDL(desired(childrenWithFk, false)),
+				`CREATE INDEX "aaa_full" ON ${qualified('children')} ("parent_id");`,
+				`CREATE INDEX "${lookupName}" ON ${qualified('children')} ("parent_id");`,
+			]);
+			const canonical = await indexOid(lookupName);
+			expect(canonical).not.toBeNull();
+			expect(await indexOid('aaa_full')).not.toBeNull();
+
+			const declaration = model([
+				parents,
+				{ ...childrenWithFk, indexes: [{ columns: ['parent_id'] }] },
+			]);
+			const up = generateMigrationSQL(await changes(declaration));
+			expect(up).toEqual([`DROP INDEX IF EXISTS ${qualified('aaa_full')};`]);
+			await execute(up);
+			expect(await indexOid(lookupName)).toBe(canonical);
+			expect(await indexOid('aaa_full')).toBeNull();
+			expect((await changes(declaration)).changes).toEqual([]);
+		});
+
 		it('reserves the backing sequence name in an ordinary raw migration', async () => {
 			const sequenceOwner = table(
 				'idx_parent',

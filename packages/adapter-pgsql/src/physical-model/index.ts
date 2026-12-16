@@ -150,6 +150,7 @@ export function resolvePgAutomaticIndexes(
 		physical?.[physicalIndexInputs] ?? physical?.model.tables ?? desired.tables;
 	if (
 		physical?.fkAutoIndex === false ||
+		observedPgIndexes(physical?.model ?? desired) !== undefined ||
 		![...tables.values()].some((table) =>
 			table.foreignKeys.some((key) => key.columns.length === 1),
 		)
