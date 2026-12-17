@@ -1,6 +1,7 @@
 import { createPgAdapter } from '@dbsp/adapter-pgsql';
 import {
 	and,
+	batchValues,
 	caseWhen,
 	createHookManager,
 	createOrm,
@@ -108,6 +109,74 @@ async function makeOrm() {
 }
 
 describe('default filters on physical read scans', () => {
+	it('does not apply the homonymous table filter to a batch root (#1192)', async () => {
+		const filtered = schema(
+			{ users: { id: 'integer', score: 'integer' } },
+			undefined,
+			{ defaultFilters: { users: eq('score', 5) } },
+		);
+		const orm = createOrm({
+			schema: filtered,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA_5C);
+		const source = batchValues(
+			[[21], [9]],
+			['id', 'score'],
+			['integer', 'integer'],
+			{ alias: 'users' },
+		);
+		const read = orm.from(source).columns(['id']);
+
+		expect.soft(await read.all()).toEqual([{ id: 21 }]);
+		expect(read.dump()).toMatchObject({
+			sql: 'SELECT users.id FROM (SELECT pg_catalog.unnest(CAST($1 AS integer[])) AS id, pg_catalog.unnest(CAST($2 AS integer[])) AS score) AS users',
+			params: [[21], [9]],
+		});
+	});
+
+	it('applies the destination table filter after a hook redirects the read (#1277)', async () => {
+		const filtered = schema(
+			{
+				users: { id: 'integer', score: 'integer' },
+				posts: { id: 'integer', score: 'integer' },
+			},
+			undefined,
+			{ defaultFilters: { users: eq('score', 5), posts: eq('score', 2) } },
+		);
+		const seenSources: string[] = [];
+		const executions: {
+			sql: string | undefined;
+			params: readonly unknown[] | undefined;
+		}[] = [];
+		const orm = createOrm({
+			schema: filtered,
+			adapter: await getTestAdapter(),
+			hooks: createHookManager()
+				.beforeQuery((ctx) => {
+					seenSources.push(ctx.intent.from);
+					return { ...ctx, intent: { ...ctx.intent, from: 'posts' } };
+				})
+				.afterQuery((ctx, rows) => {
+					executions.push({ sql: ctx.sql, params: ctx.parameters });
+					return rows;
+				}),
+		}).withSchema(SCHEMA_5C);
+		const rows = await orm
+			.select('users')
+			.columns(['id'])
+			.where(eq('id', 11))
+			.all();
+
+		expect(seenSources).toEqual(['users']);
+		expect.soft(rows).toEqual([{ id: 11 }]);
+		expect(executions).toEqual([
+			{
+				sql: 'SELECT posts.id FROM having_case_filter_roots_e2e.posts WHERE posts.score = $1 AND posts.id = $2',
+				params: [2, 11],
+			},
+		]);
+	});
+
 	it('keeps an authored occurrence of a volatile default in a nested SELECT (#1479)', async () => {
 		const client = await (await getTestPool()).connect();
 		try {
