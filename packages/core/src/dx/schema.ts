@@ -50,6 +50,7 @@ import { isWhereIntent } from './object-filter.js';
 import type {
 	DecimalColumnReadType,
 	InferRefReadTypeFromSchema,
+	InferRefSqlTypeFromSchema,
 	InferTables,
 } from './schema-tables-types.js';
 import { createTablesProxy } from './table-ref-factory.js';
@@ -651,22 +652,17 @@ type InferColumnInput<C extends ColumnDef> =
 				| (IsNullable<C> extends true ? null : never)
 		: InferColumn<C>;
 
-type InferRefColumnInput<R extends RefDefinition> = R extends {
-	readonly options: { readonly type: 'decimal' };
-}
-	?
-			| number
-			| string
-			| (R extends { readonly options: { readonly nullable: true } }
-					? null
-					: never)
-	: InferRefColumn<R>;
+type InferRefColumnInput<S extends SchemaDefinition, R extends RefDefinition> =
+	| InferRefReadTypeFromSchema<S, R>
+	| (InferRefSqlTypeFromSchema<S, R> extends number | bigint
+			? InferRefSqlTypeFromSchema<S, R>
+			: never);
 
 /** Values accepted for writes and predicates; exact numeric reads remain strings. */
 export type InferDBInput<S extends SchemaDefinition> = {
 	[TableName in keyof S]: {
 		[K in keyof S[TableName]]: S[TableName][K] extends RefDefinition
-			? InferRefColumnInput<S[TableName][K]>
+			? InferRefColumnInput<S, S[TableName][K]>
 			: S[TableName][K] extends ColumnDef
 				? InferColumnInput<S[TableName][K]>
 				: unknown;
@@ -1884,6 +1880,7 @@ function validateColumnJsReadType(
 	const storageName = dbType
 		?.trim()
 		.replace(/\s+/g, ' ')
+		.replace(/\s*\.\s*/g, '.')
 		.replace(/"([a-z][a-z0-9_]*)"/g, (quoted, name: string) =>
 			quotedNativeNames.has(name) ? name : quoted,
 		);

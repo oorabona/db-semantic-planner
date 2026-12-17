@@ -231,9 +231,13 @@ type RowToColumnRefs<TTable extends string, TRow, TInputRow> = {
 		K,
 		TRow[K],
 		K extends keyof TInputRow
-			? number extends TInputRow[K]
-				? number
-				: TRow[K]
+			? unknown extends TInputRow[K]
+				? TRow[K]
+				: number extends TInputRow[K]
+					? number
+					: bigint extends TInputRow[K]
+						? bigint
+						: TRow[K]
 			: TRow[K]
 	>;
 };

@@ -21,7 +21,11 @@ function decimalRational(
 ): Rational | undefined {
 	const match = DECIMAL_TEXT.exec(value);
 	if (match === null) return undefined;
-	const fraction = (match[3] ?? '').replace(/0+$/, '');
+	const rawFraction = match[3] ?? '';
+	let fractionEnd = rawFraction.length;
+	while (fractionEnd > 0 && rawFraction.charCodeAt(fractionEnd - 1) === 48)
+		fractionEnd--;
+	const fraction = rawFraction.slice(0, fractionEnd);
 	const exponent = Number(match[4] ?? '0') - fraction.length;
 	if (!Number.isSafeInteger(exponent) || exponent < -16383 || exponent > 131071)
 		throw decimalConversionError(

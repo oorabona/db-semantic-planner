@@ -102,6 +102,10 @@ describe('bigint js schema validation', () => {
 					type: 'decimal',
 					dbType: '"pg_catalog"."numeric"(12,4)',
 				},
+				spacedNumeric: {
+					type: 'decimal',
+					dbType: 'pg_catalog . numeric(12,4)',
+				},
 				spacedFloat: { type: 'decimal', dbType: 'double  precision' },
 				optionalStorage,
 				widened: { type: 'decimal', dbType: physicalType },
@@ -118,6 +122,7 @@ describe('bigint js schema validation', () => {
 		expectTypeOf<Row['qualifiedFloat']>().toEqualTypeOf<number>();
 		expectTypeOf<Row['domain']>().toEqualTypeOf<string | number>();
 		expectTypeOf<Row['quotedNumeric']>().toEqualTypeOf<string>();
+		expectTypeOf<Row['spacedNumeric']>().toEqualTypeOf<string>();
 		expectTypeOf<Row['spacedFloat']>().toEqualTypeOf<number>();
 		expectTypeOf<Row['optionalStorage']>().toEqualTypeOf<string | number>();
 		expectTypeOf<Row['widened']>().toEqualTypeOf<string | number>();
@@ -141,6 +146,9 @@ describe('bigint js schema validation', () => {
 		>();
 		expectTypeOf<
 			typeof definition.tables.amounts.quotedNumeric._type
+		>().toEqualTypeOf<string>();
+		expectTypeOf<
+			typeof definition.tables.amounts.spacedNumeric._type
 		>().toEqualTypeOf<string>();
 		expectTypeOf<
 			typeof definition.tables.amounts.spacedFloat._type
@@ -188,6 +196,24 @@ describe('bigint js schema validation', () => {
 		avg(legacyRef);
 		// @ts-expect-error An ordinary text field does not accept a numeric value.
 		orm.select('amounts').where({ status: 42 });
+		const referenced = schema({
+			targets: { amount: { type: 'decimal', unique: true } },
+			pointers: {
+				amountId: ref('targets', { references: ['amount'], js: 'string' }),
+			},
+		});
+		const refOrm = createOrm({
+			schema: referenced,
+			adapter: createMockAdapter(),
+		});
+		expectTypeOf<
+			typeof refOrm.tables.pointers.amountId._type
+		>().toEqualTypeOf<string>();
+		expectTypeOf<
+			typeof refOrm.tables.pointers.amountId._sqlType
+		>().toEqualTypeOf<number>();
+		// @ts-expect-error A decimal reference remains numeric in SQL despite its string read mode.
+		like(refOrm.tables.pointers.amountId, '1%');
 	});
 
 	it('rejects decimal bigint mode and floating-storage read modes (#351)', () => {
@@ -217,6 +243,17 @@ describe('bigint js schema validation', () => {
 				}),
 			).toThrow(/scalar exact storage/);
 		}
+		expect(() =>
+			schema({
+				amounts: {
+					amount: {
+						type: 'decimal',
+						dbType: 'pg_catalog . numeric(12,4)',
+						js: 'number',
+					},
+				},
+			}),
+		).not.toThrow();
 		expect(() =>
 			schema({
 				amounts: {
@@ -994,12 +1031,23 @@ describe('ModelIR integration', () => {
 		type PointerRead = InferDB<
 			typeof widened.definition
 		>['pointers']['targetId'];
+		expectTypeOf<PointerRead>().toEqualTypeOf<unknown>();
+		const booleanColumns: readonly string[] = ['flag'];
+		const booleanTarget = schema({
+			flags: { flag: { type: 'boolean', unique: true } },
+			flagPointers: { flagId: ref('flags', { references: booleanColumns }) },
+		});
+		type BooleanRead = InferDB<
+			typeof booleanTarget.definition
+		>['flagPointers']['flagId'];
+		expectTypeOf<BooleanRead>().toEqualTypeOf<unknown>();
+		const booleanOrm = createOrm({
+			schema: booleanTarget,
+			adapter: createMockAdapter(),
+		});
 		expectTypeOf<
-			bigint extends PointerRead ? true : false
-		>().toEqualTypeOf<true>();
-		expectTypeOf<
-			string extends PointerRead ? true : false
-		>().toEqualTypeOf<true>();
+			typeof booleanOrm.tables.flagPointers.flagId._sqlType
+		>().toEqualTypeOf<unknown>();
 		const deep = schema({
 			level0: { key: { type: 'bigint', primaryKey: true } },
 			level1: { key: ref('level0', { references: ['key'], unique: true }) },

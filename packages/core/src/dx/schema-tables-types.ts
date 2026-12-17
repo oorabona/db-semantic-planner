@@ -142,16 +142,27 @@ type CollapseDbTypeSpaces<S extends string> =
 		? CollapseDbTypeSpaces<`${Left} ${Right}`>
 		: S;
 
+type CollapseDbTypeDots<S extends string> =
+	S extends `${infer Left} . ${infer Right}`
+		? CollapseDbTypeDots<`${Left}.${Right}`>
+		: S extends `${infer Left} .${infer Right}`
+			? CollapseDbTypeDots<`${Left}.${Right}`>
+			: S extends `${infer Left}. ${infer Right}`
+				? CollapseDbTypeDots<`${Left}.${Right}`>
+				: S;
+
 type BuiltinDbTypeBase<S extends string> =
 	Lowercase<
-		TrimDbType<CollapseDbTypeSpaces<UnquoteDbType<S>>>
+		TrimDbType<CollapseDbTypeDots<CollapseDbTypeSpaces<UnquoteDbType<S>>>>
 	> extends `pg_catalog.${infer Name}`
 		? BuiltinDbTypeBase<Name>
 		: Lowercase<
-					TrimDbType<CollapseDbTypeSpaces<UnquoteDbType<S>>>
+					TrimDbType<CollapseDbTypeDots<CollapseDbTypeSpaces<UnquoteDbType<S>>>>
 				> extends `${infer Name}(${string})`
 			? TrimDbType<Name>
-			: Lowercase<TrimDbType<CollapseDbTypeSpaces<UnquoteDbType<S>>>>;
+			: Lowercase<
+					TrimDbType<CollapseDbTypeDots<CollapseDbTypeSpaces<UnquoteDbType<S>>>>
+				>;
 
 /** A domain or widened storage spelling does not establish a driver read type. */
 export type DecimalStorageReadType<D extends string> = string extends D
@@ -270,7 +281,7 @@ type InferColumnTSType<C> = C extends RefDefinition
 			: InferColumnNonNullTSType<C>
 		: never;
 
-type UnknownNumericRead = bigint | number | string;
+type UnknownNumericRead = unknown;
 
 type ReferencedColumnName<R extends RefDefinition> = R['options'] extends {
 	readonly references: readonly string[];
@@ -364,6 +375,47 @@ type InferColumnSqlType<C> = C extends RefDefinition
 			: InferColumnTSType<C>
 		: never;
 
+type LogicalSqlType<T extends SchemaColumnType> = T extends 'decimal'
+	? number
+	: MapColumnTypeToTS<T>;
+
+type TargetSqlType<
+	S extends SchemaDefinition,
+	C,
+	Depth extends readonly unknown[] = [],
+> = Depth['length'] extends 12
+	? unknown
+	: C extends ColumnDef
+		? LogicalSqlType<ExtractColumnType<C>>
+		: C extends RefDefinition
+			? C['options'] extends { readonly type: infer T extends SchemaColumnType }
+				? LogicalSqlType<T>
+				: C['target'] extends keyof S
+					? [ReferencedColumnName<C>] extends [never]
+						? unknown
+						: ReferencedColumnName<C> extends keyof S[C['target']]
+							? TargetSqlType<
+									S,
+									S[C['target']][ReferencedColumnName<C>],
+									[...Depth, unknown]
+								>
+							: unknown
+					: unknown
+			: unknown;
+
+export type InferRefSqlTypeFromSchema<
+	S extends SchemaDefinition,
+	R extends RefDefinition,
+> = R['options'] extends { readonly type: infer T extends SchemaColumnType }
+	? LogicalSqlType<T>
+	: R['target'] extends keyof S
+		? [InitialTargetColumnName<S, R>] extends [never]
+			? unknown
+			: InitialTargetColumnName<S, R> extends keyof S[R['target']]
+				? TargetSqlType<S, S[R['target']][InitialTargetColumnName<S, R>]>
+				: unknown
+		: unknown;
+
 /**
  * Extract user-visible column definitions, including ref-backed FK columns.
  */
@@ -395,7 +447,9 @@ type BuildColumnRefs<
 				TTable[K] extends RefDefinition
 					? InferRefReadTypeFromSchema<TSchema, TTable[K]>
 					: InferColumnTSType<TTable[K]>,
-				InferColumnSqlType<TTable[K]>
+				TTable[K] extends RefDefinition
+					? InferRefSqlTypeFromSchema<TSchema, TTable[K]>
+					: InferColumnSqlType<TTable[K]>
 			>
 		: never;
 };

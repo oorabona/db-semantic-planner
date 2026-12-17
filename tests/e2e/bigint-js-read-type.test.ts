@@ -2237,6 +2237,78 @@ rr | select *`.all(),
 		}
 	});
 
+	it('keeps exact text across two physical stars with compatible string reads (#351)', async () => {
+		const pool = await getTestPool();
+		await pool.query(`CREATE TABLE ${SCHEMA}.star_numeric (amount numeric);
+			INSERT INTO ${SCHEMA}.star_numeric VALUES (9007199254740993.125)`);
+		const client = await pool.connect();
+		const numericParser = client.getTypeParser(1700, 'text');
+		try {
+			client.setTypeParser(1700, 'text', Number);
+			const adapter = createPgAdapter(client, {
+				borrowedClient: true,
+				schemaName: SCHEMA,
+			});
+			const bigint = createOrm({
+				schema: schema({
+					star_numeric: {
+						amount: { type: 'bigint', dbType: 'numeric', js: 'string' },
+					},
+				}),
+				adapter,
+			});
+			const decimal = createOrm({
+				schema: schema({ star_numeric: { amount: 'decimal' } }),
+				adapter,
+			});
+			const read = bigint
+				.select('star_numeric')
+				.columns(['*'])
+				.unionAll(decimal.select('star_numeric').columns(['*']) as never);
+			const described = await pool.query(read.dump().sql);
+			expect(described.fields[0]?.dataTypeID).toBe(1700);
+			await expect(read.all()).resolves.toStrictEqual([
+				{ amount: '9007199254740993.125' },
+				{ amount: '9007199254740993.125' },
+			]);
+		} finally {
+			client.setTypeParser(1700, 'text', numericParser);
+			client.release();
+			await pool.query(`DROP TABLE ${SCHEMA}.star_numeric`);
+		}
+	});
+
+	it('uses the returned bigint parser when the left union column has no conversion (#351)', async () => {
+		const pool = await getTestPool();
+		await pool.query(`CREATE TABLE ${SCHEMA}.integer_for_star (amount integer);
+			CREATE TABLE ${SCHEMA}.bigint_for_star (amount bigint);
+			INSERT INTO ${SCHEMA}.integer_for_star VALUES (7);
+			INSERT INTO ${SCHEMA}.bigint_for_star VALUES (42)`);
+		try {
+			const orm = createOrm({
+				schema: schema({
+					integer_for_star: { amount: 'integer' },
+					bigint_for_star: { amount: 'bigint' },
+				}),
+				adapter: createPgAdapter(pool, { schemaName: SCHEMA }),
+			});
+			const read = orm
+				.select('integer_for_star')
+				.columns(['amount'])
+				.unionAll(orm.select('bigint_for_star').columns(['*']) as never);
+			const described = await pool.query(read.dump().sql);
+			expect(described.fields[0]?.dataTypeID).toBe(20);
+			await expect(read.all()).resolves.toStrictEqual([
+				{ amount: '7' },
+				{ amount: '42' },
+			]);
+		} finally {
+			await pool.query(
+				`DROP TABLE ${SCHEMA}.bigint_for_star, ${SCHEMA}.integer_for_star`,
+			);
+		}
+	});
+
 	it('decodes bigint and JSON at distinct public keys despite equal server labels', async () => {
 		const adapter = createPgAdapter(await getTestPool(), {
 			dbCasing: 'snake_case',

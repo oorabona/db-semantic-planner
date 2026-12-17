@@ -155,6 +155,7 @@ import {
 import {
 	dbTypeCastTarget,
 	renderColumnDbType,
+	splitQualifiedIdentifier,
 	validateDbType,
 } from './db-type.js';
 import type { GenerateDDLOptions } from './ddl/index.js';
@@ -2651,6 +2652,11 @@ function materializedRuntimeOutputDescriptors(
 				const actualOriginal = info.originalDbType ?? defaultType;
 				const declaredOriginal = sourceColumn?.originalDbType ?? defaultType;
 				if (
+					(splitQualifiedIdentifier(castType) !== null ||
+						isBuiltinInt8Spelling(castType) ||
+						/^(?:pg_catalog\s*\.\s*)?(?:numeric|decimal)(?:\s*\(\s*\d+\s*(?:,\s*-?\d+\s*)?\))?$/i.test(
+							castType,
+						)) &&
 					sourceColumn?.type === info.type &&
 					(actualOriginal === declaredOriginal ||
 						(actualOriginal !== undefined &&

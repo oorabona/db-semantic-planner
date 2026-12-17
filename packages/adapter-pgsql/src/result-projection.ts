@@ -87,7 +87,12 @@ export function requiresTextResultFormat(
 	}
 	return projection.targets.some((target) =>
 		'range' in target
-			? target.range.some((slot) => slot.conversion !== undefined)
+			? target.range.some(
+					(slot) =>
+						slot.conversion !== undefined ||
+						(slot.everyCandidateIsString === true &&
+							(slot.numericCandidates?.length ?? 0) > 0),
+				)
 			: target.conversion !== undefined ||
 				(target.everyCandidateIsString === true &&
 					(target.numericCandidates?.length ?? 0) > 0),
@@ -613,6 +618,7 @@ function associateProjection(
 	return left.map((choices, index) => {
 		const branches = [choices, ...right.map((branch) => branch[index] ?? [])];
 		if (
+			choices.some((choice) => choice.conversion !== undefined) &&
 			[20, 700, 701, 1700].includes(fields[index]!.dataTypeID) &&
 			right.some((branch) => {
 				const alternatives = branch[index] ?? [];
