@@ -26,6 +26,7 @@ import {
 	isNull,
 	literal,
 	lt,
+	lte,
 	not,
 	op,
 	or,
@@ -223,6 +224,109 @@ afterAll(async () => {
 });
 
 describe('composed statements on PostgreSQL (ADR 0012)', () => {
+	it('hydrates matched and missing join includes under a fluent CTE (#1203)', async () => {
+		const orm = createOrm({
+			schema: nodeRelations,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const outer = orm
+			.select('nodes')
+			.columns(['id'])
+			.where(lte('id', 2))
+			.orderBy('id')
+			.include('parent', {
+				join: 'left',
+				select: { type: 'fields', fields: ['parentId'] },
+			});
+		const expected = [
+			{ id: 1, parent: null },
+			{ id: 2, parent: { parentId: null } },
+		];
+		const query = orm
+			.withCte('seed')
+			.fromUnnest({ id: [7] }, { id: 'int4' })
+			.query(outer);
+		await expect.soft(outer.all()).resolves.toStrictEqual(expected);
+		await expect.soft(query.all()).resolves.toStrictEqual(expected);
+		await expect(query.execute()).resolves.toStrictEqual(expected);
+	});
+
+	it('hydrates a JSON include without a joined payload under a fluent CTE (#1591)', async () => {
+		const orm = createOrm({
+			schema: nodeRelations,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const outer = orm
+			.select('nodes')
+			.columns(['id'])
+			.where(lte('id', 2))
+			.orderBy('id')
+			.include('children');
+		await expect(
+			orm
+				.withCte('seed')
+				.fromUnnest({ id: [7] }, { id: 'int4' })
+				.query(outer)
+				.all(),
+		).resolves.toStrictEqual([
+			{ id: 1, children: [{ id: 2, parentId: 1 }] },
+			{ id: 2, children: [{ id: 3, parentId: 2 }] },
+		]);
+	});
+
+	it('hydrates JSON and join includes before the fixed CTE hooks (#1591)', async () => {
+		const observed: unknown[] = [];
+		const transformed: unknown[] = [];
+		const hooks = createHookManager()
+			.observeAfterQuery((_context, rows) => {
+				observed.push(structuredClone(rows));
+			})
+			.afterQuery((context, rows) => {
+				transformed.push({
+					fixed: context.fixed,
+					sql: context.sql,
+					params: context.parameters,
+					rows: structuredClone(rows),
+				});
+				return rows;
+			});
+		const orm = createOrm({
+			schema: nodeRelations,
+			adapter: await getTestAdapter(),
+			hooks,
+		}).withSchema(SCHEMA);
+		const outer = orm
+			.select('nodes')
+			.columns(['id'])
+			.where(lte('id', 2))
+			.orderBy('id')
+			.include('parent', { join: 'left' })
+			.include('children');
+		const expected = [
+			{ id: 1, parent: null, children: [{ id: 2, parentId: 1 }] },
+			{
+				id: 2,
+				parent: { id: 1, parentId: null },
+				children: [{ id: 3, parentId: 2 }],
+			},
+		];
+		const rows = await orm
+			.withCte('seed')
+			.fromUnnest({ id: [7] }, { id: 'int4' })
+			.query(outer)
+			.all();
+		expect.soft(rows).toStrictEqual(expected);
+		expect.soft(observed).toStrictEqual([expected]);
+		expect(transformed).toStrictEqual([
+			{
+				fixed: true,
+				sql: `WITH seed AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT nodes.id, parent.id AS "parent.id", parent.parent_id AS "parent.parentId", parent.id AS __dbsp_presence_parent, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'parentId', __t__.parent_id) ORDER BY __t__.id ASC NULLS LAST) FROM ${SCHEMA}.nodes AS __t__ WHERE __t__.parent_id = nodes.id), '[]'::json) AS children_json FROM ${SCHEMA}.nodes LEFT JOIN ${SCHEMA}.nodes AS parent ON nodes.parent_id = parent.id WHERE nodes.id <= $2 ORDER BY nodes.id ASC`,
+				params: [[7], 2],
+				rows: expected,
+			},
+		]);
+	});
+
 	describe('structural predicate subqueries', () => {
 		const id = { type: 'integer', primaryKey: true } as const;
 		const score = { type: 'integer', nullable: true } as const;

@@ -14,6 +14,7 @@
  * place into what it receives is outside this contract (#1221).
  */
 
+import type { CompiledQuery } from '../adapter.js';
 import type {
 	CteQueryIntent,
 	QueryIntent,
@@ -270,16 +271,24 @@ export function runStatementRead<TRow>(options: {
 	readonly rawIntent: QueryIntent;
 	readonly resultType: QueryResultType;
 	readonly schemaName: string | undefined;
-	readonly compile: () => { sql: string; parameters: readonly unknown[] };
-	readonly execute: (compiled: {
-		sql: string;
-		parameters: readonly unknown[];
-	}) => Promise<TRow[]>;
+	readonly compile: () => CompiledQuery<TRow>;
+	readonly execute: (compiled: CompiledQuery<TRow>) => Promise<TRow[]>;
+	readonly finish?: (
+		rows: TRow[],
+		compiled: CompiledQuery<TRow>,
+	) => void | Promise<void>;
 }): Promise<TRow[]> {
-	const { hooks, rawIntent } = options;
+	const { hooks, rawIntent, finish } = options;
 	const store = hooks?.hookStore;
-	if (store === undefined || !hasHooks(store))
-		return options.execute(options.compile());
+	if (store === undefined || !hasHooks(store)) {
+		const compiled = options.compile();
+		const result = options.execute(compiled);
+		if (finish === undefined) return result;
+		return result.then(async (rows) => {
+			await finish(rows, compiled);
+			return rows;
+		});
+	}
 	return withReentrancyGuard(store, (s) =>
 		runReadWithHooks<TRow[], TRow>({
 			store: s,
@@ -298,6 +307,9 @@ export function runStatementRead<TRow>(options: {
 					sql: compiled.sql,
 					parameters: compiled.parameters,
 					execute: () => options.execute(compiled),
+					...(finish !== undefined && {
+						finish: (rows: TRow[]) => finish(rows, compiled),
+					}),
 				};
 			},
 		}),
