@@ -2520,61 +2520,66 @@ insert into probe_destination from snapshot | select id`;
 		}
 	});
 
-	it('guards CASE and window defaults after a local array merge (#1537, #1551)', async () => {
-		const client = await (await getTestPool()).connect();
-		try {
-			await client.query(`
+	async function setupCaseArrayMerge(client: PoolClient) {
+		await client.query(`
 				CREATE TEMP TABLE p03_case_a (id int4, tags text[]);
 				CREATE TEMP TABLE p03_case_b (id int4, tags text[]);
 				INSERT INTO p03_case_a VALUES (1, NULL);
 			`);
-			const first = { id, tags: { type: 'text', dbType: 'TEXT[]' } } as const;
-			const second = { id, tags: { type: 'text', dbType: 'text[]' } } as const;
-			const definition = schema({
-				p03_case_a: first,
-				p03_case_b: second,
-				merged: first,
+		const first = { id, tags: { type: 'text', dbType: 'TEXT[]' } } as const;
+		const second = { id, tags: { type: 'text', dbType: 'text[]' } } as const;
+		const definition = schema({
+			p03_case_a: first,
+			p03_case_b: second,
+			merged: first,
+		});
+		const issuer = createOrm({
+			schema: definition,
+			adapter: createPgCompileOnlyAdapter(),
+		});
+		const read = (table: 'p03_case_a' | 'p03_case_b') => {
+			const issued = issuer
+				.select(table)
+				.columns(['id', 'tags'])
+				.asExpr('read').intent;
+			if (issued.kind !== 'subquery') throw new Error('Expected a subquery');
+			return issued.query;
+		};
+		const adapter = createPgAdapter(client, { borrowedClient: true });
+		const compile = (source: string) => {
+			const parsed = compileNql(source, definition.model, undefined, {
+				params: { fallback: ['fallback', null] },
 			});
-			const issuer = createOrm({
-				schema: definition,
-				adapter: createPgCompileOnlyAdapter(),
-			});
-			const read = (table: 'p03_case_a' | 'p03_case_b') => {
-				const issued = issuer
-					.select(table)
-					.columns(['id', 'tags'])
-					.asExpr('read').intent;
-				if (issued.kind !== 'subquery') throw new Error('Expected a subquery');
-				return issued.query;
-			};
-			const adapter = createPgAdapter(client, { borrowedClient: true });
-			const compile = (source: string) => {
-				const parsed = compileNql(source, definition.model, undefined, {
-					params: { fallback: ['fallback', null] },
-				});
-				if (!parsed.success || parsed.ast?.query === undefined)
-					throw new Error(JSON.stringify(parsed.errors));
-				return adapter.compile(
-					{
-						cteQuery: {
-							kind: 'cteQuery',
-							ctes: [
-								{
-									kind: 'rawCte',
-									name: 'merged',
-									base: read('p03_case_a'),
-									step: read('p03_case_b'),
-									unionAll: true,
-								},
-							],
-							query: parsed.ast.query,
-						},
+			if (!parsed.success || parsed.ast?.query === undefined)
+				throw new Error(JSON.stringify(parsed.errors));
+			return adapter.compile(
+				{
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: [
+							{
+								kind: 'rawCte',
+								name: 'merged',
+								base: read('p03_case_a'),
+								step: read('p03_case_b'),
+								unionAll: true,
+							},
+						],
+						query: parsed.ast.query,
 					},
-					{ model: definition.model },
-				);
-			};
-			const unionSql =
-				'WITH RECURSIVE merged AS (SELECT p03_case_a.id, p03_case_a.tags FROM p03_case_a UNION ALL SELECT p03_case_b.id, p03_case_b.tags FROM p03_case_b)';
+				},
+				{ model: definition.model },
+			);
+		};
+		const unionSql =
+			'WITH RECURSIVE merged AS (SELECT p03_case_a.id, p03_case_a.tags FROM p03_case_a UNION ALL SELECT p03_case_b.id, p03_case_b.tags FROM p03_case_b)';
+		return { adapter, compile, unionSql };
+	}
+
+	it('guards CASE and window defaults after a local array merge (#1537, #1551)', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			const { adapter, compile, unionSql } = await setupCaseArrayMerge(client);
 			for (const [source, parameters, sql] of [
 				[
 					'merged | select case when id = 0 then tags else :fallback end as v',
@@ -2610,7 +2615,7 @@ insert into probe_destination from snapshot | select id`;
 				'merged | select coalesce(case when id = 0 then tags else :fallback end, tags) as v',
 			);
 			expect([nested.sql, nested.parameters]).toStrictEqual([
-				"WITH RECURSIVE merged AS (SELECT p03_case_a.id, p03_case_a.tags FROM p03_case_a UNION ALL SELECT p03_case_b.id, p03_case_b.tags FROM p03_case_b) SELECT COALESCE((SELECT __dbsp_array_result.value FROM (SELECT CASE WHEN merged.id = $1 THEN merged.tags ELSE $2 END AS value) AS __dbsp_array_result WHERE CASE WHEN NOT (($2)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('case: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($2)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END), merged.tags) AS v FROM merged",
+				"WITH RECURSIVE merged AS (SELECT p03_case_a.id, p03_case_a.tags FROM p03_case_a UNION ALL SELECT p03_case_b.id, p03_case_b.tags FROM p03_case_b) SELECT COALESCE(CASE WHEN merged.id = $1 THEN merged.tags ELSE CASE WHEN COALESCE(merged.tags, $2) IS NULL OR CASE WHEN NOT (($2)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('case: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($2)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $2 ELSE NULL END END, merged.tags) AS v FROM merged",
 				[0, ['fallback', null]],
 			]);
 			await client.query('SET array_nulls=on');
@@ -2623,6 +2628,73 @@ insert into probe_destination from snapshot | select id`;
 			});
 		} finally {
 			await client.query('RESET array_nulls');
+			client.release(true);
+		}
+	});
+
+	it('keeps an unused local CASE array fallback lazy (#1557)', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			const { adapter, compile } = await setupCaseArrayMerge(client);
+			await client.query("INSERT INTO p03_case_a VALUES (2, ARRAY['blue'])");
+			const unused = compile(
+				'merged | where id = 2 | select coalesce(case when id = 2 then tags else :fallback end, tags) as v',
+			);
+			expect([unused.sql, unused.parameters]).toStrictEqual([
+				"WITH RECURSIVE merged AS (SELECT p03_case_a.id, p03_case_a.tags FROM p03_case_a UNION ALL SELECT p03_case_b.id, p03_case_b.tags FROM p03_case_b) SELECT COALESCE(CASE WHEN merged.id = $1 THEN merged.tags ELSE CASE WHEN COALESCE(merged.tags, $2) IS NULL OR CASE WHEN NOT (($2)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('case: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($2)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $2 ELSE NULL END END, merged.tags) AS v FROM merged WHERE merged.id = $3",
+				[2, ['fallback', null], 2],
+			]);
+			await client.query('SET array_nulls=off');
+			await expect(adapter.execute(unused)).resolves.toStrictEqual([
+				{ v: ['blue'] },
+			]);
+		} finally {
+			await client.query('RESET array_nulls');
+			client.release(true);
+		}
+	});
+
+	it('leaves mixed CASE array target types to PostgreSQL (#1556)', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query(`
+				CREATE TEMP TABLE p03_mixed_case (id int4, v int4[], w numeric[]);
+				INSERT INTO p03_mixed_case VALUES (2, ARRAY[1], ARRAY[2147483648::numeric]);
+			`);
+			const definition = schema({
+				p03_mixed_case: {
+					id: { type: 'integer', primaryKey: true },
+					v: { type: 'integer', dbType: 'int4[]' },
+					w: { type: 'decimal', dbType: 'numeric[]' },
+				},
+			});
+			const orm = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(client, { borrowedClient: true }),
+				suppressDxWarnings: true,
+			});
+			const expression = caseWhen(eq('id', 1), cast(exprRef('v'), 'int4[]'))
+				.else(cast(exprRef('w'), 'numeric[]'))
+				.as('a_tags');
+			const read = orm
+				.withCte('selected')
+				.as(
+					orm
+						.select('p03_mixed_case')
+						.columns([expression, fn('cardinality', exprRef('v'))]),
+				)
+				.query((query) =>
+					query
+						.select('selected')
+						.columns(['a_tags'])
+						.where(eq('a_tags', param(['2147483648', null]))),
+				);
+			expect([read.dump().sql, read.dump().params]).toStrictEqual([
+				"WITH selected AS (SELECT CASE WHEN p03_mixed_case.id = $1 THEN CAST(v AS int4[]) ELSE CAST(w AS numeric[]) END AS a_tags, cardinality(v) FROM p03_mixed_case) SELECT selected.a_tags FROM selected WHERE CASE WHEN COALESCE(selected.a_tags, $2) IS NULL OR CASE WHEN NOT (($2)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('comparison: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($2)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN selected.a_tags = $2 ELSE NULL END",
+				[1, ['2147483648', null]],
+			]);
+			await expect(read.all()).resolves.toStrictEqual([]);
+		} finally {
 			client.release(true);
 		}
 	});

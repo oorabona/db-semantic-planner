@@ -110,7 +110,14 @@ function buildLateralSubquery(
 
 	// Build target list
 	const targetList = buildLateralTargets(
-		columns,
+		localTarget === undefined
+			? columns
+			: columns?.map(
+					(column) =>
+						decision.payloadShape?.columns.find(
+							(output) => output.logicalName === column,
+						)?.physicalName ?? column,
+				),
 		innerAlias,
 		ctx,
 		localTarget !== undefined,

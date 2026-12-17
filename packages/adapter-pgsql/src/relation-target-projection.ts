@@ -89,10 +89,29 @@ export function castNativeArrayType(
 			return isKnownNativeArrayType(type) ? type : undefined;
 		}
 	}
-	const branch = (
-		node as { CaseExpr?: { args?: { CaseWhen?: { result?: Node } }[] } }
-	).CaseExpr?.args?.[0]?.CaseWhen?.result;
-	return branch === undefined ? undefined : castNativeArrayType(branch);
+	return undefined;
+}
+
+/** A CASE can prove the array family without choosing PostgreSQL's common type. */
+export function castArrayFamily(node: Node | undefined): true | undefined {
+	if (castNativeArrayType(node) !== undefined) return true;
+	const expression = (
+		node as
+			| {
+					CaseExpr?: {
+						args?: { CaseWhen?: { result?: Node } }[];
+						defresult?: Node;
+					};
+			  }
+			| undefined
+	)?.CaseExpr;
+	if (expression?.args?.length === 0 || expression?.defresult === undefined)
+		return undefined;
+	return expression?.args?.every(
+		(branch) => castArrayFamily(branch.CaseWhen?.result) === true,
+	) && castArrayFamily(expression.defresult) === true
+		? true
+		: undefined;
 }
 
 /**

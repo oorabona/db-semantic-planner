@@ -76,7 +76,7 @@ import {
 } from './binding-registry.js';
 import {
 	commonKnownArrayType,
-	guardArrayFamilyExpression,
+	guardArrayFamilyBranchValue,
 	guardInferredArrayValue,
 } from './column-array-null-guard.js';
 import { compileCondition } from './condition-compiler.js';
@@ -129,6 +129,7 @@ import {
 import {
 	type AliasColumnAuthority,
 	bindAliasAuthority,
+	castArrayFamily,
 	castNativeArrayType,
 	queryScopeForBindingProjections,
 	type RelationTargetProjectionRegistry,
@@ -471,6 +472,7 @@ export type CompiledTargetRecord = {
 		readonly producerColumn?: ColumnIR;
 		readonly agreedConversion?: CompiledColumnMetadata;
 		readonly nativeArrayType?: string;
+		readonly arrayFamily?: true;
 	};
 	readonly unnamed?: true;
 	readonly transportName?: string;
@@ -2011,9 +2013,13 @@ export class PlanCompiler {
 		const nativeTypes = branchNames.map((name) =>
 			name === undefined ? undefined : expressionNativeArrayType(name, ctx),
 		);
-		const family = branchNames.some(
+		const familyWitnessName = branchNames.find(
 			(name) => name !== undefined && expressionHasArrayFamily(name, ctx),
 		);
+		const familyWitness =
+			familyWitnessName === undefined
+				? undefined
+				: expressionColumnRef(familyWitnessName, ctx);
 		const nativeType = branchNames.some(
 			(name, index) =>
 				name !== undefined &&
@@ -2022,7 +2028,6 @@ export class PlanCompiler {
 		)
 			? undefined
 			: commonKnownArrayType(nativeTypes);
-		const genericParameters: Node[] = [];
 		const guardedBranch = (node: Node): Node => {
 			if (!('ParamRef' in node)) return node;
 			if (nativeType !== undefined)
@@ -2032,8 +2037,14 @@ export class PlanCompiler {
 					nativeType,
 					'case',
 				);
-			if (family) genericParameters.push(node);
-			return node;
+			return familyWitness !== undefined
+				? guardArrayFamilyBranchValue(
+						state.parameters[node.ParamRef.number! - 1],
+						node,
+						familyWitness,
+						'case',
+					)
+				: node;
 		};
 
 		const args: Node[] = whenClauses.map((branch) => {
@@ -2061,22 +2072,12 @@ export class PlanCompiler {
 				? guardedBranch(this.compileNqlFunctionArg(expr.else, ctx, state, true))
 				: undefined;
 
-		let result: Node = {
+		return {
 			CaseExpr: {
 				args,
 				...(defresult !== undefined ? { defresult } : {}),
 			},
 		} as unknown as Node;
-		for (const parameter of genericParameters) {
-			if (!('ParamRef' in parameter)) continue;
-			result = guardArrayFamilyExpression(
-				state.parameters[parameter.ParamRef.number! - 1],
-				parameter,
-				result,
-				'case',
-			);
-		}
-		return result;
 	}
 
 	/** The resolved producer of a target that reads one named range column. */
@@ -2151,6 +2152,7 @@ export class PlanCompiler {
 			fields?.at(-1) as { String?: { sval?: string } } | undefined
 		)?.String?.sval;
 		const nativeArrayType = castNativeArrayType(value);
+		const arrayFamily = castArrayFamily(value);
 		const unresolved = (): CompiledTargetRecord =>
 			emittedName === undefined
 				? { unnamed: true }
@@ -2164,6 +2166,7 @@ export class PlanCompiler {
 							},
 							shape: { kind: 'scalar', cardinality: 'one' },
 							...(nativeArrayType !== undefined && { nativeArrayType }),
+							...(arrayFamily && { arrayFamily: true }),
 						},
 					};
 		if (fields?.at(-1) && 'A_Star' in fields.at(-1)!) {
@@ -2622,13 +2625,15 @@ export class PlanCompiler {
 						queryLocal(shape.table),
 						this.createHandlerContext(plan),
 					);
+					const aliasColumns = wildcardAliasColumns(decision);
+					const aliased = new Set(aliasColumns);
 					const seenPhysical = new Set<string>();
 					const starColumns = shape.columns.filter((column) => {
+						if (aliased.has(column)) return false;
 						if (seenPhysical.has(column.physicalName)) return false;
 						seenPhysical.add(column.physicalName);
 						return true;
 					});
-					const aliasColumns = wildcardAliasColumns(decision);
 					this.targetRecordByNode.set(target, {
 						star: {
 							targets: [

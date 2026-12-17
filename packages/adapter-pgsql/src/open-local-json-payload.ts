@@ -224,6 +224,7 @@ export function normalizeOpenLocalFlatPayloads(
 	);
 	for (const row of rows) {
 		if (!isRecord(row)) continue;
+		const assembled = new Set<string>();
 		for (const range of ranges) {
 			const prefix = range.publicPrefix;
 			const keys = [...range.keys, ...(range.namedOutputKeys ?? [])].filter(
@@ -254,12 +255,20 @@ export function normalizeOpenLocalFlatPayloads(
 				delete row[key];
 			}
 			for (const child of range.nestedChildren ?? []) {
-				const cell = takeNestedChild(row, child);
+				const childKey = `${path}.${child.publicKey}`;
+				const fromOpenRange = assembled.has(childKey);
+				const cell = fromOpenRange
+					? row[childKey]
+					: takeNestedChild(row, child);
 				if (cell === undefined) continue;
 				if (Object.hasOwn(value, child.publicKey))
 					throw new Error(
 						`Include payload has conflicting public key '${child.publicKey}'.`,
 					);
+				if (fromOpenRange) {
+					delete row[childKey];
+					assembled.delete(childKey);
+				}
 				if (cell !== null) hasValue = true;
 				own(value, child.publicKey, cell);
 			}
@@ -269,6 +278,7 @@ export function normalizeOpenLocalFlatPayloads(
 					: hasValue;
 			if (presence !== undefined) delete row[presence];
 			own(row, key, present ? value : null);
+			assembled.add(key);
 		}
 	}
 }

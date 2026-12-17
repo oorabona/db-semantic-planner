@@ -1815,6 +1815,7 @@ describe('characterisation: values read through local relations (#1237)', () => 
 	};
 	const localWithIncludeStrategy = async (
 		strategy: 'join' | 'lateral' | 'json_agg',
+		dbCasing?: 'snake_case',
 	) => {
 		const model = new Proxy(localSchema.model, {
 			get(target, property) {
@@ -1843,6 +1844,7 @@ describe('characterisation: values read through local relations (#1237)', () => 
 			adapter: createPgAdapter(await getTestPool(), {
 				model,
 				schemaName: LOCAL,
+				...(dbCasing !== undefined && { dbCasing }),
 			}),
 			suppressDxWarnings: true,
 		}) as any;
@@ -2068,6 +2070,24 @@ articles | select title as "author.rootValue", author.*`.all();
 			const read = orm.nql`with p03_open_authors as (p03_open_authors | select *)
 p03_open_articles | select title, author.*, author.profile.*`;
 			await expect(read.all()).resolves.toEqual([
+				{
+					title: 't',
+					author: {
+						id: 1,
+						name: 'ADA',
+						extra: 'server-extra',
+						profileId: 2,
+						profile: { id: 2, label: 'expert' },
+					},
+				},
+			]);
+			const openChild = orm.nql`with p03_profiles as (p03_profiles | select *), p03_open_authors as (p03_open_authors | select *)
+p03_open_articles | select title, author.*, author.profile.*`;
+			expect([openChild.dump().sql, openChild.dump().params]).toStrictEqual([
+				'WITH p03_profiles AS (SELECT p03_profiles.* FROM p03_profiles), p03_open_authors AS (SELECT p03_open_authors.* FROM p03_open_authors) SELECT p03_open_articles.title, author.*, author.id AS __dbsp_presence_author, profile.*, profile.id AS "__dbsp_presence_author.profile" FROM p03_open_articles JOIN p03_open_authors AS author ON p03_open_articles."authorId" = author.id JOIN p03_profiles AS profile ON author."profileId" = profile.id',
+				[],
+			]);
+			await expect(openChild.all()).resolves.toEqual([
 				{
 					title: 't',
 					author: {
@@ -2496,12 +2516,45 @@ articles | select title, author.name as display`;
 		}
 	});
 
+	it('uses local CTE column spelling inside a snake_case LATERAL include (#1558)', async () => {
+		const orm = await localWithIncludeStrategy('lateral', 'snake_case');
+		const read = orm.nql`with snake_authors as (snake_authors | select *)
+snake_articles | select id, author.observedAt`;
+		expect([read.dump().sql, read.dump().params]).toStrictEqual([
+			'WITH snake_authors AS (SELECT snake_authors.* FROM local_relation_reads_e2e.snake_authors) SELECT snake_articles.id, snake_authors_lat_0.observed_at AS "author.observedAt", snake_authors_lat_0.__dbsp_presence_author AS __dbsp_presence_author FROM local_relation_reads_e2e.snake_articles LEFT JOIN LATERAL (SELECT snake_authors_inner_0.observed_at, snake_authors_inner_0.id AS __dbsp_presence_author FROM snake_authors AS snake_authors_inner_0 WHERE snake_authors_inner_0.id = snake_articles.author_id) AS snake_authors_lat_0 ON true',
+			[],
+		]);
+		await expect(read.all()).resolves.toEqual([
+			{ id: 1, author: { observedAt: WRITTEN_BIGINT } },
+		]);
+	});
+
 	it('keeps a local wildcard and an explicit alias as separate include targets (#1547)', async () => {
 		for (const strategy of ['join', 'lateral'] as const) {
 			const orm = await localWithIncludeStrategy(strategy);
 			const read = orm.nql`with authors as (authors | select *)
 articles | select title, author.*, author.name as display`;
 			await expect(read.all()).resolves.toEqual([
+				{
+					title: 't',
+					author: {
+						id: 1,
+						name: 'ADA',
+						lower: WRITTEN_BIGINT,
+						extra: 'server-extra',
+						display: 'ADA',
+					},
+				},
+			]);
+			const reversed = orm.nql`with authors as (authors | select *)
+articles | select title, author.name as display, author.*`;
+			expect([reversed.dump().sql, reversed.dump().params]).toStrictEqual([
+				strategy === 'join'
+					? 'WITH authors AS (SELECT authors.* FROM local_relation_reads_e2e.authors) SELECT articles.title, author.*, author.name AS "author.display", author.id AS __dbsp_presence_author FROM local_relation_reads_e2e.articles JOIN authors AS author ON articles."authorId" = author.id'
+					: 'WITH authors AS (SELECT authors.* FROM local_relation_reads_e2e.authors) SELECT articles.title, authors_lat_0.*, authors_lat_0.name AS "author.display" FROM local_relation_reads_e2e.articles LEFT JOIN LATERAL (SELECT authors_inner_0.*, authors_inner_0.id AS __dbsp_presence_author FROM authors AS authors_inner_0 WHERE authors_inner_0.id = articles."authorId") AS authors_lat_0 ON true',
+				[],
+			]);
+			await expect(reversed.all()).resolves.toEqual([
 				{
 					title: 't',
 					author: {

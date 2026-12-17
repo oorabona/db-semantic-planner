@@ -342,6 +342,39 @@ export function guardInferredArrayValue(
 	};
 }
 
+/** Check a bound fallback only when its CASE arm is selected. */
+export function guardArrayFamilyBranchValue(
+	value: unknown,
+	param: Node,
+	witness: Node,
+	label: string,
+): Node {
+	if (!Array.isArray(value) || hasCustomPostgresSerializer(value)) return param;
+	const check = guardColumnArrayNulls([value], [param], () => label);
+	if (check === undefined) return param;
+	const typedWitness = {
+		CoalesceExpr: { args: [witness, param] },
+	} as Node;
+	return {
+		CaseExpr: {
+			args: [
+				{
+					CaseWhen: {
+						expr: orExpr(
+							{
+								NullTest: { arg: typedWitness, nulltesttype: 'IS_NULL' },
+							},
+							check,
+						),
+						result: param,
+					},
+				},
+			],
+			defresult: nullConstNode(),
+		},
+	};
+}
+
 /**
  * Check a bound array in PostgreSQL's own expression type. The witness assigns
  * the parameter's type before its subscript is parsed; no branch type is cast.
