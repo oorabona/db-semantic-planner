@@ -5,7 +5,8 @@
  * emitted identifiers, rather than a transformation policy: aliases, CTEs and VALUES
  * ranges are local SQL vocabulary and must retain their spelling verbatim.
  */
-import type { OutputDescriptor } from '@dbsp/types';
+import type { ColumnIR, OutputDescriptor } from '@dbsp/types';
+import type { CompiledColumnMetadata } from '@dbsp/types/internal';
 import {
 	identifierText,
 	queryLocal,
@@ -25,6 +26,12 @@ export type RelationBindingOutput = OutputDescriptor & {
 	readonly logicalKey: string;
 	/** Native array type established by an explicit CTE projection cast. */
 	readonly nativeArrayType?: string;
+	/** The emitting target proves an array family without proving an exact type. */
+	readonly arrayFamily?: true;
+	/** The issuing declaration of a directly relayed model column. */
+	readonly producerColumn?: ColumnIR;
+	/** Agreed scalar read conversion without an exact common producer type. */
+	readonly agreedConversion?: CompiledColumnMetadata;
 };
 
 export type RelationBinding = {
@@ -35,6 +42,12 @@ export type RelationBinding = {
 	readonly logicalTable?: string;
 	/** Present for local relations whose output list is known. */
 	readonly outputs?: ReadonlyMap<SqlIdentifier, RelationBindingOutput>;
+	/** The server may add names through a physical star. */
+	readonly openOutputs?: true;
+	/** One unmodified physical star is the complete local row. */
+	readonly openPhysicalRow?: true;
+	readonly hasUnnamed?: true;
+	readonly ambiguousOutputs?: ReadonlySet<string>;
 	/** Explicit names available before a recursive producer has been compiled. */
 	readonly pendingOutputNames?: ReadonlySet<string>;
 	/** Built together with `outputs`; callers never scan outputs by logical key. */
@@ -86,6 +99,10 @@ export function relationBinding(binding: {
 	readonly kind: RelationBindingKind;
 	readonly logicalTable?: string;
 	readonly outputs?: ReadonlyMap<SqlIdentifier, RelationBindingOutput>;
+	readonly openOutputs?: true;
+	readonly openPhysicalRow?: true;
+	readonly hasUnnamed?: true;
+	readonly ambiguousOutputs?: ReadonlySet<string>;
 	readonly pendingOutputNames?: ReadonlySet<string>;
 }): RelationBinding {
 	if (binding.kind === 'declared-table' && binding.logicalTable === undefined) {

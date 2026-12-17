@@ -299,15 +299,13 @@ describe('SC-14e: an exprRef in a body over a CTE', () => {
 		);
 	});
 
-	it('keeps a ref to another range an expression', () => {
-		expect(() => compile(['id', exprRef('u.score')], ['score'])).toThrow(
-			new Error(
-				"Local relation 'x' does not project expression column 'score'.",
-			),
+	it('reads the joined range that emits each target', () => {
+		expect(compile(['id', exprRef('u.score')], ['score']).sql).toBe(
+			'WITH raw AS (SELECT posts.id, posts."authorId" FROM posts), x AS (SELECT raw.id, u.score FROM raw JOIN users AS u ON raw."authorId" = u.id) SELECT x.score FROM x',
 		);
-		// `raw` projects an `id` too: `u.id` must not be read as `raw.id`.
-		expect(() => compile(['authorId', exprRef('u.id')], ['id'])).toThrow(
-			new Error("Local relation 'x' does not project expression column 'id'."),
+		// `raw` also has `id`, but `u.id` is the position emitted by `x`.
+		expect(compile(['authorId', exprRef('u.id')], ['id']).sql).toBe(
+			'WITH raw AS (SELECT posts.id, posts."authorId" FROM posts), x AS (SELECT raw."authorId", u.id FROM raw JOIN users AS u ON raw."authorId" = u.id) SELECT x.id FROM x',
 		);
 	});
 });
@@ -2655,7 +2653,7 @@ describe('a chain ending with an insert (#1212)', () => {
 		expect(thrown(() => link.query(() => first as never))).toEqual(closing);
 	});
 
-	it('refuses a listed column the read refuses', () => {
+	it('validates listed write columns against the emitted CTE targets', () => {
 		expect(() =>
 			recent(orm)
 				.query((db) =>
@@ -2668,7 +2666,7 @@ describe('a chain ending with an insert (#1212)', () => {
 		const a = orm
 			.withCte('a')
 			.fromUnnest({ id: [1], title: ['x'] }, { id: 'int4', title: 'text' });
-		expect(() =>
+		expect(
 			a
 				.withCte('c')
 				.as((db) =>
@@ -2680,9 +2678,9 @@ describe('a chain ending with an insert (#1212)', () => {
 				.query((db) =>
 					db.insert('archive').from('c', { columns: ['id', 'postId'] }),
 				)
-				.dump(),
-		).toThrow(
-			"Local relation 'c' does not project expression column 'postId'.",
+				.dump().sql,
+		).toBe(
+			'INSERT INTO archive (id, "postId") WITH a AS (SELECT t.id AS id, t.title AS title FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS title) AS t), c AS (SELECT a.id, n."postId" FROM a JOIN notes AS n ON a.id = n."postId") SELECT c.id, c."postId" FROM c',
 		);
 		expect(() =>
 			a
@@ -2695,13 +2693,15 @@ describe('a chain ending with an insert (#1212)', () => {
 				)
 				.dump(),
 		).toThrow("Local relation 'c' does not project expression column 'lower'.");
-		expect(() =>
+		expect(
 			a
 				.withCte('c')
 				.as((db) => db.select('a').columns(['id', 'title', 'title']))
 				.query((db) => db.insert('archive').from('c', { columns: ['id'] }))
-				.dump(),
-		).toThrow("Duplicate projected output 'title'");
+				.dump().sql,
+		).toBe(
+			'INSERT INTO archive (id) WITH a AS (SELECT t.id AS id, t.title AS title FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS title) AS t), c AS (SELECT a.id, a.title FROM a) SELECT c.id FROM c',
+		);
 		expect(() =>
 			orm
 				.withCte('c')
@@ -2831,8 +2831,8 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 	const lowerBody = (q: typeof orm) =>
 		q.select('users').columns(['id', lowerName()]);
 
-	it('refuses an unaliased ref to a joined range read by its name (#1239)', () => {
-		expect(() =>
+	it('reads an unaliased joined column under its emitted name (#1239)', () => {
+		expect(
 			unnestA()
 				.withCte('c')
 				.as((q) =>
@@ -2842,9 +2842,9 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 						.columns(['id', exprRef('n.postId')]),
 				)
 				.query((q) => q.select('c').columns(['id', 'postId']))
-				.dump(),
-		).toThrow(
-			"Local relation 'c' does not project expression column 'postId'.",
+				.dump().sql,
+		).toBe(
+			'WITH a AS (SELECT t.id AS id, t.title AS title FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS title) AS t), c AS (SELECT a.id, n."postId" FROM a JOIN notes AS n ON a.id = n."postId") SELECT c.id, c."postId" FROM c',
 		);
 	});
 
@@ -2860,20 +2860,20 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 		).toThrow("Local relation 'c' does not project expression column 'lower'.");
 	});
 
-	it('refuses a duplicated field over a CTE (#1239)', () => {
-		expect(() =>
+	it('deduplicates the same emitted field over a CTE (#1239)', () => {
+		expect(
 			unnestA()
 				.withCte('c')
 				.as((q) => q.select('a').columns(['id', 'id']))
 				.query((q) => q.select('c'))
-				.dump(),
-		).toThrow(
-			"Duplicate projected output 'id': 'id' and 'id' both return that label.",
+				.dump().sql,
+		).toBe(
+			'WITH a AS (SELECT t.id AS id, t.title AS title FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS title) AS t), c AS (SELECT a.id FROM a) SELECT c.* FROM c',
 		);
 	});
 
-	it('refuses an unaliased joined declared column read by its name (#1223)', () => {
-		expect(() =>
+	it('reads an unaliased joined declared column by its emitted name (#1223)', () => {
+		expect(
 			orm
 				.withCte('raw')
 				.as(orm.select('readings').columns(['id', 'userId']))
@@ -2885,13 +2885,13 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 						.join('users', { as: 'u', on: eq('raw.userId', exprRef('u.id')) }),
 				)
 				.query((q) => q.select('x').columns(['amount']))
-				.dump(),
-		).toThrow(
-			"Local relation 'x' does not project expression column 'amount'.",
+				.dump().sql,
+		).toBe(
+			'WITH raw AS (SELECT readings.id, readings."userId" FROM readings), x AS (SELECT raw.id, u.amount FROM raw JOIN users AS u ON raw."userId" = u.id) SELECT x.amount FROM x',
 		);
 	});
 
-	it('reads an aliased joined declared column without its read type (#1223)', () => {
+	it('reads an aliased joined declared column with its read type (#1223)', () => {
 		const compiled = adapter.compileCteQuery(
 			orm
 				.withCte('raw')
@@ -2910,7 +2910,9 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 		expect(compiled.sql).toBe(
 			'WITH raw AS (SELECT readings.id, readings."userId" FROM readings), x AS (SELECT raw.id, u.amount AS total FROM raw JOIN users AS u ON raw."userId" = u.id) SELECT x.total FROM x',
 		);
-		expect([...(compiled.columnMetadata ?? [])]).toEqual([]);
+		expect([...(compiled.columnMetadata ?? [])]).toEqual([
+			['total', { table: 'users', column: 'amount', js: 'bigint' }],
+		]);
 	});
 
 	it('refuses an unnamed cast read by the name the database gives it (#1237)', () => {
@@ -2948,8 +2950,8 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 		).toThrow("Local relation 'c' does not project expression column 'title'.");
 	});
 
-	it('reads a CASE over a CTE by its ELSE column', () => {
-		expect(
+	it('requires an alias before reading a CASE over a CTE', () => {
+		expect(() =>
 			orm
 				.withCte('raw')
 				.as(orm.select('seed').columns(['id', 'title']))
@@ -2962,28 +2964,26 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 						]),
 				)
 				.query((q) => q.select('c').columns(['title']))
-				.dump().sql,
-		).toBe(
-			"WITH raw AS (SELECT seed.id, seed.title FROM seed), c AS (SELECT CASE WHEN raw.title = $1 THEN 'Y' ELSE title END FROM raw) SELECT c.title FROM c",
-		);
+				.dump(),
+		).toThrow("Local relation 'c' does not project expression column 'title'.");
 	});
 
-	it('reads an unaliased expression through a star relay', () => {
-		expect(
+	it('requires an alias before reading an expression through a star relay', () => {
+		expect(() =>
 			orm
 				.withCte('b')
 				.as(lowerBody(orm))
 				.withCte('relay')
 				.as((q) => q.select('b'))
 				.query((q) => q.select('relay').columns(['lower']))
-				.dump().sql,
-		).toBe(
-			'WITH b AS (SELECT users.id, lower(users.name) FROM users), relay AS (SELECT b.* FROM b) SELECT relay.lower FROM relay',
+				.dump(),
+		).toThrow(
+			"Local relation 'relay' does not project expression column 'lower'.",
 		);
 	});
 
-	it('reads an unaliased expression of a CTE joined under an alias, in ON, WHERE and the targets', () => {
-		expect(
+	it('requires an alias before a join predicate reads a CTE expression', () => {
+		expect(() =>
 			orm
 				.withCte('b')
 				.as(lowerBody(orm))
@@ -3000,13 +3000,11 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 						.where(eq('x.lower', 'bob'))
 						.columns(['id', exprRef('x.lower')]),
 				)
-				.dump().sql,
-		).toBe(
-			'WITH b AS (SELECT users.id, lower(users.name) FROM users) SELECT posts.id, x.lower FROM posts JOIN b AS x ON posts."authorId" = x.id AND x.lower = $2 WHERE x.lower = $1',
-		);
+				.dump(),
+		).toThrow("Local relation 'x' does not project expression column 'lower'.");
 	});
 
-	it('reads a body with no named target by star and by name', () => {
+	it('reads a body with no named target by star but requires an alias for its name', () => {
 		const body = () =>
 			orm.withCte('c').as(orm.select('users').columns([lowerName()]));
 		expect(
@@ -3014,13 +3012,11 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 				.query((q) => q.select('c'))
 				.dump().sql,
 		).toBe('WITH c AS (SELECT lower(users.name) FROM users) SELECT c.* FROM c');
-		expect(
+		expect(() =>
 			body()
 				.query((q) => q.select('c').columns(['lower']))
-				.dump().sql,
-		).toBe(
-			'WITH c AS (SELECT lower(users.name) FROM users) SELECT c.lower FROM c',
-		);
+				.dump(),
+		).toThrow("Local relation 'c' does not project expression column 'lower'.");
 	});
 
 	it('names a column a recursive CTE over a declared star does not return, in a following body (#1237)', () => {
@@ -3075,8 +3071,8 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 		);
 	});
 
-	it('inserts an insert source column under the name the database gives it', () => {
-		expect(
+	it('refuses inferred write columns when a source expression has no alias (#1525)', () => {
+		expect(() =>
 			adapter.compileInsertFrom(
 				{
 					type: 'insert_from',
@@ -3099,9 +3095,9 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 					},
 				} as never,
 				{ model: db.model },
-			).sql,
-		).toBe(
-			'WITH __dbsp_write_source_1 AS (SELECT users.id, lower(users.name) FROM users) INSERT INTO sink (id, lower) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.lower AS lower FROM __dbsp_write_source_1',
+			),
+		).toThrow(
+			"insert-from source 'b' has an unnamed result position; alias every expression before inferring write columns",
 		);
 	});
 });

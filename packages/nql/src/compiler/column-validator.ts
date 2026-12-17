@@ -31,6 +31,7 @@ import type {
 export class ColumnValidator {
 	private knownCteTables: Set<string> = new Set();
 	private virtualBindingTables: Map<string, readonly string[]> = new Map();
+	private openVirtualBindingTables = new Set<string>();
 	private virtualBindingRelationFilters: Map<
 		string,
 		NqlBindingRelationFilterMetadata
@@ -46,6 +47,18 @@ export class ColumnValidator {
 		for (const name of names) {
 			this.knownCteTables.add(name);
 		}
+	}
+
+	knownCteTableSnapshot(): ReadonlySet<string> {
+		return new Set(this.knownCteTables);
+	}
+
+	replaceKnownCteTables(names: Iterable<string>): void {
+		this.knownCteTables = new Set(names);
+	}
+
+	isKnownCteTable(name: string): boolean {
+		return this.knownCteTables.has(name);
 	}
 
 	/** Clear all registered CTE table names (used between compilations). */
@@ -68,9 +81,19 @@ export class ColumnValidator {
 		}
 	}
 
+	addOpenVirtualBindingTable(
+		name: string,
+		columns: readonly string[],
+		relationFilters?: NqlBindingRelationFilterMetadata,
+	): void {
+		this.addVirtualBindingTable(name, columns, relationFilters);
+		this.openVirtualBindingTables.add(name);
+	}
+
 	/** Clear all registered virtual binding tables (used between compilations). */
 	clearVirtualBindingTables(): void {
 		this.virtualBindingTables.clear();
+		this.openVirtualBindingTables.clear();
 		this.virtualBindingRelationFilters.clear();
 	}
 
@@ -79,6 +102,7 @@ export class ColumnValidator {
 	}
 
 	getVirtualBindingColumns(name: string): readonly string[] | undefined {
+		if (this.openVirtualBindingTables.has(name)) return undefined;
 		return this.virtualBindingTables.get(name);
 	}
 
@@ -560,10 +584,12 @@ export class ColumnValidator {
 	 */
 	resolveColumnName(table: string, column: string): string | undefined {
 		if (column === '*') return column;
+		if (this.openVirtualBindingTables.has(table)) return column;
 		const virtualColumns = this.virtualBindingTables.get(table);
 		if (virtualColumns) {
 			return virtualColumns.find((c) => c === column);
 		}
+		if (this.knownCteTables.has(table)) return column;
 		const tableInfo = this.schema.getTable(table);
 		if (!tableInfo) return undefined;
 		return tableInfo.columns.find((c) =>
@@ -583,6 +609,7 @@ export class ColumnValidator {
 	validateColumn(table: string, column: string): void {
 		/* v8 ignore next — '*' columns are validated at call-site before reaching here -- @preserve */
 		if (column === '*') return;
+		if (this.openVirtualBindingTables.has(table)) return;
 		const virtualColumns = this.virtualBindingTables.get(table);
 		if (virtualColumns) {
 			const exists = virtualColumns.some((c) => c === column);
@@ -595,6 +622,7 @@ export class ColumnValidator {
 			}
 			return;
 		}
+		if (this.knownCteTables.has(table)) return;
 		const tableInfo = this.schema.getTable(table);
 		/* v8 ignore next — graceful degradation: unknown tables skip validation -- @preserve */
 		if (!tableInfo) return; // Unknown table → graceful degradation

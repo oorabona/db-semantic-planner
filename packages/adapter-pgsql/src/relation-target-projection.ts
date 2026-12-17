@@ -38,6 +38,10 @@ export type ResolvedRelationTarget = {
 	readonly cteName?: SqlIdentifier;
 	readonly logicalTable?: string;
 	readonly outputs?: ReadonlyMap<string, RelationBindingOutput>;
+	readonly openOutputs?: true;
+	readonly openPhysicalRow?: true;
+	readonly hasUnnamed?: true;
+	readonly ambiguousOutputs?: ReadonlySet<string>;
 	readonly pendingOutputNames?: ReadonlySet<string>;
 	/** Built when the local binding enters the scope; no reference path scans outputs. */
 	readonly outputsByLogicalKey?: ReadonlyMap<string, RelationBindingOutput>;
@@ -64,7 +68,9 @@ function legacyScope(
 	);
 }
 
-function castNativeArrayType(node: Node | undefined): string | undefined {
+export function castNativeArrayType(
+	node: Node | undefined,
+): string | undefined {
 	if (node === undefined) return undefined;
 	const cast = (
 		node as {
@@ -83,10 +89,29 @@ function castNativeArrayType(node: Node | undefined): string | undefined {
 			return isKnownNativeArrayType(type) ? type : undefined;
 		}
 	}
-	const branch = (
-		node as { CaseExpr?: { args?: { CaseWhen?: { result?: Node } }[] } }
-	).CaseExpr?.args?.[0]?.CaseWhen?.result;
-	return branch === undefined ? undefined : castNativeArrayType(branch);
+	return undefined;
+}
+
+/** A CASE can prove the array family without choosing PostgreSQL's common type. */
+export function castArrayFamily(node: Node | undefined): true | undefined {
+	if (castNativeArrayType(node) !== undefined) return true;
+	const expression = (
+		node as
+			| {
+					CaseExpr?: {
+						args?: { CaseWhen?: { result?: Node } }[];
+						defresult?: Node;
+					};
+			  }
+			| undefined
+	)?.CaseExpr;
+	if (expression?.args?.length === 0 || expression?.defresult === undefined)
+		return undefined;
+	return expression?.args?.every(
+		(branch) => castArrayFamily(branch.CaseWhen?.result) === true,
+	) && castArrayFamily(expression.defresult) === true
+		? true
+		: undefined;
 }
 
 /**
@@ -109,7 +134,8 @@ export function queryScopeForBindingProjections(
 			const qualifier = queryLocal(name);
 			const envelope = relationTargetProjections?.get(name);
 			const pendingOutputNames =
-				envelope === undefined ? pendingNames?.get(name) : undefined;
+				envelope?.pendingOutputNames ??
+				(envelope === undefined ? pendingNames?.get(name) : undefined);
 			const targets = (
 				envelope?.ast as
 					| { SelectStmt?: { targetList?: { ResTarget?: { val?: Node } }[] } }
@@ -121,8 +147,7 @@ export function queryScopeForBindingProjections(
 					? targets
 					: undefined;
 			const outputs =
-				envelope?.projection.kind === 'known' &&
-				envelope.projection.outputs.size > 0
+				envelope?.projection.kind === 'known'
 					? new Map<SqlIdentifier, RelationBindingOutput>(
 							[...envelope.projection.outputs.values()].map((output, index) => {
 								const target = alignedTargets?.[index]?.ResTarget?.val;
@@ -140,7 +165,9 @@ export function queryScopeForBindingProjections(
 										? earlier.get(`${fields[0]}.${fields[1]}`)?.nativeArrayType
 										: undefined;
 								const nativeArrayType =
-									castNativeArrayType(target) ?? inherited;
+									output.nativeArrayType ??
+									castNativeArrayType(target) ??
+									inherited;
 								return [
 									queryLocal(output.outputKey),
 									{
@@ -162,6 +189,23 @@ export function queryScopeForBindingProjections(
 				qualifier,
 				kind: 'cte-bind',
 				...(outputs && { outputs }),
+				...(envelope?.projection.kind === 'known' &&
+					envelope.projection.open && { openOutputs: true }),
+				...(envelope?.projection.kind === 'known' &&
+					envelope.projection.hasUnnamed && { hasUnnamed: true }),
+				...(envelope?.projection.kind === 'known' &&
+					envelope.projection.ambiguousOutputs && {
+						ambiguousOutputs: envelope.projection.ambiguousOutputs,
+					}),
+				...(envelope?.projection.kind === 'known' &&
+					envelope.projection.open &&
+					envelope.resultProjection !== undefined &&
+					'targets' in envelope.resultProjection &&
+					envelope.resultProjection.targets.length === 1 &&
+					'range' in envelope.resultProjection.targets[0]! &&
+					envelope.resultProjection.targets[0]!.physicalTable !== undefined && {
+						openPhysicalRow: true,
+					}),
 				...(pendingOutputNames !== undefined && { pendingOutputNames }),
 			});
 		}),
@@ -212,6 +256,12 @@ export function resolveRelationTarget(
 				]),
 			),
 		}),
+		...(binding.openOutputs && { openOutputs: true }),
+		...(binding.openPhysicalRow && { openPhysicalRow: true }),
+		...(binding.hasUnnamed && { hasUnnamed: true }),
+		...(binding.ambiguousOutputs && {
+			ambiguousOutputs: binding.ambiguousOutputs,
+		}),
 		...(binding.outputsByLogicalKey !== undefined && {
 			outputsByLogicalKey: binding.outputsByLogicalKey,
 		}),
@@ -235,6 +285,10 @@ export function requireRelationTargetColumn(
 	const relation =
 		typeof purposeOrContext === 'string' ? purposeOrRelation : relationName;
 	const identifier = column;
+	if (target.ambiguousOutputs?.has(identifierText(identifier)))
+		throw new Error(
+			`Local relation '${identifierText(target.cteName ?? target.target)}' has ambiguous output '${identifierText(identifier)}'. Select distinct aliases.`,
+		);
 	requirePendingOutputName(
 		{
 			qualifier: target.cteName ?? target.target,
@@ -248,6 +302,7 @@ export function requireRelationTargetColumn(
 	const descriptor =
 		target.outputs.get(identifierText(identifier)) ??
 		target.outputsByLogicalKey?.get(identifierText(identifier));
+	if (descriptor === undefined && target.openOutputs) return undefined;
 	if (descriptor !== undefined) {
 		if (descriptor.source.kind === 'ambiguous') {
 			throw new Error(

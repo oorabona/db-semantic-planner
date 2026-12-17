@@ -72,6 +72,40 @@ function selectAst(targetList: readonly unknown[]): Node {
 }
 
 describe('projection envelope', () => {
+	it('uses equal local source widths but refuses an unproven split (#1505)', () => {
+		const fields = [
+			{ name: 'id', tableID: 0 },
+			{ name: 'extra', tableID: 0 },
+			{ name: 'id', tableID: 0 },
+			{ name: 'extra', tableID: 0 },
+		] as FieldDef[];
+		const range = (prefix: string, sourceWidthKey: string) => ({
+			range: [{ name: 'id', key: `${prefix}id` }],
+			publicPrefix: prefix,
+			sourceWidthKey,
+		});
+		const equal = bindResultProjection(
+			{
+				targets: [range('author.', 'authors'), range('editor.', 'authors')],
+			},
+			fields,
+		);
+		expect(materializeResultRow([1, 'a', 2, 'b'], equal)).toEqual({
+			'author.id': 1,
+			'author.extra': 'a',
+			'editor.id': 2,
+			'editor.extra': 'b',
+		});
+		expect(() =>
+			bindResultProjection(
+				{
+					targets: [range('author.', 'authors'), range('editor.', 'editors')],
+				},
+				fields,
+			),
+		).toThrow(/position of "id" is ambiguous/);
+	});
+
 	it('requires the possible open-range associations to agree on the conversion', () => {
 		const fields = [
 			{ name: 'left_extra', tableID: 0, columnID: 0, dataTypeID: 23 },
@@ -610,6 +644,48 @@ describe('projection envelope', () => {
 		expect(() =>
 			bindResultProjection(invalid.resultProjection, fields),
 		).toThrow('different width');
+	});
+
+	it('keeps agreed recursive read conversion without an exact common producer (#1526)', () => {
+		const graph = schema({
+			symbols: { id: { type: 'bigint', js: 'bigint' } },
+			calls: { callerId: { type: 'bigint', js: 'bigint' } },
+		});
+		const anchor = fromModelColumns({
+			sql: 'SELECT id FROM symbols',
+			parameters: [],
+			table: 'symbols',
+			columns: ['id'],
+			model: graph.model,
+			declaredNames: resolverFor(graph.model),
+		});
+		const step = fromModelColumns({
+			sql: 'SELECT callerId FROM calls',
+			parameters: [],
+			table: 'calls',
+			columns: ['callerId'],
+			model: graph.model,
+			declaredNames: resolverFor(graph.model),
+		});
+		const merged = foldPositionalUnion([anchor, step], {
+			sql: 'SELECT id FROM symbols UNION ALL SELECT callerId FROM calls',
+			parameters: [],
+			reason: 'raw-recursive-cte-positional-merge',
+		});
+		const relay = projectNamedFields(merged, {
+			sql: 'SELECT walk.id FROM walk',
+			parameters: [],
+			selections: [{ inputKey: 'id', outputKey: 'id' }],
+		});
+		expect(relay.projection.kind).toBe('known');
+		if (relay.projection.kind !== 'known') return;
+		expect(relay.projection.outputs.get('id')?.producerColumn).toBeUndefined();
+		const slots = bindResultProjection(relay.resultProjection, [
+			{ name: 'id', dataTypeID: 20 },
+		] as FieldDef[]);
+		expect(materializeResultRow(['9007199254740993'], slots)).toEqual({
+			id: 9007199254740993n,
+		});
 	});
 
 	it('expressionColumn outputs are metadata-free', () => {

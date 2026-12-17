@@ -43,13 +43,14 @@ export function compileWithQuery(
 		cteNames.add(cte.name);
 	}
 
-	// 2. Register CTE names in validator so outer query can reference them
-	ctx.validator?.addKnownCteTables(cteNames);
+	const enclosing = ctx.validator?.knownCteTableSnapshot() ?? new Set<string>();
+	const visible = new Set(enclosing);
 
 	try {
 		// 3. Compile each CTE body
 		const ctes: SimpleCteIntent[] = [];
 		for (const cte of astNode.ctes) {
+			ctx.validator?.replaceKnownCteTables(visible);
 			const bodyResult = compileNestedQuery(cte.query, ctx, fns);
 			if ('kind' in bodyResult && bodyResult.kind === 'setOperation') {
 				throw new NotYetSupportedError(
@@ -63,9 +64,11 @@ export function compileWithQuery(
 				name: cte.name,
 				query: bodyResult as QueryIntent,
 			});
+			visible.add(cte.name);
 		}
 
 		// 4. Compile outer query (CTE names are registered as known tables)
+		ctx.validator?.replaceKnownCteTables(visible);
 		const outerResult = compileQuery(astNode.query, ctx, fns);
 		if ('kind' in outerResult && outerResult.kind === 'setOperation') {
 			throw new NotYetSupportedError(
@@ -84,6 +87,6 @@ export function compileWithQuery(
 		return { cteQuery: cteQueryIntent };
 	} finally {
 		// 5. Always clear CTE names to avoid state leakage between compilations
-		ctx.validator?.clearKnownCteTables();
+		ctx.validator?.replaceKnownCteTables(enclosing);
 	}
 }

@@ -14,14 +14,19 @@ export { renumberParamRefsInAst };
 
 import { InvalidOperationError } from '@dbsp/core';
 import {
+	type ColumnIR,
 	type DialectCapabilities,
 	type ExpressionIntent,
+	type IncludePayloadShape,
 	isParamIntent,
+	type OutputDescriptor,
 	type QueryIntent,
+	resolveOutputReadHandling,
 	toColumnList,
 	type WhereIntent,
 } from '@dbsp/types';
 import {
+	type CompiledColumnMetadata,
 	getNqlBindingRefName,
 	getTrustedNqlRelationFilterFields,
 	isNqlBindingRef,
@@ -71,10 +76,12 @@ import {
 } from './binding-registry.js';
 import {
 	commonKnownArrayType,
+	guardArrayFamilyBranchValue,
 	guardInferredArrayValue,
 } from './column-array-null-guard.js';
 import { compileCondition } from './condition-compiler.js';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
+import { declaredColumnName } from './declared-name-resolver.js';
 import { deparseQuoted } from './deparse.js';
 import { assertDialectCapability } from './dialect-capabilities.js';
 import { compileExpressionIntent } from './handlers/expression/custom.js';
@@ -85,6 +92,7 @@ import {
 	completeKeylessJoinProjection,
 	completeKeylessJoinProjections,
 } from './handlers/include/join.js';
+import { wildcardAliasColumns } from './handlers/include/shared.js';
 import {
 	ensureExpressionHandlersRegistered,
 	ensureIncludeHandlersRegistered,
@@ -102,6 +110,7 @@ import type {
 } from './handlers/types.js';
 import {
 	expressionColumnRef,
+	expressionHasArrayFamily,
 	expressionNativeArrayType,
 	expressionQualifiedColumnRef,
 	expressionRelationBinding,
@@ -120,6 +129,8 @@ import {
 import {
 	type AliasColumnAuthority,
 	bindAliasAuthority,
+	castArrayFamily,
+	castNativeArrayType,
 	queryScopeForBindingProjections,
 	type RelationTargetProjectionRegistry,
 	type ResolvedRelationTarget,
@@ -127,6 +138,7 @@ import {
 	resolveRelationTarget,
 } from './relation-target-projection.js';
 import { assertConditionRootRecorded } from './resolved-condition-roots.js';
+import type { ResultProjection } from './result-projection.js';
 import {
 	identifierText,
 	queryLocal,
@@ -452,6 +464,36 @@ export interface CompiledResult {
 	readonly sql: string;
 	readonly parameters: readonly unknown[];
 	readonly ast: Node;
+	readonly targetRecords: readonly CompiledTargetRecord[];
+}
+
+export type CompiledTargetRecord = {
+	readonly descriptor?: OutputDescriptor & {
+		readonly producerColumn?: ColumnIR;
+		readonly agreedConversion?: CompiledColumnMetadata;
+		readonly nativeArrayType?: string;
+		readonly arrayFamily?: true;
+	};
+	readonly unnamed?: true;
+	readonly transportName?: string;
+	readonly star?: ResultProjection;
+	readonly starOutputs?: ReadonlyMap<string, OutputDescriptor>;
+	readonly starOpen?: true;
+	readonly starHasUnnamed?: true;
+};
+
+function nestedIncludeSlots(
+	children: readonly IncludePayloadShape[],
+): readonly import('./result-projection.js').NestedIncludeSlot[] {
+	return children.map((child) => ({
+		publicKey: child.publicKey,
+		columns: child.columns.map((column) => ({
+			outputLabel: column.outputLabel,
+			publicKey: column.publicKey,
+		})),
+		...(child.presence && { presenceName: child.presence.outputLabel }),
+		children: nestedIncludeSlots(child.children),
+	}));
 }
 
 // ============================================================================
@@ -578,6 +620,8 @@ export class PlanCompiler {
 	 * SQL semantics, even when the root happens to be a reduced CTE.
 	 */
 	private aliasColumnAuthorities: AliasColumnAuthority = new Map();
+	private emittedTargetRecords: readonly CompiledTargetRecord[] = [];
+	private targetRecordByNode = new WeakMap<object, CompiledTargetRecord>();
 
 	constructor(options: CompilerOptions = {}) {
 		this.declaredNames = options.declaredNames;
@@ -928,6 +972,8 @@ export class PlanCompiler {
 		this.emittedRangeQualifiers = new Set();
 		this.usedJoinAliases = new Set();
 		this.aliasColumnAuthorities = new Map();
+		this.emittedTargetRecords = [];
+		this.targetRecordByNode = new WeakMap();
 
 		let ast: Node = this.compileSelect(plan);
 		// Handle existsWrap: SELECT EXISTS(SELECT 1 ...) AS "exists"
@@ -941,6 +987,7 @@ export class PlanCompiler {
 			sql,
 			parameters: this.state.parameters,
 			ast,
+			targetRecords: plan.existsWrap ? [] : this.emittedTargetRecords,
 		};
 	}
 
@@ -1037,7 +1084,8 @@ export class PlanCompiler {
 			if (!authority) continue;
 			const logicalTable =
 				authority.logicalTable ??
-				(this.model?.getTable(identifierText(authority.target)) !== undefined
+				(authority.cteName === undefined &&
+				this.model?.getTable(identifierText(authority.target)) !== undefined
 					? identifierText(authority.target)
 					: undefined);
 			bindings.push(
@@ -1053,6 +1101,12 @@ export class PlanCompiler {
 								value,
 							]),
 						),
+					}),
+					...(authority.openOutputs && { openOutputs: true }),
+					...(authority.openPhysicalRow && { openPhysicalRow: true }),
+					...(authority.hasUnnamed && { hasUnnamed: true }),
+					...(authority.ambiguousOutputs && {
+						ambiguousOutputs: authority.ambiguousOutputs,
 					}),
 				}),
 			);
@@ -1117,18 +1171,12 @@ export class PlanCompiler {
 				compileNestedSelect: this.nestedSelectCompiler,
 			}),
 			compileSubquery: (
-				query: QueryIntent,
+				_query: QueryIntent,
 				paramOffset: number,
 				parent?: HandlerCompilerContext,
 				expression?: ExpressionIntent,
 			) =>
-				this.compileExpressionSubquery(
-					query,
-					paramOffset,
-					plan,
-					parent,
-					expression,
-				),
+				this.compileExpressionSubquery(paramOffset, plan, parent, expression),
 			compileNqlSelectExpression: (
 				value: unknown,
 				handlerCtx: HandlerCompilerContext,
@@ -1633,7 +1681,6 @@ export class PlanCompiler {
 	}
 
 	private compileExpressionSubquery(
-		query: QueryIntent,
 		paramOffset: number,
 		parentPlan: SimplifiedPlanReport,
 		parentContext?: HandlerCompilerContext,
@@ -1951,29 +1998,54 @@ export class PlanCompiler {
 			...whenClauses.map((branch) => (branch as { result?: unknown }).result),
 			expr.else,
 		];
-		const nativeType = commonKnownArrayType(
-			branchValues.map((value) => {
-				if (
-					!value ||
-					typeof value !== 'object' ||
-					!('kind' in value) ||
-					value.kind !== 'column' ||
-					!('column' in value) ||
-					typeof value.column !== 'string'
-				)
-					return undefined;
-				return expressionNativeArrayType(value.column, ctx);
-			}),
+		const branchNames = branchValues.map((value) => {
+			if (
+				!value ||
+				typeof value !== 'object' ||
+				!('kind' in value) ||
+				value.kind !== 'column' ||
+				!('column' in value) ||
+				typeof value.column !== 'string'
+			)
+				return undefined;
+			return value.column;
+		});
+		const nativeTypes = branchNames.map((name) =>
+			name === undefined ? undefined : expressionNativeArrayType(name, ctx),
 		);
-		const guardedBranch = (node: Node): Node =>
-			nativeType !== undefined && 'ParamRef' in node
-				? guardInferredArrayValue(
+		const familyWitnessName = branchNames.find(
+			(name) => name !== undefined && expressionHasArrayFamily(name, ctx),
+		);
+		const familyWitness =
+			familyWitnessName === undefined
+				? undefined
+				: expressionColumnRef(familyWitnessName, ctx);
+		const nativeType = branchNames.some(
+			(name, index) =>
+				name !== undefined &&
+				expressionHasArrayFamily(name, ctx) &&
+				nativeTypes[index] === undefined,
+		)
+			? undefined
+			: commonKnownArrayType(nativeTypes);
+		const guardedBranch = (node: Node): Node => {
+			if (!('ParamRef' in node)) return node;
+			if (nativeType !== undefined)
+				return guardInferredArrayValue(
+					state.parameters[node.ParamRef.number! - 1],
+					node,
+					nativeType,
+					'case',
+				);
+			return familyWitness !== undefined
+				? guardArrayFamilyBranchValue(
 						state.parameters[node.ParamRef.number! - 1],
 						node,
-						nativeType,
+						familyWitness,
 						'case',
 					)
 				: node;
+		};
 
 		const args: Node[] = whenClauses.map((branch) => {
 			const condition = (branch as { condition?: unknown })
@@ -2006,6 +2078,288 @@ export class PlanCompiler {
 				...(defresult !== undefined ? { defresult } : {}),
 			},
 		} as unknown as Node;
+	}
+
+	/** The resolved producer of a target that reads one named range column. */
+	private emittedColumnDescriptor(
+		column: string,
+		qualifier: string,
+		alias: string | undefined,
+		plan: SimplifiedPlanReport,
+		emittedColumn: string,
+	):
+		| (OutputDescriptor & {
+				readonly producerColumn?: ColumnIR;
+				readonly agreedConversion?: CompiledColumnMetadata;
+		  })
+		| undefined {
+		const ctx = this.createHandlerContext(plan);
+		const binding = expressionRelationBinding(qualifier, ctx);
+		const outputKey = alias ?? emittedColumn;
+		const inherited =
+			binding.outputs?.get(queryLocal(emittedColumn)) ??
+			binding.outputsByLogicalKey?.get(column);
+		if (inherited !== undefined) {
+			return {
+				outputKey,
+				logicalKey: alias ?? inherited.logicalKey,
+				source: inherited.source,
+				shape: inherited.shape,
+				...(inherited.producerColumn !== undefined && {
+					producerColumn: inherited.producerColumn,
+				}),
+				...(inherited.agreedConversion !== undefined && {
+					agreedConversion: inherited.agreedConversion,
+				}),
+				...(inherited.arrayFamily && { arrayFamily: true }),
+			};
+		}
+		if (binding.logicalTable === undefined) return undefined;
+		const logicalColumn =
+			this.declaredNames?.logicalColumn(binding.logicalTable, emittedColumn) ??
+			column;
+		const source = this.model
+			?.getTable(binding.logicalTable)
+			?.columns.find((candidate) => candidate.name === logicalColumn);
+		if (source === undefined) return undefined;
+		return {
+			outputKey,
+			logicalKey: alias ?? source.name,
+			source: {
+				kind: 'modelColumn',
+				table: binding.logicalTable,
+				column: source.name,
+				...(source.js !== undefined && { js: source.js }),
+			},
+			shape: { kind: 'scalar', cardinality: 'one' },
+			producerColumn: source,
+		};
+	}
+
+	private emittedTargetRecord(
+		decision: PlanDecision,
+		plan: SimplifiedPlanReport,
+		target: Node,
+	): CompiledTargetRecord {
+		const value = (target as { ResTarget?: { val?: Node } }).ResTarget?.val;
+		const fields = (value as { ColumnRef?: { fields?: Node[] } } | undefined)
+			?.ColumnRef?.fields;
+		const emittedName =
+			(target as { ResTarget?: { name?: string } }).ResTarget?.name ??
+			(fields?.at(-1) as { String?: { sval?: string } } | undefined)?.String
+				?.sval;
+		const emittedColumn = (
+			fields?.at(-1) as { String?: { sval?: string } } | undefined
+		)?.String?.sval;
+		const nativeArrayType = castNativeArrayType(value);
+		const arrayFamily = castArrayFamily(value);
+		const unresolved = (): CompiledTargetRecord =>
+			emittedName === undefined
+				? { unnamed: true }
+				: {
+						descriptor: {
+							outputKey: emittedName,
+							logicalKey: emittedName,
+							source: {
+								kind: 'unresolved',
+								reason: 'the emitted target has no proven model source',
+							},
+							shape: { kind: 'scalar', cardinality: 'one' },
+							...(nativeArrayType !== undefined && { nativeArrayType }),
+							...(arrayFamily && { arrayFamily: true }),
+						},
+					};
+		if (fields?.at(-1) && 'A_Star' in fields.at(-1)!) {
+			if (
+				fields.length === 1 &&
+				plan.decisions.some((entry) => entry.type === 'join')
+			)
+				return this.joinedStarTargetRecord(plan);
+			const qualifier =
+				(fields.length === 2
+					? (fields[0] as { String?: { sval?: string } }).String?.sval
+					: undefined) ?? plan.rootTable;
+			const binding = expressionRelationBinding(
+				qualifier,
+				this.createHandlerContext(plan),
+			);
+			const source =
+				binding.kind === 'cte-bind'
+					? this.relationTargetProjections?.get(
+							identifierText(binding.qualifier),
+						)
+					: undefined;
+			if (source === undefined) {
+				const table =
+					binding.logicalTable === undefined
+						? undefined
+						: this.model?.getTable(binding.logicalTable);
+				if (table === undefined) return { starOpen: true };
+				const outputs = new Map<
+					string,
+					OutputDescriptor & { logicalKey: string; producerColumn: ColumnIR }
+				>();
+				const range = table.columns.map((column) => {
+					const emitted = declaredColumnName(
+						this.declaredNames,
+						table.name,
+						column.name,
+					);
+					const output: OutputDescriptor & {
+						logicalKey: string;
+						producerColumn: ColumnIR;
+					} = {
+						outputKey: emitted,
+						logicalKey: column.name,
+						source: {
+							kind: 'modelColumn',
+							table: table.name,
+							column: column.name,
+							...(column.js !== undefined && { js: column.js }),
+						},
+						shape: { kind: 'scalar', cardinality: 'one' },
+						producerColumn: column,
+					};
+					outputs.set(emitted, output);
+					const handling = resolveOutputReadHandling(output);
+					return {
+						name: emitted,
+						key: column.name,
+						...(handling.kind === 'scalarConvert' && {
+							conversion: {
+								table: handling.table,
+								column: handling.column,
+								js: handling.js,
+							},
+						}),
+					};
+				});
+				return {
+					star: { targets: [{ physicalTable: table.name, range }] },
+					starOutputs: outputs,
+					starOpen: true,
+				};
+			}
+			return {
+				...(source.resultProjection !== undefined && {
+					star: source.resultProjection,
+				}),
+				...(source.projection.kind === 'known' && {
+					starOutputs: source.projection.outputs,
+					...(source.projection.hasUnnamed && {
+						starHasUnnamed: true as const,
+					}),
+				}),
+				...((source.projection.kind === 'known' && source.projection.open) ||
+				source.projection.kind === 'dropped'
+					? { starOpen: true as const }
+					: {}),
+			};
+		}
+		if (decision.type === 'select' && decision.column !== undefined) {
+			if (
+				value === undefined ||
+				!('ColumnRef' in value) ||
+				emittedColumn === undefined
+			)
+				return unresolved();
+			const descriptor = this.emittedColumnDescriptor(
+				decision.column,
+				decision.table ?? plan.rootTable,
+				decision.alias,
+				plan,
+				emittedColumn,
+			);
+			return descriptor === undefined ? unresolved() : { descriptor };
+		}
+		if (
+			decision.type === 'selectRelationColumn' &&
+			decision.column !== undefined &&
+			decision.relation !== undefined
+		) {
+			if (
+				value === undefined ||
+				!('ColumnRef' in value) ||
+				emittedColumn === undefined
+			)
+				return unresolved();
+			const descriptor = this.emittedColumnDescriptor(
+				decision.column,
+				decision.relation,
+				decision.alias,
+				plan,
+				emittedColumn,
+			);
+			return descriptor === undefined ? unresolved() : { descriptor };
+		}
+		if (decision.type !== 'selectCustomExpression') return unresolved();
+		if (
+			value === undefined ||
+			!('ColumnRef' in value) ||
+			emittedColumn === undefined
+		)
+			return unresolved();
+		const expression = decision.expressionIntent as
+			| { kind?: string; column?: unknown }
+			| undefined;
+		if (expression?.kind !== 'ref' || typeof expression.column !== 'string')
+			return unresolved();
+		const parts = expression.column.split('.');
+		if (parts.length > 2) return unresolved();
+		const column = parts.at(-1)!;
+		const qualifier = parts.length === 2 ? parts[0]! : plan.rootTable;
+		const descriptor = this.emittedColumnDescriptor(
+			column,
+			qualifier,
+			decision.alias,
+			plan,
+			emittedColumn,
+		);
+		return descriptor === undefined ? unresolved() : { descriptor };
+	}
+
+	/** Keep each SQL range's known outputs; the result decoder owns star widths. */
+	private joinedStarTargetRecord(
+		plan: SimplifiedPlanReport,
+	): CompiledTargetRecord {
+		const ranges = this.createHandlerContext(plan).queryRanges ?? [];
+		if (ranges.length === 0) return { starOpen: true };
+		const outputs = new Map<string, OutputDescriptor>();
+		for (const binding of ranges) {
+			const table = binding.logicalTable
+				? this.model?.getTable(binding.logicalTable)
+				: undefined;
+			const known = binding.outputs
+				? [...binding.outputs.values()].map((output) => ({
+						name: identifierText(output.outputKey),
+						output,
+					}))
+				: (table?.columns ?? []).map((column) => {
+						const name = declaredColumnName(
+							this.declaredNames,
+							table!.name,
+							column.name,
+						);
+						return {
+							name,
+							output: {
+								outputKey: name,
+								logicalKey: column.name,
+								source: {
+									kind: 'modelColumn' as const,
+									table: table!.name,
+									column: column.name,
+									...(column.js !== undefined && { js: column.js }),
+								},
+								shape: { kind: 'scalar' as const, cardinality: 'one' as const },
+								producerColumn: column,
+							},
+						};
+					});
+			for (const { name, output } of known)
+				outputs.set(name, { ...output, outputKey: name });
+		}
+		return { starOutputs: outputs, starOpen: true };
 	}
 
 	/**
@@ -2254,7 +2608,157 @@ export class PlanCompiler {
 		const includeResult =
 			precompiled ?? this.compileIncludeViaHandler(decision, plan);
 		if (includeResult.targets) {
-			targetList.push(...includeResult.targets);
+			for (const target of includeResult.targets) {
+				targetList.push(target);
+				const fields = (
+					target as {
+						ResTarget?: { val?: { ColumnRef?: { fields?: Node[] } } };
+					}
+				).ResTarget?.val?.ColumnRef?.fields;
+				const shape = decision.payloadShape;
+				if (
+					shape !== undefined &&
+					fields?.at(-1) &&
+					'A_Star' in fields.at(-1)!
+				) {
+					const sourceTarget = resolveRelationTarget(
+						queryLocal(shape.table),
+						this.createHandlerContext(plan),
+					);
+					const aliasColumns = wildcardAliasColumns(decision);
+					const aliased = new Set(aliasColumns);
+					const seenPhysical = new Set<string>();
+					const starColumns = shape.columns.filter((column) => {
+						if (aliased.has(column)) return false;
+						if (seenPhysical.has(column.physicalName)) return false;
+						seenPhysical.add(column.physicalName);
+						return true;
+					});
+					this.targetRecordByNode.set(target, {
+						star: {
+							targets: [
+								{
+									publicPrefix: `${shape.path}.`,
+									sourceWidthKey: shape.table,
+									...(sourceTarget.openPhysicalRow && {
+										physicalTable: shape.table,
+									}),
+									...(shape.outputMode === 'nested' && {
+										nestedPublicKey: shape.publicKey,
+										...(shape.children.length > 0 && {
+											nestedChildren: nestedIncludeSlots(shape.children),
+										}),
+										...(aliasColumns.length > 0 && {
+											namedOutputKeys: aliasColumns.map(
+												(column) => column.outputLabel,
+											),
+										}),
+										...(shape.presence && {
+											presenceName: shape.presence.outputLabel,
+										}),
+									}),
+									range: [
+										...starColumns.map((column) => ({
+											name: column.physicalName,
+											key: `${shape.path}.${column.publicKey}`,
+											...(column.readHandling && {
+												conversion: {
+													table: column.readHandling.table,
+													column: column.readHandling.column,
+													js: column.readHandling.js,
+												},
+											}),
+										})),
+										...(shape.presence
+											? [
+													{
+														name: shape.presence.outputLabel,
+														key: shape.presence.outputLabel,
+													},
+												]
+											: []),
+									],
+								},
+							],
+						},
+						starOpen: true,
+					});
+					continue;
+				}
+				const name = (target as { ResTarget?: { name?: string } }).ResTarget
+					?.name;
+				if (name !== undefined) {
+					const column = shape?.columns.find(
+						(candidate) => candidate.outputLabel === name,
+					);
+					const handling = column?.readHandling;
+					const sourceTarget =
+						shape === undefined
+							? undefined
+							: resolveRelationTarget(
+									queryLocal(shape.table),
+									this.createHandlerContext(plan),
+								);
+					const inherited =
+						column === undefined
+							? undefined
+							: (sourceTarget?.outputs?.get(column.physicalName) ??
+								sourceTarget?.outputsByLogicalKey?.get(column.logicalName));
+					const physical =
+						sourceTarget?.cteName === undefined && column !== undefined
+							? this.model
+									?.getTable(shape!.table)
+									?.columns.find(
+										(candidate) => candidate.name === column.logicalName,
+									)
+							: undefined;
+					this.targetRecordByNode.set(
+						target,
+						inherited !== undefined
+							? {
+									descriptor: {
+										outputKey: name,
+										source: inherited.source,
+										shape: inherited.shape,
+										...(inherited.producerColumn && {
+											producerColumn: inherited.producerColumn,
+										}),
+										...(inherited.agreedConversion && {
+											agreedConversion: inherited.agreedConversion,
+										}),
+									},
+								}
+							: physical !== undefined
+								? {
+										descriptor: {
+											outputKey: name,
+											source: {
+												kind: 'modelColumn',
+												table: shape!.table,
+												column: physical.name,
+												...(physical.js && { js: physical.js }),
+											},
+											shape: { kind: 'scalar', cardinality: 'one' },
+											producerColumn: physical,
+										},
+									}
+								: handling === undefined
+									? { transportName: name }
+									: {
+											descriptor: {
+												outputKey: name,
+												source: {
+													kind: 'modelColumn',
+													table: handling.table,
+													column: handling.column,
+													js: handling.js,
+												},
+												shape: { kind: 'scalar', cardinality: 'one' },
+											},
+										},
+					);
+				}
+			}
 		}
 		if (!precompiled) {
 			this.registerIncludeCompilationResult(includeResult);
@@ -2860,7 +3364,16 @@ export class PlanCompiler {
 				case 'selectArithmetic':
 				case 'selectWindow':
 				case 'selectCustomExpression':
-					this.compileSelectTarget(decision, plan, targetList);
+					{
+						const before = targetList.length;
+						this.compileSelectTarget(decision, plan, targetList);
+						if (targetList.length === before + 1) {
+							this.targetRecordByNode.set(
+								targetList[before]!,
+								this.emittedTargetRecord(decision, plan, targetList[before]!),
+							);
+						}
+					}
 					break;
 
 				case 'where':
@@ -2956,6 +3469,9 @@ export class PlanCompiler {
 			this.rawJoins,
 		]);
 		this.flushPendingJoins(from, plan);
+		this.emittedTargetRecords = targetList.map(
+			(target) => this.targetRecordByNode.get(target) ?? {},
+		);
 		return this.buildSelectStmt(
 			targetList,
 			from,
@@ -3144,6 +3660,12 @@ function localAliasBinding(
 		qualifier: queryLocal(alias),
 		kind: 'join-alias',
 		...(local.outputs !== undefined && { outputs: local.outputs }),
+		...(local.openOutputs && { openOutputs: true }),
+		...(local.openPhysicalRow && { openPhysicalRow: true }),
+		...(local.hasUnnamed && { hasUnnamed: true }),
+		...(local.ambiguousOutputs && {
+			ambiguousOutputs: local.ambiguousOutputs,
+		}),
 		...(local.pendingOutputNames !== undefined && {
 			pendingOutputNames: local.pendingOutputNames,
 		}),

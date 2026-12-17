@@ -37,6 +37,7 @@ import {
 } from '@dbsp/core/internal';
 import type {
 	BatchUpdateIntent,
+	ColumnIR,
 	CompiledQuery,
 	CompileOptions,
 	DeleteIntent,
@@ -45,6 +46,7 @@ import type {
 	InsertIntent,
 	InsertSelectIntent,
 	MutationReturningItem,
+	OutputDescriptor,
 	PlanReport,
 	QueryIntent,
 	UpdateIntent,
@@ -81,7 +83,7 @@ import {
 	batchMutationLabel,
 	isKnownNativeArrayType,
 } from './column-array-null-guard.js';
-import { buildResultTargets } from './column-metadata.js';
+import { buildResultTargets, physicalResultRange } from './column-metadata.js';
 import { buildCustomFnFilter, renumberParamRefsInAst } from './compiler.js';
 import {
 	inferPgArrayType,
@@ -322,14 +324,86 @@ function compileMutationEnvelope(
 	rootTable: string,
 	state: ReturnType<typeof createCompilerState>,
 	deps: AdapterCompilerDeps,
+	returning?: readonly string[],
+	returningItems?: readonly MutationReturningItem[],
 ): ProjectionEnvelope {
 	const sql = deparseQuoted(ast);
+	const starOutputs = returning?.includes('*')
+		? new Map(
+				(deps.model.getTable(rootTable)?.columns ?? []).map((column) => [
+					declaredMutationColumn(deps, rootTable, column.name),
+					{
+						outputKey: declaredMutationColumn(deps, rootTable, column.name),
+						logicalKey: column.name,
+						source: {
+							kind: 'modelColumn' as const,
+							table: rootTable,
+							column: column.name,
+							...(column.js !== undefined && { js: column.js }),
+						},
+						shape: { kind: 'scalar' as const, cardinality: 'one' as const },
+						producerColumn: column,
+					},
+				]),
+			)
+		: undefined;
+	if (starOutputs !== undefined) {
+		const publicKeys = new Set(
+			[...starOutputs.values()].map((output) => output.logicalKey),
+		);
+		for (const output of returning ?? [])
+			if (output !== '*' && publicKeys.has(output))
+				throw new Error(
+					`Duplicate projected output ${JSON.stringify(output)}.`,
+				);
+	}
+	const targetRecords = (returning ?? []).map((output, index) => {
+		if (output === '*')
+			return {
+				star: {
+					targets: [
+						physicalResultRange(rootTable, deps.model, deps.declaredNames),
+					],
+				},
+				...(starOutputs !== undefined && { starOutputs }),
+				starOpen: true as const,
+			};
+		const source = returningItems?.[index]?.source ?? output;
+		const column = deps.model
+			.getTable(rootTable)
+			?.columns.find((candidate) => candidate.name === source);
+		const descriptor: OutputDescriptor & {
+			readonly producerColumn?: ColumnIR;
+		} =
+			column === undefined
+				? {
+						outputKey: output,
+						source: {
+							kind: 'unresolved',
+							reason: 'RETURNING source has no issuing declaration',
+						},
+						shape: { kind: 'scalar', cardinality: 'one' },
+					}
+				: {
+						outputKey: output,
+						source: {
+							kind: 'modelColumn',
+							table: rootTable,
+							column: source,
+							...(column.js !== undefined && { js: column.js }),
+						},
+						shape: { kind: 'scalar', cardinality: 'one' },
+						producerColumn: column,
+					};
+		return { descriptor };
+	});
 	return fromAstProjection({
 		sql,
 		parameters: state.parameters,
 		ast,
 		rootTable,
 		model: deps.model,
+		targetRecords,
 		...(state.requiresUnnamedExecution && { requiresUnnamedExecution: true }),
 		...(deps.declaredNames !== undefined && {
 			declaredNames: deps.declaredNames,
@@ -342,9 +416,18 @@ function compileMutationQuery(
 	rootTable: string,
 	state: ReturnType<typeof createCompilerState>,
 	deps: AdapterCompilerDeps,
+	returning?: readonly string[],
+	returningItems?: readonly MutationReturningItem[],
 ): CompiledQuery {
 	return finalizeEnvelope(
-		compileMutationEnvelope(ast, rootTable, state, deps),
+		compileMutationEnvelope(
+			ast,
+			rootTable,
+			state,
+			deps,
+			returning,
+			returningItems,
+		),
 		'write',
 	);
 }
@@ -1297,7 +1380,14 @@ export function compileInsert(
 		: compileInsertMutation(config, ctx, state);
 	prepare.validateJsonAssignments();
 	if (!useUnnest) assertParameterLimit('insert', state.parameters.length);
-	return compileMutationQuery(ast, intent.table, state, deps);
+	return compileMutationQuery(
+		ast,
+		intent.table,
+		state,
+		deps,
+		intent.returning,
+		intent.returningItems,
+	);
 }
 
 // ============================================================================
@@ -1327,8 +1417,24 @@ function bindingInsertColumns(
 	operation: 'insert' | 'upsert',
 	sourceCte: SourceCteFragment | undefined,
 ): BindingInsertColumn[] | undefined {
-	if (intent.columns !== undefined || intent.sourceQuery === undefined)
-		return undefined;
+	if (intent.columns !== undefined) return undefined;
+	const sourceShape =
+		sourceCte?.projection.kind === 'known' ? sourceCte.projection : undefined;
+	const relation =
+		sourceCte === undefined
+			? resolveRelationTarget(queryLocal(intent.source), deps)
+			: undefined;
+	const unnamed = sourceShape?.hasUnnamed || relation?.hasUnnamed;
+	if (unnamed)
+		throw new InvalidOperationError(
+			operation,
+			`${operation}-from source '${intent.source}' has an unnamed result position; alias every expression before inferring write columns`,
+		);
+	if (sourceShape?.open || relation?.openOutputs)
+		throw new InvalidOperationError(
+			operation,
+			`${operation}-from source '${intent.source}' has an open star; provide explicit columns before writing`,
+		);
 	const outputs =
 		sourceCte !== undefined
 			? [
@@ -1466,7 +1572,14 @@ export function compileInsertFrom(
 	const ast = compileInsertFromMutation(config, ctx, state);
 
 	return prependSourceCte(
-		compileMutationEnvelope(ast, intent.table, state, deps),
+		compileMutationEnvelope(
+			ast,
+			intent.table,
+			state,
+			deps,
+			intent.returning,
+			intent.returningItems,
+		),
 		intent.source,
 		sourceCte,
 		deps,
@@ -1544,13 +1657,25 @@ function resolvedWriteSourceWhere(
 		intent.sourceQuery === undefined
 			? undefined
 			: (sourceCte ?? deps.relationTargetProjections?.get(intent.source));
+	const provedSourceOutputs =
+		projection?.sourceTypeUnresolved !== true &&
+		projection?.projection.kind === 'known' &&
+		projection.projection.outputs.size > 0 &&
+		[...projection.projection.outputs.values()].every(
+			(output) =>
+				output.producerColumn !== undefined ||
+				(output.source.kind === 'expression' &&
+					output.source.declaredType !== undefined),
+		);
 	return resolvedMutationWhere(
 		intent.where,
 		intent.source,
 		{
 			...deps,
 			deferWriteSourceTypes:
-				intent.sourceQuery !== undefined && deps.deferWriteSourceTypes === true,
+				intent.sourceQuery !== undefined &&
+				deps.deferWriteSourceTypes === true &&
+				!provedSourceOutputs,
 			...(bindingNames !== undefined && { bindingNames }),
 		},
 		projection,
@@ -1629,7 +1754,14 @@ export function compileUpdate(
 
 	const ast = compileUpdateMutation(config, ctx, state);
 	prepare.validateJsonAssignments();
-	return compileMutationQuery(ast, intent.table, state, deps);
+	return compileMutationQuery(
+		ast,
+		intent.table,
+		state,
+		deps,
+		intent.returning,
+		intent.returningItems,
+	);
 }
 
 // ============================================================================
@@ -1821,10 +1953,24 @@ export function compileBatchUpdate(
 	const { statement, check } = compileUnnestUpdateMutation(config, ctx, state);
 	prepare.validateJsonAssignments();
 	if (intent.duplicateMatchCheck !== true)
-		return compileMutationQuery(statement, intent.table, state, deps);
+		return compileMutationQuery(
+			statement,
+			intent.table,
+			state,
+			deps,
+			intent.returning,
+			intent.returningItems,
+		);
 	// The wrapper changes the result list: its public star contains the target
 	// columns and then the explicit batch-source columns.
-	const update = compileMutationEnvelope(statement, intent.table, state, deps);
+	const update = compileMutationEnvelope(
+		statement,
+		intent.table,
+		state,
+		deps,
+		intent.returning,
+		intent.returningItems,
+	);
 	const checked = wrapWithDuplicateMatchCheck(statement, {
 		...check,
 		logicalTable: intent.table,
@@ -1904,7 +2050,14 @@ export function compileDelete(
 	};
 
 	const ast = compileDeleteMutation(config, ctx, state);
-	return compileMutationQuery(ast, intent.table, state, deps);
+	return compileMutationQuery(
+		ast,
+		intent.table,
+		state,
+		deps,
+		intent.returning,
+		intent.returningItems,
+	);
 }
 
 // ============================================================================
@@ -2176,7 +2329,14 @@ export function compileUpsert(
 		: compileUpsertMutation(config, ctx, state);
 	prepare.validateJsonAssignments();
 	assertParameterLimit('upsert', state.parameters.length);
-	return compileMutationQuery(ast, intent.table, state, deps);
+	return compileMutationQuery(
+		ast,
+		intent.table,
+		state,
+		deps,
+		intent.returning,
+		intent.returningItems,
+	);
 }
 
 // ============================================================================
@@ -2287,7 +2447,14 @@ export function compileUpsertFrom(
 	const ast = compileUpsertFromMutation(config, ctx, state);
 
 	return prependSourceCte(
-		compileMutationEnvelope(ast, intent.table, state, deps),
+		compileMutationEnvelope(
+			ast,
+			intent.table,
+			state,
+			deps,
+			intent.returning,
+			intent.returningItems,
+		),
 		intent.source,
 		sourceCte,
 		deps,
@@ -2952,6 +3119,8 @@ function compileMatchInput(
 		table,
 		state,
 		deps,
+		returning,
+		intent.returningItems,
 	);
 	const compiled = finalizeEnvelope(
 		preserveOneToOne(projection, {
@@ -3532,7 +3701,14 @@ function compileSelectMutation(
 	state.parameters.splice(0, 0, ...source.parameters);
 	validateJsonAssignments?.();
 	assertParameterLimit(operation, state.parameters.length);
-	return compileMutationQuery(ast, intent.table, state, deps);
+	return compileMutationQuery(
+		ast,
+		intent.table,
+		state,
+		deps,
+		intent.returning,
+		intent.returningItems,
+	);
 }
 
 /** Compile an insert-select intent (Extracted body of PgAdapter.compileInsertSelect()). */

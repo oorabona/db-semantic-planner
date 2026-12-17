@@ -83,6 +83,104 @@ const nodeRelations = schema({
 	},
 });
 
+it('keeps the issuing composite type through an NQL binding (#1441)', async () => {
+	const client = await (await getTestPool()).connect();
+	try {
+		await client.query(`
+			CREATE TYPE pg_temp.pm_blue AS (n int4, label numeric);
+			CREATE TYPE pg_temp.pm_red AS (n int4, label numeric(3,0));
+			CREATE TEMP TABLE pm_pair_source (id integer PRIMARY KEY, pair pg_temp.pm_blue);
+			CREATE TEMP TABLE pm_widgets (id integer PRIMARY KEY);
+			INSERT INTO pm_pair_source VALUES (1, '(7,1.4)'), (2, '(7,1.4)');
+			INSERT INTO pm_widgets VALUES (8), (9);
+		`);
+		const id = { type: 'integer', primaryKey: true } as const;
+		const pairModel = (dbType: string) =>
+			schema({
+				pm_pair_source: {
+					id,
+					pair: { type: 'text', dbType, dbTypeKind: 'composite' },
+				},
+				pm_widgets: { id },
+			});
+		const blue = pairModel('pg_temp.pm_blue');
+		const red = pairModel('pg_temp.pm_red');
+		const adapter = createPgAdapter(client, { borrowedClient: true });
+		const issuer = createOrm({ schema: blue, adapter });
+		const consumer = createOrm({
+			schema: red,
+			adapter: createPgCompileOnlyAdapter(),
+		});
+		const { intent } = issuer
+			.withCte('pm_bound')
+			.as(issuer.select('pm_pair_source').columns(['pair']))
+			.query((db) => db.select('pm_bound'))
+			.dump();
+		const firstCte = intent.ctes[0];
+		if (firstCte?.kind !== 'simpleCte')
+			throw new Error('Expected a simple source CTE');
+		const body = firstCte.query;
+		const queryBuilder = consumer
+			.select('pm_widgets')
+			.columns(['id'])
+			.where(
+				rawExists(
+					consumer
+						.select('pm_bound' as never)
+						.where(eq('pair', param('(7,1.4)'))),
+				),
+			)
+			.orderBy('id');
+		const query = (
+			queryBuilder as unknown as { buildIntent(): QueryIntent }
+		).buildIntent();
+		for (const withSchema of [false, true]) {
+			const bundle = {
+				bindings: new Map([['pm_bound', body]]),
+				query,
+				...(withSchema && {
+					bindingOutputSchemas: new Map([
+						[
+							'pm_bound',
+							{
+								columns: ['pair'],
+								declaredOutputs: [
+									{
+										outputKey: 'pair',
+										source: {
+											kind: 'modelColumn',
+											table: 'pm_pair_source',
+											column: 'pair',
+										},
+										shape: { kind: 'scalar', cardinality: 'one' },
+									},
+								],
+							},
+						],
+					]),
+				}),
+			};
+			const compiled = adapter.compile(bundle as never, { model: red.model });
+			expect({
+				sql: compiled.sql,
+				parameters: compiled.parameters,
+			}).toStrictEqual({
+				sql: 'WITH pm_bound AS (SELECT pm_pair_source.pair FROM pm_pair_source) SELECT pm_widgets.id FROM pm_widgets WHERE EXISTS (SELECT 1 FROM pm_bound AS pm_bound_sq WHERE pm_bound_sq.pair = CAST($1 AS pg_temp.pm_blue)) ORDER BY pm_widgets.id ASC',
+				parameters: ['(7,1.4)'],
+			});
+			await expect(adapter.execute(compiled)).resolves.toStrictEqual([
+				{ id: 8 },
+				{ id: 9 },
+			]);
+		}
+	} finally {
+		await client.query(
+			'DROP TABLE IF EXISTS pg_temp.pm_widgets, pg_temp.pm_pair_source; DROP TYPE IF EXISTS pg_temp.pm_blue, pg_temp.pm_red',
+		);
+		client.release();
+	}
+});
+
 beforeAll(async () => {
 	await dropSchema(SCHEMA);
 	await createSchema(SCHEMA);
@@ -1797,14 +1895,19 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			async (proof) => {
 				await withBorrowed(async (client, adapter) => {
 					await client.query(`
-						CREATE TEMP TABLE token_seed (id int4, token text) ON COMMIT DROP;
-						CREATE TEMP TABLE token_audit (id int4 PRIMARY KEY, token text) ON COMMIT DROP;
-						INSERT INTO token_seed VALUES (3, 'warm'), (4, 'cool');
+						CREATE TEMP TABLE token_seed (id int4, token uuid) ON COMMIT DROP;
+						CREATE TEMP TABLE token_audit (id int4 PRIMARY KEY, token uuid) ON COMMIT DROP;
+						INSERT INTO token_seed VALUES
+							(3, '00000000-0000-0000-0000-000000000003'),
+							(4, '00000000-0000-0000-0000-000000000004');
 					`);
 					const text = { id, token: { type: 'text', dbType: 'text' } } as const;
 					const definition = schema({
 						token_seed: text,
-						token_audit: text,
+						token_audit: {
+							id,
+							token: { type: 'uuid', dbType: 'pg_catalog.uuid' },
+						},
 						s: text,
 					});
 					const issuer = createOrm({
@@ -1834,7 +1937,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 						sourceQuery: source.query,
 						columns: ['id', 'token'],
 						returning: ['id'],
-						where: any('token', ['warm']),
+						where: any('token', ['00000000-0000-0000-0000-000000000003']),
 					};
 					const program: CompiledNqlQuery =
 						proof === 'immediate'
@@ -1860,13 +1963,17 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 						model: definition.model,
 					});
 					expect(compiled.sql).toContain(
-						'WHERE __dbsp_write_source_1.token = ANY ($1) RETURNING token_audit.id AS id',
+						'WHERE __dbsp_write_source_1.token = ANY (CAST($1 AS pg_catalog.uuid[])) RETURNING token_audit.id AS id',
 					);
-					expect(compiled.parameters).toStrictEqual([['warm']]);
+					expect(compiled.parameters).toStrictEqual([
+						['00000000-0000-0000-0000-000000000003'],
+					]);
 					expect(await adapter.execute(compiled)).toStrictEqual([{ id: 3 }]);
 					expect(
 						(await client.query('SELECT id, token FROM token_audit')).rows,
-					).toStrictEqual([{ id: 3, token: 'warm' }]);
+					).toStrictEqual([
+						{ id: 3, token: '00000000-0000-0000-0000-000000000003' },
+					]);
 				});
 			},
 		);
@@ -2076,7 +2183,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 				issue: '#1457',
 			},
 		])(
-			'keeps main’s positional array guard for $leftType and $rightType ($issue)',
+			'guards local positional arrays for $leftType and $rightType ($issue)',
 			async ({ leftType, rightType, guardType }) => {
 				await withBorrowed(async (client, adapter) => {
 					if (guardType === 'pg_catalog.varchar[]') {
@@ -2143,7 +2250,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					);
 					expect(compiled.parameters).toStrictEqual([['fallback', null]]);
 					expect(compiled.sql).toBe(
-						`WITH RECURSIVE merged AS (SELECT review_left.id, review_left.tags FROM review_left UNION ALL SELECT review_right.id, review_right.tags FROM review_right) SELECT merged.id, COALESCE(merged.tags, ${arrayNullGuard('$1', guardType, 'coalesce')}) AS v FROM merged ORDER BY merged.id ASC`,
+						"WITH RECURSIVE merged AS (SELECT review_left.id, review_left.tags FROM review_left UNION ALL SELECT review_right.id, review_right.tags FROM review_right) SELECT merged.id, (SELECT __dbsp_array_result.value FROM (SELECT COALESCE(merged.tags, $1) AS value) AS __dbsp_array_result WHERE CASE WHEN NOT (($1)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('coalesce: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS v FROM merged ORDER BY merged.id ASC",
 					);
 					expect(await adapter.execute(compiled)).toStrictEqual([
 						{ id: 1, v: ['blue', null] },

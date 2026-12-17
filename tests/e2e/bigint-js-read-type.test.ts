@@ -59,6 +59,57 @@ const bigintReadSchema = schema({
 	},
 });
 
+it('carries a joined composite type through a flat NQL binding (#1412)', async () => {
+	const client = await (await getTestPool()).connect();
+	try {
+		await client.query(`
+			CREATE TYPE pg_temp.probe_pair AS (k int4, value text);
+			CREATE TEMP TABLE users (id integer PRIMARY KEY);
+			CREATE TEMP TABLE posts (
+				id integer PRIMARY KEY,
+				"authorId" integer REFERENCES users,
+				pair pg_temp.probe_pair
+			);
+			INSERT INTO users VALUES (1), (2);
+			INSERT INTO posts VALUES (101, 1, '(1,hi)'), (102, 2, '(2,lo)');
+		`);
+		const definition = schema({
+			users: { id: { type: 'integer', primaryKey: true } },
+			posts: {
+				id: { type: 'integer', primaryKey: true },
+				authorId: ref('users', { as: 'author', inverse: 'posts' }),
+				pair: {
+					type: 'text',
+					dbType: 'pg_temp.probe_pair',
+					dbTypeKind: 'composite',
+				},
+			},
+		});
+		const orm = createOrm({
+			schema: definition,
+			adapter: createPgAdapter(client, {
+				borrowedClient: true,
+			}),
+			suppressDxWarnings: true,
+		});
+		const read = orm.nql`users | select id, posts.pair as pairs | flat | bind p
+p | where pairs = ${'(1,hi)'} | select id`;
+		const dumped = read.dump();
+		if (!('params' in dumped)) throw new Error('Expected a read dump');
+		const { sql: compiledSql, params } = dumped;
+		expect({ sql: compiledSql, params }).toStrictEqual({
+			sql: 'WITH p AS (SELECT users.id, posts.pair AS pairs FROM users LEFT JOIN posts AS posts ON users.id = posts."authorId") SELECT p.id FROM p WHERE p.pairs = CAST($1 AS pg_temp.probe_pair)',
+			params: ['(1,hi)'],
+		});
+		await expect(read.all()).resolves.toStrictEqual([{ id: 1 }]);
+	} finally {
+		await client.query(
+			'DROP TABLE IF EXISTS pg_temp.posts, pg_temp.users; DROP TYPE IF EXISTS pg_temp.probe_pair',
+		);
+		client.release();
+	}
+});
+
 async function createFixtures(): Promise<void> {
 	const pool = await getTestPool();
 	await sql`
@@ -1724,10 +1775,23 @@ describe('characterisation: values read through local relations (#1237)', () => 
 			name: 'text',
 			lower: { type: 'bigint', js: 'bigint' },
 		},
+		author_meta: {
+			code: { type: 'text', primaryKey: true },
+			authorId: 'integer',
+		},
+		snake_authors: {
+			id: { type: 'integer', primaryKey: true },
+			observedAt: { type: 'bigint', js: 'bigint' },
+		},
+		snake_articles: {
+			id: { type: 'integer', primaryKey: true },
+			authorId: ref('snake_authors', { as: 'author' }),
+		},
 		articles: {
 			id: { type: 'integer', primaryKey: true },
 			title: 'text',
 			authorId: ref('authors', { as: 'author' }),
+			editorId: ref('authors', { as: 'editor' }),
 		},
 		posts: {
 			id: { type: 'integer', primaryKey: true },
@@ -1749,6 +1813,42 @@ describe('characterisation: values read through local relations (#1237)', () => 
 			}) as any,
 		};
 	};
+	const localWithIncludeStrategy = async (
+		strategy: 'join' | 'lateral' | 'json_agg',
+		dbCasing?: 'snake_case',
+	) => {
+		const model = new Proxy(localSchema.model, {
+			get(target, property) {
+				if (property === 'getRelation')
+					return (name: string) => {
+						const relation = target.getRelation(name);
+						return relation?.name === 'author'
+							? { ...relation, includeStrategy: strategy }
+							: relation;
+					};
+				if (property === 'getRelationsFrom')
+					return (name: string) =>
+						target
+							.getRelationsFrom(name)
+							.map((relation) =>
+								relation.name === 'author'
+									? { ...relation, includeStrategy: strategy }
+									: relation,
+							);
+				const value = Reflect.get(target, property, target);
+				return typeof value === 'function' ? value.bind(target) : value;
+			},
+		});
+		return createOrm({
+			model,
+			adapter: createPgAdapter(await getTestPool(), {
+				model,
+				schemaName: LOCAL,
+				...(dbCasing !== undefined && { dbCasing }),
+			}),
+			suppressDxWarnings: true,
+		}) as any;
+	};
 
 	beforeAll(async () => {
 		await dropSchema(LOCAL);
@@ -1757,10 +1857,16 @@ describe('characterisation: values read through local relations (#1237)', () => 
 		await pool.query(`
 			CREATE TABLE ${LOCAL}.users (id int PRIMARY KEY, name text, amount bigint, "observedAt" bigint);
 			INSERT INTO ${LOCAL}.users VALUES (1, 'ADA', ${WRITTEN_BIGINT}, ${WRITTEN_BIGINT});
-			CREATE TABLE ${LOCAL}.authors (id int PRIMARY KEY, name text, lower bigint);
-			INSERT INTO ${LOCAL}.authors VALUES (1, 'ADA', 7);
-			CREATE TABLE ${LOCAL}.articles (id int PRIMARY KEY, title text, "authorId" int);
-			INSERT INTO ${LOCAL}.articles VALUES (10, 't', 1);
+			CREATE TABLE ${LOCAL}.authors (id int PRIMARY KEY, name text, lower bigint, extra text);
+			INSERT INTO ${LOCAL}.authors VALUES (1, 'ADA', ${WRITTEN_BIGINT}, 'server-extra');
+			CREATE TABLE ${LOCAL}.author_meta (code text PRIMARY KEY, "authorId" int, other_extra text);
+			INSERT INTO ${LOCAL}.author_meta VALUES ('a', 1, 'other-server-extra');
+			CREATE TABLE ${LOCAL}.snake_authors (id int PRIMARY KEY, observed_at bigint, "observedAt" bigint, blob bytea);
+			INSERT INTO ${LOCAL}.snake_authors VALUES (1, ${WRITTEN_BIGINT}, 42, decode('00ff', 'hex'));
+			CREATE TABLE ${LOCAL}.snake_articles (id int PRIMARY KEY, author_id int);
+			INSERT INTO ${LOCAL}.snake_articles VALUES (1, 1);
+			CREATE TABLE ${LOCAL}.articles (id int PRIMARY KEY, title text, "authorId" int, "editorId" int);
+			INSERT INTO ${LOCAL}.articles VALUES (10, 't', 1, 1);
 			CREATE TABLE ${LOCAL}.posts (id int PRIMARY KEY, "authorId" int, amount bigint);
 			INSERT INTO ${LOCAL}.posts VALUES (10, 1, 39), (11, 1, 42);
 		`);
@@ -1771,20 +1877,835 @@ describe('characterisation: values read through local relations (#1237)', () => 
 		await closeTestDb();
 	});
 
-	it("returns a body's unaliased expression in a star include payload", async () => {
+	it("requires an alias for a body's expression in a star include payload", async () => {
 		const { orm } = await local();
-		expect(
-			await orm.nql`with authors as (authors | select id, lower(name))
+		await expect(
+			orm.nql`with authors as (authors | select id, lower(name))
 articles | select title, author.*`.all(),
-		).toEqual([{ title: 't', author: { id: 1, lower: 'ada' } }]);
+		).rejects.toThrow(/unnamed expression/);
+		expect(
+			await orm.nql`with authors as (authors | select id, lower(name) as nickname)
+articles | select title, author.*`.all(),
+		).toEqual([{ title: 't', author: { id: 1, nickname: 'ada' } }]);
 	});
 
-	it("returns a body's unaliased expression in an include payload as text", async () => {
+	it("requires an alias for a body's named relation column", async () => {
 		const { orm } = await local();
+		await expect(
+			orm.nql`with authors as (authors | select id, lower(name))
+articles | select title, author.lower`.all(),
+		).rejects.toThrow(/does not project 'lower'/);
 		expect(
 			await orm.nql`with authors as (authors | select id, lower(name))
-articles | select title, author.lower`.all(),
-		).toEqual([{ title: 't', author: { lower: 'ada' } }]);
+authors | select *`.all(),
+		).toEqual([{ id: 1, lower: 'ada' }]);
+	});
+
+	it('preserves undeclared server keys in a local physical-star include (#1499)', async () => {
+		const pool = await getTestPool();
+		const partialSchema = schema({
+			authors: {
+				id: { type: 'integer', primaryKey: true },
+				name: 'text',
+			},
+			articles: {
+				id: { type: 'integer', primaryKey: true },
+				title: 'text',
+				authorId: ref('authors', { as: 'author' }),
+			},
+		});
+		const adapter = createPgAdapter(pool, {
+			model: partialSchema.model,
+			schemaName: LOCAL,
+		});
+		const orm = createOrm({
+			schema: partialSchema,
+			adapter,
+			suppressDxWarnings: true,
+		}) as any;
+		const root = await orm.select('authors').columns(['*']).all();
+		expect(root[0]).toMatchObject({ extra: 'server-extra' });
+		const read = orm.nql`with authors as (authors | select *)
+articles | select title, author.*`;
+		expect([read.dump().sql, read.dump().params]).toStrictEqual([
+			"WITH authors AS (SELECT authors.* FROM local_relation_reads_e2e.authors) SELECT articles.title, COALESCE((SELECT json_agg(jsonb_build_array(to_jsonb(__t__.*), jsonb_build_object('id', __t__.id, 'name', __t__.name)) ORDER BY __t__.id ASC NULLS LAST) FROM authors AS __t__ WHERE __t__.id = articles.\"authorId\"), '[]'::json) AS author_json FROM local_relation_reads_e2e.articles",
+			[],
+		]);
+		expect(await read.all()).toEqual([
+			{
+				title: 't',
+				author: {
+					id: 1,
+					name: 'ADA',
+					lower: 9_007_199_254_740_992,
+					extra: 'server-extra',
+				},
+			},
+		]);
+		await pool.query(`
+			ALTER TABLE ${LOCAL}.authors ADD COLUMN __t__ text DEFAULT 'shadow';
+			ALTER TABLE ${LOCAL}.authors ADD COLUMN undeclared_time timestamptz DEFAULT '2020-01-02 03:04:05+00';
+		`);
+		try {
+			const rootWithHomonym = await orm.select('authors').columns(['*']).all();
+			expect(rootWithHomonym[0]).toMatchObject({ __t__: 'shadow' });
+			expect(rootWithHomonym[0].undeclared_time).toEqual(
+				new Date('2020-01-02T03:04:05.000Z'),
+			);
+			expect(
+				await orm.nql`with authors as (authors | select *)
+articles | select title, author.*`.all(),
+			).toEqual([
+				{
+					title: 't',
+					author: {
+						id: 1,
+						name: 'ADA',
+						lower: 9_007_199_254_740_992,
+						extra: 'server-extra',
+						__t__: 'shadow',
+						undeclared_time: '2020-01-02T03:04:05+00:00',
+					},
+				},
+			]);
+		} finally {
+			await pool.query(`
+				ALTER TABLE ${LOCAL}.authors DROP COLUMN undeclared_time;
+				ALTER TABLE ${LOCAL}.authors DROP COLUMN __t__;
+			`);
+		}
+	});
+
+	it('keeps a local physical-star include under its relation key (#1517)', async () => {
+		const { orm } = await local();
+		const rows = await orm.nql`with authors as (authors | select *)
+articles | select title, author.*`.all();
+		expect(rows).toMatchObject([
+			{
+				title: 't',
+				author: {
+					id: 1,
+					name: 'ADA',
+					lower: WRITTEN_BIGINT,
+				},
+			},
+		]);
+		expect(Object.hasOwn(rows[0], 'lower')).toBe(false);
+	});
+
+	it('keeps a root alias outside an open local include (#1535)', async () => {
+		const { orm } = await local();
+		const read = (owner: any) =>
+			owner.nql`with authors as (authors | select *)
+articles | select title as "author.rootValue", author.*`.all();
+		const expected = [
+			{
+				'author.rootValue': 't',
+				author: {
+					id: 1,
+					name: 'ADA',
+					lower: WRITTEN_BIGINT,
+					extra: 'server-extra',
+				},
+			},
+		];
+		expect(await read(orm)).toEqual(expected);
+		for (const strategy of ['join', 'lateral'] as const)
+			expect(await read(await localWithIncludeStrategy(strategy))).toEqual(
+				expected,
+			);
+	});
+
+	it('nests a JOIN child inside its open local parent (#1546)', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query(`
+				CREATE TEMP TABLE p03_profiles (id int PRIMARY KEY, label text);
+				CREATE TEMP TABLE p03_open_authors (id int PRIMARY KEY, name text, extra text, "profileId" int);
+				CREATE TEMP TABLE p03_open_articles (id int PRIMARY KEY, title text, "authorId" int);
+				INSERT INTO p03_profiles VALUES (2, 'expert');
+				INSERT INTO p03_open_authors VALUES (1, 'ADA', 'server-extra', 2);
+				INSERT INTO p03_open_articles VALUES (10, 't', 1);
+			`);
+			const definition = schema({
+				p03_profiles: {
+					id: { type: 'integer', primaryKey: true },
+					label: 'text',
+				},
+				p03_open_authors: {
+					id: { type: 'integer', primaryKey: true },
+					name: 'text',
+					profileId: ref('p03_profiles', { as: 'profile' }),
+				},
+				p03_open_articles: {
+					id: { type: 'integer', primaryKey: true },
+					title: 'text',
+					authorId: ref('p03_open_authors', { as: 'author' }),
+				},
+			});
+			const model = new Proxy(definition.model, {
+				get(target, property) {
+					if (property === 'getRelation')
+						return (name: string) => {
+							const relation = target.getRelation(name);
+							return relation
+								? { ...relation, includeStrategy: 'join' as const }
+								: relation;
+						};
+					if (property === 'getRelationsFrom')
+						return (name: string) =>
+							target.getRelationsFrom(name).map((relation) => ({
+								...relation,
+								includeStrategy: 'join' as const,
+							}));
+					const value = Reflect.get(target, property, target);
+					return typeof value === 'function' ? value.bind(target) : value;
+				},
+			});
+			const orm = createOrm({
+				model,
+				adapter: createPgAdapter(client, { borrowedClient: true, model }),
+				suppressDxWarnings: true,
+			}) as any;
+			const read = orm.nql`with p03_open_authors as (p03_open_authors | select *)
+p03_open_articles | select title, author.*, author.profile.*`;
+			await expect(read.all()).resolves.toEqual([
+				{
+					title: 't',
+					author: {
+						id: 1,
+						name: 'ADA',
+						extra: 'server-extra',
+						profileId: 2,
+						profile: { id: 2, label: 'expert' },
+					},
+				},
+			]);
+			const openChild = orm.nql`with p03_profiles as (p03_profiles | select *), p03_open_authors as (p03_open_authors | select *)
+p03_open_articles | select title, author.*, author.profile.*`;
+			expect([openChild.dump().sql, openChild.dump().params]).toStrictEqual([
+				'WITH p03_profiles AS (SELECT p03_profiles.* FROM p03_profiles), p03_open_authors AS (SELECT p03_open_authors.* FROM p03_open_authors) SELECT p03_open_articles.title, author.*, author.id AS __dbsp_presence_author, profile.*, profile.id AS "__dbsp_presence_author.profile" FROM p03_open_articles JOIN p03_open_authors AS author ON p03_open_articles."authorId" = author.id JOIN p03_profiles AS profile ON author."profileId" = profile.id',
+				[],
+			]);
+			await expect(openChild.all()).resolves.toEqual([
+				{
+					title: 't',
+					author: {
+						id: 1,
+						name: 'ADA',
+						extra: 'server-extra',
+						profileId: 2,
+						profile: { id: 2, label: 'expert' },
+					},
+				},
+			]);
+		} finally {
+			client.release(true);
+		}
+	});
+
+	it('refuses an unnamed expression through a local star relay (#1536)', async () => {
+		const { orm } = await local();
+		await expect(
+			orm.nql`with raw_authors as (authors | select id, lower(name)), authors as (raw_authors | select *)
+articles | select title, author.*`.all(),
+		).rejects.toThrow(/cannot enumerate an unnamed expression/);
+	});
+
+	it('reads a local homonym from a later NQL CTE body (#1538)', async () => {
+		const { orm } = await local();
+		const raw = await (await getTestPool()).query(
+			`WITH authors AS (SELECT id, lower(name) AS nickname FROM ${LOCAL}.authors), late AS (SELECT authors.id, authors.nickname FROM authors) SELECT late.id, late.nickname FROM late`,
+		);
+		const query = orm.nql`with authors as (authors | select id, lower(name) as nickname), late as (authors | select id, nickname)
+late | select id, nickname`;
+		expect(raw.rows).toEqual([{ id: 1, nickname: 'ada' }]);
+		expect([query.dump().sql, query.dump().params]).toStrictEqual([
+			'WITH authors AS (SELECT authors.id, lower(authors.name) AS nickname FROM local_relation_reads_e2e.authors), late AS (SELECT authors.id, authors.nickname FROM authors) SELECT late.id, late.nickname FROM late',
+			[],
+		]);
+		expect(await query.all()).toEqual([{ id: 1, nickname: 'ada' }]);
+		await expect(
+			orm.nql`with late as (authors | select id, nickname), authors as (authors | select id, lower(name) as nickname)
+late | select id`.all(),
+		).rejects.toThrow(/nickname/);
+		await expect(
+			orm.nql`with late as (authors | where nickname = 'ada' | select id), authors as (authors | select id, lower(name) as nickname)
+late | select id`.all(),
+		).rejects.toThrow(/nickname/);
+		await expect(
+			orm.nql`with late as (authors | order by nickname | select id), authors as (authors | select id, lower(name) as nickname)
+late | select id`.all(),
+		).rejects.toThrow(/nickname/);
+	});
+
+	it('refuses a wildcard JSON include over a star mixed with another target (#1502)', async () => {
+		const { orm } = await local();
+		await expect(
+			orm.nql`with authors as (authors | select *, lower(name) as nickname)
+articles | select title, author.*`.all(),
+		).rejects.toThrow(/mixed or multi-range open star/);
+	});
+
+	it('refuses a wildcard JSON include over multiple physical ranges (#1506)', async () => {
+		const { orm, adapter } = await local();
+		const body = orm
+			.select('authors')
+			.join('author_meta', {
+				as: 'm',
+				on: eq('authors.id', exprRef('m.authorId')),
+			})
+			.columns([star()]);
+		const consumer = orm
+			.select('articles')
+			.columns(['title'])
+			.include('author');
+		expect(() =>
+			adapter.compileCteQuery(
+				{
+					kind: 'cteQuery',
+					ctes: [
+						{ kind: 'simpleCte', name: 'authors', query: body.buildIntent() },
+					],
+					query: consumer.buildIntent(),
+				} as never,
+				{ model: localSchema.model, schemaName: LOCAL },
+			),
+		).toThrow(/mixed or multi-range open star/);
+	});
+
+	it('retains a star key and an added alias, then refuses a real alias collision (#1500)', async () => {
+		const { orm } = await local();
+		const read = () =>
+			orm.nql`with authors as (authors | select *)
+articles | select title, author.*, author.name as display`.all();
+		expect(await read()).toEqual([
+			{
+				title: 't',
+				author: {
+					id: 1,
+					name: 'ADA',
+					lower: WRITTEN_BIGINT,
+					extra: 'server-extra',
+					display: 'ADA',
+				},
+			},
+		]);
+		const pool = await getTestPool();
+		await pool.query(
+			`ALTER TABLE ${LOCAL}.authors ADD COLUMN display text DEFAULT 'physical-display'`,
+		);
+		try {
+			await expect(read()).rejects.toThrow(/conflicting public key 'display'/);
+		} finally {
+			await pool.query(`ALTER TABLE ${LOCAL}.authors DROP COLUMN display`);
+		}
+	});
+
+	it('keeps every server position in a terminal flat local star (#1501)', async () => {
+		const { orm } = await local();
+		expect(
+			await orm.nql`with authors as (authors | select *)
+articles | select title, author.* | flat`.all(),
+		).toEqual([
+			{
+				title: 't',
+				'author.id': 1,
+				'author.name': 'ADA',
+				'author.lower': WRITTEN_BIGINT,
+				'author.extra': 'server-extra',
+			},
+		]);
+		expect(
+			await orm.nql`with authors as (authors | select *, lower(name) as nickname)
+articles | select title, author.* | flat`.all(),
+		).toEqual([
+			{
+				title: 't',
+				'author.id': 1,
+				'author.name': 'ADA',
+				'author.lower': WRITTEN_BIGINT,
+				'author.extra': 'server-extra',
+				'author.nickname': 'ada',
+			},
+		]);
+	});
+
+	it('refuses a local JSON key collision after adapter casing (#1511)', async () => {
+		const adapter = createPgAdapter(await getTestPool(), {
+			model: localSchema.model,
+			schemaName: LOCAL,
+			dbCasing: 'snake_case',
+		});
+		const orm = createOrm({
+			schema: localSchema,
+			adapter,
+			suppressDxWarnings: true,
+		}) as any;
+		const parsed = compileNql(
+			'with snake_authors as (snake_authors | select *)\nsnake_articles | select author.*',
+			localSchema.model,
+		);
+		expect(parsed.errors).toEqual([]);
+		const compiled = adapter.compile(parsed.ast!, { model: localSchema.model });
+		expect(compiled.sql).toContain('to_jsonb');
+		await expect(adapter.execute(compiled)).rejects.toThrow(
+			/conflicting public key 'observedAt'/,
+		);
+		await expect(
+			orm.nql`with snake_authors as (snake_authors | select *)
+snake_articles | select author.*`.all(),
+		).rejects.toThrow(/conflicting public key 'observedAt'/);
+	});
+
+	it('deduplicates one local JSON position and preserves an own __proto__ key (#1511)', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query(`
+				CREATE TEMP TABLE p03_proto_authors (id int4 PRIMARY KEY, name text, "__proto__" jsonb);
+				CREATE TEMP TABLE p03_proto_articles (id int4 PRIMARY KEY, "authorId" int4);
+				INSERT INTO p03_proto_authors VALUES (1, 'ADA', '{"probe":"owned"}');
+				INSERT INTO p03_proto_articles VALUES (2, 1);
+			`);
+			const definition = schema({
+				p03_proto_authors: {
+					id: { type: 'integer', primaryKey: true },
+					name: 'text',
+				},
+				p03_proto_articles: {
+					id: { type: 'integer', primaryKey: true },
+					authorId: ref('p03_proto_authors', { as: 'author' }),
+				},
+			});
+			const orm = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(client, { borrowedClient: true }),
+				suppressDxWarnings: true,
+			}) as any;
+			const rows =
+				await orm.nql`with p03_proto_authors as (p03_proto_authors | select *)
+p03_proto_articles | select author.*, author.name`.all();
+			expect(rows).toHaveLength(1);
+			expect(rows[0].author).toMatchObject({ id: 1, name: 'ADA' });
+			expect(Object.hasOwn(rows[0].author, '__proto__')).toBe(true);
+			expect(
+				Object.getOwnPropertyDescriptor(rows[0].author, '__proto__')?.value,
+			).toStrictEqual({ probe: 'owned' });
+			expect(Object.getPrototypeOf(rows[0].author)).toBe(Object.prototype);
+		} finally {
+			await client.query(
+				'DROP TABLE IF EXISTS pg_temp.p03_proto_articles, pg_temp.p03_proto_authors',
+			);
+			client.release();
+		}
+	});
+
+	it('keeps known casing and an undeclared bytea in a flat local star (#1501)', async () => {
+		const pool = await getTestPool();
+		await pool.query(
+			`ALTER TABLE ${LOCAL}.snake_authors DROP COLUMN "observedAt"`,
+		);
+		try {
+			const adapter = createPgAdapter(pool, {
+				model: localSchema.model,
+				schemaName: LOCAL,
+				dbCasing: 'snake_case',
+			});
+			const orm = createOrm({
+				schema: localSchema,
+				adapter,
+				suppressDxWarnings: true,
+			}) as any;
+			const flatRead = orm.nql`with snake_authors as (snake_authors | select *)
+snake_articles | select author.* | flat`;
+			expect(await flatRead.all()).toEqual([
+				{
+					'author.id': 1,
+					'author.observedAt': WRITTEN_BIGINT,
+					'author.blob': Buffer.from([0, 255]),
+				},
+			]);
+		} finally {
+			await pool.query(
+				`ALTER TABLE ${LOCAL}.snake_authors ADD COLUMN "observedAt" bigint DEFAULT 42`,
+			);
+		}
+	});
+
+	it('keeps both equal-width open stars from the same local source (#1505)', async () => {
+		const { orm } = await local();
+		expect(
+			await orm.nql`with authors as (authors | select *)
+articles | select author.*, editor.* | flat`.all(),
+		).toEqual([
+			{
+				'author.id': 1,
+				'author.name': 'ADA',
+				'author.lower': WRITTEN_BIGINT,
+				'author.extra': 'server-extra',
+				'editor.id': 1,
+				'editor.name': 'ADA',
+				'editor.lower': WRITTEN_BIGINT,
+				'editor.extra': 'server-extra',
+			},
+		]);
+	});
+
+	it('uses distinct PostgreSQL table IDs for open flat stars from separate local sources (#1553)', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query(`
+				CREATE TEMP TABLE p03_join_alpha (id int4 PRIMARY KEY, value text, extra text);
+				CREATE TEMP TABLE p03_join_beta (id int4 PRIMARY KEY, value text, extra text, other text);
+				CREATE TEMP TABLE p03_join_root (id int4 PRIMARY KEY, "alphaId" int4, "betaId" int4);
+				INSERT INTO p03_join_alpha VALUES (1, 'A', 'alpha-extra');
+				INSERT INTO p03_join_beta VALUES (2, 'B', 'beta-extra', 'beta-only');
+				INSERT INTO p03_join_root VALUES (3, 1, 2);
+			`);
+			const definition = schema({
+				p03_join_alpha: {
+					id: { type: 'integer', primaryKey: true },
+					value: 'text',
+				},
+				p03_join_beta: {
+					id: { type: 'integer', primaryKey: true },
+					value: 'text',
+				},
+				p03_join_root: {
+					id: { type: 'integer', primaryKey: true },
+					alphaId: ref('p03_join_alpha', { as: 'alpha' }),
+					betaId: ref('p03_join_beta', { as: 'beta' }),
+				},
+			});
+			const orm = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(client, { borrowedClient: true }),
+				suppressDxWarnings: true,
+			}) as any;
+			const read = orm.nql`with p03_join_alpha as (p03_join_alpha | select *), p03_join_beta as (p03_join_beta | select *)
+p03_join_root | select alpha.*, beta.* | flat`;
+			expect([read.dump().sql, read.dump().params]).toStrictEqual([
+				'WITH p03_join_alpha AS (SELECT p03_join_alpha.* FROM p03_join_alpha), p03_join_beta AS (SELECT p03_join_beta.* FROM p03_join_beta) SELECT alpha.*, beta.* FROM p03_join_root JOIN p03_join_alpha AS alpha ON p03_join_root."alphaId" = alpha.id JOIN p03_join_beta AS beta ON p03_join_root."betaId" = beta.id',
+				[],
+			]);
+			const described = await client.query({
+				text: read.dump().sql,
+				rowMode: 'array',
+			});
+			expect(described.fields.map((field) => field.name)).toEqual([
+				'id',
+				'value',
+				'extra',
+				'id',
+				'value',
+				'extra',
+				'other',
+			]);
+			expect(described.fields[0]?.tableID).toBeGreaterThan(0);
+			expect(described.fields[0]?.tableID).toBe(described.fields[2]?.tableID);
+			expect(described.fields[3]?.tableID).toBe(described.fields[6]?.tableID);
+			expect(described.fields[3]?.tableID).not.toBe(
+				described.fields[0]?.tableID,
+			);
+			expect(await read.all()).toEqual([
+				{
+					'alpha.id': 1,
+					'alpha.value': 'A',
+					'alpha.extra': 'alpha-extra',
+					'beta.id': 2,
+					'beta.value': 'B',
+					'beta.extra': 'beta-extra',
+					'beta.other': 'beta-only',
+				},
+			]);
+		} finally {
+			await client.query(
+				'DROP TABLE IF EXISTS pg_temp.p03_join_root, pg_temp.p03_join_alpha, pg_temp.p03_join_beta',
+			);
+			client.release();
+		}
+	});
+
+	it('binds two equal-width local stars beside a fixed result (#1543)', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			INSERT INTO ${LOCAL}.authors VALUES (2, 'BEA', 42, 'editor-extra');
+			UPDATE ${LOCAL}.articles SET "editorId" = 2 WHERE id = 10;
+		`);
+		try {
+			const { orm } = await local();
+			await expect(
+				orm.nql`with authors as (authors | select *)
+articles | select title, author.*, editor.* | flat`.all(),
+			).resolves.toEqual([
+				{
+					title: 't',
+					'author.id': 1,
+					'author.name': 'ADA',
+					'author.lower': WRITTEN_BIGINT,
+					'author.extra': 'server-extra',
+					'editor.id': 2,
+					'editor.name': 'BEA',
+					'editor.lower': 42n,
+					'editor.extra': 'editor-extra',
+				},
+			]);
+		} finally {
+			await pool.query(`
+				UPDATE ${LOCAL}.articles SET "editorId" = 1 WHERE id = 10;
+				DELETE FROM ${LOCAL}.authors WHERE id = 2;
+			`);
+		}
+	});
+
+	it('keeps undeclared local star fields with JOIN and LATERAL includes (#1510)', async () => {
+		for (const strategy of ['join', 'lateral'] as const) {
+			const orm = await localWithIncludeStrategy(strategy);
+			const nestedRead = orm.nql`with authors as (authors | select *)
+articles | select title, author.*`;
+			const nestedDump = nestedRead.dump();
+			expect([nestedDump.sql, nestedDump.params]).toStrictEqual([
+				strategy === 'join'
+					? 'WITH authors AS (SELECT authors.* FROM local_relation_reads_e2e.authors) SELECT articles.title, author.*, author.id AS __dbsp_presence_author FROM local_relation_reads_e2e.articles JOIN authors AS author ON articles."authorId" = author.id'
+					: 'WITH authors AS (SELECT authors.* FROM local_relation_reads_e2e.authors) SELECT articles.title, authors_lat_0.* FROM local_relation_reads_e2e.articles LEFT JOIN LATERAL (SELECT authors_inner_0.*, authors_inner_0.id AS __dbsp_presence_author FROM authors AS authors_inner_0 WHERE authors_inner_0.id = articles."authorId") AS authors_lat_0 ON true',
+				[],
+			]);
+			const nested = await nestedRead.all();
+			expect(nested).toEqual([
+				{
+					title: 't',
+					author: {
+						id: 1,
+						name: 'ADA',
+						lower: WRITTEN_BIGINT,
+						extra: 'server-extra',
+					},
+				},
+			]);
+			const flattened = await orm.nql`with authors as (authors | select *)
+articles | select title, author.* | flat`.all();
+			expect(flattened).toEqual([
+				{
+					title: 't',
+					'author.id': 1,
+					'author.name': 'ADA',
+					'author.lower': WRITTEN_BIGINT,
+					'author.extra': 'server-extra',
+				},
+			]);
+		}
+	});
+
+	it('keeps explicit local JOIN and LATERAL include selections narrow (#1534)', async () => {
+		for (const strategy of ['join', 'lateral'] as const) {
+			const orm = await localWithIncludeStrategy(strategy);
+			const read = orm.nql`with authors as (authors | select *)
+articles | select title, author.name as display`;
+			expect({
+				sql: read.dump().sql,
+				params: read.dump().params,
+				rows: await read.all(),
+			}).toEqual({
+				sql:
+					strategy === 'join'
+						? 'WITH authors AS (SELECT authors.* FROM local_relation_reads_e2e.authors) SELECT articles.title, author.name AS "author.display", author.id AS __dbsp_presence_author FROM local_relation_reads_e2e.articles JOIN authors AS author ON articles."authorId" = author.id'
+						: 'WITH authors AS (SELECT authors.* FROM local_relation_reads_e2e.authors) SELECT articles.title, authors_lat_0.name AS "author.display", authors_lat_0.__dbsp_presence_author AS __dbsp_presence_author FROM local_relation_reads_e2e.articles LEFT JOIN LATERAL (SELECT authors_inner_0.name, authors_inner_0.id AS __dbsp_presence_author FROM authors AS authors_inner_0 WHERE authors_inner_0.id = articles."authorId") AS authors_lat_0 ON true',
+				params: [],
+				rows: [{ title: 't', author: { display: 'ADA' } }],
+			});
+		}
+	});
+
+	it('uses local CTE column spelling inside a snake_case LATERAL include (#1558)', async () => {
+		const orm = await localWithIncludeStrategy('lateral', 'snake_case');
+		const read = orm.nql`with snake_authors as (snake_authors | select *)
+snake_articles | select id, author.observedAt`;
+		expect([read.dump().sql, read.dump().params]).toStrictEqual([
+			'WITH snake_authors AS (SELECT snake_authors.* FROM local_relation_reads_e2e.snake_authors) SELECT snake_articles.id, snake_authors_lat_0.observed_at AS "author.observedAt", snake_authors_lat_0.__dbsp_presence_author AS __dbsp_presence_author FROM local_relation_reads_e2e.snake_articles LEFT JOIN LATERAL (SELECT snake_authors_inner_0.observed_at, snake_authors_inner_0.id AS __dbsp_presence_author FROM snake_authors AS snake_authors_inner_0 WHERE snake_authors_inner_0.id = snake_articles.author_id) AS snake_authors_lat_0 ON true',
+			[],
+		]);
+		await expect(read.all()).resolves.toEqual([
+			{ id: 1, author: { observedAt: WRITTEN_BIGINT } },
+		]);
+	});
+
+	it('keeps a local wildcard and an explicit alias as separate include targets (#1547)', async () => {
+		for (const strategy of ['join', 'lateral'] as const) {
+			const orm = await localWithIncludeStrategy(strategy);
+			const read = orm.nql`with authors as (authors | select *)
+articles | select title, author.*, author.name as display`;
+			await expect(read.all()).resolves.toEqual([
+				{
+					title: 't',
+					author: {
+						id: 1,
+						name: 'ADA',
+						lower: WRITTEN_BIGINT,
+						extra: 'server-extra',
+						display: 'ADA',
+					},
+				},
+			]);
+			const reversed = orm.nql`with authors as (authors | select *)
+articles | select title, author.name as display, author.*`;
+			expect([reversed.dump().sql, reversed.dump().params]).toStrictEqual([
+				strategy === 'join'
+					? 'WITH authors AS (SELECT authors.* FROM local_relation_reads_e2e.authors) SELECT articles.title, author.*, author.name AS "author.display", author.id AS __dbsp_presence_author FROM local_relation_reads_e2e.articles JOIN authors AS author ON articles."authorId" = author.id'
+					: 'WITH authors AS (SELECT authors.* FROM local_relation_reads_e2e.authors) SELECT articles.title, authors_lat_0.*, authors_lat_0.name AS "author.display" FROM local_relation_reads_e2e.articles LEFT JOIN LATERAL (SELECT authors_inner_0.*, authors_inner_0.id AS __dbsp_presence_author FROM authors AS authors_inner_0 WHERE authors_inner_0.id = articles."authorId") AS authors_lat_0 ON true',
+				[],
+			]);
+			await expect(reversed.all()).resolves.toEqual([
+				{
+					title: 't',
+					author: {
+						id: 1,
+						name: 'ADA',
+						lower: WRITTEN_BIGINT,
+						extra: 'server-extra',
+						display: 'ADA',
+					},
+				},
+			]);
+			await expect(
+				orm.nql`with authors as (authors | select *)
+articles | select title, author.*, author.name as display | flat`.all(),
+			).resolves.toEqual([
+				{
+					title: 't',
+					'author.id': 1,
+					'author.name': 'ADA',
+					'author.lower': WRITTEN_BIGINT,
+					'author.extra': 'server-extra',
+					display: 'ADA',
+				},
+			]);
+		}
+	});
+
+	it('retains two distinct aliases of one open include column (#1555)', async () => {
+		for (const strategy of ['join', 'lateral'] as const) {
+			const orm = await localWithIncludeStrategy(strategy);
+			const read = orm.nql`with authors as (authors | select *)
+articles | select title, author.*, author.name as display, author.name as label`;
+			expect([read.dump().sql, read.dump().params]).toStrictEqual([
+				strategy === 'join'
+					? 'WITH authors AS (SELECT authors.* FROM local_relation_reads_e2e.authors) SELECT articles.title, author.*, author.name AS "author.display", author.name AS "author.label", author.id AS __dbsp_presence_author FROM local_relation_reads_e2e.articles JOIN authors AS author ON articles."authorId" = author.id'
+					: 'WITH authors AS (SELECT authors.* FROM local_relation_reads_e2e.authors) SELECT articles.title, authors_lat_0.*, authors_lat_0.name AS "author.display", authors_lat_0.name AS "author.label" FROM local_relation_reads_e2e.articles LEFT JOIN LATERAL (SELECT authors_inner_0.*, authors_inner_0.id AS __dbsp_presence_author FROM authors AS authors_inner_0 WHERE authors_inner_0.id = articles."authorId") AS authors_lat_0 ON true',
+				[],
+			]);
+			await expect(read.all()).resolves.toEqual([
+				{
+					title: 't',
+					author: {
+						id: 1,
+						name: 'ADA',
+						lower: WRITTEN_BIGINT,
+						extra: 'server-extra',
+						display: 'ADA',
+						label: 'ADA',
+					},
+				},
+			]);
+		}
+	});
+
+	it('lets PostgreSQL resolve a named server-only column of an open include (#1510)', async () => {
+		for (const strategy of ['join', 'lateral', 'json_agg'] as const) {
+			const orm = await localWithIncludeStrategy(strategy);
+			const read = orm.nql`with authors as (authors | select *)
+articles | select title, author.extra`;
+			expect(await read.all()).toEqual([
+				{ title: 't', author: { extra: 'server-extra' } },
+			]);
+		}
+	});
+
+	it('leaves a root physical-star binding open to a server column (#1509)', async () => {
+		const { orm } = await local();
+		expect(
+			await orm.nql`authors | bind a
+a | select extra`.all(),
+		).toEqual([{ extra: 'server-extra' }]);
+		expect(
+			await orm.nql`authors | select * | bind b
+b | select extra`.all(),
+		).toEqual([{ extra: 'server-extra' }]);
+		expect(
+			await orm.nql`authors | select * | bind a
+a | select * | bind b
+b | select extra`.all(),
+		).toEqual([{ extra: 'server-extra' }]);
+		await expect(
+			orm.nql`authors | select * | bind b
+b | select missing`.all(),
+		).rejects.toMatchObject({ code: '42703' });
+		await expect(
+			orm.nql`authors | select id | bind b
+b | select extra`.all(),
+		).rejects.toThrow(/not projected by NQL binding 'b'/);
+	});
+
+	it('reads an explicitly named local relation output (#1494)', async () => {
+		const { orm } = await local();
+		expect(
+			await orm.nql`with authors as (authors | select id, lower(name) as nickname)
+articles | select title, author.nickname`.all(),
+		).toEqual([{ title: 't', author: { nickname: 'ada' } }]);
+		await expect(
+			orm.nql`with authors as (authors | select id, lower(name) as nickname)
+articles | select title, author.missing`.all(),
+		).rejects.toThrow(/does not project 'missing'/);
+	});
+
+	it('retains a unique modeled output from a joined local star (#1552)', async () => {
+		const { orm } = await local();
+		const read = orm
+			.withCte('joined')
+			.as(
+				orm
+					.select('authors')
+					.join('users', { as: 'u', on: eq('authors.id', exprRef('u.id')) })
+					.columns([star()]),
+			)
+			.query((q: typeof orm) => q.select('joined').columns(['lower']));
+		expect([read.dump().sql, read.dump().params]).toStrictEqual([
+			'WITH joined AS (SELECT * FROM local_relation_reads_e2e.authors JOIN local_relation_reads_e2e.users AS u ON authors.id = u.id) SELECT joined.lower FROM joined',
+			[],
+		]);
+		expect(await read.all()).toEqual([{ lower: WRITTEN_BIGINT }]);
+	});
+
+	it('refuses an ambiguous local self-join name before SQL (#1265)', async () => {
+		const { orm, adapter } = await local();
+		const body = orm
+			.select('users')
+			.join('users', { as: 'u', on: eq('users.id', exprRef('u.id')) })
+			.columns([star()]);
+		const read = (column: unknown) =>
+			orm
+				.withCte('b')
+				.as(body)
+				.query((q: typeof orm) => q.select('b').columns([column]));
+		const compile = (column: unknown) =>
+			adapter.compileCteQuery(read(column).buildIntent(), {
+				model: localSchema.model,
+				schemaName: LOCAL,
+			});
+		expect(() => compile('id')).toThrow(/ambiguous output 'id'/);
+		expect(() => compile(exprRef('id'))).toThrow(/ambiguous output 'id'/);
+		const named = orm
+			.withCte('b')
+			.as(
+				orm
+					.select('users')
+					.join('users', { as: 'u', on: eq('users.id', exprRef('u.id')) })
+					.columns([
+						exprRef('users.id').as('left_id'),
+						exprRef('u.id').as('right_id'),
+					]),
+			)
+			.query((q: typeof orm) => q.select('b').columns(['left_id', 'right_id']));
+		expect(await named.all()).toEqual([{ left_id: 1, right_id: 1 }]);
 	});
 
 	it('uses the server description for unnamed targets relayed through a CTE', async () => {
@@ -1808,7 +2729,17 @@ articles | select title, author.lower`.all(),
 					.groupBy(['id']),
 			)
 			.query((q: typeof orm) => q.select('counts').columns(['count']));
-		await expect(count.all()).resolves.toEqual([{ count: '1' }]);
+		await expect(count.all()).rejects.toThrow(/does not project.*count/);
+		const namedCount = orm
+			.withCte('counts')
+			.as(
+				orm
+					.select('users')
+					.columns(['id', fn('count', star()).as('count')])
+					.groupBy(['id']),
+			)
+			.query((q: typeof orm) => q.select('counts').columns(['count']));
+		await expect(namedCount.all()).resolves.toEqual([{ count: '1' }]);
 	});
 
 	it('returns a relayed json_agg cell read as a relation column as an array', async () => {
@@ -1821,41 +2752,58 @@ b | select author.amount as seen`.all(),
 		).toEqual([{ seen: [39, 42] }, { seen: [39, 42] }]);
 	});
 
-	it('returns a relation column read through a binding root as a string (#1237)', async () => {
-		const { orm } = await local();
-		expect(
-			(
-				await orm.nql`posts | select id, authorId | bind b
+	it('converts a relation column read through a binding root (#1237)', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			INSERT INTO ${LOCAL}.users VALUES (2, 'BEA', 42, 42);
+			UPDATE ${LOCAL}.posts SET "authorId" = 2 WHERE id = 11;
+		`);
+		try {
+			const { orm } = await local();
+			expect(
+				(
+					await orm.nql`posts | select id, authorId | bind b
 b | select id, author.amount`.all()
-			).sort((l: { id: number }, r: { id: number }) => l.id - r.id),
-		).toEqual([
-			{ id: 10, 'author.amount': '9007199254740993' },
-			{ id: 11, 'author.amount': '9007199254740993' },
-		]);
+				).sort((l: { id: number }, r: { id: number }) => l.id - r.id),
+			).toEqual([
+				{ id: 10, 'author.amount': WRITTEN_BIGINT },
+				{ id: 11, 'author.amount': 42n },
+			]);
+		} finally {
+			await pool.query(`
+				UPDATE ${LOCAL}.posts SET "authorId" = 1 WHERE id = 11;
+				DELETE FROM ${LOCAL}.users WHERE id = 2;
+			`);
+		}
 	});
 
-	it('returns an aliased joined bigint read through a CTE body as a string (#1223)', async () => {
+	it('relays joined target provenance through a CTE body (#1223)', async () => {
 		const { orm } = await local();
-		expect(
-			await orm
+		const read = (column: unknown[], key: string) =>
+			orm
 				.withCte('raw')
 				.as(orm.select('posts').columns(['id', 'authorId']))
 				.withCte('x')
 				.as((q: typeof orm) =>
 					q
 						.select('raw')
-						.columns(['id', exprRef('u.amount').as('total')])
+						.columns(['id', ...column])
 						.join('users', {
 							as: 'u',
 							on: eq('raw.authorId', exprRef('u.id')),
 						}),
 				)
-				.query((q: typeof orm) => q.select('x').columns(['total']))
-				.execute(),
-		).toEqual([{ total: '9007199254740993' }, { total: '9007199254740993' }]);
+				.query((q: typeof orm) => q.select('x').columns([key]));
+		expect(
+			await read([exprRef('u.amount').as('total')], 'total').execute(),
+		).toEqual([{ total: WRITTEN_BIGINT }, { total: WRITTEN_BIGINT }]);
+		expect(await read([exprRef('u.amount')], 'amount').execute()).toEqual([
+			{ amount: WRITTEN_BIGINT },
+			{ amount: WRITTEN_BIGINT },
+		]);
 	});
 
-	it("returns a recursive CTE's typed column after a star over unnamed targets as a string (#1237)", async () => {
+	it("relays a recursive CTE's typed column after a star over named targets (#1237)", async () => {
 		const { adapter } = await local();
 		const compiled = adapter.compileCteQuery(
 			{
@@ -1874,11 +2822,13 @@ b | select id, author.amount`.all()
 										kind: 'function',
 										name: 'lower',
 										args: [{ kind: 'column', column: 'name' }],
+										as: 'lower_name',
 									},
 									{
 										kind: 'function',
 										name: 'upper',
 										args: [{ kind: 'column', column: 'name' }],
+										as: 'upper_name',
 									},
 								],
 							},
@@ -1913,8 +2863,8 @@ b | select id, author.amount`.all()
 							select: {
 								type: 'expressions',
 								columns: [
-									{ kind: 'ref', column: 'walk.lower' },
-									{ kind: 'ref', column: 'walk.upper' },
+									{ kind: 'ref', column: 'walk.lower_name' },
+									{ kind: 'ref', column: 'walk.upper_name' },
 									{ kind: 'ref', column: 'walk.total' },
 								],
 							},
@@ -1936,11 +2886,11 @@ b | select id, author.amount`.all()
 			{ model: localSchema.model, schemaName: LOCAL },
 		);
 		expect(await adapter.execute(compiled)).toEqual([
-			{ total: '9007199254740993' },
+			{ total: WRITTEN_BIGINT },
 		]);
 	});
 
-	it("returns a typed body's bigint beside a declared table's star as a string (#1237)", async () => {
+	it("relays a typed body's bigint beside a declared table's star (#1237)", async () => {
 		const { adapter, orm } = await local();
 		const compiled = adapter.compileCteQuery(
 			{
@@ -1999,7 +2949,7 @@ b | select id, author.amount`.all()
 			{ model: localSchema.model, schemaName: LOCAL },
 		);
 		expect(await adapter.execute(compiled)).toEqual([
-			{ id: 10, total: '9007199254740993' },
+			{ id: 10, total: WRITTEN_BIGINT },
 		]);
 	});
 

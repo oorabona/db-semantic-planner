@@ -31,6 +31,7 @@ import {
 } from '../../ast-helpers.js';
 import {
 	commonKnownArrayType,
+	guardArrayFamilyExpression,
 	guardInferredArrayValue,
 	guardTypedArrayValue,
 	isKnownNativeArrayType,
@@ -48,6 +49,7 @@ import type {
 } from '../types.js';
 import {
 	expressionColumnRef,
+	expressionHasArrayFamily,
 	expressionNativeArrayType,
 	expressionQualifiedColumnRef,
 	expressionUnqualifiedColumnRef,
@@ -450,25 +452,44 @@ export function compileExpressionIntent(
 			if (!caseIntent.when || caseIntent.when.length === 0) {
 				throw new Error('CASE expression requires at least one WHEN clause');
 			}
-			const nativeType = commonKnownArrayType(
-				[
-					...caseIntent.when.map((branch) => branch.result),
-					caseIntent.else,
-				].map((value) => {
-					if (
-						!value ||
-						typeof value !== 'object' ||
-						!('kind' in value) ||
-						value.kind !== 'column' ||
-						!('column' in value) ||
-						typeof value.column !== 'string'
-					)
-						return undefined;
-					return expressionNativeArrayType(value.column, ctx);
-				}),
-			);
-			const guardedBranch = (node: Node): Node =>
-				nativeType !== undefined && 'ParamRef' in node
+			const branchValues = [
+				...caseIntent.when.map((branch) => branch.result),
+				caseIntent.else,
+			];
+			const branchColumn = (value: unknown): string | undefined => {
+				if (
+					!value ||
+					typeof value !== 'object' ||
+					!('kind' in value) ||
+					value.kind !== 'column' ||
+					!('column' in value) ||
+					typeof value.column !== 'string'
+				)
+					return undefined;
+				return value.column;
+			};
+			const family = branchValues.some((value) => {
+				const column = branchColumn(value);
+				return column !== undefined && expressionHasArrayFamily(column, ctx);
+			});
+			const nativeType = family
+				? undefined
+				: commonKnownArrayType(
+						branchValues.map((value) => {
+							const column = branchColumn(value);
+							return column === undefined
+								? undefined
+								: expressionNativeArrayType(column, ctx);
+						}),
+					);
+			const pending: { node: Node; value: unknown }[] = [];
+			const guardedBranch = (node: Node): Node => {
+				if (family && 'ParamRef' in node)
+					pending.push({
+						node,
+						value: state.parameters[node.ParamRef.number! - 1],
+					});
+				return nativeType !== undefined && 'ParamRef' in node
 					? guardInferredArrayValue(
 							state.parameters[node.ParamRef.number! - 1],
 							node,
@@ -476,6 +497,7 @@ export function compileExpressionIntent(
 							'case',
 						)
 					: node;
+			};
 
 			const resolveBranch = (value: unknown): Node =>
 				resolveCaseValue(
@@ -511,12 +533,15 @@ export function compileExpressionIntent(
 				defresult = guardedBranch(resolveBranch(caseIntent.else));
 			}
 
-			return {
+			let result: Node = {
 				CaseExpr: {
 					args: caseArgs,
 					...(defresult !== undefined ? { defresult } : {}),
 				},
 			} as unknown as Node;
+			for (const { node, value } of pending)
+				result = guardArrayFamilyExpression(value, node, result, 'case');
+			return result;
 		}
 
 		default: {

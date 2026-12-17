@@ -1001,24 +1001,17 @@ describe('characterisation: include payloads over a CTE named like their target 
 		adapter: createPgCompileOnlyAdapter(),
 		suppressDxWarnings: true,
 	});
-	const BODY =
-		'WITH authors AS (SELECT authors.id, lower(authors.name) FROM authors)';
-
-	it("keeps a body's unaliased expression in a star payload", () => {
-		expect(
+	it("refuses a body's unaliased expression in a star payload", () => {
+		expect(() =>
 			orm.nql`with authors as (authors | select id, lower(name))
-articles | select title, author.*`.dump().sql,
-		).toBe(
-			`${BODY} SELECT articles.title, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'lower', __t__.lower) ORDER BY __t__.id ASC NULLS LAST) FROM authors AS __t__ WHERE __t__.id = articles."authorId"), '[]'::json) AS author_json FROM articles`,
-		);
+articles | select title, author.*`.dump(),
+		).toThrow(/cannot enumerate an unnamed expression/);
 	});
 
-	it("compiles a body's unaliased expression in a single-key payload", () => {
-		expect(
+	it("refuses a body's unaliased expression by its guessed name", () => {
+		expect(() =>
 			orm.nql`with authors as (authors | select id, lower(name))
-articles | select title, author.lower`.dump().sql,
-		).toBe(
-			`${BODY} SELECT articles.title, COALESCE((SELECT json_agg(jsonb_build_object('lower', __t__.lower) ORDER BY __t__.id ASC NULLS LAST) FROM authors AS __t__ WHERE __t__.id = articles."authorId"), '[]'::json) AS author_json FROM articles`,
-		);
+articles | select title, author.lower`.dump(),
+		).toThrow(/does not project 'lower'/);
 	});
 });

@@ -218,6 +218,7 @@ describe('default filters on compiled NQL write sources', () => {
 				type: 'insert_from',
 				table: 'archivedItems',
 				source: 'captured',
+				columns: ['id', 'name'],
 				sourceQuery: {
 					type: 'select',
 					from: 'items',
@@ -2680,32 +2681,38 @@ describe('characterisation: relation columns and bindings over local relations (
 	};
 	const metadata = (nql: string) => [...(compiled(nql).columnMetadata ?? [])];
 
-	it('reads a relation column through a binding root without its read type (#1237)', () => {
+	it('reads a relation column through a binding root with its issuing read type (#1237)', () => {
 		const nql =
 			'posts | select id, authorId | bind b\nb | select id, author.amount';
 		expect(compiled(nql).sql).toBe(
 			'WITH b AS (SELECT posts.id, posts."authorId" FROM posts) SELECT b.id, (SELECT rc_0.amount FROM users AS rc_0 WHERE rc_0.id = b."authorId") AS "author.amount" FROM b',
 		);
-		expect(metadata(nql)).toEqual([]);
+		expect(metadata(nql)).toEqual([
+			['author.amount', { table: 'users', column: 'amount', js: 'bigint' }],
+		]);
 	});
 
-	it('refuses a binding that selects one column twice (#1237)', () => {
-		expect(() =>
-			compiled(
-				'users | select id, amount | bind a\na | select amount, amount | bind b\nb | select amount',
-			),
-		).toThrow(
-			"Duplicate projected output 'amount': 'users.amount' and 'users.amount' both return that label.",
+	it('deduplicates one source position selected twice by a binding (#1237)', () => {
+		const query = compiled(
+			'users | select id, amount | bind a\na | select amount, amount | bind b\nb | select amount',
 		);
+		expect(query.sql).toBe(
+			'WITH a AS (SELECT users.id, users.amount FROM users), b AS (SELECT a.amount FROM a) SELECT b.amount FROM b',
+		);
+		expect([...(query.columnMetadata ?? [])]).toEqual([
+			['amount', { table: 'users', column: 'amount', js: 'bigint' }],
+		]);
 	});
 
-	it('reads a relation column over a binding named like its table without a read type (#1237)', () => {
+	it('uses a same-named binding producer for a relation read type (#1237)', () => {
 		const nql =
 			'users | select id, observedAt as amount | bind users\nposts | select id, authorId | bind b\nb | select author.amount as seen';
 		expect(compiled(nql).sql).toBe(
 			'WITH users AS (SELECT users.id, users."observedAt" AS amount FROM users), b AS (SELECT posts.id, posts."authorId" FROM posts) SELECT (SELECT rc_0.amount FROM users AS rc_0 WHERE rc_0.id = b."authorId") AS seen FROM b',
 		);
-		expect(metadata(nql)).toEqual([]);
+		expect(metadata(nql)).toEqual([
+			['seen', { table: 'users', column: 'observedAt', js: 'bigint' }],
+		]);
 	});
 
 	it('reads a relayed json_agg cell as a relation column without a scalar read type', () => {

@@ -617,6 +617,7 @@ export class NqlCompiler {
 		>();
 		const snapshotReadBindings = new Set<string>();
 		const definedBindingNames = new Set<string>();
+		const openBindingNames = new Set<string>();
 		const bindingDependencies = new Map<string, readonly string[]>();
 		let lastMutationStatement = -1;
 		let lastResult: CompileResult = {};
@@ -679,11 +680,28 @@ export class NqlCompiler {
 					const sourceWasBinding = definedBindingNames.has(
 						lastResult.query.from,
 					);
+					const selected = lastResult.query.select;
+					const openPhysicalStar =
+						(sourceWasBinding
+							? openBindingNames.has(lastResult.query.from)
+							: this.ctx.validator?.hasPhysicalTable(lastResult.query.from) ===
+								true) &&
+						(selected === undefined ||
+							selected.type === 'all' ||
+							(selected?.type === 'fields' &&
+								selected.fields.length === 1 &&
+								selected.fields[0] === '*') ||
+							(selected?.type === 'expressions' &&
+								selected.columns.length === 1 &&
+								selected.columns[0]?.kind === 'column' &&
+								selected.columns[0].column === '*'));
+					if (openPhysicalStar) openBindingNames.add(bindName);
 					const outputSchema = this.registerQueryBindingOutputSchema(
 						bindName,
 						lastResult.query,
 						bindingOutputSchemas,
 						statementBindingDependencies,
+						openPhysicalStar,
 					);
 					readBindingSnapshotShapes.set(
 						bindName,
@@ -696,11 +714,11 @@ export class NqlCompiler {
 					);
 					bindings.set(bindName, lastResult.query);
 					if (outputSchema) {
-						this.ctx.validator?.addVirtualBindingTable(
-							bindName,
-							outputSchema.columns,
-							outputSchema.relationFilters,
-						);
+						this.ctx.validator?.[
+							openPhysicalStar
+								? 'addOpenVirtualBindingTable'
+								: 'addVirtualBindingTable'
+						](bindName, outputSchema.columns, outputSchema.relationFilters);
 					}
 					materializedBindStatements.add(i);
 					readBindingDefinitions.set(bindName, i);
@@ -793,6 +811,7 @@ export class NqlCompiler {
 		query: QueryIntent,
 		bindingOutputSchemas: Map<string, NqlBindingOutputSchema>,
 		bindingDependencies: readonly string[],
+		openPhysicalStar = false,
 	): NqlBindingOutputSchema | undefined {
 		try {
 			const outputSchema = getQueryOutputSchema(
@@ -807,7 +826,10 @@ export class NqlCompiler {
 				bindingOutputSchemas,
 			);
 			bindingOutputSchemas.set(bindName, outputSchema);
-			this.ctx.bindingOutputColumns.set(bindName, outputSchema.columns);
+			this.ctx.bindingOutputColumns.set(
+				bindName,
+				openPhysicalStar ? undefined : outputSchema.columns,
+			);
 			if (outputSchema.relationFilters) {
 				this.ctx.bindingRelationFilters.set(
 					bindName,

@@ -235,7 +235,7 @@ describe('direct NQL insert-from bundle compilation', () => {
 		]);
 	});
 
-	it('keeps the existing insert semantics of read and runtime bindings without a sourceQuery', () => {
+	it('uses named output positions for read and runtime bindings without a sourceQuery', () => {
 		const runtime = {
 			columns: ['id'],
 			rows: [{ id: 7 }],
@@ -245,13 +245,17 @@ describe('direct NQL insert-from bundle compilation', () => {
 			{
 				source: 'seed',
 				bindings: { bindings: new Map([['seed', select('shorter', 'id')]]) },
-				sql: 'WITH seed AS (SELECT shorter.id FROM shorter) INSERT INTO sink SELECT * FROM seed',
+				sql: 'WITH seed AS (SELECT shorter.id FROM shorter) INSERT INTO sink (id) SELECT seed.id AS id FROM seed',
+				positionalSql:
+					'WITH seed AS (SELECT shorter.id FROM shorter) INSERT INTO sink SELECT * FROM seed',
 				params: [],
 			},
 			{
 				source: 'src',
 				bindings: { bindings: new Map([['src', select('shorter', 'id')]]) },
-				sql: 'WITH src AS (SELECT shorter.id FROM shorter) INSERT INTO sink SELECT * FROM src',
+				sql: 'WITH src AS (SELECT shorter.id FROM shorter) INSERT INTO sink (id) SELECT src.id AS id FROM src',
+				positionalSql:
+					'WITH src AS (SELECT shorter.id FROM shorter) INSERT INTO sink SELECT * FROM src',
 				params: [],
 			},
 			{
@@ -259,7 +263,9 @@ describe('direct NQL insert-from bundle compilation', () => {
 				bindings: {
 					runtimeBindings: new Map([['seed', runtime]]),
 				} satisfies Partial<CompiledNqlQuery>,
-				sql: 'WITH seed(id) AS (SELECT NULL::integer AS id WHERE false UNION ALL VALUES (CAST($1 AS integer))) INSERT INTO sink SELECT * FROM seed',
+				sql: 'WITH seed(id) AS (SELECT NULL::integer AS id WHERE false UNION ALL VALUES (CAST($1 AS integer))) INSERT INTO sink (id) SELECT seed.id AS id FROM seed',
+				positionalSql:
+					'WITH seed(id) AS (SELECT NULL::integer AS id WHERE false UNION ALL VALUES (CAST($1 AS integer))) INSERT INTO sink SELECT * FROM seed',
 				params: [7],
 			},
 			{
@@ -267,25 +273,27 @@ describe('direct NQL insert-from bundle compilation', () => {
 				bindings: {
 					runtimeBindings: new Map([['src', runtime]]),
 				} satisfies Partial<CompiledNqlQuery>,
-				sql: 'WITH src(id) AS (SELECT NULL::integer AS id WHERE false UNION ALL VALUES (CAST($1 AS integer))) INSERT INTO sink SELECT * FROM src',
+				sql: 'WITH src(id) AS (SELECT NULL::integer AS id WHERE false UNION ALL VALUES (CAST($1 AS integer))) INSERT INTO sink (id) SELECT src.id AS id FROM src',
+				positionalSql:
+					'WITH src(id) AS (SELECT NULL::integer AS id WHERE false UNION ALL VALUES (CAST($1 AS integer))) INSERT INTO sink SELECT * FROM src',
 				params: [7],
 			},
 		];
-		for (const { source, bindings, sql, params } of cases) {
+		for (const { source, bindings, sql, positionalSql, params } of cases) {
 			for (const explicit of [mutation, { ...mutation, columns: [] }]) {
 				const compiled = adapter.compile({
 					...bindings,
 					mutation: { ...explicit, source },
 				});
 				expect([compiled.sql, compiled.parameters]).toStrictEqual([
-					sql,
+					'columns' in explicit ? positionalSql : sql,
 					params,
 				]);
 			}
 		}
 	});
 
-	it('preserves empty, inferred and unresolved sourceQuery projections', () => {
+	it('keeps named sourceQuery columns and refuses unnamed inferred positions', () => {
 		const reordered = {
 			...mutation,
 			source: 'picked',
@@ -302,26 +310,20 @@ describe('direct NQL insert-from bundle compilation', () => {
 			[],
 		]);
 
-		for (const [projection, sql] of [
-			[
-				'score + 10',
-				'WITH __dbsp_write_source_1 AS (SELECT seed.score + $1 FROM seed) INSERT INTO sink SELECT * FROM __dbsp_write_source_1',
-			],
-			[
-				'id, score + 10',
-				'WITH __dbsp_write_source_1 AS (SELECT seed.id, seed.score + $1 FROM seed) INSERT INTO sink (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1',
-			],
-		]) {
+		for (const projection of ['score + 10', 'id, score + 10']) {
 			const sourceQuery = compile(
 				`seed | select ${projection}`,
 				definition.model,
 			).ast?.query;
 			if (!sourceQuery)
 				throw new Error(`Fixture did not compile: ${projection}`);
-			const compiled = adapter.compile({
-				mutation: { ...mutation, source: 'picked', sourceQuery },
-			});
-			expect([compiled.sql, compiled.parameters]).toStrictEqual([sql, [10]]);
+			expect(() =>
+				adapter.compile({
+					mutation: { ...mutation, source: 'picked', sourceQuery },
+				}),
+			).toThrow(
+				"insert-from source 'picked' has an unnamed result position; alias every expression before inferring write columns",
+			);
 		}
 	});
 });
@@ -2191,12 +2193,10 @@ posts | select title, author.*`.dump();
 			"with authors as (select authors.id, authors.name as \"displayname\" from authors) select posts.title, coalesce((select json_agg(jsonb_build_object('id', __t__.id, 'displayname', __t__.\"displayname\") order by __t__.id asc nulls last) from authors as __t__ where __t__.id = posts.author_id), '[]'::json) as author_json from posts",
 		);
 
-		expect(() =>
+		const namedRelationColumn =
 			orm.nql`with authors as (authors | select id, name as displayName)
-posts | select title, author.displayName | flat`.dump(),
-		).toThrow(
-			"NQL compilation failed: Column 'displayName' does not exist on table 'authors'. Available columns: id, name",
-		);
+posts | select title, author.displayName | flat`.dump();
+		expect(namedRelationColumn.sql).toContain('"author.displayName"');
 
 		const logicalRelationKey =
 			orm.nql`with posts as (posts | select id, authorId)

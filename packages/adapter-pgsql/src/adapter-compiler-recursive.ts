@@ -25,14 +25,12 @@ import type {
 	CompiledQuery,
 	CompileOptions,
 	CteQueryIntent,
-	ExpressionIntent,
 	ModelIR,
 	OutputDescriptor,
 	PlanReport,
 	QueryIntent,
 	RawCteIntent,
 	RecursivePlanReport,
-	SelectIntent,
 	SimpleCteIntent,
 	UnnestCteIntent,
 } from '@dbsp/types';
@@ -74,6 +72,7 @@ import {
 } from './json-array-cells.js';
 import { createParamRef, createTypeCastParamRef } from './param-ref.js';
 import {
+	assertNqlProjectionNames,
 	finalizeEnvelope,
 	foldPositionalUnion,
 	fromModelColumns,
@@ -83,7 +82,6 @@ import {
 	type ProjectNamedFieldsSelection,
 	preserveOneToOne,
 	projectNamedFields,
-	sourceOutputKey,
 } from './projection-envelope.js';
 import {
 	buildRecursiveCte,
@@ -284,236 +282,6 @@ export function createPlanReportForCteQuery(
 	);
 }
 
-function dbOutputKey(name: string): string {
-	// CTE projection labels are query-local, including labels that happen to
-	// have the same spelling as a declared model column.
-	return name;
-}
-
-function addSelection(
-	selections: ProjectNamedFieldsSelection[],
-	inputKey: string,
-	outputKey: string,
-): void {
-	selections.push({ inputKey, outputKey });
-}
-
-function addExpression(
-	expressions: ProjectNamedFieldsExpression[],
-	outputKey: string | undefined,
-	reason: string,
-): void {
-	if (outputKey === undefined) return;
-	expressions.push({ outputKey, reason });
-}
-
-function addStarSelections(
-	source: ProjectionEnvelope,
-	selections: ProjectNamedFieldsSelection[],
-): void {
-	if (source.projection.kind === 'dropped') return;
-	for (const outputKey of source.projection.outputs.keys()) {
-		addSelection(selections, outputKey, outputKey);
-	}
-}
-
-function aliasOutputKey(value: unknown): string | undefined {
-	return typeof value === 'string' ? dbOutputKey(value) : undefined;
-}
-
-function expressionOutputKey(expr: ExpressionIntent): string | undefined {
-	const record = expr as unknown as Record<string, unknown>;
-	return aliasOutputKey(record.as ?? record.alias);
-}
-
-function buildCteProjectionShape(
-	source: ProjectionEnvelope,
-	select: SelectIntent | undefined,
-	/** The name the body's FROM gives the source; a qualified ref may use it. */
-	sourceName: string,
-): {
-	selections: ProjectNamedFieldsSelection[];
-	expressions: ProjectNamedFieldsExpression[];
-	preserveOneToOne: boolean;
-} {
-	if (
-		!select ||
-		typeof select !== 'object' ||
-		!('type' in select) ||
-		select.type === 'all'
-	) {
-		return { selections: [], expressions: [], preserveOneToOne: true };
-	}
-
-	const selections: ProjectNamedFieldsSelection[] = [];
-	const expressions: ProjectNamedFieldsExpression[] = [];
-
-	if (select.type === 'fields') {
-		for (const field of select.fields) {
-			if (field === '*') {
-				addStarSelections(source, selections);
-				continue;
-			}
-			const outputKey = sourceOutputKey(source, dbOutputKey(field));
-			addSelection(selections, outputKey, outputKey);
-		}
-		return { selections, expressions, preserveOneToOne: false };
-	}
-
-	if (select.type === 'aggregate') {
-		for (const field of select.fields ?? []) {
-			const outputKey = sourceOutputKey(source, dbOutputKey(field));
-			addSelection(selections, outputKey, outputKey);
-		}
-		for (const aggregate of select.aggregates) {
-			addExpression(
-				expressions,
-				aliasOutputKey(aggregate.as),
-				'aggregate projection has no raw column provenance',
-			);
-		}
-		return { selections, expressions, preserveOneToOne: false };
-	}
-
-	for (const expr of select.columns) {
-		const record = expr as unknown as Record<string, unknown>;
-		switch (expr.kind) {
-			case 'column': {
-				const column = record.column;
-				if (column === '*') {
-					addStarSelections(source, selections);
-					break;
-				}
-				if (typeof column !== 'string') {
-					addExpression(
-						expressions,
-						expressionOutputKey(expr),
-						'column projection could not be resolved',
-					);
-					break;
-				}
-				const inputKey = sourceOutputKey(source, dbOutputKey(column));
-				addSelection(
-					selections,
-					inputKey,
-					aliasOutputKey(record.as) ?? inputKey,
-				);
-				break;
-			}
-			case 'columnAlias': {
-				const column = record.column;
-				const alias = record.alias;
-				if (typeof column !== 'string' || typeof alias !== 'string') {
-					addExpression(
-						expressions,
-						expressionOutputKey(expr),
-						'column alias projection could not be resolved',
-					);
-					break;
-				}
-				addSelection(
-					selections,
-					sourceOutputKey(source, dbOutputKey(column)),
-					dbOutputKey(alias),
-				);
-				break;
-			}
-			case 'ref': {
-				// `exprRef('raw.amount')` or `exprRef('amount')` reading the
-				// source is a column of it; a ref to any other range stays an
-				// expression.
-				const column = sourceRefColumn(record.column, sourceName);
-				const inputKey =
-					column === undefined ? undefined : sourceProjectsKey(source, column);
-				if (inputKey === undefined) {
-					addExpression(
-						expressions,
-						expressionOutputKey(expr),
-						'expression projection has no raw column provenance',
-					);
-					break;
-				}
-				addSelection(
-					selections,
-					inputKey,
-					aliasOutputKey(record.as) ?? inputKey,
-				);
-				break;
-			}
-			default:
-				addExpression(
-					expressions,
-					expressionOutputKey(expr),
-					'expression projection has no raw column provenance',
-				);
-				break;
-		}
-	}
-
-	return { selections, expressions, preserveOneToOne: false };
-}
-
-/** The column a ref names on the source, when it names the source at all. */
-function sourceRefColumn(ref: unknown, sourceName: string): string | undefined {
-	if (typeof ref !== 'string') return undefined;
-	const dot = ref.indexOf('.');
-	if (dot === -1) return ref;
-	if (ref.slice(0, dot) !== sourceName) return undefined;
-	const column = ref.slice(dot + 1);
-	return column.includes('.') ? undefined : column;
-}
-
-/** The source label of `column`, when the source projects it. */
-function sourceProjectsKey(
-	source: ProjectionEnvelope,
-	column: string,
-): string | undefined {
-	const key = sourceOutputKey(source, dbOutputKey(column));
-	return source.projection.kind === 'known' &&
-		source.projection.outputs.has(key)
-		? key
-		: undefined;
-}
-
-function projectCteQueryEnvelope<T = unknown>(
-	source: ProjectionEnvelope<T>,
-	query: QueryIntent,
-	sql: string,
-	parameters: readonly unknown[],
-	hydrationPlan: PlanReport | undefined,
-	ast: Node | undefined,
-	resultProjection: ProjectionEnvelope['resultProjection'],
-): ProjectionEnvelope<T> {
-	const shape = buildCteProjectionShape(source, query.select, query.from);
-	if (shape.preserveOneToOne) {
-		return preserveOneToOne<T>(source, {
-			sql,
-			parameters,
-			...(ast !== undefined ? { ast } : {}),
-			...(hydrationPlan !== undefined ? { hydrationPlan } : {}),
-			preserveHydrationPlan: false,
-		});
-	}
-	return projectNamedFields<T>(source, {
-		sql,
-		parameters,
-		...(ast !== undefined ? { ast } : {}),
-		...(resultProjection !== undefined && {
-			resultProjection:
-				!query.existsWrap &&
-				query.select?.type === 'fields' &&
-				query.select.fields.length === 1 &&
-				query.select.fields[0] === '*'
-					? (source.resultProjection ?? resultProjection)
-					: resultProjection,
-		}),
-		selections: shape.selections,
-		expressions: shape.expressions,
-		...(hydrationPlan !== undefined ? { hydrationPlan } : {}),
-		preserveHydrationPlan: false,
-	});
-}
-
 function compileQueryEnvelope(
 	query: QueryIntent,
 	options: CompileOptions | undefined,
@@ -534,37 +302,7 @@ function compileQueryEnvelope(
 		...readDeps,
 		relationTargetProjections: registry,
 	});
-	if (registeredSource) {
-		return projectCteQueryEnvelope(
-			registeredSource,
-			query,
-			compiled.sql,
-			compiled.parameters,
-			compiled.hydrationPlan,
-			compiled.ast,
-			compiled.resultProjection,
-		);
-	}
 	return compiled;
-}
-
-function rehomeQueryEnvelope(
-	source: ProjectionEnvelope,
-	query: QueryIntent,
-	compiled: ProjectionEnvelope,
-	sql: string,
-	parameters: readonly unknown[],
-	ast: Node,
-): ProjectionEnvelope {
-	return projectCteQueryEnvelope(
-		source,
-		query,
-		sql,
-		parameters,
-		compiled.hydrationPlan,
-		ast,
-		compiled.resultProjection,
-	);
 }
 
 // ============================================================================
@@ -830,7 +568,7 @@ export function compileRecursive<T = unknown>(
 	const finalExpressions: ProjectNamedFieldsExpression[] = [];
 	const finalTargets: Node[] = config.selectColumns.map((col: string) => {
 		const outputKey = col;
-		addSelection(finalSelections, outputKey, outputKey);
+		finalSelections.push({ inputKey: outputKey, outputKey });
 		return {
 			ResTarget: {
 				val: {
@@ -848,7 +586,10 @@ export function compileRecursive<T = unknown>(
 
 	if (trackDepth) {
 		const depthAlias = intent.track?.depth?.as ?? '__depth';
-		addExpression(finalExpressions, depthAlias, 'recursive depth tracker');
+		finalExpressions.push({
+			outputKey: depthAlias,
+			reason: 'recursive depth tracker',
+		});
 		finalTargets.push({
 			ResTarget: {
 				val: {
@@ -866,7 +607,10 @@ export function compileRecursive<T = unknown>(
 
 	if (trackPath) {
 		const pathAlias = intent.track?.path?.as ?? '__path';
-		addExpression(finalExpressions, pathAlias, 'recursive path tracker');
+		finalExpressions.push({
+			outputKey: pathAlias,
+			reason: 'recursive path tracker',
+		});
 		finalTargets.push({
 			ResTarget: {
 				val: {
@@ -980,6 +724,72 @@ export function compileCteQueryEnvelope<T = unknown>(
 	const pendingNames = isRecursive
 		? explicitCteOutputNames(intent.ctes)
 		: undefined;
+	const cteByName = new Map(intent.ctes.map((cte) => [cte.name, cte] as const));
+	const previewing = new Set<string>();
+	const previewed = new Set<string>();
+	const builtCtes = new Set<string>();
+	const previewForwardSource = (name: string): void => {
+		if (
+			pendingNames === undefined ||
+			previewed.has(name) ||
+			builtCtes.has(name)
+		)
+			return;
+		const cte = cteByName.get(name);
+		if (cte?.kind !== 'simpleCte') return;
+		if (previewing.has(name))
+			throw new Error(
+				`Recursive binding '${name}' has an insoluble producer dependency.`,
+			);
+		previewing.add(name);
+		try {
+			previewForwardSource(cte.query.from);
+			const names = new Set(deps.bindingNames);
+			for (const other of pendingNames.keys()) {
+				if (other !== name) names.add(other);
+			}
+			const compiled = compileQueryEnvelope(
+				cte.query,
+				options,
+				withBindingProjectionScope(
+					deps,
+					names,
+					cteProjectionByName,
+					pendingNames,
+				),
+				cteProjectionByName,
+			);
+			const explicit = pendingNames.get(name) ?? new Set<string>();
+			const sourcePending =
+				cteProjectionByName.get(cte.query.from)?.pendingOutputNames !==
+				undefined;
+			const provisional =
+				cte.query.select?.type === 'expressions' &&
+				(sourcePending || pendingNames.has(name));
+			cteProjectionByName.set(name, {
+				...(provisional
+					? projectNamedFields(compiled, {
+							sql: compiled.sql,
+							parameters: compiled.parameters,
+							...(compiled.ast !== undefined && { ast: compiled.ast }),
+							selections: [...explicit].map((key) => ({
+								inputKey: key,
+								outputKey: key,
+							})),
+							...(compiled.resultProjection !== undefined && {
+								resultProjection: compiled.resultProjection,
+							}),
+						})
+					: compiled),
+				...(provisional && {
+					pendingOutputNames: explicit,
+				}),
+			});
+			previewed.add(name);
+		} finally {
+			previewing.delete(name);
+		}
+	};
 	// Ordinary WITH only sees preceding declarations. The completed projections
 	// stay authoritative when WITH RECURSIVE also exposes later names.
 	let visibleCteDeps = withBindingProjectionScope(
@@ -1003,6 +813,11 @@ export function compileCteQueryEnvelope<T = unknown>(
 
 	for (const cte of intent.ctes) {
 		validateIdentifier(cte.name, 'table');
+		if (cte.kind === 'simpleCte') previewForwardSource(cte.query.from);
+		if (cte.kind === 'rawCte') {
+			previewForwardSource(cte.base.from);
+			previewForwardSource(cte.step.from);
+		}
 		const emittedCteName = emittedBindName(queryLocal(cte.name));
 		if (cte.kind === 'unnestCte') {
 			// Unnest-backed CTE: its counter starts after the earlier CTEs' parameters
@@ -1055,6 +870,7 @@ export function compileCteQueryEnvelope<T = unknown>(
 				checkPlan,
 				cte.name,
 			);
+			assertNqlProjectionNames(innerCompiled.resultProjection);
 			assertRelationalOutput(innerCompiled.hydrationPlan, 'Relational bodies');
 			cteNodes.push(
 				commonTableExpression(
@@ -1081,6 +897,7 @@ export function compileCteQueryEnvelope<T = unknown>(
 				`PgAdapter.compileCteQuery: Unsupported CTE kind '${kind}'`,
 			);
 		}
+		builtCtes.add(cte.name);
 
 		visibleCteDeps = withBindingProjectionScope(
 			visibleCteDeps,
@@ -1117,17 +934,10 @@ export function compileCteQueryEnvelope<T = unknown>(
 	);
 	const sql = deparseQuoted(ast);
 	const parameters = [...allCteParams, ...outerCompiled.parameters];
-	return outerRegisteredSource
-		? projectCteQueryEnvelope<T>(
-				outerRegisteredSource as ProjectionEnvelope<T>,
-				intent.query,
-				sql,
-				parameters,
-				outerCompiled.hydrationPlan,
-				ast,
-				outerCompiled.resultProjection,
-			)
-		: preserveOneToOne<T>(outerCompiled, { sql, parameters, ast });
+	return {
+		...preserveOneToOne<T>(outerCompiled, { sql, parameters, ast }),
+		localCteProjections: new Map(cteProjectionByName),
+	};
 }
 
 // ============================================================================
@@ -1370,24 +1180,11 @@ function buildRawCte(
 		);
 	}
 	const stepSql = deparseQuoted(stepAst);
-	const stepRegisteredSource =
-		stepQuery.from === cte.name
-			? baseCompiled
-			: getRegisteredProjection(stepProjectionRegistry, stepQuery.from);
-	const stepCompiled = stepRegisteredSource
-		? rehomeQueryEnvelope(
-				stepRegisteredSource,
-				stepQuery,
-				rawStepCompiled,
-				stepSql,
-				allParams,
-				stepAst,
-			)
-		: preserveOneToOne(rawStepCompiled, {
-				sql: stepSql,
-				parameters: allParams,
-				ast: stepAst,
-			});
+	const stepCompiled = preserveOneToOne(rawStepCompiled, {
+		sql: stepSql,
+		parameters: allParams,
+		ast: stepAst,
+	});
 
 	const ast = commonTableExpression(
 		emittedBindName(queryLocal(cte.name)),

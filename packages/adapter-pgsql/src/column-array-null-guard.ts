@@ -342,6 +342,110 @@ export function guardInferredArrayValue(
 	};
 }
 
+/** Check a bound fallback only when its CASE arm is selected. */
+export function guardArrayFamilyBranchValue(
+	value: unknown,
+	param: Node,
+	witness: Node,
+	label: string,
+): Node {
+	if (!Array.isArray(value) || hasCustomPostgresSerializer(value)) return param;
+	const check = guardColumnArrayNulls([value], [param], () => label);
+	if (check === undefined) return param;
+	const typedWitness = {
+		CoalesceExpr: { args: [witness, param] },
+	} as Node;
+	return {
+		CaseExpr: {
+			args: [
+				{
+					CaseWhen: {
+						expr: orExpr(
+							{
+								NullTest: { arg: typedWitness, nulltesttype: 'IS_NULL' },
+							},
+							check,
+						),
+						result: param,
+					},
+				},
+			],
+			defresult: nullConstNode(),
+		},
+	};
+}
+
+/**
+ * Check a bound array in PostgreSQL's own expression type. The witness assigns
+ * the parameter's type before its subscript is parsed; no branch type is cast.
+ * The check wraps the result, so a preceding non-null COALESCE arm cannot skip it.
+ */
+export function guardArrayFamilyResult(
+	value: unknown,
+	param: Node,
+	witness: Node,
+	result: Node,
+	label: string,
+): Node {
+	if (!Array.isArray(value) || hasCustomPostgresSerializer(value))
+		return result;
+	const check = guardColumnArrayNulls([value], [param], () => label);
+	if (check === undefined) return result;
+	const typedWitness = {
+		CoalesceExpr: { args: [witness, param] },
+	} as Node;
+	return {
+		CaseExpr: {
+			args: [
+				{
+					CaseWhen: {
+						expr: orExpr(
+							{ NullTest: { arg: typedWitness, nulltesttype: 'IS_NULL' } },
+							check,
+						),
+						result,
+					},
+				},
+			],
+			defresult: nullConstNode(),
+		},
+	};
+}
+
+/** Let the complete expression resolve a local array parameter before inspecting its cells. */
+export function guardArrayFamilyExpression(
+	value: unknown,
+	param: Node,
+	result: Node,
+	label: string,
+): Node {
+	if (!Array.isArray(value) || hasCustomPostgresSerializer(value))
+		return result;
+	const check = guardColumnArrayNulls([value], [param], () => label);
+	if (check === undefined) return result;
+	const resultAlias = queryLocal('__dbsp_array_result');
+	const resultColumn = queryLocal('value');
+	return {
+		SubLink: {
+			subLinkType: 'EXPR_SUBLINK',
+			subselect: selectStmt({
+				targetList: [sqlResTarget(sqlColumnRef(resultColumn, resultAlias))],
+				from: [
+					{
+						RangeSubselect: {
+							subquery: selectStmt({
+								targetList: [sqlResTarget(result, resultColumn)],
+							}),
+							alias: { aliasname: resultAlias },
+						},
+					},
+				],
+				where: check,
+			}),
+		},
+	};
+}
+
 export function batchMutationLabel(
 	operation: 'insert into' | 'upsert into' | 'update',
 	table: SqlIdentifier,

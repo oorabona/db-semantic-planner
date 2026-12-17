@@ -80,6 +80,7 @@ export function mapToHandlerDecision(
 		distinct: pd.distinct,
 		args: pd.args,
 		columns: pd.columns,
+		payloadColumnRequests: pd.payloadColumnRequests,
 		emptyProjection: pd.emptyProjection,
 		includeSelectForm: pd.includeSelectForm,
 		values: pd.values,
