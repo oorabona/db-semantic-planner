@@ -5731,8 +5731,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 * current schema. For ambient introspection on a borrowed client, the caller
 	 * must maintain backend affinity. Open a transaction when using a
 	 * transaction-mode pooler.
-	 * On a pinned adapter, await ambient introspection before issuing unrelated
-	 * statements on that adapter.
+	 * On a pinned adapter, await each introspection before starting another.
+	 * Await ambient introspection before issuing other statements on that adapter.
+	 * The literal `pg_temp` alias throws synchronously. If an earlier introspection's
+	 * transaction is still active when the pinned callback exits, the callback
+	 * reports the unawaited transaction error.
 	 *
 	 * @param options - Optional introspection options (schema, include/exclude filters)
 	 * @returns IntrospectedModelIR with tables, relations, and hierarchy metadata
