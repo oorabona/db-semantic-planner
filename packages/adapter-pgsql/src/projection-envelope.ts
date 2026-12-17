@@ -80,6 +80,7 @@ export type ProjectionState =
 
 export type OutputProjection = OutputDescriptor & {
 	readonly logicalKey: string;
+	readonly nativeArrayType?: string;
 	/** The issuing declaration, captured before another model can name this output. */
 	readonly producerColumn?: ColumnIR;
 	/** Agreed scalar read conversion without an exact common producer type. */
@@ -108,6 +109,7 @@ export type FromAstProjectionOptions = {
 		readonly descriptor?: OutputDescriptor & {
 			readonly producerColumn?: ColumnIR;
 			readonly agreedConversion?: CompiledColumnMetadata;
+			readonly nativeArrayType?: string;
 		};
 		readonly unnamed?: true;
 		readonly transportName?: string;
@@ -684,11 +686,12 @@ function outputDescriptorWithEmittedKey(
 		readonly producerColumn?: ColumnIR;
 		readonly arrayFamily?: true;
 		readonly agreedConversion?: CompiledColumnMetadata;
+		readonly nativeArrayType?: string;
 	},
 	emittedKey?: string,
 	logicalKey?: string,
 ): OutputProjection {
-	return descriptor(
+	const projected = descriptor(
 		emittedKey ?? output.outputKey,
 		output.source,
 		output.shape,
@@ -699,6 +702,9 @@ function outputDescriptorWithEmittedKey(
 		provenArrayFamily(output),
 		output.agreedConversion,
 	);
+	return output.nativeArrayType === undefined
+		? projected
+		: { ...projected, nativeArrayType: output.nativeArrayType };
 }
 
 export function fromOutputDescriptors<T = unknown>(

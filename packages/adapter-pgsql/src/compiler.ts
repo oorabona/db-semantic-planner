@@ -17,6 +17,7 @@ import {
 	type ColumnIR,
 	type DialectCapabilities,
 	type ExpressionIntent,
+	type IncludePayloadShape,
 	isParamIntent,
 	type OutputDescriptor,
 	type QueryIntent,
@@ -75,6 +76,7 @@ import {
 } from './binding-registry.js';
 import {
 	commonKnownArrayType,
+	guardArrayFamilyExpression,
 	guardInferredArrayValue,
 } from './column-array-null-guard.js';
 import { compileCondition } from './condition-compiler.js';
@@ -90,6 +92,7 @@ import {
 	completeKeylessJoinProjection,
 	completeKeylessJoinProjections,
 } from './handlers/include/join.js';
+import { wildcardAliasColumns } from './handlers/include/shared.js';
 import {
 	ensureExpressionHandlersRegistered,
 	ensureIncludeHandlersRegistered,
@@ -107,6 +110,7 @@ import type {
 } from './handlers/types.js';
 import {
 	expressionColumnRef,
+	expressionHasArrayFamily,
 	expressionNativeArrayType,
 	expressionQualifiedColumnRef,
 	expressionRelationBinding,
@@ -125,6 +129,7 @@ import {
 import {
 	type AliasColumnAuthority,
 	bindAliasAuthority,
+	castNativeArrayType,
 	queryScopeForBindingProjections,
 	type RelationTargetProjectionRegistry,
 	type ResolvedRelationTarget,
@@ -465,6 +470,7 @@ export type CompiledTargetRecord = {
 	readonly descriptor?: OutputDescriptor & {
 		readonly producerColumn?: ColumnIR;
 		readonly agreedConversion?: CompiledColumnMetadata;
+		readonly nativeArrayType?: string;
 	};
 	readonly unnamed?: true;
 	readonly transportName?: string;
@@ -473,6 +479,20 @@ export type CompiledTargetRecord = {
 	readonly starOpen?: true;
 	readonly starHasUnnamed?: true;
 };
+
+function nestedIncludeSlots(
+	children: readonly IncludePayloadShape[],
+): readonly import('./result-projection.js').NestedIncludeSlot[] {
+	return children.map((child) => ({
+		publicKey: child.publicKey,
+		columns: child.columns.map((column) => ({
+			outputLabel: column.outputLabel,
+			publicKey: column.publicKey,
+		})),
+		...(child.presence && { presenceName: child.presence.outputLabel }),
+		children: nestedIncludeSlots(child.children),
+	}));
+}
 
 // ============================================================================
 // AST Utilities
@@ -1976,29 +1996,45 @@ export class PlanCompiler {
 			...whenClauses.map((branch) => (branch as { result?: unknown }).result),
 			expr.else,
 		];
-		const nativeType = commonKnownArrayType(
-			branchValues.map((value) => {
-				if (
-					!value ||
-					typeof value !== 'object' ||
-					!('kind' in value) ||
-					value.kind !== 'column' ||
-					!('column' in value) ||
-					typeof value.column !== 'string'
-				)
-					return undefined;
-				return expressionNativeArrayType(value.column, ctx);
-			}),
+		const branchNames = branchValues.map((value) => {
+			if (
+				!value ||
+				typeof value !== 'object' ||
+				!('kind' in value) ||
+				value.kind !== 'column' ||
+				!('column' in value) ||
+				typeof value.column !== 'string'
+			)
+				return undefined;
+			return value.column;
+		});
+		const nativeTypes = branchNames.map((name) =>
+			name === undefined ? undefined : expressionNativeArrayType(name, ctx),
 		);
-		const guardedBranch = (node: Node): Node =>
-			nativeType !== undefined && 'ParamRef' in node
-				? guardInferredArrayValue(
-						state.parameters[node.ParamRef.number! - 1],
-						node,
-						nativeType,
-						'case',
-					)
-				: node;
+		const family = branchNames.some(
+			(name) => name !== undefined && expressionHasArrayFamily(name, ctx),
+		);
+		const nativeType = branchNames.some(
+			(name, index) =>
+				name !== undefined &&
+				expressionHasArrayFamily(name, ctx) &&
+				nativeTypes[index] === undefined,
+		)
+			? undefined
+			: commonKnownArrayType(nativeTypes);
+		const genericParameters: Node[] = [];
+		const guardedBranch = (node: Node): Node => {
+			if (!('ParamRef' in node)) return node;
+			if (nativeType !== undefined)
+				return guardInferredArrayValue(
+					state.parameters[node.ParamRef.number! - 1],
+					node,
+					nativeType,
+					'case',
+				);
+			if (family) genericParameters.push(node);
+			return node;
+		};
 
 		const args: Node[] = whenClauses.map((branch) => {
 			const condition = (branch as { condition?: unknown })
@@ -2025,12 +2061,22 @@ export class PlanCompiler {
 				? guardedBranch(this.compileNqlFunctionArg(expr.else, ctx, state, true))
 				: undefined;
 
-		return {
+		let result: Node = {
 			CaseExpr: {
 				args,
 				...(defresult !== undefined ? { defresult } : {}),
 			},
 		} as unknown as Node;
+		for (const parameter of genericParameters) {
+			if (!('ParamRef' in parameter)) continue;
+			result = guardArrayFamilyExpression(
+				state.parameters[parameter.ParamRef.number! - 1],
+				parameter,
+				result,
+				'case',
+			);
+		}
+		return result;
 	}
 
 	/** The resolved producer of a target that reads one named range column. */
@@ -2104,6 +2150,7 @@ export class PlanCompiler {
 		const emittedColumn = (
 			fields?.at(-1) as { String?: { sval?: string } } | undefined
 		)?.String?.sval;
+		const nativeArrayType = castNativeArrayType(value);
 		const unresolved = (): CompiledTargetRecord =>
 			emittedName === undefined
 				? { unnamed: true }
@@ -2116,6 +2163,7 @@ export class PlanCompiler {
 								reason: 'the emitted target has no proven model source',
 							},
 							shape: { kind: 'scalar', cardinality: 'one' },
+							...(nativeArrayType !== undefined && { nativeArrayType }),
 						},
 					};
 		if (fields?.at(-1) && 'A_Star' in fields.at(-1)!) {
@@ -2123,7 +2171,7 @@ export class PlanCompiler {
 				fields.length === 1 &&
 				plan.decisions.some((entry) => entry.type === 'join')
 			)
-				return { starOpen: true };
+				return this.joinedStarTargetRecord(plan);
 			const qualifier =
 				(fields.length === 2
 					? (fields[0] as { String?: { sval?: string } }).String?.sval
@@ -2265,6 +2313,50 @@ export class PlanCompiler {
 			emittedColumn,
 		);
 		return descriptor === undefined ? unresolved() : { descriptor };
+	}
+
+	/** Keep each SQL range's known outputs; the result decoder owns star widths. */
+	private joinedStarTargetRecord(
+		plan: SimplifiedPlanReport,
+	): CompiledTargetRecord {
+		const ranges = this.createHandlerContext(plan).queryRanges ?? [];
+		if (ranges.length === 0) return { starOpen: true };
+		const outputs = new Map<string, OutputDescriptor>();
+		for (const binding of ranges) {
+			const table = binding.logicalTable
+				? this.model?.getTable(binding.logicalTable)
+				: undefined;
+			const known = binding.outputs
+				? [...binding.outputs.values()].map((output) => ({
+						name: identifierText(output.outputKey),
+						output,
+					}))
+				: (table?.columns ?? []).map((column) => {
+						const name = declaredColumnName(
+							this.declaredNames,
+							table!.name,
+							column.name,
+						);
+						return {
+							name,
+							output: {
+								outputKey: name,
+								logicalKey: column.name,
+								source: {
+									kind: 'modelColumn' as const,
+									table: table!.name,
+									column: column.name,
+									...(column.js !== undefined && { js: column.js }),
+								},
+								shape: { kind: 'scalar' as const, cardinality: 'one' as const },
+								producerColumn: column,
+							},
+						};
+					});
+			for (const { name, output } of known)
+				outputs.set(name, { ...output, outputKey: name });
+		}
+		return { starOutputs: outputs, starOpen: true };
 	}
 
 	/**
@@ -2526,20 +2618,42 @@ export class PlanCompiler {
 					fields?.at(-1) &&
 					'A_Star' in fields.at(-1)!
 				) {
+					const sourceTarget = resolveRelationTarget(
+						queryLocal(shape.table),
+						this.createHandlerContext(plan),
+					);
+					const seenPhysical = new Set<string>();
+					const starColumns = shape.columns.filter((column) => {
+						if (seenPhysical.has(column.physicalName)) return false;
+						seenPhysical.add(column.physicalName);
+						return true;
+					});
+					const aliasColumns = wildcardAliasColumns(decision);
 					this.targetRecordByNode.set(target, {
 						star: {
 							targets: [
 								{
 									publicPrefix: `${shape.path}.`,
 									sourceWidthKey: shape.table,
+									...(sourceTarget.openPhysicalRow && {
+										physicalTable: shape.table,
+									}),
 									...(shape.outputMode === 'nested' && {
 										nestedPublicKey: shape.publicKey,
+										...(shape.children.length > 0 && {
+											nestedChildren: nestedIncludeSlots(shape.children),
+										}),
+										...(aliasColumns.length > 0 && {
+											namedOutputKeys: aliasColumns.map(
+												(column) => column.outputLabel,
+											),
+										}),
 										...(shape.presence && {
 											presenceName: shape.presence.outputLabel,
 										}),
 									}),
 									range: [
-										...shape.columns.map((column) => ({
+										...starColumns.map((column) => ({
 											name: column.physicalName,
 											key: `${shape.path}.${column.publicKey}`,
 											...(column.readHandling && {

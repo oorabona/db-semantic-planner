@@ -333,13 +333,15 @@ export function resolveIncludePayloadShapes(
 				);
 			const physicalName = descriptor
 				? identifierText(descriptor.outputKey)
-				: identifierText(
-						resolveDeclaredIdentifier(
-							deps.declaredNames,
-							deps.dbCasing ?? 'preserve',
-							{ kind: 'column', table: tableName, column: logicalName },
-						),
-					);
+				: target.cteName !== undefined && target.openOutputs
+					? logicalName
+					: identifierText(
+							resolveDeclaredIdentifier(
+								deps.declaredNames,
+								deps.dbCasing ?? 'preserve',
+								{ kind: 'column', table: tableName, column: logicalName },
+							),
+						);
 			const publicName =
 				descriptor?.logicalKey ??
 				(descriptor?.source.kind === 'modelColumn'

@@ -1,5 +1,8 @@
 import type { IncludePayloadShape, PlanReport } from '@dbsp/types';
-import type { BoundResultSlot } from './result-projection.js';
+import type {
+	BoundResultSlot,
+	NestedIncludeSlot,
+} from './result-projection.js';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -143,6 +146,8 @@ function nestedOpenRanges(slots: readonly BoundResultSlot[]): readonly {
 	readonly publicPrefix: string;
 	readonly nestedPublicKey: string;
 	readonly presenceName?: string;
+	readonly nestedChildren?: readonly NestedIncludeSlot[];
+	readonly namedOutputKeys?: readonly string[];
 	readonly keys: readonly string[];
 }[] {
 	const ranges = new Map<
@@ -151,6 +156,8 @@ function nestedOpenRanges(slots: readonly BoundResultSlot[]): readonly {
 			publicPrefix: string;
 			nestedPublicKey: string;
 			presenceName?: string;
+			nestedChildren?: readonly NestedIncludeSlot[];
+			namedOutputKeys?: readonly string[];
 			keys: string[];
 		}
 	>();
@@ -168,6 +175,45 @@ function nestedOpenRanges(slots: readonly BoundResultSlot[]): readonly {
 	return [...ranges.values()];
 }
 
+/** Child labels are compiler-owned targets, so only these positions enter the parent. */
+function takeNestedChild(
+	row: Record<string, unknown>,
+	child: NestedIncludeSlot,
+): unknown {
+	const value: Record<string, unknown> = {};
+	let owned = false;
+	let present = false;
+	for (const column of child.columns) {
+		if (!Object.hasOwn(row, column.outputLabel)) continue;
+		owned = true;
+		const cell = row[column.outputLabel];
+		if (cell !== null && cell !== undefined) present = true;
+		own(value, column.publicKey, cell);
+		delete row[column.outputLabel];
+	}
+	for (const nested of child.children) {
+		const cell = takeNestedChild(row, nested);
+		if (cell === undefined) continue;
+		if (Object.hasOwn(value, nested.publicKey))
+			throw new Error(
+				`Include payload has conflicting public key '${nested.publicKey}'.`,
+			);
+		owned = true;
+		if (cell !== null) present = true;
+		own(value, nested.publicKey, cell);
+	}
+	if (child.presenceName !== undefined) {
+		if (!Object.hasOwn(row, child.presenceName))
+			throw new Error(
+				`Missing include presence marker '${child.presenceName}'.`,
+			);
+		const marker = row[child.presenceName];
+		delete row[child.presenceName];
+		return marker === null ? null : value;
+	}
+	return owned ? (present ? value : null) : undefined;
+}
+
 /** Assemble an open JOIN row from the positional keys before core hydrates known columns. */
 export function normalizeOpenLocalFlatPayloads(
 	rows: readonly unknown[],
@@ -180,7 +226,9 @@ export function normalizeOpenLocalFlatPayloads(
 		if (!isRecord(row)) continue;
 		for (const range of ranges) {
 			const prefix = range.publicPrefix;
-			const keys = range.keys.filter((key) => Object.hasOwn(row, key));
+			const keys = [...range.keys, ...(range.namedOutputKeys ?? [])].filter(
+				(key) => Object.hasOwn(row, key),
+			);
 			const presence = range.presenceName;
 			if (
 				keys.length === 0 &&
@@ -204,6 +252,16 @@ export function normalizeOpenLocalFlatPayloads(
 				if (cell !== null && cell !== undefined) hasValue = true;
 				own(value, key.slice(prefix.length), cell);
 				delete row[key];
+			}
+			for (const child of range.nestedChildren ?? []) {
+				const cell = takeNestedChild(row, child);
+				if (cell === undefined) continue;
+				if (Object.hasOwn(value, child.publicKey))
+					throw new Error(
+						`Include payload has conflicting public key '${child.publicKey}'.`,
+					);
+				if (cell !== null) hasValue = true;
+				own(value, child.publicKey, cell);
 			}
 			const present =
 				presence !== undefined && Object.hasOwn(row, presence)

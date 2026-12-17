@@ -617,6 +617,7 @@ export class NqlCompiler {
 		>();
 		const snapshotReadBindings = new Set<string>();
 		const definedBindingNames = new Set<string>();
+		const openBindingNames = new Set<string>();
 		const bindingDependencies = new Map<string, readonly string[]>();
 		let lastMutationStatement = -1;
 		let lastResult: CompileResult = {};
@@ -681,10 +682,12 @@ export class NqlCompiler {
 					);
 					const selected = lastResult.query.select;
 					const openPhysicalStar =
-						!sourceWasBinding &&
-						this.ctx.validator?.hasPhysicalTable(lastResult.query.from) ===
-							true &&
-						(selected?.type === 'all' ||
+						(sourceWasBinding
+							? openBindingNames.has(lastResult.query.from)
+							: this.ctx.validator?.hasPhysicalTable(lastResult.query.from) ===
+								true) &&
+						(selected === undefined ||
+							selected.type === 'all' ||
 							(selected?.type === 'fields' &&
 								selected.fields.length === 1 &&
 								selected.fields[0] === '*') ||
@@ -692,6 +695,7 @@ export class NqlCompiler {
 								selected.columns.length === 1 &&
 								selected.columns[0]?.kind === 'column' &&
 								selected.columns[0].column === '*'));
+					if (openPhysicalStar) openBindingNames.add(bindName);
 					const outputSchema = this.registerQueryBindingOutputSchema(
 						bindName,
 						lastResult.query,

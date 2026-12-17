@@ -608,7 +608,10 @@ export interface Decision {
 	readonly columns?: readonly string[];
 	/** An include explicitly selected zero fields, distinct from legacy empty columns. */
 	readonly emptyProjection?: boolean;
-	readonly payloadColumnRequests?: readonly { readonly col: string }[];
+	readonly payloadColumnRequests?: readonly {
+		readonly col: string;
+		readonly alias?: string | undefined;
+	}[];
 	/** Original include select form, retained for strategy validation. */
 	readonly includeSelectForm?: string;
 	readonly values?: readonly unknown[];

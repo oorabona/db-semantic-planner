@@ -2542,6 +2542,14 @@ function resolveRuntimeBindingCteColumnTypes(
 	});
 }
 
+/** PostgreSQL describes each of these unquoted built-in spellings as OID 20. */
+function isBuiltinInt8Spelling(value: string): boolean {
+	const folded = value.toLowerCase();
+	return (
+		folded === 'int8' || folded === 'bigint' || folded === 'pg_catalog.int8'
+	);
+}
+
 /** A typed runtime binding's cast, rather than a same-named declaration, owns its output. */
 function materializedRuntimeOutputDescriptors(
 	name: string,
@@ -2583,10 +2591,13 @@ function materializedRuntimeOutputDescriptors(
 				const declaredOriginal = sourceColumn?.originalDbType ?? defaultType;
 				if (
 					(splitQualifiedIdentifier(castType) !== null ||
-						castType === 'bigint' ||
-						castType === 'int8') &&
+						isBuiltinInt8Spelling(castType)) &&
 					sourceColumn?.type === info.type &&
-					actualOriginal === declaredOriginal
+					(actualOriginal === declaredOriginal ||
+						(actualOriginal !== undefined &&
+							declaredOriginal !== undefined &&
+							isBuiltinInt8Spelling(actualOriginal) &&
+							isBuiltinInt8Spelling(declaredOriginal)))
 				)
 					return { ...declared, producerColumn: sourceColumn };
 			}

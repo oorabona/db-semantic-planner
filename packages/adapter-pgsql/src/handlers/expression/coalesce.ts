@@ -116,16 +116,17 @@ export const coalesceHandler: ExpressionHandler = {
 		const familyIndex = names.findIndex(
 			(name) => name !== undefined && expressionHasArrayFamily(name, ctx),
 		);
-		const nativeType =
-			familyIndex >= 0
-				? undefined
-				: commonKnownArrayType(
-						names.map((name) =>
-							name === undefined
-								? undefined
-								: expressionNativeArrayType(name, ctx),
-						),
-					);
+		const nativeTypes = names.map((name) =>
+			name === undefined ? undefined : expressionNativeArrayType(name, ctx),
+		);
+		const nativeType = names.some(
+			(name, index) =>
+				name !== undefined &&
+				expressionHasArrayFamily(name, ctx) &&
+				nativeTypes[index] === undefined,
+		)
+			? undefined
+			: commonKnownArrayType(nativeTypes);
 		if (nativeType !== undefined) {
 			for (let index = 0; index < argNodes.length; index++) {
 				const node = argNodes[index]!;

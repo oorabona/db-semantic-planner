@@ -24,6 +24,18 @@ export type ResultRange = {
 	/** Nested local include assembled from all server positions in this range. */
 	readonly nestedPublicKey?: string;
 	readonly presenceName?: string;
+	readonly nestedChildren?: readonly NestedIncludeSlot[];
+	readonly namedOutputKeys?: readonly string[];
+};
+
+export type NestedIncludeSlot = {
+	readonly publicKey: string;
+	readonly columns: readonly {
+		readonly outputLabel: string;
+		readonly publicKey: string;
+	}[];
+	readonly presenceName?: string;
+	readonly children: readonly NestedIncludeSlot[];
 };
 
 export type ResultTarget = ResultSlot | ResultRange;
@@ -92,6 +104,24 @@ function isSlot(value: unknown): value is ResultSlot {
 	);
 }
 
+function isNestedIncludeSlot(value: unknown): value is NestedIncludeSlot {
+	return (
+		isRecord(value) &&
+		typeof value.publicKey === 'string' &&
+		(value.presenceName === undefined ||
+			typeof value.presenceName === 'string') &&
+		Array.isArray(value.columns) &&
+		value.columns.every(
+			(column: unknown) =>
+				isRecord(column) &&
+				typeof column.outputLabel === 'string' &&
+				typeof column.publicKey === 'string',
+		) &&
+		Array.isArray(value.children) &&
+		value.children.every(isNestedIncludeSlot)
+	);
+}
+
 function isProjection(value: unknown): value is ResultProjection {
 	if (!isRecord(value)) return false;
 	if (Array.isArray(value.targets)) {
@@ -109,6 +139,14 @@ function isProjection(value: unknown): value is ResultProjection {
 							typeof target.nestedPublicKey === 'string') &&
 						(target.presenceName === undefined ||
 							typeof target.presenceName === 'string') &&
+						(target.nestedChildren === undefined ||
+							(Array.isArray(target.nestedChildren) &&
+								target.nestedChildren.every(isNestedIncludeSlot))) &&
+						(target.namedOutputKeys === undefined ||
+							(Array.isArray(target.namedOutputKeys) &&
+								target.namedOutputKeys.every(
+									(key: unknown) => typeof key === 'string',
+								))) &&
 						target.range.every(
 							(slot: unknown) => isSlot(slot) && typeof slot.name === 'string',
 						)
@@ -160,6 +198,8 @@ export type BoundResultSlot = {
 		readonly publicPrefix: string;
 		readonly nestedPublicKey: string;
 		readonly presenceName?: string;
+		readonly nestedChildren?: readonly NestedIncludeSlot[];
+		readonly namedOutputKeys?: readonly string[];
 	};
 };
 
@@ -192,6 +232,10 @@ function describeRangeSlot(
 					publicPrefix: range.publicPrefix,
 					nestedPublicKey: range.nestedPublicKey,
 					...(range.presenceName && { presenceName: range.presenceName }),
+					...(range.nestedChildren && { nestedChildren: range.nestedChildren }),
+					...(range.namedOutputKeys && {
+						namedOutputKeys: range.namedOutputKeys,
+					}),
 				},
 			}
 		: described;

@@ -17,6 +17,29 @@ export function includeRequestsWildcard(decision: Decision): boolean {
 	return columns === undefined || columns.length === 0 || columns.includes('*');
 }
 
+/** A wildcard supplies each source column once; explicit aliases need own targets. */
+export function wildcardAliasColumns(
+	decision: Pick<Decision, 'payloadShape' | 'columnAliases'> & {
+		readonly payloadColumnRequests?: readonly {
+			readonly col: string;
+			readonly alias?: string | undefined;
+		}[];
+	},
+) {
+	const aliases = new Set(
+		(decision.payloadColumnRequests ?? []).flatMap((request) =>
+			request.alias !== undefined && request.alias !== request.col
+				? [request.alias]
+				: [],
+		),
+	);
+	for (const [column, alias] of Object.entries(decision.columnAliases ?? {}))
+		if (alias !== column) aliases.add(alias);
+	return (decision.payloadShape?.columns ?? []).filter((column) =>
+		aliases.has(column.publicKey),
+	);
+}
+
 /** Resolve a field-only total order once for every ordered include strategy. */
 export function resolveIncludeOrder(
 	decision: Decision,

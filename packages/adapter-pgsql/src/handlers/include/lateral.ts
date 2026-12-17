@@ -39,7 +39,11 @@ import type {
 } from '../types.js';
 import { expressionQualifiedColumnRef } from '../types.js';
 import { buildKeyCorrelation } from '../where/exists.js';
-import { includeRequestsWildcard, resolveIncludeOrder } from './shared.js';
+import {
+	includeRequestsWildcard,
+	resolveIncludeOrder,
+	wildcardAliasColumns,
+} from './shared.js';
 
 /**
  * Build column targets for the LATERAL subquery
@@ -48,6 +52,7 @@ function buildLateralTargets(
 	columns: readonly string[] | undefined,
 	alias: string,
 	ctx: CompilerContext,
+	localTarget = false,
 ): Node[] {
 	if (
 		columns &&
@@ -55,7 +60,11 @@ function buildLateralTargets(
 		!(columns.length === 1 && columns[0] === '*')
 	) {
 		return columns.map((col) =>
-			sqlResTarget(expressionQualifiedColumnRef(col, alias, ctx)),
+			sqlResTarget(
+				localTarget
+					? sqlColumnRef(queryLocal(col), queryLocal(alias))
+					: expressionQualifiedColumnRef(col, alias, ctx),
+			),
 		);
 	}
 
@@ -100,7 +109,12 @@ function buildLateralSubquery(
 		);
 
 	// Build target list
-	const targetList = buildLateralTargets(columns, innerAlias, ctx);
+	const targetList = buildLateralTargets(
+		columns,
+		innerAlias,
+		ctx,
+		localTarget !== undefined,
+	);
 	const presence = decision.payloadShape?.presence;
 	if (presence)
 		targetList.push(
@@ -296,7 +310,18 @@ function compileLateralCascade(
 	// Build outer SELECT targets referencing the lateral alias
 	const openWildcard = target.openOutputs && includeRequestsWildcard(decision);
 	const targets: Node[] = openWildcard
-		? [sqlResTarget(sqlColumnRefStar(queryLocal(lateralAlias)))]
+		? [
+				sqlResTarget(sqlColumnRefStar(queryLocal(lateralAlias))),
+				...wildcardAliasColumns(decision).map((column) =>
+					sqlResTarget(
+						sqlColumnRef(
+							queryLocal(column.physicalName),
+							queryLocal(lateralAlias),
+						),
+						queryLocal(column.outputLabel),
+					),
+				),
+			]
 		: decision.payloadShape
 			? decision.payloadShape.columns.map((column) =>
 					sqlResTarget(

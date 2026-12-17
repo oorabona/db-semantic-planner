@@ -1833,6 +1833,44 @@ insert into probe_destination from snapshot | select id`;
 			expect(await adapter.execute(int8)).toStrictEqual([
 				{ v: 9007199254740993n },
 			]);
+			const defaultModel = schema({
+				origin: { v: { type: 'bigint', js: 'bigint' } },
+			});
+			for (const [cast, expectedCast] of [
+				['int8', 'int8'],
+				['BIGINT', 'BIGINT'],
+			] as const) {
+				const compiled = adapter.compile(
+					{
+						runtimeBindings: new Map([
+							[
+								'b',
+								{
+									columns: ['v'],
+									rows: [{ v: '9007199254740993' }],
+									columnTypes: {
+										v: { kind: 'column', type: 'bigint', originalDbType: cast },
+									},
+									declaredOutputs,
+								},
+							],
+						]),
+						query: {
+							type: 'select',
+							from: 'b',
+							select: { type: 'fields', fields: ['v'] },
+						},
+					} as never,
+					{ model: defaultModel.model },
+				);
+				expect([compiled.sql, compiled.parameters]).toStrictEqual([
+					`WITH b(v) AS (SELECT NULL::${expectedCast} AS v WHERE false UNION ALL VALUES (CAST($1 AS ${expectedCast}))) SELECT b.v FROM b`,
+					['9007199254740993'],
+				]);
+				expect(await adapter.execute(compiled)).toStrictEqual([
+					{ v: 9007199254740993n },
+				]);
+			}
 		} finally {
 			client.release();
 		}
@@ -2482,7 +2520,7 @@ insert into probe_destination from snapshot | select id`;
 		}
 	});
 
-	it('guards CASE and window defaults after a local array merge (#1537)', async () => {
+	it('guards CASE and window defaults after a local array merge (#1537, #1551)', async () => {
 		const client = await (await getTestPool()).connect();
 		try {
 			await client.query(`
@@ -2568,6 +2606,73 @@ insert into probe_destination from snapshot | select id`;
 					code: '22P02',
 				});
 			}
+			const nested = compile(
+				'merged | select coalesce(case when id = 0 then tags else :fallback end, tags) as v',
+			);
+			expect([nested.sql, nested.parameters]).toStrictEqual([
+				"WITH RECURSIVE merged AS (SELECT p03_case_a.id, p03_case_a.tags FROM p03_case_a UNION ALL SELECT p03_case_b.id, p03_case_b.tags FROM p03_case_b) SELECT COALESCE((SELECT __dbsp_array_result.value FROM (SELECT CASE WHEN merged.id = $1 THEN merged.tags ELSE $2 END AS value) AS __dbsp_array_result WHERE CASE WHEN NOT (($2)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('case: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($2)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END), merged.tags) AS v FROM merged",
+				[0, ['fallback', null]],
+			]);
+			await client.query('SET array_nulls=on');
+			await expect(adapter.execute(nested)).resolves.toStrictEqual([
+				{ v: ['fallback', null] },
+			]);
+			await client.query('SET array_nulls=off');
+			await expect(adapter.execute(nested)).rejects.toMatchObject({
+				code: '22P02',
+			});
+		} finally {
+			await client.query('RESET array_nulls');
+			client.release(true);
+		}
+	});
+
+	it('keeps an unused fallback lazy for an exact local array type', async () => {
+		const client = await (await getTestPool()).connect();
+		try {
+			await client.query(
+				"CREATE TEMP TABLE p03_exact_array (id int4, tags text[]); INSERT INTO p03_exact_array VALUES (1, ARRAY['blue'])",
+			);
+			const definition = schema({
+				p03_exact_array: { id, tags: { type: 'text', dbType: 'text[]' } },
+				selected: { id, tags: { type: 'text', dbType: 'text[]' } },
+			});
+			const issuer = createOrm({
+				schema: definition,
+				adapter: createPgCompileOnlyAdapter(),
+			});
+			const source = issuer
+				.select('p03_exact_array')
+				.columns(['id', 'tags'])
+				.asExpr('read').intent;
+			if (source.kind !== 'subquery') throw new Error('Expected a subquery');
+			const parsed = compileNql(
+				'selected | select coalesce(tags, :fallback) as v',
+				definition.model,
+				undefined,
+				{ params: { fallback: ['fallback', null] } },
+			);
+			if (!parsed.success || parsed.ast?.query === undefined)
+				throw new Error(JSON.stringify(parsed.errors));
+			const adapter = createPgAdapter(client, { borrowedClient: true });
+			const compiled = adapter.compile(
+				{
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: [
+							{ kind: 'simpleCte', name: 'selected', query: source.query },
+						],
+						query: parsed.ast.query,
+					},
+				},
+				{ model: definition.model },
+			);
+			expect([compiled.sql, compiled.parameters]).toStrictEqual([
+				"WITH selected AS (SELECT p03_exact_array.id, p03_exact_array.tags FROM p03_exact_array) SELECT COALESCE(selected.tags, CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('coalesce: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END) AS v FROM selected",
+				[['fallback', null]],
+			]);
+			await client.query('SET array_nulls=off');
+			expect(await adapter.execute(compiled)).toStrictEqual([{ v: ['blue'] }]);
 		} finally {
 			await client.query('RESET array_nulls');
 			client.release(true);
@@ -3949,6 +4054,22 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 							.columns(['id'])
 							.where(eq('tags', param(['a', null]))),
 					);
+				const castBesideUnnamed = db
+					.withCte('selected')
+					.as(
+						db
+							.select('array_parameter_1338')
+							.columns([
+								cast(exprRef('tags'), 'text[]').as('a_tags'),
+								fn('cardinality', exprRef('tags')),
+							]),
+					)
+					.query((q) =>
+						q
+							.select('selected')
+							.columns(['a_tags'])
+							.where(eq('a_tags', param(['a', null]))),
+					);
 				expect([modeled.dump().sql, modeled.dump().params]).toStrictEqual([
 					"WITH selected AS (SELECT array_parameter_1338.id, array_parameter_1338.tags FROM array_parameter_1338) SELECT selected.id FROM selected WHERE selected.tags = CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('comparison: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END",
 					[['a', null]],
@@ -3967,6 +4088,13 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 					"WITH selected AS (SELECT array_parameter_1338.id, CAST(tags AS text[]) AS tags FROM array_parameter_1338), second AS (SELECT selected.id, selected.tags FROM selected) SELECT second.id FROM second WHERE second.tags = CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('comparison: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END",
 					[['a', null]],
 				]);
+				expect([
+					castBesideUnnamed.dump().sql,
+					castBesideUnnamed.dump().params,
+				]).toStrictEqual([
+					"WITH selected AS (SELECT CAST(tags AS text[]) AS a_tags, cardinality(tags) FROM array_parameter_1338) SELECT selected.a_tags FROM selected WHERE selected.a_tags = CASE WHEN CASE WHEN NOT ((CAST($1 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('comparison: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($1 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $1 ELSE NULL END",
+					[['a', null]],
+				]);
 				for (const setting of ['on', 'off'] as const) {
 					await client.query(`SET array_nulls = ${setting}`);
 					for (const query of [modeled, explicitlyCast, projectedAgain]) {
@@ -3977,6 +4105,15 @@ update records set tags = ${nativeArray(['red', null])} where id = 1 | select id
 						} else {
 							expect(await query.all()).toStrictEqual([{ id: 1 }]);
 						}
+					}
+					if (setting === 'off') {
+						await expect(castBesideUnnamed.all()).rejects.toMatchObject({
+							code: '22P02',
+						});
+					} else {
+						expect(await castBesideUnnamed.all()).toStrictEqual([
+							{ a_tags: ['a', null] },
+						]);
 					}
 					expect(
 						(

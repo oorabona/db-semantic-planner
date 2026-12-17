@@ -68,7 +68,9 @@ function legacyScope(
 	);
 }
 
-function castNativeArrayType(node: Node | undefined): string | undefined {
+export function castNativeArrayType(
+	node: Node | undefined,
+): string | undefined {
 	if (node === undefined) return undefined;
 	const cast = (
 		node as {
@@ -144,7 +146,9 @@ export function queryScopeForBindingProjections(
 										? earlier.get(`${fields[0]}.${fields[1]}`)?.nativeArrayType
 										: undefined;
 								const nativeArrayType =
-									castNativeArrayType(target) ?? inherited;
+									output.nativeArrayType ??
+									castNativeArrayType(target) ??
+									inherited;
 								return [
 									queryLocal(output.outputKey),
 									{
