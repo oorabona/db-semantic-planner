@@ -43,6 +43,62 @@ describe('Auto-Introspection (ARCH-006)', () => {
 		await closeTestDb();
 	});
 
+	it('includes visible zero-column relations without exposing inaccessible tables or columns', async () => {
+		const pool = await getTestPool();
+		const client = await pool.connect();
+		try {
+			await client.query('BEGIN');
+			await client.query(`
+				CREATE SCHEMA zero_column_visibility;
+				CREATE ROLE zero_column_reader;
+				CREATE TABLE zero_column_visibility.visible_empty ();
+				CREATE TABLE zero_column_visibility.hidden_empty ();
+				CREATE TABLE zero_column_visibility.visible_dropped (scratch integer);
+				ALTER TABLE zero_column_visibility.visible_dropped DROP COLUMN scratch;
+				CREATE TABLE zero_column_visibility.visible_column (permitted integer, hidden integer);
+				CREATE TABLE zero_column_visibility.delete_only (hidden integer);
+				CREATE VIEW zero_column_visibility.visible_view AS SELECT FROM zero_column_visibility.visible_empty;
+				GRANT USAGE ON SCHEMA zero_column_visibility TO zero_column_reader;
+				GRANT SELECT ON zero_column_visibility.visible_empty, zero_column_visibility.visible_dropped,
+					zero_column_visibility.visible_view TO zero_column_reader;
+				GRANT SELECT (permitted) ON zero_column_visibility.visible_column TO zero_column_reader;
+				GRANT DELETE ON zero_column_visibility.delete_only TO zero_column_reader;
+				DO $$
+				BEGIN
+					IF to_regnamespace('dbsp_meta') IS NOT NULL THEN
+						GRANT USAGE ON SCHEMA dbsp_meta TO zero_column_reader;
+						GRANT SELECT ON ALL TABLES IN SCHEMA dbsp_meta TO zero_column_reader;
+					END IF;
+				END $$;
+				SET LOCAL ROLE zero_column_reader;
+			`);
+			const adapter = createPgAdapter(client, { borrowedClient: true });
+			const catalog = await adapter.introspect({
+				schema: 'zero_column_visibility',
+			});
+			expect(
+				[...catalog.tables].map(([name, table]) => [
+					name,
+					table.columns.map((column) => column.name),
+				]),
+			).toEqual([
+				['visible_column', ['permitted']],
+				['visible_dropped', []],
+				['visible_empty', []],
+				['visible_view', []],
+			]);
+			const filtered = await adapter.introspect({
+				schema: 'zero_column_visibility',
+				include: ['visible_empty', 'visible_view', 'hidden_empty'],
+				exclude: ['visible_view'],
+			});
+			expect([...filtered.tables.keys()]).toEqual(['visible_empty']);
+		} finally {
+			await client.query('ROLLBACK');
+			client.release();
+		}
+	});
+
 	describe('getSchemaFromDb + createOrm (ARCH-006)', () => {
 		it('preserves both same-column foreign keys when rebuilding its public declaration (#1521)', async () => {
 			const scope = 'introspection_declaration_fk';

@@ -948,7 +948,7 @@ describe('introspect', () => {
 			async (sql: string): Promise<QueryResult<Record<string, unknown>>> => {
 				const normalized = sql.replace(/\s+/g, ' ').trim();
 
-				if (normalized.includes('FROM information_schema.columns')) {
+				if (normalized.includes('information_schema.columns')) {
 					const rows = [
 						{
 							table_name: 'jobQueue',
