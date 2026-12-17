@@ -14,6 +14,7 @@
  * place into what it receives is outside this contract (#1221).
  */
 
+import type { CompiledQuery } from '../adapter.js';
 import type {
 	CteQueryIntent,
 	QueryIntent,
@@ -263,23 +264,29 @@ export function readHooksOf(builder: object): ReadHookRuntime | undefined {
  * Run a read the hooks cannot change (a fluent CTE, recursive or
  * set-operation read): compiled after beforeQuery, executed as compiled.
  */
-export function runStatementRead<TRow>(options: {
+export async function runStatementRead<TRow>(options: {
 	readonly hooks: ReadHookRuntime | undefined;
 	readonly statement: CteQueryIntent | SetOperationIntent;
 	/** The outer query, or the left-most operand. */
 	readonly rawIntent: QueryIntent;
 	readonly resultType: QueryResultType;
 	readonly schemaName: string | undefined;
-	readonly compile: () => { sql: string; parameters: readonly unknown[] };
-	readonly execute: (compiled: {
-		sql: string;
-		parameters: readonly unknown[];
-	}) => Promise<TRow[]>;
+	readonly compile: () => CompiledQuery<TRow>;
+	readonly execute: (compiled: CompiledQuery<TRow>) => Promise<TRow[]>;
+	readonly finish?: (
+		rows: TRow[],
+		compiled: CompiledQuery<TRow>,
+	) => void | Promise<void>;
 }): Promise<TRow[]> {
-	const { hooks, rawIntent } = options;
+	const { hooks, rawIntent, finish } = options;
 	const store = hooks?.hookStore;
-	if (store === undefined || !hasHooks(store))
-		return options.execute(options.compile());
+	if (store === undefined || !hasHooks(store)) {
+		const compiled = options.compile();
+		if (finish === undefined) return options.execute(compiled);
+		const rows = await options.execute(compiled);
+		await finish(rows, compiled);
+		return rows;
+	}
 	return withReentrancyGuard(store, (s) =>
 		runReadWithHooks<TRow[], TRow>({
 			store: s,
@@ -298,6 +305,7 @@ export function runStatementRead<TRow>(options: {
 					sql: compiled.sql,
 					parameters: compiled.parameters,
 					execute: () => options.execute(compiled),
+					finish: (rows) => finish?.(rows, compiled),
 				};
 			},
 		}),

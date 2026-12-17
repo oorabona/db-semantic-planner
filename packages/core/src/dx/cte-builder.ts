@@ -43,6 +43,7 @@ import {
 	runStatementRead,
 	setReadHooks,
 } from './read-with-hooks.js';
+import { ResultHydrator } from './result-hydrator.js';
 import { NON_SUBQUERY_BUILDER_BRAND } from './symbols.js';
 
 // ============================================================================
@@ -644,11 +645,16 @@ export class CteQueryBuilder<TResult = unknown> {
 			schemaName: this.schemaName,
 			compile: () => adapter.compileCteQuery<TResult>(intent, compileOptions),
 			execute: (compiled) =>
-				executeCompiledQuery(
-					adapter,
-					compiled as CompiledQuery<TResult>,
-					'withCte().all()',
-				),
+				executeCompiledQuery(adapter, compiled, 'withCte().all()'),
+			finish: (rows, compiled) => {
+				const plan = compiled.hydrationPlan;
+				if (plan === undefined) return;
+				const hydrator = new ResultHydrator<TResult>(
+					this.outerBuilder.ctx.model,
+					intent.query.from,
+				);
+				hydrator.hydrateIncludes(rows, plan, compiled);
+			},
 		});
 	}
 
