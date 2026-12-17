@@ -24,7 +24,6 @@ import {
 	ref,
 	SubqueryExpression,
 	schema,
-	subquery,
 } from '@dbsp/core';
 import { rawNotExists } from '@dbsp/core/internal';
 import { describe, expect, it } from 'vitest';
@@ -80,7 +79,9 @@ describe('nested rawExists inside exists() where clause — NOT silently dropped
 			.select('users')
 			.where(
 				exists('posts', {
-					where: rawExists(subquery('auditLog').select('id')),
+					where: rawExists(
+						new SubqueryExpression({ type: 'select', from: 'auditLog' }),
+					),
 				}),
 			)
 			.dump();
@@ -102,7 +103,9 @@ describe('nested rawExists inside exists() where clause — NOT silently dropped
 				exists('posts', {
 					where: and(
 						eq('published', true),
-						rawExists(subquery('auditLog').select('id')),
+						rawExists(
+							new SubqueryExpression({ type: 'select', from: 'auditLog' }),
+						),
 					),
 				}),
 			)
@@ -127,7 +130,9 @@ describe('nested rawExists inside exists() where clause — NOT silently dropped
 			.select('users')
 			.where(
 				exists('posts', {
-					where: rawNotExists(subquery('auditLog').select('id')),
+					where: rawNotExists(
+						new SubqueryExpression({ type: 'select', from: 'auditLog' }),
+					),
 				}),
 			)
 			.dump();

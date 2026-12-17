@@ -11,9 +11,9 @@ import {
 	plan,
 	rawExists,
 	ref,
+	SubqueryExpression,
 	schema,
 	some,
-	subquery,
 } from '@dbsp/core';
 import type { PlanReport, WhereIntent } from '@dbsp/types';
 import { expect, it } from 'vitest';
@@ -72,12 +72,14 @@ const cases: [string, WhereIntent, string][] = [
 		'nested',
 		exists('posts', {
 			where: rawExists(
-				subquery('foo')
-					.select('id')
-					.where(eq('id', outerRef('profile.id'))),
+				new SubqueryExpression({
+					type: 'select',
+					from: 'foo',
+					where: eq('id', outerRef('profile.id')),
+				}),
 			),
 		}),
-		'EXISTS (SELECT 1 FROM posts AS posts_exists_1 WHERE users.id = posts_exists_1."userId" AND EXISTS (SELECT foo_sq.id FROM foo AS foo_sq WHERE foo_sq.id = profile.id))',
+		'EXISTS (SELECT 1 FROM posts AS posts_exists_1 WHERE users.id = posts_exists_1."userId" AND EXISTS (SELECT 1 FROM foo AS foo_sq WHERE foo_sq.id = profile.id))',
 	],
 ];
 for (const [name, predicate, sql] of cases)
@@ -98,9 +100,11 @@ for (const dbCasing of ['snake_case', 'camelCase', 'preserve'] as const)
 				type: 'select',
 				from: 'fooSq',
 				where: rawExists(
-					subquery('foo')
-						.select('id')
-						.where(eq('foreignId', outerRef('fooSq.id'))),
+					new SubqueryExpression({
+						type: 'select',
+						from: 'foo',
+						where: eq('foreignId', outerRef('fooSq.id')),
+					}),
 				),
 			},
 			db.model,
@@ -109,8 +113,8 @@ for (const dbCasing of ['snake_case', 'camelCase', 'preserve'] as const)
 		const snake = dbCasing === 'snake_case';
 		expect(local.compile(report).sql).toBe(
 			snake
-				? 'SELECT foo_sq.* FROM foo_sq WHERE EXISTS (SELECT foo_sq_1.id FROM foo AS foo_sq_1 WHERE foo_sq_1.foreign_id = foo_sq.id)'
-				: 'SELECT "fooSq".* FROM "fooSq" WHERE EXISTS (SELECT foo_sq_1.id FROM foo AS foo_sq_1 WHERE foo_sq_1."foreignId" = "fooSq".id)',
+				? 'SELECT foo_sq.* FROM foo_sq WHERE EXISTS (SELECT 1 FROM foo AS foo_sq_1 WHERE foo_sq_1.foreign_id = foo_sq.id)'
+				: 'SELECT "fooSq".* FROM "fooSq" WHERE EXISTS (SELECT 1 FROM foo AS foo_sq_1 WHERE foo_sq_1."foreignId" = "fooSq".id)',
 		);
 	});
 function issued(where: WhereIntent): PlanReport {
@@ -147,21 +151,23 @@ for (const qualifier of ['users.id', 'peer.id', 'profile.id'])
 			.where(
 				exists('posts', {
 					where: rawExists(
-						subquery('foo')
-							.select('id')
-							.where(
-								rawExists(
-									subquery('profiles')
-										.select('id')
-										.where(eq('id', outerRef(qualifier))),
-								),
+						new SubqueryExpression({
+							type: 'select',
+							from: 'foo',
+							where: rawExists(
+								new SubqueryExpression({
+									type: 'select',
+									from: 'profiles',
+									where: eq('id', outerRef(qualifier)),
+								}),
 							),
+						}),
 					),
 				}),
 			)
 			.dump();
 		expect(result.sql).toBe(
-			`SELECT users.*, profile.id AS "profile.id", profile.id AS __dbsp_presence_profile FROM users JOIN profiles AS peer ON users.id = $1 LEFT JOIN profiles AS profile ON users."profileId" = profile.id WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_2 WHERE users.id = posts_exists_2."userId" AND EXISTS (SELECT foo_sq.id FROM foo AS foo_sq WHERE EXISTS (SELECT profiles_sq.id FROM profiles AS profiles_sq WHERE profiles_sq.id = ${qualifier})))`,
+			`SELECT users.*, profile.id AS "profile.id", profile.id AS __dbsp_presence_profile FROM users JOIN profiles AS peer ON users.id = $1 LEFT JOIN profiles AS profile ON users."profileId" = profile.id WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_2 WHERE users.id = posts_exists_2."userId" AND EXISTS (SELECT 1 FROM foo AS foo_sq WHERE EXISTS (SELECT 1 FROM profiles AS profiles_sq WHERE profiles_sq.id = ${qualifier})))`,
 		);
 		expect(result.params).toEqual([1]);
 	});

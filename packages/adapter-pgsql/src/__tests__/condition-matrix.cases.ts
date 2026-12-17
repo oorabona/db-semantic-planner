@@ -40,6 +40,7 @@ import {
 	rangeOverlaps,
 	rawExists,
 	ref,
+	SubqueryExpression,
 	schema,
 	some,
 	star,
@@ -158,7 +159,15 @@ function makePositions(
 			run: (c) =>
 				orm
 					.select('users')
-					.where(rawExists(subquery('posts').select('id').where(c)))
+					.where(
+						rawExists(
+							new SubqueryExpression({
+								type: 'select',
+								from: 'posts',
+								where: c,
+							}),
+						),
+					)
 					.dump(),
 		},
 		...(['exists', 'notExists'] as const).map((name) => ({
@@ -519,19 +528,34 @@ function predicates(
 				},
 			},
 		],
-		['rawExists', rawExists(inner)],
+		[
+			'rawExists',
+			rawExists(
+				new SubqueryExpression({
+					type: 'select',
+					from: 'posts',
+					where: eq('score', 53),
+				}),
+			),
+		],
 		[
 			'rawExists-like-escape',
 			rawExists(
-				subquery('posts')
-					.select('id')
-					.where(like('name', 'c!_%', { escape: '!' })),
+				new SubqueryExpression({
+					type: 'select',
+					from: 'posts',
+					where: like('name', 'c!_%', { escape: '!' }),
+				}),
 			),
 		],
 		[
 			'rawExists-range',
 			rawExists(
-				subquery('posts').select('id').where(rangeOverlaps('period', range)),
+				new SubqueryExpression({
+					type: 'select',
+					from: 'posts',
+					where: rangeOverlaps('period', range),
+				}),
 			),
 		],
 		[
@@ -572,7 +596,10 @@ function predicates(
 
 		[
 			'rawNotExists',
-			{ kind: 'rawNotExists', subquery: inner.build().toIntent() },
+			{
+				kind: 'rawNotExists',
+				subquery: { type: 'select', from: 'posts', where: eq('score', 53) },
+			},
 		],
 		['exists', exists(child, { where: eq('score', 61) })],
 		['notExists', notExists(child, { where: eq('score', 61) })],

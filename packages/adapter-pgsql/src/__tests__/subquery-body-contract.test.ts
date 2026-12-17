@@ -11,11 +11,12 @@ import {
 	outerRef,
 	rawExists,
 	ref,
+	SubqueryExpression,
 	schema,
 	star,
 	subquery,
 } from '@dbsp/core';
-import type { ModelIR, WhereIntent } from '@dbsp/types';
+import type { ModelIR, QueryIntent, WhereIntent } from '@dbsp/types';
 import { expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
 
@@ -36,18 +37,112 @@ const orm = createOrm({
 	schema: db,
 	adapter: createPgCompileOnlyAdapter({ model: db.model }),
 });
+const existenceBody = (from: string, where: WhereIntent) =>
+	new SubqueryExpression({ type: 'select', from, where });
 const dump = (body: WhereIntent) =>
 	orm
 		.select('users')
-		.where(rawExists(subquery('posts').select('id').where(body)))
+		.where(rawExists(existenceBody('posts', body)))
 		.dump();
 
 it('child alias exact SQL', () => {
 	const result = dump(exists('comments', { where: eq('score', 7) }));
 	expect(result.sql).toBe(
-		'SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0."postId" AND comments_exists_0.score = $1))',
+		'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0."postId" AND comments_exists_0.score = $1))',
 	);
 	expect(result.params).toEqual([7]);
+});
+
+it('validates the IN field list before the relation rewrite (#1174)', () => {
+	const read = createOrm({
+		schema: schema({
+			parents: { id: { type: 'integer', primaryKey: true } },
+			child_rows: {
+				id: { type: 'integer', primaryKey: true },
+				x: ref('parents', { as: 'parent' }),
+			},
+		}),
+		adapter: createPgCompileOnlyAdapter(),
+	}).withSchema('gate_p05');
+	const body = (select: unknown) =>
+		new SubqueryExpression({
+			type: 'select',
+			from: 'child_rows',
+			select: select as NonNullable<QueryIntent['select']>,
+		});
+	const select = (subquery: SubqueryExpression) =>
+		read.select('parents').columns(['id']).where(inSubquery('id', subquery));
+	for (const [projection, diagnostic] of [
+		[{ type: 'fields', fields: 'x' }, 'non-array fields list'],
+		[{ type: 'fields', fields: [''] }, 'an empty or invalid field name'],
+		[{ type: 'fields', fields: ['*'] }, "a '*' field"],
+		[{ type: 'fields', fields: ['child_rows.*'] }, "a '*' field"],
+		[{ fields: ['x'] }, 'an unrecognized projection kind'],
+		[{ type: 'unknown', fields: ['x'] }, 'an unrecognized projection kind'],
+	] as const)
+		expect(() => select(body(projection)).dump()).toThrow(diagnostic);
+	expect(
+		select(body({ type: 'fields', fields: ['x'], all: true })).dump(),
+	).toMatchObject({
+		sql: 'SELECT parents.id FROM gate_p05.parents WHERE EXISTS (SELECT 1 FROM gate_p05.child_rows AS child_rows_exists_0 WHERE parents.id = child_rows_exists_0.x)',
+		params: [],
+	});
+});
+
+it('keeps EXISTS modifier and placement refusals ahead of projection validation (#1141)', () => {
+	const select = { type: 'fields', fields: ['id'] } as const;
+	const unsupportedLimit = expect.objectContaining({
+		message: 'LIMIT in a rawExists subquery body is not supported yet (#1087).',
+		construct: 'LIMIT',
+		position: 'rawExists subquery body',
+		issue: 1087,
+	});
+	const limited = rawExists(
+		new SubqueryExpression({ type: 'select', from: 'posts', select, limit: 1 }),
+	);
+	expect(() => orm.select('users').where(limited).dump()).toThrow(
+		unsupportedLimit,
+	);
+	for (const [modifier, construct] of [
+		[{ orderBy: [{ field: 'score', direction: 'asc' }] }, 'ORDER BY'],
+		[{ include: [{ relation: 'author' }] }, 'include'],
+	] as const) {
+		const body = rawExists(
+			new SubqueryExpression({
+				type: 'select',
+				from: 'posts',
+				select,
+				...modifier,
+			}),
+		);
+		expect(() => orm.select('users').where(body).dump()).toThrow(
+			expect.objectContaining({
+				construct,
+				position: 'rawExists subquery body',
+				issue: 1087,
+			}),
+		);
+	}
+	const inner = rawExists(
+		new SubqueryExpression({ type: 'select', from: 'posts', limit: 1 }),
+	);
+	for (const outer of [
+		orm.select('posts'),
+		orm.select('posts').columns(['id']),
+	])
+		expect(() =>
+			orm
+				.select('users')
+				.where(rawExists(outer.where(inner)))
+				.dump(),
+		).toThrow(unsupportedLimit);
+	const projected = rawExists(orm.select('posts').columns(['id']));
+	expect(() => orm.select('users').where(projected).dump()).toThrow(
+		'An EXISTS or NOT EXISTS body cannot have an explicit projection.',
+	);
+	expect(() =>
+		orm.select('users').join('posts', { as: 'p', on: projected }).dump(),
+	).toThrow('Subquery in JOIN ON condition is not supported');
 });
 
 const shapes = [
@@ -99,39 +194,36 @@ for (const shape of shapes)
 				and(
 					eq('score', 1),
 					rawExists(
-						subquery('posts')
-							.select('id')
-							.where(and(eq('score', 2), shape.wrap(scalar))),
+						existenceBody('posts', and(eq('score', 2), shape.wrap(scalar))),
 					),
 					eq('score', 4),
 				),
 			)
 			.dump();
 		expect(result.sql).toBe(
-			`SELECT users.* FROM users WHERE users.score = $1 AND EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $2 AND ${shape.sql}) AND users.score = $${shape.params.length}`,
+			`SELECT users.* FROM users WHERE users.score = $1 AND EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $2 AND ${shape.sql}) AND users.score = $${shape.params.length}`,
 		);
 		expect(result.params).toEqual(shape.params);
 	});
 
 it('nested rawExists same table allocates a distinct alias', () => {
-	const result = dump(
-		rawExists(subquery('posts').select('id').where(eq('score', 3))),
-	);
+	const result = dump(rawExists(existenceBody('posts', eq('score', 3))));
 	expect(result.sql).toBe(
-		'SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT posts_sq_1.id FROM posts AS posts_sq_1 WHERE posts_sq_1.score = $1))',
+		'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM posts AS posts_sq_1 WHERE posts_sq_1.score = $1))',
 	);
 	expect(result.params).toEqual([3]);
 });
 it('nested rawExists distinct alias outcome', () => {
 	const result = dump(
 		rawExists(
-			subquery('comments')
-				.select('id')
-				.where(and(eq('postId', outerRef('id')), eq('score', 3))),
+			existenceBody(
+				'comments',
+				and(eq('postId', outerRef('id')), eq('score', 3)),
+			),
 		),
 	);
 	expect(result.sql).toBe(
-		'SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT comments_sq.id FROM comments AS comments_sq WHERE comments_sq."postId" = posts_sq.id AND comments_sq.score = $1))',
+		'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq."postId" = posts_sq.id AND comments_sq.score = $1))',
 	);
 	expect(result.params).toEqual([3]);
 });
@@ -176,7 +268,7 @@ for (const position of ['raw', 'scalar', 'in'] as const) {
 		const q = subquery('posts').select('id').where(condition);
 		const predicate: WhereIntent =
 			position === 'raw'
-				? rawExists(q)
+				? rawExists(existenceBody('posts', condition))
 				: position === 'in'
 					? inSubquery('id', q)
 					: {
@@ -231,7 +323,7 @@ for (const position of ['raw', 'scalar', 'in'] as const) {
 }
 
 for (const kind of ['rawExists', 'rawNotExists'] as const) {
-	const predicate = (body: ReturnType<typeof subquery>) => ({
+	const predicate = (body: SubqueryExpression) => ({
 		...rawExists(body),
 		kind,
 	});
@@ -240,14 +332,12 @@ for (const kind of ['rawExists', 'rawNotExists'] as const) {
 			.select('users')
 			.columns([
 				fn('count', star())
-					.filter(
-						predicate(subquery('posts').select('id').where(any('score', []))),
-					)
+					.filter(predicate(existenceBody('posts', any('score', []))))
 					.as('n'),
 			])
 			.dump();
 		expect(result.sql).toBe(
-			`SELECT count(*) FILTER (WHERE ${kind === 'rawNotExists' ? 'NOT (' : ''}EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = ANY ($1))${kind === 'rawNotExists' ? ')' : ''}) AS n FROM users`,
+			`SELECT count(*) FILTER (WHERE ${kind === 'rawNotExists' ? 'NOT (' : ''}EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = ANY ($1))${kind === 'rawNotExists' ? ')' : ''}) AS n FROM users`,
 		);
 		expect(result.params).toEqual([[]]);
 	});
@@ -323,27 +413,27 @@ it('rawExists sibling then nested same table has unique aliases and immediate ou
 		.select('users')
 		.where(
 			and(
-				rawExists(subquery('posts').select('id').where(eq('score', 0))),
+				rawExists(existenceBody('posts', eq('score', 0))),
 				rawExists(
-					subquery('posts')
-						.select('id')
-						.where(
-							and(
-								eq('score', 1),
-								eq('id', outerRef('id')),
-								rawExists(
-									subquery('posts')
-										.select('id')
-										.where(and(eq('score', 2), eq('id', outerRef('id')))),
+					existenceBody(
+						'posts',
+						and(
+							eq('score', 1),
+							eq('id', outerRef('id')),
+							rawExists(
+								existenceBody(
+									'posts',
+									and(eq('score', 2), eq('id', outerRef('id'))),
 								),
 							),
 						),
+					),
 				),
 			),
 		)
 		.dump();
 	expect(result.sql).toBe(
-		'SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1) AND EXISTS (SELECT posts_sq_1.id FROM posts AS posts_sq_1 WHERE posts_sq_1.score = $2 AND posts_sq_1.id = users.id AND EXISTS (SELECT posts_sq_2.id FROM posts AS posts_sq_2 WHERE posts_sq_2.score = $3 AND posts_sq_2.id = posts_sq_1.id))',
+		'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1) AND EXISTS (SELECT 1 FROM posts AS posts_sq_1 WHERE posts_sq_1.score = $2 AND posts_sq_1.id = users.id AND EXISTS (SELECT 1 FROM posts AS posts_sq_2 WHERE posts_sq_2.score = $3 AND posts_sq_2.id = posts_sq_1.id))',
 	);
 	expect(result.params).toEqual([0, 1, 2]);
 });
@@ -370,19 +460,14 @@ it('canonical subquery body avoids repeated recursive validation', () => {
 it('qualified outerRef binds nearest enclosing same-table query at depth three', () => {
 	const result = dump(
 		rawExists(
-			subquery('posts')
-				.select('id')
-				.where(
-					rawExists(
-						subquery('posts')
-							.select('id')
-							.where(eq('id', outerRef('posts.id'))),
-					),
-				),
+			existenceBody(
+				'posts',
+				rawExists(existenceBody('posts', eq('id', outerRef('posts.id')))),
+			),
 		),
 	);
 	expect(result.sql).toBe(
-		'SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT posts_sq_1.id FROM posts AS posts_sq_1 WHERE EXISTS (SELECT posts_sq_2.id FROM posts AS posts_sq_2 WHERE posts_sq_2.id = posts_sq_1.id)))',
+		'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM posts AS posts_sq_1 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq_2 WHERE posts_sq_2.id = posts_sq_1.id)))',
 	);
 	expect(result.params).toEqual([]);
 });
@@ -400,17 +485,11 @@ for (const table of ['t'.repeat(63)]) {
 		const alias = `${prefix}_sq`;
 		const result = longOrm
 			.select(table)
-			.where(
-				rawExists(
-					subquery(table)
-						.select('id')
-						.where(eq('id', outerRef('id'))),
-				),
-			)
+			.where(rawExists(existenceBody(table, eq('id', outerRef('id')))))
 			.dump();
 		expect(new TextEncoder().encode(alias).length).toBe(63);
 		expect(result.sql).toBe(
-			`SELECT ${table}.* FROM ${table} WHERE EXISTS (SELECT ${alias}.id FROM ${table} AS ${alias} WHERE ${alias}.id = ${table}.id)`,
+			`SELECT ${table}.* FROM ${table} WHERE EXISTS (SELECT 1 FROM ${table} AS ${alias} WHERE ${alias}.id = ${table}.id)`,
 		);
 		expect(result.params).toEqual([]);
 	});

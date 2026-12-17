@@ -6,6 +6,7 @@ import {
 	outerRef,
 	rawExists,
 	ref,
+	SubqueryExpression,
 	schema,
 	subquery,
 } from '@dbsp/core';
@@ -46,9 +47,11 @@ const orm = createOrm({
 });
 const body = (q: string) =>
 	rawExists(
-		subquery('comments')
-			.select('id')
-			.where(eq('postId', outerRef(q))),
+		new SubqueryExpression({
+			type: 'select',
+			from: 'comments',
+			where: eq('postId', outerRef(q)),
+		}),
 	);
 const on = eq('calls.id', 1);
 
@@ -84,29 +87,29 @@ it('manual explicit and implicit ranges bind emitted and logical qualifiers', ()
 		    "params": [
 		      1,
 		    ],
-		    "sql": "SELECT calls.* FROM calls JOIN symbols AS caller ON calls.id = $1 WHERE EXISTS (SELECT comments_sq.id FROM comments AS comments_sq WHERE comments_sq."postId" = caller.id)",
+		    "sql": "SELECT calls.* FROM calls JOIN symbols AS caller ON calls.id = $1 WHERE EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq."postId" = caller.id)",
 		  },
 		  {
 		    "params": [
 		      1,
 		    ],
-		    "sql": "SELECT calls.* FROM calls JOIN posts AS p ON calls.id = $1 WHERE EXISTS (SELECT comments_sq.id FROM comments AS comments_sq WHERE comments_sq."postId" = p.id)",
+		    "sql": "SELECT calls.* FROM calls JOIN posts AS p ON calls.id = $1 WHERE EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq."postId" = p.id)",
 		  },
 		  {
 		    "params": [
 		      1,
 		    ],
-		    "sql": "SELECT calls.* FROM calls JOIN symbols AS caller ON calls.id = $1 WHERE EXISTS (SELECT comments_sq.id FROM comments AS comments_sq WHERE comments_sq."postId" = caller.id)",
+		    "sql": "SELECT calls.* FROM calls JOIN symbols AS caller ON calls.id = $1 WHERE EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq."postId" = caller.id)",
 		  },
 		  {
 		    "params": [
 		      1,
 		    ],
-		    "sql": "SELECT calls.* FROM calls JOIN symbols AS symbols ON calls.id = $1 WHERE EXISTS (SELECT comments_sq.id FROM comments AS comments_sq WHERE comments_sq."postId" = symbols.id)",
+		    "sql": "SELECT calls.* FROM calls JOIN symbols AS symbols ON calls.id = $1 WHERE EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq."postId" = symbols.id)",
 		  },
 		  {
 		    "params": [],
-		    "sql": "SELECT calls.* FROM calls JOIN symbols AS caller ON calls."callerId" = caller.id WHERE EXISTS (SELECT comments_sq.id FROM comments AS comments_sq WHERE comments_sq."postId" = caller.id)",
+		    "sql": "SELECT calls.* FROM calls JOIN symbols AS caller ON calls."callerId" = caller.id WHERE EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq."postId" = caller.id)",
 		  },
 		]
 	`);
@@ -131,11 +134,11 @@ it('join includes bind emitted aliases and a unique logical table', () => {
 		[
 		  {
 		    "params": [],
-		    "sql": "SELECT calls.*, caller.id AS "caller.id", caller.name AS "caller.name", caller.id AS __dbsp_presence_caller, callee.id AS "callee.id", callee.name AS "callee.name", callee.id AS __dbsp_presence_callee FROM calls LEFT JOIN symbols AS caller ON calls."callerId" = caller.id LEFT JOIN symbols AS callee ON calls."calleeId" = callee.id WHERE EXISTS (SELECT comments_sq.id FROM comments AS comments_sq WHERE comments_sq."postId" = caller.id)",
+		    "sql": "SELECT calls.*, caller.id AS "caller.id", caller.name AS "caller.name", caller.id AS __dbsp_presence_caller, callee.id AS "callee.id", callee.name AS "callee.name", callee.id AS __dbsp_presence_callee FROM calls LEFT JOIN symbols AS caller ON calls."callerId" = caller.id LEFT JOIN symbols AS callee ON calls."calleeId" = callee.id WHERE EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq."postId" = caller.id)",
 		  },
 		  {
 		    "params": [],
-		    "sql": "SELECT calls.*, caller.id AS "caller.id", caller.name AS "caller.name", caller.id AS __dbsp_presence_caller FROM calls LEFT JOIN symbols AS caller ON calls."callerId" = caller.id WHERE EXISTS (SELECT comments_sq.id FROM comments AS comments_sq WHERE comments_sq."postId" = caller.id)",
+		    "sql": "SELECT calls.*, caller.id AS "caller.id", caller.name AS "caller.name", caller.id AS __dbsp_presence_caller FROM calls LEFT JOIN symbols AS caller ON calls."callerId" = caller.id WHERE EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq."postId" = caller.id)",
 		  },
 		]
 	`);
@@ -187,7 +190,7 @@ it('exact emitted qualifier wins over duplicate logical tables', () => {
 		    1,
 		    1,
 		  ],
-		  "sql": "SELECT calls.* FROM calls JOIN symbols AS symbols ON calls.id = $1 JOIN symbols AS callee ON calls.id = $2 WHERE EXISTS (SELECT comments_sq.id FROM comments AS comments_sq WHERE comments_sq."postId" = symbols.id)",
+		  "sql": "SELECT calls.* FROM calls JOIN symbols AS symbols ON calls.id = $1 JOIN symbols AS callee ON calls.id = $2 WHERE EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq."postId" = symbols.id)",
 		}
 	`);
 });
@@ -195,7 +198,7 @@ it('root, unqualified, nearest enclosing and missing qualifiers retain their con
 	for (const q of ['calls.id', 'id']) {
 		const result = orm.select('calls').where(body(q)).dump();
 		expect(result.sql).toBe(
-			'SELECT calls.* FROM calls WHERE EXISTS (SELECT comments_sq.id FROM comments AS comments_sq WHERE comments_sq."postId" = calls.id)',
+			'SELECT calls.* FROM calls WHERE EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq."postId" = calls.id)',
 		);
 		expect(result.params).toEqual([]);
 	}
@@ -203,7 +206,13 @@ it('root, unqualified, nearest enclosing and missing qualifiers retain their con
 		.select('calls')
 		.join('symbols', { as: 'caller', on })
 		.where(
-			rawExists(subquery('symbols').select('id').where(body('symbols.id'))),
+			rawExists(
+				new SubqueryExpression({
+					type: 'select',
+					from: 'symbols',
+					where: body('symbols.id'),
+				}),
+			),
 		)
 		.dump();
 	expect({ sql: result.sql, params: result.params }).toMatchInlineSnapshot(`
@@ -211,7 +220,7 @@ it('root, unqualified, nearest enclosing and missing qualifiers retain their con
 		  "params": [
 		    1,
 		  ],
-		  "sql": "SELECT calls.* FROM calls JOIN symbols AS caller ON calls.id = $1 WHERE EXISTS (SELECT symbols_sq.id FROM symbols AS symbols_sq WHERE EXISTS (SELECT comments_sq.id FROM comments AS comments_sq WHERE comments_sq."postId" = symbols_sq.id))",
+		  "sql": "SELECT calls.* FROM calls JOIN symbols AS caller ON calls.id = $1 WHERE EXISTS (SELECT 1 FROM symbols AS symbols_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq."postId" = symbols_sq.id))",
 		}
 	`);
 	expect(() => orm.select('calls').where(body('missing.id')).dump()).toThrow(
@@ -297,7 +306,15 @@ it('emitted aliases survive public relation-path ambiguity and deeper bodies', (
 	const results = [
 		query.where(body('caller.id')).dump(),
 		query
-			.where(rawExists(subquery('posts').select('id').where(body('caller.id'))))
+			.where(
+				rawExists(
+					new SubqueryExpression({
+						type: 'select',
+						from: 'posts',
+						where: body('caller.id'),
+					}),
+				),
+			)
 			.dump(),
 		query
 			.where(
@@ -314,15 +331,15 @@ it('emitted aliases survive public relation-path ambiguity and deeper bodies', (
 		[
 		  {
 		    "params": [],
-		    "sql": "SELECT calls.* FROM calls JOIN symbols AS caller ON calls."callerId" = caller.id JOIN symbols AS other ON calls."callerId" = other.id WHERE EXISTS (SELECT comments_sq.id FROM comments AS comments_sq WHERE comments_sq."postId" = caller.id)",
+		    "sql": "SELECT calls.* FROM calls JOIN symbols AS caller ON calls."callerId" = caller.id JOIN symbols AS other ON calls."callerId" = other.id WHERE EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq."postId" = caller.id)",
 		  },
 		  {
 		    "params": [],
-		    "sql": "SELECT calls.* FROM calls JOIN symbols AS caller ON calls."callerId" = caller.id JOIN symbols AS other ON calls."callerId" = other.id WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT comments_sq.id FROM comments AS comments_sq WHERE comments_sq."postId" = caller.id))",
+		    "sql": "SELECT calls.* FROM calls JOIN symbols AS caller ON calls."callerId" = caller.id JOIN symbols AS other ON calls."callerId" = other.id WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq."postId" = caller.id))",
 		  },
 		  {
 		    "params": [],
-		    "sql": "SELECT calls.* FROM calls JOIN symbols AS caller ON calls."callerId" = caller.id JOIN symbols AS other ON calls."callerId" = other.id WHERE calls.id = ANY (SELECT posts_subq_2.id FROM posts AS posts_subq_2 WHERE EXISTS (SELECT comments_sq.id FROM comments AS comments_sq WHERE comments_sq."postId" = posts_subq_2.id))",
+		    "sql": "SELECT calls.* FROM calls JOIN symbols AS caller ON calls."callerId" = caller.id JOIN symbols AS other ON calls."callerId" = other.id WHERE calls.id = ANY (SELECT posts_subq_2.id FROM posts AS posts_subq_2 WHERE EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq."postId" = posts_subq_2.id))",
 		  },
 		]
 	`);
@@ -339,22 +356,25 @@ it('a relation predicate retains its own root range for a nested qualified body'
 	expect({ sql: result.sql, params: result.params }).toMatchInlineSnapshot(`
 		{
 		  "params": [],
-		  "sql": "SELECT calls.* FROM calls WHERE EXISTS (SELECT 1 FROM symbols AS symbols_exists_0 WHERE calls."callerId" = symbols_exists_0.id AND EXISTS (SELECT comments_sq.id FROM comments AS comments_sq WHERE comments_sq."postId" = symbols_exists_0.id))",
+		  "sql": "SELECT calls.* FROM calls WHERE EXISTS (SELECT 1 FROM symbols AS symbols_exists_0 WHERE calls."callerId" = symbols_exists_0.id AND EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq."postId" = symbols_exists_0.id))",
 		}
 	`);
 });
 
 for (const kind of ['rawExists', 'rawNotExists', 'inSubquery'] as const) {
 	it(`nested relation predicates push the nearest range for ${kind}`, () => {
-		const query = subquery('nodes')
-			.select('id')
-			.where(eq('id', outerRef('nodes.id')));
+		const where = eq('id', outerRef('nodes.id'));
+		const existsBody = new SubqueryExpression({
+			type: 'select',
+			from: 'nodes',
+			where,
+		});
 		const condition =
 			kind === 'rawExists'
-				? rawExists(query)
+				? rawExists(existsBody)
 				: kind === 'rawNotExists'
-					? rawNotExists(query)
-					: inSubquery('id', query);
+					? rawNotExists(existsBody)
+					: inSubquery('id', subquery('nodes').select('id').where(where));
 		const result = orm
 			.select('nodes')
 			.where(
@@ -363,9 +383,9 @@ for (const kind of ['rawExists', 'rawNotExists', 'inSubquery'] as const) {
 			.dump();
 		const bodySql =
 			kind === 'rawExists'
-				? 'EXISTS (SELECT nodes_sq.id FROM nodes AS nodes_sq WHERE nodes_sq.id = nodes_exists_1.id)'
+				? 'EXISTS (SELECT 1 FROM nodes AS nodes_sq WHERE nodes_sq.id = nodes_exists_1.id)'
 				: kind === 'rawNotExists'
-					? 'NOT (EXISTS (SELECT nodes_sq.id FROM nodes AS nodes_sq WHERE nodes_sq.id = nodes_exists_1.id))'
+					? 'NOT (EXISTS (SELECT 1 FROM nodes AS nodes_sq WHERE nodes_sq.id = nodes_exists_1.id))'
 					: 'nodes_exists_1.id = ANY (SELECT nodes_subq_2.id FROM nodes AS nodes_subq_2 WHERE nodes_subq_2.id = nodes_exists_1.id)';
 		expect(result.sql).toBe(
 			`SELECT nodes.* FROM nodes WHERE EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 WHERE nodes.id = nodes_exists_0."parentId" AND EXISTS (SELECT 1 FROM nodes AS nodes_exists_1 WHERE nodes_exists_0.id = nodes_exists_1."parentId" AND ${bodySql}))`,
@@ -394,9 +414,11 @@ const includeOrm = createOrm({
 	adapter: createPgCompileOnlyAdapter({ model: includeDb.model }),
 });
 const includeBody = rawExists(
-	subquery('comments')
-		.select('id')
-		.where(eq('userId', outerRef('users.id'))),
+	new SubqueryExpression({
+		type: 'select',
+		from: 'comments',
+		where: eq('userId', outerRef('users.id')),
+	}),
 );
 
 it('relation predicate sibling includes bind the nearest emitted logical range', () => {
@@ -410,7 +432,7 @@ it('relation predicate sibling includes bind the nearest emitted logical range',
 		)
 		.dump();
 	expect(result.sql).toBe(
-		'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 JOIN categories AS category ON posts_exists_0."categoryId" = category.id JOIN users AS editor ON posts_exists_0."editorId" = editor.id WHERE users.id = posts_exists_0."userId" AND EXISTS (SELECT comments_sq.id FROM comments AS comments_sq WHERE comments_sq."userId" = editor.id))',
+		'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 JOIN categories AS category ON posts_exists_0."categoryId" = category.id JOIN users AS editor ON posts_exists_0."editorId" = editor.id WHERE users.id = posts_exists_0."userId" AND EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq."userId" = editor.id))',
 	);
 	expect(result.params).toEqual([]);
 });
@@ -426,7 +448,7 @@ it('relation predicate linear includes retain their emitted SQL', () => {
 		)
 		.dump();
 	expect(result.sql).toBe(
-		'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 JOIN categories AS category ON posts_exists_0."categoryId" = category.id JOIN users AS owner ON category."ownerId" = owner.id WHERE users.id = posts_exists_0."userId" AND EXISTS (SELECT comments_sq.id FROM comments AS comments_sq WHERE comments_sq."userId" = owner.id))',
+		'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 JOIN categories AS category ON posts_exists_0."categoryId" = category.id JOIN users AS owner ON category."ownerId" = owner.id WHERE users.id = posts_exists_0."userId" AND EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq."userId" = owner.id))',
 	);
 	expect(result.params).toEqual([]);
 });
@@ -459,13 +481,15 @@ it('a root-named outerRef binds the outer root in a self-join (#991)', () => {
 			.join('parent')
 			.where(
 				rawExists(
-					subquery('nodes')
-						.select('id')
-						.where(eq('id', outerRef('nodes.id'))),
+					new SubqueryExpression({
+						type: 'select',
+						from: 'nodes',
+						where: eq('id', outerRef('nodes.id')),
+					}),
 				),
 			)
 			.dump().sql,
 	).toBe(
-		'SELECT nodes.* FROM nodes JOIN nodes AS parent ON nodes."parentId" = parent.id WHERE EXISTS (SELECT nodes_sq.id FROM nodes AS nodes_sq WHERE nodes_sq.id = nodes.id)',
+		'SELECT nodes.* FROM nodes JOIN nodes AS parent ON nodes."parentId" = parent.id WHERE EXISTS (SELECT 1 FROM nodes AS nodes_sq WHERE nodes_sq.id = nodes.id)',
 	);
 });

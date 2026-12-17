@@ -10,7 +10,7 @@ import { createMockAdapter } from '../test-utils.js';
 const NOT_A_SUBQUERY =
 	'this builder is not a subquery; use orm.select(...), subquery(table) or a SubqueryExpression';
 const EXPECTED_SUBQUERY =
-	'expected orm.select(...), subquery(table) or a SubqueryExpression';
+	'expected a projection-free orm.select(...) or SubqueryExpression';
 const sessionsIntent: QueryIntent = {
 	type: 'select',
 	from: 'sessions',

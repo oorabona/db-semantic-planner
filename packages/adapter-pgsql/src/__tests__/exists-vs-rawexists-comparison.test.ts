@@ -33,8 +33,8 @@ import {
 	outerRef,
 	rawExists,
 	ref,
+	SubqueryExpression,
 	schema,
-	subquery,
 } from '@dbsp/core';
 import { describe, expect, it } from 'vitest';
 import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
@@ -141,14 +141,16 @@ describe('exists() vs rawExists() — API comparison TNR', () => {
 					.select('communities')
 					.where(
 						rawExists(
-							subquery('files')
-								.select('id')
-								.where(gt('lastParsed', outerRef('createdAt'))),
+							new SubqueryExpression({
+								type: 'select',
+								from: 'files',
+								where: gt('lastParsed', outerRef('createdAt')),
+							}),
 						),
 					)
 					.dump().sql,
 			).toBe(
-				'SELECT communities.* FROM communities WHERE EXISTS (SELECT files_sq.id FROM files AS files_sq WHERE files_sq."lastParsed" > communities."createdAt")',
+				'SELECT communities.* FROM communities WHERE EXISTS (SELECT 1 FROM files AS files_sq WHERE files_sq."lastParsed" > communities."createdAt")',
 			);
 		});
 	});
@@ -167,7 +169,7 @@ describe('exists() vs rawExists() — API comparison TNR', () => {
 		 * convention-derived FK), which would produce silently wrong SQL.
 		 *
 		 * This is the fail-closed contract: exists() requires a declared FK relation.
-		 * Use rawExists(subquery(...)) for polymorphic or ad-hoc join targets.
+		 * Use rawExists(orm.select(...)) with a projection-free body for polymorphic or ad-hoc join targets.
 		 */
 		it('exists() on undeclared relation THROWS with a clear error', () => {
 			const orm = buildOrm();
@@ -199,7 +201,11 @@ describe('exists() vs rawExists() — API comparison TNR', () => {
 				.select('users')
 				.where(
 					rawExists(
-						subquery('auditLog').select('id').where(eq('entityType', 'login')),
+						new SubqueryExpression({
+							type: 'select',
+							from: 'auditLog',
+							where: eq('entityType', 'login'),
+						}),
 					),
 				)
 				.dump();
@@ -250,7 +256,11 @@ describe('exists() vs rawExists() — API comparison TNR', () => {
 				.select('users')
 				.where(
 					rawExists(
-						subquery('auditLog').select('id').where(eq('entityType', 'login')),
+						new SubqueryExpression({
+							type: 'select',
+							from: 'auditLog',
+							where: eq('entityType', 'login'),
+						}),
 					),
 				)
 				.dump();
@@ -265,7 +275,7 @@ describe('exists() vs rawExists() — API comparison TNR', () => {
 				(orm as any).select('users').where(exists('auditLog')).dump(),
 			).toThrow(
 				"exists('auditLog'): no relation 'auditLog' is declared on table 'users'. " +
-					'Use rawExists(subquery(...)) for an EXISTS over an undeclared or uncorrelated subquery.',
+					'Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.',
 			);
 		});
 	});
@@ -293,7 +303,11 @@ describe('exists() vs rawExists() — API comparison TNR', () => {
 					.select('communities')
 					.where(
 						rawExists(
-							subquery('files').select('id').where(exprRef('id').gt(0)),
+							new SubqueryExpression({
+								type: 'select',
+								from: 'files',
+								where: exprRef('id').gt(0),
+							}),
 						),
 					)
 					.dump(),
@@ -305,7 +319,13 @@ describe('exists() vs rawExists() — API comparison TNR', () => {
 			const dump = (orm as any)
 				.select('communities')
 				.where(
-					rawExists(subquery('files').select('id').where(exprRef('id').gt(0))),
+					rawExists(
+						new SubqueryExpression({
+							type: 'select',
+							from: 'files',
+							where: exprRef('id').gt(0),
+						}),
+					),
 				)
 				.dump();
 			const sql = ws(dump.sql);
@@ -322,14 +342,16 @@ describe('exists() vs rawExists() — API comparison TNR', () => {
 					.select('communities')
 					.where(
 						rawExists(
-							subquery('files')
-								.select('id')
-								.where(gt('lastParsed', outerRef('createdAt'))),
+							new SubqueryExpression({
+								type: 'select',
+								from: 'files',
+								where: gt('lastParsed', outerRef('createdAt')),
+							}),
 						),
 					)
 					.dump().sql,
 			).toBe(
-				'SELECT communities.* FROM communities WHERE EXISTS (SELECT files_sq.id FROM files AS files_sq WHERE files_sq."lastParsed" > communities."createdAt")',
+				'SELECT communities.* FROM communities WHERE EXISTS (SELECT 1 FROM files AS files_sq WHERE files_sq."lastParsed" > communities."createdAt")',
 			);
 		});
 	});

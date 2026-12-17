@@ -2032,7 +2032,9 @@ describe('CTE relation planning', () => {
 				type: 'select',
 				from: 'users',
 				select: { type: 'fields', fields: ['id'] },
-				where: rawExists(subquery('activeUsers').select('id')),
+				where: rawExists(
+					new SubqueryExpression({ type: 'select', from: 'activeUsers' }),
+				),
 			},
 		} satisfies CompiledNqlQuery);
 		expect(result.sql).toContain('FROM "activeUsers"');

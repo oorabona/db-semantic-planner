@@ -1107,7 +1107,7 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 
 		it('AC3b an aggregate alias inside a FILTER in HAVING gets the root WHERE refusal', () => {
 			const whereRefusal =
-				"exists('stats'): no relation 'stats' is declared on table 'users'. Use rawExists(subquery(...)) for an EXISTS over an undeclared or uncorrelated subquery.";
+				"exists('stats'): no relation 'stats' is declared on table 'users'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.";
 			expect(() =>
 				plain.select('users').where(eq('stats.total', 1)).dump(),
 			).toThrow(whereRefusal);
@@ -1207,7 +1207,7 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 
 		it('AC6 an unknown dotted HAVING field gets the root WHERE refusal', () => {
 			const refusal =
-				"exists('nope'): no relation 'nope' is declared on table 'users'. Use rawExists(subquery(...)) for an EXISTS over an undeclared or uncorrelated subquery.";
+				"exists('nope'): no relation 'nope' is declared on table 'users'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.";
 			expect(() => plain.select('users').where(eq('nope.x', 1)).dump()).toThrow(
 				refusal,
 			);
@@ -1576,10 +1576,18 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 					.select('posts')
 					.columns(['id', caseWhen(c, literal(1)).else(literal(0)).as('f')])
 					.groupBy(['id'])
-					.having(rawExists(subquery('posts').select('id').where(c)))
+					.having(
+						rawExists(
+							new SubqueryExpression({
+								type: 'select',
+								from: 'posts',
+								where: c,
+							}),
+						),
+					)
 					.dump(),
 			).toMatchObject({
-				sql: `SELECT posts.id, CASE WHEN EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts."authorId" = users_exists_0.id${filter('users_exists_0')} AND users_exists_0.name = $1) THEN 1 ELSE 0 END AS f FROM posts GROUP BY posts.id HAVING EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM users AS users_exists_1 WHERE posts_sq."authorId" = users_exists_1.id${filter('users_exists_1')} AND users_exists_1.name = $2))`,
+				sql: `SELECT posts.id, CASE WHEN EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts."authorId" = users_exists_0.id${filter('users_exists_0')} AND users_exists_0.name = $1) THEN 1 ELSE 0 END AS f FROM posts GROUP BY posts.id HAVING EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM users AS users_exists_1 WHERE posts_sq."authorId" = users_exists_1.id${filter('users_exists_1')} AND users_exists_1.name = $2))`,
 				params: ['x', 'x'],
 			});
 		}

@@ -20,7 +20,7 @@
 			"position": "delete-where",
 			"kind": "rawNotExists",
 			"shape": "leaf",
-			"sql": "DELETE FROM users WHERE NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1))",
+			"sql": "DELETE FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1))",
 			"params": [53],
 			"error": null
 		},
@@ -28,7 +28,7 @@
 			"position": "delete-where",
 			"kind": "rawNotExists",
 			"shape": "and",
-			"sql": "DELETE FROM users WHERE NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1)) AND users.score = $2",
+			"sql": "DELETE FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1)) AND users.score = $2",
 			"params": [53, 13],
 			"error": null
 		},
@@ -36,7 +36,7 @@
 			"position": "delete-where",
 			"kind": "rawNotExists",
 			"shape": "or",
-			"sql": "DELETE FROM users WHERE NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1)) OR users.score = $2",
+			"sql": "DELETE FROM users WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1)) OR users.score = $2",
 			"params": [53, 13],
 			"error": null
 		},
@@ -44,7 +44,7 @@
 			"position": "delete-where",
 			"kind": "rawNotExists",
 			"shape": "not",
-			"sql": "DELETE FROM users WHERE NOT (NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1)))",
+			"sql": "DELETE FROM users WHERE NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1)))",
 			"params": [53],
 			"error": null
 		},
@@ -52,7 +52,7 @@
 			"position": "delete-where",
 			"kind": "rawNotExists",
 			"shape": "two-level",
-			"sql": "DELETE FROM users WHERE users.score = $1 AND (NOT (NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $2))) OR users.score = $3)",
+			"sql": "DELETE FROM users WHERE users.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $2))) OR users.score = $3)",
 			"params": [13, 53, 17],
 			"error": null
 		},

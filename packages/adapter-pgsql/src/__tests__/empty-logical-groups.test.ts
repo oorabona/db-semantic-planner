@@ -14,6 +14,7 @@ import {
 	planRecursive,
 	rawExists,
 	ref,
+	SubqueryExpression,
 	schema,
 	some,
 	star,
@@ -127,7 +128,11 @@ add('scalar inner where', () =>
 add('raw exists inner where', () =>
 	orm
 		.select('users')
-		.where(rawExists(subquery('posts').select('id').where(or())))
+		.where(
+			rawExists(
+				new SubqueryExpression({ type: 'select', from: 'posts', where: or() }),
+			),
+		)
 		.dump(),
 );
 for (const [name, condition] of [
@@ -286,7 +291,7 @@ const expected: Record<string, { sql: string; params: readonly unknown[] }> = {
 		params: [],
 	},
 	'raw exists inner where': {
-		sql: 'SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE false)',
+		sql: 'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE false)',
 		params: [],
 	},
 	'join false': {

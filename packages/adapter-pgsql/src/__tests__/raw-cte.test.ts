@@ -23,6 +23,7 @@ import {
 	rangeOverlaps,
 	rawExists,
 	ref,
+	SubqueryExpression,
 	schema,
 	star,
 	subquery,
@@ -1624,9 +1625,10 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 	});
 	describe('unissued subqueries in outer columns and orderBy', () => {
 		const exist = () =>
-			caseWhen(rawExists(subquery('users').select('id')), literal(1)).else(
-				literal(0),
-			);
+			caseWhen(
+				rawExists(new SubqueryExpression({ type: 'select', from: 'users' })),
+				literal(1),
+			).else(literal(0));
 		// Each form reads the filtered table `users`: [build, SQL with `<f>` where
 		// the filter predicate goes].
 		const forms: readonly [
@@ -1660,7 +1662,7 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 				'a CASE condition',
 				(o) => rc(o).columns(['id', exist().as('f')]),
 				(f) =>
-					`SELECT chain.id, CASE WHEN EXISTS (SELECT users_sq.id FROM users AS users_sq${f('users_sq', ' WHERE ')}) THEN 1 ELSE 0 END AS f FROM chain`,
+					`SELECT chain.id, CASE WHEN EXISTS (SELECT 1 FROM users AS users_sq${f('users_sq', ' WHERE ')}) THEN 1 ELSE 0 END AS f FROM chain`,
 			],
 			[
 				'an IN body',
@@ -1682,17 +1684,21 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 				(o) =>
 					rc(o).columns([
 						fn('count', star())
-							.filter(rawExists(subquery('users').select('id')))
+							.filter(
+								rawExists(
+									new SubqueryExpression({ type: 'select', from: 'users' }),
+								),
+							)
 							.as('n'),
 					]),
 				(f) =>
-					`SELECT count(*) FILTER (WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq${f('users_sq', ' WHERE ')})) AS n FROM chain`,
+					`SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM users AS users_sq${f('users_sq', ' WHERE ')})) AS n FROM chain`,
 			],
 			[
 				'a CASE ordering',
 				(o) => rc(o).orderBy(exist()),
 				(f) =>
-					`SELECT chain.* FROM chain ORDER BY CASE WHEN EXISTS (SELECT users_sq.id FROM users AS users_sq${f('users_sq', ' WHERE ')}) THEN 1 ELSE 0 END ASC`,
+					`SELECT chain.* FROM chain ORDER BY CASE WHEN EXISTS (SELECT 1 FROM users AS users_sq${f('users_sq', ' WHERE ')}) THEN 1 ELSE 0 END ASC`,
 			],
 		];
 		const plainDb = schema(tables);
@@ -1725,14 +1731,18 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 							'id',
 							orm
 								.select('categories')
-								.where(rawExists(subquery('users').select('id')))
+								.where(
+									rawExists(
+										new SubqueryExpression({ type: 'select', from: 'users' }),
+									),
+								)
 								.count()
 								.asExpr('n'),
 						])
 						.dump(),
 				),
 			).toEqual([
-				`${HEAD}SELECT chain.id, (SELECT count(*) FROM categories WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq WHERE users_sq.id = $3)) AS n FROM chain`,
+				`${HEAD}SELECT chain.id, (SELECT count(*) FROM categories WHERE EXISTS (SELECT 1 FROM users AS users_sq WHERE users_sq.id = $3)) AS n FROM chain`,
 				[1, 3, 7],
 			]);
 		});
@@ -1765,21 +1775,21 @@ describe('raw CTE outer query and default filters (#1095)', () => {
 							.columns(['id', 'score', 'span'])
 							.where(
 								rawExists(
-									subquery('posts')
-										.select('id')
-										.where(
-											rangeOverlaps('span', {
-												lower: subquery('users').max('id'),
-												upper: 6,
-											}),
-										),
+									new SubqueryExpression({
+										type: 'select',
+										from: 'posts',
+										where: rangeOverlaps('span', {
+											lower: subquery('users').max('id'),
+											upper: 6,
+										}),
+									}),
 								),
 							),
 					})
 					.dump(),
 			),
 		).toEqual([
-			"WITH RECURSIVE tree AS (SELECT posts.id, posts.score, posts.span FROM posts UNION ALL SELECT tree.id, tree.score, tree.span FROM tree WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.span && int4range((SELECT max(users.id) FROM users WHERE users.id = $1), $2, '[)'))) SELECT tree.* FROM tree",
+			"WITH RECURSIVE tree AS (SELECT posts.id, posts.score, posts.span FROM posts UNION ALL SELECT tree.id, tree.score, tree.span FROM tree WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.span && int4range((SELECT max(users.id) FROM users WHERE users.id = $1), $2, '[)'))) SELECT tree.* FROM tree",
 			[7, 6],
 		]);
 	});

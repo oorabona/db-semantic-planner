@@ -1043,13 +1043,21 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 				sqlOf(
 					o
 						.select('users')
-						.where(rawExists(subquery('posts').select('id').where(cond())))
+						.where(
+							rawExists(
+								new SubqueryExpression({
+									type: 'select',
+									from: 'posts',
+									where: cond(),
+								}),
+							),
+						)
 						.dump(),
 				),
 			).toBe(
 				name === 'plain'
-					? 'SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE abs((SELECT count(posts.id) AS n FROM posts GROUP BY posts.user_id HAVING posts.user_id > posts_sq.id)) > $1)'
-					: 'SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE abs((SELECT count(posts.id) AS n FROM posts WHERE posts."deletedAt" IS NULL GROUP BY posts.user_id HAVING posts.user_id > posts_sq.id)) > $1 AND posts_sq."deletedAt" IS NULL)',
+					? 'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE abs((SELECT count(posts.id) AS n FROM posts GROUP BY posts.user_id HAVING posts.user_id > posts_sq.id)) > $1)'
+					: 'SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE abs((SELECT count(posts.id) AS n FROM posts WHERE posts."deletedAt" IS NULL GROUP BY posts.user_id HAVING posts.user_id > posts_sq.id)) > $1 AND posts_sq."deletedAt" IS NULL)',
 			);
 		});
 		it.each(configs)('COR1 in-subquery (%s)', (name, o) => {
@@ -1163,11 +1171,17 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 		const positions = {
 			rawExists: [
 				(o: Orm, x: WhereIntent) =>
-					o
-						.select('users')
-						.where(rawExists(subquery('posts').select('id').where(x))),
+					o.select('users').where(
+						rawExists(
+							new SubqueryExpression({
+								type: 'select',
+								from: 'posts',
+								where: x,
+							}),
+						),
+					),
 				(b: string, name: string) =>
-					`SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE abs(${b}) > $1${own('posts_sq', name)})`,
+					`SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE abs(${b}) > $1${own('posts_sq', name)})`,
 				'posts_sq',
 			],
 			in: [
@@ -1295,9 +1309,15 @@ describe('scalar subquery bodies compile every clause through core (#891 slice 5
 			direct: [(_o: Orm, x: WhereIntent) => x, (c: string) => c],
 			rawExists: [
 				(_o: Orm, x: WhereIntent) =>
-					rawExists(subquery('comments').select('id').where(x)),
+					rawExists(
+						new SubqueryExpression({
+							type: 'select',
+							from: 'comments',
+							where: x,
+						}),
+					),
 				(c: string) =>
-					`EXISTS (SELECT comments_sq.id FROM comments AS comments_sq WHERE ${c})`,
+					`EXISTS (SELECT 1 FROM comments AS comments_sq WHERE ${c})`,
 			],
 			in: [
 				(_o: Orm, x: WhereIntent) =>
@@ -2248,11 +2268,14 @@ describe('conditions holding or inside a query-local body resolve through core (
 				o
 					.withoutDefaultFilters()
 					.select('posts')
-					.columns(['id'])
 					.where(
 						gt(
 							subquery('recent')
-								.where(rawExists(subquery('users').select('id')))
+								.where(
+									rawExists(
+										new SubqueryExpression({ type: 'select', from: 'users' }),
+									),
+								)
 								.count()
 								.asExpr('v'),
 							0,
@@ -2268,7 +2291,7 @@ describe('conditions holding or inside a query-local body resolve through core (
 					.dump(),
 			);
 		const exists =
-			'EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE (SELECT count(*) FROM recent WHERE EXISTS (SELECT users_sq.id FROM users AS users_sq)) >';
+			'EXISTS (SELECT 1 FROM posts AS posts_sq WHERE (SELECT count(*) FROM recent WHERE EXISTS (SELECT 1 FROM users AS users_sq)) >';
 		const both = () => and(eq('score', 1), issued());
 		expect(
 			q((s) =>
@@ -2832,7 +2855,7 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					.dump(),
 			{
 				error:
-					"exists('posts'): no relation 'posts' is declared on table 'recent'. Use rawExists(subquery(...)) for an EXISTS over an undeclared or uncorrelated subquery.",
+					"exists('posts'): no relation 'posts' is declared on table 'recent'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
 			},
 		],
 		[
@@ -2961,13 +2984,17 @@ users | where not (id in (posts | select authorId)) | select id`.dump() as {
 					.select('users')
 					.columns([
 						subquery('users')
-							.where(rawExists(subquery('users_1').select('score')))
+							.where(
+								rawExists(
+									new SubqueryExpression({ type: 'select', from: 'users_1' }),
+								),
+							)
 							.count()
 							.asExpr('n'),
 					])
 					.dump(),
 			{
-				sql: 'SELECT (SELECT count(*) FROM t1.users AS users_2 WHERE EXISTS (SELECT users_1_sq.score FROM t1.users_1 AS users_1_sq)) AS n FROM t1.users',
+				sql: 'SELECT (SELECT count(*) FROM t1.users AS users_2 WHERE EXISTS (SELECT 1 FROM t1.users_1 AS users_1_sq)) AS n FROM t1.users',
 			},
 		],
 		[

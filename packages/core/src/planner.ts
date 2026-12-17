@@ -945,10 +945,16 @@ function optimizeInToExists(
 			// Extract the single column from the subquery's select
 			const subSelect = inWhere.subquery.select;
 			if (subSelect?.type !== 'fields') return where;
-			const fields = 'fields' in subSelect ? subSelect.fields : undefined;
-			if (fields?.length !== 1) return where;
+			const { fields } = subSelect;
+			if (!Array.isArray(fields) || fields.length !== 1) return where;
 			const subColumn = fields[0];
-			if (!subColumn) return where;
+			if (
+				typeof subColumn !== 'string' ||
+				subColumn === '' ||
+				subColumn === '*' ||
+				subColumn.endsWith('.*')
+			)
+				return where;
 
 			// Look for a relation from sourceTable to subquery's table
 			// where the FK column matches the subquery's selected column

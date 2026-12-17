@@ -16,6 +16,7 @@ import {
 	param,
 	rawExists,
 	ref,
+	SubqueryExpression,
 	schema,
 	subquery,
 } from '@dbsp/core';
@@ -43,19 +44,25 @@ const body = (correlated: boolean) =>
 	subquery('audit')
 		.select('userId')
 		.where(eq('userId', correlated ? outerRef('users.id') : 1));
+const existsBody = (correlated: boolean) =>
+	new SubqueryExpression({
+		type: 'select',
+		from: 'audit',
+		where: eq('userId', correlated ? outerRef('users.id') : 1),
+	});
 
 describe('include where subquery bodies', () => {
 	for (const [name, predicate, refusal] of [
 		[
 			'rawExists',
-			(correlated: boolean) => rawExists(body(correlated)),
+			(correlated: boolean) => rawExists(existsBody(correlated)),
 			correlatedRefusal('a correlated rawExists() body'),
 		],
 		[
 			'rawNotExists',
 			(correlated: boolean) => ({
 				kind: 'rawNotExists' as const,
-				subquery: body(correlated).build().toIntent(),
+				subquery: existsBody(correlated).toIntent(),
 			}),
 			correlatedRefusal('a correlated rawNotExists() body'),
 		],
@@ -95,13 +102,36 @@ describe('include where subquery bodies', () => {
 			.select('posts')
 			.include('author', {
 				join: 'left',
-				where: rawExists(subquery('audit').select('id').where(eq('userId', 1))),
+				where: rawExists(
+					new SubqueryExpression({
+						type: 'select',
+						from: 'audit',
+						where: eq('userId', 1),
+					}),
+				),
 			})
 			.dump();
 		expect(result.sql).toBe(
-			'SELECT posts.*, author.id AS "author.id", author.name AS "author.name", author.id AS __dbsp_presence_author FROM posts LEFT JOIN users AS author ON posts."authorId" = author.id WHERE EXISTS (SELECT audit_sq.id FROM audit AS audit_sq WHERE audit_sq."userId" = $1)',
+			'SELECT posts.*, author.id AS "author.id", author.name AS "author.name", author.id AS __dbsp_presence_author FROM posts LEFT JOIN users AS author ON posts."authorId" = author.id WHERE EXISTS (SELECT 1 FROM audit AS audit_sq WHERE audit_sq."userId" = $1)',
 		);
 		expect(result.params).toEqual([1]);
+	});
+
+	it('preserves correlation precedence when refusing a projected EXISTS in include where', () => {
+		for (const kind of ['rawExists', 'rawNotExists'] as const) {
+			for (const correlated of [false, true]) {
+				const subquery = body(correlated).build().toIntent();
+				const selected = orm
+					.select('posts')
+					.join('users', { as: 'users', on: eq('users.id', 1) })
+					.include('author', { join: 'left', where: { kind, subquery } });
+				expect(() => selected.plan()).toThrow(
+					correlated
+						? correlatedRefusal(`a correlated ${kind}() body`)
+						: 'cannot have an explicit projection',
+				);
+			}
+		}
 	});
 });
 
@@ -223,24 +253,32 @@ describe('include where and join ON not-yet refusals', () => {
 		);
 	});
 	it('types the correlated join ON refusal', () => {
-		expect(() =>
-			orm
-				.select('posts')
-				.join('users', {
-					as: 'u',
-					on: rawExists(
-						subquery('audit')
-							.select('userId')
-							.where(eq('userId', outerRef('posts.id'))),
-					),
-				})
-				.dump(),
-		).toThrow(
-			new NotYetSupportedError(
-				'a correlated rawExists() body',
-				'join ON condition',
-				1079,
-			),
-		);
+		for (const select of [
+			undefined,
+			{ type: 'fields', fields: ['userId'] },
+		] as const) {
+			expect(() =>
+				orm
+					.select('posts')
+					.join('users', {
+						as: 'u',
+						on: rawExists(
+							new SubqueryExpression({
+								type: 'select',
+								from: 'audit',
+								...(select && { select }),
+								where: eq('userId', outerRef('posts.id')),
+							}),
+						),
+					})
+					.dump(),
+			).toThrow(
+				new NotYetSupportedError(
+					'a correlated rawExists() body',
+					'join ON condition',
+					1079,
+				),
+			);
+		}
 	});
 });

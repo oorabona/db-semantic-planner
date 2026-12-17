@@ -428,7 +428,7 @@
 			"position": "relation-some",
 			"kind": "rawExists",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1))",
 			"params": [53],
 			"error": null
 		},
@@ -436,7 +436,7 @@
 			"position": "relation-some",
 			"kind": "rawExists",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1) AND posts_exists_0.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1) AND posts_exists_0.score = $2)",
 			"params": [53, 13],
 			"error": null
 		},
@@ -444,7 +444,7 @@
 			"position": "relation-some",
 			"kind": "rawExists",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1) OR posts_exists_0.score = $2))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1) OR posts_exists_0.score = $2))",
 			"params": [53, 13],
 			"error": null
 		},
@@ -452,7 +452,7 @@
 			"position": "relation-some",
 			"kind": "rawExists",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1)))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1)))",
 			"params": [53],
 			"error": null
 		},
@@ -460,7 +460,7 @@
 			"position": "relation-some",
 			"kind": "rawExists",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND posts_exists_0.score = $1 AND (NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $2)) OR posts_exists_0.score = $3))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND posts_exists_0.score = $1 AND (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $2)) OR posts_exists_0.score = $3))",
 			"params": [13, 53, 17],
 			"error": null
 		},
@@ -468,7 +468,7 @@
 			"position": "relation-some",
 			"kind": "rawExists-like-escape",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.name LIKE $1 ESCAPE $2))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.name LIKE $1 ESCAPE $2))",
 			"params": ["c!_%", "!"],
 			"error": null
 		},
@@ -476,7 +476,7 @@
 			"position": "relation-some",
 			"kind": "rawExists-like-escape",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.name LIKE $1 ESCAPE $2) AND posts_exists_0.score = $3)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.name LIKE $1 ESCAPE $2) AND posts_exists_0.score = $3)",
 			"params": ["c!_%", "!", 13],
 			"error": null
 		},
@@ -484,7 +484,7 @@
 			"position": "relation-some",
 			"kind": "rawExists-like-escape",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.name LIKE $1 ESCAPE $2) OR posts_exists_0.score = $3))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.name LIKE $1 ESCAPE $2) OR posts_exists_0.score = $3))",
 			"params": ["c!_%", "!", 13],
 			"error": null
 		},
@@ -492,7 +492,7 @@
 			"position": "relation-some",
 			"kind": "rawExists-like-escape",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.name LIKE $1 ESCAPE $2)))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.name LIKE $1 ESCAPE $2)))",
 			"params": ["c!_%", "!"],
 			"error": null
 		},
@@ -500,7 +500,7 @@
 			"position": "relation-some",
 			"kind": "rawExists-like-escape",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND posts_exists_0.score = $1 AND (NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.name LIKE $2 ESCAPE $3)) OR posts_exists_0.score = $4))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND posts_exists_0.score = $1 AND (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.name LIKE $2 ESCAPE $3)) OR posts_exists_0.score = $4))",
 			"params": [13, "c!_%", "!", 17],
 			"error": null
 		},
@@ -508,7 +508,7 @@
 			"position": "relation-some",
 			"kind": "rawExists-range",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.period && daterange($1, $2, '[)')))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.period && daterange($1, $2, '[)')))",
 			"params": ["2026-01-01", "2026-02-01"],
 			"error": null
 		},
@@ -516,7 +516,7 @@
 			"position": "relation-some",
 			"kind": "rawExists-range",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.period && daterange($1, $2, '[)')) AND posts_exists_0.score = $3)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.period && daterange($1, $2, '[)')) AND posts_exists_0.score = $3)",
 			"params": ["2026-01-01", "2026-02-01", 13],
 			"error": null
 		},
@@ -524,7 +524,7 @@
 			"position": "relation-some",
 			"kind": "rawExists-range",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.period && daterange($1, $2, '[)')) OR posts_exists_0.score = $3))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.period && daterange($1, $2, '[)')) OR posts_exists_0.score = $3))",
 			"params": ["2026-01-01", "2026-02-01", 13],
 			"error": null
 		},
@@ -532,7 +532,7 @@
 			"position": "relation-some",
 			"kind": "rawExists-range",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.period && daterange($1, $2, '[)'))))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.period && daterange($1, $2, '[)'))))",
 			"params": ["2026-01-01", "2026-02-01"],
 			"error": null
 		},
@@ -540,7 +540,7 @@
 			"position": "relation-some",
 			"kind": "rawExists-range",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND posts_exists_0.score = $1 AND (NOT (EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.period && daterange($2, $3, '[)'))) OR posts_exists_0.score = $4))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.\"authorId\" AND posts_exists_0.score = $1 AND (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.period && daterange($2, $3, '[)'))) OR posts_exists_0.score = $4))",
 			"params": [13, "2026-01-01", "2026-02-01", 17],
 			"error": null
 		},

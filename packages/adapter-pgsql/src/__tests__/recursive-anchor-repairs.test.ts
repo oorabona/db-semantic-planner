@@ -26,6 +26,7 @@ import {
 	rangeOverlaps,
 	rawExists,
 	ref,
+	SubqueryExpression,
 	schema,
 	some,
 	subquery,
@@ -139,8 +140,14 @@ const leaves: readonly [string, WhereIntent, string, readonly unknown[]][] = [
 	],
 	[
 		'raw EXISTS',
-		rawExists(subquery('comments').select('id').where(eq('score', 4))),
-		'EXISTS (SELECT comments_sq.id FROM comments AS comments_sq WHERE comments_sq.score = $1)',
+		rawExists(
+			new SubqueryExpression({
+				type: 'select',
+				from: 'comments',
+				where: eq('score', 4),
+			}),
+		),
+		'EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq.score = $1)',
 		[4],
 	],
 	[
@@ -334,18 +341,18 @@ describe('#891 recursive anchor review repairs', () => {
 	for (const predicate of [exists, notExists]) {
 		it(`SEC1 ${predicate === exists ? 'exists' : 'notExists'} recursive options refused inside an anchor subquery`, () => {
 			const where = rawExists(
-				subquery('posts')
-					.select('id')
-					.where(
-						predicate('comments', {
-							recursive: {
-								direction: 'down',
-								through: 'comments',
-								maxDepth: 3,
-							},
-							where: eq('score', 71),
-						}),
-					),
+				new SubqueryExpression({
+					type: 'select',
+					from: 'posts',
+					where: predicate('comments', {
+						recursive: {
+							direction: 'down',
+							through: 'comments',
+							maxDepth: 3,
+						},
+						where: eq('score', 71),
+					}),
+				}),
 			);
 			expect(() => compile(where)).toThrow(
 				new Error(
@@ -485,7 +492,7 @@ describe('#891 recursive anchor review repairs', () => {
 	it('EDGE1 invisible qualifier refused', () => {
 		expect(() => compile(any('invisible.score', []))).toThrow(
 			new Error(
-				"exists('invisible'): no relation 'invisible' is declared on table 'users'. Use rawExists(subquery(...)) for an EXISTS over an undeclared or uncorrelated subquery.",
+				"exists('invisible'): no relation 'invisible' is declared on table 'users'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
 			),
 		);
 	});
@@ -542,12 +549,18 @@ for (const kind of ['rawExists', 'rawNotExists'] as const) {
 		it(`${kind} anchor body keeps model array typing adjacency ${adjacency}`, () => {
 			const result = compile(
 				{
-					...rawExists(subquery('posts').select('id').where(any('score', []))),
+					...rawExists(
+						new SubqueryExpression({
+							type: 'select',
+							from: 'posts',
+							where: any('score', []),
+						}),
+					),
 					kind,
 				},
 				adjacency,
 			);
-			const condition = `${kind === 'rawNotExists' ? 'NOT (' : ''}EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = ANY ($1))${kind === 'rawNotExists' ? ')' : ''}`;
+			const condition = `${kind === 'rawNotExists' ? 'NOT (' : ''}EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = ANY ($1))${kind === 'rawNotExists' ? ')' : ''}`;
 			expect(result.sql).toBe(
 				adjacency
 					? edgeSql(condition).replace(
@@ -682,7 +695,7 @@ describe('start.where resolves through core (#891 slice 4)', () => {
 	const rel = (filter: boolean) =>
 		`EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE __n.id = posts_exists_0."categoryId"${filter ? ' AND posts_exists_0."deletedAt" IS NULL' : ''} AND posts_exists_0.title = $1)`;
 	const raw = (filter: boolean) =>
-		`EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.title = $1${filter ? ' AND posts_sq."deletedAt" IS NULL' : ''})`;
+		`EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.title = $1${filter ? ' AND posts_sq."deletedAt" IS NULL' : ''})`;
 	const forms: readonly [
 		string,
 		(orm: typeof plainOrm) => WhereIntent,
@@ -704,18 +717,21 @@ describe('start.where resolves through core (#891 slice 4)', () => {
 		],
 		[
 			'rawexists',
-			() => rawExists(subquery('posts').select('id').where(eq('title', 'x'))),
+			() =>
+				rawExists(
+					new SubqueryExpression({
+						type: 'select',
+						from: 'posts',
+						where: eq('title', 'x'),
+					}),
+				),
 			raw,
 			['x'],
 		],
 		[
 			'issued',
 			(orm) =>
-				rawExists(
-					issuedBody(
-						orm.select('posts').columns(['id']).where(eq('title', 'x')),
-					),
-				),
+				rawExists(issuedBody(orm.select('posts').where(eq('title', 'x')))),
 			raw,
 			['x'],
 		],
@@ -822,7 +838,7 @@ describe('start.where resolves through core (#891 slice 4)', () => {
 		it(`R1 undeclared-relation ${label}: planRecursive alone refuses`, () => {
 			expect(() => plan(db, exists('nope'))).toThrow(
 				new Error(
-					"exists('nope'): no relation 'nope' is declared on table 'categories'. Use rawExists(subquery(...)) for an EXISTS over an undeclared or uncorrelated subquery.",
+					"exists('nope'): no relation 'nope' is declared on table 'categories'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.",
 				),
 			);
 		});
@@ -847,9 +863,11 @@ describe('start.where resolves through core (#891 slice 4)', () => {
 			run(
 				plain,
 				rawExists(
-					subquery('posts')
-						.select('id')
-						.where(eq('categoryId', outerRef('invisible.id'))),
+					new SubqueryExpression({
+						type: 'select',
+						from: 'posts',
+						where: eq('categoryId', outerRef('invisible.id')),
+					}),
 				),
 			),
 		).toThrow(
@@ -887,9 +905,11 @@ describe('start.where resolves through core (#891 slice 4)', () => {
 	});
 	const correlated = (column: string) =>
 		rawExists(
-			subquery('posts')
-				.select('id')
-				.where(eq('categoryId', outerRef(column))),
+			new SubqueryExpression({
+				type: 'select',
+				from: 'posts',
+				where: eq('categoryId', outerRef(column)),
+			}),
 		);
 	for (const column of ['id', 'categories.id']) {
 		for (const [label, db] of [
@@ -897,7 +917,7 @@ describe('start.where resolves through core (#891 slice 4)', () => {
 			['filtered', filtered],
 		] as const) {
 			const filter = label === 'filtered';
-			const body = `SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq."categoryId" = __n.id${filter ? ' AND posts_sq."deletedAt" IS NULL' : ''}`;
+			const body = `SELECT 1 FROM posts AS posts_sq WHERE posts_sq."categoryId" = __n.id${filter ? ' AND posts_sq."deletedAt" IS NULL' : ''}`;
 			it(`AC9 correlated-rawexists outerRef('${column}') ${label}`, () => {
 				const result = run(db, correlated(column));
 				expect(result.sql).toBe(sql(`EXISTS (${body})`, true, filter));
@@ -923,15 +943,17 @@ describe('start.where resolves through core (#891 slice 4)', () => {
 				plain,
 				exists('posts', {
 					where: rawExists(
-						subquery('categories')
-							.select('id')
-							.where(eq('id', outerRef(column))),
+						new SubqueryExpression({
+							type: 'select',
+							from: 'categories',
+							where: eq('id', outerRef(column)),
+						}),
 					),
 				}),
 			);
 			expect(result.sql).toBe(
 				sql(
-					`EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE __n.id = posts_exists_0."categoryId" AND EXISTS (SELECT categories_sq.id FROM categories AS categories_sq WHERE categories_sq.id = ${target}))`,
+					`EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE __n.id = posts_exists_0."categoryId" AND EXISTS (SELECT 1 FROM categories AS categories_sq WHERE categories_sq.id = ${target}))`,
 				),
 			);
 			expect(result.parameters).toEqual([]);
@@ -941,9 +963,7 @@ describe('start.where resolves through core (#891 slice 4)', () => {
 		const result = run(
 			plain,
 			rawExists(
-				issuedBody(
-					filteredOrm.select('posts').columns(['id']).where(eq('title', 'x')),
-				),
+				issuedBody(filteredOrm.select('posts').where(eq('title', 'x'))),
 			),
 		);
 		expect(result.sql).toBe(sql(raw(true)));
@@ -957,7 +977,6 @@ describe('start.where resolves through core (#891 slice 4)', () => {
 					filteredOrm
 						.select('posts')
 						.withoutDefaultFilters()
-						.columns(['id'])
 						.where(eq('title', 'x')),
 				),
 			),
@@ -1060,43 +1079,37 @@ describe('start.where resolves through core (#891 slice 4)', () => {
 		where: eq('score', 71),
 		recursive: { direction: 'down', through: 'children', maxDepth: 3 },
 	} as const;
-	it('AC13 exists-projection-recursion: recursion in a dropped EXISTS projection compiles', () => {
-		const result = run(
-			plain,
-			rawExists(
-				issuedBody(
-					plainOrm
-						.select('categories')
-						.columns([
-							caseWhen(recursion, literal(1)).else(literal(0)).as('flag'),
-						]),
+	it('refuses an EXISTS projection containing recursion in the anchor', () => {
+		expect(() =>
+			run(
+				plain,
+				rawExists(
+					issuedBody(
+						plainOrm
+							.select('categories')
+							.columns([
+								caseWhen(recursion, literal(1)).else(literal(0)).as('flag'),
+							]),
+					),
 				),
 			),
-		);
-		expect(result.sql).toBe(
-			sql('EXISTS (SELECT 1 FROM categories AS categories_sq)'),
-		);
-		expect(result.parameters).toEqual([]);
+		).toThrow(/EXISTS.*explicit projection/);
 	});
-	it('AC13 exists-aggregate-filter-recursion: the aggregate stays, its FILTER goes', () => {
-		const result = run(plain, {
-			kind: 'rawExists',
-			subquery: {
-				type: 'select',
-				from: 'categories',
-				where: or(),
-				select: {
-					type: 'aggregate',
-					aggregates: [{ function: 'count', field: '*', filter: recursion }],
+	it('refuses an EXISTS aggregate projection with a recursive FILTER in the anchor', () => {
+		expect(() =>
+			run(plain, {
+				kind: 'rawExists',
+				subquery: {
+					type: 'select',
+					from: 'categories',
+					where: or(),
+					select: {
+						type: 'aggregate',
+						aggregates: [{ function: 'count', field: '*', filter: recursion }],
+					},
 				},
-			},
-		} as WhereIntent);
-		expect(result.sql).toBe(
-			sql(
-				'EXISTS (SELECT count(*) FROM categories AS categories_sq WHERE false)',
-			),
-		);
-		expect(result.parameters).toEqual([]);
+			} as WhereIntent),
+		).toThrow(/EXISTS.*explicit projection/);
 	});
 	it('AC14 expression-rhs-ref: a column reference on the right compiles to the column', () => {
 		const result = run(plain, {

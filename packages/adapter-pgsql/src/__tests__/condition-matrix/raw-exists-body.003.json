@@ -20,7 +20,7 @@
 			"position": "raw-exists-body",
 			"kind": "rawNotExists",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT posts_sq_1.id FROM posts AS posts_sq_1 WHERE posts_sq_1.score = $1)))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq_1 WHERE posts_sq_1.score = $1)))",
 			"params": [53],
 			"error": null
 		},
@@ -28,7 +28,7 @@
 			"position": "raw-exists-body",
 			"kind": "rawNotExists",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT posts_sq_1.id FROM posts AS posts_sq_1 WHERE posts_sq_1.score = $1)) AND posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq_1 WHERE posts_sq_1.score = $1)) AND posts_sq.score = $2)",
 			"params": [53, 13],
 			"error": null
 		},
@@ -36,7 +36,7 @@
 			"position": "raw-exists-body",
 			"kind": "rawNotExists",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT posts_sq_1.id FROM posts AS posts_sq_1 WHERE posts_sq_1.score = $1)) OR posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM posts AS posts_sq_1 WHERE posts_sq_1.score = $1)) OR posts_sq.score = $2)",
 			"params": [53, 13],
 			"error": null
 		},
@@ -44,7 +44,7 @@
 			"position": "raw-exists-body",
 			"kind": "rawNotExists",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (NOT (EXISTS (SELECT posts_sq_1.id FROM posts AS posts_sq_1 WHERE posts_sq_1.score = $1))))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq_1 WHERE posts_sq_1.score = $1))))",
 			"params": [53],
 			"error": null
 		},
@@ -52,7 +52,7 @@
 			"position": "raw-exists-body",
 			"kind": "rawNotExists",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (NOT (EXISTS (SELECT posts_sq_1.id FROM posts AS posts_sq_1 WHERE posts_sq_1.score = $2))) OR posts_sq.score = $3))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM posts AS posts_sq_1 WHERE posts_sq_1.score = $2))) OR posts_sq.score = $3))",
 			"params": [13, 53, 17],
 			"error": null
 		},
@@ -60,7 +60,7 @@
 			"position": "raw-exists-body",
 			"kind": "exists",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))",
 			"params": [61],
 			"error": null
 		},
@@ -68,7 +68,7 @@
 			"position": "raw-exists-body",
 			"kind": "exists",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) AND posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) AND posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -76,7 +76,7 @@
 			"position": "raw-exists-body",
 			"kind": "exists",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) OR posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) OR posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -84,7 +84,7 @@
 			"position": "raw-exists-body",
 			"kind": "exists",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
 			"params": [61],
 			"error": null
 		},
@@ -92,7 +92,7 @@
 			"position": "raw-exists-body",
 			"kind": "exists",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $2)) OR posts_sq.score = $3))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $2)) OR posts_sq.score = $3))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -100,7 +100,7 @@
 			"position": "raw-exists-body",
 			"kind": "notExists",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
 			"params": [61],
 			"error": null
 		},
@@ -108,7 +108,7 @@
 			"position": "raw-exists-body",
 			"kind": "notExists",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) AND posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) AND posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -116,7 +116,7 @@
 			"position": "raw-exists-body",
 			"kind": "notExists",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) OR posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) OR posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -124,7 +124,7 @@
 			"position": "raw-exists-body",
 			"kind": "notExists",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))))",
 			"params": [61],
 			"error": null
 		},
@@ -132,7 +132,7 @@
 			"position": "raw-exists-body",
 			"kind": "notExists",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $2))) OR posts_sq.score = $3))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $2))) OR posts_sq.score = $3))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -140,7 +140,7 @@
 			"position": "raw-exists-body",
 			"kind": "some",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))",
 			"params": [61],
 			"error": null
 		},
@@ -148,7 +148,7 @@
 			"position": "raw-exists-body",
 			"kind": "some",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) AND posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) AND posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -156,7 +156,7 @@
 			"position": "raw-exists-body",
 			"kind": "some",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) OR posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) OR posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -164,7 +164,7 @@
 			"position": "raw-exists-body",
 			"kind": "some",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
 			"params": [61],
 			"error": null
 		},
@@ -172,7 +172,7 @@
 			"position": "raw-exists-body",
 			"kind": "some",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $2)) OR posts_sq.score = $3))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $2)) OR posts_sq.score = $3))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -180,7 +180,7 @@
 			"position": "raw-exists-body",
 			"kind": "every",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $1))))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $1))))",
 			"params": [61],
 			"error": null
 		},
@@ -188,7 +188,7 @@
 			"position": "raw-exists-body",
 			"kind": "every",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $1))) AND posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $1))) AND posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -196,7 +196,7 @@
 			"position": "raw-exists-body",
 			"kind": "every",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $1))) OR posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $1))) OR posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -204,7 +204,7 @@
 			"position": "raw-exists-body",
 			"kind": "every",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $1)))))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $1)))))",
 			"params": [61],
 			"error": null
 		},
@@ -212,7 +212,7 @@
 			"position": "raw-exists-body",
 			"kind": "every",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $2)))) OR posts_sq.score = $3))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $2)))) OR posts_sq.score = $3))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -220,7 +220,7 @@
 			"position": "raw-exists-body",
 			"kind": "none",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
 			"params": [61],
 			"error": null
 		},
@@ -228,7 +228,7 @@
 			"position": "raw-exists-body",
 			"kind": "none",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) AND posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) AND posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -236,7 +236,7 @@
 			"position": "raw-exists-body",
 			"kind": "none",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) OR posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) OR posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -244,7 +244,7 @@
 			"position": "raw-exists-body",
 			"kind": "none",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))))",
 			"params": [61],
 			"error": null
 		},
@@ -252,7 +252,7 @@
 			"position": "raw-exists-body",
 			"kind": "none",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $2))) OR posts_sq.score = $3))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $2))) OR posts_sq.score = $3))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -260,7 +260,7 @@
 			"position": "raw-exists-body",
 			"kind": "expression",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE length(posts_sq.name) > $1)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE length(posts_sq.name) > $1)",
 			"params": [2],
 			"error": null
 		},
@@ -268,7 +268,7 @@
 			"position": "raw-exists-body",
 			"kind": "expression",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE length(posts_sq.name) > $1 AND posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE length(posts_sq.name) > $1 AND posts_sq.score = $2)",
 			"params": [2, 13],
 			"error": null
 		},
@@ -276,7 +276,7 @@
 			"position": "raw-exists-body",
 			"kind": "expression",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE length(posts_sq.name) > $1 OR posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE length(posts_sq.name) > $1 OR posts_sq.score = $2)",
 			"params": [2, 13],
 			"error": null
 		},
@@ -284,7 +284,7 @@
 			"position": "raw-exists-body",
 			"kind": "expression",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (length(posts_sq.name) > $1))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (length(posts_sq.name) > $1))",
 			"params": [2],
 			"error": null
 		},
@@ -292,7 +292,7 @@
 			"position": "raw-exists-body",
 			"kind": "expression",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (length(posts_sq.name) > $2) OR posts_sq.score = $3))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (length(posts_sq.name) > $2) OR posts_sq.score = $3))",
 			"params": [13, 2, 17],
 			"error": null
 		},
@@ -340,7 +340,7 @@
 			"position": "raw-exists-body",
 			"kind": "exists-custom-authorities",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))",
 			"params": [61],
 			"error": null
 		},
@@ -348,7 +348,7 @@
 			"position": "raw-exists-body",
 			"kind": "exists-custom-authorities",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) AND posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) AND posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -356,7 +356,7 @@
 			"position": "raw-exists-body",
 			"kind": "exists-custom-authorities",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) OR posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) OR posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -364,7 +364,7 @@
 			"position": "raw-exists-body",
 			"kind": "exists-custom-authorities",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
 			"params": [61],
 			"error": null
 		},
@@ -372,7 +372,7 @@
 			"position": "raw-exists-body",
 			"kind": "exists-custom-authorities",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $2)) OR posts_sq.score = $3))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $2)) OR posts_sq.score = $3))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -380,7 +380,7 @@
 			"position": "raw-exists-body",
 			"kind": "notExists-custom-authorities",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
 			"params": [61],
 			"error": null
 		},
@@ -388,7 +388,7 @@
 			"position": "raw-exists-body",
 			"kind": "notExists-custom-authorities",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) AND posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) AND posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -396,7 +396,7 @@
 			"position": "raw-exists-body",
 			"kind": "notExists-custom-authorities",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) OR posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) OR posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -404,7 +404,7 @@
 			"position": "raw-exists-body",
 			"kind": "notExists-custom-authorities",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))))",
 			"params": [61],
 			"error": null
 		},
@@ -412,7 +412,7 @@
 			"position": "raw-exists-body",
 			"kind": "notExists-custom-authorities",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $2))) OR posts_sq.score = $3))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $2))) OR posts_sq.score = $3))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -420,7 +420,7 @@
 			"position": "raw-exists-body",
 			"kind": "some-custom-authorities",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))",
 			"params": [61],
 			"error": null
 		},
@@ -428,7 +428,7 @@
 			"position": "raw-exists-body",
 			"kind": "some-custom-authorities",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) AND posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) AND posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -436,7 +436,7 @@
 			"position": "raw-exists-body",
 			"kind": "some-custom-authorities",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) OR posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) OR posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -444,7 +444,7 @@
 			"position": "raw-exists-body",
 			"kind": "some-custom-authorities",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
 			"params": [61],
 			"error": null
 		},
@@ -452,7 +452,7 @@
 			"position": "raw-exists-body",
 			"kind": "some-custom-authorities",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $2)) OR posts_sq.score = $3))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $2)) OR posts_sq.score = $3))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -460,7 +460,7 @@
 			"position": "raw-exists-body",
 			"kind": "every-custom-authorities",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $1))))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $1))))",
 			"params": [61],
 			"error": null
 		},
@@ -468,7 +468,7 @@
 			"position": "raw-exists-body",
 			"kind": "every-custom-authorities",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $1))) AND posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $1))) AND posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -476,7 +476,7 @@
 			"position": "raw-exists-body",
 			"kind": "every-custom-authorities",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $1))) OR posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $1))) OR posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -484,7 +484,7 @@
 			"position": "raw-exists-body",
 			"kind": "every-custom-authorities",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $1)))))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $1)))))",
 			"params": [61],
 			"error": null
 		},
@@ -492,7 +492,7 @@
 			"position": "raw-exists-body",
 			"kind": "every-custom-authorities",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $2)))) OR posts_sq.score = $3))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $2)))) OR posts_sq.score = $3))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -500,7 +500,7 @@
 			"position": "raw-exists-body",
 			"kind": "none-custom-authorities",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
 			"params": [61],
 			"error": null
 		},
@@ -508,7 +508,7 @@
 			"position": "raw-exists-body",
 			"kind": "none-custom-authorities",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) AND posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) AND posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -516,7 +516,7 @@
 			"position": "raw-exists-body",
 			"kind": "none-custom-authorities",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) OR posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) OR posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -524,7 +524,7 @@
 			"position": "raw-exists-body",
 			"kind": "none-custom-authorities",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))))",
 			"params": [61],
 			"error": null
 		},
@@ -532,7 +532,7 @@
 			"position": "raw-exists-body",
 			"kind": "none-custom-authorities",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $2))) OR posts_sq.score = $3))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $2))) OR posts_sq.score = $3))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -540,7 +540,7 @@
 			"position": "raw-exists-body",
 			"kind": "exists-no-pk-default-authorities",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))",
 			"params": [61],
 			"error": null
 		},
@@ -548,7 +548,7 @@
 			"position": "raw-exists-body",
 			"kind": "exists-no-pk-default-authorities",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) AND posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) AND posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -556,7 +556,7 @@
 			"position": "raw-exists-body",
 			"kind": "exists-no-pk-default-authorities",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) OR posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) OR posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -564,7 +564,7 @@
 			"position": "raw-exists-body",
 			"kind": "exists-no-pk-default-authorities",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
 			"params": [61],
 			"error": null
 		},
@@ -572,7 +572,7 @@
 			"position": "raw-exists-body",
 			"kind": "exists-no-pk-default-authorities",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $2)) OR posts_sq.score = $3))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $2)) OR posts_sq.score = $3))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -580,7 +580,7 @@
 			"position": "raw-exists-body",
 			"kind": "notExists-no-pk-default-authorities",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
 			"params": [61],
 			"error": null
 		},
@@ -588,7 +588,7 @@
 			"position": "raw-exists-body",
 			"kind": "notExists-no-pk-default-authorities",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) AND posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) AND posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -596,7 +596,7 @@
 			"position": "raw-exists-body",
 			"kind": "notExists-no-pk-default-authorities",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) OR posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) OR posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -604,7 +604,7 @@
 			"position": "raw-exists-body",
 			"kind": "notExists-no-pk-default-authorities",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))))",
 			"params": [61],
 			"error": null
 		},
@@ -612,7 +612,7 @@
 			"position": "raw-exists-body",
 			"kind": "notExists-no-pk-default-authorities",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $2))) OR posts_sq.score = $3))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $2))) OR posts_sq.score = $3))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -620,7 +620,7 @@
 			"position": "raw-exists-body",
 			"kind": "some-no-pk-default-authorities",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))",
 			"params": [61],
 			"error": null
 		},
@@ -628,7 +628,7 @@
 			"position": "raw-exists-body",
 			"kind": "some-no-pk-default-authorities",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) AND posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) AND posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -636,7 +636,7 @@
 			"position": "raw-exists-body",
 			"kind": "some-no-pk-default-authorities",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) OR posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) OR posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -644,7 +644,7 @@
 			"position": "raw-exists-body",
 			"kind": "some-no-pk-default-authorities",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
 			"params": [61],
 			"error": null
 		},
@@ -652,7 +652,7 @@
 			"position": "raw-exists-body",
 			"kind": "some-no-pk-default-authorities",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $2)) OR posts_sq.score = $3))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $2)) OR posts_sq.score = $3))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -660,7 +660,7 @@
 			"position": "raw-exists-body",
 			"kind": "every-no-pk-default-authorities",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $1))))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $1))))",
 			"params": [61],
 			"error": null
 		},
@@ -668,7 +668,7 @@
 			"position": "raw-exists-body",
 			"kind": "every-no-pk-default-authorities",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $1))) AND posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $1))) AND posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -676,7 +676,7 @@
 			"position": "raw-exists-body",
 			"kind": "every-no-pk-default-authorities",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $1))) OR posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $1))) OR posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -684,7 +684,7 @@
 			"position": "raw-exists-body",
 			"kind": "every-no-pk-default-authorities",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $1)))))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $1)))))",
 			"params": [61],
 			"error": null
 		},
@@ -692,7 +692,7 @@
 			"position": "raw-exists-body",
 			"kind": "every-no-pk-default-authorities",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $2)))) OR posts_sq.score = $3))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND NOT (comments_exists_0.score = $2)))) OR posts_sq.score = $3))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -700,7 +700,7 @@
 			"position": "raw-exists-body",
 			"kind": "none-no-pk-default-authorities",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
 			"params": [61],
 			"error": null
 		},
@@ -708,7 +708,7 @@
 			"position": "raw-exists-body",
 			"kind": "none-no-pk-default-authorities",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) AND posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) AND posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -716,7 +716,7 @@
 			"position": "raw-exists-body",
 			"kind": "none-no-pk-default-authorities",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) OR posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) OR posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -724,7 +724,7 @@
 			"position": "raw-exists-body",
 			"kind": "none-no-pk-default-authorities",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))))",
 			"params": [61],
 			"error": null
 		},
@@ -732,7 +732,7 @@
 			"position": "raw-exists-body",
 			"kind": "none-no-pk-default-authorities",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $2))) OR posts_sq.score = $3))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.\"postId\" AND comments_exists_0.score = $2))) OR posts_sq.score = $3))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -740,7 +740,7 @@
 			"position": "raw-exists-body",
 			"kind": "exists-no-pk-custom-authorities",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.matrix_pk = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.matrix_pk = comments_exists_0.\"postId\" AND comments_exists_0.score = $1))",
 			"params": [61],
 			"error": null
 		},
@@ -748,7 +748,7 @@
 			"position": "raw-exists-body",
 			"kind": "exists-no-pk-custom-authorities",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.matrix_pk = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) AND posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.matrix_pk = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) AND posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -756,7 +756,7 @@
 			"position": "raw-exists-body",
 			"kind": "exists-no-pk-custom-authorities",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.matrix_pk = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) OR posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.matrix_pk = comments_exists_0.\"postId\" AND comments_exists_0.score = $1) OR posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -764,7 +764,7 @@
 			"position": "raw-exists-body",
 			"kind": "exists-no-pk-custom-authorities",
 			"shape": "not",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.matrix_pk = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.matrix_pk = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
 			"params": [61],
 			"error": null
 		},
@@ -772,7 +772,7 @@
 			"position": "raw-exists-body",
 			"kind": "exists-no-pk-custom-authorities",
 			"shape": "two-level",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.matrix_pk = comments_exists_0.\"postId\" AND comments_exists_0.score = $2)) OR posts_sq.score = $3))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.score = $1 AND (NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.matrix_pk = comments_exists_0.\"postId\" AND comments_exists_0.score = $2)) OR posts_sq.score = $3))",
 			"params": [13, 61, 17],
 			"error": null
 		},
@@ -780,7 +780,7 @@
 			"position": "raw-exists-body",
 			"kind": "notExists-no-pk-custom-authorities",
 			"shape": "leaf",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.matrix_pk = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.matrix_pk = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)))",
 			"params": [61],
 			"error": null
 		},
@@ -788,7 +788,7 @@
 			"position": "raw-exists-body",
 			"kind": "notExists-no-pk-custom-authorities",
 			"shape": "and",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.matrix_pk = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) AND posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.matrix_pk = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) AND posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		},
@@ -796,7 +796,7 @@
 			"position": "raw-exists-body",
 			"kind": "notExists-no-pk-custom-authorities",
 			"shape": "or",
-			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.matrix_pk = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) OR posts_sq.score = $2)",
+			"sql": "SELECT users.* FROM users WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE NOT (EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.matrix_pk = comments_exists_0.\"postId\" AND comments_exists_0.score = $1)) OR posts_sq.score = $2)",
 			"params": [61, 13],
 			"error": null
 		}

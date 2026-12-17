@@ -47,6 +47,7 @@ import {
 	rawExists,
 	sql as rawSql,
 	ref,
+	SubqueryExpression,
 	schema,
 	subquery,
 } from '@dbsp/core';
@@ -19752,7 +19753,13 @@ upsert into archive on id from posts`.dump();
 					action: {
 						type: 'doUpdate',
 						set: { score: rawSql('9') },
-						where: rawExists(subquery('posts').select('id').where(eq('id', 1))),
+						where: rawExists(
+							new SubqueryExpression({
+								type: 'select',
+								from: 'posts',
+								where: eq('id', 1),
+							}),
+						),
 					},
 					returning: ['id'],
 				},
@@ -19760,7 +19767,7 @@ upsert into archive on id from posts`.dump();
 			expect
 				.soft([compiled.sql, compiled.parameters])
 				.toStrictEqual([
-					'WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1), copied AS (INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING narrow.id AS id) INSERT INTO archive (id, score) VALUES ($2, $3) ON CONFLICT (id) DO UPDATE SET score = 9 WHERE EXISTS (SELECT posts_sq.id FROM __dbsp_write_source_1 AS posts_sq WHERE posts_sq.id = $4) RETURNING archive.id AS id',
+					'WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1), copied AS (INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING narrow.id AS id) INSERT INTO archive (id, score) VALUES ($2, $3) ON CONFLICT (id) DO UPDATE SET score = 9 WHERE EXISTS (SELECT 1 FROM __dbsp_write_source_1 AS posts_sq WHERE posts_sq.id = $4) RETURNING archive.id AS id',
 					[2, 1, 9, 1],
 				]);
 			await adapter.execute(compiled);
@@ -21096,9 +21103,11 @@ insert into shadow_sink from picked`.run();
 						table: 'matching_sink',
 						source: 'source_rows',
 						where: rawExists(
-							subquery('matching_seed')
-								.select('id')
-								.where(eq('id', outerRef('source_rows.id'))),
+							new SubqueryExpression({
+								type: 'select',
+								from: 'matching_seed',
+								where: eq('id', outerRef('source_rows.id')),
+							}),
 						),
 					} as const;
 					const read = (from: string): QueryIntent => ({
@@ -21122,7 +21131,7 @@ insert into shadow_sink from picked`.run();
 						},
 					);
 					const insertSql =
-						'INSERT INTO pg_temp.matching_sink (source_rows, score, id) SELECT source_rows AS source_rows, score AS score, id AS id FROM pg_temp.source_rows AS __dbsp_copy_source WHERE __dbsp_copy_source.score = $1 AND EXISTS (SELECT matching_seed_sq.id FROM pg_temp.matching_seed AS matching_seed_sq WHERE matching_seed_sq.id = __dbsp_copy_source.id)';
+						'INSERT INTO pg_temp.matching_sink (source_rows, score, id) SELECT source_rows AS source_rows, score AS score, id AS id FROM pg_temp.source_rows AS __dbsp_copy_source WHERE __dbsp_copy_source.score = $1 AND EXISTS (SELECT 1 FROM pg_temp.matching_seed AS matching_seed_sq WHERE matching_seed_sq.id = __dbsp_copy_source.id)';
 					expect
 						.soft([compiled.sql, compiled.parameters])
 						.toStrictEqual([
@@ -23634,9 +23643,11 @@ describe('from(): a vector batch (#1189)', () => {
 				.from(batch)
 				.where(
 					rawExists(
-						subquery('symbols')
-							.select('id')
-							.where(eq('id', outerRef('batch.symbol_id'))),
+						new SubqueryExpression({
+							type: 'select',
+							from: 'symbols',
+							where: eq('id', outerRef('batch.symbol_id')),
+						}),
 					),
 				)
 				.onConflict(['symbol_id', 'model', 'chunk_index']);
@@ -23796,10 +23807,15 @@ describe('from(): a CTE source (#1212)', () => {
 						.upsert('archive')
 						.from('posts', { columns })
 						.onConflict(['id'])
-						.doUpdate({ score: 9 }, rawExists(subquery('posts').select('id'))),
+						.doUpdate(
+							{ score: 9 },
+							rawExists(
+								new SubqueryExpression({ type: 'select', from: 'posts' }),
+							),
+						),
 				);
 			expect(upsert.dump().sql).toBe(
-				'INSERT INTO archive (id, score, title) WITH posts AS (SELECT t.id AS id, t.score AS score, t.title AS title FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score, pg_catalog.unnest(CAST($3 AS text[])) AS title) AS t) SELECT posts.id, posts.score, posts.title FROM posts ON CONFLICT (id) DO UPDATE SET score = $4 WHERE EXISTS (SELECT posts_sq.id FROM posts AS posts_sq)',
+				'INSERT INTO archive (id, score, title) WITH posts AS (SELECT t.id AS id, t.score AS score, t.title AS title FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS int4[])) AS score, pg_catalog.unnest(CAST($3 AS text[])) AS title) AS t) SELECT posts.id, posts.score, posts.title FROM posts ON CONFLICT (id) DO UPDATE SET score = $4 WHERE EXISTS (SELECT 1 FROM posts AS posts_sq)',
 			);
 			await upsert.execute();
 		} finally {
@@ -24762,9 +24778,11 @@ describe('from(): a batch value the column cannot hold (#1280)', () => {
 			.where(
 				not(
 					rawExists(
-						subquery('t')
-							.select('id')
-							.where(eq('vc', outerRef('batch.vc'))),
+						new SubqueryExpression({
+							type: 'select',
+							from: 't',
+							where: eq('vc', outerRef('batch.vc')),
+						}),
 					),
 				),
 			)
