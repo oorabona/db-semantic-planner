@@ -123,6 +123,8 @@ interface RawColumn {
 	unqualified_sequence_name_matches: boolean | null;
 }
 
+type RawRelationColumn = RawColumn | { table_name: string; column_name: null };
+
 interface RawFormattedColumnType {
 	table_name: string;
 	column_name: string;
@@ -495,6 +497,7 @@ function parseExpressionsList(raw: string): readonly string[] {
 
 /** All raw results returned by a single parallel catalog fetch */
 interface CatalogResults {
+	tableNames: readonly string[];
 	columns: RawColumn[];
 	pks: RawPrimaryKey[];
 	fks: RawForeignKey[];
@@ -538,7 +541,7 @@ interface CatalogResults {
 
 /**
  * Run all 14 catalog queries in parallel.
- * Order matches the coverage test mock sequence: columns, pks, fks, indexes,
+ * Order matches the coverage test mock sequence: tables and columns, pks, fks, indexes,
  * unique columns, enums, comments, checks, partitions, extensions (no schema
  * param), sequences, rls state, policies, formatted column types.
  */
@@ -548,16 +551,21 @@ async function queryAllCatalogs(
 ): Promise<CatalogResults> {
 	const catalogQueries = [
 		() =>
-			// 1. Columns (including identity, collation, and SERIAL default ownership)
-			pool.query<RawColumn>(
-				`SELECT columns.table_name, columns.column_name, columns.data_type, columns.udt_name,
+			// 1. Relations and visible columns (including identity, collation and SERIAL ownership)
+			pool.query<RawRelationColumn>(
+				`SELECT table_relation.relname AS table_name, columns.column_name, columns.data_type, columns.udt_name,
 			        columns.udt_schema, columns.domain_name, columns.domain_schema,
 			        columns.is_nullable, columns.column_default, columns.collation_name,
 			        columns.is_identity, columns.identity_generation,
 			        owned_sequence.oid IS NOT NULL AS is_generated_sequence_default,
 			        owned_sequence.regenerable_name AS regenerable_sequence_name,
 			        owned_sequence.unqualified_name_matches AS unqualified_sequence_name_matches
-			 FROM information_schema.columns columns
+			 FROM pg_catalog.pg_class table_relation
+			 JOIN pg_catalog.pg_namespace table_namespace
+			   ON table_namespace.oid = table_relation.relnamespace
+			 LEFT JOIN information_schema.columns columns
+			   ON columns.table_schema = table_namespace.nspname
+			  AND columns.table_name = table_relation.relname
 			 LEFT JOIN LATERAL (
 			          SELECT owned.oid, CASE WHEN
 			            owned.relpersistence = 'p'
@@ -609,8 +617,26 @@ async function queryAllCatalogs(
 			            AND attribute.attname = columns.column_name
 			            AND attribute.atttypid IN ('pg_catalog.int4'::pg_catalog.regtype, 'pg_catalog.int8'::pg_catalog.regtype)
 			        ) owned_sequence ON true
-			 WHERE columns.table_schema = $1
-			 ORDER BY columns.table_name, columns.ordinal_position`,
+			 WHERE table_namespace.nspname = $1
+			   AND table_relation.relkind IN ('r', 'p', 'v', 'f')
+			   AND NOT pg_catalog.pg_is_other_temp_schema(table_namespace.oid)
+			   AND (
+			     columns.column_name IS NOT NULL
+			     OR (
+			       -- Only tables are admitted without a column descriptor.
+			       table_relation.relkind IN ('r', 'p')
+			       AND (pg_catalog.pg_has_role(table_relation.relowner, 'USAGE')
+			        OR pg_catalog.has_table_privilege(table_relation.oid, 'SELECT, INSERT, UPDATE, REFERENCES'))
+			       -- A relation may have user columns hidden by the column view.
+			       AND NOT EXISTS (
+			         SELECT 1 FROM pg_catalog.pg_attribute attribute
+			         WHERE attribute.attrelid = table_relation.oid
+			           AND attribute.attnum > 0
+			           AND NOT attribute.attisdropped
+			       )
+			     )
+			   )
+			 ORDER BY table_relation.relname, columns.ordinal_position`,
 				[schema],
 			),
 		() =>
@@ -959,7 +985,7 @@ async function queryAllCatalogs(
 		policiesResult,
 		formattedColumnTypesResult,
 	] = results as [
-		QueryResult<RawColumn>,
+		QueryResult<RawRelationColumn>,
 		QueryResult<RawPrimaryKey>,
 		QueryResult<RawForeignKey>,
 		QueryResult<RawIndexCatalogueRow>,
@@ -1000,7 +1026,12 @@ async function queryAllCatalogs(
 	];
 
 	return {
-		columns: columnsResult.rows,
+		tableNames: [
+			...new Set(columnsResult.rows.map(({ table_name }) => table_name)),
+		],
+		columns: columnsResult.rows.filter(
+			(row): row is RawColumn => row.column_name !== null,
+		),
 		pks: pksResult.rows,
 		fks: fksResult.rows,
 		indexes: indexesResult.rows.filter(
@@ -1789,7 +1820,7 @@ export async function introspectWithExecutor(
 	let tableNames =
 		schema === DBSP_META_SCHEMA
 			? []
-			: Array.from(tableColumns.keys()).filter(
+			: raw.tableNames.filter(
 					(tableName) => !isDbspLedgerInfrastructureTable(tableName),
 				);
 	tableNames = filterTables(tableNames, options);

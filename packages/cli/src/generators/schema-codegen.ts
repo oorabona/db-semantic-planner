@@ -412,6 +412,7 @@ function generateTableCode(
 		: table.name;
 	// C7: quote the table key if it's not a valid JS identifier
 	const tableKey = quoteKey(rawTableName);
+	if (columnLines.length === 0) return `\t${tableKey}: {}`;
 	return `\t${tableKey}: {\n${columnLines.join(',\n')},\n\t}`;
 }
 

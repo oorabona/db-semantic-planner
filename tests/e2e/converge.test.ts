@@ -651,6 +651,57 @@ function rewriteRemovalLedger(target: string, sql: string, params: unknown[]) {
 }
 
 describe('PostgreSQL schema migration', () => {
+	it.each([false, true])(
+		'keeps an existing zero-column table in migration comparison (last column removed: %s)',
+		async (removeLastColumn) => {
+			const target = `p22_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+			const pool = await getTestPool();
+			await createSchema(target);
+			try {
+				const empty = createPgPhysicalModel({
+					mode: 'logical',
+					model: defineSchema({ initially_empty: {} }).model,
+					schema: target,
+				});
+				const initial = removeLastColumn
+					? createPgPhysicalModel({
+							mode: 'logical',
+							model: defineSchema({ initially_empty: { scratch: 'integer' } })
+								.model,
+							schema: target,
+						})
+					: empty;
+				await migratePg(
+					pool,
+					{ physical: initial },
+					{ initialize: 'pristine' },
+				);
+				if (removeLastColumn)
+					await pool.query(
+						`ALTER TABLE "${target}".initially_empty DROP COLUMN scratch`,
+					);
+				const oid = () =>
+					pool.query('SELECT $1::regclass::oid::text AS oid', [
+						`${target}.initially_empty`,
+					]);
+				const before = (await oid()).rows;
+				const checked = await migratePg(
+					pool,
+					{ physical: empty },
+					{ mode: 'check' },
+				);
+				const applied = await migratePg(pool, { physical: empty });
+				expect([checked, applied]).toEqual([
+					{ kind: 'no-drift' },
+					{ kind: 'no-drift', applied: [] },
+				]);
+				expect((await oid()).rows).toEqual(before);
+			} finally {
+				await dropSchema(target);
+			}
+		},
+	);
+
 	beforeAll(async () => {
 		await createSchema(schema);
 		await createSchema(typesSchema);

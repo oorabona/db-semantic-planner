@@ -112,6 +112,32 @@ describe('dbsp introspect', { concurrent: false }, () => {
 		return name;
 	}
 
+	it('exports a zero-column table as a loadable schema with no database drift (#1392)', async () => {
+		const source = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`CREATE TABLE "${source}".empty_table ()`);
+		await pool.query(
+			`CREATE VIEW "${source}".empty_view AS SELECT FROM "${source}".empty_table`,
+		);
+
+		const { model } = await exportCatalog(source);
+		expect([...model.tables.keys()]).toEqual(['empty_table']);
+		expect(model.getTable('empty_table')?.columns).toEqual([]);
+		const adapter = await createPgsqlAdapterForSchema(source);
+		const physical = createPgPhysicalModel({
+			mode: 'logical',
+			model,
+			schema: source,
+		});
+		expect(
+			(
+				await comparePgDatabaseSchema(adapter, physical, {
+					ignoreUnmanagedExtensions: true,
+				})
+			).changes,
+		).toEqual([]);
+	});
+
 	it('exports a singleton shared primary-key inverse and keeps hierarchical children as an array (#1359)', async () => {
 		const source = await emptySchema();
 		const target = await emptySchema();

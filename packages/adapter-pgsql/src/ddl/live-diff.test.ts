@@ -279,7 +279,7 @@ class FakeLiveDiffClient {
 			};
 		}
 
-		if (normalized.includes('FROM information_schema.columns')) {
+		if (normalized.includes('information_schema.columns')) {
 			return {
 				rows: this.adoptionColumns ?? [
 					{
@@ -388,7 +388,7 @@ class FakeEnumValueLiveDiffClient implements FakeQueryableClient {
 			};
 		}
 
-		if (normalized.includes('FROM information_schema.columns')) {
+		if (normalized.includes('information_schema.columns')) {
 			return {
 				rows: [
 					{
