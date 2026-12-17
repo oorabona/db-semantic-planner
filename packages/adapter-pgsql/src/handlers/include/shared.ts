@@ -7,6 +7,16 @@
 import { resolveJsonAggOrderKey, toColumnList } from '@dbsp/types';
 import type { CompilerContext, Decision } from '../types.js';
 
+export function includeRequestsWildcard(decision: Decision): boolean {
+	if (decision.emptyProjection) return false;
+	if (decision.payloadColumnRequests !== undefined)
+		return decision.payloadColumnRequests.some(
+			(request) => request.col === '*',
+		);
+	const columns = decision.columns;
+	return columns === undefined || columns.length === 0 || columns.includes('*');
+}
+
 /** Resolve a field-only total order once for every ordered include strategy. */
 export function resolveIncludeOrder(
 	decision: Decision,

@@ -379,6 +379,40 @@ export function guardArrayFamilyResult(
 	};
 }
 
+/** Let the complete expression resolve a local array parameter before inspecting its cells. */
+export function guardArrayFamilyExpression(
+	value: unknown,
+	param: Node,
+	result: Node,
+	label: string,
+): Node {
+	if (!Array.isArray(value) || hasCustomPostgresSerializer(value))
+		return result;
+	const check = guardColumnArrayNulls([value], [param], () => label);
+	if (check === undefined) return result;
+	const resultAlias = queryLocal('__dbsp_array_result');
+	const resultColumn = queryLocal('value');
+	return {
+		SubLink: {
+			subLinkType: 'EXPR_SUBLINK',
+			subselect: selectStmt({
+				targetList: [sqlResTarget(sqlColumnRef(resultColumn, resultAlias))],
+				from: [
+					{
+						RangeSubselect: {
+							subquery: selectStmt({
+								targetList: [sqlResTarget(result, resultColumn)],
+							}),
+							alias: { aliasname: resultAlias },
+						},
+					},
+				],
+				where: check,
+			}),
+		},
+	};
+}
+
 export function batchMutationLabel(
 	operation: 'insert into' | 'upsert into' | 'update',
 	table: SqlIdentifier,

@@ -2583,7 +2583,8 @@ function materializedRuntimeOutputDescriptors(
 				const declaredOriginal = sourceColumn?.originalDbType ?? defaultType;
 				if (
 					(splitQualifiedIdentifier(castType) !== null ||
-						castType === 'bigint') &&
+						castType === 'bigint' ||
+						castType === 'int8') &&
 					sourceColumn?.type === info.type &&
 					actualOriginal === declaredOriginal
 				)
@@ -4935,7 +4936,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				: result.rows.map((row) => materializeResultRow(row, slots));
 		}
 		normalizeOpenLocalJsonPayloads(rows, guardedQuery.hydrationPlan);
-		normalizeOpenLocalFlatPayloads(rows, projection);
+		normalizeOpenLocalFlatPayloads(rows, slots);
 		return {
 			rows,
 			rowCount,
@@ -4998,7 +4999,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						(row) => materializeResultRow(row, slots) as T,
 					);
 					normalizeOpenLocalJsonPayloads(values, guardedQuery.hydrationPlan);
-					normalizeOpenLocalFlatPayloads(values, projection);
+					normalizeOpenLocalFlatPayloads(values, slots);
 					return values;
 				},
 			},

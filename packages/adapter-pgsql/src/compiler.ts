@@ -471,6 +471,7 @@ export type CompiledTargetRecord = {
 	readonly star?: ResultProjection;
 	readonly starOutputs?: ReadonlyMap<string, OutputDescriptor>;
 	readonly starOpen?: true;
+	readonly starHasUnnamed?: true;
 };
 
 // ============================================================================
@@ -2063,6 +2064,7 @@ export class PlanCompiler {
 				...(inherited.agreedConversion !== undefined && {
 					agreedConversion: inherited.agreedConversion,
 				}),
+				...(inherited.arrayFamily && { arrayFamily: true }),
 			};
 		}
 		if (binding.logicalTable === undefined) return undefined;
@@ -2193,6 +2195,9 @@ export class PlanCompiler {
 				}),
 				...(source.projection.kind === 'known' && {
 					starOutputs: source.projection.outputs,
+					...(source.projection.hasUnnamed && {
+						starHasUnnamed: true as const,
+					}),
 				}),
 				...((source.projection.kind === 'known' && source.projection.open) ||
 				source.projection.kind === 'dropped'

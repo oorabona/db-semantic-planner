@@ -1,5 +1,5 @@
 import type { IncludePayloadShape, PlanReport } from '@dbsp/types';
-import type { ResultProjection } from './result-projection.js';
+import type { BoundResultSlot } from './result-projection.js';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -139,42 +139,48 @@ export function normalizeOpenLocalJsonPayloads(
 	}
 }
 
-function nestedOpenRanges(projection: ResultProjection | undefined): readonly {
+function nestedOpenRanges(slots: readonly BoundResultSlot[]): readonly {
 	readonly publicPrefix: string;
 	readonly nestedPublicKey: string;
 	readonly presenceName?: string;
+	readonly keys: readonly string[];
 }[] {
-	if (projection === undefined) return [];
-	if ('branches' in projection)
-		return projection.branches.flatMap(nestedOpenRanges);
-	return projection.targets.flatMap((target) =>
-		'range' in target &&
-		target.publicPrefix !== undefined &&
-		target.nestedPublicKey !== undefined
-			? [
-					{
-						publicPrefix: target.publicPrefix,
-						nestedPublicKey: target.nestedPublicKey,
-						...(target.presenceName && { presenceName: target.presenceName }),
-					},
-				]
-			: [],
-	);
+	const ranges = new Map<
+		string,
+		{
+			publicPrefix: string;
+			nestedPublicKey: string;
+			presenceName?: string;
+			keys: string[];
+		}
+	>();
+	for (const slot of slots) {
+		const nested = slot.nestedRange;
+		if (nested === undefined) continue;
+		const identity = `${nested.publicPrefix}\0${nested.nestedPublicKey}`;
+		let range = ranges.get(identity);
+		if (range === undefined) {
+			range = { ...nested, keys: [] };
+			ranges.set(identity, range);
+		}
+		if (slot.key.startsWith(nested.publicPrefix)) range.keys.push(slot.key);
+	}
+	return [...ranges.values()];
 }
 
 /** Assemble an open JOIN row from the positional keys before core hydrates known columns. */
 export function normalizeOpenLocalFlatPayloads(
 	rows: readonly unknown[],
-	projection: ResultProjection | undefined,
+	slots: readonly BoundResultSlot[],
 ): void {
-	const ranges = [...nestedOpenRanges(projection)].sort(
+	const ranges = [...nestedOpenRanges(slots)].sort(
 		(a, b) => b.publicPrefix.length - a.publicPrefix.length,
 	);
 	for (const row of rows) {
 		if (!isRecord(row)) continue;
 		for (const range of ranges) {
 			const prefix = range.publicPrefix;
-			const keys = Object.keys(row).filter((key) => key.startsWith(prefix));
+			const keys = range.keys.filter((key) => Object.hasOwn(row, key));
 			const presence = range.presenceName;
 			if (
 				keys.length === 0 &&

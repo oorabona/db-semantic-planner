@@ -1,5 +1,6 @@
 import { andExpr } from '../../ast-helpers.js';
 import { compileResolvedCondition } from '../../resolved-condition-compiler.js';
+import { includeRequestsWildcard } from './shared.js';
 /**
  * JOIN Include Strategy Handler
  *
@@ -263,7 +264,7 @@ export const joinIncludeHandler: IncludeHandler = {
 			targets.splice(
 				0,
 				targets.length,
-				...(target.openOutputs
+				...(target.openOutputs && includeRequestsWildcard(decision)
 					? [sqlResTarget(sqlColumnRefStar(queryLocal(targetAlias)))]
 					: decision.payloadShape.columns.map((column) =>
 							sqlResTarget(

@@ -43,6 +43,7 @@ import {
 } from './binding-registry.js';
 import {
 	commonKnownArrayType,
+	guardArrayFamilyExpression,
 	guardArrayFamilyResult,
 	guardInferredArrayValue,
 	guardTypedArrayValue,
@@ -490,6 +491,20 @@ function resolvedKnownArrayType(
 	if (expr.kind === 'cast')
 		return isKnownNativeArrayType(expr.typeName) ? expr.typeName : undefined;
 	return expr.kind === 'ref' ? columnType(expr.operand, ctx, state) : undefined;
+}
+
+function resolvedHasArrayFamily(
+	expr: ResolvedExpression,
+	ctx: CompilerContext,
+): boolean {
+	if (expr.kind !== 'ref') return false;
+	const { binding, identifier } = address(expr.operand, ctx);
+	return (
+		binding.kind !== 'declared-table' &&
+		(binding.outputs?.get(identifier)?.arrayFamily === true ||
+			binding.outputsByLogicalKey?.get(expr.operand.column)?.arrayFamily ===
+				true)
+	);
 }
 const BUILT_IN_RANGE_TYPES = new Set([
 	'int4range',
@@ -1007,16 +1022,34 @@ function compileResolvedExpressionUnchecked(
 			if (!expr.branches.length)
 				throw new Error('CASE expression requires at least one WHEN clause');
 			{
-				const nativeType = commonKnownArrayType(
-					[...expr.branches.map((branch) => branch.result), expr.fallback].map(
-						(value) =>
-							value === undefined
-								? undefined
-								: resolvedKnownArrayType(value, ctx, state),
-					),
+				const branches = [
+					...expr.branches.map((branch) => branch.result),
+					...(expr.fallback ? [expr.fallback] : []),
+				];
+				const hasFamily = branches.some((value) =>
+					resolvedHasArrayFamily(value, ctx),
 				);
+				const nativeType = hasFamily
+					? undefined
+					: commonKnownArrayType(
+							[
+								...expr.branches.map((branch) => branch.result),
+								expr.fallback,
+							].map((value) =>
+								value === undefined
+									? undefined
+									: resolvedKnownArrayType(value, ctx, state),
+							),
+						);
+				const family = nativeType === undefined && hasFamily;
+				const pending: { node: Node; value: unknown }[] = [];
 				const guardBranch = (value: ResolvedExpression): Node => {
 					const node = compile(value);
+					if (family && 'ParamRef' in node)
+						pending.push({
+							node,
+							value: state.parameters[node.ParamRef.number! - 1],
+						});
 					return nativeType !== undefined && 'ParamRef' in node
 						? guardInferredArrayValue(
 								state.parameters[node.ParamRef.number! - 1],
@@ -1026,7 +1059,7 @@ function compileResolvedExpressionUnchecked(
 							)
 						: node;
 				};
-				return {
+				let result: Node = {
 					CaseExpr: {
 						args: expr.branches.map((b) => ({
 							CaseWhen: {
@@ -1041,6 +1074,9 @@ function compileResolvedExpressionUnchecked(
 						...(expr.fallback && { defresult: guardBranch(expr.fallback) }),
 					},
 				};
+				for (const { node, value } of pending)
+					result = guardArrayFamilyExpression(value, node, result, 'case');
+				return result;
 			}
 	}
 }

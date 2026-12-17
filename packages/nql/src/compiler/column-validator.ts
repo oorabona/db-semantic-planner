@@ -589,6 +589,7 @@ export class ColumnValidator {
 		if (virtualColumns) {
 			return virtualColumns.find((c) => c === column);
 		}
+		if (this.knownCteTables.has(table)) return column;
 		const tableInfo = this.schema.getTable(table);
 		if (!tableInfo) return undefined;
 		return tableInfo.columns.find((c) =>
@@ -621,6 +622,7 @@ export class ColumnValidator {
 			}
 			return;
 		}
+		if (this.knownCteTables.has(table)) return;
 		const tableInfo = this.schema.getTable(table);
 		/* v8 ignore next — graceful degradation: unknown tables skip validation -- @preserve */
 		if (!tableInfo) return; // Unknown table → graceful degradation

@@ -39,7 +39,7 @@ import type {
 } from '../types.js';
 import { expressionQualifiedColumnRef } from '../types.js';
 import { buildKeyCorrelation } from '../where/exists.js';
-import { resolveIncludeOrder } from './shared.js';
+import { includeRequestsWildcard, resolveIncludeOrder } from './shared.js';
 
 /**
  * Build column targets for the LATERAL subquery
@@ -196,18 +196,19 @@ function compileLateralCascade(
 		throw new Error('LATERAL include requires targetTable');
 	}
 	const target = resolveRelationTarget(queryLocal(targetTable), ctx);
-	const columns = target.openOutputs
-		? ['*']
-		: decision.payloadShape
-			? [
-					...new Set([
-						...decision.payloadShape.columns.map((c) => c.logicalName),
-						...(decision.children ?? []).flatMap((child) =>
-							toColumnList(child.sourceColumn),
-						),
-					]),
-				]
-			: decision.columns;
+	const columns =
+		target.openOutputs && includeRequestsWildcard(decision)
+			? ['*']
+			: decision.payloadShape
+				? [
+						...new Set([
+							...decision.payloadShape.columns.map((c) => c.logicalName),
+							...(decision.children ?? []).flatMap((child) =>
+								toColumnList(child.sourceColumn),
+							),
+						]),
+					]
+				: decision.columns;
 	const limit = typeof decision.limit === 'number' ? decision.limit : undefined;
 
 	requireRelationTargetColumns(
@@ -293,7 +294,8 @@ function compileLateralCascade(
 	const joins: Node[] = [join];
 
 	// Build outer SELECT targets referencing the lateral alias
-	const targets: Node[] = target.openOutputs
+	const openWildcard = target.openOutputs && includeRequestsWildcard(decision);
+	const targets: Node[] = openWildcard
 		? [sqlResTarget(sqlColumnRefStar(queryLocal(lateralAlias)))]
 		: decision.payloadShape
 			? decision.payloadShape.columns.map((column) =>
@@ -308,7 +310,7 @@ function compileLateralCascade(
 			: buildLateralTargets(columns, lateralAlias, scopedCtx);
 
 	const presence = decision.payloadShape?.presence;
-	if (presence && !target.openOutputs)
+	if (presence && !openWildcard)
 		targets.push(
 			sqlResTarget(
 				sqlColumnRef(

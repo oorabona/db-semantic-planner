@@ -153,10 +153,17 @@ export function resultProjectionFor(
 	);
 }
 
-type BoundSlot = {
+export type BoundResultSlot = {
 	readonly key: string;
 	readonly conversion: CompiledColumnMetadata | undefined;
+	readonly nestedRange?: {
+		readonly publicPrefix: string;
+		readonly nestedPublicKey: string;
+		readonly presenceName?: string;
+	};
 };
+
+type BoundSlot = BoundResultSlot;
 
 function describeSlot(
 	slot: ResultSlot | undefined,
@@ -171,9 +178,23 @@ function describeRangeSlot(
 	field: FieldDef,
 ): BoundSlot {
 	const slot = declared.get(field.name);
-	return slot === undefined
-		? { key: `${range.publicPrefix ?? ''}${field.name}`, conversion: undefined }
-		: describeSlot(slot, field);
+	const described =
+		slot === undefined
+			? {
+					key: `${range.publicPrefix ?? ''}${field.name}`,
+					conversion: undefined,
+				}
+			: describeSlot(slot, field);
+	return range.publicPrefix !== undefined && range.nestedPublicKey !== undefined
+		? {
+				...described,
+				nestedRange: {
+					publicPrefix: range.publicPrefix,
+					nestedPublicKey: range.nestedPublicKey,
+					...(range.presenceName && { presenceName: range.presenceName }),
+				},
+			}
+		: described;
 }
 
 function addAlternative(alternatives: BoundSlot[], slot: BoundSlot): void {
@@ -181,7 +202,10 @@ function addAlternative(alternatives: BoundSlot[], slot: BoundSlot): void {
 		!alternatives.some(
 			(previous) =>
 				previous.key === slot.key &&
-				previous.conversion?.js === slot.conversion?.js,
+				previous.conversion?.js === slot.conversion?.js &&
+				previous.nestedRange?.publicPrefix === slot.nestedRange?.publicPrefix &&
+				previous.nestedRange?.nestedPublicKey ===
+					slot.nestedRange?.nestedPublicKey,
 		)
 	) {
 		alternatives.push(slot);
@@ -247,31 +271,51 @@ function associateTargets(
 			return bound;
 		}
 	}
-	if (
-		suppliesNames &&
-		targets.length > 1 &&
-		targets.every(
-			(target): target is ResultRange =>
-				'range' in target &&
-				target.sourceWidthKey !== undefined &&
-				target.sourceWidthKey === (targets[0] as ResultRange).sourceWidthKey,
-		) &&
-		fields.length % targets.length === 0
-	) {
-		const width = fields.length / targets.length;
-		const names = fields.slice(0, width).map((field) => field.name);
+	if (suppliesNames && ranges > 1 && flexibleWidth % ranges === 0) {
+		const starTargets = targets.filter(
+			(target): target is ResultRange => 'range' in target,
+		);
+		const sourceWidthKey = starTargets[0]?.sourceWidthKey;
 		if (
-			targets.every((_, index) =>
-				fields
-					.slice(index * width, (index + 1) * width)
-					.every((field, offset) => field.name === names[offset]),
-			)
+			sourceWidthKey !== undefined &&
+			starTargets.every((target) => target.sourceWidthKey === sourceWidthKey)
 		) {
-			return fields.map((field, index) => {
-				const target = targets[Math.floor(index / width)]!;
+			const width = flexibleWidth / ranges;
+			const bound: BoundSlot[][] = [];
+			let offset = 0;
+			let firstRangeNames: readonly string[] | undefined;
+			let matches = true;
+			for (const target of targets) {
+				if (!('range' in target)) {
+					const field = fields[offset++];
+					if (
+						field === undefined ||
+						(target.name !== undefined &&
+							truncateIdentifier(target.name, 63) !== field.name)
+					) {
+						matches = false;
+						break;
+					}
+					bound.push([describeSlot(target, field)]);
+					continue;
+				}
+				const run = fields.slice(offset, offset + width);
+				const names = run.map((field) => field.name);
+				if (
+					run.length !== width ||
+					(firstRangeNames !== undefined &&
+						names.some((name, index) => name !== firstRangeNames?.[index]))
+				) {
+					matches = false;
+					break;
+				}
+				firstRangeNames ??= names;
 				const declared = new Map(target.range.map((slot) => [slot.name, slot]));
-				return [describeRangeSlot(target, declared, field)];
-			});
+				for (const field of run)
+					bound.push([describeRangeSlot(target, declared, field)]);
+				offset += width;
+			}
+			if (matches && offset === fields.length) return bound;
 		}
 	}
 	if (ranges === 0) {
@@ -421,7 +465,7 @@ function associateProjection(
 					branch[index]!.some((slot) => slot.conversion?.js !== conversion.js),
 				)
 			) {
-				addAlternative(merged, { key: choice.key, conversion: undefined });
+				addAlternative(merged, { ...choice, conversion: undefined });
 			}
 		}
 		return merged;

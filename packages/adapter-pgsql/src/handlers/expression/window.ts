@@ -8,7 +8,10 @@
 
 import { assertCompatibleValue } from '@dbsp/core/internal';
 import type { Node, SortBy, WindowDef } from '@pgsql/types';
-import { guardInferredArrayValue } from '../../column-array-null-guard.js';
+import {
+	guardArrayFamilyResult,
+	guardInferredArrayValue,
+} from '../../column-array-null-guard.js';
 import {
 	unwrapIssuedParamIntent,
 	unwrapParamIntent,
@@ -21,6 +24,7 @@ import type {
 } from '../types.js';
 import {
 	expressionColumnRef,
+	expressionHasArrayFamily,
 	expressionNativeArrayType,
 	expressionUserQualifiedColumnRef,
 } from '../types.js';
@@ -228,12 +232,15 @@ function createLagLeadHandler(
 			const offset = decision.args?.[0] ?? 1;
 			args.push(bindParameter(unwrapParamIntent(offset), state));
 
+			let familyDefault: { value: unknown; param: Node } | undefined;
 			// Optional default value
 			if (decision.value !== undefined) {
 				assertCompatibleValue(decision.value, funcName);
 				const bound = unwrapIssuedParamIntent(decision.value);
 				const node = bindParameter(bound, state);
 				const type = expressionNativeArrayType(column, ctx);
+				if (type === undefined && expressionHasArrayFamily(column, ctx))
+					familyDefault = { value: bound, param: node };
 				args.push(
 					type === undefined
 						? node
@@ -241,7 +248,16 @@ function createLagLeadHandler(
 				);
 			}
 
-			return buildWindowFunction(funcName, args, decision, ctx);
+			const result = buildWindowFunction(funcName, args, decision, ctx);
+			return familyDefault === undefined
+				? result
+				: guardArrayFamilyResult(
+						familyDefault.value,
+						familyDefault.param,
+						colRef,
+						result,
+						funcName,
+					);
 		},
 	};
 }
@@ -341,6 +357,7 @@ export const genericWindowHandler: ExpressionHandler = {
 			}
 		}
 
+		let familyDefault: { value: unknown; param: Node } | undefined;
 		// Add default value for lag/lead
 		if (decision.value !== undefined) {
 			assertCompatibleValue(decision.value, funcName);
@@ -352,6 +369,14 @@ export const genericWindowHandler: ExpressionHandler = {
 				decision.column
 					? expressionNativeArrayType(decision.column, ctx)
 					: undefined;
+			if (
+				type === undefined &&
+				decision.column &&
+				(funcName.toLowerCase() === 'lag' ||
+					funcName.toLowerCase() === 'lead') &&
+				expressionHasArrayFamily(decision.column, ctx)
+			)
+				familyDefault = { value: bound, param: node };
 			args.push(
 				type === undefined
 					? node
@@ -359,6 +384,15 @@ export const genericWindowHandler: ExpressionHandler = {
 			);
 		}
 
-		return buildWindowFunction(funcName, args, decision, ctx);
+		const result = buildWindowFunction(funcName, args, decision, ctx);
+		return familyDefault === undefined
+			? result
+			: guardArrayFamilyResult(
+					familyDefault.value,
+					familyDefault.param,
+					args[0]!,
+					result,
+					funcName.toLowerCase(),
+				);
 	},
 };

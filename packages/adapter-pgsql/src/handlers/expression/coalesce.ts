@@ -10,7 +10,7 @@ import { issuedValueMark, NQL_EXPRESSION_IDENTITY } from '@dbsp/types/internal';
 import type { CoalesceExpr, Node } from '@pgsql/types';
 import {
 	commonKnownArrayType,
-	guardArrayFamilyResult,
+	guardArrayFamilyExpression,
 	guardInferredArrayValue,
 } from '../../column-array-null-guard.js';
 import { unwrapIssuedParamIntent } from '../../param-intent.js';
@@ -113,11 +113,19 @@ export const coalesceHandler: ExpressionHandler = {
 					? value.column
 					: undefined,
 		);
-		const nativeType = commonKnownArrayType(
-			names.map((name) =>
-				name === undefined ? undefined : expressionNativeArrayType(name, ctx),
-			),
+		const familyIndex = names.findIndex(
+			(name) => name !== undefined && expressionHasArrayFamily(name, ctx),
 		);
+		const nativeType =
+			familyIndex >= 0
+				? undefined
+				: commonKnownArrayType(
+						names.map((name) =>
+							name === undefined
+								? undefined
+								: expressionNativeArrayType(name, ctx),
+						),
+					);
 		if (nativeType !== undefined) {
 			for (let index = 0; index < argNodes.length; index++) {
 				const node = argNodes[index]!;
@@ -140,17 +148,12 @@ export const coalesceHandler: ExpressionHandler = {
 		};
 		let result: Node = { CoalesceExpr: coalesceExpr };
 		if (nativeType === undefined) {
-			const familyIndex = names.findIndex(
-				(name) => name !== undefined && expressionHasArrayFamily(name, ctx),
-			);
-			const witness = argNodes[familyIndex];
-			if (witness !== undefined)
+			if (familyIndex >= 0)
 				for (const node of argNodes) {
 					if (!('ParamRef' in node)) continue;
-					result = guardArrayFamilyResult(
+					result = guardArrayFamilyExpression(
 						state.parameters[node.ParamRef.number! - 1],
 						node,
-						witness,
 						result,
 						'coalesce',
 					);

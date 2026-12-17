@@ -114,6 +114,7 @@ export type FromAstProjectionOptions = {
 		readonly star?: ResultProjection;
 		readonly starOutputs?: ReadonlyMap<string, OutputDescriptor>;
 		readonly starOpen?: true;
+		readonly starHasUnnamed?: true;
 	}[];
 };
 
@@ -612,7 +613,9 @@ export function fromAstProjection<T = unknown>(
 				...(options.targetRecords?.some((record) => record.starOpen) && {
 					open: true,
 				}),
-				...(options.targetRecords?.some((record) => record.unnamed) && {
+				...(options.targetRecords?.some(
+					(record) => record.unnamed || record.starHasUnnamed,
+				) && {
 					hasUnnamed: true,
 				}),
 			};
