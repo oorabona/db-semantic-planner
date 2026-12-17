@@ -1140,6 +1140,45 @@ saved | select observedAt | union all (readings | where id = ${2} | select obser
 		}
 	});
 
+	it('reads a quoted serial declaration from its int8 storage (#350)', async () => {
+		const pool = await getTestPool();
+		await pool.query(
+			`CREATE TABLE ${SCHEMA}.quoted_serial_storage (id bigserial PRIMARY KEY); INSERT INTO ${SCHEMA}.quoted_serial_storage(id) VALUES (42), (9007199254740993)`,
+		);
+		try {
+			const definition = schema({
+				quoted_serial_storage: {
+					id: {
+						type: 'bigint',
+						dbType: '"bigserial"',
+						js: 'number',
+						primaryKey: true,
+					},
+				},
+			});
+			const orm = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(pool, { schemaName: SCHEMA }),
+			});
+			const described = await pool.query(
+				`SELECT id FROM ${SCHEMA}.quoted_serial_storage WHERE id = 42`,
+			);
+			expect(described.fields[0]?.dataTypeID).toBe(20);
+			await expect(
+				orm
+					.select('quoted_serial_storage')
+					.where(eq('id', 42))
+					.columns(['id'])
+					.all(),
+			).resolves.toStrictEqual([{ id: 42 }]);
+			await expect(
+				orm.select('quoted_serial_storage').columns(['id']).all(),
+			).rejects.toThrow(RangeError);
+		} finally {
+			await pool.query(`DROP TABLE ${SCHEMA}.quoted_serial_storage`);
+		}
+	});
+
 	it('accepts only exact decimal numbers whose SQL parameter text preserves the value (#351)', async () => {
 		const pool = await getTestPool();
 		await pool.query(`
@@ -1854,6 +1893,20 @@ rr | select *`.all(),
 					{ observedAt: 'binary bigint' },
 				]);
 			}
+			await expect(
+				read
+					.unionAll(
+						implicit
+							.select('readings')
+							.where(eq('id', 1))
+							.columns(['observedAt']) as never,
+					)
+					.all(),
+			).resolves.toStrictEqual([
+				{ observedAt: 'binary bigint' },
+				{ observedAt: 'binary bigint' },
+				{ observedAt: 'binary bigint' },
+			]);
 		} finally {
 			client.release();
 			await pool.end();

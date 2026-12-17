@@ -1908,7 +1908,10 @@ function validateColumnJsReadType(
 			/^(?:pg_catalog\.)?(?:numeric|decimal)(?:\s*\(\s*\d+\s*(?:,\s*-?\d+\s*)?\))?$/i.test(
 				storageName,
 			);
-		const exactBigint = /^(?:pg_catalog\.)?(?:bigint|int8)$/i.test(storageName);
+		const exactBigint =
+			/^(?:(?:pg_catalog\.)?(?:bigint|int8)|bigserial|serial8)$/i.test(
+				storageName,
+			) || /^"(?:bigserial|serial8)"$/.test(storageName);
 		if (
 			(columnType === 'decimal' && !exactDecimal) ||
 			(columnType === 'bigint' && !exactBigint && !exactDecimal)

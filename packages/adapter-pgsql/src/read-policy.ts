@@ -14,10 +14,10 @@ export function declaredNumericReadPolicy(
 	if (column.type !== 'bigint' && column.type !== 'decimal') return undefined;
 	const type =
 		column.originalDbType ?? (column.type === 'bigint' ? 'bigint' : 'numeric');
-	// An unqualified quoted spelling is native only when it is a PostgreSQL
-	// catalog type name with the same case; quoted aliases are distinct names.
+	// A quoted lower-case serial declaration still describes an int8 column;
+	// mixed-case quoted identifiers remain distinct storage names.
 	const nativeQuoted = type.replace(
-		/^"(numeric|int8|float8|float4)"(?=\s*(?:\(|\[|$))/,
+		/^"(numeric|int8|float8|float4|bigserial|serial8)"(?=\s*(?:\(|\[|$))/,
 		'$1',
 	);
 	const storage = canonicalDbTypeParts(nativeQuoted);

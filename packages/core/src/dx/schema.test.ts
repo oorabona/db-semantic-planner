@@ -227,6 +227,27 @@ describe('bigint js schema validation', () => {
 		expect(() =>
 			schema({
 				amounts: {
+					amount: { type: 'bigint', dbType: 'bigserial', js: 'number' },
+				},
+			}),
+		).not.toThrow();
+		expect(() =>
+			schema({
+				amounts: {
+					amount: { type: 'bigint', dbType: '"bigserial"', js: 'number' },
+				},
+			}),
+		).not.toThrow();
+		expect(() =>
+			schema({
+				amounts: {
+					amount: { type: 'bigint', dbType: '"Bigserial"', js: 'number' },
+				},
+			}),
+		).toThrow(/scalar exact storage/);
+		expect(() =>
+			schema({
+				amounts: {
 					amount: { type: 'decimal', dbType: '"numeric"', js: 'number' },
 				},
 			}),

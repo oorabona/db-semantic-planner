@@ -76,10 +76,11 @@ export function requiresTextResultFormat(
 				(first !== undefined &&
 					slots.every((slot) => sameReadConversion(slot.conversion, first))) ||
 				slots.every((slot) => slot.conversion?.js === 'string') ||
-				slots.some(
+				slots.every(
 					(slot) =>
-						slot.everyCandidateIsString === true &&
-						(slot.numericCandidates?.length ?? 0) > 0,
+						slot.conversion?.js === 'string' ||
+						(slot.everyCandidateIsString === true &&
+							(slot.numericCandidates?.length ?? 0) > 0),
 				)
 			);
 		}).some(Boolean);
