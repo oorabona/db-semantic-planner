@@ -372,8 +372,9 @@ describe('Database execution assertions in a connected batch', () => {
 		child.stdout.resume();
 		const [code] = await once(child, 'close');
 		expect(code).toBe(1);
-		expect(output.includes('Import failed: ')).toBe(true);
-		expect(output.trimEnd().endsWith(' end-of-error')).toBe(true);
+		const diagnostic = `❌ Error: ❌ Import failed: ${'x'.repeat(2_000_000)} end-of-error\n`;
+		expect(output.length).toBe(diagnostic.length);
+		expect(output === diagnostic, 'the complete import diagnostic').toBe(true);
 	}, 20_000);
 
 	it('records database outcomes for .import (#1405)', async () => {
