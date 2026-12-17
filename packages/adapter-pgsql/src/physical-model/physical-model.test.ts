@@ -95,6 +95,7 @@ describe('createPgPhysicalModel', () => {
 		const diff = compareSchemata(
 			withExtensions(['plpgsql', 'plpgsql_check'], 'logical'),
 			withExtensions(['plpgsql', 'hstore'], 'physical'),
+			{ ignoreUnmanagedExtensions: false },
 		);
 		expect(diff.changes).toEqual([
 			{
@@ -121,6 +122,7 @@ describe('createPgPhysicalModel', () => {
 				compareSchemata(
 					withExtensions([], 'logical'),
 					withExtensions(['plpgsql', 'plpgsql_check'], 'physical'),
+					{ ignoreUnmanagedExtensions: false },
 				),
 			),
 		).toEqual(['DROP EXTENSION IF EXISTS "plpgsql_check" CASCADE;']);

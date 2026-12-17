@@ -4699,7 +4699,9 @@ describe('Extensions', () => {
 	it('should detect dropped extension', () => {
 		const schema = makeModel([]);
 		const db = makeModelWithExtensions(['uuid-ossp']);
-		const diff = compareSchemata(schema, db);
+		const diff = compareSchemata(schema, db, {
+			ignoreUnmanagedExtensions: false,
+		});
 		expect(changeKinds(diff.changes)).toContain('drop_extension');
 		const change = diff.changes.find((c) => c.kind === 'drop_extension');
 		expect(change?.meta?.extension).toBe('uuid-ossp');
@@ -4719,7 +4721,9 @@ describe('Extensions', () => {
 	it('should detect multiple extension changes at once', () => {
 		const schema = makeModelWithExtensions(['uuid-ossp', 'pgcrypto']);
 		const db = makeModelWithExtensions(['pgcrypto', 'hstore']);
-		const diff = compareSchemata(schema, db);
+		const diff = compareSchemata(schema, db, {
+			ignoreUnmanagedExtensions: false,
+		});
 		const kinds = changeKinds(diff.changes);
 		expect(kinds).toContain('create_extension'); // uuid-ossp to add
 		expect(kinds).toContain('drop_extension'); // hstore to drop
@@ -4757,7 +4761,7 @@ describe('Extensions', () => {
 			expect(drops).toHaveLength(0);
 		});
 
-		it('should default to full-sync behaviour (drop unmanaged) when option is false', () => {
+		it('uses full-list comparison when the option is explicitly false', () => {
 			const schema = makeModel([]);
 			const db = makeModelWithExtensions(['pgvector']);
 			const diff = compareSchemata(schema, db, {
@@ -4766,11 +4770,11 @@ describe('Extensions', () => {
 			expect(changeKinds(diff.changes)).toContain('drop_extension');
 		});
 
-		it('should default to full-sync behaviour when option is omitted', () => {
+		it('preserves unmanaged extensions when the option is omitted', () => {
 			const schema = makeModel([]);
 			const db = makeModelWithExtensions(['pgvector']);
 			const diff = compareSchemata(schema, db);
-			expect(changeKinds(diff.changes)).toContain('drop_extension');
+			expect(diff.changes).toEqual([]);
 		});
 	});
 });
@@ -5251,9 +5255,16 @@ describe('buildSummary — missing ChangeKind cases (F-006 regression)', () => {
 	it('F-006: drop_extension does not count in summary', () => {
 		const schema = makeModel([]);
 		const db = makeModelWithExtensions(['pgcrypto']);
-		const diff = compareSchemata(schema, db);
-		expect(diff.summary.tables.dropped).toBe(0);
-		expect(diff.summary.constraints.dropped).toBe(0);
+		const diff = compareSchemata(schema, db, {
+			ignoreUnmanagedExtensions: false,
+		});
+		expect(changeKinds(diff.changes)).toEqual(['drop_extension']);
+		expect(diff.summary.tables).toEqual({ added: 0, dropped: 0 });
+		expect(diff.summary.constraints).toEqual({
+			added: 0,
+			altered: 0,
+			dropped: 0,
+		});
 	});
 
 	it('F-006: create_sequence does not count in summary', () => {

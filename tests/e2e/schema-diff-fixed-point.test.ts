@@ -3,9 +3,11 @@
  * drift. These tests require the e2e PostgreSQL service.
  */
 
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
+	type CompareSchemataOptions,
 	comparePgDatabaseSchema as comparePhysicalDatabase,
 	compareSchemata as comparePhysicalSchemata,
 	createPgAdapter,
@@ -23,7 +25,13 @@ import {
 	generateMigrationSQL,
 	migratePgInternal,
 } from '@dbsp/adapter-pgsql/internal';
-import { any, createOrm, ModelIRImpl, schema } from '@dbsp/core';
+import {
+	any,
+	createOrm,
+	ModelIRImpl,
+	POSTGRESQL_CAPABILITIES,
+	schema,
+} from '@dbsp/core';
 import type {
 	ColumnIR,
 	DbCasing,
@@ -32,7 +40,16 @@ import type {
 	SequenceIR,
 	TableIR,
 } from '@dbsp/types';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { Pool } from 'pg';
+import {
+	afterAll,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	onTestFinished,
+} from 'vitest';
 import {
 	connect,
 	disconnect,
@@ -43,6 +60,7 @@ import {
 	handleSchemaDiff,
 	type SchemaDiffParams,
 } from '../../packages/gui/sidecar/schema-diff-handler.js';
+import { executeCli } from './testkit/cli.js';
 import {
 	closeTestDb,
 	createPgsqlAdapterForSchema,
@@ -2244,6 +2262,147 @@ export default { ...schema({}), model: new ModelIRImpl(
 		expect(
 			(await changes(desired)).changes.map((change) => change.kind),
 		).toEqual(['alter_sequence']);
+	});
+
+	it('#317 preserves undeclared extensions on the default PostgreSQL comparison paths', async () => {
+		const administrator = await getTestPool();
+		const database = `p16_${randomUUID().replaceAll('-', '')}`;
+		const url = new URL(process.env.DATABASE_URL!);
+		if (url.protocol === 'socket:') {
+			url.searchParams.set('db', database);
+		} else {
+			url.pathname = `/${database}`;
+			url.searchParams.delete('database');
+		}
+		await administrator.query(
+			`CREATE DATABASE "${database}" TEMPLATE template0`,
+		);
+		const fixture = new Pool({ connectionString: url.toString() });
+		onTestFinished(async () => {
+			await fixture.end();
+			await administrator.query(`DROP DATABASE "${database}"`);
+		});
+		expect(
+			(await fixture.query('SELECT current_database() AS database')).rows,
+		).toEqual([{ database }]);
+		const target = 'p16_application';
+		await fixture.query(
+			'CREATE SCHEMA p16_application; CREATE EXTENSION pg_trgm WITH SCHEMA public;',
+		);
+		const inventory = () =>
+			fixture.query(`
+					SELECT current_database() AS database, e.extname, n.nspname AS namespace
+					FROM pg_catalog.pg_extension e
+					JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
+					WHERE e.extname <> 'plpgsql'
+				`);
+		const installed = [{ database, extname: 'pg_trgm', namespace: 'public' }];
+		expect((await inventory()).rows).toEqual(installed);
+		const scopedAdapter = createPgAdapter(fixture);
+		const physical = (model: ModelIR) =>
+			createPgPhysicalModel({ mode: 'physical', model, schema: target });
+		const observed = physical(
+			await scopedAdapter.introspect({ schema: target }),
+		);
+		const declaration = (extensions: string[]) =>
+			physical(new ModelIRImpl(new Map(), new Map(), undefined, extensions));
+		const compare = async (
+			desired: PgPhysicalModel,
+			options?: CompareSchemataOptions,
+		) => [
+			comparePhysicalSchemata(desired, observed, options),
+			await comparePhysicalDatabase(scopedAdapter, desired, options),
+		];
+
+		const empty = declaration([]);
+		for (const diff of await compare(empty)) {
+			expect(diff).toMatchObject({ changes: [], hasDestructive: false });
+			expect(generatePhysicalMigrationSQL(diff)).toEqual([]);
+		}
+		for (const diff of await compare(empty, {
+			ignoreUnmanagedExtensions: false,
+		})) {
+			expect(diff).toMatchObject({
+				hasDestructive: true,
+				changes: [
+					{
+						kind: 'drop_extension',
+						destructive: true,
+						meta: { extension: 'pg_trgm' },
+					},
+				],
+			});
+			expect(generatePhysicalMigrationSQL(diff)).toEqual([
+				'DROP EXTENSION IF EXISTS "pg_trgm" CASCADE;',
+			]);
+		}
+		for (const diff of await compare(declaration(['hstore']))) {
+			expect(diff.changes).toEqual([
+				{
+					kind: 'create_extension',
+					table: '',
+					destructive: false,
+					details: 'Create extension "hstore"',
+					meta: { extension: 'hstore' },
+				},
+			]);
+			expect(diff.hasDestructive).toBe(false);
+			expect(generatePhysicalMigrationSQL(diff)).toEqual([
+				'CREATE EXTENSION IF NOT EXISTS "hstore";',
+			]);
+		}
+		for (const diff of await compare(declaration(['hstore']), {
+			ignoreUnmanagedExtensions: false,
+			dialectCapabilities: {
+				...POSTGRESQL_CAPABILITIES,
+				supportsDDLExtensions: false,
+			},
+		})) {
+			expect(diff.changes).toEqual([]);
+			expect(diff.hasDestructive).toBe(false);
+			expect(generatePhysicalMigrationSQL(diff)).toEqual([]);
+		}
+
+		const directory = await mkdtemp(join(process.cwd(), '.dbsp-p16-verify-'));
+		onTestFinished(() => rm(directory, { recursive: true, force: true }));
+		const schemaFile = join(directory, 'dbsp.schema.ts');
+		const verify = async (extensions: readonly string[]) => {
+			await writeFile(
+				schemaFile,
+				`import { schema } from '@dbsp/core';
+export default schema({}, undefined, undefined, { extensions: ${JSON.stringify(extensions)} });`,
+			);
+			return executeCli(directory, [
+				'verify',
+				'--db',
+				url.toString(),
+				'--schema-name',
+				target,
+				'--json',
+			]);
+		};
+		const matching = await verify([]);
+		expect(matching.status, matching.stderr).toBe(0);
+		expect(JSON.parse(matching.stdout)).toMatchObject({
+			valid: true,
+			issues: [],
+			hasDestructive: false,
+		});
+		const missing = await verify(['hstore']);
+		expect(missing.status, missing.stderr).toBe(1);
+		expect(JSON.parse(missing.stdout)).toMatchObject({
+			valid: false,
+			issues: [
+				{
+					severity: 'error',
+					type: 'missing_extension',
+					table: '',
+					message: 'Create extension "hstore"',
+				},
+			],
+			hasDestructive: false,
+		});
+		expect((await inventory()).rows).toEqual(installed);
 	});
 
 	it('converges non-default GIN/GiST opclasses and INCLUDE columns', async () => {

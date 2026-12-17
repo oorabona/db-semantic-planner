@@ -216,14 +216,11 @@ export interface CompareSchemataOptions {
 	/** Dialect capabilities — comparisons for unsupported features will be skipped */
 	readonly dialectCapabilities?: DialectCapabilities;
 	/**
-	 * When `true`, extensions present in the live DB but absent from the model
-	 * schema are silently ignored — no `drop_extension` change is emitted for them.
-	 * Only extensions explicitly declared in the model are managed (created if missing).
-	 *
-	 * Use this when the database image pre-installs extensions that the application
-	 * schema does not own (e.g. pgvector, pg_search bundled in a custom Postgres image).
-	 * Default: `false` (full-sync behaviour — unmanaged DB extensions produce a
-	 * `drop_extension` entry).
+	 * When extension comparison is enabled, defaults to `true` and preserves
+	 * installed extensions absent from the model. Pass `false` to emit destructive
+	 * `drop_extension` changes for those extensions. Missing declared extensions
+	 * still produce `create_extension` changes. PostgreSQL introspection and
+	 * physical models exclude the implicit `plpgsql` extension.
 	 */
 	readonly ignoreUnmanagedExtensions?: boolean;
 	/**
@@ -315,7 +312,7 @@ export class PgNamedForeignKeyPlanRefusal extends Error {
  * @param schema - The desired schema (from definition)
  * @param db - The current database state (from introspection)
  * @param options - Optional comparison settings (e.g. dbCasing)
- * @returns SchemaDiff with all changes needed to bring DB in sync with schema
+ * @returns SchemaDiff for the objects managed by the comparison policy
  */
 export function compareSchemata(
 	schema: ModelIR,
@@ -406,7 +403,7 @@ export function compareSchemata(
 	// 0a. Compare extensions (schema-level)
 	if (sup(caps?.supportsDDLExtensions)) {
 		compareExtensions(schema, db, changes, {
-			ignoreUnmanaged: options?.ignoreUnmanagedExtensions ?? false,
+			ignoreUnmanaged: options?.ignoreUnmanagedExtensions ?? true,
 		});
 	}
 
@@ -2430,7 +2427,7 @@ function compareExtensions(
 	schema: ModelIR,
 	db: ModelIR,
 	changes: SchemaChange[],
-	opts: { ignoreUnmanaged: boolean } = { ignoreUnmanaged: false },
+	opts: { ignoreUnmanaged: boolean },
 ): void {
 	const schemaExts = new Set(schema.extensions ?? []);
 	const dbExts = new Set(db.extensions ?? []);
