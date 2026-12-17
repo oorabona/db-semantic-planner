@@ -85,7 +85,7 @@ describe('mutation logical metadata with physical identifiers', () => {
 						? 'SET event_range = $1'
 						: name === 'batch scalar set'
 							? 'event_range = $2'
-							: 'CAST($1 AS uuid[])';
+							: 'CAST($1 AS pg_catalog.uuid[])';
 			expect(sql, name).toContain(fragment);
 		}
 	});

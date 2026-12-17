@@ -349,9 +349,9 @@ describe('insert returning matchInput', () => {
 			.returning(['id', 'k'])
 			.dump();
 		expect(ordinary.sql).toBe(
-			'INSERT INTO t (k, n) SELECT unnest(CAST($1 AS text[])) AS k, unnest(CAST($2 AS int4[])) AS n ' +
-				"WHERE CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS value, pg_catalog.generate_subscripts(CAST($2 AS int4[]), 1) AS position) AS bound_cells WHERE pg_catalog.get_bit('xFFFFFFFFFFFFFFF'::pg_catalog.varbit, position OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL)) THEN true " +
-				"ELSE CAST(pg_catalog.concat('insert into t: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($2 AS int4[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END " +
+			'INSERT INTO t (k, n) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.text[])) AS k, pg_catalog.unnest(CAST($2 AS pg_catalog.int4[])) AS n ' +
+				"WHERE CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT pg_catalog.unnest(CAST($2 AS pg_catalog.int4[])) AS value, pg_catalog.generate_subscripts(CAST($2 AS pg_catalog.int4[]), 1) AS position) AS bound_cells WHERE pg_catalog.get_bit('xFFFFFFFFFFFFFFF'::pg_catalog.varbit, position OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL)) THEN true " +
+				"ELSE CAST(pg_catalog.concat('insert into t: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($2 AS pg_catalog.int4[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END " +
 				'RETURNING t.id AS id, t.k AS k',
 		);
 	});
@@ -1828,10 +1828,10 @@ describe('batch INSERT/UPSERT strategy for cells unnest cannot carry (#1096)', (
 			);
 		}
 		expect(upsert('"Box"')).toBe(
-			`INSERT INTO t (id, b) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS "Box"[])) AS b${tail}`,
+			`INSERT INTO t (id, b) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS "Box"[])) AS b${tail}`,
 		);
 		expect(upsert('app.box')).toBe(
-			`INSERT INTO t (id, b) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS app.box[])) AS b${tail}`,
+			`INSERT INTO t (id, b) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS app.box[])) AS b${tail}`,
 		);
 		const doUpdateOnly = adapterFor({
 			b: { type: 'text', dbType: 'box' },
@@ -1844,7 +1844,7 @@ describe('batch INSERT/UPSERT strategy for cells unnest cannot carry (#1096)', (
 			action: { type: 'doUpdate', set: { b: '(1,1),(0,0)' } },
 		});
 		expect(doUpdateOnly.sql).toBe(
-			'INSERT INTO t (id, w) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS text[])) AS w ON CONFLICT (id) DO UPDATE SET b = $3',
+			'INSERT INTO t (id, w) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS w ON CONFLICT (id) DO UPDATE SET b = $3',
 		);
 	});
 
@@ -1876,7 +1876,7 @@ describe('batch INSERT/UPSERT strategy for cells unnest cannot carry (#1096)', (
 				values: rows(51, () => ({ w: 'x', n: 1 })),
 			}).sql,
 		).toBe(
-			'INSERT INTO t (id, w, n) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS text[])) AS w, unnest(CAST($3 AS int4[])) AS n',
+			'INSERT INTO t (id, w, n) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS w, pg_catalog.unnest(CAST($3 AS pg_catalog.int4[])) AS n',
 		);
 	});
 
@@ -1922,7 +1922,7 @@ describe('batch INSERT/UPSERT strategy for cells unnest cannot carry (#1096)', (
 						options,
 					).sql,
 				).toBe(
-					'INSERT INTO t (id, v) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS bytea[])) AS v',
+					'INSERT INTO t (id, v) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS bytea[])) AS v',
 				);
 				expect(
 					adapter.compileUpsert(
@@ -1936,7 +1936,7 @@ describe('batch INSERT/UPSERT strategy for cells unnest cannot carry (#1096)', (
 						options,
 					).sql,
 				).toBe(
-					'INSERT INTO t (id, v) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS bytea[])) AS v ON CONFLICT (id) DO NOTHING',
+					'INSERT INTO t (id, v) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS bytea[])) AS v ON CONFLICT (id) DO NOTHING',
 				);
 			}
 		}
@@ -2398,7 +2398,7 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 				.doUpdate({ jb: param([1, 2]) })
 				.dump({ batchThreshold: 0 }),
 		).toMatchObject({
-			sql: 'INSERT INTO d (k) SELECT unnest(CAST($1 AS int4[])) AS k ON CONFLICT (k) DO UPDATE SET jb = $2',
+			sql: 'INSERT INTO d (k) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS k ON CONFLICT (k) DO UPDATE SET jb = $2',
 			parameters: [[1, 2], '[1,2]'],
 		});
 	});

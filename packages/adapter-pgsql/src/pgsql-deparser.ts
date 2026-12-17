@@ -394,8 +394,19 @@ function deparseAConst(node: A_Const): string {
 // ParamRef
 // ---------------------------------------------------------------------------
 
-function deparseParamRef(node: ParamRef): string {
-	return `$${node.number}`;
+const arrayInputSite = Symbol('arrayInputSite');
+
+/** Mark an argument in a temporary rendering used to locate its SQL span. */
+export function traceArrayInputSite(parameter: ParamRef, site: number): Node {
+	const traced = { ...parameter, [arrayInputSite]: site };
+	return { ParamRef: traced };
+}
+
+function deparseParamRef(
+	node: ParamRef & { readonly [arrayInputSite]?: number },
+): string {
+	const site = node[arrayInputSite];
+	return site === undefined ? `$${node.number}` : `\0${site}\0`;
 }
 
 // ---------------------------------------------------------------------------

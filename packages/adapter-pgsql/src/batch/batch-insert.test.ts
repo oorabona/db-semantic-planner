@@ -393,8 +393,7 @@ describe('type casting in unnest SQL', () => {
 		};
 
 		const result = adapter.compileInsert(intent as any);
-		// symbol_id is integer: deparser outputs CAST($1 AS int4[])
-		expect(result.sql).toMatch(/CAST\(\$1 AS int4\[\]\)/);
+		expect(result.sql).toMatch(/CAST\(\$1 AS pg_catalog\.int4\[\]\)/);
 	});
 
 	it('string column is cast to text[]', () => {
@@ -406,8 +405,7 @@ describe('type casting in unnest SQL', () => {
 		};
 
 		const result = adapter.compileInsert(intent as any);
-		// vector is string: deparser outputs CAST($2 AS text[])
-		expect(result.sql).toMatch(/CAST\(\$2 AS text\[\]\)/);
+		expect(result.sql).toMatch(/CAST\(\$2 AS pg_catalog\.text\[\]\)/);
 	});
 
 	it('boolean column is cast to bool[]', () => {
@@ -422,8 +420,7 @@ describe('type casting in unnest SQL', () => {
 		};
 
 		const result = adapter.compileInsert(intent as any);
-		// deparser outputs CAST($2 AS bool[])
-		expect(result.sql).toMatch(/CAST\(\$2 AS bool\[\]\)/);
+		expect(result.sql).toMatch(/CAST\(\$2 AS pg_catalog\.bool\[\]\)/);
 	});
 
 	it('float column is cast to float8[]', () => {

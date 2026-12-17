@@ -7,6 +7,7 @@ import {
 import type { FieldDef } from 'pg';
 import { truncateIdentifier } from './column-metadata.js';
 import { decodedJsonKind } from './json-array-cells.js';
+import { type ArrayInputSite, isArrayInputSite } from './native-array-input.js';
 
 export type ResultSlot = {
 	/** Identifier already emitted by the compiler, for compile-time inspection. */
@@ -146,12 +147,14 @@ function statementDigest(sql: string): string {
 
 export function encodeResultProjection(
 	sql: string,
-	projection: ResultProjection,
+	projection: ResultProjection | undefined,
+	arrayInput?: readonly ArrayInputSite[],
 ): string {
 	return JSON.stringify({
 		version: 1,
 		statement: statementDigest(sql),
 		projection,
+		arrayInput,
 	});
 }
 
@@ -248,9 +251,14 @@ function isProjection(value: unknown): value is ResultProjection {
 	);
 }
 
-export function resultProjectionFor(
+type StatementProjection = {
+	readonly projection?: ResultProjection;
+	readonly arrayInput?: readonly ArrayInputSite[];
+};
+
+export function statementProjectionFor(
 	query: CompiledQuery,
-): ResultProjection | undefined {
+): StatementProjection | undefined {
 	if (query.resultProjection === undefined) {
 		if (query.columnMetadata?.size || query.outputKeyMap?.size) {
 			throw new Error(
@@ -265,9 +273,13 @@ export function resultProjectionFor(
 			isRecord(parsed) &&
 			parsed.version === 1 &&
 			parsed.statement === statementDigest(query.sql) &&
-			isProjection(parsed.projection)
+			(parsed.projection !== undefined || parsed.arrayInput !== undefined) &&
+			(parsed.projection === undefined || isProjection(parsed.projection)) &&
+			(parsed.arrayInput === undefined ||
+				(Array.isArray(parsed.arrayInput) &&
+					parsed.arrayInput.every((site) => isArrayInputSite(site, query.sql))))
 		) {
-			return parsed.projection;
+			return parsed as StatementProjection;
 		}
 	} catch {
 		// Treat malformed or excessively nested records as invalid.
@@ -275,6 +287,18 @@ export function resultProjectionFor(
 	throw new Error(
 		'Invalid PostgreSQL result projection. Recompile the query before execution.',
 	);
+}
+
+export function resultProjectionFor(
+	query: CompiledQuery,
+): ResultProjection | undefined {
+	return statementProjectionFor(query)?.projection;
+}
+
+export function arrayInputSitesFor(
+	query: CompiledQuery,
+): readonly ArrayInputSite[] | undefined {
+	return statementProjectionFor(query)?.arrayInput;
 }
 
 export type BoundResultSlot = {

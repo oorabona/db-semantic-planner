@@ -615,7 +615,7 @@ describe('the left operand of @@@ (#1084)', () => {
 					.set({ matched: op('@@@', P.title, param('x')) })
 					.dump(),
 			[
-				'UPDATE posts SET title = t.title,matched = posts.title @@@ $3 FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS title) AS t WHERE posts.id = t.id',
+				'UPDATE posts SET title = t.title,matched = posts.title @@@ $3 FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS title) AS t WHERE posts.id OPERATOR(pg_catalog.=) t.id',
 				[[1], ['a'], 'x'],
 			],
 		],

@@ -427,7 +427,7 @@ describe('a relation-path ColumnRef in a mutation WHERE body (#991)', () => {
 					updates: [{ id: 1, name: 'archived' }],
 					where: typedWhere(),
 				} as never),
-			'UPDATE nodes SET name = t.name FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id, pg_catalog.unnest(CAST($3 AS text[])) AS name) AS t WHERE nodes.id = t.id AND EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 JOIN nodes AS parent ON nodes_exists_0.parent_id = parent.id WHERE nodes.id = nodes_exists_0.parent_id AND EXISTS (SELECT 1 FROM nodes AS nodes_exists_1 WHERE nodes.parent_id = nodes_exists_1.id AND nodes_exists_1.name = $1))',
+			'UPDATE nodes SET name = t.name FROM (SELECT pg_catalog.unnest(CAST($2 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($3 AS pg_catalog.text[])) AS name) AS t WHERE nodes.id OPERATOR(pg_catalog.=) t.id AND EXISTS (SELECT 1 FROM nodes AS nodes_exists_0 JOIN nodes AS parent ON nodes_exists_0.parent_id = parent.id WHERE nodes.id = nodes_exists_0.parent_id AND EXISTS (SELECT 1 FROM nodes AS nodes_exists_1 WHERE nodes.parent_id = nodes_exists_1.id AND nodes_exists_1.name = $1))',
 			['x', [1], ['archived']],
 		],
 		[
@@ -547,7 +547,7 @@ describe('typed relation refs in mutation guard bodies (#991)', () => {
 	// root (users_sq), as an unaliased FROM users would in SQL.
 	it('AC46 mutation-guard-subquery-root-wins', () => {
 		expect(batchSet(ambiguousBody())).toBe(
-			'UPDATE users SET name = t.name FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS name) AS t WHERE users.id = t.id AND EXISTS (SELECT 1 FROM users AS users_sq WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users_sq.id = posts_exists_0.user_id AND true))',
+			'UPDATE users SET name = t.name FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS name) AS t WHERE users.id OPERATOR(pg_catalog.=) t.id AND EXISTS (SELECT 1 FROM users AS users_sq WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users_sq.id = posts_exists_0.user_id AND true))',
 		);
 		expect(
 			compileMutationWhere(
@@ -563,7 +563,7 @@ describe('typed relation refs in mutation guard bodies (#991)', () => {
 
 	it('AC46 mutation-guard-unambiguous-body-kept', () => {
 		expect(batchSet(unambiguousBody())).toBe(
-			'UPDATE users SET name = t.name FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS name) AS t WHERE users.id = t.id AND EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.post_id AND true))',
+			'UPDATE users SET name = t.name FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS name) AS t WHERE users.id OPERATOR(pg_catalog.=) t.id AND EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_exists_0 WHERE posts_sq.id = comments_exists_0.post_id AND true))',
 		);
 		expect(
 			compileMutationWhere(
@@ -579,7 +579,7 @@ describe('typed relation refs in mutation guard bodies (#991)', () => {
 
 	it('AC46 mutation-guard-top-level-kept', () => {
 		expect(batchSet(topLevel())).toBe(
-			'UPDATE users SET name = t.name FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id, pg_catalog.unnest(CAST($3 AS text[])) AS name) AS t WHERE users.id = t.id AND EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.user_id AND posts_exists_0.published = $1)',
+			'UPDATE users SET name = t.name FROM (SELECT pg_catalog.unnest(CAST($2 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($3 AS pg_catalog.text[])) AS name) AS t WHERE users.id OPERATOR(pg_catalog.=) t.id AND EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.user_id AND posts_exists_0.published = $1)',
 		);
 		expect(
 			compileMutationWhere(
@@ -680,7 +680,7 @@ describe('#891 slice 5a: batchSet guards and insert/upsert-from WHERE resolve th
 		'AC1 batchset-quantifier-body: a quantifier inside a batchSet guard exists() body compiles (filtered: %s)',
 		(filtered) => {
 			expect(batchSet(guardOrm(filtered).orm, quantifierBody())).toMatchObject({
-				sql: `UPDATE users SET email = t.email FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS email) AS t WHERE users.id = t.id AND ${nestedExists}`,
+				sql: `UPDATE users SET email = t.email FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS email) AS t WHERE users.id OPERATOR(pg_catalog.=) t.id AND ${nestedExists}`,
 				parameters: [[1], ['x']],
 			});
 		},
@@ -716,7 +716,7 @@ describe('#891 slice 5a: batchSet guards and insert/upsert-from WHERE resolve th
 					),
 				),
 			).toMatchObject({
-				sql: `UPDATE users SET email = t.email FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id, pg_catalog.unnest(CAST($3 AS text[])) AS email) AS t WHERE users.id = t.id AND EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.title = $1${filter})`,
+				sql: `UPDATE users SET email = t.email FROM (SELECT pg_catalog.unnest(CAST($2 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($3 AS pg_catalog.text[])) AS email) AS t WHERE users.id OPERATOR(pg_catalog.=) t.id AND EXISTS (SELECT 1 FROM posts AS posts_sq WHERE posts_sq.title = $1${filter})`,
 				parameters: ['t', [1], ['x']],
 			});
 		}
@@ -963,7 +963,7 @@ upsert into archivedPosts on id from subset where title = 'x'`.dump(),
 				.where(exists('writings'))
 				.dump(),
 		).toMatchObject({
-			sql: 'UPDATE tenant.users SET email = t.email FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS email) AS t WHERE users.id = t.id AND EXISTS (SELECT 1 FROM tenant.posts AS posts_exists_0 WHERE users.id = posts_exists_0.user_id)',
+			sql: 'UPDATE tenant.users SET email = t.email FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS email) AS t WHERE users.id OPERATOR(pg_catalog.=) t.id AND EXISTS (SELECT 1 FROM tenant.posts AS posts_exists_0 WHERE users.id = posts_exists_0.user_id)',
 			parameters: [[1], ['x']],
 		});
 	});
@@ -987,7 +987,7 @@ upsert into archivedPosts on id from subset where title = 'x'`.dump(),
 				.where(eq('displayName', 'a'))
 				.dump(),
 		).toMatchObject({
-			sql: 'UPDATE user_accounts SET display_name = t.display_name FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id, pg_catalog.unnest(CAST($3 AS text[])) AS display_name) AS t WHERE user_accounts.id = t.id AND user_accounts.display_name = $1',
+			sql: 'UPDATE user_accounts SET display_name = t.display_name FROM (SELECT pg_catalog.unnest(CAST($2 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($3 AS pg_catalog.text[])) AS display_name) AS t WHERE user_accounts.id OPERATOR(pg_catalog.=) t.id AND user_accounts.display_name = $1',
 			parameters: ['a', [1], ['x']],
 		});
 	});

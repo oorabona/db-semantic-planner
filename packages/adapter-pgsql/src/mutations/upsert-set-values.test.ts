@@ -105,7 +105,7 @@ describe('#914 independent INSERT and conflict SET values', () => {
 				},
 				{ batchThreshold: 1 },
 			),
-			'INSERT INTO t (id, n) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS text[])) AS n ON CONFLICT (id) DO UPDATE SET n = $3',
+			'INSERT INTO t (id, n) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS n ON CONFLICT (id) DO UPDATE SET n = $3',
 			[[1, 2], ['a', 'c'], 'b'],
 		);
 	});

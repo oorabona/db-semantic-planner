@@ -40,11 +40,13 @@ function setNullBit(mask: Buffer, index: number): void {
 	mask[byte] = mask[byte]! | (0x80 >> (index % 8));
 }
 
-type NullPositions =
+export type NullPositions =
 	| { coordinates: number[][] }
 	| { bitmap: string; rank: number };
 
-function nullPositions(values: readonly unknown[]): NullPositions | undefined {
+export function nullPositions(
+	values: readonly unknown[],
+): NullPositions | undefined {
 	const shape: number[] = [];
 	const coordinates: number[][] = [];
 	let ordinal = 0;
@@ -252,6 +254,31 @@ function guardArray(
 			defresult: binaryExpr(['pg_catalog', '='], failure, integerNode(0)),
 		},
 	};
+}
+
+/** Validate an already typed array argument at its original evaluation point. */
+export function guardDescribedArrayArgument(
+	parameter: number,
+	positions: NullPositions,
+	name: string,
+): string {
+	const array: Node = { ParamRef: { number: parameter } };
+	const corrupted =
+		'bitmap' in positions
+			? corruptedBitmapCell(array, positions.bitmap, positions.rank)
+			: positions.coordinates.length === 1
+				? corruptedSubscript(array, positions.coordinates[0]!)
+				: corruptedSparseCell(array, positions.coordinates);
+	// A scalar subquery checks the bind on first use and reuses the result.
+	// Keep the diagnostic's cast behind materialization so that planning a
+	// constant, corrupt bind cannot fail an unused CASE branch or LIMIT 0.
+	const check = deparse(corrupted);
+	const message = deparse(
+		stringConstNode(
+			`${name}: SQL NULL cells were bound as text; array_nulls must be on`,
+		),
+	);
+	return `CASE WHEN NOT (SELECT ${check}) THEN $${parameter} WHEN (WITH dbsp_array_error AS MATERIALIZED (SELECT ${message}::pg_catalog.text AS message) SELECT CAST(message AS pg_catalog.int8) FROM dbsp_array_error) OPERATOR(pg_catalog.=) 0 THEN $${parameter} ELSE NULL END`;
 }
 
 export function guardColumnArrayNulls(

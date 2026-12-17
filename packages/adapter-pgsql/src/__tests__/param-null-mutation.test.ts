@@ -78,7 +78,7 @@ describe('explicit null mutation parameters (#891)', () => {
 		expect(Object.is(values.parameters[1], marker)).toBe(false);
 		const unnest = orm.insert('t').values(rows).dump({ batchThreshold: 0 });
 		expect(unnest.sql).toBe(
-			'INSERT INTO t (id, j) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS jsonb[])) AS j',
+			'INSERT INTO t (id, j) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.jsonb[])) AS j',
 		);
 		expect(unnest.parameters).toEqual([
 			[1, 2],

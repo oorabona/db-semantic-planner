@@ -147,16 +147,32 @@ export function capturedGuardArray(value: unknown[]): unknown[] {
 	return copy;
 }
 
+/** Snapshot native cells for a guarded bind. The driver visits array cells before object serializers. */
+export function captureNativeArrayParameter(value: unknown[]): unknown[] {
+	return captureParameter(
+		value,
+		new WeakMap(),
+		false,
+		false,
+		true,
+	) as unknown[];
+}
+
 /** Capture one parameter without changing node-postgres custom conversion. */
 export function captureParameter(
 	value: unknown,
 	seen: WeakMap<object, unknown>,
 	consumeGuardObservations = true,
 	deferJsonSerializer = false,
+	nativeArrays = false,
 ): unknown {
 	if (value === null || typeof value !== 'object') return value;
 	if (isNqlBindingRef(value)) return value;
-	if (hasCustomPostgresSerializer(value)) return value;
+	if (
+		!(nativeArrays && Array.isArray(value)) &&
+		hasCustomPostgresSerializer(value)
+	)
+		return value;
 	if (consumeGuardObservations && Array.isArray(value)) {
 		const observations = guardedArrays.get(value);
 		if (observations?.length) {
@@ -213,6 +229,7 @@ export function captureParameter(
 					seen,
 					consumeGuardObservations,
 					deferJsonSerializer,
+					nativeArrays,
 				);
 		}
 		return copy;

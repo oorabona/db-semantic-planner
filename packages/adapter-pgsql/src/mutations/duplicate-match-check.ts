@@ -25,9 +25,6 @@ import {
 	binaryExpr,
 	booleanConstNode,
 	coalesceExpr,
-	countStar,
-	eqExpr,
-	gtExpr,
 	integerNode,
 	joinExpr,
 	selectStmt,
@@ -36,6 +33,7 @@ import {
 	sqlRangeVar,
 	sqlResTarget,
 	stringConstNode,
+	stringNode,
 	typeCast,
 } from '../ast-helpers.js';
 import { queryLocal, type SqlIdentifier } from '../sql-identifier.js';
@@ -54,6 +52,7 @@ export interface DuplicateMatchCheckParts {
 	readonly matchKeys: readonly {
 		readonly column: SqlIdentifier;
 		readonly parameter: Node;
+		readonly operator?: string | readonly string[];
 	}[];
 	/** The logical table name, for the raised text. */
 	readonly logicalTable: string;
@@ -63,6 +62,15 @@ const CHECK_ROWS = queryLocal('r');
 const CHECK_BATCH = queryLocal('s');
 const CHECK_COUNTED = queryLocal('d');
 const ROW_NUMBER = queryLocal('dbsp_rn');
+
+function catalogCount(): Node {
+	return {
+		FuncCall: {
+			funcname: [stringNode('pg_catalog'), stringNode('count')],
+			agg_star: true,
+		},
+	};
+}
 
 function cteName(parts: DuplicateMatchCheckParts): SqlIdentifier {
 	let name = 'dbsp_batch';
@@ -187,7 +195,7 @@ export function wrapWithDuplicateMatchCheck(
 			sqlResTarget(
 				{
 					FuncCall: {
-						funcname: [{ String: { sval: 'row_number' } }],
+						funcname: [stringNode('pg_catalog'), stringNode('row_number')],
 						over: {},
 					},
 				} as unknown as Node,
@@ -204,7 +212,8 @@ export function wrapWithDuplicateMatchCheck(
 		})),
 	);
 	const keyMatches = keys.map((key) =>
-		eqExpr(
+		binaryExpr(
+			key.operator ?? '=',
 			sqlColumnRef(key.name, CHECK_ROWS),
 			sqlColumnRef(key.column, CHECK_BATCH),
 		),
@@ -222,26 +231,26 @@ export function wrapWithDuplicateMatchCheck(
 			),
 		],
 		groupBy: [sqlColumnRef(ROW_NUMBER, CHECK_ROWS)],
-		having: gtExpr(countStar(), integerNode(1)),
+		having: binaryExpr(['pg_catalog', '>'], catalogCount(), integerNode(1)),
 	});
 	// A constant text would fail when the statement is parsed: the text depends
 	// on the count, so the cast fails only when the check finds a row.
 	const raised = typeCast(
 		binaryExpr(
-			'||',
+			['pg_catalog', '||'],
 			binaryExpr(
-				'||',
+				['pg_catalog', '||'],
 				stringConstNode(`batchSet on ${parts.logicalTable}: `),
-				countStar(),
+				catalogCount(),
 			),
 			stringConstNode(' updated rows match more than one batch row'),
 		),
-		'int4',
+		'pg_catalog.int4',
 	);
 	const check = selectStmt({
 		targetList: [sqlResTarget(raised)],
 		from: [aliasRange(rowsMatchedTwice, CHECK_COUNTED)],
-		having: gtExpr(countStar(), integerNode(0)),
+		having: binaryExpr(['pg_catalog', '>'], catalogCount(), integerNode(0)),
 	});
 
 	const checked = selectStmt({

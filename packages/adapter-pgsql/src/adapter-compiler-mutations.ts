@@ -95,6 +95,8 @@ import {
 	arrayAssignmentBaseType,
 	batchTransportType,
 	canonicalDbTypeParts,
+	catalogTypeFromDeclaration,
+	columnArrayTransport,
 	dbTypeCastTarget,
 	nonCommaDelimiterType,
 	quoteTypeIdentifier,
@@ -576,43 +578,12 @@ function mutationContext(
 	} as CompilerContext;
 }
 
-const catalogArrayBaseNames = new Map([
-	['integer', 'int4'],
-	['bigint', 'int8'],
-	['smallint', 'int2'],
-	['boolean', 'bool'],
-	['double precision', 'float8'],
-	['real', 'float4'],
-	['char', 'bpchar'],
-]);
-
 function catalogArrayCastType(type: string): string | undefined {
 	const parts = canonicalDbTypeParts(type, 'cast');
 	if (!parts.isArray) return undefined;
-	const base = catalogArrayBaseNames.get(parts.base) ?? parts.base;
+	const base = catalogTypeFromDeclaration(type);
 	const name = `_${base}`;
 	return hasCatalogArrayTypeName(name) ? `pg_catalog.${name}` : undefined;
-}
-
-function catalogTypeFromDeclaration(declaration: string): string {
-	const { base } = canonicalDbTypeParts(declaration, 'cast');
-	return catalogArrayBaseNames.get(base) ?? base;
-}
-
-function mutationArrayBase(declaration: string, fromDsl: boolean): string {
-	const serialType = serialTransportType(declaration);
-	if (serialType !== undefined) return serialType;
-	const bounded = batchTransportType(declaration);
-	const split = splitDbType(bounded);
-	if (fromDsl && bounded === declaration)
-		return catalogTypeFromDeclaration(bounded);
-	if (
-		!split.schemaQualified &&
-		split.base.toLowerCase() === 'float' &&
-		split.modifier !== undefined
-	)
-		return catalogTypeFromDeclaration(bounded);
-	return split.base;
 }
 
 /**
@@ -677,14 +648,10 @@ function getColumnTypes(
 			// Mutation compiler columns are physical identifiers. Keep the cast map
 			// in that same SQL namespace after looking up the logical model column.
 			const physicalName = declaredMutationColumn(deps, tableName, col);
-			const arrayBase = unnestedColumns.has(col)
-				? mutationArrayBase(
-						validateDbType(
-							renderColumnDbType(columnIR, targetSchema, {
-								qualifyTargetPublic: true,
-							}),
-						),
-						!authored,
+			const columnArray = unnestedColumns.has(col)
+				? columnArrayTransport(
+						authored ? renderedType : renderColumnDbType(columnIR),
+						columnIR,
 					)
 				: undefined;
 			const unprovenArrayType =
@@ -711,7 +678,7 @@ function getColumnTypes(
 						},
 					}),
 				...(columnIR.type === 'json' && !authored && { implicitJson: true }),
-				...(arrayBase !== undefined && { arrayBase }),
+				...columnArray,
 			};
 		}
 	}

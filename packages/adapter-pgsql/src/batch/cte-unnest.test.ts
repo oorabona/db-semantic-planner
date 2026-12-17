@@ -844,7 +844,7 @@ describe('Gap 1: batchSet().where() guard propagation', () => {
 			.dump();
 
 		// The unnest WHERE match is always present
-		expect(result.sql).toContain('calls.id = t.id');
+		expect(result.sql).toContain('calls.id OPERATOR(pg_catalog.=) t.id');
 		// The .where() guard must appear joined with AND
 		expect(result.sql).toContain('AND');
 		// Guard param $1 is bound first; unnest arrays follow as $2 and $3
@@ -866,7 +866,7 @@ describe('Gap 1: batchSet().where() guard propagation', () => {
 			.dump();
 
 		// Only the match condition — no AND guard
-		expect(result.sql).toContain('calls.id = t.id');
+		expect(result.sql).toContain('calls.id OPERATOR(pg_catalog.=) t.id');
 		expect(result.parameters).toHaveLength(2);
 		// No $3
 		expect(result.sql).not.toContain('$3');
