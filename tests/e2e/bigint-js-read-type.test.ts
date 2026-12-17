@@ -94,7 +94,9 @@ it('carries a joined composite type through a flat NQL binding (#1412)', async (
 		});
 		const read = orm.nql`users | select id, posts.pair as pairs | flat | bind p
 p | where pairs = ${'(1,hi)'} | select id`;
-		const { sql: compiledSql, params } = read.dump();
+		const dumped = read.dump();
+		if (!('params' in dumped)) throw new Error('Expected a read dump');
+		const { sql: compiledSql, params } = dumped;
 		expect({ sql: compiledSql, params }).toStrictEqual({
 			sql: 'WITH p AS (SELECT users.id, posts.pair AS pairs FROM users LEFT JOIN posts AS posts ON users.id = posts."authorId") SELECT p.id FROM p WHERE p.pairs = CAST($1 AS pg_temp.probe_pair)',
 			params: ['(1,hi)'],

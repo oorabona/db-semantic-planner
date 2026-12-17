@@ -106,17 +106,24 @@ it('keeps the issuing composite type through an NQL binding (#1441)', async () =
 			.as(issuer.select('pm_pair_source').columns(['pair']))
 			.query((db) => db.select('pm_bound'))
 			.dump();
-		const body = intent.ctes[0].query;
-		const query = consumer
+		const firstCte = intent.ctes[0];
+		if (firstCte?.kind !== 'simpleCte')
+			throw new Error('Expected a simple source CTE');
+		const body = firstCte.query;
+		const queryBuilder = consumer
 			.select('pm_widgets')
 			.columns(['id'])
 			.where(
 				rawExists(
-					consumer.select('pm_bound').where(eq('pair', param('(7,1.4)'))),
+					consumer
+						.select('pm_bound' as never)
+						.where(eq('pair', param('(7,1.4)'))),
 				),
 			)
-			.orderBy('id')
-			.buildIntent();
+			.orderBy('id');
+		const query = (
+			queryBuilder as unknown as { buildIntent(): QueryIntent }
+		).buildIntent();
 		for (const withSchema of [false, true]) {
 			const bundle = {
 				bindings: new Map([['pm_bound', body]]),
