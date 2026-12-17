@@ -764,34 +764,26 @@ describe('[M3] text output: labels use result.query (not queries array index)', 
 	});
 
 	it('explains why db.success fails for a compiled-only statement', async () => {
+		const { parseAssertionFile } = await vi.importActual('@dbsp/core');
+		const { runAssertions } = await vi.importActual('./assertion-runner.js');
+		mockParseAssertionFile.mockReturnValueOnce(
+			parseAssertionFile('--- query: 0\ndb.success: true\n'),
+		);
+		mockRunAssertions.mockImplementationOnce(runAssertions);
+		let listener: ((event: unknown) => void) | undefined;
+		mockEngineInstance.on.mockImplementation((handler) => {
+			listener = handler;
+			return vi.fn();
+		});
+		mockEngineInstance.submit.mockImplementation(async () => {
+			listener?.({
+				type: 'query-result',
+				result: { sql: 'SELECT users.id FROM users', params: [] },
+			});
+		});
 		const exit = vi.spyOn(process, 'exit').mockImplementation(() => {
 			throw new Error('PROCESS_EXIT');
 		});
-		mockParseAssertionFile.mockReturnValueOnce({ blocks: [], errors: [] });
-		mockRunAssertions.mockReturnValueOnce({
-			total: 1,
-			passed: 0,
-			failed: 1,
-			skipped: 0,
-			results: [
-				{
-					queryIndex: 0,
-					query: 'users | select id',
-					passed: false,
-					assertions: [
-						{
-							type: 'db.success',
-							expected: true,
-							actual: undefined,
-							passed: false,
-							message: 'Database assertions require execution.',
-						},
-					],
-				},
-			],
-		});
-		mockEngineInstance.on.mockReturnValue(vi.fn());
-		mockEngineInstance.submit.mockResolvedValue(undefined);
 		try {
 			await expect(
 				runBatchMode(
@@ -803,8 +795,10 @@ describe('[M3] text output: labels use result.query (not queries array index)', 
 				),
 			).rejects.toThrow('PROCESS_EXIT');
 			expect(exit).toHaveBeenCalledWith(1);
-			expect(consoleLogSpy).toHaveBeenCalledWith(
-				'    Database assertions require execution.',
+			expect(
+				consoleLogSpy.mock.calls.map(([line]) => line).join('\n'),
+			).toContain(
+				'  ✗ db.success\n\n    Expected: true\n    Database assertions require execution.',
 			);
 		} finally {
 			exit.mockRestore();

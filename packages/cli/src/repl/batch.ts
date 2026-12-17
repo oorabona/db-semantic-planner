@@ -447,6 +447,13 @@ export async function runBatchMode(options: BatchModeOptions): Promise<void> {
 		hasFailedQueries ||
 		(assertionSummary !== undefined && assertionSummary.failed > 0);
 	if (failed) {
+		// A forced exit can discard reports queued on piped output streams.
+		await Promise.all(
+			[process.stdout, process.stderr].map(
+				(stream) =>
+					new Promise<void>((resolve) => stream.write('', () => resolve())),
+			),
+		);
 		process.exit(1);
 	}
 }

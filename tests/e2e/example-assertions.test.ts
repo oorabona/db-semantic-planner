@@ -9,6 +9,7 @@
  * The .dbsp files handle schema setup via dot commands (.use, .import, etc.).
  */
 
+import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
 	mkdirSync,
@@ -242,7 +243,11 @@ describe('Database execution assertions in a connected batch', () => {
 				'success: true\ndb.success: true',
 			],
 			['users | select id', 'db.success: true'],
-			[`!SELECT missing FROM ${schemaName}.users`, 'db.success: false'],
+			[
+				`!SELECT missing FROM ${schemaName}.users`,
+				'db.success: false\ndb.success: true',
+			],
+			['absent_model_table | select id', 'success: false\ndb.success: false'],
 		]);
 
 		expect.soft(assertions.map(({ type, passed }) => [type, passed])).toEqual([
@@ -252,9 +257,20 @@ describe('Database execution assertions in a connected batch', () => {
 			['db.success', false],
 			['success', true],
 			['success', true],
+			['success', false],
+			['success', true],
+			['db.success', false],
 		]);
+		expect(assertions[6]).toMatchObject({ actual: false, expected: true });
+		expect(assertions[8]).toMatchObject({
+			actual: undefined,
+			expected: false,
+			message: 'Database assertions require execution.',
+		});
 		expect(results[4]?.rows).toEqual([{ id: 10 }]);
 		expect(results[5]).toMatchObject({ success: true, dbSuccess: false });
+		expect(results[6]).toMatchObject({ success: false });
+		expect(results[6]).not.toHaveProperty('dbSuccess');
 		const pool = await getTestPool();
 		expect(
 			(await pool.query(`SELECT is_called FROM ${schemaName}.post_reads`)).rows,
@@ -263,6 +279,74 @@ describe('Database execution assertions in a connected batch', () => {
 			(await pool.query(`SELECT id FROM ${schemaName}.users`)).rows,
 		).toEqual([{ id: 10 }]);
 	});
+
+	it.each(['text', 'json'])(
+		'prints the full %s failure report to a pipe before exiting (#1405)',
+		(format) => {
+			const ids = Array.from({ length: 80_000 }, (_, i) => i + 1).join(',');
+			const input = fixtureFile(
+				'input.dbsp',
+				`.exec off\n!SELECT 1 WHERE 1 IN (${ids})\n`,
+			);
+			const assertions = fixtureFile(
+				'input.assert.dbsp',
+				'--- query: 1\ndb.success: true\n',
+			);
+			const child = spawnSync(
+				process.execPath,
+				[
+					'--import',
+					'tsx',
+					'packages/cli/src/index.ts',
+					'repl',
+					'--schema',
+					schemaPath,
+					'--input',
+					input,
+					'--assert',
+					assertions,
+					'--db',
+					databaseUrl,
+					'--format',
+					format,
+				],
+				{
+					cwd: ROOT_DIR,
+					encoding: 'utf8',
+					maxBuffer: 8 * 1024 * 1024,
+					timeout: 15_000,
+				},
+			);
+
+			if (child.error) throw child.error;
+			expect(child.status).toBe(1);
+			if (format === 'json') {
+				const report = JSON.parse(child.stdout);
+				expect(report.assertions).toMatchObject({
+					failed: 1,
+					results: [
+						{
+							assertions: [
+								{
+									type: 'db.success',
+									passed: false,
+									message: 'Database assertions require execution.',
+								},
+							],
+						},
+					],
+				});
+			} else {
+				expect(
+					child.stdout.includes(
+						'\n  ✗ db.success\n\n    Expected: true\n    Database assertions require execution.\n',
+					),
+				).toBe(true);
+				expect(child.stdout.includes('1 FAILED')).toBe(true);
+			}
+		},
+		20_000,
+	);
 
 	it('records database outcomes for .import (#1405)', async () => {
 		const input = fixtureFile(
@@ -310,9 +394,20 @@ describe('Database execution assertions in a connected batch', () => {
 			{ length: 100 },
 			(_, index) => `${100 + index},load-${index},chunk-${index}`,
 		);
+		const secondChunkTail = Array.from(
+			{ length: 99 },
+			(_, index) => `${300 + index},retry-${index},retry-${index}`,
+		);
 		const partial = fixtureFile(
 			'partial.csv',
-			['id,name,email', ...firstChunk, '10,duplicate,duplicate', ''].join('\n'),
+			[
+				'id,name,email',
+				...firstChunk,
+				'10,duplicate,duplicate',
+				...secondChunkTail,
+				'500,after,after',
+				'',
+			].join('\n'),
 		);
 		const empty = fixtureFile('empty.csv', 'id,name,email\n');
 		const directory = resolve(fixtureDir!, 'directory');
@@ -459,10 +554,13 @@ describe('Database execution assertions in a connected batch', () => {
 			`!INSERT INTO ${schemaName}.users (id,name,email) VALUES (41,'rolled back','discarded')`,
 			['.rollback', 'db.success: true'],
 			`!INSERT INTO ${schemaName}.users (id,name,email) VALUES (43,'later','saved')`,
+			['.rollback', 'db.success: false'],
 		]);
 
 		expect.soft(results[2]).toMatchObject({ success: true, dbSuccess: true });
-		expect(assertions.map(({ passed }) => passed)).toEqual([true]);
+		expect.soft(results[4]).toMatchObject({ success: false });
+		expect.soft(results[4]).not.toHaveProperty('dbSuccess');
+		expect(assertions.map(({ passed }) => passed)).toEqual([true, false]);
 		expect(
 			(
 				await (
