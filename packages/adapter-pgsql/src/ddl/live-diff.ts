@@ -63,6 +63,8 @@ import {
 export interface ComparePgDatabaseSchemaOptions
 	extends CompareSchemataOptions,
 		SchemaScopeOptions {
+	/** Catalog schema to compare (default: 'public'). */
+	readonly schema?: string;
 	/** Include durable index authorship when planning managed execution. */
 	readonly respectIndexLedger?: boolean;
 	/**
@@ -1590,9 +1592,7 @@ function formatEnumName(enumDef: EnumIR): string {
 function toIntrospectionOptions(
 	options: ComparePgDatabaseSchemaOptions | undefined,
 ): IntrospectionOptions {
-	return {
-		...(options?.schema !== undefined ? { schema: options.schema } : {}),
-	};
+	return { schema: options?.schema ?? 'public' };
 }
 
 function supportsDDLCheckConstraints(

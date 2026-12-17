@@ -581,6 +581,24 @@ describe('assertNoRepeatedExpressionSurfaceDrift', () => {
 });
 
 describe('comparePgDatabaseSchema', () => {
+	it('keeps the public comparison target when the adapter has another default', async () => {
+		const desired = makeModel([makeTable({ name: 'public_table' })]);
+		const tenant = makeModel([makeTable({ name: 'tenant_table' })]);
+		const introspect = vi.fn(async (options?: { schema?: string }) =>
+			options?.schema === 'public' ? desired : tenant,
+		);
+		const adapter = { introspect } as unknown as PgAdapter;
+
+		expect(
+			(
+				await comparePgDatabaseSchema(adapter, desired, {
+					canonicalizeExpressions: false,
+				})
+			).changes,
+		).toEqual([]);
+		expect(introspect).toHaveBeenCalledWith({ schema: 'public' });
+	});
+
 	it('refuses a live comparison whose examined foreign keys lack catalogue facts', async () => {
 		const parent = makeTable({ name: 'parent' });
 		const kept = {

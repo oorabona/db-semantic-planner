@@ -19,6 +19,7 @@
  */
 
 import { describe, expect, it, vi } from 'vitest';
+import { catalogFixturePool } from './__tests__/introspection-catalog-fixture.js';
 import { introspect } from './introspection.js';
 
 // ---------------------------------------------------------------------------
@@ -43,8 +44,8 @@ function createMockPool(
 	policies: QueryResult<any> = { rows: [] },
 	formattedColumnTypes: QueryResult<any> = { rows: [] },
 ) {
-	return {
-		query: vi
+	return catalogFixturePool(
+		vi
 			.fn()
 			.mockResolvedValueOnce(columns) // columns
 			.mockResolvedValueOnce(pks) // PKs
@@ -61,7 +62,7 @@ function createMockPool(
 			.mockResolvedValueOnce(policies) // RLS policies
 			.mockResolvedValueOnce(formattedColumnTypes) // formatted column types
 			.mockResolvedValueOnce({ rows: [{ exists: false }] }), // logical identity side table
-	} as any;
+	) as any;
 }
 
 // ---------------------------------------------------------------------------
@@ -92,12 +93,12 @@ describe('introspection — column type mapping', () => {
 				},
 			],
 		};
-		const pool = {
-			query: vi.fn((sql: string) => {
+		const pool = catalogFixturePool(
+			vi.fn((sql: string) => {
 				if (sql.includes('information_schema.columns')) return columns;
 				return { rows: [] };
 			}),
-		} as any;
+		) as any;
 
 		const model = await introspect(pool);
 		expect(model.getTable('projects')?.columns).toEqual([

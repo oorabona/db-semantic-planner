@@ -31,7 +31,7 @@ import type {
 } from '@dbsp/types';
 import type { HierarchyIR, PartitionIR } from '@dbsp/types/internal';
 import { buildRelationKeyFields } from '@dbsp/types/internal';
-import type { Pool, QueryResult, QueryResultRow } from 'pg';
+import type { Pool, PoolClient, QueryResult, QueryResultRow } from 'pg';
 import { DEFAULT_PK_COLUMN } from './assert-field.js';
 import { stripNotValidSuffix } from './check-expression.js';
 import {
@@ -64,7 +64,7 @@ import {
 
 /** The minimum every schema-level operation needs: which schema. */
 export interface SchemaScopeOptions {
-	/** Schema name to operate on (default: 'public') */
+	/** Catalog schema name. The default depends on the operation. */
 	readonly schema?: string;
 }
 
@@ -74,6 +74,8 @@ export interface SchemaScopeOptions {
  * nowhere else.
  */
 export interface IntrospectionOptions extends SchemaScopeOptions {
+	/** Catalog schema name. Defaults to the adapter's configured schema, then the current schema. */
+	readonly schema?: string;
 	/** Tables to exclude (glob patterns: * matches any chars) */
 	readonly exclude?: readonly string[];
 	/** Tables to include (default: all). Applied before exclude. */
@@ -1758,22 +1760,103 @@ export async function introspect(
 		);
 	}
 
-	// A pool checks out its own connection per query, so there is no caller
-	// transaction to damage and nothing to protect. That is precisely why this
-	// entry point can take a pool and not a client.
 	return introspectWithExecutor(
-		{
-			dbspProtectedCatalogExecutor: true as const,
-			query: <T extends QueryResultRow = QueryResultRow>(
-				sql: string,
-				parameters?: readonly unknown[],
-			) =>
-				parameters === undefined
-					? pool.query<T>(sql)
-					: pool.query<T>(sql, [...parameters]),
-		},
+		ownedCatalogExecutor(pool),
 		options,
+		options?.schema,
+		pool,
 	);
+}
+
+function ownedCatalogExecutor(
+	source: Pool | PoolClient,
+	sequentialCatalogReads = false,
+): CatalogQueryExecutor {
+	return {
+		dbspProtectedCatalogExecutor: true,
+		query: <T extends QueryResultRow>(
+			sql: string,
+			parameters?: readonly unknown[],
+		) =>
+			parameters === undefined
+				? source.query<T>(sql)
+				: source.query<T>(sql, [...parameters]),
+		sequentialCatalogReads,
+	};
+}
+
+async function guardCatalogTransport<T>(
+	client: PoolClient,
+	read: () => Promise<T>,
+): Promise<T> {
+	// node-postgres rejects the pending query and also emits a transport error.
+	const onError = () => {};
+	client.on('error', onError);
+	try {
+		return await read();
+	} finally {
+		client.removeListener('error', onError);
+	}
+}
+
+interface PinnedCatalogRead {
+	readonly client: PoolClient;
+	inReadOnlyTransaction(
+		read: (executor: CatalogQueryExecutor) => Promise<IntrospectedModelIR>,
+	): Promise<IntrospectedModelIR>;
+}
+
+const pinnedCatalogReads = new WeakMap<
+	PoolClient,
+	Promise<IntrospectedModelIR>
+>();
+
+function readPinnedCatalog(
+	pinned: PinnedCatalogRead,
+	read: () => Promise<IntrospectedModelIR>,
+): Promise<IntrospectedModelIR> {
+	// A pinned client can run only one transaction at a time. Queue even
+	// explicitly scoped reads so none enters another introspection's transaction.
+	const previous = pinnedCatalogReads.get(pinned.client);
+	const pending = (
+		previous
+			? previous.then(read, async () => {
+					// Let a caller awaiting both reads observe the first rejection
+					// and close its pinned scope before we try another transaction.
+					await new Promise<void>((ready) => setImmediate(ready));
+					return read();
+				})
+			: read()
+	).finally(() => {
+		if (pinnedCatalogReads.get(pinned.client) === pending)
+			pinnedCatalogReads.delete(pinned.client);
+	});
+	pinnedCatalogReads.set(pinned.client, pending);
+	return pending;
+}
+
+async function readOwnedCurrentSchema(
+	pool: Pool,
+	read: (executor: CatalogQueryExecutor) => Promise<IntrospectedModelIR>,
+): Promise<IntrospectedModelIR> {
+	const client = await pool.connect();
+	return guardCatalogTransport(client, async () => {
+		let releaseError: Error | true | undefined;
+		try {
+			// A transaction-mode pooler can reassign even a checked-out client
+			// between autocommit statements.
+			await client.query('BEGIN READ ONLY');
+			const model = await read(ownedCatalogExecutor(client, true));
+			await client.query('ROLLBACK');
+			return model;
+		} catch (error) {
+			// Discard the checkout if the transaction or its cleanup failed.
+			releaseError = error instanceof Error ? error : true;
+			throw error;
+		} finally {
+			client.release(releaseError);
+		}
+	});
 }
 
 /**
@@ -1783,10 +1866,51 @@ export async function introspect(
  * thing the public entry point exists to prevent.
  */
 export async function introspectWithExecutor(
+	executor: CatalogQueryExecutor,
+	options: IntrospectionOptions | undefined,
+	schema: string | undefined,
+	ownedPool?: Pool,
+	pinned?: PinnedCatalogRead,
+): Promise<IntrospectedModelIR> {
+	if (schema === 'pg_temp') {
+		throw new Error(
+			'pg_temp is a PostgreSQL session alias. Pass the concrete catalog schema name on the owning connection.',
+		);
+	}
+	const read = async (target: CatalogQueryExecutor) => {
+		const selected =
+			schema ??
+			(
+				await target.query<{ schema: string | null }>(
+					'SELECT pg_catalog.current_schema() AS schema',
+				)
+			).rows[0]?.schema;
+		if (selected == null) {
+			throw new Error(
+				'PostgreSQL introspection has no current schema. Pass the schema option or configure the search path.',
+			);
+		}
+		return readIntrospectionCatalog(target, selected, options);
+	};
+	if (pinned) {
+		return readPinnedCatalog(pinned, () =>
+			schema === undefined
+				? guardCatalogTransport(pinned.client, () =>
+						pinned.inReadOnlyTransaction(read),
+					)
+				: read(executor),
+		);
+	}
+	return schema === undefined && ownedPool
+		? readOwnedCurrentSchema(ownedPool, read)
+		: read(executor);
+}
+
+async function readIntrospectionCatalog(
 	pool: CatalogQueryExecutor,
+	schema: string,
 	options?: IntrospectionOptions,
 ): Promise<IntrospectedModelIR> {
-	const schema = options?.schema ?? 'public';
 	const warnings: string[] = [];
 
 	const raw = await queryAllCatalogs(pool, schema);
