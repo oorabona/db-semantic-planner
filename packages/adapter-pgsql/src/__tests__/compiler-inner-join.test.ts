@@ -89,13 +89,13 @@ describe('join decision authority', () => {
 			.select('symbols')
 			.join('definitions', {
 				on: eq('id', exprRef('definitions.id')),
-				as: 'file',
+				as: 'other_file',
 			})
 			.include('file', { join: 'inner' })
 			.dump();
 
 		expect({ sql, params }).toEqual({
-			sql: 'SELECT symbols.*, file_1.id AS "file.id", file_1.path AS "file.path", file_1.id AS __dbsp_presence_file FROM symbols JOIN definitions AS file ON symbols.id = file.id JOIN files AS file_1 ON symbols.file_id = file_1.id',
+			sql: 'SELECT symbols.*, file.id AS "file.id", file.path AS "file.path", file.id AS __dbsp_presence_file FROM symbols JOIN definitions AS other_file ON symbols.id = other_file.id JOIN files AS file ON symbols.file_id = file.id',
 			params: [],
 		});
 	});
