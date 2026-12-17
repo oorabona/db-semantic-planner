@@ -2,6 +2,7 @@
  * Composed statements on a real database (ADR 0012): a set operation keeps
  * its grouping, and an orm.recursive depth guard cuts the walk where it says.
  */
+import { readFile } from 'node:fs/promises';
 import {
 	createPgAdapter,
 	createPgCompileOnlyAdapter,
@@ -591,17 +592,31 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 				]);
 				await expect(projected(true).all()).resolves.toEqual([]);
 
-				const result = await client.query(`
-					UPDATE one_ast_composition_e2e.p05_targets AS t SET score = 99
-					WHERE EXISTS (
-						SELECT 1 FROM LATERAL (
-							SELECT count(*) FROM one_ast_composition_e2e.p05_scores AS s
-							WHERE s.score = t.score AND s.visible = true
-							HAVING count(*) > 0
-						) AS counted
-					)
-					RETURNING t.id
+				const guide = await readFile(
+					new URL(
+						'../../packages/docs/guide/exists-vs-rawexists.md',
+						import.meta.url,
+					),
+					'utf8',
+				);
+				const migration = guide
+					.split(/^## /m)
+					.find((section) =>
+						/^Migrate a projected existence body\r?\n/.test(section),
+					);
+				const sql = migration?.match(/^```sql\r?\n([\s\S]+?)^```\r?$/m)?.[1];
+				if (!sql)
+					throw new Error(
+						'Missing correlated UPDATE in the EXISTS migration guide',
+					);
+				await client.query(`
+					CREATE TEMP TABLE targets ON COMMIT DROP AS
+					SELECT id, score FROM one_ast_composition_e2e.p05_targets;
+					CREATE TEMP TABLE scores ON COMMIT DROP AS
+					SELECT score, visible FROM one_ast_composition_e2e.p05_scores;
+					SET LOCAL search_path TO pg_temp;
 				`);
+				const result = await client.query<{ id: number }>(sql);
 				expect(result.rows.sort((a, b) => a.id - b.id)).toStrictEqual([
 					{ id: 1 },
 					{ id: 3 },
@@ -738,7 +753,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					const query = vi.spyOn(client, 'query');
 					const source = () => orm.select('p05_scores').where(or());
 					const diagnostic =
-						'An EXISTS or NOT EXISTS body cannot have an explicit projection. Remove it to test filtered source rows. To test rows produced by the projection, put it in a separate source and use a projection-free body to read it. Verify the matched rows before writing.';
+						'An EXISTS or NOT EXISTS body cannot have an explicit projection. Use a projection-free orm.select(...) or SubqueryExpression to test source rows with the same filters. To test rows produced by the projection, put it in a separate source and use a projection-free body to read it. Verify the matched rows before writing.';
 					const projections =
 						issue === '#1010'
 							? [

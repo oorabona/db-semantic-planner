@@ -170,6 +170,8 @@ const dump = (__rawExistsOrm as any)
 
 Remove the projection to test for source rows that satisfy the same filters. To test rows produced by the projection, put that projection in a separate source and query it with a projection-free body. Both choices apply to `EXISTS` and `NOT EXISTS`. Verify the matched rows before using either in an `UPDATE` or `DELETE`.
 
+Replace an old `rawExists(subquery('scores').select('id').where(filter))` with `rawExists(orm.select('scores').where(filter))`, using an ORM with the original default-filter policy. You can also pass a `SubqueryExpression` whose intent omits `select`.
+
 For example, suppose no visible row has a score of 20. The filtered source is empty, while `.count()` on that source produces one row with a count of zero. Testing the filtered source makes `EXISTS` false and `NOT EXISTS` true. Testing the count's output reverses both results.
 
 ```typescript
