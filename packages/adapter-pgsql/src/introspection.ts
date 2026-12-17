@@ -1740,7 +1740,7 @@ function buildSequenceMap(
  * So: hold a client, use `new PgAdapter(client, { borrowedClient: true })`
  * and call `.introspect()` on it.
  */
-export async function introspect(
+export function introspect(
 	pool: Pool,
 	options?: IntrospectionOptions,
 ): Promise<IntrospectedModelIR> {
@@ -1750,20 +1750,22 @@ export async function introspect(
 	// whatever transaction its owner had open — the exact class this adapter was
 	// rewritten to close. So refuse it at runtime too, and say what to do instead.
 	if (isCheckedOutClient(pool)) {
-		throw new Error(
-			'introspect() takes a pg.Pool, and was given a checked-out pg.PoolClient. ' +
-				'That client may be sitting inside a transaction that belongs to you, and a ' +
-				'catalog query that fails there would abort it. dbsp will not guess whose ' +
-				'transaction it is: declare it — ' +
-				'new PgAdapter(client, { borrowedClient: true }).introspect() — and the ' +
-				'declaration is what buys the savepoint protection.',
+		return Promise.reject(
+			new Error(
+				'introspect() takes a pg.Pool, and was given a checked-out pg.PoolClient. ' +
+					'That client may be sitting inside a transaction that belongs to you, and a ' +
+					'catalog query that fails there would abort it. dbsp will not guess whose ' +
+					'transaction it is: declare it — ' +
+					'new PgAdapter(client, { borrowedClient: true }).introspect() — and the ' +
+					'declaration is what buys the savepoint protection.',
+			),
 		);
 	}
 
 	return introspectWithExecutor(
 		ownedCatalogExecutor(pool),
 		options,
-		options?.schema,
+		options?.schema ?? undefined,
 		pool,
 	);
 }
@@ -1806,10 +1808,12 @@ interface PinnedCatalogRead {
 	): Promise<IntrospectedModelIR>;
 }
 
-const pinnedCatalogReads = new WeakMap<
-	PoolClient,
-	Promise<IntrospectedModelIR>
->();
+interface PinnedCatalogQueue {
+	tail: Promise<unknown>;
+	failure?: { readonly cause: unknown };
+}
+
+const pinnedCatalogReads = new WeakMap<PoolClient, PinnedCatalogQueue>();
 
 function readPinnedCatalog(
 	pinned: PinnedCatalogRead,
@@ -1818,20 +1822,36 @@ function readPinnedCatalog(
 	// A pinned client can run only one transaction at a time. Queue even
 	// explicitly scoped reads so none enters another introspection's transaction.
 	const previous = pinnedCatalogReads.get(pinned.client);
-	const pending = (
-		previous
-			? previous.then(read, async () => {
-					// Let a caller awaiting both reads observe the first rejection
-					// and close its pinned scope before we try another transaction.
-					await new Promise<void>((ready) => setImmediate(ready));
-					return read();
-				})
-			: read()
-	).finally(() => {
-		if (pinnedCatalogReads.get(pinned.client) === pending)
+	const queue: PinnedCatalogQueue =
+		previous && !previous.failure
+			? previous
+			: { tail: previous?.tail ?? Promise.resolve() };
+	const run = async () => {
+		if (queue.failure) {
+			throw new Error(
+				'A preceding introspection on this pinned connection failed.',
+				queue.failure,
+			);
+		}
+		try {
+			return await read();
+		} catch (error) {
+			queue.failure ??= { cause: error };
+			throw error;
+		}
+	};
+	const pending = queue.tail.then(run, run).finally(() => {
+		if (
+			pinnedCatalogReads.get(pinned.client) === queue &&
+			queue.tail === pending
+		)
 			pinnedCatalogReads.delete(pinned.client);
 	});
-	pinnedCatalogReads.set(pinned.client, pending);
+	queue.tail = pending;
+	pinnedCatalogReads.set(pinned.client, queue);
+	// A later synchronous argument error can prevent Promise.all from ever
+	// receiving this promise, even though its read has already been admitted.
+	void pending.catch(() => undefined);
 	return pending;
 }
 
@@ -1865,7 +1885,7 @@ async function readOwnedCurrentSchema(
  * Not exported from the package: reaching the catalog reads unprotected is the
  * thing the public entry point exists to prevent.
  */
-export async function introspectWithExecutor(
+export function introspectWithExecutor(
 	executor: CatalogQueryExecutor,
 	options: IntrospectionOptions | undefined,
 	schema: string | undefined,
@@ -1873,9 +1893,12 @@ export async function introspectWithExecutor(
 	pinned?: PinnedCatalogRead,
 ): Promise<IntrospectedModelIR> {
 	if (schema === 'pg_temp') {
-		throw new Error(
+		const error = new Error(
 			'pg_temp is a PostgreSQL session alias. Pass the concrete catalog schema name on the owning connection.',
 		);
+		const queue = pinned && pinnedCatalogReads.get(pinned.client);
+		if (queue) queue.failure ??= { cause: error };
+		throw error;
 	}
 	const read = async (target: CatalogQueryExecutor) => {
 		const selected =

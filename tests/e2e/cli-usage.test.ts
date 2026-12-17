@@ -72,8 +72,13 @@ describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
 				valid: true,
 				dbTables: ['items'],
 			});
+			const tenantCommand = new URL(url);
+			tenantCommand.searchParams.set('options', '-c search_path=public,tenant');
 			const tenant = execute(directory, [
-				...command,
+				'verify',
+				'--db',
+				tenantCommand.toString(),
+				'--json',
 				'--schema-name',
 				'tenant',
 			]);

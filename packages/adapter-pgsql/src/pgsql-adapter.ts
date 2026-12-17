@@ -5744,9 +5744,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 * const model = await adapter.introspect({ exclude: ['_prisma*'] });
 	 * ```
 	 */
-	async introspect(
-		options?: IntrospectionOptions,
-	): Promise<IntrospectedModelIR> {
+	introspect(options?: IntrospectionOptions): Promise<IntrospectedModelIR> {
 		const catalogExecutor = (adapter: PgAdapter<DB>) => {
 			const executor = adapter.requireConnection('introspect');
 			return {
@@ -5767,8 +5765,14 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const pinnedClient = this.adapterManagedPinnedConnection
 			? this.client
 			: undefined;
+		let executor: ReturnType<typeof catalogExecutor>;
+		try {
+			executor = catalogExecutor(this);
+		} catch (error) {
+			return Promise.reject(error);
+		}
 		return introspectDb(
-			catalogExecutor(this),
+			executor,
 			options,
 			options?.schema ?? this.schemaName,
 			this.pool,

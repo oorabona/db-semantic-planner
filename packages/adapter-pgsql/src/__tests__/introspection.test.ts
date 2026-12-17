@@ -8,7 +8,10 @@ import { createOrm, exists } from '@dbsp/core';
 import type { Pool, QueryResult } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
 import { type DetectedHierarchy, introspect } from '../introspection.js';
-import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
+import {
+	createPgAdapter,
+	createPgCompileOnlyAdapter,
+} from '../pgsql-adapter.js';
 import { catalogFixturePool } from './introspection-catalog-fixture.js';
 
 // ============================================================================
@@ -117,21 +120,28 @@ const usersPostsFKs = [
 // ============================================================================
 
 describe('introspect', () => {
-	it('refuses a missing current schema before querying the catalog', async () => {
-		const fixture = catalogFixturePool(
-			vi.fn().mockResolvedValue(queryResult([])),
-			null,
-		);
-		const pool = fixture as unknown as Pool;
+	it.each(['standalone', 'adapter'])(
+		'refuses a missing current schema before querying the %s catalog',
+		async (entry) => {
+			const query = vi.fn().mockResolvedValue(queryResult([]));
+			const fixture = catalogFixturePool(query, null);
+			const pool = fixture as unknown as Pool;
+			const adapter = createPgAdapter(pool);
 
-		await expect(introspect(pool)).rejects.toThrow(/no current schema/);
-		expect(fixture.query).not.toHaveBeenCalled();
-		expect(fixture.client.release).toHaveBeenCalledOnce();
+			await expect(
+				entry === 'standalone' ? introspect(pool) : adapter.introspect(),
+			).rejects.toThrow(/no current schema/);
+			expect(query).not.toHaveBeenCalled();
+			expect(fixture.client.release).toHaveBeenCalledOnce();
 
-		await introspect(pool, { schema: 'tenant' });
-		expect(fixture.connect).toHaveBeenCalledOnce();
-		expect(fixture.query).toHaveBeenCalledWith(expect.any(String), ['tenant']);
-	});
+			await introspect(pool, { schema: 'tenant' });
+			expect(fixture.connect).toHaveBeenCalledOnce();
+			expect(query).toHaveBeenCalledWith(expect.any(String), ['tenant']);
+			expect(
+				query.mock.calls.some(([sql]) => sql.includes('current_schema()')),
+			).toBe(false);
+		},
+	);
 
 	it('preserves PostgreSQL int64 sequence text exactly', async () => {
 		const pool = createMockPool([
