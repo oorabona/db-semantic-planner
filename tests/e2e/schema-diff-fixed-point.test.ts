@@ -25,7 +25,13 @@ import {
 	generateMigrationSQL,
 	migratePgInternal,
 } from '@dbsp/adapter-pgsql/internal';
-import { any, createOrm, ModelIRImpl, schema } from '@dbsp/core';
+import {
+	any,
+	createOrm,
+	ModelIRImpl,
+	POSTGRESQL_CAPABILITIES,
+	schema,
+} from '@dbsp/core';
 import type {
 	ColumnIR,
 	DbCasing,
@@ -2347,7 +2353,10 @@ export default { ...schema({}), model: new ModelIRImpl(
 		}
 		for (const diff of await compare(declaration(['hstore']), {
 			ignoreUnmanagedExtensions: false,
-			dialectCapabilities: { supportsDDLExtensions: false },
+			dialectCapabilities: {
+				...POSTGRESQL_CAPABILITIES,
+				supportsDDLExtensions: false,
+			},
 		})) {
 			expect(diff.changes).toEqual([]);
 			expect(diff.hasDestructive).toBe(false);
