@@ -814,9 +814,7 @@ export class QueryBuilderImpl<TResult = unknown>
 		builtIntent?: QueryIntent,
 	): PlanReport {
 		const localRoot =
-			classifySource !== undefined &&
-			(this.batchValuesSource !== undefined ||
-				classifySource(this.from) === 'local');
+			!this.batchValuesSource && classifySource?.(this.from) === 'local';
 		const intent = builtIntent ?? this.buildIntent(!localRoot);
 		if (this.ctx.compilation?.compiler) {
 			const counters = cacheCounters();
@@ -1447,6 +1445,9 @@ export class QueryBuilderImpl<TResult = unknown>
 		const intent: Mutable<QueryIntent> = {
 			type: 'select',
 			from: this.from,
+			...(this.batchValuesSource && {
+				batchValuesSource: this.batchValuesSource,
+			}),
 		};
 
 		// String columns() replace the group-by fields beside builder aggregates;
@@ -1480,16 +1481,10 @@ export class QueryBuilderImpl<TResult = unknown>
 		// Combine default filter (soft delete) with user-provided where conditions
 		const allWhereIntents: WhereIntent[] = [];
 
-		// Prepend default filter for this table (if configured and not skipped)
-		if (applyDefaultFilters) {
-			const tableDefaultFilter =
-				!this.skipDefaultFilters && this.ctx.defaultFilters
-					? getDefaultFilter(this.ctx.defaultFilters, this.from)
-					: undefined;
-			if (tableDefaultFilter) {
-				allWhereIntents.push(tableDefaultFilter);
-			}
-		}
+		const tableDefaultFilter = applyDefaultFilters
+			? this.rootDefaultFilter(intent)
+			: undefined;
+		if (tableDefaultFilter) allWhereIntents.push(tableDefaultFilter);
 
 		// Add user-provided filters
 		allWhereIntents.push(...this.whereIntents);
@@ -1556,12 +1551,17 @@ export class QueryBuilderImpl<TResult = unknown>
 			intent.joins = [...this.joinIntents];
 		}
 
-		// BatchValues as primary FROM source
-		if (this.batchValuesSource) {
-			intent.batchValuesSource = this.batchValuesSource;
-		}
-
 		return intent as QueryIntent;
+	}
+
+	private rootDefaultFilter(intent: QueryIntent): WhereIntent | undefined {
+		if (
+			this.skipDefaultFilters ||
+			!this.ctx.defaultFilters ||
+			intent.batchValuesSource
+		)
+			return undefined;
+		return getDefaultFilter(this.ctx.defaultFilters, intent.from);
 	}
 
 	/**
@@ -1570,11 +1570,7 @@ export class QueryBuilderImpl<TResult = unknown>
 	 */
 	/** @internal — called by stream-impl */
 	applyDefaultFiltersToIntent(intent: QueryIntent): QueryIntent {
-		if (this.skipDefaultFilters || !this.ctx.defaultFilters) return intent;
-		const tableDefaultFilter = getDefaultFilter(
-			this.ctx.defaultFilters,
-			this.from,
-		);
+		const tableDefaultFilter = this.rootDefaultFilter(intent);
 		if (!tableDefaultFilter) return intent;
 
 		const existingWhere = intent.where;
