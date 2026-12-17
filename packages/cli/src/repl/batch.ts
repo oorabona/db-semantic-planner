@@ -33,14 +33,10 @@ export interface BatchModeOptions {
 
 export interface BatchResult {
 	query: string;
-	/** Compile-only success of the query (NQL compilation passed).
-	 *
-	 * Does NOT reflect DB execution outcome — see `dbSuccess` for that.
-	 * Combine with `dbSuccess` via `@dbsp/core`'s `isOverallSuccess()` for
-	 * end-to-end status; exit-code logic in `runBatchMode` does exactly that. */
+	/** Successful query compilation or completion of a dot command.
+	 * `isOverallSuccess()` combines this with the database outcome for the batch exit code. */
 	success: boolean;
-	/** DB execution success only (compile-only mode leaves this undefined).
-	 * When present: `true` = DB query executed without error. */
+	/** Outcome of a database execution attempt, when one occurred. */
 	dbSuccess?: boolean;
 	output?: string;
 	sql?: string;
@@ -145,12 +141,8 @@ export function mapEventsToBatchResult(
 		if (execResultEvent?.type === 'execution-result') {
 			const er = execResultEvent.result;
 
-			if (er.error) {
-				// Note: `success` is intentionally left as compile-success (true here).
-				// `dbSuccess: false` signals DB execution failure separately. The
-				// `overallSuccess` redesign (combining compile + db) is tracked as
-				// a follow-up — until then, `success` retains compile-only semantics
-				// to match the GUI sidecar and existing .assert.dbsp files.
+			if (er.error !== undefined) {
+				// Keep the successful compilation and record the execution failure.
 				base.dbSuccess = false;
 				base.error = `Database error: ${er.error}`;
 				base.output = `❌ Error: Database error: ${er.error}`;
@@ -172,22 +164,17 @@ export function mapEventsToBatchResult(
 	}
 
 	// --- Dot command (info/error events) ---
-	if (errorEvent?.type === 'error') {
+	const commandEvent = errorEvent ?? infoEvent;
+	if (commandEvent) {
 		return {
 			query,
-			success: false,
-			error: errorEvent.message,
-			output: errorEvent.message,
+			success: commandEvent.type === 'info',
+			...(commandEvent.type === 'error' && { error: commandEvent.message }),
+			output: commandEvent.message,
 			type: 'command',
-		};
-	}
-
-	if (infoEvent?.type === 'info') {
-		return {
-			query,
-			success: true,
-			output: infoEvent.message,
-			type: 'command',
+			...(commandEvent.dbSuccess !== undefined && {
+				dbSuccess: commandEvent.dbSuccess,
+			}),
 		};
 	}
 
@@ -420,6 +407,8 @@ export async function runBatchMode(options: BatchModeOptions): Promise<void> {
 								? assertion.actual
 								: JSON.stringify(assertion.actual);
 						console.log(`    Actual:   ${actualStr}`);
+					} else if (assertion.type === 'db.success' && assertion.message) {
+						console.log(`    ${assertion.message}`);
 					}
 					console.log('');
 				}

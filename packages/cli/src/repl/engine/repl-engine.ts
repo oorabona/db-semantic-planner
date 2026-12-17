@@ -355,11 +355,11 @@ export class ReplEngine {
 			!!result.error ||
 			result.success === false ||
 			result.output.startsWith('❌');
-		if (isFailure) {
-			this.emit({ type: 'error', message: result.output });
-		} else {
-			this.emit({ type: 'info', message: result.output });
-		}
+		this.emit({
+			type: isFailure ? 'error' : 'info',
+			message: result.output,
+			...(result.dbSuccess !== undefined && { dbSuccess: result.dbSuccess }),
+		});
 	}
 
 	// ========================================================================

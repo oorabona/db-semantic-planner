@@ -762,6 +762,99 @@ describe('[M3] text output: labels use result.query (not queries array index)', 
 		// The continuation line text must NOT appear as a label
 		expect(labelLines.join(' ')).not.toContain('from users \\');
 	});
+
+	it('explains why db.success fails for a compiled-only statement', async () => {
+		const exit = vi.spyOn(process, 'exit').mockImplementation(() => {
+			throw new Error('PROCESS_EXIT');
+		});
+		mockParseAssertionFile.mockReturnValueOnce({ blocks: [], errors: [] });
+		mockRunAssertions.mockReturnValueOnce({
+			total: 1,
+			passed: 0,
+			failed: 1,
+			skipped: 0,
+			results: [
+				{
+					queryIndex: 0,
+					query: 'users | select id',
+					passed: false,
+					assertions: [
+						{
+							type: 'db.success',
+							expected: true,
+							actual: undefined,
+							passed: false,
+							message: 'Database assertions require execution.',
+						},
+					],
+				},
+			],
+		});
+		mockEngineInstance.on.mockReturnValue(vi.fn());
+		mockEngineInstance.submit.mockResolvedValue(undefined);
+		try {
+			await expect(
+				runBatchMode(
+					makeOptions({
+						queries: ['users | select id'],
+						databaseUrl: 'postgres://localhost/repl-test',
+						assertFile: 'test.assert.dbsp',
+					}),
+				),
+			).rejects.toThrow('PROCESS_EXIT');
+			expect(exit).toHaveBeenCalledWith(1);
+			expect(consoleLogSpy).toHaveBeenCalledWith(
+				'    Database assertions require execution.',
+			);
+		} finally {
+			exit.mockRestore();
+		}
+	});
+
+	it('keeps command failure when the database assertion passes', async () => {
+		const exit = vi.spyOn(process, 'exit').mockImplementation(() => {
+			throw new Error('PROCESS_EXIT');
+		});
+		let listener: ((event: unknown) => void) | undefined;
+		mockEngineInstance.on.mockImplementation((handler) => {
+			listener = handler;
+			return vi.fn();
+		});
+		mockEngineInstance.submit.mockImplementation(async () => {
+			listener?.({
+				type: 'error',
+				message: 'Dump failed: unwritable destination',
+				dbSuccess: true,
+			});
+		});
+		mockParseAssertionFile.mockReturnValueOnce({ blocks: [], errors: [] });
+		mockRunAssertions.mockReturnValueOnce({
+			total: 1,
+			passed: 1,
+			failed: 0,
+			skipped: 0,
+			results: [],
+		});
+		try {
+			await expect(
+				runBatchMode(
+					makeOptions({
+						queries: ['.dump users unwritable.csv'],
+						databaseUrl: 'postgres://localhost/repl-test',
+						assertFile: 'test.assert.dbsp',
+						format: 'json',
+					}),
+				),
+			).rejects.toThrow('PROCESS_EXIT');
+			expect(exit).toHaveBeenCalledWith(1);
+			expect(JSON.parse(consoleLogSpy.mock.calls[0]![0])).toMatchObject({
+				queries: [{ success: false, dbSuccess: true }],
+				assertions: { passed: 1, failed: 0 },
+			});
+		} finally {
+			exit.mockRestore();
+		}
+	});
 });
 
 // ---------------------------------------------------------------------------

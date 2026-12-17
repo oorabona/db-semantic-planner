@@ -368,12 +368,21 @@ describe('runAssertions', () => {
 			expect(summary.results[0]?.assertions[0]?.passed).toBe(true);
 		});
 
-		it('should fallback to success when dbSuccess is undefined', () => {
-			const block = makeBlock(0, [{ type: 'db.success', value: true }]);
-			const result = makeResult({ success: true, dbSuccess: undefined });
-			const summary = runAssertions([block], [result], ['SELECT 1'], true);
-			expect(summary.results[0]?.assertions[0]?.passed).toBe(true);
-		});
+		it.each([true, false])(
+			'requires an execution outcome for db.success: %s',
+			(expected) => {
+				const block = makeBlock(0, [{ type: 'db.success', value: expected }]);
+				const result = makeResult({ success: expected });
+				const summary = runAssertions([block], [result], ['SELECT 1'], true);
+				expect(summary.results[0]?.assertions[0]).toEqual({
+					type: 'db.success',
+					expected,
+					actual: undefined,
+					passed: false,
+					message: 'Database assertions require execution.',
+				});
+			},
+		);
 
 		it('should pass db.rows.equals when rowCount matches', () => {
 			const block = makeBlock(0, [{ type: 'db.rows.equals', value: 3 }]);
