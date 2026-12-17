@@ -42,6 +42,7 @@
               "table": "children",
               "column": "amount",
               "js": "number",
+              "readFamily": "bigint",
               "outputKey": "amount"
             }
           },
@@ -90,6 +91,7 @@
                   "table": "leaves",
                   "column": "amount",
                   "js": "number",
+                  "readFamily": "bigint",
                   "outputKey": "amount"
                 }
               },
@@ -187,6 +189,7 @@
               "table": "children",
               "column": "amount",
               "js": "number",
+              "readFamily": "bigint",
               "outputKey": "amount"
             }
           },
@@ -235,6 +238,7 @@
                   "table": "leaves",
                   "column": "amount",
                   "js": "number",
+                  "readFamily": "bigint",
                   "outputKey": "amount"
                 }
               },
@@ -309,6 +313,7 @@
               "table": "children",
               "column": "amount",
               "js": "number",
+              "readFamily": "bigint",
               "outputKey": "amount"
             }
           }
@@ -339,6 +344,7 @@
                   "table": "leaves",
                   "column": "amount",
                   "js": "number",
+                  "readFamily": "bigint",
                   "outputKey": "amount"
                 }
               }
@@ -471,6 +477,7 @@
               "table": "children",
               "column": "amount",
               "js": "number",
+              "readFamily": "bigint",
               "outputKey": "amount"
             }
           },
@@ -519,6 +526,7 @@
                   "table": "leaves",
                   "column": "amount",
                   "js": "number",
+                  "readFamily": "bigint",
                   "outputKey": "amount"
                 }
               },
@@ -619,6 +627,7 @@
               "table": "children",
               "column": "amount",
               "js": "number",
+              "readFamily": "bigint",
               "outputKey": "amount"
             }
           },
@@ -667,6 +676,7 @@
                   "table": "leaves",
                   "column": "amount",
                   "js": "number",
+                  "readFamily": "bigint",
                   "outputKey": "amount"
                 }
               },
@@ -756,6 +766,7 @@
               "table": "children",
               "column": "amount",
               "js": "number",
+              "readFamily": "bigint",
               "outputKey": "amount"
             }
           },
@@ -804,6 +815,7 @@
                   "table": "leaves",
                   "column": "amount",
                   "js": "number",
+                  "readFamily": "bigint",
                   "outputKey": "amount"
                 }
               },
@@ -904,6 +916,7 @@
               "table": "children",
               "column": "amount",
               "js": "number",
+              "readFamily": "bigint",
               "outputKey": "amount"
             }
           },
@@ -952,6 +965,7 @@
                   "table": "leaves",
                   "column": "amount",
                   "js": "number",
+                  "readFamily": "bigint",
                   "outputKey": "amount"
                 }
               },
@@ -1041,6 +1055,7 @@
               "table": "children",
               "column": "amount",
               "js": "number",
+              "readFamily": "bigint",
               "outputKey": "amount"
             }
           },
@@ -1089,6 +1104,7 @@
                   "table": "leaves",
                   "column": "amount",
                   "js": "number",
+                  "readFamily": "bigint",
                   "outputKey": "amount"
                 }
               },
@@ -1189,6 +1205,7 @@
               "table": "children",
               "column": "amount",
               "js": "number",
+              "readFamily": "bigint",
               "outputKey": "amount"
             }
           },
@@ -1237,6 +1254,7 @@
                   "table": "leaves",
                   "column": "amount",
                   "js": "number",
+                  "readFamily": "bigint",
                   "outputKey": "amount"
                 }
               },
@@ -1323,6 +1341,7 @@
               "table": "children",
               "column": "amount",
               "js": "number",
+              "readFamily": "bigint",
               "outputKey": "amount"
             }
           },
@@ -1371,6 +1390,7 @@
                   "table": "leaves",
                   "column": "amount",
                   "js": "number",
+                  "readFamily": "bigint",
                   "outputKey": "amount"
                 }
               },
@@ -1468,6 +1488,7 @@
               "table": "children",
               "column": "amount",
               "js": "number",
+              "readFamily": "bigint",
               "outputKey": "amount"
             }
           },
@@ -1516,6 +1537,7 @@
                   "table": "leaves",
                   "column": "amount",
                   "js": "number",
+                  "readFamily": "bigint",
                   "outputKey": "amount"
                 }
               },
@@ -1590,6 +1612,7 @@
               "table": "children",
               "column": "amount",
               "js": "number",
+              "readFamily": "bigint",
               "outputKey": "amount"
             }
           }
@@ -1620,6 +1643,7 @@
                   "table": "leaves",
                   "column": "amount",
                   "js": "number",
+                  "readFamily": "bigint",
                   "outputKey": "amount"
                 }
               }
@@ -1693,6 +1717,7 @@
               "table": "children",
               "column": "amount",
               "js": "number",
+              "readFamily": "bigint",
               "outputKey": "amount"
             }
           }

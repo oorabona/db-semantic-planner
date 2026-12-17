@@ -169,7 +169,22 @@ type InferColumnNonNullTSType<C extends ColumnDef> =
 				: C extends { readonly js: 'string' }
 					? string
 					: MapColumnTypeToTS<ExtractColumnType<C>>
-		: MapColumnTypeToTS<ExtractColumnType<C>>;
+		: ExtractColumnType<C> extends 'decimal'
+			? C extends { readonly js: 'number' }
+				? number
+				: C extends { readonly dbType: infer D extends string }
+					? string extends D
+						? string | number
+						: D extends
+									| 'real'
+									| 'float4'
+									| 'double precision'
+									| 'float8'
+									| 'float'
+							? number
+							: string
+					: string
+			: MapColumnTypeToTS<ExtractColumnType<C>>;
 
 /**
  * Infer the non-null TypeScript type for a ref-backed FK column.
@@ -187,7 +202,9 @@ type InferRefColumnNonNullTSType<R extends RefDefinition> = R extends {
 							readonly type: infer T extends SchemaColumnType;
 						};
 					}
-				? MapColumnTypeToTS<T>
+				? T extends 'decimal'
+					? string
+					: MapColumnTypeToTS<T>
 				: number | string;
 
 /**
@@ -201,6 +218,16 @@ type InferColumnTSType<C> = C extends RefDefinition
 		? IsNullable<C> extends true
 			? InferColumnNonNullTSType<C> | null
 			: InferColumnNonNullTSType<C>
+		: never;
+
+type InferColumnSqlType<C> = C extends RefDefinition
+	? C['options'] extends { readonly type: 'decimal' }
+		? number
+		: InferColumnTSType<C>
+	: C extends ColumnDef
+		? ExtractColumnType<C> extends 'decimal'
+			? number
+			: InferColumnTSType<C>
 		: never;
 
 /**
@@ -224,7 +251,12 @@ type BuildColumnRefs<TName extends string, TTable extends TableDef> = {
 	[K in keyof ExtractColumns<TTable> as K extends string
 		? K
 		: never]: K extends string
-		? ColumnRef<TName, K, InferColumnTSType<TTable[K]>>
+		? ColumnRef<
+				TName,
+				K,
+				InferColumnTSType<TTable[K]>,
+				InferColumnSqlType<TTable[K]>
+			>
 		: never;
 };
 

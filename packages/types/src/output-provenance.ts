@@ -1,4 +1,4 @@
-import type { ColumnJsReadType } from './model-ir.js';
+import type { ColumnJsReadType, ColumnReadFamily } from './model-ir.js';
 
 export type OutputValueShape =
 	| { readonly kind: 'scalar'; readonly cardinality: 'one' }
@@ -21,6 +21,7 @@ export type OutputSource =
 			readonly table: string;
 			readonly column: string;
 			readonly js?: ColumnJsReadType;
+			readonly readFamily?: ColumnReadFamily;
 	  }
 	| {
 			readonly kind: 'expression';
@@ -45,12 +46,14 @@ export type OutputReadHandling =
 			readonly table: string;
 			readonly column: string;
 			readonly js: ColumnJsReadType;
+			readonly readFamily?: ColumnReadFamily;
 	  }
 	| {
 			readonly kind: 'nestedTransform';
 			readonly table: string;
 			readonly column: string;
 			readonly js: ColumnJsReadType;
+			readonly readFamily?: ColumnReadFamily;
 			/** Emitted nested JSON key; absent metadata keeps legacy column lookup. */
 			readonly outputKey?: string;
 	  }
@@ -76,6 +79,9 @@ export function resolveOutputReadHandling(
 				table: source.table,
 				column: source.column,
 				js: source.js,
+				...(source.readFamily !== undefined && {
+					readFamily: source.readFamily,
+				}),
 			};
 		case 'array':
 		case 'object':
@@ -84,6 +90,9 @@ export function resolveOutputReadHandling(
 				table: source.table,
 				column: source.column,
 				js: source.js,
+				...(source.readFamily !== undefined && {
+					readFamily: source.readFamily,
+				}),
 			};
 		case 'aggregate-scalar':
 		case 'unknown':

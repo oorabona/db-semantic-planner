@@ -394,7 +394,15 @@ departments | select name | union (employee_names | select name | except (depart
 			};
 
 			const metadata = [
-				['sequence', { table: 'events', column: 'sequence', js: 'bigint' }],
+				[
+					'sequence',
+					{
+						table: 'events',
+						column: 'sequence',
+						readFamily: 'bigint',
+						js: 'bigint',
+					},
+				],
 			];
 			expect([
 				...(adapter.compileSetOperation(setOp, jsSchema.model).columnMetadata ??
@@ -1115,7 +1123,15 @@ describe('ordering, limiting and offsetting a set operation (#271)', () => {
 			db.model,
 		);
 		expect([...(compiled.columnMetadata ?? [])]).toEqual([
-			['weight', { table: 'calls', column: 'weight', js: 'bigint' }],
+			[
+				'weight',
+				{
+					table: 'calls',
+					column: 'weight',
+					readFamily: 'bigint',
+					js: 'bigint',
+				},
+			],
 		]);
 	});
 

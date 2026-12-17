@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
-import { type CompiledQuery, convertBigintJsReadValue } from '@dbsp/types';
-import type { CompiledColumnMetadata } from '@dbsp/types/internal';
+import type { CompiledQuery } from '@dbsp/types';
+import {
+	type CompiledColumnMetadata,
+	convertDeclaredNumericReadValue,
+} from '@dbsp/types/internal';
 import type { FieldDef } from 'pg';
 import { truncateIdentifier } from './column-metadata.js';
 import { decodedJsonKind } from './json-array-cells.js';
@@ -44,6 +47,26 @@ export type ResultProjection =
 	| { readonly targets: readonly ResultTarget[] }
 	| { readonly branches: readonly ResultProjection[] };
 
+export function sameReadConversion(
+	left: CompiledColumnMetadata | undefined,
+	right: CompiledColumnMetadata | undefined,
+): boolean {
+	return left?.js === right?.js && left?.readFamily === right?.readFamily;
+}
+
+export function requiresTextResultFormat(
+	projection: ResultProjection | undefined,
+): boolean {
+	if (projection === undefined) return false;
+	if ('branches' in projection)
+		return projection.branches.some(requiresTextResultFormat);
+	return projection.targets.some((target) =>
+		'range' in target
+			? target.range.some((slot) => slot.conversion !== undefined)
+			: target.conversion !== undefined,
+	);
+}
+
 /** A compiler-owned output sequence whose positions need no server expansion. */
 export function fixedResultSlots(
 	projection: ResultProjection,
@@ -63,7 +86,9 @@ export function fixedResultSlots(
 	return left.map((target, index) => {
 		const { conversion, ...slot } = target;
 		return conversion === undefined ||
-			right.every((branch) => branch?.[index]?.conversion?.js === conversion.js)
+			right.every((branch) =>
+				sameReadConversion(branch?.[index]?.conversion, conversion),
+			)
 			? target
 			: slot;
 	});
@@ -100,7 +125,10 @@ function isSlot(value: unknown): value is ResultSlot {
 			typeof conversion.column === 'string' &&
 			(conversion.js === 'number' ||
 				conversion.js === 'bigint' ||
-				conversion.js === 'string'))
+				conversion.js === 'string') &&
+			(conversion.readFamily === undefined ||
+				conversion.readFamily === 'bigint' ||
+				conversion.readFamily === 'decimal'))
 	);
 }
 
@@ -247,6 +275,7 @@ function addAlternative(alternatives: BoundSlot[], slot: BoundSlot): void {
 			(previous) =>
 				previous.key === slot.key &&
 				previous.conversion?.js === slot.conversion?.js &&
+				previous.conversion?.readFamily === slot.conversion?.readFamily &&
 				previous.nestedRange?.publicPrefix === slot.nestedRange?.publicPrefix &&
 				previous.nestedRange?.nestedPublicKey ===
 					slot.nestedRange?.nestedPublicKey,
@@ -430,7 +459,10 @@ function associateTargets(
 		if ('range' in target) {
 			const declared = new Map(target.range.map((slot) => [slot.name, slot]));
 			const modes = new Map(
-				target.range.map(({ conversion }) => [conversion?.js, conversion]),
+				target.range.map(({ conversion }) => [
+					JSON.stringify([conversion?.js, conversion?.readFamily]),
+					conversion,
+				]),
 			);
 			let canStart = false;
 			const canEnd = Array<boolean>(fields.length + 1).fill(false);
@@ -492,13 +524,73 @@ function associateProjection(
 		associateProjection(branch, fields, false),
 	);
 	return left.map((choices, index) => {
+		if (
+			fields[index]?.dataTypeID === 1700 &&
+			((choices.some(
+				(choice) =>
+					choice.conversion?.js === 'number' &&
+					choice.conversion.readFamily === 'bigint',
+			) &&
+				right.some((branch) =>
+					branch[index]?.some(
+						(choice) =>
+							choice.conversion?.js === 'number' &&
+							choice.conversion.readFamily === 'decimal',
+					),
+				)) ||
+				(choices.some(
+					(choice) =>
+						choice.conversion?.js === 'number' &&
+						choice.conversion.readFamily === 'decimal',
+				) &&
+					right.some((branch) =>
+						branch[index]?.some(
+							(choice) =>
+								choice.conversion?.js === 'number' &&
+								choice.conversion.readFamily === 'bigint',
+						),
+					)))
+		)
+			throw layoutError(
+				`numeric result for ${JSON.stringify(fields[index]!.name)} has incompatible bigint and decimal number conversions; align the set-operation branches`,
+			);
+		const fieldFamily =
+			fields[index]?.dataTypeID === 1700
+				? 'decimal'
+				: fields[index]?.dataTypeID === 20
+					? 'bigint'
+					: undefined;
+		const branches = [choices, ...right.map((branch) => branch[index] ?? [])];
+		const sharedString =
+			fieldFamily !== undefined &&
+			branches.every(
+				(branch) =>
+					branch.length === 1 && branch[0]?.conversion?.js === 'string',
+			);
+		const stringConversion = sharedString
+			? branches
+					.flat()
+					.find(
+						(slot) =>
+							slot.conversion?.js === 'string' &&
+							slot.conversion.readFamily === fieldFamily,
+					)?.conversion
+			: undefined;
 		const merged: BoundSlot[] = [];
 		for (const choice of choices) {
-			const conversion = choice.conversion;
+			const conversion = stringConversion ?? choice.conversion;
+			if (stringConversion !== undefined) {
+				addAlternative(merged, { ...choice, conversion: stringConversion });
+				continue;
+			}
 			if (
 				conversion !== undefined &&
 				right.every((branch) =>
-					branch[index]!.some((slot) => slot.conversion?.js === conversion.js),
+					branch[index]!.some(
+						(slot) =>
+							slot.conversion?.js === conversion.js &&
+							slot.conversion?.readFamily === conversion.readFamily,
+					),
 				)
 			) {
 				addAlternative(merged, choice);
@@ -506,7 +598,11 @@ function associateProjection(
 			if (
 				conversion === undefined ||
 				right.some((branch) =>
-					branch[index]!.some((slot) => slot.conversion?.js !== conversion.js),
+					branch[index]!.some(
+						(slot) =>
+							slot.conversion?.js !== conversion.js ||
+							slot.conversion?.readFamily !== conversion.readFamily,
+					),
 				)
 			) {
 				addAlternative(merged, { ...choice, conversion: undefined });
@@ -532,6 +628,23 @@ export function bindResultProjection(
 			throw layoutError(
 				`the position of ${JSON.stringify(fields[index]!.name)} is ambiguous; select or alias the affected columns explicitly`,
 			);
+		const field = fields[index]!;
+		if (
+			slot.conversion?.readFamily === 'bigint' &&
+			field.dataTypeID === 1700 &&
+			slot.conversion.js === 'number'
+		)
+			throw layoutError(
+				`numeric result for ${JSON.stringify(slot.key)} is declared as bigint js:'number'; align the set-operation branches`,
+			);
+		if (
+			slot.conversion?.readFamily === 'decimal' &&
+			field.dataTypeID === 20 &&
+			slot.conversion.js === 'number'
+		)
+			throw layoutError(
+				`bigint result for ${JSON.stringify(slot.key)} is declared as decimal js:'number'; align the set-operation branches`,
+			);
 		if (seen.has(slot.key))
 			throw layoutError(`duplicate public key ${JSON.stringify(slot.key)}`);
 		seen.add(slot.key);
@@ -549,7 +662,7 @@ export function materializeResultRow(
 			key,
 			conversion === undefined
 				? row[index]
-				: convertBigintJsReadValue(row[index], conversion.js, {
+				: convertDeclaredNumericReadValue(row[index], conversion, {
 						table: conversion.table,
 						column: conversion.column,
 						outputKey: key,

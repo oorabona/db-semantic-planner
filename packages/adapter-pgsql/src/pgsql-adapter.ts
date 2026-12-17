@@ -221,9 +221,29 @@ import {
 	materializeResultRow,
 	requireResultFields,
 	requireResultRowWidth,
+	requiresTextResultFormat,
 	resultJsonColumns,
 	resultProjectionFor,
 } from './result-projection.js';
+
+function materializeExecutedResultRow(
+	row: readonly unknown[],
+	slots: Parameters<typeof materializeResultRow>[1],
+): Record<string, unknown> {
+	try {
+		return materializeResultRow(row, slots);
+	} catch (error) {
+		if (error instanceof RangeError) {
+			error.message = `PostgreSQL statement executed, but ${error.message}`;
+			Object.defineProperty(error, 'statementExecuted', {
+				value: true,
+				enumerable: true,
+			});
+		}
+		throw error;
+	}
+}
+
 import {
 	compileSetOperationEnvelope as compileSetOperationEnvelopeImpl,
 	type SetOperationLeafCompiler,
@@ -265,6 +285,7 @@ import {
 
 type StreamRowMapper<T> = {
 	readonly positional?: true;
+	readonly textResults?: true;
 	readonly read: (result: QueryResult) => T[];
 };
 
@@ -479,6 +500,7 @@ type StatementExecutionOptions = {
 	/** Set only by execute()/executeWithMeta() for compiled parameterized SQL. */
 	readonly prepareEligible?: boolean;
 	readonly positional?: boolean;
+	readonly textResults?: boolean;
 	readonly rawSqlStatement?: boolean;
 };
 
@@ -4912,6 +4934,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			parametersForExecution(guardedQuery),
 			{
 				positional: true,
+				...(requiresTextResultFormat(projection) && {
+					textResults: true as const,
+				}),
 				prepareEligible:
 					matchInput === undefined &&
 					!requiresUnnamedCompiledQuery(guardedQuery),
@@ -4938,13 +4963,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				requireResultRowWidth(row, result.fields.length);
 			const aligned = decodeMatchInput(result.rows, matchInput);
 			rows = aligned.rows.map((row) =>
-				row === null ? null : materializeResultRow(row, slots),
+				row === null ? null : materializeExecutedResultRow(row, slots),
 			);
 			rowCount = aligned.rowCount;
 		} else {
 			rows = returnsRowsWithoutData(guardedQuery)
 				? []
-				: result.rows.map((row) => materializeResultRow(row, slots));
+				: result.rows.map((row) => materializeExecutedResultRow(row, slots));
 		}
 		normalizeOpenLocalJsonPayloads(rows, guardedQuery.hydrationPlan);
 		normalizeOpenLocalFlatPayloads(rows, slots);
@@ -5004,10 +5029,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			options,
 			{
 				positional: true,
+				...(requiresTextResultFormat(projection) && {
+					textResults: true as const,
+				}),
 				read: ({ fields, rows }: QueryResult<unknown[]>) => {
 					const slots = bindResultProjection(projection, fields);
 					const values = rows.map(
-						(row) => materializeResultRow(row, slots) as T,
+						(row) => materializeExecutedResultRow(row, slots) as T,
 					);
 					normalizeOpenLocalJsonPayloads(values, guardedQuery.hydrationPlan);
 					normalizeOpenLocalFlatPayloads(values, slots);
@@ -5238,6 +5266,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					{
 						...(allowedScopeToken !== undefined && { allowedScopeToken }),
 						...(mapRows.positional && { positional: true }),
+						...(mapRows.textResults && { textResults: true }),
 					},
 				);
 				fetching = false;
@@ -7856,6 +7885,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				options.prepareEligible ?? false,
 				this.ownsSerializedClientForPreparedStatementReplay(executor),
 				options.positional ?? false,
+				options.textResults ?? false,
 			);
 			if (client) {
 				const session = transactionSessions.get(client);
@@ -8026,6 +8056,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		prepareEligible: boolean,
 		ownsSerializedClientForPreparedStatementReplay = false,
 		positional = false,
+		textResults = false,
 	): Promise<MaybeMultipleQueryResults<T>> {
 		const submit = async (
 			values?: unknown[],
@@ -8048,10 +8079,32 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				...(name !== undefined && { name }),
 				...(values !== undefined && { values }),
 			};
+			const poolOptions = isPoolClientLike(executor)
+				? undefined
+				: (executor.options as Pool['options'] & {
+						binary?: boolean;
+						types?: { getTypeParser: typeof pg.types.getTypeParser };
+					});
+			if (textResults && poolOptions !== undefined) {
+				const selectedTypes = poolOptions.types ?? pg.types;
+				query.types = {
+					getTypeParser(oid, format) {
+						return format === 'text' && (oid === 20 || oid === 1700)
+							? (value: string) => value
+							: selectedTypes.getTypeParser(oid, format);
+					},
+				};
+			}
 			const submitOnClient = (client: PoolClient) => {
 				if (typeof client.getTypeParser === 'function') {
 					query.types = {
 						getTypeParser(oid, format) {
+							if (
+								textResults &&
+								format === 'text' &&
+								(oid === 20 || oid === 1700)
+							)
+								return (value: string) => value;
 							const parser = client.getTypeParser(oid, format);
 							// pg normalizes binary input to a Buffer in object mode.
 							// Give the same input to the selected client's parser.
@@ -8062,20 +8115,34 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						},
 					};
 				}
-				return client.query<T>(query);
+				if (!textResults) return client.query<T>(query);
+				return new Promise<MaybeMultipleQueryResults<T>>(
+					(completeQuery, reject) => {
+						const textQuery = new pg.Query<T>(query, (error, result) => {
+							if (error) reject(error);
+							else completeQuery(result as MaybeMultipleQueryResults<T>);
+						});
+						const submit = textQuery.submit.bind(textQuery);
+						textQuery.submit = (connection) => {
+							// pg applies a client's binary default before calling submit.
+							(textQuery as typeof textQuery & { binary: boolean }).binary =
+								false;
+							submit(connection);
+						};
+						client.query(textQuery);
+					},
+				);
 			};
 			if (isPoolClientLike(executor)) return submitOnClient(executor);
-			const poolOptions = executor.options as
-				| (Pool['options'] & { binary?: boolean })
-				| undefined;
 			if (
 				poolOptions?.binary !== true &&
 				pg.defaults.binary !== true &&
 				poolOptions?.Client === undefined &&
-				poolOptions?.onConnect === undefined
+				poolOptions?.onConnect === undefined &&
+				(!textResults || poolOptions === undefined)
 			)
 				return executor.query<T>(query);
-			// A binary pool needs access to the chosen physical client's parser.
+			// Text conversion and binary pools need the chosen physical client's parser.
 			// Prepared-statement replay remains governed by the caller's ownership.
 			const client = await executor.connect();
 			// While checked out, pg rejects the active query and emits a client

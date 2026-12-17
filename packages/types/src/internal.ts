@@ -9,6 +9,9 @@
  */
 
 import { toColumnList } from './column-list.js';
+
+export { convertDeclaredNumericReadValue } from './decimal-js-read.js';
+
 import { AmbiguousIncludeError } from './include-errors.js';
 import type {
 	ModelIR,

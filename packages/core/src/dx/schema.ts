@@ -521,7 +521,7 @@ type IsNullable<C extends ColumnDef> = C extends { readonly nullable: true }
 
 /**
  * Infers the non-null TypeScript type for a single column definition.
- * Bigint keeps its existing default type unless an explicit read-side js type is set.
+ * Exact numeric columns read as text by default; floating storage reads as number.
  */
 export type InferColumnNonNull<C extends ColumnDef> =
 	ExtractColumnType<C> extends 'bigint'
@@ -532,7 +532,22 @@ export type InferColumnNonNull<C extends ColumnDef> =
 				: C extends { readonly js: 'string' }
 					? string
 					: InferColumnType<ExtractColumnType<C>>
-		: InferColumnType<ExtractColumnType<C>>;
+		: ExtractColumnType<C> extends 'decimal'
+			? C extends { readonly js: 'number' }
+				? number
+				: C extends { readonly dbType: infer D extends string }
+					? string extends D
+						? string | number
+						: D extends
+									| 'real'
+									| 'float4'
+									| 'double precision'
+									| 'float8'
+									| 'float'
+							? number
+							: string
+					: string
+			: InferColumnType<ExtractColumnType<C>>;
 
 /**
  * Infers the TypeScript type for a single column definition.
@@ -577,7 +592,9 @@ type InferRefColumnNonNull<R extends RefDefinition> = R extends {
 							readonly type: infer T extends SchemaColumnType;
 						};
 					}
-				? InferColumnType<T>
+				? T extends 'decimal'
+					? string
+					: InferColumnType<T>
 				: number | string;
 
 export type InferRefColumn<R extends RefDefinition> = R extends {
@@ -618,6 +635,44 @@ export type InferRow<T extends TableDef> = {
  */
 export type InferDB<S extends SchemaDefinition> = {
 	[TableName in keyof S]: InferRow<S[TableName]>;
+};
+
+type InferColumnInput<C extends ColumnDef> =
+	ExtractColumnType<C> extends 'decimal'
+		?
+				| (C extends {
+						readonly dbType:
+							| 'real'
+							| 'float4'
+							| 'double precision'
+							| 'float8'
+							| 'float';
+				  }
+						? number
+						: number | string)
+				| (IsNullable<C> extends true ? null : never)
+		: InferColumn<C>;
+
+type InferRefColumnInput<R extends RefDefinition> = R extends {
+	readonly options: { readonly type: 'decimal' };
+}
+	?
+			| number
+			| string
+			| (R extends { readonly options: { readonly nullable: true } }
+					? null
+					: never)
+	: InferRefColumn<R>;
+
+/** Values accepted for writes and predicates; exact numeric reads remain strings. */
+export type InferDBInput<S extends SchemaDefinition> = {
+	[TableName in keyof S]: {
+		[K in keyof S[TableName]]: S[TableName][K] extends RefDefinition
+			? InferRefColumnInput<S[TableName][K]>
+			: S[TableName][K] extends ColumnDef
+				? InferColumnInput<S[TableName][K]>
+				: unknown;
+	};
 };
 
 /**
@@ -1490,7 +1545,7 @@ function buildRegularColumn(
 		nullable: def.nullable ?? false,
 	};
 	if (def.js !== undefined) {
-		validateColumnJsReadType(columnName, def.type, def.js);
+		validateColumnJsReadType(columnName, def.type, def.js, def.dbType);
 		col.js = def.js;
 	}
 	if (def.dbType?.trim()) col.originalDbType = def.dbType.trim();
@@ -1805,6 +1860,7 @@ function validateColumnJsReadType(
 	columnName: string,
 	columnType: ColumnType,
 	js: unknown,
+	dbType?: string,
 ): asserts js is ColumnJsReadType {
 	if (js !== 'bigint' && js !== 'number' && js !== 'string') {
 		throw new SchemaValidationError(
@@ -1813,9 +1869,29 @@ function validateColumnJsReadType(
 			columnName,
 		);
 	}
-	if (columnType !== 'bigint') {
+	if (columnType === 'decimal' && js === 'bigint') {
 		throw new SchemaValidationError(
-			`column '${columnName}': \`js\` read type is only valid on \`type: 'bigint'\` columns (got type '${columnType}')`,
+			`column '${columnName}': decimal read type must be 'number' or 'string'`,
+			undefined,
+			columnName,
+		);
+	}
+	if (
+		columnType === 'decimal' &&
+		dbType !== undefined &&
+		/^(?:real|float4|double precision|float8|float)(?:\s*\(\s*\d+\s*\))?$/i.test(
+			dbType.trim(),
+		)
+	) {
+		throw new SchemaValidationError(
+			`column '${columnName}': \`js\` read type is unavailable for floating storage`,
+			undefined,
+			columnName,
+		);
+	}
+	if (columnType !== 'bigint' && columnType !== 'decimal') {
+		throw new SchemaValidationError(
+			`column '${columnName}': \`js\` read type is only valid on \`type: 'bigint'\` or \`type: 'decimal'\` columns (got type '${columnType}')`,
 			undefined,
 			columnName,
 		);

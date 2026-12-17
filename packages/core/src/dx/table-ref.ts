@@ -58,7 +58,12 @@ export type RelationType = 'belongsTo' | 'hasMany' | 'hasOne';
  * Base interface for ColumnRef metadata (using Symbols).
  * @internal
  */
-interface ColumnRefBase<TTable extends string, TColumn extends string, TType> {
+interface ColumnRefBase<
+	TTable extends string,
+	TColumn extends string,
+	TType,
+	TSqlType,
+> {
 	/** @internal Table name metadata (via Symbol) */
 	readonly [TABLE_META]: TTable;
 
@@ -73,6 +78,8 @@ interface ColumnRefBase<TTable extends string, TColumn extends string, TType> {
 	 * @internal Not used at runtime - only for type inference.
 	 */
 	readonly _type: TType;
+	/** SQL input type, distinct from the decoded read type for exact numerics. */
+	readonly _sqlType: TSqlType;
 }
 
 /**
@@ -104,7 +111,8 @@ export type ColumnRef<
 	TTable extends string,
 	TColumn extends string,
 	TType,
-> = ColumnRefBase<TTable, TColumn, TType> & {
+	TSqlType = unknown,
+> = ColumnRefBase<TTable, TColumn, TType, TSqlType> & {
 	/**
 	 * Create an aliased version of this column for result type inference.
 	 *
@@ -121,7 +129,7 @@ export type ColumnRef<
 	 */
 	as<TAlias extends string>(
 		alias: TAlias,
-	): AliasedColumn<TTable, TColumn, TType, TAlias>;
+	): AliasedColumn<TTable, TColumn, TType, TAlias, TSqlType>;
 };
 
 /**
@@ -149,7 +157,8 @@ export type AliasedColumn<
 	TColumn extends string,
 	TType,
 	TAlias extends string,
-> = ColumnRef<TTable, TColumn, TType> & {
+	TSqlType = unknown,
+> = ColumnRef<TTable, TColumn, TType, TSqlType> & {
 	/**
 	 * The alias name for this column.
 	 * Used to determine the property name in query results.

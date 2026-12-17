@@ -225,6 +225,7 @@ export type {
 	CheckConstraintIR,
 	ColumnIR,
 	ColumnJsReadType,
+	ColumnReadFamily,
 	ColumnType,
 	EnumIR,
 	ForeignKeyIR,

@@ -42,6 +42,7 @@ const brandExports = [
 	'brandValue',
 ];
 const rootNames = [
+	'ColumnReadFamily',
 	'ResolvedCast',
 	'ResolvedColumnOperand',
 	// A HAVING alias's aggregate as a condition's left operand (#1005).
@@ -118,6 +119,7 @@ const internalRuntimeBrands = [
 	'issuedValueMark',
 ];
 const internalNames = [
+	'convertDeclaredNumericReadValue',
 	...namingRuntime,
 	...internalRuntimeBrands,
 	'NamingPlugin',
@@ -135,6 +137,7 @@ const movedRuntime = before.root.runtime.filter((name) =>
 	names(moved).includes(name),
 );
 const internalRuntime = [
+	'convertDeclaredNumericReadValue',
 	...namingRuntime,
 	...internalRuntimeBrands,
 	'resolveDeclaredRelationKeys',

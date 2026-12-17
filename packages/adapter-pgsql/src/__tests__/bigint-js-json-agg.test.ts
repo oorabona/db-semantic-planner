@@ -101,6 +101,7 @@ describe('bigint js json_agg SQL projection', () => {
 				kind: 'modelColumn',
 				table: 'readings',
 				column: 'observedAt',
+				readFamily: 'bigint',
 				js: 'bigint',
 			},
 			shape: { kind: 'array', cardinality: 'many', aggregate: 'json_agg' },
@@ -115,7 +116,7 @@ describe('bigint js json_agg SQL projection', () => {
 		);
 	});
 
-	it('forces explicit projection and casts opted-in bigint columns to text', () => {
+	it('forces explicit projection and casts bigint columns to text', () => {
 		const adapter = createPgCompileOnlyAdapter({ model: includeSchema.model });
 		const orm = createOrm({ schema: includeSchema, adapter });
 
@@ -126,7 +127,7 @@ describe('bigint js json_agg SQL projection', () => {
 			.dump();
 
 		expect({ sql, params }).toEqual({
-			sql: `SELECT parents.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'parentId', __t__."parentId", 'observedAt', CAST(__t__."observedAt" AS text), 'safeCount', CAST(__t__."safeCount" AS text), 'stringCount', CAST(__t__."stringCount" AS text), 'parseJSON', CAST(__t__."parseJSON" AS text), 'legacyCount', __t__."legacyCount") ORDER BY __t__.id ASC NULLS LAST) FROM readings AS __t__ WHERE __t__."parentId" = parents.id), '[]'::json) AS readings_json FROM parents`,
+			sql: `SELECT parents.*, COALESCE((SELECT json_agg(jsonb_build_object('id', __t__.id, 'parentId', __t__."parentId", 'observedAt', CAST(__t__."observedAt" AS text), 'safeCount', CAST(__t__."safeCount" AS text), 'stringCount', CAST(__t__."stringCount" AS text), 'parseJSON', CAST(__t__."parseJSON" AS text), 'legacyCount', CAST(__t__."legacyCount" AS text)) ORDER BY __t__.id ASC NULLS LAST) FROM readings AS __t__ WHERE __t__."parentId" = parents.id), '[]'::json) AS readings_json FROM parents`,
 			params: [],
 		});
 	});
@@ -168,7 +169,7 @@ describe('bigint js json_agg SQL projection', () => {
 		expect(compiled.sql).toMatch(/CAST\(__t__\.safe_count AS text\)/);
 		expect(compiled.sql).toMatch(/CAST\(__t__\.string_count AS text\)/);
 		expect(compiled.sql).toMatch(/CAST\(__t__\.parse_json AS text\)/);
-		expect(compiled.sql).not.toMatch(/CAST\(__t__\.legacy_count AS text\)/);
+		expect(compiled.sql).toMatch(/CAST\(__t__\.legacy_count AS text\)/);
 		expect(plan.includePayloads).toBeUndefined();
 		const hydrationPlan = (compiled as { hydrationPlan?: PlanReport })
 			.hydrationPlan;
@@ -188,25 +189,41 @@ describe('bigint js json_agg SQL projection', () => {
 				kind: 'nestedTransform',
 				table: 'readings',
 				column: 'observedAt',
+				readFamily: 'bigint',
 				js: 'bigint',
+				outputKey: undefined,
 			},
 			{
 				kind: 'nestedTransform',
 				table: 'readings',
 				column: 'safeCount',
+				readFamily: 'bigint',
 				js: 'number',
+				outputKey: undefined,
 			},
 			{
 				kind: 'nestedTransform',
 				table: 'readings',
 				column: 'stringCount',
+				readFamily: 'bigint',
 				js: 'string',
+				outputKey: undefined,
 			},
 			{
 				kind: 'nestedTransform',
 				table: 'readings',
 				column: 'parseJSON',
+				readFamily: 'bigint',
 				js: 'bigint',
+				outputKey: undefined,
+			},
+			{
+				kind: 'nestedTransform',
+				table: 'readings',
+				column: 'legacyCount',
+				readFamily: 'bigint',
+				js: 'bigint',
+				outputKey: undefined,
 			},
 		]);
 	});
@@ -280,6 +297,7 @@ describe('bigint js json_agg SQL projection', () => {
 				kind: 'nestedTransform',
 				table: 'readings',
 				column: 'observedAt',
+				readFamily: 'bigint',
 				js: 'bigint',
 				outputKey: 'readingValue',
 			},
@@ -319,24 +337,28 @@ describe('bigint js json_agg SQL projection', () => {
 				kind: 'nestedTransform',
 				table: 'readings',
 				column: 'observedAt',
+				readFamily: 'bigint',
 				js: 'bigint',
 			},
 			{
 				kind: 'nestedTransform',
 				table: 'readings',
 				column: 'safeCount',
+				readFamily: 'bigint',
 				js: 'number',
 			},
 			{
 				kind: 'nestedTransform',
 				table: 'readings',
 				column: 'stringCount',
+				readFamily: 'bigint',
 				js: 'string',
 			},
 			{
 				kind: 'nestedTransform',
 				table: 'readings',
 				column: 'parseJSON',
+				readFamily: 'bigint',
 				js: 'bigint',
 			},
 		] as const;
@@ -400,6 +422,7 @@ describe('bigint js json_agg SQL projection', () => {
 						kind: 'modelColumn',
 						table: 'readings',
 						column: 'observedAt',
+						readFamily: 'bigint',
 						js: 'bigint',
 					},
 					shape: { kind: 'array', cardinality: 'many', aggregate: 'json_agg' },

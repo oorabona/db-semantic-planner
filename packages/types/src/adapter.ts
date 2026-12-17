@@ -28,6 +28,7 @@ import type {
 	CheckConstraintIR,
 	ColumnIR,
 	ColumnJsReadType,
+	ColumnReadFamily,
 	ColumnType,
 	EnumIR,
 	ForeignKeyIR,
@@ -129,6 +130,8 @@ export interface CompiledColumnMetadata {
 	readonly table: string;
 	readonly column: string;
 	readonly js: ColumnJsReadType;
+	/** Logical conversion family; absent on legacy bigint metadata. */
+	readonly readFamily?: ColumnReadFamily;
 }
 
 /**

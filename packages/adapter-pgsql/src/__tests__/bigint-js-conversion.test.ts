@@ -3,8 +3,11 @@ import type { RecursivePlanReport } from '@dbsp/core/internal';
 import { compile as compileNql } from '@dbsp/nql';
 import { type CompiledNqlQuery, convertBigintJsReadValue } from '@dbsp/types';
 import { compiledQueryFromProjection } from '@dbsp/types/adapter-sdk';
-import { markNqlTrustedRelationFilter } from '@dbsp/types/internal';
-import type { Pool } from 'pg';
+import {
+	convertDeclaredNumericReadValue,
+	markNqlTrustedRelationFilter,
+} from '@dbsp/types/internal';
+import pg, { type Pool } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
 import { createPgAdapter as createAdapter } from '../pgsql-adapter.js';
 import { encodeResultProjection } from '../result-projection.js';
@@ -38,15 +41,28 @@ function queryText(input: unknown): string {
 function makeStreamingPool(rows: Record<string, unknown>[]): Pool {
 	let fetchCount = 0;
 	const client = {
+		getTypeParser: vi.fn(() => (value: string) => value),
 		query: vi.fn(async (input: unknown) => {
 			const sql = queryText(input);
 			if (/^FETCH /.test(sql)) {
 				fetchCount++;
-				return {
+				const result = {
 					rows: fetchCount === 1 ? rows : [],
 					rowCount: fetchCount === 1 ? rows.length : 0,
 					fields: Object.keys(rows[0] ?? {}).map((name) => ({ name })),
 				};
+				if (input instanceof pg.Query) {
+					const callback = (
+						input as pg.Query & {
+							callback?: (error: Error | undefined, result: unknown) => void;
+						}
+					).callback;
+					callback?.(undefined, {
+						...result,
+						rows: result.rows.map((row) => Object.values(row)),
+					});
+				}
+				return result;
 			}
 			return { rows: [], rowCount: 0 };
 		}),
@@ -173,6 +189,16 @@ function compileRelationConversionNql(nql: string): CompiledNqlQuery {
 }
 
 describe('bigint js read conversion rules', () => {
+	it('bounds work for a decimal text beyond PostgreSQL numeric scale', () => {
+		expect(() =>
+			convertDeclaredNumericReadValue(
+				'1e-200000',
+				{ js: 'number', readFamily: 'decimal' },
+				ctx,
+			),
+		).toThrow(/decimal text exceeds PostgreSQL numeric bounds/);
+	});
+
 	it('converts js:bigint values and preserves nullish values', () => {
 		expect(convertBigintJsReadValue(null, 'bigint', ctx)).toBeNull();
 		expect(convertBigintJsReadValue(undefined, 'bigint', ctx)).toBeUndefined();
@@ -307,12 +333,18 @@ describe('PgAdapter bigint js result conversion', () => {
 				resultProjection: encodeResultProjection('select', {
 					targets: [
 						{
-							conversion: { table: 'events', column: 'sequence', js: 'bigint' },
+							conversion: {
+								table: 'events',
+								column: 'sequence',
+								readFamily: 'bigint',
+								js: 'bigint',
+							},
 						},
 						{
 							conversion: {
 								table: 'events',
 								column: 'safeSequence',
+								readFamily: 'bigint',
 								js: 'number',
 							},
 						},
@@ -320,6 +352,7 @@ describe('PgAdapter bigint js result conversion', () => {
 							conversion: {
 								table: 'events',
 								column: 'stringSequence',
+								readFamily: 'bigint',
 								js: 'string',
 							},
 						},
@@ -328,6 +361,7 @@ describe('PgAdapter bigint js result conversion', () => {
 							conversion: {
 								table: 'events',
 								column: 'nullableSequence',
+								readFamily: 'bigint',
 								js: 'bigint',
 							},
 						},
@@ -360,7 +394,14 @@ describe('PgAdapter bigint js result conversion', () => {
 				resultProjection: encodeResultProjection('select', {
 					targets: [
 						{},
-						{ conversion: { table: 'metrics', column: 'id', js: 'bigint' } },
+						{
+							conversion: {
+								table: 'metrics',
+								column: 'id',
+								readFamily: 'bigint',
+								js: 'bigint',
+							},
+						},
 					],
 				}),
 			}),
@@ -389,6 +430,7 @@ describe('PgAdapter bigint js result conversion', () => {
 								conversion: {
 									table: 'events',
 									column: 'safeSequence',
+									readFamily: 'bigint',
 									js: 'number',
 								},
 							},
@@ -475,6 +517,7 @@ describe('PgAdapter bigint js result conversion', () => {
 									kind: 'modelColumn',
 									table: 'events',
 									column: 'sequence',
+									readFamily: 'bigint',
 									js: 'bigint',
 								},
 								shape: { kind: 'scalar', cardinality: 'one' },
@@ -489,6 +532,7 @@ describe('PgAdapter bigint js result conversion', () => {
 		expect(compiled.columnMetadata?.get('sequence')).toEqual({
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 
@@ -521,6 +565,7 @@ describe('PgAdapter bigint js result conversion', () => {
 									kind: 'modelColumn',
 									table: 'events',
 									column: 'sequence',
+									readFamily: 'bigint',
 									js: 'bigint',
 								},
 								shape: { kind: 'scalar', cardinality: 'one' },
@@ -549,6 +594,7 @@ describe('PgAdapter bigint js result conversion', () => {
 		expect(compiled.columnMetadata?.get('sequence')).toEqual({
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 		expect(compiled.columnMetadata?.has('label') ?? false).toBe(false);
@@ -666,16 +712,19 @@ post_author_accounts | select accountNumber, safeAccountNumber, stringAccountNum
 		expect(compiled.columnMetadata?.get('accountNumber')).toEqual({
 			table: 'users',
 			column: 'accountNumber',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 		expect(compiled.columnMetadata?.get('safeAccountNumber')).toEqual({
 			table: 'users',
 			column: 'safeAccountNumber',
+			readFamily: 'bigint',
 			js: 'number',
 		});
 		expect(compiled.columnMetadata?.get('stringAccountNumber')).toEqual({
 			table: 'users',
 			column: 'stringAccountNumber',
+			readFamily: 'bigint',
 			js: 'string',
 		});
 
@@ -831,16 +880,19 @@ profile_accounts | select profileAccountNumber, profileSafeAccountNumber, profil
 		expect(compiled.columnMetadata?.get('profileAccountNumber')).toEqual({
 			table: 'profiles',
 			column: 'accountNumber',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 		expect(compiled.columnMetadata?.get('profileSafeAccountNumber')).toEqual({
 			table: 'profiles',
 			column: 'safeAccountNumber',
+			readFamily: 'bigint',
 			js: 'number',
 		});
 		expect(compiled.columnMetadata?.get('profileStringAccountNumber')).toEqual({
 			table: 'profiles',
 			column: 'stringAccountNumber',
+			readFamily: 'bigint',
 			js: 'string',
 		});
 
@@ -1115,6 +1167,7 @@ user_post_counts | select postViewCount, postSafeViewCount, postStringViewCount`
 		expect(compiled.columnMetadata?.get('sequence')).toEqual({
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 		expect(compiled.columnMetadata?.has('depth') ?? false).toBe(false);
@@ -1142,6 +1195,7 @@ user_post_counts | select postViewCount, postSafeViewCount, postStringViewCount`
 		expect(compiled.columnMetadata?.get('sequence')).toEqual({
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 		await expect(adapter.execute(compiled)).resolves.toEqual([
@@ -1190,6 +1244,7 @@ user_post_counts | select postViewCount, postSafeViewCount, postStringViewCount`
 		expect(compiled.columnMetadata?.get('total_count')).toEqual({
 			table: 'treeNodes',
 			column: 'totalCount',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 		await expect(adapter.execute(compiled)).resolves.toEqual([

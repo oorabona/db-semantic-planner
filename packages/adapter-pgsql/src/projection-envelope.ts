@@ -38,6 +38,7 @@ import {
 	type ResultSlot,
 	type ResultTarget,
 	resultProjectionFor,
+	sameReadConversion,
 } from './result-projection.js';
 
 const projectionEnvelopeBrand: unique symbol = Symbol('projectionEnvelope');
@@ -292,6 +293,9 @@ function resultSlotForOutput(output: OutputProjection): ResultSlot {
 					table: handling.table,
 					column: handling.column,
 					js: handling.js,
+					...(handling.readFamily !== undefined && {
+						readFamily: handling.readFamily,
+					}),
 				},
 			}),
 	};
@@ -371,6 +375,9 @@ function outputFromColumnProjection(
 				table: projection.table,
 				column: projection.column,
 				...(projection.js !== undefined ? { js: projection.js } : {}),
+				...(projection.readFamily !== undefined
+					? { readFamily: projection.readFamily }
+					: {}),
 			};
 		case 'expression':
 			return { kind: 'expression', reason: projection.reason };
@@ -1141,7 +1148,10 @@ function commonPhysicalStarProjection(
 							return (
 								other !== undefined &&
 								'range' in other &&
-								other.range[slotIndex]?.conversion?.js === slot.conversion?.js
+								sameReadConversion(
+									other.range[slotIndex]?.conversion,
+									slot.conversion,
+								)
 							);
 						})
 					)
@@ -1196,11 +1206,13 @@ function mergedOutput(
 		sameExactAuthority(left, right),
 	);
 	const firstConversion = resultSlotForOutput(left).conversion;
-	const sameReadConversion =
+	const conversionsAgree =
 		firstConversion !== undefined &&
-		others.every(
-			(right) =>
-				resultSlotForOutput(right).conversion?.js === firstConversion.js,
+		others.every((right) =>
+			sameReadConversion(
+				resultSlotForOutput(right).conversion,
+				firstConversion,
+			),
 		);
 	const firstHandling = resolveOutputReadHandling(left);
 	const sameHandling = others.every(
@@ -1221,7 +1233,7 @@ function mergedOutput(
 			left.logicalKey,
 			undefined,
 			undefined,
-			sameReadConversion ? firstConversion : undefined,
+			conversionsAgree ? firstConversion : undefined,
 		);
 	return descriptor(
 		left.outputKey,
@@ -1229,13 +1241,13 @@ function mergedOutput(
 			kind: 'expression',
 			reason: 'positional branches have no common proven declaration',
 		},
-		sameReadConversion ? scalarOneShape : unknownShape('positional merge'),
+		conversionsAgree ? scalarOneShape : unknownShape('positional merge'),
 		left.logicalKey,
 		undefined,
 		[left, ...others].every((output) => provenArrayFamily(output))
 			? true
 			: undefined,
-		sameReadConversion ? firstConversion : undefined,
+		conversionsAgree ? firstConversion : undefined,
 	);
 }
 
@@ -1394,7 +1406,7 @@ function inspectionTargets(
 					branch.slice(0, index + 1).length === index + 1 &&
 					branch.slice(0, index + 1).every((item) => !('range' in item)) &&
 					!('range' in branch[index]!) &&
-					branch[index]!.conversion?.js === target.conversion?.js,
+					sameReadConversion(branch[index]!.conversion, target.conversion),
 			);
 		const suffix =
 			left.slice(index).every((item) => !('range' in item)) &&
@@ -1405,7 +1417,7 @@ function inspectionTargets(
 				return (
 					suffixIndex >= 0 &&
 					branch.slice(suffixIndex).every((item) => !('range' in item)) &&
-					candidate.conversion?.js === target.conversion?.js
+					sameReadConversion(candidate.conversion, target.conversion)
 				);
 			});
 		if (prefix || suffix) return target;

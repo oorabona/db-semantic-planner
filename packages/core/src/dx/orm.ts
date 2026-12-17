@@ -27,6 +27,7 @@ import { createOrmInstance } from './orm-instance.js';
 import type {
 	DefaultFilters,
 	InferDB,
+	InferDBInput,
 	Schema,
 	SchemaDefinition,
 } from './schema.js';
@@ -262,7 +263,7 @@ function tablesForSnapshot(
  */
 export function createOrm<T extends SchemaDefinition>(
 	options: SimplifiedOrmOptions<T>,
-): OrmInstance<InferDB<T>> {
+): OrmInstance<InferDB<T>, InferDBInput<T>> {
 	const {
 		schema: schemaObj,
 		model: modelDirect,
@@ -400,7 +401,7 @@ export function createOrm<T extends SchemaDefinition>(
 			},
 		);
 		if (compiler) staged.publish();
-		return orm as unknown as OrmInstance<InferDB<T>>;
+		return orm as unknown as OrmInstance<InferDB<T>, InferDBInput<T>>;
 	} finally {
 		staged.release();
 	}

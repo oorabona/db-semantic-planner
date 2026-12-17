@@ -200,7 +200,7 @@ Set operation results have no `plan` in their `Dump` (it is `undefined`). Guard 
 
 ### `js` read types across branches
 
-A column declared with a `js` read type (`{ type: 'bigint', js: 'bigint' }`) is converted in the result only when every branch returns, at that position, a column with the same `js` read type. Two `observedAt` branches of `UNION` come back as `bigint`. When the branches disagree — another `js` read type, or a column with none — the result carries the driver's value unconverted: for a PostgreSQL `bigint`, a string such as `'9007199254740993'`.
+Declared `bigint` and exact `decimal` columns keep their read types when every branch establishes a compatible column at the same position. A default bigint and an explicit `js: 'bigint'` agree and return JavaScript `bigint` values. Compatible lossless string declarations return PostgreSQL's exact text, including a `bigint`/`decimal` union whose returned type is `numeric`. A `bigint` `js: 'number'` branch combined with a `decimal` `js: 'number'` branch is refused if PostgreSQL actually returns `numeric`: the two number policies differ. Align the branches' declarations or cast both projected values to a common type. The check uses the returned type and also applies when the result has no rows. A branch without established producer metadata does not gain a conversion from another branch's column name.
 
 An unaliased computed expression occupies one position and uses the server's result label in the first branch. If a branch expands a `*` and the result description cannot establish a position's public key or conversion, select or alias the affected fields explicitly.
 

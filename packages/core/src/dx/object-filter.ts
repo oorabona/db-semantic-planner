@@ -77,6 +77,7 @@ export interface FilterOperators<T = unknown> {
  */
 export type FilterValue<T = unknown> =
 	| T
+	| (T extends string ? number : never)
 	| null
 	| ValueExpression
 	| FilterOperators<T>;

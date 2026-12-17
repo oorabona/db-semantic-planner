@@ -205,9 +205,15 @@ export interface OrmOptionsWithAdapter<DB = unknown>
 export type OrmOf<S> = S extends import('./schema.js').Schema<
 	infer T extends import('./schema.js').SchemaDefinition
 >
-	? OrmInstance<import('./schema.js').InferDB<T>>
+	? OrmInstance<
+			import('./schema.js').InferDB<T>,
+			import('./schema.js').InferDBInput<T>
+		>
 	: S extends import('./schema.js').SchemaDefinition
-		? OrmInstance<import('./schema.js').InferDB<S>>
+		? OrmInstance<
+				import('./schema.js').InferDB<S>,
+				import('./schema.js').InferDBInput<S>
+			>
 		: never;
 
 /**
@@ -219,9 +225,29 @@ export type OrmOf<S> = S extends import('./schema.js').Schema<
  * @typeParam TTable - The table name literal (e.g. `'users'`)
  * @typeParam TRow   - The row type from `DB[K]` (e.g. `{ id: number; name: string }`)
  */
-type RowToColumnRefs<TTable extends string, TRow> = {
-	[K in keyof TRow & string]: ColumnRef<TTable, K, TRow[K]>;
+type RowToColumnRefs<TTable extends string, TRow, TInputRow> = {
+	[K in keyof TRow & string]: ColumnRef<
+		TTable,
+		K,
+		TRow[K],
+		K extends keyof TInputRow
+			? number extends TInputRow[K]
+				? number
+				: TRow[K]
+			: TRow[K]
+	>;
 };
+
+type InputRowForRef<TTable, Inputs> =
+	TTable extends TableRef<infer Name, infer _Columns, infer _Relations>
+		? Name extends keyof Inputs
+			? Inputs[Name]
+			: InferTableRow<TTable>
+		: never;
+
+type InputFor<DB, Inputs, K extends keyof DB> = K extends keyof Inputs
+	? Inputs[K]
+	: DB[K];
 
 /**
  * Result of `orm.selectExpression()` — provides compiled SQL and execution.
@@ -253,7 +279,7 @@ export interface RawReadOptions {
 	readonly bigintReads?: Readonly<Record<string, ColumnJsReadType>>;
 }
 
-export interface OrmInstance<DB = Record<string, unknown>> {
+export interface OrmInstance<DB = Record<string, unknown>, Inputs = DB> {
 	/**
 	 * Type-safe table references for query building.
 	 *
@@ -283,8 +309,12 @@ export interface OrmInstance<DB = Record<string, unknown>> {
 		// The `& TableDDL` intersection reflects the runtime augmentation done by
 		// wrapTablesProxyWithDDL (Object.assign(tableRef, ddl)) — the query-building
 		// TableRef and the DDL runtime helpers coexist on the same object.
-		// biome-ignore lint/suspicious/noExplicitAny: TRelations generic is intentionally deferred — see TODO(FIND-030); full type requires schema-level information not available in OrmInstance<DB>
-		[K in keyof DB & string]: TableRef<K, RowToColumnRefs<K, DB[K]>, any> &
+		[K in keyof DB & string]: TableRef<
+			K,
+			RowToColumnRefs<K, DB[K], InputFor<DB, Inputs, K>>,
+			// biome-ignore lint/suspicious/noExplicitAny: TRelations is unavailable without schema-level information.
+			any
+		> &
 			TableDDL;
 	};
 
@@ -306,16 +336,22 @@ export interface OrmInstance<DB = Record<string, unknown>> {
 	): QueryBuilder<TResult>;
 
 	/** Start a type-safe INSERT operation from a schema table name. */
-	insert<K extends keyof DB & string>(table: K): InsertBuilder<DB[K]>;
+	insert<K extends keyof DB & string>(
+		table: K,
+	): InsertBuilder<DB[K], void, never, InputFor<DB, Inputs, K>>;
 
 	/** Start a type-safe UPDATE operation from a schema table name. */
-	update<K extends keyof DB & string>(table: K): UpdateBuilder<DB[K]>;
+	update<K extends keyof DB & string>(
+		table: K,
+	): UpdateBuilder<DB[K], void, InputFor<DB, Inputs, K>>;
 
 	/** Start a type-safe DELETE operation from a schema table name. */
 	delete<K extends keyof DB & string>(table: K): DeleteBuilder<DB[K]>;
 
 	/** Start a type-safe UPSERT operation from a schema table name. */
-	upsert<K extends keyof DB & string>(table: K): UpsertBuilder<DB[K]>;
+	upsert<K extends keyof DB & string>(
+		table: K,
+	): UpsertBuilder<DB[K], void, never, InputFor<DB, Inputs, K>>;
 
 	/**
 	 * Start building a SELECT query from a typed TableRef.
@@ -379,7 +415,12 @@ export interface OrmInstance<DB = Record<string, unknown>> {
 	// biome-ignore lint/suspicious/noExplicitAny: polymorphic constraint — TTable is inferred by callers; TableRef generics are statically erased in this overload signature
 	into<TTable extends TableRef<any, any, any>>(
 		table: TTable,
-	): InsertBuilder<InferTableRow<TTable>>;
+	): InsertBuilder<
+		InferTableRow<TTable>,
+		void,
+		never,
+		InputRowForRef<TTable, Inputs>
+	>;
 
 	/**
 	 * Start a type-safe UPDATE operation from a TableRef.
@@ -399,7 +440,7 @@ export interface OrmInstance<DB = Record<string, unknown>> {
 	// biome-ignore lint/suspicious/noExplicitAny: polymorphic constraint — TTable is inferred by callers; TableRef generics are statically erased in this overload signature
 	modify<TTable extends TableRef<any, any, any>>(
 		table: TTable,
-	): UpdateBuilder<InferTableRow<TTable>>;
+	): UpdateBuilder<InferTableRow<TTable>, void, InputRowForRef<TTable, Inputs>>;
 
 	/**
 	 * Start a type-safe DELETE operation from a TableRef.
@@ -443,7 +484,12 @@ export interface OrmInstance<DB = Record<string, unknown>> {
 	// biome-ignore lint/suspicious/noExplicitAny: polymorphic constraint — TTable is inferred by callers; TableRef generics are statically erased in this overload signature
 	upsertInto<TTable extends TableRef<any, any, any>>(
 		table: TTable,
-	): UpsertBuilder<InferTableRow<TTable>>;
+	): UpsertBuilder<
+		InferTableRow<TTable>,
+		void,
+		never,
+		InputRowForRef<TTable, Inputs>
+	>;
 
 	/**
 	 * The strict mode setting for this ORM instance.
@@ -487,9 +533,9 @@ export interface OrmInstance<DB = Record<string, unknown>> {
 	 * // SQL: SELECT * FROM "blog"."users"
 	 * ```
 	 */
-	withSchema(schemaName: string): OrmInstance<DB>;
+	withSchema(schemaName: string): OrmInstance<DB, Inputs>;
 	/** Return a view whose reads omit schema default filters. */
-	withoutDefaultFilters(): OrmInstance<DB>;
+	withoutDefaultFilters(): OrmInstance<DB, Inputs>;
 
 	// =========================================================================
 	// Hierarchy List Methods (DX-022)
@@ -567,7 +613,9 @@ export interface OrmInstance<DB = Record<string, unknown>> {
 	 *   .execute();
 	 * ```
 	 */
-	updateAll<K extends keyof DB & string>(table: K): UpdateBuilder<DB[K]>;
+	updateAll<K extends keyof DB & string>(
+		table: K,
+	): UpdateBuilder<DB[K], void, InputFor<DB, Inputs, K>>;
 
 	/**
 	 * Start building a DELETE operation that affects all rows.
@@ -606,7 +654,7 @@ export interface OrmInstance<DB = Record<string, unknown>> {
 	 * ```
 	 */
 	transaction<T>(
-		fn: (tx: OrmInstance<DB>) => Promise<T>,
+		fn: (tx: OrmInstance<DB, Inputs>) => Promise<T>,
 		options?: TransactionOptions,
 	): Promise<T>;
 
@@ -620,7 +668,7 @@ export interface OrmInstance<DB = Record<string, unknown>> {
 	 * @returns Promise resolving to the callback's return value
 	 */
 	withPinnedConnection<T>(
-		fn: (pinned: OrmInstance<DB>) => Promise<T>,
+		fn: (pinned: OrmInstance<DB, Inputs>) => Promise<T>,
 		options?: PinnedConnectionOptions,
 	): Promise<T>;
 

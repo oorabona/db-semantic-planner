@@ -76,6 +76,48 @@ describe('ref()', () => {
 });
 
 describe('bigint js schema validation', () => {
+	it('infers exact decimal reads separately from numeric input and floating storage (#351)', () => {
+		const physicalType: string = 'numeric';
+		const definition = schema({
+			amounts: {
+				id: 'integer',
+				exact: 'decimal',
+				explicitText: { type: 'decimal', js: 'string' },
+				explicitNumber: { type: 'decimal', js: 'number' },
+				floating: { type: 'decimal', dbType: 'real' },
+				widened: { type: 'decimal', dbType: physicalType },
+			},
+		});
+		type Row = InferDB<typeof definition.definition>['amounts'];
+		expectTypeOf<Row['exact']>().toEqualTypeOf<string>();
+		expectTypeOf<Row['explicitText']>().toEqualTypeOf<string>();
+		expectTypeOf<Row['explicitNumber']>().toEqualTypeOf<number>();
+		expectTypeOf<Row['floating']>().toEqualTypeOf<number>();
+		expectTypeOf<Row['widened']>().toEqualTypeOf<string | number>();
+		expectTypeOf<
+			typeof definition.tables.amounts.exact._type
+		>().toEqualTypeOf<string>();
+		expectTypeOf<
+			typeof definition.tables.amounts.exact._sqlType
+		>().toEqualTypeOf<number>();
+		expectTypeOf<
+			typeof definition.tables.amounts.widened._type
+		>().toEqualTypeOf<string | number>();
+	});
+
+	it('rejects decimal bigint mode and floating-storage read modes (#351)', () => {
+		expect(() =>
+			schema({ amounts: { amount: { type: 'decimal', js: 'bigint' } } }),
+		).toThrow(/decimal read type must be 'number' or 'string'/);
+		for (const dbType of ['real', 'double precision']) {
+			expect(() =>
+				schema({
+					amounts: { amount: { type: 'decimal', dbType, js: 'number' } },
+				}),
+			).toThrow(/unavailable for floating storage/);
+		}
+	});
+
 	it('throws when js is used on a non-bigint column', () => {
 		expect(() =>
 			schema({
@@ -85,7 +127,7 @@ describe('bigint js schema validation', () => {
 				},
 			}),
 		).toThrow(
-			"column 'externalId': `js` read type is only valid on `type: 'bigint'` columns (got type 'uuid')",
+			"column 'externalId': `js` read type is only valid on `type: 'bigint'` or `type: 'decimal'` columns (got type 'uuid')",
 		);
 	});
 
@@ -101,7 +143,7 @@ describe('bigint js schema validation', () => {
 				},
 			}),
 		).toThrow(
-			"column 'userId': `js` read type is only valid on `type: 'bigint'` columns (got type 'uuid')",
+			"column 'userId': `js` read type is only valid on `type: 'bigint'` or `type: 'decimal'` columns (got type 'uuid')",
 		);
 	});
 
@@ -863,7 +905,7 @@ describe('Type Inference (ARCH-006)', () => {
 			expectTypeOf<DB['users']['active']>().toEqualTypeOf<boolean>();
 			expectTypeOf<DB['users']['createdAt']>().toEqualTypeOf<Date>();
 			expectTypeOf<DB['users']['metadata']>().toEqualTypeOf<JsonValue>();
-			expectTypeOf<DB['users']['balance']>().toEqualTypeOf<number>();
+			expectTypeOf<DB['users']['balance']>().toEqualTypeOf<string>();
 			expectTypeOf<DB['users']['bigId']>().toEqualTypeOf<bigint>();
 
 			// Assert compile-time types for posts table (including FK)
@@ -920,7 +962,7 @@ describe('Type Inference (ARCH-006)', () => {
 			// Numeric types → number
 			expectTypeOf<TestRow['intCol']>().toEqualTypeOf<number>();
 			expectTypeOf<TestRow['numCol']>().toEqualTypeOf<number>();
-			expectTypeOf<TestRow['decCol']>().toEqualTypeOf<number>();
+			expectTypeOf<TestRow['decCol']>().toEqualTypeOf<string>();
 
 			// BigInt → bigint
 			expectTypeOf<TestRow['bigCol']>().toEqualTypeOf<bigint>();

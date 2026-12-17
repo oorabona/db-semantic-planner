@@ -364,6 +364,7 @@ describe('projection envelope', () => {
 						kind: 'modelColumn',
 						table: 'events',
 						column: 'sequence',
+						readFamily: 'bigint',
 						js: 'bigint',
 					},
 					shape: { kind: 'scalar', cardinality: 'one' },
@@ -401,14 +402,21 @@ describe('projection envelope', () => {
 		expect(compiled.columnMetadata?.get('seq')).toEqual({
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 		expect(compiled.columnMetadata?.get('safeSequence')).toEqual({
 			table: 'events',
 			column: 'safeSequence',
+			readFamily: 'bigint',
 			js: 'number',
 		});
-		expect(compiled.columnMetadata?.has('legacySequence') ?? false).toBe(false);
+		expect(compiled.columnMetadata?.get('legacySequence')).toEqual({
+			table: 'events',
+			column: 'legacySequence',
+			js: 'bigint',
+			readFamily: 'bigint',
+		});
 		expect(compiled.columnMetadata?.has('label') ?? false).toBe(false);
 	});
 
@@ -481,6 +489,7 @@ describe('projection envelope', () => {
 				kind: 'modelColumn',
 				table: 'events',
 				column: 'sequence',
+				readFamily: 'bigint',
 				js: 'bigint',
 			},
 			shape: { kind: 'scalar', cardinality: 'one' },
@@ -489,11 +498,13 @@ describe('projection envelope', () => {
 			kind: 'scalarConvert',
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 		expect(finalizeEnvelope(source).columnMetadata?.get('sequence')).toEqual({
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 
@@ -515,7 +526,16 @@ describe('projection envelope', () => {
 			}),
 			[expressionOutput],
 		);
-		expect(finalizeEnvelope(expressionEnvelope).columnMetadata?.size).toBe(0);
+		expect(
+			finalizeEnvelope(expressionEnvelope).columnMetadata?.get(
+				'legacySequence',
+			),
+		).toEqual({
+			table: 'events',
+			column: 'legacySequence',
+			js: 'bigint',
+			readFamily: 'bigint',
+		});
 
 		const unknownShapeEnvelope = supplementOutputDescriptors(source, [
 			{
@@ -553,9 +573,15 @@ describe('projection envelope', () => {
 		expect(compiled.columnMetadata?.get('seq')).toEqual({
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
-		expect(compiled.columnMetadata?.has('legacySeq') ?? false).toBe(false);
+		expect(compiled.columnMetadata?.get('legacySeq')).toEqual({
+			table: 'events',
+			column: 'legacySequence',
+			js: 'bigint',
+			readFamily: 'bigint',
+		});
 	});
 
 	it('projectNamedFields preserves json_agg container shape through CTE-style passthrough', () => {
@@ -575,6 +601,7 @@ describe('projection envelope', () => {
 						kind: 'modelColumn',
 						table: 'events',
 						column: 'sequence',
+						readFamily: 'bigint',
 						js: 'bigint',
 					},
 					shape: {
@@ -602,6 +629,7 @@ describe('projection envelope', () => {
 			kind: 'nestedTransform',
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 		expect(finalizeEnvelope(projected).columnMetadata?.size).toBe(0);
@@ -748,6 +776,7 @@ describe('projection envelope', () => {
 		expect(compiled.columnMetadata?.get('sequence')).toEqual({
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 	});
@@ -816,6 +845,7 @@ describe('projection envelope', () => {
 					kind: 'modelColumn',
 					table: 'events',
 					column: 'safeSequence',
+					readFamily: 'bigint',
 					js: 'number',
 				},
 				shape: { kind: 'scalar', cardinality: 'one' },
@@ -826,11 +856,13 @@ describe('projection envelope', () => {
 		expect(compiled.columnMetadata?.get('sequence')).toEqual({
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 		expect(compiled.columnMetadata?.get('safeSequence')).toEqual({
 			table: 'events',
 			column: 'safeSequence',
+			readFamily: 'bigint',
 			js: 'number',
 		});
 	});

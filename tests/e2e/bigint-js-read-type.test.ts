@@ -17,10 +17,14 @@ import {
 } from '@dbsp/core';
 import { observeCompileCache } from '@dbsp/core/internal';
 import { compile as compileNql } from '@dbsp/nql';
-import { rebuildCompiledQuery } from '@dbsp/types/adapter-sdk';
+import {
+	compiledQueryFromProjection,
+	rebuildCompiledQuery,
+} from '@dbsp/types/adapter-sdk';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createPgAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
+import { encodeResultProjection } from '../../packages/adapter-pgsql/src/result-projection.js';
 import {
 	closeTestDb,
 	createSchema,
@@ -44,6 +48,39 @@ function submittedQueryText(input: unknown): string | undefined {
 	)
 		return input.text;
 	return undefined;
+}
+
+function submittedRowMode(input: unknown): unknown {
+	if (input instanceof pg.Query)
+		return (input as pg.Query & { _rowMode?: unknown })._rowMode;
+	return input && typeof input === 'object' && 'rowMode' in input
+		? input.rowMode
+		: undefined;
+}
+
+function observeSubmittedQueries(pool: pg.Pool) {
+	const calls: unknown[][] = [];
+	const originalQueries = new Map<pg.PoolClient, pg.PoolClient['query']>();
+	const onAcquire = (client: pg.PoolClient) => {
+		if (originalQueries.has(client)) return;
+		const original = client.query;
+		originalQueries.set(client, original);
+		client.query = ((...args: unknown[]) => {
+			calls.push(args);
+			return Reflect.apply(original, client, args);
+		}) as typeof client.query;
+	};
+	pool.on('acquire', onAcquire);
+	return {
+		calls,
+		clear: () => {
+			calls.length = 0;
+		},
+		stop: () => {
+			pool.off('acquire', onAcquire);
+			for (const [client, original] of originalQueries) client.query = original;
+		},
+	};
 }
 
 const bigintReadSchema = schema({
@@ -153,6 +190,990 @@ describe('#310 bigint js read type e2e', () => {
 	afterAll(async () => {
 		await dropSchema(SCHEMA);
 		await closeTestDb();
+	});
+
+	it('reads a declared bigint as bigint without a js option (#350)', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.default_bigint_samples (
+				id integer PRIMARY KEY, short_form bigint, long_form bigint, simple bigint NOT NULL
+			);
+			INSERT INTO ${SCHEMA}.default_bigint_samples VALUES
+				(1, -9223372036854775808, 9223372036854775807, 9007199254740993),
+				(2, NULL, NULL, 42);
+		`);
+		try {
+			const definition = schema({
+				default_bigint_samples: {
+					id: { type: 'integer', primaryKey: true },
+					shortForm: { type: 'bigint', nullable: true },
+					longForm: { type: 'bigint', nullable: true },
+					simple: 'bigint',
+				},
+			});
+			const orm = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(pool, {
+					dbCasing: 'snake_case',
+					schemaName: SCHEMA,
+				}),
+			});
+			await expect(
+				orm
+					.select('default_bigint_samples')
+					.orderBy('id')
+					.columns(['shortForm', 'longForm', 'simple'])
+					.all(),
+			).resolves.toStrictEqual([
+				{
+					shortForm: -9223372036854775808n,
+					longForm: 9223372036854775807n,
+					simple: 9007199254740993n,
+				},
+				{ shortForm: null, longForm: null, simple: 42n },
+			]);
+		} finally {
+			await pool.query(`DROP TABLE ${SCHEMA}.default_bigint_samples`);
+		}
+	});
+
+	it('protects a default bigint before JSON include hydration (#350)', async () => {
+		const definition = schema({
+			accounts: { id: { type: 'integer', primaryKey: true }, name: 'string' },
+			readings: {
+				id: { type: 'integer', primaryKey: true },
+				accountId: ref('accounts'),
+				observedAt: 'bigint',
+				safeMetric: 'bigint',
+			},
+		});
+		const orm = createOrm({
+			schema: definition,
+			adapter: createPgAdapter(await getTestPool(), {
+				dbCasing: 'snake_case',
+				schemaName: SCHEMA,
+			}),
+		});
+		const included = orm
+			.select('accounts')
+			.where(eq('id', 1))
+			.include('readings')
+			.columns(['id']);
+		await expect(included.execute()).resolves.toStrictEqual([
+			{
+				id: 1,
+				readings: [
+					{
+						id: 1,
+						accountId: 1,
+						observedAt: 9007199254740993n,
+						safeMetric: 42n,
+					},
+				],
+			},
+		]);
+		const streamed = [];
+		for await (const row of included.stream({ chunkSize: 1 }))
+			streamed.push(row);
+		expect(streamed).toStrictEqual([
+			{
+				id: 1,
+				account_readings_json: [
+					{
+						id: 1,
+						accountId: 1,
+						observedAt: '9007199254740993',
+						safeMetric: '42',
+					},
+				],
+			},
+		]);
+		await expect(
+			orm.nql`accounts | where id = 1 | select id, readings.* | flat`.all(),
+		).resolves.toStrictEqual([
+			{
+				id: 1,
+				'readings.id': 1,
+				'readings.accountId': 1,
+				'readings.observedAt': 9007199254740993n,
+				'readings.safeMetric': 42n,
+			},
+		]);
+	});
+
+	it('protects exact decimal text in JSON, flat and streamed includes (#351)', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.decimal_readings (
+				id integer PRIMARY KEY,
+				account_id integer NOT NULL REFERENCES ${SCHEMA}.accounts(id),
+				amount numeric NOT NULL,
+				exact_number numeric NOT NULL
+			);
+			INSERT INTO ${SCHEMA}.decimal_readings VALUES
+				(1, 1, 9007199254740993.125, 0.125),
+				(2, 2, 0.1, 0.1);
+		`);
+		try {
+			const definition = schema({
+				accounts: { id: { type: 'integer', primaryKey: true }, name: 'string' },
+				decimalReadings: {
+					id: { type: 'integer', primaryKey: true },
+					accountId: ref('accounts'),
+					amount: 'decimal',
+					exactNumber: { type: 'decimal', js: 'number' },
+				},
+			});
+			const orm = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(pool, {
+					dbCasing: 'snake_case',
+					schemaName: SCHEMA,
+				}),
+			});
+			const included = orm
+				.select('accounts')
+				.where(eq('id', 1))
+				.include('decimalReadings')
+				.columns(['id']);
+			await expect(included.all()).resolves.toStrictEqual([
+				{
+					id: 1,
+					decimalReadings: [
+						{
+							id: 1,
+							accountId: 1,
+							amount: '9007199254740993.125',
+							exactNumber: 0.125,
+						},
+					],
+				},
+			]);
+			const streamed = [];
+			for await (const row of included.stream({ chunkSize: 1 }))
+				streamed.push(row);
+			expect(streamed).toStrictEqual([
+				{
+					id: 1,
+					account_decimalReadings_json: [
+						{
+							id: 1,
+							accountId: 1,
+							amount: '9007199254740993.125',
+							exactNumber: '0.125',
+						},
+					],
+				},
+			]);
+			await expect(
+				orm.nql`accounts | where id = 1 | select id, decimalReadings.* | flat`.all(),
+			).resolves.toStrictEqual([
+				{
+					id: 1,
+					'decimalReadings.id': 1,
+					'decimalReadings.accountId': 1,
+					'decimalReadings.amount': '9007199254740993.125',
+					'decimalReadings.exactNumber': 0.125,
+				},
+			]);
+			await expect(
+				orm
+					.select('accounts')
+					.where(eq('id', 2))
+					.include('decimalReadings')
+					.columns(['id'])
+					.all(),
+			).rejects.toThrow(RangeError);
+		} finally {
+			await pool.query(`DROP TABLE ${SCHEMA}.decimal_readings`);
+		}
+	});
+
+	it('protects default decimal text in recursive relation includes (#351)', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.decimal_nodes (
+				id integer PRIMARY KEY,
+				parent_id integer REFERENCES ${SCHEMA}.decimal_nodes(id),
+				amount numeric NOT NULL
+			);
+			INSERT INTO ${SCHEMA}.decimal_nodes VALUES
+				(1, NULL, 0.125), (2, 1, 9007199254740993.125);
+		`);
+		try {
+			const definition = schema({
+				decimal_nodes: {
+					id: { type: 'integer', primaryKey: true },
+					parentId: ref('decimal_nodes', {
+						nullable: true,
+						as: 'parent',
+						inverse: 'children',
+						roles: { parent: 'parent', children: 'children' },
+					}),
+					amount: 'decimal',
+				},
+			});
+			const orm = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(pool, {
+					dbCasing: 'snake_case',
+					schemaName: SCHEMA,
+				}),
+			});
+			await expect(
+				orm
+					.select('decimal_nodes')
+					.where(eq('id', 1))
+					.include('children', { recursive: true, direction: 'descendants' })
+					.all(),
+			).resolves.toStrictEqual([
+				{
+					id: 1,
+					parentId: null,
+					amount: '0.125',
+					children: [
+						{
+							id: 1,
+							parentId: null,
+							amount: '0.125',
+							children: [
+								{
+									id: 2,
+									parentId: 1,
+									amount: '9007199254740993.125',
+									children: [],
+								},
+							],
+						},
+					],
+				},
+			]);
+		} finally {
+			await pool.query(`DROP TABLE ${SCHEMA}.decimal_nodes`);
+		}
+	});
+
+	it('carries a default bigint through NQL and a named CTE (#350)', async () => {
+		const definition = schema({
+			readings: {
+				id: { type: 'integer', primaryKey: true },
+				observedAt: 'bigint',
+			},
+		});
+		const orm = createOrm({
+			schema: definition,
+			adapter: createPgAdapter(await getTestPool(), {
+				dbCasing: 'snake_case',
+				schemaName: SCHEMA,
+			}),
+		});
+		await expect(
+			orm.nql`readings | where id = 1 | select observedAt | bind saved
+saved | select observedAt`.all(),
+		).resolves.toStrictEqual([{ observedAt: 9007199254740993n }]);
+		const cte = orm
+			.withCte('saved')
+			.as(orm.select('readings').where(eq('id', 1)).columns(['observedAt']))
+			.query((q) => q.select('saved').columns(['observedAt']));
+		await expect(cte.all()).resolves.toStrictEqual([
+			{ observedAt: 9007199254740993n },
+		]);
+	});
+
+	it('uses each reference declaration for exact and floating reads (#351)', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.decimal_parent (id real PRIMARY KEY);
+			CREATE TABLE ${SCHEMA}.decimal_child (
+				id integer PRIMARY KEY,
+				parent_id numeric REFERENCES ${SCHEMA}.decimal_parent(id)
+			);
+			INSERT INTO ${SCHEMA}.decimal_parent VALUES (1.5);
+			INSERT INTO ${SCHEMA}.decimal_child VALUES (1, 1.5);
+		`);
+		try {
+			const definition = schema({
+				decimal_parent: {
+					id: { type: 'decimal', dbType: 'real', primaryKey: true },
+				},
+				decimal_child: {
+					id: { type: 'integer', primaryKey: true },
+					parentId: ref('decimal_parent', { type: 'decimal', as: 'parent' }),
+				},
+			});
+			const orm = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(pool, {
+					dbCasing: 'snake_case',
+					schemaName: SCHEMA,
+				}),
+			});
+			await expect(
+				orm.select('decimal_parent').columns(['id']).all(),
+			).resolves.toStrictEqual([{ id: 1.5 }]);
+			await expect(
+				orm.select('decimal_child').columns(['parentId']).all(),
+			).resolves.toStrictEqual([{ parentId: '1.5' }]);
+		} finally {
+			await pool.query(
+				`DROP TABLE ${SCHEMA}.decimal_child, ${SCHEMA}.decimal_parent`,
+			);
+		}
+	});
+
+	it('reads an exact decimal string on text and binary clients (#351)', async () => {
+		const pool = await getTestPool();
+		const binaryConfig = {
+			connectionString: process.env.DATABASE_URL,
+			binary: true,
+		};
+		const binaryPool = new pg.Pool(binaryConfig);
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.decimal_samples (
+				id integer PRIMARY KEY, amount numeric, blob bytea,
+				doc jsonb, created timestamptz, tags integer[]
+			);
+			INSERT INTO ${SCHEMA}.decimal_samples VALUES
+				(1, 99999999999999999999999999.1234567890123456789000,
+				 decode('4142', 'hex'), '{"label":"ok"}'::jsonb,
+				 '2000-01-01T00:00:00+00'::timestamptz, ARRAY[1, 2]);
+		`);
+		try {
+			const definition = schema({
+				decimal_samples: {
+					id: { type: 'integer', primaryKey: true },
+					amount: 'decimal',
+					blob: { type: 'text', dbType: 'bytea' },
+					doc: 'jsonb',
+					created: 'timestamp',
+					tags: { type: 'text', dbType: 'integer[]' },
+				},
+			});
+			for (const client of [pool, binaryPool]) {
+				const orm = createOrm({
+					schema: definition,
+					adapter: createPgAdapter(client, { schemaName: SCHEMA }),
+				});
+				await expect(
+					orm
+						.select('decimal_samples')
+						.where(eq('id', 1))
+						.columns(['amount'])
+						.all(),
+				).resolves.toStrictEqual([
+					{ amount: '99999999999999999999999999.1234567890123456789000' },
+				]);
+				await expect(
+					orm
+						.select('decimal_samples')
+						.where(eq('id', 1))
+						.columns(['amount', 'blob', 'doc', 'created', 'tags'])
+						.all(),
+				).resolves.toStrictEqual([
+					{
+						amount: '99999999999999999999999999.1234567890123456789000',
+						blob: Buffer.from([65, 66]),
+						doc: { label: 'ok' },
+						created: new Date('2000-01-01T00:00:00.000Z'),
+						tags: [1, 2],
+					},
+				]);
+			}
+			const preparedClient = await binaryPool.connect();
+			const namedQueries = vi.spyOn(preparedClient, 'query');
+			try {
+				const preparedOrm = createOrm({
+					schema: definition,
+					adapter: createPgAdapter(preparedClient, {
+						borrowedClient: true,
+						preparedStatements: true,
+						schemaName: SCHEMA,
+					}),
+				});
+				const preparedRead = preparedOrm
+					.select('decimal_samples')
+					.where(eq('id', 1))
+					.columns(['amount']);
+				for (let run = 0; run < 3; run++) {
+					await expect(preparedRead.all()).resolves.toStrictEqual([
+						{ amount: '99999999999999999999999999.1234567890123456789000' },
+					]);
+				}
+				const submitted = namedQueries.mock.calls
+					.map(([query]) => query as unknown)
+					.filter(
+						(
+							query,
+						): query is pg.Query & {
+							text: string;
+							name?: string;
+							binary?: boolean;
+						} =>
+							query instanceof pg.Query &&
+							'text' in query &&
+							typeof query.text === 'string' &&
+							query.text === preparedRead.dump().sql,
+					);
+				expect(submitted).toHaveLength(3);
+				expect(submitted[0]?.name).toBeUndefined();
+				expect(submitted[1]?.name).toMatch(/^dbsp_ps_/);
+				expect(submitted[2]?.name).toBe(submitted[1]?.name);
+				expect(submitted.map((query) => query.binary)).toStrictEqual([
+					false,
+					false,
+					false,
+				]);
+			} finally {
+				namedQueries.mockRestore();
+				preparedClient.release();
+			}
+			const raw = await binaryPool.query({
+				text: `SELECT amount, blob, doc FROM ${SCHEMA}.decimal_samples WHERE id = $1`,
+				values: [1],
+			});
+			expect(typeof raw.rows[0]?.amount).toBe('number');
+			expect(typeof raw.rows[0]?.blob).toBe('string');
+			expect(typeof raw.rows[0]?.doc).toBe('string');
+			const parserClient = await pool.connect();
+			const originalNumericParser = parserClient.getTypeParser(1700, 'text');
+			const originalBigintParser = parserClient.getTypeParser(20, 'text');
+			try {
+				parserClient.setTypeParser(1700, 'text', Number);
+				parserClient.setTypeParser(20, 'text', Number);
+				const rawNumeric = await parserClient.query(
+					`SELECT amount FROM ${SCHEMA}.decimal_samples WHERE id = 1`,
+				);
+				expect(typeof rawNumeric.rows[0]?.amount).toBe('number');
+				const orm = createOrm({
+					schema: definition,
+					adapter: createPgAdapter(parserClient, {
+						schemaName: SCHEMA,
+						borrowedClient: true,
+					}),
+				});
+				await expect(
+					orm
+						.select('decimal_samples')
+						.where(eq('id', 1))
+						.columns(['amount'])
+						.all(),
+				).resolves.toStrictEqual([
+					{ amount: '99999999999999999999999999.1234567890123456789000' },
+				]);
+			} finally {
+				parserClient.setTypeParser(1700, 'text', originalNumericParser);
+				parserClient.setTypeParser(20, 'text', originalBigintParser);
+				parserClient.release();
+			}
+			const writeOrm = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(pool, { schemaName: SCHEMA }),
+			});
+			const inserted = await writeOrm
+				.insert('decimal_samples')
+				.values({ id: 2, amount: 0.125 })
+				.returning(['amount'])
+				.execute();
+			expect(inserted).toStrictEqual([{ amount: '0.125' }]);
+			const saved = inserted[0]!.amount;
+			await writeOrm
+				.modify(writeOrm.tables.decimal_samples)
+				.set({ amount: saved })
+				.where(eq('id', 2))
+				.execute();
+			await expect(
+				writeOrm
+					.select('decimal_samples')
+					.where({ amount: 0.125 })
+					.columns(['amount'])
+					.all(),
+			).resolves.toContainEqual({ amount: '0.125' });
+			await expect(
+				writeOrm
+					.from(writeOrm.tables.decimal_samples)
+					.where(eq(writeOrm.tables.decimal_samples.amount, saved))
+					.columns(['amount'])
+					.all(),
+			).resolves.toContainEqual({ amount: '0.125' });
+			await expect(
+				writeOrm
+					.into(writeOrm.tables.decimal_samples)
+					.values({ id: 3, amount: saved })
+					.returning(['amount'])
+					.execute(),
+			).resolves.toStrictEqual([{ amount: '0.125' }]);
+		} finally {
+			await binaryPool.end();
+			await pool.query(`DROP TABLE ${SCHEMA}.decimal_samples`);
+		}
+	});
+
+	it('uses the selected pool member parser for untyped peers beside a decimal read (#351)', async () => {
+		const setup = await getTestPool();
+		await setup.query(`
+			CREATE TABLE ${SCHEMA}.decimal_parser_members (
+				id integer PRIMARY KEY, amount numeric, marker text
+			);
+			INSERT INTO ${SCHEMA}.decimal_parser_members VALUES (1, 0.125, 'peer');
+		`);
+		const members = new pg.Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 2,
+		});
+		let first: pg.PoolClient | undefined;
+		let second: pg.PoolClient | undefined;
+		let heldSecond: pg.PoolClient | undefined;
+		try {
+			const definition = schema({
+				decimal_parser_members: {
+					id: { type: 'integer', primaryKey: true },
+					amount: 'decimal',
+					marker: 'text',
+				},
+			});
+			const orm = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(members, { schemaName: SCHEMA }),
+			});
+			const read = () =>
+				orm
+					.select('decimal_parser_members')
+					.columns(['amount', 'marker'])
+					.all();
+			first = await members.connect();
+			second = await members.connect();
+			first.setTypeParser(25, 'text', (value) => `A:${value}`);
+			second.setTypeParser(25, 'text', (value) => `B:${value}`);
+			second.release();
+			second = undefined;
+			await expect(read()).resolves.toStrictEqual([
+				{ amount: '0.125', marker: 'B:peer' },
+			]);
+			heldSecond = await members.connect();
+			first.release();
+			first = undefined;
+			await expect(read()).resolves.toStrictEqual([
+				{ amount: '0.125', marker: 'A:peer' },
+			]);
+		} finally {
+			first?.release();
+			second?.release();
+			heldSecond?.release();
+			await members.end();
+			await setup.query(`DROP TABLE ${SCHEMA}.decimal_parser_members`);
+		}
+	});
+
+	it('releases a failed text transport after the first described row (#351)', async () => {
+		const binaryConfig = {
+			connectionString: process.env.DATABASE_URL,
+			binary: true,
+			max: 1,
+		};
+		const pool = new pg.Pool(binaryConfig);
+		const removed: pg.PoolClient[] = [];
+		pool.on('remove', (client) => removed.push(client));
+		let sawFirstRow = false;
+		try {
+			const first = await pool.connect();
+			const originalQuery = first.query.bind(first);
+			first.query = ((...args: unknown[]) => {
+				const input = args[0];
+				const statement = (input as pg.Query & { text?: string })?.text;
+				if (
+					input instanceof pg.Query &&
+					statement?.includes('generate_series')
+				) {
+					input.once('row', () => {
+						sawFirstRow = true;
+						const connection = first as unknown as {
+							connection: { stream: { destroy(error: Error): void } };
+						};
+						connection.connection.stream.destroy(new Error('wire interrupted'));
+					});
+				}
+				return Reflect.apply(originalQuery, first, args);
+			}) as typeof first.query;
+			first.release();
+
+			const adapter = createPgAdapter(pool);
+			const compiled = (statement: string) =>
+				compiledQueryFromProjection({
+					sql: statement,
+					parameters: [],
+					columnMetadata: new Map(),
+					resultProjection: encodeResultProjection(statement, {
+						targets: [
+							{
+								conversion: {
+									table: 'numbers',
+									column: 'amount',
+									js: 'string',
+									readFamily: 'decimal',
+								},
+							},
+						],
+					}),
+				});
+			await expect(
+				adapter.execute(
+					compiled(
+						'SELECT n::numeric AS amount FROM generate_series(1, 100000) AS n',
+					),
+				),
+			).rejects.toThrow('wire interrupted');
+			expect(sawFirstRow).toBe(true);
+			await expect(
+				adapter.execute(compiled('SELECT 9::numeric AS amount')),
+			).resolves.toStrictEqual([{ amount: '9' }]);
+			expect(removed).toContain(first);
+		} finally {
+			await pool.end();
+		}
+	});
+
+	it('keeps decimal text transport and number refusals on cache hits (#351)', async () => {
+		const setup = await getTestPool();
+		await setup.query(`
+			CREATE TABLE ${SCHEMA}.decimal_cache_readings (id integer PRIMARY KEY, amount numeric);
+			INSERT INTO ${SCHEMA}.decimal_cache_readings VALUES (1, 0.125), (2, 0.1);
+		`);
+		const binaryConfig = {
+			connectionString: process.env.DATABASE_URL,
+			binary: true,
+		};
+		const pool = new pg.Pool(binaryConfig);
+		try {
+			const definition = schema({
+				decimal_cache_readings: {
+					id: { type: 'integer', primaryKey: true },
+					amount: { type: 'decimal', js: 'number' },
+				},
+			});
+			const adapter = createPgAdapter(pool, { schemaName: SCHEMA });
+			const orm = createOrm({ schema: definition, adapter });
+			const read = (id: number) =>
+				orm
+					.select('decimal_cache_readings')
+					.where(eq('id', id))
+					.columns(['amount']);
+			const hitsBefore = observeCompileCache().hits;
+			for (let run = 0; run < 3; run++) {
+				await expect(read(1).all()).resolves.toStrictEqual([{ amount: 0.125 }]);
+			}
+			const warmError = await read(2)
+				.all()
+				.then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+			expect(warmError).toBeInstanceOf(RangeError);
+			expect(observeCompileCache().hits - hitsBefore).toBe(2);
+			const coldOrm = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(pool, { schemaName: SCHEMA }),
+				compileCache: false,
+			});
+			const coldRead = (id: number) =>
+				coldOrm
+					.select('decimal_cache_readings')
+					.where(eq('id', id))
+					.columns(['amount']);
+			await expect(coldRead(1).all()).resolves.toStrictEqual([
+				{ amount: 0.125 },
+			]);
+			const coldError = await coldRead(2)
+				.all()
+				.then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+			expect(coldError).toBeInstanceOf(RangeError);
+			expect((warmError as Error).message).toBe((coldError as Error).message);
+		} finally {
+			await pool.end();
+			await setup.query(`DROP TABLE ${SCHEMA}.decimal_cache_readings`);
+		}
+	});
+
+	it('keeps exact numeric and decimal spellings, sentinels and nulls (#351)', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.decimal_spellings (
+				id integer PRIMARY KEY, numeric_value numeric, decimal_value decimal
+			);
+			INSERT INTO ${SCHEMA}.decimal_spellings VALUES
+				(1, 99999999999999999999999999.1234567890123456789000, 0.1000000000000000000000000000000001),
+				(2, -1.000, NULL),
+				(3, 'NaN'::numeric, 'Infinity'::numeric),
+				(4, '-Infinity'::numeric, NULL);
+		`);
+		try {
+			const definition = schema({
+				decimal_spellings: {
+					id: { type: 'integer', primaryKey: true },
+					numericValue: { type: 'decimal', dbType: 'numeric', nullable: true },
+					decimalValue: { type: 'decimal', dbType: 'decimal', nullable: true },
+				},
+			});
+			const orm = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(pool, {
+					dbCasing: 'snake_case',
+					schemaName: SCHEMA,
+				}),
+			});
+			await expect(
+				orm
+					.select('decimal_spellings')
+					.orderBy('id')
+					.columns(['numericValue', 'decimalValue'])
+					.all(),
+			).resolves.toStrictEqual([
+				{
+					numericValue: '99999999999999999999999999.1234567890123456789000',
+					decimalValue: '0.1000000000000000000000000000000001',
+				},
+				{ numericValue: '-1.000', decimalValue: null },
+				{ numericValue: 'NaN', decimalValue: 'Infinity' },
+				{ numericValue: '-Infinity', decimalValue: null },
+			]);
+		} finally {
+			await pool.query(`DROP TABLE ${SCHEMA}.decimal_spellings`);
+		}
+	});
+
+	it('accepts only exact decimal numbers whose SQL parameter text preserves the value (#351)', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.decimal_number_samples (id integer PRIMARY KEY, amount numeric);
+			INSERT INTO ${SCHEMA}.decimal_number_samples VALUES
+				(1, 0.125), (2, -1.000), (3, 9007199254740992),
+				(4, 0.1), (5, 9007199254740993),
+				(6, 1152921504606846976), (7, 'NaN'::numeric), (8, NULL),
+				(9, 1e1000), (10, 1e-1000),
+				(11, 'Infinity'::numeric), (12, '-Infinity'::numeric);
+		`);
+		try {
+			const definition = schema({
+				decimal_number_samples: {
+					id: { type: 'integer', primaryKey: true },
+					amount: { type: 'decimal', js: 'number', nullable: true },
+				},
+			});
+			const orm = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(pool, { schemaName: SCHEMA }),
+			});
+			const read = (id: number) =>
+				orm
+					.select('decimal_number_samples')
+					.where(eq('id', id))
+					.columns(['amount'])
+					.all();
+			for (const [id, value] of [
+				[1, 0.125],
+				[2, -1],
+				[3, 9007199254740992],
+				[8, null],
+			] as const) {
+				await expect(read(id)).resolves.toStrictEqual([{ amount: value }]);
+			}
+			for (const id of [4, 5, 6, 7, 9, 10, 11, 12]) {
+				await expect(read(id)).rejects.toThrow(RangeError);
+			}
+		} finally {
+			await pool.query(`DROP TABLE ${SCHEMA}.decimal_number_samples`);
+		}
+	});
+
+	it('reports a completed RETURNING write to error hooks and preserves transaction outcomes (#351)', async () => {
+		const pool = await getTestPool();
+		const verificationPool = new pg.Pool({ ...pool.options, max: 1 });
+		await pool.query(
+			`CREATE TABLE ${SCHEMA}.decimal_returning (id integer PRIMARY KEY, amount numeric)`,
+		);
+		try {
+			const definition = schema({
+				decimal_returning: {
+					id: { type: 'integer', primaryKey: true },
+					amount: { type: 'decimal', js: 'number' },
+				},
+			});
+			const errors: Error[] = [];
+			const successes: unknown[] = [];
+			let replaceError = false;
+			const hooks = createHookManager()
+				.afterMutation((_context, rows) => {
+					successes.push(rows);
+					return rows;
+				})
+				.onError((context) => {
+					errors.push(context.error);
+					expect(context.phase).toBe('beforeMutation');
+					return replaceError
+						? new Error('replacement after executed write')
+						: undefined;
+				});
+			const orm = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(pool, { schemaName: SCHEMA }),
+				hooks,
+			});
+			const write = (target: typeof orm, id: number) =>
+				target
+					.insert('decimal_returning')
+					.values({ id, amount: 0.1 })
+					.returning(['amount'])
+					.execute();
+			const readStored = async () =>
+				(
+					await verificationPool.query(
+						`SELECT id, amount::text AS amount FROM ${SCHEMA}.decimal_returning ORDER BY id`,
+					)
+				).rows;
+
+			await expect(write(orm, 1)).rejects.toThrow(
+				/statement executed.*decimal.*amount/,
+			);
+			expect(errors).toHaveLength(1);
+			expect(errors[0]).toBeInstanceOf(RangeError);
+			expect(
+				(errors[0] as Error & { statementExecuted?: boolean })
+					.statementExecuted,
+			).toBe(true);
+			expect(errors[0]?.message).not.toContain('0.1');
+			expect(successes).toEqual([]);
+			expect(await readStored()).toStrictEqual([{ id: 1, amount: '0.1' }]);
+
+			await expect(
+				orm.transaction((tx) => write(tx as typeof orm, 2)),
+			).rejects.toThrow(/statement executed/);
+			expect(await readStored()).toStrictEqual([{ id: 1, amount: '0.1' }]);
+
+			await orm.transaction(async (tx) => {
+				await expect(write(tx as typeof orm, 3)).rejects.toThrow(
+					/statement executed/,
+				);
+				await tx.raw('SELECT 1');
+			});
+			expect(await readStored()).toStrictEqual([
+				{ id: 1, amount: '0.1' },
+				{ id: 3, amount: '0.1' },
+			]);
+
+			replaceError = true;
+			await expect(write(orm, 4)).rejects.toThrow(
+				'replacement after executed write',
+			);
+			expect(errors).toHaveLength(4);
+			expect(
+				errors.every((error) => error.message.includes('statement executed')),
+			).toBe(true);
+			expect(successes).toEqual([]);
+			expect(await readStored()).toStrictEqual([
+				{ id: 1, amount: '0.1' },
+				{ id: 3, amount: '0.1' },
+				{ id: 4, amount: '0.1' },
+			]);
+		} finally {
+			await verificationPool.end();
+			await pool.query(`DROP TABLE ${SCHEMA}.decimal_returning`);
+		}
+	});
+
+	it('refuses incompatible numeric union conversions from the returned type (#351)', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.union_bigint_number (id integer PRIMARY KEY, amount bigint);
+			CREATE TABLE ${SCHEMA}.union_decimal_number (id integer PRIMARY KEY, amount numeric);
+			INSERT INTO ${SCHEMA}.union_bigint_number VALUES (1, 42);
+			INSERT INTO ${SCHEMA}.union_decimal_number VALUES (2, 0.125);
+		`);
+		try {
+			const definition = schema({
+				union_bigint_number: {
+					id: 'integer',
+					amount: { type: 'bigint', js: 'number' },
+				},
+				union_decimal_number: {
+					id: 'integer',
+					amount: { type: 'decimal', js: 'number' },
+				},
+			});
+			const adapter = createPgAdapter(pool, { schemaName: SCHEMA });
+			const orm = createOrm({ schema: definition, adapter });
+			const read = (id: number) =>
+				orm
+					.select('union_bigint_number')
+					.where(eq('id', id))
+					.columns(['amount'])
+					.unionAll(
+						orm
+							.select('union_decimal_number')
+							.where(eq('id', id + 1))
+							.columns(['amount']) as never,
+					);
+			for (const id of [1, 99]) {
+				const query = read(id);
+				const dumped = query.dump();
+				const described = await pool.query({
+					text: dumped.sql,
+					values: [...dumped.params],
+				});
+				expect(described.fields[0]?.dataTypeID).toBe(1700);
+				await expect(query.all()).rejects.toThrow(
+					/align the set-operation branches/,
+				);
+			}
+			const reversed = orm
+				.select('union_decimal_number')
+				.columns(['amount'])
+				.unionAll(
+					orm.select('union_bigint_number').columns(['amount']) as never,
+				);
+			await expect(reversed.all()).rejects.toThrow(
+				/align the set-operation branches/,
+			);
+			const losslessDefinition = schema({
+				union_bigint_number: {
+					id: 'integer',
+					amount: { type: 'bigint', js: 'string' },
+				},
+				union_decimal_number: { id: 'integer', amount: 'decimal' },
+			});
+			const lossless = createOrm({ schema: losslessDefinition, adapter });
+			const exactUnion = lossless
+				.select('union_bigint_number')
+				.columns(['amount'])
+				.unionAll(
+					lossless.select('union_decimal_number').columns(['amount']) as never,
+				);
+			expect(
+				adapter
+					.compileSetOperation(exactUnion.intent, losslessDefinition.model)
+					.columnMetadata?.get('amount'),
+			).toBeUndefined();
+			await expect(exactUnion.all()).resolves.toStrictEqual([
+				{ amount: '42' },
+				{ amount: '0.125' },
+			]);
+			const collectEmptyCursor = async () => {
+				for await (const _row of adapter.stream(
+					adapter.compileSetOperation(read(99).intent, definition.model),
+					{ chunkSize: 1 },
+				)) {
+					throw new Error('The empty union returned a row');
+				}
+			};
+			await expect(collectEmptyCursor()).rejects.toThrow(
+				/align the set-operation branches/,
+			);
+		} finally {
+			await pool.query(
+				`DROP TABLE ${SCHEMA}.union_decimal_number, ${SCHEMA}.union_bigint_number`,
+			);
+		}
 	});
 
 	it('keeps distinct public keys for identical SQL labels (#1447)', async () => {
@@ -308,7 +1329,12 @@ rr | select *`.all(),
 			expect([...(compiled.columnMetadata ?? [])]).toEqual([
 				[
 					'observed_at',
-					{ table: 'star_roots', column: 'observedAt', js: 'bigint' },
+					{
+						table: 'star_roots',
+						column: 'observedAt',
+						js: 'bigint',
+						readFamily: 'bigint',
+					},
 				],
 			]);
 			expect([...(compiled.outputKeyMap ?? [])]).toEqual([
@@ -407,6 +1433,7 @@ rr | select *`.all(),
 				table: 'union_roots',
 				column: 'amount',
 				js: 'bigint',
+				readFamily: 'bigint',
 			});
 			await expect(read.all()).rejects.toThrow(
 				/position of "amount" is ambiguous/,
@@ -443,18 +1470,28 @@ rr | select *`.all(),
 			for (const [last, expectedMetadata, expectedRows] of [
 				[
 					'amount',
-					{ table: 'union_roots', column: 'amount', js: 'bigint' },
+					{
+						table: 'union_roots',
+						column: 'amount',
+						js: 'bigint',
+						readFamily: 'bigint',
+					},
 					[
-						{ id: 1, amount: '42', tail: 42n },
-						{ id: 2, amount: '9', tail: 1n },
+						{ id: 1, amount: 42n, tail: 42n },
+						{ id: 2, amount: 9n, tail: 1n },
 					],
 				],
 				[
 					'legacy',
-					undefined,
+					{
+						table: 'union_roots',
+						column: 'amount',
+						js: 'bigint',
+						readFamily: 'bigint',
+					},
 					[
-						{ id: 1, amount: 42n, tail: '42' },
-						{ id: 2, amount: 1n, tail: '9' },
+						{ id: 1, amount: 42n, tail: 42n },
+						{ id: 2, amount: 1n, tail: 9n },
 					],
 				],
 			] as const) {
@@ -485,11 +1522,16 @@ rr | select *`.all(),
 						adapter
 							.compileSetOperation(nested.intent, db.model)
 							.columnMetadata?.get('tail'),
-					).toBeUndefined();
+					).toEqual({
+						table: 'union_roots',
+						column: 'amount',
+						js: 'bigint',
+						readFamily: 'bigint',
+					});
 					await expect(nested.all()).resolves.toEqual([
-						{ id: 1, amount: 42n, tail: '42' },
-						{ id: 2, amount: 1n, tail: '9' },
-						{ id: 2, amount: 1n, tail: '1' },
+						{ id: 1, amount: 42n, tail: 42n },
+						{ id: 2, amount: 1n, tail: 9n },
+						{ id: 2, amount: 1n, tail: 1n },
 					]);
 				}
 			}
@@ -693,6 +1735,15 @@ rr | select *`.all(),
 		expect(Object.getOwnPropertyDescriptor(proto, '__proto__')?.value).toEqual({
 			n: 7,
 		});
+		const [numericProto] = await orm
+			.select('readings')
+			.where(eq('id', 1))
+			.columns([exprRef('readings.observedAt').as('__proto__')])
+			.all();
+		expect(Object.getPrototypeOf(numericProto)).toBe(Object.prototype);
+		expect(
+			Object.getOwnPropertyDescriptor(numericProto, '__proto__')?.value,
+		).toBe(9007199254740993n);
 	});
 
 	it('rejects distinct server labels with one public key in a set operation', async () => {
@@ -722,7 +1773,7 @@ rr | select *`.all(),
 
 	it('checks the actual result description on a warm cache hit', async () => {
 		const pool = await getTestPool();
-		const submissions = vi.spyOn(pool, 'query');
+		const submissions = observeSubmittedQueries(pool);
 		const db = schema({
 			cacheReadings: {
 				id: { type: 'integer', primaryKey: true },
@@ -782,7 +1833,7 @@ rr | select *`.all(),
 				{ id: 1, observedAt: 9007199254740993n },
 			]);
 			const expectedSql = read(1).dump().sql;
-			submissions.mockClear();
+			submissions.clear();
 			await pool.query(
 				`ALTER TABLE ${SCHEMA}.cache_readings ADD COLUMN "observedAt" bigint DEFAULT 0`,
 			);
@@ -790,15 +1841,15 @@ rr | select *`.all(),
 			await expect(read(1).all()).rejects.toThrow(
 				/duplicate public key "observedAt"/,
 			);
-			const submittedRead = submissions.mock.calls.filter(
+			const submittedRead = submissions.calls.filter(
 				([input]) => submittedQueryText(input) === expectedSql,
 			);
 			expect(submittedRead).toHaveLength(1);
 			expect(submittedRead[0]?.[0]).toMatchObject({
 				text: expectedSql,
 				values: [1],
-				rowMode: 'array',
 			});
+			expect(submittedRowMode(submittedRead[0]?.[0])).toBe('array');
 			const cacheAfter = observeCompileCache();
 			expect(cacheAfter.hits - cacheBefore.hits).toBe(1);
 			expect(cacheAfter.compiles - cacheBefore.compiles).toBe(
@@ -813,7 +1864,7 @@ rr | select *`.all(),
 			await expect(cold.all()).rejects.toThrow(
 				/duplicate public key "observedAt"/,
 			);
-			const readSubmissions = submissions.mock.calls
+			const readSubmissions = submissions.calls
 				.map(([input]) => input)
 				.filter((input) => submittedQueryText(input) === expectedSql);
 			expect(readSubmissions).toHaveLength(2);
@@ -821,12 +1872,12 @@ rr | select *`.all(),
 				expect(submission).toMatchObject({
 					text: expectedSql,
 					values: [1],
-					rowMode: 'array',
 				});
-				expect(submission).not.toHaveProperty('name');
+				expect(submittedRowMode(submission)).toBe('array');
+				expect((submission as { name?: unknown }).name).toBeUndefined();
 			}
 		} finally {
-			submissions.mockRestore();
+			submissions.stop();
 			await pool.query(`DROP TABLE ${SCHEMA}.cache_readings`);
 		}
 	});
@@ -858,15 +1909,15 @@ rr | select *`.all(),
 				.where(eq('id', 1))
 				.set({ observedAt: 9n })
 				.returning(['*'] as never);
-			const submitted = vi.spyOn(pool, 'query');
+			const submitted = observeSubmittedQueries(pool);
 			try {
 				await expect(update.execute()).rejects.toThrow(
 					/statement executed.*duplicate public key "observedAt"/,
 				);
 				const updateSql = update.dump().sql;
-				expect(submittedSql(submitted.mock.calls, updateSql)).toHaveLength(1);
+				expect(submittedSql(submitted.calls, updateSql)).toHaveLength(1);
 			} finally {
-				submitted.mockRestore();
+				submitted.stop();
 			}
 			expect(
 				(
@@ -920,16 +1971,16 @@ rr | select *`.all(),
 				.where(eq('id', 0))
 				.set({ observedAt: 9n })
 				.returning(['*'] as never);
-			const emptySubmissions = vi.spyOn(pool, 'query');
+			const emptySubmissions = observeSubmittedQueries(pool);
 			try {
 				await expect(emptyUpdate.execute()).rejects.toThrow(
 					/statement executed.*duplicate public key "observedAt"/,
 				);
 				expect(
-					submittedSql(emptySubmissions.mock.calls, emptyUpdate.dump().sql),
+					submittedSql(emptySubmissions.calls, emptyUpdate.dump().sql),
 				).toHaveLength(1);
 			} finally {
-				emptySubmissions.mockRestore();
+				emptySubmissions.stop();
 			}
 		} finally {
 			await pool.query(`DROP TABLE ${SCHEMA}.returning_readings`);

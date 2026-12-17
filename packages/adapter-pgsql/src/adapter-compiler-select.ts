@@ -73,6 +73,7 @@ import {
 	type ProjectionEnvelope,
 	supplementOutputDescriptors,
 } from './projection-envelope.js';
+import { modelColumnReadSource } from './read-policy.js';
 import { MAX_DEPTH_LIMIT } from './recursive/cte-compiler.js';
 import {
 	assertProjectedJsonContainerCanBeAggregated,
@@ -926,18 +927,12 @@ function buildTrustedRelationColumnOutputDescriptor(
 				trusted.selectedColumn,
 	);
 	if (table === undefined || column === undefined) return undefined;
-	const js = column.type === 'bigint' ? column.js : undefined;
 	return {
 		outputKey:
 			decision.alias ??
 			declaredColumnName(deps.declaredNames, table.name, column.name),
 		logicalKey: decision.alias ?? column.name,
-		source: {
-			kind: 'modelColumn',
-			table: table.name,
-			column: column.name,
-			...(js !== undefined ? { js } : {}),
-		},
+		source: modelColumnReadSource(table.name, column),
 		shape,
 	};
 }
@@ -1037,12 +1032,7 @@ function buildPhysicalRelationColumnOutputDescriptor(
 			decision.alias ??
 			declaredColumnName(deps.declaredNames, table.name, column.name),
 		logicalKey: decision.alias ?? column.name,
-		source: {
-			kind: 'modelColumn',
-			table: table.name,
-			column: column.name,
-			...(column.js !== undefined ? { js: column.js } : {}),
-		},
+		source: modelColumnReadSource(table.name, column),
 		shape: { kind: 'scalar', cardinality: 'one' },
 	};
 }

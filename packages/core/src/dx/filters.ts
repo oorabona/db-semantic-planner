@@ -173,9 +173,9 @@ export type ExpressionLeftOperand = Exclude<
 >;
 
 type ComparisonFilter = {
-	<T extends string, C extends string, V>(
-		field: ColumnRef<T, C, V>,
-		value: V | ValueExpression,
+	<T extends string, C extends string, V, TSql>(
+		field: ColumnRef<T, C, V, TSql>,
+		value: V | TSql | ValueExpression,
 	): WhereComparisonIntent;
 	(field: string, value: unknown): WhereComparisonIntent;
 	(field: ExpressionLeftOperand, value: unknown): WhereExpressionIntent;

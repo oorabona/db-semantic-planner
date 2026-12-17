@@ -27,7 +27,7 @@ function formatValue(value: unknown): string {
 
 function conversionError(
 	value: unknown,
-	target: Exclude<ColumnJsReadType, 'string'>,
+	target: ColumnJsReadType,
 	ctx: BigintJsReadConversionContext,
 	reason: string,
 ): RangeError {
@@ -82,7 +82,13 @@ export function convertBigintJsReadValue(
 
 	switch (js) {
 		case 'string':
-			return value;
+			if (typeof value === 'string') return value;
+			throw conversionError(
+				value,
+				'string',
+				ctx,
+				'expected exact integer text',
+			);
 		case 'bigint':
 			return toStrictBigInt(value, 'bigint', ctx);
 		case 'number': {
