@@ -72,7 +72,7 @@ import type {
 } from '@dbsp/types';
 import {
 	assertCompiledQuery,
-	projectionlessCompiledQuery,
+	compiledQueryFromProjection,
 	requiresUnnamedCompiledQuery,
 } from '@dbsp/types/adapter-sdk';
 import type { ConnectionAvailability } from '@dbsp/types/internal';
@@ -137,7 +137,6 @@ import {
 	sourceClassifier,
 } from './binding-registry.js';
 import {
-	guardNativeArrayCalls,
 	guardTypedArrayValue,
 	isKnownNativeArrayType,
 } from './column-array-null-guard.js';
@@ -175,6 +174,7 @@ import {
 	getCachedPgPhysicalModel,
 } from './declared-name-resolver.js';
 import { deparseQuoted } from './deparse.js';
+import { describeArrayInput } from './describe-array-input.js';
 import { type CompilerContext, createCompilerState } from './handlers/types.js';
 import {
 	type IntrospectedModelIR,
@@ -187,6 +187,13 @@ import {
 	matchInputResultFor,
 	requireMatchInputArrayTerminal,
 } from './mutations/insert-match-input.js';
+import {
+	type ArrayInputCheck,
+	type ArrayInputSite,
+	arrayInputCheck,
+	arrayInputSites,
+	captureArrayInputSites,
+} from './native-array-input.js';
 import {
 	normalizeOpenLocalFlatPayloads,
 	normalizeOpenLocalJsonPayloads,
@@ -219,14 +226,16 @@ import {
 	withIssuedReadDeps,
 } from './resolved-condition-compiler.js';
 import {
+	arrayInputSitesFor,
 	type BoundResultSlot,
 	bindResultProjection,
+	encodeResultProjection,
 	materializeResultRow,
 	requireResultFields,
 	requireResultRowWidth,
 	requiresTextResultFormat,
 	resultJsonColumns,
-	resultProjectionFor,
+	statementProjectionFor,
 } from './result-projection.js';
 
 type TextFieldParser = (value: string) => unknown;
@@ -327,6 +336,7 @@ import {
 type StreamRowMapper<T> = {
 	readonly positional?: true;
 	readonly textResults?: true;
+	readonly arrayInput?: readonly ArrayInputSite[];
 	readonly read: (result: QueryResult) => T[];
 };
 
@@ -543,6 +553,7 @@ type StatementExecutionOptions = {
 	readonly positional?: boolean;
 	readonly textResults?: boolean;
 	readonly rawSqlStatement?: boolean;
+	readonly arrayInput?: ArrayInputCheck;
 };
 
 type ClientTransactionSuccessAction = 'commit' | 'rollback';
@@ -4517,12 +4528,20 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				},
 			],
 		});
-		const sql = deparseQuoted(guardNativeArrayCalls(ast, state.parameters));
-		const published = detachedPublishedParameters(state.parameters);
-		const compiled = projectionlessCompiledQuery<T>(
-			{ sql, parameters: published, parameterSources: state.parameters },
-			'fromless-select-expression',
+		const sql = deparseQuoted(ast);
+		const arrayInput = arrayInputSites(ast, sql);
+		const published = detachedPublishedParameters(
+			captureArrayInputSites(state.parameters, arrayInput),
 		);
+		const compiled = compiledQueryFromProjection<T>({
+			sql,
+			parameters: published,
+			parameterSources: state.parameters,
+			columnMetadata: new Map(),
+			...(arrayInput !== undefined && {
+				resultProjection: encodeResultProjection(sql, undefined, arrayInput),
+			}),
+		});
 		rememberCompiledCapture(compiled, published);
 		return guardCompiledQuery(compiled, 'select expression');
 	}
@@ -4938,6 +4957,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 * Create a dump for observability.
 	 */
 	createDump(plan: PlanReport, query: CompiledQuery, meta?: DumpMeta): Dump {
+		const arrayInput = arrayInputCheck(
+			arrayInputSitesFor(query),
+			parametersForExecution(query) ?? [],
+		);
 		return {
 			plan,
 			sql: query.sql,
@@ -4945,6 +4968,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			meta: {
 				...(this.schemaName !== undefined && { schema: this.schemaName }),
 				compiledAt: new Date(),
+				...(arrayInput !== undefined && { runtimeArrayInputCheck: true }),
 				...meta,
 			},
 		};
@@ -4975,13 +4999,20 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	}> {
 		this.requireConnection('execute');
 		const guardedQuery = guardCompiledQuery(query, 'execute');
-		const projection = resultProjectionFor(guardedQuery);
+		const statementProjection = statementProjectionFor(guardedQuery);
+		const projection = statementProjection?.projection;
 		const matchInput = matchInputResultFor(guardedQuery);
+		const parameters = parametersForExecution(guardedQuery);
+		const arrayInput = arrayInputCheck(
+			statementProjection?.arrayInput,
+			parameters ?? [],
+		);
 		const result = await this.executeQueryProtectingOpenTransaction<unknown[]>(
 			guardedQuery.sql,
-			parametersForExecution(guardedQuery),
+			parameters,
 			{
 				positional: true,
+				...(arrayInput !== undefined && { arrayInput }),
 				...(requiresTextResultFormat(projection) && {
 					textResults: true as const,
 				}),
@@ -5079,13 +5110,16 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	): AsyncIterableIterator<T> {
 		const guardedQuery = guardCompiledQuery(query, 'stream');
 		requireMatchInputArrayTerminal(guardedQuery);
-		const projection = resultProjectionFor(guardedQuery);
+		const statementProjection = statementProjectionFor(guardedQuery);
+		const projection = statementProjection?.projection;
+		const arrayInput = statementProjection?.arrayInput;
 		return this.streamCursor<T>(
 			guardedQuery.sql,
 			parametersForExecution(guardedQuery),
 			options,
 			{
 				positional: true,
+				...(arrayInput !== undefined && { arrayInput }),
 				...(requiresTextResultFormat(projection) && {
 					textResults: true as const,
 				}),
@@ -5303,12 +5337,19 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		)?.state;
 
 		// Declare cursor
+		const declaration = `DECLARE ${cursorName} NO SCROLL CURSOR FOR `;
+		const arrayInput = arrayInputCheck(
+			mapRows.arrayInput,
+			parameters,
+			declaration.length,
+		);
 		await this.executeConnectionStatement(
 			client,
-			`DECLARE ${cursorName} NO SCROLL CURSOR FOR ${sql}`,
+			declaration + sql,
 			parameters as unknown[],
 			{
 				...(allowedScopeToken !== undefined && { allowedScopeToken }),
+				...(arrayInput !== undefined && { arrayInput }),
 			},
 		);
 
@@ -8004,6 +8045,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				this.ownsSerializedClientForPreparedStatementReplay(executor),
 				options.positional ?? false,
 				options.textResults ?? false,
+				options.arrayInput,
 			);
 			if (client) {
 				const session = transactionSessions.get(client);
@@ -8175,12 +8217,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		ownsSerializedClientForPreparedStatementReplay = false,
 		positional = false,
 		textResults = false,
+		arrayInput?: ArrayInputCheck,
 	): Promise<MaybeMultipleQueryResults<T>> {
 		const submit = async (
 			values?: unknown[],
 			name?: string,
 		): Promise<MaybeMultipleQueryResults<T>> => {
-			if (!positional) {
+			if (!positional && arrayInput === undefined) {
 				if (name !== undefined)
 					return executor.query<T>({
 						name,
@@ -8191,9 +8234,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					? executor.query<T>(sql)
 					: executor.query<T>(sql, values);
 			}
-			const query: QueryConfig & { rowMode: 'array' } = {
+			const query: QueryConfig = {
 				text: sql,
-				rowMode: 'array',
+				...(positional && { rowMode: 'array' as const }),
 				...(name !== undefined && { name }),
 				...(values !== undefined && { values }),
 			};
@@ -8241,7 +8284,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						},
 					};
 				}
-				if (!textResults) return client.query<T>(query);
+				if (!textResults && arrayInput === undefined)
+					return client.query<T>(query);
 				return new Promise<MaybeMultipleQueryResults<T>>(
 					(completeQuery, reject) => {
 						const textQuery = new pg.Query<T>(query, (error, result) => {
@@ -8249,25 +8293,32 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								reject(error);
 								return;
 							}
-							selectedNumericTextParsers.set(
-								lastQueryResult(result as MaybeMultipleQueryResults<T>),
-								numericTextParsers,
-							);
+							if (textResults) {
+								selectedNumericTextParsers.set(
+									lastQueryResult(result as MaybeMultipleQueryResults<T>),
+									numericTextParsers,
+								);
+							}
 							completeQuery(result as MaybeMultipleQueryResults<T>);
 						});
-						const submit = textQuery.submit.bind(textQuery);
-						textQuery.submit = (connection) => {
-							// pg applies a client's binary default before calling submit.
-							(textQuery as typeof textQuery & { binary: boolean }).binary =
-								false;
-							return submit(connection);
-						};
+						if (textResults) {
+							const submit = textQuery.submit.bind(textQuery);
+							textQuery.submit = (connection) => {
+								// pg applies a client's binary default before calling submit.
+								(textQuery as typeof textQuery & { binary: boolean }).binary =
+									false;
+								return submit(connection);
+							};
+						}
+						if (arrayInput !== undefined)
+							describeArrayInput(textQuery, arrayInput);
 						client.query(textQuery);
 					},
 				);
 			};
 			if (isPoolClientLike(executor)) return submitOnClient(executor);
 			if (
+				arrayInput === undefined &&
 				poolOptions?.binary !== true &&
 				pg.defaults.binary !== true &&
 				poolOptions?.Client === undefined &&
@@ -8295,6 +8346,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		};
 		if (
 			this.preparedStatementRegistry !== undefined &&
+			arrayInput === undefined &&
 			prepareEligible &&
 			parameters !== undefined &&
 			parameters.length > 0

@@ -1,4 +1,4 @@
-import type { FuncCall, Node } from '@pgsql/types';
+import type { Node } from '@pgsql/types';
 import {
 	andExpr,
 	binaryExpr,
@@ -18,7 +18,6 @@ import {
 } from './ast-helpers.js';
 import {
 	capturedGuardArray,
-	captureNativeArrayParameter,
 	hasCustomPostgresSerializer,
 } from './compiled-parameter-capture.js';
 import {
@@ -255,345 +254,31 @@ function guardArray(
 	};
 }
 
-const nativeCallSlots = new Map<string, readonly number[]>([
-	['array_cat', [0, 1]],
-	['array_append', [0]],
-	['array_prepend', [1]],
-]);
-
-function nativeCallArguments(call: FuncCall):
-	| {
-			name: string;
-			arguments: Node[];
-	  }
-	| undefined {
-	const parts = call.funcname?.map((node) =>
-		'String' in node ? node.String.sval : undefined,
-	);
-	if (
-		parts?.length !== 1 &&
-		!(parts?.length === 2 && parts[0] === 'pg_catalog')
-	)
-		return undefined;
-	const name = parts.at(-1);
-	const slots = name === undefined ? undefined : nativeCallSlots.get(name);
-	if (name === undefined || slots === undefined || call.args?.length !== 2)
-		return undefined;
-	if (call.args.some((arg) => 'NamedArgExpr' in arg)) return undefined;
-	return { name, arguments: slots.map((slot) => call.args![slot]!) };
-}
-
-function nativeArrayParameter(param: Node): Node {
-	const type = funcCall(['pg_catalog', 'pg_typeof'], [param]);
-	const pgType = queryLocal('pg_type');
-	return {
-		SubLink: {
-			subLinkType: 'EXISTS_SUBLINK',
-			subselect: selectStmt({
-				targetList: [sqlResTarget(integerNode(1))],
-				from: [sqlRangeVar(pgType, undefined, queryLocal('pg_catalog'))],
-				where: andExpr(
-					binaryExpr(
-						['pg_catalog', '='],
-						sqlColumnRef(queryLocal('oid'), pgType),
-						type,
-					),
-					binaryExpr(
-						['pg_catalog', '='],
-						sqlColumnRef(queryLocal('typsubscript'), pgType),
-						typeCast(
-							stringConstNode('pg_catalog.array_subscript_handler'),
-							'pg_catalog.regproc',
-						),
-					),
-				),
-			}),
-		},
-	};
-}
-
-function corruptedNativeCallInput(param: Node, positions: NullPositions): Node {
-	const json = funcCall(['pg_catalog', 'to_jsonb'], [param]);
-	const jsonNull = typeCast(stringConstNode('null'), 'pg_catalog.jsonb');
-	const notJsonNull = (cell: Node): Node => ({
-		CaseExpr: {
-			args: [
-				{
-					CaseWhen: {
-						expr: binaryExpr(['pg_catalog', '='], cell, jsonNull),
-						result: booleanConstNode(false),
-					},
-				},
-			],
-			defresult: booleanConstNode(true),
-		},
-	});
-	if ('coordinates' in positions) {
-		return orExpr(
-			...positions.coordinates.map((coordinate) =>
-				notJsonNull(
-					funcCall(
-						['pg_catalog', 'jsonb_extract_path'],
-						[
-							json,
-							...coordinate.map((index) => stringConstNode(String(index - 1))),
-						],
-					),
-				),
-			),
-		);
-	}
-
-	const flat =
-		positions.rank === 1
-			? json
-			: funcCall(
-					['pg_catalog', 'jsonb_path_query_array'],
-					[
-						json,
-						typeCast(
-							stringConstNode(`strict $${'[*]'.repeat(positions.rank)}`),
-							'pg_catalog.jsonpath',
-						),
-					],
-				);
-	const cells: Node = {
-		RangeSubselect: {
-			subquery: selectStmt({
-				targetList: [
-					sqlResTarget(
-						funcCall(['pg_catalog', 'jsonb_array_elements'], [flat]),
-						value,
-					),
-					sqlResTarget(
-						funcCall(
-							['pg_catalog', 'generate_series'],
-							[
-								integerNode(0),
-								binaryExpr(
-									['pg_catalog', '-'],
-									funcCall(['pg_catalog', 'jsonb_array_length'], [flat]),
-									integerNode(1),
-								),
-							],
-						),
-						position,
-					),
-				],
-			}),
-			alias: { aliasname: 'bound_cells' },
-		},
-	};
-	return {
-		SubLink: {
-			subLinkType: 'EXISTS_SUBLINK',
-			subselect: selectStmt({
-				targetList: [sqlResTarget(integerNode(1))],
-				from: [cells],
-				where: andExpr(
-					binaryExpr(
-						['pg_catalog', '='],
-						funcCall(
-							['pg_catalog', 'get_bit'],
-							[
-								typeCast(
-									stringConstNode(`x${positions.bitmap}`),
-									'pg_catalog.varbit',
-								),
-								sqlColumnRef(position),
-							],
-						),
-						integerNode(1),
-					),
-					notJsonNull(sqlColumnRef(value)),
-				),
-			}),
-		},
-	};
-}
-
-function checkedNativeCall(
-	param: Node,
-	positions: NullPositions,
+/** Validate an already typed array argument at its original evaluation point. */
+export function guardDescribedArrayArgument(
+	parameter: number,
+	values: unknown[],
 	name: string,
-): Node {
-	// SQL may plan an OFFSET expression before execution. Keep the error arm
-	// execution-only so a check in a CASE branch stays lazy even in a custom plan.
-	const fail = typeCast(
-		funcCall(
-			['pg_catalog', 'concat'],
-			[
-				stringConstNode(
-					`${name}: SQL NULL cells were bound as text; array_nulls must be on`,
-				),
-				funcCall(
-					['pg_catalog', 'left'],
-					[
-						typeCast(
-							funcCall(['pg_catalog', 'clock_timestamp'], []),
-							'pg_catalog.text',
-						),
-						integerNode(0),
-					],
-				),
-			],
+): string | undefined {
+	const positions = nullPositions(values);
+	if (positions === undefined) return undefined;
+	const array: Node = { ParamRef: { number: parameter } };
+	const corrupted =
+		'bitmap' in positions
+			? corruptedBitmapCell(array, positions.bitmap, positions.rank)
+			: positions.coordinates.length === 1
+				? corruptedSubscript(array, positions.coordinates[0]!)
+				: corruptedSparseCell(array, positions.coordinates);
+	// A scalar subquery checks the bind on first use and reuses the result.
+	// Keep the diagnostic's cast behind materialization so that planning a
+	// constant, corrupt bind cannot fail an unused CASE branch or LIMIT 0.
+	const check = deparse(corrupted);
+	const message = deparse(
+		stringConstNode(
+			`${name}: SQL NULL cells were bound as text; array_nulls must be on`,
 		),
-		'pg_catalog.int8',
 	);
-	return {
-		CaseExpr: {
-			args: [
-				{
-					CaseWhen: {
-						expr: notExpr(nativeArrayParameter(param)),
-						result: integerNode(0),
-					},
-				},
-				{
-					CaseWhen: {
-						expr: notExpr(corruptedNativeCallInput(param, positions)),
-						result: integerNode(0),
-					},
-				},
-			],
-			defresult: fail,
-		},
-	};
-}
-
-/**
- * Give Parse the authored call as a type witness before inspecting the bind.
- * PostgreSQL drops the unreachable arm before planning aggregate and window
- * evaluation. The live call and its guard therefore stay in the original
- * query and both run only if the caller selects this CASE branch.
- */
-function guardedNativeArgument(call: Node, param: Node, check: Node): Node {
-	const typeWitness: Node = {
-		CaseExpr: {
-			args: [
-				{
-					CaseWhen: {
-						expr: { NullTest: { arg: call, nulltesttype: 'IS_NULL' } },
-						result: param,
-					},
-				},
-			],
-			defresult: param,
-		},
-	};
-	return {
-		CaseExpr: {
-			args: [
-				{ CaseWhen: { expr: booleanConstNode(false), result: typeWitness } },
-				{
-					CaseWhen: {
-						expr: binaryExpr(['pg_catalog', '='], check, integerNode(0)),
-						result: param,
-					},
-				},
-			],
-			defresult: nullConstNode(),
-		},
-	};
-}
-
-/**
- * Validate the parameters of compiler-supported native calls after PostgreSQL
- * has parsed the original expression. An OFFSET check is evaluated once per
- * SELECT. CASE branches instead validate at their own point of execution.
- */
-export function guardNativeArrayCalls(ast: Node, parameters: unknown[]): Node {
-	if (!('SelectStmt' in ast) || !parameters.some(Array.isArray)) return ast;
-	const masks = new Map<number, NullPositions | undefined>();
-	const offsets = new Map<number, Node>();
-	function guardFor(param: Node, name: string): Node | undefined {
-		if (!('ParamRef' in param) || param.ParamRef.number === undefined)
-			return undefined;
-		const slot = param.ParamRef.number - 1;
-		if (!masks.has(slot)) {
-			const input = parameters[slot];
-			if (!Array.isArray(input)) return undefined;
-			const captured = captureNativeArrayParameter(input);
-			parameters[slot] = captured;
-			masks.set(slot, nullPositions(captured));
-		}
-		const positions = masks.get(slot);
-		return positions === undefined
-			? undefined
-			: checkedNativeCall(param, positions, name);
-	}
-	function addOffsets(
-		offset: Node | undefined,
-		additions: Iterable<Node>,
-	): Node | undefined {
-		for (const addition of additions) {
-			offset =
-				offset === undefined
-					? addition
-					: binaryExpr(
-							['pg_catalog', '+'],
-							{ CoalesceExpr: { args: [offset, integerNode(0)] } },
-							addition,
-						);
-		}
-		return offset;
-	}
-	function visit(value: unknown, conditional: boolean): unknown {
-		if (Array.isArray(value)) {
-			const children = value.map((child) => visit(child, conditional));
-			return children.every((child, index) => child === value[index])
-				? value
-				: children;
-		}
-		if (value === null || typeof value !== 'object' || 'SelectStmt' in value)
-			return value;
-		let children: Record<string, unknown> | undefined;
-		for (const [key, child] of Object.entries(value)) {
-			const visited = visit(child, conditional || key === 'CaseExpr');
-			if (visited !== child) {
-				children ??= { ...value };
-				children[key] = visited;
-			}
-		}
-		const result = children ?? value;
-		if (!('FuncCall' in value)) return result;
-		const call = nativeCallArguments(value.FuncCall as FuncCall);
-		if (call === undefined) return result;
-		const checks = new Map<number, Node>();
-		for (const param of call.arguments) {
-			if (!('ParamRef' in param) || param.ParamRef.number === undefined)
-				continue;
-			const slot = param.ParamRef.number;
-			if (!conditional && offsets.has(slot)) continue;
-			const check = guardFor(param, call.name);
-			if (check === undefined) continue;
-			if (conditional) checks.set(slot, check);
-			else offsets.set(slot, check);
-		}
-		if (checks.size === 0) return result;
-		const func = (result as { FuncCall: FuncCall }).FuncCall;
-		return {
-			FuncCall: {
-				...func,
-				args: func.args!.map((param) => {
-					const slot = 'ParamRef' in param ? param.ParamRef.number : undefined;
-					const check = slot === undefined ? undefined : checks.get(slot);
-					return check === undefined
-						? param
-						: guardedNativeArgument(value as Node, param, check);
-				}),
-			},
-		};
-	}
-	const stmt = visit(ast.SelectStmt, false) as typeof ast.SelectStmt;
-	if (stmt === ast.SelectStmt && offsets.size === 0) return ast;
-	const offset = addOffsets(stmt.limitOffset, offsets.values());
-	return {
-		SelectStmt: {
-			...stmt,
-			...(offset === undefined ? {} : { limitOffset: offset }),
-		},
-	};
+	return `CASE WHEN NOT (SELECT ${check}) THEN $${parameter} WHEN (WITH dbsp_array_error AS MATERIALIZED (SELECT ${message}::pg_catalog.text AS message) SELECT CAST(message AS pg_catalog.int8) FROM dbsp_array_error) OPERATOR(pg_catalog.=) 0 THEN $${parameter} ELSE NULL END`;
 }
 
 export function guardColumnArrayNulls(

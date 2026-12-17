@@ -366,7 +366,9 @@ export function columnArrayTransport(
 ): { arrayBase: string; catalogArrayKey?: true } {
 	const catalog = (name: string) => ({
 		arrayBase: `pg_catalog.${quoteTypeIdentifier(name)}`,
-		catalogArrayKey: true as const,
+		...(!catalogTypesWithoutEquality.has(name) && {
+			catalogArrayKey: true as const,
+		}),
 	});
 	if (column.originalPgCatalogTypeName !== undefined)
 		return catalog(column.originalPgCatalogTypeName);
@@ -399,6 +401,21 @@ export function columnArrayTransport(
 	}
 	return { arrayBase: base };
 }
+
+// PostgreSQL 15–18 accept these scalar types as array elements without
+// supplying an equality operator for two values of that type. Keep the
+// application's operator resolution for keys of these types.
+const catalogTypesWithoutEquality = new Set([
+	'gtsvector',
+	'json',
+	'jsonpath',
+	'pg_snapshot',
+	'point',
+	'polygon',
+	'refcursor',
+	'txid_snapshot',
+	'xml',
+]);
 
 const catalogElementNames = new Map([
 	['integer', 'int4'],

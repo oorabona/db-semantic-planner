@@ -32,6 +32,10 @@ import {
 import { renderColumnDbType } from './db-type.js';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
 import {
+	arrayInputSites,
+	captureArrayInputSites,
+} from './native-array-input.js';
+import {
 	encodeResultProjection,
 	fixedResultSlots,
 	type ResultProjection,
@@ -1419,14 +1423,22 @@ export function finalizeEnvelope<T = unknown>(
 		}
 	}
 
+	const arrayInput = arrayInputSites(env.ast, env.sql);
 	const fields = {
 		sql: env.sql,
-		parameters: detachedPublishedParameters(env.parameters, mode === 'write'),
+		parameters: detachedPublishedParameters(
+			captureArrayInputSites(env.parameters, arrayInput),
+			mode === 'write',
+		),
 		parameterSources: env.parameters,
 		columnMetadata,
 		outputKeyMap,
-		...(resultProjection !== undefined && {
-			resultProjection: encodeResultProjection(env.sql, resultProjection),
+		...((resultProjection !== undefined || arrayInput !== undefined) && {
+			resultProjection: encodeResultProjection(
+				env.sql,
+				resultProjection,
+				arrayInput,
+			),
 		}),
 		...(env.hydrationPlan !== undefined
 			? { hydrationPlan: env.hydrationPlan }
