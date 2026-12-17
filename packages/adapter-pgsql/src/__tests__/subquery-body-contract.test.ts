@@ -91,13 +91,35 @@ it('validates the IN field list before the relation rewrite (#1174)', () => {
 
 it('keeps EXISTS modifier and placement refusals ahead of projection validation (#1141)', () => {
 	const select = { type: 'fields', fields: ['id'] } as const;
+	const unsupportedLimit = expect.objectContaining({
+		message: 'LIMIT in a rawExists subquery body is not supported yet (#1087).',
+		construct: 'LIMIT',
+		position: 'rawExists subquery body',
+		issue: 1087,
+	});
 	const limited = rawExists(
 		new SubqueryExpression({ type: 'select', from: 'posts', select, limit: 1 }),
 	);
 	expect(() => orm.select('users').where(limited).dump()).toThrow(
-		'LIMIT in a rawExists subquery body',
+		unsupportedLimit,
 	);
+	const inner = rawExists(
+		new SubqueryExpression({ type: 'select', from: 'posts', limit: 1 }),
+	);
+	for (const outer of [
+		orm.select('posts'),
+		orm.select('posts').columns(['id']),
+	])
+		expect(() =>
+			orm
+				.select('users')
+				.where(rawExists(outer.where(inner)))
+				.dump(),
+		).toThrow(unsupportedLimit);
 	const projected = rawExists(orm.select('posts').columns(['id']));
+	expect(() => orm.select('users').where(projected).dump()).toThrow(
+		'An EXISTS or NOT EXISTS body cannot have an explicit projection.',
+	);
 	expect(() =>
 		orm.select('users').join('posts', { as: 'p', on: projected }).dump(),
 	).toThrow('Subquery in JOIN ON condition is not supported');

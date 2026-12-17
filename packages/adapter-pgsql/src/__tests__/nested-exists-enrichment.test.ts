@@ -462,7 +462,11 @@ describe('nested multi-hop fail-closed for undeclared hops', () => {
 			);
 		expect(() =>
 			adapter.compile(planReport(), { model: testSchema.model }),
-		).toThrow(/no relation 'undeclared' (?:is )?declared on table 'comments'/i);
+		).toThrow(
+			new Error(
+				'relationFilter(["comments","undeclared"]): no relation \'undeclared\' declared on table \'comments\'. Use rawExists(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.',
+			),
+		);
 	});
 
 	it('exists(posts) wrapping relationFilter([undeclared]) throws on first hop', () => {

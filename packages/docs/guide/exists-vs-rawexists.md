@@ -14,9 +14,10 @@ differ fundamentally in *where the schema knowledge comes from*.
 - **`rawExists(orm.select(...))`** — you supply the source and its filters. Leave the body without an explicit projection. Unsupported body modifiers are refused at `plan()` on the root SELECT WHERE route. Mutations and the other direct routes refuse them at compilation. Inner table
   aliases are generated distinctly within PostgreSQL’s 63-byte limit. The wrapper
   does not correlate its target with the parent. Relation predicates inside the
-  body still resolve declared keys and model casts. This is the escape hatch for
-  polymorphic tables, ad-hoc cross-schema references, and any target table that has no `ref()` declared toward the source.
-  The fluent body keeps its own filter policy. An
+  body still resolve declared keys and model casts. Use this form for
+  polymorphic tables and other reads outside the schema's declared FK relations.
+  A fluent body and its enclosing statement must use the same effective
+  schema scope. The body keeps its own filter policy. An
   `orm.withoutDefaultFilters().select(...)` body stays unfiltered. A projection-free
   `SubqueryExpression` is also accepted.
 
@@ -187,7 +188,7 @@ filteredRows.dump();
 countRows.dump();
 ```
 
-In a correlated query, keep the correlation inside the source that produces the projected rows. This SQL updates rows whose correlated count is positive.
+In a correlated query, keep the correlation inside the source that produces the projected rows. When writing that source in SQL, copy its effective filters, including the default filters that applied to its body. This SQL updates rows whose correlated count is positive.
 
 ```sql
 UPDATE targets AS t

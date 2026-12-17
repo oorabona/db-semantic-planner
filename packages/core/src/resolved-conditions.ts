@@ -820,7 +820,7 @@ export function resolveConditionContext(
 					kind === 'relationFilter'
 						? segments.length === 1
 							? `relationFilter('${segment}'): no relation '${segment}' declared on table '${table}'. Use rawExists(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.`
-							: `relationFilter(${JSON.stringify(segments)}): no relation '${segment}' declared on table '${table}'. Use rawExists(subquery(...)) for an uncorrelated or undeclared subquery.`
+							: `relationFilter(${JSON.stringify(segments)}): no relation '${segment}' declared on table '${table}'. Use rawExists(orm.select(...)) with a projection-free body for an uncorrelated or undeclared subquery.`
 						: `${kind}('${segments.join('.')}'): no relation '${segment}' is declared on table '${table}'. Use rawExists(orm.select(...)) with a projection-free body for an EXISTS over an undeclared or uncorrelated subquery.`,
 				);
 			if (rel.type === 'belongsToMany')
@@ -930,7 +930,6 @@ export function resolveConditionContext(
 				1079,
 			);
 		if (subqueryRefusal && use !== 'in') throw new Error(subqueryRefusal);
-		if (!isExpressionBody) assertPredicateProjection(query.select, use);
 		const previousFilters = activeFilters;
 		const issued = getRelationalReadPolicy(query);
 		const bodyModel = issued?.model ?? modelFor();
@@ -982,6 +981,7 @@ export function resolveConditionContext(
 		const where = query.where
 			? visit(query.where, range, [range], innerEnclosing)
 			: undefined;
+		if (!isExpressionBody) assertPredicateProjection(query.select, use);
 		const columnProjection = (name: string): ResolvedColumnOperand =>
 			column(name, range, [range], innerEnclosing);
 		const select = query.select;
