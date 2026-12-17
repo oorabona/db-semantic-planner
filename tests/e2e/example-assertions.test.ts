@@ -9,8 +9,9 @@
  * The .dbsp files handle schema setup via dot commands (.use, .import, etc.).
  */
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import {
 	mkdirSync,
 	mkdtempSync,
@@ -201,6 +202,21 @@ describe('Database execution assertions in a connected batch', () => {
 		return path;
 	}
 
+	function cliArgs(input: string) {
+		return [
+			'--import',
+			'tsx',
+			'packages/cli/src/index.ts',
+			'repl',
+			'--schema',
+			schemaPath,
+			'--input',
+			input,
+			'--db',
+			databaseUrl,
+		];
+	}
+
 	async function submit(
 		steps: readonly (string | readonly [string, string])[],
 	) {
@@ -294,22 +310,7 @@ describe('Database execution assertions in a connected batch', () => {
 			);
 			const child = spawnSync(
 				process.execPath,
-				[
-					'--import',
-					'tsx',
-					'packages/cli/src/index.ts',
-					'repl',
-					'--schema',
-					schemaPath,
-					'--input',
-					input,
-					'--assert',
-					assertions,
-					'--db',
-					databaseUrl,
-					'--format',
-					format,
-				],
+				[...cliArgs(input), '--assert', assertions, '--format', format],
 				{
 					cwd: ROOT_DIR,
 					encoding: 'utf8',
@@ -317,7 +318,6 @@ describe('Database execution assertions in a connected batch', () => {
 					timeout: 15_000,
 				},
 			);
-
 			if (child.error) throw child.error;
 			expect(child.status).toBe(1);
 			if (format === 'json') {
@@ -347,6 +347,34 @@ describe('Database execution assertions in a connected batch', () => {
 		},
 		20_000,
 	);
+
+	it('prints the full PostgreSQL diagnostic to a piped stderr before exiting (#1405)', async () => {
+		const sql = fixtureFile(
+			'rejected.sql',
+			"DO $$ BEGIN RAISE EXCEPTION '%', repeat('x', 2000000) || ' end-of-error'; END $$;\n",
+		);
+		const input = fixtureFile('rejected.dbsp', `.import ${sql}\n`);
+		const child = spawn(process.execPath, cliArgs(input), {
+			cwd: ROOT_DIR,
+			stdio: ['ignore', 'pipe', 'pipe'],
+			timeout: 15_000,
+		});
+		let output = '';
+		child.stderr.setEncoding('utf8');
+		child.stderr.on('data', (chunk) => {
+			output += chunk;
+		});
+		child.stderr.pause();
+		child.stdout.once('data', () => {
+			// Let the CLI reach its exit path while stderr applies backpressure.
+			setTimeout(() => child.stderr.resume(), 350);
+		});
+		child.stdout.resume();
+		const [code] = await once(child, 'close');
+		expect(code).toBe(1);
+		expect(output.includes('Import failed: ')).toBe(true);
+		expect(output.trimEnd().endsWith(' end-of-error')).toBe(true);
+	}, 20_000);
 
 	it('records database outcomes for .import (#1405)', async () => {
 		const input = fixtureFile(
