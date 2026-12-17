@@ -9,7 +9,12 @@
  */
 
 import { createPgAdapter } from '@dbsp/adapter-pgsql';
-import { createOrm, getSchemaFromDb, isRef } from '@dbsp/core';
+import {
+	createOrm,
+	schema as declareSchema,
+	getSchemaFromDb,
+	isRef,
+} from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
 	closeTestDb,
@@ -39,6 +44,49 @@ describe('Auto-Introspection (ARCH-006)', () => {
 	});
 
 	describe('getSchemaFromDb + createOrm (ARCH-006)', () => {
+		it('preserves both same-column foreign keys when rebuilding its public declaration (#1521)', async () => {
+			const scope = 'introspection_declaration_fk';
+			await createSchema(scope);
+			try {
+				const pool = await getTestPool();
+				await pool.query(`
+					CREATE TABLE "${scope}".parents (id integer PRIMARY KEY);
+					CREATE TABLE "${scope}".guardians (id integer PRIMARY KEY);
+					CREATE TABLE "${scope}".both (
+						id integer PRIMARY KEY REFERENCES "${scope}".parents REFERENCES "${scope}".guardians
+					);
+				`);
+				const result = await getSchemaFromDb(createPgAdapter(pool), {
+					schema: scope,
+					tables: ['both', 'parents', 'guardians'],
+				});
+				const catalog = await pool.query(
+					`SELECT conname, confrelid::regclass::text AS target FROM pg_constraint
+					 WHERE conrelid = $1::regclass AND contype = 'f' ORDER BY conname`,
+					[`${scope}.both`],
+				);
+				expect(catalog.rows).toEqual([
+					{ conname: 'both_id_fkey', target: `${scope}.parents` },
+					{ conname: 'both_id_fkey1', target: `${scope}.guardians` },
+				]);
+				const rebuilt = declareSchema(result.definition, result.constraints);
+				expect(rebuilt.model.getTable('both')?.foreignKeys).toMatchObject([
+					{
+						name: 'both_id_fkey',
+						columns: ['id'],
+						references: { table: 'parents', columns: ['id'] },
+					},
+					{
+						name: 'both_id_fkey1',
+						columns: ['id'],
+						references: { table: 'guardians', columns: ['id'] },
+					},
+				]);
+			} finally {
+				await dropSchema(scope);
+			}
+		});
+
 		it('creates ORM instance from introspected schema', async () => {
 			const adapter = await createPgsqlAdapterForSchema(SCHEMA);
 			const schema = await getSchemaFromDb(adapter, { schema: SCHEMA });
@@ -126,7 +174,10 @@ describe('Auto-Introspection (ARCH-006)', () => {
 			// author_id should be a ref definition (using actual DB column name)
 			const authorIdDef = posts!.author_id;
 			expect(authorIdDef !== undefined && isRef(authorIdDef)).toBe(true);
-			expect(authorIdDef).toMatchObject({ target: 'authors' });
+			expect(authorIdDef).toMatchObject({
+				target: 'authors',
+				options: { name: 'posts_author_id_fkey' },
+			});
 		});
 
 		it('can be used to create an ORM instance', async () => {

@@ -1,17 +1,32 @@
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
 	comparePgDatabaseSchema,
+	compareSchemata,
 	createPgPhysicalModel,
 	generateDDL,
+	generateDownSQL,
+	generateMigrationSQL,
 } from '@dbsp/adapter-pgsql';
-import { getSchemaFromDb, schema } from '@dbsp/core';
+import {
+	createOrm,
+	eq,
+	getSchemaFromDb,
+	ModelIRImpl,
+	ref,
+	schema,
+} from '@dbsp/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { introspectCommand } from '../../packages/cli/src/commands/introspect.js';
 import { loadSchema } from '../../packages/cli/src/utils/schema-loader.js';
+import {
+	RELATION_META,
+	RELATION_PATH,
+} from '../../packages/core/src/dx/symbols.js';
 import {
 	createBlogSchema,
 	createPgsqlAdapterForSchema,
@@ -42,6 +57,1540 @@ afterEach(async () => {
 });
 
 describe('dbsp introspect', { concurrent: false }, () => {
+	async function exportCatalog(source: string, casing = 'preserve') {
+		const url = process.env.DATABASE_URL;
+		if (!url) throw new Error('DATABASE_URL is required for CLI E2E');
+		const directory = await mkdtemp(
+			join(repositoryRoot, '.dbsp-introspect-command-'),
+		);
+		directories.push(directory);
+		const output = join(directory, 'dbsp.schema.ts');
+		await introspectCommand.parseAsync(
+			[
+				'--db',
+				url,
+				'--schema-name',
+				source,
+				'--db-casing',
+				casing,
+				'--out',
+				output,
+			],
+			{ from: 'user' },
+		);
+		return { ...(await loadSchema(output)), output };
+	}
+
+	async function typecheckExport(output: string, consumer: string) {
+		const path = join(output, '../consumer.ts');
+		await writeFile(
+			path,
+			`import { dbSchema } from './dbsp.schema.js';\n${consumer}`,
+		);
+		execFileSync(
+			process.execPath,
+			[
+				join(repositoryRoot, 'node_modules/typescript/bin/tsc'),
+				'--ignoreConfig',
+				'--noEmit',
+				'--strict',
+				'--skipLibCheck',
+				'--target',
+				'ES2022',
+				'--module',
+				'NodeNext',
+				path,
+			],
+			{ stdio: 'inherit' },
+		);
+	}
+
+	async function emptySchema() {
+		const name = testSchema();
+		schemas.push(name);
+		await createSchema(name);
+		return name;
+	}
+
+	it('exports a singleton shared primary-key inverse and keeps hierarchical children as an array (#1359)', async () => {
+		const source = await emptySchema();
+		const target = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".parents (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".child (id integer PRIMARY KEY REFERENCES "${source}".parents);
+			CREATE TABLE "${source}".nodes (id integer PRIMARY KEY, parent_id integer REFERENCES "${source}".nodes);
+			CREATE TABLE "${source}".badge (
+				id integer PRIMARY KEY, parent_id integer NOT NULL UNIQUE REFERENCES "${source}".parents
+			);
+			INSERT INTO "${source}".parents VALUES (1), (2);
+			INSERT INTO "${source}".child VALUES (1);
+			INSERT INTO "${source}".nodes VALUES (1, NULL), (2, 1), (3, 1);
+			INSERT INTO "${source}".badge VALUES (3, 2);
+		`);
+		const loaded = await exportCatalog(source);
+		const { dbSchema } = await import(pathToFileURL(loaded.output).href);
+		const parents = dbSchema.tables.parents;
+		for (const accessor of [
+			parents.child,
+			parents.id_child,
+			dbSchema.tables.child.parents.child,
+		]) {
+			expect(accessor[RELATION_META]).toEqual({
+				target: 'child',
+				type: 'hasOne',
+			});
+		}
+		expect(dbSchema.tables.child.parents.child[RELATION_PATH]).toEqual([
+			'id_ref',
+			'id_child',
+		]);
+		expect(dbSchema.tables.nodes.parent[RELATION_META]).toEqual({
+			target: 'nodes',
+			type: 'belongsTo',
+		});
+		expect(dbSchema.tables.nodes.children[RELATION_META]).toEqual({
+			target: 'nodes',
+			type: 'hasMany',
+		});
+		expect(loaded.model.getRelationsFrom('parents')).toEqual([
+			expect.objectContaining({
+				name: 'parent_badge',
+				type: 'hasOne',
+				target: 'badge',
+			}),
+			expect.objectContaining({
+				name: 'id_child',
+				type: 'hasOne',
+				target: 'child',
+			}),
+		]);
+		const adapter = await createPgsqlAdapterForSchema(source);
+		const orm = createOrm({ model: loaded.model, adapter }).withSchema(source);
+		expect(
+			await orm.select('parents').orderBy('id').include('id_child').execute(),
+		).toEqual([
+			{ id: 1, id_child: { id: 1 } },
+			{ id: 2, id_child: null },
+		]);
+		expect(
+			await orm
+				.select('parents')
+				.orderBy('id')
+				.include('parent_badge')
+				.execute(),
+		).toEqual([
+			{ id: 1, parent_badge: null },
+			{ id: 2, parent_badge: { id: 3, parent_id: 2 } },
+		]);
+		expect(
+			await orm
+				.select('nodes')
+				.where(eq('id', 1))
+				.include('children')
+				.execute(),
+		).toEqual([
+			{
+				id: 1,
+				parent_id: null,
+				children: [
+					{ id: 2, parent_id: 1 },
+					{ id: 3, parent_id: 1 },
+				],
+			},
+		]);
+		await typecheckExport(
+			loaded.output,
+			`
+const child = dbSchema.tables.parents.child._type;
+const children = dbSchema.tables.nodes.children._type;
+type Equal<A, B> = 0 extends (1 & A) ? false : [A] extends [B] ? [B] extends [A] ? true : false : false;
+const singleton: Equal<typeof child, { id: number | string } | null> = true;
+const collection: Equal<typeof children, { id: number; parent_id: number | string | null }[]> = true;
+void children;
+void singleton;
+void collection;
+// @ts-expect-error The export exposes the real child accessor.
+void dbSchema.tables.parents.childs;
+`,
+		);
+		const desired = createPgPhysicalModel({
+			mode: 'logical',
+			model: loaded.model,
+			schema: target,
+		});
+		for (const statement of generateDDL(desired)) await pool.query(statement);
+		const constraints = await pool.query(
+			`SELECT conrelid::regclass::text AS relation, contype
+			 FROM pg_constraint WHERE conrelid IN ($1::regclass, $2::regclass) AND contype IN ('f', 'p', 'u')
+			 ORDER BY relation, contype`,
+			[`${target}.badge`, `${target}.child`],
+		);
+		expect(constraints.rows).toEqual([
+			{ relation: `${target}.badge`, contype: 'f' },
+			{ relation: `${target}.badge`, contype: 'p' },
+			{ relation: `${target}.badge`, contype: 'u' },
+			{ relation: `${target}.child`, contype: 'f' },
+			{ relation: `${target}.child`, contype: 'p' },
+		]);
+		expect(
+			(
+				await pool.query(
+					`SELECT indexrelid::regclass::text AS name
+			 FROM pg_index WHERE indrelid = $1::regclass AND NOT indisprimary`,
+					[`${target}.nodes`],
+				)
+			).rows,
+		).toEqual([{ name: `${target}.idx_nodes_parent_id` }]);
+		const recreated = await createPgsqlAdapterForSchema(target);
+		expect(
+			(
+				await comparePgDatabaseSchema(recreated, desired, {
+					ignoreUnmanagedExtensions: true,
+				})
+			).changes,
+		).toEqual([]);
+	});
+
+	it('recreates a SERIAL foreign-key primary key, preserving deferred timing (#1367)', async () => {
+		const source = await emptySchema();
+		const target = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".parents (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".shared (
+				id integer NOT NULL,
+				parent_id SERIAL PRIMARY KEY REFERENCES "${source}".parents DEFERRABLE INITIALLY DEFERRED
+			);
+		`);
+		const loaded = await exportCatalog(source);
+		expect(loaded.model.getTable('shared')?.primaryKey).toBe('parent_id');
+		const desired = createPgPhysicalModel({
+			mode: 'logical',
+			model: loaded.model,
+			schema: target,
+		});
+		for (const statement of generateDDL(desired)) await pool.query(statement);
+		const facts = await pool.query(
+			`SELECT contype, pg_get_constraintdef(oid) AS definition FROM pg_constraint
+			 WHERE conrelid = $1::regclass AND contype IN ('p', 'f', 'u') ORDER BY contype`,
+			[`${target}.shared`],
+		);
+		expect(facts.rows).toEqual([
+			{
+				contype: 'f',
+				definition: `FOREIGN KEY (parent_id) REFERENCES ${target}.parents(id) DEFERRABLE INITIALLY DEFERRED`,
+			},
+			{ contype: 'p', definition: 'PRIMARY KEY (parent_id)' },
+		]);
+		expect(
+			(
+				await pool.query(
+					"SELECT pg_get_serial_sequence($1, 'parent_id') AS name",
+					[`${target}.shared`],
+				)
+			).rows,
+		).toEqual([{ name: `${target}.shared_parent_id_seq` }]);
+		await pool.query(`INSERT INTO "${target}".parents VALUES (1), (2)`);
+		expect(
+			(
+				await pool.query(
+					`INSERT INTO "${target}".shared (id) VALUES (10), (20) RETURNING parent_id`,
+				)
+			).rows,
+		).toEqual([{ parent_id: 1 }, { parent_id: 2 }]);
+		const recreated = await createPgsqlAdapterForSchema(target);
+		expect(
+			(
+				await comparePgDatabaseSchema(recreated, desired, {
+					ignoreUnmanagedExtensions: true,
+				})
+			).changes,
+		).toEqual([]);
+		const authored = await exportCatalog(source, 'snake_case');
+		await typecheckExport(
+			authored.output,
+			'void dbSchema.tables.shared.parent;',
+		);
+	});
+
+	it('requires the FK alias when two constraints use one column to reference different keys of the same table', async () => {
+		const source = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".parent (id integer PRIMARY KEY, code integer UNIQUE NOT NULL);
+			CREATE TABLE "${source}".pair (
+				id integer PRIMARY KEY, key integer NOT NULL,
+				CONSTRAINT pair_by_id FOREIGN KEY (key) REFERENCES "${source}".parent(id),
+				CONSTRAINT pair_by_code FOREIGN KEY (key) REFERENCES "${source}".parent(code)
+			);
+			INSERT INTO "${source}".parent VALUES (1, 2), (2, 1);
+			INSERT INTO "${source}".pair VALUES (1, 1);
+		`);
+		const { model } = await exportCatalog(source);
+		const adapter = await createPgsqlAdapterForSchema(source);
+		const orm = createOrm({ model, adapter }).withSchema(source);
+		expect(() => orm.select('pair').include('parent').plan()).toThrow(
+			expect.objectContaining({
+				name: 'AmbiguousRelationError',
+				options: expect.arrayContaining(['key_ref', 'key_ref2']),
+			}),
+		);
+		expect(await orm.select('pair').include('key_ref').execute()).toEqual([
+			{ id: 1, key: 1, key_ref: { id: 2, code: 1 } },
+		]);
+		expect(await orm.select('pair').include('key_ref2').execute()).toEqual([
+			{ id: 1, key: 1, key_ref2: { id: 1, code: 2 } },
+		]);
+	});
+
+	it('keeps table-level inverse collections when only the DSL infers a primary key', async () => {
+		const source = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".parent (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".owner (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".duplicate (
+				id integer, payload integer,
+				FOREIGN KEY (id) REFERENCES "${source}".parent(id),
+				FOREIGN KEY (id) REFERENCES "${source}".owner(id)
+			);
+			INSERT INTO "${source}".parent VALUES (1);
+			INSERT INTO "${source}".owner VALUES (1);
+			INSERT INTO "${source}".duplicate VALUES (1, 10), (1, 20);
+		`);
+		const { model } = await exportCatalog(source);
+		const adapter = await createPgsqlAdapterForSchema(source);
+		const orm = createOrm({ model, adapter }).withSchema(source);
+		for (const table of ['parent', 'owner']) {
+			expect(model.getRelationsFrom(table)).toEqual([
+				expect.objectContaining({ name: 'id_duplicate', type: 'hasMany' }),
+			]);
+			expect(await orm.select(table).include('id_duplicate').execute()).toEqual(
+				[
+					{
+						id: 1,
+						id_duplicate: expect.arrayContaining([
+							{ id: 1, payload: 10 },
+							{ id: 1, payload: 20 },
+						]),
+					},
+				],
+			);
+		}
+	});
+
+	it('preserves the historical local alias when the catalog has FKs in both directions', async () => {
+		const source = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".owner (id integer PRIMARY KEY, thing_id integer);
+			CREATE TABLE "${source}".thing (
+				id integer PRIMARY KEY, owner_id integer REFERENCES "${source}".owner
+			);
+			ALTER TABLE "${source}".owner ADD FOREIGN KEY (thing_id) REFERENCES "${source}".thing;
+			INSERT INTO "${source}".owner VALUES (1, NULL), (2, NULL);
+			INSERT INTO "${source}".thing VALUES (10, 1), (20, 2);
+			UPDATE "${source}".owner SET thing_id = 20 WHERE id = 1;
+		`);
+		const { model, output } = await exportCatalog(source);
+		const { dbSchema } = await import(pathToFileURL(output).href);
+		const adapter = await createPgsqlAdapterForSchema(source);
+		const orm = createOrm({ model, adapter }).withSchema(source);
+		expect(dbSchema.tables.owner.thing[RELATION_META]).toEqual({
+			target: 'thing',
+			type: 'belongsTo',
+		});
+		const owner = orm.select('owner').where(eq('id', 1));
+		expect(
+			await owner.include('thing').include('owner_thing').execute(),
+		).toEqual([
+			{
+				id: 1,
+				thing_id: 20,
+				thing: { id: 20, owner_id: 2 },
+				owner_thing: [{ id: 10, owner_id: 1 }],
+			},
+		]);
+	});
+
+	it('preserves hierarchy names when a second FK would claim the children alias', async () => {
+		const source = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".owner (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".nodes (
+				id integer PRIMARY KEY,
+				parent_id integer CONSTRAINT z_self REFERENCES "${source}".nodes,
+				children_id integer CONSTRAINT a_owner REFERENCES "${source}".owner
+			);
+			INSERT INTO "${source}".owner VALUES (7);
+			INSERT INTO "${source}".nodes VALUES (1, NULL, 7), (2, 1, NULL);
+		`);
+		const { model } = await exportCatalog(source);
+		const adapter = await createPgsqlAdapterForSchema(source);
+		const orm = createOrm({ model, adapter }).withSchema(source);
+		expect(
+			await orm
+				.select('nodes')
+				.where(eq('id', 1))
+				.include('children')
+				.include('children_ref')
+				.execute(),
+		).toEqual([
+			{
+				id: 1,
+				parent_id: null,
+				children_id: 7,
+				children: [{ id: 2, parent_id: 1, children_id: null }],
+				children_ref: { id: 7 },
+			},
+		]);
+	});
+
+	it('allocates an FK alias that remains reachable through a relation proxy', async () => {
+		const source = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".owner (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".thing (
+				id integer PRIMARY KEY,
+				_type_id integer REFERENCES "${source}".owner,
+				"*_id" integer REFERENCES "${source}".owner
+			);
+			CREATE TABLE "${source}".note (
+				id integer PRIMARY KEY, thing_id integer REFERENCES "${source}".thing
+			);
+			INSERT INTO "${source}".owner VALUES (1);
+			INSERT INTO "${source}".thing VALUES (2, 1, 1);
+			INSERT INTO "${source}".note VALUES (3, 2);
+		`);
+		const { output } = await exportCatalog(source);
+		const { dbSchema } = await import(pathToFileURL(output).href);
+		expect(dbSchema.tables.note.thing._type_ref[RELATION_META]).toEqual({
+			target: 'owner',
+			type: 'belongsTo',
+		});
+		expect(dbSchema.tables.note.thing['*_ref'][RELATION_META]).toEqual({
+			target: 'owner',
+			type: 'belongsTo',
+		});
+	});
+
+	it('preserves the historical composite navigation alongside an unnamed singleton', async () => {
+		const target = await emptySchema();
+		const pool = await getTestPool();
+		const declaration = schema(
+			{
+				parents: { id: 'integer', label: 'text' },
+				tenant_parents: {
+					id: { type: 'integer', primaryKey: true },
+					tenant_id: { type: 'integer', primaryKey: true },
+					label: 'text',
+				},
+				child: { id: 'integer', parent_id: 'integer', tenant_id: 'integer' },
+			},
+			{
+				child: {
+					foreignKeys: [
+						ref('parents', { columns: ['parent_id'] }),
+						ref('tenant_parents', {
+							columns: ['parent_id', 'tenant_id'],
+							references: ['id', 'tenant_id'],
+						}),
+					],
+				},
+			},
+		);
+		for (const statement of generateDDL(
+			createPgPhysicalModel({
+				mode: 'logical',
+				model: declaration.model,
+				schema: target,
+			}),
+		))
+			await pool.query(statement);
+		await pool.query(`
+			INSERT INTO "${target}".parents VALUES (1, 'ordinary');
+			INSERT INTO "${target}".tenant_parents VALUES (1, 7, 'tenant');
+			INSERT INTO "${target}".child VALUES (4, 1, 7);
+		`);
+		const adapter = await createPgsqlAdapterForSchema(target);
+		const orm = createOrm({ model: declaration.model, adapter });
+		expect(await orm.select('child').include('parent').execute()).toEqual([
+			{
+				id: 4,
+				parent_id: 1,
+				tenant_id: 7,
+				parent: { id: 1, tenant_id: 7, label: 'tenant' },
+			},
+		]);
+	});
+
+	it('keeps canonical navigations when two foreign keys target the same table (#1368)', async () => {
+		const source = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".parents (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".multi (
+				id integer PRIMARY KEY,
+				billed_to SERIAL REFERENCES "${source}".parents,
+				recipient integer REFERENCES "${source}".parents
+			);
+			INSERT INTO "${source}".parents VALUES (1), (2);
+			INSERT INTO "${source}".multi VALUES (3, 1, 2);
+			CREATE TABLE "${source}".note (id integer PRIMARY KEY, multi_id integer REFERENCES "${source}".multi);
+			CREATE TABLE "${source}".tag (id integer PRIMARY KEY, parent_id integer REFERENCES "${source}".parents);
+			CREATE TABLE "${source}".owners (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".parent_with_owner (
+				id integer PRIMARY KEY, owner_registrations integer REFERENCES "${source}".owners
+			);
+			CREATE TABLE "${source}".registrations (
+				owner_id SERIAL REFERENCES "${source}".parent_with_owner
+			);
+			INSERT INTO "${source}".owners VALUES (4);
+			INSERT INTO "${source}".parent_with_owner VALUES (5, 4);
+			INSERT INTO "${source}".registrations VALUES (5), (5);
+		`);
+		const { model, output } = await exportCatalog(source);
+		const { dbSchema } = await import(pathToFileURL(output).href);
+		expect(dbSchema.tables.parents.multi).toBeUndefined();
+		expect(dbSchema.tables.tag.parents.multi).toBeUndefined();
+		expect(dbSchema.tables.multi.parents).toBeUndefined();
+		expect(dbSchema.tables.note.multi.parents).toBeUndefined();
+		const navigations = (table: string) =>
+			model
+				.getRelationsFrom(table)
+				.filter(({ target }) => target === 'multi' || target === 'parents')
+				.map(({ name, type, target, foreignKey, sourceKey, targetKey }) => ({
+					name,
+					type,
+					target,
+					foreignKey,
+					key: sourceKey ?? targetKey,
+				}));
+		expect(navigations('parents')).toEqual([
+			{
+				name: 'billed_to_multi',
+				type: 'hasMany',
+				target: 'multi',
+				foreignKey: 'billed_to',
+				key: ['id'],
+			},
+			{
+				name: 'recipient_multi',
+				type: 'hasMany',
+				target: 'multi',
+				foreignKey: 'recipient',
+				key: ['id'],
+			},
+		]);
+		expect(navigations('multi')).toEqual([
+			{
+				name: 'billed_to_ref',
+				type: 'belongsTo',
+				target: 'parents',
+				foreignKey: 'billed_to',
+				key: ['id'],
+			},
+			{
+				name: 'recipient_ref',
+				type: 'belongsTo',
+				target: 'parents',
+				foreignKey: 'recipient',
+				key: ['id'],
+			},
+		]);
+		const adapter = await createPgsqlAdapterForSchema(source);
+		const compile = vi.spyOn(adapter, 'compile');
+		const execute = vi.spyOn(adapter, 'execute');
+		const orm = createOrm({ model, adapter });
+		try {
+			await expect(
+				orm.select('multi').include('parents').execute(),
+			).rejects.toMatchObject({
+				name: 'AmbiguousRelationError',
+				options: expect.arrayContaining(['billed_to_ref', 'recipient_ref']),
+			});
+			expect(compile).not.toHaveBeenCalled();
+			expect(execute).not.toHaveBeenCalled();
+			expect(
+				await orm
+					.select('multi')
+					.include('parents', { via: 'recipient_ref' })
+					.execute(),
+			).toEqual([
+				{ id: 3, billed_to: 1, recipient: 2, recipient_ref: { id: 2 } },
+			]);
+			expect(execute).toHaveBeenCalled();
+		} finally {
+			compile.mockRestore();
+			execute.mockRestore();
+		}
+		expect(() => orm.select('parents').include('multi').plan()).toThrow(
+			expect.objectContaining({
+				options: expect.arrayContaining(['billed_to_multi', 'recipient_multi']),
+			}),
+		);
+		expect(() => orm.select('multi').include('parents').plan()).toThrow(
+			expect.objectContaining({
+				options: expect.arrayContaining(['billed_to_ref', 'recipient_ref']),
+			}),
+		);
+		expect(
+			await orm
+				.select('multi')
+				.include('billed_to_ref')
+				.include('recipient_ref')
+				.execute(),
+		).toEqual([
+			{
+				id: 3,
+				billed_to: 1,
+				recipient: 2,
+				billed_to_ref: { id: 1 },
+				recipient_ref: { id: 2 },
+			},
+		]);
+		expect(
+			await orm
+				.select('parents')
+				.orderBy('id')
+				.include('billed_to_multi')
+				.include('recipient_multi')
+				.execute(),
+		).toEqual([
+			{
+				id: 1,
+				billed_to_multi: [{ id: 3, billed_to: 1, recipient: 2 }],
+				recipient_multi: [],
+			},
+			{
+				id: 2,
+				billed_to_multi: [],
+				recipient_multi: [{ id: 3, billed_to: 1, recipient: 2 }],
+			},
+		]);
+		expect(model.getRelationsFrom('parent_with_owner')).toMatchObject([
+			{ name: 'owner_registrations_ref', type: 'belongsTo', target: 'owners' },
+			{
+				name: 'owner_registrations_ref2',
+				type: 'hasMany',
+				target: 'registrations',
+			},
+		]);
+		expect(
+			await orm
+				.select('parent_with_owner')
+				.include('owner_registrations_ref')
+				.include('owner_registrations_ref2')
+				.execute(),
+		).toEqual([
+			{
+				id: 5,
+				owner_registrations: 4,
+				owner_registrations_ref: { id: 4 },
+				owner_registrations_ref2: [{ owner_id: 5 }, { owner_id: 5 }],
+			},
+		]);
+		const expectedForeignKeys = [
+			{
+				table: 'multi',
+				name: 'multi_billed_to_fkey',
+				column: 'billed_to',
+				target: 'parents',
+				action: 'NO ACTION',
+				deferred: false,
+			},
+			{
+				table: 'multi',
+				name: 'multi_recipient_fkey',
+				column: 'recipient',
+				target: 'parents',
+				action: 'NO ACTION',
+				deferred: false,
+			},
+			{
+				table: 'parent_with_owner',
+				name: 'parent_with_owner_owner_registrations_fkey',
+				column: 'owner_registrations',
+				target: 'owners',
+				action: 'NO ACTION',
+				deferred: false,
+			},
+			{
+				table: 'registrations',
+				name: 'registrations_owner_id_fkey',
+				column: 'owner_id',
+				target: 'parent_with_owner',
+				action: 'NO ACTION',
+				deferred: false,
+			},
+		];
+		const related = ['multi', 'parent_with_owner', 'registrations'];
+		expect(
+			related.flatMap((table) =>
+				model.getTable(table)!.foreignKeys.map((fk) => ({
+					table,
+					name: fk.name,
+					column: fk.columns[0],
+					target: fk.references.table,
+					action: fk.onDelete ?? 'NO ACTION',
+					deferred: fk.deferred ?? false,
+				})),
+			),
+		).toEqual(expectedForeignKeys);
+		const { rows: catalog } = await pool.query(
+			`SELECT source.relname AS "table", fk.conname AS name, attr.attname AS "column",
+			        target.relname AS target,
+			        CASE fk.confdeltype WHEN 'a' THEN 'NO ACTION' ELSE fk.confdeltype::text END AS action,
+			        fk.condeferred AS deferred
+			 FROM pg_constraint fk
+			 JOIN pg_class source ON source.oid = fk.conrelid
+			 JOIN pg_class target ON target.oid = fk.confrelid
+			 JOIN pg_attribute attr ON attr.attrelid = fk.conrelid AND attr.attnum = fk.conkey[1]
+			 WHERE fk.contype = 'f' AND fk.conrelid = ANY($1::regclass[])
+			 ORDER BY source.relname, fk.conname`,
+			[related.map((table) => `${source}.${table}`)],
+		);
+		expect(catalog).toEqual(expectedForeignKeys);
+	});
+
+	it('keeps a hierarchy column ref alongside qualified and composite FKs', async () => {
+		const source = await emptySchema();
+		const external = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${external}".remote_owner (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".regional_parent (
+				id integer, area integer, PRIMARY KEY (id, area)
+			);
+			CREATE TABLE "${source}".nodes (
+				id integer PRIMARY KEY, area integer NOT NULL,
+				parent_id integer CONSTRAINT y_self REFERENCES "${source}".nodes,
+				CONSTRAINT a_external FOREIGN KEY (parent_id) REFERENCES "${external}".remote_owner,
+				CONSTRAINT z_composite FOREIGN KEY (parent_id, area) REFERENCES "${source}".regional_parent(id, area)
+			);
+		`);
+		const loaded = await exportCatalog(source);
+		expect(loaded.definition.nodes).toMatchObject({
+			parent_id: {
+				target: 'nodes',
+				options: { roles: { parent: 'parent', children: 'children' } },
+			},
+		});
+		expect(loaded.model.getTable('nodes')?.foreignKeys).toEqual([
+			{
+				name: 'y_self',
+				columns: ['parent_id'],
+				references: { table: 'nodes', columns: ['id'] },
+			},
+			{
+				name: 'a_external',
+				columns: ['parent_id'],
+				references: {
+					schema: external,
+					table: 'remote_owner',
+					columns: ['id'],
+				},
+			},
+			{
+				name: 'z_composite',
+				columns: ['parent_id', 'area'],
+				references: { table: 'regional_parent', columns: ['id', 'area'] },
+			},
+		]);
+	});
+
+	it('retains the exact quoted name in exported creation DDL and SQL', async () => {
+		const source = await emptySchema();
+		const ddlTarget = await emptySchema();
+		const migrationTarget = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".parent (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".child (
+				id integer PRIMARY KEY, parent_id integer,
+				CONSTRAINT "billing 'link""x" FOREIGN KEY (parent_id) REFERENCES "${source}".parent(id)
+			);
+		`);
+		const loaded = await exportCatalog(source);
+		expect(loaded.model.getTable('child')?.foreignKeys).toMatchObject([
+			{
+				name: 'billing \'link"x',
+				columns: ['parent_id'],
+				references: { table: 'parent', columns: ['id'] },
+			},
+		]);
+		const desired = (schema: string) =>
+			createPgPhysicalModel({
+				mode: 'logical',
+				model: loaded.model,
+				schema,
+				fkAutoIndex: false,
+			});
+		const empty = createPgPhysicalModel({
+			mode: 'physical',
+			model: new ModelIRImpl(new Map(), new Map()),
+			schema: migrationTarget,
+		});
+		const diff = compareSchemata(desired(migrationTarget), empty);
+		for (const [target, sql] of [
+			[ddlTarget, generateDDL(desired(ddlTarget))],
+			[migrationTarget, generateMigrationSQL(diff)],
+		] as const) {
+			for (const statement of sql) await pool.query(statement);
+			expect(
+				(
+					await pool.query(
+						`SELECT conname FROM pg_constraint WHERE conrelid = $1::regclass AND contype = 'f'`,
+						[`${target}.child`],
+					)
+				).rows,
+			).toEqual([{ conname: 'billing \'link"x' }]);
+		}
+		const down = generateDownSQL(diff);
+		expect(down).toContain(
+			`ALTER TABLE "${migrationTarget}"."child" DROP CONSTRAINT IF EXISTS "billing 'link""x" CASCADE;`,
+		);
+		for (const statement of down) await pool.query(statement);
+		expect(
+			(
+				await pool.query('SELECT to_regclass($1) AS table_name', [
+					`${migrationTarget}.child`,
+				])
+			).rows,
+		).toEqual([{ table_name: null }]);
+	});
+
+	it.each([
+		['the declared PK', 'PRIMARY KEY', 'pk_child', 'primary key child'],
+		['the inferred PK', '', 'pk_child', 'primary key child'],
+		[
+			'the declared UNIQUE',
+			'PRIMARY KEY',
+			'child_code_key',
+			'column-UNIQUE child.code',
+		],
+	] as const)(
+		'leaves the output intact when an exported FK claims the address of %s',
+		async (_label, primaryKey, constraintName, otherClaim) => {
+			const source = await emptySchema();
+			const pool = await getTestPool();
+			await pool.query(`
+			CREATE TABLE "${source}".parent (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".child (
+				id integer ${primaryKey}, parent_id integer, code integer,
+				CONSTRAINT actual_code_unique UNIQUE (code),
+				CONSTRAINT ${constraintName} FOREIGN KEY (parent_id) REFERENCES "${source}".parent(id)
+			);
+		`);
+			const directory = await mkdtemp(
+				join(repositoryRoot, '.dbsp-introspect-command-'),
+			);
+			directories.push(directory);
+			const output = join(directory, 'dbsp.schema.ts');
+			await writeFile(output, 'sentinel\n');
+			const report = vi.spyOn(console, 'error');
+			const exit = vi.spyOn(process, 'exit').mockImplementation(() => {
+				throw new Error('introspect refused');
+			});
+			try {
+				await expect(
+					introspectCommand.parseAsync(
+						[
+							'--db',
+							process.env.DATABASE_URL!,
+							'--schema-name',
+							source,
+							'--db-casing',
+							'preserve',
+							'--out',
+							output,
+						],
+						{ from: 'user' },
+					),
+				).rejects.toThrow('introspect refused');
+				expect(exit).toHaveBeenCalledWith(1);
+				const message = report.mock.calls.at(-1)?.[0];
+				expect(message).toContain(constraintName);
+				expect(message).toContain('foreign key child.parent_id');
+				expect(message).toContain(otherClaim);
+				expect(await readFile(output, 'utf8')).toBe('sentinel\n');
+			} finally {
+				report.mockRestore();
+				exit.mockRestore();
+			}
+		},
+	);
+
+	it('validates UTF-8 byte length and refuses conflicting explicit and allocated FK addresses', async () => {
+		const target = await emptySchema();
+		const pool = await getTestPool();
+		const definition = (name: string) =>
+			({
+				parent: { id: 'integer' },
+				child: { id: 'integer', parent_id: ref('parent', { name }) },
+			}) as const;
+		const desired = (name: string) =>
+			createPgPhysicalModel({
+				mode: 'logical',
+				model: schema(definition(name)).model,
+				schema: target,
+				fkAutoIndex: false,
+			});
+		const valid = `${'é'.repeat(31)}x`;
+		for (const statement of generateDDL(desired(valid)))
+			await pool.query(statement);
+		expect(
+			(
+				await pool.query(
+					`SELECT conname, octet_length(conname) AS bytes FROM pg_constraint
+			 WHERE conrelid = $1::regclass AND contype = 'f'`,
+					[`${target}.child`],
+				)
+			).rows,
+		).toEqual([{ conname: valid, bytes: 63 }]);
+		for (const invalid of ['', 'bill\0ing', 'é'.repeat(32)]) {
+			expect(() => desired(invalid)).toThrow(
+				'Invalid PostgreSQL catalog identifier',
+			);
+		}
+		const conflict = (name?: string) =>
+			schema(
+				{
+					parent: { id: 'integer' },
+					other: { id: 'integer' },
+					child: { id: 'integer', parent_id: 'integer' },
+				},
+				{
+					child: {
+						foreignKeys: [
+							ref('parent', {
+								columns: ['parent_id'],
+								...(name === undefined ? {} : { name }),
+							}),
+							ref('other', { columns: ['parent_id'] }),
+						],
+					},
+				},
+			);
+		for (const name of [undefined, 'fk_child_parent_id']) {
+			expect(() =>
+				createPgPhysicalModel({
+					mode: 'logical',
+					model: conflict(name).model,
+					schema: target,
+				}),
+			).toThrow(/fk_child_parent_id.*parent\.id.*other\.id/);
+		}
+	});
+
+	it('reloads and recreates both named foreign keys sharing a column (#1360)', async () => {
+		const source = await emptySchema();
+		const target = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".parents (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".guardians (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".both (
+				id integer PRIMARY KEY REFERENCES "${source}".parents
+					ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
+					REFERENCES "${source}".guardians
+			);
+		`);
+		const loaded = await exportCatalog(source);
+		expect(loaded.model.getTable('both')?.foreignKeys).toEqual([
+			{
+				name: 'both_id_fkey',
+				columns: ['id'],
+				references: { table: 'parents', columns: ['id'] },
+				onDelete: 'CASCADE',
+				deferred: true,
+			},
+			{
+				name: 'both_id_fkey1',
+				columns: ['id'],
+				references: { table: 'guardians', columns: ['id'] },
+			},
+		]);
+		const model = createPgPhysicalModel({
+			mode: 'logical',
+			model: loaded.model,
+			schema: target,
+		});
+		expect(
+			model.inventory.entries.filter(
+				({ logical }) =>
+					logical.kind === 'constraint' && logical.table === 'both',
+			),
+		).toEqual([
+			{
+				logical: {
+					kind: 'constraint',
+					schema: target,
+					table: 'both',
+					name: 'both_id_fkey',
+				},
+				physical: 'both_id_fkey',
+			},
+			{
+				logical: {
+					kind: 'constraint',
+					schema: target,
+					table: 'both',
+					name: 'both_id_fkey1',
+				},
+				physical: 'both_id_fkey1',
+			},
+			{
+				logical: {
+					kind: 'constraint',
+					schema: target,
+					table: 'both',
+					name: 'pk_both',
+				},
+				physical: 'pk_both',
+			},
+		]);
+		for (const statement of generateDDL(model)) await pool.query(statement);
+		const facts = await pool.query(
+			`SELECT conname, confrelid = $2::regclass AS parent,
+			        confrelid = $3::regclass AS guardian,
+			        confdeltype, condeferrable, condeferred
+			   FROM pg_constraint WHERE conrelid = $1::regclass AND contype = 'f'
+			   ORDER BY conname`,
+			[`${target}.both`, `${target}.parents`, `${target}.guardians`],
+		);
+		expect(facts.rows).toEqual([
+			{
+				conname: 'both_id_fkey',
+				parent: true,
+				guardian: false,
+				confdeltype: 'c',
+				condeferrable: true,
+				condeferred: true,
+			},
+			{
+				conname: 'both_id_fkey1',
+				parent: false,
+				guardian: true,
+				confdeltype: 'a',
+				condeferrable: false,
+				condeferred: false,
+			},
+		]);
+		const adapter = await createPgsqlAdapterForSchema(source);
+		const observed = createPgPhysicalModel({
+			mode: 'physical',
+			model: await adapter.introspect({ schema: source }),
+			schema: source,
+			fkAutoIndex: false,
+		});
+		const sameSchema = createPgPhysicalModel({
+			mode: 'logical',
+			model: loaded.model,
+			schema: source,
+			fkAutoIndex: false,
+		});
+		expect(
+			compareSchemata(sameSchema, observed, { ignoreUnmanagedExtensions: true })
+				.changes,
+		).toEqual([]);
+	});
+
+	it('refuses exported named FK replacement before rendering SQL and preserves the CHECK', async () => {
+		const source = await emptySchema();
+		const target = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${source}".parent (id integer PRIMARY KEY);
+			CREATE TABLE "${source}".child (
+				id integer PRIMARY KEY, parent_id integer,
+				CONSTRAINT fk_child_parent_id FOREIGN KEY (parent_id)
+					REFERENCES "${source}".parent(id) ON DELETE CASCADE
+			);
+			CREATE TABLE "${target}".parent (id integer PRIMARY KEY);
+			CREATE TABLE "${target}".child (
+				id integer PRIMARY KEY, parent_id integer,
+				CONSTRAINT actual_fk FOREIGN KEY (parent_id)
+					REFERENCES "${target}".parent(id) ON DELETE RESTRICT,
+				CONSTRAINT fk_child_parent_id CHECK (id > 0)
+			);`);
+		const desired = createPgPhysicalModel({
+			mode: 'logical',
+			model: (await exportCatalog(source)).model,
+			schema: target,
+			fkAutoIndex: false,
+		});
+		const adapter = await createPgsqlAdapterForSchema(target);
+		const observed = createPgPhysicalModel({
+			mode: 'physical',
+			model: await adapter.introspect({ schema: target }),
+			schema: target,
+			fkAutoIndex: false,
+		});
+		const constraints = () =>
+			pool.query(
+				`SELECT oid::text, conname, pg_get_constraintdef(oid) AS definition
+			   FROM pg_constraint WHERE conrelid = $1::regclass AND contype IN ('f', 'c')
+			   ORDER BY conname`,
+				[`${target}.child`],
+			);
+		const before = await constraints();
+		expect(before.rows).toEqual([
+			{
+				oid: expect.any(String),
+				conname: 'actual_fk',
+				definition: `FOREIGN KEY (parent_id) REFERENCES ${target}.parent(id) ON DELETE RESTRICT`,
+			},
+			{
+				oid: expect.any(String),
+				conname: 'fk_child_parent_id',
+				definition: 'CHECK ((id > 0))',
+			},
+		]);
+		for (const render of [generateMigrationSQL, generateDownSQL]) {
+			expect(() =>
+				render(
+					compareSchemata(desired, observed, {
+						ignoreUnmanagedExtensions: true,
+					}),
+				),
+			).toThrow(/replacement.*actual_fk/i);
+		}
+		expect((await constraints()).rows).toEqual(before.rows);
+	});
+
+	it('refuses a named logical removal before rendering SQL for the retained CHECK', async () => {
+		const target = await emptySchema();
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE "${target}".parent (id integer PRIMARY KEY);
+			CREATE TABLE "${target}".other (id integer, group_id integer, PRIMARY KEY (id, group_id));
+			CREATE TABLE "${target}".links (
+				id integer PRIMARY KEY, a_b integer, a integer, b integer,
+				CONSTRAINT actual_fk FOREIGN KEY (a_b) REFERENCES "${target}".parent,
+				CONSTRAINT fk_links_a_b CHECK (id > 0)
+			);
+		`);
+		const adapter = await createPgsqlAdapterForSchema(target);
+		const observed = createPgPhysicalModel({
+			mode: 'physical',
+			model: await adapter.introspect({ schema: target }),
+			schema: target,
+			fkAutoIndex: false,
+		});
+		const declaration = schema(
+			{
+				parent: { id: 'integer' },
+				other: {
+					id: { type: 'integer', primaryKey: true },
+					group_id: { type: 'integer', primaryKey: true },
+				},
+				links: {
+					id: 'integer',
+					a_b: { type: 'integer', nullable: true },
+					a: { type: 'integer', nullable: true },
+					b: { type: 'integer', nullable: true },
+				},
+			},
+			{
+				links: {
+					foreignKeys: [
+						ref('other', {
+							name: 'new_fk',
+							columns: ['a', 'b'],
+							references: ['id', 'group_id'],
+						}),
+					],
+					checkConstraints: [{ name: 'fk_links_a_b', expression: '(id > 0)' }],
+				},
+			},
+		);
+		const desired = createPgPhysicalModel({
+			mode: 'logical',
+			model: declaration.model,
+			schema: target,
+			fkAutoIndex: false,
+		});
+		const constraints = () =>
+			pool.query(
+				`SELECT oid::text, conname, pg_get_constraintdef(oid) AS definition
+			 FROM pg_constraint WHERE conrelid = $1::regclass AND contype IN ('c', 'f')
+			 ORDER BY conname`,
+				[`${target}.links`],
+			);
+		const before = (await constraints()).rows;
+		expect(before).toEqual([
+			{
+				oid: expect.any(String),
+				conname: 'actual_fk',
+				definition: `FOREIGN KEY (a_b) REFERENCES ${target}.parent(id)`,
+			},
+			{
+				oid: expect.any(String),
+				conname: 'fk_links_a_b',
+				definition: 'CHECK ((id > 0))',
+			},
+		]);
+		for (const render of [generateMigrationSQL, generateDownSQL]) {
+			const renderer = vi.fn(render);
+			expect(() =>
+				renderer(
+					compareSchemata(desired, observed, {
+						ignoreUnmanagedExtensions: true,
+					}),
+				),
+			).toThrow(/removal.*links.*actual_fk/i);
+			expect(renderer).not.toHaveBeenCalled();
+		}
+		expect((await constraints()).rows).toEqual(before);
+	});
+
+	it.each(['table', 'column', 'partition'] as const)(
+		'refuses a named logical %s drop before rendering a possible cascading FK removal',
+		async (kind) => {
+			const target = await emptySchema();
+			const external = await emptySchema();
+			const pool = await getTestPool();
+			await pool.query(`
+				CREATE TABLE "${target}".stable (id integer PRIMARY KEY);
+				CREATE TABLE "${target}".child (
+					id integer PRIMARY KEY, stable_id integer NOT NULL,
+					CONSTRAINT stable_fk FOREIGN KEY (stable_id) REFERENCES "${target}".stable
+				)${kind === 'partition' ? ' PARTITION BY RANGE (id)' : ''};
+				CREATE TABLE "${target}".retired (id integer PRIMARY KEY, code integer UNIQUE NOT NULL);
+				CREATE TABLE "${external}".audit (
+					id integer PRIMARY KEY, retired_code integer REFERENCES "${target}".retired(code)
+				);
+			`);
+			const adapter = await createPgsqlAdapterForSchema(target);
+			const observed = createPgPhysicalModel({
+				mode: 'physical',
+				model: await adapter.introspect({ schema: target }),
+				schema: target,
+				fkAutoIndex: false,
+			});
+			const declaration = schema({
+				stable: { id: 'integer' },
+				child: {
+					id: 'integer',
+					stable_id: ref('stable', { name: 'stable_fk' }),
+				},
+				...(kind === 'table'
+					? {}
+					: {
+							retired: {
+								id: 'integer',
+								...(kind === 'partition'
+									? { code: { type: 'integer', unique: true } as const }
+									: {}),
+							},
+						}),
+			});
+			const desired = createPgPhysicalModel({
+				mode: 'logical',
+				model: declaration.model,
+				schema: target,
+				fkAutoIndex: false,
+			});
+			const render = vi.fn(generateMigrationSQL);
+			expect(() =>
+				render(
+					compareSchemata(desired, observed, {
+						ignoreUnmanagedExtensions: true,
+					}),
+				),
+			).toThrow(/Named foreign key plan cannot remove/);
+			expect(render).not.toHaveBeenCalled();
+		},
+	);
+
+	it.each([
+		[
+			'retiming to deferred',
+			'parent_id',
+			'parent',
+			'old_fk',
+			'old_fk',
+			'',
+			{ deferred: true },
+		],
+		[
+			'retiming to immediate',
+			'parent_id',
+			'parent',
+			'old_fk',
+			'old_fk',
+			' DEFERRABLE INITIALLY DEFERRED',
+			{ deferred: false },
+		],
+		[
+			'changing only ON UPDATE',
+			'parent_id',
+			'parent',
+			'old_fk',
+			'old_fk',
+			'',
+			{ onUpdate: 'CASCADE' },
+		],
+		['the same address', 'other_id', 'other', 'old_fk', 'old_fk', '', {}],
+		['the same local vector', 'parent_id', 'other', 'new_fk', 'old_fk', '', {}],
+		[
+			'the existing-table migration address',
+			'other_id',
+			'other',
+			'new_fk',
+			'fk_child_other_id',
+			'',
+			{},
+		],
+	] as const)(
+		'refuses a new logical FK replacement identified by %s before filtering SQL',
+		async (_label, column, table, name, oldName, beforeTiming, options) => {
+			const target = await emptySchema();
+			const pool = await getTestPool();
+			await pool.query(`
+			CREATE TABLE "${target}".parent (id integer PRIMARY KEY);
+			CREATE TABLE "${target}".other (id integer PRIMARY KEY);
+			CREATE TABLE "${target}".child (
+				id integer PRIMARY KEY, parent_id integer, other_id integer,
+				CONSTRAINT ${oldName} FOREIGN KEY (parent_id) REFERENCES "${target}".parent${beforeTiming}
+			);
+		`);
+			const adapter = await createPgsqlAdapterForSchema(target);
+			const observed = createPgPhysicalModel({
+				mode: 'physical',
+				model: await adapter.introspect({ schema: target }),
+				schema: target,
+				fkAutoIndex: false,
+			});
+			const declaration = schema(
+				{
+					parent: { id: 'integer' },
+					other: { id: 'integer' },
+					child: {
+						id: 'integer',
+						parent_id: { type: 'integer', nullable: true },
+						other_id: { type: 'integer', nullable: true },
+					},
+				},
+				{
+					child: {
+						foreignKeys: [ref(table, { columns: [column], name, ...options })],
+					},
+				},
+			);
+			const desired = createPgPhysicalModel({
+				mode: 'logical',
+				model: declaration.model,
+				schema: target,
+				fkAutoIndex: false,
+			});
+			expect(() =>
+				generateMigrationSQL(
+					compareSchemata(desired, observed, {
+						ignoreUnmanagedExtensions: true,
+					}),
+					{ includeDestructive: false },
+				),
+			).toThrow(
+				/Named foreign key (replacement|removal) is not supported on child:/,
+			);
+		},
+	);
+
+	it('uses the ordinary source column for table-level FK nullability and uniqueness', async () => {
+		const target = await emptySchema();
+		const pool = await getTestPool();
+		const columns = {
+			parent: { id: 'integer' },
+			notes: { id: 'integer', parent_id: { type: 'integer', nullable: true } },
+			unique_notes: {
+				id: 'integer',
+				parent_id: { type: 'integer', unique: true },
+			},
+			shared_notes: {
+				parent_id: { type: 'integer', primaryKey: true },
+			},
+		} as const;
+		const declaration = schema(columns, {
+			notes: {
+				foreignKeys: [
+					ref('parent', {
+						columns: ['parent_id'],
+						unique: true,
+						name: 'notes_fk',
+						as: 'parent',
+						inverse: 'notes',
+					}),
+				],
+			},
+			unique_notes: {
+				foreignKeys: [
+					ref('parent', {
+						columns: ['parent_id'],
+						unique: false,
+						name: 'unique_notes_fk',
+						as: 'parent',
+						inverse: 'unique_notes',
+					}),
+				],
+			},
+			shared_notes: {
+				foreignKeys: [
+					ref('parent', {
+						columns: ['parent_id'],
+						unique: false,
+						name: 'shared_notes_fk',
+						as: 'parent',
+						inverse: 'shared_notes',
+					}),
+				],
+			},
+		});
+		expect(declaration.model.getRelationsFrom('parent')).toMatchObject([
+			{ name: 'notes', type: 'hasMany', optionality: 'optional' },
+			{ name: 'unique_notes', type: 'hasOne', optionality: 'optional' },
+			{ name: 'shared_notes', type: 'hasOne', optionality: 'optional' },
+		]);
+		expect(declaration.model.getRelationsFrom('notes')).toMatchObject([
+			{ name: 'parent', type: 'belongsTo', optionality: 'optional' },
+		]);
+		expect(declaration.model.getRelationsFrom('unique_notes')).toMatchObject([
+			{ name: 'parent', type: 'belongsTo', optionality: 'required' },
+		]);
+		for (const statement of generateDDL(
+			createPgPhysicalModel({
+				mode: 'logical',
+				model: declaration.model,
+				schema: target,
+			}),
+		))
+			await pool.query(statement);
+		await pool.query(
+			`INSERT INTO "${target}".notes (id, parent_id) VALUES (1, NULL)`,
+		);
+		const uniqueness = await pool.query(
+			`SELECT conrelid::regclass::text AS relation, contype
+			 FROM pg_constraint WHERE conrelid IN ($1::regclass, $2::regclass, $3::regclass)
+			 AND contype IN ('p', 'u') ORDER BY relation, contype`,
+			[`${target}.notes`, `${target}.shared_notes`, `${target}.unique_notes`],
+		);
+		expect(uniqueness.rows).toEqual([
+			{ relation: `${target}.notes`, contype: 'p' },
+			{ relation: `${target}.shared_notes`, contype: 'p' },
+			{ relation: `${target}.unique_notes`, contype: 'p' },
+			{ relation: `${target}.unique_notes`, contype: 'u' },
+		]);
+		const adapter = await createPgsqlAdapterForSchema(target);
+		const orm = createOrm({ schema: declaration, adapter }).withSchema(target);
+		expect(await orm.select('notes').include('parent').execute()).toEqual([
+			{ id: 1, parent_id: null, parent: null },
+		]);
+		for (const [table, nullable] of [
+			['notes', false],
+			['unique_notes', true],
+		] as const) {
+			expect(() =>
+				schema(columns, {
+					[table]: {
+						foreignKeys: [
+							ref('parent', {
+								columns: ['parent_id'],
+								nullable,
+								name: 'named_fk',
+								as: 'parent',
+								inverse: table,
+							}),
+						],
+					},
+				}),
+			).toThrow(
+				`Foreign key nullability contradicts source column '${table}.parent_id'.`,
+			);
+		}
+	});
+
+	it.each([
+		['physical', 'manual_fk', 'raw IR'],
+		['physical', 'manual_fk', 'DSL'],
+		['logical', 'fk_child_parent_id', 'raw IR'],
+	] as const)(
+		'still executes a named FK replacement UP in %s mode for %s with %s',
+		async (mode, liveName, input) => {
+			const target = await emptySchema();
+			const pool = await getTestPool();
+			await pool.query(`
+			CREATE TABLE "${target}".parent (id integer PRIMARY KEY);
+			CREATE TABLE "${target}".child (
+				id integer PRIMARY KEY, parent_id integer,
+				CONSTRAINT "${liveName}" FOREIGN KEY (parent_id)
+					REFERENCES "${target}".parent(id) ON DELETE RESTRICT
+			);`);
+			const adapter = await createPgsqlAdapterForSchema(target);
+			const live = await adapter.introspect({ schema: target });
+			const tables = new Map(live.tables);
+			const child = live.getTable('child');
+			if (!child) throw new Error('missing child fixture');
+			tables.set('child', {
+				...child,
+				foreignKeys: [
+					{
+						name: 'manual_fk',
+						columns: ['parent_id'],
+						references: { table: 'parent', columns: ['id'] },
+						onDelete: 'CASCADE',
+					},
+				],
+			});
+			const physical = (model: typeof live | ModelIRImpl) =>
+				createPgPhysicalModel({
+					mode: 'physical',
+					model,
+					schema: target,
+					fkAutoIndex: false,
+				});
+			const desired = createPgPhysicalModel({
+				mode,
+				model:
+					input === 'DSL'
+						? schema({
+								parent: { id: 'integer' },
+								child: {
+									id: 'integer',
+									parent_id: ref('parent', {
+										name: 'manual_fk',
+										nullable: true,
+										onDelete: 'CASCADE',
+									}),
+								},
+							}).model
+						: new ModelIRImpl(tables, new Map(), new Map()),
+				schema: target,
+				fkAutoIndex: false,
+			});
+			const up = generateMigrationSQL(
+				compareSchemata(desired, physical(live), {
+					ignoreUnmanagedExtensions: true,
+				}),
+			);
+			expect(up).toEqual([
+				`ALTER TABLE "${target}"."child" DROP CONSTRAINT IF EXISTS "${liveName}";\nALTER TABLE "${target}"."child" ADD CONSTRAINT "${liveName}" FOREIGN KEY ("parent_id") REFERENCES "${target}"."parent" ("id") ON DELETE CASCADE;`,
+			]);
+			for (const statement of up) await pool.query(statement);
+			expect(
+				(
+					await pool.query(
+						`SELECT conname, confdeltype FROM pg_constraint WHERE conrelid = $1::regclass AND contype = 'f'`,
+						[`${target}.child`],
+					)
+				).rows,
+			).toEqual([{ conname: liveName, confdeltype: 'c' }]);
+		},
+	);
+
 	it('writes a schema file from the live PostgreSQL fixture', async () => {
 		const databaseUrl = process.env.DATABASE_URL;
 		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
@@ -83,9 +1632,15 @@ describe('dbsp introspect', { concurrent: false }, () => {
 		const generated = await readFile(outputPath, 'utf8');
 		expect(generated).toContain('authors: {');
 		expect(generated).toContain('posts: {');
-		expect(generated).toContain("authorId: ref('authors')");
 
 		const loaded = await loadSchema(outputPath);
+		expect(loaded.model.getTable('posts')?.foreignKeys).toMatchObject([
+			{
+				name: 'posts_author_id_fkey',
+				columns: ['authorId'],
+				references: { table: 'authors', columns: ['id'] },
+			},
+		]);
 		expect(loaded.model.getTable('authors')?.columns[0]).toMatchObject({
 			name: 'id',
 			autoIncrement: true,
@@ -132,13 +1687,13 @@ describe('dbsp introspect', { concurrent: false }, () => {
 			`CREATE TABLE "${target}"."serial_child" (\n  "id" SERIAL,\n  "counter" BIGSERIAL,\n  "wide_id" BIGSERIAL,\n  "narrow_id" SERIAL,\n  CONSTRAINT "pk_serial_child" PRIMARY KEY ("id")\n);`,
 		]);
 		expect(ddl).toContain(
-			`ALTER TABLE "${target}"."serial_child" ADD CONSTRAINT "fk_serial_child_id" FOREIGN KEY ("id") REFERENCES "${target}"."authors" ("id") ON DELETE CASCADE ON UPDATE RESTRICT;`,
+			`ALTER TABLE "${target}"."serial_child" ADD CONSTRAINT "serial_child_id_fkey" FOREIGN KEY ("id") REFERENCES "${target}"."authors" ("id") ON DELETE CASCADE ON UPDATE RESTRICT;`,
 		);
 		expect(ddl).toContain(
-			`ALTER TABLE "${target}"."serial_child" ADD CONSTRAINT "fk_serial_child_wide_id" FOREIGN KEY ("wide_id") REFERENCES "${target}"."companies" ("id");`,
+			`ALTER TABLE "${target}"."serial_child" ADD CONSTRAINT "serial_child_wide_id_fkey" FOREIGN KEY ("wide_id") REFERENCES "${target}"."companies" ("id");`,
 		);
 		expect(ddl).toContain(
-			`ALTER TABLE "${target}"."serial_child" ADD CONSTRAINT "fk_serial_child_narrow_id" FOREIGN KEY ("narrow_id") REFERENCES "${target}"."serial_parent" ("id");`,
+			`ALTER TABLE "${target}"."serial_child" ADD CONSTRAINT "serial_child_narrow_id_fkey" FOREIGN KEY ("narrow_id") REFERENCES "${target}"."serial_parent" ("id");`,
 		);
 
 		schemas.push(target);

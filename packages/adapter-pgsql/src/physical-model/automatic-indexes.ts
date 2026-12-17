@@ -1,3 +1,4 @@
+import { readForeignKeyName, recordForeignKeyName } from '@dbsp/core/internal';
 import type { IndexIR, ModelIR, TableIR } from '@dbsp/types';
 import { shouldEmitAutoFkIndex } from '../ddl/fk-index-coverage.js';
 
@@ -309,15 +310,17 @@ export function applyPgAutomaticIndexProjection(
 			Object.freeze({
 				...table,
 				foreignKeys: Object.freeze(
-					table.foreignKeys.map(
-						({ autoIndexName: _prior, ...fk }, position) => {
-							const autoIndexName = positions?.get(position);
-							return Object.freeze({
+					table.foreignKeys.map((original, position) => {
+						const { autoIndexName: _prior, ...fk } = original;
+						const autoIndexName = positions?.get(position);
+						return recordForeignKeyName(
+							Object.freeze({
 								...fk,
 								...(autoIndexName === undefined ? {} : { autoIndexName }),
-							});
-						},
-					),
+							}),
+							readForeignKeyName(original),
+						);
+					}),
 				),
 			}),
 		);

@@ -8,9 +8,14 @@
 import {
 	canGenerateCreateIndex,
 	generateCreateIndex,
+	getNamingPluginForDbCasing,
 } from '@dbsp/adapter-pgsql';
+import { assertPgExportedForeignKeyNames } from '@dbsp/adapter-pgsql/internal';
 import type { ModelIR, TableIR } from '@dbsp/core';
-import { validateSchemaIndexOptions } from '@dbsp/core/internal';
+import {
+	readForeignKeyName,
+	validateSchemaIndexOptions,
+} from '@dbsp/core/internal';
 import type { IndexIR } from '@dbsp/types';
 import { redactDbUrl } from '../utils/db-utils.js';
 
@@ -34,6 +39,8 @@ export interface SchemaCodegenOptions {
 	readonly onWarning?: (message: string) => void;
 	/** Timestamp of introspection */
 	readonly introspectedAt?: Date;
+	/** Schema used in diagnostics for the export's physical names. */
+	readonly schemaName?: string;
 	/**
 	 * Database column casing convention.
 	 * When set to 'snake_case', column names are converted to camelCase
@@ -138,20 +145,23 @@ function hasGeneratedSequence(
 /**
  * Generate column definition object code.
  */
+interface ColumnForeignKey {
+	table: string;
+	column?: string;
+	nullable?: boolean;
+	unique?: boolean;
+	onDelete?: string;
+	onUpdate?: string;
+	isSelfRef?: boolean;
+	name?: string;
+	deferred?: boolean;
+	aliases?: RelationAliases;
+}
+
 function generateColumnCode(
 	column: TableIR['columns'][number],
 	isPrimaryKey: boolean,
-	fkInfo:
-		| {
-				table: string;
-				column?: string;
-				nullable?: boolean;
-				unique?: boolean;
-				onDelete?: string;
-				onUpdate?: string;
-				isSelfRef?: boolean;
-		  }
-		| undefined,
+	fkInfo: ColumnForeignKey | undefined,
 	options: SchemaCodegenOptions,
 ): string {
 	// CODEX-13: FK + PK overlap — a column can be both FK and PK (e.g. shared-PK 1:1).
@@ -216,19 +226,18 @@ function generateColumnCode(
  */
 function generateRefCode(
 	column: TableIR['columns'][number],
-	fkInfo: {
-		table: string;
-		column?: string;
-		nullable?: boolean;
-		unique?: boolean;
-		onDelete?: string;
-		onUpdate?: string;
-		isSelfRef?: boolean;
-	},
+	fkInfo: ColumnForeignKey,
 	isPrimaryKey: boolean,
 	options: SchemaCodegenOptions,
 ): string {
 	const refOptions: string[] = [];
+	if (fkInfo.name !== undefined)
+		refOptions.push(`name: ${singleQuoteEscape(fkInfo.name)}`);
+	if (fkInfo.deferred) refOptions.push('deferred: true');
+	if (fkInfo.aliases) {
+		refOptions.push(`as: ${singleQuoteEscape(fkInfo.aliases.local)}`);
+		refOptions.push(`inverse: ${singleQuoteEscape(fkInfo.aliases.inverse)}`);
+	}
 
 	// C2: emit references option for non-PK FK target columns.
 	// Now that buildRefColumn plumbs options.references into ModelIR,
@@ -277,10 +286,9 @@ function generateRefCode(
 	if (fkInfo.isSelfRef) {
 		// Infer role names from column name
 		// e.g., 'parentId' → parent: 'parent', children: 'children'
-		const baseName = column.name.replace(/_?[iI]d$/, '');
-		const childrenName = baseName === 'parent' ? 'children' : `${baseName}s`;
+		const { parent, children } = hierarchyRoles(column.name);
 		refOptions.push(
-			`roles: { parent: ${singleQuoteEscape(baseName)}, children: ${singleQuoteEscape(childrenName)} }`,
+			`roles: { parent: ${singleQuoteEscape(parent)}, children: ${singleQuoteEscape(children)} }`,
 		);
 	}
 
@@ -312,22 +320,14 @@ function generateRefCode(
 function generateTableCode(
 	table: TableIR,
 	options: SchemaCodegenOptions,
+	relationNames: ReadonlyMap<TableIR['foreignKeys'][number], RelationAliases>,
 ): string {
 	// ARCH-005: Build FK info map with extended properties
-	const fkMap = new Map<
-		string,
-		{
-			table: string;
-			column?: string;
-			nullable?: boolean;
-			unique?: boolean;
-			onDelete?: string;
-			onUpdate?: string;
-			isSelfRef?: boolean;
-		}
-	>();
+	const fkMap = new Map<string, ColumnForeignKey>();
+	const tableLevel = new Set(tableLevelForeignKeys(table));
 
 	for (const fk of table.foreignKeys) {
+		if (tableLevel.has(fk)) continue;
 		const localCol = fk.columns[0];
 		const refCol = fk.references.columns[0];
 		if (
@@ -344,16 +344,13 @@ function generateTableCode(
 				(c) => c.name === localCol || c.name === snakeToCamelCase(localCol),
 			);
 
-			const entry: {
-				table: string;
-				column?: string;
-				nullable?: boolean;
-				unique?: boolean;
-				onDelete?: string;
-				onUpdate?: string;
-				isSelfRef?: boolean;
-			} = {
+			const fkName = readForeignKeyName(fk)?.name ?? fk.name;
+			const aliases = relationNames.get(fk);
+			const entry: ColumnForeignKey = {
 				table: fk.references.table,
+				...(fkName === undefined ? {} : { name: fkName }),
+				...(fk.deferred ? { deferred: true } : {}),
+				...(aliases ? { aliases } : {}),
 				isSelfRef:
 					fk.references.schema === undefined &&
 					fk.references.table === table.name,
@@ -422,6 +419,100 @@ function generatedName(name: string, options: SchemaCodegenOptions): string {
 	return options.dbCasing === 'snake_case' ? snakeToCamelCase(name) : name;
 }
 
+function hierarchyRoles(column: string) {
+	const parent = column.replace(/_?[iI]d$/, '');
+	return { parent, children: parent === 'parent' ? 'children' : `${parent}s` };
+}
+
+interface RelationAliases {
+	local: string;
+	inverse: string;
+}
+
+function allocateRelationNames(model: ModelIR, options: SchemaCodegenOptions) {
+	const used = new Map<string, Set<string>>();
+	const pairs = new Map<string, Map<string, number>>();
+	for (const table of model.tables.values()) {
+		const scope = new Set([
+			'*',
+			'prototype',
+			'_type',
+			...Object.getOwnPropertyNames(Object.prototype),
+			...table.columns.map(({ name }) => generatedName(name, options)),
+		]);
+		used.set(table.name, scope);
+		const counts = new Map<string, number>();
+		const constraints = new Set(tableLevelForeignKeys(table));
+		for (const fk of table.foreignKeys) {
+			if (fk.references.schema === undefined) {
+				counts.set(
+					fk.references.table,
+					(counts.get(fk.references.table) ?? 0) + 1,
+				);
+				const column = fk.columns[0];
+				if (
+					column !== undefined &&
+					fk.references.table === table.name &&
+					!constraints.has(fk)
+				) {
+					const { parent, children } = hierarchyRoles(column);
+					for (const name of [parent, children, 'ancestors', 'descendants'])
+						scope.add(name);
+				}
+			}
+		}
+		pairs.set(table.name, counts);
+	}
+	for (const [source, targets] of pairs) {
+		for (const [target, count] of targets) {
+			if (source !== target && count > 1) {
+				used.get(source)?.add(generatedName(target, options));
+				used.get(target)?.add(generatedName(source, options));
+			}
+		}
+	}
+	const allocate = (scope: Set<string>, base: string) => {
+		let result = base;
+		if (scope.has(result)) {
+			result = `${base}_ref`;
+			for (let suffix = 2; scope.has(result); suffix++)
+				result = `${base}_ref${suffix}`;
+		}
+		scope.add(result);
+		return result;
+	};
+	const aliases = new Map<TableIR['foreignKeys'][number], RelationAliases>();
+	for (const table of [...model.tables.values()].sort((a, b) =>
+		a.name.localeCompare(b.name),
+	)) {
+		const sourceScope = used.get(table.name);
+		if (!sourceScope) continue;
+		const foreignKeys = table.foreignKeys.map((fk) => ({
+			fk,
+			name: readForeignKeyName(fk)?.name ?? fk.name,
+		}));
+		for (const { fk, name } of foreignKeys.sort((a, b) =>
+			(a.name ?? '').localeCompare(b.name ?? ''),
+		)) {
+			if (!name || fk.references.schema !== undefined) continue;
+			const column = fk.columns[0];
+			if (column === undefined) continue;
+			const base = generatedName(column, options).replace(/(?:Id|_id)$/, '');
+			if (fk.references.table === table.name) continue;
+			const targetScope = used.get(fk.references.table);
+			if (!targetScope) continue;
+			aliases.set(fk, {
+				local: allocate(sourceScope, base),
+				inverse: allocate(
+					targetScope,
+					`${base}_${generatedName(table.name, options)}`,
+				),
+			});
+		}
+	}
+	return aliases;
+}
+
 function stringArrayLiteral(values: readonly string[]): string {
 	return `[${values.map(singleQuoteEscape).join(', ')}]`;
 }
@@ -446,12 +537,40 @@ function stringRecordLiteral(
 }
 
 function tableLevelForeignKeys(table: TableIR): TableIR['foreignKeys'] {
+	const localCounts = new Map<string, number>();
+	for (const fk of table.foreignKeys) {
+		const column = fk.columns[0];
+		if (
+			column !== undefined &&
+			fk.columns.length === 1 &&
+			fk.references.columns.length === 1 &&
+			fk.references.schema === undefined
+		) {
+			localCounts.set(column, (localCounts.get(column) ?? 0) + 1);
+		}
+	}
 	return table.foreignKeys.filter(
 		(fk) =>
 			fk.references.schema !== undefined ||
 			fk.columns.length > 1 ||
-			fk.references.columns.length > 1,
+			fk.references.columns.length > 1 ||
+			(localCounts.get(fk.columns[0] ?? '') ?? 0) > 1,
 	);
+}
+
+function withGeneratedPrimaryKey(
+	table: TableIR,
+	options: SchemaCodegenOptions,
+): TableIR {
+	if (table.primaryKey !== undefined) return table;
+	if (table.columns.some(({ name }) => generatedName(name, options) === 'id'))
+		return { ...table, primaryKey: 'id' };
+	// The DSL infers its fallback key from column refs only.
+	const constraints = new Set(tableLevelForeignKeys(table));
+	const columns = table.foreignKeys.flatMap((fk) =>
+		constraints.has(fk) ? [] : fk.columns,
+	);
+	return columns.length ? { ...table, primaryKey: columns } : table;
 }
 
 function hasExpressions(idx: IndexIR): boolean {
@@ -575,6 +694,7 @@ function generateIndexCode(
 function generateTableConstraintCode(
 	model: ModelIR,
 	options: SchemaCodegenOptions,
+	relationNames: ReadonlyMap<TableIR['foreignKeys'][number], RelationAliases>,
 ): string | undefined {
 	const tableBlocks: string[] = [];
 	for (const table of model.tables.values()) {
@@ -588,7 +708,19 @@ function generateTableConstraintCode(
 		}
 		if (fks.length > 0) {
 			const fkLines = fks.map((fk) => {
+				const fkName = readForeignKeyName(fk)?.name ?? fk.name;
+				const aliases = relationNames.get(fk);
 				const refOptions = [
+					...(fkName === undefined
+						? []
+						: [`name: ${singleQuoteEscape(fkName)}`]),
+					...(fk.deferred ? ['deferred: true'] : []),
+					...(aliases
+						? [
+								`as: ${singleQuoteEscape(aliases.local)}`,
+								`inverse: ${singleQuoteEscape(aliases.inverse)}`,
+							]
+						: []),
 					...(fk.references.schema !== undefined
 						? [`schema: ${singleQuoteEscape(fk.references.schema)}`]
 						: []),
@@ -624,6 +756,14 @@ export function generateSchemaFileWithDiagnostics(
 	model: ModelIR,
 	options: SchemaCodegenDiagnosticsOptions = {},
 ): SchemaCodegenResult {
+	const naming = getNamingPluginForDbCasing(options.dbCasing ?? 'preserve');
+	assertPgExportedForeignKeyNames(
+		[...model.tables.values()].map((table) =>
+			withGeneratedPrimaryKey(table, options),
+		),
+		options.schemaName ?? 'public',
+		(name) => naming.toDatabase(generatedName(name, options)),
+	);
 	const warnings = [...modelWarnings(model), ...schemaCodegenWarnings(model)];
 	for (const warning of warnings) {
 		options.onWarning?.(warning);
@@ -667,10 +807,17 @@ export function generateSchemaFileWithDiagnostics(
 
 	// Generate each table
 	const tables = Array.from(model.tables.values());
-	const tableLines = tables.map((table) => generateTableCode(table, options));
+	const relationNames = allocateRelationNames(model, options);
+	const tableLines = tables.map((table) =>
+		generateTableCode(table, options, relationNames),
+	);
 	lines.push(tableLines.join(',\n\n'));
 
-	const tableConstraints = generateTableConstraintCode(model, options);
+	const tableConstraints = generateTableConstraintCode(
+		model,
+		options,
+		relationNames,
+	);
 	if (tableConstraints) {
 		lines.push(`}, ${tableConstraints});`);
 	} else {

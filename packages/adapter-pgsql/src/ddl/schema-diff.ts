@@ -9,6 +9,7 @@
 
 import {
 	assertDeclaredEnumMapIdentity,
+	readForeignKeyName,
 	validateSchemaIndexOptions,
 } from '@dbsp/core/internal';
 import type {
@@ -294,6 +295,16 @@ export class ReferencedKeyRemovalError extends Error {
 	}
 }
 
+export class PgNamedForeignKeyPlanRefusal extends Error {
+	constructor(
+		readonly changes: readonly SchemaChange[],
+		message: string,
+	) {
+		super(message);
+		this.name = 'PgNamedForeignKeyPlanRefusal';
+	}
+}
+
 // ============================================================================
 // Comparison Engine
 // ============================================================================
@@ -353,6 +364,13 @@ export function compareSchemata(
 	);
 	const schemaTables = new Map(schema.tables);
 	const dbTables = new Map(db.tables);
+	const namedLogicalPlan =
+		options?.physicalIndexModel?.mode !== 'physical' &&
+		[...schemaTables.values()].some((table) =>
+			table.foreignKeys.some(
+				(fk) => readForeignKeyName(fk)?.source === 'declaration',
+			),
+		);
 	const declaredReaddresses = new Map(
 		[...schema.tables]
 			.filter(([, table]) => table.readdress !== undefined)
@@ -623,6 +641,8 @@ export function compareSchemata(
 			});
 		}
 	}
+
+	if (namedLogicalPlan) assertNamedForeignKeyPlan(changes);
 
 	// Partial creations can contend with a retained lookup on another table.
 	const partialAdditions = new Set(partialIndexAdditionNames(changes).values());
@@ -1374,6 +1394,40 @@ function normalizePK(pk: string | readonly string[] | undefined): string[] {
 // Foreign Key Comparison
 // ============================================================================
 
+function assertNamedForeignKeyPlan(changes: readonly SchemaChange[]): void {
+	// A schema snapshot cannot see every inbound FK. The renderer uses CASCADE
+	// for table and column drops, so neither operation is safe on this path.
+	const rejected = changes.filter(
+		({ kind }) =>
+			kind === 'drop_foreign_key' ||
+			kind === 'alter_foreign_key' ||
+			kind === 'drop_table' ||
+			kind === 'drop_column',
+	);
+	const first = rejected[0];
+	if (!first) return;
+	const table = escapeDiagnosticText(first.table);
+	const fk = (first.meta?.oldFk ?? first.meta?.fk) as ForeignKeyIR | undefined;
+	if (fk) {
+		const name =
+			readForeignKeyName(fk)?.name ?? fk.name ?? fk.columns.join(', ');
+		const operation =
+			first.kind === 'alter_foreign_key' ? 'replacement' : 'removal';
+		throw new PgNamedForeignKeyPlanRefusal(
+			rejected,
+			`Named foreign key ${operation} is not supported on ${table}: ${JSON.stringify(name)}`,
+		);
+	}
+	const object =
+		first.column === undefined
+			? `table ${table}`
+			: `column ${table}.${escapeDiagnosticText(first.column)}`;
+	throw new PgNamedForeignKeyPlanRefusal(
+		rejected,
+		`Named foreign key plan cannot remove ${object} with CASCADE`,
+	);
+}
+
 function compareForeignKeys(
 	schema: TableIR,
 	db: TableIR,
@@ -1414,7 +1468,18 @@ function compareForeignKeys(
 				);
 
 	// FKs in schema but not in DB → add
-	for (const [key, fk] of schemaFKMap) {
+	for (const [key, declaration] of schemaFKMap) {
+		const name = readForeignKeyName(declaration);
+		const named = name?.source === 'declaration' ? name.name : undefined;
+		// A standalone operation on an existing table keeps the old migration
+		// address. The catalog name is used for fresh DDL.
+		const fk =
+			named === undefined
+				? declaration
+				: {
+						...declaration,
+						name: pgForeignKeyName(schema.name, declaration.columns),
+					};
 		if (!dbFKMap.has(key)) {
 			changes.push({
 				kind: 'add_foreign_key',

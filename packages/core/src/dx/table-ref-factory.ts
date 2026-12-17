@@ -9,6 +9,7 @@
  */
 
 import { issueValue } from '@dbsp/types/internal';
+import { isDeclaredNamedForeignKeyRelation } from '../foreign-key-name.js';
 import type { ModelIR } from '../model-ir.js';
 import { emitWarning, type WarningCategory } from './logger.js';
 import {
@@ -319,6 +320,24 @@ export function createRelationRef(
 				}
 			}
 
+			const shortcuts =
+				typeof prop === 'string'
+					? namedRelationShortcuts(model, targetTable, prop)
+					: undefined;
+			if (shortcuts) {
+				const [resolved] = shortcuts;
+				return shortcuts.length === 1 && resolved
+					? createRelationRef(
+							resolved.target,
+							mapRelationType(resolved.type),
+							model,
+							resolved.name,
+							currentPath,
+							origin,
+						)
+					: undefined;
+			}
+
 			// Check inverse relations
 			for (const rel of model.getRelationsTo(targetTable)) {
 				if (rel.source === prop) {
@@ -401,7 +420,10 @@ export function createTableRef(
 
 	// Build relations map: relation name -> { targetTable, relationType }
 	// Include both direct relations (from this table) and inverse relations (to this table)
-	const relations = new Map<string, { target: string; type: RelationType }>();
+	const relations = new Map<
+		string,
+		{ target: string; type: RelationType; name?: string }
+	>();
 
 	// Direct relations (belongsTo) - where this table is the source
 	for (const relation of model.getRelationsFrom(tableName)) {
@@ -410,6 +432,19 @@ export function createTableRef(
 			target: relation.target,
 			type: relationType,
 		});
+	}
+	for (const target of new Set(
+		model.getRelationsFrom(tableName).map(({ target }) => target),
+	)) {
+		const shortcuts = namedRelationShortcuts(model, tableName, target);
+		const resolved = shortcuts?.length === 1 ? shortcuts[0] : undefined;
+		if (resolved && !relations.has(target)) {
+			relations.set(target, {
+				target,
+				name: resolved.name,
+				type: mapRelationType(resolved.type),
+			});
+		}
 	}
 
 	// Inverse relations (hasMany/hasOne) - where this table is the target
@@ -420,6 +455,7 @@ export function createTableRef(
 		// Derive inverse relation name: use explicit inverse option or default to source table name
 		// The inverse name should be on the relation itself if specified
 		const inverseName = relation.source; // Default: source table name (e.g., 'posts')
+		if (namedRelationShortcuts(model, tableName, inverseName)) continue;
 
 		// Only add if not already present (direct relations take precedence)
 		if (!relations.has(inverseName)) {
@@ -469,7 +505,7 @@ export function createTableRef(
 					relation.target,
 					relation.type,
 					model,
-					propStr,
+					relation.name ?? propStr,
 					undefined,
 					{ fromTable: tableName },
 				);
@@ -517,6 +553,18 @@ export function createTableRef(
 			return Reflect.getOwnPropertyDescriptor(target, prop);
 		},
 	});
+}
+
+function namedRelationShortcuts(model: ModelIR, table: string, target: string) {
+	const candidates = model
+		.getRelationsFrom(table)
+		.filter((relation) => relation.target === target);
+	return candidates.length > 0 &&
+		candidates.every((relation) =>
+			isDeclaredNamedForeignKeyRelation(model, relation),
+		)
+		? candidates
+		: undefined;
 }
 
 /**

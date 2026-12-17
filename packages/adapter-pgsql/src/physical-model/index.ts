@@ -1,3 +1,4 @@
+import { readForeignKeyName, recordForeignKeyName } from '@dbsp/core/internal';
 import type {
 	CheckConstraintIR,
 	ColumnIR,
@@ -17,6 +18,7 @@ import {
 	type PhysicalNameInventory,
 } from '@dbsp/types/internal';
 import { validatePgSerialDefault } from '../ddl/column-emission-decision.js';
+import { quoteCatalogIdentifier } from '../ddl/index-operations.js';
 import {
 	getNamingPluginForDbCasing,
 	identityNaming,
@@ -299,6 +301,63 @@ export function pgUniqueConstraintName(table: string, column: string): string {
 	return makeObjectName(table, column, 'key');
 }
 
+/** Check the fresh constraint addresses a catalog export will claim. */
+export function assertPgExportedForeignKeyNames(
+	tables: Iterable<TableIR>,
+	schema: string,
+	physicalName: (logicalName: string) => string,
+): void {
+	const claims = new ClaimCollector();
+	for (const table of tables) {
+		const physicalTable = truncateIdentifier(physicalName(table.name));
+		const names = new Set<string>();
+		for (const fk of table.foreignKeys) {
+			const name = readForeignKeyName(fk)?.name ?? fk.name;
+			if (name === undefined) continue;
+			quoteCatalogIdentifier(name);
+			names.add(name);
+			claims.add(
+				'constraint',
+				schema,
+				physicalTable,
+				name,
+				foreignKeyClaim(table.name, fk),
+			);
+		}
+		if (names.size === 0) continue;
+		const pk = pgPrimaryKeyName(physicalTable);
+		if (table.primaryKey !== undefined && names.has(pk)) {
+			claims.add(
+				'constraint',
+				schema,
+				physicalTable,
+				pk,
+				`primary key ${table.name}`,
+			);
+		}
+		for (const column of table.columns) {
+			if (!column.unique) continue;
+			const name = pgUniqueConstraintName(
+				physicalTable,
+				truncateIdentifier(physicalName(column.name)),
+			);
+			if (names.has(name)) {
+				claims.add(
+					'constraint',
+					schema,
+					physicalTable,
+					name,
+					`column-UNIQUE ${table.name}.${column.name}`,
+				);
+			}
+		}
+	}
+}
+
+function foreignKeyClaim(table: string, fk: ForeignKeyIR): string {
+	return `foreign key ${table}.${fk.columns.join(',')} to ${fk.references.table}.${fk.references.columns.join(',')}`;
+}
+
 export function pgIndexName(
 	table: string,
 	columns: readonly string[],
@@ -334,6 +393,7 @@ export function createPgPhysicalModel(
 	const fkAutoIndex = input.fkAutoIndex ?? true;
 	const entries: PhysicalNameEntry[] = [];
 	const claims = new ClaimCollector();
+	const explicitlyNamedFks = new Map<string, Set<string>>();
 	const tableNames = new Map<string, string>();
 	for (const table of input.model.tables.values())
 		tableNames.set(table.name, name(table.name));
@@ -471,14 +531,26 @@ export function createPgPhysicalModel(
 		}
 
 		const foreignKeys = table.foreignKeys.map((foreignKey) => {
+			const nameMetadata = readForeignKeyName(foreignKey);
+			const explicit =
+				physical && nameMetadata?.source === 'declaration'
+					? nameMetadata
+					: undefined;
+			if (explicit !== undefined) {
+				quoteCatalogIdentifier(explicit.name);
+				const scope =
+					explicitlyNamedFks.get(physicalTable) ?? new Set<string>();
+				scope.add(explicit.name);
+				explicitlyNamedFks.set(physicalTable, scope);
+			}
 			const columnsForFk = foreignKey.columns.map(
 				(column) => columnNames.get(column) ?? name(column),
 			);
 			const logicalFk = physical
-				? `fk_${table.name}_${foreignKey.columns.join('_')}`
+				? (explicit?.name ?? `fk_${table.name}_${foreignKey.columns.join('_')}`)
 				: foreignKey.name;
 			const physicalFk = physical
-				? pgForeignKeyName(physicalTable, columnsForFk)
+				? (explicit?.name ?? pgForeignKeyName(physicalTable, columnsForFk))
 				: foreignKey.name;
 			if (physicalFk !== undefined) {
 				entries.push(
@@ -489,10 +561,10 @@ export function createPgPhysicalModel(
 					tableSchema,
 					physicalTable,
 					physicalFk,
-					`foreign key ${table.name}.${foreignKey.columns.join(',')}`,
+					foreignKeyClaim(table.name, foreignKey),
 				);
 			}
-			return Object.freeze({
+			const copiedForeignKey = Object.freeze({
 				...cloneRecord(foreignKey),
 				columns: Object.freeze(columnsForFk),
 				references: Object.freeze({
@@ -504,6 +576,11 @@ export function createPgPhysicalModel(
 				}),
 				...(physicalFk === undefined ? {} : { name: physicalFk }),
 			});
+			return recordForeignKeyName(
+				copiedForeignKey,
+				explicit ??
+					(nameMetadata?.source === 'catalog' ? nameMetadata : undefined),
+			);
 		});
 
 		const indexes = table.indexes.map((index) => {
@@ -738,6 +815,12 @@ export function createPgPhysicalModel(
 	if (physical) {
 		validateIdentifier(input.schema, 'schema');
 		for (const claim of claims.values) {
+			if (
+				claim.namespace === 'constraint' &&
+				claim.table !== undefined &&
+				explicitlyNamedFks.get(claim.table)?.has(claim.physicalName)
+			)
+				continue;
 			validateIdentifier(claim.physicalName, 'alias');
 		}
 	}

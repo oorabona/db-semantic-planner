@@ -1,4 +1,5 @@
 import { isProxy } from 'node:util/types';
+import { copyForeignKeyName } from '../foreign-key-name.js';
 import { ModelIRImpl } from '../model-impl.js';
 import type { ModelIR } from '../model-ir.js';
 import { cacheCounters } from './compile-cache-observation.js';
@@ -158,6 +159,7 @@ function copyModel(source: ModelIR): ModelIR | undefined {
 			});
 		}
 		if (array) (result as unknown[]).length = value.length;
+		else copyForeignKeyName(value, result);
 		return Object.freeze(result);
 	};
 	try {

@@ -103,6 +103,7 @@ export const introspectCommand = new Command('introspect')
 						sourceUrl: options.db,
 						includeDbTypeComments: options.dbTypeComments,
 						introspectedAt: model.introspectedAt,
+						schemaName: options.schemaName,
 						dbCasing: options.dbCasing,
 					};
 
