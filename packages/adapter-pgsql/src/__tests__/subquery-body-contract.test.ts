@@ -104,7 +104,7 @@ it('keeps EXISTS modifier and placement refusals ahead of projection validation 
 		unsupportedLimit,
 	);
 	for (const [modifier, construct] of [
-		[{ orderBy: [{ field: 'score' }] }, 'ORDER BY'],
+		[{ orderBy: [{ field: 'score', direction: 'asc' }] }, 'ORDER BY'],
 		[{ include: [{ relation: 'author' }] }, 'include'],
 	] as const) {
 		const body = rawExists(
