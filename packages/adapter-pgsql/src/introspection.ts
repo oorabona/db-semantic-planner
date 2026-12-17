@@ -623,7 +623,9 @@ async function queryAllCatalogs(
 			   AND (
 			     columns.column_name IS NOT NULL
 			     OR (
-			       (pg_catalog.pg_has_role(table_relation.relowner, 'USAGE')
+			       -- Only tables are admitted without a column descriptor.
+			       table_relation.relkind IN ('r', 'p')
+			       AND (pg_catalog.pg_has_role(table_relation.relowner, 'USAGE')
 			        OR pg_catalog.has_table_privilege(table_relation.oid, 'SELECT, INSERT, UPDATE, REFERENCES'))
 			       -- A relation may have user columns hidden by the column view.
 			       AND NOT EXISTS (
