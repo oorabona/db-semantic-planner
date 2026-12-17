@@ -301,17 +301,17 @@ it('physical-name mappings reserve logical and emitted root qualifiers', () => {
 it('emitted aliases survive public relation-path ambiguity and deeper bodies', () => {
 	const query = orm
 		.select('calls')
-		.join('caller')
+		.join('caller', { as: 'caller_one' })
 		.join('caller', { as: 'other' });
 	const results = [
-		query.where(body('caller.id')).dump(),
+		query.where(body('caller_one.id')).dump(),
 		query
 			.where(
 				rawExists(
 					new SubqueryExpression({
 						type: 'select',
 						from: 'posts',
-						where: body('caller.id'),
+						where: body('caller_one.id'),
 					}),
 				),
 			)
@@ -331,20 +331,20 @@ it('emitted aliases survive public relation-path ambiguity and deeper bodies', (
 		[
 		  {
 		    "params": [],
-		    "sql": "SELECT calls.* FROM calls JOIN symbols AS caller ON calls."callerId" = caller.id JOIN symbols AS other ON calls."callerId" = other.id WHERE EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq."postId" = caller.id)",
+		    "sql": "SELECT calls.* FROM calls JOIN symbols AS caller_one ON calls."callerId" = caller_one.id JOIN symbols AS other ON calls."callerId" = other.id WHERE EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq."postId" = caller_one.id)",
 		  },
 		  {
 		    "params": [],
-		    "sql": "SELECT calls.* FROM calls JOIN symbols AS caller ON calls."callerId" = caller.id JOIN symbols AS other ON calls."callerId" = other.id WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq."postId" = caller.id))",
+		    "sql": "SELECT calls.* FROM calls JOIN symbols AS caller_one ON calls."callerId" = caller_one.id JOIN symbols AS other ON calls."callerId" = other.id WHERE EXISTS (SELECT 1 FROM posts AS posts_sq WHERE EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq."postId" = caller_one.id))",
 		  },
 		  {
 		    "params": [],
-		    "sql": "SELECT calls.* FROM calls JOIN symbols AS caller ON calls."callerId" = caller.id JOIN symbols AS other ON calls."callerId" = other.id WHERE calls.id = ANY (SELECT posts_subq_2.id FROM posts AS posts_subq_2 WHERE EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq."postId" = posts_subq_2.id))",
+		    "sql": "SELECT calls.* FROM calls JOIN symbols AS caller_one ON calls."callerId" = caller_one.id JOIN symbols AS other ON calls."callerId" = other.id WHERE calls.id = ANY (SELECT posts_subq_2.id FROM posts AS posts_subq_2 WHERE EXISTS (SELECT 1 FROM comments AS comments_sq WHERE comments_sq."postId" = posts_subq_2.id))",
 		  },
 		]
 	`);
 	expect(() => query.where(body('symbols.id')).dump()).toThrow(
-		"outerRef qualifier 'symbols' is ambiguous between 'caller', 'other' in an enclosing query.",
+		"outerRef qualifier 'symbols' is ambiguous between 'caller_one', 'other' in an enclosing query.",
 	);
 });
 

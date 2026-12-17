@@ -148,17 +148,14 @@ describe('issue 763: relation qualifiers require an emitted SQL alias', () => {
 		);
 	});
 
-	it('binds a relation path before a colliding emitted SQL alias', () => {
-		expect(articleEditorAliasQuery()).toBe(
-			'SELECT reviewer.email AS "editorEmail" FROM articles JOIN users AS reviewer ON articles.editor_id = reviewer.id JOIN users AS editor ON articles.author_id = editor.id',
-		);
-	});
-
-	it('keeps a colliding relation path bound when the joins are reversed', () => {
-		expect(articleEditorAliasQuery(true)).toBe(
-			'SELECT reviewer.email AS "editorEmail" FROM articles JOIN users AS editor ON articles.author_id = editor.id JOIN users AS reviewer ON articles.editor_id = reviewer.id',
-		);
-	});
+	it.each([false, true])(
+		'refuses a colliding relation path regardless of join order (reversed: %s)',
+		(reverseJoins) => {
+			expect(() => articleEditorAliasQuery(reverseJoins)).toThrow(
+				"Join alias 'editor' conflicts with relation path 'editor'. Choose a different join alias.",
+			);
+		},
+	);
 
 	it('refuses an ambiguous relation path only when a relation column asks for it', () => {
 		expect(() =>
