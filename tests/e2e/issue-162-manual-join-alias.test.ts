@@ -53,6 +53,13 @@ describe('FIX-162 manual .join() alias collisions', () => {
 			"Join alias 'file' conflicts with relation path 'file'. Choose a different join alias.";
 		expect(() => ambiguous.plan()).toThrow(message);
 		await expect(ambiguous.execute()).rejects.toThrow(message);
+		expect(() =>
+			orm
+				.select('uses')
+				.join('file_1', { as: 'file' })
+				.join('file', { as: 'use_file' })
+				.plan(),
+		).toThrow(message);
 		await expect(query('alternate', '/alt.ts').execute()).resolves.toEqual([]);
 		await expect(query('alternate', '/use.ts').execute()).resolves.toEqual([
 			{ path: '/use.ts', n: '2' },
@@ -77,9 +84,10 @@ describe('FIX-162 manual .join() alias collisions', () => {
 				.orderBy('definition.id');
 
 		const ambiguous = query(['parent_range', 'definition'], 10);
-		expect(() => ambiguous.plan()).toThrow(
-			"Join alias 'definition' conflicts with relation path 'definition'. Choose a different join alias.",
-		);
+		const message =
+			"Join alias 'definition' conflicts with relation path 'definition'. Choose a different join alias.";
+		expect(() => ambiguous.plan()).toThrow(message);
+		await expect(ambiguous.execute()).rejects.toThrow(message);
 		await expect(
 			query(['definition', 'def_file'], 100).execute(),
 		).resolves.toEqual([{ definition_id: 100, n: '2' }]);

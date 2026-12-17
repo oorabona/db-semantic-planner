@@ -164,6 +164,17 @@ describe('resolved joins authority', () => {
 		expect(compiled.sql).toContain('AS caller_range ON');
 		expect(compiled.sql).toContain('AS caller ON');
 	});
+	it('refuses an implicit join qualifier that matches an include key', () => {
+		expect(() =>
+			orm
+				.select('calls')
+				.join('caller')
+				.include('caller', { join: 'left' })
+				.plan(),
+		).toThrow(
+			"Join alias 'caller' conflicts with include 'caller'. Choose a different join alias.",
+		);
+	});
 	it('table and values ON use resolved ranges, including outerRef', () => {
 		const values = batchValues([[1, 2]], ['id'], ['integer'], { alias: 'v' });
 		for (const report of [
