@@ -956,33 +956,25 @@ function optimizeInToExists(
 			)
 				return where;
 
-			// Look for a relation from sourceTable to subquery's table
-			// where the FK column matches the subquery's selected column
-			const relationsFrom = model.getRelationsFrom(sourceTable);
 			const sourceTableIR = model.getTable(sourceTable);
 			const sourcePkColumns = toColumnList(sourceTableIR?.primaryKey);
 			if (sourcePkColumns.length > 1) return where;
 			const sourcePk = sourcePkColumns[0] ?? 'id';
+			if (inWhere.field !== sourcePk) return where;
 
 			let matchedRelation: string | undefined;
 
-			for (const rel of relationsFrom) {
-				if (rel.target !== inWhere.subquery.from) continue;
+			for (const rel of model.getRelationsFrom(sourceTable)) {
+				if (rel.type !== 'hasMany' || rel.recursive || rel.target !== sq.from)
+					continue;
+				// Compare the relation's direct endpoints in the authored order.
+				const sourceKeys = toColumnList(rel.sourceKey ?? sourcePk);
+				if (sourceKeys.length !== 1 || sourceKeys[0] !== inWhere.field)
+					continue;
 				const fkColumns = toColumnList(rel.foreignKey);
-				if (fkColumns.length !== 1) continue;
-				// biome-ignore lint/style/noNonNullAssertion: fkColumns.length === 1 guaranteed by the continue guard above
-				const fk = fkColumns[0]!;
-
-				// hasMany: outer.pk IN (SELECT fk FROM target WHERE ...)
-				// The subquery selects the FK column, outer field is PK
-				if (
-					rel.type === 'hasMany' &&
-					fk === subColumn &&
-					inWhere.field === sourcePk
-				) {
-					matchedRelation = rel.name;
-					break;
-				}
+				if (fkColumns.length !== 1 || fkColumns[0] !== subColumn) continue;
+				matchedRelation = rel.name;
+				break;
 			}
 
 			if (!matchedRelation) return where;
