@@ -7,6 +7,8 @@ import { REF_BRAND } from '@dbsp/types';
  */
 
 import { beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
+import { inArray, like } from './filters.js';
+import { avg, lower, sum, upper } from './functions.js';
 import { resetLogger } from './logger.js';
 import { createOrm } from './orm.js';
 import type { InferDB, InferredRangeValue, JsonValue } from './schema.js';
@@ -17,6 +19,7 @@ import {
 	schema,
 	schemaToModelIR,
 } from './schema.js';
+import type { ColumnRef } from './table-ref.js';
 import { stringMutationOrm } from './test-compat/issue-441.js';
 import { createMockAdapter } from './test-utils.js';
 
@@ -76,6 +79,199 @@ describe('ref()', () => {
 });
 
 describe('bigint js schema validation', () => {
+	it('infers exact decimal reads separately from numeric input and floating storage (#351)', () => {
+		const physicalType: string = 'numeric';
+		const optionalStorage: { type: 'decimal'; dbType?: string } = {
+			type: 'decimal',
+			dbType: 'real',
+		};
+		const definition = schema({
+			amounts: {
+				id: 'integer',
+				status: 'text',
+				exact: 'decimal',
+				explicitText: { type: 'decimal', js: 'string' },
+				explicitNumber: { type: 'decimal', js: 'number' },
+				nullableExact: { type: 'decimal', nullable: true },
+				nullableNumber: { type: 'decimal', js: 'number', nullable: true },
+				floating: { type: 'decimal', dbType: 'real' },
+				upperReal: { type: 'decimal', dbType: 'REAL' },
+				qualifiedFloat: { type: 'decimal', dbType: 'pg_catalog.float8' },
+				domain: { type: 'decimal', dbType: 'p11_probe_numeric_domain' },
+				quotedNumeric: {
+					type: 'decimal',
+					dbType: '"pg_catalog"."numeric"(12,4)',
+				},
+				spacedFloat: { type: 'decimal', dbType: 'double  precision' },
+				optionalStorage,
+				widened: { type: 'decimal', dbType: physicalType },
+			},
+		});
+		type Row = InferDB<typeof definition.definition>['amounts'];
+		expectTypeOf<Row['exact']>().toEqualTypeOf<string>();
+		expectTypeOf<Row['explicitText']>().toEqualTypeOf<string>();
+		expectTypeOf<Row['explicitNumber']>().toEqualTypeOf<number>();
+		expectTypeOf<Row['nullableExact']>().toEqualTypeOf<string | null>();
+		expectTypeOf<Row['nullableNumber']>().toEqualTypeOf<number | null>();
+		expectTypeOf<Row['floating']>().toEqualTypeOf<number>();
+		expectTypeOf<Row['upperReal']>().toEqualTypeOf<number>();
+		expectTypeOf<Row['qualifiedFloat']>().toEqualTypeOf<number>();
+		expectTypeOf<Row['domain']>().toEqualTypeOf<string | number>();
+		expectTypeOf<Row['quotedNumeric']>().toEqualTypeOf<string>();
+		expectTypeOf<Row['spacedFloat']>().toEqualTypeOf<number>();
+		expectTypeOf<Row['optionalStorage']>().toEqualTypeOf<string | number>();
+		expectTypeOf<Row['widened']>().toEqualTypeOf<string | number>();
+		expectTypeOf<
+			typeof definition.tables.amounts.exact._type
+		>().toEqualTypeOf<string>();
+		expectTypeOf<
+			typeof definition.tables.amounts.exact._sqlType
+		>().toEqualTypeOf<number>();
+		expectTypeOf<
+			typeof definition.tables.amounts.widened._type
+		>().toEqualTypeOf<string | number>();
+		expectTypeOf<
+			typeof definition.tables.amounts.upperReal._type
+		>().toEqualTypeOf<number>();
+		expectTypeOf<
+			typeof definition.tables.amounts.qualifiedFloat._type
+		>().toEqualTypeOf<number>();
+		expectTypeOf<typeof definition.tables.amounts.domain._type>().toEqualTypeOf<
+			string | number
+		>();
+		expectTypeOf<
+			typeof definition.tables.amounts.quotedNumeric._type
+		>().toEqualTypeOf<string>();
+		expectTypeOf<
+			typeof definition.tables.amounts.spacedFloat._type
+		>().toEqualTypeOf<number>();
+		expectTypeOf<
+			typeof definition.tables.amounts.optionalStorage._type
+		>().toEqualTypeOf<string | number>();
+		const orm = createOrm({ schema: definition, adapter: createMockAdapter() });
+		const selected = orm
+			.select('amounts')
+			.columns([
+				'exact',
+				'explicitText',
+				'explicitNumber',
+				'nullableExact',
+				'nullableNumber',
+			]);
+		type Selected = Awaited<ReturnType<typeof selected.all>>[number];
+		expectTypeOf<Selected['exact']>().toEqualTypeOf<string>();
+		expectTypeOf<Selected['explicitText']>().toEqualTypeOf<string>();
+		expectTypeOf<Selected['explicitNumber']>().toEqualTypeOf<number>();
+		expectTypeOf<Selected['nullableExact']>().toEqualTypeOf<string | null>();
+		expectTypeOf<Selected['nullableNumber']>().toEqualTypeOf<number | null>();
+		orm
+			.withCte('b')
+			.as((scope) => scope.select('amounts').where({ exact: 0.125 }));
+		orm.select('amounts').union(orm.select('amounts'));
+		orm.select('amounts').where({ exact: { $gte: 0.125 } });
+		orm.select('amounts').where({ exact: { $in: [0.125] } });
+		orm.from(orm.tables.amounts).where({ exact: { $gte: 0.125 } });
+		inArray(orm.tables.amounts.exact, [0.125]);
+		// @ts-expect-error A decimal reads as text but remains numeric in SQL.
+		like(orm.tables.amounts.exact, '1%');
+		// @ts-expect-error LOWER requires a SQL text operand.
+		lower(orm.tables.amounts.exact);
+		// @ts-expect-error UPPER requires a SQL text operand.
+		upper(orm.tables.amounts.exact);
+		sum(orm.tables.amounts.exact);
+		const legacyRef = orm.tables.amounts.floating as ColumnRef<
+			'amounts',
+			'floating',
+			number
+		>;
+		sum(legacyRef);
+		avg(legacyRef);
+		// @ts-expect-error An ordinary text field does not accept a numeric value.
+		orm.select('amounts').where({ status: 42 });
+		const referenced = schema({
+			targets: { amount: { type: 'decimal', unique: true } },
+			pointers: {
+				amountId: ref('targets', { references: ['amount'], js: 'string' }),
+			},
+		});
+		const refOrm = createOrm({
+			schema: referenced,
+			adapter: createMockAdapter(),
+		});
+		expectTypeOf<
+			typeof refOrm.tables.pointers.amountId._type
+		>().toEqualTypeOf<string>();
+		expectTypeOf<
+			typeof refOrm.tables.pointers.amountId._sqlType
+		>().toEqualTypeOf<number>();
+		// @ts-expect-error A decimal reference remains numeric in SQL despite its string read mode.
+		like(refOrm.tables.pointers.amountId, '1%');
+	});
+
+	it('rejects decimal bigint mode and floating-storage read modes (#351)', () => {
+		expect(() =>
+			schema({ amounts: { amount: { type: 'decimal', js: 'bigint' } } }),
+		).toThrow(/decimal read type must be 'number' or 'string'/);
+		for (const dbType of [
+			'real',
+			'double precision',
+			'double  precision',
+			'REAL',
+			'pg_catalog.float8',
+			'"pg_catalog"."float8"',
+		]) {
+			for (const js of ['number', 'string'] as const) {
+				expect(() =>
+					schema({
+						amounts: { amount: { type: 'decimal', dbType, js } },
+					}),
+				).toThrow(/unavailable for floating storage/);
+			}
+		}
+		for (const dbType of ['numeric(12,4)[]', 'p11_probe_numeric_domain']) {
+			expect(() =>
+				schema({
+					amounts: { amount: { type: 'decimal', dbType, js: 'number' } },
+				}),
+			).toThrow(/scalar exact storage/);
+		}
+		expect(() =>
+			schema({
+				amounts: {
+					amount: { type: 'bigint', dbType: 'bigint[]', js: 'number' },
+				},
+			}),
+		).toThrow(/scalar exact storage/);
+		expect(() =>
+			schema({
+				amounts: {
+					amount: { type: 'bigint', dbType: 'bigserial', js: 'number' },
+				},
+			}),
+		).not.toThrow();
+		expect(() =>
+			schema({
+				amounts: {
+					amount: { type: 'bigint', dbType: '"bigserial"', js: 'number' },
+				},
+			}),
+		).not.toThrow();
+		expect(() =>
+			schema({
+				amounts: {
+					amount: { type: 'bigint', dbType: '"Bigserial"', js: 'number' },
+				},
+			}),
+		).toThrow(/scalar exact storage/);
+		expect(() =>
+			schema({
+				amounts: {
+					amount: { type: 'decimal', dbType: '"numeric"', js: 'number' },
+				},
+			}),
+		).not.toThrow();
+	});
+
 	it('throws when js is used on a non-bigint column', () => {
 		expect(() =>
 			schema({
@@ -85,7 +281,7 @@ describe('bigint js schema validation', () => {
 				},
 			}),
 		).toThrow(
-			"column 'externalId': `js` read type is only valid on `type: 'bigint'` columns (got type 'uuid')",
+			"column 'externalId': `js` read type is only valid on `type: 'bigint'` or `type: 'decimal'` columns (got type 'uuid')",
 		);
 	});
 
@@ -101,7 +297,7 @@ describe('bigint js schema validation', () => {
 				},
 			}),
 		).toThrow(
-			"column 'userId': `js` read type is only valid on `type: 'bigint'` columns (got type 'uuid')",
+			"column 'userId': `js` read type is only valid on `type: 'bigint'` or `type: 'decimal'` columns (got type 'uuid')",
 		);
 	});
 
@@ -770,6 +966,91 @@ describe('ModelIR integration', () => {
 			references: { table: 'children', columns: ['id'] },
 		});
 	});
+
+	it('infers a default bigint read from an implicit reference target (#350)', () => {
+		const declared = schema({
+			parents: { id: { type: 'bigint', primaryKey: true } },
+			children: { id: 'integer', parentId: ref('parents', { unique: true }) },
+			links: {
+				id: 'integer',
+				parentId: ref('children', {
+					references: ['parentId'],
+					as: 'linkedParent',
+				}),
+			},
+		});
+		type DB = InferDB<typeof declared.definition>;
+		expectTypeOf<DB['children']['parentId']>().toEqualTypeOf<bigint>();
+		expectTypeOf<DB['links']['parentId']>().toEqualTypeOf<bigint>();
+		expectTypeOf<
+			typeof declared.tables.children.parentId._type
+		>().toEqualTypeOf<bigint>();
+		expectTypeOf<
+			typeof declared.tables.links.parentId._type
+		>().toEqualTypeOf<bigint>();
+		const orm = createOrm({ schema: declared, adapter: createMockAdapter() });
+		const selected = orm.select('links').columns(['parentId']);
+		type Selected = Awaited<ReturnType<typeof selected.all>>[number];
+		expectTypeOf<Selected['parentId']>().toEqualTypeOf<bigint>();
+	});
+
+	it('keeps widened and deep reference reads conservative (#350)', () => {
+		const columns: readonly string[] = ['amount'];
+		const widened = schema({
+			targets: {
+				id: { type: 'bigint', primaryKey: true },
+				amount: { type: 'decimal', unique: true },
+			},
+			pointers: {
+				id: 'integer',
+				targetId: ref('targets', { references: columns }),
+			},
+		});
+		expect(widened.model.getTable('pointers')?.columns[1]?.type).toBe(
+			'decimal',
+		);
+		type PointerRead = InferDB<
+			typeof widened.definition
+		>['pointers']['targetId'];
+		expectTypeOf<PointerRead>().toEqualTypeOf<unknown>();
+		const booleanColumns: readonly string[] = ['flag'];
+		const booleanTarget = schema({
+			flags: { flag: { type: 'boolean', unique: true } },
+			flagPointers: { flagId: ref('flags', { references: booleanColumns }) },
+		});
+		type BooleanRead = InferDB<
+			typeof booleanTarget.definition
+		>['flagPointers']['flagId'];
+		expectTypeOf<BooleanRead>().toEqualTypeOf<unknown>();
+		const booleanOrm = createOrm({
+			schema: booleanTarget,
+			adapter: createMockAdapter(),
+		});
+		expectTypeOf<
+			typeof booleanOrm.tables.flagPointers.flagId._sqlType
+		>().toEqualTypeOf<unknown>();
+		const deep = schema({
+			level0: { key: { type: 'bigint', primaryKey: true } },
+			level1: { key: ref('level0', { references: ['key'], unique: true }) },
+			level2: { key: ref('level1', { references: ['key'], unique: true }) },
+			level3: { key: ref('level2', { references: ['key'], unique: true }) },
+			level4: { key: ref('level3', { references: ['key'], unique: true }) },
+			level5: { key: ref('level4', { references: ['key'], unique: true }) },
+			level6: { key: ref('level5', { references: ['key'], unique: true }) },
+			level7: { key: ref('level6', { references: ['key'], unique: true }) },
+			level8: { key: ref('level7', { references: ['key'], unique: true }) },
+			level9: { key: ref('level8', { references: ['key'], unique: true }) },
+			level10: { key: ref('level9', { references: ['key'], unique: true }) },
+			level11: { key: ref('level10', { references: ['key'], unique: true }) },
+			level12: { key: ref('level11', { references: ['key'], unique: true }) },
+			level13: { key: ref('level12', { references: ['key'], unique: true }) },
+		});
+		expect(deep.model.getTable('level13')?.columns[0]?.type).toBe('bigint');
+		type DeepRead = typeof deep.tables.level13.key._type;
+		expectTypeOf<
+			bigint extends DeepRead ? true : false
+		>().toEqualTypeOf<true>();
+	});
 });
 
 describe('createOrm() integration', () => {
@@ -863,7 +1144,7 @@ describe('Type Inference (ARCH-006)', () => {
 			expectTypeOf<DB['users']['active']>().toEqualTypeOf<boolean>();
 			expectTypeOf<DB['users']['createdAt']>().toEqualTypeOf<Date>();
 			expectTypeOf<DB['users']['metadata']>().toEqualTypeOf<JsonValue>();
-			expectTypeOf<DB['users']['balance']>().toEqualTypeOf<number>();
+			expectTypeOf<DB['users']['balance']>().toEqualTypeOf<string>();
 			expectTypeOf<DB['users']['bigId']>().toEqualTypeOf<bigint>();
 
 			// Assert compile-time types for posts table (including FK)
@@ -920,7 +1201,7 @@ describe('Type Inference (ARCH-006)', () => {
 			// Numeric types → number
 			expectTypeOf<TestRow['intCol']>().toEqualTypeOf<number>();
 			expectTypeOf<TestRow['numCol']>().toEqualTypeOf<number>();
-			expectTypeOf<TestRow['decCol']>().toEqualTypeOf<number>();
+			expectTypeOf<TestRow['decCol']>().toEqualTypeOf<string>();
 
 			// BigInt → bigint
 			expectTypeOf<TestRow['bigCol']>().toEqualTypeOf<bigint>();

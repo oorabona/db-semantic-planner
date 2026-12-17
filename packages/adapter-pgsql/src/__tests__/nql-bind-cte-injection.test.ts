@@ -2688,7 +2688,15 @@ describe('characterisation: relation columns and bindings over local relations (
 			'WITH b AS (SELECT posts.id, posts."authorId" FROM posts) SELECT b.id, (SELECT rc_0.amount FROM users AS rc_0 WHERE rc_0.id = b."authorId") AS "author.amount" FROM b',
 		);
 		expect(metadata(nql)).toEqual([
-			['author.amount', { table: 'users', column: 'amount', js: 'bigint' }],
+			[
+				'author.amount',
+				{
+					table: 'users',
+					column: 'amount',
+					readFamily: 'bigint',
+					js: 'bigint',
+				},
+			],
 		]);
 	});
 
@@ -2700,7 +2708,15 @@ describe('characterisation: relation columns and bindings over local relations (
 			'WITH a AS (SELECT users.id, users.amount FROM users), b AS (SELECT a.amount FROM a) SELECT b.amount FROM b',
 		);
 		expect([...(query.columnMetadata ?? [])]).toEqual([
-			['amount', { table: 'users', column: 'amount', js: 'bigint' }],
+			[
+				'amount',
+				{
+					table: 'users',
+					column: 'amount',
+					readFamily: 'bigint',
+					js: 'bigint',
+				},
+			],
 		]);
 	});
 
@@ -2711,7 +2727,15 @@ describe('characterisation: relation columns and bindings over local relations (
 			'WITH users AS (SELECT users.id, users."observedAt" AS amount FROM users), b AS (SELECT posts.id, posts."authorId" FROM posts) SELECT (SELECT rc_0.amount FROM users AS rc_0 WHERE rc_0.id = b."authorId") AS seen FROM b',
 		);
 		expect(metadata(nql)).toEqual([
-			['seen', { table: 'users', column: 'observedAt', js: 'bigint' }],
+			[
+				'seen',
+				{
+					table: 'users',
+					column: 'observedAt',
+					readFamily: 'bigint',
+					js: 'bigint',
+				},
+			],
 		]);
 	});
 

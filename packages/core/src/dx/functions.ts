@@ -215,6 +215,12 @@ export function count(
  */
 export function sum<T extends number>(
 	column: ColumnRef<any, any, T>,
+): AggregateExpr<number>;
+export function sum<T extends number>(
+	column: ColumnRef<any, any, unknown, T>,
+): AggregateExpr<number>;
+export function sum(
+	column: ColumnRef<any, any, unknown, unknown>,
 ): AggregateExpr<number> {
 	const field = getColumnName(column);
 	return createAggregateExpr({
@@ -236,6 +242,12 @@ export function sum<T extends number>(
  */
 export function avg<T extends number>(
 	column: ColumnRef<any, any, T>,
+): AggregateExpr<number | null>;
+export function avg<T extends number>(
+	column: ColumnRef<any, any, unknown, T>,
+): AggregateExpr<number | null>;
+export function avg(
+	column: ColumnRef<any, any, unknown, unknown>,
 ): AggregateExpr<number | null> {
 	const field = getColumnName(column);
 	return createAggregateExpr({
@@ -351,7 +363,9 @@ export function coalesce<T>(
  * lower(users.email)
  * ```
  */
-export function lower(column: ColumnRef<any, any, string>): ScalarExpr<string> {
+export function lower(
+	column: ColumnRef<any, any, string, string>,
+): ScalarExpr<string> {
 	const field = getColumnName(column);
 	return createScalarExpr({
 		kind: 'raw',
@@ -369,7 +383,9 @@ export function lower(column: ColumnRef<any, any, string>): ScalarExpr<string> {
  * upper(users.name)
  * ```
  */
-export function upper(column: ColumnRef<any, any, string>): ScalarExpr<string> {
+export function upper(
+	column: ColumnRef<any, any, string, string>,
+): ScalarExpr<string> {
 	const field = getColumnName(column);
 	return createScalarExpr({
 		kind: 'raw',

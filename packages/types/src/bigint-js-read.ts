@@ -4,6 +4,10 @@ export interface BigintJsReadConversionContext {
 	readonly table: string;
 	readonly column: string;
 	readonly outputKey: string;
+	/** Declared reads require exact text; raw opt-ins keep their parser value. */
+	readonly strictString?: boolean;
+	/** Declared read errors do not echo the refused database value. */
+	readonly includeValue?: boolean;
 }
 
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
@@ -27,12 +31,12 @@ function formatValue(value: unknown): string {
 
 function conversionError(
 	value: unknown,
-	target: Exclude<ColumnJsReadType, 'string'>,
+	target: ColumnJsReadType,
 	ctx: BigintJsReadConversionContext,
 	reason: string,
 ): RangeError {
 	return new RangeError(
-		`Cannot convert PostgreSQL bigint column "${ctx.table}.${ctx.column}" output key "${ctx.outputKey}" value ${formatValue(value)} to ${target}: ${reason}.`,
+		`Cannot convert PostgreSQL bigint column "${ctx.table}.${ctx.column}" output key "${ctx.outputKey}"${ctx.includeValue === false ? '' : ` value ${formatValue(value)}`} to ${target}: ${reason}.`,
 	);
 }
 
@@ -82,7 +86,14 @@ export function convertBigintJsReadValue(
 
 	switch (js) {
 		case 'string':
-			return value;
+			if (typeof value === 'string') return value;
+			if (!ctx.strictString) return value;
+			throw conversionError(
+				value,
+				'string',
+				ctx,
+				'expected exact integer text',
+			);
 		case 'bigint':
 			return toStrictBigInt(value, 'bigint', ctx);
 		case 'number': {

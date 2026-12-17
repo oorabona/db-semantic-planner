@@ -696,12 +696,14 @@ export function createOrmInstance<DB = Record<string, unknown>>(
 		},
 		select<K extends keyof DB & string, TResult = DB[K]>(
 			from: K,
-		): QueryBuilder<TResult> {
+		): QueryBuilder<TResult, DB[K]> {
+			// The runtime builder is independent of the SQL input type; the public
+			// interface uses DB[K] to type object filters separately from read rows.
 			return new QueryBuilderImpl<TResult>(
 				queryCtx,
 				from as string,
 				relationHints,
-			);
+			) as unknown as QueryBuilder<TResult, DB[K]>;
 		},
 		withSchema(schemaName: string): OrmInstanceInternal<DB> {
 			// Always validate schema name — even without an adapter — to prevent injection

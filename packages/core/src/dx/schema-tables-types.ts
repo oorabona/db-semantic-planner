@@ -123,6 +123,69 @@ type ExtractColumnType<C> = C extends SchemaColumnType
  */
 type IsNullable<C> = C extends { readonly nullable: true } ? true : false;
 
+type TrimDbType<S extends string> = S extends ` ${infer Rest}`
+	? TrimDbType<Rest>
+	: S extends `${infer Rest} `
+		? TrimDbType<Rest>
+		: S;
+
+type UnquoteDbType<S extends string> = S extends `${infer Left}"${infer Right}`
+	? Right extends `${infer Name}"${infer Tail}`
+		? Name extends 'pg_catalog' | 'numeric' | 'int8' | 'float8' | 'float4'
+			? UnquoteDbType<`${Left}${Name}${Tail}`>
+			: S
+		: S
+	: S;
+
+type CollapseDbTypeSpaces<S extends string> =
+	S extends `${infer Left}  ${infer Right}`
+		? CollapseDbTypeSpaces<`${Left} ${Right}`>
+		: S;
+
+type BuiltinDbTypeBase<S extends string> =
+	Lowercase<
+		TrimDbType<CollapseDbTypeSpaces<UnquoteDbType<S>>>
+	> extends `pg_catalog.${infer Name}`
+		? BuiltinDbTypeBase<Name>
+		: Lowercase<
+					TrimDbType<CollapseDbTypeSpaces<UnquoteDbType<S>>>
+				> extends `${infer Name}(${string})`
+			? TrimDbType<Name>
+			: Lowercase<TrimDbType<CollapseDbTypeSpaces<UnquoteDbType<S>>>>;
+
+/** A domain or widened storage spelling does not establish a driver read type. */
+export type DecimalStorageReadType<D extends string> = string extends D
+	? string | number
+	: BuiltinDbTypeBase<D> extends
+				| 'real'
+				| 'float4'
+				| 'double precision'
+				| 'float8'
+				| 'float'
+		? number
+		: BuiltinDbTypeBase<D> extends 'numeric' | 'decimal'
+			? string
+			: string | number;
+
+type DecimalColumnStorageReadType<C> = 'dbType' extends keyof C
+	? C extends { readonly dbType: infer D extends string }
+		? DecimalStorageReadType<D>
+		: C extends { readonly dbType?: infer D extends string }
+			? string | DecimalStorageReadType<D>
+			: string
+	: string;
+
+/** Preserve every read type permitted by an optional storage or js override. */
+export type DecimalColumnReadType<C> = C extends { readonly js: 'number' }
+	? number
+	: 'js' extends keyof C
+		? C extends { readonly js?: infer J }
+			? 'number' extends J
+				? number | DecimalColumnStorageReadType<C>
+				: DecimalColumnStorageReadType<C>
+			: DecimalColumnStorageReadType<C>
+		: DecimalColumnStorageReadType<C>;
+
 /**
  * Map schema column types to TypeScript types.
  */
@@ -169,7 +232,9 @@ type InferColumnNonNullTSType<C extends ColumnDef> =
 				: C extends { readonly js: 'string' }
 					? string
 					: MapColumnTypeToTS<ExtractColumnType<C>>
-		: MapColumnTypeToTS<ExtractColumnType<C>>;
+		: ExtractColumnType<C> extends 'decimal'
+			? DecimalColumnReadType<C>
+			: MapColumnTypeToTS<ExtractColumnType<C>>;
 
 /**
  * Infer the non-null TypeScript type for a ref-backed FK column.
@@ -187,7 +252,9 @@ type InferRefColumnNonNullTSType<R extends RefDefinition> = R extends {
 							readonly type: infer T extends SchemaColumnType;
 						};
 					}
-				? MapColumnTypeToTS<T>
+				? T extends 'decimal'
+					? string
+					: MapColumnTypeToTS<T>
 				: number | string;
 
 /**
@@ -202,6 +269,141 @@ type InferColumnTSType<C> = C extends RefDefinition
 			? InferColumnNonNullTSType<C> | null
 			: InferColumnNonNullTSType<C>
 		: never;
+
+type UnknownNumericRead = unknown;
+
+type ReferencedColumnName<R extends RefDefinition> = R['options'] extends {
+	readonly references: readonly string[];
+}
+	? R['options'] extends {
+			readonly references: readonly [infer Name extends string];
+		}
+		? string extends Name
+			? never
+			: Name
+		: never
+	: 'id';
+
+type LogicalReadOfType<T extends SchemaColumnType> = T extends 'bigint'
+	? bigint
+	: T extends 'decimal'
+		? string
+		: number | string;
+
+type ExplicitPrimaryKeyName<T extends TableDef> = {
+	[K in keyof T]: T[K] extends ColumnDef & { readonly primaryKey: true }
+		? K
+		: never;
+}[keyof T];
+
+type InitialTargetColumnName<
+	S extends SchemaDefinition,
+	R extends RefDefinition,
+> = R['target'] extends keyof S
+	? R['options'] extends { readonly references: readonly string[] }
+		? ReferencedColumnName<R>
+		: [ExplicitPrimaryKeyName<S[R['target']]>] extends [never]
+			? 'id'
+			: ExplicitPrimaryKeyName<S[R['target']]>
+	: never;
+
+type TargetLogicalRead<
+	S extends SchemaDefinition,
+	C,
+	Depth extends readonly unknown[] = [],
+> = Depth['length'] extends 12
+	? UnknownNumericRead
+	: C extends ColumnDef
+		? LogicalReadOfType<ExtractColumnType<C>>
+		: C extends RefDefinition
+			? C['options'] extends { readonly type: infer T extends SchemaColumnType }
+				? LogicalReadOfType<T>
+				: C['target'] extends keyof S
+					? [ReferencedColumnName<C>] extends [never]
+						? UnknownNumericRead
+						: ReferencedColumnName<C> extends keyof S[C['target']]
+							? TargetLogicalRead<
+									S,
+									S[C['target']][ReferencedColumnName<C>],
+									[...Depth, unknown]
+								>
+							: number | string
+					: number | string
+			: number | string;
+
+type KnownRefTargetRead<
+	S extends SchemaDefinition,
+	R extends RefDefinition,
+> = R['target'] extends keyof S
+	? [InitialTargetColumnName<S, R>] extends [never]
+		? UnknownNumericRead
+		: InitialTargetColumnName<S, R> extends keyof S[R['target']]
+			? TargetLogicalRead<S, S[R['target']][InitialTargetColumnName<S, R>]>
+			: number | string
+	: number | string;
+
+/** Resolve only the source's logical type; a target's js mode is not inherited. */
+export type InferRefReadTypeFromSchema<
+	S extends SchemaDefinition,
+	R extends RefDefinition,
+> = R['options'] extends
+	| { readonly js: ColumnJsReadType }
+	| { readonly type: SchemaColumnType }
+	? InferColumnTSType<R>
+	: R['options'] extends { readonly nullable: true }
+		? KnownRefTargetRead<S, R> | null
+		: KnownRefTargetRead<S, R>;
+
+type InferColumnSqlType<C> = C extends RefDefinition
+	? C['options'] extends { readonly type: 'decimal' }
+		? number
+		: InferColumnTSType<C>
+	: C extends ColumnDef
+		? ExtractColumnType<C> extends 'decimal'
+			? number
+			: InferColumnTSType<C>
+		: never;
+
+type LogicalSqlType<T extends SchemaColumnType> = T extends 'decimal'
+	? number
+	: MapColumnTypeToTS<T>;
+
+type TargetSqlType<
+	S extends SchemaDefinition,
+	C,
+	Depth extends readonly unknown[] = [],
+> = Depth['length'] extends 12
+	? unknown
+	: C extends ColumnDef
+		? LogicalSqlType<ExtractColumnType<C>>
+		: C extends RefDefinition
+			? C['options'] extends { readonly type: infer T extends SchemaColumnType }
+				? LogicalSqlType<T>
+				: C['target'] extends keyof S
+					? [ReferencedColumnName<C>] extends [never]
+						? unknown
+						: ReferencedColumnName<C> extends keyof S[C['target']]
+							? TargetSqlType<
+									S,
+									S[C['target']][ReferencedColumnName<C>],
+									[...Depth, unknown]
+								>
+							: unknown
+					: unknown
+			: unknown;
+
+export type InferRefSqlTypeFromSchema<
+	S extends SchemaDefinition,
+	R extends RefDefinition,
+> = R['options'] extends { readonly type: infer T extends SchemaColumnType }
+	? LogicalSqlType<T>
+	: R['target'] extends keyof S
+		? [InitialTargetColumnName<S, R>] extends [never]
+			? unknown
+			: InitialTargetColumnName<S, R> extends keyof S[R['target']]
+				? TargetSqlType<S, S[R['target']][InitialTargetColumnName<S, R>]>
+				: unknown
+		: unknown;
 
 /**
  * Extract user-visible column definitions, including ref-backed FK columns.
@@ -220,11 +422,24 @@ type ExtractRefs<T extends TableDef> = {
 /**
  * Build ColumnRef types for all columns in a table.
  */
-type BuildColumnRefs<TName extends string, TTable extends TableDef> = {
+type BuildColumnRefs<
+	TName extends string,
+	TTable extends TableDef,
+	TSchema extends SchemaDefinition,
+> = {
 	[K in keyof ExtractColumns<TTable> as K extends string
 		? K
 		: never]: K extends string
-		? ColumnRef<TName, K, InferColumnTSType<TTable[K]>>
+		? ColumnRef<
+				TName,
+				K,
+				TTable[K] extends RefDefinition
+					? InferRefReadTypeFromSchema<TSchema, TTable[K]>
+					: InferColumnTSType<TTable[K]>,
+				TTable[K] extends RefDefinition
+					? InferRefSqlTypeFromSchema<TSchema, TTable[K]>
+					: InferColumnSqlType<TTable[K]>
+			>
 		: never;
 };
 
@@ -412,7 +627,7 @@ type BuildTableRef<
 	TSchema extends SchemaDefinition,
 > = TableRef<
 	TName,
-	BuildColumnRefs<TName, TTable>,
+	BuildColumnRefs<TName, TTable, TSchema>,
 	BuildAllRelations<TName, TTable, TSchema>
 >;
 

@@ -38,6 +38,7 @@ import {
 	type ResultSlot,
 	type ResultTarget,
 	resultProjectionFor,
+	sameReadConversion,
 } from './result-projection.js';
 
 const projectionEnvelopeBrand: unique symbol = Symbol('projectionEnvelope');
@@ -85,6 +86,10 @@ export type OutputProjection = OutputDescriptor & {
 	readonly producerColumn?: ColumnIR;
 	/** Agreed scalar read conversion without an exact common producer type. */
 	readonly agreedConversion?: CompiledColumnMetadata;
+	/** Policies from positional branches, retained until the server describes the result. */
+	readonly numericCandidates?: readonly CompiledColumnMetadata[];
+	/** Every branch has a string read policy; select its family from the returned OID. */
+	readonly everyCandidateIsString?: true;
 	/** Every proven producer is an array, even when its exact SQL type is unknown. */
 	readonly arrayFamily?: true;
 };
@@ -283,6 +288,10 @@ function resultSlotForOutput(output: OutputProjection): ResultSlot {
 	return {
 		name: output.outputKey,
 		key: output.logicalKey,
+		...(output.numericCandidates !== undefined && {
+			numericCandidates: output.numericCandidates,
+		}),
+		...(output.everyCandidateIsString && { everyCandidateIsString: true }),
 		...(output.agreedConversion !== undefined && {
 			conversion: output.agreedConversion,
 		}),
@@ -292,6 +301,9 @@ function resultSlotForOutput(output: OutputProjection): ResultSlot {
 					table: handling.table,
 					column: handling.column,
 					js: handling.js,
+					...(handling.readFamily !== undefined && {
+						readFamily: handling.readFamily,
+					}),
 				},
 			}),
 	};
@@ -326,15 +338,21 @@ function withOutputKey(
 	outputKey: string,
 	logicalKey = outputKey === output.outputKey ? output.logicalKey : outputKey,
 ): OutputProjection {
-	return descriptor(
-		outputKey,
-		output.source,
-		output.shape,
-		logicalKey,
-		output.producerColumn,
-		provenArrayFamily(output),
-		output.agreedConversion,
-	);
+	return {
+		...descriptor(
+			outputKey,
+			output.source,
+			output.shape,
+			logicalKey,
+			output.producerColumn,
+			provenArrayFamily(output),
+			output.agreedConversion,
+		),
+		...(output.numericCandidates !== undefined && {
+			numericCandidates: output.numericCandidates,
+		}),
+		...(output.everyCandidateIsString && { everyCandidateIsString: true }),
+	};
 }
 
 function makeEnvelope<T = unknown>(
@@ -371,6 +389,9 @@ function outputFromColumnProjection(
 				table: projection.table,
 				column: projection.column,
 				...(projection.js !== undefined ? { js: projection.js } : {}),
+				...(projection.readFamily !== undefined
+					? { readFamily: projection.readFamily }
+					: {}),
 			};
 		case 'expression':
 			return { kind: 'expression', reason: projection.reason };
@@ -686,6 +707,8 @@ function outputDescriptorWithEmittedKey(
 		readonly producerColumn?: ColumnIR;
 		readonly arrayFamily?: true;
 		readonly agreedConversion?: CompiledColumnMetadata;
+		readonly numericCandidates?: readonly CompiledColumnMetadata[];
+		readonly everyCandidateIsString?: true;
 		readonly nativeArrayType?: string;
 	},
 	emittedKey?: string,
@@ -702,9 +725,16 @@ function outputDescriptorWithEmittedKey(
 		provenArrayFamily(output),
 		output.agreedConversion,
 	);
-	return output.nativeArrayType === undefined
-		? projected
-		: { ...projected, nativeArrayType: output.nativeArrayType };
+	return {
+		...projected,
+		...(output.nativeArrayType !== undefined && {
+			nativeArrayType: output.nativeArrayType,
+		}),
+		...(output.numericCandidates !== undefined && {
+			numericCandidates: output.numericCandidates,
+		}),
+		...(output.everyCandidateIsString && { everyCandidateIsString: true }),
+	};
 }
 
 export function fromOutputDescriptors<T = unknown>(
@@ -1132,22 +1162,37 @@ function commonPhysicalStarProjection(
 			return {
 				...target,
 				range: target.range.map((slot, slotIndex) => {
-					if (
-						others.every((projection) => {
+					const alternatives = [
+						slot,
+						...others.map((projection) => {
 							const other =
 								'targets' in projection
 									? projection.targets[targetIndex]
 									: undefined;
-							return (
-								other !== undefined &&
-								'range' in other &&
-								other.range[slotIndex]?.conversion?.js === slot.conversion?.js
-							);
-						})
+							return other && 'range' in other ? other.range[slotIndex]! : slot;
+						}),
+					];
+					if (
+						alternatives.every((other) =>
+							sameReadConversion(other.conversion, slot.conversion),
+						)
 					)
 						return slot;
 					const { conversion, ...withoutConversion } = slot;
-					return withoutConversion;
+					const candidates = alternatives.flatMap(
+						(other) =>
+							other.numericCandidates ??
+							(other.conversion === undefined ? [] : [other.conversion]),
+					);
+					return {
+						...withoutConversion,
+						...(candidates.length > 0 && { numericCandidates: candidates }),
+						...(alternatives.every(
+							(other) =>
+								other.everyCandidateIsString === true ||
+								other.conversion?.js === 'string',
+						) && { everyCandidateIsString: true as const }),
+					};
 				}),
 			};
 		}),
@@ -1196,11 +1241,33 @@ function mergedOutput(
 		sameExactAuthority(left, right),
 	);
 	const firstConversion = resultSlotForOutput(left).conversion;
-	const sameReadConversion =
+	const inputs = [left, ...others];
+	const candidates = inputs.flatMap(
+		(output) =>
+			output.numericCandidates ??
+			(resultSlotForOutput(output).conversion === undefined
+				? []
+				: [resultSlotForOutput(output).conversion!]),
+	);
+	const everyCandidateIsString =
+		candidates.length > 0 &&
+		inputs.every(
+			(output) =>
+				output.everyCandidateIsString === true ||
+				resultSlotForOutput(output).conversion?.js === 'string',
+		);
+	const withCandidates = (output: OutputProjection): OutputProjection => ({
+		...output,
+		...(candidates.length > 0 && { numericCandidates: candidates }),
+		...(everyCandidateIsString && { everyCandidateIsString: true }),
+	});
+	const conversionsAgree =
 		firstConversion !== undefined &&
-		others.every(
-			(right) =>
-				resultSlotForOutput(right).conversion?.js === firstConversion.js,
+		others.every((right) =>
+			sameReadConversion(
+				resultSlotForOutput(right).conversion,
+				firstConversion,
+			),
 		);
 	const firstHandling = resolveOutputReadHandling(left);
 	const sameHandling = others.every(
@@ -1208,34 +1275,38 @@ function mergedOutput(
 			JSON.stringify(resolveOutputReadHandling(right)) ===
 			JSON.stringify(firstHandling),
 	);
-	if (sameAuthority && sameHandling) return left;
+	if (sameAuthority && sameHandling) return withCandidates(left);
 	if ([left, ...others].every(provenCatalogUuid))
-		return descriptor(
+		return withCandidates(
+			descriptor(
+				left.outputKey,
+				{
+					kind: 'expression',
+					reason: 'all positional branches have the catalog UUID type',
+					declaredType: 'pg_catalog.uuid',
+				},
+				scalarOneShape,
+				left.logicalKey,
+				undefined,
+				undefined,
+				conversionsAgree ? firstConversion : undefined,
+			),
+		);
+	return withCandidates(
+		descriptor(
 			left.outputKey,
 			{
 				kind: 'expression',
-				reason: 'all positional branches have the catalog UUID type',
-				declaredType: 'pg_catalog.uuid',
+				reason: 'positional branches have no common proven declaration',
 			},
-			scalarOneShape,
+			conversionsAgree ? scalarOneShape : unknownShape('positional merge'),
 			left.logicalKey,
 			undefined,
-			undefined,
-			sameReadConversion ? firstConversion : undefined,
-		);
-	return descriptor(
-		left.outputKey,
-		{
-			kind: 'expression',
-			reason: 'positional branches have no common proven declaration',
-		},
-		sameReadConversion ? scalarOneShape : unknownShape('positional merge'),
-		left.logicalKey,
-		undefined,
-		[left, ...others].every((output) => provenArrayFamily(output))
-			? true
-			: undefined,
-		sameReadConversion ? firstConversion : undefined,
+			[left, ...others].every((output) => provenArrayFamily(output))
+				? true
+				: undefined,
+			conversionsAgree ? firstConversion : undefined,
+		),
 	);
 }
 
@@ -1394,7 +1465,7 @@ function inspectionTargets(
 					branch.slice(0, index + 1).length === index + 1 &&
 					branch.slice(0, index + 1).every((item) => !('range' in item)) &&
 					!('range' in branch[index]!) &&
-					branch[index]!.conversion?.js === target.conversion?.js,
+					sameReadConversion(branch[index]!.conversion, target.conversion),
 			);
 		const suffix =
 			left.slice(index).every((item) => !('range' in item)) &&
@@ -1405,7 +1476,7 @@ function inspectionTargets(
 				return (
 					suffixIndex >= 0 &&
 					branch.slice(suffixIndex).every((item) => !('range' in item)) &&
-					candidate.conversion?.js === target.conversion?.js
+					sameReadConversion(candidate.conversion, target.conversion)
 				);
 			});
 		if (prefix || suffix) return target;

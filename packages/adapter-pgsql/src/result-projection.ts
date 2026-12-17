@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
-import { type CompiledQuery, convertBigintJsReadValue } from '@dbsp/types';
-import type { CompiledColumnMetadata } from '@dbsp/types/internal';
+import type { CompiledQuery } from '@dbsp/types';
+import {
+	type CompiledColumnMetadata,
+	convertDeclaredNumericReadValue,
+} from '@dbsp/types/internal';
 import type { FieldDef } from 'pg';
 import { truncateIdentifier } from './column-metadata.js';
 import { decodedJsonKind } from './json-array-cells.js';
@@ -10,6 +13,8 @@ export type ResultSlot = {
 	readonly name?: string;
 	readonly key?: string;
 	readonly conversion?: CompiledColumnMetadata;
+	readonly numericCandidates?: readonly CompiledColumnMetadata[];
+	readonly everyCandidateIsString?: true;
 };
 
 /** A star with declarations within its range and a server-determined width. */
@@ -44,6 +49,70 @@ export type ResultProjection =
 	| { readonly targets: readonly ResultTarget[] }
 	| { readonly branches: readonly ResultProjection[] };
 
+export function sameReadConversion(
+	left: CompiledColumnMetadata | undefined,
+	right: CompiledColumnMetadata | undefined,
+): boolean {
+	return (
+		left?.js === right?.js &&
+		(left === undefined ? undefined : (left.readFamily ?? 'bigint')) ===
+			(right === undefined ? undefined : (right.readFamily ?? 'bigint'))
+	);
+}
+
+export function requiresTextResultFormat(
+	projection: ResultProjection | undefined,
+): boolean {
+	if (projection === undefined) return false;
+	if ('branches' in projection) {
+		const leaves = fixedLeafSlots(projection);
+		if (leaves === undefined)
+			return projection.branches.some(requiresTextResultFormat);
+		const width = leaves[0]?.length ?? 0;
+		return Array.from({ length: width }, (_, index) => {
+			const slots = leaves.map((leaf) => leaf[index]!);
+			const first = slots[0]?.conversion;
+			return (
+				(first !== undefined &&
+					slots.every((slot) => sameReadConversion(slot.conversion, first))) ||
+				slots.every((slot) => slot.conversion?.js === 'string') ||
+				slots.every(
+					(slot) =>
+						slot.conversion?.js === 'string' ||
+						(slot.everyCandidateIsString === true &&
+							(slot.numericCandidates?.length ?? 0) > 0),
+				)
+			);
+		}).some(Boolean);
+	}
+	return projection.targets.some((target) =>
+		'range' in target
+			? target.range.some(
+					(slot) =>
+						slot.conversion !== undefined ||
+						(slot.everyCandidateIsString === true &&
+							(slot.numericCandidates?.length ?? 0) > 0),
+				)
+			: target.conversion !== undefined ||
+				(target.everyCandidateIsString === true &&
+					(target.numericCandidates?.length ?? 0) > 0),
+	);
+}
+
+function fixedLeafSlots(
+	projection: ResultProjection,
+): readonly (readonly ResultSlot[])[] | undefined {
+	if ('targets' in projection)
+		return projection.targets.every((target) => !('range' in target))
+			? [projection.targets as readonly ResultSlot[]]
+			: undefined;
+	const leaves = projection.branches.map(fixedLeafSlots);
+	if (leaves.some((branch) => branch === undefined)) return undefined;
+	const all = leaves.flatMap((branch) => branch!);
+	const width = all[0]?.length;
+	return all.every((branch) => branch.length === width) ? all : undefined;
+}
+
 /** A compiler-owned output sequence whose positions need no server expansion. */
 export function fixedResultSlots(
 	projection: ResultProjection,
@@ -63,7 +132,9 @@ export function fixedResultSlots(
 	return left.map((target, index) => {
 		const { conversion, ...slot } = target;
 		return conversion === undefined ||
-			right.every((branch) => branch?.[index]?.conversion?.js === conversion.js)
+			right.every((branch) =>
+				sameReadConversion(branch?.[index]?.conversion, conversion),
+			)
 			? target
 			: slot;
 	});
@@ -88,11 +159,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isSlot(value: unknown): value is ResultSlot {
-	if (!isRecord(value) || 'range' in value) return false;
-	if (value.name !== undefined && typeof value.name !== 'string') return false;
-	if (value.key !== undefined && typeof value.key !== 'string') return false;
-	const conversion = value.conversion;
+function isReadConversion(conversion: unknown): boolean {
 	return (
 		conversion === undefined ||
 		(isRecord(conversion) &&
@@ -100,7 +167,26 @@ function isSlot(value: unknown): value is ResultSlot {
 			typeof conversion.column === 'string' &&
 			(conversion.js === 'number' ||
 				conversion.js === 'bigint' ||
-				conversion.js === 'string'))
+				conversion.js === 'string') &&
+			(conversion.readFamily === undefined ||
+				conversion.readFamily === 'bigint' ||
+				conversion.readFamily === 'decimal'))
+	);
+}
+
+function isSlot(value: unknown): value is ResultSlot {
+	if (!isRecord(value) || 'range' in value) return false;
+	if (value.name !== undefined && typeof value.name !== 'string') return false;
+	if (value.key !== undefined && typeof value.key !== 'string') return false;
+	return (
+		isReadConversion(value.conversion) &&
+		(value.numericCandidates === undefined ||
+			(Array.isArray(value.numericCandidates) &&
+				value.numericCandidates.every((candidate) =>
+					isReadConversion(candidate),
+				))) &&
+		(value.everyCandidateIsString === undefined ||
+			value.everyCandidateIsString === true)
 	);
 }
 
@@ -194,6 +280,8 @@ export function resultProjectionFor(
 export type BoundResultSlot = {
 	readonly key: string;
 	readonly conversion: CompiledColumnMetadata | undefined;
+	/** Candidate number policies retained through nested positional merges. */
+	readonly numberFamilies?: readonly ('bigint' | 'decimal')[];
 	readonly nestedRange?: {
 		readonly publicPrefix: string;
 		readonly nestedPublicKey: string;
@@ -209,7 +297,40 @@ function describeSlot(
 	slot: ResultSlot | undefined,
 	field: FieldDef,
 ): BoundSlot {
-	return { key: slot?.key ?? field.name, conversion: slot?.conversion };
+	const candidates = slot?.numericCandidates ?? [];
+	const numberFamilies = new Set<'bigint' | 'decimal'>();
+	for (const candidate of candidates)
+		if (candidate.js === 'number')
+			numberFamilies.add(candidate.readFamily ?? 'bigint');
+	if (
+		(field.dataTypeID === 1700 ||
+			field.dataTypeID === 700 ||
+			field.dataTypeID === 701) &&
+		numberFamilies.has('bigint') &&
+		numberFamilies.has('decimal')
+	)
+		throw layoutError(
+			`numeric result for ${JSON.stringify(field.name)} has incompatible bigint and decimal number conversions; align the set-operation branches or cast both projected values to a common type`,
+		);
+	const fieldFamily =
+		field.dataTypeID === 1700
+			? 'decimal'
+			: field.dataTypeID === 20
+				? 'bigint'
+				: undefined;
+	const stringConversion =
+		slot?.everyCandidateIsString && fieldFamily !== undefined
+			? candidates.find(
+					(candidate) =>
+						candidate.js === 'string' &&
+						(candidate.readFamily ?? 'bigint') === fieldFamily,
+				)
+			: undefined;
+	return {
+		key: slot?.key ?? field.name,
+		conversion: stringConversion ?? slot?.conversion,
+		...(numberFamilies.size > 0 && { numberFamilies: [...numberFamilies] }),
+	};
 }
 
 function describeRangeSlot(
@@ -246,7 +367,7 @@ function addAlternative(alternatives: BoundSlot[], slot: BoundSlot): void {
 		!alternatives.some(
 			(previous) =>
 				previous.key === slot.key &&
-				previous.conversion?.js === slot.conversion?.js &&
+				sameReadConversion(previous.conversion, slot.conversion) &&
 				previous.nestedRange?.publicPrefix === slot.nestedRange?.publicPrefix &&
 				previous.nestedRange?.nestedPublicKey ===
 					slot.nestedRange?.nestedPublicKey,
@@ -376,7 +497,7 @@ function associateTargets(
 			return [
 				suppliesNames
 					? describeSlot(target, field)
-					: { key: field.name, conversion: target.conversion },
+					: { ...describeSlot(target, field), key: field.name },
 			];
 		});
 	}
@@ -430,7 +551,10 @@ function associateTargets(
 		if ('range' in target) {
 			const declared = new Map(target.range.map((slot) => [slot.name, slot]));
 			const modes = new Map(
-				target.range.map(({ conversion }) => [conversion?.js, conversion]),
+				target.range.map(({ conversion }) => [
+					JSON.stringify([conversion?.js, conversion?.readFamily]),
+					conversion,
+				]),
 			);
 			let canStart = false;
 			const canEnd = Array<boolean>(fields.length + 1).fill(false);
@@ -468,7 +592,7 @@ function associateTargets(
 					possible[index]!,
 					suppliesNames
 						? describeSlot(target, field)
-						: { key: field.name, conversion: target.conversion },
+						: { ...describeSlot(target, field), key: field.name },
 				);
 			}
 		}
@@ -492,24 +616,102 @@ function associateProjection(
 		associateProjection(branch, fields, false),
 	);
 	return left.map((choices, index) => {
+		const branches = [choices, ...right.map((branch) => branch[index] ?? [])];
+		if (
+			choices.some((choice) => choice.conversion !== undefined) &&
+			[20, 700, 701, 1700].includes(fields[index]!.dataTypeID) &&
+			right.some((branch) => {
+				const alternatives = branch[index] ?? [];
+				return (
+					alternatives.length > 1 &&
+					alternatives.some(
+						(slot) =>
+							!sameReadConversion(slot.conversion, alternatives[0]?.conversion),
+					)
+				);
+			})
+		)
+			throw layoutError(
+				`the position of ${JSON.stringify(fields[index]!.name)} is ambiguous; select or alias the affected columns explicitly`,
+			);
+		const numberFamilies = new Set<'bigint' | 'decimal'>();
+		for (const branch of branches) {
+			// An open right range can place different declared columns at this
+			// ordinal. Its alternatives are resolved as a layout ambiguity below.
+			if (branch.length !== 1) continue;
+			for (const choice of branch) {
+				for (const family of choice.numberFamilies ?? [])
+					numberFamilies.add(family);
+				if (choice.conversion?.js === 'number')
+					numberFamilies.add(choice.conversion.readFamily ?? 'bigint');
+			}
+		}
+		if (
+			(fields[index]?.dataTypeID === 1700 ||
+				fields[index]?.dataTypeID === 700 ||
+				fields[index]?.dataTypeID === 701) &&
+			numberFamilies.has('bigint') &&
+			numberFamilies.has('decimal')
+		)
+			throw layoutError(
+				`numeric result for ${JSON.stringify(fields[index]!.name)} has incompatible bigint and decimal number conversions; align the set-operation branches or cast both projected values to a common type`,
+			);
+		const fieldFamily =
+			fields[index]?.dataTypeID === 1700
+				? 'decimal'
+				: fields[index]?.dataTypeID === 20
+					? 'bigint'
+					: undefined;
+		const sharedString =
+			fieldFamily !== undefined &&
+			branches.every(
+				(branch) =>
+					branch.length === 1 && branch[0]?.conversion?.js === 'string',
+			);
+		const stringConversion = sharedString
+			? branches
+					.flat()
+					.find(
+						(slot) =>
+							slot.conversion?.js === 'string' &&
+							(slot.conversion.readFamily ?? 'bigint') === fieldFamily,
+					)?.conversion
+			: undefined;
 		const merged: BoundSlot[] = [];
+		const retainedFamilies = [...numberFamilies];
 		for (const choice of choices) {
-			const conversion = choice.conversion;
+			const conversion = stringConversion ?? choice.conversion;
+			if (stringConversion !== undefined) {
+				addAlternative(merged, {
+					...choice,
+					conversion: stringConversion,
+					numberFamilies: retainedFamilies,
+				});
+				continue;
+			}
 			if (
 				conversion !== undefined &&
 				right.every((branch) =>
-					branch[index]!.some((slot) => slot.conversion?.js === conversion.js),
+					branch[index]!.some((slot) =>
+						sameReadConversion(slot.conversion, conversion),
+					),
 				)
 			) {
-				addAlternative(merged, choice);
+				addAlternative(merged, { ...choice, numberFamilies: retainedFamilies });
 			}
 			if (
 				conversion === undefined ||
 				right.some((branch) =>
-					branch[index]!.some((slot) => slot.conversion?.js !== conversion.js),
+					branch[index]!.some(
+						(slot) => !sameReadConversion(slot.conversion, conversion),
+					),
 				)
 			) {
-				addAlternative(merged, { ...choice, conversion: undefined });
+				addAlternative(merged, {
+					...choice,
+					conversion: undefined,
+					numberFamilies: retainedFamilies,
+				});
 			}
 		}
 		return merged;
@@ -549,7 +751,7 @@ export function materializeResultRow(
 			key,
 			conversion === undefined
 				? row[index]
-				: convertBigintJsReadValue(row[index], conversion.js, {
+				: convertDeclaredNumericReadValue(row[index], conversion, {
 						table: conversion.table,
 						column: conversion.column,
 						outputKey: key,

@@ -109,13 +109,18 @@ Column types map to TypeScript types:
 | Schema Type | TypeScript Type | Notes |
 |-------------|----------------|-------|
 | `'string'`, `'text'`, `'uuid'` | `string` | |
-| `'integer'`, `'decimal'` | `number` | |
-| `'bigint'` | `bigint` | |
+| `'integer'` | `number` | |
+| `'bigint'` | `bigint` | Default read; `js: 'string'` reads text and `js: 'number'` reads only safe integers. |
+| `'decimal'` | `string` | Exact `numeric`/`decimal` text by default; `js: 'number'` accepts only an exactly representable value that a JavaScript SQL parameter can preserve. |
 | `'boolean'` | `boolean` | |
 | `'date'`, `'timestamp'` | `Date` | |
 | `'time'` | `string` | |
 | `'json'`, `'jsonb'` | `unknown` | |
 | `{ type: T, nullable: true }` | `T \| null` | |
+
+A default `bigint` read is a JavaScript `bigint`, so `JSON.stringify` throws for a row containing it. Declare `js: 'string'` for serializable exact text, or `js: 'number'` when every value fits in JavaScript's safe integer range. An exact decimal declaration reads a string, including PostgreSQL's stored scale and special spellings. `js: 'string'` makes that choice explicit. `js: 'number'` rejects an inexact value, such as `0.1`, instead of rounding it. A returned decimal string can be passed directly to a numeric write or filter; numeric inputs remain accepted.
+
+For floating storage, declare `{ type: 'decimal', dbType: 'real' }` or `dbType: 'double precision'` to keep ordinary `number` reads. Explicit `js` modes are unavailable for floating storage. A widened `dbType` whose exact or floating storage is unknown has a `string | number` read type. On a binary-configured PostgreSQL client, a compiled query with a scalar result position requiring a bigint or exact decimal conversion requests text results for the whole statement; other positions use their text parsers. Values protected inside SQL-built JSON use text casts within that JSON and do not by themselves change the transport format of the whole statement. Raw queries keep the client's configured format.
 
 ### Without a Database (Compile-Only)
 
@@ -169,7 +174,7 @@ const db = schema({
 | `'text'` | `TEXT` | `string` |
 | `'integer'` | `INTEGER` | `number` |
 | `'bigint'` | `BIGINT` | `bigint` |
-| `'decimal'` | `DECIMAL` | `number` |
+| `'decimal'` | `DECIMAL` | `string` |
 | `'boolean'` | `BOOLEAN` | `boolean` |
 | `'date'` | `DATE` | `Date` |
 | `'time'` | `TIME` | `string` |

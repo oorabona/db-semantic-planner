@@ -6,6 +6,7 @@ import {
 	type RelationType,
 	resolveOutputReadHandling,
 } from '@dbsp/types';
+import { modelColumnReadSource } from './read-policy.js';
 
 export function jsonAggContainerShape(
 	relationType: RelationType | undefined,
@@ -21,15 +22,9 @@ export function jsonAggColumnDescriptor(
 	column: ColumnIR,
 	shape: Extract<OutputValueShape, { readonly kind: 'array' | 'object' }>,
 ): OutputDescriptor {
-	const js = column.type === 'bigint' ? column.js : undefined;
 	return {
 		outputKey: column.name,
-		source: {
-			kind: 'modelColumn',
-			table: tableName,
-			column: column.name,
-			...(js !== undefined ? { js } : {}),
-		},
+		source: modelColumnReadSource(tableName, column),
 		shape,
 	};
 }

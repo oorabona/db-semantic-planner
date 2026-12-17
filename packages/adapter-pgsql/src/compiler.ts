@@ -120,6 +120,7 @@ import { buildKeyCorrelation } from './handlers/where/exists.js';
 import { buildColumnRef, compileValue } from './handlers/where/utils.js';
 import { unwrapIssuedParamIntent, unwrapParamIntent } from './param-intent.js';
 import { createParamRef } from './param-ref.js';
+import { modelColumnReadSource } from './read-policy.js';
 import { MAX_DEPTH_LIMIT } from './recursive/cte-compiler.js';
 import {
 	ambiguousRelationAlias,
@@ -471,6 +472,8 @@ export type CompiledTargetRecord = {
 	readonly descriptor?: OutputDescriptor & {
 		readonly producerColumn?: ColumnIR;
 		readonly agreedConversion?: CompiledColumnMetadata;
+		readonly numericCandidates?: readonly CompiledColumnMetadata[];
+		readonly everyCandidateIsString?: true;
 		readonly nativeArrayType?: string;
 		readonly arrayFamily?: true;
 	};
@@ -2091,6 +2094,8 @@ export class PlanCompiler {
 		| (OutputDescriptor & {
 				readonly producerColumn?: ColumnIR;
 				readonly agreedConversion?: CompiledColumnMetadata;
+				readonly numericCandidates?: readonly CompiledColumnMetadata[];
+				readonly everyCandidateIsString?: true;
 		  })
 		| undefined {
 		const ctx = this.createHandlerContext(plan);
@@ -2111,6 +2116,12 @@ export class PlanCompiler {
 				...(inherited.agreedConversion !== undefined && {
 					agreedConversion: inherited.agreedConversion,
 				}),
+				...(inherited.numericCandidates !== undefined && {
+					numericCandidates: inherited.numericCandidates,
+				}),
+				...(inherited.everyCandidateIsString && {
+					everyCandidateIsString: true as const,
+				}),
 				...(inherited.arrayFamily && { arrayFamily: true }),
 			};
 		}
@@ -2125,12 +2136,7 @@ export class PlanCompiler {
 		return {
 			outputKey,
 			logicalKey: alias ?? source.name,
-			source: {
-				kind: 'modelColumn',
-				table: binding.logicalTable,
-				column: source.name,
-				...(source.js !== undefined && { js: source.js }),
-			},
+			source: modelColumnReadSource(binding.logicalTable, source),
 			shape: { kind: 'scalar', cardinality: 'one' },
 			producerColumn: source,
 		};
@@ -2211,12 +2217,7 @@ export class PlanCompiler {
 					} = {
 						outputKey: emitted,
 						logicalKey: column.name,
-						source: {
-							kind: 'modelColumn',
-							table: table.name,
-							column: column.name,
-							...(column.js !== undefined && { js: column.js }),
-						},
+						source: modelColumnReadSource(table.name, column),
 						shape: { kind: 'scalar', cardinality: 'one' },
 						producerColumn: column,
 					};
@@ -2230,6 +2231,9 @@ export class PlanCompiler {
 								table: handling.table,
 								column: handling.column,
 								js: handling.js,
+								...(handling.readFamily !== undefined && {
+									readFamily: handling.readFamily,
+								}),
 							},
 						}),
 					};
@@ -2345,12 +2349,7 @@ export class PlanCompiler {
 							output: {
 								outputKey: name,
 								logicalKey: column.name,
-								source: {
-									kind: 'modelColumn' as const,
-									table: table!.name,
-									column: column.name,
-									...(column.js !== undefined && { js: column.js }),
-								},
+								source: modelColumnReadSource(table!.name, column),
 								shape: { kind: 'scalar' as const, cardinality: 'one' as const },
 								producerColumn: column,
 							},
@@ -2666,6 +2665,9 @@ export class PlanCompiler {
 													table: column.readHandling.table,
 													column: column.readHandling.column,
 													js: column.readHandling.js,
+													...(column.readHandling.readFamily !== undefined && {
+														readFamily: column.readHandling.readFamily,
+													}),
 												},
 											}),
 										})),
@@ -2726,18 +2728,19 @@ export class PlanCompiler {
 										...(inherited.agreedConversion && {
 											agreedConversion: inherited.agreedConversion,
 										}),
+										...(inherited.numericCandidates && {
+											numericCandidates: inherited.numericCandidates,
+										}),
+										...(inherited.everyCandidateIsString && {
+											everyCandidateIsString: true as const,
+										}),
 									},
 								}
 							: physical !== undefined
 								? {
 										descriptor: {
 											outputKey: name,
-											source: {
-												kind: 'modelColumn',
-												table: shape!.table,
-												column: physical.name,
-												...(physical.js && { js: physical.js }),
-											},
+											source: modelColumnReadSource(shape!.table, physical),
 											shape: { kind: 'scalar', cardinality: 'one' },
 											producerColumn: physical,
 										},
@@ -2752,6 +2755,9 @@ export class PlanCompiler {
 													table: handling.table,
 													column: handling.column,
 													js: handling.js,
+													...(handling.readFamily !== undefined && {
+														readFamily: handling.readFamily,
+													}),
 												},
 												shape: { kind: 'scalar', cardinality: 'one' },
 											},

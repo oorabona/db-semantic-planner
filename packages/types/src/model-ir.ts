@@ -37,8 +37,11 @@ export type ColumnType =
 	| 'int8range'
 	| 'numrange';
 
-/** JavaScript read-side representation for PostgreSQL bigint/int8 values. */
+/** JavaScript read-side representation for declared exact numeric values. */
 export type ColumnJsReadType = 'bigint' | 'number' | 'string';
+
+/** Logical family whose declared value is converted on read. */
+export type ColumnReadFamily = 'bigint' | 'decimal';
 
 // ============================================================================
 // Foreign Key Types
@@ -190,7 +193,7 @@ export interface ColumnIR {
 	/** Data type for TypeScript inference */
 	readonly type: ColumnType;
 
-	/** Optional read-side JavaScript representation for bigint/int8 values. */
+	/** Optional read-side JavaScript representation for exact numeric values. */
 	readonly js?: ColumnJsReadType;
 
 	/** Whether NULL is allowed */

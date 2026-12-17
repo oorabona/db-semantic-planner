@@ -159,6 +159,7 @@ import {
 	type ProjectionEnvelope,
 	preserveOneToOne,
 } from './projection-envelope.js';
+import { modelColumnReadSource } from './read-policy.js';
 import { MAX_DEPTH_LIMIT } from './recursive/cte-compiler.js';
 import {
 	queryScopeForBindingProjections,
@@ -335,12 +336,7 @@ function compileMutationEnvelope(
 					{
 						outputKey: declaredMutationColumn(deps, rootTable, column.name),
 						logicalKey: column.name,
-						source: {
-							kind: 'modelColumn' as const,
-							table: rootTable,
-							column: column.name,
-							...(column.js !== undefined && { js: column.js }),
-						},
+						source: modelColumnReadSource(rootTable, column),
 						shape: { kind: 'scalar' as const, cardinality: 'one' as const },
 						producerColumn: column,
 					},
@@ -386,12 +382,7 @@ function compileMutationEnvelope(
 					}
 				: {
 						outputKey: output,
-						source: {
-							kind: 'modelColumn',
-							table: rootTable,
-							column: source,
-							...(column.js !== undefined && { js: column.js }),
-						},
+						source: modelColumnReadSource(rootTable, column),
 						shape: { kind: 'scalar', cardinality: 'one' },
 						producerColumn: column,
 					};

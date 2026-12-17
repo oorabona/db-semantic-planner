@@ -2911,7 +2911,15 @@ describe('characterisation: reads of a CTE body (#1237)', () => {
 			'WITH raw AS (SELECT readings.id, readings."userId" FROM readings), x AS (SELECT raw.id, u.amount AS total FROM raw JOIN users AS u ON raw."userId" = u.id) SELECT x.total FROM x',
 		);
 		expect([...(compiled.columnMetadata ?? [])]).toEqual([
-			['total', { table: 'users', column: 'amount', js: 'bigint' }],
+			[
+				'total',
+				{
+					table: 'users',
+					column: 'amount',
+					readFamily: 'bigint',
+					js: 'bigint',
+				},
+			],
 		]);
 	});
 

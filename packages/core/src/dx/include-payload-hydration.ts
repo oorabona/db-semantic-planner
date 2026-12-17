@@ -1,7 +1,5 @@
-import {
-	convertBigintJsReadValue,
-	type IncludePayloadShape,
-} from '@dbsp/types';
+import type { IncludePayloadShape } from '@dbsp/types';
+import { convertDeclaredNumericReadValue } from '@dbsp/types/internal';
 
 function record(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -13,7 +11,7 @@ function readColumn(
 ): unknown {
 	const handling = column.readHandling;
 	return handling
-		? convertBigintJsReadValue(value, handling.js, {
+		? convertDeclaredNumericReadValue(value, handling, {
 				table: handling.table,
 				column: handling.column,
 				outputKey: column.publicKey,

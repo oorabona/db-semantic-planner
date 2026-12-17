@@ -140,19 +140,27 @@ describe('bigint js column metadata provenance', () => {
 		expect(compiled.columnMetadata?.get('sequence')).toEqual({
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 		expect(compiled.columnMetadata?.get('safeSequence')).toEqual({
 			table: 'events',
 			column: 'safeSequence',
+			readFamily: 'bigint',
 			js: 'number',
 		});
 		expect(compiled.columnMetadata?.get('stringSequence')).toEqual({
 			table: 'events',
 			column: 'stringSequence',
+			readFamily: 'bigint',
 			js: 'string',
 		});
-		expect(compiled.columnMetadata?.has('legacySequence')).toBe(false);
+		expect(compiled.columnMetadata?.get('legacySequence')).toEqual({
+			table: 'events',
+			column: 'legacySequence',
+			js: 'bigint',
+			readFamily: 'bigint',
+		});
 	});
 
 	it('tracks explicit and aliased plain columns only', () => {
@@ -187,11 +195,13 @@ describe('bigint js column metadata provenance', () => {
 		expect(compiled.columnMetadata?.get('seq')).toEqual({
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 		expect(compiled.columnMetadata?.get('safeSequence')).toEqual({
 			table: 'events',
 			column: 'safeSequence',
+			readFamily: 'bigint',
 			js: 'number',
 		});
 		expect(compiled.columnMetadata?.has('total')).toBe(false);
@@ -215,6 +225,7 @@ describe('bigint js column metadata provenance', () => {
 		expect(compiled.columnMetadata?.get('event.sequence')).toEqual({
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 	});
@@ -263,6 +274,7 @@ describe('bigint js column metadata provenance', () => {
 		expect(compiled.columnMetadata?.get('metricId')).toEqual({
 			table: 'metrics',
 			column: 'id',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 	});
@@ -292,11 +304,13 @@ describe('bigint js column metadata provenance', () => {
 		expect(returning.columnMetadata?.get('seq')).toEqual({
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 		expect(returningStar.columnMetadata?.get('safeSequence')).toEqual({
 			table: 'events',
 			column: 'safeSequence',
+			readFamily: 'bigint',
 			js: 'number',
 		});
 	});
@@ -379,6 +393,7 @@ describe('bigint js column metadata provenance', () => {
 		expect(compiled.columnMetadata?.get('sequence')).toEqual({
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 	});
@@ -411,6 +426,7 @@ describe('bigint js column metadata provenance', () => {
 		expect(compiled.columnMetadata?.get('sequence')).toEqual({
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 	});
@@ -452,6 +468,7 @@ describe('bigint js column metadata provenance', () => {
 		expect(compiled.columnMetadata?.get('seq')).toEqual({
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 		expect(compiled.columnMetadata?.has('sequence') ?? false).toBe(false);
@@ -664,7 +681,15 @@ describe('bigint js column metadata provenance', () => {
 			'WITH RECURSIVE event_chain AS (SELECT events.sequence FROM events UNION ALL SELECT event_chain.sequence FROM event_chain) SELECT event_chain.sequence FROM event_chain',
 		);
 		expect([...(compiled.columnMetadata ?? [])]).toEqual([
-			['sequence', { table: 'events', column: 'sequence', js: 'bigint' }],
+			[
+				'sequence',
+				{
+					table: 'events',
+					column: 'sequence',
+					readFamily: 'bigint',
+					js: 'bigint',
+				},
+			],
 		]);
 	});
 
@@ -716,7 +741,15 @@ describe('bigint js column metadata provenance', () => {
 			'WITH RECURSIVE event_chain AS (SELECT events.sequence FROM events UNION SELECT event_chain.sequence FROM event_chain) SELECT event_chain.sequence AS seq FROM event_chain',
 		);
 		expect([...(compiled.columnMetadata ?? [])]).toEqual([
-			['seq', { table: 'events', column: 'sequence', js: 'bigint' }],
+			[
+				'seq',
+				{
+					table: 'events',
+					column: 'sequence',
+					readFamily: 'bigint',
+					js: 'bigint',
+				},
+			],
 		]);
 	});
 
@@ -782,6 +815,7 @@ describe('bigint js column metadata provenance', () => {
 		expect(compiled.columnMetadata?.get('sequence')).toEqual({
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 	});
@@ -819,6 +853,7 @@ describe('bigint js column metadata provenance', () => {
 		expect(compiled.columnMetadata?.get('sequence')).toEqual({
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 		expect(compiled.columnMetadata?.has('depth') ?? false).toBe(false);
@@ -846,6 +881,7 @@ e | select sequence`);
 		expect(compiled.columnMetadata?.get('sequence')).toEqual({
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 	});
@@ -859,6 +895,7 @@ e | select sequence as seq`);
 		expect(compiled.columnMetadata?.get('seq')).toEqual({
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 		expect(compiled.columnMetadata?.has('sequence') ?? false).toBe(false);
@@ -889,6 +926,7 @@ e | select sequence as seq`);
 		expect(compiled.columnMetadata?.get('sequence')).toEqual({
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 	});
@@ -904,6 +942,7 @@ with projected as (e | select sequence) projected | select sequence`);
 		expect(compiled.columnMetadata?.get('sequence')).toEqual({
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 	});
@@ -917,6 +956,7 @@ with ignored as (events | select id) e | select sequence`);
 		expect(compiled.columnMetadata?.get('sequence')).toEqual({
 			table: 'events',
 			column: 'sequence',
+			readFamily: 'bigint',
 			js: 'bigint',
 		});
 	});
@@ -927,7 +967,17 @@ with ignored as (events | select id) e | select sequence`);
 			| bind e
 e | select legacySequence`);
 
-		expect(compiled.columnMetadata?.size).toBe(0);
+		expect([...(compiled.columnMetadata ?? [])]).toEqual([
+			[
+				'legacySequence',
+				{
+					table: 'events',
+					column: 'legacySequence',
+					js: 'bigint',
+					readFamily: 'bigint',
+				},
+			],
+		]);
 	});
 
 	it('keeps expression finals over NQL bindings metadata-free', () => {
@@ -962,15 +1012,23 @@ e | select sequence + 1 as nextSequence`);
 		);
 
 		expect([...(compiled.columnMetadata ?? [])]).toEqual([
-			['sequence', { table: 'events', column: 'sequence', js: 'bigint' }],
+			[
+				'sequence',
+				{
+					table: 'events',
+					column: 'sequence',
+					readFamily: 'bigint',
+					js: 'bigint',
+				},
+			],
 		]);
 	});
 
 	it.each([
-		['another js read type', 'safeSequence'],
-		['no js read type', 'legacySequence'],
+		['drops', 'safeSequence'],
+		['retains', 'legacySequence'],
 	])(
-		'abstains through a set operation when a branch has %s (#352)',
+		'%s the common bigint read conversion through a set operation (#352)',
 		(_label, column) => {
 			const adapter = createPgCompileOnlyAdapter();
 
@@ -996,7 +1054,16 @@ e | select sequence + 1 as nextSequence`);
 			expect(compiled.sql).toBe(
 				`SELECT events.sequence FROM events UNION SELECT events."${column}" FROM events`,
 			);
-			expect(compiled.columnMetadata?.size ?? 0).toBe(0);
+			if (column === 'legacySequence') {
+				expect(compiled.columnMetadata?.get('sequence')).toEqual({
+					table: 'events',
+					column: 'sequence',
+					js: 'bigint',
+					readFamily: 'bigint',
+				});
+			} else {
+				expect(compiled.columnMetadata?.size ?? 0).toBe(0);
+			}
 		},
 	);
 
@@ -1004,7 +1071,12 @@ e | select sequence + 1 as nextSequence`);
 		const { compiled } =
 			compileNqlToPg(`events | select sequence, legacySequence | bind e
 events | select sequence, legacySequence | union (e | select legacySequence * 2 as a, sequence)`);
-		expect(compiled.columnMetadata?.size).toBe(0);
+		expect(compiled.columnMetadata?.get('legacySequence')).toEqual({
+			table: 'events',
+			column: 'legacySequence',
+			js: 'bigint',
+			readFamily: 'bigint',
+		});
 	});
 
 	it('pairs branch outputs by position, not by key (#352)', () => {
@@ -1041,7 +1113,24 @@ events | select sequence, legacySequence | union (e | select legacySequence * 2 
 			...(union(['sequence', 'legacySequence'], ['sequence', 'legacySequence'])
 				.columnMetadata ?? []),
 		]).toEqual([
-			['sequence', { table: 'events', column: 'sequence', js: 'bigint' }],
+			[
+				'sequence',
+				{
+					table: 'events',
+					column: 'sequence',
+					readFamily: 'bigint',
+					js: 'bigint',
+				},
+			],
+			[
+				'legacySequence',
+				{
+					table: 'events',
+					column: 'legacySequence',
+					js: 'bigint',
+					readFamily: 'bigint',
+				},
+			],
 		]);
 	});
 
@@ -1098,15 +1187,39 @@ events | select sequence, legacySequence | union (e | select legacySequence * 2 
 					? [
 							[
 								'sequence',
-								{ table: 'events', column: 'sequence', js: 'bigint' },
+								{
+									table: 'events',
+									column: 'sequence',
+									readFamily: 'bigint',
+									js: 'bigint',
+								},
 							],
 							[
 								'safeSequence',
-								{ table: 'events', column: 'safeSequence', js: 'number' },
+								{
+									table: 'events',
+									column: 'safeSequence',
+									readFamily: 'bigint',
+									js: 'number',
+								},
 							],
 							[
 								'stringSequence',
-								{ table: 'events', column: 'stringSequence', js: 'string' },
+								{
+									table: 'events',
+									column: 'stringSequence',
+									readFamily: 'bigint',
+									js: 'string',
+								},
+							],
+							[
+								'legacySequence',
+								{
+									table: 'events',
+									column: 'legacySequence',
+									js: 'bigint',
+									readFamily: 'bigint',
+								},
 							],
 						]
 					: [],
@@ -1188,7 +1301,15 @@ events | select sequence, legacySequence | union (e | select legacySequence * 2 
 			...(adapter.compile(bundle, { model: testSchema.model }).columnMetadata ??
 				[]),
 		]).toEqual([
-			['sequence', { table: 'events', column: 'sequence', js: 'bigint' }],
+			[
+				'sequence',
+				{
+					table: 'events',
+					column: 'sequence',
+					readFamily: 'bigint',
+					js: 'bigint',
+				},
+			],
 		]);
 	});
 
@@ -1208,6 +1329,7 @@ events | select sequence, legacySequence | union (e | select legacySequence * 2 
 									kind: 'modelColumn',
 									table: 'events',
 									column: 'sequence',
+									readFamily: 'bigint',
 									js: 'bigint',
 								},
 								shape: { kind: 'scalar', cardinality: 'one' },
@@ -1240,7 +1362,15 @@ events | select sequence, legacySequence | union (e | select legacySequence * 2 
 			...(adapter.compile(bundle, { model: testSchema.model }).columnMetadata ??
 				[]),
 		]).toEqual([
-			['sequence', { table: 'events', column: 'sequence', js: 'bigint' }],
+			[
+				'sequence',
+				{
+					table: 'events',
+					column: 'sequence',
+					readFamily: 'bigint',
+					js: 'bigint',
+				},
+			],
 		]);
 	});
 });
@@ -1322,7 +1452,10 @@ describe('characterisation: read types through positional merges over local rela
 		},
 	];
 	const TYPED_BODY = 'x AS (SELECT users.id, users.amount AS total FROM users)';
-	const AMOUNT = ['total', { table: 'users', column: 'amount', js: 'bigint' }];
+	const AMOUNT = [
+		'total',
+		{ table: 'users', column: 'amount', readFamily: 'bigint', js: 'bigint' },
+	];
 
 	it("requires an alias before a recursive step reads an anchor's expression", () => {
 		expect(() =>
@@ -1397,7 +1530,15 @@ describe('characterisation: read types through positional merges over local rela
 			'WITH RECURSIVE u AS (SELECT users.* FROM users), walk AS (SELECT u.amount FROM u UNION ALL SELECT walk.amount FROM walk WHERE walk.amount = $1) SELECT walk.amount FROM walk',
 		);
 		expect(metadata(compiled)).toEqual([
-			['amount', { table: 'users', column: 'amount', js: 'bigint' }],
+			[
+				'amount',
+				{
+					table: 'users',
+					column: 'amount',
+					readFamily: 'bigint',
+					js: 'bigint',
+				},
+			],
 		]);
 	});
 
@@ -1433,8 +1574,24 @@ describe('characterisation: read types through positional merges over local rela
 			db.model,
 		);
 		expect(metadata(compiled)).toEqual([
-			[first, { table: 'users', column: 'observedAt', js: 'bigint' }],
-			[second, { table: 'users', column: 'amount', js: 'bigint' }],
+			[
+				first,
+				{
+					table: 'users',
+					column: 'observedAt',
+					readFamily: 'bigint',
+					js: 'bigint',
+				},
+			],
+			[
+				second,
+				{
+					table: 'users',
+					column: 'amount',
+					readFamily: 'bigint',
+					js: 'bigint',
+				},
+			],
 		]);
 		expect([...(compiled.outputKeyMap ?? [])]).toEqual([
 			[first, first],
@@ -1515,7 +1672,15 @@ describe('characterisation: read types through positional merges over local rela
 		if (!result.success || !result.ast)
 			throw new Error(result.errors[0]?.message);
 		expect(metadata(adapter.compile(result.ast, { model: db.model }))).toEqual([
-			['seen', { table: 'posts', column: 'amount', js: 'bigint' }],
+			[
+				'seen',
+				{
+					table: 'posts',
+					column: 'amount',
+					readFamily: 'bigint',
+					js: 'bigint',
+				},
+			],
 		]);
 	});
 

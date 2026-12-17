@@ -717,6 +717,17 @@ describe('orm-instance coverage', () => {
 			expect(result).toEqual([{ n: '42' }]);
 		});
 
+		it('keeps a custom parser value for raw bigint string reads', async () => {
+			const adapter = createMockAdapter();
+			adapter.executeRaw = vi.fn().mockResolvedValue([{ n: 42 }]);
+			const orm = createOrmInstance(model, false, {}, adapter);
+			await expect(
+				orm.raw('SELECT 42::bigint AS n', [], {
+					bigintReads: { n: 'string' },
+				}),
+			).resolves.toStrictEqual([{ n: 42 }]);
+		});
+
 		it('should leave raw rows unchanged when read options are omitted or empty', async () => {
 			const adapter = createMockAdapter();
 			const rows = [{ n: '42' }];

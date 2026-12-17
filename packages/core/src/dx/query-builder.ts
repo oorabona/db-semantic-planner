@@ -663,7 +663,12 @@ export class QueryBuilderImpl<TResult = unknown>
 	}
 
 	where(
-		condition: WhereIntent | PredicateRef | WhereFilter<TResult>,
+		condition:
+			| WhereIntent
+			| PredicateRef
+			| WhereFilter<
+					[TResult] extends [never] ? Record<string, unknown> : TResult
+			  >,
 	): QueryBuilder<TResult> {
 		const builder = this.clone();
 		builder.whereIntents.push(readCondition(condition));

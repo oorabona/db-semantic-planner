@@ -173,9 +173,9 @@ export type ExpressionLeftOperand = Exclude<
 >;
 
 type ComparisonFilter = {
-	<T extends string, C extends string, V>(
-		field: ColumnRef<T, C, V>,
-		value: V | ValueExpression,
+	<T extends string, C extends string, V, TSql>(
+		field: ColumnRef<T, C, V, TSql>,
+		value: V | (unknown extends TSql ? never : TSql) | ValueExpression,
 	): WhereComparisonIntent;
 	(field: string, value: unknown): WhereComparisonIntent;
 	(field: ExpressionLeftOperand, value: unknown): WhereExpressionIntent;
@@ -289,7 +289,7 @@ export const isDistinctFrom: ComparisonFilter = createComparisonFilter(
  * @example like(users.name, '%John%') → type-safe with ColumnRef (DX-040)
  */
 export function like<T extends string, C extends string>(
-	field: ColumnRef<T, C, string>,
+	field: ColumnRef<T, C, string, string>,
 	pattern: string,
 	options?: boolean | { caseInsensitive?: boolean; escape?: string },
 ): WhereLikeIntent;
@@ -332,9 +332,9 @@ export function like(
  * @example inArray('status', ['active', 'pending']) → status IN ('active', 'pending')
  * @example inArray(users.role, ['admin', 'moderator']) → type-safe (DX-040)
  */
-export function inArray<T extends string, C extends string, V>(
-	field: ColumnRef<T, C, V>,
-	values: readonly V[],
+export function inArray<T extends string, C extends string, V, TSql>(
+	field: ColumnRef<T, C, V, TSql>,
+	values: readonly (V | (unknown extends TSql ? never : TSql))[],
 ): WhereInIntent;
 export function inArray(
 	field: string,

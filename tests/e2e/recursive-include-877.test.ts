@@ -204,7 +204,7 @@ describe('#877 correlated recursive includes', () => {
 				departmentId: 1,
 				managerId: null,
 				hireDate: '2020-01-15',
-				salary: 250000,
+				salary: '250000.00',
 			},
 			{
 				id: 2,
@@ -214,7 +214,7 @@ describe('#877 correlated recursive includes', () => {
 				departmentId: 1,
 				managerId: 1,
 				hireDate: '2020-03-01',
-				salary: 200000,
+				salary: '200000.00',
 			},
 			{
 				id: 3,
@@ -224,7 +224,7 @@ describe('#877 correlated recursive includes', () => {
 				departmentId: 2,
 				managerId: 1,
 				hireDate: '2020-06-15',
-				salary: 190000,
+				salary: '190000.00',
 			},
 			{
 				id: 4,
@@ -234,7 +234,7 @@ describe('#877 correlated recursive includes', () => {
 				departmentId: 1,
 				managerId: 2,
 				hireDate: '2021-01-10',
-				salary: 170000,
+				salary: '170000.00',
 			},
 			{
 				id: 5,
@@ -244,7 +244,7 @@ describe('#877 correlated recursive includes', () => {
 				departmentId: 2,
 				managerId: 3,
 				hireDate: '2021-04-20',
-				salary: 160000,
+				salary: '160000.00',
 			},
 		];
 		const ancestor = (index: number, depth: number) => ({

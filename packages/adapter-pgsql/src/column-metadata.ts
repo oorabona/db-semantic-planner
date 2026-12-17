@@ -1,6 +1,7 @@
 import type {
 	ColumnIR,
 	ColumnJsReadType,
+	ColumnReadFamily,
 	ModelIR,
 	SelectIntent,
 	TableIR,
@@ -11,6 +12,7 @@ import {
 	declaredColumnName,
 	declaredTableName,
 } from './declared-name-resolver.js';
+import { declaredNumericReadPolicy } from './read-policy.js';
 import {
 	fixedResultSlots,
 	type ResultProjection,
@@ -31,6 +33,7 @@ export type ColumnMetadataProjection =
 			readonly table: string;
 			readonly column: string;
 			readonly js?: ColumnJsReadType;
+			readonly readFamily?: ColumnReadFamily;
 	  }
 	| {
 			readonly kind: 'expression';
@@ -320,14 +323,13 @@ function projectionForSource(
 	source: ProjectionSource,
 	logicalKey = source.column.name,
 ): ColumnMetadataProjection {
-	const js: ColumnJsReadType | undefined =
-		source.column.type === 'bigint' ? source.column.js : undefined;
+	const policy = declaredNumericReadPolicy(source.column);
 	return {
 		kind: 'modelColumn',
 		logicalKey,
 		table: source.table,
 		column: source.column.name,
-		...(js !== undefined ? { js } : {}),
+		...(policy ?? {}),
 	};
 }
 
@@ -452,13 +454,14 @@ function slotForColumn(
 	source?: ProjectionSource,
 ): ResultSlot & { name: string } {
 	const column = source?.column;
+	const policy = column && declaredNumericReadPolicy(column);
 	return {
 		name,
 		key,
 		...(source &&
-			column?.type === 'bigint' &&
-			column.js !== undefined && {
-				conversion: { table: source.table, column: column.name, js: column.js },
+			column &&
+			policy && {
+				conversion: { table: source.table, column: column.name, ...policy },
 			}),
 	};
 }
