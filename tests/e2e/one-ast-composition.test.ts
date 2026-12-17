@@ -1438,7 +1438,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					);
 					expect(compiled.parameters).toStrictEqual([['fallback', null]]);
 					expect(compiled.sql).toBe(
-						"WITH RECURSIVE merged AS (SELECT review_left.id, review_left.tags FROM review_left UNION ALL SELECT review_right.id, review_right.tags FROM review_right) SELECT merged.id, CASE WHEN COALESCE(merged.tags, $1) IS NULL OR CASE WHEN NOT (($1)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('coalesce: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN COALESCE(merged.tags, $1) ELSE NULL END AS v FROM merged ORDER BY merged.id ASC",
+						"WITH RECURSIVE merged AS (SELECT review_left.id, review_left.tags FROM review_left UNION ALL SELECT review_right.id, review_right.tags FROM review_right) SELECT merged.id, (SELECT __dbsp_array_result.value FROM (SELECT COALESCE(merged.tags, $1) AS value) AS __dbsp_array_result WHERE CASE WHEN NOT (($1)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('coalesce: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($1)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END) AS v FROM merged ORDER BY merged.id ASC",
 					);
 					expect(await adapter.execute(compiled)).toStrictEqual([
 						{ id: 1, v: ['blue', null] },
