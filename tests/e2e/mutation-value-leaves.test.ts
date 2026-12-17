@@ -191,6 +191,10 @@ describe('array transport identity and bound cells', () => {
 				{ v: '{blue,fallback,"NULL"}' },
 			]);
 			await p08RefusesNull(client, () => read(['fallback', null]), 'array_cat');
+			await client.query('SET LOCAL array_nulls=on');
+			await expect(read(['NULL', null])).resolves.toEqual([
+				{ v: '{blue,"NULL",NULL}' },
+			]);
 		});
 	});
 
@@ -242,6 +246,8 @@ describe('array transport identity and bound cells', () => {
 			await expect(read.all()).resolves.toEqual([
 				{ id: 1, cells: ['blue', 'fallback', null], ratio: -10 },
 			]);
+			await client.query('SET LOCAL array_nulls=off');
+			await p08RefusesNull(client, () => read.all(), 'array_cat');
 		});
 	});
 
@@ -266,14 +272,17 @@ describe('array transport identity and bound cells', () => {
 			schema: p08Model,
 			adapter: createPgCompileOnlyAdapter({ model: p08Model.model }),
 		});
-		const readArray = (orm: Pick<typeof offline, 'select'>) =>
+		const readArray = (
+			orm: Pick<typeof offline, 'select'>,
+			cells: (string | null)[] = ['fallback', null],
+		) =>
 			orm
 				.select('p08_read')
-				.columns([
-					fn('array_cat', exprRef('tags'), param(['fallback', null])).as('v'),
-				]);
-		expect(readArray(offline).dump().meta).toMatchObject({
-			runtimeArrayInputCheck: true,
+				.columns([fn('array_cat', exprRef('tags'), param(cells)).as('v')]);
+		expect(readArray(offline).dump()).toMatchObject({
+			sql: 'SELECT array_cat(tags, $1) AS v FROM p08_read',
+			params: [['fallback', null]],
+			meta: { runtimeArrayInputCheck: true },
 		});
 		await p08Transaction(async (client) => {
 			const orm = await p08ArraySource(client);
@@ -282,6 +291,7 @@ describe('array transport identity and bound cells', () => {
 				.connection;
 			const describe = vi.spyOn(connection, 'describe');
 			const flush = vi.spyOn(connection, 'flush');
+			const bind = vi.spyOn(connection, 'bind');
 			try {
 				const ordinary = orm
 					.select('p08_read')
@@ -294,6 +304,16 @@ describe('array transport identity and bound cells', () => {
 				expect(flush).toHaveBeenCalledTimes(0);
 
 				describe.mockClear();
+				await expect(
+					readArray(orm, ['fallback', 'NULL']).all(),
+				).resolves.toEqual([{ v: ['blue', 'fallback', 'NULL'] }]);
+				expect(describe.mock.calls.map(([message]) => message.type)).toEqual([
+					'P',
+				]);
+				expect(flush).toHaveBeenCalledTimes(0);
+
+				describe.mockClear();
+				bind.mockClear();
 				const checked = readArray(orm);
 				expect(checked.dump().meta).toMatchObject({
 					runtimeArrayInputCheck: true,
@@ -307,9 +327,14 @@ describe('array transport identity and bound cells', () => {
 					'P',
 				]);
 				expect(flush).toHaveBeenCalledTimes(1);
+				expect(bind.mock.calls.map(([request]) => request?.values)).toEqual([
+					[],
+					[['fallback', null]],
+				]);
 			} finally {
 				describe.mockRestore();
 				flush.mockRestore();
+				bind.mockRestore();
 			}
 		});
 	});
@@ -326,14 +351,25 @@ describe('array transport identity and bound cells', () => {
 					'CREATE TEMP TABLE p08_read (id int4, tags text[]) ON COMMIT DROP',
 				);
 				await tx.raw("INSERT INTO p08_read VALUES (1, ARRAY['blue'])");
-				const read = tx
-					.select('p08_read')
-					.columns([
-						fn('array_cat', exprRef('tags'), param(['fallback', null])).as('v'),
-					]);
-				const rows: unknown[] = [];
-				for await (const row of read.stream({ chunkSize: 1 })) rows.push(row);
-				expect(rows).toEqual([{ v: ['blue', 'fallback', null] }]);
+				const read = async (database: Pick<typeof tx, 'select'>) => {
+					const rows: unknown[] = [];
+					const query = database
+						.select('p08_read')
+						.columns([
+							fn('array_cat', exprRef('tags'), param(['fallback', null])).as(
+								'v',
+							),
+						]);
+					for await (const row of query.stream({ chunkSize: 1 }))
+						rows.push(row);
+					return rows;
+				};
+				expect(await read(tx)).toEqual([{ v: ['blue', 'fallback', null] }]);
+				await tx.raw('SET LOCAL array_nulls=off');
+				await expect(tx.transaction(read)).rejects.toMatchObject({
+					code: '22P02',
+					message: expect.stringContaining('array_cat: SQL NULL'),
+				});
 				expect(await tx.select('p08_read').columns(['id']).all()).toEqual([
 					{ id: 1 },
 				]);
@@ -341,12 +377,57 @@ describe('array transport identity and bound cells', () => {
 		);
 	});
 
+	it('keeps type discovery and the one business Bind inside one implicit transaction', async () => {
+		const pool = new Pool({ ...(await getTestPool()).options, max: 1 });
+		const client = await pool.connect();
+		const connection = (client as PoolClient & { connection: Connection })
+			.connection;
+		const bind = vi.spyOn(connection, 'bind');
+		const flush = vi.spyOn(connection, 'flush');
+		const execute = vi.spyOn(connection, 'execute');
+		const sync = vi.spyOn(connection, 'sync');
+		client.release();
+		try {
+			const orm = createOrm({
+				schema: p08Model,
+				adapter: createPgAdapter(pool),
+			});
+			const read = orm.selectExpression(
+				fn(
+					'array_cat',
+					cast(literal('{blue}'), 'text[]'),
+					param(['fallback', null]),
+				).as('v'),
+			);
+			expect(await read.execute()).toEqual([{ v: ['blue', 'fallback', null] }]);
+			expect(bind.mock.calls.map(([request]) => request?.values)).toEqual([
+				[],
+				[['fallback', null]],
+			]);
+			expect(execute).toHaveBeenCalledTimes(2);
+			expect(flush).toHaveBeenCalledTimes(1);
+			expect(sync).toHaveBeenCalledTimes(1);
+			expect(flush.mock.invocationCallOrder[0]).toBeLessThan(
+				bind.mock.invocationCallOrder[1]!,
+			);
+			expect(execute.mock.invocationCallOrder[1]).toBeLessThan(
+				sync.mock.invocationCallOrder[0]!,
+			);
+		} finally {
+			sync.mockRestore();
+			execute.mockRestore();
+			flush.mockRestore();
+			bind.mockRestore();
+			await pool.end();
+		}
+	});
+
 	it('keeps application equality when PostgreSQL supplies a key type without an equality operator', async () => {
 		await p08Transaction(async (client) => {
 			await client.query(`
 				CREATE SCHEMA p08_xml_input;
 				CREATE FUNCTION p08_xml_input.xml_eq(pg_catalog.xml, pg_catalog.xml) RETURNS boolean
-					LANGUAGE sql AS 'SELECT $1::pg_catalog.text OPERATOR(pg_catalog.=) $2::pg_catalog.text';
+					LANGUAGE sql AS 'SELECT pg_catalog.lower($1::pg_catalog.text) OPERATOR(pg_catalog.=) pg_catalog.lower($2::pg_catalog.text)';
 				CREATE OPERATOR p08_xml_input.= (LEFTARG=pg_catalog.xml, RIGHTARG=pg_catalog.xml, FUNCTION=p08_xml_input.xml_eq);
 				CREATE TEMP TABLE p08_xml_records (k pg_catalog.xml, note text);
 				INSERT INTO p08_xml_records VALUES ('<a/>','original'),('<b/>','original');
@@ -360,32 +441,70 @@ describe('array transport identity and bound cells', () => {
 				}),
 				adapter: createPgAdapter(client, { borrowedClient: true }),
 			});
-			for (const [note, duplicateMatchCheck] of [
-				['updated', false],
-				['checked', true],
-			] as const) {
-				await orm
-					.update('p08_xml_records')
-					.batchSet(
-						'k',
-						[
-							{ k: '<a/>', note },
-							{ k: '<c/>', note: 'unmatched' },
-						],
-						{ duplicateMatchCheck },
+			const rows = async () =>
+				(
+					await client.query(
+						'SELECT k::text, note FROM p08_xml_records ORDER BY k::text',
 					)
-					.execute();
-				expect(
-					(
-						await client.query(
-							'SELECT k::text, note FROM p08_xml_records ORDER BY k::text',
-						)
-					).rows,
-				).toEqual([
+				).rows;
+			const prefix =
+				'UPDATE p08_xml_records SET note = t.note FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.xml[])) AS k, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS note) AS t WHERE p08_xml_records.k = t.k';
+			const checked =
+				"RETURNING COALESCE(t.k, p08_xml_records.k) AS dbsp_k0) SELECT FROM dbsp_batch WHERE (SELECT CAST(('batchSet on p08_xml_records: ' OPERATOR(pg_catalog.||) pg_catalog.count(*)) OPERATOR(pg_catalog.||) ' updated rows match more than one batch row' AS pg_catalog.int4) FROM (SELECT 1 FROM (SELECT dbsp_k0, pg_catalog.row_number() OVER () AS dbsp_rn FROM dbsp_batch) AS r JOIN (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.xml[])) AS k) AS s ON r.dbsp_k0 = s.k GROUP BY r.dbsp_rn HAVING pg_catalog.count(*) OPERATOR(pg_catalog.>) 1) AS d HAVING pg_catalog.count(*) OPERATOR(pg_catalog.>) 0) IS NULL";
+			for (const [note, duplicateMatchCheck, sql] of [
+				['updated', false, prefix],
+				['checked', true, `WITH dbsp_batch AS (${prefix} ${checked}`],
+			] as const) {
+				const write = orm.update('p08_xml_records').batchSet(
+					'k',
+					[
+						{ k: '<A/>', note },
+						{ k: '<C/>', note: 'unmatched' },
+					],
+					{ duplicateMatchCheck },
+				);
+				expect([write.dump().sql, write.dump().parameters]).toEqual([
+					sql,
+					[
+						['<A/>', '<C/>'],
+						[note, 'unmatched'],
+					],
+				]);
+				await write.execute();
+				expect(await rows()).toEqual([
 					{ k: '<a/>', note },
 					{ k: '<b/>', note: 'original' },
 				]);
 			}
+			await client.query('SAVEPOINT p08_xml_duplicate');
+			try {
+				await expect(
+					orm
+						.update('p08_xml_records')
+						.batchSet(
+							'k',
+							[
+								{ k: '<A/>', note: 'first' },
+								{ k: '<a/>', note: 'second' },
+							],
+							{ duplicateMatchCheck: true },
+						)
+						.execute(),
+				).rejects.toMatchObject({
+					code: '22P02',
+					message: expect.stringContaining(
+						'updated rows match more than one batch row',
+					),
+				});
+			} finally {
+				await client.query(
+					'ROLLBACK TO p08_xml_duplicate; RELEASE p08_xml_duplicate',
+				);
+			}
+			expect(await rows()).toEqual([
+				{ k: '<a/>', note: 'checked' },
+				{ k: '<b/>', note: 'original' },
+			]);
 		});
 	});
 
@@ -578,9 +697,7 @@ describe('array transport identity and bound cells', () => {
 					() => read(['fallback', null]).all(),
 					'array_cat',
 				);
-				const parsed = parse.mock.calls.find(([message]) =>
-					message.text.includes('dbsp_array_error'),
-				)?.[0];
+				const parsed = parse.mock.lastCall?.[0];
 				expect(parsed?.types).toEqual([1009]);
 				checkedSql = parsed!.text;
 			} finally {
@@ -866,6 +983,45 @@ describe('array transport identity and bound cells', () => {
 				(await client.query('SELECT last_value::int4 FROM p08_scope_counts'))
 					.rows,
 			).toEqual([{ last_value: 2 }]);
+
+			await client.query('SET LOCAL array_nulls=off');
+			const aggregated = orm.select('p08_read').columns([
+				caseWhen(
+					fn('count', literal(1)).eq(literal(3)),
+					fn(
+						'count',
+						fn('array_cat', exprRef('tags'), param(['fallback', null])),
+					),
+				)
+					.else(literal(0))
+					.as('v'),
+			]);
+			await p08RefusesNull(client, () => aggregated.all(), 'array_cat');
+		});
+	});
+
+	it('checks each native array bind when several sites share a statement', async () => {
+		await p08Transaction(async (client) => {
+			const orm = await p08ArraySource(client);
+			const read = (choice: number) =>
+				orm.select('p08_read').columns([
+					caseWhen(
+						eq('id', choice),
+						fn('array_cat', exprRef('tags'), param(['first', null])),
+					)
+						.else(fn('array_cat', exprRef('tags'), param(['second', null])))
+						.as('v'),
+				]);
+			await client.query('SET LOCAL array_nulls=on');
+			await expect(read(1).all()).resolves.toEqual([
+				{ v: ['blue', 'first', null] },
+			]);
+			await expect(read(2).all()).resolves.toEqual([
+				{ v: ['blue', 'second', null] },
+			]);
+			await client.query('SET LOCAL array_nulls=off');
+			await p08RefusesNull(client, () => read(1).all(), 'array_cat');
+			await p08RefusesNull(client, () => read(2).all(), 'array_cat');
 		});
 	});
 });
