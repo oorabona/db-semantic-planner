@@ -2331,19 +2331,27 @@ export default { ...schema({}), model: new ModelIRImpl(
 			]);
 		}
 		for (const diff of await compare(declaration(['hstore']))) {
-			expect(diff).toMatchObject({
-				hasDestructive: false,
-				changes: [
-					{
-						kind: 'create_extension',
-						destructive: false,
-						meta: { extension: 'hstore' },
-					},
-				],
-			});
+			expect(diff.changes).toEqual([
+				{
+					kind: 'create_extension',
+					table: '',
+					destructive: false,
+					details: 'Create extension "hstore"',
+					meta: { extension: 'hstore' },
+				},
+			]);
+			expect(diff.hasDestructive).toBe(false);
 			expect(generatePhysicalMigrationSQL(diff)).toEqual([
 				'CREATE EXTENSION IF NOT EXISTS "hstore";',
 			]);
+		}
+		for (const diff of await compare(declaration(['hstore']), {
+			ignoreUnmanagedExtensions: false,
+			dialectCapabilities: { supportsDDLExtensions: false },
+		})) {
+			expect(diff.changes).toEqual([]);
+			expect(diff.hasDestructive).toBe(false);
+			expect(generatePhysicalMigrationSQL(diff)).toEqual([]);
 		}
 
 		const directory = await mkdtemp(join(process.cwd(), '.dbsp-p16-verify-'));
