@@ -1031,10 +1031,9 @@ describe('default filters under a CTE scope select the filtered rows (#1153)', (
 			// The neutral hooks ran around the read.
 			expect(calls).toEqual(['before', 'after']);
 			expect(rows).toEqual(byId(await read(await scopedOrm())));
-			// The adapter's rows, include transport fields kept, as without hooks.
 			expect(rows).toEqual([
-				{ id: 1, 'group.id': 1, 'group.ownerId': 1, __dbsp_presence_group: 1 },
-				{ id: 2, 'group.id': 2, 'group.ownerId': 2, __dbsp_presence_group: 2 },
+				{ id: 1, group: { id: 1, ownerId: 1 } },
+				{ id: 2, group: { id: 2, ownerId: 2 } },
 			]);
 		});
 	});
