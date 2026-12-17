@@ -1880,7 +1880,6 @@ function validateColumnJsReadType(
 	const storageName = dbType
 		?.trim()
 		.replace(/\s+/g, ' ')
-		.replace(/\s*\.\s*/g, '.')
 		.replace(/"([a-z][a-z0-9_]*)"/g, (quoted, name: string) =>
 			quotedNativeNames.has(name) ? name : quoted,
 		);

@@ -142,27 +142,16 @@ type CollapseDbTypeSpaces<S extends string> =
 		? CollapseDbTypeSpaces<`${Left} ${Right}`>
 		: S;
 
-type CollapseDbTypeDots<S extends string> =
-	S extends `${infer Left} . ${infer Right}`
-		? CollapseDbTypeDots<`${Left}.${Right}`>
-		: S extends `${infer Left} .${infer Right}`
-			? CollapseDbTypeDots<`${Left}.${Right}`>
-			: S extends `${infer Left}. ${infer Right}`
-				? CollapseDbTypeDots<`${Left}.${Right}`>
-				: S;
-
 type BuiltinDbTypeBase<S extends string> =
 	Lowercase<
-		TrimDbType<CollapseDbTypeDots<CollapseDbTypeSpaces<UnquoteDbType<S>>>>
+		TrimDbType<CollapseDbTypeSpaces<UnquoteDbType<S>>>
 	> extends `pg_catalog.${infer Name}`
 		? BuiltinDbTypeBase<Name>
 		: Lowercase<
-					TrimDbType<CollapseDbTypeDots<CollapseDbTypeSpaces<UnquoteDbType<S>>>>
+					TrimDbType<CollapseDbTypeSpaces<UnquoteDbType<S>>>
 				> extends `${infer Name}(${string})`
 			? TrimDbType<Name>
-			: Lowercase<
-					TrimDbType<CollapseDbTypeDots<CollapseDbTypeSpaces<UnquoteDbType<S>>>>
-				>;
+			: Lowercase<TrimDbType<CollapseDbTypeSpaces<UnquoteDbType<S>>>>;
 
 /** A domain or widened storage spelling does not establish a driver read type. */
 export type DecimalStorageReadType<D extends string> = string extends D

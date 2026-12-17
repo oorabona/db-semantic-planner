@@ -102,10 +102,6 @@ describe('bigint js schema validation', () => {
 					type: 'decimal',
 					dbType: '"pg_catalog"."numeric"(12,4)',
 				},
-				spacedNumeric: {
-					type: 'decimal',
-					dbType: 'pg_catalog . numeric(12,4)',
-				},
 				spacedFloat: { type: 'decimal', dbType: 'double  precision' },
 				optionalStorage,
 				widened: { type: 'decimal', dbType: physicalType },
@@ -122,7 +118,6 @@ describe('bigint js schema validation', () => {
 		expectTypeOf<Row['qualifiedFloat']>().toEqualTypeOf<number>();
 		expectTypeOf<Row['domain']>().toEqualTypeOf<string | number>();
 		expectTypeOf<Row['quotedNumeric']>().toEqualTypeOf<string>();
-		expectTypeOf<Row['spacedNumeric']>().toEqualTypeOf<string>();
 		expectTypeOf<Row['spacedFloat']>().toEqualTypeOf<number>();
 		expectTypeOf<Row['optionalStorage']>().toEqualTypeOf<string | number>();
 		expectTypeOf<Row['widened']>().toEqualTypeOf<string | number>();
@@ -146,9 +141,6 @@ describe('bigint js schema validation', () => {
 		>();
 		expectTypeOf<
 			typeof definition.tables.amounts.quotedNumeric._type
-		>().toEqualTypeOf<string>();
-		expectTypeOf<
-			typeof definition.tables.amounts.spacedNumeric._type
 		>().toEqualTypeOf<string>();
 		expectTypeOf<
 			typeof definition.tables.amounts.spacedFloat._type
@@ -243,17 +235,6 @@ describe('bigint js schema validation', () => {
 				}),
 			).toThrow(/scalar exact storage/);
 		}
-		expect(() =>
-			schema({
-				amounts: {
-					amount: {
-						type: 'decimal',
-						dbType: 'pg_catalog . numeric(12,4)',
-						js: 'number',
-					},
-				},
-			}),
-		).not.toThrow();
 		expect(() =>
 			schema({
 				amounts: {
