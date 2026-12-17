@@ -7,6 +7,8 @@ import { REF_BRAND } from '@dbsp/types';
  */
 
 import { beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
+import { inArray } from './filters.js';
+import { avg, sum } from './functions.js';
 import { resetLogger } from './logger.js';
 import { createOrm } from './orm.js';
 import type { InferDB, InferredRangeValue, JsonValue } from './schema.js';
@@ -17,6 +19,7 @@ import {
 	schema,
 	schemaToModelIR,
 } from './schema.js';
+import type { ColumnRef } from './table-ref.js';
 import { stringMutationOrm } from './test-compat/issue-441.js';
 import { createMockAdapter } from './test-utils.js';
 
@@ -81,10 +84,14 @@ describe('bigint js schema validation', () => {
 		const definition = schema({
 			amounts: {
 				id: 'integer',
+				status: 'text',
 				exact: 'decimal',
 				explicitText: { type: 'decimal', js: 'string' },
 				explicitNumber: { type: 'decimal', js: 'number' },
 				floating: { type: 'decimal', dbType: 'real' },
+				upperReal: { type: 'decimal', dbType: 'REAL' },
+				qualifiedFloat: { type: 'decimal', dbType: 'pg_catalog.float8' },
+				domain: { type: 'decimal', dbType: 'p11_probe_numeric_domain' },
 				widened: { type: 'decimal', dbType: physicalType },
 			},
 		});
@@ -93,6 +100,9 @@ describe('bigint js schema validation', () => {
 		expectTypeOf<Row['explicitText']>().toEqualTypeOf<string>();
 		expectTypeOf<Row['explicitNumber']>().toEqualTypeOf<number>();
 		expectTypeOf<Row['floating']>().toEqualTypeOf<number>();
+		expectTypeOf<Row['upperReal']>().toEqualTypeOf<number>();
+		expectTypeOf<Row['qualifiedFloat']>().toEqualTypeOf<number>();
+		expectTypeOf<Row['domain']>().toEqualTypeOf<string | number>();
 		expectTypeOf<Row['widened']>().toEqualTypeOf<string | number>();
 		expectTypeOf<
 			typeof definition.tables.amounts.exact._type
@@ -103,13 +113,43 @@ describe('bigint js schema validation', () => {
 		expectTypeOf<
 			typeof definition.tables.amounts.widened._type
 		>().toEqualTypeOf<string | number>();
+		expectTypeOf<
+			typeof definition.tables.amounts.upperReal._type
+		>().toEqualTypeOf<number>();
+		expectTypeOf<
+			typeof definition.tables.amounts.qualifiedFloat._type
+		>().toEqualTypeOf<number>();
+		expectTypeOf<typeof definition.tables.amounts.domain._type>().toEqualTypeOf<
+			string | number
+		>();
+		const orm = createOrm({ schema: definition, adapter: createMockAdapter() });
+		orm.select('amounts').union(orm.select('amounts'));
+		orm.select('amounts').where({ exact: { $gte: 0.125 } });
+		orm.select('amounts').where({ exact: { $in: [0.125] } });
+		orm.from(orm.tables.amounts).where({ exact: { $gte: 0.125 } });
+		inArray(orm.tables.amounts.exact, [0.125]);
+		sum(orm.tables.amounts.exact);
+		const legacyRef = orm.tables.amounts.floating as ColumnRef<
+			'amounts',
+			'floating',
+			number
+		>;
+		sum(legacyRef);
+		avg(legacyRef);
+		// @ts-expect-error An ordinary text field does not accept a numeric value.
+		orm.select('amounts').where({ status: 42 });
 	});
 
 	it('rejects decimal bigint mode and floating-storage read modes (#351)', () => {
 		expect(() =>
 			schema({ amounts: { amount: { type: 'decimal', js: 'bigint' } } }),
 		).toThrow(/decimal read type must be 'number' or 'string'/);
-		for (const dbType of ['real', 'double precision']) {
+		for (const dbType of [
+			'real',
+			'double precision',
+			'REAL',
+			'pg_catalog.float8',
+		]) {
 			expect(() =>
 				schema({
 					amounts: { amount: { type: 'decimal', dbType, js: 'number' } },
@@ -811,6 +851,18 @@ describe('ModelIR integration', () => {
 			columns: ['childId'],
 			references: { table: 'children', columns: ['id'] },
 		});
+	});
+
+	it('infers a default bigint read from an implicit reference target (#350)', () => {
+		const declared = schema({
+			parents: { id: { type: 'bigint', primaryKey: true } },
+			children: { id: 'integer', parentId: ref('parents') },
+		});
+		type DB = InferDB<typeof declared.definition>;
+		expectTypeOf<DB['children']['parentId']>().toEqualTypeOf<bigint>();
+		expectTypeOf<
+			typeof declared.tables.children.parentId._type
+		>().toEqualTypeOf<bigint>();
 	});
 });
 

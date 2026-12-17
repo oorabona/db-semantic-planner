@@ -78,7 +78,7 @@ export type SelectFields<TTable, K extends keyof TTable> = Pick<TTable, K>;
  * // partialUsers is Pick<User, 'id' | 'name'>[]
  * ```
  */
-export interface QueryBuilder<TResult = unknown> {
+export interface QueryBuilder<TResult = unknown, TInput = TResult> {
 	/**
 	 * Include a related entity in the query results.
 	 *
@@ -103,7 +103,7 @@ export interface QueryBuilder<TResult = unknown> {
 	include(
 		relation: string,
 		options?: IncludeOptionsWithRecursive,
-	): QueryBuilder<TResult>;
+	): QueryBuilder<TResult, TInput>;
 
 	/**
 	 * Select specific columns from the root entity.
@@ -142,7 +142,7 @@ export interface QueryBuilder<TResult = unknown> {
 	 */
 	columns<K extends keyof TResult & string>(
 		columns: readonly K[],
-	): QueryBuilder<Pick<TResult, K>>;
+	): QueryBuilder<Pick<TResult, K>, TInput>;
 	columns<
 		const T extends readonly (
 			| (keyof TResult & string)
@@ -156,7 +156,8 @@ export interface QueryBuilder<TResult = unknown> {
 				T[number],
 				AliasedExprColumn<string>
 			> as E['__alias']]: E['__value'];
-		}
+		},
+		TInput
 	>;
 	columns(
 		columns: readonly (
@@ -164,7 +165,7 @@ export interface QueryBuilder<TResult = unknown> {
 			| ColumnRef<string, string, unknown>
 			| RefDefinition
 		)[],
-	): QueryBuilder<TResult>;
+	): QueryBuilder<TResult, TInput>;
 
 	/**
 	 * Wrap this query as a named scalar subquery for use in `.columns()`
@@ -222,7 +223,7 @@ export interface QueryBuilder<TResult = unknown> {
 	coalesce<K extends keyof TResult & string, Alias extends string>(
 		fields: readonly K[],
 		as: Alias,
-	): QueryBuilder<TResult & { [P in Alias]: NonNullable<TResult[K]> }>;
+	): QueryBuilder<TResult & { [P in Alias]: NonNullable<TResult[K]> }, TInput>;
 
 	/**
 	 * Count rows, optionally counting a specific field.
@@ -252,12 +253,12 @@ export interface QueryBuilder<TResult = unknown> {
 	 * orm.select('orders').count(distinct('customerId'), 'unique_customers').execute();
 	 * ```
 	 */
-	count(options?: AggregateOptions): QueryBuilder<TResult>;
+	count(options?: AggregateOptions): QueryBuilder<TResult, TInput>;
 	count(
 		field: string | ColumnRef<string, string, unknown>,
 		as?: string,
-	): QueryBuilder<TResult>;
-	count(field: DistinctField, as?: string): QueryBuilder<TResult>;
+	): QueryBuilder<TResult, TInput>;
+	count(field: DistinctField, as?: string): QueryBuilder<TResult, TInput>;
 
 	/**
 	 * Calculate sum of a field.
@@ -276,7 +277,7 @@ export interface QueryBuilder<TResult = unknown> {
 	sum(
 		field: string | ColumnRef<string, string, unknown> | DistinctField,
 		as?: string,
-	): QueryBuilder<TResult>;
+	): QueryBuilder<TResult, TInput>;
 
 	/**
 	 * Calculate average of a field.
@@ -289,7 +290,7 @@ export interface QueryBuilder<TResult = unknown> {
 	avg(
 		field: string | ColumnRef<string, string, unknown> | DistinctField,
 		as?: string,
-	): QueryBuilder<TResult>;
+	): QueryBuilder<TResult, TInput>;
 
 	/**
 	 * Find minimum value of a field.
@@ -301,7 +302,7 @@ export interface QueryBuilder<TResult = unknown> {
 	min(
 		field: string | ColumnRef<string, string, unknown>,
 		as?: string,
-	): QueryBuilder<TResult>;
+	): QueryBuilder<TResult, TInput>;
 
 	/**
 	 * Find maximum value of a field.
@@ -313,7 +314,7 @@ export interface QueryBuilder<TResult = unknown> {
 	max(
 		field: string | ColumnRef<string, string, unknown>,
 		as?: string,
-	): QueryBuilder<TResult>;
+	): QueryBuilder<TResult, TInput>;
 
 	/**
 	 * Group results by specified fields.
@@ -333,7 +334,7 @@ export interface QueryBuilder<TResult = unknown> {
 	 */
 	groupBy(
 		fields: readonly (string | ColumnRef<string, string, unknown>)[],
-	): QueryBuilder<TResult>;
+	): QueryBuilder<TResult, TInput>;
 
 	/**
 	 * Filter grouped results based on aggregate values.
@@ -361,7 +362,7 @@ export interface QueryBuilder<TResult = unknown> {
 	 *   .execute();
 	 * ```
 	 */
-	having(condition: WhereIntent): QueryBuilder<TResult>;
+	having(condition: WhereIntent): QueryBuilder<TResult, TInput>;
 
 	/**
 	 * Apply SELECT DISTINCT to deduplicate result rows.
@@ -383,7 +384,7 @@ export interface QueryBuilder<TResult = unknown> {
 	 *   .execute();
 	 * ```
 	 */
-	distinct(): QueryBuilder<TResult>;
+	distinct(): QueryBuilder<TResult, TInput>;
 
 	/**
 	 * Apply PostgreSQL DISTINCT ON (...) to the query.
@@ -402,7 +403,7 @@ export interface QueryBuilder<TResult = unknown> {
 	 */
 	distinctOn(
 		...columns: (string | ColumnRef<string, string, unknown>)[]
-	): QueryBuilder<TResult>;
+	): QueryBuilder<TResult, TInput>;
 
 	/**
 	 * Acquire a FOR UPDATE lock on selected rows.
@@ -419,16 +420,16 @@ export interface QueryBuilder<TResult = unknown> {
 	 *   .first();
 	 * ```
 	 */
-	forUpdate(): QueryBuilder<TResult>;
+	forUpdate(): QueryBuilder<TResult, TInput>;
 
 	/** Acquire a FOR SHARE lock on selected rows. */
-	forShare(): QueryBuilder<TResult>;
+	forShare(): QueryBuilder<TResult, TInput>;
 
 	/** Acquire a FOR NO KEY UPDATE lock on selected rows. */
-	forNoKeyUpdate(): QueryBuilder<TResult>;
+	forNoKeyUpdate(): QueryBuilder<TResult, TInput>;
 
 	/** Acquire a FOR KEY SHARE lock on selected rows. */
-	forKeyShare(): QueryBuilder<TResult>;
+	forKeyShare(): QueryBuilder<TResult, TInput>;
 
 	/**
 	 * Acquire a row-level lock with explicit strength and optional wait policy.
@@ -439,7 +440,7 @@ export interface QueryBuilder<TResult = unknown> {
 	lock(
 		strength: LockStrength,
 		waitPolicy?: LockWaitPolicy,
-	): QueryBuilder<TResult>;
+	): QueryBuilder<TResult, TInput>;
 
 	/**
 	 * Set the wait policy to SKIP LOCKED.
@@ -448,7 +449,7 @@ export interface QueryBuilder<TResult = unknown> {
 	 * Rows that are already locked by other transactions are skipped
 	 * instead of waiting. Essential for job queue patterns.
 	 */
-	skipLocked(): QueryBuilder<TResult>;
+	skipLocked(): QueryBuilder<TResult, TInput>;
 
 	/**
 	 * Set the wait policy to NOWAIT.
@@ -457,7 +458,7 @@ export interface QueryBuilder<TResult = unknown> {
 	 * Throws an error immediately if any selected row is already locked
 	 * by another transaction.
 	 */
-	noWait(): QueryBuilder<TResult>;
+	noWait(): QueryBuilder<TResult, TInput>;
 
 	/**
 	 * Sort results by one or more fields.
@@ -496,19 +497,19 @@ export interface QueryBuilder<TResult = unknown> {
 		field: string,
 		direction?: SortDirection,
 		options?: { nulls?: import('./types.js').NullsPosition },
-	): QueryBuilder<TResult>;
-	orderBy(fields: OrderByRecord): QueryBuilder<TResult>;
-	orderBy(specs: readonly OrderBySpec[]): QueryBuilder<TResult>;
+	): QueryBuilder<TResult, TInput>;
+	orderBy(fields: OrderByRecord): QueryBuilder<TResult, TInput>;
+	orderBy(specs: readonly OrderBySpec[]): QueryBuilder<TResult, TInput>;
 	orderBy(
 		expr: ExpressionRef,
 		direction?: SortDirection,
 		options?: { nulls?: import('./types.js').NullsPosition },
-	): QueryBuilder<TResult>;
+	): QueryBuilder<TResult, TInput>;
 	orderBy(
 		expr: ExpressionSpec,
 		direction?: SortDirection,
 		options?: { nulls?: import('./types.js').NullsPosition },
-	): QueryBuilder<TResult>;
+	): QueryBuilder<TResult, TInput>;
 	/**
 	 * Order by a `ColumnRef` (kept qualified), a `SubqueryExpression`, a schema
 	 * `ref()` or an output-column position (a positive integer). ADR 0011.
@@ -517,7 +518,7 @@ export interface QueryBuilder<TResult = unknown> {
 		leaf: OrderByLeaf,
 		direction?: SortDirection,
 		options?: { nulls?: import('./types.js').NullsPosition },
-	): QueryBuilder<TResult>;
+	): QueryBuilder<TResult, TInput>;
 
 	/**
 	 * Limit the number of results returned.
@@ -538,7 +539,7 @@ export interface QueryBuilder<TResult = unknown> {
 	 *   .all();
 	 * ```
 	 */
-	limit(count: number): QueryBuilder<TResult>;
+	limit(count: number): QueryBuilder<TResult, TInput>;
 
 	/**
 	 * Skip a number of results (for pagination).
@@ -559,7 +560,7 @@ export interface QueryBuilder<TResult = unknown> {
 	 *   .all();
 	 * ```
 	 */
-	offset(count: number): QueryBuilder<TResult>;
+	offset(count: number): QueryBuilder<TResult, TInput>;
 
 	/**
 	 * Filter the root entity records.
@@ -592,9 +593,15 @@ export interface QueryBuilder<TResult = unknown> {
 	 * orm.select('users').where({ active: true, role: 'admin' })
 	 * ```
 	 */
+	// A dynamically named source has no known input row to constrain its filter.
 	where(
-		condition: WhereIntent | PredicateRef | WhereFilter<TResult>,
-	): QueryBuilder<TResult>;
+		condition:
+			| WhereIntent
+			| PredicateRef
+			| WhereFilter<
+					[TInput] extends [never] ? Record<string, unknown> : TInput
+			  >,
+	): QueryBuilder<TResult, TInput>;
 
 	/**
 	 * Add an explicit SQL JOIN clause to the query (non-hydrating, flat result).
@@ -636,11 +643,11 @@ export interface QueryBuilder<TResult = unknown> {
 			as?: string | readonly string[];
 			on?: never;
 		},
-	): QueryBuilder<TResult>;
+	): QueryBuilder<TResult, TInput>;
 	join(
 		relationOrTable: string,
 		opts?: { type?: 'inner' | 'left'; on?: WhereIntent; as?: string },
-	): QueryBuilder<TResult>;
+	): QueryBuilder<TResult, TInput>;
 	/**
 	 * Join a BatchValuesRef (unnest-backed virtual table) with an explicit ON condition.
 	 *
@@ -651,7 +658,7 @@ export interface QueryBuilder<TResult = unknown> {
 	join(
 		batchRef: import('./batch-values.js').BatchValuesRef,
 		opts: { type?: 'inner' | 'left'; on: WhereIntent; as?: string },
-	): QueryBuilder<TResult>;
+	): QueryBuilder<TResult, TInput>;
 
 	/**
 	 * Override the ORM-level strict mode for this query.
@@ -668,7 +675,7 @@ export interface QueryBuilder<TResult = unknown> {
 	 *   .plan();  // Throws if 'posts' is ambiguous
 	 * ```
 	 */
-	withStrictMode(strict: boolean): QueryBuilder<TResult>;
+	withStrictMode(strict: boolean): QueryBuilder<TResult, TInput>;
 
 	/**
 	 * Set a relation hint for this query.
@@ -686,7 +693,10 @@ export interface QueryBuilder<TResult = unknown> {
 	 *   .plan();
 	 * ```
 	 */
-	withRelationHint(target: string, relation: string): QueryBuilder<TResult>;
+	withRelationHint(
+		target: string,
+		relation: string,
+	): QueryBuilder<TResult, TInput>;
 
 	/**
 	 * Override plan options for this specific query.
@@ -703,7 +713,7 @@ export interface QueryBuilder<TResult = unknown> {
 	 *   .all();
 	 * ```
 	 */
-	withPlanOptions(options: PlanOptions): QueryBuilder<TResult>;
+	withPlanOptions(options: PlanOptions): QueryBuilder<TResult, TInput>;
 
 	/**
 	 * Disable default filters (e.g., soft delete) for this query.
@@ -723,7 +733,7 @@ export interface QueryBuilder<TResult = unknown> {
 	 *   .all();
 	 * ```
 	 */
-	withoutDefaultFilters(): QueryBuilder<TResult>;
+	withoutDefaultFilters(): QueryBuilder<TResult, TInput>;
 
 	/**
 	 * Combine with another query using UNION (deduplicates rows).

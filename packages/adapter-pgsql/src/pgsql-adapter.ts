@@ -217,6 +217,7 @@ import {
 	withIssuedReadDeps,
 } from './resolved-condition-compiler.js';
 import {
+	type BoundResultSlot,
 	bindResultProjection,
 	materializeResultRow,
 	requireResultFields,
@@ -225,6 +226,31 @@ import {
 	resultJsonColumns,
 	resultProjectionFor,
 } from './result-projection.js';
+
+type TextFieldParser = (value: string) => unknown;
+const selectedNumericTextParsers = new WeakMap<
+	object,
+	ReadonlyMap<number, TextFieldParser>
+>();
+
+function restoreUnconvertedNumericFields(
+	result: QueryResult<unknown[]>,
+	slots: readonly BoundResultSlot[],
+	offset = 0,
+): void {
+	const parsers = selectedNumericTextParsers.get(result);
+	if (parsers === undefined) return;
+	for (const [index, slot] of slots.entries()) {
+		if (slot.conversion !== undefined) continue;
+		const fieldIndex = index + offset;
+		const parser = parsers.get(result.fields[fieldIndex]!.dataTypeID);
+		if (parser === undefined) continue;
+		for (const row of result.rows) {
+			const value = row[fieldIndex];
+			if (typeof value === 'string') row[fieldIndex] = parser(value);
+		}
+	}
+}
 
 function materializeExecutedResultRow(
 	row: readonly unknown[],
@@ -4947,6 +4973,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const fields =
 			matchInput === undefined ? result.fields : result.fields.slice(2);
 		const slots = bindResultProjection(projection, fields);
+		restoreUnconvertedNumericFields(
+			result,
+			slots,
+			matchInput === undefined ? 0 : 2,
+		);
 		// A checked batch update without RETURNING selects an empty list, one
 		// row per updated row: those rows carry no data, only the count.
 		let rows: readonly unknown[];
@@ -5032,8 +5063,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				...(requiresTextResultFormat(projection) && {
 					textResults: true as const,
 				}),
-				read: ({ fields, rows }: QueryResult<unknown[]>) => {
+				read: (result: QueryResult<unknown[]>) => {
+					const { fields, rows } = result;
 					const slots = bindResultProjection(projection, fields);
+					restoreUnconvertedNumericFields(result, slots);
 					const values = rows.map(
 						(row) => materializeExecutedResultRow(row, slots) as T,
 					);
@@ -8119,8 +8152,22 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				return new Promise<MaybeMultipleQueryResults<T>>(
 					(completeQuery, reject) => {
 						const textQuery = new pg.Query<T>(query, (error, result) => {
-							if (error) reject(error);
-							else completeQuery(result as MaybeMultipleQueryResults<T>);
+							if (error) {
+								reject(error);
+								return;
+							}
+							const selectedTypes =
+								typeof client.getTypeParser === 'function'
+									? client
+									: (poolOptions?.types ?? pg.types);
+							selectedNumericTextParsers.set(
+								lastQueryResult(result as MaybeMultipleQueryResults<T>),
+								new Map([
+									[20, selectedTypes.getTypeParser(20, 'text')],
+									[1700, selectedTypes.getTypeParser(1700, 'text')],
+								]),
+							);
+							completeQuery(result as MaybeMultipleQueryResults<T>);
 						});
 						const submit = textQuery.submit.bind(textQuery);
 						textQuery.submit = (connection) => {

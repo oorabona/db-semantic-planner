@@ -88,7 +88,7 @@ type _RowNumber = Expect<Equal<SampleRow['asNumber'], number>>;
 type _RowString = Expect<Equal<SampleRow['asString'], string>>;
 type _RowNullable = Expect<Equal<SampleRow['nullableBigint'], bigint | null>>;
 
-type _RowRefAbsent = Expect<Equal<SampleRow['refAbsent'], number | string>>;
+type _RowRefAbsent = Expect<Equal<SampleRow['refAbsent'], bigint>>;
 type _RowRefBigint = Expect<Equal<SampleRow['refBigint'], bigint>>;
 type _RowRefNumber = Expect<Equal<SampleRow['refNumber'], number>>;
 type _RowRefString = Expect<Equal<SampleRow['refString'], string>>;
@@ -102,9 +102,7 @@ type _TableNullable = Expect<
 	Equal<SampleTable['nullableBigint']['_type'], bigint | null>
 >;
 
-type _TableRefAbsent = Expect<
-	Equal<SampleTable['refAbsent']['_type'], number | string>
->;
+type _TableRefAbsent = Expect<Equal<SampleTable['refAbsent']['_type'], bigint>>;
 type _TableRefBigint = Expect<Equal<SampleTable['refBigint']['_type'], bigint>>;
 type _TableRefNumber = Expect<Equal<SampleTable['refNumber']['_type'], number>>;
 type _TableRefString = Expect<Equal<SampleTable['refString']['_type'], string>>;

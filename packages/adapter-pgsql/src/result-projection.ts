@@ -552,7 +552,7 @@ function associateProjection(
 					)))
 		)
 			throw layoutError(
-				`numeric result for ${JSON.stringify(fields[index]!.name)} has incompatible bigint and decimal number conversions; align the set-operation branches`,
+				`numeric result for ${JSON.stringify(fields[index]!.name)} has incompatible bigint and decimal number conversions; align the set-operation branches or cast both projected values to a common type`,
 			);
 		const fieldFamily =
 			fields[index]?.dataTypeID === 1700
@@ -627,23 +627,6 @@ export function bindResultProjection(
 		if (slot === undefined || choices.length !== 1)
 			throw layoutError(
 				`the position of ${JSON.stringify(fields[index]!.name)} is ambiguous; select or alias the affected columns explicitly`,
-			);
-		const field = fields[index]!;
-		if (
-			slot.conversion?.readFamily === 'bigint' &&
-			field.dataTypeID === 1700 &&
-			slot.conversion.js === 'number'
-		)
-			throw layoutError(
-				`numeric result for ${JSON.stringify(slot.key)} is declared as bigint js:'number'; align the set-operation branches`,
-			);
-		if (
-			slot.conversion?.readFamily === 'decimal' &&
-			field.dataTypeID === 20 &&
-			slot.conversion.js === 'number'
-		)
-			throw layoutError(
-				`bigint result for ${JSON.stringify(slot.key)} is declared as decimal js:'number'; align the set-operation branches`,
 			);
 		if (seen.has(slot.key))
 			throw layoutError(`duplicate public key ${JSON.stringify(slot.key)}`);

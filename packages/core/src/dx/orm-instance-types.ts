@@ -333,7 +333,7 @@ export interface OrmInstance<DB = Record<string, unknown>, Inputs = DB> {
 	 */
 	select<K extends keyof DB & string, TResult = DB[K]>(
 		from: K,
-	): QueryBuilder<TResult>;
+	): QueryBuilder<TResult, InputFor<DB, Inputs, K>>;
 
 	/** Start a type-safe INSERT operation from a schema table name. */
 	insert<K extends keyof DB & string>(
@@ -376,7 +376,7 @@ export interface OrmInstance<DB = Record<string, unknown>, Inputs = DB> {
 	// biome-ignore lint/suspicious/noExplicitAny: polymorphic constraint — TTable is inferred by callers; TableRef generics are statically erased in this overload signature
 	from<TTable extends TableRef<any, any, any>>(
 		table: TTable,
-	): QueryBuilder<InferTableRow<TTable>>;
+	): QueryBuilder<InferTableRow<TTable>, InputRowForRef<TTable, Inputs>>;
 
 	/**
 	 * Start a SELECT query from a BatchValuesRef source (unnest-backed virtual table).
@@ -865,5 +865,5 @@ export interface OrmInstanceInternal<DB = Record<string, unknown>>
 	 */
 	select<K extends keyof DB & string, TResult = DB[K]>(
 		from: K,
-	): QueryBuilder<TResult>;
+	): QueryBuilder<TResult, DB[K]>;
 }

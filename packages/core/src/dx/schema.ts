@@ -47,7 +47,11 @@ import {
 	resolveConditionContext,
 } from '../resolved-conditions.js';
 import { isWhereIntent } from './object-filter.js';
-import type { InferTables } from './schema-tables-types.js';
+import type {
+	DecimalStorageReadType,
+	InferRefReadTypeFromSchema,
+	InferTables,
+} from './schema-tables-types.js';
 import { createTablesProxy } from './table-ref-factory.js';
 
 export type { ColumnJsReadType } from '../model-ir.js';
@@ -536,16 +540,7 @@ export type InferColumnNonNull<C extends ColumnDef> =
 			? C extends { readonly js: 'number' }
 				? number
 				: C extends { readonly dbType: infer D extends string }
-					? string extends D
-						? string | number
-						: D extends
-									| 'real'
-									| 'float4'
-									| 'double precision'
-									| 'float8'
-									| 'float'
-							? number
-							: string
+					? DecimalStorageReadType<D>
 					: string
 			: InferColumnType<ExtractColumnType<C>>;
 
@@ -634,7 +629,13 @@ export type InferRow<T extends TableDef> = {
  * ```
  */
 export type InferDB<S extends SchemaDefinition> = {
-	[TableName in keyof S]: InferRow<S[TableName]>;
+	[TableName in keyof S]: {
+		[K in keyof S[TableName]]: S[TableName][K] extends RefDefinition
+			? InferRefReadTypeFromSchema<S, S[TableName][K]>
+			: S[TableName][K] extends ColumnDef
+				? InferColumn<S[TableName][K]>
+				: unknown;
+	};
 };
 
 type InferColumnInput<C extends ColumnDef> =
@@ -1879,7 +1880,7 @@ function validateColumnJsReadType(
 	if (
 		columnType === 'decimal' &&
 		dbType !== undefined &&
-		/^(?:real|float4|double precision|float8|float)(?:\s*\(\s*\d+\s*\))?$/i.test(
+		/^(?:pg_catalog\.)?(?:real|float4|double precision|float8|float)(?:\s*\(\s*\d+\s*\))?$/i.test(
 			dbType.trim(),
 		)
 	) {

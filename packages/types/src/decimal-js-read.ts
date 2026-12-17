@@ -125,5 +125,9 @@ export function convertDeclaredNumericReadValue(
 		}
 		return convertDecimalJsReadValue(value, conversion.js, ctx);
 	}
-	return convertBigintJsReadValue(value, conversion.js, ctx);
+	return convertBigintJsReadValue(value, conversion.js, {
+		...ctx,
+		strictString: true,
+		includeValue: false,
+	});
 }

@@ -214,7 +214,13 @@ export function count(
  * ```
  */
 export function sum<T extends number>(
+	column: ColumnRef<any, any, T>,
+): AggregateExpr<number>;
+export function sum<T extends number>(
 	column: ColumnRef<any, any, unknown, T>,
+): AggregateExpr<number>;
+export function sum(
+	column: ColumnRef<any, any, unknown, unknown>,
 ): AggregateExpr<number> {
 	const field = getColumnName(column);
 	return createAggregateExpr({
@@ -235,7 +241,13 @@ export function sum<T extends number>(
  * ```
  */
 export function avg<T extends number>(
+	column: ColumnRef<any, any, T>,
+): AggregateExpr<number | null>;
+export function avg<T extends number>(
 	column: ColumnRef<any, any, unknown, T>,
+): AggregateExpr<number | null>;
+export function avg(
+	column: ColumnRef<any, any, unknown, unknown>,
 ): AggregateExpr<number | null> {
 	const field = getColumnName(column);
 	return createAggregateExpr({

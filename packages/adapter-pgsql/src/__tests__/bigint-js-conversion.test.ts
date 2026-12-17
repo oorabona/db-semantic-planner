@@ -438,7 +438,7 @@ describe('PgAdapter bigint js result conversion', () => {
 					}),
 				}),
 			),
-		).rejects.toThrow(/events\.safeSequence.*9007199254740992/);
+		).rejects.toThrow(/events\.safeSequence.*outside Number.MAX_SAFE_INTEGER/);
 	});
 
 	it('converts fluent mutation RETURNING rows by threading the builder model', async () => {

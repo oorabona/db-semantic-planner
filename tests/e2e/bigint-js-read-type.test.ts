@@ -712,9 +712,9 @@ saved | select observedAt`.all(),
 		const setup = await getTestPool();
 		await setup.query(`
 			CREATE TABLE ${SCHEMA}.decimal_parser_members (
-				id integer PRIMARY KEY, amount numeric, marker text
+				id integer PRIMARY KEY, amount numeric, marker text, peer numeric
 			);
-			INSERT INTO ${SCHEMA}.decimal_parser_members VALUES (1, 0.125, 'peer');
+			INSERT INTO ${SCHEMA}.decimal_parser_members VALUES (1, 0.125, 'peer', 7.5);
 		`);
 		const members = new pg.Pool({
 			connectionString: process.env.DATABASE_URL,
@@ -735,25 +735,23 @@ saved | select observedAt`.all(),
 				schema: definition,
 				adapter: createPgAdapter(members, { schemaName: SCHEMA }),
 			});
-			const read = () =>
-				orm
-					.select('decimal_parser_members')
-					.columns(['amount', 'marker'])
-					.all();
+			const read = () => orm.select('decimal_parser_members').all();
 			first = await members.connect();
 			second = await members.connect();
 			first.setTypeParser(25, 'text', (value) => `A:${value}`);
 			second.setTypeParser(25, 'text', (value) => `B:${value}`);
+			first.setTypeParser(1700, 'text', (value) => `A:${value}`);
+			second.setTypeParser(1700, 'text', (value) => `B:${value}`);
 			second.release();
 			second = undefined;
 			await expect(read()).resolves.toStrictEqual([
-				{ amount: '0.125', marker: 'B:peer' },
+				{ id: 1, amount: '0.125', marker: 'B:peer', peer: 'B:7.5' },
 			]);
 			heldSecond = await members.connect();
 			first.release();
 			first = undefined;
 			await expect(read()).resolves.toStrictEqual([
-				{ amount: '0.125', marker: 'A:peer' },
+				{ id: 1, amount: '0.125', marker: 'A:peer', peer: 'A:7.5' },
 			]);
 		} finally {
 			first?.release();
@@ -982,8 +980,41 @@ saved | select observedAt`.all(),
 			for (const id of [4, 5, 6, 7, 9, 10, 11, 12]) {
 				await expect(read(id)).rejects.toThrow(RangeError);
 			}
+			await expect(
+				orm.nql`decimal_number_samples | where id = 1 | select amount | bind saved
+saved | select amount`.all(),
+			).resolves.toStrictEqual([{ amount: 0.125 }]);
+			await expect(
+				orm.nql`decimal_number_samples | where id = 4 | select amount | bind saved
+saved | select amount`.all(),
+			).rejects.toThrow(RangeError);
 		} finally {
 			await pool.query(`DROP TABLE ${SCHEMA}.decimal_number_samples`);
+		}
+	});
+
+	it('keeps an explicit bigint number read on numeric storage without a union (#350)', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.numeric_bigint_override (id integer PRIMARY KEY, amount numeric(20,0));
+			INSERT INTO ${SCHEMA}.numeric_bigint_override VALUES (1, 42);
+		`);
+		try {
+			const definition = schema({
+				numeric_bigint_override: {
+					id: { type: 'integer', primaryKey: true },
+					amount: { type: 'bigint', dbType: 'numeric(20,0)', js: 'number' },
+				},
+			});
+			const orm = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(pool, { schemaName: SCHEMA }),
+			});
+			await expect(
+				orm.select('numeric_bigint_override').columns(['amount']).all(),
+			).resolves.toStrictEqual([{ amount: 42 }]);
+		} finally {
+			await pool.query(`DROP TABLE ${SCHEMA}.numeric_bigint_override`);
 		}
 	});
 
@@ -1082,6 +1113,51 @@ saved | select observedAt`.all(),
 		}
 	});
 
+	it('does not disclose a refused bigint value after RETURNING (#350)', async () => {
+		const pool = await getTestPool();
+		const verifier = new pg.Pool({ ...pool.options, max: 1 });
+		await pool.query(
+			`CREATE TABLE ${SCHEMA}.bigint_returning (id integer PRIMARY KEY, amount bigint)`,
+		);
+		try {
+			const definition = schema({
+				bigint_returning: {
+					id: { type: 'integer', primaryKey: true },
+					amount: { type: 'bigint', js: 'number' },
+				},
+			});
+			const errors: Error[] = [];
+			const hooks = createHookManager().onError(({ error }) => {
+				errors.push(error);
+			});
+			const orm = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(pool, { schemaName: SCHEMA }),
+				hooks,
+			});
+			await expect(
+				orm
+					.insert('bigint_returning')
+					.values({ id: 1, amount: 9_007_199_254_740_992 })
+					.returning(['amount'])
+					.execute(),
+			).rejects.toThrow(/statement executed.*bigint.*amount/);
+			expect(errors).toHaveLength(1);
+			expect(errors[0]).toBeInstanceOf(RangeError);
+			expect(errors[0]?.message).not.toContain('9007199254740992');
+			expect(
+				(
+					await verifier.query(
+						`SELECT amount::text AS amount FROM ${SCHEMA}.bigint_returning WHERE id = 1`,
+					)
+				).rows,
+			).toStrictEqual([{ amount: '9007199254740992' }]);
+		} finally {
+			await verifier.end();
+			await pool.query(`DROP TABLE ${SCHEMA}.bigint_returning`);
+		}
+	});
+
 	it('refuses incompatible numeric union conversions from the returned type (#351)', async () => {
 		const pool = await getTestPool();
 		await pool.query(`
@@ -1123,7 +1199,7 @@ saved | select observedAt`.all(),
 				});
 				expect(described.fields[0]?.dataTypeID).toBe(1700);
 				await expect(query.all()).rejects.toThrow(
-					/align the set-operation branches/,
+					/align the set-operation branches or cast both projected values/,
 				);
 			}
 			const reversed = orm
