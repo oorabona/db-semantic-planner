@@ -523,6 +523,7 @@ describe('processDotCommand', () => {
 			const result = await processDotCommand('.begin', mockSchema, state);
 			expect(result.output).toContain('Failed to begin transaction');
 			expect(result.output).toContain('pool exhausted');
+			expect(result.dbSuccess).toBe(false);
 		});
 
 		it('.help should include transaction commands', async () => {

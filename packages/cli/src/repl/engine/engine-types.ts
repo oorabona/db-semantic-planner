@@ -40,8 +40,8 @@ export type PanelView = 'sql' | 'plan' | 'results' | 'params' | 'dump';
 export type EngineEvent =
 	| { type: 'query-result'; result: QueryResult }
 	| { type: 'execution-result'; result: ExecutionResult; query: QueryResult }
-	| { type: 'info'; message: string }
-	| { type: 'error'; message: string }
+	| { type: 'info'; message: string; dbSuccess?: boolean }
+	| { type: 'error'; message: string; dbSuccess?: boolean }
 	/**
 	 * Emitted by init() when the database connection fails.
 	 * Callers can match on `type === 'init-error'` without string inspection.

@@ -31,6 +31,7 @@ export interface IntentSummary {
 export interface AssertionQueryResult {
 	query: string;
 	success: boolean;
+	/** Outcome of a database execution attempt, when one occurred. */
 	dbSuccess?: boolean;
 	/** The REPL is holding this mutation for explicit confirmation. */
 	requiresConfirmation?: true | undefined;

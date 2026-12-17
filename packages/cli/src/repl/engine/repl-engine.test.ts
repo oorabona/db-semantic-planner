@@ -58,6 +58,54 @@ describe('ReplEngine', () => {
 		return events;
 	}
 
+	it('reports a rejected .begin as an attempted database failure in batch assertions', async () => {
+		const definition = {
+			users: { id: { type: 'integer', primaryKey: true } },
+		} as const;
+		const beginTransaction = vi
+			.fn()
+			.mockRejectedValue(new Error('pool exhausted'));
+		vi.mocked(createDbConnection).mockResolvedValueOnce({
+			executeRaw: vi.fn(),
+			ping: vi.fn().mockResolvedValue(true),
+			close: vi.fn().mockResolvedValue(undefined),
+			getPool: vi.fn(),
+			beginTransaction,
+			commitTransaction: vi.fn(),
+			rollbackTransaction: vi.fn(),
+			inTransaction: false,
+		});
+		const directory = await mkdtemp(join(tmpdir(), 'dbsp-repl-begin-'));
+		try {
+			const assertFile = join(directory, 'begin.assert.dbsp');
+			await writeFile(assertFile, '--- query: 0\ndb.success: false\n');
+			const batch = await executeBatch({
+				schema: {
+					definition,
+					model: schema(definition).model,
+					tableNames: ['users'],
+				},
+				schemaPath: 'repl-test.schema.ts',
+				databaseUrl: 'postgres://localhost/repl-begin',
+				queries: ['.begin'],
+				format: 'json',
+				assertFile,
+			});
+			expect(beginTransaction).toHaveBeenCalledTimes(1);
+			expect(batch.results).toMatchObject([
+				{ success: false, dbSuccess: false },
+			]);
+			expect(batch.assertionSummary).toMatchObject({
+				passed: 1,
+				results: [
+					{ assertions: [{ type: 'success', expected: false, passed: true }] },
+				],
+			});
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+
 	it.each(['interactive', 'batch'] as const)(
 		'requires bang confirmation for a composed NQL write in %s mode',
 		async (mode) => {

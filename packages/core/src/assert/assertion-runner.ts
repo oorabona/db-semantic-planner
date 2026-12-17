@@ -199,11 +199,16 @@ function runSingleAssertion(
 
 		// DB assertions (require database connection)
 		case 'db.success':
-			// Use dbSuccess if available, fall back to success for backwards compatibility
-			return assertSuccess(
-				result.dbSuccess ?? result.success,
-				value as boolean,
-			);
+			if (typeof result.dbSuccess !== 'boolean') {
+				return {
+					type,
+					expected: value,
+					actual: undefined,
+					passed: false,
+					message: 'Database assertions require execution.',
+				};
+			}
+			return assertSuccess(result.dbSuccess, value as boolean);
 
 		case 'db.output':
 			return assertDbOutput(result, value as TableAssertionData);

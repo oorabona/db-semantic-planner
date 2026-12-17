@@ -164,6 +164,7 @@ type DotCommandResult = {
 	output: string;
 	stateChange?: Partial<BatchState>;
 	success?: boolean;
+	dbSuccess?: boolean;
 	error?: string;
 };
 
@@ -216,10 +217,14 @@ async function runTransactionAction(
 	}
 	try {
 		await state.dbConnection[cfg.method]();
-		return { output: cfg.okOutput, stateChange: cfg.stateChange };
+		return {
+			output: cfg.okOutput,
+			stateChange: cfg.stateChange,
+			dbSuccess: true,
+		};
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
-		return { output: `❌ ${cfg.failPrefix}: ${message}` };
+		return { output: `❌ ${cfg.failPrefix}: ${message}`, dbSuccess: false };
 	}
 }
 
@@ -391,6 +396,7 @@ async function handleImport(
 		return { output: `❌ File not found: ${arg}` };
 	}
 
+	let dbSuccess: boolean | undefined;
 	try {
 		let sqlContent = readFileSync(resolvedPath, 'utf-8');
 
@@ -400,15 +406,18 @@ async function handleImport(
 			sqlContent = `SET search_path TO "${state.schemaName}", public;\n${sqlContent}`;
 		}
 
+		dbSuccess = false;
 		const result = await state.dbConnection.executeRaw(sqlContent, []);
 
-		if (result.error) {
+		if (result.error !== undefined) {
 			return {
 				output: `❌ Import failed: ${result.error}`,
 				success: false,
+				dbSuccess,
 				error: result.error,
 			};
 		}
+		dbSuccess = true;
 
 		const rowInfo =
 			result.rowCount !== undefined
@@ -418,12 +427,14 @@ async function handleImport(
 		return {
 			output: `✅ Imported: ${arg}${rowInfo}${schemaInfo}`,
 			success: true,
+			dbSuccess,
 		};
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
 		return {
 			output: `❌ Import failed: ${message}`,
 			success: false,
+			...(dbSuccess !== undefined && { dbSuccess }),
 			error: message,
 		};
 	}
@@ -474,6 +485,7 @@ async function handleLoad(
 		return { output: `❌ File not found: ${filePath}` };
 	}
 
+	let dbSuccess: boolean | undefined;
 	try {
 		const csvData = await parseCsvFile(loadFilePath, schemaColumns);
 
@@ -528,14 +540,17 @@ async function handleLoad(
 			const schemaPrefix = state.schemaName ? `"${state.schemaName}".` : '';
 			const sql = `INSERT INTO ${schemaPrefix}"${tableName}" (${quotedCols}) VALUES ${valueRows.join(', ')}`;
 
+			dbSuccess = false;
 			const result = await state.dbConnection.executeRaw(sql, params);
-			if (result.error) {
+			if (result.error !== undefined) {
 				return {
 					output: `❌ Insert failed at row ${totalInserted + 1}: ${result.error}`,
 					success: false,
+					dbSuccess,
 					error: result.error,
 				};
 			}
+			dbSuccess = true;
 			totalInserted += batch.length;
 		}
 
@@ -543,12 +558,14 @@ async function handleLoad(
 		return {
 			output: `✅ Loaded ${totalInserted} rows into ${tableName} (${formatInfo})`,
 			success: true,
+			dbSuccess: true,
 		};
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
 		return {
 			output: `❌ Load failed: ${message}`,
 			success: false,
+			...(dbSuccess !== undefined && { dbSuccess }),
 			error: message,
 		};
 	}
@@ -595,19 +612,22 @@ async function handleDump(
 		return { output: `❌ ${reason}` };
 	}
 
+	const schemaPrefix = state.schemaName ? `"${state.schemaName}".` : '';
+	let dbSuccess = false;
 	try {
-		const schemaPrefix = state.schemaName ? `"${state.schemaName}".` : '';
 		const result = await state.dbConnection.executeRaw(
 			`SELECT * FROM ${schemaPrefix}"${dumpTableName}"`,
 		);
 
-		if (result.error) {
+		if (result.error !== undefined) {
 			return {
 				output: `❌ Query failed: ${result.error}`,
 				success: false,
+				dbSuccess,
 				error: result.error,
 			};
 		}
+		dbSuccess = true;
 
 		const columns =
 			result.columns.length > 0
@@ -620,12 +640,14 @@ async function handleDump(
 		return {
 			output: `✅ Dumped ${result.rows.length} rows from ${dumpTableName} to ${dumpFilePath}`,
 			success: true,
+			dbSuccess,
 		};
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
 		return {
 			output: `❌ Dump failed: ${message}`,
 			success: false,
+			dbSuccess,
 			error: message,
 		};
 	}

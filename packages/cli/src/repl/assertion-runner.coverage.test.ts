@@ -8,7 +8,7 @@ import type { BatchResult } from './batch.js';
  * Coverage test for assertion-runner.ts — targets UNCOVERED branches only.
  * The existing assertion-runner.test.ts covers most happy paths.
  * This file focuses on:
- *  - db.success routing (dbSuccess ?? success fallback)
+ *  - db.success routing through the database execution outcome
  *  - db.output.contains routing
  *  - default/unknown assertion type
  *  - intent.* assertion routing through runSingleAssertion
@@ -46,7 +46,7 @@ describe('assertion-runner coverage', () => {
 			expect(summary.passed).toBe(1);
 		});
 
-		it('falls back to success when dbSuccess undefined', () => {
+		it('fails a connected database assertion when only compilation succeeded', () => {
 			const results = [createResult({ success: true })];
 			const blocks = [
 				createBlock({
@@ -54,10 +54,10 @@ describe('assertion-runner coverage', () => {
 				}),
 			];
 			const summary = runAssertions(blocks, results, ['query'], true);
-			expect(summary.passed).toBe(1);
+			expect(summary.failed).toBe(1);
 		});
 
-		it('fails when dbSuccess mismatches', () => {
+		it('keeps the existing outcome format when dbSuccess mismatches', () => {
 			const results = [createResult({ success: true, dbSuccess: true })];
 			const blocks = [
 				createBlock({
@@ -66,6 +66,11 @@ describe('assertion-runner coverage', () => {
 			];
 			const summary = runAssertions(blocks, results, ['query'], true);
 			expect(summary.failed).toBe(1);
+			expect(summary.results[0]?.assertions[0]).toMatchObject({
+				type: 'success',
+				actual: true,
+				passed: false,
+			});
 		});
 	});
 
