@@ -233,7 +233,7 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 					.dump(UNNEST),
 			),
 		).toEqual({
-			sql: 'INSERT INTO posts (id, score) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS int4[])) AS score ON CONFLICT (id) DO UPDATE SET score = posts.score + $3',
+			sql: 'INSERT INTO posts (id, score) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.int4[])) AS score ON CONFLICT (id) DO UPDATE SET score = posts.score + $3',
 			params: [[1, 2], [1, 2], 1],
 		});
 	});
@@ -248,14 +248,14 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 				])
 				.set({ score: score as never });
 		expect(dumped(batch(op('+', exprRef('score'), 1)).dump())).toEqual({
-			sql: 'UPDATE posts SET title = t.title,score = posts.score + 1 FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS title) AS t WHERE posts.id = t.id',
+			sql: 'UPDATE posts SET title = t.title,score = posts.score + 1 FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS title) AS t WHERE posts.id OPERATOR(pg_catalog.=) t.id',
 			params: [
 				[1, 2],
 				['a', 'b'],
 			],
 		});
 		expect(dumped(batch(op('+', param(2), literal(1))).dump())).toEqual({
-			sql: 'UPDATE posts SET title = t.title,score = $3 + 1 FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS title) AS t WHERE posts.id = t.id',
+			sql: 'UPDATE posts SET title = t.title,score = $3 + 1 FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS title) AS t WHERE posts.id OPERATOR(pg_catalog.=) t.id',
 			params: [[1, 2], ['a', 'b'], 2],
 		});
 		expect(
@@ -265,7 +265,7 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 					.dump(),
 			),
 		).toEqual({
-			sql: 'UPDATE posts SET title = t.title,score = $4 + 1 FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id, pg_catalog.unnest(CAST($3 AS text[])) AS title) AS t WHERE posts.id = t.id AND posts.score = $1',
+			sql: 'UPDATE posts SET title = t.title,score = $4 + 1 FROM (SELECT pg_catalog.unnest(CAST($2 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($3 AS pg_catalog.text[])) AS title) AS t WHERE posts.id OPERATOR(pg_catalog.=) t.id AND posts.score = $1',
 			params: [7, [1, 2], ['a', 'b'], 9],
 		});
 	});
@@ -437,7 +437,7 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 				UNNEST,
 			),
 		).toEqual({
-			sql: 'INSERT INTO posts (id, data) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS bytea[])) AS data',
+			sql: 'INSERT INTO posts (id, data) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS bytea[])) AS data',
 			params: [
 				[1, 2],
 				[ab, c],
@@ -465,7 +465,7 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 				UNNEST,
 			),
 		).toEqual({
-			sql: 'INSERT INTO posts (id, meta) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS jsonb[])) AS meta',
+			sql: 'INSERT INTO posts (id, meta) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.jsonb[])) AS meta',
 			params: [
 				[1, 2],
 				[bare, bare],
@@ -548,7 +548,7 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 				UNNEST,
 			),
 		).toEqual({
-			sql: 'INSERT INTO posts (id, created, flag, big, title) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS timestamptz[])) AS created, unnest(CAST($3 AS bool[])) AS flag, unnest(CAST($4 AS int8[])) AS big, unnest(CAST($5 AS text[])) AS title',
+			sql: 'INSERT INTO posts (id, created, flag, big, title) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.timestamptz[])) AS created, pg_catalog.unnest(CAST($3 AS pg_catalog.bool[])) AS flag, pg_catalog.unnest(CAST($4 AS pg_catalog.int8[])) AS big, pg_catalog.unnest(CAST($5 AS pg_catalog.text[])) AS title',
 			params: [
 				[1, 2],
 				[d0, d1],
@@ -566,7 +566,7 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 				UNNEST,
 			),
 		).toEqual({
-			sql: 'INSERT INTO posts (id, score) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS int4[])) AS score',
+			sql: 'INSERT INTO posts (id, score) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.int4[])) AS score',
 			params: [
 				[1, 2],
 				[1, 2],
@@ -602,16 +602,16 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 			d: null,
 		};
 		const sql =
-			'INSERT INTO c (id, ts, j, lts, lj, n, f, d) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS timestamp[])) AS ts, unnest(CAST($3 AS json[])) AS j, unnest(CAST($4 AS timestamptz[])) AS lts, unnest(CAST($5 AS jsonb[])) AS lj, unnest(CAST($6 AS int4[])) AS n, unnest(CAST($7 AS float4[])) AS f, unnest(CAST($8 AS float8[])) AS d';
+			'INSERT INTO c (id, ts, j, lts, lj, n, f, d) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.timestamp[])) AS ts, pg_catalog.unnest(CAST($3 AS json[])) AS j, pg_catalog.unnest(CAST($4 AS pg_catalog.timestamptz[])) AS lts, pg_catalog.unnest(CAST($5 AS pg_catalog.jsonb[])) AS lj, pg_catalog.unnest(CAST($6 AS pg_catalog.int4[])) AS n, pg_catalog.unnest(CAST($7 AS pg_catalog.float4[])) AS f, pg_catalog.unnest(CAST($8 AS pg_catalog.float8[])) AS d';
 		const guards = (label: string) =>
 			[
-				'CAST($2 AS timestamp[])',
+				'CAST($2 AS pg_catalog.timestamp[])',
 				'CAST($3 AS json[])',
-				'CAST($4 AS timestamptz[])',
-				'CAST($5 AS jsonb[])',
-				'CAST($6 AS int4[])',
-				'CAST($7 AS float4[])',
-				'CAST($8 AS float8[])',
+				'CAST($4 AS pg_catalog.timestamptz[])',
+				'CAST($5 AS pg_catalog.jsonb[])',
+				'CAST($6 AS pg_catalog.int4[])',
+				'CAST($7 AS pg_catalog.float4[])',
+				'CAST($8 AS pg_catalog.float8[])',
 			]
 				.map((array) => expectedNullGuard(label, array, 'xC'))
 				.join(' AND ');
@@ -655,7 +655,7 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 
 	it('param cells bind their value in unnest arrays', () => {
 		const head =
-			'INSERT INTO posts (id, score) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS int4[])) AS score';
+			'INSERT INTO posts (id, score) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.int4[])) AS score';
 		expect(
 			insert(
 				[
@@ -680,7 +680,7 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 				UNNEST,
 			),
 		).toEqual({
-			sql: `${head} WHERE ${expectedNullGuard('insert into posts', 'CAST($2 AS int4[])', 'xC')}`,
+			sql: `${head} WHERE ${expectedNullGuard('insert into posts', 'CAST($2 AS pg_catalog.int4[])', 'xC')}`,
 			params: [
 				[1, 2],
 				[null, null],
@@ -718,8 +718,9 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 			adapter: createPgCompileOnlyAdapter(),
 		});
 		const from =
-			'FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id, pg_catalog.unnest(CAST($3 AS text[])) AS label';
-		const where = 'AS t WHERE items.id = t.id AND items.active = $1';
+			'FROM (SELECT pg_catalog.unnest(CAST($2 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($3 AS pg_catalog.text[])) AS label';
+		const where =
+			'AS t WHERE items.id OPERATOR(pg_catalog.=) t.id AND items.active = $1';
 		const plain = db
 			.update('items')
 			.batchSet('id', [{ id: 1, label: 'a' }])
@@ -738,7 +739,7 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 			.set({ note: 'x' })
 			.where(eq('active', true));
 		expect(dumped(batch.dump())).toEqual({
-			sql: `UPDATE items SET label = t.label,note = $4 ${from} WHERE ${expectedSingleNullGuard('update items', 'CAST($3 AS text[])', 2)}) ${where}`,
+			sql: `UPDATE items SET label = t.label,note = $4 ${from} WHERE ${expectedSingleNullGuard('update items', 'CAST($3 AS pg_catalog.text[])', 2)}) ${where}`,
 			params: [true, [1, 2], ['a', null], 'x'],
 		});
 	});
@@ -755,7 +756,7 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 			adapter: createPgCompileOnlyAdapter(),
 		});
 		const head =
-			'INSERT INTO items (id, label) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS text[])) AS label';
+			'INSERT INTO items (id, label) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS label';
 		const ids = Array.from({ length: 51 }, (_, index) => index + 1);
 		const labels = ids.map((id) => `v${id}`);
 		const rows = ids.map((id) => ({ id, label: `v${id}` }));
@@ -778,7 +779,7 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 		});
 		const one = [{ id: 1, label: null }];
 		expect(dumped(db.insert('items').values(one).dump(UNNEST))).toEqual({
-			sql: `${head} WHERE ${expectedSingleNullGuard('insert into items', 'CAST($2 AS text[])', 1)}`,
+			sql: `${head} WHERE ${expectedSingleNullGuard('insert into items', 'CAST($2 AS pg_catalog.text[])', 1)}`,
 			params: [[1], [null]],
 		});
 		expect(
@@ -791,7 +792,7 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 					.dump(UNNEST),
 			),
 		).toEqual({
-			sql: `${head} WHERE ${expectedSingleNullGuard('upsert into items', 'CAST($2 AS text[])', 1)} ON CONFLICT (id) DO NOTHING`,
+			sql: `${head} WHERE ${expectedSingleNullGuard('upsert into items', 'CAST($2 AS pg_catalog.text[])', 1)} ON CONFLICT (id) DO NOTHING`,
 			params: [[1], [null]],
 		});
 	});
@@ -818,8 +819,8 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 		);
 		expect(dumped(write.dump())).toEqual({
 			sql:
-				'INSERT INTO items (id, label, note) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS text[])) AS label, unnest(CAST($3 AS text[])) AS note ' +
-				`WHERE ${expectedSingleNullGuard('insert into items', 'CAST($2 AS text[])', 2)} AND ${expectedSingleNullGuard('insert into items', 'CAST($3 AS text[])', 4)}`,
+				'INSERT INTO items (id, label, note) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS label, pg_catalog.unnest(CAST($3 AS pg_catalog.text[])) AS note ' +
+				`WHERE ${expectedSingleNullGuard('insert into items', 'CAST($2 AS pg_catalog.text[])', 2)} AND ${expectedSingleNullGuard('insert into items', 'CAST($3 AS pg_catalog.text[])', 4)}`,
 			params: [
 				ids,
 				['a', null, ...Array(58).fill('a')],
@@ -891,7 +892,7 @@ describe('ADR 0011 delivery 4: mutation value leaves', () => {
 				UNNEST,
 			),
 		).toEqual({
-			sql: 'INSERT INTO posts (id, meta) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS jsonb[])) AS meta',
+			sql: 'INSERT INTO posts (id, meta) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.jsonb[])) AS meta',
 			params: [
 				[1, 2],
 				[x, y],

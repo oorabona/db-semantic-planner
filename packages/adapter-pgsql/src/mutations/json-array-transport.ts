@@ -173,7 +173,7 @@ export function arrayInsertionSelect(
 	if (!columns.some(({ json }) => json !== undefined)) {
 		return selectStmt({
 			targetList: columns.map(({ name, array }) =>
-				sqlResTarget(funcCall('unnest', [array]), name),
+				sqlResTarget(funcCall(['pg_catalog', 'unnest'], [array]), name),
 			),
 			...(where && { where }),
 		});

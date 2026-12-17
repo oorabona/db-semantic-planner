@@ -78,6 +78,7 @@ import {
 	commonKnownArrayType,
 	guardArrayFamilyBranchValue,
 	guardInferredArrayValue,
+	guardNativeArrayCalls,
 } from './column-array-null-guard.js';
 import { compileCondition } from './condition-compiler.js';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
@@ -982,6 +983,8 @@ export class PlanCompiler {
 		// Handle existsWrap: SELECT EXISTS(SELECT 1 ...) AS "exists"
 		if (plan.existsWrap) {
 			ast = this.wrapSelectInExists(ast);
+		} else {
+			ast = guardNativeArrayCalls(ast, this.state.parameters);
 		}
 
 		const sql = deparseQuoted(ast);
@@ -3530,7 +3533,7 @@ export class PlanCompiler {
 		const existsExpr: Node = {
 			SubLink: {
 				subLinkType: 'EXISTS_SUBLINK',
-				subselect: modifiedInner,
+				subselect: guardNativeArrayCalls(modifiedInner, this.state.parameters),
 			},
 		};
 

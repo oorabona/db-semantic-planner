@@ -19,6 +19,7 @@ import {
 import { issuedValueMark, PARAM_INTENT_IDENTITY } from '@dbsp/types/internal';
 import type { Node } from '@pgsql/types';
 import {
+	binaryExpr,
 	coalesceExpr,
 	nullConstNode,
 	type SqlDeleteOptions,
@@ -195,12 +196,10 @@ export interface MutationColumnMetadata extends MutationColumnAddress {
 		readonly schema?: string;
 	};
 	readonly implicitJson?: true;
-	/**
-	 * The element type of an INSERT/UPSERT `unnest` array cast when it differs
-	 * from what `databaseType` maps to (a physical `timestamp` or `json`, the
-	 * logical `number`, `float(1..24)`).
-	 */
+	/** Element type used by the generated column-array bind. */
 	readonly arrayBase?: string;
+	/** The producer establishes the element's PostgreSQL catalog identity. */
+	readonly catalogArrayKey?: true;
 }
 
 /** Brand of a mutation value already resolved to SQL (an expression or a `sql()` marker). */
@@ -762,14 +761,24 @@ export function compileUnnestUpdateParts(
 	];
 
 	// Build WHERE: "table"."match_col" = t."match_col" [AND ...]
-	const matchConditions: Node[] = dbMatchColumns.map((col) => ({
-		A_Expr: {
-			kind: 'AEXPR_OP',
-			name: [{ String: { sval: '=' } }],
-			lexpr: sqlColumnRef(col, dbTable),
-			rexpr: sqlColumnRef(col, queryLocal(sourceAlias)),
-		},
-	}));
+	const matchKeys = dbMatchColumns.map((column) => {
+		const metadata = columnTypes?.[column];
+		return {
+			column,
+			parameter: unnestArgs[dbAllColumns.indexOf(column)] as Node,
+			operator:
+				typeof metadata === 'object' && metadata.catalogArrayKey
+					? ['pg_catalog', '=']
+					: '=',
+		};
+	});
+	const matchConditions = matchKeys.map(({ column, operator }) =>
+		binaryExpr(
+			operator,
+			sqlColumnRef(column, dbTable),
+			sqlColumnRef(column, source),
+		),
+	);
 
 	const matchWhere: Node =
 		matchConditions.length === 1
@@ -827,10 +836,7 @@ export function compileUnnestUpdateParts(
 			target: dbTable,
 			sourceAlias: queryLocal(sourceAlias),
 			sourceColumns: dbAllColumns,
-			matchKeys: dbMatchColumns.map((column) => ({
-				column,
-				parameter: unnestArgs[dbAllColumns.indexOf(column)] as Node,
-			})),
+			matchKeys,
 		},
 	};
 }

@@ -137,6 +137,7 @@ import {
 	sourceClassifier,
 } from './binding-registry.js';
 import {
+	guardNativeArrayCalls,
 	guardTypedArrayValue,
 	isKnownNativeArrayType,
 } from './column-array-null-guard.js';
@@ -4516,7 +4517,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				},
 			],
 		});
-		const sql = deparseQuoted(ast);
+		const sql = deparseQuoted(guardNativeArrayCalls(ast, state.parameters));
 		const published = detachedPublishedParameters(state.parameters);
 		const compiled = projectionlessCompiledQuery<T>(
 			{ sql, parameters: published, parameterSources: state.parameters },

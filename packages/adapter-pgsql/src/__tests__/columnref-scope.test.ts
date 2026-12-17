@@ -1643,7 +1643,7 @@ describe('A typed ref inside a body resolves from its origin range (#1014)', () 
 					.where(
 						exists('writings', { where: eq(users.writings.published, true) }),
 					),
-			'UPDATE users SET email = t.email FROM (SELECT pg_catalog.unnest(CAST($2 AS int4[])) AS id, pg_catalog.unnest(CAST($3 AS text[])) AS email) AS t WHERE users.id = t.id AND EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND posts_exists_0.published = $1)',
+			'UPDATE users SET email = t.email FROM (SELECT pg_catalog.unnest(CAST($2 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($3 AS pg_catalog.text[])) AS email) AS t WHERE users.id OPERATOR(pg_catalog.=) t.id AND EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE users.id = posts_exists_0.author_id AND posts_exists_0.published = $1)',
 			[true, [1], ['a']],
 		);
 	});

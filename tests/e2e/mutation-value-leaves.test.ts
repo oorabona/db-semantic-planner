@@ -90,6 +90,505 @@ import { sql } from './testkit/sql.js';
 
 const SCHEMA = 'mutation_value_leaves_e2e';
 
+const p08Model = schema({
+	p08_read: {
+		id: { type: 'integer', primaryKey: true },
+		tags: { type: 'text', array: true },
+	},
+	p08_written: {
+		id: { type: 'integer', primaryKey: true },
+		tags: { type: 'text', array: true },
+	},
+	p08_interval: {
+		k: { type: 'text', dbType: 'interval day', primaryKey: true },
+		value: { type: 'text' },
+	},
+	p08_match: {
+		k: { type: 'text', primaryKey: true },
+		value: { type: 'text' },
+	},
+	p08_shadow: {
+		id: { type: 'integer', primaryKey: true },
+		label: { type: 'text', nullable: true },
+	},
+});
+
+function p08Orm(client: PoolClient) {
+	return createOrm({
+		schema: p08Model,
+		adapter: createPgAdapter(client, { borrowedClient: true }),
+		suppressDxWarnings: true,
+	});
+}
+
+async function p08Transaction(run: (client: PoolClient) => Promise<void>) {
+	const client = await (await getTestPool()).connect();
+	try {
+		await client.query('BEGIN');
+		await run(client);
+	} finally {
+		try {
+			await client.query('ROLLBACK');
+		} finally {
+			client.release(true);
+		}
+	}
+}
+
+async function p08ArraySource(client: PoolClient) {
+	await client.query(`CREATE TEMP TABLE p08_read (id int4 PRIMARY KEY, tags text[]);
+		INSERT INTO p08_read VALUES (1, ARRAY['blue']);
+		CREATE TEMP TABLE p08_written (id int4 PRIMARY KEY, tags text[])`);
+	return p08Orm(client);
+}
+
+async function p08RefusesNull(
+	client: PoolClient,
+	run: () => Promise<unknown>,
+	name: string,
+) {
+	await client.query('SAVEPOINT p08_null');
+	try {
+		await expect(run()).rejects.toMatchObject({
+			code: '22P02',
+			message: expect.stringContaining(`${name}: SQL NULL`),
+		});
+	} finally {
+		await client.query('ROLLBACK TO SAVEPOINT p08_null; RELEASE p08_null');
+	}
+}
+
+describe('array transport identity and bound cells', () => {
+	it('keeps the complete interval match key in both batch sources (#1407)', async () => {
+		await p08Transaction(async (client) => {
+			await client.query(`CREATE TEMP TABLE p08_interval (k interval day PRIMARY KEY, value text);
+				INSERT INTO p08_interval VALUES ('1 day', 'original')`);
+			const orm = p08Orm(client);
+			const batch = orm
+				.update('p08_interval')
+				.batchSet('k', [{ k: '1 day 01:00', value: 'wrong' }]);
+			const rows = async () =>
+				(await client.query('SELECT k::text, value FROM p08_interval')).rows;
+			await batch.execute();
+			expect(await rows()).toEqual([{ k: '1 day', value: 'original' }]);
+			expect([batch.dump().sql, batch.dump().parameters]).toEqual([
+				'UPDATE p08_interval SET value = t.value FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.interval[])) AS k, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS value) AS t WHERE p08_interval.k OPERATOR(pg_catalog.=) t.k',
+				[['1 day 01:00'], ['wrong']],
+			]);
+			await orm
+				.update('p08_interval')
+				.batchSet(
+					'k',
+					[
+						{ k: '1 day 01:00', value: 'wrong' },
+						{ k: '1 day', value: 'exact' },
+					],
+					{ duplicateMatchCheck: true },
+				)
+				.execute();
+			expect(await rows()).toEqual([{ k: '1 day', value: 'exact' }]);
+		});
+	});
+
+	it('casts introspected catalog fields through the catalog for all ordinary batches (#1295)', async () => {
+		await p08Transaction(async (client) => {
+			await client.query(`CREATE SCHEMA p08_catalog;
+				CREATE TABLE p08_catalog.entries (id int4 PRIMARY KEY, note pg_catalog.text);
+				CREATE DOMAIN p08_catalog.text AS pg_catalog.text CHECK (VALUE = 'only')`);
+			const adapter = createPgAdapter(client, { borrowedClient: true });
+			const model = await adapter.introspect({ schema: 'p08_catalog' });
+			const orm = createOrm({ model, adapter }).withSchema('p08_catalog');
+			await client.query('SET LOCAL search_path = p08_catalog, pg_catalog');
+			const records = Array.from({ length: 60 }, (_, i) => ({
+				id: i + 1,
+				note: 'stored',
+			}));
+			const insert = orm.insert('entries').values(records);
+			const nothing = orm
+				.upsert('entries')
+				.values(records)
+				.onConflict(['id'])
+				.doNothing();
+			const update = orm
+				.upsert('entries')
+				.values(records)
+				.onConflict(['id'])
+				.doUpdate();
+			await insert.execute();
+			await nothing.execute();
+			await update.execute();
+			expect(
+				(
+					await client.query(
+						'SELECT id, note FROM p08_catalog.entries ORDER BY id',
+					)
+				).rows,
+			).toEqual(records);
+			const sql =
+				'INSERT INTO p08_catalog.entries (id, note) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS note';
+			for (const [write, suffix] of [
+				[insert, ''],
+				[nothing, ' ON CONFLICT (id) DO NOTHING'],
+				[update, ' ON CONFLICT (id) DO UPDATE SET note = excluded.note'],
+			] as const) {
+				expect([write.dump().sql, write.dump().parameters]).toEqual([
+					sql + suffix,
+					[
+						Array.from({ length: 60 }, (_, i) => i + 1),
+						Array(60).fill('stored'),
+					],
+				]);
+			}
+		});
+	});
+
+	it('validates actual array_cat input in direct and compiled SELECTs (#1512)', async () => {
+		await p08Transaction(async (client) => {
+			const orm = await p08ArraySource(client);
+			const read = (cells: (string | null | undefined)[]) =>
+				orm
+					.select('p08_read')
+					.columns([fn('array_cat', exprRef('tags'), param(cells)).as('v')]);
+			const sparsely = ['fallback'];
+			sparsely.length = 2;
+			const alternatives = [
+				['fallback', null],
+				['fallback', undefined],
+				sparsely,
+				Object.assign(['fallback', null], {
+					toPostgres() {
+						throw new Error('Array serializer called');
+					},
+				}),
+			];
+			for (const cells of alternatives) {
+				await expect(read(cells).all()).resolves.toEqual([
+					{ v: ['blue', 'fallback', null] },
+				]);
+			}
+			const multi = orm.selectExpression(
+				fn(
+					'array_cat',
+					param([['fallback', null]]),
+					cast(literal('{{blue,last}}'), 'text[]'),
+				),
+			);
+			await expect(multi.execute()).resolves.toEqual([
+				{
+					array_cat: [
+						['fallback', null],
+						['blue', 'last'],
+					],
+				},
+			]);
+			const numbers = orm.selectExpression(
+				fn(
+					'array_cat',
+					cast(literal('{2}'), 'int4[]'),
+					param([65536, null]),
+				).as('cells'),
+			);
+			const described = await client.query(numbers.sql, [
+				...numbers.parameters,
+			]);
+			expect(described.rows).toEqual([{ cells: [2, 65536, null] }]);
+			expect(described.fields[0]?.dataTypeID).toBe(1007);
+			await expect(
+				orm
+					.selectExpression(
+						fn(
+							'array_cat',
+							fn('regexp_matches', literal('a a'), literal('a'), literal('g')),
+							param(['fallback', null]),
+						),
+					)
+					.execute(),
+			).resolves.toEqual([
+				{ array_cat: ['a', 'fallback', null] },
+				{ array_cat: ['a', 'fallback', null] },
+			]);
+			await client.query('SET LOCAL array_nulls=off');
+			await expect(read(['fallback', 'NULL']).all()).resolves.toEqual([
+				{ v: ['blue', 'fallback', 'NULL'] },
+			]);
+			await client.query(
+				`PREPARE p08_cat_control AS ${read(['fallback', null]).dump().sql}`,
+			);
+			await expect(
+				client.query("EXECUTE p08_cat_control(ARRAY['fallback',NULL]::text[])"),
+			).resolves.toMatchObject({ rows: [{ v: ['blue', 'fallback', null] }] });
+			for (const cells of alternatives) {
+				await p08RefusesNull(client, () => read(cells).all(), 'array_cat');
+			}
+			await p08RefusesNull(client, () => multi.execute(), 'array_cat');
+			await p08RefusesNull(
+				client,
+				() => read(['fallback', null, 'NULL', null]).all(),
+				'array_cat',
+			);
+			await p08RefusesNull(
+				client,
+				() =>
+					orm
+						.withCte('relay')
+						.as(orm.select('p08_read').columns(['tags']))
+						.query((q) =>
+							q
+								.select('relay')
+								.columns([
+									fn('array_cat', exprRef('tags'), param(['fallback', null])),
+								]),
+						)
+						.all(),
+				'array_cat',
+			);
+			await p08RefusesNull(
+				client,
+				() =>
+					orm
+						.selectExpression(
+							fn(
+								'pg_catalog.array_cat',
+								cast(literal('{blue}'), 'text[]'),
+								param(['fallback', null]),
+							).as('v'),
+						)
+						.execute(),
+				'array_cat',
+			);
+			await p08RefusesNull(
+				client,
+				() =>
+					orm
+						.select('p08_read')
+						.columns(['id'])
+						.where(
+							fn(
+								'pg_catalog.array_cat',
+								exprRef('tags'),
+								param(['fallback', null]),
+							).eq(cast(literal('{blue,fallback,"NULL"}'), 'text[]')),
+						)
+						.all(),
+				'array_cat',
+			);
+			await client.query(`CREATE SCHEMA p08_call;
+				CREATE FUNCTION p08_call.array_cat(pg_catalog.text[], pg_catalog.text) RETURNS pg_catalog.text LANGUAGE sql AS 'SELECT $2';
+				SET LOCAL search_path = p08_call, pg_catalog`);
+			await expect(read(['fallback', null]).all()).resolves.toEqual([
+				{ v: '{"fallback",NULL}' },
+			]);
+		});
+	});
+
+	it('calls catalog unnest only for generated transport (#1568)', async () => {
+		await p08Transaction(async (client) => {
+			await client.query(`SET LOCAL search_path TO DEFAULT;
+				CREATE FUNCTION public.unnest(pg_catalog.text[]) RETURNS SETOF pg_catalog.text
+				LANGUAGE sql AS $$ SELECT $1[1] || '-rewritten' $$;
+				CREATE TEMP TABLE p08_shadow (id int4 PRIMARY KEY, label text)`);
+			const orm = p08Orm(client);
+			const rows = Array.from({ length: 60 }, (_, i) => ({
+				id: i + 1,
+				label: 'original',
+			}));
+			const write = orm.insert('p08_shadow').values(rows);
+			await write.execute();
+			expect(
+				(await client.query('SELECT id, label FROM p08_shadow ORDER BY id'))
+					.rows,
+			).toEqual(rows);
+			expect([write.dump().sql, write.dump().parameters]).toEqual([
+				'INSERT INTO p08_shadow (id, label) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS label',
+				[
+					Array.from({ length: 60 }, (_, i) => i + 1),
+					Array(60).fill('original'),
+				],
+			]);
+			await expect(
+				orm
+					.select('p08_shadow')
+					.where(eq('id', 1))
+					.columns([
+						fn('unnest', cast(param(['original']), 'text[]')).as('label'),
+					])
+					.all(),
+			).resolves.toEqual([{ label: 'original-rewritten' }]);
+		});
+	});
+
+	it('validates the native array argument to append and prepend (#1569)', async () => {
+		await p08Transaction(async (client) => {
+			const orm = await p08ArraySource(client);
+			const blue = cast(literal('blue'), 'text');
+			const append = orm.selectExpression(
+				fn('array_append', param(['fallback', null]), blue).as('v'),
+			);
+			const prepend = orm.selectExpression(
+				fn('array_prepend', blue, param(['fallback', null])).as('v'),
+			);
+			await expect(append.execute()).resolves.toEqual([
+				{ v: ['fallback', null, 'blue'] },
+			]);
+			await expect(prepend.execute()).resolves.toEqual([
+				{ v: ['blue', 'fallback', null] },
+			]);
+			await client.query('SET LOCAL array_nulls=off');
+			const tags = cast(literal('{blue}'), 'text[]');
+			const scalar = param(['fallback', null]);
+			await expect(
+				orm
+					.selectExpression(fn('array_append', tags, scalar).as('v'))
+					.execute(),
+			).resolves.toEqual([{ v: ['blue', '{"fallback",NULL}'] }]);
+			await expect(
+				orm
+					.selectExpression(fn('array_prepend', scalar, tags).as('v'))
+					.execute(),
+			).resolves.toEqual([{ v: ['{"fallback",NULL}', 'blue'] }]);
+			await p08RefusesNull(client, () => append.execute(), 'array_append');
+			await p08RefusesNull(client, () => prepend.execute(), 'array_prepend');
+		});
+	});
+
+	it('validates the array argument in the CTE feeding an insert (#1570)', async () => {
+		await p08Transaction(async (client) => {
+			const orm = await p08ArraySource(client);
+			const source = orm
+				.select('p08_read')
+				.columns([
+					'id',
+					fn('array_cat', exprRef('tags'), param(['fallback', null])).as(
+						'tags',
+					),
+				]);
+			const write = orm
+				.withCte('from_tags')
+				.as(source)
+				.query((q) =>
+					q
+						.insert('p08_written')
+						.from('from_tags', { columns: ['id', 'tags'] }),
+				);
+			await client.query('SET LOCAL array_nulls=off');
+			await p08RefusesNull(client, () => write.execute(), 'array_cat');
+			expect(
+				(await client.query('SELECT id, tags FROM p08_written')).rows,
+			).toEqual([]);
+			await client.query('SET LOCAL array_nulls=on');
+			await write.execute();
+			expect(
+				(await client.query('SELECT id, tags FROM p08_written')).rows,
+			).toEqual([{ id: 1, tags: ['blue', 'fallback', null] }]);
+		});
+	});
+
+	it('uses the same catalog equality for the update and its duplicate check (#1571)', async () => {
+		await p08Transaction(async (client) => {
+			await client.query(`CREATE SCHEMA p08_cmp;
+				CREATE FUNCTION p08_cmp.match_all(pg_catalog.text, pg_catalog.text) RETURNS boolean LANGUAGE sql AS 'SELECT true';
+				CREATE OPERATOR p08_cmp.= (LEFTARG=pg_catalog.text, RIGHTARG=pg_catalog.text, FUNCTION=p08_cmp.match_all);
+				CREATE TEMP TABLE p08_match (k pg_catalog.text PRIMARY KEY, value pg_catalog.text);
+				INSERT INTO p08_match VALUES ('a','original'), ('b','original');
+				SET LOCAL search_path = p08_cmp, pg_catalog`);
+			const orm = p08Orm(client);
+			const exact = orm
+				.update('p08_match')
+				.batchSet('k', [{ k: 'a', value: 'changed' }]);
+			await exact.execute();
+			const rows = async () =>
+				(await client.query('SELECT * FROM p08_match ORDER BY k')).rows;
+			expect(await rows()).toEqual([
+				{ k: 'a', value: 'changed' },
+				{ k: 'b', value: 'original' },
+			]);
+			await orm
+				.update('p08_match')
+				.batchSet(
+					'k',
+					[
+						{ k: 'a', value: 'checked' },
+						{ k: 'c', value: 'unmatched' },
+					],
+					{ duplicateMatchCheck: true },
+				)
+				.execute();
+			expect(await rows()).toEqual([
+				{ k: 'a', value: 'checked' },
+				{ k: 'b', value: 'original' },
+			]);
+			await client.query(`CREATE TYPE p08_cmp.token AS (n integer);
+				CREATE FUNCTION p08_cmp.token_match(p08_cmp.token,p08_cmp.token) RETURNS boolean LANGUAGE sql AS 'SELECT true';
+				CREATE OPERATOR p08_cmp.= (LEFTARG=p08_cmp.token, RIGHTARG=p08_cmp.token, FUNCTION=p08_cmp.token_match);
+				CREATE TEMP TABLE p08_custom (k p08_cmp.token PRIMARY KEY, value pg_catalog.text);
+				INSERT INTO p08_custom VALUES ('(1)', 'original'), ('(2)', 'original')`);
+			const custom = createOrm({
+				schema: schema({
+					p08_custom: {
+						k: { type: 'text', dbType: 'p08_cmp.token', primaryKey: true },
+						value: { type: 'text' },
+					},
+				}),
+				adapter: createPgAdapter(client, { borrowedClient: true }),
+			});
+			await custom
+				.update('p08_custom')
+				.batchSet('k', [{ k: '(1)', value: 'changed' }])
+				.execute();
+			expect(
+				(
+					await client.query(
+						'SELECT k::pg_catalog.text AS k, value FROM p08_custom ORDER BY k',
+					)
+				).rows,
+			).toEqual([
+				{ k: '(1)', value: 'changed' },
+				{ k: '(2)', value: 'changed' },
+			]);
+		});
+	});
+
+	it('only refuses a corrupted array in the selected CASE branch (P08 CASE)', async () => {
+		await p08Transaction(async (client) => {
+			const orm = await p08ArraySource(client);
+			const read = (id: number) =>
+				orm.select('p08_read').columns([
+					caseWhen(eq('id', id), exprRef('tags'))
+						.else(fn('array_cat', exprRef('tags'), param(['fallback', null])))
+						.as('v'),
+				]);
+			await client.query('SET LOCAL array_nulls=off');
+			await expect(read(1).all()).resolves.toEqual([{ v: ['blue'] }]);
+			await p08RefusesNull(client, () => read(2).all(), 'array_cat');
+			await client.query(
+				`SET LOCAL array_nulls=on; INSERT INTO p08_read VALUES (2, ARRAY['second']); CREATE TEMP SEQUENCE p08_scope_counts`,
+			);
+			const scoped = orm.select('p08_read').columns([
+				caseWhen(
+					fn('count', literal(1)).eq(literal(2)),
+					fn(
+						'array_cat',
+						fn(
+							'array_agg',
+							cast(fn('nextval', literal('p08_scope_counts')), 'text'),
+						),
+						param(['fallback', null]),
+					),
+				)
+					.else(cast(literal('{other}'), 'text[]'))
+					.as('v'),
+			]);
+			await expect(scoped.all()).resolves.toEqual([
+				{ v: ['1', '2', 'fallback', null] },
+			]);
+			expect(
+				(await client.query('SELECT last_value::int4 FROM p08_scope_counts'))
+					.rows,
+			).toEqual([{ last_value: 2 }]);
+		});
+	});
+});
+
 function submittedSql(statement: unknown): string | undefined {
 	if (typeof statement === 'string') return statement;
 	if (
@@ -1684,7 +2183,7 @@ insert into probe_destination from snapshot | select id`;
 			expect
 				.soft([batch.dump().sql, batch.dump().parameters])
 				.toStrictEqual([
-					'UPDATE probe_quantity SET qty = t.qty FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.bpchar[])) AS code, pg_catalog.unnest(CAST($2 AS int4[])) AS qty) AS t WHERE probe_quantity.code = t.code',
+					'UPDATE probe_quantity SET qty = t.qty FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.bpchar[])) AS code, pg_catalog.unnest(CAST($2 AS pg_catalog.int4[])) AS qty) AS t WHERE probe_quantity.code OPERATOR(pg_catalog.=) t.code',
 					[['A '], [22]],
 				]);
 			await batch.execute();
@@ -1702,7 +2201,7 @@ insert into probe_destination from snapshot | select id`;
 			expect
 				.soft(write.dump().sql)
 				.toBe(
-					'INSERT INTO probe_serial (id, small) SELECT unnest(CAST($1 AS pg_catalog.int8[])) AS id, unnest(CAST($2 AS pg_catalog.int2[])) AS small',
+					'INSERT INTO probe_serial (id, small) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int8[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.int2[])) AS small',
 				);
 			await write.execute();
 			expect(
@@ -5403,7 +5902,7 @@ saved | select id, boxes`;
 					.onConflict(['id'])
 					.doUpdate({ tags: nativeArray(['b', null]) });
 				expect([batch.dump().sql, batch.dump().parameters]).toStrictEqual([
-					"UPDATE pg_temp.array_parameter_1338 SET label = t.label,tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $3)) SELECT CASE WHEN CASE WHEN NOT (($3)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($3)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $3 ELSE NULL END) FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS label) AS t WHERE array_parameter_1338.id = t.id",
+					"UPDATE pg_temp.array_parameter_1338 SET label = t.label,tags = (WITH bound_array_type AS (SELECT COALESCE((NULL::pg_temp.array_parameter_1338).tags, $3)) SELECT CASE WHEN CASE WHEN NOT (($3)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('array assignment: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($3)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END THEN $3 ELSE NULL END) FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS label) AS t WHERE array_parameter_1338.id OPERATOR(pg_catalog.=) t.id",
 					[[1], ['batch'], ['a', null]],
 				]);
 				expect([conflict.dump().sql, conflict.dump().parameters]).toStrictEqual(
@@ -6969,7 +7468,7 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 	const typedDoc =
 		"CAST(CASE WHEN pg_catalog.pg_typeof(dbsp_array.dbsp_value1) OPERATOR(pg_catalog.=) 'pg_catalog.text'::pg_catalog.regtype THEN CAST(CAST(dbsp_array.dbsp_value1 AS pg_catalog.text) AS pg_catalog.jsonb) ELSE pg_catalog.to_jsonb(dbsp_array.dbsp_value1) END AS jsonb)";
 	const from = (table: 'docs' | 'converted', id = 1, doc = 2) =>
-		`FROM (SELECT pg_catalog.unnest(CAST($${id} AS int4[])) AS dbsp_value0, pg_catalog.unnest(CASE WHEN false THEN ARRAY[(NULL::"json_array_transport"."${table}").doc] ELSE $${doc} END) AS dbsp_value1) AS dbsp_array`;
+		`FROM (SELECT pg_catalog.unnest(CAST($${id} AS pg_catalog.int4[])) AS dbsp_value0, pg_catalog.unnest(CASE WHEN false THEN ARRAY[(NULL::"json_array_transport"."${table}").doc] ELSE $${doc} END) AS dbsp_value1) AS dbsp_array`;
 	const insert = (table: 'docs' | 'converted') =>
 		`INSERT INTO json_array_transport.${table} (id, doc) SELECT dbsp_array.dbsp_value0 AS id, ${assignment(table)} AS doc ${from(table)}`;
 	const mixedInsert = (mask: string) => {
@@ -6980,7 +7479,7 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 			`THEN dbsp_array.dbsp_value1 ELSE (pg_catalog.jsonb_populate_record(NULL::"json_array_transport"."docs", pg_catalog.jsonb_build_object('doc', CAST(CAST(dbsp_array.dbsp_value1 AS pg_catalog.text) AS pg_catalog.jsonb)))).doc END`,
 		].join(' ');
 		const generatedSource =
-			'FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS dbsp_value0, pg_catalog.unnest(CASE WHEN false THEN ARRAY[(NULL::"json_array_transport"."docs").doc] ELSE $2 END) AS dbsp_value1, pg_catalog.generate_subscripts(CASE WHEN false THEN ARRAY[(NULL::"json_array_transport"."docs").doc] ELSE $2 END, 1) AS dbsp_position) AS dbsp_array';
+			'FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS dbsp_value0, pg_catalog.unnest(CASE WHEN false THEN ARRAY[(NULL::"json_array_transport"."docs").doc] ELSE $2 END) AS dbsp_value1, pg_catalog.generate_subscripts(CASE WHEN false THEN ARRAY[(NULL::"json_array_transport"."docs").doc] ELSE $2 END, 1) AS dbsp_position) AS dbsp_array';
 		return `INSERT INTO json_array_transport.docs (id, doc) SELECT dbsp_array.dbsp_value0 AS id, ${assignment('docs', jsonAssignment)} AS doc ${generatedSource}`;
 	};
 	const update = (
@@ -6988,7 +7487,7 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 		scalarSet: string,
 		filtered = false,
 	) =>
-		`UPDATE json_array_transport.${table} SET doc = ${assignment(table)}${scalarSet} ${filtered ? from(table, 2, 3) : from(table)}, LATERAL (SELECT dbsp_array.dbsp_value0 AS id, ${typedDoc} AS doc) AS t WHERE ${table}.id = t.id${filtered ? ` AND ${table}.id = $1` : ''}`;
+		`UPDATE json_array_transport.${table} SET doc = ${assignment(table)}${scalarSet} ${filtered ? from(table, 2, 3) : from(table)}, LATERAL (SELECT dbsp_array.dbsp_value0 AS id, ${typedDoc} AS doc) AS t WHERE ${table}.id OPERATOR(pg_catalog.=) t.id${filtered ? ` AND ${table}.id = $1` : ''}`;
 	const sentJsonDocuments = (calls: readonly unknown[][], sql: string) => {
 		const sent = calls.find(([statement]) => statement === sql)?.[1] as
 			| unknown[][]
@@ -7348,7 +7847,7 @@ describe('JSON text in column-array writes (#1344 and #1293)', () => {
 					typeof body === 'string' &&
 					body.includes('ON CONFLICT (id) DO UPDATE'),
 			)?.[0],
-		).toContain('unnest(CAST($2 AS jsonb[])) AS doc');
+		).toContain('pg_catalog.unnest(CAST($2 AS pg_catalog.jsonb[])) AS doc');
 		await client.query(`DELETE FROM ${scope}.docs WHERE id >= 2`);
 		await database()
 			.upsert('docs')
@@ -8098,7 +8597,7 @@ insert into archive from feed where id in (written) | select id`,
 				{ duplicateMatchCheck: true },
 			);
 		expect(keyed.dump().sql).toContain(
-			'pg_catalog.unnest(CAST($1 AS jsonb[]))',
+			'pg_catalog.unnest(CAST($1 AS pg_catalog.jsonb[]))',
 		);
 		await expect(keyed.execute()).rejects.toMatchObject({
 			code: '22P02',
@@ -8800,7 +9299,7 @@ insert into archive from feed where id in (written) | select id`,
 			.insert('docs')
 			.values(ids.map((id) => ({ id, doc: { original: true } })));
 		expect(write.dump()).toMatchObject({
-			sql: 'INSERT INTO json_array_transport.docs (id, doc) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS jsonb[])) AS doc',
+			sql: 'INSERT INTO json_array_transport.docs (id, doc) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.jsonb[])) AS doc',
 			parameters: [
 				ids,
 				Array<{ original: boolean }>(51).fill({ original: true }),
@@ -9473,7 +9972,7 @@ describe('matchInput', () => {
 		]);
 	});
 
-	it('uses native PostgreSQL types from introspection in matching casts only', async () => {
+	it('uses native PostgreSQL types from introspection in ordinary and matching casts', async () => {
 		await inSession('-c array_nulls=on -c timezone=UTC', async (client) => {
 			await client.query('BEGIN');
 			try {
@@ -9513,10 +10012,10 @@ describe('matchInput', () => {
 					.returning(['id'])
 					.dump();
 				expect(ordinaryInsert.sql).toBe(
-					'INSERT INTO insert_match_input.catalog_transport (k, note, n) SELECT unnest(CAST($1 AS text[])) AS k, unnest(CAST($2 AS text[])) AS note, unnest(CAST($3 AS int4[])) AS n RETURNING catalog_transport.id AS id',
+					'INSERT INTO insert_match_input.catalog_transport (k, note, n) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.text[])) AS k, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS note, pg_catalog.unnest(CAST($3 AS pg_catalog.int4[])) AS n RETURNING catalog_transport.id AS id',
 				);
 				expect(ordinaryUpsert.sql).toBe(
-					'INSERT INTO insert_match_input.catalog_transport (k, note, n) SELECT unnest(CAST($1 AS text[])) AS k, unnest(CAST($2 AS text[])) AS note, unnest(CAST($3 AS int4[])) AS n ON CONFLICT (k) DO NOTHING RETURNING catalog_transport.id AS id',
+					'INSERT INTO insert_match_input.catalog_transport (k, note, n) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.text[])) AS k, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS note, pg_catalog.unnest(CAST($3 AS pg_catalog.int4[])) AS n ON CONFLICT (k) DO NOTHING RETURNING catalog_transport.id AS id',
 				);
 				const projection = ['k', 'note', 'n'];
 				await expect(
@@ -13174,8 +13673,8 @@ describe('matchInput', () => {
 					),
 				);
 				const write = db.insert('null_setting').values(rows(dumpValue));
-				const insert = `INSERT INTO ${scope}.null_setting (k, v) SELECT unnest(CAST($1 AS text[])) AS k, unnest(CAST($2 AS text[])) AS v`;
-				const guarded = `${insert} WHERE CASE WHEN NOT ((CAST($2 AS text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('insert into ${scope}.null_setting: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($2 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END`;
+				const insert = `INSERT INTO ${scope}.null_setting (k, v) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.text[])) AS k, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS v`;
+				const guarded = `${insert} WHERE CASE WHEN NOT ((CAST($2 AS pg_catalog.text[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('insert into ${scope}.null_setting: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($2 AS pg_catalog.text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END`;
 				const parameters = (value: string | null) => [
 					Array.from({ length: 60 }, (_, i) => String(i + 1)),
 					['a', value, ...Array(58).fill('a')],
@@ -14125,7 +14624,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				if (transport === 'columns') {
 					expect(submitted).toEqual([
 						[
-							`${prefix} SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS jsonb[])) AS meta`,
+							`${prefix} SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.jsonb[])) AS meta`,
 							[ids, [document, ...Array(50).fill({ kept: true })]],
 						],
 					]);
@@ -16251,7 +16750,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					submittedWrites(send.mock.calls, `INSERT INTO ${posts} `),
 				).toEqual([
 					{
-						sql: `INSERT INTO ${posts} (id, meta) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS jsonb[])) AS meta ON CONFLICT (id) DO UPDATE SET meta = $3`,
+						sql: `INSERT INTO ${posts} (id, meta) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.jsonb[])) AS meta ON CONFLICT (id) DO UPDATE SET meta = $3`,
 						parameters: [
 							Array.from({ length: 51 }, (_, index) => index + 1),
 							Array.from({ length: 51 }, () => ({ proposed: true })),
@@ -16357,13 +16856,13 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 								.update('posts')
 								.batchSet('id', [{ id: 1, title: 'changed' }])
 								.set({ meta: doc }),
-						sql: `UPDATE ${posts} SET title = t.title,meta = $3 FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS text[])) AS title) AS t WHERE posts.id = t.id`,
+						sql: `UPDATE ${posts} SET title = t.title,meta = $3 FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS title) AS t WHERE posts.id OPERATOR(pg_catalog.=) t.id`,
 						params: [[1], ['changed'], doc],
 					},
 					{
 						prior: true,
 						build: () => orm.update('posts').batchSet('id', [row]),
-						sql: `UPDATE ${posts} SET meta = t.meta FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS jsonb[])) AS meta) AS t WHERE posts.id = t.id`,
+						sql: `UPDATE ${posts} SET meta = t.meta FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.jsonb[])) AS meta) AS t WHERE posts.id OPERATOR(pg_catalog.=) t.id`,
 						params: [[1], [doc]],
 					},
 				];
@@ -16616,7 +17115,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				.update('posts')
 				.batchSet('meta', [{ meta: { arbitrary: 'key' }, title: 'selected' }]);
 			expect(batch.dump()).toMatchObject({
-				sql: `UPDATE ${posts} SET title = t.title FROM (SELECT pg_catalog.unnest(CAST($1 AS jsonb[])) AS meta, pg_catalog.unnest(CAST($2 AS text[])) AS title) AS t WHERE posts.meta = t.meta`,
+				sql: `UPDATE ${posts} SET title = t.title FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.jsonb[])) AS meta, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS title) AS t WHERE posts.meta OPERATOR(pg_catalog.=) t.meta`,
 				parameters: [[{ arbitrary: 'key' }], ['selected']],
 			});
 			await batch.execute();
@@ -17445,14 +17944,14 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					.update('posts')
 					.batchSet('id', [{ id: 1, meta: nonEnumerable }]);
 				expect(write.dump()).toMatchObject({
-					sql: `UPDATE ${posts} SET meta = t.meta FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS jsonb[])) AS meta) AS t WHERE posts.id = t.id`,
+					sql: `UPDATE ${posts} SET meta = t.meta FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.jsonb[])) AS meta) AS t WHERE posts.id OPERATOR(pg_catalog.=) t.id`,
 					parameters: [[1], [{ kind: 'param', tag: 'kept' }]],
 				});
 				await write.execute();
 				const submitted = submittedWrites(send.mock.calls, `UPDATE ${posts} `);
 				expect(submitted).toEqual([
 					{
-						sql: `UPDATE ${posts} SET meta = t.meta FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS jsonb[])) AS meta) AS t WHERE posts.id = t.id`,
+						sql: `UPDATE ${posts} SET meta = t.meta FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.jsonb[])) AS meta) AS t WHERE posts.id OPERATOR(pg_catalog.=) t.id`,
 						parameters: [[1], [{ kind: 'param', tag: 'kept' }]],
 					},
 				]);
@@ -17627,7 +18126,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 							submittedWrites(send.mock.calls, `UPDATE ${posts} `),
 						).toEqual([
 							{
-								sql: `UPDATE ${posts} SET meta = t.meta FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id, pg_catalog.unnest(CAST($2 AS jsonb[])) AS meta) AS t WHERE posts.id = t.id`,
+								sql: `UPDATE ${posts} SET meta = t.meta FROM (SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.jsonb[])) AS meta) AS t WHERE posts.id OPERATOR(pg_catalog.=) t.id`,
 								parameters: [[1], [expectedRef]],
 							},
 						]);
@@ -17802,9 +18301,9 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					const ids = Array.from({ length: 51 }, (_, index) => index + 1);
 					const nullGuard =
 						title === null
-							? ` WHERE CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT pg_catalog.unnest(CAST($3 AS text[])) AS value, pg_catalog.generate_subscripts(CAST($3 AS text[]), 1) AS position) AS bound_cells WHERE pg_catalog.get_bit('xFFFFFFFFFFFFE'::pg_catalog.varbit, position OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('upsert into ${posts}: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($3 AS text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END`
+							? ` WHERE CASE WHEN NOT (EXISTS (SELECT 1 FROM (SELECT pg_catalog.unnest(CAST($3 AS pg_catalog.text[])) AS value, pg_catalog.generate_subscripts(CAST($3 AS pg_catalog.text[]), 1) AS position) AS bound_cells WHERE pg_catalog.get_bit('xFFFFFFFFFFFFE'::pg_catalog.varbit, position OPERATOR(pg_catalog.-) 1) OPERATOR(pg_catalog.=) 1 AND value IS DISTINCT FROM NULL)) THEN true ELSE CAST(pg_catalog.concat('upsert into ${posts}: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($3 AS pg_catalog.text[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END`
 							: '';
-					const arraySql = `${prefix}SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS jsonb[])) AS meta, unnest(CAST($3 AS text[])) AS title${nullGuard}${conflict}`;
+					const arraySql = `${prefix}SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.jsonb[])) AS meta, pg_catalog.unnest(CAST($3 AS pg_catalog.text[])) AS title${nullGuard}${conflict}`;
 					const arrays = [
 						ids,
 						Array(51).fill({ ordinary: true }),
@@ -18135,7 +18634,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					);
 					const jsonDump = writeJson.dump();
 					expect(jsonDump.sql).toBe(
-						`INSERT INTO typed_batch (id, plain_doc) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS json[])) AS plain_doc WHERE ${bitmapGuard('insert into typed_batch', 'CAST($2 AS json[])', 'x600000000000000')}`,
+						`INSERT INTO typed_batch (id, plain_doc) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS json[])) AS plain_doc WHERE ${bitmapGuard('insert into typed_batch', 'CAST($2 AS json[])', 'x600000000000000')}`,
 					);
 					expect(jsonDump.parameters).toStrictEqual([
 						jsonIds,
@@ -18165,7 +18664,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 				);
 				const intervalDump = intervals.dump();
 				expect(intervalDump.sql).toBe(
-					"INSERT INTO typed_batch (id, duration) SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS interval day[])) AS duration WHERE CASE WHEN NOT (($2)[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('insert into typed_batch: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality($2)) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END",
+					"INSERT INTO typed_batch (id, duration) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.interval[])) AS duration WHERE CASE WHEN NOT ((CAST($2 AS pg_catalog.interval[]))[2] IS DISTINCT FROM NULL) THEN true ELSE CAST(pg_catalog.concat('insert into typed_batch: SQL NULL cells were bound as text; array_nulls must be on; array length ', pg_catalog.cardinality(CAST($2 AS pg_catalog.interval[]))) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 END",
 				);
 				const expectedDurations: (string | null)[] =
 					Array(51).fill('2 days 4 hours');
@@ -18308,11 +18807,13 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					{
 						label: 'insert into items',
 						n: 4,
+						authoredType: true,
 						build: () => scoped.insert('items').from(source),
 					},
 					{
 						label: 'upsert into items',
 						n: 4,
+						authoredType: true,
 						build: () =>
 							scoped
 								.upsert('items')
@@ -18323,6 +18824,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					{
 						label: 'upsert into items',
 						n: 4,
+						authoredType: true,
 						existing: true,
 						build: () =>
 							scoped.upsert('items').from(source).onConflict(['id']).doUpdate(),
@@ -18330,12 +18832,14 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					{
 						label: 'batch incoming',
 						n: 4,
+						authoredType: true,
 						selected: allFour,
 						build: () => scoped.from(source).orderBy('id'),
 					},
 					{
 						label: 'batch incoming',
 						n: 4,
+						authoredType: true,
 						selected: allFour,
 						existing: true,
 						build: () => joined,
@@ -18343,6 +18847,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					{
 						label: 'batch incoming',
 						n: 4,
+						authoredType: true,
 						selected: [2, 4],
 						existing: true,
 						build: () => joined.where(any('id', [2, 4])),
@@ -18361,6 +18866,7 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					{
 						label: 'insert into items',
 						n: 4,
+						authoredType: true,
 						pruned: true,
 						build: () =>
 							scoped.insert('items').from(source).where(inArray('id', [])),
@@ -18374,7 +18880,9 @@ describe('ADR 0011 delivery 4: mutation values on PostgreSQL', () => {
 					const array =
 						test.selected?.length === 2
 							? 'CAST($3 AS text[])'
-							: 'CAST($2 AS text[])';
+							: test.authoredType
+								? 'CAST($2 AS text[])'
+								: 'CAST($2 AS pg_catalog.text[])';
 					expect(text).toContain(bitmapGuard(test.label, array, positions));
 					if (test.selected?.length === 2) {
 						expect(text).toContain(

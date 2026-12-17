@@ -359,6 +359,62 @@ export function arrayAssignmentBaseType(declared: string): string {
 		: transported;
 }
 
+/** Resolve the element of a generated column-array bind before assignment. */
+export function columnArrayTransport(
+	declaration: string,
+	column: ColumnIR,
+): { arrayBase: string; catalogArrayKey?: true } {
+	const catalog = (name: string) => ({
+		arrayBase: `pg_catalog.${quoteTypeIdentifier(name)}`,
+		catalogArrayKey: true as const,
+	});
+	if (column.originalPgCatalogTypeName !== undefined)
+		return catalog(column.originalPgCatalogTypeName);
+
+	const serial = serialTransportType(declaration);
+	if (serial !== undefined) return { arrayBase: serial, catalogArrayKey: true };
+	const bounded = batchTransportType(declaration);
+	const { base } = splitDbType(bounded);
+	const qualified = splitQualifiedIdentifier(base);
+	if (qualified !== null) {
+		return normalizeIdentifierForComparison(qualified.schema) === 'pg_catalog'
+			? catalog(normalizeIdentifierForComparison(qualified.name))
+			: { arrayBase: base };
+	}
+	if (INTERVAL_BASE_RE.test(base)) return catalog('interval');
+	const keyword = base.toLowerCase();
+	if (
+		!column.originalDbType?.trim() ||
+		column.originalDbTypeSchema === 'pg_catalog' ||
+		KEYWORD_TYPE_NAMES.has(keyword) ||
+		keyword === 'numeric' ||
+		keyword === 'timestamp' ||
+		keyword === 'time' ||
+		keyword === 'bit' ||
+		keyword === 'varchar'
+	) {
+		return catalog(
+			normalizeIdentifierForComparison(catalogTypeFromDeclaration(bounded)),
+		);
+	}
+	return { arrayBase: base };
+}
+
+const catalogElementNames = new Map([
+	['integer', 'int4'],
+	['bigint', 'int8'],
+	['smallint', 'int2'],
+	['boolean', 'bool'],
+	['double precision', 'float8'],
+	['real', 'float4'],
+	['char', 'bpchar'],
+]);
+
+export function catalogTypeFromDeclaration(declaration: string): string {
+	const { base } = canonicalDbTypeParts(declaration, 'cast');
+	return catalogElementNames.get(base) ?? base;
+}
+
 /**
  * Return a truncation-safe PostgreSQL CAST target for a database type string.
  */

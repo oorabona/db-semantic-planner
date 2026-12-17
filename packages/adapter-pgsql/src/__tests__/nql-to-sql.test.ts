@@ -2969,7 +2969,7 @@ describe('NQL → SQL multi-row INSERT E2E', () => {
 		const database = createOrm({ schema: definition, adapter: nqlAdapter });
 		const sql = 'INSERT INTO docs (id, label, doc)';
 		const source =
-			'SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS pg_catalog.varchar[])) AS label, unnest(CAST($3 AS jsonb[])) AS doc';
+			'SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.varchar[])) AS label, pg_catalog.unnest(CAST($3 AS pg_catalog.jsonb[])) AS doc';
 		const refusal = `(pg_catalog.jsonb_populate_record(NULL::"docs", '[]'::pg_catalog.jsonb)).doc`;
 		const jsonAssignment = [
 			"CASE WHEN 'jsonb'::pg_catalog.regtype OPERATOR(pg_catalog.<>) 'pg_catalog.jsonb'::pg_catalog.regtype",
@@ -2981,7 +2981,7 @@ describe('NQL → SQL multi-row INSERT E2E', () => {
 			`ELSE ${refusal} END`,
 		].join(' ');
 		const inputSource =
-			'SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS dbsp_value0, pg_catalog.unnest(CAST($2 AS pg_catalog.varchar[])) AS dbsp_value1, pg_catalog.unnest(CASE WHEN false THEN ARRAY[(NULL::"docs").doc] ELSE $3 END) AS dbsp_value2';
+			'SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS dbsp_value0, pg_catalog.unnest(CAST($2 AS pg_catalog.varchar[])) AS dbsp_value1, pg_catalog.unnest(CASE WHEN false THEN ARRAY[(NULL::"docs").doc] ELSE $3 END) AS dbsp_value2';
 		const ids = Array.from({ length: 51 }, (_, index) => index + 1);
 		const labels = ids.map((id) => (id === 2 ? null : `l${id}`));
 		const docs = ids.map((id) => `{"k": ${id}}`);

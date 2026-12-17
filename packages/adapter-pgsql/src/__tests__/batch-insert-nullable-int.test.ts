@@ -191,7 +191,7 @@ describe('BATCH-INSERT-NULLABLE-INT: schema-driven int4[] for nullable integer c
 		const { sql } = adapter.compileInsert(intent, UNNEST_OPTIONS);
 
 		expect(sql).toContain(
-			'unnest(CAST($3 AS integer[])) AS enclosing_symbol_id',
+			'pg_catalog.unnest(CAST($3 AS pg_catalog.int4[])) AS enclosing_symbol_id',
 		);
 		expect(sql).not.toContain('text[]');
 	});
@@ -243,7 +243,7 @@ describe('BATCH-INSERT-NULLABLE-INT: schema-driven int4[] for nullable integer c
 		);
 
 		expect({ sql: result.sql, parameters: result.parameters }).toEqual({
-			sql: 'INSERT INTO "tenantOne".events (state) SELECT unnest(CAST($1 AS "tenantOne".status[])) AS state',
+			sql: 'INSERT INTO "tenantOne".events (state) SELECT pg_catalog.unnest(CAST($1 AS "tenantOne".status[])) AS state',
 			parameters: [['active']],
 		});
 	});
@@ -288,7 +288,7 @@ describe('BATCH-INSERT-NULLABLE-INT: schema-driven int4[] for nullable integer c
 		);
 
 		expect(result.sql).toBe(
-			'INSERT INTO flags (bits) SELECT unnest(CAST($1 AS pg_catalog.bit[])) AS bits',
+			'INSERT INTO flags (bits) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.bit[])) AS bits',
 		);
 		expect(result.parameters).toEqual([['10101010', '11110000']]);
 		expect(result.columnMetadata?.size).toBe(0);
@@ -326,7 +326,7 @@ describe('BATCH-INSERT-NULLABLE-INT: schema-driven int4[] for nullable integer c
 		);
 
 		expect(result.sql).toBe(
-			'INSERT INTO invoices (amount) SELECT unnest(CAST($1 AS numeric[])) AS amount',
+			'INSERT INTO invoices (amount) SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.numeric[])) AS amount',
 		);
 		expect(result.parameters).toEqual([['10.25', '20.50']]);
 		expect(result.columnMetadata?.size).toBe(0);
@@ -403,7 +403,7 @@ describe('BATCH-INSERT-NULLABLE-INT: schema-driven int4[] for nullable integer c
 		);
 
 		expect(result.sql).toBe(
-			'INSERT INTO places (label, duration) SELECT unnest(CAST($1 AS "LabelType"[])) AS label, unnest(CAST($2 AS interval day to second[])) AS duration',
+			'INSERT INTO places (label, duration) SELECT pg_catalog.unnest(CAST($1 AS "LabelType"[])) AS label, pg_catalog.unnest(CAST($2 AS pg_catalog.interval[])) AS duration',
 		);
 		expect(result.parameters).toEqual([
 			['home', 'work'],
@@ -553,7 +553,7 @@ describe('BATCH-INSERT-NULLABLE-INT: schema-driven int4[] for nullable integer c
 		);
 
 		expect(result.sql).toBe(
-			'INSERT INTO payments (amount) SELECT unnest(CAST($1 AS "Money"[])) AS amount',
+			'INSERT INTO payments (amount) SELECT pg_catalog.unnest(CAST($1 AS "Money"[])) AS amount',
 		);
 		expect(result.parameters).toEqual([['10.25', '20.50']]);
 		expect(result.columnMetadata?.size).toBe(0);

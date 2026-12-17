@@ -644,7 +644,7 @@ describe('mutation WHERE resolves through the root resolver (#891)', () => {
 				.doUpdate({ displayName: 'b' }, eq('posts.title', 'x'))
 				.dump();
 			expect(result.sql).toBe(
-				'INSERT INTO "userProfiles" (id, "displayName") SELECT unnest(CAST($1 AS int4[])) AS id, unnest(CAST($2 AS text[])) AS "displayName" ON CONFLICT (id) DO UPDATE SET "displayName" = $3 WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE "userProfiles".id = posts_exists_0."authorId" AND posts_exists_0.title = $4)',
+				'INSERT INTO "userProfiles" (id, "displayName") SELECT pg_catalog.unnest(CAST($1 AS pg_catalog.int4[])) AS id, pg_catalog.unnest(CAST($2 AS pg_catalog.text[])) AS "displayName" ON CONFLICT (id) DO UPDATE SET "displayName" = $3 WHERE EXISTS (SELECT 1 FROM posts AS posts_exists_0 WHERE "userProfiles".id = posts_exists_0."authorId" AND posts_exists_0.title = $4)',
 			);
 			expect(result.parameters).toHaveLength(4);
 			expect(result.parameters.slice(2)).toEqual(['b', 'x']);
