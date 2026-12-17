@@ -124,18 +124,19 @@ describe('FIX-162: manual join aliases reserve include-generated aliases', () =>
 			orm
 				.select('uses')
 				.join('definitions', {
-					as: 'file',
-					on: eq('uses.def_id', exprRef('file.id')),
+					as: 'file_1',
+					on: eq('uses.def_id', exprRef('file_1.id')),
 				})
+				.include('definition.file', { join: 'inner' })
 				.include('file', { join: 'inner' })
 				.orderBy(relationColumn('file', 'path', 'path'), 'asc')
 				.dump().sql,
 		);
 
-		expect(sql).toMatch(/JOIN definitions AS file\b/);
-		expect(sql).toMatch(/JOIN files AS file_1\b/);
-		expect(sql).toContain('uses.file_id = file_1.id');
-		expect(sql).toMatch(/ORDER BY file_1\.path ASC\b/);
+		expect(sql).toMatch(/JOIN definitions AS file_1\b/);
+		expect(sql).toMatch(/JOIN files AS file_2\b/);
+		expect(sql).toContain('uses.file_id = file_2.id');
+		expect(sql).toMatch(/ORDER BY file_2\.path ASC\b/);
 		expect(sql).not.toMatch(/ORDER BY file\.path ASC\b/);
 	});
 
@@ -145,9 +146,10 @@ describe('FIX-162: manual join aliases reserve include-generated aliases', () =>
 			orm
 				.select('uses')
 				.join('definitions', {
-					as: 'file',
-					on: eq('uses.def_id', exprRef('file.id')),
+					as: 'file_1',
+					on: eq('uses.def_id', exprRef('file_1.id')),
 				})
+				.include('definition.file', { join: 'inner' })
 				.include('file', { join: 'inner' })
 				.columns([
 					fn('upper', relationColumn('file', 'path', 'file_path')).as(
@@ -157,10 +159,10 @@ describe('FIX-162: manual join aliases reserve include-generated aliases', () =>
 				.dump().sql,
 		);
 
-		expect(sql).toMatch(/JOIN definitions AS file\b/);
-		expect(sql).toMatch(/JOIN files AS file_1\b/);
-		expect(sql).toContain('uses.file_id = file_1.id');
-		expect(sql).toMatch(/upper\(file_1\.path\) AS upper_path\b/);
+		expect(sql).toMatch(/JOIN definitions AS file_1\b/);
+		expect(sql).toMatch(/JOIN files AS file_2\b/);
+		expect(sql).toContain('uses.file_id = file_2.id');
+		expect(sql).toMatch(/upper\(file_2\.path\) AS upper_path\b/);
 		expect(sql).not.toMatch(/upper\(file\.path\) AS upper_path\b/);
 	});
 
@@ -171,8 +173,8 @@ describe('FIX-162: manual join aliases reserve include-generated aliases', () =>
 				orm
 					.select('uses')
 					.join('definitions', {
-						as: 'file',
-						on: eq('uses.def_id', exprRef('file.id')),
+						as: 'file_1',
+						on: eq('uses.def_id', exprRef('file_1.id')),
 					})
 					.include('file', { join: 'inner' })
 					.groupBy(['id', 'file.path'])
@@ -188,19 +190,20 @@ describe('FIX-162: manual join aliases reserve include-generated aliases', () =>
 			orm
 				.select('uses')
 				.join('definitions', {
-					as: 'file',
-					on: eq('uses.def_id', exprRef('file.id')),
+					as: 'file_1',
+					on: eq('uses.def_id', exprRef('file_1.id')),
 				})
+				.include('definition.file', { join: 'inner' })
 				.include('file', { join: 'inner' })
 				.distinctOn('file.path')
 				.columns(['id'])
 				.dump().sql,
 		);
 
-		expect(sql).toMatch(/JOIN definitions AS file\b/);
-		expect(sql).toMatch(/JOIN files AS file_1\b/);
-		expect(sql).toContain('uses.file_id = file_1.id');
-		expect(sql).toMatch(/SELECT DISTINCT ON \(file_1\.path\)/);
+		expect(sql).toMatch(/JOIN definitions AS file_1\b/);
+		expect(sql).toMatch(/JOIN files AS file_2\b/);
+		expect(sql).toContain('uses.file_id = file_2.id');
+		expect(sql).toMatch(/SELECT DISTINCT ON \(file_2\.path\)/);
 		expect(sql).not.toMatch(/SELECT DISTINCT ON \(file\.path\)/);
 	});
 
@@ -211,8 +214,8 @@ describe('FIX-162: manual join aliases reserve include-generated aliases', () =>
 				orm
 					.select('uses')
 					.join('definitions', {
-						as: 'file',
-						on: eq('uses.def_id', exprRef('file.id')),
+						as: 'file_1',
+						on: eq('uses.def_id', exprRef('file_1.id')),
 					})
 					.include('file', { join: 'inner' })
 					.groupBy(['id', 'file.path'])

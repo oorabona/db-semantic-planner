@@ -593,6 +593,17 @@ export function resolveReportIncludes(
 			});
 		},
 	);
+	// A relation hop registers its path alongside the alias of its range.
+	// An alias on a different hop must not take over that path.
+	for (const join of joins) {
+		const path = join.path?.logicalSegments.join('.');
+		if (path && path !== join.range.alias && firstJoinByQualifier.has(path)) {
+			const qualifier = escapeDiagnosticText(path);
+			throw new Error(
+				`Join alias '${qualifier}' conflicts with relation path '${qualifier}'. Choose a different join alias.`,
+			);
+		}
+	}
 	const generatedAliases = new Map<string, number>();
 	const byPath = new Map(
 		decisions
@@ -717,6 +728,10 @@ export function resolveReportIncludes(
 			const flat = parentFlat || include.strategy === 'flat';
 			const publicPath = include.via ?? include.relation;
 			const relationPath = parent ? `${parent}.${publicPath}` : publicPath;
+			if (strategy === 'join' && firstJoinByQualifier.has(publicPath))
+				throw new Error(
+					`Join alias '${escapeDiagnosticText(publicPath)}' conflicts with include '${escapeDiagnosticText(relationPath)}'. Choose a different join alias.`,
+				);
 			const projectionRequests: NonNullable<
 				ResolvedIncludeNode['projectionRequests']
 			>[number][] = [];

@@ -174,11 +174,11 @@ describe('ColumnRef in WHERE: the ref keeps its table', () => {
 		expect(
 			fileOrm
 				.select('symbols')
-				.join('files', { as: 'file', on: eq('file.id', 42) })
+				.join('files', { as: 'other_file', on: eq('other_file.id', 42) })
 				.include('file', { join: 'left', where: eq(files.path, 'x') })
 				.dump().sql,
 		).toBe(
-			'SELECT symbols.*, file_1.id AS "file.id", file_1.path AS "file.path", file_1.id AS __dbsp_presence_file FROM symbols JOIN files AS file ON file.id = $2 LEFT JOIN files AS file_1 ON symbols.file_id = file_1.id WHERE file_1.path = $1',
+			'SELECT symbols.*, file.id AS "file.id", file.path AS "file.path", file.id AS __dbsp_presence_file FROM symbols JOIN files AS other_file ON other_file.id = $2 LEFT JOIN files AS file ON symbols.file_id = file.id WHERE file.path = $1',
 		);
 	});
 });

@@ -1,4 +1,4 @@
-import { createOrm, eq, exprRef, relationColumn } from '@dbsp/core';
+import { createOrm, eq, exprRef, fn, relationColumn } from '@dbsp/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
 	closeTestDb,
@@ -30,6 +30,112 @@ describe('FIX-162 manual .join() alias collisions', () => {
 		await dropIssue154Schema(SCHEMA);
 		await closeTestDb();
 	});
+
+	it('#983 refuses an alias that would filter a different range than GROUP BY and ORDER BY', async () => {
+		const orm = createOrm({
+			model: issue154Model,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const query = (alias: string, value: string) =>
+			orm
+				.select('uses')
+				.join('file', { as: 'use_file' })
+				.join('file_1', { as: alias })
+				.columns([
+					relationColumn('file', 'path', 'path'),
+					fn('count', exprRef('uses.id')).as('n'),
+				])
+				.where(eq('file.path', value))
+				.groupBy(['file.path'])
+				.orderBy('file.path');
+		const ambiguous = query('file', '/alt.ts');
+		const message =
+			"Join alias 'file' conflicts with relation path 'file'. Choose a different join alias.";
+		expect(() => ambiguous.plan()).toThrow(message);
+		await expect(ambiguous.execute()).rejects.toThrow(message);
+		await expect(query('alternate', '/alt.ts').execute()).resolves.toEqual([]);
+		await expect(query('alternate', '/use.ts').execute()).resolves.toEqual([
+			{ path: '/use.ts', n: '2' },
+		]);
+	});
+
+	it('#983 also refuses a collision between two hops of one relation join', async () => {
+		const orm = createOrm({
+			model: issue154Model,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const query = (aliases: readonly string[], id: number) =>
+			orm
+				.select('uses')
+				.join('definition.file', { as: aliases })
+				.columns([
+					relationColumn('definition', 'id', 'definition_id'),
+					fn('count', exprRef('uses.id')).as('n'),
+				])
+				.where(eq('definition.id', id))
+				.groupBy(['definition.id'])
+				.orderBy('definition.id');
+
+		const ambiguous = query(['parent_range', 'definition'], 10);
+		expect(() => ambiguous.plan()).toThrow(
+			"Join alias 'definition' conflicts with relation path 'definition'. Choose a different join alias.",
+		);
+		await expect(
+			query(['definition', 'def_file'], 100).execute(),
+		).resolves.toEqual([{ definition_id: 100, n: '2' }]);
+	});
+
+	it.each([
+		{
+			path: 'file',
+			match: '/use.ts',
+			rows: [
+				{ id: 1000, file: { path: '/use.ts' } },
+				{ id: 1001, file: { path: '/use.ts' } },
+			],
+		},
+		{
+			path: 'definition.file',
+			match: '/def.ts',
+			rows: [
+				{
+					id: 1000,
+					definition: { id: 100, fileId: 10, file: { path: '/def.ts' } },
+				},
+				{
+					id: 1001,
+					definition: { id: 100, fileId: 10, file: { path: '/def.ts' } },
+				},
+			],
+		},
+	])(
+		'#957 refuses an alias that captures the $path include predicate',
+		async ({ path, match, rows }) => {
+			const orm = createOrm({
+				model: issue154Model,
+				adapter: await getTestAdapter(),
+			}).withSchema(SCHEMA);
+			const query = (alias: string, value: string) =>
+				orm
+					.select('uses')
+					.join('files', {
+						as: alias,
+						on: eq('uses.alt_file_id', exprRef(`${alias}.id`)),
+					})
+					.include(path, {
+						join: 'left',
+						where: eq('file.path', value),
+					})
+					.columns(['id', relationColumn(path, 'path', 'path')])
+					.orderBy('id');
+
+			const ambiguous = query('file', '/alt.ts');
+			const message = `Join alias 'file' conflicts with include '${path}'. Choose a different join alias.`;
+			expect(() => ambiguous.plan()).toThrow(message);
+			await expect(ambiguous.execute()).rejects.toThrow(message);
+			await expect(query('alternate', match).execute()).resolves.toEqual(rows);
+		},
+	);
 
 	it('executes when a manual join owns the alias an include would otherwise generate', async () => {
 		const adapter = await getTestAdapter();
@@ -79,9 +185,10 @@ describe('FIX-162 manual .join() alias collisions', () => {
 			.withSchema(SCHEMA)
 			.select('uses')
 			.join('definitions', {
-				as: 'file',
-				on: eq('uses.def_id', exprRef('file.id')),
+				as: 'file_1',
+				on: eq('uses.def_id', exprRef('file_1.id')),
 			})
+			.include('definition.file', { join: 'inner' })
 			.include('file', { join: 'inner' })
 			.distinctOn('file.path')
 			.columns(['id'])
@@ -89,10 +196,10 @@ describe('FIX-162 manual .join() alias collisions', () => {
 			.orderBy('id', 'asc');
 
 		const sql = normalizeSql(query.dump().sql);
-		expect(sql).toMatch(/JOIN issue_162_e2e\.definitions AS file\b/);
-		expect(sql).toMatch(/JOIN issue_162_e2e\.files AS file_1\b/);
-		expect(sql).toContain('uses.file_id = file_1.id');
-		expect(sql).toContain('DISTINCT ON (file_1.path)');
+		expect(sql).toMatch(/JOIN issue_162_e2e\.definitions AS file_1\b/);
+		expect(sql).toMatch(/JOIN issue_162_e2e\.files AS file_2\b/);
+		expect(sql).toContain('uses.file_id = file_2.id');
+		expect(sql).toContain('DISTINCT ON (file_2.path)');
 		expect(sql).not.toContain('DISTINCT ON (file.path)');
 
 		const rows = (await query.execute()) as Array<{ id: number }>;

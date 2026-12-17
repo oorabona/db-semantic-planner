@@ -144,15 +144,15 @@ describe('resolved joins authority', () => {
 			);
 		}
 	});
-	it('joins and includes share ranges and preserve the authored join qualifier', () => {
+	it('allocates distinct ranges for a join and include with distinct qualifiers', () => {
 		const report = orm
 			.select('calls')
-			.join('caller')
+			.join('caller', { as: 'caller_range' })
 			.include('caller', { join: 'left' })
 			.plan();
 		const execution = report.execution!;
-		expect(execution.joins[0]!.range.alias).toBe('caller');
-		expect(execution.includes[0]!.targetRange.alias).toBe('caller_1');
+		expect(execution.joins[0]!.range.alias).toBe('caller_range');
+		expect(execution.includes[0]!.targetRange.alias).toBe('caller');
 		expect(
 			new Set([
 				execution.rootRange.id,
@@ -161,8 +161,8 @@ describe('resolved joins authority', () => {
 			]).size,
 		).toBe(3);
 		const compiled = adapter.compile(report);
+		expect(compiled.sql).toContain('AS caller_range ON');
 		expect(compiled.sql).toContain('AS caller ON');
-		expect(compiled.sql).toContain('AS caller_1 ON');
 	});
 	it('table and values ON use resolved ranges, including outerRef', () => {
 		const values = batchValues([[1, 2]], ['id'], ['integer'], { alias: 'v' });
