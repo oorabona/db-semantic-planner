@@ -170,25 +170,46 @@ const dump = (__rawExistsOrm as any)
 
 Remove the projection to test for source rows that satisfy the same filters. To test rows produced by the projection, put that projection in a separate source and query it with a projection-free body. Both choices apply to `EXISTS` and `NOT EXISTS`. Verify the matched rows before using either in an `UPDATE` or `DELETE`.
 
-For example, an empty filtered source has no rows, while a `.count()` query on it produces one row with a count of zero. Testing the filtered source makes `EXISTS` false and `NOT EXISTS` true. Testing the count's output reverses both results.
+For example, suppose no visible row has a score of 20. The filtered source is empty, while `.count()` on that source produces one row with a count of zero. Testing the filtered source makes `EXISTS` false and `NOT EXISTS` true. Testing the count's output reverses both results.
 
 ```typescript
-import { createOrm, not, or, rawExists, schema } from '@dbsp/core';
+import { createOrm, eq, not, rawExists, schema } from '@dbsp/core';
 import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 
 const migrationOrm = createOrm({
-  schema: schema({ targets: { id: 'integer' }, scores: { id: 'integer' } }),
+  schema: schema(
+    {
+      targets: { id: 'integer', score: 'integer' },
+      scores: { id: 'integer', score: 'integer', visible: 'boolean' },
+    },
+    undefined,
+    { defaultFilters: { scores: eq('visible', true) } },
+  ),
   adapter: createPgCompileOnlyAdapter(),
 });
-const source = migrationOrm.select('scores').where(or());
+const source = migrationOrm.select('scores').where(eq('score', 20));
 const filteredRows = migrationOrm.select('targets').where(not(rawExists(source)));
 const countRows = migrationOrm.withCte('counted').as(source.count())
   .query((db) => db.select('targets').where(rawExists(db.select('counted'))));
-filteredRows.dump();
-countRows.dump();
+
+const filtered = filteredRows.dump();
+if (
+  filtered.sql !== 'SELECT targets.* FROM targets WHERE NOT (EXISTS (SELECT 1 FROM scores AS scores_sq WHERE scores_sq.score = $1 AND scores_sq.visible = $2))' ||
+  JSON.stringify(filtered.params) !== '[20,true]'
+) {
+  throw new Error('Expected the NOT EXISTS body to keep both source filters');
+}
+
+const counted = countRows.dump();
+if (
+  counted.sql !== 'WITH counted AS (SELECT count(*) FROM scores WHERE scores.visible = $1 AND scores.score = $2) SELECT targets.* FROM targets WHERE EXISTS (SELECT 1 FROM counted AS counted_sq)' ||
+  JSON.stringify(counted.params) !== '[true,20]'
+) {
+  throw new Error('Expected the COUNT source to keep both source filters');
+}
 ```
 
-In a correlated query, keep the correlation inside the source that produces the projected rows. When writing that source in SQL, copy its effective filters, including the default filters that applied to its body. This SQL updates rows whose correlated count is positive.
+In a correlated query, keep the correlation inside the source that produces the projected rows. When writing that source in SQL, copy its effective filters, including the default filters that applied to its body. This SQL updates rows with a positive count of visible scores matching the target.
 
 ```sql
 UPDATE targets AS t
@@ -196,10 +217,11 @@ SET score = 99
 WHERE EXISTS (
   SELECT 1
   FROM LATERAL (
-    SELECT count(*) FROM scores AS s WHERE s.score = t.score
+    SELECT count(*) FROM scores AS s WHERE s.score = t.score AND s.visible = true
     HAVING count(*) > 0
   ) AS counted
-);
+)
+RETURNING t.id;
 ```
 
 Keep the previous default-filter policy when issuing the replacement body. Use `orm.withoutDefaultFilters().select(...)` when the old body ran without default filters, including an unissued body in a mutation WHERE.

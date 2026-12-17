@@ -43,6 +43,7 @@ import {
 	refuseTypedFunctionObjects,
 	refuseTypedFunctionOriginRef,
 } from './dx/coerce.js';
+import { validateLimit } from './dx/limit-validation.js';
 import {
 	CALLBACK_SCOPE,
 	QUANTIFIER_SCOPE,
@@ -1037,17 +1038,22 @@ export function resolveConditionContext(
 			bodyModel,
 		);
 		const limit = query.limit;
-		const resolvedLimit =
-			limit === undefined || typeof limit === 'number'
-				? limit
-				: !isExpressionBody && isParamIntent(limit)
-					? ({
-							kind: 'parameter',
-							value: limit.value,
-							cast: 'none',
-							bound: true,
-						} as const)
+		let resolvedLimit: number | ResolvedParameter | undefined;
+		if (!isExpressionBody && isParamIntent(limit)) {
+			const count = typeof limit.value === 'number' ? limit.value : NaN;
+			validateLimit(count);
+			resolvedLimit = {
+				kind: 'parameter',
+				value: count,
+				cast: 'none',
+				bound: true,
+			};
+		} else {
+			resolvedLimit =
+				limit === undefined || typeof limit === 'number'
+					? limit
 					: parameter(limit);
+		}
 		const result: ResolvedSubqueryBody =
 			use === 'exists'
 				? {

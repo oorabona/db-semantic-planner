@@ -103,6 +103,26 @@ it('keeps EXISTS modifier and placement refusals ahead of projection validation 
 	expect(() => orm.select('users').where(limited).dump()).toThrow(
 		unsupportedLimit,
 	);
+	for (const [modifier, construct] of [
+		[{ orderBy: [{ field: 'score' }] }, 'ORDER BY'],
+		[{ include: [{ relation: 'author' }] }, 'include'],
+	] as const) {
+		const body = rawExists(
+			new SubqueryExpression({
+				type: 'select',
+				from: 'posts',
+				select,
+				...modifier,
+			}),
+		);
+		expect(() => orm.select('users').where(body).dump()).toThrow(
+			expect.objectContaining({
+				construct,
+				position: 'rawExists subquery body',
+				issue: 1087,
+			}),
+		);
+	}
 	const inner = rawExists(
 		new SubqueryExpression({ type: 'select', from: 'posts', limit: 1 }),
 	);

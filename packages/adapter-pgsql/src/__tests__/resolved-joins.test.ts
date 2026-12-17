@@ -264,13 +264,21 @@ describe('ON planning contract (#891)', () => {
 				select: { type: 'fields' as const, fields: ['id'] },
 			},
 		};
-		expect
-			.soft(() => orm.select('calls').join('users', { as: 'u', on }).plan())
-			.toThrow('Subquery in JOIN ON condition is not supported.');
 		const values = batchValues([[1]], ['id'], ['integer'], { alias: 'v' });
-		expect(() => orm.select('calls').join(values, { on }).plan()).toThrow(
-			'Subquery in BatchValues JOIN ON condition is not supported.',
-		);
+		for (const condition of [
+			on,
+			{ kind: 'rawExists', subquery: on.subquery },
+			{ kind: 'rawNotExists', subquery: on.subquery },
+		] as const) {
+			expect
+				.soft(() =>
+					orm.select('calls').join('users', { as: 'u', on: condition }).plan(),
+				)
+				.toThrow('Subquery in JOIN ON condition is not supported.');
+			expect(() =>
+				orm.select('calls').join(values, { on: condition }).plan(),
+			).toThrow('Subquery in BatchValues JOIN ON condition is not supported.');
+		}
 	});
 	it('recursive relation predicates refuse during planning with the root WHERE message', () => {
 		expect(() =>
