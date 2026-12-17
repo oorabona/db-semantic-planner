@@ -53,7 +53,7 @@ npx dbsp generate ddl --schema ./dbsp.schema.ts -o ./generated
 | Command | Description |
 |---------|-------------|
 | `dbsp repl` | Interactive REPL with NQL syntax, tab-completion, and query history |
-| `dbsp verify` | Compare schema against live database; exit code 1 on drift |
+| `dbsp verify` | Report schema drift against a live database. Ignore undeclared extensions and exit with code 1 on errors. |
 | `dbsp plan` | Prove and record a managed schema transition |
 | `dbsp apply [run-id]` | Persist-and-present or execute exactly one recorded plan |
 | `dbsp migrate <schema-file>` | Converge the schema to the file without review (additions, declared adoptions, index records and removal of managed indexes the file no longer declares) |

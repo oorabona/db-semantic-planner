@@ -124,15 +124,7 @@ function parseVerifyJson(result: VerifyCommandResult): Record<string, unknown> {
 	return JSON.parse(result.stdout) as Record<string, unknown>;
 }
 
-/**
- * The CHECK constraint drift `verify` reports.
- *
- * `verify` also reports every extension installed in the database that the schema
- * does not declare — 57 of them on the e2e image — because `compareSchemata`
- * defaults to managing extensions it was never told about (#317). That noise is
- * not what these tests are about, and it predates the live-diff work, so they look
- * at the CHECK constraint drift only.
- */
+/** The CHECK constraint drift `verify` reports. */
 function checkIssues(
 	json: Record<string, unknown>,
 ): Array<Record<string, unknown>> {

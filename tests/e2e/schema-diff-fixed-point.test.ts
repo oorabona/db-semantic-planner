@@ -3,9 +3,11 @@
  * drift. These tests require the e2e PostgreSQL service.
  */
 
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
+	type CompareSchemataOptions,
 	comparePgDatabaseSchema as comparePhysicalDatabase,
 	compareSchemata as comparePhysicalSchemata,
 	createPgAdapter,
@@ -32,6 +34,7 @@ import type {
 	SequenceIR,
 	TableIR,
 } from '@dbsp/types';
+import { Pool } from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
 	connect,
@@ -2244,6 +2247,89 @@ export default { ...schema({}), model: new ModelIRImpl(
 		expect(
 			(await changes(desired)).changes.map((change) => change.kind),
 		).toEqual(['alter_sequence']);
+	});
+
+	it('#317 preserves undeclared extensions on the default PostgreSQL comparison paths', async () => {
+		const administrator = await getTestPool();
+		const database = `p16_${randomUUID().replaceAll('-', '')}`;
+		const url = new URL(process.env.DATABASE_URL!);
+		url.pathname = `/${database}`;
+		await administrator.query(
+			`CREATE DATABASE "${database}" TEMPLATE template0`,
+		);
+		const fixture = new Pool({ connectionString: url.toString() });
+		try {
+			const target = 'p16_application';
+			await fixture.query(
+				'CREATE SCHEMA p16_application; CREATE EXTENSION pg_trgm WITH SCHEMA public;',
+			);
+			const inventory = () =>
+				fixture.query(`
+					SELECT current_database() AS database, e.extname, n.nspname AS namespace
+					FROM pg_catalog.pg_extension e
+					JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
+					WHERE e.extname <> 'plpgsql'
+				`);
+			const installed = [{ database, extname: 'pg_trgm', namespace: 'public' }];
+			expect((await inventory()).rows).toEqual(installed);
+			const scopedAdapter = createPgAdapter(fixture);
+			const physical = (model: ModelIR) =>
+				createPgPhysicalModel({ mode: 'physical', model, schema: target });
+			const observed = physical(
+				await scopedAdapter.introspect({ schema: target }),
+			);
+			const declaration = (extensions: string[]) =>
+				physical(new ModelIRImpl(new Map(), new Map(), undefined, extensions));
+			const compare = async (
+				desired: PgPhysicalModel,
+				options?: CompareSchemataOptions,
+			) => [
+				comparePhysicalSchemata(desired, observed, options),
+				await comparePhysicalDatabase(scopedAdapter, desired, options),
+			];
+
+			const empty = declaration([]);
+			for (const diff of await compare(empty)) {
+				expect(diff).toMatchObject({ changes: [], hasDestructive: false });
+				expect(generatePhysicalMigrationSQL(diff)).toEqual([]);
+			}
+			for (const diff of await compare(empty, {
+				ignoreUnmanagedExtensions: false,
+			})) {
+				expect(diff).toMatchObject({
+					hasDestructive: true,
+					changes: [
+						{
+							kind: 'drop_extension',
+							destructive: true,
+							meta: { extension: 'pg_trgm' },
+						},
+					],
+				});
+				expect(generatePhysicalMigrationSQL(diff)).toEqual([
+					'DROP EXTENSION IF EXISTS "pg_trgm" CASCADE;',
+				]);
+			}
+			for (const diff of await compare(declaration(['hstore']))) {
+				expect(diff).toMatchObject({
+					hasDestructive: false,
+					changes: [
+						{
+							kind: 'create_extension',
+							destructive: false,
+							meta: { extension: 'hstore' },
+						},
+					],
+				});
+				expect(generatePhysicalMigrationSQL(diff)).toEqual([
+					'CREATE EXTENSION IF NOT EXISTS "hstore";',
+				]);
+			}
+			expect((await inventory()).rows).toEqual(installed);
+		} finally {
+			await fixture.end();
+			await administrator.query(`DROP DATABASE "${database}"`);
+		}
 	});
 
 	it('converges non-default GIN/GiST opclasses and INCLUDE columns', async () => {

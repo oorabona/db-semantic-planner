@@ -165,17 +165,6 @@ function json(result: { stdout: string; output: string }) {
 	}
 }
 
-/** `dbsp verify` JSON without the image's undeclared extensions, which every run reports. */
-function verified(result: { stdout: string; output: string }) {
-	const parsed = json(result);
-	return {
-		...parsed,
-		issues: parsed.issues.filter(
-			(issue: { type: string }) => issue.type !== 'missing_extension',
-		),
-	};
-}
-
 async function foreignKeys(prepared: Prepared) {
 	return (
 		await prepared.pool.query<{
@@ -264,7 +253,7 @@ describe('live foreign-key facts through the CLI', {
 		).resolves.toEqual({ kind: 'no-drift' });
 		const verifiedResult = verify(prepared);
 		expect(verifiedResult.status, verifiedResult.output).toBe(0);
-		expect(verified(verifiedResult)).toMatchObject({ valid: true, issues: [] });
+		expect(json(verifiedResult)).toMatchObject({ valid: true, issues: [] });
 		const applied = apply(prepared);
 		expect(applied.status, applied.output).toBe(0);
 		expect(json(applied)).toMatchObject(NO_DRIFT);
@@ -288,7 +277,7 @@ describe('live foreign-key facts through the CLI', {
 		await declare(prepared, [parentTable, childTable([toParent('parent_id')])]);
 		const verifiedResult = verify(prepared);
 		expect(verifiedResult.status, verifiedResult.output).toBe(0);
-		expect(verified(verifiedResult)).toMatchObject({
+		expect(json(verifiedResult)).toMatchObject({
 			valid: true,
 			issues: [
 				expect.objectContaining({
@@ -535,7 +524,7 @@ export default schema({
 
 		const verifiedResult = verify(prepared);
 		expect(verifiedResult.status, verifiedResult.output).toBe(1);
-		expect(verified(verifiedResult)).toMatchObject({
+		expect(json(verifiedResult)).toMatchObject({
 			valid: false,
 			issues: [
 				{
@@ -727,7 +716,7 @@ export default schema(
 			const { prepared, clean } = await twoNotEnforced();
 			const verifiedResult = verify(prepared);
 			expect(verifiedResult.status, verifiedResult.output).toBe(1);
-			const result = verified(verifiedResult);
+			const result = json(verifiedResult);
 			expect(result.valid).toBe(false);
 			expect(result.issues).toEqual([
 				{
@@ -814,7 +803,7 @@ export default schema(
 			]);
 			const verifiedResult = verify(prepared);
 			expect(verifiedResult.status, verifiedResult.output).toBe(0);
-			expect(verified(verifiedResult)).toMatchObject({ valid: true });
+			expect(json(verifiedResult)).toMatchObject({ valid: true });
 			await expect(
 				migratePgInternal(prepared.pool, modelOf(declared), {
 					schema: prepared.schema,
