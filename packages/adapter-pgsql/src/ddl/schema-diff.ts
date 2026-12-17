@@ -216,10 +216,11 @@ export interface CompareSchemataOptions {
 	/** Dialect capabilities — comparisons for unsupported features will be skipped */
 	readonly dialectCapabilities?: DialectCapabilities;
 	/**
-	 * Defaults to `true`, preserving installed extensions absent from the model.
-	 * Pass `false` for full-list comparison, which emits destructive
-	 * `drop_extension` changes for installed extensions absent from the model.
-	 * Missing declared extensions still produce `create_extension` changes.
+	 * When extension comparison is enabled, defaults to `true` and preserves
+	 * installed extensions absent from the model. Pass `false` to emit destructive
+	 * `drop_extension` changes for those extensions. Missing declared extensions
+	 * still produce `create_extension` changes. PostgreSQL introspection and
+	 * physical models exclude the implicit `plpgsql` extension.
 	 */
 	readonly ignoreUnmanagedExtensions?: boolean;
 	/**

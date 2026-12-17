@@ -5259,8 +5259,12 @@ describe('buildSummary — missing ChangeKind cases (F-006 regression)', () => {
 			ignoreUnmanagedExtensions: false,
 		});
 		expect(changeKinds(diff.changes)).toEqual(['drop_extension']);
-		expect(diff.summary.tables.dropped).toBe(0);
-		expect(diff.summary.constraints.dropped).toBe(0);
+		expect(diff.summary.tables).toEqual({ added: 0, dropped: 0 });
+		expect(diff.summary.constraints).toEqual({
+			added: 0,
+			altered: 0,
+			dropped: 0,
+		});
 	});
 
 	it('F-006: create_sequence does not count in summary', () => {
