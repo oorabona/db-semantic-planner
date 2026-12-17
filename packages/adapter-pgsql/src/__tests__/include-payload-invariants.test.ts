@@ -113,7 +113,7 @@ it('nested number overflow is refused', () => {
 		]),
 	).toThrow(
 		new RangeError(
-			'Cannot convert PostgreSQL bigint column "children.amount" output key "amount" value "9007199254740993" to number: outside Number.MAX_SAFE_INTEGER; use js:\'bigint\' or omit js.',
+			'Cannot convert PostgreSQL bigint column "children.amount" output key "amount" to number: outside Number.MAX_SAFE_INTEGER; use js:\'bigint\' or omit js.',
 		),
 	);
 });

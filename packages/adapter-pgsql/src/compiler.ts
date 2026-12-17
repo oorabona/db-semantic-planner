@@ -472,6 +472,8 @@ export type CompiledTargetRecord = {
 	readonly descriptor?: OutputDescriptor & {
 		readonly producerColumn?: ColumnIR;
 		readonly agreedConversion?: CompiledColumnMetadata;
+		readonly numericCandidates?: readonly CompiledColumnMetadata[];
+		readonly everyCandidateIsString?: true;
 		readonly nativeArrayType?: string;
 		readonly arrayFamily?: true;
 	};
@@ -2092,6 +2094,8 @@ export class PlanCompiler {
 		| (OutputDescriptor & {
 				readonly producerColumn?: ColumnIR;
 				readonly agreedConversion?: CompiledColumnMetadata;
+				readonly numericCandidates?: readonly CompiledColumnMetadata[];
+				readonly everyCandidateIsString?: true;
 		  })
 		| undefined {
 		const ctx = this.createHandlerContext(plan);
@@ -2111,6 +2115,12 @@ export class PlanCompiler {
 				}),
 				...(inherited.agreedConversion !== undefined && {
 					agreedConversion: inherited.agreedConversion,
+				}),
+				...(inherited.numericCandidates !== undefined && {
+					numericCandidates: inherited.numericCandidates,
+				}),
+				...(inherited.everyCandidateIsString && {
+					everyCandidateIsString: true as const,
 				}),
 				...(inherited.arrayFamily && { arrayFamily: true }),
 			};
@@ -2717,6 +2727,12 @@ export class PlanCompiler {
 										}),
 										...(inherited.agreedConversion && {
 											agreedConversion: inherited.agreedConversion,
+										}),
+										...(inherited.numericCandidates && {
+											numericCandidates: inherited.numericCandidates,
+										}),
+										...(inherited.everyCandidateIsString && {
+											everyCandidateIsString: true as const,
 										}),
 									},
 								}

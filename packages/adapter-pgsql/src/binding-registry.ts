@@ -32,6 +32,8 @@ export type RelationBindingOutput = OutputDescriptor & {
 	readonly producerColumn?: ColumnIR;
 	/** Agreed scalar read conversion without an exact common producer type. */
 	readonly agreedConversion?: CompiledColumnMetadata;
+	readonly numericCandidates?: readonly CompiledColumnMetadata[];
+	readonly everyCandidateIsString?: true;
 };
 
 export type RelationBinding = {

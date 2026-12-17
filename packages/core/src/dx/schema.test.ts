@@ -81,6 +81,10 @@ describe('ref()', () => {
 describe('bigint js schema validation', () => {
 	it('infers exact decimal reads separately from numeric input and floating storage (#351)', () => {
 		const physicalType: string = 'numeric';
+		const optionalStorage: { type: 'decimal'; dbType?: string } = {
+			type: 'decimal',
+			dbType: 'real',
+		};
 		const definition = schema({
 			amounts: {
 				id: 'integer',
@@ -92,6 +96,12 @@ describe('bigint js schema validation', () => {
 				upperReal: { type: 'decimal', dbType: 'REAL' },
 				qualifiedFloat: { type: 'decimal', dbType: 'pg_catalog.float8' },
 				domain: { type: 'decimal', dbType: 'p11_probe_numeric_domain' },
+				quotedNumeric: {
+					type: 'decimal',
+					dbType: '"pg_catalog"."numeric"(12,4)',
+				},
+				spacedFloat: { type: 'decimal', dbType: 'double  precision' },
+				optionalStorage,
 				widened: { type: 'decimal', dbType: physicalType },
 			},
 		});
@@ -103,6 +113,9 @@ describe('bigint js schema validation', () => {
 		expectTypeOf<Row['upperReal']>().toEqualTypeOf<number>();
 		expectTypeOf<Row['qualifiedFloat']>().toEqualTypeOf<number>();
 		expectTypeOf<Row['domain']>().toEqualTypeOf<string | number>();
+		expectTypeOf<Row['quotedNumeric']>().toEqualTypeOf<string>();
+		expectTypeOf<Row['spacedFloat']>().toEqualTypeOf<number>();
+		expectTypeOf<Row['optionalStorage']>().toEqualTypeOf<string | number>();
 		expectTypeOf<Row['widened']>().toEqualTypeOf<string | number>();
 		expectTypeOf<
 			typeof definition.tables.amounts.exact._type
@@ -122,7 +135,19 @@ describe('bigint js schema validation', () => {
 		expectTypeOf<typeof definition.tables.amounts.domain._type>().toEqualTypeOf<
 			string | number
 		>();
+		expectTypeOf<
+			typeof definition.tables.amounts.quotedNumeric._type
+		>().toEqualTypeOf<string>();
+		expectTypeOf<
+			typeof definition.tables.amounts.spacedFloat._type
+		>().toEqualTypeOf<number>();
+		expectTypeOf<
+			typeof definition.tables.amounts.optionalStorage._type
+		>().toEqualTypeOf<string | number>();
 		const orm = createOrm({ schema: definition, adapter: createMockAdapter() });
+		orm
+			.withCte('b')
+			.as((scope) => scope.select('amounts').where({ exact: 0.125 }));
 		orm.select('amounts').union(orm.select('amounts'));
 		orm.select('amounts').where({ exact: { $gte: 0.125 } });
 		orm.select('amounts').where({ exact: { $in: [0.125] } });
@@ -147,14 +172,18 @@ describe('bigint js schema validation', () => {
 		for (const dbType of [
 			'real',
 			'double precision',
+			'double  precision',
 			'REAL',
 			'pg_catalog.float8',
+			'"pg_catalog"."float8"',
 		]) {
-			expect(() =>
-				schema({
-					amounts: { amount: { type: 'decimal', dbType, js: 'number' } },
-				}),
-			).toThrow(/unavailable for floating storage/);
+			for (const js of ['number', 'string'] as const) {
+				expect(() =>
+					schema({
+						amounts: { amount: { type: 'decimal', dbType, js } },
+					}),
+				).toThrow(/unavailable for floating storage/);
+			}
 		}
 	});
 
@@ -857,11 +886,22 @@ describe('ModelIR integration', () => {
 		const declared = schema({
 			parents: { id: { type: 'bigint', primaryKey: true } },
 			children: { id: 'integer', parentId: ref('parents') },
+			links: {
+				id: 'integer',
+				parentId: ref('children', {
+					references: ['parentId'],
+					as: 'linkedParent',
+				}),
+			},
 		});
 		type DB = InferDB<typeof declared.definition>;
 		expectTypeOf<DB['children']['parentId']>().toEqualTypeOf<bigint>();
+		expectTypeOf<DB['links']['parentId']>().toEqualTypeOf<bigint>();
 		expectTypeOf<
 			typeof declared.tables.children.parentId._type
+		>().toEqualTypeOf<bigint>();
+		expectTypeOf<
+			typeof declared.tables.links.parentId._type
 		>().toEqualTypeOf<bigint>();
 	});
 });

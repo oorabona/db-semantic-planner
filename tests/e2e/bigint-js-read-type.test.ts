@@ -478,6 +478,27 @@ saved | select observedAt`.all(),
 		await expect(cte.all()).resolves.toStrictEqual([
 			{ observedAt: 9007199254740993n },
 		]);
+		await expect(
+			orm.nql`update readings set id = ${1} where id = ${1} | select observedAt | bind changed
+changed | select observedAt`.all(),
+		).resolves.toStrictEqual([{ observedAt: 9007199254740993n }]);
+	});
+
+	it('keeps an explicit bigint conversion across an NQL union (#350)', async () => {
+		const orm = createOrm({
+			schema: bigintReadSchema,
+			adapter: createPgAdapter(await getTestPool(), {
+				dbCasing: 'snake_case',
+				schemaName: SCHEMA,
+			}),
+		});
+		await expect(
+			orm.nql`readings | where id = ${1} | select observedAt | bind saved
+saved | select observedAt | union all (readings | where id = ${2} | select observedAt)`.all(),
+		).resolves.toStrictEqual([
+			{ observedAt: WRITTEN_BIGINT },
+			{ observedAt: WRITTEN_BIGINT },
+		]);
 	});
 
 	it('uses each reference declaration for exact and floating reads (#351)', async () => {
@@ -517,6 +538,56 @@ saved | select observedAt`.all(),
 		} finally {
 			await pool.query(
 				`DROP TABLE ${SCHEMA}.decimal_child, ${SCHEMA}.decimal_parent`,
+			);
+		}
+	});
+
+	it('reads an implicit bigint reference through a second reference (#350)', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.implicit_bigint_parents (id bigint PRIMARY KEY);
+			CREATE TABLE ${SCHEMA}.implicit_bigint_children (
+				id integer PRIMARY KEY,
+				parent_id bigint UNIQUE REFERENCES ${SCHEMA}.implicit_bigint_parents(id)
+			);
+			CREATE TABLE ${SCHEMA}.implicit_bigint_links (
+				id integer PRIMARY KEY,
+				parent_id bigint REFERENCES ${SCHEMA}.implicit_bigint_children(parent_id)
+			);
+			INSERT INTO ${SCHEMA}.implicit_bigint_parents VALUES (9007199254740993);
+			INSERT INTO ${SCHEMA}.implicit_bigint_children VALUES (1, 9007199254740993);
+			INSERT INTO ${SCHEMA}.implicit_bigint_links VALUES (1, 9007199254740993);
+		`);
+		try {
+			const definition = schema({
+				implicit_bigint_parents: {
+					id: { type: 'bigint', primaryKey: true },
+				},
+				implicit_bigint_children: {
+					id: { type: 'integer', primaryKey: true },
+					parentId: ref('implicit_bigint_parents', { unique: true }),
+				},
+				implicit_bigint_links: {
+					id: { type: 'integer', primaryKey: true },
+					parentId: ref('implicit_bigint_children', {
+						references: ['parentId'],
+						as: 'linkedParent',
+					}),
+				},
+			});
+			const orm = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(pool, {
+					dbCasing: 'snake_case',
+					schemaName: SCHEMA,
+				}),
+			});
+			await expect(
+				orm.select('implicit_bigint_links').columns(['parentId']).all(),
+			).resolves.toStrictEqual([{ parentId: 9007199254740993n }]);
+		} finally {
+			await pool.query(
+				`DROP TABLE ${SCHEMA}.implicit_bigint_links, ${SCHEMA}.implicit_bigint_children, ${SCHEMA}.implicit_bigint_parents`,
 			);
 		}
 	});
@@ -827,6 +898,54 @@ saved | select observedAt`.all(),
 			expect(removed).toContain(first);
 		} finally {
 			await pool.end();
+		}
+	});
+
+	it('looks up only needed numeric peer parsers and reports post-execution failures (#351)', async () => {
+		const client = await (await getTestPool()).connect();
+		const originalGetTypeParser = client.getTypeParser;
+		let rejectPeer = false;
+		client.getTypeParser = ((oid, format) => {
+			if (oid === 20) throw new Error('unused int8 parser requested');
+			if (rejectPeer && oid === 1700)
+				return (() => {
+					throw new Error('numeric peer rejected');
+				}) as ReturnType<typeof originalGetTypeParser>;
+			return originalGetTypeParser.call(client, oid, format);
+		}) as typeof client.getTypeParser;
+		try {
+			const adapter = createPgAdapter(client, { borrowedClient: true });
+			const statement = 'SELECT 0.125::numeric AS amount, 2.5::numeric AS peer';
+			const compiled = compiledQueryFromProjection({
+				sql: statement,
+				parameters: [],
+				columnMetadata: new Map(),
+				resultProjection: encodeResultProjection(statement, {
+					targets: [
+						{
+							name: 'amount',
+							conversion: {
+								table: 'numbers',
+								column: 'amount',
+								js: 'string',
+								readFamily: 'decimal',
+							},
+						},
+						{ name: 'peer' },
+					],
+				}),
+			});
+			await expect(adapter.execute(compiled)).resolves.toStrictEqual([
+				{ amount: '0.125', peer: '2.5' },
+			]);
+			rejectPeer = true;
+			await expect(adapter.execute(compiled)).rejects.toMatchObject({
+				message: expect.stringContaining('numeric peer rejected'),
+				statementExecuted: true,
+			});
+		} finally {
+			client.getTypeParser = originalGetTypeParser;
+			client.release();
 		}
 	});
 
@@ -1161,13 +1280,16 @@ saved | select amount`.all(),
 	it('refuses incompatible numeric union conversions from the returned type (#351)', async () => {
 		const pool = await getTestPool();
 		await pool.query(`
+			CREATE TABLE ${SCHEMA}.union_integer_number (id integer PRIMARY KEY, amount integer);
 			CREATE TABLE ${SCHEMA}.union_bigint_number (id integer PRIMARY KEY, amount bigint);
 			CREATE TABLE ${SCHEMA}.union_decimal_number (id integer PRIMARY KEY, amount numeric);
+			INSERT INTO ${SCHEMA}.union_integer_number VALUES (0, 7);
 			INSERT INTO ${SCHEMA}.union_bigint_number VALUES (1, 42);
 			INSERT INTO ${SCHEMA}.union_decimal_number VALUES (2, 0.125);
 		`);
 		try {
 			const definition = schema({
+				union_integer_number: { id: 'integer', amount: 'integer' },
 				union_bigint_number: {
 					id: 'integer',
 					amount: { type: 'bigint', js: 'number' },
@@ -1211,6 +1333,46 @@ saved | select amount`.all(),
 			await expect(reversed.all()).rejects.toThrow(
 				/align the set-operation branches/,
 			);
+			const threeBranches = orm
+				.select('union_integer_number')
+				.columns(['amount'])
+				.unionAll(
+					orm.select('union_bigint_number').columns(['amount']) as never,
+				)
+				.unionAll(
+					orm.select('union_decimal_number').columns(['amount']) as never,
+				);
+			const describedThreeBranches = await pool.query({
+				text: threeBranches.dump().sql,
+				values: [...threeBranches.dump().params],
+			});
+			expect(describedThreeBranches.fields[0]?.dataTypeID).toBe(1700);
+			await expect(threeBranches.all()).rejects.toThrow(
+				/align the set-operation branches/,
+			);
+			const recursive = orm
+				.recursive('numeric_chain', {
+					base: orm
+						.select('union_decimal_number')
+						.columns(['id', 'amount'])
+						.where(eq('id', 2)),
+					step: orm
+						.select('union_bigint_number')
+						.columns(['id', 'amount'])
+						.join('numeric_chain', {
+							on: eq('union_bigint_number.id', exprRef('numeric_chain.id')),
+						}),
+					unionAll: false,
+				})
+				.columns(['amount']);
+			const recursiveDescription = await pool.query({
+				text: recursive.dump().sql,
+				values: [...recursive.dump().params],
+			});
+			expect(recursiveDescription.fields[0]?.dataTypeID).toBe(1700);
+			await expect(recursive.all()).rejects.toThrow(
+				/align the set-operation branches/,
+			);
 			const losslessDefinition = schema({
 				union_bigint_number: {
 					id: 'integer',
@@ -1234,6 +1396,38 @@ saved | select amount`.all(),
 				{ amount: '42' },
 				{ amount: '0.125' },
 			]);
+			const parserClient = await pool.connect();
+			const originalNumericParser = parserClient.getTypeParser(1700, 'text');
+			try {
+				parserClient.setTypeParser(1700, 'text', Number);
+				const protectedOrm = createOrm({
+					schema: losslessDefinition,
+					adapter: createPgAdapter(parserClient, {
+						borrowedClient: true,
+						schemaName: SCHEMA,
+					}),
+				});
+				const textChain = protectedOrm
+					.recursive('text_chain', {
+						base: protectedOrm
+							.select('union_decimal_number')
+							.columns(['id', 'amount'])
+							.where(eq('id', 2)),
+						step: protectedOrm
+							.select('union_bigint_number')
+							.columns(['id', 'amount'])
+							.join('text_chain', { on: eq('text_chain.id', 2) }),
+						unionAll: false,
+					})
+					.columns(['amount']);
+				await expect(textChain.all()).resolves.toStrictEqual([
+					{ amount: '0.125' },
+					{ amount: '42' },
+				]);
+			} finally {
+				parserClient.setTypeParser(1700, 'text', originalNumericParser);
+				parserClient.release();
+			}
 			const collectEmptyCursor = async () => {
 				for await (const _row of adapter.stream(
 					adapter.compileSetOperation(read(99).intent, definition.model),
@@ -1247,7 +1441,7 @@ saved | select amount`.all(),
 			);
 		} finally {
 			await pool.query(
-				`DROP TABLE ${SCHEMA}.union_decimal_number, ${SCHEMA}.union_bigint_number`,
+				`DROP TABLE ${SCHEMA}.union_decimal_number, ${SCHEMA}.union_bigint_number, ${SCHEMA}.union_integer_number`,
 			);
 		}
 	});

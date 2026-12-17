@@ -63,9 +63,10 @@ function sameValue(left: Rational, right: Rational): boolean {
 function decimalConversionError(
 	ctx: NumericReadConversionContext,
 	reason: string,
+	target: 'number' | 'string' = 'number',
 ): RangeError {
 	return new RangeError(
-		`Cannot convert decimal column "${ctx.table}.${ctx.column}" output key "${ctx.outputKey}" to number: ${reason}.`,
+		`Cannot convert decimal column "${ctx.table}.${ctx.column}" output key "${ctx.outputKey}" to ${target}: ${reason}.`,
 	);
 }
 
@@ -79,6 +80,7 @@ export function convertDecimalJsReadValue(
 		throw decimalConversionError(
 			ctx,
 			'expected exact decimal text from the driver',
+			js,
 		);
 	}
 	if (js === 'string') return value;

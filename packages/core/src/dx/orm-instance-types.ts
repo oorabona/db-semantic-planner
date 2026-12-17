@@ -723,7 +723,9 @@ export interface OrmInstance<DB = Record<string, unknown>, Inputs = DB> {
 	 * @param name - The CTE name
 	 * @returns The chain's first link
 	 */
-	withCte<Name extends string>(name: Name): CteBuilder<DB, never, false, Name>;
+	withCte<Name extends string>(
+		name: Name,
+	): CteBuilder<DB, never, false, Name, Inputs>;
 
 	/**
 	 * Build a WITH RECURSIVE CTE from explicit base and step query builders (FR-8).

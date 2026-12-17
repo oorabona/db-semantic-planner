@@ -48,7 +48,7 @@ import {
 } from '../resolved-conditions.js';
 import { isWhereIntent } from './object-filter.js';
 import type {
-	DecimalStorageReadType,
+	DecimalColumnReadType,
 	InferRefReadTypeFromSchema,
 	InferTables,
 } from './schema-tables-types.js';
@@ -537,11 +537,7 @@ export type InferColumnNonNull<C extends ColumnDef> =
 					? string
 					: InferColumnType<ExtractColumnType<C>>
 		: ExtractColumnType<C> extends 'decimal'
-			? C extends { readonly js: 'number' }
-				? number
-				: C extends { readonly dbType: infer D extends string }
-					? DecimalStorageReadType<D>
-					: string
+			? DecimalColumnReadType<C>
 			: InferColumnType<ExtractColumnType<C>>;
 
 /**
@@ -1877,11 +1873,12 @@ function validateColumnJsReadType(
 			columnName,
 		);
 	}
+	const storageName = dbType?.replaceAll('"', '').trim().replace(/\s+/g, ' ');
 	if (
 		columnType === 'decimal' &&
-		dbType !== undefined &&
+		storageName !== undefined &&
 		/^(?:pg_catalog\.)?(?:real|float4|double precision|float8|float)(?:\s*\(\s*\d+\s*\))?$/i.test(
-			dbType.trim(),
+			storageName,
 		)
 	) {
 		throw new SchemaValidationError(

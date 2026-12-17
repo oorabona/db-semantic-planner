@@ -210,6 +210,7 @@ import {
 	preserveOneToOne,
 	projectNamedFields,
 } from './projection-envelope.js';
+import { modelColumnReadSource } from './read-policy.js';
 import { MAX_DEPTH_LIMIT } from './recursive/cte-compiler.js';
 import { queryScopeForBindingProjections } from './relation-target-projection.js';
 import {
@@ -230,7 +231,7 @@ import {
 type TextFieldParser = (value: string) => unknown;
 const selectedNumericTextParsers = new WeakMap<
 	object,
-	ReadonlyMap<number, TextFieldParser>
+	(oid: number) => TextFieldParser
 >();
 
 function restoreUnconvertedNumericFields(
@@ -240,16 +241,33 @@ function restoreUnconvertedNumericFields(
 ): void {
 	const parsers = selectedNumericTextParsers.get(result);
 	if (parsers === undefined) return;
-	for (const [index, slot] of slots.entries()) {
-		if (slot.conversion !== undefined) continue;
-		const fieldIndex = index + offset;
-		const parser = parsers.get(result.fields[fieldIndex]!.dataTypeID);
-		if (parser === undefined) continue;
-		for (const row of result.rows) {
+	const selected = new Map<number, TextFieldParser>();
+	for (const row of result.rows) {
+		for (const [index, slot] of slots.entries()) {
+			if (slot.conversion !== undefined) continue;
+			const fieldIndex = index + offset;
+			const oid = result.fields[fieldIndex]!.dataTypeID;
+			if (oid !== 20 && oid !== 1700) continue;
+			let parser = selected.get(oid);
+			if (parser === undefined) {
+				parser = parsers(oid);
+				selected.set(oid, parser);
+			}
 			const value = row[fieldIndex];
 			if (typeof value === 'string') row[fieldIndex] = parser(value);
 		}
 	}
+}
+
+function markCompletedStatementError(error: unknown): never {
+	if (error instanceof Error) {
+		error.message = `PostgreSQL statement executed, but ${error.message}`;
+		Object.defineProperty(error, 'statementExecuted', {
+			value: true,
+			enumerable: true,
+		});
+	}
+	throw error;
 }
 
 function materializeExecutedResultRow(
@@ -259,13 +277,7 @@ function materializeExecutedResultRow(
 	try {
 		return materializeResultRow(row, slots);
 	} catch (error) {
-		if (error instanceof RangeError) {
-			error.message = `PostgreSQL statement executed, but ${error.message}`;
-			Object.defineProperty(error, 'statementExecuted', {
-				value: true,
-				enumerable: true,
-			});
-		}
+		if (error instanceof RangeError) markCompletedStatementError(error);
 		throw error;
 	}
 }
@@ -2647,7 +2659,11 @@ function materializedRuntimeOutputDescriptors(
 							isBuiltinInt8Spelling(actualOriginal) &&
 							isBuiltinInt8Spelling(declaredOriginal)))
 				)
-					return { ...declared, producerColumn: sourceColumn };
+					return {
+						...declared,
+						source: modelColumnReadSource(source.table, sourceColumn),
+						producerColumn: sourceColumn,
+					};
 			}
 			return {
 				outputKey: column,
@@ -4973,11 +4989,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const fields =
 			matchInput === undefined ? result.fields : result.fields.slice(2);
 		const slots = bindResultProjection(projection, fields);
-		restoreUnconvertedNumericFields(
-			result,
-			slots,
-			matchInput === undefined ? 0 : 2,
-		);
+		try {
+			restoreUnconvertedNumericFields(
+				result,
+				slots,
+				matchInput === undefined ? 0 : 2,
+			);
+		} catch (error) {
+			markCompletedStatementError(error);
+		}
 		// A checked batch update without RETURNING selects an empty list, one
 		// row per updated row: those rows carry no data, only the count.
 		let rows: readonly unknown[];
@@ -8162,10 +8182,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 									: (poolOptions?.types ?? pg.types);
 							selectedNumericTextParsers.set(
 								lastQueryResult(result as MaybeMultipleQueryResults<T>),
-								new Map([
-									[20, selectedTypes.getTypeParser(20, 'text')],
-									[1700, selectedTypes.getTypeParser(1700, 'text')],
-								]),
+								(oid) => selectedTypes.getTypeParser(oid, 'text'),
 							);
 							completeQuery(result as MaybeMultipleQueryResults<T>);
 						});
@@ -8174,7 +8191,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							// pg applies a client's binary default before calling submit.
 							(textQuery as typeof textQuery & { binary: boolean }).binary =
 								false;
-							submit(connection);
+							return submit(connection);
 						};
 						client.query(textQuery);
 					},

@@ -475,7 +475,7 @@ for (const strategy of ['json_agg', 'join'] as const)
 				: hydrator.hydrateJoinIncludes(rows, report, query),
 		).toThrow(
 			new RangeError(
-				'Cannot convert PostgreSQL bigint column "children.bad" output key "bad" value "9007199254740993" to number: outside Number.MAX_SAFE_INTEGER; use js:\'bigint\' or omit js.',
+				'Cannot convert PostgreSQL bigint column "children.bad" output key "bad" to number: outside Number.MAX_SAFE_INTEGER; use js:\'bigint\' or omit js.',
 			),
 		);
 		expect(rows).toEqual(before);

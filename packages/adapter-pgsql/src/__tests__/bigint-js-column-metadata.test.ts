@@ -1025,10 +1025,10 @@ e | select sequence + 1 as nextSequence`);
 	});
 
 	it.each([
-		['another js read type', 'safeSequence'],
-		['default bigint read type', 'legacySequence'],
+		['drops', 'safeSequence'],
+		['retains', 'legacySequence'],
 	])(
-		'abstains through a set operation when a branch has %s (#352)',
+		'%s the common bigint read conversion through a set operation (#352)',
 		(_label, column) => {
 			const adapter = createPgCompileOnlyAdapter();
 

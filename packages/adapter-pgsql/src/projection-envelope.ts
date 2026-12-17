@@ -86,6 +86,10 @@ export type OutputProjection = OutputDescriptor & {
 	readonly producerColumn?: ColumnIR;
 	/** Agreed scalar read conversion without an exact common producer type. */
 	readonly agreedConversion?: CompiledColumnMetadata;
+	/** Policies from positional branches, retained until the server describes the result. */
+	readonly numericCandidates?: readonly CompiledColumnMetadata[];
+	/** Every branch has a string read policy; select its family from the returned OID. */
+	readonly everyCandidateIsString?: true;
 	/** Every proven producer is an array, even when its exact SQL type is unknown. */
 	readonly arrayFamily?: true;
 };
@@ -284,6 +288,10 @@ function resultSlotForOutput(output: OutputProjection): ResultSlot {
 	return {
 		name: output.outputKey,
 		key: output.logicalKey,
+		...(output.numericCandidates !== undefined && {
+			numericCandidates: output.numericCandidates,
+		}),
+		...(output.everyCandidateIsString && { everyCandidateIsString: true }),
 		...(output.agreedConversion !== undefined && {
 			conversion: output.agreedConversion,
 		}),
@@ -330,15 +338,21 @@ function withOutputKey(
 	outputKey: string,
 	logicalKey = outputKey === output.outputKey ? output.logicalKey : outputKey,
 ): OutputProjection {
-	return descriptor(
-		outputKey,
-		output.source,
-		output.shape,
-		logicalKey,
-		output.producerColumn,
-		provenArrayFamily(output),
-		output.agreedConversion,
-	);
+	return {
+		...descriptor(
+			outputKey,
+			output.source,
+			output.shape,
+			logicalKey,
+			output.producerColumn,
+			provenArrayFamily(output),
+			output.agreedConversion,
+		),
+		...(output.numericCandidates !== undefined && {
+			numericCandidates: output.numericCandidates,
+		}),
+		...(output.everyCandidateIsString && { everyCandidateIsString: true }),
+	};
 }
 
 function makeEnvelope<T = unknown>(
@@ -693,6 +707,8 @@ function outputDescriptorWithEmittedKey(
 		readonly producerColumn?: ColumnIR;
 		readonly arrayFamily?: true;
 		readonly agreedConversion?: CompiledColumnMetadata;
+		readonly numericCandidates?: readonly CompiledColumnMetadata[];
+		readonly everyCandidateIsString?: true;
 		readonly nativeArrayType?: string;
 	},
 	emittedKey?: string,
@@ -709,9 +725,16 @@ function outputDescriptorWithEmittedKey(
 		provenArrayFamily(output),
 		output.agreedConversion,
 	);
-	return output.nativeArrayType === undefined
-		? projected
-		: { ...projected, nativeArrayType: output.nativeArrayType };
+	return {
+		...projected,
+		...(output.nativeArrayType !== undefined && {
+			nativeArrayType: output.nativeArrayType,
+		}),
+		...(output.numericCandidates !== undefined && {
+			numericCandidates: output.numericCandidates,
+		}),
+		...(output.everyCandidateIsString && { everyCandidateIsString: true }),
+	};
 }
 
 export function fromOutputDescriptors<T = unknown>(
@@ -1206,6 +1229,26 @@ function mergedOutput(
 		sameExactAuthority(left, right),
 	);
 	const firstConversion = resultSlotForOutput(left).conversion;
+	const inputs = [left, ...others];
+	const candidates = inputs.flatMap(
+		(output) =>
+			output.numericCandidates ??
+			(resultSlotForOutput(output).conversion === undefined
+				? []
+				: [resultSlotForOutput(output).conversion!]),
+	);
+	const everyCandidateIsString =
+		candidates.length > 0 &&
+		inputs.every(
+			(output) =>
+				output.everyCandidateIsString === true ||
+				resultSlotForOutput(output).conversion?.js === 'string',
+		);
+	const withCandidates = (output: OutputProjection): OutputProjection => ({
+		...output,
+		...(candidates.length > 0 && { numericCandidates: candidates }),
+		...(everyCandidateIsString && { everyCandidateIsString: true }),
+	});
 	const conversionsAgree =
 		firstConversion !== undefined &&
 		others.every((right) =>
@@ -1220,34 +1263,38 @@ function mergedOutput(
 			JSON.stringify(resolveOutputReadHandling(right)) ===
 			JSON.stringify(firstHandling),
 	);
-	if (sameAuthority && sameHandling) return left;
+	if (sameAuthority && sameHandling) return withCandidates(left);
 	if ([left, ...others].every(provenCatalogUuid))
-		return descriptor(
+		return withCandidates(
+			descriptor(
+				left.outputKey,
+				{
+					kind: 'expression',
+					reason: 'all positional branches have the catalog UUID type',
+					declaredType: 'pg_catalog.uuid',
+				},
+				scalarOneShape,
+				left.logicalKey,
+				undefined,
+				undefined,
+				conversionsAgree ? firstConversion : undefined,
+			),
+		);
+	return withCandidates(
+		descriptor(
 			left.outputKey,
 			{
 				kind: 'expression',
-				reason: 'all positional branches have the catalog UUID type',
-				declaredType: 'pg_catalog.uuid',
+				reason: 'positional branches have no common proven declaration',
 			},
-			scalarOneShape,
+			conversionsAgree ? scalarOneShape : unknownShape('positional merge'),
 			left.logicalKey,
 			undefined,
-			undefined,
+			[left, ...others].every((output) => provenArrayFamily(output))
+				? true
+				: undefined,
 			conversionsAgree ? firstConversion : undefined,
-		);
-	return descriptor(
-		left.outputKey,
-		{
-			kind: 'expression',
-			reason: 'positional branches have no common proven declaration',
-		},
-		conversionsAgree ? scalarOneShape : unknownShape('positional merge'),
-		left.logicalKey,
-		undefined,
-		[left, ...others].every((output) => provenArrayFamily(output))
-			? true
-			: undefined,
-		conversionsAgree ? firstConversion : undefined,
+		),
 	);
 }
 

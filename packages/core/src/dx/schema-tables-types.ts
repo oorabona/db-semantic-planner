@@ -129,12 +129,25 @@ type TrimDbType<S extends string> = S extends ` ${infer Rest}`
 		? TrimDbType<Rest>
 		: S;
 
+type UnquoteDbType<S extends string> = S extends `${infer Left}"${infer Right}`
+	? UnquoteDbType<`${Left}${Right}`>
+	: S;
+
+type CollapseDbTypeSpaces<S extends string> =
+	S extends `${infer Left}  ${infer Right}`
+		? CollapseDbTypeSpaces<`${Left} ${Right}`>
+		: S;
+
 type BuiltinDbTypeBase<S extends string> =
-	Lowercase<TrimDbType<S>> extends `pg_catalog.${infer Name}`
+	Lowercase<
+		TrimDbType<CollapseDbTypeSpaces<UnquoteDbType<S>>>
+	> extends `pg_catalog.${infer Name}`
 		? BuiltinDbTypeBase<Name>
-		: Lowercase<TrimDbType<S>> extends `${infer Name}(${string})`
+		: Lowercase<
+					TrimDbType<CollapseDbTypeSpaces<UnquoteDbType<S>>>
+				> extends `${infer Name}(${string})`
 			? TrimDbType<Name>
-			: Lowercase<TrimDbType<S>>;
+			: Lowercase<TrimDbType<CollapseDbTypeSpaces<UnquoteDbType<S>>>>;
 
 /** A domain or widened storage spelling does not establish a driver read type. */
 export type DecimalStorageReadType<D extends string> = string extends D
@@ -149,6 +162,25 @@ export type DecimalStorageReadType<D extends string> = string extends D
 		: BuiltinDbTypeBase<D> extends 'numeric' | 'decimal'
 			? string
 			: string | number;
+
+type DecimalColumnStorageReadType<C> = 'dbType' extends keyof C
+	? C extends { readonly dbType: infer D extends string }
+		? DecimalStorageReadType<D>
+		: C extends { readonly dbType?: infer D extends string }
+			? string | DecimalStorageReadType<D>
+			: string
+	: string;
+
+/** Preserve every read type permitted by an optional storage or js override. */
+export type DecimalColumnReadType<C> = C extends { readonly js: 'number' }
+	? number
+	: 'js' extends keyof C
+		? C extends { readonly js?: infer J }
+			? 'number' extends J
+				? number | DecimalColumnStorageReadType<C>
+				: DecimalColumnStorageReadType<C>
+			: DecimalColumnStorageReadType<C>
+		: DecimalColumnStorageReadType<C>;
 
 /**
  * Map schema column types to TypeScript types.
@@ -197,11 +229,7 @@ type InferColumnNonNullTSType<C extends ColumnDef> =
 					? string
 					: MapColumnTypeToTS<ExtractColumnType<C>>
 		: ExtractColumnType<C> extends 'decimal'
-			? C extends { readonly js: 'number' }
-				? number
-				: C extends { readonly dbType: infer D extends string }
-					? DecimalStorageReadType<D>
-					: string
+			? DecimalColumnReadType<C>
 			: MapColumnTypeToTS<ExtractColumnType<C>>;
 
 /**
@@ -244,28 +272,57 @@ type ReferencedColumnName<R extends RefDefinition> = R['options'] extends {
 	? Name
 	: 'id';
 
-type TargetLogicalRead<C> = C extends ColumnDef
-	? ExtractColumnType<C> extends 'bigint'
-		? bigint
-		: ExtractColumnType<C> extends 'decimal'
-			? string
-			: number | string
-	: C extends RefDefinition
-		? C['options'] extends { readonly type: infer T extends SchemaColumnType }
-			? T extends 'bigint'
-				? bigint
-				: T extends 'decimal'
-					? string
-					: number | string
-			: number | string
+type LogicalReadOfType<T extends SchemaColumnType> = T extends 'bigint'
+	? bigint
+	: T extends 'decimal'
+		? string
 		: number | string;
+
+type ExplicitPrimaryKeyName<T extends TableDef> = {
+	[K in keyof T]: T[K] extends ColumnDef & { readonly primaryKey: true }
+		? K
+		: never;
+}[keyof T];
+
+type InitialTargetColumnName<
+	S extends SchemaDefinition,
+	R extends RefDefinition,
+> = R['target'] extends keyof S
+	? R['options'] extends { readonly references: readonly [string] }
+		? ReferencedColumnName<R>
+		: [ExplicitPrimaryKeyName<S[R['target']]>] extends [never]
+			? 'id'
+			: ExplicitPrimaryKeyName<S[R['target']]>
+	: never;
+
+type TargetLogicalRead<
+	S extends SchemaDefinition,
+	C,
+	Depth extends readonly unknown[] = [],
+> = Depth['length'] extends 12
+	? number | string
+	: C extends ColumnDef
+		? LogicalReadOfType<ExtractColumnType<C>>
+		: C extends RefDefinition
+			? C['options'] extends { readonly type: infer T extends SchemaColumnType }
+				? LogicalReadOfType<T>
+				: C['target'] extends keyof S
+					? ReferencedColumnName<C> extends keyof S[C['target']]
+						? TargetLogicalRead<
+								S,
+								S[C['target']][ReferencedColumnName<C>],
+								[...Depth, unknown]
+							>
+						: number | string
+					: number | string
+			: number | string;
 
 type KnownRefTargetRead<
 	S extends SchemaDefinition,
 	R extends RefDefinition,
 > = R['target'] extends keyof S
-	? ReferencedColumnName<R> extends keyof S[R['target']]
-		? TargetLogicalRead<S[R['target']][ReferencedColumnName<R>]>
+	? InitialTargetColumnName<S, R> extends keyof S[R['target']]
+		? TargetLogicalRead<S, S[R['target']][InitialTargetColumnName<S, R>]>
 		: number | string
 	: number | string;
 
