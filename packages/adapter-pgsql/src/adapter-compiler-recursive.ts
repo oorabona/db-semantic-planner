@@ -652,7 +652,8 @@ export function compileRecursive<T = unknown>(
 	};
 
 	// Deparse AST to SQL
-	const sql = deparseQuoted({ SelectStmt: selectStmt });
+	const ast: Node = { SelectStmt: selectStmt };
+	const sql = deparseQuoted(ast);
 	const sourceEnv = fromModelColumns<T>({
 		sql,
 		parameters: state.parameters,
@@ -665,6 +666,7 @@ export function compileRecursive<T = unknown>(
 	});
 	const env = projectNamedFields<T>(sourceEnv, {
 		sql,
+		ast,
 		parameters: state.parameters,
 		selections: finalSelections,
 		...(finalExpressions.length > 0 ? { expressions: finalExpressions } : {}),

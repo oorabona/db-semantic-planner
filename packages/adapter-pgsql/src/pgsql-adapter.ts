@@ -190,9 +190,11 @@ import {
 import {
 	type ArrayInputCheck,
 	type ArrayInputSite,
+	annotateArrayInputSql,
 	arrayInputCheck,
 	arrayInputSites,
 	captureArrayInputSites,
+	hasSuspectArrayInput,
 } from './native-array-input.js';
 import {
 	normalizeOpenLocalFlatPayloads,
@@ -1945,8 +1947,14 @@ function findNqlBindingRefMarker(
 
 const compiledParameters = new WeakMap<CompiledQuery, readonly unknown[]>();
 
-function parametersForExecution(query: CompiledQuery): readonly unknown[] {
-	return compiledParameters.get(query) ?? query.parameters;
+function parametersForExecution(
+	query: CompiledQuery,
+	arrayInput?: readonly ArrayInputSite[],
+): readonly unknown[] {
+	return (
+		compiledParameters.get(query) ??
+		captureArrayInputSites(query.parameters, arrayInput)
+	);
 }
 
 function guardCompiledQuery<T>(
@@ -4528,8 +4536,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				},
 			],
 		});
-		const sql = deparseQuoted(ast);
-		const arrayInput = arrayInputSites(ast, sql);
+		const originalSql = deparseQuoted(ast);
+		const arrayInput = arrayInputSites(ast, originalSql);
+		const sql = annotateArrayInputSql(originalSql, arrayInput);
 		const published = detachedPublishedParameters(
 			captureArrayInputSites(state.parameters, arrayInput),
 		);
@@ -4957,7 +4966,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 * Create a dump for observability.
 	 */
 	createDump(plan: PlanReport, query: CompiledQuery, meta?: DumpMeta): Dump {
-		const arrayInput = arrayInputCheck(
+		const arrayInput = hasSuspectArrayInput(
 			arrayInputSitesFor(query),
 			parametersForExecution(query) ?? [],
 		);
@@ -5002,7 +5011,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const statementProjection = statementProjectionFor(guardedQuery);
 		const projection = statementProjection?.projection;
 		const matchInput = matchInputResultFor(guardedQuery);
-		const parameters = parametersForExecution(guardedQuery);
+		const parameters = parametersForExecution(
+			guardedQuery,
+			statementProjection?.arrayInput,
+		);
 		const arrayInput = arrayInputCheck(
 			statementProjection?.arrayInput,
 			parameters ?? [],
@@ -5115,7 +5127,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const arrayInput = statementProjection?.arrayInput;
 		return this.streamCursor<T>(
 			guardedQuery.sql,
-			parametersForExecution(guardedQuery),
+			parametersForExecution(guardedQuery, arrayInput),
 			options,
 			{
 				positional: true,
@@ -8311,7 +8323,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							};
 						}
 						if (arrayInput !== undefined)
-							describeArrayInput(textQuery, arrayInput);
+							describeArrayInput(client, textQuery, arrayInput);
 						client.query(textQuery);
 					},
 				);

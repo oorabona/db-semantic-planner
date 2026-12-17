@@ -32,6 +32,7 @@ import {
 import { renderColumnDbType } from './db-type.js';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
 import {
+	annotateArrayInputSql,
 	arrayInputSites,
 	captureArrayInputSites,
 } from './native-array-input.js';
@@ -1424,8 +1425,9 @@ export function finalizeEnvelope<T = unknown>(
 	}
 
 	const arrayInput = arrayInputSites(env.ast, env.sql);
+	const sql = annotateArrayInputSql(env.sql, arrayInput);
 	const fields = {
-		sql: env.sql,
+		sql,
 		parameters: detachedPublishedParameters(
 			captureArrayInputSites(env.parameters, arrayInput),
 			mode === 'write',
@@ -1435,7 +1437,7 @@ export function finalizeEnvelope<T = unknown>(
 		outputKeyMap,
 		...((resultProjection !== undefined || arrayInput !== undefined) && {
 			resultProjection: encodeResultProjection(
-				env.sql,
+				sql,
 				resultProjection,
 				arrayInput,
 			),

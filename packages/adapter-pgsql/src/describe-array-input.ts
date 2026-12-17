@@ -1,4 +1,4 @@
-import type { Connection, Query, QueryResultRow } from 'pg';
+import type { Connection, PoolClient, Query, QueryResultRow } from 'pg';
 import {
 	type ArrayInputCheck,
 	applyArrayInputCheck,
@@ -20,8 +20,55 @@ type QueryLifecycle<T extends QueryResultRow> = Query<T> & {
 	handleReadyForQuery(connection: Connection): void;
 };
 
+type PipelineClient = PoolClient & {
+	pipeline?: boolean;
+	_queryQueue: unknown[];
+	_pulsePipelinedQueryQueue(): void;
+};
+
+/**
+ * Allow pg to track responses already on the wire, but hold later
+ * submissions until this query has queued its final Sync.
+ */
+function holdPipeline(
+	client: PoolClient,
+	connection: Connection,
+): (() => void) | undefined {
+	const runtime = client as PipelineClient;
+	if (!runtime.pipeline) return undefined;
+	const pulse = runtime._pulsePipelinedQueryQueue;
+	const pending = runtime._queryQueue;
+	runtime._queryQueue = [];
+	let suspended = true;
+	const restorePending = () => {
+		if (!suspended) return;
+		suspended = false;
+		pending.push(...runtime._queryQueue);
+		runtime._queryQueue = pending;
+	};
+	// submit() runs inside pg's active queue loop. Return an empty queue to
+	// that call, then restore waiting entries before any asynchronous work.
+	queueMicrotask(restorePending);
+	runtime._pulsePipelinedQueryQueue = () => {
+		const waiting = runtime._queryQueue;
+		runtime._queryQueue = [];
+		try {
+			pulse.call(runtime);
+		} finally {
+			waiting.push(...runtime._queryQueue);
+			runtime._queryQueue = waiting;
+		}
+	};
+	return () => {
+		restorePending();
+		runtime._pulsePipelinedQueryQueue = pulse;
+		if (connection.stream.writable) pulse.call(runtime);
+	};
+}
+
 /** Run one Describe exchange before the one execution of the statement. */
 export function describeArrayInput<T extends QueryResultRow>(
+	client: PoolClient,
 	statement: Query<T>,
 	check: ArrayInputCheck,
 ): void {
@@ -33,7 +80,8 @@ export function describeArrayInput<T extends QueryResultRow>(
 	const complete = query.handleCommandComplete.bind(query);
 	const error = query.handleError.bind(query);
 	const ready = query.handleReadyForQuery.bind(query);
-	let discovering = true;
+	let discovering = false;
+	let resumePipeline: (() => void) | undefined;
 	let parameterTypes: number[] | undefined;
 	let typeList: string | null | undefined;
 	let localFailure: Error | undefined;
@@ -42,6 +90,8 @@ export function describeArrayInput<T extends QueryResultRow>(
 	};
 
 	query.submit = (connection) => {
+		discovering = true;
+		resumePipeline = holdPipeline(client, connection);
 		connection.on('parameterDescription', receive);
 		connection.stream.cork();
 		try {
@@ -58,9 +108,13 @@ export function describeArrayInput<T extends QueryResultRow>(
 			connection.removeListener('parameterDescription', receive);
 			discovering = false;
 			const failure = cause instanceof Error ? cause : new Error(String(cause));
-			if (!connection.stream.writable) return failure;
+			if (!connection.stream.writable) {
+				if (resumePipeline !== undefined) queueMicrotask(resumePipeline);
+				return failure;
+			}
 			localFailure = failure;
 			connection.sync();
+			if (resumePipeline !== undefined) queueMicrotask(resumePipeline);
 		} finally {
 			connection.stream.uncork();
 		}
@@ -98,6 +152,8 @@ export function describeArrayInput<T extends QueryResultRow>(
 		} catch (cause) {
 			localFailure = cause instanceof Error ? cause : new Error(String(cause));
 			connection.sync();
+		} finally {
+			resumePipeline?.();
 		}
 	};
 	query.handleError = (failure, connection) => {
@@ -105,6 +161,7 @@ export function describeArrayInput<T extends QueryResultRow>(
 			discovering = false;
 			connection.removeListener('parameterDescription', receive);
 			if (connection.stream.writable) connection.sync();
+			resumePipeline?.();
 		}
 		error(failure, connection);
 	};

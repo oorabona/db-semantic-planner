@@ -1,5 +1,9 @@
 import type { FuncCall, Node } from '@pgsql/types';
-import { guardDescribedArrayArgument } from './column-array-null-guard.js';
+import {
+	guardDescribedArrayArgument,
+	type NullPositions,
+	nullPositions,
+} from './column-array-null-guard.js';
 import { captureNativeArrayParameter } from './compiled-parameter-capture.js';
 import { deparse, traceArrayInputSite } from './pgsql-deparser.js';
 
@@ -10,6 +14,17 @@ const slots = {
 } as const;
 type ArrayInputCall = keyof typeof slots;
 const supportedCalls = Object.keys(slots);
+const runtimeNotice =
+	'\n/* PostgreSQL validates native array binds with null-like cells at execution. */';
+
+export function annotateArrayInputSql(
+	sql: string,
+	sites: readonly ArrayInputSite[] | undefined,
+): string {
+	return sites !== undefined && !sql.endsWith(runtimeNotice)
+		? sql + runtimeNotice
+		: sql;
+}
 
 export type ArrayInputSite = {
 	readonly offset: number;
@@ -94,7 +109,10 @@ export function arrayInputSites(
 			return parameter;
 		},
 	);
-	if (unmarked !== sql || sites.length === 0)
+	const statement = sql.endsWith(runtimeNotice)
+		? sql.slice(0, -runtimeNotice.length)
+		: sql;
+	if (unmarked !== statement || sites.length === 0)
 		throw new Error('Array input trace does not match the compiled statement.');
 	return sites;
 }
@@ -114,7 +132,8 @@ export function isArrayInputSite(
 		parameter > 0 &&
 		typeof call === 'string' &&
 		Object.hasOwn(slots, call) &&
-		sql.startsWith(`$${parameter}`, offset)
+		sql.startsWith(`$${parameter}`, offset) &&
+		!/[0-9]/.test(sql[offset + `$${parameter}`.length] ?? '')
 	);
 }
 
@@ -145,6 +164,29 @@ export type ArrayInputCheck = {
 	}[];
 };
 
+export function hasSuspectArrayInput(
+	sites: readonly ArrayInputSite[] | undefined,
+	parameters: readonly unknown[],
+): boolean {
+	function containsNull(cells: readonly unknown[]): boolean {
+		for (const cell of cells) {
+			if (
+				cell === null ||
+				cell === undefined ||
+				(Array.isArray(cell) && containsNull(cell))
+			)
+				return true;
+		}
+		return false;
+	}
+	return (
+		sites?.some(({ parameter }) => {
+			const value = parameters[parameter - 1];
+			return Array.isArray(value) && containsNull(value);
+		}) ?? false
+	);
+}
+
 /** Only values with possible loss need server type discovery. */
 export function arrayInputCheck(
 	sites: readonly ArrayInputSite[] | undefined,
@@ -153,11 +195,18 @@ export function arrayInputCheck(
 ): ArrayInputCheck | undefined {
 	if (sites === undefined) return undefined;
 	const checks: ArrayInputCheck['sites'][number][] = [];
+	const masks = new Map<number, NullPositions | undefined>();
 	for (const { offset, parameter, call } of sites) {
-		const value = parameters[parameter - 1];
-		if (!Array.isArray(value)) continue;
-		const sql = guardDescribedArrayArgument(parameter, value, call);
-		if (sql !== undefined) {
+		if (!masks.has(parameter)) {
+			const value = parameters[parameter - 1];
+			masks.set(
+				parameter,
+				Array.isArray(value) ? nullPositions(value) : undefined,
+			);
+		}
+		const mask = masks.get(parameter);
+		if (mask !== undefined) {
+			const sql = guardDescribedArrayArgument(parameter, mask, call);
 			const start = prefixLength + offset;
 			checks.push({
 				start,

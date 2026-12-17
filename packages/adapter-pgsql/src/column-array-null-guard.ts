@@ -40,11 +40,13 @@ function setNullBit(mask: Buffer, index: number): void {
 	mask[byte] = mask[byte]! | (0x80 >> (index % 8));
 }
 
-type NullPositions =
+export type NullPositions =
 	| { coordinates: number[][] }
 	| { bitmap: string; rank: number };
 
-function nullPositions(values: readonly unknown[]): NullPositions | undefined {
+export function nullPositions(
+	values: readonly unknown[],
+): NullPositions | undefined {
 	const shape: number[] = [];
 	const coordinates: number[][] = [];
 	let ordinal = 0;
@@ -257,11 +259,9 @@ function guardArray(
 /** Validate an already typed array argument at its original evaluation point. */
 export function guardDescribedArrayArgument(
 	parameter: number,
-	values: unknown[],
+	positions: NullPositions,
 	name: string,
-): string | undefined {
-	const positions = nullPositions(values);
-	if (positions === undefined) return undefined;
+): string {
 	const array: Node = { ParamRef: { number: parameter } };
 	const corrupted =
 		'bitmap' in positions

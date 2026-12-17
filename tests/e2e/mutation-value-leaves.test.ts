@@ -40,6 +40,7 @@ import {
 	POSTGRESQL_CAPABILITIES,
 	param,
 	plan as planQuery,
+	planRecursive,
 	rangeContainedBy,
 	rangeContains,
 	rangeOverlaps,
@@ -280,7 +281,7 @@ describe('array transport identity and bound cells', () => {
 				.select('p08_read')
 				.columns([fn('array_cat', exprRef('tags'), param(cells)).as('v')]);
 		expect(readArray(offline).dump()).toMatchObject({
-			sql: 'SELECT array_cat(tags, $1) AS v FROM p08_read',
+			sql: 'SELECT array_cat(tags, $1) AS v FROM p08_read\n/* PostgreSQL validates native array binds with null-like cells at execution. */',
 			params: [['fallback', null]],
 			meta: { runtimeArrayInputCheck: true },
 		});
@@ -335,6 +336,94 @@ describe('array transport identity and bound cells', () => {
 				describe.mockRestore();
 				flush.mockRestore();
 				bind.mockRestore();
+			}
+		});
+	});
+
+	it('shows runtime validation in composed dumps on a compile-only adapter', () => {
+		const orm = createOrm({
+			schema: p08Model,
+			adapter: createPgCompileOnlyAdapter({ model: p08Model.model }),
+		});
+		const source = orm
+			.select('p08_read')
+			.columns([
+				'id',
+				fn('array_cat', exprRef('tags'), param(['fallback', null])).as('tags'),
+			]);
+		const withSource = orm.withCte('p08_input').as(source);
+		const read = withSource.query((q) =>
+			q.select('p08_input').columns(['id', 'tags']),
+		);
+		const write = withSource.query((q) =>
+			q.insert('p08_written').from('p08_input', { columns: ['id', 'tags'] }),
+		);
+		const union = source.unionAll(
+			orm.select('p08_read').columns(['id', 'tags']),
+		);
+		for (const { sql } of [read.dump(), write.dump(), union.dump()]) {
+			expect(sql).toContain(
+				'/* PostgreSQL validates native array binds with null-like cells at execution. */',
+			);
+		}
+	});
+
+	it('refuses corrupt array binds before a recursive predicate can choose a root (#1588)', async () => {
+		await p08Transaction(async (client) => {
+			const definition = schema({
+				p08_tree: {
+					id: 'integer',
+					parent_id: 'integer',
+					tags: { type: 'text', dbType: 'text[]' },
+				},
+			});
+			const adapter = createPgAdapter(client, {
+				borrowedClient: true,
+				model: definition.model,
+			});
+			const orm = createOrm({ schema: definition, adapter });
+			await client.query(
+				"CREATE TEMP TABLE p08_tree (id int4, parent_id int4, tags text[]); INSERT INTO p08_tree VALUES (1,NULL,ARRAY['blue']); SET LOCAL array_nulls=on",
+			);
+			const source = orm
+				.select('p08_tree')
+				.columns(['id'])
+				.where(
+					fn('array_cat', exprRef('tags'), param(['fallback', null])).eq(
+						cast(literal('{blue,fallback,"NULL"}'), 'text[]'),
+					),
+				);
+			const queries = [inSubquery('id', source), exprRef('id').eq(source)].map(
+				(where) =>
+					adapter.compileRecursive(
+						planRecursive(
+							{
+								type: 'recursive',
+								cteName: 'tree',
+								start: {
+									from: 'p08_tree',
+									nodeIdExpr: { kind: 'column', name: 'id' },
+									where,
+								},
+								traversal: {
+									kind: 'adjacency',
+									nodeTable: 'p08_tree',
+									nodeId: 'id',
+									parentId: 'parent_id',
+									direction: 'descendants',
+								},
+								maxDepth: 1,
+							},
+							definition.model,
+						),
+						definition.model,
+					),
+			);
+			for (const query of queries)
+				await expect(adapter.execute(query)).resolves.toEqual([]);
+			await client.query('SET LOCAL array_nulls=off');
+			for (const query of queries) {
+				await p08RefusesNull(client, () => adapter.execute(query), 'array_cat');
 			}
 		});
 	});
@@ -420,6 +509,135 @@ describe('array transport identity and bound cells', () => {
 			bind.mockRestore();
 			await pool.end();
 		}
+	});
+
+	it('keeps results ordered when a pipelined client submits another query during discovery', async () => {
+		const options = {
+			...(await getTestPool()).options,
+			max: 1,
+			pipeline: true,
+		};
+		const pool = new Pool(options);
+		const client = await pool.connect();
+		const connection = (client as PoolClient & { connection: Connection })
+			.connection;
+		const orm = createOrm({
+			schema: p08Model,
+			adapter: createPgAdapter(client, { borrowedClient: true }),
+		});
+		const read = (text: string) =>
+			orm
+				.selectExpression(
+					fn(
+						'array_cat',
+						cast(literal('{blue}'), 'text[]'),
+						param([text, null]),
+					).as('cells'),
+				)
+				.execute();
+		let enteringDiscovery!: () => void;
+		const started = new Promise<void>((resolve) => {
+			enteringDiscovery = resolve;
+		});
+		const originalFlush = connection.flush.bind(connection);
+		const flush = vi.spyOn(connection, 'flush').mockImplementation(() => {
+			originalFlush();
+			enteringDiscovery();
+		});
+		try {
+			const checked = read('first');
+			await started;
+			const ordinary = client.query('SELECT 42 AS id');
+			const following = read('second');
+			const [first, middle, last] = await Promise.all([
+				checked,
+				ordinary,
+				following,
+			]);
+			expect(first).toEqual([{ cells: ['blue', 'first', null] }]);
+			expect(middle.rows).toEqual([{ id: 42 }]);
+			expect(last).toEqual([{ cells: ['blue', 'second', null] }]);
+		} finally {
+			flush.mockRestore();
+			client.release(true);
+			await pool.end();
+		}
+	});
+
+	it('does not send a Sync if a guarded query times out while queued', async () => {
+		const pool = new Pool({
+			...(await getTestPool()).options,
+			max: 1,
+			query_timeout: 100,
+		});
+		const client = await pool.connect();
+		const connection = (client as PoolClient & { connection: Connection })
+			.connection;
+		const sync = vi.spyOn(connection, 'sync');
+		client.release();
+		try {
+			const orm = createOrm({
+				schema: p08Model,
+				adapter: createPgAdapter(pool),
+			});
+			const slowQuery = {
+				text: 'SELECT 42 AS id FROM pg_catalog.pg_sleep(0.3)',
+				query_timeout: 5000,
+			};
+			let precedingRows: unknown;
+			await expect(
+				orm.withPinnedConnection(async (pinned) => {
+					const slow = client.query(slowQuery);
+					const checked = pinned.selectExpression(
+						fn(
+							'array_cat',
+							cast(literal('{blue}'), 'text[]'),
+							param(['fallback', null]),
+						).as('v'),
+					);
+					try {
+						await checked.execute();
+					} finally {
+						precedingRows = (await slow).rows;
+					}
+				}),
+			).rejects.toThrow('Query read timeout');
+			expect(precedingRows).toEqual([{ id: 42 }]);
+			expect(sync).toHaveBeenCalledTimes(0);
+		} finally {
+			sync.mockRestore();
+			await pool.end();
+		}
+	});
+
+	it('uses the same captured bind cells when executing a reconstructed query', async () => {
+		await p08Transaction(async (client) => {
+			const adapter = createPgAdapter(client, {
+				borrowedClient: true,
+				model: p08Model.model,
+			});
+			const read = fn(
+				'array_cat',
+				cast(literal('{blue}'), 'text[]'),
+				param(['fallback', 'input']),
+			).as('v');
+			const compiled = adapter.compileSelectExpression(read.intent);
+			let reads = 0;
+			const input = ['fallback', ''];
+			Object.defineProperty(input, 1, {
+				enumerable: true,
+				get: () => (++reads === 1 ? 'captured' : null),
+			});
+			const rebuilt = rebuildCompiledQuery(compiled, {
+				sql: compiled.sql,
+				parameters: [input],
+			});
+			await client.query('SET LOCAL array_nulls=off');
+			expect(await adapter.execute(rebuilt)).toEqual([
+				{ v: ['blue', 'fallback', 'captured'] },
+			]);
+			expect(reads).toBe(1);
+		});
 	});
 
 	it('keeps application equality when PostgreSQL supplies a key type without an equality operator', async () => {
