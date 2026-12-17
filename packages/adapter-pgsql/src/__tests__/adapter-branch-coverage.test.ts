@@ -36,6 +36,7 @@ import {
 	createPgAdapter as createAdapter,
 	createPgCompileOnlyAdapter,
 } from '../pgsql-adapter.js';
+import { catalogFixturePool } from './introspection-catalog-fixture.js';
 import { withMockDriverRows } from './pg-driver-fixture.js';
 
 const createPgAdapter = withMockDriverRows(createAdapter);
@@ -398,7 +399,10 @@ function makeIntrospectPool(
 		[], // 13. policies
 		overrides?.formattedColumnTypes ?? [], // 14. formattedColumnTypes
 	];
-	return makePool(results);
+	const pool = makePool(results);
+	return catalogFixturePool(
+		pool.query as unknown as (sql: string, parameters?: unknown[]) => unknown,
+	) as unknown as Pool;
 }
 
 function col(

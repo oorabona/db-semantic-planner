@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runPgReinitializePreflight } from '@dbsp/adapter-pgsql';
+import { Pool } from 'pg';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createSchema, dropSchema, getTestPool } from './testkit/index.js';
 
@@ -39,6 +40,80 @@ afterEach(async () => {
 });
 
 describe('OBL-CLI5 executable CLI usage guide', { concurrent: false }, () => {
+	it('keeps the existing CLI target when the session defaults to a different schema', async () => {
+		const databaseUrl = process.env.DATABASE_URL;
+		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');
+		const database = testSchema();
+		const administrator = await getTestPool();
+		const directory = await mkdtemp(join(repositoryRoot, '.dbsp-cli-usage-'));
+		directories.push(directory);
+		await administrator.query(
+			`CREATE DATABASE ${quoteIdent(database)} TEMPLATE template0`,
+		);
+		const url = new URL(databaseUrl);
+		url.pathname = `/${database}`;
+		const fixture = new Pool({ connectionString: url.toString() });
+		try {
+			await fixture.query(`
+				CREATE SCHEMA tenant;
+				CREATE TABLE public.items (id integer PRIMARY KEY);
+				CREATE TABLE tenant.other (id integer PRIMARY KEY);
+			`);
+			const file = join(directory, 'dbsp.schema.ts');
+			await writeFile(
+				file,
+				"import { schema } from '@dbsp/core';\nexport default schema({ items: { id: { type: 'integer', primaryKey: true } } });\n",
+			);
+			url.searchParams.set('options', '-c search_path=tenant,public');
+			const command = ['verify', '--db', url.toString(), '--json'];
+			const ordinary = execute(directory, command);
+			expect(ordinary.status, ordinary.stderr).toBe(0);
+			expect(JSON.parse(ordinary.stdout)).toMatchObject({
+				valid: true,
+				dbTables: ['items'],
+			});
+			const tenantCommand = new URL(url);
+			tenantCommand.searchParams.set('options', '-c search_path=public,tenant');
+			const tenant = execute(directory, [
+				'verify',
+				'--db',
+				tenantCommand.toString(),
+				'--json',
+				'--schema-name',
+				'tenant',
+			]);
+			expect(tenant.status, tenant.stderr).toBe(1);
+			expect(JSON.parse(tenant.stdout)).toMatchObject({
+				valid: false,
+				dbTables: ['other'],
+			});
+
+			await fixture.query('DROP TABLE public.items');
+			await writeFile(
+				file,
+				"import { schema } from '@dbsp/core';\nexport default schema({});\n",
+			);
+			const plan = execute(directory, [
+				'plan',
+				'./dbsp.schema.ts',
+				'--db',
+				url.toString(),
+				'--dry-run',
+				'--format',
+				'json',
+			]);
+			expect(plan.status, plan.stderr).toBe(0);
+			expect(JSON.parse(plan.stdout)).toMatchObject({
+				compareKind: 'no-drift',
+				proveKind: 'no-drift',
+				persisted: false,
+			});
+		} finally {
+			await fixture.end();
+			await administrator.query(`DROP DATABASE ${quoteIdent(database)}`);
+		}
+	});
+
 	it('executes every managed-workflow example as written', async () => {
 		const databaseUrl = process.env.DATABASE_URL;
 		if (!databaseUrl) throw new Error('DATABASE_URL is required for CLI E2E');

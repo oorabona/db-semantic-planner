@@ -5727,6 +5727,16 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	/**
 	 * Introspect the database schema and return a ModelIR.
 	 *
+	 * Uses the explicit schema, then the adapter's configured schema, then the
+	 * current schema. For ambient introspection on a borrowed client, the caller
+	 * must maintain backend affinity. Open a transaction when using a
+	 * transaction-mode pooler.
+	 * On a pinned adapter, await each introspection before starting another.
+	 * Await ambient introspection before issuing other statements on that adapter.
+	 * The literal `pg_temp` alias throws synchronously. If an earlier introspection's
+	 * transaction is still active when the pinned callback exits, the callback
+	 * reports the unawaited transaction error.
+	 *
 	 * @param options - Optional introspection options (schema, include/exclude filters)
 	 * @returns IntrospectedModelIR with tables, relations, and hierarchy metadata
 	 *
@@ -5737,12 +5747,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 	 * const model = await adapter.introspect({ exclude: ['_prisma*'] });
 	 * ```
 	 */
-	async introspect(
-		options?: IntrospectionOptions,
-	): Promise<IntrospectedModelIR> {
-		const executor = this.requireConnection('introspect');
-		return introspectDb(
-			{
+	introspect(options?: IntrospectionOptions): Promise<IntrospectedModelIR> {
+		const catalogExecutor = (adapter: PgAdapter<DB>) => {
+			const executor = adapter.requireConnection('introspect');
+			return {
 				// The brand says this executor already carries the savepoint protection
 				// the connection's ownership calls for. A bare PoolClient cannot get here.
 				dbspProtectedCatalogExecutor: true as const,
@@ -5750,13 +5758,64 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					sql: string,
 					parameters?: readonly unknown[],
 				) =>
-					this.executeConnectionStatement<T>(executor, sql, parameters, {
+					adapter.executeConnectionStatement<T>(executor, sql, parameters, {
 						protectBorrowedClientTransaction:
-							this.shouldProtectBorrowedClientTransaction(),
+							adapter.shouldProtectBorrowedClientTransaction(),
 					}),
-				sequentialCatalogReads: this.client !== undefined,
-			},
+				sequentialCatalogReads: adapter.client !== undefined,
+			};
+		};
+		const pinnedClient = this.adapterManagedPinnedConnection
+			? this.client
+			: undefined;
+		let executor: ReturnType<typeof catalogExecutor>;
+		try {
+			executor = catalogExecutor(this);
+		} catch (error) {
+			return Promise.reject(error);
+		}
+		return introspectDb(
+			executor,
 			options,
+			options?.schema ?? this.schemaName,
+			this.pool,
+			pinnedClient
+				? {
+						client: pinnedClient,
+						inReadOnlyTransaction: async (read) => {
+							let entered = false;
+							try {
+								return await this.transaction(
+									(adapter) => {
+										entered = true;
+										return read(catalogExecutor(adapter as PgAdapter<DB>));
+									},
+									{ readOnly: true },
+								);
+							} catch (error) {
+								const scope = this.currentClientScope(pinnedClient);
+								// BEGIN can reach PostgreSQL before the client times out.
+								// A failed cleanup can also leave the transaction open.
+								if (
+									scope?.kind === 'pinned-connection' &&
+									scope.token === this.scopeToken &&
+									(!entered || cleanupReleaseReason(error) !== undefined)
+								) {
+									try {
+										await pinnedClient.end();
+									} catch (endError) {
+										throw createCleanupFailureError(
+											'PostgreSQL introspection could not retire its pinned connection',
+											error,
+											endError,
+										);
+									}
+								}
+								throw error;
+							}
+						},
+					}
+				: undefined,
 		);
 	}
 

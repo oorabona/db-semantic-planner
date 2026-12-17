@@ -77,7 +77,7 @@ export const verifyCommand = new Command('verify')
 					// Keep the legacy reporting fields sourced from introspection so
 					// --json consumers continue to see database table names as before.
 					const dbModel = await adapter.introspect({
-						...(options.schemaName ? { schema: options.schemaName } : {}),
+						schema: physical.schema,
 					});
 					const schemaTables = Array.from(schemaModel.tables.keys());
 					const dbTables = Array.from(dbModel.tables.keys());

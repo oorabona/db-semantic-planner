@@ -8,7 +8,11 @@ import { createOrm, exists } from '@dbsp/core';
 import type { Pool, QueryResult } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
 import { type DetectedHierarchy, introspect } from '../introspection.js';
-import { createPgCompileOnlyAdapter } from '../pgsql-adapter.js';
+import {
+	createPgAdapter,
+	createPgCompileOnlyAdapter,
+} from '../pgsql-adapter.js';
+import { catalogFixturePool } from './introspection-catalog-fixture.js';
 
 // ============================================================================
 // Mock Pool Factory
@@ -28,14 +32,15 @@ function queryResult<T extends Record<string, unknown>>(
 	};
 }
 
-function createMockPool(queries: QueryRows[]): Pool {
+function createMockPool(queries: QueryRows[], currentSchema?: string): Pool {
 	let callIndex = 0;
-	return {
-		query: vi.fn().mockImplementation(() => {
+	return catalogFixturePool(
+		vi.fn().mockImplementation(() => {
 			const rows = queries[callIndex++] ?? [];
 			return Promise.resolve({ rows, rowCount: rows.length } as QueryResult);
 		}),
-	} as unknown as Pool;
+		currentSchema,
+	) as unknown as Pool;
 }
 
 // ============================================================================
@@ -115,6 +120,29 @@ const usersPostsFKs = [
 // ============================================================================
 
 describe('introspect', () => {
+	it.each(['standalone', 'adapter'])(
+		'refuses a missing current schema before querying the %s catalog',
+		async (entry) => {
+			const query = vi.fn().mockResolvedValue(queryResult([]));
+			const fixture = catalogFixturePool(query, null);
+			const pool = fixture as unknown as Pool;
+			const adapter = createPgAdapter(pool);
+
+			await expect(
+				entry === 'standalone' ? introspect(pool) : adapter.introspect(),
+			).rejects.toThrow(/no current schema/);
+			expect(query).not.toHaveBeenCalled();
+			expect(fixture.client.release).toHaveBeenCalledOnce();
+
+			await introspect(pool, { schema: 'tenant' });
+			expect(fixture.connect).toHaveBeenCalledOnce();
+			expect(query).toHaveBeenCalledWith(expect.any(String), ['tenant']);
+			expect(
+				query.mock.calls.some(([sql]) => sql.includes('current_schema()')),
+			).toBe(false);
+		},
+	);
+
 	it('preserves PostgreSQL int64 sequence text exactly', async () => {
 		const pool = createMockPool([
 			[],
@@ -298,7 +326,7 @@ describe('introspect', () => {
 		expect(result.externalTables?.size ?? 0).toBe(0);
 	});
 
-	it('recovers logical identities only from a managed carrier shape', async () => {
+	it('binds the resolved schema to the managed identity lookup', async () => {
 		const carrierShape = {
 			table_exists: true,
 			columns: {
@@ -312,34 +340,37 @@ describe('introspect', () => {
 			},
 			primary_key: ['logical_id'],
 		};
-		const pool = createMockPool([
-			[usersPostsColumns[0]!],
-			[{ table_name: 'users', column_name: 'id' }],
-			[],
-			[],
-			[],
-			[],
-			[],
-			[],
-			[],
-			[],
-			[],
-			[],
-			[],
-			[],
-			[{ exists: true }],
-			[carrierShape],
-			[{ invalid_marker_rows: '0' }],
+		const pool = createMockPool(
 			[
-				{
-					logical_id: 'logical.column.users.id',
-					schema_name: 'public',
-					table_name: 'users',
-					column_name: 'id',
-					carrier_kind: 'postgresql-side-table',
-				},
+				[usersPostsColumns[0]!],
+				[{ table_name: 'users', column_name: 'id' }],
+				[],
+				[],
+				[],
+				[],
+				[],
+				[],
+				[],
+				[],
+				[],
+				[],
+				[],
+				[],
+				[{ exists: true }],
+				[carrierShape],
+				[{ invalid_marker_rows: '0' }],
+				[
+					{
+						logical_id: 'logical.column.users.id',
+						schema_name: 'tenant',
+						table_name: 'users',
+						column_name: 'id',
+						carrier_kind: 'postgresql-side-table',
+					},
+				],
 			],
-		]);
+			'tenant',
+		);
 
 		const result = await introspect(pool);
 
@@ -352,6 +383,7 @@ describe('introspect', () => {
 				},
 			},
 		);
+		expect(vi.mocked(pool.query).mock.lastCall?.[1]).toEqual(['tenant']);
 	});
 
 	it('does not recover logical identities from an unvalidated carrier table', async () => {

@@ -2265,7 +2265,7 @@ function addExportedSingletonRelations(
  * Options for getSchemaFromDb.
  */
 export interface GetSchemaFromDbOptions {
-	/** Schema name to introspect (default: 'public' for PostgreSQL) */
+	/** Catalog schema name to introspect. Omission uses the adapter's default. */
 	readonly schema?: string;
 	/** Tables to include (default: all). */
 	readonly tables?: readonly string[];

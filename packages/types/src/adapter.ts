@@ -682,7 +682,7 @@ export interface StreamingAdapter extends BaseAdapter {
  * Options for database introspection.
  */
 export interface IntrospectionOptions {
-	/** Schema name to introspect (default: 'public' for PostgreSQL) */
+	/** Catalog schema name to introspect. Omission uses the adapter's default. */
 	readonly schema?: string;
 	/** Tables to include (default: all). Applied before exclude. */
 	readonly include?: readonly string[];
