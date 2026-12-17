@@ -484,6 +484,31 @@ changed | select observedAt`.all(),
 		).resolves.toStrictEqual([{ observedAt: 9007199254740993n }]);
 	});
 
+	it('retains the declared decimal mode after a materialized NQL write (#351)', async () => {
+		const pool = await getTestPool();
+		await pool.query(
+			`CREATE TABLE ${SCHEMA}.nql_decimal_binding (id integer PRIMARY KEY, amount numeric(12,4)); INSERT INTO ${SCHEMA}.nql_decimal_binding VALUES (1, 0.125)`,
+		);
+		try {
+			const definition = schema({
+				nql_decimal_binding: {
+					id: { type: 'integer', primaryKey: true },
+					amount: { type: 'decimal', dbType: 'numeric(12,4)', js: 'number' },
+				},
+			});
+			const orm = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(pool, { schemaName: SCHEMA }),
+			});
+			await expect(
+				orm.nql`update nql_decimal_binding set id = ${1} where id = ${1} | select amount | bind changed
+changed | select amount`.all(),
+			).resolves.toStrictEqual([{ amount: 0.125 }]);
+		} finally {
+			await pool.query(`DROP TABLE ${SCHEMA}.nql_decimal_binding`);
+		}
+	});
+
 	it('keeps an explicit bigint conversion across an NQL union (#350)', async () => {
 		const orm = createOrm({
 			schema: bigintReadSchema,
@@ -824,6 +849,32 @@ saved | select observedAt | union all (readings | where id = ${2} | select obser
 			await expect(read()).resolves.toStrictEqual([
 				{ id: 1, amount: '0.125', marker: 'A:peer', peer: 'A:7.5' },
 			]);
+			const onRelease = (_error: Error | undefined, client: pg.PoolClient) => {
+				client.setTypeParser(1700, 'text', (value) => `later:${value}`);
+			};
+			members.on('release', onRelease);
+			try {
+				await expect(read()).resolves.toStrictEqual([
+					{ id: 1, amount: '0.125', marker: 'A:peer', peer: 'A:7.5' },
+				]);
+			} finally {
+				members.off('release', onRelease);
+			}
+			const parserError = Object.freeze(new Error('selected parser failed'));
+			const selected = await members.connect();
+			selected.setTypeParser(1700, 'text', () => {
+				throw parserError;
+			});
+			selected.release();
+			const failure = await read().catch((error: unknown) => error);
+			expect(failure).toBeInstanceOf(Error);
+			expect((failure as Error).message).toContain(
+				'statement executed, but selected parser failed',
+			);
+			expect(
+				(failure as Error & { statementExecuted?: boolean }).statementExecuted,
+			).toBe(true);
+			expect((failure as Error).cause).toBe(parserError);
 		} finally {
 			first?.release();
 			second?.release();
@@ -1060,6 +1111,35 @@ saved | select observedAt | union all (readings | where id = ${2} | select obser
 		}
 	});
 
+	it('uses exact policies for lowercase quoted built-in storage names (#350, #351)', async () => {
+		const pool = await getTestPool();
+		await pool.query(`
+			CREATE TABLE ${SCHEMA}.quoted_numeric_storage (id integer PRIMARY KEY, amount numeric, counter bigint);
+			INSERT INTO ${SCHEMA}.quoted_numeric_storage VALUES (1, 0.125, 9007199254740993);
+		`);
+		try {
+			const definition = schema({
+				quoted_numeric_storage: {
+					id: { type: 'integer', primaryKey: true },
+					amount: { type: 'decimal', dbType: '"numeric"', js: 'number' },
+					counter: { type: 'bigint', dbType: '"int8"' },
+				},
+			});
+			const orm = createOrm({
+				schema: definition,
+				adapter: createPgAdapter(pool, { schemaName: SCHEMA }),
+			});
+			await expect(
+				orm
+					.select('quoted_numeric_storage')
+					.columns(['amount', 'counter'])
+					.all(),
+			).resolves.toStrictEqual([{ amount: 0.125, counter: 9007199254740993n }]);
+		} finally {
+			await pool.query(`DROP TABLE ${SCHEMA}.quoted_numeric_storage`);
+		}
+	});
+
 	it('accepts only exact decimal numbers whose SQL parameter text preserves the value (#351)', async () => {
 		const pool = await getTestPool();
 		await pool.query(`
@@ -1283,9 +1363,11 @@ saved | select amount`.all(),
 			CREATE TABLE ${SCHEMA}.union_integer_number (id integer PRIMARY KEY, amount integer);
 			CREATE TABLE ${SCHEMA}.union_bigint_number (id integer PRIMARY KEY, amount bigint);
 			CREATE TABLE ${SCHEMA}.union_decimal_number (id integer PRIMARY KEY, amount numeric);
+			CREATE TABLE ${SCHEMA}.union_float_number (id integer PRIMARY KEY, amount double precision);
 			INSERT INTO ${SCHEMA}.union_integer_number VALUES (0, 7);
 			INSERT INTO ${SCHEMA}.union_bigint_number VALUES (1, 42);
 			INSERT INTO ${SCHEMA}.union_decimal_number VALUES (2, 0.125);
+			INSERT INTO ${SCHEMA}.union_float_number VALUES (3, 0.1);
 		`);
 		try {
 			const definition = schema({
@@ -1298,6 +1380,7 @@ saved | select amount`.all(),
 					id: 'integer',
 					amount: { type: 'decimal', js: 'number' },
 				},
+				union_float_number: { id: 'integer', amount: 'number' },
 			});
 			const adapter = createPgAdapter(pool, { schemaName: SCHEMA });
 			const orm = createOrm({ schema: definition, adapter });
@@ -1348,6 +1431,20 @@ saved | select amount`.all(),
 			});
 			expect(describedThreeBranches.fields[0]?.dataTypeID).toBe(1700);
 			await expect(threeBranches.all()).rejects.toThrow(
+				/align the set-operation branches/,
+			);
+			const floatingUnion = orm
+				.select('union_bigint_number')
+				.columns(['amount'])
+				.unionAll(
+					orm.select('union_decimal_number').columns(['amount']) as never,
+				)
+				.unionAll(
+					orm.select('union_float_number').columns(['amount']) as never,
+				);
+			const floatingDescription = await pool.query(floatingUnion.dump().sql);
+			expect(floatingDescription.fields[0]?.dataTypeID).toBe(701);
+			await expect(floatingUnion.all()).rejects.toThrow(
 				/align the set-operation branches/,
 			);
 			const recursive = orm
@@ -1441,7 +1538,7 @@ saved | select amount`.all(),
 			);
 		} finally {
 			await pool.query(
-				`DROP TABLE ${SCHEMA}.union_decimal_number, ${SCHEMA}.union_bigint_number, ${SCHEMA}.union_integer_number`,
+				`DROP TABLE ${SCHEMA}.union_float_number, ${SCHEMA}.union_decimal_number, ${SCHEMA}.union_bigint_number, ${SCHEMA}.union_integer_number`,
 			);
 		}
 	});
@@ -1668,6 +1765,99 @@ rr | select *`.all(),
 			{ id: 1, accountId: 1, observedAt: '9007199254740993', safeMetric: 42 },
 			{ id: 1, accountId: 1, observedAt: '9007199254740993', safeMetric: 42 },
 		]);
+	});
+
+	it('refuses mixed number policies across physical stars from the returned OID (#351)', async () => {
+		const pool = await getTestPool();
+		await pool.query(
+			`CREATE TABLE ${SCHEMA}.star_numeric_policy (id integer PRIMARY KEY, amount numeric); INSERT INTO ${SCHEMA}.star_numeric_policy VALUES (1, 0.125)`,
+		);
+		try {
+			const adapter = createPgAdapter(pool, { schemaName: SCHEMA });
+			const bigint = createOrm({
+				schema: schema({
+					star_numeric_policy: {
+						id: 'integer',
+						amount: { type: 'bigint', dbType: 'numeric', js: 'number' },
+					},
+				}),
+				adapter,
+			});
+			const decimal = createOrm({
+				schema: schema({
+					star_numeric_policy: {
+						id: 'integer',
+						amount: { type: 'decimal', js: 'number' },
+					},
+				}),
+				adapter,
+			});
+			const read = bigint
+				.select('star_numeric_policy')
+				.columns(['*'])
+				.unionAll(
+					decimal.select('star_numeric_policy').columns(['*']) as never,
+				);
+			const described = await pool.query(read.dump().sql);
+			expect(described.fields[1]?.dataTypeID).toBe(1700);
+			await expect(read.all()).rejects.toThrow(
+				/align the set-operation branches/,
+			);
+		} finally {
+			await pool.query(`DROP TABLE ${SCHEMA}.star_numeric_policy`);
+		}
+	});
+
+	it('keeps the selected binary parser when union read modes disagree (#350)', async () => {
+		const binaryConfig = {
+			connectionString: process.env.DATABASE_URL,
+			binary: true,
+			max: 1,
+		};
+		const pool = new pg.Pool(binaryConfig);
+		const client = await pool.connect();
+		try {
+			const adapter = createPgAdapter(client, {
+				borrowedClient: true,
+				preparedStatements: true,
+				schemaName: SCHEMA,
+				dbCasing: 'snake_case',
+			});
+			client.setTypeParser(20, 'binary', () => 'binary bigint');
+			client.setTypeParser(20, 'text', () => 'text bigint');
+			const explicit = createOrm({
+				schema: schema({
+					readings: {
+						id: 'integer',
+						observedAt: { type: 'bigint', js: 'number' },
+					},
+				}),
+				adapter,
+			}).withSchema(SCHEMA);
+			const implicit = createOrm({
+				schema: schema({ readings: { id: 'integer', observedAt: 'bigint' } }),
+				adapter,
+			}).withSchema(SCHEMA);
+			const read = explicit
+				.select('readings')
+				.where(eq('id', 1))
+				.columns(['observedAt'])
+				.unionAll(
+					implicit
+						.select('readings')
+						.where(eq('id', 1))
+						.columns(['observedAt']) as never,
+				);
+			for (let run = 0; run < 2; run++) {
+				await expect(read.all()).resolves.toStrictEqual([
+					{ observedAt: 'binary bigint' },
+					{ observedAt: 'binary bigint' },
+				]);
+			}
+		} finally {
+			client.release();
+			await pool.end();
+		}
 	});
 
 	it('retains the fixed converted suffix across unions with different star counts (#1478)', async () => {
@@ -1957,6 +2147,39 @@ rr | select *`.all(),
 		} finally {
 			await pool.query(
 				`DROP TABLE IF EXISTS ${SCHEMA}.union_right, ${SCHEMA}.union_left`,
+			);
+		}
+	});
+
+	it('reports an open right star as ambiguous before comparing numeric policies (#351)', async () => {
+		const pool = await getTestPool();
+		const db = schema({
+			ambiguous_left: { i: 'decimal', d: 'decimal' },
+			ambiguous_right: {
+				i: { type: 'bigint', js: 'number' },
+				d: { type: 'decimal', js: 'number' },
+			},
+		});
+		const orm = createOrm({
+			schema: db,
+			adapter: createPgAdapter(pool, { schemaName: SCHEMA }),
+		});
+		await pool.query(
+			`CREATE TABLE ${SCHEMA}.ambiguous_left (i numeric, d numeric); CREATE TABLE ${SCHEMA}.ambiguous_right (i bigint, d numeric); INSERT INTO ${SCHEMA}.ambiguous_left VALUES (1, 0.125); INSERT INTO ${SCHEMA}.ambiguous_right VALUES (42, 0.125)`,
+		);
+		try {
+			const read = orm
+				.select('ambiguous_left')
+				.columns(['*'])
+				.unionAll(orm.select('ambiguous_right').columns(['*']) as never);
+			const fields = (await pool.query(read.dump().sql)).fields;
+			expect(fields.map((field) => field.dataTypeID)).toStrictEqual([
+				1700, 1700,
+			]);
+			await expect(read.all()).rejects.toThrow(/position of .* is ambiguous/);
+		} finally {
+			await pool.query(
+				`DROP TABLE ${SCHEMA}.ambiguous_right, ${SCHEMA}.ambiguous_left`,
 			);
 		}
 	});

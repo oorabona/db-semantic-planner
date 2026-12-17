@@ -7,8 +7,8 @@ import { REF_BRAND } from '@dbsp/types';
  */
 
 import { beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
-import { inArray } from './filters.js';
-import { avg, sum } from './functions.js';
+import { inArray, like } from './filters.js';
+import { avg, lower, sum, upper } from './functions.js';
 import { resetLogger } from './logger.js';
 import { createOrm } from './orm.js';
 import type { InferDB, InferredRangeValue, JsonValue } from './schema.js';
@@ -92,6 +92,8 @@ describe('bigint js schema validation', () => {
 				exact: 'decimal',
 				explicitText: { type: 'decimal', js: 'string' },
 				explicitNumber: { type: 'decimal', js: 'number' },
+				nullableExact: { type: 'decimal', nullable: true },
+				nullableNumber: { type: 'decimal', js: 'number', nullable: true },
 				floating: { type: 'decimal', dbType: 'real' },
 				upperReal: { type: 'decimal', dbType: 'REAL' },
 				qualifiedFloat: { type: 'decimal', dbType: 'pg_catalog.float8' },
@@ -109,6 +111,8 @@ describe('bigint js schema validation', () => {
 		expectTypeOf<Row['exact']>().toEqualTypeOf<string>();
 		expectTypeOf<Row['explicitText']>().toEqualTypeOf<string>();
 		expectTypeOf<Row['explicitNumber']>().toEqualTypeOf<number>();
+		expectTypeOf<Row['nullableExact']>().toEqualTypeOf<string | null>();
+		expectTypeOf<Row['nullableNumber']>().toEqualTypeOf<number | null>();
 		expectTypeOf<Row['floating']>().toEqualTypeOf<number>();
 		expectTypeOf<Row['upperReal']>().toEqualTypeOf<number>();
 		expectTypeOf<Row['qualifiedFloat']>().toEqualTypeOf<number>();
@@ -145,6 +149,21 @@ describe('bigint js schema validation', () => {
 			typeof definition.tables.amounts.optionalStorage._type
 		>().toEqualTypeOf<string | number>();
 		const orm = createOrm({ schema: definition, adapter: createMockAdapter() });
+		const selected = orm
+			.select('amounts')
+			.columns([
+				'exact',
+				'explicitText',
+				'explicitNumber',
+				'nullableExact',
+				'nullableNumber',
+			]);
+		type Selected = Awaited<ReturnType<typeof selected.all>>[number];
+		expectTypeOf<Selected['exact']>().toEqualTypeOf<string>();
+		expectTypeOf<Selected['explicitText']>().toEqualTypeOf<string>();
+		expectTypeOf<Selected['explicitNumber']>().toEqualTypeOf<number>();
+		expectTypeOf<Selected['nullableExact']>().toEqualTypeOf<string | null>();
+		expectTypeOf<Selected['nullableNumber']>().toEqualTypeOf<number | null>();
 		orm
 			.withCte('b')
 			.as((scope) => scope.select('amounts').where({ exact: 0.125 }));
@@ -153,6 +172,12 @@ describe('bigint js schema validation', () => {
 		orm.select('amounts').where({ exact: { $in: [0.125] } });
 		orm.from(orm.tables.amounts).where({ exact: { $gte: 0.125 } });
 		inArray(orm.tables.amounts.exact, [0.125]);
+		// @ts-expect-error A decimal reads as text but remains numeric in SQL.
+		like(orm.tables.amounts.exact, '1%');
+		// @ts-expect-error LOWER requires a SQL text operand.
+		lower(orm.tables.amounts.exact);
+		// @ts-expect-error UPPER requires a SQL text operand.
+		upper(orm.tables.amounts.exact);
 		sum(orm.tables.amounts.exact);
 		const legacyRef = orm.tables.amounts.floating as ColumnRef<
 			'amounts',
@@ -185,6 +210,27 @@ describe('bigint js schema validation', () => {
 				).toThrow(/unavailable for floating storage/);
 			}
 		}
+		for (const dbType of ['numeric(12,4)[]', 'p11_probe_numeric_domain']) {
+			expect(() =>
+				schema({
+					amounts: { amount: { type: 'decimal', dbType, js: 'number' } },
+				}),
+			).toThrow(/scalar exact storage/);
+		}
+		expect(() =>
+			schema({
+				amounts: {
+					amount: { type: 'bigint', dbType: 'bigint[]', js: 'number' },
+				},
+			}),
+		).toThrow(/scalar exact storage/);
+		expect(() =>
+			schema({
+				amounts: {
+					amount: { type: 'decimal', dbType: '"numeric"', js: 'number' },
+				},
+			}),
+		).not.toThrow();
 	});
 
 	it('throws when js is used on a non-bigint column', () => {
@@ -885,7 +931,7 @@ describe('ModelIR integration', () => {
 	it('infers a default bigint read from an implicit reference target (#350)', () => {
 		const declared = schema({
 			parents: { id: { type: 'bigint', primaryKey: true } },
-			children: { id: 'integer', parentId: ref('parents') },
+			children: { id: 'integer', parentId: ref('parents', { unique: true }) },
 			links: {
 				id: 'integer',
 				parentId: ref('children', {
@@ -903,6 +949,57 @@ describe('ModelIR integration', () => {
 		expectTypeOf<
 			typeof declared.tables.links.parentId._type
 		>().toEqualTypeOf<bigint>();
+		const orm = createOrm({ schema: declared, adapter: createMockAdapter() });
+		const selected = orm.select('links').columns(['parentId']);
+		type Selected = Awaited<ReturnType<typeof selected.all>>[number];
+		expectTypeOf<Selected['parentId']>().toEqualTypeOf<bigint>();
+	});
+
+	it('keeps widened and deep reference reads conservative (#350)', () => {
+		const columns: readonly string[] = ['amount'];
+		const widened = schema({
+			targets: {
+				id: { type: 'bigint', primaryKey: true },
+				amount: { type: 'decimal', unique: true },
+			},
+			pointers: {
+				id: 'integer',
+				targetId: ref('targets', { references: columns }),
+			},
+		});
+		expect(widened.model.getTable('pointers')?.columns[1]?.type).toBe(
+			'decimal',
+		);
+		type PointerRead = InferDB<
+			typeof widened.definition
+		>['pointers']['targetId'];
+		expectTypeOf<
+			bigint extends PointerRead ? true : false
+		>().toEqualTypeOf<true>();
+		expectTypeOf<
+			string extends PointerRead ? true : false
+		>().toEqualTypeOf<true>();
+		const deep = schema({
+			level0: { key: { type: 'bigint', primaryKey: true } },
+			level1: { key: ref('level0', { references: ['key'], unique: true }) },
+			level2: { key: ref('level1', { references: ['key'], unique: true }) },
+			level3: { key: ref('level2', { references: ['key'], unique: true }) },
+			level4: { key: ref('level3', { references: ['key'], unique: true }) },
+			level5: { key: ref('level4', { references: ['key'], unique: true }) },
+			level6: { key: ref('level5', { references: ['key'], unique: true }) },
+			level7: { key: ref('level6', { references: ['key'], unique: true }) },
+			level8: { key: ref('level7', { references: ['key'], unique: true }) },
+			level9: { key: ref('level8', { references: ['key'], unique: true }) },
+			level10: { key: ref('level9', { references: ['key'], unique: true }) },
+			level11: { key: ref('level10', { references: ['key'], unique: true }) },
+			level12: { key: ref('level11', { references: ['key'], unique: true }) },
+			level13: { key: ref('level12', { references: ['key'], unique: true }) },
+		});
+		expect(deep.model.getTable('level13')?.columns[0]?.type).toBe('bigint');
+		type DeepRead = typeof deep.tables.level13.key._type;
+		expectTypeOf<
+			bigint extends DeepRead ? true : false
+		>().toEqualTypeOf<true>();
 	});
 });
 

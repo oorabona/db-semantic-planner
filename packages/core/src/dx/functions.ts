@@ -363,7 +363,9 @@ export function coalesce<T>(
  * lower(users.email)
  * ```
  */
-export function lower(column: ColumnRef<any, any, string>): ScalarExpr<string> {
+export function lower(
+	column: ColumnRef<any, any, string, string>,
+): ScalarExpr<string> {
 	const field = getColumnName(column);
 	return createScalarExpr({
 		kind: 'raw',
@@ -381,7 +383,9 @@ export function lower(column: ColumnRef<any, any, string>): ScalarExpr<string> {
  * upper(users.name)
  * ```
  */
-export function upper(column: ColumnRef<any, any, string>): ScalarExpr<string> {
+export function upper(
+	column: ColumnRef<any, any, string, string>,
+): ScalarExpr<string> {
 	const field = getColumnName(column);
 	return createScalarExpr({
 		kind: 'raw',

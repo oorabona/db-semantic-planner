@@ -21,7 +21,7 @@ function decimalRational(
 ): Rational | undefined {
 	const match = DECIMAL_TEXT.exec(value);
 	if (match === null) return undefined;
-	const fraction = match[3] ?? '';
+	const fraction = (match[3] ?? '').replace(/0+$/, '');
 	const exponent = Number(match[4] ?? '0') - fraction.length;
 	if (!Number.isSafeInteger(exponent) || exponent < -16383 || exponent > 131071)
 		throw decimalConversionError(

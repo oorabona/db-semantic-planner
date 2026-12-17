@@ -155,7 +155,6 @@ import {
 import {
 	dbTypeCastTarget,
 	renderColumnDbType,
-	splitQualifiedIdentifier,
 	validateDbType,
 } from './db-type.js';
 import type { GenerateDDLOptions } from './ddl/index.js';
@@ -231,7 +230,7 @@ import {
 type TextFieldParser = (value: string) => unknown;
 const selectedNumericTextParsers = new WeakMap<
 	object,
-	(oid: number) => TextFieldParser
+	ReadonlyMap<number, TextFieldParser>
 >();
 
 function restoreUnconvertedNumericFields(
@@ -241,33 +240,35 @@ function restoreUnconvertedNumericFields(
 ): void {
 	const parsers = selectedNumericTextParsers.get(result);
 	if (parsers === undefined) return;
-	const selected = new Map<number, TextFieldParser>();
 	for (const row of result.rows) {
 		for (const [index, slot] of slots.entries()) {
 			if (slot.conversion !== undefined) continue;
 			const fieldIndex = index + offset;
 			const oid = result.fields[fieldIndex]!.dataTypeID;
 			if (oid !== 20 && oid !== 1700) continue;
-			let parser = selected.get(oid);
-			if (parser === undefined) {
-				parser = parsers(oid);
-				selected.set(oid, parser);
-			}
+			const parser = parsers.get(oid);
 			const value = row[fieldIndex];
-			if (typeof value === 'string') row[fieldIndex] = parser(value);
+			if (typeof value === 'string' && parser !== undefined)
+				row[fieldIndex] = parser(value);
 		}
 	}
 }
 
 function markCompletedStatementError(error: unknown): never {
-	if (error instanceof Error) {
-		error.message = `PostgreSQL statement executed, but ${error.message}`;
-		Object.defineProperty(error, 'statementExecuted', {
-			value: true,
-			enumerable: true,
-		});
-	}
-	throw error;
+	const message = error instanceof Error ? error.message : String(error);
+	const wrapped =
+		error instanceof RangeError
+			? new RangeError(`PostgreSQL statement executed, but ${message}`, {
+					cause: error,
+				})
+			: new Error(`PostgreSQL statement executed, but ${message}`, {
+					cause: error,
+				});
+	Object.defineProperty(wrapped, 'statementExecuted', {
+		value: true,
+		enumerable: true,
+	});
+	throw wrapped;
 }
 
 function materializeExecutedResultRow(
@@ -2650,8 +2651,6 @@ function materializedRuntimeOutputDescriptors(
 				const actualOriginal = info.originalDbType ?? defaultType;
 				const declaredOriginal = sourceColumn?.originalDbType ?? defaultType;
 				if (
-					(splitQualifiedIdentifier(castType) !== null ||
-						isBuiltinInt8Spelling(castType)) &&
 					sourceColumn?.type === info.type &&
 					(actualOriginal === declaredOriginal ||
 						(actualOriginal !== undefined &&
@@ -8138,13 +8137,19 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						binary?: boolean;
 						types?: { getTypeParser: typeof pg.types.getTypeParser };
 					});
+			const numericTextParsers = new Map<number, TextFieldParser>();
 			if (textResults && poolOptions !== undefined) {
 				const selectedTypes = poolOptions.types ?? pg.types;
 				query.types = {
 					getTypeParser(oid, format) {
-						return format === 'text' && (oid === 20 || oid === 1700)
-							? (value: string) => value
-							: selectedTypes.getTypeParser(oid, format);
+						if (format === 'text' && (oid === 20 || oid === 1700)) {
+							numericTextParsers.set(
+								oid,
+								selectedTypes.getTypeParser(oid, 'text'),
+							);
+							return (value: string) => value;
+						}
+						return selectedTypes.getTypeParser(oid, format);
 					},
 				};
 			}
@@ -8156,8 +8161,10 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								textResults &&
 								format === 'text' &&
 								(oid === 20 || oid === 1700)
-							)
+							) {
+								numericTextParsers.set(oid, client.getTypeParser(oid, 'text'));
 								return (value: string) => value;
+							}
 							const parser = client.getTypeParser(oid, format);
 							// pg normalizes binary input to a Buffer in object mode.
 							// Give the same input to the selected client's parser.
@@ -8176,13 +8183,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								reject(error);
 								return;
 							}
-							const selectedTypes =
-								typeof client.getTypeParser === 'function'
-									? client
-									: (poolOptions?.types ?? pg.types);
 							selectedNumericTextParsers.set(
 								lastQueryResult(result as MaybeMultipleQueryResults<T>),
-								(oid) => selectedTypes.getTypeParser(oid, 'text'),
+								numericTextParsers,
 							);
 							completeQuery(result as MaybeMultipleQueryResults<T>);
 						});

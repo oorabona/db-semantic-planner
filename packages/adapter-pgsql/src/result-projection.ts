@@ -64,8 +64,26 @@ export function requiresTextResultFormat(
 	projection: ResultProjection | undefined,
 ): boolean {
 	if (projection === undefined) return false;
-	if ('branches' in projection)
-		return projection.branches.some(requiresTextResultFormat);
+	if ('branches' in projection) {
+		const leaves = fixedLeafSlots(projection);
+		if (leaves === undefined)
+			return projection.branches.some(requiresTextResultFormat);
+		const width = leaves[0]?.length ?? 0;
+		return Array.from({ length: width }, (_, index) => {
+			const slots = leaves.map((leaf) => leaf[index]!);
+			const first = slots[0]?.conversion;
+			return (
+				(first !== undefined &&
+					slots.every((slot) => sameReadConversion(slot.conversion, first))) ||
+				slots.every((slot) => slot.conversion?.js === 'string') ||
+				slots.some(
+					(slot) =>
+						slot.everyCandidateIsString === true &&
+						(slot.numericCandidates?.length ?? 0) > 0,
+				)
+			);
+		}).some(Boolean);
+	}
 	return projection.targets.some((target) =>
 		'range' in target
 			? target.range.some((slot) => slot.conversion !== undefined)
@@ -73,6 +91,20 @@ export function requiresTextResultFormat(
 				(target.everyCandidateIsString === true &&
 					(target.numericCandidates?.length ?? 0) > 0),
 	);
+}
+
+function fixedLeafSlots(
+	projection: ResultProjection,
+): readonly (readonly ResultSlot[])[] | undefined {
+	if ('targets' in projection)
+		return projection.targets.every((target) => !('range' in target))
+			? [projection.targets as readonly ResultSlot[]]
+			: undefined;
+	const leaves = projection.branches.map(fixedLeafSlots);
+	if (leaves.some((branch) => branch === undefined)) return undefined;
+	const all = leaves.flatMap((branch) => branch!);
+	const width = all[0]?.length;
+	return all.every((branch) => branch.length === width) ? all : undefined;
 }
 
 /** A compiler-owned output sequence whose positions need no server expansion. */
@@ -265,7 +297,9 @@ function describeSlot(
 		if (candidate.js === 'number')
 			numberFamilies.add(candidate.readFamily ?? 'bigint');
 	if (
-		field.dataTypeID === 1700 &&
+		(field.dataTypeID === 1700 ||
+			field.dataTypeID === 700 ||
+			field.dataTypeID === 701) &&
 		numberFamilies.has('bigint') &&
 		numberFamilies.has('decimal')
 	)
@@ -552,7 +586,7 @@ function associateTargets(
 					possible[index]!,
 					suppliesNames
 						? describeSlot(target, field)
-						: { key: field.name, conversion: target.conversion },
+						: { ...describeSlot(target, field), key: field.name },
 				);
 			}
 		}
@@ -577,16 +611,38 @@ function associateProjection(
 	);
 	return left.map((choices, index) => {
 		const branches = [choices, ...right.map((branch) => branch[index] ?? [])];
+		if (
+			[20, 700, 701, 1700].includes(fields[index]!.dataTypeID) &&
+			right.some((branch) => {
+				const alternatives = branch[index] ?? [];
+				return (
+					alternatives.length > 1 &&
+					alternatives.some(
+						(slot) =>
+							!sameReadConversion(slot.conversion, alternatives[0]?.conversion),
+					)
+				);
+			})
+		)
+			throw layoutError(
+				`the position of ${JSON.stringify(fields[index]!.name)} is ambiguous; select or alias the affected columns explicitly`,
+			);
 		const numberFamilies = new Set<'bigint' | 'decimal'>();
-		for (const branch of branches)
+		for (const branch of branches) {
+			// An open right range can place different declared columns at this
+			// ordinal. Its alternatives are resolved as a layout ambiguity below.
+			if (branch.length !== 1) continue;
 			for (const choice of branch) {
 				for (const family of choice.numberFamilies ?? [])
 					numberFamilies.add(family);
 				if (choice.conversion?.js === 'number')
 					numberFamilies.add(choice.conversion.readFamily ?? 'bigint');
 			}
+		}
 		if (
-			fields[index]?.dataTypeID === 1700 &&
+			(fields[index]?.dataTypeID === 1700 ||
+				fields[index]?.dataTypeID === 700 ||
+				fields[index]?.dataTypeID === 701) &&
 			numberFamilies.has('bigint') &&
 			numberFamilies.has('decimal')
 		)

@@ -525,7 +525,8 @@ type IsNullable<C extends ColumnDef> = C extends { readonly nullable: true }
 
 /**
  * Infers the non-null TypeScript type for a single column definition.
- * Exact numeric columns read as text by default; floating storage reads as number.
+ * Exact decimal columns read as text by default; bigint columns read as bigint.
+ * Floating storage reads as number.
  */
 export type InferColumnNonNull<C extends ColumnDef> =
 	ExtractColumnType<C> extends 'bigint'
@@ -1873,7 +1874,19 @@ function validateColumnJsReadType(
 			columnName,
 		);
 	}
-	const storageName = dbType?.replaceAll('"', '').trim().replace(/\s+/g, ' ');
+	const quotedNativeNames = new Set([
+		'pg_catalog',
+		'numeric',
+		'int8',
+		'float8',
+		'float4',
+	]);
+	const storageName = dbType
+		?.trim()
+		.replace(/\s+/g, ' ')
+		.replace(/"([a-z][a-z0-9_]*)"/g, (quoted, name: string) =>
+			quotedNativeNames.has(name) ? name : quoted,
+		);
 	if (
 		columnType === 'decimal' &&
 		storageName !== undefined &&
@@ -1886,6 +1899,25 @@ function validateColumnJsReadType(
 			undefined,
 			columnName,
 		);
+	}
+	if (
+		storageName !== undefined &&
+		(columnType === 'decimal' || columnType === 'bigint')
+	) {
+		const exactDecimal =
+			/^(?:pg_catalog\.)?(?:numeric|decimal)(?:\s*\(\s*\d+\s*(?:,\s*-?\d+\s*)?\))?$/i.test(
+				storageName,
+			);
+		const exactBigint = /^(?:pg_catalog\.)?(?:bigint|int8)$/i.test(storageName);
+		if (
+			(columnType === 'decimal' && !exactDecimal) ||
+			(columnType === 'bigint' && !exactBigint && !exactDecimal)
+		)
+			throw new SchemaValidationError(
+				`column '${columnName}': \`js\` read type requires scalar exact storage`,
+				undefined,
+				columnName,
+			);
 	}
 	if (columnType !== 'bigint' && columnType !== 'decimal') {
 		throw new SchemaValidationError(

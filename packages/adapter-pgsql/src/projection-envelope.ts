@@ -1162,25 +1162,37 @@ function commonPhysicalStarProjection(
 			return {
 				...target,
 				range: target.range.map((slot, slotIndex) => {
-					if (
-						others.every((projection) => {
+					const alternatives = [
+						slot,
+						...others.map((projection) => {
 							const other =
 								'targets' in projection
 									? projection.targets[targetIndex]
 									: undefined;
-							return (
-								other !== undefined &&
-								'range' in other &&
-								sameReadConversion(
-									other.range[slotIndex]?.conversion,
-									slot.conversion,
-								)
-							);
-						})
+							return other && 'range' in other ? other.range[slotIndex]! : slot;
+						}),
+					];
+					if (
+						alternatives.every((other) =>
+							sameReadConversion(other.conversion, slot.conversion),
+						)
 					)
 						return slot;
 					const { conversion, ...withoutConversion } = slot;
-					return withoutConversion;
+					const candidates = alternatives.flatMap(
+						(other) =>
+							other.numericCandidates ??
+							(other.conversion === undefined ? [] : [other.conversion]),
+					);
+					return {
+						...withoutConversion,
+						...(candidates.length > 0 && { numericCandidates: candidates }),
+						...(alternatives.every(
+							(other) =>
+								other.everyCandidateIsString === true ||
+								other.conversion?.js === 'string',
+						) && { everyCandidateIsString: true as const }),
+					};
 				}),
 			};
 		}),

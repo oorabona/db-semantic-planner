@@ -130,7 +130,11 @@ type TrimDbType<S extends string> = S extends ` ${infer Rest}`
 		: S;
 
 type UnquoteDbType<S extends string> = S extends `${infer Left}"${infer Right}`
-	? UnquoteDbType<`${Left}${Right}`>
+	? Right extends `${infer Name}"${infer Tail}`
+		? Name extends 'pg_catalog' | 'numeric' | 'int8' | 'float8' | 'float4'
+			? UnquoteDbType<`${Left}${Name}${Tail}`>
+			: S
+		: S
 	: S;
 
 type CollapseDbTypeSpaces<S extends string> =
@@ -266,10 +270,18 @@ type InferColumnTSType<C> = C extends RefDefinition
 			: InferColumnNonNullTSType<C>
 		: never;
 
+type UnknownNumericRead = bigint | number | string;
+
 type ReferencedColumnName<R extends RefDefinition> = R['options'] extends {
-	readonly references: readonly [infer Name extends string];
+	readonly references: readonly string[];
 }
-	? Name
+	? R['options'] extends {
+			readonly references: readonly [infer Name extends string];
+		}
+		? string extends Name
+			? never
+			: Name
+		: never
 	: 'id';
 
 type LogicalReadOfType<T extends SchemaColumnType> = T extends 'bigint'
@@ -288,7 +300,7 @@ type InitialTargetColumnName<
 	S extends SchemaDefinition,
 	R extends RefDefinition,
 > = R['target'] extends keyof S
-	? R['options'] extends { readonly references: readonly [string] }
+	? R['options'] extends { readonly references: readonly string[] }
 		? ReferencedColumnName<R>
 		: [ExplicitPrimaryKeyName<S[R['target']]>] extends [never]
 			? 'id'
@@ -300,20 +312,22 @@ type TargetLogicalRead<
 	C,
 	Depth extends readonly unknown[] = [],
 > = Depth['length'] extends 12
-	? number | string
+	? UnknownNumericRead
 	: C extends ColumnDef
 		? LogicalReadOfType<ExtractColumnType<C>>
 		: C extends RefDefinition
 			? C['options'] extends { readonly type: infer T extends SchemaColumnType }
 				? LogicalReadOfType<T>
 				: C['target'] extends keyof S
-					? ReferencedColumnName<C> extends keyof S[C['target']]
-						? TargetLogicalRead<
-								S,
-								S[C['target']][ReferencedColumnName<C>],
-								[...Depth, unknown]
-							>
-						: number | string
+					? [ReferencedColumnName<C>] extends [never]
+						? UnknownNumericRead
+						: ReferencedColumnName<C> extends keyof S[C['target']]
+							? TargetLogicalRead<
+									S,
+									S[C['target']][ReferencedColumnName<C>],
+									[...Depth, unknown]
+								>
+							: number | string
 					: number | string
 			: number | string;
 
@@ -321,9 +335,11 @@ type KnownRefTargetRead<
 	S extends SchemaDefinition,
 	R extends RefDefinition,
 > = R['target'] extends keyof S
-	? InitialTargetColumnName<S, R> extends keyof S[R['target']]
-		? TargetLogicalRead<S, S[R['target']][InitialTargetColumnName<S, R>]>
-		: number | string
+	? [InitialTargetColumnName<S, R>] extends [never]
+		? UnknownNumericRead
+		: InitialTargetColumnName<S, R> extends keyof S[R['target']]
+			? TargetLogicalRead<S, S[R['target']][InitialTargetColumnName<S, R>]>
+			: number | string
 	: number | string;
 
 /** Resolve only the source's logical type; a target's js mode is not inherited. */

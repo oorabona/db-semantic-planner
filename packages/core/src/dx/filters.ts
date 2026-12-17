@@ -289,7 +289,7 @@ export const isDistinctFrom: ComparisonFilter = createComparisonFilter(
  * @example like(users.name, '%John%') → type-safe with ColumnRef (DX-040)
  */
 export function like<T extends string, C extends string>(
-	field: ColumnRef<T, C, string>,
+	field: ColumnRef<T, C, string, string>,
 	pattern: string,
 	options?: boolean | { caseInsensitive?: boolean; escape?: string },
 ): WhereLikeIntent;

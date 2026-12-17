@@ -14,7 +14,13 @@ export function declaredNumericReadPolicy(
 	if (column.type !== 'bigint' && column.type !== 'decimal') return undefined;
 	const type =
 		column.originalDbType ?? (column.type === 'bigint' ? 'bigint' : 'numeric');
-	const storage = canonicalDbTypeParts(type);
+	// An unqualified quoted spelling is native only when it is a PostgreSQL
+	// catalog type name with the same case; quoted aliases are distinct names.
+	const nativeQuoted = type.replace(
+		/^"(numeric|int8|float8|float4)"(?=\s*(?:\(|\[|$))/,
+		'$1',
+	);
+	const storage = canonicalDbTypeParts(nativeQuoted);
 	if (storage.isArray) return undefined;
 	if (column.type === 'bigint') {
 		if (storage.base !== 'bigint' && column.js === undefined) return undefined;
