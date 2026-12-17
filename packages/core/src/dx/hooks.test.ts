@@ -1,3 +1,4 @@
+import { compiledQueryFromProjection } from '@dbsp/types/adapter-sdk';
 import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import type { QueryIntent } from '../intent-ast.js';
 import {
@@ -772,9 +773,10 @@ describe('runOnErrorHooks', () => {
 // ============================================================================
 
 import type { Adapter, Dump } from '../adapter.js';
+import { plan } from '../planner.js';
 import { createOrm } from './orm.js';
 import type { OrmInstanceInternal } from './orm-instance-types.js';
-import { schema } from './schema.js';
+import { ref, schema } from './schema.js';
 import { createMockAdapter } from './test-utils.js';
 
 function declareAdapterCapabilities(
@@ -3303,6 +3305,89 @@ describe('Statement read hooks', () => {
 		expect(
 			(statements[0] as { ctes: { name: string }[] }).ctes.map((c) => c.name),
 		).toEqual(['a']);
+	});
+
+	it('routes CTE execution failures to onError and propagates hydration failures directly', async () => {
+		const id = { type: 'integer', primaryKey: true } as const;
+		const model = schema({
+			teams: { id },
+			users: { id, teamId: ref('teams', { as: 'team' }) },
+		});
+		const adapter = statementAdapter('A', [], () => [{ id: 1, 'team.id': 7 }]);
+		vi.spyOn(adapter, 'compileCteQuery').mockImplementation((statement) =>
+			compiledQueryFromProjection({
+				sql: 'A:cte',
+				parameters: [],
+				columnMetadata: new Map(),
+				hydrationPlan: {
+					...plan(statement.query, model.model),
+					includePayloads: [
+						{
+							path: 'team',
+							publicKey: 'team',
+							table: 'teams',
+							strategy: 'join',
+							outputMode: 'nested',
+							isToOne: true,
+							outputLabel: 'team_json',
+							columns: [
+								{
+									logicalName: 'id',
+									physicalName: 'id',
+									publicKey: 'id',
+									outputLabel: 'team.id',
+								},
+							],
+							children: [],
+							presence: {
+								outputLabel: '__dbsp_presence_team',
+								physicalName: 'id',
+							},
+						},
+					],
+				},
+			}),
+		);
+		const observed = vi.fn();
+		const transformed = vi.fn();
+		const unavailable = new Error('connection lost');
+		const replacement = new Error('classified database failure');
+		const onError = vi.fn(() => replacement);
+		vi.mocked(adapter.execute).mockRejectedValueOnce(unavailable);
+		const orm = createOrm({
+			schema: model,
+			adapter,
+			hooks: createHookManager()
+				.onError(onError)
+				.observeAfterQuery(() => {
+					observed();
+				})
+				.afterQuery((_context, rows) => {
+					transformed();
+					return rows;
+				}),
+		});
+		const query = orm
+			.withCte('seed')
+			.fromUnnest({ id: [7] }, { id: 'int4' })
+			.query(
+				orm.select('users').columns(['id']).include('team', { join: 'left' }),
+			);
+		await expect(query.all()).rejects.toBe(replacement);
+		expect(onError).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				error: unavailable,
+				phase: 'afterQuery',
+				sql: 'A:cte',
+			}),
+		);
+		onError.mockClear();
+		await expect(query.all()).rejects.toThrow(
+			"Missing include presence marker '__dbsp_presence_team' for 'team'.",
+		);
+		expect(onError).not.toHaveBeenCalled();
+		expect(observed).not.toHaveBeenCalled();
+		expect(transformed).not.toHaveBeenCalled();
 	});
 
 	it('recursive', async () => {

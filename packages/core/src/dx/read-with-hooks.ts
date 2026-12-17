@@ -264,7 +264,7 @@ export function readHooksOf(builder: object): ReadHookRuntime | undefined {
  * Run a read the hooks cannot change (a fluent CTE, recursive or
  * set-operation read): compiled after beforeQuery, executed as compiled.
  */
-export async function runStatementRead<TRow>(options: {
+export function runStatementRead<TRow>(options: {
 	readonly hooks: ReadHookRuntime | undefined;
 	readonly statement: CteQueryIntent | SetOperationIntent;
 	/** The outer query, or the left-most operand. */
@@ -282,10 +282,12 @@ export async function runStatementRead<TRow>(options: {
 	const store = hooks?.hookStore;
 	if (store === undefined || !hasHooks(store)) {
 		const compiled = options.compile();
-		if (finish === undefined) return options.execute(compiled);
-		const rows = await options.execute(compiled);
-		await finish(rows, compiled);
-		return rows;
+		const result = options.execute(compiled);
+		if (finish === undefined) return result;
+		return result.then(async (rows) => {
+			await finish(rows, compiled);
+			return rows;
+		});
 	}
 	return withReentrancyGuard(store, (s) =>
 		runReadWithHooks<TRow[], TRow>({
@@ -305,7 +307,9 @@ export async function runStatementRead<TRow>(options: {
 					sql: compiled.sql,
 					parameters: compiled.parameters,
 					execute: () => options.execute(compiled),
-					finish: (rows) => finish?.(rows, compiled),
+					...(finish !== undefined && {
+						finish: (rows: TRow[]) => finish(rows, compiled),
+					}),
 				};
 			},
 		}),

@@ -234,19 +234,44 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			.columns(['id'])
 			.where(lte('id', 2))
 			.orderBy('id')
-			.include('parent', { join: 'left' });
+			.include('parent', {
+				join: 'left',
+				select: { type: 'fields', fields: ['parentId'] },
+			});
 		const expected = [
 			{ id: 1, parent: null },
-			{ id: 2, parent: { id: 1, parentId: null } },
+			{ id: 2, parent: { parentId: null } },
 		];
-		await expect(outer.all()).resolves.toStrictEqual(expected);
+		const query = orm
+			.withCte('seed')
+			.fromUnnest({ id: [7] }, { id: 'int4' })
+			.query(outer);
+		await expect.soft(outer.all()).resolves.toStrictEqual(expected);
+		await expect.soft(query.all()).resolves.toStrictEqual(expected);
+		await expect(query.execute()).resolves.toStrictEqual(expected);
+	});
+
+	it('hydrates a JSON include without a joined payload under a fluent CTE (#1591)', async () => {
+		const orm = createOrm({
+			schema: nodeRelations,
+			adapter: await getTestAdapter(),
+		}).withSchema(SCHEMA);
+		const outer = orm
+			.select('nodes')
+			.columns(['id'])
+			.where(lte('id', 2))
+			.orderBy('id')
+			.include('children');
 		await expect(
 			orm
 				.withCte('seed')
 				.fromUnnest({ id: [7] }, { id: 'int4' })
 				.query(outer)
 				.all(),
-		).resolves.toStrictEqual(expected);
+		).resolves.toStrictEqual([
+			{ id: 1, children: [{ id: 2, parentId: 1 }] },
+			{ id: 2, children: [{ id: 3, parentId: 2 }] },
+		]);
 	});
 
 	it('hydrates JSON and join includes before the fixed CTE hooks (#1591)', async () => {
