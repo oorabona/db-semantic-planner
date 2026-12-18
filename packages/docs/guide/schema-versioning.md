@@ -28,13 +28,13 @@ presentation; `apply <run-id>` executes only the recorded plan.
 For caller-owned SQL, use `generate ddl` as rendering output and execute it
 under the caller's own controls. It is not part of the managed apply protocol.
 
-When the target model no longer declares an enum, `generateMigrationSQL`
-renders casts to `text` or `text[]` for recognized references in the compared
-schema, followed by a strict `DROP TYPE … CASCADE`. If execution reaches the
-drop at an empty address, PostgreSQL reports a missing type. Enum label-removal
-diagnostics still render `DROP TYPE IF EXISTS … CASCADE` (#1655). Guards on
-cascading paths let a later drop proceed after an earlier statement removed
-its target. Forward identity removal reports an error when the addressed
+For a whole-enum removal in the schema diff, `generateMigrationSQL` renders
+casts to `text` or `text[]` for recognized references in the compared schema,
+followed by a strict `DROP TYPE … CASCADE`. If execution reaches the drop at an
+empty address, PostgreSQL reports a missing type. Enum label-removal diagnostics
+still render `DROP TYPE IF EXISTS … CASCADE` (#1655). A guarded drop can skip a
+target removed by an earlier cascade when the statement's other references
+still resolve. Forward identity removal reports an error when the addressed
 column has no identity.
 
 The enum renderer leaves names in `public` and `pg_catalog` unqualified, so
