@@ -271,6 +271,10 @@ describeWithE2eCapabilities(
 				connectionString: process.env.DATABASE_URL,
 				max: 1,
 			});
+			const readOnlyPool = new pg.Pool({
+				connectionString: readOnlyDatabaseUrl(),
+				max: 1,
+			});
 			const sessionSchema = unique('read_only_session');
 			try {
 				await pool.query(`CREATE SCHEMA ${quoteIdent(sessionSchema)}`);
@@ -288,42 +292,41 @@ describeWithE2eCapabilities(
 				await pool.query(
 					`CREATE TABLE ${quoteIdent(sessionSchema)}.${quoteIdent(canonicalDefaultTable)} (status text DEFAULT 'active')`,
 				);
-				const client = await pool.connect();
-				try {
-					await client.query('SET default_transaction_read_only = on');
-				} finally {
-					client.release();
-				}
 				const missingTable = unique('session_converge');
 				await expect(
-					migratePgInternal(pool, tableModel(missingTable), {
+					migratePgInternal(readOnlyPool, tableModel(missingTable), {
 						schema: sessionSchema,
 					}),
 				).rejects.toMatchObject({
 					name: PgMigrateRefusalError.name,
 					refusal: 'database-read-only',
 				});
-				const absentTable = await pool.query<{ table_name: string | null }>(
-					'SELECT to_regclass($1) AS table_name',
-					[`${sessionSchema}.${missingTable}`],
-				);
+				const absentTable = await readOnlyPool.query<{
+					table_name: string | null;
+				}>('SELECT to_regclass($1) AS table_name', [
+					`${sessionSchema}.${missingTable}`,
+				]);
 				expect(absentTable.rows[0]?.table_name).toBeNull();
-				const ledgerRows = await pool.query<{ count: number }>(
+				const ledgerRows = await readOnlyPool.query<{ count: number }>(
 					`SELECT ((SELECT count(*) FROM ${quoteIdent(sessionSchema)}.${quoteIdent('dbsp_ledger_event')} WHERE address_name = $1) + (SELECT count(*) FROM ${quoteIdent(sessionSchema)}.${quoteIdent('dbsp_ledger_reservation')} WHERE address_name = $1))::int AS count`,
 					[missingTable],
 				);
 				expect(ledgerRows.rows[0]?.count).toBe(0);
 				await expect(
-					migratePgInternal(pool, enumModel(sessionSchema, ['active']), {
-						schema: sessionSchema,
-					}),
+					migratePgInternal(
+						readOnlyPool,
+						enumModel(sessionSchema, ['active']),
+						{
+							schema: sessionSchema,
+						},
+					),
 				).rejects.toMatchObject({
 					name: PgMigrateRefusalError.name,
 					refusal: 'database-read-only',
 				});
 				await expect(
 					migratePgInternal(
-						pool,
+						readOnlyPool,
 						canonicalDefaultTableModel(canonicalDefaultTable),
 						{
 							schema: sessionSchema,
@@ -333,7 +336,11 @@ describeWithE2eCapabilities(
 					name: PgMigrateRefusalError.name,
 					refusal: 'database-read-only',
 				});
-				await expectReadOnlyCommandOutcomes(pool, sessionRun, sessionSchema);
+				await expectReadOnlyCommandOutcomes(
+					readOnlyPool,
+					sessionRun,
+					sessionSchema,
+				);
 				await expect(
 					runRelease('never_seen', {
 						db: readOnlyDatabaseUrl(),
@@ -343,8 +350,8 @@ describeWithE2eCapabilities(
 					outcome: 'database-read-only',
 					detail: expect.stringContaining('target session is read-only'),
 				});
-				await pool.query('RESET default_transaction_read_only');
 			} finally {
+				await readOnlyPool.end();
 				await pool
 					.query(`DROP SCHEMA IF EXISTS ${quoteIdent(sessionSchema)} CASCADE`)
 					.catch(() => undefined);

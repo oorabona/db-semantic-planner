@@ -101,6 +101,23 @@ or refusal below as its outcome, with an exit code `dbsp migrate --help` lists (
 `applied` exit 0). A `recovery-required` refusal lists the run ids to pass to `dbsp reconcile`, the
 runs still executing, and the execution ids no dbsp command resolves, whose owner its detail names.
 
+## PostgreSQL client ownership
+
+`migratePg` discards its pool checkouts, including initialization and check or apply
+that reports no drift. A pool checkout used for a rollback-only scratch scope, such as a
+temporary proof during `comparePgDatabaseSchema`, is also discarded. A PostgreSQL event
+trigger can leave settings changed after DDL commits or leave a session advisory lock
+held after scratch DDL rolls back. Configure session defaults when the pool opens each
+connection.
+
+This rule applies to the application's PostgreSQL client. If a transaction pooler sits
+between the application and PostgreSQL, the pooler controls when the server session is
+reused and what happens to its session state.
+
+When you supply a checked-out client to an API that accepts one, you own its lifetime.
+The adapter leaves that client with you. Event triggers may have changed its session,
+so check or clean up that state before reusing the client.
+
 ## What converge applies
 
 - **New tables**, with the indexes, CHECK constraints and foreign keys declared on them, except that
@@ -402,8 +419,8 @@ definitions and enablement stable from planning through the drop. A malformed li
 Converge sets the removal transaction's initial `search_path` to `pg_catalog, pg_temp`. A trigger
 function can resolve application objects by qualifying their names or setting a search path that
 includes them. Check verifies admission through catalogue reads. If a trigger raises an error
-during apply, PostgreSQL rolls back that column removal. Session-level settings made by a trigger
-can persist on the pooled connection after the drop commits.
+during apply, PostgreSQL rolls back that column removal. A trigger's session-level settings can
+affect later statements on the same client during the migration.
 
 Check lists the removal after the ordinary generated work and the application steps. Apply uses
 the same order, so an `after-generated-ddl` once step can read the old column and populate any
@@ -558,8 +575,8 @@ await migratePg(pool, {
   callback takes overall. Converge's planning admission runs without them.
 - Use `SET LOCAL`, not `SET`: session-level effects (`SET`, `SET ROLE`, `LISTEN`, `PREPARE`,
   temporary tables, session advisory locks) are not part of the step and can affect the rest of that
-  converge call. Converge closes its connection instead of returning it to the pool whenever a step
-  ran, so they never reach your application's queries. `tx` is valid only until the callback returns.
+  converge call. Converge discards its checkout when the call ends. `tx` is valid only until the
+  callback returns.
 - An error in a step rolls it back and records nothing; converge stops with
   `application-step-failed`, and what committed before stays committed. The next call retries it.
   If the connection is lost while the step's `COMMIT` is in flight, the result is
