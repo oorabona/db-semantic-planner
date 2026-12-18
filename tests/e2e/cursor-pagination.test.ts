@@ -196,8 +196,10 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				limit: 2,
 				direction: 'backward',
 			});
-			expect([...firstPage.data, ...previous.data, ...lastPage.data]).toEqual(
-				expected.map((id) => ({ id })),
+			expect(lastPage.data).toEqual(expected.slice(3, 5).map((id) => ({ id })));
+			expect(previous.data).toEqual(expected.slice(1, 3).map((id) => ({ id })));
+			expect(firstPage.data).toEqual(
+				expected.slice(0, 1).map((id) => ({ id })),
 			);
 			const backFromForward = await read.cursorPaginate({
 				cursor: b.prevCursor,
@@ -228,14 +230,67 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 	it('uses an exact qualified source and keeps all public columns for the implicit projection', async () => {
 		const db = await orm();
 		const read = db.select('posts').orderBy(db.tables.posts.id);
-		const ordinary = await read.all();
 		const first = await read.cursorPaginate({ limit: 2 });
 		const second = await read.cursorPaginate({
 			limit: 2,
 			cursor: first.nextCursor,
 		});
-		expect(first.data).toEqual(ordinary.slice(0, 2));
-		expect(second.data).toEqual(ordinary.slice(2, 4));
+		expect(first.data).toEqual([
+			{
+				id: 1,
+				title: 'a',
+				score: 30,
+				int4: 6,
+				createdAt: new Date('2026-01-01T00:00:00.000Z'),
+				localStamp: new Date(2026, 0, 1),
+				sequence: 9007199254740993n,
+				amount: '9007199254740993.00001',
+				rating: 1.0000000000000002,
+				authorId: 1,
+				editorId: 4,
+			},
+			{
+				id: 2,
+				title: 'b',
+				score: 2,
+				int4: 7,
+				createdAt: new Date('2026-01-01T00:00:00.000Z'),
+				localStamp: new Date(2026, 0, 1),
+				sequence: 9007199254740994n,
+				amount: '9007199254740993.00002',
+				rating: 1.0000000000000004,
+				authorId: 2,
+				editorId: 3,
+			},
+		]);
+		expect(second.data).toEqual([
+			{
+				id: 3,
+				title: null,
+				score: 10,
+				int4: 8,
+				createdAt: new Date('2026-01-01T00:00:00.001Z'),
+				localStamp: new Date(2026, 0, 1, 0, 0, 0, 1),
+				sequence: 9007199254740995n,
+				amount: 'NaN',
+				rating: NaN,
+				authorId: 3,
+				editorId: 2,
+			},
+			{
+				id: 4,
+				title: null,
+				score: 40,
+				int4: 9,
+				createdAt: new Date('2026-01-01T00:00:00.002Z'),
+				localStamp: new Date(2026, 0, 1, 0, 0, 0, 2),
+				sequence: 9007199254740996n,
+				amount: 'Infinity',
+				rating: Infinity,
+				authorId: 4,
+				editorId: 1,
+			},
+		]);
 	});
 
 	it('keeps the correct occurrence when two joins read the same table', async () => {
@@ -321,20 +376,26 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 		'preserves public driver parsing (binary=%s) without changing the PostgreSQL bookmark (#1613)',
 		async (binary) => {
 			const connectionString = process.env.DATABASE_URL;
-			const pool = new pg.Pool({
+			const poolOptions: pg.PoolConfig & { binary: boolean } = {
 				...(connectionString !== undefined && { connectionString }),
 				binary,
+				max: 1,
 				types: {
 					getTypeParser(oid, format) {
 						const parse = pg.types.getTypeParser(oid, format);
-						return oid === 23
-							? (value: string) =>
-									Number(parse(value)) * (format === 'binary' ? 3 : 2)
-							: parse;
+						if (oid === 23)
+							return (value: string) =>
+								Number(parse(value)) * (format === 'binary' ? 3 : 2);
+						if (oid === 25) return (value: string) => `parsed:${parse(value)}`;
+						return parse;
 					},
 				},
-			});
+			};
+			const pool = new pg.Pool(poolOptions);
 			try {
+				const client = await pool.connect();
+				const query = vi.spyOn(client, 'query');
+				client.release();
 				const adapter = createPgAdapter(pool, { dbCasing: 'snake_case' });
 				const db = createOrm({ schema: model, adapter }).withSchema(SCHEMA);
 				const read = db
@@ -342,14 +403,36 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 					.columns(['id', 'title'])
 					.where(lte('id', 4))
 					.orderBy('id');
+				expect(await read.all()).toEqual(
+					binary
+						? [
+								{ id: 3, title: 'parsed:a' },
+								{ id: 6, title: 'parsed:b' },
+								{ id: 9, title: null },
+								{ id: 12, title: null },
+							]
+						: [
+								{ id: 2, title: 'parsed:a' },
+								{ id: 4, title: 'parsed:b' },
+								{ id: 6, title: null },
+								{ id: 8, title: null },
+							],
+				);
+				expect(query).toHaveBeenCalledTimes(1);
+				query.mockClear();
 				const first = await read.cursorPaginate({ limit: 1 });
-				expect(first.data).toEqual([{ id: binary ? 3 : 2, title: 'a' }]);
+				expect(first.data).toEqual([{ id: binary ? 3 : 2, title: 'parsed:a' }]);
 				expect(first.nextCursor).toBe(token({ id: 1 }));
+				expect(query).toHaveBeenCalledTimes(1);
+				query.mockClear();
 				const second = await read.cursorPaginate({
 					limit: 1,
 					cursor: first.nextCursor,
 				});
-				expect(second.data).toEqual([{ id: binary ? 6 : 4, title: 'b' }]);
+				expect(second.data).toEqual([
+					{ id: binary ? 6 : 4, title: 'parsed:b' },
+				]);
+				expect(query).toHaveBeenCalledTimes(1);
 			} finally {
 				await pool.end();
 			}
@@ -397,13 +480,14 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 			.select('posts')
 			.join('author')
 			.columns([exprRef('author.id')])
-			.orderBy('posts.id');
-		const first = await joined.cursorPaginate({ limit: 2 });
-		expect(first.data).toEqual([{ id: 1 }, { id: 2 }]);
+			.orderBy('posts.id', 'desc');
+		const first = await joined.cursorPaginate({ limit: 1 });
+		expect(first.data).toEqual([{ id: 1 }]);
+		expect(first.nextCursor).toBe(token({ 'posts.id': 5 }));
 		expect(
-			(await joined.cursorPaginate({ limit: 2, cursor: first.nextCursor }))
+			(await joined.cursorPaginate({ limit: 1, cursor: first.nextCursor }))
 				.data,
-		).toEqual([{ id: 3 }, { id: 4 }]);
+		).toEqual([{ id: 4 }]);
 		const castRead = db
 			.select('posts')
 			.columns([cast(literal(1), 'integer'), 'id'])
@@ -434,19 +518,21 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 	});
 
 	it('refuses aliases masking another source, including dotted aliases, before submission', async () => {
+		const guidance =
+			"Use orderBy(exprRef('table.column')) with a supported source column";
 		const db = await orm();
 		const query = db
 			.select('posts')
 			.columns([exprRef('score').as('posts.id'), 'id']);
 		await expect(query.orderBy('posts.id').cursorPaginate()).rejects.toThrow(
-			/source column/,
+			guidance,
 		);
 		await expect(
 			query.orderBy(db.tables.posts.id).cursorPaginate(),
-		).rejects.toThrow(/source column/);
+		).rejects.toThrow(guidance);
 		const common = db.select('posts').columns([exprRef('score').as('id')]);
 		await expect(common.orderBy('id').cursorPaginate()).rejects.toThrow(
-			/source column/,
+			guidance,
 		);
 		await expect(
 			db
@@ -454,7 +540,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				.columns([cast(exprRef('score'), 'text')])
 				.orderBy('score')
 				.cursorPaginate(),
-		).rejects.toThrow(/source column/);
+		).rejects.toThrow(guidance);
 		await expect(
 			db
 				.select('posts')
@@ -463,7 +549,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				.sum('score', 'int4')
 				.orderBy('int4')
 				.cursorPaginate(),
-		).rejects.toThrow(/does not sort the requested source column/);
+		).rejects.toThrow(guidance);
 		expect(submitted).toEqual([]);
 		const direct = query.orderBy(exprRef('posts.id'));
 		const a = await direct.cursorPaginate({ limit: 2 });
@@ -495,21 +581,38 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 		for (const order of [1, fn('abs', exprRef('score'))] as const) {
 			await expect(
 				db.select('posts').orderBy(order).cursorPaginate(),
-			).rejects.toThrow(/source column/);
+			).rejects.toThrow("Use orderBy(exprRef('table.column'))");
 		}
 		await expect(
 			db.select('posts').orderBy('undeclared').cursorPaginate(),
-		).rejects.toThrow(/undeclared/);
+		).rejects.toThrow(
+			"Declared column 'posts.undeclared' is absent from the physical model",
+		);
 		expect(submitted).toEqual([]);
-		expect((await read.cursorPaginate({ limit: 1 })).data).toHaveLength(1);
-		expect(submitted).toHaveLength(1);
+		await db.transaction(async (tx) => {
+			const single = tx.select('posts').columns(['id']).orderBy('id');
+			const before = submitted.length;
+			await expect(
+				single.cursorPaginate({ cursor: token({}) }),
+			).rejects.toThrow(/missing.*id/i);
+			expect(submitted).toHaveLength(before);
+			expect((await single.cursorPaginate({ limit: 1 })).data).toEqual([
+				{ id: 1 },
+			]);
+			expect(submitted.slice(before)).toEqual([
+				{
+					sql: `SELECT posts.id, CAST(posts.id AS text) AS __dbsp_cursor_0 FROM ${SCHEMA}.posts ORDER BY posts.id ASC NULLS LAST LIMIT 2`,
+					parameters: [],
+				},
+			]);
+		});
 	});
 
 	it('captures only the page and its original values before reversing and replacing hook rows', async () => {
 		const receipts: unknown[] = [];
 		const db = await orm(
 			createHookManager().afterQuery(<R>(_ctx: unknown, rows: R): R => {
-				receipts.push(rows);
+				receipts.push(structuredClone(rows));
 				return [...(rows as { id: number }[])]
 					.reverse()
 					.map(({ id }) => ({ id: -id })) as R;
@@ -518,6 +621,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 		const read = db
 			.select('posts')
 			.columns(['id'])
+			.include('author')
 			.where(lte('id', 4))
 			.orderBy('id');
 		const first = await read.cursorPaginate({ limit: 2 });
@@ -528,8 +632,14 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 		expect(first.data).toEqual([{ id: -2 }, { id: -1 }]);
 		expect(second.data).toEqual([{ id: -4 }, { id: -3 }]);
 		expect(receipts).toEqual([
-			[{ id: 1 }, { id: 2 }],
-			[{ id: 3 }, { id: 4 }],
+			[
+				{ id: 1, author: { id: 1, label: 'z' } },
+				{ id: 2, author: { id: 2, label: 'a' } },
+			],
+			[
+				{ id: 3, author: { id: 3, label: 'd' } },
+				{ id: 4, author: { id: 4, label: 'b' } },
+			],
 		]);
 	});
 
@@ -692,6 +802,27 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 		},
 	);
 
+	it('resumes the descending timestamp and ID order across a timestamp tie', async () => {
+		const db = await orm();
+		const first = await db
+			.select('posts')
+			.columns(['id'])
+			.where(eq('title', 'b'))
+			.orderBy('createdAt', 'desc')
+			.orderBy('id', 'desc')
+			.cursorPaginate({ limit: 1 });
+		const second = await db
+			.select('posts')
+			.columns(['id'])
+			.where(eq('title', 'b'))
+			.orderBy('createdAt', 'desc')
+			.orderBy('id', 'desc')
+			.cursorPaginate({ limit: 1, cursor: first.nextCursor });
+		expect(first.data).toEqual([{ id: 5 }]);
+		expect(second.data).toEqual([{ id: 2 }]);
+		expect(second.nextCursor).toBeNull();
+	});
+
 	it('keeps a PostgreSQL floating value exact at lower output precision', async () => {
 		const db = await orm();
 		await db.transaction(async (tx) => {
@@ -767,7 +898,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 		expect(submitted).toHaveLength(previous);
 	});
 
-	it('refuses a DISTINCT window and DISTINCT ON, while direct DISTINCT and grouped keys paginate', async () => {
+	it('requires DISTINCT to retain its cardinality, while direct DISTINCT and grouped keys paginate', async () => {
 		const db = await orm();
 		const grouped = db
 			.select('posts')
@@ -786,9 +917,9 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 		const first = await direct.cursorPaginate({ limit: 1 });
 		expect(first.data).toEqual([{ title: 'a' }]);
 		expect(
-			(await direct.cursorPaginate({ limit: 1, cursor: first.nextCursor }))
+			(await direct.cursorPaginate({ limit: 2, cursor: first.nextCursor }))
 				.data,
-		).toEqual([{ title: 'b' }]);
+		).toEqual([{ title: 'b' }, { title: null }]);
 		const previous = submitted.length;
 		for (const read of [
 			db
@@ -802,11 +933,34 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				.columns(['title', lag('id').orderBy('id').as('previous')])
 				.distinct()
 				.orderBy('title'),
+			db.select('posts').columns(['title']).distinct().orderBy('id'),
 		]) {
 			await expect(read.cursorPaginate()).rejects.toThrow(/DISTINCT/);
 		}
 		expect(submitted).toHaveLength(previous);
 	});
+});
+
+it('uses one lookahead for a public page size of zero', async () => {
+	const db = await orm();
+	const page = await db
+		.select('posts')
+		.columns(['id'])
+		.orderBy('id')
+		.cursorPaginate({ limit: 0 });
+	expect(page).toEqual({
+		data: [],
+		nextCursor: null,
+		prevCursor: null,
+		hasNextPage: true,
+		hasPrevPage: false,
+	});
+	expect(submitted).toEqual([
+		{
+			sql: `SELECT posts.id, CAST(posts.id AS text) AS __dbsp_cursor_0 FROM ${SCHEMA}.posts ORDER BY posts.id ASC NULLS LAST LIMIT 1`,
+			parameters: [],
+		},
+	]);
 });
 
 function limitHooks(cap: number, offset: number, bound: boolean) {
