@@ -730,29 +730,39 @@ describe('REPL terminal NQL mutations', () => {
 
 	const bindingError =
 		'NQL compile error: Use orm.nql to execute a final mutation preceded by bindings.';
+	const seededFinal = [{ id: 1, score: 5 }];
 
 	it.each([
 		[
 			'a final mutation after a bound write',
 			'insert into first_rows set id = 11 | select id | bind written\ninsert into final_rows set id = 22 | select id',
 			bindingError,
+			[],
 		],
 		[
 			'a final mutation after a read binding',
 			'source_rows | select id | bind picked\nupdate final_rows set score = 17 where id = 1 | select id, score',
 			bindingError,
+			seededFinal,
 		],
 		[
 			'a standalone insert-from',
 			'insert into final_rows from source_rows where id = 2 | select id, score',
 			'NQL compile error: Use orm.nql to execute INSERT FROM.',
+			[],
 		],
 		[
 			'a standalone upsert-from',
 			'upsert into final_rows on id from source_rows where id = 1 | select id, score',
 			'NQL compile error: Use orm.nql to execute UPSERT FROM.',
+			seededFinal,
 		],
-	])('refuses %s before SQL', async (_name, input, diagnostic) => {
+	])('refuses %s before SQL', async (_name, input, diagnostic, initialRows) => {
+		if (initialRows.length === 0) {
+			await (await getTestPool()).query(
+				`TRUNCATE TABLE ${schemaName}.final_rows`,
+			);
+		}
 		const results = await submit([input, `${input}!`]);
 		expect(results).toHaveLength(2);
 		for (const result of results) {
@@ -762,7 +772,7 @@ describe('REPL terminal NQL mutations', () => {
 		}
 		expect(await observeWrites()).toStrictEqual({
 			first: [],
-			final: [{ id: 1, score: 5 }],
+			final: initialRows,
 			attempted: false,
 		});
 	});
