@@ -359,7 +359,9 @@ stores its normal form), so a serialiser of your own keeps working. A builder ar
 
 A direct assignment to a column declared with a custom scalar type uses the parameter type PostgreSQL
 resolves for that execution. A domain over `json` or `jsonb` accepts a JavaScript array with the same JSON
-encoding as a native JSON column. A domain over a PostgreSQL array uses native binding and rejects an evaluated
+encoding as a native JSON column. When an array contains a `toJSON` callback, domain encoding traverses the
+source document at execution so the callback can update its receiver or later elements. A domain over a
+PostgreSQL array uses native binding and rejects an evaluated
 assignment when `array_nulls=off` changes a SQL NULL cell into text. A declared PostgreSQL array, including an
 array of domains, keeps its native binding. The adapter rejects a candidate JavaScript array with a `toPostgres`
 serializer because the driver would ignore it. An array inside an expression such as `cast(param([1]), 'int4[]')`

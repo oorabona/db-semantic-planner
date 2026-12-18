@@ -15,6 +15,7 @@ const jsonWrapperSources = new WeakMap<object, object>();
 const pendingSnapshots = new WeakMap<readonly unknown[], readonly unknown[]>();
 const compiledSnapshots = new WeakMap<object, readonly unknown[]>();
 const assignmentArrays = new WeakSet<object>();
+const assignmentJsonSources = new WeakMap<unknown[], unknown[]>();
 const pendingAssignmentAdmissions = new WeakMap<object, () => void>();
 const nativeShapeKeys = new WeakMap<object, readonly PropertyKey[]>();
 const objectTag = (value: object): string =>
@@ -239,7 +240,40 @@ export function captureNativeArrayParameter(value: unknown[]): unknown[] {
 	) as unknown[];
 }
 
-/** Preserve one observation that can be used as a native array or a JSON document. */
+/** Detect user code that can change later cells during JSON traversal. */
+function hasJsonCallback(value: unknown, seen: WeakSet<object>): boolean {
+	if (value === null || typeof value !== 'object' || seen.has(value))
+		return false;
+	seen.add(value);
+	if (isProxy(value) || hasCustomSerializer(value, 'toJSON', true)) return true;
+	if (Array.isArray(value)) {
+		for (let index = 0; index < value.length; index++) {
+			for (
+				let owner: object | null = value;
+				owner !== null;
+				owner = Object.getPrototypeOf(owner)
+			) {
+				if (isProxy(owner)) return true;
+				const descriptor = Object.getOwnPropertyDescriptor(owner, index);
+				if (descriptor === undefined) continue;
+				if ('value' in descriptor && hasJsonCallback(descriptor.value, seen))
+					return true;
+				break;
+			}
+		}
+		return false;
+	}
+	for (const key of Object.keys(value)) {
+		const descriptor = Object.getOwnPropertyDescriptor(value, key);
+		if (descriptor === undefined) continue;
+		if ('value' in descriptor) {
+			if (hasJsonCallback(descriptor.value, seen)) return true;
+		} else if (descriptor.get !== undefined) return true;
+	}
+	return false;
+}
+
+/** Preserve a native snapshot and the original source for callback-bearing JSON. */
 export function captureAssignmentArrayParameter(
 	value: unknown[],
 	assignment: AssignmentInput,
@@ -302,10 +336,24 @@ export function captureAssignmentArrayParameter(
 		assignmentArrays.add(copy);
 		return copy;
 	}
-	const copy = snapshot(value);
+	const original = issuedValueMark(value, CAPTURED_ARRAY_SOURCE);
+	const source = Array.isArray(original) ? original : value;
+	for (const candidate of [value, source]) {
+		if (sources.has(candidate)) continue;
+		validateSource(candidate);
+		sources.add(candidate);
+	}
+	const liveJson = hasJsonCallback(source, new WeakSet());
+	const copy = snapshot(value, liveJson);
 	validateSources();
+	if (liveJson) assignmentJsonSources.set(copy, source);
 	pendingAssignmentAdmissions.set(copy, validateSources);
 	return copy;
+}
+
+/** JSON callbacks can mutate their receiver and sibling cells in the same document. */
+export function assignmentJsonSource(value: unknown[]): unknown[] {
+	return assignmentJsonSources.get(value) ?? value;
 }
 
 /** A neighboring parameter can modify an already observed array's serializer. */

@@ -7,6 +7,7 @@ import {
 	nullPositions,
 } from './column-array-null-guard.js';
 import {
+	assignmentJsonSource,
 	captureAssignmentArrayParameter,
 	captureNativeArrayParameter,
 	validateAssignmentArrayParameter,
@@ -377,7 +378,7 @@ export function applyArrayInputCheck(
 		return assignment === undefined
 			? value
 			: serialiseJsonArray(
-					value as unknown[],
+					assignmentJsonSource(value as unknown[]),
 					assignment.column,
 					assignment.operation,
 				);
