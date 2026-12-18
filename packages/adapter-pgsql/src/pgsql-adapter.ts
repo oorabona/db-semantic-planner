@@ -303,6 +303,20 @@ type NqlArrayObservation =
 	| { readonly missingKey: string; readonly reason?: string };
 const capturedNqlArrayResults = new WeakMap<object, NqlArrayObservation>();
 
+/** An absent or repeated output label supplies no position. */
+function uniqueNqlFieldPositions<T>(
+	fields: readonly T[],
+	label: (field: T) => string | undefined,
+): ReadonlyMap<string, number | undefined> {
+	const positions = new Map<string, number | undefined>();
+	for (const [index, field] of fields.entries()) {
+		const name = label(field);
+		if (name !== undefined)
+			positions.set(name, positions.has(name) ? undefined : index);
+	}
+	return positions;
+}
+
 /** Remove the private suffix before pg selects or invokes any public parser. */
 function observeNqlArrayResult<T extends QueryResultRow>(
 	statement: PgDriverQuery<T>,
@@ -332,8 +346,12 @@ function observeNqlArrayResult<T extends QueryResultRow>(
 		const hasProof = message.fields.at(-1)?.name === NQL_ARRAY_CAPTURE_OUTPUT;
 		width = message.fields.length - Number(hasProof);
 		const publicFields = message.fields.slice(0, width);
-		positions = capture.slots.map(({ column }) =>
-			publicFields.findIndex((field) => field.name === column),
+		const publicPositions = uniqueNqlFieldPositions(
+			publicFields,
+			(field) => field.name,
+		);
+		positions = capture.slots.map(
+			({ column }) => publicPositions.get(column) ?? -1,
 		);
 		missingKey ??= hasProof
 			? capture.slots[positions.indexOf(-1)]?.key
@@ -3075,8 +3093,12 @@ function nqlArraySnapshotOrder(
 	}
 
 	const targetList = [...(statement.targetList ?? [])];
-	const labels = fields.map(({ name }) => name);
-	const privateLabels = new Set(labels);
+	const publicPositions = uniqueNqlFieldPositions(
+		fields,
+		(field) => field.name,
+	);
+	const privateLabels = new Set(publicPositions.keys());
+	const hiddenTargets = new Map<string, SqlIdentifier>();
 	const orderBy = order.map((item) => {
 		if (!('SortBy' in item) || item.SortBy.node === undefined)
 			return refuseNqlArrayCapture(producer, key);
@@ -3092,7 +3114,7 @@ function nqlArraySnapshotOrder(
 			first.String.sval !== undefined
 		) {
 			const name = first.String.sval;
-			if (labels.filter((label) => label === name).length === 1)
+			if (publicPositions.get(name) !== undefined)
 				return {
 					SortBy: { ...item.SortBy, node: sqlColumnRef(queryLocal(name), row) },
 				};
@@ -3135,8 +3157,7 @@ function nqlArraySnapshotOrder(
 						(singleRange.RangeVar.alias?.aliasname ??
 							singleRange.RangeVar.relname) === first.String.sval);
 				const name = referenceName.String.sval;
-				return sameWildcard &&
-					labels.filter((label) => label === name).length === 1
+				return sameWildcard && publicPositions.get(name) !== undefined
 					? [name]
 					: [];
 			}
@@ -3144,8 +3165,7 @@ function nqlArraySnapshotOrder(
 			const name =
 				target.ResTarget.name ??
 				(last && 'String' in last ? last.String.sval : undefined);
-			return name !== undefined &&
-				labels.filter((label) => label === name).length === 1
+			return name !== undefined && publicPositions.get(name) !== undefined
 				? [name]
 				: [];
 		});
@@ -3157,9 +3177,15 @@ function nqlArraySnapshotOrder(
 					node: sqlColumnRef(queryLocal(projectedName), row),
 				},
 			};
+		const referenceKey = JSON.stringify(names);
+		const hidden = hiddenTargets.get(referenceKey);
+		if (hidden !== undefined)
+			return {
+				SortBy: { ...item.SortBy, node: sqlColumnRef(hidden, row) },
+			};
 		if (
 			fields.length !== statement.targetList?.length ||
-			new Set(labels).size !== labels.length ||
+			publicPositions.size !== fields.length ||
 			statement.distinctClause !== undefined ||
 			statement.op !== undefined ||
 			targetList.some(
@@ -3171,16 +3197,19 @@ function nqlArraySnapshotOrder(
 						(part) => 'A_Star' in part,
 					),
 			) ||
-			targetList.length >= MAX_POSTGRESQL_RESULT_COLUMNS
+			// The outer SELECT needs the proof and a target for this hidden sort key.
+			targetList.length + 1 >= MAX_POSTGRESQL_RESULT_COLUMNS
 		)
 			return refuseNqlArrayCapture(producer, key);
 		let index = targetList.length;
 		while (privateLabels.has(`nql_binding_order_${index}`)) index++;
 		const alias = `nql_binding_order_${index}`;
+		const aliasIdentifier = queryLocal(alias);
 		privateLabels.add(alias);
-		targetList.push(sqlResTarget(reference, queryLocal(alias)));
+		hiddenTargets.set(referenceKey, aliasIdentifier);
+		targetList.push(sqlResTarget(reference, aliasIdentifier));
 		return {
-			SortBy: { ...item.SortBy, node: sqlColumnRef(queryLocal(alias), row) },
+			SortBy: { ...item.SortBy, node: sqlColumnRef(aliasIdentifier, row) },
 		};
 	});
 	const hideSortTargets = targetList.length !== statement.targetList?.length;
@@ -3285,14 +3314,12 @@ function nqlArrayCaptureQuery(
 			: Array.from(outputs ?? [], ([name, key]) => ({ name, key }));
 	if (fields.length >= MAX_POSTGRESQL_RESULT_COLUMNS)
 		return refuseNqlArrayCapture(producer.name, firstKey);
+	const fieldsByKey = uniqueNqlFieldPositions(fields, (field) => field.key);
+	const fieldsByName = uniqueNqlFieldPositions(fields, (field) => field.name);
 	const arrayFields = arrayKeys.map((key) => {
-		const matches = fields.filter((field) => field.key === key);
-		const match = matches[0];
-		if (
-			matches.length !== 1 ||
-			match === undefined ||
-			fields.filter((field) => field.name === match.name).length !== 1
-		)
+		const position = fieldsByKey.get(key);
+		const match = position === undefined ? undefined : fields[position];
+		if (match === undefined || fieldsByName.get(match.name) !== position)
 			return refuseNqlArrayCapture(producer.name, key);
 		return match;
 	});
@@ -6281,8 +6308,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					: undefined,
 			);
 		const slots = bindResultProjection(projection, fields);
+		const resultPositions =
+			nqlArrayCapture === undefined
+				? undefined
+				: uniqueNqlFieldPositions(slots, (slot) => slot.key);
 		const arraySlots = nqlArrayCapture?.slots.map(({ key }) => {
-			const field = fields[slots.findIndex((slot) => slot.key === key)];
+			const index = resultPositions?.get(key);
+			const field = index === undefined ? undefined : fields[index];
 			if (
 				field === undefined ||
 				!Number.isInteger(field.dataTypeID) ||

@@ -8,10 +8,17 @@ import {
 	schema,
 } from '@dbsp/core';
 import { compiledQueryFromProjection } from '@dbsp/types/adapter-sdk';
-import { issueValue, NQL_BINDING_PRODUCER } from '@dbsp/types/internal';
+import {
+	issueValue,
+	NQL_BINDING_PRODUCER,
+	type NqlBindingProducer,
+} from '@dbsp/types/internal';
 import { type Connection, Pool, type PoolClient, Query, types } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
-import { createPgAdapter } from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
+import {
+	createPgAdapter,
+	PgAdapter,
+} from '../../packages/adapter-pgsql/src/pgsql-adapter.js';
 import {
 	finalizeEnvelope,
 	fromOutputDescriptors,
@@ -49,6 +56,25 @@ function statementCalls(calls: readonly (readonly unknown[])[]): unknown[][] {
 	});
 }
 
+function observeMutationMetadata(
+	matches: (sql: string) => boolean,
+	producer?: NqlBindingProducer,
+) {
+	const commands: [string | undefined, number][] = [];
+	const execute = PgAdapter.prototype.executeWithMeta;
+	const spy = vi
+		.spyOn(PgAdapter.prototype, 'executeWithMeta')
+		.mockImplementation(async function (this: PgAdapter, query) {
+			const matched = matches(query.sql);
+			if (matched && producer !== undefined)
+				issueValue(query, NQL_BINDING_PRODUCER, producer);
+			const metadata = await execute.call(this, query);
+			if (matched) commands.push([metadata.command, metadata.rowCount]);
+			return metadata;
+		});
+	return { commands, restore: () => spy.mockRestore() };
+}
+
 describe('known native array parameters (#1338)', () => {
 	const nativeArray = (value: unknown[]): string => value as unknown as string;
 	it.each([
@@ -57,6 +83,7 @@ describe('known native array parameters (#1338)', () => {
 		['snapshot', 'LATIN1', true],
 		['returning', 'LATIN1', true],
 		['returning', 'UTF8', true],
+		['returning', 'UTF8', false],
 	] as const)(
 		'checks array proof with a %s producer starting at %s and a consumer UTF8 trigger of %s (#1391)',
 		async (producer, startEncoding, restoreUtf8) => {
@@ -123,17 +150,22 @@ describe('known native array parameters (#1338)', () => {
 						encoding = status.parameterValue;
 				};
 				const bindEncodings: string[] = [];
+				const boundProofs: unknown[] = [];
 				const originalBind = connection.bind.bind(connection);
 				const bind = vi
 					.spyOn(connection, 'bind')
 					.mockImplementation((config, more) => {
-						if (
-							config?.values?.some(
-								(value) =>
-									typeof value === 'string' && value.startsWith('["Wz'),
-							)
-						)
+						const proofValues = config?.values?.filter(
+							(value): value is string =>
+								typeof value === 'string' &&
+								(value.startsWith('["W') || value.startsWith('[null,"')),
+						);
+						if (proofValues?.length) {
 							bindEncodings.push(encoding);
+							boundProofs.push(
+								...proofValues.map((value) => JSON.parse(value)),
+							);
+						}
 						return originalBind(config, more);
 					});
 				connection.on('parameterStatus', onStatus);
@@ -145,19 +177,26 @@ insert into copied from saved | select id`.all()
 						: db.nql`source | select id, tags | bind saved
 update audit set label = 'touched' where id = 1 | select id | bind touched
 insert into copied from saved | select id`.all();
-				const refused = restoreUtf8 && startEncoding === 'LATIN1';
+				const replayEncoding = restoreUtf8 ? 'UTF8' : 'LATIN1';
+				const refused = replayEncoding !== startEncoding;
 				try {
 					await pool.query(`SET client_encoding TO '${startEncoding}'`);
+					const binary = await pool.query<{ proof: string }>(
+						`SELECT encode(record_send(ROW(tags)), 'base64') AS proof FROM ${scope}.source ORDER BY id`,
+					);
 					if (refused) {
 						await expect(copy()).rejects.toMatchObject({
 							code: '22P02',
-							message:
-								'invalid input syntax for type integer: "NQL binding saved.tags: PostgreSQL client encoding differs from the producer; producer=LATIN1, consumer=UTF8"',
+							message: `invalid input syntax for type integer: "NQL binding saved.tags: PostgreSQL client encoding differs from the producer; producer=${startEncoding}, consumer=${replayEncoding}"`,
 						});
 					} else {
 						await expect(copy()).resolves.toStrictEqual([{ id: 1 }, { id: 2 }]);
 					}
 					expect(bindEncodings).toStrictEqual(['LATIN1']);
+					expect(boundProofs).toStrictEqual([
+						['WzA6MF09e8OpfQ==', binary.rows[0]!.proof, startEncoding],
+						['Wy0xOi0xXT17w4PCqX0=', binary.rows[1]!.proof, startEncoding],
+					]);
 					expect(parser.mock.calls).toStrictEqual([
 						['[0:0]={�}'],
 						['[-1:-1]={é}'],
@@ -177,6 +216,23 @@ insert into copied from saved | select id`.all();
 					expect(
 						(await pool.query(`SELECT label FROM ${scope}.audit`)).rows,
 					).toStrictEqual([{ label: 'old' }]);
+					await pool.query(`ALTER TABLE ${scope}.source DISABLE TRIGGER return_under_latin1;
+						UPDATE ${scope}.source SET tags = NULL;
+						ALTER TABLE ${scope}.source ENABLE TRIGGER return_under_latin1;
+						SET client_encoding TO '${startEncoding}'`);
+					parser.mockClear();
+					await expect(copy()).resolves.toStrictEqual([{ id: 1 }, { id: 2 }]);
+					expect(parser).not.toHaveBeenCalled();
+					expect(
+						(
+							await pool.query(
+								`SELECT id, tags::text FROM ${scope}.copied ORDER BY id`,
+							)
+						).rows,
+					).toStrictEqual([
+						{ id: 1, tags: null },
+						{ id: 2, tags: null },
+					]);
 					return;
 				}
 				const stored =
@@ -202,8 +258,12 @@ insert into copied from saved | select id`.all();
 
 	it.each([
 		['snapshot', 'date[]', '2025-01-02'],
+		['returning', 'date[]', '2025-01-02'],
+		['snapshot', 'timestamp[]', '2025-01-02 12:34:56'],
 		['returning', 'timestamp[]', '2025-01-02 12:34:56'],
 		['snapshot', 'timestamptz[]', '2025-01-02 12:34:56-06'],
+		['returning', 'timestamptz[]', '2025-01-02 12:34:56-06'],
+		['snapshot', 'nested', '2025-01-02 12:34:56-06'],
 		['returning', 'nested', '2025-01-02 12:34:56-06'],
 	] as const)(
 		'refuses non-null temporal array cells before the consumer (%s, %s)',
@@ -405,6 +465,12 @@ insert into copied from saved | select id`.all();
 			const sent = vi.spyOn(client, 'query');
 			client.release();
 			try {
+				const ordinary = await pool.query(
+					`SELECT id, entries FROM ${scope}.source`,
+				);
+				await expect(
+					db.nql`source | select id, entries`.all(),
+				).resolves.toStrictEqual(ordinary.rows);
 				await expect(
 					db.nql`source | select id, entries | bind saved
 update audit set label = 'touched' where id = 1 | select id | bind written
@@ -439,13 +505,14 @@ insert into copied from saved | select id`.all(),
 					CREATE TABLE ${scope}.base(id integer PRIMARY KEY, label text);
 					INSERT INTO ${scope}.base VALUES (1, 'old');
 					CREATE SEQUENCE ${scope}.tag_seq START 10;
-					CREATE VIEW ${scope}.source AS SELECT id, label, ARRAY[nextval('${scope}.tag_seq')::text] AS tags FROM ${scope}.base;
-					CREATE TABLE ${scope}.copied(id integer PRIMARY KEY, tags text[])`);
+					CREATE VIEW ${scope}.source AS SELECT id, label, ARRAY[nextval('${scope}.tag_seq')::text] AS tags,
+						'physical note'::text AS physical_only FROM ${scope}.base;
+					CREATE TABLE ${scope}.copied(id integer PRIMARY KEY, label text, tags text[])`);
 				const id = { type: 'integer', primaryKey: true } as const;
 				const tags = { type: 'text', dbType: 'text[]' } as const;
 				const model = schema({
 					source: { id, label: 'text', tags },
-					copied: { id, tags },
+					copied: { id, label: 'text', tags },
 					base: { id, label: 'text' },
 				});
 				const receipts: unknown[] = [];
@@ -486,13 +553,16 @@ insert into copied from saved | select id`.all(),
 				connection.on('commandComplete', onComplete);
 				const sent = vi.spyOn(client, 'query');
 				client.release();
+				const metadata = observeMutationMetadata((sql) =>
+					sql.startsWith(`UPDATE ${scope}.source`),
+				);
 				try {
 					const program =
 						producer === 'snapshot'
-							? db.nql`source | where id = 1 | select id, tags | bind saved
+							? db.nql`source | where id = 1 | select * | bind saved
 update base set label = 'touched' where id = 1 | select id | bind written
 insert into copied from saved | select id`
-							: db.nql`update source set label = 'touched' where id = 1 | select id, tags | bind saved
+							: db.nql`update source set label = 'touched' where id = 1 | select * | bind saved
 insert into copied from saved | select id`;
 					await expect(program.all()).resolves.toStrictEqual([{ id: 1 }]);
 					const submitted = sent.mock.calls.flatMap(([query]) => {
@@ -502,7 +572,14 @@ insert into copied from saved | select id`;
 					expect(submitted).toHaveLength(1);
 					expect(submitted[0]).toContain('__dbsp_binding_cells');
 					const parameters = producer === 'returning' ? ['touched', 1] : [1];
-					const expected = [{ id: 1, tags: ['10'] }];
+					const expected = [
+						{
+							id: 1,
+							label: producer === 'snapshot' ? 'old' : 'touched',
+							tags: ['10'],
+							physical_only: 'physical note',
+						},
+					];
 					expect(receipts).toStrictEqual([
 						['observe', submitted[0], parameters, expected],
 						['after', submitted[0], parameters, expected],
@@ -513,6 +590,23 @@ insert into copied from saved | select id`;
 					expect(mutationCounts).toStrictEqual(
 						producer === 'returning' ? [['update', 1]] : [],
 					);
+					expect(metadata.commands).toStrictEqual(
+						producer === 'returning' ? [['UPDATE', 1]] : [],
+					);
+					if (producer === 'returning') {
+						await expect(
+							db.nql`update source set label = 'touched' where id = 0 | select * | bind saved
+insert into copied from saved | select id`.all(),
+						).resolves.toStrictEqual([]);
+						expect(metadata.commands).toStrictEqual([
+							['UPDATE', 1],
+							['UPDATE', 0],
+						]);
+						expect(mutationCounts).toStrictEqual([
+							['update', 1],
+							['update', 0],
+						]);
+					}
 					expect(
 						(
 							await pool.query(
@@ -521,6 +615,7 @@ insert into copied from saved | select id`;
 						).rows,
 					).toStrictEqual([{ id: 1, tags: '{10}', last_value: '10' }]);
 				} finally {
+					metadata.restore();
 					connection.removeListener('commandComplete', onComplete);
 					sent.mockRestore();
 				}
@@ -532,11 +627,28 @@ insert into copied from saved | select id`;
 	);
 
 	it('preserves ordered snapshot rows and keeps private sort positions out of hooks', async () => {
+		const selected: number[] = [];
+		const integerInputs: string[] = [];
+		let readingProof = false;
 		const pool = new Pool({
 			connectionString: process.env.DATABASE_URL,
 			max: 1,
+			types: {
+				getTypeParser(oid, format) {
+					const decode = types.getTypeParser(oid, format);
+					if (!readingProof) return decode;
+					selected.push(Number(oid));
+					return Number(oid) === 23 && format === 'text'
+						? (value: string) => {
+								integerInputs.push(value);
+								return decode(value);
+							}
+						: decode;
+				},
+			},
 		});
 		const scope = 'array_binding_snapshot_order';
+		let restore: (() => void) | undefined;
 		try {
 			await pool.query(`CREATE SCHEMA ${scope};
 				CREATE TABLE ${scope}.source(id integer PRIMARY KEY, weight integer, tags text[]);
@@ -550,12 +662,17 @@ insert into copied from saved | select id`;
 				audit: { id, label: 'text' },
 			});
 			const snapshots: unknown[] = [];
+			const readErrors: unknown[] = [];
 			const hooks = createHookManager()
 				.observeAfterQuery((context, rows) => {
 					if (context.table === 'source') snapshots.push([context.sql, rows]);
 				})
 				.afterQuery((context, rows) => {
 					if (context.table === 'source') snapshots.push([context.sql, rows]);
+				})
+				.onError((context) => {
+					if (context.table === 'source' && context.operation === 'select')
+						readErrors.push([context.phase, context.sql]);
 				});
 			const db = createOrm({
 				schema: model,
@@ -576,22 +693,54 @@ insert into copied from saved | select id`;
 			const hiddenOrder = db.nql`source | select id, tags | order by weight desc, id desc | limit 3 | offset 1 | bind saved
 update audit set label = 'touched' where id = 1 | select id | bind written
 saved | select id`;
+			const client = await pool.connect();
+			const connection = (client as PoolClient & { connection: Connection })
+				.connection;
+			const sent = vi.spyOn(client, 'query');
+			const capturedSql = () =>
+				sent.mock.calls
+					.map(([query]) => submittedSql(query))
+					.find((sql) => sql?.includes('__dbsp_binding_cells'));
+			const described = (row: { fields: readonly { name: string }[] }) => {
+				readingProof = row.fields.at(-1)?.name === '__dbsp_binding_cells';
+			};
+			connection.prependListener('rowDescription', described);
+			restore = () => {
+				connection.removeListener('rowDescription', described);
+				sent.mockRestore();
+			};
+			client.release();
 			await hiddenOrder.all();
+			const hiddenSql = capturedSql();
+			expect(hiddenSql).toMatch(
+				/ ORDER BY nql_binding_row\.nql_binding_order_2 DESC, nql_binding_row\.id DESC$/,
+			);
 			expect(snapshots).toStrictEqual([
-				[
-					expect.stringMatching(
-						/ ORDER BY nql_binding_row\.nql_binding_order_2 DESC, nql_binding_row\.id DESC$/,
-					),
-					expected,
-				],
-				[
-					expect.stringMatching(
-						/ ORDER BY nql_binding_row\.nql_binding_order_2 DESC, nql_binding_row\.id DESC$/,
-					),
-					expected,
-				],
+				[hiddenSql, expected],
+				[hiddenSql, expected],
 			]);
+			expect(selected).toStrictEqual([23, 1009]);
+			expect(integerInputs).toStrictEqual(['1', '2', '4']);
+			type Plan = {
+				'Node Type': string;
+				'Actual Loops': number;
+				'Actual Rows': number;
+				Plans?: Plan[];
+			};
+			const explained = await pool.query<{ 'QUERY PLAN': [{ Plan: Plan }] }>(
+				`EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) ${hiddenSql}`,
+			);
+			const plan = explained.rows[0]!['QUERY PLAN'][0].Plan;
+			const catalogPasses = (node: Plan): number[] => [
+				...(node['Node Type'] === 'Recursive Union'
+					? [node['Actual Loops']]
+					: []),
+				...(node.Plans ?? []).flatMap(catalogPasses),
+			];
+			expect(plan['Actual Rows']).toBe(3);
+			expect(catalogPasses(plan)).toStrictEqual([1]);
 			snapshots.length = 0;
+			sent.mockClear();
 			await db.nql`source | select id as source_id, weight as id, tags | order by id desc, source.id desc | limit 3 | offset 1 | bind saved
 update audit set label = 'touched' where id = 1 | select id | bind written
 saved | select source_id`.all();
@@ -600,45 +749,43 @@ saved | select source_id`.all();
 				{ source_id: 2, id: 3, tags: ['2'] },
 				{ source_id: 4, id: 2, tags: ['4'] },
 			];
+			const aliasSql = capturedSql();
+			expect(aliasSql).toMatch(
+				/ ORDER BY nql_binding_row\.id DESC, nql_binding_row\.source_id DESC$/,
+			);
 			expect(snapshots).toStrictEqual([
+				[aliasSql, aliasRows],
+				[aliasSql, aliasRows],
+			]);
+			sent.mockClear();
+			await expect(
+				db.nql`source | select id, weight, tags | order by weight asc, id asc | limit 2 | for update | bind saved
+update audit set label = 'touched' where id = 1 | select id | bind written
+saved | select id`.all(),
+			).rejects.toThrow(
+				'Invalid NQL binding saved.tags: cannot preserve the result order of a row-locking producer',
+			);
+			expect(
+				sent.mock.calls.some(([query]) =>
+					submittedSql(query)?.includes(`${scope}.source`),
+				),
+			).toBe(false);
+			expect(readErrors).toStrictEqual([
 				[
-					expect.stringMatching(
-						/ ORDER BY nql_binding_row\.id DESC, nql_binding_row\.source_id DESC$/,
-					),
-					aliasRows,
-				],
-				[
-					expect.stringMatching(
-						/ ORDER BY nql_binding_row\.id DESC, nql_binding_row\.source_id DESC$/,
-					),
-					aliasRows,
+					'afterQuery',
+					`SELECT source.id, source.weight, source.tags FROM ${scope}.source ORDER BY source.weight ASC, source.id ASC LIMIT 2 FOR UPDATE`,
 				],
 			]);
-			const client = await pool.connect();
-			const sent = vi.spyOn(client, 'query');
-			client.release();
-			try {
-				await expect(
-					db.nql`source | select id, weight, tags | order by weight asc, id asc | limit 2 | for update | bind saved
+			await expect(
+				db.nql`source | where id = 2 | select id, tags | for update | bind saved
 update audit set label = 'touched' where id = 1 | select id | bind written
 saved | select id`.all(),
-				).rejects.toThrow(
-					'Invalid NQL binding saved.tags: cannot preserve the result order of a row-locking producer',
-				);
-				expect(
-					sent.mock.calls.some(([query]) =>
-						submittedSql(query)?.includes(`${scope}.source`),
-					),
-				).toBe(false);
-				await expect(
-					db.nql`source | where id = 2 | select id, tags | for update | bind saved
-update audit set label = 'touched' where id = 1 | select id | bind written
-saved | select id`.all(),
-				).resolves.toStrictEqual([{ id: 2 }]);
-			} finally {
-				sent.mockRestore();
-			}
+			).resolves.toStrictEqual([{ id: 2 }]);
+			expect(capturedSql()).toContain(
+				`FROM ${scope}.source WHERE source.id = $1 FOR UPDATE`,
+			);
 		} finally {
+			restore?.();
 			await pool.query(`DROP SCHEMA IF EXISTS ${scope} CASCADE`);
 			await pool.end();
 		}
@@ -675,12 +822,31 @@ saved | select id`.all(),
 				string | undefined,
 				string | undefined,
 				string | undefined,
+				string,
 			][] = [];
 			const reads: unknown[] = [];
 			const hooks = createHookManager()
 				.observeAfterQuery((context, rows) => {
 					if (context.table === 'source')
-						reads.push([context.sql, context.parameters, rows]);
+						reads.push([
+							'observe',
+							context.sql,
+							context.parameters,
+							context.intent.from,
+							context.intent.select,
+							rows,
+						]);
+				})
+				.afterQuery((context, rows) => {
+					if (context.table === 'source')
+						reads.push([
+							'after',
+							context.sql,
+							context.parameters,
+							context.intent.from,
+							context.intent.select,
+							rows,
+						]);
 				})
 				.onError((context) => {
 					if (
@@ -692,7 +858,7 @@ saved | select id`.all(),
 						code?: string;
 						position?: string;
 					};
-					errors.push([context.sql, error.code, error.position]);
+					errors.push([context.sql, error.code, error.position, context.phase]);
 				});
 			const db = createOrm({
 				schema: model,
@@ -706,42 +872,98 @@ saved | select id`.all(),
 			const connection = (client as PoolClient & { connection: Connection })
 				.connection;
 			const parse = vi.spyOn(connection, 'parse');
+			const originalBind = connection.bind.bind(connection);
+			const bind = vi.spyOn(connection, 'bind');
+			const describe = vi.spyOn(connection, 'describe');
+			const execute = vi.spyOn(connection, 'execute');
+			const completed: string[] = [];
+			const onComplete = (command: { text: string }) =>
+				completed.push(command.text);
+			connection.on('commandComplete', onComplete);
+			const resetWire = () => {
+				completed.length = 0;
+				for (const spy of [parse, bind, describe, execute]) spy.mockClear();
+			};
+			const frameCounts = () =>
+				[parse, bind, describe, execute].map((spy) => spy.mock.calls.length);
 			client.release();
 			const saved = () =>
 				db.nql`source | select id, tags | bind saved
 update audit set label = 'touched' where id = 1 | select id | bind written
 saved | select id`.all();
+			const projected = { type: 'fields', fields: ['id', 'tags'] };
 			try {
 				await pool.query('SET array_nulls TO on');
+				resetWire();
 				const ordinary = db.select('source').columns(['id', 'tags']);
 				const compiled = ordinary.dump();
 				await expect(ordinary.all()).resolves.toStrictEqual([
 					{ id: 1, tags: ['original'] },
 				]);
 				expect(reads).toStrictEqual([
-					[compiled.sql, compiled.params, [{ id: 1, tags: ['original'] }]],
+					[
+						'observe',
+						compiled.sql,
+						compiled.params,
+						'source',
+						projected,
+						[{ id: 1, tags: ['original'] }],
+					],
+					[
+						'after',
+						compiled.sql,
+						compiled.params,
+						'source',
+						projected,
+						[{ id: 1, tags: ['original'] }],
+					],
 				]);
 				const parsed = () => parse.mock.calls.map(([message]) => message.text);
-				expect(parsed()[2]).not.toBe(parsed()[0]);
+				const guardedInput =
+					'array_cat: SQL NULL cells were bound as text; array_nulls must be on';
+				expect(parsed()[2]).toContain(guardedInput);
+				expect(frameCounts()).toStrictEqual([3, 2, 3, 2]);
+				expect(completed).toStrictEqual(['SELECT 1', 'SELECT 1']);
 				reads.length = 0;
-				parse.mockClear();
+				resetWire();
 				await expect(saved()).resolves.toStrictEqual([{ id: 1 }]);
 				expect(parsed()[0]).toContain('__dbsp_binding_cells');
 				expect(parsed()[1]).toContain('pg_catalog.pg_type');
-				expect(parsed()[2]).not.toBe(parsed()[0]);
+				expect(parsed()[2]).toContain(guardedInput);
+				expect(frameCounts()).toStrictEqual([5, 4, 5, 4]);
+				expect(completed).toStrictEqual([
+					'BEGIN',
+					'SELECT 1',
+					'SELECT 1',
+					'UPDATE 1',
+					'SELECT 1',
+					'COMMIT',
+				]);
 				expect(reads).toStrictEqual([
 					[
+						'observe',
 						parsed()[2],
 						[['fallback', null], 0],
+						'source',
+						projected,
+						[{ id: 1, tags: ['original'] }],
+					],
+					[
+						'after',
+						parsed()[2],
+						[['fallback', null], 0],
+						'source',
+						projected,
 						[{ id: 1, tags: ['original'] }],
 					],
 				]);
 				await pool.query('SET array_nulls TO off');
-				parse.mockClear();
+				resetWire();
 				await expect(saved()).rejects.toMatchObject({ code: '22P02' });
 				expect(errors.splice(0)).toStrictEqual([
-					[parsed()[2], '22P02', undefined],
+					[parsed()[2], '22P02', undefined, 'afterQuery'],
 				]);
+				await pool.query('SET array_nulls TO on');
 				parse.mockClear();
 				await expect(
 					db.nql`missing | select id, tags | bind saved
@@ -755,25 +977,19 @@ saved | select id`.all(),
 				);
 
 				parse.mockClear();
-				const originalBind = connection.bind.bind(connection);
-				const breakCatalog = vi
-					.spyOn(connection, 'bind')
-					.mockImplementationOnce((config, more) =>
-						originalBind(
-							{ ...config, values: ['unexpected catalog bind'] },
-							more,
-						),
-					);
-				try {
-					await expect(saved()).rejects.toMatchObject({ code: '08P01' });
-					expect(breakCatalog.mock.calls[0]?.[0]?.values).toStrictEqual([]);
-					expect(parsed()[1]).toContain('pg_catalog.pg_type');
-					expect(errors.splice(0)).toStrictEqual([
-						[parsed()[1], '08P01', undefined],
-					]);
-				} finally {
-					breakCatalog.mockRestore();
-				}
+				bind.mockClear();
+				bind.mockImplementationOnce((config, more) =>
+					originalBind(
+						{ ...config, values: ['unexpected catalog bind'] },
+						more,
+					),
+				);
+				await expect(saved()).rejects.toMatchObject({ code: '08P01' });
+				expect(bind.mock.calls[0]?.[0]?.values).toStrictEqual([]);
+				expect(parsed()[1]).toContain('pg_catalog.pg_type');
+				expect(errors.splice(0)).toStrictEqual([
+					[parsed()[1], '08P01', undefined, 'afterQuery'],
+				]);
 				parse.mockClear();
 				const rejectedTypeList = vi.fn((row: { fields: (string | null)[] }) => {
 					row.fields[0] = 'invalid array types';
@@ -783,14 +999,42 @@ saved | select id`.all(),
 					await expect(saved()).rejects.toThrow();
 					expect(rejectedTypeList).toHaveBeenCalledTimes(1);
 					expect(errors.splice(0)).toStrictEqual([
-						[parsed()[0], undefined, undefined],
+						[parsed()[0], undefined, undefined, 'afterQuery'],
 					]);
 					expect(parsed()).toHaveLength(2);
 				} finally {
 					connection.removeListener('dataRow', rejectedTypeList);
 				}
+				const invalidValue = new Error('parameter cannot be serialized');
+				const serialize = vi.fn(() => {
+					throw invalidValue;
+				});
+				resetWire();
+				await expect(
+					db.nql`source | where id = ${{ toPostgres: serialize }} | select id, tags | bind saved
+update audit set label = 'touched' where id = 1 | select id | bind written
+saved | select id`.all(),
+				).rejects.toBe(invalidValue);
+				expect(serialize).toHaveBeenCalledTimes(1);
+				expect(parsed()).toHaveLength(3);
+				expect(parsed()[2]).toContain(guardedInput);
+				expect(errors.splice(0)).toStrictEqual([
+					[parsed()[0], undefined, undefined, 'afterQuery'],
+				]);
+				await pool.query('SET array_nulls TO off');
+				resetWire();
+				await expect(ordinary.all()).rejects.toMatchObject({ code: '22P02' });
+				expect(frameCounts()).toStrictEqual([3, 2, 3, 2]);
+				expect(completed).toStrictEqual(['SELECT 1']);
+				expect(errors.splice(0)).toStrictEqual([
+					[compiled.sql, '22P02', undefined, 'afterQuery'],
+				]);
 			} finally {
+				connection.removeListener('commandComplete', onComplete);
 				parse.mockRestore();
+				bind.mockRestore();
+				describe.mockRestore();
+				execute.mockRestore();
 			}
 		} finally {
 			await pool.query(
@@ -806,6 +1050,7 @@ saved | select id`.all(),
 			max: 1,
 		});
 		const scope = 'array_binding_rewrite_rules';
+		let metadata: ReturnType<typeof observeMutationMetadata> | undefined;
 		try {
 			await pool.query(`CREATE SCHEMA ${scope};
 				CREATE TABLE ${scope}.source(id integer PRIMARY KEY, tags text[]);
@@ -840,14 +1085,18 @@ saved | select id`.all(),
 			});
 			const counted: unknown[] = [];
 			const failures: unknown[] = [];
+			const substitute = new Error('propagated rule rejection');
+			let replaceFailure = false;
 			const hooks = createHookManager()
 				.observeAfterMutation((context, rows) => {
 					if (context.table === 'source')
 						counted.push([context.operation, context.affectedRows, rows]);
 				})
 				.onError((context) => {
-					if (context.table === 'guarded')
+					if (context.table === 'guarded') {
 						failures.push((context.error as Error & { code?: string }).code);
+						if (replaceFailure) return substitute;
+					}
 				});
 			const adapter = createPgAdapter(pool, {
 				model: model.model,
@@ -858,11 +1107,15 @@ saved | select id`.all(),
 				hooks,
 				adapter,
 			}).withSchema(scope);
+			metadata = observeMutationMetadata((sql) =>
+				sql.startsWith(`DELETE FROM ${scope}.source`),
+			);
 			await expect(
 				db.nql`delete from source where id = 1 | select id, tags | bind saved
 insert into copied from saved | select id`.all(),
 			).resolves.toStrictEqual([{ id: 2 }]);
 			expect(counted).toStrictEqual([['delete', 1, [{ id: 2, tags: ['a'] }]]]);
+			expect(metadata.commands).toStrictEqual([['DELETE', 1]]);
 			expect(
 				(await pool.query(`SELECT id FROM ${scope}.source ORDER BY id`)).rows,
 			).toStrictEqual([{ id: 1 }, { id: 2 }]);
@@ -871,46 +1124,61 @@ insert into copied from saved | select id`.all(),
 insert into copied from saved | select id`.all(),
 			).resolves.toStrictEqual([]);
 			expect(counted.at(-1)).toStrictEqual(['delete', 0, []]);
-			const conflict = (insertId: number) => {
-				const compiled = adapter.compile({
-					mutation: {
-						type: 'upsert',
-						table: 'source',
-						values: [{ id: insertId }],
-						onConflict: { columns: ['id'] },
-						action: { type: 'doNothing' },
-						returning: ['id', 'tags'],
-					},
-				});
-				issueValue(compiled, NQL_BINDING_PRODUCER, {
+			expect(metadata.commands).toStrictEqual([
+				['DELETE', 1],
+				['DELETE', 0],
+			]);
+			const client = await pool.connect();
+			const sent = vi.spyOn(client, 'query');
+			client.release();
+			metadata.restore();
+			metadata = observeMutationMetadata(
+				(sql) => sql.includes('ON CONFLICT (id) DO NOTHING'),
+				{
 					name: 'saved',
 					schema: {
 						columns: ['id', 'tags'],
 						columnTypes: {
-							tags: { kind: 'column', type: 'text', originalDbType: 'text[]' },
+							tags: {
+								kind: 'column',
+								type: 'text',
+								originalDbType: 'text[]',
+							},
 						},
 					},
-				});
-				return adapter.executeWithMeta(compiled);
-			};
-			await expect(conflict(1)).resolves.toMatchObject({
-				command: 'INSERT',
-				rowCount: 0,
-				rows: [],
-			});
-			await expect(conflict(3)).resolves.toMatchObject({
-				command: 'INSERT',
-				rowCount: 1,
-				rows: [{ id: 3, tags: null }],
-			});
-			const ordinary = await pool.query(
-				`UPDATE ${scope}.guarded SET label = 'ordinary' WHERE id = 1 RETURNING id`,
+				},
 			);
-			expect([
-				ordinary.command,
-				ordinary.rowCount,
-				ordinary.rows,
-			]).toStrictEqual(['UPDATE', 1, [{ id: 1 }]]);
+			const conflict = (insertId: number) =>
+				db
+					.upsert('source')
+					.values({ id: insertId })
+					.onConflict(['id'])
+					.doNothing()
+					.returning(['id', 'tags'])
+					.execute();
+			try {
+				await expect(conflict(1)).resolves.toStrictEqual([]);
+				await expect(conflict(3)).resolves.toStrictEqual([
+					{ id: 3, tags: null },
+				]);
+				expect(metadata.commands).toStrictEqual([
+					['INSERT', 0],
+					['INSERT', 1],
+				]);
+				const wrapped = sent.mock.calls.flatMap(([query]) => {
+					const sql = submittedSql(query);
+					return sql?.includes('ON CONFLICT') ? [sql] : [];
+				});
+				expect(wrapped).toStrictEqual([
+					expect.stringMatching(/^WITH nql_binding_returned AS \(INSERT/),
+					expect.stringMatching(/^WITH nql_binding_returned AS \(INSERT/),
+				]);
+			} finally {
+				sent.mockRestore();
+			}
+			await expect(
+				db.nql`update guarded set label = 'ordinary' where id = 1 | select id`.all(),
+			).resolves.toStrictEqual([{ id: 1 }]);
 			expect(
 				(await pool.query(`SELECT id, label FROM ${scope}.audit ORDER BY id`))
 					.rows,
@@ -921,16 +1189,19 @@ insert into copied from saved | select id`.all(),
 			await pool.query(
 				`DELETE FROM ${scope}.audit WHERE id = 2; TRUNCATE ${scope}.copied`,
 			);
-			await expect(
+			const captured = () =>
 				db.nql`update audit set label = 'earlier' where id = 1 | select id | bind written
 update guarded set label = 'touched' where id = 1 | select id, tags | bind saved
-insert into copied from saved | select id`.all(),
-			).rejects.toMatchObject({
+insert into copied from saved | select id`.all();
+			await expect(captured()).rejects.toMatchObject({
 				code: '0A000',
 				message:
 					'DO ALSO rules are not supported for data-modifying statements in WITH',
 			});
 			expect(failures).toStrictEqual(['0A000']);
+			replaceFailure = true;
+			await expect(captured()).rejects.toBe(substitute);
+			expect(failures).toStrictEqual(['0A000', '0A000']);
 			expect(
 				(await pool.query(`SELECT id, label FROM ${scope}.audit ORDER BY id`))
 					.rows,
@@ -941,6 +1212,62 @@ insert into copied from saved | select id`.all(),
 			expect(
 				(await pool.query(`SELECT id FROM ${scope}.copied`)).rows,
 			).toStrictEqual([]);
+		} finally {
+			metadata?.restore();
+			await pool.query(`DROP SCHEMA IF EXISTS ${scope} CASCADE`);
+			await pool.end();
+		}
+	});
+
+	it('keeps the original parameterized source WITH inside a captured INSERT', async () => {
+		const pool = new Pool({
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+		});
+		const scope = 'array_binding_inner_with';
+		try {
+			await pool.query(`CREATE SCHEMA ${scope};
+				CREATE TABLE ${scope}.source(id integer PRIMARY KEY, tags text[]);
+				CREATE TABLE ${scope}.stage(id integer PRIMARY KEY, tags text[]);
+				CREATE TABLE ${scope}.copied(id integer PRIMARY KEY, tags text[]);
+				INSERT INTO ${scope}.source VALUES (1, '[1:1]={first}'), (2, '[0:0]={second}')`);
+			const id = { type: 'integer', primaryKey: true } as const;
+			const tags = { type: 'text', dbType: 'text[]' } as const;
+			const model = schema({
+				source: { id, tags },
+				stage: { id, tags },
+				copied: { id, tags },
+			});
+			const db = createOrm({
+				schema: model,
+				adapter: createPgAdapter(pool, {
+					model: model.model,
+					schemaName: scope,
+				}),
+			}).withSchema(scope);
+			const client = await pool.connect();
+			const sent = vi.spyOn(client, 'query');
+			client.release();
+			try {
+				await expect(
+					db.nql`source | where id = ${2} | select id, tags | bind chosen
+insert into stage from chosen | select id, tags | bind staged
+insert into copied from staged | select id`.all(),
+				).resolves.toStrictEqual([{ id: 2 }]);
+				const stage = statementCalls(sent.mock.calls).filter(
+					([text]) =>
+						typeof text === 'string' &&
+						text.includes(`INSERT INTO ${scope}.stage`),
+				);
+				expect(stage).toStrictEqual([
+					[expect.stringMatching(/^WITH nql_binding_returned AS \(WITH /), [2]],
+				]);
+				expect(
+					(await pool.query(`SELECT id, tags::text FROM ${scope}.copied`)).rows,
+				).toStrictEqual([{ id: 2, tags: '[0:0]={second}' }]);
+			} finally {
+				sent.mockRestore();
+			}
 		} finally {
 			await pool.query(`DROP SCHEMA IF EXISTS ${scope} CASCADE`);
 			await pool.end();
@@ -1100,6 +1427,13 @@ insert into copied from saved | select id`.all(),
 				await db.nql`update source set label = 'touched' where id = 1 | select id | bind saved
 saved | select id`.all();
 				expect(frameCounts()).toStrictEqual([2, 2, 2, 2, 0, 2]);
+				expect(parse.mock.calls.map(([message]) => message.text)).toStrictEqual(
+					[
+						`UPDATE ${scope}.source SET label = $1 WHERE source.id = $2 RETURNING source.id AS id`,
+						'WITH saved(id) AS (SELECT NULL::integer AS id WHERE false UNION ALL VALUES (CAST($1 AS integer))) SELECT saved.id FROM saved',
+					],
+				);
+				expect(parser).not.toHaveBeenCalled();
 				expect(
 					submitted.mock.calls.some(
 						([query]: readonly unknown[]) => query instanceof Query,
@@ -1142,6 +1476,7 @@ insert into copied from saved | select id`.all();
 				await db.nql`update source set label = 'unused' where id = 1 | select first_cell | bind unused
 source | select id`.all();
 				expect(frameCounts()).toStrictEqual([1, 1, 1, 1, 0, 3]);
+				expect(parser.mock.calls).toStrictEqual([['[0:0]={first}']]);
 				expect(
 					submitted.mock.calls.some(
 						([query]: readonly unknown[]) => query instanceof Query,
@@ -1266,6 +1601,9 @@ insert into copied from saved | select id`.all(),
 			).resolves.toStrictEqual([{ id: 2 }]);
 			expect(selected).toHaveBeenCalledTimes(1);
 			expect(parser).not.toHaveBeenCalled();
+			expect(
+				(await pool.query(`SELECT id, tags::text FROM ${scope}.copied`)).rows,
+			).toStrictEqual([{ id: 2, tags: null }]);
 		} finally {
 			await pool.query(`DROP SCHEMA IF EXISTS ${scope} CASCADE`);
 			await pool.end();
@@ -1409,6 +1747,64 @@ insert into copied from saved | select id`.all(),
 				command: 'UPDATE',
 				rowCount: 1,
 			});
+			const capturedBinding = issueValue(
+				{
+					...producer.schema,
+					rows: result.rows as readonly Readonly<Record<string, unknown>>[],
+				},
+				NQL_BINDING_PRODUCER,
+				producer,
+			);
+			const readBinding = adapter.compile({
+				query: { type: 'select', from: 'saved' },
+				bindings: new Map([['saved', { type: 'select', from: 'source' }]]),
+				runtimeBindings: new Map([[producer.name, capturedBinding]]),
+			});
+			await expect(adapter.execute(readBinding)).resolves.toStrictEqual([
+				{ tags: ['original', 'a'] },
+			]);
+			await client.query(
+				'ALTER TABLE nql_calculated_binding ADD COLUMN rank integer DEFAULT 1',
+			);
+			const sortedProjection = (width: number) => {
+				const columns = fullWidth.slice(0, width);
+				const projection = finalizeEnvelope(
+					fromOutputDescriptors({
+						sql: `SELECT tags, ${columns
+							.slice(1)
+							.map((name) => `1 AS ${name}`)
+							.join(', ')} FROM nql_calculated_binding ORDER BY rank`,
+						parameters: [],
+						columns,
+						ast: {
+							SelectStmt: {
+								targetList: columns.map((name, index) => ({
+									ResTarget: {
+										name,
+										val: parseExpression(index === 0 ? 'tags' : '1'),
+									},
+								})),
+								fromClause: [
+									{ RangeVar: { relname: 'nql_calculated_binding' } },
+								],
+								sortClause: [{ SortBy: { node: parseExpression('rank') } }],
+							},
+						},
+					}),
+					'read',
+				);
+				return issueValue(projection, NQL_BINDING_PRODUCER, producer);
+			};
+			const sorted = await adapter.executeWithMeta(sortedProjection(1662));
+			expect(sorted.rows[0]).toMatchObject({ tags: ['original'] });
+			expect(Object.keys(sorted.rows[0]!)).toHaveLength(1662);
+			sent.mockClear();
+			await expect(
+				adapter.executeWithMeta(sortedProjection(1663)),
+			).rejects.toThrow(
+				'Invalid NQL binding saved.tags: cannot read PostgreSQL array text from the producer projection',
+			);
+			expect(sent).not.toHaveBeenCalled();
 		} finally {
 			sent.mockRestore();
 			client.release();
@@ -1435,8 +1831,13 @@ insert into copied from saved | select id`.all(),
 					source: { id, label: 'text', first_cell: cell, second_cell: cell },
 					copied: { id, first_cell: cell, second_cell: cell },
 				});
+				const failures: unknown[] = [];
+				const hooks = createHookManager().onError((context) => {
+					failures.push([context.operation, context.phase, context.sql]);
+				});
 				const db = createOrm({
 					schema: model,
+					hooks,
 					adapter: createPgAdapter(pool, {
 						model: model.model,
 						schemaName: scope,
@@ -1445,6 +1846,7 @@ insert into copied from saved | select id`.all(),
 				const client = await pool.connect();
 				const connection = (client as PoolClient & { connection: Connection })
 					.connection;
+				const sent = vi.spyOn(client, 'query');
 				const modified = vi.fn();
 				const described = vi.fn();
 				const removeField = (row: {
@@ -1478,15 +1880,31 @@ insert into copied from saved | select id`.all(),
 				connection.prependListener('dataRow', removeCellProof);
 				client.release();
 				try {
-					await expect(
-						db.nql`update source set label = 'touched' where id = 1 | select id, first_cell, second_cell | bind saved
-insert into copied from saved | select id`.all(),
-					).rejects.toThrow(
+					const copy =
+						missing === 'field'
+							? db.nql`source | select id, first_cell, second_cell | bind saved
+update source set label = 'touched' where id = 1 | select id | bind touched
+insert into copied from saved | select id`
+							: db.nql`update source set label = 'touched' where id = 1 | select id, first_cell, second_cell | bind saved
+insert into copied from saved | select id`;
+					await expect(copy.all()).rejects.toThrow(
 						`Invalid NQL binding saved.${missing === 'field' ? 'first_cell' : 'second_cell'}: cannot read PostgreSQL array text from the producer projection`,
 					);
 					expect(modified).toHaveBeenCalledTimes(1);
 					expect(described).toHaveBeenCalledTimes(missing === 'field' ? 1 : 0);
+					if (missing === 'field') {
+						const executed = sent.mock.calls
+							.map(([statement]) => submittedSql(statement))
+							.find((sql) => sql?.includes('__dbsp_binding_cells'));
+						expect(executed).toBeDefined();
+						expect(failures[0]).toStrictEqual([
+							'select',
+							'afterQuery',
+							executed,
+						]);
+					}
 				} finally {
+					sent.mockRestore();
 					connection.removeListener('rowDescription', removeField);
 					connection.removeListener('dataRow', removeCellProof);
 				}
@@ -1531,16 +1949,32 @@ insert into copied from saved | select id`.all(),
 			const client = await pool.connect();
 			sent = vi.spyOn(client, 'query');
 			client.release();
-			await db.nql`update source set label='touched' where id > 0 | select id, tags | bind saved
+			const copy = (limit: number) =>
+				db.nql`update source set label='touched' where id <= ${limit} | select id, tags | bind saved
 insert into copied from saved | select id`.all();
-			const write = sent.mock.calls.find(([query]: readonly unknown[]) =>
-				submittedSql(query)?.includes(`INSERT INTO ${scope}.copied`),
-			);
-			const config = write?.[0] as
-				| { text: string; values: unknown[] }
-				| undefined;
-			expect(config?.values).toHaveLength(32000);
-			const values = config?.values ?? [];
+			const configFor = () =>
+				sent!.mock.calls.find(([query]: readonly unknown[]) =>
+					submittedSql(query)?.includes(`INSERT INTO ${scope}.copied`),
+				)?.[0] as { text: string; values: unknown[] };
+			const subplans = async (config: { text: string; values: unknown[] }) => {
+				const plan = await pool.query<{ 'QUERY PLAN': string }>(
+					`EXPLAIN (COSTS OFF) ${config.text}`,
+					config.values,
+				);
+				return plan.rows.flatMap(
+					(row) => row['QUERY PLAN'].match(/(?:InitPlan|SubPlan) \d+/g) ?? [],
+				).length;
+			};
+			await copy(2);
+			const twoRows = configFor();
+			expect(twoRows.values).toHaveLength(4);
+			const twoRowSubplans = await subplans(twoRows);
+			await pool.query(`TRUNCATE ${scope}.copied`);
+			sent.mockClear();
+			await copy(16000);
+			const config = configFor();
+			expect(config.values).toHaveLength(32000);
+			const { values } = config;
 			for (const id of [1, 2]) {
 				const cell = values.findIndex(
 					(value, index) => index % 2 === 0 && value === id,
@@ -1550,16 +1984,8 @@ insert into copied from saved | select id`.all();
 					'["WzA6MF09e2F9","AAAAAQAAA/EAAAAZAAAAAQAAAAAAAAAZAAAAAQAAAAAAAAABYQ==","UTF8"]',
 				);
 			}
-			expect(config?.text.match(/pg_catalog\.convert_from/g)).toHaveLength(1);
-			const plan = await pool.query<{ 'QUERY PLAN': string }>(
-				`EXPLAIN (COSTS OFF) ${config!.text}`,
-				config!.values,
-			);
-			expect(
-				plan.rows.flatMap(
-					(row) => row['QUERY PLAN'].match(/(?:InitPlan|SubPlan) \d+/g) ?? [],
-				),
-			).toStrictEqual(['SubPlan 1']);
+			expect(config.text.match(/pg_catalog\.convert_from/g)).toHaveLength(1);
+			expect(await subplans(config)).toBeLessThanOrEqual(twoRowSubplans);
 			expect(
 				(
 					await pool.query(`SELECT count(*)::integer AS rows,
@@ -1612,6 +2038,26 @@ insert into copied from saved | select id`.all();
 				).rows,
 			).toStrictEqual([{ id: 1, chars: '[0:0]={"a  "}', bits: '[0:0]={101}' }]);
 			await pool.query(`TRUNCATE ${scope}.copied; UPDATE ${scope}.source SET label='old';
+				CREATE DOMAIN ${scope}.text AS pg_catalog.text;
+				SET search_path TO ${scope}, pg_catalog`);
+			try {
+				expect(
+					(
+						await pool.query(
+							'SELECT pg_typeof(NULL::text[]) = pg_typeof(NULL::pg_catalog.text[]) AS built_in',
+						)
+					).rows,
+				).toStrictEqual([{ built_in: false }]);
+				await expect(copy(1)).rejects.toMatchObject({
+					code: '22P02',
+					message: expect.stringContaining(
+						'NQL binding saved.chars: PostgreSQL did not replay the returned native array',
+					),
+				});
+			} finally {
+				await pool.query('RESET search_path');
+			}
+			await pool.query(`TRUNCATE ${scope}.copied; UPDATE ${scope}.source SET label='old';
 				ALTER TABLE ${scope}.source ALTER COLUMN chars TYPE varchar[] USING chars::varchar[]`);
 			await expect(copy(1)).rejects.toMatchObject({
 				code: '22P02',
@@ -1622,10 +2068,22 @@ insert into copied from saved | select id`.all();
 			await pool.query(
 				`ALTER TABLE ${scope}.source ALTER COLUMN chars TYPE text USING chars::text`,
 			);
-			for (const key of [1, 2]) {
-				await expect(copy(key)).rejects.toThrow(
-					'Invalid NQL binding saved.chars: PostgreSQL returned a scalar where a native array was declared',
-				);
+			const client = await pool.connect();
+			const sent = vi.spyOn(client, 'query');
+			client.release();
+			try {
+				for (const key of [1, 2]) {
+					await expect(copy(key)).rejects.toThrow(
+						'Invalid NQL binding saved.chars: PostgreSQL returned a scalar where a native array was declared',
+					);
+				}
+				expect(
+					sent.mock.calls.some(([statement]) =>
+						submittedSql(statement)?.includes(`INSERT INTO ${scope}.copied`),
+					),
+				).toBe(false);
+			} finally {
+				sent.mockRestore();
 			}
 			expect(
 				(await pool.query(`SELECT id, label FROM ${scope}.source ORDER BY id`))
@@ -1752,8 +2210,8 @@ insert into copied from saved | select id`.all();
 					CREATE TABLE ${scope}.source(id integer PRIMARY KEY, label text,
 						${names.map((name) => `${name} text[]`).join(', ')});
 					CREATE TABLE ${scope}.copied(LIKE ${scope}.source);
-					INSERT INTO ${scope}.source(id, label, tags_0, ${last})
-					VALUES (1, 'old', '[0:0]={a}', '[-1:-1]={last}')`);
+					INSERT INTO ${scope}.source(id, label, tags_0, tags_301, tags_602, ${last})
+					VALUES (1, 'old', '[0:0]={a}', '[2:3]={mid,NULL}', '[-3:-3]={"NULL"}', '[-1:-1]={last}')`);
 				const cell = { type: 'text', dbType: 'text[]' } as const;
 				const columns = {
 					id: { type: 'integer', primaryKey: true },
@@ -1793,9 +2251,11 @@ insert into copied from saved | select id`.all();
 				}
 				expect(
 					(
-						await pool.query(`SELECT id, tags_0::text AS first, ${last}::text AS last,
+						await pool.query(`SELECT id, tags_0::text AS first, tags_301::text AS middle,
+							tags_602::text AS later, ${last}::text AS last,
 					${names
 						.slice(1, -1)
+						.filter((name) => name !== 'tags_301' && name !== 'tags_602')
 						.map((name) => `${name} IS NULL`)
 						.join(' AND ')} AS other_cells_null
 					FROM ${scope}.copied`)
@@ -1804,6 +2264,8 @@ insert into copied from saved | select id`.all();
 					{
 						id: 1,
 						first: '[0:0]={a}',
+						middle: '[2:3]={mid,NULL}',
+						later: '[-3:-3]={"NULL"}',
 						last: '[-1:-1]={last}',
 						other_cells_null: true,
 					},
@@ -2014,12 +2476,13 @@ insert into copied from saved | select id, tags`;
 			const proof =
 				"CAST(pg_catalog.jsonb_extract_path_text(nql_binding_replayed.cell_proofs, 'cell_1') AS pg_catalog.jsonb)";
 			const cell = 'nql_binding_replayed.cell_1';
+			const producerText = `pg_catalog.jsonb_extract_path_text(${proof}, '0')`;
 			const producerEncoding = `pg_catalog.jsonb_extract_path_text(${proof}, '2')`;
 			const binary = `pg_catalog.decode(pg_catalog.jsonb_extract_path_text(${proof}, '1'), 'base64')`;
-			const textBytes = `pg_catalog.decode(pg_catalog.jsonb_extract_path_text(${proof}, '0'), 'base64')`;
+			const textBytes = `pg_catalog.decode(${producerText}, 'base64')`;
 			const reboundSql = [
 				'WITH __dbsp_write_source_1(id, tags) AS (SELECT NULL::integer AS id, NULL::text[] AS tags WHERE false UNION ALL',
-				`SELECT nql_binding_replayed.cell_0, CASE WHEN pg_catalog.current_setting('client_encoding') OPERATOR(pg_catalog.=) ${producerEncoding} THEN`,
+				`SELECT nql_binding_replayed.cell_0, CASE WHEN ${producerText} IS NULL AND ${cell} IS NULL OR pg_catalog.current_setting('client_encoding') OPERATOR(pg_catalog.=) ${producerEncoding} THEN`,
 				`CASE WHEN CAST(pg_catalog.pg_typeof(${cell}) AS pg_catalog.oid) OPERATOR(pg_catalog.=) '1009'::pg_catalog.oid`,
 				`AND pg_catalog.record_send(ROW(${cell})) OPERATOR(pg_catalog.=) ${binary} THEN ${cell}`,
 				`WHEN CAST(pg_catalog.concat('NQL binding saved.tags: PostgreSQL did not replay the returned native array; array_nulls=', pg_catalog.current_setting('array_nulls'), '; bytes=', pg_catalog.octet_length(${textBytes})) AS pg_catalog.int4) OPERATOR(pg_catalog.=) 0 THEN ${cell} END`,

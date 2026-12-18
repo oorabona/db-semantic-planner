@@ -138,6 +138,7 @@ export function describeArrayInput<T extends QueryResultRow>(
 	let typeList: string | null | undefined;
 	let localFailure: Error | undefined;
 	let lookupSubmitted = false;
+	let submittingFinal = false;
 	let receive: (message: { readonly dataTypeIDs: number[] }) => void;
 	const targeted = check.sites.some((site) => 'assignment' in site);
 
@@ -239,6 +240,7 @@ export function describeArrayInput<T extends QueryResultRow>(
 			// Query reads this for Parse. Its Result keeps the original row parsers.
 			query.types = parameterTypes;
 			recordSql?.(resolved.sql);
+			submittingFinal = recordSql !== undefined;
 			const refusal = submit(connection) as Error | undefined;
 			if (refusal) throw refusal;
 		} catch (cause) {
@@ -246,10 +248,13 @@ export function describeArrayInput<T extends QueryResultRow>(
 			localFailure = cause instanceof Error ? cause : new Error(String(cause));
 			connection.sync();
 		} finally {
+			submittingFinal = false;
 			resumePipeline?.();
 		}
 	};
 	query.handleError = (failure, connection) => {
+		// A local Bind serialization failure can call this handler inside submit.
+		if (submittingFinal) recordSql?.(originalSql);
 		if (discovering) {
 			if (parameterTypes !== undefined && lookupSubmitted)
 				recordSql?.(targeted ? candidateInputTypes : nativeArrayTypes);

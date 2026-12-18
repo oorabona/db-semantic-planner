@@ -363,6 +363,16 @@ function equal(left: Node, right: Node): Node {
 	return binaryExpr(['pg_catalog', '='], left, right);
 }
 
+function arrayCatalogType(oid: Node): Node {
+	return funcCall(
+		['pg_catalog', 'jsonb_extract_path'],
+		[
+			sqlColumnRef(catalogEntries, arrayCatalog),
+			typeCast(oid, 'pg_catalog.text'),
+		],
+	);
+}
+
 /** Read one catalog for all array cells in this producer's statement. */
 export function nqlArrayTypeCatalog(): Node {
 	const catalog = queryLocal('pg_catalog');
@@ -377,6 +387,7 @@ export function nqlArrayTypeCatalog(): Node {
 	const sender = queryLocal('typsend');
 	const typeSchema = queryLocal('type_schema');
 	const typeName = queryLocal('type_name');
+	const typeNamespaceOid = queryLocal('type_namespace_oid');
 	const zeroOid = typeCast(integerNode(0), 'pg_catalog.oid');
 	const elementColumns = [
 		sqlResTarget(sqlColumnRef(oid, element)),
@@ -395,6 +406,7 @@ export function nqlArrayTypeCatalog(): Node {
 					typeSchema,
 				),
 				sqlResTarget(sqlColumnRef(queryLocal('typname'), type), typeName),
+				sqlResTarget(sqlColumnRef(oid, namespace), typeNamespaceOid),
 			],
 			from: [
 				sqlRangeVar(typeTable, type, catalog),
@@ -422,6 +434,7 @@ export function nqlArrayTypeCatalog(): Node {
 				sqlResTarget(sqlColumnRef(arrayOid, chain)),
 				sqlResTarget(sqlColumnRef(typeSchema, chain)),
 				sqlResTarget(sqlColumnRef(typeName, chain)),
+				sqlResTarget(sqlColumnRef(typeNamespaceOid, chain)),
 			],
 			from: [sqlRangeVar(typeTable, element, catalog), sqlRangeVar(chain)],
 			where: equal(sqlColumnRef(oid, element), sqlColumnRef(base, chain)),
@@ -449,6 +462,7 @@ export function nqlArrayTypeCatalog(): Node {
 							),
 							sqlColumnRef(typeSchema, chain),
 							sqlColumnRef(typeName, chain),
+							sqlColumnRef(typeNamespaceOid, chain),
 						),
 					],
 				),
@@ -476,13 +490,16 @@ export function encodeReturnedArrayEvidence(
 	admittedTypes?: { readonly declared: string; readonly replay: string },
 ): Node {
 	const cellType = typeOid(cell);
-	const catalogType = funcCall(
-		['pg_catalog', 'jsonb_extract_path'],
-		[
-			sqlColumnRef(catalogEntries, arrayCatalog),
-			typeCast(cellType, 'pg_catalog.text'),
-		],
+	const catalogType = arrayCatalogType(cellType);
+	const catalogNamespace = typeCast(
+		typeCast(stringConstNode('pg_catalog'), 'pg_catalog.regnamespace'),
+		'pg_catalog.oid',
 	);
+	const isBuiltIn = (type: Node) =>
+		equal(
+			typeCast(arrayEvidencePath(type, 4), 'pg_catalog.oid'),
+			catalogNamespace,
+		);
 	const widening: Node =
 		admittedTypes === undefined
 			? nullConstNode()
@@ -497,6 +514,14 @@ export function encodeReturnedArrayEvidence(
 												typeCast(nullConstNode(), admittedTypes.declared),
 											),
 											cellType,
+										),
+										isBuiltIn(catalogType),
+										isBuiltIn(
+											arrayCatalogType(
+												typeOid(
+													typeCast(nullConstNode(), admittedTypes.replay),
+												),
+											),
 										),
 										binaryExpr(
 											['pg_catalog', '<>'],
@@ -569,6 +594,7 @@ export function verifyReturnedArray(
 	},
 	label: string,
 ): Node {
+	const producerText = arrayEvidencePath(proof, 0);
 	const originalBytes = funcCall(
 		['pg_catalog', 'decode'],
 		[
@@ -604,13 +630,7 @@ export function verifyReturnedArray(
 					[
 						funcCall(
 							['pg_catalog', 'decode'],
-							[
-								funcCall(
-									['pg_catalog', 'jsonb_extract_path_text'],
-									[proof, stringConstNode('0')],
-								),
-								stringConstNode('base64'),
-							],
+							[producerText, stringConstNode('base64')],
 						),
 					],
 				),
@@ -675,10 +695,16 @@ export function verifyReturnedArray(
 			args: [
 				{
 					CaseWhen: {
-						expr: binaryExpr(
-							['pg_catalog', '='],
-							clientEncoding(),
-							producerEncoding,
+						expr: orExpr(
+							andExpr(
+								{ NullTest: { arg: producerText, nulltesttype: 'IS_NULL' } },
+								{ NullTest: { arg: replayed, nulltesttype: 'IS_NULL' } },
+							),
+							binaryExpr(
+								['pg_catalog', '='],
+								clientEncoding(),
+								producerEncoding,
+							),
 						),
 						result: replayCheck,
 					},
