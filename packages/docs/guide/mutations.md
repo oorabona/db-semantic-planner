@@ -334,9 +334,10 @@ carrier checks.
 For an ordinary PostgreSQL JSON assignment, `values()`, `set()` and
 `doUpdate()` refuse `Set`, `Map`, `WeakSet` and `WeakMap` values when the
 compiler can inspect them without triggering a Proxy trap and finds no
-serializer. The check uses the JSON column definition below and covers
-the value inside an explicit `param()`, including collections from another
-JavaScript realm. Ordinary documents, class instances with enumerable own
+serializer. The check covers native JSON columns, columns declared with logical
+type `json` or `jsonb` over a custom domain, and values inside an explicit
+`param()`, including collections from another JavaScript realm. It also checks
+direct batch assignments to JSON domains. Ordinary documents, class instances with enumerable own
 fields, and values with `toJSON` or `toPostgres` keep their usual encoding.
 Pass `[...value]` for a `Set`, `Object.fromEntries(value)` or `[...value]`
 for a `Map`, and the original JSON data for a weak collection. The compiler
@@ -356,10 +357,18 @@ refuse `undefined` and non-finite numbers at the top level and inside nested arr
 stores its normal form), so a serialiser of your own keeps working. A builder array that JSON cannot serialise (a
 `BigInt` element, a cycle) is refused by name before any SQL runs.
 
-A column of another logical type keeps taking a JavaScript array as a PostgreSQL array (`integer[]`, `jsonb[]`), and
-so does a declared array type. A column whose logical type is `json`/`jsonb` but whose declared type is something
-else (a domain, a type in another schema) refuses an array, since the model does not say whether that type stores
-JSON: pass JSON text. An array inside an expression (`cast(param([1]), 'int4[]')`) is bound as the expression says.
+A direct assignment to a column declared with a custom scalar type uses the parameter type PostgreSQL
+resolves for that execution. A domain over `json` or `jsonb` accepts a JavaScript array with the same JSON
+encoding as a native JSON column. A domain over a PostgreSQL array uses native binding and rejects an evaluated
+assignment when `array_nulls=off` changes a SQL NULL cell into text. A declared PostgreSQL array, including an
+array of domains, keeps its native binding. The adapter rejects a candidate JavaScript array with a `toPostgres`
+serializer because the driver would ignore it. An array inside an expression such as `cast(param([1]), 'int4[]')`
+uses the expression's binding rules.
+
+For direct custom-type array assignments, `.dump()` indicates that the adapter resolves the type when
+executing the compiled mutation. The catalog lookup stays on the execution connection. If you run only
+the exported SQL, pass explicit JSON text for a JSON domain array. Use explicit JSON text for these arrays
+in `batchSet()` row cells and `returning({ matchInput: true })` as well.
 
 ### Large batches
 

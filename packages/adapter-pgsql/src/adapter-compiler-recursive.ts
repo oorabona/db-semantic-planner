@@ -69,8 +69,13 @@ import { createCompilerState } from './handlers/index.js';
 import {
 	isCatalogJsonTypeName,
 	serialiseJsonArray,
+	validateJsonCollection,
 } from './json-array-cells.js';
-import { createParamRef, createTypeCastParamRef } from './param-ref.js';
+import {
+	type AssignmentInputs,
+	createParamRef,
+	createTypeCastParamRef,
+} from './param-ref.js';
 import {
 	assertNqlProjectionNames,
 	finalizeEnvelope,
@@ -710,6 +715,10 @@ export function compileCteQueryEnvelope<T = unknown>(
 	 * query (with none) before it is compiled.
 	 */
 	checkPlan?: CtePlanCheck,
+	assignmentSource?: {
+		readonly name: string;
+		readonly inputs: AssignmentInputs;
+	},
 ): ProjectionEnvelope<T> {
 	// schemaName precedence (options > adapter ctor) is resolved in PgAdapter.buildCompileDeps; deps.schemaName is authoritative here
 	const state = createCompilerState();
@@ -825,7 +834,13 @@ export function compileCteQueryEnvelope<T = unknown>(
 			// Unnest-backed CTE: its counter starts after the earlier CTEs' parameters
 			const beforeUnnestParamCount = state.parameters.length;
 			state.paramIndex = allCteParams.length;
-			const { node, declaredOutputs } = buildUnnestCte(cte, state);
+			const { node, declaredOutputs } = buildUnnestCte(
+				cte,
+				state,
+				assignmentSource?.name === cte.name
+					? assignmentSource.inputs
+					: undefined,
+			);
 			const cteParams = state.parameters.slice(beforeUnnestParamCount);
 			allCteParams.push(...cteParams);
 			cteNodes.push(node);
@@ -954,6 +969,7 @@ export function compileCteQueryEnvelope<T = unknown>(
 function buildUnnestCte(
 	cte: UnnestCteIntent,
 	state: ReturnType<typeof createCompilerState>,
+	assignments?: AssignmentInputs,
 ): { node: Node; declaredOutputs: OutputDescriptor[] } {
 	const columns = Object.keys(cte.columns);
 	if (columns.length === 0)
@@ -979,24 +995,38 @@ function buildUnnestCte(
 				`${operation}: column '${col}' uses a non-comma array delimiter. Use a typed SQL source with individual cells.`,
 			);
 		const json = isCatalogJsonTypeName(pgBaseType);
+		const assignment = assignments?.get(col);
 		if (!json && colArray.some(Array.isArray))
 			throw new Error(
 				`${operation}: column '${col}' has an array cell. Use a JSON declaration for JSON cells or a typed SQL source for native array cells.`,
 			);
-		const values = json
-			? Array.from({ length: colArray.length }, (_, index) => {
-					const cell = colArray[index];
-					return Array.isArray(cell)
-						? serialiseJsonArray(cell, col, 'fromUnnest')
-						: cell;
-				})
-			: colArray;
+		const values =
+			json || assignment !== undefined
+				? Array.from({ length: colArray.length }, (_, index) => {
+						const cell = colArray[index];
+						if (assignment !== undefined)
+							validateJsonCollection(
+								cell,
+								assignment.column,
+								assignment.operation,
+							);
+						return json && Array.isArray(cell)
+							? serialiseJsonArray(cell, col, 'fromUnnest')
+							: cell;
+					})
+				: colArray;
 		state.parameters.push(values);
 		state.paramIndex++;
 		nativeArrays.push(values);
 		return {
 			name: col,
-			array: createTypeCastParamRef(state.paramIndex, pgBaseType, true),
+			array: createTypeCastParamRef(
+				state.paramIndex,
+				pgBaseType,
+				true,
+				undefined,
+				assignment,
+			),
 			declaredType: pgBaseType,
 		};
 	});

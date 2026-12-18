@@ -117,8 +117,8 @@ import {
 	isCatalogJsonTypeName,
 	type JsonArrayDisposition,
 	jsonArrayDisposition,
-	refuseJsonArray,
 	serialiseJsonArray,
+	validateJsonCollection,
 } from './json-array-cells.js';
 import { hasCatalogArrayTypeName } from './mutations/catalog-array-type-names.js';
 import { wrapWithDuplicateMatchCheck } from './mutations/duplicate-match-check.js';
@@ -156,6 +156,7 @@ import {
 	isCompiledMutationValue,
 } from './mutations/mutation-compiler.js';
 import { CAPTURED_PARAM, unwrapIssuedParamIntent } from './param-intent.js';
+import type { AssignmentInput, AssignmentInputs } from './param-ref.js';
 import {
 	finalizeEnvelope,
 	fromAstProjection,
@@ -720,11 +721,21 @@ function getColumnTypes(
 				targetSchema === undefined &&
 				columnIR.originalDbTypeSchema === undefined &&
 				splitQualifiedIdentifier(splitDbType(renderedType).base) === null;
+			const describeAssignment = jsonArrayDisposition(columnIR) === 'describe';
 			result[physicalName] = {
 				logicalTable: tableName,
 				logicalColumn: col,
 				physicalName,
 				databaseType: castTarget,
+				...(describeAssignment && {
+					assignmentInput: {
+						column: col,
+						operation,
+						...((columnIR.type === 'json' || columnIR.type === 'jsonb') && {
+							json: true,
+						}),
+					},
+				}),
 				...(unprovenArrayType && { arrayValueTypeProven: false }),
 				...(authored !== undefined &&
 					targetSchema !== undefined &&
@@ -755,45 +766,8 @@ type MutationValuePosition = 'SET' | 'DO UPDATE SET' | 'VALUES';
 type JsonAssignmentWriter = (
 	column: string,
 	value: unknown,
+	domainOnly?: boolean,
 ) => string | undefined;
-
-const collectionProbeKey = {};
-const weakCollectionConversion =
-	'Pass the original data as a plain JSON value.';
-const jsonCollectionBrands = [
-	{
-		name: 'Set',
-		has: Set.prototype.has,
-		conversion: 'Pass [...value] as JSON data.',
-	},
-	{
-		name: 'Map',
-		has: Map.prototype.has,
-		conversion: 'Pass Object.fromEntries(value) or [...value] as JSON data.',
-	},
-	{
-		name: 'WeakSet',
-		has: WeakSet.prototype.has,
-		conversion: weakCollectionConversion,
-	},
-	{
-		name: 'WeakMap',
-		has: WeakMap.prototype.has,
-		conversion: weakCollectionConversion,
-	},
-] as const;
-
-function jsonCollectionBrand(value: object) {
-	for (const brand of jsonCollectionBrands) {
-		try {
-			// The intrinsic throws when the receiver lacks its collection slot.
-			brand.has.call(value, collectionProbeKey);
-		} catch {
-			continue;
-		}
-		return brand;
-	}
-}
 
 function jsonAssignmentWriter(
 	deps: AdapterCompilerDeps,
@@ -805,7 +779,7 @@ function jsonAssignmentWriter(
 	);
 	const dispositions = new Map<string, JsonArrayDisposition>();
 	const objects = new Map<object, string>();
-	const write: JsonAssignmentWriter = (column, value) => {
+	const write: JsonAssignmentWriter = (column, value, domainOnly) => {
 		// A bare array is the value itself, whatever own properties it has;
 		// only a non-array is unwrapped as a param() intent.
 		const payload = Array.isArray(value)
@@ -813,24 +787,21 @@ function jsonAssignmentWriter(
 			: unwrapIssuedParamIntent(value);
 		if (payload === null || typeof payload !== 'object') return undefined;
 		const columnIR = columns.get(column);
-		if (columnIR === undefined) return undefined;
+		if (columnIR?.type !== 'json' && columnIR?.type !== 'jsonb')
+			return undefined;
 		let disposition = dispositions.get(column);
 		if (disposition === undefined) {
 			disposition = jsonArrayDisposition(columnIR);
 			dispositions.set(column, disposition);
 		}
-		if (disposition.kind === 'keep') return undefined;
+		if (disposition === 'keep' || (domainOnly && disposition !== 'describe'))
+			return undefined;
 		if (Array.isArray(payload)) {
-			if (disposition.kind === 'refuse')
-				return refuseJsonArray(column, disposition.declared, operation);
-			return serialiseJsonArray(payload, column, operation);
+			return disposition === 'serialise'
+				? serialiseJsonArray(payload, column, operation)
+				: undefined;
 		}
-		if (
-			disposition.kind === 'serialise' &&
-			canDetectProxy &&
-			!objects.has(payload)
-		)
-			objects.set(payload, column);
+		if (!objects.has(payload)) objects.set(payload, column);
 		return undefined;
 	};
 	return {
@@ -839,27 +810,8 @@ function jsonAssignmentWriter(
 			// Capturing a later cell can change the serializer on an earlier object.
 			// Inspect the captured references after compiling the statement, without
 			// rereading cells or calling the serializers the driver will use.
-			for (const [payload, column] of objects) {
-				const brand = jsonCollectionBrand(payload);
-				if (
-					brand === undefined ||
-					!isOrdinaryMatchObject(payload, false) ||
-					['toJSON', 'toPostgres'].some((key) => {
-						const descriptor = findValueDescriptor(payload, key);
-						return (
-							descriptor !== undefined &&
-							(Object.hasOwn(descriptor, 'value')
-								? typeof descriptor.value === 'function'
-								: typeof descriptor.get === 'function')
-						);
-					})
-				)
-					continue;
-				throw new InvalidOperationError(
-					operation,
-					`column '${column}' requires JSON data. ${brand.name} has no JSON representation. ${brand.conversion}`,
-				);
-			}
+			for (const [payload, column] of objects)
+				validateJsonCollection(payload, column, operation);
 		},
 	};
 }
@@ -1780,7 +1732,13 @@ export function compileUpdate(
 	const state = createCompilerState();
 
 	const setColumns = Object.keys(intent.set ?? {});
-	const columnTypes = getColumnTypes(intent.table, setColumns, deps);
+	const columnTypes = getColumnTypes(
+		intent.table,
+		setColumns,
+		deps,
+		undefined,
+		'update',
+	);
 	const whereCompiler = resolvedMutationWhere(intent.where, intent.table, deps);
 
 	const prepare = mutationValuePreparer(deps, intent.table, 'update');
@@ -1909,6 +1867,8 @@ export function compileBatchUpdate(
 		allColumns.map((col, columnIndex) => {
 			if (!rowKeys[index]?.has(col)) return null;
 			const read = readMutationCell(row, col, 'update', false);
+			if (!Array.isArray(read) && !matchColumnSet.has(col))
+				prepare.writeJsonAssignment(col, read, true);
 			const cell =
 				Array.isArray(read) && !matchColumnSet.has(col)
 					? (prepare.writeJsonAssignment(col, read) ?? read)
@@ -2533,12 +2493,38 @@ export type PreparedBatchSelect = {
 	readonly rows: number;
 	/** The inserted columns, in the order the body's SELECT lists them. */
 	readonly columns: readonly string[];
+	readonly assignments?: AssignmentInputs;
 	/** The compiled `WITH … SELECT` of a CTE source and its parameters (#1212). */
 	readonly cteSource?: {
 		readonly ast: Node;
 		readonly parameters: readonly unknown[];
 	};
 };
+
+function transposedJsonAssignments(
+	deps: AdapterCompilerDeps,
+	table: string,
+	columns: readonly string[],
+	operation: 'insert' | 'upsert',
+): AssignmentInputs | undefined {
+	let assignments: Map<string, AssignmentInput> | undefined;
+	for (const column of deps.model.getTable(table)?.columns ?? []) {
+		if (
+			columns.includes(column.name) &&
+			(column.type === 'json' || column.type === 'jsonb') &&
+			jsonArrayDisposition(column) === 'describe'
+		) {
+			assignments ??= new Map();
+			assignments.set(column.name, {
+				column: column.name,
+				operation,
+				json: true,
+				transposed: true,
+			});
+		}
+	}
+	return assignments;
+}
 
 /** Read properties a batch read may carry besides its root and projection. */
 const BATCH_SELECT_PROPERTIES = new Set([
@@ -3447,6 +3433,12 @@ export function prepareBatchSelect(
 		throw fail(
 			`Batch size ${rows} exceeds maxBatchSize ${options.maxBatchSize}`,
 		);
+	const assignments = transposedJsonAssignments(
+		deps,
+		intent.table,
+		insertedColumns,
+		operation,
+	);
 	bv.columns.forEach((column, index) => {
 		const declared = bv.types[index] as string;
 		const delimiter = nonCommaDelimiterType(declared);
@@ -3459,6 +3451,8 @@ export function prepareBatchSelect(
 		);
 		const bytea = canonicalDbTypeParts(declared).base === 'bytea';
 		for (const cell of bv.data[index] as readonly unknown[]) {
+			if (assignments?.has(column))
+				validateJsonCollection(cell, column, operation);
 			if (isExpressionLeaf(cell))
 				throw fail(
 					`the batch column '${column}' holds a cell an array cannot carry; use values() for it`,
@@ -3495,7 +3489,12 @@ export function prepareBatchSelect(
 				);
 		}
 	});
-	return { report, rows, columns: insertedColumns };
+	return {
+		report,
+		rows,
+		columns: insertedColumns,
+		...(assignments && { assignments }),
+	};
 }
 
 /**
@@ -3580,7 +3579,13 @@ function prepareCteSelect(
 		if (seen.has(column)) throw fail(`${label} columns name '${column}' twice`);
 		seen.add(column);
 	}
-	checkRead(intent.select);
+	const readSource = checkRead(intent.select).from;
+	const assignments = transposedJsonAssignments(
+		deps,
+		intent.table,
+		columns,
+		operation,
+	);
 	let planned = false;
 	const compiled = compileCteQueryEnvelope(
 		{ kind: 'cteQuery', ctes, query: intent.select },
@@ -3600,6 +3605,9 @@ function prepareCteSelect(
 			checkRead(read);
 			planned = true;
 		},
+		assignments === undefined
+			? undefined
+			: { name: readSource, inputs: assignments },
 	);
 	if (!planned) throw fail(`${label} read was not planned`);
 	const ast = requireStatementAst(compiled, `the read of ${label}`);
@@ -3689,6 +3697,8 @@ function compileSelectMutation(
 			withIssuedReadDeps(intent.select, deps),
 			undefined,
 			() => batchMutationLabel(`${operation} into`, dbTable, ctx.schema),
+			undefined,
+			prepared.assignments,
 		);
 	const selectAst =
 		prepared.cteSource?.ast ??

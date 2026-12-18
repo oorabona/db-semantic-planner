@@ -1,11 +1,20 @@
 import { isDate, isProxy } from 'node:util/types';
-import { isNqlBindingRef } from '@dbsp/types/internal';
+import { InvalidOperationError } from '@dbsp/core';
+import {
+	CAPTURED_ARRAY_SOURCE,
+	inheritValueMarks,
+	isNqlBindingRef,
+	issuedValueMark,
+	issueValue,
+} from '@dbsp/types/internal';
+import type { AssignmentInput } from './param-ref.js';
 
 let guardedArrays = new WeakMap<unknown[], unknown[][]>();
 const capturedJsonWrappers = new WeakSet<object>();
 const jsonWrapperSources = new WeakMap<object, object>();
 const pendingSnapshots = new WeakMap<readonly unknown[], readonly unknown[]>();
 const compiledSnapshots = new WeakMap<object, readonly unknown[]>();
+const assignmentArrays = new WeakSet<object>();
 const objectTag = (value: object): string =>
 	Object.prototype.toString.call(value);
 const canDetectProxy = Function.prototype.toString
@@ -78,7 +87,7 @@ function publishedShape(
 				descriptor.value = publishedShape(descriptor.value, seen);
 			Object.defineProperty(copy, key, descriptor);
 		}
-		return copy;
+		return inheritValueMarks(value, copy);
 	}
 	const prototype = Object.getPrototypeOf(value);
 	if (prototype !== null && isProxy(prototype)) return value;
@@ -102,6 +111,7 @@ function publishedCopy(
 	if (value === null || typeof value !== 'object') return value;
 	const prior = seen.get(value);
 	if (prior !== undefined) return prior;
+	if (assignmentArrays.has(value)) return publishedShape(value, seen);
 	if (capturedJsonWrappers.has(value)) {
 		const copy = publishedShape(jsonWrapperSources.get(value), seen);
 		seen.set(value, copy);
@@ -158,6 +168,48 @@ export function captureNativeArrayParameter(value: unknown[]): unknown[] {
 	) as unknown[];
 }
 
+/** Preserve one observation that can be used as a native array or a JSON document. */
+export function captureAssignmentArrayParameter(
+	value: unknown[],
+	assignment: AssignmentInput,
+): unknown[] {
+	const observed = new WeakMap<object, unknown>();
+	function snapshot(array: unknown[]): unknown[] {
+		const previous = observed.get(array);
+		if (previous !== undefined) return previous as unknown[];
+		const original = issuedValueMark(array, CAPTURED_ARRAY_SOURCE);
+		const source = Array.isArray(original) ? original : array;
+		if (
+			hasCustomPostgresSerializer(array) ||
+			hasCustomPostgresSerializer(source)
+		)
+			throw new InvalidOperationError(
+				assignment.operation,
+				`column '${assignment.column}': PostgreSQL array binds ignore toPostgres on JavaScript arrays; pass the intended value explicitly`,
+			);
+		const copy = new Array<unknown>(array.length);
+		observed.set(array, copy);
+		for (let index = 0; index < copy.length; index++) {
+			if (!(index in array)) continue;
+			const cell = array[index];
+			copy[index] = Array.isArray(cell)
+				? snapshot(cell)
+				: cell !== null &&
+						typeof cell === 'object' &&
+						(isDate(cell) ||
+							ArrayBuffer.isView(cell) ||
+							cell instanceof ArrayBuffer)
+					? captureParameter(cell, observed)
+					: publishedShape(cell, observed);
+		}
+		if (hasCustomSerializer(source, 'toJSON'))
+			issueValue(copy, CAPTURED_ARRAY_SOURCE, source);
+		assignmentArrays.add(copy);
+		return copy;
+	}
+	return snapshot(value);
+}
+
 /** Capture one parameter without changing node-postgres custom conversion. */
 export function captureParameter(
 	value: unknown,
@@ -167,6 +219,7 @@ export function captureParameter(
 	nativeArrays = false,
 ): unknown {
 	if (value === null || typeof value !== 'object') return value;
+	if (assignmentArrays.has(value)) return value;
 	if (isNqlBindingRef(value)) return value;
 	if (
 		!(nativeArrays && Array.isArray(value)) &&

@@ -68,7 +68,7 @@ import {
 	isCatalogJsonTypeName,
 	serialiseJsonArray,
 } from './json-array-cells.js';
-import { createTypeCastParamRef } from './param-ref.js';
+import { type AssignmentInputs, createTypeCastParamRef } from './param-ref.js';
 import {
 	finalizeEnvelope,
 	fromAstProjection,
@@ -293,6 +293,7 @@ function buildBatchValuesRangeFn(
 	startParamIndex: number,
 	aliasOverride?: string,
 	describeBatch = () => `batch ${aliasOverride ?? bv.alias}`,
+	assignments?: AssignmentInputs,
 ): BatchValuesRangeFnResult {
 	const params: unknown[][] = [];
 	let paramIdx = startParamIndex - 1;
@@ -317,7 +318,13 @@ function buildBatchValuesRangeFn(
 				: colArray,
 		);
 		paramIdx++;
-		return createTypeCastParamRef(paramIdx, pgBaseType, true);
+		return createTypeCastParamRef(
+			paramIdx,
+			pgBaseType,
+			true,
+			undefined,
+			assignments?.get(col),
+		);
 	});
 
 	const rangeFunction = unnestRange(
@@ -1067,6 +1074,7 @@ function buildSimplifiedPlanReport(
 	allDecisions: PlanDecision[],
 	schemaName: string | undefined,
 	describeBatch?: () => string,
+	assignments?: AssignmentInputs,
 ): SimplifiedPlanReport {
 	// BatchValues FROM source: the FROM clause is the batch subquery range.
 	// Build the range and record params separately so compiler.ts can
@@ -1079,6 +1087,7 @@ function buildSimplifiedPlanReport(
 					1,
 					undefined,
 					describeBatch,
+					assignments,
 				);
 				return {
 					batchValuesFromNode: rangeFunction,
@@ -1122,6 +1131,7 @@ export function compileSelectEnvelope<T = unknown>(
 	nested?: NestedSelectScope,
 	describeBatch?: () => string,
 	cursorRead?: CursorRead,
+	assignments?: AssignmentInputs,
 ): ProjectionEnvelope<T> {
 	// Every route (direct compile, an NQL bundle's plan, internal callers)
 	// compiles only a report this loaded copy planned, and only from its intent.
@@ -1390,6 +1400,7 @@ export function compileSelectEnvelope<T = unknown>(
 			allDecisions,
 			schemaName,
 			describeBatch,
+			assignments,
 		);
 		simplifiedPlan = {
 			...simplifiedPlan,

@@ -281,6 +281,17 @@ export function guardDescribedArrayArgument(
 	return `CASE WHEN NOT (SELECT ${check}) THEN $${parameter} WHEN (WITH dbsp_array_error AS MATERIALIZED (SELECT ${message}::pg_catalog.text AS message) SELECT CAST(message AS pg_catalog.int8) FROM dbsp_array_error) OPERATOR(pg_catalog.=) 0 THEN $${parameter} ELSE NULL END`;
 }
 
+/** Preserve the bound domain type and evaluate the guard only at the assignment. */
+export function guardDescribedArrayAssignment(
+	parameter: number,
+	positions: NullPositions,
+	column: string,
+): string {
+	const bind: Node = { ParamRef: { number: parameter } };
+	const check = deparse(guardArray(bind, positions, `column '${column}'`));
+	return `CASE WHEN ${check} THEN $${parameter} ELSE $${parameter} END`;
+}
+
 export function guardColumnArrayNulls(
 	arrays: readonly (readonly unknown[])[],
 	casts: readonly Node[],

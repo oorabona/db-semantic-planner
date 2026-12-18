@@ -61,7 +61,11 @@ import {
 	unwrapIssuedParamIntent,
 	unwrapParamIntent,
 } from '../param-intent.js';
-import { createTypeCastParamRef } from '../param-ref.js';
+import {
+	type AssignmentInput,
+	assignmentParamRef,
+	createTypeCastParamRef,
+} from '../param-ref.js';
 import { deparse } from '../pgsql-deparser.js';
 import { queryLocal, type SqlIdentifier } from '../sql-identifier.js';
 import { commonTableExpression } from '../statement-ast.js';
@@ -188,6 +192,7 @@ export interface MutationColumnAddress {
 
 export interface MutationColumnMetadata extends MutationColumnAddress {
 	readonly databaseType: string;
+	readonly assignmentInput?: AssignmentInput;
 	/** An unqualified array declaration without a physical scope cannot type a bind. */
 	readonly arrayValueTypeProven?: false;
 	readonly typeWitness?: {
@@ -263,6 +268,18 @@ export function mutationColumnWitness(
 ): MutationColumnMetadata['typeWitness'] {
 	const metadata = columnTypes?.[physicalName];
 	return typeof metadata === 'object' ? metadata.typeWitness : undefined;
+}
+
+export function mutationAssignmentInput(
+	columnTypes: MutationColumnTypes | undefined,
+	physicalName: SqlIdentifier,
+	transposed = false,
+): AssignmentInput | undefined {
+	const metadata = columnTypes?.[physicalName];
+	const assignment =
+		typeof metadata === 'object' ? metadata.assignmentInput : undefined;
+	if (!transposed) return assignment;
+	return assignment?.json ? { ...assignment, transposed: true } : undefined;
 }
 
 /**
@@ -419,6 +436,7 @@ export function compileInsert(
 						dbType,
 						false,
 						colName ? mutationColumnWitness(columnTypes, colName) : undefined,
+						colName ? mutationAssignmentInput(columnTypes, colName) : undefined,
 					);
 		}),
 	);
@@ -504,7 +522,13 @@ export function compileUnnestInsert(
 			name: col,
 			array:
 				json === undefined
-					? createTypeCastParamRef(paramIdx, pgBaseType, true)
+					? createTypeCastParamRef(
+							paramIdx,
+							pgBaseType,
+							true,
+							undefined,
+							mutationAssignmentInput(columnTypes, col, true),
+						)
 					: inferJsonArrayType(paramIdx, dbTable, col, ctx.schema, state),
 			...(json !== undefined && { json }),
 		};
@@ -565,6 +589,7 @@ export function compileUpdate(
 				state,
 				mutationColumnValueType(columnTypes, column),
 				mutationColumnWitness(columnTypes, column),
+				mutationAssignmentInput(columnTypes, column),
 			),
 		}));
 
@@ -692,7 +717,15 @@ export function compileUnnestUpdateParts(
 			name: col,
 			array:
 				json === undefined
-					? createTypeCastParamRef(paramIdx, pgBaseType, true)
+					? createTypeCastParamRef(
+							paramIdx,
+							pgBaseType,
+							true,
+							undefined,
+							dbMatchColumns.includes(col)
+								? undefined
+								: mutationAssignmentInput(columnTypes, col, true),
+						)
 					: inferJsonArrayType(paramIdx, dbTable, col, ctx.schema, state),
 			...(json !== undefined && { json }),
 		};
@@ -710,6 +743,7 @@ export function compileUnnestUpdateParts(
 			state,
 			mutationColumnValueType(columnTypes, column),
 			mutationColumnWitness(columnTypes, column),
+			mutationAssignmentInput(columnTypes, column),
 		),
 	}));
 	const source = queryLocal(sourceAlias);
@@ -1187,6 +1221,7 @@ export function valueToNode(
 	dbType?: string,
 	forceParam = false,
 	typeWitness?: MutationColumnMetadata['typeWitness'],
+	assignmentInput?: AssignmentInput,
 ): Node {
 	if (isCompiledMutationValue(value)) return value.compile(state);
 	const boundValue = unwrapIssuedParamIntent(value);
@@ -1198,7 +1233,7 @@ export function valueToNode(
 		if (forceParam || isParam) {
 			state.parameters.push(boundValue ?? null);
 			state.paramIndex++;
-			return { ParamRef: { number: state.paramIndex } };
+			return assignmentParamRef(state.paramIndex, assignmentInput);
 		}
 		return { A_Const: { isnull: true } };
 	}
@@ -1206,8 +1241,9 @@ export function valueToNode(
 	// Add to parameters and return a ParamRef
 	state.parameters.push(boundValue);
 	state.paramIndex++;
-	const paramRef: Node = { ParamRef: { number: state.paramIndex } };
+	const paramRef = assignmentParamRef(state.paramIndex, assignmentInput);
 	if (
+		assignmentInput === undefined &&
 		Array.isArray(boundValue) &&
 		!hasCustomPostgresSerializer(boundValue) &&
 		dbType !== undefined &&
@@ -1256,8 +1292,9 @@ function assignmentToNode(
 	state: CompilerState,
 	dbType: string | undefined,
 	typeWitness?: MutationColumnMetadata['typeWitness'],
+	assignmentInput?: AssignmentInput,
 ): Node {
 	return isSqlRaw(value)
 		? parseRawExpression(value.sql)
-		: valueToNode(value, state, dbType, false, typeWitness);
+		: valueToNode(value, state, dbType, false, typeWitness, assignmentInput);
 }

@@ -16,7 +16,6 @@ import { sqlColumnRef } from '../ast-helpers.js';
 import {
 	batchMutationLabel,
 	guardColumnArrayNulls,
-	isKnownNativeArrayType,
 } from '../column-array-null-guard.js';
 import {
 	inferPgArrayType,
@@ -26,8 +25,7 @@ import {
 	validateBatchCardinality,
 } from '../compiler-utils.js';
 import type { CompilerContext, CompilerState } from '../handlers/types.js';
-import { unwrapIssuedParamIntent } from '../param-intent.js';
-import { createTypeCastParamRef } from '../param-ref.js';
+import { type AssignmentInput, createTypeCastParamRef } from '../param-ref.js';
 import { queryLocal, type SqlIdentifier } from '../sql-identifier.js';
 import {
 	arrayInsertionSelect,
@@ -37,10 +35,10 @@ import {
 } from './json-array-transport.js';
 import {
 	buildReturningExprs,
-	isCompiledMutationValue,
 	type MutationColumnAddress,
 	type MutationColumnMetadata,
 	type MutationTableMetadata,
+	mutationAssignmentInput,
 	mutationColumnValueType,
 	mutationColumnWitness,
 	valueToNode,
@@ -224,6 +222,7 @@ export function buildOnConflictClause(
 						mutationColumnValueType(config.columnTypes, col),
 						true,
 						mutationColumnWitness(config.columnTypes, col),
+						mutationAssignmentInput(config.columnTypes, col),
 					),
 				},
 			};
@@ -280,6 +279,7 @@ export function compileUpsert(
 					val,
 					mutationColumnValueType(config.columnTypes, dbColumns[index]!),
 					mutationColumnWitness(config.columnTypes, dbColumns[index]!),
+					mutationAssignmentInput(config.columnTypes, dbColumns[index]!),
 				),
 			),
 		},
@@ -368,7 +368,13 @@ export function compileUnnestUpsert(
 			name: col,
 			array:
 				json === undefined
-					? createTypeCastParamRef(paramIdx, pgBaseType, true)
+					? createTypeCastParamRef(
+							paramIdx,
+							pgBaseType,
+							true,
+							undefined,
+							mutationAssignmentInput(columnTypes, col, true),
+						)
 					: inferJsonArrayType(paramIdx, dbTable, col, ctx.schema, state),
 			...(json !== undefined && { json }),
 		};
@@ -430,21 +436,10 @@ function valueToParam(
 	value?: unknown,
 	dbType?: string,
 	typeWitness?: MutationColumnMetadata['typeWitness'],
+	assignmentInput?: AssignmentInput,
 ): Node {
-	if (isCompiledMutationValue(value)) return value.compile(state);
 	if (value === null) return { A_Const: { isnull: true } };
-	const bound = unwrapIssuedParamIntent(value) ?? null;
-	if (Array.isArray(bound) && dbType && isKnownNativeArrayType(dbType)) {
-		return valueToNode(bound, state, dbType, true, typeWitness);
-	}
-	state.parameters.push(bound);
-	state.paramIndex++;
-
-	return {
-		ParamRef: {
-			number: state.paramIndex,
-		},
-	};
+	return valueToNode(value, state, dbType, true, typeWitness, assignmentInput);
 }
 
 /**
