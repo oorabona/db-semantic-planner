@@ -3946,7 +3946,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				!writeSources?.builtBindings.has(mutation.source) &&
 				writeSources?.recursiveNames?.has(mutation.source) &&
 				(source.kind === 'local' ||
-					(mutation.sourceKind === undefined &&
+					(source.kind === 'query' &&
+						mutation.sourceKind === undefined &&
 						writeSources.forwardBindings?.has(mutation.source)))
 			) {
 				source = {
@@ -4457,8 +4458,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				// forward consumer must not address before the body is emitted.
 				const provisional =
 					query.select?.type === 'expressions' &&
-					(sourcePending ||
-						writeSources.pendingOutputNames?.has(name) === true);
+					(sourcePending || explicit.size !== query.select.columns.length);
 				bindingProjections.set(name, {
 					...(provisional
 						? projectNamedFields(compiled, {

@@ -176,12 +176,10 @@ type Scope = {
 function visiblePrivateSource(
 	names: Names<PrivateSource> | undefined,
 ): PrivateSource | undefined {
-	const shadowed = new Set<string>();
+	// An inner CTE can use the original name while the private name stays visible.
 	for (let frame = names; frame !== undefined; frame = frame.parent) {
-		for (const [name, source] of frame.here) {
-			if (shadowed.has(name)) continue;
+		for (const source of frame.here.values()) {
 			if (source !== undefined) return source;
-			shadowed.add(name);
 		}
 	}
 }
