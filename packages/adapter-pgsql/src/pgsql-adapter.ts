@@ -184,6 +184,7 @@ import {
 } from './compiler-template.js';
 import {
 	dbTypeCastTarget,
+	fixedWidthArrayCastTarget,
 	renderColumnDbType,
 	splitQualifiedIdentifier,
 	validateDbType,
@@ -2729,7 +2730,6 @@ function resolveRuntimeBindingColumnType(
 	sourceTable: TableIR,
 	columnName: string,
 	schemaName: string | undefined,
-	keepDeclaredType = false,
 ): string {
 	const column = sourceTable.columns.find(
 		(candidate) => candidate.name === columnName,
@@ -2758,9 +2758,7 @@ function resolveRuntimeBindingColumnType(
 			`NQL runtime binding '${bindingName}' cannot use PostgreSQL cast type for projected column '${columnName}': ${reason}`,
 		);
 	}
-	return originalDbType !== undefined && !keepDeclaredType
-		? dbTypeCastTarget(typeName)
-		: typeName;
+	return originalDbType !== undefined ? dbTypeCastTarget(typeName) : typeName;
 }
 
 function resolveRuntimeBindingColumnTypes(
@@ -2887,7 +2885,6 @@ function resolvePgTypeForColumnTypeInfo(
 	column: string,
 	info: NqlBindingColumnTypeInfo,
 	schemaName: string | undefined,
-	keepDeclaredType = false,
 ): string {
 	if (info.kind === 'aggregate' && info.fn !== 'count') {
 		throw new Error(
@@ -2930,9 +2927,7 @@ function resolvePgTypeForColumnTypeInfo(
 			`NQL runtime binding '${bindingName}' cannot use PostgreSQL cast type for projected column '${column}': ${reason}`,
 		);
 	}
-	return originalDbType !== undefined && !keepDeclaredType
-		? dbTypeCastTarget(typeName)
-		: typeName;
+	return originalDbType !== undefined ? dbTypeCastTarget(typeName) : typeName;
 }
 
 /** Resolve PostgreSQL cast types for every column of a typed runtime binding, in column order. */
@@ -3097,6 +3092,39 @@ function nqlArraySnapshotOrder(
 		fields,
 		(field) => field.name,
 	);
+	const projectedColumns = new Map<string, { index: number; name: string }>();
+	const wildcards = new Map<string, number>();
+	const singleRange =
+		statement.fromClause?.length === 1 ? statement.fromClause[0] : undefined;
+	const rangeName =
+		singleRange && 'RangeVar' in singleRange
+			? (singleRange.RangeVar.alias?.aliasname ?? singleRange.RangeVar.relname)
+			: undefined;
+	const indexWildcard = (qualifier: readonly Node[], index: number) => {
+		const key = JSON.stringify(qualifier);
+		if (!wildcards.has(key)) wildcards.set(key, index);
+	};
+	for (const [index, target] of targetList.entries()) {
+		if (!('ResTarget' in target) || target.ResTarget.val === undefined)
+			continue;
+		const value = target.ResTarget.val;
+		if (!('ColumnRef' in value)) continue;
+		const parts = value.ColumnRef.fields ?? [];
+		const last = parts.at(-1);
+		if (last === undefined) continue;
+		if ('A_Star' in last) {
+			indexWildcard(parts.slice(0, -1), index);
+			if (parts.length === 1 && rangeName !== undefined)
+				indexWildcard([{ String: { sval: rangeName } }], index);
+			continue;
+		}
+		const name =
+			target.ResTarget.name ??
+			('String' in last ? last.String.sval : undefined);
+		if (name === undefined || publicPositions.get(name) === undefined) continue;
+		const key = JSON.stringify(parts);
+		if (!projectedColumns.has(key)) projectedColumns.set(key, { name, index });
+	}
 	const privateLabels = new Set(publicPositions.keys());
 	const hiddenTargets = new Map<string, SqlIdentifier>();
 	const orderBy = order.map((item) => {
@@ -3119,57 +3147,21 @@ function nqlArraySnapshotOrder(
 					SortBy: { ...item.SortBy, node: sqlColumnRef(queryLocal(name), row) },
 				};
 		}
-		const projected = (statement.targetList ?? []).flatMap((target) => {
-			if (!('ResTarget' in target) || target.ResTarget.val === undefined)
-				return [];
-			const value = target.ResTarget.val;
-			if (!('ColumnRef' in value)) return [];
-			const parts = value.ColumnRef.fields ?? [];
-			const last = parts.at(-1);
-			const referenceName = names.at(-1);
-			const matchesPart = (part: Node, index: number) => {
-				const referencePart = names[index];
-				return (
-					'String' in part &&
-					referencePart !== undefined &&
-					'String' in referencePart &&
-					part.String.sval === referencePart.String.sval
-				);
-			};
-			if (
-				last &&
-				'A_Star' in last &&
-				referenceName &&
-				'String' in referenceName &&
-				referenceName.String.sval !== undefined
-			) {
-				const from = statement.fromClause;
-				const singleRange = from?.length === 1 ? from[0] : undefined;
-				const sameWildcard =
-					(parts.length === names.length &&
-						parts.slice(0, -1).every(matchesPart)) ||
-					(parts.length === 1 &&
-						names.length === 2 &&
-						singleRange !== undefined &&
-						'RangeVar' in singleRange &&
-						first &&
-						'String' in first &&
-						(singleRange.RangeVar.alias?.aliasname ??
-							singleRange.RangeVar.relname) === first.String.sval);
-				const name = referenceName.String.sval;
-				return sameWildcard && publicPositions.get(name) !== undefined
-					? [name]
-					: [];
-			}
-			if (parts.length !== names.length || !parts.every(matchesPart)) return [];
-			const name =
-				target.ResTarget.name ??
-				(last && 'String' in last ? last.String.sval : undefined);
-			return name !== undefined && publicPositions.get(name) !== undefined
-				? [name]
-				: [];
-		});
-		const projectedName = projected[0];
+		const referenceKey = JSON.stringify(names);
+		const projected = projectedColumns.get(referenceKey);
+		const finalPart = names.at(-1);
+		const wildcardName =
+			finalPart && 'String' in finalPart ? finalPart.String.sval : undefined;
+		const wildcardIndex =
+			wildcardName !== undefined &&
+			publicPositions.get(wildcardName) !== undefined
+				? wildcards.get(JSON.stringify(names.slice(0, -1)))
+				: undefined;
+		const projectedName =
+			wildcardIndex !== undefined &&
+			(projected === undefined || wildcardIndex < projected.index)
+				? wildcardName
+				: projected?.name;
 		if (projectedName !== undefined)
 			return {
 				SortBy: {
@@ -3177,7 +3169,6 @@ function nqlArraySnapshotOrder(
 					node: sqlColumnRef(queryLocal(projectedName), row),
 				},
 			};
-		const referenceKey = JSON.stringify(names);
 		const hidden = hiddenTargets.get(referenceKey);
 		if (hidden !== undefined)
 			return {
@@ -3188,15 +3179,7 @@ function nqlArraySnapshotOrder(
 			publicPositions.size !== fields.length ||
 			statement.distinctClause !== undefined ||
 			statement.op !== undefined ||
-			targetList.some(
-				(target) =>
-					'ResTarget' in target &&
-					target.ResTarget.val !== undefined &&
-					'ColumnRef' in target.ResTarget.val &&
-					target.ResTarget.val.ColumnRef.fields?.some(
-						(part) => 'A_Star' in part,
-					),
-			) ||
+			wildcards.size > 0 ||
 			// The outer SELECT needs the proof and a target for this hidden sort key.
 			targetList.length + 1 >= MAX_POSTGRESQL_RESULT_COLUMNS
 		)
@@ -3228,29 +3211,25 @@ function nqlArrayCaptureQuery(
 	schemaName: string | undefined,
 ): NqlArrayCapture | undefined {
 	const { columns, columnTypes, declaredOutputs } = producer.schema;
-	const admittedArrayTypes = new Map<
+	const arrays = new Map<
 		string,
-		{ declared: string; replay: string }
+		{ declared: string; replay: string } | undefined
 	>();
+	const recordArray = (column: string, declared: string) => {
+		const replay = fixedWidthArrayCastTarget(declared);
+		arrays.set(column, replay === undefined ? undefined : { declared, replay });
+	};
 	for (const column of columns) {
 		const typed = columnTypes?.[column];
 		if (typed !== undefined) {
 			if (typed.kind === 'column' && declaredNativeArray(typed)) {
-				admittedArrayTypes.set(column, {
-					declared: resolvePgTypeForColumnTypeInfo(
-						producer.name,
-						column,
-						typed,
-						schemaName,
-						true,
+				recordArray(
+					column,
+					renderColumnDbType(
+						{ ...typed, name: column, nullable: true },
+						runtimeCastTargetSchema(schemaName),
 					),
-					replay: resolvePgTypeForColumnTypeInfo(
-						producer.name,
-						column,
-						typed,
-						schemaName,
-					),
-				});
+				);
 			}
 			continue;
 		}
@@ -3272,24 +3251,13 @@ function nqlArrayCaptureQuery(
 			declared !== undefined &&
 			declaredNativeArray(declared)
 		) {
-			admittedArrayTypes.set(column, {
-				declared: resolveRuntimeBindingColumnType(
-					producer.name,
-					sourceTable,
-					source.column,
-					schemaName,
-					true,
-				),
-				replay: resolveRuntimeBindingColumnType(
-					producer.name,
-					sourceTable,
-					source.column,
-					schemaName,
-				),
-			});
+			recordArray(
+				column,
+				renderColumnDbType(declared, runtimeCastTargetSchema(schemaName)),
+			);
 		}
 	}
-	const arrayKeys = [...admittedArrayTypes.keys()];
+	const arrayKeys = [...arrays.keys()];
 	if (arrayKeys.length === 0) return undefined;
 
 	const firstKey = arrayKeys[0]!;
@@ -3363,7 +3331,7 @@ function nqlArrayCaptureQuery(
 					arrayFields.map(({ name, key }) =>
 						encodeReturnedArrayEvidence(
 							sqlColumnRef(queryLocal(name), row),
-							admittedArrayTypes.get(key),
+							arrays.get(key),
 						),
 					),
 				),
@@ -3407,7 +3375,7 @@ function nqlArrayCaptureQuery(
 					arrayFields.map(({ name, key }) =>
 						encodeReturnedArrayEvidence(
 							sqlColumnRef(queryLocal(name), returned),
-							admittedArrayTypes.get(key),
+							arrays.get(key),
 						),
 					),
 				),
