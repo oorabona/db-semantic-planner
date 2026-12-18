@@ -643,11 +643,13 @@ describe('NQL mutation hook lifecycle', () => {
 			type: 'insert_from',
 			table: 'archivedUsers',
 			source: 'users',
+			sourceKind: 'declared',
 		};
 		const upsertIntent = {
 			type: 'upsert_from',
 			table: 'archivedUsers',
 			source: 'users',
+			sourceKind: 'declared',
 			conflictColumns: ['id'],
 		};
 		expect(insert.toIntentIR()).toStrictEqual(insertIntent);

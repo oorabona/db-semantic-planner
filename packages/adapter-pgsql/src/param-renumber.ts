@@ -21,6 +21,8 @@ function renumberNode(value: unknown, offset: number): unknown {
 	}
 	if (typeof value !== 'object') return value;
 	const obj = value as Record<string, unknown>;
+	// A range variable contains no parameters. Keep its occurrence identity.
+	if ('RangeVar' in obj) return value;
 	// ParamRef node: { ParamRef: { number: N } }
 	if (
 		'ParamRef' in obj &&

@@ -22,7 +22,11 @@ import type {
 	WhereOrIntent,
 } from '@dbsp/types';
 import { isParamIntent } from '@dbsp/types';
-import { getNqlBindingRefName, isNqlBindingRef } from '@dbsp/types/internal';
+import {
+	getNqlBindingRefName,
+	getTrustedNqlRelationFilterFields,
+	isNqlBindingRef,
+} from '@dbsp/types/internal';
 import { NqlErrorCodes, NqlSemanticException } from '../errors/types.js';
 import type {
 	NqlDelete,
@@ -57,6 +61,92 @@ function assignMutationValue(
 	target[column] = expressionToValue(value, ctx);
 }
 
+export function collectPredicateBindings(
+	where: WhereIntent | undefined,
+	source: string,
+	ctx: CompilerContext,
+	bindings: ReadonlyMap<string, QueryIntent>,
+	references: Set<string>,
+): void {
+	if (!where) return;
+	const recordPath = (segments: readonly string[]) => {
+		const path = ctx.validator?.resolveDeclaredPath(source, segments);
+		if (path?.ok) {
+			for (const hop of path.hops)
+				if (bindings.has(hop.toTable)) references.add(hop.toTable);
+			return path.targetTable;
+		}
+	};
+	if ('field' in where && where.field.includes('.')) {
+		const segments = where.field.split('.');
+		if (segments[0] === source) segments.shift();
+		if (segments.length > 1) recordPath(segments.slice(0, -1));
+	}
+	switch (where.kind) {
+		case 'and':
+		case 'or':
+			for (const condition of where.conditions)
+				collectPredicateBindings(condition, source, ctx, bindings, references);
+			return;
+		case 'not':
+			collectPredicateBindings(
+				where.condition,
+				source,
+				ctx,
+				bindings,
+				references,
+			);
+			return;
+		case 'in':
+			if (where.subquery) {
+				const query = where.subquery;
+				if (bindings.has(query.from)) references.add(query.from);
+				collectPredicateBindings(
+					query.where,
+					query.from,
+					ctx,
+					bindings,
+					references,
+				);
+			}
+			return;
+		case 'exists':
+		case 'notExists':
+		case 'relationFilter': {
+			const trusted = getTrustedNqlRelationFilterFields(where);
+			if (trusted !== undefined) {
+				for (const hop of trusted.hops)
+					if (bindings.has(hop.target)) references.add(hop.target);
+				if (bindings.has(trusted.targetTable))
+					references.add(trusted.targetTable);
+				collectPredicateBindings(
+					where.where,
+					trusted.targetTable,
+					ctx,
+					bindings,
+					references,
+				);
+				return;
+			}
+			const segments =
+				typeof where.relation === 'string'
+					? where.relation.split('.')
+					: where.relation;
+			const target = recordPath(segments);
+			if (target !== undefined) {
+				collectPredicateBindings(
+					where.where,
+					target,
+					ctx,
+					bindings,
+					references,
+				);
+			}
+			return;
+		}
+	}
+}
+
 /**
  * Compile a mutation pipeline (mutation + clauses like RETURNING).
  */
@@ -65,10 +155,52 @@ export function compileMutationPipeline(
 	ctx: CompilerContext,
 	fns: CompilerFns,
 	bindings?: Map<string, QueryIntent>,
+	lexical?: {
+		readonly mutationBindings: ReadonlyMap<string, MutationIntent>;
+		readonly references: Set<string>;
+		readonly dependencies: ReadonlyMap<string, readonly string[]>;
+	},
 ): { mutation: MutationIntent; returning?: readonly string[] } {
 	ctx.currentFromTable = pipeline.mutation.table;
 
-	const mutation = compileMutation(pipeline.mutation, ctx, fns, bindings);
+	let mutation = compileMutation(pipeline.mutation, ctx, fns, bindings);
+	if (mutation.type === 'insert_from' || mutation.type === 'upsert_from') {
+		const source = mutation.source;
+		if (bindings?.size && lexical !== undefined) {
+			collectPredicateBindings(
+				mutation.where,
+				source,
+				ctx,
+				bindings,
+				lexical.references,
+			);
+		}
+		const sourceKind = lexical?.mutationBindings.has(source)
+			? 'write-binding'
+			: bindings?.has(source)
+				? 'read-binding'
+				: 'declared';
+		const canInlineRead =
+			sourceKind === 'read-binding' &&
+			(lexical?.dependencies.get(source)?.length ?? 0) === 0;
+		const roots = [...(lexical?.references ?? [])].filter(
+			(name) => name !== source || !canInlineRead,
+		);
+		const reads: Record<string, readonly string[]> = Object.create(null);
+		const reachable = new Set(roots);
+		for (const name of reachable) {
+			const dependencies = lexical?.dependencies.get(name);
+			if (dependencies?.length) {
+				reads[name] = dependencies;
+				for (const dependency of dependencies) reachable.add(dependency);
+			}
+		}
+		mutation = {
+			...mutation,
+			sourceKind,
+			...(roots.length > 0 && { requiredBindings: { roots, reads } }),
+		};
+	}
 
 	// RETURNING always projects the mutation's TARGET table. insert-from /
 	// upsert-from compilation repoints currentFromTable at the SOURCE for

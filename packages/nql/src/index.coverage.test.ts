@@ -3,14 +3,42 @@
  * parse(), compile(), and hasColumnValidatorShape().
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, expectTypeOf, it } from 'vitest';
 import { NqlErrorCodes } from './errors/types.js';
 import {
+	type CompiledNqlQuery,
 	compile,
 	isNqlNotYetSupportedError,
+	type MutationIntent,
 	type NqlNotYetSupportedError,
 	parse,
 } from './index.js';
+
+it('exposes optional write-source metadata through the NQL entry point', () => {
+	type InsertFrom = Extract<MutationIntent, { type: 'insert_from' }>;
+	type UpsertFrom = Extract<
+		CompiledNqlQuery['mutation'],
+		{ type: 'upsert_from' }
+	>;
+	expectTypeOf<{
+		type: 'insert_from';
+		table: 'archive';
+		source: 'posts';
+	}>().toExtend<InsertFrom>();
+	expectTypeOf<{
+		type: 'upsert_from';
+		table: 'archive';
+		source: 'posts';
+		conflictColumns: ['id'];
+	}>().toExtend<UpsertFrom>();
+	type SourceKind = 'declared' | 'read-binding' | 'write-binding' | undefined;
+	expectTypeOf<InsertFrom['sourceKind']>().toEqualTypeOf<SourceKind>();
+	expectTypeOf<UpsertFrom['sourceKind']>().toEqualTypeOf<SourceKind>();
+	expectTypeOf<{
+		roots: ['posts'];
+		reads: { posts: ['active'] };
+	}>().toExtend<UpsertFrom['requiredBindings']>();
+});
 
 // ============================================================================
 // parse()

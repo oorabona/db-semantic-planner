@@ -77,6 +77,7 @@ import { ColumnValidator } from './column-validator.js';
 import { compileWithQuery } from './compile-cte.js';
 import { compileExpression, MAX_ANY_ITEMS } from './compile-expression.js';
 import {
+	collectPredicateBindings,
 	compileMutationPipeline,
 	extractBindName,
 } from './compile-mutation.js';
@@ -619,6 +620,12 @@ export class NqlCompiler {
 		const definedBindingNames = new Set<string>();
 		const openBindingNames = new Set<string>();
 		const bindingDependencies = new Map<string, readonly string[]>();
+		const hasWriteFrom = program.statements.some(
+			(stmt) =>
+				stmt.type === 'mutationPipeline' &&
+				(stmt.mutation.type === 'insert_from' ||
+					stmt.mutation.type === 'upsert_from'),
+		);
 		let lastMutationStatement = -1;
 		let lastResult: CompileResult = {};
 
@@ -653,12 +660,24 @@ export class NqlCompiler {
 				readBindingSnapshotShapes,
 			);
 
-			lastResult = this.compileSingleStatement(stmt, bindings);
+			lastResult = this.compileSingleStatement(stmt, bindings, {
+				mutationBindings,
+				references: readBindingReferences,
+				dependencies: bindingDependencies,
+			});
 			collectCompileResultReadBindingReferences(
 				lastResult,
 				definedBindingNames,
 				readBindingReferences,
 			);
+			if (hasWriteFrom && lastResult.query !== undefined && bindings.size > 0)
+				collectPredicateBindings(
+					lastResult.query.where,
+					lastResult.query.from,
+					this.ctx,
+					bindings,
+					readBindingReferences,
+				);
 			statementBindingDependencies = collectTransitiveReadBindingDependencies(
 				readBindingReferences,
 				bindingDependencies,
@@ -723,7 +742,7 @@ export class NqlCompiler {
 					materializedBindStatements.add(i);
 					readBindingDefinitions.set(bindName, i);
 					definedBindingNames.add(bindName);
-					bindingDependencies.set(bindName, statementBindingDependencies);
+					bindingDependencies.set(bindName, [...readBindingReferences]);
 				} else if (lastResult.mutation?.returning?.length) {
 					// Mutation with RETURNING: store the mutation for runtime CTE
 					// materialization and a synthetic QueryIntent for reference resolution.
@@ -1071,6 +1090,7 @@ export class NqlCompiler {
 	private compileSingleStatement(
 		stmt: NqlStatement,
 		bindings?: Map<string, QueryIntent>,
+		lexical?: Parameters<typeof compileMutationPipeline>[4],
 	): CompileResult {
 		if (stmt.type === 'withQuery') {
 			return compileWithQuery(stmt as NqlWithQuery, this.ctx, this.fns);
@@ -1088,6 +1108,7 @@ export class NqlCompiler {
 				this.ctx,
 				this.fns,
 				bindings,
+				lexical,
 			);
 			if (result.returning) {
 				return {

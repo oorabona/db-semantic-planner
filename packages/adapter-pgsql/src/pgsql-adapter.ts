@@ -69,7 +69,9 @@ import type {
 	UpsertFromIntent,
 	UpsertIntent,
 	UpsertSelectIntent,
+	WhereIntent,
 } from '@dbsp/types';
+import { EXPRESSION_BRAND } from '@dbsp/types';
 import {
 	assertCompiledQuery,
 	compiledQueryFromProjection,
@@ -80,9 +82,12 @@ import {
 	cursorSlotsOf,
 	enableCursorReads,
 	getNqlBindingRefName,
+	getTrustedNqlRelationFilterFields,
 	isNqlBindingRef,
+	issuedValueMark,
 	markPlannedReport,
 	recordCursorCells,
+	resolveDeclaredRelationPath,
 } from '@dbsp/types/internal';
 import type { Node, SelectStmt } from '@pgsql/types';
 import type {
@@ -108,8 +113,11 @@ import {
 	compileUpsertSelect as compileUpsertSelectImpl,
 	POSTGRESQL_PARAMETER_LIMIT,
 	prepareBatchSelect,
+	requiredWriteBindings,
+	resolveWriteFromSource,
 	returnsRowsWithoutData,
 	validateMutationRowCount,
+	type WriteFromSource,
 } from './adapter-compiler-mutations.js';
 import {
 	compileCteQueryEnvelope,
@@ -348,10 +356,7 @@ import {
 	transactionTimeoutStatements,
 } from './transaction-timeouts.js';
 import { validateIdentifier } from './validate.js';
-import {
-	privatelyNameWriteSources,
-	writeSourceDefinitions,
-} from './write-source-names.js';
+import { disambiguateNqlWriteSources } from './write-source-names.js';
 import {
 	isCatalogUuidColumn,
 	isCatalogUuidDeclaration,
@@ -2050,10 +2055,151 @@ function shadowingLocalCteNames(bundle: CompiledNqlQuery): readonly string[] {
 }
 
 type NqlWriteSourceContext = {
-	record(name: string, fallback: boolean): void;
+	record(
+		mutation: InsertFromIntent | UpsertFromIntent,
+		source: WriteFromSource,
+		declaredBody?: boolean,
+	): void;
+	readonly builtBindings: ReadonlySet<string>;
+	readonly writableBindings: ReadonlySet<string>;
+	readonly previewedBindings: ReadonlySet<string>;
+	readonly forwardBindings?: ReadonlySet<string>;
 	readonly recursiveNames?: BindingNameRegistry;
 	readonly pendingOutputNames?: ReadonlyMap<string, ReadonlySet<string>>;
 };
+
+function* legacyPredicateSources(
+	where: WhereIntent | undefined,
+	source: string,
+	model: ModelIR,
+): Iterable<string> {
+	if (where === undefined) return;
+	const relationPath = (segments: readonly string[]) =>
+		resolveDeclaredRelationPath(model, source, segments);
+	if ('field' in where && where.field.includes('.')) {
+		const segments = where.field.split('.');
+		if (segments[0] === source) segments.shift();
+		if (segments.length > 1) {
+			const path = relationPath(segments.slice(0, -1));
+			if (path.ok) for (const hop of path.hops) yield hop.toTable;
+		}
+	}
+	switch (where.kind) {
+		case 'and':
+		case 'or':
+			for (const condition of where.conditions)
+				yield* legacyPredicateSources(condition, source, model);
+			break;
+		case 'not':
+			yield* legacyPredicateSources(where.condition, source, model);
+			break;
+		case 'in':
+		case 'rawExists':
+		case 'rawNotExists':
+		case 'subquery':
+			if (where.subquery) yield* legacyReadSources(where.subquery, model);
+			break;
+		case 'comparison':
+		case 'expression': {
+			const emitted =
+				issuedValueMark(where.value, EXPRESSION_BRAND) === true
+					? (where.value as { intent: ExpressionIntent }).intent
+					: undefined;
+			if (emitted) yield* legacyExpressionSources(emitted, source, model);
+			if (where.kind === 'expression')
+				yield* legacyExpressionSources(where.expr, source, model);
+			break;
+		}
+		case 'relationFilter':
+		case 'exists':
+		case 'notExists': {
+			const trusted = getTrustedNqlRelationFilterFields(where);
+			if (trusted !== undefined) {
+				for (const hop of trusted.hops) yield hop.target;
+				yield trusted.targetTable;
+				yield* legacyPredicateSources(where.where, trusted.targetTable, model);
+				break;
+			}
+			const segments =
+				typeof where.relation === 'string'
+					? where.relation.split('.')
+					: where.relation;
+			const path = relationPath(segments);
+			if (path.ok) {
+				for (const hop of path.hops) yield hop.toTable;
+				yield* legacyPredicateSources(where.where, path.targetTable, model);
+			}
+			break;
+		}
+	}
+}
+
+function* legacyExpressionSources(
+	expression: ExpressionIntent,
+	source: string,
+	model: ModelIR,
+): Iterable<string> {
+	switch (expression.kind) {
+		case 'subquery':
+			yield* legacyReadSources(expression.query, model);
+			return;
+		case 'customFn':
+			for (const argument of expression.args)
+				yield* legacyExpressionSources(argument, source, model);
+			yield* legacyPredicateSources(expression.filter, source, model);
+			return;
+		case 'customOp':
+			yield* legacyExpressionSources(expression.left, source, model);
+			yield* legacyExpressionSources(expression.right, source, model);
+			return;
+		case 'cast':
+			yield* legacyExpressionSources(expression.expr, source, model);
+			return;
+		case 'unary':
+			yield* legacyExpressionSources(expression.operand, source, model);
+			return;
+		case 'namedArg':
+			yield* legacyExpressionSources(expression.value, source, model);
+			return;
+		case 'array':
+			for (const element of expression.elements)
+				yield* legacyExpressionSources(element, source, model);
+			return;
+		case 'case':
+			for (const { condition, result } of expression.when) {
+				yield* legacyPredicateSources(condition, source, model);
+				yield* legacyExpressionSources(result, source, model);
+			}
+			if (expression.else)
+				yield* legacyExpressionSources(expression.else, source, model);
+	}
+}
+
+function* legacyReadSources(
+	query: QueryIntent,
+	model: ModelIR,
+): Iterable<string> {
+	const source = query.from;
+	yield source;
+	yield* legacyPredicateSources(query.where, source, model);
+	yield* legacyPredicateSources(query.having, source, model);
+	for (const join of query.joins ?? []) {
+		if (join.table !== undefined) yield join.table;
+		if (join.relation !== undefined) {
+			const path = resolveDeclaredRelationPath(
+				model,
+				source,
+				join.relation.split('.'),
+			);
+			if (path.ok) for (const hop of path.hops) yield hop.toTable;
+		}
+		yield* legacyPredicateSources(join.on, source, model);
+	}
+	if (query.select?.type === 'expressions') {
+		for (const expression of query.select.columns)
+			yield* legacyExpressionSources(expression, source, model);
+	}
+}
 
 function recursiveOutputNames(
 	bundle: CompiledNqlQuery,
@@ -2154,7 +2300,6 @@ function isNqlPolicyWrite(
 ): mutation is NqlPolicyWrite['mutation'] {
 	return (
 		(mutation?.type === 'insert_from' || mutation?.type === 'upsert_from') &&
-		mutation.sourceQuery === undefined &&
 		deps.defaultFilters !== undefined &&
 		Object.hasOwn(deps.defaultFilters, mutation.source) &&
 		deps.model.getTable(mutation.source) !== undefined
@@ -2195,7 +2340,6 @@ function applyNqlWriteSourceFilters<T>(
 	leaf: ProjectionEnvelope<T>,
 	ctes: readonly Node[],
 	writes: ReadonlyMap<number, NqlPolicyWrite>,
-	bindingNames: readonly string[],
 	deps: AdapterCompilerDeps,
 ): CompiledQuery<T> {
 	// Preserve the compile admission of a statement already beyond the wire
@@ -2206,45 +2350,12 @@ function applyNqlWriteSourceFilters<T>(
 	)
 		return original;
 	const leafAst = requireStatementAst(leaf, 'the final NQL statement');
-	const bindingPositions = new Map(
-		bindingNames.map((name, index) => [name, index]),
-	);
-	const leafWith =
-		'SelectStmt' in leafAst
-			? leafAst.SelectStmt.withClause
-			: 'InsertStmt' in leafAst
-				? leafAst.InsertStmt.withClause
-				: undefined;
-	const emittedPositions = new Map<string, number>();
-	// The final compiler may add CTEs for includes after the bundle's own CTEs.
-	for (const [index, node] of [...ctes, ...(leafWith?.ctes ?? [])].entries()) {
-		if ('CommonTableExpr' in node && node.CommonTableExpr.ctename !== undefined)
-			emittedPositions.set(node.CommonTableExpr.ctename, index);
-	}
-	const isCteVisible = (name: string, index: number) => {
-		const position = emittedPositions.get(name);
-		return (
-			position !== undefined &&
-			(leafWith?.recursive === true ||
-				index === ctes.length ||
-				position < index)
-		);
-	};
 	const placements = new Map<
 		number,
 		{ predicate: Node; parameters: readonly unknown[]; offset: number }
 	>();
 	let added = 0;
 	for (const [index, { mutation, offset }] of writes) {
-		// The mutation compiler resolves its source against the bindings already
-		// compiled. A recursive WITH can introduce more SQL-visible names later.
-		const sourceBinding = bindingPositions.get(mutation.source);
-		if (sourceBinding !== undefined && sourceBinding < index) continue;
-		const table = identifierText(
-			declaredTable(requireDeclaredNames(deps), mutation.source),
-		);
-		if (!deps.schemaName && isCteVisible(table, index)) continue;
-
 		let policy: ReturnType<typeof compileNqlWriteSourcePolicy>;
 		try {
 			const cte = ctes[index];
@@ -3842,11 +3953,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		if (mutation === undefined) {
 			throw new Error('NQL bundle did not contain a mutation intent.');
 		}
-		const inferColumns =
-			mutation.type === 'insert_from' &&
-			mutation.sourceQuery === undefined &&
-			!hasBindingName(bindingNames, mutation.source) &&
-			!mutation.columns?.length;
 		const deps = this.buildCompileDeps(
 			options,
 			model,
@@ -3854,7 +3960,53 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			bindingProjections,
 		);
 		let sourceNames = bindingNames;
+		let source: WriteFromSource | undefined;
+		let inferColumns = false;
 		if (mutation.type === 'insert_from' || mutation.type === 'upsert_from') {
+			source = resolveWriteFromSource(
+				mutation,
+				model,
+				writeSources?.builtBindings,
+				writeSources?.writableBindings,
+			);
+			if (
+				!writeSources?.builtBindings.has(mutation.source) &&
+				writeSources?.recursiveNames?.has(mutation.source) &&
+				(source.kind === 'local' ||
+					(source.kind === 'query' &&
+						mutation.sourceKind === undefined &&
+						writeSources.forwardBindings?.has(mutation.source)))
+			) {
+				source = {
+					kind: 'local',
+					forward: writeSources.previewedBindings.has(mutation.source)
+						? 'projected'
+						: 'pending',
+				};
+				if (mutation.type === 'insert_from' && mutation.columns?.length === 0)
+					throw new InvalidOperationError(
+						'insert_from',
+						`empty column list for target '${mutation.table}'`,
+					);
+				if (
+					mutation.columns === undefined &&
+					bindingProjections?.get(mutation.source)?.pendingOutputNames !==
+						undefined
+				)
+					throw new InvalidOperationError(
+						mutation.type,
+						`The recursive write source '${mutation.source}' has an incomplete projection. Alias every output or provide an explicit column list.`,
+					);
+				if (mutation.where !== undefined)
+					sourceNames = writeSources.recursiveNames;
+			}
+			inferColumns =
+				mutation.type === 'insert_from' &&
+				source.kind !== 'query' &&
+				(source.kind === 'declared' ||
+					(source.forward !== 'projected' &&
+						!writeSources?.builtBindings.has(mutation.source))) &&
+				!mutation.columns?.length;
 			const declared = requireDeclaredNames(deps);
 			const emittedTable = inferColumns
 				? declared.table(mutation.table)
@@ -3864,14 +4016,68 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					`Declared table '${mutation.table}' emits as '${emittedTable}', which is shadowed by bind or CTE '${emittedTable}' in scope.`,
 				);
 			}
-			if (mutation.sourceQuery !== undefined) {
-				if (getRelationalReadPolicy(mutation.sourceQuery) !== undefined)
-					sourceNames = writeSources?.recursiveNames ?? bindingNames;
-				writeSources?.record(
-					mutation.source,
-					!hasBindingName(sourceNames, mutation.source),
-				);
+			let declaredBody = false;
+			if (source.kind === 'query') {
+				const root = source.query.from;
+				const emittedRoot = declared.table(root);
+				const policy = getRelationalReadPolicy(source.query);
+				const issued = policy !== undefined;
+				let names = issued
+					? (writeSources?.recursiveNames ?? bindingNames)
+					: bindingNames;
+				const selectedRoot =
+					root === mutation.source && !writeSources?.builtBindings.has(root);
+				if (
+					selectedRoot &&
+					names?.has(root) &&
+					policy?.model.getTable(root) !== undefined
+				) {
+					const [, ...bodyReferences] = legacyReadSources(
+						source.query,
+						policy.model,
+					);
+					if (emittedRoot === undefined || bodyReferences.includes(root))
+						throw new InvalidOperationError(
+							mutation.type,
+							`The supplied read of '${root}' cannot be distinguished from its recursive namesake. Give the CTE a distinct name.`,
+						);
+				}
+				declaredBody =
+					emittedRoot !== undefined &&
+					!writeSources?.builtBindings.has(root) &&
+					(!issued || selectedRoot || !names?.has(root));
+				if (
+					names &&
+					declaredBody &&
+					(selectedRoot || !issued) &&
+					(names.has(root) ||
+						(deps.schemaName === undefined &&
+							emittedRoot !== undefined &&
+							names.has(emittedRoot)))
+				) {
+					names = new Set(
+						[...names].filter(
+							(name) =>
+								name !== root &&
+								(deps.schemaName !== undefined || name !== emittedRoot),
+						),
+					);
+				}
+				if (names !== bindingNames) {
+					source = {
+						...source,
+						readDeps: this.buildCompileDeps(
+							options,
+							model,
+							names,
+							bindingProjections,
+							undefined,
+							writeSources?.pendingOutputNames,
+						),
+					};
+				}
 			}
+			writeSources?.record(mutation, source, declaredBody);
 		}
 		const mutationDeps =
 			writeSources === undefined
@@ -3900,6 +4106,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					options,
 					mutationDeps,
 					inferColumns ? inferNqlInsertFromColumns(mutation, model) : undefined,
+					source,
 				);
 			case 'update':
 				return compileUpdateImpl(mutation, options, deps);
@@ -3908,7 +4115,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			case 'upsert':
 				return compileUpsertImpl(mutation, options, deps);
 			case 'upsert_from':
-				return compileUpsertFromImpl(mutation, options, mutationDeps);
+				return compileUpsertFromImpl(mutation, options, mutationDeps, source);
 		}
 		throw new Error(
 			`Unsupported NQL mutation type: ${(mutation as { type: string }).type}`,
@@ -4037,9 +4244,126 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const writes = new Map<number, NqlPolicyWrite>();
 		let bindingRequiresUnnamed = false;
 		const localCteNames = shadowingLocalCteNames(bundle);
+		const finalNames = new Set(localCteNames);
+		const orderedBindings = orderedNqlBindingNames(bundle);
+		const referencedBeforeLeaf = new Set<string>();
+		const bindingPositions = new Map(
+			orderedBindings.map((name, position) => [name, position]),
+		);
+		const capturedBindings = new Set([
+			...(bundle.runtimeBindings?.keys() ?? []),
+			...(bundle.mutationBindings?.keys() ?? []),
+		]);
+		const retainReadScope = (
+			read: QueryIntent,
+			position: number,
+			viaNamesake = false,
+		): void => {
+			for (const name of legacyReadSources(read, model))
+				retainBinding(name, position, viaNamesake);
+			const select = read.select;
+			const aggregates =
+				select?.type === 'aggregate'
+					? select.aggregates
+					: select?.type === 'expressions'
+						? select.columns.filter((column) => column.kind === 'aggregate')
+						: [];
+			for (const aggregate of aggregates) {
+				for (const name of legacyPredicateSources(
+					aggregate.filter,
+					read.from,
+					model,
+				)) {
+					if (
+						finalNames.has(name) &&
+						(bindingPositions.get(name) ?? position) < position
+					)
+						throw new InvalidOperationError(
+							'NQL write source',
+							`The aggregate filter reads an earlier binding '${name}' with a final CTE namesake. Give the CTE a distinct name.`,
+						);
+				}
+			}
+		};
+		const legacyVisited = new Set<string>();
+		const namesakeDependencies = new Set<string>();
+		const retainBinding = (
+			name: string,
+			before: number,
+			viaNamesake = false,
+		): void => {
+			const position = bindingPositions.get(name);
+			if (position === undefined || position >= before) return;
+			referencedBeforeLeaf.add(name);
+			if (capturedBindings.has(name)) return;
+			if (viaNamesake) namesakeDependencies.add(name);
+			if (legacyVisited.has(name)) return;
+			legacyVisited.add(name);
+			const read = bundle.bindings?.get(name);
+			if (read !== undefined)
+				retainReadScope(read, position, viaNamesake || finalNames.has(name));
+		};
+		for (const [position, name] of orderedBindings.entries()) {
+			const mutation = bundle.runtimeBindings?.has(name)
+				? undefined
+				: bundle.mutationBindings?.get(name);
+			if (
+				mutation?.type === 'insert_from' ||
+				mutation?.type === 'upsert_from'
+			) {
+				for (const required of requiredWriteBindings(
+					mutation,
+					capturedBindings,
+				)) {
+					if ((bindingPositions.get(required) ?? position) < position)
+						referencedBeforeLeaf.add(required);
+				}
+				if (mutation.sourceKind === undefined) {
+					for (const name of legacyPredicateSources(
+						mutation.where,
+						mutation.source,
+						model,
+					)) {
+						retainBinding(name, position);
+					}
+				}
+				if (mutation.sourceKind !== 'declared')
+					retainBinding(mutation.source, position);
+				if (
+					mutation.sourceKind === undefined &&
+					mutation.sourceQuery !== undefined &&
+					(bindingPositions.get(mutation.source) ?? position) >= position
+				)
+					retainReadScope(mutation.sourceQuery, position);
+			}
+		}
+		const shadowedBindings = new Set(
+			localCteNames.filter((name) => referencedBeforeLeaf.has(name)),
+		);
+		if (bundle.cteQuery?.ctes.some(({ kind }) => kind === 'rawCte')) {
+			for (const name of namesakeDependencies) {
+				const read = bundle.bindings?.get(name);
+				if (
+					read === undefined ||
+					shadowedBindings.has(name) ||
+					!finalNames.has(read.from) ||
+					getRelationalReadPolicy(read) !== undefined
+				)
+					continue;
+				const position = bindingPositions.get(name)!;
+				if (
+					(bindingPositions.get(read.from) ?? position) >= position &&
+					model.getTable(read.from) !== undefined
+				)
+					throw new InvalidOperationError(
+						'NQL write source',
+						`The read binding '${name}' uses the physical table '${read.from}' with a recursive CTE namesake. Give the CTE a distinct name.`,
+					);
+			}
+		}
 		const bindingNamesInOrder = removeShadowedNqlBindingNames(
-			orderedNqlBindingNames(bundle),
-			localCteNames,
+			orderedBindings,
+			localCteNames.filter((name) => !shadowedBindings.has(name)),
 		);
 		const recursiveSourceNames = new Set([
 			...bindingNamesInOrder,
@@ -4065,13 +4389,45 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		);
 		const selectedSources = new Set<string>();
 		const fallbackSources = new Map<number, string>();
+		const declaredWrites = new Set<number>();
+		const declaredSourceBodies = new Set<number>();
+		const writePositions = new Set<number>();
+		let hasForwardWrite = false;
+		const builtBindings = new Set<string>();
+		const writableBindings = new Set<string>();
+		const previewed = new Set<string>();
 		const writeSources: NqlWriteSourceContext = {
-			record(name, fallback) {
-				if (fallback) fallbackSources.set(ctes.length, name);
-				else selectedSources.add(name);
+			builtBindings,
+			writableBindings,
+			previewedBindings: previewed,
+			record(mutation, source, declaredBody) {
+				writePositions.add(ctes.length);
+				if (source.kind === 'query') {
+					fallbackSources.set(ctes.length, mutation.source);
+					if (declaredBody) declaredSourceBodies.add(ctes.length);
+				} else if (source.kind === 'declared') {
+					declaredWrites.add(ctes.length);
+					if (isNqlPolicyWrite(mutation, deps))
+						writes.set(ctes.length, { mutation, offset: parameters.length });
+				} else if (source.forward) {
+					hasForwardWrite ||=
+						source.forward === 'pending' || mutation.where !== undefined;
+					if (
+						writeSources.forwardBindings?.has(mutation.source) &&
+						mutation.sourceQuery !== undefined
+					)
+						selectedSources.add(mutation.source);
+				} else if (
+					builtBindings.has(mutation.source) &&
+					(mutation.sourceKind !== undefined ||
+						mutation.sourceQuery !== undefined)
+				) {
+					selectedSources.add(mutation.source);
+				}
 			},
 			...(bundle.cteQuery?.ctes.some(({ kind }) => kind === 'rawCte') && {
 				recursiveNames: recursiveSourceNames,
+				forwardBindings: new Set(bindingNamesInOrder),
 				pendingOutputNames: recursiveOutputNames(bundle, bindingNamesInOrder),
 			}),
 		};
@@ -4091,8 +4447,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			) ?? [],
 		);
 		const previewing = new Set<string>();
-		const previewed = new Set<string>();
-		const builtBindings = new Set<string>();
 		const previewForwardRead = (name: string): void => {
 			if (
 				writeSources.recursiveNames === undefined ||
@@ -4131,8 +4485,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				// forward consumer must not address before the body is emitted.
 				const provisional =
 					query.select?.type === 'expressions' &&
-					(sourcePending ||
-						writeSources.pendingOutputNames?.has(name) === true);
+					(sourcePending || explicit.size !== query.select.columns.length);
 				bindingProjections.set(name, {
 					...(provisional
 						? projectNamedFields(compiled, {
@@ -4234,6 +4587,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						compiledRuntimeBinding.materializedUuidOutputs ?? new Set(),
 				});
 				builtBindings.add(name);
+				writableBindings.add(name);
 				continue;
 			}
 
@@ -4262,11 +4616,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			);
 			assertNqlProjectionNames(compiled.resultProjection);
 			bindingRequiresUnnamed ||= compiled.requiresUnnamedExecution === true;
-			if (isNqlPolicyWrite(bindingBundle.mutation, deps))
-				writes.set(ctes.length, {
-					mutation: bindingBundle.mutation,
-					offset: parameters.length,
-				});
 			assertRelationalOutput(compiled.hydrationPlan, 'Relational bodies');
 			const bindingProjection: ProjectionEnvelope =
 				((rawCteNames.has(queryIntent.from) ||
@@ -4293,6 +4642,39 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					: { ...bindingProjection, effectiveUuidOutputs },
 			);
 			builtBindings.add(name);
+			if (mutation !== undefined) writableBindings.add(name);
+		}
+
+		for (const cte of bundle.cteQuery?.ctes ?? []) {
+			if (
+				rawCteNames.size > 0 ||
+				cte.kind !== 'simpleCte' ||
+				cte.query.from !== cte.name ||
+				!shadowedBindings.has(cte.name) ||
+				cte.query.select?.type !== 'fields'
+			)
+				continue;
+			const projection = bindingProjections.get(cte.name)?.projection;
+			if (projection?.kind !== 'known') continue;
+			const outputs = new Map(
+				[...projection.outputs.values()].map(({ logicalKey, outputKey }) => [
+					logicalKey,
+					outputKey,
+				]),
+			);
+			for (const field of cte.query.select.fields) {
+				const declaredLabel = deps.declaredNames?.column(cte.name, field);
+				const previousLabel = outputs.get(field);
+				if (
+					declaredLabel !== undefined &&
+					previousLabel !== undefined &&
+					declaredLabel !== previousLabel
+				)
+					throw new InvalidOperationError(
+						'NQL write source',
+						`The CTE '${cte.name}' reads column '${field}' with different physical and binding labels. Give the CTE a distinct name.`,
+					);
+			}
 		}
 
 		const leafBundle: CompiledNqlQuery = {
@@ -4316,7 +4698,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		if (
 			resolvedLocalProjections === undefined &&
 			rawCteNames.size > 0 &&
-			(selectedSources.size > 0 || fallbackSources.size > 0)
+			(selectedSources.size > 0 || fallbackSources.size > 0 || hasForwardWrite)
 		) {
 			const complete = compiledEnvelope.localCteProjections;
 			if (complete === undefined)
@@ -4370,39 +4752,34 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			finalizeEnvelope<T>(envelope, mode),
 			'NQL bundle',
 		);
-		if (
-			!leafBundle.query &&
-			!leafBundle.cteQuery &&
-			!leafBundle.setOperation &&
-			isNqlPolicyWrite(leafBundle.mutation, deps)
-		)
-			writes.set(ctes.length, {
-				mutation: leafBundle.mutation,
-				offset: parameters.length,
-			});
 		const filtered = applyNqlWriteSourceFilters(
 			original,
 			compiledEnvelope,
 			ctes,
 			writes,
-			bindingNamesInOrder,
 			deps,
 		);
-		if (selectedSources.size === 0 && fallbackSources.size === 0)
+		if (
+			selectedSources.size === 0 &&
+			fallbackSources.size === 0 &&
+			declaredWrites.size === 0 &&
+			shadowedBindings.size === 0
+		)
 			return filtered;
 		const filteredAst = requireStatementAst(
 			fromCompiledQuery(filtered),
 			'the filtered NQL statement',
 		);
-		const ast = privatelyNameWriteSources(
+		const ast = disambiguateNqlWriteSources(
 			filteredAst,
-			writeSourceDefinitions(
-				filteredAst,
-				bindingNamesInOrder,
-				selectedSources,
-				fallbackSources,
-			),
+			bindingNamesInOrder,
+			selectedSources,
+			fallbackSources,
+			{ writes: declaredWrites, fallbackBodies: declaredSourceBodies },
+			writePositions,
+			shadowedBindings,
 		);
+		if (ast === filteredAst) return filtered;
 		return finalizeEnvelope<T>(
 			preserveOneToOne<T>(envelope, {
 				sql: deparseQuoted(ast),

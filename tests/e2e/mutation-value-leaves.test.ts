@@ -50,6 +50,7 @@ import {
 	ref,
 	SubqueryExpression,
 	schema,
+	some,
 	subquery,
 } from '@dbsp/core';
 import {
@@ -3147,10 +3148,8 @@ insert into probe_destination from snapshot | select id`;
 		try {
 			await client.query(`
 				CREATE TEMP TABLE seed (id int4, token text);
-				CREATE TEMP TABLE fallback_rows (id int4, token uuid);
 				CREATE TEMP TABLE audit (id int4 PRIMARY KEY, token text);
 				INSERT INTO seed VALUES (1, 'warm'), (2, 'cool');
-				INSERT INTO fallback_rows VALUES (3, '00000000-0000-0000-0000-000000000003');
 			`);
 			const id = { type: 'integer', primaryKey: true } as const;
 			const text = { id, token: { type: 'text', dbType: 'text' } } as const;
@@ -3164,13 +3163,7 @@ insert into probe_destination from snapshot | select id`;
 			});
 			const consumerModel = schema({
 				seed: uuid,
-				fallback_rows: uuid,
-				later: uuid,
 				audit: text,
-			});
-			const consumer = createOrm({
-				schema: consumerModel,
-				adapter: createPgCompileOnlyAdapter(),
 			});
 			const readIds = (from: string): QueryIntent => ({
 				type: 'select',
@@ -3181,33 +3174,29 @@ insert into probe_destination from snapshot | select id`;
 				.select('seed')
 				.columns([exprRef('id').as('id'), exprRef('token').as('token')])
 				.asExpr('read').intent;
-			const fallback = consumer
-				.select('fallback_rows')
-				.columns(['id', 'token'])
-				.asExpr('read').intent;
-			if (source.kind !== 'subquery' || fallback.kind !== 'subquery')
-				throw new Error('Expected issued reads');
+			if (source.kind !== 'subquery')
+				throw new Error('Expected an issued read');
 			const adapter = createPgAdapter(client, { borrowedClient: true });
 			const cases = [
 				{
 					type: 'insert_from',
 					layout: 'binding',
-					sql: 'WITH RECURSIVE written AS (INSERT INTO audit (id, token) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.token AS token FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.token = ANY ($1) RETURNING audit.id AS id), __dbsp_write_source_1 AS (SELECT id AS id, token AS token FROM seed), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk) SELECT written.id FROM written',
+					sql: 'WITH RECURSIVE written AS (INSERT INTO audit (id, token) SELECT later.id AS id, later.token AS token FROM later WHERE later.token = ANY ($1) RETURNING audit.id AS id), later AS (SELECT id AS id, token AS token FROM seed), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk) SELECT written.id FROM written',
 				},
 				{
 					type: 'insert_from',
 					layout: 'cte',
-					sql: 'WITH RECURSIVE written AS (INSERT INTO audit (id, token) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.token AS token FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.token = ANY ($1) RETURNING audit.id AS id), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk), __dbsp_write_source_1 AS (SELECT id AS id, token AS token FROM seed) SELECT written.id FROM written',
+					sql: 'WITH RECURSIVE written AS (INSERT INTO audit (id, token) SELECT later.id AS id, later.token AS token FROM later WHERE later.token = ANY ($1) RETURNING audit.id AS id), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk), later AS (SELECT id AS id, token AS token FROM seed) SELECT written.id FROM written',
 				},
 				{
 					type: 'upsert_from',
 					layout: 'binding',
-					sql: 'WITH RECURSIVE written AS (INSERT INTO audit (id, token) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.token AS token FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.token = ANY ($1) ON CONFLICT (id) DO UPDATE SET token = excluded.token RETURNING audit.id AS id), __dbsp_write_source_1 AS (SELECT id AS id, token AS token FROM seed), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk) SELECT written.id FROM written',
+					sql: 'WITH RECURSIVE written AS (INSERT INTO audit (id, token) SELECT later.id AS id, later.token AS token FROM later WHERE later.token = ANY ($1) ON CONFLICT (id) DO UPDATE SET token = excluded.token RETURNING audit.id AS id), later AS (SELECT id AS id, token AS token FROM seed), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk) SELECT written.id FROM written',
 				},
 				{
 					type: 'upsert_from',
 					layout: 'cte',
-					sql: 'WITH RECURSIVE written AS (INSERT INTO audit (id, token) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.token AS token FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.token = ANY ($1) ON CONFLICT (id) DO UPDATE SET token = excluded.token RETURNING audit.id AS id), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk), __dbsp_write_source_1 AS (SELECT id AS id, token AS token FROM seed) SELECT written.id FROM written',
+					sql: 'WITH RECURSIVE written AS (INSERT INTO audit (id, token) SELECT later.id AS id, later.token AS token FROM later WHERE later.token = ANY ($1) ON CONFLICT (id) DO UPDATE SET token = excluded.token RETURNING audit.id AS id), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk), later AS (SELECT id AS id, token AS token FROM seed) SELECT written.id FROM written',
 				},
 			] as const;
 			for (const entry of cases) {
@@ -3240,8 +3229,9 @@ insert into probe_destination from snapshot | select id`;
 								type: entry.type,
 								table: 'audit',
 								source: 'later',
-								sourceQuery: fallback.query,
-								columns: ['id', 'token'],
+								...(entry.type === 'insert_from' || entry.layout === 'binding'
+									? { columns: ['id', 'token'] }
+									: {}),
 								conflictColumns: ['id'],
 								returning: ['id'],
 								where: any('token', ['warm']),
@@ -3266,9 +3256,7 @@ insert into probe_destination from snapshot | select id`;
 				).toEqual([{ id: 1, token: 'warm' }]);
 			}
 		} finally {
-			await client.query(
-				'DROP TABLE IF EXISTS pg_temp.audit, pg_temp.fallback_rows, pg_temp.seed',
-			);
+			await client.query('DROP TABLE IF EXISTS pg_temp.audit, pg_temp.seed');
 			client.release();
 		}
 	});
@@ -3308,7 +3296,6 @@ insert into probe_destination from snapshot | select id`;
 			const consumerModel = schema({
 				seed: { id, pair: redPair },
 				red_seed: { id, pair: redPair },
-				later: { id, pair: redPair },
 				audit: { id, pair: bluePair },
 				audit_red: { id, pair: redPair },
 			});
@@ -3327,20 +3314,19 @@ insert into probe_destination from snapshot | select id`;
 				from,
 				select: { type: 'fields', fields: ['id'] },
 			});
-			const fallback = redSource.query;
 			const cases = [
 				{
 					target: 'audit',
 					producer: source.query,
 					expectedId: 1,
-					sql: 'WITH RECURSIVE written AS (INSERT INTO audit (id, pair) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.pair AS pair FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.pair = CAST($1 AS pg_temp.pm_blue) RETURNING audit.id AS id), __dbsp_write_source_1 AS (SELECT id AS id, pair AS pair FROM seed), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk) SELECT written.id FROM written',
+					sql: 'WITH RECURSIVE written AS (INSERT INTO audit (id, pair) SELECT later.id AS id, later.pair AS pair FROM later WHERE later.pair = CAST($1 AS pg_temp.pm_blue) RETURNING audit.id AS id), later AS (SELECT id AS id, pair AS pair FROM seed), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk) SELECT written.id FROM written',
 					stored: [{ id: 1, pair: '(7,1.4)' }],
 				},
 				{
 					target: 'audit_red',
 					producer: redSource.query,
 					expectedId: 2,
-					sql: 'WITH RECURSIVE written AS (INSERT INTO audit_red (id, pair) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.pair AS pair FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.pair = CAST($1 AS pg_temp.pm_red) RETURNING audit_red.id AS id), __dbsp_write_source_1 AS (SELECT id AS id, pair AS pair FROM red_seed), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk) SELECT written.id FROM written',
+					sql: 'WITH RECURSIVE written AS (INSERT INTO audit_red (id, pair) SELECT later.id AS id, later.pair AS pair FROM later WHERE later.pair = CAST($1 AS pg_temp.pm_red) RETURNING audit_red.id AS id), later AS (SELECT id AS id, pair AS pair FROM red_seed), walk AS (SELECT seed.id FROM seed UNION SELECT walk.id FROM walk) SELECT written.id FROM written',
 					stored: [{ id: 2, pair: '(7,1)' }],
 				},
 			] as const;
@@ -3358,7 +3344,6 @@ insert into probe_destination from snapshot | select id`;
 								type: 'insert_from',
 								table: entry.target,
 								source: 'later',
-								sourceQuery: fallback,
 								columns: ['id', 'pair'],
 								returning: ['id'],
 								where: eq('pair', '(7,1.4)'),
@@ -3423,7 +3408,6 @@ insert into probe_destination from snapshot | select id`;
 							type: 'insert_from',
 							table: 'audit',
 							source: 'later',
-							sourceQuery: fallback,
 							columns: ['id', 'pair'],
 							returning: ['id'],
 							where: eq('pair', '(7,1.4)'),
@@ -3448,7 +3432,6 @@ insert into probe_destination from snapshot | select id`;
 				seed: { id, pair: bluePair },
 				red_seed: { id, pair: redPair },
 				walk: { id, pair: redPair },
-				later: { id, pair: redPair },
 				audit: { id, pair: bluePair },
 			});
 			const recursive = adapter.compile(recursiveBundle as never, {
@@ -3458,7 +3441,7 @@ insert into probe_destination from snapshot | select id`;
 				sql: recursive.sql,
 				parameters: recursive.parameters,
 			}).toStrictEqual({
-				sql: 'WITH RECURSIVE written AS (INSERT INTO audit (id, pair) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.pair AS pair FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.pair = CAST($1 AS pg_temp.pm_blue) RETURNING audit.id AS id), __dbsp_write_source_1 AS (SELECT id AS id, pair AS pair FROM walk), walk AS (SELECT id AS id, pair AS pair FROM seed UNION SELECT id AS id, pair AS pair FROM seed) SELECT written.id FROM written',
+				sql: 'WITH RECURSIVE written AS (INSERT INTO audit (id, pair) SELECT later.id AS id, later.pair AS pair FROM later WHERE later.pair = CAST($1 AS pg_temp.pm_blue) RETURNING audit.id AS id), later AS (SELECT id AS id, pair AS pair FROM walk), walk AS (SELECT id AS id, pair AS pair FROM seed UNION SELECT id AS id, pair AS pair FROM seed) SELECT written.id FROM written',
 				parameters: ['(7,1.4)'],
 			});
 			await expect(adapter.execute(recursive)).resolves.toEqual([{ id: 1 }]);
@@ -20763,6 +20746,1878 @@ copied | select id`;
 				)
 			).rows;
 
+		it('refuses a model relation on a namesake source query (#1024)', async () => {
+			const definition = schema(tables);
+			const { model } = definition;
+			const adapter = createPgAdapter(fixture, { model });
+			const sourceQuery: QueryIntent = {
+				type: 'select',
+				from: 'posts',
+				select: { type: 'fields', fields: ['id', 'score', 'key', 'uid'] },
+			};
+			const copy = {
+				type: 'insert_from',
+				table: 'archive',
+				source: 'users',
+				sourceQuery,
+			} as const;
+			expect(() =>
+				adapter.compileInsertFrom({
+					...copy,
+					where: { kind: 'exists', relation: 'writings' },
+				}),
+			).toThrow("local write source 'users' does not provide this relation");
+			const db = createOrm({ schema: definition, adapter });
+			const scalar = db
+				.select('posts')
+				.columns(['id'])
+				.where(
+					and(
+						eq('id', 1),
+						some(db.tables.users.writings, (writing) => {
+							if (!writing.uid)
+								throw new Error('Expected the posts.uid fixture column');
+							return eq(writing.uid, 1);
+						}),
+					),
+				)
+				.asExpr('matched');
+			expect(() =>
+				adapter.compileInsertFrom({ ...copy, where: eq('id', scalar) }),
+			).toThrow("local write source 'users' does not provide this relation");
+			const { sourceQuery: _sourceQuery, ...fromBinding } = copy;
+			expect(() =>
+				adapter.compile({
+					bindings: new Map([['users', sourceQuery]]),
+					mutation: {
+						...fromBinding,
+						where: { kind: 'exists', relation: 'writings' },
+					},
+				}),
+			).toThrow("local write source 'users' does not provide this relation");
+			expect(await archived()).toStrictEqual([]);
+			const control = adapter.compileInsertFrom({
+				...copy,
+				where: eq('id', 1),
+			});
+			expect([control.sql, control.parameters]).toStrictEqual([
+				'WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score, posts.key, posts.uid FROM posts) INSERT INTO archive (id, score, key, uid) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score, __dbsp_write_source_1.key AS key, __dbsp_write_source_1.uid AS uid FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.id = $1',
+				[1],
+			]);
+			await adapter.execute(control);
+			expect(await archived()).toStrictEqual([first]);
+		});
+
+		it.each(['insert_from', 'upsert_from'] as const)(
+			'resolves an explicit %s condition beside an unrelated peer (#1370)',
+			async (type) => {
+				const { model } = schema(tables);
+				const adapter = createPgAdapter(fixture, { model });
+				await fixture.query(`INSERT INTO posts VALUES (11, 42, '${key9}', 1)`);
+				const projected: QueryIntent = {
+					type: 'select',
+					from: 'posts',
+					select: { type: 'fields', fields: ['id', 'score'] },
+				};
+				const base = {
+					table: 'narrow',
+					source: 'fallback',
+					sourceQuery: { ...projected, where: eq('id', 11) },
+				} as const;
+				for (const { id, rows } of [
+					{ id: 17, rows: [] },
+					{ id: 11, rows: [{ id: 11, score: 42 }] },
+				]) {
+					const copy = { ...base, where: eq('id', id) };
+					const compiled = adapter.compile({
+						bindings: new Map([['peer', projected]]),
+						mutation:
+							type === 'insert_from'
+								? { ...copy, type }
+								: { ...copy, type, conflictColumns: ['id'] },
+					});
+					const onConflict =
+						type === 'upsert_from'
+							? ' ON CONFLICT (id) DO UPDATE SET score = excluded.score'
+							: '';
+					expect([compiled.sql, compiled.parameters]).toStrictEqual([
+						`WITH peer AS (SELECT posts.id, posts.score FROM posts), __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1) INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.id = $2${onConflict}`,
+						[11, id],
+					]);
+					await adapter.execute(compiled);
+					expect(
+						(await fixture.query('SELECT id, score FROM narrow')).rows,
+					).toStrictEqual(rows);
+				}
+			},
+		);
+
+		it.each(['insert_from', 'upsert_from'] as const)(
+			'requires the producer of an extracted writable binding for %s (#1601)',
+			async (type) => {
+				const { model } = schema(tables);
+				const adapter = createPgAdapter(fixture, { model });
+				await fixture.query(
+					`INSERT INTO archive VALUES (99, 99, '${key9}', 2)`,
+				);
+				const operation =
+					type === 'insert_from'
+						? 'insert into narrow'
+						: 'upsert into narrow on id';
+				const parsed = compileNql(
+					`insert into archive from posts where id = 1 | select id, score | bind picked
+${operation} from picked | select id`,
+					model,
+				);
+				const ast = parsed.ast;
+				if (ast?.mutation?.type !== type)
+					throw new Error(JSON.stringify(parsed.errors));
+				const mutation = ast.mutation;
+				expect(() =>
+					mutation.type === 'insert_from'
+						? adapter.compileInsertFrom(mutation)
+						: adapter.compileUpsertFrom(mutation),
+				).toThrow("Required NQL binding 'picked' is unavailable");
+				expect(() => adapter.compile({ mutation })).toThrow(
+					"Required NQL binding 'picked' is unavailable",
+				);
+				expect(
+					(await fixture.query('SELECT id FROM narrow')).rows,
+				).toStrictEqual([]);
+				const compiled = adapter.compile(ast);
+				const onConflict =
+					type === 'upsert_from'
+						? ' ON CONFLICT (id) DO UPDATE SET score = excluded.score'
+						: '';
+				expect([compiled.sql, compiled.parameters]).toStrictEqual([
+					`WITH __dbsp_write_source_1 AS (INSERT INTO archive (id, score, key, uid) SELECT id AS id, score AS score, key AS key, uid AS uid FROM posts WHERE posts.id = $1 RETURNING archive.id AS id, archive.score AS score) INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1${onConflict} RETURNING narrow.id AS id`,
+					[1],
+				]);
+				expect(await adapter.execute(compiled)).toStrictEqual([{ id: 1 }]);
+				expect(await archived()).toStrictEqual([
+					first,
+					{ id: 99, score: 99, key: key9, uid: 2 },
+				]);
+			},
+		);
+
+		it.each([
+			{
+				producer: 'posts | where id = 1 | select id, score | bind picked',
+				binding:
+					'picked AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1)',
+				id: 1,
+			},
+			{
+				producer:
+					'insert into archive from posts where id = 2 | select id, score | bind picked',
+				binding:
+					'picked AS (INSERT INTO archive (id, score, key, uid) SELECT id AS id, score AS score, key AS key, uid AS uid FROM posts WHERE posts.id = $1 RETURNING archive.id AS id, archive.score AS score)',
+				id: 2,
+			},
+		])(
+			'requires the producer of an extracted read relay (#1603) $id',
+			async ({ producer, binding, id }) => {
+				await fixture.query(
+					'CREATE TEMP TABLE picked (id int4, score int4); INSERT INTO picked VALUES (99, 99)',
+				);
+				const { model } = schema({ ...tables, picked: tables.narrow });
+				const adapter = createPgAdapter(fixture, { model });
+				const parsed = compileNql(
+					`${producer}
+picked | select id, score | bind relay
+insert into narrow from relay | select id`,
+					model,
+				);
+				const ast = parsed.ast;
+				if (ast?.mutation?.type !== 'insert_from')
+					throw new Error(JSON.stringify(parsed.errors));
+				const mutation = ast.mutation;
+				expect(() => adapter.compileInsertFrom(mutation)).toThrow(
+					"Required NQL binding 'relay' is unavailable",
+				);
+				const relay = ast.bindings?.get('relay');
+				if (relay === undefined) throw new Error('Expected the read relay');
+				expect(() =>
+					adapter.compile({ mutation, bindings: new Map([['relay', relay]]) }),
+				).toThrow("Required NQL binding 'picked' is unavailable");
+				expect(
+					(await fixture.query('SELECT id FROM narrow')).rows,
+				).toStrictEqual([]);
+				const compiled = adapter.compile(ast);
+				expect([compiled.sql, compiled.parameters]).toStrictEqual([
+					`WITH ${binding}, __dbsp_write_source_1 AS (SELECT picked.id, picked.score FROM picked) INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING narrow.id AS id`,
+					[id],
+				]);
+				expect(await adapter.execute(compiled)).toStrictEqual([{ id }]);
+			},
+		);
+
+		it('requires a WHERE peer even if the extracted source query is independent (#1605)', async () => {
+			await fixture.query(
+				'CREATE TEMP TABLE picked (id int4); INSERT INTO picked VALUES (2)',
+			);
+			const { model } = schema({ ...tables, picked: { id } });
+			const adapter = createPgAdapter(fixture, { model });
+			const parsed = compileNql(
+				`posts | where id = 1 | select id | bind picked
+posts | select id, score | bind independent
+insert into narrow from independent where id in (picked) | select id`,
+				model,
+			);
+			const ast = parsed.ast;
+			if (ast?.mutation?.type !== 'insert_from')
+				throw new Error(JSON.stringify(parsed.errors));
+			const mutation = ast.mutation;
+			expect(() => adapter.compile({ mutation })).toThrow(
+				"Required NQL binding 'picked' is unavailable",
+			);
+			expect((await fixture.query('SELECT id FROM narrow')).rows).toStrictEqual(
+				[],
+			);
+			const compiled = adapter.compile(ast);
+			expect([compiled.sql, compiled.parameters]).toStrictEqual([
+				'WITH picked AS (SELECT posts.id FROM posts WHERE posts.id = $1), __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts) INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.id = ANY (SELECT picked_subq_0.id FROM picked AS picked_subq_0) RETURNING narrow.id AS id',
+				[1],
+			]);
+			expect(await adapter.execute(compiled)).toStrictEqual([{ id: 1 }]);
+		});
+
+		it.each(['raw', 'issued'] as const)(
+			'keeps a supplied %s source beside a later recursive namesake (#1604)',
+			async (kind) => {
+				await fixture.query(
+					'CREATE TEMP TABLE seed (id int4, score int4); INSERT INTO seed VALUES (2, 99)',
+				);
+				const definition = schema({ ...tables, seed: tables.narrow });
+				const adapter = createPgAdapter(fixture, { model: definition.model });
+				const fields = (from: string): QueryIntent => ({
+					type: 'select',
+					from,
+					select: { type: 'fields', fields: ['id', 'score'] },
+				});
+				const filtered = schema(tables, undefined, {
+					defaultFilters: { posts: eq('score', 1) },
+				});
+				const issued = createOrm({ schema: filtered, adapter })
+					.select('posts')
+					.columns(['id', 'score'])
+					.where(gt('id', 0))
+					.asExpr('copy').intent;
+				if (issued.kind !== 'subquery')
+					throw new Error('Expected an issued read');
+				const compiled = adapter.compile({
+					bindings: new Map([['written', fields('narrow')]]),
+					mutationBindings: new Map([
+						[
+							'written',
+							{
+								type: 'insert_from',
+								table: 'narrow',
+								source: 'posts',
+								sourceQuery:
+									kind === 'issued'
+										? issued.query
+										: { ...fields('posts'), where: eq('id', 1) },
+								returning: ['id', 'score'],
+							},
+						],
+					]),
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: [
+							{
+								kind: 'rawCte',
+								name: 'posts',
+								base: fields('seed'),
+								step: fields('posts'),
+								unionAll: false,
+							},
+						],
+						query: fields('written'),
+					},
+				});
+				const expected =
+					kind === 'issued'
+						? {
+								condition: 'posts.score = $1 AND posts.id > $2',
+								parameters: [1, 0],
+								rows: [{ id: 2, score: 1 }],
+							}
+						: {
+								condition: 'posts.id = $1',
+								parameters: [1],
+								rows: [{ id: 1, score: 0 }],
+							};
+				expect([compiled.sql, compiled.parameters]).toStrictEqual([
+					`WITH RECURSIVE written AS (WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts WHERE ${expected.condition}) INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING narrow.id AS id, narrow.score AS score), __dbsp_write_source_2 AS (SELECT seed.id, seed.score FROM seed UNION SELECT __dbsp_write_source_2.id, __dbsp_write_source_2.score FROM __dbsp_write_source_2) SELECT written.id, written.score FROM written`,
+					expected.parameters,
+				]);
+				expect(await adapter.execute(compiled)).toStrictEqual(expected.rows);
+				expect(
+					(await fixture.query('SELECT id, score FROM narrow')).rows,
+				).toStrictEqual(expected.rows);
+			},
+		);
+
+		it.each(['insert_from', 'upsert_from'] as const)(
+			'keeps physical and local ranges in the separate scopes of %s',
+			async (type) => {
+				await fixture.query(`
+					CREATE TEMP TABLE seed (id int4, score int4);
+					CREATE TEMP TABLE peer (id int4, score int4);
+					CREATE TEMP TABLE source_rows (id int4, score int4);
+					INSERT INTO seed VALUES (1, 90), (2, 91);
+					INSERT INTO peer VALUES (2, 40);
+					INSERT INTO source_rows VALUES (1, 50), (2, 60)
+				`);
+				const { model } = schema({
+					...tables,
+					seed: tables.narrow,
+					peer: tables.narrow,
+					sourceRows: tables.narrow,
+				});
+				const adapter = createPgAdapter(fixture, {
+					model,
+					dbCasing: 'snake_case',
+				});
+				const fields = (from: string): QueryIntent => ({
+					type: 'select',
+					from,
+					select: { type: 'fields', fields: ['id', 'score'] },
+				});
+				const firstPost = { ...fields('posts'), where: eq('id', 1) };
+				const write = {
+					table: 'narrow',
+					columns: ['id', 'score'],
+					returning: ['id', 'score'],
+					...(type === 'upsert_from'
+						? { type, conflictColumns: ['id'] }
+						: { type }),
+				} as const;
+				const conflict =
+					type === 'upsert_from'
+						? ' ON CONFLICT (id) DO UPDATE SET score = excluded.score'
+						: '';
+				const predicate = adapter.compile({
+					bindings: new Map([
+						['control', { ...fields('seed'), where: eq('id', 1) }],
+						['written', fields('narrow')],
+					]),
+					mutationBindings: new Map([
+						[
+							'written',
+							{
+								...write,
+								source: 'posts',
+								sourceKind: 'declared',
+								where: inSubquery(
+									'id',
+									subquery('posts').where(eq('id', 1)).select('id'),
+								),
+							},
+						],
+					]),
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: [
+							{
+								kind: 'rawCte',
+								name: 'posts',
+								base: { ...fields('seed'), where: eq('id', 2) },
+								step: fields('posts'),
+								unionAll: false,
+							},
+						],
+						query: fields('written'),
+					},
+				});
+				expect
+					.soft([predicate.sql, predicate.parameters])
+					.toStrictEqual([
+						`WITH RECURSIVE control AS (SELECT seed.id, seed.score FROM seed WHERE seed.id = $1), written AS (INSERT INTO narrow (id, score) SELECT posts.id AS id, posts.score AS score FROM posts WHERE posts.id = ANY (SELECT posts_subq_0.id FROM posts AS posts_subq_0 WHERE posts_subq_0.id = $2)${conflict} RETURNING narrow.id AS id, narrow.score AS score), __dbsp_write_source_1 AS (SELECT seed.id, seed.score FROM seed WHERE seed.id = $3 UNION SELECT __dbsp_write_source_1.id, __dbsp_write_source_1.score FROM __dbsp_write_source_1) SELECT written.id, written.score FROM written`,
+						[1, 1, 2],
+					]);
+				expect
+					.soft(await adapter.execute(predicate))
+					.toStrictEqual([{ id: 1, score: 0 }]);
+				await fixture.query('TRUNCATE narrow');
+
+				const ordinary = adapter.compile({
+					bindings: new Map([
+						['peer', firstPost],
+						['written', fields('narrow')],
+					]),
+					mutationBindings: new Map([
+						['written', { ...write, source: 'peer' }],
+					]),
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: [
+							{ kind: 'simpleCte', name: 'witness', query: fields('peer') },
+							{ kind: 'simpleCte', name: 'peer', query: fields('peer') },
+						],
+						query: {
+							...fields('witness'),
+							select: {
+								type: 'expressions',
+								columns: [
+									exprRef('witness.id').as('id').intent,
+									exprRef('peer.score').as('finalScore').intent,
+								],
+							},
+							joins: [{ type: 'inner', table: 'peer', on: eq('peer.id', 2) }],
+						},
+					},
+				});
+				expect
+					.soft([ordinary.sql, ordinary.parameters])
+					.toStrictEqual([
+						`WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1), written AS (INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1${conflict} RETURNING narrow.id AS id, narrow.score AS score), witness AS (SELECT __dbsp_write_source_1.id, __dbsp_write_source_1.score FROM __dbsp_write_source_1), peer AS (SELECT peer.id, peer.score FROM peer) SELECT witness.id AS id, peer.score AS "finalScore" FROM witness JOIN peer AS peer ON peer.id = $2`,
+						[1, 2],
+					]);
+				expect
+					.soft(await adapter.execute(ordinary))
+					.toStrictEqual([{ id: 1, finalScore: 40 }]);
+				expect
+					.soft((await fixture.query('SELECT id, score FROM narrow')).rows)
+					.toStrictEqual([{ id: 1, score: 0 }]);
+				await fixture.query('TRUNCATE narrow');
+
+				const opaque = adapter.compile({
+					bindings: new Map([
+						['peer', firstPost],
+						['written', fields('narrow')],
+					]),
+					mutationBindings: new Map([
+						['written', { ...write, source: 'peer' }],
+					]),
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: [{ kind: 'simpleCte', name: 'peer', query: fields('seed') }],
+						query: {
+							...fields('peer'),
+							select: { type: 'expressions', columns: [raw('1', 'id').intent] },
+						},
+					},
+				});
+				expect
+					.soft([opaque.sql, opaque.parameters])
+					.toStrictEqual([
+						`WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1), written AS (INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1${conflict} RETURNING narrow.id AS id, narrow.score AS score), peer AS (SELECT seed.id, seed.score FROM seed) SELECT 1 AS id FROM peer`,
+						[1],
+					]);
+				expect
+					.soft(await adapter.execute(opaque))
+					.toStrictEqual([{ id: 1 }, { id: 1 }]);
+				await fixture.query('TRUNCATE narrow');
+
+				const retained = adapter.compile({
+					bindings: new Map([
+						['peer', { ...fields('peer'), where: eq('id', 2) }],
+						['written', fields('narrow')],
+					]),
+					mutationBindings: new Map([
+						['written', { ...write, source: 'peer' }],
+					]),
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: [
+							{
+								kind: 'rawCte',
+								name: 'peer',
+								base: { ...fields('seed'), where: eq('id', 2) },
+								step: fields('peer'),
+								unionAll: false,
+							},
+						],
+						query: fields('written'),
+					},
+				});
+				expect
+					.soft([retained.sql, retained.parameters])
+					.toStrictEqual([
+						`WITH RECURSIVE __dbsp_write_source_1 AS (SELECT peer.id, peer.score FROM peer WHERE peer.id = $1), written AS (INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1${conflict} RETURNING narrow.id AS id, narrow.score AS score), __dbsp_write_source_2 AS (SELECT seed.id, seed.score FROM seed WHERE seed.id = $2 UNION SELECT __dbsp_write_source_2.id, __dbsp_write_source_2.score FROM __dbsp_write_source_2) SELECT written.id, written.score FROM written`,
+						[2, 2],
+					]);
+				expect
+					.soft(await adapter.execute(retained))
+					.toStrictEqual([{ id: 2, score: 40 }]);
+				await fixture.query('TRUNCATE narrow');
+
+				const supplied = adapter.compile({
+					bindings: new Map([
+						['source_rows', { ...fields('seed'), where: eq('id', 1) }],
+					]),
+					mutation: {
+						...write,
+						source: 'copy',
+						sourceQuery: fields('sourceRows'),
+						where: inSubquery('id', subquery('source_rows').select('id')),
+					},
+				});
+				expect
+					.soft([supplied.sql, supplied.parameters])
+					.toStrictEqual([
+						`WITH __dbsp_write_source_2 AS (SELECT seed.id, seed.score FROM seed WHERE seed.id = $1), __dbsp_write_source_1 AS (SELECT source_rows.id, source_rows.score FROM source_rows) INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 WHERE __dbsp_write_source_1.id = ANY (SELECT source_rows_subq_0.id FROM __dbsp_write_source_2 AS source_rows_subq_0)${conflict} RETURNING narrow.id AS id, narrow.score AS score`,
+						[1],
+					]);
+				expect(await adapter.execute(supplied)).toStrictEqual([
+					{ id: 1, score: 50 },
+				]);
+			},
+		);
+
+		it('preserves local peers inside supplied read bodies', async () => {
+			await fixture.query(`
+				CREATE TEMP TABLE seed (id int4, score int4);
+				CREATE TEMP TABLE peer (id int4, score int4);
+				CREATE TEMP TABLE source_rows (id int4, score int4);
+				INSERT INTO seed VALUES (1, 90), (2, 91);
+				INSERT INTO peer VALUES (3, 75);
+				INSERT INTO source_rows VALUES (1, 50), (2, 60)
+			`);
+			const definition = schema({
+				...tables,
+				seed: tables.narrow,
+				peer: tables.narrow,
+				sourceRows: tables.narrow,
+			});
+			const adapter = createPgAdapter(fixture, {
+				model: definition.model,
+				dbCasing: 'snake_case',
+			});
+			const db = createOrm({ schema: definition, adapter });
+			const fields = (from: string): QueryIntent => ({
+				type: 'select',
+				from,
+				select: { type: 'fields', fields: ['id', 'score'] },
+			});
+			const write = {
+				type: 'insert_from',
+				table: 'narrow',
+				columns: ['id', 'score'],
+				returning: ['id', 'score'],
+				source: 'copy',
+			} as const;
+			const peer = db
+				.select('peer')
+				.columns(['id', 'score'])
+				.asExpr('read').intent;
+			const qualified = db
+				.withSchema('pg_temp')
+				.select('sourceRows')
+				.columns(['id', 'score'])
+				.where(inSubquery('id', subquery('source_rows').select('id')))
+				.asExpr('read').intent;
+			if (peer.kind !== 'subquery' || qualified.kind !== 'subquery')
+				throw new Error('Expected the issued reads');
+			const recursive = adapter.compile({
+				bindings: new Map([['written', fields('narrow')]]),
+				mutationBindings: new Map([
+					['written', { ...write, sourceQuery: peer.query }],
+				]),
+				cteQuery: {
+					kind: 'cteQuery',
+					ctes: [
+						{
+							kind: 'rawCte',
+							name: 'peer',
+							base: {
+								...fields('seed'),
+								where: eq('id', 2),
+								select: {
+									type: 'expressions',
+									columns: [
+										exprRef('seed.id').as('id').intent,
+										exprRef('seed.score').as('score').intent,
+									],
+								},
+							},
+							step: fields('peer'),
+							unionAll: false,
+						},
+					],
+					query: fields('written'),
+				},
+			});
+			expect
+				.soft([recursive.sql, recursive.parameters])
+				.toStrictEqual([
+					'WITH RECURSIVE written AS (WITH __dbsp_write_source_1 AS (SELECT peer.id, peer.score FROM peer) INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING narrow.id AS id, narrow.score AS score), peer AS (SELECT seed.id AS id, seed.score AS score FROM seed WHERE seed.id = $1 UNION SELECT peer.id, peer.score FROM peer) SELECT written.id, written.score FROM written',
+					[2],
+				]);
+			expect(await adapter.execute(recursive)).toStrictEqual([
+				{ id: 2, score: 91 },
+			]);
+			const scoped = adapter.compile(
+				{
+					bindings: new Map([
+						['source_rows', { ...fields('seed'), where: eq('id', 1) }],
+					]),
+					mutation: { ...write, sourceQuery: qualified.query },
+				},
+				{ schemaName: 'pg_temp' },
+			);
+			expect
+				.soft([scoped.sql, scoped.parameters])
+				.toStrictEqual([
+					'WITH source_rows AS (SELECT seed.id, seed.score FROM pg_temp.seed WHERE seed.id = $1), __dbsp_write_source_1 AS (SELECT source_rows.id, source_rows.score FROM pg_temp.source_rows WHERE source_rows.id = ANY (SELECT source_rows_subq_0.id FROM source_rows AS source_rows_subq_0)) INSERT INTO pg_temp.narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING narrow.id AS id, narrow.score AS score',
+					[1],
+				]);
+			expect(await adapter.execute(scoped)).toStrictEqual([
+				{ id: 1, score: 50 },
+			]);
+		});
+
+		it('refuses an ambiguous supplied physical root before writing', async () => {
+			await fixture.query(`
+				CREATE TEMP TABLE seed (id int4, score int4);
+				CREATE TEMP TABLE picked (id int4, score int4);
+				INSERT INTO seed VALUES (2, 91);
+				INSERT INTO picked VALUES (1, 30), (2, 60)
+			`);
+			const definition = schema({ ...tables, seed: tables.narrow });
+			const issuer = schema({ picked: tables.narrow }, undefined, {
+				defaultFilters: { picked: eq('id', 1) },
+			});
+			const adapter = createPgAdapter(fixture, { model: definition.model });
+			const db = createOrm({ schema: issuer, adapter });
+			const fields = (from: string): QueryIntent => ({
+				type: 'select',
+				from,
+				select: { type: 'fields', fields: ['id', 'score'] },
+			});
+			const query = db
+				.select('picked')
+				.columns(['id', 'score'])
+				.asExpr('read').intent;
+			const nested = db
+				.withSchema('pg_temp')
+				.select('picked')
+				.columns(['id', 'score'])
+				.where(inSubquery('id', subquery('picked').select('id')))
+				.asExpr('read').intent;
+			if (query.kind !== 'subquery' || nested.kind !== 'subquery')
+				throw new Error('Expected the issued reads');
+			const compile = (
+				name: string,
+				sourceQuery: QueryIntent,
+				model = definition.model,
+				schemaName?: string,
+			) =>
+				adapter.compile(
+					{
+						bindings: new Map([['written', fields('narrow')]]),
+						mutationBindings: new Map([
+							[
+								'written',
+								{
+									type: 'insert_from',
+									table: 'narrow',
+									source: 'picked',
+									sourceQuery,
+									columns: ['id', 'score'],
+									returning: ['id', 'score'],
+								},
+							],
+						]),
+						cteQuery: {
+							kind: 'cteQuery',
+							ctes: [
+								{
+									kind: 'rawCte',
+									name,
+									base: {
+										...fields('seed'),
+										select: {
+											type: 'expressions',
+											columns: [
+												exprRef('id').as('id').intent,
+												exprRef('score').as('score').intent,
+											],
+										},
+									},
+									step: fields(name),
+									unionAll: false,
+								},
+							],
+							query: fields('written'),
+						},
+					},
+					{ model, ...(schemaName !== undefined && { schemaName }) },
+				);
+			expect(() => compile('picked', query.query)).toThrow(
+				"The supplied read of 'picked' cannot be distinguished from its recursive namesake",
+			);
+			const both = schema({
+				...tables,
+				seed: tables.narrow,
+				picked: tables.narrow,
+			});
+			expect(() =>
+				compile('picked', nested.query, both.model, 'pg_temp'),
+			).toThrow(
+				"The supplied read of 'picked' cannot be distinguished from its recursive namesake",
+			);
+			expect((await fixture.query('SELECT id FROM narrow')).rows).toStrictEqual(
+				[],
+			);
+			const control = compile('walk', query.query);
+			expect([control.sql, control.parameters]).toStrictEqual([
+				'WITH RECURSIVE written AS (WITH __dbsp_write_source_1 AS (SELECT picked.id, picked.score FROM picked WHERE picked.id = $1) INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING narrow.id AS id, narrow.score AS score), walk AS (SELECT id AS id, score AS score FROM seed UNION SELECT walk.id, walk.score FROM walk) SELECT written.id, written.score FROM written',
+				[1],
+			]);
+			expect(await adapter.execute(control)).toStrictEqual([
+				{ id: 1, score: 30 },
+			]);
+		});
+
+		it('keeps a writable producer and a homonymous recursive final CTE (#1597)', async () => {
+			await fixture.query(
+				'CREATE TEMP TABLE seed (id int4, score int4); INSERT INTO seed VALUES (1, 0), (2, 0)',
+			);
+			const { model } = schema({ ...tables, seed: tables.narrow });
+			const adapter = createPgAdapter(fixture, { model });
+			const parsed = compileNql(
+				`insert into archive from posts where id = 2 | select id, score | bind written
+insert into narrow from written | select id, score | bind copied
+copied | select id, score`,
+				model,
+			);
+			const ast = parsed.ast;
+			if (ast?.query === undefined)
+				throw new Error(JSON.stringify(parsed.errors));
+			const { query, ...bundle } = ast;
+			const fields = (from: string): QueryIntent => ({
+				type: 'select',
+				from,
+				select: { type: 'fields', fields: ['id', 'score'] },
+			});
+			const compiled = adapter.compile({
+				...bundle,
+				cteQuery: {
+					kind: 'cteQuery',
+					ctes: [
+						{
+							kind: 'rawCte',
+							name: 'written',
+							base: fields('seed'),
+							step: fields('written'),
+							unionAll: false,
+						},
+					],
+					query: {
+						...query,
+						select: {
+							type: 'expressions',
+							columns: [
+								exprRef('copied.id').as('id').intent,
+								exprRef('copied.score').as('copiedScore').intent,
+								exprRef('walk.score').as('recursiveScore').intent,
+							],
+						},
+						joins: [
+							{
+								type: 'inner',
+								table: 'written',
+								alias: 'walk',
+								on: eq('copied.id', exprRef('walk.id')),
+							},
+						],
+					},
+				},
+			});
+			expect([compiled.sql, compiled.parameters]).toStrictEqual([
+				'WITH RECURSIVE __dbsp_write_source_1 AS (INSERT INTO archive (id, score, key, uid) SELECT id AS id, score AS score, key AS key, uid AS uid FROM posts WHERE posts.id = $1 RETURNING archive.id AS id, archive.score AS score), copied AS (INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING narrow.id AS id, narrow.score AS score), written AS (SELECT seed.id, seed.score FROM seed UNION SELECT written.id, written.score FROM written) SELECT copied.id AS id, copied.score AS "copiedScore", walk.score AS "recursiveScore" FROM copied JOIN written AS walk ON copied.id = walk.id',
+				[2],
+			]);
+			expect(await adapter.execute(compiled)).toStrictEqual([
+				{ id: 2, copiedScore: 1, recursiveScore: 0 },
+			]);
+			expect(await archived()).toStrictEqual([second]);
+			expect(
+				(await fixture.query('SELECT id, score FROM narrow')).rows,
+			).toStrictEqual([{ id: 2, score: 1 }]);
+		});
+
+		it('keeps the physical WHERE address beside an aliased CTE output (#1606)', async () => {
+			await fixture.query(`
+				CREATE TEMP TABLE source_rows (id int4, score_value int4);
+				CREATE TEMP TABLE seed (id int4, score_value int4);
+				CREATE TEMP TABLE sink (id int4, score_value int4);
+				INSERT INTO source_rows VALUES (1, 0), (2, 1), (3, 0);
+				INSERT INTO seed VALUES (1, 3), (2, 3), (3, 4), (4, 3)
+			`);
+			const columns = { id, scoreValue: 'integer' } as const;
+			const { model } = schema({
+				sourceRows: columns,
+				seed: columns,
+				sink: columns,
+			});
+			const adapter = createPgAdapter(fixture, {
+				model,
+				dbCasing: 'snake_case',
+			});
+			const parsed = compileNql(
+				`seed | select id, scoreValue as scoreValue | bind source_rows
+insert into sink from sourceRows where scoreValue = 0 and id in (source_rows | where scoreValue = 3 | select id) | select id, scoreValue`,
+				model,
+			);
+			if (!parsed.ast) throw new Error(JSON.stringify(parsed.errors));
+			const compiled = adapter.compile(parsed.ast, {
+				schemaName: 'pg_temp',
+				defaultFilters: { sourceRows: eq('scoreValue', 0) },
+			});
+			expect([compiled.sql, compiled.parameters]).toStrictEqual([
+				'WITH source_rows AS (SELECT seed.id, seed.score_value AS "scoreValue" FROM pg_temp.seed) INSERT INTO pg_temp.sink (id, score_value) SELECT id AS id, score_value AS score_value FROM pg_temp.source_rows WHERE source_rows.score_value = $1 AND source_rows.score_value = $2 AND source_rows.id = ANY (SELECT source_rows_subq_0.id FROM source_rows AS source_rows_subq_0 WHERE source_rows_subq_0."scoreValue" = $3) RETURNING sink.id AS id, sink.score_value AS "scoreValue"',
+				[0, 0, 3],
+			]);
+			expect(await adapter.execute(compiled)).toStrictEqual([
+				{ id: 1, scoreValue: 0 },
+			]);
+			expect(
+				(await fixture.query('SELECT id, score_value FROM sink')).rows,
+			).toStrictEqual([{ id: 1, score_value: 0 }]);
+		});
+
+		it('keeps an extracted relation predicate from substituting a physical WHERE peer (#1605)', async () => {
+			const { model } = schema(tables);
+			const adapter = createPgAdapter(fixture, { model });
+			const parsed = compileNql(
+				`users | where id = 2 | select id, email | bind users
+posts | select id, score, key, uid | bind chosen
+insert into archive from chosen where some(author).email = 'a@x' | select id`,
+				model,
+			);
+			const ast = parsed.ast;
+			if (ast?.mutation?.type !== 'insert_from')
+				throw new Error(JSON.stringify(parsed.errors));
+			const mutation = ast.mutation;
+			expect(() => adapter.compile({ mutation })).toThrow(
+				"Required NQL binding 'users' is unavailable",
+			);
+			const compiled = adapter.compile(ast);
+			expect([compiled.sql, compiled.parameters]).toStrictEqual([
+				'WITH users AS (SELECT users.id, users.email FROM users WHERE users.id = $1), __dbsp_write_source_1 AS (SELECT posts.id, posts.score, posts.key, posts.uid FROM posts) INSERT INTO archive (id, score, key, uid) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score, __dbsp_write_source_1.key AS key, __dbsp_write_source_1.uid AS uid FROM __dbsp_write_source_1 WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE __dbsp_write_source_1.uid = users_exists_0.id AND users_exists_0.email = $2) RETURNING archive.id AS id',
+				[2, 'a@x'],
+			]);
+			expect(await adapter.execute(compiled)).toStrictEqual([]);
+			expect(await archived()).toStrictEqual([]);
+		});
+
+		it('requires a binding referenced only by a dotted write condition (#1605)', async () => {
+			const { model } = schema(tables);
+			const adapter = createPgAdapter(fixture, { model });
+			const parsed = compileNql(
+				`users | where id = 2 | select id, email | bind users
+insert into archive from posts where author.email = 'a@x' | select id`,
+				model,
+			);
+			const ast = parsed.ast;
+			if (ast?.mutation?.type !== 'insert_from')
+				throw new Error(JSON.stringify(parsed.errors));
+			const mutation = ast.mutation;
+			expect(() => adapter.compile({ mutation })).toThrow(
+				"Required NQL binding 'users' is unavailable",
+			);
+			const compiled = adapter.compile(ast);
+			expect([compiled.sql, compiled.parameters]).toStrictEqual([
+				'WITH users AS (SELECT users.id, users.email FROM users WHERE users.id = $1) INSERT INTO archive (id, score, key, uid) SELECT id AS id, score AS score, key AS key, uid AS uid FROM posts WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts.uid = users_exists_0.id AND users_exists_0.email = $2) RETURNING archive.id AS id',
+				[2, 'a@x'],
+			]);
+			expect(await adapter.execute(compiled)).toStrictEqual([]);
+			expect(await archived()).toStrictEqual([]);
+		});
+
+		it.each(['some(author).email', 'author.email'])(
+			'checks %s inside a detached write source read (#1603)',
+			async (field) => {
+				const { model } = schema(tables);
+				const adapter = createPgAdapter(fixture, { model });
+				const parsed = compileNql(
+					`users | where id = 2 | select id, email | bind users
+posts | where ${field} = 'a@x' | select id, score, key, uid | bind chosen
+insert into archive from chosen | select id`,
+					model,
+				);
+				const ast = parsed.ast;
+				const mutation = ast?.mutation;
+				const chosen = ast?.bindings?.get('chosen');
+				if (!ast || mutation?.type !== 'insert_from' || !chosen)
+					throw new Error(JSON.stringify(parsed.errors));
+				expect(() => adapter.compile({ mutation })).toThrow(
+					"Required NQL binding 'chosen' is unavailable",
+				);
+				expect(() =>
+					adapter.compile({
+						mutation,
+						bindings: new Map([['chosen', chosen]]),
+					}),
+				).toThrow("Required NQL binding 'users' is unavailable");
+				const compiled = adapter.compile(ast);
+				expect([compiled.sql, compiled.parameters]).toStrictEqual([
+					'WITH users AS (SELECT users.id, users.email FROM users WHERE users.id = $1), __dbsp_write_source_1 AS (SELECT posts.id, posts.score, posts.key, posts.uid FROM posts WHERE EXISTS (SELECT 1 FROM users AS users_exists_0 WHERE posts.uid = users_exists_0.id AND users_exists_0.email = $2)) INSERT INTO archive (id, score, key, uid) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score, __dbsp_write_source_1.key AS key, __dbsp_write_source_1.uid AS uid FROM __dbsp_write_source_1 RETURNING archive.id AS id',
+					[2, 'a@x'],
+				]);
+				expect(await adapter.execute(compiled)).toStrictEqual([]);
+				expect(await archived()).toStrictEqual([]);
+			},
+		);
+
+		it('does not execute a shadowed predecessor of a captured writable binding', async () => {
+			const { model } = schema(tables);
+			const adapter = createPgAdapter(fixture, { model });
+			const parsed = compileNql(
+				`insert into archive from posts where id = 1 | select id, score | bind first
+insert into narrow from first | select id, score | bind second
+second | select id, score`,
+				model,
+			);
+			if (!parsed.ast?.query) throw new Error(JSON.stringify(parsed.errors));
+			const { query, ...bundle } = parsed.ast;
+			const fields = (from: string): QueryIntent => ({
+				type: 'select',
+				from,
+				select: { type: 'fields', fields: ['id', 'score'] },
+			});
+			const compiled = adapter.compile({
+				...bundle,
+				runtimeBindings: new Map([
+					[
+						'second',
+						{
+							columns: ['id', 'score'],
+							rows: [{ id: 21, score: 9 }],
+							columnTypes: {
+								id: { kind: 'column', type: 'integer' },
+								score: { kind: 'column', type: 'integer' },
+							},
+						},
+					],
+				]),
+				cteQuery: {
+					kind: 'cteQuery',
+					ctes: [
+						{
+							kind: 'rawCte',
+							name: 'first',
+							base: fields('posts'),
+							step: fields('first'),
+							unionAll: false,
+						},
+					],
+					query,
+				},
+			});
+			expect([compiled.sql, compiled.parameters]).toStrictEqual([
+				'WITH RECURSIVE second(id, score) AS (SELECT NULL::integer AS id, NULL::integer AS score WHERE false UNION ALL VALUES (CAST($1 AS integer), CAST($2 AS integer))), first AS (SELECT posts.id, posts.score FROM posts UNION SELECT first.id, first.score FROM first) SELECT second.id, second.score FROM second',
+				[21, 9],
+			]);
+			expect(await adapter.execute(compiled)).toStrictEqual([
+				{ id: 21, score: 9 },
+			]);
+			expect(await archived()).toStrictEqual([]);
+		});
+
+		it('keeps named physical columns when the bundle adds an exact logical namesake', async () => {
+			await fixture.query(`
+				CREATE TEMP TABLE picked (id int4, score int4);
+				CREATE TEMP TABLE reversed (score int4, id int4);
+				INSERT INTO picked VALUES (11, 42)
+			`);
+			const { model } = schema({
+				...tables,
+				picked: tables.narrow,
+				reversed: { score: 'integer', id },
+			});
+			const adapter = createPgAdapter(fixture, { model });
+			const parsed = compileNql(
+				'insert into reversed from picked where id = 11 | select id, score',
+				model,
+			);
+			if (!parsed.ast) throw new Error(JSON.stringify(parsed.errors));
+			const compiled = adapter.compile({
+				...parsed.ast,
+				bindings: new Map([
+					[
+						'picked',
+						{
+							type: 'select',
+							from: 'posts',
+							select: { type: 'fields', fields: ['id', 'score'] },
+						},
+					],
+				]),
+			});
+			expect([compiled.sql, compiled.parameters]).toStrictEqual([
+				'WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts) INSERT INTO reversed (score, id) SELECT score AS score, id AS id FROM picked WHERE picked.id = $1 RETURNING reversed.id AS id, reversed.score AS score',
+				[11],
+			]);
+			expect(await adapter.execute(compiled)).toStrictEqual([
+				{ id: 11, score: 42 },
+			]);
+			expect(
+				(await fixture.query('SELECT id, score FROM reversed')).rows,
+			).toStrictEqual([{ id: 11, score: 42 }]);
+		});
+
+		it('keeps the physical root of a supplied source query beside a recursive namesake (#1604)', async () => {
+			await fixture.query(
+				'CREATE TEMP TABLE picked (id int4, score int4); INSERT INTO picked VALUES (11, 42)',
+			);
+			const { model } = schema({ ...tables, picked: tables.narrow });
+			const adapter = createPgAdapter(fixture, { model });
+			const fields = (from: string): QueryIntent => ({
+				type: 'select',
+				from,
+				select: { type: 'fields', fields: ['id', 'score'] },
+			});
+			const compiled = adapter.compile({
+				bindings: new Map([['written', fields('narrow')]]),
+				mutationBindings: new Map([
+					[
+						'written',
+						{
+							type: 'insert_from',
+							table: 'narrow',
+							source: 'picked',
+							sourceQuery: { ...fields('picked'), where: eq('id', 11) },
+							returning: ['id', 'score'],
+						},
+					],
+				]),
+				cteQuery: {
+					kind: 'cteQuery',
+					ctes: [
+						{
+							kind: 'rawCte',
+							name: 'picked',
+							base: fields('posts'),
+							step: fields('picked'),
+							unionAll: false,
+						},
+					],
+					query: fields('written'),
+				},
+			});
+			expect([compiled.sql, compiled.parameters]).toStrictEqual([
+				'WITH RECURSIVE written AS (WITH __dbsp_write_source_1 AS (SELECT picked.id, picked.score FROM picked WHERE picked.id = $1) INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING narrow.id AS id, narrow.score AS score), __dbsp_write_source_2 AS (SELECT posts.id, posts.score FROM posts UNION SELECT __dbsp_write_source_2.id, __dbsp_write_source_2.score FROM __dbsp_write_source_2) SELECT written.id, written.score FROM written',
+				[11],
+			]);
+			expect(await adapter.execute(compiled)).toStrictEqual([
+				{ id: 11, score: 42 },
+			]);
+			expect(
+				(await fixture.query('SELECT id, score FROM narrow')).rows,
+			).toStrictEqual([{ id: 11, score: 42 }]);
+		});
+
+		it.each(['membership', 'scalar', 'wrapped scalar'] as const)(
+			'keeps a legacy WHERE %s peer beside a recursive namesake (#1614)',
+			async (kind) => {
+				const definition = schema({ ...tables, peer: { id } });
+				const { model } = definition;
+				const adapter = createPgAdapter(fixture, { model });
+				const scalar = createOrm({ schema: definition, adapter })
+					.select('peer')
+					.columns(['id'])
+					.asExpr('read');
+				const ids = (from: string): QueryIntent => ({
+					type: 'select',
+					from,
+					select: { type: 'fields', fields: ['id'] },
+				});
+				const compiled = adapter.compile({
+					bindings: new Map([
+						['peer', { ...ids('posts'), where: eq('id', 1) }],
+						['written', ids('narrow')],
+					]),
+					mutationBindings: new Map([
+						[
+							'written',
+							{
+								type: 'insert_from',
+								table: 'narrow',
+								source: 'posts',
+								columns: ['id', 'score'],
+								where:
+									kind === 'membership'
+										? inSubquery('id', subquery('peer').select('id'))
+										: eq(
+												'id',
+												kind === 'wrapped scalar' ? fn('abs', scalar) : scalar,
+											),
+								returning: ['id'],
+							},
+						],
+					]),
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: [
+							{
+								kind: 'rawCte',
+								name: 'peer',
+								base: { ...ids('posts'), where: eq('id', 2) },
+								step: ids('peer'),
+								unionAll: false,
+							},
+						],
+						query: {
+							...ids('written'),
+							select: {
+								type: 'expressions',
+								columns: [
+									exprRef('written.id').as('id').intent,
+									exprRef('witness.id').as('recursiveId').intent,
+								],
+							},
+							joins: [
+								{
+									type: 'inner',
+									table: 'peer',
+									alias: 'witness',
+									on: eq('witness.id', 2),
+								},
+							],
+						},
+					},
+				});
+				const condition =
+					kind === 'membership'
+						? 'posts.id = ANY (SELECT peer_subq_0.id FROM __dbsp_write_source_1 AS peer_subq_0)'
+						: kind === 'wrapped scalar'
+							? 'posts.id = abs((SELECT peer_1.id FROM __dbsp_write_source_1 AS peer_1))'
+							: 'posts.id = (SELECT peer_1.id FROM __dbsp_write_source_1 AS peer_1)';
+				expect([compiled.sql, compiled.parameters]).toStrictEqual([
+					`WITH RECURSIVE __dbsp_write_source_1 AS (SELECT posts.id FROM posts WHERE posts.id = $1), written AS (INSERT INTO narrow (id, score) SELECT posts.id AS id, posts.score AS score FROM posts WHERE ${condition} RETURNING narrow.id AS id), peer AS (SELECT posts.id FROM posts WHERE posts.id = $2 UNION SELECT peer.id FROM peer) SELECT written.id AS id, witness.id AS "recursiveId" FROM written JOIN peer AS witness ON witness.id = $3`,
+					[1, 2, 2],
+				]);
+				expect(await adapter.execute(compiled)).toStrictEqual([
+					{ id: 1, recursiveId: 2 },
+				]);
+				expect(
+					(await fixture.query('SELECT id, score FROM narrow')).rows,
+				).toStrictEqual([{ id: 1, score: 0 }]);
+			},
+		);
+
+		it('keeps a legacy dotted WHERE relation on the earlier peer (#1614)', async () => {
+			await fixture.query(
+				"CREATE TEMP TABLE candidates (id int4, email text); INSERT INTO candidates VALUES (1, 'a@x'), (2, 'a@x')",
+			);
+			const { model } = schema({
+				...tables,
+				candidates: { id, email: 'text' },
+			});
+			const adapter = createPgAdapter(fixture, { model });
+			const fields = (from: string, ...columns: string[]): QueryIntent => ({
+				type: 'select',
+				from,
+				select: { type: 'fields', fields: columns },
+			});
+			const authors = fields('candidates', 'id', 'email');
+			const compiled = adapter.compile({
+				bindings: new Map([
+					['users', { ...authors, where: eq('id', 1) }],
+					['written', fields('narrow', 'id')],
+				]),
+				mutationBindings: new Map([
+					[
+						'written',
+						{
+							type: 'insert_from',
+							table: 'narrow',
+							source: 'posts',
+							columns: ['id', 'score'],
+							where: eq('author.email', 'a@x'),
+							returning: ['id'],
+						},
+					],
+				]),
+				cteQuery: {
+					kind: 'cteQuery',
+					ctes: [
+						{
+							kind: 'rawCte',
+							name: 'users',
+							base: { ...authors, where: eq('id', 2) },
+							step: fields('users', 'id', 'email'),
+							unionAll: false,
+						},
+					],
+					query: fields('written', 'id'),
+				},
+			});
+			expect
+				.soft([compiled.sql, compiled.parameters])
+				.toStrictEqual([
+					'WITH RECURSIVE __dbsp_write_source_1 AS (SELECT candidates.id, candidates.email FROM candidates WHERE candidates.id = $1), written AS (INSERT INTO narrow (id, score) SELECT posts.id AS id, posts.score AS score FROM posts WHERE EXISTS (SELECT 1 FROM __dbsp_write_source_1 AS users_exists_0 WHERE posts.uid = users_exists_0.id AND users_exists_0.email = $2) RETURNING narrow.id AS id), users AS (SELECT candidates.id, candidates.email FROM candidates WHERE candidates.id = $3 UNION SELECT users.id, users.email FROM users) SELECT written.id FROM written',
+					[1, 'a@x', 2],
+				]);
+			expect(await adapter.execute(compiled)).toStrictEqual([{ id: 1 }]);
+		});
+
+		it.each(['relay', 'body', 'body predicate'] as const)(
+			'keeps the transitive legacy %s source beside a recursive namesake (#1619)',
+			async (kind) => {
+				await fixture.query(
+					'CREATE TEMP TABLE peer (id int4, score int4); INSERT INTO peer VALUES (3, 73)',
+				);
+				const { model } = schema({ ...tables, peer: tables.narrow });
+				const adapter = createPgAdapter(fixture, { model });
+				const fields = (from: string): QueryIntent => ({
+					type: 'select',
+					from,
+					select: { type: 'fields', fields: ['id', 'score'] },
+				});
+				const bindings = new Map<string, QueryIntent>([
+					['peer', { ...fields('posts'), where: eq('id', 1) }],
+				]);
+				if (kind === 'relay') bindings.set('relay', fields('peer'));
+				bindings.set('written', fields('narrow'));
+				const mutation = {
+					type: 'insert_from',
+					table: 'narrow',
+					columns: ['id', 'score'],
+					returning: ['id', 'score'],
+				} as const;
+				const sourceQuery =
+					kind === 'body predicate'
+						? {
+								...fields('posts'),
+								where: inSubquery('id', subquery('peer').select('id')),
+							}
+						: fields('peer');
+				const compiled = adapter.compile({
+					bindings,
+					mutationBindings: new Map([
+						[
+							'written',
+							kind === 'relay'
+								? { ...mutation, source: 'relay' }
+								: { ...mutation, source: 'copy', sourceQuery },
+						],
+					]),
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: [
+							{
+								kind: 'rawCte',
+								name: 'peer',
+								base: { ...fields('posts'), where: eq('id', 2) },
+								step: fields('peer'),
+								unionAll: false,
+							},
+						],
+						query: fields('written'),
+					},
+				});
+				const expectedSql =
+					kind === 'relay'
+						? 'WITH RECURSIVE __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1), relay AS (SELECT __dbsp_write_source_1.id, __dbsp_write_source_1.score FROM __dbsp_write_source_1), written AS (INSERT INTO narrow (id, score) SELECT relay.id AS id, relay.score AS score FROM relay RETURNING narrow.id AS id, narrow.score AS score), peer AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $2 UNION SELECT peer.id, peer.score FROM peer) SELECT written.id, written.score FROM written'
+						: kind === 'body predicate'
+							? 'WITH RECURSIVE __dbsp_write_source_2 AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1), written AS (WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = ANY (SELECT peer_subq_0.id FROM __dbsp_write_source_2 AS peer_subq_0)) INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING narrow.id AS id, narrow.score AS score), peer AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $2 UNION SELECT peer.id, peer.score FROM peer) SELECT written.id, written.score FROM written'
+							: 'WITH RECURSIVE __dbsp_write_source_2 AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1), written AS (WITH __dbsp_write_source_1 AS (SELECT __dbsp_write_source_2.id, __dbsp_write_source_2.score FROM __dbsp_write_source_2) INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING narrow.id AS id, narrow.score AS score), peer AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $2 UNION SELECT peer.id, peer.score FROM peer) SELECT written.id, written.score FROM written';
+				expect([compiled.sql, compiled.parameters]).toStrictEqual([
+					expectedSql,
+					[1, 2],
+				]);
+				expect(await adapter.execute(compiled)).toStrictEqual([
+					{ id: 1, score: 0 },
+				]);
+			},
+		);
+
+		it('refuses unresolved scopes in a legacy transitive write read', async () => {
+			await fixture.query(
+				'CREATE TEMP TABLE dep (id int4, score int4); INSERT INTO dep VALUES (3, 73)',
+			);
+			const { model } = schema({ ...tables, dep: tables.narrow });
+			const adapter = createPgAdapter(fixture, { model });
+			const fields = (from: string): QueryIntent => ({
+				type: 'select',
+				from,
+				select: { type: 'fields', fields: ['id', 'score'] },
+			});
+			const recursive = (name: string) =>
+				({
+					kind: 'rawCte',
+					name,
+					base: { ...fields('posts'), where: eq('id', 2) },
+					step: fields(name),
+					unionAll: false,
+				}) as const;
+			const write = {
+				type: 'insert_from',
+				table: 'narrow',
+				columns: ['id', 'score'],
+				returning: ['id'],
+			} as const;
+			const filter = inSubquery('id', subquery('peer').select('id'));
+			const count = {
+				function: 'count',
+				field: '*',
+				as: 'score',
+				filter,
+			} as const;
+			for (const select of [
+				{ type: 'aggregate', fields: ['id'], aggregates: [count] },
+				{
+					type: 'expressions',
+					columns: [
+						exprRef('id').as('id').intent,
+						{ kind: 'aggregate', ...count },
+					],
+				},
+			] satisfies NonNullable<QueryIntent['select']>[]) {
+				expect(() =>
+					adapter.compile({
+						bindings: new Map([
+							['peer', { ...fields('posts'), where: eq('id', 1) }],
+							['relay', { ...fields('posts'), select, groupBy: ['id'] }],
+							['written', fields('narrow')],
+						]),
+						mutationBindings: new Map([
+							['written', { ...write, source: 'relay' }],
+						]),
+						cteQuery: {
+							kind: 'cteQuery',
+							ctes: [recursive('peer')],
+							query: fields('written'),
+						},
+					}),
+				).toThrow(
+					"The aggregate filter reads an earlier binding 'peer' with a final CTE namesake",
+				);
+			}
+			expect(() =>
+				adapter.compile({
+					bindings: new Map([
+						['relay', fields('dep')],
+						['peer', fields('relay')],
+						['written', fields('narrow')],
+					]),
+					mutationBindings: new Map([
+						['written', { ...write, source: 'peer' }],
+					]),
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: [recursive('peer'), recursive('dep')],
+						query: fields('written'),
+					},
+				}),
+			).toThrow(
+				"The read binding 'relay' uses the physical table 'dep' with a recursive CTE namesake",
+			);
+			expect((await fixture.query('SELECT id FROM narrow')).rows).toStrictEqual(
+				[],
+			);
+			const direct = adapter.compile({
+				bindings: new Map([
+					['observed', fields('dep')],
+					['written', fields('narrow')],
+				]),
+				mutationBindings: new Map([
+					['written', { ...write, source: 'observed' }],
+				]),
+				cteQuery: {
+					kind: 'cteQuery',
+					ctes: [recursive('dep')],
+					query: {
+						type: 'select',
+						from: 'written',
+						select: { type: 'fields', fields: ['id'] },
+					},
+				},
+			});
+			expect([direct.sql, direct.parameters]).toStrictEqual([
+				'WITH RECURSIVE observed AS (SELECT dep.id, dep.score FROM dep), written AS (INSERT INTO narrow (id, score) SELECT observed.id AS id, observed.score AS score FROM observed RETURNING narrow.id AS id), dep AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1 UNION SELECT dep.id, dep.score FROM dep) SELECT written.id FROM written',
+				[2],
+			]);
+			expect(await adapter.execute(direct)).toStrictEqual([{ id: 2 }]);
+			expect(
+				(await fixture.query('SELECT id, score FROM narrow')).rows,
+			).toStrictEqual([{ id: 2, score: 1 }]);
+		});
+
+		it('refuses conflicting column labels in the body of an ordinary CTE namesake', async () => {
+			await fixture.query(
+				'CREATE TEMP TABLE coded (id int4, score_value int4); INSERT INTO coded VALUES (2, 45)',
+			);
+			const { model } = schema({
+				...tables,
+				coded: { id, scoreValue: 'integer' },
+			});
+			const adapter = createPgAdapter(fixture, {
+				model,
+				dbCasing: 'snake_case',
+			});
+			const source: QueryIntent = {
+				type: 'select',
+				from: 'coded',
+				select: { type: 'fields', fields: ['id', 'scoreValue'] },
+			};
+			expect(() =>
+				adapter.compile({
+					bindings: new Map([
+						[
+							'coded',
+							{
+								...source,
+								from: 'posts',
+								select: {
+									type: 'expressions',
+									columns: [
+										exprRef('id').as('id').intent,
+										exprRef('score').as('scoreValue').intent,
+									],
+								},
+							},
+						],
+						[
+							'written',
+							{
+								...source,
+								from: 'narrow',
+								select: { type: 'fields', fields: ['id'] },
+							},
+						],
+					]),
+					mutationBindings: new Map([
+						[
+							'written',
+							{
+								type: 'insert_from',
+								table: 'narrow',
+								source: 'coded',
+								columns: ['id'],
+								returning: ['id'],
+							},
+						],
+					]),
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: [{ kind: 'simpleCte', name: 'coded', query: source }],
+						query: source,
+					},
+				}),
+			).toThrow(
+				"The CTE 'coded' reads column 'scoreValue' with different physical and binding labels",
+			);
+			expect((await fixture.query('SELECT id FROM narrow')).rows).toStrictEqual(
+				[],
+			);
+		});
+
+		it('keeps legacy recursive insert and upsert admission without a supplied body', async () => {
+			const { model } = schema(tables);
+			const adapter = createPgAdapter(fixture, { model });
+			const fields = (from: string): QueryIntent => ({
+				type: 'select',
+				from,
+				select: { type: 'fields', fields: ['id', 'score'] },
+			});
+			const source = { table: 'narrow', source: 'only_cte', returning: ['id'] };
+			const insert = { type: 'insert_from', ...source } as const;
+			const upsert = {
+				type: 'upsert_from',
+				...source,
+				conflictColumns: ['id'],
+			} as const;
+			const bundle = (
+				mutation: typeof insert | typeof upsert,
+			): CompiledNqlQuery => ({
+				bindings: new Map([['written', fields('narrow')]]),
+				mutationBindings: new Map([['written', mutation]]),
+				cteQuery: {
+					kind: 'cteQuery',
+					ctes: [
+						{
+							kind: 'rawCte',
+							name: 'only_cte',
+							base: fields('posts'),
+							step: fields('only_cte'),
+							unionAll: false,
+						},
+					],
+					query: {
+						type: 'select',
+						from: 'written',
+						select: { type: 'fields', fields: ['id'] },
+						orderBy: [{ field: 'id', direction: 'asc' }],
+					},
+				},
+			});
+			expect(() => adapter.compile(bundle(insert))).toThrow(
+				"source 'only_cte' is missing from the model",
+			);
+			const columns = ['id', 'score'];
+			for (const mutation of [
+				{ ...insert, columns },
+				upsert,
+				{ ...upsert, columns },
+			]) {
+				await fixture.query('TRUNCATE narrow');
+				const compiled = adapter.compile(bundle(mutation));
+				const conflict =
+					mutation.type === 'upsert_from'
+						? ' ON CONFLICT (id) DO UPDATE SET score = excluded.score'
+						: '';
+				expect([compiled.sql, compiled.parameters]).toStrictEqual([
+					`WITH RECURSIVE written AS (INSERT INTO narrow (id, score) SELECT only_cte.id AS id, only_cte.score AS score FROM only_cte${conflict} RETURNING narrow.id AS id), only_cte AS (SELECT posts.id, posts.score FROM posts UNION SELECT only_cte.id, only_cte.score FROM only_cte) SELECT written.id FROM written ORDER BY written.id ASC`,
+					[],
+				]);
+				expect(await adapter.execute(compiled)).toStrictEqual([
+					{ id: 1 },
+					{ id: 2 },
+				]);
+				expect(
+					(await fixture.query('SELECT id, score FROM narrow ORDER BY id'))
+						.rows,
+				).toStrictEqual([
+					{ id: 1, score: 0 },
+					{ id: 2, score: 1 },
+				]);
+			}
+		});
+
+		it('keeps legacy recursive upsert inference when a second source query needs assembly (#1615)', async () => {
+			const { model } = schema(tables);
+			const adapter = createPgAdapter(fixture, { model });
+			const fields = (from: string, ...columns: string[]): QueryIntent => ({
+				type: 'select',
+				from,
+				select: { type: 'fields', fields: columns },
+			});
+			const picked = fields('posts', 'id', 'score', 'key', 'uid');
+			const compiled = adapter.compile({
+				bindings: new Map([
+					['copied', fields('archive', 'id')],
+					['written', fields('narrow', 'id')],
+				]),
+				mutationBindings: new Map([
+					[
+						'copied',
+						{
+							type: 'insert_from',
+							table: 'archive',
+							source: 'bridge',
+							sourceQuery: { ...picked, where: eq('id', 2) },
+							returning: ['id'],
+						},
+					],
+					[
+						'written',
+						{
+							type: 'upsert_from',
+							table: 'narrow',
+							source: 'later',
+							conflictColumns: ['id'],
+							returning: ['id'],
+						},
+					],
+				]),
+				cteQuery: {
+					kind: 'cteQuery',
+					ctes: [
+						{
+							kind: 'rawCte',
+							name: 'later',
+							base: fields('posts', 'id', 'score', 'uid'),
+							step: fields('later', 'id', 'score', 'uid'),
+							unionAll: false,
+						},
+					],
+					query: {
+						...fields('written', 'id'),
+						orderBy: [{ field: 'id', direction: 'asc' }],
+					},
+				},
+			});
+			expect([compiled.sql, compiled.parameters]).toStrictEqual([
+				'WITH RECURSIVE copied AS (WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score, posts.key, posts.uid FROM posts WHERE posts.id = $1) INSERT INTO archive (id, score, key, uid) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score, __dbsp_write_source_1.key AS key, __dbsp_write_source_1.uid AS uid FROM __dbsp_write_source_1 RETURNING archive.id AS id), written AS (INSERT INTO narrow (id, score) SELECT later.id AS id, later.score AS score FROM later ON CONFLICT (id) DO UPDATE SET score = excluded.score RETURNING narrow.id AS id), later AS (SELECT posts.id, posts.score, posts.uid FROM posts UNION SELECT later.id, later.score, later.uid FROM later) SELECT written.id FROM written ORDER BY written.id ASC',
+				[2],
+			]);
+			expect(await adapter.execute(compiled)).toStrictEqual([
+				{ id: 1 },
+				{ id: 2 },
+			]);
+			expect(await archived()).toStrictEqual([second]);
+			expect(
+				(await fixture.query('SELECT id, score FROM narrow ORDER BY id')).rows,
+			).toStrictEqual([
+				{ id: 1, score: 0 },
+				{ id: 2, score: 1 },
+			]);
+		});
+
+		it.each(['insert_from', 'upsert_from'] as const)(
+			'uses independently previewed write columns in a legacy forward %s',
+			async (type) => {
+				await fixture.query(
+					'CREATE TEMP TABLE expanded (id int4 PRIMARY KEY, score int4, extra int4)',
+				);
+				const { model } = schema({
+					...tables,
+					expanded: { ...tables.narrow, extra: 'integer' },
+				});
+				const adapter = createPgAdapter(fixture, { model });
+				const fields = (from: string, ...columns: string[]): QueryIntent => ({
+					type: 'select',
+					from,
+					select: { type: 'fields', fields: columns },
+				});
+				const compile = (later: QueryIntent, columns?: readonly string[]) =>
+					adapter.compile({
+						bindings: new Map([
+							['written', fields('expanded', 'id')],
+							['later', later],
+						]),
+						mutationBindings: new Map([
+							[
+								'written',
+								{
+									...(type === 'upsert_from'
+										? { type, conflictColumns: ['id'] }
+										: { type }),
+									table: 'expanded',
+									source: 'later',
+									...(columns !== undefined && { columns }),
+									returning: ['id'],
+								},
+							],
+						]),
+						cteQuery: {
+							kind: 'cteQuery',
+							ctes: [
+								{
+									kind: 'rawCte',
+									name: 'walk',
+									base: fields('users', 'id'),
+									step: fields('walk', 'id'),
+									unionAll: false,
+								},
+							],
+							query: {
+								...fields('written', 'id'),
+								orderBy: [{ field: 'id', direction: 'asc' }],
+							},
+						},
+					});
+				const projected = fields('posts', 'id', 'score');
+				const partial: QueryIntent = {
+					...projected,
+					select: {
+						type: 'expressions',
+						columns: [
+							exprRef('id').as('id').intent,
+							{ kind: 'column', column: 'score' },
+						],
+					},
+				};
+				expect(() => compile(partial)).toThrow(
+					"The recursive write source 'later' has an incomplete projection",
+				);
+				expect(() => compile(projected, [])).toThrow(
+					type === 'insert_from'
+						? 'empty column list'
+						: 'columns must name at least one column',
+				);
+				expect(
+					(await fixture.query('SELECT id FROM expanded')).rows,
+				).toStrictEqual([]);
+				const compiled = compile(projected);
+				const conflict =
+					type === 'upsert_from'
+						? ' ON CONFLICT (id) DO UPDATE SET score = excluded.score'
+						: '';
+				expect([compiled.sql, compiled.parameters]).toStrictEqual([
+					`WITH RECURSIVE written AS (INSERT INTO expanded (id, score) SELECT later.id AS id, later.score AS score FROM later${conflict} RETURNING expanded.id AS id), later AS (SELECT posts.id, posts.score FROM posts), walk AS (SELECT users.id FROM users UNION SELECT walk.id FROM walk) SELECT written.id FROM written ORDER BY written.id ASC`,
+					[],
+				]);
+				expect(await adapter.execute(compiled)).toStrictEqual([
+					{ id: 1 },
+					{ id: 2 },
+				]);
+				expect(
+					(
+						await fixture.query(
+							'SELECT id, score, extra FROM expanded ORDER BY id',
+						)
+					).rows,
+				).toStrictEqual([
+					{ id: 1, score: 0, extra: null },
+					{ id: 2, score: 1, extra: null },
+				]);
+			},
+		);
+
+		it('keeps an empty captured write source available to the following write', async () => {
+			const migration = fixtureOrm()
+				.nql`insert into archive from posts where id = ${99} | select id, score | bind captured
+insert into narrow from captured | select id`;
+			const preview = migration.dump();
+			if (!('parameters' in preview))
+				throw new Error('Expected a mutation preview');
+			expect([preview.sql, preview.parameters]).toStrictEqual([
+				'WITH __dbsp_write_source_1(id, score) AS (SELECT NULL::integer AS id, NULL::integer AS score WHERE false) INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING narrow.id AS id',
+				[],
+			]);
+			expect(await migration.all()).toStrictEqual([]);
+			expect(await archived()).toStrictEqual([]);
+			expect((await fixture.query('SELECT id FROM narrow')).rows).toStrictEqual(
+				[],
+			);
+		});
+
+		it('keeps an earlier materialized source over a duplicate query and a model filter', async () => {
+			await fixture.query('INSERT INTO narrow VALUES (2, 1)');
+			const { model } = schema(tables);
+			const adapter = createPgAdapter(fixture, { model });
+			const fields = (from: string): QueryIntent => ({
+				type: 'select',
+				from,
+				select: { type: 'fields', fields: ['id', 'score'] },
+			});
+			const compiled = adapter.compile(
+				{
+					bindings: new Map([['posts', fields('narrow')]]),
+					mutation: {
+						type: 'insert_from',
+						table: 'archive',
+						source: 'posts',
+						sourceQuery: { ...fields('posts'), where: eq('id', 1) },
+						columns: ['id', 'score'],
+						returning: ['id'],
+					},
+				},
+				{ defaultFilters: { posts: eq('score', 0) } },
+			);
+			expect([compiled.sql, compiled.parameters]).toStrictEqual([
+				'WITH __dbsp_write_source_1 AS (SELECT narrow.id, narrow.score FROM narrow) INSERT INTO archive (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING archive.id AS id',
+				[],
+			]);
+			expect(await adapter.execute(compiled)).toStrictEqual([{ id: 2 }]);
+			expect(
+				(await fixture.query('SELECT id, score FROM archive')).rows,
+			).toStrictEqual([{ id: 2, score: 1 }]);
+		});
+
+		it('disambiguates a physical upsert while preserving private name refusals', async () => {
+			const columns = { id, score: 'integer' } as const;
+			await fixture.query(
+				'CREATE TEMP TABLE source_rows (id int4, score int4); INSERT INTO source_rows VALUES (1, 71), (99, 99)',
+			);
+			const { model } = schema({ ...tables, sourceRows: columns });
+			const adapter = createPgAdapter(fixture, {
+				model,
+				dbCasing: 'snake_case',
+			});
+			const text = `posts | select id, score | bind __dbsp_write_source_1
+posts | select id, score | bind source_rows`;
+			const copy =
+				'upsert into narrow on id from sourceRows where id in (source_rows | select id) | select id';
+			const parsed = compileNql(`${text}\n${copy}`, model);
+			if (!parsed.ast) throw new Error(JSON.stringify(parsed.errors));
+			const compiled = adapter.compile(parsed.ast);
+			expect([compiled.sql, compiled.parameters]).toStrictEqual([
+				'WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts), __dbsp_write_source_2 AS (SELECT posts.id, posts.score FROM posts) INSERT INTO narrow (id, score) SELECT source_rows.id AS id, source_rows.score AS score FROM source_rows WHERE source_rows.id = ANY (SELECT source_rows_subq_0.id FROM __dbsp_write_source_2 AS source_rows_subq_0) ON CONFLICT (id) DO UPDATE SET score = excluded.score RETURNING narrow.id AS id',
+				[],
+			]);
+			expect(await adapter.execute(compiled)).toStrictEqual([{ id: 1 }]);
+			expect(
+				(await fixture.query('SELECT id, score FROM narrow')).rows,
+			).toStrictEqual([{ id: 1, score: 71 }]);
+			const mixed = compileNql(
+				`${text}
+insert into narrow from source_rows | select id | bind copied
+${copy}`,
+				model,
+			);
+			if (!mixed.ast) throw new Error(JSON.stringify(mixed.errors));
+			const mixedAst = mixed.ast;
+			expect(() => adapter.compile(mixedAst)).toThrow(
+				"Internal name '__dbsp_write_source_1' for binding 'source_rows' collides",
+			);
+		});
+
+		it('refuses opaque SQL only when a physical-source namesake must be renamed', async () => {
+			await fixture.query(
+				'CREATE TEMP TABLE source_rows (id int4, score int4); INSERT INTO source_rows VALUES (1, 71), (99, 99)',
+			);
+			const { model } = schema({ ...tables, sourceRows: tables.narrow });
+			const adapter = createPgAdapter(fixture, {
+				model,
+				dbCasing: 'snake_case',
+			});
+			const parsed = compileNql(
+				`posts | select id, score | bind source_rows
+insert into narrow from sourceRows where id in (source_rows | select id) | select id`,
+				model,
+			);
+			if (!parsed.ast) throw new Error(JSON.stringify(parsed.errors));
+			const opaque: QueryIntent = {
+				type: 'select',
+				from: 'posts',
+				select: {
+					type: 'expressions',
+					columns: [raw('(SELECT max(id) FROM source_rows)', 'id').intent],
+				},
+			};
+			const bundle = {
+				...parsed.ast,
+				bindings: new Map([
+					...(parsed.ast.bindings ?? []),
+					['opaque_peer', opaque],
+				]),
+			};
+			expect(() => adapter.compile(bundle)).toThrow(
+				"Opaque SQL can see the write source binding 'source_rows'. Use a structured reference or read the source table directly.",
+			);
+			expect((await fixture.query('SELECT id FROM narrow')).rows).toStrictEqual(
+				[],
+			);
+			const qualified = adapter.compile(bundle, { schemaName: 'pg_temp' });
+			expect([qualified.sql, qualified.parameters]).toStrictEqual([
+				'WITH source_rows AS (SELECT posts.id, posts.score FROM pg_temp.posts), opaque_peer AS (SELECT (SELECT max(id) FROM source_rows) AS id FROM pg_temp.posts) INSERT INTO pg_temp.narrow (id, score) SELECT id AS id, score AS score FROM pg_temp.source_rows WHERE source_rows.id = ANY (SELECT source_rows_subq_0.id FROM source_rows AS source_rows_subq_0) RETURNING narrow.id AS id',
+				[],
+			]);
+			expect(await adapter.execute(qualified)).toStrictEqual([{ id: 1 }]);
+		});
+
+		it('reserves an occupied physical range when disambiguating a write source', async () => {
+			await fixture.query(`
+				CREATE TEMP TABLE source_rows (id int4, score int4);
+				CREATE TEMP TABLE __dbsp_write_source_1 (id int4, score int4);
+				INSERT INTO source_rows VALUES (1, 71), (2, 72);
+				INSERT INTO __dbsp_write_source_1 VALUES (2, 98)
+			`);
+			const { model } = schema({
+				...tables,
+				sourceRows: tables.narrow,
+				__dbsp_write_source_1: tables.narrow,
+			});
+			const adapter = createPgAdapter(fixture, {
+				model,
+				dbCasing: 'snake_case',
+			});
+			const parsed = compileNql(
+				`__dbsp_write_source_1 | select id, score | bind source_rows
+upsert into narrow on id from sourceRows where id in (source_rows | select id) | select id, score`,
+				model,
+			);
+			if (!parsed.ast) throw new Error(JSON.stringify(parsed.errors));
+			const compiled = adapter.compile(parsed.ast);
+			expect([compiled.sql, compiled.parameters]).toStrictEqual([
+				'WITH __dbsp_write_source_2 AS (SELECT __dbsp_write_source_1.id, __dbsp_write_source_1.score FROM __dbsp_write_source_1) INSERT INTO narrow (id, score) SELECT source_rows.id AS id, source_rows.score AS score FROM source_rows WHERE source_rows.id = ANY (SELECT source_rows_subq_0.id FROM __dbsp_write_source_2 AS source_rows_subq_0) ON CONFLICT (id) DO UPDATE SET score = excluded.score RETURNING narrow.id AS id, narrow.score AS score',
+				[],
+			]);
+			expect(await adapter.execute(compiled)).toStrictEqual([
+				{ id: 2, score: 72 },
+			]);
+		});
+
 		it.each([
 			{
 				recursive: false,
@@ -21028,15 +22883,12 @@ copied | select id`;
 			},
 			{
 				recursive: true,
-				sql: 'WITH RECURSIVE written AS (INSERT INTO audit (id, score) SELECT id AS id, score AS score FROM __dbsp_write_source_1 RETURNING audit.id AS id), __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts), copied AS (INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING narrow.id AS id), walk AS (SELECT posts.id FROM posts UNION SELECT walk.id FROM walk) SELECT written.id FROM written',
-				parameters: [],
-				rows: [
-					{ id: 1, score: 0 },
-					{ id: 2, score: 1 },
-				],
+				sql: 'WITH RECURSIVE written AS (INSERT INTO audit (id, score) SELECT id AS id, score AS score FROM source_rows WHERE source_rows.score = $1 RETURNING audit.id AS id), __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts), copied AS (INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING narrow.id AS id), walk AS (SELECT posts.id FROM posts UNION SELECT walk.id FROM walk) SELECT written.id FROM written',
+				parameters: [0],
+				rows: [{ id: 8, score: 0 }],
 			},
 		])(
-			'keeps a direct write and its source policy in final WITH recursive=$recursive',
+			'keeps a direct write and its source policy in final WITH recursive=$recursive (#1347)',
 			async (entry) => {
 				await fixture.query(
 					'CREATE TEMP TABLE source_rows (id int4, score int4); CREATE TEMP TABLE audit (id int4, score int4); INSERT INTO source_rows VALUES (8, 0), (9, 1)',
@@ -23378,7 +25230,7 @@ insert into ghost from narrow`,
 			}
 		});
 
-		it('direct insert-from uses named columns on a visible source namesake', () =>
+		it('direct insert-from uses the physical columns beside a namesake projection', () =>
 			withFixtureClient(async (client) => {
 				await client.query(`
 				CREATE TEMP TABLE source_rows (id int4, score int4);
@@ -23402,10 +25254,10 @@ insert into ghost from narrow`,
 				const write = db.nql`shadow_seed | select id, score as val | bind source_rows
 insert into shadow_sink from sourceRows where id in (source_rows | select id)`;
 				expect.soft(write.dump()).toMatchObject({
-					sql: 'WITH source_rows AS (SELECT shadow_seed.id, shadow_seed.score AS val FROM shadow_seed) INSERT INTO shadow_sink (id, score) SELECT id AS id, score AS score FROM source_rows WHERE source_rows.id = ANY (SELECT source_rows_subq_0.id FROM source_rows AS source_rows_subq_0)',
+					sql: 'WITH __dbsp_write_source_1 AS (SELECT shadow_seed.id, shadow_seed.score AS val FROM shadow_seed) INSERT INTO shadow_sink (id, score) SELECT id AS id, score AS score FROM source_rows WHERE source_rows.id = ANY (SELECT source_rows_subq_0.id FROM __dbsp_write_source_1 AS source_rows_subq_0)',
 					parameters: [],
 				});
-				await expect.soft(write.run()).rejects.toMatchObject({ code: '42703' });
+				await write.run();
 				expect
 					.soft((await client.query('SELECT id, score FROM shadow_sink')).rows)
 					.toStrictEqual([]);
@@ -23422,20 +25274,20 @@ insert into shadow_sink from picked`.run();
 			{
 				column: 'row_to_json',
 				type: 'json',
-				sql: 'WITH RECURSIVE written AS (INSERT INTO shadow_sink (id, row_to_json) SELECT id AS id, row_to_json AS row_to_json FROM source_rows RETURNING shadow_sink.id AS id), source_rows AS (SELECT shadow_seed.id FROM shadow_seed UNION SELECT source_rows.id FROM source_rows) SELECT written.id FROM written',
+				sql: 'WITH RECURSIVE written AS (INSERT INTO shadow_sink (id, row_to_json) SELECT id AS id, row_to_json AS row_to_json FROM source_rows RETURNING shadow_sink.id AS id), __dbsp_write_source_1 AS (SELECT shadow_seed.id FROM shadow_seed UNION SELECT __dbsp_write_source_1.id FROM __dbsp_write_source_1) SELECT written.id FROM written',
 			},
 			{
 				column: 'source_rows',
 				type: 'text',
-				sql: 'WITH RECURSIVE written AS (INSERT INTO shadow_sink (id, source_rows) SELECT id AS id, source_rows AS source_rows FROM source_rows AS __dbsp_copy_source RETURNING shadow_sink.id AS id), source_rows AS (SELECT shadow_seed.id FROM shadow_seed UNION SELECT source_rows.id FROM source_rows) SELECT written.id FROM written',
+				sql: 'WITH RECURSIVE written AS (INSERT INTO shadow_sink (id, source_rows) SELECT id AS id, source_rows AS source_rows FROM source_rows AS __dbsp_copy_source RETURNING shadow_sink.id AS id), __dbsp_write_source_1 AS (SELECT shadow_seed.id FROM shadow_seed UNION SELECT __dbsp_write_source_1.id FROM __dbsp_write_source_1) SELECT written.id FROM written',
 			},
 			{
 				column: '__dbsp_copy_source',
 				type: 'text',
-				sql: 'WITH RECURSIVE written AS (INSERT INTO shadow_sink (id, source_rows, __dbsp_copy_source) SELECT id AS id, source_rows AS source_rows, __dbsp_copy_source AS __dbsp_copy_source FROM source_rows AS __dbsp_copy_source_1 RETURNING shadow_sink.id AS id), source_rows AS (SELECT shadow_seed.id, shadow_seed.source_rows FROM shadow_seed UNION SELECT source_rows.id, source_rows.source_rows FROM source_rows) SELECT written.id FROM written',
+				sql: 'WITH RECURSIVE written AS (INSERT INTO shadow_sink (id, source_rows, __dbsp_copy_source) SELECT id AS id, source_rows AS source_rows, __dbsp_copy_source AS __dbsp_copy_source FROM source_rows AS __dbsp_copy_source_1 RETURNING shadow_sink.id AS id), __dbsp_write_source_1 AS (SELECT shadow_seed.id, shadow_seed.source_rows FROM shadow_seed UNION SELECT __dbsp_write_source_1.id, __dbsp_write_source_1.source_rows FROM __dbsp_write_source_1) SELECT written.id FROM written',
 			},
 		] as const)(
-			'direct insert-from refuses missing recursive source column $column',
+			'direct insert-from reads physical column $column beside a recursive namesake',
 			({ column, type, sql }) =>
 				withFixtureClient(async (client) => {
 					const hasRangeColumn = column === '__dbsp_copy_source';
@@ -23444,7 +25296,8 @@ insert into shadow_sink from picked`.run();
 					CREATE TEMP TABLE shadow_seed (id int4${extraColumn});
 					CREATE TEMP TABLE source_rows (id int4${extraColumn}, ${column} ${type});
 					CREATE TEMP TABLE shadow_sink (id int4${extraColumn}, ${column} ${type});
-					INSERT INTO shadow_seed (id) VALUES (5)
+					INSERT INTO shadow_seed (id) VALUES (5);
+					INSERT INTO source_rows (id) VALUES (6)
 				`);
 					const seed = hasRangeColumn
 						? { id, source_rows: { type: 'text', nullable: true } as const }
@@ -23495,12 +25348,10 @@ insert into shadow_sink from picked`.run();
 					expect
 						.soft([compiled.sql, compiled.parameters])
 						.toStrictEqual([sql, []]);
-					await expect
-						.soft(adapter.execute(compiled))
-						.rejects.toMatchObject({ code: '42703' });
+					expect(await adapter.execute(compiled)).toStrictEqual([{ id: 6 }]);
 					expect(
 						(await client.query(`SELECT id, ${column} FROM shadow_sink`)).rows,
-					).toStrictEqual([]);
+					).toStrictEqual([{ id: 6, [column]: null }]);
 				}),
 		);
 
@@ -23510,7 +25361,8 @@ insert into shadow_sink from picked`.run();
 					CREATE TEMP TABLE shadow_seed (id int4);
 					CREATE TEMP TABLE source_rows (id int4, __dbsp_write_source_2 text);
 					CREATE TEMP TABLE shadow_sink (id int4, __dbsp_write_source_2 text);
-					INSERT INTO shadow_seed VALUES (5)
+					INSERT INTO shadow_seed VALUES (5);
+					INSERT INTO source_rows VALUES (6, 'physical')
 				`);
 				const fields = { id, __dbsp_write_source_2: 'text' } as const;
 				const { model } = schema({
@@ -23583,19 +25435,19 @@ insert into shadow_sink from picked`.run();
 				expect
 					.soft([compiled.sql, compiled.parameters])
 					.toStrictEqual([
-						'WITH RECURSIVE __dbsp_write_source_1 AS (SELECT shadow_seed.id FROM shadow_seed), first_copy AS (INSERT INTO narrow (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1), written AS (INSERT INTO shadow_sink (id) SELECT __dbsp_write_source_2.id AS id FROM __dbsp_write_source_2 RETURNING shadow_sink.id AS id), __dbsp_write_source_2 AS (SELECT shadow_seed.id FROM shadow_seed), copied AS (INSERT INTO shadow_sink (id) SELECT __dbsp_write_source_2.id AS id FROM __dbsp_write_source_2), walk AS (SELECT shadow_seed.id FROM shadow_seed UNION SELECT walk.id FROM walk) SELECT written.id FROM written',
+						'WITH RECURSIVE __dbsp_write_source_1 AS (SELECT shadow_seed.id FROM shadow_seed), first_copy AS (INSERT INTO narrow (id) SELECT __dbsp_write_source_1.id AS id FROM __dbsp_write_source_1), written AS (INSERT INTO shadow_sink (id, __dbsp_write_source_2) SELECT id AS id, __dbsp_write_source_2 AS __dbsp_write_source_2 FROM source_rows AS __dbsp_copy_source RETURNING shadow_sink.id AS id), __dbsp_write_source_2 AS (SELECT shadow_seed.id FROM shadow_seed), copied AS (INSERT INTO shadow_sink (id) SELECT __dbsp_write_source_2.id AS id FROM __dbsp_write_source_2), walk AS (SELECT shadow_seed.id FROM shadow_seed UNION SELECT walk.id FROM walk) SELECT written.id FROM written',
 						[],
 					]);
-				expect(await adapter.execute(compiled)).toStrictEqual([{ id: 5 }]);
+				expect(await adapter.execute(compiled)).toStrictEqual([{ id: 6 }]);
 				expect(
 					(
 						await client.query(
-							'SELECT id, __dbsp_write_source_2 FROM shadow_sink',
+							'SELECT id, __dbsp_write_source_2 FROM shadow_sink ORDER BY id',
 						)
 					).rows,
 				).toStrictEqual([
 					{ id: 5, __dbsp_write_source_2: null },
-					{ id: 5, __dbsp_write_source_2: null },
+					{ id: 6, __dbsp_write_source_2: 'physical' },
 				]);
 			}));
 
@@ -24188,7 +26040,7 @@ insert into forwarded_text from forwarded where forwarded_key = ANY(${[uuid]}) |
 	});
 
 	it.each(['insert_from', 'upsert_from'] as const)(
-		'nql: resolves a final include CTE by actual WITH visibility for %s',
+		'nql: keeps a declared %s source beside a generated final include CTE',
 		async (type) => {
 			const client = await (await getTestPool()).connect();
 			try {
@@ -24245,8 +26097,6 @@ insert into forwarded_text from forwarded where forwarded_key = ANY(${[uuid]}) |
 					type === 'upsert_from'
 						? ' ON CONFLICT (id) DO UPDATE SET email = excluded.email'
 						: '';
-				const include =
-					'author_cte AS (SELECT users_inner_0.* FROM users AS users_inner_0) SELECT posts.* FROM posts LEFT JOIN author_cte AS author_ref_0 ON posts."authorId" = author_ref_0.id';
 				for (const recursive of [true, false]) {
 					await client.query('TRUNCATE sink');
 					const bundle: CompiledNqlQuery = {
@@ -24272,25 +26122,21 @@ insert into forwarded_text from forwarded where forwarded_key = ANY(${[uuid]}) |
 						defaultFilters: { author_cte: eq('score', 0) },
 					});
 					const prefix = recursive ? 'WITH RECURSIVE' : 'WITH';
-					const predicate = recursive ? '' : ' WHERE author_cte.score = $1';
 					const walk = recursive
 						? 'SELECT users.id FROM users UNION SELECT walk.id FROM walk'
 						: 'SELECT users.id FROM users';
+					const include = recursive ? '__dbsp_write_source_1' : 'author_cte';
 					expect({
 						sql: compiled.sql,
 						params: compiled.parameters,
 					}).toStrictEqual({
-						sql: `${prefix} written AS (INSERT INTO sink (id, email) SELECT author_cte.id AS id, author_cte.email AS email FROM author_cte${predicate}${conflict} RETURNING sink.id AS id), walk AS (${walk}), ${include}`,
-						params: recursive ? [] : [0],
+						sql: `${prefix} written AS (INSERT INTO sink (id, email) SELECT author_cte.id AS id, author_cte.email AS email FROM author_cte WHERE author_cte.score = $1${conflict} RETURNING sink.id AS id), walk AS (${walk}), ${include} AS (SELECT users_inner_0.* FROM users AS users_inner_0) SELECT posts.* FROM posts LEFT JOIN ${include} AS author_ref_0 ON posts."authorId" = author_ref_0.id`,
+						params: [0],
 					});
 					await client.query(compiled.sql, [...compiled.parameters]);
 					expect(
 						(await client.query('SELECT id, email FROM sink ORDER BY id')).rows,
-					).toStrictEqual(
-						recursive
-							? [{ id: 1, email: 'user@x' }]
-							: [{ id: 3, email: 'physical@x' }],
-					);
+					).toStrictEqual([{ id: 3, email: 'physical@x' }]);
 				}
 			} finally {
 				try {
@@ -24429,7 +26275,7 @@ upsert into archive3 on id from src3 where id in (ids)`.run();
 		}
 	});
 
-	it('nql: keeps both write namesakes visible in a nonrecursive composed statement', async () => {
+	it('nql: preserves both declared sources and their peers in a nonrecursive write (#1349)', async () => {
 		const client = await (await getTestPool()).connect();
 		try {
 			await client.query(`
@@ -24438,9 +26284,9 @@ upsert into archive3 on id from src3 where id in (ids)`.run();
 				CREATE TEMP TABLE other_rows (id int4 PRIMARY KEY, score int4);
 				CREATE TEMP TABLE mid (id int4 PRIMARY KEY, score int4);
 				CREATE TEMP TABLE sink (id int4 PRIMARY KEY, score int4);
-				INSERT INTO seed VALUES (1, 0), (2, 1);
-				INSERT INTO src_rows VALUES (8, 0);
-				INSERT INTO other_rows VALUES (9, 0);
+				INSERT INTO seed VALUES (1, 0), (2, 1), (8, 7), (9, 9);
+				INSERT INTO src_rows VALUES (8, 0), (10, 0), (1, 1);
+				INSERT INTO other_rows VALUES (9, 0), (11, 0), (2, 1);
 			`);
 			const fields = {
 				id: { type: 'integer', primaryKey: true },
@@ -24461,7 +26307,8 @@ upsert into archive3 on id from src3 where id in (ids)`.run();
 				`seed | select id, score | bind src_rows
 seed | select id, score | bind other_rows
 insert into mid from srcRows where id in (src_rows | select id) | select id, score | bind written
-upsert into sink on id from otherRows where id in (other_rows | select id) | select id, score`,
+upsert into sink on id from otherRows where id in (other_rows | select id) | select id, score | bind copied
+written | select id, score`,
 				model,
 			);
 			if (!program.success || !program.ast)
@@ -24471,22 +26318,18 @@ upsert into sink on id from otherRows where id in (other_rows | select id) | sel
 				defaultFilters: { srcRows: eq('score', 0), otherRows: eq('score', 0) },
 			});
 			expect([compiled.sql, compiled.parameters]).toStrictEqual([
-				'WITH src_rows AS (SELECT seed.id, seed.score FROM seed), other_rows AS (SELECT seed.id, seed.score FROM seed), written AS (INSERT INTO mid (id, score) SELECT id AS id, score AS score FROM src_rows WHERE src_rows.id = ANY (SELECT src_rows_subq_0.id FROM src_rows AS src_rows_subq_0) RETURNING mid.id AS id, mid.score AS score) INSERT INTO sink (id, score) SELECT other_rows.id AS id, other_rows.score AS score FROM other_rows WHERE other_rows.id = ANY (SELECT other_rows_subq_0.id FROM other_rows AS other_rows_subq_0) ON CONFLICT (id) DO UPDATE SET score = excluded.score RETURNING sink.id AS id, sink.score AS score',
-				[],
+				'WITH __dbsp_write_source_1 AS (SELECT seed.id, seed.score FROM seed), __dbsp_write_source_2 AS (SELECT seed.id, seed.score FROM seed), written AS (INSERT INTO mid (id, score) SELECT id AS id, score AS score FROM src_rows WHERE src_rows.score = $1 AND src_rows.id = ANY (SELECT src_rows_subq_0.id FROM __dbsp_write_source_1 AS src_rows_subq_0) RETURNING mid.id AS id, mid.score AS score), copied AS (INSERT INTO sink (id, score) SELECT other_rows.id AS id, other_rows.score AS score FROM other_rows WHERE other_rows.score = $2 AND other_rows.id = ANY (SELECT other_rows_subq_0.id FROM __dbsp_write_source_2 AS other_rows_subq_0) ON CONFLICT (id) DO UPDATE SET score = excluded.score RETURNING sink.id AS id, sink.score AS score) SELECT written.id, written.score FROM written',
+				[0, 0],
 			]);
-			const expected = [
-				{ id: 1, score: 0 },
-				{ id: 2, score: 1 },
-			];
 			expect(
 				(await client.query(compiled.sql, [...compiled.parameters])).rows,
-			).toStrictEqual(expected);
+			).toStrictEqual([{ id: 8, score: 0 }]);
 			expect(
 				(await client.query('SELECT id, score FROM mid ORDER BY id')).rows,
-			).toStrictEqual(expected);
+			).toStrictEqual([{ id: 8, score: 0 }]);
 			expect(
 				(await client.query('SELECT id, score FROM sink ORDER BY id')).rows,
-			).toStrictEqual(expected);
+			).toStrictEqual([{ id: 9, score: 0 }]);
 		} finally {
 			try {
 				await client.query(
@@ -24692,8 +26535,8 @@ upsert into sink on id from sourceRows where id > 2 | select id, score`,
 				throw new Error(JSON.stringify(result.errors));
 			const compiled = adapter.compile(result.ast, { model, defaultFilters });
 			expect({ sql: compiled.sql, params: compiled.parameters }).toStrictEqual({
-				sql: 'WITH source_rows AS (SELECT seed.id, seed.score FROM seed), written AS (INSERT INTO mid (id, score) SELECT posts.id AS id, posts.score AS score FROM posts WHERE posts.score = $1 AND posts.id > $2 ON CONFLICT (id) DO UPDATE SET score = excluded.score RETURNING mid.id AS id, mid.score AS score) INSERT INTO sink (id, score) SELECT source_rows.id AS id, source_rows.score AS score FROM source_rows WHERE source_rows.id > $3 ON CONFLICT (id) DO UPDATE SET score = excluded.score RETURNING sink.id AS id, sink.score AS score',
-				params: [0, 1, 2],
+				sql: 'WITH __dbsp_write_source_1 AS (SELECT seed.id, seed.score FROM seed), written AS (INSERT INTO mid (id, score) SELECT posts.id AS id, posts.score AS score FROM posts WHERE posts.score = $1 AND posts.id > $2 ON CONFLICT (id) DO UPDATE SET score = excluded.score RETURNING mid.id AS id, mid.score AS score) INSERT INTO sink (id, score) SELECT source_rows.id AS id, source_rows.score AS score FROM source_rows WHERE source_rows.score = $3 AND source_rows.id > $4 ON CONFLICT (id) DO UPDATE SET score = excluded.score RETURNING sink.id AS id, sink.score AS score',
+				params: [0, 1, 0, 2],
 			});
 			await client.query(compiled.sql, [...compiled.parameters]);
 			expect(
@@ -24701,10 +26544,7 @@ upsert into sink on id from sourceRows where id > 2 | select id, score`,
 			).toStrictEqual([{ id: 3, score: 0 }]);
 			expect(
 				(await client.query('SELECT id, score FROM sink ORDER BY id')).rows,
-			).toStrictEqual([
-				{ id: 3, score: 1 },
-				{ id: 4, score: 0 },
-			]);
+			).toStrictEqual([{ id: 8, score: 0 }]);
 
 			await client.query('TRUNCATE sink');
 			const runtimeBundle: CompiledNqlQuery = {
@@ -24735,13 +26575,13 @@ upsert into sink on id from sourceRows where id > 2 | select id, score`,
 				sql: runtimeOnly.sql,
 				params: runtimeOnly.parameters,
 			}).toStrictEqual({
-				sql: 'WITH source_rows(id, score) AS (SELECT NULL::integer AS id, NULL::integer AS score WHERE false UNION ALL VALUES (CAST($1 AS integer), CAST($2 AS integer))) INSERT INTO sink (id, score) SELECT id AS id, score AS score FROM source_rows',
-				params: [7, 1],
+				sql: 'WITH __dbsp_write_source_1(id, score) AS (SELECT NULL::integer AS id, NULL::integer AS score WHERE false UNION ALL VALUES (CAST($1 AS integer), CAST($2 AS integer))) INSERT INTO sink (id, score) SELECT id AS id, score AS score FROM source_rows WHERE source_rows.score = $3',
+				params: [7, 1, 0],
 			});
 			await client.query(runtimeOnly.sql, [...runtimeOnly.parameters]);
 			expect(
 				(await client.query('SELECT id, score FROM sink')).rows,
-			).toStrictEqual([{ id: 7, score: 1 }]);
+			).toStrictEqual([{ id: 8, score: 0 }]);
 
 			await client.query('TRUNCATE sink');
 			const qualified = adapter.compile(runtimeBundle, {
@@ -24776,14 +26616,13 @@ insert into sink from sourceRows where id in (source_rows | select id) | select 
 				defaultFilters,
 			});
 			expect([namesake.sql, namesake.parameters]).toStrictEqual([
-				'WITH source_rows AS (SELECT seed.id, seed.score FROM seed) INSERT INTO sink (id, score) SELECT id AS id, score AS score FROM source_rows WHERE source_rows.id = ANY (SELECT source_rows_subq_0.id FROM source_rows AS source_rows_subq_0) RETURNING sink.id AS id, sink.score AS score',
-				[],
+				'WITH __dbsp_write_source_1 AS (SELECT seed.id, seed.score FROM seed) INSERT INTO sink (id, score) SELECT id AS id, score AS score FROM source_rows WHERE source_rows.score = $1 AND source_rows.id = ANY (SELECT source_rows_subq_0.id FROM __dbsp_write_source_1 AS source_rows_subq_0) RETURNING sink.id AS id, sink.score AS score',
+				[0],
 			]);
 			await client.query(namesake.sql, [...namesake.parameters]);
 			expect(
 				(await client.query('SELECT id, score FROM sink ORDER BY id')).rows,
 			).toStrictEqual([
-				{ id: 1, score: 0 },
 				{ id: 2, score: 0 },
 				{ id: 3, score: 0 },
 			]);
@@ -24856,13 +26695,9 @@ written | select id, score`,
 				},
 				{
 					bundle: leaf('source_rows', true),
-					sql: 'WITH RECURSIVE seed_rows AS (SELECT seed.id, seed.score FROM seed), written AS (INSERT INTO mid (id, score) SELECT id AS id, score AS score FROM source_rows WHERE source_rows.id = ANY (SELECT seed_rows_subq_0.id FROM seed_rows AS seed_rows_subq_0) RETURNING mid.id AS id, mid.score AS score), source_rows AS (SELECT seed.id, seed.score FROM seed UNION SELECT source_rows.id, source_rows.score FROM source_rows) SELECT written.id, written.score FROM written',
-					params: [],
-					rows: [
-						{ id: 1, score: 0 },
-						{ id: 2, score: 0 },
-						{ id: 3, score: 0 },
-					],
+					sql: 'WITH RECURSIVE seed_rows AS (SELECT seed.id, seed.score FROM seed), written AS (INSERT INTO mid (id, score) SELECT id AS id, score AS score FROM source_rows WHERE source_rows.score = $1 AND source_rows.id = ANY (SELECT seed_rows_subq_0.id FROM seed_rows AS seed_rows_subq_0) RETURNING mid.id AS id, mid.score AS score), __dbsp_write_source_1 AS (SELECT seed.id, seed.score FROM seed UNION SELECT __dbsp_write_source_1.id, __dbsp_write_source_1.score FROM __dbsp_write_source_1) SELECT written.id, written.score FROM written',
+					params: [0],
+					rows: [{ id: 2, score: 0 }],
 				},
 			];
 			for (const { bundle, sql, params, rows } of variants) {

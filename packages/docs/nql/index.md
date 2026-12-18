@@ -78,7 +78,7 @@ A local CTE or read binding exposes the columns its SQL actually emits. Give a c
 
 ### ORM default filters
 
-`orm.nql` applies schema `defaultFilters` to physical table reads, including roots, relation includes and predicates, joins, subqueries, read bindings, CTE bodies and set-operation leaves. An insert or upsert applies the filter of its unambiguous physical source within PostgreSQL's bind limit. A visible CTE can shadow an unqualified source name. Mutation targets and reads introduced by NQL mutation conditions, including relation predicates and subqueries, are unfiltered. A supplied read builder retains its own filter policy. Use `orm.withoutDefaultFilters().nql` to opt out.
+`orm.nql` applies schema `defaultFilters` to physical table reads, including roots, relation includes and predicates, joins, subqueries, read bindings, CTE bodies and set-operation leaves. An insert or upsert applies the filter of its selected physical source within PostgreSQL's bind limit, including when a CTE uses the table's SQL name. Mutation targets and reads introduced by NQL mutation conditions, including relation predicates and subqueries, are unfiltered. A supplied read builder retains its own filter policy. Use `orm.withoutDefaultFilters().nql` to opt out.
 
 Applicable filters on pseudo-column projections, binding relation-column projections and relation reads from projected CTEs are refused with the table name and query path. Many-to-many junction filters remain unsupported until #787.
 
@@ -1713,7 +1713,11 @@ insert into destination_data from copy_source
 
 Use the same binding form to select a subset of columns and let PostgreSQL supply omitted target values.
 
-For a direct source within the bind limit, the output SQL conjoins the table's default filter with the supplied condition. The filter's parameters come first, and `LIMIT` applies to the rows selected by the combined predicate. PostgreSQL resolves the source in `FROM`. When a visible CTE shadows the source table, the table's default filter is skipped. The projection still requires the source to expose each column from the model. PostgreSQL reports `42703` and writes no rows if the CTE omits a column. Use a binding with an explicit projection to copy intentionally from the CTE. Reads introduced by NQL mutation conditions, including relation predicates and subqueries, are unfiltered. A supplied read builder retains its own filter policy.
+For a declared source within the bind limit, NQL bundle compilation conjoins the table's default filter with the supplied condition. The filter's parameters come first, and `LIMIT` applies to the rows selected by the combined predicate. An earlier binding is selected by its logical name. If a distinct binding or CTE uses the declared table's SQL name, the write still uses the declared table, and structured references can still read the binding. Use a binding with an explicit projection to copy intentionally from the CTE. Reads introduced by NQL mutation conditions, including relation predicates and subqueries, are unfiltered. A supplied read builder retains its own filter policy.
+
+When calling the adapter directly, pass the complete NQL bundle for a write that depends on a binding. A mutation extracted from its bundle can use a standalone source query, provided the rest of the mutation can also be compiled without the original bindings. A missing required binding, including one used only in the condition, is refused before SQL runs.
+
+When composing a direct bundle with a final `WITH`, give a CTE a distinct name if its namesake would make the source or a dependency ambiguous. Compilation refuses these collisions before the write. When a recursive write reads a later binding whose full output is still unknown, alias every projected expression or provide an explicit column list.
 
 If the source filter takes an otherwise admissible statement over PostgreSQL's 65,535 bind parameters, compilation refuses it. A statement that already exceeds that limit can retain its original SQL and parameters in `.dump()` for compatibility.
 

@@ -45,6 +45,7 @@ import type {
 	InsertFromIntent,
 	InsertIntent,
 	InsertSelectIntent,
+	ModelIR,
 	MutationReturningItem,
 	OutputDescriptor,
 	PlanReport,
@@ -235,6 +236,60 @@ function assertParameterLimit(
 type SourceCteFragment = ProjectionEnvelope & {
 	readonly ast: Node;
 };
+
+export type WriteFromSource =
+	| { readonly kind: 'declared' }
+	| { readonly kind: 'local'; readonly forward?: 'projected' | 'pending' }
+	| {
+			readonly kind: 'query';
+			readonly query: QueryIntent;
+			readonly readDeps?: AdapterCompilerDeps;
+	  };
+
+export function* requiredWriteBindings(
+	intent: InsertFromIntent | UpsertFromIntent,
+	captured?: ReadonlySet<string>,
+): Iterable<string> {
+	const requirements = intent.requiredBindings;
+	if (requirements === undefined) return;
+	const seen = new Set<string>();
+	const pending = [...requirements.roots].reverse();
+	while (pending.length > 0) {
+		const name = pending.pop();
+		if (name === undefined || seen.has(name)) continue;
+		seen.add(name);
+		yield name;
+		if (!captured?.has(name) && Object.hasOwn(requirements.reads, name))
+			pending.push(...[...(requirements.reads[name] ?? [])].reverse());
+	}
+}
+
+export function resolveWriteFromSource(
+	intent: InsertFromIntent | UpsertFromIntent,
+	model: ModelIR,
+	bindings?: ReadonlySet<string>,
+	writableBindings?: ReadonlySet<string>,
+): WriteFromSource {
+	const missing = (name: string): never => {
+		throw new InvalidOperationError(
+			intent.type,
+			`Required NQL binding '${name}' is unavailable. Compile the complete NQL bundle or provide its captured result.`,
+		);
+	};
+	for (const name of requiredWriteBindings(intent, writableBindings)) {
+		if (!bindings?.has(name)) missing(name);
+	}
+	if (intent.sourceKind === 'declared') return { kind: 'declared' };
+	if (intent.sourceKind === 'write-binding') {
+		if (!writableBindings?.has(intent.source)) missing(intent.source);
+		return { kind: 'local' };
+	}
+	if (bindings?.has(intent.source)) return { kind: 'local' };
+	if (intent.sourceQuery !== undefined)
+		return { kind: 'query', query: intent.sourceQuery };
+	if (intent.sourceKind === 'read-binding') missing(intent.source);
+	return { kind: model.getTable(intent.source) ? 'declared' : 'local' };
+}
 
 function compileSourceQueryCte(
 	sourceName: string,
@@ -511,11 +566,17 @@ function declaredMutationColumnAddress(
 	};
 }
 
-function mutationBinding(deps: AdapterCompilerDeps, table: string) {
+function mutationBinding(
+	deps: AdapterCompilerDeps,
+	table: string,
+	source?: WriteFromSource,
+) {
 	if (
-		hasBindingName(deps.bindingNames, table) ||
-		(deps.declaredNames !== undefined &&
-			deps.declaredNames.table(table) === undefined)
+		source === undefined
+			? hasBindingName(deps.bindingNames, table) ||
+				(deps.declaredNames !== undefined &&
+					deps.declaredNames.table(table) === undefined)
+			: source.kind !== 'declared'
 	) {
 		const qualifier = queryLocal(table);
 		const pendingOutputNames = sourceBindingFor(
@@ -1441,25 +1502,28 @@ export function compileInsertFrom(
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
 	inferredColumns?: readonly string[],
+	source = resolveWriteFromSource(intent, deps.model),
 ): CompiledQuery {
 	// schemaName precedence (options > adapter ctor) is resolved in PgAdapter.buildCompileDeps; deps.schemaName is authoritative here
 	const sourceCte =
-		intent.sourceQuery !== undefined &&
-		!hasBindingName(deps.bindingNames, intent.source)
-			? compileSourceQueryCte(intent.source, intent.sourceQuery, options, deps)
+		source.kind === 'query'
+			? compileSourceQueryCte(
+					intent.source,
+					source.query,
+					options,
+					source.readDeps ?? deps,
+				)
 			: undefined;
 	const sourceDeps = withFallbackSource(deps, intent.source, sourceCte);
 	const { bindingNames } = sourceDeps;
 
 	const ctx = mutationContext(sourceDeps, intent.source, MAX_DEPTH_LIMIT);
 	const state = createCompilerState();
-	const sourceBinding = mutationBinding(sourceDeps, intent.source);
-	const bindingColumns = bindingInsertColumns(
-		intent,
-		deps,
-		'insert',
-		sourceCte,
-	);
+	const sourceBinding = mutationBinding(sourceDeps, intent.source, source);
+	const bindingColumns =
+		source.kind === 'declared'
+			? undefined
+			: bindingInsertColumns(intent, deps, 'insert', sourceCte);
 	const bindingSources = new Map(
 		bindingColumns?.map((column) => [column.name, column.source]),
 	);
@@ -1501,10 +1565,11 @@ export function compileInsertFrom(
 	// The source CTE is a local source of the WHERE, as in its compile context.
 	const whereCompiler = resolvedWriteSourceWhere(
 		intent,
-		deps,
-		bindingNames,
+		sourceDeps,
+		sourceBinding,
 		sourceCte,
 		sourceAlias,
+		source.kind === 'local' && source.forward !== undefined,
 	);
 	const config: InsertFromConfig = {
 		targetTable: declaredMutationTable(deps, intent.table),
@@ -1555,10 +1620,16 @@ function resolvedMutationWhere(
 	deps: AdapterCompilerDeps,
 	sourceProjection?: ProjectionEnvelope,
 	sourceAlias?: SqlIdentifier,
+	localWriteSource = false,
 ): ((ctx: CompilerContext, state: CompilerState) => Node) | undefined {
 	if (!where) return undefined;
 	const allocator = new RangeAllocator();
-	const root = allocator.bind(table, table);
+	const root = allocator.bind(
+		table,
+		table,
+		undefined,
+		localWriteSource ? 'local' : 'declared',
+	);
 	if (sourceAlias !== undefined) allocator.reserve(sourceAlias);
 	// Generated subquery aliases must not capture a NQL binding in scope.
 	for (const name of [
@@ -1576,6 +1647,7 @@ function resolvedMutationWhere(
 		0,
 		[],
 		sourceClassifier(deps.bindingNames, deps.scope),
+		localWriteSource ? root.id : undefined,
 	);
 	if (!resolved) {
 		throw new Error(
@@ -1607,14 +1679,21 @@ function resolvedMutationWhere(
 function resolvedWriteSourceWhere(
 	intent: InsertFromIntent | UpsertFromIntent,
 	deps: AdapterCompilerDeps,
-	bindingNames: AdapterCompilerDeps['bindingNames'],
+	binding: ReturnType<typeof mutationBinding>,
 	sourceCte: SourceCteFragment | undefined,
 	sourceAlias?: SqlIdentifier,
+	forward = false,
 ) {
-	const projection =
-		intent.sourceQuery === undefined
-			? undefined
-			: (sourceCte ?? deps.relationTargetProjections?.get(intent.source));
+	if (intent.where === undefined) return undefined;
+	const local = binding.kind !== 'declared-table';
+	const hasSelectedProjection =
+		local &&
+		(forward ||
+			intent.sourceKind !== undefined ||
+			intent.sourceQuery !== undefined);
+	const projection = !hasSelectedProjection
+		? undefined
+		: (sourceCte ?? deps.relationTargetProjections?.get(intent.source));
 	const provedSourceOutputs =
 		projection?.sourceTypeUnresolved !== true &&
 		projection?.projection.kind === 'known' &&
@@ -1625,20 +1704,36 @@ function resolvedWriteSourceWhere(
 				(output.source.kind === 'expression' &&
 					output.source.declaredType !== undefined),
 		);
-	return resolvedMutationWhere(
+	const qualifier = sourceAlias ?? binding.qualifier;
+	const physicalScope = local
+		? undefined
+		: queryScope(
+				[
+					...[...(deps.scope?.bindings.values() ?? [])].filter(
+						(candidate) => candidate.qualifier !== qualifier,
+					),
+					{ ...binding, qualifier },
+				],
+				deps.scope,
+			);
+	const compile = resolvedMutationWhere(
 		intent.where,
 		intent.source,
 		{
 			...deps,
 			deferWriteSourceTypes:
-				intent.sourceQuery !== undefined &&
+				hasSelectedProjection &&
 				deps.deferWriteSourceTypes === true &&
 				!provedSourceOutputs,
-			...(bindingNames !== undefined && { bindingNames }),
 		},
 		projection,
 		sourceAlias,
+		local,
 	);
+	return physicalScope === undefined || compile === undefined
+		? compile
+		: (ctx: CompilerContext, state: CompilerState) =>
+				compile({ ...ctx, scope: physicalScope }, state);
 }
 
 /** Compile a scan's policy against the physical source of an NQL write. */
@@ -2310,24 +2405,31 @@ export function compileUpsertFrom(
 	intent: UpsertFromIntent,
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
+	source = resolveWriteFromSource(intent, deps.model),
 ): CompiledQuery {
 	// schemaName precedence (options > adapter ctor) is resolved in PgAdapter.buildCompileDeps; deps.schemaName is authoritative here
 	const sourceCte =
-		intent.sourceQuery !== undefined &&
-		!hasBindingName(deps.bindingNames, intent.source)
-			? compileSourceQueryCte(intent.source, intent.sourceQuery, options, deps)
+		source.kind === 'query'
+			? compileSourceQueryCte(
+					intent.source,
+					source.query,
+					options,
+					source.readDeps ?? deps,
+				)
 			: undefined;
 	const sourceDeps = withFallbackSource(deps, intent.source, sourceCte);
-	const { bindingNames } = sourceDeps;
 
 	const ctx = mutationContext(sourceDeps, intent.source, MAX_DEPTH_LIMIT);
 	const state = createCompilerState();
+	const sourceBinding = mutationBinding(sourceDeps, intent.source, source);
 	// The source CTE is a local source of the WHERE, as in its compile context.
 	const whereCompiler = resolvedWriteSourceWhere(
 		intent,
-		deps,
-		bindingNames,
+		sourceDeps,
+		sourceBinding,
 		sourceCte,
+		undefined,
+		source.kind === 'local' && source.forward !== undefined,
 	);
 
 	if (intent.columns !== undefined && intent.columns.length === 0)
@@ -2336,12 +2438,11 @@ export function compileUpsertFrom(
 			'upsert-from columns must name at least one column; omit columns to insert every column of the target',
 		);
 	// Derive columns from model if not explicitly specified (needed for ON CONFLICT SET)
-	const bindingColumns = bindingInsertColumns(
-		intent,
-		deps,
-		'upsert',
-		sourceCte,
-	);
+	const bindingColumns =
+		source.kind === 'declared' ||
+		(source.kind === 'local' && source.forward === 'pending')
+			? undefined
+			: bindingInsertColumns(intent, deps, 'upsert', sourceCte);
 	const bindingSources = new Map(
 		bindingColumns?.map((column) => [column.name, column.source]),
 	);
@@ -2357,7 +2458,6 @@ export function compileUpsertFrom(
 		}
 	}
 
-	const sourceBinding = mutationBinding(sourceDeps, intent.source);
 	const config: UpsertFromConfig = {
 		targetTable: declaredMutationTable(deps, intent.table),
 		targetTableMetadata: declaredMutationTableMetadata(deps, intent.table),

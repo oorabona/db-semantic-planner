@@ -59,6 +59,15 @@ export interface InsertFromIntent {
 	/** Source table to select from (table name or bound reference) */
 	readonly source: string;
 
+	/** Lexical source selected by the NQL compiler. Omitted on legacy intents. */
+	readonly sourceKind?: 'declared' | 'read-binding' | 'write-binding';
+
+	/** Lexical bindings needed by the write and by any of its unmaterialized reads. */
+	readonly requiredBindings?: {
+		readonly roots: readonly string[];
+		readonly reads: Readonly<Record<string, readonly string[]>>;
+	};
+
 	/** Optional source query (when source is a bound reference from `| bind`) */
 	readonly sourceQuery?: QueryIntent | undefined;
 
@@ -100,6 +109,12 @@ export interface UpsertFromIntent {
 
 	/** Source table or bound CTE reference */
 	readonly source: string;
+
+	/** Lexical source selected by the NQL compiler. Omitted on legacy intents. */
+	readonly sourceKind?: InsertFromIntent['sourceKind'];
+
+	/** Lexical bindings needed to execute this write, including its predicate. */
+	readonly requiredBindings?: InsertFromIntent['requiredBindings'];
 
 	/** Optional source query (when source is a bound reference from `| bind`) */
 	readonly sourceQuery?: QueryIntent | undefined;
