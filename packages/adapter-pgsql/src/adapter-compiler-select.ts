@@ -22,6 +22,8 @@ import type {
 } from '@dbsp/types';
 import { resolveOutputReadHandling } from '@dbsp/types';
 import {
+	type CursorRead,
+	cursorReadRequested,
 	getTrustedNqlRelationFilterFields,
 	isPlannedReport,
 	type Mutable,
@@ -1119,6 +1121,7 @@ export function compileSelectEnvelope<T = unknown>(
 	deps: AdapterCompilerDeps,
 	nested?: NestedSelectScope,
 	describeBatch?: () => string,
+	cursorRead?: CursorRead,
 ): ProjectionEnvelope<T> {
 	// Every route (direct compile, an NQL bundle's plan, internal callers)
 	// compiles only a report this loaded copy planned, and only from its intent.
@@ -1401,6 +1404,7 @@ export function compileSelectEnvelope<T = unknown>(
 				),
 			}),
 			...(execIntent.having && { rawHaving: execIntent.having }),
+			...(cursorRead !== undefined && { cursorRead }),
 			...(nested?.rootAlias !== undefined && { rootAlias: nested.rootAlias }),
 			...(nested && {
 				enclosingRanges: nested.enclosingRanges,
@@ -1431,6 +1435,9 @@ export function compileSelectEnvelope<T = unknown>(
 		parameters: result.parameters,
 		ast: result.ast,
 		targetRecords: result.targetRecords,
+		...(result.cursorSlots !== undefined && {
+			cursorSlots: result.cursorSlots,
+		}),
 		rootTable: plan.rootTable,
 		model: resolvedModelForCompiler,
 		...(deps.relationTargetProjections !== undefined && {
@@ -1466,7 +1473,16 @@ export function compileSelect<T = unknown>(
 	options: CompileOptions | undefined,
 	deps: AdapterCompilerDeps,
 ): CompiledQuery<T> {
-	return finalizeEnvelope(compileSelectEnvelope(plan, options, deps));
+	return finalizeEnvelope(
+		compileSelectEnvelope(
+			plan,
+			options,
+			deps,
+			undefined,
+			undefined,
+			cursorReadRequested(options),
+		),
+	);
 }
 
 function payloadsByNodeId(

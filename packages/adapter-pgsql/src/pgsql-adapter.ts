@@ -75,11 +75,14 @@ import {
 	compiledQueryFromProjection,
 	requiresUnnamedCompiledQuery,
 } from '@dbsp/types/adapter-sdk';
-import type { ConnectionAvailability } from '@dbsp/types/internal';
 import {
+	type ConnectionAvailability,
+	cursorSlotsOf,
+	enableCursorReads,
 	getNqlBindingRefName,
 	isNqlBindingRef,
 	markPlannedReport,
+	recordCursorCells,
 } from '@dbsp/types/internal';
 import type { Node, SelectStmt } from '@pgsql/types';
 import type {
@@ -241,9 +244,15 @@ import {
 } from './result-projection.js';
 
 type TextFieldParser = (value: string) => unknown;
+type DeferredFieldParser = (value: string | Buffer) => unknown;
+type ResultDecodingMode = boolean | 'cursor' | 'cursor-text';
 const selectedNumericTextParsers = new WeakMap<
 	object,
 	ReadonlyMap<number, TextFieldParser>
+>();
+const cursorResultParsers = new WeakMap<
+	object,
+	readonly DeferredFieldParser[]
 >();
 
 function restoreUnconvertedNumericFields(
@@ -264,6 +273,23 @@ function restoreUnconvertedNumericFields(
 			if (typeof value === 'string' && parser !== undefined)
 				row[fieldIndex] = parser(value);
 		}
+	}
+}
+
+function restoreCursorParsedRow(
+	row: unknown[],
+	slots: readonly BoundResultSlot[],
+	parsers: readonly DeferredFieldParser[],
+): void {
+	for (const [index, slot] of slots.entries()) {
+		if (slot.conversion !== undefined) continue;
+		const parser = parsers[index];
+		const value = row[index];
+		if (
+			(typeof value === 'string' || Buffer.isBuffer(value)) &&
+			parser !== undefined
+		)
+			row[index] = parser(value);
 	}
 }
 
@@ -553,7 +579,7 @@ type StatementExecutionOptions = {
 	/** Set only by execute()/executeWithMeta() for compiled parameterized SQL. */
 	readonly prepareEligible?: boolean;
 	readonly positional?: boolean;
-	readonly textResults?: boolean;
+	readonly textResults?: ResultDecodingMode;
 	readonly rawSqlStatement?: boolean;
 	readonly arrayInput?: ArrayInputCheck;
 };
@@ -3652,6 +3678,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const supportsManagedTransactions =
 			this.pool != null || (this.client != null && this.managedTransactions);
 
+		enableCursorReads(this);
 		// PostgreSQL capabilities — streaming requires a managed transaction.
 		this._capabilities = {
 			supportsReturning: true,
@@ -5010,6 +5037,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const guardedQuery = guardCompiledQuery(query, 'execute');
 		const statementProjection = statementProjectionFor(guardedQuery);
 		const projection = statementProjection?.projection;
+		const privateSlots = cursorSlotsOf(guardedQuery);
+		const cursorSlots = privateSlots?.length ? privateSlots : undefined;
 		const matchInput = matchInputResultFor(guardedQuery);
 		const parameters = parametersForExecution(
 			guardedQuery,
@@ -5025,9 +5054,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			{
 				positional: true,
 				...(arrayInput !== undefined && { arrayInput }),
-				...(requiresTextResultFormat(projection) && {
-					textResults: true as const,
-				}),
+				...(cursorSlots !== undefined
+					? {
+							textResults: requiresTextResultFormat(projection)
+								? ('cursor-text' as const)
+								: ('cursor' as const),
+						}
+					: requiresTextResultFormat(projection)
+						? { textResults: true as const }
+						: {}),
 				prepareEligible:
 					matchInput === undefined &&
 					!requiresUnnamedCompiledQuery(guardedQuery),
@@ -5035,17 +5070,39 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		);
 		const metadata = queryResultMetadata(result);
 		requireResultFields(result.fields);
-		const fields =
-			matchInput === undefined ? result.fields : result.fields.slice(2);
-		const slots = bindResultProjection(projection, fields);
-		try {
-			restoreUnconvertedNumericFields(
-				result,
-				slots,
-				matchInput === undefined ? 0 : 2,
+		// The compiler appends cursor targets after the public projection.
+		// Only the public prefix participates in result decoding by label.
+		const cursorStart =
+			cursorSlots === undefined
+				? result.fields.length
+				: result.fields.length - cursorSlots.length;
+		if (
+			cursorSlots?.some(
+				(slot, index) =>
+					result.fields[cursorStart + index]?.name !== slot.output,
+			)
+		) {
+			markCompletedStatementError(
+				new Error('the result description lacks the compiled cursor positions'),
 			);
-		} catch (error) {
-			markCompletedStatementError(error);
+		}
+		const fields =
+			matchInput === undefined
+				? cursorSlots === undefined
+					? result.fields
+					: result.fields.slice(0, cursorStart)
+				: result.fields.slice(2);
+		const slots = bindResultProjection(projection, fields);
+		if (cursorSlots === undefined) {
+			try {
+				restoreUnconvertedNumericFields(
+					result,
+					slots,
+					matchInput === undefined ? 0 : 2,
+				);
+			} catch (error) {
+				markCompletedStatementError(error);
+			}
 		}
 		// A checked batch update without RETURNING selects an empty list, one
 		// row per updated row: those rows carry no data, only the count.
@@ -5067,9 +5124,28 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			);
 			rowCount = aligned.rowCount;
 		} else {
+			const cursorParsers =
+				cursorSlots === undefined ? undefined : cursorResultParsers.get(result);
 			rows = returnsRowsWithoutData(guardedQuery)
 				? []
-				: result.rows.map((row) => materializeExecutedResultRow(row, slots));
+				: result.rows.map((row) => {
+						if (cursorSlots === undefined)
+							return materializeExecutedResultRow(row, slots);
+						requireResultRowWidth(row, result.fields.length);
+						if (cursorParsers !== undefined) {
+							try {
+								restoreCursorParsedRow(row, slots, cursorParsers);
+							} catch (error) {
+								markCompletedStatementError(error);
+							}
+						}
+						const data = materializeExecutedResultRow(
+							row.slice(0, cursorStart),
+							slots,
+						);
+						recordCursorCells(data, row.slice(cursorStart));
+						return data;
+					});
 		}
 		normalizeOpenLocalJsonPayloads(rows, guardedQuery.hydrationPlan);
 		normalizeOpenLocalFlatPayloads(rows, slots);
@@ -8236,7 +8312,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		prepareEligible: boolean,
 		ownsSerializedClientForPreparedStatementReplay = false,
 		positional = false,
-		textResults = false,
+		textResults: ResultDecodingMode = false,
 		arrayInput?: ArrayInputCheck,
 	): Promise<MaybeMultipleQueryResults<T>> {
 		const submit = async (
@@ -8267,7 +8343,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						types?: { getTypeParser: typeof pg.types.getTypeParser };
 					});
 			const numericTextParsers = new Map<number, TextFieldParser>();
-			if (textResults && poolOptions !== undefined) {
+			const cursorRead =
+				textResults === 'cursor' || textResults === 'cursor-text';
+			const cursorParsers: DeferredFieldParser[] | undefined = cursorRead
+				? []
+				: undefined;
+			const forceText = textResults === true || textResults === 'cursor-text';
+			if (textResults === true && poolOptions !== undefined) {
 				const selectedTypes = poolOptions.types ?? pg.types;
 				query.types = {
 					getTypeParser(oid, format) {
@@ -8287,7 +8369,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					query.types = {
 						getTypeParser(oid, format) {
 							if (
-								textResults &&
+								textResults === true &&
 								format === 'text' &&
 								(oid === 20 || oid === 1700)
 							) {
@@ -8297,10 +8379,16 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							const parser = client.getTypeParser(oid, format);
 							// pg normalizes binary input to a Buffer in object mode.
 							// Give the same input to the selected client's parser.
-							return format === 'binary'
-								? (value: string) =>
-										parser(Buffer.from(value) as unknown as string)
-								: parser;
+							const parse: DeferredFieldParser =
+								format === 'binary'
+									? (value) => parser(Buffer.from(value) as unknown as string)
+									: (value) => parser(String(value));
+							if (cursorParsers !== undefined) {
+								// pg selects a parser for each position in its row description.
+								cursorParsers.push(parse);
+								return (value: string) => value;
+							}
+							return format === 'binary' ? parse : parser;
 						},
 					};
 				}
@@ -8313,7 +8401,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								reject(error);
 								return;
 							}
-							if (textResults) {
+							if (cursorParsers !== undefined) {
+								cursorResultParsers.set(
+									lastQueryResult(result as MaybeMultipleQueryResults<T>),
+									cursorParsers,
+								);
+							} else if (textResults === true) {
 								selectedNumericTextParsers.set(
 									lastQueryResult(result as MaybeMultipleQueryResults<T>),
 									numericTextParsers,
@@ -8321,7 +8414,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 							}
 							completeQuery(result as MaybeMultipleQueryResults<T>);
 						});
-						if (textResults) {
+						if (forceText) {
 							const submit = textQuery.submit.bind(textQuery);
 							textQuery.submit = (connection) => {
 								// pg applies a client's binary default before calling submit.

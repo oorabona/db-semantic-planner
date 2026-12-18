@@ -267,8 +267,18 @@ describe('PgAdapter bigint cursor pagination', () => {
 		const high = 9007199254740993n;
 		const label = '9007199254740993';
 		const rows = [
-			{ sequence: low.toString(), label },
-			{ sequence: high.toString(), label },
+			{
+				sequence: low.toString(),
+				label,
+				__dbsp_cursor_0: low.toString(),
+				__dbsp_cursor_1: label,
+			},
+			{
+				sequence: high.toString(),
+				label,
+				__dbsp_cursor_0: high.toString(),
+				__dbsp_cursor_1: label,
+			},
 		];
 		const query = vi
 			.fn()
@@ -297,7 +307,7 @@ describe('PgAdapter bigint cursor pagination', () => {
 			limit: 1,
 		});
 		expect(second.data).toEqual([{ sequence: high, label }]);
-		expect(query.mock.calls[1]?.[0].values).toEqual([low, low, label]);
+		expect(query.mock.calls[1]?.[0].values).toEqual([low, label]);
 		expect(second.prevCursor).not.toBeNull();
 
 		const previous = await page().cursorPaginate({
@@ -306,7 +316,7 @@ describe('PgAdapter bigint cursor pagination', () => {
 			limit: 1,
 		});
 		expect(previous.data).toEqual([{ sequence: low, label }]);
-		expect(query.mock.calls[2]?.[0].values).toEqual([high, high, label]);
+		expect(query.mock.calls[2]?.[0].values).toEqual([high, label]);
 	});
 });
 

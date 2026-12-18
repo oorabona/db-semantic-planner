@@ -874,11 +874,47 @@ describe('ordering, grouping and aggregate leaf refusals (ADR 0011 delivery 3)',
 	it('AC2c bare cursor ordering pages: a bare ordering keeps paging', async () => {
 		const adapter = createSpyAdapter([{ id: 1 }, { id: 2 }, { id: 3 }]);
 		const o = createOrm({ adapter, schema: testSchema });
-		const page = await o
-			.select('users')
-			.orderBy('id')
-			.cursorPaginate({ limit: 2 });
+		const read = o.select('users').orderBy('id');
+		const page = await read.cursorPaginate({ limit: 2 });
 		expect(page.data).toEqual([{ id: 1 }, { id: 2 }]);
 		expect(page.nextCursor).not.toBeNull();
+		vi.mocked(adapter.execute).mockResolvedValueOnce([{ id: 3 }]);
+		const second = await read.cursorPaginate({
+			limit: 2,
+			cursor: page.nextCursor,
+		});
+		expect(second.data).toEqual([{ id: 3 }]);
+		expect(vi.mocked(adapter.compile).mock.calls[1]?.[0]).toMatchObject({
+			intent: {
+				where: { kind: 'comparison', field: 'id', operator: 'gt', value: 2 },
+			},
+		});
+	});
+
+	it('refuses an omitted order key on an adapter without private cursor reads', async () => {
+		const adapter = createSpyAdapter();
+		const db = createOrm({ adapter, schema: testSchema });
+		await expect(
+			db.select('users').columns(['name']).orderBy('id').cursorPaginate(),
+		).rejects.toThrow(/projected non-null root column/);
+		expect(adapter.compile).not.toHaveBeenCalled();
+		expect(adapter.execute).not.toHaveBeenCalled();
+	});
+
+	it('refuses even a projected range key on an adapter without private cursor reads', async () => {
+		const adapter = createSpyAdapter();
+		const db = createOrm({
+			adapter,
+			schema: schema({ users: { id: 'integer', span: 'int4range' } }),
+		});
+		await expect(
+			db
+				.select('users')
+				.columns(['id', 'span'])
+				.orderBy('span')
+				.cursorPaginate(),
+		).rejects.toThrow(/projected non-null root column/);
+		expect(adapter.compile).not.toHaveBeenCalled();
+		expect(adapter.execute).not.toHaveBeenCalled();
 	});
 });

@@ -566,8 +566,7 @@ describe('QueryBuilderImpl.cursorPaginate branches', () => {
 		expect(w?.kind).toBeDefined();
 	});
 
-	it('cursor value missing from cursorValues → buildCursorConditions returns null (no where added)', async () => {
-		// cursor has only 'email' but orderBy is on 'id' → cursorValue undefined → null
+	it('refuses a cursor with no ordered key before compilation', async () => {
 		const rows = [{ id: 2, name: 'u2' }];
 		const { adapter, compileSpy } = createSpyAdapter(rows);
 		const o = createOrm({ adapter, schema: testSchema });
@@ -575,12 +574,10 @@ describe('QueryBuilderImpl.cursorPaginate branches', () => {
 		const cursor = Buffer.from(JSON.stringify({ email: 'x@y.com' })).toString(
 			'base64',
 		);
-		await o.select('users').orderBy('id').cursorPaginate({ limit: 5, cursor });
-		const planReport = compileSpy.mock.calls[0]?.[0] as {
-			intent?: { where?: unknown };
-		};
-		// No cursor condition was pushed (buildCursorConditions returns null)
-		expect(planReport?.intent?.where).toBeUndefined();
+		await expect(
+			o.select('users').orderBy('id').cursorPaginate({ limit: 5, cursor }),
+		).rejects.toThrow(/missing ordered cursor key 'id'/);
+		expect(compileSpy).not.toHaveBeenCalled();
 	});
 });
 

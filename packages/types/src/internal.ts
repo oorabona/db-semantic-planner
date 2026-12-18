@@ -8,7 +8,80 @@
  * @internal
  */
 
+import type { CompiledQuery, CompileOptions } from './adapter.js';
 import { toColumnList } from './column-list.js';
+
+export type CursorCell = null | boolean | number | string | bigint;
+export type CursorReadSlot = {
+	readonly key: string;
+	readonly output: string;
+	readonly encoding: 'scalar' | 'boolean' | 'integer' | 'bigint' | 'float';
+};
+export type CursorRead = {
+	readonly boundary: Readonly<Record<string, CursorCell>> | null;
+	readonly backward: boolean;
+};
+
+const cursorReadCapability = Symbol('cursorReadCapability');
+const cursorReadRequest = Symbol('cursorReadRequest');
+const cursorReadSlots = Symbol('cursorReadSlots');
+const privateCursorCells = new WeakMap<object, readonly unknown[]>();
+
+export function enableCursorReads(adapter: object): void {
+	Object.defineProperty(adapter, cursorReadCapability, { value: true });
+}
+
+export function supportsCursorReads(adapter: object): boolean {
+	return Reflect.get(adapter, cursorReadCapability) === true;
+}
+
+export function requestCursorRead(
+	options: CompileOptions,
+	read: CursorRead,
+): void {
+	// Scope wrappers can copy compile options to supply a schema.
+	Object.defineProperty(options, cursorReadRequest, {
+		value: read,
+		enumerable: true,
+	});
+}
+
+export function cursorReadRequested(
+	options: CompileOptions | undefined,
+): CursorRead | undefined {
+	return options === undefined
+		? undefined
+		: (Reflect.get(options, cursorReadRequest) as CursorRead | undefined);
+}
+
+export function recordCursorSlots(
+	query: CompiledQuery,
+	slots: readonly CursorReadSlot[],
+): void {
+	issueValue(query, cursorReadSlots, slots);
+}
+
+export function cursorSlotsOf(
+	query: CompiledQuery,
+): readonly CursorReadSlot[] | undefined {
+	return issuedValueMark(query, cursorReadSlots) as
+		| readonly CursorReadSlot[]
+		| undefined;
+}
+
+export function recordCursorCells(
+	row: object,
+	cells: readonly unknown[],
+): void {
+	privateCursorCells.set(row, cells);
+}
+
+export function takeCursorCells(row: unknown): readonly unknown[] | undefined {
+	if (typeof row !== 'object' || row === null) return undefined;
+	const cells = privateCursorCells.get(row);
+	privateCursorCells.delete(row);
+	return cells;
+}
 
 export { convertDeclaredNumericReadValue } from './decimal-js-read.js';
 

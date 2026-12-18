@@ -230,11 +230,12 @@ orm.select('posts').columns(['title', 'createdAt']).orderBy(2, 'desc').dump();
 // SQL: SELECT posts.title, posts."createdAt" FROM posts ORDER BY 2 DESC
 ```
 
-A `ColumnRef` stays qualified in `ORDER BY`, so a selected alias with the same name does not capture it. An ordering
+A `ColumnRef` supplies a qualified name to `ORDER BY`. An explicit output label with the same dotted spelling can
+take precedence. Use `orderBy(exprRef('posts.id'))` to select the source column explicitly in that case. An ordering
 that names no column — a `Date`, a boolean, a `bigint`, `0`, a fraction — is refused with an `InvalidOperationError`,
-and so is a list element that is not a `{ column, direction?, nulls? }` object. `.cursorPaginate()` reads each
-ordered column back from the row by its output name, so it refuses a qualified ordering (`orderBy(posts.id)`,
-`orderBy('posts.id')`): order by the column name instead (#1074).
+and so is a list element that is not a `{ column, direction?, nulls? }` object. PostgreSQL cursor pagination
+requires each sort key to resolve to a supported source column. It reads those values from private projections,
+so selecting a subset of columns does not require adding the order keys to the public result.
 
 ---
 

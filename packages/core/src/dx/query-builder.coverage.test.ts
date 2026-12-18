@@ -3177,8 +3177,8 @@ describe('cursorPaginate backward edge cases', () => {
 // NEW: buildCursorConditions — cursor value undefined for a field
 // ============================================================================
 
-describe('buildCursorConditions edge cases', () => {
-	it('should return null when cursor lacks orderBy field value', async () => {
+describe('incomplete cursor records', () => {
+	it('rejects a cursor without the ordered field', async () => {
 		const rows = [{ id: 1, name: 'Alice' }];
 		const adapter = createSpyAdapter(rows);
 		const orm = createOrm({ adapter, schema: testSchema });
@@ -3189,16 +3189,12 @@ describe('buildCursorConditions edge cases', () => {
 			'utf-8',
 		).toString('base64');
 
-		const result = await orm
-			.select('users')
-			.orderBy('id')
-			.cursorPaginate({ cursor, limit: 10 });
-
-		// Should still work — cursorConditions returns null when field missing
-		expect(result.data).toBeDefined();
+		await expect(
+			orm.select('users').orderBy('id').cursorPaginate({ cursor, limit: 10 }),
+		).rejects.toThrow(/missing ordered cursor key 'id'/);
 	});
 
-	it('should return null for multi-field cursor when a field is missing', async () => {
+	it('rejects a cursor missing part of the ordered tuple', async () => {
 		const rows = [{ id: 1, name: 'Alice', email: 'a@test.com' }];
 		const adapter = createSpyAdapter(rows);
 		const orm = createOrm({ adapter, schema: testSchema });
@@ -3208,15 +3204,15 @@ describe('buildCursorConditions edge cases', () => {
 			'base64',
 		);
 
-		const result = await orm
-			.select('users')
-			.orderBy([
-				{ column: 'name', direction: 'asc' },
-				{ column: 'id', direction: 'asc' },
-			])
-			.cursorPaginate({ cursor, limit: 10 });
-
-		expect(result.data).toBeDefined();
+		await expect(
+			orm
+				.select('users')
+				.orderBy([
+					{ column: 'name', direction: 'asc' },
+					{ column: 'id', direction: 'asc' },
+				])
+				.cursorPaginate({ cursor, limit: 10 }),
+		).rejects.toThrow(/missing ordered cursor key 'name'/);
 	});
 });
 

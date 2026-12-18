@@ -14,9 +14,11 @@ import {
 } from '@dbsp/types/adapter-sdk';
 import type {
 	CompiledColumnMetadata,
+	CursorReadSlot,
 	OutputSource,
 } from '@dbsp/types/internal';
-import type { Node } from '@pgsql/types';
+import { recordCursorSlots } from '@dbsp/types/internal';
+import type { Node, SelectStmt } from '@pgsql/types';
 import { isKnownNativeArrayType } from './column-array-null-guard.js';
 import {
 	buildModelColumnProjections,
@@ -65,6 +67,7 @@ export type ProjectionEnvelope<T = unknown> = {
 	/** Proven catalog UUID outputs when the effective source differs from model provenance. */
 	readonly effectiveUuidOutputs?: ReadonlySet<string>;
 	readonly hydrationPlan?: PlanReport;
+	readonly cursorSlots?: readonly CursorReadSlot[];
 	readonly __resultType?: T;
 };
 
@@ -114,6 +117,7 @@ export type FromAstProjectionOptions = {
 	readonly model: ModelIR | undefined;
 	readonly declaredNames?: DeclaredNameResolver;
 	readonly hydrationPlan?: PlanReport;
+	readonly cursorSlots?: readonly CursorReadSlot[];
 	readonly localSources?: ReadonlyMap<string, ProjectionEnvelope>;
 	readonly targetRecords?: readonly {
 		readonly descriptor?: OutputDescriptor & {
@@ -197,6 +201,7 @@ type EnvelopeFields = {
 	readonly resultProjection?: ResultProjection;
 	readonly effectiveUuidOutputs?: ReadonlySet<string>;
 	readonly hydrationPlan?: PlanReport;
+	readonly cursorSlots?: readonly CursorReadSlot[];
 };
 
 type CompiledQueryWithHydrationPlan<T> = CompiledQuery<T> & {
@@ -378,6 +383,9 @@ function makeEnvelope<T = unknown>(
 		...(fields.effectiveUuidOutputs !== undefined && {
 			effectiveUuidOutputs: fields.effectiveUuidOutputs,
 		}),
+		...(fields.cursorSlots !== undefined && {
+			cursorSlots: fields.cursorSlots,
+		}),
 		...(fields.hydrationPlan !== undefined
 			? { hydrationPlan: fields.hydrationPlan }
 			: {}),
@@ -545,6 +553,23 @@ function planAfterAdapterHydration(
 export function fromAstProjection<T = unknown>(
 	options: FromAstProjectionOptions,
 ): ProjectionEnvelope<T> {
+	let projectionAst = options.ast;
+	let targetRecords = options.targetRecords;
+	if (options.cursorSlots !== undefined) {
+		const statement = (options.ast as { SelectStmt?: SelectStmt }).SelectStmt;
+		if (
+			!statement?.targetList ||
+			statement.targetList.length <= options.cursorSlots.length
+		)
+			throw new Error('Invalid public projection for a cursor read');
+		projectionAst = {
+			SelectStmt: {
+				...statement,
+				targetList: statement.targetList.slice(0, -options.cursorSlots.length),
+			},
+		};
+		targetRecords = targetRecords?.slice(0, -options.cursorSlots.length);
+	}
 	const local = new Map(
 		[...(options.localSources ?? [])].map(
 			([name, source]) =>
@@ -555,10 +580,8 @@ export function fromAstProjection<T = unknown>(
 		),
 	);
 	const singleStar =
-		options.targetRecords?.length === 1
-			? options.targetRecords[0]?.star
-			: undefined;
-	const recordedTargets = options.targetRecords?.map((record) =>
+		targetRecords?.length === 1 ? targetRecords[0]?.star : undefined;
+	const recordedTargets = targetRecords?.map((record) =>
 		record.star && 'targets' in record.star
 			? record.star.targets
 			: record.descriptor !== undefined
@@ -581,26 +604,27 @@ export function fromAstProjection<T = unknown>(
 	const resultTargets =
 		completeRecordedTargets ??
 		buildResultTargets(
-			options.ast,
+			projectionAst,
 			options.rootTable,
 			options.model,
 			options.declaredNames,
 			local,
 		);
 	const alignedRecords =
-		resultTargets.length === options.targetRecords?.length
-			? options.targetRecords
-			: undefined;
+		resultTargets.length === targetRecords?.length ? targetRecords : undefined;
 	let localProjection: ProjectionState | undefined;
 	return makeEnvelope<T>({
 		sql: options.sql,
 		parameters: options.parameters,
 		ast: options.ast,
+		...(options.cursorSlots !== undefined && {
+			cursorSlots: options.cursorSlots,
+		}),
 		...(options.requiresUnnamedExecution && { requiresUnnamedExecution: true }),
 		get projection() {
 			if (localProjection !== undefined) return localProjection;
 			const emitted = new Map<string, OutputProjection>();
-			for (const record of options.targetRecords ?? []) {
+			for (const record of targetRecords ?? []) {
 				for (const [key, output] of record.starOutputs ?? [])
 					emitted.set(key, outputDescriptorWithEmittedKey(output));
 				if (record.descriptor !== undefined)
@@ -638,10 +662,10 @@ export function fromAstProjection<T = unknown>(
 				kind: 'known',
 				outputs: emitted,
 				...(ambiguousOutputs.size > 0 && { ambiguousOutputs }),
-				...(options.targetRecords?.some((record) => record.starOpen) && {
+				...(targetRecords?.some((record) => record.starOpen) && {
 					open: true,
 				}),
-				...(options.targetRecords?.some(
+				...(targetRecords?.some(
 					(record) => record.unnamed || record.starHasUnnamed,
 				) && {
 					hasUnnamed: true,
@@ -858,6 +882,9 @@ export function supplementOutputDescriptors<T = unknown>(
 		sql: source.sql,
 		parameters: source.parameters,
 		...(source.ast !== undefined ? { ast: source.ast } : {}),
+		...(source.cursorSlots !== undefined && {
+			cursorSlots: source.cursorSlots,
+		}),
 		get projection() {
 			if (projection !== undefined) return projection;
 			const local = source.projection;
@@ -1453,6 +1480,8 @@ export function finalizeEnvelope<T = unknown>(
 	projectionOutputMaps.set(compiled, outputKeyMap);
 	if (env.ast !== undefined) compiledStatementAsts.set(compiled, env.ast);
 	if (env.requiresUnnamedExecution) requireUnnamedCompiledQuery(compiled);
+	if (env.cursorSlots !== undefined)
+		recordCursorSlots(compiled, env.cursorSlots);
 	return compiled;
 }
 

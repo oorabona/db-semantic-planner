@@ -142,7 +142,8 @@ while (true) {
   const result = await orm
     .select('users')
     .where(eq('active', true))
-    .orderBy('createdAt', 'desc')  // the orderBy column is the cursor key
+    .orderBy('createdAt', 'desc')
+    .orderBy('id', 'desc')
     .cursorPaginate({ cursor, limit: 20 });
 
   // result.data        — User[]
@@ -181,8 +182,8 @@ while (true) {
 **Why prefer over offset pagination:**
 
 - **No OFFSET cost** — `OFFSET 100000` forces PostgreSQL to scan and discard 100,000 rows before returning any results. Cursor pagination never does this.
-- **Stable under concurrent writes** — rows inserted between pages are never skipped or duplicated. Offset pagination silently shifts pages when rows are inserted.
-- **Opaque cursor** — the encoded bookmark is not a raw row ID exposed in URLs.
+- **Stable on a static result** — an order that uniquely identifies each row visits every row in that result. With concurrent inserts, a resume starts beyond the saved boundary. A row inserted on the side already visited can be missed.
+- **Encoded bookmark** — pass it back unchanged. The recipient can decode the ordered values, including values omitted from the result projection. Those values can also appear in query hook parameters.
 
 ::: warning Cursor requires a stable, unique-enough orderBy
 Duplicate values in the orderBy column can cause rows to be skipped at page boundaries. If `createdAt` has duplicates, add a unique tie-breaker:
@@ -194,11 +195,9 @@ orm.select('users').orderBy('createdAt', 'desc').orderBy('id', 'desc').cursorPag
 ```
 :::
 
-`cursorPaginate()` reads each ordered column back from the result row by its output name, so a column ordering must
-use the bare column name: a qualified one (`orderBy('users.id')`, or a `ColumnRef` such as `orderBy(orm.tables.users.id)`)
-is refused with an `InvalidOperationError` before any query (#1074).
+On PostgreSQL, `cursorPaginate()` reads the ordered source values independently of the public columns. Bare and qualified column names and column references work when they identify the same source used by the sort. If a projection alias shadows the key, use `orderBy(exprRef('users.id'))` to name the source explicitly.
 
-An ordered column read as a JavaScript `bigint` keeps its full precision across pages. Pass the returned cursor string back unchanged.
+The resume honors each key's NULL placement in both directions. Use declared scalar columns with exact comparison values, such as text, integers, decimals, floating-point values, UUIDs and timestamps. Restart pagination if an earlier cursor captured the wrong column or lost precision. Computed sorts, positive offsets and `DISTINCT ON` are refused before PostgreSQL executes the page.
 
 **When to use:** infinite scroll, public APIs, feeds, or any pagination over tables with more than ~10k rows.
 

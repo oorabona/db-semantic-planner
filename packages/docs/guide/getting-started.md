@@ -338,9 +338,10 @@ const page = await orm.select('posts')
 // page.pagination.totalPages   — number of pages
 // page.pagination.hasNextPage  — boolean
 
-// Cursor-based pagination (stable under concurrent inserts)
+// Cursor-based pagination with a uniquely ordered result
 const first = await orm.select('posts')
   .orderBy('createdAt', 'desc')
+  .orderBy('id', 'desc')
   .cursorPaginate({ limit: 20 });
 
 // first.data       — Post[]
@@ -349,10 +350,11 @@ const first = await orm.select('posts')
 
 const second = await orm.select('posts')
   .orderBy('createdAt', 'desc')
+  .orderBy('id', 'desc')
   .cursorPaginate({ cursor: first.nextCursor, limit: 20 });
 ```
 
-Prefer cursor pagination for feeds and infinite scroll — it remains stable when rows are inserted between pages. Offset pagination is simpler to expose in REST APIs.
+Cursor pagination for feeds and infinite scroll resumes beyond the last key. The timestamp and ID together give each row in a static result its own position.
 
 For derivable-builder loops, cursor vs offset trade-offs, streaming, and common pitfalls, see the [Pagination guide](./pagination).
 
