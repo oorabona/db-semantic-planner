@@ -293,7 +293,7 @@ Observers receive an `unknown` result and cannot replace it; their return values
 
 | Hook | Type | Context | Can transform |
 |------|------|---------|---------------|
-| `beforeQuery` | `BeforeQueryHook` | `QueryHookContext` | Yes — return modified ctx, except on a read with `ctx.fixed` |
+| `beforeQuery` | `BeforeQueryHook` | `QueryHookContext` | May change a mutable read. On a fixed read, it may add correlation metadata while keeping the original intent and statement objects. |
 | `observeAfterQuery` | `AfterQueryObserver` | `QueryHookContext` | No |
 | `afterQuery` | `AfterQueryHook` | `QueryHookContext` | Yes — preserve result shape |
 | `beforeMutation` | `BeforeMutationHook` | `MutationHookContext<T>` | Yes — return or edit `data` |
