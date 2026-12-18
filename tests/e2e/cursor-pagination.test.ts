@@ -11,8 +11,8 @@ import {
 	literal,
 	lte,
 	not,
-	ref,
 	ResultHydrator,
+	ref,
 	schema,
 	star,
 } from '@dbsp/core';
@@ -313,6 +313,15 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				.orderBy('score')
 				.cursorPaginate(),
 		).rejects.toThrow(/source column/);
+		await expect(
+			db
+				.select('posts')
+				.columns(['id'])
+				.groupBy(['id', 'int4'])
+				.sum('score', 'int4')
+				.orderBy('int4')
+				.cursorPaginate(),
+		).rejects.toThrow(/does not sort the requested source column/);
 		expect(submitted).toEqual([]);
 		const direct = query.orderBy(exprRef('posts.id'));
 		const a = await direct.cursorPaginate({ limit: 2 });
@@ -346,6 +355,9 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				db.select('posts').orderBy(order).cursorPaginate(),
 			).rejects.toThrow(/source column/);
 		}
+		await expect(
+			db.select('posts').orderBy('undeclared').cursorPaginate(),
+		).rejects.toThrow(/undeclared/);
 		expect(submitted).toEqual([]);
 		expect((await read.cursorPaginate({ limit: 1 })).data).toHaveLength(1);
 		expect(submitted).toHaveLength(1);
@@ -552,6 +564,38 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 			}
 			expect(page.nextCursor).toBeNull();
 		});
+	});
+
+	it('accepts complete legacy scalar and tagged bigint bookmarks', async () => {
+		const db = await orm();
+		const ids = db.select('posts').columns(['id']);
+		expect(
+			(
+				await ids.orderBy('id').cursorPaginate({
+					limit: 1,
+					cursor: token({ id: 1 }),
+				})
+			).data,
+		).toEqual([{ id: 2 }]);
+		const legacyBigint = Buffer.from(
+			JSON.stringify([
+				'bigint-v1',
+				{ sequence: '9007199254740993' },
+				['sequence'],
+			]),
+		).toString('base64');
+		expect(
+			(
+				await ids.orderBy('sequence').cursorPaginate({
+					limit: 1,
+					cursor: legacyBigint,
+				})
+			).data,
+		).toEqual([{ id: 2 }]);
+		expect(submitted.map(({ parameters }) => parameters)).toEqual([
+			[1],
+			[9007199254740993n],
+		]);
 	});
 
 	it('admits a declared ordered column with a local join', async () => {
