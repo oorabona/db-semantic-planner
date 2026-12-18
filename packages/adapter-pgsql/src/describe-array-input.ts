@@ -2,17 +2,68 @@ import type { Connection, PoolClient, Query, QueryResultRow } from 'pg';
 import {
 	type ArrayInputCheck,
 	applyArrayInputCheck,
+	type DescribedInputType,
 } from './native-array-input.js';
 
 const nativeArrayTypes = `SELECT pg_catalog.json_agg(t.oid::pg_catalog.int8)
 FROM pg_catalog.pg_type AS t
 WHERE t.typsubscript OPERATOR(pg_catalog.=) 'pg_catalog.array_subscript_handler'::pg_catalog.regproc`;
 
+const candidateInputTypes = `WITH RECURSIVE resolved(input_oid, oid, typbasetype, typsubscript) AS (
+	SELECT t.oid, t.oid, t.typbasetype, t.typsubscript
+	FROM pg_catalog.unnest($1::pg_catalog.oid[]) AS wanted(oid)
+	JOIN pg_catalog.pg_type AS t ON t.oid OPERATOR(pg_catalog.=) wanted.oid
+	UNION ALL
+	SELECT r.input_oid, t.oid, t.typbasetype, t.typsubscript
+	FROM resolved AS r
+	JOIN pg_catalog.pg_type AS t ON t.oid OPERATOR(pg_catalog.=) r.typbasetype
+)
+SELECT pg_catalog.json_agg(pg_catalog.json_build_array(input_oid::pg_catalog.int8,
+	CASE
+		WHEN oid OPERATOR(pg_catalog.=) 'pg_catalog.json'::pg_catalog.regtype OR
+		     oid OPERATOR(pg_catalog.=) 'pg_catalog.jsonb'::pg_catalog.regtype THEN 'json'
+		WHEN typsubscript OPERATOR(pg_catalog.=) 'pg_catalog.array_subscript_handler'::pg_catalog.regproc THEN 'array'
+		ELSE 'scalar'
+	END,
+	oid OPERATOR(pg_catalog.=) input_oid))
+FROM resolved WHERE typbasetype OPERATOR(pg_catalog.=) 0::pg_catalog.oid`;
+
+function sendTypeLookup(
+	connection: Connection,
+	candidates?: ReadonlySet<number>,
+): void {
+	const text =
+		candidates === undefined ? nativeArrayTypes : candidateInputTypes;
+	const values =
+		candidates === undefined ? [] : [`{${[...candidates].join(',')}}`];
+	connection.parse({ text, name: '', types: [] }, false);
+	connection.bind({ portal: '', statement: '', values }, false);
+	connection.describe({ type: 'P', name: '' }, false);
+	connection.execute({ portal: '' }, false);
+}
+
+function candidateTypes(result: string): Map<number, DescribedInputType> {
+	const types = new Map<number, DescribedInputType>();
+	const rows: unknown = JSON.parse(result);
+	if (Array.isArray(rows)) {
+		for (const [oid, base, direct] of rows as [number, unknown, unknown][]) {
+			if (
+				Number.isInteger(oid) &&
+				(base === 'array' || base === 'json' || base === 'scalar') &&
+				typeof direct === 'boolean'
+			)
+				types.set(oid, { base, direct });
+		}
+	}
+	return types;
+}
+
 // pg's Submittable API exposes the connection. Query's message handlers are
 // dispatched on that same active query, including the final result's parsers.
 type QueryLifecycle<T extends QueryResultRow> = Query<T> & {
 	text: string;
 	types: number[];
+	values: unknown[];
 	handleRowDescription(message: unknown): void;
 	handleDataRow(message: { readonly fields: readonly (string | null)[] }): void;
 	handleCommandComplete(message: unknown, connection: Connection): void;
@@ -85,23 +136,47 @@ export function describeArrayInput<T extends QueryResultRow>(
 	let parameterTypes: number[] | undefined;
 	let typeList: string | null | undefined;
 	let localFailure: Error | undefined;
-	const receive = (message: { readonly dataTypeIDs: number[] }) => {
-		parameterTypes = message.dataTypeIDs;
-	};
+	let receive: (message: { readonly dataTypeIDs: number[] }) => void;
+	const targeted = check.sites.some((site) => 'assignment' in site);
 
 	query.submit = (connection) => {
 		discovering = true;
 		resumePipeline = holdPipeline(client, connection);
-		connection.on('parameterDescription', receive);
+		receive = ({ dataTypeIDs }) => {
+			parameterTypes = dataTypeIDs;
+			if (!targeted) return;
+			try {
+				const candidates = new Set<number>();
+				for (const { parameter } of check.sites) {
+					const oid = dataTypeIDs[parameter - 1];
+					if (oid === undefined || !Number.isInteger(oid) || oid <= 0)
+						throw new Error(
+							'Missing PostgreSQL type for an array input argument.',
+						);
+					candidates.add(oid);
+				}
+				connection.stream.cork();
+				try {
+					sendTypeLookup(connection, candidates);
+					connection.flush();
+				} finally {
+					connection.stream.uncork();
+				}
+			} catch (cause) {
+				discovering = false;
+				localFailure =
+					cause instanceof Error ? cause : new Error(String(cause));
+				if (connection.stream.writable) connection.sync();
+				resumePipeline?.();
+			}
+		};
+		connection.once('parameterDescription', receive);
 		connection.stream.cork();
 		try {
 			// Both statements are unnamed, including through transaction pooling.
 			connection.parse({ text: originalSql, name: '', types: [] }, false);
 			connection.describe({ type: 'S', name: '' }, false);
-			connection.parse({ text: nativeArrayTypes, name: '', types: [] }, false);
-			connection.bind({ portal: '', statement: '', values: [] }, false);
-			connection.describe({ type: 'P', name: '' }, false);
-			connection.execute({ portal: '' }, false);
+			if (!targeted) sendTypeLookup(connection);
 			// Flush leaves the server's transaction open until the final Sync.
 			connection.flush();
 		} catch (cause) {
@@ -138,13 +213,22 @@ export function describeArrayInput<T extends QueryResultRow>(
 				throw new Error(
 					'PostgreSQL did not describe the array input parameters.',
 				);
-			const arrayTypes = new Set<number>(JSON.parse(typeList) as number[]);
-			query.text = applyArrayInputCheck(
+			const types = targeted ? candidateTypes(typeList) : undefined;
+			const arrays = targeted
+				? undefined
+				: new Set<number>(JSON.parse(typeList) as number[]);
+			const resolved = applyArrayInputCheck(
 				originalSql,
 				check,
 				parameterTypes,
-				arrayTypes,
+				(oid) =>
+					types === undefined
+						? { base: arrays?.has(oid) ? 'array' : 'scalar', direct: true }
+						: types.get(oid),
+				query.values,
 			);
+			query.text = resolved.sql;
+			query.values = resolved.values;
 			// Query reads this for Parse. Its Result keeps the original row parsers.
 			query.types = parameterTypes;
 			const refusal = submit(connection) as Error | undefined;

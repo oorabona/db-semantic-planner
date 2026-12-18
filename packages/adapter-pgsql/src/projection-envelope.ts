@@ -1452,7 +1452,7 @@ export function finalizeEnvelope<T = unknown>(
 	}
 
 	const arrayInput = arrayInputSites(env.ast, env.sql);
-	const sql = annotateArrayInputSql(env.sql, arrayInput);
+	const sql = annotateArrayInputSql(env.sql, arrayInput, env.parameters);
 	const fields = {
 		sql,
 		parameters: detachedPublishedParameters(

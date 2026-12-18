@@ -14,6 +14,32 @@ import type {
 	TypeName,
 } from '@pgsql/types';
 
+/** Adapter-owned description of a bound assignment to a custom column type. */
+export type AssignmentInput = {
+	readonly column: string;
+	readonly operation: 'insert' | 'update' | 'upsert';
+	readonly json?: true;
+	readonly transposed?: true;
+};
+
+export type AssignmentInputs = ReadonlyMap<string, AssignmentInput>;
+
+export type AssignmentParamRef = ParamRef & {
+	readonly assignmentInput?: AssignmentInput;
+};
+
+/** The enumerable record survives parameter renumbering and SQL composition. */
+export function assignmentParamRef(
+	number: number,
+	assignmentInput?: AssignmentInput,
+): Node {
+	const reference: AssignmentParamRef = {
+		number,
+		...(assignmentInput && { assignmentInput }),
+	};
+	return { ParamRef: reference };
+}
+
 /**
  * Validation result for ParamRef nodes
  */
@@ -77,8 +103,16 @@ export function createTypeCastParamRef(
 	typeName: string,
 	isArray = false,
 	location?: number,
+	assignmentInput?: AssignmentInput,
 ): Node {
 	const paramRefNode = createParamRef(paramNumber, location);
+	if (assignmentInput && 'ParamRef' in paramRefNode) {
+		const reference: AssignmentParamRef = {
+			...paramRefNode.ParamRef,
+			assignmentInput,
+		};
+		paramRefNode.ParamRef = reference;
+	}
 
 	const typeNameNode: TypeName = isArray
 		? {

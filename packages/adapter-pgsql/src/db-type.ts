@@ -529,6 +529,11 @@ const KEYWORD_TYPE_NAMES = new Set([
 	'bigserial',
 ]);
 
+/** Unqualified SQL type keywords have a catalog identity fixed by the grammar. */
+export function isPgKeywordType(base: string): boolean {
+	return KEYWORD_TYPE_NAMES.has(normalizeBase(base).toLowerCase());
+}
+
 /** Column-declaration pseudo-types, which name no type in a cast. */
 const SERIAL_STORAGE_TYPES = new Map([
 	['smallserial', 'pg_catalog.int2'],

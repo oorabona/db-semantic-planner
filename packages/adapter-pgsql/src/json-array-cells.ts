@@ -6,19 +6,19 @@
  * predicate accepts is therefore bound as the text `JSON.stringify` produces.
  */
 
+import { isProxy } from 'node:util/types';
 import { InvalidOperationError } from '@dbsp/core';
 import type { ColumnIR } from '@dbsp/types';
 import { CAPTURED_ARRAY_SOURCE, issuedValueMark } from '@dbsp/types/internal';
-import { splitQualifiedIdentifier } from './db-type.js';
+import {
+	isPgKeywordType,
+	splitDbType,
+	splitQualifiedIdentifier,
+} from './db-type.js';
+import { hasCatalogArrayTypeName } from './mutations/catalog-array-type-names.js';
 
 /** What a JavaScript array written to a column becomes. */
-export type JsonArrayDisposition =
-	| { readonly kind: 'serialise' }
-	| { readonly kind: 'keep' }
-	| { readonly kind: 'refuse'; readonly declared: string };
-
-const SERIALISE: JsonArrayDisposition = { kind: 'serialise' };
-const KEEP: JsonArrayDisposition = { kind: 'keep' };
+export type JsonArrayDisposition = 'serialise' | 'keep' | 'describe';
 
 /** One identifier part as PostgreSQL reads it: unquoted folded, quoted exact. */
 function identifierPart(part: string): string {
@@ -60,34 +60,29 @@ export function isCatalogJsonTypeName(declared: string): boolean {
 
 /**
  * The json predicate of a mutation column, on the model's fields only: a
- * column whose logical type is not json/jsonb keeps the array; an array type
- * (`[]` suffix, or a name starting with `_`) keeps it; the catalog
- * json/jsonb serialises it; any other declared type (a domain, a type in
- * another schema, a quoted name) refuses it, since the model does not say
- * whether that type stores JSON.
+ * Known native JSON columns can encode arrays offline. An explicit custom
+ * scalar declaration leaves classification of the bind to PostgreSQL.
  */
 export function jsonArrayDisposition(column: ColumnIR): JsonArrayDisposition {
-	if (column.type !== 'json' && column.type !== 'jsonb') return KEEP;
+	const logicalJson = column.type === 'json' || column.type === 'jsonb';
 	const declared = column.originalDbType?.trim() ?? '';
 	const structural = column.originalDbTypeSchema || undefined;
-	if (declared.endsWith('[]')) return KEEP;
-	const identity = declared === '' ? undefined : typeIdentity(declared);
-	if (identity?.name.startsWith('_')) return KEEP;
+	if (declared === '') return logicalJson ? 'serialise' : 'keep';
+	const parts = splitDbType(declared);
+	if (parts.isArray) return 'keep';
+	const identity = typeIdentity(parts.base);
+	const schema = structural ?? identity.schema;
+	if (logicalJson && isCatalogSchema(schema) && isCatalogJsonTypeName(declared))
+		return 'serialise';
+	if (schema === undefined && isPgKeywordType(parts.base)) return 'keep';
+	// An unqualified override of a logical JSON type can still resolve to a domain.
 	if (
-		isCatalogSchema(structural) &&
-		(identity === undefined ||
-			((identity.name === 'json' || identity.name === 'jsonb') &&
-				isCatalogSchema(identity.schema)))
+		(schema === 'pg_catalog' || (schema === undefined && !logicalJson)) &&
+		(hasCatalogArrayTypeName(identity.name) ||
+			hasCatalogArrayTypeName(`_${identity.name}`))
 	)
-		return SERIALISE;
-	const shown = declared === '' ? column.type : declared;
-	return {
-		kind: 'refuse',
-		declared:
-			structural !== undefined && structural !== 'pg_catalog'
-				? `${structural}.${shown}`
-				: shown,
-	};
+		return 'keep';
+	return 'describe';
 }
 
 /** The reason a serialiser threw, readable whatever was thrown. */
@@ -132,16 +127,68 @@ export function serialiseJsonArray(
 	return text;
 }
 
-/** The refusal of a JavaScript array in a json column of another declared type. */
-export function refuseJsonArray(
+const collectionProbe = {};
+const unsupportedWeakCollection =
+	'Pass the original data as a plain JSON value.';
+const collections = [
+	['Set', Set.prototype.has, 'Pass [...value] as JSON data.'],
+	[
+		'Map',
+		Map.prototype.has,
+		'Pass Object.fromEntries(value) or [...value] as JSON data.',
+	],
+	['WeakSet', WeakSet.prototype.has, unsupportedWeakCollection],
+	['WeakMap', WeakMap.prototype.has, unsupportedWeakCollection],
+] as const;
+const canDetectProxy = Function.prototype.toString
+	.call(isProxy)
+	.includes('[native code]');
+
+/** Use the intrinsic collection brand even when the value has no prototype. */
+export function validateJsonCollection(
+	value: unknown,
 	column: string,
-	declared: string,
 	operation: string,
-): never {
-	throw new InvalidOperationError(
-		operation,
-		`column '${column}': a JavaScript array is bound as JSON only in a column of type json or jsonb, and this column's declared type is '${declared}'; pass JSON text`,
-	);
+): void {
+	if (
+		!canDetectProxy ||
+		typeof value !== 'object' ||
+		value === null ||
+		Array.isArray(value)
+	)
+		return;
+	for (const [brand, has, advice] of collections) {
+		try {
+			has.call(value, collectionProbe);
+		} catch {
+			continue;
+		}
+		const ancestors: object[] = [];
+		for (
+			let owner: object | null = value;
+			owner !== null;
+			owner = Object.getPrototypeOf(owner)
+		) {
+			if (isProxy(owner)) return;
+			ancestors.push(owner);
+		}
+		for (const key of ['toJSON', 'toPostgres']) {
+			for (const owner of ancestors) {
+				const descriptor = Object.getOwnPropertyDescriptor(owner, key);
+				if (descriptor === undefined) continue;
+				if (
+					typeof descriptor.value === 'function' ||
+					typeof descriptor.get === 'function'
+				)
+					return;
+				break;
+			}
+		}
+		throw new InvalidOperationError(
+			operation,
+			`column '${column}' requires JSON data. ${brand} has no JSON representation. ${advice}`,
+		);
+	}
 }
 
 const ARRAY_SUFFIX = /\[\s*\]\s*$/;

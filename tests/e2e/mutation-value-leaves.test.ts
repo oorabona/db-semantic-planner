@@ -6106,7 +6106,7 @@ saved | select id, boxes`;
 	});
 
 	it.each(['force_generic_plan', 'force_custom_plan'] as const)(
-		'keeps opaque array domains and scalar domains outside this fix with %s',
+		'guards native array domains while preserving scalar domains with %s (#1389)',
 		async (plan) => {
 			const client = await (await getTestPool()).connect();
 			const scope =
@@ -6153,27 +6153,23 @@ saved | select id, boxes`;
 						await client.query(
 							`UPDATE ${scope}.records SET tags = ARRAY['old','saved'], scalar = 'old', native = ARRAY['old','saved'] WHERE id = 1`,
 						);
-						expect(
-							db
-								.update('records')
-								.where(eq('id', 1))
-								.set({
-									tags: nativeArray(['a', null]),
-									scalar: nativeArray(['a', null]),
-								})
-								.dump(),
-						).toMatchObject({
-							sql: `UPDATE ${scope}.records SET tags = $1,scalar = $2 WHERE records.id = $3`,
-							parameters: [['a', null], ['a', null], 1],
-						});
 						await db
 							.update('records')
 							.where(eq('id', 1))
-							.set({
-								tags: nativeArray(['a', null]),
-								scalar: nativeArray(['a', null]),
-							})
+							.set({ scalar: nativeArray(['a', null, 'NULL']) })
 							.execute();
+						const domainWrite = db
+							.update('records')
+							.where(eq('id', 1))
+							.set({ tags: nativeArray(['a', null, 'NULL']) });
+						if (setting === 'off') {
+							await expect(domainWrite.execute()).rejects.toMatchObject({
+								code: '22P02',
+								message: expect.stringContaining(
+									'SQL NULL cells were bound as text',
+								),
+							});
+						} else await domainWrite.execute();
 						const nativeWrite = db
 							.update('records')
 							.where(eq('id', 1))
@@ -6185,9 +6181,9 @@ saved | select id, boxes`;
 						else await nativeWrite.execute();
 						expect((await stored()).rows).toStrictEqual([
 							{
-								text: setting === 'off' ? '{a,"NULL"}' : '{a,NULL}',
+								text: setting === 'off' ? '{old,saved}' : '{a,NULL,"NULL"}',
 								is_null: setting === 'on',
-								scalar: '{"a",NULL}',
+								scalar: '{"a",NULL,"NULL"}',
 								native: setting === 'off' ? '{old,saved}' : '{a,NULL}',
 								native_null: setting === 'on',
 							},

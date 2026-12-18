@@ -1,10 +1,22 @@
-import type { FuncCall, Node } from '@pgsql/types';
+import { InvalidOperationError } from '@dbsp/core';
+import type { FuncCall, Node, ParamRef } from '@pgsql/types';
 import {
 	guardDescribedArrayArgument,
+	guardDescribedArrayAssignment,
 	type NullPositions,
 	nullPositions,
 } from './column-array-null-guard.js';
-import { captureNativeArrayParameter } from './compiled-parameter-capture.js';
+import {
+	assignmentJsonSource,
+	captureAssignmentArrayParameter,
+	captureNativeArrayParameter,
+	validateAssignmentArrayParameter,
+} from './compiled-parameter-capture.js';
+import {
+	serialiseJsonArray,
+	validateJsonCollection,
+} from './json-array-cells.js';
+import type { AssignmentInput, AssignmentParamRef } from './param-ref.js';
 import { deparse, traceArrayInputSite } from './pgsql-deparser.js';
 
 const slots = {
@@ -16,20 +28,38 @@ type ArrayInputCall = keyof typeof slots;
 const supportedCalls = Object.keys(slots);
 const runtimeNotice =
 	'\n/* PostgreSQL validates native array binds with null-like cells at execution. */';
+const assignmentNotice =
+	'\n/* The adapter resolves domain array bind types when executing this compiled mutation. */';
 
 export function annotateArrayInputSql(
 	sql: string,
 	sites: readonly ArrayInputSite[] | undefined,
+	parameters: readonly unknown[] = [],
 ): string {
-	return sites !== undefined && !sql.endsWith(runtimeNotice)
-		? sql + runtimeNotice
-		: sql;
+	if (sites?.some((site) => 'call' in site) && !sql.includes(runtimeNotice))
+		sql += runtimeNotice;
+	if (
+		sites?.some(
+			(site) =>
+				'assignment' in site &&
+				!site.assignment.transposed &&
+				Array.isArray(parameters[site.parameter - 1]),
+		) &&
+		!sql.endsWith(assignmentNotice)
+	)
+		sql += assignmentNotice;
+	return sql;
 }
 
-export type ArrayInputSite = {
-	readonly offset: number;
+type InputSite = {
 	readonly parameter: number;
-	readonly call: ArrayInputCall;
+} & (
+	| { readonly call: ArrayInputCall }
+	| { readonly assignment: AssignmentInput }
+);
+
+export type ArrayInputSite = InputSite & {
+	readonly offset: number;
 };
 
 function candidate(call: FuncCall): ArrayInputCall | undefined {
@@ -60,10 +90,16 @@ export function arrayInputSites(
 	if (
 		ast === undefined ||
 		!sql.includes('$') ||
-		!supportedCalls.some((call) => sql.includes(call))
+		!(
+			/\b(?:INSERT INTO|UPDATE)\b/.test(sql) ||
+			supportedCalls.some((call) => sql.includes(call))
+		)
 	)
 		return undefined;
-	const marks: Omit<ArrayInputSite, 'offset'>[] = [];
+	const marks: InputSite[] = [];
+	function trace(parameter: ParamRef, site: InputSite): Node {
+		return traceArrayInputSite(parameter, marks.push(site) - 1);
+	}
 	function visit(value: unknown, select: boolean): unknown {
 		if (Array.isArray(value)) {
 			const children = value.map((child) => visit(child, select));
@@ -72,6 +108,15 @@ export function arrayInputSites(
 				: children;
 		}
 		if (value === null || typeof value !== 'object') return value;
+		if ('ParamRef' in value) {
+			const ref = value.ParamRef as AssignmentParamRef;
+			return ref.assignmentInput === undefined || ref.number === undefined
+				? value
+				: trace(ref, {
+						parameter: ref.number,
+						assignment: ref.assignmentInput,
+					});
+		}
 		let children: Record<string, unknown> | undefined;
 		for (const [key, child] of Object.entries(value)) {
 			const visited = visit(child, select || key === 'SelectStmt');
@@ -88,8 +133,7 @@ export function arrayInputSites(
 		const args = fn.args!.map((arg, index) => {
 			if (!(slots[call] as readonly number[]).includes(index)) return arg;
 			if (!('ParamRef' in arg) || arg.ParamRef.number === undefined) return arg;
-			const mark = marks.push({ parameter: arg.ParamRef.number, call }) - 1;
-			return traceArrayInputSite(arg.ParamRef, mark);
+			return trace(arg.ParamRef, { parameter: arg.ParamRef.number, call });
 		});
 		return { FuncCall: { ...fn, args } };
 	}
@@ -109,9 +153,11 @@ export function arrayInputSites(
 			return parameter;
 		},
 	);
-	const statement = sql.endsWith(runtimeNotice)
-		? sql.slice(0, -runtimeNotice.length)
-		: sql;
+	let statement = sql;
+	for (const notice of [assignmentNotice, runtimeNotice]) {
+		if (statement.endsWith(notice))
+			statement = statement.slice(0, -notice.length);
+	}
 	if (unmarked !== statement || sites.length === 0)
 		throw new Error('Array input trace does not match the compiled statement.');
 	return sites;
@@ -122,7 +168,7 @@ export function isArrayInputSite(
 	sql: string,
 ): value is ArrayInputSite {
 	if (typeof value !== 'object' || value === null) return false;
-	const { offset, parameter, call } = value as Partial<ArrayInputSite>;
+	const { offset, parameter } = value as Partial<ArrayInputSite>;
 	return (
 		typeof offset === 'number' &&
 		Number.isSafeInteger(offset) &&
@@ -130,10 +176,27 @@ export function isArrayInputSite(
 		typeof parameter === 'number' &&
 		Number.isSafeInteger(parameter) &&
 		parameter > 0 &&
-		typeof call === 'string' &&
-		Object.hasOwn(slots, call) &&
+		('assignment' in value
+			? isAssignment(value.assignment)
+			: 'call' in value &&
+				typeof value.call === 'string' &&
+				Object.hasOwn(slots, value.call)) &&
 		sql.startsWith(`$${parameter}`, offset) &&
 		!/[0-9]/.test(sql[offset + `$${parameter}`.length] ?? '')
+	);
+}
+
+function isAssignment(value: unknown): value is AssignmentInput {
+	if (typeof value !== 'object' || value === null) return false;
+	const { column, operation, json, transposed } =
+		value as Partial<AssignmentInput>;
+	return (
+		typeof column === 'string' &&
+		(operation === 'insert' ||
+			operation === 'update' ||
+			operation === 'upsert') &&
+		(json === undefined || json === true) &&
+		(transposed === undefined || (transposed === true && json === true))
 	);
 }
 
@@ -141,27 +204,64 @@ export function isArrayInputSite(
 export function captureArrayInputSites(
 	parameters: readonly unknown[],
 	sites: readonly ArrayInputSite[] | undefined,
+	replacement = false,
 ): readonly unknown[] {
 	if (sites === undefined) return parameters;
 	const copy = [...parameters];
 	const seen = new Set<number>();
-	for (const { parameter } of sites) {
+	const admissions = new Map<number, AssignmentInput>();
+	const assignmentArrays: unknown[][] = [];
+	for (const site of sites) {
+		const { parameter } = site;
 		if (seen.has(parameter)) continue;
 		seen.add(parameter);
 		const value = copy[parameter - 1];
-		if (Array.isArray(value))
+		if ('assignment' in site) {
+			const input = site.assignment;
+			if (input.json) admissions.set(parameter, input);
+			if (input.transposed) {
+				if (replacement && Array.isArray(value)) {
+					copy[parameter - 1] = Array.from(
+						{ length: value.length },
+						(_, index) => value[index],
+					);
+				}
+			} else if (Array.isArray(value)) {
+				const captured = captureAssignmentArrayParameter(value, input);
+				copy[parameter - 1] = captured;
+				assignmentArrays.push(captured);
+			}
+		} else if (Array.isArray(value))
 			copy[parameter - 1] = captureNativeArrayParameter(value);
+	}
+	// Capturing an adjacent value can change an application's serializer descriptor.
+	for (const array of assignmentArrays) validateAssignmentArrayParameter(array);
+	for (const [parameter, input] of admissions) {
+		const value = copy[parameter - 1];
+		if (input.transposed && Array.isArray(value)) {
+			for (let index = 0; index < value.length; index++) {
+				const cell: unknown = value[index];
+				if (replacement && Array.isArray(cell))
+					throw new InvalidOperationError(
+						input.operation,
+						`column '${input.column}': pass explicit JSON text for an array cell in a column-array bind`,
+					);
+				validateJsonCollection(cell, input.column, input.operation);
+			}
+		} else validateJsonCollection(value, input.column, input.operation);
 	}
 	return copy;
 }
 
 export type ArrayInputCheck = {
-	readonly sites: readonly {
+	readonly sites: readonly ({
 		readonly start: number;
 		readonly end: number;
-		readonly sql: string;
 		readonly parameter: number;
-	}[];
+	} & (
+		| { readonly guard: string }
+		| { readonly assignment: AssignmentInput }
+	))[];
 };
 
 export function hasSuspectArrayInput(
@@ -180,9 +280,14 @@ export function hasSuspectArrayInput(
 		return false;
 	}
 	return (
-		sites?.some(({ parameter }) => {
-			const value = parameters[parameter - 1];
-			return Array.isArray(value) && containsNull(value);
+		sites?.some((site) => {
+			const value = parameters[site.parameter - 1];
+			return (
+				Array.isArray(value) &&
+				('assignment' in site
+					? !site.assignment.transposed
+					: containsNull(value))
+			);
 		}) ?? false
 	);
 }
@@ -196,44 +301,87 @@ export function arrayInputCheck(
 	if (sites === undefined) return undefined;
 	const checks: ArrayInputCheck['sites'][number][] = [];
 	const masks = new Map<number, NullPositions | undefined>();
-	for (const { offset, parameter, call } of sites) {
+	for (const site of sites) {
+		const { offset, parameter } = site;
+		const value = parameters[parameter - 1];
+		const start = prefixLength + offset;
+		const end = start + `$${parameter}`.length;
+		if ('assignment' in site) {
+			if (!site.assignment.transposed && Array.isArray(value))
+				checks.push({ start, end, parameter, assignment: site.assignment });
+			continue;
+		}
 		if (!masks.has(parameter)) {
-			const value = parameters[parameter - 1];
 			masks.set(
 				parameter,
 				Array.isArray(value) ? nullPositions(value) : undefined,
 			);
 		}
 		const mask = masks.get(parameter);
-		if (mask !== undefined) {
-			const sql = guardDescribedArrayArgument(parameter, mask, call);
-			const start = prefixLength + offset;
+		if (mask !== undefined)
 			checks.push({
 				start,
-				end: start + `$${parameter}`.length,
+				end,
 				parameter,
-				sql,
+				guard: guardDescribedArrayArgument(parameter, mask, site.call),
 			});
-		}
 	}
 	return checks.length > 0 ? { sites: checks } : undefined;
 }
+
+export type DescribedInputType = {
+	readonly base: 'json' | 'array' | 'scalar';
+	readonly direct: boolean;
+};
 
 export function applyArrayInputCheck(
 	sql: string,
 	check: ArrayInputCheck,
 	parameterTypes: readonly number[],
-	arrayTypes: ReadonlySet<number>,
-): string {
-	let result = sql;
-	for (let index = check.sites.length - 1; index >= 0; index--) {
-		const { start, end, parameter, sql: guard } = check.sites[index]!;
+	classify: (oid: number) => DescribedInputType | undefined,
+	values: unknown[],
+): { sql: string; values: unknown[] } {
+	const fragments: string[] = [];
+	let cursor = 0;
+	const jsonAssignments = new Map<number, AssignmentInput>();
+	for (const site of check.sites) {
+		const { start, end, parameter } = site;
 		const type = parameterTypes[parameter - 1];
-		if (type === undefined)
+		const resolved = type === undefined ? undefined : classify(type);
+		if (resolved === undefined)
 			throw new Error('Missing PostgreSQL type for an array input argument.');
-		if (arrayTypes.has(type)) {
-			result = result.slice(0, start) + guard + result.slice(end);
+		let guard: string | undefined;
+		if ('assignment' in site) {
+			const { column } = site.assignment;
+			const array = values[parameter - 1] as unknown[];
+			if (resolved.base === 'json') {
+				jsonAssignments.set(parameter, site.assignment);
+			} else if (resolved.base === 'array') {
+				const mask = nullPositions(array);
+				if (mask !== undefined)
+					guard = guardDescribedArrayAssignment(parameter, mask, column);
+			}
+		} else if (resolved.base === 'array' && resolved.direct) {
+			guard = site.guard;
+		}
+		if (guard !== undefined) {
+			fragments.push(sql.slice(cursor, start), guard);
+			cursor = end;
 		}
 	}
-	return result;
+	const result =
+		cursor === 0 ? sql : fragments.concat(sql.slice(cursor)).join('');
+	if (jsonAssignments.size === 0) return { sql: result, values };
+	// SQL positions follow the statement. Encode values in bind order.
+	const replacement = values.map((value, index) => {
+		const assignment = jsonAssignments.get(index + 1);
+		return assignment === undefined
+			? value
+			: serialiseJsonArray(
+					assignmentJsonSource(value as unknown[]),
+					assignment.column,
+					assignment.operation,
+				);
+	});
+	return { sql: result, values: replacement };
 }

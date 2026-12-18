@@ -887,7 +887,7 @@ describe('batchSet binds JavaScript arrays in json columns as JSON text (#1135)'
 			"Invalid update: batchSet row 0 column 'jb' is an expression; batch cells are plain values; use set() per row",
 		);
 		expect(() => compile([{ k: 1, doc: [1] }])).toThrow(
-			"Invalid update: column 'doc': a JavaScript array is bound as JSON only in a column of type json or jsonb, and this column's declared type is 'app_doc'; pass JSON text",
+			"Invalid update: batchSet row 0 column 'doc' is an array; pass a value the column type accepts",
 		);
 	});
 

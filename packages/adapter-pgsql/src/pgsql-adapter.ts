@@ -1984,7 +1984,7 @@ function parametersForExecution(
 ): readonly unknown[] {
 	return (
 		compiledParameters.get(query) ??
-		captureArrayInputSites(query.parameters, arrayInput)
+		captureArrayInputSites(query.parameters, arrayInput, true)
 	);
 }
 
@@ -5381,7 +5381,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			meta: {
 				...(this.schemaName !== undefined && { schema: this.schemaName }),
 				compiledAt: new Date(),
-				...(arrayInput !== undefined && { runtimeArrayInputCheck: true }),
+				...(arrayInput && { runtimeArrayInputCheck: true }),
 				...meta,
 			},
 		};

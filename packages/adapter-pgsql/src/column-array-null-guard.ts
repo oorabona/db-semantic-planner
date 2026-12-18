@@ -27,6 +27,7 @@ import {
 	splitDbType,
 	splitQualifiedIdentifier,
 } from './db-type.js';
+import { escapeCanonicalSqlLiterals } from './ddl/rendered-sql.js';
 import { deparse } from './pgsql-deparser.js';
 import { queryLocal, type SqlIdentifier } from './sql-identifier.js';
 
@@ -279,6 +280,19 @@ export function guardDescribedArrayArgument(
 		),
 	);
 	return `CASE WHEN NOT (SELECT ${check}) THEN $${parameter} WHEN (WITH dbsp_array_error AS MATERIALIZED (SELECT ${message}::pg_catalog.text AS message) SELECT CAST(message AS pg_catalog.int8) FROM dbsp_array_error) OPERATOR(pg_catalog.=) 0 THEN $${parameter} ELSE NULL END`;
+}
+
+/** Preserve the bound domain type and evaluate the guard only at the assignment. */
+export function guardDescribedArrayAssignment(
+	parameter: number,
+	positions: NullPositions,
+	column: string,
+): string {
+	const bind: Node = { ParamRef: { number: parameter } };
+	const check = escapeCanonicalSqlLiterals(
+		deparse(guardArray(bind, positions, `column '${column}'`)),
+	);
+	return `CASE WHEN ${check} THEN $${parameter} ELSE $${parameter} END`;
 }
 
 export function guardColumnArrayNulls(
