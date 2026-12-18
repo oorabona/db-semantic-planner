@@ -8,7 +8,11 @@
  * @internal
  */
 
-import type { CompiledQuery, CompileOptions } from './adapter.js';
+import type {
+	CompiledQuery,
+	CompileOptions,
+	NqlBindingOutputSchema,
+} from './adapter.js';
 import { toColumnList } from './column-list.js';
 
 export type CursorCell = null | boolean | number | string | bigint;
@@ -82,6 +86,21 @@ export function takeCursorCells(row: unknown): readonly unknown[] | undefined {
 	privateCursorCells.delete(row);
 	return cells;
 }
+
+/** Private request and result evidence for a consumed NQL runtime binding. */
+export const NQL_BINDING_PRODUCER = Symbol.for(
+	'dbsp:brand:nql-binding-producer:v1',
+);
+export const NQL_BINDING_ARRAY_CELLS = Symbol.for(
+	'dbsp:brand:nql-binding-array-cells:v1',
+);
+export const NQL_BINDING_SUBMITTED_SQL = Symbol.for(
+	'dbsp:brand:nql-binding-submitted-sql:v1',
+);
+export type NqlBindingProducer = {
+	readonly name: string;
+	readonly schema: NqlBindingOutputSchema;
+};
 
 export { convertDeclaredNumericReadValue } from './decimal-js-read.js';
 
