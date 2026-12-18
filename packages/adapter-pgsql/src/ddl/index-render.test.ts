@@ -735,7 +735,7 @@ describe('PostgreSQL version-derived index capabilities', () => {
 		expect(() => derivePgCapabilitiesForVersion('140005')).toThrow(
 			'PostgreSQL version "140005" must be a dotted or major version string, not server_version_num form',
 		);
-		for (const version of ['14.100', '15.100', '15.0.100']) {
+		for (const version of ['14.100', '14.0.100', '15.100', '15.0.100']) {
 			expect(() => derivePgCapabilitiesForVersion(version)).toThrow(
 				'minor/patch segments must be below 100',
 			);

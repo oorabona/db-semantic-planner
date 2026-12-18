@@ -473,17 +473,15 @@ describe('PostgreSQL DDL generator restored guarantees', () => {
 				displayName: 'string',
 			},
 		} as const;
+		const index = {
+			name: 'uq_accounts_email_covering',
+			columns: ['email'],
+			unique: true,
+			nullsNotDistinct: true,
+		} as const;
 		const desired = schema(tables, {
 			accounts: {
-				indexes: [
-					{
-						name: 'uq_accounts_email_covering',
-						columns: ['email'],
-						unique: true,
-						include: ['displayName'],
-						nullsNotDistinct: true,
-					},
-				],
+				indexes: [{ ...index, include: ['displayName'] }],
 			},
 		});
 		await createSchema(INDEX_SCHEMA);
@@ -500,7 +498,28 @@ describe('PostgreSQL DDL generator restored guarantees', () => {
 		});
 		const added = comparePhysicalSchemata(physical, withoutIndex);
 		const removed = comparePhysicalSchemata(withoutIndex, physical);
+		const previousIndex = createPgPhysicalModel({
+			mode: 'physical',
+			model: schema(tables, { accounts: { indexes: [index] } }).model,
+			schema: INDEX_SCHEMA,
+		});
+		const replaced = comparePhysicalSchemata(physical, previousIndex);
 		const capabilities = derivePgCapabilitiesForVersion('18');
+		const withoutInclude = {
+			dialectCapabilities: { ...capabilities, supportsDDLIndexInclude: false },
+		};
+		expect(() =>
+			generatePhysicalMigrationSQL(replaced, withoutInclude),
+		).toThrow(
+			expect.objectContaining({
+				name: IndexFeatureUnsupportedError.name,
+				unsupportedFeatures: ['INCLUDE'],
+			}),
+		);
+		expect(generatePhysicalDownSQL(added, withoutInclude)).toStrictEqual([
+			`DROP INDEX IF EXISTS ${quoteIdent(INDEX_SCHEMA)}."uq_accounts_email_covering";`,
+		]);
+
 		for (const [flag, feature] of [
 			['supportsDDLIndexInclude', 'INCLUDE'],
 			['supportsDDLIndexNullsNotDistinct', 'NULLS NOT DISTINCT'],
