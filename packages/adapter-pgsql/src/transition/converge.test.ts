@@ -1853,7 +1853,9 @@ describe('migratePgInternal refusal boundary', () => {
 		await expect(
 			migratePgInternal(poolFor(untouchedClient), emptyModel()),
 		).resolves.toMatchObject({ kind: 'no-drift' });
-		expect(untouchedClient.release).toHaveBeenCalledWith(true);
+		expect(untouchedClient.release).toHaveBeenCalledWith(
+			new Error('converge discarded its migration client'),
+		);
 	});
 
 	it.each(['once', Object.create(null)])(
@@ -3145,7 +3147,9 @@ describe('migratePgInternal refusal boundary', () => {
 		});
 		expect(mocks.currency).not.toHaveBeenCalled();
 		expect(mocks.unlock).not.toHaveBeenCalled();
-		expect(testClient.release).toHaveBeenCalledWith(true);
+		expect(testClient.release).toHaveBeenCalledWith(
+			new Error('converge discarded its migration client'),
+		);
 	});
 
 	it('discards a client whose ledger lock acquisition is undetermined', async () => {
@@ -5244,7 +5248,9 @@ describe('migratePgInternal refusal boundary', () => {
 			completedStepKeys: ['converge:0'],
 			notStartedStepKeys: ['converge:1'],
 		});
-		expect(testClient.release).toHaveBeenCalledExactlyOnceWith(true);
+		expect(testClient.release).toHaveBeenCalledExactlyOnceWith(
+			new Error('converge discarded its migration client'),
+		);
 	});
 
 	it('destroys the client when the ledger lock release is unconfirmed', async () => {
@@ -5326,7 +5332,9 @@ describe('migratePgInternal refusal boundary', () => {
 			detail: 'the executor detail',
 		});
 		expect(mocks.unlock).toHaveBeenCalledBefore(vi.mocked(testClient.release));
-		expect(testClient.release).toHaveBeenCalledExactlyOnceWith(true);
+		expect(testClient.release).toHaveBeenCalledExactlyOnceWith(
+			new Error('converge discarded its migration client'),
+		);
 	});
 
 	it('passes no atomic group when converge creates no table', async () => {

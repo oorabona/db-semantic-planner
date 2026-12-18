@@ -2759,7 +2759,9 @@ export async function convergePgPhysical(
 			throw error;
 		} finally {
 			initializationClient.release(
-				initializationError instanceof Error ? initializationError : true,
+				initializationError instanceof Error
+					? initializationError
+					: new Error('converge discarded its initialization client'),
 			);
 		}
 		if (initializationCurrency?.kind === 'absent') {
@@ -3994,7 +3996,7 @@ export async function convergePgPhysical(
 				'converge application step callback may have changed session state';
 		client.release(
 			compromised ??
-				(destroyReason === undefined ? true : new Error(destroyReason)),
+				new Error(destroyReason ?? 'converge discarded its migration client'),
 		);
 	}
 }

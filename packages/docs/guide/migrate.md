@@ -105,9 +105,10 @@ runs still executing, and the execution ids no dbsp command resolves, whose owne
 
 `migratePg` discards its pool checkouts, including initialization and check or apply
 that reports no drift. A pool checkout used for a rollback-only scratch scope, such as a
-temporary proof during `comparePgDatabaseSchema`, is also discarded. PostgreSQL event
-triggers can leave session settings or advisory locks behind even when scratch DDL is
-rolled back. Configure session defaults when the pool opens each connection.
+temporary proof during `comparePgDatabaseSchema`, is also discarded. A PostgreSQL event
+trigger can leave settings changed after DDL commits or leave a session advisory lock
+held after scratch DDL rolls back. Configure session defaults when the pool opens each
+connection.
 
 This rule applies to the application's PostgreSQL client. If a transaction pooler sits
 between the application and PostgreSQL, the pooler controls when the server session is

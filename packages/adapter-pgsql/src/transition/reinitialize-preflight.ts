@@ -95,7 +95,9 @@ function releasePreflightClient(
 			(!rollbackFailed &&
 				(isConfirmedPgServerError(failure) ||
 					isPgDatabaseReadOnlyError(failure)))
-			? discardClient || undefined
+			? discardClient
+				? new Error('converge discarded its initialization preflight client')
+				: undefined
 			: failure instanceof Error
 				? failure
 				: new Error(String(failure)),

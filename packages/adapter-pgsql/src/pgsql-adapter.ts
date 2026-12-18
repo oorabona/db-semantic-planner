@@ -6391,7 +6391,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						(hasPreparedStatementQuarantine(client) ||
 						rawClientExposures.has(client)
 							? undefined
-							: true);
+							: new Error('dbsp discarded its scratch client'));
 					this.releaseClient(client, discardReason);
 				}
 			})(),

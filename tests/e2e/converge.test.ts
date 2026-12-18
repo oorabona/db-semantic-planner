@@ -2321,6 +2321,10 @@ describe('PostgreSQL schema migration', () => {
 			const desired = physical([tableWithDefault], target);
 			const sessionPool = new pg.Pool({ connectionString: removalUrl, max: 1 });
 			const notices: string[] = [];
+			const releaseReasons: unknown[] = [];
+			sessionPool.on('release', (reason) => {
+				if (reason) releaseReasons.push(reason);
+			});
 			sessionPool.on('connect', (client) => {
 				client.on('notice', ({ message }) => {
 					if (message?.startsWith('scratch advisory lock on '))
@@ -2383,11 +2387,19 @@ describe('PostgreSQL schema migration', () => {
 					const before = await state();
 					expect(before.locked).toBe(false);
 					notices.length = 0;
+					releaseReasons.length = 0;
 					await compare();
 					expect(notices).toContain(`scratch advisory lock on ${before.pid}`);
 					const after = await state();
 					expect(after.locked).toBe(false);
 					expect(after.pid).not.toBe(before.pid);
+					expect(releaseReasons).toContainEqual(
+						new Error(
+							direct
+								? 'dbsp discarded its scratch client'
+								: 'converge discarded its migration client',
+						),
+					);
 				}
 				if (direct) {
 					const borrowed = await sessionPool.connect();
@@ -2434,7 +2446,11 @@ describe('PostgreSQL schema migration', () => {
 				options: '-c TimeZone=UTC',
 			});
 			const acquisitions: pg.PoolClient[] = [];
+			const releaseReasons: unknown[] = [];
 			pool.on('acquire', (client) => acquisitions.push(client));
+			pool.on('release', (reason) => {
+				if (reason) releaseReasons.push(reason);
+			});
 			try {
 				await pool.query(`
 					CREATE SCHEMA "${schema}";
@@ -2471,6 +2487,7 @@ describe('PostgreSQL schema migration', () => {
 					],
 				};
 				acquisitions.length = 0;
+				releaseReasons.length = 0;
 				await expect(
 					migratePg(
 						pool,
@@ -2482,6 +2499,7 @@ describe('PostgreSQL schema migration', () => {
 					applied: ['create_table'],
 				});
 				const initializationClients = [...acquisitions];
+				const initializationReleases = [...releaseReasons];
 				await pool.query("SET TIME ZONE 'UTC'");
 				const result = await pool.query(
 					`SELECT column_default FROM information_schema.columns
@@ -2509,6 +2527,12 @@ describe('PostgreSQL schema migration', () => {
 				expect(new Set(initializationClients).size).toBe(
 					initializationClients.length,
 				);
+				expect(initializationReleases).toHaveLength(
+					initializationClients.length,
+				);
+				expect(
+					initializationReleases.every((reason) => reason instanceof Error),
+				).toBe(true);
 			} finally {
 				await pool.end();
 				await admin.query(`DROP DATABASE ${quoteIdent(database)}`);
