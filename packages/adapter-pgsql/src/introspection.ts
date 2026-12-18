@@ -706,7 +706,7 @@ async function queryAllCatalogs(
 			// backing index that is NOT a user-defined index — it is tracked via col.unique on the
 			// ColumnIR instead. Including it here would cause spurious drop_index diffs on roundtrip.
 			// Enhanced to capture:
-			//   - INCLUDE columns (PG11+): indkey positions > indnkeyatts
+			//   - INCLUDE columns: indkey positions > indnkeyatts
 			//   - Expression index entries: attnum = 0 in indkey → pg_get_expr(indexprs)
 			//   - Per-column operator classes: pg_opclass join on indclass, non-default only
 			pool.query<RawIndexCatalogueRow>(
@@ -1146,7 +1146,7 @@ function buildIndexMap(rows: RawIndex[]): Map<string, IndexIR[]> {
 			...(withParams && Object.keys(withParams).length > 0
 				? { with: withParams }
 				: {}),
-			// INCLUDE columns (PG11+)
+			// INCLUDE columns
 			...(Array.isArray(idx.include_columns) && idx.include_columns.length > 0
 				? { include: idx.include_columns as readonly string[] }
 				: {}),

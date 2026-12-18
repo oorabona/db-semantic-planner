@@ -1,37 +1,17 @@
 import { POSTGRESQL_CAPABILITIES } from '@dbsp/core';
 import { serverVersionNum } from '@dbsp/core/internal';
 import type { DialectCapabilities } from '@dbsp/types';
-import {
-	INDEX_INCLUDE_CAPABILITY,
-	INDEX_NULLS_NOT_DISTINCT_CAPABILITY,
-} from './transition/index-feature-capabilities.js';
 
-const POSTGRESQL_CAPABILITY_FLOOR = serverVersionNum('10')!;
+const MINIMUM_POSTGRESQL_MAJOR = 15;
+const POSTGRESQL_CAPABILITY_FLOOR = serverVersionNum(
+	String(MINIMUM_POSTGRESQL_MAJOR),
+)!;
 const TRANSACTION_TIMEOUT_MIN_VERSION = serverVersionNum('17')!;
 const STRICT_POSTGRESQL_VERSION_RE = /^\d+(\.\d+){0,2}$/;
 const POSTGRESQL_CAPABILITY_TARGET_VERSIONS = new WeakMap<
 	DialectCapabilities,
 	string
 >();
-type MutableDialectCapabilities = {
-	-readonly [K in keyof DialectCapabilities]: DialectCapabilities[K];
-};
-
-const INDEX_FEATURE_CAPABILITY_PROJECTIONS = [
-	{
-		descriptor: INDEX_INCLUDE_CAPABILITY,
-		flag: 'supportsDDLIndexInclude',
-	},
-	{
-		descriptor: INDEX_NULLS_NOT_DISTINCT_CAPABILITY,
-		flag: 'supportsDDLIndexNullsNotDistinct',
-	},
-] as const satisfies readonly {
-	readonly descriptor:
-		| typeof INDEX_INCLUDE_CAPABILITY
-		| typeof INDEX_NULLS_NOT_DISTINCT_CAPABILITY;
-	readonly flag: keyof DialectCapabilities;
-}[];
 
 export function derivePgCapabilitiesForVersion(
 	version: string,
@@ -45,10 +25,8 @@ export function derivePgCapabilitiesForVersion(
 			`PostgreSQL version "${version}" must be a dotted or major version string, not server_version_num form`,
 		);
 	}
-	// serverVersionNum packs non-major segments as (minor*100 + patch); a minor or
-	// patch >= 100 overflows into the next major (e.g. "14.100" -> 150000 = PG15),
-	// which would falsely enable a version-gated feature. A real PostgreSQL version
-	// never has a minor/patch segment >= 100, so reject it rather than mis-gate.
+	// A minor segment of 100 or more would overflow into the next major
+	// in serverVersionNum, so validate the segments before comparing versions.
 	if (
 		trimmed
 			.split('.')
@@ -66,17 +44,14 @@ export function derivePgCapabilitiesForVersion(
 	}
 	if (actual < POSTGRESQL_CAPABILITY_FLOOR) {
 		throw new Error(
-			`Unsupported PostgreSQL version "${version}"; minimum supported major version is 10`,
+			`Unsupported PostgreSQL version "${version}"; minimum supported major version is ${MINIMUM_POSTGRESQL_MAJOR}`,
 		);
 	}
 
-	const caps: MutableDialectCapabilities = { ...POSTGRESQL_CAPABILITIES };
-	caps.supportsTransactionTimeout = supportsPgTransactionTimeout(actual);
-	for (const projection of INDEX_FEATURE_CAPABILITY_PROJECTIONS) {
-		if (actual < projection.descriptor.predicate.minServerVersionNum) {
-			caps[projection.flag] = false;
-		}
-	}
+	const caps = {
+		...POSTGRESQL_CAPABILITIES,
+		supportsTransactionTimeout: supportsPgTransactionTimeout(actual),
+	};
 	POSTGRESQL_CAPABILITY_TARGET_VERSIONS.set(caps, trimmed);
 	return caps;
 }

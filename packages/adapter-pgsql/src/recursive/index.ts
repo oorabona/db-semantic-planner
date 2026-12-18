@@ -7,7 +7,7 @@
  * Features:
  * - CTE compilation with anchor and recursive parts
  * - Path tracking for materialized paths
- * - Cycle detection (array-based or PG14+ CYCLE clause)
+ * - Cycle detection with an array or the native CYCLE clause
  */
 
 export {

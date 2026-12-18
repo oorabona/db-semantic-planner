@@ -152,12 +152,11 @@ function buildCteJoin(
  * Best for: Complex filtering or multiple references to same relation.
  *
  * Advantages:
- * - CTE is computed once, can be referenced multiple times
+ * - The same CTE can be referenced multiple times
  * - Clear query structure
  * - Good for complex transformations on related data
  *
  * Disadvantages:
- * - PostgreSQL CTEs are optimization barriers (before PG12)
  * - More verbose SQL
  */
 export const cteIncludeHandler: IncludeHandler = {

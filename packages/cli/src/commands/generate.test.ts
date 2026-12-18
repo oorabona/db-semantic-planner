@@ -233,24 +233,38 @@ describe('generate: the command options reach the generator', () => {
 		expect(capturedLog()).toContain('CREATE TABLE "public"."user_profiles"');
 	});
 
-	it('refuses NULLS NOT DISTINCT for a PostgreSQL 14 target at generation time', async () => {
-		loadSchema.mockResolvedValue({
-			...nullsNotDistinctDdlSchema,
-			dbCasing: 'snake_case',
-		});
-		const exit = vi
-			.spyOn(process, 'exit')
-			.mockImplementation((() => undefined) as never);
+	it.each([
+		{
+			schemaMode: 'an explicit schema',
+			schemaArgs: ['--schema', 'dbsp.schema.ts'],
+		},
+		{ schemaMode: 'automatic schema discovery', schemaArgs: [] },
+	])(
+		'refuses a PostgreSQL 14 target before loading $schemaMode',
+		async ({ schemaArgs }) => {
+			const exit = vi
+				.spyOn(process, 'exit')
+				.mockImplementation((() => undefined) as never);
 
-		await generateCommand.parseAsync(
-			['ddl', '--schema', 'dbsp.schema.ts', '--postgresql-version', '14'],
-			{ from: 'user' },
-		);
+			await generateCommand.parseAsync(
+				['ddl', ...schemaArgs, '--postgresql-version', '14'],
+				{ from: 'user' },
+			);
 
-		expect(console.error).toHaveBeenCalledWith(
-			'❌ index `uk_users_email_nulls`: NULLS NOT DISTINCT requires PostgreSQL >= 15 (target 14)',
+			expect(console.error).toHaveBeenCalledWith(
+				'❌ Invalid --postgresql-version "14": expected a PostgreSQL major version or dotted release version such as 15 or 15.20. Unsupported PostgreSQL version "14"; minimum supported major version is 15',
+			);
+			expect(loadSchema).not.toHaveBeenCalled();
+			expect(loadSchemaFromCwd).not.toHaveBeenCalled();
+			expect(capturedLog()).toBe('');
+			expect(exit).toHaveBeenCalledWith(1);
+		},
+	);
+
+	it('shows admitted PostgreSQL examples in the target option help', () => {
+		expect(generateCommand.helpInformation()).toContain(
+			'for example, 15 or 15.20',
 		);
-		expect(exit).toHaveBeenCalledWith(1);
 	});
 
 	it('emits NULLS NOT DISTINCT for a PostgreSQL 15 target', async () => {

@@ -461,7 +461,7 @@ describe('PostgreSQL DDL generator restored guarantees', () => {
 		});
 	});
 
-	it('keeps default and latest-capability index DDL byte-identical and provisions INCLUDE with NULLS NOT DISTINCT', async () => {
+	it('preserves index capability overrides and provisions INCLUDE with NULLS NOT DISTINCT', async () => {
 		const desired = schema(
 			{
 				accounts: {
@@ -486,12 +486,31 @@ describe('PostgreSQL DDL generator restored guarantees', () => {
 		);
 		await createSchema(INDEX_SCHEMA);
 
+		const physical = createPgPhysicalModel({
+			mode: 'physical',
+			model: desired.model,
+			schema: INDEX_SCHEMA,
+		});
+		const capabilities = derivePgCapabilitiesForVersion('18');
+		for (const [flag, feature] of [
+			['supportsDDLIndexInclude', 'INCLUDE'],
+			['supportsDDLIndexNullsNotDistinct', 'NULLS NOT DISTINCT'],
+		] as const) {
+			expect(() =>
+				generatePhysicalDDL(physical, {
+					dialectCapabilities: { ...capabilities, [flag]: false },
+				}),
+			).toThrow(
+				`index \`uq_accounts_email_covering\`: ${feature} is not enabled in the supplied dialect capabilities`,
+			);
+		}
+
 		const defaultDdl = generateDDL(desired.model, {
 			schemaName: INDEX_SCHEMA,
 		});
 		const latestDdl = generateDDL(desired.model, {
 			schemaName: INDEX_SCHEMA,
-			dialectCapabilities: derivePgCapabilitiesForVersion('18'),
+			dialectCapabilities: capabilities,
 		});
 		expect(defaultDdl).toEqual(latestDdl);
 		expect(defaultDdl.join('\n')).toContain('INCLUDE ("displayName")');

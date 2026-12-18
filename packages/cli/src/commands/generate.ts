@@ -22,7 +22,7 @@ import { loadSchema, loadSchemaFromCwd } from '../utils/schema-loader.js';
 export type GenerateCasingOption = 'snake' | 'camel' | 'none';
 
 const POSTGRESQL_VERSION_USAGE =
-	'expected a PostgreSQL major version or dotted release version such as 14, 14.2, or 14.2.1; PostgreSQL 10 or later is supported';
+	'expected a PostgreSQL major version or dotted release version such as 15 or 15.20';
 
 export const generateCommand = new Command('generate')
 	.description('Generate code from schema')
@@ -34,7 +34,7 @@ export const generateCommand = new Command('generate')
 	.option('--schema-name <name>', 'Database schema name (ddl only)')
 	.option(
 		'--postgresql-version <version>',
-		'Target PostgreSQL major or dotted release version (for example, 14 or 14.2; ddl only)',
+		'Target PostgreSQL major or dotted release version (for example, 15 or 15.20; ddl only)',
 	)
 	.option(
 		'--dialect <name>',
