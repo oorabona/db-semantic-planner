@@ -92,6 +92,7 @@ RelationKeyForeignKey	type	relation-key-fields.ts
 RelationOperator	type	intent/operators.ts
 RuleSelectionRationale	type	transition/fragment.ts
 SQLiteColumnType	type	dialects.ts
+SerializedProvenPlan	type	transition/plan.ts
 StepOutcome	type	transition/plan.ts
 StringOperator	type	intent/operators.ts
 SupportedColumnTypes	type	dialects.ts

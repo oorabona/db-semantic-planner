@@ -331,6 +331,7 @@ export interface ProvenPlanStep extends Omit<GuardedPlanStep, 'guards'> {
 	readonly guards: readonly ProvenApplyGuard[];
 }
 
+/** Serializable plan data used for audit and persistence. */
 export interface ProvenPlanShape extends Omit<GuardedPlan, 'steps'> {
 	readonly steps: readonly ProvenPlanStep[];
 	/**
@@ -339,10 +340,3 @@ export interface ProvenPlanShape extends Omit<GuardedPlan, 'steps'> {
 	 */
 	readonly declarations?: DeclarationSet;
 }
-
-/**
- * Plain serializable audit/dump format. A future
- * adoptSerializedPlan(serialized, observationContext) API will re-derive an
- * InProcessProvenPlan; apply() must not accept this shape directly.
- */
-export type SerializedProvenPlan = ProvenPlanShape;
