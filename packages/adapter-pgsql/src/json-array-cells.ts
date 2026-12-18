@@ -10,7 +10,11 @@ import { isProxy } from 'node:util/types';
 import { InvalidOperationError } from '@dbsp/core';
 import type { ColumnIR } from '@dbsp/types';
 import { CAPTURED_ARRAY_SOURCE, issuedValueMark } from '@dbsp/types/internal';
-import { splitDbType, splitQualifiedIdentifier } from './db-type.js';
+import {
+	isPgKeywordType,
+	splitDbType,
+	splitQualifiedIdentifier,
+} from './db-type.js';
 import { hasCatalogArrayTypeName } from './mutations/catalog-array-type-names.js';
 
 /** What a JavaScript array written to a column becomes. */
@@ -70,6 +74,7 @@ export function jsonArrayDisposition(column: ColumnIR): JsonArrayDisposition {
 	const schema = structural ?? identity.schema;
 	if (logicalJson && isCatalogSchema(schema) && isCatalogJsonTypeName(declared))
 		return 'serialise';
+	if (schema === undefined && isPgKeywordType(parts.base)) return 'keep';
 	if (
 		schema === 'pg_catalog' &&
 		(hasCatalogArrayTypeName(identity.name) ||

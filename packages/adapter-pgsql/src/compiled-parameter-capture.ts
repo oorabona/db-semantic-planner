@@ -15,6 +15,7 @@ const jsonWrapperSources = new WeakMap<object, object>();
 const pendingSnapshots = new WeakMap<readonly unknown[], readonly unknown[]>();
 const compiledSnapshots = new WeakMap<object, readonly unknown[]>();
 const assignmentArrays = new WeakSet<object>();
+const nativeShapeKeys = new WeakMap<object, readonly PropertyKey[]>();
 const objectTag = (value: object): string =>
 	Object.prototype.toString.call(value);
 const canDetectProxy = Function.prototype.toString
@@ -35,13 +36,13 @@ function hasCustomSerializer(
 	key: 'toJSON' | 'toPostgres',
 	getterOnly = false,
 ): boolean {
-	if (!canDetectProxy) return !Array.isArray(value);
+	if (!getterOnly && !canDetectProxy) return !Array.isArray(value);
 	for (
 		let current: object | null = value;
 		current !== null;
 		current = Object.getPrototypeOf(current)
 	) {
-		if (isProxy(current)) return !Array.isArray(value);
+		if (!getterOnly && isProxy(current)) return !Array.isArray(value);
 		const descriptor = Object.getOwnPropertyDescriptor(current, key);
 		if (descriptor !== undefined)
 			return 'value' in descriptor
@@ -49,6 +50,12 @@ function hasCustomSerializer(
 				: !getterOnly || typeof descriptor.get === 'function';
 	}
 	return false;
+}
+
+function serializerWithReceiver(value: object, serializer: unknown): unknown {
+	return typeof serializer === 'function'
+		? (...args: unknown[]) => Reflect.apply(serializer, value, args)
+		: serializer;
 }
 
 /** Attach the private observation to the SDK query without retaining its source. */
@@ -82,6 +89,8 @@ function publishedShape(
 	const array = Array.isArray(value);
 	const prototype = Object.getPrototypeOf(value);
 	let copy: object;
+	let native = false;
+	let inheritedJson = array;
 	if (array) {
 		copy = new Array<unknown>(value.length);
 		Object.setPrototypeOf(copy, prototype);
@@ -91,6 +100,8 @@ function publishedShape(
 	) {
 		copy = captureParameter(value, seen) as object;
 		if (copy === value) return value;
+		native = true;
+		inheritedJson = Object.getPrototypeOf(copy) !== prototype;
 		Object.setPrototypeOf(copy, prototype);
 	} else {
 		if (
@@ -101,21 +112,30 @@ function publishedShape(
 		copy = Object.create(prototype) as object;
 	}
 	seen.set(value, copy);
-	for (const key of Reflect.ownKeys(value)) {
+	const knownKeys = native ? nativeShapeKeys.get(value) : undefined;
+	const keys =
+		knownKeys ??
+		(native
+			? Reflect.ownKeys(value).filter((key) => !Object.hasOwn(copy, key))
+			: Reflect.ownKeys(value));
+	if (native && knownKeys === undefined) nativeShapeKeys.set(copy, keys);
+	for (const key of keys) {
 		// Array length and typed-array indices already describe the copied data.
 		if (Object.hasOwn(copy, key)) continue;
 		const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
-		if (preserveNativeData && key === 'toJSON') {
-			// The document encoder calls application serializers with their original receiver.
-			const bindSerializer = (serializer: unknown) =>
-				typeof serializer === 'function'
-					? (key: string) => Reflect.apply(serializer, value, [key])
-					: serializer;
-			const { get } = descriptor;
-			if (get !== undefined)
-				descriptor.get = () => bindSerializer(Reflect.apply(get, value, []));
-			else if ('value' in descriptor)
-				descriptor.value = bindSerializer(descriptor.value);
+		const serializer = key === 'toJSON' || key === 'toPostgres';
+		const get = descriptor.get;
+		if (preserveNativeData && get !== undefined) {
+			descriptor.get = () => {
+				const observed = Reflect.apply(get, value, []);
+				return serializer ? serializerWithReceiver(value, observed) : observed;
+			};
+		} else if (
+			preserveNativeData &&
+			serializer &&
+			typeof descriptor.value === 'function'
+		) {
+			descriptor.value = serializerWithReceiver(value, descriptor.value);
 		} else if ('value' in descriptor)
 			descriptor.value = publishedShape(
 				descriptor.value,
@@ -123,6 +143,18 @@ function publishedShape(
 				preserveNativeData,
 			);
 		Object.defineProperty(copy, key, descriptor);
+	}
+	if (preserveNativeData) {
+		for (const key of ['toJSON', 'toPostgres'] as const) {
+			if (
+				(key === 'toPostgres' || inheritedJson) &&
+				!Object.hasOwn(value, key) &&
+				hasCustomSerializer(value, key, true)
+			)
+				Object.defineProperty(copy, key, {
+					get: () => serializerWithReceiver(value, Reflect.get(value, key)),
+				});
+		}
 	}
 	return array ? inheritValueMarks(value, copy) : copy;
 }
@@ -196,37 +228,62 @@ export function captureAssignmentArrayParameter(
 	value: unknown[],
 	assignment: AssignmentInput,
 ): unknown[] {
+	if (assignmentArrays.has(value)) return value;
 	const observed = new WeakMap<object, unknown>();
+	const arrays = new WeakMap<unknown[], unknown[]>();
 	const sources = new Set<unknown[]>();
-	function snapshot(array: unknown[]): unknown[] {
-		const previous = observed.get(array);
-		if (previous !== undefined) return previous as unknown[];
+	function validateSources(): void {
+		for (const source of sources) {
+			if (hasCustomSerializer(source, 'toPostgres', true))
+				throw new InvalidOperationError(
+					assignment.operation,
+					`column '${assignment.column}': PostgreSQL array binds ignore toPostgres on JavaScript arrays; pass the intended value explicitly`,
+				);
+		}
+	}
+	function snapshot(array: unknown[], deferAccessors = false): unknown[] {
 		const original = issuedValueMark(array, CAPTURED_ARRAY_SOURCE);
 		const source = Array.isArray(original) ? original : array;
 		sources.add(array);
 		sources.add(source);
+		const previous = arrays.get(array);
+		if (previous !== undefined) return previous;
+		const customJson = hasCustomSerializer(source, 'toJSON', true);
+		const defer = deferAccessors || customJson;
 		const copy = new Array<unknown>(array.length);
-		observed.set(array, copy);
+		arrays.set(array, copy);
+		const cellCopy = (cell: unknown) =>
+			Array.isArray(cell)
+				? snapshot(cell, defer)
+				: publishedShape(cell, observed, true);
 		for (let index = 0; index < copy.length; index++) {
 			if (!(index in array)) continue;
-			const cell = array[index];
-			copy[index] = Array.isArray(cell)
-				? snapshot(cell)
-				: publishedShape(cell, observed, true);
+			const own = defer
+				? Object.getOwnPropertyDescriptor(array, index)
+				: undefined;
+			if (defer && (own === undefined || !('value' in own))) {
+				// A JSON serializer can replace the array without reading this index.
+				let captured = false;
+				let cell: unknown;
+				Object.defineProperty(copy, index, {
+					enumerable: true,
+					get() {
+						if (!captured) {
+							cell = cellCopy(array[index]);
+							validateSources();
+							captured = true;
+						}
+						return cell;
+					},
+				});
+			} else copy[index] = cellCopy(array[index]);
 		}
-		if (hasCustomSerializer(source, 'toJSON'))
-			issueValue(copy, CAPTURED_ARRAY_SOURCE, source);
+		if (customJson) issueValue(copy, CAPTURED_ARRAY_SOURCE, source);
 		assignmentArrays.add(copy);
 		return copy;
 	}
 	const copy = snapshot(value);
-	for (const source of sources) {
-		if (hasCustomSerializer(source, 'toPostgres', true))
-			throw new InvalidOperationError(
-				assignment.operation,
-				`column '${assignment.column}': PostgreSQL array binds ignore toPostgres on JavaScript arrays; pass the intended value explicitly`,
-			);
-	}
+	validateSources();
 	return copy;
 }
 

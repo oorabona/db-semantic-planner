@@ -42,7 +42,10 @@ import {
 	guardColumnArrayNulls,
 	isKnownNativeArrayType,
 } from '../column-array-null-guard.js';
-import { hasCustomPostgresSerializer } from '../compiled-parameter-capture.js';
+import {
+	captureAssignmentArrayParameter,
+	hasCustomPostgresSerializer,
+} from '../compiled-parameter-capture.js';
 import {
 	inferPgArrayType,
 	parseRawExpression,
@@ -1239,7 +1242,11 @@ export function valueToNode(
 	}
 
 	// Add to parameters and return a ParamRef
-	state.parameters.push(boundValue);
+	state.parameters.push(
+		assignmentInput !== undefined && Array.isArray(boundValue)
+			? captureAssignmentArrayParameter(boundValue, assignmentInput)
+			: boundValue,
+	);
 	state.paramIndex++;
 	const paramRef = assignmentParamRef(state.paramIndex, assignmentInput);
 	if (

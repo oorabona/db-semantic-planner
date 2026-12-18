@@ -207,6 +207,7 @@ export function captureArrayInputSites(
 	if (sites === undefined) return parameters;
 	const copy = [...parameters];
 	const seen = new Set<number>();
+	const admissions = new Map<number, AssignmentInput>();
 	for (const site of sites) {
 		const { parameter } = site;
 		if (seen.has(parameter)) continue;
@@ -214,28 +215,34 @@ export function captureArrayInputSites(
 		const value = copy[parameter - 1];
 		if ('assignment' in site) {
 			const input = site.assignment;
+			if (input.json) admissions.set(parameter, input);
 			if (input.transposed) {
 				if (replacement && Array.isArray(value)) {
-					const captured = Array.from(
+					copy[parameter - 1] = Array.from(
 						{ length: value.length },
 						(_, index) => value[index],
 					);
-					for (const cell of captured) {
-						if (Array.isArray(cell))
-							throw new InvalidOperationError(
-								input.operation,
-								`column '${input.column}': pass explicit JSON text for an array cell in a column-array bind`,
-							);
-						validateJsonCollection(cell, input.column, input.operation);
-					}
-					copy[parameter - 1] = captured;
 				}
 			} else if (Array.isArray(value)) {
 				copy[parameter - 1] = captureAssignmentArrayParameter(value, input);
-			} else if (replacement && input.json)
-				validateJsonCollection(value, input.column, input.operation);
+			}
 		} else if (Array.isArray(value))
 			copy[parameter - 1] = captureNativeArrayParameter(value);
+	}
+	// Capturing an adjacent value can change an application's serializer descriptor.
+	for (const [parameter, input] of admissions) {
+		const value = copy[parameter - 1];
+		if (input.transposed && Array.isArray(value)) {
+			for (let index = 0; index < value.length; index++) {
+				const cell: unknown = value[index];
+				if (replacement && Array.isArray(cell))
+					throw new InvalidOperationError(
+						input.operation,
+						`column '${input.column}': pass explicit JSON text for an array cell in a column-array bind`,
+					);
+				validateJsonCollection(cell, input.column, input.operation);
+			}
+		} else validateJsonCollection(value, input.column, input.operation);
 	}
 	return copy;
 }
