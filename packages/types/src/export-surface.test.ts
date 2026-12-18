@@ -118,7 +118,21 @@ const internalRuntimeBrands = [
 	'issueValue',
 	'issuedValueMark',
 ];
+const cursorReadExports = [
+	'cursorReadRequested',
+	'cursorSlotsOf',
+	'enableCursorReads',
+	'recordCursorCells',
+	'recordCursorSlots',
+	'requestCursorRead',
+	'supportsCursorReads',
+	'takeCursorCells',
+];
 const internalNames = [
+	'CursorCell',
+	'CursorRead',
+	'CursorReadSlot',
+	...cursorReadExports,
 	'convertDeclaredNumericReadValue',
 	...namingRuntime,
 	...internalRuntimeBrands,
@@ -138,6 +152,7 @@ const movedRuntime = before.root.runtime.filter((name) =>
 );
 const internalRuntime = [
 	'convertDeclaredNumericReadValue',
+	...cursorReadExports,
 	...namingRuntime,
 	...internalRuntimeBrands,
 	'resolveDeclaredRelationKeys',
