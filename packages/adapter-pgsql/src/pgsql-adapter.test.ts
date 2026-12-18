@@ -1055,6 +1055,18 @@ describe('owned compiled reads', () => {
 		>;
 		for (const [label, terminal] of terminals) {
 			const root = createOrm({ schema: cacheSchema, adapter });
+			if (label === 'cursorPaginate') {
+				const ordinary = read(root).orderBy({ id: 'asc' });
+				await ordinary.all();
+				await ordinary.all();
+				vi.mocked(pool.query).mockResolvedValue({
+					fields: [{ name: 'id' }, { name: '__dbsp_cursor_0' }],
+					rows: [[1, 1]],
+					rowCount: 1,
+					command: 'SELECT',
+					oid: 0,
+				} as unknown as Awaited<ReturnType<Pool['query']>>);
+			}
 			const before = vi.mocked(pool.query).mock.calls.length;
 			const expectedRows = await terminal(fresh);
 			const expected = vi.mocked(pool.query).mock.calls.slice(before);
@@ -1066,7 +1078,7 @@ describe('owned compiled reads', () => {
 				expect(vi.mocked(pool.query).mock.calls.slice(calls), label).toEqual(
 					expected,
 				);
-				if (label === 'byIds' || visit < 2)
+				if (label === 'byIds' || label === 'cursorPaginate' || visit < 2)
 					expect(counters.hits, label).toBe(initial);
 			}
 			if (label === 'execute' || label === 'byId')

@@ -1305,6 +1305,7 @@ const page = await orm.select('users')
 // doctest: real-db-only — requires a live PostgreSQL connection
 const page = await orm.select('users')
   .orderBy('createdAt', 'desc')
+  .orderBy('id', 'desc')
   .cursorPaginate({ limit: 25 });
 
 // page.data       — User[]
@@ -1314,6 +1315,7 @@ const page = await orm.select('users')
 // Next page:
 const next = await orm.select('users')
   .orderBy('createdAt', 'desc')
+  .orderBy('id', 'desc')
   .cursorPaginate({ cursor: page.nextCursor, limit: 25 });
 ```
 

@@ -8,7 +8,17 @@
  * @internal
  */
 
-import type { OrderByIntent, WhereIntent } from '../intent-ast.js';
+import {
+	type CursorCell,
+	type CursorReadSlot,
+	supportsCursorReads,
+} from '@dbsp/types/internal';
+import {
+	isParamIntent,
+	type OrderByIntent,
+	type QueryIntent,
+	type WhereIntent,
+} from '../intent-ast.js';
 import type { ModelIR } from '../model-ir.js';
 import { InvalidOperationError } from './errors.js';
 import type { QueryBuilderImpl } from './query-builder.js';
@@ -22,165 +32,103 @@ import type {
 
 const BIGINT_CURSOR_FORMAT = 'bigint-v1';
 
-// ---------------------------------------------------------------------------
-// Internal cursor key resolver
-// ---------------------------------------------------------------------------
+export type CursorPageRead<TResult> = {
+	rawIntent: QueryIntent;
+	boundary: Readonly<Record<string, CursorCell>> | null;
+	backward: boolean;
+	lookahead: number;
+	capture: (rows: TResult[], slots: readonly CursorReadSlot[]) => void;
+};
 
-/**
- * Resolve the cursor key for an orderBy entry.
- * Returns null for expression-based entries without an alias (FIND-019).
- */
-function resolveCursorKey(orderBy: OrderByIntent): string | null {
-	if (typeof orderBy === 'string') return orderBy;
-	if (typeof orderBy.field === 'string') return orderBy.field;
-	const alias = (orderBy as { alias?: string }).alias;
-	return alias ?? null;
+function effectiveBound(bound: QueryIntent['limit']): number | undefined {
+	if (bound === undefined) return undefined;
+	const value = isParamIntent(bound) ? bound.value : bound;
+	if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0)
+		throw new InvalidOperationError(
+			'cursorPaginate',
+			'SQL LIMIT and OFFSET must be non-negative safe integers',
+		);
+	return value;
 }
 
-// ---------------------------------------------------------------------------
-// buildCursorConditions
-// ---------------------------------------------------------------------------
+export function cursorPageIntent(
+	intent: QueryIntent,
+	page: { readonly lookahead: number },
+): QueryIntent {
+	if (intent.existsWrap || !intent.orderBy?.length)
+		throw new InvalidOperationError(
+			'cursorPaginate',
+			'Cursor pagination requires an orderBy clause on a row query',
+		);
+	const { offset, limit, ...query } = intent;
+	if ((effectiveBound(offset) ?? 0) > 0) {
+		throw new InvalidOperationError(
+			'cursorPaginate',
+			'A paginated SELECT cannot use a positive OFFSET',
+		);
+	}
+	const cap = effectiveBound(limit);
+	if (cap !== undefined && cap !== 0 && cap < page.lookahead) {
+		throw new InvalidOperationError(
+			'cursorPaginate',
+			'The effective SQL LIMIT is too small for the pagination lookahead',
+		);
+	}
+	return { ...query, limit: cap === 0 ? 0 : page.lookahead };
+}
 
-/**
- * Build cursor conditions for cursor pagination.
- * FIND-019: expression-based orderBy (fn(), caseWhen()) has no .field — require
- * alias or return null so the caller skips the condition gracefully.
- *
- * @internal
- */
-export function buildCursorConditions<TResult>(
-	builder: QueryBuilderImpl<TResult>,
-	cursorValues: Record<string, unknown>,
-	direction: 'forward' | 'backward',
-): WhereIntent | null {
-	if (builder.orderByIntents.length === 1) {
-		const orderBy = builder.orderByIntents[0];
-		if (!orderBy) return null;
+function legacyField(order: OrderByIntent): string | undefined {
+	return typeof order === 'string' ? order : order.field;
+}
 
-		const field = resolveCursorKey(orderBy);
-		if (field === null) return null;
-
-		const sortDir =
-			typeof orderBy === 'string'
-				? 'asc'
-				: ((orderBy.direction as string) ?? 'asc');
-		const cursorValue = cursorValues[field];
-
-		if (cursorValue === undefined) {
-			return null;
-		}
-
-		const isAsc =
-			sortDir === 'asc' ? direction === 'forward' : direction === 'backward';
-		return {
+function legacySeek(
+	orders: readonly { field: string; direction: SortDirection }[],
+	boundary: Readonly<Record<string, CursorCell>>,
+	backward: boolean,
+): WhereIntent {
+	const conditions: WhereIntent[] = [];
+	const prefix: WhereIntent[] = [];
+	for (const { field, direction } of orders) {
+		const value = boundary[field];
+		const ascending = (direction === 'asc') !== backward;
+		const compare: WhereIntent = {
 			kind: 'comparison',
 			field,
-			operator: isAsc ? 'gt' : 'lt',
-			value: cursorValue,
+			operator: ascending ? 'gt' : 'lt',
+			value,
 		};
+		conditions.push(
+			prefix.length === 0
+				? compare
+				: { kind: 'and', conditions: [...prefix, compare] },
+		);
+		prefix.push({ kind: 'comparison', field, operator: 'eq', value });
 	}
-
-	const conditions: WhereIntent[] = [];
-
-	for (let i = 0; i < builder.orderByIntents.length; i++) {
-		const parts: WhereIntent[] = [];
-
-		for (let j = 0; j <= i; j++) {
-			const orderBy = builder.orderByIntents[j];
-			if (!orderBy) continue;
-
-			const field = resolveCursorKey(orderBy);
-			if (field === null) continue;
-
-			const sortDir =
-				typeof orderBy === 'string'
-					? 'asc'
-					: ((orderBy.direction as string) ?? 'asc');
-			const cursorValue = cursorValues[field];
-
-			if (cursorValue === undefined) {
-				return null;
-			}
-
-			if (j < i) {
-				parts.push({
-					kind: 'comparison',
-					field,
-					operator: 'eq',
-					value: cursorValue,
-				});
-			} else {
-				const isAsc =
-					sortDir === 'asc'
-						? direction === 'forward'
-						: direction === 'backward';
-				parts.push({
-					kind: 'comparison',
-					field,
-					operator: isAsc ? 'gt' : 'lt',
-					value: cursorValue,
-				});
-			}
-		}
-
-		if (parts.length > 0) {
-			conditions.push(
-				parts.length === 1
-					? (parts[0] as WhereIntent)
-					: { kind: 'and', conditions: parts },
-			);
-		}
-	}
-
-	if (conditions.length === 0) {
-		return null;
-	}
-
-	const firstCondition = conditions[0];
-	return conditions.length === 1 && firstCondition !== undefined
-		? firstCondition
+	const first = conditions[0];
+	return conditions.length === 1 && first !== undefined
+		? first
 		: { kind: 'or', conditions };
 }
 
-// ---------------------------------------------------------------------------
-// buildCursor
-// ---------------------------------------------------------------------------
-
-/**
- * Build cursor from a row using orderBy fields.
- * FIND-019: expression-based orderBy entries (fn(), caseWhen(), etc.) have no
- * .field string.  Require an explicit alias or throw.
- *
- * @internal
- */
-export function buildCursor<TResult>(
-	builder: QueryBuilderImpl<TResult>,
+function legacyBookmark(
+	orders: readonly { field: string }[],
 	row: Record<string, unknown>,
 ): string {
-	const cursorData: Record<string, unknown> = Object.create(null);
-
-	for (const orderBy of builder.orderByIntents) {
-		if (!orderBy) continue;
-		if (typeof orderBy === 'string') {
-			cursorData[orderBy] = row[orderBy];
-		} else {
-			const field = orderBy.field;
-			if (typeof field === 'string') {
-				cursorData[field] = row[field];
-			} else {
-				const alias = (orderBy as { alias?: string }).alias;
-				if (!alias) {
-					throw new InvalidOperationError(
-						'cursorPaginate',
-						'cursorPaginate requires orderBy entries with a string column name or an explicit alias. ' +
-							'Use .orderBy(fn(...).as("alias")) or .orderBy("column") to enable cursor-based pagination.',
-					);
-				}
-				cursorData[alias] = row[alias];
-			}
+	const record: Record<string, unknown> = Object.create(null);
+	for (const { field } of orders) {
+		const value = Object.hasOwn(row, field) ? row[field] : undefined;
+		if (value === null || !isCursorCell(value)) {
+			throw new InvalidOperationError(
+				'cursorPaginate',
+				`Missing or invalid projected cursor value for '${field}'`,
+			);
 		}
+		record[field] = value;
 	}
+	return encodeCursor(record);
+}
 
+function encodeCursor(cursorData: Record<string, unknown>): string {
 	const bigintFields: string[] = [];
 	for (const [field, value] of Object.entries(cursorData)) {
 		if (typeof value === 'bigint') {
@@ -200,10 +148,25 @@ function isCursorRecord(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+function isCursorCell(value: unknown): value is CursorCell {
+	return (
+		value === null ||
+		typeof value === 'string' ||
+		typeof value === 'boolean' ||
+		typeof value === 'bigint' ||
+		(typeof value === 'number' && Number.isFinite(value))
+	);
+}
+
 function decodeCursor(cursor: string): Record<string, unknown> {
 	let parsed: unknown;
 	try {
-		parsed = JSON.parse(Buffer.from(cursor, 'base64').toString('utf-8'));
+		const bytes = Buffer.from(cursor, 'base64');
+		if (bytes.toString('base64') !== cursor)
+			throw new Error('Noncanonical cursor encoding');
+		parsed = JSON.parse(
+			new TextDecoder('utf-8', { fatal: true }).decode(bytes),
+		);
 	} catch {
 		throw new InvalidOperationError(
 			'cursorPaginate',
@@ -248,6 +211,133 @@ function decodeCursor(cursor: string): Record<string, unknown> {
 		values[field] = BigInt(decimal);
 	}
 	return values;
+}
+
+function readCursorCell(slot: CursorReadSlot, value: unknown): CursorCell {
+	if (value === null) return null;
+	if (
+		slot.encoding === 'bigint' &&
+		typeof value === 'string' &&
+		/^-?\d+$/.test(value)
+	)
+		return BigInt(value);
+	if (
+		slot.encoding === 'float' &&
+		typeof value === 'string' &&
+		/^[a-f0-9]{16}$/.test(value)
+	) {
+		const number = Buffer.from(value, 'hex').readDoubleBE();
+		return Number.isFinite(number) ? number : String(number);
+	}
+	if (slot.encoding === 'scalar' && isCursorCell(value)) return value;
+	throw new InvalidOperationError(
+		'cursorPaginate',
+		`Missing or invalid projected cursor value for '${slot.key}'`,
+	);
+}
+
+function privateCursorPage<TResult>(
+	builder: QueryBuilderImpl<TResult>,
+	adapter: ReturnType<QueryBuilderImpl<TResult>['getConfiguredAdapter']>,
+	boundary: Readonly<Record<string, CursorCell>> | null,
+	limit: number,
+	backward: boolean,
+): Promise<CursorPaginatedResult<TResult>> {
+	let hasMore = false;
+	let nextCursor: string | null = null;
+	let prevCursor: string | null = null;
+	return builder
+		.executeCursorRead(adapter, {
+			rawIntent: { ...builder.buildIntent(false), limit: limit + 1 },
+			boundary,
+			lookahead: limit + 1,
+			backward,
+			capture: (rows, slots) => {
+				hasMore = rows.length > limit;
+				rows.length = Math.min(rows.length, limit);
+				if (backward) rows.reverse();
+				for (const [index, result] of rows.entries()) {
+					const row = result as Record<string, unknown>;
+					const record: Record<string, CursorCell> = Object.create(null);
+					for (const slot of slots) {
+						record[slot.key] = readCursorCell(
+							slot,
+							Object.hasOwn(row, slot.output) ? row[slot.output] : undefined,
+						);
+						delete row[slot.output];
+					}
+					if (index === 0 && (backward || boundary !== null))
+						prevCursor = encodeCursor(record);
+					if (index === rows.length - 1 && hasMore)
+						nextCursor = encodeCursor(record);
+				}
+			},
+		})
+		.then((data) => ({
+			data,
+			nextCursor,
+			prevCursor,
+			hasNextPage: backward ? boundary !== null : hasMore,
+			hasPrevPage: backward ? hasMore : boundary !== null,
+		}));
+}
+
+function assertLegacyProjection<TResult>(
+	builder: QueryBuilderImpl<TResult>,
+	boundary: Readonly<Record<string, CursorCell>> | null,
+	lookahead: number,
+): readonly { field: string; direction: SortDirection }[] {
+	const intent = builder.buildIntent(false);
+	cursorPageIntent({ ...intent, limit: lookahead }, { lookahead });
+	const hooks = builder.ctx.hookStore;
+	const fields =
+		intent.select?.type === 'fields' ? intent.select.fields : undefined;
+	const safeProjection =
+		!intent.select || intent.select.type === 'all' || fields !== undefined;
+	return builder.orderByIntents.map((entry) => {
+		const key = legacyField(entry);
+		if (typeof key === 'string' && key.includes('.')) {
+			throw new InvalidOperationError(
+				'cursorPaginate',
+				'cursorPaginate reads each ordered column from the result row by its output name; order by the column name, e.g. orderBy("id"), or see #1074',
+			);
+		}
+		const declaration = builder.ctx.model
+			.getTable(intent.from)
+			?.columns.find((column) => column.name === key);
+		if (
+			typeof key !== 'string' ||
+			declaration?.nullable !== false ||
+			!safeProjection ||
+			(fields !== undefined &&
+				!fields.includes(key) &&
+				!fields.includes('*')) ||
+			intent.joins?.length ||
+			intent.include?.length ||
+			intent.batchValuesSource ||
+			intent.distinctOn?.length ||
+			hooks?.beforeQuery.length ||
+			hooks?.afterQuery.length ||
+			['date', 'time', 'datetime', 'timestamp'].includes(declaration.type)
+		) {
+			throw new InvalidOperationError(
+				'cursorPaginate',
+				'This adapter requires a projected non-null root column and unchanged cursor values',
+			);
+		}
+		if (
+			boundary !== null &&
+			(!Object.hasOwn(boundary, key) || boundary[key] === null)
+		)
+			throw new InvalidOperationError(
+				'cursorPaginate',
+				`Invalid or missing ordered cursor key '${key}'`,
+			);
+		return {
+			field: key,
+			direction: typeof entry === 'string' ? 'asc' : (entry.direction ?? 'asc'),
+		};
+	});
 }
 
 // ---------------------------------------------------------------------------
@@ -384,22 +474,37 @@ export async function cursorPaginate<TResult>(
 	const direction = options?.direction ?? 'forward';
 
 	// FIND-021: Validate limit is a safe non-negative integer (0 is accepted — returns empty page)
-	if (!Number.isSafeInteger(limit) || limit < 0) {
+	if (
+		!Number.isSafeInteger(limit + 1) ||
+		!Number.isSafeInteger(limit) ||
+		limit < 0
+	) {
 		throw new InvalidOperationError(
 			'cursorPaginate',
 			'limit must be a non-negative safe integer',
 		);
 	}
 
-	// A qualified field cannot be read back from the row by name (#1074).
-	for (const orderBy of builder.orderByIntents) {
-		const field = typeof orderBy === 'string' ? orderBy : orderBy?.field;
-		if (typeof field === 'string' && field.includes('.'))
-			throw new InvalidOperationError(
-				'cursorPaginate',
-				'cursorPaginate reads each ordered column from the result row by its output name; order by the column name, e.g. orderBy("id"), or see #1074',
-			);
+	const decoded = cursor === null ? null : decodeCursor(cursor);
+	if (
+		decoded !== null &&
+		Object.values(decoded).some((value) => !isCursorCell(value))
+	) {
+		throw new InvalidOperationError(
+			'cursorPaginate',
+			'Invalid cursor: ordered values must be scalars',
+		);
 	}
+	const boundary = decoded as Readonly<Record<string, CursorCell>> | null;
+	const adapter = builder.ctx.adapter;
+	if (adapter && supportsCursorReads(adapter))
+		return privateCursorPage(
+			builder,
+			adapter,
+			boundary,
+			limit,
+			direction === 'backward',
+		);
 
 	// Require orderBy for stable cursor pagination
 	if (builder.orderByIntents.length === 0) {
@@ -410,18 +515,12 @@ export async function cursorPaginate<TResult>(
 	}
 
 	// Build cursor conditions based on orderBy fields
-	const cursorValues = cursor ? decodeCursor(cursor) : null;
+	const orders = assertLegacyProjection(builder, boundary, limit + 1);
 	const paginatedBuilder = builder.clone();
-	if (cursorValues) {
-		const cursorConditions = buildCursorConditions(
-			builder,
-			cursorValues,
-			direction,
+	if (boundary !== null)
+		paginatedBuilder.whereIntents.push(
+			legacySeek(orders, boundary, direction === 'backward'),
 		);
-		if (cursorConditions) {
-			paginatedBuilder.whereIntents.push(cursorConditions);
-		}
-	}
 
 	// FIND-020: For backward pagination, invert every ORDER BY direction so the
 	// DB returns rows immediately BEFORE the cursor.  We then reverse the result
@@ -451,11 +550,11 @@ export async function cursorPaginate<TResult>(
 
 	const nextCursor =
 		hasMore && data.length > 0
-			? buildCursor(builder, data[data.length - 1] as Record<string, unknown>)
+			? legacyBookmark(orders, data[data.length - 1] as Record<string, unknown>)
 			: null;
 	const prevCursor =
 		data.length > 0
-			? buildCursor(builder, data[0] as Record<string, unknown>)
+			? legacyBookmark(orders, data[0] as Record<string, unknown>)
 			: null;
 
 	return {

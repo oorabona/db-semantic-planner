@@ -8,7 +8,44 @@
  * @internal
  */
 
+import type { CompileOptions } from './adapter.js';
 import { toColumnList } from './column-list.js';
+
+export type CursorCell = null | boolean | number | string | bigint;
+export type CursorReadSlot = {
+	readonly key: string;
+	readonly output: string;
+	readonly encoding: 'scalar' | 'bigint' | 'float';
+};
+export type CursorRead = {
+	readonly boundary: Readonly<Record<string, CursorCell>> | null;
+	readonly backward: boolean;
+	readonly captureSlots: (slots: readonly CursorReadSlot[]) => void;
+};
+
+const cursorReadCapability = Symbol('cursorReadCapability');
+const cursorReads = new WeakMap<CompileOptions, CursorRead>();
+
+export function enableCursorReads(adapter: object): void {
+	Object.defineProperty(adapter, cursorReadCapability, { value: true });
+}
+
+export function supportsCursorReads(adapter: object): boolean {
+	return Reflect.get(adapter, cursorReadCapability) === true;
+}
+
+export function requestCursorRead(
+	options: CompileOptions,
+	read: CursorRead,
+): void {
+	cursorReads.set(options, read);
+}
+
+export function cursorReadRequested(
+	options: CompileOptions | undefined,
+): CursorRead | undefined {
+	return options === undefined ? undefined : cursorReads.get(options);
+}
 
 export { convertDeclaredNumericReadValue } from './decimal-js-read.js';
 

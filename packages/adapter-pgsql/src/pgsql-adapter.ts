@@ -75,8 +75,9 @@ import {
 	compiledQueryFromProjection,
 	requiresUnnamedCompiledQuery,
 } from '@dbsp/types/adapter-sdk';
-import type { ConnectionAvailability } from '@dbsp/types/internal';
 import {
+	type ConnectionAvailability,
+	enableCursorReads,
 	getNqlBindingRefName,
 	isNqlBindingRef,
 	markPlannedReport,
@@ -3652,6 +3653,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const supportsManagedTransactions =
 			this.pool != null || (this.client != null && this.managedTransactions);
 
+		enableCursorReads(this);
 		// PostgreSQL capabilities — streaming requires a managed transaction.
 		this._capabilities = {
 			supportsReturning: true,

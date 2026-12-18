@@ -1,7 +1,12 @@
 /* biome-ignore-all lint/style/noNonNullAssertion: Builder internals use non-null assertions on validated state */
 
 import type { Mutable } from '@dbsp/types/internal';
-import { issueValue } from '@dbsp/types/internal';
+import {
+	type CursorRead,
+	type CursorReadSlot,
+	issueValue,
+	requestCursorRead,
+} from '@dbsp/types/internal';
 import { type Adapter, type Dump, executeCompiledQuery } from '../adapter.js';
 import { copyDefaultFilters, getDefaultFilter } from '../default-filter-map.js';
 import { isDeclaredNamedForeignKeyRelation } from '../foreign-key-name.js';
@@ -89,7 +94,7 @@ import * as paginationImpl from './pagination-impl.js';
 import type { QueryBuilderContext } from './query-builder-context.js';
 import type { DumpMetaInput } from './query-builder-types.js';
 import { readCondition } from './read-condition.js';
-import { runReadWithHooks } from './read-with-hooks.js';
+import { type PreparedRead, runReadWithHooks } from './read-with-hooks.js';
 import { relationJoinHops } from './relation-join-path.js';
 import { ResultHydrator } from './result-hydrator.js';
 import {
@@ -1602,72 +1607,122 @@ export class QueryBuilderImpl<TResult = unknown>
 		adapter: Adapter,
 		resultType: QueryResultType,
 		store: HookStore,
+		page?: paginationImpl.CursorPageRead<TResult>,
 	): Promise<R> {
 		// Hooks see the raw intent; default filters apply after them (INV-01).
 		return runReadWithHooks<R, TResult>({
 			store,
 			table: this.from,
-			rawIntent: this.buildIntent(false),
+			rawIntent: page?.rawIntent ?? this.buildIntent(false),
 			resultType,
 			schemaName: this.ctx.schemaName,
 			inTransaction: this.ctx.inTransaction,
 			onHookError: this.ctx.onHookError,
 			onObserverError: this.ctx.onObserverError,
-			prepare: (hookedIntent) => {
-				const filtered = this.applyDefaultFiltersToIntent(hookedIntent);
-				// Keep the full row array for after-query callbacks and preserve lock coverage.
-				const intent =
-					resultType === 'first' &&
-					filtered.lock === undefined &&
-					!hasAfterQueryHooks(store)
-						? this.capFirstRead(filtered)
-						: filtered;
-				const planOptions: PlanOptions = {
-					...(this.ctx.dialectCapabilities && {
-						dialectCapabilities: this.ctx.dialectCapabilities,
-					}),
-					...this.ctx.planOptionsOverride,
-				};
-				const planReport = this.planWithAmbiguityHandling(
-					this.applyRelationHints(intent),
-					planOptions,
-				);
-				const compileOptions: { schemaName?: string; model: ModelIR } = {
-					model: this.ctx.model,
-				};
-				if (this.ctx.schemaName !== undefined) {
-					compileOptions.schemaName = this.ctx.schemaName;
-				}
-				const compiled = adapter.compile(planReport, compileOptions);
-				return {
-					intent,
-					sql: compiled.sql,
-					parameters: compiled.parameters,
-					execute: async () =>
-						(await executeCompiledQuery(
-							adapter,
-							compiled,
-							'all()',
-						)) as TResult[],
-					finish: async (rows) => {
-						const hydrator = new ResultHydrator<TResult>(
-							this.ctx.model,
-							this.from,
-							this.ctx.schemaName,
-							this.withDefaultFilterPlanOptions({}),
-						);
-						hydrator.hydrateIncludes(rows, planReport, compiled);
-						if (this.recursiveIncludes.length > 0) {
-							await hydrator.processRecursiveIncludes(
-								rows,
-								this.recursiveIncludes,
-								adapter,
-							);
-						}
-					},
-				};
-			},
+			prepare: (hookedIntent) =>
+				this.prepareRead(
+					adapter,
+					hookedIntent,
+					resultType === 'first' && !hasAfterQueryHooks(store),
+					page,
+				),
 		});
+	}
+
+	/** @internal Run a cursor read through the ordinary query hook lifecycle. */
+	async executeCursorRead(
+		adapter: Adapter,
+		page: paginationImpl.CursorPageRead<TResult>,
+	): Promise<TResult[]> {
+		const store = this.ctx.hookStore;
+		return isolateCompileWarnings(async () => {
+			if (store && hasHooks(store)) {
+				return withReentrancyGuard(store, (s) =>
+					this.executeWithHooksInner<TResult[]>(adapter, 'all', s, page),
+				);
+			}
+			const prepared = this.prepareRead(adapter, page.rawIntent, false, page);
+			const rows = await prepared.execute();
+			await prepared.finish?.(rows);
+			return rows;
+		});
+	}
+
+	private prepareRead(
+		adapter: Adapter,
+		hookedIntent: QueryIntent,
+		capFirst: boolean,
+		page: paginationImpl.CursorPageRead<TResult> | undefined,
+	): PreparedRead<TResult> {
+		const filtered = this.applyDefaultFiltersToIntent(hookedIntent);
+		const intent =
+			page !== undefined
+				? paginationImpl.cursorPageIntent(filtered, page)
+				: capFirst && filtered.lock === undefined
+					? this.capFirstRead(filtered)
+					: filtered;
+		const planOptions: PlanOptions = {
+			...(this.ctx.dialectCapabilities && {
+				dialectCapabilities: this.ctx.dialectCapabilities,
+			}),
+			...this.ctx.planOptionsOverride,
+		};
+		const planReport =
+			page !== undefined
+				? this.planWith(undefined, true, intent)
+				: this.planWithAmbiguityHandling(
+						this.applyRelationHints(intent),
+						planOptions,
+					);
+		const compileOptions = this.compileOptions();
+		let slots: readonly CursorReadSlot[] | undefined;
+		if (page !== undefined) {
+			const read: CursorRead = {
+				boundary: page.boundary,
+				backward: page.backward,
+				captureSlots: (positions) => {
+					slots = positions;
+				},
+			};
+			requestCursorRead(compileOptions, read);
+		}
+		const compiled = adapter.compile(planReport, compileOptions);
+		if (page !== undefined && !slots?.length) {
+			throw new InvalidOperationError(
+				'cursorPaginate',
+				'The adapter did not compile the cursor projection',
+			);
+		}
+		return {
+			intent,
+			sql: compiled.sql,
+			parameters: compiled.parameters,
+			execute: async () => {
+				const rows = (await executeCompiledQuery(
+					adapter,
+					compiled,
+					'all()',
+				)) as TResult[];
+				if (page !== undefined) page.capture(rows, slots!);
+				return rows;
+			},
+			finish: async (rows) => {
+				const hydrator = new ResultHydrator<TResult>(
+					this.ctx.model,
+					page === undefined ? this.from : intent.from,
+					this.ctx.schemaName,
+					this.withDefaultFilterPlanOptions({}),
+				);
+				hydrator.hydrateIncludes(rows, planReport, compiled);
+				if (this.recursiveIncludes.length > 0) {
+					await hydrator.processRecursiveIncludes(
+						rows,
+						this.recursiveIncludes,
+						adapter,
+					);
+				}
+			},
+		};
 	}
 
 	private capFirstRead(intent: QueryIntent): QueryIntent {
