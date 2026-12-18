@@ -238,10 +238,20 @@ insert into copied from saved | select id`.all();
 						await pool.query(
 							`UPDATE ${scope}.source SET tags = '[0:0]={ASCII}'`,
 						);
-						const proofSql = `SELECT encode(record_send(ROW(tags)), 'hex') AS proof FROM ${scope}.source WHERE id = 1`;
-						const latin = await pool.query(proofSql);
+						const proofSql = `SELECT id, encode(record_send(ROW(tags)), 'hex') AS proof FROM ${scope}.source ORDER BY id`;
+						const asciiProof =
+							'00000001000003f10000001d0000000100000000000000190000000100000000000000054153434949';
+						const expectedProofs = [
+							{ id: 1, proof: asciiProof },
+							{ id: 2, proof: asciiProof },
+						];
+						expect((await pool.query(proofSql)).rows).toStrictEqual(
+							expectedProofs,
+						);
 						await pool.query('SET client_encoding TO UTF8');
-						expect((await pool.query(proofSql)).rows).toStrictEqual(latin.rows);
+						expect((await pool.query(proofSql)).rows).toStrictEqual(
+							expectedProofs,
+						);
 						await pool.query('SET client_encoding TO LATIN1');
 						await expect(copy()).rejects.toMatchObject({
 							code: '22P02',
@@ -655,6 +665,7 @@ insert into copied from saved | select id`;
 							table: 'source',
 							where: eq('id', 1),
 							returning: ['*'],
+							set: { label: 'touched' },
 						});
 						expect(mutationIntents).toStrictEqual([intent, intent]);
 						await expect(
@@ -2198,14 +2209,22 @@ insert into copied from saved | select id`.all();
 			const copy = (key: number) =>
 				db.nql`update source set label='touched' where id = ${key} | select id, chars, bits | bind saved
 insert into copied from saved | select id`.all();
-			await copy(1);
-			expect(
+			const copied = async () =>
 				(
 					await pool.query(
 						`SELECT id, chars::text, bits::text FROM ${scope}.copied`,
 					)
-				).rows,
-			).toStrictEqual([{ id: 1, chars: '[0:0]={"a  "}', bits: '[0:0]={101}' }]);
+				).rows;
+			const expected = [{ id: 1, chars: '[0:0]={"a  "}', bits: '[0:0]={101}' }];
+			await copy(1);
+			expect(await copied()).toStrictEqual(expected);
+			await pool.query(`TRUNCATE ${scope}.copied`);
+			await expect(
+				db.nql`source | where id = 1 | select id, chars, bits | bind saved
+update source set label='touched' where id = 1 | select id | bind touched
+insert into copied from saved | select id`.all(),
+			).resolves.toStrictEqual([{ id: 1 }]);
+			expect(await copied()).toStrictEqual(expected);
 			await pool.query(`TRUNCATE ${scope}.copied; UPDATE ${scope}.source SET label='old';
 				CREATE DOMAIN ${scope}.text AS pg_catalog.text;
 				SET search_path TO ${scope}, pg_catalog`);
