@@ -21554,6 +21554,39 @@ insert into narrow from captured | select id`;
 			);
 		});
 
+		it('keeps an earlier materialized source over a duplicate query and a model filter', async () => {
+			await fixture.query('INSERT INTO narrow VALUES (2, 1)');
+			const { model } = schema(tables);
+			const adapter = createPgAdapter(fixture, { model });
+			const fields = (from: string): QueryIntent => ({
+				type: 'select',
+				from,
+				select: { type: 'fields', fields: ['id', 'score'] },
+			});
+			const compiled = adapter.compile(
+				{
+					bindings: new Map([['posts', fields('narrow')]]),
+					mutation: {
+						type: 'insert_from',
+						table: 'archive',
+						source: 'posts',
+						sourceQuery: { ...fields('posts'), where: eq('id', 1) },
+						columns: ['id', 'score'],
+						returning: ['id'],
+					},
+				},
+				{ defaultFilters: { posts: eq('score', 0) } },
+			);
+			expect([compiled.sql, compiled.parameters]).toStrictEqual([
+				'WITH __dbsp_write_source_1 AS (SELECT narrow.id, narrow.score FROM narrow) INSERT INTO archive (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING archive.id AS id',
+				[],
+			]);
+			expect(await adapter.execute(compiled)).toStrictEqual([{ id: 2 }]);
+			expect(
+				(await fixture.query('SELECT id, score FROM archive')).rows,
+			).toStrictEqual([{ id: 2, score: 1 }]);
+		});
+
 		it('disambiguates a physical upsert while preserving private name refusals', async () => {
 			const columns = { id, score: 'integer' } as const;
 			await fixture.query(
