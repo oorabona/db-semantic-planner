@@ -478,7 +478,7 @@ describe('PostgreSQL DDL generator restored guarantees', () => {
 			columns: ['email'],
 			unique: true,
 			nullsNotDistinct: true,
-		} as const;
+		};
 		const desired = schema(tables, {
 			accounts: {
 				indexes: [{ ...index, include: ['displayName'] }],
