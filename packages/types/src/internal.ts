@@ -8,23 +8,24 @@
  * @internal
  */
 
-import type { CompileOptions } from './adapter.js';
+import type { CompiledQuery, CompileOptions } from './adapter.js';
 import { toColumnList } from './column-list.js';
 
 export type CursorCell = null | boolean | number | string | bigint;
 export type CursorReadSlot = {
 	readonly key: string;
 	readonly output: string;
-	readonly encoding: 'scalar' | 'bigint' | 'float';
+	readonly encoding: 'scalar' | 'boolean' | 'integer' | 'bigint' | 'float';
 };
 export type CursorRead = {
 	readonly boundary: Readonly<Record<string, CursorCell>> | null;
 	readonly backward: boolean;
-	readonly captureSlots: (slots: readonly CursorReadSlot[]) => void;
 };
 
 const cursorReadCapability = Symbol('cursorReadCapability');
-const cursorReads = new WeakMap<CompileOptions, CursorRead>();
+const cursorReadRequest = Symbol('cursorReadRequest');
+const cursorReadSlots = Symbol('cursorReadSlots');
+const privateCursorCells = Symbol('privateCursorCells');
 
 export function enableCursorReads(adapter: object): void {
 	Object.defineProperty(adapter, cursorReadCapability, { value: true });
@@ -38,13 +39,47 @@ export function requestCursorRead(
 	options: CompileOptions,
 	read: CursorRead,
 ): void {
-	cursorReads.set(options, read);
+	// Scope wrappers can copy compile options to supply a schema.
+	Object.defineProperty(options, cursorReadRequest, {
+		value: read,
+		enumerable: true,
+	});
 }
 
 export function cursorReadRequested(
 	options: CompileOptions | undefined,
 ): CursorRead | undefined {
-	return options === undefined ? undefined : cursorReads.get(options);
+	return options === undefined
+		? undefined
+		: (Reflect.get(options, cursorReadRequest) as CursorRead | undefined);
+}
+
+export function recordCursorSlots(
+	query: CompiledQuery,
+	slots: readonly CursorReadSlot[],
+): void {
+	issueValue(query, cursorReadSlots, slots);
+}
+
+export function cursorSlotsOf(
+	query: CompiledQuery,
+): readonly CursorReadSlot[] | undefined {
+	return issuedValueMark(query, cursorReadSlots) as
+		| readonly CursorReadSlot[]
+		| undefined;
+}
+
+export function recordCursorCells(
+	row: object,
+	cells: readonly unknown[],
+): void {
+	issueValue(row, privateCursorCells, cells);
+}
+
+export function cursorCellsOf(row: unknown): readonly unknown[] | undefined {
+	return issuedValueMark(row, privateCursorCells) as
+		| readonly unknown[]
+		| undefined;
 }
 
 export { convertDeclaredNumericReadValue } from './decimal-js-read.js';

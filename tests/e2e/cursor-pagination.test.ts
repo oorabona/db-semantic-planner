@@ -1,4 +1,4 @@
-import { createPgAdapter } from '@dbsp/adapter-pgsql';
+import { createPgAdapter, PgAdapter } from '@dbsp/adapter-pgsql';
 import {
 	batchValues,
 	cast,
@@ -16,6 +16,13 @@ import {
 	schema,
 	star,
 } from '@dbsp/core';
+import type {
+	CompiledNqlQuery,
+	CompiledQuery,
+	CompileOptions,
+	PlanReport,
+} from '@dbsp/types';
+import pg from 'pg';
 import {
 	afterAll,
 	beforeAll,
@@ -37,6 +44,7 @@ const SCHEMA = 'cursor_pages_e2e';
 const id = { type: 'integer', primaryKey: true } as const;
 const model = schema({
 	authors: { id, label: 'text' },
+	shadow: { id, label: 'text' },
 	nodes: {
 		id,
 		parentId: ref('nodes', {
@@ -53,7 +61,7 @@ const model = schema({
 		int4: 'integer',
 		createdAt: { type: 'timestamp', dbType: 'timestamptz' },
 		localStamp: 'timestamp',
-		sequence: 'bigint',
+		sequence: { type: 'bigint', dbType: '"int8"' },
 		amount: 'decimal',
 		rating: { type: 'number', dbType: 'double precision', nullable: true },
 		authorId: ref('authors', { as: 'author' }),
@@ -70,6 +78,9 @@ beforeAll(async () => {
 		SCHEMA,
 		`
 		CREATE TABLE authors (id integer PRIMARY KEY, label text NOT NULL);
+		CREATE TABLE shadow (id integer PRIMARY KEY, label text, __dbsp_cursor_0 integer);
+		INSERT INTO shadow VALUES (1, 'a', 1111), (2, 'b', 2222);
+		CREATE FUNCTION __dbsp_cursor_0() RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT 9';
 		CREATE TABLE nodes (id integer PRIMARY KEY, parent_id integer REFERENCES nodes(id));
 		CREATE TABLE posts (
 			id integer PRIMARY KEY, title text, score integer NOT NULL,
@@ -244,9 +255,140 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 		expect(first.data).toEqual([{ id: 3 }, { id: 1 }]);
 		expect(second.data).toEqual([{ id: 5 }, { id: 2 }]);
 		expect(submitted[1]).toEqual({
-			sql: `SELECT posts.id, editor.label AS __dbsp_cursor_0, posts.id AS __dbsp_cursor_1 FROM ${SCHEMA}.posts JOIN ${SCHEMA}.authors AS author ON posts.author_id = author.id JOIN ${SCHEMA}.authors AS editor ON posts.editor_id = editor.id WHERE editor.label > $1 OR editor.label IS NULL OR editor.label = $1 AND posts.id > $2 ORDER BY editor.label ASC NULLS LAST, posts.id ASC NULLS LAST LIMIT 3`,
+			sql: `SELECT posts.id, editor.label AS __dbsp_cursor_0, CAST(posts.id AS text) AS __dbsp_cursor_1 FROM ${SCHEMA}.posts JOIN ${SCHEMA}.authors AS author ON posts.author_id = author.id JOIN ${SCHEMA}.authors AS editor ON posts.editor_id = editor.id WHERE editor.label > $1 OR editor.label IS NULL OR editor.label = $1 AND posts.id > $2 ORDER BY editor.label ASC NULLS LAST, posts.id ASC NULLS LAST LIMIT 3`,
 			parameters: ['b', 1],
 		});
+	});
+
+	it('uses the alias already resolved for a direct expression on a joined source', async () => {
+		const db = await orm();
+		const read = db
+			.select('posts')
+			.join('author')
+			.columns(['id'])
+			.orderBy(exprRef('authors.label'))
+			.orderBy('posts.id');
+		const first = await read.cursorPaginate({ limit: 1 });
+		const second = await read.cursorPaginate({
+			limit: 1,
+			cursor: first.nextCursor,
+		});
+		expect(first.data).toEqual([{ id: 2 }]);
+		expect(second.data).toEqual([{ id: 4 }]);
+		expect(submitted[1]).toEqual({
+			sql: `SELECT posts.id, author.label AS __dbsp_cursor_0, CAST(posts.id AS text) AS __dbsp_cursor_1 FROM ${SCHEMA}.posts JOIN ${SCHEMA}.authors AS author ON posts.author_id = author.id WHERE author.label > $1 OR author.label IS NULL OR author.label = $1 AND posts.id > $2 ORDER BY author.label ASC NULLS LAST, posts.id ASC NULLS LAST LIMIT 2`,
+			parameters: ['a', 2],
+		});
+	});
+
+	it('matches unqualified references to an unambiguous single source', async () => {
+		const db = await orm();
+		for (const read of [
+			db.select('posts').columns(['id']).orderBy(exprRef('id')),
+			db
+				.select('posts')
+				.columns([exprRef('id').as('id')])
+				.orderBy('id'),
+		]) {
+			const a = await read.cursorPaginate({ limit: 1 });
+			expect(a.data).toEqual([{ id: 1 }]);
+			expect(
+				(await read.cursorPaginate({ limit: 1, cursor: a.nextCursor })).data,
+			).toEqual([{ id: 2 }]);
+		}
+	});
+
+	it('keeps public fields that share a private slot label', async () => {
+		const db = await orm();
+		const starRead = db.select('shadow').orderBy('id');
+		const a = await starRead.cursorPaginate({ limit: 1 });
+		expect(a.data).toEqual([{ id: 1, label: 'a', __dbsp_cursor_0: 1111 }]);
+		expect(
+			(await starRead.cursorPaginate({ limit: 1, cursor: a.nextCursor })).data,
+		).toEqual([{ id: 2, label: 'b', __dbsp_cursor_0: 2222 }]);
+		const namedRead = db
+			.select('shadow')
+			.columns([fn(`${SCHEMA}.__dbsp_cursor_0`), 'id'])
+			.orderBy('id');
+		const b = await namedRead.cursorPaginate({ limit: 1 });
+		expect(b.data).toEqual([{ id: 1, __dbsp_cursor_0: 9 }]);
+		expect(
+			(await namedRead.cursorPaginate({ limit: 1, cursor: b.nextCursor })).data,
+		).toEqual([{ id: 2, __dbsp_cursor_0: 9 }]);
+	});
+
+	it.each([false, true])(
+		'preserves public driver parsing (binary=%s) without changing the PostgreSQL bookmark (#1613)',
+		async (binary) => {
+			const connectionString = process.env.DATABASE_URL;
+			const pool = new pg.Pool({
+				...(connectionString !== undefined && { connectionString }),
+				binary,
+				types: {
+					getTypeParser(oid, format) {
+						const parse = pg.types.getTypeParser(oid, format);
+						return oid === 23
+							? (value: string) =>
+									Number(parse(value)) * (format === 'binary' ? 3 : 2)
+							: parse;
+					},
+				},
+			});
+			try {
+				const adapter = createPgAdapter(pool, { dbCasing: 'snake_case' });
+				const db = createOrm({ schema: model, adapter }).withSchema(SCHEMA);
+				const read = db
+					.select('posts')
+					.columns(['id', 'title'])
+					.where(lte('id', 4))
+					.orderBy('id');
+				const first = await read.cursorPaginate({ limit: 1 });
+				expect(first.data).toEqual([{ id: binary ? 3 : 2, title: 'a' }]);
+				expect(first.nextCursor).toBe(token({ id: 1 }));
+				const second = await read.cursorPaginate({
+					limit: 1,
+					cursor: first.nextCursor,
+				});
+				expect(second.data).toEqual([{ id: binary ? 6 : 4, title: 'b' }]);
+			} finally {
+				await pool.end();
+			}
+		},
+	);
+
+	it('keeps cursor positions when a PostgreSQL adapter scopes a copy of the compile options', async () => {
+		class ScopedAdapter extends PgAdapter {
+			override compile<T>(
+				plan: PlanReport | CompiledNqlQuery,
+				options?: CompileOptions,
+			): CompiledQuery<T> {
+				return super.compile<T>(plan, { ...options, schemaName: SCHEMA });
+			}
+		}
+		const adapter = new ScopedAdapter(await getTestPool(), {
+			dbCasing: 'snake_case',
+		});
+		const db = createOrm({ schema: model, adapter });
+		const read = db.select('posts').columns(['id']).orderBy('id');
+		const first = await read.cursorPaginate({ limit: 1 });
+		expect(first.data).toEqual([{ id: 1 }]);
+		expect(
+			(await read.cursorPaginate({ limit: 1, cursor: first.nextCursor })).data,
+		).toEqual([{ id: 2 }]);
+	});
+
+	it('keeps the comparison value of a quoted bigint through DISTINCT', async () => {
+		const db = await orm();
+		const read = db
+			.select('posts')
+			.columns(['sequence'])
+			.distinct()
+			.orderBy('sequence');
+		const first = await read.cursorPaginate({ limit: 1 });
+		expect(first.data).toEqual([{ sequence: 9007199254740993n }]);
+		expect(
+			(await read.cursorPaginate({ limit: 1, cursor: first.nextCursor })).data,
+		).toEqual([{ sequence: 9007199254740994n }]);
 	});
 
 	it('captures a root key independently of joined or server-inferred output labels', async () => {
@@ -423,7 +565,7 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 		]);
 		expect(b.data).toEqual([{ id: 5, title: 'b' }]);
 		expect(submitted[1]).toEqual({
-			sql: `SELECT posts.id, posts.title, posts.score AS __dbsp_cursor_0, posts.id AS __dbsp_cursor_1 FROM ${SCHEMA}.posts WHERE NOT (posts.id = $1) AND NOT (posts.id = $2) AND (posts.score < $3 OR posts.score = $3 AND posts.id > $4) ORDER BY posts.score DESC NULLS FIRST, posts.id ASC NULLS LAST LIMIT 3`,
+			sql: `SELECT posts.id, posts.title, CAST(posts.score AS text) AS __dbsp_cursor_0, CAST(posts.id AS text) AS __dbsp_cursor_1 FROM ${SCHEMA}.posts WHERE NOT (posts.id = $1) AND NOT (posts.id = $2) AND (posts.score < $3 OR posts.score = $3 AND posts.id > $4) ORDER BY posts.score DESC NULLS FIRST, posts.id ASC NULLS LAST LIMIT 3`,
 			parameters: [3, 2, 30, 1],
 		});
 	});
@@ -510,17 +652,16 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 		const read = db.select('posts').columns(['id']).orderBy('id');
 		const pending = read.cursorPaginate({ limit: 1, cursor: token({ id: 1 }) });
 		await started.promise;
-		try {
-			const other = await read.cursorPaginate({
+		const other = read
+			.cursorPaginate({
 				limit: 2,
 				cursor: token({ id: 4 }),
 				direction: 'backward',
-			});
-			expect(other.data).toEqual([{ id: 2 }, { id: 3 }]);
-		} finally {
-			release.resolve();
-		}
-		expect((await pending).data).toEqual([{ id: 2 }]);
+			})
+			.finally(() => release.resolve());
+		const [firstResult, secondResult] = await Promise.all([pending, other]);
+		expect(secondResult.data).toEqual([{ id: 2 }, { id: 3 }]);
+		expect(firstResult.data).toEqual([{ id: 2 }]);
 		expect(submitted.map(({ parameters }) => parameters)).toEqual([[4], [1]]);
 		expect((await read.cursorPaginate({ limit: 2 })).data).toEqual([
 			{ id: 1 },

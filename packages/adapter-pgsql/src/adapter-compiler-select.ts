@@ -1435,6 +1435,9 @@ export function compileSelectEnvelope<T = unknown>(
 		parameters: result.parameters,
 		ast: result.ast,
 		targetRecords: result.targetRecords,
+		...(result.cursorSlots !== undefined && {
+			cursorSlots: result.cursorSlots,
+		}),
 		rootTable: plan.rootTable,
 		model: resolvedModelForCompiler,
 		...(deps.relationTargetProjections !== undefined && {

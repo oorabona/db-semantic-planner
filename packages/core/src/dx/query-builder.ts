@@ -2,8 +2,7 @@
 
 import type { Mutable } from '@dbsp/types/internal';
 import {
-	type CursorRead,
-	type CursorReadSlot,
+	cursorSlotsOf,
 	issueValue,
 	requestCursorRead,
 } from '@dbsp/types/internal';
@@ -1675,18 +1674,14 @@ export class QueryBuilderImpl<TResult = unknown>
 						planOptions,
 					);
 		const compileOptions = this.compileOptions();
-		let slots: readonly CursorReadSlot[] | undefined;
 		if (page !== undefined) {
-			const read: CursorRead = {
+			requestCursorRead(compileOptions, {
 				boundary: page.boundary,
 				backward: page.backward,
-				captureSlots: (positions) => {
-					slots = positions;
-				},
-			};
-			requestCursorRead(compileOptions, read);
+			});
 		}
 		const compiled = adapter.compile(planReport, compileOptions);
+		const slots = page === undefined ? undefined : cursorSlotsOf(compiled);
 		if (page !== undefined && !slots?.length) {
 			throw new InvalidOperationError(
 				'cursorPaginate',

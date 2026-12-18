@@ -11,6 +11,7 @@
 import {
 	type CursorCell,
 	type CursorReadSlot,
+	cursorCellsOf,
 	supportsCursorReads,
 } from '@dbsp/types/internal';
 import {
@@ -213,8 +214,21 @@ function decodeCursor(cursor: string): Record<string, unknown> {
 	return values;
 }
 
-function readCursorCell(slot: CursorReadSlot, value: unknown): CursorCell {
+function readCursorCell(slot: CursorReadSlot, raw: unknown): CursorCell {
+	const value = Buffer.isBuffer(raw) ? raw.toString('utf8') : raw;
 	if (value === null) return null;
+	if (slot.encoding === 'integer') {
+		const integer =
+			typeof value === 'string' && /^-?\d+$/.test(value)
+				? Number(value)
+				: value;
+		if (typeof integer === 'number' && Number.isSafeInteger(integer))
+			return integer;
+	}
+	if (slot.encoding === 'boolean') {
+		if (value === 't' || value === 'true' || value === true) return true;
+		if (value === 'f' || value === 'false' || value === false) return false;
+	}
 	if (
 		slot.encoding === 'bigint' &&
 		typeof value === 'string' &&
@@ -257,15 +271,10 @@ function privateCursorPage<TResult>(
 				rows.length = Math.min(rows.length, limit);
 				if (backward) rows.reverse();
 				for (const [index, result] of rows.entries()) {
-					const row = result as Record<string, unknown>;
+					const cells = cursorCellsOf(result);
 					const record: Record<string, CursorCell> = Object.create(null);
-					for (const slot of slots) {
-						record[slot.key] = readCursorCell(
-							slot,
-							Object.hasOwn(row, slot.output) ? row[slot.output] : undefined,
-						);
-						delete row[slot.output];
-					}
+					for (const [position, slot] of slots.entries())
+						record[slot.key] = readCursorCell(slot, cells?.[position]);
 					if (index === 0 && (backward || boundary !== null))
 						prevCursor = encodeCursor(record);
 					if (index === rows.length - 1 && hasMore)
@@ -318,7 +327,16 @@ function assertLegacyProjection<TResult>(
 			intent.distinctOn?.length ||
 			hooks?.beforeQuery.length ||
 			hooks?.afterQuery.length ||
-			['date', 'time', 'datetime', 'timestamp'].includes(declaration.type)
+			![
+				'boolean',
+				'integer',
+				'bigint',
+				'decimal',
+				'number',
+				'text',
+				'string',
+				'uuid',
+			].includes(declaration.type)
 		) {
 			throw new InvalidOperationError(
 				'cursorPaginate',

@@ -900,4 +900,21 @@ describe('ordering, grouping and aggregate leaf refusals (ADR 0011 delivery 3)',
 		expect(adapter.compile).not.toHaveBeenCalled();
 		expect(adapter.execute).not.toHaveBeenCalled();
 	});
+
+	it('refuses even a projected range key on an adapter without private cursor reads', async () => {
+		const adapter = createSpyAdapter();
+		const db = createOrm({
+			adapter,
+			schema: schema({ users: { id: 'integer', span: 'int4range' } }),
+		});
+		await expect(
+			db
+				.select('users')
+				.columns(['id', 'span'])
+				.orderBy('span')
+				.cursorPaginate(),
+		).rejects.toThrow(/projected non-null root column/);
+		expect(adapter.compile).not.toHaveBeenCalled();
+		expect(adapter.execute).not.toHaveBeenCalled();
+	});
 });
