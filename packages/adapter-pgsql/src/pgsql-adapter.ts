@@ -4226,9 +4226,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			...(bundle.runtimeBindings?.keys() ?? []),
 			...(bundle.mutationBindings?.keys() ?? []),
 		]);
-		const retainReadScope = (read: QueryIntent, position: number): void => {
+		const retainReadScope = (
+			read: QueryIntent,
+			position: number,
+			viaNamesake = false,
+		): void => {
 			for (const name of legacyReadSources(read, model))
-				retainBinding(name, position);
+				retainBinding(name, position, viaNamesake);
 			const select = read.select;
 			const aggregates =
 				select?.type === 'aggregate'
@@ -4254,14 +4258,22 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			}
 		};
 		const legacyVisited = new Set<string>();
-		const retainBinding = (name: string, before: number): void => {
+		const namesakeDependencies = new Set<string>();
+		const retainBinding = (
+			name: string,
+			before: number,
+			viaNamesake = false,
+		): void => {
 			const position = bindingPositions.get(name);
 			if (position === undefined || position >= before) return;
 			referencedBeforeLeaf.add(name);
-			if (capturedBindings.has(name) || legacyVisited.has(name)) return;
+			if (capturedBindings.has(name)) return;
+			if (viaNamesake) namesakeDependencies.add(name);
+			if (legacyVisited.has(name)) return;
 			legacyVisited.add(name);
 			const read = bundle.bindings?.get(name);
-			if (read !== undefined) retainReadScope(read, position);
+			if (read !== undefined)
+				retainReadScope(read, position, viaNamesake || finalNames.has(name));
 		};
 		for (const [position, name] of orderedBindings.entries()) {
 			const mutation = bundle.runtimeBindings?.has(name)
@@ -4301,7 +4313,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			localCteNames.filter((name) => referencedBeforeLeaf.has(name)),
 		);
 		if (bundle.cteQuery?.ctes.some(({ kind }) => kind === 'rawCte')) {
-			for (const name of legacyVisited) {
+			for (const name of namesakeDependencies) {
 				const read = bundle.bindings?.get(name);
 				if (
 					read === undefined ||

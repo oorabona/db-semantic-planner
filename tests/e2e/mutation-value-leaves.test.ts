@@ -22113,6 +22113,32 @@ second | select id, score`,
 			expect((await fixture.query('SELECT id FROM narrow')).rows).toStrictEqual(
 				[],
 			);
+			const direct = adapter.compile({
+				bindings: new Map([
+					['observed', fields('dep')],
+					['written', fields('narrow')],
+				]),
+				mutationBindings: new Map([
+					['written', { ...write, source: 'observed' }],
+				]),
+				cteQuery: {
+					kind: 'cteQuery',
+					ctes: [recursive('dep')],
+					query: {
+						type: 'select',
+						from: 'written',
+						select: { type: 'fields', fields: ['id'] },
+					},
+				},
+			});
+			expect([direct.sql, direct.parameters]).toStrictEqual([
+				'WITH RECURSIVE observed AS (SELECT dep.id, dep.score FROM dep), written AS (INSERT INTO narrow (id, score) SELECT observed.id AS id, observed.score AS score FROM observed RETURNING narrow.id AS id), dep AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1 UNION SELECT dep.id, dep.score FROM dep) SELECT written.id FROM written',
+				[2],
+			]);
+			expect(await adapter.execute(direct)).toStrictEqual([{ id: 2 }]);
+			expect(
+				(await fixture.query('SELECT id, score FROM narrow')).rows,
+			).toStrictEqual([{ id: 2, score: 1 }]);
 		});
 
 		it('refuses conflicting column labels in the body of an ordinary CTE namesake', async () => {
