@@ -884,9 +884,11 @@ describe('ordering, grouping and aggregate leaf refusals (ADR 0011 delivery 3)',
 			cursor: page.nextCursor,
 		});
 		expect(second.data).toEqual([{ id: 3 }]);
-		expect(vi.mocked(adapter.compile).mock.calls[1]?.[0].intent?.where).toEqual(
-			{ kind: 'comparison', field: 'id', operator: 'gt', value: 2 },
-		);
+		expect(vi.mocked(adapter.compile).mock.calls[1]?.[0]).toMatchObject({
+			intent: {
+				where: { kind: 'comparison', field: 'id', operator: 'gt', value: 2 },
+			},
+		});
 	});
 
 	it('refuses an omitted order key on an adapter without private cursor reads', async () => {
