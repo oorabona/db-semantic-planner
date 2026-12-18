@@ -3599,16 +3599,23 @@ draft_posts | where id in (comments | select postId) | select id`.dump();
 			throw new Error('Expected insert_from mutation from NQL compilation');
 		}
 		const adapter = createPgCompileOnlyAdapter();
-		const result = adapter.compileInsertFrom(compiled.ast.mutation, {
+		const options = {
 			model: mutationSchema.model,
 			schemaName: 'tenant_direct',
-		});
+		};
+		const mutation = compiled.ast.mutation;
+		const result = adapter.compileInsertFrom(mutation, options);
 		const sql = normalizeSQL(result.sql);
 
 		expect(sql).toBe(
 			'with __dbsp_write_source_1 as (select posts.id, posts.title, posts.published, posts."userid" from tenant_direct.posts where posts.published = $1) insert into tenant_direct."archivedposts" (id, title, published, "userid") select __dbsp_write_source_1.id as id, __dbsp_write_source_1.title as title, __dbsp_write_source_1.published as published, __dbsp_write_source_1."userid" as "userid" from __dbsp_write_source_1',
 		);
 		expect(result.parameters).toEqual([false]);
+		const extracted = adapter.compile({ mutation }, options);
+		expect([normalizeSQL(extracted.sql), extracted.parameters]).toStrictEqual([
+			sql,
+			[false],
+		]);
 	});
 
 	it('direct schema-scoped compileUpsertFrom emits the sourceQuery CTE before using the bound source', () => {
@@ -3620,16 +3627,23 @@ draft_posts | where id in (comments | select postId) | select id`.dump();
 			throw new Error('Expected upsert_from mutation from NQL compilation');
 		}
 		const adapter = createPgCompileOnlyAdapter();
-		const result = adapter.compileUpsertFrom(compiled.ast.mutation, {
+		const options = {
 			model: mutationSchema.model,
 			schemaName: 'tenant_direct',
-		});
+		};
+		const mutation = compiled.ast.mutation;
+		const result = adapter.compileUpsertFrom(mutation, options);
 		const sql = normalizeSQL(result.sql);
 
 		expect(sql).toBe(
 			'with __dbsp_write_source_1 as (select authors.id, authors.name, authors.email, authors.active from tenant_direct.authors where authors.active = $1) insert into tenant_direct.authors (id, name, email, active) select __dbsp_write_source_1.id as id, __dbsp_write_source_1.name as name, __dbsp_write_source_1.email as email, __dbsp_write_source_1.active as active from __dbsp_write_source_1 on conflict (id) do update set name = excluded.name, email = excluded.email, active = excluded.active',
 		);
 		expect(result.parameters).toEqual([true]);
+		const extracted = adapter.compile({ mutation }, options);
+		expect([normalizeSQL(extracted.sql), extracted.parameters]).toStrictEqual([
+			sql,
+			[true],
+		]);
 	});
 
 	it('direct compileInsertFrom with sourceQuery is refused without a model', () => {

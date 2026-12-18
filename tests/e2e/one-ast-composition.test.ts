@@ -3141,8 +3141,6 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 							recursive: true,
 							finalSource: true,
 							incompatible: true,
-							rows: [{ id: 2, title: 'local two' }],
-							params: [2],
 						},
 						{
 							binding: 'bridge',
@@ -3150,8 +3148,14 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 							recursive: true,
 							finalSource: true,
 							badProjection: true,
-							rows: [{ id: 2, title: 'local two' }],
-							params: [2],
+						},
+						{
+							binding: 'bridge',
+							early: false,
+							recursive: true,
+							finalSource: true,
+							rows: physical,
+							params: [8, 2],
 						},
 						{
 							binding: undefined,
@@ -3349,7 +3353,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 								);
 							continue;
 						}
-						if (incompatible && binding === undefined) {
+						if (incompatible && (binding === undefined || finalSource)) {
 							expect
 								.soft(compile)
 								.toThrow(
@@ -3357,7 +3361,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 								);
 							continue;
 						}
-						if (badProjection && binding === undefined) {
+						if (badProjection && (binding === undefined || finalSource)) {
 							expect.soft(compile).toThrow(/missingTitle/);
 							continue;
 						}

@@ -144,6 +144,8 @@ export function disambiguateNqlWriteSources(
 		if (cte === undefined) throw new Error('Expected the earlier NQL binding.');
 		earlierBindings.set(cte, name);
 		additional.set(cte, name);
+		if ('CommonTableExpr' in cte)
+			protectDeclaredRanges(cte.CommonTableExpr.ctequery, position);
 	}
 	return privatelyNameWriteSources(ast, definitions, {
 		additional,
@@ -334,7 +336,8 @@ export function privatelyNameWriteSources(
 		let earlierVisible: PrivateSource | undefined;
 		const register = (cte: Node) => {
 			if (
-				separateEarlierBindings?.earlierBindings.has(cte) ||
+				(clause.recursive &&
+					separateEarlierBindings?.earlierBindings.has(cte)) ||
 				!('CommonTableExpr' in cte) ||
 				cte.CommonTableExpr.ctename === undefined
 			)
@@ -349,18 +352,35 @@ export function privatelyNameWriteSources(
 			const cte = node.CommonTableExpr;
 			check(cte.ctename);
 			const source = replacements.get(node);
-			const bodyScope =
-				separateEarlierBindings !== undefined &&
-				position < separateEarlierBindings.bindingCount &&
-				earlier.size > 0
-					? {
-							...scope,
-							ctes: { here: earlier, parent: scope.ctes },
-							...(earlierVisible !== undefined && {
-								visibleSource: earlierVisible,
-							}),
-						}
-					: scope;
+			let bodyScope: Scope = scope;
+			if (separateEarlierBindings !== undefined && earlier.size > 0) {
+				if (
+					clause.recursive &&
+					position < separateEarlierBindings.bindingCount
+				) {
+					bodyScope = {
+						...scope,
+						ctes: { here: earlier, parent: scope.ctes },
+						...(earlierVisible !== undefined && {
+							visibleSource: earlierVisible,
+						}),
+					};
+				} else if (
+					!clause.recursive &&
+					cte.ctename !== undefined &&
+					earlier.has(cte.ctename)
+				) {
+					// The final definition's own body keeps its original source. Its
+					// preceding siblings can still read the retained earlier binding.
+					bodyScope = {
+						...scope,
+						ctes: {
+							here: new Map([[cte.ctename, undefined]]),
+							parent: scope.ctes,
+						},
+					};
+				}
+			}
 			const result: Node = {
 				CommonTableExpr: {
 					...cte,

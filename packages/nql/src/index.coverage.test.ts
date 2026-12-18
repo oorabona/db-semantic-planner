@@ -31,8 +31,9 @@ it('exposes optional write-source metadata through the NQL entry point', () => {
 		source: 'posts';
 		conflictColumns: ['id'];
 	}>().toExtend<UpsertFrom>();
-	expectTypeOf<InsertFrom['sourceKind']>().toExtend<UpsertFrom['sourceKind']>();
-	expectTypeOf<'write-binding'>().toExtend<InsertFrom['sourceKind']>();
+	type SourceKind = 'declared' | 'read-binding' | 'write-binding' | undefined;
+	expectTypeOf<InsertFrom['sourceKind']>().toEqualTypeOf<SourceKind>();
+	expectTypeOf<UpsertFrom['sourceKind']>().toEqualTypeOf<SourceKind>();
 	expectTypeOf<{
 		roots: ['posts'];
 		reads: { posts: ['active'] };

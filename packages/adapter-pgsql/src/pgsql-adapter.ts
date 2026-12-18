@@ -2037,6 +2037,7 @@ type NqlWriteSourceContext = {
 	readonly builtBindings: ReadonlySet<string>;
 	readonly writableBindings: ReadonlySet<string>;
 	readonly previewedBindings: ReadonlySet<string>;
+	readonly forwardBindings?: ReadonlySet<string>;
 	readonly recursiveNames?: BindingNameRegistry;
 	readonly pendingOutputNames?: ReadonlyMap<string, ReadonlySet<string>>;
 };
@@ -2070,14 +2071,7 @@ function* legacyPredicateSources(
 		case 'rawExists':
 		case 'rawNotExists':
 		case 'subquery':
-			if (where.subquery) {
-				yield where.subquery.from;
-				yield* legacyPredicateSources(
-					where.subquery.where,
-					where.subquery.from,
-					model,
-				);
-			}
+			if (where.subquery) yield* legacyReadSources(where.subquery, model);
 			break;
 		case 'comparison':
 		case 'expression': {
@@ -2085,18 +2079,9 @@ function* legacyPredicateSources(
 				issuedValueMark(where.value, EXPRESSION_BRAND) === true
 					? (where.value as { intent: ExpressionIntent }).intent
 					: undefined;
-			for (const expression of [
-				emitted,
-				where.kind === 'expression' ? where.expr : undefined,
-			]) {
-				if (expression?.kind !== 'subquery') continue;
-				yield expression.query.from;
-				yield* legacyPredicateSources(
-					expression.query.where,
-					expression.query.from,
-					model,
-				);
-			}
+			if (emitted) yield* legacyExpressionSources(emitted, source, model);
+			if (where.kind === 'expression')
+				yield* legacyExpressionSources(where.expr, source, model);
 			break;
 		}
 		case 'relationFilter':
@@ -2120,6 +2105,73 @@ function* legacyPredicateSources(
 			}
 			break;
 		}
+	}
+}
+
+function* legacyExpressionSources(
+	expression: ExpressionIntent,
+	source: string,
+	model: ModelIR,
+): Iterable<string> {
+	switch (expression.kind) {
+		case 'subquery':
+			yield* legacyReadSources(expression.query, model);
+			return;
+		case 'customFn':
+			for (const argument of expression.args)
+				yield* legacyExpressionSources(argument, source, model);
+			yield* legacyPredicateSources(expression.filter, source, model);
+			return;
+		case 'customOp':
+			yield* legacyExpressionSources(expression.left, source, model);
+			yield* legacyExpressionSources(expression.right, source, model);
+			return;
+		case 'cast':
+			yield* legacyExpressionSources(expression.expr, source, model);
+			return;
+		case 'unary':
+			yield* legacyExpressionSources(expression.operand, source, model);
+			return;
+		case 'namedArg':
+			yield* legacyExpressionSources(expression.value, source, model);
+			return;
+		case 'array':
+			for (const element of expression.elements)
+				yield* legacyExpressionSources(element, source, model);
+			return;
+		case 'case':
+			for (const { condition, result } of expression.when) {
+				yield* legacyPredicateSources(condition, source, model);
+				yield* legacyExpressionSources(result, source, model);
+			}
+			if (expression.else)
+				yield* legacyExpressionSources(expression.else, source, model);
+	}
+}
+
+function* legacyReadSources(
+	query: QueryIntent,
+	model: ModelIR,
+): Iterable<string> {
+	const source = query.from;
+	yield source;
+	yield* legacyPredicateSources(query.where, source, model);
+	yield* legacyPredicateSources(query.having, source, model);
+	for (const join of query.joins ?? []) {
+		if (join.table !== undefined) yield join.table;
+		if (join.relation !== undefined) {
+			const path = resolveDeclaredRelationPath(
+				model,
+				source,
+				join.relation.split('.'),
+			);
+			if (path.ok) for (const hop of path.hops) yield hop.toTable;
+		}
+		yield* legacyPredicateSources(join.on, source, model);
+	}
+	if (query.select?.type === 'expressions') {
+		for (const expression of query.select.columns)
+			yield* legacyExpressionSources(expression, source, model);
 	}
 }
 
@@ -3890,11 +3942,28 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				writeSources?.builtBindings,
 				writeSources?.writableBindings,
 			);
+			if (
+				!writeSources?.builtBindings.has(mutation.source) &&
+				writeSources?.recursiveNames?.has(mutation.source) &&
+				(source.kind === 'local' ||
+					(mutation.sourceKind === undefined &&
+						writeSources.forwardBindings?.has(mutation.source)))
+			) {
+				source = {
+					kind: 'local',
+					forward: writeSources.previewedBindings.has(mutation.source)
+						? 'projected'
+						: 'pending',
+				};
+				if (mutation.where !== undefined)
+					sourceNames = writeSources.recursiveNames;
+			}
 			inferColumns =
 				mutation.type === 'insert_from' &&
 				source.kind !== 'query' &&
 				(source.kind === 'declared' ||
-					!writeSources?.builtBindings.has(mutation.source)) &&
+					(source.forward !== 'projected' &&
+						!writeSources?.builtBindings.has(mutation.source))) &&
 				!mutation.columns?.length;
 			const declared = requireDeclaredNames(deps);
 			const emittedTable = inferColumns
@@ -3907,42 +3976,40 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			}
 			let declaredBody = false;
 			if (source.kind === 'query') {
-				if (!writeSources?.builtBindings.has(source.query.from)) {
-					const root = source.query.from;
-					const emittedRoot = declared.table(root);
-					if (emittedRoot !== undefined) {
-						declaredBody = true;
-						if (bindingNames?.has(root) || bindingNames?.has(emittedRoot)) {
-							source = {
-								...source,
-								readDeps: this.buildCompileDeps(
-									options,
-									model,
-									new Set(
-										[...bindingNames].filter(
-											(name) => name !== root && name !== emittedRoot,
-										),
-									),
-									bindingProjections,
-								),
-							};
-						}
-					}
+				const root = source.query.from;
+				const emittedRoot = declared.table(root);
+				const issued = getRelationalReadPolicy(source.query) !== undefined;
+				let names = issued
+					? (writeSources?.recursiveNames ?? bindingNames)
+					: bindingNames;
+				const selectedRoot =
+					root === mutation.source && !writeSources?.builtBindings.has(root);
+				declaredBody =
+					emittedRoot !== undefined &&
+					!writeSources?.builtBindings.has(root) &&
+					(!issued || selectedRoot || !names?.has(root));
+				if (names && declaredBody && (selectedRoot || !issued)) {
+					names = new Set(
+						[...names].filter(
+							(name) =>
+								name !== root &&
+								(deps.schemaName !== undefined || name !== emittedRoot),
+						),
+					);
 				}
-			}
-			if (
-				source.kind === 'local' &&
-				!writeSources?.builtBindings.has(mutation.source) &&
-				writeSources?.recursiveNames?.has(mutation.source)
-			) {
-				source = {
-					kind: 'local',
-					forward: writeSources.previewedBindings.has(mutation.source)
-						? 'projected'
-						: 'pending',
-				};
-				if (mutation.where !== undefined)
-					sourceNames = writeSources.recursiveNames;
+				if (names !== bindingNames) {
+					source = {
+						...source,
+						readDeps: this.buildCompileDeps(
+							options,
+							model,
+							names,
+							bindingProjections,
+							undefined,
+							writeSources?.pendingOutputNames,
+						),
+					};
+				}
 			}
 			writeSources?.record(mutation, source, declaredBody);
 		}
@@ -4121,8 +4188,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			...(bundle.mutationBindings?.keys() ?? []),
 		]);
 		const retainReadScope = (read: QueryIntent, position: number): void => {
-			retainBinding(read.from, position);
-			for (const name of legacyPredicateSources(read.where, read.from, model))
+			for (const name of legacyReadSources(read, model))
 				retainBinding(name, position);
 		};
 		const legacyVisited = new Set<string>();
@@ -4221,7 +4287,13 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					if (isNqlPolicyWrite(mutation, deps))
 						writes.set(ctes.length, { mutation, offset: parameters.length });
 				} else if (source.forward) {
-					hasForwardWrite = true;
+					hasForwardWrite ||=
+						source.forward === 'pending' || mutation.where !== undefined;
+					if (
+						writeSources.forwardBindings?.has(mutation.source) &&
+						mutation.sourceQuery !== undefined
+					)
+						selectedSources.add(mutation.source);
 				} else if (
 					builtBindings.has(mutation.source) &&
 					(mutation.sourceKind !== undefined ||
@@ -4232,6 +4304,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			},
 			...(bundle.cteQuery?.ctes.some(({ kind }) => kind === 'rawCte') && {
 				recursiveNames: recursiveSourceNames,
+				forwardBindings: new Set(bindingNamesInOrder),
 				pendingOutputNames: recursiveOutputNames(bundle, bindingNamesInOrder),
 			}),
 		};
