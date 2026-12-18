@@ -1,4 +1,3 @@
-import { issueValue } from '@dbsp/types/internal';
 import { copyDefaultFilters, getDefaultFilter } from '../default-filter-map.js';
 import {
 	validateRecursiveIncludeStrategy,
@@ -45,10 +44,14 @@ import { NotYetSupportedError, resolveJsonAggOrderKey } from '@dbsp/types';
 import {
 	explainUnsupportedNqlBindingIncludeHop,
 	getTrustedNqlRelationFilterFields,
+	inheritValueMarks,
+	issueValue,
 	markPlannedReport,
+	NQL_BINDING_PRODUCER,
 	NQL_INTERNAL_COMPILER_OPTIONS,
 	type NqlBindingIncludeNodeShape,
 	type NqlBindingIncludeRelationShape,
+	type NqlBindingProducer,
 } from '@dbsp/types/internal';
 import {
 	type Adapter,
@@ -1143,7 +1146,7 @@ function toRuntimeBindingRow(
 			configurable: true,
 		});
 	}
-	return materialized;
+	return inheritValueMarks(source, materialized);
 }
 
 function createRuntimeBinding(
@@ -1151,12 +1154,13 @@ function createRuntimeBinding(
 	bindName: string,
 	rows: readonly unknown[],
 	decodedJsonColumns: DecodedJsonColumns | undefined,
+	producer?: NqlBindingProducer,
 ): NqlRuntimeBinding {
 	const columns = requireMutationBindingColumns(bundle, bindName);
 	const outputSchema = bundle.bindingOutputSchemas?.get(bindName);
 	const columnTypes = outputSchema?.columnTypes;
 	const declaredOutputs = outputSchema?.declaredOutputs;
-	return {
+	const binding: NqlRuntimeBinding = {
 		columns,
 		rows: rows.map((row) => toRuntimeBindingRow(bindName, row, columns)),
 		...(declaredOutputs !== undefined && { declaredOutputs }),
@@ -1164,6 +1168,9 @@ function createRuntimeBinding(
 		// The adapter's answer about the rows it returned, carried as given.
 		...(decodedJsonColumns !== undefined && { decodedJsonColumns }),
 	};
+	return producer === undefined
+		? binding
+		: issueValue(binding, NQL_BINDING_PRODUCER, producer);
 }
 
 type NqlProgramStep =
@@ -1292,7 +1299,7 @@ function snapshotMutationRows(rows: readonly unknown[]): unknown[] {
 		for (const key of Reflect.ownKeys(snapshot)) {
 			snapshot[key] = cloneMutationSnapshotColumnValue(snapshot[key]);
 		}
-		return snapshot;
+		return inheritValueMarks(row, snapshot);
 	});
 }
 
@@ -1958,6 +1965,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		bundle: CompiledNqlQuery,
 		intent: MutationIntent,
 		inTransaction: boolean | undefined,
+		producer?: NqlBindingProducer,
 	): Promise<NqlMutationStatementResult> {
 		const hasReturning = (intent.returning?.length ?? 0) > 0;
 		return runMutationWithHooks<NqlMutationStatementExecution, MutationIntent>({
@@ -1976,6 +1984,8 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 					{ ...bundle, mutation: executedIntent },
 					this.mutationCompileOptions(),
 				);
+				if (producer !== undefined)
+					issueValue(compiled, NQL_BINDING_PRODUCER, producer);
 				return {
 					sql: compiled.sql,
 					parameters: compiled.parameters,
@@ -2054,9 +2064,21 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 			const priorBindings = new Map<string, QueryIntent>();
 			const runtimeBindings = new Map<string, NqlRuntimeBinding>();
 			const steps = createNqlProgramSteps(compiledIntent);
+			const consumedBindings = new Set(
+				steps.flatMap((step) => step.bindingDependencies ?? []),
+			);
 			let finalRows: unknown[] = [];
 
 			for (const step of steps) {
+				const bindName = step.bindName;
+				const outputSchema =
+					bindName !== undefined && consumedBindings.has(bindName)
+						? sourceBundle.bindingOutputSchemas?.get(bindName)
+						: undefined;
+				const producer =
+					bindName !== undefined && outputSchema !== undefined
+						? { name: bindName, schema: outputSchema }
+						: undefined;
 				if (step.kind === 'mutation') {
 					if ((step.intent.returning?.length ?? 0) === 0 && step.bindName) {
 						throw new Error(
@@ -2075,6 +2097,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 						statementBundle,
 						step.intent,
 						true,
+						producer,
 					);
 					if (step.bindName) {
 						runtimeBindings.set(
@@ -2084,6 +2107,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 								step.bindName,
 								rows.rawRows,
 								rows.decodedJsonColumns,
+								producer,
 							),
 						);
 					}
@@ -2111,6 +2135,8 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 								),
 								this.nqlBundleCompileOptions(),
 							);
+							if (producer !== undefined)
+								issueValue(compiled, NQL_BINDING_PRODUCER, producer);
 							return {
 								intent,
 								sql: compiled.sql,
@@ -2141,6 +2167,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 							step.bindName,
 							bindingRows,
 							decodedJsonColumns,
+							producer,
 						),
 					);
 				} else if (step.final) {

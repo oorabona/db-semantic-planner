@@ -10,12 +10,29 @@ import { isProxy } from 'node:util/types';
 import { InvalidOperationError } from '@dbsp/core';
 import type { ColumnIR } from '@dbsp/types';
 import { CAPTURED_ARRAY_SOURCE, issuedValueMark } from '@dbsp/types/internal';
+import type { Node } from '@pgsql/types';
+import {
+	andExpr,
+	binaryExpr,
+	distinctExpr,
+	funcCall,
+	integerNode,
+	nullConstNode,
+	orExpr,
+	selectStmt,
+	sqlColumnRef,
+	sqlRangeVar,
+	sqlResTarget,
+	stringConstNode,
+	typeCast,
+} from './ast-helpers.js';
 import {
 	isPgKeywordType,
 	splitDbType,
 	splitQualifiedIdentifier,
 } from './db-type.js';
 import { hasCatalogArrayTypeName } from './mutations/catalog-array-type-names.js';
+import { queryLocal } from './sql-identifier.js';
 
 /** What a JavaScript array written to a column becomes. */
 export type JsonArrayDisposition = 'serialise' | 'keep' | 'describe';
@@ -218,7 +235,7 @@ const jsonTexts = (value: unknown): unknown =>
 		: value;
 
 /**
- * The parameter a runtime binding sends for a cell a statement returned
+ * The fallback for a runtime binding receiving a driver's decoded cell
  * (#1171, #1181). The driver decodes a json/jsonb cell into its JSON value and
  * a json[]/jsonb[] cell into an array of JSON values; sent back unchanged, a
  * JavaScript array would travel as a PostgreSQL array literal. So a cell the
@@ -252,4 +269,133 @@ export function rebindReturnedCell(
 		isCatalogJsonTypeName(pgType.replace(ARRAY_SUFFIX, ''))
 		? jsonTexts(value)
 		: value;
+}
+
+export type ReturnedArrayCell = {
+	readonly textBase64: string | null;
+	readonly typeOid: number;
+};
+
+function utf8ArrayText(array: Node): Node {
+	// format uses the type's output function, independently of application casts.
+	const nativeText: Node = {
+		CaseExpr: {
+			args: [
+				{
+					CaseWhen: {
+						expr: distinctExpr(array, nullConstNode()),
+						result: funcCall(
+							['pg_catalog', 'format'],
+							[stringConstNode('%s'), array],
+						),
+					},
+				},
+			],
+		},
+	};
+	return funcCall(
+		['pg_catalog', 'convert_to'],
+		[nativeText, stringConstNode('UTF8')],
+	);
+}
+
+/** Send the same PostgreSQL text through any ASCII-compatible client encoding. */
+export function encodeReturnedArrayText(array: Node): Node {
+	return funcCall(
+		['pg_catalog', 'encode'],
+		[utf8ArrayText(array), stringConstNode('base64')],
+	);
+}
+
+/** Return the checked array. A second cast could see a different array_nulls setting. */
+export function verifyReturnedArrayText(
+	replayed: Node,
+	textBase64: Node,
+	producerOid: number,
+	label: string,
+): Node {
+	const originalBytes = funcCall(
+		['pg_catalog', 'decode'],
+		[textBase64, stringConstNode('base64')],
+	);
+	const type = queryLocal('array_type');
+	const element = queryLocal('element_type');
+	const oid = queryLocal('oid');
+	const isNativeArray: Node = {
+		SubLink: {
+			subLinkType: 'EXISTS_SUBLINK',
+			subselect: selectStmt({
+				targetList: [sqlResTarget(integerNode(1))],
+				from: [
+					sqlRangeVar(queryLocal('pg_type'), type, queryLocal('pg_catalog')),
+					sqlRangeVar(queryLocal('pg_type'), element, queryLocal('pg_catalog')),
+				],
+				where: andExpr(
+					binaryExpr(
+						['pg_catalog', '='],
+						sqlColumnRef(oid, type),
+						typeCast(stringConstNode(String(producerOid)), 'pg_catalog.oid'),
+					),
+					binaryExpr(
+						['pg_catalog', '='],
+						sqlColumnRef(queryLocal('typelem'), type),
+						sqlColumnRef(oid, element),
+					),
+					binaryExpr(
+						['pg_catalog', '='],
+						sqlColumnRef(queryLocal('typarray'), element),
+						sqlColumnRef(oid, type),
+					),
+				),
+			}),
+		},
+	};
+	const failure = typeCast(
+		funcCall(
+			['pg_catalog', 'concat'],
+			[
+				stringConstNode(
+					`${label}: PostgreSQL did not replay the returned native array; array_nulls=`,
+				),
+				funcCall(
+					['pg_catalog', 'current_setting'],
+					[stringConstNode('array_nulls')],
+				),
+				stringConstNode('; bytes='),
+				funcCall(['pg_catalog', 'octet_length'], [originalBytes]),
+			],
+		),
+		'pg_catalog.int4',
+	);
+	return {
+		CaseExpr: {
+			args: [
+				{
+					CaseWhen: {
+						expr: andExpr(
+							isNativeArray,
+							orExpr(
+								andExpr(
+									{ NullTest: { arg: textBase64, nulltesttype: 'IS_NULL' } },
+									{ NullTest: { arg: replayed, nulltesttype: 'IS_NULL' } },
+								),
+								binaryExpr(
+									['pg_catalog', '='],
+									utf8ArrayText(replayed),
+									originalBytes,
+								),
+							),
+						),
+						result: replayed,
+					},
+				},
+				{
+					CaseWhen: {
+						expr: binaryExpr(['pg_catalog', '='], failure, integerNode(0)),
+						result: replayed,
+					},
+				},
+			],
+		},
+	};
 }

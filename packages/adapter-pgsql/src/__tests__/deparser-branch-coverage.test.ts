@@ -7,6 +7,7 @@
  */
 
 import type { Node } from '@pgsql/types';
+import { loadModule, parseSync } from 'pgsql-parser';
 import { describe, expect, it } from 'vitest';
 import { deparse } from '../pgsql-deparser.js';
 import { pgNode } from '../test-compat/pgsql-node.js';
@@ -1735,6 +1736,17 @@ describe('deparseCommonTableExpr', () => {
 // ---------------------------------------------------------------------------
 
 describe('deparseRangeFunction', () => {
+	it.each([
+		`SELECT typed.cell FROM pg_catalog.jsonb_to_record('{"cell":"{a}"}') AS typed(cell text[])`,
+		`SELECT cell FROM pg_catalog.jsonb_to_record('{"cell":"{a}"}') AS (cell text[])`,
+	])('round-trips the typed columns of a range function in %s', async (sql) => {
+		await loadModule();
+		const parsed = parseSync(sql).stmts![0]!.stmt!;
+		const rendered = deparse(parsed);
+		expect(rendered).toBe(sql);
+		expect(deparse(parseSync(rendered).stmts![0]!.stmt!)).toBe(sql);
+	});
+
 	it('simple function in FROM', () => {
 		const node: Node = {
 			RangeFunction: {

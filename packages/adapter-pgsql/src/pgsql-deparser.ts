@@ -27,6 +27,7 @@ import type {
 	CaseWhen,
 	ClosePortalStmt,
 	CoalesceExpr,
+	ColumnDef,
 	ColumnRef,
 	CommonTableExpr,
 	CTECycleClause,
@@ -1365,6 +1366,16 @@ function deparseRangeFunction(node: Record<string, unknown>): string {
 
 	if (ordinality) {
 		result += ' WITH ORDINALITY';
+	}
+
+	const definitions = (node.coldeflist ?? []) as { ColumnDef: ColumnDef }[];
+	if (definitions.length > 0) {
+		const columns = definitions.map(
+			({ ColumnDef: column }) =>
+				`${quoteIdent(column.colname ?? '')} ${deparseTypeName(column.typeName!)}`,
+		);
+		const name = alias ? quoteIdent(String(alias.aliasname ?? '')) : '';
+		return `${result} AS ${name}(${columns.join(', ')})`;
 	}
 
 	if (alias) {
