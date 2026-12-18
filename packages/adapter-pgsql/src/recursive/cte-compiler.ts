@@ -103,7 +103,7 @@ export interface RecursiveCteConfig {
 /**
  * Build a complete WITH RECURSIVE CTE for hierarchical traversal.
  *
- * Structure:
+ * Array-based cycle detection:
  * ```sql
  * WITH RECURSIVE cteAlias AS (
  *   -- Anchor: entry point(s)
@@ -119,9 +119,11 @@ export interface RecursiveCteConfig {
  *   INNER JOIN table t ON ...
  *   WHERE __depth < maxDepth AND pk <> ALL(__visited)
  * )
- * [CYCLE pk SET is_cycle USING path]
  * SELECT ... FROM cteAlias
  * ```
+ *
+ * Native cycle detection uses the CYCLE clause in place of the __visited
+ * column and predicate shown here.
  */
 export function buildRecursiveCte(config: RecursiveCteConfig): {
 	cte: Node;

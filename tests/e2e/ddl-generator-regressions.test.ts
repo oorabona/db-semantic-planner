@@ -3,10 +3,14 @@
 import { randomUUID } from 'node:crypto';
 import {
 	camelCaseNaming,
+	compareSchemata as comparePhysicalSchemata,
 	createPgGeneratedManagedStep,
 	createPgPhysicalModel,
 	derivePgCapabilitiesForVersion,
 	generateDDL as generatePhysicalDDL,
+	generateDownSQL as generatePhysicalDownSQL,
+	generateMigrationSQL as generatePhysicalMigrationSQL,
+	IndexFeatureUnsupportedError,
 	readGeneratedPostcondition,
 	withGeneratedPostconditionSession,
 } from '@dbsp/adapter-pgsql';
@@ -462,28 +466,26 @@ describe('PostgreSQL DDL generator restored guarantees', () => {
 	});
 
 	it('preserves index capability overrides and provisions INCLUDE with NULLS NOT DISTINCT', async () => {
-		const desired = schema(
-			{
-				accounts: {
-					id: { type: 'integer', primaryKey: true },
-					email: { type: 'string', nullable: true },
-					displayName: 'string',
-				},
+		const tables = {
+			accounts: {
+				id: { type: 'integer', primaryKey: true },
+				email: { type: 'string', nullable: true },
+				displayName: 'string',
 			},
-			{
-				accounts: {
-					indexes: [
-						{
-							name: 'uq_accounts_email_covering',
-							columns: ['email'],
-							unique: true,
-							include: ['displayName'],
-							nullsNotDistinct: true,
-						},
-					],
-				},
+		} as const;
+		const desired = schema(tables, {
+			accounts: {
+				indexes: [
+					{
+						name: 'uq_accounts_email_covering',
+						columns: ['email'],
+						unique: true,
+						include: ['displayName'],
+						nullsNotDistinct: true,
+					},
+				],
 			},
-		);
+		});
 		await createSchema(INDEX_SCHEMA);
 
 		const physical = createPgPhysicalModel({
@@ -491,18 +493,34 @@ describe('PostgreSQL DDL generator restored guarantees', () => {
 			model: desired.model,
 			schema: INDEX_SCHEMA,
 		});
+		const withoutIndex = createPgPhysicalModel({
+			mode: 'physical',
+			model: schema(tables).model,
+			schema: INDEX_SCHEMA,
+		});
+		const added = comparePhysicalSchemata(physical, withoutIndex);
+		const removed = comparePhysicalSchemata(withoutIndex, physical);
 		const capabilities = derivePgCapabilitiesForVersion('18');
 		for (const [flag, feature] of [
 			['supportsDDLIndexInclude', 'INCLUDE'],
 			['supportsDDLIndexNullsNotDistinct', 'NULLS NOT DISTINCT'],
 		] as const) {
-			expect(() =>
-				generatePhysicalDDL(physical, {
-					dialectCapabilities: { ...capabilities, [flag]: false },
-				}),
-			).toThrow(
-				`index \`uq_accounts_email_covering\`: ${feature} is not enabled in the supplied dialect capabilities`,
-			);
+			const options = {
+				dialectCapabilities: { ...capabilities, [flag]: false },
+			};
+			for (const generate of [
+				() => generatePhysicalDDL(physical, options),
+				() => generatePhysicalMigrationSQL(added, options),
+				() => generatePhysicalDownSQL(removed, options),
+			]) {
+				expect(generate).toThrow(
+					expect.objectContaining({
+						name: IndexFeatureUnsupportedError.name,
+						unsupportedFeatures: [feature],
+						message: `index \`uq_accounts_email_covering\`: ${feature} is not enabled in the supplied dialect capabilities`,
+					}),
+				);
+			}
 		}
 
 		const defaultDdl = generateDDL(desired.model, {
