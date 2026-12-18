@@ -417,6 +417,8 @@ A mutation supplying such a binding runs as a data-modifying CTE. The adapter re
 
 The program also rolls back if the binding cannot prove the replayed array value. When PostgreSQL can transmit the public result, the proof error names the binding and column. The producer refuses non-null arrays of `date`, `timestamp`, `timestamptz` and domains over those types. For a present array, the binary proof requires the same client encoding when produced and checked. A SQL NULL array can cross an encoding change when its native record and type match. An ordered snapshot that takes row locks at the same SELECT level is refused because PostgreSQL can change a returned sort value while waiting for the lock.
 
+The proof adds one private output target. A producer already at PostgreSQL's 1,664-target limit fails. A snapshot can also need private targets to preserve its order. PostgreSQL reports exceeding its target limit for a projection with an anonymous output.
+
 The producer reads PostgreSQL's native type metadata once per statement. Capture and replay proof work grow with the number of array columns. In a PostgreSQL 18.7 fixture with 898 native array columns, the additional work was about 1 ms per array column. The table shows median end-to-end NQL program durations in milliseconds over five paired runs on the same server and inputs.
 
 | Array columns | Snapshot without proof | Snapshot with proof | RETURNING without proof | RETURNING with proof |
