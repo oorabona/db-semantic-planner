@@ -2098,22 +2098,17 @@ describe('PostgreSQL schema migration', () => {
 			await pool.query(
 				`CREATE ROLE ${lowercase}; CREATE ROLE ${role} SUPERUSER`,
 			);
-			let changedRole = false;
-			const watched = watchRemovalPool(async (_sql, run) => {
-				if (!changedRole) {
-					await run(`SET ROLE ${role}`);
-					changedRole = true;
-				}
-				return undefined;
+			const deploymentPool = new pg.Pool({
+				connectionString: removalUrl,
+				options: `-c role=${schema}_Quoted`,
 			});
 			try {
 				await expect(
-					migratePg(watched, { physical: desired }, grant(name)),
+					migratePg(deploymentPool, { physical: desired }, grant(name)),
 				).resolves.toStrictEqual({
 					kind: 'applied',
 					applied: ['create_table', 'create_table'],
 				});
-				expect(changedRole).toBe(true);
 				const address = await tableAddress(pool, name);
 				const chain = await readPgLedgerAddressChain(pool, ledgerHome, address);
 				expect(chain.terminalMember).toMatchObject({
@@ -2122,7 +2117,7 @@ describe('PostgreSQL schema migration', () => {
 				});
 				await expect(
 					migratePg(
-						watched,
+						deploymentPool,
 						{ physical: desired, requireAdoptionController: true },
 						{ mode: 'check' },
 					),
@@ -2132,7 +2127,7 @@ describe('PostgreSQL schema migration', () => {
 				);
 				await expect(
 					migratePg(
-						watched,
+						deploymentPool,
 						{ physical: physical([table(live, false)]) },
 						grant(live),
 					),
@@ -2144,7 +2139,7 @@ describe('PostgreSQL schema migration', () => {
 					(await pool.query(`SELECT * FROM "${schema}"."${live}"`)).rows,
 				).toStrictEqual([{ id: 1, nickname: 'source' }]);
 			} finally {
-				await watched.end();
+				await deploymentPool.end();
 				await pool.query(
 					`DROP TABLE IF EXISTS "${schema}"."${name}", "${schema}"."${live}"; DROP ROLE ${role}; DROP ROLE ${lowercase}`,
 				);
