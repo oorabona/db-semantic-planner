@@ -3567,24 +3567,31 @@ export class PlanCompiler {
 			| undefined;
 		const actualOrder = sort?.SortBy?.node;
 		const actualAddress = columnAddress(actualOrder);
+		const orderLabel =
+			actualAddress.length === 1 ? actualAddress[0] : undefined;
 		const projections =
-			actualAddress.length === 1
+			orderLabel !== undefined
 				? targets.map(
 						(target) =>
 							(target as { ResTarget?: { name?: string; val?: Node } })
 								.ResTarget,
 					)
 				: [];
-		if (
-			actualAddress.length === 1 &&
-			(Buffer.byteLength(actualAddress[0]!, 'utf8') > 63 ||
-				projections.some(
-					(target) =>
-						target?.name !== undefined &&
-						Buffer.byteLength(target.name, 'utf8') > 63,
-				))
-		) {
-			return invalidKey('A cursor sort alias cannot exceed 63 UTF-8 bytes');
+		if (orderLabel !== undefined) {
+			const labelBytes = Buffer.byteLength(orderLabel, 'utf8');
+			// A partial UTF-8 character can leave at most three bytes unused.
+			// Check only possible collisions, without computing a shortened label.
+			if (
+				labelBytes > 63 ||
+				(labelBytes >= 60 &&
+					projections.some(
+						(target) =>
+							target?.name?.startsWith(orderLabel) &&
+							Buffer.byteLength(target.name, 'utf8') > 63,
+					))
+			) {
+				return invalidKey('A cursor sort alias cannot exceed 63 UTF-8 bytes');
+			}
 		}
 		const bareSource =
 			actualAddress.length === 1

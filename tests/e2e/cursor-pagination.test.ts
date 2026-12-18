@@ -41,7 +41,7 @@ import {
 } from './testkit/index.js';
 
 const SCHEMA = 'cursor_pages_e2e';
-const SORT_COLUMN = 'k'.repeat(63);
+const SORT_COLUMN = 'k'.repeat(62);
 const id = { type: 'integer', primaryKey: true } as const;
 const model = schema({
 	aliasKeys: {
@@ -731,6 +731,21 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 			/sort alias.*63 UTF-8 bytes/i,
 		);
 		expect(submitted).toHaveLength(1);
+	});
+
+	it('paginates a bare source order when a long projection alias cannot capture it', async () => {
+		const db = await orm();
+		const unrelated = `id${'z'.repeat(63)}`;
+		const read = db
+			.select('aliasKeys')
+			.columns(['id', exprRef('score').as(unrelated)])
+			.orderBy(exprRef('id'));
+		expect((await read.all())[0]).toEqual({ id: 1, [unrelated]: 20 });
+		const first = await read.cursorPaginate({ limit: 1 });
+		expect(first.data).toEqual([{ id: 1, [unrelated]: 20 }]);
+		expect(
+			(await read.cursorPaginate({ limit: 1, cursor: first.nextCursor })).data,
+		).toEqual([{ id: 2, [unrelated]: 30 }]);
 	});
 
 	it('refuses cursor transport for a quoted user type named like a serial keyword', async () => {
