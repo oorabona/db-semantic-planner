@@ -213,7 +213,7 @@ describe('#261 introspection originalDbType fidelity (real PG)', () => {
 		expect(generateMigrationSQL(diff, { schemaName: TENANT_SCHEMA })).toEqual([
 			`ALTER TABLE "${TENANT_SCHEMA}"."enum_identity" ALTER COLUMN "state" TYPE text;
 ALTER TABLE "${TENANT_SCHEMA}"."enum_identity" ALTER COLUMN "history" TYPE text[] USING "history"::text[];
-DROP TYPE IF EXISTS "${TENANT_SCHEMA}"."status" CASCADE;`,
+DROP TYPE "${TENANT_SCHEMA}"."status" CASCADE;`,
 		]);
 	});
 
