@@ -3,7 +3,9 @@
 import { randomUUID } from 'node:crypto';
 import {
 	camelCaseNaming,
+	comparePgDatabaseSchema,
 	compareSchemata as comparePhysicalSchemata,
+	createPgAdapter,
 	createPgGeneratedManagedStep,
 	createPgPhysicalModel,
 	derivePgCapabilitiesForVersion,
@@ -21,8 +23,8 @@ import {
 	generateMigrationSQL,
 } from '@dbsp/adapter-pgsql/internal';
 import { ModelIRImpl, schema } from '@dbsp/core';
-import type { TableIR } from '@dbsp/types';
-import { afterAll, describe, expect, it } from 'vitest';
+import type { EnumIR, SequenceIR, TableIR } from '@dbsp/types';
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
 	closeTestDb,
 	createSchema,
@@ -47,6 +49,251 @@ afterAll(async () => {
 	await dropSchema(NAMING_SCHEMA);
 	await dropSchema(INDEX_SCHEMA);
 	await closeTestDb();
+});
+
+describe('#484 generated DROP guards', () => {
+	const target = `ddl_drop_${suffix}`;
+	const namespace = quoteIdent(target);
+	const id = { name: 'id', type: 'integer', nullable: false } as const;
+	const table = (name: string, fields: Partial<TableIR> = {}): TableIR => ({
+		name,
+		columns: [id],
+		foreignKeys: [],
+		indexes: [],
+		...fields,
+	});
+	const enumModel = new Map<string, EnumIR>([
+		['shade', { name: 'shade', values: ['red'] }],
+	]);
+
+	beforeEach(() => createSchema(target));
+	afterEach(() => dropSchema(target));
+
+	async function compare(
+		tables: readonly TableIR[] = [],
+		enums?: Map<string, EnumIR>,
+		extensions?: readonly string[],
+		sequences?: Map<string, SequenceIR>,
+	) {
+		const physical = createPgPhysicalModel({
+			mode: 'logical',
+			schema: target,
+			model: new ModelIRImpl(
+				new Map(tables.map((item) => [item.name, item])),
+				new Map(),
+				enums,
+				extensions,
+				sequences,
+			),
+		});
+		return comparePgDatabaseSchema(
+			createPgAdapter(await getTestPool()),
+			physical,
+		);
+	}
+
+	async function checkGuardedDrop(sql: string, bare: string, code: string) {
+		const pool = await getTestPool();
+		await pool.query(sql);
+		await expect(pool.query(bare)).rejects.toMatchObject({ code });
+	}
+
+	it('reports a stale forward enum drop', async () => {
+		const pool = await getTestPool();
+		await pool.query(`CREATE TYPE ${namespace}.shade AS ENUM ('red')`);
+		const sql = generatePhysicalMigrationSQL(await compare());
+		expect(sql).toHaveLength(1);
+		await pool.query(sql[0]!);
+		const { rows } = await pool.query('SELECT to_regtype($1) AS type', [
+			`${target}.shade`,
+		]);
+		expect(rows).toEqual([{ type: null }]);
+		await expect(pool.query(sql[0]!)).rejects.toMatchObject({ code: '42704' });
+		expect(sql).toEqual([`DROP TYPE ${namespace}."shade" CASCADE;`]);
+	});
+
+	it('keeps label diagnostic SQL guarded in a mixed enum diff', async () => {
+		await executeDdl([
+			`CREATE TYPE ${namespace}.shade AS ENUM ('red', 'green', 'blue')`,
+			`CREATE TYPE ${namespace}.retired AS ENUM ('old')`,
+		]);
+		expect(generatePhysicalMigrationSQL(await compare([], enumModel))).toEqual([
+			`DROP TYPE IF EXISTS ${namespace}."shade" CASCADE;`,
+			`DROP TYPE IF EXISTS ${namespace}."shade" CASCADE;`,
+			`DROP TYPE ${namespace}."retired" CASCADE;`,
+		]);
+	});
+
+	it('reports stale forward identity removal', async () => {
+		const pool = await getTestPool();
+		await pool.query(
+			`CREATE TABLE ${namespace}.identity_only (id integer GENERATED ALWAYS AS IDENTITY)`,
+		);
+		const sql = generatePhysicalMigrationSQL(
+			await compare([table('identity_only')]),
+		);
+		expect(sql).toHaveLength(1);
+		await pool.query(sql[0]!);
+		const { rows } = await pool.query(
+			`SELECT attidentity FROM pg_catalog.pg_attribute
+			 WHERE attrelid = $1::regclass AND attname = 'id'`,
+			[`${target}.identity_only`],
+		);
+		expect(rows).toEqual([{ attidentity: '' }]);
+		await expect(pool.query(sql[0]!)).rejects.toMatchObject({ code: '55000' });
+		expect(sql).toEqual([
+			`ALTER TABLE ${namespace}."identity_only" ALTER COLUMN "id" DROP IDENTITY;`,
+		]);
+	});
+
+	it('tolerates undoing unapplied identity addition', async () => {
+		await executeDdl([
+			`CREATE TABLE ${namespace}.identity_only (id integer NOT NULL)`,
+		]);
+		const diff = await compare([
+			table('identity_only', { columns: [{ ...id, identity: 'always' }] }),
+		]);
+		const down = generatePhysicalDownSQL(diff, { includeDestructive: true });
+		expect(down).toEqual([
+			`ALTER TABLE ${namespace}."identity_only" ALTER COLUMN "id" DROP IDENTITY IF EXISTS;`,
+		]);
+		await checkGuardedDrop(
+			down[0]!,
+			`ALTER TABLE ${namespace}."identity_only" ALTER COLUMN "id" DROP IDENTITY;`,
+			'55000',
+		);
+	});
+
+	it('tolerates undoing unapplied enum, extension and sequence creation', async () => {
+		const diff = await compare(
+			[],
+			enumModel,
+			['dbsp_484_unapplied_ext'],
+			new Map([['unapplied_seq', { name: 'unapplied_seq' }]]),
+		);
+		const down = generatePhysicalDownSQL(diff, { includeDestructive: true });
+		expect(down).toEqual([
+			`DROP TYPE IF EXISTS ${namespace}."shade" CASCADE;`,
+			'DROP EXTENSION IF EXISTS "dbsp_484_unapplied_ext" CASCADE;',
+			`DROP SEQUENCE IF EXISTS ${namespace}."unapplied_seq" CASCADE;`,
+		]);
+		await checkGuardedDrop(
+			down[0]!,
+			`DROP TYPE ${namespace}."shade" CASCADE;`,
+			'42704',
+		);
+		await checkGuardedDrop(
+			down[1]!,
+			'DROP EXTENSION "dbsp_484_unapplied_ext" CASCADE;',
+			'42704',
+		);
+		await checkGuardedDrop(
+			down[2]!,
+			`DROP SEQUENCE ${namespace}."unapplied_seq" CASCADE;`,
+			'42P01',
+		);
+	});
+
+	async function createPartitions() {
+		await executeDdl([
+			`CREATE TABLE ${namespace}.parted (v integer NOT NULL) PARTITION BY RANGE (v)`,
+			`CREATE TABLE ${namespace}.parted_first PARTITION OF ${namespace}.parted FOR VALUES FROM (0) TO (5)`,
+		]);
+	}
+
+	it('tolerates a partition removed by the preceding parent drop', async () => {
+		await createPartitions();
+		const sql = generatePhysicalMigrationSQL(await compare());
+		expect(sql).toEqual([
+			`DROP TABLE IF EXISTS ${namespace}."parted" CASCADE;`,
+			`DROP TABLE IF EXISTS ${namespace}."parted_first" CASCADE;`,
+		]);
+		const pool = await getTestPool();
+		await pool.query(sql[0]!);
+		const { rows } = await pool.query(
+			'SELECT to_regclass($1) AS parent, to_regclass($2) AS child',
+			[`${target}.parted`, `${target}.parted_first`],
+		);
+		expect(rows).toEqual([{ parent: null, child: null }]);
+		await checkGuardedDrop(
+			sql[1]!,
+			`DROP TABLE ${namespace}."parted_first" CASCADE;`,
+			'42P01',
+		);
+	});
+
+	it('tolerates an attached index removed by the preceding parent index drop', async () => {
+		await createPartitions();
+		await executeDdl([`CREATE INDEX p_idx ON ${namespace}.parted (v)`]);
+		const columns = [{ ...id, name: 'v' }];
+		const sql = generatePhysicalMigrationSQL(
+			await compare([
+				table('parted', {
+					columns,
+					partition: { strategy: 'RANGE', columns: ['v'] },
+				}),
+				table('parted_first', { columns }),
+			]),
+		);
+		expect(sql).toEqual([
+			`DROP INDEX IF EXISTS ${namespace}."p_idx";`,
+			`DROP INDEX IF EXISTS ${namespace}."parted_first_v_idx";`,
+		]);
+		const pool = await getTestPool();
+		await pool.query(sql[0]!);
+		const { rows } = await pool.query('SELECT to_regclass($1) AS attached', [
+			`${target}.parted_first_v_idx`,
+		]);
+		expect(rows).toEqual([{ attached: null }]);
+		await checkGuardedDrop(
+			sql[1]!,
+			`DROP INDEX ${namespace}."parted_first_v_idx";`,
+			'42704',
+		);
+	});
+
+	it('tolerates an inherited check removed with the preceding parent constraint', async () => {
+		await executeDdl([
+			`CREATE TABLE ${namespace}.inherited (v integer NOT NULL CONSTRAINT inherited_positive CHECK(v > 0))`,
+			`CREATE TABLE ${namespace}.inherited_child () INHERITS (${namespace}.inherited)`,
+		]);
+		const columns = [{ ...id, name: 'v' }];
+		const sql = generatePhysicalMigrationSQL(
+			await compare([
+				table('inherited', { columns }),
+				table('inherited_child', { columns }),
+			]),
+		);
+		expect(sql).toEqual([
+			`ALTER TABLE ${namespace}."inherited" DROP CONSTRAINT IF EXISTS "inherited_positive";`,
+			`ALTER TABLE ${namespace}."inherited_child" DROP CONSTRAINT IF EXISTS "inherited_positive";`,
+		]);
+		await executeDdl([sql[0]!]);
+		await checkGuardedDrop(
+			sql[1]!,
+			`ALTER TABLE ${namespace}."inherited_child" DROP CONSTRAINT "inherited_positive";`,
+			'42704',
+		);
+	});
+
+	it('tolerates policy removal after a column cascade or an absent owning table', async () => {
+		await executeDdl([
+			`CREATE TABLE ${namespace}.policy_parent (id integer NOT NULL, old_policy_column integer)`,
+			`CREATE POLICY dependent_policy ON ${namespace}.policy_parent USING (old_policy_column > 0)`,
+		]);
+		const sql = generatePhysicalMigrationSQL(
+			await compare([table('policy_parent', { policies: [] })]),
+		);
+		expect(sql).toEqual([
+			`ALTER TABLE ${namespace}."policy_parent" DROP COLUMN "old_policy_column" CASCADE;`,
+			`DROP POLICY IF EXISTS "dependent_policy" ON ${namespace}."policy_parent";`,
+		]);
+		const bare = `DROP POLICY "dependent_policy" ON ${namespace}."policy_parent";`;
+		await executeDdl([sql[0]!]);
+		await checkGuardedDrop(sql[1]!, bare, '42704');
+		await executeDdl([`DROP TABLE ${namespace}."policy_parent";`]);
+		await checkGuardedDrop(sql[1]!, bare, '42P01');
+	});
 });
 
 describe('PostgreSQL DDL generator restored guarantees', () => {

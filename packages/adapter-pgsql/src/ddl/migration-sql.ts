@@ -1002,6 +1002,8 @@ function dropColumnUniqueSQL(
 	);
 	validateIdentifier(name, 'alias');
 	const quotedConstraintName = quoteIdent(name, 'alias');
+	// An UP parent drop removes partition UNIQUE constraints before their child
+	// drops. In DOWN, the forward UNIQUE addition may never have run.
 	return `ALTER TABLE ${qualifyTable(table, schemaName)} DROP CONSTRAINT IF EXISTS ${quotedConstraintName};`;
 }
 
@@ -1050,6 +1052,7 @@ function upDropForeignKey(
 		),
 		'alias',
 	);
+	// Legacy FK addressing can name an absent constraint (#1247, #319).
 	return `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${constraintName};`;
 }
 
@@ -1066,6 +1069,8 @@ function upAlterForeignKey(
 		),
 		'alias',
 	);
+	// The raw replacement tolerates an absent old constraint, including legacy
+	// addresses that do not match the live constraint name (#1247, #319).
 	const drop = `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${constraintName};`;
 	const add = generateAddFKSQL(change.table, fk, schemaName);
 	return `${drop}\n${add}`;
@@ -1100,6 +1105,7 @@ function upDropIndex(
 		requiredPhysicalIndexName(idx, change.table, schemaName),
 	);
 	const schemaPrefix = schemaName ? `${quoteIdent(schemaName, 'alias')}.` : '';
+	// An earlier drop of a partitioned index can already remove this attached index.
 	return `DROP INDEX IF EXISTS ${schemaPrefix}${indexName};`;
 }
 
@@ -1206,9 +1212,11 @@ function upDropEnum(
 					return `ALTER TABLE ${qualifyTable(ref.table, schemaName)} ALTER COLUMN ${column} TYPE ${targetType}${using};`;
 				})
 			: [];
-	return [...alterStatements, `DROP TYPE IF EXISTS ${enumName} CASCADE;`].join(
-		'\n',
-	);
+	// Legacy label-removal diagnostics can emit several drops of the same type.
+	// Retain their guarded output until those diagnostics stop emitting DDL (#1655).
+	const dropType =
+		change.meta?.isValueRemoval === true ? 'DROP TYPE IF EXISTS' : 'DROP TYPE';
+	return [...alterStatements, `${dropType} ${enumName} CASCADE;`].join('\n');
 }
 
 function upAlterColumnCollation(
@@ -1237,7 +1245,7 @@ function upAlterColumnIdentity(
 	const table = qualifyTable(change.table, schemaName);
 	const column = quoteIdent(change.column!, 'alias');
 	if (!col.identity && prevIdentity) {
-		return `ALTER TABLE ${table} ALTER COLUMN ${column} DROP IDENTITY IF EXISTS;`;
+		return `ALTER TABLE ${table} ALTER COLUMN ${column} DROP IDENTITY;`;
 	}
 	if (col.identity && !prevIdentity) {
 		const gen = col.identity === 'always' ? 'ALWAYS' : 'BY DEFAULT';
@@ -1288,6 +1296,7 @@ function changeToUpSQL(
 			// statement that could bypass that protocol.
 			return undefined;
 		case 'drop_table':
+			// An earlier drop of the partitioned parent can already remove this table.
 			return `DROP TABLE IF EXISTS ${qualifyTable(change.table, schemaName)} CASCADE;`;
 		case 'add_column':
 			return upAddColumn(change, schemaName);
@@ -1304,6 +1313,7 @@ function changeToUpSQL(
 		case 'add_primary_key':
 			return upAddPrimaryKey(change, schemaName);
 		case 'drop_primary_key':
+			// An earlier DROP COLUMN can remove the constraint through a key column.
 			return `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${quoteIdent(
 				requiredName(
 					change.meta?.name as string | undefined,
@@ -1334,6 +1344,7 @@ function changeToUpSQL(
 			return undefined;
 		case 'drop_check_constraint': {
 			const check = change.meta?.check as CheckConstraintIR;
+			// A parent constraint drop can already remove the inherited child check.
 			return check
 				? `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${quoteIdent(check.name, 'alias')};`
 				: undefined;
@@ -1371,6 +1382,7 @@ function changeToUpSQL(
 		case 'drop_extension': {
 			const ext = change.meta?.extension as string;
 			if (ext == null) return undefined;
+			// An earlier extension drop can cascade to this dependent extension.
 			return `DROP EXTENSION IF EXISTS ${quoteExtensionName(ext)} CASCADE;`;
 		}
 		case 'create_sequence': {
@@ -1396,6 +1408,7 @@ function changeToUpSQL(
 		}
 		case 'drop_sequence': {
 			const seq = change.meta?.sequence as SequenceIR;
+			// An earlier extension drop can already remove its member sequence.
 			return seq
 				? `DROP SEQUENCE IF EXISTS ${upSequenceName(schemaName, seq)} CASCADE;`
 				: undefined;
@@ -1412,6 +1425,7 @@ function changeToUpSQL(
 		}
 		case 'drop_policy': {
 			const policy = change.meta?.policy as PolicyIR;
+			// An earlier DROP COLUMN can cascade to a policy that uses the column.
 			return policy
 				? `DROP POLICY IF EXISTS ${quoteIdent(policy.name, 'alias')} ON ${qualifyTable(change.table, schemaName)};`
 				: undefined;
@@ -1433,6 +1447,7 @@ function changeToDownSQL(
 	// removal, warning, missing metadata, or uncertain reversal stays destructive.
 	switch (change.kind) {
 		case 'create_table':
+			// A partial UP may have stopped before creating the table.
 			return {
 				sql: `DROP TABLE IF EXISTS ${qualifyTable(change.table, schemaName)} CASCADE;`,
 				destructive: true,
@@ -1551,6 +1566,7 @@ function changeToDownSQL(
 		}
 
 		case 'add_primary_key': {
+			// A partial UP may leave the table without the new primary key.
 			return {
 				sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${quoteIdent(
 					requiredName(
@@ -1600,6 +1616,7 @@ function changeToDownSQL(
 							),
 							'alias',
 						);
+			// UP may have stopped before adding this foreign key to an existing table.
 			return {
 				sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${constraintName} CASCADE;`,
 				destructive: true,
@@ -1636,6 +1653,7 @@ function changeToDownSQL(
 				),
 				'alias',
 			);
+			// UP may have removed the prior FK before installing the replacement.
 			const drop = `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${constraintName};`;
 			const add = generateAddFKSQL(change.table, oldFk, schemaName);
 			// Allowlisted: swaps the current FK back to the recorded prior FK.
@@ -1653,6 +1671,7 @@ function changeToDownSQL(
 			const schemaPrefix = schemaName
 				? `${quoteIdent(schemaName, 'alias')}.`
 				: '';
+			// The forward index creation may never have installed this index.
 			return {
 				sql: `DROP INDEX IF EXISTS ${schemaPrefix}${indexName};`,
 				destructive: true,
@@ -1686,6 +1705,7 @@ function changeToDownSQL(
 		case 'add_check_constraint': {
 			const check = change.meta?.check as CheckConstraintIR | undefined;
 			if (!check) return { sql: undefined, destructive: true };
+			// UP may have stopped before adding this check to an existing table.
 			return {
 				sql: `ALTER TABLE ${qualifyTable(change.table, schemaName)} DROP CONSTRAINT IF EXISTS ${quoteIdent(check.name, 'alias')};`,
 				destructive: true,
@@ -1721,10 +1741,10 @@ function changeToDownSQL(
 		}
 
 		case 'create_enum': {
-			// DOWN: drop the type that was created
 			const enumDef = change.meta?.enum as EnumIR | undefined;
 			if (!enumDef) return { sql: undefined, destructive: true };
 			const enumName = qualifyEnumType(enumDef, schemaName);
+			// A partial UP may have stopped before creating the enum.
 			return {
 				sql: `DROP TYPE IF EXISTS ${enumName} CASCADE;`,
 				destructive: true,
@@ -1781,7 +1801,7 @@ function changeToDownSQL(
 				};
 			}
 			if (!prevIdentity && col.identity) {
-				// Was not identity, now is → drop identity
+				// UP may have left this column without its new identity.
 				return {
 					sql: `ALTER TABLE ${table} ALTER COLUMN ${column} DROP IDENTITY IF EXISTS;`,
 					destructive: true,
@@ -1890,9 +1910,10 @@ function changeToDownSQL(
 		}
 
 		case 'create_extension': {
-			// DOWN: drop the extension that was created
 			const ext = change.meta?.extension as string;
 			if (ext == null) return { sql: undefined, destructive: true };
+			// A partial UP may leave the extension absent. Its ownership is
+			// independent of this guard (#1586).
 			return {
 				sql: `DROP EXTENSION IF EXISTS ${quoteExtensionName(ext)} CASCADE;`,
 				destructive: true,
@@ -1911,12 +1932,12 @@ function changeToDownSQL(
 		}
 
 		case 'create_sequence': {
-			// DOWN: drop the sequence that was created
 			const seq = change.meta?.sequence as SequenceIR;
 			if (!seq) return { sql: undefined, destructive: true };
 			const seqName = schemaName
 				? `${quoteIdent(schemaName, 'alias')}.${quoteIdent(seq.name, 'alias')}`
 				: quoteIdent(seq.name, 'alias');
+			// A partial UP may have stopped before creating the sequence.
 			return {
 				sql: `DROP SEQUENCE IF EXISTS ${seqName} CASCADE;`,
 				destructive: true,
@@ -1982,9 +2003,9 @@ function changeToDownSQL(
 			};
 
 		case 'create_policy': {
-			// DOWN: drop the policy that was created
 			const policy = change.meta?.policy as PolicyIR;
 			if (!policy) return { sql: undefined, destructive: true };
+			// UP may have stopped before installing the new or replacement policy.
 			return {
 				sql: `DROP POLICY IF EXISTS ${quoteIdent(policy.name, 'alias')} ON ${qualifyTable(change.table, schemaName)};`,
 				destructive: true,

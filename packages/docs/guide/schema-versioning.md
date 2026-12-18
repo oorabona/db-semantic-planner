@@ -28,6 +28,13 @@ presentation; `apply <run-id>` executes only the recorded plan.
 For caller-owned SQL, use `generate ddl` as rendering output and execute it
 under the caller's own controls. It is not part of the managed apply protocol.
 
+When executing forward SQL from `generateMigrationSQL`, a whole-enum drop
+reports a missing type at the rendered address. Identity removal reports an
+error when the addressed column has no identity. PostgreSQL resolves these
+addresses at execution time. The SQL carries no durable identity binding to the
+original comparison. Whole-enum drops use `CASCADE`, which can remove dependent
+objects outside the compared schema.
+
 `plan` refuses a change that removes or replaces a unique index, a primary key
 or a column's unique constraint when a foreign key in the compared schema
 references the same columns, and so does `generateMigrationSQL` with
