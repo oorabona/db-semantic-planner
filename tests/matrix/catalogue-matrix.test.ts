@@ -26,6 +26,7 @@ import { destroyMatrixClientOnAbort } from './catalogue-matrix-timeout.js';
 const matrixConfig = matrixDatabaseConfig(process.env);
 requireMatrixDatabaseUrl(matrixConfig);
 const { databaseUrl: matrixDatabaseUrl } = matrixConfig;
+const expectedPgMajor = process.env.MATRIX_EXPECTED_PG_MAJOR;
 const matrixDescribe =
 	matrixDatabaseUrl === undefined ? describe.skip : describe;
 const matrixSuiteName = matrixConfig.suiteName;
@@ -268,12 +269,29 @@ matrixDescribe(matrixSuiteName, () => {
 		await matrixPhase('connect', async () => {
 			const client = await livePool().connect();
 			try {
-				const result = await client.query<{ database_name: unknown }>(
-					'SELECT pg_catalog.current_database() AS database_name',
+				const result = await client.query<{
+					database_name: unknown;
+					server_major: unknown;
+				}>(
+					`SELECT pg_catalog.current_database() AS database_name,
+						(pg_catalog.current_setting('server_version_num')::integer / 10000)::text AS server_major`,
 				);
-				const databaseName = result.rows[0]?.database_name;
+				const database = result.rows[0];
+				const databaseName = database?.database_name;
 				if (typeof databaseName !== 'string' || databaseName.length === 0)
 					throw new Error('current_database() did not return a database name');
+				if (expectedPgMajor !== undefined) {
+					const serverMajor = database?.server_major;
+					if (
+						typeof serverMajor !== 'string' ||
+						!/^[1-9]\d*$/.test(serverMajor)
+					)
+						throw new Error('PostgreSQL did not return a valid server major');
+					if (serverMajor !== expectedPgMajor)
+						throw new Error(
+							`Expected PostgreSQL major ${JSON.stringify(expectedPgMajor)}, connected to PostgreSQL ${serverMajor}`,
+						);
+				}
 				matrixDatabaseName = databaseName;
 			} finally {
 				client.release();

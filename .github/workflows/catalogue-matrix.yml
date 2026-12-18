@@ -78,6 +78,9 @@ jobs:
       - run: pnpm -C packages/core build
       - run: pnpm -C packages/adapter-pgsql build
       - run: pnpm -C tests/matrix typecheck
-      - run: pnpm vitest run --config tests/matrix/vitest.config.ts
+      - run: |
+          : "${MATRIX_EXPECTED_PG_MAJOR:?Set the PostgreSQL major for this catalogue matrix row}"
+          pnpm vitest run --config tests/matrix/vitest.config.ts
         env:
           MATRIX_DATABASE_URL: postgres://dbsp:dbsp@localhost:5432/dbsp
+          MATRIX_EXPECTED_PG_MAJOR: ${{ matrix.postgres }}

@@ -66,7 +66,7 @@ export interface RecursiveCteConfig {
 	logicalSelectColumns?: string[];
 	/** Whether to track traversal path */
 	trackPath?: boolean;
-	/** Whether to use PG14+ CYCLE clause (vs __visited array) */
+	/** Use the native CYCLE clause instead of the __visited array. */
 	usePg14Cycle?: boolean;
 	/** Resolved outer key expressions for a correlated include walk. */
 	correlation?: { readonly seed: Node; readonly rootId: Node };
@@ -103,7 +103,7 @@ export interface RecursiveCteConfig {
 /**
  * Build a complete WITH RECURSIVE CTE for hierarchical traversal.
  *
- * Structure:
+ * Array-based cycle detection:
  * ```sql
  * WITH RECURSIVE cteAlias AS (
  *   -- Anchor: entry point(s)
@@ -119,9 +119,11 @@ export interface RecursiveCteConfig {
  *   INNER JOIN table t ON ...
  *   WHERE __depth < maxDepth AND pk <> ALL(__visited)
  * )
- * [CYCLE pk SET is_cycle USING path] -- PG14+ only
  * SELECT ... FROM cteAlias
  * ```
+ *
+ * Native cycle detection uses the CYCLE clause in place of the __visited
+ * column and predicate shown here.
  */
 export function buildRecursiveCte(config: RecursiveCteConfig): {
 	cte: Node;
@@ -307,7 +309,7 @@ export function buildRecursiveCte(config: RecursiveCteConfig): {
 		cterecursive: true,
 	};
 
-	// Attach PG14 CYCLE clause if enabled
+	// Attach the CYCLE clause if enabled
 	if (usePg14Cycle) {
 		const cycleNode = buildPg14CycleClause(dbPk);
 		if (cycleNode && 'CTECycleClause' in cycleNode) {
@@ -386,7 +388,7 @@ function buildTargetList(
 		});
 	}
 
-	// Add __visited for cycle detection (skipped when using PG14 CYCLE clause)
+	// Add __visited for array-based cycle detection
 	if (!options.usePg14Cycle) {
 		const visited = buildCycleDetection(
 			alias,
@@ -507,7 +509,7 @@ function buildRecursiveWhere(
 		),
 	];
 
-	// Add cycle check unless using PG14 CYCLE clause
+	// Add the filter for array-based cycle detection
 	if (!usePg14Cycle) {
 		conditions.push({
 			A_Expr: {
@@ -847,7 +849,7 @@ function buildEdgeTableRecursiveCte(config: RecursiveCteConfig): {
 		cterecursive: true,
 	};
 
-	// Attach PG14 CYCLE clause if enabled
+	// Attach the CYCLE clause if enabled
 	if (usePg14Cycle) {
 		const cycleNode = buildPg14CycleClause(dbPk);
 		if (cycleNode && 'CTECycleClause' in cycleNode) {

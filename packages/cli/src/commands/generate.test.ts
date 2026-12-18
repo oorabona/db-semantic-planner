@@ -7,7 +7,6 @@
  * than on a mocked adapter's own bookkeeping.
  */
 
-import { createPgCompileOnlyAdapter } from '@dbsp/adapter-pgsql';
 import { schema } from '@dbsp/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -50,6 +49,14 @@ const nullsNotDistinctDdlSchema = schema(
 		},
 	},
 );
+
+const expectedIndexDdl = `CREATE TABLE "public"."users" (
+  "id" INTEGER NOT NULL,
+  "email" TEXT NOT NULL,
+  CONSTRAINT "pk_users" PRIMARY KEY ("id")
+);
+
+CREATE UNIQUE INDEX "uk_users_email_nulls" ON "public"."users" ("email") NULLS NOT DISTINCT;`;
 
 function makeLoadedSchema(dbCasing?: 'snake_case' | 'camelCase' | 'preserve') {
 	return {
@@ -233,24 +240,54 @@ describe('generate: the command options reach the generator', () => {
 		expect(capturedLog()).toContain('CREATE TABLE "public"."user_profiles"');
 	});
 
-	it('refuses NULLS NOT DISTINCT for a PostgreSQL 14 target at generation time', async () => {
-		loadSchema.mockResolvedValue({
-			...nullsNotDistinctDdlSchema,
-			dbCasing: 'snake_case',
+	it.each([
+		{
+			schemaMode: 'an explicit schema',
+			schemaArgs: ['--schema', 'dbsp.schema.ts'],
+		},
+		{ schemaMode: 'automatic schema discovery', schemaArgs: [] },
+	])(
+		'refuses a PostgreSQL 14 target before loading $schemaMode',
+		async ({ schemaArgs }) => {
+			const exit = vi
+				.spyOn(process, 'exit')
+				.mockImplementation((() => undefined) as never);
+
+			await generateCommand.parseAsync(
+				['ddl', ...schemaArgs, '--postgresql-version', '14'],
+				{ from: 'user' },
+			);
+
+			expect(console.error).toHaveBeenCalledWith(
+				'❌ Invalid --postgresql-version "14": expected a PostgreSQL major version or dotted release version such as 15 or 15.20. Unsupported PostgreSQL version "14"; minimum supported major version is 15',
+			);
+			expect(loadSchema).not.toHaveBeenCalled();
+			expect(loadSchemaFromCwd).not.toHaveBeenCalled();
+			expect(capturedLog()).toBe('');
+			expect(exit).toHaveBeenCalledWith(1);
+		},
+	);
+
+	it('shows admitted PostgreSQL examples in the target option help', async () => {
+		const previousOutput = { ...generateCommand.configureOutput() };
+		const writeOut = vi.fn<(text: string) => void>();
+		const exitSignal = new Error('help output written');
+		const exit = vi.spyOn(process, 'exit').mockImplementation(() => {
+			throw exitSignal;
 		});
-		const exit = vi
-			.spyOn(process, 'exit')
-			.mockImplementation((() => undefined) as never);
-
-		await generateCommand.parseAsync(
-			['ddl', '--schema', 'dbsp.schema.ts', '--postgresql-version', '14'],
-			{ from: 'user' },
-		);
-
-		expect(console.error).toHaveBeenCalledWith(
-			'❌ index `uk_users_email_nulls`: NULLS NOT DISTINCT requires PostgreSQL >= 15 (target 14)',
-		);
-		expect(exit).toHaveBeenCalledWith(1);
+		generateCommand.configureOutput({ ...previousOutput, writeOut });
+		try {
+			await expect(
+				generateCommand.parseAsync(['ddl', '--help'], { from: 'user' }),
+			).rejects.toBe(exitSignal);
+			expect(exit).toHaveBeenCalledWith(0);
+			const help = writeOut.mock.calls.flat().join('').replace(/\s+/g, ' ');
+			expect(help).toContain(
+				'--postgresql-version <version> Target PostgreSQL major or dotted release version (for example, 15 or 15.20; ddl only)',
+			);
+		} finally {
+			generateCommand.configureOutput(previousOutput);
+		}
 	});
 
 	it('emits NULLS NOT DISTINCT for a PostgreSQL 15 target', async () => {
@@ -264,30 +301,19 @@ describe('generate: the command options reach the generator', () => {
 			{ from: 'user' },
 		);
 
-		expect(capturedLog()).toContain('NULLS NOT DISTINCT');
+		expect(capturedLog()).toBe(expectedIndexDdl);
 	});
 
-	it('keeps output without --postgresql-version byte-identical to the current adapter default', async () => {
+	it('emits the same table and index without --postgresql-version', async () => {
 		loadSchema.mockResolvedValue({
 			...nullsNotDistinctDdlSchema,
 			dbCasing: 'snake_case',
 		});
-		const { createPgPhysicalModel } = await import('@dbsp/adapter-pgsql');
-		const expected = createPgCompileOnlyAdapter()
-			.generateDDL(
-				createPgPhysicalModel({
-					mode: 'logical',
-					model: nullsNotDistinctDdlSchema.model,
-					schema: 'public',
-				}),
-			)
-			.join('\n\n');
-
 		await generateCommand.parseAsync(['ddl', '--schema', 'dbsp.schema.ts'], {
 			from: 'user',
 		});
 
-		expect(capturedLog()).toBe(expected);
+		expect(capturedLog()).toBe(expectedIndexDdl);
 	});
 
 	it.each(['garbage', '140005', '14.100', '9'])(

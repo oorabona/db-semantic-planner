@@ -11,9 +11,13 @@ This guide covers best practices for deploying db-semantic-planner in production
 
 ## Supported PostgreSQL versions
 
-dbsp supports PostgreSQL 15 and later; its catalogue tests run on 15, 16, 17 and 18. The minimum follows the oldest major
-version that PostgreSQL itself still supports ([versioning policy](https://www.postgresql.org/support/versioning/)):
-when upstream ends a major's support, the next dbsp minor release raises the minimum.
+dbsp supports PostgreSQL 15, 16, 17, and 18. The hosted catalogue jobs run against each of these majors
+and check the connected server's major before creating fixtures. The minimum follows the oldest major still
+supported upstream. [PostgreSQL versioning policy](https://www.postgresql.org/support/versioning/)
+
+`derivePgCapabilitiesForVersion()` and `dbsp generate ddl --postgresql-version` reject explicit
+targets below PostgreSQL 15. Upgrade PostgreSQL to a supported major before upgrading dbsp.
+PostgreSQL 19 support is pending. [PostgreSQL 19 migration ledger support](https://github.com/oorabona/db-semantic-planner/issues/1646)
 
 ---
 

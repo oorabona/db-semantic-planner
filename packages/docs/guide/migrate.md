@@ -54,7 +54,8 @@ objects rather than native `Map` or `Set` instances. To make a mutable copy of a
    [External indexes](#external-indexes)). The ledger lock is released when `migratePg` returns, so
    it does not serialize this step.
 
-The ledger needs PostgreSQL 15 or later.
+The migration ledger supports PostgreSQL 15 through 18. PostgreSQL 19 support is pending.
+[Supported PostgreSQL versions](./production.md#supported-postgresql-versions)
 
 ```typescript
 // doctest: real-db-only — initializes and converges a real schema

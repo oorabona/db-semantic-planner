@@ -2,8 +2,8 @@
  * Cycle Detection for Recursive CTEs
  *
  * Implements cycle detection strategies:
- * 1. __visited array approach (works on all PostgreSQL versions)
- * 2. PG14+ CYCLE clause (cleaner, but requires PG14+)
+ * 1. An explicit __visited array
+ * 2. The native CYCLE clause
  *
  * The __visited array stores all visited PKs and checks for duplicates
  * using the `<> ALL(array)` operator.
@@ -113,18 +113,13 @@ export function buildCycleCheck(
 }
 
 /**
- * Build PG14+ CYCLE clause.
+ * Build the native CYCLE clause.
  *
- * PG14 introduced the CYCLE clause for recursive CTEs:
  * ```sql
  * WITH RECURSIVE cte AS (...)
  * CYCLE pk SET is_cycle USING path
  * SELECT ... FROM cte WHERE NOT is_cycle
  * ```
- *
- * Note: This returns metadata about the cycle clause, but the actual
- * implementation depends on how @pgsql/types represents it.
- * Currently returns null if not supported.
  */
 export function buildPg14CycleClause(
 	pkColumn: string,
@@ -143,20 +138,14 @@ export function buildPg14CycleClause(
 }
 
 /**
- * Check if PG14 CYCLE clause is available.
- *
- * This can be used to determine which cycle detection strategy to use.
+ * Report native CYCLE support for supported PostgreSQL targets.
  */
 export function isPg14CycleSupported(): boolean {
-	// CTECycleClause is available in @pgsql/types ≥ 17.x, which we have.
-	// The CYCLE clause is supported by PostgreSQL ≥ 14.
-	// Callers should pass `usePg14Cycle: true` in RecursiveCteConfig
-	// when targeting PG14+ servers.
 	return true;
 }
 
 /**
- * Build WHERE condition to filter out cyclic rows when using PG14 CYCLE clause.
+ * Build a WHERE condition to filter out cyclic rows when using the CYCLE clause.
  *
  * Produces: NOT is_cycle
  */
