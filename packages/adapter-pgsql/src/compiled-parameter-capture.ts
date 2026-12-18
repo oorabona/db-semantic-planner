@@ -273,6 +273,37 @@ function hasJsonCallback(value: unknown, seen: WeakSet<object>): boolean {
 	return false;
 }
 
+function originalArray(value: unknown[]): unknown[] {
+	const source = issuedValueMark(value, CAPTURED_ARRAY_SOURCE);
+	return Array.isArray(source) ? source : value;
+}
+
+/** Use already observed getters once, reading the other JSON cells from the live array. */
+function jsonArrayWithObservedGetters(
+	source: unknown[],
+	getters: WeakMap<unknown[], Map<PropertyKey, unknown>>,
+): unknown[] {
+	const views = new WeakMap<unknown[], unknown[]>();
+	function view(array: unknown[]): unknown[] {
+		const original = originalArray(array);
+		const prior = views.get(original);
+		if (prior !== undefined) return prior;
+		const observed = getters.get(original);
+		const proxy = new Proxy<unknown[]>([], {
+			get(_target, key) {
+				const current = observed?.has(key)
+					? observed.get(key)
+					: Reflect.get(original, key, original);
+				if (key === 'toJSON') return serializerWithReceiver(original, current);
+				return Array.isArray(current) ? view(current) : current;
+			},
+		});
+		views.set(original, proxy);
+		return proxy;
+	}
+	return view(source);
+}
+
 /** Preserve a native snapshot and the original source for callback-bearing JSON. */
 export function captureAssignmentArrayParameter(
 	value: unknown[],
@@ -282,6 +313,8 @@ export function captureAssignmentArrayParameter(
 	const observed = new WeakMap<object, unknown>();
 	const arrays = new WeakMap<unknown[], unknown[]>();
 	const sources = new Set<unknown[]>();
+	const getters = new WeakMap<unknown[], Map<PropertyKey, unknown>>();
+	let getterCallback = false;
 	function validateSource(source: unknown[]): void {
 		if (hasCustomSerializer(source, 'toPostgres', true))
 			throw new InvalidOperationError(
@@ -292,11 +325,34 @@ export function captureAssignmentArrayParameter(
 	function validateSources(): void {
 		for (const source of sources) validateSource(source);
 	}
+	function rememberGetter(
+		source: unknown[],
+		index: number,
+		cell: unknown,
+	): void {
+		for (
+			let owner: object | null = source;
+			owner !== null;
+			owner = Object.getPrototypeOf(owner)
+		) {
+			const descriptor = Object.getOwnPropertyDescriptor(owner, index);
+			if (descriptor === undefined) continue;
+			if (descriptor.get !== undefined) {
+				let cells = getters.get(source);
+				if (cells === undefined) {
+					cells = new Map();
+					getters.set(source, cells);
+				}
+				cells.set(String(index), cell);
+				getterCallback ||= hasJsonCallback(cell, new WeakSet());
+			}
+			return;
+		}
+	}
 	function snapshot(array: unknown[], deferAccessors = false): unknown[] {
 		const previous = arrays.get(array);
 		if (previous !== undefined) return previous;
-		const original = issuedValueMark(array, CAPTURED_ARRAY_SOURCE);
-		const source = Array.isArray(original) ? original : array;
+		const source = originalArray(array);
 		for (const candidate of [array, source]) {
 			if (sources.has(candidate)) continue;
 			validateSource(candidate);
@@ -312,10 +368,11 @@ export function captureAssignmentArrayParameter(
 				: publishedShape(cell, observed, true);
 		for (let index = 0; index < copy.length; index++) {
 			if (!(index in array)) continue;
-			const own = defer
+			const lazy = defer || getterCallback;
+			const own = lazy
 				? Object.getOwnPropertyDescriptor(array, index)
 				: undefined;
-			if (defer && (own === undefined || !('value' in own))) {
+			if (lazy && (own === undefined || !('value' in own))) {
 				// A JSON serializer can replace the array without reading this index.
 				let captured = false;
 				let cell: unknown;
@@ -330,14 +387,17 @@ export function captureAssignmentArrayParameter(
 						return cell;
 					},
 				});
-			} else copy[index] = cellCopy(array[index]);
+			} else {
+				const cell: unknown = array[index];
+				if (!lazy) rememberGetter(source, index, cell);
+				copy[index] = cellCopy(cell);
+			}
 		}
 		if (customJson) issueValue(copy, CAPTURED_ARRAY_SOURCE, source);
 		assignmentArrays.add(copy);
 		return copy;
 	}
-	const original = issuedValueMark(value, CAPTURED_ARRAY_SOURCE);
-	const source = Array.isArray(original) ? original : value;
+	const source = originalArray(value);
 	for (const candidate of [value, source]) {
 		if (sources.has(candidate)) continue;
 		validateSource(candidate);
@@ -347,6 +407,11 @@ export function captureAssignmentArrayParameter(
 	const copy = snapshot(value, liveJson);
 	validateSources();
 	if (liveJson) assignmentJsonSources.set(copy, source);
+	else if (getterCallback)
+		assignmentJsonSources.set(
+			copy,
+			jsonArrayWithObservedGetters(source, getters),
+		);
 	pendingAssignmentAdmissions.set(copy, validateSources);
 	return copy;
 }
