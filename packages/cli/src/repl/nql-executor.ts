@@ -215,6 +215,12 @@ export async function compileNqlToSql(
 	// 1. Parse and compile NQL to IntentAST
 	const compiled = compileNqlToIntent(nql, model);
 
+	if (compiled.mutation && compiled.bindings?.size) {
+		throw new NqlCompileError(
+			'Use orm.nql to execute a final mutation preceded by bindings.',
+		);
+	}
+
 	// 2. Compile IntentAST to SQL using adapter
 	if (
 		compiled.cteQuery ||
@@ -349,6 +355,10 @@ export async function compileNqlToSql(
 					intent: extractIntentSummary(compiled, 'upsert'),
 				};
 			}
+			case 'insert_from':
+				throw new NqlCompileError('Use orm.nql to execute INSERT FROM.');
+			case 'upsert_from':
+				throw new NqlCompileError('Use orm.nql to execute UPSERT FROM.');
 			default:
 				throw new NqlCompileError(
 					`Unknown mutation type: ${JSON.stringify(mutation)}`,

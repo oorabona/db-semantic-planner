@@ -60,6 +60,13 @@ npx dbsp generate ddl --schema ./dbsp.schema.ts -o ./generated
 | `dbsp generate ddl` | Generate SQL CREATE TABLE statements for provisioning |
 | `dbsp introspect` | Generate schema.ts from database introspection |
 
+### NQL mutations in the REPL
+
+The REPL refuses a final mutation preceded by NQL bindings, as well as standalone
+`INSERT FROM` and `UPSERT FROM`, before submitting SQL. Run these statements or
+programs with the ORM's `orm.nql` tag. Use a trailing `!` to confirm a supported
+standalone mutation in a connected REPL with execution enabled.
+
 ## Durable transition review
 
 `dbsp plan` prints a `Run id` and `Plan digest`. Apply carries both:
