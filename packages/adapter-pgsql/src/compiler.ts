@@ -554,9 +554,7 @@ function cursorTransport(
 	const physical = renderColumnDbType(declaration, undefined, {
 		qualifyTargetPublic: true,
 	});
-	const { base, isArray } = splitDbType(
-		serialTransportType(physical) ?? physical,
-	);
+	const { base, isArray } = splitDbType(physical);
 	if (isArray) return undefined;
 	const qualified = splitQualifiedIdentifier(base);
 	if (
@@ -566,11 +564,14 @@ function cursorTransport(
 		return undefined;
 	}
 	const catalogName =
-		qualified !== null
+		declaration.originalPgCatalogTypeName ??
+		(qualified !== null
 			? normalizeIdentifierForComparison(qualified.name)
 			: base.startsWith('"')
 				? normalizeIdentifierForComparison(base)
-				: catalogTypeFromDeclaration(physical);
+				: catalogTypeFromDeclaration(
+						serialTransportType(physical) ?? physical,
+					));
 	switch (catalogName) {
 		case 'bool':
 			return {
@@ -3566,6 +3567,25 @@ export class PlanCompiler {
 			| undefined;
 		const actualOrder = sort?.SortBy?.node;
 		const actualAddress = columnAddress(actualOrder);
+		const projections =
+			actualAddress.length === 1
+				? targets.map(
+						(target) =>
+							(target as { ResTarget?: { name?: string; val?: Node } })
+								.ResTarget,
+					)
+				: [];
+		if (
+			actualAddress.length === 1 &&
+			(Buffer.byteLength(actualAddress[0]!, 'utf8') > 63 ||
+				projections.some(
+					(target) =>
+						target?.name !== undefined &&
+						Buffer.byteLength(target.name, 'utf8') > 63,
+				))
+		) {
+			return invalidKey('A cursor sort alias cannot exceed 63 UTF-8 bytes');
+		}
 		const bareSource =
 			actualAddress.length === 1
 				? this.unqualifiedCursorSource(actualAddress[0]!, plan)
@@ -3594,10 +3614,6 @@ export class PlanCompiler {
 		let sortColumn = column;
 		if (!sameColumn(actualOrder, column)) {
 			const [label] = actualAddress;
-			const projections = targets.map(
-				(target) =>
-					(target as { ResTarget?: { name?: string; val?: Node } }).ResTarget,
-			);
 			const aliases = projections.filter(
 				(target) =>
 					(target?.name ?? columnAddress(target?.val).at(-1)) === label,

@@ -243,42 +243,53 @@ import {
 	statementProjectionFor,
 } from './result-projection.js';
 
+type TextFieldParser = (value: string) => unknown;
 type DeferredFieldParser = (value: string | Buffer) => unknown;
 type ResultDecodingMode = boolean | 'cursor' | 'cursor-text';
-const deferredResultParsers = new WeakMap<
+const selectedNumericTextParsers = new WeakMap<
 	object,
-	ReadonlyMap<number, DeferredFieldParser>
+	ReadonlyMap<number, TextFieldParser>
+>();
+const cursorResultParsers = new WeakMap<
+	object,
+	readonly DeferredFieldParser[]
 >();
 
-function restoreDriverParsedFields(
+function restoreUnconvertedNumericFields(
 	result: QueryResult<unknown[]>,
 	slots: readonly BoundResultSlot[],
 	offset = 0,
 ): void {
-	const parsers = deferredResultParsers.get(result);
+	const parsers = selectedNumericTextParsers.get(result);
 	if (parsers === undefined) return;
 	for (const row of result.rows) {
-		restoreDriverParsedRow(row, result.fields, slots, parsers, offset);
+		for (const [index, slot] of slots.entries()) {
+			if (slot.conversion !== undefined) continue;
+			const fieldIndex = index + offset;
+			const oid = result.fields[fieldIndex]!.dataTypeID;
+			if (oid !== 20 && oid !== 1700) continue;
+			const parser = parsers.get(oid);
+			const value = row[fieldIndex];
+			if (typeof value === 'string' && parser !== undefined)
+				row[fieldIndex] = parser(value);
+		}
 	}
 }
 
-function restoreDriverParsedRow(
+function restoreCursorParsedRow(
 	row: unknown[],
-	fields: QueryResult['fields'],
 	slots: readonly BoundResultSlot[],
-	parsers: ReadonlyMap<number, DeferredFieldParser>,
-	offset = 0,
+	parsers: readonly DeferredFieldParser[],
 ): void {
 	for (const [index, slot] of slots.entries()) {
 		if (slot.conversion !== undefined) continue;
-		const fieldIndex = index + offset;
-		const parser = parsers.get(fields[fieldIndex]!.dataTypeID);
-		const value = row[fieldIndex];
+		const parser = parsers[index];
+		const value = row[index];
 		if (
 			(typeof value === 'string' || Buffer.isBuffer(value)) &&
 			parser !== undefined
 		)
-			row[fieldIndex] = parser(value);
+			row[index] = parser(value);
 	}
 }
 
@@ -5026,7 +5037,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const guardedQuery = guardCompiledQuery(query, 'execute');
 		const statementProjection = statementProjectionFor(guardedQuery);
 		const projection = statementProjection?.projection;
-		const cursorSlots = cursorSlotsOf(guardedQuery);
+		const privateSlots = cursorSlotsOf(guardedQuery);
+		const cursorSlots = privateSlots?.length ? privateSlots : undefined;
 		const matchInput = matchInputResultFor(guardedQuery);
 		const parameters = parametersForExecution(
 			guardedQuery,
@@ -5083,7 +5095,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const slots = bindResultProjection(projection, fields);
 		if (cursorSlots === undefined) {
 			try {
-				restoreDriverParsedFields(
+				restoreUnconvertedNumericFields(
 					result,
 					slots,
 					matchInput === undefined ? 0 : 2,
@@ -5113,9 +5125,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			rowCount = aligned.rowCount;
 		} else {
 			const cursorParsers =
-				cursorSlots === undefined
-					? undefined
-					: deferredResultParsers.get(result);
+				cursorSlots === undefined ? undefined : cursorResultParsers.get(result);
 			rows = returnsRowsWithoutData(guardedQuery)
 				? []
 				: result.rows.map((row) => {
@@ -5124,7 +5134,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						requireResultRowWidth(row, result.fields.length);
 						if (cursorParsers !== undefined) {
 							try {
-								restoreDriverParsedRow(row, fields, slots, cursorParsers);
+								restoreCursorParsedRow(row, slots, cursorParsers);
 							} catch (error) {
 								markCompletedStatementError(error);
 							}
@@ -5204,7 +5214,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				read: (result: QueryResult<unknown[]>) => {
 					const { fields, rows } = result;
 					const slots = bindResultProjection(projection, fields);
-					restoreDriverParsedFields(result, slots);
+					restoreUnconvertedNumericFields(result, slots);
 					const values = rows.map(
 						(row) => materializeExecutedResultRow(row, slots) as T,
 					);
@@ -8332,22 +8342,22 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						binary?: boolean;
 						types?: { getTypeParser: typeof pg.types.getTypeParser };
 					});
-			const deferredParsers = new Map<number, DeferredFieldParser>();
+			const numericTextParsers = new Map<number, TextFieldParser>();
 			const cursorRead =
 				textResults === 'cursor' || textResults === 'cursor-text';
+			const cursorParsers: DeferredFieldParser[] | undefined = cursorRead
+				? []
+				: undefined;
 			const forceText = textResults === true || textResults === 'cursor-text';
-			// Cursor transport postpones parsing until public and private
-			// positions are known, retaining the chosen parser for public fields.
-			const retainsValue = (oid: number, format: string | undefined) =>
-				cursorRead ||
-				(forceText && format === 'text' && (oid === 20 || oid === 1700));
-			if (forceText && poolOptions !== undefined) {
+			if (textResults === true && poolOptions !== undefined) {
 				const selectedTypes = poolOptions.types ?? pg.types;
 				query.types = {
 					getTypeParser(oid, format) {
-						if (retainsValue(oid, format)) {
-							const parser = selectedTypes.getTypeParser(oid, format);
-							deferredParsers.set(oid, (value) => parser(String(value)));
+						if (format === 'text' && (oid === 20 || oid === 1700)) {
+							numericTextParsers.set(
+								oid,
+								selectedTypes.getTypeParser(oid, 'text'),
+							);
 							return (value: string) => value;
 						}
 						return selectedTypes.getTypeParser(oid, format);
@@ -8358,6 +8368,14 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				if (typeof client.getTypeParser === 'function') {
 					query.types = {
 						getTypeParser(oid, format) {
+							if (
+								textResults === true &&
+								format === 'text' &&
+								(oid === 20 || oid === 1700)
+							) {
+								numericTextParsers.set(oid, client.getTypeParser(oid, 'text'));
+								return (value: string) => value;
+							}
 							const parser = client.getTypeParser(oid, format);
 							// pg normalizes binary input to a Buffer in object mode.
 							// Give the same input to the selected client's parser.
@@ -8365,8 +8383,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								format === 'binary'
 									? (value) => parser(Buffer.from(value) as unknown as string)
 									: (value) => parser(String(value));
-							if (retainsValue(oid, format)) {
-								deferredParsers.set(oid, parse);
+							if (cursorParsers !== undefined) {
+								// pg selects a parser for each position in its row description.
+								cursorParsers.push(parse);
 								return (value: string) => value;
 							}
 							return format === 'binary' ? parse : parser;
@@ -8382,10 +8401,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 								reject(error);
 								return;
 							}
-							if (textResults) {
-								deferredResultParsers.set(
+							if (cursorParsers !== undefined) {
+								cursorResultParsers.set(
 									lastQueryResult(result as MaybeMultipleQueryResults<T>),
-									deferredParsers,
+									cursorParsers,
+								);
+							} else if (textResults === true) {
+								selectedNumericTextParsers.set(
+									lastQueryResult(result as MaybeMultipleQueryResults<T>),
+									numericTextParsers,
 								);
 							}
 							completeQuery(result as MaybeMultipleQueryResults<T>);

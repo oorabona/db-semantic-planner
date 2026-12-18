@@ -41,8 +41,15 @@ import {
 } from './testkit/index.js';
 
 const SCHEMA = 'cursor_pages_e2e';
+const SORT_COLUMN = 'k'.repeat(63);
 const id = { type: 'integer', primaryKey: true } as const;
 const model = schema({
+	aliasKeys: {
+		id,
+		[SORT_COLUMN]: 'integer',
+		score: 'integer',
+		code: { type: 'text', dbType: '"bigserial"' },
+	},
 	authors: { id, label: 'text' },
 	snapshots: { id, payload: 'jsonb' },
 	shadow: { id, label: 'text' },
@@ -79,6 +86,12 @@ beforeAll(async () => {
 		SCHEMA,
 		`
 		CREATE TABLE authors (id integer PRIMARY KEY, label text NOT NULL);
+		CREATE DOMAIN "bigserial" AS text;
+		CREATE TABLE alias_keys (
+			id integer PRIMARY KEY, "${SORT_COLUMN}" integer NOT NULL, score integer NOT NULL,
+			code ${SCHEMA}."bigserial" NOT NULL, flag pg_catalog."char" NOT NULL
+		);
+		INSERT INTO alias_keys VALUES (1, 1, 20, 'alpha', 'a'), (2, 2, 30, 'beta', 'b'), (3, 3, 10, 'gamma', 'c');
 		CREATE TABLE snapshots (id integer PRIMARY KEY, payload jsonb NOT NULL);
 		CREATE TABLE shadow (id integer PRIMARY KEY, label text, __dbsp_cursor_0 integer);
 		INSERT INTO shadow VALUES (1, 'a', 1111), (2, 'b', 2222);
@@ -417,7 +430,9 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 		'preserves public driver parsing (binary=%s) without changing the PostgreSQL bookmark (#1613)',
 		async (binary) => {
 			const connectionString = process.env.DATABASE_URL;
-			const parsed: number[] = [];
+			const parsedIds: number[] = [];
+			const parsedText: [field: number, value: string][] = [];
+			let textFields = 0;
 			const poolOptions: pg.PoolConfig & { binary: boolean } = {
 				...(connectionString !== undefined && { connectionString }),
 				binary,
@@ -427,14 +442,18 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 						const parse = pg.types.getTypeParser(oid, format);
 						if (oid === 23)
 							return (value: string) => {
-								parsed.push(oid);
-								return Number(parse(value)) * (format === 'binary' ? 3 : 2);
+								const id = Number(parse(value));
+								parsedIds.push(id);
+								return id * (format === 'binary' ? 3 : 2);
 							};
-						if (oid === 25)
+						if (oid === 25) {
+							const field = ++textFields;
 							return (value: string) => {
-								parsed.push(oid);
-								return `parsed:${parse(value)}`;
+								const text = String(parse(value));
+								parsedText.push([field, text]);
+								return `${field}:${text}`;
 							};
+						}
 						return parse;
 					},
 				},
@@ -448,44 +467,65 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 				const db = createOrm({ schema: model, adapter }).withSchema(SCHEMA);
 				const read = db
 					.select('posts')
-					.columns(['id', 'title'])
+					.columns(['id', 'title', exprRef('title').as('label')])
 					.where(lte('id', 4))
 					.orderBy('id');
 				expect(await read.all()).toEqual(
 					binary
 						? [
-								{ id: 3, title: 'parsed:a' },
-								{ id: 6, title: 'parsed:b' },
-								{ id: 9, title: null },
-								{ id: 12, title: null },
+								{ id: 3, title: '1:a', label: '2:a' },
+								{ id: 6, title: '1:b', label: '2:b' },
+								{ id: 9, title: null, label: null },
+								{ id: 12, title: null, label: null },
 							]
 						: [
-								{ id: 2, title: 'parsed:a' },
-								{ id: 4, title: 'parsed:b' },
-								{ id: 6, title: null },
-								{ id: 8, title: null },
+								{ id: 2, title: '1:a', label: '2:a' },
+								{ id: 4, title: '1:b', label: '2:b' },
+								{ id: 6, title: null, label: null },
+								{ id: 8, title: null, label: null },
 							],
 				);
 				expect(query).toHaveBeenCalledTimes(1);
-				expect(parsed).toEqual([23, 25, 23, 25, 23, 23]);
-				parsed.length = 0;
+				expect(parsedIds).toEqual([1, 2, 3, 4]);
+				expect(parsedText).toEqual([
+					[1, 'a'],
+					[2, 'a'],
+					[1, 'b'],
+					[2, 'b'],
+				]);
+				parsedIds.length = 0;
+				parsedText.length = 0;
+				textFields = 0;
 				query.mockClear();
 				const first = await read.cursorPaginate({ limit: 1 });
-				expect(first.data).toEqual([{ id: binary ? 3 : 2, title: 'parsed:a' }]);
+				expect(first.data).toEqual([
+					{ id: binary ? 3 : 2, title: '1:a', label: '2:a' },
+				]);
 				expect(first.nextCursor).toBe(token({ id: 1 }));
 				expect(query).toHaveBeenCalledTimes(1);
-				expect(parsed).toEqual([23, 25, 23, 25]);
-				parsed.length = 0;
+				expect(parsedIds.filter((value) => value === 1)).toEqual([1]);
+				expect(parsedText.filter(([, value]) => value === 'a')).toEqual([
+					[1, 'a'],
+					[2, 'a'],
+				]);
+				expect(parsedText.every(([field]) => field <= 2)).toBe(true);
+				parsedIds.length = 0;
+				parsedText.length = 0;
+				textFields = 0;
 				query.mockClear();
 				const second = await read.cursorPaginate({
 					limit: 1,
 					cursor: first.nextCursor,
 				});
 				expect(second.data).toEqual([
-					{ id: binary ? 6 : 4, title: 'parsed:b' },
+					{ id: binary ? 6 : 4, title: '1:b', label: '2:b' },
 				]);
 				expect(query).toHaveBeenCalledTimes(1);
-				expect(parsed).toEqual([23, 25, 23]);
+				expect(parsedIds.filter((value) => value === 2)).toEqual([2]);
+				expect(parsedText).toEqual([
+					[1, 'b'],
+					[2, 'b'],
+				]);
 			} finally {
 				await pool.end();
 			}
@@ -677,6 +717,51 @@ describe('#1131 cursor pagination on PostgreSQL', () => {
 			.orderBy('id')
 			.cursorPaginate({ limit: 2 });
 		expect(same.data).toEqual([{ id: 1 }, { id: 2 }]);
+	});
+
+	it('refuses a sort alias over 63 UTF-8 bytes before submitting the cursor page', async () => {
+		const db = await orm();
+		const read = db
+			.select('aliasKeys')
+			.columns(['id', exprRef('score').as(`${SORT_COLUMN}é`)])
+			.orderBy(exprRef(SORT_COLUMN));
+		expect((await read.all()).map(({ id }) => id)).toEqual([3, 1, 2]);
+		expect(submitted).toHaveLength(1);
+		await expect(read.cursorPaginate({ limit: 1 })).rejects.toThrow(
+			/sort alias.*63 UTF-8 bytes/i,
+		);
+		expect(submitted).toHaveLength(1);
+	});
+
+	it('refuses cursor transport for a quoted user type named like a serial keyword', async () => {
+		const db = await orm();
+		await expect(
+			db.select('aliasKeys').columns(['id']).orderBy('code').cursorPaginate({
+				limit: 1,
+			}),
+		).rejects.toThrow(/No exact cursor transport for 'code'/);
+		expect(submitted).toEqual([]);
+	});
+
+	it('refuses cursor transport for the introspected internal catalog char', async () => {
+		const adapter = createPgAdapter(await getTestPool());
+		const catalog = await adapter.introspect({
+			schema: SCHEMA,
+			include: ['alias_keys'],
+		});
+		const fromCatalog = createOrm({ model: catalog, adapter }).withSchema(
+			SCHEMA,
+		);
+		const read = fromCatalog
+			.select('alias_keys')
+			.columns(['id'])
+			.orderBy('flag');
+		expect(await read.all()).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
+		const beforePagination = submitted.length;
+		await expect(read.cursorPaginate({ limit: 1 })).rejects.toThrow(
+			/No exact cursor transport for 'flag'/,
+		);
+		expect(submitted).toHaveLength(beforePagination);
 	});
 
 	it('never submits the page for a missing cursor key or unsupported order', async () => {
