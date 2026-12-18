@@ -25,7 +25,7 @@ export type CursorRead = {
 const cursorReadCapability = Symbol('cursorReadCapability');
 const cursorReadRequest = Symbol('cursorReadRequest');
 const cursorReadSlots = Symbol('cursorReadSlots');
-const privateCursorCells = Symbol('privateCursorCells');
+const privateCursorCells = new WeakMap<object, readonly unknown[]>();
 
 export function enableCursorReads(adapter: object): void {
 	Object.defineProperty(adapter, cursorReadCapability, { value: true });
@@ -73,13 +73,14 @@ export function recordCursorCells(
 	row: object,
 	cells: readonly unknown[],
 ): void {
-	issueValue(row, privateCursorCells, cells);
+	privateCursorCells.set(row, cells);
 }
 
-export function cursorCellsOf(row: unknown): readonly unknown[] | undefined {
-	return issuedValueMark(row, privateCursorCells) as
-		| readonly unknown[]
-		| undefined;
+export function takeCursorCells(row: unknown): readonly unknown[] | undefined {
+	if (typeof row !== 'object' || row === null) return undefined;
+	const cells = privateCursorCells.get(row);
+	privateCursorCells.delete(row);
+	return cells;
 }
 
 export { convertDeclaredNumericReadValue } from './decimal-js-read.js';

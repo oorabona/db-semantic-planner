@@ -88,9 +88,12 @@ import {
 } from './column-array-null-guard.js';
 import { compileCondition } from './condition-compiler.js';
 import {
-	canonicalDbTypeParts,
-	pgBuiltInTypeFamily,
+	catalogTypeFromDeclaration,
+	normalizeIdentifierForComparison,
 	renderColumnDbType,
+	serialTransportType,
+	splitDbType,
+	splitQualifiedIdentifier,
 } from './db-type.js';
 import type { DeclaredNameResolver } from './declared-name-resolver.js';
 import { declaredColumnName } from './declared-name-resolver.js';
@@ -516,6 +519,7 @@ function nestedIncludeSlots(
 type CursorOrder = {
 	slot: CursorReadSlot;
 	column: Node;
+	sortColumn: Node;
 	transport: Node;
 	asc: boolean;
 	nullsFirst: boolean;
@@ -537,18 +541,6 @@ function sameColumn(left: Node | undefined, right: Node): boolean {
 	return a.length === 2 && b.length === 2 && a[0] === b[0] && a[1] === b[1];
 }
 
-function selectsCursorColumn(
-	projection: Node | undefined,
-	column: Node,
-): boolean {
-	if (sameColumn(projection, column)) return true;
-	const selection = columnAddress(projection);
-	return (
-		selection.at(-1) === '*' &&
-		(selection.length === 1 || selection[0] === columnAddress(column)[0])
-	);
-}
-
 function cursorTransport(
 	column: Node,
 	declaration: ColumnIR,
@@ -562,23 +554,38 @@ function cursorTransport(
 	const physical = renderColumnDbType(declaration, undefined, {
 		qualifyTargetPublic: true,
 	});
-	const { base, isArray } = canonicalDbTypeParts(physical);
+	const { base, isArray } = splitDbType(
+		serialTransportType(physical) ?? physical,
+	);
 	if (isArray) return undefined;
-	switch (pgBuiltInTypeFamily(physical) ?? base) {
-		case 'boolean':
+	const qualified = splitQualifiedIdentifier(base);
+	if (
+		qualified !== null &&
+		normalizeIdentifierForComparison(qualified.schema) !== 'pg_catalog'
+	) {
+		return undefined;
+	}
+	const catalogName =
+		qualified !== null
+			? normalizeIdentifierForComparison(qualified.name)
+			: base.startsWith('"')
+				? normalizeIdentifierForComparison(base)
+				: catalogTypeFromDeclaration(physical);
+	switch (catalogName) {
+		case 'bool':
 			return {
 				node: typeCast(column, 'text'),
 				encoding: 'boolean',
 				keepsDistinctness: true,
 			};
-		case 'integer':
-		case 'smallint':
+		case 'int4':
+		case 'int2':
 			return {
 				node: typeCast(column, 'text'),
 				encoding: 'integer',
 				keepsDistinctness: true,
 			};
-		case 'char':
+		case 'bpchar':
 		case 'text':
 		case 'varchar':
 			return { node: column, encoding: 'scalar', keepsDistinctness: true };
@@ -588,7 +595,7 @@ function cursorTransport(
 				encoding: 'scalar',
 				keepsDistinctness: true,
 			};
-		case 'bigint':
+		case 'int8':
 			return {
 				node: typeCast(column, 'text'),
 				encoding: 'bigint',
@@ -611,8 +618,8 @@ function cursorTransport(
 				),
 				encoding: 'scalar',
 			};
-		case 'real':
-		case 'double precision':
+		case 'float4':
+		case 'float8':
 			// Floating-point text output can lose bits when extra_float_digits is
 			// nonpositive. Widening a real to double precision is exact.
 			return {
@@ -3480,6 +3487,60 @@ export class PlanCompiler {
 		});
 	}
 
+	/** Resolve a bare emitted column against the declared ranges of this SELECT. */
+	private unqualifiedCursorSource(
+		name: string,
+		plan: SimplifiedPlanReport,
+	): Node | undefined {
+		if (this.rawJoins.length > 0) return undefined;
+		const ranges = this.createHandlerContext(plan).queryRanges ?? [];
+		const bound = new Set(ranges.map(({ qualifier }) => qualifier));
+		if (
+			[...this.emittedRangeQualifiers].some(
+				(alias) => !bound.has(queryLocal(alias)),
+			)
+		)
+			return undefined;
+		let source: Node | undefined;
+		for (const binding of ranges) {
+			if (
+				binding.openOutputs ||
+				binding.hasUnnamed ||
+				binding.ambiguousOutputs?.has(name)
+			) {
+				return undefined;
+			}
+			const table = binding.logicalTable;
+			if (
+				binding.outputs === undefined &&
+				(table === undefined || !this.model?.getTable(table))
+			)
+				return undefined;
+			const column = queryLocal(name);
+			const matches =
+				binding.outputs?.has(column) ??
+				(table !== undefined &&
+					this.declaredNames?.logicalColumn(table, name) !== undefined);
+			if (!matches) continue;
+			if (source !== undefined) return undefined;
+			source = sqlColumnRef(column, binding.qualifier);
+		}
+		return source;
+	}
+
+	private matchesCursorColumn(
+		projection: Node | undefined,
+		column: Node,
+		plan: SimplifiedPlanReport,
+	): boolean {
+		if (sameColumn(projection, column)) return true;
+		const selection = columnAddress(projection);
+		return (
+			selection.length === 1 &&
+			sameColumn(this.unqualifiedCursorSource(selection[0]!, plan), column)
+		);
+	}
+
 	private compileCursorOrder(
 		decision: PlanDecision,
 		plan: SimplifiedPlanReport,
@@ -3505,12 +3566,20 @@ export class PlanCompiler {
 			| undefined;
 		const actualOrder = sort?.SortBy?.node;
 		const actualAddress = columnAddress(actualOrder);
+		const bareSource =
+			actualAddress.length === 1
+				? this.unqualifiedCursorSource(actualAddress[0]!, plan)
+				: undefined;
 		// A direct expression uses the reference already resolved by the
 		// expression compiler, including the emitted alias of a joined table.
+		const expressionSource =
+			expression === undefined
+				? undefined
+				: (bareSource ??
+					(actualAddress.length === 2 ? actualOrder : undefined));
 		const column =
-			expression !== undefined && actualAddress.length === 2 && actualOrder
-				? actualOrder
-				: this.compileRelationAwareColumnRef(field, plan.rootTable);
+			expressionSource ??
+			this.compileRelationAwareColumnRef(field, plan.rootTable);
 		const [range, columnName] = columnAddress(column);
 		const root =
 			plan.rootAlias ?? identifierText(this.tableIdentifier(plan.rootTable));
@@ -3522,6 +3591,7 @@ export class PlanCompiler {
 			return invalidKey(`Cannot resolve ordered source '${field}'`);
 		}
 
+		let sortColumn = column;
 		if (!sameColumn(actualOrder, column)) {
 			const [label] = actualAddress;
 			const projections = targets.map(
@@ -3532,33 +3602,29 @@ export class PlanCompiler {
 				(target) =>
 					(target?.name ?? columnAddress(target?.val).at(-1)) === label,
 			);
-			const oneRange =
-				range === root &&
-				this.emittedRangeQualifiers.size === 0 &&
-				this.pendingJoins.length === 0 &&
-				this.rawJoins.length === 0;
-			const matches = (node: Node | undefined) => {
-				const source = columnAddress(node);
-				return (
-					sameColumn(node, column) ||
-					(oneRange && source.length === 1 && source[0] === columnName)
-				);
-			};
 			const noUnknownLabels = projections.every(
 				(target) =>
 					target?.name !== undefined || columnAddress(target?.val).length > 0,
 			);
 			const sourceOrder =
 				aliases.length === 1
-					? matches(aliases[0]?.val)
+					? this.matchesCursorColumn(aliases[0]?.val, column, plan)
 					: aliases.length === 0 &&
-						oneRange &&
-						label === columnName &&
+						sameColumn(bareSource, column) &&
 						noUnknownLabels;
 			if (actualAddress.length !== 1 || !sourceOrder) {
 				return invalidKey(
 					`ORDER BY '${field}' does not sort the requested source column`,
 				);
+			}
+			if (aliases.length === 0 && this.emittedRangeQualifiers.size > 0) {
+				if (label?.startsWith('__dbsp_cursor_'))
+					return invalidKey(
+						`ORDER BY '${field}' overlaps the cursor projection`,
+					);
+				// Keep the bare reference so PostgreSQL still reports ambiguity
+				// if the physical schema adds a homonym in a joined range.
+				sortColumn = actualOrder!;
 			}
 		}
 
@@ -3582,6 +3648,7 @@ export class PlanCompiler {
 		return {
 			slot: { key: field, output, encoding: transport.encoding },
 			column,
+			sortColumn,
 			transport: transport.node,
 			keepsDistinctness: transport.keepsDistinctness === true,
 			asc: backward ? !forwardAsc : forwardAsc,
@@ -3642,12 +3709,15 @@ export class PlanCompiler {
 				keys.some(
 					({ column, keepsDistinctness }) =>
 						!keepsDistinctness ||
-						!targets.some((target) =>
-							selectsCursorColumn(
-								(target as { ResTarget?: { val?: Node } }).ResTarget?.val,
-								column,
-							),
-						),
+						!targets.some((target) => {
+							const projection = (target as { ResTarget?: { val?: Node } })
+								.ResTarget?.val;
+							const address = columnAddress(projection);
+							return address.at(-1) === '*'
+								? address.length === 1 ||
+										address[0] === columnAddress(column)[0]
+								: this.matchesCursorColumn(projection, column, plan);
+						}),
 				))
 		) {
 			throw new InvalidOperationError(
@@ -3661,8 +3731,8 @@ export class PlanCompiler {
 			targets.push(sqlResTarget(key.transport, queryLocal(key.slot.output)));
 		this.cursorSlots = keys.map(({ slot }) => slot);
 		return {
-			order: keys.map(({ column, asc, nullsFirst }) =>
-				sortBy(column, asc ? 'ASC' : 'DESC', nullsFirst ? 'FIRST' : 'LAST'),
+			order: keys.map(({ sortColumn, asc, nullsFirst }) =>
+				sortBy(sortColumn, asc ? 'ASC' : 'DESC', nullsFirst ? 'FIRST' : 'LAST'),
 			),
 			seek:
 				read.boundary === null

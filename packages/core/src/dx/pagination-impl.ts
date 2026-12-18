@@ -11,8 +11,8 @@
 import {
 	type CursorCell,
 	type CursorReadSlot,
-	cursorCellsOf,
 	supportsCursorReads,
+	takeCursorCells,
 } from '@dbsp/types/internal';
 import {
 	isParamIntent,
@@ -268,17 +268,25 @@ function privateCursorPage<TResult>(
 			backward,
 			capture: (rows, slots) => {
 				hasMore = rows.length > limit;
+				for (let index = limit; index < rows.length; index++)
+					takeCursorCells(rows[index]);
 				rows.length = Math.min(rows.length, limit);
 				if (backward) rows.reverse();
 				for (const [index, result] of rows.entries()) {
-					const cells = cursorCellsOf(result);
-					const record: Record<string, CursorCell> = Object.create(null);
-					for (const [position, slot] of slots.entries())
-						record[slot.key] = readCursorCell(slot, cells?.[position]);
-					if (index === 0 && (backward || boundary !== null))
-						prevCursor = encodeCursor(record);
-					if (index === rows.length - 1 && hasMore)
-						nextCursor = encodeCursor(record);
+					const cells = takeCursorCells(result);
+					const previous = index === 0 && (backward || boundary !== null);
+					const next = index === rows.length - 1 && hasMore;
+					const record: Record<string, CursorCell> | undefined =
+						previous || next ? Object.create(null) : undefined;
+					for (const [position, slot] of slots.entries()) {
+						const value = readCursorCell(slot, cells?.[position]);
+						if (record !== undefined) record[slot.key] = value;
+					}
+					if (record !== undefined) {
+						const cursor = encodeCursor(record);
+						if (previous) prevCursor = cursor;
+						if (next) nextCursor = cursor;
+					}
 				}
 			},
 		})

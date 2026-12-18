@@ -258,18 +258,27 @@ function restoreDriverParsedFields(
 	const parsers = deferredResultParsers.get(result);
 	if (parsers === undefined) return;
 	for (const row of result.rows) {
-		for (const [index, slot] of slots.entries()) {
-			if (slot.conversion !== undefined) continue;
-			const fieldIndex = index + offset;
-			const oid = result.fields[fieldIndex]!.dataTypeID;
-			const parser = parsers.get(oid);
-			const value = row[fieldIndex];
-			if (
-				(typeof value === 'string' || Buffer.isBuffer(value)) &&
-				parser !== undefined
-			)
-				row[fieldIndex] = parser(value);
-		}
+		restoreDriverParsedRow(row, result.fields, slots, parsers, offset);
+	}
+}
+
+function restoreDriverParsedRow(
+	row: unknown[],
+	fields: QueryResult['fields'],
+	slots: readonly BoundResultSlot[],
+	parsers: ReadonlyMap<number, DeferredFieldParser>,
+	offset = 0,
+): void {
+	for (const [index, slot] of slots.entries()) {
+		if (slot.conversion !== undefined) continue;
+		const fieldIndex = index + offset;
+		const parser = parsers.get(fields[fieldIndex]!.dataTypeID);
+		const value = row[fieldIndex];
+		if (
+			(typeof value === 'string' || Buffer.isBuffer(value)) &&
+			parser !== undefined
+		)
+			row[fieldIndex] = parser(value);
 	}
 }
 
@@ -5072,14 +5081,16 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					: result.fields.slice(0, cursorStart)
 				: result.fields.slice(2);
 		const slots = bindResultProjection(projection, fields);
-		try {
-			restoreDriverParsedFields(
-				result,
-				slots,
-				matchInput === undefined ? 0 : 2,
-			);
-		} catch (error) {
-			markCompletedStatementError(error);
+		if (cursorSlots === undefined) {
+			try {
+				restoreDriverParsedFields(
+					result,
+					slots,
+					matchInput === undefined ? 0 : 2,
+				);
+			} catch (error) {
+				markCompletedStatementError(error);
+			}
 		}
 		// A checked batch update without RETURNING selects an empty list, one
 		// row per updated row: those rows carry no data, only the count.
@@ -5101,12 +5112,23 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			);
 			rowCount = aligned.rowCount;
 		} else {
+			const cursorParsers =
+				cursorSlots === undefined
+					? undefined
+					: deferredResultParsers.get(result);
 			rows = returnsRowsWithoutData(guardedQuery)
 				? []
 				: result.rows.map((row) => {
 						if (cursorSlots === undefined)
 							return materializeExecutedResultRow(row, slots);
 						requireResultRowWidth(row, result.fields.length);
+						if (cursorParsers !== undefined) {
+							try {
+								restoreDriverParsedRow(row, fields, slots, cursorParsers);
+							} catch (error) {
+								markCompletedStatementError(error);
+							}
+						}
 						const data = materializeExecutedResultRow(
 							row.slice(0, cursorStart),
 							slots,
