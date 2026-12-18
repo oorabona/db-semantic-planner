@@ -585,7 +585,7 @@ const hooks = createHookManager()
 // afterQuery hooks fire in reverse: hookC → hookB → hookA
 ```
 
-If a hook returns `undefined`, the previous context or results are forwarded, including `beforeMutation` edits to `data`. After an accepted return on a read with `ctx.fixed`, the next hook receives the read's original context with the returned `correlationId`. Each ORM uses a frozen copy of the manager's hooks. Registering a hook on the unfrozen manager after `createOrm()` creates a new manager. Adding a hook to a manager frozen with `.freeze()` throws this error.
+If a hook returns `undefined`, the previous context or results are forwarded, including `beforeMutation` edits to `data`. After an accepted return on a read with `ctx.fixed`, the next `beforeQuery` hook receives the read's original context with the returned `correlationId`. Each ORM uses a frozen copy of the manager's hooks. Registering a hook on the unfrozen manager after `createOrm()` creates a new manager. Adding a hook to a manager frozen with `.freeze()` throws this error.
 `HookManager is frozen — hooks cannot be added after ORM creation.`
 
 ## Authored intent and execution authority
