@@ -996,25 +996,25 @@ function buildUnnestCte(
 			);
 		const json = isCatalogJsonTypeName(pgBaseType);
 		const assignment = assignments?.get(col);
-		if (!json && colArray.some(Array.isArray))
+		const observed =
+			assignment === undefined
+				? colArray
+				: Array.from(
+						{ length: colArray.length },
+						(_, index) => colArray[index],
+					);
+		if (!json && observed.some(Array.isArray))
 			throw new Error(
 				`${operation}: column '${col}' has an array cell. Use a JSON declaration for JSON cells or a typed SQL source for native array cells.`,
 			);
-		const values =
-			json || assignment !== undefined
-				? Array.from({ length: colArray.length }, (_, index) => {
-						const cell = colArray[index];
-						if (assignment !== undefined)
-							validateJsonCollection(
-								cell,
-								assignment.column,
-								assignment.operation,
-							);
-						return json && Array.isArray(cell)
-							? serialiseJsonArray(cell, col, 'fromUnnest')
-							: cell;
-					})
-				: colArray;
+		const values = json
+			? Array.from({ length: observed.length }, (_, index) => {
+					const cell = observed[index];
+					return Array.isArray(cell)
+						? serialiseJsonArray(cell, col, 'fromUnnest')
+						: cell;
+				})
+			: observed;
 		state.parameters.push(values);
 		state.paramIndex++;
 		nativeArrays.push(values);
@@ -1031,6 +1031,14 @@ function buildUnnestCte(
 		};
 	});
 
+	if (assignments !== undefined) {
+		for (const [index, column] of columns.entries()) {
+			const assignment = assignments.get(column);
+			if (assignment === undefined) continue;
+			for (const cell of nativeArrays[index]!)
+				validateJsonCollection(cell, assignment.column, assignment.operation);
+		}
+	}
 	let ordinal = 'ordinality';
 	for (let suffix = 1; Object.hasOwn(cte.columns, ordinal); suffix++)
 		ordinal = `dbsp_ordinal_${suffix}`;

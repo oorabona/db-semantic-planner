@@ -64,13 +64,18 @@ export function jsonArrayDisposition(column: ColumnIR): JsonArrayDisposition {
 	const declared = column.originalDbType?.trim() ?? '';
 	const structural = column.originalDbTypeSchema || undefined;
 	if (declared === '') return logicalJson ? 'serialise' : 'keep';
-	if (splitDbType(declared).isArray) return 'keep';
-	const identity = typeIdentity(declared);
+	const parts = splitDbType(declared);
+	if (parts.isArray) return 'keep';
+	const identity = typeIdentity(parts.base);
 	const schema = structural ?? identity.schema;
-	if (schema === 'pg_catalog' && hasCatalogArrayTypeName(identity.name))
-		return 'keep';
 	if (logicalJson && isCatalogSchema(schema) && isCatalogJsonTypeName(declared))
 		return 'serialise';
+	if (
+		schema === 'pg_catalog' &&
+		(hasCatalogArrayTypeName(identity.name) ||
+			hasCatalogArrayTypeName(`_${identity.name}`))
+	)
+		return 'keep';
 	return 'describe';
 }
 

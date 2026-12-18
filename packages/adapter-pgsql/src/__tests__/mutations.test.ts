@@ -2647,7 +2647,7 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 				isAmbiguous: () => ({ ambiguous: false }),
 			} as unknown as ModelIR;
 		};
-		const insertParams = (column: Column, value: unknown = [1, 2]) => {
+		const insertDump = (column: Column, value: unknown = [1, 2]) => {
 			const model = modelWith(column);
 			return createOrm({
 				model,
@@ -2655,10 +2655,12 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 			})
 				.insert('d' as never)
 				.values({ k: 1, v: value } as never)
-				.dump().parameters;
+				.dump();
 		};
+		const insertParams = (column: Column, value?: unknown) =>
+			insertDump(column, value).parameters;
 
-		it('serialises by the json column predicate', () => {
+		it('serialises catalog JSON arrays offline and defers custom types', () => {
 			const serialised: Column[] = [
 				{ type: 'json' },
 				{ type: 'jsonb', originalDbType: 'JSONB' },
@@ -2696,43 +2698,35 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 					1,
 					[1, 2],
 				]);
-			const refused: [Column, string][] = [
-				[{ type: 'jsonb', originalDbType: 'app_doc' }, 'app_doc'],
-				[
-					{
-						type: 'jsonb',
-						originalDbType: 'text',
-						originalDbTypeSchema: 'app',
-					},
-					'app.text',
-				],
-				[
-					{
-						type: 'jsonb',
-						originalDbType: 'jsonb',
-						originalDbTypeSchema: 'app',
-					},
-					'app.jsonb',
-				],
-				[{ type: 'jsonb', originalDbType: 'app.jsonb' }, 'app.jsonb'],
-				[{ type: 'jsonb', originalDbType: '"JsonB"' }, '"JsonB"'],
-				[{ type: 'json', originalDbType: 'text' }, 'text'],
-				[
-					{
-						type: 'jsonb',
-						originalDbType: 'jsonb',
-						originalDbTypeSchema: ' pg_catalog ',
-					},
-					' pg_catalog .jsonb',
-				],
+			const candidates: Column[] = [
+				{ type: 'jsonb', originalDbType: 'app_doc' },
+				{
+					type: 'jsonb',
+					originalDbType: 'text',
+					originalDbTypeSchema: 'app',
+				},
+				{
+					type: 'jsonb',
+					originalDbType: 'jsonb',
+					originalDbTypeSchema: 'app',
+				},
+				{ type: 'jsonb', originalDbType: 'app.jsonb' },
+				{ type: 'jsonb', originalDbType: '"JsonB"' },
+				{ type: 'json', originalDbType: 'text' },
+				{
+					type: 'jsonb',
+					originalDbType: 'jsonb',
+					originalDbTypeSchema: ' pg_catalog ',
+				},
 			];
-			for (const [column, declared] of refused)
-				expect(() => insertParams(column), JSON.stringify(column)).toThrow(
-					`Invalid insert: column 'v': a JavaScript array is bound as JSON only in a column of type json or jsonb, and this column's declared type is '${declared}'; pass JSON text`,
-				);
+			for (const column of candidates)
+				expect(insertDump(column), JSON.stringify(column)).toMatchObject({
+					sql: 'INSERT INTO d (k, v) VALUES ($1, $2)\n/* The adapter resolves domain array bind types when executing this compiled mutation. */',
+					parameters: [1, [1, 2]],
+				});
 		});
 
-		it('checks scalar objects only for logical JSON columns with a catalog JSON type', () => {
+		it('checks collection assignments to catalog JSON and declared logical JSON domains', () => {
 			const collection = new Set([1, 2]);
 			expect(() =>
 				insertParams(
@@ -2750,7 +2744,7 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 					collection,
 				),
 			).toThrow("column 'v' requires JSON data");
-			expect(
+			expect(() =>
 				insertParams(
 					{
 						type: 'jsonb',
@@ -2759,13 +2753,13 @@ describe('JavaScript arrays in json columns (#1135)', () => {
 					},
 					collection,
 				),
-			).toEqual([1, collection]);
-			expect(
+			).toThrow("column 'v' requires JSON data");
+			expect(() =>
 				insertParams(
 					{ type: 'jsonb', originalDbType: 'app.document' },
 					collection,
 				),
-			).toEqual([1, collection]);
+			).toThrow("column 'v' requires JSON data");
 			expect(
 				insertParams({ type: 'text', originalDbType: 'jsonb' }, collection),
 			).toEqual([1, collection]);

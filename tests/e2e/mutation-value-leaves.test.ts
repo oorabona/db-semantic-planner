@@ -326,8 +326,30 @@ describe('domain assignment inputs', () => {
 						}),
 					),
 				).rejects.toMatchObject(error);
+				const withoutReordering = [{ ordinary: true }, { neighbor: true }];
+				Object.defineProperty(withoutReordering, Symbol.iterator, {
+					value: function* () {
+						yield withoutReordering[1];
+						yield withoutReordering[0];
+					},
+				});
+				const withColumn = (docs: unknown[]) =>
+					adapter.execute(
+						rebuildCompiledQuery(compiled, {
+							sql: compiled.sql,
+							parameters: [[1, 2], docs],
+						}),
+					);
+				await expect(
+					withColumn([['{"first":true}'], { neighbor: true }]),
+				).rejects.toMatchObject({
+					name: 'InvalidOperationError',
+					message: expect.stringContaining(
+						'pass explicit JSON text for an array cell',
+					),
+				});
 				expect(parse).not.toHaveBeenCalled();
-				await adapter.execute(compiled);
+				await withColumn(withoutReordering);
 				expect(
 					(
 						await client.query(
@@ -413,16 +435,59 @@ describe('domain assignment inputs', () => {
 		});
 	});
 
+	it('keeps JSON array object state and calls serializers in bind order', async () => {
+		await p08Transaction(async (client) => {
+			const { db } = await p10Documents(client);
+			const calls: string[] = [];
+			const date = Object.assign(new Date('2024-01-02T03:04:05Z'), {
+				toJSON(key: string) {
+					calls.push(`date ${key}`);
+					return `custom ${key}`;
+				},
+			});
+			const view = Object.assign(new Uint8Array([1, 2]), { extra: 'extra' });
+			const state = new WeakMap<object, string>();
+			const object = {
+				toJSON(key: string) {
+					calls.push(`object ${key}`);
+					return state.get(this);
+				},
+			};
+			state.set(object, 'original');
+			await db
+				.update('documents')
+				.where(eq('id', 10))
+				.set({
+					doc: param([date, view] as never),
+					nested: param([object] as never),
+				})
+				.execute();
+			expect(calls).toStrictEqual(['date 0', 'object 0']);
+			expect(
+				(await client.query('SELECT doc, nested FROM p10_docs.documents')).rows,
+			).toStrictEqual([
+				{
+					doc: ['custom 0', { 0: 1, 1: 2, extra: 'extra' }],
+					nested: ['original'],
+				},
+			]);
+		});
+	});
+
 	it('uses candidate OIDs in one implicit transaction and leaves ordinary binds alone', async () => {
 		const client = await (await getTestPool()).connect();
 		try {
 			const { db, adapter, model } = await p10Documents(client);
+			await client.query(`ALTER TABLE p10_docs.documents
+				ADD COLUMN execution_pid int DEFAULT pg_catalog.pg_backend_pid(),
+				ADD COLUMN execution_tx bigint DEFAULT pg_catalog.txid_current()`);
 			const { rows } = await client.query<{ oid: string }>(
 				"SELECT 'p10_docs._payload'::pg_catalog.regtype::pg_catalog.oid::pg_catalog.text AS oid",
 			);
 			const oid = rows[0]!.oid;
 			const connection = (client as PoolClient & { connection: Connection })
 				.connection;
+			const sendParse = connection.parse.bind(connection);
 			const bind = vi.spyOn(connection, 'bind');
 			const parse = vi.spyOn(connection, 'parse');
 			const describe = vi.spyOn(connection, 'describe');
@@ -442,6 +507,22 @@ describe('domain assignment inputs', () => {
 				).toStrictEqual([['["ordinary"]', 10]]);
 				for (const spy of [bind, parse, describe, execute, sync])
 					spy.mockClear();
+				parse.mockImplementation((message, flush) => {
+					const lookup = parse.mock.calls.length === 2;
+					sendParse(
+						lookup
+							? {
+									...message,
+									text: `SELECT (${message.text}), pg_catalog.pg_backend_pid(), pg_catalog.txid_current()`,
+								}
+							: message,
+						flush,
+					);
+				});
+				let discovery: (string | null)[] | undefined;
+				connection.once('dataRow', (row: { fields: (string | null)[] }) => {
+					discovery = row.fields;
+				});
 				const intent = {
 					type: 'insert' as const,
 					table: 'documents',
@@ -472,6 +553,13 @@ describe('domain assignment inputs', () => {
 				expect(execute.mock.invocationCallOrder[1]).toBeLessThan(
 					sync.mock.invocationCallOrder[0]!,
 				);
+				const observed = await client.query(
+					'SELECT DISTINCT execution_pid::text AS pid, execution_tx::text AS tx FROM p10_docs.documents WHERE id IN (1, 2)',
+				);
+				expect(discovery).toHaveLength(3);
+				expect(observed.rows).toStrictEqual([
+					{ pid: discovery?.[1], tx: discovery?.[2] },
+				]);
 				expect(
 					(
 						await client.query(
@@ -526,9 +614,27 @@ describe('domain assignment inputs', () => {
 					name: 'InvalidOperationError',
 					message: expect.stringContaining('ignore toPostgres'),
 				});
+				let reads = 0;
+				const installs = [0];
+				Object.defineProperty(installs, 0, {
+					get() {
+						++reads;
+						Object.assign(installs, { toPostgres: ignored });
+						return 0;
+					},
+				});
+				await expect(withDoc(installs)).rejects.toMatchObject({
+					name: 'InvalidOperationError',
+					message: expect.stringContaining('ignore toPostgres'),
+				});
+				expect(reads).toBe(1);
 				expect(ignored).not.toHaveBeenCalled();
 				expect(parse).not.toHaveBeenCalled();
-				await withDoc([1]);
+				const setter = vi.fn();
+				await withDoc(
+					Object.defineProperty([1], 'toPostgres', { set: setter }),
+				);
+				expect(setter).not.toHaveBeenCalled();
 				expect(
 					describe.mock.calls.map(([message]) => message.type),
 				).toStrictEqual(['S', 'P', 'P']);
@@ -620,6 +726,53 @@ describe('domain assignment inputs', () => {
 				(await client.query('SELECT value::text FROM p10_shadow_text.target'))
 					.rows,
 			).toStrictEqual([{ value: '{}' }]);
+		});
+	});
+
+	it('keeps catalog scalar bindings ordinary and detaches published binary cells', async () => {
+		await p08Transaction(async (client) => {
+			await client.query(`CREATE SCHEMA p10_native;
+				CREATE DOMAIN p10_native.payload AS pg_catalog.bytea[];
+				CREATE TABLE p10_native.target(data p10_native.payload, label pg_catalog.text)`);
+			const adapter = createPgAdapter(client, {
+				borrowedClient: true,
+				schemaName: 'p10_native',
+			});
+			const { model } = schema({
+				target: {
+					data: { type: 'text', dbType: 'p10_native.payload' },
+					label: { type: 'text', dbType: 'pg_catalog.text' },
+				},
+			});
+			const connection = (client as PoolClient & { connection: Connection })
+				.connection;
+			const describe = vi.spyOn(connection, 'describe');
+			try {
+				const compiled = adapter.compileInsert(
+					{ type: 'insert', table: 'target', values: [{ label: [1] }] },
+					{ model },
+				);
+				await adapter.execute(compiled);
+				expect(
+					describe.mock.calls.map(([message]) => message.type),
+				).toStrictEqual(['P']);
+				const bytes = Buffer.from([1]);
+				const array = adapter.compileUpdate(
+					{ type: 'update', table: 'target', set: { data: [bytes] } },
+					{ model },
+				);
+				(array.parameters[0] as Buffer[])[0]![0] = 2;
+				await adapter.execute(array);
+				expect(
+					(
+						await client.query(
+							"SELECT label, pg_catalog.encode(data[1], 'hex') AS cell FROM p10_native.target",
+						)
+					).rows,
+				).toStrictEqual([{ label: '{"1"}', cell: '01' }]);
+			} finally {
+				describe.mockRestore();
+			}
 		});
 	});
 

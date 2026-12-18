@@ -1,3 +1,4 @@
+import { InvalidOperationError } from '@dbsp/core';
 import type { FuncCall, Node, ParamRef } from '@pgsql/types';
 import {
 	guardDescribedArrayArgument,
@@ -215,9 +216,18 @@ export function captureArrayInputSites(
 			const input = site.assignment;
 			if (input.transposed) {
 				if (replacement && Array.isArray(value)) {
-					const captured = Array.from(value);
-					for (const cell of captured)
+					const captured = Array.from(
+						{ length: value.length },
+						(_, index) => value[index],
+					);
+					for (const cell of captured) {
+						if (Array.isArray(cell))
+							throw new InvalidOperationError(
+								input.operation,
+								`column '${input.column}': pass explicit JSON text for an array cell in a column-array bind`,
+							);
 						validateJsonCollection(cell, input.column, input.operation);
+					}
 					copy[parameter - 1] = captured;
 				}
 			} else if (Array.isArray(value)) {
@@ -319,7 +329,7 @@ export function applyArrayInputCheck(
 	values: unknown[],
 ): { sql: string; values: unknown[] } {
 	let result = sql;
-	let replacement: unknown[] | undefined;
+	const jsonAssignments = new Map<number, AssignmentInput>();
 	for (let index = check.sites.length - 1; index >= 0; index--) {
 		const site = check.sites[index]!;
 		const { start, end, parameter } = site;
@@ -329,16 +339,10 @@ export function applyArrayInputCheck(
 			throw new Error('Missing PostgreSQL type for an array input argument.');
 		let guard: string | undefined;
 		if ('assignment' in site) {
-			const { column, operation } = site.assignment;
+			const { column } = site.assignment;
 			const array = values[parameter - 1] as unknown[];
 			if (resolved.base === 'json') {
-				replacement ??= [...values];
-				if (replacement[parameter - 1] === array)
-					replacement[parameter - 1] = serialiseJsonArray(
-						array,
-						column,
-						operation,
-					);
+				jsonAssignments.set(parameter, site.assignment);
 			} else if (resolved.base === 'array') {
 				const mask = nullPositions(array);
 				if (mask !== undefined)
@@ -350,5 +354,17 @@ export function applyArrayInputCheck(
 		if (guard !== undefined)
 			result = result.slice(0, start) + guard + result.slice(end);
 	}
-	return { sql: result, values: replacement ?? values };
+	if (jsonAssignments.size === 0) return { sql: result, values };
+	// SQL offsets are replaced from right to left. Encode values in bind order.
+	const replacement = values.map((value, index) => {
+		const assignment = jsonAssignments.get(index + 1);
+		return assignment === undefined
+			? value
+			: serialiseJsonArray(
+					value as unknown[],
+					assignment.column,
+					assignment.operation,
+				);
+	});
+	return { sql: result, values: replacement };
 }
