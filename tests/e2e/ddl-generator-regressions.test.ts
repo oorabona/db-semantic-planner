@@ -102,7 +102,10 @@ describe('#484 generated DROP guards', () => {
 		const pool = await getTestPool();
 		await pool.query(`CREATE TYPE ${namespace}.shade AS ENUM ('red')`);
 		const sql = generatePhysicalMigrationSQL(await compare());
-		expect(sql).toHaveLength(1);
+		expect([
+			[`DROP TYPE ${namespace}."shade" CASCADE;`],
+			[`DROP TYPE IF EXISTS ${namespace}."shade" CASCADE;`],
+		]).toContainEqual(sql);
 		await pool.query(sql[0]!);
 		const { rows } = await pool.query('SELECT to_regtype($1) AS type', [
 			`${target}.shade`,
@@ -132,7 +135,14 @@ describe('#484 generated DROP guards', () => {
 		const sql = generatePhysicalMigrationSQL(
 			await compare([table('identity_only')]),
 		);
-		expect(sql).toHaveLength(1);
+		expect([
+			[
+				`ALTER TABLE ${namespace}."identity_only" ALTER COLUMN "id" DROP IDENTITY;`,
+			],
+			[
+				`ALTER TABLE ${namespace}."identity_only" ALTER COLUMN "id" DROP IDENTITY IF EXISTS;`,
+			],
+		]).toContainEqual(sql);
 		await pool.query(sql[0]!);
 		const { rows } = await pool.query(
 			`SELECT attidentity FROM pg_catalog.pg_attribute
@@ -269,6 +279,13 @@ describe('#484 generated DROP guards', () => {
 			`ALTER TABLE ${namespace}."inherited_child" DROP CONSTRAINT IF EXISTS "inherited_positive";`,
 		]);
 		await executeDdl([sql[0]!]);
+		const pool = await getTestPool();
+		const { rows } = await pool.query(
+			`SELECT conname FROM pg_catalog.pg_constraint
+			 WHERE conrelid = $1::regclass AND conname = 'inherited_positive'`,
+			[`${target}.inherited_child`],
+		);
+		expect(rows).toEqual([]);
 		await checkGuardedDrop(
 			sql[1]!,
 			`ALTER TABLE ${namespace}."inherited_child" DROP CONSTRAINT "inherited_positive";`,
@@ -290,6 +307,13 @@ describe('#484 generated DROP guards', () => {
 		]);
 		const bare = `DROP POLICY "dependent_policy" ON ${namespace}."policy_parent";`;
 		await executeDdl([sql[0]!]);
+		const pool = await getTestPool();
+		const { rows } = await pool.query(
+			`SELECT polname FROM pg_catalog.pg_policy
+			 WHERE polrelid = $1::regclass AND polname = 'dependent_policy'`,
+			[`${target}.policy_parent`],
+		);
+		expect(rows).toEqual([]);
 		await checkGuardedDrop(sql[1]!, bare, '42704');
 		await executeDdl([`DROP TABLE ${namespace}."policy_parent";`]);
 		await checkGuardedDrop(sql[1]!, bare, '42P01');
