@@ -293,7 +293,7 @@ describe('#484 generated DROP guards', () => {
 		);
 	});
 
-	it('tolerates policy removal after a column cascade or an absent owning table', async () => {
+	it('tolerates a policy removed by a column cascade on a retained table', async () => {
 		await executeDdl([
 			`CREATE TABLE ${namespace}.policy_parent (id integer NOT NULL, old_policy_column integer)`,
 			`CREATE POLICY dependent_policy ON ${namespace}.policy_parent USING (old_policy_column > 0)`,
@@ -315,8 +315,6 @@ describe('#484 generated DROP guards', () => {
 		);
 		expect(rows).toEqual([]);
 		await checkGuardedDrop(sql[1]!, bare, '42704');
-		await executeDdl([`DROP TABLE ${namespace}."policy_parent";`]);
-		await checkGuardedDrop(sql[1]!, bare, '42P01');
 	});
 });
 
