@@ -71,6 +71,7 @@ import type {
 	UpsertSelectIntent,
 	WhereIntent,
 } from '@dbsp/types';
+import { EXPRESSION_BRAND } from '@dbsp/types';
 import {
 	assertCompiledQuery,
 	compiledQueryFromProjection,
@@ -79,8 +80,11 @@ import {
 import type { ConnectionAvailability } from '@dbsp/types/internal';
 import {
 	getNqlBindingRefName,
+	getTrustedNqlRelationFilterFields,
 	isNqlBindingRef,
+	issuedValueMark,
 	markPlannedReport,
+	resolveDeclaredRelationPath,
 } from '@dbsp/types/internal';
 import type { Node, SelectStmt } from '@pgsql/types';
 import type {
@@ -2032,35 +2036,90 @@ type NqlWriteSourceContext = {
 	): void;
 	readonly builtBindings: ReadonlySet<string>;
 	readonly writableBindings: ReadonlySet<string>;
+	readonly previewedBindings: ReadonlySet<string>;
 	readonly recursiveNames?: BindingNameRegistry;
 	readonly pendingOutputNames?: ReadonlyMap<string, ReadonlySet<string>>;
 };
 
 function* legacyPredicateSources(
 	where: WhereIntent | undefined,
+	source: string,
+	model: ModelIR,
 ): Iterable<string> {
-	switch (where?.kind) {
+	if (where === undefined) return;
+	const relationPath = (segments: readonly string[]) =>
+		resolveDeclaredRelationPath(model, source, segments);
+	if ('field' in where && where.field.includes('.')) {
+		const segments = where.field.split('.');
+		if (segments[0] === source) segments.shift();
+		if (segments.length > 1) {
+			const path = relationPath(segments.slice(0, -1));
+			if (path.ok) for (const hop of path.hops) yield hop.toTable;
+		}
+	}
+	switch (where.kind) {
 		case 'and':
 		case 'or':
 			for (const condition of where.conditions)
-				yield* legacyPredicateSources(condition);
+				yield* legacyPredicateSources(condition, source, model);
 			break;
 		case 'not':
-			yield* legacyPredicateSources(where.condition);
+			yield* legacyPredicateSources(where.condition, source, model);
 			break;
 		case 'in':
 		case 'rawExists':
 		case 'rawNotExists':
+		case 'subquery':
 			if (where.subquery) {
 				yield where.subquery.from;
-				yield* legacyPredicateSources(where.subquery.where);
+				yield* legacyPredicateSources(
+					where.subquery.where,
+					where.subquery.from,
+					model,
+				);
 			}
 			break;
+		case 'comparison':
+		case 'expression': {
+			const emitted =
+				issuedValueMark(where.value, EXPRESSION_BRAND) === true
+					? (where.value as { intent: ExpressionIntent }).intent
+					: undefined;
+			for (const expression of [
+				emitted,
+				where.kind === 'expression' ? where.expr : undefined,
+			]) {
+				if (expression?.kind !== 'subquery') continue;
+				yield expression.query.from;
+				yield* legacyPredicateSources(
+					expression.query.where,
+					expression.query.from,
+					model,
+				);
+			}
+			break;
+		}
 		case 'relationFilter':
 		case 'exists':
-		case 'notExists':
-			yield* legacyPredicateSources(where.where);
+		case 'notExists': {
+			const trusted = getTrustedNqlRelationFilterFields(where);
+			if (trusted !== undefined) {
+				for (const hop of trusted.hops) yield hop.target;
+				yield trusted.targetTable;
+				yield* legacyPredicateSources(where.where, trusted.targetTable, model);
+				break;
+			}
+			const segments =
+				typeof where.relation === 'string'
+					? where.relation.split('.')
+					: where.relation;
+			const path = relationPath(segments);
+			if (path.ok) {
+				for (const hop of path.hops) yield hop.toTable;
+				yield* legacyPredicateSources(where.where, path.targetTable, model);
+			}
 			break;
+		}
 	}
 }
 
@@ -3848,19 +3907,25 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			}
 			let declaredBody = false;
 			if (source.kind === 'query') {
-				if (getRelationalReadPolicy(source.query) !== undefined) {
-					sourceNames = writeSources?.recursiveNames ?? bindingNames;
-				} else if (!writeSources?.builtBindings.has(source.query.from)) {
+				if (!writeSources?.builtBindings.has(source.query.from)) {
 					const root = source.query.from;
 					const emittedRoot = declared.table(root);
 					if (emittedRoot !== undefined) {
 						declaredBody = true;
-						if (sourceNames?.has(root) || sourceNames?.has(emittedRoot)) {
-							sourceNames = new Set(
-								[...sourceNames].filter(
-									(name) => name !== root && name !== emittedRoot,
+						if (bindingNames?.has(root) || bindingNames?.has(emittedRoot)) {
+							source = {
+								...source,
+								readDeps: this.buildCompileDeps(
+									options,
+									model,
+									new Set(
+										[...bindingNames].filter(
+											(name) => name !== root && name !== emittedRoot,
+										),
+									),
+									bindingProjections,
 								),
-							);
+							};
 						}
 					}
 				}
@@ -3870,7 +3935,12 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				!writeSources?.builtBindings.has(mutation.source) &&
 				writeSources?.recursiveNames?.has(mutation.source)
 			) {
-				source = { kind: 'local', forward: true };
+				source = {
+					kind: 'local',
+					forward: writeSources.previewedBindings.has(mutation.source)
+						? 'projected'
+						: 'pending',
+				};
 				if (mutation.where !== undefined)
 					sourceNames = writeSources.recursiveNames;
 			}
@@ -4043,12 +4113,29 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const localCteNames = shadowingLocalCteNames(bundle);
 		const orderedBindings = orderedNqlBindingNames(bundle);
 		const referencedBeforeLeaf = new Set<string>();
-		const priorBindings = new Set<string>();
+		const bindingPositions = new Map(
+			orderedBindings.map((name, position) => [name, position]),
+		);
 		const capturedBindings = new Set([
 			...(bundle.runtimeBindings?.keys() ?? []),
 			...(bundle.mutationBindings?.keys() ?? []),
 		]);
-		for (const name of orderedBindings) {
+		const retainReadScope = (read: QueryIntent, position: number): void => {
+			retainBinding(read.from, position);
+			for (const name of legacyPredicateSources(read.where, read.from, model))
+				retainBinding(name, position);
+		};
+		const legacyVisited = new Set<string>();
+		const retainBinding = (name: string, before: number): void => {
+			const position = bindingPositions.get(name);
+			if (position === undefined || position >= before) return;
+			referencedBeforeLeaf.add(name);
+			if (capturedBindings.has(name) || legacyVisited.has(name)) return;
+			legacyVisited.add(name);
+			const read = bundle.bindings?.get(name);
+			if (read !== undefined) retainReadScope(read, position);
+		};
+		for (const [position, name] of orderedBindings.entries()) {
 			const mutation = bundle.runtimeBindings?.has(name)
 				? undefined
 				: bundle.mutationBindings?.get(name);
@@ -4060,20 +4147,27 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					mutation,
 					capturedBindings,
 				)) {
-					if (priorBindings.has(required)) referencedBeforeLeaf.add(required);
+					if ((bindingPositions.get(required) ?? position) < position)
+						referencedBeforeLeaf.add(required);
 				}
 				if (mutation.sourceKind === undefined) {
-					for (const name of legacyPredicateSources(mutation.where)) {
-						if (priorBindings.has(name)) referencedBeforeLeaf.add(name);
+					for (const name of legacyPredicateSources(
+						mutation.where,
+						mutation.source,
+						model,
+					)) {
+						retainBinding(name, position);
 					}
 				}
+				if (mutation.sourceKind !== 'declared')
+					retainBinding(mutation.source, position);
 				if (
-					mutation.sourceKind !== 'declared' &&
-					priorBindings.has(mutation.source)
+					mutation.sourceKind === undefined &&
+					mutation.sourceQuery !== undefined &&
+					(bindingPositions.get(mutation.source) ?? position) >= position
 				)
-					referencedBeforeLeaf.add(mutation.source);
+					retainReadScope(mutation.sourceQuery, position);
 			}
-			priorBindings.add(name);
 		}
 		const shadowedBindings = new Set(
 			localCteNames.filter((name) => referencedBeforeLeaf.has(name)),
@@ -4108,13 +4202,17 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const fallbackSources = new Map<number, string>();
 		const declaredWrites = new Set<number>();
 		const declaredSourceBodies = new Set<number>();
+		const writePositions = new Set<number>();
 		let hasForwardWrite = false;
 		const builtBindings = new Set<string>();
 		const writableBindings = new Set<string>();
+		const previewed = new Set<string>();
 		const writeSources: NqlWriteSourceContext = {
 			builtBindings,
 			writableBindings,
+			previewedBindings: previewed,
 			record(mutation, source, declaredBody) {
+				writePositions.add(ctes.length);
 				if (source.kind === 'query') {
 					fallbackSources.set(ctes.length, mutation.source);
 					if (declaredBody) declaredSourceBodies.add(ctes.length);
@@ -4153,7 +4251,6 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			) ?? [],
 		);
 		const previewing = new Set<string>();
-		const previewed = new Set<string>();
 		const previewForwardRead = (name: string): void => {
 			if (
 				writeSources.recursiveNames === undefined ||
@@ -4452,6 +4549,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			selectedSources,
 			fallbackSources,
 			{ writes: declaredWrites, fallbackBodies: declaredSourceBodies },
+			writePositions,
 			shadowedBindings,
 		);
 		if (ast === filteredAst) return filtered;

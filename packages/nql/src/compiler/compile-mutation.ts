@@ -69,6 +69,19 @@ export function collectPredicateBindings(
 	references: Set<string>,
 ): void {
 	if (!where) return;
+	const recordPath = (segments: readonly string[]) => {
+		const path = ctx.validator?.resolveDeclaredPath(source, segments);
+		if (path?.ok) {
+			for (const hop of path.hops)
+				if (bindings.has(hop.toTable)) references.add(hop.toTable);
+			return path.targetTable;
+		}
+	};
+	if ('field' in where && where.field.includes('.')) {
+		const segments = where.field.split('.');
+		if (segments[0] === source) segments.shift();
+		if (segments.length > 1) recordPath(segments.slice(0, -1));
+	}
 	switch (where.kind) {
 		case 'and':
 		case 'or':
@@ -119,18 +132,17 @@ export function collectPredicateBindings(
 				typeof where.relation === 'string'
 					? where.relation.split('.')
 					: where.relation;
-			const path = ctx.validator?.resolveDeclaredPath(source, segments);
-			if (path?.ok) {
-				for (const hop of path.hops)
-					if (bindings.has(hop.toTable)) references.add(hop.toTable);
+			const target = recordPath(segments);
+			if (target !== undefined) {
 				collectPredicateBindings(
 					where.where,
-					path.targetTable,
+					target,
 					ctx,
 					bindings,
 					references,
 				);
 			}
+			return;
 		}
 	}
 }

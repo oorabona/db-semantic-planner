@@ -2953,6 +2953,7 @@ export class PlanCompiler {
 							: this.tableIdentifier(plan.rootTable),
 						plan.rootAlias ? queryLocal(plan.rootAlias) : undefined,
 						this.schemaIdentifier(this.schemaForRangeVar(plan, plan.rootTable)),
+						!this.isNqlBindingRoot(plan),
 					),
 		];
 	}

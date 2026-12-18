@@ -717,6 +717,7 @@ function from(range: ResolvedRange, ctx: CompilerContext): Node {
 		local !== undefined || ctx.schema === undefined
 			? undefined
 			: queryLocal(ctx.schema),
+		local === undefined && range.source === 'declared',
 	);
 }
 function projection(

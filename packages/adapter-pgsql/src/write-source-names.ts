@@ -6,7 +6,7 @@ import type {
 	RangeVar,
 	WithClause,
 } from '@pgsql/types';
-import { stringNode } from './ast-helpers.js';
+import { isDeclaredRangeVar, stringNode } from './ast-helpers.js';
 
 type AstFields = Record<string, unknown>;
 type StatementFields = {
@@ -47,6 +47,7 @@ export function disambiguateNqlWriteSources(
 		readonly writes: ReadonlySet<number>;
 		readonly fallbackBodies: ReadonlySet<number>;
 	},
+	writePositions: ReadonlySet<number>,
 	shadowedBindings: ReadonlySet<string>,
 ): Node {
 	const definitions = new Map<Node, string>();
@@ -75,29 +76,46 @@ export function disambiguateNqlWriteSources(
 		);
 	const additional = new Map<Node, string>();
 	const physicalRanges = new Set<RangeVar>();
-	const protectPhysicalRoot = (
-		select: Node | undefined,
-		visible: readonly Node[],
-	) => {
+	const byName = new Map<string, { position: number; definition: Node }[]>();
+	for (const [position, definition] of ctes.entries()) {
+		const name =
+			'CommonTableExpr' in definition
+				? definition.CommonTableExpr.ctename
+				: undefined;
+		if (name === undefined) continue;
+		const entries = byName.get(name);
+		const entry = { position, definition };
+		if (entries) entries.push(entry);
+		else byName.set(name, [entry]);
+	}
+	const protectRange = (physical: RangeVar, position: number) => {
+		if (physical.schemaname || !physical.relname) return;
+		for (const entry of byName.get(physical.relname) ?? []) {
+			if (!withClause?.recursive && entry.position >= position) break;
+			additional.set(entry.definition, physical.relname);
+			physicalRanges.add(physical);
+		}
+	};
+	const protectDeclaredRanges = (node: unknown, position: number): void => {
+		if (node === null || typeof node !== 'object') return;
+		const range = (node as { RangeVar?: RangeVar }).RangeVar;
+		if (range !== undefined && isDeclaredRangeVar(range)) {
+			protectRange(range, position);
+			return;
+		}
+		for (const child of Object.values(node))
+			protectDeclaredRanges(child, position);
+	};
+	const protectPhysicalRoot = (select: Node | undefined, position: number) => {
 		let range =
 			select && 'SelectStmt' in select
 				? select.SelectStmt.fromClause?.[0]
 				: undefined;
 		while (range && 'JoinExpr' in range) range = range.JoinExpr.larg;
 		if (!range || !('RangeVar' in range)) return;
-		const physical = range.RangeVar;
-		if (physical.schemaname || !physical.relname) return;
-		for (const cte of visible) {
-			if (
-				'CommonTableExpr' in cte &&
-				cte.CommonTableExpr.ctename === physical.relname
-			) {
-				additional.set(cte, physical.relname);
-				physicalRanges.add(physical);
-			}
-		}
+		protectRange(range.RangeVar, position);
 	};
-	for (const position of declared.writes) {
+	for (const position of writePositions) {
 		const binding = ctes[position];
 		const statement =
 			position === bindingNames.length
@@ -109,17 +127,15 @@ export function disambiguateNqlWriteSources(
 			statement && 'InsertStmt' in statement
 				? statement.InsertStmt.selectStmt
 				: undefined;
-		const visible =
-			withClause?.recursive || position === bindingNames.length
-				? ctes
-				: ctes.slice(0, position);
-		protectPhysicalRoot(select, visible);
+		if (declared.writes.has(position)) protectPhysicalRoot(select, position);
+		protectDeclaredRanges(select, position);
 	}
 	for (const position of declared.fallbackBodies) {
 		const definition = fallbackDefinitions.get(position);
-		const visible = withClause?.recursive ? ctes : ctes.slice(0, position);
-		if (definition && 'CommonTableExpr' in definition)
-			protectPhysicalRoot(definition.CommonTableExpr.ctequery, visible);
+		if (definition && 'CommonTableExpr' in definition) {
+			protectPhysicalRoot(definition.CommonTableExpr.ctequery, position);
+			protectDeclaredRanges(definition.CommonTableExpr.ctequery, position);
+		}
 	}
 	const earlierBindings = new Map<Node, string>();
 	for (const [position, name] of bindingNames.entries()) {
@@ -313,12 +329,12 @@ export function privatelyNameWriteSources(
 			},
 		};
 		const separateEarlierBindings =
-			clause.recursive && clause === statementFields(ast)?.withClause
-				? disambiguation
-				: undefined;
+			clause === statementFields(ast)?.withClause ? disambiguation : undefined;
 		const earlier = new Map<string, PrivateSource | undefined>();
+		let earlierVisible: PrivateSource | undefined;
 		const register = (cte: Node) => {
 			if (
+				separateEarlierBindings?.earlierBindings.has(cte) ||
 				!('CommonTableExpr' in cte) ||
 				cte.CommonTableExpr.ctename === undefined
 			)
@@ -340,6 +356,9 @@ export function privatelyNameWriteSources(
 					? {
 							...scope,
 							ctes: { here: earlier, parent: scope.ctes },
+							...(earlierVisible !== undefined && {
+								visibleSource: earlierVisible,
+							}),
 						}
 					: scope;
 			const result: Node = {
@@ -353,7 +372,10 @@ export function privatelyNameWriteSources(
 			};
 			if (!clause.recursive) register(node);
 			const earlierName = separateEarlierBindings?.earlierBindings.get(node);
-			if (earlierName !== undefined) earlier.set(earlierName, source);
+			if (earlierName !== undefined) {
+				earlier.set(earlierName, source);
+				if (source !== undefined) earlierVisible = source;
+			}
 			return result;
 		});
 		return [{ ...clause, ...(ctes !== undefined && { ctes }) }, scope];

@@ -239,8 +239,12 @@ type SourceCteFragment = ProjectionEnvelope & {
 
 export type WriteFromSource =
 	| { readonly kind: 'declared' }
-	| { readonly kind: 'local'; readonly forward?: true }
-	| { readonly kind: 'query'; readonly query: QueryIntent };
+	| { readonly kind: 'local'; readonly forward?: 'projected' | 'pending' }
+	| {
+			readonly kind: 'query';
+			readonly query: QueryIntent;
+			readonly readDeps?: AdapterCompilerDeps;
+	  };
 
 export function* requiredWriteBindings(
 	intent: InsertFromIntent | UpsertFromIntent,
@@ -1503,7 +1507,12 @@ export function compileInsertFrom(
 	// schemaName precedence (options > adapter ctor) is resolved in PgAdapter.buildCompileDeps; deps.schemaName is authoritative here
 	const sourceCte =
 		source.kind === 'query'
-			? compileSourceQueryCte(intent.source, source.query, options, deps)
+			? compileSourceQueryCte(
+					intent.source,
+					source.query,
+					options,
+					source.readDeps ?? deps,
+				)
 			: undefined;
 	const sourceDeps = withFallbackSource(deps, intent.source, sourceCte);
 	const { bindingNames } = sourceDeps;
@@ -1560,7 +1569,7 @@ export function compileInsertFrom(
 		sourceBinding,
 		sourceCte,
 		sourceAlias,
-		source.kind === 'local' && source.forward === true,
+		source.kind === 'local' && source.forward !== undefined,
 	);
 	const config: InsertFromConfig = {
 		targetTable: declaredMutationTable(deps, intent.table),
@@ -2401,7 +2410,12 @@ export function compileUpsertFrom(
 	// schemaName precedence (options > adapter ctor) is resolved in PgAdapter.buildCompileDeps; deps.schemaName is authoritative here
 	const sourceCte =
 		source.kind === 'query'
-			? compileSourceQueryCte(intent.source, source.query, options, deps)
+			? compileSourceQueryCte(
+					intent.source,
+					source.query,
+					options,
+					source.readDeps ?? deps,
+				)
 			: undefined;
 	const sourceDeps = withFallbackSource(deps, intent.source, sourceCte);
 
@@ -2415,7 +2429,7 @@ export function compileUpsertFrom(
 		sourceBinding,
 		sourceCte,
 		undefined,
-		source.kind === 'local' && source.forward === true,
+		source.kind === 'local' && source.forward !== undefined,
 	);
 
 	if (intent.columns !== undefined && intent.columns.length === 0)
@@ -2425,7 +2439,8 @@ export function compileUpsertFrom(
 		);
 	// Derive columns from model if not explicitly specified (needed for ON CONFLICT SET)
 	const bindingColumns =
-		source.kind === 'declared' || (source.kind === 'local' && source.forward)
+		source.kind === 'declared' ||
+		(source.kind === 'local' && source.forward === 'pending')
 			? undefined
 			: bindingInsertColumns(intent, deps, 'upsert', sourceCte);
 	const bindingSources = new Map(

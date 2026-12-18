@@ -586,11 +586,18 @@ export function sqlColumnRefStar(table?: SqlIdentifier): Node {
 	return { ColumnRef: { fields } };
 }
 
+const declaredRanges = new WeakSet<RangeVar>();
+
+export function isDeclaredRangeVar(range: RangeVar): boolean {
+	return declaredRanges.has(range);
+}
+
 /** Build a FROM range variable from established table, alias, and schema names. */
 export function sqlRangeVar(
 	table: SqlIdentifier,
 	alias?: SqlIdentifier,
 	schema?: SqlIdentifier,
+	declared = false,
 ): Node {
 	const range: RangeVar = {
 		relname: identifierText(table),
@@ -599,6 +606,7 @@ export function sqlRangeVar(
 	};
 	if (schema !== undefined) range.schemaname = identifierText(schema);
 	if (alias !== undefined) range.alias = sqlRangeAlias(alias);
+	if (declared) declaredRanges.add(range);
 	return { RangeVar: range };
 }
 
