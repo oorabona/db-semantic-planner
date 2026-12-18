@@ -3955,6 +3955,20 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						? 'projected'
 						: 'pending',
 				};
+				if (mutation.type === 'insert_from' && mutation.columns?.length === 0)
+					throw new InvalidOperationError(
+						'insert_from',
+						`empty column list for target '${mutation.table}'`,
+					);
+				if (
+					mutation.columns === undefined &&
+					bindingProjections?.get(mutation.source)?.pendingOutputNames !==
+						undefined
+				)
+					throw new InvalidOperationError(
+						mutation.type,
+						`The recursive write source '${mutation.source}' has an incomplete projection. Alias every output or provide an explicit column list.`,
+					);
 				if (mutation.where !== undefined)
 					sourceNames = writeSources.recursiveNames;
 			}
@@ -3978,17 +3992,41 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			if (source.kind === 'query') {
 				const root = source.query.from;
 				const emittedRoot = declared.table(root);
-				const issued = getRelationalReadPolicy(source.query) !== undefined;
+				const policy = getRelationalReadPolicy(source.query);
+				const issued = policy !== undefined;
 				let names = issued
 					? (writeSources?.recursiveNames ?? bindingNames)
 					: bindingNames;
 				const selectedRoot =
 					root === mutation.source && !writeSources?.builtBindings.has(root);
+				if (
+					selectedRoot &&
+					names?.has(root) &&
+					policy?.model.getTable(root) !== undefined
+				) {
+					const [, ...bodyReferences] = legacyReadSources(
+						source.query,
+						policy.model,
+					);
+					if (emittedRoot === undefined || bodyReferences.includes(root))
+						throw new InvalidOperationError(
+							mutation.type,
+							`The supplied read of '${root}' cannot be distinguished from its recursive namesake. Give the CTE a distinct name.`,
+						);
+				}
 				declaredBody =
 					emittedRoot !== undefined &&
 					!writeSources?.builtBindings.has(root) &&
 					(!issued || selectedRoot || !names?.has(root));
-				if (names && declaredBody && (selectedRoot || !issued)) {
+				if (
+					names &&
+					declaredBody &&
+					(selectedRoot || !issued) &&
+					(names.has(root) ||
+						(deps.schemaName === undefined &&
+							emittedRoot !== undefined &&
+							names.has(emittedRoot)))
+				) {
 					names = new Set(
 						[...names].filter(
 							(name) =>
@@ -4178,6 +4216,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const writes = new Map<number, NqlPolicyWrite>();
 		let bindingRequiresUnnamed = false;
 		const localCteNames = shadowingLocalCteNames(bundle);
+		const finalNames = new Set(localCteNames);
 		const orderedBindings = orderedNqlBindingNames(bundle);
 		const referencedBeforeLeaf = new Set<string>();
 		const bindingPositions = new Map(
@@ -4190,6 +4229,29 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const retainReadScope = (read: QueryIntent, position: number): void => {
 			for (const name of legacyReadSources(read, model))
 				retainBinding(name, position);
+			const select = read.select;
+			const aggregates =
+				select?.type === 'aggregate'
+					? select.aggregates
+					: select?.type === 'expressions'
+						? select.columns.filter((column) => column.kind === 'aggregate')
+						: [];
+			for (const aggregate of aggregates) {
+				for (const name of legacyPredicateSources(
+					aggregate.filter,
+					read.from,
+					model,
+				)) {
+					if (
+						finalNames.has(name) &&
+						(bindingPositions.get(name) ?? position) < position
+					)
+						throw new InvalidOperationError(
+							'NQL write source',
+							`The aggregate filter reads an earlier binding '${name}' with a final CTE namesake. Give the CTE a distinct name.`,
+						);
+				}
+			}
 		};
 		const legacyVisited = new Set<string>();
 		const retainBinding = (name: string, before: number): void => {
@@ -4238,6 +4300,27 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const shadowedBindings = new Set(
 			localCteNames.filter((name) => referencedBeforeLeaf.has(name)),
 		);
+		if (bundle.cteQuery?.ctes.some(({ kind }) => kind === 'rawCte')) {
+			for (const name of legacyVisited) {
+				const read = bundle.bindings?.get(name);
+				if (
+					read === undefined ||
+					shadowedBindings.has(name) ||
+					!finalNames.has(read.from) ||
+					getRelationalReadPolicy(read) !== undefined
+				)
+					continue;
+				const position = bindingPositions.get(name)!;
+				if (
+					(bindingPositions.get(read.from) ?? position) >= position &&
+					model.getTable(read.from) !== undefined
+				)
+					throw new InvalidOperationError(
+						'NQL write source',
+						`The read binding '${name}' uses the physical table '${read.from}' with a recursive CTE namesake. Give the CTE a distinct name.`,
+					);
+			}
+		}
 		const bindingNamesInOrder = removeShadowedNqlBindingNames(
 			orderedBindings,
 			localCteNames.filter((name) => !shadowedBindings.has(name)),
@@ -4521,6 +4604,38 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			);
 			builtBindings.add(name);
 			if (mutation !== undefined) writableBindings.add(name);
+		}
+
+		for (const cte of bundle.cteQuery?.ctes ?? []) {
+			if (
+				rawCteNames.size > 0 ||
+				cte.kind !== 'simpleCte' ||
+				cte.query.from !== cte.name ||
+				!shadowedBindings.has(cte.name) ||
+				cte.query.select?.type !== 'fields'
+			)
+				continue;
+			const projection = bindingProjections.get(cte.name)?.projection;
+			if (projection?.kind !== 'known') continue;
+			const outputs = new Map(
+				[...projection.outputs.values()].map(({ logicalKey, outputKey }) => [
+					logicalKey,
+					outputKey,
+				]),
+			);
+			for (const field of cte.query.select.fields) {
+				const declaredLabel = deps.declaredNames?.column(cte.name, field);
+				const previousLabel = outputs.get(field);
+				if (
+					declaredLabel !== undefined &&
+					previousLabel !== undefined &&
+					declaredLabel !== previousLabel
+				)
+					throw new InvalidOperationError(
+						'NQL write source',
+						`The CTE '${cte.name}' reads column '${field}' with different physical and binding labels. Give the CTE a distinct name.`,
+					);
+			}
 		}
 
 		const leafBundle: CompiledNqlQuery = {

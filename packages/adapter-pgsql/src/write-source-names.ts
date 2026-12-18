@@ -171,9 +171,20 @@ function lookup<T>(names: Names<T> | undefined, name: string): T | undefined {
 type Scope = {
 	readonly ctes?: Names<PrivateSource>;
 	readonly ranges?: Names<string>;
-	/** Private names are unique in the tree, so a nested WITH cannot mask one. */
-	readonly visibleSource?: PrivateSource;
 };
+
+function visiblePrivateSource(
+	names: Names<PrivateSource> | undefined,
+): PrivateSource | undefined {
+	const shadowed = new Set<string>();
+	for (let frame = names; frame !== undefined; frame = frame.parent) {
+		for (const [name, source] of frame.here) {
+			if (shadowed.has(name)) continue;
+			if (source !== undefined) return source;
+			shadowed.add(name);
+		}
+	}
+}
 
 /**
  * Change the spelling of selected definitions and their structured references
@@ -333,7 +344,6 @@ export function privatelyNameWriteSources(
 		const separateEarlierBindings =
 			clause === statementFields(ast)?.withClause ? disambiguation : undefined;
 		const earlier = new Map<string, PrivateSource | undefined>();
-		let earlierVisible: PrivateSource | undefined;
 		const register = (cte: Node) => {
 			if (
 				(clause.recursive &&
@@ -344,7 +354,6 @@ export function privatelyNameWriteSources(
 				return;
 			const source = replacements.get(cte);
 			scope.ctes.here.set(cte.CommonTableExpr.ctename, source);
-			if (source !== undefined) scope.visibleSource = source;
 		};
 		if (clause.recursive) clause.ctes?.forEach(register);
 		const ctes = clause.ctes?.map((node, position) => {
@@ -361,9 +370,6 @@ export function privatelyNameWriteSources(
 					bodyScope = {
 						...scope,
 						ctes: { here: earlier, parent: scope.ctes },
-						...(earlierVisible !== undefined && {
-							visibleSource: earlierVisible,
-						}),
 					};
 				} else if (
 					!clause.recursive &&
@@ -394,7 +400,6 @@ export function privatelyNameWriteSources(
 			const earlierName = separateEarlierBindings?.earlierBindings.get(node);
 			if (earlierName !== undefined) {
 				earlier.set(earlierName, source);
-				if (source !== undefined) earlierVisible = source;
 			}
 			return result;
 		});
@@ -459,7 +464,7 @@ export function privatelyNameWriteSources(
 			return value.map((child) => rewriteNode(child, scope));
 		const node = value as AstFields;
 		if ('RawSQL' in node) {
-			const source = scope.visibleSource;
+			const source = visiblePrivateSource(scope.ctes);
 			if (source !== undefined)
 				throw new InvalidOperationError(
 					'NQL write source',

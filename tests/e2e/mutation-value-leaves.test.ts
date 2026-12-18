@@ -21184,6 +21184,34 @@ insert into narrow from independent where id in (picked) | select id`,
 					.toStrictEqual([{ id: 1, score: 0 }]);
 				await fixture.query('TRUNCATE narrow');
 
+				const opaque = adapter.compile({
+					bindings: new Map([
+						['peer', firstPost],
+						['written', fields('narrow')],
+					]),
+					mutationBindings: new Map([
+						['written', { ...write, source: 'peer' }],
+					]),
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: [{ kind: 'simpleCte', name: 'peer', query: fields('seed') }],
+						query: {
+							...fields('peer'),
+							select: { type: 'expressions', columns: [raw('1', 'id').intent] },
+						},
+					},
+				});
+				expect
+					.soft([opaque.sql, opaque.parameters])
+					.toStrictEqual([
+						`WITH __dbsp_write_source_1 AS (SELECT posts.id, posts.score FROM posts WHERE posts.id = $1), written AS (INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1${conflict} RETURNING narrow.id AS id, narrow.score AS score), peer AS (SELECT seed.id, seed.score FROM seed) SELECT 1 AS id FROM peer`,
+						[1],
+					]);
+				expect
+					.soft(await adapter.execute(opaque))
+					.toStrictEqual([{ id: 1 }, { id: 1 }]);
+				await fixture.query('TRUNCATE narrow');
+
 				const retained = adapter.compile({
 					bindings: new Map([
 						['peer', { ...fields('peer'), where: eq('id', 2) }],
@@ -21339,6 +21367,109 @@ insert into narrow from independent where id in (picked) | select id`,
 				]);
 			expect(await adapter.execute(scoped)).toStrictEqual([
 				{ id: 1, score: 50 },
+			]);
+		});
+
+		it('refuses an ambiguous supplied physical root before writing', async () => {
+			await fixture.query(`
+				CREATE TEMP TABLE seed (id int4, score int4);
+				CREATE TEMP TABLE picked (id int4, score int4);
+				INSERT INTO seed VALUES (2, 91);
+				INSERT INTO picked VALUES (1, 30), (2, 60)
+			`);
+			const definition = schema({ ...tables, seed: tables.narrow });
+			const issuer = schema({ picked: tables.narrow }, undefined, {
+				defaultFilters: { picked: eq('id', 1) },
+			});
+			const adapter = createPgAdapter(fixture, { model: definition.model });
+			const db = createOrm({ schema: issuer, adapter });
+			const fields = (from: string): QueryIntent => ({
+				type: 'select',
+				from,
+				select: { type: 'fields', fields: ['id', 'score'] },
+			});
+			const query = db
+				.select('picked')
+				.columns(['id', 'score'])
+				.asExpr('read').intent;
+			const nested = db
+				.withSchema('pg_temp')
+				.select('picked')
+				.columns(['id', 'score'])
+				.where(inSubquery('id', subquery('picked').select('id')))
+				.asExpr('read').intent;
+			if (query.kind !== 'subquery' || nested.kind !== 'subquery')
+				throw new Error('Expected the issued reads');
+			const compile = (
+				name: string,
+				sourceQuery: QueryIntent,
+				model = definition.model,
+				schemaName?: string,
+			) =>
+				adapter.compile(
+					{
+						bindings: new Map([['written', fields('narrow')]]),
+						mutationBindings: new Map([
+							[
+								'written',
+								{
+									type: 'insert_from',
+									table: 'narrow',
+									source: 'picked',
+									sourceQuery,
+									columns: ['id', 'score'],
+									returning: ['id', 'score'],
+								},
+							],
+						]),
+						cteQuery: {
+							kind: 'cteQuery',
+							ctes: [
+								{
+									kind: 'rawCte',
+									name,
+									base: {
+										...fields('seed'),
+										select: {
+											type: 'expressions',
+											columns: [
+												exprRef('id').as('id').intent,
+												exprRef('score').as('score').intent,
+											],
+										},
+									},
+									step: fields(name),
+									unionAll: false,
+								},
+							],
+							query: fields('written'),
+						},
+					},
+					{ model, ...(schemaName !== undefined && { schemaName }) },
+				);
+			expect(() => compile('picked', query.query)).toThrow(
+				"The supplied read of 'picked' cannot be distinguished from its recursive namesake",
+			);
+			const both = schema({
+				...tables,
+				seed: tables.narrow,
+				picked: tables.narrow,
+			});
+			expect(() =>
+				compile('picked', nested.query, both.model, 'pg_temp'),
+			).toThrow(
+				"The supplied read of 'picked' cannot be distinguished from its recursive namesake",
+			);
+			expect((await fixture.query('SELECT id FROM narrow')).rows).toStrictEqual(
+				[],
+			);
+			const control = compile('walk', query.query);
+			expect([control.sql, control.parameters]).toStrictEqual([
+				'WITH RECURSIVE written AS (WITH __dbsp_write_source_1 AS (SELECT picked.id, picked.score FROM picked WHERE picked.id = $1) INSERT INTO narrow (id, score) SELECT __dbsp_write_source_1.id AS id, __dbsp_write_source_1.score AS score FROM __dbsp_write_source_1 RETURNING narrow.id AS id, narrow.score AS score), walk AS (SELECT id AS id, score AS score FROM seed UNION SELECT walk.id, walk.score FROM walk) SELECT written.id, written.score FROM written',
+				[1],
+			]);
+			expect(await adapter.execute(control)).toStrictEqual([
+				{ id: 1, score: 30 },
 			]);
 		});
 
@@ -21898,6 +22029,161 @@ second | select id, score`,
 			},
 		);
 
+		it('refuses unresolved scopes in a legacy transitive write read', async () => {
+			await fixture.query(
+				'CREATE TEMP TABLE dep (id int4, score int4); INSERT INTO dep VALUES (3, 73)',
+			);
+			const { model } = schema({ ...tables, dep: tables.narrow });
+			const adapter = createPgAdapter(fixture, { model });
+			const fields = (from: string): QueryIntent => ({
+				type: 'select',
+				from,
+				select: { type: 'fields', fields: ['id', 'score'] },
+			});
+			const recursive = (name: string) =>
+				({
+					kind: 'rawCte',
+					name,
+					base: { ...fields('posts'), where: eq('id', 2) },
+					step: fields(name),
+					unionAll: false,
+				}) as const;
+			const write = {
+				type: 'insert_from',
+				table: 'narrow',
+				columns: ['id', 'score'],
+				returning: ['id'],
+			} as const;
+			const filter = inSubquery('id', subquery('peer').select('id'));
+			const count = {
+				function: 'count',
+				field: '*',
+				as: 'score',
+				filter,
+			} as const;
+			for (const select of [
+				{ type: 'aggregate', fields: ['id'], aggregates: [count] },
+				{
+					type: 'expressions',
+					columns: [
+						exprRef('id').as('id').intent,
+						{ kind: 'aggregate', ...count },
+					],
+				},
+			] satisfies NonNullable<QueryIntent['select']>[]) {
+				expect(() =>
+					adapter.compile({
+						bindings: new Map([
+							['peer', { ...fields('posts'), where: eq('id', 1) }],
+							['relay', { ...fields('posts'), select, groupBy: ['id'] }],
+							['written', fields('narrow')],
+						]),
+						mutationBindings: new Map([
+							['written', { ...write, source: 'relay' }],
+						]),
+						cteQuery: {
+							kind: 'cteQuery',
+							ctes: [recursive('peer')],
+							query: fields('written'),
+						},
+					}),
+				).toThrow(
+					"The aggregate filter reads an earlier binding 'peer' with a final CTE namesake",
+				);
+			}
+			expect(() =>
+				adapter.compile({
+					bindings: new Map([
+						['relay', fields('dep')],
+						['peer', fields('relay')],
+						['written', fields('narrow')],
+					]),
+					mutationBindings: new Map([
+						['written', { ...write, source: 'peer' }],
+					]),
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: [recursive('peer'), recursive('dep')],
+						query: fields('written'),
+					},
+				}),
+			).toThrow(
+				"The read binding 'relay' uses the physical table 'dep' with a recursive CTE namesake",
+			);
+			expect((await fixture.query('SELECT id FROM narrow')).rows).toStrictEqual(
+				[],
+			);
+		});
+
+		it('refuses conflicting column labels in the body of an ordinary CTE namesake', async () => {
+			await fixture.query(
+				'CREATE TEMP TABLE coded (id int4, score_value int4); INSERT INTO coded VALUES (2, 45)',
+			);
+			const { model } = schema({
+				...tables,
+				coded: { id, scoreValue: 'integer' },
+			});
+			const adapter = createPgAdapter(fixture, {
+				model,
+				dbCasing: 'snake_case',
+			});
+			const source: QueryIntent = {
+				type: 'select',
+				from: 'coded',
+				select: { type: 'fields', fields: ['id', 'scoreValue'] },
+			};
+			expect(() =>
+				adapter.compile({
+					bindings: new Map([
+						[
+							'coded',
+							{
+								...source,
+								from: 'posts',
+								select: {
+									type: 'expressions',
+									columns: [
+										exprRef('id').as('id').intent,
+										exprRef('score').as('scoreValue').intent,
+									],
+								},
+							},
+						],
+						[
+							'written',
+							{
+								...source,
+								from: 'narrow',
+								select: { type: 'fields', fields: ['id'] },
+							},
+						],
+					]),
+					mutationBindings: new Map([
+						[
+							'written',
+							{
+								type: 'insert_from',
+								table: 'narrow',
+								source: 'coded',
+								columns: ['id'],
+								returning: ['id'],
+							},
+						],
+					]),
+					cteQuery: {
+						kind: 'cteQuery',
+						ctes: [{ kind: 'simpleCte', name: 'coded', query: source }],
+						query: source,
+					},
+				}),
+			).toThrow(
+				"The CTE 'coded' reads column 'scoreValue' with different physical and binding labels",
+			);
+			expect((await fixture.query('SELECT id FROM narrow')).rows).toStrictEqual(
+				[],
+			);
+		});
+
 		it('keeps legacy recursive insert and upsert admission without a supplied body', async () => {
 			const { model } = schema(tables);
 			const adapter = createPgAdapter(fixture, { model });
@@ -22056,41 +22342,66 @@ second | select id, score`,
 					from,
 					select: { type: 'fields', fields: columns },
 				});
-				const compiled = adapter.compile({
-					bindings: new Map([
-						['written', fields('expanded', 'id')],
-						['later', fields('posts', 'id', 'score')],
-					]),
-					mutationBindings: new Map([
-						[
-							'written',
-							{
-								...(type === 'upsert_from'
-									? { type, conflictColumns: ['id'] }
-									: { type }),
-								table: 'expanded',
-								source: 'later',
-								returning: ['id'],
+				const compile = (later: QueryIntent, columns?: readonly string[]) =>
+					adapter.compile({
+						bindings: new Map([
+							['written', fields('expanded', 'id')],
+							['later', later],
+						]),
+						mutationBindings: new Map([
+							[
+								'written',
+								{
+									...(type === 'upsert_from'
+										? { type, conflictColumns: ['id'] }
+										: { type }),
+									table: 'expanded',
+									source: 'later',
+									...(columns !== undefined && { columns }),
+									returning: ['id'],
+								},
+							],
+						]),
+						cteQuery: {
+							kind: 'cteQuery',
+							ctes: [
+								{
+									kind: 'rawCte',
+									name: 'walk',
+									base: fields('users', 'id'),
+									step: fields('walk', 'id'),
+									unionAll: false,
+								},
+							],
+							query: {
+								...fields('written', 'id'),
+								orderBy: [{ field: 'id', direction: 'asc' }],
 							},
-						],
-					]),
-					cteQuery: {
-						kind: 'cteQuery',
-						ctes: [
-							{
-								kind: 'rawCte',
-								name: 'walk',
-								base: fields('users', 'id'),
-								step: fields('walk', 'id'),
-								unionAll: false,
-							},
-						],
-						query: {
-							...fields('written', 'id'),
-							orderBy: [{ field: 'id', direction: 'asc' }],
 						},
+					});
+				const projected = fields('posts', 'id', 'score');
+				const partial: QueryIntent = {
+					...projected,
+					select: {
+						type: 'expressions',
+						columns: [
+							exprRef('id').as('id').intent,
+							{ kind: 'column', column: 'score' },
+						],
 					},
-				});
+				};
+				expect(() => compile(partial)).toThrow(
+					"The recursive write source 'later' has an incomplete projection",
+				);
+				expect(() => compile(projected, [])).toThrow(
+					type === 'insert_from'
+						? 'empty column list'
+						: 'columns must name at least one column',
+				);
+				expect(
+					(await fixture.query('SELECT id FROM expanded')).rows,
+				).toStrictEqual([]);
+				const compiled = compile(projected);
 				const conflict =
 					type === 'upsert_from'
 						? ' ON CONFLICT (id) DO UPDATE SET score = excluded.score'
