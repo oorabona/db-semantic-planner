@@ -2759,7 +2759,7 @@ export async function convergePgPhysical(
 			throw error;
 		} finally {
 			initializationClient.release(
-				initializationError instanceof Error ? initializationError : undefined,
+				initializationError instanceof Error ? initializationError : true,
 			);
 		}
 		if (initializationCurrency?.kind === 'absent') {
@@ -3993,7 +3993,8 @@ export async function convergePgPhysical(
 			destroyReason =
 				'converge application step callback may have changed session state';
 		client.release(
-			destroyReason === undefined ? compromised : new Error(destroyReason),
+			compromised ??
+				(destroyReason === undefined ? true : new Error(destroyReason)),
 		);
 	}
 }

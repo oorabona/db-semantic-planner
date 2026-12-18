@@ -2205,6 +2205,316 @@ describe('PostgreSQL schema migration', () => {
 			}
 		});
 
+		it('discards a generated-DDL client changed by an event trigger (#1420)', async () => {
+			const name = 'event_trigger_session_client';
+			const event = `${schema}_session_event`;
+			const audit = `${schema}_session_audit`;
+			const sessionPool = new pg.Pool({
+				connectionString: removalUrl,
+				max: 1,
+				options: '-c TimeZone=UTC',
+			});
+			const notifications: string[] = [];
+			sessionPool.on('connect', (client) => {
+				client.on('notice', ({ message }) => {
+					if (message === 'migration time zone changed')
+						notifications.push(message);
+				});
+			});
+			const state = async () =>
+				(
+					await sessionPool.query(
+						"SELECT pg_backend_pid() AS pid, current_setting('TimeZone') AS timezone, (TIMESTAMPTZ '2026-03-01 02:00:00+00'::date)::text AS day",
+					)
+				).rows[0];
+			try {
+				const initial = physical([table(name, false)]);
+				const desired = physical([table(name)]);
+				await expect(
+					migratePg(sessionPool, { physical: initial }),
+				).resolves.toStrictEqual({
+					kind: 'applied',
+					applied: ['create_table'],
+				});
+				await sessionPool.query(
+					`CREATE TABLE public."${audit}" (tag text, pid integer, timezone text)`,
+				);
+				await sessionPool.query(`
+					CREATE FUNCTION "${schema}".change_migration_timezone() RETURNS event_trigger
+					LANGUAGE plpgsql AS $$ BEGIN
+						PERFORM set_config('TimeZone', 'Pacific/Honolulu', false);
+						RAISE NOTICE 'migration time zone changed';
+						INSERT INTO public."${audit}" VALUES (TG_TAG, pg_backend_pid(), current_setting('TimeZone'));
+					END $$`);
+				await sessionPool.query(`
+					CREATE EVENT TRIGGER "${event}" ON ddl_command_end
+					WHEN TAG IN ('ALTER TABLE')
+					EXECUTE FUNCTION "${schema}".change_migration_timezone()`);
+				const utc = { timezone: 'UTC', day: '2026-03-01' };
+				const beforeCheck = await state();
+				await expect(
+					migratePg(sessionPool, { physical: desired }, { mode: 'check' }),
+				).resolves.toMatchObject({ kind: 'would-apply' });
+				const afterCheck = await state();
+				expect(afterCheck).toMatchObject(utc);
+				expect(notifications).toStrictEqual([]);
+				await expect(
+					migratePg(sessionPool, { physical: initial }),
+				).resolves.toStrictEqual({ kind: 'no-drift', applied: [] });
+				expect(await state()).toMatchObject(utc);
+				expect(notifications).toStrictEqual([]);
+				expect(
+					(await sessionPool.query(`SELECT tag FROM public."${audit}"`)).rows,
+				).toStrictEqual([]);
+				const before = await state();
+				await expect(
+					migratePg(sessionPool, { physical: desired }),
+				).resolves.toStrictEqual({ kind: 'applied', applied: ['add_column'] });
+				const after = await state();
+				expect(notifications).toStrictEqual(['migration time zone changed']);
+				expect(
+					(
+						await sessionPool.query(
+							`SELECT tag, pid, timezone FROM public."${audit}"`,
+						)
+					).rows,
+				).toStrictEqual([
+					{ tag: 'ALTER TABLE', pid: before.pid, timezone: 'Pacific/Honolulu' },
+				]);
+				expect(after).toMatchObject(utc);
+				expect(after.pid).not.toBe(before.pid);
+				expect(afterCheck.pid).not.toBe(beforeCheck.pid);
+			} finally {
+				try {
+					await removalPool.query(`
+						DROP EVENT TRIGGER IF EXISTS "${event}";
+						DROP FUNCTION IF EXISTS "${schema}".change_migration_timezone();
+						DROP TABLE IF EXISTS public."${audit}";
+					`);
+				} finally {
+					await sessionPool.end();
+				}
+			}
+		});
+
+		it.each([
+			['migration comparison (#1609)', false],
+			['direct schema comparison (#1611)', true],
+		])('discards the scratch client after %s', async (_label, direct) => {
+			const name = direct
+				? 'direct_scratch_session'
+				: 'migrate_scratch_session';
+			const target = `${schema}_${direct ? 'direct' : 'migrate'}`;
+			const event = `"${schema}_scratch_event"`;
+			const tableWithDefault: TableIR = {
+				...table(name, false),
+				columns: [
+					{ name: 'id', type: 'integer', nullable: false },
+					{
+						name: 'quantity',
+						type: 'integer',
+						nullable: false,
+						default: { sql: '0' },
+					},
+				],
+			};
+			const desired = physical([tableWithDefault], target);
+			const sessionPool = new pg.Pool({ connectionString: removalUrl, max: 1 });
+			const notices: string[] = [];
+			sessionPool.on('connect', (client) => {
+				client.on('notice', ({ message }) => {
+					if (message?.startsWith('scratch advisory lock on '))
+						notices.push(message);
+				});
+			});
+			const state = async (executor: pg.Pool | pg.PoolClient = sessionPool) =>
+				(
+					await executor.query<{ pid: number; locked: boolean }>(
+						`SELECT pg_backend_pid() AS pid, EXISTS (
+							SELECT 1 FROM pg_locks WHERE locktype = 'advisory'
+							AND pid = pg_backend_pid() AND classid = 7211420 AND objid = 1
+							AND objsubid = 2 AND granted
+						) AS locked`,
+					)
+				).rows[0]!;
+			try {
+				await removalPool.query(`CREATE SCHEMA "${target}"`);
+				await migratePg(
+					removalPool,
+					{ physical: desired },
+					{ initialize: 'pristine' },
+				);
+				await removalPool.query(`
+					CREATE FUNCTION "${schema}".take_scratch_lock() RETURNS event_trigger
+					LANGUAGE plpgsql AS $$ BEGIN
+						PERFORM pg_advisory_lock(7211420, 1);
+						RAISE NOTICE 'scratch advisory lock on %', pg_backend_pid();
+					END $$;
+					CREATE EVENT TRIGGER ${event} ON ddl_command_end WHEN TAG IN ('CREATE TABLE')
+					EXECUTE FUNCTION "${schema}".take_scratch_lock();
+				`);
+				const comparisons = direct
+					? [
+							async () => {
+								const diff = await comparePhysicalDatabaseSchema(
+									createPgAdapter(sessionPool),
+									desired,
+								);
+								expect(diff.changes).toStrictEqual([]);
+							},
+						]
+					: [
+							async () => {
+								await expect(
+									migratePg(
+										sessionPool,
+										{ physical: desired },
+										{ mode: 'check' },
+									),
+								).resolves.toStrictEqual({ kind: 'no-drift' });
+							},
+							async () => {
+								await expect(
+									migratePg(sessionPool, { physical: desired }),
+								).resolves.toStrictEqual({ kind: 'no-drift', applied: [] });
+							},
+						];
+				for (const compare of comparisons) {
+					const before = await state();
+					expect(before.locked).toBe(false);
+					notices.length = 0;
+					await compare();
+					expect(notices).toContain(`scratch advisory lock on ${before.pid}`);
+					const after = await state();
+					expect(after.locked).toBe(false);
+					expect(after.pid).not.toBe(before.pid);
+				}
+				if (direct) {
+					const borrowed = await sessionPool.connect();
+					try {
+						const before = await state(borrowed);
+						const adapter = createPgAdapter(borrowed, {
+							borrowedClient: true,
+							managedTransactions: true,
+						});
+						const diff = await comparePhysicalDatabaseSchema(adapter, desired);
+						expect(diff.changes).toStrictEqual([]);
+						expect(await state(borrowed)).toStrictEqual({
+							pid: before.pid,
+							locked: true,
+						});
+					} finally {
+						borrowed.release(true);
+					}
+				}
+			} finally {
+				try {
+					await removalPool.query(`
+						DROP EVENT TRIGGER IF EXISTS ${event};
+						DROP FUNCTION IF EXISTS "${schema}".take_scratch_lock();
+						DROP SCHEMA IF EXISTS "${target}" CASCADE;
+					`);
+				} finally {
+					await sessionPool.end();
+				}
+			}
+		});
+
+		it('discards the ledger bootstrap client before the next migration phase (#1610)', async () => {
+			const admin = await getTestPool();
+			const database = `${schema}_p17_initialize`;
+			const url = new URL(removalUrl);
+			url.pathname = `/${database}`;
+			await admin.query(
+				`CREATE DATABASE ${quoteIdent(database)} TEMPLATE template0`,
+			);
+			const pool = new pg.Pool({
+				connectionString: url.toString(),
+				max: 1,
+				options: '-c TimeZone=UTC',
+			});
+			const acquisitions: pg.PoolClient[] = [];
+			pool.on('acquire', (client) => acquisitions.push(client));
+			try {
+				await pool.query(`
+					CREATE SCHEMA "${schema}";
+					CREATE TABLE public.ledger_trigger_log (scope text, timezone text);
+					CREATE FUNCTION public.record_ledger_timezone() RETURNS event_trigger
+					LANGUAGE plpgsql AS $$
+					DECLARE ledger_scope text;
+					BEGIN
+						SELECT command.schema_name INTO ledger_scope
+						FROM pg_event_trigger_ddl_commands() command
+						WHERE command.schema_name IN ('dbsp_meta', '${schema}')
+							AND command.object_type = 'table'
+							AND command.object_identity NOT LIKE '%.dated_items';
+						IF ledger_scope IS NULL THEN RETURN; END IF;
+						INSERT INTO public.ledger_trigger_log
+						VALUES (ledger_scope, current_setting('TimeZone'));
+						IF ledger_scope = 'dbsp_meta' THEN
+							PERFORM set_config('TimeZone', 'Pacific/Honolulu', false);
+						END IF;
+					END $$;
+					CREATE EVENT TRIGGER ledger_timezone ON ddl_command_end WHEN TAG IN ('CREATE TABLE')
+					EXECUTE FUNCTION public.record_ledger_timezone();
+				`);
+				const declared: TableIR = {
+					...table('dated_items', false),
+					columns: [
+						{ name: 'id', type: 'integer', nullable: false },
+						{
+							name: 'at',
+							type: 'timestamp',
+							nullable: false,
+							default: { sql: "TIMESTAMPTZ '2026-03-01 02:00:00'" },
+						},
+					],
+				};
+				acquisitions.length = 0;
+				await expect(
+					migratePg(
+						pool,
+						{ physical: physical([declared]) },
+						{ initialize: 'pristine' },
+					),
+				).resolves.toStrictEqual({
+					kind: 'applied',
+					applied: ['create_table'],
+				});
+				const initializationClients = [...acquisitions];
+				await pool.query("SET TIME ZONE 'UTC'");
+				const result = await pool.query(
+					`SELECT column_default FROM information_schema.columns
+					WHERE table_schema = $1 AND table_name = 'dated_items' AND column_name = 'at'`,
+					[schema],
+				);
+				expect(result.rows).toStrictEqual([
+					{
+						column_default:
+							"'2026-03-01 02:00:00+00'::timestamp with time zone",
+					},
+				]);
+				expect(
+					(
+						await pool.query(
+							'SELECT DISTINCT scope, timezone FROM public.ledger_trigger_log ORDER BY scope, timezone',
+						)
+					).rows,
+				).toStrictEqual([
+					{ scope: schema, timezone: 'UTC' },
+					{ scope: 'dbsp_meta', timezone: 'Pacific/Honolulu' },
+					{ scope: 'dbsp_meta', timezone: 'UTC' },
+				]);
+				expect(initializationClients.length).toBeGreaterThan(1);
+				expect(new Set(initializationClients).size).toBe(
+					initializationClients.length,
+				);
+			} finally {
+				await pool.end();
+				await admin.query(`DROP DATABASE ${quoteIdent(database)}`);
+			}
+		});
+
 		it('refuses an enabled applicable event trigger and permits an unrelated event', async () => {
 			const pool = removalPool;
 			const name = 'late_drop_event_trigger';

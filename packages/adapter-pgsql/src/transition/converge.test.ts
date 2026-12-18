@@ -255,7 +255,6 @@ import {
 	PgMigrateRefusalError,
 	type PgMigrateResult,
 } from './converge.js';
-import { rollbackPgOutcomeGroup } from './outcome-protocol.js';
 
 function emptyModel(): ModelIR {
 	const tables = new Map(
@@ -1825,7 +1824,7 @@ describe('migratePgInternal refusal boundary', () => {
 		expect(apply).not.toHaveBeenCalled();
 	});
 
-	it('destroys a client after an application-step callback and releases one with no steps', async () => {
+	it('discards the owned client for no-drift with or without application steps', async () => {
 		mocks.compare.mockResolvedValue({ changes: [] });
 		const callbackClient = client();
 		await expect(
@@ -1854,7 +1853,7 @@ describe('migratePgInternal refusal boundary', () => {
 		await expect(
 			migratePgInternal(poolFor(untouchedClient), emptyModel()),
 		).resolves.toMatchObject({ kind: 'no-drift' });
-		expect(untouchedClient.release).toHaveBeenCalledWith(undefined);
+		expect(untouchedClient.release).toHaveBeenCalledWith(true);
 	});
 
 	it.each(['once', Object.create(null)])(
@@ -3135,7 +3134,7 @@ describe('migratePgInternal refusal boundary', () => {
 		});
 	});
 
-	it('reports a held session lock as busy without discarding the client', async () => {
+	it('reports a held session lock as busy and discards its checkout', async () => {
 		const testClient = client();
 		mocks.lock.mockResolvedValue({ kind: 'busy' });
 
@@ -3145,7 +3144,8 @@ describe('migratePgInternal refusal boundary', () => {
 			refusal: 'busy',
 		});
 		expect(mocks.currency).not.toHaveBeenCalled();
-		expect(testClient.release).toHaveBeenCalledWith(undefined);
+		expect(mocks.unlock).not.toHaveBeenCalled();
+		expect(testClient.release).toHaveBeenCalledWith(true);
 	});
 
 	it('discards a client whose ledger lock acquisition is undetermined', async () => {
@@ -5223,6 +5223,7 @@ describe('migratePgInternal refusal boundary', () => {
 	});
 
 	it('surfaces partially applied executor steps', async () => {
+		const testClient = client();
 		mocks.compare.mockResolvedValue({ changes: [change('create_table')] });
 		mocks.createStep.mockImplementation(
 			({ change: input }: { change: Record<string, unknown> }) =>
@@ -5235,12 +5236,15 @@ describe('migratePgInternal refusal boundary', () => {
 			notStartedStepKeys: ['converge:1'],
 		});
 
-		await expect(migratePgInternal(poolFor(), emptyModel())).resolves.toEqual({
+		await expect(
+			migratePgInternal(poolFor(testClient), emptyModel()),
+		).resolves.toEqual({
 			kind: 'partially-applied',
 			detail: 'second step failed',
 			completedStepKeys: ['converge:0'],
 			notStartedStepKeys: ['converge:1'],
 		});
+		expect(testClient.release).toHaveBeenCalledExactlyOnceWith(true);
 	});
 
 	it('destroys the client when the ledger lock release is unconfirmed', async () => {
@@ -5304,6 +5308,7 @@ describe('migratePgInternal refusal boundary', () => {
 	});
 
 	it('refuses an execution-failed executor outcome with its detail unchanged', async () => {
+		const testClient = client();
 		mocks.compare.mockResolvedValue({ changes: [change('create_table')] });
 		mocks.createStep.mockImplementation(
 			({ change: input }: { change: Record<string, unknown> }) =>
@@ -5315,11 +5320,13 @@ describe('migratePgInternal refusal boundary', () => {
 		});
 
 		await expect(
-			migratePgInternal(poolFor(), emptyModel()),
+			migratePgInternal(poolFor(testClient), emptyModel()),
 		).rejects.toMatchObject({
 			refusal: 'execution-refused',
 			detail: 'the executor detail',
 		});
+		expect(mocks.unlock).toHaveBeenCalledBefore(vi.mocked(testClient.release));
+		expect(testClient.release).toHaveBeenCalledExactlyOnceWith(true);
 	});
 
 	it('passes no atomic group when converge creates no table', async () => {
@@ -5375,14 +5382,15 @@ describe('migratePgInternal refusal boundary', () => {
 		});
 	});
 
-	it('releases a converge client with its outcome-session compromise marker', async () => {
+	it('discards a converge client with the recorded compromise even after a callback', async () => {
 		const testClient = client();
+		const rollbackError = Object.assign(new Error('rollback rejected'), {
+			code: 'XX000',
+		});
+		let callbackRan = false;
 		(testClient.query as ReturnType<typeof vi.fn>).mockImplementation(
 			async (sql: string) => {
-				if (sql === 'ROLLBACK')
-					throw Object.assign(new Error('rollback rejected'), {
-						code: 'XX000',
-					});
+				if (sql === 'ROLLBACK' && callbackRan) throw rollbackError;
 				if (sql === 'SHOW server_version_num')
 					return { rows: [{ server_version_num: '150000' }] };
 				if (sql === 'SELECT current_database() AS database_id')
@@ -5390,13 +5398,29 @@ describe('migratePgInternal refusal boundary', () => {
 				return { rows: [] };
 			},
 		);
-		await rollbackPgOutcomeGroup(testClient);
 		mocks.compare.mockResolvedValue({ changes: [] });
-		await migratePgInternal(poolFor(testClient), emptyModel());
+		const inspect = vi.fn(async () => {
+			callbackRan = true;
+			return 'healthy' as const;
+		});
+		await expect(
+			migratePgInternal(poolFor(testClient), emptyModel(), {
+				mode: 'check',
+				steps: [
+					{
+						kind: 'assert',
+						id: 'compromised-session-check',
+						digest: 'v1',
+						phase: 'after-generated-ddl',
+						inspect,
+						apply: async () => undefined,
+					},
+				],
+			}),
+		).rejects.toMatchObject({ refusal: 'application-step-failed' });
+		expect(inspect).toHaveBeenCalledOnce();
 		expect(mocks.unlock).not.toHaveBeenCalled();
-		expect(testClient.release).toHaveBeenCalledWith(
-			expect.objectContaining({ message: 'rollback rejected' }),
-		);
+		expect(testClient.release).toHaveBeenCalledExactlyOnceWith(rollbackError);
 	});
 });
 

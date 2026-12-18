@@ -3,6 +3,8 @@ import {
 	PgRawSqlTransactionControlError,
 } from '@dbsp/adapter-pgsql';
 import { createOrm, schema } from '@dbsp/core';
+import { compiledQueryFromProjection } from '@dbsp/types/adapter-sdk';
+import { Pool } from 'pg';
 import {
 	afterAll,
 	beforeAll,
@@ -12,6 +14,7 @@ import {
 	it,
 	vi,
 } from 'vitest';
+import { encodeResultProjection } from '../../packages/adapter-pgsql/src/result-projection.js';
 import {
 	closeTestDb,
 	createSchema,
@@ -108,6 +111,51 @@ describe('PgAdapter borrowed client ownership', () => {
 	afterAll(async () => {
 		await dropSchema(SCHEMA);
 		await closeTestDb();
+	});
+
+	it('reuses the pool client after an ordinary query and a transaction', async () => {
+		const binaryConfig = {
+			connectionString: process.env.DATABASE_URL,
+			max: 1,
+			binary: true,
+		};
+		const pool = new Pool(binaryConfig);
+		const adapter = createPgAdapter(pool);
+		const sql = 'SELECT pg_backend_pid()::text AS pid';
+		const checkout = async () =>
+			(await pool.query<{ pid: string }>(sql)).rows[0]!;
+		try {
+			const before = await checkout();
+			// Binary pools make ordinary execution select the physical client's parser.
+			const duringQuery = await adapter.execute(
+				compiledQueryFromProjection<{ pid: string }>({
+					sql,
+					parameters: [],
+					columnMetadata: new Map(),
+					resultProjection: encodeResultProjection(sql, {
+						targets: [{ name: 'pid' }],
+					}),
+				}),
+			);
+			const afterQuery = await checkout();
+			expect(await adapter.executeRaw<{ pid: string }>(sql)).toStrictEqual([
+				afterQuery,
+			]);
+			const afterRaw = await checkout();
+			const duringTransaction = await adapter.transaction((tx) =>
+				tx.executeRaw<{ pid: string }>(sql),
+			);
+			const afterTransaction = await checkout();
+			expect(duringQuery).toStrictEqual([before]);
+			expect(duringTransaction).toStrictEqual([afterRaw]);
+			expect({ afterQuery, afterRaw, afterTransaction }).toStrictEqual({
+				afterQuery: before,
+				afterRaw: before,
+				afterTransaction: before,
+			});
+		} finally {
+			await pool.end();
+		}
 	});
 
 	it('locks pg PoolClient _txStatus values used by adapter.inTransaction', async () => {

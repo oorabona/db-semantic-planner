@@ -6384,7 +6384,15 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					releaseError = cleanupReleaseReason(error);
 					throw error;
 				} finally {
-					this.releaseClient(client, releaseError);
+					// A DDL event trigger can leave session state even after rollback.
+					const discardReason =
+						releaseError ??
+						transactionSessions.get(client)?.failure ??
+						(hasPreparedStatementQuarantine(client) ||
+						rawClientExposures.has(client)
+							? undefined
+							: true);
+					this.releaseClient(client, discardReason);
 				}
 			})(),
 			childObserver,

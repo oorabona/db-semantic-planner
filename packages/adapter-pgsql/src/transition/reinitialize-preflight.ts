@@ -88,13 +88,14 @@ function releasePreflightClient(
 	failed: boolean,
 	failure: unknown,
 	rollbackFailed: boolean,
+	discardClient = false,
 ): void {
 	client.release?.(
 		!failed ||
 			(!rollbackFailed &&
 				(isConfirmedPgServerError(failure) ||
 					isPgDatabaseReadOnlyError(failure)))
-			? undefined
+			? discardClient || undefined
 			: failure instanceof Error
 				? failure
 				: new Error(String(failure)),
@@ -835,6 +836,7 @@ async function processScope(
 	observer: ReinitializePreflightObserver | undefined,
 	beforeFirstWrite?: BeforeFirstWrite,
 	lineageMismatchPolicy: LineageMismatchPolicy = 'archive',
+	discardClient = false,
 ): Promise<ConvergeInitializationScopeReport> {
 	const client = await pool.connect();
 	let begun = false;
@@ -1042,7 +1044,13 @@ async function processScope(
 			failureStep,
 		);
 	} finally {
-		releasePreflightClient(client, failed, releaseFailure, rollbackFailed);
+		releasePreflightClient(
+			client,
+			failed,
+			releaseFailure,
+			rollbackFailed,
+			discardClient,
+		);
 	}
 }
 
@@ -1100,6 +1108,8 @@ async function runPgReinitializePreflightInternal(
 	ReinitializePreflightReport | ConvergeInitializationScopeOnlyReport
 > {
 	const homes = homesFor(options.schemas);
+	// Initialization for migratePg owns these checkouts until disposal.
+	const discardClients = output === undefined;
 	const inspectionClient = await options.pool.connect();
 	let inspections: readonly ReinitializePreflightScopeInspection[];
 	let inspectionBegun = false;
@@ -1146,6 +1156,7 @@ async function runPgReinitializePreflightInternal(
 			failed,
 			releaseFailure,
 			rollbackFailed,
+			discardClients,
 		);
 	}
 	const markerFailure = inspections.find(
@@ -1180,6 +1191,7 @@ async function runPgReinitializePreflightInternal(
 			options.observer,
 			beforeFirstWrite,
 			lineageMismatchPolicy,
+			discardClients,
 		);
 	const scopes = await processScopes(inspections, process);
 	if (scopes.some((scope) => scope.outcome === 'failed'))
