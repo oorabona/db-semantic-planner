@@ -432,6 +432,28 @@ export function catalogTypeFromDeclaration(declaration: string): string {
 	return catalogElementNames.get(base) ?? base;
 }
 
+function fixedWidthCastTarget(
+	base: string,
+	type: SplitDbType,
+): string | undefined {
+	const suffix = type.isArray ? '[]' : '';
+	if (base === 'char' || base === 'character' || base === 'bpchar')
+		return `text${suffix}`;
+	if (base === 'bit' && type.modifier !== undefined)
+		return `bit varying${suffix}`;
+	return undefined;
+}
+
+/** Identify where the existing cast policy can widen the built-in array type. */
+export function fixedWidthArrayCastTarget(
+	declaration: string,
+): string | undefined {
+	const type = splitDbType(declaration);
+	return type.isArray
+		? fixedWidthCastTarget(normalizeBase(type.base).toLowerCase(), type)
+		: undefined;
+}
+
 /**
  * Return a truncation-safe PostgreSQL CAST target for a database type string.
  */
@@ -445,11 +467,10 @@ export function dbTypeCastTarget(originalDbType: string): string {
 		return hasModifier ? `varchar${arraySuffix}` : originalDbType;
 	}
 
-	if (base === 'char' || base === 'character' || base === 'bpchar') {
-		return `text${arraySuffix}`;
-	}
+	const fixedWidthTarget = fixedWidthCastTarget(base, split);
+	if (fixedWidthTarget !== undefined) return fixedWidthTarget;
 
-	if (base === 'bit' || base === 'bit varying' || base === 'varbit') {
+	if (base === 'bit varying' || base === 'varbit') {
 		return hasModifier ? `bit varying${arraySuffix}` : originalDbType;
 	}
 

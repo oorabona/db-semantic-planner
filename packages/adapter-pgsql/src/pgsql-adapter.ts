@@ -85,12 +85,19 @@ import {
 	getTrustedNqlRelationFilterFields,
 	isNqlBindingRef,
 	issuedValueMark,
+	issueValue,
 	markPlannedReport,
+	NQL_BINDING_ARRAY_CELLS,
+	NQL_BINDING_PRODUCER,
+	NQL_BINDING_SUBMITTED_SQL,
+	type NqlBindingProducer,
 	recordCursorCells,
 	resolveDeclaredRelationPath,
 } from '@dbsp/types/internal';
 import type { Node, SelectStmt } from '@pgsql/types';
 import type {
+	FieldDef,
+	Query as PgDriverQuery,
 	Pool,
 	PoolClient,
 	QueryConfig,
@@ -138,7 +145,19 @@ import {
 	defaultFkDerivation,
 	type FkColumnDerivation,
 } from './assert-field.js';
-import { andExpr, selectStmt, stringNode } from './ast-helpers.js';
+import {
+	andExpr,
+	funcCall,
+	integerNode,
+	selectStmt,
+	sqlColumnRef,
+	sqlColumnRefStar,
+	sqlRangeVar,
+	sqlResTarget,
+	stringConstNode,
+	stringNode,
+	typeCast,
+} from './ast-helpers.js';
 import {
 	type BindingNameRegistry,
 	emittedBindName,
@@ -165,6 +184,7 @@ import {
 } from './compiler-template.js';
 import {
 	dbTypeCastTarget,
+	fixedWidthArrayCastTarget,
 	renderColumnDbType,
 	splitQualifiedIdentifier,
 	validateDbType,
@@ -192,7 +212,14 @@ import {
 	type IntrospectionOptions,
 	introspectWithExecutor as introspectDb,
 } from './introspection.js';
-import { rebindReturnedCell } from './json-array-cells.js';
+import {
+	encodeReturnedArrayEvidence,
+	nqlArrayTypeCatalog,
+	type ReturnedArrayCell,
+	type ReturnedArrayEvidence,
+	rebindReturnedCell,
+	verifyReturnedArray,
+} from './json-array-cells.js';
 import {
 	decodeMatchInput,
 	matchInputResultFor,
@@ -224,9 +251,11 @@ import {
 } from './prepared-statements.js';
 import {
 	assertNqlProjectionNames,
+	compiledStatementAst,
 	finalizeEnvelope,
 	fromCompiledQuery,
 	fromOutputDescriptors,
+	outputKeyMapFor,
 	type ProjectionEnvelope,
 	preserveOneToOne,
 	projectNamedFields,
@@ -243,7 +272,10 @@ import {
 	type BoundResultSlot,
 	bindResultProjection,
 	encodeResultProjection,
+	fixedResultSlots,
 	materializeResultRow,
+	type ResultProjection,
+	type ResultSlot,
 	requireResultFields,
 	requireResultRowWidth,
 	requiresTextResultFormat,
@@ -254,6 +286,163 @@ import {
 type TextFieldParser = (value: string) => unknown;
 type DeferredFieldParser = (value: string | Buffer) => unknown;
 type ResultDecodingMode = boolean | 'cursor' | 'cursor-text';
+type NqlArrayCaptureSlot = {
+	readonly key: string;
+	readonly column: string;
+};
+const NQL_ARRAY_CAPTURE_OUTPUT = '__dbsp_binding_cells';
+type NqlArrayCapture = {
+	readonly producer: string;
+	readonly slots: readonly NqlArrayCaptureSlot[];
+	readonly sql: string;
+	readonly arrayInput: readonly ArrayInputSite[] | undefined;
+	readonly mutationCommand?: 'INSERT' | 'UPDATE' | 'DELETE';
+	readonly recordSql: (sql: string) => void;
+};
+type NqlArrayObservation =
+	| { readonly rows: readonly (readonly ReturnedArrayEvidence[])[] }
+	| { readonly missingKey: string; readonly reason?: string };
+const capturedNqlArrayResults = new WeakMap<object, NqlArrayObservation>();
+
+/** An absent or repeated output label supplies no position. */
+function uniqueNqlFieldPositions<T>(
+	fields: readonly T[],
+	label: (field: T) => string | undefined,
+): ReadonlyMap<string, number | undefined> {
+	const positions = new Map<string, number | undefined>();
+	for (const [index, field] of fields.entries()) {
+		const name = label(field);
+		if (name !== undefined)
+			positions.set(name, positions.has(name) ? undefined : index);
+	}
+	return positions;
+}
+
+/** Remove the private suffix before pg selects or invokes any public parser. */
+function observeNqlArrayResult<T extends QueryResultRow>(
+	statement: PgDriverQuery<T>,
+	capture: NqlArrayCapture,
+): () => NqlArrayObservation {
+	type RowDescription = {
+		readonly fields: readonly FieldDef[];
+		readonly fieldCount: number;
+	};
+	type DataRow = {
+		readonly fields: readonly (string | null)[];
+		readonly fieldCount: number;
+	};
+	const query = statement as typeof statement & {
+		handleRowDescription(message: RowDescription): void;
+		handleDataRow(message: DataRow): void;
+	};
+	const describe = query.handleRowDescription.bind(query);
+	const data = query.handleDataRow.bind(query);
+	const rows: ReturnedArrayEvidence[][] = [];
+	let positions: number[] = [];
+	let width: number | undefined;
+	let missingKey: string | undefined;
+	let reason: string | undefined;
+	const firstKey = capture.slots[0]!.key;
+	query.handleRowDescription = (message) => {
+		const hasProof = message.fields.at(-1)?.name === NQL_ARRAY_CAPTURE_OUTPUT;
+		width = message.fields.length - Number(hasProof);
+		const publicFields = message.fields.slice(0, width);
+		const publicPositions = uniqueNqlFieldPositions(
+			publicFields,
+			(field) => field.name,
+		);
+		positions = capture.slots.map(
+			({ column }) => publicPositions.get(column) ?? -1,
+		);
+		missingKey ??= hasProof
+			? capture.slots[positions.indexOf(-1)]?.key
+			: firstKey;
+		describe({
+			...message,
+			fields: publicFields,
+			fieldCount: width,
+		});
+	};
+	query.handleDataRow = (message) => {
+		const publicWidth = width ?? 0;
+		if (missingKey === undefined) {
+			const field = message.fields[publicWidth];
+			let payloads: unknown;
+			if (
+				width !== undefined &&
+				message.fields.length === width + 1 &&
+				field != null
+			) {
+				try {
+					payloads = JSON.parse(field);
+				} catch {
+					missingKey = firstKey;
+				}
+			}
+			if (!Array.isArray(payloads) || payloads.length !== positions.length) {
+				missingKey = firstKey;
+			} else {
+				const evidence: ReturnedArrayEvidence[] = [];
+				for (const [index, position] of positions.entries()) {
+					const payload: unknown = payloads[index];
+					const [status, textBase64, binaryBase64, widening, encoding] =
+						Array.isArray(payload) ? payload : [];
+					if (
+						status !== 'array' ||
+						(message.fields[position] === null
+							? textBase64 !== null
+							: typeof textBase64 !== 'string') ||
+						typeof binaryBase64 !== 'string' ||
+						typeof encoding !== 'string' ||
+						(widening !== null &&
+							(!Array.isArray(widening) ||
+								widening.length !== 3 ||
+								!Number.isInteger(widening[0]) ||
+								widening[0] <= 0 ||
+								typeof widening[1] !== 'string' ||
+								typeof widening[2] !== 'string'))
+					) {
+						missingKey = capture.slots[index]!.key;
+						if (status === 'scalar')
+							reason =
+								'PostgreSQL returned a scalar where a native array was declared';
+						else if (status === 'temporal')
+							reason = 'replaying a non-null temporal array is unsupported';
+						else if (status === 'missingSender')
+							reason =
+								'the PostgreSQL array element type lacks a binary send function';
+						break;
+					}
+					evidence.push({
+						textBase64,
+						binaryBase64,
+						encoding,
+						...(widening !== null && {
+							widening: {
+								replayOid: widening[0],
+								sourceSchema: widening[1],
+								sourceType: widening[2],
+							},
+						}),
+					});
+				}
+				if (missingKey === undefined) rows.push(evidence);
+			}
+		}
+		data({
+			...message,
+			fields: message.fields.slice(0, publicWidth),
+			fieldCount: publicWidth,
+		});
+	};
+	return () =>
+		missingKey === undefined && width !== undefined
+			? { rows }
+			: {
+					missingKey: missingKey ?? firstKey,
+					...(reason !== undefined && { reason }),
+				};
+}
 const selectedNumericTextParsers = new WeakMap<
 	object,
 	ReadonlyMap<number, TextFieldParser>
@@ -340,6 +529,7 @@ import {
 	declaredTable,
 	identifierText,
 	queryLocal,
+	type SqlIdentifier,
 } from './sql-identifier.js';
 import {
 	commonTableExpression,
@@ -374,6 +564,7 @@ type StreamRowMapper<T> = {
 };
 
 const MAX_NQL_RUNTIME_BINDING_VALUES_PARAMETERS = 32_000;
+const MAX_POSTGRESQL_RESULT_COLUMNS = 1_664;
 
 const PGSQL_CONNECTION_AVAILABLE: ConnectionAvailability = {
 	status: 'available',
@@ -587,6 +778,7 @@ type StatementExecutionOptions = {
 	readonly textResults?: ResultDecodingMode;
 	readonly rawSqlStatement?: boolean;
 	readonly arrayInput?: ArrayInputCheck;
+	readonly nqlArrayCapture?: NqlArrayCapture;
 };
 
 type ClientTransactionSuccessAction = 'commit' | 'rollback';
@@ -2853,6 +3045,535 @@ function runtimeBindingCast(arg: Node, pgType: string): Node {
 	};
 }
 
+function refuseNqlArrayCapture(
+	producer: string,
+	key: string,
+	reason = 'cannot read PostgreSQL array text from the producer projection',
+): never {
+	throw new InvalidOperationError(`NQL binding ${producer}.${key}`, reason);
+}
+
+function nqlArrayEvidenceTarget(values: readonly Node[]): Node {
+	return sqlResTarget(
+		typeCast(
+			funcCall(
+				['pg_catalog', 'array_to_json'],
+				[{ A_ArrayExpr: { elements: [...values] } }],
+			),
+			'pg_catalog.text',
+		),
+		queryLocal(NQL_ARRAY_CAPTURE_OUTPUT),
+	);
+}
+
+function nqlArraySnapshotOrder(
+	statement: SelectStmt,
+	fields: readonly { readonly name: string }[],
+	row: SqlIdentifier,
+	producer: string,
+	key: string,
+): {
+	readonly statement: SelectStmt;
+	readonly orderBy: Node[];
+	readonly hideSortTargets: boolean;
+} {
+	const order = statement.sortClause ?? [];
+	if (order.length === 0)
+		return { statement, orderBy: [], hideSortTargets: false };
+	if ((statement.lockingClause?.length ?? 0) > 0) {
+		throw new InvalidOperationError(
+			`NQL binding ${producer}.${key}`,
+			'cannot preserve the result order of a row-locking producer',
+		);
+	}
+
+	const targetList = [...(statement.targetList ?? [])];
+	const publicPositions = uniqueNqlFieldPositions(
+		fields,
+		(field) => field.name,
+	);
+	const projectedColumns = new Map<string, { index: number; name: string }>();
+	const wildcards = new Map<string, number>();
+	const singleRange =
+		statement.fromClause?.length === 1 ? statement.fromClause[0] : undefined;
+	const rangeName =
+		singleRange && 'RangeVar' in singleRange
+			? (singleRange.RangeVar.alias?.aliasname ?? singleRange.RangeVar.relname)
+			: undefined;
+	const indexWildcard = (qualifier: readonly Node[], index: number) => {
+		const key = JSON.stringify(qualifier);
+		if (!wildcards.has(key)) wildcards.set(key, index);
+	};
+	for (const [index, target] of targetList.entries()) {
+		if (!('ResTarget' in target) || target.ResTarget.val === undefined)
+			continue;
+		const value = target.ResTarget.val;
+		if (!('ColumnRef' in value)) continue;
+		const parts = value.ColumnRef.fields ?? [];
+		const last = parts.at(-1);
+		if (last === undefined) continue;
+		if ('A_Star' in last) {
+			indexWildcard(parts.slice(0, -1), index);
+			if (parts.length === 1 && rangeName !== undefined)
+				indexWildcard([{ String: { sval: rangeName } }], index);
+			continue;
+		}
+		const name =
+			target.ResTarget.name ??
+			('String' in last ? last.String.sval : undefined);
+		if (name === undefined || publicPositions.get(name) === undefined) continue;
+		const key = JSON.stringify(parts);
+		if (!projectedColumns.has(key)) projectedColumns.set(key, { name, index });
+	}
+	const privateLabels = new Set(publicPositions.keys());
+	const hiddenTargets = new Map<string, SqlIdentifier>();
+	const orderBy = order.map((item) => {
+		if (!('SortBy' in item) || item.SortBy.node === undefined)
+			return refuseNqlArrayCapture(producer, key);
+		const reference = item.SortBy.node;
+		if (!('ColumnRef' in reference))
+			return refuseNqlArrayCapture(producer, key);
+		const names = reference.ColumnRef.fields ?? [];
+		const first = names[0];
+		if (
+			names.length === 1 &&
+			first &&
+			'String' in first &&
+			first.String.sval !== undefined
+		) {
+			const name = first.String.sval;
+			if (publicPositions.get(name) !== undefined)
+				return {
+					SortBy: { ...item.SortBy, node: sqlColumnRef(queryLocal(name), row) },
+				};
+		}
+		const referenceKey = JSON.stringify(names);
+		const projected = projectedColumns.get(referenceKey);
+		const finalPart = names.at(-1);
+		const wildcardName =
+			finalPart && 'String' in finalPart ? finalPart.String.sval : undefined;
+		const wildcardIndex =
+			wildcardName !== undefined &&
+			publicPositions.get(wildcardName) !== undefined
+				? wildcards.get(JSON.stringify(names.slice(0, -1)))
+				: undefined;
+		const projectedName =
+			wildcardIndex !== undefined &&
+			(projected === undefined || wildcardIndex < projected.index)
+				? wildcardName
+				: projected?.name;
+		if (projectedName !== undefined)
+			return {
+				SortBy: {
+					...item.SortBy,
+					node: sqlColumnRef(queryLocal(projectedName), row),
+				},
+			};
+		const hidden = hiddenTargets.get(referenceKey);
+		if (hidden !== undefined)
+			return {
+				SortBy: { ...item.SortBy, node: sqlColumnRef(hidden, row) },
+			};
+		if (
+			fields.length !== statement.targetList?.length ||
+			publicPositions.size !== fields.length ||
+			statement.distinctClause !== undefined ||
+			statement.op !== undefined ||
+			wildcards.size > 0 ||
+			// The outer SELECT needs the proof and a target for this hidden sort key.
+			targetList.length + 1 >= MAX_POSTGRESQL_RESULT_COLUMNS
+		)
+			return refuseNqlArrayCapture(producer, key);
+		let index = targetList.length;
+		while (privateLabels.has(`nql_binding_order_${index}`)) index++;
+		const alias = `nql_binding_order_${index}`;
+		const aliasIdentifier = queryLocal(alias);
+		privateLabels.add(alias);
+		hiddenTargets.set(referenceKey, aliasIdentifier);
+		targetList.push(sqlResTarget(reference, aliasIdentifier));
+		return {
+			SortBy: { ...item.SortBy, node: sqlColumnRef(aliasIdentifier, row) },
+		};
+	});
+	const hideSortTargets = targetList.length !== statement.targetList?.length;
+	return {
+		statement: hideSortTargets ? { ...statement, targetList } : statement,
+		orderBy,
+		hideSortTargets,
+	};
+}
+
+function nqlArrayCaptureQuery(
+	query: CompiledQuery,
+	projection: ResultProjection | undefined,
+	producer: NqlBindingProducer,
+	model: ModelIR | undefined,
+	schemaName: string | undefined,
+): NqlArrayCapture | undefined {
+	const { columns, columnTypes, declaredOutputs } = producer.schema;
+	const arrays = new Map<
+		string,
+		{ declared: string; replay: string } | undefined
+	>();
+	const recordArray = (column: string, declared: string) => {
+		const replay = fixedWidthArrayCastTarget(declared);
+		arrays.set(column, replay === undefined ? undefined : { declared, replay });
+	};
+	for (const column of columns) {
+		const typed = columnTypes?.[column];
+		if (typed !== undefined) {
+			if (typed.kind === 'column' && declaredNativeArray(typed)) {
+				recordArray(
+					column,
+					renderColumnDbType(
+						{ ...typed, name: column, nullable: true },
+						runtimeCastTargetSchema(schemaName),
+					),
+				);
+			}
+			continue;
+		}
+		const output = declaredOutputs?.find(
+			(candidate) => candidate.outputKey === column,
+		);
+		if (output?.source.kind !== 'modelColumn' || output.shape.kind !== 'scalar')
+			continue;
+		const source = output.source;
+		const sourceTable =
+			model === undefined
+				? undefined
+				: findRuntimeBindingSourceTable(model, source.table);
+		const declared = sourceTable?.columns.find(
+			({ name }) => name === source.column,
+		);
+		if (
+			sourceTable !== undefined &&
+			declared !== undefined &&
+			declaredNativeArray(declared)
+		) {
+			recordArray(
+				column,
+				renderColumnDbType(declared, runtimeCastTargetSchema(schemaName)),
+			);
+		}
+	}
+	const arrayKeys = [...arrays.keys()];
+	if (arrayKeys.length === 0) return undefined;
+
+	const firstKey = arrayKeys[0]!;
+	const ast = compiledStatementAst(query);
+	if (ast === undefined) return refuseNqlArrayCapture(producer.name, firstKey);
+	const targets =
+		projection !== undefined && 'targets' in projection
+			? projection.targets.flatMap<ResultSlot>((target) =>
+					'range' in target ? target.range : [target],
+				)
+			: projection === undefined
+				? []
+				: (fixedResultSlots(projection) ?? []);
+	const outputs = outputKeyMapFor(query);
+	const fields =
+		targets.length > 0
+			? targets.flatMap(({ key, name }) =>
+					name === undefined
+						? []
+						: [{ name, key: key ?? outputs?.get(name) ?? name }],
+				)
+			: Array.from(outputs ?? [], ([name, key]) => ({ name, key }));
+	if (fields.length >= MAX_POSTGRESQL_RESULT_COLUMNS)
+		return refuseNqlArrayCapture(producer.name, firstKey);
+	const fieldsByKey = uniqueNqlFieldPositions(fields, (field) => field.key);
+	const fieldsByName = uniqueNqlFieldPositions(fields, (field) => field.name);
+	const arrayFields = arrayKeys.map((key) => {
+		const position = fieldsByKey.get(key);
+		const match = position === undefined ? undefined : fields[position];
+		if (match === undefined || fieldsByName.get(match.name) !== position)
+			return refuseNqlArrayCapture(producer.name, key);
+		return match;
+	});
+	const slots = arrayFields.map(({ key, name }) => ({
+		key,
+		column: name,
+	}));
+	let statement: Node;
+	let mutationCommand: NqlArrayCapture['mutationCommand'];
+	if ('SelectStmt' in ast) {
+		const source = queryLocal('nql_binding_source');
+		const row = queryLocal('nql_binding_row');
+		const ordered = nqlArraySnapshotOrder(
+			ast.SelectStmt,
+			fields,
+			row,
+			producer.name,
+			firstKey,
+		);
+		// Keep DISTINCT, ordering, and expression evaluation inside the original read.
+		const projected = selectStmt({
+			targetList: [sqlResTarget(sqlColumnRefStar(source))],
+			from: [
+				{
+					RangeSubselect: {
+						subquery: { SelectStmt: ordered.statement },
+						alias: { aliasname: identifierText(source) },
+					},
+				},
+			],
+			offset: integerNode(0),
+		});
+		statement = selectStmt({
+			targetList: [
+				...(ordered.hideSortTargets
+					? fields.map(({ name }) =>
+							sqlResTarget(sqlColumnRef(queryLocal(name), row)),
+						)
+					: [sqlResTarget(sqlColumnRefStar(row))]),
+				nqlArrayEvidenceTarget(
+					arrayFields.map(({ name, key }) =>
+						encodeReturnedArrayEvidence(
+							sqlColumnRef(queryLocal(name), row),
+							arrays.get(key),
+						),
+					),
+				),
+			],
+			from: [
+				{
+					RangeSubselect: {
+						subquery: projected,
+						alias: { aliasname: identifierText(row) },
+					},
+				},
+				nqlArrayTypeCatalog(),
+			],
+			orderBy: ordered.orderBy,
+		});
+	} else {
+		const mutation =
+			'InsertStmt' in ast
+				? ast.InsertStmt
+				: 'UpdateStmt' in ast
+					? ast.UpdateStmt
+					: 'DeleteStmt' in ast
+						? ast.DeleteStmt
+						: undefined;
+		if (mutation?.returningClause?.exprs === undefined)
+			return refuseNqlArrayCapture(producer.name, firstKey);
+		const returned = queryLocal('nql_binding_returned');
+		mutationCommand =
+			'InsertStmt' in ast
+				? 'INSERT'
+				: 'UpdateStmt' in ast
+					? 'UPDATE'
+					: 'DELETE';
+		statement = selectStmt({
+			withClause: {
+				ctes: [commonTableExpression(identifierText(returned), ast)],
+			},
+			targetList: [
+				sqlResTarget(sqlColumnRefStar(returned)),
+				nqlArrayEvidenceTarget(
+					arrayFields.map(({ name, key }) =>
+						encodeReturnedArrayEvidence(
+							sqlColumnRef(queryLocal(name), returned),
+							arrays.get(key),
+						),
+					),
+				),
+			],
+			from: [sqlRangeVar(returned), nqlArrayTypeCatalog()],
+		});
+	}
+	const sql = deparseQuoted(statement);
+	let arrayInput: readonly ArrayInputSite[] | undefined;
+	if (mutationCommand === undefined) {
+		arrayInput = arrayInputSites(statement, sql);
+	} else {
+		// The mutation is unchanged inside its CTE. A new SELECT ancestor must
+		// not turn function arguments in that mutation into read guard sites.
+		const mutationSql = deparseQuoted(ast);
+		const offset = sql.indexOf(mutationSql);
+		if (offset < 0) return refuseNqlArrayCapture(producer.name, firstKey);
+		arrayInput = arrayInputSites(ast, mutationSql)?.map((site) => ({
+			...site,
+			offset: site.offset + offset,
+		}));
+	}
+	return {
+		producer: producer.name,
+		slots,
+		sql: annotateArrayInputSql(sql, arrayInput),
+		arrayInput,
+		...(mutationCommand !== undefined && { mutationCommand }),
+		recordSql(sql) {
+			issueValue(query, NQL_BINDING_SUBMITTED_SQL, sql);
+		},
+	};
+}
+
+function declaredNativeArray(column: {
+	readonly originalDbType?: string;
+	readonly originalDbTypeSchema?: string;
+}): boolean {
+	const type = column.originalDbType?.trim();
+	if (type === undefined) return false;
+	return (
+		isKnownNativeArrayType(type) ||
+		(column.originalDbTypeSchema === 'pg_catalog' &&
+			isKnownNativeArrayType(`pg_catalog.${type}`))
+	);
+}
+
+function replayNativeArray(encoded: Node, type: string): Node {
+	const replay = queryLocal('typed_array');
+	const cell = queryLocal('cell');
+	const bytes = funcCall(
+		['pg_catalog', 'decode'],
+		[
+			funcCall(
+				['pg_catalog', 'jsonb_extract_path_text'],
+				[typeCast(encoded, 'pg_catalog.jsonb'), stringConstNode('0')],
+			),
+			stringConstNode('base64'),
+		],
+	);
+	const text = funcCall(
+		['pg_catalog', 'convert_from'],
+		[bytes, stringConstNode('UTF8')],
+	);
+	// A JSON string in a typed record goes through the type's input function.
+	const record = funcCall(
+		['pg_catalog', 'jsonb_to_record'],
+		[
+			funcCall(
+				['pg_catalog', 'jsonb_build_object'],
+				[stringConstNode('cell'), text],
+			),
+		],
+	);
+	return {
+		SubLink: {
+			subLinkType: 'EXPR_SUBLINK',
+			subselect: selectStmt({
+				targetList: [sqlResTarget(sqlColumnRef(cell, replay))],
+				from: [
+					{
+						RangeFunction: {
+							functions: [{ List: { items: [record] } }],
+							alias: { aliasname: identifierText(replay) },
+							coldeflist: [
+								{
+									ColumnDef: {
+										colname: identifierText(cell),
+										typeName: { names: [stringNode(type)], typemod: -1 },
+									},
+								},
+							],
+						},
+					},
+				],
+			}),
+		},
+	};
+}
+
+function verifiedArrayBindingRows(
+	valuesLists: Node[],
+	binding: NqlRuntimeBinding,
+	rowTypes: readonly (string | undefined)[],
+	arrayTypes: ReadonlyMap<number, ReturnedArrayCell>,
+	name: string,
+): Node {
+	const input = queryLocal('nql_binding_input');
+	const replayed = queryLocal('nql_binding_replayed');
+	const positions = binding.columns.map((_, index) =>
+		queryLocal(`cell_${index}`),
+	);
+	const proofs = queryLocal('cell_proofs');
+	const arrayPositions = positions.filter((_, index) => arrayTypes.has(index));
+	const castRows = selectStmt({
+		targetList: [
+			...positions.map((position, index) => {
+				const value = sqlColumnRef(position, input);
+				return sqlResTarget(
+					arrayTypes.has(index)
+						? replayNativeArray(value, rowTypes[index]!)
+						: value,
+					position,
+				);
+			}),
+			sqlResTarget(
+				funcCall(
+					['pg_catalog', 'jsonb_object'],
+					[
+						{
+							A_ArrayExpr: {
+								elements: arrayPositions.map((position) =>
+									stringConstNode(identifierText(position)),
+								),
+							},
+						},
+						{
+							A_ArrayExpr: {
+								elements: arrayPositions.map((position) =>
+									sqlColumnRef(position, input),
+								),
+							},
+						},
+					],
+				),
+				proofs,
+			),
+		],
+		withClause: {
+			ctes: [
+				commonTableExpression(
+					identifierText(input),
+					{ SelectStmt: { valuesLists } },
+					{
+						columns: positions.map(identifierText),
+					},
+				),
+			],
+		},
+		from: [sqlRangeVar(input)],
+		// Keep the cast once per cell, even when both the proof and result use it.
+		offset: integerNode(0),
+	});
+	return selectStmt({
+		targetList: positions.map((position, index) => {
+			const value = sqlColumnRef(position, replayed);
+			const source = arrayTypes.get(index);
+			return sqlResTarget(
+				source === undefined
+					? value
+					: verifyReturnedArray(
+							value,
+							typeCast(
+								funcCall(
+									['pg_catalog', 'jsonb_extract_path_text'],
+									[
+										sqlColumnRef(proofs, replayed),
+										stringConstNode(identifierText(position)),
+									],
+								),
+								'pg_catalog.jsonb',
+							),
+							source,
+							`NQL binding ${name}.${binding.columns[index]}`,
+						),
+			);
+		}),
+		from: [
+			{
+				RangeSubselect: {
+					subquery: castRows,
+					alias: { aliasname: identifierText(replayed) },
+				},
+			},
+		],
+	});
+}
+
 /**
  * The runtime binding's CTE: `name (columns) AS (anchor [UNION ALL VALUES
  * rows])`. Each row cell is a `ParamRef` numbered after `parameterOffset`,
@@ -2876,12 +3597,44 @@ function runtimeBindingCteNode(
 	}
 	assertRuntimeBindingValuesParameterCount(name, binding, parameterOffset);
 	const parameters: unknown[] = [];
+	const hasProducer =
+		issuedValueMark(binding, NQL_BINDING_PRODUCER) !== undefined;
+	const arrayTypes = new Map<number, ReturnedArrayCell>();
 	let nextParam = parameterOffset + 1;
 	const valuesLists: Node[] = binding.rows.map((row) => ({
 		List: {
 			items: binding.columns.map((column, columnIndex) => {
 				const pgType = rowTypes[columnIndex];
 				const value = row[column];
+				if (
+					hasProducer &&
+					pgType !== undefined &&
+					isKnownNativeArrayType(pgType)
+				) {
+					const cells = issuedValueMark(row, NQL_BINDING_ARRAY_CELLS) as
+						| ReadonlyMap<string, ReturnedArrayCell>
+						| undefined;
+					const cell = cells?.get(column);
+					const prior = arrayTypes.get(columnIndex);
+					if (
+						cell === undefined ||
+						(prior !== undefined &&
+							(prior.typeOid !== cell.typeOid ||
+								prior.widening?.replayOid !== cell.widening?.replayOid ||
+								prior.widening?.sourceSchema !== cell.widening?.sourceSchema ||
+								prior.widening?.sourceType !== cell.widening?.sourceType))
+					) {
+						throw new InvalidOperationError(
+							`NQL binding ${name}.${column}`,
+							'PostgreSQL array text evidence is missing or inconsistent',
+						);
+					}
+					arrayTypes.set(columnIndex, cell);
+					parameters.push(
+						JSON.stringify([cell.textBase64, cell.binaryBase64, cell.encoding]),
+					);
+					return typeCast(createParamRef(nextParam++), 'pg_catalog.text');
+				}
 				// The driver decoded a returned JSON cell into its JSON value; it
 				// goes back as JSON text, or the driver would send an array as a
 				// PostgreSQL array (#1171, #1181). This reads the values pg's default
@@ -2912,7 +3665,15 @@ function runtimeBindingCteNode(
 				'union',
 				true,
 				{ SelectStmt: anchor },
-				{ SelectStmt: { valuesLists } },
+				arrayTypes.size === 0
+					? { SelectStmt: { valuesLists } }
+					: verifiedArrayBindingRows(
+							valuesLists,
+							binding,
+							rowTypes,
+							arrayTypes,
+							name,
+						),
 			),
 			header,
 		),
@@ -5417,20 +6178,44 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const privateSlots = cursorSlotsOf(guardedQuery);
 		const cursorSlots = privateSlots?.length ? privateSlots : undefined;
 		const matchInput = matchInputResultFor(guardedQuery);
+		const producer = issuedValueMark(guardedQuery, NQL_BINDING_PRODUCER) as
+			| NqlBindingProducer
+			| undefined;
+		const nqlArrayCapture =
+			producer === undefined
+				? undefined
+				: nqlArrayCaptureQuery(
+						guardedQuery,
+						projection,
+						producer,
+						this.model,
+						this.schemaName,
+					);
+		if (
+			nqlArrayCapture !== undefined &&
+			(matchInput !== undefined || cursorSlots !== undefined)
+		)
+			refuseNqlArrayCapture(
+				nqlArrayCapture.producer,
+				nqlArrayCapture.slots[0]!.key,
+			);
 		const parameters = parametersForExecution(
 			guardedQuery,
 			statementProjection?.arrayInput,
 		);
 		const arrayInput = arrayInputCheck(
-			statementProjection?.arrayInput,
+			nqlArrayCapture === undefined
+				? statementProjection?.arrayInput
+				: nqlArrayCapture.arrayInput,
 			parameters ?? [],
 		);
 		const result = await this.executeQueryProtectingOpenTransaction<unknown[]>(
-			guardedQuery.sql,
+			nqlArrayCapture?.sql ?? guardedQuery.sql,
 			parameters,
 			{
 				positional: true,
 				...(arrayInput !== undefined && { arrayInput }),
+				...(nqlArrayCapture !== undefined && { nqlArrayCapture }),
 				...(cursorSlots !== undefined
 					? {
 							textResults: requiresTextResultFormat(projection)
@@ -5469,7 +6254,43 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					? result.fields
 					: result.fields.slice(0, cursorStart)
 				: result.fields.slice(2);
+		const arrayObservation =
+			nqlArrayCapture === undefined
+				? undefined
+				: capturedNqlArrayResults.get(result);
+		const arrayRows =
+			arrayObservation && 'rows' in arrayObservation
+				? arrayObservation.rows
+				: undefined;
+		if (
+			nqlArrayCapture !== undefined &&
+			arrayRows?.length !== result.rows.length
+		)
+			refuseNqlArrayCapture(
+				nqlArrayCapture.producer,
+				arrayObservation && 'missingKey' in arrayObservation
+					? arrayObservation.missingKey
+					: nqlArrayCapture.slots[0]!.key,
+				arrayObservation && 'missingKey' in arrayObservation
+					? arrayObservation.reason
+					: undefined,
+			);
 		const slots = bindResultProjection(projection, fields);
+		const resultPositions =
+			nqlArrayCapture === undefined
+				? undefined
+				: uniqueNqlFieldPositions(slots, (slot) => slot.key);
+		const arraySlots = nqlArrayCapture?.slots.map(({ key }) => {
+			const index = resultPositions?.get(key);
+			const field = index === undefined ? undefined : fields[index];
+			if (
+				field === undefined ||
+				!Number.isInteger(field.dataTypeID) ||
+				field.dataTypeID <= 0
+			)
+				return refuseNqlArrayCapture(nqlArrayCapture.producer, key);
+			return { key, typeOid: field.dataTypeID };
+		});
 		if (cursorSlots === undefined) {
 			try {
 				restoreUnconvertedNumericFields(
@@ -5505,9 +6326,27 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				cursorSlots === undefined ? undefined : cursorResultParsers.get(result);
 			rows = returnsRowsWithoutData(guardedQuery)
 				? []
-				: result.rows.map((row) => {
-						if (cursorSlots === undefined)
-							return materializeExecutedResultRow(row, slots);
+				: result.rows.map((row, index) => {
+						if (cursorSlots === undefined) {
+							const data = materializeExecutedResultRow(row, slots);
+							if (arraySlots !== undefined && arrayRows !== undefined) {
+								const cells = new Map<string, ReturnedArrayCell>();
+								for (const [
+									position,
+									{ key, typeOid },
+								] of arraySlots.entries()) {
+									const evidence = arrayRows[index]?.[position];
+									if (evidence === undefined)
+										return refuseNqlArrayCapture(
+											nqlArrayCapture!.producer,
+											key,
+										);
+									cells.set(key, { typeOid, ...evidence });
+								}
+								issueValue(data, NQL_BINDING_ARRAY_CELLS, cells);
+							}
+							return data;
+						}
 						requireResultRowWidth(row, result.fields.length);
 						if (cursorParsers !== undefined) {
 							try {
@@ -5529,7 +6368,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		return {
 			rows,
 			rowCount,
-			...(metadata.command !== undefined ? { command: metadata.command } : {}),
+			...(nqlArrayCapture?.mutationCommand !== undefined
+				? { command: nqlArrayCapture.mutationCommand }
+				: metadata.command !== undefined
+					? { command: metadata.command }
+					: {}),
 			decodedJsonColumns: resultJsonColumns(slots, fields),
 		};
 	}
@@ -8519,6 +9362,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 				options.positional ?? false,
 				options.textResults ?? false,
 				options.arrayInput,
+				options.nqlArrayCapture,
 			);
 			if (client) {
 				const session = transactionSessions.get(client);
@@ -8691,6 +9535,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		positional = false,
 		textResults: ResultDecodingMode = false,
 		arrayInput?: ArrayInputCheck,
+		nqlArrayCapture?: NqlArrayCapture,
 	): Promise<MaybeMultipleQueryResults<T>> {
 		const submit = async (
 			values?: unknown[],
@@ -8769,7 +9614,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 						},
 					};
 				}
-				if (!textResults && arrayInput === undefined)
+				if (
+					!textResults &&
+					arrayInput === undefined &&
+					nqlArrayCapture === undefined
+				)
 					return client.query<T>(query);
 				return new Promise<MaybeMultipleQueryResults<T>>(
 					(completeQuery, reject) => {
@@ -8789,19 +9638,39 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 									numericTextParsers,
 								);
 							}
+							const arrayRows = observedArrays?.();
+							if (arrayRows !== undefined)
+								capturedNqlArrayResults.set(
+									lastQueryResult(result as MaybeMultipleQueryResults<T>),
+									arrayRows,
+								);
 							completeQuery(result as MaybeMultipleQueryResults<T>);
 						});
-						if (forceText) {
+						const observedArrays =
+							nqlArrayCapture === undefined
+								? undefined
+								: observeNqlArrayResult(textQuery, nqlArrayCapture);
+						if (
+							forceText ||
+							(nqlArrayCapture !== undefined && arrayInput === undefined)
+						) {
 							const submit = textQuery.submit.bind(textQuery);
 							textQuery.submit = (connection) => {
 								// pg applies a client's binary default before calling submit.
-								(textQuery as typeof textQuery & { binary: boolean }).binary =
-									false;
+								if (forceText)
+									(textQuery as typeof textQuery & { binary: boolean }).binary =
+										false;
+								if (arrayInput === undefined) nqlArrayCapture?.recordSql(sql);
 								return submit(connection);
 							};
 						}
 						if (arrayInput !== undefined)
-							describeArrayInput(client, textQuery, arrayInput);
+							describeArrayInput(
+								client,
+								textQuery,
+								arrayInput,
+								nqlArrayCapture?.recordSql,
+							);
 						client.query(textQuery);
 					},
 				);
@@ -8809,6 +9678,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			if (isPoolClientLike(executor)) return submitOnClient(executor);
 			if (
 				arrayInput === undefined &&
+				nqlArrayCapture === undefined &&
 				poolOptions?.binary !== true &&
 				pg.defaults.binary !== true &&
 				poolOptions?.Client === undefined &&

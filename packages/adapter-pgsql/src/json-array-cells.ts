@@ -10,12 +10,34 @@ import { isProxy } from 'node:util/types';
 import { InvalidOperationError } from '@dbsp/core';
 import type { ColumnIR } from '@dbsp/types';
 import { CAPTURED_ARRAY_SOURCE, issuedValueMark } from '@dbsp/types/internal';
+import type { Node } from '@pgsql/types';
+import {
+	andExpr,
+	binaryExpr,
+	distinctExpr,
+	funcCall,
+	integerNode,
+	nullConstNode,
+	orExpr,
+	selectStmt,
+	sqlColumnRef,
+	sqlRangeVar,
+	sqlResTarget,
+	stringConstNode,
+	typeCast,
+} from './ast-helpers.js';
 import {
 	isPgKeywordType,
+	quoteTypeSchemaIdentifier,
 	splitDbType,
 	splitQualifiedIdentifier,
 } from './db-type.js';
 import { hasCatalogArrayTypeName } from './mutations/catalog-array-type-names.js';
+import { identifierText, queryLocal } from './sql-identifier.js';
+import {
+	commonTableExpression,
+	setOperationStatement,
+} from './statement-ast.js';
 
 /** What a JavaScript array written to a column becomes. */
 export type JsonArrayDisposition = 'serialise' | 'keep' | 'describe';
@@ -218,7 +240,7 @@ const jsonTexts = (value: unknown): unknown =>
 		: value;
 
 /**
- * The parameter a runtime binding sends for a cell a statement returned
+ * The fallback for a runtime binding receiving a driver's decoded cell
  * (#1171, #1181). The driver decodes a json/jsonb cell into its JSON value and
  * a json[]/jsonb[] cell into an array of JSON values; sent back unchanged, a
  * JavaScript array would travel as a PostgreSQL array literal. So a cell the
@@ -252,4 +274,452 @@ export function rebindReturnedCell(
 		isCatalogJsonTypeName(pgType.replace(ARRAY_SUFFIX, ''))
 		? jsonTexts(value)
 		: value;
+}
+
+type ArrayReplayWidening = {
+	readonly replayOid: number;
+	readonly sourceSchema: string;
+	readonly sourceType: string;
+};
+
+export type ReturnedArrayEvidence = {
+	readonly textBase64: string | null;
+	readonly binaryBase64: string;
+	readonly encoding: string;
+	readonly widening?: ArrayReplayWidening;
+};
+
+export type ReturnedArrayCell = ReturnedArrayEvidence & {
+	readonly typeOid: number;
+};
+
+function utf8ArrayText(array: Node): Node {
+	// format uses the type's output function, independently of application casts.
+	const nativeText: Node = {
+		CaseExpr: {
+			args: [
+				{
+					CaseWhen: {
+						expr: distinctExpr(array, nullConstNode()),
+						result: funcCall(
+							['pg_catalog', 'format'],
+							[stringConstNode('%s'), array],
+						),
+					},
+				},
+			],
+		},
+	};
+	return funcCall(
+		['pg_catalog', 'convert_to'],
+		[nativeText, stringConstNode('UTF8')],
+	);
+}
+
+/** Send the same PostgreSQL text through any ASCII-compatible client encoding. */
+function encodeReturnedArrayText(array: Node): Node {
+	return funcCall(
+		['pg_catalog', 'encode'],
+		[utf8ArrayText(array), stringConstNode('base64')],
+	);
+}
+
+function arrayBinaryRecord(cell: Node): Node {
+	return funcCall(
+		['pg_catalog', 'record_send'],
+		[{ RowExpr: { args: [cell] } }],
+	);
+}
+
+function clientEncoding(): Node {
+	return funcCall(
+		['pg_catalog', 'current_setting'],
+		[stringConstNode('client_encoding')],
+	);
+}
+
+function typeOid(value: Node): Node {
+	return typeCast(
+		funcCall(['pg_catalog', 'pg_typeof'], [value]),
+		'pg_catalog.oid',
+	);
+}
+
+function jsonArray(...items: Node[]): Node {
+	return funcCall(['pg_catalog', 'jsonb_build_array'], items);
+}
+
+const arrayCatalog = queryLocal('nql_binding_types');
+const catalogEntries = queryLocal('entries');
+
+function arrayEvidencePath(value: Node, index: number): Node {
+	return funcCall(
+		['pg_catalog', 'jsonb_extract_path_text'],
+		[value, stringConstNode(String(index))],
+	);
+}
+
+function equal(left: Node, right: Node): Node {
+	return binaryExpr(['pg_catalog', '='], left, right);
+}
+
+function arrayCatalogType(oid: Node): Node {
+	return funcCall(
+		['pg_catalog', 'jsonb_extract_path'],
+		[
+			sqlColumnRef(catalogEntries, arrayCatalog),
+			typeCast(oid, 'pg_catalog.text'),
+		],
+	);
+}
+
+/** Read one catalog for all array cells in this producer's statement. */
+export function nqlArrayTypeCatalog(): Node {
+	const catalog = queryLocal('pg_catalog');
+	const typeTable = queryLocal('pg_type');
+	const type = queryLocal('array_type');
+	const element = queryLocal('element_type');
+	const chain = queryLocal('element_base');
+	const namespace = queryLocal('type_namespace');
+	const oid = queryLocal('oid');
+	const arrayOid = queryLocal('array_oid');
+	const base = queryLocal('typbasetype');
+	const sender = queryLocal('typsend');
+	const typeSchema = queryLocal('type_schema');
+	const typeName = queryLocal('type_name');
+	const typeNamespaceOid = queryLocal('type_namespace_oid');
+	const zeroOid = typeCast(integerNode(0), 'pg_catalog.oid');
+	const elementColumns = [
+		sqlResTarget(sqlColumnRef(oid, element)),
+		sqlResTarget(sqlColumnRef(base, element)),
+		sqlResTarget(sqlColumnRef(sender, element)),
+	];
+	const baseTypes = setOperationStatement(
+		'union',
+		true,
+		selectStmt({
+			targetList: [
+				...elementColumns,
+				sqlResTarget(sqlColumnRef(oid, type), arrayOid),
+				sqlResTarget(
+					sqlColumnRef(queryLocal('nspname'), namespace),
+					typeSchema,
+				),
+				sqlResTarget(sqlColumnRef(queryLocal('typname'), type), typeName),
+				sqlResTarget(sqlColumnRef(oid, namespace), typeNamespaceOid),
+			],
+			from: [
+				sqlRangeVar(typeTable, type, catalog),
+				sqlRangeVar(typeTable, element, catalog),
+				sqlRangeVar(queryLocal('pg_namespace'), namespace, catalog),
+			],
+			where: andExpr(
+				equal(
+					sqlColumnRef(oid, element),
+					sqlColumnRef(queryLocal('typelem'), type),
+				),
+				equal(
+					sqlColumnRef(queryLocal('typarray'), element),
+					sqlColumnRef(oid, type),
+				),
+				equal(
+					sqlColumnRef(oid, namespace),
+					sqlColumnRef(queryLocal('typnamespace'), type),
+				),
+			),
+		}),
+		selectStmt({
+			targetList: [
+				...elementColumns,
+				sqlResTarget(sqlColumnRef(arrayOid, chain)),
+				sqlResTarget(sqlColumnRef(typeSchema, chain)),
+				sqlResTarget(sqlColumnRef(typeName, chain)),
+				sqlResTarget(sqlColumnRef(typeNamespaceOid, chain)),
+			],
+			from: [sqlRangeVar(typeTable, element, catalog), sqlRangeVar(chain)],
+			where: equal(sqlColumnRef(oid, element), sqlColumnRef(base, chain)),
+		}),
+	);
+	const query = selectStmt({
+		targetList: [
+			sqlResTarget(
+				funcCall(
+					['pg_catalog', 'jsonb_object_agg'],
+					[
+						typeCast(sqlColumnRef(arrayOid, chain), 'pg_catalog.text'),
+						jsonArray(
+							orExpr(
+								...['date', 'timestamp', 'timestamptz'].map((name) =>
+									equal(
+										sqlColumnRef(oid, chain),
+										typeOid(typeCast(nullConstNode(), `pg_catalog.${name}`)),
+									),
+								),
+							),
+							equal(
+								typeCast(sqlColumnRef(sender, chain), 'pg_catalog.oid'),
+								zeroOid,
+							),
+							sqlColumnRef(typeSchema, chain),
+							sqlColumnRef(typeName, chain),
+							sqlColumnRef(typeNamespaceOid, chain),
+						),
+					],
+				),
+				catalogEntries,
+			),
+		],
+		from: [sqlRangeVar(chain)],
+		where: equal(sqlColumnRef(base, chain), zeroOid),
+		withClause: {
+			recursive: true,
+			ctes: [commonTableExpression(identifierText(chain), baseTypes)],
+		},
+	});
+	return {
+		RangeSubselect: {
+			subquery: query,
+			alias: { aliasname: identifierText(arrayCatalog) },
+		},
+	};
+}
+
+/** Classify the actual output and serialize proof from that same value. */
+export function encodeReturnedArrayEvidence(
+	cell: Node,
+	admittedTypes?: { readonly declared: string; readonly replay: string },
+): Node {
+	const cellType = typeOid(cell);
+	const catalogType = arrayCatalogType(cellType);
+	const catalogNamespace = typeCast(
+		typeCast(stringConstNode('pg_catalog'), 'pg_catalog.regnamespace'),
+		'pg_catalog.oid',
+	);
+	const isBuiltIn = (type: Node) =>
+		equal(
+			typeCast(arrayEvidencePath(type, 4), 'pg_catalog.oid'),
+			catalogNamespace,
+		);
+	const widening: Node =
+		admittedTypes === undefined
+			? nullConstNode()
+			: {
+					CaseExpr: {
+						args: [
+							{
+								CaseWhen: {
+									expr: andExpr(
+										equal(
+											typeOid(
+												typeCast(nullConstNode(), admittedTypes.declared),
+											),
+											cellType,
+										),
+										isBuiltIn(catalogType),
+										isBuiltIn(
+											arrayCatalogType(
+												typeOid(
+													typeCast(nullConstNode(), admittedTypes.replay),
+												),
+											),
+										),
+										binaryExpr(
+											['pg_catalog', '<>'],
+											typeOid(typeCast(nullConstNode(), admittedTypes.replay)),
+											cellType,
+										),
+									),
+									result: jsonArray(
+										typeCast(
+											typeOid(typeCast(nullConstNode(), admittedTypes.replay)),
+											'pg_catalog.int8',
+										),
+										arrayEvidencePath(catalogType, 2),
+										arrayEvidencePath(catalogType, 3),
+									),
+								},
+							},
+						],
+					},
+				};
+	return {
+		CaseExpr: {
+			args: [
+				{
+					CaseWhen: {
+						expr: { NullTest: { arg: catalogType, nulltesttype: 'IS_NULL' } },
+						result: jsonArray(stringConstNode('scalar')),
+					},
+				},
+				{
+					CaseWhen: {
+						expr: andExpr(
+							{ NullTest: { arg: cell, nulltesttype: 'IS_NOT_NULL' } },
+							typeCast(arrayEvidencePath(catalogType, 0), 'pg_catalog.bool'),
+						),
+						result: jsonArray(stringConstNode('temporal')),
+					},
+				},
+				{
+					CaseWhen: {
+						expr: typeCast(
+							arrayEvidencePath(catalogType, 1),
+							'pg_catalog.bool',
+						),
+						result: jsonArray(stringConstNode('missingSender')),
+					},
+				},
+			],
+			defresult: jsonArray(
+				stringConstNode('array'),
+				encodeReturnedArrayText(cell),
+				funcCall(
+					['pg_catalog', 'encode'],
+					[arrayBinaryRecord(cell), stringConstNode('base64')],
+				),
+				widening,
+				clientEncoding(),
+			),
+		},
+	};
+}
+
+/** Return the checked replay. Its native input runs only once. */
+export function verifyReturnedArray(
+	replayed: Node,
+	proof: Node,
+	evidence: {
+		readonly typeOid: number;
+		readonly widening?: ArrayReplayWidening;
+	},
+	label: string,
+): Node {
+	const producerText = arrayEvidencePath(proof, 0);
+	const originalBytes = funcCall(
+		['pg_catalog', 'decode'],
+		[
+			funcCall(
+				['pg_catalog', 'jsonb_extract_path_text'],
+				[proof, stringConstNode('1')],
+			),
+			stringConstNode('base64'),
+		],
+	);
+	const { widening } = evidence;
+	const comparable =
+		widening === undefined
+			? replayed
+			: typeCast(
+					replayed,
+					`${quoteTypeSchemaIdentifier(widening.sourceSchema)}.${quoteTypeSchemaIdentifier(widening.sourceType)}`,
+				);
+	const failure = typeCast(
+		funcCall(
+			['pg_catalog', 'concat'],
+			[
+				stringConstNode(
+					`${label}: PostgreSQL did not replay the returned native array; array_nulls=`,
+				),
+				funcCall(
+					['pg_catalog', 'current_setting'],
+					[stringConstNode('array_nulls')],
+				),
+				stringConstNode('; bytes='),
+				funcCall(
+					['pg_catalog', 'octet_length'],
+					[
+						funcCall(
+							['pg_catalog', 'decode'],
+							[producerText, stringConstNode('base64')],
+						),
+					],
+				),
+			],
+		),
+		'pg_catalog.int4',
+	);
+	const replayCheck: Node = {
+		CaseExpr: {
+			args: [
+				{
+					CaseWhen: {
+						expr: andExpr(
+							binaryExpr(
+								['pg_catalog', '='],
+								typeOid(replayed),
+								typeCast(
+									stringConstNode(
+										String(widening?.replayOid ?? evidence.typeOid),
+									),
+									'pg_catalog.oid',
+								),
+							),
+							binaryExpr(
+								['pg_catalog', '='],
+								arrayBinaryRecord(comparable),
+								originalBytes,
+							),
+						),
+						result: replayed,
+					},
+				},
+				{
+					CaseWhen: {
+						expr: binaryExpr(['pg_catalog', '='], failure, integerNode(0)),
+						result: replayed,
+					},
+				},
+			],
+		},
+	};
+	const producerEncoding = funcCall(
+		['pg_catalog', 'jsonb_extract_path_text'],
+		[proof, stringConstNode('2')],
+	);
+	const encodingFailure = typeCast(
+		funcCall(
+			['pg_catalog', 'concat'],
+			[
+				stringConstNode(
+					`${label}: PostgreSQL client encoding differs from the producer; producer=`,
+				),
+				producerEncoding,
+				stringConstNode(', consumer='),
+				clientEncoding(),
+			],
+		),
+		'pg_catalog.int4',
+	);
+	return {
+		CaseExpr: {
+			args: [
+				{
+					CaseWhen: {
+						expr: orExpr(
+							andExpr(
+								{ NullTest: { arg: producerText, nulltesttype: 'IS_NULL' } },
+								{ NullTest: { arg: replayed, nulltesttype: 'IS_NULL' } },
+							),
+							binaryExpr(
+								['pg_catalog', '='],
+								clientEncoding(),
+								producerEncoding,
+							),
+						),
+						result: replayCheck,
+					},
+				},
+				{
+					CaseWhen: {
+						expr: binaryExpr(
+							['pg_catalog', '='],
+							encodingFailure,
+							integerNode(0),
+						),
+						result: replayed,
+					},
+				},
+			],
+		},
+	};
 }
