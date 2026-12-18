@@ -1,9 +1,4 @@
-import {
-	isBoxedPrimitive,
-	isDate,
-	isProxy,
-	isSymbolObject,
-} from 'node:util/types';
+import nodeTypes, { isDate, isProxy } from 'node:util/types';
 import { InvalidOperationError } from '@dbsp/core';
 import {
 	CAPTURED_ARRAY_SOURCE,
@@ -95,6 +90,8 @@ function publishedShape(
 	if (prior !== undefined) return prior;
 	const array = Array.isArray(value);
 	const prototype = Object.getPrototypeOf(value);
+	// The compile-only browser playground supplies a subset of the Node predicates.
+	const boxed = preserveNativeData && nodeTypes.isBoxedPrimitive?.(value);
 	let copy: object;
 	let native = false;
 	let inheritedJson = array;
@@ -103,13 +100,13 @@ function publishedShape(
 		Object.setPrototypeOf(copy, prototype);
 	} else if (
 		preserveNativeData &&
-		(isBoxedPrimitive(value) ||
+		(boxed ||
 			isDate(value) ||
 			ArrayBuffer.isView(value) ||
 			value instanceof ArrayBuffer)
 	) {
-		copy = isBoxedPrimitive(value)
-			? isSymbolObject(value)
+		copy = boxed
+			? nodeTypes.isSymbolObject(value)
 				? (Object(Symbol.prototype.valueOf.call(value)) as object)
 				: structuredClone(value)
 			: (captureParameter(value, seen) as object);

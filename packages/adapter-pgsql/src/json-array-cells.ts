@@ -75,8 +75,9 @@ export function jsonArrayDisposition(column: ColumnIR): JsonArrayDisposition {
 	if (logicalJson && isCatalogSchema(schema) && isCatalogJsonTypeName(declared))
 		return 'serialise';
 	if (schema === undefined && isPgKeywordType(parts.base)) return 'keep';
+	// An unqualified override of a logical JSON type can still resolve to a domain.
 	if (
-		isCatalogSchema(schema) &&
+		(schema === 'pg_catalog' || (schema === undefined && !logicalJson)) &&
 		(hasCatalogArrayTypeName(identity.name) ||
 			hasCatalogArrayTypeName(`_${identity.name}`))
 	)
