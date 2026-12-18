@@ -7,7 +7,7 @@
 import { createPgAdapter } from '@dbsp/adapter-pgsql';
 import { createHookManager, createOrm, eq } from '@dbsp/core';
 import pg from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
 	blogSchema,
 	closeTestDb,
@@ -551,6 +551,7 @@ b | select published, n`.all();
 		hooks: ReturnType<typeof createHookManager>,
 		// Receives 'sql:select' for each read statement, beside the hook events.
 		trace?: string[],
+		compileTrace?: string[],
 	) => {
 		const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 		const statements: string[] = [];
@@ -577,14 +578,40 @@ b | select published, n`.all();
 				return query(...args);
 			};
 		});
-		const orm = createOrm({
-			schema: blogSchema,
-			adapter: createPgAdapter(pool, {
-				model: blogSchema.model,
-				dbCasing: 'snake_case',
-			}),
-			hooks,
-		}).withSchema(SCHEMA);
+		const adapter = createPgAdapter(pool, {
+			model: blogSchema.model,
+			dbCasing: 'snake_case',
+		});
+		if (compileTrace !== undefined) {
+			const withSchema = adapter.withSchema.bind(adapter);
+			vi.spyOn(adapter, 'withSchema').mockImplementation((schemaName) => {
+				const scoped = withSchema(schemaName);
+				if (scoped.transaction === undefined)
+					throw new Error('Expected a transactional adapter');
+				const transaction = scoped.transaction.bind(scoped);
+				vi.spyOn(scoped, 'transaction').mockImplementation((run, options) =>
+					transaction(async (tx) => {
+						const compile = tx.compile.bind(tx);
+						const compilation = vi
+							.spyOn(tx, 'compile')
+							.mockImplementation((plan, compileOptions) => {
+								if ('query' in plan && plan.query !== undefined)
+									compileTrace.push(`compile:${plan.query.from}`);
+								return compile(plan, compileOptions);
+							});
+						try {
+							return await run(tx);
+						} finally {
+							compilation.mockRestore();
+						}
+					}, options),
+				);
+				return scoped;
+			});
+		}
+		const orm = createOrm({ schema: blogSchema, adapter, hooks }).withSchema(
+			SCHEMA,
+		);
 		return { orm, pool, statements };
 	};
 	const eventHooks = (events: string[]) =>
@@ -791,6 +818,9 @@ b | select title`.all();
 					.beforeQuery((ctx) => {
 						events.push(`next:${ctx.table}`);
 					})
+					.observeAfterQuery((ctx) => {
+						events.push(`observe:${ctx.table}`);
+					})
 					.afterQuery((ctx, rows) => {
 						events.push(`after:${ctx.table}`);
 						return rows;
@@ -800,14 +830,23 @@ b | select title`.all();
 						return ctx.error;
 					}),
 				events,
+				events,
 			);
 			try {
-				await expect(program(narrowed.orm, id)).rejects.toThrow(
-					'beforeQuery cannot replace intent on a fixed NQL program read step. Return the received context unchanged or return nothing (if (ctx.fixed) return ctx;).',
+				await expect(program(narrowed.orm, id)).rejects.toHaveProperty(
+					'message',
+					'beforeQuery cannot replace intent on a fixed NQL program read step. Return the received context unchanged (if (ctx.fixed) return ctx;), or return undefined from a synchronous hook.',
 				);
 				expect(events).toEqual([
 					...(failAt === 'b'
-						? ['before:m', 'next:m', 'sql:select', 'after:m']
+						? [
+								'before:m',
+								'next:m',
+								'compile:m',
+								'sql:select',
+								'observe:m',
+								'after:m',
+							]
 						: []),
 					`before:${failAt}`,
 					`error:${failAt}:beforeQuery:true`,

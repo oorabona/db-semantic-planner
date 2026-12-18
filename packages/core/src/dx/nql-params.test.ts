@@ -1554,6 +1554,7 @@ users | where id in (a | select id) | select id`.all();
 		]);
 
 		executed.length = 0;
+		log.length = 0;
 		const compile = vi.spyOn(adapter, 'compile');
 		const onError = vi.fn((ctx: ErrorHookContext) => ctx.error);
 		(adapter as unknown as { transaction: unknown }).transaction = async (
@@ -1563,55 +1564,81 @@ users | where id in (a | select id) | select id`.all();
 			value: { ...adapter.capabilities, supportsTransactions: true },
 			configurable: true,
 		});
+		let changeStatement = false;
 		const narrowed = createOrm({
 			schema: db,
 			adapter,
 			hooks: createHookManager()
 				.beforeQuery((ctx) =>
-					ctx.inTransaction
+					changeStatement
 						? {
 								...ctx,
 								statement: { kind: 'cteQuery', ctes: [], query: ctx.intent },
 							}
 						: { ...ctx, intent: { ...ctx.intent, where: eq('id', 2) } },
 				)
+				.beforeQuery(() => {
+					log.push('next');
+				})
+				.observeAfterQuery(() => {
+					log.push('observe');
+				})
+				.afterQuery((_, rows) => {
+					log.push('after');
+					return rows;
+				})
 				.onError(onError),
 		});
 		await expect(
 			narrowed.nql`users | select id | bind a
 a | select id`.all(),
-		).rejects.toThrow(
-			'beforeQuery cannot replace intent on a fixed NQL read with bindings.',
+		).rejects.toHaveProperty(
+			'message',
+			'beforeQuery cannot replace intent on a fixed NQL read with bindings. Return the received context unchanged (if (ctx.fixed) return ctx;), or return undefined from a synchronous hook.',
 		);
 		await expect(
 			narrowed.nql`users | where active = ${true} | select id | bind a
 a | select id | union (users | where name = ${'Ada'} | select id)`.all(),
-		).rejects.toThrow(
-			'beforeQuery cannot replace intent on a fixed set-operation read.',
+		).rejects.toHaveProperty(
+			'message',
+			'beforeQuery cannot replace intent on a fixed set-operation read. Return the received context unchanged (if (ctx.fixed) return ctx;), or return undefined from a synchronous hook.',
+		);
+		changeStatement = true;
+		await expect(
+			narrowed.nql`users | select id | bind a
+a | select id`.all(),
+		).rejects.toHaveProperty(
+			'message',
+			'beforeQuery cannot replace statement on a fixed NQL read with bindings. Return the received context unchanged (if (ctx.fixed) return ctx;), or return undefined from a synchronous hook.',
 		);
 		await expect(
 			narrowed.transaction((tx) =>
 				tx.nql`users | select id | bind a
 a | select id`.all(),
 			),
-		).rejects.toThrow(
-			'beforeQuery cannot replace statement on a fixed NQL read with bindings.',
+		).rejects.toHaveProperty(
+			'message',
+			'beforeQuery cannot replace statement on a fixed NQL read with bindings. Return the received context unchanged (if (ctx.fixed) return ctx;), or return undefined from a synchronous hook.',
 		);
 		expect(
 			onError.mock.calls.map(([ctx]) => [ctx.phase, ctx.inTransaction]),
 		).toEqual([
 			['beforeQuery', undefined],
 			['beforeQuery', undefined],
+			['beforeQuery', undefined],
 			['beforeQuery', true],
 		]);
 		expect(compile).not.toHaveBeenCalled();
 		expect(executed).toEqual([]);
+		expect(log).toEqual([]);
 
+		changeStatement = false;
 		await narrowed.nql`users | select id | bind src`.all();
 		expect([executed[0]?.sql, executed[0]?.parameters]).toEqual([
 			'SELECT users.id FROM users WHERE users.id = $1',
 			[2],
 		]);
+		expect(log).toEqual(['next', 'execute', 'observe', 'after']);
 	});
 
 	it('runs the hooks once for CTE and set-operation reads', async () => {
@@ -1910,22 +1937,34 @@ a | select id`.all(),
 		const { adapter, log, executed } = recorder();
 		const compile = vi.spyOn(adapter, 'compile');
 		const onHookError = vi.fn(() => 'continue' as const);
-		const onError = vi.fn((ctx: ErrorHookContext) => ctx.error);
-		const changing = (change: 'intent' | 'statement') =>
+		const replacement = new Error('handled NQL read refusal');
+		const onError = vi.fn((_ctx: ErrorHookContext) => replacement);
+		const changing = (change: 'intent' | 'statement' | 'omit' | 'both') =>
 			createOrm({
 				schema: db,
 				adapter,
 				onHookError,
 				hooks: createHookManager()
 					.beforeQuery((ctx) => {
-						const statement = ctx.statement;
-						if (change === 'intent')
-							return { ...ctx, intent: { ...ctx.intent, limit: 1 } };
+						const { statement, ...withoutStatement } = ctx;
 						if (statement === undefined) throw new Error('Missing statement');
-						return { ...ctx, statement: { ...statement } };
+						const intent = { ...ctx.intent, limit: 1 };
+						switch (change) {
+							case 'intent':
+								return { ...ctx, intent };
+							case 'statement':
+								return { ...ctx, statement: { ...statement } };
+							case 'omit':
+								return withoutStatement;
+							case 'both':
+								return { ...ctx, intent, statement: { ...statement } };
+						}
 					})
 					.beforeQuery(() => {
 						log.push('next');
+					})
+					.observeAfterQuery(() => {
+						log.push('observe');
 					})
 					.afterQuery((_, rows) => {
 						log.push('after');
@@ -1933,29 +1972,37 @@ a | select id`.all(),
 					})
 					.onError(onError),
 			});
-		for (const change of ['intent', 'statement'] as const) {
+		for (const [change, member] of [
+			['intent', 'intent'],
+			['statement', 'statement'],
+			['omit', 'statement'],
+			['both', 'intent and statement'],
+		] as const) {
+			const orm = changing(change);
 			await expect(
-				changing(change).nql`with a as (users | select id) a | select id`.all(),
-			).rejects.toThrow(
-				`beforeQuery cannot replace ${change} on a fixed CTE read.`,
-			);
+				orm.nql`with a as (users | select id) a | select id`.all(),
+			).rejects.toBe(replacement);
+			expect(onError.mock.lastCall?.[0]).toMatchObject({
+				phase: 'beforeQuery',
+				error: {
+					message: `beforeQuery cannot replace ${member} on a fixed CTE read. Return the received context unchanged (if (ctx.fixed) return ctx;), or return undefined from a synchronous hook.`,
+				},
+			});
 			await expect(
-				changing(change)
-					.nql`users | select id | union (users | select id)`.all(),
-			).rejects.toThrow(
-				`beforeQuery cannot replace ${change} on a fixed set-operation read.`,
-			);
+				orm.nql`users | select id | union (users | select id)`.all(),
+			).rejects.toBe(replacement);
+			expect(onError.mock.lastCall?.[0]).toMatchObject({
+				phase: 'beforeQuery',
+				error: {
+					message: `beforeQuery cannot replace ${member} on a fixed set-operation read. Return the received context unchanged (if (ctx.fixed) return ctx;), or return undefined from a synchronous hook.`,
+				},
+			});
 		}
 		expect(compile).not.toHaveBeenCalled();
 		expect(executed).toEqual([]);
 		expect(log).toEqual([]);
 		expect(onHookError).not.toHaveBeenCalled();
-		expect(onError.mock.calls.map(([ctx]) => ctx.phase)).toEqual([
-			'beforeQuery',
-			'beforeQuery',
-			'beforeQuery',
-			'beforeQuery',
-		]);
+		expect(onError).toHaveBeenCalledTimes(8);
 
 		const branches: string[] = [];
 		for (const guard of [

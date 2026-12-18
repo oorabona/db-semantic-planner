@@ -3743,10 +3743,9 @@ describe('Statement read hooks', () => {
 			await expect(result).rejects.toBeInstanceOf(Error);
 			const receipt = onError.mock.lastCall?.[0];
 			expect(receipt?.phase).toBe('beforeQuery');
-			expect(receipt?.error.message).toContain(
-				`beforeQuery cannot replace ${member} on a fixed ${kind}.`,
+			expect(receipt?.error.message).toBe(
+				`beforeQuery cannot replace ${member} on a fixed ${kind}. Return the received context unchanged (if (ctx.fixed) return ctx;), or return undefined from a synchronous hook.`,
 			);
-			expect(receipt?.error.message).toContain('if (ctx.fixed) return ctx;');
 			await expect(result).rejects.toBe(replacement ?? receipt?.error);
 		}
 		expect(onError).toHaveBeenCalledTimes(3);
@@ -3788,6 +3787,7 @@ describe('Statement read hooks', () => {
 		const log: string[] = [];
 		let original: QueryHookContext | undefined;
 		const second: unknown[] = [];
+		const after: unknown[] = [];
 		const hooks = createHookManager()
 			.beforeQuery((ctx) => {
 				original = ctx;
@@ -3801,6 +3801,13 @@ describe('Statement read hooks', () => {
 					ctx.correlationId,
 				]);
 				return ctx;
+			})
+			.observeAfterQuery((ctx) => {
+				after.push(['observer', ctx.correlationId]);
+			})
+			.afterQuery((ctx, rows) => {
+				after.push(['transformer', ctx.correlationId]);
+				return rows;
 			});
 		const orm = ormOf(statementAdapter('A', log), hooks);
 		await orm
@@ -3809,6 +3816,10 @@ describe('Statement read hooks', () => {
 			.union(orm.select('users').columns(['id']))
 			.all();
 		expect(second).toEqual([[true, true, 'users', 'read-1']]);
+		expect(after).toEqual([
+			['observer', 'read-1'],
+			['transformer', 'read-1'],
+		]);
 		expect(log).toEqual(['execute:A:setop']);
 	});
 

@@ -9,8 +9,8 @@
  * A fixed read is compiled from its source into several parts (a CTE or
  * set-operation statement, an NQL read with bindings, an NQL program step).
  * Returning a replacement intent or statement rejects the read. An accepted
- * return keeps the read's own context and can carry a correlation ID. The
- * context, intent and statement received by the hook are read-only.
+ * return keeps the read's own context and can carry a correlation ID. Hook
+ * authors must treat the context, intent and statement as read-only.
  */
 
 import type { CompiledQuery } from '../adapter.js';
@@ -80,9 +80,8 @@ export type ReadWithHooksOptions<TRow> = {
 	readonly onHookError?: HookErrorHandler | undefined;
 	readonly onObserverError?: ObserverErrorHandler | undefined;
 	/**
-	 * Ignore, as a whole, a returned context that changes the intent's source
-	 * (`from` or `batchValuesSource`): an NQL read was compiled for the source
-	 * written in it.
+	 * Keep the incoming context and the returned correlation ID when a return
+	 * changes the source (`from` or `batchValuesSource`) of a mutable NQL read.
 	 */
 	readonly keepSource?: boolean;
 	/** Plan and compile the read from the intent the hooks returned. */
@@ -130,7 +129,7 @@ export async function runReadWithHooks<R, TRow = unknown>(
 								? 'CTE read'
 								: 'set-operation read';
 					throw new Error(
-						`beforeQuery cannot replace ${members} on a fixed ${kind}. Return the received context unchanged or return nothing (if (ctx.fixed) return ctx;).`,
+						`beforeQuery cannot replace ${members} on a fixed ${kind}. Return the received context unchanged (if (ctx.fixed) return ctx;), or return undefined from a synchronous hook.`,
 					);
 				}
 				return {
