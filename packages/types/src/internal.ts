@@ -94,6 +94,9 @@ export const NQL_BINDING_PRODUCER = Symbol.for(
 export const NQL_BINDING_ARRAY_CELLS = Symbol.for(
 	'dbsp:brand:nql-binding-array-cells:v1',
 );
+export const NQL_BINDING_SUBMITTED_SQL = Symbol.for(
+	'dbsp:brand:nql-binding-submitted-sql:v1',
+);
 export type NqlBindingProducer = {
 	readonly name: string;
 	readonly schema: NqlBindingOutputSchema;

@@ -102,6 +102,8 @@ export function deparse(node: Node): string {
 			return deparseBoolExpr(inner as BoolExpr);
 		case 'FuncCall':
 			return deparseFuncCall(inner as FuncCall);
+		case 'RowExpr':
+			return `ROW(${((inner as { args?: Node[] }).args ?? []).map(deparse).join(', ')})`;
 		case 'CoalesceExpr':
 			return deparseCoalesceExpr(inner as CoalesceExpr);
 		case 'NullIfExpr':

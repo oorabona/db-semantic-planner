@@ -122,6 +122,7 @@ export function describeArrayInput<T extends QueryResultRow>(
 	client: PoolClient,
 	statement: Query<T>,
 	check: ArrayInputCheck,
+	recordSql?: (sql: string) => void,
 ): void {
 	const query = statement as QueryLifecycle<T>;
 	const originalSql = query.text;
@@ -136,6 +137,7 @@ export function describeArrayInput<T extends QueryResultRow>(
 	let parameterTypes: number[] | undefined;
 	let typeList: string | null | undefined;
 	let localFailure: Error | undefined;
+	let lookupSubmitted = false;
 	let receive: (message: { readonly dataTypeIDs: number[] }) => void;
 	const targeted = check.sites.some((site) => 'assignment' in site);
 
@@ -158,6 +160,7 @@ export function describeArrayInput<T extends QueryResultRow>(
 				connection.stream.cork();
 				try {
 					sendTypeLookup(connection, candidates);
+					lookupSubmitted = true;
 					connection.flush();
 				} finally {
 					connection.stream.uncork();
@@ -174,9 +177,13 @@ export function describeArrayInput<T extends QueryResultRow>(
 		connection.stream.cork();
 		try {
 			// Both statements are unnamed, including through transaction pooling.
+			recordSql?.(originalSql);
 			connection.parse({ text: originalSql, name: '', types: [] }, false);
 			connection.describe({ type: 'S', name: '' }, false);
-			if (!targeted) sendTypeLookup(connection);
+			if (!targeted) {
+				sendTypeLookup(connection);
+				lookupSubmitted = true;
+			}
 			// Flush leaves the server's transaction open until the final Sync.
 			connection.flush();
 		} catch (cause) {
@@ -231,9 +238,11 @@ export function describeArrayInput<T extends QueryResultRow>(
 			query.values = resolved.values;
 			// Query reads this for Parse. Its Result keeps the original row parsers.
 			query.types = parameterTypes;
+			recordSql?.(resolved.sql);
 			const refusal = submit(connection) as Error | undefined;
 			if (refusal) throw refusal;
 		} catch (cause) {
+			recordSql?.(originalSql);
 			localFailure = cause instanceof Error ? cause : new Error(String(cause));
 			connection.sync();
 		} finally {
@@ -242,6 +251,8 @@ export function describeArrayInput<T extends QueryResultRow>(
 	};
 	query.handleError = (failure, connection) => {
 		if (discovering) {
+			if (parameterTypes !== undefined && lookupSubmitted)
+				recordSql?.(targeted ? candidateInputTypes : nativeArrayTypes);
 			discovering = false;
 			connection.removeListener('parameterDescription', receive);
 			if (connection.stream.writable) connection.sync();

@@ -411,6 +411,22 @@ Inside a transaction — `orm.transaction()`, or the transaction an NQL program 
 
 NQL tag mutations use the same mutation hook pipeline as fluent mutation builders when they execute through `.all()` or `.run()`. A mutation `.dump()` remains compile-only: it returns SQL and `parameters` without executing or firing hooks.
 
+When a PostgreSQL NQL read or mutation supplies native array cells to a later runtime binding, its after-hooks and observers receive the SQL PostgreSQL executed, including the private projection and any native array input guard. A read's error hook receives the SQL of the failed PostgreSQL exchange. If execution refused the capture before submission, the read's error hook receives the compiled SQL. The public hook parameters and intent have the same meaning as for ordinary queries. Ordinary query hooks continue to report the compiled SQL.
+
+A mutation supplying such a binding runs as a data-modifying CTE. The adapter reports the original mutation command. The hook's `affectedRows` counts rows returned by the CTE. PostgreSQL rewrite rules can make this count differ from the original command's affected count. PostgreSQL rejects captured mutations with conditional rules, `DO ALSO` rules, or `INSTEAD` rules that expand to multiple statements, and the NQL program rolls back.
+
+The program also rolls back if the binding cannot prove the replayed array value. The error names the binding and column when the producer returns a non-null array of `date`, `timestamp`, `timestamptz` or domains over those types, or when the client encoding changes between producing and checking the binary proof. An ordered snapshot that takes row locks at the same SELECT level is refused because PostgreSQL can change a returned sort value while waiting for the lock.
+
+The producer reads PostgreSQL's native type metadata once per statement. Capture and replay proof work grow with the number of array columns. In a PostgreSQL 18.7 fixture with 898 native array columns, the additional work was about 1 ms per array column. The table shows median end-to-end NQL program durations in milliseconds over five paired runs on the same server and inputs.
+
+| Array columns | Snapshot without proof | Snapshot with proof | RETURNING without proof | RETURNING with proof |
+|---:|---:|---:|---:|---:|
+| 1 | 13 | 24 | 8 | 22 |
+| 4 | 16 | 28 | 9 | 23 |
+| 16 | 15 | 37 | 9 | 27 |
+| 64 | 17 | 90 | 13 | 77 |
+| 898 | 380 | 1264 | 308 | 1120 |
+
 ```typescript
 const { createHookManager } = await import('@dbsp/core');
 

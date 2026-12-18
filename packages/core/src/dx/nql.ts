@@ -45,9 +45,11 @@ import {
 	explainUnsupportedNqlBindingIncludeHop,
 	getTrustedNqlRelationFilterFields,
 	inheritValueMarks,
+	issuedValueMark,
 	issueValue,
 	markPlannedReport,
 	NQL_BINDING_PRODUCER,
+	NQL_BINDING_SUBMITTED_SQL,
 	NQL_INTERNAL_COMPILER_OPTIONS,
 	type NqlBindingIncludeNodeShape,
 	type NqlBindingIncludeRelationShape,
@@ -1987,7 +1989,13 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 				if (producer !== undefined)
 					issueValue(compiled, NQL_BINDING_PRODUCER, producer);
 				return {
-					sql: compiled.sql,
+					get sql() {
+						const submitted =
+							producer === undefined
+								? undefined
+								: issuedValueMark(compiled, NQL_BINDING_SUBMITTED_SQL);
+						return typeof submitted === 'string' ? submitted : compiled.sql;
+					},
 					parameters: compiled.parameters,
 					execute: async () => {
 						if (typeof adapter.executeWithMeta === 'function') {
@@ -2139,7 +2147,15 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 								issueValue(compiled, NQL_BINDING_PRODUCER, producer);
 							return {
 								intent,
-								sql: compiled.sql,
+								get sql() {
+									const submitted =
+										producer === undefined
+											? undefined
+											: issuedValueMark(compiled, NQL_BINDING_SUBMITTED_SQL);
+									return typeof submitted === 'string'
+										? submitted
+										: compiled.sql;
+								},
 								parameters: compiled.parameters,
 								execute: async () => {
 									// executeWithMeta() also reports which columns were decoded
