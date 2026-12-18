@@ -38,17 +38,19 @@ function statementFields(node: Node | undefined): StatementFields | undefined {
 		: undefined;
 }
 
-export function writeSourceDefinitions(
+export function disambiguateNqlWriteSources(
 	ast: Node,
 	bindingNames: readonly string[],
 	selected: ReadonlySet<string>,
 	fallbacks: ReadonlyMap<number, string>,
-): Map<Node, string> {
+	declaredWrites: ReadonlySet<number>,
+	shadowedBindings: ReadonlySet<string>,
+): Node {
 	const definitions = new Map<Node, string>();
-	const ctes = statementFields(ast)?.withClause?.ctes ?? [];
+	const withClause = statementFields(ast)?.withClause;
+	const ctes = withClause?.ctes ?? [];
 	for (const [position, cte] of ctes.entries()) {
-		const name =
-			'CommonTableExpr' in cte ? cte.CommonTableExpr.ctename : undefined;
+		const name = bindingNames[position];
 		if (name !== undefined && selected.has(name)) definitions.set(cte, name);
 		const fallback = fallbacks.get(position);
 		if (fallback === undefined) continue;
@@ -66,7 +68,56 @@ export function writeSourceDefinitions(
 		throw new Error(
 			'Expected each selected write source to have a CTE definition.',
 		);
-	return definitions;
+	const additional = new Map<Node, string>();
+	const physicalRanges = new Set<RangeVar>();
+	for (const position of declaredWrites) {
+		const binding = ctes[position];
+		const statement =
+			position === bindingNames.length
+				? ast
+				: binding && 'CommonTableExpr' in binding
+					? binding.CommonTableExpr.ctequery
+					: undefined;
+		const select =
+			statement && 'InsertStmt' in statement
+				? statement.InsertStmt.selectStmt
+				: undefined;
+		const range =
+			select && 'SelectStmt' in select
+				? select.SelectStmt.fromClause?.[0]
+				: undefined;
+		if (!range || !('RangeVar' in range))
+			throw new Error('Expected the declared NQL write source range.');
+		const physical = range.RangeVar;
+		if (physical.schemaname || !physical.relname) continue;
+		const visible =
+			withClause?.recursive || position === bindingNames.length
+				? ctes
+				: ctes.slice(0, position);
+		for (const cte of visible) {
+			if (
+				'CommonTableExpr' in cte &&
+				cte.CommonTableExpr.ctename === physical.relname
+			) {
+				additional.set(cte, physical.relname);
+				physicalRanges.add(physical);
+			}
+		}
+	}
+	const earlierBindings = new Map<Node, string>();
+	for (const [position, name] of bindingNames.entries()) {
+		if (!shadowedBindings.has(name)) continue;
+		const cte = ctes[position];
+		if (cte === undefined) throw new Error('Expected the earlier NQL binding.');
+		earlierBindings.set(cte, name);
+		additional.set(cte, name);
+	}
+	return privatelyNameWriteSources(ast, definitions, {
+		additional,
+		physicalRanges,
+		earlierBindings,
+		bindingCount: bindingNames.length,
+	});
 }
 
 type PrivateSource = { readonly binding: string; readonly sqlName: string };
@@ -97,8 +148,14 @@ type Scope = {
 export function privatelyNameWriteSources(
 	ast: Node,
 	definitions: ReadonlyMap<Node, string>,
+	disambiguation?: {
+		readonly additional: ReadonlyMap<Node, string>;
+		readonly physicalRanges: ReadonlySet<RangeVar>;
+		readonly earlierBindings: ReadonlyMap<Node, string>;
+		readonly bindingCount: number;
+	},
 ): Node {
-	if (definitions.size === 0) return ast;
+	if (definitions.size === 0 && !disambiguation?.additional.size) return ast;
 	const replacements = new Map<Node, PrivateSource>();
 	const reserved = new Map<string, PrivateSource>();
 	for (const [definition, binding] of definitions) {
@@ -106,6 +163,31 @@ export function privatelyNameWriteSources(
 		const replacement = { binding, sqlName };
 		replacements.set(definition, replacement);
 		reserved.set(sqlName, replacement);
+	}
+	if (disambiguation?.additional.size) {
+		const occupied = new Set(reserved.keys());
+		function collectNames(value: unknown): void {
+			if (value === null || typeof value !== 'object') return;
+			for (const [key, child] of Object.entries(value)) {
+				if (
+					typeof child === 'string' &&
+					(key === 'ctename' || key === 'relname' || key === 'aliasname')
+				)
+					occupied.add(child);
+				else collectNames(child);
+			}
+		}
+		collectNames(ast);
+		let next = replacements.size + 1;
+		for (const [definition, binding] of disambiguation.additional) {
+			if (replacements.has(definition)) continue;
+			let sqlName: string;
+			do {
+				sqlName = `${privateSourcePrefix}${next++}`;
+			} while (occupied.has(sqlName));
+			occupied.add(sqlName);
+			replacements.set(definition, { binding, sqlName });
+		}
 	}
 
 	function check(name: string | undefined) {
@@ -132,7 +214,9 @@ export function privatelyNameWriteSources(
 		range: RangeVar,
 		scope: Scope,
 	): PrivateSource | undefined {
-		return !range.schemaname && range.relname !== undefined
+		return !range.schemaname &&
+			range.relname !== undefined &&
+			!disambiguation?.physicalRanges.has(range)
 			? lookup(scope.ctes, range.relname)
 			: undefined;
 	}
@@ -211,6 +295,11 @@ export function privatelyNameWriteSources(
 				...(outer.ctes && { parent: outer.ctes }),
 			},
 		};
+		const separateEarlierBindings =
+			clause.recursive && clause === statementFields(ast)?.withClause
+				? disambiguation
+				: undefined;
+		const earlier = new Map<string, PrivateSource | undefined>();
 		const register = (cte: Node) => {
 			if (
 				!('CommonTableExpr' in cte) ||
@@ -222,21 +311,32 @@ export function privatelyNameWriteSources(
 			if (source !== undefined) scope.visibleSource = source;
 		};
 		if (clause.recursive) clause.ctes?.forEach(register);
-		const ctes = clause.ctes?.map((node) => {
+		const ctes = clause.ctes?.map((node, position) => {
 			if (!('CommonTableExpr' in node)) return node;
 			const cte = node.CommonTableExpr;
 			check(cte.ctename);
 			const source = replacements.get(node);
+			const bodyScope =
+				separateEarlierBindings !== undefined &&
+				position < separateEarlierBindings.bindingCount &&
+				earlier.size > 0
+					? {
+							...scope,
+							ctes: { here: earlier, parent: scope.ctes },
+						}
+					: scope;
 			const result: Node = {
 				CommonTableExpr: {
 					...cte,
 					...(source !== undefined && { ctename: source.sqlName }),
 					...(cte.ctequery !== undefined && {
-						ctequery: rewriteNode(cte.ctequery, scope) as Node,
+						ctequery: rewriteNode(cte.ctequery, bodyScope) as Node,
 					}),
 				},
 			};
 			if (!clause.recursive) register(node);
+			const earlierName = separateEarlierBindings?.earlierBindings.get(node);
+			if (earlierName !== undefined) earlier.set(earlierName, source);
 			return result;
 		});
 		return [{ ...clause, ...(ctes !== undefined && { ctes }) }, scope];

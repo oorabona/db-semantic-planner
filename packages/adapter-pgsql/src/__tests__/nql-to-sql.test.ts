@@ -475,7 +475,7 @@ insert into sink from picked where key not in (${[uuid]})`.dump(),
 		}
 	});
 
-	it('keeps the mutation intent and direct compiler methods unchanged', () => {
+	it('records the NQL source while preserving the direct compiler policy', () => {
 		const insert: InsertFromIntent = {
 			type: 'insert_from',
 			table: 'archive',
@@ -491,16 +491,17 @@ insert into sink from picked where key not in (${[uuid]})`.dump(),
 			defaultFilters: { posts: eq('score', 0) },
 		};
 		const query = orm.nql`insert into archive from posts`;
-		expect(query.toIntentIR()).toStrictEqual(insert);
+		const intent = { ...insert, sourceKind: 'declared' };
+		expect(query.toIntentIR()).toStrictEqual(intent);
 		const dump = query.dump();
 		if (!('intent' in dump)) throw new Error('Expected a mutation dump');
-		expect(dump.intent).toStrictEqual(insert);
+		expect(dump.intent).toStrictEqual(intent);
 		expect(query.dump()).toMatchObject({
-			intent: insert,
+			intent,
 			sql: dump.sql,
 			parameters: dump.parameters,
 		});
-		expect(query.toIntentIR()).toStrictEqual(insert);
+		expect(query.toIntentIR()).toStrictEqual(intent);
 		const lowLevelInsert = adapter.compileInsertFrom(insert, options);
 		expect({
 			sql: lowLevelInsert.sql,

@@ -653,7 +653,11 @@ export class NqlCompiler {
 				readBindingSnapshotShapes,
 			);
 
-			lastResult = this.compileSingleStatement(stmt, bindings);
+			lastResult = this.compileSingleStatement(stmt, bindings, {
+				mutationBindings,
+				references: readBindingReferences,
+				dependencies: bindingDependencies,
+			});
 			collectCompileResultReadBindingReferences(
 				lastResult,
 				definedBindingNames,
@@ -723,7 +727,7 @@ export class NqlCompiler {
 					materializedBindStatements.add(i);
 					readBindingDefinitions.set(bindName, i);
 					definedBindingNames.add(bindName);
-					bindingDependencies.set(bindName, statementBindingDependencies);
+					bindingDependencies.set(bindName, [...readBindingReferences]);
 				} else if (lastResult.mutation?.returning?.length) {
 					// Mutation with RETURNING: store the mutation for runtime CTE
 					// materialization and a synthetic QueryIntent for reference resolution.
@@ -1071,6 +1075,7 @@ export class NqlCompiler {
 	private compileSingleStatement(
 		stmt: NqlStatement,
 		bindings?: Map<string, QueryIntent>,
+		lexical?: Parameters<typeof compileMutationPipeline>[4],
 	): CompileResult {
 		if (stmt.type === 'withQuery') {
 			return compileWithQuery(stmt as NqlWithQuery, this.ctx, this.fns);
@@ -1088,6 +1093,7 @@ export class NqlCompiler {
 				this.ctx,
 				this.fns,
 				bindings,
+				lexical,
 			);
 			if (result.returning) {
 				return {
