@@ -1510,7 +1510,14 @@ describe('NQL read hook lifecycle', () => {
 							ordinality: false,
 						},
 					},
+					correlationId: 'batch-change',
 				}))
+				.beforeQuery((ctx) => {
+					seen.push(
+						`${ctx.intent.from}:${String(ctx.intent.batchValuesSource)}:${ctx.correlationId}`,
+					);
+					return ctx;
+				})
 				.onError(onError),
 		});
 		await kindChange.nql`users | select id`.all();
@@ -1529,6 +1536,7 @@ describe('NQL read hook lifecycle', () => {
 		expect(sqlOf(expected.executed)).toHaveLength(2);
 		expect(seen).toEqual([
 			'users:{"kind":"comparison","field":"id","operator":"eq","value":2}:undefined:c',
+			'users:undefined:batch-change',
 		]);
 		expect(onHookError).not.toHaveBeenCalled();
 		expect(onError).not.toHaveBeenCalled();

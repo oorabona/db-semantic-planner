@@ -3743,6 +3743,7 @@ describe('Statement read hooks', () => {
 			await expect(result).rejects.toBeInstanceOf(Error);
 			const receipt = onError.mock.lastCall?.[0];
 			expect(receipt?.phase).toBe('beforeQuery');
+			expect(receipt?.error.constructor).toBe(Error);
 			expect(receipt?.error.message).toBe(
 				`beforeQuery cannot replace ${member} on a fixed ${kind}. Return the received context unchanged (if (ctx.fixed) return ctx;), or return undefined from a synchronous hook.`,
 			);
@@ -3783,6 +3784,76 @@ describe('Statement read hooks', () => {
 		expect(log).toEqual(['execute:A:setop', 'execute:A:cte']);
 	});
 
+	it('refuses a second asynchronous hook that changes a fixed set first read', async () => {
+		const log: string[] = [];
+		const adapter = statementAdapter('A', log);
+		const compile = vi.spyOn(adapter, 'compileSetOperation');
+		const next = vi.fn();
+		const orm = ormOf(
+			adapter,
+			createHookManager()
+				.beforeQuery((ctx) => {
+					log.push('guard');
+					return ctx;
+				})
+				.beforeQuery(async (ctx) => {
+					log.push('change');
+					return { ...ctx, intent: { ...ctx.intent, limit: 1 } };
+				})
+				.beforeQuery(next),
+		);
+		await expect(
+			orm
+				.select('users')
+				.columns(['id'])
+				.union(orm.select('users').columns(['id']))
+				.first(),
+		).rejects.toHaveProperty(
+			'message',
+			'beforeQuery cannot replace intent on a fixed set-operation read. Return the received context unchanged (if (ctx.fixed) return ctx;), or return undefined from a synchronous hook.',
+		);
+		expect(next).not.toHaveBeenCalled();
+		expect(compile).not.toHaveBeenCalled();
+		expect(log).toEqual(['guard', 'change']);
+	});
+
+	it('continues a fixed read when onHookError handles a throwing callback', async () => {
+		const log: string[] = [];
+		const failure = new Error('callback failed');
+		const onHookError = vi.fn(() => 'continue' as const);
+		const onError = vi.fn();
+		const orm = createOrm({
+			schema: statementSchema,
+			adapter: statementAdapter('A', log),
+			onHookError,
+			hooks: createHookManager()
+				.beforeQuery(function throwingHook() {
+					log.push('throwing');
+					throw failure;
+				})
+				.beforeQuery((ctx) => {
+					log.push('next');
+					return ctx;
+				})
+				.onError(onError),
+		});
+		await expect(
+			orm
+				.select('users')
+				.columns(['id'])
+				.union(orm.select('users').columns(['id']))
+				.all(),
+		).resolves.toEqual([{ id: 1, name: 'Ada' }]);
+		expect(onHookError).toHaveBeenCalledExactlyOnceWith(
+			failure,
+			'throwingHook',
+			expect.objectContaining({ fixed: true }),
+			'beforeQuery',
+		);
+		expect(onError).not.toHaveBeenCalled();
+		expect(log).toEqual(['throwing', 'next', 'execute:A:setop']);
+	});
+
 	it("gives the next hook the read's own context", async () => {
 		const log: string[] = [];
 		let original: QueryHookContext | undefined;
@@ -3793,6 +3864,7 @@ describe('Statement read hooks', () => {
 				original = ctx;
 				return { ...ctx, table: 'other', correlationId: 'read-1' };
 			})
+			.beforeQuery(() => undefined)
 			.beforeQuery((ctx) => {
 				second.push([
 					ctx.intent === original?.intent,
