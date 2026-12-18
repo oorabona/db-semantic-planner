@@ -20774,7 +20774,11 @@ copied | select id`;
 				.where(
 					and(
 						eq('id', 1),
-						some(db.tables.users.writings, (writing) => eq(writing.uid, 1)),
+						some(db.tables.users.writings, (writing) => {
+							if (!writing.uid)
+								throw new Error('Expected the posts.uid fixture column');
+							return eq(writing.uid, 1);
+						}),
 					),
 				)
 				.asExpr('matched');
