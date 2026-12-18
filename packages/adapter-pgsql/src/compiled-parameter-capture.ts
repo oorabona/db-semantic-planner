@@ -1,4 +1,9 @@
-import { isDate, isProxy } from 'node:util/types';
+import {
+	isBoxedPrimitive,
+	isDate,
+	isProxy,
+	isSymbolObject,
+} from 'node:util/types';
 import { InvalidOperationError } from '@dbsp/core';
 import {
 	CAPTURED_ARRAY_SOURCE,
@@ -15,6 +20,7 @@ const jsonWrapperSources = new WeakMap<object, object>();
 const pendingSnapshots = new WeakMap<readonly unknown[], readonly unknown[]>();
 const compiledSnapshots = new WeakMap<object, readonly unknown[]>();
 const assignmentArrays = new WeakSet<object>();
+const pendingAssignmentAdmissions = new WeakMap<object, () => void>();
 const nativeShapeKeys = new WeakMap<object, readonly PropertyKey[]>();
 const objectTag = (value: object): string =>
 	Object.prototype.toString.call(value);
@@ -81,6 +87,7 @@ function publishedShape(
 	value: unknown,
 	seen: WeakMap<object, unknown>,
 	preserveNativeData = false,
+	detachAccessors = false,
 ): unknown {
 	if (value === null || typeof value !== 'object' || isProxy(value))
 		return value;
@@ -96,9 +103,16 @@ function publishedShape(
 		Object.setPrototypeOf(copy, prototype);
 	} else if (
 		preserveNativeData &&
-		(isDate(value) || ArrayBuffer.isView(value) || value instanceof ArrayBuffer)
+		(isBoxedPrimitive(value) ||
+			isDate(value) ||
+			ArrayBuffer.isView(value) ||
+			value instanceof ArrayBuffer)
 	) {
-		copy = captureParameter(value, seen) as object;
+		copy = isBoxedPrimitive(value)
+			? isSymbolObject(value)
+				? (Object(Symbol.prototype.valueOf.call(value)) as object)
+				: structuredClone(value)
+			: (captureParameter(value, seen) as object);
 		if (copy === value) return value;
 		native = true;
 		inheritedJson = Object.getPrototypeOf(copy) !== prototype;
@@ -128,7 +142,10 @@ function publishedShape(
 		if (preserveNativeData && get !== undefined) {
 			descriptor.get = () => {
 				const observed = Reflect.apply(get, value, []);
-				return serializer ? serializerWithReceiver(value, observed) : observed;
+				if (serializer) return serializerWithReceiver(value, observed);
+				return detachAccessors
+					? publishedShape(observed, seen, true, true)
+					: observed;
 			};
 		} else if (
 			preserveNativeData &&
@@ -141,6 +158,7 @@ function publishedShape(
 				descriptor.value,
 				seen,
 				preserveNativeData,
+				detachAccessors,
 			);
 		Object.defineProperty(copy, key, descriptor);
 	}
@@ -166,7 +184,8 @@ function publishedCopy(
 	if (value === null || typeof value !== 'object') return value;
 	const prior = seen.get(value);
 	if (prior !== undefined) return prior;
-	if (assignmentArrays.has(value)) return publishedShape(value, seen, true);
+	if (assignmentArrays.has(value))
+		return publishedShape(value, seen, true, true);
 	if (capturedJsonWrappers.has(value)) {
 		const copy = publishedShape(jsonWrapperSources.get(value), seen);
 		seen.set(value, copy);
@@ -232,22 +251,26 @@ export function captureAssignmentArrayParameter(
 	const observed = new WeakMap<object, unknown>();
 	const arrays = new WeakMap<unknown[], unknown[]>();
 	const sources = new Set<unknown[]>();
+	function validateSource(source: unknown[]): void {
+		if (hasCustomSerializer(source, 'toPostgres', true))
+			throw new InvalidOperationError(
+				assignment.operation,
+				`column '${assignment.column}': PostgreSQL array binds ignore toPostgres on JavaScript arrays; pass the intended value explicitly`,
+			);
+	}
 	function validateSources(): void {
-		for (const source of sources) {
-			if (hasCustomSerializer(source, 'toPostgres', true))
-				throw new InvalidOperationError(
-					assignment.operation,
-					`column '${assignment.column}': PostgreSQL array binds ignore toPostgres on JavaScript arrays; pass the intended value explicitly`,
-				);
-		}
+		for (const source of sources) validateSource(source);
 	}
 	function snapshot(array: unknown[], deferAccessors = false): unknown[] {
-		const original = issuedValueMark(array, CAPTURED_ARRAY_SOURCE);
-		const source = Array.isArray(original) ? original : array;
-		sources.add(array);
-		sources.add(source);
 		const previous = arrays.get(array);
 		if (previous !== undefined) return previous;
+		const original = issuedValueMark(array, CAPTURED_ARRAY_SOURCE);
+		const source = Array.isArray(original) ? original : array;
+		for (const candidate of [array, source]) {
+			if (sources.has(candidate)) continue;
+			validateSource(candidate);
+			sources.add(candidate);
+		}
 		const customJson = hasCustomSerializer(source, 'toJSON', true);
 		const defer = deferAccessors || customJson;
 		const copy = new Array<unknown>(array.length);
@@ -284,7 +307,14 @@ export function captureAssignmentArrayParameter(
 	}
 	const copy = snapshot(value);
 	validateSources();
+	pendingAssignmentAdmissions.set(copy, validateSources);
 	return copy;
+}
+
+/** A neighboring parameter can modify an already observed array's serializer. */
+export function validateAssignmentArrayParameter(value: unknown[]): void {
+	pendingAssignmentAdmissions.get(value)?.();
+	pendingAssignmentAdmissions.delete(value);
 }
 
 /** Capture one parameter without changing node-postgres custom conversion. */

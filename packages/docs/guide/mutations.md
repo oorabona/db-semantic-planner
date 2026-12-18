@@ -363,12 +363,13 @@ encoding as a native JSON column. A domain over a PostgreSQL array uses native b
 assignment when `array_nulls=off` changes a SQL NULL cell into text. A declared PostgreSQL array, including an
 array of domains, keeps its native binding. The adapter rejects a candidate JavaScript array with a `toPostgres`
 serializer because the driver would ignore it. An array inside an expression such as `cast(param([1]), 'int4[]')`
-uses the expression's binding rules.
+uses the expression's binding rules. Qualify an application domain whose name coincides with a PostgreSQL
+catalog type, for example `dbType: 'app.text'`.
 
 For direct custom-type array assignments, `.dump()` indicates that the adapter resolves the type when
 executing the compiled mutation. The catalog lookup stays on the execution connection. If you run only
 the exported SQL, pass explicit JSON text for a JSON domain array. Use explicit JSON text for these arrays
-in `batchSet()` row cells and `returning({ matchInput: true })` as well.
+in `batchSet()` row cells and `returning(columns, { matchInput: true })` as well.
 
 ### Large batches
 

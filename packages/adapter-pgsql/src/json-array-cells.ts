@@ -76,7 +76,7 @@ export function jsonArrayDisposition(column: ColumnIR): JsonArrayDisposition {
 		return 'serialise';
 	if (schema === undefined && isPgKeywordType(parts.base)) return 'keep';
 	if (
-		schema === 'pg_catalog' &&
+		isCatalogSchema(schema) &&
 		(hasCatalogArrayTypeName(identity.name) ||
 			hasCatalogArrayTypeName(`_${identity.name}`))
 	)

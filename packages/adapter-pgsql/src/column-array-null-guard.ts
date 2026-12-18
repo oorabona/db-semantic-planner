@@ -27,6 +27,7 @@ import {
 	splitDbType,
 	splitQualifiedIdentifier,
 } from './db-type.js';
+import { escapeCanonicalSqlLiterals } from './ddl/rendered-sql.js';
 import { deparse } from './pgsql-deparser.js';
 import { queryLocal, type SqlIdentifier } from './sql-identifier.js';
 
@@ -288,7 +289,9 @@ export function guardDescribedArrayAssignment(
 	column: string,
 ): string {
 	const bind: Node = { ParamRef: { number: parameter } };
-	const check = deparse(guardArray(bind, positions, `column '${column}'`));
+	const check = escapeCanonicalSqlLiterals(
+		deparse(guardArray(bind, positions, `column '${column}'`)),
+	);
 	return `CASE WHEN ${check} THEN $${parameter} ELSE $${parameter} END`;
 }
 

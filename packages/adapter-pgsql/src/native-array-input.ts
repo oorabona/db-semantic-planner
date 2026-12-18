@@ -9,6 +9,7 @@ import {
 import {
 	captureAssignmentArrayParameter,
 	captureNativeArrayParameter,
+	validateAssignmentArrayParameter,
 } from './compiled-parameter-capture.js';
 import {
 	serialiseJsonArray,
@@ -208,6 +209,7 @@ export function captureArrayInputSites(
 	const copy = [...parameters];
 	const seen = new Set<number>();
 	const admissions = new Map<number, AssignmentInput>();
+	const assignmentArrays: unknown[][] = [];
 	for (const site of sites) {
 		const { parameter } = site;
 		if (seen.has(parameter)) continue;
@@ -224,12 +226,15 @@ export function captureArrayInputSites(
 					);
 				}
 			} else if (Array.isArray(value)) {
-				copy[parameter - 1] = captureAssignmentArrayParameter(value, input);
+				const captured = captureAssignmentArrayParameter(value, input);
+				copy[parameter - 1] = captured;
+				assignmentArrays.push(captured);
 			}
 		} else if (Array.isArray(value))
 			copy[parameter - 1] = captureNativeArrayParameter(value);
 	}
 	// Capturing an adjacent value can change an application's serializer descriptor.
+	for (const array of assignmentArrays) validateAssignmentArrayParameter(array);
 	for (const [parameter, input] of admissions) {
 		const value = copy[parameter - 1];
 		if (input.transposed && Array.isArray(value)) {
@@ -335,10 +340,10 @@ export function applyArrayInputCheck(
 	classify: (oid: number) => DescribedInputType | undefined,
 	values: unknown[],
 ): { sql: string; values: unknown[] } {
-	let result = sql;
+	const fragments: string[] = [];
+	let cursor = 0;
 	const jsonAssignments = new Map<number, AssignmentInput>();
-	for (let index = check.sites.length - 1; index >= 0; index--) {
-		const site = check.sites[index]!;
+	for (const site of check.sites) {
 		const { start, end, parameter } = site;
 		const type = parameterTypes[parameter - 1];
 		const resolved = type === undefined ? undefined : classify(type);
@@ -358,11 +363,15 @@ export function applyArrayInputCheck(
 		} else if (resolved.base === 'array' && resolved.direct) {
 			guard = site.guard;
 		}
-		if (guard !== undefined)
-			result = result.slice(0, start) + guard + result.slice(end);
+		if (guard !== undefined) {
+			fragments.push(sql.slice(cursor, start), guard);
+			cursor = end;
+		}
 	}
+	const result =
+		cursor === 0 ? sql : fragments.concat(sql.slice(cursor)).join('');
 	if (jsonAssignments.size === 0) return { sql: result, values };
-	// SQL offsets are replaced from right to left. Encode values in bind order.
+	// SQL positions follow the statement. Encode values in bind order.
 	const replacement = values.map((value, index) => {
 		const assignment = jsonAssignments.get(index + 1);
 		return assignment === undefined
