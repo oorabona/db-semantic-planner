@@ -3663,92 +3663,100 @@ describe('Statement read hooks', () => {
 		]);
 	});
 
-	it('ignores a changed intent or statement', async () => {
+	it.each([
+		['changed intent', 'intent'],
+		['copied intent', 'intent'],
+		['changed statement', 'statement'],
+		['copied statement', 'statement'],
+		['removed statement', 'statement'],
+		['both replacements', 'intent and statement'],
+	] as const)('refuses %s on a fixed read', async (change, member) => {
+		const log: string[] = [];
+		const adapter = statementAdapter('A', log);
+		const compileCteQuery = vi.spyOn(adapter, 'compileCteQuery');
+		const compileSetOperation = vi.spyOn(adapter, 'compileSetOperation');
+		const next = vi.fn();
+		const observe = vi.fn();
+		const after = vi.fn();
 		const onHookError = vi.fn(() => 'continue' as const);
-		const onError = vi.fn((ctx: { error: Error }) => ctx.error);
-		for (const change of ['intent', 'from', 'statement'] as const) {
-			const log: string[] = [];
-			const adapter = statementAdapter('A', log);
-			const compileCteQuery = vi.spyOn(adapter, 'compileCteQuery');
-			const compileSetOperation = vi.spyOn(adapter, 'compileSetOperation');
-			const received: QueryHookContext[] = [];
-			// Deep copies taken before the hook returns its change.
-			const copies: { intent: unknown; statement: unknown }[] = [];
-			const seen: string[] = [];
-			const after: { intent: unknown; statement: unknown }[] = [];
-			const orm = createOrm({
-				schema: statementSchema,
-				adapter,
-				onHookError,
-				hooks: createHookManager()
-					.beforeQuery((ctx) => {
-						received.push(ctx);
-						copies.push({
-							intent: structuredClone(ctx.intent),
-							statement: structuredClone(ctx.statement),
-						});
-						if (change === 'from')
-							return { ...ctx, intent: { ...ctx.intent, from: 'posts' } };
-						if (change === 'intent')
-							return { ...ctx, intent: { ...ctx.intent, limit: 1 } };
-						// A statement that would compile to other SQL.
-						const statement = ctx.statement;
-						return {
-							...ctx,
-							...(statement?.kind === 'cteQuery' && {
-								statement: {
-									...statement,
-									query: { ...statement.query, limit: 1 },
-								},
-							}),
-							...(statement?.kind === 'setOperation' && {
-								statement: { ...statement, all: !statement.all },
-							}),
-						};
-					})
-					.afterQuery((ctx, rows) => {
-						const before = received.at(-1);
-						seen.push(
-							`${ctx.intent === before?.intent}:${ctx.statement === before?.statement}`,
-						);
-						after.push({
-							intent: structuredClone(ctx.intent),
-							statement: structuredClone(ctx.statement),
-						});
-						return rows;
-					})
-					.onError(onError),
-			});
-			expect(
-				await orm
-					.withCte('a')
-					.as(orm.select('users').columns(['id']))
-					.query((q) => q.select('a'))
-					.all(),
-			).toEqual([{ id: 1, name: 'Ada' }]);
-			expect(compileCteQuery.mock.calls[0]?.[0]).toBe(received[0]?.statement);
-			expect(
-				await orm
-					.select('users')
-					.columns(['id'])
-					.union(orm.select('users').columns(['id']))
-					.all(),
-			).toEqual([{ id: 1, name: 'Ada' }]);
-			expect(compileSetOperation.mock.calls[0]?.[0]).toBe(
-				received[1]?.statement,
+		const replacement =
+			change === 'both replacements'
+				? new Error('replacement error')
+				: undefined;
+		const onError = vi.fn((ctx: ErrorHookContext) => replacement ?? ctx.error);
+		const orm = createOrm({
+			schema: statementSchema,
+			adapter,
+			onHookError,
+			hooks: createHookManager()
+				.beforeQuery((ctx) => {
+					const { statement, ...withoutStatement } = ctx;
+					if (statement === undefined) throw new Error('Missing statement');
+					const intent = { ...ctx.intent, limit: 1 };
+					switch (change) {
+						case 'changed intent':
+							return { ...ctx, intent };
+						case 'copied intent':
+							return { ...ctx, intent: { ...ctx.intent } };
+						case 'changed statement':
+							return {
+								...ctx,
+								statement:
+									statement.kind === 'cteQuery'
+										? { ...statement, query: { ...statement.query, limit: 1 } }
+										: { ...statement, all: !statement.all },
+							};
+						case 'copied statement':
+							return { ...ctx, statement: { ...statement } };
+						case 'removed statement':
+							return withoutStatement;
+						case 'both replacements':
+							return { ...ctx, intent, statement: { ...statement } };
+					}
+				})
+				.beforeQuery(next)
+				.observeAfterQuery(observe)
+				.afterQuery((_, rows) => {
+					after();
+					return rows;
+				})
+				.onError(onError),
+		});
+		const cte = orm
+			.withCte('a')
+			.as(orm.select('users').columns(['id']))
+			.query((q) => q.select('a'));
+		const recursive = orm.recursive('t', {
+			base: orm.select('users').columns(['id']).where(eq('id', 1)),
+			step: orm.select('users').columns(['id']).where(eq('id', 2)),
+		});
+		const set = orm
+			.select('users')
+			.columns(['id'])
+			.union(orm.select('users').columns(['id']));
+		for (const [read, kind] of [
+			[cte, 'CTE read'],
+			[recursive, 'CTE read'],
+			[set, 'set-operation read'],
+		] as const) {
+			const result = read.all();
+			await expect(result).rejects.toBeInstanceOf(Error);
+			const receipt = onError.mock.lastCall?.[0];
+			expect(receipt?.phase).toBe('beforeQuery');
+			expect(receipt?.error.message).toContain(
+				`beforeQuery cannot replace ${member} on a fixed ${kind}.`,
 			);
-			expect(seen).toEqual(['true:true', 'true:true']);
-			// The compiler and afterQuery received the read's own content, not
-			// the change merged into it.
-			expect(compileCteQuery.mock.calls[0]?.[0]).toEqual(copies[0]?.statement);
-			expect(compileSetOperation.mock.calls[0]?.[0]).toEqual(
-				copies[1]?.statement,
-			);
-			expect(after).toEqual(copies);
-			expect(log).toEqual(['execute:A:cte', 'execute:A:setop']);
+			expect(receipt?.error.message).toContain('if (ctx.fixed) return ctx;');
+			await expect(result).rejects.toBe(replacement ?? receipt?.error);
 		}
+		expect(onError).toHaveBeenCalledTimes(3);
 		expect(onHookError).not.toHaveBeenCalled();
-		expect(onError).not.toHaveBeenCalled();
+		expect(compileCteQuery).not.toHaveBeenCalled();
+		expect(compileSetOperation).not.toHaveBeenCalled();
+		expect(next).not.toHaveBeenCalled();
+		expect(observe).not.toHaveBeenCalled();
+		expect(after).not.toHaveBeenCalled();
+		expect(log).toEqual([]);
 	});
 
 	it('lets a guarded hook returning nothing run a fixed read', async () => {
@@ -3778,15 +3786,20 @@ describe('Statement read hooks', () => {
 
 	it("gives the next hook the read's own context", async () => {
 		const log: string[] = [];
-		let original: QueryIntent | undefined;
-		const second: boolean[] = [];
+		let original: QueryHookContext | undefined;
+		const second: unknown[] = [];
 		const hooks = createHookManager()
 			.beforeQuery((ctx) => {
-				original = ctx.intent;
-				return { ...ctx, intent: { ...ctx.intent, limit: 1 } };
+				original = ctx;
+				return { ...ctx, table: 'other', correlationId: 'read-1' };
 			})
 			.beforeQuery((ctx) => {
-				second.push(ctx.intent === original);
+				second.push([
+					ctx.intent === original?.intent,
+					ctx.statement === original?.statement,
+					ctx.table,
+					ctx.correlationId,
+				]);
 				return ctx;
 			});
 		const orm = ormOf(statementAdapter('A', log), hooks);
@@ -3795,7 +3808,7 @@ describe('Statement read hooks', () => {
 			.columns(['id'])
 			.union(orm.select('users').columns(['id']))
 			.all();
-		expect(second).toEqual([true]);
+		expect(second).toEqual([[true, true, 'users', 'read-1']]);
 		expect(log).toEqual(['execute:A:setop']);
 	});
 

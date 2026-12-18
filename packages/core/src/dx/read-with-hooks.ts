@@ -7,11 +7,10 @@
  * and an afterQuery failure.
  *
  * A fixed read is compiled from its source into several parts (a CTE or
- * set-operation statement, an NQL read with bindings, an NQL program step), so
- * a hook cannot change it: a changed intent or statement a hook returns is
- * ignored (#1272), and the next hook receives the read's own context with
- * only the returned correlation id. What a hook writes in
- * place into what it receives is outside this contract (#1221).
+ * set-operation statement, an NQL read with bindings, an NQL program step).
+ * Returning a replacement intent or statement rejects the read. An accepted
+ * return keeps the read's own context and can carry a correlation ID. The
+ * context, intent and statement received by the hook are read-only.
  */
 
 import type { CompiledQuery } from '../adapter.js';
@@ -52,6 +51,13 @@ export type PreparedRead<TRow> = {
 	readonly finish?: (rows: TRow[]) => Promise<void> | void;
 };
 
+export type FixedRead =
+	| { readonly statement: CteQueryIntent | SetOperationIntent }
+	| {
+			readonly kind: 'NQL read with bindings' | 'NQL program read step';
+			readonly statement?: never;
+	  };
+
 export type ReadWithHooksOptions<TRow> = {
 	readonly store: HookStore;
 	/** The table named to the hooks and to onError. */
@@ -67,9 +73,7 @@ export type ReadWithHooksOptions<TRow> = {
 	 * CTE or set-operation read, whose outer query or left-most operand is
 	 * then `rawIntent`.
 	 */
-	readonly fixed?: {
-		readonly statement?: CteQueryIntent | SetOperationIntent;
-	};
+	readonly fixed?: FixedRead;
 	readonly resultType: QueryResultType;
 	readonly schemaName?: string | undefined;
 	readonly inTransaction?: boolean | undefined;
@@ -78,7 +82,7 @@ export type ReadWithHooksOptions<TRow> = {
 	/**
 	 * Ignore, as a whole, a returned context that changes the intent's source
 	 * (`from` or `batchValuesSource`): an NQL read was compiled for the source
-	 * written in it (#1272).
+	 * written in it.
 	 */
 	readonly keepSource?: boolean;
 	/** Plan and compile the read from the intent the hooks returned. */
@@ -104,11 +108,31 @@ export async function runReadWithHooks<R, TRow = unknown>(
 		}),
 		...(options.inTransaction && { inTransaction: true }),
 	};
-	// A read the hooks cannot change ignores a changed intent or statement
-	// (#1272): the next hook sees this read as it is, whatever the returned
-	// context changed or dropped; only the correlation id is taken.
+	// An accepted return preserves the fixed context and carries its correlation ID.
 	const accept = fixed
-		? (returned: QueryHookContext): QueryHookContext => {
+		? (
+				returned: QueryHookContext,
+				received: QueryHookContext,
+			): QueryHookContext => {
+				const intentChanged = returned.intent !== received.intent;
+				const statementChanged = returned.statement !== received.statement;
+				if (intentChanged || statementChanged) {
+					const members =
+						intentChanged && statementChanged
+							? 'intent and statement'
+							: intentChanged
+								? 'intent'
+								: 'statement';
+					const kind =
+						fixed.statement === undefined
+							? fixed.kind
+							: fixed.statement.kind === 'cteQuery'
+								? 'CTE read'
+								: 'set-operation read';
+					throw new Error(
+						`beforeQuery cannot replace ${members} on a fixed ${kind}. Return the received context unchanged or return nothing (if (ctx.fixed) return ctx;).`,
+					);
+				}
 				return {
 					...beforeCtx,
 					...(returned.correlationId !== undefined && {

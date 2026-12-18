@@ -1020,7 +1020,44 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 			},
 		);
 
-		it('checks the effective predicate of mutable and fixed reads after hook replacement', async () => {
+		it('refuses a narrowing hook on a fixed union before PostgreSQL execution', async () => {
+			const client = await (await getTestPool()).connect();
+			try {
+				const adapter = createPgAdapter(client, { borrowedClient: true });
+				const unhooked = createOrm({ schema: model, adapter }).withSchema(
+					SCHEMA,
+				);
+				const hooked = createOrm({
+					schema: model,
+					adapter,
+					hooks: createHookManager().beforeQuery((ctx) => ({
+						...ctx,
+						intent: { ...ctx.intent, where: eq('id', 1) },
+					})),
+				}).withSchema(SCHEMA);
+				const union = (orm: typeof unhooked) =>
+					orm
+						.select('p05_targets')
+						.columns(['id'])
+						.where(eq('id', 2))
+						.union(orm.select('p05_targets').columns(['id']).where(eq('id', 1)))
+						.orderBy('id');
+				await expect(union(unhooked).all()).resolves.toEqual([
+					{ id: 1 },
+					{ id: 2 },
+				]);
+				const submitted = vi.spyOn(client, 'query');
+				await expect(union(hooked).all()).rejects.toThrow(
+					'beforeQuery cannot replace intent on a fixed set-operation read.',
+				);
+				expect(submitted).not.toHaveBeenCalled();
+			} finally {
+				vi.restoreAllMocks();
+				client.release();
+			}
+		});
+
+		it('checks effective predicates and refuses changes to a fixed CTE read', async () => {
 			const client = await (await getTestPool()).connect();
 			try {
 				const adapter = createPgAdapter(client, { borrowedClient: true });
@@ -1039,10 +1076,12 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 						),
 				);
 				let replacement = projected;
-				const hook = vi.fn((context: QueryHookContext) => ({
-					...context,
-					intent: { ...context.intent, where: replacement },
-				}));
+				let guardFixed = false;
+				const hook = vi.fn((context: QueryHookContext) =>
+					guardFixed && context.fixed
+						? context
+						: { ...context, intent: { ...context.intent, where: replacement } },
+				);
 				const after = vi.fn((context: QueryHookContext) => ({
 					sql: context.sql,
 					params: context.parameters,
@@ -1070,8 +1109,14 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 				const fixed = source().query((db) =>
 					db.select('p05_targets').columns(['id']).where(noMatch),
 				);
-				await expect(fixed.all()).resolves.toEqual([]);
+				await expect(fixed.all()).rejects.toThrow(
+					'beforeQuery cannot replace intent on a fixed CTE read.',
+				);
 				expect(hook).toHaveBeenCalledTimes(2);
+				expect(submitted).not.toHaveBeenCalled();
+				guardFixed = true;
+				await expect(fixed.all()).resolves.toEqual([]);
+				expect(hook).toHaveBeenCalledTimes(3);
 				expect(submitted).toHaveBeenCalled();
 				expect(after.mock.results[0]?.value).toEqual({
 					sql: 'WITH one_id AS (SELECT t.id AS id FROM (SELECT pg_catalog.unnest(CAST($1 AS int4[])) AS id) AS t) SELECT p05_targets.id FROM one_ast_composition_e2e.p05_targets WHERE EXISTS (SELECT 1 FROM one_ast_composition_e2e.p05_scores AS p05_scores_sq WHERE p05_scores_sq.score = $2)',
@@ -1085,7 +1130,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					.where(projected)
 					.orderBy('id');
 				await expect(mutable.all()).resolves.toEqual([{ id: 2 }]);
-				expect(hook).toHaveBeenCalledTimes(3);
+				expect(hook).toHaveBeenCalledTimes(4);
 				expect(after.mock.results[1]?.value).toEqual({
 					sql: 'SELECT p05_targets.id FROM one_ast_composition_e2e.p05_targets WHERE EXISTS (SELECT 1 FROM one_ast_composition_e2e.p05_scores AS p05_scores_sq WHERE p05_scores_sq.score = $1 AND p05_scores_sq.score = p05_targets.score) ORDER BY p05_targets.id ASC',
 					params: [20],
@@ -1100,7 +1145,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 					db.select('one_id').columns(['id']).where(applicable),
 				);
 				await expect(localControl.all()).resolves.toStrictEqual([{ id: 1 }]);
-				expect(hook).toHaveBeenCalledTimes(4);
+				expect(hook).toHaveBeenCalledTimes(5);
 				expect(submitted).toHaveBeenCalled();
 				submitted.mockClear();
 				const invalidFixed = source().query((db) =>
@@ -1109,7 +1154,7 @@ describe('composed statements on PostgreSQL (ADR 0012)', () => {
 				await expect(invalidFixed.all()).rejects.toThrow(
 					/EXISTS.*explicit projection/,
 				);
-				expect(hook).toHaveBeenCalledTimes(5);
+				expect(hook).toHaveBeenCalledTimes(6);
 				expect(submitted).not.toHaveBeenCalled();
 				const modeledInvalidFixed = source().query((db) =>
 					db.select('p05_targets').columns(['id']).where(projected),

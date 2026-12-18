@@ -57,11 +57,10 @@ export type QueryHookContext = {
 	/**
 	 * Set on a read a beforeQuery hook cannot change: a CTE or set-operation
 	 * read, an NQL read with bindings and each read step of an NQL program.
-	 * Such a read is compiled from its source into several parts, and a hook
-	 * can change only one of them: a changed intent or statement a hook
-	 * returns is ignored, and the read executes as compiled; only a returned
-	 * `correlationId` is kept. A later major release makes that change an
-	 * error (#1272). The context and the rows a hook receives are read-only.
+	 * Returning a different `intent` or `statement` object rejects the read,
+	 * including a copy of the original. `if (ctx.fixed) return ctx;` lets the
+	 * read proceed. A return with the original objects can carry a
+	 * `correlationId`. The context and the rows a hook receives are read-only.
 	 */
 	readonly fixed?: true;
 	/**

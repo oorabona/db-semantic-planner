@@ -72,11 +72,9 @@ import {
 } from '../adapter.js';
 import type { DialectCapabilities } from '../dialects/index.js';
 import type {
-	CteQueryIntent,
 	IncludeIntent,
 	MutationIntent,
 	QueryIntent,
-	SetOperationIntent,
 	WhereIntent,
 } from '../intent-ast.js';
 import type { ModelIR, RelationIR } from '../model-ir.js';
@@ -99,6 +97,7 @@ import {
 } from './mutation-builders.js';
 import type { DumpMetaInput } from './query-builder-types.js';
 import {
+	type FixedRead,
 	leftmostOperand,
 	type PreparedRead,
 	runReadWithHooks,
@@ -2174,7 +2173,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 								},
 							};
 						},
-						{},
+						{ kind: 'NQL program read step' },
 					);
 					runtimeBindings.set(
 						step.bindName,
@@ -2234,7 +2233,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 								},
 							};
 						},
-						{},
+						{ kind: 'NQL program read step' },
 					);
 				}
 
@@ -2525,7 +2524,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 					adapter,
 					hydrateRows,
 				),
-			withBindings ? {} : undefined,
+			withBindings ? { kind: 'NQL read with bindings' } : undefined,
 		)) as T[];
 	}
 
@@ -2538,9 +2537,7 @@ class NqlBuilderImpl<T> implements NqlBuilder<T> {
 		resultType: QueryResultType,
 		inTransaction: boolean | undefined,
 		prepare: (intent: QueryIntent) => PreparedRead<TRow>,
-		fixed?: {
-			readonly statement?: CteQueryIntent | SetOperationIntent;
-		},
+		fixed?: FixedRead,
 	): Promise<TRow[]> {
 		const store = this.hookStore;
 		if (store === undefined || !hasHooks(store)) {

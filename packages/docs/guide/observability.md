@@ -194,7 +194,7 @@ const orm = createOrm({ schema: db, adapter: createPgAdapter(pool), hooks });
 | `beforeQuery` | `BeforeQueryHook` | Before the query executes |
 | `observeAfterQuery` | `AfterQueryObserver` | After successful query execution only; cannot replace results |
 | `afterQuery` | `AfterQueryHook` | After successful query execution only |
-| `onError` | `OnErrorHook` | When a `beforeQuery` hook throws (phase `beforeQuery`), when the statement's execution fails or when an `afterQuery` hook throws (phase `afterQuery`, with the statement's `sql`), for the reads listed under [the reads that run the query hooks](#reads-that-run-the-query-hooks); planning, compilation and hydration errors are not routed to it. `exists()` and `stream()` keep their own routes: a failed execution of `exists()` or of `stream().next()` reaches the caller without `onError`, and `stream().throw(error)` calls `onError` in phase `afterQuery` without `sql` when `error` is an `Error` instance (another thrown value reaches the caller without `onError`) |
+| `onError` | `OnErrorHook` | In phase `beforeQuery` when a `beforeQuery` hook throws and its error propagates, or when a fixed-read hook return is refused. In phase `afterQuery`, with the statement's `sql`, when execution fails or an `afterQuery` hook throws and its error propagates. This applies to the [reads that run the query hooks](#reads-that-run-the-query-hooks). Planning, compilation and hydration errors are not routed to it. `exists()` and `stream()` keep their own routes. A failed `exists()` or `stream().next()` reaches the caller without `onError`. `stream().throw(error)` calls `onError` in phase `afterQuery` without `sql` when `error` is an `Error` instance. Other thrown values reach the caller directly. |
 
 Hooks are for cross-cutting observation and adjustment of a statement: logging, metrics, slow-query detection, correlation, and narrowing a read the hook may change. They are not an isolation boundary. A rule that must hold on every read — a tenant, a soft-delete — belongs in [default filters](#pattern-soft-delete-default-where-filter), which apply to every table scan of a read, within their documented scope, opt-outs and refusals.
 
@@ -222,7 +222,9 @@ A `beforeQuery` hook may change the intent of a read compiled from that intent a
 | NQL read with bindings | `true` | Same. |
 | NQL program read step | `true` | The program has already set its intent and its dependencies. |
 
-What a `beforeQuery` hook returns is ignored when it changes the query of a CTE, set-operation, binding or program-step read, or the source (`from`, `batchValuesSource`) of an NQL read: the change has no effect, no error is raised, and the read executes as compiled. The next hook receives the context the ignored hook received, with only a returned `correlationId` carried. A hook that adjusts reads tests `ctx.fixed` first — `if (ctx.fixed) return ctx;` holds for synchronous and `async` hooks alike; `ctx.statement` is set on CTE and set-operation reads only, so it identifies those reads but does not guard a read with bindings or a program step — and a rule that must hold on every read belongs in default filters. A later major release will turn the ignored change into an error (#1272).
+A fixed read requires the original `intent` and `statement` objects in a `beforeQuery` return. A replacement is refused even when it is a shallow copy such as `{ ...ctx.intent }`. Use `if (ctx.fixed) return ctx;` in synchronous and asynchronous hooks that adjust reads. A synchronous hook can also return `undefined`. A return that keeps the original objects can supply a `correlationId`, which is forwarded to subsequent hooks. `ctx.fixed` also covers binding and program-step reads, where `ctx.statement` is absent.
+
+A mutable NQL read preserves its authored source. If a hook changes `from` or `batchValuesSource`, the context keeps the incoming intent and carries the returned `correlationId`.
 
 `PgAdapterOptions` (the second argument to `createPgAdapter`) does not accept query callbacks — use ORM-level hooks via `createHookManager()` instead.
 
@@ -231,8 +233,8 @@ What a `beforeQuery` hook returns is ignored when it changes the query of a CTE,
 Observer failures and snapshot skips are sent to the optional ORM-level
 `onObserverError` sink. It is always non-fatal: its return value is ignored,
 and an exception from the sink is contained. `onHookError` remains the
-control-flow handler for before-hooks and result transformers only; returning
-`'abort'` there never changes the outcome of an observer.
+control-flow handler for before-hooks and result transformers. A refused fixed-read
+return reaches `onError` in phase `beforeQuery` before the next hook can run.
 
 ```typescript
 import { createHookManager, createOrm, schema } from '@dbsp/core';
@@ -274,7 +276,7 @@ const db = schema({ users: { id: 'integer', name: 'string', deletedAt: 'timestam
 const hooks = createHookManager()
   .beforeQuery((ctx) => {
     console.log(`[${ctx.table}] ${ctx.operation} starting`);
-    return ctx; // return ctx (or undefined) to continue; the returned value becomes the new ctx (on a read with ctx.fixed, only its correlationId)
+    return ctx;
   })
   .observeAfterQuery((ctx, results) => {
     console.log(`[${ctx.table}] returned ${Array.isArray(results) ? results.length : 1} row(s) in ${ctx.duration}ms`);
@@ -499,7 +501,7 @@ For mutations, replace `beforeQuery`/`afterQuery` with `beforeMutation`/`afterMu
 
 `stream()` does not materialize a result and never runs observers or transformers.
 
-When a statement stops, what has run depends on where: a `beforeQuery` whose exception propagates stops the hooks after it and nothing executes; a failed execution runs no observer and no `afterQuery`; an `afterQuery` whose exception propagates runs after the observers and skips the later `afterQuery` hooks. When `onHookError` returns `'continue'` for a hook's exception, the next hook runs and, after the `beforeQuery` hooks, the statement executes.
+A propagated `beforeQuery` exception or a refused fixed-read return stops the hook chain before the statement executes. After a successful execution, observers run before the `afterQuery` hooks. A propagated `afterQuery` exception skips the remaining transformers. When `onHookError` returns `'continue'` for a callback exception, the next hook runs.
 
 ### Pattern: soft-delete default WHERE filter
 
@@ -583,7 +585,7 @@ const hooks = createHookManager()
 // afterQuery hooks fire in reverse: hookC → hookB → hookA
 ```
 
-If a hook returns `undefined`, the previous ctx/results are forwarded unchanged, except that a `beforeMutation` hook's in-place edits of `data` are kept. On a read with `ctx.fixed`, the next `beforeQuery` hook receives the read's own context with only the returned `correlationId`. Each ORM uses a frozen copy of the manager's hooks: a hook registered on the unfrozen manager after `createOrm()` lands in a new manager that the ORM does not use. Attempting to add hooks to a manager frozen with `.freeze()` throws:
+If a hook returns `undefined`, the previous context or results are forwarded, including `beforeMutation` edits to `data`. After an accepted return on a read with `ctx.fixed`, the next hook receives the read's original context with the returned `correlationId`. Each ORM uses a frozen copy of the manager's hooks. Registering a hook on the unfrozen manager after `createOrm()` creates a new manager. Adding a hook to a manager frozen with `.freeze()` throws this error.
 `HookManager is frozen — hooks cannot be added after ORM creation.`
 
 ## Authored intent and execution authority
