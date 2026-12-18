@@ -194,7 +194,6 @@ export type {
 	ResourceAddress,
 	RuleEvaluation,
 	RuleSupport,
-	SerializedProvenPlan,
 	StepJournal,
 	TransactionalCompletionRecord,
 	TransitionCandidate,

@@ -17,9 +17,9 @@ import type {
 	Applier,
 	EstablishedProofClaim,
 	InProcessProvenPlan,
+	ProvenPlanShape,
 	ProveOutcome,
 	Prover,
-	SerializedProvenPlan,
 	TransitionRunPersister,
 } from './index.js';
 import type { PackRegistry } from './registry.js';
@@ -34,7 +34,7 @@ declare const observationContext: ObservationContext;
 declare const observationIssuer: ObservationIssuer;
 declare const provenPlan: InProcessProvenPlan;
 declare const semanticArtifactRef: SemanticArtifactRef;
-declare const serializedPlan: SerializedProvenPlan;
+declare const serializedPlan: ProvenPlanShape;
 declare const executionTarget: TransitionLessor;
 declare const borrowedClient: TransitionQueryClient;
 declare const registry: PackRegistry;

@@ -39,7 +39,6 @@ import type {
 	ResourceAddress,
 	RuleEvaluation,
 	SemanticArtifactRef,
-	SerializedProvenPlan,
 	StepJournal,
 	TargetBinding,
 	TransitionCandidate,
@@ -77,7 +76,6 @@ declare const provenPlanShape: ProvenPlanShape;
 declare const proposition: Proposition;
 declare const resourceAddress: ResourceAddress;
 declare const semanticArtifactRef: SemanticArtifactRef;
-declare const serializedPlan: SerializedProvenPlan;
 declare const transitionCandidate: TransitionCandidate;
 declare const transitionFragment: TransitionFragment;
 declare const transitionRule: TransitionRule;
@@ -107,7 +105,6 @@ declare function acceptsPlanAssessment(assessment: PlanAssessment): void;
 declare function acceptsProofClaim(claim: ProofClaim): void;
 declare function acceptsProvenPlanShape(plan: ProvenPlanShape): void;
 declare function acceptsProvenPlanStep(step: ProvenPlanStep): void;
-declare function acceptsSerializedProvenPlan(plan: SerializedProvenPlan): void;
 declare function acceptsProposition(proposition: Proposition): void;
 declare function acceptsRecognitionResult<TMatch>(
 	result: RecognitionResult<TMatch>,
@@ -213,7 +210,6 @@ acceptsApplicableAssessment({
 });
 
 const _provenPlanShapeIsSerializableGuardedPlan: GuardedPlan = provenPlanShape;
-acceptsSerializedProvenPlan(serializedPlan);
 
 transitionRule.generateCandidate(undefined, {
 	// @ts-expect-error A blocked rule evaluation cannot generate operations.

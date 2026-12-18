@@ -407,7 +407,6 @@ export {
 	refusalFor,
 	type SemanticArtifactId,
 	type SemanticArtifactRef,
-	type SerializedProvenPlan,
 	type SqlBearingOutcomeClaimPlan,
 	type StepJournal,
 	sameControllerIdentity,
