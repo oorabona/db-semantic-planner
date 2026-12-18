@@ -77,6 +77,7 @@ import { ColumnValidator } from './column-validator.js';
 import { compileWithQuery } from './compile-cte.js';
 import { compileExpression, MAX_ANY_ITEMS } from './compile-expression.js';
 import {
+	collectPredicateBindings,
 	compileMutationPipeline,
 	extractBindName,
 } from './compile-mutation.js';
@@ -619,6 +620,12 @@ export class NqlCompiler {
 		const definedBindingNames = new Set<string>();
 		const openBindingNames = new Set<string>();
 		const bindingDependencies = new Map<string, readonly string[]>();
+		const hasWriteFrom = program.statements.some(
+			(stmt) =>
+				stmt.type === 'mutationPipeline' &&
+				(stmt.mutation.type === 'insert_from' ||
+					stmt.mutation.type === 'upsert_from'),
+		);
 		let lastMutationStatement = -1;
 		let lastResult: CompileResult = {};
 
@@ -663,6 +670,14 @@ export class NqlCompiler {
 				definedBindingNames,
 				readBindingReferences,
 			);
+			if (hasWriteFrom && lastResult.query !== undefined && bindings.size > 0)
+				collectPredicateBindings(
+					lastResult.query.where,
+					lastResult.query.from,
+					this.ctx,
+					bindings,
+					readBindingReferences,
+				);
 			statementBindingDependencies = collectTransitiveReadBindingDependencies(
 				readBindingReferences,
 				bindingDependencies,

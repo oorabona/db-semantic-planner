@@ -61,7 +61,7 @@ function assignMutationValue(
 	target[column] = expressionToValue(value, ctx);
 }
 
-function collectPredicateBindings(
+export function collectPredicateBindings(
 	where: WhereIntent | undefined,
 	source: string,
 	ctx: CompilerContext,

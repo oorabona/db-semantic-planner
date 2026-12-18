@@ -69,6 +69,7 @@ import type {
 	UpsertFromIntent,
 	UpsertIntent,
 	UpsertSelectIntent,
+	WhereIntent,
 } from '@dbsp/types';
 import {
 	assertCompiledQuery,
@@ -2027,12 +2028,41 @@ type NqlWriteSourceContext = {
 	record(
 		mutation: InsertFromIntent | UpsertFromIntent,
 		source: WriteFromSource,
+		declaredBody?: boolean,
 	): void;
 	readonly builtBindings: ReadonlySet<string>;
 	readonly writableBindings: ReadonlySet<string>;
 	readonly recursiveNames?: BindingNameRegistry;
 	readonly pendingOutputNames?: ReadonlyMap<string, ReadonlySet<string>>;
 };
+
+function* legacyPredicateSources(
+	where: WhereIntent | undefined,
+): Iterable<string> {
+	switch (where?.kind) {
+		case 'and':
+		case 'or':
+			for (const condition of where.conditions)
+				yield* legacyPredicateSources(condition);
+			break;
+		case 'not':
+			yield* legacyPredicateSources(where.condition);
+			break;
+		case 'in':
+		case 'rawExists':
+		case 'rawNotExists':
+			if (where.subquery) {
+				yield where.subquery.from;
+				yield* legacyPredicateSources(where.subquery.where);
+			}
+			break;
+		case 'relationFilter':
+		case 'exists':
+		case 'notExists':
+			yield* legacyPredicateSources(where.where);
+			break;
+	}
+}
 
 function recursiveOutputNames(
 	bundle: CompiledNqlQuery,
@@ -3804,7 +3834,8 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			inferColumns =
 				mutation.type === 'insert_from' &&
 				source.kind !== 'query' &&
-				!writeSources?.builtBindings.has(mutation.source) &&
+				(source.kind === 'declared' ||
+					!writeSources?.builtBindings.has(mutation.source)) &&
 				!mutation.columns?.length;
 			const declared = requireDeclaredNames(deps);
 			const emittedTable = inferColumns
@@ -3815,21 +3846,35 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					`Declared table '${mutation.table}' emits as '${emittedTable}', which is shadowed by bind or CTE '${emittedTable}' in scope.`,
 				);
 			}
-			if (
-				source.kind === 'query' &&
-				getRelationalReadPolicy(source.query) !== undefined
-			)
-				sourceNames = writeSources?.recursiveNames ?? bindingNames;
+			let declaredBody = false;
+			if (source.kind === 'query') {
+				if (getRelationalReadPolicy(source.query) !== undefined) {
+					sourceNames = writeSources?.recursiveNames ?? bindingNames;
+				} else if (!writeSources?.builtBindings.has(source.query.from)) {
+					const root = source.query.from;
+					const emittedRoot = declared.table(root);
+					if (emittedRoot !== undefined) {
+						declaredBody = true;
+						if (sourceNames?.has(root) || sourceNames?.has(emittedRoot)) {
+							sourceNames = new Set(
+								[...sourceNames].filter(
+									(name) => name !== root && name !== emittedRoot,
+								),
+							);
+						}
+					}
+				}
+			}
 			if (
 				source.kind === 'local' &&
-				mutation.where !== undefined &&
 				!writeSources?.builtBindings.has(mutation.source) &&
 				writeSources?.recursiveNames?.has(mutation.source)
 			) {
 				source = { kind: 'local', forward: true };
-				sourceNames = writeSources.recursiveNames;
+				if (mutation.where !== undefined)
+					sourceNames = writeSources.recursiveNames;
 			}
-			writeSources?.record(mutation, source);
+			writeSources?.record(mutation, source, declaredBody);
 		}
 		const mutationDeps =
 			writeSources === undefined
@@ -4004,7 +4049,9 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			...(bundle.mutationBindings?.keys() ?? []),
 		]);
 		for (const name of orderedBindings) {
-			const mutation = bundle.mutationBindings?.get(name);
+			const mutation = bundle.runtimeBindings?.has(name)
+				? undefined
+				: bundle.mutationBindings?.get(name);
 			if (
 				mutation?.type === 'insert_from' ||
 				mutation?.type === 'upsert_from'
@@ -4014,6 +4061,11 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 					capturedBindings,
 				)) {
 					if (priorBindings.has(required)) referencedBeforeLeaf.add(required);
+				}
+				if (mutation.sourceKind === undefined) {
+					for (const name of legacyPredicateSources(mutation.where)) {
+						if (priorBindings.has(name)) referencedBeforeLeaf.add(name);
+					}
 				}
 				if (
 					mutation.sourceKind !== 'declared' &&
@@ -4055,15 +4107,17 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 		const selectedSources = new Set<string>();
 		const fallbackSources = new Map<number, string>();
 		const declaredWrites = new Set<number>();
+		const declaredSourceBodies = new Set<number>();
 		let hasForwardWrite = false;
 		const builtBindings = new Set<string>();
 		const writableBindings = new Set<string>();
 		const writeSources: NqlWriteSourceContext = {
 			builtBindings,
 			writableBindings,
-			record(mutation, source) {
+			record(mutation, source, declaredBody) {
 				if (source.kind === 'query') {
 					fallbackSources.set(ctes.length, mutation.source);
+					if (declaredBody) declaredSourceBodies.add(ctes.length);
 				} else if (source.kind === 'declared') {
 					declaredWrites.add(ctes.length);
 					if (isNqlPolicyWrite(mutation, deps))
@@ -4397,7 +4451,7 @@ export class PgAdapter<DB = unknown> implements Adapter<DB> {
 			bindingNamesInOrder,
 			selectedSources,
 			fallbackSources,
-			declaredWrites,
+			{ writes: declaredWrites, fallbackBodies: declaredSourceBodies },
 			shadowedBindings,
 		);
 		if (ast === filteredAst) return filtered;

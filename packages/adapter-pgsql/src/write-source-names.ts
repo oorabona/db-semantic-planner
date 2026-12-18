@@ -43,12 +43,16 @@ export function disambiguateNqlWriteSources(
 	bindingNames: readonly string[],
 	selected: ReadonlySet<string>,
 	fallbacks: ReadonlyMap<number, string>,
-	declaredWrites: ReadonlySet<number>,
+	declared: {
+		readonly writes: ReadonlySet<number>;
+		readonly fallbackBodies: ReadonlySet<number>;
+	},
 	shadowedBindings: ReadonlySet<string>,
 ): Node {
 	const definitions = new Map<Node, string>();
 	const withClause = statementFields(ast)?.withClause;
 	const ctes = withClause?.ctes ?? [];
+	const fallbackDefinitions = new Map<number, Node>();
 	for (const [position, cte] of ctes.entries()) {
 		const name = bindingNames[position];
 		if (name !== undefined && selected.has(name)) definitions.set(cte, name);
@@ -63,6 +67,7 @@ export function disambiguateNqlWriteSources(
 		if (local === undefined || !('CommonTableExpr' in local))
 			throw new Error('Expected the compiled write source CTE.');
 		definitions.set(local, fallback);
+		fallbackDefinitions.set(position, local);
 	}
 	if (definitions.size !== selected.size + fallbacks.size)
 		throw new Error(
@@ -70,7 +75,29 @@ export function disambiguateNqlWriteSources(
 		);
 	const additional = new Map<Node, string>();
 	const physicalRanges = new Set<RangeVar>();
-	for (const position of declaredWrites) {
+	const protectPhysicalRoot = (
+		select: Node | undefined,
+		visible: readonly Node[],
+	) => {
+		let range =
+			select && 'SelectStmt' in select
+				? select.SelectStmt.fromClause?.[0]
+				: undefined;
+		while (range && 'JoinExpr' in range) range = range.JoinExpr.larg;
+		if (!range || !('RangeVar' in range)) return;
+		const physical = range.RangeVar;
+		if (physical.schemaname || !physical.relname) return;
+		for (const cte of visible) {
+			if (
+				'CommonTableExpr' in cte &&
+				cte.CommonTableExpr.ctename === physical.relname
+			) {
+				additional.set(cte, physical.relname);
+				physicalRanges.add(physical);
+			}
+		}
+	};
+	for (const position of declared.writes) {
 		const binding = ctes[position];
 		const statement =
 			position === bindingNames.length
@@ -82,27 +109,17 @@ export function disambiguateNqlWriteSources(
 			statement && 'InsertStmt' in statement
 				? statement.InsertStmt.selectStmt
 				: undefined;
-		const range =
-			select && 'SelectStmt' in select
-				? select.SelectStmt.fromClause?.[0]
-				: undefined;
-		if (!range || !('RangeVar' in range))
-			throw new Error('Expected the declared NQL write source range.');
-		const physical = range.RangeVar;
-		if (physical.schemaname || !physical.relname) continue;
 		const visible =
 			withClause?.recursive || position === bindingNames.length
 				? ctes
 				: ctes.slice(0, position);
-		for (const cte of visible) {
-			if (
-				'CommonTableExpr' in cte &&
-				cte.CommonTableExpr.ctename === physical.relname
-			) {
-				additional.set(cte, physical.relname);
-				physicalRanges.add(physical);
-			}
-		}
+		protectPhysicalRoot(select, visible);
+	}
+	for (const position of declared.fallbackBodies) {
+		const definition = fallbackDefinitions.get(position);
+		const visible = withClause?.recursive ? ctes : ctes.slice(0, position);
+		if (definition && 'CommonTableExpr' in definition)
+			protectPhysicalRoot(definition.CommonTableExpr.ctequery, visible);
 	}
 	const earlierBindings = new Map<Node, string>();
 	for (const [position, name] of bindingNames.entries()) {
