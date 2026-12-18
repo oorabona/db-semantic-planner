@@ -21,6 +21,7 @@ import {
 	writeFileSync,
 } from 'node:fs';
 import { resolve } from 'node:path';
+import { schema as declareSchema } from '@dbsp/core';
 import {
 	afterAll,
 	afterEach,
@@ -649,5 +650,158 @@ describe('Database execution assertions in a connected batch', () => {
 			)
 			.toEqual([{ id: 10 }]);
 		expect(readFileSync(csvOutput, 'utf8')).toBe('id\n999\n');
+	});
+});
+
+describe('REPL terminal NQL mutations', () => {
+	const id = { type: 'integer', primaryKey: true } as const;
+	const score = { type: 'integer', nullable: true } as const;
+	const definition = {
+		first_rows: { id },
+		final_rows: { id, score },
+		source_rows: { id, score },
+	};
+	const schema = {
+		...declareSchema(definition),
+		tableNames: Object.keys(definition),
+	};
+	let schemaName: string;
+	let databaseUrl: string;
+
+	beforeEach(async () => {
+		const url = process.env.DATABASE_URL;
+		if (!url) throw new Error('REPL mutation tests require PostgreSQL');
+		databaseUrl = url;
+		schemaName = `repl_mutations_${randomUUID().replaceAll('-', '')}`;
+		await createSchema(schemaName);
+		await (await getTestPool()).query(`
+			CREATE TABLE ${schemaName}.first_rows (id integer PRIMARY KEY);
+			CREATE TABLE ${schemaName}.final_rows (id integer PRIMARY KEY, score integer);
+			CREATE TABLE ${schemaName}.source_rows (id integer PRIMARY KEY, score integer);
+			INSERT INTO ${schemaName}.final_rows VALUES (1, 5);
+			INSERT INTO ${schemaName}.source_rows VALUES (1, 15), (2, 30);
+			CREATE SEQUENCE ${schemaName}.write_attempts;
+			CREATE FUNCTION ${schemaName}.count_write() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN
+				PERFORM nextval('${schemaName}.write_attempts');
+				RETURN NULL;
+			END;
+			$$;
+			CREATE TRIGGER count_write BEFORE INSERT ON ${schemaName}.first_rows
+			FOR EACH STATEMENT EXECUTE FUNCTION ${schemaName}.count_write();
+			CREATE TRIGGER count_write BEFORE INSERT OR UPDATE ON ${schemaName}.final_rows
+			FOR EACH STATEMENT EXECUTE FUNCTION ${schemaName}.count_write();
+		`);
+	});
+
+	afterEach(async () => {
+		if (schemaName) await dropSchema(schemaName);
+	});
+	afterAll(closeTestDb);
+
+	async function submit(queries: string[]) {
+		const { results } = await executeBatch({
+			queries: [`.use ${schemaName}`, ...queries],
+			schema,
+			schemaPath: 'repl-terminal-mutations.schema.ts',
+			databaseUrl,
+			format: 'json',
+		});
+		return results.slice(1);
+	}
+
+	async function observeWrites() {
+		const pool = await getTestPool();
+		const first = await pool.query(
+			`SELECT id FROM ${schemaName}.first_rows ORDER BY id`,
+		);
+		const final = await pool.query(
+			`SELECT id, score FROM ${schemaName}.final_rows ORDER BY id`,
+		);
+		const audit = await pool.query(
+			`SELECT is_called FROM ${schemaName}.write_attempts`,
+		);
+		return {
+			first: first.rows,
+			final: final.rows,
+			attempted: audit.rows[0].is_called,
+		};
+	}
+
+	const bindingError =
+		'NQL compile error: Use orm.nql to execute a final mutation preceded by bindings.';
+
+	it.each([
+		[
+			'a final mutation after a bound write',
+			'insert into first_rows set id = 11 | select id | bind written\ninsert into final_rows set id = 22 | select id',
+			bindingError,
+		],
+		[
+			'a final mutation after a read binding',
+			'source_rows | select id | bind picked\nupdate final_rows set score = 17 where id = 1 | select id, score',
+			bindingError,
+		],
+		[
+			'a standalone insert-from',
+			'insert into final_rows from source_rows where id = 2 | select id, score',
+			'NQL compile error: Use orm.nql to execute INSERT FROM.',
+		],
+		[
+			'a standalone upsert-from',
+			'upsert into final_rows on id from source_rows where id = 1 | select id, score',
+			'NQL compile error: Use orm.nql to execute UPSERT FROM.',
+		],
+	])('refuses %s before SQL', async (_name, input, diagnostic) => {
+		const results = await submit([input, `${input}!`]);
+		expect(results).toHaveLength(2);
+		for (const result of results) {
+			expect.soft(result).toMatchObject({ success: false, error: diagnostic });
+			expect.soft(result).not.toHaveProperty('sql');
+			expect.soft(result).not.toHaveProperty('dbSuccess');
+		}
+		expect(await observeWrites()).toStrictEqual({
+			first: [],
+			final: [{ id: 1, score: 5 }],
+			attempted: false,
+		});
+	});
+
+	it('previews and executes a standalone values mutation', async () => {
+		const input =
+			'insert into final_rows set id = 3, score = 9 | select id, score';
+		const sql = `INSERT INTO ${schemaName}.final_rows (id, score) VALUES ($1, $2) RETURNING final_rows.id AS id, final_rows.score AS score`;
+		const [preview] = await submit([input]);
+		expect(preview).toMatchObject({
+			success: true,
+			type: 'mutation',
+			sql,
+			params: [3, 9],
+		});
+		expect(preview).not.toHaveProperty('dbSuccess');
+		expect(await observeWrites()).toStrictEqual({
+			first: [],
+			final: [{ id: 1, score: 5 }],
+			attempted: false,
+		});
+
+		const [confirmed] = await submit([`${input}!`]);
+		expect(confirmed).toMatchObject({
+			success: true,
+			dbSuccess: true,
+			sql,
+			params: [3, 9],
+			rows: [{ id: 3, score: 9 }],
+			columns: ['id', 'score'],
+			rowCount: 1,
+		});
+		expect(await observeWrites()).toStrictEqual({
+			first: [],
+			final: [
+				{ id: 1, score: 5 },
+				{ id: 3, score: 9 },
+			],
+			attempted: true,
+		});
 	});
 });
