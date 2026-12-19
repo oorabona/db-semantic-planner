@@ -934,7 +934,7 @@ describe('declared relation names', () => {
 				'a.b': {
 					id: 'integer',
 					xId: {
-						'constraint role': 'integer',
+						'constraint role': 'integer' as const,
 						'column alias': ref('a.b', {
 							as: 'shared',
 							roles: { parent: 'up', children: 'down' },
