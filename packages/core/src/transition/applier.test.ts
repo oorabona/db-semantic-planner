@@ -1096,6 +1096,7 @@ describe('createApplier', () => {
 		expect(target.release).not.toHaveBeenCalled();
 		expect(persisted).not.toHaveBeenCalled();
 		expect(rt.observeContext).not.toHaveBeenCalled();
+		expect(rt.observeOperation).not.toHaveBeenCalled();
 		expect(rt.writeIntentJournal).not.toHaveBeenCalled();
 		expect(rt.writeCompletionJournal).not.toHaveBeenCalled();
 		expect(rt.writeObservedJournal).not.toHaveBeenCalled();
@@ -1206,6 +1207,10 @@ describe('createApplier', () => {
 		);
 
 		expect(result).not.toHaveProperty('kind');
+		expect(result.assessment).toMatchObject({
+			lifecycle: 'planned',
+			continuation: 'human-intervention-required',
+		});
 		expect(result.assessment.reasons[0]).toMatchObject({
 			code: 'context-mismatch',
 			fact: { key: 'transition-lessor', value: TRANSITION_LESSOR_REJECTION },

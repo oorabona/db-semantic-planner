@@ -446,6 +446,8 @@ describe('staged transition orchestrator convergence', () => {
 				validity: { invalidatedBy: [] },
 			};
 			const journal = completedJournal('enum-add');
+			const expectedJournal = structuredClone(journal);
+			const expectedObservation = structuredClone(observed);
 			const delegateReason = {
 				code: 'invalid-target',
 				artifact,
@@ -516,8 +518,8 @@ describe('staged transition orchestrator convergence', () => {
 							: delegateReason,
 					],
 				},
-				journals: [journal],
-				observations: [observed],
+				journals: [expectedJournal],
+				observations: [expectedObservation],
 			});
 			expect(mocks.prove).toHaveBeenCalledTimes(gate ? 1 : 2);
 			expect(mocks.apply).toHaveBeenCalledTimes(applyRejects ? 2 : 1);

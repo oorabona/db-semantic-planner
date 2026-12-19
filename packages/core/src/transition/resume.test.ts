@@ -226,7 +226,7 @@ function event(
 function completedJournal(
 	step: ProvenPlanShape['steps'][number],
 	runMetadata: TransitionRunMetadata,
-): StepJournal {
+): Extract<StepJournal, { outcome: 'completed' }> {
 	return {
 		intent: intent(step, runMetadata),
 		outcome: 'completed',
@@ -326,7 +326,6 @@ async function resumeWith(
 		readonly target?: ResumeTransitionInput['target'];
 		readonly registry?: ReturnType<typeof createPackRegistry>;
 		readonly admitRecovery?: ResumeTransitionInput['admitRecovery'];
-		readonly policy?: ApplyPolicy;
 	} = {},
 ) {
 	const registry =
@@ -350,7 +349,7 @@ async function resumeWith(
 	return resumeTransitionRun(registry, {
 		journal: loaded.journal,
 		readContext: options.readContext ?? (async () => context),
-		policy: options.policy ?? policy,
+		policy,
 		target:
 			options.target ??
 			createTestTransitionLessor(async () => ({
@@ -714,34 +713,58 @@ describe('resumeTransitionRun', () => {
 		expect(readContext).not.toHaveBeenCalled();
 	});
 
-	it('refuses an unaccepted recovery assumption before inspecting the target', async () => {
-		const plan = planShape();
-		const runMetadata = run(plan);
-		const step = plan.steps[0]!;
-		const inspectDeclaration = vi.fn();
-		const target = Object.defineProperty(
-			{},
-			Symbol.for('dbsp.transition.lessor'),
-			{
-				get: inspectDeclaration,
-			},
-		);
-		const result = await resumeWith(
-			plan,
-			[event(1, 'intent', step, runMetadata, intent(step, runMetadata))],
-			runtime({}),
-			{ target: target as never, policy: { accepts: [] } },
-		);
-
-		expect(result.assessment.reasons[0]).toMatchObject({
+	it.each([
+		{
+			name: 'missing authorization',
+			recoveryPolicy: undefined,
+			code: 'context-mismatch',
+			detail: 'attempted recovery has no durable authorization',
+		},
+		{
+			name: 'unaccepted assumption',
+			recoveryPolicy: { accepts: [] },
 			code: 'uncomposable',
 			detail: expect.stringContaining(
 				'resume policy did not accept assumption',
 			),
-		});
-		expect(result).not.toHaveProperty('kind');
-		expect(inspectDeclaration).not.toHaveBeenCalled();
-	});
+		},
+	])(
+		'refuses recovery with $name before inspecting the target',
+		async ({ recoveryPolicy, code, detail }) => {
+			const plan = planShape();
+			const runMetadata = run(plan);
+			const step = plan.steps[0]!;
+			const events = [
+				event(1, 'intent', step, runMetadata, intent(step, runMetadata)),
+			];
+			const loaded = await loadVerifiedRecoveryJournal(
+				runMetadata.runId,
+				runMetadata.planDigest,
+				async () => ({ run: runMetadata, plan, events }),
+			);
+			if (!loaded.ok) throw new Error(loaded.detail);
+			const inspectDeclaration = vi.fn();
+			const target = Object.defineProperty(
+				{},
+				Symbol.for('dbsp.transition.lessor'),
+				{
+					get: inspectDeclaration,
+				},
+			);
+			const readContext = vi.fn();
+			const result = await resumeTransitionRun(createPackRegistry([]), {
+				journal: loaded.journal,
+				target: target as never,
+				readContext,
+				...(recoveryPolicy ? { policy: recoveryPolicy } : {}),
+			});
+
+			expect(result.assessment.reasons[0]).toMatchObject({ code, detail });
+			expect(result).not.toHaveProperty('kind');
+			expect(inspectDeclaration).not.toHaveBeenCalled();
+			expect(readContext).not.toHaveBeenCalled();
+		},
+	);
 
 	it.each([
 		{ withContract: true, reason: 'invalid-target' },
@@ -840,7 +863,14 @@ describe('resumeTransitionRun', () => {
 		const plan = planShape();
 		const runMetadata = run(plan);
 		const step = plan.steps[0]!;
-		const journal = completedJournal(step, runMetadata);
+		const journal = {
+			...completedJournal(step, runMetadata),
+			observedOutcome: {
+				stepId: step.stepId,
+				observations: [evidenceId('mock.resume.context')],
+				recordedAt: runMetadata.startedAt,
+			},
+		};
 		const loadCurrent = vi.fn(async () => ({
 			run: runMetadata,
 			plan,
@@ -868,6 +898,7 @@ describe('resumeTransitionRun', () => {
 		expect(result.assessment.lifecycle).toBe('outcome-unknown');
 		expect(result.assessment.continuation).toBe('human-intervention-required');
 		expect(result.journals).toEqual([]);
+		expect(result.observations).toEqual([]);
 		expect(loadCurrent).toHaveBeenCalledWith(runMetadata.runId);
 		expect(readContext).not.toHaveBeenCalled();
 		expect(target.connect).not.toHaveBeenCalled();
