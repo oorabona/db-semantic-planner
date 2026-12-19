@@ -26,6 +26,7 @@
  *   Multi-hop quantifier scoping — none/every applied to wrong path segment
  */
 
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
 import {
 	and,
 	createOrm,
@@ -45,7 +46,7 @@ import {
 	star,
 	subquery,
 } from '@dbsp/core';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
 	closeTestDb,
 	createExistsCorrectnessSchema,
@@ -952,6 +953,47 @@ describe('mutation WHERE with a quantifier or a dotted relation path touches exa
 			)
 			.toBe(false);
 	});
+});
+
+it('keeps delete construction inert and reports a restrictive foreign key', async () => {
+	const client = await (await getTestPool()).connect();
+	try {
+		await client.query(`
+			CREATE TEMP TABLE delete_parent (id INTEGER PRIMARY KEY);
+			CREATE TEMP TABLE delete_child (
+				id INTEGER PRIMARY KEY,
+				parent_id INTEGER NOT NULL REFERENCES delete_parent(id)
+			);
+			INSERT INTO delete_parent VALUES (1);
+			INSERT INTO delete_child VALUES (11, 1);
+		`);
+		const orm = createOrm({
+			schema: schema({ delete_parent: { id: 'integer' } }),
+			adapter: createPgAdapter(client, { borrowedClient: true }),
+		});
+		const query = vi.spyOn(client, 'query');
+		const constructors = [
+			['delete()', () => orm.delete('delete_parent')],
+			['deleteAll()', () => orm.deleteAll('delete_parent')],
+			['removeFrom()', () => orm.removeFrom(orm.tables.delete_parent)],
+		] as const;
+		for (const [entry, construct] of constructors) {
+			query.mockClear();
+			construct();
+			await client.query('SELECT 1');
+			expect(query.mock.calls, entry).toStrictEqual([['SELECT 1']]);
+		}
+
+		await expect(
+			orm.delete('delete_parent').where(eq('id', 1)).affectedRows(),
+		).rejects.toMatchObject({ code: '23503' });
+		const parents = await client.query('SELECT id FROM delete_parent');
+		const children = await client.query('SELECT id FROM delete_child');
+		expect(parents.rows).toStrictEqual([{ id: 1 }]);
+		expect(children.rows).toStrictEqual([{ id: 11 }]);
+	} finally {
+		client.release(true);
+	}
 });
 
 // ---------------------------------------------------------------------------

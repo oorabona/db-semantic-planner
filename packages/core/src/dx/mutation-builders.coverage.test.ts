@@ -1038,7 +1038,11 @@ describe('builder argument copies', () => {
 				.returning(['id']);
 
 			for (const builder of [direct, chained]) {
+				const dumpCompileCount = compiled.length;
 				expect.soft(builder.dump().intent).toStrictEqual(expected);
+				expect
+					.soft(compiled.slice(dumpCompileCount))
+					.toStrictEqual([{ kind: 'delete', intent: expected }]);
 				const compileCount = compiled.length;
 				const hookCount = observed.length;
 				const executionCount = executed.length;
