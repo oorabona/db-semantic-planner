@@ -317,6 +317,92 @@ describe('declared inverse cardinality', () => {
 		);
 	});
 
+	it('builds only the captured string-keyed entries when constraints are mixed', () => {
+		const posts = { id: 'integer', ownerId: 'integer' } as const;
+		const definition = { users, posts, ['__proto__']: posts } as const;
+		const configured = {
+			['__proto__']: {
+				foreignKeys: [
+					ref('users', {
+						name: 'accepted_owner',
+						columns: ['ownerId'],
+						as: 'owner',
+						inverse: 'owned',
+					}),
+				],
+			},
+			[Symbol('posts')]: inheritedOptions,
+		};
+		Object.setPrototypeOf(configured, {
+			posts: {
+				foreignKeys: [
+					ref('users', {
+						name: 'ignored_owner',
+						columns: ['ownerId'],
+						as: 'owner',
+						inverse: 'ignoredPosts',
+					}),
+				],
+			},
+		});
+		const { model } = schema(definition, configured);
+		expect(model.getTable('__proto__')?.foreignKeys).toEqual([
+			expect.objectContaining({
+				name: 'accepted_owner',
+				columns: ['ownerId'],
+				references: { table: 'users', columns: ['id'] },
+			}),
+		]);
+		expect(model.getRelation('__proto__.owner')?.target).toBe('users');
+		expect(model.getRelation('users.owned')?.target).toBe('__proto__');
+		expect(model.getTable('posts')?.foreignKeys).toEqual([]);
+		expect(model.getRelation('posts.owner')).toBeUndefined();
+		expect(model.getRelation('users.ignoredPosts')).toBeUndefined();
+	});
+
+	it('uses the captured constraint entry for both the FK and its relations', () => {
+		let entry: SchemaConstraints[string] = {
+			foreignKeys: [
+				ref('users', {
+					name: 'captured_owner',
+					columns: ['ownerId'],
+					as: 'owner',
+					inverse: 'owned',
+				}),
+			],
+		};
+		const constraints = {
+			get posts() {
+				const captured = entry;
+				entry = {
+					foreignKeys: [
+						ref('users', {
+							name: 'later_editor',
+							columns: ['editorId'],
+							as: 'editor',
+							inverse: 'edited',
+						}),
+					],
+				};
+				return captured;
+			},
+		};
+		const { model } = schema(
+			{
+				users,
+				posts: { id: 'integer', ownerId: 'integer', editorId: 'integer' },
+			},
+			constraints,
+		);
+		expect(model.getTable('posts')?.foreignKeys).toEqual([
+			expect.objectContaining({ name: 'captured_owner', columns: ['ownerId'] }),
+		]);
+		expect(model.getRelation('posts.owner')?.target).toBe('users');
+		expect(model.getRelation('users.owned')?.target).toBe('posts');
+		expect(model.getRelation('posts.editor')).toBeUndefined();
+		expect(model.getRelation('users.edited')).toBeUndefined();
+	});
+
 	it('uses the declared-name refusal for an object inverse combined with roles', () => {
 		const build = () =>
 			schema({

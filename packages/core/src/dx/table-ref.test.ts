@@ -279,16 +279,25 @@ describe('declared relations on table maps', () => {
 		const checkModelOnly = () => {
 			const relation = modelOnly.tables.users.authored;
 			some(relation, (row) => {
+				expectTypeOf<typeof row.id>().toEqualTypeOf<
+					ColumnRef<string, string, unknown> | undefined
+				>();
 				// @ts-expect-error a legacy callback column is still a ColumnRef
 				void row.id?.();
 				return eq('id', 1);
 			});
 			every(relation, (row) => {
+				expectTypeOf<typeof row.id>().toEqualTypeOf<
+					ColumnRef<string, string, unknown> | undefined
+				>();
 				// @ts-expect-error a legacy callback column is still a ColumnRef
 				void row.id?.();
 				return eq('id', 1);
 			});
 			none(relation, (row) => {
+				expectTypeOf<typeof row.id>().toEqualTypeOf<
+					ColumnRef<string, string, unknown> | undefined
+				>();
 				// @ts-expect-error a legacy callback column is still a ColumnRef
 				void row.id?.();
 				return eq('id', 1);
@@ -298,6 +307,9 @@ describe('declared relations on table maps', () => {
 			options: SimplifiedOrmOptions<typeof db.definition>,
 		) =>
 			some(createOrm(options).tables.users.authored, (row) => {
+				expectTypeOf<typeof row.id>().toEqualTypeOf<
+					ColumnRef<string, string, unknown> | undefined
+				>();
 				// @ts-expect-error an omissible schema retains legacy callback column types
 				void row.id?.();
 				return eq('id', 1);
@@ -305,6 +317,21 @@ describe('declared relations on table maps', () => {
 		void checkAddedProperty;
 		void checkModelOnly;
 		void checkOmissible;
+	});
+
+	it('keeps target columns in a Core callback when the target has a physical star column', () => {
+		const db = schema({
+			users: { id: 'integer' },
+			posts: {
+				id: 'integer',
+				'*': 'text',
+				authorId: ref('users', { inverse: { name: 'authored', many: true } }),
+			},
+		});
+		const { authored } = db.tables.users;
+		some(authored, (row) => eq(row.id, 1));
+		every(authored, (row) => eq(row.id, 1));
+		none(authored, (row) => eq(row.id, 1));
 	});
 
 	it('requires proven inverse cardinality even if the option came from an untyped value', () => {

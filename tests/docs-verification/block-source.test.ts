@@ -312,7 +312,7 @@ test('generation emits one transform failure and continues with other blocks', (
 				'',
 				'```ts',
 				'// doctest: typecheck',
-				"const typed: number = 'text';",
+				'const typed: { n?: number } = { n: undefined };',
 				'```',
 			].join('\n'),
 		);
@@ -406,7 +406,7 @@ test('generation emits one transform failure and continues with other blocks', (
 		assert.equal(executed.status, 1, executed.stdout + executed.stderr);
 		assert.match(
 			executed.stdout + executed.stderr,
-			/packages\/types\/README\.md:5 — TS2322/,
+			/packages\/types\/README\.md:5 — TS2375/,
 		);
 	} finally {
 		rmSync(root, { force: true, recursive: true });

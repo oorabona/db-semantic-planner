@@ -260,7 +260,7 @@ const db = schema({
 | `onDelete` | `'CASCADE' \| 'SET NULL' \| 'RESTRICT' \| 'NO ACTION'` | Delete action |
 | `onUpdate` | `'CASCADE' \| 'SET NULL' \| 'RESTRICT' \| 'NO ACTION'` | Update action |
 | `as` | `string` | Local relation name override |
-| `inverse` | `string` or `{ name: string; many: boolean }` | Reverse relation name on the target table. The object form on a column FK declares the collection (`many: true`) or singleton (`many: false`). The target table map exposes a typed inverse when the name, cardinality, and target are each known as a single literal. `schema()` rejects a declaration that disagrees with the FK's cardinality. |
+| `inverse` | `string` or `{ name: string; many: boolean }` | Reverse relation name on the target table. The object form on a column FK declares the collection (`many: true`) or singleton (`many: false`). On string-keyed tables and columns, the map exposes a typed inverse when every possible type of the column declares the same literal target, inverse name, and cardinality. `schema()` rejects a declaration that disagrees with the FK's cardinality. |
 | `roles` | `SelfRefRoles` | Role names for self-referential relations |
 | `columns` | `string[]` | Source columns (composite FK) |
 | `references` | `string[]` | Target columns. The default is `['id']`. |
@@ -688,6 +688,8 @@ __orm.select('users').where(every(__db.tables.users.posts, (p) => eq(p.published
 // Users where NO post is a draft (false = not draft)
 __orm.select('users').where(none(__db.tables.users.posts, (p) => eq(p.published, false)))
 ```
+
+`some()`, `every()`, and `none()` infer the callback columns from the relation. Drop explicit type arguments and let the relation supply those types. For a hand-annotated `RelationRef`, the callback may omit extra columns outside the target column map. Declare the column in the schema and pass the inferred table-map relation. When a generic wrapper forwards a separately typed predicate, give the wrapper parameter the concrete relation type, such as `typeof __db.tables.users.posts`, or write the predicate inline.
 
 ### Range Operators (PostgreSQL)
 
