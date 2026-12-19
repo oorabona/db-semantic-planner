@@ -584,8 +584,6 @@ describe('start.where resolves through core (#891 slice 4)', () => {
 			deletedAt: { type: 'timestamp', nullable: true },
 			parentId: ref('categories', {
 				nullable: true,
-				as: 'parent',
-				inverse: 'children',
 				roles: { parent: 'parent', children: 'children' },
 			}),
 		},
@@ -1199,8 +1197,6 @@ describe('a relation-path ColumnRef in a recursive start.where (#991)', () => {
 			label: 'text',
 			parent_id: ref('nodes', {
 				nullable: true,
-				as: 'parent',
-				inverse: 'children',
 				roles: { parent: 'parent', children: 'children' },
 			}),
 		},

@@ -207,8 +207,6 @@ const namedDb = schema({
 		label: 'text',
 		parent_id: ref('nodes', {
 			nullable: true,
-			as: 'parent',
-			inverse: 'children',
 			roles: { parent: 'parent', children: 'children' },
 		}),
 	},

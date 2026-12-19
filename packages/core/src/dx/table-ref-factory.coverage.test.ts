@@ -10,7 +10,7 @@ import { ModelIRImpl } from '../model-impl.js';
 import type { TableIR } from '../model-ir.js';
 import { resetLogger, setLogger, silentLogger } from './logger.js';
 import { createOrm } from './orm.js';
-import { schema } from './schema.js';
+import { ref, schema } from './schema.js';
 import {
 	BRAND,
 	COLUMN_META,
@@ -28,6 +28,74 @@ import {
 import { createMockAdapter } from './test-utils.js';
 
 describe('table-ref-factory coverage', () => {
+	describe('enumeration of overlapping keys (#1602)', () => {
+		const outfits = {
+			derived: {
+				id: 'integer',
+				user: 'text',
+				userId: ref('users'),
+				otherId: ref('groups'),
+			},
+			starColumn: { id: 'integer', '*': 'text' },
+			starDerived: {
+				id: 'integer',
+				'*_id': ref('users', { inverse: 'starOutfits' }),
+			},
+		};
+
+		it.each([
+			[
+				'derived',
+				'user',
+				'ColumnRef',
+				['*', 'groups', 'id', 'other', 'otherId', 'user', 'userId', 'users'],
+			],
+			['starColumn', '*', 'AllColumns', ['*', 'id']],
+			['starDerived', '*', 'AllColumns', ['*', '*_id', 'id', 'users']],
+		])(
+			'lists the overlapping %s key once with its existing value',
+			(name, key, brand, keys) => {
+				const db = schema({
+					...outfits,
+					users: { id: 'integer' },
+					groups: { id: 'integer' },
+				});
+				const adapter = createMockAdapter();
+				const table = db.tables[name];
+				if (name === 'starDerived') {
+					expect(db.model.getRelation('starDerived.*')).toMatchObject({
+						target: 'users',
+						foreignKey: '*_id',
+					});
+				}
+				expect(Object.keys(table).sort()).toEqual(keys);
+				expect(table[key][BRAND]).toBe(brand);
+				for (const orm of [
+					createOrm({ schema: db, adapter }),
+					createOrm({ schema: db, adapter, suppressDxWarnings: true }),
+					createOrm({ model: db.model, adapter }),
+				]) {
+					const table = orm.tables[name];
+					expect(Object.keys(table).sort()).toEqual(
+						[
+							...keys,
+							'alterColumn',
+							'indexes',
+							'storageSize',
+							'truncate',
+							'vacuum',
+						].sort(),
+					);
+					expect(table[key][BRAND]).toBe(brand);
+					expect(table.id[COLUMN_META]).toBe('id');
+					expect(table[TABLE_META]).toBe(name);
+					expect(typeof table.truncate).toBe('function');
+					expect(orm.from(table).columns(['id'])).toBeDefined();
+				}
+			},
+		);
+	});
+
 	describe('createColumnRef', () => {
 		it('should create column ref with table and column metadata', () => {
 			const ref = createColumnRef('users', 'email');

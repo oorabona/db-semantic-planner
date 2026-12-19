@@ -15,8 +15,6 @@ const db = schema({
 		parentId: ref('nodes', {
 			js: 'bigint',
 			nullable: true,
-			as: 'parent',
-			inverse: 'children',
 			roles: { parent: 'parent', children: 'children' },
 		}),
 	},
@@ -340,8 +338,6 @@ describe('#877 recursive include boundaries', () => {
 				parentId: ref('nodes', {
 					column: 'id',
 					nullable: true,
-					as: 'parent',
-					inverse: 'children',
 					roles: { parent: 'parent', children: 'children' },
 				}),
 			},
@@ -369,8 +365,6 @@ describe('#877 recursive include boundaries', () => {
 				parentId: ref('nodes', {
 					column: 'id',
 					nullable: true,
-					as: 'parent',
-					inverse: 'children',
 					roles: { parent: 'parent', children: 'children' },
 				}),
 			},

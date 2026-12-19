@@ -1,6 +1,7 @@
 import {
 	createOrm,
 	eq,
+	ModelIRImpl,
 	NotYetSupportedError,
 	plan,
 	ref,
@@ -24,8 +25,6 @@ const db = schema({
 		name: 'string',
 		parentId: ref('categories', {
 			nullable: true,
-			as: 'parent',
-			inverse: 'children',
 			roles: {
 				parent: 'parent',
 				children: 'children',
@@ -521,19 +520,39 @@ describe('#877 shared plan/compile refusals', () => {
 		);
 	});
 	it('refuses stored requested keys at root and every node, and supports via', () => {
-		const colliding = schema({
+		const base = schema({
 			nodes: {
 				id: { type: 'integer', primaryKey: true },
 				children: 'string',
 				parentId: ref('nodes', {
 					nullable: true,
-					roles: { parent: 'parent', children: 'children' },
+					roles: { parent: 'parent', children: 'offspring' },
 				}),
 			},
-		});
+		}).model;
+		const colliding = new ModelIRImpl(
+			new Map(base.tables),
+			new Map(
+				Array.from(base.relations, ([key, relation]) => {
+					if (key === 'nodes.offspring') {
+						return ['nodes.children', { ...relation, name: 'children' }];
+					}
+					if (relation.recursive?.through === 'offspring') {
+						return [
+							key,
+							{
+								...relation,
+								recursive: { ...relation.recursive, through: 'children' },
+							},
+						];
+					}
+					return [key, relation];
+				}),
+			),
+		);
 		const query = createOrm({
-			schema: colliding,
-			adapter: createPgCompileOnlyAdapter({ model: colliding.model }),
+			model: colliding,
+			adapter: createPgCompileOnlyAdapter({ model: colliding }),
 		}).select('nodes');
 		expect(() =>
 			query
@@ -604,8 +623,6 @@ const storedDepth = schema({
 		__visited: 'string',
 		parentId: ref('depthNodes', {
 			nullable: true,
-			as: 'parent',
-			inverse: 'children',
 			roles: { parent: 'parent', children: 'children' },
 		}),
 	},
@@ -652,8 +669,6 @@ it('allocates the inner alias when the root is __n', () => {
 			name: 'string',
 			parentId: ref('__n', {
 				nullable: true,
-				as: 'parent',
-				inverse: 'children',
 				roles: { parent: 'parent', children: 'children' },
 			}),
 		},
@@ -684,8 +699,6 @@ it('uses the json_agg read policy to cast handled bigint ids and payload fields 
 			parentId: ref('categories', {
 				js: 'bigint',
 				nullable: true,
-				as: 'parent',
-				inverse: 'children',
 				roles: { parent: 'parent', children: 'children' },
 			}),
 		},
@@ -718,8 +731,6 @@ it('builds a 51-column payload in bounded chunks joined into one JSON object', (
 			...fields,
 			parentId: ref('wide', {
 				nullable: true,
-				as: 'parent',
-				inverse: 'children',
 				roles: { parent: 'parent', children: 'children' },
 			}),
 		},
@@ -841,8 +852,6 @@ describe('#877 hierarchy shortcut execution', () => {
 						id: { type: 'integer', primaryKey: true },
 						parentId: ref('nodes', {
 							nullable: true,
-							as: parent,
-							inverse: children,
 							roles: { parent, children },
 						}),
 					},

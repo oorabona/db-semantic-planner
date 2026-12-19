@@ -941,7 +941,9 @@ export function schemaToModelIR(
 	validateFkTargets(tables);
 
 	// Phase 4: Build relations from refs and table-level composite FK constraints
-	const relations = buildRelations(
+	const relations = new SchemaRelations();
+	buildRelations(
+		relations,
 		tables,
 		refsByTable,
 		tableNames,
@@ -950,17 +952,13 @@ export function schemaToModelIR(
 	);
 
 	buildManyToManyRelations(tables, relations, options?.relations);
+	validateLegacyLocalRelationNames(refsByTable, relations);
+	relations.validate(tables);
 
 	// Phase 5: Build ModelIR
 	const tableMap = new Map<string, TableIR>();
 	for (const table of tables) {
 		tableMap.set(table.name, table);
-	}
-
-	const relationMap = new Map<string, RelationIR>();
-	for (const relation of relations) {
-		const qualifiedName = `${relation.source}.${relation.name}`;
-		relationMap.set(qualifiedName, relation);
 	}
 
 	// Phase 6: Build extras (extensions, sequences)
@@ -983,7 +981,7 @@ export function schemaToModelIR(
 
 	return new ModelIRImpl(
 		tableMap,
-		relationMap,
+		relations.modelRelations,
 		undefined,
 		extensions,
 		sequenceMap,
@@ -1223,15 +1221,10 @@ function collectRefs(
 
 	for (const [tableName, tableDef] of Object.entries(definition)) {
 		const refs: CollectedRef[] = [];
-		const refsByTarget = new Map<string, string[]>(); // target -> column names
+		const refsByTarget = new Map<string, CollectedRef[]>();
 
 		for (const [columnName, columnDef] of Object.entries(tableDef)) {
 			if (isRef(columnDef)) {
-				// Track refs by target for multi-FK validation
-				const existing = refsByTarget.get(columnDef.target) || [];
-				existing.push(columnName);
-				refsByTarget.set(columnDef.target, existing);
-
 				// Derive relation names
 				const localRelation = deriveLocalRelation(
 					columnName,
@@ -1244,23 +1237,26 @@ function collectRefs(
 					columnDef.target === tableName,
 				);
 
-				refs.push({
+				const ref = {
 					columnName,
 					target: columnDef.target,
 					options: columnDef.options,
 					localRelation,
 					inverseRelation,
-				});
+				};
+				refs.push(ref);
+				const byTarget = refsByTarget.get(ref.target);
+				if (byTarget) byTarget.push(ref);
+				else refsByTarget.set(ref.target, [ref]);
 			}
 		}
 
 		// Validate multi-FK to same table requires explicit naming
-		for (const [target, columns] of refsByTarget) {
-			if (columns.length > 1 && target !== tableName) {
+		for (const [target, group] of refsByTarget) {
+			if (group.length > 1 && target !== tableName) {
 				// Multiple FKs to same non-self table - all must have 'as'
-				for (const columnName of columns) {
-					const ref = refs.find((r) => r.columnName === columnName);
-					if (ref && !ref.options.as) {
+				for (const { columnName, options } of group) {
+					if (!options.as) {
 						throw new SchemaValidationError(
 							`Multiple FKs to '${target}' require explicit 'as' naming. Column '${columnName}' has no 'as' option.`,
 							tableName,
@@ -1271,44 +1267,45 @@ function collectRefs(
 			}
 		}
 
-		// Check for duplicate relation names within this table
-		const seenRelations = new Set<string>();
-		for (const ref of refs) {
-			if (ref.options.roles) {
-				// Self-ref - check all role names
-				const roles = ref.options.roles;
-				const allNames = [
-					roles.parent,
-					roles.children,
-					roles.ancestors || 'ancestors',
-					roles.descendants || 'descendants',
-				];
-				for (const name of allNames) {
-					if (seenRelations.has(name)) {
-						throw new SchemaValidationError(
-							`Duplicate relation name '${name}'`,
-							tableName,
-							ref.columnName,
-						);
-					}
-					seenRelations.add(name);
-				}
-			} else {
-				if (seenRelations.has(ref.localRelation)) {
-					throw new SchemaValidationError(
-						`Duplicate relation name '${ref.localRelation}'`,
-						tableName,
-						ref.columnName,
-					);
-				}
-				seenRelations.add(ref.localRelation);
-			}
-		}
-
 		refsByTable.set(tableName, refs);
 	}
 
 	return refsByTable;
+}
+
+// Preserve the historical local check when there is no declared claim. When
+// there is one, admission reports all the candidates for that key.
+function validateLegacyLocalRelationNames(
+	refsByTable: ReadonlyMap<string, CollectedRef[]>,
+	relations: SchemaRelations,
+): void {
+	for (const [tableName, refs] of refsByTable) {
+		const seenRelations = new Set<string>();
+		for (const ref of refs) {
+			const { roles } = ref.options;
+			const names = roles
+				? [
+						roles.parent,
+						roles.children,
+						roles.ancestors ?? 'ancestors',
+						roles.descendants ?? 'descendants',
+					]
+				: [ref.options.as ?? ref.localRelation];
+			for (const name of names) {
+				if (
+					seenRelations.has(name) &&
+					!relations.hasDeclaredClaim(tableName, name)
+				) {
+					throw new SchemaValidationError(
+						`Duplicate relation name '${name}'`,
+						tableName,
+						ref.columnName,
+					);
+				}
+				seenRelations.add(name);
+			}
+		}
+	}
 }
 
 // ============================================================================
@@ -1934,14 +1931,188 @@ function validateColumnJsReadType(
 /**
  * Builds RelationIR objects from collected refs.
  */
+const RESERVED_RELATION_NAMES = new Set([
+	'*',
+	'truncate',
+	'vacuum',
+	'storageSize',
+	'alterColumn',
+	'indexes',
+	...Object.getOwnPropertyNames(Object.prototype),
+]);
+
+interface RelationNameClaim {
+	table: string;
+	name: string;
+	label: string;
+	declared: boolean;
+	violation?: string;
+}
+
+function qualifiedClaim(table: string, name: string): string {
+	return `${JSON.stringify(table)}.${JSON.stringify(name)}`;
+}
+
+function compareClaimNames(a: RelationNameClaim, b: RelationNameClaim): number {
+	if (a.table !== b.table) return a.table < b.table ? -1 : 1;
+	if (a.name === b.name) return 0;
+	return a.name < b.name ? -1 : 1;
+}
+
+class SchemaRelations {
+	readonly modelRelations = new Map<string, RelationIR>();
+	private readonly claims = new Map<
+		string,
+		{ claims: RelationNameClaim[]; declared: boolean; modelKey: boolean }
+	>();
+
+	hasDeclaredClaim(table: string, name: string): boolean {
+		return (
+			this.claims.get(`relation:${table}.${name}`)?.declared === true ||
+			this.claims.has(`refusal:${qualifiedClaim(table, name)}`)
+		);
+	}
+
+	private record(claim: RelationNameClaim, modelKey: boolean): void {
+		// Only candidates that contribute a relation compete for the model's
+		// serialized index key. Rejected options group by their exact address.
+		const key = modelKey
+			? `relation:${claim.table}.${claim.name}`
+			: `refusal:${qualifiedClaim(claim.table, claim.name)}`;
+		const existing = this.claims.get(key);
+		if (existing) {
+			existing.claims.push(claim);
+			existing.declared ||= claim.declared;
+		} else {
+			this.claims.set(key, {
+				claims: [claim],
+				declared: claim.declared,
+				modelKey,
+			});
+		}
+	}
+
+	refuse(table: string, name: string, label: string, violation: string): void {
+		this.record({ table, name, label, declared: true, violation }, false);
+	}
+
+	add(
+		relation: RelationIR,
+		label: string,
+		declared: string | undefined,
+		keepExisting = false,
+		violation?: string,
+	): void {
+		const { source, name } = relation;
+		const usesDeclaredName = declared === name;
+		if (declared !== undefined && !usesDeclaredName) {
+			// Legacy derivation can fall back from an explicitly empty name.
+			this.refuse(
+				source,
+				declared,
+				label,
+				violation ?? 'the declared name is empty',
+			);
+		}
+		this.record(
+			{
+				table: source,
+				name,
+				label,
+				declared: usesDeclaredName,
+				...(usesDeclaredName && violation !== undefined ? { violation } : {}),
+			},
+			true,
+		);
+		const key = `${source}.${name}`;
+		if (!keepExisting || !this.modelRelations.has(key)) {
+			this.modelRelations.set(key, relation);
+		}
+	}
+
+	validate(tables: readonly TableIR[]): void {
+		const columns = new Map(
+			tables.map((table) => [
+				table.name,
+				new Set(table.columns.map(({ name }) => name)),
+			]),
+		);
+		let first:
+			| {
+					claim: RelationNameClaim;
+					claims: RelationNameClaim[];
+					reasons: Set<string>;
+			  }
+			| undefined;
+		for (const { claims, declared, modelKey } of this.claims.values()) {
+			if (!declared) continue;
+			const reasons = new Set<string>();
+			let earliest: RelationNameClaim | undefined;
+			if (modelKey && claims.length > 1)
+				reasons.add('collides with another relation name');
+			for (const claim of claims) {
+				const { table, name } = claim;
+				if (columns.get(table)?.has(name)) {
+					reasons.add('collides with a column');
+				}
+				if (claim.declared) {
+					if (claim.violation) reasons.add(claim.violation);
+					if (name === '') reasons.add('the declared name is empty');
+					if (name.includes('.'))
+						reasons.add('the declared name contains a dot');
+					if (RESERVED_RELATION_NAMES.has(name))
+						reasons.add('the declared name is reserved');
+				}
+				if (!earliest || compareClaimNames(claim, earliest) < 0)
+					earliest = claim;
+			}
+			if (!earliest || !reasons.size) continue;
+			const order = first ? compareClaimNames(earliest, first.claim) : -1;
+			if (!first || order < 0) {
+				first = { claim: earliest, claims, reasons };
+			} else if (order === 0) {
+				first.claims = [...first.claims, ...claims];
+				for (const reason of reasons) first.reasons.add(reason);
+			}
+		}
+		if (first) {
+			const { table, name } = first.claim;
+			const reported = new Set(first.claims);
+			// An actual candidate at the rejected option's exact address still
+			// belongs in the diagnostic even if it is valid in isolation.
+			for (const key of [
+				`relation:${table}.${name}`,
+				`refusal:${qualifiedClaim(table, name)}`,
+			]) {
+				for (const claim of this.claims.get(key)?.claims ?? []) {
+					if (claim.table === table && claim.name === name) reported.add(claim);
+				}
+			}
+			const columnLabels = new Set<string>();
+			const labels: string[] = [];
+			for (const claim of reported) {
+				const address = qualifiedClaim(claim.table, claim.name);
+				if (columns.get(claim.table)?.has(claim.name))
+					columnLabels.add(`column ${address}`);
+				const kind = claim.declared ? 'declared' : 'derived';
+				labels.push(`${claim.label} claims ${address} (${kind})`);
+			}
+			throw new SchemaValidationError(
+				`Duplicate or invalid relation name ${qualifiedClaim(table, name)}: ${[...first.reasons].sort().join(', ')}. Claims: ${[...columnLabels, ...labels].sort().join('. ')}.`,
+				table,
+			);
+		}
+	}
+}
+
 function buildRelations(
+	relations: SchemaRelations,
 	tables: readonly TableIR[],
 	refsByTable: Map<string, CollectedRef[]>,
 	tableNames: string[],
 	definition: SchemaDefinition,
 	constraints?: SchemaConstraints,
-): RelationIR[] {
-	const relations: RelationIR[] = [];
+): void {
 	const tablesByName = new Map(tables.map((table) => [table.name, table]));
 
 	for (const tableName of tableNames) {
@@ -1965,82 +2136,110 @@ function buildRelations(
 				);
 			}
 			const referencedKey = [...foreignKey.references.columns];
+			const provenance = `foreign key ${qualifiedClaim(tableName, ref.columnName)}`;
 
 			if (ref.options.roles) {
 				// Self-referential - generate 4 relations
 				const roles = ref.options.roles;
+				for (const option of ['as', 'inverse'] as const) {
+					const name = ref.options[option];
+					if (name !== undefined) {
+						relations.refuse(
+							tableName,
+							name,
+							`${provenance} ${option}`,
+							`${option} cannot be used with roles`,
+						);
+					}
+				}
 
 				// 1. Direct parent (belongsTo)
-				relations.push({
-					name: roles.parent,
-					type: 'belongsTo',
-					source: tableName,
-					target: tableName,
-					foreignKey: ref.columnName,
-					sourceKey: referencedKey,
-					targetKey: referencedKey,
-					cardinality: 'one',
-					optionality: ref.options.nullable ? 'optional' : 'required',
-					includeStrategy: 'auto',
-					joinDefault: 'auto',
-				});
+				relations.add(
+					{
+						name: roles.parent,
+						type: 'belongsTo',
+						source: tableName,
+						target: tableName,
+						foreignKey: ref.columnName,
+						sourceKey: referencedKey,
+						targetKey: referencedKey,
+						cardinality: 'one',
+						optionality: ref.options.nullable ? 'optional' : 'required',
+						includeStrategy: 'auto',
+						joinDefault: 'auto',
+					},
+					`${provenance} roles.parent`,
+					roles.parent,
+				);
 
 				// 2. Direct children (hasMany)
-				relations.push({
-					name: roles.children,
-					type: 'hasMany',
-					source: tableName,
-					target: tableName,
-					foreignKey: ref.columnName,
-					sourceKey: referencedKey,
-					targetKey: referencedKey,
-					cardinality: 'many',
-					optionality: 'optional', // Children are always optional
-					includeStrategy: 'auto',
-					joinDefault: 'auto',
-				});
+				relations.add(
+					{
+						name: roles.children,
+						type: 'hasMany',
+						source: tableName,
+						target: tableName,
+						foreignKey: ref.columnName,
+						sourceKey: referencedKey,
+						targetKey: referencedKey,
+						cardinality: 'many',
+						optionality: 'optional', // Children are always optional
+						includeStrategy: 'auto',
+						joinDefault: 'auto',
+					},
+					`${provenance} roles.children`,
+					roles.children,
+				);
 
 				// 3. Recursive ancestors (hasMany with recursive metadata)
 				const ancestorsName = roles.ancestors || 'ancestors';
-				relations.push({
-					name: ancestorsName,
-					type: 'hasMany',
-					source: tableName,
-					target: tableName,
-					foreignKey: ref.columnName,
-					sourceKey: referencedKey,
-					targetKey: referencedKey,
-					cardinality: 'many',
-					optionality: 'optional',
-					includeStrategy: 'auto',
-					joinDefault: 'auto',
-					recursive: {
-						direction: 'up',
-						maxDepth: 10,
-						through: roles.parent,
+				relations.add(
+					{
+						name: ancestorsName,
+						type: 'hasMany',
+						source: tableName,
+						target: tableName,
+						foreignKey: ref.columnName,
+						sourceKey: referencedKey,
+						targetKey: referencedKey,
+						cardinality: 'many',
+						optionality: 'optional',
+						includeStrategy: 'auto',
+						joinDefault: 'auto',
+						recursive: {
+							direction: 'up',
+							maxDepth: 10,
+							through: roles.parent,
+						},
 					},
-				});
+					`${provenance} roles.ancestors`,
+					roles.ancestors,
+				);
 
 				// 4. Recursive descendants (hasMany with recursive metadata)
 				const descendantsName = roles.descendants || 'descendants';
-				relations.push({
-					name: descendantsName,
-					type: 'hasMany',
-					source: tableName,
-					target: tableName,
-					foreignKey: ref.columnName,
-					sourceKey: referencedKey,
-					targetKey: referencedKey,
-					cardinality: 'many',
-					optionality: 'optional',
-					includeStrategy: 'auto',
-					joinDefault: 'auto',
-					recursive: {
-						direction: 'down',
-						maxDepth: 10,
-						through: roles.children,
+				relations.add(
+					{
+						name: descendantsName,
+						type: 'hasMany',
+						source: tableName,
+						target: tableName,
+						foreignKey: ref.columnName,
+						sourceKey: referencedKey,
+						targetKey: referencedKey,
+						cardinality: 'many',
+						optionality: 'optional',
+						includeStrategy: 'auto',
+						joinDefault: 'auto',
+						recursive: {
+							direction: 'down',
+							maxDepth: 10,
+							through: roles.children,
+						},
 					},
-				});
+					`${provenance} roles.descendants`,
+					roles.descendants,
+				);
 			} else {
 				// Standard relation - generate belongsTo and inverse hasMany/hasOne
 				const isUnique =
@@ -2049,35 +2248,43 @@ function buildRelations(
 						tablesByName.get(tableName)?.primaryKey === ref.columnName);
 
 				// 1. belongsTo from source to target
-				relations.push({
-					name: ref.localRelation,
-					type: 'belongsTo',
-					source: tableName,
-					target: ref.target,
-					foreignKey: ref.columnName,
-					targetKey: referencedKey,
-					cardinality: 'one',
-					optionality: ref.options.nullable ? 'optional' : 'required',
-					includeStrategy: 'auto',
-					joinDefault: 'auto',
-				});
+				relations.add(
+					{
+						name: ref.localRelation,
+						type: 'belongsTo',
+						source: tableName,
+						target: ref.target,
+						foreignKey: ref.columnName,
+						targetKey: referencedKey,
+						cardinality: 'one',
+						optionality: ref.options.nullable ? 'optional' : 'required',
+						includeStrategy: 'auto',
+						joinDefault: 'auto',
+					},
+					`${provenance} as`,
+					ref.options.as,
+				);
 
 				// 2. Inverse relation from target to source
 				const inverseType: RelationType = isUnique ? 'hasOne' : 'hasMany';
 				const inverseCardinality = isUnique ? 'one' : 'many';
 
-				relations.push({
-					name: ref.inverseRelation,
-					type: inverseType,
-					source: ref.target,
-					target: tableName,
-					foreignKey: ref.columnName,
-					sourceKey: referencedKey,
-					cardinality: inverseCardinality,
-					optionality: 'optional', // Inverse is always optional
-					includeStrategy: 'auto',
-					joinDefault: 'auto',
-				});
+				relations.add(
+					{
+						name: ref.inverseRelation,
+						type: inverseType,
+						source: ref.target,
+						target: tableName,
+						foreignKey: ref.columnName,
+						sourceKey: referencedKey,
+						cardinality: inverseCardinality,
+						optionality: 'optional', // Inverse is always optional
+						includeStrategy: 'auto',
+						joinDefault: 'auto',
+					},
+					`${provenance} inverse`,
+					ref.options.inverse,
+				);
 			}
 		}
 	}
@@ -2089,23 +2296,6 @@ function buildRelations(
 		definition,
 		constraints,
 	);
-
-	return relations;
-}
-
-function relationKey(source: string, name: string): string {
-	return `${source}.${name}`;
-}
-
-function pushRelationIfAbsent(
-	relations: RelationIR[],
-	relationKeys: Set<string>,
-	relation: RelationIR,
-): void {
-	const key = relationKey(relation.source, relation.name);
-	if (relationKeys.has(key)) return;
-	relationKeys.add(key);
-	relations.push(relation);
 }
 
 function deriveCompositeConstraintRelationName(
@@ -2115,27 +2305,58 @@ function deriveCompositeConstraintRelationName(
 	return deriveLocalRelation(fkColumn, options);
 }
 
+function constraintForeignKeyLabel(
+	table: string,
+	{ target, options }: RefDefinition,
+): string {
+	const { columns = [], name, references = ['id'], schema } = options;
+	const list = (keys: readonly string[]) =>
+		`(${keys.map((key) => JSON.stringify(key)).join(', ')})`;
+	const source = `${JSON.stringify(table)} ${list(columns)}`;
+	const destination =
+		schema === undefined
+			? JSON.stringify(target)
+			: qualifiedClaim(schema, target);
+	const label =
+		name === undefined
+			? `constraint foreign key ${source}`
+			: `constraint foreign key ${JSON.stringify(name)} on ${source}`;
+	return `${label} referencing ${destination} ${list(references)}`;
+}
+
 function addCompositeConstraintRelations(
-	relations: RelationIR[],
+	relations: SchemaRelations,
 	tableNames: readonly string[],
 	constraints?: SchemaConstraints,
 ): void {
 	if (!constraints) return;
 
 	const tableSet = new Set(tableNames);
-	const relationKeys = new Set(
-		relations.map((relation) => relationKey(relation.source, relation.name)),
-	);
 
 	for (const tableName of tableNames) {
 		const foreignKeys = constraints[tableName]?.foreignKeys;
 		if (!foreignKeys) continue;
 
 		for (const fkRef of foreignKeys) {
+			const { columns, roles } = fkRef.options;
+			if (roles) {
+				const entries = Object.entries(roles).filter(
+					([, value]) => typeof value === 'string',
+				);
+				if (!entries.length) entries.push(['roles', 'roles']);
+				const label = constraintForeignKeyLabel(tableName, fkRef);
+				for (const [role, declaredName] of entries) {
+					relations.refuse(
+						tableName,
+						declaredName,
+						`${label} roles.${role}`,
+						'roles are not allowed on constraint foreign keys',
+					);
+				}
+			}
 			if (hasExternalSchema(fkRef.options.schema)) continue;
 			if (!tableSet.has(fkRef.target)) continue;
 
-			const columns = fkRef.options.columns;
 			if (!columns?.length) continue;
 			const references = fkRef.options.references ?? ['id'];
 
@@ -2153,49 +2374,63 @@ function addCompositeConstraintRelations(
 			const isUnique = fkRef.options.unique ?? false;
 			const inverseType: RelationType = isUnique ? 'hasOne' : 'hasMany';
 			const inverseCardinality = isUnique ? 'one' : 'many';
+			const label = constraintForeignKeyLabel(tableName, fkRef);
 
-			pushRelationIfAbsent(relations, relationKeys, {
-				name: belongsToName,
-				type: 'belongsTo',
-				source: tableName,
-				target: fkRef.target,
-				foreignKey,
-				targetKey: referencedKey,
-				cardinality: 'one',
-				optionality: fkRef.options.nullable ? 'optional' : 'required',
-				includeStrategy: 'auto',
-				joinDefault: 'auto',
-			});
+			relations.add(
+				{
+					name: belongsToName,
+					type: 'belongsTo',
+					source: tableName,
+					target: fkRef.target,
+					foreignKey,
+					targetKey: referencedKey,
+					cardinality: 'one',
+					optionality: fkRef.options.nullable ? 'optional' : 'required',
+					includeStrategy: 'auto',
+					joinDefault: 'auto',
+				},
+				`${label} as`,
+				fkRef.options.as,
+				true,
+				roles && fkRef.options.as !== undefined
+					? 'as cannot be used with roles'
+					: undefined,
+			);
 
-			pushRelationIfAbsent(relations, relationKeys, {
-				name: inverseName,
-				type: inverseType,
-				source: fkRef.target,
-				target: tableName,
-				foreignKey,
-				sourceKey: referencedKey,
-				cardinality: inverseCardinality,
-				optionality: 'optional',
-				includeStrategy: 'auto',
-				joinDefault: 'auto',
-			});
+			relations.add(
+				{
+					name: inverseName,
+					type: inverseType,
+					source: fkRef.target,
+					target: tableName,
+					foreignKey,
+					sourceKey: referencedKey,
+					cardinality: inverseCardinality,
+					optionality: 'optional',
+					includeStrategy: 'auto',
+					joinDefault: 'auto',
+				},
+				`${label} inverse`,
+				fkRef.options.inverse,
+				true,
+				roles && fkRef.options.inverse !== undefined
+					? 'inverse cannot be used with roles'
+					: undefined,
+			);
 		}
 	}
 }
 
 function addExportedSingletonRelations(
-	relations: RelationIR[],
+	relations: SchemaRelations,
 	tablesByName: ReadonlyMap<string, TableIR>,
 	definition: SchemaDefinition,
 	constraints?: SchemaConstraints,
 ): void {
 	if (!constraints) return;
-	const relationKeys = new Set(
-		relations.map((relation) => relationKey(relation.source, relation.name)),
-	);
 	for (const [tableName, table] of tablesByName) {
-		for (const { target, options } of constraints[tableName]?.foreignKeys ??
-			[]) {
+		for (const fkRef of constraints[tableName]?.foreignKeys ?? []) {
+			const { target, options } = fkRef;
 			const { as, inverse, columns, references = ['id'] } = options;
 			// A catalog export supplies both aliases. Leave historical table-level
 			// declarations to the composite relation builder.
@@ -2229,30 +2464,43 @@ function addExportedSingletonRelations(
 			const isUnique =
 				(explicitPrimaryKey && table.primaryKey === column.name) ||
 				column.unique === true;
-			pushRelationIfAbsent(relations, relationKeys, {
-				name: as,
-				type: 'belongsTo',
-				source: tableName,
-				target,
-				foreignKey: column.name,
-				targetKey: [...references],
-				cardinality: 'one',
-				optionality: column.nullable ? 'optional' : 'required',
-				includeStrategy: 'auto',
-				joinDefault: 'auto',
-			});
-			pushRelationIfAbsent(relations, relationKeys, {
-				name: inverse,
-				type: isUnique ? 'hasOne' : 'hasMany',
-				source: target,
-				target: tableName,
-				foreignKey: column.name,
-				sourceKey: [...references],
-				cardinality: isUnique ? 'one' : 'many',
-				optionality: 'optional',
-				includeStrategy: 'auto',
-				joinDefault: 'auto',
-			});
+			const label = constraintForeignKeyLabel(tableName, fkRef);
+			relations.add(
+				{
+					name: as,
+					type: 'belongsTo',
+					source: tableName,
+					target,
+					foreignKey: column.name,
+					targetKey: [...references],
+					cardinality: 'one',
+					optionality: column.nullable ? 'optional' : 'required',
+					includeStrategy: 'auto',
+					joinDefault: 'auto',
+				},
+				`${label} as`,
+				as,
+				true,
+				options.roles ? 'as cannot be used with roles' : undefined,
+			);
+			relations.add(
+				{
+					name: inverse,
+					type: isUnique ? 'hasOne' : 'hasMany',
+					source: target,
+					target: tableName,
+					foreignKey: column.name,
+					sourceKey: [...references],
+					cardinality: isUnique ? 'one' : 'many',
+					optionality: 'optional',
+					includeStrategy: 'auto',
+					joinDefault: 'auto',
+				},
+				`${label} inverse`,
+				inverse,
+				true,
+				options.roles ? 'inverse cannot be used with roles' : undefined,
+			);
 		}
 	}
 }
@@ -2569,7 +2817,7 @@ export async function getSchemaFromDb<
 
 function buildManyToManyRelations(
 	tables: readonly TableIR[],
-	relations: RelationIR[],
+	relations: SchemaRelations,
 	declarations: SchemaOptions['relations'],
 ): void {
 	const list = (
@@ -2665,33 +2913,29 @@ function buildManyToManyRelations(
 				otherKey: readonly string[],
 				srcKey: readonly string[],
 				dstKey: readonly string[],
+				option: 'declaration' | 'inverse',
 			) => {
-				if (
-					src.columns.some((c) => c.name === relationName) ||
-					relations.some(
-						(r) => r.source === src.name && r.name === relationName,
-					)
-				)
-					fail(
-						`relation name '${src.name}.${relationName}' collides with a column or relation.`,
-					);
-				relations.push({
-					name: relationName,
-					source: src.name,
-					target: dst.name,
-					type: 'belongsToMany',
-					through: junction.name,
-					foreignKey: [...foreignKey],
-					otherKey: [...otherKey],
-					sourceKey: [...srcKey],
-					targetKey: [...dstKey],
-					throughSourceKey: [...foreignKey],
-					throughTargetKey: [...otherKey],
-					cardinality: 'many',
-					optionality: 'optional',
-					includeStrategy: 'auto',
-					joinDefault: 'auto',
-				});
+				relations.add(
+					{
+						name: relationName,
+						source: src.name,
+						target: dst.name,
+						type: 'belongsToMany',
+						through: junction.name,
+						foreignKey: [...foreignKey],
+						otherKey: [...otherKey],
+						sourceKey: [...srcKey],
+						targetKey: [...dstKey],
+						throughSourceKey: [...foreignKey],
+						throughTargetKey: [...otherKey],
+						cardinality: 'many',
+						optionality: 'optional',
+						includeStrategy: 'auto',
+						joinDefault: 'auto',
+					},
+					`many-to-many ${qualifiedClaim(source, name)} ${option}`,
+					relationName,
+				);
 			};
 			add(
 				from,
@@ -2701,6 +2945,7 @@ function buildManyToManyRelations(
 				options.targetForeignKey,
 				sourceKey,
 				targetKey,
+				'declaration',
 			);
 			add(
 				to,
@@ -2710,6 +2955,7 @@ function buildManyToManyRelations(
 				options.sourceForeignKey,
 				targetKey,
 				sourceKey,
+				'inverse',
 			);
 		}
 	}

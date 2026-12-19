@@ -579,8 +579,6 @@ describe('#891 slice 3: labels, qualifiers and HAVING dotted fields', () => {
 			deletedAt: { type: 'timestamp', nullable: true },
 			parentId: ref('categories', {
 				nullable: true,
-				as: 'parent',
-				inverse: 'children',
 				roles: { parent: 'parent', children: 'children' },
 			}),
 		},
@@ -1962,8 +1960,6 @@ b | select case when score = 1 then 1 else 0 end as c`.dump(),
 				id: { type: 'integer', primaryKey: true },
 				score: 'integer',
 				parentId: ref('categories', {
-					as: 'parent',
-					inverse: 'children',
 					nullable: true,
 					roles: { parent: 'parent', children: 'children' },
 				}),

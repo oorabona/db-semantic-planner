@@ -27,8 +27,6 @@ const testSchema = schema({
 		// Self-referential: belongsTo (N:1) for ancestors, hasMany (1:N) for descendants
 		parentId: ref('categories', {
 			nullable: true,
-			as: 'parent',
-			inverse: 'children',
 			roles: { parent: 'parent', children: 'children' },
 		}),
 	},

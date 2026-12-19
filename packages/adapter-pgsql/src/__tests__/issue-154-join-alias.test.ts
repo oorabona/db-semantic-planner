@@ -36,8 +36,6 @@ const employeeSchema = schema({
 		id: { type: 'integer', primaryKey: true },
 		name: 'string',
 		manager_id: ref('employees', {
-			as: 'manager',
-			inverse: 'reports',
 			nullable: true,
 			roles: { parent: 'manager', children: 'reports' },
 		}),
