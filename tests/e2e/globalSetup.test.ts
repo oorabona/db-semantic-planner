@@ -16,14 +16,17 @@ it('logs the external database mode without its connection URL', async () => {
 	vi.stubEnv('DATABASE_URL', databaseUrl);
 	vi.stubEnv(LOCAL_CONTAINER_ENV, '1');
 	vi.stubEnv(LOCAL_CONTAINER_ID_ENV, 'earlier-fixture');
-	const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+	const messages: string[] = [];
+	for (const method of ['debug', 'error', 'info', 'log', 'warn'] as const) {
+		vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+			messages.push(args.map(String).join(' '));
+		});
+	}
 
 	await setup();
 
-	expect(log).toHaveBeenCalledWith(
-		expect.stringContaining('Using external DATABASE_URL'),
-	);
-	expect(log.mock.calls.flat().join('\n')).not.toContain(password);
+	expect(messages.join('\n')).not.toContain(password);
+	expect(messages).toStrictEqual(['\n🐘 Using external DATABASE_URL\n']);
 	expect(process.env.DATABASE_URL).toBe(databaseUrl);
 	expect(process.env[LOCAL_CONTAINER_ENV]).toBe('0');
 	expect(process.env[LOCAL_CONTAINER_ID_ENV]).toBeUndefined();
