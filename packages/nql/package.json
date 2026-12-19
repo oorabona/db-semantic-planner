@@ -1,6 +1,6 @@
 {
 	"name": "@dbsp/nql",
-	"version": "4.0.0",
+	"version": "5.0.0",
 	"description": "NQL (Natural Query Language) compiles pipe-based database queries into DBSP query intents",
 	"type": "module",
 	"main": "./dist/index.js",

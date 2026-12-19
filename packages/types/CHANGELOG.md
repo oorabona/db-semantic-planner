@@ -1,5 +1,44 @@
 # Changelog
 
+## [10.0.0](https://github.com/oorabona/db-semantic-planner/compare/types-v9.0.0...types-v10.0.0) (2026-12-19)
+
+
+### ⚠ BREAKING CHANGES
+
+* **core,adapter-pgsql:** PostgreSQL index options move under dialectOptions in TypeScript. Adapters must expose the relevant DDL generators, and PostgreSQL wrappers must forward the create-index execution argument. Adapter-backed identifier checks now propagate the adapter diagnostic.
+* **core:** DeleteBuilder.cascade(), its constructor option, and DeleteIntent.cascade are removed. Configure ON DELETE CASCADE on the deployed foreign key to delete related rows.
+* **core:** handle the new `invalid-target` proof and direct application or recovery result. Its assessment reason identifies the rejected target declaration without a schema context fact.
+* **types:** remove SerializedProvenPlan
+* **adapter-pgsql:** PostgreSQL runtime bindings verify replay of native array cells. Unproved values fail with a binding error. Present arrays require matching client encodings at the proof instants, and non-null temporal arrays are refused. Captured mutations execute in a data-modifying CTE and report its returned row count. Captured after-hooks receive the SQL used for execution. PostgreSQL's target-list budget applies to the private proof target and any hidden sort targets. Ordered snapshots that lock rows at the same SELECT level are refused.
+* **adapter-pgsql:** NQL insert-from and upsert-from read the declared table and apply its configured source filter when a distinct binding or CTE uses the table's emitted name. To copy from the binding, name it explicitly and project its output columns. Compile the complete NQL bundle or provide captured bindings when calling the adapter with an extracted mutation that depends on a lexical producer or WHERE peer. A write predicate cannot use a model relation supplied only by a physical table that shares the local source's name. Give a CTE a distinct name if compilation reports an unresolved collision, and alias every output or pass explicit columns if a later producer's projection is incomplete.
+* **core:** PostgreSQL cursor pagination requires a unique order by supported source columns and effective SQL bounds that permit the page and its lookahead, except for an explicit SQL limit of zero. The after-query phase starts with the hydrated page rows. Restart a traversal if an older cursor captured a different output or lost precision, and order by a unique tuple such as timestamp and ID.
+* **adapter-pgsql:** PostgreSQL introspection without a schema uses the configured adapter schema when available, then the current PostgreSQL schema. Pass `{ schema: 'public' }` to retain the former selection. Await each introspection before starting another on the same pinned connection. Await ambient introspection before issuing other statements there. When borrowing a client through transaction-mode pooling, call ambient introspection inside the caller's transaction. A failure rejects waiting introspections on the pinned checkout with the first error as their cause. Passing the literal `pg_temp` alias throws a synchronous argument error. If an earlier introspection's transaction is still active when the pinned callback exits, the callback reports the unawaited transaction error. To target a temporary schema, pass its concrete catalog name on the owning connection.
+* **adapter-pgsql:** A bigint column without js now reads as a JavaScript BigInt, which JSON.stringify rejects; choose js: 'number' for exactly representable integers or js: 'string' for serializable exact text. Exact decimal and numeric columns now read as strings by default; js: 'number' requires an exactly representable value preserved by an ordinary JavaScript SQL parameter. Decimal js: 'bigint' and js overrides on explicitly floating storage are rejected. Numeric references that read as strings expose their storage type to SQL expressions, and references with unresolved targets use unknown read types.
+* **core:** EXISTS and NOT EXISTS predicate subqueries require an omitted projection. Use a projection-free ORM select or SubqueryExpression to test the same filtered source rows. To test rows produced by the projection, put it in a separate source and query it with a projection-free body. Malformed scalar and IN projections are refused before execution.
+* **adapter-pgsql:** PostgreSQL compiled execution refuses duplicate public keys, including on empty results and in hydrated includes. The decoder preserves distinct explicit public keys when PostgreSQL returns equal names. Existing identifier restrictions still apply to NQL bindings, final reads of an earlier binding, direct simple NQL compilation, and mutation RETURNING. SDK-built PostgreSQL queries with legacy result maps must be recompiled or expressed as projectionless SQL, and changing the SQL of a query with an adapter result projection requires recompilation.
+
+### Features
+
+* **core:** Remove the delete cascade API ([#1685](https://github.com/oorabona/db-semantic-planner/issues/1685)) ([f66393e](https://github.com/oorabona/db-semantic-planner/commit/f66393ecfb89fad34a65c49460186629ef6c177d)), closes [#1159](https://github.com/oorabona/db-semantic-planner/issues/1159)
+* **types:** Remove SerializedProvenPlan ([4354171](https://github.com/oorabona/db-semantic-planner/commit/4354171930076c545c4796374f7de0aadc913393))
+
+
+### Bug Fixes
+
+* **adapter-pgsql:** Decode compiled PostgreSQL results by position ([e1ccdd7](https://github.com/oorabona/db-semantic-planner/commit/e1ccdd7131e2b6b62fbce530a9a2de4d535acc50))
+* **adapter-pgsql:** Define default bigint and decimal read types ([#1567](https://github.com/oorabona/db-semantic-planner/issues/1567)) ([aef36a0](https://github.com/oorabona/db-semantic-planner/commit/aef36a0097039937be622a4be1f83aba0f335c22))
+* **adapter-pgsql:** Honor PostgreSQL introspection schema selection ([#1574](https://github.com/oorabona/db-semantic-planner/issues/1574)) ([74d7044](https://github.com/oorabona/db-semantic-planner/commit/74d70442f3a46057d43b6a12faf21a53215bf09e))
+* **adapter-pgsql:** Preserve native array values in NQL bindings ([cea88c3](https://github.com/oorabona/db-semantic-planner/commit/cea88c30df26f43af252ba54d5db377426427162))
+* **adapter-pgsql:** Preserve selected NQL write sources ([a2b4d0a](https://github.com/oorabona/db-semantic-planner/commit/a2b4d0adf59e19aa4a65d763c18eb4d47b150c4c))
+* **core:** Classify invalid transition targets ([#1683](https://github.com/oorabona/db-semantic-planner/issues/1683)) ([bb9231d](https://github.com/oorabona/db-semantic-planner/commit/bb9231d4d66eebd99db6a7bbc6bb7cedee2db5bb)), closes [#402](https://github.com/oorabona/db-semantic-planner/issues/402)
+* **core:** Resume cursor pages from compiled order keys ([92e0ed9](https://github.com/oorabona/db-semantic-planner/commit/92e0ed98d299935d9506396be2b9e29e462213dc)), closes [#1131](https://github.com/oorabona/db-semantic-planner/issues/1131) [#1613](https://github.com/oorabona/db-semantic-planner/issues/1613)
+* **core:** Validate structural predicate subquery bodies ([#1560](https://github.com/oorabona/db-semantic-planner/issues/1560)) ([f67d045](https://github.com/oorabona/db-semantic-planner/commit/f67d04564a249aa855f5314e256b88a6a421aa3e))
+
+
+### Code Refactoring
+
+* **core,adapter-pgsql:** Move SQL helper policy to the adapter ([#1709](https://github.com/oorabona/db-semantic-planner/issues/1709)) ([a722fff](https://github.com/oorabona/db-semantic-planner/commit/a722fff39f4c34a492bed409f28fc8a72958010b)), closes [#883](https://github.com/oorabona/db-semantic-planner/issues/883)
+
 ## [9.0.0](https://github.com/oorabona/db-semantic-planner/compare/types-v8.3.1...types-v9.0.0) (2026-12-15)
 
 
