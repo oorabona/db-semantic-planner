@@ -364,6 +364,10 @@ describe('ADR-0003 transition planner: staged enum ADD VALUE plus ADD CHECK', ()
 			expect(staged.observations).toEqual([]);
 			expect(persist).not.toHaveBeenCalled();
 			expect(await enumLabels()).toEqual(['active']);
+			const rows = await client.query(
+				`SELECT id, status FROM ${quoteIdent(schemaName)}.${quoteIdent('tasks')}`,
+			);
+			expect(rows.rows).toEqual([{ id: 1, status: 'active' }]);
 		} finally {
 			client?.release();
 			await pool.end();

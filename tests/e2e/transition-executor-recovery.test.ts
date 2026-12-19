@@ -841,32 +841,32 @@ describe('ADR-0003 transition executor recovery', () => {
 		const readContext = vi.fn(() =>
 			readPgObservationContextFromLessor(target, schemaName),
 		);
-		const control = await applier.resume(
-			pristine.journal,
-			readContext,
-			basePolicy,
-			target,
-		);
-		expect(control.recoveryOutcome).toBe('recovery-resume-required');
-		expect(control).not.toHaveProperty('kind');
-		expect(readContext).not.toHaveBeenCalled();
-
-		await appendIntentJournal(
-			await openPgTransitionJournalRun(pool, run.runId),
-			{
-				runId: run.runId,
-				run,
-				stepId: step.stepId,
-				operation: step.operation,
-				recordedAt: new Date().toISOString(),
-			},
-		);
-		const before = await load();
-		expect(before.events.map((event) => event.event)).toEqual(['intent']);
-		const started = await verify();
-		if (!started.ok) throw new Error(started.detail);
 		const client = await pool.connect();
 		try {
+			const control = await applier.resume(
+				pristine.journal,
+				readContext,
+				basePolicy,
+				client as never,
+			);
+			expect(control.recoveryOutcome).toBe('recovery-resume-required');
+			expect(control).not.toHaveProperty('kind');
+			expect(readContext).not.toHaveBeenCalled();
+
+			await appendIntentJournal(
+				await openPgTransitionJournalRun(pool, run.runId),
+				{
+					runId: run.runId,
+					run,
+					stepId: step.stepId,
+					operation: step.operation,
+					recordedAt: new Date().toISOString(),
+				},
+			);
+			const before = await load();
+			expect(before.events.map((event) => event.event)).toEqual(['intent']);
+			const started = await verify();
+			if (!started.ok) throw new Error(started.detail);
 			const result = await applier.resume(
 				started.journal,
 				readContext,

@@ -2361,12 +2361,14 @@ describe('createComparator', () => {
 			},
 		};
 		const baseIssuer = issuer(true);
+		const observe = vi.fn(baseIssuer.execute);
 		const customRegistry = createPackRegistry([
 			{
 				rules: [equivalenceRule],
 				operationSemantics: [],
 				issuer: {
 					...baseIssuer,
+					execute: observe,
 					readContext: async () => proofContext,
 				},
 				equivalence,
@@ -2384,13 +2386,19 @@ describe('createComparator', () => {
 			return;
 		}
 
-		const outcome = await createProver(customRegistry).prove(
-			compare,
-			proofTarget(),
-			context,
-		);
+		const prover = createProver(customRegistry);
+		const rawClient = { connect: vi.fn(), query: vi.fn(), release: vi.fn() };
+		const refused = await prover.prove(compare, rawClient as never, context);
+		expect(refused.kind).toBe('invalid-target');
+		expect(observe).not.toHaveBeenCalled();
+		expect(rawClient.connect).not.toHaveBeenCalled();
+		expect(rawClient.query).not.toHaveBeenCalled();
+		expect(rawClient.release).not.toHaveBeenCalled();
+
+		const outcome = await prover.prove(compare, proofTarget(), context);
 
 		expect(outcome.kind).toBe('no-drift');
+		expect(observe).toHaveBeenCalled();
 		const retryContext = seenContexts.find(
 			(item) => item.proofObservationContext !== undefined,
 		);
