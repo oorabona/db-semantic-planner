@@ -2364,7 +2364,6 @@ import { caseWhen } from './case-when-builder.js';
 import { InvalidOperationError } from './errors.js';
 import { ExpressionRef } from './expressions.js';
 import { eq } from './filters.js';
-import { DeleteBuilder } from './mutation-builders.js';
 
 type Row = Record<string, unknown>;
 
@@ -2836,16 +2835,17 @@ describe('beforeMutation written values', () => {
 		await update.execute();
 		expect(plain.statements.at(-1)!.parameters).toEqual(['n']);
 
-		const cascade = new DeleteBuilder({
-			table: 'users',
-			model: testSchema.model,
-			adapter: plain.adapter,
-			where: eq('id', 'u1'),
-			cascade: ['posts'],
-		});
-		(cascade.dump().intent as unknown as { cascade: string[] }).cascade.length =
-			0;
-		expect((cascade.dump().intent as DeleteIntent).cascade).toEqual(['posts']);
+		const deletion = pdb
+			.delete('users')
+			.where(eq('id', 'u1'))
+			.returning(['id']);
+		(
+			deletion.dump().intent as unknown as { returning: string[] }
+		).returning.length = 0;
+		await deletion.execute();
+		expect(
+			plain.spies.compileDelete.mock.calls.at(-1)?.[0].returning,
+		).toStrictEqual(['id']);
 	});
 
 	it('the documented beforeMutation examples type-check and run', async () => {

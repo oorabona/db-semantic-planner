@@ -1210,21 +1210,3 @@ describe('UpsertBuilder edge cases', () => {
 		expect(action?.set).toBeUndefined();
 	});
 });
-
-// ============================================================================
-// 25. DeleteBuilder: returning + cascade with array
-// ============================================================================
-
-describe('DeleteBuilder edge cases', () => {
-	it('refuses cascade() with or without relations (#1129)', () => {
-		const adapter = createMockAdapter();
-		const orm = stringMutationOrm(createOrm({ schema: testSchema, adapter }));
-		const builder = orm.delete('users').where(eq('id', 1));
-		expect(() => builder.cascade(['posts', 'orders'])).toThrow(
-			'Invalid delete: cascade() is not implemented: the DELETE would not remove related rows; declare ON DELETE CASCADE on the foreign key',
-		);
-		expect(() => builder.cascade()).toThrow(
-			'Invalid delete: cascade() is not implemented: the DELETE would not remove related rows; declare ON DELETE CASCADE on the foreign key',
-		);
-	});
-});

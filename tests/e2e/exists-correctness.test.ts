@@ -26,6 +26,7 @@
  *   Multi-hop quantifier scoping — none/every applied to wrong path segment
  */
 
+import { createPgAdapter } from '@dbsp/adapter-pgsql';
 import {
 	and,
 	createOrm,
@@ -45,7 +46,8 @@ import {
 	star,
 	subquery,
 } from '@dbsp/core';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { QueryConfig } from 'pg';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
 	closeTestDb,
 	createExistsCorrectnessSchema,
@@ -926,17 +928,126 @@ describe('mutation WHERE with a quantifier or a dotted relation path touches exa
 			.execute()) as Array<{ name: string }>;
 		expect(sortedNames(inactive)).toEqual(['Alice', 'Carol']);
 
-		const deleted = await scoped
-			.delete('users')
-			.where(eq('posts.title', 'y'))
-			.affectedRows();
-		expect(deleted).toBe(2);
+		const client = await (await getTestPool()).connect();
+		const query = vi.spyOn(client, 'query');
+		try {
+			const deleteUsers = createOrm({
+				model: existsCorrectnessModel,
+				adapter: createPgAdapter(client, {
+					borrowedClient: true,
+					dbCasing: 'snake_case',
+				}),
+			})
+				.withSchema(MUTATION_SCHEMA)
+				.delete('users');
+			const deleted = await deleteUsers
+				.where(eq('posts.title', 'y'))
+				.affectedRows();
+			expect(deleted).toBe(2);
+			const statements = query.mock.calls
+				.map(
+					([command, parameters]: readonly [
+						string | QueryConfig,
+						...unknown[],
+					]) =>
+						typeof command === 'string'
+							? { text: command, values: parameters }
+							: { text: command.text, values: command.values },
+				)
+				.filter(
+					({ text }) =>
+						!/^(?:SAVEPOINT|ROLLBACK TO SAVEPOINT|RELEASE SAVEPOINT) /.test(
+							text,
+						),
+				);
+			expect(statements).toStrictEqual([
+				{
+					text: expect.stringMatching(
+						/^DELETE FROM exists_correctness_mutation_e2e\.users WHERE /,
+					),
+					values: ['y'],
+				},
+			]);
+			expect.soft('cascade' in deleteUsers, 'delete()').toBe(false);
+		} finally {
+			query.mockRestore();
+			client.release();
+		}
 		const remaining = (await scoped
 			.select('users')
 			.columns(['name'])
 			.execute()) as Array<{ name: string }>;
 		expect(sortedNames(remaining)).toEqual(['Carol', 'Dave']);
+		const { rows: remainingPosts } = await sql`
+			SELECT id FROM ${sql.ref(MUTATION_SCHEMA)}.posts ORDER BY id
+		`.execute(await getTestPool());
+		expect(remainingPosts).toStrictEqual([{ id: 3 }]);
+
+		expect
+			.soft('cascade' in scoped.deleteAll('users'), 'deleteAll()')
+			.toBe(false);
+		expect
+			.soft(
+				'cascade' in scoped.removeFrom(scoped.tables.users!),
+				'removeFrom()',
+			)
+			.toBe(false);
 	});
+});
+
+it('keeps delete construction inert and reports a restrictive foreign key', async () => {
+	const client = await (await getTestPool()).connect();
+	try {
+		await client.query(`
+			CREATE TEMP TABLE delete_parent (id INTEGER PRIMARY KEY);
+			CREATE TEMP TABLE delete_child (
+				id INTEGER PRIMARY KEY,
+				parent_id INTEGER NOT NULL REFERENCES delete_parent(id)
+			);
+			INSERT INTO delete_parent VALUES (1);
+			INSERT INTO delete_child VALUES (11, 1);
+		`);
+		const orm = createOrm({
+			schema: schema({ delete_parent: { id: 'integer' } }),
+			adapter: createPgAdapter(client, { borrowedClient: true }),
+		});
+		const query = vi.spyOn(client, 'query');
+		const constructors = [
+			['delete()', () => orm.delete('delete_parent')],
+			['deleteAll()', () => orm.deleteAll('delete_parent')],
+			['removeFrom()', () => orm.removeFrom(orm.tables.delete_parent)],
+		] as const;
+		for (const [entry, construct] of constructors) {
+			query.mockClear();
+			construct();
+			await client.query('SELECT 1');
+			expect(query.mock.calls, entry).toStrictEqual([['SELECT 1']]);
+		}
+
+		query.mockClear();
+		const deletion = orm
+			.delete('delete_parent')
+			.where(eq('id', 1))
+			.affectedRows();
+		const refusal = await deletion.catch((error: unknown) => error);
+		expect(refusal).toMatchObject({ code: '23503' });
+		const deletes = query.mock.calls.flatMap(
+			([command]: readonly [string | QueryConfig, ...unknown[]], index) => {
+				const text = typeof command === 'string' ? command : command.text;
+				return text.startsWith('DELETE FROM delete_parent WHERE ')
+					? [query.mock.results[index]?.value]
+					: [];
+			},
+		);
+		expect(deletes).toHaveLength(1);
+		await expect(deletes[0]).rejects.toMatchObject({ code: '23503' });
+		const parents = await client.query('SELECT id FROM delete_parent');
+		const children = await client.query('SELECT id FROM delete_child');
+		expect(parents.rows).toStrictEqual([{ id: 1 }]);
+		expect(children.rows).toStrictEqual([{ id: 11 }]);
+	} finally {
+		client.release(true);
+	}
 });
 
 // ---------------------------------------------------------------------------

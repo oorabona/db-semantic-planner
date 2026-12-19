@@ -188,13 +188,6 @@ export interface DeleteIntent {
 	readonly allowAll?: boolean;
 
 	/**
-	 * Not compiled: no adapter reads this field, so it deletes no related rows,
-	 * and `DeleteBuilder.cascade()` refuses to set it. Declare
-	 * `ON DELETE CASCADE` on the foreign key instead.
-	 */
-	readonly cascade?: boolean | readonly string[];
-
-	/**
 	 * Columns to return from deleted rows (DX-026).
 	 * Requires adapter capability: supportsReturning
 	 * @example ['id', 'email']

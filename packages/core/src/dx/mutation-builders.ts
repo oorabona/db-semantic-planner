@@ -1246,7 +1246,6 @@ export function copyMutationIntent<TIntent extends MutationIntent>(
 		case 'delete':
 			return {
 				...base,
-				...(Array.isArray(base.cascade) && { cascade: [...base.cascade] }),
 				...copyReturning(base),
 			} as unknown as TIntent;
 		case 'insert_from':
@@ -2088,7 +2087,6 @@ export class DeleteBuilder<
 > extends MutationBuilderBase<TResult, DeleteIntent> {
 	private readonly whereIntent: WhereIntent | undefined;
 	private readonly allowAllFlag: boolean;
-	private readonly cascadeRelations: boolean | readonly string[] | undefined;
 
 	protected readonly operationName = 'delete';
 
@@ -2096,16 +2094,12 @@ export class DeleteBuilder<
 		opts: MutationBaseOpts & {
 			where?: WhereIntent | undefined;
 			allowAll?: boolean | undefined;
-			cascade?: boolean | readonly string[] | undefined;
 			returning?: readonly string[] | undefined;
 		},
 	) {
 		super(opts);
 		this.whereIntent = opts.where;
 		this.allowAllFlag = opts.allowAll ?? false;
-		this.cascadeRelations = Array.isArray(opts.cascade)
-			? [...opts.cascade]
-			: opts.cascade;
 	}
 
 	/**
@@ -2116,23 +2110,8 @@ export class DeleteBuilder<
 			...this.baseOpts,
 			where: andWhere(this.whereIntent, toWhereIntent(condition)),
 			allowAll: this.allowAllFlag,
-			cascade: this.cascadeRelations,
 			returning: this.returningColumns,
 		});
-	}
-
-	/**
-	 * Not implemented: the compiled DELETE never removes related rows, so this
-	 * method refuses rather than let a caller believe it did (#1129).
-	 * Declare `ON DELETE CASCADE` on the foreign key instead.
-	 *
-	 * @throws InvalidOperationError always
-	 */
-	cascade(_relations?: readonly string[]): DeleteBuilder<TRow, TResult> {
-		throw new InvalidOperationError(
-			'delete',
-			'cascade() is not implemented: the DELETE would not remove related rows; declare ON DELETE CASCADE on the foreign key',
-		);
 	}
 
 	/**
@@ -2154,7 +2133,6 @@ export class DeleteBuilder<
 			...this.baseOpts,
 			where: this.whereIntent,
 			allowAll: this.allowAllFlag,
-			cascade: this.cascadeRelations,
 			returning: columns,
 		});
 	}
@@ -2177,9 +2155,6 @@ export class DeleteBuilder<
 		}
 		if (this.allowAllFlag) {
 			Object.assign(intent, { allowAll: true });
-		}
-		if (this.cascadeRelations !== undefined) {
-			Object.assign(intent, { cascade: this.cascadeRelations });
 		}
 		if (this.returningColumns && this.returningColumns.length > 0) {
 			Object.assign(intent, { returning: this.returningColumns });

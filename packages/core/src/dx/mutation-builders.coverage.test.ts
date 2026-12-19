@@ -5,7 +5,6 @@
  */
 
 import { describe, expect, it, vi } from 'vitest';
-import { InvalidOperationError } from './errors.js';
 import { createOrm } from './orm.js';
 import { ref, schema } from './schema.js';
 import { createMockAdapter } from './test-utils.js';
@@ -525,42 +524,10 @@ describe('Execute-only mutation adapter compatibility', () => {
 });
 
 // ============================================================================
-// DeleteBuilder: cascade options
+// DeleteBuilder options
 // ============================================================================
 
 describe('DeleteBuilder coverage', () => {
-	it('refuses cascade() at the call (#1129)', () => {
-		const adapter = createMockAdapter();
-		const orm = createOrm({ schema: testSchema, adapter });
-		const builder = orm
-			.delete('users')
-			.where({ kind: 'comparison', field: 'id', operator: 'eq', value: 1 });
-
-		expect(() => builder.cascade()).toThrow(InvalidOperationError);
-		expect(() => builder.cascade(['posts'])).toThrow(
-			'Invalid delete: cascade() is not implemented: the DELETE would not remove related rows; declare ON DELETE CASCADE on the foreign key',
-		);
-	});
-
-	it('should build intent without cascade when not specified', () => {
-		// Arrange
-		const adapter = createMockAdapter();
-		adapter.compileDelete = vi.fn(() => ({
-			sql: 'DELETE FROM users WHERE id = $1',
-			parameters: [1],
-		}));
-		const orm = createOrm({ schema: testSchema, adapter });
-
-		// Act
-		const builder = orm
-			.delete('users')
-			.where({ kind: 'comparison', field: 'id', operator: 'eq', value: 1 });
-		const dump = builder.dump();
-
-		// Assert
-		expect(dump.intent.cascade).toBeUndefined();
-	});
-
 	it('should build intent with allowAll when using deleteAll()', () => {
 		// Arrange
 		const adapter = createMockAdapter();
@@ -1018,8 +985,8 @@ describe('builder argument copies', () => {
 		]);
 	});
 
-	it('keeps constructor arguments and cascade relations as given', async () => {
-		const { adapter, compiled, executed } = makeRecordingAdapter();
+	it('keeps constructor values and set arguments as given', async () => {
+		const { adapter, executed } = makeRecordingAdapter();
 		const opts = { table: 'users', model: testSchema.model, adapter };
 
 		const row = { id: 1, name: 'original' };
@@ -1033,25 +1000,61 @@ describe('builder argument copies', () => {
 		await update.execute();
 
 		expect(executed).toEqual([[1, 'original'], ['original']]);
-
-		const seen = [];
-		const hooks = createHooks().beforeMutation((ctx) => {
-			seen.push(ctx.intent.cascade);
-			return ctx;
-		});
-		const rels = ['posts'];
-		const del = new DeleteBuilder({
-			...opts,
-			hookStore: getHookStore(hooks),
-			where: eq('id', 1),
-			cascade: rels,
-		});
-		rels.length = 0;
-		expect(del.dump().intent.cascade).toEqual(['posts']);
-		await del.execute();
-		expect(seen).toEqual([['posts']]);
-		expect(compiled.at(-1).intent.cascade).toEqual(['posts']);
 	});
+
+	it.each([
+		{ label: 'enabled', cascade: true },
+		{ label: 'disabled', cascade: false },
+		{ label: 'relation list', cascade: ['posts'] },
+	])(
+		'omits the legacy $label cascade option from delete intents',
+		async ({ cascade }) => {
+			const { adapter, compiled, executed } = makeRecordingAdapter();
+			const observed = [];
+			const hooks = createHooks().beforeMutation((ctx) => {
+				observed.push(structuredClone(ctx.intent));
+				return ctx;
+			});
+			const options = {
+				table: 'users',
+				model: testSchema.model,
+				adapter,
+				hookStore: getHookStore(hooks),
+				cascade,
+			};
+			const expected = {
+				type: 'delete',
+				table: 'users',
+				where: { kind: 'comparison', field: 'id', operator: 'eq', value: 1 },
+				returning: ['id'],
+			};
+			const direct = new DeleteBuilder({
+				...options,
+				where: eq('id', 1),
+				returning: ['id'],
+			});
+			const chained = new DeleteBuilder(options)
+				.where(eq('id', 1))
+				.returning(['id']);
+
+			for (const builder of [direct, chained]) {
+				const dumpCompileCount = compiled.length;
+				expect.soft(builder.dump().intent).toStrictEqual(expected);
+				expect
+					.soft(compiled.slice(dumpCompileCount))
+					.toStrictEqual([{ kind: 'delete', intent: expected }]);
+				const compileCount = compiled.length;
+				const hookCount = observed.length;
+				const executionCount = executed.length;
+				await builder.execute();
+				expect.soft(observed.slice(hookCount)).toStrictEqual([expected]);
+				expect
+					.soft(compiled.slice(compileCount))
+					.toStrictEqual([{ kind: 'delete', intent: expected }]);
+				expect(executed).toHaveLength(executionCount + 1);
+			}
+		},
+	);
 
 	it('keeps returning, batchSet and conflict arguments as given', async () => {
 		const { adapter, compiled } = makeRecordingAdapter([{ id: 7 }]);
